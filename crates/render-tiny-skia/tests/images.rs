@@ -3,7 +3,7 @@
 
 use hayate_kumihan::cache::PaginationCache;
 use hayate_kumihan::{
-    Book, Chapter, DisplayItem, Engine, ErrorKind, LayoutSettings, LayoutWarningKind, Page,
+    Book, Chapter, DisplayItem, Engine, ErrorKind, LayoutSettings, LayoutWarningKind, Limit, Page,
 };
 use hayate_kumihan_render_tiny_skia::{RenderOptions, Rendered, Renderer, RendererOptions};
 
@@ -276,4 +276,548 @@ fn a_chapter_typeset_from_a_saved_pagination_warns_again() {
         .warnings
         .iter()
         .any(|w| w.kind == LayoutWarningKind::ImageUnreadable));
+}
+
+/// A circle and a frame: edges that show the size it was drawn at.
+const CIRCLE: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' viewBox='0 0 100 100'><rect width='100' height='100' fill='#fff'/><circle cx='50' cy='50' r='40' fill='#000'/></svg>";
+
+fn drawn_at(page: &Page, scale: f32) -> Rendered {
+    let drawn = Renderer::new()
+        .render(page, &RenderOptions::new(scale))
+        .unwrap();
+    assert!(drawn.report().is_clean(), "scale {scale}");
+    drawn
+}
+
+/// The pixels that are neither black nor white: the soft edges.
+fn soft_pixels(drawn: &Rendered) -> usize {
+    drawn
+        .pixmap()
+        .pixels()
+        .iter()
+        .filter(|p| p.red() > 16 && p.red() < 239)
+        .count()
+}
+
+#[test]
+fn an_svg_is_drawn_at_the_size_at_which_it_shows() {
+    let images = [("a.svg", CIRCLE.as_bytes().to_vec())];
+    let (pages, warnings) = lay_out(&images, &img("a.svg"));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let one = soft_pixels(&drawn_at(&pages[0], 1.0));
+    let two = soft_pixels(&drawn_at(&pages[0], 2.0));
+    let three = soft_pixels(&drawn_at(&pages[0], 3.0));
+    // The soft edge is as long as the outline, not as wide as the scale times
+    // itself: drawn once and stretched it would grow with the square.
+    assert!(one > 0, "{one}");
+    assert!(two < one * 3, "{one} {two}");
+    assert!(three < one * 9 / 2, "{one} {three}");
+}
+
+#[test]
+fn the_pixels_of_an_svg_do_not_depend_on_what_is_kept() {
+    let images = [("a.svg", CIRCLE.as_bytes().to_vec())];
+    let (pages, _) = lay_out(&images, &img("a.svg"));
+    let page = &pages[0];
+    for scale in [1.0, 2.5] {
+        let expected = drawn_at(page, scale);
+        let mut renderer = Renderer::with_options(RendererOptions::new().with_image_cache(0));
+        let mut kept = Renderer::new();
+        for _ in 0..2 {
+            for renderer in [&mut renderer, &mut kept] {
+                let drawn = renderer.render(page, &RenderOptions::new(scale)).unwrap();
+                assert_eq!(drawn.pixmap().data(), expected.pixmap().data());
+            }
+        }
+    }
+}
+
+#[test]
+fn an_image_inside_an_svg_that_cannot_be_used_is_reported_at_layout() {
+    // It refers to a file that is not an image, and to an SVG.
+    let outer = "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='40' height='40'><rect width='40' height='40' fill='#369'/><image xlink:href='bad.png' width='20' height='20'/><image xlink:href='outer.svg' width='20' height='20'/></svg>";
+    let images = [
+        ("bad.png", b"not an image".to_vec()),
+        ("outer.svg", outer.as_bytes().to_vec()),
+    ];
+    let (pages, warnings) = lay_out(&images, outer);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].0, LayoutWarningKind::ImageUnreadable);
+    let drawn = draw(&mut Renderer::new(), &pages[0]);
+    assert!(drawn.report().is_clean());
+    let painted = drawn
+        .pixmap()
+        .pixels()
+        .iter()
+        .filter(|p| (p.red(), p.green(), p.blue()) == (0x33, 0x66, 0x99))
+        .count();
+    assert!(painted >= 1500, "{painted}");
+}
+
+#[test]
+fn an_svg_counts_the_pixels_it_is_drawn_at_against_the_budget() {
+    let other = CIRCLE.replace("#000", "#111").into_bytes();
+    let images = [("a.svg", CIRCLE.as_bytes().to_vec()), ("b.svg", other)];
+    let (pages, _) = lay_out(&images, &format!("{}{}", img("a.svg"), img("b.svg")));
+    // Enough for both at scale 1 (at least 64 KiB each), not at scale 2 (160 kB
+    // of pixels each).
+    let options = RendererOptions::new().with_decode_budget(200_000);
+    let mut renderer = Renderer::with_options(options);
+    let large = renderer
+        .render(&pages[0], &RenderOptions::new(2.0))
+        .unwrap();
+    assert_eq!(large.report().images_not_drawn(), 1);
+    assert_eq!(
+        large.report().image_failures()[0].kind(),
+        ErrorKind::LimitExceeded
+    );
+    assert!(draw(&mut renderer, &pages[0]).report().is_clean());
+}
+
+/// An `<svg>` of 40 x 40 with a blue square and an `<image>` for each of `hrefs`.
+fn svg_referring_to(hrefs: &[&str]) -> String {
+    use std::fmt::Write as _;
+    let mut svg = String::from(
+        "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='40' height='40'><rect width='40' height='40' fill='#369'/>",
+    );
+    for href in hrefs {
+        write!(svg, "<image xlink:href='{href}' width='20' height='20'/>").unwrap();
+    }
+    svg.push_str("</svg>");
+    svg
+}
+
+#[test]
+fn a_damaged_image_inside_an_svg_is_reported_once_by_every_drawing() {
+    let images = [("cut.png", cut_png(1))];
+    let body = svg_referring_to(&["cut.png", "cut.png"]).repeat(2);
+    let (pages, warnings) = lay_out(&images, &body);
+    // The header is sound, so the layout cannot tell.
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let mut renderer = Renderer::new();
+    for _ in 0..2 {
+        let drawn = draw(&mut renderer, &pages[0]);
+        assert_eq!(drawn.report().images_not_drawn(), 1);
+        assert_eq!(
+            drawn.report().image_failures()[0].kind(),
+            ErrorKind::Corrupt
+        );
+        assert!(drawn.report().items_drawn() >= 2);
+    }
+}
+
+#[test]
+fn an_image_that_an_svg_names_and_cannot_find_is_reported_at_layout() {
+    for href in ["gone.png", "../../out.png", "https://example.com/a.png"] {
+        let (pages, warnings) = lay_out(&[], &svg_referring_to(&[href, href]));
+        assert_eq!(warnings.len(), 1, "{href}: {warnings:?}");
+        assert_eq!(warnings[0].0, LayoutWarningKind::ImageUnreadable);
+        assert!(draw(&mut Renderer::new(), &pages[0]).report().is_clean());
+    }
+}
+
+#[test]
+fn an_svg_file_that_names_another_file_is_reported_at_layout() {
+    let images = [
+        ("a.svg", svg_referring_to(&["a.png"]).into_bytes()),
+        ("a.png", noise_png(1)),
+    ];
+    let (_, warnings) = lay_out(&images, &img("a.svg"));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].1.contains("an image inside"), "{warnings:?}");
+}
+
+#[test]
+fn one_svg_at_many_sizes_stops_at_the_budget() {
+    let body: String = (1..=40)
+        .map(|side| format!("<div style='width:{side}px;height:{side}px'><img src='a.svg' style='width:{side}px;height:{side}px'/></div>"))
+        .collect();
+    let images = [("a.svg", CIRCLE.as_bytes().to_vec())];
+    let (pages, _) = lay_out(&images, &body);
+    let page = &pages[0];
+    assert!(images_of(page) > 5, "{}", images_of(page));
+    // Each drawing of the SVG takes at least 64 KiB.
+    let options = RendererOptions::new().with_decode_budget(5 * 64 * 1024);
+    let drawn = draw(&mut Renderer::with_options(options), page);
+    assert_eq!(drawn.report().images_not_drawn(), images_of(page) - 5);
+}
+
+#[test]
+fn shapes_that_paint_too_much_are_drawn_smaller() {
+    use std::fmt::Write as _;
+    let mut svg = String::from(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' viewBox='0 0 100 100'>",
+    );
+    for i in 0..1000 {
+        write!(
+            svg,
+            "<rect width='100' height='100' fill='#{:03x}'/>",
+            i % 4096
+        )
+        .unwrap();
+    }
+    svg.push_str("</svg>");
+    let images = [("a.svg", svg.into_bytes())];
+    let (pages, warnings) = lay_out(&images, &img("a.svg"));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // At 20 times the size, 1000 full squares are 4 Gpx of painting.
+    let drawn = Renderer::new()
+        .render(&pages[0], &RenderOptions::new(20.0))
+        .unwrap();
+    assert_eq!(drawn.report().images_shrunk(), 1);
+    assert_eq!(drawn.report().effects_dropped(), 0);
+}
+
+/// The first image of the pages of a chapter that shows `svg`, and the warnings.
+fn lay_out_svg(svg: &str) -> (Option<hayate_kumihan::display::ImageHandle>, usize) {
+    let images = [("a.svg", svg.as_bytes().to_vec())];
+    let (pages, warnings) = lay_out(&images, &img("a.svg"));
+    let image = pages
+        .iter()
+        .flat_map(|page| page.items())
+        .find_map(|item| match item {
+            DisplayItem::Image(image) => Some(image.image().clone()),
+            _ => None,
+        });
+    (image, warnings.len())
+}
+
+fn svg_with(body: &str) -> String {
+    format!("<svg xmlns='http://www.w3.org/2000/svg' width='400' height='400'>{body}</svg>")
+}
+
+#[test]
+fn a_pattern_cell_much_larger_than_the_picture_is_left_out() {
+    let pattern = |side: u32| {
+        format!(
+            "<pattern id='p' patternUnits='userSpaceOnUse' width='{side}' height='{side}'>\
+             <path d='M0 0L4 4' stroke='black'/></pattern>"
+        )
+    };
+    for shape in [
+        "<rect width='9' height='9' fill='url(#p)'/>",
+        "<path d='M0 0L9 9' fill='none' stroke='url(#p)'/>",
+        "<text y='9' fill='url(#p)'>a</text>",
+    ] {
+        let (image, warnings) = lay_out_svg(&svg_with(&(pattern(100_000) + shape)));
+        assert!(image.is_none(), "{shape}");
+        assert_eq!(warnings, 1, "{shape}");
+    }
+    // 網掛けのような小さい升は、図形が多くても描く。
+    let hatched = "<rect width='20' height='20' fill='url(#p)'/>".repeat(2_000);
+    let (image, warnings) = lay_out_svg(&svg_with(&(pattern(8) + &hatched)));
+    assert!(image.is_some());
+    assert_eq!(warnings, 0);
+}
+
+#[test]
+fn the_cost_of_an_svg_counts_its_text_its_shapes_and_its_dashes() {
+    let cost = |body: &str| {
+        let (image, warnings) = lay_out_svg(&svg_with(body));
+        assert_eq!(warnings, 0, "{body:.60}");
+        image.expect("the SVG is placed").decode_cost(16, 16)
+    };
+    // 1,000 letters: 12 KiB each, and not only the 16 bytes a byte of the file.
+    let text = format!("<text y='20' font-size='4'>{}</text>", "a".repeat(1000));
+    assert!(cost(&text) >= 1000 * 12 * 1024, "{}", cost(&text));
+    // 10,000 shapes from a file of a few hundred bytes.
+    let mut tree = String::from("<defs><rect id='l0' width='1' height='1'/>");
+    for level in 1..=4 {
+        let uses = format!("<use href='#l{}'/>", level - 1).repeat(10);
+        tree += &format!("<g id='l{level}'>{uses}</g>");
+    }
+    tree += "</defs><use href='#l4'/>";
+    assert!(tree.len() < 1000, "{}", tree.len());
+    assert!(cost(&tree) >= 10_000 * 2 * 1024, "{}", cost(&tree));
+    // A line of 100,000 dashes.
+    let dashed = "<path d='M0 9h100' stroke='#000' stroke-dasharray='0.001'/>";
+    assert!(cost(dashed) >= 40_000 * 16, "{}", cost(dashed));
+    assert!(cost(dashed) > cost("<path d='M0 9h100' stroke='#000'/>"));
+}
+
+/// The image of a chapter that holds `svg` as a file, and the warnings.
+fn lay_out_svg_told(svg: &str) -> (bool, Vec<(LayoutWarningKind, String)>) {
+    let (pages, warnings) = lay_out(&[("a.svg", svg.as_bytes().to_vec())], &img("a.svg"));
+    (pages.iter().any(|page| images_of(page) > 0), warnings)
+}
+
+#[test]
+fn an_svg_over_a_limit_is_left_out_and_told_as_a_limit() {
+    let dashed: String = (0..200)
+        .map(|y| format!("<path d='M0 {y}h1000' stroke='#000' stroke-dasharray='0.001'/>"))
+        .collect();
+    let uses = |of: &str| format!("<use href='#{of}'/>").repeat(100);
+    let tree = format!(
+        "<defs><g id='a'><rect width='1' height='1'/></g><g id='b'>{}</g>\
+         <g id='c'>{}</g><g id='d'>{}</g></defs><use href='#d'/>",
+        uses("a"),
+        uses("b"),
+        uses("c")
+    );
+    let points = "1 1 ".repeat(3000);
+    let marked = format!(
+        "<defs><marker id='m'>{}</marker></defs>\
+         <polyline points='{points}' marker-mid='url(#m)'/>",
+        "<rect width='1' height='1'/>".repeat(200)
+    );
+    let looped = "<g id='a'><use href='#b'/></g><g id='b'><use href='#a'/></g>".to_string();
+    for body in [dashed, tree, marked, looped] {
+        let (placed, warnings) = lay_out_svg_told(&svg_with(&body));
+        assert!(!placed, "{body:.60}");
+        assert_eq!(warnings.len(), 1, "{body:.60} {warnings:?}");
+        assert_eq!(warnings[0].0, LayoutWarningKind::LimitReached(Limit::Svg));
+        assert!(warnings[0].1.contains("a.svg"), "{}", warnings[0].1);
+    }
+}
+
+#[test]
+fn loops_that_the_svg_parser_cuts_leave_the_rest_drawn() {
+    for body in [
+        "<g id='a'><use href='#a'/><rect width='9' height='9'/></g>",
+        "<use id='a' href='#b'/><use id='b' href='#a'/><rect width='9' height='9'/>",
+        "<clipPath id='c' clipPathUnits='objectBoundingBox'><rect width='1' height='1' clip-path='url(#c)'/></clipPath>\
+         <rect width='9' height='9' clip-path='url(#c)'/>",
+        "<pattern id='p' width='4' height='4'><rect width='4' height='4' fill='url(#q)'/></pattern>\
+         <pattern id='q' width='4' height='4'><rect width='4' height='4' fill='url(#p)'/></pattern>\
+         <rect width='9' height='9' fill='url(#p)'/>",
+        "<marker id='m'><path d='M0 0L1 1' stroke='#000' marker-end='url(#m)'/></marker>\
+         <path d='M0 0L9 9' stroke='#000' marker-end='url(#m)'/>",
+        "<mask id='k'><rect width='9' height='9' fill='#fff' mask='url(#k)'/></mask>\
+         <rect width='9' height='9' mask='url(#k)'/>",
+        // 種類の違う参照先をまたぐ循環。
+        "<filter id='f'><feImage href='#g'/></filter><g id='g'><rect width='9' height='9' filter='url(#f)'/></g>",
+        "<filter id='f'><feImage href='#e'/></filter><rect id='e' width='9' height='9' filter='url(#f)'/>",
+        "<mask id='k'><rect width='9' height='9' fill='url(#p)'/></mask>\
+         <pattern id='p' width='4' height='4'><rect width='4' height='4' mask='url(#k)'/></pattern>\
+         <rect width='9' height='9' mask='url(#k)'/>",
+        "<pattern id='p' width='4' height='4'><path d='M0 0L4 4' stroke='#000' marker-end='url(#m)'/></pattern>\
+         <marker id='m'><rect width='1' height='1' fill='url(#p)'/></marker>\
+         <rect width='9' height='9' fill='url(#p)'/>",
+        "<clipPath id='c'><path d='M0 0L9 9L0 9z' clip-path='url(#d)'/></clipPath>\
+         <clipPath id='d'><rect width='9' height='9' clip-path='url(#c)'/></clipPath>\
+         <rect width='9' height='9' clip-path='url(#c)'/>",
+        "<pattern id='p' width='4' height='4'><rect width='4' height='4' stroke='url(#p)' clip-path='url(#c)'/></pattern>\
+         <clipPath id='c'><rect width='9' height='9' fill='url(#p)'/></clipPath>\
+         <rect width='9' height='9' fill='url(#p)'/>",
+        "<pattern id='p' width='4' height='4' href='#q'/><pattern id='q' width='4' height='4' href='#p'/>\
+         <rect width='9' height='9' fill='url(#p)'/>",
+        "<g id='g' filter='url(#f)'><rect width='9' height='9'/></g><filter id='f'><feImage href='#g'/></filter>",
+    ] {
+        let (placed, warnings) = lay_out_svg_told(&svg_with(body));
+        assert!(placed, "{body:.60}");
+        assert!(warnings.is_empty(), "{body:.60} {warnings:?}");
+    }
+}
+
+#[test]
+fn an_svg_that_grows_while_it_is_read_is_left_out() {
+    // 宣言は、`<svg` がファイルの先頭 1024 バイトに入る長さにする。
+    let entities = format!(
+        "<!DOCTYPE svg [<!ENTITY a '{}'>]>{}",
+        "<g/>".repeat(200),
+        svg_with(&"&a;".repeat(60_000))
+    );
+    let nested = format!(
+        "<!DOCTYPE svg [<!ENTITY a '{}'><!ENTITY b '{}'>]>{}",
+        "x".repeat(500),
+        "&a;".repeat(100),
+        svg_with(&"<rect id='&b;'/>".repeat(700))
+    );
+    let classes: String = (0..3000)
+        .map(|i| format!(".c{i} {{ fill: red }}"))
+        .collect();
+    let styled = format!("<style>{classes}</style>{}", "<g/>".repeat(30_000));
+    for svg in [entities, nested, svg_with(&styled)] {
+        let (placed, warnings) = lay_out_svg_told(&svg);
+        assert!(!placed, "{svg:.60}");
+        assert_eq!(warnings.len(), 1, "{svg:.60} {warnings:?}");
+        assert_eq!(warnings[0].0, LayoutWarningKind::LimitReached(Limit::Svg));
+    }
+}
+
+#[test]
+fn drawings_as_editors_write_them_are_drawn() {
+    // 名前空間を短い実体で書く形。
+    let entities = format!(
+        "<?xml version='1.0'?><!DOCTYPE svg PUBLIC '-//W3C//DTD SVG 1.1//EN' \
+         'http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd' [\
+         <!ENTITY ns_svg 'http://www.w3.org/2000/svg'><!ENTITY ns_xlink 'http://www.w3.org/1999/xlink'>]>\
+         <svg xmlns='&ns_svg;' xmlns:xlink='&ns_xlink;' width='400' height='400'>\
+         <defs><rect id='r' width='9' height='9'/></defs>{}</svg>",
+        "<use xlink:href='#r'/>".repeat(500)
+    );
+    // 図形の多い、グラデーションで塗った図。
+    let filled = svg_with(&format!(
+        "<defs><linearGradient id='g'><stop offset='0'/><stop offset='1' stop-color='#fff'/></linearGradient></defs>{}",
+        "<rect width='9' height='9' fill='url(#g)'/>".repeat(60_000)
+    ));
+    // 動きを書いた図。
+    let animated = svg_with(
+        "<path id='way' d='M0 0L9 9'/><rect width='9' height='9'>\
+         <animate href='#way' attributeName='x' to='9'/><set href='#way' attributeName='y' to='9'/>\
+         <animateMotion><mpath href='#way'/></animateMotion></rect>",
+    );
+    for svg in [entities, filled, animated] {
+        let (placed, warnings) = lay_out_svg_told(&svg);
+        assert!(placed, "{svg:.60}");
+        assert!(warnings.is_empty(), "{svg:.60} {warnings:?}");
+    }
+}
+
+#[test]
+fn drawings_with_every_kind_of_reference_are_drawn() {
+    // 長い注釈と、実体を 12 個宣言した DOCTYPE の後に `<svg` がある。
+    let names: String = (0..12)
+        .map(|i| format!("<!ENTITY ns{i} 'http://www.w3.org/{i}'>"))
+        .collect();
+    let prolog = format!(
+        "<?xml version='1.0'?><!--{}--><!DOCTYPE svg [{names}<!ENTITY ns_svg 'http://www.w3.org/2000/svg'>]>\
+         <svg xmlns='&ns_svg;' width='400' height='400'><rect width='9' height='9'/></svg>",
+        "x".repeat(4096)
+    );
+    let classes: String = (0..400)
+        .map(|i| format!(".st{i},.sh{i}{{fill:rgb(1,2,3);stroke:#000}}"))
+        .collect();
+    let used = format!(
+        "<style>{classes}svg g path{{stroke-linecap:round}}</style>\
+         <symbol id='s' viewBox='0 0 9 9'><path class='st1' d='M0 0L9 9'/></symbol>\
+         <clipPath id='c'><rect width='9' height='9'/></clipPath>\
+         <mask id='k'><rect width='9' height='9' fill='#fff'/></mask>\
+         <filter id='f'><feGaussianBlur stdDeviation='1'/></filter>\
+         <pattern id='p' width='4' height='4'><rect width='2' height='2'/></pattern>\
+         <marker id='m' markerWidth='4' markerHeight='4'><path d='M0 0L4 2L0 4z'/></marker>\
+         <g>{}{}</g><rect width='9' height='9' filter='url(#f)' mask='url(#k)'/>",
+        "<use href='#s' width='9' height='9' clip-path='url(#c)'/>".repeat(200),
+        "<path class='sh2' d='M0 0L9 9' fill='url(#p)' marker-end='url(#m)'/>".repeat(2000),
+    );
+    for svg in [prolog, svg_with(&used)] {
+        let (placed, warnings) = lay_out_svg_told(&svg);
+        assert!(placed, "{svg:.60}");
+        assert!(warnings.is_empty(), "{svg:.60} {warnings:?}");
+    }
+}
+
+#[test]
+fn an_svg_with_too_many_letters_is_drawn_without_them() {
+    let letters = "a".repeat(1000);
+    let points = "1 1 ".repeat(30_000);
+    let bodies = [
+        // 1,000 letters in the file, 100,000 to draw.
+        format!(
+            "<defs><text id='t' y='20'>{letters}</text></defs>{}",
+            "<use href='#t'/>".repeat(100)
+        ),
+        // A letter at every point of a line.
+        format!(
+            "<defs><marker id='m'><text>a</text></marker></defs>\
+             <polyline points='{points}' marker-mid='url(#m)'/>"
+        ),
+    ];
+    for body in bodies {
+        let body = format!("<rect width='400' height='400' fill='#000'/>{body}");
+        let (placed, warnings) = lay_out_svg_told(&svg_with(&body));
+        assert!(placed, "{body:.60}");
+        assert_eq!(warnings.len(), 1, "{body:.60} {warnings:?}");
+        assert_eq!(
+            warnings[0].0,
+            LayoutWarningKind::LimitReached(Limit::SvgText)
+        );
+        assert!(warnings[0].1.contains("the text of"), "{}", warnings[0].1);
+    }
+}
+
+#[test]
+fn ordinary_diagrams_are_within_every_limit() {
+    // A map: many dashed lines and arrows, styles by class, gradients, and a lot
+    // of bytes that are not drawn as letters.
+    let mut map = format!(
+        "<metadata>{}</metadata><title>{}</title><style>/*{}*/\
+         .road {{ stroke: url(#g); stroke-dasharray: 4 2; fill: none }}\
+         .way {{ marker-start: url(#a); marker-end: url(#a) }}</style>\
+         <defs><linearGradient id='g'><stop offset='0'/><stop offset='1'/></linearGradient>\
+         <marker id='a'><path d='M0 0L4 2L0 4z'/></marker></defs>",
+        "data ".repeat(20_000),
+        "name ".repeat(5_000),
+        "x".repeat(100_000),
+    );
+    for i in 0..3000 {
+        let y = i % 400;
+        map += &format!("<path class='road way' d='M0 {y}L10 {y}L20 {y}L30 {y}'/>");
+    }
+    // A page of Japanese text.
+    let page: String = (0..40)
+        .map(|line| {
+            let y = 10 + line * 9;
+            format!("<text y='{y}' font-size='8'>{}</text>", "あ".repeat(40))
+        })
+        .collect();
+    for body in [map, page] {
+        let (placed, warnings) = lay_out_svg_told(&svg_with(&body));
+        assert!(placed, "{body:.60}");
+        assert!(warnings.is_empty(), "{body:.60} {warnings:?}");
+    }
+}
+
+#[test]
+fn a_mask_of_an_svg_takes_its_cost_from_the_budget() {
+    // Three boxes, each with its own SVG mask of one pixel.
+    let svg = |fill: &str| {
+        format!("<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'><rect width='1' height='1' fill='{fill}'/></svg>")
+            .into_bytes()
+    };
+    let images = [
+        ("a.svg", svg("#000")),
+        ("b.svg", svg("#111")),
+        ("c.svg", svg("#222")),
+    ];
+    let body: String = ["a", "b", "c"]
+        .iter()
+        .map(|name| format!("<div style='width:40px;height:40px;background:#369;mask-image:url({name}.svg)'>x</div>"))
+        .collect();
+    let (pages, _) = lay_out(&images, &body);
+    let masks = pages[0]
+        .items()
+        .iter()
+        .filter(|item| item.effects().mask_image.is_some())
+        .count();
+    assert_eq!(masks, 3);
+    let options = RendererOptions::new().with_decode_budget(2 * 64 * 1024);
+    let drawn = draw(&mut Renderer::with_options(options), &pages[0]);
+    assert_eq!(drawn.report().images_not_drawn(), 1);
+}
+
+#[test]
+fn an_svg_heavier_than_the_whole_budget_is_drawn_when_it_is_the_first() {
+    let other = CIRCLE
+        .replace("#f00", "#0f0")
+        .replace("<circle", "<circle id='b'");
+    let images = [
+        ("a.svg", CIRCLE.as_bytes().to_vec()),
+        ("b.svg", other.into_bytes()),
+    ];
+    let (pages, _) = lay_out(&images, &format!("{}{}", img("a.svg"), img("b.svg")));
+    let options = RendererOptions::new().with_decode_budget(1);
+    let mut renderer = Renderer::with_options(options);
+    let page = &pages[0];
+    assert_eq!(images_of(page), 2);
+    // One in a drawing; the other comes with the next, when the first is kept.
+    assert_eq!(draw(&mut renderer, page).report().images_not_drawn(), 1);
+    assert_eq!(draw(&mut renderer, page).report().images_not_drawn(), 0);
+}
+
+#[test]
+fn an_image_inside_an_svg_is_named_in_the_notices() {
+    let images = [("cut.png", cut_png(3))];
+    let (pages, warnings) = lay_out(&images, &svg_referring_to(&["cut.png", "gone.png"]));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].1.contains("(gone.png)"), "{warnings:?}");
+    let drawn = draw(&mut Renderer::new(), &pages[0]);
+    let failures = drawn.report().image_failures();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0]
+            .href()
+            .is_some_and(|href| href.ends_with("cut.png")),
+        "{failures:?}"
+    );
 }

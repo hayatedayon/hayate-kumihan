@@ -6,6 +6,9 @@ use std::sync::Arc;
 use hayate_kumihan::display::{DecodedImage, ImageHandle, ImageId};
 use hayate_kumihan::ErrorKind;
 
+/// 覚えの見出し。SVG は描く大きさごとの絵で、ほかの画像は大きさを 0 とする。
+type Key = (ImageId, u32, u32);
+
 /// 覚えておく失敗の数の上限。超えたら忘れて、次に出たときにもう一度試す。
 const MAX_REMEMBERED_FAILURES: usize = 4096;
 
@@ -20,12 +23,12 @@ pub(crate) struct ImageCache {
     /// 覚えておく画素の量の上限（バイト）。
     limit: u64,
     held: u64,
-    entries: HashMap<ImageId, Entry>,
+    entries: HashMap<Key, Entry>,
     /// 使った順（古いものが先）。
-    order: BTreeMap<u64, ImageId>,
+    order: BTreeMap<u64, Key>,
     clock: u64,
     /// 展開できなかった画像。2 度は試さない。
-    failed: HashMap<ImageId, (ImageHandle, ErrorKind)>,
+    failed: HashMap<Key, (ImageHandle, ErrorKind)>,
     /// 1 回の描画で新しく展開してよい量（バイト）と、その残り。
     budget: u64,
     left: u64,
@@ -33,8 +36,12 @@ pub(crate) struct ImageCache {
     failed_left: u64,
     /// 覚えに入らない大きさの画像のうち、最後に展開した 1 枚。次の描画で
     /// 使われなければ手放す。同じページを窓に分けて描くときに、展開し直さないためのもの。
-    large: Option<(ImageHandle, Arc<DecodedImage>)>,
+    large: Option<(Key, ImageHandle, Arc<DecodedImage>)>,
     large_used: bool,
+    /// この描画で、求めた大きさより小さくしか描けなかった画像の数。
+    pub(crate) shrunk: usize,
+    /// この描画で使った SVG の中の、描けなかった画像と、その SVG の名前。同じ画像は 1 つ。
+    pub(crate) left_out: Vec<(ImageId, Option<String>)>,
     /// テストで、指紋が同じ別の画像を作るためのもの。
     #[cfg(test)]
     forced_id: Option<ImageId>,
@@ -54,6 +61,8 @@ impl ImageCache {
             failed_left: budget,
             large: None,
             large_used: false,
+            shrunk: 0,
+            left_out: Vec::new(),
             #[cfg(test)]
             forced_id: None,
         }
@@ -64,6 +73,8 @@ impl ImageCache {
         self.left = self.budget;
         self.failed_left = self.budget;
         self.large_used = false;
+        self.shrunk = 0;
+        self.left_out.clear();
     }
 
     /// 1 回の描画の終わり。覚えに入らない画像は、この描画で使わなければ手放す。
@@ -87,56 +98,90 @@ impl ImageCache {
         bytes_of(image) > self.limit
     }
 
-    /// `image` の画素。覚えに無ければ展開する。
-    pub(crate) fn get(&mut self, image: &ImageHandle) -> Result<Arc<DecodedImage>, ErrorKind> {
+    /// `image` の画素。覚えに無ければ展開する。SVG の中の描けない画像は
+    /// [`ImageCache::left_out`] に控える。`size` は SVG を描く大きさで、
+    /// `None` なら元の大きさ。ほかの画像では使わない。
+    pub(crate) fn get(
+        &mut self,
+        image: &ImageHandle,
+        size: Option<(u32, u32)>,
+    ) -> Result<Arc<DecodedImage>, ErrorKind> {
+        let pixels = self.pixels(image, size)?;
+        for inner in pixels.images_left_out() {
+            if !self.left_out.iter().any(|(seen, _)| *seen == inner.id) {
+                // 名前の無い中の画像は、SVG の名前で知らせる。
+                let href = inner.href.clone();
+                let href = href.or_else(|| image.href().map(str::to_string));
+                self.left_out.push((inner.id, href));
+            }
+        }
+        Ok(pixels)
+    }
+
+    fn pixels(
+        &mut self,
+        image: &ImageHandle,
+        size: Option<(u32, u32)>,
+    ) -> Result<Arc<DecodedImage>, ErrorKind> {
         // 画素を持つ画像は、覚えにも展開の量にも数えない。
         if image.holds_pixels() {
             return image.decode().map_err(|error| error.kind());
         }
-        let id = self.id_of(image);
-        if let Some(entry) = self.entries.get_mut(&id) {
+        let size = size.filter(|_| image.is_scalable());
+        let (width, height) = size.unwrap_or((0, 0));
+        let key = (self.id_of(image), width, height);
+        if let Some(entry) = self.entries.get_mut(&key) {
             if entry.image.same_image(image) {
                 // 次からは指し先の比べで済むように、新しいほうの handle を持つ。
                 entry.image = image.clone();
                 self.clock += 1;
                 self.order.remove(&entry.used_at);
-                self.order.insert(self.clock, id);
+                self.order.insert(self.clock, key);
                 entry.used_at = self.clock;
                 return Ok(Arc::clone(&entry.pixels));
             }
         }
-        if let Some((large, pixels)) = &mut self.large {
-            if large.same_image(image) {
+        if let Some((large_key, large, pixels)) = &mut self.large {
+            if (large_key.1, large_key.2) == (width, height) && large.same_image(image) {
                 *large = image.clone();
                 self.large_used = true;
                 return Ok(Arc::clone(pixels));
             }
         }
-        if let Some((failed, kind)) = self.failed.get_mut(&id) {
+        if let Some((failed, kind)) = self.failed.get_mut(&key) {
             if failed.same_image(image) {
                 *failed = image.clone();
                 return Err(*kind);
             }
         }
-        let bytes = bytes_of(image);
-        let left = self
-            .left
-            .checked_sub(bytes)
-            .ok_or(ErrorKind::LimitExceeded)?;
+        // SVG は出来上がりの画素でなく、描く仕事の見積もりを引く。
+        let bytes = match size {
+            Some((width, height)) => image.decode_cost(width, height),
+            None => image.decode_cost(image.width(), image.height()),
+        };
+        // 予算の全部より重い画像も、まだ何も引いていなければ 1 つは試す。そうしないと、
+        // いつまでも描かれない。
+        let take = |left: u64, budget: u64| {
+            left.checked_sub(bytes)
+                .or_else(|| (left == budget && budget > 0).then_some(0))
+                .ok_or(ErrorKind::LimitExceeded)
+        };
+        let left = take(self.left, self.budget)?;
         // 失敗が分かるまでに展開の仕事を全部することがあるので、失敗の残りが足りなければ
         // 試さない（覚えもしない）。
-        let failed_left = self
-            .failed_left
-            .checked_sub(bytes)
-            .ok_or(ErrorKind::LimitExceeded)?;
-        if bytes > self.limit {
+        let failed_left = take(self.failed_left, self.budget)?;
+        if bytes_of_size(image, size) > self.limit {
             // 2 枚の大きい画像を同時に持たないように、先に手放す。
             self.large = None;
         }
-        match image.decode() {
+        let decoded = match size {
+            Some((width, height)) => image.decode_at(width, height),
+            None => image.decode(),
+        };
+        match decoded {
             Ok(pixels) => {
                 self.left = left;
-                self.keep(id, image, &pixels);
+                self.keep(key, image, &pixels);
                 Ok(pixels)
             }
             // 展開できなかった画像は、成功の残りでなく失敗の残りから引く。
@@ -145,7 +190,7 @@ impl ImageCache {
                 if self.failed.len() >= MAX_REMEMBERED_FAILURES {
                     self.failed.clear();
                 }
-                self.failed.insert(id, (image.clone(), error.kind()));
+                self.failed.insert(key, (image.clone(), error.kind()));
                 Err(error.kind())
             }
         }
@@ -156,18 +201,18 @@ impl ImageCache {
         if let Some(id) = self.forced_id {
             return id;
         }
-        image.id()
+        image.cache_key()
     }
 
-    fn keep(&mut self, id: ImageId, image: &ImageHandle, pixels: &Arc<DecodedImage>) {
+    fn keep(&mut self, key: Key, image: &ImageHandle, pixels: &Arc<DecodedImage>) {
         let bytes = pixels.rgba().len() as u64;
         if bytes > self.limit {
-            self.large = Some((image.clone(), Arc::clone(pixels)));
+            self.large = Some((key, image.clone(), Arc::clone(pixels)));
             self.large_used = true;
             return;
         }
         // 指紋が同じ別の画像の画素があれば、置き換える。
-        if let Some(entry) = self.entries.remove(&id) {
+        if let Some(entry) = self.entries.remove(&key) {
             self.order.remove(&entry.used_at);
             self.held -= entry.pixels.rgba().len() as u64;
         }
@@ -181,9 +226,9 @@ impl ImageCache {
         }
         self.clock += 1;
         self.held += bytes;
-        self.order.insert(self.clock, id);
+        self.order.insert(self.clock, key);
         self.entries.insert(
-            id,
+            key,
             Entry {
                 image: image.clone(),
                 pixels: Arc::clone(pixels),
@@ -191,6 +236,14 @@ impl ImageCache {
             },
         );
     }
+}
+
+/// 出来上がりの画素のバイト数。
+fn bytes_of_size(image: &ImageHandle, size: Option<(u32, u32)>) -> u64 {
+    size.map_or_else(
+        || bytes_of(image),
+        |(width, height)| u64::from(width) * u64::from(height) * 4,
+    )
 }
 
 fn bytes_of(image: &ImageHandle) -> u64 {
@@ -226,7 +279,11 @@ mod tests {
             cache.forced_id = Some(dark.id());
             cache.begin();
             for (image, shade) in [(&dark, 10), (&light, 200), (&dark, 10)] {
-                assert_eq!(cache.get(image).unwrap().rgba()[0], shade, "limit {limit}");
+                assert_eq!(
+                    cache.get(image, None).unwrap().rgba()[0],
+                    shade,
+                    "limit {limit}"
+                );
             }
             cache.end();
         }
@@ -238,7 +295,7 @@ mod tests {
         let mut cache = ImageCache::new(0, 64);
         let draw = |cache: &mut ImageCache, image: Option<&ImageHandle>| {
             cache.begin();
-            let pixels = image.map(|image| cache.get(image).unwrap());
+            let pixels = image.map(|image| cache.get(image, None).unwrap());
             cache.end();
             pixels
         };

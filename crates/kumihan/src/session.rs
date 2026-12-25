@@ -22,7 +22,8 @@ use crate::speech::{
     SpeechSegment, Ssml, SsmlOptions,
 };
 use crate::{
-    book, decode_woff, decode_woff2, layout, merge_scroll_pages, Book, Engine, Error, ErrorKind,
+    book::{self, ImageProblem},
+    decode_woff, decode_woff2, layout, merge_scroll_pages, Book, Engine, Error, ErrorKind,
     FontAlias, Fonts, LayoutSettings, LayoutWarning, LayoutWarningKind, Limit, Result, ScrollMode,
     WritingMode,
 };
@@ -595,8 +596,6 @@ impl BookSession {
             .map(|chapter| chapter.index())
             .collect();
         let shared = &layout::RunShared::for_call(control.token()).with_ceilings(self.ceilings);
-        // 本全体で、復号する画像の合計に上限を置く（並列に組む各スレッドも同じ残りを使う）。
-        let shared_budget = layout::new_shared_decode_budget();
         let threads = layout_thread_count(self.max_layout_threads, linear.len());
         let work_bytes: usize = linear
             .iter()
@@ -627,7 +626,6 @@ impl BookSession {
                     shared,
                     &linear,
                     threads,
-                    &shared_budget,
                     |chapter_index| {
                         done += 1;
                         control.report(done, total, chapter_index);
@@ -646,12 +644,7 @@ impl BookSession {
             let ready = laid_out[slot].take();
             // 組んだスレッドで済んだ章は、そのときに知らせている。
             let reported = ready.is_some();
-            let chapter = {
-                // 進み具合を受け取る関数がほかの本を組んでも残りを分け合わないように、
-                // 章を組む間だけ結ぶ。
-                let _shared = layout::SharedDecodeGuard::install(shared_budget.clone());
-                self.chapter_pages(chapter_index, settings, shared, ready)?
-            };
+            let chapter = self.chapter_pages(chapter_index, settings, shared, ready)?;
             control.check()?;
             result.pages.extend(chapter.pages);
             result.warnings.extend(chapter.warnings);
@@ -693,7 +686,6 @@ impl BookSession {
         shared: &layout::RunShared,
         chapters: &[usize],
         threads: usize,
-        shared_budget: &Arc<std::sync::atomic::AtomicUsize>,
         // 組み終えた章の番号を、呼んだスレッドで受け取る。
         mut finished: impl FnMut(usize),
     ) -> Result<Vec<Option<layout::LayoutOutcome>>> {
@@ -764,7 +756,6 @@ impl BookSession {
                     let results = &results;
                     let send = send.clone();
                     scope.spawn(move || {
-                        let _shared = layout::SharedDecodeGuard::install(shared_budget.clone());
                         // A font system that was inside a chapter that panicked
                         // is not put back: it may hold half-built state.
                         let mut panicked = false;
@@ -1429,12 +1420,28 @@ fn chapter_out_of_range(chapter_index: usize, chapters: usize) -> Error {
 /// 画像にできなかったものの知らせ。
 fn image_warnings(
     chapter_index: usize,
-    names: &std::collections::BTreeSet<String>,
+    names: &std::collections::BTreeSet<(ImageProblem, String)>,
 ) -> impl Iterator<Item = LayoutWarning> + '_ {
-    names.iter().map(move |name| LayoutWarning {
-        kind: LayoutWarningKind::ImageUnreadable,
-        chapter_index: Some(chapter_index),
-        message: format!("chapter {chapter_index}: {name} cannot be used as an image"),
+    names.iter().map(move |(problem, name)| {
+        let (kind, message) = match problem {
+            ImageProblem::Unreadable => (
+                LayoutWarningKind::ImageUnreadable,
+                format!("chapter {chapter_index}: {name} cannot be used as an image"),
+            ),
+            ImageProblem::OverLimit => (
+                LayoutWarningKind::LimitReached(Limit::Svg),
+                format!("chapter {chapter_index}: {name} is over a limit for an SVG and is not drawn"),
+            ),
+            ImageProblem::TextLeftOut => (
+                LayoutWarningKind::LimitReached(Limit::SvgText),
+                format!("chapter {chapter_index}: the text of {name} is not drawn, as it is over the limit for an SVG"),
+            ),
+        };
+        LayoutWarning {
+            kind,
+            chapter_index: Some(chapter_index),
+            message,
+        }
     })
 }
 
@@ -4079,6 +4086,85 @@ mod tests {
             .unwrap();
         book.images.insert(format!("{file}.png"), png.into());
         book
+    }
+
+    #[cfg(feature = "svg")]
+    #[test]
+    fn copies_of_svg_past_the_limit_of_a_layout_are_told_and_left_out() {
+        let svg = "<svg width=\"40\" height=\"40\"><rect width=\"40\" height=\"40\"/></svg>";
+        let other = "<svg width=\"30\" height=\"30\"><rect width=\"30\" height=\"30\"/></svg>";
+        let mut book = book_with_resources("copies", &format!("{svg}<p>本文</p>{other}"), "");
+        book.images.clear();
+        let engine = Engine::new();
+        let mut session = engine.session(book).unwrap();
+        let images = |warnings: &[LayoutWarning], pages: &[crate::display::Page]| {
+            let kinds: Vec<_> = warnings.iter().map(|w| w.kind).collect();
+            let images = pages
+                .iter()
+                .flat_map(|page| &page.items)
+                .filter(|item| matches!(item, crate::display::DisplayItem::Image(_)))
+                .count();
+            (kinds, images)
+        };
+        let all = session.layout_chapter(0, &settings()).unwrap();
+        assert_eq!(images(&all.warnings, &all.pages), (vec![], 2));
+
+        // 1 つ分しか残らないので、後の 1 つは置かずに知らせる。
+        layout::TEST_COPY_BYTES.set(Some(svg.len() + 40));
+        let limited = session.layout_chapter(0, &settings()).unwrap();
+        layout::TEST_COPY_BYTES.set(None);
+        assert_eq!(
+            images(&limited.warnings, &limited.pages),
+            (vec![LayoutWarningKind::ImageUnreadable], 1)
+        );
+    }
+
+    #[test]
+    fn data_images_past_the_limit_of_a_layout_are_told_and_left_out() {
+        let png = |gray: u8| {
+            let mut png = Vec::new();
+            image::RgbaImage::from_pixel(8, 8, image::Rgba([gray, gray, gray, 255]))
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            png
+        };
+        let url = |bytes: &[u8]| {
+            const TABLE: &[u8] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let n = chunk
+                    .iter()
+                    .enumerate()
+                    .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+                for i in 0..4 {
+                    if i <= chunk.len() {
+                        out.push(TABLE[(n >> (18 - 6 * i)) as usize & 63] as char);
+                    } else {
+                        out.push('=');
+                    }
+                }
+            }
+            format!("data:image/png;base64,{out}")
+        };
+        let (a, b) = (png(10), png(200));
+        let html = format!(
+            "<div style=\"background-image:url({})\">一</div><div style=\"background-image:url({})\">二</div>",
+            url(&a),
+            url(&b)
+        );
+        let book = book_with_resources("data-copies", &html, "");
+        let engine = Engine::new();
+        let mut session = engine.session(book).unwrap();
+        let all = session.layout_chapter(0, &settings()).unwrap();
+        assert!(all.warnings.is_empty(), "{:?}", all.warnings);
+
+        // 1 つ分しか残らないので、後の 1 つは置かずに知らせる。
+        layout::TEST_COPY_BYTES.set(Some(a.len() + 1));
+        let limited = session.layout_chapter(0, &settings()).unwrap();
+        layout::TEST_COPY_BYTES.set(None);
+        let kinds: Vec<_> = limited.warnings.iter().map(|w| w.kind).collect();
+        assert_eq!(kinds, [LayoutWarningKind::ImageUnreadable]);
     }
 
     #[test]

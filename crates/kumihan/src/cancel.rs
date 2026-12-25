@@ -46,6 +46,12 @@ pub(crate) fn scope<T>(token: Option<&CancelToken>, open: impl FnOnce() -> Resul
     result
 }
 
+/// Makes `token` the one [`is_cancelled`] looks at until the value returned is
+/// dropped. For work that stops by giving up its own result.
+pub(crate) fn watch(token: Option<&CancelToken>) -> impl Drop {
+    Restore(CURRENT.replace(token.cloned()))
+}
+
 /// `Err` once the token of the opening in progress is cancelled.
 pub(crate) fn check() -> Result<()> {
     if is_cancelled() {

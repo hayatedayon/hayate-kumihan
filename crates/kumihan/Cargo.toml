@@ -49,7 +49,7 @@ web = ["dep:zip"]
 # Markdown・reStructuredText・Org・AsciiDoc・TeX。
 markup = []
 # SVG の画像と、章の中の SVG の描画。
-svg = ["dep:resvg"]
+svg = ["dep:resvg", "dep:simplecss"]
 # 検索の正規表現。
 regex = ["dep:regex"]
 
@@ -73,6 +73,8 @@ image.workspace = true
 # 外すと SVG の中のラスタ画像は、`data:` のものも含めて何も描かれない（`gif`・`image-webp`・
 # `zune-jpeg` を足すが、どれも `image` の依存として、すでに入っている）。
 resvg = { version = "0.51", default-features = false, features = ["text", "fontdb", "memmap-fonts", "raster-images"], optional = true }
+# SVG の CSS を、resvg（usvg）と同じ読み方で読んで、解析の前に参照を数える。
+simplecss = { version = "0.2", optional = true }
 flate2 = "1"
 wuff = { version = "0.2", default-features = false, features = ["brotli"] }
 encoding_rs = "0.8"

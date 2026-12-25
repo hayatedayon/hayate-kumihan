@@ -217,6 +217,10 @@ ImageHandle | struct | {  ..private }
     .href:fn(self: &Self) -> Option<&str>
     .same_image:fn(self: &Self, other: &ImageHandle) -> bool
     .holds_pixels:fn(self: &Self) -> bool
+    .is_scalable:fn(self: &Self) -> bool
+    .cache_key:fn(self: &Self) -> ImageId
+    .decode_at:fn(self: &Self, width: u32, height: u32) -> Result<Arc<DecodedImage>>
+    .decode_cost:fn(self: &Self, width: u32, height: u32) -> u64
     .decode:fn(self: &Self) -> Result<Arc<DecodedImage>>
 ImagePlacement | struct | {  ..private }
     traits: Clone, Debug
@@ -254,7 +258,7 @@ LayoutWarning | struct [non_exhaustive] | { kind: LayoutWarningKind, chapter_ind
     traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
 LayoutWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterFailed, ResourceFailed, ImageUnreadable }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
-Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance, SelectorMatching, CssBytes, FontBytes, TocEntries, ImageBytes, EntryBytes, StyleSheets, MediaOverlays, Chapters }
+Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance, SelectorMatching, Svg, SvgText, CssBytes, FontBytes, TocEntries, ImageBytes, EntryBytes, StyleSheets, MediaOverlays, Chapters }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 LinkArea | struct | {  ..private }
     traits: Clone, Debug
@@ -552,6 +556,7 @@ display::ClipPath | enum [non_exhaustive] | { Inset{top: ClipCoord, right: ClipC
 display::DecodedImage | struct | {  ..private }
     traits: Debug
     .new:fn(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self>
+    .images_left_out:fn(self: &Self) -> &[LeftOutImage]
     .width:fn(self: &Self) -> u32
     .height:fn(self: &Self) -> u32
     .rgba:fn(self: &Self) -> &[u8]
@@ -606,6 +611,10 @@ display::ImageHandle | struct | {  ..private }
     .href:fn(self: &Self) -> Option<&str>
     .same_image:fn(self: &Self, other: &ImageHandle) -> bool
     .holds_pixels:fn(self: &Self) -> bool
+    .is_scalable:fn(self: &Self) -> bool
+    .cache_key:fn(self: &Self) -> ImageId
+    .decode_at:fn(self: &Self, width: u32, height: u32) -> Result<Arc<DecodedImage>>
+    .decode_cost:fn(self: &Self, width: u32, height: u32) -> u64
     .decode:fn(self: &Self) -> Result<Arc<DecodedImage>>
 display::ImageId | struct | (_)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
@@ -630,6 +639,8 @@ display::ImagePlacement | struct | {  ..private }
     .fit_size:fn(self: &Self, max_w: f32, max_h: f32) -> (f32, f32)
 display::ItemMut | enum [non_exhaustive] | { Glyph(GlyphMut<'a>), Rect(&'a mut RectPlacement), Image(&'a mut ImagePlacement) }
     traits: Debug
+display::LeftOutImage | struct [non_exhaustive] | { id: ImageId, href: Option<String> }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
 display::LinkArea | struct | {  ..private }
     traits: Clone, Debug
     .rect:fn(self: &Self) -> Rect
@@ -877,6 +888,7 @@ RenderReport | struct | {  ..private }
     .image_failures:fn(self: &Self) -> &[ImageFailure]
     .glyphs_not_drawn:fn(self: &Self) -> usize
     .effects_dropped:fn(self: &Self) -> usize
+    .images_shrunk:fn(self: &Self) -> usize
     .is_clean:fn(self: &Self) -> bool
 Rendered | struct | {  ..private }
     traits: Debug

@@ -13,7 +13,7 @@
 //! - Each chapter starts on a new page; headings get no first-line indent.
 //! - `text-align` start/end/center/justify applies per block.
 
-use crate::book::{Book, ReadNotes};
+use crate::book::{Book, ImageProblem, ReadNotes};
 use crate::color::Color;
 use crate::css::{
     AlignItems, BackgroundRepeat, BackgroundSize, BlendKeyword, BorderImageRepeat, BoxSizing,
@@ -84,30 +84,27 @@ mod shaper;
 #[cfg(test)]
 mod shaper_golden;
 mod svg;
+#[cfg(feature = "svg")]
+mod svg_expand;
 #[cfg(test)]
 mod user_css_tests;
 mod vertical_orientation;
 mod word_joins;
 #[cfg(test)]
 use crate::display::DecodedImage;
-use image_decode::charge_decoded_bytes;
 #[cfg(test)]
 use image_decode::decode_image;
-#[cfg(test)]
-use image_decode::DECODE_BUDGET;
-#[cfg(test)]
-pub(crate) use image_decode::TEST_DECODE_LIMITS;
-pub(crate) use image_decode::{
-    decode_budget_refused, decode_inline_svg, decode_pixels, decode_raster, exif_orientation,
-    image_handle, new_shared_decode_budget, raster_size, DecodeBudgetGuard, SharedDecodeGuard,
-};
 pub(crate) use image_decode::{decode_font_png, MAX_IMAGE_ALLOC, MAX_IMAGE_DIMENSION};
+pub(crate) use image_decode::{
+    decode_inline_svg, decode_pixels, decode_raster, exif_orientation, image_handle, raster_size,
+};
 use math::math_item;
 use shaper::Shaper;
 use svg::{
     build_svg_font_db, svg_font_emphasis, svg_font_families, svg_has_text, SvgBookImages,
     SvgFontCache, SvgPreferred,
 };
+pub(crate) use svg::{Refused, SvgImage};
 #[cfg(test)]
 use svg::{MAX_SVG_BOOK_IMAGES, MAX_SVG_ELEMENTS};
 use word_joins::WordWrap;
@@ -4241,7 +4238,11 @@ fn resolve_image_url(
             Some(payload.as_bytes().to_vec())
         };
         bytes.and_then(|bytes| {
-            let handle = image_handle(bytes.into(), None, from_image, None);
+            // 展開した中身は本の持つ物でなく、組んだ結果に残る写し。
+            let length = bytes.len();
+            let _watch = crate::cancel::watch(cache.shared.cancel.as_ref());
+            let handle = image_handle(bytes.into(), None, from_image, None)
+                .map(|image| image.mark_copy(length));
             cache.note_unreadable(handle, "a data: image")
         })
     } else if url.contains("://") {
@@ -4260,6 +4261,7 @@ fn resolve_image_url(
             cache.bytes(book, name).map(|b| (b, name))
         });
         found.and_then(|(bytes, name)| {
+            let _watch = crate::cancel::watch(cache.shared.cancel.as_ref());
             let handle = image_handle(bytes, Some(name), from_image, None);
             cache.note_unreadable(handle, name)
         })
@@ -4314,6 +4316,10 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// 組版 1 回の結果が持つ、本の中身でない画像の写し（展開した SVGZ、本文の `<svg>`、`data:` の
+/// 画像、SVG の中の向けた写真）の合計の上限。
+pub(crate) const MAX_COPY_BYTES: usize = 256 * 1024 * 1024;
+
 /// 組版の上限。製品は [`Default`] の値で組み、テストは小さい値に差し替える。
 #[derive(Debug, Clone)]
 pub(crate) struct RunLimits {
@@ -4323,6 +4329,8 @@ pub(crate) struct RunLimits {
     pages: usize,
     /// 1 章のセレクタの照合に使える仕事量（[`crate::css::MAX_MATCH_WORK_PER_CHAPTER`]）。
     match_work: u64,
+    /// 画像の写しの合計（[`MAX_COPY_BYTES`]）。
+    copy_bytes: usize,
     #[cfg(test)]
     text_float_off: bool,
     #[cfg(test)]
@@ -4337,6 +4345,7 @@ impl Default for RunLimits {
             items: MAX_DISPLAY_ITEMS,
             pages: MAX_PAGES,
             match_work: crate::css::MAX_MATCH_WORK_PER_CHAPTER,
+            copy_bytes: MAX_COPY_BYTES,
             #[cfg(test)]
             text_float_off: false,
             #[cfg(test)]
@@ -4357,11 +4366,19 @@ impl RunLimits {
             items: TEST_ITEM_CEILING.get().unwrap_or(default.items),
             pages: TEST_PAGE_CEILING.get().unwrap_or(default.pages),
             match_work: TEST_MATCH_WORK.get().unwrap_or(default.match_work),
+            copy_bytes: TEST_COPY_BYTES.get().unwrap_or(default.copy_bytes),
             text_float_off: TEST_TEXT_FLOAT_OFF.get(),
             chapter_counter: TEST_CHAPTER_COUNTER.with(|c| c.borrow().clone()),
             cancel_trip: TEST_CANCEL_TRIP.with(|c| c.borrow().clone()),
         }
     }
+}
+
+// テストで、画像の写しの合計の上限を小さくする。
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_COPY_BYTES: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
 
 // テストで、照合の仕事量の上限を小さくする。
@@ -4444,12 +4461,36 @@ pub(crate) struct RunShared {
     /// この呼び出しの中だけの止める印。呼び出し全体の失敗が決まった後に、ほかのスレッドを止める。
     /// 利用者の印は立てない（同じ印を渡したほかの呼び出しまで止まるため）。
     stopped: std::sync::atomic::AtomicBool,
+    /// 組んだ結果が持つ SVG の写しに使える残り（バイト）。並列に組むスレッドも同じ残りを使う。
+    copies_left: std::sync::atomic::AtomicUsize,
 }
 
 impl RunShared {
+    /// SVG の写しを持つ分を残りから引く。足りなければ引かずに `false`。
+    fn keep_copy(&self, bytes: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut left = self.copies_left.load(Relaxed);
+        loop {
+            let Some(next) = left.checked_sub(bytes) else {
+                return false;
+            };
+            match self
+                .copies_left
+                .compare_exchange_weak(left, next, Relaxed, Relaxed)
+            {
+                Ok(_) => return true,
+                Err(seen) => left = seen,
+            }
+        }
+    }
+
     /// 呼び出しを受けたスレッドで 1 回だけ作り、参照で渡す。テストの差し替えはスレッドごとの値なので、
     /// 組むスレッドで作ると効かない。
     pub(crate) fn for_call(cancel: Option<&crate::CancelToken>) -> Self {
+        #[cfg(not(test))]
+        let limits = RunLimits::default();
+        #[cfg(test)]
+        let limits = RunLimits::from_test_overrides();
         Self {
             cancel: cancel.cloned(),
             font_size_cap: None,
@@ -4462,10 +4503,8 @@ impl RunShared {
             user_sheet: std::sync::OnceLock::new(),
             stylesheet: None,
             stopped: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(not(test))]
-            limits: RunLimits::default(),
-            #[cfg(test)]
-            limits: RunLimits::from_test_overrides(),
+            copies_left: std::sync::atomic::AtomicUsize::new(limits.copy_bytes),
+            limits,
         }
     }
 
@@ -4612,11 +4651,21 @@ impl<'a> ImageCache<'a> {
     }
 
     /// 中身はあるのに画像にできなければ、知らせる控えに名前を足す。
-    fn note_unreadable(&self, handle: Option<ImageHandle>, name: &str) -> Option<ImageHandle> {
-        if handle.is_none() {
-            self.reads.borrow_mut().unreadable_image(name);
-        }
-        handle
+    fn note_unreadable(
+        &self,
+        handle: std::result::Result<ImageHandle, Refused>,
+        name: &str,
+    ) -> Option<ImageHandle> {
+        // 写しを持つ画像は、本の中身と別に残るので、組版 1 回の合計に上限を置く。
+        let handle = handle.and_then(|image| {
+            if self.shared.keep_copy(image.copied_bytes()) {
+                Ok(image)
+            } else {
+                Err(Refused::Unreadable)
+            }
+        });
+        self.reads.borrow_mut().image(&handle, name);
+        handle.ok()
     }
 }
 
@@ -5138,8 +5187,8 @@ pub(crate) struct LayoutOutcome {
     pub(crate) unreadable: Option<crate::Error>,
     /// 画像かリンク先に、中身が原因で読めない物があった。
     pub(crate) broken_resource: bool,
-    /// 中身はあるのに画像にできなかったものの名前。
-    pub(crate) unreadable_images: std::collections::BTreeSet<String>,
+    /// 中身はあるのに画像にできなかったか、一部を描かないものの名前。
+    pub(crate) unreadable_images: std::collections::BTreeSet<(ImageProblem, String)>,
 }
 
 /// Identity key of a flex/grid container: the chapter plus the
@@ -7092,7 +7141,10 @@ fn chapter_segments(
                         } else {
                             stored.as_deref()
                         };
-                        let decoded = bytes.and_then(|b| {
+                        let mut read_failed = false;
+                        // SVG を数えて解析する段の間で、取り消しを見る。
+                        let _watch = crate::cancel::watch(image_cache.shared.cancel.as_ref());
+                        let decoded = bytes.map(|b| {
                             if cfg!(feature = "svg") && svg_has_text(b) {
                                 let mut families = svg_font_families(b);
                                 families.extend(svg_setting_families(
@@ -7155,6 +7207,8 @@ fn chapter_segments(
                                 let reads = reads
                                     .into_inner()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                // 読めなかった画像は読みの失敗で知らせるので、重ねて知らせない。
+                                read_failed |= reads.broken;
                                 run.state.reads.borrow_mut().merge(reads);
                                 handle
                             } else {
@@ -7162,11 +7216,12 @@ fn chapter_segments(
                                 image_handle(bytes, Some(src), from_image, fonts)
                             }
                         });
-                        let decoded = if bytes.is_some() {
-                            let name = if is_svg_markup { "an inline svg" } else { src };
-                            image_cache.note_unreadable(decoded, name)
-                        } else {
-                            decoded
+                        let decoded = match decoded {
+                            Some(decoded) if !(read_failed && is_svg_markup) => {
+                                let name = if is_svg_markup { "an inline svg" } else { src };
+                                image_cache.note_unreadable(decoded, name)
+                            }
+                            other => other.and_then(std::result::Result::ok),
                         };
                         image_cache.found.insert(cache_key.clone(), decoded);
                     }
@@ -11316,7 +11371,6 @@ fn layout_chapters(
     latin: bool,
     shared: &RunShared,
 ) -> LayoutOutcome {
-    let _budget = DecodeBudgetGuard::per_chapter();
     let state = RunState::new(&shared.limits);
     let vertical = match settings.writing_mode {
         Some(WritingMode::Vertical) => true,
@@ -14037,7 +14091,9 @@ mod security_tests {
             images: &lookup,
             chapter_href: "OEBPS/text/c.xhtml",
         };
-        decode_inline_svg(markup.as_bytes(), None, &source).map(|h| h.decode().unwrap())
+        decode_inline_svg(markup.as_bytes(), None, &source)
+            .ok()
+            .map(|h| h.decode().unwrap())
     }
 
     fn pixel(img: &DecodedImage, x: u32, y: u32) -> [u8; 4] {
@@ -14175,43 +14231,6 @@ mod security_tests {
 
     #[test]
     #[cfg(feature = "svg")]
-    fn svg_image_is_counted_in_the_decode_budget() {
-        let images = book_images(&[(
-            "OEBPS/img/a.png",
-            solid(image::ImageFormat::Png, 100, 100, [255, 0, 0, 255]),
-        )]);
-        let markup = format!(
-            r#"<svg {SVG_NS} width="16" height="16"><image xlink:href="../img/a.png" width="16" height="16"/></svg>"#
-        );
-        // 画像の画素（100×100×4 = 40,000 バイト）に足りない残りでは、SVG の図形だけが描かれ、
-        // 画像は描かれない。
-        TEST_DECODE_LIMITS.with(|c| c.set(Some((30_000, 30_000))));
-        let small = {
-            let _budget = DecodeBudgetGuard::per_chapter();
-            render_in_book(&markup, &images)
-        };
-        // 画像の画素と、描いた SVG の画素（16×16×4）の両方が収まる残りでは画像も描かれ、
-        // その分だけ残りが減る。
-        TEST_DECODE_LIMITS.with(|c| c.set(Some((41_100, 1_000_000))));
-        let large = {
-            let _budget = DecodeBudgetGuard::per_chapter();
-            let img = render_in_book(&markup, &images);
-            let left = DECODE_BUDGET.with(|b| b.get());
-            (img, left)
-        };
-        TEST_DECODE_LIMITS.with(|c| c.set(None));
-        assert!(small
-            .expect("svg renders")
-            .rgba
-            .chunks(4)
-            .all(|p| p[3] == 0));
-        let (img, left) = large;
-        assert_ne!(pixel(&img.expect("svg renders"), 8, 8)[3], 0);
-        assert_eq!(left, Some(41_100 - 40_000 - 16 * 16 * 4));
-    }
-
-    #[test]
-    #[cfg(feature = "svg")]
     fn svg_image_used_many_times_is_not_decoded_that_many_times() {
         // 2000×2000（RGBA で 16 MB）の画像を `<use>` で 100 回置くと、描くたびに復号するので
         // 1.6 GB になる。1 つの SVG の上限（128 MiB）を超えるので、画像は描かない。
@@ -14293,6 +14312,35 @@ mod security_tests {
         );
         let img = render_in_book(&markup, &images).expect("svg renders");
         assert!(img.rgba.chunks(4).all(|px| px[3] == 0));
+    }
+
+    /// 1 本で 100 万の刻みになる破線を `lines` 本持つ SVG。
+    #[cfg(feature = "svg")]
+    fn dashed_lines(lines: usize) -> Vec<u8> {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>{}</svg>",
+            "<path stroke='black' stroke-dasharray='0.5' d='M0 9H1000000'/>".repeat(lines)
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    #[cfg(feature = "svg")]
+    fn svg_heavier_than_one_decode_budget_is_refused() {
+        // 刻み 3000 万は 480 MiB、4000 万は 640 MiB。刻みの数の上限（5000 万）はどちらも超えない。
+        assert!(decode_image(&dashed_lines(30), None).is_some());
+        assert!(decode_image(&dashed_lines(40), None).is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "svg")]
+    fn svg_is_not_opened_after_the_call_is_cancelled() {
+        let token = crate::CancelToken::new();
+        let bytes = dashed_lines(1);
+        let _watch = crate::cancel::watch(Some(&token));
+        assert!(decode_image(&bytes, None).is_some());
+        token.cancel();
+        assert!(decode_image(&bytes, None).is_none());
     }
 
     #[test]

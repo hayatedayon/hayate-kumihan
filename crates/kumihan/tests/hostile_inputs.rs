@@ -351,13 +351,13 @@ fn svg_with_filters_costing_too_much_is_not_drawn() {
 }
 
 #[test]
-fn svg_with_a_huge_text_is_not_drawn() {
+fn svg_with_a_huge_text_is_placed_without_the_text() {
     let svg = format!(
         "{SVG_HEAD}<text x='10' y='100' font-size='20'>{}</text></svg>",
         "あ".repeat(100_000)
     );
     let (drawn, elapsed) = drawn_svgs("svg-text", &svg);
-    assert_eq!(drawn, 0);
+    assert_eq!(drawn, 1);
     assert!(elapsed.as_secs() < 20, "{elapsed:?}");
 }
 

@@ -38,6 +38,8 @@ The public API will change until 0.2.0 is released.
 A book with DRM is rejected with an error, without being decrypted.
 CBR and DjVu cannot be opened, and a file of either kind is rejected with an unsupported-format error.
 An AVIF image inside an EPUB or another book is read only for its dimensions and is not drawn.
+When an image cannot be used, the `warnings` of the layout hold `ImageUnreadable`.
+When an SVG is left out because it is over a limit, `warnings` holds `LimitReached(Limit::Svg)`; when only its text is left out, it holds `LimitReached(Limit::SvgText)`.
 
 ## Usage
 
@@ -69,6 +71,15 @@ With a font name in `LayoutSettings::latin_font_family`, Latin letters and digit
 On a device with little memory, the limits used while laying out can be lowered with `max_pages`, `max_display_items` and `max_user_font_bytes` of `EngineBuilder`.
 The font size corresponds to the CSS `medium`, and the font size, line pitch, indent and letter spacing that a book writes in `px` or `pt` are multiplied by this value divided by 16.
 Lengths written in `em`, `rem` or `%`, and the lengths of margins, widths, borders and images, are not multiplied by this scale.
+The pixels of an image, SVG included, are made when a page is drawn, not when it is typeset.
+If you write your own renderer, make the pixels of an SVG by passing the size on screen to `decode_at`, and reuse them under `cache_key` and that size.
+`ImageHandle::decode` of a raster image of a book also makes the pixels on every call, so keep them in the same way.
+The pixels you get may be smaller than the size you asked for, so read their width and height.
+The reference renderer keeps the pixels; empty them with `clear_image_cache` when you close a book.
+An image left out because of the limit of one drawing may appear in the next one.
+An SVG with many shapes or characters can also be put off to the next drawing by this limit.
+SVG pixels are kept for each size, so stretch the previous picture while the reader is pinch-zooming.
+A photograph with an EXIF orientation is placed turned as it says; where CSS `image-orientation: none` applies, it is placed as the file stores it.
 The crates are not published on crates.io yet, so `cargo add` cannot install them.
 The library uses the fonts of the OS, and you can add more with `load_user_font_file`.
 In an environment with no fonts at all, it skips typesetting and `layout` returns an `ErrorKind::NoFonts` error.

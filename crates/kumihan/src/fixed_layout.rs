@@ -11,7 +11,7 @@ use crate::book::ReadNotes;
 use crate::book::{Book, FixedLayoutPage};
 use crate::contents::spread_direction_for_book;
 use crate::display::{DisplayItem, ImageHandle, ImageMeta, ImagePlacement, Page, Rect};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::html::{parse_chapter_without_relations, Inline};
 use crate::layout::image_handle;
 use crate::location::CharOffset;
@@ -486,10 +486,8 @@ pub(crate) fn spread_page(
                     .or_insert_with(|| {
                         let bytes = reads.take(book.image_bytes(&image.href))?;
                         let handle = image_handle(bytes, Some(&image.href), true, None);
-                        if handle.is_none() {
-                            reads.unreadable_image(&image.href);
-                        }
-                        handle
+                        reads.image(&handle, &image.href);
+                        handle.ok()
                     })
                     .clone();
                 let Some(decoded_image) = decoded_image else {
@@ -566,25 +564,28 @@ pub fn fixed_layout_spread_pages(
     cover_alone: bool,
 ) -> Result<Vec<Page>> {
     crate::book::guard(|| {
-        // 全ページの画像を持ち続けるので、復号した合計に上限を置く。
-        // 超えたら、後ろの見開きを黙って空にせず、そこで打ち切って知らせる。
-        let _budget = crate::layout::DecodeBudgetGuard::per_chapter();
-        let _shared =
-            crate::layout::SharedDecodeGuard::install(crate::layout::new_shared_decode_budget());
         let spreads = fixed_layout_spreads(book, viewport_width, viewport_height, cover_alone);
         let mut pages = Vec::with_capacity(spreads.len());
+        let mut copied = 0usize;
         for spread in &spreads {
-            pages.push(fixed_layout_spread_page(
-                book,
-                spread,
-                viewport_width,
-                viewport_height,
-            ));
-            if crate::layout::decode_budget_refused() {
-                return Err(Error::limit_exceeded(
-                    "decoded image bytes of the fixed-layout pages",
+            let page = fixed_layout_spread_page(book, spread, viewport_width, viewport_height);
+            // 同じ見開きの中の同じ画像は 1 つの写しを分け合う。
+            let mut seen = Vec::new();
+            for item in &page.items {
+                if let DisplayItem::Image(placed) = item {
+                    if !seen.contains(&placed.image.id()) {
+                        seen.push(placed.image.id());
+                        copied = copied.saturating_add(placed.image.copied_bytes());
+                    }
+                }
+            }
+            if copied > crate::layout::MAX_COPY_BYTES {
+                return Err(crate::Error::new(
+                    crate::ErrorKind::LimitExceeded,
+                    "the SVG images of the book are too large to keep all at once",
                 ));
             }
+            pages.push(page);
         }
         Ok(pages)
     })
@@ -876,45 +877,6 @@ mod tests {
         let pages = fixed_layout_spread_pages(&book, 800.0, 600.0, false).unwrap();
         assert_eq!(pages.len(), 3);
         assert_eq!(pages[1].images().count(), 1);
-    }
-
-    #[test]
-    #[cfg(feature = "svg")]
-    fn fixed_spread_pages_fail_when_the_decoded_images_reach_the_limit() {
-        use crate::layout::TEST_DECODE_LIMITS;
-        // 4 ページ（見開き 2 つ）。組むときに画素にするのは SVG だけで、1 つ目の見開きが
-        // 56,000 バイト、2 つ目が 14,000 バイト（2 ページ目は画像なし）。
-        let mut book = fixed_book();
-        book.fixed_layout_pages
-            .push(fixed_page(3, None, Some(("img/p3.svg", 100, 140))));
-        book.insert_image(
-            "img/p3.svg".to_string(),
-            br#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="70"><rect width="50" height="70"/></svg>"#
-                .to_vec(),
-        );
-        // 1 つ目の見開き（56,000 バイト）が収まり、2 つ目の見開きで尽きる残り:
-        // 黙って空の見開きを返さず、`LimitExceeded` の `Err` にする。
-        TEST_DECODE_LIMITS.with(|c| c.set(Some((60_000, 1_000_000))));
-        let tight = fixed_layout_spread_pages(&book, 800.0, 600.0, false);
-        // 十分な残りなら、全部が描かれる。
-        TEST_DECODE_LIMITS.with(|c| c.set(Some((1_000_000, 1_000_000))));
-        let roomy = fixed_layout_spread_pages(&book, 800.0, 600.0, false);
-        // 壊れた画像は上限のせいではないので、`Err` にならず、その側が空になる。
-        TEST_DECODE_LIMITS.with(|c| c.set(Some((60_000, 1_000_000))));
-        book.insert_image("img/p3.svg".to_string(), b"not an image".to_vec());
-        let broken = fixed_layout_spread_pages(&book, 800.0, 600.0, false);
-        TEST_DECODE_LIMITS.with(|c| c.set(None));
-        assert_eq!(
-            tight.expect_err("limit").kind(),
-            crate::ErrorKind::LimitExceeded
-        );
-        let roomy = roomy.unwrap();
-        assert_eq!(roomy.len(), 2);
-        assert_eq!(roomy[0].images().count(), 2);
-        assert_eq!(roomy[1].images().count(), 1);
-        let broken = broken.unwrap();
-        assert_eq!(broken.len(), 2);
-        assert_eq!(broken[1].images().count(), 0);
     }
 
     #[test]

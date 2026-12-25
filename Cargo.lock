@@ -517,6 +517,7 @@ dependencies = [
  "resvg",
  "serde_json",
  "sevenz-rust2",
+ "simplecss",
  "skrifa 0.44.0",
  "swash",
  "sys-locale",

@@ -1167,8 +1167,19 @@ pub(crate) struct ReadNotes {
     pub(crate) retry: Option<Error>,
     /// 中身が原因で読めない物があった。無い物として組み、知らせる。
     pub(crate) broken: bool,
-    /// 中身はあるのに画像にできなかったものの名前。
-    pub(crate) unreadable_images: std::collections::BTreeSet<String>,
+    /// 中身はあるのに画像にできなかったか、一部を描かないものの名前。
+    pub(crate) unreadable_images: std::collections::BTreeSet<(ImageProblem, String)>,
+}
+
+/// 画像の何を描かないか。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ImageProblem {
+    /// 画像にできない。
+    Unreadable,
+    /// SVG が上限を超えるので、描かない。
+    OverLimit,
+    /// SVG の字が上限を超えるので、字を描かない。
+    TextLeftOut,
 }
 
 /// 1 回の組版で控える、画像にできなかったものの数の上限。
@@ -1189,16 +1200,53 @@ impl ReadNotes {
 
     /// 画像にできなかったものの名前を控える。
     pub(crate) fn unreadable_image(&mut self, name: &str) {
+        self.note_image(ImageProblem::Unreadable, name.to_string());
+    }
+
+    fn note_image(&mut self, problem: ImageProblem, name: String) {
         if self.unreadable_images.len() < MAX_UNREADABLE_IMAGES {
-            self.unreadable_images.insert(name.to_string());
+            self.unreadable_images.insert((problem, name));
+        }
+    }
+
+    /// `name` の画像を作った結果に、描かない物があれば控える。
+    pub(crate) fn image(
+        &mut self,
+        made: &std::result::Result<crate::display::ImageHandle, crate::layout::Refused>,
+        name: &str,
+    ) {
+        match made {
+            Err(crate::layout::Refused::Unreadable) => self.unreadable_image(name),
+            Err(crate::layout::Refused::OverLimit) => {
+                self.note_image(ImageProblem::OverLimit, name.to_string());
+            }
+            Ok(image) => {
+                if image.lacks_an_image() {
+                    self.unreadable_inside(name, image);
+                }
+                if image.text_left_out() {
+                    self.note_image(ImageProblem::TextLeftOut, name.to_string());
+                }
+            }
+        }
+    }
+
+    /// `svg` の名前の SVG に描けない中の画像があることを控える。
+    fn unreadable_inside(&mut self, svg: &str, image: &crate::display::ImageHandle) {
+        let names = image.refused_names();
+        if names.is_empty() {
+            self.unreadable_image(&format!("an image inside {svg}"));
+        } else {
+            let names = names.join(", ");
+            self.unreadable_image(&format!("an image inside {svg} ({names})"));
         }
     }
 
     /// 別の控えを合わせる。
     pub(crate) fn merge(&mut self, other: Self) {
         self.broken |= other.broken;
-        for name in other.unreadable_images {
-            self.unreadable_image(&name);
+        for (problem, name) in other.unreadable_images {
+            self.note_image(problem, name);
         }
         if self.retry.is_none() {
             self.retry = other.retry;
