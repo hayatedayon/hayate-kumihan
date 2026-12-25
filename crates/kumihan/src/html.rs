@@ -123,3 +123,47 @@ pub(crate) const HEAVY_ELEMENT_HEAP_BYTES: usize = 1024;
 /// `<br>` would otherwise mint millions of layout items/pages.
 pub(crate) const MAX_CHAPTER_NODES: usize = 1_000_000;
 pub(crate) const MAX_ANCHORS: usize = 10_000;
+
+/// Warns about every picture a chapter shows that is not in the book. This is
+/// for the formats whose pictures are all in [`Book::images`](crate::Book),
+/// under the name the chapter uses. A picture named by a URL is left where it
+/// is and is not warned about.
+#[allow(dead_code)] // 形式の feature がどれも無いと、呼ぶ所が無い
+pub(crate) fn warn_pictures_not_in_book(book: &mut crate::book::Book) {
+    use crate::BookWarningKind::ResourceMissing;
+    let mut warnings = crate::book::Warnings(std::mem::take(&mut book.warnings));
+    for chapter in &book.chapters {
+        if crate::cancel::is_cancelled() {
+            break;
+        }
+        if !chapter.xhtml.contains("<img") {
+            continue;
+        }
+        let cleaned = prepare(&chapter.xhtml);
+        let mut lexer = Lexer::new(&cleaned);
+        while let Some(lexeme) = lexer.next_lexeme() {
+            let Some(tag) = lexer.body(&lexeme) else {
+                continue;
+            };
+            if tag.starts_with('/') || tag_local_name(tag) != "img" {
+                continue;
+            }
+            let Some(src) = tag_attr(tag, "src") else {
+                continue;
+            };
+            if src.starts_with("//") || crate::book::url_scheme(&src).is_some() {
+                continue;
+            }
+            // The name is looked up as the typesetting does it.
+            if src.is_empty() {
+                warnings.push(ResourceMissing, None);
+            } else if !book
+                .images
+                .contains_key(&crate::book::resolve(&chapter.href, &src))
+            {
+                warnings.push(ResourceMissing, Some(&src));
+            }
+        }
+    }
+    book.warnings = warnings.0;
+}

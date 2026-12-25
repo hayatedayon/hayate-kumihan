@@ -2,6 +2,7 @@
 Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertical: bool, page_progression: PageProgressionDirection, toc: Vec<TocEntry>, metadata: Metadata, cover: Option<Cover>, fixed_layout: bool, landmarks: Vec<TocEntry>, page_list: Vec<TocEntry>, guide: Vec<GuideEntry>, rendition: Rendition, media_overlays: Vec<MediaOverlay>, spine_cfi_step: usize, fixed_layout_pages: Vec<FixedLayoutPage>, renditions: Vec<PublicationRendition>, selected_rendition: usize, unknown_annotations: Vec<String>, content_features: Vec<String> ..private }
     traits: Clone, Debug, Default
     .from_html:fn(html: &str, title_hint: &str) -> Result<Book>
+    .warnings:fn(self: &Self) -> &[BookWarning]
     .info:fn(self: &Self) -> BookInfo
     .text_range:fn(self: &Self, chapter_index: usize, range: TextRange) -> String
     .image_info:fn(self: &Self, href: &str) -> Option<ImageInfo>
@@ -22,6 +23,7 @@ BookInfo | struct [non_exhaustive] | {  ..private }
     .chapter_count:fn(self: &Self) -> Option<usize>
     .protection:fn(self: &Self) -> Protection
     .renditions:fn(self: &Self) -> &[PublicationRendition]
+    .warnings:fn(self: &Self) -> &[BookWarning]
 BookPosition | struct [non_exhaustive] | { chapter_index: usize, char_offset: CharOffset }
     traits: Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
     .new:fn(chapter_index: usize, char_offset: CharOffset) -> Self
@@ -42,6 +44,10 @@ BookSession | struct | {  ..private }
     .fixed_layout_single_page_typeset_with:fn(self: &mut Self, page_index: usize, viewport_width: f32, viewport_height: f32, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Option<PageLayout>>
     .layout_chapter_scroll:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, mode: ScrollMode) -> Result<PageLayout>
     .layout_chapter_scroll_with:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, mode: ScrollMode, control: LayoutControl<'_>) -> Result<PageLayout>
+BookWarning | struct [non_exhaustive] | { kind: BookWarningKind, href: Option<String> }
+    traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
+BookWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterMissing, ResourceMissing, ResourceUnreadable, ResourceUnsupported, StyleSheetSkipped, TocUnreadable, TocTargetMissing, AnnotationIgnored, MoreWarnings }
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 CancelToken | struct | {  ..private }
     traits: Clone, Debug, Default
     .new:fn() -> Self
@@ -213,7 +219,7 @@ LayoutWarning | struct [non_exhaustive] | { kind: LayoutWarningKind, chapter_ind
     traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
 LayoutWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterFailed, ResourceFailed, ImageUnreadable }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
-Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance, SelectorMatching }
+Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance, SelectorMatching, CssBytes, FontBytes, TocEntries, ImageBytes, EntryBytes, StyleSheets, MediaOverlays, Chapters }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 LinkArea | struct | {  ..private }
     traits: Clone, Debug
@@ -246,6 +252,7 @@ OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer
     .open_info_reader:fn<R>(self: &Self, reader: R, format: Format) -> Result<BookInfo>
     .open:fn<impl AsRef<Path>>(self: &Self, path: impl AsRef) -> Result<Book>
     .open_bytes:fn(self: &Self, bytes: &[u8], format: Format) -> Result<Book>
+    .open_reader:fn<R>(self: &Self, reader: R, format: Format) -> Result<Book>
 Page | struct | {  ..private }
     traits: Clone, Debug
     .new:fn(width: f32, height: f32) -> Self
@@ -344,6 +351,7 @@ book::AccessibilityMetadata | struct [non_exhaustive] | { access_modes: Vec<Stri
 book::Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertical: bool, page_progression: PageProgressionDirection, toc: Vec<TocEntry>, metadata: Metadata, cover: Option<Cover>, fixed_layout: bool, landmarks: Vec<TocEntry>, page_list: Vec<TocEntry>, guide: Vec<GuideEntry>, rendition: Rendition, media_overlays: Vec<MediaOverlay>, spine_cfi_step: usize, fixed_layout_pages: Vec<FixedLayoutPage>, renditions: Vec<PublicationRendition>, selected_rendition: usize, unknown_annotations: Vec<String>, content_features: Vec<String> ..private }
     traits: Clone, Debug, Default
     .from_html:fn(html: &str, title_hint: &str) -> Result<Book>
+    .warnings:fn(self: &Self) -> &[BookWarning]
     .info:fn(self: &Self) -> BookInfo
     .text_range:fn(self: &Self, chapter_index: usize, range: TextRange) -> String
     .image_info:fn(self: &Self, href: &str) -> Option<ImageInfo>
@@ -352,6 +360,10 @@ book::Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, 
     .image:fn(self: &Self, href: &str) -> Option<Arc<[u8]>>
     .image_hrefs:fn(self: &Self) -> impl Iterator
     .insert_image:fn<impl Into<String>, impl Into<Arc<[u8]>>>(self: &mut Self, href: impl Into, bytes: impl Into)
+book::BookWarning | struct [non_exhaustive] | { kind: BookWarningKind, href: Option<String> }
+    traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
+book::BookWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterMissing, ResourceMissing, ResourceUnreadable, ResourceUnsupported, StyleSheetSkipped, TocUnreadable, TocTargetMissing, AnnotationIgnored, MoreWarnings }
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 book::Chapter | struct [non_exhaustive] | { href: String, xhtml: String, linear: bool, spine_index: usize, idref: Option<String>, semantic_types: Vec<String> ..private }
     traits: Clone, Debug, Default
 book::Cover | struct [non_exhaustive] | {  ..private }
@@ -397,6 +409,7 @@ book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, 
     .open_info_reader:fn<R>(self: &Self, reader: R, format: Format) -> Result<BookInfo>
     .open:fn<impl AsRef<Path>>(self: &Self, path: impl AsRef) -> Result<Book>
     .open_bytes:fn(self: &Self, bytes: &[u8], format: Format) -> Result<Book>
+    .open_reader:fn<R>(self: &Self, reader: R, format: Format) -> Result<Book>
 book::OverlayClip | struct [non_exhaustive] | { fragment: Option<String>, char_offset: Option<CharOffset>, audio_href: String, clip_begin_ms: u64, clip_end_ms: Option<u64> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 book::PageProgressionDirection | enum | { Ltr, Rtl }
@@ -724,6 +737,7 @@ open | function | fn<impl AsRef<Path>>(path: impl AsRef) -> Result<Book>
 open_bytes | function | fn(bytes: &[u8], format: Format) -> Result<Book>
 open_info | function | fn<impl AsRef<Path>>(path: impl AsRef) -> Result<BookInfo>
 open_info_reader | function | fn<R>(reader: R, format: Format) -> Result<BookInfo>
+open_reader | function | fn<R>(reader: R, format: Format) -> Result<Book>
 reading | mod | 
 reading::DictionaryContext | struct [non_exhaustive] | { chapter_index: usize, selection_start: CharOffset, selection_end: CharOffset, selected: String, before: String, after: String, context: String, context_start: CharOffset, context_end: CharOffset }
     traits: Clone, Debug, PartialEq, StructuralPartialEq

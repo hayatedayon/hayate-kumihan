@@ -18,7 +18,8 @@ pub(crate) use crate::aozora::open_aozora;
 #[cfg(feature = "aozora")]
 pub(crate) use crate::aozora::parse_aozora_text;
 use crate::book::{
-    Book, Chapter, Error, Metadata, OpenOptions, PageProgressionDirection, Result, TocEntry,
+    Book, BookWarningKind, Chapter, Error, Metadata, OpenOptions, PageProgressionDirection, Result,
+    TocEntry, Warnings,
 };
 #[cfg(feature = "comic")]
 pub(crate) use crate::comic::open_cbt;
@@ -47,7 +48,7 @@ pub use crate::text_decode::decode_text_bytes;
 #[cfg_attr(not(feature = "full"), allow(dead_code, unused_imports))]
 use std::collections::HashMap;
 #[cfg_attr(not(feature = "full"), allow(unused_imports))]
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 #[cfg(test)]
@@ -284,7 +285,7 @@ pub(crate) fn open_path(path: &Path, format: Format, options: &OpenOptions) -> R
 /// `book`, when it is within the limits `options` ask for. The readers hold the
 /// fixed limits, and some stop early at the asked ones; this holds every format
 /// to what was asked.
-fn within_limits(book: Book, options: &OpenOptions) -> Result<Book> {
+fn within_limits(mut book: Book, options: &OpenOptions) -> Result<Book> {
     let comic = matches!(book.format, Some(Format::Cbz | Format::Cb7 | Format::Cbt));
     let chapters = if comic {
         book.fixed_layout_pages.len()
@@ -309,13 +310,35 @@ fn within_limits(book: Book, options: &OpenOptions) -> Result<Book> {
     ) {
         return Err(Error::limit_exceeded("total image size"));
     }
-    if over(
-        options.max_total_font_bytes,
-        &mut book.fonts.values().map(|bytes| bytes.len()),
-    ) {
-        return Err(Error::limit_exceeded("total font size"));
-    }
+    drop_fonts_past_limit(&mut book, options);
     Ok(book)
+}
+
+/// Leave out the embedded fonts past the limit the caller asked for, taking
+/// them in the order of their names so that the outcome does not change from
+/// one opening to another. An EPUB has already done this as it was read.
+fn drop_fonts_past_limit(book: &mut Book, options: &OpenOptions) {
+    let limit = options.font_byte_limit();
+    if book.fonts.values().map(|bytes| bytes.len()).sum::<usize>() <= limit {
+        return;
+    }
+    let mut names: Vec<String> = book.fonts.keys().cloned().collect();
+    names.sort();
+    let mut warnings = Warnings(std::mem::take(&mut book.warnings));
+    let mut total = 0usize;
+    for name in names {
+        let len = book.fonts.get(&name).map_or(0, |bytes| bytes.len());
+        if total + len > limit {
+            book.fonts.remove(&name);
+            warnings.push(
+                BookWarningKind::LimitReached(crate::Limit::FontBytes),
+                Some(&name),
+            );
+        } else {
+            total += len;
+        }
+    }
+    book.warnings = warnings.0;
 }
 
 /// `book` with `format`, unless its reader has already said what it was (a
@@ -333,8 +356,7 @@ fn open_path_as(path: &Path, format: Format, options: &OpenOptions) -> Result<Bo
         #[cfg(not(feature = "epub"))]
         Format::Epub => Err(stub::disabled!("epub")),
         #[cfg(feature = "aozora")]
-        Format::Zip => {
-            let file = std::io::BufReader::new(std::fs::File::open(path)?);
+        Format::Zip => crate::cancel::watched(std::fs::File::open(path)?, |file| {
             let Ok(mut zip) = zip::ZipArchive::new(file) else {
                 return open_zip_book(path);
             };
@@ -347,7 +369,7 @@ fn open_path_as(path: &Path, format: Format, options: &OpenOptions) -> Result<Bo
                     open_zip_kind(path, zip, kind, options.image_byte_limit())
                 }
             }
-        }
+        }),
         #[cfg(feature = "aozora")]
         Format::Aozora => open_aozora(path),
         #[cfg(not(feature = "aozora"))]
@@ -432,6 +454,53 @@ fn open_path_as(path: &Path, format: Format, options: &OpenOptions) -> Result<Bo
 pub(crate) fn open_bytes_with(bytes: &[u8], format: Format, options: &OpenOptions) -> Result<Book> {
     crate::cancel::scope(options.cancel_token.as_ref(), || {
         let book = open_bytes_as(bytes, format, options)?;
+        within_limits(with_format(book, format), options)
+    })
+}
+
+/// Open a book from a reader with `options`. See [`OpenOptions::open_reader`].
+///
+/// This does not catch a panic; the public entry points do.
+#[allow(unused_variables, unused_mut)] // どの feature も無効だと、どの枝も引数を使わない
+pub(crate) fn open_reader_with<R: Read + Seek + Send + 'static>(
+    reader: R,
+    format: Format,
+    options: &OpenOptions,
+) -> Result<Book> {
+    crate::cancel::scope(options.cancel_token.as_ref(), || {
+        let mut reader = reader;
+        reader.seek(SeekFrom::Start(0))?;
+        let book = match format {
+            #[cfg(feature = "epub")]
+            Format::Epub => crate::cancel::watched(reader, |reader| {
+                crate::epub::open_epub_archive(reader, options)
+            })?,
+            #[cfg(feature = "comic")]
+            Format::Cbz => crate::cancel::watched(reader, |reader| {
+                crate::comic::open_cbz_reader(
+                    reader,
+                    Path::new(NO_TITLE),
+                    options.image_byte_limit(),
+                )
+            })?,
+            #[cfg(feature = "cb7")]
+            Format::Cb7 => crate::cancel::watched(reader, |reader| {
+                crate::comic::open_cb7_reader(reader, Path::new(NO_TITLE))
+            })?,
+            // A format that is not built is refused before anything is read.
+            _ if !crate::info::is_built(format) => open_bytes_as(&[], format, options)?,
+            _ => {
+                let cap = crate::info::reader_cap(format);
+                let mut bytes = Vec::new();
+                crate::cancel::Stoppable(reader)
+                    .take(cap + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > cap {
+                    return Err(Error::limit_exceeded("file size"));
+                }
+                open_bytes_as(&bytes, format, options)?
+            }
+        };
         within_limits(with_format(book, format), options)
     })
 }

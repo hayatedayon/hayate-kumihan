@@ -292,6 +292,21 @@ pub(crate) struct SpineChapterEntry {
     pub(crate) spine_index: usize,
 }
 
+/// Whether a spine item of this media type is a chapter.
+pub(crate) fn is_chapter_media(media: &str) -> bool {
+    matches!(
+        media,
+        "application/xhtml+xml"
+            | "application/x-dtbook+xml"
+            | "text/html"
+            | "text/x-oeb1-document"
+            // An SVG document in the spine is a chapter of its own
+            // (Hayate Reader reads it as one); its `<svg>` becomes
+            // one inline image.
+            | "image/svg+xml"
+    )
+}
+
 /// The chapters of a spine, with the rules both [`open`] and the lazy
 /// opening share: an `itemref` that names no manifest item is not part of
 /// the reading order and is not counted in `spine_index`; the item's
@@ -307,17 +322,7 @@ pub(crate) fn spine_chapter_entries<'a>(
     let known = spine.filter(|(idref, _)| manifest.contains_key(idref));
     for (spine_index, (idref, linear)) in known.enumerate() {
         let item = effective_item(manifest, &manifest[idref]);
-        if matches!(
-            item.media.as_str(),
-            "application/xhtml+xml"
-                | "application/x-dtbook+xml"
-                | "text/html"
-                | "text/x-oeb1-document"
-                // An SVG document in the spine is a chapter of its own
-                // (Hayate Reader reads it as one); its `<svg>` becomes
-                // one inline image.
-                | "image/svg+xml"
-        ) {
+        if is_chapter_media(&item.media) {
             out.push(SpineChapterEntry {
                 href: resolve(opf_path, &item.href),
                 idref: idref.to_string(),
@@ -487,7 +492,8 @@ fn list_entries(nodes: &mut Nodes<'_>, in_nav: bool) -> TocEntries {
             return;
         };
         let label = label.label();
-        if !href.is_empty() && !label.is_empty() && entries.len() < MAX_TOC_ENTRIES {
+        // One past the cap is kept, so that the cut can be told.
+        if !href.is_empty() && !label.is_empty() && entries.len() <= MAX_TOC_ENTRIES {
             entries.push((label, href, depth.saturating_sub(1), epub_type));
         }
     };
@@ -611,6 +617,8 @@ pub(crate) struct Package {
     /// (idref, linear, itemref properties), only the itemrefs that name a
     /// manifest item.
     pub(crate) spine: Vec<(String, bool, String)>,
+    /// The idrefs of the itemrefs that name no manifest item.
+    pub(crate) spine_unknown: Vec<String>,
     /// `toc` attribute of the spine: the id of the NCX item.
     pub(crate) spine_toc: Option<String>,
     /// CFI step of the spine element among the package children.
@@ -998,6 +1006,11 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
     // reading order: Hayate Reader drops it before numbering the spine, and
     // `spine_index` (and so the chapter numbers and CFI steps built on it)
     // must count the same items.
+    let spine_unknown: Vec<String> = spine
+        .iter()
+        .filter(|(idref, _, _)| !manifest.contains_key(idref))
+        .map(|(idref, _, _)| idref.clone())
+        .collect();
     spine.retain(|(idref, _, _)| manifest.contains_key(idref));
 
     for (target, prop, value) in refinements {
@@ -1034,6 +1047,7 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
         metadata,
         manifest,
         spine,
+        spine_unknown,
         spine_toc,
         spine_cfi_step,
         cover_id,
@@ -1106,6 +1120,8 @@ pub(crate) struct ManifestCss {
     pub(crate) files: Vec<(String, String)>,
     /// Whether any of them sets a vertical `writing-mode`.
     pub(crate) vertical: bool,
+    /// The paths of the listed sheets that could not be read.
+    pub(crate) unread: Vec<String>,
 }
 
 /// Read the stylesheets the manifest lists. CSS wins by order, so the
@@ -1126,6 +1142,7 @@ pub(crate) fn read_manifest_css<R: Read + Seek>(
         all: String::new(),
         files: Vec::new(),
         vertical: false,
+        unread: Vec::new(),
     };
     let mut seen_css: std::collections::HashSet<String> = Default::default();
     for href in css_hrefs {
@@ -1142,6 +1159,8 @@ pub(crate) fn read_manifest_css<R: Read + Seek>(
             found.all.push_str(&css);
             found.all.push('\n');
             found.files.push((href, css));
+        } else if !href.contains("://") {
+            found.unread.push(href);
         }
     }
     Ok(found)
@@ -1157,6 +1176,9 @@ pub(crate) struct TocSource {
     pub(crate) toc_base: String,
     /// Archive path the `landmarks` and `page_list` hrefs are relative to.
     pub(crate) nav_base: String,
+    /// The path of a declared nav or NCX that could not be read, when nothing
+    /// gave a table of contents.
+    pub(crate) unreadable: Option<String>,
 }
 
 /// Read the table of contents: the EPUB 3 nav first, the NCX when the nav
@@ -1174,7 +1196,9 @@ pub(crate) fn read_toc_source<R: Read + Seek>(
         page_list: Vec::new(),
         toc_base: String::new(),
         nav_base: String::new(),
+        unreadable: None,
     };
+    let mut failed: Option<String> = None;
     if let Some(item) = manifest.nav_item() {
         let item = effective_item(manifest, item);
         source.toc_base = resolve(opf_path, &item.href);
@@ -1183,6 +1207,8 @@ pub(crate) fn read_toc_source<R: Read + Seek>(
             source.toc = parse_nav(&nav);
             source.landmarks = parse_nav_typed(&nav, "landmarks");
             source.page_list = parse_nav_typed(&nav, "page-list");
+        } else {
+            failed = Some(source.toc_base.clone());
         }
     }
     if source.toc.is_empty() {
@@ -1196,8 +1222,13 @@ pub(crate) fn read_toc_source<R: Read + Seek>(
             source.toc_base = resolve(opf_path, &item.href);
             if let Ok(ncx) = read_entry(zip, &source.toc_base) {
                 source.toc = parse_ncx(&ncx);
+            } else {
+                failed.get_or_insert_with(|| source.toc_base.clone());
             }
         }
+    }
+    if source.toc.is_empty() {
+        source.unreadable = failed;
     }
     source
 }

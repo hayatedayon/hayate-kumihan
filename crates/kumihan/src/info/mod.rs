@@ -25,7 +25,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::book::{Book, Cover, Metadata, PageProgressionDirection, PublicationRendition};
-use crate::book::{Error, OpenOptions, Result};
+use crate::book::{BookWarning, Error, OpenOptions, Result};
 use crate::formats::{Format, NO_TITLE};
 use crate::image::{image_dimensions, svg_dimensions};
 use crate::WritingMode;
@@ -62,6 +62,7 @@ pub struct BookInfo {
     chapter_count: Option<usize>,
     protection: Protection,
     renditions: Vec<PublicationRendition>,
+    warnings: Vec<BookWarning>,
 }
 
 impl BookInfo {
@@ -140,6 +141,14 @@ impl BookInfo {
         &self.renditions
     }
 
+    /// What opening the book left out or could not read: for an open book, what
+    /// [`Book::warnings`] says. The facts read without opening a book
+    /// come with none, unless its format had to be opened in full. So an empty
+    /// list does not mean that opening the book gives no warning.
+    pub fn warnings(&self) -> &[BookWarning] {
+        &self.warnings
+    }
+
     /// The facts of an open book, from its fields.
     pub(crate) fn of_book(book: &Book) -> Self {
         Self::of_book_with(book, Limits::default())
@@ -177,6 +186,7 @@ impl BookInfo {
             chapter_count: (book.protection == Protection::Unprotected).then_some(count),
             protection: book.protection,
             renditions: book.renditions.clone(),
+            warnings: book.warnings.clone(),
         }
     }
 
@@ -194,6 +204,7 @@ impl BookInfo {
             chapter_count: None,
             protection,
             renditions: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -333,8 +344,10 @@ pub(crate) fn info_of_reader<R: Read + Seek>(
     options: &OpenOptions,
 ) -> Result<BookInfo> {
     crate::cancel::scope(options.cancel_token.as_ref(), || {
-        let reader = crate::cancel::Stoppable(reader);
-        within_limits(read_from(reader, format, options)?, options)
+        // A failed read is an error, not facts with parts missing.
+        crate::cancel::watched_unbuffered(reader, |reader| {
+            within_limits(read_from(reader, format, options)?, options)
+        })
     })
 }
 
@@ -410,7 +423,7 @@ fn zip_fast<R: Read + Seek>(
 /// The most that is read of a book that must be opened in full from a reader:
 /// the file limit of its format, from the format's own reader. Formats whose
 /// reader has none are bounded at 1 GiB.
-fn reader_cap(format: Format) -> u64 {
+pub(crate) fn reader_cap(format: Format) -> u64 {
     const UNBOUNDED: u64 = 1024 * 1024 * 1024;
     match format {
         Format::Aozora
@@ -442,7 +455,7 @@ fn reader_cap(format: Format) -> u64 {
 }
 
 /// Whether this build reads `format`.
-fn is_built(format: Format) -> bool {
+pub(crate) fn is_built(format: Format) -> bool {
     match format {
         Format::Epub => cfg!(feature = "epub"),
         Format::Aozora | Format::Zip => cfg!(feature = "aozora"),

@@ -9,8 +9,12 @@
 //! translation origin cannot be ruled out and it is not used
 //! in this MIT core.
 
-use crate::book::{Book, Chapter, Error, Metadata, PageProgressionDirection, Result, TocEntry};
+use crate::book::{
+    Book, BookWarningKind, Chapter, Error, Metadata, PageProgressionDirection, Result, TocEntry,
+    Warnings,
+};
 use crate::formats::{decode_entities, escape_html};
+use crate::Limit;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
@@ -52,8 +56,9 @@ fn finish_book(
     chapters: Vec<Chapter>,
     images: HashMap<String, Vec<u8>>,
     toc: Vec<TocEntry>,
+    warnings: Warnings,
 ) -> Book {
-    Book {
+    let mut book = Book {
         title: title.clone(),
         chapters,
         vertical: false,
@@ -65,8 +70,11 @@ fn finish_book(
             creators,
             ..Metadata::default()
         },
+        warnings: warnings.0,
         ..Book::default()
-    }
+    };
+    crate::html::warn_pictures_not_in_book(&mut book);
+    book
 }
 
 /// Read a zip-based document (DOCX/ODT/XPS) into a name -> bytes
@@ -135,11 +143,20 @@ fn attr(e: &quick_xml::events::BytesStart, key: &str) -> Option<String> {
 }
 
 /// Collect image entries under a prefix into the book image map.
-fn collect_images(files: &HashMap<String, Vec<u8>>, prefix: &str) -> HashMap<String, Vec<u8>> {
+fn collect_images(
+    files: &HashMap<String, Vec<u8>>,
+    prefix: &str,
+    warnings: &mut Warnings,
+) -> HashMap<String, Vec<u8>> {
     let mut images = HashMap::new();
     let mut total = 0usize;
-    for (name, bytes) in files {
-        if !name.starts_with(prefix) || bytes.len() > MAX_ENTRY_BYTES {
+    // 名前の順に数えるので、上限で落ちる画像は開くたびに変わらない。
+    let mut names: Vec<&String> = files.keys().filter(|n| n.starts_with(prefix)).collect();
+    names.sort();
+    for name in names {
+        let bytes = &files[name];
+        if bytes.len() > MAX_ENTRY_BYTES {
+            warnings.push(BookWarningKind::LimitReached(Limit::EntryBytes), Some(name));
             continue;
         }
         let lower = name.to_ascii_lowercase();
@@ -149,11 +166,20 @@ fn collect_images(files: &HashMap<String, Vec<u8>>, prefix: &str) -> HashMap<Str
         .iter()
         .any(|ext| lower.ends_with(ext))
         {
+            if [
+                ".tif", ".tiff", ".emf", ".wmf", ".heic", ".jp2", ".jxl", ".wdp",
+            ]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+            {
+                warnings.push(BookWarningKind::ResourceUnsupported, Some(name));
+            }
             continue;
         }
         total = total.saturating_add(bytes.len());
         if total > MAX_TOTAL_IMAGE_BYTES || images.len() >= MAX_IMAGES {
-            break;
+            warnings.push(BookWarningKind::LimitReached(Limit::ImageBytes), Some(name));
+            continue;
         }
         images.insert(name.clone(), bytes.clone());
     }
@@ -226,9 +252,10 @@ pub(crate) fn docx_book(files: HashMap<String, Vec<u8>>, path: &Path) -> Result<
         }
     }
     let body = docx_body(&document, &rels);
-    let images = collect_images(&files, "word/media/");
+    let mut warnings = Warnings::default();
+    let images = collect_images(&files, "word/media/", &mut warnings);
     let chapters = vec![chapter("document.xhtml", &title, &body, 0)];
-    let mut book = finish_book(title, creators, chapters, images, Vec::new());
+    let mut book = finish_book(title, creators, chapters, images, Vec::new(), warnings);
     book.toc = heading_toc(&book);
     Ok(book)
 }
@@ -438,9 +465,10 @@ pub(crate) fn odt_book(files: HashMap<String, Vec<u8>>, path: &Path) -> Result<B
         }
     }
     let body = odt_body(&content);
-    let images = collect_images(&files, "Pictures/");
+    let mut warnings = Warnings::default();
+    let images = collect_images(&files, "Pictures/", &mut warnings);
     let chapters = vec![chapter("content.xhtml", &title, &body, 0)];
-    let mut book = finish_book(title, creators, chapters, images, Vec::new());
+    let mut book = finish_book(title, creators, chapters, images, Vec::new(), warnings);
     book.toc = heading_toc(&book);
     Ok(book)
 }
@@ -632,12 +660,14 @@ pub(crate) fn xps_book(files: HashMap<String, Vec<u8>>, path: &Path) -> Result<B
     }
     let title = title_hint(path);
     let mut chapters = Vec::new();
-    let mut images = collect_images(&files, "Documents/");
+    let mut warnings = Warnings::default();
+    let mut images = collect_images(&files, "Documents/", &mut warnings);
     for (i, name) in page_names.iter().enumerate() {
         if crate::cancel::is_cancelled() {
             break;
         }
         let Some(xml) = xml_text(&files, name) else {
+            warnings.push(BookWarningKind::ChapterMissing, Some(name));
             continue;
         };
         let (mut body, svg) = xps_page_body(&xml);
@@ -646,6 +676,8 @@ pub(crate) fn xps_book(files: HashMap<String, Vec<u8>>, path: &Path) -> Result<B
                 let image_name = format!("xps-page-{}.svg", i + 1);
                 body = format!("<p><img src=\"{image_name}\" alt=\"\"/></p>{body}");
                 images.insert(image_name, svg);
+            } else {
+                warnings.push(BookWarningKind::LimitReached(Limit::ImageBytes), Some(name));
             }
         }
         chapters.push(chapter(
@@ -658,7 +690,14 @@ pub(crate) fn xps_book(files: HashMap<String, Vec<u8>>, path: &Path) -> Result<B
     if chapters.is_empty() {
         return Err(Error::missing("FixedPage content"));
     }
-    Ok(finish_book(title, Vec::new(), chapters, images, Vec::new()))
+    Ok(finish_book(
+        title,
+        Vec::new(),
+        chapters,
+        images,
+        Vec::new(),
+        warnings,
+    ))
 }
 
 fn xps_sources(xml: &str) -> Vec<String> {
@@ -1128,9 +1167,10 @@ fn open_rtf_unguarded(path: &Path) -> Result<Book> {
 /// The book of an RTF document held in memory. `path` only names the book
 /// when the document has no title.
 pub(crate) fn rtf_book(bytes: &[u8], path: &Path) -> Result<Book> {
-    let (title, creators, body, images) = parse_rtf(bytes, &title_hint(path));
+    let mut warnings = Warnings::default();
+    let (title, creators, body, images) = parse_rtf(bytes, &title_hint(path), &mut warnings);
     let chapters = vec![chapter("document.xhtml", &title, &body, 0)];
-    let mut book = finish_book(title, creators, chapters, images, Vec::new());
+    let mut book = finish_book(title, creators, chapters, images, Vec::new(), warnings);
     book.toc = heading_toc(&book);
     Ok(book)
 }
@@ -1155,6 +1195,7 @@ struct RtfCell {
 fn parse_rtf(
     bytes: &[u8],
     title_hint: &str,
+    warnings: &mut Warnings,
 ) -> (String, Vec<String>, String, HashMap<String, Vec<u8>>) {
     let text = String::from_utf8_lossy(bytes);
     let chars: Vec<char> = text.chars().collect();
@@ -1300,6 +1341,9 @@ fn parse_rtf(
                         "emf" | "wmf" => Some("svg"),
                         _ => None,
                     };
+                    if ext.is_none() && !pict_hex.is_empty() {
+                        warnings.push(BookWarningKind::ResourceUnsupported, None);
+                    }
                     if let Some(ext) = ext {
                         let hex: String =
                             pict_hex.chars().filter(|c| c.is_ascii_hexdigit()).collect();
@@ -1315,6 +1359,9 @@ fn parse_rtf(
                                     Some(d)
                                 }
                             });
+                            if data.as_ref().is_none_or(|d| d.is_empty()) {
+                                warnings.push(BookWarningKind::ResourceUnreadable, None);
+                            }
                             if let Some(data) = data.filter(|d| !d.is_empty()) {
                                 let duplicate_fallback = pict_fallback
                                     && last_shape_goal == Some((pict_width_goal, pict_height_goal));
@@ -1323,6 +1370,16 @@ fn parse_rtf(
                                 }
                                 // \shppict and \nonshppict carry the
                                 // same picture twice; keep one.
+                                if !duplicate_fallback
+                                    && data != last_image
+                                    && (images.len() >= MAX_IMAGES
+                                        || total_image_bytes + data.len() > MAX_TOTAL_IMAGE_BYTES)
+                                {
+                                    warnings.push(
+                                        BookWarningKind::LimitReached(Limit::ImageBytes),
+                                        None,
+                                    );
+                                }
                                 if !duplicate_fallback
                                     && data != last_image
                                     && images.len() < MAX_IMAGES
@@ -1363,6 +1420,15 @@ fn parse_rtf(
                                     }
                                 }
                             }
+                        } else {
+                            warnings.push(
+                                if hex.len() / 2 > MAX_ENTRY_BYTES {
+                                    BookWarningKind::LimitReached(Limit::EntryBytes)
+                                } else {
+                                    BookWarningKind::ResourceUnreadable
+                                },
+                                None,
+                            );
                         }
                     }
                     pict_hex.clear();
@@ -2961,7 +3027,7 @@ mod tests {
             hex(&emf),
             hex(&wmf)
         );
-        let (_, _, body, images) = parse_rtf(rtf.as_bytes(), "hint");
+        let (_, _, body, images) = parse_rtf(rtf.as_bytes(), "hint", &mut Warnings::default());
         assert_eq!(images.len(), 1, "{body}");
         assert!(images.keys().next().unwrap().ends_with(".svg"));
     }

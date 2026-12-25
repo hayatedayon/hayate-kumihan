@@ -256,6 +256,8 @@ impl Style {
 #[derive(Default)]
 struct Blocks {
     legacy: bool,
+    /// 分からない注記を捨てた
+    ignored: Unread,
     horizontal: bool,
     indent: usize,
     /// 折り返しの指定があれば、最初の行とは別に 2 行目からの字下げを持つ。
@@ -367,21 +369,28 @@ impl Previous {
 /// 作品の行を、章を作る部品に変える。
 #[cfg(test)]
 pub fn convert(lines: &[String]) -> Vec<Piece> {
-    convert_inner(lines, None, false)
+    convert_inner(lines, None, false).0
 }
 
 /// 挿絵や注記の対応を増やしても章の切り方と本文の位置を保つ。章の境界に使う従来の行も持つ。
+#[cfg(test)]
 pub fn convert_with_images(lines: &[String], images: &mut ImageSource<'_>) -> Vec<Piece> {
+    convert_reporting(lines, images).0
+}
+
+/// [`convert_with_images`] と、意味の分からない注記を捨てたかどうか。
+pub fn convert_reporting(lines: &[String], images: &mut ImageSource<'_>) -> (Vec<Piece>, Unread) {
     // どちらも source_line の昇順で 1 行につき高々 1 つの段落を出すので、
     // ハッシュ表を作らず先頭から突き合わせる。
     let mut originals = convert_inner(lines, None, true)
+        .0
         .into_iter()
         .filter_map(|piece| match piece {
             Piece::Paragraph(paragraph) => Some(paragraph),
             Piece::PageBreak => None,
         })
         .peekable();
-    let mut illustrated = convert_inner(lines, Some(images), false);
+    let (mut illustrated, ignored) = convert_inner(lines, Some(images), false);
     for piece in &mut illustrated {
         if let Piece::Paragraph(paragraph) = piece {
             while originals
@@ -402,14 +411,14 @@ pub fn convert_with_images(lines: &[String], images: &mut ImageSource<'_>) -> Ve
             paragraph.original = Some(Box::new(original));
         }
     }
-    illustrated
+    (illustrated, ignored)
 }
 
 fn convert_inner(
     lines: &[String],
     mut images: Option<&mut ImageSource<'_>>,
     legacy: bool,
-) -> Vec<Piece> {
+) -> (Vec<Piece>, Unread) {
     let mut blocks = Blocks {
         legacy,
         ..Default::default()
@@ -474,7 +483,7 @@ fn convert_inner(
         previous.push(&mut pieces, paragraph);
     }
 
-    pieces
+    (pieces, blocks.ignored)
 }
 
 /// `［＃「一」は中見出し］` on a line of its own names the line before it.
@@ -555,6 +564,8 @@ fn block_command(note: &str, blocks: &mut Blocks) -> Command {
             blocks.align_end = Some(end_indent(rest, blocks.legacy));
         } else if let Some(style) = style_of(rest, blocks.legacy) {
             blocks.styles.push(style);
+        } else {
+            blocks.ignored.add_block(note);
         }
         return Command::Handled;
     }
@@ -583,6 +594,8 @@ fn block_command(note: &str, blocks: &mut Blocks) -> Command {
             blocks.align_end = None;
         } else if let Some(style) = closing_style(rest, blocks.legacy) {
             blocks.styles.close(style);
+        } else {
+            blocks.ignored.add_block(note);
         }
         return Command::Handled;
     }
@@ -896,6 +909,8 @@ struct Flags {
     opened: OpenRanges,
     /// 前の行までに開いて、引き継がなかった装飾
     dropped: Dropped,
+    /// この行で捨てた、組版の指示の注記
+    ignored: Unread,
     /// `［＃割り注］` を開いて、まだ閉じていないもの
     warichu: Option<Warichu>,
 }
@@ -1118,6 +1133,7 @@ fn inline(line: &str, blocks: &mut Blocks, images: &mut Option<&mut ImageSource<
     for style in blocks.styles.styles.iter().rev() {
         builder.raw(style.tags().1);
     }
+    blocks.ignored.append(flags.ignored);
     // 前の行から引き継いだものはそのまま残し、この行で開いたものは上限まで足す。
     blocks.styles.dropped = flags.dropped;
     let (kept, opened) = still_open.split_at(carried);
@@ -1294,6 +1310,8 @@ fn apply_note(builder: &mut Builder<'_>, note: &str, flags: &mut Flags) {
     if let Some(rest) = note.strip_prefix("ここから") {
         if let Some(style) = style_of(rest, flags.legacy) {
             flags.opened.push(style, builder.len());
+        } else {
+            flags.ignored.add_block(note);
         }
         return;
     }
@@ -1310,6 +1328,8 @@ fn apply_note(builder: &mut Builder<'_>, note: &str, flags: &mut Flags) {
                     builder.wrap(from, builder.len(), &open, close);
                 }
             }
+        } else {
+            flags.ignored.add_block(note);
         }
         return;
     }
@@ -1359,6 +1379,8 @@ fn apply_note(builder: &mut Builder<'_>, note: &str, flags: &mut Flags) {
         } else if let Some(style) = style_of(tail, flags.legacy) {
             let (open, close) = style.tags();
             builder.wrap_last(target, &open, close);
+        } else {
+            flags.ignored.add(note);
         }
         return;
     }
@@ -1379,8 +1401,103 @@ fn apply_note(builder: &mut Builder<'_>, note: &str, flags: &mut Flags) {
             warichu.breaks.push(builder.len());
         }
         builder.content("<br />");
+    } else {
+        // ほかは、分からない注記。
+        flags.ignored.add(note);
     }
-    // ほかはすべて印刷したページについてのもので、見せるものは無い。
+}
+
+/// 読めずに捨てた、組版の指示の注記。同じ文は 1 回だけ、出た順に持つ。
+#[derive(Default)]
+pub struct Unread(Vec<String>);
+
+/// [`Unread`] が持つ数の上限。警告の一覧の上限より 1 つ多く、超えたことが分かる。
+const MAX_UNREAD_NOTES: usize = 257;
+
+/// [`Unread`] が持つ 1 つの注記の字数の上限。
+const MAX_UNREAD_CHARS: usize = 1_024;
+
+/// 組版の指示に出る語。これを含まない分からない注記は、印刷したページについてのもので、
+/// 見せるものは無い。
+const LAYOUT_WORDS: &[&str] = &[
+    "字下げ",
+    "字詰め",
+    "字上げ",
+    "字間",
+    "行間",
+    "地付き",
+    "地から",
+    "天から",
+    "天付き",
+    "折り返",
+    "中央",
+    "段組",
+    "横組",
+    "横書",
+    "縦中横",
+    "割り注",
+    "罫",
+    "囲み",
+    "窓",
+    "見出し",
+    "傍点",
+    "傍線",
+    "波線",
+    "二重線",
+    "太字",
+    "斜体",
+    "ゴシック",
+    "イタリック",
+    "大きな文字",
+    "小さな文字",
+    "大きい文字",
+    "小さい文字",
+    "文字サイズ",
+    "小書き",
+    "上付き",
+    "下付き",
+    "キャプション",
+];
+
+impl Unread {
+    /// 1 つの指示。組版の語が無ければ、何もしない。
+    fn add(&mut self, note: &str) {
+        if LAYOUT_WORDS.iter().any(|word| note.contains(word)) {
+            self.add_block(note);
+        }
+    }
+
+    /// `ここから…`・`…終わり` の指示。形から組版の指示と分かる。
+    fn add_block(&mut self, note: &str) {
+        if self.0.len() >= MAX_UNREAD_NOTES || is_remark(note) {
+            return;
+        }
+        let end = note
+            .char_indices()
+            .nth(MAX_UNREAD_CHARS)
+            .map_or(note.len(), |(at, _)| at);
+        let note = &note[..end];
+        if !self.0.iter().any(|held| held == note) {
+            self.0.push(note.to_string());
+        }
+    }
+
+    fn append(&mut self, other: Unread) {
+        for note in other.0 {
+            self.add_block(&note);
+        }
+    }
+
+    pub fn notes(&self) -> &[String] {
+        &self.0
+    }
+}
+
+/// 底本の字についての断り書きで、表示に使う指示ではないもの。
+fn is_remark(note: &str) -> bool {
+    ["ママ", "底本", "注記", "入力者"]
+        .iter()
+        .any(|word| note.contains(word))
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]

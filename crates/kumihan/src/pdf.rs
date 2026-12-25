@@ -27,9 +27,10 @@ use std::path::Path;
 
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
+use crate::book::Warnings;
 use crate::book::{
-    Book, Chapter, Cover, Error, FixedLayoutImage, FixedLayoutPage, Metadata, PublicationRendition,
-    Rendition, Result, TocEntry,
+    Book, BookWarningKind, Chapter, Cover, Error, FixedLayoutImage, FixedLayoutPage, Metadata,
+    PublicationRendition, Rendition, Result, TocEntry,
 };
 use crate::location::CharOffset;
 
@@ -2839,6 +2840,29 @@ fn page_fonts(doc: &Document, resources: Option<&Dictionary>) -> HashMap<String,
     fonts
 }
 
+/// The warning for an image that [`extract_image`] does not take out, or
+/// `None` when `obj` is not a picture: no image at all, or a stencil mask,
+/// which only says where to paint.
+fn undrawn_picture(doc: &Document, obj: &Object) -> Option<BookWarningKind> {
+    let Object::Stream(stream) = deref(doc, obj)? else {
+        return None;
+    };
+    let dict = &stream.dict;
+    if get(doc, dict, "Subtype").and_then(name_of).as_deref() != Some("Image")
+        || matches!(get(doc, dict, "ImageMask"), Some(Object::Boolean(true)))
+    {
+        return None;
+    }
+    let side = |name| get(doc, dict, name).and_then(int_of).unwrap_or(0).max(0) as u64;
+    Some(
+        if side("Width").saturating_mul(side("Height")) > MAX_IMAGE_PIXELS {
+            BookWarningKind::LimitReached(crate::Limit::EntryBytes)
+        } else {
+            BookWarningKind::ResourceUnsupported
+        },
+    )
+}
+
 /// Extract one image XObject as (bytes, media type, w, h).
 /// DCTDecode passes JPEG through; FlateDecode raw rasters are
 /// re-encoded as PNG. Other filters are skipped.
@@ -3087,6 +3111,7 @@ fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
     let mut total_text = 0usize;
     let mut total_image_bytes = 0usize;
     let mut image_only_pages = 0usize;
+    let mut warnings = Warnings::default();
 
     for (index, page_id) in page_ids.iter().enumerate() {
         crate::cancel::check()?;
@@ -3134,8 +3159,15 @@ fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
                 candidates = xobjects.iter().map(|(_, obj)| obj.clone()).collect();
             }
         }
+        // Why a picture of the page was not taken out, told only when
+        // the page is left with none.
+        let mut dropped = None;
         for obj in candidates.iter().take(256) {
-            if let Some(img) = extract_image(&doc, obj) {
+            let extracted = extract_image(&doc, obj);
+            if extracted.is_none() {
+                dropped = dropped.or_else(|| undrawn_picture(&doc, obj));
+            }
+            if let Some(img) = extracted {
                 let area = (img.2 as u64) * (img.3 as u64);
                 let best_area = best
                     .as_ref()
@@ -3145,6 +3177,9 @@ fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
                     best = Some(img);
                 }
             }
+        }
+        if let (None, Some(kind)) = (&best, dropped) {
+            warnings.push(kind, Some(&(index + 1).to_string()));
         }
         let has_raster = best.is_some();
         let mut img_tag = String::new();
@@ -3251,6 +3286,7 @@ fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
             .map(|image| Cover::new(image.href.clone(), image.media_type.clone()))
     });
     Ok(Book {
+        warnings: warnings.0,
         title,
         chapters,
         metadata,
@@ -3440,6 +3476,49 @@ mod tests {
             .as_bytes(),
         );
         out
+    }
+
+    #[test]
+    fn a_pdf_page_left_without_a_picture_is_told() {
+        let image = |extra: &str| {
+            format!("<< /Type /XObject /Subtype /Image {extra} /Length 1 >>\nstream\nx\nendstream")
+                .into_bytes()
+        };
+        let page = |images: &str| {
+            format!("<< /Type /Page /Parent 2 0 R /Resources << /XObject << {images} >> >> >>")
+                .into_bytes()
+        };
+        let small = "/Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray";
+        let objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 4 /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /MediaBox [0 0 100 100] >>"
+                .to_vec(),
+            page("/A 7 0 R"),
+            page("/B 8 0 R"),
+            page("/A 7 0 R /C 9 0 R"),
+            page("/D 10 0 R"),
+            image("/Width 1 /Height 1 /Filter /CCITTFaxDecode"),
+            image("/Width 1 /Height 1 /BitsPerComponent 1 /ImageMask true /Filter /CCITTFaxDecode"),
+            image(small),
+            image("/Width 100000 /Height 100000"),
+        ];
+        let bytes = assemble(&objects, "/Root 1 0 R");
+        let book = parse_pdf_book(&bytes, Path::new("a.pdf")).unwrap();
+        let told: Vec<_> = book
+            .warnings()
+            .iter()
+            .map(|warning| (warning.kind, warning.href.as_deref()))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (BookWarningKind::ResourceUnsupported, Some("1")),
+                (
+                    BookWarningKind::LimitReached(crate::Limit::EntryBytes),
+                    Some("4")
+                ),
+            ]
+        );
     }
 
     fn vector_pdf() -> Vec<u8> {

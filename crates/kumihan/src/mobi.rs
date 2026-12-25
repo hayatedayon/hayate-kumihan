@@ -13,8 +13,10 @@
 //! DRM-encrypted books are rejected with a clear error; no
 //! decryption is attempted.
 
+use crate::book::Warnings;
 use crate::book::{
-    Book, Chapter, Cover, Error, Metadata, PageProgressionDirection, Result, TocEntry,
+    Book, BookWarningKind, Chapter, Cover, Error, Metadata, PageProgressionDirection, Result,
+    TocEntry,
 };
 use crate::formats::escape_html;
 use crate::location::CharOffset;
@@ -894,7 +896,11 @@ fn other_record(head: &[u8]) -> Resource {
     }
 }
 
-fn collect_resources(db: &PalmDb, first_image: Option<usize>) -> ResourceMaps {
+fn collect_resources(
+    db: &PalmDb,
+    first_image: Option<usize>,
+    warnings: &mut Warnings,
+) -> ResourceMaps {
     let mut images = HashMap::new();
     let mut fonts = HashMap::new();
     let mut by_index: Vec<Option<String>> = Vec::new();
@@ -913,9 +919,22 @@ fn collect_resources(db: &PalmDb, first_image: Option<usize>) -> ResourceMaps {
         } else {
             None
         };
+        if image.is_none() && sniff_image_ext(record).is_some() {
+            warnings.push(
+                BookWarningKind::LimitReached(crate::Limit::EntryBytes),
+                Some(&resource_image_href(index, "img")),
+            );
+        }
+        if image.is_none() && font.is_none() && record.starts_with(b"FONT") {
+            warnings.push(BookWarningKind::ResourceUnreadable, None);
+        }
         let resource = if let Some(ext) = image {
             total_images += record.len();
             if total_images > MAX_TOTAL_IMAGE_BYTES {
+                warnings.push(
+                    BookWarningKind::LimitReached(crate::Limit::ImageBytes),
+                    Some(&resource_image_href(index, ext)),
+                );
                 break;
             }
             // recindex / kindle:embed indices are 1-based.
@@ -926,6 +945,7 @@ fn collect_resources(db: &PalmDb, first_image: Option<usize>) -> ResourceMaps {
         } else if let Some(font) = font {
             total_fonts += font.len();
             if total_fonts > MAX_TOTAL_FONT_BYTES {
+                warnings.push(BookWarningKind::LimitReached(crate::Limit::FontBytes), None);
                 break;
             }
             let href = format!("fonts/font{:05}.{}", index + 1, font_ext(&font));
@@ -1490,7 +1510,8 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
     };
     let is_kf8 = header.version >= 8 || header.skeleton_index.is_some();
     let facts = Facts::of(&header, fallback.as_ref(), title_hint);
-    let (images, fonts, images_by_index) = collect_resources(&db, facts.first_image);
+    let mut warnings = Warnings::default();
+    let (images, fonts, images_by_index) = collect_resources(&db, facts.first_image, &mut warnings);
     let flow = section_text(&db, base, &header)?;
     let mut book = Book {
         title: facts.title.clone(),
@@ -1499,6 +1520,7 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
         fonts,
         page_progression: facts.page_progression(),
         fixed_layout: facts.fixed_layout,
+        warnings: warnings.0,
         ..Default::default()
     };
     if let Some(Some(href)) = facts
@@ -1517,6 +1539,7 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
     if book.chapters.is_empty() {
         return Err(Error::missing("mobi chapters"));
     }
+    crate::html::warn_pictures_not_in_book(&mut book);
     if book.css.to_ascii_lowercase().contains("vertical-rl")
         || book.css.to_ascii_lowercase().contains("vertical-lr")
     {
@@ -1579,6 +1602,9 @@ fn build_mobi6(
         book.chapters.push(chapter);
     }
     if let Some(ncx) = header.ncx_index {
+        if parse_indx(db, base + ncx).is_err() {
+            book.warn(BookWarningKind::TocUnreadable, None);
+        }
         book.toc = ncx_toc(db, base + ncx, &book.chapters, &chapter_for_offset);
     }
     Ok(())
@@ -1726,6 +1752,9 @@ fn build_kf8(
         let chapter_for_offset = move |offset: usize| -> Option<usize> {
             starts.iter().rposition(|&s| s <= offset).or(Some(0))
         };
+        if parse_indx(db, base + ncx).is_err() {
+            book.warn(BookWarningKind::TocUnreadable, None);
+        }
         book.toc = ncx_toc(db, base + ncx, &book.chapters, &chapter_for_offset);
     }
     Ok(())

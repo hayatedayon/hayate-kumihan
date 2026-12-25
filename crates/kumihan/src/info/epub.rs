@@ -105,5 +105,6 @@ pub(super) fn read<R: Read + Seek>(
         chapter_count: (protection == Protection::Unprotected).then_some(chapters.len()),
         protection,
         renditions,
+        warnings: Vec::new(),
     })
 }

@@ -34,6 +34,7 @@ pub(crate) fn parse_fb2_book(xml: &str, title_hint: &str) -> Result<Book> {
 }
 
 fn fb2_book(xml: &str, title_hint: &str) -> Book {
+    let mut warnings = Warnings::default();
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(xml);
     let mut title = String::new();
@@ -55,6 +56,7 @@ fn fb2_book(xml: &str, title_hint: &str) -> Book {
     let mut binary_text = String::new();
     let mut paragraph: Option<String> = None;
 
+    let capped = std::cell::Cell::new(false);
     let finish_section = |chapters: &mut Vec<Chapter>,
                           toc: &mut Vec<TocEntry>,
                           html: &mut String,
@@ -63,6 +65,7 @@ fn fb2_book(xml: &str, title_hint: &str) -> Book {
             return;
         }
         if chapters.len() >= MAX_CHAPTERS {
+            capped.set(true);
             return;
         }
         let index = chapters.len();
@@ -236,10 +239,25 @@ fn fb2_book(xml: &str, title_hint: &str) -> Book {
                     }
                     "binary" => {
                         if let Some(id) = binary_id.take() {
-                            if let Some(bytes) = base64_decode(&binary_text) {
+                            // 長すぎる文字列は途中で切ってあるので、先に長さで見る。
+                            if binary_text.len() >= MAX_IMAGE_BYTES * 2 {
+                                warnings.push(
+                                    BookWarningKind::LimitReached(crate::Limit::EntryBytes),
+                                    Some(&id),
+                                );
+                            } else if let Some(bytes) =
+                                base64_decode(&binary_text).filter(|bytes| !bytes.is_empty())
+                            {
                                 if bytes.len() <= MAX_IMAGE_BYTES {
                                     binaries.insert(id, bytes);
+                                } else {
+                                    warnings.push(
+                                        BookWarningKind::LimitReached(crate::Limit::EntryBytes),
+                                        Some(&id),
+                                    );
                                 }
+                            } else {
+                                warnings.push(BookWarningKind::ResourceUnreadable, Some(&id));
                             }
                         }
                         binary_text.clear();
@@ -276,7 +294,11 @@ fn fb2_book(xml: &str, title_hint: &str) -> Book {
             .get(id)
             .map(|_| crate::book::Cover::new(id.clone(), "image/jpeg"))
     });
-    Book {
+    if capped.get() {
+        warnings.push(BookWarningKind::LimitReached(crate::Limit::Chapters), None);
+    }
+    let mut book = Book {
+        warnings: warnings.0,
         title: title.clone(),
         chapters,
         toc,
@@ -289,7 +311,9 @@ fn fb2_book(xml: &str, title_hint: &str) -> Book {
             ..Metadata::default()
         },
         ..Book::default()
-    }
+    };
+    crate::html::warn_pictures_not_in_book(&mut book);
+    book
 }
 
 /// Open an `.fbz`: a zip holding one FictionBook (`.fb2`)

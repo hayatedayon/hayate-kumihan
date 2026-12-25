@@ -170,6 +170,7 @@ fn markdown_book(markdown: &str, title_hint: &str) -> Book {
         ..Book::default()
     };
     book.toc = heading_toc(&book, "index.md");
+    crate::html::warn_pictures_not_in_book(&mut book);
     book
 }
 

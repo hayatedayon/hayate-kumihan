@@ -63,5 +63,6 @@ pub(super) fn read<R: Read + Seek>(
             Protection::Unprotected
         },
         renditions: found.rendition.into_iter().collect(),
+        warnings: Vec::new(),
     }))
 }

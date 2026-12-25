@@ -168,6 +168,7 @@ pub(crate) fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Resu
     let mut css = String::new();
     let mut rewrites: Vec<(String, String)> = Vec::new();
     let mut total_image_bytes = 0usize;
+    let mut warnings = Warnings::default();
     for (index, part) in parts.iter().enumerate() {
         if part.content_type.starts_with("image/")
             && part.body.len() <= MAX_IMAGE_BYTES
@@ -188,7 +189,22 @@ pub(crate) fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Resu
                 rewrites.push((format!("cid:{id}"), name.clone()));
             }
             images.insert(name, part.body.clone());
-        } else if part.content_type == "text/css" && css.len() < 16 * 1024 * 1024 {
+        } else if part.content_type.starts_with("image/") {
+            let limit = if part.body.len() > MAX_IMAGE_BYTES {
+                crate::Limit::EntryBytes
+            } else {
+                crate::Limit::ImageBytes
+            };
+            warnings.push(
+                BookWarningKind::LimitReached(limit),
+                part.location.as_deref(),
+            );
+        } else if part.content_type == "text/css" && css.len() >= 16 * 1024 * 1024 {
+            warnings.push(
+                BookWarningKind::LimitReached(crate::Limit::CssBytes),
+                part.location.as_deref(),
+            );
+        } else if part.content_type == "text/css" {
             css.push_str(&decode_charset(&part.body, part.charset.as_deref()));
             css.push('\n');
         }
@@ -211,6 +227,10 @@ pub(crate) fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Resu
             continue;
         }
         if chapters.len() >= MAX_CHAPTERS {
+            warnings.push(
+                BookWarningKind::LimitReached(crate::Limit::Chapters),
+                part.location.as_deref(),
+            );
             break;
         }
         let html = rewrite(&decode_charset(&part.body, part.charset.as_deref()));
@@ -232,6 +252,7 @@ pub(crate) fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Resu
     }
     let title = title.unwrap_or_else(|| title_hint.to_string());
     let mut book = Book {
+        warnings: warnings.0,
         title: title.clone(),
         chapters,
         images: crate::book::shared_images(images),
@@ -243,6 +264,7 @@ pub(crate) fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Resu
         ..Book::default()
     };
     book.toc = heading_toc(&book, "page1.html");
+    crate::html::warn_pictures_not_in_book(&mut book);
     Ok(book)
 }
 

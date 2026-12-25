@@ -179,6 +179,8 @@ impl PageProgressionDirection {
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct Book {
+    /// What making the book left out. See [`Book::warnings`].
+    pub(crate) warnings: Vec<BookWarning>,
     /// Title of the book.
     pub title: String,
     /// The chapters in reading order.
@@ -367,6 +369,166 @@ pub struct PublicationRendition {
     pub selected: bool,
 }
 
+/// The most warnings a book keeps from its opening, not counting the one that
+/// says there were more.
+const MAX_BOOK_WARNINGS: usize = 256;
+
+/// The most chars of a path a warning keeps.
+const MAX_WARNING_HREF_CHARS: usize = 1_024;
+
+/// Something that making a book left out or could not read. The book is made
+/// all the same, without it. See [`Book::warnings`].
+///
+/// `Display` gives a message for logs, in English.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BookWarning {
+    /// What the warning is about.
+    pub kind: BookWarningKind,
+    /// The path inside the book of what was left out or could not be read, or
+    /// another name it goes by there, when the warning is about one thing: for
+    /// a PDF the number of the page, and for
+    /// [`BookWarningKind::AnnotationIgnored`] the annotation. It is cut at
+    /// 1,024 chars.
+    ///
+    /// The book chooses this text. It can hold control characters and the
+    /// ones that change the direction of writing, so make it safe before
+    /// showing or logging it, and a log or a report sent elsewhere carries
+    /// pieces of the book with it. The message holds it too.
+    pub href: Option<String>,
+}
+
+impl std::fmt::Display for BookWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::Limit;
+        f.write_str(match self.kind {
+            BookWarningKind::LimitReached(Limit::FontBytes) => {
+                "font left out at the size limit of fonts"
+            }
+            BookWarningKind::LimitReached(Limit::CssBytes) => {
+                "style sheets left out at the size limit of style sheets"
+            }
+            BookWarningKind::LimitReached(Limit::ImageBytes) => {
+                "picture left out at the size limit of pictures"
+            }
+            BookWarningKind::LimitReached(Limit::EntryBytes) => {
+                "left out, being larger than one file of a book may be"
+            }
+            BookWarningKind::LimitReached(Limit::Chapters) => {
+                "chapters left out at the limit of chapters"
+            }
+            BookWarningKind::LimitReached(Limit::MediaOverlays) => {
+                "read-aloud left out at the limit"
+            }
+            BookWarningKind::LimitReached(Limit::StyleSheets) => {
+                "style sheets left out at the limit of their number or depth"
+            }
+            BookWarningKind::LimitReached(Limit::TocEntries) => {
+                "entries of the table of contents left out at the limit"
+            }
+            BookWarningKind::LimitReached(_) => "left out at a limit",
+            BookWarningKind::ChapterMissing => "chapter is not in the book",
+            BookWarningKind::ResourceMissing => "resource is not in the book",
+            BookWarningKind::ResourceUnreadable => "resource could not be read",
+            BookWarningKind::ResourceUnsupported => "resource of a kind that is not read",
+            BookWarningKind::StyleSheetSkipped => "style sheet could not be read",
+            BookWarningKind::TocUnreadable => "table of contents could not be read",
+            BookWarningKind::TocTargetMissing => "entry of the contents leads nowhere",
+            BookWarningKind::AnnotationIgnored => "annotation not understood",
+            BookWarningKind::MoreWarnings => "there were more warnings than are kept",
+        })?;
+        match &self.href {
+            Some(href) => write!(f, ": {href}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// What a [`BookWarning`] is about.
+///
+/// New kinds may be added in a minor release, so a `match` needs a wildcard
+/// arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum BookWarningKind {
+    /// Something that the book can be read without was left out at a limit.
+    /// The [`Limit`](crate::Limit) says which one.
+    LimitReached(crate::Limit),
+    /// The reading order names a chapter that the book does not hold. It is
+    /// left out of the chapters.
+    ChapterMissing,
+    /// The book names an image, a font or a style sheet that it does not hold.
+    ResourceMissing,
+    /// A chapter, an image, a font or another part of the book could not be
+    /// read, and is left out.
+    ResourceUnreadable,
+    /// A part of the book is of a kind this library does not read, such as a
+    /// picture format it does not know, and is left out.
+    ResourceUnsupported,
+    /// A style sheet that a chapter links or imports could not be read, so the
+    /// chapter is typeset without it.
+    StyleSheetSkipped,
+    /// The table of contents is declared, but could not be read, so the book
+    /// has none.
+    TocUnreadable,
+    /// An entry of the table of contents or of another list of links leads to
+    /// no chapter. The entry is kept. An entry of the contents that names a
+    /// document outside the reading order counts too.
+    TocTargetMissing,
+    /// An annotation of an Aozora Bunko text was not understood, and has no
+    /// effect.
+    AnnotationIgnored,
+    /// More was left out than the list holds. It is the last warning.
+    MoreWarnings,
+}
+
+/// The warnings of a book being made: at most 256, each said once, and one
+/// more that says there were others.
+#[derive(Default)]
+pub(crate) struct Warnings(pub(crate) Vec<BookWarning>);
+
+impl Book {
+    /// Adds a warning to a book that is already made.
+    #[allow(dead_code)] // 形式の feature がどれも無いと、呼ぶ所が無い
+    pub(crate) fn warn(&mut self, kind: BookWarningKind, href: Option<&str>) {
+        let mut warnings = Warnings(std::mem::take(&mut self.warnings));
+        warnings.push(kind, href);
+        self.warnings = warnings.0;
+    }
+}
+
+impl Warnings {
+    pub(crate) fn push(&mut self, kind: BookWarningKind, href: Option<&str>) {
+        if self.0.len() > MAX_BOOK_WARNINGS {
+            return;
+        }
+        let href = href.map(
+            |href| match href.char_indices().nth(MAX_WARNING_HREF_CHARS) {
+                Some((end, _)) => &href[..end],
+                None => href,
+            },
+        );
+        if self
+            .0
+            .iter()
+            .any(|w| w.kind == kind && w.href.as_deref() == href)
+        {
+            return;
+        }
+        if self.0.len() == MAX_BOOK_WARNINGS {
+            self.0.push(BookWarning {
+                kind: BookWarningKind::MoreWarnings,
+                href: None,
+            });
+            return;
+        }
+        self.0.push(BookWarning {
+            kind,
+            href: href.map(str::to_string),
+        });
+    }
+}
+
 /// Options for opening a book and for reading its facts: which rendition to
 /// open, limits on what a book may hold and how large a cover to read.
 #[derive(Debug, Clone, Default)]
@@ -411,6 +573,10 @@ pub struct OpenOptions {
     /// The largest number of bytes the chapter documents may hold in all.
     pub max_total_chapter_bytes: Option<u64>,
     /// The largest number of bytes the fonts embedded in a book may hold in all.
+    /// Unlike the other limits it does not refuse the book: a font that would
+    /// go past it is not used, and the book says so in
+    /// [`Book::warnings`]. An EPUB counts its fonts in the order of its
+    /// manifest, every other format in the order of their names.
     pub max_total_font_bytes: Option<u64>,
     /// The largest cover image [`open_info`](OpenOptions::open_info) reads, at
     /// most 16 MiB, which is what `None` (the default) keeps. A larger cover is
@@ -597,6 +763,26 @@ impl OpenOptions {
     pub fn open_bytes(&self, bytes: &[u8], format: crate::formats::Format) -> Result<Book> {
         crate::book::guard(|| crate::formats::open_bytes_with(bytes, format, self))
     }
+
+    /// Open a book from a reader, such as a file the caller opened or one kept
+    /// by a storage service. The book is read from its beginning, wherever the
+    /// reader is, and the result is that of
+    /// [`open_bytes`](OpenOptions::open_bytes) on its bytes.
+    ///
+    /// EPUB, CBZ and CB7 are read by seeking within the reader. Every other
+    /// format is read into memory whole before it is opened, up to the file
+    /// size limit of its format, and 1 GiB where it has none. For now the book
+    /// does not keep the reader: it has been read and dropped when this
+    /// returns. A read or a seek of the reader that fails makes the opening
+    /// fail with [`ErrorKind::Io`](crate::ErrorKind::Io), rather than give a
+    /// book with parts left out.
+    pub fn open_reader<R: std::io::Read + std::io::Seek + Send + 'static>(
+        &self,
+        reader: R,
+        format: crate::formats::Format,
+    ) -> Result<Book> {
+        crate::book::guard(|| crate::formats::open_reader_with(reader, format, self))
+    }
 }
 
 /// One EPUB 2 `<guide><reference>` entry.
@@ -698,6 +884,17 @@ impl Book {
             book.format = Some(crate::formats::Format::Html);
             Ok(book)
         })
+    }
+
+    /// What making the book left out or could not read, in the order it was
+    /// met. The list does not change afterwards. It holds at most 256
+    /// warnings, each said once, followed by one of kind
+    /// [`BookWarningKind::MoreWarnings`] when there were others.
+    ///
+    /// The book chooses the names in the warnings. See
+    /// [`BookWarning::href`] before showing, logging or sending them.
+    pub fn warnings(&self) -> &[BookWarning] {
+        &self.warnings
     }
 
     /// The bibliographic facts of the book, the same [`BookInfo`](crate::BookInfo)
@@ -1321,6 +1518,25 @@ pub(crate) fn read_entry<R: Read + Seek>(
     Ok(buf)
 }
 }
+cfg_zip! {
+
+/// Why the entry `name` could not be read, when the most that is read of it is
+/// `cap` bytes.
+pub(crate) fn unread_kind<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+    cap: u64,
+) -> BookWarningKind {
+    if zip.index_for_name(name).is_none() {
+        BookWarningKind::ResourceMissing
+    } else if zip.by_name(name).is_ok_and(|file| file.size() > cap) {
+        BookWarningKind::LimitReached(crate::Limit::EntryBytes)
+    } else {
+        BookWarningKind::ResourceUnreadable
+    }
+}
+}
+
 cfg_zip! {
 
 pub(crate) fn read_resource<R: Read + Seek>(

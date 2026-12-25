@@ -37,8 +37,9 @@
 //! table gets a fresh unified ID per fragment, so unnamed
 //! symbols from different fragments are never conflated.
 
+use crate::book::Warnings;
 use crate::book::{
-    Book, Chapter, Cover, Error, FixedLayoutImage, FixedLayoutPage, Metadata,
+    Book, BookWarningKind, Chapter, Cover, Error, FixedLayoutImage, FixedLayoutPage, Metadata,
     PageProgressionDirection, PageSpreadSide, PublicationRendition, Rendition, Result, TocEntry,
     MAX_TOC_ENTRIES,
 };
@@ -89,6 +90,8 @@ const T_BOOK_NAVIGATION: u64 = 389;
 /// navigation entity names by symbol.
 const T_NAV_CONTAINER: u64 = 391;
 const T_BC_RAW_MEDIA: u64 = 417;
+/// bcRawFont: the bytes of an embedded font, not Ion.
+const T_BC_RAW_FONT: u64 = 418;
 const T_BOOK_METADATA: u64 = 490;
 const T_DOCUMENT_DATA: u64 = 538;
 
@@ -376,6 +379,8 @@ impl<'a> IonParser<'a> {
                 8 => f64::from_be_bytes(payload.try_into().unwrap_or([0; 8])),
                 _ => return Err(Error::missing("ion float length")),
             }),
+            // 長さ 0 の decimal は 0（指数も係数も省く）。
+            5 if len == 0 => Ion::Float(0.0),
             5 => {
                 // Decimal: VarInt exponent, then a signed
                 // coefficient as an Int field (sign bit plus
@@ -1810,8 +1815,9 @@ fn read_head<R: Read + Seek>(
 
 /// The entity types whose content does not mark the book fixed layout: those
 /// [`build_book`] reads for something else.
-const TYPES_WITHOUT_LAYOUT_MARK: [u64; 13] = [
+const TYPES_WITHOUT_LAYOUT_MARK: [u64; 14] = [
     T_BC_RAW_MEDIA,
+    T_BC_RAW_FONT,
     T_BOOK_METADATA,
     T_METADATA,
     T_DOCUMENT_DATA,
@@ -1945,16 +1951,22 @@ fn build_book(
     let mut navigation: Option<Ion> = None;
     let mut nav_containers: HashMap<u64, Ion> = HashMap::new();
     let mut total_text = 0usize;
+    let mut warnings = Warnings::default();
 
     for entity in entities {
         if entity.typ == T_BC_RAW_MEDIA {
             raw_media.insert(entity.id, &entity.data);
             continue;
         }
+        // Embedded fonts are not used yet; their bytes are not Ion.
+        if entity.typ == T_BC_RAW_FONT {
+            continue;
+        }
         let Payload::Bytes(data) = &entity.data else {
             continue;
         };
         let Ok(value) = parse_ion(data) else {
+            warnings.push(BookWarningKind::ResourceUnreadable, None);
             continue;
         };
         match entity.typ {
@@ -2122,6 +2134,7 @@ fn build_book(
             .and_then(|id| raw_media.get(id))
             .copied()
         else {
+            warnings.push(BookWarningKind::ResourceMissing, Some(location));
             continue;
         };
         if media_head(source, media, 5)?.starts_with(b"%PDF-")
@@ -2135,6 +2148,10 @@ fn build_book(
             continue;
         }
         if media.len() > MAX_IMAGE_BYTES {
+            warnings.push(
+                BookWarningKind::LimitReached(crate::Limit::EntryBytes),
+                Some(location),
+            );
             continue;
         }
         total_image += media.len();
@@ -2200,6 +2217,8 @@ fn build_book(
             .get(section_name)
             .and_then(|story| storylines.get(story))
         else {
+            let name = symbols.get(section_name).map(String::as_str);
+            warnings.push(BookWarningKind::ChapterMissing, name);
             continue;
         };
         let name = symbols
@@ -2302,7 +2321,10 @@ fn build_book(
                     let container = match container.as_symbol() {
                         Some(id) => match nav_containers.get(&id) {
                             Some(found) => found,
-                            None => continue,
+                            None => {
+                                warnings.push(BookWarningKind::TocUnreadable, None);
+                                continue;
+                            }
                         },
                         None => container,
                     };
@@ -2317,6 +2339,7 @@ fn build_book(
         }
     }
     book.toc = toc;
+    book.warnings = warnings.0;
 
     if fixed_layout {
         book.fixed_layout = true;
@@ -4297,6 +4320,116 @@ mod tests {
         data.truncate(21);
         data.extend(payload);
         (id, typ, data)
+    }
+
+    /// Two sections of one line each in the reading order, the second
+    /// without a storyline, with `extra` entities.
+    fn book_that_drops(extra: Vec<(u64, u64, Vec<u8>)>) -> Vec<u8> {
+        let mut entities = vec![
+            entity(
+                348,
+                T_METADATA,
+                ion_struct(&[(
+                    F_READING_ORDERS,
+                    ion_list(&[ion_struct(&[(
+                        F_SECTIONS,
+                        ion_list(&[ion_sym(852), ion_sym(856)]),
+                    )])]),
+                )]),
+            ),
+            entity(
+                852,
+                T_SECTION,
+                ion_struct(&[
+                    (F_SECTION_NAME, ion_sym(852)),
+                    (
+                        F_PAGE_TEMPLATES,
+                        ion_list(&[ion_struct(&[(F_STORY_NAME, ion_sym(853))])]),
+                    ),
+                ]),
+            ),
+            entity(
+                853,
+                T_STORYLINE,
+                ion_struct(&[
+                    (F_STORY_NAME, ion_sym(853)),
+                    (
+                        F_CONTENT_LIST,
+                        ion_list(&[ion_struct(&[
+                            (F_TYPE, ion_sym(SYM_TEXT)),
+                            (
+                                F_CONTENT,
+                                ion_struct(&[(F_NAME, ion_sym(854)), (F_INDEX, ion_int(0))]),
+                            ),
+                        ])]),
+                    ),
+                ]),
+            ),
+            entity(
+                854,
+                T_CONTENT,
+                ion_struct(&[
+                    (F_NAME, ion_sym(854)),
+                    (F_CONTENT_LIST, ion_list(&[ion_str("本文")])),
+                ]),
+            ),
+        ];
+        entities.extend(extra);
+        container(
+            &["c0", "story_c0", "content_1", "s1", "c1"],
+            entities,
+            false,
+        )
+    }
+
+    fn warned(book: &Book) -> Vec<(BookWarningKind, Option<&str>)> {
+        book.warnings()
+            .iter()
+            .map(|warning| (warning.kind, warning.href.as_deref()))
+            .collect()
+    }
+
+    #[test]
+    fn what_a_kfx_book_does_not_hold_is_told() {
+        let (id, _, mut unreadable) = entity(857, T_STYLE, Vec::new());
+        unreadable.truncate(21);
+        unreadable.extend([0xde, 0x99]);
+        let book = parse_kfx_book(&book_that_drops(vec![
+            (id, T_STYLE, unreadable),
+            resource_entity(858, "no-such-media", "image/png"),
+            entity(
+                348,
+                T_BOOK_NAVIGATION,
+                ion_list(&[ion_struct(&[(F_NAV_CONTAINERS, ion_list(&[ion_sym(859)]))])]),
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(
+            warned(&book),
+            [
+                (BookWarningKind::ResourceUnreadable, None),
+                (BookWarningKind::ResourceMissing, Some("no-such-media")),
+                (BookWarningKind::ChapterMissing, Some("c1")),
+                (BookWarningKind::TocUnreadable, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_bytes_of_an_embedded_font_are_not_warned_about() {
+        let (id, _, mut font) = entity(857, T_BC_RAW_FONT, Vec::new());
+        font.truncate(21);
+        font.extend(*b"OTTO\0\x01\0\0");
+        let book = parse_kfx_book(&book_that_drops(vec![(id, T_BC_RAW_FONT, font)])).unwrap();
+        assert_eq!(
+            warned(&book),
+            [(BookWarningKind::ChapterMissing, Some("c1"))]
+        );
+    }
+
+    #[test]
+    fn a_decimal_of_no_bytes_is_zero() {
+        assert_eq!(parse_ion(&[0x50]).unwrap(), Ion::Float(0.0));
     }
 
     /// A real, decodable PNG of the given size, so a size

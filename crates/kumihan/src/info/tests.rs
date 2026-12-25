@@ -5,8 +5,9 @@ use super::*;
 use crate::{open_bytes, ErrorKind};
 
 /// `open_info` says what opening the book says. The differences are a writing
-/// direction that `open_info` leaves unknown, and the chapters of a MOBI or KFX
-/// book, which only the conversion counts.
+/// direction that `open_info` leaves unknown, the chapters of a MOBI or KFX
+/// book, which only the conversion counts, and the warnings of an opening,
+/// which a reading in part does not come to.
 pub(crate) fn assert_same_facts(fast: &BookInfo, opened: &BookInfo, what: &str) {
     let mut fast = fast.clone();
     // What the fast reading does not know is left out; what it says must agree.
@@ -18,6 +19,9 @@ pub(crate) fn assert_same_facts(fast: &BookInfo, opened: &BookInfo, what: &str) 
     }
     if matches!(fast.format, Some(Format::Mobi | Format::Kfx)) && fast.chapter_count.is_none() {
         fast.chapter_count = opened.chapter_count;
+    }
+    if fast.warnings.is_empty() {
+        fast.warnings = opened.warnings.clone();
     }
     assert_eq!(&fast, opened, "{what}");
 }
@@ -304,9 +308,17 @@ mod zips {
             r#"<item id="f" href="f.ttf" media-type="font/ttf"/></manifest>"#,
         );
         let bytes = epub_with(&opf, &[("OEBPS/f.ttf", &[0u8; 100])]);
-        for (what, options) in limited(1) {
+        let [chapters, chapter_bytes, image_bytes, (_, font_bytes)] = limited(1);
+        for (what, options) in [chapters, chapter_bytes, image_bytes] {
             over(options.open_bytes(&bytes, Format::Epub), what);
         }
+        // A font past its limit is left out; the book opens without it.
+        let book = font_bytes.open_bytes(&bytes, Format::Epub).unwrap();
+        assert!(book.fonts.is_empty());
+        assert_eq!(
+            book.warnings()[0].kind,
+            crate::BookWarningKind::LimitReached(crate::Limit::FontBytes)
+        );
         for (what, options) in limited(u64::MAX) {
             let book = options.open_bytes(&bytes, Format::Epub).expect(what);
             assert_eq!(book.chapters.len(), 2, "{what}");

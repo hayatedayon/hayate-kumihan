@@ -202,5 +202,6 @@ pub(crate) fn html_book(html: &str, title_hint: &str) -> Book {
         ..Book::default()
     };
     book.toc = heading_toc(&book, "index.html");
+    crate::html::warn_pictures_not_in_book(&mut book);
     book
 }
