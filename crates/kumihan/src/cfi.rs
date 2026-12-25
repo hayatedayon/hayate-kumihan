@@ -1277,13 +1277,28 @@ impl ChapterMap {
         let next = self
             .counted
             .partition_point(|&i| self.segments[i].plain_start < offset);
-        if let Some(&i) = self.counted.get(next) {
-            let segment = &self.segments[i];
+        // An element's path leads to the first character in it, so the end of a table cell
+        // or a break behind other content of its element would lead back: such a segment
+        // is passed over for the next one.
+        let passed = next
+            .checked_sub(1)
+            .map(|previous| self.segments[self.counted[previous]].order);
+        let ahead = self.counted[next..]
+            .iter()
+            .map(|&i| &self.segments[i])
+            .find(|s| s.is_text() || passed.is_none_or(|passed| passed < s.order));
+        if let Some(segment) = ahead {
             return if segment.is_text() {
                 self.text_components(segment, 0)
             } else {
                 self.path_of(segment)
             };
+        }
+        // Only such segments are left: the end of the body stands behind them.
+        if next < self.counted.len() {
+            if let Some(end) = self.end_of_body() {
+                return end;
+            }
         }
         match self.counted.last().map(|&i| &self.segments[i]) {
             Some(segment) if segment.is_text() => self.text_components(segment, segment.plain_len),
@@ -2761,5 +2776,72 @@ mod tests {
             kind_of(&book, "epubcfi(/6/4!/4/2!/4/2:0)"),
             ErrorKind::NotFound
         );
+    }
+
+    /// Chapters with characters that the DOM does not hold, to take every
+    /// position of back and forth.
+    const UNWRITTEN: &[&str] = &[
+        "<table><tr><td><p>あ</p></td><td>い</td></tr></table>",
+        "<table><tr><td>あ<br/></td><td>い</td></tr></table>",
+        "<table><tr><td><div><p>あ</p></div></td><td></td><td>う</td></tr></table><p>後</p>",
+        "<table><tr><td></td><td></td></tr><tr><td><table><tr><td><p>内</p></td></tr></table></td><td>外</td></tr></table>",
+        "<p>前</p><table><tr><td><ul><li>一</li><li>二</li></ul></td></tr></table>",
+        "<p>a<br/>b<br/></p><hr/><p><br/></p><p><img src=\"x.png\"/></p><p></p><p>c</p>",
+        "<p>前<math><mfrac><mi>a</mi><mn>2</mn></mfrac></math></p><p>後</p>",
+        "<ul><li><p>あ</p></li><li>い<ol><li>う</li></ol></li></ul><blockquote><p>え</p></blockquote>",
+        "<p><q>引</q>と<ruby>漢<rt>かん</rt></ruby></p><table><tr><td><hr/></td><td><img src=\"x.png\"/></td></tr></table>",
+    ];
+
+    /// Whether `from` and `to` name the same place to look at: nothing but the
+    /// breaks and blanks that the DOM does not hold stands between them.
+    fn same_look(plain: &[char], from: usize, to: usize) -> bool {
+        from <= to && plain[from..to].iter().all(|c| c.is_whitespace())
+    }
+
+    #[test]
+    fn every_position_comes_back_to_itself_or_to_the_same_look_behind_it() {
+        let mut bad = Vec::new();
+        for body in UNWRITTEN {
+            let book = BookParts {
+                chapters: vec![ChapterPart {
+                    href: "c.xhtml".to_string(),
+                    xhtml: format!("<html><body>{body}</body></html>"),
+                    linear: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+            .into_book();
+            let plain: Vec<char> = chapter_plain_text(&book.chapters[0]).chars().collect();
+            let cfi = book.chapter_cfi(0).unwrap();
+            // Positions inside a formula move on to what follows it.
+            let formula = |offset: usize| cfi.map.formula_around(offset).is_some();
+            let same = |offset: usize, back: usize| {
+                same_look(&plain, offset, back) || (formula(offset) && back > offset)
+            };
+            for offset in 0..=plain.len() {
+                let at = CharOffset::new(offset);
+                for written in [cfi.cfi_for(at), cfi.cfi_with_text(at, 16)] {
+                    let written = written.unwrap();
+                    let back = cfi.resolve(&written).unwrap().get();
+                    if !same(offset, back) {
+                        bad.push(format!("{body}: {offset} -> {back} {written}"));
+                    }
+                }
+            }
+            for start in 0..=plain.len() {
+                for end in start..=plain.len() {
+                    let range = TextRange::new(CharOffset::new(start), CharOffset::new(end));
+                    let written = cfi.cfi_for_range(range).unwrap();
+                    let back = cfi.resolve_range(&written).unwrap();
+                    let (a, b) = (back.start().get(), back.end().get());
+                    let start_ok = same(start, a) || (formula(start) && a < start);
+                    if !(start_ok && same(end, b)) {
+                        bad.push(format!("{body}: {start}..{end} -> {a}..{b} {written}"));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} bad\n{}", bad.len(), bad.join("\n"));
     }
 }
