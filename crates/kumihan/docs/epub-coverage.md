@@ -129,7 +129,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | direction: rtl | 対応済み | text-alignのstart/endを反転して配置 |
 | min/max-width/height、width/height | 対応済み | 表・画像 |
 | border-radius、text-decoration-style、object-fit | 対応済み | 角丸描画、波線・破線・点線・二重線と装飾色・太さ、object-fit/positionの切り抜き・レターボックス |
-| @media / @supports | 対応済み | ページ寸法・向き・縦横比・解像度等で評価。supportsは実装済みプロパティで判定 |
+| @media / @supports | 対応済み | ページ寸法・向き・縦横比・解像度等で評価。`prefers-color-scheme` は `LayoutSettings::color_scheme`（既定は light）で答える。supportsは実装済みプロパティで判定 |
 | @import・外部url() | 対象外 | 外部取得をしない設計。内部参照のみ |
 | アニメーション/トランジション | 対象外 | 方針としてデータ公開はしない。静的組版では最終状態で表示 |
 | flex/gridレイアウト | 対応済み | flex方向・折り返し・justify/align・grow/shrink・order・gap、gridのfr/%/auto/repeat/minmax・span。縦書き本では軸を転置 |

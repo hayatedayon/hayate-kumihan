@@ -55,6 +55,8 @@ mod han_weights_tests;
 // この指定は満たされなくなり、警告で知らせる。
 #[cfg(test)]
 mod ceilings_tests;
+#[cfg(test)]
+mod color_scheme_tests;
 mod east_asian_width;
 #[cfg_attr(
     not(any(test, fuzzing)),
@@ -4900,6 +4902,7 @@ fn page_rule_context<'a>(
         line_height: 1.8,
         root_line_height: 1.8,
         abs_scale: settings.font_size / 16.0,
+        color_scheme: settings.color_scheme,
         match_work: Some(match_work),
     }
 }
@@ -11233,7 +11236,7 @@ pub(crate) fn hidden_ranges_of(
         None => book.is_vertical(),
     };
     let line_height = if vertical { 1.9 } else { 1.8 };
-    // 表示の有無を左右するのは、ページの大きさ（`@media`）と、指定の重なりだけ。
+    // 表示の有無を左右するのは、ページの大きさと配色（`@media`）、指定の重なりだけ。
     let resolve_ctx = ResolveContext {
         root_font_size: settings.font_size,
         rem_font_size: settings.font_size,
@@ -11243,6 +11246,7 @@ pub(crate) fn hidden_ranges_of(
         line_height,
         root_line_height: line_height,
         abs_scale: settings.font_size / 16.0,
+        color_scheme: settings.color_scheme,
         match_work: Some(&state.match_work_left),
     };
     let root_default = std::rc::Rc::new(ComputedStyle {
@@ -11466,6 +11470,7 @@ fn layout_chapters_inner(
         line_height: if vertical { 1.9 } else { 1.8 },
         root_line_height: if vertical { 1.9 } else { 1.8 },
         abs_scale: settings.font_size / 16.0,
+        color_scheme: settings.color_scheme,
         match_work: Some(&run.state.match_work_left),
     };
     let body_path = [ElemRef::new("html"), ElemRef::bare("body")];

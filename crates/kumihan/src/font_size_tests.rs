@@ -28,6 +28,7 @@ fn ctx(f: f32) -> ResolveContext<'static> {
         line_height: 1.8,
         root_line_height: 1.8,
         abs_scale: f / 16.0,
+        color_scheme: crate::ColorScheme::Light,
         match_work: None,
     }
 }

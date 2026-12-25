@@ -654,6 +654,19 @@ impl GenericFamily {
     ];
 }
 
+/// Which colour scheme of the book and of
+/// [`LayoutSettings::user_css`] is used, set in
+/// [`LayoutSettings::color_scheme`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum ColorScheme {
+    /// The colours a book gives for a light screen.
+    #[default]
+    Light,
+    /// The colours a book gives for a dark screen.
+    Dark,
+}
+
 /// The side of a page in a two-page view
 /// ([`LayoutSettings::first_page_side`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1004,6 +1017,22 @@ pub struct LayoutSettings {
     /// Theme page background colour (RGBA), carried on each
     /// [`Page`] for the renderer. `None` keeps CSS/white.
     pub background_color: Option<Color>,
+    /// The answer to the `prefers-color-scheme` media feature, in the style
+    /// sheets of the book and in [`user_css`](LayoutSettings::user_css). With
+    /// [`ColorScheme::Dark`], a book that has colours of its own for a dark
+    /// screen is drawn with them. It does not change a book that has none:
+    /// set [`text_color`](LayoutSettings::text_color) and
+    /// [`background_color`](LayoutSettings::background_color) for that. As under
+    /// the light scheme, `background_color` wins over the page background the
+    /// book picks, and `text_color` wins over the text colours of the book
+    /// when [`override_css_color`](LayoutSettings::override_css_color) is set.
+    ///
+    /// With [`ColorScheme::Dark`] the colours a book does not set stay as they
+    /// are, so a book that only lightens its text keeps a white page until
+    /// `background_color` is given. It does not choose the `source` of a
+    /// `picture` that has a `media` attribute, nor the rendition of a book that
+    /// has several. The default is [`ColorScheme::Light`].
+    pub color_scheme: ColorScheme,
     /// When true, `text_color` overrides every CSS `color`
     /// (including link colour). When false, it only replaces the
     /// default colour where the book sets none.
@@ -1341,6 +1370,7 @@ impl Default for LayoutSettings {
             background_color: None,
             override_css_color: false,
             non_linear: NonLinear::OutOfFlow,
+            color_scheme: ColorScheme::Light,
             user_css: None,
             default_language: None,
             hyphenation: Hyphenation::Auto,
@@ -1443,6 +1473,7 @@ impl LayoutSettings {
             text_color: _,
             background_color: _,
             override_css_color: _,
+            color_scheme: _,
             non_linear: _,
             user_css,
             default_language,
@@ -6475,6 +6506,7 @@ mod fuzz_tests {
                 line_height: 1.8,
                 root_line_height: 1.8,
                 abs_scale: 1.0,
+                color_scheme: crate::ColorScheme::Light,
                 match_work: None,
             };
             for block in &parsed.blocks {
