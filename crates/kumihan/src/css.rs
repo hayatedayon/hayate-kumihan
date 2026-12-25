@@ -11340,7 +11340,7 @@ mod security_tests {
     /// 章を読み、関係の一覧を全部引ける、最初の `tag` 要素を取り出す。
     fn parsed_elem(xhtml: &str, tag: &str) -> ElemRef {
         let (_, elems, _) =
-            crate::html::parse_blocks_for_layout(xhtml, "c.xhtml", SelectorRelations::all());
+            crate::html::parse_blocks_for_layout(xhtml, "c.xhtml", SelectorRelations::all(), false);
         elems
             .find_for_test(tag)
             .expect("the element is in the chapter")

@@ -3344,7 +3344,7 @@ mod legacy_tests {
             br_order: false,
         };
         let read = |xhtml: &str| {
-            let (_, elems, _) = crate::html::parse_blocks_for_layout(xhtml, "c.xhtml", rel);
+            let (_, elems, _) = crate::html::parse_blocks_for_layout(xhtml, "c.xhtml", rel, false);
             elems.find_for_test("p").expect("p")
         };
         let manual_a = read("<h1>t</h1><p>x</p>");
@@ -3378,6 +3378,7 @@ line1</pre>
             xhtml,
             "OEBPS/ch1.xhtml",
             crate::css::SelectorRelations::default(),
+            false,
         );
         assert_eq!(layout_anchors, full.anchors);
         assert_eq!(blocks.len(), full.blocks.len());

@@ -32,7 +32,7 @@ use crate::display::{
 use crate::fonts::{FontId, FontSystem, FontWeight, GlyphFlags};
 use crate::html::{
     is_dropped_from_plain, next_hints, ws_carry_update, Block, ElemId, ElemRef, ElemTable, Inline,
-    Look,
+    Look, RubyMark,
 };
 use crate::location::{CharOffset, TextRange};
 use crate::sheet_cache::{CssText, SheetCache, Source};
@@ -4476,14 +4476,16 @@ fn paint_glyphs(
 
 /// Generated content (`content` property) as plain text:
 /// strings, counter()/counters(), attr(), open/close quotes.
-/// url() images in content are skipped (alt text when given).
+/// url() images are reported through `images` as (byte position in the result, URL, alt text);
+/// without `images` only the alt text is kept.
 fn generated_content(
     content: &str,
     elem: Option<&ElemRef>,
     counters: &HashMap<String, Vec<i64>>,
     css: &StyleSheet,
     style: &ComputedStyle,
-    quote_depth: usize,
+    mut quotes_open: Quotes<'_>,
+    mut images: Option<&mut Vec<(usize, String, String)>>,
 ) -> String {
     let mut out = String::new();
     let tokens = crate::css::split_value_tokens_pub(content);
@@ -4494,14 +4496,21 @@ fn generated_content(
         if token == "/" {
             break;
         }
-        // `content: url(...)`: image content in generated
-        // content is represented by its alt text when given.
+        // `content: url(...)`: an image, or its alternative text when images are not wanted.
         if token.to_ascii_lowercase().starts_with("url(") {
+            let mut alt = String::new();
             if tokens.peek().is_some_and(|t| t == "/") {
                 tokens.next();
-                if let Some(alt) = tokens.next() {
-                    out.push_str(&crate::css::unquote_pub(&alt));
+                if let Some(a) = tokens.next() {
+                    alt = crate::css::unquote_pub(&a);
                 }
+            }
+            match images.as_mut() {
+                Some(images) => {
+                    let url = crate::css::unquote_pub(token[4..].trim_end_matches(')').trim());
+                    images.push((out.len(), url, alt));
+                }
+                None => out.push_str(&alt),
             }
             continue;
         }
@@ -4563,14 +4572,12 @@ fn generated_content(
             } else {
                 style.quotes.clone()
             };
-            let pair = &quotes[quote_depth.min(quotes.len() - 1)];
-            out.push_str(if lower == "open-quote" {
-                &pair.0
-            } else {
-                &pair.1
-            });
+            let opening = lower == "open-quote";
+            let pair = &quotes[quotes_open.step(opening).min(quotes.len() - 1)];
+            out.push_str(if opening { &pair.0 } else { &pair.1 });
         } else if lower == "no-open-quote" || lower == "no-close-quote" {
             // Depth bookkeeping only; nothing rendered.
+            quotes_open.step(lower == "no-open-quote");
         }
         // url(...) / image-set(...) / element(): skipped.
         if out.chars().count() > 4096 {
@@ -4578,6 +4585,432 @@ fn generated_content(
         }
     }
     out
+}
+
+/// 引用符の深さ。`open` は章の中で `open-quote` が開いて閉じていない数、`q` は外の `q` の数。
+/// `q` のかぎは読み取りが置くので数に入らないため、大きいほうを深さにする。
+struct Quotes<'a> {
+    open: &'a mut usize,
+    q: usize,
+}
+
+impl Quotes<'_> {
+    /// `open-quote`（`opening`）か `close-quote` の 1 つ分を数え、使う引用符の段を返す。
+    fn step(&mut self, opening: bool) -> usize {
+        if !opening {
+            *self.open = self.open.saturating_sub(1);
+        }
+        let depth = (*self.open).max(self.q);
+        if opening {
+            *self.open += 1;
+        }
+        depth
+    }
+}
+
+/// `::before`・`::after` の内容を組むときに使う、章の値。
+struct Generator<'a, 'f, 'c> {
+    book: &'a Book,
+    css: &'a StyleSheet,
+    settings: &'a LayoutSettings,
+    font_aliases: &'a [FontAlias],
+    vertical: bool,
+    line: LineExtent,
+    shaper: &'a mut Shaper<'f>,
+    image_cache: &'a mut ImageCache<'c>,
+}
+
+impl Generator<'_, '_, '_> {
+    /// `style`（擬似要素の計算済みスタイル）の `content` を `items` へ足す。生成した字は本文の字では
+    /// ないので、位置 `at` にあって長さを持たない。
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "章の値は Generator にまとめ、残りは呼び出しごとに変わる"
+    )]
+    fn push(
+        &mut self,
+        style: &ComputedStyle,
+        elem: &ElemRef,
+        counters: &HashMap<String, Vec<i64>>,
+        quotes: Quotes<'_>,
+        link: Option<&str>,
+        at: usize,
+        items: &mut Vec<Item>,
+    ) -> Option<whitespace::Carry> {
+        let content = style
+            .content
+            .as_deref()
+            .filter(|c| *c != "normal" && *c != "none")?;
+        if style.display_none {
+            return None;
+        }
+        let mut images = Vec::new();
+        let text = generated_content(
+            content,
+            Some(elem),
+            counters,
+            self.css,
+            style,
+            quotes,
+            Some(&mut images),
+        );
+        let mut run = RunStyle::from_computed(style, self.settings, self.font_aliases);
+        std::rc::Rc::make_mut(&mut run.shape).annotation = true;
+        run.paint.link = link.map(Arc::from);
+        if style.visibility_hidden {
+            run.paint.color[3] = 0;
+            run.paint.background = None;
+        }
+        let from = items.len();
+        let mut done = 0;
+        // この内容の後の本文の空白の扱い。出したものが無ければ変えない。
+        let mut carry = None;
+        let after_text = |text: &str| {
+            text.chars().next_back().map(|c| {
+                let space = matches!(c, ' ' | '\t' | '\n' | '\r');
+                whitespace::Carry {
+                    at_space: space,
+                    prev: Some(if space { ' ' } else { c }),
+                    broke: false,
+                }
+            })
+        };
+        for (pos, url, alt) in images {
+            self.push_text(style, &run, &text[done..pos], items);
+            carry = after_text(&text[done..pos]).or(carry);
+            done = pos;
+            match resolve_image_url(&url, !style.images.as_stored(), self.book, self.image_cache) {
+                Some(image) => {
+                    items.push(self.image_item(image, style, alt, link));
+                    carry = Some(whitespace::Carry {
+                        at_space: false,
+                        prev: None,
+                        broke: false,
+                    });
+                }
+                image => {
+                    // 読めない画像は知らせて、代わりの文字を出す。本にあるのに画像にできない
+                    // ものと data: は `ImageUnreadable` が出るので、本に無いものだけをここで知らせる。
+                    let file = url.rsplit('/').next();
+                    if image.is_none()
+                        && !url.starts_with("data:")
+                        && self
+                            .book
+                            .image_names()
+                            .all(|n| n.rsplit('/').next() != file)
+                    {
+                        self.image_cache.reads.borrow_mut().broken = true;
+                    }
+                    self.push_text(style, &run, &alt, items);
+                    carry = after_text(&alt).or(carry);
+                }
+            }
+        }
+        self.push_text(style, &run, &text[done..], items);
+        place_without_chars(&mut items[from..], at);
+        after_text(&text[done..]).or(carry)
+    }
+
+    /// `items[from..]` の生成した字を、直前の字と詰める。
+    #[allow(clippy::too_many_arguments)]
+    fn join(
+        &mut self,
+        seam: &seams::Seam,
+        tail: &mut Option<seams::Tail>,
+        items: &mut [Item],
+        from: usize,
+        elem: ElemId,
+        style: &ComputedStyle,
+        edge: &mut dyn FnMut(ElemId) -> bool,
+    ) {
+        if items.len() <= from {
+            return;
+        }
+        let run = RunStyle::from_computed(style, self.settings, self.font_aliases);
+        seam.join(
+            tail,
+            self.shaper,
+            items,
+            from,
+            elem,
+            seams::Trim::of(&run, self.vertical),
+            seams::has_inline_edge(style, self.vertical),
+            edge,
+        );
+    }
+
+    fn push_text(
+        &mut self,
+        style: &ComputedStyle,
+        run: &RunStyle,
+        text: &str,
+        items: &mut Vec<Item>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        if !self.vertical {
+            push_horizontal_text(self.shaper, text, style.font_size, run, 0, items);
+        } else if style.text_combine_upright && tcy_applies(text, style.text_combine_max_digits) {
+            items.push(self.shaper.shape_tcy(text, style.font_size, run, 0));
+        } else {
+            push_vertical_text(self.shaper, text, style.font_size, run, 0, items);
+        }
+    }
+
+    /// `ruby` の中の要素の擬似要素の字。親文字と読みは字形の並びなので、画像は代わりの文字にする。
+    fn ruby_glyphs(
+        &mut self,
+        style: &ComputedStyle,
+        elem: &ElemRef,
+        counters: &HashMap<String, Vec<i64>>,
+        quotes_open: &mut usize,
+        link: Option<&str>,
+        at: usize,
+    ) -> Vec<Glyph> {
+        let Some(content) = style
+            .content
+            .as_deref()
+            .filter(|c| *c != "normal" && *c != "none")
+        else {
+            return Vec::new();
+        };
+        if style.display_none {
+            return Vec::new();
+        }
+        let quotes = Quotes {
+            open: quotes_open,
+            q: 0,
+        };
+        let text = generated_content(content, Some(elem), counters, self.css, style, quotes, None);
+        let mut run = RunStyle::from_computed(style, self.settings, self.font_aliases);
+        run.paint.link = link.map(Arc::from);
+        if style.visibility_hidden {
+            run.paint.color[3] = 0;
+            run.paint.background = None;
+        }
+        let mut glyphs = self
+            .shaper
+            .shape(&text, style.font_size, self.vertical, &run, 0);
+        for g in &mut glyphs {
+            g.annotation = true;
+            g.char_offset = u32::try_from(at).unwrap_or(u32::MAX);
+            g.char_len = 0;
+        }
+        glyphs
+    }
+
+    /// 生成した内容の画像。行に収まる大きさはそのまま、大きいものは字の高さに縮める。
+    fn image_item(
+        &self,
+        image: ImageHandle,
+        style: &ComputedStyle,
+        alt: String,
+        link: Option<&str>,
+    ) -> Item {
+        let (width, height, rise) = small_inline_image(&image, style, self.vertical, self.line)
+            .unwrap_or_else(|| {
+                let (w, h) = (image.width().max(1) as f32, image.height().max(1) as f32);
+                let scale = style.font_size / w.max(h);
+                (w * scale, h * scale, style.baseline_shift * style.font_size)
+            });
+        let (advance, cross) = if self.vertical {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        Item::InlineImage {
+            image,
+            width,
+            height,
+            advance,
+            cross,
+            lift: Some(rise),
+            hidden: style.visibility_hidden,
+            meta: Some(Box::new(ImageMeta {
+                href: None,
+                alt,
+                crop: None,
+                link: link.map(Arc::from),
+                rendering: style.images.rendering(),
+            })),
+        }
+    }
+}
+
+/// 段落の最初の字の位置。
+fn block_start_of(block: &Block) -> usize {
+    block.inlines.first().map_or(0, Inline::char_offset)
+}
+
+/// 行内の要素の出入りを調べる要素。出入りを変えないもの（改行、置換要素そのもの、`hr`・`wbr`、
+/// パーサーが置く引用符）は、親までを返すか、`None`。
+fn generated_leaf(elems: &ElemTable, inline: &Inline) -> Option<ElemId> {
+    let ctx = match inline {
+        Inline::Text { text, ctx, .. } => {
+            let tag = &elems.get(ctx.elem).tag;
+            if *tag == "wbr" || (*tag == "q" && (text == "\u{300c}" || text == "\u{300d}")) {
+                return None;
+            }
+            ctx
+        }
+        Inline::Ruby { ctx, .. } | Inline::Math { ctx, .. } | Inline::CellEnd { ctx, .. } => ctx,
+        Inline::Image { ctx, .. } | Inline::Svg { ctx, .. } => {
+            let ids = elems.chain(ctx.elem).ids();
+            return ids.len().checked_sub(2).map(|i| ids[i]);
+        }
+        Inline::Break { .. } => return None,
+    };
+    Some(ctx.elem)
+}
+
+fn inline_link(inline: &Inline) -> Option<String> {
+    match inline {
+        Inline::Text { ctx, .. }
+        | Inline::Ruby { ctx, .. }
+        | Inline::Math { ctx, .. }
+        | Inline::Image { ctx, .. }
+        | Inline::Svg { ctx, .. }
+        | Inline::CellEnd { ctx, .. } => ctx.link.clone(),
+        Inline::Break { .. } => None,
+    }
+}
+
+/// 開いている行内の要素。
+struct OpenInline {
+    id: ElemId,
+    style: std::rc::Rc<ComputedStyle>,
+    /// この要素か外の要素が `display: none`。
+    hidden: bool,
+    link: Option<String>,
+    /// この要素の中の要素が `counter-reset` で作った段を下ろすときの、各 counter の段の数。
+    counters: CounterDepths,
+}
+
+/// `::before`・`::after` を出すときの、ブロックの中の状態。
+struct Around<'a> {
+    elems: &'a ElemTable,
+    resolve_ctx: &'a ResolveContext<'a>,
+    counters: &'a mut HashMap<String, Vec<i64>>,
+    quotes_open: &'a mut usize,
+    ws_carry: &'a mut whitespace::Carry,
+    warichu: &'a Option<warichu::Open>,
+    at: usize,
+    items: &'a mut Vec<Item>,
+    seam: &'a seams::Seam<'a>,
+    tail: &'a mut Option<seams::Tail>,
+    /// 要素の行内の向きの辺に、余白・枠・詰めがあるか。
+    edge: &'a mut dyn FnMut(ElemId) -> bool,
+}
+
+impl OpenInline {
+    fn before(&mut self, generator: &mut Generator, around: &mut Around<'_>) {
+        self.pseudo("before", generator, around);
+        self.counters = counter_depths(around.counters);
+    }
+
+    fn after(self, generator: &mut Generator, around: &mut Around<'_>) {
+        truncate_counters(around.counters, &self.counters);
+        self.pseudo("after", generator, around);
+        truncate_counters(around.counters, &self.counters);
+    }
+
+    fn pseudo(&self, name: &str, generator: &mut Generator, around: &mut Around<'_>) {
+        if self.hidden || !generator.css.has_pseudo(name) {
+            return;
+        }
+        let chain = around.elems.chain(self.id);
+        let refs = chain.refs();
+        let Some(style) =
+            generator
+                .css
+                .resolve_pseudo_with_parent(&refs, &self.style, around.resolve_ctx, name)
+        else {
+            return;
+        };
+        apply_counters(&style, around.counters);
+        let q = chain
+            .ids()
+            .iter()
+            .filter(|&&id| id != self.id && around.elems.get(id).tag == "q")
+            .count();
+        let style = warichu::scaled(around.warichu, std::rc::Rc::new(style));
+        let from = around.items.len();
+        let carry = generator.push(
+            &style,
+            around.elems.get(self.id),
+            around.counters,
+            Quotes {
+                open: around.quotes_open,
+                q,
+            },
+            self.link.as_deref(),
+            around.at,
+            around.items,
+        );
+        generator.join(
+            around.seam,
+            around.tail,
+            around.items,
+            from,
+            self.id,
+            &style,
+            &mut *around.edge,
+        );
+        if let Some(carry) = carry {
+            *around.ws_carry = carry;
+        }
+    }
+}
+
+/// `ruby` の中の要素の出入りを、読む順に並べる。組は要素と、入るところ（`true`）か出るところか。
+fn ruby_events(marks: &[RubyMark], rt: bool) -> Vec<(RubyMark, bool)> {
+    let mut events = Vec::new();
+    let mut open: Vec<RubyMark> = Vec::new();
+    for &mark in marks.iter().filter(|m| m.rt == rt) {
+        while open.last().is_some_and(|o| o.depth >= mark.depth) {
+            events.extend(open.pop().map(|o| (o, false)));
+        }
+        events.push((mark, true));
+        open.push(mark);
+    }
+    events.extend(open.into_iter().rev().map(|o| (o, false)));
+    events
+}
+
+/// 各 counter の段の数。
+type CounterDepths = HashMap<String, usize>;
+
+fn counter_depths(counters: &HashMap<String, Vec<i64>>) -> CounterDepths {
+    counters
+        .iter()
+        .map(|(name, stack)| (name.clone(), stack.len()))
+        .collect()
+}
+
+/// `depths` を控えた後に積まれた段を下ろす。
+fn truncate_counters(counters: &mut HashMap<String, Vec<i64>>, depths: &CounterDepths) {
+    counters.retain(|name, stack| {
+        let len = depths.get(name).copied().unwrap_or(0);
+        stack.truncate(len);
+        len > 0
+    });
+}
+
+/// 行内の要素の `counter-reset` などを当てる。`outer` は外の要素の段の数で、前の兄弟が作った段は
+/// 下ろしてから積む（兄弟の段は入れ子にならない）。
+fn apply_inline_counters(
+    style: &ComputedStyle,
+    counters: &mut HashMap<String, Vec<i64>>,
+    outer: &CounterDepths,
+) {
+    for (name, _) in &style.counter_reset {
+        if let Some(stack) = counters.get_mut(name) {
+            let len = outer.get(name).copied().unwrap_or(0);
+            stack.truncate(len);
+        }
+    }
+    apply_counters(style, counters);
 }
 
 fn apply_counters(style: &ComputedStyle, counters: &mut HashMap<String, Vec<i64>>) {
@@ -6337,6 +6770,8 @@ fn chapter_segments(
     let mut prev_container_key: Option<String> = None;
     // CSS counters: name -> stack of values (nested scopes).
     let mut counters: HashMap<String, Vec<i64>> = HashMap::new();
+    // `open-quote` が開いて閉じていない数。
+    let mut quotes_open = 0usize;
     // 適用済みの要素（スタイルの木の節の番号）。経路を複写して覚えない。
     let mut counter_applied: std::collections::HashSet<u32> = std::collections::HashSet::new();
     // Caption deferred for `caption-side: bottom`.
@@ -6489,7 +6924,8 @@ fn chapter_segments(
                         &counters,
                         css,
                         effective,
-                        0,
+                        Quotes { open: &mut 0, q: 0 },
+                        None,
                     )
                 } else {
                     String::new()
@@ -6841,57 +7277,46 @@ fn chapter_segments(
         shaper.block_chars.clear();
         let seam = seams::Seam { vertical, elems };
         let mut tail = None;
+        // このブロックの中の行内の要素が作る counter は、ブロックの終わりで下ろす。
+        let block_counters = counter_depths(&counters);
+        let mut before_carry = None;
         // ::before generated content.
         if has_before {
             if let Some(before) =
                 css.resolve_pseudo_with_parent(&block_refs, &block_style, resolve_ctx, "before")
             {
-                if let Some(content) = &before.content {
-                    if content != "normal" && content != "none" {
-                        let text = generated_content(
-                            content,
-                            Some(elems.get(block.elem)),
-                            &counters,
-                            css,
-                            &before,
-                            0,
-                        );
-                        if !text.is_empty() {
-                            let mut run = RunStyle::from_computed(&before, settings, font_aliases);
-                            std::rc::Rc::make_mut(&mut run.shape).annotation = true;
-                            let from = items.len();
-                            if vertical {
-                                push_vertical_text(
-                                    shaper,
-                                    &text,
-                                    before.font_size,
-                                    &run,
-                                    0,
-                                    &mut items,
-                                );
-                            } else {
-                                push_horizontal_text(
-                                    shaper,
-                                    &text,
-                                    before.font_size,
-                                    &run,
-                                    0,
-                                    &mut items,
-                                );
-                            }
-                            seam.join(
-                                &mut tail,
-                                shaper,
-                                &mut items,
-                                from,
-                                block.elem,
-                                seams::Trim::of(&run, vertical),
-                                seams::has_inline_edge(&before, vertical),
-                                |_| false,
-                            );
-                        }
-                    }
-                }
+                let from = items.len();
+                let mut generator = Generator {
+                    book,
+                    css,
+                    settings,
+                    font_aliases,
+                    vertical,
+                    line,
+                    shaper,
+                    image_cache,
+                };
+                before_carry = generator.push(
+                    &before,
+                    elems.get(block.elem),
+                    &counters,
+                    Quotes {
+                        open: &mut quotes_open,
+                        q: 0,
+                    },
+                    None,
+                    0,
+                    &mut items,
+                );
+                generator.join(
+                    &seam,
+                    &mut tail,
+                    &mut items,
+                    from,
+                    block.elem,
+                    &before,
+                    &mut |_| false,
+                );
             }
         }
         // `content` on the element itself replaces its children.
@@ -6903,18 +7328,22 @@ fn chapter_segments(
                     &counters,
                     css,
                     &block_style,
-                    0,
+                    Quotes {
+                        open: &mut quotes_open,
+                        q: 0,
+                    },
+                    None,
                 ))
             } else {
                 None
             }
         });
-        let q_depth = 0usize;
         let mut first_letter_done = false;
-        let mut inline_before_seen: std::collections::HashSet<u32> =
-            std::collections::HashSet::new();
+        // 開いている行内の要素（外から内へ）と、そのスタイル。`::before`・`::after` を出入りで出す。
+        let mut open: Vec<OpenInline> = Vec::new();
+        let mut generated_end = block_start_of(&block);
         // ここまでの字形は段落の印と前の生成した字で、段落の最初の字の位置にあって字を持たない。
-        let block_start = block.inlines.first().map_or(0, Inline::char_offset);
+        let block_start = block_start_of(&block);
         place_without_chars(&mut items, block_start);
         if let Some(text) = &content_replacement {
             if !text.is_empty() {
@@ -6930,7 +7359,7 @@ fn chapter_segments(
             }
         }
         // 空白の処理を、同じブロックの前の本文から引き継ぐ（行の初めは空白を消す）。
-        let mut ws_carry = whitespace::Carry::LINE_START;
+        let mut ws_carry = before_carry.unwrap_or(whitespace::Carry::LINE_START);
         // 1 つのブロックが作る項目の数にも、表示項目の上限と同じ値を置く（組版の呼び出し全体の
         // 上限は、ブロックの間でしか調べないので、1 つの段落の中では効かない）。
         // 上限がごく小さくても、字下げのような字でない項目の後ろに最初の字が作れる数は残す。
@@ -7013,7 +7442,6 @@ fn chapter_segments(
         // 割注にまとめて減った項目の数。1 ブロックの項目の上限には、中身の数で数える。
         let mut folded = 0;
         for (inline_index, (inline, range)) in block.inline_ranges().enumerate() {
-            ws_carry_update(&mut ws_carry, inline);
             if content_replacement.is_some() {
                 break;
             }
@@ -7025,22 +7453,6 @@ fn chapter_segments(
             } else {
                 None
             };
-            if open_warichu.as_ref().map(|w| w.element) != element {
-                if let Some(open) = open_warichu.take() {
-                    folded += open.close(&mut items);
-                }
-                if let Some(element) = element {
-                    let mut style_of = |id| {
-                        resolve_cached(&mut style_cache, elems, css, resolve_ctx, &root_default, id)
-                    };
-                    open_warichu = Some(warichu::Open::new(
-                        elems,
-                        element,
-                        items.len(),
-                        &mut style_of,
-                    ));
-                }
-            }
             if items.len() + folded >= block_item_limit {
                 run.state
                     .note_cut(LayoutCeiling::BlockItems(run.shared.limits.items));
@@ -7067,6 +7479,154 @@ fn chapter_segments(
                 }
                 continue;
             }
+            macro_rules! generator {
+                () => {
+                    Generator {
+                        book,
+                        css,
+                        settings,
+                        font_aliases,
+                        vertical,
+                        line,
+                        shaper: &mut *shaper,
+                        image_cache: &mut *image_cache,
+                    }
+                };
+            }
+            macro_rules! around {
+                ($at:expr) => {
+                    Around {
+                        elems,
+                        resolve_ctx,
+                        counters: &mut counters,
+                        quotes_open: &mut quotes_open,
+                        ws_carry: &mut ws_carry,
+                        warichu: &open_warichu,
+                        at: $at,
+                        items: &mut items,
+                        seam: &seam,
+                        tail: &mut tail,
+                        edge: &mut |id| {
+                            let style = resolve_cached(
+                                &mut style_cache,
+                                elems,
+                                css,
+                                resolve_ctx,
+                                &root_default,
+                                id,
+                            );
+                            seams::has_inline_edge(&style, vertical)
+                        },
+                    }
+                };
+            }
+            // 割注の要素とその中の要素の生成した内容は、割注の中に入れる。割注の外の要素を閉じる
+            // 前には割注をまとめ、割注の要素は、その `::before` の前で開く。
+            macro_rules! close_inline {
+                ($closed:expr, $at:expr) => {{
+                    let closed = $closed;
+                    let outside = open_warichu
+                        .as_ref()
+                        .is_some_and(|w| !elems.chain(closed.id).ids().contains(&w.element));
+                    if outside {
+                        if let Some(open) = open_warichu.take() {
+                            folded += open.close(&mut items);
+                            tail = None;
+                        }
+                    }
+                    closed.after(&mut generator!(), &mut around!($at));
+                }};
+            }
+            macro_rules! open_warichu_for {
+                ($element:expr) => {{
+                    let mut style_of = |id| {
+                        resolve_cached(&mut style_cache, elems, css, resolve_ctx, &root_default, id)
+                    };
+                    tail = None;
+                    open_warichu = Some(warichu::Open::new(
+                        elems,
+                        $element,
+                        items.len(),
+                        &mut style_of,
+                    ));
+                }};
+            }
+            let leaf = (has_before || has_after)
+                .then(|| generated_leaf(elems, inline))
+                .flatten();
+            let ids = leaf.map_or_else(Vec::new, |leaf| elems.chain(leaf).ids());
+            let inner = ids.get(block_len..).unwrap_or_default();
+            let common = match leaf {
+                Some(_) => open
+                    .iter()
+                    .zip(inner)
+                    .take_while(|(o, id)| o.id == **id)
+                    .count(),
+                None => open.len(),
+            };
+            while open.len() > common {
+                if let Some(closed) = open.pop() {
+                    close_inline!(closed, generated_end);
+                }
+            }
+            if open_warichu.as_ref().map(|w| w.element) != element {
+                if let Some(open) = open_warichu.take() {
+                    folded += open.close(&mut items);
+                    // まとめた割注の中の字は、外の字と詰めない。
+                    tail = None;
+                }
+            }
+            // これから開く要素の中に割注の要素があれば、外の要素の `::before` の後で開く。
+            let mut pending = element.filter(|_| open_warichu.is_none());
+            if leaf.is_some() {
+                for &id in &inner[common..] {
+                    let style = resolve_cached(
+                        &mut style_cache,
+                        elems,
+                        css,
+                        resolve_ctx,
+                        &root_default,
+                        id,
+                    );
+                    if pending == Some(id) {
+                        pending = None;
+                        open_warichu_for!(id);
+                    }
+                    let hidden = open.last().is_some_and(|o| o.hidden) || style.display_none;
+                    let outer = open.last().map_or(&block_counters, |o| &o.counters);
+                    if !hidden {
+                        apply_inline_counters(&style, &mut counters, outer);
+                    }
+                    let linked = elems
+                        .chain(id)
+                        .ids()
+                        .iter()
+                        .any(|&e| elems.get(e).tag == "a");
+                    let mut opened = OpenInline {
+                        id,
+                        style,
+                        hidden,
+                        link: linked.then(|| inline_link(inline)).flatten(),
+                        counters: HashMap::new(),
+                    };
+                    if has_before {
+                        opened.before(&mut generator!(), &mut around!(inline.char_offset()));
+                    } else {
+                        opened.counters = counter_depths(&counters);
+                    }
+                    open.push(opened);
+                }
+                // セルの終わりの前に、セル自身の `::after` まで出す。
+                if matches!(inline, Inline::CellEnd { .. }) {
+                    while let Some(closed) = open.pop() {
+                        close_inline!(closed, range.end().get());
+                    }
+                }
+                generated_end = range.end().get();
+            }
+            if let Some(element) = pending {
+                open_warichu_for!(element);
+            }
             // 隠した要素の字でないものも組まない（字は下の腕で見る）。
             if let Inline::Ruby { ctx, .. }
             | Inline::Math { ctx, .. }
@@ -7090,6 +7650,7 @@ fn chapter_segments(
                     continue;
                 }
             }
+            ws_carry_update(&mut ws_carry, inline);
             match inline {
                 Inline::Text {
                     text,
@@ -7134,78 +7695,23 @@ fn chapter_segments(
                         .as_deref()
                         .filter(|_| !style.visibility_hidden)
                         .map(Arc::from);
-                    // Inline element ::before (once per element).
-                    if has_before
-                        && elems.chain(ctx.elem).len() > block_len
-                        && !inline_before_seen.contains(&ctx_node)
+                    // 本に `q::before`・`q::after` の内容があれば、読み取りが置いた「」は重ねない。
+                    if (has_before && text == "\u{300c}" || has_after && text == "\u{300d}")
+                        && elems.get(ctx.elem).tag == "q"
                     {
-                        inline_before_seen.insert(ctx_node);
-                        if let Some(before) = css.resolve_pseudo_with_parent(
-                            &elems.chain(ctx.elem).refs(),
-                            &style,
-                            resolve_ctx,
-                            "before",
-                        ) {
-                            if let Some(content) = &before.content {
-                                if content != "normal" && content != "none" {
-                                    let gen = generated_content(
-                                        content,
-                                        Some(elems.get(ctx.elem)),
-                                        &counters,
-                                        css,
-                                        &before,
-                                        q_depth,
-                                    );
-                                    if !gen.is_empty() {
-                                        let brun = RunStyle::from_computed(
-                                            &before,
-                                            settings,
-                                            font_aliases,
-                                        );
-                                        let from = items.len();
-                                        if vertical {
-                                            push_vertical_text(
-                                                shaper,
-                                                &gen,
-                                                before.font_size,
-                                                &brun,
-                                                *char_offset,
-                                                &mut items,
-                                            );
-                                        } else {
-                                            push_horizontal_text(
-                                                shaper,
-                                                &gen,
-                                                before.font_size,
-                                                &brun,
-                                                *char_offset,
-                                                &mut items,
-                                            );
-                                        }
-                                        place_without_chars(&mut items[from..], *char_offset);
-                                        seam.join(
-                                            &mut tail,
-                                            shaper,
-                                            &mut items,
-                                            from,
-                                            ctx.elem,
-                                            seams::Trim::of(&brun, vertical),
-                                            seams::has_inline_edge(&before, vertical),
-                                            |id| {
-                                                let style = resolve_cached(
-                                                    &mut style_cache,
-                                                    elems,
-                                                    css,
-                                                    resolve_ctx,
-                                                    &root_default,
-                                                    id,
-                                                );
-                                                seams::has_inline_edge(&style, vertical)
-                                            },
-                                        );
-                                    }
-                                }
-                            }
+                        let opening = text == "\u{300c}";
+                        let id = if opening {
+                            elems.parent(ctx.elem).unwrap_or(ctx.elem)
+                        } else {
+                            ctx.elem
+                        };
+                        let refs = elems.chain(id).refs();
+                        let name = if opening { "before" } else { "after" };
+                        if css
+                            .resolve_pseudo_with_parent(&refs, &style, resolve_ctx, name)
+                            .is_some_and(|pseudo| pseudo.content.is_some_and(|c| c != "normal"))
+                        {
+                            continue;
                         }
                     }
                     // The EPUB parser inserts 「」 for <q>; when
@@ -7253,11 +7759,13 @@ fn chapter_segments(
                             raw.push(if c == '\t' { ' ' } else { c });
                             raws.push(index);
                         }
-                        ws_carry = whitespace::Carry {
-                            at_space: false,
-                            prev: raw.chars().last(),
-                            broke: false,
-                        };
+                        if !raw.is_empty() {
+                            ws_carry = whitespace::Carry {
+                                at_space: false,
+                                prev: raw.chars().last(),
+                                broke: false,
+                            };
+                        }
                         vec![whitespace::Run::from_raws(raw, &raws)]
                     } else {
                         let mode = if style.white_space == crate::css::WhiteSpace::PreLine {
@@ -7592,14 +8100,6 @@ fn chapter_segments(
                     } else {
                         Vec::new()
                     };
-                    // 読みは、親文字の範囲を持つ。
-                    let base_len = u16::try_from(range.len()).unwrap_or(u16::MAX);
-                    for g in &mut rt_glyphs {
-                        g.annotation = true;
-                        g.flags.set_of_base();
-                        g.char_offset = u32::try_from(*char_offset).unwrap_or(u32::MAX);
-                        g.char_len = base_len;
-                    }
                     // 親の字の空白と改行は、本文と同じ決まりでまとめる。整形済みはそのまま組む。
                     let runs = if matches!(
                         style.white_space,
@@ -7641,11 +8141,6 @@ fn chapter_segments(
                         .flat_map(whitespace::Run::raws)
                         .filter(|&raw| before.is_counted(raw))
                         .count();
-                    let base_len =
-                        base_len.saturating_sub(u16::try_from(outside).unwrap_or(u16::MAX));
-                    for g in &mut rt_glyphs {
-                        g.char_len = base_len;
-                    }
                     let changes_length = style.text_transform != crate::css::TextTransform::None;
                     let mut base_glyphs = Vec::new();
                     for part in runs {
@@ -7665,6 +8160,98 @@ fn chapter_segments(
                             };
                         }
                         base_glyphs.append(&mut glyphs);
+                    }
+                    let marks = elems.ruby_marks(ctx.elem);
+                    if (has_before || has_after) && !marks.is_empty() {
+                        let rt_size = style.font_size * settings.ruby_scale;
+                        for (rt_side, glyphs) in [(false, &mut base_glyphs), (true, &mut rt_glyphs)]
+                        {
+                            if rt_side && !settings.ruby_visible {
+                                continue;
+                            }
+                            let mut generator = Generator {
+                                book,
+                                css,
+                                settings,
+                                font_aliases,
+                                vertical,
+                                line,
+                                shaper: &mut *shaper,
+                                image_cache: &mut *image_cache,
+                            };
+                            // 印は読む順に並ぶので、字の列を前から 1 回だけ進めて差し込む。
+                            let mut rest = std::mem::take(glyphs).into_iter().peekable();
+                            for (mark, entering) in ruby_events(marks, rt_side) {
+                                let own = resolve_cached(
+                                    &mut style_cache,
+                                    elems,
+                                    css,
+                                    resolve_ctx,
+                                    &root_default,
+                                    mark.elem,
+                                );
+                                if own.display_none {
+                                    continue;
+                                }
+                                if entering {
+                                    apply_counters(&own, &mut counters);
+                                }
+                                let name = if entering { "before" } else { "after" };
+                                if !css.has_pseudo(name) {
+                                    continue;
+                                }
+                                // 読みの側の要素は、読みの字の大きさを継ぐ。
+                                let own = if rt_side {
+                                    let mut own = (*own).clone();
+                                    own.font_size = rt_size;
+                                    std::rc::Rc::new(own)
+                                } else {
+                                    own
+                                };
+                                let refs = elems.chain(mark.elem).refs();
+                                let Some(pseudo) =
+                                    css.resolve_pseudo_with_parent(&refs, &own, resolve_ctx, name)
+                                else {
+                                    continue;
+                                };
+                                apply_counters(&pseudo, &mut counters);
+                                let pseudo =
+                                    warichu::scaled(&open_warichu, std::rc::Rc::new(pseudo));
+                                // 親の字は本文の位置、読みの字は読みの中の番号で持つ。
+                                let inside = if entering { mark.start } else { mark.end };
+                                let at = *char_offset
+                                    + if rt_side {
+                                        inside
+                                    } else {
+                                        before.at(inside) as usize
+                                    };
+                                let added = generator.ruby_glyphs(
+                                    &pseudo,
+                                    elems.get(mark.elem),
+                                    &counters,
+                                    &mut quotes_open,
+                                    ctx.link.as_deref(),
+                                    at,
+                                );
+                                let at = u32::try_from(at).unwrap_or(u32::MAX);
+                                while let Some(g) =
+                                    rest.next_if(|g| g.annotation || g.char_offset < at)
+                                {
+                                    glyphs.push(g);
+                                }
+                                glyphs.extend(added);
+                            }
+                            glyphs.extend(rest);
+                        }
+                    }
+                    // 読みは、親文字の範囲を持つ。
+                    let base_len =
+                        u16::try_from(range.len().saturating_sub(outside)).unwrap_or(u16::MAX);
+                    for g in &mut rt_glyphs {
+                        g.annotation = true;
+                        g.flags.set_of_base();
+                        g.char_offset = u32::try_from(*char_offset).unwrap_or(u32::MAX);
+                        g.char_len = base_len;
                     }
                     items.push(Item::Ruby {
                         base: base_glyphs,
@@ -8145,63 +8732,97 @@ fn chapter_segments(
                 }
             }
         }
+        while let Some(closed) = open.pop() {
+            let outside = open_warichu
+                .as_ref()
+                .is_some_and(|w| !elems.chain(closed.id).ids().contains(&w.element));
+            if outside {
+                if let Some(open) = open_warichu.take() {
+                    open.close(&mut items);
+                    tail = None;
+                }
+            }
+            let mut generator = Generator {
+                book,
+                css,
+                settings,
+                font_aliases,
+                vertical,
+                line,
+                shaper,
+                image_cache,
+            };
+            closed.after(
+                &mut generator,
+                &mut Around {
+                    elems,
+                    resolve_ctx,
+                    counters: &mut counters,
+                    quotes_open: &mut quotes_open,
+                    ws_carry: &mut ws_carry,
+                    warichu: &open_warichu,
+                    at: generated_end,
+                    items: &mut items,
+                    seam: &seam,
+                    tail: &mut tail,
+                    edge: &mut |id| {
+                        let style = resolve_cached(
+                            &mut style_cache,
+                            elems,
+                            css,
+                            resolve_ctx,
+                            &root_default,
+                            id,
+                        );
+                        seams::has_inline_edge(&style, vertical)
+                    },
+                },
+            );
+        }
+        truncate_counters(&mut counters, &block_counters);
         if let Some(open) = open_warichu.take() {
             open.close(&mut items);
+            tail = None;
         }
         // ::after generated content.
         if has_after {
             if let Some(after) =
                 css.resolve_pseudo_with_parent(&block_refs, &block_style, resolve_ctx, "after")
             {
-                if let Some(content) = &after.content {
-                    if content != "normal" && content != "none" {
-                        let text = generated_content(
-                            content,
-                            Some(elems.get(block.elem)),
-                            &counters,
-                            css,
-                            &after,
-                            0,
-                        );
-                        if !text.is_empty() {
-                            let mut run = RunStyle::from_computed(&after, settings, font_aliases);
-                            std::rc::Rc::make_mut(&mut run.shape).annotation = true;
-                            let from = items.len();
-                            if vertical {
-                                push_vertical_text(
-                                    shaper,
-                                    &text,
-                                    after.font_size,
-                                    &run,
-                                    0,
-                                    &mut items,
-                                );
-                            } else {
-                                push_horizontal_text(
-                                    shaper,
-                                    &text,
-                                    after.font_size,
-                                    &run,
-                                    0,
-                                    &mut items,
-                                );
-                            }
-                            seam.join(
-                                &mut tail,
-                                shaper,
-                                &mut items,
-                                from,
-                                block.elem,
-                                seams::Trim::of(&run, vertical),
-                                seams::has_inline_edge(&after, vertical),
-                                |_| false,
-                            );
-                            // 段落の終わりにあって字を持たない。
-                            let end = block.inline_ranges().map(|(_, r)| r.end().get()).max();
-                            place_without_chars(&mut items[from..], end.unwrap_or(0));
-                        }
-                    }
-                }
+                // 段落の終わりにあって字を持たない。
+                let end = block.inline_ranges().map(|(_, r)| r.end().get()).max();
+                let from = items.len();
+                let mut generator = Generator {
+                    book,
+                    css,
+                    settings,
+                    font_aliases,
+                    vertical,
+                    line,
+                    shaper,
+                    image_cache,
+                };
+                generator.push(
+                    &after,
+                    elems.get(block.elem),
+                    &counters,
+                    Quotes {
+                        open: &mut quotes_open,
+                        q: 0,
+                    },
+                    None,
+                    end.unwrap_or(0),
+                    &mut items,
+                );
+                generator.join(
+                    &seam,
+                    &mut tail,
+                    &mut items,
+                    from,
+                    block.elem,
+                    &after,
+                    &mut |_| false,
+                );
             }
         }
         items.push(Item::Break(NO_BREAK_OFFSET));
@@ -12621,6 +13242,7 @@ pub(crate) fn hidden_ranges_of(
             height: settings.page_height,
             color_scheme: settings.color_scheme,
         }),
+        false,
     );
     if !css_may_hide && !elems.may_hide() {
         return Vec::new();
@@ -12971,6 +13593,7 @@ fn layout_chapters_inner(
                 height: resolve_ctx.page_height,
                 color_scheme: resolve_ctx.color_scheme,
             }),
+            active_sheet.has_pseudo("before") || active_sheet.has_pseudo("after"),
         );
         anchors_cache.insert(i, chapter_anchors);
         debug_rss("blocks parsed");
@@ -15115,7 +15738,15 @@ fn layout_chapters_inner(
                     let mut counters: HashMap<String, Vec<i64>> = HashMap::new();
                     counters.insert("page".to_string(), vec![page_no as i64 + 1]);
                     counters.insert("pages".to_string(), vec![pages_len_hint]);
-                    let text = generated_content(content, None, &counters, css, &body_style, 0);
+                    let text = generated_content(
+                        content,
+                        None,
+                        &counters,
+                        css,
+                        &body_style,
+                        Quotes { open: &mut 0, q: 0 },
+                        None,
+                    );
                     if text.trim().is_empty() {
                         continue;
                     }
@@ -17102,7 +17733,7 @@ mod glyph_tests {
     /// 章を読み、タグが `tag` の要素を、根の下に（同じ親の節の下に）順に覚えへ入れたときの節の番号。
     /// 同じ番号は、覚えが同じ要素とみなして節を共有したこと。
     fn share_a_node(xhtml: &str, rel: crate::css::SelectorRelations, tag: &str) -> Vec<u32> {
-        let (_, table, _) = crate::html::parse_blocks_for_layout(xhtml, "c.xhtml", rel);
+        let (_, table, _) = crate::html::parse_blocks_for_layout(xhtml, "c.xhtml", rel, false);
         let mut cache = StyleCache::new();
         table
             .ids_for_test(tag)
@@ -17216,7 +17847,8 @@ mod glyph_tests {
     /// 章を読み、タグが `tag` の行を覚えへ順に入れる。節の番号と、覚えを返す。
     /// `same_hash` が真なら、全部の行を同じ hash で引く（等しさだけが分け方を決める）。
     fn fill_cache(xhtml: &str, tag: &str, same_hash: bool) -> (Vec<u32>, StyleCache, ElemTable) {
-        let (_, table, _) = crate::html::parse_blocks_for_layout(xhtml, "c.xhtml", all_relations());
+        let (_, table, _) =
+            crate::html::parse_blocks_for_layout(xhtml, "c.xhtml", all_relations(), false);
         let mut cache = StyleCache::new();
         let nodes = table
             .ids_for_test(tag)
@@ -17310,7 +17942,7 @@ mod glyph_tests {
         let n = 400;
         let xhtml = mid_body_chapter(n);
         let (_, table, _) =
-            crate::html::parse_blocks_for_layout(&xhtml, "c.xhtml", all_relations());
+            crate::html::parse_blocks_for_layout(&xhtml, "c.xhtml", all_relations(), false);
         let rows = table.ids_for_test("body");
         let mut cache = StyleCache::new();
         let nodes: Vec<u32> = rows
@@ -17334,7 +17966,7 @@ mod glyph_tests {
     fn style_cache_never_reaches_the_comparison_cap_on_ordinary_chapters() {
         for (name, _, xhtml) in crate::html_structure_tests::items() {
             let (_, table, _) =
-                crate::html::parse_blocks_for_layout(&xhtml, "c.xhtml", all_relations());
+                crate::html::parse_blocks_for_layout(&xhtml, "c.xhtml", all_relations(), false);
             let mut cache = StyleCache::new();
             for i in 0..table.len() {
                 let row = ElemId::from_index_for_test(i);

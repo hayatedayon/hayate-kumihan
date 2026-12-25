@@ -71,8 +71,12 @@ fn link_targets(body: &str) -> Vec<String> {
 }
 
 fn anchors(body: &str) -> Vec<String> {
-    let (_, _, anchors) =
-        crate::html::parse_blocks_for_layout(&chapter(body), "OEBPS/c.xhtml", Default::default());
+    let (_, _, anchors) = crate::html::parse_blocks_for_layout(
+        &chapter(body),
+        "OEBPS/c.xhtml",
+        Default::default(),
+        false,
+    );
     let mut ids: Vec<String> = anchors.into_keys().collect();
     ids.sort();
     ids
@@ -80,8 +84,12 @@ fn anchors(body: &str) -> Vec<String> {
 
 /// 表のセルの `colspan`（閉じタグの順）。
 fn colspans(body: &str) -> Vec<u8> {
-    let (blocks, elems, _) =
-        crate::html::parse_blocks_for_layout(&chapter(body), "OEBPS/c.xhtml", Default::default());
+    let (blocks, elems, _) = crate::html::parse_blocks_for_layout(
+        &chapter(body),
+        "OEBPS/c.xhtml",
+        Default::default(),
+        false,
+    );
     blocks
         .iter()
         .flat_map(|b| &b.inlines)
@@ -249,8 +257,12 @@ fn the_language_of_an_element_is_read_from_lang() {
 
 /// 画像の行き先（本文の順）。
 fn image_sources(body: &str) -> Vec<String> {
-    let (blocks, _, _) =
-        crate::html::parse_blocks_for_layout(&chapter(body), "OEBPS/c.xhtml", Default::default());
+    let (blocks, _, _) = crate::html::parse_blocks_for_layout(
+        &chapter(body),
+        "OEBPS/c.xhtml",
+        Default::default(),
+        false,
+    );
     blocks
         .iter()
         .flat_map(|b| &b.inlines)

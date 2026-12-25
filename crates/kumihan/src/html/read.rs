@@ -36,6 +36,7 @@ pub(crate) fn trace_origins(xhtml: &str, chapter_href: &str) -> (String, Vec<Ori
                 mark_headings: false,
                 keep_blocks: false,
                 media: None,
+                mark_empty: false,
             },
             Some(&mut runs),
         );
@@ -58,6 +59,7 @@ pub(crate) fn plain_text_of_markup(xhtml: &str, href: &str) -> String {
                 mark_headings: false,
                 keep_blocks: false,
                 media: None,
+                mark_empty: false,
             },
         )
         .plain_text
@@ -77,6 +79,7 @@ pub(crate) fn plain_text_and_blocks(xhtml: &str, href: &str) -> (String, Vec<Blo
             mark_headings: false,
             keep_blocks: true,
             media: None,
+            mark_empty: false,
         },
     );
     (parsed.plain_text, parsed.blocks)
@@ -100,6 +103,8 @@ pub(crate) struct ParseChapterOpts {
     pub(super) mark_headings: bool,
     /// `build_blocks` が false でも、行内の並びを持つ塊を返す（要素の表と文脈は作らない）。
     pub(super) keep_blocks: bool,
+    /// 字の無い行内の要素の場所にも、空の字の行を置く（`::before`・`::after` のある本の組版）。
+    pub(super) mark_empty: bool,
     /// `<picture>` の `source` の `media` を評価する画面。`None` は、`media` のある
     /// `source` を選ばない。
     pub(super) media: Option<MediaTarget>,
@@ -134,6 +139,7 @@ pub(crate) fn heading_positions(xhtml: &str, chapter_href: &str) -> Vec<(usize, 
                 mark_headings: true,
                 keep_blocks: false,
                 media: None,
+                mark_empty: false,
             },
         )
         .headings
@@ -146,8 +152,9 @@ pub(crate) fn parse_blocks_for_layout(
     xhtml: &str,
     chapter_href: &str,
     relations: crate::css::SelectorRelations,
+    mark_empty: bool,
 ) -> (Vec<Block>, ElemTable, HashMap<String, usize>) {
-    parse_blocks_for_screen(xhtml, chapter_href, relations, None)
+    parse_blocks_for_screen(xhtml, chapter_href, relations, None, mark_empty)
 }
 
 /// 組版用にブロックと章内アンカーだけを抽出する。
@@ -158,6 +165,7 @@ pub(crate) fn parse_blocks_for_screen(
     chapter_href: &str,
     relations: crate::css::SelectorRelations,
     media: Option<MediaTarget>,
+    mark_empty: bool,
 ) -> (Vec<Block>, ElemTable, HashMap<String, usize>) {
     let parsed = parse_chapter_inner(
         xhtml,
@@ -170,6 +178,7 @@ pub(crate) fn parse_blocks_for_screen(
             mark_headings: false,
             keep_blocks: false,
             media,
+            mark_empty,
         },
     );
     (parsed.blocks, parsed.elems, parsed.anchors)
@@ -191,6 +200,7 @@ pub(crate) fn parse_chapter_anchors(xhtml: &str, chapter_href: &str) -> HashMap<
             mark_headings: false,
             keep_blocks: false,
             media: None,
+            mark_empty: false,
         },
     )
     .anchors
@@ -226,6 +236,7 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                     mark_headings: false,
                     keep_blocks: false,
                     media: None,
+                    mark_empty: false,
                 },
             )
         },
@@ -257,6 +268,7 @@ pub(crate) fn parse_chapter_without_relations(xhtml: &str, chapter_href: &str) -
                     mark_headings: false,
                     keep_blocks: false,
                     media: None,
+                    mark_empty: false,
                 },
             )
         },

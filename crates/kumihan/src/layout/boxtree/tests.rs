@@ -11,7 +11,8 @@ struct Parsed {
 fn build(css_text: &str, body: &str) -> Parsed {
     let sheet = StyleSheet::parse(css_text);
     let xhtml = format!("<html><head></head><body>{body}</body></html>");
-    let (blocks, elems, _) = parse_blocks_for_layout(&xhtml, "c.xhtml", sheet.selector_relations());
+    let (blocks, elems, _) =
+        parse_blocks_for_layout(&xhtml, "c.xhtml", sheet.selector_relations(), false);
     let ctx = ResolveContext {
         root_font_size: 16.0,
         rem_font_size: 16.0,

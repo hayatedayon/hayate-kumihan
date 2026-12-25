@@ -355,7 +355,8 @@ fn dump_chapter(html: &str, with_all_relations: bool) -> String {
         layouts.push(("layout-all", SelectorRelations::all()));
     }
     for (name, relations) in layouts {
-        let (blocks, elems, anchors) = parse_blocks_for_layout(html, "OEBPS/c.xhtml", relations);
+        let (blocks, elems, anchors) =
+            parse_blocks_for_layout(html, "OEBPS/c.xhtml", relations, false);
         let lines = block_lines(&blocks, &elems);
         let mut anchors: Vec<_> = anchors.iter().collect();
         anchors.sort();
@@ -645,4 +646,66 @@ fn edge_chapters_do_not_change() {
         .collect();
     assert!(differs.is_empty(), "these chapters differ: {differs:#?}");
     assert_eq!(actual, expected, "the chapters differ from the baseline");
+}
+
+/// 組版の読みで、空の字の印を除いた行内の字・字の位置・段落の数・アンカー。
+fn without_marks(html: &str, mark_empty: bool) -> (Vec<String>, Vec<(String, usize)>) {
+    let (blocks, _, anchors) = parse_blocks_for_layout(
+        html,
+        "OEBPS/c.xhtml",
+        SelectorRelations::default(),
+        mark_empty,
+    );
+    let mut lines = vec![format!("blocks={}", blocks.len())];
+    for inline in blocks.iter().flat_map(|b| &b.inlines) {
+        lines.push(match inline {
+            Inline::Text { text, .. } if text.is_empty() => continue,
+            Inline::Text {
+                text, char_offset, ..
+            } => format!("T@{char_offset} {}", quoted(text)),
+            Inline::Ruby {
+                base,
+                rt,
+                char_offset,
+                ..
+            } => format!("R@{char_offset} {}/{}", quoted(base), quoted(rt)),
+            Inline::Image { char_offset, .. } => format!("I@{char_offset}"),
+            Inline::Math { char_offset, .. } => format!("M@{char_offset}"),
+            Inline::Svg { char_offset, .. } => format!("S@{char_offset}"),
+            Inline::Break { char_offset, .. } => format!("BR@{char_offset}"),
+            Inline::CellEnd { char_offset, .. } => format!("CE@{char_offset}"),
+        });
+    }
+    let mut anchors: Vec<_> = anchors.into_iter().collect();
+    anchors.sort();
+    (lines, anchors)
+}
+
+#[test]
+fn marking_empty_elements_keeps_text_positions() {
+    let extra = [
+        "<p>a<ruby><span>b</span><rt><i>c</i></rt></ruby><span></span>d</p>",
+        "<p><a id=\"p1\"/>a<span id=\"s\"></span></p><p><span></span><br/></p>",
+        "<div><span><p>a</p></span>b</div>",
+    ]
+    .map(|body| format!("<html><body>{body}</body></html>"));
+    let all = items().into_iter().map(|item| item.2).chain(extra);
+    for html in all {
+        assert_eq!(
+            without_marks(&html, true),
+            without_marks(&html, false),
+            "{html}"
+        );
+    }
+}
+
+#[test]
+fn marking_empty_elements_near_the_row_limit_keeps_the_text() {
+    let body = "<a id=\"p\"/>a<span></span>".repeat(40);
+    let html = format!("<html><body><p>{body}</p></body></html>");
+    for rows in [4, 16, 64] {
+        ElemTable::with_max_rows_for_test(rows, || {
+            assert_eq!(without_marks(&html, true).0, without_marks(&html, false).0);
+        });
+    }
 }

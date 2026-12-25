@@ -22,6 +22,12 @@ pub(crate) const HTML_REBUILD_MAX_HEAP_BYTES: usize = 4 << 20;
 struct Open {
     id: ElemId,
     tag: String,
+    /// 開いたときの、組み立て中の行内の数。閉じるまでに増えなければ、字の無い要素。
+    inlines: usize,
+    /// 開いたときの段落の数。ブロックを包む要素は、行内の数が同じでも字が無いとは限らない。
+    blocks: usize,
+    /// `ruby` の中の要素なら、`ruby` の積み順と、その `marks` の番号。
+    ruby_mark: Option<(usize, usize)>,
 }
 
 /// 表に行を足す。表が上限（`ElemTable::MAX_ROWS`）に届いていたら足さず、親の行をそのまま使う。
@@ -224,12 +230,20 @@ fn pre_mask(stack: &[Open]) -> PlainMask {
     }
 }
 
+/// 字を持たないタグ。
+fn is_void_tag(name: &str) -> bool {
+    VOID_ELEMENTS.contains(&name)
+}
+
 /// 開いている `ruby` 1 つ。
 struct OpenRuby {
     base: String,
     /// 整形済みの中かの印。
     plain: PlainMask,
     rt: Reading,
+    /// `base` と `rt` の字の数。要素を開くたびに数え直さないために、足すときに数える。
+    base_chars: usize,
+    rt_chars: usize,
     in_rt: bool,
     /// `<ruby>` の所の文脈。
     ctx: InlineContext,
@@ -239,6 +253,86 @@ struct OpenRuby {
     start: usize,
     /// まだ行内になっていない字と要素の出どころ。出どころを控える読みだけが使う。
     sources: Vec<Part>,
+    /// 中の要素の範囲（[`RubyMark`]）。
+    marks: Vec<RubyMark>,
+    /// `marks` のうち、まだ閉じていない要素の番号。内側が末尾。
+    open: Vec<usize>,
+}
+
+/// 1 つの `ruby` で範囲を控える要素の上限。超えた要素の `::before`・`::after` は出さない。
+const MAX_RUBY_MARKS: usize = 1000;
+
+impl OpenRuby {
+    /// いま字を足している側の字の数。
+    fn len(&self, rt: bool) -> usize {
+        if rt {
+            self.rt_chars
+        } else {
+            self.base_chars
+        }
+    }
+
+    /// 字を、いま足している側へ足す。
+    fn push(&mut self, text: &str) {
+        let chars = text.chars().count();
+        if self.in_rt {
+            self.rt.push_str(text);
+            self.rt_chars += chars;
+        } else {
+            self.base.push_str(text);
+            self.base_chars += chars;
+        }
+    }
+
+    /// 読みの中の `<br>` を、読みの字の改行にする。
+    fn line_break(&mut self) {
+        self.rt.line_break();
+        self.rt_chars += 1;
+    }
+
+    /// 要素の範囲を控える。`element.end` が `usize::MAX` なら、開いたままの要素として、その番号を返す。
+    fn mark(&mut self, elem: ElemId, rt: bool, start: usize, end: usize) -> Option<usize> {
+        if self.marks.len() >= MAX_RUBY_MARKS {
+            return None;
+        }
+        let index = self.marks.len();
+        self.marks.push(RubyMark {
+            elem,
+            rt,
+            start,
+            end,
+            depth: self.open.len(),
+        });
+        if end == usize::MAX {
+            self.open.push(index);
+        }
+        Some(index)
+    }
+
+    /// `mark` 番目の要素と、その中で開いたままの要素を、いまの所で閉じる。閉じていれば何もしない。
+    fn close_mark(&mut self, mark: usize) {
+        if !self.marks.get(mark).is_some_and(|m| m.end == usize::MAX) {
+            return;
+        }
+        while let Some(top) = self.open.pop() {
+            self.marks[top].end = self.len(self.marks[top].rt);
+            if top == mark {
+                break;
+            }
+        }
+    }
+
+    /// 閉じていない要素を全部閉じる。
+    fn close_marks(&mut self) {
+        while let Some(top) = self.open.pop() {
+            self.marks[top].end = self.len(self.marks[top].rt);
+        }
+    }
+
+    fn clear_marks(&mut self) {
+        self.marks.clear();
+        self.open.clear();
+    }
 }
 
 /// 集めている読み。ソースの改行と字下げは、本文と同じ決まりでまとめて除く。
@@ -251,6 +345,10 @@ struct Reading {
 }
 
 impl Reading {
+    fn is_empty(&self) -> bool {
+        self.done.is_empty() && self.pending.is_empty()
+    }
+
     fn push_str(&mut self, text: &str) {
         self.pending.push_str(text);
     }
@@ -288,19 +386,23 @@ fn close_ruby(
     current: &mut Vec<Inline>,
     block: usize,
     origins: &mut Origins,
+    elems: &mut ElemTable,
 ) {
-    for OpenRuby {
-        base,
-        plain,
-        rt,
-        ctx,
-        mut sources,
-        ..
-    } in ruby.drain(from..)
-    {
+    for mut open in ruby.drain(from..) {
+        open.close_marks();
+        let OpenRuby {
+            base,
+            plain,
+            rt,
+            ctx,
+            marks,
+            mut sources,
+            ..
+        } = open;
         origins.append(block, current.len(), &mut sources);
         let rt = rt.finish();
         if !rt.is_empty() {
+            elems.set_ruby_marks(ctx.elem, marks);
             current.push(Inline::Ruby {
                 plain,
                 base,
@@ -378,10 +480,16 @@ pub(crate) fn parse_chapter_traced(
         Open {
             id: html_row,
             tag: "html".to_string(),
+            inlines: 0,
+            blocks: 0,
+            ruby_mark: None,
         },
         Open {
             id: body_row,
             tag: "body".to_string(),
+            inlines: 0,
+            blocks: 0,
+            ruby_mark: None,
         },
     ];
     // `<html>` が今の根と違う値を持つたびに、開いている要素の行を作り直す。その作り直しの予算
@@ -542,10 +650,8 @@ pub(crate) fn parse_chapter_traced(
             }
             if !text.is_empty() {
                 if let Some(open) = ruby.last_mut() {
-                    if open.in_rt {
-                        open.rt.push_str(&text);
-                    } else {
-                        open.base.push_str(&text);
+                    open.push(&text);
+                    if !open.in_rt {
                         open.sources.append(&mut sources);
                     }
                 } else {
@@ -654,7 +760,14 @@ pub(crate) fn parse_chapter_traced(
                         ruby_ends.has_end(outermost.start)
                     })
                 {
-                    close_ruby(&mut ruby, 0, &mut current, blocks.len(), &mut origins);
+                    close_ruby(
+                        &mut ruby,
+                        0,
+                        &mut current,
+                        blocks.len(),
+                        &mut origins,
+                        &mut elems,
+                    );
                     parts = RubyParts::default();
                 }
             } else {
@@ -864,18 +977,84 @@ pub(crate) fn parse_chapter_traced(
             name.as_str(),
             "img" | "image" | "hr" | "wbr" | "q" | "video" | "input"
         ) || (closing && matches!(name.as_str(), "td" | "th"));
+        // 字の無い行内の要素は行内に何も残さないので、生成した内容を出せるように、空の字を置く。
+        let marks_empty = opts.mark_empty
+            && ruby.is_empty()
+            && !adds_row
+            && !is_void_tag(&name)
+            && !BLOCK_TAGS.contains(&name.as_str())
+            && !matches!(
+                name.as_str(),
+                "ruby" | "rt" | "rp" | "rtc" | "html" | "body"
+            )
+            && stack.get(1).is_some_and(|o| o.tag == "body");
+        if marks_empty && closing {
+            if let Some(open) = stack.last().filter(|o| o.tag == name) {
+                if open.inlines == current.len() && open.blocks == blocks.len() {
+                    current.push(Inline::Text {
+                        text: String::new(),
+                        plain: pre_mask(&stack),
+                        ctx: context(&elems, &stack, chapter_href),
+                        char_offset: 0,
+                    });
+                }
+            }
+        } else if marks_empty && self_closing && opts.build_blocks {
+            let mut ctx = context(&elems, &stack, chapter_href);
+            ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
+            current.push(Inline::Text {
+                text: String::new(),
+                plain: pre_mask(&stack),
+                ctx,
+                char_offset: 0,
+            });
+        }
+        if opts.mark_empty && opts.build_blocks && self_closing && !is_void_tag(&name) {
+            if let Some(open) = ruby.last_mut() {
+                if !matches!(name.as_str(), "ruby" | "rt" | "rp" | "rtc" | "rb") {
+                    let rt = open.in_rt;
+                    let at = open.len(rt);
+                    let ctx = context(&elems, &stack, chapter_href);
+                    let id = add_row(&mut elems, elem.clone(), ctx.elem);
+                    open.mark(id, rt, at, at);
+                }
+            }
+        }
         if closing {
             // Pop up to and including the matching open element.
             if let Some(pos) = stack.iter().rposition(|o| o.tag == name) {
+                for open in &stack[pos.max(2).min(stack.len())..] {
+                    if let Some((at, mark)) = open.ruby_mark {
+                        if let Some(r) = ruby.get_mut(at) {
+                            r.close_mark(mark);
+                        }
+                    }
+                }
                 // `ruby` より外側の要素を閉じるときは、中の `ruby` も閉じる。
                 if let Some(from) = ruby.iter().position(|r| r.depth > pos) {
                     for _ in from..ruby.len() {
                         parts.see("ruby", true, false);
                     }
-                    close_ruby(&mut ruby, from, &mut current, blocks.len(), &mut origins);
+                    close_ruby(
+                        &mut ruby,
+                        from,
+                        &mut current,
+                        blocks.len(),
+                        &mut origins,
+                        &mut elems,
+                    );
                 }
                 // `html` and `body` stay: text after `</body>` still has a root and a body.
                 stack.truncate(pos.max(2));
+            }
+            // ブロックを包んでいた行内の要素を閉じたら、その後の字は外の要素の段落にする。閉じた
+            // 要素の指定と `::before`・`::after` を、後ろの字に当てないため。
+            if current.is_empty()
+                && popped == Some(cur_elem)
+                && !BLOCK_TAGS.contains(&name.as_str())
+                && !matches!(name.as_str(), "td" | "th" | "tbody" | "thead" | "tfoot")
+            {
+                cur_elem = stack.last().map_or(html_row, |o| o.id);
             }
         } else if name == "body" && stack.len() >= 2 && stack[1].tag == "body" {
             // `<body>` fills the place kept for it (it does not open a second one).
@@ -904,9 +1083,29 @@ pub(crate) fn parse_chapter_traced(
             } else {
                 ElemId::default()
             };
+            let mut ruby_mark = None;
+            if opts.mark_empty
+                && opts.build_blocks
+                && !matches!(name.as_str(), "ruby" | "rp" | "rtc")
+            {
+                let at = ruby.len().saturating_sub(1);
+                if let Some(open) = ruby.last_mut() {
+                    let starts_part = matches!(name.as_str(), "rt" | "rb");
+                    // `rt`・`rb` は、前の `rt`・`rb` の終わりのタグを省ける。
+                    if starts_part {
+                        open.close_marks();
+                    }
+                    let rt = name == "rt" || (open.in_rt && name != "rb");
+                    let start = open.len(rt);
+                    ruby_mark = open.mark(id, rt, start, usize::MAX).map(|mark| (at, mark));
+                }
+            }
             stack.push(Open {
                 id,
                 tag: name.clone(),
+                inlines: current.len(),
+                blocks: blocks.len(),
+                ruby_mark,
             });
         }
 
@@ -914,16 +1113,21 @@ pub(crate) fn parse_chapter_traced(
             "ruby" => {
                 parts.see(&name, closing, self_closing);
                 if closing {
-                    if let Some(OpenRuby {
-                        base,
-                        plain,
-                        rt,
-                        ctx,
-                        mut sources,
-                        ..
-                    }) = ruby.pop()
-                    {
+                    if let Some(mut open) = ruby.pop() {
+                        open.close_marks();
+                        let OpenRuby {
+                            base,
+                            plain,
+                            rt,
+                            ctx,
+                            marks,
+                            mut sources,
+                            ..
+                        } = open;
                         origins.append(blocks.len(), current.len(), &mut sources);
+                        if !rt.is_empty() {
+                            elems.set_ruby_marks(ctx.elem, marks);
+                        }
                         let rt = rt.finish();
                         if rt.is_empty() {
                             current.push(Inline::Text {
@@ -952,6 +1156,8 @@ pub(crate) fn parse_chapter_traced(
                     // text, so the reading order is kept and the outer
                     // reading only covers the text after the inner ruby.
                     if let Some(outer) = ruby.last_mut().filter(|r| !r.in_rt) {
+                        // 前の字を出すので、控えた範囲は合わなくなる。
+                        outer.clear_marks();
                         if !outer.base.is_empty() {
                             current.push(Inline::Text {
                                 plain: outer.plain.clone(),
@@ -959,6 +1165,7 @@ pub(crate) fn parse_chapter_traced(
                                 ctx: outer.ctx.clone(),
                                 char_offset: 0,
                             });
+                            outer.base_chars = 0;
                         }
                     }
                     // 積めた `ruby` の要素はスタックの末尾。深さの上限で積めなければ、その上。
@@ -968,11 +1175,15 @@ pub(crate) fn parse_chapter_traced(
                         base: String::new(),
                         plain: pre_mask(&stack),
                         rt: Reading::default(),
+                        base_chars: 0,
+                        rt_chars: 0,
                         in_rt: false,
                         ctx: context(&elems, &stack, chapter_href),
                         depth,
                         start: lexeme.start,
                         sources: Vec::new(),
+                        marks: Vec::new(),
+                        open: Vec::new(),
                     });
                     // ルビの印は、中の画像や改行より前に置く。親の字は、後で `ruby` の行内に付く。
                     origins.push(blocks.len(), current.len(), Part::anchor(lexeme.start));
@@ -1096,11 +1307,8 @@ pub(crate) fn parse_chapter_traced(
             "br" => {
                 if !(closing && closes_br) {
                     // ルビの読みの中の改行は、読みの字にして、本文の字に数えない。
-                    if let Some(OpenRuby {
-                        rt, in_rt: true, ..
-                    }) = ruby.last_mut()
-                    {
-                        rt.line_break();
+                    if let Some(open) = ruby.last_mut().filter(|open| open.in_rt) {
+                        open.line_break();
                     } else {
                         let mut elem_row = context(&elems, &stack, chapter_href).elem;
                         if opts.build_blocks {
@@ -1341,10 +1549,8 @@ pub(crate) fn parse_chapter_traced(
         };
         pending.push_str(&rest);
         if let Some(open) = ruby.last_mut() {
-            if open.in_rt {
-                open.rt.push_str(&pending);
-            } else {
-                open.base.push_str(&pending);
+            open.push(&pending);
+            if !open.in_rt {
                 open.sources.append(&mut sources);
             }
         } else {
@@ -1357,7 +1563,14 @@ pub(crate) fn parse_chapter_traced(
             });
         }
     }
-    close_ruby(&mut ruby, 0, &mut current, blocks.len(), &mut origins);
+    close_ruby(
+        &mut ruby,
+        0,
+        &mut current,
+        blocks.len(),
+        &mut origins,
+        &mut elems,
+    );
     flush(&mut blocks, &cur_tag, &cur_class, cur_elem, &mut current);
 
     // Assign char offsets and build plain text. Blocks without

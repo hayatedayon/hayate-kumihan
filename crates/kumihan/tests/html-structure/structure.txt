@@ -1269,11 +1269,11 @@ B1 tag=body class=- len=2 hash=57aeee96a92e7e90 tail=[html#0:1/1:1/1:1x1:-:-:-:0
   T@11 "「" link=- len=5 hash=173517401e8a8ede tail=[q#2:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d83f8289abd1426f6 | q#2:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d83f8289abd1426f6]
 B2 tag=p class=- len=5 hash=2aa936b11f40a572 tail=[q#2:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d83f8289abd1426f6 | p#3:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
   T@13 "段落" link=- len=5 hash=2aa936b11f40a572 tail=[q#2:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d83f8289abd1426f6 | p#3:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
-B3 tag=body class=- len=4 hash=69e5c59564406ddd tail=[q#1:2/2:1/1:1x1:-:-:-:0:0:1:0:1:2000:db628ff21e5f6c0b8 | q#2:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d83f8289abd1426f6]
+B3 tag=body class=- len=3 hash=3acf7c30725f1e54 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:6000:d0f6f35c37fc73170 | q#1:2/2:1/1:1x1:-:-:-:0:0:1:0:1:2000:db628ff21e5f6c0b8]
   T@16 "」" link=- len=4 hash=489e0bfc308564b1 tail=[q#1:2/2:1/1:1x1:-:-:-:0:0:1:0:1:2000:db628ff21e5f6c0b8 | q#0:0/0:0/0:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
   T@17 "」" link=- len=3 hash=7c9e43db2720b58d tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:6000:d0f6f35c37fc73170 | q#0:0/0:0/0:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
-layout-no-relations	blocks=4 hash=570b6d27a66f6a46 anchors=[]
-layout-all	blocks=4 hash=62a09d95966c8e9a anchors=[]
+layout-no-relations	blocks=4 hash=3362f91bdb0534b2 anchors=[]
+layout-all	blocks=4 hash=81d8b506b5e68190 anchors=[]
 
 ## q-wraps-block
 plain	「\n引用の段落\n」\n後
@@ -1283,12 +1283,12 @@ B0 tag=body class=- len=2 hash=dd5a453521a16d36 tail=[html#0:1/1:1/1:1x1:-:-:-:0
   T@0 "「" link=- len=4 hash=f7d74affb05dd150 tail=[q#1:1/2:1/1:1x1:-:-:-:0:0:0:1:1:1001:d7878c87d306deab3 | q#1:1/2:1/1:1x1:-:-:-:0:0:0:1:1:1001:d7878c87d306deab3]
 B1 tag=p class=- len=4 hash=007eb792d3157131 tail=[q#1:1/2:1/1:1x1:-:-:-:0:0:0:1:1:1001:d7878c87d306deab3 | p#2:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
   T@2 "引用の段落" link=- len=4 hash=007eb792d3157131 tail=[q#1:1/2:1/1:1x1:-:-:-:0:0:0:1:1:1001:d7878c87d306deab3 | p#2:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
-B2 tag=body class=- len=3 hash=83806970f9f41499 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:3000:dec0f52411f66d464 | q#1:1/2:1/1:1x1:-:-:-:0:0:0:1:1:1001:d7878c87d306deab3]
+B2 tag=body class=- len=2 hash=dd5a453521a16d36 tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:3000:dec0f52411f66d464]
   T@8 "」" link=- len=3 hash=2994e84b31996a8f tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:3000:dec0f52411f66d464 | q#0:0/0:0/0:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
 B3 tag=p class=- len=3 hash=c42600c6c948e966 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:3000:dec0f52411f66d464 | p#1:2/2:1/1:1x1:-:-:-:0:0:1:0:0:0:d4a903a74c1651e71]
   T@10 "後" link=- len=3 hash=c42600c6c948e966 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:3000:dec0f52411f66d464 | p#1:2/2:1/1:1x1:-:-:-:0:0:1:0:0:0:d4a903a74c1651e71]
-layout-no-relations	blocks=4 hash=5327f205e23932e1 anchors=[]
-layout-all	blocks=4 hash=d1185ccb1319c41c anchors=[]
+layout-no-relations	blocks=4 hash=3f9996de6ac64468 anchors=[]
+layout-all	blocks=4 hash=ae2f5f22f9be1ea7 anchors=[]
 
 ## video-with-fallback
 plain	前代替後

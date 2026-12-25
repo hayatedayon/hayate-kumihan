@@ -41,6 +41,22 @@ pub struct ElemTable {
     rows: Vec<Row>,
     /// 行が持つ文字列と属性の入れ物の合計（バイト）。
     heap: usize,
+    /// `ruby` の中の要素の範囲。`ruby` の行の番号で引く。`::before`・`::after` のある本の組版の
+    /// 読みだけが作る。
+    ruby_marks: std::collections::HashMap<u32, Vec<RubyMark>>,
+}
+
+/// `ruby` の中の要素 1 つが、親文字か読みの何字目から何字目かを占めるか。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RubyMark {
+    pub(crate) elem: ElemId,
+    /// 読みの側か。親文字の側なら `false`。
+    pub(crate) rt: bool,
+    pub(crate) start: usize,
+    /// 閉じるまでは `usize::MAX`。
+    pub(crate) end: usize,
+    /// 同じ `ruby` の中で、外にある要素の数。
+    pub(crate) depth: usize,
 }
 
 impl ElemTable {
@@ -143,6 +159,17 @@ impl ElemTable {
             .map(|r| &r.elem)
             .find(|e| e.tag == tag)
             .cloned()
+    }
+
+    /// `ruby` の行の中の要素の範囲。要素の現れた順。
+    pub(crate) fn ruby_marks(&self, ruby: ElemId) -> &[RubyMark] {
+        self.ruby_marks.get(&ruby.0).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn set_ruby_marks(&mut self, ruby: ElemId, marks: Vec<RubyMark>) {
+        if !marks.is_empty() {
+            self.ruby_marks.insert(ruby.0, marks);
+        }
     }
 
     /// 表のどれかの行の要素が `f` に当たるか。
