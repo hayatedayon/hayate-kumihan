@@ -73,6 +73,8 @@ python3 -I build_decomposed.py sub.ttf .
 - `HayateTestIvs.ttf`: a `cmap` format 14 table that maps the sequence U+543E U+E0100 to the glyph of U+8F29, so the test checks that an ideographic variation sequence takes the glyph of its pair.
 - `HayateTestCollection.ttc`: two faces in one collection, `HayateTestCollA` (the test outlines) and `HayateTestCollB` (the same glyphs, 1.25 times wider and 0.8 times as tall), so that the second face of a collection is drawn.
 - `HayateTestCentered.ttf` (built by `build_centered.py`, outlines drawn there): U+3002 in the middle of its box, as in Traditional Chinese fonts, U+300D in the upper left, U+3042, and U+203C narrower than the em. The tests check that punctuation is not tightened where that would lay one glyph over the next.
+- `HayateTestMath.ttf` (built by `build_math.py`, outlines drawn there): U+1D465 and U+1D42F and no Latin letters, so the MathML tests can tell that a letter was moved to its math alphanumeric code point.
+- `HayateTestSerifItalic.ttf` (built by `build_italic.py`, same license as `HayateTestSerif.ttf`): the italic face of that family with U+0078 only, so the MathML tests can tell which face a letter was taken from.
 
 The seeds of the fuzz target `shape_text` (`crates/kumihan/fuzz/seeds/shape_text/`) each hold a copy of one of these fonts (or of the font of a test of the shaper), after four bytes and before the text, so they are under the same license (`OFL.txt`, in this folder). The name records for the copyright and the license (0, 13 and 14) are kept in every font here, and so in the seeds.
 

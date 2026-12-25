@@ -305,7 +305,10 @@ enum Item {
     /// along-flow size and `cross` the cross-flow size.
     Math {
         glyphs: Vec<(Glyph, f32, f32)>,
-        rects: Vec<(f32, f32, f32, f32)>,
+        /// 矩形と、行に合わせるための情報（項目を大きくしないように別に持つ）。
+        extra: Box<MathExtra>,
+        /// ベースラインを決める字の大きさ。
+        baseline_size: f32,
         width: f32,
         ascent: f32,
         /// Total box height (ascent + descent).
@@ -316,7 +319,6 @@ enum Item {
         /// column: the box is rotated 90° clockwise, like a
         /// sideways Latin run.
         sideways: bool,
-        color: [u8; 4],
     },
     /// An image in the line: a list marker (`list-style-image`) or a small
     /// `<img>` that sits in the text. Never plain text, so it takes no
@@ -368,9 +370,23 @@ enum Item {
     },
 }
 
+/// 式の項目の、字形と寸法のほかの情報。
+#[derive(Clone)]
+struct MathExtra {
+    rects: Vec<math::MathRect>,
+    /// 組んだ大きさから縮めた倍率。
+    scale: f32,
+    /// 縮めても行に入らないときに、式の代わりに置く本文の字。
+    fallback: Vec<Item>,
+}
+
 impl Item {
     /// この項目が持つ字形を、ルビの読みも含めてすべて渡す。
     fn for_each_glyph_mut(&mut self, mut f: impl FnMut(&mut Glyph)) {
+        self.visit_glyphs(&mut f);
+    }
+
+    fn visit_glyphs(&mut self, f: &mut dyn FnMut(&mut Glyph)) {
         match self {
             Item::Glyph(glyph) | Item::Hyphen { glyph, .. } => f(glyph),
             Item::Ruby { base, rt, .. } => base.iter_mut().chain(rt).for_each(f),
@@ -378,7 +394,12 @@ impl Item {
                 glyphs.iter_mut().for_each(f)
             }
             Item::Warichu { rows, .. } => rows.iter_mut().flatten().for_each(f),
-            Item::Math { glyphs, .. } => glyphs.iter_mut().for_each(|(glyph, ..)| f(glyph)),
+            Item::Math { glyphs, extra, .. } => {
+                glyphs.iter_mut().for_each(|(glyph, ..)| f(glyph));
+                for item in &mut extra.fallback {
+                    item.visit_glyphs(f);
+                }
+            }
             Item::Indent(_)
             | Item::Space(_)
             | Item::Break
@@ -5483,6 +5504,8 @@ fn chapter_segments(
     pitch: f32,
 ) -> Vec<Segment> {
     let settings = run.settings;
+    // 式の点の上限は章ごと。まとめて組んでも、章ごとに組んでも、同じ結果にする。
+    shaper.math_dots = shaper::MAX_CHAPTER_DOTS;
     // 中で `run` は行内の組み方の名前に使うので、止める印は別の名前で持つ。
     let run_shared = run.shared;
     let named = run.shared.reads_page_selectors();
@@ -5957,6 +5980,7 @@ fn chapter_segments(
                         | Item::Sideways(_)
                         | Item::VerticalRun(_)
                         | Item::Warichu { .. }
+                        | Item::Math { .. }
                         | Item::CellEnd { .. }
                         | Item::Rule { .. }
                 )
@@ -6636,45 +6660,73 @@ fn chapter_segments(
                         .as_deref()
                         .filter(|_| !style.visibility_hidden)
                         .map(Arc::from);
-                    let max_width = geometry.content_width().max(style.font_size);
+                    // 行の長さ。縦組みで横倒しにする式は、この長さに収める。
+                    let line = if vertical {
+                        geometry.content_height()
+                    } else {
+                        geometry.content_width()
+                    };
+                    let max_length = line.max(style.font_size);
+                    // 行を重ねる向きの、ページの本文の長さ。
+                    let across = if vertical {
+                        geometry.content_width()
+                    } else {
+                        geometry.content_height()
+                    };
+                    let max_block = across.max(style.font_size);
                     let from = items.len();
+                    // 式を組めないときと、行に入らないときは、本文の形の字を置く。
+                    let mut plain = Vec::new();
+                    // 式の本文の形は空白の無い長い語になるので、どこでも折り返せるようにする。
+                    let mut wrapping = run.clone();
+                    if vertical {
+                        wrapping.overflow_wrap = crate::css::OverflowWrap::Anywhere;
+                        push_vertical_text(
+                            shaper,
+                            text,
+                            style.font_size,
+                            &wrapping,
+                            *char_offset,
+                            &mut plain,
+                        );
+                    } else {
+                        wrapping.break_all = true;
+                        push_horizontal_text(
+                            shaper,
+                            text,
+                            style.font_size,
+                            &wrapping,
+                            *char_offset,
+                            &mut plain,
+                        );
+                    }
+                    if text.contains(is_dropped_from_plain) {
+                        let flags = plain_flags(text, &[]);
+                        to_plain_positions(&mut plain, *char_offset, &flags);
+                    }
                     match math_item(
                         markup,
                         style.font_size,
                         vertical,
-                        max_width,
+                        (max_length, max_block),
                         shaper,
-                        &run,
+                        (
+                            &run,
+                            if style.visibility_hidden {
+                                0.0
+                            } else {
+                                style.opacity.clamp(0.0, 1.0)
+                            },
+                        ),
                         *char_offset,
                     ) {
-                        Some(item) => items.push(item),
-                        None => {
-                            // Markup produced nothing typesettable:
-                            // keep the flattened text.
-                            if vertical {
-                                push_vertical_text(
-                                    shaper,
-                                    text,
-                                    style.font_size,
-                                    &run,
-                                    *char_offset,
-                                    &mut items,
-                                );
-                            } else {
-                                push_horizontal_text(
-                                    shaper,
-                                    text,
-                                    style.font_size,
-                                    &run,
-                                    *char_offset,
-                                    &mut items,
-                                );
+                        Some(mut item) => {
+                            if let Item::Math { extra, .. } = &mut item {
+                                extra.fallback = plain;
                             }
-                            if text.contains(is_dropped_from_plain) {
-                                let flags = plain_flags(text, &[]);
-                                to_plain_positions(&mut items[from..], *char_offset, &flags);
-                            }
+                            items.push(item);
                         }
+                        None => items.append(&mut plain),
                     }
                     // 数式の組みは、本文の形（`(a)/(b)` など）と字の数が違うことがある。
                     keep_within(&mut items[from..], *char_offset, range.end.get());
@@ -7115,7 +7167,10 @@ impl BreakStyle {
 /// Incremental line breaker: yields one column/row at a time so the
 /// caller can vary `max_len` per line (float wrap-around).
 struct LineBreaker<'a> {
-    items: &'a [Item],
+    /// 式を本文の字に置き換えるときだけ写す。
+    items: std::borrow::Cow<'a, [Item]>,
+    /// 式を収める長さ。`None` は今の行の長さ（`text-wrap` で行を狭めて試すときに指定する）。
+    formula_len: Option<f32>,
     pos: usize,
     carry: Vec<Item>,
     align: TextAlign,
@@ -7192,7 +7247,8 @@ impl<'a> LineBreaker<'a> {
 
     fn with_align(items: &'a [Item], align: TextAlign) -> Self {
         Self {
-            items,
+            items: std::borrow::Cow::Borrowed(items),
+            formula_len: None,
             pos: 0,
             carry: Vec::new(),
             align,
@@ -7401,6 +7457,20 @@ impl<'a> LineBreaker<'a> {
         line
     }
 
+    /// 次に置く式に使える長さ。行にあるのが字下げ・空き・始め括弧だけのときは、その分を引く
+    /// （式の前では切れないので、同じ行に収める）。
+    fn formula_room(&self, line: &[Item], max_len: f32) -> f32 {
+        let len = self.formula_len.unwrap_or(max_len);
+        let leads = |i: &Item| {
+            matches!(i, Item::Indent(_) | Item::Space(_))
+                || i.kinsoku_tail_char().is_some_and(end_prohibited)
+        };
+        if !matches!(self.items.get(self.pos), Some(Item::Math { .. })) || !line.iter().all(leads) {
+            return len;
+        }
+        len - line.iter().map(Item::advance).sum::<f32>()
+    }
+
     fn next_line(&mut self, max_len: f32) -> Option<Line> {
         // 取り消されたら行を作らない。途中の結果は呼んだ側が捨てる。
         if self.shared.is_some_and(RunShared::cancelled) {
@@ -7488,6 +7558,19 @@ impl<'a> LineBreaker<'a> {
                 }
                 _ => {}
             }
+            // 行より長い式は、行に収まる大きさに縮める。下限より小さくなる式は、本文の字に置き換える。
+            let room = self.formula_room(&line, max_len);
+            if let Item::Math { advance, extra, .. } = item {
+                if *advance > room
+                    && room > 1.0
+                    && extra.scale * room / advance < math::MIN_FORMULA_SCALE
+                    && !extra.fallback.is_empty()
+                {
+                    let fallback = extra.fallback.clone();
+                    self.items.to_mut().splice(self.pos..=self.pos, fallback);
+                    continue;
+                }
+            }
             // 行頭のルビは、前の行の字へ掛けない（その側は親文字の外に空ける）。
             let unhung;
             let item = match item {
@@ -7509,6 +7592,14 @@ impl<'a> LineBreaker<'a> {
                         overhang: *overhang,
                         hang: [0.0, hang[1]],
                     };
+                    &unhung
+                }
+                Item::Math { advance, extra, .. } if *advance > room && room > 1.0 => {
+                    let factor = (room / advance).max(math::MIN_FORMULA_SCALE / extra.scale);
+                    let mut shrunk = item.clone();
+                    // 丸めの誤差で次の行へ送らないように、わずかに小さくする。
+                    scale_math(&mut shrunk, factor * 0.99999);
+                    unhung = shrunk;
                     &unhung
                 }
                 _ => item,
@@ -8514,28 +8605,27 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: f
             }
             Item::Math {
                 glyphs,
-                rects,
+                extra,
                 width,
                 ascent,
                 height,
                 advance,
                 sideways,
-                color,
                 ..
             } => {
                 if *sideways {
                     // Box rotated 90° clockwise: box (u, v) maps
                     // to page (x_center + height/2 - v, y + u).
-                    for (rx, ry, rw, rh) in rects {
-                        let v = ascent + ry;
+                    for r in &extra.rects {
+                        let v = ascent + r.y;
                         page.items.push(DisplayItem::Rect(RectPlacement {
                             rect: Rect {
-                                x: x_center + height / 2.0 - (v + rh),
-                                y: y + rx,
-                                width: *rh,
-                                height: *rw,
+                                x: x_center + height / 2.0 - (v + r.h),
+                                y: y + r.x,
+                                width: r.h,
+                                height: r.w,
                             },
-                            color: (*color).into(),
+                            color: r.color.into(),
                             corner_radii: [0.0; 4],
                             effects: None,
                             z_index: 0,
@@ -8559,15 +8649,15 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: f
                 }
                 // Upright box centred in the column.
                 let left = x_center - width / 2.0;
-                for (rx, ry, rw, rh) in rects {
+                for r in &extra.rects {
                     page.items.push(DisplayItem::Rect(RectPlacement {
                         rect: Rect {
-                            x: left + rx,
-                            y: y + ascent + ry,
-                            width: *rw,
-                            height: *rh,
+                            x: left + r.x,
+                            y: y + ascent + r.y,
+                            width: r.w,
+                            height: r.h,
                         },
-                        color: (*color).into(),
+                        color: r.color.into(),
                         corner_radii: [0.0; 4],
                         effects: None,
                         z_index: 0,
@@ -8801,24 +8891,23 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
             }
             Item::Math {
                 glyphs,
-                rects,
+                extra,
+                baseline_size,
                 width,
                 advance,
-                color,
                 ..
             } => {
                 // Baseline aligned with the surrounding text.
-                let size = glyphs.first().map(|(g, _, _)| g.font_size).unwrap_or(0.0);
-                let baseline = y_top + pitch - pitch * 0.12 - size * 0.2;
-                for (rx, ry, rw, rh) in rects {
+                let baseline = y_top + pitch - pitch * 0.12 - baseline_size * 0.2;
+                for r in &extra.rects {
                     page.items.push(DisplayItem::Rect(RectPlacement {
                         rect: Rect {
-                            x: x + rx,
-                            y: baseline + ry,
-                            width: *rw,
-                            height: *rh,
+                            x: x + r.x,
+                            y: baseline + r.y,
+                            width: r.w,
+                            height: r.h,
                         },
-                        color: (*color).into(),
+                        color: r.color.into(),
                         corner_radii: [0.0; 4],
                         effects: None,
                         z_index: 0,
@@ -9772,6 +9861,7 @@ fn break_lines_styled(
     let break_at = |width: f32| -> Vec<Line> {
         let mut breaker = LineBreaker::with_style(items, align, style);
         breaker.shared = shared;
+        breaker.formula_len = Some(len);
         let mut lines = Vec::new();
         while let Some(line) = breaker.next_line(width.max(10.0)) {
             lines.push(line);
@@ -9813,6 +9903,49 @@ fn break_lines_styled(
         return best;
     }
     lines
+}
+
+impl Glyph {
+    /// 字の大きさ、送り、描く位置のずれを `factor` 倍にする（式を縮めるとき）。
+    fn scale(&mut self, factor: f32) {
+        self.font_size *= factor;
+        self.advance *= factor;
+        // `as` は範囲の外を端の値にする。
+        self.offset = self.offset.map(|v| (f32::from(v) * factor).round() as i16);
+    }
+}
+
+/// 式の項目を `factor` 倍にする。
+fn scale_math(item: &mut Item, factor: f32) {
+    let Item::Math {
+        glyphs,
+        baseline_size,
+        width,
+        ascent,
+        height,
+        advance,
+        cross,
+        extra,
+        ..
+    } = item
+    else {
+        return;
+    };
+    extra.scale *= factor;
+    for (g, x, y) in glyphs {
+        g.scale(factor);
+        *x *= factor;
+        *y *= factor;
+    }
+    for r in &mut extra.rects {
+        r.x *= factor;
+        r.y *= factor;
+        r.w *= factor;
+        r.h *= factor;
+    }
+    for length in [baseline_size, width, ascent, height, advance, cross] {
+        *length *= factor;
+    }
 }
 
 fn content_inline_size(content: &BoxContent) -> f32 {
@@ -13861,7 +13994,7 @@ mod glyph_tests {
     #[test]
     fn glyph_and_item_stay_small() {
         assert_eq!(std::mem::size_of::<Glyph>(), 64);
-        assert_eq!(std::mem::size_of::<Item>(), 80);
+        assert_eq!(std::mem::size_of::<Item>(), 72);
     }
 
     /// 前進幅 0 の字と分ける位置が並んだ後ろで、つながる字の並びがあふれても、時間が 2 乗に増えない。

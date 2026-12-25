@@ -62,7 +62,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | 脚注（noteref/footnote/aside） | 対応済み | ポップアップ用本文取得 |
 | 画像（img/image、picture内img） | 対応済み | alt保持、拡大支援、float回り込み。文字のある段落の中の、floatのない1行に収まる画像は、行の中の字と字の間に置く。`srcset`（w/x記述子）と`picture/source`選択に対応 |
 | インラインSVG・SVG内文字 | 対応済み | 入れ子含む。`<svg>` の中の `<image>` は、本の中の JPEG・PNG・GIF・WebP と `data:` の画像を描き、1 つの `<svg>` に 16 枚まで |
-| MathML | 対応済み | 分数・根号・上下付き・行列・上下限。伸縮演算子は部品合成（⎛⎜⎝等）、mtable列揃え（columnalign）対応 |
+| MathML | 対応済み | 扱いの詳細は下の「MathML の対応」 |
 | figure/figcaption、details/summary | 対応済み | |
 | header/footer/main/nav/address等 | 対応済み | ブロックとして組版 |
 | q（引用符）、mark、code/kbd/samp/var、dfn/cite、abbr | 対応済み | UAスタイル |
@@ -76,6 +76,35 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | epub:trigger、template | 対応済み | 対話・スクリプト前提のため内容を表示しない（本文の流れを汚さない） |
 | 章ごとのCSS（link/style） | 対応済み | 章宣言のシートを文書順に適用。`media`を評価し、`type`がCSSでない指定は読まない。コメント、`template`、選ばれない`epub:switch`の枝の中の指定と、`<?xml-stylesheet?>`の処理命令も読まない。内部`@import`を展開（循環・深さ・容量上限付き、外部URLは取得しない）。行ピッチ等の本全体設定は本全体CSS基準 |
 | DAISY DTBook / OEB | 対応済み | level/sidebar/note等 |
+
+### MathML の対応
+
+字の大きさに決まった比を掛けて寸法を出し、字体が持つ OpenType MATH 表は読まない。
+数式として組む間は式を改行せず、行の長さや本文領域の高さに収まらない式は縮小する。
+元の大きさの 0.3 倍より小さくしないと収まらない式は、数式として組まずに中の字を本文の字で並べ、どの字の間でも折り返せるようにする。
+
+| 要素と属性 | 組版での扱い |
+|---|---|
+| `math` | 子を数式にする。`display="block"` は `displaystyle="true"` の扱い。空でない `alttext` があるときは数式にせず、その文を本文の字で出す |
+| `altimg` | 画像は使わず MathML を組む |
+| `mi` | 1 字は斜体で、本文の字体の数学用英数字、本文の字体の斜体、ほかの字体の数学用英数字、立体の字の順に使う |
+| `mn`、`mtext`、`ms` | 中の字を順に置く |
+| `mo` | `stretchy`、`movablelimits` に対応。`lspace` と `rspace` は書かれた分だけ空ける。`mrow` の子の `()[]{}\|` は部品を重ねて高さに合わせる |
+| `mrow`、一覧に無い要素 | 子を横一列にする |
+| `mfrac` | `linethickness`、`bevelled` に対応 |
+| `msqrt`、`mroot` | 根号を組み、`mroot` には指数が付く |
+| `msub`、`msup`、`msubsup` | 右側の下と上の添字 |
+| `mmultiscripts` | `mprescripts` 以降を左の添字にし、`none` は空にする。左右それぞれ 64 組が上限 |
+| `munder`、`mover`、`munderover` | 上下の添え物。`∑` などは大型にする。`movablelimits` の演算子は、`displaystyle="false"` なら添え物を右の添字にする |
+| `mtable`、`mtr`、`mtd` | `columnalign`、`columnspan`、`rowspan` に対応 |
+| `mfenced` | `open`、`close`、`separators` に対応 |
+| `mspace` | `width`、`height`、`depth` を空ける。書かなければ 0 |
+| `mphantom` | 寸法だけを持ち、字は描かない |
+| `menclose` | `notation` の `box`、`roundedbox`（角は丸くならない）、`circle`、`top`、`bottom`、`left`、`right`、`longdiv`、`actuarial`、`madruwb`、`radical`、`phasorangle`、`horizontalstrike`、`verticalstrike`、`updiagonalstrike`、`downdiagonalstrike` |
+| `mpadded` | `width`、`height`、`depth`、`lspace`、`voffset` に対応 |
+| `semantics` | 1 番目の子を組み、`annotation` と `annotation-xml` は出さない |
+| 要素に付ける指定 | `mathsize`、`mathcolor`、`mathbackground`、`mathvariant`、`displaystyle`、`scriptlevel`（`mstyle` でも指定できる） |
+| 上限 | 要素数 2000、入れ子 32 段、表 64 行と 64 列、左右の添字各 64 組。超える式と 256 KiB を超える `math` は本文の字にする。斜めの線と円は小さい点を並べて描き、点の数が 1 つの式か章の上限を超えるときは、その線を矩形 1 個で代える。添字や `mathsize` で変わる字の大きさは、本文の字の 0.3 倍から 6 倍 |
 
 ## CSS
 
