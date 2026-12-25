@@ -22,20 +22,95 @@ pub(crate) fn prepare(xhtml: &str) -> Cow<'_, str> {
     }
 }
 
+/// 下ごしらえした字の位置を、元の章の位置に戻す表。(下ごしらえ後の始まり, 元の始まり) の順の並び。
+#[derive(Debug, Default)]
+pub(crate) struct SourceMap(Vec<(usize, usize)>);
+
+impl SourceMap {
+    /// 下ごしらえした字の位置 `at` が、元の章で指す位置。
+    pub(crate) fn source(&self, at: usize) -> usize {
+        match self
+            .0
+            .partition_point(|&(clean, _)| clean <= at)
+            .checked_sub(1)
+        {
+            Some(i) => self.0[i].1 + (at - self.0[i].0),
+            None => at,
+        }
+    }
+
+    /// `from..to` を、元の章で切れ目なく続く範囲に分ける。
+    pub(crate) fn pieces(
+        &self,
+        from: usize,
+        to: usize,
+    ) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let next = self.0.partition_point(|&(clean, _)| clean <= from);
+        let mut start = from;
+        self.0[next..]
+            .iter()
+            .map(|&(clean, _)| clean)
+            .take_while(move |&clean| clean < to)
+            .chain(std::iter::once(to))
+            .map(move |end| {
+                let piece = (start, end);
+                start = end;
+                piece
+            })
+    }
+
+    /// `first` で下ごしらえした字を、もう 1 度下ごしらえした表 `self` を、元の章への表にする。
+    fn after(self, first: &SourceMap, len: usize) -> SourceMap {
+        let mut out = Vec::with_capacity(self.0.len().max(first.0.len()));
+        for (i, &(clean, middle)) in self.0.iter().enumerate() {
+            let end = middle + (self.0.get(i + 1).map_or(len, |n| n.0) - clean);
+            out.extend(
+                first
+                    .pieces(middle, end)
+                    .map(|(a, _)| (clean + (a - middle), first.source(a))),
+            );
+        }
+        SourceMap(out)
+    }
+}
+
+/// [`prepare`] と同じ下ごしらえをして、位置を戻す表も作る。
+pub(crate) fn prepare_mapped(xhtml: &str) -> (Cow<'_, str>, SourceMap) {
+    let mut first = SourceMap::default();
+    let uncommented = without_comments_into(xhtml, Some(&mut first));
+    let mut second = SourceMap::default();
+    let cleaned = without_inert_into(&uncommented, Some(&mut second));
+    let len = cleaned.len();
+    let cleaned = match cleaned {
+        Cow::Borrowed(_) => match uncommented {
+            Cow::Borrowed(s) => Cow::Borrowed(&s[..len]),
+            Cow::Owned(mut s) => {
+                s.truncate(len);
+                Cow::Owned(s)
+            }
+        },
+        Cow::Owned(out) => Cow::Owned(out),
+    };
+    (cleaned, second.after(&first, len))
+}
+
 /// 元の文字の範囲を、前から順に残していく。先頭から続く範囲だけのうちは、確保しない。
-struct Splice<'a> {
+struct Splice<'a, 'm> {
     src: &'a str,
     /// 先頭から切れ目なく残した長さ（`out` が無いうちだけ意味がある）。
     prefix: usize,
     out: Option<String>,
+    /// 位置を戻す表を作るときだけ持つ。
+    map: Option<&'m mut SourceMap>,
 }
 
-impl<'a> Splice<'a> {
-    fn new(src: &'a str) -> Self {
+impl<'a, 'm> Splice<'a, 'm> {
+    fn new(src: &'a str, map: Option<&'m mut SourceMap>) -> Self {
         Splice {
             src,
             prefix: 0,
             out: None,
+            map,
         }
     }
 
@@ -44,6 +119,10 @@ impl<'a> Splice<'a> {
             return;
         }
         let src = self.src;
+        if let Some(map) = &mut self.map {
+            map.0
+                .push((self.out.as_ref().map_or(self.prefix, String::len), from));
+        }
         match &mut self.out {
             None if from == self.prefix => self.prefix = to,
             out => out
@@ -66,10 +145,17 @@ impl<'a> Splice<'a> {
 
 /// コメントを除く。タグの中と、CDATA・`script`・`style` の中身は残す。
 pub(crate) fn without_comments(xhtml: &str) -> Cow<'_, str> {
+    without_comments_into(xhtml, None)
+}
+
+fn without_comments_into<'a>(xhtml: &'a str, map: Option<&mut SourceMap>) -> Cow<'a, str> {
     if !xhtml.contains("<!--") {
+        if let Some(map) = map {
+            map.0.push((0, 0));
+        }
         return Cow::Borrowed(xhtml);
     }
-    let mut out = Splice::new(xhtml);
+    let mut out = Splice::new(xhtml, map);
     let mut kept = 0;
     let mut lexer = Lexer::new(xhtml);
     while let Some(lexeme) = lexer.next_lexeme() {
@@ -105,7 +191,14 @@ fn may_hold_inert(s: &str) -> bool {
 }
 
 fn without_inert(xhtml: &str) -> Cow<'_, str> {
+    without_inert_into(xhtml, None)
+}
+
+fn without_inert_into<'a>(xhtml: &'a str, map: Option<&mut SourceMap>) -> Cow<'a, str> {
     if !may_hold_inert(xhtml) {
+        if let Some(map) = map {
+            map.0.push((0, 0));
+        }
         return Cow::Borrowed(xhtml);
     }
     let spans = NextTags::scan(xhtml, NAMES.len(), |tag| {
@@ -120,7 +213,7 @@ fn without_inert(xhtml: &str) -> Cow<'_, str> {
             .map(|id| (id, closing))
     });
     let inert = Inert { src: xhtml, spans };
-    let mut out = Splice::new(xhtml);
+    let mut out = Splice::new(xhtml, map);
     inert.keep(0, xhtml.len(), 0, &mut out);
     out.finish()
 }
@@ -137,7 +230,7 @@ impl Inert<'_> {
     }
 
     /// `from..to` のうち、読む所を `out` に残す。`depth` は枝の中の読み直しの段数。
-    fn keep(&self, from: usize, to: usize, depth: usize, out: &mut Splice<'_>) {
+    fn keep(&self, from: usize, to: usize, depth: usize, out: &mut Splice<'_, '_>) {
         if depth > MAX_SWITCH_DEPTH || !may_hold_inert(&self.src[from..to]) {
             out.keep(from, to);
             return;

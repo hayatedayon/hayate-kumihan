@@ -8,8 +8,6 @@
 //! 往復（位置 → CFI → 位置）は、本文だけが足す字（ブロックの間の `\n`・`<br>`・表のセルの終わり・
 //! 数式の中）を CFI で指せないので、元に戻らない位置がある。そこで往復の検査は「戻る」でなく、
 //! 「指せる位置へ寄り、単調で、寄る幅が 1 字以内（セルの中にブロックがある表と数式は除く）」を調べる。
-//! 今の CFI が本文と数え方の食い違う入力（`known_drift` が真の章）は、この検査から外し、
-//! 表にだけ今の値を残す。
 use std::path::PathBuf;
 
 use hayate_kumihan::book::chapter_plain_text;
@@ -216,7 +214,7 @@ fn the_position_to_cfi_table_of_whole_documents_does_not_change() {
 fn a_position_moves_to_a_pointable_one_and_never_backwards_past_a_character() {
     // 食い違う章は、見つけた分を全部まとめて出す（1 章目で止めない）。
     let mut failures: Vec<String> = Vec::new();
-    for c in cases().iter().filter(|c| !c.known_drift) {
+    for c in cases().iter() {
         let html = chapter_html(&c.body);
         let book = Book::from_html(&html, "c.xhtml").unwrap();
         let len = chapter_plain_text(&book.chapters[0]).chars().count();

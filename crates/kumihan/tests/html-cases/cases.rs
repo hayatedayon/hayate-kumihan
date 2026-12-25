@@ -5,8 +5,6 @@ use std::fmt::Write as _;
 pub struct Case {
     pub name: &'static str,
     pub body: String,
-    /// CFI の数え方が、本文に足す字とずれている入力。往復の検査から外す。
-    pub known_drift: bool,
     /// 寄る幅の検査を外す入力（セルの中にブロックがある表・数式）。
     pub wide_shift: bool,
     /// 今の動きが不具合だと分かっている入力の、今の値の説明。表に `note` の行として残し、
@@ -18,26 +16,8 @@ fn case(name: &'static str, body: &str) -> Case {
     Case {
         name,
         body: body.to_string(),
-        known_drift: false,
         wide_shift: false,
         note: "",
-    }
-}
-
-/// 今の値が不具合だと分かっている入力。往復の検査は外し、表にだけ今の値を残す。
-fn known(name: &'static str, note: &'static str, body: &str) -> Case {
-    Case {
-        known_drift: true,
-        note,
-        ..case(name, body)
-    }
-}
-
-/// 往復の検査は通るが、今の値を変える予定がある入力。表に今の値の説明を残す。
-fn noted(name: &'static str, note: &'static str, body: &str) -> Case {
-    Case {
-        note,
-        ..case(name, body)
     }
 }
 
@@ -97,14 +77,6 @@ fn descendants(n: usize) -> String {
     s
 }
 
-fn drift(name: &'static str, body: &str) -> Case {
-    Case {
-        known_drift: true,
-        note: "今の値: 位置を CFI にして戻すと、本文の位置から外れる",
-        ..case(name, body)
-    }
-}
-
 fn wide(name: &'static str, body: &str) -> Case {
     Case {
         wide_shift: true,
@@ -136,9 +108,6 @@ fn many_attrs(n: usize) -> String {
     s.push_str(" id=\"last\">本文</p><p>次</p>");
     s
 }
-
-const UNCLOSED_SIBLING: &str =
-    "今の値: 閉じない要素が親の兄弟になる。数えるための木を作り直すと変わる";
 
 pub fn cases() -> Vec<Case> {
     vec![
@@ -189,22 +158,22 @@ pub fn cases() -> Vec<Case> {
         case("attrs-odd", r#"<p =x id="a">本文</p><p a=1 =2 id="b">次</p>"#),
         case("attrs-40", &many_attrs(40)),
         case("attrs-130", &many_attrs(130)),
-        drift("q", "<p>前<q>引用<q>入れ子</q></q>後<q/>末</p><p><q>二段落</q></p>"),
-        drift("wbr", "<p>あ<wbr/>い<wbr/><wbr/>う</p>"),
-        drift("input", r#"<p>前<input type="text" value="値です"/>中<input placeholder="案内"/><input type="hidden" value="隠"/>後</p>"#),
-        drift("pre-crlf", "<pre>一\r\n二\r\n三</pre><p>後</p>"),
-        drift("crlf-text", "<p>一行目\r\n二行目\r\n三行目</p><p>後</p>"),
-        drift("td-self-closing", "<table><tr><td>甲</td><td/><td>丙</td></tr></table><p>後</p>"),
+        case("q", "<p>前<q>引用<q>入れ子</q></q>後<q/>末</p><p><q>二段落</q></p>"),
+        case("wbr", "<p>あ<wbr/>い<wbr/><wbr/>う</p>"),
+        wide("input", r#"<p>前<input type="text" value="値です"/>中<input placeholder="案内"/><input type="hidden" value="隠"/>後</p>"#),
+        case("pre-crlf", "<pre>一\r\n二\r\n三</pre><p>後</p>"),
+        case("crlf-text", "<p>一行目\r\n二行目\r\n三行目</p><p>後</p>"),
+        case("td-self-closing", "<table><tr><td>甲</td><td/><td>丙</td></tr></table><p>後</p>"),
         case("br-close-tag", "<p>一<br></br>二</p>"),
         case("br-in-rt", "<p><ruby>漢<rt>か<br/>ん</rt></ruby>字</p>"),
         case("cdata", "<p>前<![CDATA[a<b]]>後</p><p>次</p>"),
         case("attr-gt", r#"<p title="a>b">本文<span title="c>d">続</span>後</p>"#),
-        drift("template", "<p>前<template><p>隠れた段落</p><span>字</span></template>後</p><p>次</p>"),
-        drift(
+        case("template", "<p>前<template><p>隠れた段落</p><span>字</span></template>後</p><p>次</p>"),
+        case(
             "epub-switch",
             r#"<p>前</p><epub:switch xmlns:epub="http://www.idpf.org/2007/ops"><epub:case required-namespace="http://www.w3.org/1998/Math/MathML"><p>数式の枝</p></epub:case><epub:default><p>既定の枝</p></epub:default></epub:switch><p>後</p>"#,
         ),
-        drift(
+        case(
             "mixed",
             r#"<h1 id="t">題</h1><p>前<q>引用</q>あ<wbr/>い<input value="値"/><br/>次</p><table><tr><td>甲</td><td/></tr></table><pre>x
 y</pre><p>彼は<ruby>漢字<rt>かんじ</rt></ruby>後<template><p>隠</p></template>末</p>"#,
@@ -221,15 +190,15 @@ y</pre><p>彼は<ruby>漢字<rt>かんじ</rt></ruby>後<template><p>隠</p></te
         case("descendants-128", &descendants(128)),
         case("descendants-129", &descendants(129)),
         // 経路に合成の行が要る形。
-        known("q-twice-in-path", "今の値: 位置を CFI にして戻すと、本文の位置から外れる（入れ子の `q`）", "<p>前<q>外<q>内</q>外</q>後</p><q><q><p>段落</p></q></q>"),
-        known("q-wraps-block", "今の値: 位置を CFI にして戻すと、本文の位置から外れる（ブロックを囲む `q`）", "<q><p>引用の段落</p></q><p>後</p>"),
+        case("q-twice-in-path", "<p>前<q>外<q>内</q>外</q>後</p><q><q><p>段落</p></q></q>"),
+        case("q-wraps-block", "<q><p>引用の段落</p></q><p>後</p>"),
         case("video-with-fallback", r#"<p>前<video src="a.mp4"><source src="b.webm"/>代替</video>後</p>"#),
         case("video-block", r#"<video controls><p>中の段落</p></video><p>後</p>"#),
         case("hr-close-tag", "<p>前</p></hr><p>後</p>"),
         case("hr-open-close", "<p>前</p><hr></hr><p>後</p>"),
         case("self-closing-blocks", "<div/>前<p/>中<h1/>見出し<section/>後"),
         case("self-closing-list", "<ul/><li>項目</li><p>後</p>"),
-        known("second-body", "今の値: 位置を CFI にして戻すと、本文の位置から外れる（2 つ目の `body`）", "前<body>中<p>a</p></body>後"),
+        case("second-body", "前<body>中<p>a</p></body>後"),
         case("body-with-attrs-inside", r#"<body class="x"><p>a</p></body><p>b</p>"#),
         case("html-inside-body", r#"<html class="inner"><p>a</p></html><p>b</p>"#),
         // 字句の癖: 属性値の `>`、コメント、閉じない引用符、`script`。
@@ -238,20 +207,18 @@ y</pre><p>彼は<ruby>漢字<rt>かんじ</rt></ruby>後<template><p>隠</p></te
         case("template-attr-gt", r#"<template><p title="a>b"></template>x<p>y</p>"#),
         case("unclosed-quote", r#"<p title="a>b</p><p>次</p>"#),
         case("unclosed-single-quote", "<p title='x>y</p>z<p>次</p>"),
-        known("unclosed-quote-comment", "今の値: 位置を CFI にして戻すと、本文の位置から外れる（閉じない引用符の中のコメント）", r#"<p t="x>本文<!-- c -->続き"です>後</p><p>次</p>"#),
-        noted("unclosed-quote-at-end", "今の値: 閉じない引用符が `</body>` を飲み、どの位置の CFI も章の根になる", r#"<p>前</p><p class=""#),
+        case("unclosed-quote-comment", r#"<p t="x>本文<!-- c -->続き"です>後</p><p>次</p>"#),
+        case("unclosed-quote-at-end", r#"<p>前</p><p class=""#),
         case("script-comment-start", "<script>var a = \"<!--\";</script><p>x</p>"),
         case("script-with-lt", "<script>if (a < b) {}</script><p>後</p><p>末</p>"),
         // 章の字が消えないこと: 字の `<`、閉じない CDATA、引用符の中の `<`。
         case("lone-lt", "<p>a < b</p><p>1<2 <漢></p>"),
-        noted("lone-lt-tail", UNCLOSED_SIBLING, "<p>前</p><p>a < b"),
-        noted(
-            "unclosed-cdata",
-            UNCLOSED_SIBLING,
+        case("lone-lt-tail", "<p>前</p><p>a < b"),
+        case("unclosed-cdata",
             "<p><![CDATA[abc</p><p>次</p>",
         ),
         case("attr-lt-gt", r#"<p title="a<b>c">本文</p>"#),
-        noted("br-blank-close-tag", "今の値: `</br>` の改行が CFI の木に無く、後ろの字が 1 字ずれる", "<p>一<br>\n </br>二</br>三</p>"),
+        case("br-blank-close-tag", "<p>一<br>\n </br>二</br>三</p>"),
         case("style-block", "<style>p { color: red }</style><p>本文</p>"),
         // `tag_attr` の癖。
         case("attr-data-id", r#"<p data-id="x" id="real">a</p><p data-id="y">b</p>"#),
@@ -268,10 +235,12 @@ y</pre><p>彼は<ruby>漢字<rt>かんじ</rt></ruby>後<template><p>隠</p></te
         case("close-p-in-span", "<span>a</p>b</span>"),
         // 本文と CFI の食い違いが出る欠片。
         case("ruby-rtc", "<p><ruby>漢<rb>x</rb><rt>か</rt><rtc><rt>ん</rt></rtc></ruby>後</p>"),
-        known("rt-outside-ruby", "今の値: 位置を CFI にして戻すと、本文の位置から外れる（`ruby` の外の `rt`）", "<p>前<rt>読み</rt>後</p>"),
-        known("em-space", "今の値: 位置を CFI にして戻すと、本文の位置から外れる（U+2003）", "<p>前\u{2003}後</p><p>\u{2003}\u{2003}</p>"),
+        case("rt-outside-ruby", "<p>前<rt>読み</rt>後</p>"),
+        case("em-space", "<p>前\u{2003}後</p><p>\u{2003}\u{2003}</p>"),
+        // 数えない段落の後ろでも、位置ごとに別の CFI になる。
+        case("blank-paragraph", "<p>AB</p><p>&#8195;</p><p>CD</p>"),
         case("math-empty", "<p>前<math></math>後</p>"),
-        known("math-annotation", "今の値: 位置を CFI にして戻すと、本文の位置から外れる（`annotation` のある式）", r#"<p>前<math><semantics><mi>x</mi><annotation encoding="TeX">x^2</annotation></semantics></math>後</p>"#),
+        case("math-annotation", r#"<p>前<math><semantics><mi>x</mi><annotation encoding="TeX">x^2</annotation></semantics></math>後</p>"#),
     ]
 }
 
@@ -323,14 +292,10 @@ pub fn raw_cases() -> Vec<RawCase> {
         raw("raw-second-body", "<html><body><p>a</p></body><body><p>b</p></body></html>"),
         raw("raw-uppercase", "<HTML><BODY><P>a</P></BODY></HTML>"),
         raw("raw-no-shell-text", "abc"),
-        raw_noted(
-            "raw-no-shell-tail",
-            "今の値: `html` の無い章では、最初の要素の外の字を CFI で指せない",
+        raw("raw-no-shell-tail",
             "<p>a</p>tail",
         ),
-        raw_noted(
-            "raw-no-shell-paragraphs",
-            "今の値: `html` の無い章では、最初の要素の外の字を CFI で指せない",
+        raw("raw-no-shell-paragraphs",
             "<p>a</p><p>b</p>",
         ),
         raw("raw-script-lt", "<html><body><script>if (a < b) {}</script><p>後</p></body></html>"),
