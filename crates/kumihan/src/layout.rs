@@ -4175,6 +4175,9 @@ pub(crate) struct RunShared {
     paper: bool,
     /// 組むページで合成する代わりに使う余白。長い帯に組むスクロールの組版だけが決める。
     geometry: Option<PageGeometry>,
+    /// `@media` の条件と `vw`・`vh` を解く画面の大きさ（幅、高さ）。帯に組むスクロールの組版だけが
+    /// 決める。`None` は組むページの大きさ。
+    viewport: Option<(f32, f32)>,
     /// ページの名前と `@page` の擬似クラスを読まない。スクロールの組版が、ページをつなぐ前に立てる。
     continuous: bool,
     /// 利用者のスタイルシートを掛けない。組版できなかった章の知らせのページが立てる。
@@ -4198,6 +4201,7 @@ impl RunShared {
             default_margin: None,
             paper: false,
             geometry: None,
+            viewport: None,
             continuous: false,
             skip_user_css: false,
             user_sheet: std::sync::OnceLock::new(),
@@ -4249,6 +4253,12 @@ impl RunShared {
     /// 余白を、組むページで合成せずに `screen` のものにする。
     pub(crate) fn with_geometry(mut self, screen: PageGeometry) -> Self {
         self.geometry = Some(screen);
+        self
+    }
+
+    /// 帯に組んでも、CSS には `width` × `height` の画面として答える。
+    pub(crate) fn with_viewport(mut self, width: f32, height: f32) -> Self {
+        self.viewport = Some((width, height));
         self
     }
 
@@ -4569,11 +4579,14 @@ fn page_rule_context<'a>(
     shared: &RunShared,
     match_work: &'a std::cell::Cell<u64>,
 ) -> ResolveContext<'a> {
+    let (screen_width, screen_height) = shared
+        .viewport
+        .unwrap_or((settings.page_width, settings.page_height));
     ResolveContext {
         root_font_size: settings.font_size,
         rem_font_size: settings.font_size,
-        page_width: settings.page_width,
-        page_height: settings.page_height,
+        page_width: screen_width,
+        page_height: screen_height,
         font_size_cap: shared.font_size_cap(settings),
         line_height: 1.8,
         root_line_height: 1.8,
@@ -10966,11 +10979,12 @@ fn layout_chapters_inner(
 ) -> Vec<Page> {
     let settings = run.settings;
     let mut geo = run.geometry;
+    let (screen_width, screen_height) = run.shared.viewport.unwrap_or((geo.width, geo.height));
     let resolve_ctx = ResolveContext {
         root_font_size: settings.font_size,
         rem_font_size: settings.font_size,
-        page_width: geo.width,
-        page_height: geo.height,
+        page_width: screen_width,
+        page_height: screen_height,
         font_size_cap: run.font_size_cap,
         line_height: if vertical { 1.9 } else { 1.8 },
         root_line_height: if vertical { 1.9 } else { 1.8 },

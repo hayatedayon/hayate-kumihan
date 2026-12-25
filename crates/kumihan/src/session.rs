@@ -1218,6 +1218,7 @@ impl BookSession {
             .with_ceilings(self.ceilings)
             .with_font_size_cap(settings.page_width.max(settings.page_height))
             .with_geometry(screen)
+            .with_viewport(settings.page_width, settings.page_height)
             .with_stylesheet(sheet);
         let chapter = self.layout_chapter_unguarded(chapter_index, &strip, shared)?;
         Ok(LaidPage {
