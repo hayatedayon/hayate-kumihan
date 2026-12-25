@@ -17,10 +17,11 @@
 //! dash/cap/join state, axial/radial shadings, tiling and
 //! shading patterns, and Form XObject recursion are also
 //! reproduced within explicit caps. Soft masks, blend modes,
-//! mesh shadings, and text-as-vector glyphs are not. Only the
-//! empty password is ever tried:
-//! empty-password (permissions-only) encryption opens, and a
-//! PDF that needs a real password is rejected. No DRM removal.
+//! mesh shadings, and text-as-vector glyphs are not. The empty
+//! password is tried first: empty-password (permissions-only)
+//! encryption opens. A PDF that needs a real password opens only
+//! with the one the caller gives; none is guessed. No DRM
+//! removal.
 
 use crate::book::{BookParts, ChapterPart};
 use std::collections::{HashMap, HashSet};
@@ -36,7 +37,7 @@ use crate::book::{
 use crate::location::CharOffset;
 
 pub(crate) const MAX_PDF_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_PAGES: usize = 5_000;
+pub(crate) const MAX_PAGES: usize = 5_000;
 const MAX_CONTENT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TOTAL_TEXT_CHARS: usize = 64 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: usize = 768 * 1024 * 1024;
@@ -60,17 +61,17 @@ const MAX_PATTERN_INVOCATIONS: usize = 256;
 const MAX_COORDINATE: f64 = 1_000_000.0;
 
 /// Open a PDF file as a book.
-pub(crate) fn open_pdf(path: &Path) -> Result<BookParts> {
-    crate::book::guard(|| open_pdf_unguarded(path))
+pub(crate) fn open_pdf(path: &Path, password: Option<&str>) -> Result<BookParts> {
+    crate::book::guard(|| open_pdf_unguarded(path, password))
 }
 
-fn open_pdf_unguarded(path: &Path) -> Result<BookParts> {
+fn open_pdf_unguarded(path: &Path, password: Option<&str>) -> Result<BookParts> {
     let meta = std::fs::metadata(path)?;
     if meta.len() > MAX_PDF_BYTES {
         return Err(Error::limit_exceeded("pdf file bytes"));
     }
     let bytes = crate::cancel::read_file(path)?;
-    parse_pdf_book(&bytes, path)
+    parse_pdf_book(&bytes, path, password)
 }
 
 fn deref<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Object> {
@@ -3050,31 +3051,67 @@ fn outline_toc(doc: &Document, page_index: &HashMap<ObjectId, usize>) -> Vec<Toc
     toc
 }
 
-/// Convert a PDF held in memory into a [`Book`]. `path` names the file for error messages and the title.
-pub(crate) fn parse_pdf_book(bytes: &[u8], path: &Path) -> Result<BookParts> {
-    crate::book::guard(|| parse_pdf_book_unguarded(bytes, path))
+/// What keeps an encrypted PDF shut.
+pub(crate) enum Lock {
+    /// The standard security handler, in a version that can be decrypted: the
+    /// right password opens it.
+    Password,
+    /// Something a password does not open, such as a certificate.
+    Other,
 }
 
-fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<BookParts> {
+/// What keeps the PDF `bytes` shut from the empty password and `password`.
+/// `None` when it is not encrypted, when one of the two opens it, and when it
+/// cannot be read far enough to tell.
+pub(crate) fn lock(bytes: &[u8], password: Option<&str>) -> Option<Lock> {
+    // Without a password a locked file is loaded no further than this needs.
+    let doc = Document::load_mem(bytes).ok()?;
+    let (_, entry) = doc.dereference(doc.trailer.get(b"Encrypt").ok()?).ok()?;
+    let dictionary = entry.as_dict().ok()?;
+    let standard = dictionary
+        .get(b"Filter")
+        .and_then(Object::as_name)
+        .is_ok_and(|name| name == b"Standard");
+    let known = dictionary
+        .get(b"V")
+        .and_then(Object::as_i64)
+        .is_ok_and(|version| matches!(version, 1 | 2 | 4 | 5));
+    if !(standard && known) {
+        return Some(Lock::Other);
+    }
+    let opens = |password: &str| doc.authenticate_password(password).is_ok();
+    (!opens("") && !password.is_some_and(opens)).then_some(Lock::Password)
+}
+
+/// Convert a PDF held in memory into a [`Book`]. `path` names the file for error messages and the title.
+pub(crate) fn parse_pdf_book(
+    bytes: &[u8],
+    path: &Path,
+    password: Option<&str>,
+) -> Result<BookParts> {
+    crate::book::guard(|| parse_pdf_book_unguarded(bytes, path, password))
+}
+
+fn parse_pdf_book_unguarded(
+    bytes: &[u8],
+    path: &Path,
+    password: Option<&str>,
+) -> Result<BookParts> {
     if !bytes.starts_with(b"%PDF-") {
         return Err(Error::unsupported("not a pdf"));
     }
-    // Only the empty password is tried, explicitly: that opens
-    // permissions-only (empty user password) encryption, which
-    // every reader opens without prompting, and nothing else.
-    // A PDF that needs a real password fails authentication
-    // here and is rejected; no password guessing or DRM
-    // removal. (lopdf's default load also tries the empty
-    // password, but then reports a real-password file as a
-    // page-less document instead of an encryption error.)
-    let doc = Document::load_mem_with_options(bytes, lopdf::LoadOptions::with_password(""))
-        .map_err(|_| {
-            if bytes.windows(8).any(|w| w == b"/Encrypt") {
-                Error::protected(crate::info::Protection::PasswordRequired, "encrypted pdf")
-            } else {
-                Error::unsupported("unreadable pdf")
-            }
-        })?;
+    // One load is enough: lopdf tries the empty password before the one
+    // given, so permissions-only (empty user password) encryption opens
+    // whatever is given. The empty one is given explicitly, as a load without
+    // any reports a file that needs a password as a document without pages.
+    let options = lopdf::LoadOptions::with_password(password.unwrap_or(""));
+    let doc = Document::load_mem_with_options(bytes, options).map_err(|_| {
+        match lock(bytes, password) {
+            Some(Lock::Password) => Error::password_required("encrypted pdf"),
+            Some(Lock::Other) => Error::protected(crate::info::Protection::Drm, "encrypted pdf"),
+            None => Error::unsupported("unreadable pdf"),
+        }
+    })?;
     let pages = doc.get_pages();
     if pages.is_empty() {
         return Err(Error::missing("pdf pages"));
@@ -3102,7 +3139,6 @@ fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<BookParts> {
             metadata.creators = vec![author];
         }
         metadata.description = info_string(&doc, info, "Subject");
-        metadata.publisher = info_string(&doc, info, "Producer");
     }
     metadata.titles = vec![title.clone()];
 
@@ -3374,8 +3410,12 @@ mod tests {
             stream("/Sh1 sh").into_bytes(),
             mesh_obj,
         ];
-        let book =
-            parse_pdf_book(&assemble(&objects, "/Root 1 0 R"), Path::new("patch.pdf")).unwrap();
+        let book = parse_pdf_book(
+            &assemble(&objects, "/Root 1 0 R"),
+            Path::new("patch.pdf"),
+            None,
+        )
+        .unwrap();
         let svg = String::from_utf8_lossy(&book.images["images/page0001-vector.svg"]);
         // Curved subdivision: far more than one quad per patch.
         assert!(svg.matches("<path").count() >= 100, "{svg}");
@@ -3433,7 +3473,7 @@ mod tests {
 
     #[test]
     fn pdf_text_tounicode_outline_metadata() {
-        let book = parse_pdf_book(&sample_pdf(), Path::new("sample.pdf")).unwrap();
+        let book = parse_pdf_book(&sample_pdf(), Path::new("sample.pdf"), None).unwrap();
         assert_eq!(book.title, "Self Made PDF");
         assert_eq!(book.metadata.creators, vec!["Self Author"]);
         assert_eq!(book.chapters.len(), 2);
@@ -3449,8 +3489,8 @@ mod tests {
         assert_eq!(book.toc[0].chapter_index, Some(0));
         assert!(!book.fixed_layout);
         // Garbage errors, never panics.
-        assert!(parse_pdf_book(b"%PDF- garbage", Path::new("x.pdf")).is_err());
-        assert!(parse_pdf_book(b"not pdf", Path::new("x.pdf")).is_err());
+        assert!(parse_pdf_book(b"%PDF- garbage", Path::new("x.pdf"), None).is_err());
+        assert!(parse_pdf_book(b"not pdf", Path::new("x.pdf"), None).is_err());
     }
 
     /// Assemble a PDF from raw object bodies (1-based) and a
@@ -3505,7 +3545,7 @@ mod tests {
             image("/Width 100000 /Height 100000"),
         ];
         let bytes = assemble(&objects, "/Root 1 0 R");
-        let book = parse_pdf_book(&bytes, Path::new("a.pdf"))
+        let book = parse_pdf_book(&bytes, Path::new("a.pdf"), None)
             .unwrap()
             .into_book();
         let told: Vec<_> = book
@@ -3553,7 +3593,7 @@ mod tests {
 
     #[test]
     fn pdf_vector_paths_become_page_svg() {
-        let book = parse_pdf_book(&vector_pdf(), Path::new("v.pdf"))
+        let book = parse_pdf_book(&vector_pdf(), Path::new("v.pdf"), None)
             .unwrap()
             .into_book();
         assert!(book.chapters[0].xhtml.contains("Vector Page"));
@@ -3611,7 +3651,8 @@ mod tests {
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>".to_vec(),
             stream("1 0 0 rg 10 10 180 180 re f").into_bytes(),
         ];
-        let book = parse_pdf_book(&assemble(&objects, "/Root 1 0 R"), Path::new("v.pdf")).unwrap();
+        let book =
+            parse_pdf_book(&assemble(&objects, "/Root 1 0 R"), Path::new("v.pdf"), None).unwrap();
         assert!(book.fixed_layout);
         assert_eq!(book.fixed_layout_pages.len(), 1);
     }
@@ -3683,6 +3724,7 @@ mod tests {
         let book = parse_pdf_book(
             &assemble(&objects, "/Root 1 0 R"),
             Path::new("advanced.pdf"),
+            None,
         )
         .unwrap();
         assert!(
@@ -3742,8 +3784,12 @@ mod tests {
             mesh_obj,
             mask_form.into_bytes(),
         ];
-        let book =
-            parse_pdf_book(&assemble(&objects, "/Root 1 0 R"), Path::new("mesh.pdf")).unwrap();
+        let book = parse_pdf_book(
+            &assemble(&objects, "/Root 1 0 R"),
+            Path::new("mesh.pdf"),
+            None,
+        )
+        .unwrap();
         let svg = String::from_utf8_lossy(&book.images["images/page0001-vector.svg"]);
         for needle in [
             "mix-blend-mode:multiply",
@@ -3936,7 +3982,7 @@ mod tests {
                 .collect::<String>(),
             "d41d8cd98f00b204e9800998ecf8427e"
         );
-        let book = parse_pdf_book(&encrypted_pdf(b""), Path::new("enc.pdf"))
+        let book = parse_pdf_book(&encrypted_pdf(b""), Path::new("enc.pdf"), None)
             .unwrap()
             .into_book();
         assert_eq!(book.title, "Empty Password PDF");
@@ -3950,8 +3996,8 @@ mod tests {
         let info = crate::open_info_reader(locked, crate::Format::Pdf).unwrap();
         assert_eq!(info.protection(), crate::Protection::PasswordRequired);
         assert_eq!(info.chapter_count(), None);
-        match parse_pdf_book(&encrypted_pdf(b"secret"), Path::new("enc.pdf")) {
-            Err(e) if e.to_string() == "unsupported: encrypted pdf" => {}
+        match parse_pdf_book(&encrypted_pdf(b"secret"), Path::new("enc.pdf"), None) {
+            Err(e) if e.to_string() == "password required: encrypted pdf" => {}
             other => panic!("expected encrypted-pdf error, got {other:?}"),
         }
     }
@@ -3964,5 +4010,94 @@ mod tests {
                 .open_bytes(&bytes, crate::formats::Format::Pdf)
                 .map(|_| ())
         });
+    }
+
+    #[test]
+    fn pdf_password_opens_what_it_locks() {
+        use crate::{ErrorKind, Format, OpenOptions, Protection};
+
+        let locked = encrypted_pdf(b"sesame-4821");
+        let right = OpenOptions::default().with_password(Some("sesame-4821".to_string()));
+        let wrong = OpenOptions::default().with_password(Some("guess-9977".to_string()));
+        for options in [OpenOptions::default(), wrong.clone()] {
+            let error = options.open_bytes(&locked, Format::Pdf).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::PasswordRequired);
+            assert!(!format!("{error} {error:?}").contains("guess-9977"));
+            let info = options
+                .open_info_reader(std::io::Cursor::new(&locked), Format::Pdf)
+                .unwrap();
+            assert_eq!(info.protection(), Protection::PasswordRequired);
+            assert_eq!(info.chapter_count(), None);
+        }
+
+        // Only what both passwords fail to open counts as locked.
+        assert!(super::lock(&locked, Some("sesame-4821")).is_none());
+        assert!(matches!(
+            super::lock(&locked, None),
+            Some(super::Lock::Password)
+        ));
+        let book = right.open_bytes(&locked, Format::Pdf).unwrap();
+        assert!(book.chapters[0].xhtml.contains("Encrypted Hello"));
+        let read = right
+            .open_reader(std::io::Cursor::new(locked.clone()), Format::Pdf)
+            .unwrap();
+        assert_eq!(read.title, book.title);
+        let info = right
+            .open_info_reader(std::io::Cursor::new(&locked), Format::Pdf)
+            .unwrap();
+        assert_eq!(info.title(), "Empty Password PDF");
+        assert_eq!(info.chapter_count(), Some(1));
+        assert_eq!(info.protection(), Protection::Unprotected);
+
+        // A file that the empty password opens is not shut by another one.
+        assert!(wrong.open_bytes(&encrypted_pdf(b""), Format::Pdf).is_ok());
+
+        let shown = format!("{right:?}");
+        assert!(
+            !shown.contains("sesame-4821") && shown.contains("hidden"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_pdf_that_no_password_opens_does_not_ask_for_one() {
+        use crate::{ErrorKind, Format, OpenOptions, Protection};
+
+        // The same length keeps the offsets of the cross reference table.
+        let mut other = encrypted_pdf(b"secret");
+        let at = other.windows(9).position(|w| w == b"/Standard").unwrap();
+        other[at..at + 9].copy_from_slice(b"/Unknownn");
+        let given = OpenOptions::default().with_password(Some("secret".to_string()));
+        for options in [OpenOptions::default(), given] {
+            let error = options.open_bytes(&other, Format::Pdf).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+            let info = options
+                .open_info_reader(std::io::Cursor::new(&other), Format::Pdf)
+                .unwrap();
+            assert_eq!(info.protection(), Protection::Drm);
+        }
+
+        // The word in a broken file does not make it an encrypted one.
+        let broken = b"%PDF-1.7\nstream /Encrypt endstream\n".to_vec();
+        let error = OpenOptions::default()
+            .open_bytes(&broken, Format::Pdf)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+    }
+
+    #[test]
+    fn pdf_facts_read_in_part_agree_with_the_book() {
+        use crate::Format;
+
+        let bytes = sample_pdf();
+        let info = crate::open_info_reader(std::io::Cursor::new(&bytes), Format::Pdf).unwrap();
+        let book = crate::open_bytes(&bytes, Format::Pdf).unwrap().info();
+        assert_eq!(info.title(), book.title());
+        assert_eq!(info.metadata(), book.metadata());
+        assert_eq!(info.chapter_count(), book.chapter_count());
+        assert_eq!(info.writing_mode(), book.writing_mode());
+        assert_eq!(info.page_progression(), book.page_progression());
+        assert_eq!(info.cover(), None);
+        assert_eq!(info.fixed_layout(), None);
     }
 }

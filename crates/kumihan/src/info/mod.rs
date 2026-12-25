@@ -17,6 +17,8 @@ mod epub;
 mod kfx;
 #[cfg(feature = "mobi")]
 mod mobi;
+#[cfg(feature = "pdf")]
+mod pdf;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -39,7 +41,9 @@ pub enum Protection {
     Unprotected,
     /// The content is encrypted by a digital rights system.
     Drm,
-    /// The content is encrypted and opens with a password.
+    /// The content is encrypted and opens with a password. Only a PDF takes one,
+    /// by [`OpenOptions::password`](crate::OpenOptions::password): a comic
+    /// archive that needs one cannot be opened.
     PasswordRequired,
 }
 
@@ -276,10 +280,13 @@ fn read_cover<R: Read + Seek>(
 }
 
 /// The bibliographic facts of the book at `path`, without opening it where the
-/// format allows: an EPUB, a comic zip, a MOBI or AZW3 file and a KFX file are
-/// read in part, every other format is opened in full, as is a KFX book whose
-/// facts cannot be found from its index (a KFX zip among them). The format is
-/// chosen as by [`crate::open`].
+/// format allows: an EPUB, a comic zip, a MOBI or AZW3 file, a KFX file and a
+/// PDF are read in part, every other format is opened in full, as is a KFX book
+/// or a PDF whose facts cannot be found from its index (a KFX zip among them).
+/// The format is chosen as by [`crate::open`].
+///
+/// Of a PDF no page is read, so there is no cover and whether it is fixed
+/// layout is not said.
 ///
 /// The facts of a format that is opened in full cost what opening the book
 /// costs.
@@ -289,7 +296,9 @@ fn read_cover<R: Read + Seek>(
 /// layout is not seen to be protected: that would take reading the chapters. A broken
 /// book, an unknown format and a format whose feature is off are the errors
 /// that [`crate::open`] would give. A book read in part can give facts although
-/// text that was not read is broken and [`crate::open`] fails.
+/// text that was not read is broken and [`crate::open`] fails. The page count of
+/// a PDF read in part is the one its page tree states, which a broken file can
+/// state wrongly.
 pub fn open_info(path: impl AsRef<Path>) -> Result<BookInfo> {
     OpenOptions::default().open_info(path)
 }
@@ -326,6 +335,11 @@ fn read_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
         Format::Mobi => mobi::read(file()?, path, limits),
         #[cfg(feature = "kfx")]
         Format::Kfx => match kfx::read(file()?, path, limits)? {
+            Some(info) => Ok(info),
+            None => full(options.open(path), format, path, limits),
+        },
+        #[cfg(feature = "pdf")]
+        Format::Pdf => match pdf::read_file(path, options.password.as_deref())? {
             Some(info) => Ok(info),
             None => full(options.open(path), format, path, limits),
         },
@@ -386,6 +400,14 @@ fn read_from<R: Read + Seek>(
             reader.seek(SeekFrom::Start(0))?;
             let mut bytes = Vec::new();
             reader.take(cap + 1).read_to_end(&mut bytes)?;
+            #[cfg(feature = "pdf")]
+            if format == Format::Pdf && bytes.len() as u64 <= cap {
+                // A book held in memory has no file name to go by.
+                let password = options.password.as_deref();
+                if let Some(info) = pdf::read(&bytes, Path::new(""), password) {
+                    return Ok(info);
+                }
+            }
             if bytes.len() as u64 > cap {
                 return Err(Error::limit_exceeded("file size"));
             }

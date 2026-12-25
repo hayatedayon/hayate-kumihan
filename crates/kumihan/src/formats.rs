@@ -406,7 +406,7 @@ fn open_path_as(path: &Path, format: Format, options: &OpenOptions) -> Result<Bo
         #[cfg(not(feature = "mobi"))]
         Format::Pdb => Err(stub::disabled!("mobi")),
         #[cfg(feature = "pdf")]
-        Format::Pdf => open_pdf(path),
+        Format::Pdf => open_pdf(path, options.password.as_deref()),
         #[cfg(not(feature = "pdf"))]
         Format::Pdf => Err(stub::disabled!("pdf")),
         #[cfg(feature = "comic")]
@@ -578,7 +578,7 @@ fn open_bytes_as(bytes: &[u8], format: Format, options: &OpenOptions) -> Result<
             if bytes.len() as u64 > crate::pdf::MAX_PDF_BYTES {
                 return Err(Error::limit_exceeded("pdf file bytes"));
             }
-            parse_pdf_book(bytes, Path::new(""))
+            parse_pdf_book(bytes, Path::new(""), options.password.as_deref())
         }
         #[cfg(not(feature = "pdf"))]
         Format::Pdf => Err(stub::disabled!("pdf")),

@@ -1298,7 +1298,7 @@ fn open_kfx_unguarded(path: &Path) -> Result<BookParts> {
 /// Print Replica に埋め込まれた PDF を、PDF の読み手で本にする。読み手が無い構成（feature `pdf` が無効）では `Unsupported` で断る。
 #[cfg(feature = "pdf")]
 fn print_replica_pdf(pdf: &[u8]) -> Result<BookParts> {
-    crate::formats::parse_pdf_book(pdf, Path::new("print-replica.pdf"))
+    crate::formats::parse_pdf_book(pdf, Path::new("print-replica.pdf"), None)
 }
 
 #[cfg(not(feature = "pdf"))]
