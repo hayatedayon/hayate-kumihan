@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use crate::book::{chapter_plain_text, Book};
 use crate::display::{DisplayItem, GlyphPlacement, Page};
-use crate::location::{ChapterRange, CharOffset, TextRange};
+use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
 use crate::{Engine, LayoutSettings};
 
 fn book(body: &str, vertical: bool, css: &str) -> Book {
@@ -156,7 +156,13 @@ fn newlines_and_tabs_of_preformatted_text_take_no_position() {
         .filter(|g| "CD".contains(g.ch))
         .map(|g| g.cell())
         .collect();
-    assert!((area(pages[0].rects_for_range(range)) - area(cells)).abs() < 1.0);
+    assert!(
+        (area(
+            pages[0].rects_for_range(ChapterRange::new(pages[0].range().chapter_index(), range))
+        ) - area(cells))
+        .abs()
+            < 1.0
+    );
 }
 
 #[test]
@@ -373,7 +379,8 @@ fn hits_points_selections_and_excerpts_agree_with_the_page_after_preformatted_te
                 .iter()
                 .find(|p| p.char_start.get() <= at && at < p.char_end.get())
                 .unwrap();
-            let rects = page.rects_for_range(range);
+            let rects =
+                page.rects_for_range(ChapterRange::new(page.range().chapter_index(), range));
             let inside = |g: &GlyphPlacement| {
                 let cell = g.cell();
                 let (x, y) = (cell.x + cell.width / 2.0, cell.y + cell.height / 2.0);
@@ -399,8 +406,8 @@ fn hits_points_selections_and_excerpts_agree_with_the_page_after_preformatted_te
                 };
                 let start = g.char_offset as usize;
                 assert_eq!(
-                    page.caret_offset_at_point(x, y),
-                    Some(CharOffset::new(start))
+                    page.position_at_point(x, y),
+                    Some(BookPosition::new(0, CharOffset::new(start)))
                 );
                 let range = TextRange::new(CharOffset::new(start), CharOffset::new(start + 1));
                 assert_eq!(book.text_in(ChapterRange::new(0, range)), g.ch.to_string());
@@ -526,7 +533,10 @@ fn a_cluster_drawn_with_two_glyphs_covers_its_chars_once() {
             [(0, 1, &['a']), (1, 3, &['ｶ', '\u{ff9e}']), (3, 4, &['b'])];
         for (start, end, chars) in parts {
             let range = TextRange::new(CharOffset::new(start), CharOffset::new(end));
-            let got = area(pages[0].rects_for_range(range));
+            let got = area(
+                pages[0]
+                    .rects_for_range(ChapterRange::new(pages[0].range().chapter_index(), range)),
+            );
             assert!(
                 (got - cells(chars)).abs() < 1.0,
                 "vertical={vertical} {chars:?}: {got} != {}",
@@ -551,8 +561,11 @@ fn annotations_change_no_range_of_the_page_or_of_a_selection() {
                 let range = TextRange::new(CharOffset::new(start), CharOffset::new(start + 1));
                 // 注記の字形は、選んだ範囲の矩形に数えない。
                 assert_eq!(
-                    page.rects_for_range(range).len(),
-                    other.rects_for_range(range).len()
+                    page.rects_for_range(ChapterRange::new(page.range().chapter_index(), range))
+                        .len(),
+                    other
+                        .rects_for_range(ChapterRange::new(other.range().chapter_index(), range))
+                        .len()
                 );
             }
         }
@@ -590,7 +603,10 @@ fn a_char_that_grows_into_two_glyphs_is_selected_whole() {
         let drawn = glyphs(&pages);
         for (start, chars) in [(0, &drawn[0..1]), (1, &drawn[1..3]), (2, &drawn[3..4])] {
             let range = TextRange::new(CharOffset::new(start), CharOffset::new(start + 1));
-            let got = area(pages[0].rects_for_range(range));
+            let got = area(
+                pages[0]
+                    .rects_for_range(ChapterRange::new(pages[0].range().chapter_index(), range)),
+            );
             let want = area(chars.iter().map(|g| g.cell()).collect());
             assert!(
                 (got - want).abs() < 1.0,
@@ -607,7 +623,7 @@ fn selects(page: &Page, at: usize, glyphs: &[GlyphPlacement], what: &str) {
         rects.iter().map(|r| r.width * r.height).sum()
     };
     let range = TextRange::new(CharOffset::new(at), CharOffset::new(at + 1));
-    let got = area(page.rects_for_range(range));
+    let got = area(page.rects_for_range(ChapterRange::new(page.range().chapter_index(), range)));
     let want = area(glyphs.iter().map(|g| g.cell()).collect());
     assert!((got - want).abs() < 1.0, "{what} {at}: {got} != {want}");
 }

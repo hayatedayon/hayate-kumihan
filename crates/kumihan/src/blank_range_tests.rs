@@ -4,7 +4,7 @@ use crate::assist::accessibility_tree;
 use crate::book::{chapter_plain_text, Book};
 use crate::book::{BookParts, ChapterPart};
 use crate::display::{DisplayItem, GlyphPlacement, Page};
-use crate::location::{CharOffset, TextRange};
+use crate::location::{ChapterRange, CharOffset, TextRange};
 use crate::{Engine, LayoutSettings};
 
 fn book(body: &str, vertical: bool, css: &str) -> Book {
@@ -84,7 +84,8 @@ fn the_spaces_of_a_blank_paragraph_sit_at_the_next_text_and_cover_no_chars() {
             let area = |rects: &[crate::display::Rect]| -> f32 {
                 rects.iter().map(|r| r.width * r.height).sum()
             };
-            let got = pages[0].rects_for_range(range);
+            let got = pages[0]
+                .rects_for_range(ChapterRange::new(pages[0].range().chapter_index(), range));
             assert!(
                 (area(&got) - area(&next)).abs() < 1.0,
                 "{what}: {got:?} != {next:?}"

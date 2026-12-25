@@ -4973,20 +4973,32 @@ mod layout_tests {
         // Point in the top half of the cell: caret before the glyph;
         // bottom half: after it (vertical flow runs downwards).
         assert_eq!(
-            page.caret_offset_at_point(third.x + 1.0, third.y + 1.0),
-            Some(CharOffset::new(third.char_offset as usize))
+            page.position_at_point(third.x + 1.0, third.y + 1.0),
+            Some(BookPosition::new(
+                0,
+                CharOffset::new(third.char_offset as usize)
+            ))
         );
         assert_eq!(
-            page.caret_offset_at_point(third.x + 1.0, third.y + third.cell_h - 1.0),
-            Some(CharOffset::new(third.char_offset as usize + 1))
+            page.position_at_point(third.x + 1.0, third.y + third.cell_h - 1.0),
+            Some(BookPosition::new(
+                0,
+                CharOffset::new(third.char_offset as usize + 1)
+            ))
         );
         // Rects for a 3-char range in one column merge into one.
-        let rects = page.rects_for_range(TextRange::new(CharOffset::new(1), CharOffset::new(4)));
+        let rects = page.rects_for_range(ChapterRange::new(
+            page.range().chapter_index(),
+            TextRange::new(CharOffset::new(1), CharOffset::new(4)),
+        ));
         assert_eq!(rects.len(), 1);
         assert!(rects[0].height >= third.cell_h * 2.5);
         assert_eq!(
-            page.rects_for_range(TextRange::new(CharOffset::new(4), CharOffset::new(4)))
-                .len(),
+            page.rects_for_range(ChapterRange::new(
+                page.range().chapter_index(),
+                TextRange::new(CharOffset::new(4), CharOffset::new(4))
+            ))
+            .len(),
             0
         );
         assert_eq!(
@@ -5102,7 +5114,8 @@ mod layout_tests {
             // Every page that draws part of the sentence gives rectangles
             // for it, and a page that draws none gives none.
             for (index, page) in pages.iter().enumerate() {
-                let rects = page.rects_for_range(range);
+                let rects =
+                    page.rects_for_range(ChapterRange::new(page.range().chapter_index(), range));
                 assert_eq!(
                     !rects.is_empty(),
                     on.contains(&index),
@@ -7547,12 +7560,12 @@ mod linear_tests {
             let progress = reading::reading_progress_with(
                 &book,
                 BookPosition::new(page.chapter_index, page.char_start),
-                Some(&pages),
                 NonLinear::InFlow,
             );
-            assert_eq!(progress.page_index, Some(page_index));
-            assert_eq!(progress.total_pages, Some(total));
-            assert_eq!(progress.remaining_pages, Some(total - 1 - page_index));
+            let numbers = progress.position.page_progress_in(&pages).unwrap();
+            assert_eq!(numbers.page_index, page_index);
+            assert_eq!(numbers.total_pages, total);
+            assert_eq!(numbers.remaining_pages, total - 1 - page_index);
         }
         // Character totals count the non-linear chapter too.
         let chars = |i: usize| html::chapter_plain_text(&book.chapters[i]).chars().count();
@@ -7560,7 +7573,6 @@ mod linear_tests {
         let at_notes = reading::reading_progress_with(
             &book,
             BookPosition::new(1, CharOffset::new(10)),
-            Some(&pages),
             NonLinear::InFlow,
         );
         assert_eq!(at_notes.total_chars, all);
@@ -7568,18 +7580,16 @@ mod linear_tests {
         let last = reading::reading_progress_with(
             &book,
             BookPosition::new(3, CharOffset::new(0)),
-            Some(&pages),
             NonLinear::InFlow,
         );
         assert_eq!(last.chars_before, chars(0) + chars(1) + chars(2));
         // The default counts the main flow only, and
         // `reading_progress` keeps doing so.
-        let default =
-            reading::reading_progress(&book, BookPosition::new(3, CharOffset::new(0)), None);
+        let default = reading::reading_progress(&book, BookPosition::new(3, CharOffset::new(0)));
         assert_eq!(default.total_chars, all - chars(1));
         assert_eq!(default.chars_before, chars(0) + chars(2));
         let notes_default =
-            reading::reading_progress(&book, BookPosition::new(1, CharOffset::new(10)), None);
+            reading::reading_progress(&book, BookPosition::new(1, CharOffset::new(10)));
         assert_eq!(notes_default.chars_before, chars(0));
     }
 

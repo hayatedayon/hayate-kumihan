@@ -5,8 +5,8 @@ mod common;
 
 use common::{epub_bytes, png_gray1, xhtml, EpubItem};
 use hayate_kumihan::{
-    display::Transform, formats::Format, CharOffset, Engine, LayoutSettings, OpenOptions, Page,
-    Rect, TextRange,
+    display::Transform, formats::Format, ChapterRange, CharOffset, Engine, LayoutSettings,
+    OpenOptions, Page, Rect, TextRange,
 };
 
 const FONT: &str = concat!(
@@ -109,7 +109,8 @@ fn range_rectangles_are_around_the_drawn_characters() {
                 })
                 .collect();
             assert_eq!(glyphs.len(), 5);
-            let rects = pages[0].rects_for_range(range);
+            let rects = pages[0]
+                .rects_for_range(ChapterRange::new(pages[0].range().chapter_index(), range));
             assert!(
                 near(union(&rects), union(&glyphs)),
                 "{label}: {rects:?} {glyphs:?}"
@@ -170,7 +171,8 @@ fn range_rectangles_take_in_a_transformed_span_in_a_line() {
                 _ => None,
             })
             .collect();
-        let rects = pages[0].rects_for_range(range);
+        let rects =
+            pages[0].rects_for_range(ChapterRange::new(pages[0].range().chapter_index(), range));
         assert!(
             near(union(&rects), union(&glyphs)),
             "vertical={vertical}: {rects:?} {glyphs:?}"
@@ -205,9 +207,9 @@ fn a_caret_is_found_where_the_character_is_drawn() {
                         (cell.width * part, cell.height / 2.0)
                     };
                     let (x, y) = m.apply(lx, ly);
-                    let got = page.caret_offset_at_point(cell.x + x, cell.y + y).unwrap();
+                    let got = page.position_at_point(cell.x + x, cell.y + y).unwrap();
                     assert_eq!(
-                        got.get(),
+                        got.char_offset.get(),
                         g.text_range().start().get() + after,
                         "{transform} vertical={vertical} {}",
                         g.source_char()
@@ -228,7 +230,10 @@ fn a_highlight_of_transformed_characters_goes_in_front_of_the_box() {
         );
         let mut page = pages[0].clone();
         let rects = page.highlight_rects(
-            TextRange::new(CharOffset::new(1), CharOffset::new(2)),
+            ChapterRange::new(
+                page.range().chapter_index(),
+                TextRange::new(CharOffset::new(1), CharOffset::new(2)),
+            ),
             hayate_kumihan::Color::rgb(255, 0, 0),
         );
         page.insert_behind_text(rects);

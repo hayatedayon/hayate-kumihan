@@ -102,6 +102,8 @@ fn the_main_types_are_send_and_sync() {
     assert::<Utf16Offset>();
     assert::<TextRange>();
     assert::<ChapterRange>();
+    assert::<hayate_kumihan::reading::ReadingProgress>();
+    assert::<hayate_kumihan::reading::PageProgress>();
     assert::<Highlight>();
     assert::<hayate_kumihan::BookRange>();
     assert::<hayate_kumihan::SearchHit>();

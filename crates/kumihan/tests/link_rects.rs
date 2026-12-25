@@ -6,8 +6,8 @@ mod common;
 use common::scaling::{self, Stopwatch};
 use common::{epub_bytes, png_gray1, xhtml, EpubItem};
 use hayate_kumihan::{
-    formats::Format, Book, DisplayItem, Engine, GlyphPlacement, LayoutSettings, OpenOptions, Page,
-    Rect,
+    formats::Format, Book, ChapterRange, DisplayItem, Engine, GlyphPlacement, LayoutSettings,
+    OpenOptions, Page, Rect,
 };
 
 const FONT: &str = concat!(
@@ -140,9 +140,12 @@ fn check(pages: &[Page], glyphs: usize) -> Vec<String> {
                 )),
             }
             assert!(
-                page.rects_for_range(g.text_range())
-                    .iter()
-                    .any(|r| holds(*r, x, y)),
+                page.rects_for_range(ChapterRange::new(
+                    page.range().chapter_index(),
+                    g.text_range()
+                ))
+                .iter()
+                .any(|r| holds(*r, x, y)),
                 "the range of a moved glyph finds it"
             );
         }

@@ -24,6 +24,26 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
     assert!(!pages.is_empty(), "{errors:?}");
     let chapter_cfi = book.chapter_cfi(0).unwrap();
 
+    let numbers = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MAX,
+        -1.0,
+        0.0,
+        2.0,
+    ];
+    for x in numbers {
+        let _ = book.position_at_fraction(x);
+        for y in numbers {
+            for page in &pages {
+                let _ = page.position_at_point(x, y);
+                let _ = page.char_at_point(x, y);
+                let _ = page.link_at_point(x, y);
+            }
+        }
+    }
+
     for chapter in EXTREMES {
         for offset in EXTREMES {
             let at = BookPosition::new(chapter, CharOffset::new(offset));
@@ -34,7 +54,7 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
             let _ = overlay_time_for_offset(&book, at);
             let _ = page_excerpt(&book, at);
             let _ = bookmark_heading(&book, at);
-            let _ = reading_progress(&book, at, Some(&pages));
+            let _ = reading_progress(&book, at);
             let _ = hayate_kumihan::assist::dictionary_lookup(&book, at, offset);
             let _ = book.cfi_for_position(at);
             let _ = chapter_cfi.cfi_for(CharOffset::new(offset));
@@ -53,11 +73,13 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
 
                 let across = BookRange::new(at, BookPosition::new(other, CharOffset::new(offset)));
                 let _ = across.chapter_ranges(&book);
+                let _ = book.text_in(across);
                 let _ = book.cfi_for_range(across);
 
                 for page in &mut pages {
-                    let _ = page.rects_for_range(range);
-                    let _ = page.highlight_rects(range, Color::rgba(255, 0, 0, 80));
+                    let _ = page.rects_for_range(in_chapter);
+                    let _ = page.rects_for_range(across);
+                    let _ = page.highlight_rects(in_chapter, Color::rgba(255, 0, 0, 80));
                     page.apply_highlights(&[Highlight::new(
                         in_chapter,
                         Color::rgba(255, 0, 0, 80),

@@ -887,6 +887,8 @@ fn rotate_in_vertical(c: char) -> bool {
 /// How a text run is shaped: family, weight, slant, color.
 #[derive(Clone)]
 struct RunStyle {
+    /// `visibility: hidden` の字。字形に印を付け、点や範囲で指せないようにする。
+    hidden: bool,
     family: FamilyChoice,
     /// What the first generic family of the CSS list says about the Mincho stage:
     /// `serif` asks for it, any other generic declines it. `None` when the list has
@@ -1213,6 +1215,7 @@ impl RunStyle {
             italic,
             color,
             link: None,
+            hidden: !shown,
             emphasis: shown && style.text_emphasis,
             emphasis_mark: style.emphasis_mark.clone(),
             emphasis_color: style.emphasis_color,
@@ -13941,6 +13944,7 @@ mod hyphen_tests {
             .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
         let mut shaper = Shaper::new(&mut fs);
         let style = RunStyle {
+            hidden: false,
             mincho: None,
             family: FamilyChoice::Serif,
             unicode_ranges: Vec::new(),

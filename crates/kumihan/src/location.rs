@@ -320,9 +320,9 @@ impl BookRange {
             let last = end.chapter_index.min(book.chapters.len().saturating_sub(1));
             let mut out = Vec::new();
             for chapter_index in start.chapter_index..=last {
-                let Some(chapter) = book.chapters.get(chapter_index) else {
+                if chapter_index >= book.chapters.len() {
                     continue;
-                };
+                }
                 let from = if chapter_index == start.chapter_index {
                     start.char_offset
                 } else {
@@ -333,8 +333,7 @@ impl BookRange {
                 } else {
                     #[cfg(test)]
                     count_chapter_read();
-                    let length =
-                        CharOffset::new(crate::book::chapter_plain_text(chapter).chars().count());
+                    let length = CharOffset::new(book.chapter_chars(chapter_index));
                     (from.min(length), length)
                 };
                 if from < to {

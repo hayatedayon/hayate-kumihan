@@ -5,8 +5,8 @@ mod common;
 
 use common::{epub_bytes, png_gray1, xhtml, EpubItem};
 use hayate_kumihan::{
-    display::Transform, formats::Format, CharOffset, DisplayItem, Engine, LayoutSettings,
-    OpenOptions, Page, Rect, TextRange,
+    display::Transform, formats::Format, ChapterRange, CharOffset, DisplayItem, Engine,
+    LayoutSettings, OpenOptions, Page, Rect, TextRange,
 };
 
 const FONT: &str = concat!(
@@ -260,7 +260,8 @@ fn an_outer_transform_moves_everything_drawn_by_an_inner_one() {
             let glyphs: Vec<_> = glyphs.collect();
             let drawn = around(glyphs.iter().copied());
             let range = TextRange::new(CharOffset::new(0), CharOffset::new(2));
-            let selected = moved.rects_for_range(range);
+            let selected =
+                moved.rects_for_range(ChapterRange::new(moved.range().chapter_index(), range));
             let selected = around(
                 selected
                     .iter()

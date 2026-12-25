@@ -158,14 +158,13 @@ pub fn spread_for_page(spreads: &[Spread], page_index: usize) -> Option<usize> {
 
 // ---------------------------------------------------------------- progress
 
-/// Reading position expressed as fractions and remaining counts.
+/// Reading position expressed as fractions and character counts. It depends
+/// only on the book; page numbers are in [`PageProgress`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct ReadingProgress {
-    /// Chapter of the position.
-    pub chapter_index: usize,
-    /// Character offset of the position in the chapter.
-    pub char_offset: CharOffset,
+    /// The position, with the offset clamped to the end of its chapter.
+    pub position: BookPosition,
     /// 0.0..=1.0 within the chapter.
     pub chapter_fraction: f32,
     /// 0.0..=1.0 across the whole book (the chapters in the
@@ -177,12 +176,52 @@ pub struct ReadingProgress {
     pub total_chars: usize,
     /// Characters after the position in the reading flow.
     pub remaining_chars: usize,
-    /// Page containing the position, when pages were supplied.
-    pub page_index: Option<usize>,
-    /// Pages in the book, when pages were supplied.
-    pub total_pages: Option<usize>,
+}
+
+/// Page numbers of a position in a list of laid-out pages, from
+/// [`BookPosition::page_progress_in`]. The indices start at 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PageProgress {
+    /// Page holding the position.
+    pub page_index: usize,
+    /// Pages in the list: the pages of the book when the list holds the whole
+    /// book, those of one chapter when it holds only that chapter.
+    pub total_pages: usize,
     /// Pages after the current one.
-    pub remaining_pages: Option<usize>,
+    pub remaining_pages: usize,
+    /// Index of the page among the pages of its chapter.
+    pub chapter_page_index: usize,
+    /// Pages of the chapter.
+    pub chapter_total_pages: usize,
+    /// Pages of the chapter after the current one.
+    pub chapter_remaining_pages: usize,
+}
+
+impl BookPosition {
+    /// The page numbers of this position in `pages`, on the page that
+    /// [`BookPosition::page_in`] finds. `None` when no page of the position's
+    /// chapter is in the list.
+    pub fn page_progress_in(&self, pages: &[Page]) -> Option<PageProgress> {
+        let page_index = self.page_in(pages)?;
+        let chapter = self.chapter_index;
+        let in_chapter = |pages: &[Page]| {
+            pages
+                .iter()
+                .filter(|page| page.range().chapter_index() == chapter)
+                .count()
+        };
+        let chapter_page_index = in_chapter(&pages[..page_index]);
+        let chapter_remaining_pages = in_chapter(&pages[page_index + 1..]);
+        Some(PageProgress {
+            page_index,
+            total_pages: pages.len(),
+            remaining_pages: pages.len() - 1 - page_index,
+            chapter_page_index,
+            chapter_total_pages: chapter_page_index + 1 + chapter_remaining_pages,
+            chapter_remaining_pages,
+        })
+    }
 }
 
 /// Progress at `position`. Character
@@ -191,17 +230,13 @@ pub struct ReadingProgress {
 /// chapters do not count toward the book total; use
 /// [`reading_progress_with`] with [`NonLinear::InFlow`] to count
 /// them.
-pub fn reading_progress(
-    book: &Book,
-    position: BookPosition,
-    pages: Option<&[Page]>,
-) -> ReadingProgress {
-    reading_progress_with(book, position, pages, NonLinear::OutOfFlow)
+pub fn reading_progress(book: &Book, position: BookPosition) -> ReadingProgress {
+    reading_progress_with(book, position, NonLinear::OutOfFlow)
 }
 
 /// [`reading_progress`] with a choice of how `linear="no"`
 /// chapters are counted. Pass the value used for
-/// [`crate::LayoutSettings::non_linear`] when `pages` were laid
+/// [`crate::LayoutSettings::non_linear`] when the book is also laid
 /// out, so the character totals and the page counts describe the
 /// same chapters. With [`NonLinear::InFlow`] every chapter counts
 /// toward the totals, and a position inside a non-linear chapter
@@ -209,15 +244,10 @@ pub fn reading_progress(
 pub fn reading_progress_with(
     book: &Book,
     position: BookPosition,
-    pages: Option<&[Page]>,
     non_linear: NonLinear,
 ) -> ReadingProgress {
     let (chapter_index, char_offset) = (position.chapter_index, position.char_offset);
-    let chapter_len = book
-        .chapters
-        .get(chapter_index)
-        .map(|c| chapter_plain_text(c).chars().count())
-        .unwrap_or(0);
+    let chapter_len = book.chapter_chars(chapter_index);
     let char_offset = char_offset.min(CharOffset::new(chapter_len));
     let mut chars_before = 0usize;
     let mut total_chars = 0usize;
@@ -225,7 +255,7 @@ pub fn reading_progress_with(
         if !non_linear.includes(chapter) {
             continue;
         }
-        let len = chapter_plain_text(chapter).chars().count();
+        let len = book.chapter_chars(i);
         total_chars += len;
         if i < chapter_index {
             chars_before += len;
@@ -239,17 +269,8 @@ pub fn reading_progress_with(
     if current_linear {
         chars_before += char_offset.get();
     }
-    let (page_index, total_pages, remaining_pages) = match pages {
-        Some(pages) if !pages.is_empty() => {
-            let found = BookPosition::new(chapter_index, char_offset).page_in(pages);
-            let remaining = found.map(|i| pages.len() - 1 - i);
-            (found, Some(pages.len()), remaining)
-        }
-        _ => (None, None, None),
-    };
     ReadingProgress {
-        chapter_index,
-        char_offset,
+        position: BookPosition::new(chapter_index, char_offset),
         chapter_fraction: if chapter_len > 0 {
             char_offset.get() as f32 / chapter_len as f32
         } else {
@@ -263,9 +284,6 @@ pub fn reading_progress_with(
         chars_before,
         total_chars,
         remaining_chars: total_chars.saturating_sub(chars_before),
-        page_index,
-        total_pages,
-        remaining_pages,
     }
 }
 
@@ -653,18 +671,51 @@ mod tests {
     fn progress_fractions_and_remaining() {
         let book = book_with_chapters(&["あいうえお", "かきくけこさしすせそ"]);
         let pages = vec![page(0, 0, 5), page(1, 0, 5), page(1, 5, 10)];
-        let progress = reading_progress(
-            &book,
-            BookPosition::new(1, CharOffset::new(5)),
-            Some(&pages),
-        );
+        let at = BookPosition::new(1, CharOffset::new(5));
+        let progress = reading_progress(&book, at);
         assert_eq!(progress.total_chars, 15);
         assert_eq!(progress.chars_before, 10);
         assert_eq!(progress.remaining_chars, 5);
         assert!((progress.chapter_fraction - 0.5).abs() < 0.001);
         assert!((progress.book_fraction - 10.0 / 15.0).abs() < 0.001);
-        assert_eq!(progress.page_index, Some(2));
-        assert_eq!(progress.remaining_pages, Some(0));
+        assert_eq!(progress.position, at);
+        let numbers = at.page_progress_in(&pages).unwrap();
+        assert_eq!((numbers.page_index, numbers.total_pages), (2, 3));
+        assert_eq!(numbers.remaining_pages, 0);
+        assert_eq!(
+            (numbers.chapter_page_index, numbers.chapter_total_pages),
+            (1, 2)
+        );
+        let numbers = BookPosition::new(0, CharOffset::new(2))
+            .page_progress_in(&pages)
+            .unwrap();
+        assert_eq!(
+            (numbers.remaining_pages, numbers.chapter_total_pages),
+            (2, 1)
+        );
+        assert_eq!(
+            BookPosition::new(9, CharOffset::new(0)).page_progress_in(&pages),
+            None
+        );
+        assert_eq!(at.page_progress_in(&[]), None);
+    }
+
+    #[test]
+    fn a_fraction_of_the_book_gives_the_position_back() {
+        let mut book = book_with_chapters(&["あいうえお", "注", "かきくけこさしすせそ"]);
+        book.chapters[1].linear = false;
+        let at = |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset));
+        for position in (0..5).map(|i| at(0, i)).chain((0..=10).map(|i| at(2, i))) {
+            let fraction = reading_progress(&book, position).book_fraction;
+            assert_eq!(book.position_at_fraction(fraction), position);
+        }
+        for low in [0.0, -1.0, f32::NAN, f32::NEG_INFINITY] {
+            assert_eq!(book.position_at_fraction(low), at(0, 0));
+        }
+        for high in [1.0, 2.0, f32::INFINITY] {
+            assert_eq!(book.position_at_fraction(high), at(2, 10));
+        }
+        assert_eq!(Book::default().position_at_fraction(0.5), at(0, 0));
     }
 
     #[test]
@@ -825,5 +876,62 @@ mod tests {
         assert_eq!(spread_gutter(WritingMode::Vertical, 0.0, 20.0), 0.0);
         assert!(joins_spread(WritingMode::Vertical, 0.0));
         assert!(!joins_spread(WritingMode::Horizontal, 0.0));
+    }
+
+    #[test]
+    fn each_chapter_is_counted_once_while_its_text_stays() {
+        let mut book = book_with_chapters(&["あいうえお", "かきく", ""]);
+        let counted = || crate::book::CHAPTERS_COUNTED.with(std::cell::Cell::get);
+        let before = counted();
+        for step in 0..=10 {
+            let at = book.position_at_fraction(step as f32 / 10.0);
+            reading_progress(&book, at);
+        }
+        assert_eq!(counted() - before, 3);
+        // 本文を差し替えた章は数え直す。
+        book.chapters[1].xhtml = book.chapters[0].xhtml.clone();
+        assert_eq!(
+            book.position_at_fraction(0.5),
+            BookPosition::new(1, CharOffset::new(0))
+        );
+        assert_eq!(counted() - before, 4);
+        assert_eq!(
+            reading_progress(&book, BookPosition::new(0, CharOffset::new(0))).total_chars,
+            10
+        );
+    }
+
+    #[test]
+    fn a_fraction_at_a_chapter_boundary_is_the_start_of_the_next_chapter() {
+        let mut book = book_with_chapters(&["あいうえお", "", "かきくけこ", "注"]);
+        book.chapters[3].linear = false;
+        let at = |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset));
+        for end in [at(0, 5), at(1, 0), at(2, 0)] {
+            let fraction = reading_progress(&book, end).book_fraction;
+            assert_eq!(book.position_at_fraction(fraction), at(2, 0), "{end:?}");
+        }
+        for position in [at(2, 3), at(3, 0), at(3, 1)] {
+            let fraction = reading_progress_with(&book, position, NonLinear::InFlow).book_fraction;
+            let found = book.position_at_fraction_with(fraction, NonLinear::InFlow);
+            // 章の終わりは、後に章があれば次の章の頭になる。
+            assert_eq!(found, position, "{position:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_without_text_has_page_numbers() {
+        let pages = vec![page(0, 0, 3), page(0, 3, 3), page(0, 3, 6)];
+        let numbers = BookPosition::new(0, CharOffset::new(3))
+            .page_progress_in(&pages)
+            .unwrap();
+        assert_eq!(
+            (numbers.page_index, numbers.chapter_total_pages),
+            (
+                BookPosition::new(0, CharOffset::new(3))
+                    .page_in(&pages)
+                    .unwrap(),
+                3
+            )
+        );
     }
 }
