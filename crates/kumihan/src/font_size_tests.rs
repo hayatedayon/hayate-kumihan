@@ -1,7 +1,7 @@
 //! 設定の字の大きさ（CSS の `medium`）に、本が絶対の長さで書いた字の大きさが比例することのテスト。
 
 use crate::book::{BookParts, ChapterPart};
-use crate::css::{ComputedStyle, ResolveContext, StyleSheet};
+use crate::css::{ComputedStyle, LineHeight, ResolveContext, StyleSheet};
 use crate::html::ElemRef;
 
 fn elem(tag: &str, class: Option<&str>, attrs: &[(&str, &str)]) -> ElemRef {
@@ -100,14 +100,21 @@ fn em_and_percent_follow_the_parent_without_a_second_scale() {
     assert!(close(q.font_size, 20.0 * k * 0.5));
 }
 
+fn line_px(style: &ComputedStyle) -> f32 {
+    match style.line_height {
+        Some(LineHeight::Px(px)) => px,
+        other => panic!("px の行送りではない: {other:?}"),
+    }
+}
+
 #[test]
 fn font_shorthand_scales_size_and_line_height() {
     let f = 21.0;
     let k = f / 16.0;
     let style = body_p("p { font: 12px/18px serif }", f);
     assert!(close(style.font_size, 12.0 * k));
-    // 行送りは比で持つ。12px の字に 18px の行送りは 1.5。
-    assert!(close(style.line_height.unwrap(), 1.5));
+    // 長さの行送りは px で持ち、字と同じ倍率が掛かる。
+    assert!(close(line_px(&style), 18.0 * k));
     let style = body_p("p { font: bold large serif }", f);
     assert!(close(style.font_size, f * 1.2));
     assert_eq!(style.font_weight, 700);
@@ -155,11 +162,11 @@ fn rem_and_root_sizes_follow_the_setting() {
 }
 
 #[test]
-fn absolute_line_height_becomes_the_ratio_the_book_meant() {
+fn absolute_line_height_keeps_the_ratio_the_book_meant() {
     let f = 21.0;
     // 本文の字の大きさを書かず、行送りだけを 24px と書いた本。1.5 倍の行送りになる。
     let style = body_p("p { line-height: 24px }", f);
-    assert!(close(style.line_height.unwrap(), 1.5));
+    assert!(close(line_px(&style) / style.font_size, 1.5));
 }
 
 #[test]

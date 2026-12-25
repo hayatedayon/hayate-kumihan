@@ -1343,6 +1343,28 @@ impl ImageStyle {
     }
 }
 
+/// Computed `line-height` other than `normal`. A number is inherited as the factor, so each
+/// element multiplies its own font size; a length or a percentage is turned into pixels on the
+/// element that declares it, and those pixels are inherited.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum LineHeight {
+    /// A factor of the element's own font size.
+    Number(f32),
+    /// Pixels.
+    Px(f32),
+}
+
+impl LineHeight {
+    /// Factor applied to a font of `font_size` pixels.
+    pub(crate) fn ratio(self, font_size: f32) -> f32 {
+        match self {
+            Self::Number(n) => n,
+            Self::Px(px) => px / font_size.max(f32::MIN_POSITIVE),
+        }
+    }
+}
+
 /// Fully resolved style for one element in context.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -1397,8 +1419,8 @@ pub struct ComputedStyle {
     /// `ruby-position: under`: reading on the left in vertical
     /// writing, below the base in horizontal (Aozora left ruby).
     pub ruby_under: bool,
-    /// Line pitch multiplier, if set.
-    pub line_height: Option<f32>,
+    /// `line-height`. `None` is `normal` or unset.
+    pub line_height: Option<LineHeight>,
     pub text_align: TextAlign,
     pub text_combine_upright: bool,
     /// `text-combine-upright: digits N` の N（2〜4）。`Some` のときは、半角の数字だけで
@@ -2854,6 +2876,9 @@ impl StyleSheet {
             };
             let style = self.resolve_element(&[root], &initial, &ctx, true);
             ctx.rem_font_size = style.font_size;
+            if let Some(lh) = style.line_height {
+                ctx.root_line_height = lh.ratio(style.font_size);
+            }
         }
         ctx
     }
@@ -3334,18 +3359,12 @@ impl StyleSheet {
             }
         }
 
-        // `lh` resolves against the element's own line-height:
-        // the cascaded declaration when present, else inherited.
+        // Until the element's font size is known, `lh` means the parent's line height.
+        let parent_lh = parent
+            .line_height
+            .map_or(ctx.line_height, |lh| lh.ratio(parent.font_size));
         let mut ctx_owned = *ctx;
-        ctx_owned.line_height = parent.line_height.unwrap_or(ctx.line_height);
-        for (_, _, _, _, _, prop, value, _) in &matched {
-            if prop == "line-height" {
-                if let Ok(n) = value.trim().parse::<f32>() {
-                    ctx_owned.line_height = n.clamp(0.5, 10.0);
-                }
-            }
-        }
-        let ctx = &ctx_owned;
+        ctx_owned.line_height = parent_lh;
         let mut style = inherit_from_parent(parent);
         // MathML Core の `math` は、指定が無ければ行内。`display: block` の指定を見分けられる。
         if pseudo.is_none() && path.last().is_some_and(|elem| elem.tag == "math") {
@@ -3378,7 +3397,7 @@ impl StyleSheet {
                     // `revert` は UA の `font-size` を引く。UA に無ければ `unset`。
                     let kw = if kw == wide::Wide::Revert {
                         match reverted(&matched, tier, "font-size")
-                            .and_then(|(_, v)| parse_font_size(v, parent_font, ctx))
+                            .and_then(|(_, v)| parse_font_size(v, parent_font, &ctx_owned))
                         {
                             Some(px) => {
                                 style.font_size = px.clamp(1.0, ctx.font_size_cap.max(1.0));
@@ -3390,7 +3409,7 @@ impl StyleSheet {
                         kw
                     };
                     style.font_size = wide::font_size(kw, parent.font_size, ctx.root_font_size);
-                } else if let Some(px) = parse_font_size(value, parent_font, ctx) {
+                } else if let Some(px) = parse_font_size(value, parent_font, &ctx_owned) {
                     // A glyph larger than the page is never useful
                     // and would force huge rasterisation downstream.
                     let cap = ctx.font_size_cap.max(1.0);
@@ -3399,6 +3418,40 @@ impl StyleSheet {
             }
         }
         let em = style.font_size;
+        // `lh` in the other declarations means this element's own line height, so read it first
+        // (only when something asks for it).
+        let mut own_lh = style.line_height;
+        if matched.iter().any(|d| d.6.contains("lh")) {
+            let mut scratch = inherit_from_parent(parent);
+            scratch.font_size = em;
+            let env = DeclEnv {
+                em,
+                parent_font,
+                ctx: &ctx_owned,
+                parent,
+                sheet: self,
+            };
+            for (_, _, _, _, _, prop, value, _) in &matched {
+                if matches!(prop.as_ref(), "line-height" | "font") {
+                    match wide::parse(value) {
+                        Some(wide::Wide::Initial) => scratch.line_height = None,
+                        Some(wide::Wide::Inherit | wide::Wide::Unset) => {
+                            scratch.line_height = parent.line_height;
+                        }
+                        Some(wide::Wide::Revert) => {}
+                        None => {
+                            apply_declaration(&mut scratch, prop, value.trim(), &env);
+                        }
+                    }
+                }
+            }
+            own_lh = scratch.line_height;
+        }
+        let mut own_ctx = ctx_owned;
+        if let Some(lh) = own_lh {
+            own_ctx.line_height = lh.ratio(em);
+        }
+        let ctx = &own_ctx;
         let env = DeclEnv {
             em,
             parent_font,
@@ -4039,16 +4092,12 @@ fn apply_font_declaration(
                     style.font_size = px.clamp(1.0, cap);
                 }
                 if let Some((_, lh)) = token.split_once('/') {
-                    style.line_height = lh
-                        .parse::<f32>()
-                        .ok()
-                        .or_else(|| {
-                            // 比にするときの基準は、今この一括指定で決めた字の大きさ。
-                            let base = style.font_size;
-                            parse_text_length(lh, base, ctx).map(|px| px / base)
-                        })
-                        .filter(|n| n.is_finite())
-                        .map(|n| n.clamp(0.5, 10.0));
+                    // 基準は、今この一括指定で決めた字の大きさ。
+                    if lh.eq_ignore_ascii_case("normal") {
+                        style.line_height = None;
+                    } else if let Some(lh) = parse_line_height(lh, style.font_size, env) {
+                        style.line_height = Some(lh);
+                    }
                 }
                 if i + 1 < tokens.len() {
                     style.font_family = family_list(&tokens[i + 1..].join(" "));
@@ -4076,17 +4125,11 @@ fn apply_text_layout_declaration(
             }
         }
         "line-height" => {
-            style.line_height = if v.eq_ignore_ascii_case("normal") {
-                None
-            } else if let Ok(n) = v.parse::<f32>() {
-                Some(n)
-            } else {
-                parse_text_length(v, em, ctx).map(|px| px / em)
+            if v.eq_ignore_ascii_case("normal") {
+                style.line_height = None;
+            } else if let Some(lh) = parse_line_height(v, em, env) {
+                style.line_height = Some(lh);
             }
-            // Zero/negative/huge line-height would make
-            // the line breaker mint unbounded lines.
-            .filter(|n| n.is_finite())
-            .map(|n| n.clamp(0.5, 10.0));
         }
         "text-align" => {
             style.text_align = match v.to_ascii_lowercase().as_str() {
@@ -7736,6 +7779,22 @@ fn parse_length_pct(v: &str, em_base: f32, ctx: &ResolveContext, pct_base: f32) 
     parse_scaled_length(v, em_base, ctx, pct_base)
 }
 
+/// `line-height` の `normal` でない値を読む。長さと % は `em_base` の字で px にする。負の値と
+/// 読めない値は `None`。大きすぎる値は、字の大きさの 10 倍で頭打ちにする。
+fn parse_line_height(v: &str, em_base: f32, env: &DeclEnv<'_>) -> Option<LineHeight> {
+    const MAX_RATIO: f32 = 10.0;
+    if let Ok(n) = v.parse::<f32>() {
+        return (n.is_finite() && n >= 0.0).then(|| LineHeight::Number(n.min(MAX_RATIO)));
+    }
+    // `line-height` 自体の `lh` は、親の行の高さを指す。
+    let mut ctx = *env.ctx;
+    if let Some(parent) = env.parent.line_height {
+        ctx.line_height = parent.ratio(env.parent.font_size) * env.parent.font_size / em_base;
+    }
+    let px = parse_text_length(v, em_base, &ctx)?;
+    (px >= 0.0).then(|| LineHeight::Px(px.min(em_base * MAX_RATIO)))
+}
+
 /// 字に付く長さ（`text-indent`・`letter-spacing`・`word-spacing`・`line-height` の長さ）を px にする。
 /// px・pt など絶対の長さと、単位の無い大きい数には `ctx.abs_scale` を掛ける。
 fn parse_text_length(v: &str, em_base: f32, ctx: &ResolveContext) -> Option<f32> {
@@ -10222,7 +10281,7 @@ mod tests {
         // 40 * 0.9 * 2 * 0.5 = 36
         assert_eq!(style.font_size, 36.0);
         assert_eq!(style.color, [51, 51, 51, 255]);
-        assert_eq!(style.line_height, Some(1.7));
+        assert_eq!(style.line_height, Some(LineHeight::Number(1.7)));
         assert_eq!(style.text_indent, Some(40.0));
     }
 
@@ -10751,7 +10810,7 @@ mod tests {
         assert!(style.italic);
         assert_eq!(style.font_weight, 700);
         assert_eq!(style.font_stretch, 75.0);
-        assert_eq!(style.line_height, Some(2.0));
+        assert_eq!(style.line_height, Some(LineHeight::Number(2.0)));
         assert_eq!(style.word_spacing, 3.0);
         assert!(style.baseline_shift > 0.0);
         assert_eq!(style.float, Float::Left);
@@ -11373,7 +11432,9 @@ mod security_tests {
         let sheet = StyleSheet::parse("p { font-size: 1e999px; line-height: 0; margin: 1e30px; }");
         let style = sheet.resolve_path(&path("p"), &ctx());
         assert!(style.font_size.is_finite() && style.font_size <= 1600.0);
-        assert!(style.line_height.is_none_or(|n| (0.5..=10.0).contains(&n)));
+        assert!(style
+            .line_height
+            .is_none_or(|lh| (0.0..=10.0).contains(&lh.ratio(style.font_size))));
         assert!(style.margin_top.is_finite());
         let sheet = StyleSheet::parse("p { font-size: 99999px; }");
         let style = sheet.resolve_path(&path("p"), &ctx());

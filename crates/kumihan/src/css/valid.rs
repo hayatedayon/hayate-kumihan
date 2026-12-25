@@ -176,7 +176,10 @@ pub(super) fn is_valid(prop: &str, v: &str, em: f32, ctx: &ResolveContext) -> bo
                 ],
             ) || length_ok(v, em, ctx)
         }
-        "line-height" => l == "normal" || l.parse::<f32>().is_ok() || length_ok(v, em, ctx),
+        "line-height" => {
+            l == "normal"
+                || !l.starts_with('-') && (l.parse::<f32>().is_ok() || length_ok(v, em, ctx))
+        }
         // 字体
         "font-style" => {
             let tokens: Vec<&str> = l.split_whitespace().collect();

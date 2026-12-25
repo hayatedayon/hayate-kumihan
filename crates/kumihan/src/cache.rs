@@ -506,7 +506,10 @@ impl PaginationCache {
     /// record began to be made from the page boundaries of a layout, with a
     /// settings key that no longer holds the colours. To 13 when the line breaks
     /// and the tabs of preformatted text began to be characters of the text,
-    /// which moves the character offsets after them.
+    /// which moves the character offsets after them, and when a `line-height`
+    /// written as a length or a percentage began to be inherited as the pixels
+    /// of the element that declares it, and lengths in `lh` and `rlh` to follow
+    /// it, which moves where pages break.
     pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its

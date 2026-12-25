@@ -12702,10 +12702,12 @@ fn layout_chapters_inner(
     let pitch = settings
         .line_pitch
         .unwrap_or_else(|| {
-            body_style.font_size
-                * body_style
-                    .line_height
-                    .unwrap_or(if vertical { 1.9 } else { 1.8 })
+            let ratio = body_style
+                .line_height
+                .map_or(if vertical { 1.9 } else { 1.8 }, |lh| {
+                    lh.ratio(body_style.font_size).clamp(0.5, 10.0)
+                });
+            body_style.font_size * ratio
         })
         .clamp(1.0, run.font_size_cap);
     let mut frames = PageFrames {

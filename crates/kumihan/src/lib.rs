@@ -248,6 +248,8 @@ mod latin_book;
 mod layout;
 pub mod lazy;
 #[cfg(test)]
+mod line_height_tests;
+#[cfg(test)]
 mod link_list_tests;
 mod location;
 #[cfg(test)]
@@ -696,7 +698,7 @@ use {
     contents::effective_page_progression,
     css::{
         AlignItems, Clear, ComputedStyle, Display, FlexDirection, Float, FontFace, JustifyContent,
-        ResolveContext, StyleSheet, TextAlign, TrackSize,
+        LineHeight, ResolveContext, StyleSheet, TextAlign, TrackSize,
     },
     display::ImageMeta,
     fixed_layout::{
