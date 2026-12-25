@@ -1256,6 +1256,8 @@ pub struct ComputedStyle {
     pub break_inside_avoid: bool,
     /// `direction: rtl`.
     pub direction_rtl: bool,
+    /// `image-orientation: none`。画像を、ファイルの向きの情報を使わずに置く。
+    pub image_as_stored: bool,
     /// `font-variant: small-caps` (approximated by uppercase).
     pub small_caps: bool,
     pub min_height: Option<f32>,
@@ -1497,6 +1499,7 @@ impl Default for ComputedStyle {
             break_after_avoid: false,
             break_inside_avoid: false,
             direction_rtl: false,
+            image_as_stored: false,
             small_caps: false,
             min_height: None,
             max_height: None,
@@ -2885,6 +2888,7 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         keep_all: parent.keep_all,
         list_style_type: parent.list_style_type.clone(),
         direction_rtl: parent.direction_rtl,
+        image_as_stored: parent.image_as_stored,
         small_caps: parent.small_caps,
         decoration_style: parent.decoration_style,
         writing_mode: parent.writing_mode,
@@ -3198,6 +3202,13 @@ fn apply_text_layout_declaration(
         }
         "writing-mode" | "-epub-writing-mode" => {
             style.writing_mode = Some(ElementWritingMode::parse(&v.to_ascii_lowercase()));
+        }
+        "image-orientation" => {
+            if v.eq_ignore_ascii_case("none") {
+                style.image_as_stored = true;
+            } else if v.eq_ignore_ascii_case("from-image") {
+                style.image_as_stored = false;
+            }
         }
         "text-orientation" => {
             style.text_orientation = Some(TextOrientation::parse(&v.to_ascii_lowercase()));
@@ -7288,6 +7299,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "object-position",
     "writing-mode",
     "text-orientation",
+    "image-orientation",
     "flex-direction",
     "flex-wrap",
     "flex-flow",

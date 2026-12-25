@@ -70,6 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ラスター画像の画素は、組むときではなく描くときに作ります。
 描画器を自分で書くときは、本のラスター画像の `ImageHandle::decode` が呼ぶたびに画素を作るので、返った画素を覚えて使い回してください。
 参照の描画器は画素を覚えるので、本を閉じるときに `clear_image_cache` で空にできます。
+向きの情報（EXIF）を持つ写真はその向きで置き、CSS の `image-orientation: none` を指定した所ではファイルの画素のまま置きます。
 クレートはまだ crates.io に公開していないので、`cargo add` では入りません。
 フォントは OS のものを使い、`load_user_font_file` で足せます。
 フォントが 1 つも無い環境では、組版に入らず、`layout` が `ErrorKind::NoFonts` のエラーを返します。

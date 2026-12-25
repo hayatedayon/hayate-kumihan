@@ -97,6 +97,7 @@ table! {
     ["text-justify"] true => |d, s| { cp!(d, s; text_justify); }
     ["hanging-punctuation"] true => |d, s| { cp!(d, s; hanging_punctuation); }
     ["direction"] true => |d, s| { cp!(d, s; direction_rtl); }
+    ["image-orientation"] true => |d, s| { cp!(d, s; image_as_stored); }
     ["writing-mode", "-epub-writing-mode"] true => |d, s| { cp!(d, s; writing_mode); }
     ["text-orientation"] true => |d, s| { cp!(d, s; text_orientation); }
     ["text-transform"] true => |d, s| { cp!(d, s; text_transform); }

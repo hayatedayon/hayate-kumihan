@@ -2,6 +2,8 @@
 //! read from the first bytes without decoding the image. Every format
 //! that holds images uses them, so they are always built.
 
+use image::metadata::Orientation;
+
 /// The media type of an image, from its name, or from its first bytes when
 /// the name does not say.
 pub(crate) fn guess_image_media_type(href: &str, bytes: &[u8]) -> String {
@@ -88,9 +90,31 @@ pub(crate) fn svg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+/// 幅と高さが入れ替わる向きか。
+pub(crate) fn swaps_axes(orientation: Orientation) -> bool {
+    matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    )
+}
+
 /// Pixel dimensions from an image header (PNG/JPEG/GIF/WebP/BMP), without
-/// decoding the image. `None` when unrecognised or implausible.
+/// decoding the image, as the image shows: turned as its EXIF orientation says.
+/// `None` when unrecognised or implausible.
 pub(crate) fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let (width, height) = stored_dimensions(bytes)?;
+    Some(if swaps_axes(crate::layout::exif_orientation(bytes)) {
+        (height, width)
+    } else {
+        (width, height)
+    })
+}
+
+/// ファイルに持っている向きのままの幅と高さ。
+fn stored_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let plausible =
         |(w, h): (u32, u32)| (w > 0 && h > 0 && w <= 100_000 && h <= 100_000).then_some((w, h));
     if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {

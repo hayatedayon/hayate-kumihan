@@ -80,6 +80,7 @@ pub(super) fn is_valid(prop: &str, v: &str, em: f32, ctx: &ResolveContext) -> bo
                 "tb-lr",
             ],
         ),
+        "image-orientation" => one_of(l, &["from-image", "none"]),
         "text-orientation" => one_of(
             l,
             &[

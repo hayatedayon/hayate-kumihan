@@ -485,7 +485,7 @@ pub(crate) fn spread_page(
                     .entry(image.href.as_str())
                     .or_insert_with(|| {
                         let bytes = reads.take(book.image_bytes(&image.href))?;
-                        let handle = image_handle(bytes, Some(&image.href), None);
+                        let handle = image_handle(bytes, Some(&image.href), true, None);
                         if handle.is_none() {
                             reads.unreadable_image(&image.href);
                         }

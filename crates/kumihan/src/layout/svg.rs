@@ -250,6 +250,10 @@ impl SvgRasterUse {
         if self.encoded.fetch_add(bytes.len(), Relaxed) + bytes.len() > MAX_SVG_ENCODED_BYTES {
             return None;
         }
+        // usvg は写真の向きの情報を読まないので、向きのあるものは向けた PNG にして渡す。
+        if let Some(turned) = turned_png(bytes) {
+            return Some(resvg::usvg::ImageKind::PNG(Arc::new(turned)));
+        }
         let data = Arc::new(bytes.to_vec());
         Some(match format {
             image::ImageFormat::Jpeg => resvg::usvg::ImageKind::JPEG(data),
@@ -258,6 +262,20 @@ impl SvgRasterUse {
             _ => resvg::usvg::ImageKind::WEBP(data),
         })
     }
+}
+
+/// 向きの情報（EXIF）を持つ画像を、そのとおりに向けた PNG にする。向きが無いときと、
+/// 画素にできないときは `None`。
+#[cfg(feature = "svg")]
+fn turned_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    let orientation = super::exif_orientation(bytes);
+    if orientation == image::metadata::Orientation::NoTransforms {
+        return None;
+    }
+    let pixels = super::decode_raster(bytes, orientation).ok()?;
+    resvg::tiny_skia::PixmapRef::from_bytes(pixels.rgba(), pixels.width(), pixels.height())?
+        .encode_png()
+        .ok()
 }
 
 /// 木を描くときに復号するラスタ画像の画素のバイト数（RGBA）の合計。`<use>`・マスク・
