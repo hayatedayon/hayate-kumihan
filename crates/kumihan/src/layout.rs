@@ -1346,25 +1346,28 @@ fn effective_font_features(style: &ComputedStyle) -> Vec<(String, u32)> {
     features
 }
 
-/// 約物の詰め: full-width punctuation carries half an em of
-/// blank on one side. When two punctuation/bracket glyphs are
-/// adjacent, the first one's advance halves so the pair does
-/// not leave a full blank cell between the ink.
+/// 約物の詰め: 隣り合う約物の間の空きを、日本語組版処理の要件（JLREQ）の字間に合わせて詰める。
+/// 前の字の送りを半角にする。詰めるのは次の組。
+///
+/// - 後ろ半分が空く字（読点・句点と終わり括弧類）の次が、終わり括弧類・読点・句点・始め括弧類・
+///   中点類（区切り約物の前は、字間の表のとおり空きを残す）
+/// - 中点類の次が始め括弧類（始め括弧の前の空きの分）
+/// - 始め括弧類どうし
+///
+/// 区切り約物（`！？`）と中点類（`・：；`）は字の中央にも形があるので、ほかの組では詰めない。
+/// `front` は、後ろ半分が空く字の字形が前半分に収まるかを返す。句読点を字の中央に置く字体
+/// （繁体字の字体など）は、詰めると次の字に重なるので詰めない。
 /// `by_font` は、本が字体の詰めの機能（`palt`・`halt`・`chws`・`pwid`）を指定したことを表す。指定があって
 /// 組の片方がもう全角より狭い所は、字体が詰めたとみて、重ねて詰めない。字体がその機能を持たなければ
 /// 全角のままなので、ここで詰める。
-fn tighten_yakumono(glyphs: &mut [Glyph], by_font: bool) {
-    fn closing(c: char) -> bool {
+fn tighten_yakumono(glyphs: &mut [Glyph], by_font: bool, mut front: impl FnMut(&Glyph) -> bool) {
+    /// 読点・句点と終わり括弧類。字の後ろ半分が空く。
+    fn trailing(c: char) -> bool {
         matches!(
             c,
             '、' | '。'
                 | '，'
                 | '．'
-                | '・'
-                | '：'
-                | '；'
-                | '！'
-                | '？'
                 | '）'
                 | '〕'
                 | '］'
@@ -1374,23 +1377,37 @@ fn tighten_yakumono(glyphs: &mut [Glyph], by_font: bool) {
                 | '」'
                 | '』'
                 | '】'
+                | '〙'
+                | '〗'
+                | '｠'
         )
+    }
+    fn middle(c: char) -> bool {
+        matches!(c, '・' | '：' | '；')
     }
     fn opening(c: char) -> bool {
         matches!(
             c,
-            '（' | '〔' | '［' | '｛' | '〈' | '《' | '「' | '『' | '【'
+            '（' | '〔' | '［' | '｛' | '〈' | '《' | '「' | '『' | '【' | '〘' | '〖' | '｟'
         )
     }
     // 重ねる記号と見えない字（前進幅の無い字形）は、組の相手に数えない。
     let mut i = 0;
     while let Some(j) = (i + 1..glyphs.len()).find(|&j| glyphs[j].advance > 0.0) {
         let (a, b) = (glyphs[i].ch, glyphs[j].ch);
-        if (closing(a) && (closing(b) || opening(b))) || (opening(a) && opening(b)) {
+        let pair = if trailing(a) {
+            trailing(b) || opening(b) || middle(b)
+        } else {
+            (middle(a) || opening(a)) && opening(b)
+        };
+        if pair {
             let narrowed = |g: &Glyph| g.advance < g.font_size * 0.99;
             let half = glyphs[i].font_size * 0.5;
             let taken = glyphs[i].advance - half;
-            if taken > 0.0 && !(by_font && (narrowed(&glyphs[i]) || narrowed(&glyphs[j]))) {
+            if taken > 0.0
+                && !(by_font && (narrowed(&glyphs[i]) || narrowed(&glyphs[j])))
+                && (!trailing(a) || front(&glyphs[i]))
+            {
                 glyphs[i].advance = half;
                 // 記号のずれは親の字の後ろから測るので、詰めた分を戻す。
                 let back = (taken * 64.0).round() as i16;
@@ -7413,6 +7430,31 @@ impl<'a> LineBreaker<'a> {
                         if !tail_char(&line).is_some_and(end_prohibited) {
                             break;
                         }
+                    }
+                    // 送り出した先頭が行頭禁則の字（`！」` の `！` など）なら、もう少し前まで送る。
+                    // 禁則の字が長く続いて切れる所が無ければ、送りすぎずに元のままにする。
+                    let heads_badly = |moved: &[Item]| {
+                        moved
+                            .last()
+                            .and_then(Item::kinsoku_head_char)
+                            .is_some_and(prohibited)
+                    };
+                    let settled = moved.len();
+                    for _ in 0..8 {
+                        if !heads_badly(&moved) || meaningful - letters <= 1 {
+                            break;
+                        }
+                        match line.last() {
+                            Some(Item::Indent(_) | Item::Space(_)) | None => break,
+                            Some(Item::Hyphen { .. }) => moved.push(line.pop().unwrap()),
+                            Some(_) => {
+                                pop_cluster(&mut line, &mut moved);
+                                letters += 1;
+                            }
+                        }
+                    }
+                    if heads_badly(&moved) || tail_char(&line).is_some_and(end_prohibited) {
+                        line.extend(moved.split_off(settled).into_iter().rev());
                     }
                     moved.reverse();
                     if !moved.is_empty() {
