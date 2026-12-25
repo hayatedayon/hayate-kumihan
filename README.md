@@ -85,6 +85,22 @@ feature を足していない形式を開こうとすると、feature の名前�
 確認用の CLI は、`cargo run -p hayate-kumihan-cli -- book.epub page.png` で動かせます。
 確認用の CLI は `full` を有効にしているので、全部の形式を開けます。
 
+## 対応する環境
+
+環境ごとに、CI で確かめている範囲と使い方が次のように違います。
+
+| 環境 | CI で確かめている範囲 | 字体 | 本の開き方 | 組版のスレッド |
+| --- | --- | --- | --- | --- |
+| Linux | テスト | OS の字体と、足した字体 | `open` か `open_bytes` | 複数 |
+| Windows・macOS | ライブラリのテストと、基準との比較 | OS の字体と、足した字体 | `open` か `open_bytes` | 複数 |
+| `wasm32-unknown-unknown` | 型検査と、Node で本を組んで描く試し走り | `load_user_font_bytes` でバイト列から足した字体だけ | `open_bytes` | 呼んだスレッドだけ |
+| Android・iOS | 型検査だけで、動作は確かめていない | | | |
+
+ブラウザでの動作は確かめていません。
+`wasm32-unknown-unknown` のモジュールは依存を通じて `wasm-bindgen` の関数を取り込むので、`wasm-bindgen` でビルドするか、呼ばれると失敗する関数を渡して読み込んでください。
+OS の言語も読めないので、言語の指定が無い日本語以外の本には、`LayoutSettings` の `default_language` に言語を指定してください。
+C や Swift などの呼び出し口は、0.2.0 にはありません。
+
 ## クレートの構成
 
 - `hayate-kumihan`（`crates/kumihan`）は、本を開いて組むライブラリ本体です。

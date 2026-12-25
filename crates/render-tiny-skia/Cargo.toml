@@ -12,5 +12,10 @@ tiny-skia.workspace = true
 
 [dev-dependencies]
 # tests/rtl_fixtures.rs opens the EPUBs that `kumihan/tests/rtl_books` builds (a ZIP, embedded fonts).
-hayate-kumihan = { path = "../kumihan", version = "0.1.0", default-features = false, features = ["epub"] }
+hayate-kumihan = { path = "../kumihan", version = "0.1.0", default-features = false, features = ["epub", "svg"] }
 zip.workspace = true
+
+# `wasm32-unknown-unknown` で実際に組んで描く確かめ（tools/wasm-smoke.mjs が読み込む）。
+[[example]]
+name = "wasm_smoke"
+crate-type = ["cdylib"]

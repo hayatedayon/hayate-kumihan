@@ -236,6 +236,76 @@ jobs:
       - name: Public API list
         run: tools/public-api.sh --check
 
+  # WebAssembly (wasm32-unknown-unknown)。feature の 3 組の型検査と、Node での試し走り。試し走りは、
+  # メモリの中の EPUB を `open_bytes` で開き、テスト用の字体で組んで、本文・PNG・SVG の画素が
+  # 出ることを見る。ブラウザでの動作は確かめない。
+  wasm:
+    name: WebAssembly (Rust 1.96)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.96
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: '1.96'
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: wasm
+
+      - name: cargo check
+        run: |
+          set -eu
+          for flags in --no-default-features "" --all-features; do
+            # shellcheck disable=SC2086
+            cargo check -p hayate-kumihan $flags --target wasm32-unknown-unknown --locked
+          done
+
+      - name: Build the smoke test
+        run: cargo build -p hayate-kumihan-render-tiny-skia --example wasm_smoke --target wasm32-unknown-unknown --locked
+
+      - name: Lay out and draw in Node
+        run: node tools/wasm-smoke.mjs target/wasm32-unknown-unknown/debug/examples/wasm_smoke.wasm
+
+  # Android と iOS の型検査。C のコードを組む依存が無いので、NDK や Xcode を使わずに ubuntu で
+  # 動かせる。リンクも実行もせず、動作は確かめない。
+  mobile:
+    name: Android and iOS type check (Rust 1.96)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.96
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: '1.96'
+          targets: aarch64-linux-android, aarch64-apple-ios
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: mobile
+
+      - name: cargo check
+        run: |
+          set -eu
+          for target in aarch64-linux-android aarch64-apple-ios; do
+            cargo check -p hayate-kumihan -p hayate-kumihan-render-tiny-skia --all-features --target "$target" --locked
+          done
+
   dependencies:
     name: Dependencies (${{ matrix.checks }})
     runs-on: ubuntu-latest
@@ -354,6 +424,8 @@ jobs:
       - test-features
       - test-os
       - feature-builds
+      - wasm
+      - mobile
       - dependencies
       - secrets
       - workflows

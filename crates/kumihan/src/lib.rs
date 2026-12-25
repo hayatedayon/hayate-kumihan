@@ -97,6 +97,26 @@
 //! chapters that other sessions are laying out that way at that moment. The
 //! chapters that the worker threads of a whole-book layout lay out use font
 //! systems of their own and do not hold it (see [`Fonts`]).
+//! A wasm target that cannot start threads lays out on the thread that called,
+//! whatever the number of threads asked for.
+//!
+//! # Platforms
+//!
+//! | Target | Checked in CI | Fonts | Opening a book | Layout threads |
+//! | --- | --- | --- | --- | --- |
+//! | Linux | the tests | system fonts and fonts you load | [`open`] or [`open_bytes`] | several |
+//! | Windows, macOS | the library tests and the baseline comparison | system fonts and fonts you load | [`open`] or [`open_bytes`] | several |
+//! | `wasm32-unknown-unknown` | type checks, and a book laid out and drawn in Node | only the fonts you load as bytes ([`Engine::load_user_font_bytes`]) | [`open_bytes`] | the calling thread |
+//! | Android, iOS | type checks only; running is not checked | | | |
+//!
+//! Running in a browser is not checked. On `wasm32-unknown-unknown` the
+//! dependency tree asks the host for a few `wasm-bindgen` functions: build with
+//! `wasm-bindgen`, or give the module functions that fail when called (the CI
+//! run does that, and none of them is called on its path). The language of the
+//! operating system is not known there, so set
+//! [`LayoutSettings::default_language`] for text that is not Japanese.
+//!
+//! 0.2.0 has no bindings for C, Swift or other languages.
 
 #![warn(missing_docs)]
 // `unsafe` は、システムの字体のファイルを写す 1 つの関数（`fonts/system.rs` の `map_font_file`）だけ。

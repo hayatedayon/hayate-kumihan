@@ -164,11 +164,16 @@ fn unavailable_notice(book: &Book) -> Book {
 /// Worker count for whole-book layout: automatic mode caps
 /// at 4 (cold-worker cost and per-worker font caches grow
 /// with the count), an explicit cap is honoured up to 8, and
-/// never more workers than chapters waiting.
+/// never more workers than chapters waiting. A wasm target that cannot start
+/// threads always gets one.
 fn layout_thread_count(max_layout_threads: usize, chapters: usize) -> usize {
-    let available = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+    let available = match std::thread::available_parallelism() {
+        Ok(n) => n.get(),
+        // wasm はスレッドの数を聞けず、起こすこともできない（起こそうとすると止まる）ので、
+        // 指定があっても呼んだスレッドで組む。
+        Err(_) if cfg!(target_family = "wasm") => return 1,
+        Err(_) => 1,
+    };
     let cap = if max_layout_threads == 0 {
         available.min(4)
     } else {

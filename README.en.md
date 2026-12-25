@@ -80,6 +80,22 @@ If you try to open a format whose feature is not enabled, you get an unsupported
 You can run the checking CLI with `cargo run -p hayate-kumihan-cli -- book.epub page.png`.
 The checking CLI enables `full`, so it opens every format.
 
+## Platforms
+
+What CI checks, and how the library is used, differ by platform.
+
+| Platform | Checked in CI | Fonts | Opening a book | Layout threads |
+| --- | --- | --- | --- | --- |
+| Linux | tests | the fonts of the OS and fonts you add | `open` or `open_bytes` | several |
+| Windows, macOS | library tests and the baseline comparison | the fonts of the OS and fonts you add | `open` or `open_bytes` | several |
+| `wasm32-unknown-unknown` | type checks, and a trial run in Node that lays out and draws a book | only fonts you add as bytes with `load_user_font_bytes` | `open_bytes` | the calling thread only |
+| Android, iOS | type checks only; running is not checked | | | |
+
+Running in a browser is not checked.
+A `wasm32-unknown-unknown` module imports `wasm-bindgen` functions through its dependencies, so build it with `wasm-bindgen`, or load it with functions that fail when called.
+The language of the OS cannot be read there either, so for a book that is not in Japanese and does not state its language, set it in `default_language` of `LayoutSettings`.
+There are no bindings for C, Swift or other languages in 0.2.0.
+
 ## Crates
 
 - `hayate-kumihan` (`crates/kumihan`) is the library itself, which opens and typesets books.
