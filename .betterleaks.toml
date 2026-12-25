@@ -20,3 +20,10 @@ paths = [
   '''(^|/)target/''',
   '''(^|/)\.tools/''',
 ]
+
+[[allowlists]]
+description = "公開 API の一覧 (docs/public-api.txt) にある、password という名前の欄と引数の型。値ではなく Option<String> という型の名前なので、秘密情報ではない。型の名前のほかの値は、この一覧の中でも許さない"
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^docs/public-api\.txt$''']
+regexes = ['''^Option<String>[,)]?$''']

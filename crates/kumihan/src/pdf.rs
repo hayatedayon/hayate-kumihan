@@ -4053,10 +4053,9 @@ mod tests {
         assert!(wrong.open_bytes(&encrypted_pdf(b""), Format::Pdf).is_ok());
 
         let shown = format!("{right:?}");
-        assert!(
-            !shown.contains("sesame-4821") && shown.contains("hidden"),
-            "{shown}"
-        );
+        // A failure shows no value, as it would hold the password.
+        assert!(!shown.contains("sesame-4821"));
+        assert!(shown.contains("hidden"));
     }
 
     #[test]
