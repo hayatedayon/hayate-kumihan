@@ -3,9 +3,9 @@
 //!
 //! | 掛ける所 | 根拠 |
 //! |---|---|
-//! | 仮名と漢字の並びの中の一部 | 書式に効く違いの無い要素の境目で、字の整形は切れない（CSS Text 3 §7.3） |
+//! | 仮名・漢字・約物の並びの中の一部 | 書式に効く違いの無い要素の境目で、字の整形は切れない（CSS Text 3 §7.3） |
 //!
-//! 合字・カーニング・約物の詰めのある境目は、今は切れるので、下の組の検査で見る。
+//! 合字・カーニングのある境目は、今は切れるので、下の組の検査で見る。
 //! 要素の並びを見るセレクタ（`span`・`*`・`>`・`+`・`~`・`:`）か `text-combine` を持つ本と、
 //! `ruby`・`svg`・`math`・`pre` などの中と、行内の要素の中には掛けない。
 
@@ -36,12 +36,18 @@ fn kana_or_kanji(c: char) -> bool {
     matches!(c, '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}' | '\u{30fc}' | '\u{4e00}'..='\u{9fff}')
 }
 
-/// 前後とも仮名か漢字の所。
+/// 約物の詰めの掛かりうる字。
+fn yakumono(c: char) -> bool {
+    "、。，．）〕］｝〉》」』】〙〗｠・：；（〔［｛〈《「『【〘〖｟".contains(c)
+}
+
+/// 前後とも仮名か漢字か約物の所。
 fn cuts(text: &str) -> Vec<usize> {
     let mut out = Vec::new();
     let mut before = None;
     for (at, c) in text.char_indices() {
-        if before.is_some_and(kana_or_kanji) && kana_or_kanji(c) {
+        let fits = |c| kana_or_kanji(c) || yakumono(c);
+        if before.is_some_and(fits) && fits(c) {
             out.push(at);
         }
         before = Some(c);
@@ -135,19 +141,41 @@ fn a_span_inside_a_shaping_pair_changes_nothing() {
         transform: "span-at-shaping-pair",
         books: &["one"],
         matches: cuts_the_shaping,
-        reason: "行内の要素ごとに整形と約物の詰めをしている",
+        reason: "行内の要素ごとに整形をしている",
     }];
-    for (plain, wrapped) in [
-        ("AV", "A<span>V</span>"),
-        ("ffi", "f<span>f</span>i"),
-        ("あい。「う", "あい。<span>「</span>う"),
-    ] {
+    for (plain, wrapped) in [("AV", "A<span>V</span>"), ("ffi", "f<span>f</span>i")] {
         let pair = [(
             super::tests::book(&format!("<p>{plain}</p>")),
             super::tests::book(&format!("<p>{wrapped}</p>")),
         )];
         assert_eq!(
             check_pairs("span-at-shaping-pair", &pair, Compare::NoCfi, &known),
+            Ok(()),
+            "{wrapped}"
+        );
+    }
+}
+
+/// 約物の詰めは、要素の境をまたいでも同じに掛かる。
+#[test]
+fn a_span_between_punctuation_changes_nothing() {
+    let long = "あい。「うえ」。（お）・「か」、『き』くけこ。".repeat(20);
+    let long_wrapped: String = long.chars().map(|c| format!("<span>{c}</span>")).collect();
+    for (plain, wrapped) in [
+        ("あい。「う", "あい。<span>「</span>う"),
+        ("あ、（い」。う", "あ、<span>（</span>い」<span>。</span>う"),
+        (
+            "あ（「い」）・「う」",
+            "あ（<span>「い」</span>）<span>・</span>「う」",
+        ),
+        (long.as_str(), long_wrapped.as_str()),
+    ] {
+        let pair = [(
+            super::tests::book(&format!("<p>{plain}</p>")),
+            super::tests::book(&format!("<p>{wrapped}</p>")),
+        )];
+        assert_eq!(
+            check_pairs("span-between-punctuation", &pair, Compare::NoCfi, &[]),
             Ok(()),
             "{wrapped}"
         );

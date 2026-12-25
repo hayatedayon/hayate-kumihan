@@ -83,6 +83,9 @@ mod page_geometry_tests;
 mod round_border;
 #[cfg(test)]
 mod run_state_tests;
+mod seams;
+#[cfg(test)]
+mod seams_tests;
 mod shaper;
 #[cfg(test)]
 mod shaper_golden;
@@ -1472,62 +1475,87 @@ fn effective_font_features(style: &ComputedStyle) -> Vec<(String, u32)> {
 /// 組の片方がもう全角より狭い所は、字体が詰めたとみて、重ねて詰めない。字体がその機能を持たなければ
 /// 全角のままなので、ここで詰める。
 fn tighten_yakumono(glyphs: &mut [Glyph], by_font: bool, mut front: impl FnMut(&Glyph) -> bool) {
-    /// 読点・句点と終わり括弧類。字の後ろ半分が空く。
-    fn trailing(c: char) -> bool {
-        matches!(
-            c,
-            '、' | '。'
-                | '，'
-                | '．'
-                | '）'
-                | '〕'
-                | '］'
-                | '｝'
-                | '〉'
-                | '》'
-                | '」'
-                | '』'
-                | '】'
-                | '〙'
-                | '〗'
-                | '｠'
-        )
-    }
-    fn middle(c: char) -> bool {
-        matches!(c, '・' | '：' | '；')
-    }
-    fn opening(c: char) -> bool {
-        matches!(
-            c,
-            '（' | '〔' | '［' | '｛' | '〈' | '《' | '「' | '『' | '【' | '〘' | '〖' | '｟'
-        )
-    }
     // 重ねる記号と見えない字（前進幅の無い字形）は、組の相手に数えない。
     let mut i = 0;
     while let Some(j) = (i + 1..glyphs.len()).find(|&j| glyphs[j].advance > 0.0) {
-        let (a, b) = (glyphs[i].ch, glyphs[j].ch);
-        let pair = if trailing(a) {
-            trailing(b) || opening(b) || middle(b)
-        } else {
-            (middle(a) || opening(a)) && opening(b)
-        };
-        if pair {
-            let narrowed = |g: &Glyph| g.advance < g.font_size * 0.99;
-            let half = glyphs[i].font_size * 0.5;
-            let taken = glyphs[i].advance - half;
-            if taken > 0.0
-                && !(by_font && (narrowed(&glyphs[i]) || narrowed(&glyphs[j])))
-                && (!trailing(a) || front(&glyphs[i]))
+        if yakumono_pair(glyphs[i].ch, glyphs[j].ch) {
+            if let Some((advance, back)) =
+                narrowed_pair(&glyphs[i], &glyphs[j], 0.0, 0.0, by_font, &mut front)
             {
-                glyphs[i].advance = half;
+                glyphs[i].advance = advance;
                 // 記号のずれは親の字の後ろから測るので、詰めた分を戻す。
-                let back = (taken * 64.0).round() as i16;
                 for mark in &mut glyphs[i + 1..j] {
                     mark.offset[0] = mark.offset[0].saturating_add(back);
                 }
             }
         }
         i = j;
+    }
+}
+
+/// 組の前の字 `a` を狭めるときの、狭めた後の前進幅と、後ろの記号に戻すずれ（1/64 画素）。
+/// `spacing_a`・`spacing_b` は、それぞれの前進幅に足し終えた字間。
+fn narrowed_pair(
+    a: &Glyph,
+    b: &Glyph,
+    spacing_a: f32,
+    spacing_b: f32,
+    by_font: bool,
+    mut front: impl FnMut(&Glyph) -> bool,
+) -> Option<(f32, i16)> {
+    let narrowed = |g: &Glyph, spacing: f32| g.advance - spacing < g.font_size * 0.99;
+    let half = a.font_size * 0.5;
+    let taken = a.advance - spacing_a - half;
+    (taken > 0.0
+        && !(by_font && (narrowed(a, spacing_a) || narrowed(b, spacing_b)))
+        && (!is_trailing_yakumono(a.ch) || front(a)))
+    .then(|| {
+        // 字間を足した後の送りは、整形と同じく 1 を下回らせない。字間の無い詰めは、半分のまま。
+        let advance = if spacing_a == 0.0 {
+            half
+        } else {
+            (half + spacing_a).max(1.0)
+        };
+        (advance, (taken * 64.0).round() as i16)
+    })
+}
+
+/// 読点・句点と終わり括弧類。字の後ろ半分が空く。
+fn is_trailing_yakumono(c: char) -> bool {
+    matches!(
+        c,
+        '、' | '。'
+            | '，'
+            | '．'
+            | '）'
+            | '〕'
+            | '］'
+            | '｝'
+            | '〉'
+            | '》'
+            | '」'
+            | '』'
+            | '】'
+            | '〙'
+            | '〗'
+            | '｠'
+    )
+}
+fn is_middle_yakumono(c: char) -> bool {
+    matches!(c, '・' | '：' | '；')
+}
+fn is_opening_yakumono(c: char) -> bool {
+    matches!(
+        c,
+        '（' | '〔' | '［' | '｛' | '〈' | '《' | '「' | '『' | '【' | '〘' | '〖' | '｟'
+    )
+}
+/// 前の字 `a` を半分に詰める組か。
+fn yakumono_pair(a: char, b: char) -> bool {
+    if is_trailing_yakumono(a) {
+        is_trailing_yakumono(b) || is_opening_yakumono(b) || is_middle_yakumono(b)
+    } else {
+        (is_middle_yakumono(a) || is_opening_yakumono(a)) && is_opening_yakumono(b)
     }
 }
 
@@ -6532,6 +6560,8 @@ fn chapter_segments(
 
         // 前の段落の字を、この段落の生成した内容の前後の字にしない。
         shaper.block_chars.clear();
+        let seam = seams::Seam { vertical, elems };
+        let mut tail = None;
         // ::before generated content.
         if has_before {
             if let Some(before) =
@@ -6550,6 +6580,7 @@ fn chapter_segments(
                         if !text.is_empty() {
                             let mut run = RunStyle::from_computed(&before, settings, font_aliases);
                             run.annotation = true;
+                            let from = items.len();
                             if vertical {
                                 push_vertical_text(
                                     shaper,
@@ -6569,6 +6600,16 @@ fn chapter_segments(
                                     &mut items,
                                 );
                             }
+                            seam.join(
+                                &mut tail,
+                                shaper,
+                                &mut items,
+                                from,
+                                block.elem,
+                                seams::Trim::of(&run, vertical),
+                                seams::has_inline_edge(&before, vertical),
+                                |_| false,
+                            );
                         }
                     }
                 }
@@ -6790,6 +6831,26 @@ fn chapter_segments(
                                             );
                                         }
                                         place_without_chars(&mut items[from..], *char_offset);
+                                        seam.join(
+                                            &mut tail,
+                                            shaper,
+                                            &mut items,
+                                            from,
+                                            ctx.elem,
+                                            seams::Trim::of(&brun, vertical),
+                                            seams::has_inline_edge(&before, vertical),
+                                            |id| {
+                                                let style = resolve_cached(
+                                                    &mut style_cache,
+                                                    elems,
+                                                    css,
+                                                    resolve_ctx,
+                                                    &root_default,
+                                                    id,
+                                                );
+                                                seams::has_inline_edge(&style, vertical)
+                                            },
+                                        );
                                     }
                                 }
                             }
@@ -6892,6 +6953,8 @@ fn chapter_segments(
                         };
                         let char_offset = &(*char_offset + ws_run.offset);
                         let items_before = items.len();
+                        // 約物の詰めを掛ける境。頭の 1 字の指定が分かれると、その後ろへ進める。
+                        let mut join_from = items_before;
                         let t = apply_text_transform(&raw, &style);
                         // 組む文字列の番号が本文の位置とずれるときの、各字の出どころ。
                         let changes_length = style.small_caps
@@ -6933,6 +6996,27 @@ fn chapter_segments(
                                     *char_offset,
                                     &mut items,
                                 );
+                                seam.join(
+                                    &mut tail,
+                                    shaper,
+                                    &mut items,
+                                    join_from,
+                                    ctx.elem,
+                                    seams::Trim::of(&fl_run, vertical),
+                                    false,
+                                    |id| {
+                                        let style = resolve_cached(
+                                            &mut style_cache,
+                                            elems,
+                                            css,
+                                            resolve_ctx,
+                                            &root_default,
+                                            id,
+                                        );
+                                        seams::has_inline_edge(&style, vertical)
+                                    },
+                                );
+                                join_from = items.len();
                                 push_vertical_text(
                                     shaper,
                                     &rest,
@@ -6950,6 +7034,27 @@ fn chapter_segments(
                                     *char_offset,
                                     &mut items,
                                 );
+                                seam.join(
+                                    &mut tail,
+                                    shaper,
+                                    &mut items,
+                                    join_from,
+                                    ctx.elem,
+                                    seams::Trim::of(&fl_run, vertical),
+                                    false,
+                                    |id| {
+                                        let style = resolve_cached(
+                                            &mut style_cache,
+                                            elems,
+                                            css,
+                                            resolve_ctx,
+                                            &root_default,
+                                            id,
+                                        );
+                                        seams::has_inline_edge(&style, vertical)
+                                    },
+                                );
+                                join_from = items.len();
                                 push_horizontal_text(
                                     shaper,
                                     &rest,
@@ -7093,6 +7198,26 @@ fn chapter_segments(
                             }
                             to_plain_positions(&mut items[items_before..], *char_offset, &flags);
                         }
+                        seam.join(
+                            &mut tail,
+                            shaper,
+                            &mut items,
+                            join_from,
+                            ctx.elem,
+                            seams::Trim::of(&run, vertical),
+                            false,
+                            |id| {
+                                let style = resolve_cached(
+                                    &mut style_cache,
+                                    elems,
+                                    css,
+                                    resolve_ctx,
+                                    &root_default,
+                                    id,
+                                );
+                                seams::has_inline_edge(&style, vertical)
+                            },
+                        );
                     }
                     keep_within(&mut items[inline_from..], *char_offset, range.end().get());
                 }
@@ -7716,6 +7841,16 @@ fn chapter_segments(
                                     &mut items,
                                 );
                             }
+                            seam.join(
+                                &mut tail,
+                                shaper,
+                                &mut items,
+                                from,
+                                block.elem,
+                                seams::Trim::of(&run, vertical),
+                                seams::has_inline_edge(&after, vertical),
+                                |_| false,
+                            );
                             // 段落の終わりにあって字を持たない。
                             let end = block.inline_ranges().map(|(_, r)| r.end().get()).max();
                             place_without_chars(&mut items[from..], end.unwrap_or(0));
@@ -15315,6 +15450,26 @@ mod glyph_tests {
 
     fn plain_style() -> RunStyle {
         RunStyle::from_computed(&ComputedStyle::default(), &LayoutSettings::default(), &[])
+    }
+
+    /// 字体の部分の境で詰める手間は、部分の字形の数だけ。送りの無い字が続いても、前をさかのぼらない。
+    #[test]
+    fn tightening_at_face_seams_costs_the_same_for_every_part() {
+        let mut fs = fonts();
+        let mut shaper = Shaper::new(&mut fs);
+        let mut style = plain_style();
+        // U+200B だけが範囲の中なので、U+200B と U+2060 は 1 字ずつ別の部分になる。
+        style.unicode_ranges = vec![(0x200b, 0x200b)];
+        let mut visited = |pairs: usize| {
+            let text = format!("。{}「", "\u{200b}\u{2060}".repeat(pairs));
+            super::shaper::TIGHTEN_VISITED.with(|v| v.set(0));
+            let glyphs = shaper.shape(&text, 20.0, false, &style, 0);
+            assert!(glyphs[1..glyphs.len() - 1].iter().all(|g| g.advance == 0.0));
+            assert_eq!(glyphs[0].advance, 10.0);
+            super::shaper::TIGHTEN_VISITED.with(std::cell::Cell::get)
+        };
+        let (one, two) = (visited(500), visited(1_000));
+        assert!(two <= 2 * one + 8, "{one} {two}");
     }
 
     /// 区間が章の全字形を持つので、`Glyph` と `Item` の大きさは組む間のメモリに直接効く。
