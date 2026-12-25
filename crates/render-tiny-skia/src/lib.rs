@@ -3042,8 +3042,9 @@ mod tests {
                     pos.y + image.height as f32 / 2.0,
                 );
                 let offset = page
-                    .caret_offset_at_point(px / scale, py / scale)
-                    .expect("a caret");
+                    .position_at_point(px / scale, py / scale)
+                    .expect("a caret")
+                    .char_offset;
                 let range = g.text_range();
                 assert!(
                     offset >= range.start() && offset <= range.end(),
@@ -3053,8 +3054,9 @@ mod tests {
                 // The page's own answer is the same for the unscaled point of the cell.
                 let cell = g.cell();
                 let at_one = page
-                    .caret_offset_at_point(cell.x + cell.width / 2.0, cell.y + cell.height / 2.0)
-                    .expect("a caret");
+                    .position_at_point(cell.x + cell.width / 2.0, cell.y + cell.height / 2.0)
+                    .expect("a caret")
+                    .char_offset;
                 assert!(at_one >= range.start() && at_one <= range.end());
                 checked += 1;
             }

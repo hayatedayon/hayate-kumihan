@@ -9,12 +9,12 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub(crate) use crate::error::{Error, Result};
 pub use crate::html::{chapter_plain_text, SemanticEntry};
 use crate::image::{guess_image_media_type, image_dimensions, svg_dimensions};
-use crate::location::{BookRange, CharOffset};
+use crate::location::{BookPosition, BookRange, CharOffset};
 use crate::ErrorKind;
 
 /// Image bytes of a loader, in the shape [`Book`] keeps them.
@@ -177,6 +177,41 @@ impl PageProgressionDirection {
     }
 }
 
+/// 章ごとの本文の字数。数えるには章の解析が要るので、1 度数えたら覚える。
+///
+/// 章の本文の場所と長さを鍵にするのは、本文が公開の欄（`Chapter::xhtml`）の間だけの守り。
+/// 章の本文を非公開にしたら鍵を外して章ごとの値にし、本文を手放しても字数は残す。
+/// 写した本（`Clone`）は覚えを持たず、数え直す。
+#[derive(Default)]
+pub(crate) struct TextLengths(Mutex<HashMap<usize, (usize, usize, usize)>>);
+
+/// 覚えた字数。章の本文が数えたときのままでなければ `None`。
+fn cached_chars(
+    lengths: &HashMap<usize, (usize, usize, usize)>,
+    index: usize,
+    chapter: &Chapter,
+) -> Option<usize> {
+    let &(at, len, chars) = lengths.get(&index)?;
+    ((at, len) == (chapter.xhtml.as_ptr() as usize, chapter.xhtml.len())).then_some(chars)
+}
+
+impl Clone for TextLengths {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for TextLengths {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TextLengths")
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CHAPTERS_COUNTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A book that has been opened: its chapters, metadata, table of contents and resources.
 ///
 /// Open one with [`open`](crate::open), [`open_bytes`](crate::open_bytes) or the
@@ -292,6 +327,8 @@ pub struct Book {
     pub(crate) format: Option<crate::formats::Format>,
     /// What keeps parts of the book from being read.
     pub(crate) protection: crate::info::Protection,
+    /// 章ごとの本文の字数の覚え。
+    pub(crate) text_lengths: TextLengths,
 }
 
 /// 形式ごとの読み手とクレートの中のテストが作る、本の材料。欄は [`Book`] と同じで、
@@ -374,6 +411,7 @@ impl BookParts {
             protection,
         } = self;
         Book {
+            text_lengths: TextLengths::default(),
             warnings,
             title,
             chapters,
@@ -1078,23 +1116,127 @@ impl Book {
     }
 
     /// Plain text of a range, for copying a selection made with
-    /// [`Page::caret_offset_at_point`](crate::Page::caret_offset_at_point).
+    /// [`Page::position_at_point`](crate::Page::position_at_point).
     /// It takes a [`ChapterRange`](crate::ChapterRange) or a [`BookRange`]; the text of the
     /// chapters of a range that crosses them is joined with nothing in
-    /// between. Ends past the end of a chapter are clamped, and chapters the
+    /// between. The two ends of a range are put in order when the range is
+    /// made. Ends past the end of a chapter are clamped, and chapters the
     /// book does not have give no text.
     pub fn text_in(&self, range: impl Into<BookRange>) -> String {
-        let mut text = String::new();
-        for part in range.into().chapter_ranges(self) {
-            let chapter = &self.chapters[part.chapter_index()];
-            text.extend(
-                chapter_plain_text(chapter)
-                    .chars()
-                    .skip(part.range().start().get())
-                    .take(part.len()),
-            );
+        let range = range.into();
+        guarded_default(|| {
+            let (start, end) = (range.start(), range.end());
+            let mut out = String::new();
+            let last = end.chapter_index.min(self.chapters.len().saturating_sub(1));
+            for index in start.chapter_index..=last {
+                let Some(chapter) = self.chapters.get(index) else {
+                    continue;
+                };
+                let from = if index == start.chapter_index {
+                    start.char_offset.get()
+                } else {
+                    0
+                };
+                let to = if index == end.chapter_index {
+                    end.char_offset.get()
+                } else {
+                    usize::MAX
+                };
+                if from < to {
+                    let text = chapter_plain_text(chapter);
+                    out.extend(text.chars().skip(from).take(to - from));
+                }
+            }
+            out
+        })
+    }
+
+    fn lengths(&self) -> MutexGuard<'_, HashMap<usize, (usize, usize, usize)>> {
+        self.text_lengths
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The number of characters of a chapter's plain text, counted once.
+    pub(crate) fn chapter_chars(&self, chapter_index: usize) -> usize {
+        let Some(chapter) = self.chapters.get(chapter_index) else {
+            return 0;
+        };
+        let key = (chapter.xhtml.as_ptr() as usize, chapter.xhtml.len());
+        if let Some(chars) = cached_chars(&self.lengths(), chapter_index, chapter) {
+            return chars;
         }
-        text
+        // 数える間は鍵を持たない（パニックで毒にしない）。
+        #[cfg(test)]
+        CHAPTERS_COUNTED.with(|c| c.set(c.get() + 1));
+        let chars = chapter_plain_text(chapter).chars().count();
+        self.lengths().insert(chapter_index, (key.0, key.1, chars));
+        chars
+    }
+
+    /// The position at a fraction of the book's characters, for a progress
+    /// bar that the reader drags: the reverse of
+    /// [`ReadingProgress::book_fraction`](crate::reading::ReadingProgress::book_fraction)
+    /// from [`reading_progress`](crate::reading::reading_progress). The
+    /// chapters outside the reading flow (`linear="no"`) are not counted; see
+    /// [`Book::position_at_fraction_with`].
+    ///
+    /// A fraction of 0 or less, or NaN, gives the start of the book, and 1 or
+    /// more gives its end. Where one chapter ends and the next begins, the
+    /// fraction is the same for both, and the start of the later one is given:
+    /// the position after the last character of a chapter does not come back.
+    /// Chapters without text are passed over.
+    ///
+    /// The first call, like the first call of
+    /// [`reading_progress`](crate::reading::reading_progress), reads every
+    /// chapter to count its characters; the counts are then remembered. When
+    /// the text of a chapter is edited, make the book again: an edit that
+    /// keeps the length in place is not noticed.
+    pub fn position_at_fraction(&self, fraction: f32) -> BookPosition {
+        self.position_at_fraction_with(fraction, NonLinear::OutOfFlow)
+    }
+
+    /// [`Book::position_at_fraction`] with a choice of how `linear="no"`
+    /// chapters are counted: the reverse of
+    /// [`reading_progress_with`](crate::reading::reading_progress_with) with
+    /// the same `non_linear`. A position in a chapter that is not counted
+    /// comes back as the start of the next one that is.
+    pub fn position_at_fraction_with(&self, fraction: f32, non_linear: NonLinear) -> BookPosition {
+        let flow = || {
+            self.chapters
+                .iter()
+                .enumerate()
+                .filter(|(_, chapter)| non_linear.includes(chapter))
+        };
+        // 鍵は 1 度だけ取って読む。まだ数えていない章があるときだけ、外して数える。
+        let mut lengths = self.lengths();
+        for (i, chapter) in flow() {
+            if cached_chars(&lengths, i, chapter).is_none() {
+                drop(lengths);
+                self.chapter_chars(i);
+                lengths = self.lengths();
+            }
+        }
+        let len = |i, chapter| cached_chars(&lengths, i, chapter).unwrap_or(0);
+        let total: usize = flow().map(|(i, chapter)| len(i, chapter)).sum();
+        let at = |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset));
+        let start = at(flow().next().map_or(0, |(i, _)| i), 0);
+        if fraction.is_nan() || fraction <= 0.0 {
+            return start;
+        }
+        // `f32` の割合を `f64` で掛けて、長い本でも近い字に戻す。
+        let mut left = (f64::from(fraction.min(1.0)) * total as f64).round() as usize;
+        let mut end = start;
+        for (i, chapter) in flow() {
+            let len = len(i, chapter);
+            if left < len {
+                return at(i, left);
+            }
+            left -= len;
+            end = at(i, len);
+        }
+        end
     }
 
     /// Facts about one source image, for zoom display from the

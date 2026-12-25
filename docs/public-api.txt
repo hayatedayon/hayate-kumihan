@@ -5,6 +5,8 @@ Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertic
     .warnings:fn(self: &Self) -> &[BookWarning]
     .info:fn(self: &Self) -> BookInfo
     .text_in:fn<impl Into<BookRange>>(self: &Self, range: impl Into) -> String
+    .position_at_fraction:fn(self: &Self, fraction: f32) -> BookPosition
+    .position_at_fraction_with:fn(self: &Self, fraction: f32, non_linear: NonLinear) -> BookPosition
     .image_info:fn(self: &Self, href: &str) -> Option<ImageInfo>
     .image_infos:fn(self: &Self) -> Vec<ImageInfo>
     .cover_bytes:fn(self: &Self) -> Option<Arc<[u8]>>
@@ -36,6 +38,7 @@ BookPosition | struct [non_exhaustive] | { chapter_index: usize, char_offset: Ch
     .new:fn(chapter_index: usize, char_offset: CharOffset) -> Self
     .at_page:fn(pages: &[Page], page_index: usize) -> Option<Self>
     .page_in:fn(self: &Self, pages: &[Page]) -> Option<usize>
+    .page_progress_in:fn(self: &Self, pages: &[Page]) -> Option<PageProgress>
 BookRange | struct | {  ..private }
     traits: Clone, Copy, Debug, Eq, From, Hash, PartialEq, StructuralPartialEq
     .new:fn(a: BookPosition, b: BookPosition) -> Self
@@ -350,9 +353,10 @@ Page | struct | {  ..private }
     .retain_items:fn<impl FnMut(&DisplayItem) -> bool>(self: &mut Self, keep: impl FnMut)
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
     .has_text:fn(self: &Self) -> bool
-    .caret_offset_at_point:fn(self: &Self, x: f32, y: f32) -> Option<CharOffset>
-    .rects_for_range:fn(self: &Self, range: TextRange) -> Vec<Rect>
-    .highlight_rects:fn(self: &Self, range: TextRange, color: Color) -> Vec<RectPlacement>
+    .position_at_point:fn(self: &Self, x: f32, y: f32) -> Option<BookPosition>
+    .char_at_point:fn(self: &Self, x: f32, y: f32) -> Option<ChapterRange>
+    .rects_for_range:fn<impl Into<BookRange>>(self: &Self, range: impl Into) -> Vec<Rect>
+    .highlight_rects:fn<impl Into<BookRange>>(self: &Self, range: impl Into, color: Color) -> Vec<RectPlacement>
     .insert_behind_text:fn(self: &mut Self, rects: Vec<RectPlacement>)
     .apply_highlights:fn(self: &mut Self, highlights: &[Highlight])
     .images:fn(self: &Self) -> impl Iterator
@@ -432,6 +436,8 @@ book::Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, 
     .warnings:fn(self: &Self) -> &[BookWarning]
     .info:fn(self: &Self) -> BookInfo
     .text_in:fn<impl Into<BookRange>>(self: &Self, range: impl Into) -> String
+    .position_at_fraction:fn(self: &Self, fraction: f32) -> BookPosition
+    .position_at_fraction_with:fn(self: &Self, fraction: f32, non_linear: NonLinear) -> BookPosition
     .image_info:fn(self: &Self, href: &str) -> Option<ImageInfo>
     .image_infos:fn(self: &Self) -> Vec<ImageInfo>
     .cover_bytes:fn(self: &Self) -> Option<Arc<[u8]>>
@@ -708,9 +714,10 @@ display::Page | struct | {  ..private }
     .retain_items:fn<impl FnMut(&DisplayItem) -> bool>(self: &mut Self, keep: impl FnMut)
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
     .has_text:fn(self: &Self) -> bool
-    .caret_offset_at_point:fn(self: &Self, x: f32, y: f32) -> Option<CharOffset>
-    .rects_for_range:fn(self: &Self, range: TextRange) -> Vec<Rect>
-    .highlight_rects:fn(self: &Self, range: TextRange, color: Color) -> Vec<RectPlacement>
+    .position_at_point:fn(self: &Self, x: f32, y: f32) -> Option<BookPosition>
+    .char_at_point:fn(self: &Self, x: f32, y: f32) -> Option<ChapterRange>
+    .rects_for_range:fn<impl Into<BookRange>>(self: &Self, range: impl Into) -> Vec<Rect>
+    .highlight_rects:fn<impl Into<BookRange>>(self: &Self, range: impl Into, color: Color) -> Vec<RectPlacement>
     .insert_behind_text:fn(self: &mut Self, rects: Vec<RectPlacement>)
     .apply_highlights:fn(self: &mut Self, highlights: &[Highlight])
     .images:fn(self: &Self) -> impl Iterator
@@ -844,7 +851,9 @@ reading::PageLabel | struct [non_exhaustive] | { page_index: usize, label: Strin
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 reading::PageLabelSource | enum [non_exhaustive] | { Print, Sequential }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
-reading::ReadingProgress | struct [non_exhaustive] | { chapter_index: usize, char_offset: CharOffset, chapter_fraction: f32, book_fraction: f32, chars_before: usize, total_chars: usize, remaining_chars: usize, page_index: Option<usize>, total_pages: Option<usize>, remaining_pages: Option<usize> }
+reading::PageProgress | struct [non_exhaustive] | { page_index: usize, total_pages: usize, remaining_pages: usize, chapter_page_index: usize, chapter_total_pages: usize, chapter_remaining_pages: usize }
+    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+reading::ReadingProgress | struct [non_exhaustive] | { position: BookPosition, chapter_fraction: f32, book_fraction: f32, chars_before: usize, total_chars: usize, remaining_chars: usize }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
 reading::Spread | struct [non_exhaustive] | { index: usize, left_page: Option<usize>, right_page: Option<usize>, placements: Vec<SpreadPlacement> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
@@ -860,8 +869,8 @@ reading::dictionary_context | function | fn(book: &Book, selection: ChapterRange
 reading::joins_spread | function | fn(mode: WritingMode, gutter: f32) -> bool
 reading::page_excerpt | function | fn(book: &Book, position: BookPosition) -> String
 reading::page_labels | function | fn(book: &Book, pages: &[Page]) -> Vec<PageLabel>
-reading::reading_progress | function | fn(book: &Book, position: BookPosition, pages: Option<&[Page]>) -> ReadingProgress
-reading::reading_progress_with | function | fn(book: &Book, position: BookPosition, pages: Option<&[Page]>, non_linear: NonLinear) -> ReadingProgress
+reading::reading_progress | function | fn(book: &Book, position: BookPosition) -> ReadingProgress
+reading::reading_progress_with | function | fn(book: &Book, position: BookPosition, non_linear: NonLinear) -> ReadingProgress
 reading::spread_for_page | function | fn(spreads: &[Spread], page_index: usize) -> Option<usize>
 reading::spread_gutter | function | fn(mode: WritingMode, gutter: f32, font_size: f32) -> f32
 reading::spread_layout | function | fn(page_count: usize, options: &SpreadOptions) -> Vec<Spread>

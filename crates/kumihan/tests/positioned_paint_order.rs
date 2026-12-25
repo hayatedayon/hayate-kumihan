@@ -5,7 +5,7 @@ mod common;
 
 use common::{epub_bytes, png_gray1, xhtml, EpubItem};
 use hayate_kumihan::{
-    formats::Format, ChapterRange, CharOffset, Color, DisplayItem, Engine, Highlight,
+    formats::Format, BookPosition, ChapterRange, CharOffset, Color, DisplayItem, Engine, Highlight,
     LayoutSettings, OpenOptions, Page, TextRange,
 };
 
@@ -143,7 +143,10 @@ fn a_point_where_boxes_overlap_answers_with_what_is_on_top() {
             let (top, under) = (cell('う'), cell('か'));
             assert_eq!(top, under, "the two glyphs overlap, vertical={vertical}");
             let (x, y) = (top.x + top.width * 0.25, top.y + top.height * 0.25);
-            assert_eq!(page.caret_offset_at_point(x, y), Some(CharOffset::new(0)));
+            assert_eq!(
+                page.position_at_point(x, y),
+                Some(BookPosition::new(0, CharOffset::new(0)))
+            );
             let link = page.link_at_point(x, y).unwrap();
             assert!(format!("{:?}", link.target()).contains("http://b/"));
         }
@@ -179,7 +182,10 @@ fn ranges_do_not_depend_on_the_painting_order() {
     assert_ne!(order(&moved), order(&still));
     assert_eq!(moved.range(), still.range());
     let rects = |page: &Page, from, to| {
-        page.rects_for_range(TextRange::new(CharOffset::new(from), CharOffset::new(to)))
+        page.rects_for_range(ChapterRange::new(
+            page.range().chapter_index(),
+            TextRange::new(CharOffset::new(from), CharOffset::new(to)),
+        ))
     };
     assert_eq!(rects(&moved, 2, 4), rects(&still, 2, 4));
     let (a, b) = (rects(&moved, 0, 2), rects(&still, 0, 2));

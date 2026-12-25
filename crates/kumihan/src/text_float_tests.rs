@@ -6,7 +6,7 @@ use crate::book::Book;
 use crate::book::{BookParts, ChapterPart};
 use crate::display::{DisplayItem, GlyphPlacement, Page};
 use crate::layout::TEST_TEXT_FLOAT_OFF;
-use crate::location::{CharOffset, TextRange};
+use crate::location::{ChapterRange, CharOffset, TextRange};
 use crate::search::{search_book, SearchOptions};
 use crate::{Engine, LayoutSettings};
 
@@ -551,8 +551,10 @@ fn search_hits_and_selection_rectangles_land_on_the_right_glyphs() {
     // ラベルから本文へ選ぶと、矩形が字の上にある。
     let start = offset_of(&html, "一") as usize;
     let end = offset_of(&html, "ほまれ") as usize + 3;
-    let rects =
-        pages[0].rects_for_range(TextRange::new(CharOffset::new(start), CharOffset::new(end)));
+    let rects = pages[0].rects_for_range(ChapterRange::new(
+        pages[0].range().chapter_index(),
+        TextRange::new(CharOffset::new(start), CharOffset::new(end)),
+    ));
     assert!(
         rects.len() >= 3,
         "label rows and body rows: {}",

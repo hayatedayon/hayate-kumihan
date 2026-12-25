@@ -1342,6 +1342,11 @@ impl Shaper<'_> {
         if self.nested {
             self.nested_shifts = shifts;
         }
+        if style.hidden {
+            for g in &mut glyphs {
+                g.flags.set_hidden();
+            }
+        }
         glyphs
     }
 

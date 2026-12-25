@@ -8,7 +8,7 @@
 //! The unit is the CSS pixel, and a page is not tied to a screen's density:
 //! a renderer draws it at a scale (device pixels per page unit) of its own,
 //! which is **not** applied to the numbers here. Everything that answers
-//! "where on the page" ([`Page::image_at_point`], [`Page::caret_offset_at_point`],
+//! "where on the page" ([`Page::image_at_point`], [`Page::position_at_point`],
 //! the rectangles of [`LinkArea`]) takes and gives page units, so a point that
 //! comes from a device (a click, a touch) is divided by the scale before it is
 //! used, and a rectangle is multiplied by the scale to draw it.
@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use crate::color::Color;
 use crate::fonts::{FontId, FontWeight, GlyphFlags};
-use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
+use crate::location::{BookPosition, BookRange, ChapterRange, CharOffset, TextRange};
 use crate::WritingMode;
 
 /// One laid-out page.
@@ -126,6 +126,12 @@ impl Rect {
     fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
     }
+}
+
+/// 同じ点を覆う字のうち、後に来た層 `layer` の字が、層 `top` の字の上に描かれるか。
+/// 重なる箱どうし（奇数の層）では、後に組んだ字が上になる。
+fn paints_over(layer: i32, top: i32) -> bool {
+    layer > top || (layer == top && layer % 2 != 0)
 }
 
 /// `m` の逆の行列。平面をつぶす行列には無い。
@@ -530,18 +536,29 @@ impl Page {
         })
     }
 
-    /// Caret char offset nearest to a point on the page, for text
-    /// selection: the glyph cell containing the point (or the
-    /// nearest cell when the point falls in a gap), resolved to the
-    /// offset before or after that glyph by which half of the cell
-    /// along the flow axis the point is in. `None` on pages with no
-    /// base text.
-    pub fn caret_offset_at_point(&self, x: f32, y: f32) -> Option<CharOffset> {
+    /// 点や範囲で指せる本文の字。`visibility: hidden` の字は除く。
+    fn shown_glyphs(&self) -> impl Iterator<Item = &GlyphPlacement> {
+        self.base_glyphs().filter(|g| !g.hidden())
+    }
+
+    /// The caret position nearest to a point on the page, for text
+    /// selection: the glyph cell containing the point (or the nearest cell
+    /// when the point falls in a gap), resolved to the offset before or after
+    /// that glyph by which half of the cell along the flow axis the point is
+    /// in. `None` on pages with no base text.
+    ///
+    /// Text hidden with `visibility: hidden` cannot be pointed at: the
+    /// position is that of the nearest text that shows. Text made transparent
+    /// with `opacity: 0` or a transparent colour is not treated as hidden.
+    ///
+    /// This is a place between characters. For the character under the point,
+    /// use [`Page::char_at_point`].
+    pub fn position_at_point(&self, x: f32, y: f32) -> Option<BookPosition> {
         // 同じ距離なら、上に描いた字を選ぶ。
         let mut best: Option<(&GlyphPlacement, f32, i32)> = None;
         // Marks have an empty cell; their base glyph carries the same chars.
         for g in self
-            .base_glyphs()
+            .shown_glyphs()
             .filter(|g| g.cell_w > 0.0 && g.cell_h > 0.0)
         {
             let drawn = transformed_bounds(g.cell(), g.effects().transform);
@@ -550,7 +567,7 @@ impl Page {
             let dist = dx * dx + dy * dy;
             let layer = paint_layer(g.z_index);
             // 重なる箱どうしでは、後に組んだ字が上になる。
-            let above = |k: i32| layer > k || (layer == k && layer % 2 != 0 && dist == 0.0);
+            let above = |k: i32| layer > k || (dist == 0.0 && paints_over(layer, k));
             if best.is_none_or(|(_, d, k)| dist < d || (dist == d && above(k))) {
                 best = Some((g, dist, layer));
             }
@@ -579,20 +596,70 @@ impl Page {
         } else {
             x > g.x + g.cell_w / 2.0
         };
-        Some(CharOffset::new(if after {
+        let offset = if after {
             g.char_offset as usize + g.char_len as usize
         } else {
             g.char_offset as usize
-        }))
+        };
+        Some(BookPosition::new(
+            self.chapter_index,
+            CharOffset::new(offset),
+        ))
+    }
+
+    /// The text of the glyph under a point, for a long press on a word or a
+    /// character. A ligature gives all the characters it covers.
+    ///
+    /// `None` when no glyph of the text is under the point: on text hidden
+    /// with `visibility: hidden`, in a margin, in
+    /// the space between lines or letters, and on a list marker, a ruby
+    /// reading or an emphasis mark. Where the nearest character is wanted, use
+    /// [`Page::position_at_point`].
+    pub fn char_at_point(&self, x: f32, y: f32) -> Option<ChapterRange> {
+        let mut found: Option<(&GlyphPlacement, i32)> = None;
+        for g in self.shown_glyphs().filter(|g| covers_point(g, x, y)) {
+            let layer = paint_layer(g.z_index);
+            if found.is_none_or(|(_, k)| paints_over(layer, k)) {
+                found = Some((g, layer));
+            }
+        }
+        let range = found?.0.text_range();
+        (!range.is_empty()).then(|| ChapterRange::new(self.chapter_index, range))
     }
 
     /// Rectangles covering the chars of `range` on this
     /// page, merged per column/row segment. A character drawn with a
     /// `transform` is covered where it is drawn: a segment holding one is the
     /// rectangle around the transformed cells, as for a [`LinkArea`]. Used for
-    /// selection and marker/highlight backgrounds. Ranges are clamped to the
+    /// selection and marker/highlight backgrounds. Text hidden with
+    /// `visibility: hidden` is not covered. Ranges are clamped to the
     /// page; an empty or off-page range yields no rectangles.
-    pub fn rects_for_range(&self, range: TextRange) -> Vec<Rect> {
+    ///
+    /// It takes a [`ChapterRange`] or a [`BookRange`], so that a selection
+    /// that crosses chapters can be given to every page as it is: each page
+    /// covers the part that is in its chapter.
+    pub fn rects_for_range(&self, range: impl Into<BookRange>) -> Vec<Rect> {
+        let range = range.into();
+        let (start, end) = (range.start(), range.end());
+        let chapter = self.chapter_index;
+        if chapter < start.chapter_index || chapter > end.chapter_index {
+            return Vec::new();
+        }
+        let from = if chapter == start.chapter_index {
+            start.char_offset
+        } else {
+            CharOffset::new(0)
+        };
+        let to = if chapter == end.chapter_index {
+            end.char_offset
+        } else {
+            CharOffset::new(usize::MAX)
+        };
+        self.rects_in(TextRange::new(from, to))
+    }
+
+    /// [`Page::rects_for_range`] の中身。章はこのページの章。
+    fn rects_in(&self, range: TextRange) -> Vec<Rect> {
         let (start, end) = (range.start(), range.end());
         if range.is_empty() {
             return Vec::new();
@@ -600,7 +667,7 @@ impl Page {
         let mut rects: Vec<Rect> = Vec::new();
         // 区間ごとの、描く所を囲む矩形と、`transform` のある字があるか。
         let mut drawn: Vec<(Rect, bool)> = Vec::new();
-        for g in self.base_glyphs() {
+        for g in self.shown_glyphs() {
             if !in_range(g, start, end) {
                 continue;
             }
@@ -650,7 +717,7 @@ impl Page {
     /// Background rectangles for a highlight/marker over the char
     /// range, ready for [`Page::insert_behind_text`] (behind the glyphs)
     /// or to draw as an overlay.
-    pub fn highlight_rects(&self, range: TextRange, color: Color) -> Vec<RectPlacement> {
+    pub fn highlight_rects(&self, range: impl Into<BookRange>, color: Color) -> Vec<RectPlacement> {
         self.rects_for_range(range)
             .into_iter()
             .map(|r| RectPlacement::new(r, color))
@@ -730,9 +797,8 @@ impl Page {
     pub fn apply_highlights(&mut self, highlights: &[crate::Highlight]) {
         for highlight in highlights {
             if highlight.range.chapter_index() == self.chapter_index {
-                let range = highlight.range.range();
-                let rects = self.highlight_rects(range, highlight.color);
-                self.insert_behind_glyphs(rects, Some(range));
+                let rects = self.highlight_rects(highlight.range, highlight.color);
+                self.insert_behind_glyphs(rects, Some(highlight.range.range()));
             }
         }
     }
@@ -805,6 +871,26 @@ pub(crate) fn restack(z_index: i32, box_z: i32) -> i32 {
 }
 
 /// 字が `start..end` の範囲にあるか。クラスタの 2 つ目からの字は、そこで終わる字と一緒に扱う。
+/// 点が、描いた字のマスの中にあるか。
+fn covers_point(g: &GlyphPlacement, x: f32, y: f32) -> bool {
+    if g.cell_w <= 0.0 || g.cell_h <= 0.0 {
+        return false;
+    }
+    let cell = g.cell();
+    // 変形のある字は、戻せるなら組んだときのマスの上で調べる。
+    let (cell, x, y) = match g.effects().transform {
+        None => (cell, x, y),
+        Some(m) => match inverse(m) {
+            Some(back) => {
+                let (lx, ly) = back.apply(x - g.x, y - g.y);
+                (cell, g.x + lx, g.y + ly)
+            }
+            None => (transformed_bounds(cell, Some(m)), x, y),
+        },
+    };
+    x >= cell.x && x < cell.x + cell.width && y >= cell.y && y < cell.y + cell.height
+}
+
 fn in_range(g: &GlyphPlacement, start: CharOffset, end: CharOffset) -> bool {
     let at = g.char_offset as usize;
     if g.continues_cluster() {
@@ -1018,8 +1104,10 @@ pub struct GlyphPlacement {
 const SIDEWAYS: u8 = 0x80;
 /// [`GlyphFlags`] の中だけの印のうち、まとまりの続きの位。
 const CONTINUES_CLUSTER: u8 = 0x40;
-// 公開の印は、中だけの 2 位の下に収める。
-const _: () = assert!(GlyphFlags::from_bits_truncate(u32::MAX).bits() < CONTINUES_CLUSTER as u32);
+/// [`GlyphFlags`] の中だけの印のうち、`visibility: hidden` の位。
+const HIDDEN: u8 = 0x10;
+// 公開の印は、中だけの位の下に収める。
+const _: () = assert!(GlyphFlags::from_bits_truncate(u32::MAX).bits() < HIDDEN as u32);
 
 /// Baseline of an upright glyph, as a fraction of the font size below the
 /// top of its cell (the ascent ratio of the fonts we target).
@@ -1065,6 +1153,10 @@ impl GlyphPlacement {
 
     pub(crate) fn rotate_cw(&self) -> bool {
         self.draw & SIDEWAYS != 0
+    }
+
+    pub(crate) const fn hidden(&self) -> bool {
+        self.draw & HIDDEN != 0
     }
 
     pub(crate) const fn continues_cluster(&self) -> bool {

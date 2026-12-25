@@ -166,7 +166,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let hits = search_book(book, &word, &SearchOptions::default())?;
     page.apply_highlights(&search_highlights(&hits, Color::rgb(255, 230, 0)));
     if let Some(sentence) = speech_segments(book, chapter, &SpeechOptions::default()).first() {
-        let marks = page.highlight_rects(sentence.range.range(), Color::rgb(180, 220, 255));
+        let marks = page.highlight_rects(sentence.range, Color::rgb(180, 220, 255));
         println!(
             "read aloud: {:?} in {} rectangles",
             sentence.text,

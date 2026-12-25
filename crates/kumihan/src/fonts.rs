@@ -126,6 +126,13 @@ impl GlyphFlags {
         self.contains(Self::CENTRED_ACROSS)
     }
 
+    /// `visibility: hidden` の字（場所だけがあり、指せない）。同じくクレートの中だけで使う。
+    const HIDDEN: Self = Self(1 << 4);
+
+    pub(crate) fn set_hidden(&mut self) {
+        self.0 |= Self::HIDDEN.0;
+    }
+
     pub(crate) fn set_continues_cluster(&mut self) {
         self.0 |= Self::CONTINUES_CLUSTER.0;
     }
