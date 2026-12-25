@@ -846,6 +846,11 @@ impl BookSession {
             pages: outcome.pages,
             warnings: cut_warning(chapter_index, outcome.cut)
                 .into_iter()
+                .chain(
+                    outcome
+                        .match_work_spent
+                        .then(|| match_work_warning(chapter_index)),
+                )
                 .chain(resource)
                 .chain(image_warnings(chapter_index, &outcome.unreadable_images))
                 .collect(),
@@ -1008,6 +1013,7 @@ impl BookSession {
             // 公開の `layout_chapter` を呼ぶと、本の字体の知らせがページごとに重なる。
             // 余白の指定が無い辺の余白も、指定のある辺と同じ割合で広げる。
             let shared = &layout::RunShared::for_call(control.token())
+                .on_paper()
                 .with_default_margin(crate::DEFAULT_MARGIN * margin_scale);
             let chapter =
                 self.layout_chapter_unguarded(chapter_index, &page_settings.checked()?, shared)?;
@@ -1244,6 +1250,18 @@ fn resource_warning(chapter_index: usize) -> LayoutWarning {
         kind: LayoutWarningKind::ResourceFailed,
         chapter_index: Some(chapter_index),
         message: format!("chapter {chapter_index}: a part of the book it uses could not be read"),
+    }
+}
+
+fn match_work_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::SelectorMatching),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index} used up the work allowed for matching CSS selectors \
+             ({} steps): the rules that were not matched yet do not apply",
+            crate::css::MAX_MATCH_WORK_PER_CHAPTER
+        ),
     }
 }
 

@@ -283,6 +283,7 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         background_color,
         override_css_color,
         non_linear,
+        user_css,
         default_language: _,
         hyphenation,
     } = &rounded;
@@ -321,6 +322,10 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         }
     }
     h.option(*line_pitch, KeyWriter::f32);
+    if let Some(css) = user_css.as_deref().filter(|css| !css.is_empty()) {
+        h.str("user-css");
+        h.str(css);
+    }
     // 指定が無いときは書かず、前の設定の鍵を変えない。
     if let Some(side) = first_page_side {
         h.str("first-page-side");

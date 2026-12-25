@@ -74,6 +74,8 @@ mod shaper;
 #[cfg(test)]
 mod shaper_golden;
 mod svg;
+#[cfg(test)]
+mod user_css_tests;
 mod vertical_orientation;
 mod word_joins;
 #[cfg(test)]
@@ -3808,10 +3810,16 @@ pub(crate) struct RunShared {
     /// 設定にも本の `@page` にも余白が無い辺の余白。`None` は [`DEFAULT_MARGIN`](crate::DEFAULT_MARGIN)。
     /// 宣言の大きさに組んでから縮める固定レイアウトの文字のページだけが決める。
     default_margin: Option<f32>,
+    /// 宣言の大きさの紙に組んでから縮める固定レイアウトの字のページ。
+    paper: bool,
     /// 組むページで合成する代わりに使う余白。長い帯に組むスクロールの組版だけが決める。
     geometry: Option<PageGeometry>,
     /// ページの名前と `@page` の擬似クラスを読まない。スクロールの組版が、ページをつなぐ前に立てる。
     continuous: bool,
+    /// 利用者のスタイルシートを掛けない。組版できなかった章の知らせのページが立てる。
+    skip_user_css: bool,
+    /// 利用者のスタイルシートの解析結果。呼び出しの中で 1 回だけ解析する。
+    user_sheet: std::sync::OnceLock<Arc<StyleSheet>>,
     /// 本全体の CSS を読み済みの表。余白を先に合成した呼び出しが、章の組版に渡す。
     stylesheet: Option<Arc<StyleSheet>>,
     /// この呼び出しの中だけの止める印。呼び出し全体の失敗が決まった後に、ほかのスレッドを止める。
@@ -3827,8 +3835,11 @@ impl RunShared {
             cancel: cancel.cloned(),
             font_size_cap: None,
             default_margin: None,
+            paper: false,
             geometry: None,
             continuous: false,
+            skip_user_css: false,
+            user_sheet: std::sync::OnceLock::new(),
             stylesheet: None,
             stopped: std::sync::atomic::AtomicBool::new(false),
             #[cfg(not(test))]
@@ -3852,7 +3863,13 @@ impl RunShared {
 
     /// ページの名前と `@page` の擬似クラスを読むか。スクロールと固定レイアウトの字のページは読まない。
     fn reads_page_selectors(&self) -> bool {
-        !self.continuous && self.geometry.is_none() && self.default_margin.is_none()
+        !self.continuous && self.geometry.is_none() && !self.paper
+    }
+
+    /// 固定レイアウトの字のページを組む。
+    pub(crate) fn on_paper(mut self) -> Self {
+        self.paper = true;
+        self
     }
 
     /// 余白の指定が無い辺の余白を `margin` にする。
@@ -3879,7 +3896,25 @@ impl RunShared {
         let mut notice = Self::for_call(self.cancel.as_ref()).with_geometry(screen);
         notice.font_size_cap = self.font_size_cap;
         notice.default_margin = self.default_margin;
+        notice.paper = self.paper;
+        notice.skip_user_css = true;
         notice
+    }
+
+    /// 本の CSS `css` を解析し、利用者のスタイルシートを重ねる。固定レイアウトの字のページには
+    /// 重ねない（本のページの絵が崩れるため）。
+    fn sheet(&self, css: &str, settings: &LayoutSettings) -> StyleSheet {
+        let user = settings
+            .user_css
+            .as_deref()
+            .filter(|user| !user.is_empty() && !self.skip_user_css && !self.paper)
+            .map(|user| {
+                Arc::clone(
+                    self.user_sheet
+                        .get_or_init(|| Arc::new(StyleSheet::parse_user(user))),
+                )
+            });
+        StyleSheet::parse(css).with_user(user)
     }
 
     fn default_margin(&self) -> f32 {
@@ -4453,6 +4488,8 @@ pub(crate) enum LayoutCeiling {
 pub(crate) struct LayoutOutcome {
     pub(crate) pages: Vec<Page>,
     pub(crate) cut: Option<LayoutCeiling>,
+    /// セレクタの照合の仕事量を使い切り、残りの規則が当たらなかった。
+    pub(crate) match_work_spent: bool,
     /// 章が読めなかったときの誤り。このときページは無い。
     pub(crate) unreadable: Option<crate::Error>,
     /// 画像かリンク先に、中身が原因で読めない物があった。
@@ -10001,7 +10038,7 @@ pub(crate) fn screen_geometry(
     vertical: bool,
     shared: &RunShared,
 ) -> (PageGeometry, Arc<StyleSheet>) {
-    let css = Arc::new(StyleSheet::parse(book.book_css()));
+    let css = Arc::new(shared.sheet(book.book_css(), settings));
     let state = RunState::new(&shared.limits);
     let geometry = PageGeometry::of_page(&css, settings, vertical, shared, &state.match_work_left);
     (geometry, css)
@@ -10150,7 +10187,7 @@ fn layout_chapters(
     let css = shared
         .stylesheet
         .clone()
-        .unwrap_or_else(|| Arc::new(StyleSheet::parse(book.book_css())));
+        .unwrap_or_else(|| Arc::new(shared.sheet(book.book_css(), settings)));
     debug_rss("css parsed");
     let font_size_cap = shared.font_size_cap(settings);
     // 長い帯に組むスクロールは、画面のページで合成した余白を渡してくる（帯を基準にしない）。
@@ -10176,6 +10213,7 @@ fn layout_chapters(
         page.sort_by_paint_order();
     }
     let cut = state.cut.take();
+    let match_work_spent = state.match_work_left.get() == crate::css::MATCH_WORK_REFUSED;
     let reads = state.reads.take();
     if let Some(error) = reads.retry {
         return LayoutOutcome {
@@ -10186,6 +10224,7 @@ fn layout_chapters(
     LayoutOutcome {
         pages,
         cut,
+        match_work_spent,
         unreadable: None,
         broken_resource: reads.broken,
         unreadable_images: reads.unreadable_images,
@@ -10302,7 +10341,7 @@ fn layout_chapters_inner(
         let chapter_sheet = chapter.css.as_deref().map(|text| {
             chapter_sheets
                 .entry(i)
-                .or_insert_with(|| std::sync::Arc::new(StyleSheet::parse(text)))
+                .or_insert_with(|| std::sync::Arc::new(run.shared.sheet(text, settings)))
                 .clone()
         });
         let active_sheet = chapter_sheet.as_deref().unwrap_or(css);

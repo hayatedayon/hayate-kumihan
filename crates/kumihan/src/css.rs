@@ -76,6 +76,8 @@ pub struct StyleSheet {
     /// (`@layer a, b;` / `@layer a {}`), for layer ordering.
     layer_order: Vec<String>,
     anon_layer_count: usize,
+    /// 利用者のスタイルシート。本の CSS と別に 1 回だけ解析し、照合で両方を引く。
+    user: Option<std::sync::Arc<StyleSheet>>,
 }
 
 /// One `@counter-style` definition.
@@ -172,12 +174,31 @@ pub struct FontFace {
     pub stretch: Option<(f32, f32)>,
 }
 
+/// 規則の出どころ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Ua,
+    User,
+    Book,
+}
+
+/// カスケードの段。後の段が勝つ。利用者の通常の宣言は本の下、`!important` は本の上になる。
+mod tier {
+    pub(super) const UA: u8 = 0;
+    pub(super) const USER: u8 = 1;
+    pub(super) const BOOK: u8 = 2;
+    pub(super) const INLINE: u8 = 3;
+    pub(super) const BOOK_IMPORTANT: u8 = 4;
+    pub(super) const INLINE_IMPORTANT: u8 = 5;
+    pub(super) const USER_IMPORTANT: u8 = 6;
+}
+
 #[derive(Debug, Clone)]
 struct Rule {
     selectors: Vec<Selector>,
     decls: Vec<(String, String, bool)>, // (property, value, important)
     order: usize,
-    ua: bool,
+    origin: Origin,
     /// Enclosing `@media` / `@supports` conditions (all must hold).
     conditions: Vec<Condition>,
     /// Cascade layer rank (index into the sheet's layer order);
@@ -1876,10 +1897,15 @@ fn matching_paren(s: &str) -> Option<usize> {
     None
 }
 
+/// 解析した利用者のシートの本文。解析が呼び出しごとに 1 回であることを試験が数える。
+#[cfg(test)]
+pub(crate) static PARSED_USER_SHEETS: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+
 impl StyleSheet {
     pub fn parse(css: &str) -> Self {
         let mut sheet = StyleSheet::default();
-        sheet.parse_into(UA_CSS, true);
+        sheet.parse_into(UA_CSS, Origin::Ua);
         let css = if css.len() > MAX_CSS_BYTES {
             let mut end = MAX_CSS_BYTES;
             while !css.is_char_boundary(end) {
@@ -1889,13 +1915,34 @@ impl StyleSheet {
         } else {
             css
         };
-        sheet.parse_into(css, false);
+        sheet.parse_into(css, Origin::Book);
         sheet
     }
 
-    fn parse_into(&mut self, css: &str, ua: bool) {
+    /// 利用者のスタイルシートを解析する。読むのはスタイルの規則と、それを囲む `@media` などだけで、
+    /// `@import`・`@font-face`・`@page` と、`url()` を含む宣言は読まない。`page` の宣言も読まない
+    /// （本の名前付きの `@page` を、利用者が別の要素に当てられないようにするため）。
+    pub(crate) fn parse_user(css: &str) -> Self {
+        #[cfg(test)]
+        PARSED_USER_SHEETS.lock().unwrap().push(css.to_string());
+        let mut sheet = StyleSheet::default();
+        sheet.parse_into(css, Origin::User);
+        for rule in &mut sheet.rules {
+            rule.decls
+                .retain(|(property, _, _)| !property.eq_ignore_ascii_case("page"));
+        }
+        sheet
+    }
+
+    /// 利用者のスタイルシートを重ねる。
+    pub(crate) fn with_user(mut self, user: Option<std::sync::Arc<StyleSheet>>) -> Self {
+        self.user = user;
+        self
+    }
+
+    fn parse_into(&mut self, css: &str, origin: Origin) {
         let cleaned = strip_comments(css);
-        self.parse_block(&cleaned, ua, 0, &ParseCtx::default());
+        self.parse_block(&cleaned, origin, 0, &ParseCtx::default());
     }
 
     fn register_layer(&mut self, name: &str) -> usize {
@@ -1908,7 +1955,7 @@ impl StyleSheet {
         self.layer_order.len() - 1
     }
 
-    fn emit_rule(&mut self, selector_text: &str, decls_text: &str, ua: bool, ctx: &ParseCtx) {
+    fn emit_rule(&mut self, selector_text: &str, decls_text: &str, origin: Origin, ctx: &ParseCtx) {
         if self.rules.len() >= MAX_RULES {
             return;
         }
@@ -1922,6 +1969,9 @@ impl StyleSheet {
         }
         let mut decls = parse_decls(decls_text);
         decls.truncate(MAX_DECLS_PER_RULE);
+        if origin == Origin::User {
+            decls.retain(|(_, value, _)| !value.to_ascii_lowercase().contains("url("));
+        }
         if decls.is_empty() {
             return;
         }
@@ -1963,14 +2013,14 @@ impl StyleSheet {
             selectors,
             decls,
             order,
-            ua,
+            origin,
             conditions: ctx.conditions.clone(),
             layer: ctx.layer,
             scope: ctx.scope.clone(),
         });
     }
 
-    fn parse_block(&mut self, css: &str, ua: bool, depth: usize, ctx: &ParseCtx) {
+    fn parse_block(&mut self, css: &str, origin: Origin, depth: usize, ctx: &ParseCtx) {
         // Crafted nesting (@media inside @media ...) must not
         // overflow the stack.
         if depth > 16 {
@@ -1986,10 +2036,10 @@ impl StyleSheet {
                     .parent_selector
                     .clone()
                     .unwrap_or_else(|| ":scope".to_string());
-                self.emit_rule(&selector, &decls, ua, ctx);
+                self.emit_rule(&selector, &decls, origin, ctx);
             }
             for (prelude, body) in chunks {
-                self.parse_rule_chunk(&prelude, &body, ua, depth + 1, ctx);
+                self.parse_rule_chunk(&prelude, &body, origin, depth + 1, ctx);
             }
             return;
         }
@@ -2040,7 +2090,7 @@ impl StyleSheet {
                 break;
             };
             rest = after;
-            self.parse_rule_chunk(&prelude, &body, ua, depth, ctx);
+            self.parse_rule_chunk(&prelude, &body, origin, depth, ctx);
             if self.rules.len() >= MAX_RULES {
                 break;
             }
@@ -2051,7 +2101,7 @@ impl StyleSheet {
         &mut self,
         prelude: &str,
         body: &str,
-        ua: bool,
+        origin: Origin,
         depth: usize,
         ctx: &ParseCtx,
     ) {
@@ -2065,6 +2115,14 @@ impl StyleSheet {
                 .collect::<String>()
                 .to_ascii_lowercase();
             let rest = at[name.len()..].trim();
+            if origin == Origin::User
+                && !matches!(
+                    name.as_str(),
+                    "media" | "supports" | "layer" | "scope" | "container"
+                )
+            {
+                return;
+            }
             match name.as_str() {
                 "font-face" => {
                     if self.font_faces.len() < MAX_FONT_FACES {
@@ -2076,14 +2134,14 @@ impl StyleSheet {
                 "media" => {
                     let mut inner = ctx.clone();
                     inner.conditions.push(Condition::Media(rest.to_string()));
-                    self.parse_block(body, ua, depth + 1, &inner);
+                    self.parse_block(body, origin, depth + 1, &inner);
                 }
                 "supports" => {
                     let mut inner = ctx.clone();
                     inner
                         .conditions
                         .push(Condition::Supports(eval_supports(rest)));
-                    self.parse_block(body, ua, depth + 1, &inner);
+                    self.parse_block(body, origin, depth + 1, &inner);
                 }
                 "layer" => {
                     // Named layers nest by dotted path; an
@@ -2114,7 +2172,7 @@ impl StyleSheet {
                     let mut inner = ctx.clone();
                     inner.layer = Some(rank);
                     inner.layer_name = Some(full);
-                    self.parse_block(body, ua, depth + 1, &inner);
+                    self.parse_block(body, origin, depth + 1, &inner);
                 }
                 "scope" => {
                     let (root, limit) = parse_scope_prelude(rest);
@@ -2128,7 +2186,7 @@ impl StyleSheet {
                     };
                     let mut inner = ctx.clone();
                     inner.scope = Some(ScopeCond { root, limit });
-                    self.parse_block(body, ua, depth + 1, &inner);
+                    self.parse_block(body, origin, depth + 1, &inner);
                 }
                 "container" => {
                     // `@container name (min-width: ...)` /
@@ -2155,7 +2213,7 @@ impl StyleSheet {
                         };
                         inner.conditions.push(Condition::Media(query));
                     }
-                    self.parse_block(body, ua, depth + 1, &inner);
+                    self.parse_block(body, origin, depth + 1, &inner);
                 }
                 "counter-style" => {
                     let style_name = rest.to_ascii_lowercase();
@@ -2246,13 +2304,13 @@ impl StyleSheet {
         };
         let (decls, chunks) = split_nested_body(body);
         if !decls.trim().is_empty() {
-            self.emit_rule(&selector_text, &decls, ua, ctx);
+            self.emit_rule(&selector_text, &decls, origin, ctx);
         }
         if !chunks.is_empty() {
             let mut inner = ctx.clone();
             inner.parent_selector = Some(selector_text);
             for (chunk_prelude, chunk_body) in chunks {
-                self.parse_rule_chunk(&chunk_prelude, &chunk_body, ua, depth + 1, &inner);
+                self.parse_rule_chunk(&chunk_prelude, &chunk_body, origin, depth + 1, &inner);
             }
         }
     }
@@ -2313,11 +2371,48 @@ impl StyleSheet {
     /// 指定した擬似要素を対象とするルールが 1 つでもあれば true。
     pub(crate) fn has_pseudo(&self, pseudo: &str) -> bool {
         self.rules_by_pseudo.contains_key(pseudo)
+            || self
+                .user
+                .as_ref()
+                .is_some_and(|user| user.has_pseudo(pseudo))
     }
 
     /// このスタイルシートのセレクタが必要とする兄弟・子孫関係を返す。
     pub(crate) fn selector_relations(&self) -> SelectorRelations {
-        self.relations
+        let mut relations = self.relations;
+        if let Some(user) = &self.user {
+            relations.prev_siblings |= user.relations.prev_siblings;
+            relations.next_siblings |= user.relations.next_siblings;
+            relations.has_tree |= user.relations.has_tree;
+        }
+        relations
+    }
+
+    /// この擬似要素を対象にして `path` の末尾に当たる規則が、本か利用者のシートにあるか。
+    /// 規則の条件（`@media` など）は見ない。
+    fn targets_pseudo(&self, path: &[&ElemRef], ctx: &ResolveContext, pseudo: &str) -> bool {
+        let found = self.rules_by_pseudo.get(pseudo).is_some_and(|candidates| {
+            candidates.iter().any(|&idx| {
+                let rule = &self.rules[idx];
+                rule.selectors.iter().any(|sel| {
+                    selector_pseudo_element(sel) == Some(pseudo)
+                        && selector_matches(
+                            sel,
+                            path,
+                            MatchCtx {
+                                namespaces: &self.namespaces,
+                                scope_index: self.scope_root_index(rule, path, ctx),
+                                work: ctx.match_work,
+                            },
+                        )
+                })
+            })
+        });
+        found
+            || self
+                .user
+                .as_ref()
+                .is_some_and(|user| user.targets_pseudo(path, ctx, pseudo))
     }
 
     /// すでに計算済みの要素スタイルを親として引き継ぎ、擬似要素を解決する。
@@ -2331,23 +2426,7 @@ impl StyleSheet {
         if path.is_empty() {
             return None;
         }
-        let candidates = self.rules_by_pseudo.get(pseudo)?;
-        let any_match = candidates.iter().any(|&idx| {
-            let rule = &self.rules[idx];
-            rule.selectors.iter().any(|sel| {
-                selector_pseudo_element(sel) == Some(pseudo)
-                    && selector_matches(
-                        sel,
-                        path,
-                        MatchCtx {
-                            namespaces: &self.namespaces,
-                            scope_index: self.scope_root_index(rule, path, ctx),
-                            work: ctx.match_work,
-                        },
-                    )
-            })
-        });
-        if !any_match {
+        if !self.targets_pseudo(path, ctx, pseudo) {
             return None;
         }
         let mut probe = self.resolve_element_pseudo(path, parent, ctx, false, Some(pseudo));
@@ -2390,23 +2469,7 @@ impl StyleSheet {
         if path.is_empty() {
             return None;
         }
-        let candidates = self.rules_by_pseudo.get(pseudo)?;
-        let any_match = candidates.iter().any(|&idx| {
-            let rule = &self.rules[idx];
-            rule.selectors.iter().any(|sel| {
-                selector_pseudo_element(sel) == Some(pseudo)
-                    && selector_matches(
-                        sel,
-                        path,
-                        MatchCtx {
-                            namespaces: &self.namespaces,
-                            scope_index: self.scope_root_index(rule, path, ctx),
-                            work: ctx.match_work,
-                        },
-                    )
-            })
-        });
-        if !any_match {
+        if !self.targets_pseudo(path, ctx, pseudo) {
             return None;
         }
         let parent = self.resolve_path_refs(path, ctx);
@@ -2523,13 +2586,52 @@ impl StyleSheet {
     ) -> Vec<MatchedDecl<'a>> {
         // Collect matching declarations with cascade keys:
         // (tier, layer key, specificity, scope proximity,
-        // order). Tier: 0 UA, 1 author, 2 inline, 3 author
-        // !important, 4 inline !important. Layers order by
-        // first declaration; unlayered normal declarations beat
-        // layered ones, while for !important the layer order
-        // reverses and unlayered loses. Scope proximity (a
-        // nearer @scope root) wins after specificity.
+        // order). See `tier`. Layers order by first
+        // declaration within one origin; unlayered normal
+        // declarations beat layered ones, while for
+        // !important the layer order reverses and unlayered
+        // loses. Scope proximity (a nearer @scope root) wins
+        // after specificity.
         let mut matched: Vec<MatchedDecl<'_>> = Vec::new();
+        self.collect_rules(path, parent, ctx, pseudo, &mut matched);
+        if let Some(user) = &self.user {
+            user.collect_rules(path, parent, ctx, pseudo, &mut matched);
+        }
+        if pseudo.is_none() {
+            if let Some(inline) = path.last().and_then(|e| e.style()) {
+                for (i, (prop, value, important)) in parse_decls(inline).into_iter().enumerate() {
+                    let tier = if important {
+                        tier::INLINE_IMPORTANT
+                    } else {
+                        tier::INLINE
+                    };
+                    matched.push((
+                        tier,
+                        0,
+                        (u32::MAX, 0, 0),
+                        0,
+                        i,
+                        Cow::Owned(prop),
+                        Cow::Owned(value),
+                    ));
+                }
+            }
+        }
+        if matched.len() > 1 {
+            matched.sort_by_key(|a| (a.0, a.1, a.2, a.3, a.4));
+        }
+        matched
+    }
+
+    /// このシートの規則のうち、当たる宣言を `matched` に足す。
+    fn collect_rules<'a>(
+        &'a self,
+        path: &[&ElemRef],
+        parent: &ComputedStyle,
+        ctx: &ResolveContext,
+        pseudo: Option<&str>,
+        matched: &mut Vec<MatchedDecl<'a>>,
+    ) {
         // 索引から候補ルールの添字だけを集めて照合する。
         let mut candidates: Vec<usize> = Vec::new();
         if let Some(p) = pseudo {
@@ -2593,16 +2695,18 @@ impl StyleSheet {
                 .max();
             let Some(spec) = spec else { continue };
             for (prop, value, important) in &rule.decls {
-                let tier = match (rule.ua, important) {
-                    (true, _) => 0,
-                    (false, false) => 1,
-                    (false, true) => 3,
+                let tier = match (rule.origin, important) {
+                    (Origin::Ua, _) => tier::UA,
+                    (Origin::User, false) => tier::USER,
+                    (Origin::Book, false) => tier::BOOK,
+                    (Origin::Book, true) => tier::BOOK_IMPORTANT,
+                    (Origin::User, true) => tier::USER_IMPORTANT,
                 };
                 let layer_key = match (tier, rule.layer) {
-                    (1, Some(rank)) => rank as i64,
-                    (1, None) => i64::MAX / 2,
-                    (3, Some(rank)) => -(rank as i64),
-                    (3, None) => i64::MIN / 2,
+                    (tier::USER | tier::BOOK, Some(rank)) => rank as i64,
+                    (tier::USER | tier::BOOK, None) => i64::MAX / 2,
+                    (tier::BOOK_IMPORTANT | tier::USER_IMPORTANT, Some(rank)) => -(rank as i64),
+                    (tier::BOOK_IMPORTANT | tier::USER_IMPORTANT, None) => i64::MIN / 2,
                     _ => 0,
                 };
                 matched.push((
@@ -2616,26 +2720,6 @@ impl StyleSheet {
                 ));
             }
         }
-        if pseudo.is_none() {
-            if let Some(inline) = path.last().and_then(|e| e.style()) {
-                for (i, (prop, value, important)) in parse_decls(inline).into_iter().enumerate() {
-                    let tier = if important { 4 } else { 2 };
-                    matched.push((
-                        tier,
-                        0,
-                        (u32::MAX, 0, 0),
-                        0,
-                        i,
-                        Cow::Owned(prop),
-                        Cow::Owned(value),
-                    ));
-                }
-            }
-        }
-        if matched.len() > 1 {
-            matched.sort_by_key(|a| (a.0, a.1, a.2, a.3, a.4));
-        }
-        matched
     }
 
     /// 宣言の値の `var()`・`env()` を解き、要素に効くカスタムプロパティの一覧を返す。
@@ -2719,16 +2803,13 @@ impl StyleSheet {
             parent.font_size
         };
         // font-size first: other em lengths resolve against it.
-        for (_, _, _, _, _, prop, value) in &matched {
+        for &(tier, _, _, _, _, ref prop, ref value) in &matched {
             if prop == "font-size" {
                 if let Some(kw) = wide::parse(value) {
                     // `revert` は UA の `font-size` を引く。UA に無ければ `unset`。
                     let kw = if kw == wide::Wide::Revert {
-                        match matched
-                            .iter()
-                            .rev()
-                            .find(|d| d.0 == 0 && d.5 == "font-size")
-                            .and_then(|d| parse_font_size(&d.6, parent_font, ctx))
+                        match reverted(&matched, tier, "font-size")
+                            .and_then(|(_, v)| parse_font_size(v, parent_font, ctx))
                         {
                             Some(px) => {
                                 style.font_size = px.clamp(1.0, ctx.font_size_cap.max(1.0));
@@ -2768,24 +2849,25 @@ impl StyleSheet {
                 if prop == "font-size" {
                     continue; // 上の `font-size` の処理で済んでいる。
                 }
-                if kw == wide::Wide::Revert {
-                    // UA の同じプロパティの宣言に戻す。UA に無ければ `unset`。
-                    let ua = if *tier > 0 {
-                        matched
-                            .iter()
-                            .rev()
-                            .find(|d| d.0 == 0 && d.5 == prop)
-                            .map(|d| d.6.trim())
-                    } else {
-                        None
-                    };
-                    match ua {
-                        Some(ua) => {
-                            apply_declaration(&mut style, prop, ua, &env);
-                            continue;
-                        }
+                // 前の出どころの同じプロパティの宣言に戻す。戻り先も `revert` なら、その前へ戻る。
+                // 無ければ `unset`。
+                let mut at = *tier;
+                let mut earlier_value = None;
+                while kw == wide::Wide::Revert {
+                    match reverted(&matched, at, prop) {
+                        Some((earlier_tier, earlier)) => match wide::parse(earlier.trim()) {
+                            Some(next) => (at, kw) = (earlier_tier, next),
+                            None => {
+                                earlier_value = Some(earlier.trim());
+                                break;
+                            }
+                        },
                         None => kw = wide::Wide::Unset,
                     }
+                }
+                if let Some(earlier) = earlier_value {
+                    apply_declaration(&mut style, prop, earlier, &env);
+                    continue;
                 }
                 if wide::apply(&mut style, prop, kw, parent, &initial) {
                     continue;
@@ -2800,6 +2882,21 @@ impl StyleSheet {
         }
         style
     }
+}
+
+/// `tier` の段の宣言が `revert` したときに戻る値。本とインラインの宣言は利用者と UA、利用者の
+/// 宣言は UA の、`prop` の最後の宣言に戻る。
+fn reverted<'m>(matched: &'m [MatchedDecl<'_>], tier: u8, prop: &str) -> Option<(u8, &'m str)> {
+    let last = match tier {
+        tier::UA => return None,
+        tier::USER | tier::USER_IMPORTANT => tier::UA,
+        _ => tier::USER,
+    };
+    matched
+        .iter()
+        .rev()
+        .find(|d| d.0 <= last && d.5 == prop)
+        .map(|d| (d.0, d.6.as_ref()))
 }
 
 /// カスケードで勝つ順の鍵（層・詳細度など）と、プロパティ名・値。
@@ -5815,13 +5912,19 @@ fn attr_selector_value<'a>(
 /// 使い切ったあとの照合は「当てはまらない」になり、章は残りの規則なしで組まれる。
 pub(crate) const MAX_MATCH_WORK_PER_CHAPTER: u64 = 50_000_000;
 
+/// 仕事量の残りがこの値なら、使い切った後に照合を 1 回以上断った（知らせを出す）。
+pub(crate) const MATCH_WORK_REFUSED: u64 = u64::MAX;
+
 /// 照合 1 回ぶんの仕事を数える。上限を使い切っていたら `false`。
 fn charge_match_work(work: Option<&Cell<u64>>) -> bool {
     let Some(work) = work else {
         return true;
     };
     match work.get() {
-        0 => false,
+        0 | MATCH_WORK_REFUSED => {
+            work.set(MATCH_WORK_REFUSED);
+            false
+        }
         left => {
             work.set(left - 1);
             true
@@ -9442,6 +9545,97 @@ mod tests {
         }
         let placed = style_with("place-items: center end;");
         assert_eq!(placed.justify_items, ItemAlignment::End);
+    }
+
+    /// 本の CSS `book` に利用者のシート `user` を重ねて、`<p class="a" style=…>` を解く。
+    fn with_user(book: &str, user: &str, inline: Option<&str>) -> ComputedStyle {
+        let user = std::sync::Arc::new(StyleSheet::parse_user(user));
+        let css = StyleSheet::parse(book).with_user(Some(user));
+        let mut p = elem("p", Some("a"));
+        if let Some(inline) = inline {
+            p.set_style(Some(inline.to_string()));
+        }
+        let path = vec![elem("body", None), p];
+        css.resolve_path(&path, &ctx())
+    }
+
+    /// 戻り先も `revert` なら、その前の出どころまで戻る。
+    #[test]
+    fn revert_goes_back_past_another_revert() {
+        let user = "p { color: blue }";
+        let blue = with_user("", user, None).color;
+        assert_ne!(blue, with_user("", "", None).color);
+        let book = "p { color: red } p { color: revert }";
+        assert_eq!(with_user(book, user, Some("color: revert")).color, blue);
+    }
+
+    #[test]
+    fn a_user_declaration_fills_in_what_the_book_does_not_say() {
+        let style = with_user("", "p { text-indent: 2em }", None);
+        assert_eq!(
+            style.text_indent,
+            with_user("p { text-indent: 2em }", "", None).text_indent
+        );
+        let style = with_user("p { text-indent: 1em }", ".a { text-indent: 3em }", None);
+        let book = with_user("p { text-indent: 1em }", "", None);
+        assert_eq!(style.text_indent, book.text_indent);
+    }
+
+    #[test]
+    fn an_important_user_declaration_beats_the_book_and_its_inline_styles() {
+        let red = with_user("p { color: red }", "", None).color;
+        let green = with_user("p { color: green }", "", None).color;
+        let user = "p { color: green !important }";
+        for (book, inline) in [
+            ("p.a { color: red !important }", None),
+            ("", Some("color: red")),
+            ("", Some("color: red !important")),
+        ] {
+            assert_eq!(
+                with_user(book, user, inline).color,
+                green,
+                "{book} {inline:?}"
+            );
+        }
+        assert_eq!(
+            with_user("", "p { color: green }", Some("color: red")).color,
+            red
+        );
+    }
+
+    #[test]
+    fn revert_in_the_book_goes_back_to_the_user_sheet() {
+        let green = with_user("p { color: green }", "", None).color;
+        let style = with_user(
+            "p { color: red } .a { color: revert }",
+            "p { color: green }",
+            None,
+        );
+        assert_eq!(style.color, green);
+    }
+
+    #[test]
+    fn layers_order_declarations_only_within_one_origin() {
+        let red = with_user("p { color: red }", "", None).color;
+        let style = with_user("@layer a { p { color: red } }", "p { color: green }", None);
+        assert_eq!(style.color, red);
+    }
+
+    #[test]
+    fn the_user_sheet_reads_only_style_rules_without_urls() {
+        let user = std::sync::Arc::new(StyleSheet::parse_user(
+            "@import url(x.css); @font-face { font-family: x; src: url(x.woff) } \
+             @page { margin: 1px } p { background-image: URL(x.png); --a: url(y) } \
+             @media screen { p { text-indent: 2em } }",
+        ));
+        assert!(user.font_faces.is_empty());
+        assert!(user.page_rules.is_empty());
+        assert_eq!(user.rules.len(), 1);
+        let style = with_user("", "@media screen { p { text-indent: 2em } }", None);
+        assert!(style.text_indent.is_some_and(|indent| indent > 0.0));
+        assert!(with_user("", "p { background-image: url(x.png) }", None)
+            .background_image
+            .is_none());
     }
 
     #[test]
