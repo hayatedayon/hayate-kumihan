@@ -1,0 +1,85 @@
+//! A card and a caption drawn without a book: HTML or plain text is laid out as
+//! one page, and the picture is cut to what the page holds.
+//!
+//! Only the font given on the command line is used, so the pictures are the
+//! same on every machine.
+//!
+//! ```text
+//! cargo run -p hayate-kumihan-render-tiny-skia --example html_card -- font.ttf [output-dir]
+//! ```
+
+use std::error::Error;
+use std::path::{Path, PathBuf};
+
+use hayate_kumihan::{Engine, LayoutSettings, Page};
+use hayate_kumihan_render_tiny_skia::{PixelRect, RenderOptions, Renderer};
+
+/// Pixels for one CSS px.
+const SCALE: f32 = 2.0;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let mut args = std::env::args_os().skip(1);
+    let font = args
+        .next()
+        .ok_or("usage: html_card font.ttf [output-dir]")?;
+    let output = args
+        .next()
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+
+    let mut engine = Engine::builder().system_fonts(false).build();
+    let loaded = engine.load_user_font_bytes(&std::fs::read(font)?)?;
+    let family = loaded.families.first().ok_or("the font names no family")?;
+
+    let mut settings = LayoutSettings::default();
+    settings.font_family.clone_from(family);
+    // The default is the margin of a book page; a card draws its own edges.
+    settings.margin = Some(0.0);
+    let mut renderer = Renderer::new();
+
+    // The page is as wide as the settings say, and as high as its content.
+    settings.page_width = 320.0;
+    let card = engine.layout_html(
+        "<p style=\"border: 2px solid #345; padding: 16px; margin: 0; text-indent: 0\">\
+         <b style=\"font-size: 1.4em\">吾輩は猫である</b><br>\
+         名前はまだない。どこでうまれたかも、とんとわからぬ。\
+         </p>",
+        &settings,
+    )?;
+    save(&mut renderer, &card.page, &output.join("card.png"))?;
+
+    // A width no line reaches: the text keeps to one line, and its own width is
+    // read from the page.
+    settings.page_width = 10_000.0;
+    let caption = engine.layout_text("名前はまだない。", &settings)?;
+    save(&mut renderer, &caption.page, &output.join("caption.png"))?;
+    Ok(())
+}
+
+/// Draw the part of the page that holds something.
+fn save(renderer: &mut Renderer, page: &Page, path: &Path) -> Result<(), Box<dyn Error>> {
+    let ink = page.ink_bounds().ok_or("nothing to draw")?;
+    let left = (ink.x * SCALE).floor().max(0.0);
+    let top = (ink.y * SCALE).floor().max(0.0);
+    let right = ((ink.x + ink.width) * SCALE).ceil();
+    let bottom = ((ink.y + ink.height) * SCALE).ceil();
+    // Blank text alone can give bounds with no width or height.
+    if right <= left || bottom <= top {
+        return Err("nothing to draw".into());
+    }
+    let window = PixelRect::new(
+        left as u32,
+        top as u32,
+        (right - left) as u32,
+        (bottom - top) as u32,
+    );
+    let options = RenderOptions::new(SCALE).with_window(window);
+    let drawn = renderer.render(page, &options)?;
+    drawn.pixmap().save_png(path)?;
+    println!(
+        "{}: {} x {}",
+        path.display(),
+        drawn.pixmap().width(),
+        drawn.pixmap().height()
+    );
+    Ok(())
+}

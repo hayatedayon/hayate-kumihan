@@ -265,6 +265,9 @@ impl Engine {
     /// The document comes without other files, so put its images in it as
     /// `data:` URLs. To use image files, open a book that holds them.
     ///
+    /// The `html_card` example of `hayate-kumihan-render-tiny-skia` draws such
+    /// a page, cut to what it holds.
+    ///
     /// To know how wide a text is on one line, lay it out with a wide page
     /// (10 000 to 100 000; far larger pages lose precision) and read
     /// [`Page::ink_bounds`].
