@@ -133,7 +133,7 @@ fn a_page_without_a_book_belongs_to_no_chapter() {
         engine.layout_text("", &settings).unwrap().page,
     ] {
         assert_eq!(page.range().chapter_index(), ChapterRange::DETACHED);
-        assert_eq!(page.position().chapter_index, ChapterRange::DETACHED);
+        assert_eq!(page.range().start().chapter_index, ChapterRange::DETACHED);
         for link in page.links() {
             let at = link.target().position().unwrap();
             assert_eq!(at.chapter_index, ChapterRange::DETACHED);
@@ -241,7 +241,7 @@ fn a_layout_of_one_document_can_be_cancelled_and_reports_once() {
 fn a_position_on_a_page_without_a_book_says_so() {
     let (engine, settings) = engine_and_settings();
     let page = engine.layout_text("あ", &settings).unwrap().page;
-    assert!(page.position().is_detached());
+    assert!(page.range().start().is_detached());
     assert!(!BookPosition::new(0, CharOffset::new(0)).is_detached());
 }
 

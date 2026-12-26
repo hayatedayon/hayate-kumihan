@@ -164,7 +164,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let canvas = Canvas::draw(&page, session.fonts())?;
     println!(
         "page at {:?}, {:?}: {} items, {} dark pixels",
-        page.position(),
+        page.range().start(),
         page.writing_mode(),
         page.items().len(),
         canvas.inked()

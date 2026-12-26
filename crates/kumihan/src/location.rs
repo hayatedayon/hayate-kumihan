@@ -9,9 +9,8 @@ use std::ops::{Add, AddAssign};
 /// A character offset in the plain text of one chapter, counted in Unicode
 /// scalar values (what `str::chars` counts).
 ///
-/// This is the unit the whole crate uses. Hayate Reader counts UTF-16 code
-/// units instead; those are [`Utf16Offset`], and the two cannot be mixed up
-/// because they are different types.
+/// This is the unit the whole crate uses. A host that counts UTF-16 code
+/// units, as web pages do, converts at its own edge.
 ///
 /// ```
 /// use hayate_kumihan::CharOffset;
@@ -25,12 +24,6 @@ use std::ops::{Add, AddAssign};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CharOffset(usize);
-
-/// An offset counted in UTF-16 code units, as Hayate Reader counts the text
-/// of a chapter. See [`CharOffset`] for the unit this crate uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Utf16Offset(usize);
 
 macro_rules! offset_type {
     ($name:ident) => {
@@ -94,7 +87,6 @@ macro_rules! offset_type {
 }
 
 offset_type!(CharOffset);
-offset_type!(Utf16Offset);
 
 /// A range of characters in the plain text of one chapter: [`start`](Self::start)
 /// is the first character and [`end`](Self::end) is the offset after the last
@@ -375,7 +367,7 @@ impl From<ChapterRange> for BookRange {
 
 /// The version of the shape of the values that carry no number of their own,
 /// when they are written with the `serde` feature: [`BookPosition`],
-/// [`CharOffset`], [`Utf16Offset`], [`Color`](crate::Color) and
+/// [`CharOffset`], [`Color`](crate::Color) and
 /// [`Rect`](crate::display::Rect), and the enums of the settings written on
 /// their own ([`WritingMode`](crate::WritingMode),
 /// [`PageSide`](crate::PageSide), [`NonLinear`](crate::NonLinear),
@@ -635,10 +627,6 @@ mod tests {
         assert_eq!(at, top);
         assert_eq!(CharOffset::new(3).distance(CharOffset::new(9)), 0);
         assert_eq!(top.distance(CharOffset::new(0)), usize::MAX);
-        assert_eq!(
-            Utf16Offset::new(usize::MAX) + 1,
-            Utf16Offset::new(usize::MAX)
-        );
     }
 
     #[test]
@@ -705,15 +693,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn utf16_offsets_behave_the_same_but_are_a_separate_type() {
-        let a = Utf16Offset::new(7);
-        assert_eq!((a + 1).get(), 8);
-        assert_eq!(Utf16Offset::new(9).distance(a), 2);
-        assert_eq!(a.saturating_sub(10), Utf16Offset::new(0));
-        assert_eq!(a.to_string(), "7");
     }
 
     #[test]

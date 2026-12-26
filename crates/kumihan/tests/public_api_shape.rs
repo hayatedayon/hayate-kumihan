@@ -10,7 +10,6 @@ use hayate_kumihan::{
     Book, BookPosition, BookSession, Chapter, ChapterRange, CharOffset, Color, DisplayItem, Engine,
     EngineBuilder, EngineStats, Error, ErrorKind, FontData, Fonts, Format, Highlight, ImageHandle,
     Layout, LayoutSettings, LayoutWarning, OpenOptions, Page, PageLayout, SearchOptions, TextRange,
-    Utf16Offset,
 };
 
 #[test]
@@ -99,7 +98,6 @@ fn the_main_types_are_send_and_sync() {
     assert::<Format>();
     assert::<BookPosition>();
     assert::<CharOffset>();
-    assert::<Utf16Offset>();
     assert::<TextRange>();
     assert::<ChapterRange>();
     assert::<hayate_kumihan::reading::ReadingProgress>();

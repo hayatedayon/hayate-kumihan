@@ -676,9 +676,7 @@ pub fn open_reader<R: std::io::Read + std::io::Seek + Send + 'static>(
     OpenOptions::default().open_reader(reader, format)
 }
 pub use control::{CancelToken, LayoutControl, Progress};
-pub use location::{
-    BookPosition, BookRange, ChapterRange, CharOffset, TextRange, Utf16Offset, VALUE_FORMAT,
-};
+pub use location::{BookPosition, BookRange, ChapterRange, CharOffset, TextRange, VALUE_FORMAT};
 pub use pagination::Pagination;
 pub use search::{HitVisibility, SearchHit, SearchOptions};
 pub use session::{BookSession, ChapterPages, Layout, PageLayout, Paginated};

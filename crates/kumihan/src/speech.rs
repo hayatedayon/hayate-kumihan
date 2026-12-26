@@ -198,7 +198,7 @@ pub struct Ssml {
     pub marks: Vec<SsmlMark>,
     /// Whether the document stops before the end of what was asked for,
     /// because a call gives at most [`MAX_SENTENCES_PER_CHAPTER`] sentences
-    /// of a chapter and [`MAX_SENTENCES_PER_BOOK`] of a book. To read on, ask
+    /// of a chapter and 1,000,000 of a book. To read on, ask
     /// again with [`SpeechOptions::from`] set to the end of the last sentence
     /// ([`SsmlMark::range`]).
     pub truncated: bool,
@@ -233,7 +233,7 @@ const DEFAULT_MAX_SEGMENT_CHARS: usize = 120;
 pub const MAX_SENTENCES_PER_CHAPTER: usize = 200_000;
 /// The most sentences one [`book_ssml`] call gives from the whole book (about
 /// forty million characters of sentences, more than any real book).
-pub const MAX_SENTENCES_PER_BOOK: usize = 1_000_000;
+const MAX_SENTENCES_PER_BOOK: usize = 1_000_000;
 /// 対にして数える括弧。文の中の括弧を数えるときも、文末の記号のあとに閉じ括弧を文へ含めるときも、
 /// この表だけを見る。半角の `"` と `'` は開きか閉じかが決まらないので入れない。
 const BRACKETS: [(char, char); 11] = [
@@ -514,7 +514,7 @@ pub(crate) fn chapter_ssml_without(
 /// [`SpeechOptions::non_linear`] says otherwise), one `<p>` per chapter.
 /// A chapter without a sentence to read, such as one before
 /// [`SpeechOptions::from`], has no `<p>`. A call gives at most
-/// [`MAX_SENTENCES_PER_BOOK`] sentences, and at most
+/// 1,000,000 sentences, and at most
 /// [`MAX_SENTENCES_PER_CHAPTER`] of each chapter; it stops at the first
 /// chapter that goes past either limit, and [`Ssml::truncated`] is then true.
 pub fn book_ssml(book: &Book, options: &SsmlOptions) -> Ssml {

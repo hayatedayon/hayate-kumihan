@@ -45,7 +45,7 @@ pub struct Footnote {
     /// The characters of the note, in the chapter's plain text.
     pub range: ChapterRange,
     /// Note text (plain text slice, trimmed). Capped at
-    /// [`MAX_NOTE_TEXT_CHARS`]; `truncated` says whether the cap
+    /// 100,000 characters; `truncated` says whether the cap
     /// cut it. Empty for a note that holds only images, SVG or
     /// math.
     pub text: String,
@@ -74,7 +74,7 @@ pub struct NoteReference {
 /// A crafted book must not mint unbounded notes/references.
 const MAX_NOTES: usize = 10_000;
 /// Popup text ceiling; real footnotes are far shorter.
-pub const MAX_NOTE_TEXT_CHARS: usize = 100_000;
+const MAX_NOTE_TEXT_CHARS: usize = 100_000;
 
 fn note_kind_of(types: &str) -> Option<NoteKind> {
     types.split_whitespace().find_map(|t| match t {

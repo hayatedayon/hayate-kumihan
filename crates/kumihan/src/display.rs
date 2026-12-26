@@ -582,11 +582,6 @@ impl Page {
         )
     }
 
-    /// Where the page starts in the book: the start of [`Page::range`].
-    pub fn position(&self) -> BookPosition {
-        self.range().start()
-    }
-
     /// Which way the lines of the page run. Selection and hit testing follow
     /// this direction.
     pub fn writing_mode(&self) -> WritingMode {
