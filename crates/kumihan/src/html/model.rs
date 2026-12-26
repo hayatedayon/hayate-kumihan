@@ -1,5 +1,6 @@
 //! 読んだ章の形（ブロック・行内・意味の印）。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::*;
@@ -177,9 +178,21 @@ pub(crate) enum Look {
 /// 塊の各行内の後ろに続くもの。改行の前後の字を調べる手がかりにする。行内ごとに後ろを探すと、
 /// 空白だけの行内が続く段落で 2 乗の時間になるので、後ろから 1 回なめて表にする。
 /// `look` は行内ごとに 1 回呼ぶ。
-pub(crate) fn next_hints(inlines: &[Inline], mut look: impl FnMut(&Inline) -> Look) -> Vec<Ahead> {
+pub(crate) fn next_hints(inlines: &[Inline], look: impl FnMut(&Inline) -> Look) -> Vec<Ahead> {
+    let mut table = Vec::new();
+    fill_next_hints(&mut table, inlines, look);
+    table
+}
+
+/// [`next_hints`] の表を `table` に作り直す。
+fn fill_next_hints(
+    table: &mut Vec<Ahead>,
+    inlines: &[Inline],
+    mut look: impl FnMut(&Inline) -> Look,
+) {
     let mut ahead = Ahead::from(Next::LineEnd);
-    let mut table = vec![ahead; inlines.len()];
+    table.clear();
+    table.resize(inlines.len(), ahead);
     for (entry, inline) in table.iter_mut().zip(inlines).rev() {
         *entry = ahead;
         let look = look(inline);
@@ -224,21 +237,17 @@ pub(crate) fn next_hints(inlines: &[Inline], mut look: impl FnMut(&Inline) -> Lo
             None => ahead.broke |= breaks,
         }
     }
-    table
 }
 
-/// `text` を `white-space: normal` で処理して、本文の字の印を作る。
-fn mask_text(text: &str, carry: &mut Carry, ahead: Ahead) -> PlainMask {
+/// `text` を `white-space: normal` で処理して、本文の字の印を作る。字ごとの残る・残らないは、
+/// 返した印の [`PlainMask::counted`] で引ける。
+pub(crate) fn mask_text(text: &str, carry: &mut Carry, ahead: Ahead) -> PlainMask {
     // 改行もタブも続いた空白も無く、端の空白も残る行内は、すべての字が本文の字になる。
     let bytes = text.as_bytes();
     let kept_first = bytes.first() != Some(&b' ') || (!carry.at_space && !carry.broke);
     let kept_last =
         bytes.last() != Some(&b' ') || (!ahead.broke && !matches!(ahead.next, Next::LineEnd));
-    let simple = kept_first
-        && kept_last
-        && !bytes.iter().enumerate().any(|(i, &b)| {
-            matches!(b, b'\n' | b'\r' | b'\t') || (b == b' ' && bytes.get(i + 1) == Some(&b' '))
-        });
+    let simple = kept_first && kept_last && !has_break_tab_or_spaces(bytes);
     if let Some(last) = text.chars().next_back().filter(|_| simple) {
         *carry = Carry {
             at_space: last == ' ',
@@ -250,17 +259,34 @@ fn mask_text(text: &str, carry: &mut Carry, ahead: Ahead) -> PlainMask {
     PlainMask::from_process(text, carry, ahead)
 }
 
+/// 改行・CR・タブか、続いた半角の空白があるか。
+fn has_break_tab_or_spaces(bytes: &[u8]) -> bool {
+    let mut space = false;
+    bytes.iter().any(|&b| {
+        let after_space = std::mem::replace(&mut space, b == b' ');
+        matches!(b, b'\n' | b'\r' | b'\t') || (after_space && space)
+    })
+}
+
 /// 塊の行内の順に、本文の字の印を決める。組版の `white-space: normal` と同じ処理を、同じ順で通す。
 /// `pre` の類の要素の中の字は、印をそのまま残す。
-pub(crate) fn mask_block(inlines: &mut [Inline]) {
+///
+/// `hints` は後ろに続くものの表の置き場で、塊ごとに割り当てないように使い回す。
+pub(crate) fn mask_block(inlines: &mut [Inline], hints: &mut Vec<Ahead>) {
     let mut carry = Carry::LINE_START;
-    let hints = next_hints(inlines, |inline| match inline {
-        Inline::Text { plain, .. } | Inline::Ruby { plain, .. } if plain.is_preformatted() => {
-            Look::Preserved
-        }
-        _ => Look::Normal,
-    });
-    for (inline, ahead) in inlines.iter_mut().zip(hints) {
+    // 行内が 1 つの塊は、後ろが必ず行末。
+    if inlines.len() == 1 {
+        hints.clear();
+        hints.push(Next::LineEnd.into());
+    } else {
+        fill_next_hints(hints, inlines, |inline| match inline {
+            Inline::Text { plain, .. } | Inline::Ruby { plain, .. } if plain.is_preformatted() => {
+                Look::Preserved
+            }
+            _ => Look::Normal,
+        });
+    }
+    for (inline, &ahead) in inlines.iter_mut().zip(hints.iter()) {
         ws_carry_update(&mut carry, inline);
         match inline {
             Inline::Text { text, plain, .. }
@@ -331,11 +357,19 @@ pub(crate) fn is_dropped_from_plain(c: char) -> bool {
 }
 
 /// `text` を 1 つの行として `white-space: normal` で処理した字（本文でないルビの読みに使う）。
-pub(crate) fn shown_text_of(text: &str) -> String {
+pub(crate) fn shown_text_of(text: &str) -> Cow<'_, str> {
+    // 行の頭と終わりにも、途中にも、直すものが無ければそのまま。
+    let bytes = text.as_bytes();
+    if bytes.first() != Some(&b' ')
+        && bytes.last() != Some(&b' ')
+        && !has_break_tab_or_spaces(bytes)
+    {
+        return Cow::Borrowed(text);
+    }
     let mut carry = Carry::LINE_START;
     let mut shown = String::new();
     mask_text(text, &mut carry, Next::LineEnd.into()).push_plain(text, &mut shown);
-    shown
+    Cow::Owned(shown)
 }
 
 /// A block (paragraph-ish unit) of inline content.

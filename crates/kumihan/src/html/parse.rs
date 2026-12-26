@@ -1378,12 +1378,13 @@ pub(crate) fn parse_chapter_traced(
     let mut plain_text = String::new();
     let mut pos = 0usize;
     let mut first = true;
+    let mut hints = Vec::new();
     // pos_at[block][inline] = char offset; extra slot for end-of-block.
     let mut pos_at: Vec<Vec<usize>> = Vec::with_capacity(blocks.len());
     for block in &mut blocks {
         let mut positions = Vec::with_capacity(block.inlines.len() + 1);
         if has_content(block) {
-            mask_block(&mut block.inlines);
+            mask_block(&mut block.inlines, &mut hints);
             if !first {
                 if opts.build_plain_text {
                     plain_text.push('\n');
@@ -1401,10 +1402,11 @@ pub(crate) fn parse_chapter_traced(
                         ..
                     } => {
                         *char_offset = pos;
-                        if opts.build_plain_text {
-                            plain.push_plain(text, &mut plain_text);
-                        }
-                        pos += plain.count(text);
+                        pos += if opts.build_plain_text {
+                            plain.push_plain(text, &mut plain_text)
+                        } else {
+                            plain.count(text)
+                        };
                     }
                     Inline::Ruby {
                         base,
@@ -1413,10 +1415,11 @@ pub(crate) fn parse_chapter_traced(
                         ..
                     } => {
                         *char_offset = pos;
-                        if opts.build_plain_text {
-                            plain.push_plain(base, &mut plain_text);
-                        }
-                        pos += plain.count(base);
+                        pos += if opts.build_plain_text {
+                            plain.push_plain(base, &mut plain_text)
+                        } else {
+                            plain.count(base)
+                        };
                     }
                     Inline::Math {
                         text,
@@ -1425,10 +1428,11 @@ pub(crate) fn parse_chapter_traced(
                         ..
                     } => {
                         *char_offset = pos;
-                        if opts.build_plain_text {
-                            plain.push_plain(text, &mut plain_text);
-                        }
-                        pos += plain.count(text);
+                        pos += if opts.build_plain_text {
+                            plain.push_plain(text, &mut plain_text)
+                        } else {
+                            plain.count(text)
+                        };
                     }
                     Inline::Image { char_offset, .. } | Inline::Svg { char_offset, .. } => {
                         *char_offset = pos
