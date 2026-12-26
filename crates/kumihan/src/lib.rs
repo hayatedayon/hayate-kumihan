@@ -552,6 +552,14 @@ pub fn open(path: impl AsRef<Path>) -> Result<Book> {
 /// The size limit for a book written as a single text file (Aozora Bunko text,
 /// HTML, Markdown and the like) is 32 MiB; [`OpenOptions::max_text_bytes`] can
 /// lower it. See [`OpenOptions::open_bytes`].
+///
+/// The book keeps none of `bytes`, so they can be dropped once this returns.
+/// While it opens, the bytes and the book are both in memory. Where memory is
+/// short, [`open_reader`] over a file, or over other storage that can be read
+/// synchronously (it takes [`Read`](std::io::Read) and
+/// [`Seek`](std::io::Seek)), does not need the whole file at once for EPUB, CBZ
+/// and CB7; the other formats are read into memory first. The opened book
+/// holds its chapters and images either way.
 pub fn open_bytes(bytes: &[u8], format: Format) -> Result<Book> {
     OpenOptions::default().open_bytes(bytes, format)
 }
