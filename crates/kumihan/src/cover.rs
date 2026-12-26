@@ -2,6 +2,7 @@
 //! thumbnails of a cover, a fixed-layout page or any image bytes.
 
 use crate::book::Book;
+use crate::info::BookInfo;
 use std::sync::Arc;
 
 /// Cover image with its facts, for library grids.
@@ -39,15 +40,30 @@ pub fn cover_image(book: &Book) -> Option<CoverImage> {
     })
 }
 
-/// PNG thumbnail of the cover, scaled to fit `max_width` x
-/// `max_height` (never upscaled). Decoding uses the same path
-/// and caps as layout (PNG/JPEG/WebP/GIF first frame/BMP/SVG;
-/// AVIF is not decoded); `None` when there is no cover or it does not decode.
-pub fn cover_thumbnail_png(book: &Book, max_width: u32, max_height: u32) -> Option<Vec<u8>> {
-    crate::book::guarded_default(|| {
-        let cover = cover_image(book)?;
-        image_thumbnail_png(&cover.bytes, max_width, max_height)
-    })
+impl Book {
+    /// PNG thumbnail of the cover, scaled to fit `max_width` x
+    /// `max_height` (never upscaled). Decoding uses the same path
+    /// and caps as layout (PNG/JPEG/WebP/GIF first frame/BMP/SVG;
+    /// AVIF is not decoded); `None` when there is no cover or it does not decode.
+    ///
+    /// A shelf of books that are not open reads them with
+    /// [`open_info`](crate::open_info) and calls
+    /// [`BookInfo::cover_thumbnail_png`](crate::BookInfo::cover_thumbnail_png).
+    pub fn cover_thumbnail_png(&self, max_width: u32, max_height: u32) -> Option<Vec<u8>> {
+        crate::book::guarded_default(|| {
+            image_thumbnail_png(&cover_image(self)?.bytes, max_width, max_height)
+        })
+    }
+}
+
+impl BookInfo {
+    /// [`Book::cover_thumbnail_png`] for the facts of a book: `None` also
+    /// when the cover was not read (see [`Cover::bytes`](crate::book::Cover::bytes)).
+    pub fn cover_thumbnail_png(&self, max_width: u32, max_height: u32) -> Option<Vec<u8>> {
+        crate::book::guarded_default(|| {
+            image_thumbnail_png(self.cover()?.bytes()?, max_width, max_height)
+        })
+    }
 }
 
 /// PNG thumbnail of one fixed-layout page image (comic/PDF/
@@ -162,11 +178,14 @@ mod tests {
         assert_eq!(cover.media_type, "image/png");
         assert_eq!(cover.width, Some(2));
         assert_eq!(cover.height, Some(2));
-        let thumb = cover_thumbnail_png(&book, 1, 1).unwrap();
+        let thumb = book.cover_thumbnail_png(1, 1).unwrap();
         assert!(thumb.starts_with(b"\x89PNG"));
+        // The facts of the book give the same picture, without the book.
+        assert_eq!(book.info().cover_thumbnail_png(1, 1), Some(thumb));
         let without = BookParts::default().into_book();
         assert!(cover_image(&without).is_none());
-        assert!(cover_thumbnail_png(&without, 1, 1).is_none());
+        assert!(without.cover_thumbnail_png(1, 1).is_none());
+        assert!(without.info().cover_thumbnail_png(1, 1).is_none());
     }
 
     #[test]
