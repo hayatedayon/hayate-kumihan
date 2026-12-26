@@ -384,17 +384,27 @@ mod test_scaling_check {
         assert!(took < Duration::from_millis(100), "{took:?}");
     }
 
-    /// CPU を使っていた時間は数える。混んでいると CPU 時間は短くなるので、下限は小さく取る。
+    /// CPU を使っていた時間は数える。
+    /// 混んでいると、決まった経過時間の中ではほとんど動けないので、時計が進むまで計算を続ける。
     #[test]
     fn the_stopwatch_counts_the_time_spent_computing() {
         let wall = std::time::Instant::now();
         let stopwatch = crate::test_scaling::Stopwatch::start();
-        while wall.elapsed() < Duration::from_millis(50) {
-            std::hint::spin_loop();
-        }
-        let took = stopwatch.elapsed();
-        assert!(took >= Duration::from_millis(1), "{took:?}");
-        // カーネルが値を進める間隔の分だけ、経った時間より長く見えることがある。
+        let took = loop {
+            for i in 0..1_000_000u32 {
+                std::hint::black_box(i);
+            }
+            let took = stopwatch.elapsed();
+            if took >= Duration::from_millis(5) {
+                break took;
+            }
+            assert!(
+                wall.elapsed() < Duration::from_secs(60),
+                "計算を続けても時計が進まない: {took:?}"
+            );
+        };
+        // `wall` は測った区間を含むので、混んでいるほど長くなる。
+        // 足す分は、カーネルが値を進める間隔で CPU 時間が長く見える分。
         assert!(
             took <= wall.elapsed() + Duration::from_millis(10),
             "{took:?}"
