@@ -718,6 +718,25 @@ fn svg_size(img: &ImagePlacement, scale: f32) -> Option<(u32, u32)> {
     ))
 }
 
+/// 段にした画素の、いちばん小さい段。元の大きさの 1/8。
+const SMALLEST_STEP: u32 = 3;
+
+/// 覚えに持つ画素の大きさ。SVG は描く大きさ（[`svg_size`]）。ほかの画像は、描く大きさ以上の
+/// 一番小さい段（元の 1/2・1/4・1/8）で、`None` は元の大きさ。段にするのは、拡大率が変わる
+/// たびに展開し直さないため。描画と先読みで同じ値になる。
+fn cache_size(img: &ImagePlacement, scale: f32) -> Option<(u32, u32)> {
+    let image = img.image();
+    let need = svg_size(img, scale)?;
+    if image.is_scalable() {
+        return Some(need);
+    }
+    (1..=SMALLEST_STEP).rev().find_map(|step| {
+        let width = image.width().div_ceil(1 << step);
+        let height = image.height().div_ceil(1 << step);
+        (width >= need.0 && height >= need.1).then_some((width, height))
+    })
+}
+
 fn draw_image(
     pixmap: &mut tiny_skia::PixmapMut<'_>,
     img: &ImagePlacement,
@@ -743,9 +762,10 @@ fn draw_image(
     let right = (img.rect().x + img.rect().width).round().max(left + 1.0);
     let bottom = (img.rect().y + img.rect().height).round().max(top + 1.0);
     let (width, height) = (right - left, bottom - top);
-    let size = svg_size(img, 1.0).filter(|_| img.image().is_scalable());
+    let size = cache_size(img, 1.0);
     let src = images.get(img.image(), size)?;
-    if size.is_some_and(|(w, h)| src.width() < w || src.height() < h) {
+    let asked = size.filter(|_| img.image().is_scalable());
+    if asked.is_some_and(|(w, h)| src.width() < w || src.height() < h) {
         images.shrunk += 1;
     }
     let Some(src_pixmap) = tiny_skia::PixmapRef::from_bytes(src.rgba(), src.width(), src.height())
@@ -3277,5 +3297,103 @@ mod tests {
         ] {
             assert!(a.abs_diff(b) <= 1, "{plain:?} {clipped:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod scaled_cache_tests {
+    use super::*;
+    use hayate_kumihan::display::{ImagePlacement, Rect};
+
+    /// 画像を幅 `width`・高さ 1.5 倍の箱に置いたページ。
+    fn page_of(image: &ImageHandle, width: f32) -> Page {
+        let mut page = Page::new(width, width * 1.5);
+        let rect = Rect::new(0.0, 0.0, width, width * 1.5);
+        page.push_image(ImagePlacement::new(rect, image.clone()));
+        page
+    }
+
+    /// 幅 80・高さ 120 の黒い PNG。
+    fn file() -> Vec<u8> {
+        let mut pixmap = tiny_skia::Pixmap::new(80, 120).unwrap();
+        pixmap.fill(tiny_skia::Color::BLACK);
+        pixmap.encode_png().unwrap()
+    }
+
+    fn png() -> ImageHandle {
+        ImageHandle::from_encoded(file()).unwrap()
+    }
+
+    /// 覚えにある画素の幅。
+    fn held(renderer: &mut Renderer, image: &ImageHandle, size: Option<(u32, u32)>) -> Option<u32> {
+        let key = renderer.images.key(image, size);
+        let found = renderer.images.lookup(key, image);
+        found.map(|pixels| pixels.unwrap().width())
+    }
+
+    #[test]
+    fn the_cache_size_is_the_smallest_step_that_covers_the_shown_size() {
+        let image = png();
+        let size = |width: f32, scale: f32| {
+            let page = page_of(&image, width);
+            let DisplayItem::Image(placed) = &page.items()[0] else {
+                unreachable!()
+            };
+            cache_size(placed, scale)
+        };
+        assert_eq!(size(80.0, 1.0), None);
+        assert_eq!(size(41.0, 1.0), None);
+        assert_eq!(size(40.0, 1.0), Some((40, 60)));
+        assert_eq!(size(21.0, 1.0), Some((40, 60)));
+        assert_eq!(size(20.0, 1.0), Some((20, 30)));
+        assert_eq!(size(20.0, 2.0), Some((40, 60)));
+        // 1/8 より小さい段は作らない。
+        assert_eq!(size(2.0, 1.0), Some((10, 15)));
+    }
+
+    #[test]
+    fn a_small_drawing_keeps_the_shrunk_pixels_and_a_full_one_the_whole() {
+        let image = png();
+        let mut renderer = Renderer::new();
+        let options = RenderOptions::new(1.0);
+        let empty = renderer.images.room_after(0);
+        let rendered = renderer.render(&page_of(&image, 20.0), &options).unwrap();
+        // 覚えの量は段の画素の分。
+        assert_eq!(empty - renderer.images.room_after(0), 20 * 30 * 4);
+        assert!(rendered.report().is_clean(), "{:?}", rendered.report());
+        assert_eq!(rendered.pixmap().pixel(10, 10).unwrap().red(), 0);
+        assert_eq!(held(&mut renderer, &image, Some((20, 30))), Some(20));
+        assert_eq!(held(&mut renderer, &image, None), None);
+
+        renderer.render(&page_of(&image, 80.0), &options).unwrap();
+        assert_eq!(held(&mut renderer, &image, None), Some(80));
+    }
+
+    #[test]
+    fn a_preload_makes_the_step_that_the_drawing_uses() {
+        let image = png();
+        let page = page_of(&image, 40.0);
+        let options = RenderOptions::new(0.5);
+        let mut renderer = Renderer::new();
+        let report = renderer.preload(&page, &options).unwrap();
+        assert!(report.is_clean(), "{report:?}");
+        assert_eq!(held(&mut renderer, &image, Some((20, 30))), Some(20));
+        renderer.render(&page, &options).unwrap();
+        assert_eq!(held(&mut renderer, &image, None), None);
+    }
+
+    #[test]
+    fn a_damaged_image_is_not_decoded_again_at_another_size() {
+        // 見出しは残して、画素の中身を壊す。
+        let mut file = file();
+        file.truncate(file.len() / 2);
+        let image = ImageHandle::from_encoded(file).unwrap();
+        let mut renderer = Renderer::new();
+        let options = RenderOptions::new(1.0);
+        for width in [20.0, 80.0, 40.0] {
+            let rendered = renderer.render(&page_of(&image, width), &options).unwrap();
+            assert_eq!(rendered.report().images_not_drawn(), 1);
+        }
+        assert_eq!(renderer.images.failures(), 1);
     }
 }

@@ -98,6 +98,8 @@ To make them on another thread without making the drawing wait, call `plan_prelo
 An image left out because of the limit of one drawing may appear in the next one.
 An SVG with many shapes or characters can also be put off to the next drawing by this limit.
 SVG pixels are kept for each size, so stretch the previous picture while the reader is pinch-zooming.
+A raster image shown at half of its size or less is kept as shrunk pixels.
+When zooming in needs more pixels, the image is decoded again, which takes time.
 A photograph with an EXIF orientation is placed turned as it says; where CSS `image-orientation: none` applies, it is placed as the file stores it.
 The crates are not published on crates.io yet, so `cargo add` cannot install them.
 The library uses the fonts of the OS, and you can add more with `load_user_font_file`.
