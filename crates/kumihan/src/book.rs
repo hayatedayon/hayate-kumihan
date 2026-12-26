@@ -843,92 +843,100 @@ fn lowered(asked: Option<u64>, fixed: usize) -> usize {
 impl OpenOptions {
     /// Set [`rendition_index`](OpenOptions::rendition_index).
     #[must_use]
-    pub fn with_rendition_index(mut self, index: Option<usize>) -> Self {
-        self.rendition_index = index;
+    pub fn with_rendition_index(mut self, index: impl Into<Option<usize>>) -> Self {
+        self.rendition_index = index.into();
         self
     }
 
     /// Set [`prefer_layout`](OpenOptions::prefer_layout).
+    ///
+    /// Takes the text (see [`OptionalText`](crate::OptionalText)) or `None`.
     #[must_use]
-    pub fn with_prefer_layout(mut self, layout: Option<String>) -> Self {
-        self.prefer_layout = layout;
+    pub fn with_prefer_layout(mut self, layout: impl crate::OptionalText<String>) -> Self {
+        self.prefer_layout = layout.into_option();
         self
     }
 
     /// Set [`prefer_language`](OpenOptions::prefer_language).
+    ///
+    /// Takes the text (see [`OptionalText`](crate::OptionalText)) or `None`.
     #[must_use]
-    pub fn with_prefer_language(mut self, language: Option<String>) -> Self {
-        self.prefer_language = language;
+    pub fn with_prefer_language(mut self, language: impl crate::OptionalText<String>) -> Self {
+        self.prefer_language = language.into_option();
         self
     }
 
     /// Set [`prefer_access_mode`](OpenOptions::prefer_access_mode).
+    ///
+    /// Takes the text (see [`OptionalText`](crate::OptionalText)) or `None`.
     #[must_use]
-    pub fn with_prefer_access_mode(mut self, mode: Option<String>) -> Self {
-        self.prefer_access_mode = mode;
+    pub fn with_prefer_access_mode(mut self, mode: impl crate::OptionalText<String>) -> Self {
+        self.prefer_access_mode = mode.into_option();
         self
     }
 
     /// Set [`viewport`](OpenOptions::viewport).
     #[must_use]
-    pub fn with_viewport(mut self, viewport: Option<(f32, f32)>) -> Self {
-        self.viewport = viewport;
+    pub fn with_viewport(mut self, viewport: impl Into<Option<(f32, f32)>>) -> Self {
+        self.viewport = viewport.into();
         self
     }
 
     /// Set [`max_text_bytes`](OpenOptions::max_text_bytes).
     #[must_use]
-    pub fn with_max_text_bytes(mut self, bytes: Option<u64>) -> Self {
-        self.max_text_bytes = bytes;
+    pub fn with_max_text_bytes(mut self, bytes: impl Into<Option<u64>>) -> Self {
+        self.max_text_bytes = bytes.into();
         self
     }
 
     /// Set [`max_total_image_bytes`](OpenOptions::max_total_image_bytes).
     #[must_use]
-    pub fn with_max_total_image_bytes(mut self, bytes: Option<u64>) -> Self {
-        self.max_total_image_bytes = bytes;
+    pub fn with_max_total_image_bytes(mut self, bytes: impl Into<Option<u64>>) -> Self {
+        self.max_total_image_bytes = bytes.into();
         self
     }
 
     /// Set [`max_chapters`](OpenOptions::max_chapters).
     #[must_use]
-    pub fn with_max_chapters(mut self, chapters: Option<usize>) -> Self {
-        self.max_chapters = chapters;
+    pub fn with_max_chapters(mut self, chapters: impl Into<Option<usize>>) -> Self {
+        self.max_chapters = chapters.into();
         self
     }
 
     /// Set [`max_total_chapter_bytes`](OpenOptions::max_total_chapter_bytes).
     #[must_use]
-    pub fn with_max_total_chapter_bytes(mut self, bytes: Option<u64>) -> Self {
-        self.max_total_chapter_bytes = bytes;
+    pub fn with_max_total_chapter_bytes(mut self, bytes: impl Into<Option<u64>>) -> Self {
+        self.max_total_chapter_bytes = bytes.into();
         self
     }
 
     /// Set [`max_total_font_bytes`](OpenOptions::max_total_font_bytes).
     #[must_use]
-    pub fn with_max_total_font_bytes(mut self, bytes: Option<u64>) -> Self {
-        self.max_total_font_bytes = bytes;
+    pub fn with_max_total_font_bytes(mut self, bytes: impl Into<Option<u64>>) -> Self {
+        self.max_total_font_bytes = bytes.into();
         self
     }
 
     /// Set [`max_cover_bytes`](OpenOptions::max_cover_bytes).
     #[must_use]
-    pub fn with_max_cover_bytes(mut self, bytes: Option<u64>) -> Self {
-        self.max_cover_bytes = bytes;
+    pub fn with_max_cover_bytes(mut self, bytes: impl Into<Option<u64>>) -> Self {
+        self.max_cover_bytes = bytes.into();
         self
     }
 
     /// Set [`password`](OpenOptions::password).
+    ///
+    /// Takes the text (see [`OptionalText`](crate::OptionalText)) or `None`.
     #[must_use]
-    pub fn with_password(mut self, password: Option<String>) -> Self {
-        self.password = password;
+    pub fn with_password(mut self, password: impl crate::OptionalText<String>) -> Self {
+        self.password = password.into_option();
         self
     }
 
     /// Set [`cancel_token`](OpenOptions::cancel_token).
     #[must_use]
-    pub fn with_cancel_token(mut self, token: Option<crate::CancelToken>) -> Self {
-        self.cancel_token = token;
+    pub fn with_cancel_token(mut self, token: impl Into<Option<crate::CancelToken>>) -> Self {
+        self.cancel_token = token.into();
         self
     }
 

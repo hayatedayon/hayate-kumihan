@@ -544,8 +544,8 @@ impl Page {
 
     /// This page with the given background colour (`None` for the renderer's
     /// default, white).
-    pub fn with_background(mut self, color: Option<Color>) -> Self {
-        self.background = color;
+    pub fn with_background(mut self, color: impl Into<Option<Color>>) -> Self {
+        self.background = color.into();
         self
     }
 

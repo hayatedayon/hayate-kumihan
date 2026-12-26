@@ -1465,6 +1465,59 @@ pub struct LoadedFont {
     pub families: Vec<String>,
 }
 
+mod optional_text {
+    pub trait IntoOption<T> {
+        fn into_option(self) -> Option<T>;
+    }
+}
+
+/// What the setters of a text that can be left unset take
+/// (such as [`LayoutSettings::with_latin_font_family`] and
+/// [`OpenOptions::with_password`]): the text itself, as `&str`, `String`,
+/// `&String`, `Arc<str>` or `&Arc<str>`, or an `Option` of the field's type, so
+/// that `None` leaves it unset. `T` is the field's type, `String` or
+/// `Arc<str>`.
+///
+/// An `Option<&str>` is not taken: with two kinds of `Option`, the type of a
+/// bare `None` could not be told. Write `saved.map(str::to_string)` for a
+/// `String` field.
+///
+/// The trait is sealed: other types cannot implement it.
+pub trait OptionalText<T>: optional_text::IntoOption<T> {}
+
+impl<T, U: optional_text::IntoOption<T>> OptionalText<T> for U {}
+
+macro_rules! optional_text {
+    ($field:ty: $($from:ty => $convert:expr),+) => {
+        $(impl optional_text::IntoOption<$field> for $from {
+            fn into_option(self) -> Option<$field> {
+                let convert: fn($from) -> $field = $convert;
+                Some(convert(self))
+            }
+        })+
+        impl optional_text::IntoOption<$field> for Option<$field> {
+            fn into_option(self) -> Option<$field> {
+                self
+            }
+        }
+    };
+}
+
+optional_text!(String:
+    &str => str::to_owned,
+    String => |text| text,
+    &String => Clone::clone,
+    std::sync::Arc<str> => |text| String::from(&*text),
+    &std::sync::Arc<str> => |text| String::from(&**text)
+);
+optional_text!(std::sync::Arc<str>:
+    &str => |text| std::sync::Arc::from(text),
+    String => std::sync::Arc::from,
+    &String => |text| std::sync::Arc::from(text.as_str()),
+    std::sync::Arc<str> => |text| text,
+    &std::sync::Arc<str> => std::sync::Arc::clone
+);
+
 /// A highlighted char range in one chapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1543,9 +1596,11 @@ impl LayoutSettings {
 
     /// These settings with `css` as the reader's style sheet
     /// ([`LayoutSettings::user_css`]).
+    ///
+    /// Takes the text (see [`OptionalText`]) or `None`.
     #[must_use]
-    pub fn with_user_css(mut self, css: impl Into<std::sync::Arc<str>>) -> Self {
-        self.user_css = Some(css.into());
+    pub fn with_user_css(mut self, css: impl OptionalText<std::sync::Arc<str>>) -> Self {
+        self.user_css = css.into_option();
         self
     }
 
@@ -1565,60 +1620,66 @@ impl LayoutSettings {
 
     /// These settings with [`margin`](LayoutSettings::margin) set.
     #[must_use]
-    pub fn with_margin(mut self, value: f32) -> Self {
-        self.margin = Some(value);
+    pub fn with_margin(mut self, value: impl Into<Option<f32>>) -> Self {
+        self.margin = value.into();
         self
     }
 
     /// These settings with [`margin_top`](LayoutSettings::margin_top) set.
     #[must_use]
-    pub fn with_margin_top(mut self, value: f32) -> Self {
-        self.margin_top = Some(value);
+    pub fn with_margin_top(mut self, value: impl Into<Option<f32>>) -> Self {
+        self.margin_top = value.into();
         self
     }
 
     /// These settings with [`margin_right`](LayoutSettings::margin_right) set.
     #[must_use]
-    pub fn with_margin_right(mut self, value: f32) -> Self {
-        self.margin_right = Some(value);
+    pub fn with_margin_right(mut self, value: impl Into<Option<f32>>) -> Self {
+        self.margin_right = value.into();
         self
     }
 
     /// These settings with [`margin_bottom`](LayoutSettings::margin_bottom) set.
     #[must_use]
-    pub fn with_margin_bottom(mut self, value: f32) -> Self {
-        self.margin_bottom = Some(value);
+    pub fn with_margin_bottom(mut self, value: impl Into<Option<f32>>) -> Self {
+        self.margin_bottom = value.into();
         self
     }
 
     /// These settings with [`margin_left`](LayoutSettings::margin_left) set.
     #[must_use]
-    pub fn with_margin_left(mut self, value: f32) -> Self {
-        self.margin_left = Some(value);
+    pub fn with_margin_left(mut self, value: impl Into<Option<f32>>) -> Self {
+        self.margin_left = value.into();
         self
     }
 
     /// These settings with all four side margins set, in the order of CSS.
     #[must_use]
-    pub fn with_margins(mut self, top: f32, right: f32, bottom: f32, left: f32) -> Self {
-        self.margin_top = Some(top);
-        self.margin_right = Some(right);
-        self.margin_bottom = Some(bottom);
-        self.margin_left = Some(left);
+    pub fn with_margins(
+        mut self,
+        top: impl Into<Option<f32>>,
+        right: impl Into<Option<f32>>,
+        bottom: impl Into<Option<f32>>,
+        left: impl Into<Option<f32>>,
+    ) -> Self {
+        self.margin_top = top.into();
+        self.margin_right = right.into();
+        self.margin_bottom = bottom.into();
+        self.margin_left = left.into();
         self
     }
 
     /// These settings with [`first_page_side`](LayoutSettings::first_page_side) set.
     #[must_use]
-    pub fn with_first_page_side(mut self, value: PageSide) -> Self {
-        self.first_page_side = Some(value);
+    pub fn with_first_page_side(mut self, value: impl Into<Option<PageSide>>) -> Self {
+        self.first_page_side = value.into();
         self
     }
 
     /// These settings with [`max_line_length`](LayoutSettings::max_line_length) set.
     #[must_use]
-    pub fn with_max_line_length(mut self, value: f32) -> Self {
-        self.max_line_length = Some(value);
+    pub fn with_max_line_length(mut self, value: impl Into<Option<f32>>) -> Self {
+        self.max_line_length = value.into();
         self
     }
 
@@ -1644,9 +1705,11 @@ impl LayoutSettings {
     }
 
     /// These settings with [`latin_font_family`](LayoutSettings::latin_font_family) set.
+    ///
+    /// Takes the text (see [`OptionalText`]) or `None`.
     #[must_use]
-    pub fn with_latin_font_family(mut self, value: impl Into<String>) -> Self {
-        self.latin_font_family = Some(value.into());
+    pub fn with_latin_font_family(mut self, value: impl OptionalText<String>) -> Self {
+        self.latin_font_family = value.into_option();
         self
     }
 
@@ -1673,8 +1736,8 @@ impl LayoutSettings {
 
     /// These settings with [`line_pitch`](LayoutSettings::line_pitch) set.
     #[must_use]
-    pub fn with_line_pitch(mut self, value: f32) -> Self {
-        self.line_pitch = Some(value);
+    pub fn with_line_pitch(mut self, value: impl Into<Option<f32>>) -> Self {
+        self.line_pitch = value.into();
         self
     }
 
@@ -1701,22 +1764,22 @@ impl LayoutSettings {
 
     /// These settings with [`writing_mode`](LayoutSettings::writing_mode) set.
     #[must_use]
-    pub fn with_writing_mode(mut self, value: WritingMode) -> Self {
-        self.writing_mode = Some(value);
+    pub fn with_writing_mode(mut self, value: impl Into<Option<WritingMode>>) -> Self {
+        self.writing_mode = value.into();
         self
     }
 
     /// These settings with [`text_color`](LayoutSettings::text_color) set.
     #[must_use]
-    pub fn with_text_color(mut self, value: Color) -> Self {
-        self.text_color = Some(value);
+    pub fn with_text_color(mut self, value: impl Into<Option<Color>>) -> Self {
+        self.text_color = value.into();
         self
     }
 
     /// These settings with [`background_color`](LayoutSettings::background_color) set.
     #[must_use]
-    pub fn with_background_color(mut self, value: Color) -> Self {
-        self.background_color = Some(value);
+    pub fn with_background_color(mut self, value: impl Into<Option<Color>>) -> Self {
+        self.background_color = value.into();
         self
     }
 
@@ -1742,9 +1805,11 @@ impl LayoutSettings {
     }
 
     /// These settings with [`default_language`](LayoutSettings::default_language) set.
+    ///
+    /// Takes the text (see [`OptionalText`]) or `None`.
     #[must_use]
-    pub fn with_default_language(mut self, value: impl Into<String>) -> Self {
-        self.default_language = Some(value.into());
+    pub fn with_default_language(mut self, value: impl OptionalText<String>) -> Self {
+        self.default_language = value.into_option();
         self
     }
 
