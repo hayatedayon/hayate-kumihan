@@ -65,6 +65,23 @@
 //! A renderer outside this crate that wants to report failure in the same
 //! way builds an [`Error`] with [`Error::new`].
 //!
+//! What a call does with something that is not in the book:
+//!
+//! - A call that looks something up (a page, a picture of a page, the sentences
+//!   of a chapter, the text of a range) answers with `None` or an empty result
+//!   when the chapter or page number given to it is not one of the book's.
+//! - A call that lays out a chapter, or makes its CFI, gives
+//!   [`ErrorKind::InvalidInput`] for a chapter number that is not one. The
+//!   layout of one page of a fixed-layout book
+//!   ([`BookSession::fixed_layout_single_page_typeset`]) answers `Ok(None)` for
+//!   a page number that is not one.
+//! - A value past either end of what it measures, such as a fraction of the
+//!   book below 0 or above 1, or a range that runs past the end of a chapter,
+//!   is brought to that end.
+//! - A CFI or a regular expression that cannot be read is an error. So is a CFI
+//!   that names a chapter or a place the book does not have
+//!   ([`ErrorKind::NotFound`]).
+//!
 //! # Features
 //!
 //! Each format has a Cargo feature that puts its parser in the build. The
