@@ -1351,7 +1351,10 @@ impl RunStyle {
             z_index: style.z_index,
             mask: style.mask_gradient.clone(),
             word_spacing: style.word_spacing,
-            font_features: effective_font_features(style),
+            font_features: effective_font_features(
+                style,
+                style.letter_spacing + settings.letter_spacing != 0.0,
+            ),
             font_stretch,
             annotation: false,
             text_orientation: style.text_orientation.unwrap_or(TextOrientation::Mixed),
@@ -1458,7 +1461,9 @@ fn resolve_transform(
 
 /// OpenType features implied by font-variant-* properties plus
 /// explicit font-feature-settings.
-fn effective_font_features(style: &ComputedStyle) -> Vec<(String, u32)> {
+/// `spaced` は字間が 0 でないこと。任意の合字は使わない（CSS Fonts 4 §7.2 の順で、
+/// `font-variant` の後、`font-feature-settings` の前）。必須の合字（`rlig`）には触れない。
+fn effective_font_features(style: &ComputedStyle, spaced: bool) -> Vec<(String, u32)> {
     let mut features: Vec<(String, u32)> = Vec::new();
     let mut push = |tag: &str, value: u32| {
         features.retain(|(t, _)| t != tag);
@@ -1477,6 +1482,11 @@ fn effective_font_features(style: &ComputedStyle) -> Vec<(String, u32)> {
     }
     for &(tag, value) in &style.font_variant_east_asian {
         push(tag, value);
+    }
+    if spaced {
+        for tag in ["liga", "clig", "dlig", "hlig"] {
+            push(tag, 0);
+        }
     }
     if style.font_kerning == FontKerning::None {
         push("kern", 0);
@@ -15607,6 +15617,57 @@ mod glyph_tests {
             assert_eq!(glyphs[0].font_id != glyphs[1].font_id, two_faces);
             assert_eq!(glyphs[0].advance, 10.0);
         }
+    }
+
+    /// 字間がある字の間では、任意の合字を使わない（CSS Text 3 §7.2）。`font-feature-settings` の指定は
+    /// それに勝ち、必須の合字とアラビア文字の連なりは変わらない（CSS Fonts 4 §7.2）。
+    #[test]
+    fn letter_spacing_turns_optional_ligatures_off() {
+        let mut fs = fonts();
+        fs.db_mut()
+            .load_font_data(include_bytes!("../tests/fonts/rtl/HayateTestArabic.ttf").to_vec());
+        let mut shaper = Shaper::new(&mut fs);
+        let mut ids = |text: &str, css: f32, setting: f32, edit: &dyn Fn(&mut ComputedStyle)| {
+            let mut computed = ComputedStyle {
+                letter_spacing: css,
+                ..ComputedStyle::default()
+            };
+            edit(&mut computed);
+            let settings = LayoutSettings {
+                letter_spacing: setting,
+                font_family: "HayateTestSerif".to_string(),
+                ..LayoutSettings::default()
+            };
+            let style = RunStyle::from_computed(&computed, &settings, &[]);
+            let glyphs = shaper.shape(text, 20.0, false, &style, 0);
+            glyphs.iter().map(|g| g.glyph_id).collect::<Vec<_>>()
+        };
+        let none = |_: &mut ComputedStyle| {};
+        let joined = ids("office", 0.0, 0.0, &none);
+        assert_eq!(joined.len(), 4);
+        for (css, setting) in [(2.0, 0.0), (-1.0, 0.0), (0.0, 2.0)] {
+            assert_eq!(
+                ids("office", css, setting, &none).len(),
+                6,
+                "{css} {setting}"
+            );
+        }
+        // 本と設定の字間が打ち消し合えば、字間は無い。
+        assert_eq!(ids("office", 2.0, -2.0, &none), joined);
+        let asked = |c: &mut ComputedStyle| c.font_variant_ligatures = vec![("liga", 1)];
+        assert_eq!(
+            ids("office", 2.0, 0.0, &asked).len(),
+            6,
+            "font-variant-ligatures"
+        );
+        let forced =
+            |c: &mut ComputedStyle| c.font_feature_settings = vec![("liga".to_string(), 1)];
+        assert_eq!(ids("office", 2.0, 0.0, &forced), joined);
+        let arabic = ids("\u{644}\u{627} \u{628}\u{628}\u{628}", 0.0, 0.0, &none);
+        assert_eq!(
+            ids("\u{644}\u{627} \u{628}\u{628}\u{628}", 2.0, 0.0, &none),
+            arabic
+        );
     }
 
     /// 区間が章の全字形を持つので、`Glyph` と `Item` の大きさは組む間のメモリに直接効く。
