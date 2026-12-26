@@ -428,6 +428,43 @@ mod test_scaling_check {
         );
     }
 
+    /// 速くて 1 回目の大きさでは短すぎる線形の処理は、大きくして測り直して通る。
+    #[test]
+    fn a_linear_function_too_short_at_first_is_measured_larger() {
+        crate::test_scaling::assert_not_quadratic("短すぎる線形の処理", 100, linear);
+    }
+
+    /// 小さいうちは線形の部分に隠れる 2 乗の処理は、短すぎる大きさの比では決めず、大きくして測って落とす。
+    #[test]
+    #[should_panic(expected = "2 乗に近い増え方をしている")]
+    fn a_quadratic_function_too_short_at_first_fails_when_measured_larger() {
+        crate::test_scaling::assert_not_quadratic("短すぎる 2 乗の処理", 100, |n| {
+            linear(n) + quadratic(n)
+        });
+    }
+
+    /// 速くて 1 回では短すぎる処理は、まとめて呼ぶ回数を増やして比べる。
+    #[test]
+    fn a_target_too_short_at_first_is_called_more_times() {
+        crate::test_scaling::assert_within_factor(
+            "短すぎる処理と物差し",
+            4.0,
+            || Duration::from_micros(200),
+            || Duration::from_micros(100),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "平らな入力の")]
+    fn a_slow_target_too_short_at_first_still_fails() {
+        crate::test_scaling::assert_within_factor(
+            "短すぎる遅い処理と物差し",
+            4.0,
+            || Duration::from_micros(200),
+            || Duration::from_micros(10),
+        );
+    }
+
     /// 短い測定だけが空いた時間に収まるマシンでも、線形の処理は通る。
     #[test]
     fn a_linear_function_passes_on_a_busy_machine() {
