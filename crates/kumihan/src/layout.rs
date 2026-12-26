@@ -12705,7 +12705,7 @@ fn layout_chapters_inner(
             let ratio = body_style
                 .line_height
                 .map_or(if vertical { 1.9 } else { 1.8 }, |lh| {
-                    lh.ratio(body_style.font_size).clamp(0.5, 10.0)
+                    lh.used_ratio(body_style.font_size)
                 });
             body_style.font_size * ratio
         })

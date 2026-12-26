@@ -84,6 +84,8 @@ pub struct StyleSheet {
     rules_universal: Vec<usize>,
     /// 擬似要素名（`before`・`after`・`marker`・`first-line`・`first-letter` 等）ごとのルール索引。
     rules_by_pseudo: HashMap<String, Vec<usize>>,
+    /// どれかの宣言の値に `lh`（`rlh`）があるか。無いシートでは、行の高さの先読みを飛ばす。
+    uses_lh: bool,
     /// セレクタが参照する兄弟・子孫関係の種別。
     relations: SelectorRelations,
     pub font_faces: Vec<FontFace>,
@@ -1363,6 +1365,11 @@ impl LineHeight {
             Self::Px(px) => px / font_size.max(f32::MIN_POSITIVE),
         }
     }
+
+    /// 行の送りに使う倍率。0 や極端な値で、行が重なりきったりページに入らなくなったりしないように抑える。
+    pub(crate) fn used_ratio(self, font_size: f32) -> f32 {
+        self.ratio(font_size).clamp(0.5, 10.0)
+    }
 }
 
 /// Fully resolved style for one element in context.
@@ -2420,6 +2427,7 @@ impl StyleSheet {
         if decls.is_empty() {
             return;
         }
+        self.uses_lh |= decls.iter().any(|(_, value, _)| value.contains("lh"));
         let order = self.rules.len();
         // 通常セレクタは末尾複合セレクタの id / class / tag で索引化し、
         // 擬似要素セレクタは擬似要素名ごとのバケットへ分ける。
@@ -2741,6 +2749,7 @@ impl StyleSheet {
                 "property" => {
                     for (k, v, _) in parse_decls(body) {
                         if k == "initial-value" && self.property_initials.len() < 256 {
+                            self.uses_lh |= v.contains("lh");
                             self.property_initials.insert(rest.to_string(), v);
                         }
                     }
@@ -3158,6 +3167,17 @@ impl StyleSheet {
         matched
     }
 
+    /// この要素の宣言の値に `lh` が現れうるか。宣言の出どころは、既定と本と利用者のシートと、
+    /// この要素と祖先の `style` 属性（変数を継ぐ）。
+    fn may_use_lh(&self, path: &[&ElemRef]) -> bool {
+        self.uses_lh
+            || self.ua.as_ref().is_some_and(|ua| ua.uses_lh)
+            || self.user.as_ref().is_some_and(|user| user.uses_lh)
+            || path
+                .iter()
+                .any(|e| e.style().is_some_and(|style| style.contains("lh")))
+    }
+
     /// このシートの規則のうち、当たる宣言を `matched` に足す。
     fn collect_rules<'a>(
         &'a self,
@@ -3421,7 +3441,7 @@ impl StyleSheet {
         // `lh` in the other declarations means this element's own line height, so read it first
         // (only when something asks for it).
         let mut own_lh = style.line_height;
-        if matched.iter().any(|d| d.6.contains("lh")) {
+        if self.may_use_lh(path) && matched.iter().any(|d| d.6.contains("lh")) {
             let mut scratch = inherit_from_parent(parent);
             scratch.font_size = em;
             let env = DeclEnv {
@@ -3429,6 +3449,7 @@ impl StyleSheet {
                 parent_font,
                 ctx: &ctx_owned,
                 parent,
+                parent_lh,
                 sheet: self,
             };
             for (_, _, _, _, _, prop, value, _) in &matched {
@@ -3438,6 +3459,7 @@ impl StyleSheet {
                         Some(wide::Wide::Inherit | wide::Wide::Unset) => {
                             scratch.line_height = parent.line_height;
                         }
+                        // 前の出どころへは戻らないので、`lh` の基準だけがわずかに違いうる。
                         Some(wide::Wide::Revert) => {}
                         None => {
                             apply_declaration(&mut scratch, prop, value.trim(), &env);
@@ -3448,15 +3470,15 @@ impl StyleSheet {
             own_lh = scratch.line_height;
         }
         let mut own_ctx = ctx_owned;
-        if let Some(lh) = own_lh {
-            own_ctx.line_height = lh.ratio(em);
-        }
+        // 指定が無いか `normal` なら、組版の既定の倍率。親の指定は継いでいれば `own_lh` にある。
+        own_ctx.line_height = own_lh.map_or(ctx.line_height, |lh| lh.ratio(em));
         let ctx = &own_ctx;
         let env = DeclEnv {
             em,
             parent_font,
             ctx,
             parent,
+            parent_lh,
             sheet: self,
         };
         let initial = ComputedStyle {
@@ -3641,6 +3663,8 @@ struct DeclEnv<'a> {
     parent_font: f32,
     ctx: &'a ResolveContext<'a>,
     parent: &'a ComputedStyle,
+    /// 親の行の高さの倍率（親の字の大きさに対して）。
+    parent_lh: f32,
     /// `@font-feature-values` を引くための、いま解いているスタイルシート。
     sheet: &'a StyleSheet,
 }
@@ -7788,10 +7812,14 @@ fn parse_line_height(v: &str, em_base: f32, env: &DeclEnv<'_>) -> Option<LineHei
     }
     // `line-height` 自体の `lh` は、親の行の高さを指す。
     let mut ctx = *env.ctx;
-    if let Some(parent) = env.parent.line_height {
-        ctx.line_height = parent.ratio(env.parent.font_size) * env.parent.font_size / em_base;
+    ctx.line_height = env.parent_lh * env.parent.font_size / em_base;
+    let mut px = parse_text_length(v, em_base, &ctx)?;
+    // 計算の結果が負になる `calc()` は、CSS では 0 に丸める。
+    if v.get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case("calc("))
+    {
+        px = px.max(0.0);
     }
-    let px = parse_text_length(v, em_base, &ctx)?;
     (px >= 0.0).then(|| LineHeight::Px(px.min(em_base * MAX_RATIO)))
 }
 

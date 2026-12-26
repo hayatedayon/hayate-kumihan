@@ -178,7 +178,9 @@ pub(super) fn is_valid(prop: &str, v: &str, em: f32, ctx: &ResolveContext) -> bo
         }
         "line-height" => {
             l == "normal"
-                || !l.starts_with('-') && (l.parse::<f32>().is_ok() || length_ok(v, em, ctx))
+                || !l.starts_with('-')
+                    && l.parse::<f32>()
+                        .map_or_else(|_| length_ok(v, em, ctx), f32::is_finite)
         }
         // 字体
         "font-style" => {

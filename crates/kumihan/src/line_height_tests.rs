@@ -256,3 +256,58 @@ fn lh_in_the_font_size_means_the_line_height_of_the_parent() {
         StyleSheet::parse("body { font-size: 20px; line-height: 30px } p { font-size: 2lh }");
     assert_eq!(style_of(&sheet, &["body", "p"]).font_size, 60.0);
 }
+
+#[test]
+fn lh_in_line_height_itself_means_the_parents_line_height() {
+    // 祖先に指定が無いときの親の行の高さは、組版の既定の倍率 × 親の字。
+    let css = "body { font-size: 20px } p { line-height: 2lh; text-indent: 1lh }";
+    assert_eq!(line_height(css, &["body", "p"]), px(72.0));
+    assert_eq!(lh(css, &["body", "p"]), Some(72.0));
+    let css = "body { font-size: 20px } p { font: 20px/2lh serif; text-indent: 1lh }";
+    assert_eq!(lh(css, &["body", "p"]), Some(72.0));
+    let css = "body { line-height: 30px } p { line-height: 2lh; text-indent: 1lh }";
+    assert_eq!(line_height(css, &["body", "p"]), px(60.0));
+    assert_eq!(lh(css, &["body", "p"]), Some(60.0));
+}
+
+#[test]
+fn lh_of_an_element_that_says_normal_is_the_default_again() {
+    let css = "body { line-height: 3 } p { line-height: normal; text-indent: 1lh }";
+    assert_eq!(lh(css, &["body", "p"]), Some(36.0));
+}
+
+#[test]
+fn lh_that_comes_from_an_ancestors_style_attribute_uses_the_elements_own_line_height() {
+    // シートの値に `lh` が無くても、祖先の `style` の変数から届く。
+    let sheet = StyleSheet::parse("p { line-height: var(--tall); text-indent: var(--one) }");
+    let mut body = ElemRef::bare("body");
+    body.set_style(Some("--tall: 30px; --one: 1lh".into()));
+    let path = [ElemRef::bare("html"), body, ElemRef::bare("p")];
+    let refs: Vec<&ElemRef> = path.iter().collect();
+    assert_eq!(
+        sheet.resolve_path_refs(&refs, &ctx()).text_indent,
+        Some(30.0)
+    );
+}
+
+#[test]
+fn a_calculation_below_zero_is_zero() {
+    let css = "p { line-height: 2; line-height: calc(-1em) }";
+    assert_eq!(line_height(css, &["body", "p"]), px(0.0));
+}
+
+#[test]
+fn a_number_that_is_not_finite_keeps_the_earlier_value() {
+    for value in ["inf", "infinity", "NaN"] {
+        let css = format!("p {{ line-height: 2; line-height: {value} }}");
+        assert_eq!(line_height(&css, &["body", "p"]), number(2.0), "{value}");
+    }
+}
+
+#[test]
+fn a_huge_length_stops_at_ten_times_the_font_size() {
+    assert_eq!(
+        line_height("p { line-height: 9000px }", &["body", "p"]),
+        px(200.0)
+    );
+}
