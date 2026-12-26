@@ -97,17 +97,17 @@ impl PointCache {
 }
 
 impl LazyWord {
-    /// `word`（語の項目の並び）の、辞書の切れ目の印を入れた写し。分けない語は、そのまま写す。
-    /// 写した字は、もう辞書を引く対象ではない。
-    pub(super) fn expand(&self, mut word: Vec<Item>) -> Vec<Item> {
-        let points = self.points(&word);
-        unmark(&mut word);
+    /// `word`（語の項目の並び）に、辞書の切れ目の印を入れる。分けない語は、そのまま。
+    /// 入れた後の字は、もう辞書を引く対象ではない。
+    pub(super) fn expand(&self, word: &mut Vec<Item>) {
+        let points = self.points(word);
+        unmark(word);
         if points.is_empty() {
-            return word;
+            return;
         }
         let mut out = Vec::with_capacity(word.len() + points.len());
         let mut points = points.into_iter().peekable();
-        for (k, mut item) in word.into_iter().enumerate() {
+        for (k, mut item) in word.drain(..).enumerate() {
             if points.next_if_eq(&k).is_some() {
                 if let Some(g) = item.first_glyph_mut() {
                     let mut glyph = Glyph::clone(&self.hyphen);
@@ -121,15 +121,30 @@ impl LazyWord {
             }
             out.push(item);
         }
-        out
+        *word = out;
     }
 
     /// `word` の、この番号の項目の前で分ける（1 以上、小さい順）。語の中に別の並びの字や数字の組が
     /// あれば、分けない。
     fn points(&self, word: &[Item]) -> Vec<usize> {
-        let mut chars: Vec<char> = Vec::with_capacity(word.len());
-        // 項目ごとの、頭の字の語の中の番号。
-        let mut heads = Vec::with_capacity(word.len());
+        // 語を開くたびに確保しないように、入れ物を使い回す。
+        let (mut chars, mut heads) = POINTS_BUFFERS.take();
+        chars.clear();
+        heads.clear();
+        let points = self.points_in(word, &mut chars, &mut heads);
+        if chars.capacity() <= MAX_KEPT_CAPACITY && heads.capacity() <= MAX_KEPT_CAPACITY {
+            POINTS_BUFFERS.set((chars, heads));
+        }
+        points
+    }
+
+    /// [`Self::points`] の本体。`chars` と `heads`（項目ごとの、頭の字の語の中の番号）は作業に使う。
+    fn points_in(
+        &self,
+        word: &[Item],
+        chars: &mut Vec<char>,
+        heads: &mut Vec<usize>,
+    ) -> Vec<usize> {
         for item in word {
             let Item::Glyph(g) = item else {
                 return Vec::new();
@@ -146,11 +161,20 @@ impl LazyWord {
             chars.extend_from_slice(text);
         }
         self.cache
-            .get(&chars, self.lang, self.limits)
+            .get(chars, self.lang, self.limits)
             .iter()
             .filter_map(|point| heads.binary_search(point).ok().filter(|&k| k > 0))
             .collect()
     }
+}
+
+/// 行ごとに使い回す入れ物は、この大きさを超えたら捨てる（長い行が 1 度あっても持ち続けない）。
+pub(super) const MAX_KEPT_CAPACITY: usize = 4096;
+
+thread_local! {
+    /// [`LazyWord::points`] の作業の入れ物。
+    static POINTS_BUFFERS: std::cell::Cell<(Vec<char>, Vec<usize>)> =
+        const { std::cell::Cell::new((Vec::new(), Vec::new())) };
 }
 
 /// `items` の字から、辞書を後で引くための材料を外す。

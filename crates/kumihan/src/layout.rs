@@ -878,7 +878,8 @@ fn expand_word_at(line: &mut Vec<Item>, k: usize) {
         return;
     }
     let end = k + word_runs::word_len(line, k);
-    let expanded = word.expand(line[k..end].to_vec());
+    let mut expanded = line[k..end].to_vec();
+    word.expand(&mut expanded);
     line.splice(k..end, expanded);
 }
 
@@ -923,7 +924,9 @@ fn split_all_words(line: &mut Vec<Item>) {
     while let Some(item) = old.get(k) {
         if let Some(word) = word_runs::lazy_word(item) {
             let end = k + word_runs::word_len(&old, k);
-            line.extend(word.expand(old[k..end].to_vec()));
+            let mut expanded = old[k..end].to_vec();
+            word.expand(&mut expanded);
+            line.extend(expanded);
             k = end;
             continue;
         }
@@ -2972,6 +2975,13 @@ thread_local! {
     static WIDTHS: std::cell::Cell<Vec<f32>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
+/// 長い行で大きくなった入れ物は持ち続けない。
+fn keep_widths(widths: Vec<f32>) {
+    if widths.capacity() <= word_runs::MAX_KEPT_CAPACITY {
+        WIDTHS.set(widths);
+    }
+}
+
 /// 行の末尾と `carry`（空なら `next`）の頭の間が切れないときは、切ってよい所まで行の末尾を `carry` へ
 /// 送る。行に切ってよい所が無い（並びが行より長い）ときは、字の範囲の境まで送る。
 /// 送ったら真。
@@ -3022,7 +3032,7 @@ fn keep_joined(line: &mut Vec<Item>, carry: &mut Vec<Item>, next: &Item, max_len
         (same > 0 && line.len() - same > first).then(|| line.len() - same)
     });
     let Some(split) = split else {
-        WIDTHS.set(widths);
+        keep_widths(widths);
         return false;
     };
     let mut moved = line.split_off(split);
@@ -3032,7 +3042,7 @@ fn keep_joined(line: &mut Vec<Item>, carry: &mut Vec<Item>, next: &Item, max_len
     let fits = line
         .last()
         .is_some_and(|last| hyphen_fits(last, widths[split - 1], max_len));
-    WIDTHS.set(widths);
+    keep_widths(widths);
     if let Some(Item::Hyphen { active, .. }) = line.last_mut() {
         *active = fits;
     }
@@ -9688,6 +9698,8 @@ struct LineBreaker<'a> {
     /// `items[pos]` の前に読む項目（分けた式や、置き換えた本文の字）。次に読む項目が末尾に来る
     /// 逆順で持つので、次の項目を置き換える手間は、残りの項目の数によらない。
     pending: Vec<Item>,
+    /// 語を開くときに使い回す入れ物。
+    word_buffer: Vec<Item>,
     /// 直前に読んだ項目が空き。
     after_space: bool,
     /// 直前の行が、改行でなく行の長さで折り返された。
@@ -9786,6 +9798,7 @@ impl<'a> LineBreaker<'a> {
         Self {
             items,
             pending: Vec::new(),
+            word_buffer: Vec::new(),
             after_space: false,
             wrapped: false,
             align_every_line: false,
@@ -9973,14 +9986,19 @@ impl<'a> LineBreaker<'a> {
         let Some(word) = self.rest().next().and_then(word_runs::lazy_word).cloned() else {
             return;
         };
-        let chain = self.next_word();
+        let mut chain = std::mem::take(&mut self.word_buffer);
+        chain.extend(word_runs::word_at(self.rest()).cloned());
         let n = chain.len();
-        self.replace_next_n(n, word.expand(chain));
+        word.expand(&mut chain);
+        self.replace_next_n(n, chain.drain(..));
+        self.keep_word_buffer(chain);
     }
 
-    /// 次に読む縦組みの語の項目の写し。
-    fn next_word(&self) -> Vec<Item> {
-        word_runs::word_at(self.rest()).cloned().collect()
+    /// 語を開く作業の入れ物を、次の語のために持つ。
+    fn keep_word_buffer(&mut self, buffer: Vec<Item>) {
+        if buffer.capacity() <= word_runs::MAX_KEPT_CAPACITY {
+            self.word_buffer = buffer;
+        }
     }
 
     fn finish(&mut self, mut items: Vec<Item>, ends_paragraph: bool) -> Line {
@@ -10428,7 +10446,7 @@ impl<'a> LineBreaker<'a> {
             // 縦組みの語が入りきらないときだけ辞書を引き、語の頭から読み直す。
             if !self.nowrap && used + adv > max_len {
                 if let Some(word) = word_runs::lazy_word(item).cloned() {
-                    let mut head = Vec::new();
+                    let mut head = std::mem::take(&mut self.word_buffer);
                     let mut joined = item.joined();
                     while joined && line.last().is_some_and(word_runs::is_word_item) {
                         let Some(last) = line.pop() else {
@@ -10446,7 +10464,9 @@ impl<'a> LineBreaker<'a> {
                     let popped = head.len();
                     head.extend(word_runs::word_at(self.rest()).cloned());
                     let n = head.len() - popped;
-                    self.replace_next_n(n, word.expand(head));
+                    word.expand(&mut head);
+                    self.replace_next_n(n, head.drain(..));
+                    self.keep_word_buffer(head);
                     continue;
                 }
             }
@@ -12334,7 +12354,8 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
             return Some(std::borrow::Cow::Borrowed(std::slice::from_ref(item)));
         };
         let end = next + word_runs::word_len(&cell.items, next);
-        let pieces = word.expand(cell.items[next..end].to_vec());
+        let mut pieces = cell.items[next..end].to_vec();
+        word.expand(&mut pieces);
         next = end;
         Some(std::borrow::Cow::Owned(pieces))
     });
