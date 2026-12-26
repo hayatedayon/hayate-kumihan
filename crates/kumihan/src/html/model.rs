@@ -332,12 +332,14 @@ pub(super) fn is_collapsible_blank(text: &str) -> bool {
 pub(crate) fn is_blank_line_block(inlines: &[Inline]) -> bool {
     #[cfg(test)]
     BLANK_CHECKED.with(|c| c.set(c.get() + inlines.len()));
+    // 空白を保つ要素の中の空白は字なので、ここでいう空行にしない。
     inlines
         .iter()
         .any(|i| matches!(i, Inline::Text { text, .. } if !is_collapsible_blank(text)))
         && inlines.iter().all(|i| {
+            !matches!(i, Inline::Text { plain, .. } if plain.is_preformatted()) &&
             matches!(i, Inline::Text { text, .. }
-                if text.chars().all(|c| c.is_ascii_whitespace() || matches!(c, '\u{a0}' | '\u{3000}')))
+                    if text.chars().all(|c| c.is_ascii_whitespace() || matches!(c, '\u{a0}' | '\u{3000}')))
         })
 }
 

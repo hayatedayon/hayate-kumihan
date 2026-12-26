@@ -31,6 +31,9 @@ pub(super) struct Shaper<'a> {
     pub(super) block_chars: Vec<(u32, char)>,
     /// 整形する文字列の字の番号から本文の位置への直し方。番号が本文の位置と同じときは `None`。
     pub(super) plain: Option<super::PlainPositions>,
+    /// 縦組みで半角と全角の空白を字形のまま出す（`pre` の空白は行の頭でも描き、タブは
+    /// タブ位置まで送るので）。ほかは幅だけの項目にする。
+    pub(super) keep_blanks: bool,
     /// 面ごとの `vert` の置き換えの覚え。
     vertical_forms: HashMap<fontdb::ID, Rc<VerticalForms>>,
     /// 字の引き直しで、区間の中の 1 まとまりを整形している間は真。
@@ -151,6 +154,7 @@ impl<'a> Shaper<'a> {
             fs,
             block_chars: Vec::new(),
             plain: None,
+            keep_blanks: false,
             vertical_forms: HashMap::new(),
             nested: false,
             nested_shifts: HashMap::new(),
@@ -1156,7 +1160,7 @@ impl Shaper<'_> {
                 annotation: style.annotation,
                 turned: false,
                 joined: false,
-                before_soft_hyphen: false,
+                marks: Default::default(),
                 wrap: crate::layout::word_joins::WordWrap::of(style.break_all, style.overflow_wrap),
                 effects: effects.clone(),
                 z_index: 0,
@@ -1943,7 +1947,7 @@ mod upright_mark_tests {
             annotation: false,
             turned: false,
             joined: false,
-            before_soft_hyphen: false,
+            marks: Default::default(),
             wrap: crate::layout::word_joins::WordWrap::Normal,
             offset: [-64, 0],
             effects: None,

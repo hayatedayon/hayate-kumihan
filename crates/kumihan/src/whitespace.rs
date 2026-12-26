@@ -36,23 +36,30 @@ impl PlainMask {
 
     /// `text`（印を作った文字列）の、字ごとの「本文の字か」。
     pub fn counted<'a>(&'a self, text: &'a str) -> impl Iterator<Item = bool> + 'a {
+        let preformatted = self.is_preformatted();
         let mut edges = self.flips().iter().copied().peekable();
         let mut flipped = false;
-        text.chars().zip(0u32..).map(move |(c, i)| {
-            while edges.next_if_eq(&i).is_some() {
-                flipped = !flipped;
-            }
-            !is_dropped_from_plain(c) ^ flipped
+        let mut chars = text.chars().zip(0u32..).peekable();
+        std::iter::from_fn(move || {
+            let (c, i) = chars.next()?;
+            Some(if preformatted {
+                // CR と LF の組は改行 1 字。
+                c != '\r' || chars.peek().is_none_or(|&(next, _)| next != '\n')
+            } else {
+                while edges.next_if_eq(&i).is_some() {
+                    flipped = !flipped;
+                }
+                !is_dropped_from_plain(c) ^ flipped
+            })
         })
     }
 
     /// 字の番号がそのまま本文の位置になる（すべての字が本文の字）か。
     pub fn is_default(&self, text: &str) -> bool {
-        self.has_no_flip() && !text.bytes().any(is_dropped_byte)
-    }
-
-    fn has_no_flip(&self) -> bool {
-        self.flips().iter().all(|&i| i == u32::MAX)
+        match self.is_preformatted() {
+            true => !text.contains("\r\n"),
+            false => self.flips().is_empty() && !text.bytes().any(is_dropped_byte),
+        }
     }
 
     /// `text` の本文の字の数。
@@ -65,9 +72,14 @@ impl PlainMask {
     }
 
     /// `text` の本文の字を `out` に足し、足した字数を返す。空白 1 つになる改行とタブは、空白に
-    /// する。
+    /// する。`pre` の類の要素の中は、タブと改行を書いたとおりに残す（CR だけの改行は LF にする）。
     pub fn push_plain(&self, text: &str, out: &mut String) -> usize {
-        if self.is_default(text) {
+        if self.is_preformatted() && text.contains('\r') {
+            let lines = text.replace("\r\n", "\n").replace('\r', "\n");
+            out.push_str(&lines);
+            return lines.chars().count();
+        }
+        if self.is_preformatted() || self.is_default(text) {
             out.push_str(text);
             return text.chars().count();
         }
@@ -77,7 +89,7 @@ impl PlainMask {
         let (mut start, mut count, mut flipped) = (0u32, 0usize, false);
         let mut edges = self.flips().iter().copied();
         loop {
-            let edge = edges.next().filter(|&edge| edge != u32::MAX);
+            let edge = edges.next();
             let len = match edge {
                 Some(edge) => {
                     let chars = (edge - start) as usize;

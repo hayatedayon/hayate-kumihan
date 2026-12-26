@@ -167,6 +167,75 @@ impl GlyphDeco {
     }
 }
 
+/// 空白を保つ（`white-space: pre`・`pre-wrap`）所の空白の字形の種類。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Kept {
+    /// 保たない空白と、空白でない字。
+    #[default]
+    No,
+    /// 行の頭でも描く空白。
+    Space,
+    /// 次のタブ位置まで送るタブ。`advance` はタブ位置の間隔。
+    Tab,
+}
+
+/// `items` の空白の字形に、組んだ文章 `text` の空白とタブを順に当てる。
+fn keep_spaces(items: &mut [Item], text: &str, tab_size: f32) {
+    let mut spaces = text.chars().filter(|&c| c == ' ' || c == '\t');
+    for item in items {
+        if let Item::Glyph(g) = item {
+            if g.ch == ' ' {
+                match spaces.next() {
+                    Some('\t') => {
+                        g.marks.set_kept(Kept::Tab);
+                        g.advance *= tab_size.max(0.0);
+                    }
+                    Some(_) => g.marks.set_kept(Kept::Space),
+                    None => break,
+                }
+            }
+        }
+    }
+}
+
+/// 字形の小さな印。`Glyph` を大きくしないように 1 バイトにまとめる。
+#[derive(Clone, Copy, Default)]
+struct GlyphMarks(u8);
+
+impl GlyphMarks {
+    /// 本文でこの字形の直後がソフトハイフンで、`hyphens: none` なのでそこでは折り返さない。
+    const BEFORE_SOFT_HYPHEN: u8 = 1;
+    const KEPT_SPACE: u8 = 2;
+    const TAB: u8 = 4;
+
+    fn before_soft_hyphen(self) -> bool {
+        self.0 & Self::BEFORE_SOFT_HYPHEN != 0
+    }
+
+    fn set_before_soft_hyphen(&mut self) {
+        self.0 |= Self::BEFORE_SOFT_HYPHEN;
+    }
+
+    fn kept(self) -> Kept {
+        if self.0 & Self::TAB != 0 {
+            Kept::Tab
+        } else if self.0 & Self::KEPT_SPACE != 0 {
+            Kept::Space
+        } else {
+            Kept::No
+        }
+    }
+
+    fn set_kept(&mut self, kept: Kept) {
+        self.0 &= !(Self::KEPT_SPACE | Self::TAB);
+        self.0 |= match kept {
+            Kept::No => 0,
+            Kept::Space => Self::KEPT_SPACE,
+            Kept::Tab => Self::TAB,
+        };
+    }
+}
+
 /// 区間が章の全字形を持つので、`Glyph` と、それを持つ `Item` の大きさは、
 /// 組む間のメモリに直接効く（大きさはテストで固定してある）。
 /// 装飾の欄は、字形ごとに違う値でなければ `GlyphDeco` へ置く。
@@ -194,8 +263,8 @@ struct Glyph {
     turned: bool,
     /// 直前の字形との間で行を折り返さない（`word_joins`）。
     joined: bool,
-    /// 本文でこの字形の直後がソフトハイフンで、`hyphens: none` なのでそこでは折り返さない。
-    before_soft_hyphen: bool,
+    /// 整形済みの文章の空白とタブか、直後がソフトハイフンか。
+    marks: GlyphMarks,
     /// `word-break: break-all` と `overflow-wrap`。`break-word` と `anywhere` の字の語は、行より長い
     /// ときだけ字の間で分ける。`anywhere` は、表の列の最小の幅も字の単位で数える。
     wrap: WordWrap,
@@ -1683,6 +1752,7 @@ fn push_upright_text(
                     // `upright` は、字体が縦用の字形を持たない `“”` も回さずに立てる。
                     g.turned = false;
                     match g.ch {
+                        ' ' | '\u{3000}' if shaper.keep_blanks => items.push(blank_glyph(g, size)),
                         ' ' => items.push(Item::Space(size * 0.3)),
                         '\u{3000}' => items.push(Item::Space(size)),
                         _ => items.push(Item::Glyph(g)),
@@ -1712,6 +1782,12 @@ fn push_upright_text(
     flush(shaper, &mut run, run_offset, items);
 }
 
+/// `pre` の空白の字形。幅は、ほかの縦組みの空白の項目と同じにする。
+fn blank_glyph(mut g: Glyph, size: f32) -> Item {
+    g.advance = if g.ch == ' ' { size * 0.3 } else { size };
+    Item::Glyph(g)
+}
+
 /// 縦組みの本文を項目に分ける。`text-orientation` による字の向きの決め方は、ここ 1 か所にある。
 /// - `mixed`（既定）: 数字 1〜2 桁を縦中横、3 桁以上を横倒しの語、ラテン文字などの ASCII の記号を
 ///   1 字ずつ横倒し、和文を立てる。
@@ -1730,8 +1806,10 @@ fn push_vertical_text(
         TextOrientation::Sideways => {
             let mut glyphs = shaper.shape(text, size, false, style, base_offset);
             word_joins::mark_spaced_words(&mut glyphs, text, base_offset);
+            let keep = shaper.keep_blanks;
             for g in glyphs {
                 match g.ch {
+                    ' ' | '\u{3000}' if keep => items.push(blank_glyph(g, size)),
                     ' ' => items.push(Item::Space(size * 0.3)),
                     '\u{3000}' => items.push(Item::Space(size)),
                     _ => items.push(Item::Sideways(vec![g])),
@@ -1790,8 +1868,10 @@ fn push_vertical_text(
                     shaper.block_chars = block;
                 }
                 word_joins::mark_spaced_words(&mut glyphs, run, run_offset);
+                let keep = shaper.keep_blanks;
                 for g in glyphs {
                     match g.ch {
+                        ' ' | '\u{3000}' if keep => items.push(blank_glyph(g, size)),
                         // Keep blanks as space: ASCII space is narrow,
                         // full-width space is one cell.
                         ' ' => items.push(Item::Space(size * 0.3)),
@@ -2338,7 +2418,7 @@ fn push_horizontal_text(
         // またいで続くように、直前の字形に印を付ける（前の run の末尾の字のこともある）。
         if !first && style.shape.hyphens == Hyphens::None {
             if let Some(g) = items.iter_mut().rev().find_map(Item::last_glyph_mut) {
-                g.before_soft_hyphen = true;
+                g.marks.set_before_soft_hyphen();
             }
         }
         if !first && style.shape.hyphens != Hyphens::None {
@@ -2413,7 +2493,7 @@ fn join_letter_units(items: &mut [Item], from: usize) {
     // 直前の字の項目の、末尾の字と、その字の範囲の終わりと、直後がソフトハイフンか。
     let end_of = |g: &Glyph| {
         let end = g.char_offset.saturating_add(u32::from(g.char_len));
-        (g.ch, end, g.before_soft_hyphen)
+        (g.ch, end, g.marks.before_soft_hyphen())
     };
     let mut previous = items[..from]
         .iter()
@@ -7026,13 +7106,8 @@ fn chapter_segments(
                         // 組む字が、行内の何字目から来たか。
                         let mut raws = Vec::with_capacity(text.len());
                         for (index, c) in text.chars().enumerate() {
-                            if c == '\t' {
-                                raw.extend(std::iter::repeat_n(' ', tab_width));
-                                raws.extend(std::iter::repeat_n(index, tab_width));
-                            } else {
-                                raw.push(c);
-                                raws.push(index);
-                            }
+                            raw.push(if c == '\t' { ' ' } else { c });
+                            raws.push(index);
                         }
                         ws_carry = whitespace::Carry {
                             at_space: false,
@@ -7061,12 +7136,21 @@ fn chapter_segments(
                         ws_runs
                     };
                     let inline_from = items.len();
+                    shaper.keep_blanks = pre;
                     for ws_run in ws_runs {
                         if run_shared.cancelled() {
                             break;
                         }
                         if keeps_newlines && ws_run.text == "\n" {
-                            items.push(Item::Break(NO_BREAK_OFFSET));
+                            // 本文の字に数える改行は、空行のキャレットのために位置を渡す。
+                            let at = match before.is_counted(ws_run.offset) {
+                                true => {
+                                    u32::try_from(*char_offset + before.at(ws_run.offset) as usize)
+                                        .unwrap_or(NO_BREAK_OFFSET)
+                                }
+                                false => NO_BREAK_OFFSET,
+                            };
+                            items.push(Item::Break(at));
                             continue;
                         }
                         let raw = if style.white_space == crate::css::WhiteSpace::Nowrap {
@@ -7343,6 +7427,10 @@ fn chapter_segments(
                         );
                     }
                     keep_within(&mut items[inline_from..], *char_offset, range.end().get());
+                    shaper.keep_blanks = false;
+                    if pre {
+                        keep_spaces(&mut items[inline_from..], text, style.tab_size);
+                    }
                 }
                 Inline::Ruby {
                     base,
@@ -8147,6 +8235,8 @@ struct LineBreaker<'a> {
     pending_pos: usize,
     /// 直前に読んだ項目が空き。
     after_space: bool,
+    /// 直前の行が、改行でなく行の長さで折り返された。
+    wrapped: bool,
     /// 式を収める長さ。`None` は今の行の長さ（`text-wrap` で行を狭めて試すときに指定する）。
     formula_len: Option<f32>,
     /// 回り込みの無い行の長さ。回り込みで狭い行にいるときだけ指定する。
@@ -8240,6 +8330,7 @@ impl<'a> LineBreaker<'a> {
             pending: Vec::new(),
             pending_pos: 0,
             after_space: false,
+            wrapped: false,
             align_every_line: false,
             formula_len: None,
             full_len: None,
@@ -8424,6 +8515,11 @@ impl<'a> LineBreaker<'a> {
             self.settle_hyphen(&mut items);
         }
         self.settle_line_edges(&mut items);
+        if ends_paragraph {
+            self.wrapped = false;
+        } else if items.iter().any(shows_something) {
+            self.wrapped = true;
+        }
         let align = if ends_paragraph && !self.align_every_line {
             self.align_last.unwrap_or(match self.align {
                 TextAlign::JustifyLastEnd => TextAlign::End,
@@ -8705,8 +8801,25 @@ impl<'a> LineBreaker<'a> {
                     self.consume();
                     continue;
                 }
+                Item::Glyph(g) if g.marks.kept() == Kept::Tab => {
+                    let mut tab = g.clone();
+                    let stop = tab.advance;
+                    if stop > 0.0 {
+                        let mut advance = stop - used.rem_euclid(stop);
+                        // 0.5ch に満たなければ、その次の位置まで送る。
+                        if advance < tab.font_size * 0.25 {
+                            advance += stop;
+                        }
+                        tab.advance = advance;
+                    }
+                    tab.marks.set_kept(Kept::Space);
+                    self.replace_next([Item::Glyph(tab)]);
+                    continue;
+                }
+                // 折り返した行の頭の空白は、前の行の末にぶら下がるものとして捨てる。
                 Item::Glyph(g)
                     if g.ch == ' '
+                        && (g.marks.kept() == Kept::No || self.wrapped)
                         && line
                             .iter()
                             .all(|i| matches!(i, Item::Indent(_) | Item::Space(_))) =>
@@ -15791,7 +15904,7 @@ mod glyph_tests {
             annotation: false,
             turned: false,
             joined,
-            before_soft_hyphen: false,
+            marks: Default::default(),
             wrap: WordWrap::Normal,
             offset: [0, 0],
             effects: None,
@@ -15831,7 +15944,7 @@ mod glyph_tests {
             annotation: false,
             turned: false,
             joined,
-            before_soft_hyphen: false,
+            marks: Default::default(),
             wrap: WordWrap::Normal,
             offset: [0, 0],
             effects: None,

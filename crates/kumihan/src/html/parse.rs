@@ -1366,7 +1366,10 @@ pub(crate) fn parse_chapter_traced(
     let has_content = |b: &Block| {
         !is_blank_line_block(&b.inlines)
             && b.inlines.iter().any(|i| match i {
-                Inline::Text { text, .. } => !is_collapsible_blank(text),
+                // 空白を保つ要素の中の空白は字。
+                Inline::Text { text, plain, .. } => {
+                    !is_collapsible_blank(text) || (plain.is_preformatted() && !text.is_empty())
+                }
                 Inline::Ruby { .. }
                 | Inline::Break { .. }
                 | Inline::Image { .. }

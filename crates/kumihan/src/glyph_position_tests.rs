@@ -129,27 +129,31 @@ fn both(body: &str, css: &str) {
 }
 
 #[test]
-fn newlines_and_tabs_of_preformatted_text_take_no_position() {
+fn newlines_and_tabs_of_preformatted_text_take_one_position_each() {
     for white_space in ["pre", "pre-wrap", "pre-line"] {
         let css = format!("p {{ white-space: {white_space}; }}");
         both("<p>\ta\nb\t\tc\r\nd\n\n</p><p>CD</p>", &css);
     }
     let (pages, plain) = laid_out("<pre>\ta\nb\n\n</pre><p>CD</p>", false, "");
-    assert_eq!(plain.iter().collect::<String>(), "ab\nCD");
+    assert_eq!(plain.iter().collect::<String>(), "\ta\nb\n\n\nCD");
     let got: Vec<_> = glyphs(&pages)
         .iter()
         .map(|g| (g.ch, g.char_offset, g.char_len))
-        .filter(|g| g.0 != ' ')
         .collect();
-    assert_eq!(got, [('a', 0, 1), ('b', 1, 1), ('C', 3, 1), ('D', 4, 1)]);
-    // タブを広げた空白は、次の字の位置にあって、字を持たない。
-    assert!(glyphs(&pages)
-        .iter()
-        .filter(|g| g.ch == ' ')
-        .all(|g| (g.char_offset, g.char_len) == (0, 0)));
-    assert_eq!(pages.last().unwrap().char_end.get(), 5);
+    // タブは空白の字形 1 つで、タブの 1 字を持つ。
+    assert_eq!(
+        got,
+        [
+            (' ', 0, 1),
+            ('a', 1, 1),
+            ('b', 3, 1),
+            ('C', 7, 1),
+            ('D', 8, 1)
+        ]
+    );
+    assert_eq!(pages.last().unwrap().char_end.get(), 9);
     // 後ろの段落の範囲の矩形は、その段落の字の分だけ。
-    let range = TextRange::new(CharOffset::new(3), CharOffset::new(5));
+    let range = TextRange::new(CharOffset::new(7), CharOffset::new(9));
     let area = |rects: Vec<crate::display::Rect>| -> f32 {
         rects.iter().map(|r| r.width * r.height).sum()
     };
@@ -336,7 +340,11 @@ fn hits_points_selections_and_page_text_agree_with_the_page_after_preformatted_t
                 .items
                 .iter()
                 .find_map(|i| match i {
-                    DisplayItem::Glyph(g) if !g.annotation && g.char_len > 0 => Some(g),
+                    DisplayItem::Glyph(g)
+                        if !g.annotation && g.char_len > 0 && !g.ch.is_whitespace() =>
+                    {
+                        Some(g)
+                    }
                     _ => None,
                 })
                 .unwrap();
@@ -396,7 +404,10 @@ fn hits_points_selections_and_page_text_agree_with_the_page_after_preformatted_t
                     Some(BookPosition::new(0, CharOffset::new(start)))
                 );
                 let range = TextRange::new(CharOffset::new(start), CharOffset::new(start + 1));
-                assert_eq!(book.text_in(ChapterRange::new(0, range)), g.ch.to_string());
+                let text = book.text_in(ChapterRange::new(0, range));
+                // タブは空白の字形で描く。
+                let drawn = if text == "\t" { " " } else { &text };
+                assert_eq!(drawn, g.ch.to_string());
             }
         }
     }
@@ -689,6 +700,33 @@ fn a_first_letter_that_grows_is_selected_whole() {
             selects(&pages[0], 0, &drawn[0..2], &what);
             selects(&pages[0], 1, &drawn[2..3], &what);
             check(body, vertical, css, visible);
+        }
+    }
+}
+
+/// 整形済みの文章の空行は、行ごとに別の位置を持ち、キャレットも別の行に立つ。
+#[test]
+fn every_empty_line_of_preformatted_text_has_its_own_caret() {
+    for vertical in [false, true] {
+        let (pages, plain) = laid_out("<pre>a\n\n\nb</pre>", vertical, "");
+        assert_eq!(plain.iter().collect::<String>(), "a\n\n\nb");
+        // 1 は `a` の行の終わり、2 と 3 は空行、4 は `b`。
+        let lines: Vec<f32> = (1..=4)
+            .map(|at| {
+                let at = crate::location::BookPosition::new(0, CharOffset::new(at));
+                let rect = pages[0].caret_rect(at).unwrap();
+                if vertical {
+                    rect.x
+                } else {
+                    rect.y
+                }
+            })
+            .collect();
+        for (i, line) in lines.iter().enumerate() {
+            assert!(
+                !lines[i + 1..].contains(line),
+                "vertical={vertical} {lines:?}"
+            );
         }
     }
 }

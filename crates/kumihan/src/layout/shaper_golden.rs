@@ -500,7 +500,7 @@ mod tests {
             annotation: false,
             turned: true,
             joined: false,
-            before_soft_hyphen: false,
+            marks: Default::default(),
             wrap: crate::layout::word_joins::WordWrap::Normal,
             offset: [0, 0],
             effects: None,

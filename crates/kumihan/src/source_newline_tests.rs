@@ -85,7 +85,8 @@ const TEXTS: &[(&str, &str)] = &[
     ("<p>one<br/>\ntwo</p>", "one\ntwo"),
     ("<p>one\n<br/>two</p>", "one\ntwo"),
     ("<p dir=\"rtl\">אב\nגד</p>", "אב גד"),
-    ("<pre>a\nb\tc  d</pre>", "abc  d"),
+    ("<pre>a\nb\tc  d</pre>", "a\nb\tc  d"),
+    ("<pre>a\r\nb\rc</pre>", "a\nb\nc"),
     ("<p>a\n<img src=\"a.png\" alt=\"\"/>\nb</p>", "a  b"),
     ("<p>\u{3000}字\n　下げ</p>", "\u{3000}字　下げ"),
 ];
@@ -158,7 +159,7 @@ fn styles_do_not_change_the_text() {
     let collapsed = "<pre style=\"white-space:normal\">ab\n  cd</pre>";
     assert_eq!(plain(kept), "ab cd ef");
     assert_eq!(plain(line), "ab cd");
-    assert_eq!(plain(collapsed), "ab  cd");
+    assert_eq!(plain(collapsed), "ab\n  cd");
     for body in [kept, line, collapsed] {
         assert_positions(body);
     }
@@ -303,10 +304,83 @@ fn an_old_cfi_without_an_assertion_stays_on_the_same_character() {
         ("<p>和\n和</p>", "epubcfi(/6/2!/2/2/1:1)", 1),
         // 前の版で 1 つ目の空白を指していた物。
         ("<p>hello\n    world</p>", "epubcfi(/6/2!/2/2/1:5)", 5),
-        // `pre` の字下げの 1 つ目の空白を指していた物。
-        ("<pre>a\n  b</pre>", "epubcfi(/6/2!/2/2/1:1)", 1),
+        // `pre` の字下げの 1 つ目の空白を指していた物。今の本文は改行も数えるので、1 字後ろ。
+        ("<pre>a\n  b</pre>", "epubcfi(/6/2!/2/2/1:1)", 2),
     ] {
         let position = book(body, false).resolve_cfi(cfi).unwrap();
         assert_eq!(position.char_offset.get(), at, "{body:?}");
     }
+}
+
+/// 横書きの、字ごとの左端。
+fn lefts(body: &str) -> Vec<(char, i32)> {
+    glyphs(body, false)
+        .into_iter()
+        .filter(|g| !g.0.is_whitespace())
+        .map(|g| (g.0, g.1))
+        .collect()
+}
+
+#[test]
+fn kept_spaces_and_tabs_at_the_start_of_a_line_are_drawn() {
+    for (open, close) in [
+        ("<pre>", "</pre>"),
+        ("<p style=\"white-space:pre;text-indent:0\">", "</p>"),
+    ] {
+        let at = |text: &str| lefts(&format!("{open}{text}{close}"));
+        let bare = at("a");
+        let two = at("  a");
+        let four = at("    a");
+        let step = two[0].1 - bare[0].1;
+        assert!(step > 0, "{open} {two:?}");
+        assert_eq!(four[0].1 - two[0].1, step, "{open}");
+        // 改行の後ろの行の頭も同じ。
+        assert_eq!(at("x<br/>  a")[1].1, two[0].1, "{open}");
+    }
+}
+
+/// タブは、タブの幅の間隔で並ぶ次の位置まで送る。
+#[test]
+fn a_tab_goes_to_the_next_tab_stop() {
+    let at = |text: &str| lefts(&format!("<pre style=\"tab-size:4\">{text}</pre>"));
+    let start = at("a")[0].1;
+    let stop = at("\ta")[0].1 - start;
+    assert!(stop > 0);
+    assert_eq!(at("    a")[0].1 - start, stop);
+    for text in [" \ta", "  \ta", "   \ta"] {
+        assert_eq!(at(text)[0].1 - start, stop, "{text:?}");
+    }
+    // `lefts` は位置を丸めるので、足し合わせた丸めの差を許す。
+    assert!((at("\t\ta")[0].1 - start - stop * 2).abs() <= 1);
+}
+
+/// 縦書きでも、整形済みの文章の行の頭の空白とタブを描く。
+#[test]
+fn kept_spaces_and_tabs_are_drawn_in_vertical_text() {
+    let top = |text: &str| {
+        glyphs(&format!("<pre style=\"tab-size:4\">{text}</pre>"), true)
+            .into_iter()
+            .find(|g| !g.0.is_whitespace())
+            .unwrap()
+            .2
+    };
+    let bare = top("a");
+    let two = top("  a");
+    let step = two - bare;
+    assert!(step > 0, "{bare} {two}");
+    assert!((top("    a") - two - step).abs() <= 1);
+    assert!((top("\ta") - top("    a")).abs() <= 1);
+    assert!(top("\u{3000}a") > two);
+    // ルビの無い欧文の字は、横倒しでも立てても同じ。
+    let upright = |text: &str| {
+        glyphs(
+            &format!("<pre style=\"text-orientation:upright\">{text}</pre>"),
+            true,
+        )
+        .into_iter()
+        .find(|g| !g.0.is_whitespace())
+        .unwrap()
+        .2
+    };
+    assert!(upright("  a") > upright("a"));
 }

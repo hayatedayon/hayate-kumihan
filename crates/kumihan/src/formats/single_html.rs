@@ -52,7 +52,9 @@ pub(crate) fn parse_html_book(html: &str, title_hint: &str) -> Result<BookParts>
 pub(crate) fn text_book(text: &str, title_hint: &str) -> Book {
     // 本文の写しを作らず、1 回のなめで章の XHTML の中身を書く。
     let mut body = String::with_capacity(text.len() + 64);
-    body.push_str("<p style=\"white-space:pre-wrap;text-indent:0\">");
+    body.push_str(
+        "<pre style=\"white-space:pre-wrap;text-indent:0;margin:0;font-family:inherit\">",
+    );
     let mut rest = text.chars().peekable();
     while let Some(c) = rest.next() {
         match c {
@@ -61,7 +63,7 @@ pub(crate) fn text_book(text: &str, title_hint: &str) -> Book {
             c => push_escaped(&mut body, c),
         }
     }
-    body.push_str("</p>");
+    body.push_str("</pre>");
     Book {
         title: title_hint.to_string(),
         chapters: vec![chapter("index.html", wrap_xhtml(title_hint, &body), 0)],

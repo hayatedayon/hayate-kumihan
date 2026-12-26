@@ -504,8 +504,10 @@ impl PaginationCache {
     /// white space in the text of a book began to be counted as the white space
     /// shown on screen, which moves the character offsets after it, and when the
     /// record began to be made from the page boundaries of a layout, with a
-    /// settings key that no longer holds the colours.
-    pub const FORMAT: u32 = 12;
+    /// settings key that no longer holds the colours. To 13 when the line breaks
+    /// and the tabs of preformatted text began to be characters of the text,
+    /// which moves the character offsets after them.
+    pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its
     /// [`Pagination`]: from
@@ -1381,13 +1383,13 @@ mod tests {
                 Err(CacheError::UnsupportedVersion(old))
             );
         }
-        assert_eq!(PaginationCache::FORMAT, 12);
+        assert_eq!(PaginationCache::FORMAT, 13);
     }
 
-    /// 版 12 で保存した記録の見本。この形のまま読めて、同じ文字列に書き戻せる。
+    /// 今の版で保存した記録の見本。この形のまま読めて、同じ文字列に書き戻せる。
     #[test]
-    fn a_saved_cache_of_version_twelve_is_read_and_written_back_as_it_is() {
-        let text = "hayate-pagination-cache 12\nbook 00000000000000aa\nsettings 00000000000000bb\nfonts 00000000000000cc\npages 2\n0 0 10 1 1\n1 10 10 0 1\n";
+    fn a_saved_cache_of_this_version_is_read_and_written_back_as_it_is() {
+        let text = "hayate-pagination-cache 13\nbook 00000000000000aa\nsettings 00000000000000bb\nfonts 00000000000000cc\npages 2\n0 0 10 1 1\n1 10 10 0 1\n";
         let cache = PaginationCache::from_text(text).unwrap();
         assert_eq!(cache.book_key, 0xaa);
         assert_eq!(cache.settings_key, 0xbb);
@@ -1396,15 +1398,15 @@ mod tests {
         assert_eq!(cache.to_text(), text);
     }
 
-    /// 版 12 の記録は、字体の鍵の行が無ければ読めない。
+    /// 今の版の記録は、字体の鍵の行が無ければ読めない。
     #[test]
     fn a_cache_without_the_fonts_line_is_invalid() {
-        let text = "hayate-pagination-cache 12\nbook 0000000000000000\nsettings 0000000000000000\npages 0\n";
+        let text = "hayate-pagination-cache 13\nbook 0000000000000000\nsettings 0000000000000000\npages 0\n";
         assert!(matches!(
             PaginationCache::from_text(text),
             Err(CacheError::Invalid(_))
         ));
-        let text = "hayate-pagination-cache 12\nbook 0000000000000000\nsettings 0000000000000000\nfonts zz\npages 0\n";
+        let text = "hayate-pagination-cache 13\nbook 0000000000000000\nsettings 0000000000000000\nfonts zz\npages 0\n";
         assert!(matches!(
             PaginationCache::from_text(text),
             Err(CacheError::Invalid(_))
@@ -1414,7 +1416,7 @@ mod tests {
     /// ページが章と位置の順に並んでいない記録も読め、頭から引いた答えになる。
     #[test]
     fn a_cache_whose_pages_are_not_in_order_is_searched_from_the_start() {
-        let text = "hayate-pagination-cache 12\nbook 0\nsettings 0\nfonts 0\npages 3\n1 0 10 1 0\n0 10 20 1 0\n0 0 10 1 0\n";
+        let text = "hayate-pagination-cache 13\nbook 0\nsettings 0\nfonts 0\npages 3\n1 0 10 1 0\n0 10 20 1 0\n0 0 10 1 0\n";
         let cache = PaginationCache::from_text(text).unwrap();
         let at = |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset));
         assert_eq!(cache.page_for_position(at(0, 5)), Some(1));

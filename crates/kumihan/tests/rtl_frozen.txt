@@ -518,7 +518,7 @@ page vertical=false aa7a563d4c704a99
 αθδ|ϛϝκκξ
 123|abc
 == rtl-breaks 360
-page vertical=false 676ac18d816d288a
+page vertical=false dbce8453beb4006a
 ϛνζξ cba
 , def
 αβγ 321
@@ -532,7 +532,7 @@ def ξνζτ
 abc ξζνϛ.
 ϛνζξ cba.
 == rtl-breaks 180
-page vertical=false 59d36f61649d67a6
+page vertical=false b77806e0a439eab0
 ϛνζξ cba
 , def
 αβγ 321

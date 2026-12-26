@@ -2421,8 +2421,9 @@ mod tests {
         assert_eq!(asserted("<p>朝だ\n</p><p>\n  夕だ</p>", 2), "朝だ, 夕だ");
         // 段落の中の行末と、並んだ空白。
         assert_eq!(asserted("<p>a  b c</p>", 1), "a, b c");
-        // `pre` の改行も本文には無いので、空白として入る。
-        assert_eq!(asserted("<pre>四\n\n五</pre>", 1), "四 ,五");
+        // `pre` の改行は本文の字だが、主張の中では文書の空白と同じに比べる。
+        assert_eq!(asserted("<pre>四\n\n五</pre>", 1), "四, 五");
+        assert_eq!(asserted("<pre>四\n\n五</pre>", 2), "四 , 五");
         // `br` は文書の字ではない。
         assert_eq!(asserted("<p>朝<br/>夕</p>", 1), "朝,夕");
         // 要素の境は無視する（仕様の形の文書）。

@@ -9288,7 +9288,8 @@ mod segment_break_tests {
     #[test]
     fn pre_is_unchanged() {
         let g = glyphs("<pre>a  b\tc\nd</pre>", false);
-        assert_eq!(text(&g), "a  b        cd");
+        // タブは字形 1 つで、次のタブ位置まで送る。
+        assert_eq!(text(&g), "a  b cd");
     }
 
     #[test]

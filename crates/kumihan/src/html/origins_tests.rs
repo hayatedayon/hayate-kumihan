@@ -157,20 +157,19 @@ fn text_runs_hold_the_characters_of_their_chunk() {
                 OriginKind::Text => {
                     let chunk = tree.chunk_at(run.src);
                     let chunk = chunk.unwrap_or_else(|| panic!("{xhtml:?} {run:?}"));
-                    // 本文の字になる改行とタブは、本文では空白。
-                    let text: Vec<char> = tree
-                        .chunk_text(chunk, &xhtml)
-                        .chars()
-                        .map(|c| if "\n\r\t".contains(c) { ' ' } else { c })
-                        .collect();
+                    // 本文の字になる改行とタブは、本文では空白か、空白を保つ要素の中ではそのまま。
+                    let text: Vec<char> = tree.chunk_text(chunk, &xhtml).chars().collect();
                     let before =
                         tree.chars_before(chunk, run.src, &xhtml, &mut CharCursor::default());
                     // 区画の中の位置から取り出した字が、本文の同じ所の字と同じ。
-                    assert_eq!(
-                        text.get(before..before + run.plain_len),
-                        plain.get(run.plain_start..run.plain_start + run.plain_len),
-                        "{xhtml:?} {run:?}"
-                    );
+                    let held = text.get(before..before + run.plain_len);
+                    let kept = plain.get(run.plain_start..run.plain_start + run.plain_len);
+                    let same = held.zip(kept).is_some_and(|(held, kept)| {
+                        held.iter().zip(kept).all(|(&held, &kept)| {
+                            held == kept || (kept == ' ' && "\n\r\t".contains(held))
+                        })
+                    });
+                    assert!(same, "{xhtml:?} {run:?} {held:?} {kept:?}");
                 }
                 OriginKind::Added | OriginKind::Anchor => {
                     assert_eq!(

@@ -277,7 +277,7 @@ fn a_cache_error_is_an_error_of_the_library() {
         std::error::Error::source(&stale).and_then(|e| e.downcast_ref::<CacheError>()),
         Some(&CacheError::Stale(StaleReason::Book))
     );
-    let text = "hayate-pagination-cache 12\nbook 0\nsettings 0\nfonts 0\npages 200001\n";
+    let text = "hayate-pagination-cache 13\nbook 0\nsettings 0\nfonts 0\npages 200001\n";
     assert_eq!(
         PaginationCache::from_text(text),
         Err(CacheError::TooManyPages)

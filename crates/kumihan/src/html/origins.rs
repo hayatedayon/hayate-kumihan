@@ -210,7 +210,11 @@ impl Origins {
                         src = skip_decoded(source, src, from - at, part.literal);
                         at = from;
                     }
-                    runs.push(run(start, i - from, src));
+                    // CR と LF の組は区画では改行 1 字で、その位置は CR の所。
+                    let crlf = part.kind == OriginKind::Text
+                        && source.get(src..).is_some_and(|s| s.starts_with('\n'))
+                        && source.get(..src).is_some_and(|s| s.ends_with('\r'));
+                    runs.push(run(start, i - from, src - usize::from(crlf)));
                     start += i - from;
                     pushed = true;
                 }
