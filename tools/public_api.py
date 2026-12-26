@@ -4,6 +4,9 @@
 使い方: python3 -I tools/public_api.py <rustdoc の JSON>
 一覧は 1 行が 1 項目で、`パス | 種類 | 形` の順に並べ、パスで整列する。
 再エクスポートで届く項目も、公開されるパスで 1 回ずつ出す。
+
+根から出した項目の欄・バリアント・メソッドの引数と戻りに出てくるこのクレートの型が、根から出ていなければ、
+一覧を出した後で名前を挙げて失敗する。
 """
 import json,sys
 d=json.load(open(sys.argv[1]))
@@ -143,7 +146,67 @@ def impls(ids,path):
     if tr: r+=f"\n    traits: {', '.join(sorted(set(tr)))}"
     for m in ms: r+=f"\n    .{m}"
     return r
-root=idx[str(d['root'])]
+def named(node):
+    """型の書き方の中に出てくる、このクレートの型と trait の番号。"""
+    if isinstance(node,dict):
+        if 'path' in node and 'id' in node and paths.get(str(node['id']),{}).get('crate_id')==0:
+            yield node['id']
+        for v in node.values(): yield from named(v)
+    elif isinstance(node,list):
+        for v in node: yield from named(v)
+def public_parts(it):
+    """項目の形のうち、使う側が書くことになる所。"""
+    k,inn=next(iter(it['inner'].items()))
+    field=lambda f: idx[str(f)]
+    if k=='struct':
+        kind=inn['kind']
+        ids=kind['plain']['fields'] if 'plain' in kind else kind.get('tuple',[])
+        yield from (field(f)['inner'] for f in ids if f is not None and field(f)['visibility']=='public')
+    elif k=='enum':
+        for v in inn['variants']:
+            vk=field(v)['inner']['variant']['kind']
+            if vk=='plain': continue
+            ids=vk['tuple'] if 'tuple' in vk else vk['struct']['fields']
+            yield from (field(f)['inner'] for f in ids if f is not None)
+    elif k=='trait':
+        yield from (field(i)['inner'] for i in inn['items'])
+    else:
+        yield inn
+    for i in inn.get('impls',[]) if k in ('struct','enum') else []:
+        im=field(i)['inner']['impl']
+        if im['trait'] is None:
+            yield from (field(m)['inner'] for m in im['items'] if field(m)['visibility']=='public')
+        elif not im['is_synthetic'] and not im.get('blanket_impl'):
+            # trait の型引数（`From<…>` の相手など）と、関連型。
+            yield {'args':im['trait'].get('args')}
+            yield from (field(m)['inner'] for m in im['items'] if 'assoc_type' in field(m)['inner'])
+def root_items(module,root):
+    """モジュールの直下で名前を挙げられる項目（モジュールは除く）を `root` に足す。"""
+    for cid in idx[str(module)]['inner']['module']['items']:
+        it=idx.get(str(cid))
+        if it is None: continue
+        if 'use' in it['inner']:
+            u=it['inner']['use']
+            target=idx.get(str(u['id']))
+            if u['is_glob']:
+                # まとめての再エクスポートは、相手のモジュールの中身をたどる。
+                if target and 'module' in target['inner']: root_items(u['id'],root)
+            elif target: root[u['id']]=u['name']
+        elif it['visibility']=='public' and 'module' not in it['inner']:
+            root[it['id']]=it['name']
+def check_root():
+    root={}
+    root_items(d['root'],root)
+    missing=set()
+    for item,name in root.items():
+        for part in public_parts(idx[str(item)]):
+            for used in named(part):
+                if used not in root:
+                    missing.add(('::'.join(paths[str(used)]['path'][1:]),name))
+    for path,name in sorted(missing):
+        print(f"{path}: {name} の形に出てくるが、根から出していない",file=sys.stderr)
+    return not missing
 walk(d['root'],'')
 for p,k,i,r in sorted(out):
     print(f"{p} | {k} | {i}")
+if not check_root(): sys.exit(1)
