@@ -6303,6 +6303,13 @@ fn chapter_segments(
             });
             if let Some(image) = marker_image {
                 let size = block_style.font_size * 0.9;
+                let rendering = block_style.images.rendering();
+                let meta = (rendering != Default::default()).then(|| {
+                    Box::new(ImageMeta {
+                        rendering,
+                        ..Default::default()
+                    })
+                });
                 items.push(Item::InlineImage {
                     image,
                     width: size,
@@ -6311,7 +6318,7 @@ fn chapter_segments(
                     cross: size,
                     hidden: block_style.visibility_hidden,
                     lift: None,
-                    meta: None,
+                    meta,
                 });
             } else if vertical && marker.len() > 1 {
                 let mut item = shaper.shape_tcy(&marker, block_style.font_size, &run, 0);

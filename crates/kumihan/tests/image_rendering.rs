@@ -92,3 +92,10 @@ fn a_picture_inside_an_svg_element_follows_it() {
                 <image href='a.png' width='8' height='8'/></svg>";
     assert_eq!(renderings(body), [ImageRendering::Pixelated]);
 }
+
+#[test]
+fn a_list_marker_image_follows_the_list() {
+    let body = "<ul style=\"image-rendering:pixelated\">\
+                <li style=\"list-style-image:url(a.png)\">a</li></ul>";
+    assert_eq!(renderings(body), [ImageRendering::Pixelated]);
+}

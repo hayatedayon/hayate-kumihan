@@ -1839,20 +1839,27 @@ impl Renderer {
             }
         });
         if let Some(mask) = &mask_image {
-            if mask.width() > 0 && mask.height() > 0 {
+            let pixelated = matches!(item, DisplayItem::Image(img)
+                if img.image_rendering() == ImageRendering::Pixelated);
+            let at = ((cx as f32 + ox - bx), (cy as f32 + oy - by));
+            if let Some((mask, (left, top))) =
+                sample::stretched(mask, (bw, bh), at, (cw, ch), pixelated)
+            {
+                // 箱の外の画素は、箱の端の値を使う。
+                let inside = |v: f32, from: u32, length: u32| {
+                    let v = (v + 1e-3).floor().max(0.0) as u32;
+                    v.saturating_sub(from).min(length - 1) as usize
+                };
                 for y in 0..ch {
                     for x in 0..cw {
-                        let fx = (((cx + x) as f32 + ox - bx) / bw.max(1.0)).clamp(0.0, 0.999);
-                        let fy = (((cy + y) as f32 + oy - by) / bh.max(1.0)).clamp(0.0, 0.999);
-                        let mx = (fx * mask.width() as f32) as usize;
-                        let my = (fy * mask.height() as f32) as usize;
+                        let mx = inside(at.0 + x as f32, left, mask.width());
+                        let my = inside(at.1 + y as f32, top, mask.height());
                         let i = (my * mask.width() as usize + mx) * 4;
-                        if i + 3 < mask.rgba().len() {
-                            let lum = (u32::from(mask.rgba()[i]) * 299
-                                + u32::from(mask.rgba()[i + 1]) * 587
-                                + u32::from(mask.rgba()[i + 2]) * 114)
-                                / 1000;
-                            let factor = lum * u32::from(mask.rgba()[i + 3]) / 255;
+                        if let Some(&[r, g, b, a]) = mask.data().get(i..i + 4) {
+                            let lum =
+                                (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114)
+                                    / 1000;
+                            let factor = lum * u32::from(a) / 255;
                             let idx = y * cw + x;
                             pixels[idx][3] = (u32::from(pixels[idx][3]) * factor / 255) as u8;
                             shadow_layer[idx][3] =

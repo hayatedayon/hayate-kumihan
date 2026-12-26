@@ -208,6 +208,41 @@ pub(crate) fn draw(
     }
 }
 
+/// `mask` を `boxed` の大きさに引き伸ばした絵のうち、層の範囲 `size`（左上は箱の中の `at`）に
+/// 掛かる所。画像と同じ混ぜ方で作る。返すのは絵と、箱の中の左上。
+pub(crate) fn stretched(
+    mask: &hayate_kumihan::display::DecodedImage,
+    boxed: (f32, f32),
+    at: (f32, f32),
+    size: (usize, usize),
+    pixelated: bool,
+) -> Option<(tiny_skia::Pixmap, (u32, u32))> {
+    let source = tiny_skia::PixmapRef::from_bytes(mask.rgba(), mask.width(), mask.height())?;
+    let whole = |length: f32| length.round().max(1.0).min(i32::MAX as f32) as u32;
+    let (width, height) = (whole(boxed.0), whole(boxed.1));
+    // 範囲が箱の外だけなら、箱の端の 1 画素を作る。
+    let part = |at: f32, length: usize, all: u32| {
+        let from = (at.floor().max(0.0) as u32).min(all - 1);
+        let to = ((at + length as f32).ceil().max(0.0) as u32).clamp(from + 1, all);
+        (from, to - from)
+    };
+    let (left, columns) = part(at.0, size.0, width);
+    let (top, rows) = part(at.1, size.1, height);
+    let mut pixmap = tiny_skia::Pixmap::new(columns, rows)?;
+    let span = |length: u32| Span {
+        start: 0.0,
+        length: length as f32,
+    };
+    draw(
+        &mut pixmap.as_mut(),
+        source,
+        (-(left as f32), -(top as f32), width as f32, height as f32),
+        (span(mask.width()), span(mask.height())),
+        pixelated,
+    );
+    Some((pixmap, (left, top)))
+}
+
 /// 層の `(x, y)`（画素の中心は 0.5 ずれた所）のまわりの 4 画素を混ぜる。層の画素は色に
 /// 透明度を掛けていない値なので、掛けて混ぜてから戻す。範囲の外は透明。
 pub(crate) fn between(
@@ -421,5 +456,39 @@ mod tests {
         assert_eq!(at(0.5), [255; 4]);
         assert_eq!(at(1.0), [255, 255, 255, 128]);
         assert_eq!(at(1.5), [0; 4]);
+    }
+
+    #[test]
+    fn a_mask_drawn_at_another_size_is_mixed_like_an_image() {
+        let masked = |mask: ImageHandle, width: f32| {
+            let mut page = Page::new(width, width);
+            let mut rect = hayate_kumihan::RectPlacement::new(
+                Rect::new(0.0, 0.0, width, width),
+                hayate_kumihan::Color::rgb(255, 0, 0),
+            );
+            rect.effects_mut().mask_image = Some(mask);
+            page.push_rect(rect);
+            let rendered = Renderer::new().render(&page, &RenderOptions::new(1.0));
+            rendered.unwrap().into_pixmap()
+        };
+        let checker = image(16, 16, |x, y| {
+            let v = if (x + y) % 2 == 0 { 0 } else { 255 };
+            [v, v, v, 255]
+        });
+        // 半分に縮めた市松は、どこも半分の濃さ。
+        for pixel in masked(checker, 8.0).pixels() {
+            assert!(pixel.green().abs_diff(128) <= 2, "{}", pixel.green());
+        }
+        // 引き伸ばした黒と白の間は、間の濃さになる。
+        let two = image(2, 1, |x, _| {
+            let v = if x == 0 { 0 } else { 255 };
+            [v, v, v, 255]
+        });
+        let shown = masked(two, 16.0);
+        let greens: Vec<u8> = (0..16)
+            .map(|x| shown.pixel(x, 8).unwrap().green())
+            .collect();
+        assert!(greens.windows(2).all(|w| w[0] >= w[1]), "{greens:?}");
+        assert!(greens.iter().filter(|&&g| g > 16 && g < 240).count() >= 4);
     }
 }
