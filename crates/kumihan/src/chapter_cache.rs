@@ -45,16 +45,16 @@ pub(crate) enum Admit {
     IfRoom,
 }
 
-/// 項目を作ったときの章。
+/// 項目を作ったときの章の写し。CFI の対応は、区画の字をここから読む。
 #[derive(PartialEq, Eq)]
-struct Source {
+pub(crate) struct Source {
     /// `xhtml` の後ろに `href` を続けた物。
     written: Box<str>,
     xhtml_len: usize,
 }
 
 impl Source {
-    fn of(chapter: &Chapter) -> Self {
+    pub(crate) fn of(chapter: &Chapter) -> Self {
         let mut written = String::with_capacity(chapter.xhtml.len() + chapter.href.len());
         written.push_str(&chapter.xhtml);
         written.push_str(&chapter.href);
@@ -62,6 +62,10 @@ impl Source {
             written: written.into_boxed_str(),
             xhtml_len: chapter.xhtml.len(),
         }
+    }
+
+    pub(crate) fn xhtml(&self) -> &str {
+        &self.written[..self.xhtml_len]
     }
 
     /// 章が項目を作ったときのままか。長さと `href` を先に見て、同じなら中身を比べる。
@@ -229,23 +233,21 @@ impl ChapterCache {
         &self,
         index: usize,
         chapter: &Chapter,
-        build: impl FnOnce(Option<Arc<String>>) -> Result<ChapterMap>,
+        build: impl FnOnce(Option<Arc<Source>>, Option<Arc<String>>) -> Result<ChapterMap>,
     ) -> Result<Arc<ChapterMap>> {
         let known = self.get(index, chapter);
         if let Some(map) = known.as_ref().and_then(|entry| entry.map.clone()) {
             return Ok(map);
         }
         let text = known.as_ref().and_then(|entry| entry.text.clone());
-        let map = Arc::new(build(text.clone())?);
+        let map = Arc::new(build(known.map(|entry| entry.source), text.clone())?);
+        // 対応も指す章の写しは、ここで 1 回だけ数える。
         let bytes = Source::bytes(chapter) + map.heap_bytes();
         if bytes > LIMITS.largest {
             return Ok(map);
         }
         let entry = Entry {
-            source: match known {
-                Some(entry) => entry.source,
-                None => Arc::new(Source::of(chapter)),
-            },
+            source: map.source(),
             // 覚えた本文があれば、置き換えない。対応の読みと同じなら、対応も同じ物を持つ。
             text: Some(text.unwrap_or_else(|| map.text())),
             map: Some(Arc::clone(&map)),

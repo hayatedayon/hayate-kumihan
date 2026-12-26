@@ -158,8 +158,8 @@ fn text_runs_hold_the_characters_of_their_chunk() {
                     let chunk = tree.chunk_at(run.src);
                     let chunk = chunk.unwrap_or_else(|| panic!("{xhtml:?} {run:?}"));
                     // 本文の字になる改行とタブは、本文では空白。
-                    let text: Vec<char> = tree.chunks[chunk]
-                        .text
+                    let text: Vec<char> = tree
+                        .chunk_text(chunk, &xhtml)
                         .chars()
                         .map(|c| if "\n\r\t".contains(c) { ' ' } else { c })
                         .collect();
@@ -200,14 +200,16 @@ fn elements_keep_the_order_of_their_opening_tags() {
     for xhtml in all_inputs() {
         let tree = CountTree::build(&xhtml);
         assert!(
-            tree.elements[1..].windows(2).all(|w| w[0].open < w[1].open),
+            tree.elements[1..]
+                .windows(2)
+                .all(|w| w[0].open() < w[1].open()),
             "{xhtml:?}"
         );
         for (index, element) in tree.elements.iter().enumerate().skip(1) {
-            assert_eq!(tree.opened_at(element.open), Some(index), "{xhtml:?}");
+            assert_eq!(tree.opened_at(element.open()), Some(index), "{xhtml:?}");
             // どの要素も、根から段をたどれる。根の外の要素も、根の子として指せる。
             if index != tree.root {
-                assert!(element.parent.is_some(), "{xhtml:?}");
+                assert!(element.parent().is_some(), "{xhtml:?}");
                 assert!(!tree.path(index).is_empty(), "{xhtml:?}");
             }
         }
@@ -240,16 +242,16 @@ fn an_unclosed_element_stays_under_the_element_that_closes() {
 
 #[test]
 fn elements_outside_the_root_have_their_own_steps() {
-    let tree = CountTree::build("<p>a</p>mid<p>b</p>");
+    let xhtml = "<p>a</p>mid<p>b</p>";
+    let tree = CountTree::build(xhtml);
     assert_eq!(tree.elements[tree.root].name, "p");
     let second = tree.path(2);
-    let mid = tree
-        .chunks
-        .iter()
-        .find(|c| c.text == "mid")
+    let mid = (0..tree.chunks.len())
+        .find(|&c| tree.chunk_text(c, xhtml) == "mid")
+        .map(|c| &tree.chunks[c])
         .expect("chunk between");
     // 根の末尾の区画（段 1）の後ろに続く。
-    assert_eq!(mid.step, 3);
+    assert_eq!(mid.step(), 3);
     assert_eq!(second, [(4, None)]);
 
     let tree = CountTree::build("<meta/>x<html><body/></html>");

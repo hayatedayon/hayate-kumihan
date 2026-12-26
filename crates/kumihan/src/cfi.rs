@@ -37,9 +37,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::book::Book;
+use crate::book::Chapter;
+use crate::chapter_cache::Source;
 use crate::error::{Error, Result};
 use crate::html::{
     heap_of, trace_origins, CharCursor, CountNode, CountOrder, CountTree, OriginKind,
+    MAX_COUNT_BYTES,
 };
 use crate::location::{BookPosition, BookRange, ChapterRange, CharOffset, TextRange};
 
@@ -237,14 +240,23 @@ impl ChapterPaths {
                 assertion: chapter.itemref_id().map(str::to_string),
             },
         ];
-        let xhtml = chapter.xhtml()?;
-        let map =
-            book.chapter_cache()
-                .map(chapter_index, &book.chapters[chapter_index], |text| {
-                    #[cfg(test)]
-                    crate::location::count_chapter_read();
-                    Ok(ChapterMap::build(xhtml, chapter.href(), text))
-                })?;
+        // 読めない章は、覚えを引く前にエラーにする。
+        if chapter.xhtml()?.len() > MAX_COUNT_BYTES {
+            return Err(Error::invalid_input("the chapter is too large for CFIs"));
+        }
+        let map = book.chapter_cache().map(
+            chapter_index,
+            &book.chapters[chapter_index],
+            |source, text| {
+                #[cfg(test)]
+                crate::location::count_chapter_read();
+                Ok(ChapterMap::build(
+                    &book.chapters[chapter_index],
+                    source,
+                    text,
+                ))
+            },
+        )?;
         Ok(Self {
             chapter_index,
             head,
@@ -1108,9 +1120,9 @@ fn parse_cfi(cfi: &str) -> Option<(Vec<Component>, Option<Vec<Component>>)> {
 enum SegmentKind {
     /// Characters written in a text chunk of the chapter.
     Text {
-        chunk: usize,
+        chunk: u32,
         /// Counted chars of the chunk in front of this segment.
-        base: usize,
+        base: u32,
     },
     /// Characters the text reading adds for an element (`<br>`, table cell end, quotes,
     /// form values, MathML).
@@ -1126,9 +1138,9 @@ enum SegmentKind {
 enum SegmentNode {
     /// The text chunk of a [`SegmentKind::Text`] segment.
     Text,
-    Element(usize),
+    Element(u32),
     /// The text behind an element (the closing quote of `q`).
-    After(usize),
+    After(u32),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1137,15 +1149,23 @@ struct Segment {
     node: SegmentNode,
     /// Where `node` stands in document order, as [`CountTree::walk`] gives it.
     order: CountOrder,
-    plain_start: usize,
-    plain_len: usize,
+    start: u32,
+    len: u32,
     /// Whether the segment's block survived plain-text filtering.
     counted: bool,
 }
 
 impl Segment {
+    fn plain_start(&self) -> usize {
+        self.start as usize
+    }
+
+    fn plain_len(&self) -> usize {
+        self.len as usize
+    }
+
     fn plain_end(&self) -> usize {
-        self.plain_start + self.plain_len
+        self.plain_start() + self.plain_len()
     }
 
     fn is_text(&self) -> bool {
@@ -1157,7 +1177,7 @@ impl Segment {
 struct Plain {
     text: Arc<String>,
     /// The byte offset of every [`Plain::STRIDE`]th character.
-    marks: Vec<usize>,
+    marks: Vec<u32>,
     len: usize,
 }
 
@@ -1169,7 +1189,7 @@ impl Plain {
         let mut len = 0;
         for (byte, _) in text.char_indices() {
             if len % Self::STRIDE == 0 {
-                marks.push(byte);
+                marks.push(byte as u32);
             }
             len += 1;
         }
@@ -1181,7 +1201,7 @@ impl Plain {
         if index >= self.len {
             return self.text.len();
         }
-        let from = self.marks[index / Self::STRIDE];
+        let from = self.marks[index / Self::STRIDE] as usize;
         self.text[from..]
             .char_indices()
             .nth(index % Self::STRIDE)
@@ -1197,12 +1217,14 @@ pub(crate) struct ChapterMap {
     /// In the order of the plain text.
     segments: Vec<Segment>,
     /// The segments that count, as indices into `segments`.
-    counted: Vec<usize>,
+    counted: Vec<u32>,
     /// `(chunk, index into segments)` of the text segments, sorted.
-    by_chunk: Vec<(usize, usize)>,
+    by_chunk: Vec<(u32, u32)>,
     /// Indices into `segments` in document order, which the plain text does not always follow.
-    by_order: Vec<usize>,
+    by_order: Vec<u32>,
     plain: Plain,
+    /// The chapter the tree was built from: a chunk written as it reads holds no text.
+    source: Arc<Source>,
     /// Where the white space of the document differs from that of the plain text.
     spaces: Spaces,
 }
@@ -1215,9 +1237,9 @@ pub(crate) struct ChapterMap {
 struct Spaces {
     /// The document has white space, which the plain text may not have, in front of the
     /// character at this offset.
-    dropped: Vec<usize>,
+    dropped: Vec<u32>,
     /// The white space at this offset is not in the document.
-    added: Vec<usize>,
+    added: Vec<u32>,
 }
 
 /// The text chunk being read, and how far into it.
@@ -1258,9 +1280,9 @@ fn has_space(text: &str) -> bool {
 }
 
 impl Spaces {
-    fn of(tree: &CountTree, segments: &[Segment], plain: &str) -> Self {
+    fn of(tree: &CountTree, xhtml: &str, segments: &[Segment], plain: &str) -> Self {
         let mut spaces = Self::default();
-        let texts = segments.iter().filter(|s| s.is_text() && s.plain_len > 0);
+        let texts = segments.iter().filter(|s| s.is_text() && s.len > 0);
         let mut cursor: Option<ChunkCursor> = None;
         // The first chunk that has not been looked at.
         let mut unseen = 0;
@@ -1268,6 +1290,7 @@ impl Spaces {
             let SegmentKind::Text { chunk, base } = segment.kind else {
                 continue;
             };
+            let (chunk, base) = (chunk as usize, base as usize);
             let mut space = false;
             let at = match &mut cursor {
                 Some(at) if at.chunk == chunk && at.read <= base => at,
@@ -1275,10 +1298,10 @@ impl Spaces {
                     // What is left of the chunk before, and the chunks that are not read at
                     // all, such as the indentation between two blocks.
                     if let Some(previous) = cursor.as_ref().filter(|c| c.chunk < chunk) {
-                        space |= has_space(&tree.chunks[previous.chunk].text[previous.byte..]);
-                        space |= tree.chunks[unseen.min(chunk)..chunk]
-                            .iter()
-                            .any(|c| has_space(&c.text));
+                        space |=
+                            has_space(&tree.chunk_text(previous.chunk, xhtml)[previous.byte..]);
+                        space |= (unseen.min(chunk)..chunk)
+                            .any(|c| has_space(tree.chunk_text(c, xhtml)));
                     }
                     unseen = unseen.max(chunk + 1);
                     cursor.insert(ChunkCursor {
@@ -1288,26 +1311,26 @@ impl Spaces {
                     })
                 }
             };
-            let text = &tree.chunks[chunk].text;
+            let text = tree.chunk_text(chunk, xhtml);
             let passed = bytes_of_chars(&text[at.byte..], base - at.read);
             space |= has_space(&text[at.byte..at.byte + passed]);
             at.byte += passed;
-            at.byte += bytes_of_chars(&text[at.byte..], segment.plain_len);
-            at.read = base + segment.plain_len;
+            at.byte += bytes_of_chars(&text[at.byte..], segment.plain_len());
+            at.read = base + segment.plain_len();
             if space {
-                spaces.dropped.push(segment.plain_start);
+                spaces.dropped.push(segment.start);
             }
         }
         // White space that no written text holds, such as the line end between blocks:
         // only what stands between two written texts is read.
         let (mut at, mut byte) = (0, 0);
-        let ends = texts.map(|s| (s.plain_start, s.plain_end()));
+        let ends = texts.map(|s| (s.plain_start(), s.plain_end()));
         for (start, end) in ends.chain([(usize::MAX, usize::MAX)]) {
             if start > at {
                 let gap = &plain[byte..byte + bytes_of_chars(&plain[byte..], start - at)];
                 for (i, c) in gap.chars().enumerate() {
                     if is_space(c) {
-                        spaces.added.push(at + i);
+                        spaces.added.push((at + i) as u32);
                     }
                 }
                 byte += gap.len();
@@ -1326,11 +1349,11 @@ impl Spaces {
     }
 
     fn drops_before(&self, offset: usize) -> bool {
-        self.dropped.binary_search(&offset).is_ok()
+        self.dropped.binary_search(&(offset as u32)).is_ok()
     }
 
     fn adds(&self, offset: usize) -> bool {
-        self.added.binary_search(&offset).is_ok()
+        self.added.binary_search(&(offset as u32)).is_ok()
     }
 }
 
@@ -1346,6 +1369,11 @@ impl ChapterMap {
     /// この対応が持つ本文。
     pub(crate) fn text(&self) -> Arc<String> {
         Arc::clone(&self.plain.text)
+    }
+
+    /// この対応が持つ章の写し。
+    pub(crate) fn source(&self) -> Arc<Source> {
+        Arc::clone(&self.source)
     }
 
     /// 持っているヒープの見積もり（バイト）。欄を全部並べて取り出し、欄を足したらここが
@@ -1364,6 +1392,8 @@ impl ChapterMap {
                     len: _,
                 },
             spaces: Spaces { dropped, added },
+            // 覚えの項目が数える。
+            source: _,
         } = self;
         size_of::<Self>()
             + tree.heap_bytes()
@@ -1378,8 +1408,11 @@ impl ChapterMap {
     }
 
     /// `text` は、この章の本文を覚えていればそれ。同じ本文を 2 本持たないために、そちらを持つ。
-    fn build(xhtml: &str, href: &str, text: Option<Arc<String>>) -> Self {
-        let (plain, runs) = trace_origins(xhtml, href);
+    /// 章の写しは `known` があればそれを使い、無ければ木と対応を作った後で取る。作る途中の
+    /// 使い捨ての分と重ねないため。
+    fn build(chapter: &Chapter, known: Option<Arc<Source>>, text: Option<Arc<String>>) -> Self {
+        let xhtml = chapter.xhtml.as_str();
+        let (plain, runs) = trace_origins(xhtml, &chapter.href);
         let plain = match text {
             Some(known) => {
                 debug_assert_eq!(*known, plain, "the two readings of a chapter");
@@ -1400,7 +1433,7 @@ impl ChapterMap {
             .elements
             .iter()
             .enumerate()
-            .filter_map(|(element, e)| Some((e.close?, element)))
+            .filter_map(|(element, e)| Some((e.close()?, element)))
             .collect();
         let mut segments: Vec<Segment> = Vec::with_capacity(runs.len());
         let mut cursor = CharCursor::default();
@@ -1418,35 +1451,44 @@ impl ChapterMap {
                             base: from,
                         } = last.kind
                         {
-                            if previous == chunk
+                            if previous as usize == chunk
                                 && last.counted == run.counted
-                                && from + last.plain_len == base
+                                && from as usize + last.plain_len() == base
                                 && last.plain_end() == run.plain_start
                             {
-                                last.plain_len += run.plain_len;
+                                last.len += run.plain_len as u32;
                                 continue;
                             }
                         }
                     }
                     (
-                        SegmentKind::Text { chunk, base },
+                        SegmentKind::Text {
+                            chunk: chunk as u32,
+                            base: base as u32,
+                        },
                         SegmentNode::Text,
                         tree.chunk_order(chunk),
                     )
                 }
                 OriginKind::Added | OriginKind::Anchor => {
                     let (node, order) = if let Some(element) = tree.opened_at(run.src) {
-                        (SegmentNode::Element(element), tree.element_order(element))
+                        (
+                            SegmentNode::Element(element as u32),
+                            tree.element_order(element),
+                        )
                     } else if let Some(&element) = closed.get(&run.src) {
                         // The closing quote of `q` stands behind the element, at the start of
                         // the text that follows. A cell end belongs to the cell.
                         let e = &tree.elements[element];
-                        match e.parent {
+                        match e.parent() {
                             Some(parent) if &*e.name == "q" => (
-                                SegmentNode::After(element),
-                                tree.gap_order(parent, e.step + 1),
+                                SegmentNode::After(element as u32),
+                                tree.gap_order(parent, e.step() + 1),
                             ),
-                            _ => (SegmentNode::Element(element), tree.element_order(element)),
+                            _ => (
+                                SegmentNode::Element(element as u32),
+                                tree.element_order(element),
+                            ),
                         }
                     } else {
                         continue;
@@ -1469,41 +1511,43 @@ impl ChapterMap {
                 kind,
                 node,
                 order,
-                plain_start: run.plain_start,
-                plain_len: run.plain_len,
+                start: run.plain_start as u32,
+                len: run.plain_len as u32,
                 counted: run.counted,
             });
         }
-        debug_assert!(segments
-            .windows(2)
-            .all(|w| w[0].plain_start <= w[1].plain_start));
-        let mut counted: Vec<usize> = (0..segments.len())
-            .filter(|&i| segments[i].counted)
+        debug_assert!(segments.windows(2).all(|w| w[0].start <= w[1].start));
+        let mut counted: Vec<u32> = (0..segments.len() as u32)
+            .filter(|&i| segments[i as usize].counted)
             .collect();
-        let mut by_chunk: Vec<(usize, usize)> = segments
+        let mut by_chunk: Vec<(u32, u32)> = segments
             .iter()
             .enumerate()
             .filter_map(|(i, s)| match s.kind {
-                SegmentKind::Text { chunk, .. } => Some((chunk, i)),
+                SegmentKind::Text { chunk, .. } => Some((chunk, i as u32)),
                 _ => None,
             })
             .collect();
         by_chunk.sort_unstable();
-        let mut by_order: Vec<usize> = (0..segments.len()).collect();
-        by_order.sort_by_key(|&i| segments[i].order);
+        let mut by_order: Vec<u32> = (0..segments.len() as u32).collect();
+        by_order.sort_by_key(|&i| segments[i as usize].order);
         // 覚えに持つので、伸ばしながら作った余りを返す。
         segments.shrink_to_fit();
         counted.shrink_to_fit();
         by_chunk.shrink_to_fit();
         by_order.shrink_to_fit();
+        let spaces = Spaces::of(&tree, xhtml, &segments, &plain);
+        let plain = Plain::new(plain);
+        let source = known.unwrap_or_else(|| Arc::new(Source::of(chapter)));
         Self {
-            spaces: Spaces::of(&tree, &segments, &plain),
-            plain: Plain::new(plain),
+            spaces,
+            plain,
             tree,
             segments,
             counted,
             by_chunk,
             by_order,
+            source,
         }
     }
 
@@ -1556,16 +1600,20 @@ impl ChapterMap {
         self.tree.flattened
     }
 
+    fn segment(&self, index: u32) -> &Segment {
+        &self.segments[index as usize]
+    }
+
     /// The counted segments that start at or in front of `offset`, the nearest first, as far
     /// back as one that could hold `offset` or end at it.
     fn around(&self, offset: usize) -> impl Iterator<Item = &Segment> {
         let after = self
             .counted
-            .partition_point(|&i| self.segments[i].plain_start <= offset);
+            .partition_point(|&i| self.segment(i).plain_start() <= offset);
         self.counted[..after]
             .iter()
             .rev()
-            .map(|&i| &self.segments[i])
+            .map(|&i| self.segment(i))
             .take_while(move |s| s.plain_end() >= offset)
     }
 
@@ -1576,7 +1624,7 @@ impl ChapterMap {
         self.around(char_offset)
             .find(|s| {
                 s.kind == SegmentKind::Synthetic
-                    && s.plain_start < char_offset
+                    && s.plain_start() < char_offset
                     && char_offset < s.plain_end()
             })
             .map(|s| self.path_of(s))
@@ -1585,9 +1633,9 @@ impl ChapterMap {
     /// The components of a segment's chunk or element.
     fn path_of(&self, segment: &Segment) -> Vec<Component> {
         match (segment.node, segment.kind) {
-            (SegmentNode::Element(element), _) => element_components(&self.tree, element),
+            (SegmentNode::Element(element), _) => element_components(&self.tree, element as usize),
             (SegmentNode::After(element), _) => {
-                let mut path = element_components(&self.tree, element);
+                let mut path = element_components(&self.tree, element as usize);
                 if let Some(Component::Step { index, assertion }) = path.last_mut() {
                     *index += 1;
                     *assertion = None;
@@ -1595,10 +1643,10 @@ impl ChapterMap {
                 path
             }
             (SegmentNode::Text, SegmentKind::Text { chunk, .. }) => {
-                let chunk = &self.tree.chunks[chunk];
-                let mut path = element_components(&self.tree, chunk.parent);
+                let chunk = &self.tree.chunks[chunk as usize];
+                let mut path = element_components(&self.tree, chunk.parent());
                 path.push(Component::Step {
-                    index: chunk.step,
+                    index: chunk.step(),
                     assertion: None,
                 });
                 path
@@ -1625,7 +1673,7 @@ impl ChapterMap {
     /// The odd step behind the last element child of the body (of the root, where the
     /// chapter's text is not in a child of it).
     fn end_of_body(&self) -> Option<Vec<Component>> {
-        let last = self.counted.last().map(|&i| &self.segments[i])?;
+        let last = self.counted.last().map(|&i| self.segment(i))?;
         let mut path = self.path_of(last);
         path.truncate(1);
         let (body, mut components) = match path.first() {
@@ -1649,9 +1697,9 @@ impl ChapterMap {
         // Prefer a text segment containing the offset.
         if let Some(segment) = self
             .around(offset)
-            .find(|s| s.is_text() && offset < s.plain_end() && offset >= s.plain_start)
+            .find(|s| s.is_text() && offset < s.plain_end() && offset >= s.plain_start())
         {
-            return self.text_components(segment, offset - segment.plain_start);
+            return self.text_components(segment, offset - segment.plain_start());
         }
         // Offset at a segment end (including block separators and
         // synthetic characters): end of the preceding text.
@@ -1659,12 +1707,12 @@ impl ChapterMap {
             .around(offset)
             .find(|s| s.is_text() && s.plain_end() == offset)
         {
-            return self.text_components(segment, segment.plain_len);
+            return self.text_components(segment, segment.plain_len());
         }
         // Inside the value a form control shows: the control itself. (A position inside a
         // formula moves on to what follows it.)
         if let Some(segment) = self.around(offset).find(|s| {
-            s.kind == SegmentKind::Value && offset > s.plain_start && offset < s.plain_end()
+            s.kind == SegmentKind::Value && offset > s.plain_start() && offset < s.plain_end()
         }) {
             return self.path_of(segment);
         }
@@ -1672,16 +1720,16 @@ impl ChapterMap {
         // next segment's start, else the last segment.
         let next = self
             .counted
-            .partition_point(|&i| self.segments[i].plain_start < offset);
+            .partition_point(|&i| self.segment(i).plain_start() < offset);
         // An element's path leads to the first character in it, so the end of a table cell
         // or a break behind other content of its element would lead back: such a segment
         // is passed over for the next one.
         let passed = next
             .checked_sub(1)
-            .map(|previous| self.segments[self.counted[previous]].order);
+            .map(|previous| self.segment(self.counted[previous]).order);
         let ahead = self.counted[next..]
             .iter()
-            .map(|&i| &self.segments[i])
+            .map(|&i| self.segment(i))
             .find(|s| s.is_text() || passed.is_none_or(|passed| passed < s.order));
         if let Some(segment) = ahead {
             return if segment.is_text() {
@@ -1696,8 +1744,10 @@ impl ChapterMap {
                 return end;
             }
         }
-        match self.counted.last().map(|&i| &self.segments[i]) {
-            Some(segment) if segment.is_text() => self.text_components(segment, segment.plain_len),
+        match self.counted.last().map(|&i| self.segment(i)) {
+            Some(segment) if segment.is_text() => {
+                self.text_components(segment, segment.plain_len())
+            }
             Some(segment) => self.path_of(segment),
             None => Vec::new(),
         }
@@ -1749,8 +1799,9 @@ impl ChapterMap {
         // A chunk can be read as several segments; take the one that holds the offset, or the
         // last one that starts in front of it.
         if let CountNode::Chunk(chunk) = walked.node {
+            let chunk = chunk as u32;
             let from = self.by_chunk.partition_point(|&(c, _)| c < chunk);
-            let text = &self.tree.chunks[chunk].text;
+            let text = self.tree.chunk_text(chunk as usize, self.source.xhtml());
             let within = utf16.map_or(0, |utf16| plain_within_text(text, utf16));
             let mut picked: Option<(&Segment, usize, usize)> = None;
             let mut inside_text = false;
@@ -1758,15 +1809,16 @@ impl ChapterMap {
                 .iter()
                 .take_while(|&&(c, _)| c == chunk)
             {
-                let segment = &self.segments[i];
+                let segment = self.segment(i);
                 let SegmentKind::Text { base, .. } = segment.kind else {
                     continue;
                 };
+                let base = base as usize;
                 if picked.is_none() || base <= within {
-                    let inside = within.saturating_sub(base).min(segment.plain_len);
+                    let inside = within.saturating_sub(base).min(segment.plain_len());
                     picked = Some((segment, base, inside));
-                    inside_text = base <= within && within <= base + segment.plain_len;
-                    if within <= base + segment.plain_len {
+                    inside_text = base <= within && within <= base + segment.plain_len();
+                    if within <= base + segment.plain_len() {
                         break;
                     }
                 }
@@ -1774,12 +1826,12 @@ impl ChapterMap {
             if let Some((segment, base, inside)) = picked {
                 // 指す字が、この区切りの本文の字（数える字）か。
                 let counts_it =
-                    segment.counted && base <= within && within < base + segment.plain_len;
+                    segment.counted && base <= within && within < base + segment.plain_len();
                 // An offset past the text, or between the two halves of a surrogate
                 // pair, is not a place of the text.
                 let written_length = utf16.is_none_or(|u| is_boundary(text, u));
                 return Followed {
-                    offset: (segment.plain_start + inside).min(self.plain.len),
+                    offset: (segment.plain_start() + inside).min(self.plain.len),
                     at_break: utf16.is_some()
                         && counts_it
                         && matches!(text.chars().nth(within), Some('\n' | '\t')),
@@ -1797,7 +1849,7 @@ impl ChapterMap {
         let segment = self
             .counted
             .iter()
-            .map(|&i| &self.segments[i])
+            .map(|&i| self.segment(i))
             .find(|s| s.order >= walked.order);
         let exact = match (walked.node, segment) {
             (CountNode::Element(element), Some(segment)) => {
@@ -1806,7 +1858,7 @@ impl ChapterMap {
             _ => false,
         };
         Followed {
-            offset: segment.map_or(self.plain.len, |s| s.plain_start.min(self.plain.len)),
+            offset: segment.map_or(self.plain.len, |s| s.plain_start().min(self.plain.len)),
             at_break: false,
             found,
             exact,
@@ -1919,13 +1971,13 @@ impl ChapterMap {
         let last = self.tree.element_end_order(element);
         let from = self
             .by_order
-            .partition_point(|&i| self.segments[i].order < first);
+            .partition_point(|&i| self.segment(i).order < first);
         let inside = self.by_order[from..]
             .iter()
-            .map(|&i| &self.segments[i])
+            .map(|&i| self.segment(i))
             .take_while(|s| s.order <= last);
         inside
-            .map(|s| (s.plain_start, s.plain_end()))
+            .map(|s| (s.plain_start(), s.plain_end()))
             .reduce(|(start, end), (a, b)| (start.min(a), end.max(b)))
             .unwrap_or((0, 0))
     }
@@ -1935,8 +1987,8 @@ impl ChapterMap {
         let mut components = self.path_of(segment);
         if let SegmentKind::Text { chunk, base } = segment.kind {
             components.push(Component::Offset(utf16_offset_for_plain(
-                &self.tree.chunks[chunk].text,
-                base + plain_within,
+                self.tree.chunk_text(chunk as usize, self.source.xhtml()),
+                base as usize + plain_within,
             )));
         }
         components
@@ -2241,6 +2293,24 @@ mod tests {
         book.chapter_cfi(position.chapter_index)
             .ok()?
             .cfi_with_text(position.char_offset, context_chars)
+    }
+
+    #[test]
+    fn the_map_of_a_chapter_full_of_ruby_stays_within_a_multiple_of_the_xhtml() {
+        let paragraph = format!("<p>{}</p>\n", "<ruby>漢<rt>かん</rt></ruby>".repeat(20));
+        let xhtml = format!(
+            "<html><head><title>t</title></head><body>{}</body></html>",
+            paragraph.repeat(200)
+        );
+        let chapter = crate::book::Chapter {
+            href: "c.xhtml".into(),
+            xhtml,
+            ..Default::default()
+        };
+        let map = ChapterMap::build(&chapter, None, None);
+        // 章の写しと本文も合わせて、覚えに置く 1 章分。
+        let held = chapter.xhtml.len() + map.heap_bytes();
+        assert!(held <= 15 * chapter.xhtml.len(), "{held}");
     }
 
     fn kind_of(book: &Book, cfi: &str) -> ErrorKind {
