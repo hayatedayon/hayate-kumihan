@@ -89,6 +89,8 @@ The pixels of an image, SVG included, are made when a page is drawn, not when it
 If you write your own renderer, make the pixels of an SVG by passing the size on screen to `decode_at`, and reuse them under `cache_key` and that size.
 `ImageHandle::decode` of a raster image of a book also makes the pixels on every call, so keep them in the same way.
 The pixels you get may be smaller than the size you asked for, so read their width and height.
+A renderer that draws characters as paths instead of pixels gets the outline of a glyph from `Fonts::glyph_outline` and fills it where `GlyphPlacement::outline_transform` puts it on the page.
+A glyph made of colour layers or a bitmap has no outline and gives `GlyphError::NoOutline`, so draw it with the pixels of `Fonts::glyph_image`.
 The reference renderer keeps the pixels; empty them with `clear_image_cache` when you close a book.
 Call `preload` to make the images of the next page before it is drawn.
 To make them on another thread without making the drawing wait, call `plan_preload`, `PreloadPlan::decode` and `keep_preloaded` in turn.

@@ -89,6 +89,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 描画器を自分で書くときは、SVG の画素は `decode_at` に表示の大きさを渡して作り、`cache_key` と大きさを鍵にして使い回してください。
 本のラスター画像の `ImageHandle::decode` も呼ぶたびに画素を作るので、同じように覚えてください。
 返る画素は頼んだ大きさより小さいことがあるので、返った大きさを読んでください。
+字を画素ではなく道形で描く描画器は、`Fonts::glyph_outline` で字形の輪郭を取り、`GlyphPlacement::outline_transform` でページの位置へ移して塗ります。
+色の層や画像でできた字形には輪郭が無く `GlyphError::NoOutline` が返るので、`Fonts::glyph_image` の画素で描いてください。
 参照の描画器は画素を覚えるので、本を閉じるときは `clear_image_cache` で空にできます。
 次のページの画像は、`preload` を呼ぶと描画の前に作れます。
 描画を待たせずに別のスレッドで作るときは、`plan_preload`、`PreloadPlan::decode`、`keep_preloaded` の順に呼びます。

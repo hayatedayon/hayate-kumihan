@@ -224,6 +224,7 @@ FontWeight | struct | (pub u16)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 Fonts | struct | {  ..private }
     traits: Clone, Debug
+    .glyph_outline:fn(self: &Self, glyph: &GlyphPlacement) -> Result<Option<GlyphOutline>, GlyphError>
     .glyph_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .clear_glyph_cache:fn(self: &Self)
     .font_data:fn(self: &Self, id: FontId) -> Option<FontData>
@@ -233,7 +234,7 @@ Format | enum [non_exhaustive] | { Epub, Aozora, Html, Markdown, Fb2, Mobi, Kfx,
     .from_extension:fn(extension: &str) -> Result<Format>
 GenericFamily | enum [non_exhaustive] | { Serif, SansSerif, Monospace, Cursive, Fantasy }
     traits: Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
-GlyphError | enum [non_exhaustive] | { InvalidScale, UnknownFont, TooLarge, Failed }
+GlyphError | enum [non_exhaustive] | { InvalidScale, UnknownFont, TooLarge, Failed, NoOutline }
     traits: Clone, Copy, Debug, Display, Eq, Error, PartialEq, StructuralPartialEq
 GlyphFlags | struct | (_)
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
@@ -256,6 +257,10 @@ GlyphMut | struct | {  ..private }
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
 GlyphOrientation | enum [non_exhaustive] | { Upright, Sideways }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+GlyphOutline | struct | {  ..private }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    .commands:fn(self: &Self) -> &[PathCommand]
+    .bounds:fn(self: &Self) -> Rect
 GlyphPlacement | struct | {  ..private }
     traits: Clone, Debug
     .font:fn(self: &Self) -> FontId
@@ -270,6 +275,7 @@ GlyphPlacement | struct | {  ..private }
     .text_range:fn(self: &Self) -> TextRange
     .source_char:fn(self: &Self) -> char
     .image_position:fn(self: &Self, image: &GlyphImage) -> Point
+    .outline_transform:fn(self: &Self, outline: &GlyphOutline) -> Transform
     .effects:fn(self: &Self) -> &DisplayEffects
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
 GlyphRole | enum [non_exhaustive] | { Base, Annotation }
@@ -493,6 +499,8 @@ Pagination | struct | {  ..private }
     .chapter_page_range:fn(self: &Self, chapter_index: usize) -> Option<Range<usize>>
     .page_for_position:fn(self: &Self, position: BookPosition) -> Option<usize>
     .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
+PathCommand | enum [non_exhaustive] | { MoveTo(Point), LineTo(Point), QuadTo(Point, Point), CurveTo(Point, Point, Point), Close }
+    traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
 Point | struct | { x: f32, y: f32 }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
 Progress | struct [non_exhaustive] | { done: usize, total: usize, chapter_index: usize }
@@ -802,6 +810,7 @@ display::GlyphPlacement | struct | {  ..private }
     .text_range:fn(self: &Self) -> TextRange
     .source_char:fn(self: &Self) -> char
     .image_position:fn(self: &Self, image: &GlyphImage) -> Point
+    .outline_transform:fn(self: &Self, outline: &GlyphOutline) -> Transform
     .effects:fn(self: &Self) -> &DisplayEffects
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
 display::GlyphRole | enum [non_exhaustive] | { Base, Annotation }
@@ -968,10 +977,11 @@ fonts::FontWeight | struct | (pub u16)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 fonts::Fonts | struct | {  ..private }
     traits: Clone, Debug
+    .glyph_outline:fn(self: &Self, glyph: &GlyphPlacement) -> Result<Option<GlyphOutline>, GlyphError>
     .glyph_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .clear_glyph_cache:fn(self: &Self)
     .font_data:fn(self: &Self, id: FontId) -> Option<FontData>
-fonts::GlyphError | enum [non_exhaustive] | { InvalidScale, UnknownFont, TooLarge, Failed }
+fonts::GlyphError | enum [non_exhaustive] | { InvalidScale, UnknownFont, TooLarge, Failed, NoOutline }
     traits: Clone, Copy, Debug, Display, Eq, Error, PartialEq, StructuralPartialEq
 fonts::GlyphFlags | struct | (_)
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
@@ -989,10 +999,16 @@ fonts::GlyphImage | struct [non_exhaustive] | { kind: GlyphImageKind, left: i32,
     .data:fn(self: &Self) -> &[u8]
 fonts::GlyphImageKind | enum [non_exhaustive] | { Mask, Color }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+fonts::GlyphOutline | struct | {  ..private }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    .commands:fn(self: &Self) -> &[PathCommand]
+    .bounds:fn(self: &Self) -> Rect
 fonts::LayoutEnvironmentKey | struct | (_)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 fonts::MAX_SCALE | constant | f32
 fonts::MIN_SCALE | constant | f32
+fonts::PathCommand | enum [non_exhaustive] | { MoveTo(Point), LineTo(Point), QuadTo(Point, Point), CurveTo(Point, Point, Point), Close }
+    traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
 formats | mod | 
 formats::Format | enum [non_exhaustive] | { Epub, Aozora, Html, Markdown, Fb2, Mobi, Kfx, Pdb, Pdf, Cbz, Cb7, Cbt, Mhtml, Warc, Webpub, Fbz, Rst, Org, AsciiDoc, Tex, Rtf, Docx, Odt, Xps, Zip }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq

@@ -19,7 +19,10 @@ use swash::zeno::{Command, Format, Mask, Origin, PathData, Scratch, Transform, V
 mod cblc;
 mod color_bitmap;
 mod generic;
+mod outline;
 mod system;
+
+pub use outline::{GlyphOutline, PathCommand};
 
 pub(crate) use generic::resolve_generic_families;
 pub(crate) use system::{system_locale_and_db, Face, Font, FontSystem};
@@ -245,7 +248,8 @@ pub(crate) fn is_valid_scale(scale: f32) -> bool {
     (MIN_SCALE..=MAX_SCALE).contains(&scale)
 }
 
-/// Why [`Fonts::glyph_image`] could not draw a glyph. A glyph with nothing to
+/// Why [`Fonts::glyph_image`] could not draw a glyph, or
+/// [`Fonts::glyph_outline`] could not give its outline. A glyph with nothing to
 /// draw (a space) is not an error: that is `Ok(None)`.
 ///
 /// New reasons may be added in a minor release, so a `match` needs a
@@ -264,6 +268,9 @@ pub enum GlyphError {
     /// The font could not draw the glyph: its data cannot be read, or the
     /// font code failed on it.
     Failed,
+    /// The glyph is drawn from colour layers or a bitmap, so it has no outline
+    /// to give. Only [`Fonts::glyph_outline`] returns it.
+    NoOutline,
 }
 
 impl fmt::Display for GlyphError {
@@ -273,6 +280,7 @@ impl fmt::Display for GlyphError {
             Self::UnknownFont => "the font of the glyph is not loaded",
             Self::TooLarge => "the glyph is too large to draw",
             Self::Failed => "the font could not draw the glyph",
+            Self::NoOutline => "the glyph has no outline",
         })
     }
 }
@@ -628,6 +636,27 @@ impl RenderFont {
             key: self.key,
         }
     }
+}
+
+/// The face `id` as swash needs it, remembered. `Ok(None)` for a face that cannot be read.
+///
+/// A face that is not in the database any more (a book font that was released) is not
+/// remembered, so nothing stays behind for a face that has gone.
+fn render_font<'a>(
+    system: &mut FontSystem,
+    render_fonts: &'a mut HashMap<fontdb::ID, Option<RenderFont>>,
+    id: fontdb::ID,
+) -> std::result::Result<Option<&'a RenderFont>, GlyphError> {
+    Ok(match render_fonts.entry(id) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut().as_ref(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let font = RenderFont::new(system, id);
+            if font.is_none() && system.db().face(id).is_none() {
+                return Err(GlyphError::UnknownFont);
+            }
+            entry.insert(font).as_ref()
+        }
+    })
 }
 
 /// The loaded face and its index in the font file. A face that is read from a file is mapped into
@@ -1619,18 +1648,7 @@ impl Fonts {
         }
         #[cfg(test)]
         crate::book::fault::check("glyph");
-        // A face that is not in the database any more (a book font that was released) is not
-        // remembered, so nothing stays behind for a face that has gone.
-        let font = match render_fonts.entry(key.font_id) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut().as_ref(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let font = RenderFont::new(system, key.font_id);
-                if font.is_none() && system.db().face(key.font_id).is_none() {
-                    return Err(GlyphError::UnknownFont);
-                }
-                entry.insert(font).as_ref()
-            }
-        };
+        let font = render_font(system, render_fonts, key.font_id)?;
         // Size the glyph before drawing it: the image is allocated whole, and an allocation
         // that fails ends the process, which no guard can stop. An outline is sized from its
         // points; a colour bitmap sizes itself before it is decoded.
