@@ -241,6 +241,7 @@ mod open_warnings_tests;
 mod orientation_tests;
 #[cfg(feature = "epub")]
 mod package;
+mod pagination;
 #[cfg(feature = "pdf")]
 mod pdf;
 #[cfg(feature = "pdf")]
@@ -534,8 +535,9 @@ pub use control::{CancelToken, LayoutControl, Progress};
 pub use location::{
     BookPosition, BookRange, ChapterRange, CharOffset, TextRange, Utf16Offset, VALUE_FORMAT,
 };
+pub use pagination::Pagination;
 pub use search::{HitVisibility, SearchHit, SearchOptions};
-pub use session::{BookSession, Layout, PageLayout};
+pub use session::{BookSession, Layout, PageLayout, Paginated};
 pub use stats::EngineStats;
 /// fuzz の的の入口。fuzz のビルドのほかには無い。
 #[cfg(fuzzing)]

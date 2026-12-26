@@ -16,7 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use hayate_kumihan::display::{DisplayItem, GlyphOrientation, GlyphRole, Page};
-use hayate_kumihan::{Engine, Format, OpenOptions};
+use hayate_kumihan::{BookSession, Engine, Format, LayoutSettings, OpenOptions};
 
 use crate::synth::{cases, Case, TEST_FONT};
 use crate::{
@@ -99,8 +99,8 @@ pub(crate) fn describe_page(index: usize, page: &Page) -> Vec<String> {
     lines
 }
 
-/// 合成の本 1 冊を組み、基準のファイルの中身（行ごとに `\n`）を返す。
-pub(crate) fn render_case(case: &Case) -> Result<String, String> {
+/// 合成の本 1 冊を開き、基準を組むときの設定を作る。
+fn open_case(case: &Case) -> Result<(BookSession, LayoutSettings), String> {
     let mut engine = Engine::builder().system_fonts(false).build();
     let font = engine
         .load_user_font_bytes(TEST_FONT)
@@ -108,7 +108,7 @@ pub(crate) fn render_case(case: &Case) -> Result<String, String> {
     let book = OpenOptions::default()
         .open_bytes(&case.epub, Format::Epub)
         .map_err(|e| format!("本を開けない: {e:?}"))?;
-    let mut session = engine
+    let session = engine
         .session(book)
         .map_err(|e| format!("本を開けない: {e:?}"))?;
     let mut settings = base_settings(case.mode);
@@ -118,6 +118,12 @@ pub(crate) fn render_case(case: &Case) -> Result<String, String> {
         settings.margin = Some(page.margin);
     }
     settings.font_family = font.families[0].clone();
+    Ok((session, settings))
+}
+
+/// 合成の本 1 冊を組み、基準のファイルの中身（行ごとに `\n`）を返す。
+pub(crate) fn render_case(case: &Case) -> Result<String, String> {
+    let (mut session, settings) = open_case(case)?;
     let pages = layout_pages(&mut session, &settings, case.kind)?;
     FORCE_FONT_NAMES.with(|f| f.set(true));
     FONT_NAMES.with(|f| *f.borrow_mut() = Some((session.fonts().clone(), HashMap::new())));
@@ -408,6 +414,7 @@ pub(crate) fn run(args: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hayate_kumihan::LayoutControl;
 
     /// 合成の本を組んだ結果が、リポジトリの基準と同じであること。違えば、どのページのどの項目かが出る。
     #[test]
@@ -421,6 +428,25 @@ mod tests {
     fn a_layout_is_the_same_every_time() {
         for case in cases() {
             assert_eq!(render_case(&case), render_case(&case), "{}", case.name);
+        }
+    }
+
+    /// 基準の本の全部で、`paginate` の境と警告が `layout` と同じ。
+    #[test]
+    fn paginate_gives_the_page_ranges_of_a_layout() {
+        for case in cases() {
+            let (mut session, settings) = open_case(&case).expect(&case.name);
+            let layout = session.layout(&settings).expect(&case.name);
+            let paginated = session
+                .paginate(&settings, LayoutControl::new())
+                .expect(&case.name);
+            let pagination = &paginated.pagination;
+            let counted: Vec<_> = (0..pagination.page_count())
+                .map(|i| pagination.page_range(i).expect("範囲内"))
+                .collect();
+            let laid_out: Vec<_> = layout.pages.iter().map(|p| p.range()).collect();
+            assert_eq!(counted, laid_out, "{}", case.name);
+            assert_eq!(paginated.warnings, layout.warnings, "{}", case.name);
         }
     }
 

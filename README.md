@@ -23,6 +23,7 @@ WebView は使わず、ネットワークにも出ません。
 - 欧文の長い語は本の CSS の `hyphens` に従って行末で分けられ、指定の無い本の扱いは `LayoutSettings` の `hyphenation` で選べます。
 - 全文検索、見開きと進み具合の計算、EPUB CFI で位置を表せることなど、読書アプリが頼る機能を備えます。検索で `SearchOptions` の `readings` を有効にすると、ルビの読みでも本を探せます。
 - 組版は別のスレッドから取り消せて、章ごとの進み具合も受け取れます（`layout_with` などの `_with` の付くメソッド）。
+- 総ページ数や各ページの本文の範囲だけが要るときは、`BookSession::paginate` を呼ぶと、ページの中身を手元に残さずに求められます。
 - `linear="no"` の章（注釈など）は、既定では本の流れと検索から外します。`LayoutSettings` と `SearchOptions` の `non_linear` に `NonLinear::InFlow` を渡すと、全章を spine の順に流れへ入れ、検索の対象にも含めます。
 - 表示リストを描く参照の描画器（tiny-skia）と、確認用の CLI も同梱しています。
 
