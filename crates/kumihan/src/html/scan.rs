@@ -319,23 +319,28 @@ pub(super) fn local_name_slice(tag: &str) -> &str {
 
 /// Split a raw tag body into (prefix, local name), lowercased.
 /// `epub:switch` -> (`Some("epub")`, `"switch"`); hyphenated
-/// custom-element names keep their hyphens.
-pub(crate) fn tag_qname(tag: &str) -> (Option<String>, String) {
-    let mut qname: String = tag
-        .trim_start_matches('/')
-        .chars()
-        .take_while(|&c| is_name_char(c))
-        .collect();
-    qname.make_ascii_lowercase();
+/// custom-element names keep their hyphens. 大文字が無ければ `tag` の一部を借りて返し、
+/// 文字列を作らない。
+pub(crate) fn tag_qname(tag: &str) -> (Option<Cow<'_, str>>, Cow<'_, str>) {
+    let qname = qname_slice(tag);
     match qname.split_once(':') {
-        Some((prefix, local)) => (Some(prefix.to_string()), local.to_string()),
-        None => (None, qname),
+        Some((prefix, local)) => (Some(lowercased(prefix)), lowercased(local)),
+        None => (None, lowercased(qname)),
+    }
+}
+
+/// ASCII の小文字にした名前。大文字が無ければ借りる。
+fn lowercased(name: &str) -> Cow<'_, str> {
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
     }
 }
 
 /// Local name of a raw tag body (see [`tag_qname`]).
-pub(crate) fn tag_local_name(tag: &str) -> String {
-    tag_qname(tag).1
+pub(crate) fn tag_local_name(tag: &str) -> Cow<'_, str> {
+    lowercased(local_name_slice(tag))
 }
 
 pub(crate) const EPUB_OPS_NS: &str = "http://www.idpf.org/2007/ops";
@@ -498,5 +503,100 @@ mod attribute_reader_tests {
         assert!(matches!(tag_attr("p a=\"&lt;\"", "a"), Some(Cow::Owned(v)) if v == "<"));
         assert_eq!(tag_attr("p a='x", "a"), None);
         assert_eq!(tag_attr("p a", "a"), None);
+    }
+}
+
+#[cfg(test)]
+mod tag_name_tests {
+    use std::borrow::Cow;
+
+    use super::{tag_local_name, tag_qname};
+
+    /// 名前を作り直す前と同じ結果になる、手本。
+    fn expected(tag: &str) -> (Option<String>, String) {
+        let name = tag.trim_start_matches('/');
+        let end = name
+            .find(|c: char| !(c.is_ascii_alphanumeric() || "-_:.".contains(c)))
+            .unwrap_or(name.len());
+        match name[..end].split_once(':') {
+            Some((prefix, local)) => (
+                Some(prefix.to_ascii_lowercase()),
+                local.to_ascii_lowercase(),
+            ),
+            None => (None, name[..end].to_ascii_lowercase()),
+        }
+    }
+
+    #[test]
+    fn names_are_lowercased_and_borrowed_when_already_lowercase() {
+        let long = "a".repeat(100_000);
+        let upper = "A".repeat(100_000);
+        let tags = [
+            "p",
+            "/p",
+            "P class=\"x\"",
+            "BR/",
+            "epub:switch",
+            "EPUB:Switch",
+            "epub:CASE x",
+            "svg:image",
+            "a:b:C",
+            ":a",
+            "a:",
+            "my-element",
+            "",
+            "/",
+            "//Div",
+            " p",
+            "p<q",
+            "朝",
+            "p朝",
+            "!DOCTYPE html",
+            "?xml version",
+            long.as_str(),
+            upper.as_str(),
+        ];
+        for tag in tags {
+            let (prefix, local) = tag_qname(tag);
+            let found = (prefix.as_deref().map(str::to_string), local.to_string());
+            assert_eq!(found, expected(tag), "{tag:.40}");
+            assert_eq!(tag_local_name(tag), expected(tag).1, "{tag:.40}");
+            let named = tag.trim_start_matches('/');
+            let has_upper = named
+                .find(|c: char| !(c.is_ascii_alphanumeric() || "-_:.".contains(c)))
+                .map_or(named, |end| &named[..end])
+                .bytes()
+                .any(|b| b.is_ascii_uppercase());
+            if !has_upper {
+                assert!(matches!(local, Cow::Borrowed(_)), "{tag:.40}");
+                assert!(!matches!(prefix, Some(Cow::Owned(_))), "{tag:.40}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_case_of_tag_names_does_not_change_what_is_read() {
+        let lower = "<html><body><h1 id=\"a\">題</h1><p>朝の<ruby>海<rt>うみ</rt></ruby></p>\
+                     <table><tr><td>x</td></tr></table><pre>a\nb</pre><p>閉じない<b>太字</p></body></html>";
+        let mut upper = String::new();
+        let mut in_name = false;
+        for c in lower.chars() {
+            if in_name && !(c.is_ascii_alphanumeric() || c == '/') {
+                in_name = false;
+            }
+            upper.push(if in_name { c.to_ascii_uppercase() } else { c });
+            in_name |= c == '<';
+        }
+        assert!(upper.contains("<TABLE>") && upper.contains("</RUBY>"));
+        let read = |xhtml: &str| {
+            let chapter = crate::Chapter {
+                href: "a.xhtml".into(),
+                xhtml: xhtml.into(),
+                ..Default::default()
+            };
+            crate::book::chapter_plain_text(&chapter)
+        };
+        assert_eq!(read(&upper), read(lower));
+        assert!(read(lower).contains('海'));
     }
 }

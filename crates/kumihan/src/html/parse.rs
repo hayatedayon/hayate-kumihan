@@ -19,9 +19,9 @@ pub(crate) const HTML_REBUILD_MAX_ROWS: usize = 4096;
 pub(crate) const HTML_REBUILD_MAX_HEAP_BYTES: usize = 4 << 20;
 
 /// 開いている要素。`id` は表の行（軽い読みでは使わない）、`tag` は閉じタグの突き合わせに使う。
-struct Open {
+struct Open<'a> {
     id: ElemId,
-    tag: String,
+    tag: Cow<'a, str>,
     /// 開いたときの、組み立て中の行内の数。閉じるまでに増えなければ、字の無い要素。
     inlines: usize,
     /// 開いたときの段落の数。ブロックを包む要素は、行内の数が同じでも字が無いとは限らない。
@@ -463,7 +463,7 @@ pub(crate) fn root_elements(xhtml: &str) -> [ElemRef; 2] {
             continue;
         }
         let name = tag_local_name(tag);
-        let at = match name.as_str() {
+        let at = match &*name {
             "html" => 0,
             "body" => 1,
             _ => continue,
@@ -526,7 +526,7 @@ pub(crate) fn parse_chapter_traced(
     let mut picture_source: Option<String> = None;
     // `media` の無い最初の `source`。画像があるかは、どの画面の読みでもこちらで決める。
     let mut picture_plain: Option<String> = None;
-    let mut cur_tag = "body".to_string();
+    let mut cur_tag = Cow::Borrowed("body");
     let mut cur_class: Option<String> = None;
     // 経路の要素は章の表（`elems`）の行で持つ。`html` と `body` はいつも先頭の 2 行。
     // 軽い読み（ブロックを作らない設定）は、行を作らず、開いている要素のタグだけを覚える。
@@ -553,14 +553,14 @@ pub(crate) fn parse_chapter_traced(
     let mut stack: Vec<Open> = vec![
         Open {
             id: html_row,
-            tag: "html".to_string(),
+            tag: Cow::Borrowed("html"),
             inlines: 0,
             blocks: 0,
             ruby_mark: None,
         },
         Open {
             id: body_row,
-            tag: "body".to_string(),
+            tag: Cow::Borrowed("body"),
             inlines: 0,
             blocks: 0,
             ruby_mark: None,
@@ -808,7 +808,7 @@ pub(crate) fn parse_chapter_traced(
             }
             continue;
         }
-        if SKIP_TAGS.contains(&name.as_str()) {
+        if SKIP_TAGS.contains(&&*name) {
             if closing {
                 skip_depth = skip_depth.saturating_sub(1);
             } else if !self_closing {
@@ -819,7 +819,7 @@ pub(crate) fn parse_chapter_traced(
         if skip_depth > 0 {
             continue;
         }
-        after_pre_start = !closing && !self_closing && starts_preformatted(name.as_str());
+        after_pre_start = !closing && !self_closing && starts_preformatted(&name);
         let cur_seq = if closing {
             None
         } else {
@@ -833,7 +833,7 @@ pub(crate) fn parse_chapter_traced(
             if let Some(outermost) = ruby.first() {
                 let outer = &stack[..outermost.depth.min(stack.len())];
                 if !closing
-                    && closes_ruby_at_block(&name, outer.iter().map(|o| o.tag.as_str()), || {
+                    && closes_ruby_at_block(&name, outer.iter().map(|o| &*o.tag), || {
                         ruby_ends.has_end(outermost.start)
                     })
                 {
@@ -861,14 +861,14 @@ pub(crate) fn parse_chapter_traced(
                     .map(|t| t.to_string())
                     .collect();
                 if !types.is_empty() {
-                    let (block_idx, inline_idx) = if BLOCK_TAGS.contains(&name.as_str()) {
+                    let (block_idx, inline_idx) = if BLOCK_TAGS.contains(&&*name) {
                         (blocks.len() + usize::from(!current.is_empty()), 0)
                     } else {
                         (blocks.len(), current.len())
                     };
                     semantic_marks.push((
                         types,
-                        name.clone(),
+                        name.to_string(),
                         attrs.id().map(Cow::into_owned),
                         block_idx,
                         inline_idx,
@@ -879,7 +879,7 @@ pub(crate) fn parse_chapter_traced(
         if opts.mark_headings
             && !closing
             && !self_closing
-            && matches!(name.as_str(), "h1" | "h2" | "h3")
+            && matches!(&*name, "h1" | "h2" | "h3")
             && heading_marks.len() < MAX_ANCHORS
         {
             heading_marks.push((
@@ -890,7 +890,7 @@ pub(crate) fn parse_chapter_traced(
 
         if !closing && anchor_marks.len() < MAX_ANCHORS {
             if let Some(id) = attrs.id().map(Cow::into_owned) {
-                if BLOCK_TAGS.contains(&name.as_str()) {
+                if BLOCK_TAGS.contains(&&*name) {
                     // The id is on the block being opened; the pending
                     // inlines still belong to the previous block, which
                     // flushes first when non-empty.
@@ -1041,7 +1041,7 @@ pub(crate) fn parse_chapter_traced(
                 ..ElemRef::default()
             }
         };
-        let is_void = VOID_ELEMENTS.contains(&name.as_str()) || self_closing;
+        let is_void = VOID_ELEMENTS.contains(&&*name) || self_closing;
 
         // 閉じタグが指す、開いていた要素の行（`td`・`th` の閉じタグだけが使う）。
         let popped = if closing && opts.build_blocks {
@@ -1052,19 +1052,16 @@ pub(crate) fn parse_chapter_traced(
         // 行内の文脈に、いまの鎖の末尾の次の要素として足す行（`q`・`video`・`img` など）が要るタグ。
         // 開いた要素は、積む行のほかに、同じ中身のもう 1 行を鎖の末尾に足す。
         let adds_row = matches!(
-            name.as_str(),
+            &*name,
             "img" | "image" | "hr" | "wbr" | "q" | "video" | "input"
-        ) || (closing && matches!(name.as_str(), "td" | "th"));
+        ) || (closing && matches!(&*name, "td" | "th"));
         // 字の無い行内の要素は行内に何も残さないので、生成した内容を出せるように、空の字を置く。
         let marks_empty = opts.mark_empty
             && ruby.is_empty()
             && !adds_row
             && !is_void_tag(&name)
-            && !BLOCK_TAGS.contains(&name.as_str())
-            && !matches!(
-                name.as_str(),
-                "ruby" | "rt" | "rp" | "rtc" | "html" | "body"
-            )
+            && !BLOCK_TAGS.contains(&&*name)
+            && !matches!(&*name, "ruby" | "rt" | "rp" | "rtc" | "html" | "body")
             && stack.get(1).is_some_and(|o| o.tag == "body");
         if marks_empty && closing {
             if let Some(open) = stack.last().filter(|o| o.tag == name) {
@@ -1089,7 +1086,7 @@ pub(crate) fn parse_chapter_traced(
         }
         if opts.mark_empty && opts.build_blocks && self_closing && !is_void_tag(&name) {
             if let Some(open) = ruby.last_mut() {
-                if !matches!(name.as_str(), "ruby" | "rt" | "rp" | "rtc" | "rb") {
+                if !matches!(&*name, "ruby" | "rt" | "rp" | "rtc" | "rb") {
                     let rt = open.in_rt;
                     let at = open.len(rt);
                     let ctx = context(&elems, &stack, chapter_href);
@@ -1137,8 +1134,8 @@ pub(crate) fn parse_chapter_traced(
             // 要素の指定と `::before`・`::after` を、後ろの字に当てないため。
             if current.is_empty()
                 && popped == Some(cur_elem)
-                && !BLOCK_TAGS.contains(&name.as_str())
-                && !matches!(name.as_str(), "td" | "th" | "tbody" | "thead" | "tfoot")
+                && !BLOCK_TAGS.contains(&&*name)
+                && !matches!(&*name, "td" | "th" | "tbody" | "thead" | "tfoot")
             {
                 cur_elem = stack.last().map_or(html_row, |o| o.id);
             }
@@ -1170,13 +1167,10 @@ pub(crate) fn parse_chapter_traced(
                 ElemId::default()
             };
             let mut ruby_mark = None;
-            if opts.mark_empty
-                && opts.build_blocks
-                && !matches!(name.as_str(), "ruby" | "rp" | "rtc")
-            {
+            if opts.mark_empty && opts.build_blocks && !matches!(&*name, "ruby" | "rp" | "rtc") {
                 let at = ruby.len().saturating_sub(1);
                 if let Some(open) = ruby.last_mut() {
-                    let starts_part = matches!(name.as_str(), "rt" | "rb");
+                    let starts_part = matches!(&*name, "rt" | "rb");
                     // `rt`・`rb` は、前の `rt`・`rb` の終わりのタグを省ける。
                     if starts_part {
                         open.close_marks();
@@ -1195,14 +1189,14 @@ pub(crate) fn parse_chapter_traced(
             });
             if ruby_mark.is_some() {
                 if let Some(open) = ruby.last_mut().filter(|r| !r.in_rt) {
-                    if !matches!(name.as_str(), "rt" | "rb") {
+                    if !matches!(&*name, "rt" | "rb") {
                         open.run(context(&elems, &stack, chapter_href));
                     }
                 }
             }
         }
 
-        match name.as_str() {
+        match &*name {
             "ruby" => {
                 parts.see(&name, closing, self_closing);
                 if closing {
@@ -1594,14 +1588,14 @@ pub(crate) fn parse_chapter_traced(
                     char_offset: 0,
                 });
             }
-            _ if BLOCK_TAGS.contains(&name.as_str()) => {
+            _ if BLOCK_TAGS.contains(&&*name) => {
                 flush(&mut blocks, &cur_tag, &cur_class, cur_elem, &mut current);
                 if origins.is_on() {
                     block_edges.push(blocks.len());
                 }
                 if opts.build_blocks {
                     if closing {
-                        cur_tag = "body".to_string();
+                        cur_tag = Cow::Borrowed("body");
                         cur_class = None;
                         cur_elem = stack.last().map_or(html_row, |o| o.id);
                     } else {

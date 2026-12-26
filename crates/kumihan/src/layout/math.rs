@@ -623,7 +623,7 @@ fn parse_math_elems(markup: &str) -> Option<MathElem> {
             return None;
         }
         let elem = MathElem {
-            tag: name,
+            tag: name.into_owned(),
             children: Vec::new(),
             text: String::new(),
             attrs: math_attrs(tag),

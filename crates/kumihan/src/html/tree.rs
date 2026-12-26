@@ -617,7 +617,7 @@ pub(super) fn element_tree(
             }
             continue;
         }
-        if SKIP_TAGS.contains(&name.as_str()) {
+        if SKIP_TAGS.contains(&&*name) {
             if closing {
                 skip_depth = skip_depth.saturating_sub(1);
             } else if !self_closing {
@@ -629,7 +629,7 @@ pub(super) fn element_tree(
             continue;
         }
         if closing {
-            if let Some(pos) = stack.iter().rposition(|&i| nodes[i].tag == name) {
+            if let Some(pos) = stack.iter().rposition(|&i| *nodes[i].tag == *name) {
                 stack.truncate(pos);
                 ns_frames.truncate(pos);
             }
@@ -719,7 +719,7 @@ pub(super) fn element_tree(
             "br", "img", "image", "hr", "meta", "link", "input", "source", "col", "wbr", "track",
             "area", "base",
         ];
-        if !VOID_TAGS.contains(&name.as_str()) && !self_closing && stack.len() < MAX_ELEMENT_DEPTH {
+        if !VOID_TAGS.contains(&&*name) && !self_closing && stack.len() < MAX_ELEMENT_DEPTH {
             stack.push(idx);
             ns_frames.push(decls);
         }

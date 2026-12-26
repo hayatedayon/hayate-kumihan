@@ -1,6 +1,7 @@
 //! 画像の候補の選び方と、式・SVG の扱い。
 
 use super::*;
+use std::borrow::Cow;
 
 /// Pick an image URL from a `srcset` value: the widest `w`
 /// candidate, else the densest `x` candidate (capped at 2x so
@@ -78,7 +79,7 @@ pub(crate) fn mathml_to_text(markup: &str) -> String {
     }
     let mut out = String::new();
     // (tag, element children seen)
-    let mut stack: Vec<(String, usize, String)> = Vec::new();
+    let mut stack: Vec<(Cow<'_, str>, usize, String)> = Vec::new();
     // Inside mphantom / annotation / annotation-xml the content
     // is not rendered (phantom reserves space only; annotations
     // duplicate the presentation), so it must not enter the
@@ -106,9 +107,7 @@ pub(crate) fn mathml_to_text(markup: &str) -> String {
         let self_closing = tag.ends_with('/');
         let name = tag_local_name(tag);
         if closing {
-            if matches!(name.as_str(), "mphantom" | "annotation" | "annotation-xml")
-                && hidden_depth > 0
-            {
+            if matches!(&*name, "mphantom" | "annotation" | "annotation-xml") && hidden_depth > 0 {
                 hidden_depth -= 1;
             }
             let close_text = stack
@@ -119,7 +118,7 @@ pub(crate) fn mathml_to_text(markup: &str) -> String {
                 stack.truncate(pos);
             }
             if hidden_depth == 0 {
-                match name.as_str() {
+                match &*name {
                     "msqrt" | "mroot" => out.push(')'),
                     "mfenced" => out.push_str(close_text.as_deref().unwrap_or(")")),
                     "mtable" => out.push(']'),
@@ -129,7 +128,7 @@ pub(crate) fn mathml_to_text(markup: &str) -> String {
             }
             continue;
         }
-        if matches!(name.as_str(), "mphantom" | "annotation" | "annotation-xml") && !self_closing {
+        if matches!(&*name, "mphantom" | "annotation" | "annotation-xml") && !self_closing {
             hidden_depth += 1;
         }
         if hidden_depth > 0 {
@@ -144,7 +143,7 @@ pub(crate) fn mathml_to_text(markup: &str) -> String {
         // x_i^2, sum_(i=0)^(n), matrix cells a,b;c,d.
         if let Some((parent, count, _)) = stack.last_mut() {
             if *count >= 1 {
-                match (parent.as_str(), *count) {
+                match (&**parent, *count) {
                     ("mfrac", 1) => out.push('/'),
                     ("msup" | "mover", 1) => out.push('^'),
                     ("msub" | "munder", 1) => out.push('_'),
@@ -159,7 +158,7 @@ pub(crate) fn mathml_to_text(markup: &str) -> String {
             *count += 1;
         }
         let mut close_text = String::new();
-        match name.as_str() {
+        match &*name {
             "msqrt" | "mroot" => out.push_str("√("),
             "mfenced" => {
                 let open =
