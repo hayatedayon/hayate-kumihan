@@ -5,6 +5,7 @@ Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertic
     .word_ranges:fn(self: &Self, chapter_index: usize) -> Vec<TextRange>
     .word_ranges_in:fn(self: &Self, range: ChapterRange) -> Vec<TextRange>
     .from_html:fn(html: &str, title_hint: &str) -> Result<Book>
+    .from_text:fn(text: &str, title_hint: &str) -> Result<Book>
     .warnings:fn(self: &Self) -> &[BookWarning]
     .info:fn(self: &Self) -> BookInfo
     .text_in:fn<impl Into<BookRange>>(self: &Self, range: impl Into) -> String
@@ -39,6 +40,7 @@ BookInfo | struct [non_exhaustive] | {  ..private }
     .warnings:fn(self: &Self) -> &[BookWarning]
 BookPosition | struct [non_exhaustive] | { chapter_index: usize, char_offset: CharOffset }
     traits: Clone, Copy, Debug, Eq, From, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
+    .is_detached:fn(self: &Self) -> bool
     .new:fn(chapter_index: usize, char_offset: CharOffset) -> Self
     .at_page:fn(pages: &[Page], page_index: usize) -> Option<Self>
     .page_in:fn(self: &Self, pages: &[Page]) -> Option<usize>
@@ -99,6 +101,7 @@ ChapterCfi | struct | {  ..private }
     .resolve_detailed:fn(self: &Self, cfi: &str) -> Result<CfiResolution<TextRange>>
 ChapterRange | struct | {  ..private }
     traits: Clone, Copy, Debug, Eq, From, Hash, PartialEq, StructuralPartialEq
+    .DETACHED: const usize
     .new:fn(chapter_index: usize, range: TextRange) -> Self
     .chapter_index:fn(self: &Self) -> usize
     .range:fn(self: &Self) -> TextRange
@@ -133,6 +136,10 @@ DisplayItem | enum [non_exhaustive] | { Glyph(GlyphPlacement), Rect(RectPlacemen
 Engine | struct | {  ..private }
     traits: Debug, Default
     .session:fn<impl Into<Arc<Book>>>(self: &Self, book: impl Into) -> Result<BookSession>
+    .layout_html:fn(self: &Self, html: &str, settings: &LayoutSettings) -> Result<PageLayout>
+    .layout_html_with:fn(self: &Self, html: &str, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<PageLayout>
+    .layout_text:fn(self: &Self, text: &str, settings: &LayoutSettings) -> Result<PageLayout>
+    .layout_text_with:fn(self: &Self, text: &str, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<PageLayout>
     .new:fn() -> Self
     .builder:fn() -> EngineBuilder
     .load_user_font_bytes:fn(self: &mut Self, bytes: &[u8]) -> Result<LoadedFont>
@@ -357,6 +364,7 @@ Page | struct | {  ..private }
     .set_background:fn(self: &mut Self, color: Option<Color>)
     .for_each_item_mut:fn<impl FnMut(ItemMut<'_>)>(self: &mut Self, change: impl FnMut)
     .retain_items:fn<impl FnMut(&DisplayItem) -> bool>(self: &mut Self, keep: impl FnMut)
+    .ink_bounds:fn(self: &Self) -> Option<Rect>
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
     .has_text:fn(self: &Self) -> bool
     .position_at_point:fn(self: &Self, x: f32, y: f32) -> Option<BookPosition>
@@ -442,6 +450,7 @@ book::Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, 
     .word_ranges:fn(self: &Self, chapter_index: usize) -> Vec<TextRange>
     .word_ranges_in:fn(self: &Self, range: ChapterRange) -> Vec<TextRange>
     .from_html:fn(html: &str, title_hint: &str) -> Result<Book>
+    .from_text:fn(text: &str, title_hint: &str) -> Result<Book>
     .warnings:fn(self: &Self) -> &[BookWarning]
     .info:fn(self: &Self) -> BookInfo
     .text_in:fn<impl Into<BookRange>>(self: &Self, range: impl Into) -> String
@@ -725,6 +734,7 @@ display::Page | struct | {  ..private }
     .set_background:fn(self: &mut Self, color: Option<Color>)
     .for_each_item_mut:fn<impl FnMut(ItemMut<'_>)>(self: &mut Self, change: impl FnMut)
     .retain_items:fn<impl FnMut(&DisplayItem) -> bool>(self: &mut Self, keep: impl FnMut)
+    .ink_bounds:fn(self: &Self) -> Option<Rect>
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
     .has_text:fn(self: &Self) -> bool
     .position_at_point:fn(self: &Self, x: f32, y: f32) -> Option<BookPosition>

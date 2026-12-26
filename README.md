@@ -101,6 +101,9 @@ feature を足していない形式を開こうとすると、feature の名前�
 確認用の CLI は、`cargo run -p hayate-kumihan-cli -- book.epub page.png` で動かせます。
 確認用の CLI は `full` を有効にしているので、全部の形式を開けます。
 
+HTML や普通の文字列を 1 枚に組むだけなら、本を開かずに `Engine::layout_html` か `Engine::layout_text` を呼べます。
+返るページはどの本にも属さないので、選択や位置の扱いが要るときは、これまでどおり本とセッションを作ってください。
+
 ## 対応する環境
 
 環境ごとに、CI で確かめている範囲と使い方が次のように違います。

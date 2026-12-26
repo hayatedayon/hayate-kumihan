@@ -464,6 +464,33 @@ impl Page {
         self.items.retain(keep);
     }
 
+    /// The smallest rectangle around the [bounds](DisplayItem::bounds) of the
+    /// items: the cells of the glyphs, the rectangles and the images. Glyphs
+    /// hidden with `visibility: hidden` are not counted. It is `None` for a page
+    /// with nothing else on it. Shadows, blurs and `transform`s are
+    /// not counted; [`DisplayItem::paint_bounds`] covers them.
+    ///
+    /// A background is a rectangle and is counted, so a page whose `body` or
+    /// `html` has a background gives a rectangle as large as that background.
+    pub fn ink_bounds(&self) -> Option<Rect> {
+        self.items
+            .iter()
+            .filter(|item| !matches!(item, DisplayItem::Glyph(g) if g.hidden()))
+            .map(DisplayItem::bounds)
+            .reduce(union_rect)
+    }
+
+    /// 本を持たずに組んだページにする。章の番号を、どの本にも無い値にする。
+    /// 章の番号を持つ並びをページに足したら、ここでも書き換える。
+    pub(crate) fn detach(&mut self) {
+        self.chapter_index = ChapterRange::DETACHED;
+        for link in &mut self.links {
+            if let LinkTarget::Internal { chapter_index, .. } = &mut link.target {
+                *chapter_index = ChapterRange::DETACHED;
+            }
+        }
+    }
+
     /// Move every item, link rectangle and the
     /// [content rectangle](Page::content_rect) by (`dx`, `dy`). The page
     /// number boxes a page draws move with the rest.

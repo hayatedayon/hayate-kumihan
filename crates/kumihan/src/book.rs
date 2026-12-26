@@ -749,8 +749,7 @@ pub struct OpenOptions {
     /// of their own.
     pub max_text_bytes: Option<u64>,
     /// The largest number of bytes the images of a book may hold in all. A book
-    /// with more is refused with
-    /// [`LimitExceeded`](crate::ErrorKind::LimitExceeded).
+    /// with more is refused with [`ErrorKind::LimitExceeded`].
     ///
     /// Like the other limits below, `None` (the default) keeps the fixed limit
     /// of the format, and a value can lower it but never raise it.
@@ -1121,8 +1120,37 @@ impl Book {
     /// none. `<style>` content becomes the book stylesheet, and scripts are
     /// never run. A panic while building is an
     /// [`ErrorKind::Panicked`] error.
+    ///
+    /// A document longer than 32 MiB, the limit for an HTML file that is
+    /// opened, is an
+    /// [`ErrorKind::LimitExceeded`] error.
     pub fn from_html(html: &str, title_hint: &str) -> Result<Book> {
-        crate::book::guard(|| Ok(crate::formats::html_into_book(html, title_hint)))
+        crate::book::guard(|| {
+            crate::formats::check_text_length(html)?;
+            Ok(crate::formats::html_into_book(html, title_hint))
+        })
+    }
+
+    /// Build a book from plain text, with no feature needed. Neither markup
+    /// nor Aozora Bunko notation in the text is read. `title_hint`
+    /// names the book, which has one chapter. A line break (`\n`, `\r\n` or
+    /// `\r`) starts a new line, and an empty line takes the height of a line.
+    /// Lines are not indented. A panic while building is an
+    /// [`ErrorKind::Panicked`] error.
+    ///
+    /// The plain text of the chapter, in which character positions are counted,
+    /// has the line breaks of the given text as `\n`. In this version, layout
+    /// leaves tabs out of it, does not draw ASCII spaces and tabs at the start
+    /// of a line, and gives a chapter with no text for one line of only spaces.
+    /// To indent a line, write an ideographic space (U+3000).
+    ///
+    /// A text longer than 32 MiB, the limit for a text file that is opened, is
+    /// an [`ErrorKind::LimitExceeded`] error.
+    pub fn from_text(text: &str, title_hint: &str) -> Result<Book> {
+        crate::book::guard(|| {
+            crate::formats::check_text_length(text)?;
+            Ok(crate::formats::text_book(text, title_hint))
+        })
     }
 
     /// What making the book left out or could not read, in the order it was
