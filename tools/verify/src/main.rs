@@ -225,6 +225,8 @@ pub(crate) fn layout_pages(
             pages
         }
     };
+    // 合成の本には、テスト用の字体に無い字がある。ページは代わりの字も含めて照らす。
+    warnings.retain(|w| w.kind != hayate_kumihan::LayoutWarningKind::GlyphsMissing);
     if warnings.is_empty() {
         Ok(pages)
     } else {

@@ -1126,7 +1126,10 @@ impl Typesetter<'_, '_> {
         let choice = match self.choices.get(&key) {
             Some(&choice) => choice,
             None => {
+                // 選ぶための整形は描かないので、無い字を控えない。
+                let noted = self.shaper.take_missing();
                 let choice = self.choose(text, &mapped, variant, cx);
+                self.shaper.restore_missing(noted);
                 self.choices.insert(key, choice);
                 choice
             }

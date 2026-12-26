@@ -1402,6 +1402,7 @@ impl BookSession {
                         .then(|| left_out_warning(chapter_index)),
                 )
                 .chain(resource)
+                .chain(glyphs_warning(chapter_index, &outcome.missing_chars))
                 .chain(image_warnings(chapter_index, &outcome.unreadable_images))
                 .collect(),
         })
@@ -1830,6 +1831,40 @@ fn resource_warning(chapter_index: usize) -> LayoutWarning {
         chapter_index: Some(chapter_index),
         message: format!("chapter {chapter_index}: a part of the book it uses could not be read"),
     }
+}
+
+/// どの字体にも無い字があった章の知らせ。文字体系ごとの字の種類の数を書く。
+fn glyphs_warning(
+    chapter_index: usize,
+    missing: &std::collections::BTreeSet<char>,
+) -> Option<LayoutWarning> {
+    use unicode_script::{Script, UnicodeScript as _};
+    if missing.is_empty() {
+        return None;
+    }
+    let mut scripts = std::collections::BTreeMap::<&str, usize>::new();
+    for c in missing {
+        let name = match c.script() {
+            Script::Common => "symbols, emoji and punctuation",
+            Script::Inherited => "combining marks",
+            Script::Unknown => "private use and unassigned",
+            script => script.full_name(),
+        };
+        *scripts.entry(name).or_default() += 1;
+    }
+    let list = scripts
+        .iter()
+        .map(|(name, n)| format!("{name}: {n}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(LayoutWarning {
+        kind: LayoutWarningKind::GlyphsMissing,
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index}: no font has some of its characters \
+             (number of different characters by script: {list})"
+        ),
+    })
 }
 
 fn match_work_warning(chapter_index: usize) -> LayoutWarning {

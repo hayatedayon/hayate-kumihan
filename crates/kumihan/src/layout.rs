@@ -5542,6 +5542,8 @@ struct RunState {
     rules_left_out: std::cell::Cell<bool>,
     /// 画像・リンク先の読み取りの失敗。
     reads: std::cell::RefCell<ReadNotes>,
+    /// どの字体にも字形が無かった字。
+    missing_chars: std::cell::RefCell<std::collections::BTreeSet<char>>,
 }
 
 impl RunState {
@@ -5552,6 +5554,7 @@ impl RunState {
             media_answers: Default::default(),
             rules_left_out: Default::default(),
             reads: std::cell::RefCell::default(),
+            missing_chars: Default::default(),
         }
     }
 
@@ -6064,6 +6067,8 @@ pub(crate) struct LayoutOutcome {
     pub(crate) broken_resource: bool,
     /// 中身はあるのに画像にできなかったか、一部を描かないものの名前。
     pub(crate) unreadable_images: std::collections::BTreeSet<(ImageProblem, String)>,
+    /// どの字体にも字形が無かった字。
+    pub(crate) missing_chars: std::collections::BTreeSet<char>,
 }
 
 /// Identity key of a flex/grid container: the chapter plus the
@@ -13519,6 +13524,7 @@ fn layout_chapters(
         unreadable: None,
         broken_resource: reads.broken,
         unreadable_images: reads.unreadable_images,
+        missing_chars: state.missing_chars.take(),
     }
 }
 
@@ -15869,6 +15875,7 @@ fn layout_chapters_inner(
         run.state
             .note_cut(LayoutCeiling::GlyphAllowance(shaper.glyph_allowance()));
     }
+    run.state.missing_chars.replace(shaper.take_missing());
 
     // 章の本文は、合字の分け方が位置で違うときだけ読む。
     shaper.keep_ligatures(&mut pages, &mut |chapter| {

@@ -36,6 +36,9 @@ struct SeenLigature {
     mixed: bool,
 }
 
+/// 1 回の組版で控える、字形の無い字の種類の上限。
+const MAX_MISSING_CHARS: usize = 4096;
+
 pub(super) struct Shaper<'a> {
     pub(super) fs: &'a mut FontSystem,
     /// 組んでいる段落の本文の字（位置の順）。縦組みで欧文の中の省略記号とダッシュを見分けるのに
@@ -96,6 +99,10 @@ pub(super) struct Shaper<'a> {
     shared: Option<&'a super::RunShared>,
     /// 約物の字形が字の前半分に収まるか（`ink_in_front_half`）。鍵は (字体, 字形, 縦で立てるか)。
     front_ink: HashMap<(fontdb::ID, u16, bool), bool>,
+    /// どの字体にも字形が無かった字（[`LayoutWarningKind::GlyphsMissing`](crate::LayoutWarningKind) にする）。
+    missing: std::collections::BTreeSet<char>,
+    /// 無い字の代わりに描いた U+FFFD の字形（字体と番号）。
+    missing_marks: Vec<(fontdb::ID, u16)>,
 }
 
 /// 字形の描く形が、送る向きの前半分に収まるか。横は字の左半分、縦で立てる字は上半分（和文の字体の
@@ -195,9 +202,16 @@ impl<'a> Shaper<'a> {
             face_ids: HashMap::new(),
             coverage: HashMap::new(),
             native: super::native_shaper::NativeShaper::new(super::MAX_DISPLAY_ITEMS),
+            missing: std::collections::BTreeSet::new(),
+            missing_marks: Vec::new(),
             han: None,
             shared: None,
         }
+    }
+
+    /// これまでに整形して、どの字体にも字形が無かった字を取り出す。
+    pub(super) fn take_missing(&mut self) -> std::collections::BTreeSet<char> {
+        std::mem::take(&mut self.missing)
     }
 
     pub(super) fn with_run_shared(mut self, shared: &'a super::RunShared) -> Self {
@@ -1095,7 +1109,28 @@ impl Shaper<'_> {
     ) -> Vec<Glyph> {
         let mut glyphs = self.shape_run(text, size, vertical, &style.shape, base_offset);
         paint(&mut glyphs, style);
+        self.note_missing(&glyphs);
         glyphs
+    }
+
+    /// 返す字形のうち、字が無くて空白か代わりの字になるものの字を控える。整形の途中の引き直しは
+    /// 使わないことがあるので、呼び手に返すものだけを見る。
+    fn note_missing(&mut self, glyphs: &[Glyph]) {
+        for g in glyphs {
+            let missing = g.glyph_id == 0 || self.missing_marks.contains(&(g.font_id, g.glyph_id));
+            if missing
+                && g.ch != '\u{fffd}'
+                && crate::fonts::needs_glyph(g.ch)
+                && self.missing.len() < MAX_MISSING_CHARS
+            {
+                self.missing.insert(g.ch);
+            }
+        }
+    }
+
+    /// 控えた字を戻す。試すだけの整形の前に [`Shaper::take_missing`] で取り出し、後で戻す。
+    pub(super) fn restore_missing(&mut self, noted: std::collections::BTreeSet<char>) {
+        self.missing = noted;
     }
 
     /// 字形の形と位置を決める。色・リンク・下線などの塗り（`PaintStyle`）は付けないので、呼び手が
@@ -1549,6 +1584,10 @@ impl Shaper<'_> {
                 .next()
                 .filter(|g| g.glyph_id != 0)
             {
+                let mark = (replacement.font_id, replacement.glyph_id);
+                if !self.missing_marks.contains(&mark) {
+                    self.missing_marks.push(mark);
+                }
                 for g in &mut glyphs {
                     if g.glyph_id == 0 && !g.ch.is_whitespace() {
                         g.font_id = replacement.font_id;

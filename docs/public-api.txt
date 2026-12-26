@@ -229,6 +229,7 @@ Engine | struct | {  ..private }
     .layout_text_with:fn(self: &Self, text: &str, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<PageLayout>
     .new:fn() -> Self
     .builder:fn() -> EngineBuilder
+    .covers:fn(self: &Self, text: &str) -> bool
     .load_user_font_bytes:fn(self: &mut Self, bytes: &[u8]) -> Result<LoadedFont>
     .load_user_font_file:fn<impl AsRef<Path>>(self: &mut Self, path: impl AsRef) -> Result<LoadedFont>
     .remove_user_font:fn(self: &mut Self, family: &str) -> bool
@@ -484,7 +485,7 @@ LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, 
 LayoutWarning | struct [non_exhaustive] | { kind: LayoutWarningKind, chapter_index: Option<usize>, message: String }
     traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-LayoutWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterFailed, ResourceFailed, ImageUnreadable }
+LayoutWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterFailed, ResourceFailed, ImageUnreadable, GlyphsMissing }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 LeftOutImage | struct [non_exhaustive] | { id: ImageId, href: Option<String> }

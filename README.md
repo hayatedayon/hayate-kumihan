@@ -108,6 +108,8 @@ CSS の `image-rendering` で `pixelated` か `crisp-edges` を指定した画�
 クレートはまだ crates.io に公開していないので、`cargo add` では入りません。
 フォントは OS のものを使い、`load_user_font_file` で足せます。
 フォントが 1 つも無い環境では、組版に入らず、`layout` が `ErrorKind::NoFonts` のエラーを返します。
+使えるフォントのどれにも無い字がある章は、`warnings` の `GlyphsMissing` で分かります。
+本を開く前に、OS と利用者のフォントに字があるかを確かめるには、`Engine::covers` を使います。
 形式ごとに Cargo の feature があり、既定で有効なのは、EPUB の `epub`、青空文庫のテキストと `.zip` の見分けの `aozora`、コミックの CBZ と CBT の `comic`、SVG の `svg`、検索の正規表現の `regex` です。
 MOBI の `mobi`・KFX の `kfx`・FB2 の `fb2`・PDF の `pdf`・CB7 の `cb7`・DOCX などの `documents`・HTML のファイルなどの `web`・Markdown などの `markup` は、`Cargo.toml` の `features` に足すと開けるようになり、`full` を足すと全部の形式を開けます。
 feature を足していない形式を開こうとすると、feature の名前が入った、対応していない形式のエラー（`ErrorKind::Unsupported`）になります。

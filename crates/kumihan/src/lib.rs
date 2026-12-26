@@ -260,6 +260,8 @@ mod mark_position_tests;
 #[cfg(test)]
 mod math_lines_tests;
 pub mod media_overlay;
+#[cfg(test)]
+mod missing_glyph_tests;
 #[cfg(feature = "mobi")]
 mod mobi;
 pub mod notes;
@@ -1585,6 +1587,18 @@ pub enum LayoutWarningKind {
     /// restored from a [`PaginationCache`](crate::cache::PaginationCache) holds
     /// no warnings: they come when a chapter is typeset again.
     ImageUnreadable,
+    /// No font that could be used has a glyph for some characters of a
+    /// chapter. Each is drawn as U+FFFD, or left blank when no font has that
+    /// either. [`LayoutWarning::message`] counts the different characters by
+    /// script (at most 4,096 of them), so that the user can be asked to
+    /// install a font for it. There is at most one notice for a chapter.
+    ///
+    /// [`Engine::covers`] can ask before a book is opened. Text inside SVG
+    /// images is not looked at.
+    ///
+    /// This is not [`ErrorKind::NoFonts`], which is the error for having no
+    /// font at all, so that nothing can be typeset.
+    GlyphsMissing,
 }
 
 /// A notice about a layout result that was returned but is not
@@ -1594,9 +1608,11 @@ pub enum LayoutWarningKind {
 /// # An empty list does not mean nothing was left out
 ///
 /// Only the limits of [`Limit`], a chapter that could not be typeset
-/// ([`LayoutWarningKind::ChapterFailed`]) and a part of the book that could not
-/// be read ([`LayoutWarningKind::ResourceFailed`]) are reported. These limits
-/// are not reported:
+/// ([`LayoutWarningKind::ChapterFailed`]), a part of the book that could not
+/// be read ([`LayoutWarningKind::ResourceFailed`]), an image that cannot be
+/// used ([`LayoutWarningKind::ImageUnreadable`]) and characters that no font
+/// has ([`LayoutWarningKind::GlyphsMissing`]) are reported. These limits are
+/// not reported:
 ///
 /// - What images cost to draw. They are made into pixels when they are drawn,
 ///   by the renderer and within its own budget.
@@ -2469,6 +2485,28 @@ impl Engine {
     #[cfg(test)]
     fn has_fonts(&self) -> bool {
         self.fonts.has_fonts(false)
+    }
+
+    /// Whether the fonts of this machine and those you loaded have a glyph
+    /// for every character of `text`, so that a user can be told to install a
+    /// font before a book is opened. Spaces, control characters and
+    /// characters that are never drawn (such as variation selectors) are not
+    /// looked for, so it is `true` for an empty text.
+    ///
+    /// Fonts embedded in books are left out, as each serves only the text of
+    /// its book that names it. A book may therefore be drawn in full although
+    /// this is `false`. [`LayoutWarningKind::GlyphsMissing`] tells what a
+    /// layout actually could not draw.
+    ///
+    /// ```
+    /// use hayate_kumihan::Engine;
+    ///
+    /// let engine = Engine::builder().system_fonts(false).build();
+    /// assert!(engine.covers(""));
+    /// assert!(!engine.covers("A"));
+    /// ```
+    pub fn covers(&self, text: &str) -> bool {
+        self.fonts.covers(text)
     }
 
     /// Load a user-chosen font (e.g. a reading UD font the host
@@ -8843,7 +8881,11 @@ mod coverage_tests {
                 .unwrap()
                 .layout(&settings)
                 .unwrap();
-            assert!(laid.warnings.is_empty());
+            // テスト用の字体に無い字の知らせは出る。
+            assert!(laid
+                .warnings
+                .iter()
+                .all(|w| w.kind == LayoutWarningKind::GlyphsMissing));
             laid.pages
         };
         let serial = layout_with(1);

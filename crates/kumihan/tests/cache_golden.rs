@@ -5,7 +5,7 @@ mod common;
 
 use common::png_gray1;
 use hayate_kumihan::cache::PaginationCache;
-use hayate_kumihan::{Book, Chapter, Engine, LayoutSettings, WritingMode};
+use hayate_kumihan::{Book, Chapter, Engine, LayoutSettings, LayoutWarningKind, WritingMode};
 
 const SERIF: &[u8] = include_bytes!("fonts/HayateTestSerif.ttf");
 
@@ -53,7 +53,11 @@ fn saved_forms() -> String {
         let book = book();
         let mut session = engine.session(book.clone()).unwrap();
         let layout = session.layout(&settings).unwrap();
-        assert_eq!(layout.warnings, []);
+        // テスト用の字体に無い漢字があるので、その知らせだけは出る。
+        assert!(layout
+            .warnings
+            .iter()
+            .all(|w| w.kind == LayoutWarningKind::GlyphsMissing));
         let text = PaginationCache::from_pagination(&layout.pagination())
             .unwrap()
             .to_text();

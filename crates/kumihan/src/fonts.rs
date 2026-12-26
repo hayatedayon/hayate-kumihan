@@ -445,6 +445,11 @@ pub(crate) fn new_font_system_with_han(
     FontSystem::new_with_han_and_db(han, db)
 }
 
+/// 字形が要る字か。空白、制御文字、描かない字（Default_Ignorable_Code_Point）には要らない。
+pub(crate) fn needs_glyph(c: char) -> bool {
+    !c.is_whitespace() && !c.is_control() && !crate::speech::is_default_ignorable(c)
+}
+
 /// 面が本の字体のものか。
 pub(crate) fn is_book_face(face: &fontdb::FaceInfo) -> bool {
     face.families
@@ -1580,6 +1585,46 @@ impl Fonts {
             .db()
             .faces()
             .any(|face| !is_book_face(face))
+    }
+
+    /// 本の字体を除く面（利用者の字体と OS の字体）が、`text` の字をすべて持つか。どの面を
+    /// 代わりに選ぶかの総当たりと同じく、OS の表が禁じる家族は数えない。合成済みの字は、分解した
+    /// 字をすべて持つ面があれば持つとする（整形で分けて組める）。
+    pub(crate) fn covers(&self, text: &str) -> bool {
+        use skrifa::MetadataProvider as _;
+        use unicode_normalization::UnicodeNormalization as _;
+        let mut wanted: std::collections::BTreeSet<char> =
+            text.chars().filter(|&c| needs_glyph(c)).collect();
+        if wanted.is_empty() {
+            return true;
+        }
+        let state = self.lock();
+        let db = state.system.db();
+        let forbidden = state.system.os().forbidden();
+        for face in db.faces() {
+            if is_book_face(face)
+                || forbidden.iter().any(|name| {
+                    face.families
+                        .iter()
+                        .any(|(family, _)| family.as_str() == *name)
+                })
+            {
+                continue;
+            }
+            db.with_face_data(face.id, |data, index| {
+                if let Ok(font) = skrifa::FontRef::from_index(data, index) {
+                    let map = font.charmap();
+                    wanted.retain(|&c| {
+                        map.map(c).is_none()
+                            && !std::iter::once(c).nfd().all(|part| map.map(part).is_some())
+                    });
+                }
+            });
+            if wanted.is_empty() {
+                return true;
+            }
+        }
+        false
     }
 
     /// 借りていた本の字体の参照を返し、参照が 0 になった字体の面を外す。

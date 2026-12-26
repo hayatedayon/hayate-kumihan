@@ -5,6 +5,7 @@
 
 mod rtl_books;
 
+use hayate_kumihan::LayoutWarningKind;
 use hayate_kumihan::{formats::Format, DisplayItem, Engine, LayoutSettings, WritingMode};
 
 fn settings(width: f32, vertical: bool) -> LayoutSettings {
@@ -41,8 +42,11 @@ fn every_rtl_book_opens_and_lays_out_without_panicking() {
                 .session(book)
                 .and_then(|mut session| session.layout(&settings(width, vertical)))
                 .unwrap_or_else(|e| panic!("{}: layout at {width}: {e}", rtl.name));
+            // テスト用の字体に無い字がある本は、その知らせだけは出る。
             assert!(
-                laid.warnings.is_empty(),
+                laid.warnings
+                    .iter()
+                    .all(|w| w.kind == LayoutWarningKind::GlyphsMissing),
                 "{}: {:?}",
                 rtl.name,
                 laid.warnings
