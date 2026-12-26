@@ -749,8 +749,7 @@ pub struct OpenOptions {
     /// of their own.
     pub max_text_bytes: Option<u64>,
     /// The largest number of bytes the images of a book may hold in all. A book
-    /// with more is refused with
-    /// [`LimitExceeded`].
+    /// with more is refused with [`ErrorKind::LimitExceeded`].
     ///
     /// Like the other limits below, `None` (the default) keeps the fixed limit
     /// of the format, and a value can lower it but never raise it.
