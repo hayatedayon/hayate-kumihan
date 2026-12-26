@@ -19,6 +19,7 @@
 //! その違いが起きなくなったら検査は落ちる（直したら行を消す）。
 
 pub(crate) mod observe;
+mod space;
 mod text;
 pub(crate) mod xml;
 
@@ -208,6 +209,7 @@ pub(crate) const RANDOM_CHAPTERS: Spec = Spec {
         "海と船",
         "office",
         "AV",
+        "door…と",
     ],
     pieces_max: 10,
     inlines: &[
@@ -369,11 +371,14 @@ fn differences(
 
 /// 2 通りに書いた本を直に比べて、違いの全部を返す。表に照らすときは [`check_pairs`] を使う。
 pub(crate) fn compare_books(a: &Source, b: &Source, compare: Compare) -> Vec<Difference> {
-    match (observe(a, &[]), observe(b, &[])) {
-        (Ok(x), Ok(y)) => difference(&x, &y, compare),
+    // 検索の語は、前の本から選んだ物を両方で使う。
+    let x = observe(a, &[]);
+    let queries = x.as_ref().map_or(&[][..], |x| &x.queries[..]);
+    match (&x, observe(b, queries)) {
+        (Ok(x), Ok(y)) => difference(x, &y, compare),
         (x, y) => vec![Difference::new(
             Kind::Build,
-            format!("組めない: {:?} / {:?}", x.err(), y.err()),
+            format!("組めない: {:?} / {:?}", x.as_ref().err(), y.err()),
         )],
     }
 }
