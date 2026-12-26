@@ -18,6 +18,7 @@
 //! 分かっている違いは [`Known`] の表に理由と一緒に置く。表に当たる違いだけが通り、表の本で
 //! その違いが起きなくなったら検査は落ちる（直したら行を消す）。
 
+mod css;
 pub(crate) mod observe;
 mod space;
 mod span;
