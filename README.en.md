@@ -100,6 +100,8 @@ An SVG with many shapes or characters can also be put off to the next drawing by
 SVG pixels are kept for each size, so stretch the previous picture while the reader is pinch-zooming.
 A raster image shown at half of its size or less is kept as shrunk pixels.
 When zooming in needs more pixels, the image is decoded again, which takes time.
+The reference renderer mixes pixels to draw an image smoothly, whether it is drawn smaller or larger than it is.
+An image for which CSS `image-rendering` is `pixelated` or `crisp-edges` keeps the shape of its pixels, only where it is enlarged.
 A photograph with an EXIF orientation is placed turned as it says; where CSS `image-orientation: none` applies, it is placed as the file stores it.
 The crates are not published on crates.io yet, so `cargo add` cannot install them.
 The library uses the fonts of the OS, and you can add more with `load_user_font_file`.

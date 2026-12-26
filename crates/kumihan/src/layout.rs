@@ -3015,11 +3015,11 @@ fn box_images(
         style
             .border_image_source
             .as_deref()
-            .and_then(|url| resolve_image_url(url, !style.image_as_stored, book, cache)),
+            .and_then(|url| resolve_image_url(url, !style.images.as_stored(), book, cache)),
         style
             .mask_image
             .as_deref()
-            .and_then(|url| resolve_image_url(url, !style.image_as_stored, book, cache)),
+            .and_then(|url| resolve_image_url(url, !style.images.as_stored(), book, cache)),
     )
 }
 
@@ -3152,30 +3152,33 @@ fn paint_box(
                 start_x
             };
             while tx < x + w && tiles < 4096 {
-                items.push(DisplayItem::Image(ImagePlacement {
-                    rect: Rect {
-                        x: tx,
-                        y: ty,
-                        width: tw,
-                        height: th,
-                    },
-                    image: img.clone(),
-                    meta: None,
-                    intrinsic_width: img.width(),
-                    intrinsic_height: img.height(),
-                    corner_radius: style.border_radius,
-                    effects: DisplayEffects {
-                        transform: segment_transform(tx, ty),
-                        clip: Some(ClipPath::PageRect { x, y, w, h }),
-                        filter: style.filter.clone(),
-                        blend_mode: style.background_blend_mode.and_then(BlendKeyword::mode),
-                        mask: style.mask_gradient.clone(),
-                        mask_image: mask_image.cloned(),
-                        ..DisplayEffects::default()
+                items.push(DisplayItem::Image(
+                    ImagePlacement {
+                        rect: Rect {
+                            x: tx,
+                            y: ty,
+                            width: tw,
+                            height: th,
+                        },
+                        image: img.clone(),
+                        meta: None,
+                        intrinsic_width: img.width(),
+                        intrinsic_height: img.height(),
+                        corner_radius: style.border_radius,
+                        effects: DisplayEffects {
+                            transform: segment_transform(tx, ty),
+                            clip: Some(ClipPath::PageRect { x, y, w, h }),
+                            filter: style.filter.clone(),
+                            blend_mode: style.background_blend_mode.and_then(BlendKeyword::mode),
+                            mask: style.mask_gradient.clone(),
+                            mask_image: mask_image.cloned(),
+                            ..DisplayEffects::default()
+                        }
+                        .into_arc(),
+                        z_index: style.z_index,
                     }
-                    .into_arc(),
-                    z_index: style.z_index,
-                }));
+                    .with_image_rendering(style.images.rendering()),
+                ));
                 tiles += 1;
                 if !repeat_x {
                     break;
@@ -3266,34 +3269,38 @@ fn paint_box(
                     } else {
                         (dx, dy, dw, dh)
                     };
-                    items.push(DisplayItem::Image(ImagePlacement {
-                        rect: Rect {
-                            x: tx,
-                            y: ty,
-                            width: tw,
-                            height: th,
-                        },
-                        image: img.clone(),
-                        meta: Some(Box::new(ImageMeta {
-                            href: None,
-                            alt: String::new(),
-                            crop: Some(crop),
-                            link: None,
-                        })),
-                        intrinsic_width: img.width(),
-                        intrinsic_height: img.height(),
-                        corner_radius: 0.0,
-                        effects: DisplayEffects {
-                            transform: segment_transform(tx, ty),
-                            clip: style.clip_path.clone(),
-                            filter: style.filter.clone(),
-                            mask: style.mask_gradient.clone(),
-                            mask_image: mask_image.cloned(),
-                            ..DisplayEffects::default()
+                    items.push(DisplayItem::Image(
+                        ImagePlacement {
+                            rect: Rect {
+                                x: tx,
+                                y: ty,
+                                width: tw,
+                                height: th,
+                            },
+                            image: img.clone(),
+                            meta: Some(Box::new(ImageMeta {
+                                href: None,
+                                alt: String::new(),
+                                crop: Some(crop),
+                                link: None,
+                                rendering: Default::default(),
+                            })),
+                            intrinsic_width: img.width(),
+                            intrinsic_height: img.height(),
+                            corner_radius: 0.0,
+                            effects: DisplayEffects {
+                                transform: segment_transform(tx, ty),
+                                clip: style.clip_path.clone(),
+                                filter: style.filter.clone(),
+                                mask: style.mask_gradient.clone(),
+                                mask_image: mask_image.cloned(),
+                                ..DisplayEffects::default()
+                            }
+                            .into_arc(),
+                            z_index: style.z_index,
                         }
-                        .into_arc(),
-                        z_index: style.z_index,
-                    }));
+                        .with_image_rendering(style.images.rendering()),
+                    ));
                 }
             }
         }
@@ -4072,7 +4079,8 @@ fn image_item(
     if style.is_some_and(|st| st.visibility_hidden) {
         return None;
     }
-    Some(DisplayItem::Image(ImagePlacement {
+    let rendering = style.map(|st| st.images.rendering()).unwrap_or_default();
+    let placement = ImagePlacement {
         rect,
         image: img.clone(),
         meta: Some(Box::new(ImageMeta {
@@ -4080,6 +4088,7 @@ fn image_item(
             alt: alt.to_owned(),
             crop,
             link: link.clone(),
+            rendering: Default::default(),
         })),
         intrinsic_width: img.width(),
         intrinsic_height: img.height(),
@@ -4097,7 +4106,10 @@ fn image_item(
         }
         .into_arc(),
         z_index: style.map(|st| st.z_index).unwrap_or(0),
-    }))
+    };
+    Some(DisplayItem::Image(
+        placement.with_image_rendering(rendering),
+    ))
 }
 
 /// `from` より後に置いた表示項目・リンクの矩形・行を、まとめてずらす（`position: relative` と
@@ -4407,7 +4419,7 @@ fn resolve_bg_image(
     cache: &mut ImageCache,
 ) -> Option<ImageHandle> {
     let url = style.background_image.as_deref()?;
-    resolve_image_url(url, !style.image_as_stored, book, cache)
+    resolve_image_url(url, !style.images.as_stored(), book, cache)
 }
 
 /// Resolve an internal image reference (background / border /
@@ -6287,7 +6299,7 @@ fn chapter_segments(
                 list_marker(None, in_ol, &mut ol_counter)
             };
             let marker_image = block_style.list_style_image.as_deref().and_then(|url| {
-                resolve_image_url(url, !block_style.image_as_stored, book, image_cache)
+                resolve_image_url(url, !block_style.images.as_stored(), book, image_cache)
             });
             if let Some(image) = marker_image {
                 let size = block_style.font_size * 0.9;
@@ -7637,7 +7649,8 @@ fn chapter_segments(
                         &root_default,
                         ctx.elem,
                     )
-                    .image_as_stored;
+                    .images
+                    .as_stored();
                     let cache_key = if is_svg_markup {
                         use std::hash::{Hash, Hasher};
                         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -7784,6 +7797,7 @@ fn chapter_segments(
                                         .as_deref()
                                         .filter(|_| !img_style.visibility_hidden)
                                         .map(Arc::from),
+                                    rendering: img_style.images.rendering(),
                                 })),
                             });
                             continue;
@@ -13043,42 +13057,46 @@ fn layout_chapters_inner(
                                     placement.cross_size,
                                 )
                             };
-                            page.items.push(DisplayItem::Image(ImagePlacement {
-                                rect: Rect {
-                                    x: ix + if vertical { ce } else { is },
-                                    y: iy + if vertical { is } else { cs },
-                                    width: (iw2 - if vertical { cs + ce } else { is + ie })
-                                        .max(1.0),
-                                    height: (ih2 - if vertical { is + ie } else { cs + ce })
-                                        .max(1.0),
-                                },
-                                image: img.clone(),
-                                meta: Some(Box::new(ImageMeta {
-                                    href: href.clone(),
-                                    alt: alt.clone(),
-                                    crop: None,
-                                    link: link.clone(),
-                                })),
-                                intrinsic_width: img.width(),
-                                intrinsic_height: img.height(),
-                                corner_radius: content.radius,
-                                effects: DisplayEffects {
-                                    shadow: content.shadow.clone(),
-                                    transform: resolve_transform(
-                                        &content.style.transform,
-                                        content.style.transform_origin,
-                                        iw2,
-                                        ih2,
-                                    ),
-                                    clip: content.clip.clone(),
-                                    filter: content.filter.clone(),
-                                    blend_mode: content.blend_mode.and_then(BlendKeyword::mode),
-                                    mask: content.mask.clone(),
-                                    ..DisplayEffects::default()
+                            page.items.push(DisplayItem::Image(
+                                ImagePlacement {
+                                    rect: Rect {
+                                        x: ix + if vertical { ce } else { is },
+                                        y: iy + if vertical { is } else { cs },
+                                        width: (iw2 - if vertical { cs + ce } else { is + ie })
+                                            .max(1.0),
+                                        height: (ih2 - if vertical { is + ie } else { cs + ce })
+                                            .max(1.0),
+                                    },
+                                    image: img.clone(),
+                                    meta: Some(Box::new(ImageMeta {
+                                        href: href.clone(),
+                                        alt: alt.clone(),
+                                        crop: None,
+                                        link: link.clone(),
+                                        rendering: Default::default(),
+                                    })),
+                                    intrinsic_width: img.width(),
+                                    intrinsic_height: img.height(),
+                                    corner_radius: content.radius,
+                                    effects: DisplayEffects {
+                                        shadow: content.shadow.clone(),
+                                        transform: resolve_transform(
+                                            &content.style.transform,
+                                            content.style.transform_origin,
+                                            iw2,
+                                            ih2,
+                                        ),
+                                        clip: content.clip.clone(),
+                                        filter: content.filter.clone(),
+                                        blend_mode: content.blend_mode.and_then(BlendKeyword::mode),
+                                        mask: content.mask.clone(),
+                                        ..DisplayEffects::default()
+                                    }
+                                    .into_arc(),
+                                    z_index: content.z_index,
                                 }
-                                .into_arc(),
-                                z_index: content.z_index,
-                            }));
+                                .with_image_rendering(content.style.images.rendering()),
+                            ));
                         }
                         for (li, line) in placement.lines.iter().enumerate() {
                             if vertical {

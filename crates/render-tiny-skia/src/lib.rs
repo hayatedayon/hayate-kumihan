@@ -9,6 +9,7 @@
 mod images;
 mod preload;
 mod report;
+mod sample;
 
 use images::ImageCache;
 
@@ -18,7 +19,7 @@ pub use report::{ImageFailure, PixelRect, RenderOptions, RenderReport, Rendered,
 
 use hayate_kumihan::{
     DisplayItem, Error, ErrorKind, Fonts, GlyphImage, GlyphImageKind, GlyphPlacement,
-    ImagePlacement, Page, Result,
+    ImagePlacement, ImageRendering, Page, Result,
 };
 
 use hayate_kumihan::display::{
@@ -718,9 +719,6 @@ fn svg_size(img: &ImagePlacement, scale: f32) -> Option<(u32, u32)> {
     ))
 }
 
-/// 段にした画素の、いちばん小さい段。元の大きさの 1/8。
-const SMALLEST_STEP: u32 = 3;
-
 /// 覚えに持つ画素の大きさ。SVG は描く大きさ（[`svg_size`]）。ほかの画像は、描く大きさ以上の
 /// 一番小さい段（元の 1/2・1/4・1/8）で、`None` は元の大きさ。段にするのは、拡大率が変わる
 /// たびに展開し直さないため。描画と先読みで同じ値になる。
@@ -730,11 +728,10 @@ fn cache_size(img: &ImagePlacement, scale: f32) -> Option<(u32, u32)> {
     if image.is_scalable() {
         return Some(need);
     }
-    (1..=SMALLEST_STEP).rev().find_map(|step| {
-        let width = image.width().div_ceil(1 << step);
-        let height = image.height().div_ceil(1 << step);
-        (width >= need.0 && height >= need.1).then_some((width, height))
-    })
+    (1..=images::SMALLEST_STEP)
+        .rev()
+        .map(|step| images::step_size(image, step))
+        .find(|&(width, height)| width >= need.0 && height >= need.1)
 }
 
 fn draw_image(
@@ -772,37 +769,23 @@ fn draw_image(
     else {
         return Err(ErrorKind::InvalidInput);
     };
-    // The crop is in pixels of the image at its own size.
-    let (fx, fy) = (src.width() as f32 / iw, src.height() as f32 / ih);
-    let (cx, cy, cw, ch) = (cx * fx, cy * fy, cw * fx, ch * fy);
-    let scale_x = width / cw;
-    let scale_y = height / ch;
-    let transform = tiny_skia::Transform::from_scale(scale_x, scale_y)
-        .post_translate(left - cx * scale_x, top - cy * scale_y);
-    // Clip to the placement box so the cropped-out parts of the
-    // source do not spill over neighbouring text.
-    let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height());
-    if let Some(mask) = &mut mask {
-        if let Some(rect) = tiny_skia::Rect::from_xywh(left, top, width, height) {
-            let mut pb = tiny_skia::PathBuilder::new();
-            pb.push_rect(rect);
-            if let Some(path) = pb.finish() {
-                mask.fill_path(
-                    &path,
-                    tiny_skia::FillRule::Winding,
-                    true,
-                    tiny_skia::Transform::identity(),
-                );
-            }
-        }
-    }
-    pixmap.draw_pixmap(
-        0,
-        0,
+    // The crop is in pixels of the image at its own size. A step of a raster
+    // image is exactly a half, a quarter or an eighth of it, the last pixel of
+    // an odd side covering less.
+    let (fx, fy) = match images::step_of(img.image(), &src) {
+        Some(step) => (step, step),
+        None => (src.width() as f32 / iw, src.height() as f32 / ih),
+    };
+    let span = |start: f32, length: f32, factor: f32| sample::Span {
+        start: start * factor,
+        length: length * factor,
+    };
+    sample::draw(
+        pixmap,
         src_pixmap,
-        &tiny_skia::PixmapPaint::default(),
-        transform,
-        mask.as_ref(),
+        (left, top, width, height),
+        (span(cx, cw, fx), span(cy, ch, fy)),
+        img.image_rendering() == ImageRendering::Pixelated,
     );
     Ok(())
 }
@@ -1622,8 +1605,13 @@ impl Renderer {
                 ]))
             }
         });
-        // The pixel of the layer that a pixel of the pixmap shows.
-        let source = |px: i32, py: i32| {
+        // A turned or scaled layer is sampled between its pixels; a plain one,
+        // and pixel art, pixel by pixel.
+        let smooth = inverse.is_some_and(|m| m.0[..4] != [1.0, 0.0, 0.0, 1.0])
+            && !matches!(item, DisplayItem::Image(img)
+                if img.image_rendering() == ImageRendering::Pixelated);
+        // Where in the layer a pixel of the pixmap looks, and the pixel there.
+        let place = |px: i32, py: i32| {
             let (sx, sy) = match inverse {
                 Some(inv) => {
                     let p = inv.apply((px as f32 + 0.5, py as f32 + 0.5));
@@ -1631,7 +1619,11 @@ impl Renderer {
                 }
                 None => (px as f32 + 0.5, py as f32 + 0.5),
             };
-            ((sx - ox).floor() as i32, (sy - oy).floor() as i32)
+            (sx - ox, sy - oy)
+        };
+        let source = |px: i32, py: i32| {
+            let (x, y) = place(px, py);
+            (x.floor() as i32, y.floor() as i32)
         };
         // The pixels that are written: where the layer lands, on the pixmap
         // and in what is drawn.
@@ -1668,6 +1660,7 @@ impl Renderer {
             x1: i64::from(corners.iter().fold(i32::MIN, |v, c| v.max(c.0))) + 1,
             y1: i64::from(corners.iter().fold(i32::MIN, |v, c| v.max(c.1))) + 1,
         }
+        .grown(i64::from(smooth), i64::from(smooth))
         .intersection(whole_layer);
         if shown.is_empty() {
             return;
@@ -1878,13 +1871,19 @@ impl Renderer {
         // Ranges without their end: an inclusive one is checked on every step.
         for py in top..bottom + 1 {
             for px in left..right + 1 {
-                let (lx, ly) = source(px, py);
                 // Outside the layer: outside the part that was worked out.
-                let (x, y) = (i64::from(lx) - part.x0, i64::from(ly) - part.y0);
-                if x < 0 || y < 0 || x as usize >= cw || y as usize >= ch {
-                    continue;
-                }
-                let src = composed[y as usize * cw + x as usize];
+                let src = if smooth {
+                    let (x, y) = place(px, py);
+                    let at = (x - part.x0 as f32, y - part.y0 as f32);
+                    sample::between(&composed, (cw, ch), at)
+                } else {
+                    let (lx, ly) = source(px, py);
+                    let (x, y) = (i64::from(lx) - part.x0, i64::from(ly) - part.y0);
+                    if x < 0 || y < 0 || x as usize >= cw || y as usize >= ch {
+                        continue;
+                    }
+                    composed[y as usize * cw + x as usize]
+                };
                 let a = u32::from(src[3]);
                 if a == 0 {
                     continue;

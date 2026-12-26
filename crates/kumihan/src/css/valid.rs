@@ -86,6 +86,18 @@ pub(super) fn is_valid(prop: &str, v: &str, em: f32, ctx: &ResolveContext) -> bo
             ],
         ),
         "image-orientation" => one_of(l, &["from-image", "none"]),
+        "image-rendering" => one_of(
+            l,
+            &[
+                "auto",
+                "smooth",
+                "high-quality",
+                "pixelated",
+                "crisp-edges",
+                "-moz-crisp-edges",
+                "-webkit-optimize-contrast",
+            ],
+        ),
         "text-orientation" => one_of(
             l,
             &[

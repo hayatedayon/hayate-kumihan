@@ -517,6 +517,7 @@ pub(crate) fn spread_page(
                         alt: fixed_page_image_alt(book, page, &image.href, &mut reads),
                         crop: None,
                         link: None,
+                        rendering: Default::default(),
                     })),
                     corner_radius: 0.0,
                     effects: None,

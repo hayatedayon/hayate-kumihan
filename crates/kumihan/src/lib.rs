@@ -527,8 +527,8 @@ pub use cache::{CacheError, StaleReason};
 #[doc(no_inline)]
 pub use display::{
     BlendMode, ClipCoord, ClipPath, DecodedImage, DisplayEffects, FilterFn, GlyphMut,
-    GlyphOrientation, GlyphRole, Gradient, GradientKind, ImageId, ItemMut, LeftOutImage,
-    LinkTarget, Point, Shadow, Size, Transform,
+    GlyphOrientation, GlyphRole, Gradient, GradientKind, ImageId, ImageRendering, ItemMut,
+    LeftOutImage, LinkTarget, Point, Shadow, Size, Transform,
 };
 #[doc(no_inline)]
 pub use fixed_layout::{FixedPagePlacement, FixedSpread};

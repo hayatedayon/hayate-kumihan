@@ -1192,6 +1192,45 @@ pub enum Hyphens {
     Auto,
 }
 
+/// 画像の扱い（`image-orientation` と `image-rendering`）。[`ComputedStyle`] を大きくしない
+/// ように、1 バイトにまとめる。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImageStyle(u8);
+
+impl ImageStyle {
+    const AS_STORED: u8 = 1;
+    const PIXELATED: u8 = 2;
+
+    /// `image-orientation: none`。画像を、ファイルの向きの情報を使わずに置く。
+    pub fn as_stored(self) -> bool {
+        self.0 & Self::AS_STORED != 0
+    }
+
+    pub(crate) fn set_as_stored(&mut self, on: bool) {
+        self.set(Self::AS_STORED, on);
+    }
+
+    /// `image-rendering`。
+    pub fn rendering(self) -> crate::display::ImageRendering {
+        if self.0 & Self::PIXELATED != 0 {
+            crate::display::ImageRendering::Pixelated
+        } else {
+            crate::display::ImageRendering::Auto
+        }
+    }
+
+    pub(crate) fn set_rendering(&mut self, rendering: crate::display::ImageRendering) {
+        self.set(
+            Self::PIXELATED,
+            rendering == crate::display::ImageRendering::Pixelated,
+        );
+    }
+
+    fn set(&mut self, bit: u8, on: bool) {
+        self.0 = (self.0 & !bit) | (u8::from(on) * bit);
+    }
+}
+
 /// Fully resolved style for one element in context.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -1311,8 +1350,8 @@ pub struct ComputedStyle {
     pub break_inside_avoid: bool,
     /// `direction: rtl`.
     pub direction_rtl: bool,
-    /// `image-orientation: none`。画像を、ファイルの向きの情報を使わずに置く。
-    pub image_as_stored: bool,
+    /// `image-orientation` と `image-rendering`。
+    pub images: ImageStyle,
     /// `font-variant: small-caps` (approximated by uppercase).
     pub small_caps: bool,
     pub min_height: Option<f32>,
@@ -1560,7 +1599,7 @@ impl Default for ComputedStyle {
             break_after_avoid: false,
             break_inside_avoid: false,
             direction_rtl: false,
-            image_as_stored: false,
+            images: ImageStyle::default(),
             small_caps: false,
             min_height: None,
             max_height: None,
@@ -3228,7 +3267,7 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         keep_all: parent.keep_all,
         list_style_type: parent.list_style_type.clone(),
         direction_rtl: parent.direction_rtl,
-        image_as_stored: parent.image_as_stored,
+        images: parent.images,
         small_caps: parent.small_caps,
         decoration_style: parent.decoration_style,
         writing_mode: parent.writing_mode,
@@ -3751,10 +3790,21 @@ fn apply_text_layout_declaration(
         }
         "image-orientation" => {
             if v.eq_ignore_ascii_case("none") {
-                style.image_as_stored = true;
+                style.images.set_as_stored(true);
             } else if v.eq_ignore_ascii_case("from-image") {
-                style.image_as_stored = false;
+                style.images.set_as_stored(false);
             }
+        }
+        "image-rendering" => {
+            use crate::display::ImageRendering;
+            let rendering = match v.to_ascii_lowercase().as_str() {
+                "pixelated" | "crisp-edges" | "-moz-crisp-edges" => ImageRendering::Pixelated,
+                "auto" | "smooth" | "high-quality" | "-webkit-optimize-contrast" => {
+                    ImageRendering::Auto
+                }
+                _ => style.images.rendering(),
+            };
+            style.images.set_rendering(rendering);
         }
         "text-orientation" => {
             style.text_orientation = Some(TextOrientation::parse(&v.to_ascii_lowercase()));
@@ -8059,6 +8109,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "writing-mode",
     "text-orientation",
     "image-orientation",
+    "image-rendering",
     "flex-direction",
     "flex-wrap",
     "flex-flow",

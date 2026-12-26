@@ -7,7 +7,7 @@ use std::sync::Arc;
 use hayate_kumihan::display::{DecodedImage, ImageHandle, ImageId};
 use hayate_kumihan::{CancelToken, DisplayItem, ErrorKind, Page, Result};
 
-use crate::images::{bytes_of_size, decode, decode_cost, take};
+use crate::images::{bytes_of_size, decode, decode_cost, halved_to, take};
 use crate::{
     cache_size, catch_render, check_scale, svg_size, RenderOptions, RenderReport, Renderer,
 };
@@ -63,6 +63,8 @@ struct Job {
     image: ImageHandle,
     href: Option<String>,
     size: Option<(u32, u32)>,
+    /// 覚えにあった大きい画素。あれば、ファイルを展開せずに段を作る。
+    larger: Option<Arc<DecodedImage>>,
     /// ページに出てくる回数。報告は出てくるたびに数える。
     times: usize,
 }
@@ -92,6 +94,15 @@ impl Spend {
     fn run(&mut self, job: &Job) -> Option<Outcome> {
         if bytes_of_size(&job.image, job.size) > self.room {
             return None;
+        }
+        if let (Some(larger), Some(size)) = (&job.larger, job.size) {
+            return Some(match halved_to(larger, size) {
+                Ok(pixels) => {
+                    self.room = self.room.saturating_sub(pixels.rgba().len() as u64);
+                    Outcome::Made(pixels)
+                }
+                Err(kind) => Outcome::Refused(kind),
+            });
         }
         let bytes = decode_cost(&job.image, job.size);
         let left = take(self.left, self.budget, bytes);
@@ -336,6 +347,7 @@ impl Renderer {
                                     image: image.clone(),
                                     href: href.map(str::to_string),
                                     size,
+                                    larger: self.images.larger(image, size),
                                     times: 1,
                                 });
                             }

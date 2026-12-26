@@ -1,0 +1,425 @@
+//! 画像の画素を、描く大きさに合わせて取り出す。縮む軸は面積の平均、広がる軸は双線形
+//! （`image-rendering: pixelated` では最近傍）。切り抜きの外の画素は読まない。
+//!
+//! 画素は乗算済みなので、そのまま重みを付けて混ぜても透明な縁は黒ずまない。
+
+/// 1 つの軸で、描く画素 1 つに混ぜる画素の数の上限。これより大きく縮めるときは間を空けて
+/// 読むので、描く手間は描く画素の数で抑えられる。
+const MAX_TAPS: usize = 8;
+
+/// 重みの合計。
+const ONE: u32 = 1 << 14;
+
+/// 1 回に作る行の数。作った画素を持つ量を抑える。
+const BAND: u32 = 64;
+
+/// 軸の上の、切り抜く範囲（元の画素）。
+#[derive(Clone, Copy)]
+pub(crate) struct Span {
+    pub(crate) start: f32,
+    pub(crate) length: f32,
+}
+
+/// 描く画素 1 つの、混ぜる画素と重み。
+#[derive(Clone, Copy)]
+struct Taps {
+    count: usize,
+    at: [u32; MAX_TAPS],
+    weight: [u32; MAX_TAPS],
+}
+
+/// 箱の長さ `boxed` のうち `from..to` の画素の [`Taps`]。`size` は元の画素の数。
+fn taps(span: Span, size: u32, boxed: f64, from: u32, to: u32, pixelated: bool) -> Vec<Taps> {
+    let (start, length) = (f64::from(span.start), f64::from(span.length));
+    // 切り抜きに掛かる画素だけを読む。
+    let last = ((start + length - 1e-3).ceil() - 1.0).clamp(0.0, f64::from(size - 1)) as u32;
+    let first = (start + 1e-3).floor().clamp(0.0, f64::from(last)) as u32;
+    let inside = |p: f64| p.clamp(f64::from(first), f64::from(last)) as u32;
+    let step = length / boxed;
+    (from..to)
+        .map(|i| {
+            let mut taps = Taps {
+                count: 0,
+                at: [0; MAX_TAPS],
+                weight: [0; MAX_TAPS],
+            };
+            let mut add = |at: u32, weight: u32| {
+                if weight > 0 {
+                    taps.at[taps.count] = at;
+                    taps.weight[taps.count] = weight;
+                    taps.count += 1;
+                }
+            };
+            if step > 1.0 + 1e-6 {
+                let a = start + f64::from(i) * step;
+                let b = a + step;
+                let covered = (b.ceil() - a.floor()) as usize;
+                if covered <= MAX_TAPS {
+                    // 端の画素は重なりの分だけ。丸めの余りは最後の画素が取る。
+                    let mut left = ONE;
+                    let mut p = a.floor();
+                    for n in 0..covered {
+                        let overlap = (b.min(p + 1.0) - a.max(p)).max(0.0);
+                        let weight = if n + 1 == covered {
+                            left
+                        } else {
+                            ((overlap / step * f64::from(ONE)).round() as u32).min(left)
+                        };
+                        left -= weight;
+                        add(inside(p), weight);
+                        p += 1.0;
+                    }
+                } else {
+                    for n in 0..MAX_TAPS {
+                        let at = a + (n as f64 + 0.5) * step / MAX_TAPS as f64;
+                        add(inside(at.floor()), ONE / MAX_TAPS as u32);
+                    }
+                }
+            } else if pixelated {
+                add(inside((start + (f64::from(i) + 0.5) * step).floor()), ONE);
+            } else {
+                let at = start + (f64::from(i) + 0.5) * step - 0.5;
+                let low = at.floor();
+                let high = (((at - low) * f64::from(ONE)).round() as u32).min(ONE);
+                add(inside(low), ONE - high);
+                add(inside(low + 1.0), high);
+            }
+            taps
+        })
+        .collect()
+}
+
+/// 元の 1 行を横に混ぜる（8 ビットの小数を付けた値）。
+fn across(row: &[u8], columns: &[Taps], out: &mut [u16]) {
+    for (taps, out) in columns.iter().zip(out.as_chunks_mut::<4>().0) {
+        let mut sum = [ONE >> 7; 4];
+        for n in 0..taps.count {
+            let at = taps.at[n] as usize * 4;
+            if let Some(pixel) = row.get(at..at + 4) {
+                for (sum, &value) in sum.iter_mut().zip(pixel) {
+                    *sum += u32::from(value) * taps.weight[n];
+                }
+            }
+        }
+        for (out, sum) in out.iter_mut().zip(sum) {
+            *out = (sum >> 6) as u16;
+        }
+    }
+}
+
+/// `source` の `crop` を、左上が `(left, top)` で大きさが `(width, height)` の箱（画素の境に
+/// 合わせた物）に描く。
+pub(crate) fn draw(
+    pixmap: &mut tiny_skia::PixmapMut<'_>,
+    source: tiny_skia::PixmapRef<'_>,
+    (left, top, width, height): (f32, f32, f32, f32),
+    (crop_x, crop_y): (Span, Span),
+    pixelated: bool,
+) {
+    if ![left, top, width, height].iter().all(|v| v.is_finite()) {
+        return;
+    }
+    // 切り抜きの無い元の大きさの画像は、混ぜずにそのまま置く。
+    let whole = |span: Span, size: u32, boxed: f32| {
+        span.start == 0.0 && span.length == size as f32 && boxed == size as f32
+    };
+    if whole(crop_x, source.width(), width) && whole(crop_y, source.height(), height) {
+        pixmap.draw_pixmap(
+            left as i32,
+            top as i32,
+            source,
+            &tiny_skia::PixmapPaint::default(),
+            tiny_skia::Transform::identity(),
+            None,
+        );
+        return;
+    }
+    // 箱のうち、描く先に入る所（箱の中の位置）。
+    let visible = |start: f32, length: f32, limit: u32| {
+        let from = (-start).max(0.0).min(length);
+        let to = (limit as f32 - start).max(0.0).min(length);
+        (from as u32, to as u32)
+    };
+    let (x0, x1) = visible(left, width, pixmap.width());
+    let (y0, y1) = visible(top, height, pixmap.height());
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let columns = taps(crop_x, source.width(), f64::from(width), x0, x1, pixelated);
+    let rows = taps(
+        crop_y,
+        source.height(),
+        f64::from(height),
+        y0,
+        y1,
+        pixelated,
+    );
+    let across_width = columns.len() * 4;
+    let stride = source.width() as usize * 4;
+    // 横に混ぜた行。隣の行は同じ元の行を使うので、少しだけ覚える。
+    let mut kept: Vec<(u32, Vec<u16>)> = Vec::new();
+    let mut next = 0;
+    let mut sum = vec![0_u32; across_width];
+    let mut band = Vec::new();
+    for (start, rows) in (y0..)
+        .step_by(BAND as usize)
+        .zip(rows.chunks(BAND as usize))
+    {
+        band.clear();
+        for taps in rows {
+            sum.fill(ONE >> 1 << 8);
+            for n in 0..taps.count {
+                let at = taps.at[n];
+                let found = kept.iter().position(|(row, _)| *row == at);
+                let found = found.unwrap_or_else(|| {
+                    let slot = if kept.len() <= MAX_TAPS {
+                        kept.push((at, vec![0; across_width]));
+                        kept.len() - 1
+                    } else {
+                        next = (next + 1) % kept.len();
+                        kept[next].0 = at;
+                        next
+                    };
+                    let from = at as usize * stride;
+                    let row = source.data().get(from..from + stride).unwrap_or_default();
+                    across(row, &columns, &mut kept[slot].1);
+                    slot
+                });
+                let weight = taps.weight[n];
+                for (sum, &value) in sum.iter_mut().zip(&kept[found].1) {
+                    *sum += u32::from(value) * weight;
+                }
+            }
+            band.extend(sum.iter().map(|&v| (v >> 22) as u8));
+        }
+        let Some(made) =
+            tiny_skia::PixmapRef::from_bytes(&band, columns.len() as u32, rows.len() as u32)
+        else {
+            continue;
+        };
+        pixmap.draw_pixmap(
+            (left as i64 + i64::from(x0)) as i32,
+            (top as i64 + i64::from(start)) as i32,
+            made,
+            &tiny_skia::PixmapPaint::default(),
+            tiny_skia::Transform::identity(),
+            None,
+        );
+    }
+}
+
+/// 層の `(x, y)`（画素の中心は 0.5 ずれた所）のまわりの 4 画素を混ぜる。層の画素は色に
+/// 透明度を掛けていない値なので、掛けて混ぜてから戻す。範囲の外は透明。
+pub(crate) fn between(
+    pixels: &[[u8; 4]],
+    (width, height): (usize, usize),
+    (x, y): (f32, f32),
+) -> [u8; 4] {
+    // 画素の中心を単位にした位置を、1/256 画素の整数にする。
+    let fixed = |v: f32| ((v - 0.5) * 256.0).round() as i64;
+    let (x, y) = (fixed(x), fixed(y));
+    let (left, top) = (x >> 8, y >> 8);
+    let (fx, fy) = ((x & 255) as u32, (y & 255) as u32);
+    let weights = [
+        (256 - fx) * (256 - fy),
+        fx * (256 - fy),
+        (256 - fx) * fy,
+        fx * fy,
+    ];
+    let at = |dx: i64, dy: i64| {
+        let (x, y) = (left.saturating_add(dx), top.saturating_add(dy));
+        if x < 0 || y < 0 || x as usize >= width || y as usize >= height {
+            return [0; 4];
+        }
+        let index = y as usize * width + x as usize;
+        pixels.get(index).copied().unwrap_or_default()
+    };
+    let four = [at(0, 0), at(1, 0), at(0, 1), at(1, 1)];
+    // 4 画素とも不透明なら、透明度を掛けずに混ぜる。ページの画像のほとんどがこれ。
+    if four.iter().all(|pixel| pixel[3] == 255) {
+        let mut out = [255; 4];
+        for (c, out) in out.iter_mut().take(3).enumerate() {
+            let sum: u32 = (0..4).map(|i| u32::from(four[i][c]) * weights[i]).sum();
+            *out = ((sum + (1 << 15)) >> 16) as u8;
+        }
+        return out;
+    }
+    let shares: [u32; 4] = std::array::from_fn(|i| weights[i] * u32::from(four[i][3]));
+    let alpha: u32 = shares.iter().sum();
+    if alpha < 1 << 15 {
+        return [0; 4];
+    }
+    let mut out = [((alpha + (1 << 15)) >> 16) as u8; 4];
+    for (c, out) in out.iter_mut().take(3).enumerate() {
+        let sum: u64 = (0..4)
+            .map(|i| u64::from(four[i][c]) * u64::from(shares[i]))
+            .sum();
+        *out = ((sum + u64::from(alpha / 2)) / u64::from(alpha)) as u8;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{RenderOptions, Renderer};
+    use hayate_kumihan::display::{
+        DecodedImage, ImageHandle, ImagePlacement, ImageRendering, Rect,
+    };
+    use hayate_kumihan::Page;
+
+    /// 画素ごとに `color` の色（乗算済み）の画像。
+    fn image(w: u32, h: u32, color: impl Fn(u32, u32) -> [u8; 4]) -> ImageHandle {
+        let rgba = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .flat_map(|(x, y)| color(x, y))
+            .collect();
+        ImageHandle::from_decoded(DecodedImage::new(w, h, rgba).unwrap())
+    }
+
+    fn noise(x: u32, y: u32) -> [u8; 4] {
+        let v = (x * 37 + y * 101 + x * y * 7) % 251;
+        [v as u8, (v * 3 % 256) as u8, (255 - v) as u8, 255]
+    }
+
+    fn render(size: (f32, f32), placed: Vec<ImagePlacement>) -> tiny_skia::Pixmap {
+        let mut page = Page::new(size.0, size.1);
+        for image in placed {
+            page.push_image(image);
+        }
+        let rendered = Renderer::new().render(&page, &RenderOptions::new(1.0));
+        rendered.unwrap().into_pixmap()
+    }
+
+    fn colors(pixmap: &tiny_skia::Pixmap) -> std::collections::BTreeSet<[u8; 4]> {
+        let pixels = pixmap.pixels().iter();
+        pixels
+            .map(|p| [p.red(), p.green(), p.blue(), p.alpha()])
+            .collect()
+    }
+
+    #[test]
+    fn an_image_at_its_own_size_keeps_its_pixels() {
+        let shown = render(
+            (40.0, 30.0),
+            vec![ImagePlacement::new(
+                Rect::new(5.0, 4.0, 31.0, 23.0),
+                image(31, 23, noise),
+            )],
+        );
+        for y in 0..23 {
+            for x in 0..31 {
+                let p = shown.pixel(x + 5, y + 4).unwrap();
+                assert_eq!([p.red(), p.green(), p.blue(), 255], noise(x, y));
+            }
+        }
+    }
+
+    #[test]
+    fn a_transparent_edge_does_not_darken() {
+        // 左半分は白、右半分は透明（乗算済みなので 0）。
+        let half = |x: u32, _| if x < 4 { [255; 4] } else { [0; 4] };
+        for width in [5.0, 29.0] {
+            let placed = ImagePlacement::new(Rect::new(0.0, 0.0, width, width), image(8, 8, half));
+            let shown = render((width, width), vec![placed]);
+            assert_eq!(colors(&shown), [[255; 4]].into(), "width {width}");
+        }
+    }
+
+    #[test]
+    fn pixelated_enlarges_by_the_nearest_pixel_and_shrinks_as_usual() {
+        let checker = |x: u32, y: u32| {
+            let v = if (x + y) % 2 == 0 { 0 } else { 255 };
+            [v, v, v, 255]
+        };
+        let shown = |width: f32, rendering| {
+            let placed =
+                ImagePlacement::new(Rect::new(0.0, 0.0, width, width), image(8, 8, checker))
+                    .with_image_rendering(rendering);
+            colors(&render((width, width), vec![placed]))
+        };
+        assert_eq!(shown(29.0, ImageRendering::Pixelated).len(), 2);
+        assert!(shown(29.0, ImageRendering::Auto).len() > 2);
+        assert_eq!(
+            shown(5.0, ImageRendering::Pixelated),
+            shown(5.0, ImageRendering::Auto)
+        );
+    }
+
+    #[test]
+    fn a_part_of_a_picture_is_the_same_as_that_part_of_the_whole() {
+        let source = tiny_skia::PixmapRef::from_bytes;
+        let picture = image(90, 140, noise);
+        let pixels = picture.decode().unwrap();
+        let source = source(pixels.rgba(), 90, 140).unwrap();
+        let span = |length| super::Span { start: 0.0, length };
+        for (width, height) in [(61.0, 97.0), (233.0, 301.0)] {
+            let draw = |size: (u32, u32), at: (f32, f32)| {
+                let mut pixmap = tiny_skia::Pixmap::new(size.0, size.1).unwrap();
+                super::draw(
+                    &mut pixmap.as_mut(),
+                    source,
+                    (at.0, at.1, width, height),
+                    (span(90.0), span(140.0)),
+                    false,
+                );
+                pixmap
+            };
+            let whole = draw((width as u32, height as u32), (0.0, 0.0));
+            let part = draw((40, 80), (-13.0, -7.0));
+            for y in 0..80 {
+                for x in 0..40 {
+                    assert_eq!(part.pixel(x, y), whole.pixel(x + 13, y + 7), "{x} {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn neither_side_of_a_crop_takes_pixels_from_the_other() {
+        // 左半分は黒、右半分は白の絵を、2 枚に切って隣り合わせに置く。
+        let picture = image(90, 20, |x, _| {
+            let v = if x < 45 { 0 } else { 255 };
+            [v, v, v, 255]
+        });
+        let pixels = picture.decode().unwrap();
+        let source = tiny_skia::PixmapRef::from_bytes(pixels.rgba(), 90, 20).unwrap();
+        // 面積の平均、双線形、最近傍のそれぞれ。
+        for (half, pixelated) in [(31_u32, false), (58, false), (58, true)] {
+            let mut pixmap = tiny_skia::Pixmap::new(half * 2, 15).unwrap();
+            pixmap.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+            for (left, start) in [(0, 0.0), (half, 45.0)] {
+                super::draw(
+                    &mut pixmap.as_mut(),
+                    source,
+                    (left as f32, 0.0, half as f32, 15.0),
+                    (
+                        super::Span {
+                            start,
+                            length: 45.0,
+                        },
+                        super::Span {
+                            start: 0.0,
+                            length: 20.0,
+                        },
+                    ),
+                    pixelated,
+                );
+            }
+            for x in 0..half * 2 {
+                let v = if x < half { 0 } else { 255 };
+                let p = pixmap.pixel(x, 7).unwrap();
+                assert_eq!([p.red(), p.green(), p.blue()], [v; 3], "{half} {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn sampling_between_pixels_does_not_darken_a_transparent_edge() {
+        // 白と透明が並ぶ所の間は、色は白のままで薄くなる。
+        let pixels = [[255, 255, 255, 255], [0, 0, 0, 0]];
+        let at = |x| super::between(&pixels, (2, 1), (x, 0.5));
+        assert_eq!(at(0.5), [255; 4]);
+        assert_eq!(at(1.0), [255, 255, 255, 128]);
+        assert_eq!(at(1.5), [0; 4]);
+    }
+}

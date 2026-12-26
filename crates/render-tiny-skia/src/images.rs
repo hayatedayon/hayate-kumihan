@@ -349,6 +349,11 @@ impl ImageCache {
             return found.map_err(|(kind, _)| kind);
         }
         self.drawn(key);
+        // 大きい段か元の画素が残っていれば、ファイルを展開せずに作る。
+        if let Some(pixels) = self.halve_from_larger(image, size) {
+            self.keep(key, image, &pixels);
+            return Ok(pixels);
+        }
         let bytes = decode_cost(image, size);
         let left = take(self.left, self.budget, bytes)?;
         // 失敗が分かるまでに展開の仕事を全部することがあるので、失敗の残りが足りなければ
@@ -371,6 +376,42 @@ impl ImageCache {
                 Err(kind)
             }
         }
+    }
+
+    /// 覚えにある、`size` の段より大きい画素。ラスター画像の段を作る元になる。
+    pub(crate) fn larger(
+        &self,
+        image: &ImageHandle,
+        size: Option<(u32, u32)>,
+    ) -> Option<Arc<DecodedImage>> {
+        let (width, _) = size.filter(|_| !image.is_scalable())?;
+        let found = |size: (u32, u32)| {
+            let key = (self.id_of(image), size.0, size.1);
+            let slots = self.entries.get(&key);
+            let entry = slots.and_then(|slots| slots.iter().find(|e| e.image.same_image(image)));
+            let large = self.large.as_ref().filter(|(large_key, large, _)| {
+                (large_key.1, large_key.2) == size && large.same_image(image)
+            });
+            entry
+                .map(|entry| Arc::clone(&entry.pixels))
+                .or_else(|| large.map(|(.., pixels)| Arc::clone(pixels)))
+        };
+        // 近い段から。
+        (1..=SMALLEST_STEP)
+            .rev()
+            .map(|step| step_size(image, step))
+            .filter(|step| step.0 > width)
+            .find_map(found)
+            .or_else(|| found((0, 0)))
+    }
+
+    fn halve_from_larger(
+        &self,
+        image: &ImageHandle,
+        size: Option<(u32, u32)>,
+    ) -> Option<Arc<DecodedImage>> {
+        let from = self.larger(image, size)?;
+        halved_to(&from, size?).ok()
     }
 
     /// 覚えにある画素か失敗。画素は使ったことにする。失敗には、覚えたときの画像の番号を付ける。
@@ -543,6 +584,63 @@ impl ImageCache {
     }
 }
 
+/// 段にした画素の、いちばん小さい段。元の大きさの 1/8。
+pub(crate) const SMALLEST_STEP: u32 = 3;
+
+/// `step` 回半分にした大きさ。
+pub(crate) fn step_size(image: &ImageHandle, step: u32) -> (u32, u32) {
+    (
+        image.width().div_ceil(1 << step),
+        image.height().div_ceil(1 << step),
+    )
+}
+
+/// `pixels` がラスター画像の段の画素なら、元の 1 画素がその何画素にあたるか。
+pub(crate) fn step_of(image: &ImageHandle, pixels: &DecodedImage) -> Option<f32> {
+    if image.is_scalable() {
+        return None;
+    }
+    let made = (pixels.width(), pixels.height());
+    (0..=SMALLEST_STEP)
+        .find(|&step| step_size(image, step) == made)
+        .map(|step| 1.0 / (1 << step) as f32)
+}
+
+/// 縦横を半分にする（端の数が奇数なら切り上げ）。2 × 2 の画素の平均。
+fn halved(from: &DecodedImage) -> Result<DecodedImage, ErrorKind> {
+    let (width, height) = (from.width() as usize, from.height() as usize);
+    let mut rgba = Vec::with_capacity(width.div_ceil(2) * height.div_ceil(2) * 4);
+    for y in (0..height).step_by(2) {
+        let row = |y: usize| &from.rgba()[y * width * 4..(y + 1) * width * 4];
+        let (upper, lower) = (row(y), row((y + 1).min(height - 1)));
+        for x in (0..width).step_by(2) {
+            let (a, b) = (x * 4, (x + 1).min(width - 1) * 4);
+            for c in 0..4 {
+                let sum = u16::from(upper[a + c])
+                    + u16::from(upper[b + c])
+                    + u16::from(lower[a + c])
+                    + u16::from(lower[b + c]);
+                rgba.push(((sum + 2) / 4) as u8);
+            }
+        }
+    }
+    DecodedImage::new(width.div_ceil(2) as u32, height.div_ceil(2) as u32, rgba)
+        .map_err(|error| error.kind())
+}
+
+/// `from`（元の画素か段の画素）を `size` の段まで半分にする。半分を重ねるので、どの段から
+/// 作っても同じ画素になる。
+pub(crate) fn halved_to(
+    from: &Arc<DecodedImage>,
+    size: (u32, u32),
+) -> Result<Arc<DecodedImage>, ErrorKind> {
+    let mut pixels = Arc::clone(from);
+    while pixels.width() > size.0 || pixels.height() > size.1 {
+        pixels = Arc::new(halved(&pixels)?);
+    }
+    Ok(pixels)
+}
+
 /// 失敗を覚える見出し。ラスター画像の展開の失敗は、どの段でも同じ。
 fn failure_key(key: Key, image: &ImageHandle) -> Key {
     if image.is_scalable() {
@@ -606,7 +704,7 @@ pub(crate) fn decode(
 ) -> Result<Arc<DecodedImage>, ErrorKind> {
     match size {
         Some((width, height)) if image.is_scalable() => image.decode_at(width, height),
-        Some((width, height)) => image.decode_scaled(width, height),
+        Some(size) => return halved_to(&image.decode().map_err(|error| error.kind())?, size),
         None => image.decode(),
     }
     .map_err(|error| error.kind())
@@ -733,5 +831,39 @@ mod tests {
         draw(&mut cache, None);
         let third = draw(&mut cache, Some(&large)).unwrap();
         assert!(!Arc::ptr_eq(&first, &third));
+    }
+
+    #[test]
+    fn a_step_made_from_larger_pixels_is_the_same_as_from_the_file() {
+        let mut pixmap = tiny_skia::Pixmap::new(37, 23).unwrap();
+        for (i, byte) in pixmap.data_mut().iter_mut().enumerate() {
+            *byte = if i % 4 == 3 {
+                255
+            } else {
+                (i * 31 % 251) as u8
+            };
+        }
+        let image = ImageHandle::from_encoded(pixmap.encode_png().unwrap()).unwrap();
+        let size = |step| (step > 0).then(|| step_size(&image, step));
+        for step in 1..=SMALLEST_STEP {
+            let from_file = decode(&image, size(step)).unwrap();
+            // 元の画素と、途中の段の、どれを覚えていても。
+            for larger in 0..step {
+                let mut cache = ImageCache::new(1 << 20, 1 << 20);
+                cache.begin();
+                cache.get(&image, size(larger)).unwrap();
+                // 展開の量を使い切っていても作れる。
+                cache.left = 0;
+                cache.failed_left = 0;
+                let made = cache.get(&image, size(step)).unwrap();
+                cache.end();
+                assert_eq!(made.rgba(), from_file.rgba(), "{step} from {larger}");
+                assert_eq!(
+                    (made.width(), made.height()),
+                    step_size(&image, step),
+                    "{step} from {larger}"
+                );
+            }
+        }
     }
 }

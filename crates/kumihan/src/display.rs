@@ -2568,6 +2568,26 @@ pub(crate) struct ImageMeta {
     pub(crate) crop: Option<Rect>,
     // 画像を囲むリンクの行き先。組版の最後に、この画像の `LinkArea` を作る。
     pub(crate) link: Option<Arc<str>>,
+    // `image-rendering`。
+    pub(crate) rendering: ImageRendering,
+}
+
+/// How the pixels of an image are meant to be shown when it is drawn larger
+/// than it is: the value of the CSS `image-rendering` of the element it comes
+/// from. It says nothing about an image drawn smaller than it is, which is to
+/// be drawn smoothly either way; an image enlarged along one axis and shrunk
+/// along the other follows this along the enlarged axis only. Read it with
+/// [`ImagePlacement::image_rendering`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ImageRendering {
+    /// `auto`, `smooth`, `high-quality` and `-webkit-optimize-contrast`:
+    /// enlarge smoothly.
+    #[default]
+    Auto,
+    /// `pixelated`, `crisp-edges` and `-moz-crisp-edges`: keep the shape of
+    /// the pixels when enlarging (nearest neighbour), for pixel art.
+    Pixelated,
 }
 
 impl ImagePlacement {
@@ -2596,6 +2616,21 @@ impl ImagePlacement {
     /// the intrinsic size of the image in pixels.
     pub fn image(&self) -> &ImageHandle {
         &self.image
+    }
+
+    /// How the image is meant to be enlarged (the CSS `image-rendering`).
+    pub fn image_rendering(&self) -> ImageRendering {
+        self.meta
+            .as_deref()
+            .map_or_else(Default::default, |m| m.rendering)
+    }
+
+    /// This image with another [`ImageRendering`].
+    pub fn with_image_rendering(mut self, rendering: ImageRendering) -> Self {
+        if rendering != self.image_rendering() {
+            self.meta.get_or_insert_default().rendering = rendering;
+        }
+        self
     }
 
     /// `border-radius` of the placed image in page units; 0 for square corners.

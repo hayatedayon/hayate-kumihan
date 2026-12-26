@@ -400,6 +400,8 @@ ImagePlacement | struct | {  ..private }
     .new:fn(rect: Rect, image: ImageHandle) -> Self
     .rect:fn(self: &Self) -> Rect
     .image:fn(self: &Self) -> &ImageHandle
+    .image_rendering:fn(self: &Self) -> ImageRendering
+    .with_image_rendering:fn(self: Self, rendering: ImageRendering) -> Self
     .corner_radius:fn(self: &Self) -> f32
     .with_rect:fn(self: Self, rect: Rect) -> Self
     .with_corner_radius:fn(self: Self, radius: f32) -> Self
@@ -413,6 +415,9 @@ ImagePlacement | struct | {  ..private }
     .is_upscaled:fn(self: &Self) -> bool
     .fit_scale:fn(self: &Self, max_w: f32, max_h: f32) -> f32
     .fit_size:fn(self: &Self, max_w: f32, max_h: f32) -> Size
+ImageRendering | enum [non_exhaustive] | { Auto, Pixelated }
+    traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 ItemMut | enum [non_exhaustive] | { Glyph(GlyphMut<'a>), Rect(&'a mut RectPlacement), Image(&'a mut ImagePlacement) }
     traits: Debug
     auto: Send, Sync, Unpin
@@ -1057,6 +1062,8 @@ display::ImagePlacement | struct | {  ..private }
     .new:fn(rect: Rect, image: ImageHandle) -> Self
     .rect:fn(self: &Self) -> Rect
     .image:fn(self: &Self) -> &ImageHandle
+    .image_rendering:fn(self: &Self) -> ImageRendering
+    .with_image_rendering:fn(self: Self, rendering: ImageRendering) -> Self
     .corner_radius:fn(self: &Self) -> f32
     .with_rect:fn(self: Self, rect: Rect) -> Self
     .with_corner_radius:fn(self: Self, radius: f32) -> Self
@@ -1070,6 +1077,9 @@ display::ImagePlacement | struct | {  ..private }
     .is_upscaled:fn(self: &Self) -> bool
     .fit_scale:fn(self: &Self, max_w: f32, max_h: f32) -> f32
     .fit_size:fn(self: &Self, max_w: f32, max_h: f32) -> Size
+display::ImageRendering | enum [non_exhaustive] | { Auto, Pixelated }
+    traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 display::ItemMut | enum [non_exhaustive] | { Glyph(GlyphMut<'a>), Rect(&'a mut RectPlacement), Image(&'a mut ImagePlacement) }
     traits: Debug
     auto: Send, Sync, Unpin
