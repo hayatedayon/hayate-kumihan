@@ -235,17 +235,10 @@ pub enum GlyphImageKind {
     Color,
 }
 
-/// The smallest drawing scale [`Fonts::glyph_image`] accepts (and a renderer
-/// should accept): 1/64.
-pub const MIN_SCALE: f32 = 1.0 / 64.0;
-/// The largest drawing scale [`Fonts::glyph_image`] accepts (and a renderer
-/// should accept): 64.
-pub const MAX_SCALE: f32 = 64.0;
-
-/// Whether `scale` is a drawing scale: a finite number from [`MIN_SCALE`] to
-/// [`MAX_SCALE`].
+/// Whether `scale` is a drawing scale: a finite number from [`Fonts::MIN_GLYPH_SCALE`] to
+/// [`Fonts::MAX_GLYPH_SCALE`].
 pub(crate) fn is_valid_scale(scale: f32) -> bool {
-    (MIN_SCALE..=MAX_SCALE).contains(&scale)
+    (Fonts::MIN_GLYPH_SCALE..=Fonts::MAX_GLYPH_SCALE).contains(&scale)
 }
 
 /// Why [`Fonts::glyph_image`] could not draw a glyph, or
@@ -257,7 +250,7 @@ pub(crate) fn is_valid_scale(scale: f32) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum GlyphError {
-    /// The scale is not a number from [`MIN_SCALE`] to [`MAX_SCALE`].
+    /// The scale is not a number from [`Fonts::MIN_GLYPH_SCALE`] to [`Fonts::MAX_GLYPH_SCALE`].
     InvalidScale,
     /// The font of the glyph is not in these `Fonts`: the glyph belongs to
     /// another engine, or to a book font that has been released.
@@ -1350,6 +1343,13 @@ impl FontState {
 }
 
 impl Fonts {
+    /// The smallest drawing scale [`Fonts::glyph_image`] accepts (and a renderer
+    /// should accept): 1/64.
+    pub const MIN_GLYPH_SCALE: f32 = 1.0 / 64.0;
+    /// The largest drawing scale [`Fonts::glyph_image`] accepts (and a renderer
+    /// should accept): 64.
+    pub const MAX_GLYPH_SCALE: f32 = 64.0;
+
     pub(crate) fn new(system: FontSystem) -> Self {
         let environment_key = environment_key_of(&system, &HashMap::new());
         Self {
@@ -1573,7 +1573,7 @@ impl Fonts {
     ///
     /// Returns `Ok(None)` when there is nothing to draw (a space), and a
     /// [`GlyphError`] when the glyph should be drawn and cannot be: `scale`
-    /// is not a number from [`MIN_SCALE`] to [`MAX_SCALE`], the font is not
+    /// is not a number from [`Fonts::MIN_GLYPH_SCALE`] to [`Fonts::MAX_GLYPH_SCALE`], the font is not
     /// in these `Fonts`, the image would have more than 16 Mpx or the size on
     /// the device is over 16,384 px, or the font could not draw it. A
     /// renderer skips a glyph that has no image.
@@ -2228,8 +2228,8 @@ mod tests {
             f32::INFINITY,
             f32::NEG_INFINITY,
             f32::MAX,
-            MAX_SCALE * 1.01,
-            MIN_SCALE * 0.99,
+            Fonts::MAX_GLYPH_SCALE * 1.01,
+            Fonts::MIN_GLYPH_SCALE * 0.99,
         ] {
             assert!(
                 fonts.glyph_image(&glyph, scale).ok().flatten().is_none(),
@@ -2238,7 +2238,16 @@ mod tests {
         }
         // Nothing was remembered for them.
         assert_eq!(engine.stats().glyph_cache_images, 0);
-        for scale in [MIN_SCALE, 0.5, 1.0, 1.25, 1.5, 2.0, 3.0, MAX_SCALE] {
+        for scale in [
+            Fonts::MIN_GLYPH_SCALE,
+            0.5,
+            1.0,
+            1.25,
+            1.5,
+            2.0,
+            3.0,
+            Fonts::MAX_GLYPH_SCALE,
+        ] {
             if let Some(image) = fonts.glyph_image(&glyph, scale).ok().flatten() {
                 assert_eq!(image.scale(), scale);
             }

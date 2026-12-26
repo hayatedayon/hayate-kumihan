@@ -234,6 +234,8 @@ FontWeight | struct | (pub u16)
 Fonts | struct | {  ..private }
     traits: Clone, Debug
     .glyph_outline:fn(self: &Self, glyph: &GlyphPlacement) -> Result<Option<GlyphOutline>, GlyphError>
+    .MIN_GLYPH_SCALE: const f32
+    .MAX_GLYPH_SCALE: const f32
     .glyph_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .clear_glyph_cache:fn(self: &Self)
     .font_data:fn(self: &Self, id: FontId) -> Option<FontData>
@@ -415,8 +417,6 @@ LinkTarget | enum [non_exhaustive] | { Internal{href: String, chapter_index: usi
     .position:fn(self: &Self) -> Option<BookPosition>
 LoadedFont | struct [non_exhaustive] | { families: Vec<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
-MAX_SCALE | constant | f32
-MIN_SCALE | constant | f32
 MediaOverlay | struct [non_exhaustive] | { chapter_index: Option<usize>, smil_href: String, duration_ms: Option<u64>, clips: Vec<OverlayClip> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 Metadata | struct [non_exhaustive] | { creators: Vec<String>, creator_details: Vec<Creator>, language: Option<String>, identifier: Option<String>, publisher: Option<String>, description: Option<String>, date: Option<String>, subjects: Vec<String>, contributors: Vec<String>, contributor_details: Vec<Creator>, dc_type: Option<String>, format: Option<String>, source: Option<String>, relation: Option<String>, coverage: Option<String>, rights: Option<String>, accessibility: AccessibilityMetadata, titles: Vec<String>, languages: Vec<String>, identifiers: Vec<String>, modified: Option<String>, series: Option<String>, series_index: Option<String>, meta_properties: Vec<(String, String)> }
@@ -709,9 +709,9 @@ cache::CacheError | enum [non_exhaustive] | { Invalid(String), UnsupportedVersio
     traits: Clone, Debug, Display, Eq, Error, PartialEq, StructuralPartialEq
 cache::CachedPage | struct [non_exhaustive] | { chapter_index: usize, char_start: CharOffset, char_end: CharOffset, has_text: bool, vertical: bool }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
-cache::PAGINATION_CACHE_VERSION | constant | u32
 cache::PaginationCache | struct [non_exhaustive] | { version: u32, book_cache_key: u64, settings_cache_key: u64, layout_environment_key: LayoutEnvironmentKey, pages: Vec<CachedPage> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    .FORMAT: const u32
     .from_pages:fn(book: &Book, settings: &LayoutSettings, font_key: LayoutEnvironmentKey, pages: &[Page]) -> Self
     .matches:fn(self: &Self, book: &Book, settings: &LayoutSettings, font_key: LayoutEnvironmentKey) -> bool
     .check:fn(self: &Self, book: &Book, settings: &LayoutSettings, font_key: LayoutEnvironmentKey) -> Result<(), CacheError>
@@ -993,6 +993,8 @@ fonts::FontWeight | struct | (pub u16)
 fonts::Fonts | struct | {  ..private }
     traits: Clone, Debug
     .glyph_outline:fn(self: &Self, glyph: &GlyphPlacement) -> Result<Option<GlyphOutline>, GlyphError>
+    .MIN_GLYPH_SCALE: const f32
+    .MAX_GLYPH_SCALE: const f32
     .glyph_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .clear_glyph_cache:fn(self: &Self)
     .font_data:fn(self: &Self, id: FontId) -> Option<FontData>
@@ -1020,8 +1022,6 @@ fonts::GlyphOutline | struct | {  ..private }
     .bounds:fn(self: &Self) -> Rect
 fonts::LayoutEnvironmentKey | struct | (_)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
-fonts::MAX_SCALE | constant | f32
-fonts::MIN_SCALE | constant | f32
 fonts::PathCommand | enum [non_exhaustive] | { MoveTo(Point), LineTo(Point), QuadTo(Point, Point), CurveTo(Point, Point, Point), Close }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
 formats | mod | 

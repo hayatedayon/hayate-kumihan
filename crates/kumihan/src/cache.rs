@@ -26,39 +26,6 @@ use crate::fonts::LayoutEnvironmentKey;
 use crate::location::{BookPosition, CharOffset, PageBounds};
 use crate::{Color, GenericFamily, Hyphenation, LayoutSettings, NonLinear, WritingMode};
 
-/// Version of the serialised form, of the keys it holds and of the pages
-/// a layout produces.
-///
-/// Raised whenever a saved cache could no longer be trusted: to 2 and 3
-/// when a fix changed where pages break (vertical text-combine, then Latin
-/// word grouping and quotation marks), and to 4 when the keys became stable.
-/// The keys used the standard library's `DefaultHasher` (whose algorithm is
-/// not promised) and walked the images in a `HashMap`'s order, so one book
-/// could give different keys. To 5 when a rule (`<hr>`), a small image in a
-/// line and the choice of a later `font-family` entry changed where pages
-/// break and what they hold. To 6 when a floated block of text began to sit
-/// beside the box after it, which changes line widths and where pages break.
-/// To 7 when a page with no text began to have a range of its own (empty, at its
-/// image or where the previous page ended) and the cache began to tell whether
-/// a page has text. To 8 when the default `LayoutSettings` became 600 x 800 with
-/// a font size of 21 and a margin of 45 (half of each length), so that a cache
-/// saved for the earlier default is not read and every cache is made again for
-/// the new one. To 9 when the cache began to keep the key of the fonts its pages
-/// were laid out with ([`LayoutEnvironmentKey`]), and a `fonts` line was added to
-/// the serialised form. To 10 when page boundaries moved:
-/// a font size the book writes in `px` or `pt` (and a line pitch, an indent or a
-/// letter space written the same way) follows the font size of the settings, the
-/// size keywords and `<big>` take effect, long `pre` lines and words wrap,
-/// justified text is the default, long ruby no longer overlaps its neighbours,
-/// headings stay with what follows them, and declarations with a value that is
-/// not valid are dropped instead of resetting the earlier one. To 11 when the
-/// fonts that stand in for Han characters a font lacks began to follow the main
-/// part of the language of the system (`ja-JP` now gets the Japanese forms), and
-/// to be the Japanese forms when no language is known, and to follow the
-/// language of the book and [`LayoutSettings::default_language`] before that of
-/// the system, so that pages made with other fonts are not read.
-pub const PAGINATION_CACHE_VERSION: u32 = 11;
-
 /// FNV-1a over 64 bits, fed through explicit methods.
 ///
 /// The cache keys are saved to disk, so they must not depend on the Rust
@@ -401,6 +368,39 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
 }
 
 impl PaginationCache {
+    /// Version of the serialised form, of the keys it holds and of the pages
+    /// a layout produces.
+    ///
+    /// Raised whenever a saved cache could no longer be trusted: to 2 and 3
+    /// when a fix changed where pages break (vertical text-combine, then Latin
+    /// word grouping and quotation marks), and to 4 when the keys became stable.
+    /// The keys used the standard library's `DefaultHasher` (whose algorithm is
+    /// not promised) and walked the images in a `HashMap`'s order, so one book
+    /// could give different keys. To 5 when a rule (`<hr>`), a small image in a
+    /// line and the choice of a later `font-family` entry changed where pages
+    /// break and what they hold. To 6 when a floated block of text began to sit
+    /// beside the box after it, which changes line widths and where pages break.
+    /// To 7 when a page with no text began to have a range of its own (empty, at its
+    /// image or where the previous page ended) and the cache began to tell whether
+    /// a page has text. To 8 when the default `LayoutSettings` became 600 x 800 with
+    /// a font size of 21 and a margin of 45 (half of each length), so that a cache
+    /// saved for the earlier default is not read and every cache is made again for
+    /// the new one. To 9 when the cache began to keep the key of the fonts its pages
+    /// were laid out with ([`LayoutEnvironmentKey`]), and a `fonts` line was added to
+    /// the serialised form. To 10 when page boundaries moved:
+    /// a font size the book writes in `px` or `pt` (and a line pitch, an indent or a
+    /// letter space written the same way) follows the font size of the settings, the
+    /// size keywords and `<big>` take effect, long `pre` lines and words wrap,
+    /// justified text is the default, long ruby no longer overlaps its neighbours,
+    /// headings stay with what follows them, and declarations with a value that is
+    /// not valid are dropped instead of resetting the earlier one. To 11 when the
+    /// fonts that stand in for Han characters a font lacks began to follow the main
+    /// part of the language of the system (`ja-JP` now gets the Japanese forms), and
+    /// to be the Japanese forms when no language is known, and to follow the
+    /// language of the book and [`LayoutSettings::default_language`] before that of
+    /// the system, so that pages made with other fonts are not read.
+    pub const FORMAT: u32 = 11;
+
     /// Capture page boundaries from a completed layout.
     ///
     /// `font_key` is the key the layout was made with, from
@@ -441,7 +441,7 @@ impl PaginationCache {
         pages: &[Page],
     ) -> Self {
         Self {
-            version: PAGINATION_CACHE_VERSION,
+            version: Self::FORMAT,
             book_cache_key: book_cache_key(book),
             settings_cache_key: settings_cache_key(settings),
             layout_environment_key: font_key,
@@ -468,7 +468,7 @@ impl PaginationCache {
         settings: &LayoutSettings,
         font_key: LayoutEnvironmentKey,
     ) -> bool {
-        self.version == PAGINATION_CACHE_VERSION
+        self.version == Self::FORMAT
             && self.book_cache_key == book_cache_key(book)
             && self.settings_cache_key == settings_cache_key(settings)
             && self.layout_environment_key == font_key
@@ -482,7 +482,7 @@ impl PaginationCache {
         settings: &LayoutSettings,
         font_key: LayoutEnvironmentKey,
     ) -> Result<(), CacheError> {
-        if self.version != PAGINATION_CACHE_VERSION {
+        if self.version != Self::FORMAT {
             return Err(CacheError::UnsupportedVersion(self.version));
         }
         if self.matches(book, settings, font_key) {
@@ -541,7 +541,7 @@ impl PaginationCache {
             .strip_prefix("hayate-pagination-cache ")
             .and_then(|v| v.trim().parse().ok())
             .ok_or_else(|| CacheError::Invalid("bad header".into()))?;
-        if version != PAGINATION_CACHE_VERSION {
+        if version != Self::FORMAT {
             return Err(CacheError::UnsupportedVersion(version));
         }
         let parse_hex = |line: Option<&str>, key: &str| -> Result<u64, CacheError> {
@@ -652,7 +652,7 @@ mod tests {
     fn the_keys_are_fixed_numbers() {
         // The keys are saved to disk, so these values must not change with
         // the Rust version or the platform. Change them only together with
-        // `PAGINATION_CACHE_VERSION`.
+        // `PaginationCache::FORMAT`.
         assert_eq!(
             book_cache_key(&BookParts::default().into_book()),
             BOOK_KEY_OF_AN_EMPTY_BOOK
@@ -1063,7 +1063,7 @@ mod tests {
                 Err(CacheError::UnsupportedVersion(old))
             );
         }
-        assert_eq!(PAGINATION_CACHE_VERSION, 11);
+        assert_eq!(PaginationCache::FORMAT, 11);
     }
 
     /// 版 11 で保存した記録の見本。この形のまま読めて、同じ文字列に書き戻せる。

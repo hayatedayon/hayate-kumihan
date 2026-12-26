@@ -37,17 +37,19 @@ const MAX_LAYER_PIXELS: u64 = 16 * 1024 * 1024;
 /// filters together, in the order they are listed. The rest are not drawn.
 const MAX_SHADOWS_PER_ITEM: usize = 8;
 
-/// The scale must be a number a glyph can be drawn at (see `MIN_SCALE`).
+/// The scale must be a number a glyph can be drawn at (see `Fonts::MIN_GLYPH_SCALE`).
 fn check_scale(scale: f32) -> Result<()> {
-    if (hayate_kumihan::MIN_SCALE..=hayate_kumihan::MAX_SCALE).contains(&scale) {
+    if (hayate_kumihan::Fonts::MIN_GLYPH_SCALE..=hayate_kumihan::Fonts::MAX_GLYPH_SCALE)
+        .contains(&scale)
+    {
         Ok(())
     } else {
         Err(Error::new(
             ErrorKind::InvalidInput,
             format!(
                 "drawing scale {scale} is not a number from {} to {}",
-                hayate_kumihan::MIN_SCALE,
-                hayate_kumihan::MAX_SCALE
+                hayate_kumihan::Fonts::MIN_GLYPH_SCALE,
+                hayate_kumihan::Fonts::MAX_GLYPH_SCALE
             ),
         ))
     }
@@ -384,7 +386,7 @@ impl Renderer {
     /// # Errors
     ///
     /// [`ErrorKind::InvalidInput`] when the scale is not a number from
-    /// [`hayate_kumihan::MIN_SCALE`] (1/64) to [`hayate_kumihan::MAX_SCALE`]
+    /// [`hayate_kumihan::Fonts::MIN_GLYPH_SCALE`] (1/64) to [`hayate_kumihan::Fonts::MAX_GLYPH_SCALE`]
     /// (64), when a size of the page is not a number, or when the window has
     /// no pixels. [`ErrorKind::LimitExceeded`] when the pixmap is more than
     /// 16384 pixels on a side or 64 Mpx, or cannot be allocated: a page that
@@ -2751,8 +2753,8 @@ mod tests {
             f32::NAN,
             f32::INFINITY,
             f32::NEG_INFINITY,
-            hayate_kumihan::MAX_SCALE * 1.01,
-            hayate_kumihan::MIN_SCALE * 0.99,
+            hayate_kumihan::Fonts::MAX_GLYPH_SCALE * 1.01,
+            hayate_kumihan::Fonts::MIN_GLYPH_SCALE * 0.99,
             f32::MAX,
         ] {
             let error = renderer
@@ -2774,7 +2776,7 @@ mod tests {
             );
         }
         // the ends of the range are scales
-        for scale in [hayate_kumihan::MIN_SCALE, 1.0, 16.0] {
+        for scale in [hayate_kumihan::Fonts::MIN_GLYPH_SCALE, 1.0, 16.0] {
             renderer
                 .render(&Page::new(8.0, 4.0), &RenderOptions::new(scale))
                 .unwrap()

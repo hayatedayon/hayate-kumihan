@@ -505,7 +505,7 @@ pub use display::{
 pub use error::{Error, ErrorKind, Result};
 pub use fonts::{
     FontData, FontId, FontWeight, Fonts, GlyphError, GlyphFlags, GlyphImage, GlyphImageKind,
-    GlyphOutline, LayoutEnvironmentKey, PathCommand, MAX_SCALE, MIN_SCALE,
+    GlyphOutline, LayoutEnvironmentKey, PathCommand,
 };
 pub use formats::Format;
 pub use info::{open_info, open_info_reader, BookInfo, Protection};
