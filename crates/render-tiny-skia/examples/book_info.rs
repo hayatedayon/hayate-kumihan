@@ -16,7 +16,7 @@ pub fn run(args: &Args) -> Result<()> {
     println!("authors: {}", info.metadata().creators.join(", "));
     println!("language: {:?}", info.metadata().language);
 
-    let Some(thumbnail) = info.cover_thumbnail_png(200, 280) else {
+    let Some(thumbnail) = info.cover_thumbnail_png(200, 280)? else {
         println!("no cover");
         return Ok(());
     };

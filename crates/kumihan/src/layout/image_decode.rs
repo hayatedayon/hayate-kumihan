@@ -61,13 +61,15 @@ pub(crate) fn decode_inline_svg(
 pub(crate) fn decode_pixels(
     bytes: &[u8],
     svg_fonts: Option<&Arc<SvgFontDb>>,
-) -> Option<Arc<DecodedImage>> {
+) -> crate::Result<Arc<DecodedImage>> {
     match open_svg(&bytes.into(), 0, svg_fonts, None) {
-        Ok(svg) => svg.render(None),
-        Err(Refused::OverLimit) => None,
+        Ok(svg) => svg
+            .render(None)
+            .ok_or_else(|| crate::Error::new(crate::ErrorKind::Corrupt, "the SVG cannot be drawn")),
+        Err(Refused::OverLimit) => Err(crate::Error::limit_exceeded("SVG image")),
         Err(Refused::Unreadable) => {
-            let (_, _, orientation) = raster_size(bytes, true).ok()?;
-            decode_raster(bytes, orientation).ok()
+            let (_, _, orientation) = raster_size(bytes, true)?;
+            decode_raster(bytes, orientation)
         }
     }
 }
