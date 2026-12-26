@@ -48,6 +48,10 @@ pub(crate) fn scope<T>(token: Option<&CancelToken>, open: impl FnOnce() -> Resul
 
 /// Makes `token` the one [`is_cancelled`] looks at until the value returned is
 /// dropped. For work that stops by giving up its own result.
+///
+/// Only the token is looked at: a layout that stops because another of its
+/// threads failed is not seen until this piece of work ends. `None` watches
+/// nothing, also inside a scope that has a token.
 pub(crate) fn watch(token: Option<&CancelToken>) -> impl Drop {
     Restore(CURRENT.replace(token.cloned()))
 }

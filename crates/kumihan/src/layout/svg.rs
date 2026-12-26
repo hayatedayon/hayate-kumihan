@@ -138,9 +138,11 @@ const SVG_CHAR_COST: u64 = 12 * 1024;
 const SVG_DASH_COST: u64 = 16;
 /// 破線の刻みの合計の上限。面積が小さくても、刻みの数だけ仕事がある。
 const MAX_SVG_DASHES: u64 = 50_000_000;
-/// 1 枚の SVG の、描く大きさによらない重み（[`SvgFilterCost::work`]）の上限。描画器の 1 回の
-/// 復号の予算の既定と同じ 512 MiB。最初の 1 枚は予算を超えていても描くので、ここで揃える。
+/// 1 枚の SVG の、描く大きさによらない重み（節・字・破線と CSS を読む手間）の上限。描画器の
+/// 1 回の復号の予算の既定と同じ 512 MiB。最初の 1 枚は予算を超えていても描くので、ここで揃える。
 const MAX_SVG_WORK: u64 = 4 * MAX_IMAGE_ALLOC;
+/// 重みが上限に近い SVG にも、塗る面積とフィルターに残す量（バイト）。[`draw_budget`] を見る。
+const MIN_SVG_DRAW_WORK: u64 = MAX_SVG_WORK / 4;
 /// tiny-skia が 1 本の線で作る刻みの上限。超える線は描かれない。
 const MAX_PATH_DASHES: u64 = 1_000_000;
 /// 知らせに名前を載せる、描けなかった中の画像の数。
@@ -304,7 +306,10 @@ pub(super) fn open_svg(
     let cost = svg_render_cost(&tree, scale).ok_or(Refused::OverLimit)?;
     let squared = f64::from(scale).powi(2);
     let (paint_area, filter_area) = (cost.paint / squared, cost.filter / squared);
-    let work = cost.work();
+    let work = cost.work().saturating_add(expanded.css_cost);
+    if work > MAX_SVG_WORK {
+        return Err(Refused::OverLimit);
+    }
     let raster_bytes = if draw_images {
         svg_raster_bytes(&tree).unwrap_or(MAX_IMAGE_ALLOC)
     } else {
@@ -428,17 +433,22 @@ impl SvgImage {
         let out = pixels.saturating_mul(4).min(MAX_IMAGE_ALLOC);
         let by =
             f64::from(width) / f64::from(self.size.0) * f64::from(height) / f64::from(self.size.1);
-        let paint = (self.paint_area * by).min(MAX_SVG_PAINT_PIXELS) / 4.0;
+        let paint = (self.paint_area * by).min(MAX_SVG_PAINT_PIXELS);
         let filter = (self.filter_area * by).min(MAX_SVG_FILTER_COST);
+        // `render` は塗りとフィルターが `draw_budget` に収まる大きさまで小さく描く。ただし
+        // 画素の数が元の大きさの 16 分の 1 より小さくなるまではしない。
+        let smallest = f64::from(intrinsic_scale(self.size)).powi(2) / 16.0;
+        let floor = draw_work(self.paint_area * smallest, self.filter_area * smallest);
+        let draw = draw_work(paint, filter).min(floor.max(draw_budget(self.work) as f64));
         out.saturating_add(self.raster_bytes)
             .saturating_add((self.data.len() as u64).saturating_mul(16))
-            .saturating_add((paint + filter) as u64)
+            .saturating_add(draw as u64)
             .saturating_add(self.work)
             .max(MIN_SVG_COST)
     }
 
-    /// 画素にする。`size` が `None` なら元の大きさ。指定の大きさが画素やフィルターの費用の
-    /// 上限を超えるときは、上限に収まる大きさまで小さくする（呼んだ側が引き伸ばす）。
+    /// 画素にする。`size` が `None` なら元の大きさ。画素の数やフィルターの上限を超えるときや、
+    /// 塗る面積とフィルターが `draw_budget` を超えるときは、小さくして描く（呼んだ側が引き伸ばす）。
     pub(crate) fn render(&self, size: Option<(u32, u32)>) -> Option<Arc<DecodedImage>> {
         let lookup = |name: &str| {
             self.book_images
@@ -460,7 +470,6 @@ impl SvgImage {
             &turned,
         )?;
         let intrinsic = self.raster_size();
-        let (mut width, mut height) = size.unwrap_or(intrinsic);
         let scales = |width: u32, height: u32| {
             if (width, height) == intrinsic {
                 let scale = intrinsic_scale(self.size);
@@ -469,7 +478,11 @@ impl SvgImage {
                 (width as f32 / self.size.0, height as f32 / self.size.1)
             }
         };
-        if (width, height) != intrinsic {
+        let budget = draw_budget(self.work) as f64;
+        // 予算のためにはここより小さくしない（画素の数が元の 16 分の 1）。比を変えた大きさ
+        // でも同じになるように、辺でなく面積で決める。`decode_cost` の下限と合う。
+        let smallest_area = f64::from(intrinsic.0) * f64::from(intrinsic.1) / 16.0;
+        let fit = |(width, height): (u32, u32)| {
             let side = f64::from(MAX_IMAGE_DIMENSION);
             let pixels = f64::from(width.max(1)) * f64::from(height.max(1));
             let mut shrink = 1.0f64
@@ -477,26 +490,33 @@ impl SvgImage {
                 .min(side / f64::from(height.max(1)))
                 .min((MAX_IMAGE_ALLOC as f64 / 4.0 / pixels).sqrt());
             let shrunk = |length: u32, by: f64| (f64::from(length) * by).floor().max(1.0) as u32;
+            let lowest = (smallest_area / pixels).sqrt().min(1.0);
+            // 塗りとフィルターは面積に比例するので、収まる倍率は 1 度で出る。見積もりが
+            // 比例しない分で収まらなければ、続けて縮める。
+            let by = f64::from(width.max(1)) / f64::from(self.size.0)
+                * (f64::from(height.max(1)) / f64::from(self.size.1));
+            let (paint, filter) = (self.paint_area * by, self.filter_area * by);
+            let fits = |limit: f64, work: f64| (limit / work).sqrt().min(1.0);
+            let estimate = fits(budget, draw_work(paint, filter))
+                .min(fits(MAX_SVG_PAINT_PIXELS, paint))
+                .min(fits(MAX_SVG_FILTER_COST, filter));
+            shrink = shrink.min(estimate.max(lowest));
             loop {
-                let (sx, sy) = scales(shrunk(width, shrink), shrunk(height, shrink));
-                if shrunk(width, shrink) <= intrinsic.0
-                    || svg_render_cost_within_limits(&tree, (sx * sy).sqrt())
-                {
-                    break;
+                let at_smallest = shrink <= lowest;
+                let size = (shrunk(width, shrink), shrunk(height, shrink));
+                let (sx, sy) = scales(size.0, size.1);
+                match svg_render_cost(&tree, (sx * sy).sqrt()) {
+                    Some(cost) if at_smallest || draw_work(cost.paint, cost.filter) <= budget => {
+                        return Some(size);
+                    }
+                    None if at_smallest => return None,
+                    _ => shrink = (shrink * 0.8).max(lowest),
                 }
-                shrink *= 0.8;
             }
-            (width, height) = (shrunk(width, shrink), shrunk(height, shrink));
-        }
-        let (mut sx, mut sy) = scales(width, height);
-        if !svg_render_cost_within_limits(&tree, (sx * sy).sqrt()) {
-            // 縦横の比を大きく変える大きさで上限を超えるときは、元の大きさで描く。
-            (width, height) = intrinsic;
-            (sx, sy) = scales(width, height);
-            if !svg_render_cost_within_limits(&tree, (sx * sy).sqrt()) {
-                return None;
-            }
-        }
+        };
+        // 縦横の比を大きく変える大きさで上限を超えるときは、元の大きさから決め直す。
+        let (width, height) = fit(size.unwrap_or(intrinsic)).or_else(|| fit(intrinsic))?;
+        let (sx, sy) = scales(width, height);
         let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
         resvg::render(
             &tree,
@@ -934,14 +954,20 @@ fn path_dashes(path: &resvg::usvg::Path) -> u64 {
     (dashes as u64).min(MAX_PATH_DASHES)
 }
 
-/// `usvg` が木にした SVG を描く費用が上限の内側かを、描く前に見積もる。
-/// 参照の鎖（`clip-path`・`mask`）の深さと、フィルターの費用の合計を調べる。
+/// 塗る画素とフィルターを、描く重さのバイトにする。
 #[cfg(feature = "svg")]
-fn svg_render_cost_within_limits(tree: &resvg::usvg::Tree, scale: f32) -> bool {
-    svg_render_cost(tree, scale).is_some()
+fn draw_work(paint: f64, filter: f64) -> f64 {
+    paint / 4.0 + filter
+}
+
+/// 重みが `work` の SVG で、塗る面積とフィルターに使える量。合わせて 1 枚が予算 1 つ分ほどになる。
+#[cfg(feature = "svg")]
+fn draw_budget(work: u64) -> u64 {
+    MAX_SVG_WORK.saturating_sub(work).max(MIN_SVG_DRAW_WORK)
 }
 
 /// `scale` 倍で描くときの費用。上限を超えるときは `None`。
+/// 参照の鎖（`clip-path`・`mask`）の深さと、塗る画素、フィルター、破線、重さの上限を調べる。
 #[cfg(feature = "svg")]
 fn svg_render_cost(tree: &resvg::usvg::Tree, scale: f32) -> Option<SvgFilterCost> {
     // 鎖の深さは、繰り返しで数える（木を再帰でたどる前に、深い鎖を断つ）。

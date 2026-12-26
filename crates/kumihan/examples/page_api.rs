@@ -56,12 +56,24 @@ impl Canvas {
                 DisplayItem::Image(image) => {
                     let to = image.rect();
                     let source = image.image().decode()?;
-                    let from = image.crop().unwrap_or(Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        width: source.width() as f32,
-                        height: source.height() as f32,
-                    });
+                    // The crop is in pixels of the image, and the pixels decoded
+                    // can be fewer (a heavy SVG).
+                    let fx = source.width() as f32 / image.image().width() as f32;
+                    let fy = source.height() as f32 / image.image().height() as f32;
+                    let from = image.crop().map_or(
+                        Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: source.width() as f32,
+                            height: source.height() as f32,
+                        },
+                        |crop| Rect {
+                            x: crop.x * fx,
+                            y: crop.y * fy,
+                            width: crop.width * fx,
+                            height: crop.height * fy,
+                        },
+                    );
                     for y in to.y as i32..(to.y + to.height) as i32 {
                         for x in to.x as i32..(to.x + to.width) as i32 {
                             let u = from.x + (x as f32 - to.x) / to.width * from.width;

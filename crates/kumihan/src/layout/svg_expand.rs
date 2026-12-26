@@ -71,7 +71,16 @@ pub(super) struct Expanded {
     steps: u64,
     /// `bytes` のうち、作り直さない参照先を読み直す分。
     reread: u64,
+    /// CSS を読む手間の重み（バイト）。開くときと描くときに 1 回ずつ払う。全体にだけ入る。
+    pub css_cost: u64,
 }
+
+/// 「長さ × 区切りの数」をこの値で割って、描く重さのバイトにする（2^32 が 1 秒ほど）。
+const SCAN_PER_WORK: u64 = 8;
+/// 「`style` 要素の数 × 規則の数」1 つの、描く重さのバイト。
+const SORT_WORK: u64 = 16;
+/// セレクタを要素に当てる手間 1 つの、描く重さのバイト（上限いっぱいで 0.4 秒ほど）。
+const STEP_WORK: u64 = 4;
 
 impl Expanded {
     fn add(&mut self, other: Self, times: u64) {
@@ -821,6 +830,11 @@ pub(super) fn count(document: &Document<'_>) -> Result<Expanded, CountError> {
     {
         return Err(CountError::TooComplex);
     }
+    let css_cost = (written_once / SCAN_PER_WORK).saturating_add(
+        (styles.len() as u64)
+            .saturating_mul(rules)
+            .saturating_mul(SORT_WORK),
+    );
     let mut depths: HashMap<NodeId, u32> = HashMap::new();
     for &node in &elements_in_order {
         let depth = node
@@ -1065,6 +1079,7 @@ pub(super) fn count(document: &Document<'_>) -> Result<Expanded, CountError> {
             chars: if in_text { element.chars } else { 0 },
             steps: element.steps,
             reread: 0,
+            css_cost: 0,
         };
         let below = Context {
             in_text,
@@ -1182,11 +1197,12 @@ pub(super) fn count(document: &Document<'_>) -> Result<Expanded, CountError> {
         states[at].own = own;
         states[at].edges = linked;
     }
-    let total = states[0].total.unwrap_or_default();
+    let mut total = states[0].total.unwrap_or_default();
     // `use` の写しにも、CSS は当て直される。
     if total.steps > MAX_SELECTOR_STEPS {
         return Err(CountError::TooComplex);
     }
+    total.css_cost = css_cost.saturating_add(total.steps.saturating_mul(STEP_WORK));
     Ok(total)
 }
 
@@ -1432,6 +1448,27 @@ mod tests {
         for selector in ["g>rect[x=\"' >a'\"]", "g rect[x]", "g>rect"] {
             let body = format!("<style>{selector}{{fill:url(#p)}}</style>{pattern}{shapes}");
             assert!(counted(&body).elements > 500, "{selector}");
+        }
+    }
+
+    #[test]
+    fn each_place_that_css_is_scanned_again_has_a_mark() {
+        let marks = |shape: &str| {
+            let text = shape.repeat(100);
+            css_scan(&text) / text.len() as u64
+        };
+        // simplecss が 1 回数え直す最小の形。区切りが 1 つ以上ないと、手間を少なく見積もる。
+        for shape in [
+            " 1+a", " 1.5.a", " 1''", " 1(x)", " 1/**/", "#+a", " a:1;", " 1",
+        ] {
+            assert!(marks(shape) >= 100, "{shape:?}: {}", marks(shape));
+        }
+        // 語の一部の字は数えず、閉じた対は 1 つと数える（多く数えすぎない）。
+        for shape in ["-a", ".a", "a-b", "+_"] {
+            assert_eq!(marks(shape), 0, "{shape:?}");
+        }
+        for shape in ["''", "a(x)", "/**/"] {
+            assert_eq!(marks(shape), 100, "{shape:?}");
         }
     }
 

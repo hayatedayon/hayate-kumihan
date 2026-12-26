@@ -5,13 +5,16 @@
 //! - `KUMIHAN_SVG_SEED=123`: その種の SVG を 1 つだけ組んで描き、本文と時間を出す。
 //! - `KUMIHAN_SVG_MARGIN=1`: ふつうの図を何倍まで大きくしても描けるかを出す。
 //!
+//! メモリの最大は過程ごとの値なので、種ごとに見るときは種を外から 1 つずつ回す
+//! （`for s in …; do KUMIHAN_SVG_SEED=$s cargo test … -- --nocapture; done`）。
+//!
 //! 遅い種を見つけたら、本文を小さくして `svg_expand.rs` のテストに固定する。
 
 use std::fmt::Write as _;
 use std::time::Instant;
 
 use hayate_kumihan::display::DisplayItem;
-use hayate_kumihan::{Book, Chapter, Engine, LayoutSettings};
+use hayate_kumihan::{Book, Chapter, Engine, Layout, LayoutSettings};
 use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
 
 /// `svg` を置いた章を組んで描く。図が置けて、組版も描画器も何も知らせなかったかを返す。
@@ -20,26 +23,8 @@ fn show(svg: &str) -> bool {
 }
 
 fn show_at(svg: &str, scale: f32) -> bool {
-    let mut book = Book::default();
-    book.insert_image("OEBPS/a.svg".to_string(), svg.as_bytes().to_vec());
-    let mut chapter = Chapter::default();
-    chapter.href = "OEBPS/chap1.xhtml".to_string();
-    chapter.xhtml = "<html><body><img src=\"a.svg\"/></body></html>".to_string();
-    chapter.linear = true;
-    book.chapters = vec![chapter];
-    let mut engine = Engine::new();
-    let mut settings = LayoutSettings::default();
-    settings.font_family = engine
-        .load_user_font_bytes(include_bytes!(
-            "../../kumihan/tests/fonts/HayateTestSerif.ttf"
-        ))
-        .expect("test font")
-        .families
-        .remove(0);
-    settings.page_width = 300.0;
-    settings.page_height = 400.0;
     let start = Instant::now();
-    let layout = engine.session(book).unwrap().layout(&settings).unwrap();
+    let layout = layout_of(svg);
     let shown = std::env::var_os("KUMIHAN_SVG_SEED").is_some();
     if shown {
         println!("layout {:?}", start.elapsed());
@@ -64,6 +49,101 @@ fn show_at(svg: &str, scale: f32) -> bool {
         );
     }
     placed && clean
+}
+
+/// `svg` を置いた章を組んだ結果。
+fn layout_of(svg: &str) -> Layout {
+    layout_with(svg, "<img src=\"a.svg\"/>")
+}
+
+fn layout_with(svg: &str, content: &str) -> Layout {
+    let mut book = Book::default();
+    book.insert_image("OEBPS/a.svg".to_string(), svg.as_bytes().to_vec());
+    let mut chapter = Chapter::default();
+    chapter.href = "OEBPS/chap1.xhtml".to_string();
+    chapter.xhtml = format!("<html><body>{content}</body></html>");
+    chapter.linear = true;
+    book.chapters = vec![chapter];
+    let mut engine = Engine::new();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = engine
+        .load_user_font_bytes(include_bytes!(
+            "../../kumihan/tests/fonts/HayateTestSerif.ttf"
+        ))
+        .expect("test font")
+        .families
+        .remove(0);
+    settings.page_width = 300.0;
+    settings.page_height = 400.0;
+    engine.session(book).unwrap().layout(&settings).unwrap()
+}
+
+#[test]
+fn a_drawing_that_paints_over_itself_is_drawn_smaller_not_refused() {
+    // 塗る面積が多く、節の重さもある図。元の大きさでは、1 枚が予算 1 つ分を超える。
+    let body = "<rect width='1000' height='1000'/>".repeat(1_700)
+        + &"<rect width='1' height='1'/>".repeat(60_000);
+    let layout = layout_of(&format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='1000' height='1000'>{body}</svg>"
+    ));
+    assert!(layout.warnings.is_empty(), "{:?}", layout.warnings);
+    let image = layout
+        .pages
+        .iter()
+        .flat_map(|page| page.items())
+        .find_map(|item| match item {
+            DisplayItem::Image(image) => Some(image.image()),
+            _ => None,
+        })
+        .expect("image");
+    assert_eq!((image.width(), image.height()), (1000, 1000));
+    let pixels = image.decode().unwrap();
+    assert!(
+        (250..1000).contains(&pixels.width()),
+        "width {}",
+        pixels.width()
+    );
+    // 出来上がりの画素と中身の解析を除けば、1 枚は予算 1 つ分に収まる。
+    assert!(image.decode_cost(1000, 1000) < (512 + 80) << 20);
+}
+
+#[test]
+fn a_size_of_another_ratio_is_held_to_the_same_least_area() {
+    let body = "<rect width='1000' height='1000'/>".repeat(1_700)
+        + &"<rect width='1' height='1'/>".repeat(60_000);
+    let layout = layout_of(&format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='1000' height='1000'>{body}</svg>"
+    ));
+    let image = layout
+        .pages
+        .iter()
+        .flat_map(|page| page.items())
+        .find_map(|item| match item {
+            DisplayItem::Image(image) => Some(image.image()),
+            _ => None,
+        })
+        .expect("image");
+    let intrinsic = image.decode().unwrap();
+    let most = u64::from(intrinsic.width()) * u64::from(intrinsic.height());
+    // 幅を 4 倍、高さを 4 分の 1 にしても、塗る面積は増えない。
+    let wide = image.decode_at(4000, 250).unwrap();
+    let area = u64::from(wide.width()) * u64::from(wide.height());
+    assert!(area <= most.max(1_000 * 1_000 / 16), "{area} {most}");
+}
+
+#[test]
+fn a_mask_drawn_smaller_is_counted() {
+    let body = "<rect width='1000' height='1000'/>".repeat(1_700)
+        + &"<rect width='1' height='1'/>".repeat(60_000);
+    let svg =
+        format!("<svg xmlns='http://www.w3.org/2000/svg' width='1000' height='1000'>{body}</svg>");
+    let layout = layout_with(
+        &svg,
+        "<div style=\"width:100px;height:60px;background:#369;mask-image:url(a.svg)\">a</div>",
+    );
+    let options = RenderOptions::new(1.0);
+    let drawn = Renderer::new().render(&layout.pages[0], &options).unwrap();
+    assert_eq!(drawn.report().images_shrunk(), 1, "{:?}", drawn.report());
 }
 
 /// 依存を足さないための、小さい乱数（xorshift）。
@@ -159,10 +239,15 @@ fn random_svg(seed: u64) -> String {
     }
 
     let mut css = String::new();
-    let form = r.below(7);
+    // 半分の種は、1 枚の中でセレクタの形を混ぜる。
+    let mixed = r.one_in(2);
+    let mut form = r.below(7);
     let length = r.size(100) as usize;
     let rules = r.size(3000);
     for i in 0..rules {
+        if mixed {
+            form = r.below(7);
+        }
         let selector = match form {
             0 => format!(".a{}", i % 50),
             1 => format!("rect{}", ".a1".repeat(length)),
@@ -172,7 +257,17 @@ fn random_svg(seed: u64) -> String {
             5 => format!("*[class*=a{}]", i % 50),
             _ => "rect:first-child".to_string(),
         };
-        let value = r.pick(&["rgb(1,2,3)", "url(#pat)", "url(#g1)", "red"]);
+        // 後ろの 4 つは、CSS の読み手が位置を数え直す形。
+        let value = r.pick(&[
+            "rgb(1,2,3)",
+            "url(#pat)",
+            "url(#g1)",
+            "red",
+            "1+a",
+            "1.5.a",
+            "1(x)",
+            "#+a",
+        ]);
         let _ = write!(css, "{selector}{{fill:{value}}}");
         if css.len() > 400_000 {
             break;
@@ -277,10 +372,9 @@ fn random_drawings_are_opened_and_drawn_in_bounded_time() {
             late.push(seed);
         }
     }
-    assert!(late.is_empty(), "slow seeds: {late:?}");
-    // 1 つの過程で全部の種を回すので、最大は全体の値になる。種ごとに見るときは
-    // `KUMIHAN_SVG_SEED` で 1 つだけ回す。
+    // 1 つの過程で全部の種を回すので、最大は全体の値になる。
     println!("peak {:?} KiB", peak_memory());
+    assert!(late.is_empty(), "slow seeds: {late:?}");
 }
 
 /// 描く倍率も種で変える。
