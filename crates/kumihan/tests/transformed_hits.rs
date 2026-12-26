@@ -60,7 +60,10 @@ fn drawn(rect: Rect, transform: Option<Transform>) -> Rect {
         (0.0, rect.height),
         (rect.width, rect.height),
     ]
-    .map(|(x, y)| m.apply(x, y));
+    .map(|point| {
+        let p = m.apply(point);
+        (p.x, p.y)
+    });
     let (x0, y0) = points
         .iter()
         .fold((f32::MAX, f32::MAX), |a, p| (a.0.min(p.0), a.1.min(p.1)));
@@ -206,8 +209,8 @@ fn a_caret_is_found_where_the_character_is_drawn() {
                     } else {
                         (cell.width * part, cell.height / 2.0)
                     };
-                    let (x, y) = m.apply(lx, ly);
-                    let got = page.position_at_point(cell.x + x, cell.y + y).unwrap();
+                    let p = m.apply((lx, ly));
+                    let got = page.position_at_point(cell.x + p.x, cell.y + p.y).unwrap();
                     assert_eq!(
                         got.char_offset.get(),
                         g.text_range().start().get() + after,

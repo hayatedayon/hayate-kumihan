@@ -114,10 +114,76 @@ fn read_capped(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// KFX の入れ物の頭の長さ。
+pub(crate) const KFX_HEADER_BYTES: usize = 18;
+/// KFX のファイルの大きさの上限。
+pub(crate) const MAX_KFX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// `CONT` の入れ物の頭。KFX の読み手と [`Format::sniff`] が同じ読み方を使う。
+pub(crate) struct KfxHeader {
+    pub(crate) version: u16,
+    pub(crate) header_len: usize,
+    pub(crate) info_offset: usize,
+    pub(crate) info_length: usize,
+}
+
+impl KfxHeader {
+    /// `CONT` で始まり、頭の長さに足りる並びだけを読む。
+    pub(crate) fn read(bytes: &[u8]) -> Option<KfxHeader> {
+        let head: &[u8; KFX_HEADER_BYTES] = bytes.first_chunk()?;
+        if !head.starts_with(b"CONT") {
+            return None;
+        }
+        let le_u32 = |at: usize| {
+            u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]) as usize
+        };
+        Some(KfxHeader {
+            version: u16::from_le_bytes([head[4], head[5]]),
+            header_len: le_u32(6),
+            info_offset: le_u32(10),
+            info_length: le_u32(14),
+        })
+    }
+
+    /// 頭が指す範囲が、大きさ `total` のファイルに収まるか。
+    pub(crate) fn fits(&self, total: u64) -> bool {
+        self.header_len as u64 <= total
+            && (self.info_offset as u64).saturating_add(self.info_length as u64) <= total
+    }
+}
+
+/// 先頭の並びが KFX の入れ物の頭か。`CONT` は英単語の始まりでもあるので、版と、頭が指す範囲まで見る。
+/// ファイルの全部は無いことがあるので、範囲は大きさの上限と比べる。版は、読み手は使わないが、
+/// ここでは知っている 1 と 2 だけを当てる。
+fn sniff_kfx(bytes: &[u8]) -> bool {
+    KfxHeader::read(bytes)
+        .is_some_and(|header| matches!(header.version, 1 | 2) && header.fits(MAX_KFX_BYTES))
+}
+
+/// 文字で書く形式（HTML・FB2・MHTML）を、始まりの部分から見分ける。
+fn sniff_markup(head: &[u8]) -> Option<Format> {
+    let head = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
+    let head = String::from_utf8_lossy(head).to_ascii_lowercase();
+    let head = head.trim_start();
+    if head.starts_with('<') {
+        if head.contains("<fictionbook") {
+            return Some(Format::Fb2);
+        }
+        let html = head.contains("<!doctype html") || head.contains("<html");
+        return html.then_some(Format::Html);
+    }
+    // MHTML は、メールの形の見出しで始まる。
+    let mail = ["mime-version:", "from:", "snapshot-content-location:"]
+        .iter()
+        .any(|name| head.starts_with(name));
+    (mail && head.contains("multipart/related")).then_some(Format::Mhtml)
+}
+
 /// The format of a book.
 ///
 /// A file path says its format by its extension ([`Format::from_path`]);
-/// bytes in memory do not, so the caller says it ([`crate::open_bytes`]).
+/// bytes in memory do not, so the caller says it ([`crate::open_bytes`]), or
+/// finds it from the start of the file ([`Format::sniff`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Format {
@@ -198,6 +264,93 @@ impl Format {
             Some(extension) => Format::from_extension(&extension.to_string_lossy()),
             None => Err(Error::unsupported("file without an extension")),
         }
+    }
+
+    /// How many bytes from the start of a file [`Format::sniff`] looks at.
+    /// Giving it more changes nothing.
+    pub const SNIFF_LEN: usize = 1024;
+
+    /// The format the first bytes of a file say, or `None` when they do not
+    /// tell. Give it the first [`Format::SNIFF_LEN`] bytes, or the whole file
+    /// when it is shorter. The contents are looked at, never the name (the
+    /// reverse of [`Format::from_path`]).
+    ///
+    /// Markup is recognised when it is written in UTF-8 or ASCII; HTML or FB2
+    /// in UTF-16 gives `None`. Plain text, Markdown and the other lightweight
+    /// markups have no mark, so they give `None`, as does a gzip file.
+    ///
+    /// A ZIP is not looked into: one that begins with the `mimetype` entry of
+    /// EPUB or OpenDocument is told apart, and every other ZIP is
+    /// [`Format::Zip`]. Opening as [`Format::Zip`] reads an EPUB, comic pages,
+    /// Aozora text with its illustrations, or one text file. It does not read
+    /// DOCX, XPS, FBZ, a Web Publication or a KFX package, though they are
+    /// answered `Zip` too (opening fails, or takes the pictures inside for
+    /// comic pages): name their format yourself.
+    ///
+    /// ```
+    /// use hayate_kumihan::Format;
+    ///
+    /// assert_eq!(Format::sniff(b"%PDF-1.7\n"), Some(Format::Pdf));
+    /// assert_eq!(Format::sniff(b"just some text"), None);
+    /// ```
+    ///
+    /// With a reader, read the start, then hand the same reader to
+    /// [`OpenOptions::open_reader`](crate::OpenOptions::open_reader), which
+    /// reads it from the beginning again:
+    ///
+    /// ```no_run
+    /// use std::io::Read;
+    /// use hayate_kumihan::{Format, OpenOptions};
+    ///
+    /// let mut file = std::fs::File::open("book-without-extension")?;
+    /// let mut start = Vec::new();
+    /// (&mut file)
+    ///     .take(Format::SNIFF_LEN as u64)
+    ///     .read_to_end(&mut start)?;
+    /// if let Some(format) = Format::sniff(&start) {
+    ///     let book = OpenOptions::default().open_reader(file, format)?;
+    /// }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn sniff(bytes: &[u8]) -> Option<Format> {
+        let at = |from: usize, mark: &[u8]| bytes.get(from..).is_some_and(|b| b.starts_with(mark));
+        if at(0, b"PK\x03\x04") {
+            // EPUB と OpenDocument は、無圧縮の `mimetype` を最初の項目に置く。
+            return Some(if at(30, b"mimetypeapplication/epub+zip") {
+                Format::Epub
+            } else if at(30, b"mimetypeapplication/vnd.oasis.opendocument.text") {
+                Format::Odt
+            } else {
+                Format::Zip
+            });
+        }
+        // 短い印は、文章の始まりにも現れないように、後ろに続く字まで見る。
+        let version_follows = |mark: &[u8]| {
+            bytes
+                .strip_prefix(mark)
+                .is_some_and(|rest| rest.first().is_some_and(u8::is_ascii_digit))
+        };
+        let magic = [
+            (60, &b"BOOKMOBI"[..], Format::Mobi),
+            (60, b"TEXtREAd", Format::Pdb),
+            (0, b"7z\xbc\xaf\x27\x1c", Format::Cb7),
+            (257, b"ustar\0", Format::Cbt),
+            (257, b"ustar  \0", Format::Cbt),
+            (0, b"{\\rtf", Format::Rtf),
+        ];
+        if let Some((_, _, format)) = magic.iter().find(|(from, mark, _)| at(*from, mark)) {
+            return Some(*format);
+        }
+        if version_follows(b"%PDF-") {
+            return Some(Format::Pdf);
+        }
+        if version_follows(b"WARC/") {
+            return Some(Format::Warc);
+        }
+        if sniff_kfx(bytes) {
+            return Some(Format::Kfx);
+        }
+        sniff_markup(&bytes[..bytes.len().min(Format::SNIFF_LEN)])
     }
 
     /// The format an extension says, without the dot and in any case

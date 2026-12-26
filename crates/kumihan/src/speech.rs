@@ -47,7 +47,7 @@ pub enum RubyHandling {
 /// [`Default::default()`] reads the readings of ruby, splits a sentence
 /// that runs past 120 characters at a comma, and reads every sentence of the
 /// chapters in the reading flow.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SpeechOptions {
     /// How the readings of ruby are used. Default
@@ -141,7 +141,7 @@ pub struct SpeechSegment {
 }
 
 /// SSML options; see the fields.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SsmlOptions {
     /// What to read and how to split it.

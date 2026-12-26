@@ -204,8 +204,8 @@ fn corners(item: &DisplayItem) -> [(f32, f32); 4] {
         (r.width, r.height),
     ]
     .map(|(x, y)| {
-        let (x, y) = m.apply(x, y);
-        (r.x + x, r.y + y)
+        let p = m.apply((x, y));
+        (r.x + p.x, r.y + p.y)
     })
 }
 

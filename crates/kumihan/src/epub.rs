@@ -644,7 +644,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
                 });
                 let declared = chapter_index
                     .and_then(|ci| xhtml_page_size(&chapters[ci].xhtml))
-                    .or(rendition.viewport)
+                    .or(rendition.viewport.map(|s| (s.width, s.height)))
                     .or_else(|| {
                         image
                             .as_ref()
@@ -2746,7 +2746,10 @@ mod epub_feature_tests {
         assert_eq!(book.rendition.orientation.as_deref(), Some("portrait"));
         assert_eq!(book.rendition.spread.as_deref(), Some("both"));
         assert_eq!(book.rendition.flow.as_deref(), Some("paginated"));
-        assert_eq!(book.rendition.viewport, Some((1200, 1600)));
+        assert_eq!(
+            book.rendition.viewport,
+            Some(crate::display::Size::new(1200, 1600))
+        );
         assert!(!book.fixed_layout);
         // Nav sections.
         assert_eq!(book.toc.len(), 1);

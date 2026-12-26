@@ -1,12 +1,15 @@
 # hayate-kumihan
 AccessibilityMetadata | struct [non_exhaustive] | { access_modes: Vec<String>, access_mode_sufficient: Vec<Vec<String>>, features: Vec<String>, hazards: Vec<String>, summary: Option<String>, conforms_to: Vec<String>, certified_by: Option<String>, certifier_credential: Option<String>, certifier_report: Option<String> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 BlendMode | enum [non_exhaustive] | { Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .from_css:fn(keyword: &str) -> Option<Self>
     .css_keyword:fn(self: Self) -> &'static str
 Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertical: bool, page_progression: PageProgressionDirection, toc: Vec<TocEntry>, metadata: Metadata, cover: Option<Cover>, fixed_layout: bool, landmarks: Vec<TocEntry>, page_list: Vec<TocEntry>, guide: Vec<GuideEntry>, rendition: Rendition, media_overlays: Vec<MediaOverlay>, spine_cfi_step: usize, fixed_layout_pages: Vec<FixedLayoutPage>, renditions: Vec<PublicationRendition>, selected_rendition: usize, unknown_annotations: Vec<String>, content_features: Vec<String> ..private }
     traits: Clone, Debug, Default
+    auto: Send, Sync, Unpin
     .word_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
     .word_ranges:fn(self: &Self, chapter_index: usize) -> Vec<TextRange>
     .word_ranges_in:fn(self: &Self, range: ChapterRange) -> Vec<TextRange>
@@ -34,6 +37,7 @@ Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertic
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
 BookInfo | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .cover_thumbnail_png:fn(self: &Self, max_width: u32, max_height: u32) -> Option<Vec<u8>>
     .format:fn(self: &Self) -> Option<Format>
     .title:fn(self: &Self) -> &str
@@ -48,6 +52,7 @@ BookInfo | struct [non_exhaustive] | {  ..private }
     .warnings:fn(self: &Self) -> &[BookWarning]
 BookPosition | struct [non_exhaustive] | { chapter_index: usize, char_offset: CharOffset }
     traits: Clone, Copy, Debug, Eq, From, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .is_detached:fn(self: &Self) -> bool
     .new:fn(chapter_index: usize, char_offset: CharOffset) -> Self
     .at_page:fn(pages: &[Page], page_index: usize) -> Option<Self>
@@ -55,6 +60,7 @@ BookPosition | struct [non_exhaustive] | { chapter_index: usize, char_offset: Ch
     .page_progress_in:fn(self: &Self, pages: &[Page]) -> Option<PageProgress>
 BookRange | struct | {  ..private }
     traits: Clone, Copy, Debug, Eq, From, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .new:fn(a: BookPosition, b: BookPosition) -> Self
     .start:fn(self: &Self) -> BookPosition
     .end:fn(self: &Self) -> BookPosition
@@ -62,6 +68,7 @@ BookRange | struct | {  ..private }
     .chapter_ranges:fn(self: &Self, book: &Book) -> Vec<ChapterRange>
 BookSession | struct | {  ..private }
     traits: Debug
+    auto: Send, Sync, Unpin
     .chapter_pages:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings) -> Result<ChapterPages>
     .book:fn(self: &Self) -> &Arc<Book>
     .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
@@ -86,21 +93,28 @@ BookSession | struct | {  ..private }
     .layout_chapter_scroll_with:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, mode: ScrollMode, control: LayoutControl<'_>) -> Result<PageLayout>
 BookWarning | struct [non_exhaustive] | { kind: BookWarningKind, href: Option<String> }
     traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 BookWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterMissing, ResourceMissing, ResourceUnreadable, ResourceUnsupported, StyleSheetSkipped, TocUnreadable, TocTargetMissing, AnnotationIgnored, MoreWarnings }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 CancelToken | struct | {  ..private }
     traits: Clone, Debug, Default
+    auto: Send, Sync, Unpin
     .new:fn() -> Self
     .cancel:fn(self: &Self)
     .is_cancelled:fn(self: &Self) -> bool
 CfiMatch | enum [non_exhaustive] | { Exact, Snapped, Relocated }
     traits: Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
+    auto: Send, Sync, Unpin
 CfiResolution | struct [non_exhaustive] | { range: T, how: CfiMatch }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 Chapter | struct [non_exhaustive] | { href: String, xhtml: String, linear: bool, spine_index: usize, idref: Option<String>, itemref_id: Option<String>, semantic_types: Vec<String> ..private }
     traits: Clone, Debug, Default
+    auto: Send, Sync, Unpin
 ChapterCfi | struct | {  ..private }
     traits: Debug
+    auto: Send, Sync, Unpin
     .chapter_index:fn(self: &Self) -> usize
     .cfi_for:fn(self: &Self, offset: CharOffset) -> Option<String>
     .cfi_with_text:fn(self: &Self, offset: CharOffset, context_chars: usize) -> Option<String>
@@ -111,6 +125,7 @@ ChapterCfi | struct | {  ..private }
     .resolve_detailed:fn(self: &Self, cfi: &str) -> Result<CfiResolution<TextRange>>
 ChapterPages | struct | {  ..private }
     traits: Debug
+    auto: Send, Sync, Unpin
     .next_page:fn(self: &mut Self, session: &mut BookSession, control: LayoutControl<'_>) -> Result<Option<Page>>
     .skip_page:fn(self: &mut Self, session: &mut BookSession, control: LayoutControl<'_>) -> Result<Option<ChapterRange>>
     .skip_to:fn(self: &mut Self, session: &mut BookSession, offset: CharOffset, control: LayoutControl<'_>) -> Result<()>
@@ -119,6 +134,7 @@ ChapterPages | struct | {  ..private }
     .pagination:fn(self: &Self) -> Option<Pagination>
 ChapterRange | struct | {  ..private }
     traits: Clone, Copy, Debug, Eq, From, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .DETACHED: const usize
     .new:fn(chapter_index: usize, range: TextRange) -> Self
     .chapter_index:fn(self: &Self) -> usize
@@ -131,18 +147,22 @@ ChapterRange | struct | {  ..private }
     .intersects:fn(self: &Self, other: ChapterRange) -> bool
 CharOffset | struct | (_)
     traits: Add, AddAssign, Clone, Copy, Debug, Default, Display, Eq, From, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .new:fn(value: usize) -> Self
     .get:fn(self: Self) -> usize
     .saturating_sub:fn(self: Self, count: usize) -> Self
     .distance:fn(self: Self, earlier: Self) -> usize
 ClipCoord | struct | { value: f32, percent: bool }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .resolve:fn(self: &Self, base: f32) -> f32
 ClipPath | enum [non_exhaustive] | { Inset{top: ClipCoord, right: ClipCoord, bottom: ClipCoord, left: ClipCoord, radius: f32}, Circle{radius: ClipCoord, cx: ClipCoord, cy: ClipCoord}, Ellipse{rx: ClipCoord, ry: ClipCoord, cx: ClipCoord, cy: ClipCoord}, Polygon(Vec<(ClipCoord, ClipCoord)>), EvenOddPolygon(Vec<(ClipCoord, ClipCoord)>), PageRect{x: f32, y: f32, w: f32, h: f32} }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .contains:fn(self: &Self, x: f32, y: f32, w: f32, h: f32, px: f32, py: f32) -> bool
 Color | struct | { r: u8, g: u8, b: u8, a: u8 }
     traits: Clone, Copy, Debug, Default, Eq, From, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .BLACK: const Color
     .WHITE: const Color
     .TRANSPARENT: const Color
@@ -151,8 +171,10 @@ Color | struct | { r: u8, g: u8, b: u8, a: u8 }
     .to_array:fn(self: Self) -> [u8; 4]
 ColorScheme | enum [non_exhaustive] | { Light, Dark }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 Cover | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .new:fn<impl Into<String>, impl Into<String>>(href: impl Into, media_type: impl Into) -> Self
     .href:fn(self: &Self) -> &str
     .media_type:fn(self: &Self) -> &str
@@ -161,8 +183,10 @@ Cover | struct [non_exhaustive] | {  ..private }
     .bytes:fn(self: &Self) -> Option<&Arc<[u8]>>
 Creator | struct [non_exhaustive] | { name: String, role: Option<String>, file_as: Option<String>, id: Option<String> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 DecodedImage | struct | {  ..private }
     traits: Debug
+    auto: Send, Sync, Unpin
     .new:fn(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self>
     .images_left_out:fn(self: &Self) -> &[LeftOutImage]
     .width:fn(self: &Self) -> u32
@@ -170,18 +194,22 @@ DecodedImage | struct | {  ..private }
     .rgba:fn(self: &Self) -> &[u8]
 DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, gradient: Option<Gradient>, blend_mode: Option<BlendMode>, backdrop_filter: Vec<FilterFn> }
     traits: Clone, Debug, Default
+    auto: Send, Sync, Unpin
     .is_empty:fn(self: &Self) -> bool
     .into_arc:fn(self: Self) -> Option<Arc<Self>>
 DisplayItem | enum [non_exhaustive] | { Glyph(GlyphPlacement), Rect(RectPlacement), Image(ImagePlacement) }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
     .bounds:fn(self: &Self) -> Rect
     .paint_bounds:fn(self: &Self) -> Rect
     .effects:fn(self: &Self) -> &DisplayEffects
 EncodedImage | struct [non_exhaustive] | { bytes: Arc<[u8]>, media_type: &'static str, exif_orientation: u8 }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
 Engine | struct | {  ..private }
     traits: Debug, Default
+    auto: Send, Sync, Unpin
     .session:fn<impl Into<Arc<Book>>>(self: &Self, book: impl Into) -> Result<BookSession>
     .layout_html:fn(self: &Self, html: &str, settings: &LayoutSettings) -> Result<PageLayout>
     .layout_html_with:fn(self: &Self, html: &str, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<PageLayout>
@@ -197,6 +225,7 @@ Engine | struct | {  ..private }
     .fonts:fn(self: &Self) -> &Fonts
 EngineBuilder | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug, Default
+    auto: Send, Sync, Unpin
     .system_fonts:fn(self: Self, enabled: bool) -> Self
     .max_layout_threads:fn(self: Self, threads: usize) -> Self
     .max_display_items:fn(self: Self, items: usize) -> Self
@@ -205,48 +234,68 @@ EngineBuilder | struct [non_exhaustive] | {  ..private }
     .build:fn(self: Self) -> Engine
 EngineStats | struct [non_exhaustive] | { user_fonts: usize, book_fonts: usize, glyph_cache_images: usize, glyph_cache_bytes: usize }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 Error | struct | {  ..private }
     traits: Debug, Display, Error, From
+    auto: Send, Sync, Unpin
     .kind:fn(self: &Self) -> ErrorKind
     .io_error_kind:fn(self: &Self) -> Option<std::io::ErrorKind>
     .new:fn<impl Into<String>>(kind: ErrorKind, message: impl Into) -> Self
 ErrorKind | enum [non_exhaustive] | { Io, Corrupt, Unsupported, LimitExceeded, NoFonts, Panicked, InvalidInput, Cancelled, NotFound, PasswordRequired }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 FilterFn | enum [non_exhaustive] | { Blur(f32), Brightness(f32), Contrast(f32), Grayscale(f32), Sepia(f32), Saturate(f32), HueRotate(f32), Invert(f32), Opacity(f32), DropShadow(Shadow) }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .apply_pixel:fn(self: &Self, px: [u8; 4]) -> [u8; 4]
 FixedLayoutImage | struct [non_exhaustive] | { href: String, media_type: String, width: Option<u32>, height: Option<u32> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 FixedLayoutPage | struct [non_exhaustive] | { spine_index: usize, chapter_index: Option<usize>, href: String, idref: Option<String>, linear: bool, width: Option<u32>, height: Option<u32>, image: Option<FixedLayoutImage>, page_spread: Option<PageSpreadSide> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 FixedPagePlacement | struct [non_exhaustive] | { page_index: usize, x: f32, y: f32, width: f32, height: f32, scale: f32 }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 FixedSpread | struct [non_exhaustive] | { placements: Vec<FixedPagePlacement> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 FontData | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .bytes:fn(self: &Self) -> &[u8]
     .face_index:fn(self: &Self) -> u32
 FontId | struct | (_)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 FontWeight | struct | (pub u16)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 Fonts | struct | {  ..private }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .glyph_outline:fn(self: &Self, glyph: &GlyphPlacement) -> Result<Option<GlyphOutline>, GlyphError>
+    .MIN_GLYPH_SCALE: const f32
+    .MAX_GLYPH_SCALE: const f32
     .glyph_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .clear_glyph_cache:fn(self: &Self)
     .font_data:fn(self: &Self, id: FontId) -> Option<FontData>
 Format | enum [non_exhaustive] | { Epub, Aozora, Html, Markdown, Fb2, Mobi, Kfx, Pdb, Pdf, Cbz, Cb7, Cbt, Mhtml, Warc, Webpub, Fbz, Rst, Org, AsciiDoc, Tex, Rtf, Docx, Odt, Xps, Zip }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .from_path:fn(path: &Path) -> Result<Format>
+    .SNIFF_LEN: const usize
+    .sniff:fn(bytes: &[u8]) -> Option<Format>
     .from_extension:fn(extension: &str) -> Result<Format>
 GenericFamily | enum [non_exhaustive] | { Serif, SansSerif, Monospace, Cursive, Fantasy }
     traits: Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
+    auto: Send, Sync, Unpin
 GlyphError | enum [non_exhaustive] | { InvalidScale, UnknownFont, TooLarge, Failed, NoOutline }
     traits: Clone, Copy, Debug, Display, Eq, Error, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 GlyphFlags | struct | (_)
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .FAKE_ITALIC: const Self
     .DISABLE_HINTING: const Self
     .PIXEL_FONT: const Self
@@ -257,21 +306,27 @@ GlyphFlags | struct | (_)
     .is_empty:fn(self: Self) -> bool
 GlyphImage | struct [non_exhaustive] | { kind: GlyphImageKind, left: i32, top: i32, width: u32, height: u32 ..private }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .scale:fn(self: &Self) -> f32
     .data:fn(self: &Self) -> &[u8]
 GlyphImageKind | enum [non_exhaustive] | { Mask, Color }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 GlyphMut | struct | {  ..private }
     traits: Debug, Deref
+    auto: Send, Sync, Unpin
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
 GlyphOrientation | enum [non_exhaustive] | { Upright, Sideways }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 GlyphOutline | struct | {  ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .commands:fn(self: &Self) -> &[PathCommand]
     .bounds:fn(self: &Self) -> Rect
 GlyphPlacement | struct | {  ..private }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .font:fn(self: &Self) -> FontId
     .glyph_id:fn(self: &Self) -> u16
     .font_size:fn(self: &Self) -> f32
@@ -289,22 +344,30 @@ GlyphPlacement | struct | {  ..private }
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
 GlyphRole | enum [non_exhaustive] | { Base, Annotation }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 Gradient | struct [non_exhaustive] | { kind: GradientKind, stops: Vec<(f32, Color)>, repeating: bool }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .sample:fn(self: &Self, fx: f32, fy: f32) -> Color
 GradientKind | enum [non_exhaustive] | { Linear{angle_deg: f32}, Radial{cx: f32, cy: f32, radius: f32}, Conic{cx: f32, cy: f32, from_deg: f32} }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 GuideEntry | struct [non_exhaustive] | { kind: String, title: String, href: String, fragment: Option<String>, chapter_index: Option<usize>, char_offset: Option<CharOffset> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 Highlight | struct [non_exhaustive] | { range: ChapterRange, color: Color }
-    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .new:fn(range: ChapterRange, color: Color) -> Self
 HitVisibility | enum [non_exhaustive] | { NotChecked, Visible, Hidden }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 Hyphenation | enum [non_exhaustive] | { Auto, FollowCss, Off }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 ImageHandle | struct | {  ..private }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .from_encoded:fn<impl Into<Arc<[u8]>>>(bytes: impl Into) -> Result<Self>
     .from_decoded:fn(image: DecodedImage) -> Self
     .width:fn(self: &Self) -> u32
@@ -322,11 +385,14 @@ ImageHandle | struct | {  ..private }
     .decode:fn(self: &Self) -> Result<Arc<DecodedImage>>
 ImageId | struct | (_)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .get:fn(self: Self) -> u64
 ImageInfo | struct [non_exhaustive] | { href: String, media_type: String, byte_len: usize, width: Option<u32>, height: Option<u32> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 ImagePlacement | struct | {  ..private }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .new:fn(rect: Rect, image: ImageHandle) -> Self
     .rect:fn(self: &Self) -> Rect
     .image:fn(self: &Self) -> &ImageHandle
@@ -342,22 +408,27 @@ ImagePlacement | struct | {  ..private }
     .aspect_ratio:fn(self: &Self) -> f32
     .is_upscaled:fn(self: &Self) -> bool
     .fit_scale:fn(self: &Self, max_w: f32, max_h: f32) -> f32
-    .fit_size:fn(self: &Self, max_w: f32, max_h: f32) -> (f32, f32)
+    .fit_size:fn(self: &Self, max_w: f32, max_h: f32) -> Size
 ItemMut | enum [non_exhaustive] | { Glyph(GlyphMut<'a>), Rect(&'a mut RectPlacement), Image(&'a mut ImagePlacement) }
     traits: Debug
+    auto: Send, Sync, Unpin
 Layout | struct [non_exhaustive] | { pages: Vec<Page>, warnings: Vec<LayoutWarning> ..private }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .pagination:fn(self: &Self) -> Pagination
     .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
 LayoutControl | struct | {  ..private }
     traits: Debug, Default
+    auto: !Send, !Sync, Unpin
     .new:fn() -> Self
     .cancel_token:fn(self: Self, token: &CancelToken) -> Self
     .on_progress:fn<impl FnMut(Progress) + 'a>(self: Self, report: impl FnMut+?) -> Self
 LayoutEnvironmentKey | struct | (_)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, margin: Option<f32>, margin_top: Option<f32>, margin_right: Option<f32>, margin_bottom: Option<f32>, margin_left: Option<f32>, first_page_side: Option<PageSide>, max_line_length: Option<f32>, font_size: f32, font_family: String, override_css_font_family: bool, latin_font_family: Option<String>, generic_families: BTreeMap<GenericFamily, Vec<String>>, line_pitch: Option<f32>, ruby_scale: f32, ruby_visible: bool, letter_spacing: f32, writing_mode: Option<WritingMode>, text_color: Option<Color>, background_color: Option<Color>, color_scheme: ColorScheme, override_css_color: bool, non_linear: NonLinear, user_css: Option<Arc<str>>, default_language: Option<String>, hyphenation: Hyphenation }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .FORMAT: const u32
     .with_user_css:fn<impl OptionalText<std::sync::Arc<str>>>(self: Self, css: impl OptionalText) -> Self
     .with_page_width:fn(self: Self, value: f32) -> Self
@@ -392,14 +463,19 @@ LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, 
     .normalized:fn(self: &Self) -> LayoutSettings
 LayoutWarning | struct [non_exhaustive] | { kind: LayoutWarningKind, chapter_index: Option<usize>, message: String }
     traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 LayoutWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterFailed, ResourceFailed, ImageUnreadable }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 LeftOutImage | struct [non_exhaustive] | { id: ImageId, href: Option<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance, SelectorMatching, Svg, SvgText, CssBytes, FontBytes, TocEntries, ImageBytes, EntryBytes, StyleSheets, MediaOverlays, Chapters }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 LineBox | struct | {  ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .rect:fn(self: &Self) -> Rect
     .text_rect:fn(self: &Self) -> Rect
     .range:fn(self: &Self) -> ChapterRange
@@ -407,30 +483,35 @@ LineBox | struct | {  ..private }
     .ends_paragraph:fn(self: &Self) -> bool
 LinkArea | struct | {  ..private }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .rect:fn(self: &Self) -> Rect
     .target:fn(self: &Self) -> &LinkTarget
 LinkTarget | enum [non_exhaustive] | { Internal{href: String, chapter_index: usize, char_offset: Option<CharOffset>}, External{href: String} }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .href:fn(self: &Self) -> &str
     .position:fn(self: &Self) -> Option<BookPosition>
 LoadedFont | struct [non_exhaustive] | { families: Vec<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
-MAX_SCALE | constant | f32
-MIN_SCALE | constant | f32
+    auto: Send, Sync, Unpin
 MediaOverlay | struct [non_exhaustive] | { chapter_index: Option<usize>, smil_href: String, duration_ms: Option<u64>, clips: Vec<OverlayClip> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 Metadata | struct [non_exhaustive] | { creators: Vec<String>, creator_details: Vec<Creator>, language: Option<String>, identifier: Option<String>, publisher: Option<String>, description: Option<String>, date: Option<String>, subjects: Vec<String>, contributors: Vec<String>, contributor_details: Vec<Creator>, dc_type: Option<String>, format: Option<String>, source: Option<String>, relation: Option<String>, coverage: Option<String>, rights: Option<String>, accessibility: AccessibilityMetadata, titles: Vec<String>, languages: Vec<String>, identifiers: Vec<String>, modified: Option<String>, series: Option<String>, series_index: Option<String>, meta_properties: Vec<(String, String)> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 NonLinear | enum | { OutOfFlow, InFlow }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .includes:fn(self: Self, chapter: &Chapter) -> bool
-OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<(f32, f32)>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken>, password: Option<String> }
+OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<Size>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken>, password: Option<String> }
     traits: Clone, Debug, Default
+    auto: Send, Sync, Unpin
     .with_rendition_index:fn<impl Into<Option<usize>>>(self: Self, index: impl Into) -> Self
     .with_prefer_layout:fn<impl crate::OptionalText<String>>(self: Self, layout: impl OptionalText) -> Self
     .with_prefer_language:fn<impl crate::OptionalText<String>>(self: Self, language: impl OptionalText) -> Self
     .with_prefer_access_mode:fn<impl crate::OptionalText<String>>(self: Self, mode: impl OptionalText) -> Self
-    .with_viewport:fn<impl Into<Option<(f32, f32)>>>(self: Self, viewport: impl Into) -> Self
+    .with_viewport:fn<impl Into<Option<Size>>>(self: Self, viewport: impl Into) -> Self
     .with_max_text_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
     .with_max_total_image_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
     .with_max_chapters:fn<impl Into<Option<usize>>>(self: Self, chapters: impl Into) -> Self
@@ -447,8 +528,10 @@ OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer
 OptionalText | trait | methods: 
 OverlayClip | struct [non_exhaustive] | { fragment: Option<String>, char_offset: Option<CharOffset>, audio_href: String, clip_begin_ms: u64, clip_end_ms: Option<u64> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 Page | struct | {  ..private }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .new:fn(width: f32, height: f32) -> Self
     .width:fn(self: &Self) -> f32
     .height:fn(self: &Self) -> f32
@@ -484,24 +567,32 @@ Page | struct | {  ..private }
     .highlight_rects:fn<impl Into<BookRange>>(self: &Self, range: impl Into, color: Color) -> Vec<RectPlacement>
     .insert_behind_text:fn(self: &mut Self, rects: Vec<RectPlacement>)
     .apply_highlights:fn(self: &mut Self, highlights: &[Highlight])
+    .clear_highlights:fn(self: &mut Self)
     .images:fn(self: &Self) -> impl Iterator
     .image_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&ImagePlacement>
 PageLayout | struct [non_exhaustive] | { page: Page, warnings: Vec<LayoutWarning> ..private }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
 PageProgress | struct [non_exhaustive] | { page_index: usize, total_pages: usize, remaining_pages: usize, chapter_page_index: usize, chapter_total_pages: usize, chapter_remaining_pages: usize }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 PageProgressionDirection | enum | { Ltr, Rtl }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .is_rtl:fn(self: Self) -> bool
 PageSide | enum [non_exhaustive] | { Left, Right }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 PageSpreadSide | enum [non_exhaustive] | { Left, Right, Center }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 Paginated | struct [non_exhaustive] | { pagination: Pagination, warnings: Vec<LayoutWarning> }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
 Pagination | struct | {  ..private }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .page_count:fn(self: &Self) -> usize
     .page_range:fn(self: &Self, page_index: usize) -> Option<ChapterRange>
     .chapters:fn(self: &Self) -> impl Iterator+?
@@ -510,19 +601,35 @@ Pagination | struct | {  ..private }
     .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
 PathCommand | enum [non_exhaustive] | { MoveTo(Point), LineTo(Point), QuadTo(Point, Point), CurveTo(Point, Point, Point), Close }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 Point | struct | { x: f32, y: f32 }
-    traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    traits: Clone, Copy, Debug, From, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 Progress | struct [non_exhaustive] | { done: usize, total: usize, chapter_index: usize }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 Protection | enum [non_exhaustive] | { Unprotected, Drm, PasswordRequired }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 PublicationRendition | struct [non_exhaustive] | { index: usize, package_href: String, media_type: String, layout: Option<String>, language: Option<String>, access_modes: Vec<String>, label: Option<String>, media: Option<String>, title: Option<String>, selected: bool }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 Rect | struct | { x: f32, y: f32, width: f32, height: f32 }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .new:fn(x: f32, y: f32, width: f32, height: f32) -> Self
+    .right:fn(self: &Self) -> f32
+    .bottom:fn(self: &Self) -> f32
+    .center:fn(self: &Self) -> Point
+    .is_empty:fn(self: &Self) -> bool
+    .union:fn(self: &Self, other: Rect) -> Rect
+    .intersects:fn(self: &Self, other: Rect) -> bool
+    .contains:fn<impl Into<Point>>(self: &Self, point: impl Into) -> bool
+    .intersection:fn(self: &Self, other: Rect) -> Option<Rect>
+    .size:fn(self: &Self) -> Size
 RectPlacement | struct | {  ..private }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .rect:fn(self: &Self) -> Rect
     .color:fn(self: &Self) -> Color
     .corner_radii:fn(self: &Self) -> [f32; 4]
@@ -533,38 +640,55 @@ RectPlacement | struct | {  ..private }
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
     .new:fn(rect: Rect, color: Color) -> Self
     .rounded:fn(self: Self, radius: f32) -> Self
-Rendition | struct [non_exhaustive] | { layout: Option<String>, orientation: Option<String>, spread: Option<String>, flow: Option<String>, viewport: Option<(u32, u32)> }
+Rendition | struct [non_exhaustive] | { layout: Option<String>, orientation: Option<String>, spread: Option<String>, flow: Option<String>, viewport: Option<Size<u32>> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 Result | type_alias | = std::result::Result<T, E>
 RubyHandling | enum [non_exhaustive] | { Reading, Base }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 ScrollMode | enum [non_exhaustive] | { Flow, Stacked }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 SearchError | enum [non_exhaustive] | { InvalidRegex(String), QueryTooLong, InvalidInput(String) }
     traits: Clone, Debug, Display, Eq, Error, From, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 SearchHit | struct [non_exhaustive] | { range: ChapterRange, snippet: String, snippet_match: Range<usize>, in_reading: bool, visibility: HitVisibility }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .position:fn(self: &Self) -> BookPosition
 SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool, fold_diacritics: bool, whole_words: bool, skip_hidden: bool }
-    traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .with_chapter_end:fn<impl Into<Option<usize>>>(self: Self, value: impl Into) -> Self
 Shadow | struct | { dx: f32, dy: f32, blur: f32, spread: f32, color: Color, inset: bool }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+Size | struct | { width: T, height: T }
+    traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .new:fn(width: T, height: T) -> Self
 SpeechOptions | struct [non_exhaustive] | { ruby: RubyHandling, max_segment_chars: usize, from: Option<BookPosition>, to: Option<BookPosition>, non_linear: NonLinear, include_hidden: bool }
-    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .with_from:fn<impl Into<Option<BookPosition>>>(self: Self, value: impl Into) -> Self
     .with_to:fn<impl Into<Option<BookPosition>>>(self: Self, value: impl Into) -> Self
 SpeechSegment | struct [non_exhaustive] | { range: ChapterRange, text: String, spoken: String, language: Option<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 Ssml | struct [non_exhaustive] | { text: String, marks: Vec<SsmlMark>, truncated: bool }
     traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 SsmlMark | struct [non_exhaustive] | { name: String, range: ChapterRange, ssml_bytes: Range<usize> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 SsmlOptions | struct [non_exhaustive] | { speech: SpeechOptions, marks: bool, sentence_break_ms: u32, language: Option<String> }
-    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .with_language:fn<impl crate::OptionalText<String>>(self: Self, value: impl OptionalText) -> Self
 TextRange | struct | {  ..private }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .new:fn(a: CharOffset, b: CharOffset) -> Self
     .empty_at:fn(at: CharOffset) -> Self
     .start:fn(self: &Self) -> CharOffset
@@ -575,15 +699,18 @@ TextRange | struct | {  ..private }
     .intersects:fn(self: &Self, other: TextRange) -> bool
 TocEntry | struct [non_exhaustive] | { label: String, href: String, fragment: Option<String>, level: usize, chapter_index: Option<usize>, char_offset: Option<CharOffset>, epub_type: Option<String> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 Transform | struct | (pub [f32; 6])
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .identity:fn() -> Self
     .translate:fn(dx: f32, dy: f32) -> Self
     .then:fn(self: Self, other: Transform) -> Transform
-    .apply:fn(self: &Self, x: f32, y: f32) -> (f32, f32)
+    .apply:fn<impl Into<Point>>(self: &Self, point: impl Into) -> Point
     .is_identity:fn(self: &Self) -> bool
 Utf16Offset | struct | (_)
     traits: Add, AddAssign, Clone, Copy, Debug, Default, Display, Eq, From, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .new:fn(value: usize) -> Self
     .get:fn(self: Self) -> usize
     .saturating_sub:fn(self: Self, count: usize) -> Self
@@ -591,15 +718,20 @@ Utf16Offset | struct | (_)
 VALUE_FORMAT | constant | u32
 WritingMode | enum | { Vertical, Horizontal }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 assist | mod | 
 assist::A11yNode | struct [non_exhaustive] | { role: A11yRole, level: usize, text: String, range: ChapterRange, epub_types: Vec<String> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 assist::A11yRole | enum [non_exhaustive] | { Heading, Paragraph, ListItem, BlockQuote, TableCell, TableHeader, Figure, Image, Caption, Note, Separator }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 assist::DictionaryLookup | struct [non_exhaustive] | { range: ChapterRange, word: String, lemma_candidates: Vec<String>, before: String, after: String }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 assist::RubyReading | struct [non_exhaustive] | { range: ChapterRange, base: String, reading: String }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 assist::accessibility_tree | function | fn(book: &Book, chapter_index: usize) -> Vec<A11yNode>
 assist::dictionary_lookup | function | fn(book: &Book, position: BookPosition, context_chars: usize) -> Option<DictionaryLookup>
 assist::hit_context | function | fn(book: &Book, hit: &SearchHit, context_chars: usize) -> Option<(String, String, String)>
@@ -607,8 +739,10 @@ assist::ruby_readings | function | fn(book: &Book, chapter_index: usize) -> Vec<
 book | mod | 
 book::AccessibilityMetadata | struct [non_exhaustive] | { access_modes: Vec<String>, access_mode_sufficient: Vec<Vec<String>>, features: Vec<String>, hazards: Vec<String>, summary: Option<String>, conforms_to: Vec<String>, certified_by: Option<String>, certifier_credential: Option<String>, certifier_report: Option<String> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 book::Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertical: bool, page_progression: PageProgressionDirection, toc: Vec<TocEntry>, metadata: Metadata, cover: Option<Cover>, fixed_layout: bool, landmarks: Vec<TocEntry>, page_list: Vec<TocEntry>, guide: Vec<GuideEntry>, rendition: Rendition, media_overlays: Vec<MediaOverlay>, spine_cfi_step: usize, fixed_layout_pages: Vec<FixedLayoutPage>, renditions: Vec<PublicationRendition>, selected_rendition: usize, unknown_annotations: Vec<String>, content_features: Vec<String> ..private }
     traits: Clone, Debug, Default
+    auto: Send, Sync, Unpin
     .word_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
     .word_ranges:fn(self: &Self, chapter_index: usize) -> Vec<TextRange>
     .word_ranges_in:fn(self: &Self, range: ChapterRange) -> Vec<TextRange>
@@ -636,12 +770,16 @@ book::Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, 
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
 book::BookWarning | struct [non_exhaustive] | { kind: BookWarningKind, href: Option<String> }
     traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 book::BookWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterMissing, ResourceMissing, ResourceUnreadable, ResourceUnsupported, StyleSheetSkipped, TocUnreadable, TocTargetMissing, AnnotationIgnored, MoreWarnings }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 book::Chapter | struct [non_exhaustive] | { href: String, xhtml: String, linear: bool, spine_index: usize, idref: Option<String>, itemref_id: Option<String>, semantic_types: Vec<String> ..private }
     traits: Clone, Debug, Default
+    auto: Send, Sync, Unpin
 book::Cover | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .new:fn<impl Into<String>, impl Into<String>>(href: impl Into, media_type: impl Into) -> Self
     .href:fn(self: &Self) -> &str
     .media_type:fn(self: &Self) -> &str
@@ -650,28 +788,37 @@ book::Cover | struct [non_exhaustive] | {  ..private }
     .bytes:fn(self: &Self) -> Option<&Arc<[u8]>>
 book::Creator | struct [non_exhaustive] | { name: String, role: Option<String>, file_as: Option<String>, id: Option<String> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 book::FixedLayoutImage | struct [non_exhaustive] | { href: String, media_type: String, width: Option<u32>, height: Option<u32> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 book::FixedLayoutPage | struct [non_exhaustive] | { spine_index: usize, chapter_index: Option<usize>, href: String, idref: Option<String>, linear: bool, width: Option<u32>, height: Option<u32>, image: Option<FixedLayoutImage>, page_spread: Option<PageSpreadSide> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 book::GuideEntry | struct [non_exhaustive] | { kind: String, title: String, href: String, fragment: Option<String>, chapter_index: Option<usize>, char_offset: Option<CharOffset> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 book::ImageInfo | struct [non_exhaustive] | { href: String, media_type: String, byte_len: usize, width: Option<u32>, height: Option<u32> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 book::MediaOverlay | struct [non_exhaustive] | { chapter_index: Option<usize>, smil_href: String, duration_ms: Option<u64>, clips: Vec<OverlayClip> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 book::Metadata | struct [non_exhaustive] | { creators: Vec<String>, creator_details: Vec<Creator>, language: Option<String>, identifier: Option<String>, publisher: Option<String>, description: Option<String>, date: Option<String>, subjects: Vec<String>, contributors: Vec<String>, contributor_details: Vec<Creator>, dc_type: Option<String>, format: Option<String>, source: Option<String>, relation: Option<String>, coverage: Option<String>, rights: Option<String>, accessibility: AccessibilityMetadata, titles: Vec<String>, languages: Vec<String>, identifiers: Vec<String>, modified: Option<String>, series: Option<String>, series_index: Option<String>, meta_properties: Vec<(String, String)> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 book::NonLinear | enum | { OutOfFlow, InFlow }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .includes:fn(self: Self, chapter: &Chapter) -> bool
-book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<(f32, f32)>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken>, password: Option<String> }
+book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<Size>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken>, password: Option<String> }
     traits: Clone, Debug, Default
+    auto: Send, Sync, Unpin
     .with_rendition_index:fn<impl Into<Option<usize>>>(self: Self, index: impl Into) -> Self
     .with_prefer_layout:fn<impl crate::OptionalText<String>>(self: Self, layout: impl OptionalText) -> Self
     .with_prefer_language:fn<impl crate::OptionalText<String>>(self: Self, language: impl OptionalText) -> Self
     .with_prefer_access_mode:fn<impl crate::OptionalText<String>>(self: Self, mode: impl OptionalText) -> Self
-    .with_viewport:fn<impl Into<Option<(f32, f32)>>>(self: Self, viewport: impl Into) -> Self
+    .with_viewport:fn<impl Into<Option<Size>>>(self: Self, viewport: impl Into) -> Self
     .with_max_text_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
     .with_max_total_image_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
     .with_max_chapters:fn<impl Into<Option<usize>>>(self: Self, chapters: impl Into) -> Self
@@ -687,28 +834,38 @@ book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, 
     .open_reader:fn<R>(self: &Self, reader: R, format: Format) -> Result<Book>
 book::OverlayClip | struct [non_exhaustive] | { fragment: Option<String>, char_offset: Option<CharOffset>, audio_href: String, clip_begin_ms: u64, clip_end_ms: Option<u64> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 book::PageProgressionDirection | enum | { Ltr, Rtl }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .is_rtl:fn(self: Self) -> bool
 book::PageSpreadSide | enum [non_exhaustive] | { Left, Right, Center }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 book::PublicationRendition | struct [non_exhaustive] | { index: usize, package_href: String, media_type: String, layout: Option<String>, language: Option<String>, access_modes: Vec<String>, label: Option<String>, media: Option<String>, title: Option<String>, selected: bool }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
-book::Rendition | struct [non_exhaustive] | { layout: Option<String>, orientation: Option<String>, spread: Option<String>, flow: Option<String>, viewport: Option<(u32, u32)> }
+    auto: Send, Sync, Unpin
+book::Rendition | struct [non_exhaustive] | { layout: Option<String>, orientation: Option<String>, spread: Option<String>, flow: Option<String>, viewport: Option<Size<u32>> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 book::SemanticEntry | struct [non_exhaustive] | { types: Vec<String>, tag: String, id: Option<String>, char_offset: CharOffset }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 book::TocEntry | struct [non_exhaustive] | { label: String, href: String, fragment: Option<String>, level: usize, chapter_index: Option<usize>, char_offset: Option<CharOffset>, epub_type: Option<String> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 book::chapter_plain_text | function | fn(chapter: &Chapter) -> String
 cache | mod | 
 cache::CacheError | enum [non_exhaustive] | { Invalid(String), UnsupportedVersion(u32), Mismatch }
     traits: Clone, Debug, Display, Eq, Error, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 cache::CachedPage | struct [non_exhaustive] | { chapter_index: usize, char_start: CharOffset, char_end: CharOffset, has_text: bool, vertical: bool }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
-cache::PAGINATION_CACHE_VERSION | constant | u32
+    auto: Send, Sync, Unpin
 cache::PaginationCache | struct [non_exhaustive] | { version: u32, book_cache_key: u64, settings_cache_key: u64, layout_environment_key: LayoutEnvironmentKey, pages: Vec<CachedPage> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .FORMAT: const u32
     .from_pages:fn(book: &Book, settings: &LayoutSettings, font_key: LayoutEnvironmentKey, pages: &[Page]) -> Self
     .matches:fn(self: &Self, book: &Book, settings: &LayoutSettings, font_key: LayoutEnvironmentKey) -> bool
     .check:fn(self: &Self, book: &Book, settings: &LayoutSettings, font_key: LayoutEnvironmentKey) -> Result<(), CacheError>
@@ -720,10 +877,13 @@ cache::settings_cache_key | function | fn(settings: &LayoutSettings) -> u64
 cfi | mod | 
 cfi::CfiMatch | enum [non_exhaustive] | { Exact, Snapped, Relocated }
     traits: Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
+    auto: Send, Sync, Unpin
 cfi::CfiResolution | struct [non_exhaustive] | { range: T, how: CfiMatch }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 cfi::ChapterCfi | struct | {  ..private }
     traits: Debug
+    auto: Send, Sync, Unpin
     .chapter_index:fn(self: &Self) -> usize
     .cfi_for:fn(self: &Self, offset: CharOffset) -> Option<String>
     .cfi_with_text:fn(self: &Self, offset: CharOffset, context_chars: usize) -> Option<String>
@@ -735,18 +895,24 @@ cfi::ChapterCfi | struct | {  ..private }
 contents | mod | 
 contents::BookLink | struct [non_exhaustive] | { at: BookPosition, target: Option<BookPosition>, text: String, href: String, kind: LinkKind }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 contents::BookStats | struct [non_exhaustive] | { chapters: Vec<ChapterStats>, total_chars: usize, total_chars_all: usize, total_images: usize, total_links: usize, toc_entries: usize, estimated_minutes: f32 }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 contents::ChapterImage | struct [non_exhaustive] | { at: BookPosition, source: ImageSource, alt: String ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .bytes:fn(self: &Self, book: &Book) -> Option<Arc<[u8]>>
 contents::ChapterStats | struct [non_exhaustive] | { chapter_index: usize, href: String, linear: bool, chars: usize, images: usize, links: usize }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 contents::DEFAULT_CHARS_PER_MINUTE | constant | f32
 contents::ImageSource | enum [non_exhaustive] | { Book(String), External(String), Data, InlineSvg }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 contents::LinkKind | enum [non_exhaustive] | { Internal, External }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 contents::book_images | function | fn(book: &Book) -> Vec<ChapterImage>
 contents::book_links | function | fn(book: &Book) -> Vec<BookLink>
 contents::book_stats | function | fn(book: &Book) -> BookStats
@@ -764,22 +930,27 @@ contents::toc_path_at | function | fn(book: &Book, position: BookPosition) -> Ve
 cover | mod | 
 cover::CoverImage | struct [non_exhaustive] | { href: String, media_type: String, width: Option<u32>, height: Option<u32>, bytes: Arc<[u8]> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 cover::cover_image | function | fn(book: &Book) -> Option<CoverImage>
 cover::image_thumbnail_png | function | fn(bytes: &[u8], max_width: u32, max_height: u32) -> Option<Vec<u8>>
 cover::page_thumbnail_png | function | fn(book: &Book, page_index: usize, max_width: u32, max_height: u32) -> Option<Vec<u8>>
 display | mod | 
 display::BlendMode | enum [non_exhaustive] | { Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .from_css:fn(keyword: &str) -> Option<Self>
     .css_keyword:fn(self: Self) -> &'static str
 display::ClipCoord | struct | { value: f32, percent: bool }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .resolve:fn(self: &Self, base: f32) -> f32
 display::ClipPath | enum [non_exhaustive] | { Inset{top: ClipCoord, right: ClipCoord, bottom: ClipCoord, left: ClipCoord, radius: f32}, Circle{radius: ClipCoord, cx: ClipCoord, cy: ClipCoord}, Ellipse{rx: ClipCoord, ry: ClipCoord, cx: ClipCoord, cy: ClipCoord}, Polygon(Vec<(ClipCoord, ClipCoord)>), EvenOddPolygon(Vec<(ClipCoord, ClipCoord)>), PageRect{x: f32, y: f32, w: f32, h: f32} }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .contains:fn(self: &Self, x: f32, y: f32, w: f32, h: f32, px: f32, py: f32) -> bool
 display::DecodedImage | struct | {  ..private }
     traits: Debug
+    auto: Send, Sync, Unpin
     .new:fn(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self>
     .images_left_out:fn(self: &Self) -> &[LeftOutImage]
     .width:fn(self: &Self) -> u32
@@ -787,26 +958,33 @@ display::DecodedImage | struct | {  ..private }
     .rgba:fn(self: &Self) -> &[u8]
 display::DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, gradient: Option<Gradient>, blend_mode: Option<BlendMode>, backdrop_filter: Vec<FilterFn> }
     traits: Clone, Debug, Default
+    auto: Send, Sync, Unpin
     .is_empty:fn(self: &Self) -> bool
     .into_arc:fn(self: Self) -> Option<Arc<Self>>
 display::DisplayItem | enum [non_exhaustive] | { Glyph(GlyphPlacement), Rect(RectPlacement), Image(ImagePlacement) }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
     .bounds:fn(self: &Self) -> Rect
     .paint_bounds:fn(self: &Self) -> Rect
     .effects:fn(self: &Self) -> &DisplayEffects
 display::EncodedImage | struct [non_exhaustive] | { bytes: Arc<[u8]>, media_type: &'static str, exif_orientation: u8 }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
 display::FilterFn | enum [non_exhaustive] | { Blur(f32), Brightness(f32), Contrast(f32), Grayscale(f32), Sepia(f32), Saturate(f32), HueRotate(f32), Invert(f32), Opacity(f32), DropShadow(Shadow) }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .apply_pixel:fn(self: &Self, px: [u8; 4]) -> [u8; 4]
 display::GlyphMut | struct | {  ..private }
     traits: Debug, Deref
+    auto: Send, Sync, Unpin
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
 display::GlyphOrientation | enum [non_exhaustive] | { Upright, Sideways }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 display::GlyphPlacement | struct | {  ..private }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .font:fn(self: &Self) -> FontId
     .glyph_id:fn(self: &Self) -> u16
     .font_size:fn(self: &Self) -> f32
@@ -824,13 +1002,17 @@ display::GlyphPlacement | struct | {  ..private }
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
 display::GlyphRole | enum [non_exhaustive] | { Base, Annotation }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 display::Gradient | struct [non_exhaustive] | { kind: GradientKind, stops: Vec<(f32, Color)>, repeating: bool }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .sample:fn(self: &Self, fx: f32, fy: f32) -> Color
 display::GradientKind | enum [non_exhaustive] | { Linear{angle_deg: f32}, Radial{cx: f32, cy: f32, radius: f32}, Conic{cx: f32, cy: f32, from_deg: f32} }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 display::ImageHandle | struct | {  ..private }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .from_encoded:fn<impl Into<Arc<[u8]>>>(bytes: impl Into) -> Result<Self>
     .from_decoded:fn(image: DecodedImage) -> Self
     .width:fn(self: &Self) -> u32
@@ -848,9 +1030,11 @@ display::ImageHandle | struct | {  ..private }
     .decode:fn(self: &Self) -> Result<Arc<DecodedImage>>
 display::ImageId | struct | (_)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .get:fn(self: Self) -> u64
 display::ImagePlacement | struct | {  ..private }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .new:fn(rect: Rect, image: ImageHandle) -> Self
     .rect:fn(self: &Self) -> Rect
     .image:fn(self: &Self) -> &ImageHandle
@@ -866,13 +1050,16 @@ display::ImagePlacement | struct | {  ..private }
     .aspect_ratio:fn(self: &Self) -> f32
     .is_upscaled:fn(self: &Self) -> bool
     .fit_scale:fn(self: &Self, max_w: f32, max_h: f32) -> f32
-    .fit_size:fn(self: &Self, max_w: f32, max_h: f32) -> (f32, f32)
+    .fit_size:fn(self: &Self, max_w: f32, max_h: f32) -> Size
 display::ItemMut | enum [non_exhaustive] | { Glyph(GlyphMut<'a>), Rect(&'a mut RectPlacement), Image(&'a mut ImagePlacement) }
     traits: Debug
+    auto: Send, Sync, Unpin
 display::LeftOutImage | struct [non_exhaustive] | { id: ImageId, href: Option<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 display::LineBox | struct | {  ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .rect:fn(self: &Self) -> Rect
     .text_rect:fn(self: &Self) -> Rect
     .range:fn(self: &Self) -> ChapterRange
@@ -880,14 +1067,17 @@ display::LineBox | struct | {  ..private }
     .ends_paragraph:fn(self: &Self) -> bool
 display::LinkArea | struct | {  ..private }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .rect:fn(self: &Self) -> Rect
     .target:fn(self: &Self) -> &LinkTarget
 display::LinkTarget | enum [non_exhaustive] | { Internal{href: String, chapter_index: usize, char_offset: Option<CharOffset>}, External{href: String} }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .href:fn(self: &Self) -> &str
     .position:fn(self: &Self) -> Option<BookPosition>
 display::Page | struct | {  ..private }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .new:fn(width: f32, height: f32) -> Self
     .width:fn(self: &Self) -> f32
     .height:fn(self: &Self) -> f32
@@ -923,15 +1113,28 @@ display::Page | struct | {  ..private }
     .highlight_rects:fn<impl Into<BookRange>>(self: &Self, range: impl Into, color: Color) -> Vec<RectPlacement>
     .insert_behind_text:fn(self: &mut Self, rects: Vec<RectPlacement>)
     .apply_highlights:fn(self: &mut Self, highlights: &[Highlight])
+    .clear_highlights:fn(self: &mut Self)
     .images:fn(self: &Self) -> impl Iterator
     .image_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&ImagePlacement>
 display::Point | struct | { x: f32, y: f32 }
-    traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    traits: Clone, Copy, Debug, From, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 display::Rect | struct | { x: f32, y: f32, width: f32, height: f32 }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .new:fn(x: f32, y: f32, width: f32, height: f32) -> Self
+    .right:fn(self: &Self) -> f32
+    .bottom:fn(self: &Self) -> f32
+    .center:fn(self: &Self) -> Point
+    .is_empty:fn(self: &Self) -> bool
+    .union:fn(self: &Self, other: Rect) -> Rect
+    .intersects:fn(self: &Self, other: Rect) -> bool
+    .contains:fn<impl Into<Point>>(self: &Self, point: impl Into) -> bool
+    .intersection:fn(self: &Self, other: Rect) -> Option<Rect>
+    .size:fn(self: &Self) -> Size
 display::RectPlacement | struct | {  ..private }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .rect:fn(self: &Self) -> Rect
     .color:fn(self: &Self) -> Color
     .corner_radii:fn(self: &Self) -> [f32; 4]
@@ -944,25 +1147,36 @@ display::RectPlacement | struct | {  ..private }
     .rounded:fn(self: Self, radius: f32) -> Self
 display::Shadow | struct | { dx: f32, dy: f32, blur: f32, spread: f32, color: Color, inset: bool }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+display::Size | struct | { width: T, height: T }
+    traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .new:fn(width: T, height: T) -> Self
 display::Transform | struct | (pub [f32; 6])
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .identity:fn() -> Self
     .translate:fn(dx: f32, dy: f32) -> Self
     .then:fn(self: Self, other: Transform) -> Transform
-    .apply:fn(self: &Self, x: f32, y: f32) -> (f32, f32)
+    .apply:fn<impl Into<Point>>(self: &Self, point: impl Into) -> Point
     .is_identity:fn(self: &Self) -> bool
 fixed_layout | mod | 
 fixed_layout::FixedPagePlacement | struct [non_exhaustive] | { page_index: usize, x: f32, y: f32, width: f32, height: f32, scale: f32 }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 fixed_layout::FixedSpread | struct [non_exhaustive] | { placements: Vec<FixedPagePlacement> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 fixed_layout::FixedSpreadOptions | struct [non_exhaustive] | { cover_alone: bool, shifted: bool, direction: Option<SpreadDirection> }
-    traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .with_direction:fn<impl Into<Option<SpreadDirection>>>(self: Self, value: impl Into) -> Self
 fixed_layout::FixedViewMode | enum [non_exhaustive] | { Fit, Width, Scroll }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 fixed_layout::SpreadThresholds | struct [non_exhaustive] | { both: f32, landscape: f32, portrait: f32 }
     traits: Clone, Copy, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .new:fn(both: f32, landscape: f32, portrait: f32) -> Self
 fixed_layout::can_choose_fixed_view | function | fn(book: &Book) -> bool
 fixed_layout::can_shift_fixed_spread | function | fn(book: &Book) -> bool
@@ -978,22 +1192,30 @@ fixed_layout::should_show_spread | function | fn(book: &Book, user_spread: bool,
 fonts | mod | 
 fonts::FontData | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .bytes:fn(self: &Self) -> &[u8]
     .face_index:fn(self: &Self) -> u32
 fonts::FontId | struct | (_)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 fonts::FontWeight | struct | (pub u16)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 fonts::Fonts | struct | {  ..private }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .glyph_outline:fn(self: &Self, glyph: &GlyphPlacement) -> Result<Option<GlyphOutline>, GlyphError>
+    .MIN_GLYPH_SCALE: const f32
+    .MAX_GLYPH_SCALE: const f32
     .glyph_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .clear_glyph_cache:fn(self: &Self)
     .font_data:fn(self: &Self, id: FontId) -> Option<FontData>
 fonts::GlyphError | enum [non_exhaustive] | { InvalidScale, UnknownFont, TooLarge, Failed, NoOutline }
     traits: Clone, Copy, Debug, Display, Eq, Error, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 fonts::GlyphFlags | struct | (_)
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .FAKE_ITALIC: const Self
     .DISABLE_HINTING: const Self
     .PIXEL_FONT: const Self
@@ -1004,49 +1226,61 @@ fonts::GlyphFlags | struct | (_)
     .is_empty:fn(self: Self) -> bool
 fonts::GlyphImage | struct [non_exhaustive] | { kind: GlyphImageKind, left: i32, top: i32, width: u32, height: u32 ..private }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .scale:fn(self: &Self) -> f32
     .data:fn(self: &Self) -> &[u8]
 fonts::GlyphImageKind | enum [non_exhaustive] | { Mask, Color }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 fonts::GlyphOutline | struct | {  ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .commands:fn(self: &Self) -> &[PathCommand]
     .bounds:fn(self: &Self) -> Rect
 fonts::LayoutEnvironmentKey | struct | (_)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
-fonts::MAX_SCALE | constant | f32
-fonts::MIN_SCALE | constant | f32
+    auto: Send, Sync, Unpin
 fonts::PathCommand | enum [non_exhaustive] | { MoveTo(Point), LineTo(Point), QuadTo(Point, Point), CurveTo(Point, Point, Point), Close }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 formats | mod | 
 formats::Format | enum [non_exhaustive] | { Epub, Aozora, Html, Markdown, Fb2, Mobi, Kfx, Pdb, Pdf, Cbz, Cb7, Cbt, Mhtml, Warc, Webpub, Fbz, Rst, Org, AsciiDoc, Tex, Rtf, Docx, Odt, Xps, Zip }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .from_path:fn(path: &Path) -> Result<Format>
+    .SNIFF_LEN: const usize
+    .sniff:fn(bytes: &[u8]) -> Option<Format>
     .from_extension:fn(extension: &str) -> Result<Format>
 formats::decode_text_bytes | function | fn(bytes: &[u8]) -> String
 formats::list_renditions | function | fn(path: &Path) -> Result<Vec<PublicationRendition>>
 lazy | mod | 
 lazy::BookInfo | struct [non_exhaustive] | { title: String, metadata: Metadata, toc: Vec<TocEntry>, chapters: Vec<ChapterInfo>, fixed_layout: bool, rtl: bool, vertical: bool, cover_href: Option<String>, entry_count: usize }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .load_chapter_xhtml:fn(self: &Self, path: &Path, chapter_index: usize) -> Result<String>
 lazy::ChapterInfo | struct [non_exhaustive] | { href: String, linear: bool, spine_index: usize, idref: Option<String> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 lazy::load_book_resource | function | fn(path: &Path, href: &str) -> Result<Vec<u8>>
 lazy::open_book_info | function | fn(path: &Path) -> Result<BookInfo>
 media_overlay | mod | 
 media_overlay::OverlayPosition | struct [non_exhaustive] | { position: BookPosition, anchored: bool, clip_index: usize, audio_href: String, clip_elapsed_ms: u64 }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 media_overlay::overlay_position_at | function | fn(book: &Book, chapter_index: usize, time_ms: u64) -> Option<OverlayPosition>
 media_overlay::overlay_time_for_offset | function | fn(book: &Book, position: BookPosition) -> Option<u64>
 media_overlay::overlay_total_duration_ms | function | fn(book: &Book) -> u64
 notes | mod | 
 notes::Footnote | struct [non_exhaustive] | { kind: NoteKind, id: Option<String>, range: ChapterRange, text: String, truncated: bool }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 notes::MAX_NOTE_TEXT_CHARS | constant | usize
 notes::NoteKind | enum [non_exhaustive] | { Footnote, Endnote, Rearnote, Aside }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 notes::NoteReference | struct [non_exhaustive] | { range: ChapterRange, target: Option<BookPosition>, label: String, href: String, note: Option<Footnote> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 notes::footnote_for_href | function | fn(book: &Book, href: &str) -> Option<Footnote>
 notes::footnotes | function | fn(book: &Book) -> Vec<Footnote>
 notes::note_references | function | fn(book: &Book) -> Vec<NoteReference>
@@ -1058,23 +1292,32 @@ open_reader | function | fn<R>(reader: R, format: Format) -> Result<Book>
 reading | mod | 
 reading::DictionaryContext | struct [non_exhaustive] | { selection: ChapterRange, context: TextRange, context_text: String, selected: String, before: String, after: String }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 reading::PageLabel | struct [non_exhaustive] | { page_index: usize, label: String, print_label: Option<String>, source: PageLabelSource }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 reading::PageLabelSource | enum [non_exhaustive] | { Print, Sequential }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 reading::PageProgress | struct [non_exhaustive] | { page_index: usize, total_pages: usize, remaining_pages: usize, chapter_page_index: usize, chapter_total_pages: usize, chapter_remaining_pages: usize }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 reading::ReadingProgress | struct [non_exhaustive] | { position: BookPosition, chapter_fraction: f32, book_fraction: f32, chars_before: usize, total_chars: usize, remaining_chars: usize }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 reading::Spread | struct [non_exhaustive] | { index: usize, left_page: Option<usize>, right_page: Option<usize>, placements: Vec<SpreadPlacement> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 reading::SpreadDirection | enum [non_exhaustive] | { RightToLeft, LeftToRight }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .for_writing_mode:fn(mode: WritingMode) -> Self
 reading::SpreadOptions | struct [non_exhaustive] | { page_width: f32, page_height: f32, gutter: f32, cover_alone: bool, direction: SpreadDirection }
-    traits: Clone, Copy, Debug, Default
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 reading::SpreadPlacement | struct [non_exhaustive] | { page_index: usize, left: bool, x: f32, y: f32, w: f32, h: f32 }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 reading::bookmark_heading | function | fn(book: &Book, position: BookPosition) -> Option<String>
 reading::dictionary_context | function | fn(book: &Book, selection: ChapterRange, context_chars: usize) -> Option<DictionaryContext>
 reading::joins_spread | function | fn(mode: WritingMode, gutter: f32) -> bool
@@ -1088,13 +1331,17 @@ reading::spread_layout | function | fn(page_count: usize, options: &SpreadOption
 search | mod | 
 search::HitVisibility | enum [non_exhaustive] | { NotChecked, Visible, Hidden }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 search::SearchError | enum [non_exhaustive] | { InvalidRegex(String), QueryTooLong, InvalidInput(String) }
     traits: Clone, Debug, Display, Eq, Error, From, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 search::SearchHit | struct [non_exhaustive] | { range: ChapterRange, snippet: String, snippet_match: Range<usize>, in_reading: bool, visibility: HitVisibility }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .position:fn(self: &Self) -> BookPosition
 search::SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool, fold_diacritics: bool, whole_words: bool, skip_hidden: bool }
-    traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .with_chapter_end:fn<impl Into<Option<usize>>>(self: Self, value: impl Into) -> Self
 search::search_book | function | fn(book: &Book, query: &str, options: &SearchOptions) -> Result<Vec<SearchHit>, SearchError>
 search::search_book_each | function | fn(book: &Book, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<usize, SearchError>
@@ -1104,18 +1351,24 @@ speech::MAX_SENTENCES_PER_BOOK | constant | usize
 speech::MAX_SENTENCES_PER_CHAPTER | constant | usize
 speech::RubyHandling | enum [non_exhaustive] | { Reading, Base }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 speech::SpeechOptions | struct [non_exhaustive] | { ruby: RubyHandling, max_segment_chars: usize, from: Option<BookPosition>, to: Option<BookPosition>, non_linear: NonLinear, include_hidden: bool }
-    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .with_from:fn<impl Into<Option<BookPosition>>>(self: Self, value: impl Into) -> Self
     .with_to:fn<impl Into<Option<BookPosition>>>(self: Self, value: impl Into) -> Self
 speech::SpeechSegment | struct [non_exhaustive] | { range: ChapterRange, text: String, spoken: String, language: Option<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 speech::Ssml | struct [non_exhaustive] | { text: String, marks: Vec<SsmlMark>, truncated: bool }
     traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 speech::SsmlMark | struct [non_exhaustive] | { name: String, range: ChapterRange, ssml_bytes: Range<usize> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 speech::SsmlOptions | struct [non_exhaustive] | { speech: SpeechOptions, marks: bool, sentence_break_ms: u32, language: Option<String> }
-    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .with_language:fn<impl crate::OptionalText<String>>(self: Self, value: impl OptionalText) -> Self
 speech::book_ssml | function | fn(book: &Book, options: &SsmlOptions) -> Ssml
 speech::chapter_ssml | function | fn(book: &Book, chapter_index: usize, options: &SsmlOptions) -> Ssml
@@ -1123,20 +1376,25 @@ speech::speech_segments | function | fn(book: &Book, chapter_index: usize, optio
 # hayate-kumihan-render-tiny-skia
 ImageFailure | struct | {  ..private }
     traits: Clone, Debug
+    auto: Send, Sync, Unpin
     .id:fn(self: &Self) -> ImageId
     .href:fn(self: &Self) -> Option<&str>
     .kind:fn(self: &Self) -> ErrorKind
 PixelRect | struct | { x: u32, y: u32, width: u32, height: u32 }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .new:fn(x: u32, y: u32, width: u32, height: u32) -> Self
 PreloadPlan | struct | {  ..private }
     traits: Debug
+    auto: Send, Sync, Unpin
     .is_empty:fn(self: &Self) -> bool
     .decode:fn(self: Self, cancel: &CancelToken) -> Preloaded
 Preloaded | struct | {  ..private }
     traits: Debug
+    auto: Send, Sync, Unpin
 RenderOptions | struct | {  ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .MAX_EFFECT_BUDGET: const u64
     .new:fn(scale: f32) -> Self
     .with_effect_budget:fn(self: Self, pixels: u64) -> Self
@@ -1146,6 +1404,7 @@ RenderOptions | struct | {  ..private }
     .effect_budget:fn(self: &Self) -> u64
 RenderReport | struct | {  ..private }
     traits: Clone, Debug, Default
+    auto: Send, Sync, Unpin
     .effect_budget_used:fn(self: &Self) -> u64
     .items_drawn:fn(self: &Self) -> usize
     .items_skipped:fn(self: &Self) -> usize
@@ -1157,12 +1416,18 @@ RenderReport | struct | {  ..private }
     .is_clean:fn(self: &Self) -> bool
 Rendered | struct | {  ..private }
     traits: Debug
+    auto: Send, Sync, Unpin
     .pixmap:fn(self: &Self) -> &Pixmap
+    .width:fn(self: &Self) -> u32
+    .height:fn(self: &Self) -> u32
+    .rgba_premultiplied:fn(self: &Self) -> &[u8]
+    .into_rgba_premultiplied:fn(self: Self) -> Vec<u8>
     .report:fn(self: &Self) -> &RenderReport
     .into_pixmap:fn(self: Self) -> Pixmap
     .into_parts:fn(self: Self) -> (Pixmap, RenderReport)
 Renderer | struct | {  ..private }
     traits: Debug, Default
+    auto: Send, Sync, Unpin
     .preload:fn(self: &mut Self, page: &Page, options: &RenderOptions) -> Result<RenderReport>
     .plan_preload:fn(self: &mut Self, page: &Page, options: &RenderOptions) -> Result<PreloadPlan>
     .keep_preloaded:fn(self: &mut Self, preloaded: Preloaded) -> Result<RenderReport>
@@ -1173,7 +1438,8 @@ Renderer | struct | {  ..private }
     .render:fn(self: &mut Self, page: &Page, options: &RenderOptions) -> Result<Rendered>
     .render_into:fn(self: &mut Self, page: &Page, target: &mut PixmapMut<'_>, options: &RenderOptions) -> Result<RenderReport>
 RendererOptions | struct | {  ..private }
-    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
     .MAX_KEPT_BUFFER: const u64
     .new:fn() -> Self
     .with_image_cache:fn(self: Self, max_bytes: u64) -> Self

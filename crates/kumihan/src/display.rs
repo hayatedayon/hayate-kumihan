@@ -168,7 +168,7 @@ impl LineBox {
         self.holds(glyph.char_offset as usize)
             && self
                 .rect
-                .contains(cell.x + cell.width / 2.0, cell.y + cell.height / 2.0)
+                .contains((cell.x + cell.width / 2.0, cell.y + cell.height / 2.0))
     }
 
     fn translate(&mut self, dx: f32, dy: f32) {
@@ -277,21 +277,79 @@ impl Rect {
         }
     }
 
-    // 面積のある重なりがあるか。
-    fn intersects(&self, other: Rect) -> bool {
-        self.width > 0.0
-            && self.height > 0.0
-            && other.width > 0.0
-            && other.height > 0.0
+    /// The x of the right edge.
+    pub fn right(&self) -> f32 {
+        self.x + self.width
+    }
+
+    /// The y of the bottom edge.
+    pub fn bottom(&self) -> f32 {
+        self.y + self.height
+    }
+
+    /// The point in the middle.
+    pub fn center(&self) -> Point {
+        Point {
+            x: self.x + self.width / 2.0,
+            y: self.y + self.height / 2.0,
+        }
+    }
+
+    /// Whether the rectangle has no area: its width or height is not above zero.
+    pub fn is_empty(&self) -> bool {
+        !(self.width > 0.0 && self.height > 0.0)
+    }
+
+    /// The smallest rectangle around both. An empty rectangle adds nothing.
+    #[must_use]
+    pub fn union(&self, other: Rect) -> Rect {
+        if self.is_empty() {
+            other
+        } else if other.is_empty() {
+            *self
+        } else {
+            union_rect(*self, other)
+        }
+    }
+
+    /// Whether the two overlap by an area; touching edges do not count.
+    pub fn intersects(&self, other: Rect) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
             && self.x < other.x + other.width
             && other.x < self.x + self.width
             && self.y < other.y + other.height
             && other.y < self.y + self.height
     }
 
-    // 左と上の辺は含み、右と下の辺は含まない。
-    fn contains(&self, x: f32, y: f32) -> bool {
+    /// Whether the point is inside. The left and top edges are inside, the
+    /// right and bottom edges are not. A `(x, y)` pair is taken as well as a
+    /// [`Point`].
+    pub fn contains(&self, point: impl Into<Point>) -> bool {
+        let Point { x, y } = point.into();
         x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
+
+    /// The area both cover, or `None` when they do not overlap by an area (see
+    /// [`intersects`](Rect::intersects)).
+    #[must_use]
+    pub fn intersection(&self, other: Rect) -> Option<Rect> {
+        if !self.intersects(other) {
+            return None;
+        }
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        Some(Rect::new(
+            x,
+            y,
+            self.right().min(other.right()) - x,
+            self.bottom().min(other.bottom()) - y,
+        ))
+    }
+
+    /// The width and height.
+    pub fn size(&self) -> Size {
+        Size::new(self.width, self.height)
     }
 }
 
@@ -324,15 +382,15 @@ pub(crate) fn transformed_bounds(rect: Rect, transform: Option<Transform>) -> Re
         return rect;
     };
     let corners = [
-        m.apply(0.0, 0.0),
-        m.apply(rect.width, 0.0),
-        m.apply(0.0, rect.height),
-        m.apply(rect.width, rect.height),
+        m.apply((0.0, 0.0)),
+        m.apply((rect.width, 0.0)),
+        m.apply((0.0, rect.height)),
+        m.apply((rect.width, rect.height)),
     ];
-    let x0 = corners.iter().map(|c| c.0).fold(f32::MAX, f32::min);
-    let y0 = corners.iter().map(|c| c.1).fold(f32::MAX, f32::min);
-    let x1 = corners.iter().map(|c| c.0).fold(f32::MIN, f32::max);
-    let y1 = corners.iter().map(|c| c.1).fold(f32::MIN, f32::max);
+    let x0 = corners.iter().map(|c| c.x).fold(f32::MAX, f32::min);
+    let y0 = corners.iter().map(|c| c.y).fold(f32::MAX, f32::min);
+    let x1 = corners.iter().map(|c| c.x).fold(f32::MIN, f32::max);
+    let y1 = corners.iter().map(|c| c.y).fold(f32::MIN, f32::max);
     Rect {
         x: rect.x + x0,
         y: rect.y + y0,
@@ -353,6 +411,26 @@ pub(crate) fn union_rect(a: Rect, b: Rect) -> Rect {
     }
 }
 
+/// A width and a height, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[allow(
+    clippy::exhaustive_structs,
+    reason = "a size is always a width and a height"
+)]
+pub struct Size<T = f32> {
+    /// Width.
+    pub width: T,
+    /// Height.
+    pub height: T,
+}
+
+impl<T> Size<T> {
+    /// A size of `width` by `height`.
+    pub const fn new(width: T, height: T) -> Self {
+        Self { width, height }
+    }
+}
+
 /// A point in page coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[allow(clippy::exhaustive_structs, reason = "a point is always x and y")]
@@ -361,6 +439,13 @@ pub struct Point {
     pub x: f32,
     /// Distance from the top edge.
     pub y: f32,
+}
+
+impl From<(f32, f32)> for Point {
+    /// The point at (`x`, `y`).
+    fn from((x, y): (f32, f32)) -> Self {
+        Self { x, y }
+    }
 }
 
 impl Page {
@@ -508,7 +593,7 @@ impl Page {
             self.links
                 .iter()
                 .rev()
-                .find(|link| link.rect.contains(x, y))
+                .find(|link| link.rect.contains((x, y)))
         };
         on(x, y).or_else(|| {
             if self.links.is_empty() {
@@ -677,7 +762,7 @@ impl Page {
     /// last when several do, or else the nearest line. `None` on a page with
     /// no lines.
     pub fn line_at_point(&self, x: f32, y: f32) -> Option<&LineBox> {
-        if let Some(line) = self.lines.iter().rfind(|l| l.rect.contains(x, y)) {
+        if let Some(line) = self.lines.iter().rfind(|l| l.rect.contains((x, y))) {
             return Some(line);
         }
         let distance = |l: &LineBox| {
@@ -732,6 +817,10 @@ impl Page {
     /// [`position_at_point`](Page::position_at_point) gives back a
     /// position that was taken from it, except where the boxes of two
     /// characters overlap there.
+    ///
+    /// The caret is for showing a place in a book that is read. The library is
+    /// not made for editing text: it has no insertion or deletion, and a page
+    /// is not laid out again in part.
     pub fn caret_rect(&self, at: BookPosition) -> Option<Rect> {
         let (glyph, after) = self.caret_glyphs(at, None)?.0;
         Some(self.caret_beside(glyph, after, at.char_offset.get()))
@@ -786,7 +875,7 @@ impl Page {
                 if on_line.is_none()
                     && line.is_some_and(|l| {
                         l.rect
-                            .contains(cell.x + cell.width / 2.0, cell.y + cell.height / 2.0)
+                            .contains((cell.x + cell.width / 2.0, cell.y + cell.height / 2.0))
                     })
                 {
                     on_line = Some(g);
@@ -1103,7 +1192,7 @@ impl Page {
                         *radius *= scale;
                     }
                     scale_effects(&mut r.effects, scale, dx, dy);
-                    if let Some(anchor) = &mut r.glyph_anchor {
+                    if let RectMark::Glyph(anchor) = &mut r.mark {
                         anchor.iter_mut().for_each(|v| *v *= scale);
                     }
                 }
@@ -1199,7 +1288,7 @@ impl Page {
             None => (x, y),
             Some(m) => match inverse(m) {
                 Some(back) => {
-                    let (lx, ly) = back.apply(x - g.x, y - g.y);
+                    let Point { x: lx, y: ly } = back.apply((x - g.x, y - g.y));
                     (g.x + lx, g.y + ly)
                 }
                 None => {
@@ -1292,7 +1381,7 @@ impl Page {
                         } =>
                 {
                     let around = union_rect(around, g.cell());
-                    if around.contains(x, y) {
+                    if around.contains((x, y)) {
                         return Some(first);
                     }
                     Some((first, around))
@@ -1426,7 +1515,10 @@ impl Page {
             .iter()
             .all(|item| paint_layer(item.z_index()) == 0);
         for mut rect in rects {
+            rect.mark = RectMark::Added;
             let area = rect.rect;
+            // `Rect::contains` と違い、右と下の辺も含める。行の端の字の枠にちょうど合わせた
+            // 四角は、丸めで中心が辺に乗っても、その字を覆うと数える。
             let covers = |glyph: &GlyphPlacement| {
                 let cell = transformed_bounds(glyph.cell(), glyph.effects().transform);
                 let (cx, cy) = (cell.x + cell.width / 2.0, cell.y + cell.height / 2.0);
@@ -1474,6 +1566,12 @@ impl Page {
     /// [`Page::insert_behind_text`]. Only the highlights of this page's
     /// chapter are used. Call it on a page you got from the engine; the
     /// page boundaries do not change.
+    ///
+    /// This writes the highlight into the page, which suits a page that is
+    /// saved or drawn once. For a highlight that moves (a selection, the
+    /// current search hit), draw the rectangles of
+    /// [`Page::highlight_rects`] over or under the page yourself, or take them
+    /// out again with [`Page::clear_highlights`].
     pub fn apply_highlights(&mut self, highlights: &[crate::Highlight]) {
         for highlight in highlights {
             if highlight.range.chapter_index() == self.chapter_index {
@@ -1481,6 +1579,17 @@ impl Page {
                 self.insert_behind_glyphs(rects, Some(highlight.range.range()));
             }
         }
+    }
+
+    /// Remove every rectangle that [`Page::apply_highlights`] and
+    /// [`Page::insert_behind_text`] added, leaving the page as it was laid out.
+    /// That includes the rectangles you gave to `insert_behind_text` yourself:
+    /// put the ones to keep in again afterwards. A rectangle added with
+    /// [`push_rect`](Page::push_rect), or put into `items` directly, stays.
+    pub fn clear_highlights(&mut self) {
+        self.items.retain(
+            |item| !matches!(item, DisplayItem::Rect(rect) if matches!(rect.mark, RectMark::Added)),
+        );
     }
 
     /// Put the items in painting order: a stable sort by `z-index`, and within
@@ -1586,7 +1695,7 @@ fn covers_point(g: &GlyphPlacement, x: f32, y: f32) -> bool {
         None => (cell, x, y),
         Some(m) => match inverse(m) {
             Some(back) => {
-                let (lx, ly) = back.apply(x - g.x, y - g.y);
+                let Point { x: lx, y: ly } = back.apply((x - g.x, y - g.y));
                 (cell, g.x + lx, g.y + ly)
             }
             None => (transformed_bounds(cell, Some(m)), x, y),
@@ -2220,6 +2329,17 @@ impl DisplayEffects {
     }
 }
 
+/// 四角の出どころ。2 つの印は使う時が重ならないので、1 つの欄に持つ（表示項目の大きさを増やさないため）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RectMark {
+    Plain,
+    /// 字と一緒に描く四角（下線・傍線・背景）の、字の枠の四角からの位置と字の大きさ。
+    /// ページを組む間だけ使い、ブロックの `transform` を字と同じように掛ける。
+    Glyph([f32; 3]),
+    /// [`Page::insert_behind_text`]・[`Page::apply_highlights`] で後から足した四角。
+    Added,
+}
+
 /// A filled rectangle: a background, a border, a rule or a table cell.
 ///
 /// ```
@@ -2241,10 +2361,8 @@ pub struct RectPlacement {
     /// `z-index` stacking order, used only while a page is composed: the
     /// items of a finished page are already in painting order.
     pub(crate) z_index: i32,
-    /// For a rectangle drawn with characters (underline, side line, background): the
-    /// offset of the character's cell from the rectangle and its font size, used while a
-    /// page is composed so that the block's `transform` reaches it as it does the character.
-    pub(crate) glyph_anchor: Option<[f32; 3]>,
+    /// 組版の途中と、組み上がったページとで使う印。
+    pub(crate) mark: RectMark,
 }
 
 impl RectPlacement {
@@ -2307,7 +2425,7 @@ impl RectPlacement {
             corner_radii: [0.0; 4],
             effects: None,
             z_index: 0,
-            glyph_anchor: None,
+            mark: RectMark::Plain,
         }
     }
 
@@ -2456,7 +2574,7 @@ impl ImagePlacement {
     /// drawn with a `transform`, inside the rectangle around its transformed
     /// corners, as for a [`LinkArea`].
     pub fn contains(&self, x: f32, y: f32) -> bool {
-        transformed_bounds(self.rect, self.effects().transform).contains(x, y)
+        transformed_bounds(self.rect, self.effects().transform).contains((x, y))
     }
 
     /// Width / height of the intrinsic image.
@@ -2488,9 +2606,9 @@ impl ImagePlacement {
 
     /// Display size when zoomed to fit a viewport, keeping the
     /// aspect ratio.
-    pub fn fit_size(&self, max_w: f32, max_h: f32) -> (f32, f32) {
+    pub fn fit_size(&self, max_w: f32, max_h: f32) -> Size {
         let scale = self.fit_scale(max_w, max_h);
-        (
+        Size::new(
             self.intrinsic_width as f32 * scale,
             self.intrinsic_height as f32 * scale,
         )
@@ -3100,10 +3218,14 @@ impl Transform {
             b * k + d * l + f,
         ])
     }
-    /// Where the point `(x, y)` goes.
-    pub fn apply(&self, x: f32, y: f32) -> (f32, f32) {
+    /// Where `point` goes. A `(x, y)` pair is taken as well as a [`Point`].
+    pub fn apply(&self, point: impl Into<Point>) -> Point {
+        let Point { x, y } = point.into();
         let [a, b, c, d, e, f] = self.0;
-        (a * x + c * y + e, b * x + d * y + f)
+        Point {
+            x: a * x + c * y + e,
+            y: b * x + d * y + f,
+        }
     }
     /// Whether this is the transform that changes nothing.
     pub fn is_identity(&self) -> bool {
@@ -3597,7 +3719,7 @@ impl DisplayItem {
                 .then(matrix)
                 .then(Transform::translate(-base.x, -base.y));
             for (x, y) in [(left, top), (right, top), (left, bottom), (right, bottom)] {
-                let (x, y) = matrix.apply(x, y);
+                let Point { x, y } = matrix.apply((x, y));
                 (x0, y0) = (x0.min(x - ROUNDING), y0.min(y - ROUNDING));
                 (x1, y1) = (x1.max(x + ROUNDING), y1.max(y + ROUNDING));
             }
@@ -3911,5 +4033,49 @@ mod tests {
             page.items.iter().map(|i| i.bounds().x).collect::<Vec<_>>(),
             xs
         );
+    }
+}
+
+#[cfg(test)]
+mod rect_tests {
+    use super::{Point, Rect};
+
+    #[test]
+    fn a_rectangle_answers_about_its_edges_and_neighbours() {
+        let a = Rect::new(10.0, 20.0, 30.0, 40.0);
+        assert_eq!((a.right(), a.bottom()), (40.0, 60.0));
+        assert_eq!(a.center(), Point { x: 25.0, y: 40.0 });
+        assert!(a.contains((10.0, 20.0)) && !a.contains((40.0, 20.0)) && !a.contains((10.0, 60.0)));
+        assert!(a.intersects(Rect::new(39.0, 59.0, 5.0, 5.0)));
+        assert!(!a.intersects(Rect::new(40.0, 20.0, 5.0, 5.0)));
+        assert_eq!(
+            a.union(Rect::new(0.0, 0.0, 5.0, 5.0)),
+            Rect::new(0.0, 0.0, 40.0, 60.0)
+        );
+        let empty = Rect::new(500.0, 500.0, 0.0, 10.0);
+        assert!(empty.is_empty());
+        assert_eq!(a.union(empty), a);
+        assert_eq!(empty.union(a), a);
+    }
+
+    #[test]
+    fn a_point_is_taken_as_a_pair_or_a_point() {
+        let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+        assert!(rect.contains((5.0, 5.0)));
+        assert!(rect.contains(rect.center()));
+        assert!(!rect.contains(Point { x: 10.0, y: 5.0 }));
+    }
+
+    #[test]
+    fn the_shared_area_and_the_size_of_a_rectangle() {
+        let rect = Rect::new(0.0, 0.0, 10.0, 8.0);
+        assert_eq!(
+            rect.intersection(Rect::new(4.0, -2.0, 10.0, 5.0)),
+            Some(Rect::new(4.0, 0.0, 6.0, 3.0))
+        );
+        // 辺が触れるだけ、または空の四角とは、重ならない。
+        assert_eq!(rect.intersection(Rect::new(10.0, 0.0, 5.0, 5.0)), None);
+        assert_eq!(rect.intersection(Rect::new(1.0, 1.0, 0.0, 5.0)), None);
+        assert_eq!(rect.size(), crate::display::Size::new(10.0, 8.0));
     }
 }

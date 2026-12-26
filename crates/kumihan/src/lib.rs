@@ -505,7 +505,7 @@ pub use display::{
 pub use error::{Error, ErrorKind, Result};
 pub use fonts::{
     FontData, FontId, FontWeight, Fonts, GlyphError, GlyphFlags, GlyphImage, GlyphImageKind,
-    GlyphOutline, LayoutEnvironmentKey, PathCommand, MAX_SCALE, MIN_SCALE,
+    GlyphOutline, LayoutEnvironmentKey, PathCommand,
 };
 pub use formats::Format;
 pub use info::{open_info, open_info_reader, BookInfo, Protection};
@@ -522,7 +522,7 @@ pub use book::{
 pub use display::{
     BlendMode, ClipCoord, ClipPath, DecodedImage, DisplayEffects, FilterFn, GlyphMut,
     GlyphOrientation, GlyphRole, Gradient, GradientKind, ImageId, ItemMut, LeftOutImage,
-    LinkTarget, Point, Shadow, Transform,
+    LinkTarget, Point, Shadow, Size, Transform,
 };
 #[doc(no_inline)]
 pub use fixed_layout::{FixedPagePlacement, FixedSpread};
@@ -552,6 +552,14 @@ pub fn open(path: impl AsRef<Path>) -> Result<Book> {
 /// The size limit for a book written as a single text file (Aozora Bunko text,
 /// HTML, Markdown and the like) is 32 MiB; [`OpenOptions::max_text_bytes`] can
 /// lower it. See [`OpenOptions::open_bytes`].
+///
+/// The book keeps none of `bytes`, so they can be dropped once this returns.
+/// While it opens, the bytes and the book are both in memory. Where memory is
+/// short, [`open_reader`] over a file, or over other storage that can be read
+/// synchronously (it takes [`Read`](std::io::Read) and
+/// [`Seek`](std::io::Seek)), does not need the whole file at once for EPUB, CBZ
+/// and CB7; the other formats are read into memory first. The opened book
+/// holds its chapters and images either way.
 pub fn open_bytes(bytes: &[u8], format: Format) -> Result<Book> {
     OpenOptions::default().open_bytes(bytes, format)
 }
@@ -698,6 +706,21 @@ const _: () = {
         assert!(GenericFamily::ALL[i] as usize == i);
         i += 1;
     }
+};
+
+// 別のスレッドへ渡して使える型。欄を足して失わないように、コンパイル時に確かめる。
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<Book>();
+    send_sync::<BookSession>();
+    send_sync::<Engine>();
+    send_sync::<Fonts>();
+    send_sync::<Page>();
+    send_sync::<Layout>();
+    send_sync::<Pagination>();
+    send_sync::<LayoutSettings>();
+    send_sync::<CancelToken>();
+    send_sync::<Error>();
 };
 
 impl GenericFamily {
@@ -1544,7 +1567,7 @@ optional_text!(std::sync::Arc<str>:
 );
 
 /// A highlighted char range in one chapter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Highlight {
     /// The highlighted characters.
@@ -2961,8 +2984,8 @@ mod tests {
                 .map(|item| {
                     let r = item.bounds();
                     let m = item.effects().transform.unwrap_or(Transform::identity());
-                    let (x, y) = m.apply(0.0, 0.0);
-                    (r.x + x, r.y + y)
+                    let p = m.apply((0.0, 0.0));
+                    (r.x + p.x, r.y + p.y)
                 })
                 .collect()
         };
@@ -5409,6 +5432,50 @@ mod layout_tests {
         for (a, b) in without.iter().zip(&laid_out) {
             assert_eq!(a.bounds(), b.bounds());
         }
+        // まとめて除くと、足した四角だけが無くなる。
+        page.clear_highlights();
+        assert_eq!(page.items.len(), laid_out.len());
+        for (a, b) in page.items.iter().zip(&laid_out) {
+            assert_eq!(a.bounds(), b.bounds());
+        }
+    }
+
+    #[test]
+    fn clearing_highlights_keeps_what_the_book_drew_also_on_a_clone_and_after_scaling() {
+        let engine = Engine::new();
+        let book = book(
+            vec![
+                "<html><body><p style=\"background:#fcc\"><u>下線の字</u>です。</p>\
+<table style=\"border:1px solid #000\"><tr><td style=\"border:1px solid #000\">表</td></tr></table></body></html>",
+            ],
+            false,
+        );
+        let mut page = engine
+            .session(book)
+            .unwrap()
+            .layout(&small_settings())
+            .unwrap()
+            .pages
+            .remove(0);
+        let bounds =
+            |page: &Page| -> Vec<Rect> { page.items.iter().map(DisplayItem::bounds).collect() };
+        let laid_out = bounds(&page);
+        // 何も足していないページは変わらない。
+        page.clear_highlights();
+        assert_eq!(bounds(&page), laid_out);
+        // 呼ぶ側が入れた四角も、足した四角に入る。
+        page.insert_behind_text(vec![RectPlacement::new(
+            Rect::new(0.0, 0.0, 40.0, 40.0),
+            Color::rgba(1, 2, 3, 255),
+        )]);
+        assert_eq!(page.items.len(), laid_out.len() + 1);
+        let mut copy = page.clone();
+        copy.scale_translate(2.0, 3.0, 4.0);
+        copy.clear_highlights();
+        assert_eq!(copy.items.len(), laid_out.len());
+        page.clear_highlights();
+        page.clear_highlights();
+        assert_eq!(bounds(&page), laid_out);
     }
 
     #[test]
@@ -5784,7 +5851,10 @@ mod layout_tests {
             .expect("image hit");
         assert_eq!(hit.href(), img.href());
         assert!(page.image_at_point(1.0, 1.0).is_none());
-        assert_eq!(img.fit_size(100.0, 50.0), (50.0, 50.0));
+        assert_eq!(
+            img.fit_size(100.0, 50.0),
+            crate::display::Size::new(50.0, 50.0)
+        );
     }
 
     #[test]

@@ -65,7 +65,10 @@ fn corners(item: &DisplayItem) -> [(f32, f32); 4] {
         (r.x, r.y + r.height),
         (r.x + r.width, r.y + r.height),
     ]
-    .map(|(x, y)| m.apply(x, y))
+    .map(|point| {
+        let p = m.apply(point);
+        (p.x, p.y)
+    })
 }
 
 const BODIES: [&str; 3] = [

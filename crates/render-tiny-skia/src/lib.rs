@@ -27,6 +27,8 @@ use hayate_kumihan::display::{
 
 /// The `tiny-skia` this renderer draws with, re-exported so callers use the
 /// same version for the [`Pixmap`](tiny_skia::Pixmap) that `render` returns.
+/// A new major version of it is a breaking change of this crate. To stay clear
+/// of it, read the pixels with [`Rendered::rgba_premultiplied`].
 pub use tiny_skia;
 
 /// Largest page pixmap `render` allocates, in pixels (256 MiB RGBA).
@@ -37,17 +39,19 @@ const MAX_LAYER_PIXELS: u64 = 16 * 1024 * 1024;
 /// filters together, in the order they are listed. The rest are not drawn.
 const MAX_SHADOWS_PER_ITEM: usize = 8;
 
-/// The scale must be a number a glyph can be drawn at (see `MIN_SCALE`).
+/// The scale must be a number a glyph can be drawn at (see `Fonts::MIN_GLYPH_SCALE`).
 fn check_scale(scale: f32) -> Result<()> {
-    if (hayate_kumihan::MIN_SCALE..=hayate_kumihan::MAX_SCALE).contains(&scale) {
+    if (hayate_kumihan::Fonts::MIN_GLYPH_SCALE..=hayate_kumihan::Fonts::MAX_GLYPH_SCALE)
+        .contains(&scale)
+    {
         Ok(())
     } else {
         Err(Error::new(
             ErrorKind::InvalidInput,
             format!(
                 "drawing scale {scale} is not a number from {} to {}",
-                hayate_kumihan::MIN_SCALE,
-                hayate_kumihan::MAX_SCALE
+                hayate_kumihan::Fonts::MIN_GLYPH_SCALE,
+                hayate_kumihan::Fonts::MAX_GLYPH_SCALE
             ),
         ))
     }
@@ -197,6 +201,11 @@ fn catch_render<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 
 /// Rasterises display-list pages with `tiny-skia`.
+///
+/// # Threads
+///
+/// A renderer is `Send`: it can be moved to another thread with what it keeps.
+/// It draws with `&mut self`, so one thread uses it at a time.
 ///
 /// # What could not be drawn
 ///
@@ -384,7 +393,7 @@ impl Renderer {
     /// # Errors
     ///
     /// [`ErrorKind::InvalidInput`] when the scale is not a number from
-    /// [`hayate_kumihan::MIN_SCALE`] (1/64) to [`hayate_kumihan::MAX_SCALE`]
+    /// [`hayate_kumihan::Fonts::MIN_GLYPH_SCALE`] (1/64) to [`hayate_kumihan::Fonts::MAX_GLYPH_SCALE`]
     /// (64), when a size of the page is not a number, or when the window has
     /// no pixels. [`ErrorKind::LimitExceeded`] when the pixmap is more than
     /// 16384 pixels on a side or 64 Mpx, or cannot be allocated: a page that
@@ -1522,15 +1531,15 @@ impl Renderer {
         let (mut dx0, mut dy0, mut dx1, mut dy1) = (ox, oy, ox + lw as f32, oy + lh as f32);
         if let Some(m) = page_matrix {
             let corners = [
-                m.apply(ox, oy),
-                m.apply(ox + lw as f32, oy),
-                m.apply(ox, oy + lh as f32),
-                m.apply(ox + lw as f32, oy + lh as f32),
+                m.apply((ox, oy)),
+                m.apply((ox + lw as f32, oy)),
+                m.apply((ox, oy + lh as f32)),
+                m.apply((ox + lw as f32, oy + lh as f32)),
             ];
-            dx0 = corners.iter().map(|c| c.0).fold(f32::MAX, f32::min);
-            dy0 = corners.iter().map(|c| c.1).fold(f32::MAX, f32::min);
-            dx1 = corners.iter().map(|c| c.0).fold(f32::MIN, f32::max);
-            dy1 = corners.iter().map(|c| c.1).fold(f32::MIN, f32::max);
+            dx0 = corners.iter().map(|c| c.x).fold(f32::MAX, f32::min);
+            dy0 = corners.iter().map(|c| c.y).fold(f32::MAX, f32::min);
+            dx1 = corners.iter().map(|c| c.x).fold(f32::MIN, f32::max);
+            dy1 = corners.iter().map(|c| c.y).fold(f32::MIN, f32::max);
         }
         let fits = layer_area <= MAX_LAYER_PIXELS
             && self.effect_pixels.saturating_add(cost) <= self.effect_limit;
@@ -1596,7 +1605,10 @@ impl Renderer {
         // The pixel of the layer that a pixel of the pixmap shows.
         let source = |px: i32, py: i32| {
             let (sx, sy) = match inverse {
-                Some(inv) => inv.apply(px as f32 + 0.5, py as f32 + 0.5),
+                Some(inv) => {
+                    let p = inv.apply((px as f32 + 0.5, py as f32 + 0.5));
+                    (p.x, p.y)
+                }
                 None => (px as f32 + 0.5, py as f32 + 0.5),
             };
             ((sx - ox).floor() as i32, (sy - oy).floor() as i32)
@@ -2124,6 +2136,12 @@ fn apply_backdrop_filter(
 #[cfg(test)]
 #[path = "../../kumihan/src/test_scaling.rs"]
 mod test_scaling;
+
+/// [`Renderer`] を別のスレッドへ渡せなくする変更は、ここでコンパイルに失敗する。
+const _: () = {
+    const fn send<T: Send>() {}
+    send::<Renderer>();
+};
 
 #[cfg(test)]
 mod tests {
@@ -2748,8 +2766,8 @@ mod tests {
             f32::NAN,
             f32::INFINITY,
             f32::NEG_INFINITY,
-            hayate_kumihan::MAX_SCALE * 1.01,
-            hayate_kumihan::MIN_SCALE * 0.99,
+            hayate_kumihan::Fonts::MAX_GLYPH_SCALE * 1.01,
+            hayate_kumihan::Fonts::MIN_GLYPH_SCALE * 0.99,
             f32::MAX,
         ] {
             let error = renderer
@@ -2771,7 +2789,7 @@ mod tests {
             );
         }
         // the ends of the range are scales
-        for scale in [hayate_kumihan::MIN_SCALE, 1.0, 16.0] {
+        for scale in [hayate_kumihan::Fonts::MIN_GLYPH_SCALE, 1.0, 16.0] {
             renderer
                 .render(&Page::new(8.0, 4.0), &RenderOptions::new(scale))
                 .unwrap()

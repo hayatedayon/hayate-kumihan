@@ -115,7 +115,7 @@ impl SearchHit {
 }
 
 /// What to search for and how; see the fields. [`Default::default()`] is a case-sensitive plain-text search of the reading flow.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SearchOptions {
     /// Default true (historical behaviour).
@@ -1536,7 +1536,7 @@ mod tests {
             ..SearchOptions::default()
         };
         assert!(found(&text, "cafe", &SearchOptions::default()).is_empty());
-        let mut loose = on;
+        let mut loose = on.clone();
         loose.case_sensitive = false;
         assert_eq!(
             found(&text, "cafe", &loose),

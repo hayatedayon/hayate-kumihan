@@ -1599,3 +1599,69 @@ fn a_body_end_tag_in_a_script_or_comment_does_not_cut_the_body() {
         assert_eq!(crate::book::chapter_plain_text(&book.chapters[0]), text, "{html}");
     }
 }
+
+#[test]
+fn the_first_bytes_say_the_format() {
+    let with = |from: usize, mark: &[u8]| {
+        let mut bytes = vec![0; from];
+        bytes.extend_from_slice(mark);
+        bytes
+    };
+    let zip = |name: &[u8]| {
+        let mut bytes = with(0, b"PK\x03\x04");
+        bytes.resize(30, 0);
+        bytes.extend_from_slice(name);
+        bytes
+    };
+    for (bytes, want) in [
+        (zip(b"mimetypeapplication/epub+zip"), Some(Format::Epub)),
+        (
+            zip(b"mimetypeapplication/vnd.oasis.opendocument.text"),
+            Some(Format::Odt),
+        ),
+        (zip(b"page001.png"), Some(Format::Zip)),
+        (b"%PDF-1.7".to_vec(), Some(Format::Pdf)),
+        (with(60, b"BOOKMOBI"), Some(Format::Mobi)),
+        (with(60, b"TEXtREAd"), Some(Format::Pdb)),
+        // 版 2、頭の長さ 100、情報の欄は 18 バイト目から 40 バイト。
+        (
+            b"CONT\x02\x00\x64\0\0\0\x12\0\0\0\x28\0\0\0".to_vec(),
+            Some(Format::Kfx),
+        ),
+        // `CONT` で始まる文章。
+        (b"CONT".to_vec(), None),
+        (b"CONTENTS\n1. The first part\n".to_vec(), None),
+        (
+            b"CONTRIBUTING\n\nThank you for reading this.".to_vec(),
+            None,
+        ),
+        (b"CONTENT-TYPE: text/plain\r\n\r\nbody".to_vec(), None),
+        (b"%PDF-like text".to_vec(), None),
+        (b"WARC/ARC files are archives.".to_vec(), None),
+        (with(256, b"mustard and cress"), None),
+        (with(0, b"7z\xbc\xaf\x27\x1c"), Some(Format::Cb7)),
+        (with(257, b"ustar\0"), Some(Format::Cbt)),
+        (b"{\\rtf1\\ansi".to_vec(), Some(Format::Rtf)),
+        (b"WARC/1.0\r\n".to_vec(), Some(Format::Warc)),
+        (
+            b"\xef\xbb\xbf<?xml version=\"1.0\"?>\n<FictionBook>".to_vec(),
+            Some(Format::Fb2),
+        ),
+        (b"  <!DOCTYPE HTML><p>x".to_vec(), Some(Format::Html)),
+        (
+            b"<?xml version=\"1.0\"?><html xmlns=\"x\">".to_vec(),
+            Some(Format::Html),
+        ),
+        (
+            b"MIME-Version: 1.0\r\nContent-Type: multipart/related; x".to_vec(),
+            Some(Format::Mhtml),
+        ),
+        (b"<?xml version=\"1.0\"?><package>".to_vec(), None),
+        (b"# Title\n".to_vec(), None),
+        (b"\x1f\x8b\x08".to_vec(), None),
+        (b"PK".to_vec(), None),
+        (Vec::new(), None),
+    ] {
+        assert_eq!(Format::sniff(&bytes), want, "{bytes:?}");
+    }
+}

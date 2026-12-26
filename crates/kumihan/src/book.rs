@@ -10,6 +10,7 @@ use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::display::Size;
 pub(crate) use crate::error::{Error, Result};
 pub use crate::html::{chapter_plain_text, SemanticEntry};
 use crate::image::{guess_image_media_type, image_dimensions, svg_dimensions};
@@ -736,11 +737,11 @@ pub struct OpenOptions {
     /// Prefer a rendition declaring this access mode
     /// (e.g. `textual`, `visual`, `auditory`).
     pub prefer_access_mode: Option<String>,
-    /// Viewport (width, height) in px for evaluating
+    /// Viewport in px for evaluating
     /// `rendition:media` queries during selection. When set,
     /// a rendition whose media query matches is preferred
     /// and one whose query does not match is deprioritised.
-    pub viewport: Option<(f32, f32)>,
+    pub viewport: Option<Size>,
     /// The largest book written as a single text file (Aozora Bunko text,
     /// HTML, Markdown, FB2 and the lightweight markups) to open, in bytes.
     /// A larger book is refused with [`ErrorKind::LimitExceeded`], before it is
@@ -877,7 +878,7 @@ impl OpenOptions {
 
     /// Set [`viewport`](OpenOptions::viewport).
     #[must_use]
-    pub fn with_viewport(mut self, viewport: impl Into<Option<(f32, f32)>>) -> Self {
+    pub fn with_viewport(mut self, viewport: impl Into<Option<Size>>) -> Self {
         self.viewport = viewport.into();
         self
     }
@@ -1070,8 +1071,8 @@ pub struct Rendition {
     /// `rendition:flow`: `paginated` / `scrolled-continuous` /
     /// `scrolled-doc` / `auto`.
     pub flow: Option<String>,
-    /// `rendition:viewport` as (width, height) when parseable.
-    pub viewport: Option<(u32, u32)>,
+    /// `rendition:viewport`, when parseable.
+    pub viewport: Option<Size<u32>>,
 }
 
 /// One media overlay document (SMIL) and its synchronisation

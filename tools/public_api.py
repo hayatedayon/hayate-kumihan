@@ -3,6 +3,7 @@
 
 使い方: python3 -I tools/public_api.py <rustdoc の JSON>
 一覧は 1 行が 1 項目で、`パス | 種類 | 形` の順に並べ、パスで整列する。
+型には、`Send`・`Sync`・`Unpin` を持つかも出す（持たないものは `!` を付ける）。
 再エクスポートで届く項目も、公開されるパスで 1 回ずつ出す。
 
 根から出した項目の欄・バリアント・メソッドの引数と戻りに出てくるこのクレートの型が、根から出ていなければ、
@@ -129,9 +130,12 @@ def emit(it,path,reexport=False):
         info='= '+ty(inn['type'])
     out.append((path,k+(' [non_exhaustive]' if ne else ''),info,'re' if reexport else ''))
 def impls(ids,path):
-    ms=[];tr=[]
+    ms=[];tr=[];auto=[]
     for i in ids:
         im=idx[str(i)]['inner']['impl']
+        if im['is_synthetic']:
+            n=im['trait']['path'].split('::')[-1]
+            if n in ('Send','Sync','Unpin'): auto.append(('!' if im['is_negative'] else '')+n)
         if im['trait'] is None:
             for mi in im['items']:
                 m=idx[str(mi)]
@@ -144,6 +148,7 @@ def impls(ids,path):
                 tr.append(im['trait']['path'].split('::')[-1])
     r=''
     if tr: r+=f"\n    traits: {', '.join(sorted(set(tr)))}"
+    if auto: r+=f"\n    auto: {', '.join(sorted(set(auto), key=lambda n: n.lstrip('!')))}"
     for m in ms: r+=f"\n    .{m}"
     return r
 def named(node):

@@ -33,7 +33,7 @@ impl SpreadDirection {
 }
 
 /// Parameters for [`spread_layout`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SpreadOptions {
     /// Width of one page.

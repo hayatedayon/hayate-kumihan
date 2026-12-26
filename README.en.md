@@ -117,6 +117,7 @@ To typeset HTML or plain text as a single page, call `Engine::layout_html` or `E
 The returned page belongs to no book, so when you need selection or text positions, make a book and a session as before.
 
 The lines of a laid-out page are read in order with `Page::lines`, and from a point or a position in the book `line_at_point` and `line_of` find a line and `caret_rect` the place to draw a caret.
+These are for a screen that shows a book: there is nothing for editing text (inserting or deleting characters, or laying out again only the part that changed).
 
 ## Platforms
 
@@ -138,6 +139,7 @@ There are no bindings for C, Swift or other languages in 0.2.0.
 
 - `hayate-kumihan` (`crates/kumihan`) is the library itself, which opens and typesets books.
 - `hayate-kumihan-render-tiny-skia` (`crates/render-tiny-skia`) is a reference renderer that draws display lists with tiny-skia.
+  Its public types include types of tiny-skia, so a new major version of tiny-skia is a breaking change of this crate (the pixels can also be read as bytes).
 - `hayate-kumihan-cli` (`crates/cli`) is a CLI for checking that turns the typeset result into a PNG, and it is not part of the library.
 
 ## Rust version

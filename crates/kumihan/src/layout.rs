@@ -26,7 +26,8 @@ use crate::css::{
 use crate::display::{
     mark_positioned, restack, transformed_bounds, union_rect, ClipCoord, ClipPath, DisplayEffects,
     DisplayItem, FilterFn, GlyphPlacement, Gradient, ImageHandle, ImageMeta, ImagePlacement,
-    LineInk, LinkArea, LinkTarget, Page, PlacedFrom, Rect, RectPlacement, Shadow, Transform,
+    LineInk, LinkArea, LinkTarget, Page, PlacedFrom, Rect, RectMark, RectPlacement, Shadow,
+    Transform,
 };
 use crate::fonts::{FontId, FontSystem, FontWeight, GlyphFlags};
 use crate::html::{is_dropped_from_plain, Block, ElemId, ElemRef, ElemTable, Inline};
@@ -3066,7 +3067,7 @@ fn paint_box(
             }
             .into_arc(),
             z_index: style.z_index,
-            glyph_anchor: None,
+            mark: RectMark::Plain,
         }));
     }
     if let Some(img) = bg_image {
@@ -3341,7 +3342,7 @@ fn paint_box(
                 }
                 .into_arc(),
                 z_index: style.z_index,
-                glyph_anchor: None,
+                mark: RectMark::Plain,
             }));
         }
     }
@@ -4159,7 +4160,7 @@ fn transform_boxes(items: &mut [DisplayItem], style: &ComputedStyle, rect: (f32,
         let composed = current.map_or(local, |inner| local.then(inner));
         match item {
             DisplayItem::Image(img) => img.effects_mut().transform = Some(composed),
-            DisplayItem::Rect(r) if r.glyph_anchor.is_none() => {
+            DisplayItem::Rect(r) if !matches!(r.mark, RectMark::Glyph(_)) => {
                 r.effects_mut().transform = Some(composed);
             }
             _ => {}
@@ -4214,7 +4215,7 @@ fn paint_glyphs(
     for item in items.iter_mut() {
         if let DisplayItem::Rect(r) = item {
             // 下線・傍線・字の背景は、字と同じ行列にする。箱の背景と枠は `paint_box` が持つ。
-            if let (Some(block), Some([dx, dy, size])) = (block_matrix, r.glyph_anchor) {
+            if let (Some(block), RectMark::Glyph([dx, dy, size])) = (block_matrix, r.mark) {
                 let origin = (r.rect.x, r.rect.y);
                 let cell = (origin.0 + dx, origin.1 + dy);
                 let current = r.effects().transform.map(|m| rebase(m, origin, cell));
@@ -9320,7 +9321,7 @@ impl LinkTracker {
         if pieces.is_empty() {
             let (from, to) = if vertical { (y0, y1) } else { (x0, x1) };
             let mut line = underline(from, to - from);
-            line.glyph_anchor = Some([0.0; 3]);
+            line.mark = RectMark::Glyph([0.0; 3]);
             page.items.push(DisplayItem::Rect(line));
         } else {
             for (cell, size, transform) in pieces {
@@ -9383,7 +9384,7 @@ fn follow_glyph(
     transform: Option<Transform>,
 ) {
     let origin = (r.rect.x, r.rect.y);
-    r.glyph_anchor = Some([cell.0 - origin.0, cell.1 - origin.1, font_size]);
+    r.mark = RectMark::Glyph([cell.0 - origin.0, cell.1 - origin.1, font_size]);
     if let Some(m) = transform {
         r.effects_mut().transform = Some(rebase(m, cell, origin));
     }
@@ -9696,7 +9697,7 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, advance: f
                             corner_radii: [0.0; 4],
                             effects: None,
                             z_index: 0,
-                            glyph_anchor: Some([0.0; 3]),
+                            mark: RectMark::Glyph([0.0; 3]),
                         }));
                     }
                     for (g, dx, dy) in glyphs {
@@ -9731,7 +9732,7 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, advance: f
                         corner_radii: [0.0; 4],
                         effects: None,
                         z_index: 0,
-                        glyph_anchor: Some([0.0; 3]),
+                        mark: RectMark::Glyph([0.0; 3]),
                     }));
                 }
                 for (g, dx, dy) in glyphs {
@@ -9977,7 +9978,7 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
                         corner_radii: [0.0; 4],
                         effects: None,
                         z_index: 0,
-                        glyph_anchor: Some([0.0; 3]),
+                        mark: RectMark::Glyph([0.0; 3]),
                     }));
                 }
                 for (g, dx, dy) in glyphs {
@@ -10856,7 +10857,7 @@ fn emit_table(
                         corner_radii: [0.0; 4],
                         effects: None,
                         z_index: 0,
-                        glyph_anchor: None,
+                        mark: RectMark::Plain,
                     }));
                 }
                 for (i, line) in lines.iter().enumerate() {
@@ -10949,7 +10950,7 @@ fn emit_table(
                         corner_radii: [0.0; 4],
                         effects: None,
                         z_index: 0,
-                        glyph_anchor: None,
+                        mark: RectMark::Plain,
                     }));
                 }
                 for (i, line) in lines.iter().enumerate() {
@@ -13893,7 +13894,7 @@ fn layout_chapters_inner(
                                 {
                                     // 段の間の線も、箱の `transform` で描く。
                                     if let DisplayItem::Rect(rect) = &mut rule {
-                                        rect.glyph_anchor = Some([0.0; 3]);
+                                        rect.mark = RectMark::Glyph([0.0; 3]);
                                     }
                                     page.items.push(rule);
                                 }

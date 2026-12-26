@@ -249,9 +249,9 @@ impl Fonts {
     ///     for command in outline.commands() {
     ///         match *command {
     ///             PathCommand::MoveTo(to) => {
-    ///                 let (x, y) = place.apply(to.x, to.y);
-    ///                 // Start a path of your drawing surface at (x, y).
-    /// #               assert!(x.is_finite() && y.is_finite());
+    ///                 let at = place.apply((to.x, to.y));
+    ///                 // Start a path of your drawing surface at (at.x, at.y).
+    /// #               assert!(at.x.is_finite() && at.y.is_finite());
     ///             }
     ///             // ...the lines, the curves and the closing alike.
     ///             _ => {}
@@ -399,9 +399,9 @@ mod tests {
     fn outline_box(glyph: &GlyphPlacement, outline: &GlyphOutline) -> [f32; 4] {
         let transform = glyph.outline_transform(outline);
         let ink = outline.bounds();
-        let a = transform.apply(ink.x, ink.y);
-        let b = transform.apply(ink.x + ink.width, ink.y + ink.height);
-        [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)]
+        let a = transform.apply((ink.x, ink.y));
+        let b = transform.apply((ink.x + ink.width, ink.y + ink.height));
+        [a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y)]
     }
 
     /// 画像の墨の箱と、輪郭の箱が 0.3 以内で重なるか。
@@ -460,7 +460,7 @@ mod tests {
                         | PathCommand::CurveTo(_, _, end) => end,
                         PathCommand::Close => continue,
                     };
-                    let (x, y) = place.apply(end.x, end.y);
+                    let Point { x, y } = place.apply((end.x, end.y));
                     assert!(
                         ink_near(glyph, &image, x, y),
                         "{mode} {:?} ({x}, {y})",
