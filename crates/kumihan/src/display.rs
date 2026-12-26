@@ -151,9 +151,13 @@ const LINE_VERTICAL: u8 = 1;
 const LINE_ENDS_PARAGRAPH: u8 = 2;
 /// 強制の改行が作る空行で、範囲がその改行の位置。
 const LINE_BLANK: u8 = 4;
+/// 本文の字に数えない改行（CSS の `white-space` が保つ改行）が作る空行で、範囲が次の字の位置。
+const LINE_UNCOUNTED_BLANK: u8 = 8;
 
 /// [`Page::push_line`] の、空行の改行の位置が無いことの印。
 pub(crate) const NO_BREAK_OFFSET: u32 = u32::MAX;
+/// 改行の位置のこのビットは、改行が本文の字に数えないもので、残りが次の字の位置であることを表す。
+pub(crate) const UNCOUNTED_BREAK: u32 = 1 << 31;
 
 impl LineBox {
     /// The box of the line. Along the line it covers the whole length the line
@@ -178,9 +182,18 @@ impl LineBox {
     /// The ranges of two lines can overlap, as when one formula is broken over
     /// them. A blank line made by a forced line break, such as the second of
     /// `<br/><br/>`, has an empty range at the position of that break, when the
-    /// break is within [`Page::range`]. The place of another empty range says
-    /// little: it is where the line placed before ended, which can be in
-    /// another box.
+    /// break is within [`Page::range`].
+    ///
+    /// A newline of a `pre`, `listing` or `textarea` element is counted in the
+    /// chapter's text, so it is a forced line break as above. A newline that
+    /// only CSS keeps (`white-space: pre`, `pre-wrap` or `pre-line` on another
+    /// element) is not counted. A blank line made by it has an empty range at
+    /// the position of the character after it, or at the end of the text when
+    /// none follows, so that consecutive blank lines have the same range and
+    /// are told apart by their place in [`Page::lines`].
+    ///
+    /// The place of another empty range says little: it is where the line
+    /// placed before ended, which can be in another box.
     pub fn range(&self) -> ChapterRange {
         let chapter = match self.chapter {
             u32::MAX => ChapterRange::DETACHED,
@@ -863,8 +876,11 @@ impl Page {
     /// for the position after the last character of the page or at a line
     /// break, the last line that ends there; when none does, the line where
     /// [`caret_rect`](Page::caret_rect) stands. `None` for a position it has no
-    /// caret for and that no line holds or ends at. The ranges of two lines can overlap, as when one
-    /// formula is broken over them; the first such line is returned.
+    /// caret for and that no line holds or ends at. The ranges of two lines can
+    /// overlap, as when one formula is broken over them; the first such line is
+    /// returned. A blank line made by a newline that only CSS keeps (see
+    /// [`LineBox::range`]) is not returned for its position: that is the
+    /// position of the character after it.
     pub fn line_of(&self, at: BookPosition) -> Option<&LineBox> {
         self.lines.get(self.line_index_of(at)?)
     }
@@ -882,7 +898,10 @@ impl Page {
         };
         here()
             .find(|(_, l)| l.holds(offset))
-            .or_else(|| here().rfind(|(_, l)| l.end as usize == offset))
+            .or_else(|| {
+                here()
+                    .rfind(|(_, l)| l.end as usize == offset && l.flags & LINE_UNCOUNTED_BLANK == 0)
+            })
             .map(|(index, _)| index)
             .or_else(|| {
                 let ((glyph, _), _) = self.caret_glyphs(at, None)?;
@@ -946,12 +965,20 @@ impl Page {
     /// The caret for `at` as it is drawn on `line`, a line of this page. At
     /// the end of the line it stands after the last character there, where
     /// [`caret_rect`](Page::caret_rect) gives the start of the next line when
-    /// the line was wrapped. Every other position gives what `caret_rect`
-    /// gives.
+    /// the line was wrapped. On a blank line made by a newline that only CSS
+    /// keeps, the position of that line (see [`LineBox::range`]) stands at its
+    /// start, where `caret_rect` gives the character after it. Every other
+    /// position gives what `caret_rect` gives.
     pub fn caret_rect_on(&self, line: &LineBox, at: BookPosition) -> Option<Rect> {
         let offset = at.char_offset.get();
         if let Some(blank) = self.blank_line(at) {
             return Some(Self::caret_at_start(blank));
+        }
+        if at.chapter_index == self.chapter_index
+            && line.flags & LINE_UNCOUNTED_BLANK != 0
+            && line.start as usize == offset
+        {
+            return Some(Self::caret_at_start(line));
         }
         let range = line.range();
         let at_end = range.chapter_index() == at.chapter_index
@@ -1168,9 +1195,11 @@ impl Page {
         // 字の無い行の範囲は、改行が作った空行ならその改行の位置、ほかは前の行の終わり。
         // ページの範囲を決めたあとで、その中に収める。
         let blank = range.is_none() && break_offset != NO_BREAK_OFFSET;
+        let uncounted = blank && break_offset & UNCOUNTED_BREAK != 0;
         let (start, end) = range.unwrap_or_else(|| {
             if blank {
-                return (break_offset, break_offset);
+                let at = break_offset & !UNCOUNTED_BREAK;
+                return (at, at);
             }
             let at = self.lines.last().map_or(0, |l| l.end);
             (at, at)
@@ -1194,7 +1223,9 @@ impl Page {
         if ends_paragraph {
             flags |= LINE_ENDS_PARAGRAPH;
         }
-        if blank {
+        if uncounted {
+            flags |= LINE_UNCOUNTED_BLANK;
+        } else if blank {
             flags |= LINE_BLANK;
         }
         self.lines.push(LineBox {
@@ -1275,13 +1306,23 @@ impl Page {
     }
 
     /// 行の範囲をページの範囲に収める。字のある行は元から中にあるので、動くのは字の無い行だけ。
-    /// 改行がページの範囲の外にある空行は、位置を持つ空行ではなくする。
-    pub(crate) fn clamp_line_ranges(&mut self) {
+    /// 改行がページの範囲の外にある空行は、位置を持つ空行ではなくする。数えない改行の空行は、次の字の
+    /// 位置が範囲の端に寄るだけで、字の無いページでだけ外す。
+    ///
+    /// `keep_blanks` は、後でページをつなぐときに立てる。空行は位置を変えずに残し、つないだ範囲で
+    /// もう 1 度呼んで決める。
+    pub(crate) fn clamp_line_ranges(&mut self, keep_blanks: bool) {
         let low = u32::try_from(self.char_start.get()).unwrap_or(u32::MAX);
         let high = u32::try_from(self.char_end.get()).unwrap_or(u32::MAX);
         for line in &mut self.lines {
+            if keep_blanks && line.flags & (LINE_BLANK | LINE_UNCOUNTED_BLANK) != 0 {
+                continue;
+            }
             if !(low..high).contains(&line.start) {
                 line.flags &= !LINE_BLANK;
+            }
+            if low == high {
+                line.flags &= !LINE_UNCOUNTED_BLANK;
             }
             line.start = line.start.clamp(low, high);
             line.end = line.end.clamp(low, high);
@@ -1498,10 +1539,9 @@ impl Page {
         .filter(|&r| self.shown_glyphs().any(|g| in_range(g, r.start(), r.end())));
         // 字の無い所で空行の中なら、その改行の位置。
         if self.glyph_at_point(x, y).is_none() {
-            let blank = self
-                .lines
-                .iter()
-                .rfind(|l| l.flags & LINE_BLANK != 0 && l.rect.contains((x, y)));
+            let blank = self.lines.iter().rfind(|l| {
+                l.flags & (LINE_BLANK | LINE_UNCOUNTED_BLANK) != 0 && l.rect.contains((x, y))
+            });
             if let Some(line) = blank {
                 return Some(BookPosition::new(
                     self.chapter_index,
@@ -1774,10 +1814,10 @@ impl Page {
 
     /// Insert rectangles behind the text of this page. A rectangle covers the
     /// glyphs whose cell centre, as drawn, lies inside it, and a ligature when
-    /// the centre of one of its letters does. It goes just before the first of those in the topmost layer (a larger `z-index`, or a box
-    /// out of the flow or moved by its insets), so it paints over the
-    /// backgrounds drawn before that glyph and under the glyph. A rectangle
-    /// that covers no glyph goes before the first glyph of the page, or at the
+    /// the centre of one of its letters does. It goes just before the first of
+    /// those in the topmost layer (a larger `z-index`, or a box out of the flow
+    /// or moved by its insets), so it paints over the backgrounds drawn before
+    /// that glyph and under the glyph. A rectangle that covers no glyph goes before the first glyph of the page, or at the
     /// end of the items when the page has no glyph. Rectangles that end up in
     /// front of the same glyph keep the order they were given in. The page's
     /// own items keep their order, so inserting nothing leaves `items`

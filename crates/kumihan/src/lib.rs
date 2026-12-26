@@ -2962,6 +2962,8 @@ fn merge_scroll_pages(
             merged.height = bounds.3 + screen.bottom;
         }
     }
+    // 帯に組んだときに残した空行の位置を、つないだ範囲で決める。
+    merged.clamp_line_ranges(false);
     // The bands are composed: order the whole page, not each band.
     merged.sort_by_paint_order();
     // 帯を足して伸びた配列の余りを返す。

@@ -27,7 +27,7 @@ use crate::display::{
     mark_positioned, restack, transformed_bounds, union_rect, ClipCoord, ClipPath, DisplayEffects,
     DisplayItem, FilterFn, GlyphPlacement, Gradient, ImageHandle, ImageMeta, ImagePlacement,
     LineInk, LinkArea, LinkTarget, Page, PlacedFrom, Rect, RectMark, RectPlacement, Shadow,
-    Transform, NO_BREAK_OFFSET,
+    Transform, NO_BREAK_OFFSET, UNCOUNTED_BREAK,
 };
 use crate::fonts::{FontId, FontSystem, FontWeight, GlyphFlags};
 use crate::html::{
@@ -5344,6 +5344,11 @@ impl RunShared {
         self
     }
 
+    /// 組んだページを、後で 1 枚につなぐか（スクロールの組版）。
+    fn joins_pages(&self) -> bool {
+        self.continuous
+    }
+
     /// ページの名前と `@page` の擬似クラスを読むか。スクロールと固定レイアウトの字のページは読まない。
     fn reads_page_selectors(&self) -> bool {
         !self.continuous && self.geometry.is_none() && !self.paper
@@ -7841,15 +7846,21 @@ fn chapter_segments(
                             break;
                         }
                         if keeps_newlines && ws_run.text == "\n" {
-                            // 本文の字に数える改行は、空行のキャレットのために位置を渡す。
-                            let at = match before.is_counted(ws_run.offset) {
-                                true => {
-                                    u32::try_from(*char_offset + before.at(ws_run.offset) as usize)
-                                        .unwrap_or(NO_BREAK_OFFSET)
-                                }
-                                false => NO_BREAK_OFFSET,
-                            };
-                            items.push(Item::Break(at));
+                            // 本文の字に数える改行はその位置を、数えない改行は次の字の位置に印を付けて渡す。
+                            let at = *char_offset + before.at(ws_run.offset) as usize;
+                            let uncounted = !before.is_counted(ws_run.offset);
+                            items.push(Item::Break(
+                                u32::try_from(at)
+                                    .ok()
+                                    .filter(|&at| at < UNCOUNTED_BREAK)
+                                    .map_or(NO_BREAK_OFFSET, |at| {
+                                        if uncounted {
+                                            at | UNCOUNTED_BREAK
+                                        } else {
+                                            at
+                                        }
+                                    }),
+                            ));
                             continue;
                         }
                         let raw: std::borrow::Cow<'_, str> =
@@ -15724,7 +15735,7 @@ fn layout_chapters_inner(
         });
         page.char_start = CharOffset::new(lo);
         page.char_end = CharOffset::new(hi);
-        page.clamp_line_ranges();
+        page.clamp_line_ranges(run.shared.joins_pages());
         previous_end = Some((page.chapter_index, hi));
     }
     // 空きページは位置から引くページにしないので、次のページの始まりの位置を持たせる。
@@ -15732,7 +15743,7 @@ fn layout_chapters_inner(
         if let Some(at) = pages.get(index + 1).map(|next| next.char_start) {
             pages[index].char_start = at;
             pages[index].char_end = at;
-            pages[index].clamp_line_ranges();
+            pages[index].clamp_line_ranges(run.shared.joins_pages());
         }
     }
 

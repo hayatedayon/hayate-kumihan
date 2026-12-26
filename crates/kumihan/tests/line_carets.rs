@@ -1,5 +1,7 @@
 //! 空行のキャレット、行の番号、重なる行の `line_at_point`。
-use hayate_kumihan::{Book, BookPosition, CharOffset, Engine, LayoutSettings, Page, WritingMode};
+use hayate_kumihan::{
+    Book, BookPosition, CharOffset, Engine, LayoutSettings, Page, ScrollMode, WritingMode,
+};
 
 const SERIF: &[u8] = include_bytes!("fonts/HayateTestSerif.ttf");
 
@@ -177,6 +179,112 @@ fn a_blank_line_outside_the_range_of_its_page_takes_no_position() {
                     "{context} 行 {n}"
                 );
             }
+        }
+    }
+}
+
+/// つないだ 1 枚では、つなぎ目の空行も範囲の中にあるので、それぞれの位置にキャレットが立つ。
+#[test]
+fn a_blank_line_between_joined_pages_takes_a_caret() {
+    let html = "<p>あい<br/><br/><br/></p><p style=\"break-before: page\"><br/><br/>うえ</p>";
+    for vertical in [false, true] {
+        for mode in [ScrollMode::Flow, ScrollMode::Stacked] {
+            let mut engine = Engine::builder().system_fonts(false).build();
+            let font = engine.load_user_font_bytes(SERIF).unwrap();
+            let mut settings = LayoutSettings::default();
+            settings.font_family = font.families[0].clone();
+            if vertical {
+                settings.writing_mode = Some(WritingMode::Vertical);
+            }
+            let book = Book::from_html(html, "t").unwrap();
+            let mut session = engine.session(book).unwrap();
+            let page = session
+                .layout_chapter_scroll(0, &settings, mode)
+                .unwrap()
+                .page;
+            let context = format!("vertical={vertical} {mode:?}");
+            let lines = page.lines();
+            assert_eq!(lines.len(), 6, "{context}");
+            let mut previous = 0;
+            for (index, line) in lines.iter().enumerate().take(5).skip(1) {
+                let range = line.range().range();
+                let offset = range.start().get();
+                assert!(
+                    range.is_empty() && offset > previous,
+                    "{context} {index} {offset}"
+                );
+                previous = offset;
+                assert_eq!(page.line_index_of(at(offset)), Some(index), "{context}");
+                let caret = page.caret_rect(at(offset)).unwrap();
+                assert_eq!(page.caret_rect_on(line, at(offset)), Some(caret));
+                let rect = line.rect();
+                if vertical {
+                    assert_eq!((caret.x, caret.width), (rect.x, rect.width), "{context}");
+                } else {
+                    assert_eq!((caret.y, caret.height), (rect.y, rect.height), "{context}");
+                }
+                let (x, y) = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+                assert_eq!(page.position_at_point(x, y), Some(at(offset)), "{context}");
+            }
+        }
+    }
+}
+
+/// CSS だけが保つ改行は本文の字に数えないので、空行は次の字と同じ位置を持ち、行を渡すとその頭に立つ。
+#[test]
+fn a_blank_line_of_a_kept_newline_takes_a_caret_on_the_line() {
+    for white_space in ["pre", "pre-wrap", "pre-line"] {
+        // 後ろに字がある並びと、章の最後の並び。
+        for (text, count) in [("あ\n\n\nい", 4), ("あ\n\n\n", 3)] {
+            for vertical in [false, true] {
+                let html = format!("<p style=\"white-space: {white_space}\">{text}</p>");
+                let book = Book::from_html(&html, "t").unwrap();
+                let page = page_of(book, vertical);
+                let context = format!("{html:?} vertical={vertical}");
+                let lines = page.lines();
+                assert_eq!(lines.len(), count, "{context}");
+                let next = at(1);
+                let after = page.caret_rect(next).unwrap();
+                let of_next = if count == 4 { 3 } else { 0 };
+                assert_eq!(page.line_index_of(next), Some(of_next), "{context}");
+                assert_eq!(page.caret_rect_on(&lines[of_next], next), Some(after));
+                for line in &lines[1..3] {
+                    assert_eq!(line.range().range().start().get(), 1, "{context}");
+                    assert!(line.range().range().is_empty(), "{context}");
+                    let rect = line.rect();
+                    let caret = page.caret_rect_on(line, next).unwrap();
+                    assert_ne!(caret, after, "{context}");
+                    if vertical {
+                        assert_eq!((caret.x, caret.width), (rect.x, rect.width), "{context}");
+                    } else {
+                        assert_eq!((caret.y, caret.height), (rect.y, rect.height), "{context}");
+                    }
+                    let (x, y) = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+                    assert_eq!(page.position_at_point(x, y), Some(next), "{context}");
+                }
+            }
+        }
+    }
+}
+
+/// `pre` の改行は本文の字に数えるので、続く空行はそれぞれの位置を持つ。
+#[test]
+fn consecutive_blank_lines_of_a_pre_take_their_own_positions() {
+    for vertical in [false, true] {
+        let book = Book::from_html("<pre>あ\n\n\nい</pre>", "t").unwrap();
+        let page = page_of(book, vertical);
+        let lines = page.lines();
+        assert_eq!(lines.len(), 4, "vertical={vertical}");
+        for (index, offset) in [(1, 2), (2, 3)] {
+            let line = &lines[index];
+            assert_eq!(line.range().range().start().get(), offset);
+            assert!(line.range().range().is_empty());
+            assert_eq!(page.line_index_of(at(offset)), Some(index));
+            let caret = page.caret_rect(at(offset)).unwrap();
+            assert_eq!(page.caret_rect_on(line, at(offset)), Some(caret));
+            let rect = line.rect();
+            let (x, y) = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+            assert_eq!(page.position_at_point(x, y), Some(at(offset)));
         }
     }
 }
