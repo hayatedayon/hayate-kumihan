@@ -24,9 +24,11 @@ Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertic
     .resolve_cfi_range:fn(self: &Self, cfi: &str) -> Result<BookRange>
     .resolve_cfis:fn<S>(self: &Self, cfis: &[S]) -> Vec<Result<CfiResolution<BookRange>>>
     .chapter_cfi:fn(self: &Self, chapter_index: usize) -> Result<ChapterCfi>
+    .cover_thumbnail_png:fn(self: &Self, max_width: u32, max_height: u32) -> Option<Vec<u8>>
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
 BookInfo | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    .cover_thumbnail_png:fn(self: &Self, max_width: u32, max_height: u32) -> Option<Vec<u8>>
     .format:fn(self: &Self) -> Option<Format>
     .title:fn(self: &Self) -> &str
     .metadata:fn(self: &Self) -> &Metadata
@@ -499,6 +501,7 @@ book::Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, 
     .resolve_cfi_range:fn(self: &Self, cfi: &str) -> Result<BookRange>
     .resolve_cfis:fn<S>(self: &Self, cfis: &[S]) -> Vec<Result<CfiResolution<BookRange>>>
     .chapter_cfi:fn(self: &Self, chapter_index: usize) -> Result<ChapterCfi>
+    .cover_thumbnail_png:fn(self: &Self, max_width: u32, max_height: u32) -> Option<Vec<u8>>
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
 book::BookWarning | struct [non_exhaustive] | { kind: BookWarningKind, href: Option<String> }
     traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
@@ -631,7 +634,6 @@ cover | mod |
 cover::CoverImage | struct [non_exhaustive] | { href: String, media_type: String, width: Option<u32>, height: Option<u32>, bytes: Arc<[u8]> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 cover::cover_image | function | fn(book: &Book) -> Option<CoverImage>
-cover::cover_thumbnail_png | function | fn(book: &Book, max_width: u32, max_height: u32) -> Option<Vec<u8>>
 cover::image_thumbnail_png | function | fn(bytes: &[u8], max_width: u32, max_height: u32) -> Option<Vec<u8>>
 cover::page_thumbnail_png | function | fn(book: &Book, page_index: usize, max_width: u32, max_height: u32) -> Option<Vec<u8>>
 display | mod | 
