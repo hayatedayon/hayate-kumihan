@@ -535,6 +535,35 @@ const MAX_BOOK_WARNINGS: usize = 256;
 /// The most chars of a path a warning keeps.
 const MAX_WARNING_HREF_CHARS: usize = 1_024;
 
+/// 本から来た文字列を知らせに入れる形にする。改行などの制御文字は逃がし、
+/// [`MAX_WARNING_HREF_CHARS`] 字を超える分は切る。
+pub(crate) fn warning_text(text: &str) -> String {
+    let mut out = String::new();
+    let mut length = 0;
+    for c in text.chars() {
+        // 行の区切りのほか、幅の無い字と、後ろの文の向きを変える字も逃がす。
+        let escaped = c.is_control()
+            || matches!(
+                c,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            );
+        let width = if escaped { c.escape_default().len() } else { 1 };
+        if length + width > MAX_WARNING_HREF_CHARS {
+            break;
+        }
+        length += width;
+        if escaped {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Something that making a book left out or could not read. The book is made
 /// all the same, without it. See [`Book::warnings`].
 ///
@@ -661,12 +690,8 @@ impl Warnings {
         if self.0.len() > MAX_BOOK_WARNINGS {
             return;
         }
-        let href = href.map(
-            |href| match href.char_indices().nth(MAX_WARNING_HREF_CHARS) {
-                Some((end, _)) => &href[..end],
-                None => href,
-            },
-        );
+        let href = href.map(warning_text);
+        let href = href.as_deref();
         if self
             .0
             .iter()
@@ -1355,7 +1380,8 @@ impl ReadNotes {
 
     fn note_image(&mut self, problem: ImageProblem, name: String) {
         if self.unreadable_images.len() < MAX_UNREADABLE_IMAGES {
-            self.unreadable_images.insert((problem, name));
+            self.unreadable_images
+                .insert((problem, warning_text(&name)));
         }
     }
 
@@ -1977,6 +2003,37 @@ pub(crate) fn resolve(base: &str, href: &str) -> String {
         Some(pos) => normalize_str(&format!("{}/{}", &base[..pos], decoded)),
         None => normalize_str(&decoded),
     }
+}
+
+/// `data:` の URL か。スキームは、大文字でも、途中にタブや改行があっても同じに読む。
+pub(crate) fn is_data_url(url: &str) -> bool {
+    url_scheme(url).is_some_and(|scheme| scheme == "data")
+}
+
+/// 本の外を指す URL か（`data:` を含む）。`a:b.png` のようなコロンを持つ画像の名前は、
+/// 知っているスキームでなく `//` も続かないので、本の中の名前として扱う。
+pub(crate) fn is_outside_url(url: &str) -> bool {
+    let url = url.trim();
+    if url.starts_with("//") {
+        return true;
+    }
+    url_scheme(url).is_some_and(|scheme| {
+        matches!(
+            scheme.as_str(),
+            "http"
+                | "https"
+                | "ftp"
+                | "file"
+                | "data"
+                | "javascript"
+                | "vbscript"
+                | "blob"
+                | "mailto"
+                | "tel"
+                | "about"
+                | "cid"
+        ) || url.split_once(':').is_some_and(|x| x.1.starts_with("//"))
+    })
 }
 
 /// 本の中の名前を引くための `resolve`。スキームを持つ参照（`file:`・`http:` など）と、

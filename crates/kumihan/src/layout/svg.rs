@@ -633,7 +633,8 @@ fn parse_svg(
             used.accept(&data, turned)
         }),
         resolve_string: Box::new(|href, _, _| {
-            if !raster {
+            // 何も指さない値は、描けない画像に数えない。
+            if !raster || !crate::html::names_an_image(&href) {
                 return None;
             }
             // 本の外を指すもの、本に無いもの、単独の SVG ファイルから指すものは引かない。

@@ -42,6 +42,7 @@ fn shape(parsed: &ParsedChapter) -> Vec<String> {
                     alt,
                     char_offset,
                     ctx,
+                    ..
                 } => format!("I {char_offset} {src:?} {alt:?} {}", depth_of(ctx.elem)),
                 Inline::Math {
                     markup,

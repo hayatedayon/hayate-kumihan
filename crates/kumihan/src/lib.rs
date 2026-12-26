@@ -1363,6 +1363,9 @@ pub enum LayoutWarningKind {
     /// 8192 pixels, 128 MiB of pixels in the form of the file). The chapter
     /// was laid out without it.
     ///
+    /// Also an `<img>` that names a file the book does not hold. A URL is such
+    /// a name: nothing is fetched.
+    ///
     /// Also an SVG that refers to an image which will not be drawn: one that
     /// the book does not hold, one outside the book, one refused for the
     /// reasons above or by the limits on the images of an SVG, or any file

@@ -5,7 +5,9 @@ use hayate_kumihan::cache::PaginationCache;
 use hayate_kumihan::{
     Book, Chapter, DisplayItem, Engine, ErrorKind, LayoutSettings, LayoutWarningKind, Limit, Page,
 };
-use hayate_kumihan_render_tiny_skia::{RenderOptions, Rendered, Renderer, RendererOptions};
+use hayate_kumihan_render_tiny_skia::{
+    PixelRect, RenderOptions, Rendered, Renderer, RendererOptions,
+};
 
 const SIDE: u32 = 64;
 /// The pixels of one test image.
@@ -215,7 +217,8 @@ fn preload_decodes_ahead_of_the_drawing() {
     let body = [img("a.png"), img("bad.png")].concat();
     let (pages, _) = lay_out(&images, &body);
     let mut renderer = Renderer::new();
-    let report = renderer.preload(&pages[0]);
+    let at = RenderOptions::new(1.0);
+    let report = renderer.preload(&pages[0], &at).unwrap();
     assert_eq!(report.images_not_drawn(), 1);
     assert_eq!(report.image_failures()[0].href(), Some("OEBPS/bad.png"));
     let expected = draw(&mut Renderer::new(), &pages[0]);
@@ -223,7 +226,123 @@ fn preload_decodes_ahead_of_the_drawing() {
     assert_eq!(drawn.pixmap().data(), expected.pixmap().data());
     assert_eq!(drawn.report().images_not_drawn(), 1);
     renderer.clear_image_cache();
-    assert_eq!(renderer.preload(&pages[0]).images_not_drawn(), 1);
+    let report = renderer.preload(&pages[0], &at).unwrap();
+    assert_eq!(report.images_not_drawn(), 1);
+    let error = renderer
+        .preload(&pages[0], &RenderOptions::new(0.0))
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+}
+
+#[test]
+fn preload_draws_an_svg_at_the_size_of_the_scale_it_is_given() {
+    let other = CIRCLE.replace("#000", "#111").into_bytes();
+    let images = [("a.svg", CIRCLE.as_bytes().to_vec()), ("b.svg", other)];
+    let (pages, _) = lay_out(&images, &format!("{}{}", img("a.svg"), img("b.svg")));
+    // 2 倍では 1 回の描画の量に 1 枚分しか入らないので、先に作った 1 枚が覚えに
+    // 残っていれば、描画は 2 枚目だけを作る。
+    let options = RendererOptions::new().with_decode_budget(200_000);
+    let scale = RenderOptions::new(2.0);
+    for (preloaded_at, left_out) in [(2.0, 0), (1.0, 1)] {
+        let mut renderer = Renderer::with_options(options.clone());
+        renderer
+            .preload(&pages[0], &RenderOptions::new(preloaded_at))
+            .unwrap();
+        let drawn = renderer.render(&pages[0], &scale).unwrap();
+        assert_eq!(
+            drawn.report().images_not_drawn(),
+            left_out,
+            "{preloaded_at}"
+        );
+    }
+}
+
+#[test]
+fn preload_stops_before_it_pushes_out_its_own_images() {
+    let images = [
+        ("a.png", noise_png(1)),
+        ("b.png", noise_png(2)),
+        ("c.png", noise_png(3)),
+        ("d.png", noise_png(4)),
+    ];
+    let body: String = images.iter().map(|(name, _)| img(name)).collect();
+    let (pages, _) = lay_out(&images, &body);
+    // 覚えは 2 枚分、1 回に展開するのは 3 枚分。先読みが先頭の 2 枚を残していれば、
+    // 描画は残りの 2 枚を展開するだけで足りる。
+    let options = RendererOptions::new()
+        .with_image_cache(BYTES * 2)
+        .with_decode_budget(BYTES * 3);
+    let mut renderer = Renderer::with_options(options);
+    renderer
+        .preload(&pages[0], &RenderOptions::new(1.0))
+        .unwrap();
+    assert_eq!(
+        draw(&mut renderer, &pages[0]).report().images_not_drawn(),
+        0
+    );
+}
+
+#[test]
+fn preload_keeps_the_images_of_the_page_on_show() {
+    let images = [
+        ("a.png", noise_png(1)),
+        ("b.png", noise_png(2)),
+        ("c.png", noise_png(3)),
+    ];
+    let (shown, _) = lay_out(&images, &[img("a.png"), img("b.png")].concat());
+    let (next, _) = lay_out(&images, &img("c.png"));
+    let options = RendererOptions::new()
+        .with_image_cache(BYTES * 2)
+        .with_decode_budget(BYTES);
+    let mut renderer = Renderer::with_options(options);
+    // 1 回の描画で 1 枚ずつ展開するので、2 回描くと 2 枚とも覚えに入る。
+    draw(&mut renderer, &shown[0]);
+    draw(&mut renderer, &shown[0]);
+    renderer
+        .preload(&next[0], &RenderOptions::new(1.0))
+        .unwrap();
+    assert_eq!(
+        draw(&mut renderer, &shown[0]).report().images_not_drawn(),
+        0
+    );
+}
+
+#[test]
+fn preload_makes_the_pixels_that_the_drawing_asks_for() {
+    let other = CIRCLE.replace("#000", "#111").into_bytes();
+    let images = [("a.svg", CIRCLE.as_bytes().to_vec()), ("b.svg", other)];
+    let body = "<img src=\"a.svg\" style=\"width:33.3px;height:50px;object-fit:cover\"/>\
+                <img src=\"b.svg\" style=\"width:77.7px\"/>";
+    let (pages, _) = lay_out(&images, body);
+    // 1 回の描画で 1 枚は必ず作るので、覚えに無い物が 2 枚なら 1 枚は描かれない。
+    let options = RendererOptions::new().with_decode_budget(1);
+    for scale in [1.25, 1.5, 3.0] {
+        let at = RenderOptions::new(scale);
+        let window = at.clone().with_window(PixelRect::new(0, 0, 100, 100));
+        for drawn_with in [&at, &window] {
+            let mut renderer = Renderer::with_options(options.clone());
+            renderer.preload(&pages[0], &at).unwrap();
+            // 予算 1 の先読みは 1 枚だけ作るので、もう 1 度呼んで残りを作る。
+            renderer.preload(&pages[0], &at).unwrap();
+            let drawn = renderer.render(&pages[0], drawn_with).unwrap();
+            assert_eq!(drawn.report().images_not_drawn(), 0, "{scale}");
+        }
+    }
+}
+
+#[test]
+fn preload_makes_the_pixels_of_a_mask() {
+    let images = [("m.png", noise_png(1)), ("a.png", noise_png(2))];
+    let body = "<div style=\"width:100px;height:60px;background:#369;\
+                mask-image:url(m.png)\">あ</div><img src=\"a.png\"/>";
+    let (pages, _) = lay_out(&images, body);
+    let options = RendererOptions::new().with_decode_budget(1);
+    let mut renderer = Renderer::with_options(options);
+    let at = RenderOptions::new(1.0);
+    renderer.preload(&pages[0], &at).unwrap();
+    renderer.preload(&pages[0], &at).unwrap();
+    let drawn = renderer.render(&pages[0], &at).unwrap();
+    assert_eq!(drawn.report().images_not_drawn(), 0);
 }
 
 #[test]
@@ -820,4 +939,55 @@ fn an_image_inside_an_svg_is_named_in_the_notices() {
             .is_some_and(|href| href.ends_with("cut.png")),
         "{failures:?}"
     );
+}
+
+#[test]
+fn preload_goes_on_past_an_image_it_has_no_room_for() {
+    let large = CIRCLE
+        .replace("width='100'", "width='90'")
+        .replace("height='100'", "height='90'");
+    let images = [
+        ("a.png", noise_png(1)),
+        ("large.svg", large.into_bytes()),
+        ("b.png", noise_png(2)),
+        ("c.png", noise_png(3)),
+    ];
+    let (shown, _) = lay_out(&images, &img("a.png"));
+    let (next, _) = lay_out(&images, &[img("large.svg"), img("b.png")].concat());
+    let (after, _) = lay_out(&images, &[img("c.png"), img("b.png")].concat());
+    let options = RendererOptions::new()
+        .with_image_cache(BYTES * 2)
+        .with_decode_budget(1);
+    let mut renderer = Renderer::with_options(options);
+    draw(&mut renderer, &shown[0]);
+    renderer
+        .preload(&next[0], &RenderOptions::new(1.0))
+        .unwrap();
+    // 予算 1 では 1 回の描画で 1 枚しか展開しないので、b は先読みが作った物。
+    assert_eq!(
+        draw(&mut renderer, &after[0]).report().images_not_drawn(),
+        0
+    );
+}
+
+#[test]
+fn preload_before_any_drawing_keeps_the_images_of_the_preload_before_it() {
+    let images = [
+        ("a.png", noise_png(1)),
+        ("b.png", noise_png(2)),
+        ("c.png", noise_png(3)),
+    ];
+    let (first, _) = lay_out(&images, &[img("a.png"), img("b.png")].concat());
+    let (second, _) = lay_out(&images, &img("c.png"));
+    let (both, _) = lay_out(&images, &["a.png", "b.png", "c.png"].map(img).concat());
+    let options = RendererOptions::new()
+        .with_image_cache(BYTES * 2)
+        .with_decode_budget(BYTES);
+    let mut renderer = Renderer::with_options(options);
+    let scale = RenderOptions::new(1.0);
+    // 1 回の先読みで 1 枚ずつ作る。
+    renderer.preload(&first[0], &scale).unwrap();
+    renderer.preload(&first[0], &scale).unwrap();
+    renderer.preload(&second[0], &scale).unwrap();
+    assert_eq!(draw(&mut renderer, &both[0]).report().images_not_drawn(), 0);
 }

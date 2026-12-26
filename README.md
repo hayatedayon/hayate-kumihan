@@ -38,6 +38,7 @@ WebView は使わず、ネットワークにも出ません。
 DRM のある本は、復号せずにエラーにします。
 CBR と DjVu は開けず、対応していない形式のエラーにします。
 EPUB などの中の AVIF の画像は、大きさだけを読み、描きません。
+`<img>` の行き先が `http:`・`file:`・`tel:` などの知っているスキームか `//` で始まると、本の外の URL として扱い、本に同じ名前のファイルがあっても描きません。
 使えない画像があるときは、組んだ結果の `warnings` に `ImageUnreadable` が入ります。
 上限を超えた SVG を描かないときは `LimitReached(Limit::Svg)`、字だけを描かないときは `LimitReached(Limit::SvgText)` が `warnings` に入ります。
 

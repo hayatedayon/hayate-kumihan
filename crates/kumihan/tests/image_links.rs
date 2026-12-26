@@ -71,13 +71,13 @@ fn lay_with(body: &str, vertical: bool, width: f32, height: f32) -> Vec<Page> {
         .unwrap();
     let mut session = engine.session(book).unwrap();
     let layout = session.layout(&settings).unwrap();
-    // 読めない画像（broken.png）を置いた本文だけ、その知らせが付く。
+    // 読めない画像（broken.png）と本に無い画像（missing.png）を置いた本文だけ、知らせが付く。
     assert!(
         layout
             .warnings
             .iter()
             .all(|w| w.kind == LayoutWarningKind::ImageUnreadable
-                && w.message.contains("broken.png")),
+                && (w.message.contains("broken.png") || w.message.contains("missing.png"))),
         "{:?}",
         layout.warnings
     );

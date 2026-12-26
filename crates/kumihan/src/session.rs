@@ -1025,7 +1025,7 @@ impl BookSession {
             Err(payload) => {
                 let message = format!(
                     "layout_chapter {chapter_index}: {}",
-                    book::panic_message(payload.as_ref())
+                    book::warning_text(&book::panic_message(payload.as_ref()))
                 );
                 Ok(self.failed_chapter(&book, chapter_index, settings, shared, message))
             }
@@ -1064,7 +1064,10 @@ impl BookSession {
             if book::is_retryable_read(&error) {
                 return Err(error);
             }
-            let message = format!("layout_chapter {chapter_index}: {error}");
+            let message = format!(
+                "layout_chapter {chapter_index}: {}",
+                book::warning_text(&error.to_string())
+            );
             let book = Arc::clone(&self.book);
             return Ok(self.failed_chapter(&book, chapter_index, settings, shared, message));
         }
@@ -4213,6 +4216,128 @@ mod tests {
         layout::TEST_COPY_BYTES.set(None);
         let kinds: Vec<_> = limited.warnings.iter().map(|w| w.kind).collect();
         assert_eq!(kinds, [LayoutWarningKind::ImageUnreadable]);
+    }
+
+    #[test]
+    fn an_img_that_the_book_does_not_hold_is_told_by_its_name() {
+        let html = "<p>本文</p><img src=\"nowhere.png\" alt=\"無い絵\">\
+            <img src=\"nowhere.png\"><img src=\"https://example.com/a.png\">\
+            <img src=\"data:image/png;base64,//8=\">\
+            <img src=\"DaTa:image/png;base64,//9=\">\
+            <img src=\"da&#9;ta:image/png;base64,//7=\"><p>本文</p>";
+        let book = book_with_resources("missing-img", html, "");
+        let layout = Engine::new()
+            .session(book)
+            .unwrap()
+            .layout_chapter(0, &settings())
+            .unwrap();
+        let told: Vec<_> = layout
+            .warnings
+            .iter()
+            .map(|w| {
+                assert_eq!(w.kind, LayoutWarningKind::ImageUnreadable);
+                w.message.clone()
+            })
+            .collect();
+        // 同じ名前は 1 回。名前の順。
+        assert_eq!(told.len(), 3, "{told:?}");
+        assert!(told[0].contains("a data: image"), "{told:?}");
+        assert!(told[1].contains("https://example.com/a.png"), "{told:?}");
+        assert!(told[2].contains("nowhere.png"), "{told:?}");
+    }
+
+    #[test]
+    fn an_outside_url_is_not_read_from_a_file_of_the_book_of_that_name() {
+        for (name, chapter, file) in [
+            ("tel-root", "c.xhtml", "tel:1.png"),
+            ("tel-folder", "OEBPS/c.xhtml", "OEBPS/tel:1.png"),
+            ("tel-top", "OEBPS/c.xhtml", "tel:1.png"),
+        ] {
+            let mut book = book_with_resources(name, "<p><img src=\"tel:1.png\">本文</p>", "");
+            let png = book.images.values().next().unwrap().clone();
+            book.images.insert(file.to_string(), png);
+            book.chapters[0].href = chapter.to_string();
+            let sources: Vec<_> = crate::contents::book_images(&book)
+                .into_iter()
+                .map(|image| image.source)
+                .collect();
+            let outside = crate::contents::ImageSource::External("tel:1.png".to_string());
+            assert_eq!(sources, [outside], "{name}");
+            let layout = Engine::new()
+                .session(book)
+                .unwrap()
+                .layout_chapter(0, &settings())
+                .unwrap();
+            let drawn = layout
+                .pages
+                .iter()
+                .flat_map(|page| page.items())
+                .any(|item| matches!(item, crate::display::DisplayItem::Image(_)));
+            assert!(!drawn, "{name}");
+            assert_eq!(layout.warnings.len(), 1, "{name}: {:?}", layout.warnings);
+        }
+    }
+
+    #[test]
+    fn an_image_without_a_source_is_not_warned_about() {
+        // SVG を描く機能が無ければ、章の中の SVG は使えない画像として知らせる。
+        let svg = if cfg!(feature = "svg") {
+            "<svg width=\"8\" height=\"8\"><image href=\"\"/><image href=\"#\"/>\
+                <image href=\"./\"/></svg>"
+        } else {
+            ""
+        };
+        let html = format!(
+            "<p><img src=\"\"><img src=\" \"><img src=\"#\"><img src=\"?x\">\
+            <img><picture><source srcset=\"#\"><img src=\"\"></picture><video poster=\"\"></video>\
+            <img src=\".\"><img src=\"./\"><img src=\"./#x\">{svg}本文</p>"
+        );
+        for (name, chapter) in [
+            ("no-src-root", "c.xhtml"),
+            ("no-src-folder", "OEBPS/c.xhtml"),
+        ] {
+            let mut book = book_with_resources(name, &html, "");
+            book.chapters[0].href = chapter.to_string();
+            let layout = Engine::new()
+                .session(book)
+                .unwrap()
+                .layout_chapter(0, &settings())
+                .unwrap();
+            assert!(
+                layout.warnings.is_empty(),
+                "{chapter}: {:?}",
+                layout.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_from_the_book_is_cut_and_escaped_in_a_warning() {
+        let long = "a".repeat(5_000);
+        let html = format!(
+            "<img src=\"https://example.com/{long}\">\
+             <img src=\"no&#10;where&#8232;&#8238;&#8203;.png\">"
+        );
+        let book = book_with_resources("long-name", &html, "");
+        let layout = Engine::new()
+            .session(book)
+            .unwrap()
+            .layout_chapter(0, &settings())
+            .unwrap();
+        assert_eq!(layout.warnings.len(), 2, "{:?}", layout.warnings);
+        for warning in &layout.warnings {
+            let message = &warning.message;
+            assert!(message.len() < 1_100, "{}", message.len());
+            assert!(
+                !message.contains(['\n', '\u{2028}', '\u{202E}', '\u{200B}']),
+                "{message:?}"
+            );
+        }
+        assert!(
+            layout.warnings[1].message.contains("no\\nwhere"),
+            "{:?}",
+            layout.warnings
+        );
     }
 
     #[test]
