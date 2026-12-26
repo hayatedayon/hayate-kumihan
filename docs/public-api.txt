@@ -433,7 +433,7 @@ RectPlacement | struct | {  ..private }
 Result | type_alias | = std::result::Result<T, E>
 ScrollMode | enum [non_exhaustive] | { Flow, Stacked }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
-SearchHit | struct [non_exhaustive] | { range: ChapterRange, snippet: String, in_reading: bool, visibility: HitVisibility }
+SearchHit | struct [non_exhaustive] | { range: ChapterRange, snippet: String, snippet_match: Range<usize>, in_reading: bool, visibility: HitVisibility }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     .position:fn(self: &Self) -> BookPosition
 SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool, fold_diacritics: bool, whole_words: bool, skip_hidden: bool }
@@ -951,7 +951,7 @@ search::HitVisibility | enum [non_exhaustive] | { NotChecked, Visible, Hidden }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
 search::SearchError | enum [non_exhaustive] | { InvalidRegex(String), QueryTooLong, InvalidInput(String) }
     traits: Clone, Debug, Display, Eq, Error, From, PartialEq, StructuralPartialEq
-search::SearchHit | struct [non_exhaustive] | { range: ChapterRange, snippet: String, in_reading: bool, visibility: HitVisibility }
+search::SearchHit | struct [non_exhaustive] | { range: ChapterRange, snippet: String, snippet_match: Range<usize>, in_reading: bool, visibility: HitVisibility }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     .position:fn(self: &Self) -> BookPosition
 search::SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool, fold_diacritics: bool, whole_words: bool, skip_hidden: bool }

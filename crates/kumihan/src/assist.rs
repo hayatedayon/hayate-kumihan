@@ -694,8 +694,11 @@ fn lemma_candidates(word: &str) -> Vec<String> {
     out
 }
 
-/// (before, matched, after) context for one hit, for result
-/// lists that style the match separately.
+/// (before, matched, after) context for one hit, `context_chars`
+/// characters on each side, read from the book with its line ends. A
+/// result list that is content with the hit's own one-line
+/// [`snippet`](SearchHit::snippet) and
+/// [`snippet_match`](SearchHit::snippet_match) does not need it.
 pub fn hit_context(
     book: &Book,
     hit: &SearchHit,
@@ -855,6 +858,7 @@ mod tests {
                 ),
             ),
             snippet: String::new(),
+            snippet_match: 0..0,
             in_reading: false,
             visibility: crate::HitVisibility::NotChecked,
         };

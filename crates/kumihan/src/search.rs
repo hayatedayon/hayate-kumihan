@@ -62,10 +62,21 @@ use crate::{Color, Highlight};
 pub struct SearchHit {
     /// The characters of the hit, in the chapter's plain text.
     pub range: ChapterRange,
-    /// Surrounding plain text (about 20 chars each side). A hit longer than
-    /// 100 chars is cut there: the snippet then ends with the hit's first 100
-    /// chars, while the hit's range stays whole.
+    /// Surrounding plain text (about 20 chars each side), in one line: the
+    /// line ends of the plain text (between blocks, at `br`), and any other
+    /// control character, are spaces here. A hit longer than 100 chars is cut
+    /// there: the snippet then ends with the hit's first 100 chars, while the
+    /// hit's range stays whole.
+    ///
+    /// For a result list this and [`snippet_match`](SearchHit::snippet_match)
+    /// are enough. [`assist::hit_context`](crate::assist::hit_context) reads
+    /// the book again, and gives as much context as you ask for, with its line
+    /// ends.
     pub snippet: String,
+    /// Where the hit stands in [`snippet`](SearchHit::snippet), in bytes:
+    /// `&hit.snippet[hit.snippet_match.clone()]` is the text to set apart. For
+    /// a hit cut at 100 chars it runs to the end of the snippet.
+    pub snippet_match: std::ops::Range<usize>,
     /// Whether the hit was found through a ruby reading, so the text in its
     /// range need not contain the query. The range is then the whole base,
     /// which may be longer or shorter than the query, and a small kana in the
@@ -866,12 +877,32 @@ fn make_hit(
     } else {
         (orig_end + 20).min(plain.len())
     };
+    let mut snippet = String::new();
+    let (mut match_start, mut match_end) = (0, 0);
+    for (at, &c) in (snip_lo..).zip(&plain[snip_lo..snip_hi]) {
+        if at == orig_start {
+            match_start = snippet.len();
+        }
+        snippet.push(if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            ' '
+        } else {
+            c
+        });
+        if at < orig_end {
+            match_end = snippet.len();
+        }
+    }
+    // 幅の無い当たりが本文の終わりにあると、上の繰り返しはその位置を通らない。
+    if orig_start >= snip_hi {
+        match_start = snippet.len();
+    }
     SearchHit {
         range: ChapterRange::new(
             chapter_index,
             TextRange::new(CharOffset::new(orig_start), CharOffset::new(orig_end)),
         ),
-        snippet: plain[snip_lo..snip_hi].iter().collect(),
+        snippet,
+        snippet_match: match_start..match_end,
         in_reading,
         visibility: HitVisibility::NotChecked,
     }
@@ -1226,6 +1257,7 @@ mod tests {
                 TextRange::new(CharOffset::new(offset), CharOffset::new(offset + len)),
             ),
             snippet: String::new(),
+            snippet_match: 0..0,
             in_reading: false,
             visibility: HitVisibility::NotChecked,
         };
@@ -1276,6 +1308,35 @@ mod tests {
 
     fn in_text(texts: &[&str]) -> Vec<(String, bool)> {
         texts.iter().map(|t| (t.to_string(), false)).collect()
+    }
+
+    /// 抜き出しは 1 行で、当たった字の範囲を持つ。
+    #[test]
+    fn a_snippet_is_one_line_and_says_where_the_hit_is() {
+        let book = Book::from_html("<p>朝の鳥。</p><p>夕の鳥。</p>", "c.xhtml").unwrap();
+        let hits = search_book(&book, "鳥", &SearchOptions::default()).unwrap();
+        let marked: Vec<_> = hits
+            .iter()
+            .map(|hit| {
+                assert!(
+                    !hit.snippet.contains(['\n', '\r', '\t']),
+                    "{:?}",
+                    hit.snippet
+                );
+                (
+                    hit.snippet_match.start,
+                    &hit.snippet[hit.snippet_match.clone()],
+                )
+            })
+            .collect();
+        assert_eq!(marked, [(6, "鳥"), (19, "鳥")]);
+        assert_eq!(hits[0].snippet, "朝の鳥。 夕の鳥。");
+
+        // 100 字で切った当たりの範囲は、抜き出しの終わりまで。
+        let long = Book::from_html(&format!("<p>前{}後</p>", "a".repeat(150)), "c.xhtml").unwrap();
+        let hits = search_book(&long, &"a".repeat(150), &SearchOptions::default()).unwrap();
+        assert_eq!(hits[0].snippet_match, 3..hits[0].snippet.len());
+        assert_eq!(hits[0].snippet.len(), 3 + 100);
     }
 
     #[test]
@@ -1402,6 +1463,21 @@ mod tests {
         })
         .unwrap();
         assert_eq!((delivered, seen), (1, 1));
+    }
+
+    #[test]
+    fn an_empty_hit_at_the_end_of_the_text_sets_nothing_apart() {
+        let plain: Vec<char> = "朝の鳥".chars().collect();
+        let hit = make_hit(0, &plain, 3, 3, true);
+        assert_eq!(hit.snippet_match, hit.snippet.len()..hit.snippet.len());
+    }
+
+    #[test]
+    fn control_characters_do_not_break_a_snippet_into_lines() {
+        let plain: Vec<char> = "a\u{2028}b\u{2029}c\u{85}d\u{b}e\u{c}鳥".chars().collect();
+        let hit = make_hit(0, &plain, plain.len() - 1, plain.len(), false);
+        assert_eq!(hit.snippet, "a b c d e 鳥");
+        assert_eq!(&hit.snippet[hit.snippet_match.clone()], "鳥");
     }
 
     #[test]
