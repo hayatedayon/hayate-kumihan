@@ -328,6 +328,8 @@ pub(crate) fn parse_chapter_traced(
     let mut blocks: Vec<Block> = Vec::new();
     // <picture><source srcset> candidate for the next <img>.
     let mut picture_source: Option<String> = None;
+    // `media` の無い最初の `source`。画像があるかは、どの画面の読みでもこちらで決める。
+    let mut picture_plain: Option<String> = None;
     let mut cur_tag = "body".to_string();
     let mut cur_class: Option<String> = None;
     // 経路の要素は章の表（`elems`）の行で持つ。`html` と `body` はいつも先頭の 2 行。
@@ -959,16 +961,17 @@ pub(crate) fn parse_chapter_traced(
             "picture" => {
                 if closing {
                     picture_source = None;
+                    picture_plain = None;
                 }
             }
             "source" => {
-                // <picture><source srcset type>: pick the first
-                // source whose type this core can decode and
-                // which carries no media condition (the img
-                // fallback covers conditional sources).
-                if !closing && picture_source.is_none() && stack.iter().any(|o| o.tag == "picture")
-                {
-                    let media_ok = tag_attr(tag, "media").is_none();
+                // `<picture>` の中の、読める種類で `media` の合う最初の `source` を選ぶ。
+                if !closing && picture_plain.is_none() && stack.iter().any(|o| o.tag == "picture") {
+                    // `media` のある `source` は、評価できる読み（組版）でだけ選べる。
+                    let media = tag_attr(tag, "media");
+                    let media_ok = media
+                        .as_deref()
+                        .is_none_or(|query| opts.media.is_some_and(|screen| screen.matches(query)));
                     let type_ok = tag_attr(tag, "type").is_none_or(|t| {
                         matches!(
                             t.trim().to_ascii_lowercase().as_str(),
@@ -981,8 +984,8 @@ pub(crate) fn parse_chapter_traced(
                                 | "image/bmp"
                         )
                     });
-                    if media_ok && type_ok {
-                        picture_source = tag_attr(tag, "srcset")
+                    if type_ok {
+                        let candidate = tag_attr(tag, "srcset")
                             .and_then(|set| srcset_pick(&set))
                             .filter(names_an_image)
                             .or_else(|| {
@@ -990,6 +993,12 @@ pub(crate) fn parse_chapter_traced(
                                     .filter(names_an_image)
                                     .map(Cow::into_owned)
                             });
+                        if media_ok && picture_source.is_none() {
+                            picture_source.clone_from(&candidate);
+                        }
+                        if media.is_none() {
+                            picture_plain = candidate;
+                        }
                     }
                 }
             }
@@ -1001,8 +1010,14 @@ pub(crate) fn parse_chapter_traced(
                             .filter(names_an_image)
                             .map(Cow::into_owned)
                     };
-                    if let Some(src) = picture_source
+                    // `media` のある `source` は、ほかに行き先があるときの差し替えだけにする。
+                    // 画像があるかどうか（本文の字の位置）が、読み方で変わらないようにする。
+                    // 閉じない `picture` で選んだものを、その外の `img` に持ち越さない。
+                    let in_picture = stack.iter().any(|o| o.tag == "picture");
+                    let chosen = picture_source.take().filter(|_| in_picture);
+                    if let Some(src) = picture_plain
                         .take()
+                        .filter(|_| in_picture)
                         .or_else(|| {
                             tag_attr(tag, "srcset")
                                 .and_then(|set| srcset_pick(&set))
@@ -1013,6 +1028,7 @@ pub(crate) fn parse_chapter_traced(
                         .or_else(|| attr("href"))
                         // 読み込みを遅らせる書き方の画像。ほかの行き先が無いときだけ引く。
                         .or_else(|| attr("data-src"))
+                        .map(|plain| chosen.unwrap_or(plain))
                     {
                         let mut ctx = context(&elems, &stack, chapter_href);
                         if opts.build_blocks {

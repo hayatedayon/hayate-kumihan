@@ -105,6 +105,9 @@ pub struct StyleSheet {
     pub(crate) data_urls: HashMap<String, Arc<str>>,
     /// 利用者のスタイルシート。本の CSS と別に 1 回だけ解析し、照合で両方を引く。
     user: Option<std::sync::Arc<StyleSheet>>,
+    /// 本か利用者の CSS に `light-dark(` か `color-scheme` がある。無ければ、カスケードは
+    /// 宣言をその 2 つのためになめない。
+    scheme_words: bool,
 }
 
 /// One `@counter-style` definition.
@@ -224,6 +227,8 @@ mod tier {
 struct Rule {
     selectors: Vec<Selector>,
     decls: Vec<(String, String, bool)>, // (property, value, important)
+    /// `decls` のどれかの値に `light-dark(` がある。
+    light_dark: bool,
     order: usize,
     origin: Origin,
     /// Enclosing `@media` / `@supports` conditions (all must hold).
@@ -1197,10 +1202,8 @@ pub struct ComputedStyle {
     /// 親から引き継ぎ、字形の地域を決めない言語（`en` など）や空の `lang` は外側の値のままにする。
     /// `all` でも消えない。`None` は、本の言語・設定の既定・OS の順に決める。
     pub(crate) han: Option<crate::font_order::HanForm>,
-    /// 要素の言語が、漢字の字形の地域を決めない言語（`en` など）だと分かったか。立つと、欧文と共用の約物
-    /// （“ ” … — など）だけの語を、地域の家族で引かない。漢字の地域（`han`）は外側のままで、内側の
-    /// `lang` が地域を決める言語（`ja` など）なら下りる。空の値や読めない値では変えない。`all` でも消えない。
-    pub(crate) han_off: bool,
+    /// 言語と配色の指定の印。
+    pub(crate) flags: CascadeFlags,
     /// First family from `font-family`, if set (generic names kept).
     pub font_family: Option<String>,
     /// 利用者のシートの `font-family`（継ぐ）。本の指定を使わない設定（`override_css_font_family`）
@@ -1505,7 +1508,7 @@ impl Default for ComputedStyle {
         Self {
             font_size: 16.0,
             han: None,
-            han_off: false,
+            flags: CascadeFlags::default(),
             font_family: None,
             user_font_family: None,
             font_weight: 400,
@@ -1985,6 +1988,7 @@ impl StyleSheet {
 
     fn parse_into(&mut self, css: &str, origin: Origin) {
         let cleaned = strip_comments(css);
+        self.scheme_words |= !matches!(origin, Origin::Ua) && mentions_scheme(&cleaned);
         self.parse_block(&cleaned, origin, 0, &ParseCtx::default());
     }
 
@@ -2061,8 +2065,10 @@ impl StyleSheet {
                 self.relations.record(sel, false);
             }
         }
+        let light_dark = decls.iter().any(|(_, value, _)| has_light_dark(value));
         self.rules.push(Rule {
             selectors,
+            light_dark,
             decls,
             order,
             origin,
@@ -2697,6 +2703,7 @@ impl StyleSheet {
                     } else {
                         tier::INLINE
                     };
+                    let light_dark = has_light_dark(&value);
                     matched.push((
                         tier,
                         0,
@@ -2705,6 +2712,7 @@ impl StyleSheet {
                         i,
                         Cow::Owned(prop),
                         Cow::Owned(value),
+                        light_dark,
                     ));
                 }
             }
@@ -2809,6 +2817,7 @@ impl StyleSheet {
                     rule.order,
                     Cow::Borrowed(prop.as_str()),
                     Cow::Borrowed(value.as_str()),
+                    rule.light_dark && has_light_dark(value),
                 ));
             }
         }
@@ -2831,7 +2840,7 @@ impl StyleSheet {
                 }
             }
         }
-        for (_, _, _, _, _, prop, value) in matched.iter() {
+        for (_, _, _, _, _, prop, value, _) in matched.iter() {
             if let Some(name) = prop.strip_prefix("--") {
                 let key = format!("--{name}");
                 if let Some(slot) = custom.iter_mut().find(|(k, _)| *k == key) {
@@ -2844,6 +2853,8 @@ impl StyleSheet {
         for decl in matched.iter_mut() {
             if decl.6.contains("var(") {
                 decl.6 = Cow::Owned(substitute_vars(&decl.6, &custom, 0));
+                // 置き換えた先の値にある `light-dark(` も解く。
+                decl.7 = has_light_dark(&decl.6);
             }
             if decl.6.contains("env(") {
                 decl.6 = Cow::Owned(substitute_env(&decl.6));
@@ -2862,12 +2873,45 @@ impl StyleSheet {
     ) -> ComputedStyle {
         let mut matched = self.matching_declarations(path, parent, ctx, pseudo);
         let custom = self.cascade_custom_properties(parent, &mut matched);
+        // `light-dark()` は、要素の `color-scheme`（無ければ配色の設定）の側の色に置き換えてから読む。
+        // シートにも `style` 属性（祖先のものも）にも配色の語が無い要素では、宣言をなめない。
+        let inline_mentions = pseudo.is_none()
+            && path
+                .last()
+                .and_then(|e| e.style())
+                .is_some_and(mentions_scheme);
+        let from_inline = inline_mentions || parent.flags.mentions_scheme();
+        let mut scheme = parent.flags.scheme();
+        if from_inline
+            || self.scheme_words
+            || self.user.as_ref().is_some_and(|user| user.scheme_words)
+        {
+            // 紙の地はアプリが塗るので、文書全体の配色はいつも設定に従う。`html` 要素の
+            // `color-scheme` は読まず、その内側の要素に書いたものだけが効く。
+            let root = pseudo.is_none() && path.last().is_some_and(|elem| elem.tag == "html");
+            if !root {
+                scheme = matched
+                    .iter()
+                    .rev()
+                    .filter(|decl| decl.5 == "color-scheme")
+                    .find_map(|decl| SchemeProperty::parse(&decl.6, scheme))
+                    .unwrap_or(scheme);
+            }
+            let side = scheme.side(ctx);
+            // 色を書けない性質の `light-dark()` は、読めない値として宣言ごと捨てる。
+            matched.retain(|decl| !decl.7 || takes_a_colour(&decl.5));
+            for decl in matched.iter_mut().filter(|decl| decl.7) {
+                if let Some(value) = resolve_light_dark(&decl.6, side) {
+                    decl.6 = Cow::Owned(value);
+                }
+            }
+        }
 
         // `lh` resolves against the element's own line-height:
         // the cascaded declaration when present, else inherited.
         let mut ctx_owned = *ctx;
         ctx_owned.line_height = parent.line_height.unwrap_or(ctx.line_height);
-        for (_, _, _, _, _, prop, value) in &matched {
+        for (_, _, _, _, _, prop, value, _) in &matched {
             if prop == "line-height" {
                 if let Ok(n) = value.trim().parse::<f32>() {
                     ctx_owned.line_height = n.clamp(0.5, 10.0);
@@ -2880,16 +2924,18 @@ impl StyleSheet {
         if pseudo.is_none() && path.last().is_some_and(|elem| elem.tag == "math") {
             style.display = Display::Inline;
         }
+        style.flags.set_scheme(scheme);
+        style.flags.set_mentions_scheme(from_inline);
         style.custom_properties = custom;
         if pseudo.is_none() {
             if let Some(elem) = path.last() {
                 if let Some(han) = element_han_form(elem) {
                     style.han = Some(han);
-                    style.han_off = false;
+                    style.flags.set_han_off(false);
                 } else if own_lang_attr(elem)
                     .is_some_and(crate::font_order::HanForm::names_other_language)
                 {
-                    style.han_off = true;
+                    style.flags.set_han_off(true);
                 }
             }
         }
@@ -2899,7 +2945,7 @@ impl StyleSheet {
             parent.font_size
         };
         // font-size first: other em lengths resolve against it.
-        for &(tier, _, _, _, _, ref prop, ref value) in &matched {
+        for &(tier, _, _, _, _, ref prop, ref value, _) in &matched {
             if prop == "font-size" {
                 if let Some(kw) = wide::parse(value) {
                     // `revert` は UA の `font-size` を引く。UA に無ければ `unset`。
@@ -2938,7 +2984,7 @@ impl StyleSheet {
             text_indent: Some(0.0),
             ..ComputedStyle::default()
         };
-        for (tier, _, _, _, _, prop, value) in &matched {
+        for (tier, _, _, _, _, prop, value, _) in &matched {
             let prop: &str = prop.as_ref();
             let from_user = matches!(*tier, tier::USER | tier::USER_IMPORTANT)
                 && matches!(prop, "font-family" | "font");
@@ -3094,7 +3140,7 @@ impl ComputedStyle {
     }
 }
 
-/// カスケードで勝つ順の鍵（層・詳細度など）と、プロパティ名・値。
+/// カスケードで勝つ順の鍵（層・詳細度など）と、プロパティ名・値、値に `light-dark(` があるかの印。
 type MatchedDecl<'a> = (
     u8,
     i64,
@@ -3103,6 +3149,7 @@ type MatchedDecl<'a> = (
     usize,
     Cow<'a, str>,
     Cow<'a, str>,
+    bool,
 );
 
 /// 宣言を適用するときに、プロパティによらず使う値。
@@ -3142,8 +3189,8 @@ fn apply_declaration(style: &mut ComputedStyle, prop: &str, v: &str, env: &DeclE
 fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
     ComputedStyle {
         font_size: parent.font_size,
+        flags: parent.flags,
         han: parent.han,
-        han_off: parent.han_off,
         font_family: parent.font_family.clone(),
         user_font_family: parent.user_font_family.clone(),
         font_weight: parent.font_weight,
@@ -3211,6 +3258,222 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         list_style_position: parent.list_style_position,
         ruby_align: parent.ruby_align,
         ..ComputedStyle::default()
+    }
+}
+
+/// `css` に `light-dark(` か `color-scheme` があるか（大文字小文字は問わない）。確保しない。
+fn mentions_scheme(css: &str) -> bool {
+    has_light_dark(css)
+        || css
+            .as_bytes()
+            .windows(12)
+            .any(|w| w.eq_ignore_ascii_case(b"color-scheme"))
+}
+
+/// 1 つの値の中で解く `light-dark(` の数の上限。超える値は置き換えない（入れ子の深さもこれ以下になる）。
+const MAX_LIGHT_DARK: usize = 64;
+
+/// 値に色を書ける性質か（カスタムプロパティを含む）。
+fn takes_a_colour(prop: &str) -> bool {
+    let prop = ["-webkit-", "-epub-"]
+        .iter()
+        .find_map(|prefix| prop.strip_prefix(prefix))
+        .unwrap_or(prop);
+    if prop.starts_with("--") || prop.ends_with("color") {
+        return true;
+    }
+    if prop.starts_with("border") {
+        return !["width", "style", "radius", "collapse", "spacing"]
+            .iter()
+            .any(|end| prop.ends_with(end));
+    }
+    matches!(
+        prop,
+        "background"
+            | "background-image"
+            | "outline"
+            | "text-decoration"
+            | "text-emphasis"
+            | "column-rule"
+            | "box-shadow"
+            | "text-shadow"
+            | "filter"
+            | "backdrop-filter"
+            | "mask"
+            | "mask-image"
+    )
+}
+
+/// `value` に `light-dark(` があるか（大文字小文字は問わない）。確保しない。
+fn has_light_dark(value: &str) -> bool {
+    value
+        .as_bytes()
+        .windows(11)
+        .any(|w| w.eq_ignore_ascii_case(b"light-dark("))
+}
+
+/// `value` の中の `light-dark(明るい色, 暗い色)` を、`scheme` の側の色にした値。無ければ `None`。
+/// 引用符の中の字は変えない。引数が 2 つでないものは、そのまま残す（値の検査で捨てる）。
+/// 入れ子は、内側から 1 回のなめで解く。
+pub(crate) fn resolve_light_dark(value: &str, scheme: crate::ColorScheme) -> Option<String> {
+    if !has_light_dark(value) {
+        return None;
+    }
+    /// 開いている `light-dark(`。位置は `out` の中のバイト位置。
+    struct Function {
+        start: usize,
+        args: usize,
+        comma: usize,
+        commas: usize,
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut open: Vec<Option<Function>> = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut functions = 0usize;
+    let mut changed = false;
+    for c in value.chars() {
+        if let Some(q) = quote {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' => {
+                let head = out.len().checked_sub(10).filter(|&start| {
+                    out.as_bytes()[start..].eq_ignore_ascii_case(b"light-dark")
+                        && !out.as_bytes()[..start]
+                            .last()
+                            .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                });
+                if head.is_some() {
+                    functions += 1;
+                    if functions > MAX_LIGHT_DARK {
+                        return None;
+                    }
+                }
+                open.push(head.map(|start| Function {
+                    start,
+                    args: out.len() + 1,
+                    comma: 0,
+                    commas: 0,
+                }));
+            }
+            ',' => {
+                if let Some(Some(function)) = open.last_mut() {
+                    function.commas += 1;
+                    function.comma = out.len();
+                }
+            }
+            ')' => {
+                if let Some(Some(function)) = open.pop() {
+                    if function.commas == 1 {
+                        let side = match scheme {
+                            crate::ColorScheme::Light => &out[function.args..function.comma],
+                            crate::ColorScheme::Dark => &out[function.comma + 1..],
+                        };
+                        let side = side.trim().to_string();
+                        out.truncate(function.start);
+                        out.push_str(&side);
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    changed.then_some(out)
+}
+
+/// 1 バイトに詰めた印。
+///
+/// - 要素の言語が、漢字の字形の地域を決めない言語（`en` など）だと分かったか（`han_off`）。立つと、欧文と
+///   共用の約物（“ ” … — など）だけの語を、地域の家族で引かない。漢字の地域（`han`）は外側のままで、
+///   内側の `lang` が地域を決める言語（`ja` など）なら下りる。空の値や読めない値では変えない。
+/// - CSS の `color-scheme`。`light-dark()` が取る側を決める。
+///
+/// どちらも継ぎ、`all` でも `han_off` は消えない。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CascadeFlags(u8);
+
+impl CascadeFlags {
+    const HAN_OFF: u8 = 1;
+    /// 祖先か自分の `style` 属性に配色の語がある。継いだカスタムプロパティに残るので、子もなめる。
+    const MENTIONS_SCHEME: u8 = 8;
+
+    fn mentions_scheme(self) -> bool {
+        self.0 & Self::MENTIONS_SCHEME != 0
+    }
+
+    fn set_mentions_scheme(&mut self, mentions: bool) {
+        self.0 = (self.0 & !Self::MENTIONS_SCHEME) | (u8::from(mentions) << 3);
+    }
+
+    pub(crate) fn han_off(self) -> bool {
+        self.0 & Self::HAN_OFF != 0
+    }
+
+    fn set_han_off(&mut self, off: bool) {
+        self.0 = (self.0 & !Self::HAN_OFF) | u8::from(off);
+    }
+
+    fn scheme(self) -> SchemeProperty {
+        match (self.0 >> 1) & 3 {
+            1 => SchemeProperty::Light,
+            2 => SchemeProperty::Dark,
+            _ => SchemeProperty::Normal,
+        }
+    }
+
+    fn set_scheme(&mut self, scheme: SchemeProperty) {
+        self.0 = (self.0 & !0b110) | ((scheme as u8) << 1);
+    }
+}
+
+/// 要素の CSS `color-scheme`。継ぐ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SchemeProperty {
+    /// どこにも書かれていないか、`normal`、両方の配色を挙げた値。設定の側。
+    #[default]
+    Normal,
+    Light,
+    Dark,
+}
+
+impl SchemeProperty {
+    /// `color-scheme` の値を読む。空の値は `None`。
+    fn parse(value: &str, parent: Self) -> Option<Self> {
+        let value = value.trim().to_ascii_lowercase();
+        match value.as_str() {
+            "" => return None,
+            "inherit" | "unset" => return Some(parent),
+            "initial" | "revert" | "revert-layer" => return Some(Self::Normal),
+            _ => {}
+        }
+        let has = |name| value.split_ascii_whitespace().any(|token| token == name);
+        Some(match (has("light"), has("dark")) {
+            (true, false) => Self::Light,
+            (false, true) => Self::Dark,
+            _ => Self::Normal,
+        })
+    }
+
+    /// `light-dark()` が取る側。
+    fn side(self, ctx: &ResolveContext) -> crate::ColorScheme {
+        match self {
+            Self::Light => crate::ColorScheme::Light,
+            Self::Dark => crate::ColorScheme::Dark,
+            Self::Normal => ctx.color_scheme,
+        }
     }
 }
 
@@ -5120,11 +5383,13 @@ fn apply_all_declaration(
     let keep_custom = style.custom_properties.clone();
     let keep_font = style.font_size;
     let keep_han = style.han;
-    let keep_han_off = style.han_off;
+    let mut keep_flags = CascadeFlags::default();
+    keep_flags.set_han_off(style.flags.han_off());
+    keep_flags.set_mentions_scheme(style.flags.mentions_scheme());
     *style = ComputedStyle {
         font_size: keep_font,
         han: keep_han,
-        han_off: keep_han_off,
+        flags: keep_flags,
         custom_properties: keep_custom,
         ..ComputedStyle::default()
     };
@@ -7263,6 +7528,16 @@ fn parse_tracks(v: &str, em: f32, ctx: &ResolveContext) -> Vec<TrackSize> {
 /// `update` (fast). Unknown features make that query false,
 /// per spec.
 pub(crate) fn eval_media_query(query: &str, width: f32, height: f32) -> bool {
+    eval_media_in(query, width, height, crate::ColorScheme::Light)
+}
+
+/// [`eval_media_query`] の、配色を指定する形。
+pub(crate) fn eval_media_in(
+    query: &str,
+    width: f32,
+    height: f32,
+    color_scheme: crate::ColorScheme,
+) -> bool {
     eval_media(
         query,
         &ResolveContext {
@@ -7274,7 +7549,7 @@ pub(crate) fn eval_media_query(query: &str, width: f32, height: f32) -> bool {
             line_height: 1.8,
             root_line_height: 1.8,
             abs_scale: 1.0,
-            color_scheme: crate::ColorScheme::Light,
+            color_scheme,
             match_work: None,
         },
     )

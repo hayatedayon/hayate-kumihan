@@ -25,6 +25,7 @@ pub(crate) fn trace_origins(xhtml: &str, chapter_href: &str) -> (String, Vec<Ori
                 build_blocks: false,
                 mark_headings: false,
                 keep_blocks: false,
+                media: None,
             },
             Some(&mut runs),
         );
@@ -46,6 +47,7 @@ pub(crate) fn plain_text_of_markup(xhtml: &str, href: &str) -> String {
                 build_blocks: false,
                 mark_headings: false,
                 keep_blocks: false,
+                media: None,
             },
         )
         .plain_text
@@ -64,6 +66,7 @@ pub(crate) fn plain_text_and_blocks(xhtml: &str, href: &str) -> (String, Vec<Blo
             build_blocks: false,
             mark_headings: false,
             keep_blocks: true,
+            media: None,
         },
     );
     (parsed.plain_text, parsed.blocks)
@@ -87,6 +90,23 @@ pub(crate) struct ParseChapterOpts {
     pub(super) mark_headings: bool,
     /// `build_blocks` が false でも、行内の並びを持つ塊を返す（要素の表と文脈は作らない）。
     pub(super) keep_blocks: bool,
+    /// `<picture>` の `source` の `media` を評価する画面。`None` は、`media` のある
+    /// `source` を選ばない。
+    pub(super) media: Option<MediaTarget>,
+}
+
+/// `media` を評価する画面の大きさと配色。
+#[derive(Clone, Copy)]
+pub(crate) struct MediaTarget {
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) color_scheme: crate::ColorScheme,
+}
+
+impl MediaTarget {
+    pub(super) fn matches(self, query: &str) -> bool {
+        crate::css::eval_media_in(query, self.width, self.height, self.color_scheme)
+    }
 }
 
 /// 見出し（`h1`〜`h3`）の開きタグごとの、下ごしらえした字の中のバイト位置と、その見出しの
@@ -103,18 +123,31 @@ pub(crate) fn heading_positions(xhtml: &str, chapter_href: &str) -> Vec<(usize, 
                 build_blocks: false,
                 mark_headings: true,
                 keep_blocks: false,
+                media: None,
             },
         )
         .headings
     })
 }
 
-/// 組版用にブロックと章内アンカーだけを抽出する。
-/// スタイルシートが要求する要素関係だけを構築し、本文文字列や意味情報の生成を省く。
+/// [`parse_blocks_for_screen`] の、画面を指定しない形。
+#[cfg(test)]
 pub(crate) fn parse_blocks_for_layout(
     xhtml: &str,
     chapter_href: &str,
     relations: crate::css::SelectorRelations,
+) -> (Vec<Block>, ElemTable, HashMap<String, usize>) {
+    parse_blocks_for_screen(xhtml, chapter_href, relations, None)
+}
+
+/// 組版用にブロックと章内アンカーだけを抽出する。
+/// スタイルシートが要求する要素関係だけを構築し、本文文字列や意味情報の生成を省く。
+/// `<picture>` の `source` の `media` は `media` の画面で選ぶ。
+pub(crate) fn parse_blocks_for_screen(
+    xhtml: &str,
+    chapter_href: &str,
+    relations: crate::css::SelectorRelations,
+    media: Option<MediaTarget>,
 ) -> (Vec<Block>, ElemTable, HashMap<String, usize>) {
     let parsed = parse_chapter_inner(
         xhtml,
@@ -126,6 +159,7 @@ pub(crate) fn parse_blocks_for_layout(
             build_blocks: true,
             mark_headings: false,
             keep_blocks: false,
+            media,
         },
     );
     (parsed.blocks, parsed.elems, parsed.anchors)
@@ -146,6 +180,7 @@ pub(crate) fn parse_chapter_anchors(xhtml: &str, chapter_href: &str) -> HashMap<
             build_blocks: false,
             mark_headings: false,
             keep_blocks: false,
+            media: None,
         },
     )
     .anchors
@@ -180,6 +215,7 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                     build_blocks: true,
                     mark_headings: false,
                     keep_blocks: false,
+                    media: None,
                 },
             )
         },
@@ -210,6 +246,7 @@ pub(crate) fn parse_chapter_without_relations(xhtml: &str, chapter_href: &str) -
                     build_blocks: true,
                     mark_headings: false,
                     keep_blocks: false,
+                    media: None,
                 },
             )
         },

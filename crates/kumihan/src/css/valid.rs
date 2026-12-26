@@ -645,6 +645,14 @@ fn length_free_angle(token: &str) -> bool {
 /// 色として読める値か。`currentcolor` と `transparent`、色の関数（読めない色空間のものも）を含む。
 fn color_ok(value: &str) -> bool {
     let l = value.trim().to_ascii_lowercase();
+    if l.starts_with("light-dark(") {
+        // カスケードは置き換えてから読む。`@supports` はここで、両方の色が読めるかを見る。
+        return [crate::ColorScheme::Light, crate::ColorScheme::Dark]
+            .iter()
+            .all(|&scheme| {
+                crate::css::resolve_light_dark(&l, scheme).is_some_and(|c| color_ok(&c))
+            });
+    }
     parse_color(&l).is_some()
         || l == "currentcolor"
         || [
@@ -659,7 +667,6 @@ fn color_ok(value: &str) -> bool {
             "oklch(",
             "color(",
             "color-mix(",
-            "light-dark(",
         ]
         .iter()
         .any(|prefix| l.starts_with(prefix))

@@ -137,7 +137,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | direction: rtl | 対応済み | text-alignのstart/endを反転して配置 |
 | min/max-width/height、width/height | 対応済み | 表・画像 |
 | border-radius、text-decoration-style、object-fit | 対応済み | 角丸描画、波線・破線・点線・二重線と装飾色・太さ、object-fit/positionの切り抜き・レターボックス |
-| @media / @supports | 対応済み | ページ寸法・向き・縦横比・解像度等で評価。`prefers-color-scheme` は `LayoutSettings::color_scheme`（既定は light）で答える。supportsは実装済みプロパティで判定 |
+| @media / @supports | 対応済み | ページ寸法・向き・縦横比・解像度等で評価。`prefers-color-scheme` は `LayoutSettings::color_scheme`（既定は light）で答える。色の `light-dark()` と画像の `picture/source`（`media`）も、この配色に従う。`light-dark()` は配色の設定の側を取る。`html` より内側の要素に `color-scheme: light`・`dark` を書くと、その要素と中身はその側になる。紙の地はアプリが塗るので、`html` 要素の `color-scheme` と `<meta name="color-scheme">` は読まない。CSS の仕様では指定の無い要素は明るい側になるが、ここでは設定に合わせる。色を書けない性質の `light-dark()` は、宣言ごと捨てる。`picture` の `source` の `media` は組版だけが評価し（`book_images`・検索・読み上げは `media` の無い候補を使う）、SVG の中の色と `<style>` には配色の置き換えをしない。supportsは実装済みプロパティで判定 |
 | @import・外部url() | 対象外 | 外部取得をしない設計。内部参照のみ |
 | アニメーション/トランジション | 対象外 | 方針としてデータ公開はしない。静的組版では最終状態で表示 |
 | flex/gridレイアウト | 対応済み | flex方向・折り返し・justify/align・grow/shrink・order・gap、gridのfr/%/auto/repeat/minmax・span。縦書き本では軸を転置 |
