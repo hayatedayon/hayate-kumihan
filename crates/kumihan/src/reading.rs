@@ -7,6 +7,7 @@
 use crate::book::{Book, NonLinear};
 use crate::chapter_cache::Admit;
 use crate::display::Page;
+use crate::location::{pages_among, PageBounds};
 use crate::{BookPosition, ChapterRange, CharOffset, TextRange, WritingMode};
 
 // ---------------------------------------------------------------- spread
@@ -320,27 +321,13 @@ pub struct PageLabel {
 /// page-list where declared (numeric labels increment across
 /// unlisted pages), sequential numbers elsewhere.
 pub fn page_labels(book: &Book, pages: &[Page]) -> Vec<PageLabel> {
-    crate::book::guarded_default(|| {
-        labels_of(
-            book,
-            pages
-                .iter()
-                .map(|page| (page.chapter_index, page.char_start, page.char_end)),
-            |position| {
-                position
-                    .page_in(pages)
-                    .filter(|&i| pages[i].chapter_index == position.chapter_index)
-            },
-        )
-    })
+    crate::book::guarded_default(|| labels_of(book, pages.iter().map(PageBounds::of)))
 }
 
-/// [`page_labels`] の中身。ページは章・始まり・終わりの並びで受け取り、`page_of` は位置の章の
-/// ページのうち、位置を持つものの番号を返す。ページ割りの記録からも引く。
+/// [`page_labels`] の中身。ページは境の並びで受け取る。ページ割りの記録からも引く。
 pub(crate) fn labels_of(
     book: &Book,
-    pages: impl Iterator<Item = (usize, CharOffset, CharOffset)>,
-    page_of: impl Fn(BookPosition) -> Option<usize>,
+    pages: impl Iterator<Item = PageBounds> + Clone,
 ) -> Vec<PageLabel> {
     // (chapter, offset, label) in document order.
     let mut breaks: Vec<(usize, CharOffset, String)> = book
@@ -355,23 +342,24 @@ pub(crate) fn labels_of(
         })
         .collect();
     breaks.sort_by_key(|(chapter, offset, _)| (*chapter, *offset));
+    let places: Vec<_> = breaks
+        .iter()
+        .map(|(chapter, offset, _)| (*chapter, *offset))
+        .collect();
+    let break_pages = pages_among(&places, pages.clone());
 
     pages
         .enumerate()
-        .map(|(page_index, (page_chapter, page_start, page_stop))| {
+        .map(|(page_index, page)| {
             // Latest break at or before this page's last char.
-            let page_end = page_stop.saturating_sub(1).max(page_start);
-            let applicable = breaks
-                .iter()
-                .enumerate()
-                .rfind(|(_, (chapter, offset, _))| (*chapter, *offset) <= (page_chapter, page_end));
-            match applicable {
-                Some((break_index, (_, _, print))) => {
+            let page_end = page.end.saturating_sub(1).max(page.start);
+            let before = places.partition_point(|&at| at <= (page.chapter_index, page_end));
+            match before.checked_sub(1) {
+                Some(break_index) => {
                     // Pages since the break's own page increment
                     // a trailing number in the print label.
-                    let (chapter, offset, _) = &breaks[break_index];
-                    let break_page = page_of(BookPosition::new(*chapter, *offset));
-                    let delta = break_page.map(|bp| page_index.saturating_sub(bp));
+                    let print = &breaks[break_index].2;
+                    let delta = break_pages[break_index].map(|bp| page_index.saturating_sub(bp));
                     let label = match delta {
                         Some(0) | None => print.clone(),
                         Some(delta) => increment_label(print, delta)
@@ -733,6 +721,91 @@ mod tests {
             assert_eq!(book.position_at_fraction(high), at(2, 10));
         }
         assert_eq!(Book::default().position_at_fraction(0.5), at(0, 0));
+    }
+
+    /// The labels as they were worked out one page at a time: the list of
+    /// breaks read from its end for every page, and the page of the break
+    /// searched again each time.
+    fn labels_one_page_at_a_time(book: &Book, pages: &[Page]) -> Vec<(String, Option<String>)> {
+        let mut breaks: Vec<(usize, CharOffset, String)> = book
+            .page_list
+            .iter()
+            .filter_map(|e| {
+                let offset = e.char_offset.unwrap_or(CharOffset::new(0));
+                Some((e.chapter_index?, offset, e.label.clone()))
+            })
+            .collect();
+        breaks.sort_by_key(|(chapter, offset, _)| (*chapter, *offset));
+        pages
+            .iter()
+            .enumerate()
+            .map(|(index, page)| {
+                let last = page.char_end.saturating_sub(1).max(page.char_start);
+                let found = breaks
+                    .iter()
+                    .rfind(|(c, o, _)| (*c, *o) <= (page.chapter_index, last));
+                let Some((chapter, offset, print)) = found else {
+                    return ((index + 1).to_string(), None);
+                };
+                let label = match BookPosition::new(*chapter, *offset)
+                    .page_in(pages)
+                    .filter(|&i| pages[i].chapter_index == *chapter)
+                    .map(|at| index.saturating_sub(at))
+                {
+                    Some(0) | None => print.clone(),
+                    Some(delta) => {
+                        increment_label(print, delta).unwrap_or_else(|| (index + 1).to_string())
+                    }
+                };
+                (label, Some(print.clone()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn page_labels_are_those_worked_out_one_page_at_a_time() {
+        let book = book_with_chapters(&["あいうえおかきくけこ"]);
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        for round in 0..4_000 {
+            let mut pages: Vec<Page> = (0..next(12))
+                .map(|_| {
+                    let start = next(20);
+                    page(next(3), start, start + next(5))
+                })
+                .collect();
+            // Half of the rounds have the pages in book order, as a layout does.
+            if round % 2 == 0 {
+                pages.sort_by_key(|p| (p.chapter_index, p.char_start, p.char_end));
+            }
+            let mut book = book.clone();
+            book.page_list = (0..next(10))
+                .map(|n| TocEntry {
+                    label: if next(4) == 0 {
+                        format!("p{n}x")
+                    } else {
+                        format!("{}", next(90))
+                    },
+                    chapter_index: (next(8) != 0).then(|| next(3)),
+                    char_offset: (next(8) != 0).then(|| CharOffset::new(next(24))),
+                    ..Default::default()
+                })
+                .collect();
+            let labels: Vec<_> = page_labels(&book, &pages)
+                .into_iter()
+                .map(|l| (l.label, l.print_label))
+                .collect();
+            assert_eq!(
+                labels,
+                labels_one_page_at_a_time(&book, &pages),
+                "round {round}"
+            );
+        }
     }
 
     #[test]

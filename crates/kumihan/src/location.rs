@@ -2,6 +2,7 @@
 
 use crate::book::Book;
 use crate::display::Page;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::ops::{Add, AddAssign};
 
@@ -484,12 +485,7 @@ impl BookPosition {
     /// that same offset, the position is found on the page with text, and the
     /// page without text is found only by its index.
     pub fn page_in(&self, pages: &[Page]) -> Option<usize> {
-        self.page_among(pages.iter().map(|page| PageBounds {
-            chapter_index: page.chapter_index,
-            start: page.char_start,
-            end: page.char_end,
-            has_text: page.char_start < page.char_end || page.has_text(),
-        }))
+        self.page_among(pages.iter().map(PageBounds::of))
     }
 
     /// The index of the page that holds this position, given each page's
@@ -538,6 +534,66 @@ pub(crate) struct PageBounds {
     pub(crate) start: CharOffset,
     pub(crate) end: CharOffset,
     pub(crate) has_text: bool,
+}
+
+impl PageBounds {
+    pub(crate) fn of(page: &Page) -> Self {
+        PageBounds {
+            chapter_index: page.chapter_index,
+            start: page.char_start,
+            end: page.char_end,
+            has_text: page.char_start < page.char_end || page.has_text(),
+        }
+    }
+}
+
+/// What [`BookPosition::page_among`] answers for each of `positions`, given as
+/// chapter and offset, with one pass over the pages. The pages may be in any
+/// order.
+pub(crate) fn pages_among(
+    positions: &[(usize, CharOffset)],
+    bounds: impl Iterator<Item = PageBounds>,
+) -> Vec<Option<usize>> {
+    let mut answers = vec![None; positions.len()];
+    let mut waiting: BTreeSet<(usize, CharOffset, usize)> = positions
+        .iter()
+        .enumerate()
+        .map(|(n, &(chapter, offset))| (chapter, offset, n))
+        .collect();
+    // The first page without text at a place, and for a chapter its last page
+    // and its last page with text.
+    let mut sitting: HashMap<(usize, CharOffset), usize> = HashMap::new();
+    let mut last: HashMap<usize, (usize, Option<usize>)> = HashMap::new();
+    for (i, page) in bounds.enumerate() {
+        let chapter = page.chapter_index;
+        let seen = last.entry(chapter).or_insert((i, None));
+        seen.0 = i;
+        if !page.has_text {
+            sitting.entry((chapter, page.start)).or_insert(i);
+            continue;
+        }
+        seen.1 = Some(i);
+        // Every position still waiting that is before the end of this page is
+        // on it, or before it.
+        let end = page.end.max(page.start + 1);
+        let before_end = (chapter, CharOffset::new(0), 0)..(chapter, end, 0);
+        let found: Vec<_> = waiting.range(before_end).copied().collect();
+        for key @ (_, offset, n) in found {
+            waiting.remove(&key);
+            answers[n] = if offset >= page.start {
+                Some(i)
+            } else {
+                Some(sitting.get(&(chapter, offset)).copied().unwrap_or(i))
+            };
+        }
+    }
+    for (chapter, offset, n) in waiting {
+        answers[n] = sitting
+            .get(&(chapter, offset))
+            .copied()
+            .or_else(|| last.get(&chapter).map(|&(any, text)| text.unwrap_or(any)));
+    }
+    answers
 }
 
 #[cfg(test)]

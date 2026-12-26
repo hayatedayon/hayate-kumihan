@@ -733,16 +733,7 @@ impl PaginationCache {
     /// these boundaries were made from. `book` is the book of the cache.
     pub fn page_labels(&self, book: &Book) -> Vec<PageLabel> {
         crate::book::guarded_default(|| {
-            reading::labels_of(
-                book,
-                self.pages
-                    .iter()
-                    .map(|p| (p.chapter_index, p.char_start, p.char_end)),
-                |position| {
-                    let page = self.page_for_position(position)?;
-                    (self.pages[page].chapter_index == position.chapter_index).then_some(page)
-                },
-            )
+            reading::labels_of(book, self.pages.iter().map(CachedPage::bounds))
         })
     }
 
