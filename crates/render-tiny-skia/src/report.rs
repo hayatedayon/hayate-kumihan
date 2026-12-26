@@ -102,8 +102,8 @@ impl RenderOptions {
 
     /// Draw only this part of the page, into a pixmap of its size. Where the
     /// window reaches past the page, the pixmap is transparent.
-    pub fn with_window(mut self, window: PixelRect) -> Self {
-        self.window = Some(window);
+    pub fn with_window(mut self, window: impl Into<Option<PixelRect>>) -> Self {
+        self.window = window.into();
         self
     }
 

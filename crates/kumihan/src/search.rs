@@ -195,6 +195,15 @@ pub struct SearchOptions {
     pub skip_hidden: bool,
 }
 
+impl SearchOptions {
+    /// These options with [`chapter_end`](SearchOptions::chapter_end) set.
+    #[must_use]
+    pub fn with_chapter_end(mut self, value: impl Into<Option<usize>>) -> Self {
+        self.chapter_end = value.into();
+        self
+    }
+}
+
 impl Default for SearchOptions {
     fn default() -> Self {
         SearchOptions {

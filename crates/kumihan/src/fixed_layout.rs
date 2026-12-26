@@ -65,6 +65,15 @@ pub struct FixedSpreadOptions {
     pub direction: Option<SpreadDirection>,
 }
 
+impl FixedSpreadOptions {
+    /// These options with [`direction`](FixedSpreadOptions::direction) set.
+    #[must_use]
+    pub fn with_direction(mut self, value: impl Into<Option<SpreadDirection>>) -> Self {
+        self.direction = value.into();
+        self
+    }
+}
+
 impl Default for FixedSpreadOptions {
     fn default() -> Self {
         Self {

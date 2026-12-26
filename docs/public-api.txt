@@ -277,34 +277,34 @@ LayoutEnvironmentKey | struct | (_)
 LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, margin: Option<f32>, margin_top: Option<f32>, margin_right: Option<f32>, margin_bottom: Option<f32>, margin_left: Option<f32>, first_page_side: Option<PageSide>, max_line_length: Option<f32>, font_size: f32, font_family: String, override_css_font_family: bool, latin_font_family: Option<String>, generic_families: BTreeMap<GenericFamily, Vec<String>>, line_pitch: Option<f32>, ruby_scale: f32, ruby_visible: bool, letter_spacing: f32, writing_mode: Option<WritingMode>, text_color: Option<Color>, background_color: Option<Color>, color_scheme: ColorScheme, override_css_color: bool, non_linear: NonLinear, user_css: Option<Arc<str>>, default_language: Option<String>, hyphenation: Hyphenation }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     .FORMAT: const u32
-    .with_user_css:fn<impl Into<std::sync::Arc<str>>>(self: Self, css: impl Into) -> Self
+    .with_user_css:fn<impl OptionalText<std::sync::Arc<str>>>(self: Self, css: impl OptionalText) -> Self
     .with_page_width:fn(self: Self, value: f32) -> Self
     .with_page_height:fn(self: Self, value: f32) -> Self
-    .with_margin:fn(self: Self, value: f32) -> Self
-    .with_margin_top:fn(self: Self, value: f32) -> Self
-    .with_margin_right:fn(self: Self, value: f32) -> Self
-    .with_margin_bottom:fn(self: Self, value: f32) -> Self
-    .with_margin_left:fn(self: Self, value: f32) -> Self
-    .with_margins:fn(self: Self, top: f32, right: f32, bottom: f32, left: f32) -> Self
-    .with_first_page_side:fn(self: Self, value: PageSide) -> Self
-    .with_max_line_length:fn(self: Self, value: f32) -> Self
+    .with_margin:fn<impl Into<Option<f32>>>(self: Self, value: impl Into) -> Self
+    .with_margin_top:fn<impl Into<Option<f32>>>(self: Self, value: impl Into) -> Self
+    .with_margin_right:fn<impl Into<Option<f32>>>(self: Self, value: impl Into) -> Self
+    .with_margin_bottom:fn<impl Into<Option<f32>>>(self: Self, value: impl Into) -> Self
+    .with_margin_left:fn<impl Into<Option<f32>>>(self: Self, value: impl Into) -> Self
+    .with_margins:fn<impl Into<Option<f32>>, impl Into<Option<f32>>, impl Into<Option<f32>>, impl Into<Option<f32>>>(self: Self, top: impl Into, right: impl Into, bottom: impl Into, left: impl Into) -> Self
+    .with_first_page_side:fn<impl Into<Option<PageSide>>>(self: Self, value: impl Into) -> Self
+    .with_max_line_length:fn<impl Into<Option<f32>>>(self: Self, value: impl Into) -> Self
     .with_font_size:fn(self: Self, value: f32) -> Self
     .with_font_family:fn<impl Into<String>>(self: Self, value: impl Into) -> Self
     .with_override_css_font_family:fn(self: Self, value: bool) -> Self
-    .with_latin_font_family:fn<impl Into<String>>(self: Self, value: impl Into) -> Self
+    .with_latin_font_family:fn<impl OptionalText<String>>(self: Self, value: impl OptionalText) -> Self
     .with_generic_families:fn(self: Self, value: BTreeMap<GenericFamily, Vec<String>>) -> Self
     .with_generic_family:fn<impl Into<String>, impl IntoIterator<Item = impl Into<String>>>(self: Self, family: GenericFamily, names: impl IntoIterator) -> Self
-    .with_line_pitch:fn(self: Self, value: f32) -> Self
+    .with_line_pitch:fn<impl Into<Option<f32>>>(self: Self, value: impl Into) -> Self
     .with_ruby_scale:fn(self: Self, value: f32) -> Self
     .with_ruby_visible:fn(self: Self, value: bool) -> Self
     .with_letter_spacing:fn(self: Self, value: f32) -> Self
-    .with_writing_mode:fn(self: Self, value: WritingMode) -> Self
-    .with_text_color:fn(self: Self, value: Color) -> Self
-    .with_background_color:fn(self: Self, value: Color) -> Self
+    .with_writing_mode:fn<impl Into<Option<WritingMode>>>(self: Self, value: impl Into) -> Self
+    .with_text_color:fn<impl Into<Option<Color>>>(self: Self, value: impl Into) -> Self
+    .with_background_color:fn<impl Into<Option<Color>>>(self: Self, value: impl Into) -> Self
     .with_override_css_color:fn(self: Self, value: bool) -> Self
     .with_non_linear:fn(self: Self, value: NonLinear) -> Self
     .with_color_scheme:fn(self: Self, value: ColorScheme) -> Self
-    .with_default_language:fn<impl Into<String>>(self: Self, value: impl Into) -> Self
+    .with_default_language:fn<impl OptionalText<String>>(self: Self, value: impl OptionalText) -> Self
     .with_hyphenation:fn(self: Self, value: Hyphenation) -> Self
     .validate:fn(self: &Self) -> Result<()>
     .normalized:fn(self: &Self) -> LayoutSettings
@@ -336,24 +336,25 @@ NonLinear | enum | { OutOfFlow, InFlow }
     .includes:fn(self: Self, chapter: &Chapter) -> bool
 OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<(f32, f32)>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken>, password: Option<String> }
     traits: Clone, Debug, Default
-    .with_rendition_index:fn(self: Self, index: Option<usize>) -> Self
-    .with_prefer_layout:fn(self: Self, layout: Option<String>) -> Self
-    .with_prefer_language:fn(self: Self, language: Option<String>) -> Self
-    .with_prefer_access_mode:fn(self: Self, mode: Option<String>) -> Self
-    .with_viewport:fn(self: Self, viewport: Option<(f32, f32)>) -> Self
-    .with_max_text_bytes:fn(self: Self, bytes: Option<u64>) -> Self
-    .with_max_total_image_bytes:fn(self: Self, bytes: Option<u64>) -> Self
-    .with_max_chapters:fn(self: Self, chapters: Option<usize>) -> Self
-    .with_max_total_chapter_bytes:fn(self: Self, bytes: Option<u64>) -> Self
-    .with_max_total_font_bytes:fn(self: Self, bytes: Option<u64>) -> Self
-    .with_max_cover_bytes:fn(self: Self, bytes: Option<u64>) -> Self
-    .with_password:fn(self: Self, password: Option<String>) -> Self
-    .with_cancel_token:fn(self: Self, token: Option<CancelToken>) -> Self
+    .with_rendition_index:fn<impl Into<Option<usize>>>(self: Self, index: impl Into) -> Self
+    .with_prefer_layout:fn<impl crate::OptionalText<String>>(self: Self, layout: impl OptionalText) -> Self
+    .with_prefer_language:fn<impl crate::OptionalText<String>>(self: Self, language: impl OptionalText) -> Self
+    .with_prefer_access_mode:fn<impl crate::OptionalText<String>>(self: Self, mode: impl OptionalText) -> Self
+    .with_viewport:fn<impl Into<Option<(f32, f32)>>>(self: Self, viewport: impl Into) -> Self
+    .with_max_text_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
+    .with_max_total_image_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
+    .with_max_chapters:fn<impl Into<Option<usize>>>(self: Self, chapters: impl Into) -> Self
+    .with_max_total_chapter_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
+    .with_max_total_font_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
+    .with_max_cover_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
+    .with_password:fn<impl crate::OptionalText<String>>(self: Self, password: impl OptionalText) -> Self
+    .with_cancel_token:fn<impl Into<Option<crate::CancelToken>>>(self: Self, token: impl Into) -> Self
     .open_info:fn<impl AsRef<Path>>(self: &Self, path: impl AsRef) -> Result<BookInfo>
     .open_info_reader:fn<R>(self: &Self, reader: R, format: Format) -> Result<BookInfo>
     .open:fn<impl AsRef<Path>>(self: &Self, path: impl AsRef) -> Result<Book>
     .open_bytes:fn(self: &Self, bytes: &[u8], format: Format) -> Result<Book>
     .open_reader:fn<R>(self: &Self, reader: R, format: Format) -> Result<Book>
+OptionalText | trait | methods: 
 Page | struct | {  ..private }
     traits: Clone, Debug
     .new:fn(width: f32, height: f32) -> Self
@@ -371,7 +372,7 @@ Page | struct | {  ..private }
     .link_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&LinkArea>
     .with_range:fn(self: Self, range: ChapterRange) -> Self
     .with_writing_mode:fn(self: Self, mode: WritingMode) -> Self
-    .with_background:fn(self: Self, color: Option<Color>) -> Self
+    .with_background:fn<impl Into<Option<Color>>>(self: Self, color: impl Into) -> Self
     .push_rect:fn(self: &mut Self, rect: RectPlacement)
     .push_image:fn(self: &mut Self, image: ImagePlacement)
     .set_background:fn(self: &mut Self, color: Option<Color>)
@@ -435,6 +436,7 @@ SearchHit | struct [non_exhaustive] | { range: ChapterRange, snippet: String, in
     .position:fn(self: &Self) -> BookPosition
 SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool, fold_diacritics: bool, whole_words: bool, skip_hidden: bool }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    .with_chapter_end:fn<impl Into<Option<usize>>>(self: Self, value: impl Into) -> Self
 TextRange | struct | {  ..private }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     .new:fn(a: CharOffset, b: CharOffset) -> Self
@@ -531,19 +533,19 @@ book::NonLinear | enum | { OutOfFlow, InFlow }
     .includes:fn(self: Self, chapter: &Chapter) -> bool
 book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<(f32, f32)>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken>, password: Option<String> }
     traits: Clone, Debug, Default
-    .with_rendition_index:fn(self: Self, index: Option<usize>) -> Self
-    .with_prefer_layout:fn(self: Self, layout: Option<String>) -> Self
-    .with_prefer_language:fn(self: Self, language: Option<String>) -> Self
-    .with_prefer_access_mode:fn(self: Self, mode: Option<String>) -> Self
-    .with_viewport:fn(self: Self, viewport: Option<(f32, f32)>) -> Self
-    .with_max_text_bytes:fn(self: Self, bytes: Option<u64>) -> Self
-    .with_max_total_image_bytes:fn(self: Self, bytes: Option<u64>) -> Self
-    .with_max_chapters:fn(self: Self, chapters: Option<usize>) -> Self
-    .with_max_total_chapter_bytes:fn(self: Self, bytes: Option<u64>) -> Self
-    .with_max_total_font_bytes:fn(self: Self, bytes: Option<u64>) -> Self
-    .with_max_cover_bytes:fn(self: Self, bytes: Option<u64>) -> Self
-    .with_password:fn(self: Self, password: Option<String>) -> Self
-    .with_cancel_token:fn(self: Self, token: Option<CancelToken>) -> Self
+    .with_rendition_index:fn<impl Into<Option<usize>>>(self: Self, index: impl Into) -> Self
+    .with_prefer_layout:fn<impl crate::OptionalText<String>>(self: Self, layout: impl OptionalText) -> Self
+    .with_prefer_language:fn<impl crate::OptionalText<String>>(self: Self, language: impl OptionalText) -> Self
+    .with_prefer_access_mode:fn<impl crate::OptionalText<String>>(self: Self, mode: impl OptionalText) -> Self
+    .with_viewport:fn<impl Into<Option<(f32, f32)>>>(self: Self, viewport: impl Into) -> Self
+    .with_max_text_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
+    .with_max_total_image_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
+    .with_max_chapters:fn<impl Into<Option<usize>>>(self: Self, chapters: impl Into) -> Self
+    .with_max_total_chapter_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
+    .with_max_total_font_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
+    .with_max_cover_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
+    .with_password:fn<impl crate::OptionalText<String>>(self: Self, password: impl OptionalText) -> Self
+    .with_cancel_token:fn<impl Into<Option<crate::CancelToken>>>(self: Self, token: impl Into) -> Self
     .open_info:fn<impl AsRef<Path>>(self: &Self, path: impl AsRef) -> Result<BookInfo>
     .open_info_reader:fn<R>(self: &Self, reader: R, format: Format) -> Result<BookInfo>
     .open:fn<impl AsRef<Path>>(self: &Self, path: impl AsRef) -> Result<Book>
@@ -767,7 +769,7 @@ display::Page | struct | {  ..private }
     .link_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&LinkArea>
     .with_range:fn(self: Self, range: ChapterRange) -> Self
     .with_writing_mode:fn(self: Self, mode: WritingMode) -> Self
-    .with_background:fn(self: Self, color: Option<Color>) -> Self
+    .with_background:fn<impl Into<Option<Color>>>(self: Self, color: impl Into) -> Self
     .push_rect:fn(self: &mut Self, rect: RectPlacement)
     .push_image:fn(self: &mut Self, image: ImagePlacement)
     .set_background:fn(self: &mut Self, color: Option<Color>)
@@ -822,6 +824,7 @@ fixed_layout::FixedSpread | struct [non_exhaustive] | { placements: Vec<FixedPag
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 fixed_layout::FixedSpreadOptions | struct [non_exhaustive] | { cover_alone: bool, shifted: bool, direction: Option<SpreadDirection> }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    .with_direction:fn<impl Into<Option<SpreadDirection>>>(self: Self, value: impl Into) -> Self
 fixed_layout::FixedViewMode | enum [non_exhaustive] | { Fit, Width, Scroll }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
 fixed_layout::SpreadThresholds | struct [non_exhaustive] | { both: f32, landscape: f32, portrait: f32 }
@@ -951,6 +954,7 @@ search::SearchHit | struct [non_exhaustive] | { range: ChapterRange, snippet: St
     .position:fn(self: &Self) -> BookPosition
 search::SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool, fold_diacritics: bool, whole_words: bool, skip_hidden: bool }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    .with_chapter_end:fn<impl Into<Option<usize>>>(self: Self, value: impl Into) -> Self
 search::search_book | function | fn(book: &Book, query: &str, options: &SearchOptions) -> Result<Vec<SearchHit>, SearchError>
 search::search_book_each | function | fn(book: &Book, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<usize, SearchError>
 search::search_highlights | function | fn(hits: &[SearchHit], color: Color) -> Vec<Highlight>
@@ -961,6 +965,8 @@ speech::RubyHandling | enum [non_exhaustive] | { Reading, Base }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
 speech::SpeechOptions | struct [non_exhaustive] | { ruby: RubyHandling, max_segment_chars: usize, from: Option<BookPosition>, to: Option<BookPosition>, non_linear: NonLinear, include_hidden: bool }
     traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    .with_from:fn<impl Into<Option<BookPosition>>>(self: Self, value: impl Into) -> Self
+    .with_to:fn<impl Into<Option<BookPosition>>>(self: Self, value: impl Into) -> Self
 speech::SpeechSegment | struct [non_exhaustive] | { range: ChapterRange, text: String, spoken: String, language: Option<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
 speech::Ssml | struct [non_exhaustive] | { text: String, marks: Vec<SsmlMark>, truncated: bool }
@@ -969,6 +975,7 @@ speech::SsmlMark | struct [non_exhaustive] | { name: String, range: ChapterRange
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
 speech::SsmlOptions | struct [non_exhaustive] | { speech: SpeechOptions, marks: bool, sentence_break_ms: u32, language: Option<String> }
     traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    .with_language:fn<impl crate::OptionalText<String>>(self: Self, value: impl OptionalText) -> Self
 speech::book_ssml | function | fn(book: &Book, options: &SsmlOptions) -> Ssml
 speech::chapter_ssml | function | fn(book: &Book, chapter_index: usize, options: &SsmlOptions) -> Ssml
 speech::speech_segments | function | fn(book: &Book, chapter_index: usize, options: &SpeechOptions) -> Vec<SpeechSegment>
@@ -986,7 +993,7 @@ RenderOptions | struct | {  ..private }
     .MAX_EFFECT_BUDGET: const u64
     .new:fn(scale: f32) -> Self
     .with_effect_budget:fn(self: Self, pixels: u64) -> Self
-    .with_window:fn(self: Self, window: PixelRect) -> Self
+    .with_window:fn<impl Into<Option<PixelRect>>>(self: Self, window: impl Into) -> Self
     .scale:fn(self: &Self) -> f32
     .window:fn(self: &Self) -> Option<PixelRect>
     .effect_budget:fn(self: &Self) -> u64

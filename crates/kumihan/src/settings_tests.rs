@@ -239,3 +239,95 @@ fn the_with_methods_make_the_same_settings_as_assignment() {
         ["M"]
     );
 }
+
+/// 指定しないこともできる欄の `with_*` は、値でも `None` でも受け、`None` は指定を外す。
+#[test]
+fn the_with_methods_take_a_value_or_none_for_what_can_be_left_unset() {
+    use crate::{Color, OpenOptions, Page, PageSide};
+    let set = LayoutSettings::default()
+        .with_margin(1.0)
+        .with_margins(1.0, 2.0, 3.0, 4.0)
+        .with_first_page_side(PageSide::Left)
+        .with_max_line_length(300.0)
+        .with_latin_font_family(String::from("A"))
+        .with_line_pitch(30.0)
+        .with_writing_mode(WritingMode::Vertical)
+        .with_text_color(Color::BLACK)
+        .with_background_color(Color::WHITE)
+        .with_user_css("p {}")
+        .with_default_language("ko");
+    let unset = set
+        .with_margin(None)
+        .with_margins(None, None, None, None)
+        .with_first_page_side(None)
+        .with_max_line_length(None)
+        .with_latin_font_family(None)
+        .with_line_pitch(None)
+        .with_writing_mode(None)
+        .with_text_color(None)
+        .with_background_color(None)
+        .with_user_css(None)
+        .with_default_language(None);
+    assert_eq!(unset, LayoutSettings::default());
+    // 欄の型の `Option` は、そのまま渡せる。
+    let saved = Some(String::from("B"));
+    let settings = LayoutSettings::default().with_latin_font_family(saved.clone());
+    assert_eq!(settings.latin_font_family, saved);
+
+    let options = OpenOptions::default()
+        .with_max_chapters(2)
+        .with_viewport((100.0, 200.0))
+        .with_prefer_layout("reflowable")
+        .with_password("secret");
+    assert_eq!(options.max_chapters, Some(2));
+    assert_eq!(options.password.as_deref(), Some("secret"));
+    let options = options.with_max_chapters(None).with_password(None);
+    assert_eq!((options.max_chapters, options.password), (None, None));
+
+    let page = Page::new(10.0, 10.0).with_background(Color::BLACK);
+    assert_eq!(page.background(), Some(Color::BLACK));
+    assert_eq!(page.with_background(None).background(), None);
+}
+
+#[test]
+fn text_setters_take_the_same_types_for_string_and_shared_fields() {
+    let owned = String::from("a");
+    let shared: std::sync::Arc<str> = "a".into();
+    let settings = LayoutSettings::default()
+        .with_latin_font_family(std::sync::Arc::clone(&shared))
+        .with_default_language(&shared)
+        .with_user_css(&owned);
+    assert_eq!(settings.latin_font_family.as_deref(), Some("a"));
+    assert_eq!(settings.default_language.as_deref(), Some("a"));
+    assert_eq!(settings.user_css.as_deref(), Some("a"));
+    let settings = settings.with_user_css(&shared);
+    assert_eq!(settings.user_css.as_deref(), Some("a"));
+}
+
+#[test]
+fn option_fields_of_the_other_options_have_setters() {
+    use crate::fixed_layout::FixedSpreadOptions;
+    use crate::reading::SpreadDirection;
+    let position = crate::BookPosition::new(0, crate::CharOffset::new(1));
+    let speech = crate::speech::SpeechOptions::default()
+        .with_from(position)
+        .with_to(position);
+    assert_eq!((speech.from, speech.to), (Some(position), Some(position)));
+    let speech = speech.with_from(None).with_to(None);
+    assert_eq!(speech, crate::speech::SpeechOptions::default());
+    let ssml = crate::speech::SsmlOptions::default().with_language("en");
+    assert_eq!(ssml.language.as_deref(), Some("en"));
+    assert_eq!(
+        ssml.with_language(None),
+        crate::speech::SsmlOptions::default()
+    );
+    let search = crate::SearchOptions::default().with_chapter_end(3);
+    assert_eq!(search.chapter_end, Some(3));
+    assert_eq!(
+        search.with_chapter_end(None),
+        crate::SearchOptions::default()
+    );
+    let spread = FixedSpreadOptions::default().with_direction(SpreadDirection::RightToLeft);
+    assert_eq!(spread.direction, Some(SpreadDirection::RightToLeft));
+    assert_eq!(spread.with_direction(None), FixedSpreadOptions::default());
+}

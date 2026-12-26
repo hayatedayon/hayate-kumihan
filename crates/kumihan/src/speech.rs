@@ -83,6 +83,22 @@ pub struct SpeechOptions {
     pub include_hidden: bool,
 }
 
+impl SpeechOptions {
+    /// These options with [`from`](SpeechOptions::from) set.
+    #[must_use]
+    pub fn with_from(mut self, value: impl Into<Option<BookPosition>>) -> Self {
+        self.from = value.into();
+        self
+    }
+
+    /// These options with [`to`](SpeechOptions::to) set.
+    #[must_use]
+    pub fn with_to(mut self, value: impl Into<Option<BookPosition>>) -> Self {
+        self.to = value.into();
+        self
+    }
+}
+
 impl Default for SpeechOptions {
     fn default() -> Self {
         Self {
@@ -148,6 +164,17 @@ pub struct SsmlOptions {
     /// takes the language of its first character, so a change of language
     /// inside a sentence is not marked.
     pub language: Option<String>,
+}
+
+impl SsmlOptions {
+    /// These options with [`language`](SsmlOptions::language) set.
+    ///
+    /// Takes the text (see [`OptionalText`](crate::OptionalText)) or `None`.
+    #[must_use]
+    pub fn with_language(mut self, value: impl crate::OptionalText<String>) -> Self {
+        self.language = value.into_option();
+        self
+    }
 }
 
 impl Default for SsmlOptions {
