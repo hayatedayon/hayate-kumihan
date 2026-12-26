@@ -2,7 +2,7 @@
 
 use crate::book::{chapter_plain_text, BookParts, ChapterPart};
 use crate::display::DisplayItem;
-use crate::location::{BookPosition, CharOffset};
+use crate::location::{BookPosition, BookRange, ChapterRange, CharOffset, TextRange};
 use crate::{Engine, LayoutSettings};
 
 fn book(body: &str, vertical: bool) -> crate::Book {
@@ -204,6 +204,90 @@ fn every_position_comes_back_from_its_cfi() {
         let position = BookPosition::new(0, CharOffset::new(offset));
         let cfi = book.cfi_for_position(position).unwrap();
         assert_eq!(book.resolve_cfi(&cfi).unwrap(), position, "{cfi}");
+    }
+}
+
+/// 改行、タブ、続く空白、要素の境、ルビ、`pre`、章の頭と終わりを持つ小さい章。
+const ROUND_TRIP_BODY: &str = "<p>\nhello\nworld\t<b>b\nc</b>\n<i>d</i>  e</p>\
+    <p><ruby>漢\n字<rt>かん\nじ</rt></ruby>\n和\n和 a\r\nb\t\tf</p>\
+    <pre>x\n  y\tz\n</pre><p>g<br/>\nh\n</p>";
+
+/// どの書き口で書いた CFI も、本文のすべての位置と、範囲の始まりと終わりで元の所に戻る。
+#[test]
+fn every_cfi_writer_comes_back_to_the_same_positions() {
+    let book = book(ROUND_TRIP_BODY, false);
+    let chapter = book.chapter_cfi(0).unwrap();
+    let length = chapter_plain_text(&book.chapters[0]).chars().count();
+    let at = CharOffset::new;
+    let here = |o| BookPosition::new(0, at(o));
+    let offset_of = |cfi: &str| book.resolve_cfi(cfi).unwrap().char_offset.get();
+    for offset in 0..=length {
+        for cfi in [
+            chapter.cfi_for(at(offset)),
+            chapter.cfi_with_text(at(offset), 16),
+            chapter.cfi_with_text(at(offset), 0),
+            book.cfi_for_position(here(offset)),
+        ] {
+            let cfi = cfi.unwrap();
+            assert_eq!(offset_of(&cfi), offset, "{cfi}");
+        }
+    }
+    for start in 0..=length {
+        for end in start..=length {
+            let range = TextRange::new(at(start), at(end));
+            let in_book = BookRange::new(here(start), here(end));
+            let in_chapter = ChapterRange::new(0, range);
+            for cfi in [
+                chapter.cfi_for_range(range),
+                chapter.cfi_for_range_with_text(range, 16),
+                chapter.cfi_for_range_with_text(range, 0),
+                book.cfi_for_range(in_book),
+                book.cfi_for_chapter_range(in_chapter),
+            ] {
+                let cfi = cfi.unwrap();
+                let got = book.resolve_cfi_range(&cfi).unwrap();
+                let ends = (got.start().char_offset.get(), got.end().char_offset.get());
+                assert_eq!(ends, (start, end), "{cfi}");
+            }
+        }
+    }
+}
+
+/// 独自のパラメータは、数える改行やタブを指す所にだけ付く。番号は元の文書の数え方のままで、
+/// パラメータを知らない読み手も改行の字の手前と読める。
+#[test]
+fn only_a_counted_break_carries_the_parameter() {
+    let book = book("<p>hello\nworld</p>", false);
+    let chapter = book.chapter_cfi(0).unwrap();
+    let written: Vec<String> = [4, 5, 6]
+        .map(|o| chapter.cfi_for(CharOffset::new(o)).unwrap())
+        .into();
+    assert_eq!(
+        written,
+        [
+            "epubcfi(/6/2!/2/2/1:4)",
+            "epubcfi(/6/2!/2/2/1:5[;vnd.hayate.ws=1])",
+            "epubcfi(/6/2!/2/2/1:6)",
+        ]
+    );
+    let range = TextRange::new(CharOffset::new(5), CharOffset::new(8));
+    assert_eq!(
+        chapter.cfi_for_range(range).unwrap(),
+        "epubcfi(/6/2!/2/2/1,:5[;vnd.hayate.ws=1],:8)"
+    );
+    for (inside, at) in [
+        ("[;vnd.hayate.ws=2]", 5),
+        ("[;vnd.other.thing=x]", 5),
+        ("[;s=b]", 5),
+        ("[hello, world;vnd.hayate.ws=1]", 5),
+        ("[hello, world;s=a]", 5),
+        // 中身もパラメータも無いかっこは、素の番号と同じ。
+        ("[,]", 6),
+        ("", 6),
+    ] {
+        let cfi = format!("epubcfi(/6/2!/2/2/1:5{inside})");
+        let position = book.resolve_cfi(&cfi).unwrap();
+        assert_eq!(position.char_offset.get(), at, "{cfi}");
     }
 }
 

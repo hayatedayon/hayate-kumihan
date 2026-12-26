@@ -115,7 +115,14 @@ impl ChapterCfi {
     /// clamp to the end. `None` if no CFI leads back to the position, which
     /// can happen only in markup nested too deeply.
     ///
-    /// The CFI is the numeric path alone. For a position that is stored, use
+    /// The CFI is the numeric path alone. At a line break or a tab that counts
+    /// as a space of the plain text, it ends in the parameter
+    /// `[;vnd.hayate.ws=1]`, and so does the start of a range CFI there:
+    /// `vnd.hayate.ws` says by which rule white space is counted, and `1` is the
+    /// first one, where such a space counts as the page shows it. It tells the
+    /// CFI from a bare path written when line breaks and tabs did not count.
+    /// Other reading systems can ignore it: the number is the offset in front of
+    /// the character in the document. For a position that is stored, use
     /// [`cfi_with_text`](Self::cfi_with_text).
     pub fn cfi_for(&self, offset: CharOffset) -> Option<String> {
         crate::book::guarded_default(|| {
@@ -260,12 +267,37 @@ impl ChapterPaths {
 
     /// The components of a position.
     fn point(&self, offset: usize) -> Option<Vec<Component>> {
-        self.point_at(offset, false)
+        let mut components = self.point_at(offset, false)?;
+        self.mark_counted_break(&mut components);
+        Some(components)
     }
 
     /// The components of the two ends of a range.
     fn ends(&self, start: usize, end: usize) -> Option<(Vec<Component>, Vec<Component>)> {
-        Some((self.point_at(start, start < end)?, self.point(end)?))
+        let mut first = self.point_at(start, start < end)?;
+        self.mark_counted_break(&mut first);
+        Some((first, self.point_at(end, false)?))
+    }
+
+    /// 本文の空白 1 字に数える改行やタブを指す番号には、独自のパラメータを付ける。かっこの無い
+    /// 番号は、改行とタブを数えなかった版の書いた物と読み、1 字先へ送るため（[`ChapterMap`] の
+    /// `past_unasserted_space`）。
+    ///
+    /// EPUB CFI 1.1 の 3.4 節が範囲の端に禁じているのは side bias（`s`）だけで、独自の
+    /// パラメータを範囲の端に書いてよいかは仕様に書かれていない。知らないパラメータは読み手が
+    /// 無視する（4 節）。
+    fn mark_counted_break(&self, components: &mut [Component]) {
+        let Some(at) = components.iter().position(|c| *c == Component::Indirection) else {
+            return;
+        };
+        if !self.map.follow(&components[at + 1..]).at_break {
+            return;
+        }
+        if let Some(last) = components.last_mut() {
+            if let Component::Offset(offset) = *last {
+                *last = Component::CountedBreak(offset);
+            }
+        }
     }
 
     fn point_at(&self, offset: usize, starts_range: bool) -> Option<Vec<Component>> {
@@ -301,12 +333,18 @@ impl ChapterPaths {
         }
         let context = context_chars.min(64);
         if let Some(last) = point.last_mut() {
-            if let Component::Offset(n) = *last {
-                *last = Component::TextOffset {
-                    offset: n,
-                    before: self.map.text_before(offset, context),
-                    after: self.map.text_after(offset, context),
-                };
+            if let Component::Offset(n) | Component::CountedBreak(n) = *last {
+                let before = self.map.text_before(offset, context);
+                let after = self.map.text_after(offset, context);
+                // 主張が空になる所は、数える改行の印を残す。
+                let marked = matches!(last, Component::CountedBreak(_));
+                if !(marked && Assertion::new(&before, &after).is_empty()) {
+                    *last = Component::TextOffset {
+                        offset: n,
+                        before,
+                        after,
+                    };
+                }
             }
         }
     }
@@ -531,7 +569,13 @@ fn format_range(start: &[Component], end: &[Component]) -> String {
         .iter()
         .zip(end)
         .take_while(|(a, b)| {
-            a == b && !matches!(a, Component::Offset(_) | Component::TextOffset { .. })
+            a == b
+                && !matches!(
+                    a,
+                    Component::Offset(_)
+                        | Component::CountedBreak(_)
+                        | Component::TextOffset { .. }
+                )
         })
         .count();
     // The parent must at least address the spine element so the
@@ -778,6 +822,9 @@ enum Component {
     },
     Indirection,
     Offset(usize),
+    /// 書く時だけの形。数える改行やタブを指す番号（`mark_counted_break`）。読んだ物は、
+    /// 中身の無い [`Component::TextOffset`] になる。
+    CountedBreak(usize),
     /// Character offset with a text assertion: the text
     /// immediately before and after the point.
     TextOffset {
@@ -815,6 +862,11 @@ fn format_components(components: &[Component]) -> String {
             Component::Offset(offset) => {
                 out.push(':');
                 out.push_str(&offset.to_string());
+            }
+            Component::CountedBreak(offset) => {
+                out.push(':');
+                out.push_str(&offset.to_string());
+                out.push_str("[;vnd.hayate.ws=1]");
             }
             Component::TextOffset {
                 offset,
@@ -894,7 +946,7 @@ fn parse_components(s: &str) -> Option<Vec<Component>> {
                 }
                 let assertion = if i < bytes.len() && bytes[i] == b'[' {
                     // Parameters (side bias etc.) are not part of the ID.
-                    let (fields, next) = parse_assertion(s, i)?;
+                    let (fields, _, next) = parse_assertion(s, i)?;
                     i = next;
                     let id = fields.join(",").trim().to_string();
                     if id.is_empty() {
@@ -928,12 +980,13 @@ fn parse_components(s: &str) -> Option<Vec<Component>> {
                 // `[before]` plus `;` parameters (side bias).
                 let mut text_assertion: Option<(String, String)> = None;
                 if i < bytes.len() && bytes[i] == b'[' {
-                    let (fields, next) = parse_assertion(s, i)?;
+                    let (fields, parameters, next) = parse_assertion(s, i)?;
                     i = next;
                     let mut fields = fields.into_iter();
                     let before = fields.next().unwrap_or_default();
                     let after = fields.collect::<Vec<_>>().join(",");
-                    if !(before.is_empty() && after.is_empty()) {
+                    // パラメータのあるかっこは、中身が空でも残す（`past_unasserted_space`）。
+                    if parameters || !(before.is_empty() && after.is_empty()) {
                         text_assertion = Some((before, after));
                     }
                 }
@@ -961,7 +1014,7 @@ fn parse_components(s: &str) -> Option<Vec<Component>> {
                     number(&mut i);
                 }
                 if bytes.get(i) == Some(&b'[') {
-                    let (_, next) = parse_assertion(s, i)?;
+                    let (_, _, next) = parse_assertion(s, i)?;
                     i = next;
                 }
             }
@@ -976,8 +1029,9 @@ fn parse_components(s: &str) -> Option<Vec<Component>> {
 
 /// Parse `[...]` at `start`: the comma-separated values in front of the
 /// parameters, unescaped, and the index just past the closing bracket. Only a
-/// `,` or `;` written without `^` separates.
-fn parse_assertion(s: &str, start: usize) -> Option<(Vec<String>, usize)> {
+/// `,` or `;` written without `^` separates. The middle of the result says
+/// whether the brackets hold parameters.
+fn parse_assertion(s: &str, start: usize) -> Option<(Vec<String>, bool, usize)> {
     let mut fields = vec![String::new()];
     let mut in_parameters = false;
     let mut length = 0usize;
@@ -988,7 +1042,7 @@ fn parse_assertion(s: &str, start: usize) -> Option<(Vec<String>, usize)> {
                 Some((_, escaped)) => escaped,
                 None => break,
             },
-            ']' => return Some((fields, start + 1 + rel + 1)),
+            ']' => return Some((fields, in_parameters, start + 1 + rel + 1)),
             ';' => {
                 in_parameters = true;
                 continue;
@@ -1652,7 +1706,9 @@ impl ChapterMap {
     /// Follow the steps of `content`, and give the offset they lead to.
     fn follow(&self, content: &[Component]) -> Followed {
         let (steps, utf16) = match content.last() {
-            Some(Component::Offset(offset)) => (&content[..content.len() - 1], Some(*offset)),
+            Some(Component::Offset(offset) | Component::CountedBreak(offset)) => {
+                (&content[..content.len() - 1], Some(*offset))
+            }
             Some(Component::TextOffset { offset, .. }) => {
                 (&content[..content.len() - 1], Some(*offset))
             }
@@ -1763,20 +1819,15 @@ impl ChapterMap {
     /// 本文が改行とタブを落としていたころの CFI は、その次の字を改行やタブの番号で書いている。
     ///
     /// 主張があるときは、主張の後ろが空白で始まらないのに解いた位置が空白なら、主張の言う字まで
-    /// 送る。主張が無いときは、番号の指す改行やタブが今の本文で空白 1 字に数えられていれば、
+    /// 送る。かっこの無い番号は、指す改行やタブが今の本文で空白 1 字に数えられていれば、
     /// その 1 字だけ送る。数えない改行やタブ（消えた物、空白の隣の物、`pre` の中の物）なら、
     /// 解いた位置がそのまま次の字になるので送らない。
     fn past_unasserted_space(&self, content: &[Component], located: &Located) -> usize {
         let offset = located.offset;
         let assertion = match content.last() {
-            Some(Component::Offset(_)) => None,
-            Some(Component::TextOffset { before, after, .. }) => {
-                Some(Assertion::new(before, after)).filter(|a| !a.is_empty())
-            }
+            Some(Component::Offset(_)) => return offset + usize::from(located.at_break),
+            Some(Component::TextOffset { before, after, .. }) => Assertion::new(before, after),
             _ => return offset,
-        };
-        let Some(assertion) = assertion else {
-            return offset + usize::from(located.at_break);
         };
         let old = assertion.len() != assertion.split
             && !assertion.after_starts_with_space
@@ -1913,7 +1964,9 @@ fn same_place(a: &[Component], b: &[Component]) -> bool {
     let key = |c: &Component| match c {
         Component::Step { index, .. } => (0, *index),
         Component::Indirection => (1, 0),
-        Component::Offset(offset) | Component::TextOffset { offset, .. } => (2, *offset),
+        Component::Offset(offset)
+        | Component::CountedBreak(offset)
+        | Component::TextOffset { offset, .. } => (2, *offset),
     };
     a.iter().map(key).eq(b.iter().map(key))
 }
