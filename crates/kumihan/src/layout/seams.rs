@@ -33,11 +33,11 @@ pub(super) struct Trim {
 impl Trim {
     pub(super) fn of(style: &RunStyle, vertical: bool) -> Self {
         Self {
-            trim: style.spacing_trim,
-            by_font_upright: narrowed_by_font(style, vertical),
-            by_font_sideways: narrowed_by_font(style, false),
-            spacing: style.letter_spacing,
-            baseline: style.baseline_shift,
+            trim: style.shape.spacing_trim,
+            by_font_upright: narrowed_by_font(&style.shape, vertical),
+            by_font_sideways: narrowed_by_font(&style.shape, false),
+            spacing: style.shape.letter_spacing,
+            baseline: style.shape.baseline_shift,
         }
     }
 }

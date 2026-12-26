@@ -4,7 +4,7 @@ use super::native_shaper::{RawGlyph, ShapeLevels};
 use super::{
     east_asian_width, narrowed_pair, resolve_font_alias_entry, resolve_transform,
     rotate_in_vertical, setting_families, tighten_yakumono, yakumono_pair, FamilyChoice, Glyph,
-    GlyphDeco, Item, RunStyle, SettingFamily,
+    GlyphDeco, Item, PaintStyle, RunStyle, SettingFamily, ShapeStyle,
 };
 use crate::css::TextOrientation;
 use crate::display::DisplayEffects;
@@ -323,7 +323,7 @@ impl<'a> Shaper<'a> {
     }
 
     /// 字体を決められない字を組む、本の字体の面。
-    fn own_face(&self, style: &RunStyle) -> Option<FamilyChoice> {
+    fn own_face(&self, style: &ShapeStyle) -> Option<FamilyChoice> {
         let first = self.own.first()?;
         let alias = resolve_font_alias_entry(&self.own, &first.family, style.weight, style.italic)
             .unwrap_or(first);
@@ -526,7 +526,7 @@ impl<'a> Shaper<'a> {
     /// システムや利用者の字体が 1 つも無いときは、代わりの字体が見つからないので、本の最初の字体に向ける
     /// （総称の `serif` などと、見つからない名前も）。総称の `monospace` を引く道は、データベースの
     /// 等幅の面を見るので、本の等幅の字体は選ばれうる（`monospaced` の面は印の家族名があっても入る）。
-    pub(super) fn usable_family(&mut self, style: &RunStyle) -> FamilyChoice {
+    pub(super) fn usable_family(&mut self, style: &ShapeStyle) -> FamilyChoice {
         let chosen = match self.usable_family_of(style) {
             FamilyChoice::Body => self.body_family(),
             other => other.clone(),
@@ -553,7 +553,7 @@ impl<'a> Shaper<'a> {
         }
     }
 
-    fn usable_family_of<'s>(&mut self, style: &'s RunStyle) -> &'s FamilyChoice {
+    fn usable_family_of<'s>(&mut self, style: &'s ShapeStyle) -> &'s FamilyChoice {
         let FamilyChoice::Name(first) = &style.family else {
             return &style.family;
         };
@@ -605,7 +605,7 @@ impl Shaper<'_> {
     }
 
     /// 解いた家族の、指定の太さと斜体に近い面。字体の一覧を引くのは、家族・太さ・斜体ごとに 1 度。
-    fn face_of(&mut self, choice: &FamilyChoice, style: &RunStyle) -> Option<fontdb::ID> {
+    fn face_of(&mut self, choice: &FamilyChoice, style: &ShapeStyle) -> Option<fontdb::ID> {
         let choice = match choice {
             FamilyChoice::Body => self.body_family(),
             other => self.generic_choice(other.clone()),
@@ -653,7 +653,7 @@ impl Shaper<'_> {
 
     /// 設定の字体で組むときに引きうる面の全部。区間の家族に加えて、本文の家族を使う区間は、設定の
     /// 並びの入っている名前と総称、明朝の段の家族を入れる。
-    fn setting_faces(&mut self, style: &RunStyle) -> Vec<fontdb::ID> {
+    fn setting_faces(&mut self, style: &ShapeStyle) -> Vec<fontdb::ID> {
         let mut families = vec![self.usable_family(style)];
         if matches!(self.usable_family_of(style), FamilyChoice::Body) {
             let setting = std::mem::take(&mut self.body_setting);
@@ -689,8 +689,8 @@ impl Shaper<'_> {
     fn split_by_setting_fonts(
         &mut self,
         text: &str,
-        style: &RunStyle,
-    ) -> Option<Vec<(Rc<RunStyle>, String)>> {
+        style: &ShapeStyle,
+    ) -> Option<Vec<(Rc<ShapeStyle>, String)>> {
         if style.face_chosen {
             return None;
         }
@@ -777,7 +777,7 @@ impl Shaper<'_> {
             Rc::new(sub)
         };
         // 様式は行き先ごとに 1 度だけ作る。
-        let mut styles: Vec<Option<Rc<RunStyle>>> = vec![None; style.book_faces.len() + 2];
+        let mut styles: Vec<Option<Rc<ShapeStyle>>> = vec![None; style.book_faces.len() + 2];
         let mut styled =
             |choice: usize| Rc::clone(styles[choice].get_or_insert_with(|| sub_style(choice)));
         let mut parts = Vec::new();
@@ -811,7 +811,7 @@ impl Shaper<'_> {
         from: usize,
         last: &mut Option<usize>,
         vertical: bool,
-        style: &RunStyle,
+        style: &ShapeStyle,
     ) {
         if !style.spacing_trim {
             return;
@@ -846,12 +846,28 @@ impl Shaper<'_> {
         }
     }
 
+    /// 整形して、塗りを付けた字形を返す。
     pub(super) fn shape(
         &mut self,
         text: &str,
         size: f32,
         vertical: bool,
         style: &RunStyle,
+        base_offset: usize,
+    ) -> Vec<Glyph> {
+        let mut glyphs = self.shape_run(text, size, vertical, &style.shape, base_offset);
+        paint(&mut glyphs, style);
+        glyphs
+    }
+
+    /// 字形の形と位置を決める。色・リンク・下線などの塗り（`PaintStyle`）は付けないので、呼び手が
+    /// `paint` で後から付ける。
+    fn shape_run(
+        &mut self,
+        text: &str,
+        size: f32,
+        vertical: bool,
+        style: &ShapeStyle,
         base_offset: usize,
     ) -> Vec<Glyph> {
         // unicode-range: runs outside the primary face's range
@@ -884,7 +900,7 @@ impl Shaper<'_> {
                     }
                     sub.unicode_ranges = Vec::new();
                     let from = out.len();
-                    out.extend(self.shape(&run, size, vertical, &sub, run_offset));
+                    out.extend(self.shape_run(&run, size, vertical, &sub, run_offset));
                     self.tighten_parts(&mut out, from, &mut last, vertical, style);
                     run.clear();
                     run_offset = offset;
@@ -899,7 +915,7 @@ impl Shaper<'_> {
                 }
                 sub.unicode_ranges = Vec::new();
                 let from = out.len();
-                out.extend(self.shape(&run, size, vertical, &sub, run_offset));
+                out.extend(self.shape_run(&run, size, vertical, &sub, run_offset));
                 self.tighten_parts(&mut out, from, &mut last, vertical, style);
             }
             return out;
@@ -923,7 +939,7 @@ impl Shaper<'_> {
             let mut offset = base_offset;
             for (sub, run) in parts {
                 let from = out.len();
-                out.extend(self.shape(&run, size, vertical, &sub, offset));
+                out.extend(self.shape_run(&run, size, vertical, &sub, offset));
                 self.tighten_parts(&mut out, from, &mut last, vertical, style);
                 offset += run.chars().count();
             }
@@ -1099,17 +1115,8 @@ impl Shaper<'_> {
         .into_arc();
         // 区間の字形は、まれな装飾を 1 つの `GlyphDeco` で共有する（全部が既定なら作らない）。
         let deco = GlyphDeco {
-            link: style.link.clone(),
-            emphasis: None,
-            emphasis_under: false,
-            underline: style.underline,
-            overline: style.overline,
-            line_through: style.line_through,
-            background: style.background,
-            decoration_style: style.decoration_style,
-            decoration_color: style.decoration_color,
-            decoration_thickness: style.decoration_thickness,
             baseline_shift: style.baseline_shift,
+            ..GlyphDeco::default()
         };
         let deco: Option<Arc<GlyphDeco>> = (!deco.is_default()).then(|| Arc::new(deco));
         // Snap to character boundaries so a range from the shaper can never split a character.
@@ -1143,7 +1150,7 @@ impl Shaper<'_> {
                 } else {
                     [0, 0]
                 },
-                color: style.color,
+                color: PaintStyle::UNPAINTED,
                 deco: deco.clone(),
                 ch,
                 annotation: style.annotation,
@@ -1152,7 +1159,7 @@ impl Shaper<'_> {
                 before_soft_hyphen: false,
                 wrap: crate::layout::word_joins::WordWrap::of(style.break_all, style.overflow_wrap),
                 effects: effects.clone(),
-                z_index: style.z_index,
+                z_index: 0,
             };
             // `‼⁇⁈⁉` は区切り約物で全角だが、字体の横の幅は狭いことがある。縦で立てるときは 1 字分を
             // 送り、幅の中央に置く。
@@ -1223,7 +1230,7 @@ impl Shaper<'_> {
             if visible > 0 && thin_flags.iter().filter(|t| **t).count() == visible {
                 // どの字も、太字の無い面で組まれた。本の字体で組み直して、字がすべて有ればそれを使う。
                 again_style.emphasis = style.emphasis;
-                let again = self.shape(text, size, vertical, &again_style, base_offset);
+                let again = self.shape_run(text, size, vertical, &again_style, base_offset);
                 if again
                     .iter()
                     .all(|g| g.glyph_id != 0 || g.ch.is_whitespace())
@@ -1249,7 +1256,7 @@ impl Shaper<'_> {
                     // 正立の字のずれの向きは、外側の区間でまとめて直す。
                     let nested = std::mem::replace(&mut self.nested, true);
                     self.nested_shifts.clear();
-                    let found = self.shape(&cluster, size, vertical, &book_style, 0);
+                    let found = self.shape_run(&cluster, size, vertical, &book_style, 0);
                     self.nested = nested;
                     let found_shifts = std::mem::take(&mut self.nested_shifts);
                     if found.len() == j - i {
@@ -1299,7 +1306,7 @@ impl Shaper<'_> {
             let mut mark_style = style.clone();
             mark_style.emphasis = false;
             if let Some(replacement) = self
-                .shape("\u{fffd}", size, vertical, &mark_style, 0)
+                .shape_run("\u{fffd}", size, vertical, &mark_style, 0)
                 .into_iter()
                 .next()
                 .filter(|g| g.glyph_id != 0)
@@ -1357,21 +1364,13 @@ impl Shaper<'_> {
         if style.emphasis {
             let mut mark_style = style.clone();
             mark_style.emphasis = false;
-            mark_style.link = None;
-            mark_style.underline = false;
-            mark_style.overline = false;
-            mark_style.line_through = false;
-            mark_style.background = None;
             let mark_text = style.emphasis_mark.as_deref().unwrap_or("・");
             if let Some(mut mark) = self
-                .shape(mark_text, size * 0.5, vertical, &mark_style, 0)
+                .shape_run(mark_text, size * 0.5, vertical, &mark_style, 0)
                 .into_iter()
                 .next()
             {
                 mark.annotation = true;
-                if let Some(color) = style.emphasis_color {
-                    mark.color = color;
-                }
                 // 圏点は空白と約物（句読点・かっこなど）以外の字形にだけ付ける。印を足した装飾を 1 つだけ作り、
                 // 空白以外の字形で共有する（空白の字形は元の装飾のまま）。
                 let with_mark = Arc::new(GlyphDeco {
@@ -1465,7 +1464,7 @@ impl Shaper<'_> {
     /// 縦組みの `“”` の字形を決める。字体が縦用の字形（`vert` による置き換え）を持てばそのまま立て、
     /// 持たなければ `〝〟`（U+301D・U+301F）の縦用の字形に替えて立て、それも無ければ `turned` を立てて
     /// 横倒しにする。字の位置の番号と `ch`（本文の字）は元の `“”` のままにする。
-    fn vertical_double_quotes(&mut self, glyphs: &mut [Glyph], size: f32, style: &RunStyle) {
+    fn vertical_double_quotes(&mut self, glyphs: &mut [Glyph], size: f32, style: &ShapeStyle) {
         for g in glyphs.iter_mut() {
             let substitute = match g.ch {
                 '\u{201c}' => '\u{301d}',
@@ -1482,12 +1481,11 @@ impl Shaper<'_> {
             }
             let mut mark_style = style.clone();
             mark_style.emphasis = false;
-            mark_style.link = None;
             mark_style.unicode_ranges = Vec::new();
             let mut buf = [0u8; 4];
             let plain = self.cmap_glyph(g.font_id, substitute);
             let found = self
-                .shape(substitute.encode_utf8(&mut buf), size, true, &mark_style, 0)
+                .shape_run(substitute.encode_utf8(&mut buf), size, true, &mark_style, 0)
                 .into_iter()
                 .next()
                 .filter(|f| {
@@ -1522,7 +1520,7 @@ impl Shaper<'_> {
         text: &str,
         base_offset: usize,
         size: f32,
-        style: &RunStyle,
+        style: &ShapeStyle,
     ) {
         let upright = style.text_orientation == TextOrientation::Upright;
         // 字の位置からバイトの位置を引く表。ダッシュがあるときに 1 度だけ作る。
@@ -1564,12 +1562,12 @@ impl Shaper<'_> {
                 let mut each = Vec::new();
                 for (i, (from, c)) in cluster.char_indices().enumerate() {
                     let one = &cluster[from..from + c.len_utf8()];
-                    each.extend(self.shape_again(one, size, true, &mark_style, offset + i));
+                    each.extend(self.shape_run_again(one, size, true, &mark_style, offset + i));
                 }
                 each
             } else {
                 // 字体が横では合字にしないときは、何個かの字形になる。それぞれを回せば線はつながる。
-                self.shape_again(cluster, size, false, &mark_style, offset)
+                self.shape_run_again(cluster, size, false, &mark_style, offset)
             };
             if found.is_empty() || found.iter().any(|f| f.glyph_id == 0) {
                 set.push(g);
@@ -1630,6 +1628,21 @@ impl Shaper<'_> {
     }
 
     /// 整形した字を、向きを変えて引き直す。同じ字の 2 度の整形が、整形の余地を 2 重に引かない。
+    fn shape_run_again(
+        &mut self,
+        text: &str,
+        size: f32,
+        vertical: bool,
+        style: &ShapeStyle,
+        base_offset: usize,
+    ) -> Vec<Glyph> {
+        let before = self.native.remaining();
+        let glyphs = self.shape_run(text, size, vertical, style, base_offset);
+        self.native.restore_remaining(before);
+        glyphs
+    }
+
+    /// 整形した字を、同じ指定で組み直し、塗りを付ける。
     pub(super) fn shape_again(
         &mut self,
         text: &str,
@@ -1638,9 +1651,8 @@ impl Shaper<'_> {
         style: &RunStyle,
         base_offset: usize,
     ) -> Vec<Glyph> {
-        let before = self.native.remaining();
-        let glyphs = self.shape(text, size, vertical, style, base_offset);
-        self.native.restore_remaining(before);
+        let mut glyphs = self.shape_run_again(text, size, vertical, &style.shape, base_offset);
+        paint(&mut glyphs, style);
         glyphs
     }
 
@@ -1663,6 +1675,61 @@ impl Shaper<'_> {
         }
         Item::Tcy { glyphs, cell: size }
     }
+}
+
+/// 字形が持つ装飾。
+type Deco = Option<Arc<GlyphDeco>>;
+
+/// 整形した字形に塗りを付ける。同じ装飾を分け合う字形は、塗った後も 1 つの `GlyphDeco` を分け合う。
+fn paint(glyphs: &mut [Glyph], style: &RunStyle) {
+    let paint = &style.paint;
+    // 直近に塗った装飾（塗る前と塗った後）の 2 件。区間の装飾は圏点の有無の 2 通りで、空白の字形を
+    // はさんで入れ替わる。
+    let mut recent: [Option<(Deco, Deco)>; 2] = [None, None];
+    for g in glyphs {
+        g.color = paint.color;
+        g.z_index = paint.z_index;
+        let same = |(from, _): &(Deco, Deco)| {
+            from.as_ref().map(Arc::as_ptr) == g.deco.as_ref().map(Arc::as_ptr)
+        };
+        g.deco = match recent.iter().flatten().find(|entry| same(entry)) {
+            Some((_, to)) => to.clone(),
+            None => {
+                let to = painted_deco(g.deco.as_deref(), style);
+                recent.swap(0, 1);
+                recent[0] = Some((g.deco.take(), to.clone()));
+                to
+            }
+        };
+    }
+}
+
+/// 整形が決めた装飾（圏点と基準線のずれ）に、塗りの装飾を足す。
+fn painted_deco(shaped: Option<&GlyphDeco>, style: &RunStyle) -> Option<Arc<GlyphDeco>> {
+    let paint = &style.paint;
+    let mut deco = shaped.cloned().unwrap_or_default();
+    deco.link = paint.link.clone();
+    deco.underline = paint.underline;
+    deco.overline = paint.overline;
+    deco.line_through = paint.line_through;
+    deco.background = paint.background;
+    deco.decoration_style = paint.decoration_style;
+    deco.decoration_color = paint.decoration_color;
+    deco.decoration_thickness = paint.decoration_thickness;
+    if let Some(mark) = &mut deco.emphasis {
+        // 圏点は、下線・背景・リンクを持たない。
+        mark.color = style.shape.emphasis_color.unwrap_or(paint.color);
+        mark.z_index = paint.z_index;
+        let of_mark = GlyphDeco {
+            decoration_style: paint.decoration_style,
+            decoration_color: paint.decoration_color,
+            decoration_thickness: paint.decoration_thickness,
+            baseline_shift: style.shape.baseline_shift,
+            ..GlyphDeco::default()
+        };
+        mark.deco = (!of_mark.is_default()).then(|| Arc::new(of_mark));
+    }
+    (!deco.is_default()).then(|| Arc::new(deco))
 }
 
 /// 縦中横が 1 マスに収まらないときに縮めて組み直す大きさ。縮めるほどの幅でない、または求めた大きさが
@@ -1777,7 +1844,7 @@ thread_local! {
 }
 
 /// 本が、その向きで約物を詰める字体の機能を指定したか。
-pub(super) fn narrowed_by_font(style: &RunStyle, vertical: bool) -> bool {
+pub(super) fn narrowed_by_font(style: &ShapeStyle, vertical: bool) -> bool {
     let narrowing: &[&str] = if vertical {
         &["vpal", "vhal", "vchw"]
     } else {

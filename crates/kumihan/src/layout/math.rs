@@ -1111,7 +1111,7 @@ enum Choice {
 impl Typesetter<'_, '_> {
     fn shape(&mut self, text: &str, cx: &Context) -> Vec<Glyph> {
         let mut style = self.style.clone();
-        style.color = cx.color;
+        style.paint.color = cx.color;
         self.shaper.shape(text, cx.size, false, &style, self.offset)
     }
 
@@ -1190,10 +1190,10 @@ impl Typesetter<'_, '_> {
     fn shape_face(&mut self, text: &str, variant: Variant, cx: &Context) -> Vec<Glyph> {
         let (italic, bold) = faces_of(variant);
         let mut style = self.style.clone();
-        style.color = cx.color;
-        style.italic |= italic;
+        style.paint.color = cx.color;
+        std::rc::Rc::make_mut(&mut style.shape).italic |= italic;
         if bold {
-            style.weight = 700;
+            std::rc::Rc::make_mut(&mut style.shape).weight = 700;
         }
         self.shaper.shape(text, cx.size, false, &style, self.offset)
     }
@@ -1245,8 +1245,8 @@ impl Typesetter<'_, '_> {
     /// 本文の字ではない字形（分数の斜線など）。字の位置を数えない。
     fn decoration(&mut self, ch: char, size: f32, cx: &Context) -> Option<Glyph> {
         let mut style = self.style.clone();
-        style.color = cx.color;
-        style.emphasis = false;
+        style.paint.color = cx.color;
+        std::rc::Rc::make_mut(&mut style.shape).emphasis = false;
         let mut glyph = self
             .shaper
             .shape(&ch.to_string(), size, false, &style, 0)
@@ -1898,8 +1898,8 @@ impl Typesetter<'_, '_> {
             let step = height / count as f32;
             // 部品は 4 種類なので、括弧 1 つにつき 1 度ずつ整形する。
             let mut piece_style = self.style.clone();
-            piece_style.emphasis = false;
-            piece_style.color = g.color;
+            std::rc::Rc::make_mut(&mut piece_style.shape).emphasis = false;
+            piece_style.paint.color = g.color;
             let shaped: Vec<Option<Glyph>> = [Some(top), Some(ext), mid, Some(bottom)]
                 .iter()
                 .map(|ch| {
@@ -2017,7 +2017,7 @@ pub(super) fn math_item(
     let cx = Context {
         size,
         base: size,
-        color: style.color,
+        color: style.paint.color,
         paint,
         variant: None,
         display: None,

@@ -959,9 +959,17 @@ fn rotate_in_vertical(c: char) -> bool {
     !matches!(u32::from(c), 0x2010..=0x2027) && vertical_orientation::is_rotated(c)
 }
 
-/// How a text run is shaped: family, weight, slant, color.
+/// How a text run is shaped and painted. 字形を決める指定（`shape`）と、字形ごとに後から付ける指定
+/// （`paint`）に分ける。`shape` は `Rc` で持ち、指定を写しても中身は写さない。
 #[derive(Clone)]
 struct RunStyle {
+    shape: std::rc::Rc<ShapeStyle>,
+    paint: PaintStyle,
+}
+
+/// 整形と行の分けに効く指定。違えば別の区間になる。字の大きさと縦横の向きは呼ぶ側が渡す。
+#[derive(Clone)]
+struct ShapeStyle {
     /// `visibility: hidden` の字。字形に印を付け、点や範囲で指せないようにする。
     hidden: bool,
     family: FamilyChoice,
@@ -986,8 +994,6 @@ struct RunStyle {
     face_chosen: bool,
     weight: u16,
     italic: bool,
-    color: [u8; 4],
-    link: Option<Arc<str>>,
     emphasis: bool,
     emphasis_mark: Option<String>,
     emphasis_color: Option<[u8; 4]>,
@@ -999,16 +1005,9 @@ struct RunStyle {
     autospace: bool,
     hyphenate_character: Option<String>,
     hyphenate_limit_chars: (usize, usize, usize),
-    underline: bool,
-    overline: bool,
-    line_through: bool,
-    background: Option<[u8; 4]>,
     /// CSS とアプリの設定を合わせた、この並びで実際に使う値。
     hyphens: Hyphens,
     letter_spacing: f32,
-    decoration_style: Option<DecorationStyle>,
-    decoration_color: Option<[u8; 4]>,
-    decoration_thickness: Option<f32>,
     baseline_shift: f32,
     break_all: bool,
     keep_all: bool,
@@ -1018,7 +1017,6 @@ struct RunStyle {
     transform_origin: (f32, f32, f32, f32),
     clip: Option<ClipPath>,
     filter: Vec<FilterFn>,
-    z_index: i32,
     mask: Option<Gradient>,
     word_spacing: f32,
     font_features: Vec<(String, u32)>,
@@ -1033,6 +1031,26 @@ struct RunStyle {
     han: Option<crate::font_order::HanForm>,
     /// 要素の言語が漢字の地域を決めない言語だと分かったとき、欧文と共用の約物の旗を下ろす。
     han_off: bool,
+}
+
+/// 字形の形と位置を変えない指定。整形の後で付ける。
+#[derive(Clone)]
+struct PaintStyle {
+    color: [u8; 4],
+    link: Option<Arc<str>>,
+    underline: bool,
+    overline: bool,
+    line_through: bool,
+    background: Option<[u8; 4]>,
+    decoration_style: Option<DecorationStyle>,
+    decoration_color: Option<[u8; 4]>,
+    decoration_thickness: Option<f32>,
+    z_index: i32,
+}
+
+impl PaintStyle {
+    /// 塗りを付ける前の字形の色（`paint` が必ず上書きする）。
+    const UNPAINTED: [u8; 4] = [0; 4];
 }
 
 /// How many `font-family` entries after the first are kept to look for an
@@ -1303,66 +1321,70 @@ impl RunStyle {
             }
         }
         Self {
-            family,
-            mincho,
-            unicode_ranges,
-            fallback_family,
-            family_rest,
-            book_faces,
-            face_chosen: false,
-            weight,
-            italic,
-            color,
-            link: None,
-            hidden: !shown,
-            emphasis: shown && style.text_emphasis,
-            emphasis_mark: style.emphasis_mark.clone(),
-            emphasis_color: style.emphasis_color,
-            emphasis_under: style.emphasis_under,
-            spacing_trim: !matches!(
-                style.text_spacing_trim,
-                TextSpacingTrim::SpaceAll | TextSpacingTrim::SpaceFirst
-            ),
-            autospace: style.text_autospace != TextAutospace::NoAutospace,
-            hyphenate_character: style.hyphenate_character.clone(),
-            hyphenate_limit_chars: style.hyphenate_limit_chars,
-            underline: shown && style.underline,
-            overline: shown && style.overline,
-            line_through: shown && style.line_through,
-            background: style.background_color.filter(|_| shown).map(|mut c| {
-                c[3] = (f32::from(c[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
-                c
+            shape: std::rc::Rc::new(ShapeStyle {
+                family,
+                mincho,
+                unicode_ranges,
+                fallback_family,
+                family_rest,
+                book_faces,
+                face_chosen: false,
+                weight,
+                italic,
+                hidden: !shown,
+                emphasis: shown && style.text_emphasis,
+                emphasis_mark: style.emphasis_mark.clone(),
+                emphasis_color: style.emphasis_color,
+                emphasis_under: style.emphasis_under,
+                spacing_trim: !matches!(
+                    style.text_spacing_trim,
+                    TextSpacingTrim::SpaceAll | TextSpacingTrim::SpaceFirst
+                ),
+                autospace: style.text_autospace != TextAutospace::NoAutospace,
+                hyphenate_character: style.hyphenate_character.clone(),
+                hyphenate_limit_chars: style.hyphenate_limit_chars,
+                hyphens: effective_hyphens(style.hyphens, settings.hyphenation),
+                letter_spacing: style.letter_spacing + settings.letter_spacing,
+                baseline_shift: style.baseline_shift,
+                break_all: style.break_all,
+                keep_all: style.keep_all,
+                overflow_wrap: style.overflow_wrap,
+                text_shadow: if shown {
+                    style.text_shadow.clone()
+                } else {
+                    Vec::new()
+                },
+                transform_fns: style.transform.clone(),
+                transform_origin: style.transform_origin,
+                clip: style.clip_path.clone(),
+                filter: style.filter.clone(),
+                mask: style.mask_gradient.clone(),
+                word_spacing: style.word_spacing,
+                font_features: effective_font_features(
+                    style,
+                    style.letter_spacing + settings.letter_spacing != 0.0,
+                ),
+                font_stretch,
+                annotation: false,
+                text_orientation: style.text_orientation.unwrap_or(TextOrientation::Mixed),
+                han: style.han,
+                han_off: style.flags.han_off(),
             }),
-            hyphens: effective_hyphens(style.hyphens, settings.hyphenation),
-            letter_spacing: style.letter_spacing + settings.letter_spacing,
-            decoration_style: style.decoration_style,
-            decoration_color: style.decoration_color,
-            decoration_thickness: style.decoration_thickness,
-            baseline_shift: style.baseline_shift,
-            break_all: style.break_all,
-            keep_all: style.keep_all,
-            overflow_wrap: style.overflow_wrap,
-            text_shadow: if shown {
-                style.text_shadow.clone()
-            } else {
-                Vec::new()
+            paint: PaintStyle {
+                color,
+                link: None,
+                underline: shown && style.underline,
+                overline: shown && style.overline,
+                line_through: shown && style.line_through,
+                background: style.background_color.filter(|_| shown).map(|mut c| {
+                    c[3] = (f32::from(c[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
+                    c
+                }),
+                decoration_style: style.decoration_style,
+                decoration_color: style.decoration_color,
+                decoration_thickness: style.decoration_thickness,
+                z_index: style.z_index,
             },
-            transform_fns: style.transform.clone(),
-            transform_origin: style.transform_origin,
-            clip: style.clip_path.clone(),
-            filter: style.filter.clone(),
-            z_index: style.z_index,
-            mask: style.mask_gradient.clone(),
-            word_spacing: style.word_spacing,
-            font_features: effective_font_features(
-                style,
-                style.letter_spacing + settings.letter_spacing != 0.0,
-            ),
-            font_stretch,
-            annotation: false,
-            text_orientation: style.text_orientation.unwrap_or(TextOrientation::Mixed),
-            han: style.han,
-            han_off: style.flags.han_off(),
         }
     }
 }
@@ -1704,7 +1726,7 @@ fn push_vertical_text(
     items: &mut Vec<Item>,
 ) {
     let from = items.len();
-    match style.text_orientation {
+    match style.shape.text_orientation {
         TextOrientation::Sideways => {
             let mut glyphs = shaper.shape(text, size, false, style, base_offset);
             word_joins::mark_spaced_words(&mut glyphs, text, base_offset);
@@ -1716,7 +1738,7 @@ fn push_vertical_text(
                 }
             }
             join_em_dash_pairs(items, from);
-            if style.keep_all {
+            if style.shape.keep_all {
                 join_letter_units(items, from);
             }
             return;
@@ -1724,7 +1746,7 @@ fn push_vertical_text(
         TextOrientation::Upright => {
             push_upright_text(shaper, text, size, style, base_offset, items);
             join_em_dash_pairs(items, from);
-            if style.keep_all {
+            if style.shape.keep_all {
                 join_letter_units(items, from);
             }
             return;
@@ -1739,7 +1761,7 @@ fn push_vertical_text(
     let mut own: Vec<(u32, char)> = Vec::new();
     // 生成した内容（`::before` など）は本文の字でないので、渡された本文の中だけを見る。小型大文字と
     // `text-transform` で字が変わるので、段落の字との照合は位置だけで行う。
-    let in_block = !style.annotation
+    let in_block = !style.shape.annotation
         && u32::try_from(base_offset).is_ok_and(|from| {
             let from = shaper.plain.as_ref().map_or(from, |p| p.get(from));
             shaper
@@ -1774,7 +1796,7 @@ fn push_vertical_text(
                         // full-width space is one cell.
                         ' ' => items.push(Item::Space(size * 0.3)),
                         '\u{3000}' => items.push(Item::Space(size)),
-                        _ => push_spaced(items, Item::Glyph(g), size, true, style.autospace),
+                        _ => push_spaced(items, Item::Glyph(g), size, true, style.shape.autospace),
                     }
                 }
                 run.clear();
@@ -1817,7 +1839,7 @@ fn push_vertical_text(
     }
     flush(shaper, &mut run, run_offset, items);
     join_em_dash_pairs(items, from);
-    if style.keep_all {
+    if style.shape.keep_all {
         join_letter_units(items, from);
     }
 }
@@ -2314,12 +2336,12 @@ fn push_horizontal_text(
     for part in text.split('\u{00ad}') {
         // `hyphens: none` のソフトハイフンは折り返す所ではない。`keep-all` の字の並びが、そこを
         // またいで続くように、直前の字形に印を付ける（前の run の末尾の字のこともある）。
-        if !first && style.hyphens == Hyphens::None {
+        if !first && style.shape.hyphens == Hyphens::None {
             if let Some(g) = items.iter_mut().rev().find_map(Item::last_glyph_mut) {
                 g.before_soft_hyphen = true;
             }
         }
-        if !first && style.hyphens != Hyphens::None {
+        if !first && style.shape.hyphens != Hyphens::None {
             if let Some(mut hyphen) = shaper.shape("-", size, false, style, 0).into_iter().next() {
                 hyphen.annotation = true;
                 hyphen.char_len = 0;
@@ -2334,7 +2356,7 @@ fn push_horizontal_text(
         let joint = (!first).then_some(items.len());
         first = false;
         let mut glyphs = shaper.shape(part, size, false, style, offset);
-        if !style.break_all {
+        if !style.shape.break_all {
             word_joins::mark_spaced_words(&mut glyphs, part, offset);
         }
         offset += part.chars().count() + 1; // +1 for the soft hyphen
@@ -2342,8 +2364,8 @@ fn push_horizontal_text(
         // 語に字が 1 つでもあるか。引用符や空白だけの並びは語にせず、1 字ずつの項目にして禁則の表で扱う。
         let mut has_letter = false;
         for g in glyphs {
-            if style.break_all {
-                push_spaced(items, Item::Glyph(g), size, false, style.autospace);
+            if style.shape.break_all {
+                push_spaced(items, Item::Glyph(g), size, false, style.shape.autospace);
             } else if is_word_letter(g.ch) {
                 has_letter = true;
                 word.push(g);
@@ -2352,7 +2374,7 @@ fn push_horizontal_text(
                 word.push(g);
             } else {
                 flush_word(shaper, &mut word, &mut has_letter, size, style, items);
-                push_spaced(items, Item::Glyph(g), size, false, style.autospace);
+                push_spaced(items, Item::Glyph(g), size, false, style.shape.autospace);
             }
         }
         flush_word(shaper, &mut word, &mut has_letter, size, style, items);
@@ -2362,7 +2384,7 @@ fn push_horizontal_text(
         }
     }
     join_em_dash_pairs(items, from);
-    if style.keep_all {
+    if style.shape.keep_all {
         join_letter_units(items, from);
     }
 }
@@ -2579,7 +2601,7 @@ fn flush_word(
         push_word(shaper, glyphs, size, style, items);
     } else {
         for g in glyphs {
-            push_spaced(items, Item::Glyph(g), size, false, style.autospace);
+            push_spaced(items, Item::Glyph(g), size, false, style.shape.autospace);
         }
     }
 }
@@ -2604,8 +2626,8 @@ fn push_word(
         .take_while(|&&c| is_word_joiner(c))
         .count();
     let core = &chars[lead..chars.len() - trail];
-    let (limit_word, limit_before, limit_after) = style.hyphenate_limit_chars;
-    let points = if style.hyphens == Hyphens::Auto && core.len() >= limit_word {
+    let (limit_word, limit_before, limit_after) = style.shape.hyphenate_limit_chars;
+    let points = if style.shape.hyphens == Hyphens::Auto && core.len() >= limit_word {
         hyphen_points(core)
             .into_iter()
             .filter(|&pt| pt >= limit_before && core.len() - pt >= limit_after)
@@ -2615,10 +2637,16 @@ fn push_word(
         Vec::new()
     };
     if points.is_empty() || word.iter().any(|g| g.char_len != 1) {
-        push_spaced(items, Item::Sideways(word), size, false, style.autospace);
+        push_spaced(
+            items,
+            Item::Sideways(word),
+            size,
+            false,
+            style.shape.autospace,
+        );
         return;
     }
-    let hyphen_text = style.hyphenate_character.as_deref().unwrap_or("-");
+    let hyphen_text = style.shape.hyphenate_character.as_deref().unwrap_or("-");
     let mut hyphen = shaper
         .shape(hyphen_text, size, false, style, 0)
         .into_iter()
@@ -2628,7 +2656,13 @@ fn push_word(
         h.char_len = 0;
     }
     let Some(hyphen) = hyphen else {
-        push_spaced(items, Item::Sideways(word), size, false, style.autospace);
+        push_spaced(
+            items,
+            Item::Sideways(word),
+            size,
+            false,
+            style.shape.autospace,
+        );
         return;
     };
     let mut start = 0usize;
@@ -2638,7 +2672,7 @@ fn push_word(
             Item::Sideways(word[start..point].to_vec()),
             size,
             false,
-            style.autospace,
+            style.shape.autospace,
         );
         let mut glyph = hyphen.clone();
         glyph.char_offset = word[point].char_offset;
@@ -2653,7 +2687,7 @@ fn push_word(
         Item::Sideways(word[start..].to_vec()),
         size,
         false,
-        style.autospace,
+        style.shape.autospace,
     );
 }
 
@@ -6627,7 +6661,7 @@ fn chapter_segments(
                         );
                         if !text.is_empty() {
                             let mut run = RunStyle::from_computed(&before, settings, font_aliases);
-                            run.annotation = true;
+                            std::rc::Rc::make_mut(&mut run.shape).annotation = true;
                             let from = items.len();
                             if vertical {
                                 push_vertical_text(
@@ -6862,16 +6896,16 @@ fn chapter_segments(
                     {
                         continue;
                     }
-                    let mut run = RunStyle::from_computed(&style, settings, font_aliases);
                     let ctx_node = style_cache.node_of(ctx.elem);
+                    let mut run = RunStyle::from_computed(&style, settings, font_aliases);
                     if ctx_node == block_node {
                         // Block background paints as a box; the
                         // inline run must not paint it again
                         // behind each glyph.
-                        run.background = None;
+                        run.paint.background = None;
                     }
                     // 見えない字は押せないようにする。
-                    run.link = ctx
+                    run.paint.link = ctx
                         .link
                         .as_deref()
                         .filter(|_| !style.visibility_hidden)
@@ -7328,7 +7362,7 @@ fn chapter_segments(
                     );
                     let mut run = RunStyle::from_computed(&style, settings, font_aliases);
                     // 見えない字は押せないようにする。
-                    run.link = ctx
+                    run.paint.link = ctx
                         .link
                         .as_deref()
                         .filter(|_| !style.visibility_hidden)
@@ -7498,7 +7532,7 @@ fn chapter_segments(
                     }
                     let mut run = RunStyle::from_computed(&style, settings, font_aliases);
                     // 見えない字は押せないようにする。
-                    run.link = ctx
+                    run.paint.link = ctx
                         .link
                         .as_deref()
                         .filter(|_| !style.visibility_hidden)
@@ -7550,7 +7584,8 @@ fn chapter_segments(
                     let mut wrapping = run.clone();
                     let replaced = crate::html::is_replaced_math(markup);
                     if !replaced {
-                        wrapping.overflow_wrap = crate::css::OverflowWrap::Anywhere;
+                        std::rc::Rc::make_mut(&mut wrapping.shape).overflow_wrap =
+                            crate::css::OverflowWrap::Anywhere;
                     }
                     // `alttext` の改行とタブは、空白として置く。本文の位置は元の字で数える。
                     let shown = match replaced && text.contains(is_dropped_from_plain) {
@@ -7912,7 +7947,7 @@ fn chapter_segments(
                         );
                         if !text.is_empty() {
                             let mut run = RunStyle::from_computed(&after, settings, font_aliases);
-                            run.annotation = true;
+                            std::rc::Rc::make_mut(&mut run.shape).annotation = true;
                             let from = items.len();
                             if vertical {
                                 push_vertical_text(
@@ -7985,7 +8020,9 @@ fn rule_item(
     font_aliases: &[FontAlias],
     vertical: bool,
 ) -> Option<Item> {
-    let text = RunStyle::from_computed(style, settings, font_aliases).color;
+    let text = RunStyle::from_computed(style, settings, font_aliases)
+        .paint
+        .color;
     let theme = settings.override_css_color && settings.text_color.is_some();
     let with_opacity = |mut c: [u8; 4]| {
         c[3] = (f32::from(c[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
@@ -15031,9 +15068,9 @@ mod variation_tests {
             ..ComputedStyle::default()
         };
         let run = RunStyle::from_computed(&style, &LayoutSettings::default(), &[]);
-        assert_eq!(run.weight, 650);
-        assert_eq!(run.font_stretch, 75.0);
-        assert!(run.italic);
+        assert_eq!(run.shape.weight, 650);
+        assert_eq!(run.shape.font_stretch, 75.0);
+        assert!(run.shape.italic);
     }
 }
 
@@ -15087,53 +15124,57 @@ mod hyphen_tests {
             .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
         let mut shaper = Shaper::new(&mut fs);
         let style = RunStyle {
-            hidden: false,
-            mincho: None,
-            family: FamilyChoice::Serif,
-            unicode_ranges: Vec::new(),
-            fallback_family: FamilyChoice::Serif,
-            family_rest: Vec::new(),
-            book_faces: Vec::new(),
-            face_chosen: false,
-            weight: 400,
-            italic: false,
-            color: [0, 0, 0, 255],
-            link: None,
-            emphasis: false,
-            emphasis_mark: None,
-            emphasis_color: None,
-            emphasis_under: false,
-            spacing_trim: true,
-            autospace: true,
-            hyphenate_character: None,
-            hyphenate_limit_chars: (5, 2, 2),
-            underline: false,
-            overline: false,
-            line_through: false,
-            background: None,
-            hyphens: Hyphens::Auto,
-            letter_spacing: 0.0,
-            decoration_style: None,
-            decoration_color: None,
-            decoration_thickness: None,
-            baseline_shift: 0.0,
-            break_all: false,
-            keep_all: false,
-            overflow_wrap: crate::css::OverflowWrap::Normal,
-            text_shadow: Vec::new(),
-            transform_fns: Vec::new(),
-            transform_origin: (0.5, 0.5, 0.0, 0.0),
-            clip: None,
-            filter: Vec::new(),
-            z_index: 0,
-            mask: None,
-            word_spacing: 0.0,
-            font_features: Vec::new(),
-            font_stretch: 100.0,
-            annotation: false,
-            text_orientation: TextOrientation::Mixed,
-            han: None,
-            han_off: false,
+            shape: std::rc::Rc::new(ShapeStyle {
+                hidden: false,
+                mincho: None,
+                family: FamilyChoice::Serif,
+                unicode_ranges: Vec::new(),
+                fallback_family: FamilyChoice::Serif,
+                family_rest: Vec::new(),
+                book_faces: Vec::new(),
+                face_chosen: false,
+                weight: 400,
+                italic: false,
+                emphasis: false,
+                emphasis_mark: None,
+                emphasis_color: None,
+                emphasis_under: false,
+                spacing_trim: true,
+                autospace: true,
+                hyphenate_character: None,
+                hyphenate_limit_chars: (5, 2, 2),
+                hyphens: Hyphens::Auto,
+                letter_spacing: 0.0,
+                baseline_shift: 0.0,
+                break_all: false,
+                keep_all: false,
+                overflow_wrap: crate::css::OverflowWrap::Normal,
+                text_shadow: Vec::new(),
+                transform_fns: Vec::new(),
+                transform_origin: (0.5, 0.5, 0.0, 0.0),
+                clip: None,
+                filter: Vec::new(),
+                mask: None,
+                word_spacing: 0.0,
+                font_features: Vec::new(),
+                font_stretch: 100.0,
+                annotation: false,
+                text_orientation: TextOrientation::Mixed,
+                han: None,
+                han_off: false,
+            }),
+            paint: PaintStyle {
+                color: [0, 0, 0, 255],
+                link: None,
+                underline: false,
+                overline: false,
+                line_through: false,
+                background: None,
+                decoration_style: None,
+                decoration_color: None,
+                decoration_thickness: None,
+                z_index: 0,
+            },
         };
         let mut items = Vec::new();
         push_horizontal_text(
@@ -15157,7 +15198,7 @@ mod hyphen_tests {
         assert_eq!(chars, "hyphenation");
         // hyphens: none suppresses the break point entirely.
         let mut style = style.clone();
-        style.hyphens = Hyphens::None;
+        std::rc::Rc::make_mut(&mut style.shape).hyphens = Hyphens::None;
         let mut items = Vec::new();
         push_horizontal_text(
             &mut shaper,
@@ -15632,7 +15673,7 @@ mod glyph_tests {
         let mut shaper = Shaper::new(&mut fs);
         let mut style = plain_style();
         // U+200B だけが範囲の中なので、U+200B と U+2060 は 1 字ずつ別の部分になる。
-        style.unicode_ranges = vec![(0x200b, 0x200b)];
+        std::rc::Rc::make_mut(&mut style.shape).unicode_ranges = vec![(0x200b, 0x200b)];
         let mut visited = |pairs: usize| {
             let text = format!("。{}「", "\u{200b}\u{2060}".repeat(pairs));
             super::shaper::TIGHTEN_VISITED.with(|v| v.set(0));
@@ -15655,13 +15696,14 @@ mod glyph_tests {
         let serif = FamilyChoice::Name("HayateTestSerif".into());
         // 「。」だけが範囲の中なので、「「」は次の家族で整形する。
         let mut ranged = plain_style();
-        ranged.family = serif.clone();
-        ranged.fallback_family = serif.clone();
-        ranged.unicode_ranges = vec![(0x3002, 0x3002)];
+        std::rc::Rc::make_mut(&mut ranged.shape).family = serif.clone();
+        std::rc::Rc::make_mut(&mut ranged.shape).fallback_family = serif.clone();
+        std::rc::Rc::make_mut(&mut ranged.shape).unicode_ranges = vec![(0x3002, 0x3002)];
         // 頭の字体は「。」を持たないので、「。」だけを本の字体の面で整形する。
         let mut assigned = plain_style();
-        assigned.family = FamilyChoice::Name("HayateTestOffsets".into());
-        assigned.book_faces = vec![(serif, Vec::new())];
+        std::rc::Rc::make_mut(&mut assigned.shape).family =
+            FamilyChoice::Name("HayateTestOffsets".into());
+        std::rc::Rc::make_mut(&mut assigned.shape).book_faces = vec![(serif, Vec::new())];
         for (style, two_faces) in [(ranged, false), (assigned, true)] {
             let glyphs = shaper.shape("。「", 20.0, false, &style, 0);
             assert_eq!(glyphs.len(), 2);
@@ -16007,15 +16049,15 @@ mod glyph_tests {
         let mut fs = fonts();
         let mut shaper = Shaper::new(&mut fs);
         let mut style = plain_style();
-        style.link = Some(Arc::from("chapter.xhtml#a"));
-        style.underline = true;
-        style.overline = true;
-        style.line_through = true;
-        style.background = Some([1, 2, 3, 4]);
-        style.decoration_style = Some(DecorationStyle::Wavy);
-        style.decoration_color = Some([5, 6, 7, 8]);
-        style.decoration_thickness = Some(2.5);
-        style.baseline_shift = 0.25;
+        style.paint.link = Some(Arc::from("chapter.xhtml#a"));
+        style.paint.underline = true;
+        style.paint.overline = true;
+        style.paint.line_through = true;
+        style.paint.background = Some([1, 2, 3, 4]);
+        style.paint.decoration_style = Some(DecorationStyle::Wavy);
+        style.paint.decoration_color = Some([5, 6, 7, 8]);
+        style.paint.decoration_thickness = Some(2.5);
+        std::rc::Rc::make_mut(&mut style.shape).baseline_shift = 0.25;
         let glyphs = shaper.shape("abc", 20.0, false, &style, 0);
         assert_eq!(glyphs.len(), 3);
         let first = glyphs[0].deco.as_ref().expect("装飾がある");
@@ -16039,9 +16081,9 @@ mod glyph_tests {
         let mut fs = fonts();
         let mut shaper = Shaper::new(&mut fs);
         let mut style = plain_style();
-        style.emphasis = true;
-        style.emphasis_under = true;
-        style.underline = true;
+        std::rc::Rc::make_mut(&mut style.shape).emphasis = true;
+        std::rc::Rc::make_mut(&mut style.shape).emphasis_under = true;
+        style.paint.underline = true;
         let glyphs = shaper.shape("a b", 20.0, false, &style, 0);
         assert_eq!(glyphs.len(), 3);
         // 空白の字形は元の装飾のまま（圏点も `emphasis_under` も付かない）。
@@ -16085,7 +16127,7 @@ mod glyph_tests {
         let mut fs = fonts();
         let mut shaper = Shaper::new(&mut fs);
         let mut style = plain_style();
-        style.emphasis = true;
+        std::rc::Rc::make_mut(&mut style.shape).emphasis = true;
         let glyphs = shaper.shape("ab", 20.0, false, &style, 0);
         for g in &glyphs {
             assert!(g.emphasis().is_some());
@@ -16100,7 +16142,7 @@ mod glyph_tests {
         let mut fs = fonts();
         let mut shaper = Shaper::new(&mut fs);
         let mut style = plain_style();
-        style.emphasis = true;
+        std::rc::Rc::make_mut(&mut style.shape).emphasis = true;
         let mut items: Vec<Item> = shaper
             .shape("abc", 20.0, false, &style, 0)
             .into_iter()
@@ -16431,7 +16473,7 @@ mod glyph_tests {
                 ..ComputedStyle::default()
             };
             let mut style = RunStyle::from_computed(&computed, &LayoutSettings::default(), &[]);
-            style.letter_spacing = letter_spacing;
+            std::rc::Rc::make_mut(&mut style.shape).letter_spacing = letter_spacing;
             let mut items = Vec::new();
             let text = "あ\u{2014}\u{2014}あ\u{2015}\u{2015}\u{2026}";
             push_vertical_text(&mut shaper, text, 40.0, &style, 0, &mut items);
@@ -16463,8 +16505,8 @@ mod glyph_tests {
         };
         for orientation in [TextOrientation::Mixed, TextOrientation::Upright] {
             let mut style = RunStyle::from_computed(&computed, &LayoutSettings::default(), &[]);
-            style.text_orientation = orientation;
-            style.link = Some("x".into());
+            std::rc::Rc::make_mut(&mut style.shape).text_orientation = orientation;
+            style.paint.link = Some("x".into());
             let mut items = Vec::new();
             let text = "\u{2014}\u{2014}\u{2015}";
             push_vertical_text(&mut shaper, text, 40.0, &style, 0, &mut items);
@@ -16653,7 +16695,7 @@ mod glyph_tests {
                 ..ComputedStyle::default()
             };
             let run = RunStyle::from_computed(&style, &LayoutSettings::default(), &[]);
-            match &shaper.usable_family(&run) {
+            match &shaper.usable_family(&run.shape) {
                 FamilyChoice::Name(name) => format!("name:{name}"),
                 FamilyChoice::Book { name, .. } => format!("name:{name}"),
                 FamilyChoice::Body => "body".to_string(),

@@ -1991,7 +1991,7 @@ mod tests {
         for weight in [100u16, 400, 700, 900, 400, 400] {
             let mut shaper = Shaper::new(&mut fs);
             let mut weighted = style(&bomb);
-            weighted.weight = weight;
+            std::rc::Rc::make_mut(&mut weighted.shape).weight = weight;
             shaper.shape("あ", 18.0, false, &weighted, 0);
         }
         // 別の `Shaper` は、前の `Shaper` の数を知らず、同じ結果になる。
@@ -2008,8 +2008,8 @@ mod tests {
             &crate::LayoutSettings::default(),
             &[],
         );
-        style.family = FamilyChoice::Name(family.to_string());
-        style.fallback_family = style.family.clone();
+        std::rc::Rc::make_mut(&mut style.shape).family = FamilyChoice::Name(family.to_string());
+        std::rc::Rc::make_mut(&mut style.shape).fallback_family = style.shape.family.clone();
         style
     }
 
