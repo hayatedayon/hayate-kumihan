@@ -252,7 +252,7 @@ Error | struct | {  ..private }
     .kind:fn(self: &Self) -> ErrorKind
     .io_error_kind:fn(self: &Self) -> Option<std::io::ErrorKind>
     .new:fn<impl Into<String>>(kind: ErrorKind, message: impl Into) -> Self
-ErrorKind | enum [non_exhaustive] | { Io, Corrupt, Unsupported, LimitExceeded, NoFonts, Panicked, InvalidInput, Cancelled, NotFound, PasswordRequired }
+ErrorKind | enum [non_exhaustive] | { Io, Corrupt, Unsupported, LimitExceeded, NoFonts, Panicked, InvalidInput, Cancelled, NotFound, PasswordRequired, InvalidRegex }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 FilterFn | enum [non_exhaustive] | { Blur(f32), Brightness(f32), Contrast(f32), Grayscale(f32), Sepia(f32), Saturate(f32), HueRotate(f32), Invert(f32), Opacity(f32), DropShadow(Shadow) }
@@ -669,9 +669,6 @@ RubyHandling | enum [non_exhaustive] | { Reading, Base }
     auto: Send, Sync, Unpin
 ScrollMode | enum [non_exhaustive] | { Flow, Stacked }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
-    auto: Send, Sync, Unpin
-SearchError | enum [non_exhaustive] | { InvalidRegex(String), QueryTooLong, InvalidInput(String) }
-    traits: Clone, Debug, Display, Eq, Error, From, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 SearchHit | struct [non_exhaustive] | { range: ChapterRange, snippet: String, snippet_match: Range<usize>, in_reading: bool, visibility: HitVisibility }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
@@ -1365,9 +1362,6 @@ search | mod |
 search::HitVisibility | enum [non_exhaustive] | { NotChecked, Visible, Hidden }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-search::SearchError | enum [non_exhaustive] | { InvalidRegex(String), QueryTooLong, InvalidInput(String) }
-    traits: Clone, Debug, Display, Eq, Error, From, PartialEq, StructuralPartialEq
-    auto: Send, Sync, Unpin
 search::SearchHit | struct [non_exhaustive] | { range: ChapterRange, snippet: String, snippet_match: Range<usize>, in_reading: bool, visibility: HitVisibility }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1376,8 +1370,8 @@ search::SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normal
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .with_chapter_end:fn<impl Into<Option<usize>>>(self: Self, value: impl Into) -> Self
-search::search_book | function | fn(book: &Book, query: &str, options: &SearchOptions) -> Result<Vec<SearchHit>, SearchError>
-search::search_book_each | function | fn(book: &Book, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<usize, SearchError>
+search::search_book | function | fn(book: &Book, query: &str, options: &SearchOptions) -> Result<Vec<SearchHit>>
+search::search_book_each | function | fn(book: &Book, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<usize>
 speech | mod | 
 speech::MAX_SENTENCES_PER_BOOK | constant | usize
 speech::MAX_SENTENCES_PER_CHAPTER | constant | usize

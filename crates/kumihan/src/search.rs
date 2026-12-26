@@ -53,6 +53,7 @@ use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
 
 use crate::book::{Book, NonLinear};
 use crate::chapter_cache::Admit;
+use crate::error::{Error, Result};
 use crate::html;
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
 
@@ -202,7 +203,7 @@ pub struct SearchOptions {
     /// false. They do not count towards [`SearchOptions::max_hits`]. Only the
     /// [`BookSession`](crate::BookSession) searches can do this; call those.
     /// [`search_book`] and [`search_book_each`] give
-    /// [`SearchError::InvalidInput`] for it.
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for it.
     pub skip_hidden: bool,
 }
 
@@ -233,30 +234,6 @@ impl Default for SearchOptions {
         }
     }
 }
-
-/// Why a search could not be run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SearchError {
-    /// The regex did not compile (message from the regex crate).
-    InvalidRegex(String),
-    /// Query exceeds the length cap for its mode.
-    QueryTooLong,
-    /// An option that this function cannot follow (the message says which).
-    InvalidInput(String),
-}
-
-impl std::fmt::Display for SearchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            SearchError::InvalidRegex(msg) => write!(f, "invalid regular expression: {msg}"),
-            SearchError::QueryTooLong => write!(f, "search query too long"),
-            SearchError::InvalidInput(msg) => f.write_str(msg),
-        }
-    }
-}
-
-impl std::error::Error for SearchError {}
 
 /// Stands in for a compiled regular expression when the `regex` feature is off. It is
 /// never built (a regular-expression search is refused first), and it finds nothing.
@@ -915,11 +892,12 @@ fn is_covered(ranges: &[TextRange], start: usize, end: usize) -> bool {
 }
 
 /// Search the book for `query` and collect the hits, in reading order. Use [`search_book_each`] to stream them.
-pub fn search_book(
-    book: &Book,
-    query: &str,
-    options: &SearchOptions,
-) -> Result<Vec<SearchHit>, SearchError> {
+///
+/// A regular expression that does not compile is an
+/// [`ErrorKind::InvalidRegex`](crate::ErrorKind::InvalidRegex); a query that is
+/// too long, or an option this function cannot follow, is an
+/// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
+pub fn search_book(book: &Book, query: &str, options: &SearchOptions) -> Result<Vec<SearchHit>> {
     crate::book::guarded(
         || Ok(Vec::new()),
         || {
@@ -944,10 +922,10 @@ pub fn search_book_each(
     query: &str,
     options: &SearchOptions,
     on_hit: &mut dyn FnMut(SearchHit) -> bool,
-) -> Result<usize, SearchError> {
+) -> Result<usize> {
     if options.skip_hidden {
-        return Err(SearchError::InvalidInput(
-            "skip_hidden needs the styles: search with BookSession::search".to_string(),
+        return Err(Error::invalid_input(
+            "skip_hidden needs the styles: search with BookSession::search",
         ));
     }
     search_each_hidden(book, query, options, None, on_hit)
@@ -961,11 +939,11 @@ pub(crate) fn search_each_hidden(
     options: &SearchOptions,
     mut hidden_of: Option<&mut dyn FnMut(usize) -> Arc<Vec<TextRange>>>,
     on_hit: &mut dyn FnMut(SearchHit) -> bool,
-) -> Result<usize, SearchError> {
+) -> Result<usize> {
     let query_chars = query.chars().count();
     if options.regex {
         if query_chars > MAX_REGEX_QUERY_CHARS {
-            return Err(SearchError::QueryTooLong);
+            return Err(Error::invalid_input("search query too long"));
         }
         if query.trim().is_empty() {
             return Ok(0);
@@ -973,7 +951,7 @@ pub(crate) fn search_each_hidden(
     } else if query_chars > MAX_PLAIN_QUERY_CHARS * 4 {
         // Raw cap before normalization; the normalized cap is
         // checked below. (Whitespace-heavy queries shrink.)
-        return Err(SearchError::QueryTooLong);
+        return Err(Error::invalid_input("search query too long"));
     }
 
     // The query is searched in its composed form, as the text is.
@@ -991,7 +969,7 @@ pub(crate) fn search_each_hidden(
                 .size_limit(1 << 20)
                 .dfa_size_limit(1 << 20)
                 .build()
-                .map_err(|e| SearchError::InvalidRegex(e.to_string()))?,
+                .map_err(Error::regex)?,
         )
     } else {
         None
@@ -1000,9 +978,7 @@ pub(crate) fn search_each_hidden(
     // caller learns the feature is off instead of getting no hits.
     #[cfg(not(feature = "regex"))]
     if options.regex {
-        return Err(SearchError::InvalidRegex(
-            "regular expressions (feature `regex` is disabled)".to_string(),
-        ));
+        return Err(Error::regex_off());
     }
     #[cfg(not(feature = "regex"))]
     let compiled: Option<NoRegex> = None;
@@ -1017,7 +993,7 @@ pub(crate) fn search_each_hidden(
         q
     };
     if plain_query.len() > MAX_PLAIN_QUERY_CHARS {
-        return Err(SearchError::QueryTooLong);
+        return Err(Error::invalid_input("search query too long"));
     }
     if !options.regex && plain_query.is_empty() {
         return Ok(0);

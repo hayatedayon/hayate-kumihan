@@ -90,7 +90,7 @@
 //! With a feature off, `Format` still has its variant and the functions still
 //! exist: opening such a file is an [`ErrorKind::Unsupported`] error that names
 //! the feature, drawing an SVG leaves it out, and a regular-expression search
-//! returns [`SearchError::InvalidRegex`].
+//! returns [`ErrorKind::InvalidRegex`].
 //!
 //! # Threads
 //!
@@ -583,8 +583,6 @@ pub use display::{
 pub use fixed_layout::{FixedPagePlacement, FixedSpread};
 #[doc(no_inline)]
 pub use reading::PageProgress;
-#[doc(no_inline)]
-pub use search::SearchError;
 #[doc(no_inline)]
 pub use speech::{RubyHandling, SpeechOptions, SpeechSegment, Ssml, SsmlMark, SsmlOptions};
 
@@ -3353,10 +3351,10 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[1].range.len(), 4);
         // Invalid regex is an error, not a panic or empty result.
-        assert!(matches!(
-            search_book(&book, "(", &opts),
-            Err(SearchError::InvalidRegex(_))
-        ));
+        let error = search_book(&book, "(", &opts).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidRegex);
+        // 元の誤りは source に残る。
+        assert!(std::error::Error::source(&error).is_some());
         // Empty regex matches are skipped.
         assert_eq!(search_book(&book, "x*", &opts).unwrap().len(), 0);
     }
@@ -3372,7 +3370,10 @@ mod tests {
             ..Default::default()
         };
         match search_book(&book, "第[0-9]+章", &opts) {
-            Err(SearchError::InvalidRegex(message)) => assert!(message.contains("`regex`")),
+            Err(error) => {
+                assert_eq!(error.kind(), ErrorKind::InvalidRegex);
+                assert!(error.to_string().contains("`regex`"));
+            }
             other => panic!("expected the feature to be named, got {other:?}"),
         }
     }

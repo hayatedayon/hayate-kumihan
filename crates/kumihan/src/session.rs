@@ -628,9 +628,9 @@ impl BookSession {
     /// The session keeps the hidden ranges of the chapters it has looked at
     /// until those settings change.
     ///
-    /// A [`SearchError`](crate::SearchError) comes back as
-    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) with it as
-    /// the [`source`](std::error::Error::source).
+    /// The query and the options are refused as
+    /// [`search_book`](crate::search_book) refuses them, except that
+    /// [`SearchOptions::skip_hidden`] is followed here.
     pub fn search(
         &mut self,
         settings: &LayoutSettings,
@@ -665,7 +665,6 @@ impl BookSession {
                 Some(&mut |chapter| self.hidden_ranges(chapter, &settings)),
                 on_hit,
             )
-            .map_err(Error::from)
         })
     }
 
@@ -5640,7 +5639,7 @@ mod tests {
 #[cfg(test)]
 mod hidden_text_tests {
     use super::*;
-    use crate::search::{search_book, HitVisibility, SearchError};
+    use crate::search::{search_book, HitVisibility};
     use crate::speech::{book_ssml, speech_segments};
     use crate::{CharOffset, WritingMode};
 
@@ -5710,10 +5709,8 @@ mod hidden_text_tests {
         let shown = found(&mut session, &settings, "猫", &skip);
         assert_eq!(shown, [hits[0], hits[2], hits[5]]);
         // 本だけの検索は黙って全部返さない。
-        assert!(matches!(
-            search_book(session.book(), "猫", &skip),
-            Err(SearchError::InvalidInput(_))
-        ));
+        let error = search_book(session.book(), "猫", &skip).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
 
     #[test]
@@ -5866,19 +5863,29 @@ mod hidden_text_tests {
     }
 
     #[test]
-    fn a_search_error_keeps_its_kind() {
+    fn a_refused_search_has_the_same_kind_from_a_book_and_a_session() {
         let mut session = session("", "<p>猫</p>");
-        let options = SearchOptions::default();
+        let regex = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
         let long = "猫".repeat(100_000);
-        let error = session
-            .search(&LayoutSettings::default(), &long, &options)
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidInput);
-        let source = std::error::Error::source(&error).unwrap();
-        assert_eq!(
-            source.downcast_ref::<SearchError>(),
-            Some(&SearchError::QueryTooLong)
-        );
+        for (query, options, kind) in [
+            (
+                long.as_str(),
+                SearchOptions::default(),
+                ErrorKind::InvalidInput,
+            ),
+            (long.as_str(), regex.clone(), ErrorKind::InvalidInput),
+            ("(", regex, ErrorKind::InvalidRegex),
+        ] {
+            let from_book = search_book(session.book(), query, &options).unwrap_err();
+            let from_session = session
+                .search(&LayoutSettings::default(), query, &options)
+                .unwrap_err();
+            assert_eq!(from_book.kind(), kind);
+            assert_eq!(from_session.kind(), kind);
+        }
     }
 
     /// ページに塗られる字形が置かれた本文の位置。見えない字は、場所を取る透明な字形になる。

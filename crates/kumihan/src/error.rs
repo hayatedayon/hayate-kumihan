@@ -4,7 +4,10 @@
 //! [`ErrorKind`] to branch on. Errors of the libraries behind the
 //! scenes (zip, XML) never appear in the public API: their message
 //! is kept in the text of the error, not as a typed source, so a
-//! major update of those libraries cannot break callers.
+//! major update of those libraries cannot break callers. The one
+//! exception is a search pattern that does not compile: the
+//! compiler's error is the `source`, to be read as text. Its type
+//! is not part of the API.
 
 use std::fmt;
 
@@ -50,6 +53,11 @@ pub enum ErrorKind {
     /// [`OpenOptions::password`](crate::OpenOptions::password) gave none or a
     /// wrong one.
     PasswordRequired,
+    /// The regular expression of a search did not compile, or regular
+    /// expressions are not compiled in (the `regex` feature). When the
+    /// expression did not compile, the
+    /// [`source`](std::error::Error::source) says where it is wrong.
+    InvalidRegex,
 }
 
 /// The error of every fallible public function that opens, lays out
@@ -74,7 +82,9 @@ enum Detail {
     Io(std::io::Error),
     /// An `Unsupported` failure because the book is protected.
     Protected(crate::info::Protection, &'static str),
-    Search(crate::SearchError),
+    /// A search pattern that did not compile.
+    #[cfg(feature = "regex")]
+    Regex(regex::Error),
     Cache(crate::cache::CacheError),
 }
 
@@ -138,6 +148,24 @@ impl Error {
         Self {
             kind: ErrorKind::Cancelled,
             detail: Detail::Static("the layout was cancelled"),
+        }
+    }
+
+    #[cfg(feature = "regex")]
+    pub(crate) fn regex(error: regex::Error) -> Self {
+        Self {
+            kind: ErrorKind::InvalidRegex,
+            detail: Detail::Regex(error),
+        }
+    }
+
+    #[cfg(not(feature = "regex"))]
+    pub(crate) fn regex_off() -> Self {
+        Self {
+            kind: ErrorKind::InvalidRegex,
+            detail: Detail::Static(
+                "invalid regular expression: regular expressions (feature `regex` is disabled)",
+            ),
         }
     }
 
@@ -241,7 +269,8 @@ impl fmt::Display for Error {
                 write!(f, "password required: {what}")
             }
             Detail::Protected(_, what) => write!(f, "unsupported: {what}"),
-            Detail::Search(error) => error.fmt(f),
+            #[cfg(feature = "regex")]
+            Detail::Regex(error) => write!(f, "invalid regular expression: {error}"),
             Detail::Cache(error) => error.fmt(f),
         }
     }
@@ -251,20 +280,10 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.detail {
             Detail::Io(error) => Some(error),
-            Detail::Search(error) => Some(error),
+            #[cfg(feature = "regex")]
+            Detail::Regex(error) => Some(error),
             Detail::Cache(error) => Some(error),
             _ => None,
-        }
-    }
-}
-
-/// [`ErrorKind::InvalidInput`], with the [`SearchError`](crate::SearchError) as
-/// the [`source`](std::error::Error::source).
-impl From<crate::SearchError> for Error {
-    fn from(error: crate::SearchError) -> Self {
-        Self {
-            kind: ErrorKind::InvalidInput,
-            detail: Detail::Search(error),
         }
     }
 }
