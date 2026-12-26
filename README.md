@@ -138,6 +138,7 @@ C や Swift などの呼び出し口は、0.2.0 にはありません。
 
 - `hayate-kumihan`（`crates/kumihan`）は、本を開いて組むライブラリ本体です。
 - `hayate-kumihan-render-tiny-skia`（`crates/render-tiny-skia`）は、表示リストを tiny-skia で描く参照の描画器です。
+  公開する型に tiny-skia の型が出るので、tiny-skia の大きい版上げはこのクレートの壊す変更になります（画素はバイト列でも受け取れます）。
 - `hayate-kumihan-cli`（`crates/cli`）は、組版の結果を PNG にする確認用の CLI で、ライブラリには含まれません。
 
 ## Rust の版

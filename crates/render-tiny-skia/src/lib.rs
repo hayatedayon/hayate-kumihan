@@ -27,6 +27,8 @@ use hayate_kumihan::display::{
 
 /// The `tiny-skia` this renderer draws with, re-exported so callers use the
 /// same version for the [`Pixmap`](tiny_skia::Pixmap) that `render` returns.
+/// A new major version of it is a breaking change of this crate. To stay clear
+/// of it, read the pixels with [`Rendered::rgba_premultiplied`].
 pub use tiny_skia;
 
 /// Largest page pixmap `render` allocates, in pixels (256 MiB RGBA).

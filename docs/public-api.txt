@@ -1418,6 +1418,10 @@ Rendered | struct | {  ..private }
     traits: Debug
     auto: Send, Sync, Unpin
     .pixmap:fn(self: &Self) -> &Pixmap
+    .width:fn(self: &Self) -> u32
+    .height:fn(self: &Self) -> u32
+    .rgba_premultiplied:fn(self: &Self) -> &[u8]
+    .into_rgba_premultiplied:fn(self: Self) -> Vec<u8>
     .report:fn(self: &Self) -> &RenderReport
     .into_pixmap:fn(self: Self) -> Pixmap
     .into_parts:fn(self: Self) -> (Pixmap, RenderReport)

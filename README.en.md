@@ -138,6 +138,7 @@ There are no bindings for C, Swift or other languages in 0.2.0.
 
 - `hayate-kumihan` (`crates/kumihan`) is the library itself, which opens and typesets books.
 - `hayate-kumihan-render-tiny-skia` (`crates/render-tiny-skia`) is a reference renderer that draws display lists with tiny-skia.
+  Its public types include types of tiny-skia, so a new major version of tiny-skia is a breaking change of this crate (the pixels can also be read as bytes).
 - `hayate-kumihan-cli` (`crates/cli`) is a CLI for checking that turns the typeset result into a PNG, and it is not part of the library.
 
 ## Rust version

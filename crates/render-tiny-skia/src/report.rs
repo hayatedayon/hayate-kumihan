@@ -246,6 +246,31 @@ impl Rendered {
         &self.pixmap
     }
 
+    /// The width in pixels.
+    pub fn width(&self) -> u32 {
+        self.pixmap.width()
+    }
+
+    /// The height in pixels.
+    pub fn height(&self) -> u32 {
+        self.pixmap.height()
+    }
+
+    /// The pixels as bytes, four per pixel (R, G, B, A) from the top left,
+    /// row by row, with no padding: a row is `width() * 4` bytes. The colour
+    /// is multiplied by the alpha. Where a pixel is opaque that changes
+    /// nothing, so opaque pixels can be handed on as plain RGBA; elsewhere,
+    /// divide the colour by the alpha first if plain RGBA is wanted.
+    pub fn rgba_premultiplied(&self) -> &[u8] {
+        self.pixmap.data()
+    }
+
+    /// The bytes of [`rgba_premultiplied`](Rendered::rgba_premultiplied),
+    /// without copying them.
+    pub fn into_rgba_premultiplied(self) -> Vec<u8> {
+        self.pixmap.take()
+    }
+
     /// What was drawn and what could not be.
     pub fn report(&self) -> &RenderReport {
         &self.report
@@ -375,5 +400,28 @@ impl RenderReport {
                 kind,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RenderReport, Rendered};
+
+    #[test]
+    fn the_pixels_can_be_read_without_the_pixmap_type() {
+        let mut pixmap = tiny_skia::Pixmap::new(3, 2).expect("pixmap");
+        pixmap.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+        let rendered = Rendered::new(pixmap, RenderReport::default());
+        assert_eq!((rendered.width(), rendered.height()), (3, 2));
+        assert_eq!(rendered.rgba_premultiplied().len(), 3 * 2 * 4);
+        assert_eq!(rendered.into_rgba_premultiplied()[..4], [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn the_colour_of_a_see_through_pixel_is_multiplied_by_its_alpha() {
+        let mut pixmap = tiny_skia::Pixmap::new(1, 1).expect("pixmap");
+        pixmap.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 128));
+        let rendered = Rendered::new(pixmap, RenderReport::default());
+        assert_eq!(rendered.rgba_premultiplied(), [128, 0, 0, 128]);
     }
 }
