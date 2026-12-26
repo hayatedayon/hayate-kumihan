@@ -2316,6 +2316,8 @@ fn push_horizontal_text(
                 });
             }
         }
+        // 分ける位置で分けて整形した所の約物を、続けて整形したときと同じに詰める。
+        let joint = (!first).then_some(items.len());
         first = false;
         let mut glyphs = shaper.shape(part, size, false, style, offset);
         if !style.break_all {
@@ -2340,6 +2342,10 @@ fn push_horizontal_text(
             }
         }
         flush_word(shaper, &mut word, &mut has_letter, size, style, items);
+        if let Some(joint) = joint {
+            let trim = seams::Trim::of(style, false);
+            seams::narrow(shaper, items, joint, trim, trim, false, || false);
+        }
     }
     join_em_dash_pairs(items, from);
     if style.keep_all {
@@ -15537,6 +15543,31 @@ mod glyph_tests {
         };
         let (one, two) = (visited(500), visited(1_000));
         assert!(two <= 2 * one + 8, "{one} {two}");
+    }
+
+    /// `unicode-range` や字体の割り当てで面が分かれる境でも、約物の組を詰める。
+    #[test]
+    fn punctuation_is_narrowed_where_the_face_changes() {
+        let mut fs = fonts();
+        fs.db_mut()
+            .load_font_data(include_bytes!("../tests/fonts/HayateTestOffsets.ttf").to_vec());
+        let mut shaper = Shaper::new(&mut fs);
+        let serif = FamilyChoice::Name("HayateTestSerif".into());
+        // 「。」だけが範囲の中なので、「「」は次の家族で整形する。
+        let mut ranged = plain_style();
+        ranged.family = serif.clone();
+        ranged.fallback_family = serif.clone();
+        ranged.unicode_ranges = vec![(0x3002, 0x3002)];
+        // 頭の字体は「。」を持たないので、「。」だけを本の字体の面で整形する。
+        let mut assigned = plain_style();
+        assigned.family = FamilyChoice::Name("HayateTestOffsets".into());
+        assigned.book_faces = vec![(serif, Vec::new())];
+        for (style, two_faces) in [(ranged, false), (assigned, true)] {
+            let glyphs = shaper.shape("。「", 20.0, false, &style, 0);
+            assert_eq!(glyphs.len(), 2);
+            assert_eq!(glyphs[0].font_id != glyphs[1].font_id, two_faces);
+            assert_eq!(glyphs[0].advance, 10.0);
+        }
     }
 
     /// 区間が章の全字形を持つので、`Glyph` と `Item` の大きさは組む間のメモリに直接効く。
