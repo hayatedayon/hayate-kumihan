@@ -23,6 +23,7 @@ The public API will change until 0.2.0 is released.
 - Long words in Latin script are split at line ends according to the book's CSS `hyphens`, and the `hyphenation` field of `LayoutSettings` chooses what happens to books that do not set it.
 - It provides the features a reading app relies on, such as full-text search, spread and progress calculations, and the ability to express a position with an EPUB CFI. Turn on `readings` in `SearchOptions` to search a book by its ruby readings too.
 - A layout can be cancelled from another thread, and you can receive its progress chapter by chapter (`layout_with` and the other `_with` methods).
+- When you only need the total page count or the text range of each page, `BookSession::paginate` finds them without keeping the contents of the pages.
 - `linear="no"` chapters (such as notes) are left out of the book's flow and of search by default. Pass `NonLinear::InFlow` in the `non_linear` field of `LayoutSettings` and `SearchOptions` to put every chapter in the flow, in spine order, and in search.
 - It also ships a reference renderer that draws display lists (tiny-skia) and a CLI for checking.
 

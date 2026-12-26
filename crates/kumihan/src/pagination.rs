@@ -1,0 +1,281 @@
+//! ページの境と、それを作った本・設定・字体の鍵。
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
+
+use crate::cache::book_cache_key;
+use crate::fonts::LayoutEnvironmentKey;
+use crate::location::PageBounds;
+use crate::{Book, BookPosition, ChapterRange, CharOffset, Page, TextRange};
+
+/// Where the pages of a layout begin and end, and the keys of the book, the
+/// settings and the fonts they were made with. It holds no page content: get one
+/// from [`BookSession::paginate`](crate::BookSession::paginate), which lays the
+/// book out without keeping its pages, or from
+/// [`Layout::pagination`](crate::Layout::pagination).
+///
+/// Two are equal when their keys and their pages are the same and both are of
+/// the whole book or both are of one chapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pagination {
+    book_key: u64,
+    settings_key: u64,
+    environment_key: LayoutEnvironmentKey,
+    spans: Arc<Spans>,
+}
+
+impl Pagination {
+    /// The number of pages.
+    pub fn page_count(&self) -> usize {
+        self.spans.pages.len()
+    }
+
+    /// The range of the text on the page at `page_index`, the
+    /// [`Page::range`] of that page. `None` when there is no such page.
+    pub fn page_range(&self, page_index: usize) -> Option<ChapterRange> {
+        let span = self.spans.pages.get(page_index)?;
+        // ページの無い章は、次の章と同じ始まりになる。始まりがページの番号以下の最後の章が持つ。
+        let after = self
+            .spans
+            .chapters
+            .partition_point(|chapter| chapter.first_page <= page_index);
+        let chapter = &self.spans.chapters[after - 1];
+        Some(ChapterRange::new(
+            chapter.chapter_index,
+            TextRange::new(span.start, span.end),
+        ))
+    }
+
+    /// The indices of the chapters that were laid out, in the order of their
+    /// pages.
+    pub fn chapters(&self) -> impl Iterator<Item = usize> + '_ {
+        self.spans.chapters.iter().map(|c| c.chapter_index)
+    }
+
+    /// The indices, as [`page_range`](Self::page_range) takes them, of the pages
+    /// of the chapter `chapter_index`: its first page and how many there are.
+    /// `None` when that chapter was not laid out.
+    pub fn chapter_page_range(&self, chapter_index: usize) -> Option<Range<usize>> {
+        // 章は番号の順に組むので、番号で二分探索できる。
+        let chapters = &self.spans.chapters;
+        let i = chapters
+            .binary_search_by_key(&chapter_index, |c| c.chapter_index)
+            .ok()?;
+        let end = chapters
+            .get(i + 1)
+            .map_or(self.spans.pages.len(), |next| next.first_page);
+        Some(chapters[i].first_page..end)
+    }
+
+    /// The index of the page that holds `position`, the answer
+    /// [`BookPosition::page_in`] gives for the pages of the same layout,
+    /// including pages with no text. `None` when the chapter was not laid out.
+    pub fn page_for_position(&self, position: BookPosition) -> Option<usize> {
+        let range = self.chapter_page_range(position.chapter_index)?;
+        let pages = self.spans.pages.get(range.clone())?;
+        position
+            .page_among(pages.iter().map(|span| PageBounds {
+                chapter_index: position.chapter_index,
+                start: span.start,
+                end: span.end,
+                has_text: span.has_text,
+            }))
+            .map(|i| range.start + i)
+    }
+
+    /// The key of the fonts and limits the pages were made with. See
+    /// [`Layout::layout_environment_key`](crate::Layout::layout_environment_key).
+    pub fn layout_environment_key(&self) -> LayoutEnvironmentKey {
+        self.environment_key
+    }
+
+    /// 章ごとの番号とページ。ページ割りの記録を作る側が読む。
+    #[allow(dead_code, reason = "ページ割りの記録を作る側が読む")]
+    pub(crate) fn chapter_spans(&self) -> impl Iterator<Item = (usize, &[PageSpan])> {
+        let pages = &self.spans.pages;
+        let chapters = &self.spans.chapters;
+        chapters.iter().enumerate().map(move |(i, chapter)| {
+            let end = chapters
+                .get(i + 1)
+                .map_or(pages.len(), |next| next.first_page);
+            (chapter.chapter_index, &pages[chapter.first_page..end])
+        })
+    }
+
+    /// 本全体を組んだものか。`false` は章 1 つだけを組んだもの。
+    #[allow(dead_code, reason = "ページ割りの記録を作る側が読む")]
+    pub(crate) fn is_whole_book(&self) -> bool {
+        self.spans.whole_book
+    }
+
+    /// 本の鍵（[`book_cache_key`]）。
+    #[allow(dead_code, reason = "ページ割りの記録を作る側が読む")]
+    pub(crate) fn book_key(&self) -> u64 {
+        self.book_key
+    }
+
+    /// 設定の鍵（[`crate::cache::settings_cache_key`]）。
+    #[allow(dead_code, reason = "ページ割りの記録を作る側が読む")]
+    pub(crate) fn settings_key(&self) -> u64 {
+        self.settings_key
+    }
+}
+
+/// 1 ページの境。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PageSpan {
+    pub(crate) start: CharOffset,
+    pub(crate) end: CharOffset,
+    pub(crate) has_text: bool,
+    pub(crate) vertical: bool,
+}
+
+impl PageSpan {
+    pub(crate) fn of(page: &Page) -> Self {
+        Self {
+            start: page.char_start,
+            end: page.char_end,
+            has_text: page.char_start < page.char_end || page.has_text(),
+            vertical: page.vertical,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ChapterStart {
+    chapter_index: usize,
+    first_page: usize,
+}
+
+/// 組んだ章の順に積んだ、ページの境。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Spans {
+    /// 本全体を組んだ印。
+    whole_book: bool,
+    chapters: Vec<ChapterStart>,
+    pages: Vec<PageSpan>,
+}
+
+impl Spans {
+    pub(crate) fn push_chapter(
+        &mut self,
+        chapter_index: usize,
+        pages: impl IntoIterator<Item = PageSpan>,
+    ) {
+        self.chapters.push(ChapterStart {
+            chapter_index,
+            first_page: self.pages.len(),
+        });
+        self.pages.extend(pages);
+    }
+
+    /// 本全体を組み終えた印を付ける。
+    pub(crate) fn mark_whole_book(&mut self) {
+        self.whole_book = true;
+    }
+
+    /// 組み終えたあと、伸ばすときに余った分を返す。
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.chapters.shrink_to_fit();
+        self.pages.shrink_to_fit();
+    }
+}
+
+/// 本の鍵は本の全部の章を読んで作るので、頼まれるまで作らず、作った値は session と分け合う。
+/// 本は変わらないので、値も変わらない。
+#[derive(Clone)]
+pub(crate) struct BookKey {
+    book: Arc<Book>,
+    key: Arc<OnceLock<u64>>,
+}
+
+impl BookKey {
+    pub(crate) fn new(book: Arc<Book>) -> Self {
+        Self {
+            book,
+            key: Arc::default(),
+        }
+    }
+
+    // 読み取りに失敗した章は決まった値で混ぜる（`book_cache_key`）。今は本文を全部持つので起きないが、
+    // 章を後から読む形にするなら、失敗した値を覚え続けないようにする。
+    pub(crate) fn get(&self) -> u64 {
+        *self.key.get_or_init(|| book_cache_key(&self.book))
+    }
+}
+
+/// `Book` の中身を書き出さない。
+impl std::fmt::Debug for BookKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BookKey")
+            .field("key", &self.key.get())
+            .finish_non_exhaustive()
+    }
+}
+
+/// [`Pagination`] を作るまで、組んだ結果が持つ控え。
+#[derive(Clone, Debug)]
+pub(crate) struct PaginationSource {
+    pub(crate) book_key: BookKey,
+    pub(crate) settings_key: u64,
+    pub(crate) spans: Arc<Spans>,
+}
+
+impl PaginationSource {
+    pub(crate) fn pagination(&self, environment_key: LayoutEnvironmentKey) -> Pagination {
+        Pagination {
+            book_key: self.book_key.get(),
+            settings_key: self.settings_key,
+            environment_key,
+            spans: Arc::clone(&self.spans),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::{settings_cache_key, PaginationCache};
+    use crate::{Engine, LayoutControl, LayoutSettings};
+
+    /// 記録を作る側が読む値が、`PaginationCache::from_pages` の元になる値と同じ。
+    #[test]
+    fn the_keys_and_the_spans_are_those_of_a_cache_made_from_the_pages() {
+        let mut engine = Engine::builder().system_fonts(false).build();
+        engine
+            .load_user_font_bytes(include_bytes!("../tests/fonts/HayateTestSerif.ttf"))
+            .unwrap();
+        let book = Book::from_html("<p>本文の段落です。</p>", "t").unwrap();
+        let mut session = engine.session(book.clone()).unwrap();
+        let settings = LayoutSettings::default();
+        let layout = session.layout(&settings).unwrap();
+        let counted = session.paginate(&settings, LayoutControl::new()).unwrap();
+        let cache = PaginationCache::from_pages(
+            &book,
+            &settings,
+            layout.layout_environment_key(),
+            &layout.pages,
+        );
+        for pagination in [layout.pagination(), counted.pagination] {
+            assert_eq!(pagination.book_key(), cache.book_cache_key);
+            assert_eq!(pagination.settings_key(), settings_cache_key(&settings));
+            let spans: Vec<(usize, PageSpan)> = pagination
+                .chapter_spans()
+                .flat_map(|(chapter, pages)| pages.iter().map(move |p| (chapter, *p)))
+                .collect();
+            let cached: Vec<(usize, PageSpan)> = cache
+                .pages
+                .iter()
+                .map(|p| {
+                    let span = PageSpan {
+                        start: p.char_start,
+                        end: p.char_end,
+                        has_text: p.has_text,
+                        vertical: p.vertical,
+                    };
+                    (p.chapter_index, span)
+                })
+                .collect();
+            assert_eq!(spans, cached);
+        }
+    }
+}

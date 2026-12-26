@@ -66,6 +66,7 @@ BookSession | struct | {  ..private }
     .sentence_range_at:fn(self: &mut Self, settings: &LayoutSettings, position: BookPosition) -> Result<Option<ChapterRange>>
     .word_range_at:fn(self: &mut Self, settings: &LayoutSettings, position: BookPosition) -> Result<Option<ChapterRange>>
     .layout_with:fn(self: &mut Self, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Layout>
+    .paginate:fn(self: &mut Self, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Paginated>
     .layout_chapter:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings) -> Result<Layout>
     .layout_chapter_with:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Layout>
     .fixed_layout_spread_page_typeset:fn(self: &mut Self, spread: &FixedSpread, viewport_width: f32, viewport_height: f32, settings: &LayoutSettings) -> Result<PageLayout>
@@ -264,6 +265,7 @@ ImagePlacement | struct | {  ..private }
     .fit_size:fn(self: &Self, max_w: f32, max_h: f32) -> (f32, f32)
 Layout | struct [non_exhaustive] | { pages: Vec<Page>, warnings: Vec<LayoutWarning> ..private }
     traits: Clone, Debug
+    .pagination:fn(self: &Self) -> Pagination
     .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
 LayoutControl | struct | {  ..private }
     traits: Debug, Default
@@ -396,6 +398,16 @@ PageLayout | struct [non_exhaustive] | { page: Page, warnings: Vec<LayoutWarning
     .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
 PageSide | enum [non_exhaustive] | { Left, Right }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+Paginated | struct [non_exhaustive] | { pagination: Pagination, warnings: Vec<LayoutWarning> }
+    traits: Clone, Debug
+Pagination | struct | {  ..private }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    .page_count:fn(self: &Self) -> usize
+    .page_range:fn(self: &Self, page_index: usize) -> Option<ChapterRange>
+    .chapters:fn(self: &Self) -> impl Iterator+?
+    .chapter_page_range:fn(self: &Self, chapter_index: usize) -> Option<Range<usize>>
+    .page_for_position:fn(self: &Self, position: BookPosition) -> Option<usize>
+    .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
 Progress | struct [non_exhaustive] | { done: usize, total: usize, chapter_index: usize }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
 Protection | enum [non_exhaustive] | { Unprotected, Drm, PasswordRequired }
