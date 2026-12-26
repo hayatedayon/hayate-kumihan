@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use super::*;
 use crate::book::*;
 use crate::location::CharOffset;
+use crate::whitespace::{self, Carry, Mode, Next};
 
 /// `<html>` を読み直すときの作り直しの予算。1 章の合計で、行の数（新しい根の行を含む）と、
 /// 写す行の文字列のバイト数。ふつうの章の `<html>` は 1 度か 2 度で、深さ 256 でも 16 回ほどの
@@ -211,7 +212,7 @@ fn text_parts(
 /// 開いている `ruby` 1 つ。
 struct OpenRuby {
     base: String,
-    rt: String,
+    rt: Reading,
     in_rt: bool,
     /// `<ruby>` の所の文脈。
     ctx: InlineContext,
@@ -221,6 +222,46 @@ struct OpenRuby {
     start: usize,
     /// まだ行内になっていない字と要素の出どころ。出どころを控える読みだけが使う。
     sources: Vec<Part>,
+}
+
+/// 集めている読み。ソースの改行と字下げは、本文と同じ決まりでまとめて除く。
+#[derive(Default)]
+struct Reading {
+    /// まとめ終えた読み。
+    done: String,
+    /// 読みのタグや `<br>` で区切られていない、今の区間の字。
+    pending: String,
+}
+
+impl Reading {
+    fn push_str(&mut self, text: &str) {
+        self.pending.push_str(text);
+    }
+
+    /// 区間の字の空白をまとめ、頭と終わりの空白を落として足す。
+    fn flush(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut carry = Carry::LINE_START;
+        let mut text = String::new();
+        for run in whitespace::process(&self.pending, Mode::Collapse, 0, &mut carry, Next::LineEnd)
+        {
+            text.push_str(&run.text);
+        }
+        self.done.push_str(text.trim_matches(' '));
+        self.pending.clear();
+    }
+
+    fn line_break(&mut self) {
+        self.flush();
+        self.done.push('\n');
+    }
+
+    fn finish(mut self) -> String {
+        self.flush();
+        self.done
+    }
 }
 
 /// 開いたままの `ruby` のうち `from` 番目から内側を、外側から順に本文へ出す。
@@ -240,6 +281,7 @@ fn close_ruby(
     } in ruby.drain(from..)
     {
         origins.append(block, current.len(), &mut sources);
+        let rt = rt.finish();
         if !rt.is_empty() {
             current.push(Inline::Ruby {
                 base,
@@ -850,6 +892,7 @@ pub(crate) fn parse_chapter_traced(
                     }) = ruby.pop()
                     {
                         origins.append(blocks.len(), current.len(), &mut sources);
+                        let rt = rt.finish();
                         if rt.is_empty() {
                             current.push(Inline::Text {
                                 text: base,
@@ -888,7 +931,7 @@ pub(crate) fn parse_chapter_traced(
                         stack.len() - usize::from(stack.last().is_some_and(|o| o.tag == "ruby"));
                     ruby.push(OpenRuby {
                         base: String::new(),
-                        rt: String::new(),
+                        rt: Reading::default(),
                         in_rt: false,
                         ctx: context(&elems, &stack, chapter_href),
                         depth,
@@ -908,6 +951,8 @@ pub(crate) fn parse_chapter_traced(
                 // not pollute the base text / plain text.
                 parts.see(&name, closing, self_closing);
                 if let Some(open) = ruby.last_mut() {
+                    // 読みの区間はタグで区切れる（`<rt>` ごとの前後の空白を落とす）。
+                    open.rt.flush();
                     open.in_rt = parts.rt;
                 }
             }
@@ -1005,7 +1050,7 @@ pub(crate) fn parse_chapter_traced(
                         rt, in_rt: true, ..
                     }) = ruby.last_mut()
                     {
-                        rt.push('\n');
+                        rt.line_break();
                     } else {
                         let mut elem_row = context(&elems, &stack, chapter_href).elem;
                         if opts.build_blocks {

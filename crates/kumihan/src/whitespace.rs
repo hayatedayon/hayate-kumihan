@@ -106,11 +106,10 @@ pub(crate) fn process(
     };
 
     // 本文の位置として数える字（改行・CR・タブは数えない）。
-    let counts = |u: &Unit| {
-        !matches!(
-            u,
-            Unit::Space { tab: true } | Unit::Break | Unit::Char('\r')
-        )
+    let counts = |u: &Unit| match u {
+        Unit::Space { tab: true } | Unit::Break => false,
+        Unit::Char(c) => !crate::html::is_dropped_from_plain(*c),
+        Unit::Space { .. } => true,
     };
 
     let mut runs: Vec<Run> = Vec::new();

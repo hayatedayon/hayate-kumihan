@@ -178,17 +178,18 @@ pub(crate) fn is_blank_text(inline: &Inline) -> bool {
     matches!(inline, Inline::Text { text, .. } if is_collapsible_blank(text))
 }
 
+/// 本文（`plain_text`）に数えない字（改行・CR・タブ）。
+pub(crate) fn is_dropped_from_plain(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\t')
+}
+
 /// Characters counted in plain text: everything except `\n`/`\r`/`\t`.
 pub fn plain_char_count(s: &str) -> usize {
-    s.chars()
-        .filter(|c| !matches!(c, '\n' | '\r' | '\t'))
-        .count()
+    s.chars().filter(|&c| !is_dropped_from_plain(c)).count()
 }
 
 pub(crate) fn plain_text_of(s: &str) -> String {
-    s.chars()
-        .filter(|c| !matches!(c, '\n' | '\r' | '\t'))
-        .collect()
+    s.chars().filter(|&c| !is_dropped_from_plain(c)).collect()
 }
 
 /// A block (paragraph-ish unit) of inline content.

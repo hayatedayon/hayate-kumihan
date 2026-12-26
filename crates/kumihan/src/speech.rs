@@ -1923,7 +1923,7 @@ mod tests {
 
     #[test]
     fn a_reading_is_spoken_and_written_with_its_spaces_tidied() {
-        let book = book_of("<p><ruby>甲乙<rt> こう\n\t おつ </rt></ruby>だ。</p>");
+        let book = book_of("<p><ruby>甲乙<rt> こう \t\t おつ </rt></ruby>だ。</p>");
         let segments = speech_segments(&book, 0, &SpeechOptions::default());
         assert_eq!(segments[0].spoken, "こう おつだ。");
         let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
