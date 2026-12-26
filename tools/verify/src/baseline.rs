@@ -450,6 +450,31 @@ mod tests {
         }
     }
 
+    /// 基準の本の全部の章で、`chapter_pages` を最後まで回したページと警告が `layout_chapter` と同じ。
+    #[test]
+    fn chapter_pages_gives_the_pages_of_a_chapter_layout() {
+        for case in cases() {
+            let (mut session, settings) = open_case(&case).expect(&case.name);
+            let chapters = session.book().chapters.len();
+            for chapter in 0..chapters {
+                let layout = session
+                    .layout_chapter(chapter, &settings)
+                    .expect(&case.name);
+                let mut job = session.chapter_pages(chapter, &settings).expect(&case.name);
+                let mut pages = Vec::new();
+                while let Some(page) = job
+                    .next_page(&mut session, LayoutControl::new())
+                    .expect(&case.name)
+                {
+                    pages.push(format!("{page:?}"));
+                }
+                let laid_out: Vec<_> = layout.pages.iter().map(|p| format!("{p:?}")).collect();
+                assert_eq!(pages, laid_out, "{} {chapter}", case.name);
+                assert_eq!(job.warnings(), layout.warnings, "{} {chapter}", case.name);
+            }
+        }
+    }
+
     #[test]
     fn a_difference_names_the_page_and_the_item() {
         let want = "P\t0\tch0\t0..3\titems=2\tlinks=0\t00aa\nI\t0.0\tG\t'あ'\t@0\t1.00 2.00 3.00 4.00\tfs18.00\tw400\t#11111111\nI\t0.1\tG\t'い'\t@1\t1.00 2.00 3.00 4.00\tfs18.00\tw400\t#22222222\n";

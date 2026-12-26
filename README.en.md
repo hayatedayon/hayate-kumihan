@@ -24,6 +24,7 @@ The public API will change until 0.2.0 is released.
 - It provides the features a reading app relies on, such as full-text search, spread and progress calculations, and the ability to express a position with an EPUB CFI. Turn on `readings` in `SearchOptions` to search a book by its ruby readings too.
 - A layout can be cancelled from another thread, and you can receive its progress chapter by chapter (`layout_with` and the other `_with` methods).
 - When you only need the total page count or the text range of each page, `BookSession::paginate` finds them without keeping the contents of the pages.
+- To show a chapter page by page, take its pages one at a time from `BookSession::chapter_pages`. For now the first call lays out the whole chapter, so it takes the time and memory of one chapter.
 - `linear="no"` chapters (such as notes) are left out of the book's flow and of search by default. Pass `NonLinear::InFlow` in the `non_linear` field of `LayoutSettings` and `SearchOptions` to put every chapter in the flow, in spine order, and in search.
 - It also ships a reference renderer that draws display lists (tiny-skia) and a CLI for checking.
 

@@ -124,6 +124,9 @@ fn settled_key(before: LayoutEnvironmentKey, after: LayoutEnvironmentKey) -> Lay
     LayoutEnvironmentKey(h.finish())
 }
 
+mod chapter_pages;
+pub use chapter_pages::ChapterPages;
+
 #[cfg(test)]
 fn check_chapter_fault(book: &Book, chapter_index: usize) {
     if let Some(chapter) = book.chapter_ref(chapter_index) {
@@ -159,6 +162,8 @@ type ReadyChapter = (layout::LayoutOutcome, Vec<PageSpan>);
 /// later (of another book, or in another session of the same engine) starts
 /// warm.
 pub struct BookSession {
+    /// この session だけの印。`ChapterPages` が、作った session かを比べる。
+    identity: Arc<()>,
     /// 本文の見本に漢字・かな・ハングルが多いか。本は変わらないので、1 度だけ調べる。
     mostly_cjk: std::sync::OnceLock<bool>,
     book: Arc<Book>,
@@ -402,6 +407,7 @@ impl BookSession {
         broken_font: bool,
     ) -> Self {
         Self {
+            identity: Arc::default(),
             broken_font,
             hidden: HashMap::new(),
             hidden_key: None,

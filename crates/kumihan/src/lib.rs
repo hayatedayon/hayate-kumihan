@@ -570,7 +570,7 @@ pub use location::{
 };
 pub use pagination::Pagination;
 pub use search::{HitVisibility, SearchHit, SearchOptions};
-pub use session::{BookSession, Layout, PageLayout, Paginated};
+pub use session::{BookSession, ChapterPages, Layout, PageLayout, Paginated};
 pub use stats::EngineStats;
 /// fuzz の的の入口。fuzz のビルドのほかには無い。
 #[cfg(fuzzing)]

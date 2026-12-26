@@ -62,6 +62,7 @@ BookRange | struct | {  ..private }
     .chapter_ranges:fn(self: &Self, book: &Book) -> Vec<ChapterRange>
 BookSession | struct | {  ..private }
     traits: Debug
+    .chapter_pages:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings) -> Result<ChapterPages>
     .book:fn(self: &Self) -> &Arc<Book>
     .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
     .fonts:fn(self: &Self) -> &Fonts
@@ -108,6 +109,14 @@ ChapterCfi | struct | {  ..private }
     .resolve:fn(self: &Self, cfi: &str) -> Result<CharOffset>
     .resolve_range:fn(self: &Self, cfi: &str) -> Result<TextRange>
     .resolve_detailed:fn(self: &Self, cfi: &str) -> Result<CfiResolution<TextRange>>
+ChapterPages | struct | {  ..private }
+    traits: Debug
+    .next_page:fn(self: &mut Self, session: &mut BookSession, control: LayoutControl<'_>) -> Result<Option<Page>>
+    .skip_page:fn(self: &mut Self, session: &mut BookSession, control: LayoutControl<'_>) -> Result<Option<ChapterRange>>
+    .skip_to:fn(self: &mut Self, session: &mut BookSession, offset: CharOffset, control: LayoutControl<'_>) -> Result<()>
+    .next_page_index:fn(self: &Self) -> usize
+    .warnings:fn(self: &Self) -> &[LayoutWarning]
+    .pagination:fn(self: &Self) -> Option<Pagination>
 ChapterRange | struct | {  ..private }
     traits: Clone, Copy, Debug, Eq, From, Hash, PartialEq, StructuralPartialEq
     .DETACHED: const usize
