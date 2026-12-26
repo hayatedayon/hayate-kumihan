@@ -575,9 +575,11 @@ pub fn fixed_layout_spread_pages(
             let mut seen = Vec::new();
             for item in &page.items {
                 if let DisplayItem::Image(placed) = item {
-                    if !seen.contains(&placed.image.id()) {
+                    // 写しを持たない画像は、番号を作らずに済ませる。
+                    let bytes = placed.image.copied_bytes();
+                    if bytes > 0 && !seen.contains(&placed.image.id()) {
                         seen.push(placed.image.id());
-                        copied = copied.saturating_add(placed.image.copied_bytes());
+                        copied = copied.saturating_add(bytes);
                     }
                 }
             }

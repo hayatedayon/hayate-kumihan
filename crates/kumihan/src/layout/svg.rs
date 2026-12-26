@@ -1202,9 +1202,13 @@ fn pattern_cost(
     within
 }
 
-/// True when the bytes look like an SVG containing `<text>`, so
+/// True when the bytes are an SVG containing `<text>`, so
 /// the font database copy is only built when actually needed.
 pub(super) fn svg_has_text(bytes: &[u8]) -> bool {
+    // SVG として開くのは最初の要素が `svg` のものだけ。ラスター画像は先頭の数バイトで終わる。
+    if !crate::image::root_is_svg(bytes) {
+        return false;
+    }
     let text = String::from_utf8_lossy(bytes);
     text.contains("<svg") && text.contains("<text")
 }

@@ -2566,6 +2566,18 @@ impl ImageId {
         Self(hash)
     }
 
+    /// The id of an image file placed as `orientation` turns it.
+    fn of_file(bytes: &[u8], orientation: image::metadata::Orientation) -> Self {
+        let id = Self::of_bytes(bytes);
+        if orientation == image::metadata::Orientation::NoTransforms {
+            return id;
+        }
+        // 同じファイルを向けずに置いた画像と、別の絵。
+        let mut key = id.get().to_le_bytes().to_vec();
+        key.push(orientation.to_exif());
+        Self::of_bytes(&key)
+    }
+
     /// The id as a number, for logs and keys of your own.
     pub fn get(self) -> u64 {
         self.0
@@ -2584,7 +2596,9 @@ pub struct ImageHandle {
 }
 
 struct ImageSource {
-    id: ImageId,
+    /// [`ImageHandle::id`]。ラスター画像のファイルは中身の全部を読んで作るので、
+    /// 初めて聞かれたときに作る。ほかは作るときに入れる。
+    id: std::sync::OnceLock<ImageId>,
     width: u32,
     height: u32,
     /// 本の中の画像の名前。
@@ -2725,16 +2739,9 @@ impl ImageHandle {
         from_image: bool,
     ) -> crate::Result<Self> {
         let (width, height, orientation) = crate::layout::raster_size(&bytes, from_image)?;
-        let mut id = ImageId::of_bytes(&bytes);
-        if orientation != image::metadata::Orientation::NoTransforms {
-            // 同じファイルを向けずに置いた画像と、別の絵。
-            let mut key = id.get().to_le_bytes().to_vec();
-            key.push(orientation.to_exif());
-            id = ImageId::of_bytes(&key);
-        }
         Ok(Self {
             inner: Arc::new(ImageSource {
-                id,
+                id: std::sync::OnceLock::new(),
                 width,
                 height,
                 href: href.map(Arc::from),
@@ -2749,7 +2756,7 @@ impl ImageHandle {
         let picture = ImageId(svg.key());
         Self {
             inner: Arc::new(ImageSource {
-                id,
+                id: id.into(),
                 width,
                 height,
                 href: href.map(Arc::from),
@@ -2762,7 +2769,7 @@ impl ImageHandle {
     pub(crate) fn rasterized(id: ImageId, pixels: Arc<DecodedImage>, href: Option<&str>) -> Self {
         Self {
             inner: Arc::new(ImageSource {
-                id,
+                id: id.into(),
                 width: pixels.width,
                 height: pixels.height,
                 href: href.map(Arc::from),
@@ -2802,7 +2809,17 @@ impl ImageHandle {
 
     /// Identifies the source image; see [`ImageId`].
     pub fn id(&self) -> ImageId {
-        self.inner.id
+        *self.inner.id.get_or_init(|| match &self.inner.data {
+            ImageData::Encoded(bytes, orientation) => ImageId::of_file(bytes, *orientation),
+            // 作るときに入れてあるので、ここへは来ない。
+            ImageData::Decoded(image) => ImageId::of_bytes(&image.rgba),
+            ImageData::Svg(_, picture) => *picture,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_made_its_id(&self) -> bool {
+        self.inner.id.get().is_some()
     }
 
     /// The name of the image in the book, when it is a file of the book.
@@ -2852,7 +2869,7 @@ impl ImageHandle {
     pub fn cache_key(&self) -> ImageId {
         match &self.inner.data {
             ImageData::Svg(_, picture) => *picture,
-            _ => self.inner.id,
+            _ => self.id(),
         }
     }
 
@@ -3011,7 +3028,7 @@ impl ImageHandle {
 impl std::fmt::Debug for ImageHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ImageHandle")
-            .field("id", &self.inner.id)
+            .field("id", &self.id())
             .field("width", &self.inner.width)
             .field("height", &self.inner.height)
             .finish_non_exhaustive()
