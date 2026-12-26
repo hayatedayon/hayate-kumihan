@@ -530,6 +530,7 @@ pub(crate) fn spread_page(
                 content: crate::Rect::new(0.0, 0.0, width, height),
                 items,
                 links: Vec::new(),
+                lines: Vec::new(),
                 chapter_index,
                 char_start: CharOffset::new(0),
                 char_end: CharOffset::new(0),

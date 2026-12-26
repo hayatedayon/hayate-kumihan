@@ -26,7 +26,7 @@ use crate::css::{
 use crate::display::{
     mark_positioned, restack, transformed_bounds, union_rect, ClipCoord, ClipPath, DisplayEffects,
     DisplayItem, FilterFn, GlyphPlacement, Gradient, ImageHandle, ImageMeta, ImagePlacement,
-    LinkArea, LinkTarget, Page, Rect, RectPlacement, Shadow, Transform,
+    LineInk, LinkArea, LinkTarget, Page, PlacedFrom, Rect, RectPlacement, Shadow, Transform,
 };
 use crate::fonts::{FontId, FontSystem, FontWeight, GlyphFlags};
 use crate::html::{is_dropped_from_plain, Block, ElemId, ElemRef, ElemTable, Inline};
@@ -3820,7 +3820,7 @@ fn lay_out_of_flow(
                     let from = page.items.len();
                     if vertical {
                         let x_center = x0 + box_w - at - advance / 2.0;
-                        emit_column(page, line, x_center, y0 + head, len);
+                        emit_column(page, line, x_center, y0 + head, advance, len);
                     } else {
                         emit_row(page, line, y0 + at, x0 + head, advance, len);
                     }
@@ -4054,32 +4054,10 @@ fn image_item(
     }))
 }
 
-/// ページに置いた物のうち、ある時点より後に置いた分の始まり。
-#[derive(Clone, Copy)]
-struct PlacedFrom {
-    items: usize,
-    links: usize,
-}
-
-impl PlacedFrom {
-    fn now(page: &Page) -> Self {
-        Self {
-            items: page.items.len(),
-            links: page.links.len(),
-        }
-    }
-}
-
-/// `from` より後に置いた表示項目とリンクの矩形を、まとめてずらす（`position: relative` と
+/// `from` より後に置いた表示項目・リンクの矩形・行を、まとめてずらす（`position: relative` と
 /// `sticky`）。字を描く所と、それを押せる所が離れないように、片方だけはずらさない。
 fn shift_placed(page: &mut Page, from: PlacedFrom, dx: f32, dy: f32, z_index: i32) {
-    for item in &mut page.items[from.items..] {
-        item.translate(dx, dy);
-    }
-    for link in &mut page.links[from.links..] {
-        link.rect.x += dx;
-        link.rect.y += dy;
-    }
+    page.shift_from(from, dx, dy);
     // ずらした箱は本文に重なるので、本文より後に描く。
     if dx != 0.0 || dy != 0.0 {
         paint_as_positioned(page, from, z_index);
@@ -6654,7 +6632,9 @@ fn chapter_segments(
         let mut ws_carry = whitespace::Carry::LINE_START;
         // 1 つのブロックが作る項目の数にも、表示項目の上限と同じ値を置く（組版の呼び出し全体の
         // 上限は、ブロックの間でしか調べないので、1 つの段落の中では効かない）。
-        let block_item_limit = run.shared.limits.items;
+        // 上限がごく小さくても、字下げのような字でない項目の後ろに最初の字が作れる数は残す。
+        // 残った分は、組み終えた後の `keep_within_ceilings` が落とす。
+        let block_item_limit = run.shared.limits.items.max(16);
         // 文字のある段落の中の小さい画像は、行の中に置く。
         let block_has_text = block.inlines.iter().any(|i| match i {
             Inline::Text { text, .. } => !text.trim().is_empty(),
@@ -6695,7 +6675,7 @@ fn chapter_segments(
             }
             if items.len() >= block_item_limit {
                 run.state
-                    .note_cut(LayoutCeiling::BlockItems(block_item_limit));
+                    .note_cut(LayoutCeiling::BlockItems(run.shared.limits.items));
                 break;
             }
             // `<hr>`: 前までの本文を 1 つの区間にして、罫線だけの区間を足す。
@@ -6753,7 +6733,7 @@ fn chapter_segments(
                     let keep = text.floor_char_boundary(block_item_limit - items.len());
                     if keep < text.len() {
                         run.state
-                            .note_cut(LayoutCeiling::BlockItems(block_item_limit));
+                            .note_cut(LayoutCeiling::BlockItems(run.shared.limits.items));
                     }
                     let text = &text[..keep];
                     let style = resolve_cached(
@@ -9484,7 +9464,9 @@ fn decoration_gap(font_size: f32) -> f32 {
 }
 
 /// Emit one vertical column into the page at column centre `x_center`.
-fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: f32) {
+fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, advance: f32, max_len: f32) {
+    let from = page.items.len();
+    let mut ink = LineInk::default();
     let (offset, gaps, space_gap) = align_offsets(line, max_len, line.align);
     let mut links = LinkTracker::new(true);
     let mut y = top + offset;
@@ -9496,14 +9478,17 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: f
                 decorate(page, g, cell_x, y, g.font_size, g.advance, true);
                 links.note(page, g, cell_x, y, g.font_size, g.advance);
                 emit_emphasis_vertical(page, g, x_center, y);
-                page.items.push(placement(
-                    g,
-                    cell_x,
-                    y,
-                    g.font_size,
-                    g.advance,
-                    g.rotated_in_vertical(),
-                ));
+                ink.push(
+                    page,
+                    placement(
+                        g,
+                        cell_x,
+                        y,
+                        g.font_size,
+                        g.advance,
+                        g.rotated_in_vertical(),
+                    ),
+                );
                 y += g.advance;
                 if g.ch == ' ' {
                     y += space_gap;
@@ -9541,14 +9526,17 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: f
                         g.advance,
                     );
                     emit_emphasis_vertical(page, g, x_center, by);
-                    page.items.push(placement(
-                        g,
-                        x_center - g.font_size / 2.0,
-                        by,
-                        g.font_size,
-                        g.advance,
-                        g.rotated_in_vertical(),
-                    ));
+                    ink.push(
+                        page,
+                        placement(
+                            g,
+                            x_center - g.font_size / 2.0,
+                            by,
+                            g.font_size,
+                            g.advance,
+                            g.rotated_in_vertical(),
+                        ),
+                    );
                     by += g.advance;
                 }
                 let count = ruby_count(rt);
@@ -9561,14 +9549,10 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: f
                     x_center + base_size / 2.0 + decoration_gap(base_size)
                 };
                 for (g, gy) in rt.iter().zip(ruby_positions(rt, start_y, step)) {
-                    page.items.push(placement(
-                        g,
-                        rt_x,
-                        gy,
-                        g.font_size,
-                        g.advance,
-                        g.rotated_in_vertical(),
-                    ));
+                    ink.push(
+                        page,
+                        placement(g, rt_x, gy, g.font_size, g.advance, g.rotated_in_vertical()),
+                    );
                 }
                 y += span + pad_after;
             }
@@ -9580,7 +9564,7 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: f
                 for g in glyphs {
                     decorate(page, g, x_center - cell / 2.0, y, *cell, *cell, true);
                     links.note(page, g, x_center - cell / 2.0, y, *cell, *cell);
-                    page.items.push(placement(g, x, gy, g.advance, size, false));
+                    ink.push(page, placement(g, x, gy, g.advance, size, false));
                     x += g.advance;
                 }
                 y += cell;
@@ -9605,14 +9589,17 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: f
                         g.advance,
                     );
                     emit_emphasis_vertical(page, g, x_center, y);
-                    page.items.push(placement(
-                        g,
-                        x_center - g.font_size / 2.0,
-                        y,
-                        g.font_size,
-                        g.advance,
-                        true,
-                    ));
+                    ink.push(
+                        page,
+                        placement(
+                            g,
+                            x_center - g.font_size / 2.0,
+                            y,
+                            g.font_size,
+                            g.advance,
+                            true,
+                        ),
+                    );
                     y += g.advance;
                 }
             }
@@ -9637,14 +9624,17 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: f
                             true,
                         );
                         links.note(page, g, x_center - size / 2.0, ry, *size, g.advance);
-                        page.items.push(placement(
-                            g,
-                            row_center - g.font_size / 2.0,
-                            ry,
-                            g.font_size,
-                            g.advance,
-                            g.rotated_in_vertical(),
-                        ));
+                        ink.push(
+                            page,
+                            placement(
+                                g,
+                                row_center - g.font_size / 2.0,
+                                ry,
+                                g.font_size,
+                                g.advance,
+                                g.rotated_in_vertical(),
+                            ),
+                        );
                         ry += g.advance;
                     }
                 }
@@ -9682,14 +9672,17 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: f
                     for (g, dx, dy) in glyphs {
                         let v = ascent + dy;
                         links.note(page, g, x_center - height / 2.0, y, *height, *advance);
-                        page.items.push(placement(
-                            g,
-                            x_center + height / 2.0 - (v + g.font_size),
-                            y + dx,
-                            g.font_size,
-                            g.advance,
-                            true,
-                        ));
+                        ink.push(
+                            page,
+                            placement(
+                                g,
+                                x_center + height / 2.0 - (v + g.font_size),
+                                y + dx,
+                                g.font_size,
+                                g.advance,
+                                true,
+                            ),
+                        );
                     }
                     y += advance;
                     continue;
@@ -9713,14 +9706,10 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: f
                 }
                 for (g, dx, dy) in glyphs {
                     links.note(page, g, left, y, *width, *advance);
-                    page.items.push(placement(
-                        g,
-                        left + dx,
-                        y + ascent + dy,
-                        g.advance,
-                        g.font_size,
-                        false,
-                    ));
+                    ink.push(
+                        page,
+                        placement(g, left + dx, y + ascent + dy, g.advance, g.font_size, false),
+                    );
                 }
                 y += advance;
             }
@@ -9743,14 +9732,17 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: f
                         g.font_size,
                         g.advance,
                     );
-                    page.items.push(placement(
-                        g,
-                        x_center - g.font_size / 2.0,
-                        y,
-                        g.font_size,
-                        g.advance,
-                        g.rotated_in_vertical(),
-                    ));
+                    ink.push(
+                        page,
+                        placement(
+                            g,
+                            x_center - g.font_size / 2.0,
+                            y,
+                            g.font_size,
+                            g.advance,
+                            g.rotated_in_vertical(),
+                        ),
+                    );
                     y += g.advance;
                 }
             }
@@ -9804,10 +9796,14 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: f
         }
     }
     links.flush(page);
+    let rect = Rect::new(x_center - advance / 2.0, top, advance, max_len);
+    page.push_line(from, ink, rect, true, line.ends_paragraph);
 }
 
 /// Emit one horizontal row into the page with row-box top `y_top`.
 fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max_len: f32) {
+    let from = page.items.len();
+    let mut ink = LineInk::default();
     let (offset, gaps, space_gap) = align_offsets(line, max_len, line.align);
     let mut links = LinkTracker::new(false);
     let mut x = left + offset;
@@ -9820,8 +9816,7 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
                 decorate(page, g, x, gy, g.advance, g.font_size, false);
                 links.note(page, g, x, gy, g.advance, g.font_size);
                 emit_emphasis_horizontal(page, g, x, gy);
-                page.items
-                    .push(placement(g, x, gy, g.advance, g.font_size, false));
+                ink.push(page, placement(g, x, gy, g.advance, g.font_size, false));
                 x += g.advance;
                 if g.ch == ' ' {
                     x += space_gap;
@@ -9844,8 +9839,7 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
                 for g in base {
                     decorate(page, g, bx, gy, g.advance, g.font_size, false);
                     links.note(page, g, bx, gy, g.advance, g.font_size);
-                    page.items
-                        .push(placement(g, bx, gy, g.advance, g.font_size, false));
+                    ink.push(page, placement(g, bx, gy, g.advance, g.font_size, false));
                     bx += g.advance;
                 }
                 let rt_size = rt.first().map(|g| g.font_size).unwrap_or(0.0);
@@ -9858,8 +9852,7 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
                     gy - rt_size - decoration_gap(base_size)
                 };
                 for (g, gx) in rt.iter().zip(ruby_positions(rt, start_x, step)) {
-                    page.items
-                        .push(placement(g, gx, ry, g.advance, g.font_size, false));
+                    ink.push(page, placement(g, gx, ry, g.advance, g.font_size, false));
                 }
                 x += span + pad_after;
             }
@@ -9868,8 +9861,7 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
                     let gy = y_top + pitch - g.font_size - pitch * 0.12;
                     decorate(page, g, x, gy, g.advance, g.font_size, false);
                     links.note(page, g, x, gy, g.advance, g.font_size);
-                    page.items
-                        .push(placement(g, x, gy, g.advance, g.font_size, false));
+                    ink.push(page, placement(g, x, gy, g.advance, g.font_size, false));
                     x += g.advance;
                 }
             }
@@ -9884,8 +9876,7 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
                     decorate(page, g, x, gy, g.advance, g.font_size, false);
                     links.note(page, g, x, gy, g.advance, g.font_size);
                     emit_emphasis_horizontal(page, g, x, gy);
-                    page.items
-                        .push(placement(g, x, gy, g.advance, g.font_size, false));
+                    ink.push(page, placement(g, x, gy, g.advance, g.font_size, false));
                     x += g.advance;
                 }
             }
@@ -9897,8 +9888,7 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
                     for g in row {
                         decorate(page, g, rx, ry, g.advance, g.font_size, false);
                         links.note(page, g, rx, ry, g.advance, g.font_size);
-                        page.items
-                            .push(placement(g, rx, ry, g.advance, g.font_size, false));
+                        ink.push(page, placement(g, rx, ry, g.advance, g.font_size, false));
                         rx += g.advance;
                     }
                 }
@@ -9910,14 +9900,17 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
                 for g in glyphs {
                     decorate(page, g, x, gy, cell, g.advance, true);
                     links.note(page, g, x, gy, cell, g.advance);
-                    page.items.push(placement(
-                        g,
-                        x + (cell - g.font_size) / 2.0,
-                        gy,
-                        g.font_size,
-                        g.advance,
-                        g.rotated_in_vertical(),
-                    ));
+                    ink.push(
+                        page,
+                        placement(
+                            g,
+                            x + (cell - g.font_size) / 2.0,
+                            gy,
+                            g.font_size,
+                            g.advance,
+                            g.rotated_in_vertical(),
+                        ),
+                    );
                     gy += g.advance;
                 }
                 x += cell;
@@ -9925,14 +9918,10 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
             Item::Hyphen { glyph, active } => {
                 if *active {
                     let gy = y_top + pitch - glyph.font_size - pitch * 0.12;
-                    page.items.push(placement(
-                        glyph,
-                        x,
-                        gy,
-                        glyph.advance,
-                        glyph.font_size,
-                        false,
-                    ));
+                    ink.push(
+                        page,
+                        placement(glyph, x, gy, glyph.advance, glyph.font_size, false),
+                    );
                     x += glyph.advance;
                 }
             }
@@ -9963,14 +9952,10 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
                 }
                 for (g, dx, dy) in glyphs {
                     links.note(page, g, x, baseline + dy, *width, g.font_size);
-                    page.items.push(placement(
-                        g,
-                        x + dx,
-                        baseline + dy,
-                        g.advance,
-                        g.font_size,
-                        false,
-                    ));
+                    ink.push(
+                        page,
+                        placement(g, x + dx, baseline + dy, g.advance, g.font_size, false),
+                    );
                 }
                 x += advance;
             }
@@ -10030,6 +10015,8 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
         }
     }
     links.flush(page);
+    let rect = Rect::new(left, y_top, max_len, pitch);
+    page.push_line(from, ink, rect, false, line.ends_paragraph);
 }
 
 /// `pages` を、ページ数と表示項目の数の上限に収める。超える分はページごと捨てる。1 ページ目だけで
@@ -10048,7 +10035,8 @@ fn keep_within_ceilings(
     let keep = pages
         .iter()
         .take_while(|page| {
-            total = total.saturating_add(page.items.len());
+            // 行 1 つも 1 項目に数える（字の無い行だけが増えても上限で止まる）。
+            total = total.saturating_add(page.items.len() + page.lines.len());
             total <= item_ceiling
         })
         .count();
@@ -10056,9 +10044,12 @@ fn keep_within_ceilings(
         state.note_cut(LayoutCeiling::DisplayItems(item_ceiling));
         pages.truncate(keep.max(1));
         if keep == 0 {
-            pages[0].items.truncate(item_ceiling);
+            let first = &mut pages[0];
+            let (items, lines) = first.fitting(item_ceiling);
+            first.items.truncate(items);
+            first.lines.truncate(lines);
             // 落とした字のリンクは、矩形を残さない。
-            let end = item_number(item_ceiling);
+            let end = item_number(items);
             pages[0].links.retain_mut(|link| {
                 link.glyphs.end = link.glyphs.end.min(end);
                 link.glyphs.start < end
@@ -10077,6 +10068,7 @@ fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings:
                 content: page.content,
                 items: Vec::new(),
                 links: Vec::new(),
+                lines: Vec::new(),
                 chapter_index: page.chapter_index,
                 char_start: CharOffset::new(0),
                 char_end: CharOffset::new(0),
@@ -10089,6 +10081,9 @@ fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings:
         if let Some(finished) = pages.last_mut() {
             finished.flow_used = *cursor;
         }
+    } else {
+        // 項目の無いページは次のページに使うので、字の無い行を持ち越さない。
+        page.lines.clear();
     }
     *cursor = 0.0;
 }
@@ -10929,7 +10924,14 @@ fn emit_table(
                 }
                 for (i, line) in lines.iter().enumerate() {
                     let x_center = x_right - pitch * (i as f32 + 0.5);
-                    emit_column(page, line, x_center, y + pad, (h - pad * 2.0).max(10.0));
+                    emit_column(
+                        page,
+                        line,
+                        x_center,
+                        y + pad,
+                        pitch,
+                        (h - pad * 2.0).max(10.0),
+                    );
                 }
                 if let Some(border) = pc.border.filter(|_| !(empty_hide && cell_empty)) {
                     border_rects(page, x_right - w, y, w, h, border);
@@ -12533,6 +12535,7 @@ fn layout_chapters_inner(
         content: geo.content_rect(),
         items: Vec::new(),
         links: Vec::new(),
+        lines: Vec::new(),
         chapter_index: range.first().map_or(0, |chapter| chapter.index),
         char_start: CharOffset::new(0),
         char_end: CharOffset::new(0),
@@ -12606,7 +12609,8 @@ fn layout_chapters_inner(
             () => {{
                 push_page(&mut pages, &mut page, &mut cursor, settings);
                 while counted_pages < pages.len() {
-                    finished_items += pages[counted_pages].items.len();
+                    let done = &pages[counted_pages];
+                    finished_items += done.items.len() + done.lines.len();
                     counted_pages += 1;
                 }
                 if pages.len() >= page_ceiling {
@@ -12636,10 +12640,12 @@ fn layout_chapters_inner(
             released_segments += 1;
         }
         while counted_pages < pages.len() {
-            finished_items += pages[counted_pages].items.len();
+            let done = &pages[counted_pages];
+            finished_items += done.items.len() + done.lines.len();
             counted_pages += 1;
         }
-        if finished_items + page.items.len() >= item_ceiling {
+        // 行も項目に数える（`keep_within_ceilings` と同じ）。
+        if finished_items + page.items.len() + page.lines.len() >= item_ceiling {
             run.state
                 .note_cut(LayoutCeiling::DisplayItems(item_ceiling));
             break;
@@ -12964,6 +12970,7 @@ fn layout_chapters_inner(
                                     line,
                                     x_center,
                                     geo.top + placement.inline_pos + is,
+                                    pitch,
                                     (placement.inline_size - is - ie).max(10.0),
                                 );
                             } else {
@@ -13081,6 +13088,7 @@ fn layout_chapters_inner(
                         line,
                         x_center,
                         geo.top + cursor + is,
+                        pitch,
                         (col_len - is - ie).max(10.0),
                     );
                 }
@@ -13409,6 +13417,7 @@ fn layout_chapters_inner(
                             content: page.content,
                             items: Vec::new(),
                             links: Vec::new(),
+                            lines: Vec::new(),
                             chapter_index: page.chapter_index,
                             char_start: CharOffset::new(0),
                             char_end: CharOffset::new(0),
@@ -13780,6 +13789,7 @@ fn layout_chapters_inner(
                                         line,
                                         x_center,
                                         tier_top,
+                                        advance,
                                         col_len - float_off,
                                     );
                                 } else {
@@ -13989,7 +13999,14 @@ fn layout_chapters_inner(
                                 if vertical {
                                     let x_center =
                                         geo.width - geo.right - fcur - acc - advance / 2.0;
-                                    emit_column(&mut page, line, x_center, geo.top, active.width);
+                                    emit_column(
+                                        &mut page,
+                                        line,
+                                        x_center,
+                                        geo.top,
+                                        *advance,
+                                        active.width,
+                                    );
                                 } else {
                                     emit_row(
                                         &mut page,
@@ -14179,7 +14196,14 @@ fn layout_chapters_inner(
                         let emit_start = page.items.len();
                         if vertical {
                             let x_center = geo.width - geo.right - cursor - advance / 2.0;
-                            emit_column(&mut page, &line, x_center, geo.top + offset, max_len);
+                            emit_column(
+                                &mut page,
+                                &line,
+                                x_center,
+                                geo.top + offset,
+                                advance,
+                                max_len,
+                            );
                         } else {
                             let y_top = geo.top + cursor;
                             emit_row(&mut page, &line, y_top, geo.left + offset, advance, max_len);
@@ -14252,6 +14276,7 @@ fn layout_chapters_inner(
                         let from = PlacedFrom {
                             items: f.placed_from.items.min(target.items.len()),
                             links: f.placed_from.links.min(target.links.len()),
+                            lines: f.placed_from.lines.min(target.lines.len()),
                         };
                         let at = from.items;
                         let rect_count = rects.len();
@@ -14491,6 +14516,7 @@ fn layout_chapters_inner(
         });
         page.char_start = CharOffset::new(lo);
         page.char_end = CharOffset::new(hi);
+        page.clamp_line_ranges();
         previous_end = Some((page.chapter_index, hi));
     }
     // 空きページは位置から引くページにしないので、次のページの始まりの位置を持たせる。
@@ -14498,6 +14524,7 @@ fn layout_chapters_inner(
         if let Some(at) = pages.get(index + 1).map(|next| next.char_start) {
             pages[index].char_start = at;
             pages[index].char_end = at;
+            pages[index].clamp_line_ranges();
         }
     }
 
@@ -14678,6 +14705,7 @@ fn layout_chapters_inner(
             .or_else(|| grounds.get(&page.chapter_index).copied().flatten());
         page.items.shrink_to_fit();
         page.links.shrink_to_fit();
+        page.lines.shrink_to_fit();
     }
     pages.shrink_to_fit();
     pages

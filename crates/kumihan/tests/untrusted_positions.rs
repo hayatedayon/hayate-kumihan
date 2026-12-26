@@ -42,6 +42,7 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
                 let _ = page.position_at_point(x, y);
                 let _ = page.char_at_point(x, y);
                 let _ = page.link_at_point(x, y);
+                let _ = page.line_at_point(x, y);
             }
         }
     }
@@ -66,6 +67,13 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
             let _ = book.cfi_for_position(at);
             let _ = chapter_cfi.cfi_for(CharOffset::new(offset));
             let _ = chapter_cfi.cfi_with_text(CharOffset::new(offset), offset);
+            for page in &pages {
+                let _ = page.line_of(at);
+                let _ = page.caret_rect(at);
+                for line in page.lines() {
+                    let _ = page.caret_rect_on(line, at);
+                }
+            }
 
             for other in EXTREMES {
                 let range = TextRange::new(CharOffset::new(offset), CharOffset::new(other));

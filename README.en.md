@@ -104,6 +104,8 @@ The checking CLI enables `full`, so it opens every format.
 To typeset HTML or plain text as a single page, call `Engine::layout_html` or `Engine::layout_text` without opening a book.
 The returned page belongs to no book, so when you need selection or text positions, make a book and a session as before.
 
+The lines of a laid-out page are read in order with `Page::lines`, and from a point or a position in the book `line_at_point` and `line_of` find a line and `caret_rect` the place to draw a caret.
+
 ## Platforms
 
 What CI checks, and how the library is used, differ by platform.
