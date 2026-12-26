@@ -12,19 +12,32 @@
 //!
 //! The boundaries also depend on the fonts, so the cache keeps the
 //! [`LayoutEnvironmentKey`] of the layout they came from, and
-//! [`PaginationCache::matches`] is false once the fonts are not the same. The
+//! [`PaginationCache::check`] fails once the fonts are not the same. The
 //! key tells different fonts apart; it does not protect against a cache file
 //! that was edited.
+//!
+//! A cache is made from the [`Pagination`] of a layout of the whole book
+//! ([`PaginationCache::from_pagination`]), or chapter by chapter with
+//! [`PaginationCache::builder`].
 //!
 //! The serialised form is a small line-based text format with
 //! bounded parsing, because cache files may come from sync or
 //! import and are untrusted input.
 
+use std::collections::BTreeMap;
+use std::ops::Range;
+
 use crate::book::Book;
+#[cfg(test)]
 use crate::display::Page;
 use crate::fonts::LayoutEnvironmentKey;
 use crate::location::{BookPosition, CharOffset, PageBounds};
-use crate::{Color, GenericFamily, Hyphenation, LayoutSettings, NonLinear, WritingMode};
+use crate::pagination::{PageSpan, Pagination};
+use crate::reading::{self, PageLabel, PageProgress};
+use crate::{
+    ChapterRange, Color, Error, ErrorKind, GenericFamily, Hyphenation, LayoutSettings, NonLinear,
+    TextRange, WritingMode,
+};
 
 /// FNV-1a over 64 bits, fed through explicit methods.
 ///
@@ -95,44 +108,80 @@ impl KeyWriter {
 const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CACHED_PAGES: usize = 200_000;
 
-/// One cached page boundary.
+/// 保存する 1 ページの境。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CachedPage {
+    chapter_index: usize,
+    char_start: CharOffset,
+    char_end: CharOffset,
+    has_text: bool,
+    vertical: bool,
+}
+
+impl CachedPage {
+    fn new(chapter_index: usize, span: PageSpan) -> Self {
+        Self {
+            chapter_index,
+            char_start: span.start,
+            char_end: span.end,
+            has_text: span.has_text,
+            vertical: span.vertical,
+        }
+    }
+
+    fn bounds(&self) -> PageBounds {
+        PageBounds {
+            chapter_index: self.chapter_index,
+            start: self.char_start,
+            end: self.char_end,
+            has_text: self.has_text,
+        }
+    }
+}
+
+/// Where the pages of a whole book begin and end, for one set of settings and
+/// one font environment: the [`LayoutEnvironmentKey`] of the layout the pages
+/// came from. Save it with [`to_text`](PaginationCache::to_text) and read it
+/// back with [`from_text`](PaginationCache::from_text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaginationCache {
+    book_key: u64,
+    settings_key: u64,
+    environment_key: LayoutEnvironmentKey,
+    pages: Vec<CachedPage>,
+    /// ページが章の順、章の中は位置の順に並んでいる。そのときは二分探索で引く。
+    /// 読み込んだテキストは並んでいないことがあり、そのときは頭から引く。
+    ordered: bool,
+}
+
+/// Makes a [`PaginationCache`] from layouts of single chapters (or of the whole
+/// book), so that the pages of the book never have to be held at once. From
+/// [`PaginationCache::builder`].
+#[derive(Debug)]
+pub struct PaginationCacheBuilder {
+    book_key: u64,
+    settings_key: u64,
+    environment_key: LayoutEnvironmentKey,
+    /// 本の流れの章の番号。
+    flow: Vec<usize>,
+    chapters: BTreeMap<usize, Vec<PageSpan>>,
+    pages: usize,
+}
+
+/// Which of the three things a [`PaginationCache`] was made for is not the one
+/// given now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct CachedPage {
-    /// Chapter of the page.
-    pub chapter_index: usize,
-    /// Offset of the first character on the page.
-    pub char_start: CharOffset,
-    /// Offset after the last character on the page. A page with no text has
-    /// an empty range; see [`Page::range`].
-    pub char_end: CharOffset,
-    /// Whether the page draws text (see [`Page::has_text`]). The range does
-    /// not tell: a page of images has an empty range too.
-    pub has_text: bool,
-    /// Whether the page is laid out vertically.
-    pub vertical: bool,
+pub enum StaleReason {
+    /// The book.
+    Book,
+    /// The layout settings.
+    Settings,
+    /// The fonts and limits ([`LayoutEnvironmentKey`]).
+    Environment,
 }
 
-/// Page boundaries for one book, one set of settings and one font
-/// environment: the [`LayoutEnvironmentKey`] of the layout the pages came from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct PaginationCache {
-    /// Version of the cache format; a cache of another version does not match.
-    pub version: u32,
-    /// [`book_cache_key`] of the book the cache was made for.
-    pub book_cache_key: u64,
-    /// [`settings_cache_key`] of the settings the cache was made for.
-    pub settings_cache_key: u64,
-    /// The key of the fonts the pages were laid out with: the
-    /// [`Layout::layout_environment_key`](crate::Layout::layout_environment_key) of
-    /// the layout they came from.
-    pub layout_environment_key: LayoutEnvironmentKey,
-    /// The page boundaries in reading order.
-    pub pages: Vec<CachedPage>,
-}
-
-/// Why a [`PaginationCache`] could not be read or used.
+/// Why a [`PaginationCache`] could not be made, read or used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CacheError {
@@ -140,8 +189,19 @@ pub enum CacheError {
     Invalid(String),
     /// A cache version this build does not understand.
     UnsupportedVersion(u32),
-    /// Cache belongs to another book, other settings or other fonts.
-    Mismatch,
+    /// The cache, or a layout given to the builder, was made for another book,
+    /// other settings or other fonts.
+    Stale(StaleReason),
+    /// A chapter given to the builder is not in the reading flow of the book.
+    ChapterOutOfRange(usize),
+    /// A chapter given to the builder twice has different pages.
+    ChapterConflict(usize),
+    /// The pages are not those of the whole book: a layout of one chapter was
+    /// given where the whole book is needed, or chapters of the reading flow
+    /// were not added to the builder.
+    Incomplete,
+    /// More than 200,000 pages.
+    TooManyPages,
 }
 
 impl std::fmt::Display for CacheError {
@@ -151,12 +211,42 @@ impl std::fmt::Display for CacheError {
             CacheError::UnsupportedVersion(v) => {
                 write!(f, "unsupported pagination cache version {v}")
             }
-            CacheError::Mismatch => write!(f, "pagination cache does not match book/settings"),
+            CacheError::Stale(reason) => {
+                let what = match reason {
+                    StaleReason::Book => "book",
+                    StaleReason::Settings => "settings",
+                    StaleReason::Environment => "fonts and limits",
+                };
+                write!(f, "pagination cache was made for other {what}")
+            }
+            CacheError::ChapterOutOfRange(i) => {
+                write!(f, "chapter {i} is not in the reading flow of the book")
+            }
+            CacheError::ChapterConflict(i) => {
+                write!(f, "chapter {i} was given twice with different pages")
+            }
+            CacheError::Incomplete => write!(f, "the pages are not those of the whole book"),
+            CacheError::TooManyPages => {
+                write!(f, "more than {MAX_CACHED_PAGES} pages")
+            }
         }
     }
 }
 
 impl std::error::Error for CacheError {}
+
+/// [`ErrorKind::LimitExceeded`] for [`CacheError::TooManyPages`] and
+/// [`ErrorKind::InvalidInput`] for the others, with the [`CacheError`] as the
+/// [`source`](std::error::Error::source).
+impl From<CacheError> for Error {
+    fn from(error: CacheError) -> Self {
+        let kind = match error {
+            CacheError::TooManyPages => ErrorKind::LimitExceeded,
+            _ => ErrorKind::InvalidInput,
+        };
+        Error::cache(kind, error)
+    }
+}
 
 // テスト用：`book_cache_key` が本の中身を全部なめた回数（スレッドごと）。
 #[cfg(test)]
@@ -172,7 +262,7 @@ thread_local! {
 /// platform, so a key saved in a [`PaginationCache`] can be compared with
 /// one computed later. It is made from an opened [`Book`] and only says
 /// whether a saved page layout still fits.
-pub fn book_cache_key(book: &Book) -> u64 {
+pub(crate) fn book_cache_key(book: &Book) -> u64 {
     #[cfg(test)]
     FINGERPRINT_CALLS.with(|c| c.set(c.get() + 1));
     let mut h = KeyWriter::new();
@@ -215,15 +305,25 @@ pub fn book_cache_key(book: &Book) -> u64 {
     h.finish()
 }
 
-/// Key of every layout-affecting setting. Highlight
-/// ranges are excluded: they do not move page boundaries.
-///
-/// The key is made from the values layout uses, after the ranges of
-/// [`LayoutSettings::validate`] are applied, so two settings that lay out the
-/// same share a key. A value inside its range is not changed.
-///
-/// Stable in the same way as [`book_cache_key`].
-pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
+impl LayoutSettings {
+    /// Key of every setting that moves page boundaries. The colours
+    /// ([`text_color`](LayoutSettings::text_color),
+    /// [`background_color`](LayoutSettings::background_color) and
+    /// [`override_css_color`](LayoutSettings::override_css_color)) are not in
+    /// it; [`color_scheme`](LayoutSettings::color_scheme) is, since the style
+    /// sheet of a book may lay out differently in the dark.
+    ///
+    /// The key is made from the values layout uses, after the ranges of
+    /// [`LayoutSettings::validate`] are applied, so two settings that lay out
+    /// the same share a key. It is the same on every run, Rust version and
+    /// platform, and a [`PaginationCache`] saves it.
+    pub fn pagination_key(&self) -> u64 {
+        settings_cache_key(self)
+    }
+}
+
+/// [`LayoutSettings::pagination_key`] の中身。
+pub(crate) fn settings_cache_key(settings: &LayoutSettings) -> u64 {
     // 組版は範囲に丸めた値で行うので、鍵も丸めた値で作る（範囲の中の値は変わらない）。
     let rounded = settings.normalized();
     // 欄を 1 つ足すと、ここがコンパイルエラーになるように、`..` を付けずに
@@ -248,9 +348,9 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         ruby_visible,
         letter_spacing,
         writing_mode,
-        text_color,
-        background_color,
-        override_css_color,
+        text_color: _,
+        background_color: _,
+        override_css_color: _,
         non_linear,
         color_scheme,
         user_css,
@@ -332,9 +432,11 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         h.option(*v, KeyWriter::f32);
     }
     h.bool(*ruby_visible);
-    h.option(*text_color, KeyWriter::color);
-    h.option(*background_color, KeyWriter::color);
-    h.bool(*override_css_color);
+    // 色はページの切れ目を変えないので、鍵に入れない。固定した鍵の値を変えないように、
+    // 色を指定していないときと同じ値を書く。
+    h.option(None::<Color>, KeyWriter::color);
+    h.option(None::<Color>, KeyWriter::color);
+    h.bool(false);
     // 既定の明るい配色は書かず、前の設定の鍵を変えない。
     match color_scheme {
         crate::ColorScheme::Light => {}
@@ -398,110 +500,250 @@ impl PaginationCache {
     /// part of the language of the system (`ja-JP` now gets the Japanese forms), and
     /// to be the Japanese forms when no language is known, and to follow the
     /// language of the book and [`LayoutSettings::default_language`] before that of
-    /// the system, so that pages made with other fonts are not read.
-    pub const FORMAT: u32 = 11;
+    /// the system, so that pages made with other fonts are not read. To 12 when
+    /// white space in the text of a book began to be counted as the white space
+    /// shown on screen, which moves the character offsets after it, and when the
+    /// record began to be made from the page boundaries of a layout, with a
+    /// settings key that no longer holds the colours.
+    pub const FORMAT: u32 = 12;
 
-    /// Capture page boundaries from a completed layout.
+    /// The cache of a layout of the whole book, from its
+    /// [`Pagination`]: from
+    /// [`BookSession::paginate`](crate::BookSession::paginate) or from
+    /// [`Layout::pagination`](crate::Layout::pagination).
     ///
-    /// `font_key` is the key the layout was made with, from
-    /// [`Layout::layout_environment_key`](crate::Layout::layout_environment_key)
-    /// (not the key of the session now: a font may have been added since, and
-    /// the pages were not laid out with it). A reader that lays out one chapter
-    /// at a time and drops the pages can join the chapters into one cache, as
-    /// long as the keys of the chapters are equal:
+    /// ```no_run
+    /// # use hayate_kumihan::{cache::PaginationCache, Engine, LayoutControl, LayoutSettings};
+    /// # fn example(engine: Engine, book: hayate_kumihan::Book) -> hayate_kumihan::Result<()> {
+    /// let settings = LayoutSettings::default();
+    /// let mut session = engine.session(book.clone())?;
+    /// let paginated = session.paginate(&settings, LayoutControl::new())?;
+    /// let cache = PaginationCache::from_pagination(&paginated.pagination)?;
+    /// cache.check(&book, &settings, session.layout_environment_key())?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`CacheError::Incomplete`] for a layout of one chapter (give those to a
+    /// [`builder`](PaginationCache::builder)), and [`CacheError::TooManyPages`].
+    pub fn from_pagination(pagination: &Pagination) -> Result<Self, CacheError> {
+        if !pagination.is_whole_book() {
+            return Err(CacheError::Incomplete);
+        }
+        if pagination.page_count() > MAX_CACHED_PAGES {
+            return Err(CacheError::TooManyPages);
+        }
+        let pages = pagination
+            .chapter_spans()
+            .flat_map(|(chapter, spans)| {
+                spans
+                    .iter()
+                    .map(move |span| CachedPage::new(chapter, *span))
+            })
+            .collect();
+        Ok(Self::assemble(
+            pagination.book_key(),
+            pagination.settings_key(),
+            pagination.layout_environment_key(),
+            pages,
+        ))
+    }
+
+    /// A builder for the cache of `book` under `settings`, with the fonts of
+    /// `font_key`
+    /// ([`BookSession::layout_environment_key`](crate::BookSession::layout_environment_key)).
     ///
     /// ```no_run
     /// # use hayate_kumihan::{cache::PaginationCache, Engine, LayoutSettings};
     /// # fn example(engine: Engine, book: hayate_kumihan::Book) -> hayate_kumihan::Result<()> {
     /// let settings = LayoutSettings::default();
-    /// let chapters = book.chapters.len();
     /// let mut session = engine.session(book.clone())?;
-    /// let mut pages = Vec::new();
-    /// let mut key = None;
-    /// for chapter in 0..chapters {
-    ///     let laid_out = session.layout_chapter(chapter, &settings)?;
-    ///     // A font added in between makes the chapters different: start again.
-    ///     if key.is_some_and(|key| key != laid_out.layout_environment_key()) {
-    ///         return Ok(());
+    /// let mut builder =
+    ///     PaginationCache::builder(&book, &settings, session.layout_environment_key());
+    /// for chapter in 0..book.chapters.len() {
+    ///     if settings.non_linear.includes(&book.chapters[chapter]) {
+    ///         let layout = session.layout_chapter(chapter, &settings)?;
+    ///         builder.push(&layout.pagination())?;
     ///     }
-    ///     key = Some(laid_out.layout_environment_key());
-    ///     pages.extend(laid_out.pages);
     /// }
-    /// if let Some(key) = key {
-    ///     let cache = PaginationCache::from_pages(&book, &settings, key, &pages);
-    ///     assert!(cache.matches(&book, &settings, session.layout_environment_key()));
-    /// }
+    /// let cache = builder.finish()?;
     /// # Ok(())
     /// # }
     /// ```
-    pub fn from_pages(
+    pub fn builder(
+        book: &Book,
+        settings: &LayoutSettings,
+        font_key: LayoutEnvironmentKey,
+    ) -> PaginationCacheBuilder {
+        PaginationCacheBuilder {
+            book_key: book_cache_key(book),
+            settings_key: settings.pagination_key(),
+            environment_key: font_key,
+            flow: book
+                .chapter_refs()
+                .filter(|chapter| settings.non_linear.includes_linear(chapter.linear()))
+                .map(|chapter| chapter.index())
+                .collect(),
+            chapters: BTreeMap::new(),
+            pages: 0,
+        }
+    }
+
+    fn assemble(
+        book_key: u64,
+        settings_key: u64,
+        environment_key: LayoutEnvironmentKey,
+        pages: Vec<CachedPage>,
+    ) -> Self {
+        let ordered = pages.windows(2).all(|pair| {
+            let (a, b) = (&pair[0], &pair[1]);
+            a.chapter_index < b.chapter_index
+                || (a.chapter_index == b.chapter_index
+                    && a.char_start <= b.char_start
+                    && (!a.has_text || a.char_end <= b.char_start))
+        });
+        Self {
+            book_key,
+            settings_key,
+            environment_key,
+            pages,
+            ordered,
+        }
+    }
+
+    /// 組んだページの列から作る。組んだ結果でない並びを引く検査で使う。
+    #[cfg(test)]
+    pub(crate) fn from_pages(
         book: &Book,
         settings: &LayoutSettings,
         font_key: LayoutEnvironmentKey,
         pages: &[Page],
     ) -> Self {
-        Self {
-            version: Self::FORMAT,
-            book_cache_key: book_cache_key(book),
-            settings_cache_key: settings_cache_key(settings),
-            layout_environment_key: font_key,
-            pages: pages
-                .iter()
-                .take(MAX_CACHED_PAGES)
-                .map(|p| CachedPage {
-                    chapter_index: p.chapter_index,
-                    char_start: CharOffset::new(p.char_start.get()),
-                    char_end: CharOffset::new(p.char_end.get()),
-                    has_text: p.char_start < p.char_end || p.has_text(),
-                    vertical: p.vertical,
-                })
-                .collect(),
-        }
-    }
-
-    /// True when this cache was made for exactly this book, these settings and
-    /// these fonts: `font_key` is the key of the fonts now
-    /// ([`BookSession::layout_environment_key`](crate::BookSession::layout_environment_key)).
-    pub fn matches(
-        &self,
-        book: &Book,
-        settings: &LayoutSettings,
-        font_key: LayoutEnvironmentKey,
-    ) -> bool {
-        self.version == Self::FORMAT
-            && self.book_cache_key == book_cache_key(book)
-            && self.settings_cache_key == settings_cache_key(settings)
-            && self.layout_environment_key == font_key
+        let pages = pages
+            .iter()
+            .map(|page| CachedPage::new(page.chapter_index, PageSpan::of(page)))
+            .collect();
+        Self::assemble(
+            book_cache_key(book),
+            settings.pagination_key(),
+            font_key,
+            pages,
+        )
     }
 
     /// Whether the cache can be used for `book` under `settings` with the fonts
-    /// of `font_key`, as an error that says why not.
+    /// of `font_key`, the key of the fonts now
+    /// ([`BookSession::layout_environment_key`](crate::BookSession::layout_environment_key)).
+    ///
+    /// # Errors
+    ///
+    /// [`CacheError::Stale`], saying which of the three is not the same.
     pub fn check(
         &self,
         book: &Book,
         settings: &LayoutSettings,
         font_key: LayoutEnvironmentKey,
     ) -> Result<(), CacheError> {
-        if self.version != Self::FORMAT {
-            return Err(CacheError::UnsupportedVersion(self.version));
-        }
-        if self.matches(book, settings, font_key) {
-            Ok(())
-        } else {
-            Err(CacheError::Mismatch)
-        }
+        check_keys(
+            (self.book_key, self.settings_key, self.environment_key),
+            (book_cache_key(book), settings.pagination_key(), font_key),
+        )
+    }
+
+    /// The number of pages.
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// The range of the text on the page at `page_index`, the
+    /// [`Page::range`](crate::Page::range) of that page. `None` when there is no
+    /// such page.
+    pub fn page_range(&self, page_index: usize) -> Option<ChapterRange> {
+        let page = self.pages.get(page_index)?;
+        Some(ChapterRange::new(
+            page.chapter_index,
+            TextRange::new(page.char_start, page.char_end),
+        ))
+    }
+
+    /// 章 `chapter_index` のページの番号の範囲。`ordered` のときだけ使う。
+    fn chapter_pages(&self, chapter_index: usize) -> Range<usize> {
+        let start = self
+            .pages
+            .partition_point(|page| page.chapter_index < chapter_index);
+        let len = self.pages[start..].partition_point(|page| page.chapter_index == chapter_index);
+        start..start + len
     }
 
     /// Page index holding a position, from boundaries alone. It gives the same
     /// answer as [`BookPosition::page_in`] does for the pages these boundaries
     /// were made from.
     pub fn page_for_position(&self, position: BookPosition) -> Option<usize> {
-        position.page_among(self.pages.iter().map(|p| PageBounds {
-            chapter_index: p.chapter_index,
-            start: p.char_start,
-            end: p.char_end,
-            has_text: p.has_text,
-        }))
+        if !self.ordered {
+            return position.page_among(self.pages.iter().map(CachedPage::bounds));
+        }
+        let chapter = self.chapter_pages(position.chapter_index);
+        let pages = &self.pages[chapter.clone()];
+        // 位置より前の字のあるページは、位置のすぐ前の 1 枚だけが答えになりうる。そこから引く。
+        let after = pages.partition_point(|page| page.char_start < position.char_offset);
+        let from = pages[..after]
+            .iter()
+            .rposition(|page| page.has_text)
+            .unwrap_or(0);
+        position
+            .page_among(pages[from..].iter().map(CachedPage::bounds))
+            .map(|i| chapter.start + from + i)
+    }
+
+    /// The page numbers of `position`, the same as
+    /// [`BookPosition::page_progress_in`] gives for the pages these boundaries
+    /// were made from. `None` when the cache has no page of the chapter.
+    pub fn page_progress(&self, position: BookPosition) -> Option<PageProgress> {
+        let page_index = self.page_for_position(position)?;
+        let chapter = position.chapter_index;
+        let (chapter_page_index, chapter_remaining_pages) = if self.ordered {
+            let pages = self.chapter_pages(chapter);
+            (page_index - pages.start, pages.end - 1 - page_index)
+        } else {
+            let count = |pages: &[CachedPage]| {
+                pages
+                    .iter()
+                    .filter(|page| page.chapter_index == chapter)
+                    .count()
+            };
+            (
+                count(&self.pages[..page_index]),
+                count(&self.pages[page_index + 1..]),
+            )
+        };
+        Some(PageProgress {
+            page_index,
+            total_pages: self.pages.len(),
+            remaining_pages: self.pages.len() - 1 - page_index,
+            chapter_page_index,
+            chapter_total_pages: chapter_page_index + 1 + chapter_remaining_pages,
+            chapter_remaining_pages,
+        })
+    }
+
+    /// Labels for the pages, the same as
+    /// [`reading::page_labels`] gives for the pages
+    /// these boundaries were made from. `book` is the book of the cache.
+    pub fn page_labels(&self, book: &Book) -> Vec<PageLabel> {
+        crate::book::guarded_default(|| {
+            reading::labels_of(
+                book,
+                self.pages
+                    .iter()
+                    .map(|p| (p.chapter_index, p.char_start, p.char_end)),
+                |position| {
+                    let page = self.page_for_position(position)?;
+                    (self.pages[page].chapter_index == position.chapter_index).then_some(page)
+                },
+            )
+        })
     }
 
     /// Serialise to the line-based cache format.
@@ -509,10 +751,10 @@ impl PaginationCache {
         let mut out = String::with_capacity(64 + self.pages.len() * 24);
         out.push_str(&format!(
             "hayate-pagination-cache {}\nbook {:016x}\nsettings {:016x}\nfonts {:016x}\npages {}\n",
-            self.version,
-            self.book_cache_key,
-            self.settings_cache_key,
-            self.layout_environment_key.0,
+            Self::FORMAT,
+            self.book_key,
+            self.settings_key,
+            self.environment_key.0,
             self.pages.len()
         ));
         for p in &self.pages {
@@ -529,6 +771,11 @@ impl PaginationCache {
     }
 
     /// Parse the cache format with bounds on size and counts.
+    ///
+    /// # Errors
+    ///
+    /// [`CacheError::UnsupportedVersion`], [`CacheError::TooManyPages`] for a
+    /// text of more than 200,000 pages, and [`CacheError::Invalid`].
     pub fn from_text(text: &str) -> Result<Self, CacheError> {
         if text.len() > MAX_CACHE_BYTES {
             return Err(CacheError::Invalid("input too large".into()));
@@ -549,16 +796,16 @@ impl PaginationCache {
                 .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
                 .ok_or_else(|| CacheError::Invalid(format!("bad {key} line")))
         };
-        let book_cache_key = parse_hex(lines.next(), "book ")?;
-        let settings_cache_key = parse_hex(lines.next(), "settings ")?;
-        let layout_environment_key = LayoutEnvironmentKey(parse_hex(lines.next(), "fonts ")?);
+        let book_key = parse_hex(lines.next(), "book ")?;
+        let settings_key = parse_hex(lines.next(), "settings ")?;
+        let environment_key = LayoutEnvironmentKey(parse_hex(lines.next(), "fonts ")?);
         let count: usize = lines
             .next()
             .and_then(|l| l.strip_prefix("pages "))
             .and_then(|v| v.trim().parse().ok())
             .ok_or_else(|| CacheError::Invalid("bad pages line".into()))?;
         if count > MAX_CACHED_PAGES {
-            return Err(CacheError::Invalid("too many pages".into()));
+            return Err(CacheError::TooManyPages);
         }
         let mut pages = Vec::with_capacity(count);
         for _ in 0..count {
@@ -588,13 +835,107 @@ impl PaginationCache {
                 vertical,
             });
         }
-        Ok(Self {
-            version,
-            book_cache_key,
-            settings_cache_key,
-            layout_environment_key,
+        Ok(Self::assemble(
+            book_key,
+            settings_key,
+            environment_key,
             pages,
-        })
+        ))
+    }
+}
+
+/// 作ったときの鍵（本・設定・字体）と、今の鍵を比べる。
+fn check_keys(
+    made: (u64, u64, LayoutEnvironmentKey),
+    now: (u64, u64, LayoutEnvironmentKey),
+) -> Result<(), CacheError> {
+    let reason = if made.0 != now.0 {
+        StaleReason::Book
+    } else if made.1 != now.1 {
+        StaleReason::Settings
+    } else if made.2 != now.2 {
+        StaleReason::Environment
+    } else {
+        return Ok(());
+    };
+    Err(CacheError::Stale(reason))
+}
+
+impl PaginationCacheBuilder {
+    /// Add the chapters of a layout, in any order:
+    /// [`Layout::pagination`](crate::Layout::pagination) of
+    /// [`BookSession::layout_chapter`](crate::BookSession::layout_chapter). A
+    /// chapter that could not be typeset has the one page that says so, and is
+    /// added like any other. When an error is returned nothing was added.
+    ///
+    /// # Errors
+    ///
+    /// [`CacheError::Stale`] when the pages were made for another book, other
+    /// settings or other fonts, [`CacheError::ChapterOutOfRange`],
+    /// [`CacheError::ChapterConflict`] and [`CacheError::TooManyPages`].
+    pub fn push(&mut self, pagination: &Pagination) -> Result<(), CacheError> {
+        check_keys(
+            (
+                pagination.book_key(),
+                pagination.settings_key(),
+                pagination.layout_environment_key(),
+            ),
+            (self.book_key, self.settings_key, self.environment_key),
+        )?;
+        let mut pages = self.pages;
+        for (chapter, spans) in pagination.chapter_spans() {
+            if self.flow.binary_search(&chapter).is_err() {
+                return Err(CacheError::ChapterOutOfRange(chapter));
+            }
+            match self.chapters.get(&chapter) {
+                Some(added) if added[..] != *spans => {
+                    return Err(CacheError::ChapterConflict(chapter));
+                }
+                Some(_) => {}
+                None => pages = pages.saturating_add(spans.len()),
+            }
+        }
+        if pages > MAX_CACHED_PAGES {
+            return Err(CacheError::TooManyPages);
+        }
+        for (chapter, spans) in pagination.chapter_spans() {
+            self.chapters
+                .entry(chapter)
+                .or_insert_with(|| spans.to_vec());
+        }
+        self.pages = pages;
+        Ok(())
+    }
+
+    /// The cache of the chapters added, in the order of the book.
+    ///
+    /// # Errors
+    ///
+    /// [`CacheError::Incomplete`] when a chapter of the reading flow was not
+    /// added.
+    pub fn finish(self) -> Result<PaginationCache, CacheError> {
+        if self
+            .flow
+            .iter()
+            .any(|chapter| !self.chapters.contains_key(chapter))
+        {
+            return Err(CacheError::Incomplete);
+        }
+        let pages = self
+            .chapters
+            .iter()
+            .flat_map(|(chapter, spans)| {
+                spans
+                    .iter()
+                    .map(move |span| CachedPage::new(*chapter, *span))
+            })
+            .collect();
+        Ok(PaginationCache::assemble(
+            self.book_key,
+            self.settings_key,
+            self.environment_key,
+            pages,
+        ))
     }
 }
 
@@ -762,21 +1103,6 @@ mod tests {
             13_251_344_950_509_385_488,
         );
         add(
-            "text_color",
-            &|s| s.text_color = Some(Color::rgb(1, 2, 3)),
-            5_491_022_866_465_475_014,
-        );
-        add(
-            "background_color",
-            &|s| s.background_color = Some(Color::rgba(4, 5, 6, 7)),
-            15_317_891_107_411_936_621,
-        );
-        add(
-            "override_css_color",
-            &|s| s.override_css_color = true,
-            14_899_204_922_427_520_179,
-        );
-        add(
             "color_scheme_dark",
             &|s| s.color_scheme = crate::ColorScheme::Dark,
             10_297_533_624_127_056_559,
@@ -815,7 +1141,7 @@ mod tests {
                 s.non_linear = NonLinear::InFlow;
                 s.default_language = Some("ko".to_string());
             },
-            16_330_160_978_076_832_774,
+            6_485_373_912_421_701_714,
         );
         cases
     }
@@ -1035,7 +1361,7 @@ mod tests {
         let restored = PaginationCache::from_text(&cache.to_text()).unwrap();
         assert_eq!(restored, cache);
         assert!(cache.to_text().contains("\nfonts 0123456789abcdef\n"));
-        assert!(restored.matches(&book, &settings, key));
+        assert_eq!(restored.check(&book, &settings, key), Ok(()));
         assert_eq!(
             restored.page_for_position(BookPosition::new(0, CharOffset::new(1))),
             Some(0)
@@ -1046,15 +1372,15 @@ mod tests {
         };
         assert_eq!(
             restored.check(&book, &other, key),
-            Err(CacheError::Mismatch)
+            Err(CacheError::Stale(StaleReason::Settings))
         );
         assert!(PaginationCache::from_text("garbage").is_err());
     }
 
-    /// ページの区切りが変わる直しのたびに版を上げてきた。今の版（11）より前の記録は、読まずに断る。
+    /// ページの区切りが変わる直しのたびに版を上げてきた。今の版（12）より前の記録は、読まずに断る。
     #[test]
     fn a_cache_from_a_previous_version_is_not_reused() {
-        for old in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] {
+        for old in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] {
             let text = format!(
                 "hayate-pagination-cache {old}\nbook 0000000000000000\nsettings 0000000000000000\npages 0\n"
             );
@@ -1063,34 +1389,45 @@ mod tests {
                 Err(CacheError::UnsupportedVersion(old))
             );
         }
-        assert_eq!(PaginationCache::FORMAT, 11);
+        assert_eq!(PaginationCache::FORMAT, 12);
     }
 
-    /// 版 11 で保存した記録の見本。この形のまま読めて、同じ文字列に書き戻せる。
+    /// 版 12 で保存した記録の見本。この形のまま読めて、同じ文字列に書き戻せる。
     #[test]
-    fn a_saved_cache_of_version_eleven_is_read_and_written_back_as_it_is() {
-        let text = "hayate-pagination-cache 11\nbook 00000000000000aa\nsettings 00000000000000bb\nfonts 00000000000000cc\npages 2\n0 0 10 1 1\n1 10 10 0 1\n";
+    fn a_saved_cache_of_version_twelve_is_read_and_written_back_as_it_is() {
+        let text = "hayate-pagination-cache 12\nbook 00000000000000aa\nsettings 00000000000000bb\nfonts 00000000000000cc\npages 2\n0 0 10 1 1\n1 10 10 0 1\n";
         let cache = PaginationCache::from_text(text).unwrap();
-        assert_eq!(cache.version, 11);
-        assert_eq!(cache.book_cache_key, 0xaa);
-        assert_eq!(cache.settings_cache_key, 0xbb);
-        assert_eq!(cache.layout_environment_key, LayoutEnvironmentKey(0xcc));
+        assert_eq!(cache.book_key, 0xaa);
+        assert_eq!(cache.settings_key, 0xbb);
+        assert_eq!(cache.environment_key, LayoutEnvironmentKey(0xcc));
         assert_eq!(cache.pages.len(), 2);
         assert_eq!(cache.to_text(), text);
     }
 
-    /// 版 11 の記録は、字体の鍵の行が無ければ読めない。
+    /// 版 12 の記録は、字体の鍵の行が無ければ読めない。
     #[test]
     fn a_cache_without_the_fonts_line_is_invalid() {
-        let text = "hayate-pagination-cache 11\nbook 0000000000000000\nsettings 0000000000000000\npages 0\n";
+        let text = "hayate-pagination-cache 12\nbook 0000000000000000\nsettings 0000000000000000\npages 0\n";
         assert!(matches!(
             PaginationCache::from_text(text),
             Err(CacheError::Invalid(_))
         ));
-        let text = "hayate-pagination-cache 11\nbook 0000000000000000\nsettings 0000000000000000\nfonts zz\npages 0\n";
+        let text = "hayate-pagination-cache 12\nbook 0000000000000000\nsettings 0000000000000000\nfonts zz\npages 0\n";
         assert!(matches!(
             PaginationCache::from_text(text),
             Err(CacheError::Invalid(_))
         ));
+    }
+
+    /// ページが章と位置の順に並んでいない記録も読め、頭から引いた答えになる。
+    #[test]
+    fn a_cache_whose_pages_are_not_in_order_is_searched_from_the_start() {
+        let text = "hayate-pagination-cache 12\nbook 0\nsettings 0\nfonts 0\npages 3\n1 0 10 1 0\n0 10 20 1 0\n0 0 10 1 0\n";
+        let cache = PaginationCache::from_text(text).unwrap();
+        let at = |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset));
+        assert_eq!(cache.page_for_position(at(0, 5)), Some(1));
+        assert_eq!(cache.page_for_position(at(1, 5)), Some(0));
+        let progress = cache.page_progress(at(0, 15)).unwrap();
+        assert_eq!((progress.page_index, progress.chapter_total_pages), (1, 2));
     }
 }

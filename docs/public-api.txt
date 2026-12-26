@@ -97,6 +97,9 @@ BookWarning | struct [non_exhaustive] | { kind: BookWarningKind, href: Option<St
 BookWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterMissing, ResourceMissing, ResourceUnreadable, ResourceUnsupported, StyleSheetSkipped, TocUnreadable, TocTargetMissing, AnnotationIgnored, MoreWarnings }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+CacheError | enum [non_exhaustive] | { Invalid(String), UnsupportedVersion(u32), Stale(StaleReason), ChapterOutOfRange(usize), ChapterConflict(usize), Incomplete, TooManyPages }
+    traits: Clone, Debug, Display, Eq, Error, From, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 CancelToken | struct | {  ..private }
     traits: Clone, Debug, Default
     auto: Send, Sync, Unpin
@@ -429,6 +432,7 @@ LayoutEnvironmentKey | struct | (_)
 LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, margin: Option<f32>, margin_top: Option<f32>, margin_right: Option<f32>, margin_bottom: Option<f32>, margin_left: Option<f32>, first_page_side: Option<PageSide>, max_line_length: Option<f32>, font_size: f32, font_family: String, override_css_font_family: bool, latin_font_family: Option<String>, generic_families: BTreeMap<GenericFamily, Vec<String>>, line_pitch: Option<f32>, ruby_scale: f32, ruby_visible: bool, letter_spacing: f32, writing_mode: Option<WritingMode>, text_color: Option<Color>, background_color: Option<Color>, color_scheme: ColorScheme, override_css_color: bool, non_linear: NonLinear, user_css: Option<Arc<str>>, default_language: Option<String>, hyphenation: Hyphenation }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+    .pagination_key:fn(self: &Self) -> u64
     .FORMAT: const u32
     .with_user_css:fn<impl OptionalText<std::sync::Arc<str>>>(self: Self, css: impl OptionalText) -> Self
     .with_page_width:fn(self: Self, value: f32) -> Self
@@ -686,6 +690,9 @@ SsmlOptions | struct [non_exhaustive] | { speech: SpeechOptions, marks: bool, se
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .with_language:fn<impl crate::OptionalText<String>>(self: Self, value: impl OptionalText) -> Self
+StaleReason | enum [non_exhaustive] | { Book, Settings, Environment }
+    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 TextRange | struct | {  ..private }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -856,24 +863,31 @@ book::TocEntry | struct [non_exhaustive] | { label: String, href: String, fragme
     auto: Send, Sync, Unpin
 book::chapter_plain_text | function | fn(chapter: &Chapter) -> String
 cache | mod | 
-cache::CacheError | enum [non_exhaustive] | { Invalid(String), UnsupportedVersion(u32), Mismatch }
-    traits: Clone, Debug, Display, Eq, Error, PartialEq, StructuralPartialEq
+cache::CacheError | enum [non_exhaustive] | { Invalid(String), UnsupportedVersion(u32), Stale(StaleReason), ChapterOutOfRange(usize), ChapterConflict(usize), Incomplete, TooManyPages }
+    traits: Clone, Debug, Display, Eq, Error, From, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-cache::CachedPage | struct [non_exhaustive] | { chapter_index: usize, char_start: CharOffset, char_end: CharOffset, has_text: bool, vertical: bool }
-    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
-    auto: Send, Sync, Unpin
-cache::PaginationCache | struct [non_exhaustive] | { version: u32, book_cache_key: u64, settings_cache_key: u64, layout_environment_key: LayoutEnvironmentKey, pages: Vec<CachedPage> }
+cache::PaginationCache | struct | {  ..private }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .FORMAT: const u32
-    .from_pages:fn(book: &Book, settings: &LayoutSettings, font_key: LayoutEnvironmentKey, pages: &[Page]) -> Self
-    .matches:fn(self: &Self, book: &Book, settings: &LayoutSettings, font_key: LayoutEnvironmentKey) -> bool
+    .from_pagination:fn(pagination: &Pagination) -> Result<Self, CacheError>
+    .builder:fn(book: &Book, settings: &LayoutSettings, font_key: LayoutEnvironmentKey) -> PaginationCacheBuilder
     .check:fn(self: &Self, book: &Book, settings: &LayoutSettings, font_key: LayoutEnvironmentKey) -> Result<(), CacheError>
+    .page_count:fn(self: &Self) -> usize
+    .page_range:fn(self: &Self, page_index: usize) -> Option<ChapterRange>
     .page_for_position:fn(self: &Self, position: BookPosition) -> Option<usize>
+    .page_progress:fn(self: &Self, position: BookPosition) -> Option<PageProgress>
+    .page_labels:fn(self: &Self, book: &Book) -> Vec<PageLabel>
     .to_text:fn(self: &Self) -> String
     .from_text:fn(text: &str) -> Result<Self, CacheError>
-cache::book_cache_key | function | fn(book: &Book) -> u64
-cache::settings_cache_key | function | fn(settings: &LayoutSettings) -> u64
+cache::PaginationCacheBuilder | struct | {  ..private }
+    traits: Debug
+    auto: Send, Sync, Unpin
+    .push:fn(self: &mut Self, pagination: &Pagination) -> Result<(), CacheError>
+    .finish:fn(self: Self) -> Result<PaginationCache, CacheError>
+cache::StaleReason | enum [non_exhaustive] | { Book, Settings, Environment }
+    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 cfi | mod | 
 cfi::CfiMatch | enum [non_exhaustive] | { Exact, Snapped, Relocated }
     traits: Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq

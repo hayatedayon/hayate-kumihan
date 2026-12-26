@@ -89,7 +89,6 @@ impl Pagination {
     }
 
     /// 章ごとの番号とページ。ページ割りの記録を作る側が読む。
-    #[allow(dead_code, reason = "ページ割りの記録を作る側が読む")]
     pub(crate) fn chapter_spans(&self) -> impl Iterator<Item = (usize, &[PageSpan])> {
         let pages = &self.spans.pages;
         let chapters = &self.spans.chapters;
@@ -102,19 +101,16 @@ impl Pagination {
     }
 
     /// 本全体を組んだものか。`false` は章 1 つだけを組んだもの。
-    #[allow(dead_code, reason = "ページ割りの記録を作る側が読む")]
     pub(crate) fn is_whole_book(&self) -> bool {
         self.spans.whole_book
     }
 
     /// 本の鍵（[`book_cache_key`]）。
-    #[allow(dead_code, reason = "ページ割りの記録を作る側が読む")]
     pub(crate) fn book_key(&self) -> u64 {
         self.book_key
     }
 
-    /// 設定の鍵（[`crate::cache::settings_cache_key`]）。
-    #[allow(dead_code, reason = "ページ割りの記録を作る側が読む")]
+    /// 設定の鍵（[`crate::LayoutSettings::pagination_key`]）。
     pub(crate) fn settings_key(&self) -> u64 {
         self.settings_key
     }
@@ -234,12 +230,12 @@ impl PaginationSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache::{settings_cache_key, PaginationCache};
+    use crate::cache::{CacheError, PaginationCache};
     use crate::{Engine, LayoutControl, LayoutSettings};
 
-    /// 記録を作る側が読む値が、`PaginationCache::from_pages` の元になる値と同じ。
+    /// `Pagination` から作った記録は、組んだページの列から作ったものと同じ。
     #[test]
-    fn the_keys_and_the_spans_are_those_of_a_cache_made_from_the_pages() {
+    fn a_cache_of_a_pagination_is_the_one_of_the_pages() {
         let mut engine = Engine::builder().system_fonts(false).build();
         engine
             .load_user_font_bytes(include_bytes!("../tests/fonts/HayateTestSerif.ttf"))
@@ -256,26 +252,58 @@ mod tests {
             &layout.pages,
         );
         for pagination in [layout.pagination(), counted.pagination] {
-            assert_eq!(pagination.book_key(), cache.book_cache_key);
-            assert_eq!(pagination.settings_key(), settings_cache_key(&settings));
-            let spans: Vec<(usize, PageSpan)> = pagination
-                .chapter_spans()
-                .flat_map(|(chapter, pages)| pages.iter().map(move |p| (chapter, *p)))
-                .collect();
-            let cached: Vec<(usize, PageSpan)> = cache
-                .pages
-                .iter()
-                .map(|p| {
-                    let span = PageSpan {
-                        start: p.char_start,
-                        end: p.char_end,
-                        has_text: p.has_text,
-                        vertical: p.vertical,
-                    };
-                    (p.chapter_index, span)
-                })
-                .collect();
-            assert_eq!(spans, cached);
+            assert_eq!(
+                PaginationCache::from_pagination(&pagination).unwrap(),
+                cache
+            );
         }
+    }
+
+    /// `count` ページの章を 1 つ持つ境。
+    fn many_pages(count: usize) -> Pagination {
+        let span = PageSpan {
+            start: CharOffset::new(0),
+            end: CharOffset::new(0),
+            has_text: false,
+            vertical: false,
+        };
+        let mut spans = Spans::default();
+        spans.push_chapter(0, std::iter::repeat_n(span, count));
+        spans.mark_whole_book();
+        Pagination {
+            book_key: crate::cache::book_cache_key(&Book::from_html("<p>あ</p>", "t").unwrap()),
+            settings_key: LayoutSettings::default().pagination_key(),
+            environment_key: LayoutEnvironmentKey(0),
+            spans: Arc::new(spans),
+        }
+    }
+
+    #[test]
+    fn more_pages_than_a_cache_holds_are_refused_not_cut_off() {
+        let most = PaginationCache::from_pagination(&many_pages(200_000)).unwrap();
+        assert_eq!(PaginationCache::from_text(&most.to_text()).unwrap(), most);
+        let over = many_pages(200_001);
+        assert_eq!(
+            PaginationCache::from_pagination(&over),
+            Err(CacheError::TooManyPages)
+        );
+        let book = Book::from_html("<p>あ</p>", "t").unwrap();
+        let mut builder =
+            PaginationCache::builder(&book, &LayoutSettings::default(), LayoutEnvironmentKey(0));
+        assert_eq!(builder.push(&over), Err(CacheError::TooManyPages));
+    }
+
+    #[test]
+    fn a_chapter_given_twice_with_other_pages_is_refused() {
+        let book = Book::from_html("<p>あ</p>", "t").unwrap();
+        let mut builder =
+            PaginationCache::builder(&book, &LayoutSettings::default(), LayoutEnvironmentKey(0));
+        builder.push(&many_pages(2)).unwrap();
+        builder.push(&many_pages(2)).unwrap();
+        assert_eq!(
+            builder.push(&many_pages(3)),
+            Err(CacheError::ChapterConflict(0))
+        );
+        assert_eq!(builder.finish().unwrap().page_count(), 2);
     }
 }
