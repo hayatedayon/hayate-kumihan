@@ -454,36 +454,7 @@ pub fn dictionary_context(
     })
 }
 
-// ---------------------------------------------------------------- excerpt
-
-/// Characters kept in a bookmark excerpt.
-pub(crate) const MAX_EXCERPT_CHARS: usize = 60;
-
-/// One line of excerpt text: whitespace runs collapsed, ends
-/// trimmed, capped at `max_chars` with an ellipsis.
-pub(crate) fn tidy_excerpt(text: &str, max_chars: usize) -> String {
-    let tidied = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if tidied.chars().count() > max_chars {
-        let kept: String = tidied.chars().take(max_chars).collect();
-        format!("{kept}…")
-    } else {
-        tidied
-    }
-}
-
-/// The words a page starts with, from a character offset in
-/// its chapter, for telling bookmarks apart in a list.
-/// Ruby readings are excluded, as in every offset here.
-pub fn page_excerpt(book: &Book, position: BookPosition) -> String {
-    crate::book::guarded_default(|| {
-        let (chapter_index, char_offset) = (position.chapter_index, position.char_offset);
-        let Some(plain) = book.cached_text(chapter_index, Admit::Evict) else {
-            return String::new();
-        };
-        let rest: String = plain.chars().skip(char_offset.get()).collect();
-        tidy_excerpt(&rest, MAX_EXCERPT_CHARS)
-    })
-}
+// ---------------------------------------------------------------- headings
 
 /// Whether a heading only numbers its section (「五」,
 /// "Chapter 3") and names nothing a reader would recognise.
@@ -922,19 +893,9 @@ mod tests {
     }
 
     #[test]
-    fn excerpt_and_bookmark_heading() {
+    fn bookmark_heading_prepends_the_parent_of_a_numbered_heading() {
         let mut book =
             book_with_chapters(&["　朝の光が窓辺に差し込むころ、彼女はまだ眠っていた。"]);
-        assert_eq!(
-            page_excerpt(&book, BookPosition::new(0, CharOffset::new(1))),
-            "朝の光が窓辺に差し込むころ、彼女はまだ眠っていた。"
-        );
-        assert_eq!(
-            page_excerpt(&book, BookPosition::new(9, CharOffset::new(0))),
-            ""
-        );
-        assert_eq!(tidy_excerpt("あ  い\nう", 60), "あ い う");
-        assert!(tidy_excerpt(&"あ".repeat(70), 60).ends_with('…'));
         assert!(is_weak_heading_label("五"));
         assert!(is_weak_heading_label("Chapter 3"));
         assert!(!is_weak_heading_label("Rain"));

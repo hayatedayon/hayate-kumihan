@@ -137,6 +137,9 @@ pub struct BookStats {
     /// Counts for each chapter.
     pub chapters: Vec<ChapterStats>,
     /// Characters in linear chapters (the reading flow).
+    ///
+    /// For an estimated reading time, divide by a reading speed: Japanese prose
+    /// is read at roughly 400 to 600 characters per minute.
     pub total_chars: usize,
     /// Characters in all chapters including non-linear ones.
     pub total_chars_all: usize,
@@ -146,22 +149,10 @@ pub struct BookStats {
     pub total_links: usize,
     /// Entries in the table of contents.
     pub toc_entries: usize,
-    /// Estimated reading time for the linear flow at the given
-    /// speed. Japanese prose averages roughly 400-600
-    /// characters per minute for most readers.
-    pub estimated_minutes: f32,
 }
 
-/// Default reading speed assumption, characters per minute.
-pub const DEFAULT_CHARS_PER_MINUTE: f32 = 500.0;
-
-/// Statistics of the book, with the estimated reading time at [`DEFAULT_CHARS_PER_MINUTE`].
+/// Statistics of the book.
 pub fn book_stats(book: &Book) -> BookStats {
-    book_stats_at_speed(book, DEFAULT_CHARS_PER_MINUTE)
-}
-
-/// Statistics of the book, with the estimated reading time at `chars_per_minute`.
-pub fn book_stats_at_speed(book: &Book, chars_per_minute: f32) -> BookStats {
     crate::book::guarded(
         || BookStats {
             chapters: Vec::new(),
@@ -170,7 +161,6 @@ pub fn book_stats_at_speed(book: &Book, chars_per_minute: f32) -> BookStats {
             total_images: 0,
             total_links: 0,
             toc_entries: 0,
-            estimated_minutes: 0.0,
         },
         || {
             let mut chapters = Vec::with_capacity(book.chapters.len());
@@ -212,11 +202,6 @@ pub fn book_stats_at_speed(book: &Book, chars_per_minute: f32) -> BookStats {
                     links,
                 });
             }
-            let speed = if chars_per_minute.is_finite() && chars_per_minute > 0.0 {
-                chars_per_minute
-            } else {
-                DEFAULT_CHARS_PER_MINUTE
-            };
             BookStats {
                 chapters,
                 total_chars,
@@ -224,21 +209,9 @@ pub fn book_stats_at_speed(book: &Book, chars_per_minute: f32) -> BookStats {
                 total_images,
                 total_links,
                 toc_entries: book.toc.len(),
-                estimated_minutes: total_chars as f32 / speed,
             }
         },
     )
-}
-
-/// Estimated minutes to read `chars` characters at `speed`
-/// characters per minute (invalid speeds use the default).
-pub fn estimated_reading_minutes(chars: usize, chars_per_minute: f32) -> f32 {
-    let speed = if chars_per_minute.is_finite() && chars_per_minute > 0.0 {
-        chars_per_minute
-    } else {
-        DEFAULT_CHARS_PER_MINUTE
-    };
-    chars as f32 / speed
 }
 
 /// 一覧の項目の、いちばん後の行内。
@@ -319,7 +292,7 @@ pub struct BookLink {
 /// Classify a resolved href: external when it carries an
 /// allowed scheme (http/https/mailto/tel — dangerous schemes
 /// were already dropped at parse time).
-pub fn link_kind(href: &str) -> LinkKind {
+fn link_kind(href: &str) -> LinkKind {
     let lower = href.to_ascii_lowercase();
     if lower.starts_with("http://")
         || lower.starts_with("https://")

@@ -188,7 +188,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | 辞書引き | dictionary_context | 対応済み |
 | 見開きを1ページずらす・綴じ方向切替（本ごと） | `FixedSpreadOptions`（shifted／direction上書き、宣言済みpage-spread左右の反転含む）＋`can_shift_fixed_spread` | 対応済み |
 | 固定レイアウト表示（窓に収める／幅に合わせる／縦に続ける） | `FixedViewMode`＋幅合わせ・縦積み配置・中央ページ判定、`can_choose_fixed_view`、`should_show_spread`（rendition:spread判定） | 対応済み（配置計算まで。拡大カメラ・パン操作はアプリ側） |
-| しおりの抜き書き・見出し | `page_excerpt`（60字）＋`bookmark_heading`（番号だけの見出しに上位を添える） | 対応済み |
+| しおりの抜き書き・見出し | `Book::text_in`＋`bookmark_heading`（番号だけの見出しに上位を添える） | 対応済み |
 | キーボード/スワイプ/フルスクリーン | UI操作 | アプリ側 |
 | ファイル関連付け・ウィンドウ復元 | OS連携 | アプリ側 |
 

@@ -50,14 +50,18 @@ fn scan_epub_types(xhtml: &str) -> Vec<String> {
     types
 }
 
-/// List the renditions of an EPUB without opening one.
-/// Aozora text files have a single implicit rendition and
-/// return an empty list.
-pub fn list_renditions(path: &Path) -> Result<Vec<PublicationRendition>> {
-    crate::book::guard(|| list_renditions_unguarded(path))
+/// The renditions that `META-INF/container.xml` of an EPUB declares, to choose
+/// one with [`OpenOptions::with_rendition_index`](crate::OpenOptions::with_rendition_index).
+///
+/// Only the container is needed, so the list is returned even when the package
+/// document of the default rendition cannot be read, where [`open_info`](crate::open_info)
+/// and opening the book fail. No rendition is marked as selected. A `.txt` or
+/// `.text` file has none and gives an empty list.
+pub fn list_epub_renditions(path: &Path) -> Result<Vec<PublicationRendition>> {
+    crate::book::guard(|| list_epub_renditions_unguarded(path))
 }
 
-fn list_renditions_unguarded(path: &Path) -> Result<Vec<PublicationRendition>> {
+fn list_epub_renditions_unguarded(path: &Path) -> Result<Vec<PublicationRendition>> {
     if path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("txt") || e.eq_ignore_ascii_case("text"))
@@ -2250,6 +2254,42 @@ mod metadata_tests {
     }
 
     #[test]
+    fn renditions_are_listed_when_the_default_package_is_broken() {
+        use std::io::Write;
+        let container = r#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles>
+<rootfile full-path="broken/content.opf" media-type="application/oebps-package+xml"/>
+<rootfile full-path="other/content.opf" media-type="application/oebps-package+xml"/>
+</rootfiles>
+</container>"#;
+        let mut buf = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, data) in [
+                ("META-INF/container.xml", container),
+                ("broken/content.opf", "<package><metadata></package>"),
+            ] {
+                zip.start_file(name, opts).unwrap();
+                zip.write_all(data.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let path = std::env::temp_dir().join(format!(
+            "hayate-native-test-{}-broken-default.epub",
+            std::process::id()
+        ));
+        std::fs::write(&path, buf).unwrap();
+
+        let listed = list_epub_renditions(&path).expect("list");
+        let info = crate::open_info(&path);
+        std::fs::remove_file(&path).ok();
+        assert_eq!(listed.len(), 2);
+        assert!(info.is_err(), "{info:?}");
+    }
+
+    #[test]
     fn multiple_renditions_list_and_select() {
         let container = r#"<?xml version="1.0"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"
@@ -2302,7 +2342,7 @@ mod metadata_tests {
         ));
         std::fs::write(&path, buf).unwrap();
 
-        let renditions = list_renditions(&path).expect("list");
+        let renditions = list_epub_renditions(&path).expect("list");
         assert_eq!(renditions.len(), 2);
         assert_eq!(renditions[0].layout.as_deref(), Some("reflowable"));
         assert_eq!(renditions[0].language.as_deref(), Some("ja"));

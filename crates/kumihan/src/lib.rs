@@ -657,7 +657,7 @@ use {
         fixed_layout_single_page, fixed_layout_spread_page, fixed_layout_spread_pages,
         FixedSpreadOptions,
     },
-    formats::list_renditions,
+    formats::list_epub_renditions,
     html::{
         chapter_plain_text, parse_chapter, Block, ElemRef, Inline, InlineContext, ParsedChapter,
         SemanticEntry,
@@ -8769,7 +8769,7 @@ mod coverage_tests {
         };
         use crate::location::BookRange;
         use crate::notes::{footnote_for_href, footnotes, note_references};
-        use crate::reading::{bookmark_heading, dictionary_context, page_excerpt, page_labels};
+        use crate::reading::{bookmark_heading, dictionary_context, page_labels};
         use crate::speech::{book_ssml, chapter_ssml, speech_segments, SpeechOptions, SsmlOptions};
         let book = book_with("<p>本文です。</p><p><a href=\"#a\">注</a></p>", "");
         let settings = LayoutSettings::default();
@@ -8814,7 +8814,6 @@ mod coverage_tests {
         let _ = accessibility_tree(&book, 0);
         let _ = ruby_readings(&book, 0);
         let _ = speech_segments(&book, 0, &SpeechOptions::default());
-        let _ = page_excerpt(&book, BookPosition::new(0, CharOffset::new(0)));
         let _ = bookmark_heading(&book, BookPosition::new(0, CharOffset::new(0)));
         let _ = dictionary_context(
             &book,
@@ -8876,7 +8875,7 @@ mod coverage_tests {
             ("notes.rs", "footnotes"),
             ("notes.rs", "note_references"),
             ("notes.rs", "footnote_for_href"),
-            ("contents.rs", "book_stats_at_speed"),
+            ("contents.rs", "book_stats"),
             ("contents.rs", "book_links"),
             ("contents.rs", "external_links"),
             ("contents.rs", "book_images"),
@@ -8904,7 +8903,6 @@ mod coverage_tests {
             ("assist.rs", "dictionary_lookup"),
             ("assist.rs", "hit_context"),
             ("speech.rs", "speech_segments"),
-            ("reading.rs", "page_excerpt"),
             ("reading.rs", "bookmark_heading"),
             ("reading.rs", "dictionary_context"),
             ("reading.rs", "page_labels"),

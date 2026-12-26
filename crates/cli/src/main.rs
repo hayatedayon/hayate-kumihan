@@ -11,7 +11,7 @@
 //! high as the default, with the same page breaks.
 
 use hayate_kumihan::fixed_layout::{fixed_layout_spread_page, fixed_layout_spreads};
-use hayate_kumihan::search::{search_book, search_highlights};
+use hayate_kumihan::search::search_book;
 use hayate_kumihan::{Color, Engine, Highlight, LayoutSettings, SearchOptions, WritingMode};
 use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
 use std::path::PathBuf;
@@ -79,7 +79,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(pos) = args.iter().position(|a| a == "--highlight") {
         if let Some(query) = args.get(pos + 1) {
             let hits = search_book(&book, query, &SearchOptions::default()).unwrap_or_default();
-            highlights = search_highlights(&hits, Color::rgba(255, 235, 120, 255));
+            let color = Color::rgba(255, 235, 120, 255);
+            highlights = hits
+                .iter()
+                .map(|h| Highlight::new(h.range, color))
+                .collect();
             println!("highlights={}", highlights.len());
         }
     }

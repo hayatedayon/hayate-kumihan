@@ -28,7 +28,7 @@ pub(crate) use crate::comic::parse_cbt_book;
 #[cfg(feature = "documents")]
 pub(crate) use crate::documents::{open_docx, open_odt, open_rtf, open_xps};
 #[cfg(feature = "epub")]
-pub use crate::epub::list_renditions;
+pub use crate::epub::list_epub_renditions;
 #[cfg(feature = "epub")]
 pub(crate) use crate::epub::open_epub_bytes;
 #[cfg(feature = "kfx")]

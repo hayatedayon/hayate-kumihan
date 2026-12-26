@@ -4,8 +4,8 @@
 
 pub mod sample;
 
-use hayate_kumihan::search::{search_highlights, SearchOptions};
-use hayate_kumihan::{BookRange, Color};
+use hayate_kumihan::search::SearchOptions;
+use hayate_kumihan::{BookRange, Color, Highlight};
 use hayate_kumihan_render_tiny_skia::Renderer;
 use sample::{Args, Result};
 
@@ -28,7 +28,11 @@ pub fn run(args: &Args) -> Result<()> {
     let mut renderer = Renderer::new();
     if let Some(hit) = hits.first() {
         let index = hit.position().page_in(&pages).ok_or("no page")?;
-        let highlights = search_highlights(&hits, Color::rgba(255, 220, 0, 110));
+        let color = Color::rgba(255, 220, 0, 110);
+        let highlights: Vec<_> = hits
+            .iter()
+            .map(|h| Highlight::new(h.range, color))
+            .collect();
         pages[index].apply_highlights(&highlights);
         args.save(&mut renderer, &pages[index], "search.png")?;
     }

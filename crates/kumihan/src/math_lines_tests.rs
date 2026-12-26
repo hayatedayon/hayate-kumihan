@@ -560,7 +560,7 @@ fn search_hits_and_speech_reach_both_lines_of_a_split_formula() {
     let body = narrow(&format!("前{}後。", formula("1+2+3+4+5=6+7+8+9")));
     let hits = crate::search::search_book(&book(&body), "5=6", &Default::default()).unwrap();
     assert_eq!(hits.len(), 1);
-    let range = crate::search::search_highlights(&hits, crate::Color::rgb(0, 0, 0))[0].range;
+    let range = hits[0].range;
     let pages = lay(&body, true, None);
     let rects = pages[0].rects_for_range(range);
     let all = glyphs(&pages);

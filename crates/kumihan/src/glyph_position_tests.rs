@@ -322,9 +322,9 @@ fn glyph_positions_match_the_text_in_random_chapters() {
 }
 
 /// 整形済みの本文の中と、その後ろの段落で、検索の当たりの矩形・指した位置・選んだ文・
-/// ページの抜き書きが、紙面の字と合う。
+/// ページの先頭から引いた本文が、紙面の字と合う。
 #[test]
-fn hits_points_selections_and_excerpts_agree_with_the_page_after_preformatted_text() {
+fn hits_points_selections_and_page_text_agree_with_the_page_after_preformatted_text() {
     let lines: String = (0..40).map(|i| format!("\tline{i}\t\tq{i}x\n\n")).collect();
     let body = format!("<pre>{lines}\tneedle\n</pre><p>あとの needle です。</p>");
     for vertical in [false, true] {
@@ -341,9 +341,15 @@ fn hits_points_selections_and_excerpts_agree_with_the_page_after_preformatted_te
                 })
                 .unwrap();
             let start = page.char_start;
-            let excerpt =
-                crate::reading::page_excerpt(&book, crate::location::BookPosition::new(0, start));
-            assert!(excerpt.starts_with(first.ch), "{excerpt:?} {:?}", first.ch);
+            let text = book.text_in(crate::location::ChapterRange::new(
+                0,
+                crate::location::TextRange::new(
+                    start,
+                    crate::location::CharOffset::new(usize::MAX),
+                ),
+            ));
+            let text = text.trim_start();
+            assert!(text.starts_with(first.ch), "{text:?} {:?}", first.ch);
         }
         let needle: Vec<char> = "needle".chars().collect();
         let hits: Vec<usize> = plain

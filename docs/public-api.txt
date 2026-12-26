@@ -928,7 +928,7 @@ contents | mod |
 contents::BookLink | struct [non_exhaustive] | { at: BookPosition, target: Option<BookPosition>, text: String, href: String, kind: LinkKind }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-contents::BookStats | struct [non_exhaustive] | { chapters: Vec<ChapterStats>, total_chars: usize, total_chars_all: usize, total_images: usize, total_links: usize, toc_entries: usize, estimated_minutes: f32 }
+contents::BookStats | struct [non_exhaustive] | { chapters: Vec<ChapterStats>, total_chars: usize, total_chars_all: usize, total_images: usize, total_links: usize, toc_entries: usize }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 contents::ChapterImage | struct [non_exhaustive] | { at: BookPosition, source: ImageSource, alt: String ..private }
@@ -938,7 +938,6 @@ contents::ChapterImage | struct [non_exhaustive] | { at: BookPosition, source: I
 contents::ChapterStats | struct [non_exhaustive] | { chapter_index: usize, href: String, linear: bool, chars: usize, images: usize, links: usize }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-contents::DEFAULT_CHARS_PER_MINUTE | constant | f32
 contents::ImageSource | enum [non_exhaustive] | { Book(String), External(String), Data, InlineSvg }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -948,13 +947,10 @@ contents::LinkKind | enum [non_exhaustive] | { Internal, External }
 contents::book_images | function | fn(book: &Book) -> Vec<ChapterImage>
 contents::book_links | function | fn(book: &Book) -> Vec<BookLink>
 contents::book_stats | function | fn(book: &Book) -> BookStats
-contents::book_stats_at_speed | function | fn(book: &Book, chars_per_minute: f32) -> BookStats
 contents::effective_page_progression | function | fn(book: &Book) -> PageProgressionDirection
-contents::estimated_reading_minutes | function | fn(chars: usize, chars_per_minute: f32) -> f32
 contents::external_links | function | fn(book: &Book) -> Vec<BookLink>
 contents::image_only_chapters | function | fn(book: &Book) -> Vec<usize>
 contents::is_image_only_chapter | function | fn(book: &Book, chapter_index: usize) -> bool
-contents::link_kind | function | fn(href: &str) -> LinkKind
 contents::spread_direction_for_book | function | fn(book: &Book) -> SpreadDirection
 contents::toc_entry_at | function | fn(book: &Book, position: BookPosition) -> Option<&TocEntry>
 contents::toc_entry_index_at | function | fn(book: &Book, position: BookPosition) -> Option<usize>
@@ -1290,7 +1286,7 @@ formats::Format | enum [non_exhaustive] | { Epub, Aozora, Html, Markdown, Fb2, M
     .sniff:fn(bytes: &[u8]) -> Option<Format>
     .from_extension:fn(extension: &str) -> Result<Format>
 formats::decode_text_bytes | function | fn(bytes: &[u8]) -> String
-formats::list_renditions | function | fn(path: &Path) -> Result<Vec<PublicationRendition>>
+formats::list_epub_renditions | function | fn(path: &Path) -> Result<Vec<PublicationRendition>>
 lazy | mod | 
 lazy::BookInfo | struct [non_exhaustive] | { title: String, metadata: Metadata, toc: Vec<TocEntry>, chapters: Vec<ChapterInfo>, fixed_layout: bool, rtl: bool, vertical: bool, cover_href: Option<String>, entry_count: usize }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
@@ -1359,7 +1355,6 @@ reading::SpreadPlacement | struct [non_exhaustive] | { page_index: usize, left: 
 reading::bookmark_heading | function | fn(book: &Book, position: BookPosition) -> Option<String>
 reading::dictionary_context | function | fn(book: &Book, selection: ChapterRange, context_chars: usize) -> Option<DictionaryContext>
 reading::joins_spread | function | fn(mode: WritingMode, gutter: f32) -> bool
-reading::page_excerpt | function | fn(book: &Book, position: BookPosition) -> String
 reading::page_labels | function | fn(book: &Book, pages: &[Page]) -> Vec<PageLabel>
 reading::reading_progress | function | fn(book: &Book, position: BookPosition) -> ReadingProgress
 reading::reading_progress_with | function | fn(book: &Book, position: BookPosition, non_linear: NonLinear) -> ReadingProgress
@@ -1383,7 +1378,6 @@ search::SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normal
     .with_chapter_end:fn<impl Into<Option<usize>>>(self: Self, value: impl Into) -> Self
 search::search_book | function | fn(book: &Book, query: &str, options: &SearchOptions) -> Result<Vec<SearchHit>, SearchError>
 search::search_book_each | function | fn(book: &Book, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<usize, SearchError>
-search::search_highlights | function | fn(hits: &[SearchHit], color: Color) -> Vec<Highlight>
 speech | mod | 
 speech::MAX_SENTENCES_PER_BOOK | constant | usize
 speech::MAX_SENTENCES_PER_CHAPTER | constant | usize

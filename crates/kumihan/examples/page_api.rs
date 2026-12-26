@@ -9,10 +9,11 @@
 use std::error::Error;
 
 use hayate_kumihan::display::{BlendMode, GlyphOrientation, ItemMut};
-use hayate_kumihan::search::{search_book, search_highlights, SearchOptions};
+use hayate_kumihan::search::{search_book, SearchOptions};
 use hayate_kumihan::speech::{speech_segments, SpeechOptions};
 use hayate_kumihan::{
-    Color, DisplayItem, Engine, Fonts, GlyphImageKind, LayoutSettings, Page, Rect, RectPlacement,
+    Color, DisplayItem, Engine, Fonts, GlyphImageKind, Highlight, LayoutSettings, Page, Rect,
+    RectPlacement,
 };
 
 /// A renderer of your own, as small as it can be: RGBA pixels, one per page unit.
@@ -176,7 +177,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map(|sentence| sentence.text.chars().take(2).collect())
         .unwrap_or_default();
     let hits = search_book(book, &word, &SearchOptions::default())?;
-    page.apply_highlights(&search_highlights(&hits, Color::rgb(255, 230, 0)));
+    let color = Color::rgb(255, 230, 0);
+    let marks: Vec<_> = hits
+        .iter()
+        .map(|h| Highlight::new(h.range, color))
+        .collect();
+    page.apply_highlights(&marks);
     if let Some(sentence) = speech_segments(book, chapter, &SpeechOptions::default()).first() {
         let marks = page.highlight_rects(sentence.range, Color::rgb(180, 220, 255));
         println!(

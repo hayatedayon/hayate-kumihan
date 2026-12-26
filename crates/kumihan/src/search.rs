@@ -55,7 +55,6 @@ use crate::book::{Book, NonLinear};
 use crate::chapter_cache::Admit;
 use crate::html;
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
-use crate::{Color, Highlight};
 
 /// One search hit, positioned by chapter + char offset.
 #[derive(Debug, Clone, PartialEq)]
@@ -915,17 +914,6 @@ fn is_covered(ranges: &[TextRange], start: usize, end: usize) -> bool {
     after > 0 && end <= ranges[after - 1].end().get()
 }
 
-/// All search hits as highlights in one colour, ready for
-/// [`Page::apply_highlights`](crate::Page::apply_highlights).
-pub fn search_highlights(hits: &[SearchHit], color: Color) -> Vec<Highlight> {
-    hits.iter()
-        .map(|hit| Highlight {
-            range: hit.range,
-            color,
-        })
-        .collect()
-}
-
 /// Search the book for `query` and collect the hits, in reading order. Use [`search_book_each`] to stream them.
 pub fn search_book(
     book: &Book,
@@ -1253,32 +1241,6 @@ pub(crate) fn search_each_hidden(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn search_highlights_cover_each_hit_in_one_colour() {
-        let hit = |chapter_index, offset, len| SearchHit {
-            range: ChapterRange::new(
-                chapter_index,
-                TextRange::new(CharOffset::new(offset), CharOffset::new(offset + len)),
-            ),
-            snippet: String::new(),
-            snippet_match: 0..0,
-            in_reading: false,
-            visibility: HitVisibility::NotChecked,
-        };
-        let color = Color::rgba(255, 255, 0, 128);
-        let highlights = search_highlights(&[hit(0, 3, 2), hit(2, 0, 4)], color);
-        assert_eq!(highlights.len(), 2);
-        assert_eq!(highlights[0].range.chapter_index(), 0);
-        assert_eq!(
-            highlights[0].range.range(),
-            TextRange::new(CharOffset::new(3), CharOffset::new(5))
-        );
-        assert_eq!(highlights[1].range.chapter_index(), 2);
-        assert_eq!(highlights[1].range.range().end(), CharOffset::new(4));
-        assert!(highlights.iter().all(|h| h.color == color));
-        assert!(search_highlights(&[], color).is_empty());
-    }
 
     fn book(body: &str) -> Book {
         Book::from_html(&format!("<html><body>{body}</body></html>"), "t").unwrap()
