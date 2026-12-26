@@ -2,9 +2,9 @@
 
 use super::native_shaper::{RawGlyph, ShapeLevels};
 use super::{
-    east_asian_width, resolve_font_alias_entry, resolve_transform, rotate_in_vertical,
-    setting_families, tighten_yakumono, FamilyChoice, Glyph, GlyphDeco, Item, RunStyle,
-    SettingFamily,
+    east_asian_width, narrowed_pair, resolve_font_alias_entry, resolve_transform,
+    rotate_in_vertical, setting_families, tighten_yakumono, yakumono_pair, FamilyChoice, Glyph,
+    GlyphDeco, Item, RunStyle, SettingFamily,
 };
 use crate::css::TextOrientation;
 use crate::display::DisplayEffects;
@@ -794,6 +794,58 @@ impl Shaper<'_> {
         Some(parts)
     }
 
+    /// 字形の描く形が、送る向きの前半分に収まるか。字ごとに 1 度だけ調べる。
+    pub(super) fn ink_in_front(&mut self, g: &Glyph, upright: bool) -> bool {
+        let fs = &*self.fs;
+        *self
+            .front_ink
+            .entry((g.font_id, g.glyph_id, upright))
+            .or_insert_with(|| ink_in_front_half(fs, g.font_id, g.glyph_id, upright))
+    }
+
+    /// 分けて整形した `glyphs[from..]` を前とつないだ所の約物を詰める。`last` は前の部分までの、送りの
+    /// ある最後の字の位置。部分ごとに前を探し直さないように、ここで進めて覚えておく。
+    fn tighten_parts(
+        &mut self,
+        glyphs: &mut [Glyph],
+        from: usize,
+        last: &mut Option<usize>,
+        vertical: bool,
+        style: &RunStyle,
+    ) {
+        if !style.spacing_trim {
+            return;
+        }
+        let part = &glyphs[from..];
+        #[cfg(test)]
+        TIGHTEN_VISITED.with(|v| v.set(v.get() + part.len()));
+        let before = *last;
+        if let Some(end) = part.iter().rposition(|g| g.advance > 0.0) {
+            *last = Some(from + end);
+        }
+        let (Some(a), Some(b)) = (before, part.iter().position(|g| g.advance > 0.0)) else {
+            return;
+        };
+        let (head, rest) = glyphs.split_at_mut(from);
+        let next = &rest[b];
+        if !yakumono_pair(head[a].ch, next.ch) {
+            return;
+        }
+        let upright = vertical && !head[a].rotated_in_vertical();
+        let spacing = style.letter_spacing;
+        let by_font = narrowed_by_font(style, vertical);
+        let found = narrowed_pair(&head[a], next, spacing, spacing, by_font, |g| {
+            self.ink_in_front(g, upright)
+        });
+        if let Some((advance, back)) = found {
+            head[a].advance = advance;
+            let axis = usize::from(upright);
+            for mark in &mut head[a + 1..] {
+                mark.offset[axis] = mark.offset[axis].saturating_add(back);
+            }
+        }
+    }
+
     pub(super) fn shape(
         &mut self,
         text: &str,
@@ -819,6 +871,7 @@ impl Shaper<'_> {
                     .any(|(lo, hi)| (*lo..=*hi).contains(&(c as u32)))
             };
             let mut out = Vec::new();
+            let mut last = None;
             let mut run = String::new();
             let mut run_covered = None::<bool>;
             let mut run_offset = base_offset;
@@ -830,7 +883,9 @@ impl Shaper<'_> {
                         sub.family = style.fallback_family.clone();
                     }
                     sub.unicode_ranges = Vec::new();
+                    let from = out.len();
                     out.extend(self.shape(&run, size, vertical, &sub, run_offset));
+                    self.tighten_parts(&mut out, from, &mut last, vertical, style);
                     run.clear();
                     run_offset = offset;
                 }
@@ -843,7 +898,9 @@ impl Shaper<'_> {
                     sub.family = style.fallback_family.clone();
                 }
                 sub.unicode_ranges = Vec::new();
+                let from = out.len();
                 out.extend(self.shape(&run, size, vertical, &sub, run_offset));
+                self.tighten_parts(&mut out, from, &mut last, vertical, style);
             }
             return out;
         }
@@ -862,9 +919,12 @@ impl Shaper<'_> {
         };
         if let Some(parts) = self.split_by_setting_fonts(text, style) {
             let mut out = Vec::new();
+            let mut last = None;
             let mut offset = base_offset;
             for (sub, run) in parts {
+                let from = out.len();
                 out.extend(self.shape(&run, size, vertical, &sub, offset));
+                self.tighten_parts(&mut out, from, &mut last, vertical, style);
                 offset += run.chars().count();
             }
             return out;
@@ -1263,22 +1323,10 @@ impl Shaper<'_> {
         glyphs.retain(|g| g.ch != '\u{00ad}');
         if style.spacing_trim {
             // 字体の機能がもう詰めた約物には、重ねて詰めない。
-            let narrowing: &[&str] = if vertical {
-                &["vpal", "vhal", "vchw"]
-            } else {
-                &HORIZONTAL_FEATURES
-            };
-            let by_font = style
-                .font_features
-                .iter()
-                .any(|(tag, value)| *value != 0 && narrowing.contains(&tag.as_str()));
-            let front_ink = &mut self.front_ink;
-            let fs = &*self.fs;
+            let by_font = narrowed_by_font(style, vertical);
             tighten_yakumono(&mut glyphs, by_font, |g| {
                 let upright = vertical && !g.rotated_in_vertical();
-                *front_ink
-                    .entry((g.font_id, g.glyph_id, upright))
-                    .or_insert_with(|| ink_in_front_half(fs, g.font_id, g.glyph_id, upright))
+                self.ink_in_front(g, upright)
             });
         }
         if style.letter_spacing != 0.0 {
@@ -1722,6 +1770,25 @@ fn keeps_zero_advance(text: &str, rest: &[RawGlyph]) -> bool {
 
 /// 横の送りを詰める機能。縦の区間には掛けない。
 const HORIZONTAL_FEATURES: [&str; 4] = ["palt", "halt", "chws", "pwid"];
+
+#[cfg(test)]
+thread_local! {
+    /// 分けて整形した所の約物を詰めるために見た字形の数の合計（テストだけ）。
+    pub(crate) static TIGHTEN_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 本が、その向きで約物を詰める字体の機能を指定したか。
+pub(super) fn narrowed_by_font(style: &RunStyle, vertical: bool) -> bool {
+    let narrowing: &[&str] = if vertical {
+        &["vpal", "vhal", "vchw"]
+    } else {
+        &HORIZONTAL_FEATURES
+    };
+    style
+        .font_features
+        .iter()
+        .any(|(tag, value)| *value != 0 && narrowing.contains(&tag.as_str()))
+}
 
 /// 縦の送りと上下のずれを変える機能。横向きの整形には掛けない。
 const VERTICAL_FEATURES: [&str; 4] = ["vpal", "vhal", "vkrn", "vchw"];

@@ -266,13 +266,7 @@ fn comments_change_nothing() {
 /// 行はこの変換の表示リストの違いを全部通すので、直したら行を消して、ほかの違いが無いかを見る。
 const INSTRUCTIONS: &[Known] = &[Known {
     transform: "processing-instructions",
-    books: &[
-        "v-kinsoku-tcy",
-        "v-monospace",
-        "h-wm-1",
-        "h-table-wrap-1",
-        "v-table-wrap-1",
-    ],
+    books: &["v-monospace", "h-wm-1", "h-table-wrap-1"],
     matches: |d| d.kind == super::observe::Kind::Pages,
     reason: "処理命令を開始タグとして読み、字の並びが分かれる",
 }];
