@@ -92,6 +92,14 @@ impl Seam<'_> {
             return;
         }
         if let Some(before) = tail.filter(|t| t.len == from && !t.edged && !edged) {
+            // 分ける位置の印や送りの無い字だけなら、直前の字は変わらない。辺があれば、間に辺がある。
+            if items[from..].iter().all(is_invisible) {
+                *tail = (!self.crosses_an_edge(before.elem, elem, &mut edge)).then_some(Tail {
+                    len: items.len(),
+                    ..before
+                });
+                return;
+            }
             self.tighten(shaper, items, from, before, trim, elem, &mut edge);
         }
         *tail = Some(Tail {
@@ -113,87 +121,16 @@ impl Seam<'_> {
         elem: ElemId,
         edge: &mut impl FnMut(ElemId) -> bool,
     ) {
-        if !before.trim.trim || before.trim.baseline != after.baseline {
-            return;
-        }
-        let (head, rest) = items.split_at_mut(from);
-        let Some(next) = rest
-            .iter()
-            .map_while(|item| match item {
-                Item::Glyph(g) => Some(std::slice::from_ref(g)),
-                Item::Sideways(glyphs) => Some(glyphs.as_slice()),
-                _ => None,
-            })
-            .flatten()
-            .inspect(|_| visited())
-            .find(|g| g.advance > 0.0)
-        else {
-            return;
-        };
-        // 前の呼び出しの末の字と、その後ろに付いた記号。
-        let mut start = head.len();
-        let mut sideways = false;
-        let found = loop {
-            let Some(at) = start.checked_sub(1) else {
-                return;
-            };
-            start = at;
-            visited();
-            match &head[at] {
-                Item::Glyph(g) if g.advance > 0.0 => break g,
-                Item::Glyph(_) => {}
-                Item::Sideways(glyphs) => {
-                    sideways = true;
-                    match glyphs.iter().rev().find(|g| g.advance > 0.0) {
-                        Some(g) => break g,
-                        None => return,
-                    }
-                }
-                _ => return,
-            }
-        };
-        if !yakumono_pair(found.ch, next.ch) || self.crosses_an_edge(before.elem, elem, edge) {
-            return;
-        }
-        let upright = self.vertical && !sideways && !found.rotated_in_vertical();
-        let by_font = if self.vertical && !sideways {
-            before.trim.by_font_upright
-        } else {
-            before.trim.by_font_sideways
-        };
-        let front = |g: &super::Glyph| shaper.ink_in_front(g, upright);
-        let Some((advance, back)) = narrowed_pair(
-            found,
-            next,
-            before.trim.spacing,
-            after.spacing,
-            by_font,
-            front,
-        ) else {
-            return;
-        };
-        // 末の前進幅のある字形を狭める。記号のずれは親の字の後ろから測るので、後ろの記号は詰めた分を
-        // 送る向きの成分に戻す。
-        let axis = usize::from(upright);
-        let mut seen = false;
-        for item in head[start..].iter_mut().rev() {
-            let glyphs = match item {
-                Item::Glyph(g) => std::slice::from_mut(g),
-                Item::Sideways(glyphs) => glyphs.as_mut_slice(),
-                _ => continue,
-            };
-            for g in glyphs.iter_mut().rev() {
-                if seen {
-                    return;
-                }
-                if g.advance > 0.0 {
-                    g.advance = advance;
-                    seen = true;
-                } else {
-                    g.offset[axis] = g.offset[axis].saturating_add(back);
-                }
-            }
-        }
+        let elems = self;
+        narrow(
+            shaper,
+            items,
+            from,
+            before.trim,
+            after,
+            self.vertical,
+            || elems.crosses_an_edge(before.elem, elem, edge),
+        );
     }
 
     /// 2 つの要素の字の間に、余白・枠・詰めのある要素の辺があるか。共通の祖先の辺は、間に無い。
@@ -218,5 +155,104 @@ impl Seam<'_> {
             *depth -= 1;
         }
         false
+    }
+}
+
+/// 字の無い項目か、送りの無い字だけの項目。
+fn is_invisible(item: &Item) -> bool {
+    match item {
+        Item::Hyphen { active, .. } => !active,
+        Item::Glyph(g) => g.advance <= 0.0,
+        _ => false,
+    }
+}
+
+/// `items[..from]` の末の字と `items[from..]` の頭の字を組にして詰める。分ける位置の印と送りの無い字は、
+/// 無いものとして越える。`crosses` は、組になる 2 字の間に要素の辺があるかを返す。
+pub(super) fn narrow(
+    shaper: &mut Shaper,
+    items: &mut [Item],
+    from: usize,
+    before: Trim,
+    after: Trim,
+    vertical: bool,
+    mut crosses: impl FnMut() -> bool,
+) {
+    if !before.trim || before.baseline != after.baseline {
+        return;
+    }
+    let (head, rest) = items.split_at_mut(from);
+    let Some(next) = rest
+        .iter()
+        .map_while(|item| match item {
+            Item::Glyph(g) => Some(std::slice::from_ref(g)),
+            Item::Hyphen { active: false, .. } => Some(&[][..]),
+            Item::Sideways(glyphs) => Some(glyphs.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .inspect(|_| visited())
+        .find(|g| g.advance > 0.0)
+    else {
+        return;
+    };
+    // 前の呼び出しの末の字と、その後ろに付いた記号。
+    let mut start = head.len();
+    let mut sideways = false;
+    let found = loop {
+        let Some(at) = start.checked_sub(1) else {
+            return;
+        };
+        start = at;
+        visited();
+        match &head[at] {
+            Item::Glyph(g) if g.advance > 0.0 => break g,
+            Item::Glyph(_) | Item::Hyphen { active: false, .. } => {}
+            Item::Sideways(glyphs) => {
+                sideways = true;
+                match glyphs.iter().rev().find(|g| g.advance > 0.0) {
+                    Some(g) => break g,
+                    None => return,
+                }
+            }
+            _ => return,
+        }
+    };
+    if !yakumono_pair(found.ch, next.ch) || crosses() {
+        return;
+    }
+    let upright = vertical && !sideways && !found.rotated_in_vertical();
+    let by_font = if vertical && !sideways {
+        before.by_font_upright
+    } else {
+        before.by_font_sideways
+    };
+    let front = |g: &super::Glyph| shaper.ink_in_front(g, upright);
+    let Some((advance, back)) =
+        narrowed_pair(found, next, before.spacing, after.spacing, by_font, front)
+    else {
+        return;
+    };
+    // 末の前進幅のある字形を狭める。記号のずれは親の字の後ろから測るので、後ろの記号は詰めた分を
+    // 送る向きの成分に戻す。
+    let axis = usize::from(upright);
+    let mut seen = false;
+    for item in head[start..].iter_mut().rev() {
+        let glyphs = match item {
+            Item::Glyph(g) => std::slice::from_mut(g),
+            Item::Sideways(glyphs) => glyphs.as_mut_slice(),
+            _ => continue,
+        };
+        for g in glyphs.iter_mut().rev() {
+            if seen {
+                return;
+            }
+            if g.advance > 0.0 {
+                g.advance = advance;
+                seen = true;
+            } else {
+                g.offset[axis] = g.offset[axis].saturating_add(back);
+            }
+        }
     }
 }

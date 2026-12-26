@@ -157,3 +157,60 @@ fn looking_for_the_characters_at_the_seams_is_linear_in_the_elements() {
     assert!(one >= 500, "{one}");
     assert!(two <= 2 * one + 8, "{one} {two}");
 }
+
+/// 折れない所のソフトハイフンは無いものとして詰める。ほかの幅の無い字も同じ。
+#[test]
+fn an_invisible_break_point_does_not_keep_the_punctuation_apart() {
+    for mode in MODES {
+        let tight = step("<p>あい。「う</p>", '。', '「', mode);
+        for middle in [
+            "&#173;",
+            "&#173;&#173;",
+            "</b>&#173;<b>",
+            "&#173;</b><b>",
+            "</b><b>&#173;",
+            "</b><i>&#173;</i><b>",
+            "\u{200b}",
+            "\u{2060}",
+            "\u{200c}",
+            "\u{200d}",
+            "<wbr/>",
+        ] {
+            for hyphens in ["manual", "none"] {
+                let body = format!("<p style=\"hyphens:{hyphens}\">あい<b>。{middle}「</b>う</p>");
+                let placed = places(&body, mode);
+                let at = |c| placed.iter().find(|p| p.0 == c).expect("字がある");
+                let distance = match mode {
+                    WritingMode::Horizontal => at('「').2 - at('。').2,
+                    WritingMode::Vertical => at('「').3 - at('。').3,
+                };
+                assert_eq!(distance, tight, "{mode:?} {body}");
+            }
+        }
+    }
+    // 辺のある要素にソフトハイフンがあれば、間に辺がある。
+    let step_of = |body| step(body, '。', '「', WritingMode::Horizontal);
+    let edged = "<p>あい。<span style=\"padding:1px\">&#173;</span>「う</p>";
+    let placed = places(edged, WritingMode::Horizontal);
+    let at = |c| placed.iter().find(|p| p.0 == c).expect("字がある");
+    assert!(at('「').2 - at('。').2 > step_of("<p>あい。「う</p>"));
+}
+
+/// 行の長さのどこに当たっても、行の分かれ目と字の場所は、ソフトハイフンの無い文と同じ。
+#[test]
+fn line_breaks_around_a_soft_hyphen_between_punctuation_stay_the_same() {
+    let placed = |body: String| {
+        places(&body, WritingMode::Horizontal)
+            .into_iter()
+            .filter(|p| p.0 != '\u{ad}')
+            .collect::<Vec<_>>()
+    };
+    for n in 1..80 {
+        let lead = "あ".repeat(n);
+        assert_eq!(
+            placed(format!("<p>{lead}。&#173;「うえお</p>")),
+            placed(format!("<p>{lead}。「うえお</p>")),
+            "{n}"
+        );
+    }
+}
