@@ -43,7 +43,7 @@ pub(super) struct Shaper<'a> {
     /// この章の数式が、斜めの線と円にまだ使える点の数。
     pub(super) math_dots: usize,
     /// 字体の名前（小文字）に当たる、字体の一覧の家族名。無ければ `None`。
-    installed: HashMap<String, Option<String>>,
+    installed: HashMap<String, Option<Arc<str>>>,
     /// 設定の `font_family`。
     body_setting: String,
     /// アプリが選んだ総称の家族（`GenericFamily` の順）。入っている名前だけを持つ。
@@ -272,7 +272,7 @@ impl<'a> Shaper<'a> {
                 .flatten()
                 .map(|name| name.trim())
                 .filter(|name| !name.is_empty())
-                .find_map(|name| self.installed_name(name).map(str::to_string));
+                .find_map(|name| self.installed_name(name).map(|found| found.to_string()));
             self.generics[slot] = found;
         }
         self.body = None;
@@ -307,7 +307,7 @@ impl<'a> Shaper<'a> {
             other => return other,
         };
         match &self.generics[generic as usize] {
-            Some(name) => FamilyChoice::Name(name.clone()),
+            Some(name) => FamilyChoice::Name(name.as_str().into()),
             None if matches!(generic, GenericFamily::Cursive | GenericFamily::Fantasy) => {
                 self.generic_choice(FamilyChoice::Serif)
             }
@@ -332,7 +332,7 @@ impl<'a> Shaper<'a> {
         let alias = resolve_font_alias_entry(&self.own, &first.family, style.weight, style.italic)
             .unwrap_or(first);
         Some(FamilyChoice::Book {
-            name: alias.actual.clone(),
+            name: alias.actual.as_str().into(),
             weights: (alias.weight, alias.weight_max),
         })
     }
@@ -340,9 +340,13 @@ impl<'a> Shaper<'a> {
     /// `name` に当たる、字体の一覧の家族名。CSS と同じく大文字と小文字は区別しないが、字体を引くときは
     /// 一覧の綴りで引く。本の字体の面と内部の名前は数えない（大文字にした内部の名前で、ほかに開いている
     /// 本の字体を指せないように。本の字体は別名で引く）。
-    fn installed_name(&mut self, name: &str) -> Option<&str> {
-        let key = name.to_ascii_lowercase();
-        if !self.installed.contains_key(&key) {
+    fn installed_name(&mut self, name: &str) -> Option<&Arc<str>> {
+        let key: std::borrow::Cow<'_, str> = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            name.to_ascii_lowercase().into()
+        } else {
+            name.into()
+        };
+        if !self.installed.contains_key(&*key) {
             let mut found = None;
             let families = self
                 .fs
@@ -360,9 +364,9 @@ impl<'a> Shaper<'a> {
                     found = Some(family.clone());
                 }
             }
-            self.installed.insert(key.clone(), found);
+            self.installed.insert(key.to_string(), found.map(Arc::from));
         }
-        self.installed[&key].as_deref()
+        self.installed[&*key].as_ref()
     }
 
     /// 字体の名前の字体が、字体の一覧にあるか。
@@ -392,7 +396,7 @@ impl<'a> Shaper<'a> {
             match family {
                 SettingFamily::Name(name) => {
                     if let Some(found) = self.installed_name(name) {
-                        return FamilyChoice::Name(found.to_string());
+                        return FamilyChoice::Name(Arc::clone(found));
                     }
                     first_name.get_or_insert(name);
                 }
@@ -407,7 +411,7 @@ impl<'a> Shaper<'a> {
             return FamilyChoice::Serif;
         }
         self.mincho()
-            .unwrap_or_else(|| FamilyChoice::Name(first_name.unwrap_or_default().to_string()))
+            .unwrap_or_else(|| FamilyChoice::Name(first_name.unwrap_or_default().into()))
     }
 
     /// 総称の serif の家族の名前。その家族が入っていなければ `None`。
@@ -444,7 +448,7 @@ impl<'a> Shaper<'a> {
             return wants;
         }
         let installed = setting_families(setting).find_map(|family| match family {
-            SettingFamily::Name(name) => self.installed_name(name).map(str::to_string),
+            SettingFamily::Name(name) => self.installed_name(name).map(|found| found.to_string()),
             _ => None,
         });
         let Some(installed) = installed else {
@@ -475,7 +479,7 @@ impl<'a> Shaper<'a> {
     /// OS と地域の明朝の表の、入っている最初の家族。
     fn mincho(&mut self) -> Option<FamilyChoice> {
         self.installed_mincho()
-            .map(|name| FamilyChoice::Name(name.to_string()))
+            .map(|name| FamilyChoice::Name(name.into()))
     }
 
     /// `mincho` の家族の名前。
@@ -487,7 +491,8 @@ impl<'a> Shaper<'a> {
     /// 本文の家族が明朝のときの、その家族の名前。SVG の中の、家族を書いていない字も、この家族にする。
     pub(super) fn body_mincho(&mut self) -> Option<&'static str> {
         let mincho = self.installed_mincho()?;
-        matches!(self.body_family(), FamilyChoice::Name(name) if name == mincho).then_some(mincho)
+        matches!(self.body_family(), FamilyChoice::Name(name) if name.as_ref() == mincho)
+            .then_some(mincho)
     }
 
     /// SVG の字体の一覧で、設定の `serif` が写す家族。本文の明朝で、欧文の本は総称の serif の語
@@ -518,7 +523,7 @@ impl<'a> Shaper<'a> {
         // `cursive` と `fantasy` の本文は、アプリが選んだ家族、選んでいなければ総称の serif。
         match self.generic_choice(body) {
             FamilyChoice::Serif => self.installed_generic_serif().map(|name| (name, false)),
-            FamilyChoice::Name(name) => Some((name, false)),
+            FamilyChoice::Name(name) => Some((name.to_string(), false)),
             _ => None,
         }
     }
@@ -538,7 +543,7 @@ impl<'a> Shaper<'a> {
         // CSS の家族名は大文字と小文字を区別しないが、字体を引くときは一覧の綴りで引く。
         let chosen = match chosen {
             FamilyChoice::Name(name) => match self.installed_name(&name) {
-                Some(found) => FamilyChoice::Name(found.to_string()),
+                Some(found) => FamilyChoice::Name(Arc::clone(found)),
                 None => FamilyChoice::Name(name),
             },
             other => self.generic_choice(other),
@@ -595,7 +600,7 @@ impl Shaper<'_> {
             setting_families(list).find_map(|family| match family {
                 SettingFamily::Name(name) => self
                     .installed_name(name)
-                    .map(|found| FamilyChoice::Name(found.to_string())),
+                    .map(|found| FamilyChoice::Name(Arc::clone(found))),
                 SettingFamily::Serif => Some(self.generic_choice(FamilyChoice::Serif)),
                 SettingFamily::SansSerif => Some(self.generic_choice(FamilyChoice::SansSerif)),
                 SettingFamily::Monospace => Some(FamilyChoice::Monospace),
@@ -615,7 +620,7 @@ impl Shaper<'_> {
             other => self.generic_choice(other.clone()),
         };
         let name = match choice {
-            FamilyChoice::Name(name) | FamilyChoice::Book { name, .. } => name,
+            FamilyChoice::Name(name) | FamilyChoice::Book { name, .. } => name.to_string(),
             FamilyChoice::Serif => self.generic_name(GenericFamily::Serif, Family::Serif),
             FamilyChoice::SansSerif => {
                 self.generic_name(GenericFamily::SansSerif, Family::SansSerif)
@@ -665,7 +670,7 @@ impl Shaper<'_> {
                 let choice = match family {
                     SettingFamily::Name(name) => self
                         .installed_name(name)
-                        .map(|found| FamilyChoice::Name(found.to_string())),
+                        .map(|found| FamilyChoice::Name(Arc::clone(found))),
                     SettingFamily::Serif => Some(FamilyChoice::Serif),
                     SettingFamily::SansSerif => Some(FamilyChoice::SansSerif),
                     SettingFamily::Monospace => Some(FamilyChoice::Monospace),
@@ -679,7 +684,7 @@ impl Shaper<'_> {
                 let han = style.han.unwrap_or_else(|| self.region());
                 let mincho = crate::font_order::mincho(self.fs.os(), han)
                     .find(|name| self.is_installed(name));
-                families.extend(mincho.map(|name| FamilyChoice::Name(name.to_string())));
+                families.extend(mincho.map(|name| FamilyChoice::Name(name.into())));
             }
         }
         families
@@ -970,7 +975,7 @@ impl Shaper<'_> {
                     // 要求が 600〜900 のどれでも 700 で引くのは、本の字体に太字が無いときの結果を、
                     // 太さによらず同じに保つため（900 の面を持つ家族だけが、900 で別の面になることを避ける）。
                     weight = 700;
-                    Some(String::new())
+                    Some("".into())
                 } else {
                     weight = self.book_weight(name, style.weight);
                     Some(name.clone())

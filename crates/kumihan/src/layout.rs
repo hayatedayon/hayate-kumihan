@@ -1176,13 +1176,14 @@ const MAX_FAMILY_CANDIDATES: usize = 8;
 
 #[derive(Clone)]
 enum FamilyChoice {
-    Name(String),
+    /// 名前は `Arc` で持ち、区間ごとの写しを参照の数だけにする。
+    Name(std::sync::Arc<str>),
     /// 本文の家族。CSS の指定が無いときと `serif` のとき、指定の家族がどれも無いときに使う。どの家族に
     /// なるかは、設定の `font_family` から `Shaper` が決める。
     Body,
     /// 本の字体の面。`weights` は、その面を選んだ `@font-face` が示す太さの範囲。
     Book {
-        name: String,
+        name: std::sync::Arc<str>,
         weights: (u16, u16),
     },
     Serif,
@@ -1350,7 +1351,7 @@ impl RunStyle {
                     ) {
                         Some(alias) => (
                             FamilyChoice::Book {
-                                name: alias.actual.clone(),
+                                name: alias.actual.as_str().into(),
                                 weights: (alias.weight, alias.weight_max),
                             },
                             alias.unicode_ranges.clone(),
@@ -1358,9 +1359,9 @@ impl RunStyle {
                         // The internal name of a book font is not a name a style sheet
                         // can use: it counts as a family that is not installed.
                         None if name.starts_with(crate::fonts::BOOK_FAMILY_PREFIX) => {
-                            (FamilyChoice::Name(String::new()), Vec::new())
+                            (FamilyChoice::Name("".into()), Vec::new())
                         }
-                        None => (FamilyChoice::Name(name.to_string()), Vec::new()),
+                        None => (FamilyChoice::Name(name.into()), Vec::new()),
                     },
                 },
             }

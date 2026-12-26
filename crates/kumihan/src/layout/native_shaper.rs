@@ -2008,7 +2008,7 @@ mod tests {
             &crate::LayoutSettings::default(),
             &[],
         );
-        std::rc::Rc::make_mut(&mut style.shape).family = FamilyChoice::Name(family.to_string());
+        std::rc::Rc::make_mut(&mut style.shape).family = FamilyChoice::Name(family.into());
         std::rc::Rc::make_mut(&mut style.shape).fallback_family = style.shape.family.clone();
         style
     }
