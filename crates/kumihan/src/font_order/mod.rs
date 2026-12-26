@@ -546,6 +546,38 @@ impl LastRequest {
         }
     }
 
+    /// 控えを入れ替える。前の控えの確保を使い回す。
+    fn set(&mut self, os: Os, extra_forbidden: &[&str], request: &Request<'_>) {
+        self.os = os;
+        self.extra_forbidden.truncate(extra_forbidden.len());
+        for (i, family) in extra_forbidden.iter().enumerate() {
+            match self.extra_forbidden.get_mut(i) {
+                Some(slot) => {
+                    slot.clear();
+                    slot.push_str(family);
+                }
+                None => self.extra_forbidden.push((*family).to_string()),
+            }
+        }
+        match (&mut self.family, request.family) {
+            (OwnedFamily::Name(slot), Family::Name(name)) => {
+                slot.clear();
+                slot.push_str(name);
+            }
+            (slot, family) => {
+                *slot = match (family, generic_code(family)) {
+                    (Family::Name(name), _) => OwnedFamily::Name(name.to_string()),
+                    (_, code) => OwnedFamily::Generic(code.unwrap_or(0)),
+                };
+            }
+        }
+        self.weight = request.weight;
+        self.stretch = request.stretch;
+        self.style = request.style;
+        self.monospace = request.monospace;
+        self.mincho = request.mincho;
+    }
+
     fn is(&self, os: Os, extra_forbidden: &[&str], request: &Request<'_>) -> bool {
         self.os == os
             && self.weight == request.weight
@@ -638,7 +670,10 @@ pub(crate) fn candidates_cached(
         .is_some_and(|last| last.is(os, extra_forbidden, request))
     {
         request_key(&mut cache.key, os, extra_forbidden, request);
-        cache.last = Some(LastRequest::of(os, extra_forbidden, request));
+        match cache.last.as_mut() {
+            Some(last) => last.set(os, extra_forbidden, request),
+            None => cache.last = Some(LastRequest::of(os, extra_forbidden, request)),
+        }
     }
     if !cache.entries.contains_key(cache.key.as_str()) {
         let keys = match_keys(db, &mut cache.axes, request);
