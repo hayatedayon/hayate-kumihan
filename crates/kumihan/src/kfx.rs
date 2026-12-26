@@ -45,6 +45,7 @@ use crate::book::{
     MAX_TOC_ENTRIES,
 };
 use crate::formats::escape_html;
+use crate::formats::{KfxHeader, KFX_HEADER_BYTES};
 use crate::image::image_dimensions;
 use crate::location::CharOffset;
 use std::borrow::Cow;
@@ -53,7 +54,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 use std::path::Path;
 
-pub(crate) const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = crate::formats::MAX_KFX_BYTES;
 const MAX_ENTITIES: usize = 100_000;
 /// ファイルから開くとき、生のメディアの封筒を読むために先に読む大きさ。
 const ENVELOPE_PEEK: usize = 4096;
@@ -593,23 +594,20 @@ fn drm_protected() -> Error {
 /// `keep_drm`, which the reading of bibliographic facts asks for.
 fn parse_index(source: &dyn Source, keep_drm: bool) -> Result<ContainerIndex> {
     let total = source.len();
-    if total < 18 {
+    if total < KFX_HEADER_BYTES {
         return Err(Error::missing("KFX CONT container"));
     }
-    let head = source.read(0, 18)?;
-    if &head[0..4] != b"CONT" {
-        return Err(Error::missing("KFX CONT container"));
-    }
-    let le_u16 = |at: usize| u16::from_le_bytes(head[at..at + 2].try_into().unwrap_or([0; 2]));
-    let le_u32 =
-        |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().unwrap_or([0; 4])) as usize;
-    let _version = le_u16(4);
-    let header_len = le_u32(6);
-    let info_offset = le_u32(10);
-    let info_length = le_u32(14);
-    if header_len > total || info_offset + info_length > total {
+    let head = source.read(0, KFX_HEADER_BYTES)?;
+    let header = KfxHeader::read(&head).ok_or(Error::missing("KFX CONT container"))?;
+    if !header.fits(total as u64) {
         return Err(Error::missing("kfx container header range"));
     }
+    let KfxHeader {
+        header_len,
+        info_offset,
+        info_length,
+        ..
+    } = header;
     let info = parse_ion(&source.read(info_offset, info_offset + info_length)?)?;
     let info_int = |id: u64| info.field(id).and_then(Ion::as_int).unwrap_or(0);
     let drm = info_int(F_BC_DRM_SCHEME) != 0;
