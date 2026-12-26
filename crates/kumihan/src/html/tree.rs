@@ -538,6 +538,28 @@ impl ElemTree {
     }
 }
 
+/// 接頭辞 `pre` が指す名前空間。要素自身の宣言、祖先の宣言（近い順）、根の宣言の順に引く。
+fn resolve_ns<'a>(
+    pre: &str,
+    decls: &'a [(String, String)],
+    ns_frames: &'a [Vec<(String, String)>],
+    root_decls: &'a [(String, String)],
+) -> Option<&'a str> {
+    match pre {
+        "xml" => return Some("http://www.w3.org/XML/1998/namespace"),
+        "xmlns" => return Some("http://www.w3.org/2000/xmlns/"),
+        _ => {}
+    }
+    decls
+        .iter()
+        .rev()
+        .chain(ns_frames.iter().rev().flatten())
+        .chain(root_decls.iter().rev())
+        .find(|(p, _)| p == pre)
+        .map(|(_, uri)| uri.as_str())
+        .filter(|uri| !uri.is_empty())
+}
+
 /// Pre-scan the chapter building just enough tree structure to
 /// answer structural pseudo-classes, sibling combinators and
 /// `:has()`. The tree has one node per opening tag, in
@@ -561,6 +583,8 @@ pub(super) fn element_tree(
     // the declarations on the (skipped) <html> element.
     let mut ns_frames: Vec<Vec<(String, String)>> = Vec::new();
     let mut root_decls: Vec<(String, String)> = Vec::new();
+    // 属性の無い要素の入れ物。直前に作った 1 つを持つ。
+    let mut bare: Option<Arc<AttrData>> = None;
     let mut skip_depth = 0usize;
     let mut lexer = Lexer::new(xhtml);
     while let Some(lexeme) = lexer.next_lexeme() {
@@ -618,22 +642,12 @@ pub(super) fn element_tree(
         let parent = stack.last().copied();
         let attrs = parse_attrs(tag);
         let decls = xmlns_decls(&attrs);
-        let resolve_ns = |pre: &str| -> Option<String> {
-            match pre {
-                "xml" => return Some("http://www.w3.org/XML/1998/namespace".to_string()),
-                "xmlns" => return Some("http://www.w3.org/2000/xmlns/".to_string()),
-                _ => {}
-            }
-            decls
-                .iter()
-                .rev()
-                .chain(ns_frames.iter().rev().flatten())
-                .chain(root_decls.iter().rev())
-                .find(|(p, _)| p == pre)
-                .map(|(_, uri)| uri.clone())
-                .filter(|uri| !uri.is_empty())
-        };
-        let namespace = resolve_ns(prefix.as_deref().unwrap_or(""));
+        let namespace = resolve_ns(
+            prefix.as_deref().unwrap_or(""),
+            &decls,
+            &ns_frames,
+            &root_decls,
+        );
         let attr_namespaces: Vec<(String, String)> = attrs
             .iter()
             .filter_map(|(k, _)| {
@@ -641,21 +655,34 @@ pub(super) fn element_tree(
                 if pre == "xmlns" {
                     return None;
                 }
-                resolve_ns(pre).map(|uri| (k.clone(), uri))
+                resolve_ns(pre, &decls, &ns_frames, &root_decls)
+                    .map(|uri| (k.clone(), uri.to_string()))
             })
             .take(32)
             .collect();
         let attr_data = if namespace.is_none() && attr_namespaces.is_empty() && attrs.is_empty() {
             None
+        } else if attr_namespaces.is_empty()
+            && attrs.is_empty()
+            && bare
+                .as_ref()
+                .is_some_and(|data| data.namespace.as_deref() == namespace)
+        {
+            // 属性の無い要素は、名前空間が同じなら入れ物を分け合う。
+            bare.clone()
         } else {
-            Some(Arc::new(AttrData {
-                namespace,
+            let data = Arc::new(AttrData {
+                namespace: namespace.map(str::to_string),
                 attr_namespaces,
                 attrs: attrs
                     .iter()
                     .map(|(k, v)| (interner.tag(k), interner.tag(v)))
                     .collect(),
-            }))
+            });
+            if attrs.is_empty() && data.attr_namespaces.is_empty() {
+                bare = Some(Arc::clone(&data));
+            }
+            Some(data)
         };
         nodes.push(TreeNode {
             tag: interner.tag(&name),
