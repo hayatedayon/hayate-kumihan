@@ -126,11 +126,29 @@ impl GlyphFlags {
         self.contains(Self::CENTRED_ACROSS)
     }
 
+    /// 整形で 1 まとまりになった字形の 2 つ目より後。前の字形との間で、行もページも分けない。
+    const HELD: Self = Self(1 << 3);
+
+    pub(crate) fn set_held(&mut self) {
+        self.0 |= Self::HELD.0;
+    }
+
+    pub(crate) const fn held(self) -> bool {
+        self.contains(Self::HELD)
+    }
+
     /// `visibility: hidden` の字（場所だけがあり、指せない）。同じくクレートの中だけで使う。
     const HIDDEN: Self = Self(1 << 4);
 
     pub(crate) fn set_hidden(&mut self) {
         self.0 |= Self::HIDDEN.0;
+    }
+
+    /// 親文字の読みや圏点の字形（範囲は親文字のもの）。同じくクレートの中だけで使う。
+    const OF_BASE: Self = Self(1 << 5);
+
+    pub(crate) fn set_of_base(&mut self) {
+        self.0 |= Self::OF_BASE.0;
     }
 
     pub(crate) fn set_continues_cluster(&mut self) {

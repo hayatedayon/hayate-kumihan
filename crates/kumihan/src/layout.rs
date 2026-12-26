@@ -199,13 +199,16 @@ struct Glyph {
 }
 
 impl Glyph {
-    /// 前の字から離さない字形か。前進幅が無く、前の字形と同じまとまりの記号か見えない字のものは、
-    /// 行の分け目や両端揃えで離さない。まとまりの続きの字形は、行を分ける前に範囲が終わりの位置へ移るので、印でも見る。
+    /// 前の字から離さない字形か。整形で 1 まとまりになった字形（`ｶﾞ` の類）と、前進幅の無い、
+    /// 前の字形と同じまとまりの記号か見えない字は、行の分け目や両端揃えで離さない。まとまりの
+    /// 続きの字形は、行を分ける前に範囲が終わりの位置へ移るので、印で見る。`text-transform` で
+    /// 増えた字（`ß` の `SS`）は、前進幅があれば分けてよい。
     fn attaches_to(&self, previous: &Glyph) -> bool {
-        self.advance == 0.0
-            && (self.flags.continues_cluster()
-                || self.char_offset == previous.char_offset
-                || (self.is_unseen() && !previous.ch.is_whitespace()))
+        self.flags.held()
+            || (self.advance == 0.0
+                && (self.flags.continues_cluster()
+                    || self.char_offset == previous.char_offset
+                    || (self.is_unseen() && !previous.ch.is_whitespace())))
     }
 
     /// 場所を取らない見えない字（方向の制御など）か。親の字と同じ行に置き、禁則の表では
@@ -2016,6 +2019,7 @@ fn settle_ranges(items: &mut [Item]) {
                 g.char_offset = start.saturating_add(u32::from(len));
                 g.char_len = 0;
                 g.flags.set_continues_cluster();
+                g.flags.set_held();
             }
             if let (Some((at, len)), Some(mark)) = (cluster, g.emphasis_mut()) {
                 mark.char_offset = at;
@@ -7008,6 +7012,7 @@ fn chapter_segments(
                     let base_len = u16::try_from(range.len()).unwrap_or(u16::MAX);
                     for g in &mut rt_glyphs {
                         g.annotation = true;
+                        g.flags.set_of_base();
                         g.char_offset = u32::try_from(*char_offset).unwrap_or(u32::MAX);
                         g.char_len = base_len;
                     }
@@ -7610,13 +7615,18 @@ struct LineBreaker<'a> {
 fn split_word(glyphs: &[Glyph], room: f32) -> (Vec<Glyph>, Vec<Glyph>) {
     let mut used = 0.0;
     let mut fit = 0;
-    for g in glyphs {
-        // 前進幅の無い字形の前では分けない。
-        if fit > 0 && g.advance > 0.0 && used + g.advance > room {
+    while fit < glyphs.len() {
+        // 前進幅の無い字形の前と、整形の 1 まとまりの中では分けないので、そこまでを 1 度に数える。
+        let end = glyphs[fit + 1..]
+            .iter()
+            .position(|g| g.advance > 0.0 && !g.flags.held())
+            .map_or(glyphs.len(), |n| fit + 1 + n);
+        let width: f32 = glyphs[fit..end].iter().map(|g| g.advance).sum();
+        if fit > 0 && width > 0.0 && used + width > room {
             break;
         }
-        used += g.advance;
-        fit += 1;
+        used += width;
+        fit = end;
     }
     (glyphs[..fit].to_vec(), glyphs[fit..].to_vec())
 }
@@ -7896,7 +7906,9 @@ impl<'a> LineBreaker<'a> {
                 let wide = glyphs.iter().map(|g| g.advance).sum::<f32>() > max_len;
                 if wide && (self.break_long_words || wraps_long_word(glyphs)) {
                     let (head, tail) = split_word(glyphs, max_len);
-                    self.carry = std::iter::once(Item::Sideways(tail))
+                    self.carry = (!tail.is_empty())
+                        .then_some(Item::Sideways(tail))
+                        .into_iter()
                         .chain(line.drain(1..))
                         .collect();
                     return Some(self.finish(vec![Item::Sideways(head)], false));
@@ -8032,7 +8044,9 @@ impl<'a> LineBreaker<'a> {
                         let (head, tail) = split_word(glyphs, max_len - used);
                         line.push(Item::Sideways(head));
                         self.pos += 1;
-                        self.carry = vec![Item::Sideways(tail)];
+                        if !tail.is_empty() {
+                            self.carry = vec![Item::Sideways(tail)];
+                        }
                         return Some(self.finish(line, false));
                     }
                 }
@@ -8222,6 +8236,7 @@ fn mark_placement(
 ) -> DisplayItem {
     let mut item = placement(mark, x, y, cell_w, cell_h, false);
     if let DisplayItem::Glyph(placed) = &mut item {
+        placed.set_of_base();
         if !base.flags.continues_cluster() {
             placed.char_offset = base.char_offset;
             placed.char_len = base.char_len;
@@ -14608,6 +14623,35 @@ mod glyph_tests {
             line.items.len()
         );
         assert_eq!(line.items.len(), 2);
+    }
+
+    /// 行より長い語を途中で分けるとき、整形で 1 まとまりになった字形の間では分けない。
+    /// まとまりだけで行より長いときは、まとまりを丸ごと 1 行に置いて先へ進む。
+    #[test]
+    fn a_long_word_is_not_split_inside_a_cluster() {
+        let held = |ch| {
+            let mut g = glyph(ch, 30.0, false);
+            g.flags.set_held();
+            g
+        };
+        let word = [glyph('a', 30.0, false), glyph('b', 30.0, false), held('c')];
+        let (head, tail) = split_word(&word, 65.0);
+        assert_eq!((head.len(), tail.len()), (1, 2));
+
+        let (head, tail) = split_word(&word[1..], 40.0);
+        assert_eq!((head.len(), tail.len()), (2, 0));
+
+        let items = vec![Item::Sideways(word.to_vec())];
+        let mut breaker = LineBreaker::new(&items);
+        breaker.break_long_words = true;
+        let lines: Vec<usize> = std::iter::from_fn(|| breaker.next_line(40.0))
+            .take(5)
+            .map(|line| match line.items.as_slice() {
+                [Item::Sideways(glyphs)] => glyphs.len(),
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(lines, [1, 2]);
     }
 
     /// 語を送った後に始め括弧が続いても、動かす項目の数は括弧の数に比例する。
