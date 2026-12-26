@@ -5973,6 +5973,32 @@ mod tests {
         assert_eq!(on.chapters[0].xhtml, off.chapters[0].xhtml);
     }
 
+    /// 中の PDF の JPEG は、Exif の向きで回らない。
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn print_replica_picture_is_not_turned_by_its_exif() {
+        let pdf = crate::pdf::upright::tests::turned_pdf();
+        let bytes = container(
+            &["name_pdf", "name_png", "resource/rsrc1", "resource/rsrc2"],
+            vec![
+                resource_entity(853, "resource/rsrc1", "application/pdf"),
+                resource_entity(854, "resource/rsrc2", "image/png"),
+                raw_entity(856, &png_bytes(1, 2)),
+                raw_entity(855, &pdf),
+            ],
+            false,
+        );
+        let book = super::parse_kfx_book(&bytes, true).unwrap().into_book();
+        let stored = book
+            .image(&book.fixed_layout_pages[0].image.as_ref().unwrap().href)
+            .unwrap();
+        assert_eq!(
+            crate::layout::raster_size(&stored, true).unwrap(),
+            (16, 8, image::metadata::Orientation::NoTransforms)
+        );
+        assert!(book.fixed_layout_pages[0].has_text_positions());
+    }
+
     /// Print Replica は、候補のうちいちばん長い PDF を、本の組み立てのあとで 1 回だけ読んで
     /// 使う。ファイルから開く道（範囲を読む）とバイト列から開く道で、同じ本になること。
     /// 短い候補は PDF として読めない中身にしてあり、取り違えれば失敗する。

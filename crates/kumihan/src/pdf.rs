@@ -43,6 +43,7 @@ mod column;
 mod map;
 mod position;
 mod text;
+pub(crate) mod upright;
 use position::{placement_of, MetricsCache, PageText, Positions};
 use text::{decode_text, page_fonts, FontCache, FontInfo};
 
@@ -2678,7 +2679,7 @@ fn undrawn_picture(doc: &Document, obj: &Object) -> Option<BookWarningKind> {
 }
 
 /// Extract one image XObject as (bytes, media type, w, h).
-/// DCTDecode passes JPEG through; FlateDecode raw rasters are
+/// DCTDecode passes JPEG through (its Exif orientation reset); FlateDecode raw rasters are
 /// re-encoded as PNG. Other filters are skipped.
 fn extract_image(doc: &Document, obj: &Object) -> Option<(Vec<u8>, String, u32, u32)> {
     let stream = match deref(doc, obj)? {
@@ -2700,12 +2701,11 @@ fn extract_image(doc: &Document, obj: &Object) -> Option<(Vec<u8>, String, u32, 
         _ => String::new(),
     };
     match filter.as_str() {
-        "DCTDecode" => Some((
-            stream.content.clone(),
-            "image/jpeg".to_string(),
-            width,
-            height,
-        )),
+        "DCTDecode" => {
+            let mut jpeg = stream.content.clone();
+            upright::upright(&mut jpeg);
+            Some((jpeg, "image/jpeg".to_string(), width, height))
+        }
         "FlateDecode" | "" => {
             let raw = if filter.is_empty() {
                 stream.content.clone()
