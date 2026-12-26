@@ -20,6 +20,7 @@
 
 pub(crate) mod observe;
 mod space;
+mod span;
 mod text;
 pub(crate) mod xml;
 

@@ -28,6 +28,8 @@ pub(crate) enum Compare {
     NoPositions,
     /// 置いた字と順だけ。ページの割り方と座標は見ない。
     CharsOnly,
+    /// [`Compare::Exact`] から CFI の文字列だけを除く。要素を足す書き換えに使う。
+    NoCfi,
 }
 
 #[derive(Clone)]
@@ -458,7 +460,7 @@ pub(crate) fn difference(a: &Observation, b: &Observation, compare: Compare) -> 
         out.extend(detail.map(|d| Difference::new(kind, d)));
     };
     match compare {
-        Compare::Exact => {
+        Compare::Exact | Compare::NoCfi => {
             add(Kind::Pages, page_difference(a, b, true));
             add(Kind::Text, first_difference("本文", &a.plain, &b.plain));
             add(Kind::Search, first_difference("検索", &a.search, &b.search));
@@ -466,7 +468,9 @@ pub(crate) fn difference(a: &Observation, b: &Observation, compare: Compare) -> 
                 Kind::Speech,
                 first_difference("読み上げ", &a.speech, &b.speech),
             );
-            add(Kind::Cfi, first_difference("CFI", &a.cfi, &b.cfi));
+            if compare == Compare::Exact {
+                add(Kind::Cfi, first_difference("CFI", &a.cfi, &b.cfi));
+            }
         }
         Compare::NoPositions => {
             add(Kind::Pages, page_difference(a, b, false));
@@ -502,7 +506,8 @@ pub(crate) fn difference(a: &Observation, b: &Observation, compare: Compare) -> 
         );
     }
     // 位置がずれない比べ方では中身が、ずれる比べ方では数が同じはず。
-    let same = if compare == Compare::Exact {
+    let kept = matches!(compare, Compare::Exact | Compare::NoCfi);
+    let same = if kept {
         a.roundtrip == b.roundtrip
     } else {
         a.roundtrip.len() == b.roundtrip.len()
@@ -510,7 +515,7 @@ pub(crate) fn difference(a: &Observation, b: &Observation, compare: Compare) -> 
     if !same {
         out.extend(b.roundtrip.iter().map(Difference::miss));
         // 前にあって後に無い失敗も違い。位置がずれる比べ方では、減った数で分かる。
-        if compare == Compare::Exact {
+        if kept {
             out.extend(
                 a.roundtrip
                     .iter()
