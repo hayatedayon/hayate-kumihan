@@ -321,12 +321,12 @@ pub(super) fn local_name_slice(tag: &str) -> &str {
 /// `epub:switch` -> (`Some("epub")`, `"switch"`); hyphenated
 /// custom-element names keep their hyphens.
 pub(crate) fn tag_qname(tag: &str) -> (Option<String>, String) {
-    let qname: String = tag
+    let mut qname: String = tag
         .trim_start_matches('/')
         .chars()
         .take_while(|&c| is_name_char(c))
-        .collect::<String>()
-        .to_ascii_lowercase();
+        .collect();
+    qname.make_ascii_lowercase();
     match qname.split_once(':') {
         Some((prefix, local)) => (Some(prefix.to_string()), local.to_string()),
         None => (None, qname),
