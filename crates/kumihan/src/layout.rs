@@ -2878,17 +2878,17 @@ fn hyphen_points(word: &[char]) -> Vec<usize> {
     points
 }
 
-fn apply_text_transform(text: &str, style: &ComputedStyle) -> String {
+fn apply_text_transform<'a>(text: &'a str, style: &ComputedStyle) -> std::borrow::Cow<'a, str> {
     use crate::css::TextTransform;
     if style.small_caps {
         // Case conversion happens per-run in push_styled_text so
         // originally-lowercase letters can shrink; keep text as-is.
-        return text.to_string();
+        return text.into();
     }
     match style.text_transform {
-        TextTransform::None => text.to_string(),
-        TextTransform::Uppercase => text.to_uppercase(),
-        TextTransform::Lowercase => text.to_lowercase(),
+        TextTransform::None => text.into(),
+        TextTransform::Uppercase => text.to_uppercase().into(),
+        TextTransform::Lowercase => text.to_lowercase().into(),
         TextTransform::FullWidth => text
             .chars()
             .map(|c| match c {
@@ -2913,7 +2913,7 @@ fn apply_text_transform(text: &str, style: &ComputedStyle) -> String {
                     word_start = true;
                 }
             }
-            out
+            out.into()
         }
     }
 }
@@ -7852,11 +7852,12 @@ fn chapter_segments(
                             items.push(Item::Break(at));
                             continue;
                         }
-                        let raw = if style.white_space == crate::css::WhiteSpace::Nowrap {
-                            ws_run.text.replace(' ', "\u{00a0}")
-                        } else {
-                            ws_run.text.clone()
-                        };
+                        let raw: std::borrow::Cow<'_, str> =
+                            if style.white_space == crate::css::WhiteSpace::Nowrap {
+                                ws_run.text.replace(' ', "\u{00a0}").into()
+                            } else {
+                                ws_run.text.as_str().into()
+                            };
                         let char_offset = &(*char_offset + before.at(ws_run.offset) as usize);
                         let items_before = items.len();
                         // 約物の詰めを掛ける境。頭の 1 字の指定が分かれると、その後ろへ進める。
