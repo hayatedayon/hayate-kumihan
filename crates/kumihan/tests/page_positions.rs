@@ -368,7 +368,7 @@ fn a_range_of_another_chapter_covers_nothing_on_the_page() {
 }
 
 #[test]
-fn a_ligature_covers_all_its_characters() {
+fn a_point_on_a_ligature_gives_the_letter_under_it() {
     let page = &lay("<p>office affix fi fl</p>", false)[0];
     let mut ligatures = 0;
     for g in glyphs(page) {
@@ -376,10 +376,12 @@ fn a_ligature_covers_all_its_characters() {
             continue;
         }
         let cell = g.cell();
-        for part in [0.1, 0.9] {
+        let (start, end) = (g.text_range().start().get(), g.text_range().end().get());
+        for (share, letter) in [(0.05, start), (0.95, end - 1)] {
+            let range = TextRange::new(CharOffset::new(letter), CharOffset::new(letter + 1));
             assert_eq!(
-                page.char_at_point(cell.x + cell.width * part, cell.y + cell.height / 2.0),
-                Some(ChapterRange::new(0, g.text_range()))
+                page.char_at_point(cell.x + cell.width * share, cell.y + cell.height / 2.0),
+                Some(ChapterRange::new(0, range))
             );
         }
         ligatures += 1;

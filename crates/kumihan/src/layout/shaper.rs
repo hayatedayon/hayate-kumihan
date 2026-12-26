@@ -11,7 +11,7 @@ use crate::display::DisplayEffects;
 use crate::fonts::{FontSystem, VerticalForms};
 use crate::{FontAlias, GenericFamily};
 use fontdb::{Family, Stretch, Style, Weight};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -23,6 +23,18 @@ type BookWeight = (u16, Option<(u16, u16)>);
 
 /// 1 章の数式が、斜めの線と円に使う点の数の上限。
 pub(super) const MAX_CHAPTER_DOTS: usize = 200_000;
+
+/// 整形で見た、何文字かを受け持つ字形。
+struct SeenLigature {
+    /// 最初に見た字の並び。同じ並びなら分け方を作り直さない。
+    text: Box<str>,
+    /// 部分ごとの字数。分けられなければ `None`。
+    chars: Option<Box<[u16]>>,
+    /// 字間を足す前の前進幅（em）。
+    advance: f32,
+    /// 同じ鍵で、分け方の違う字の並びもあった。
+    mixed: bool,
+}
 
 pub(super) struct Shaper<'a> {
     pub(super) fs: &'a mut FontSystem,
@@ -40,6 +52,12 @@ pub(super) struct Shaper<'a> {
     nested: bool,
     /// 引き直しの中の整形が取った、立てる字の差。外側の区間が引き直した字形に移して使う。
     nested_shifts: HashMap<(u32, fontdb::ID, u16), UprightDelta>,
+    /// 何文字かを受け持つ字形の分け方。分けられない字形も `None` で覚えて、字体を読み直さない。
+    ligatures: HashMap<crate::ligature::Key, SeenLigature>,
+    /// [`Shaper::note_ligatures`] が使い回す、区間の字の頭のバイトの位置。
+    starts: Vec<usize>,
+    /// 字体の合字内キャレットの覚え（鍵と部分の数ごと）。
+    carets: HashMap<(crate::ligature::Key, usize), Option<Box<[f32]>>>,
     /// この章の数式が、斜めの線と円にまだ使える点の数。
     pub(super) math_dots: usize,
     /// 字体の名前（小文字）に当たる、字体の一覧の家族名。無ければ `None`。
@@ -158,6 +176,9 @@ impl<'a> Shaper<'a> {
             vertical_forms: HashMap::new(),
             nested: false,
             nested_shifts: HashMap::new(),
+            ligatures: HashMap::new(),
+            starts: Vec::new(),
+            carets: HashMap::new(),
             math_dots: MAX_CHAPTER_DOTS,
             installed: HashMap::new(),
             body_setting: String::new(),
@@ -855,6 +876,214 @@ impl Shaper<'_> {
         }
     }
 
+    /// 前進幅のある字形が 1 つだけのまとまり（合字と、その上の記号）が何文字かを受け持つとき、
+    /// その字形の分け方を控える。
+    fn note_ligatures(
+        &mut self,
+        glyphs: &[Glyph],
+        text: &str,
+        base_offset: usize,
+        vertical: bool,
+        size: f32,
+    ) {
+        // 引き直しの中の整形の字形は、外側の区間の字形を置き換えるだけなので控えない。
+        if self.nested || size <= 0.0 || glyphs.iter().all(|g| g.char_len < 2) {
+            return;
+        }
+        let ascii = text.is_ascii();
+        self.starts.clear();
+        for cluster in glyphs.chunk_by(|a, b| a.char_offset == b.char_offset) {
+            let mut advancing = (0..cluster.len()).filter(|&i| cluster[i].advance > 0.0);
+            let (Some(at), None) = (advancing.next(), advancing.next()) else {
+                continue;
+            };
+            let Some(glyph) = cluster.get(at).filter(|g| g.char_len >= 2) else {
+                continue;
+            };
+            let key = crate::ligature::Key {
+                font: crate::fonts::FontId(glyph.font_id),
+                weight: crate::fonts::FontWeight(glyph.weight.0),
+                glyph: glyph.glyph_id,
+                chars: glyph.char_len,
+                upright: vertical && !glyph.rotated_in_vertical(),
+            };
+            let advance = glyph.advance / size;
+            let from = (glyph.char_offset as usize).saturating_sub(base_offset);
+            let to = from.saturating_add(usize::from(glyph.char_len));
+            let cluster_text = if ascii {
+                text.get(from..to)
+            } else {
+                if self.starts.is_empty() {
+                    self.starts
+                        .extend(text.char_indices().map(|(byte, _)| byte));
+                    self.starts.push(text.len());
+                }
+                match (self.starts.get(from), self.starts.get(to)) {
+                    (Some(&from), Some(&to)) => text.get(from..to),
+                    _ => None,
+                }
+            };
+            let cluster_text = cluster_text.unwrap_or_default();
+            match self.ligatures.entry(key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(SeenLigature {
+                        text: cluster_text.into(),
+                        chars: crate::ligature::part_lengths(cluster_text),
+                        advance,
+                        mixed: false,
+                    });
+                }
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    let seen = entry.into_mut();
+                    if !seen.mixed && *seen.text != *cluster_text {
+                        seen.mixed = crate::ligature::part_lengths(cluster_text) != seen.chars;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 組んだページに、章ごとの分け方の表を分け合って持たせる。`plain` は章の番号の本文を返す。同じ
+    /// 鍵で分け方の違う字の並びがある章だけ呼び、位置ごとに分け方を作る。
+    pub(super) fn keep_ligatures(
+        &mut self,
+        pages: &mut [crate::Page],
+        plain: &mut dyn FnMut(usize) -> Option<String>,
+    ) {
+        for chapter in pages.chunk_by_mut(|a, b| a.chapter_index == b.chapter_index) {
+            let table = self.chapter_table(chapter, plain);
+            for page in chapter {
+                page.ligatures = table.clone();
+            }
+        }
+    }
+
+    /// 1 章のページの字形から、分け方の表を作る。
+    fn chapter_table(
+        &mut self,
+        pages: &[crate::Page],
+        plain: &mut dyn FnMut(usize) -> Option<String>,
+    ) -> Option<Arc<crate::ligature::Table>> {
+        if self.ligatures.is_empty() {
+            return None;
+        }
+        let chapter = pages.first()?.chapter_index;
+        let number = u32::try_from(chapter).unwrap_or(u32::MAX);
+        let mut table = crate::ligature::Table::default();
+        let mut taken = HashSet::new();
+        // 分け方が位置で違う字形の、本文の位置と鍵。
+        let mut mixed = Vec::new();
+        for page in pages {
+            for &(chapter, at) in page.ligatures.iter().flat_map(|held| held.unsplit()) {
+                table.add_unsplit(chapter, at);
+            }
+            for item in &page.items {
+                let crate::DisplayItem::Glyph(g) = item else {
+                    continue;
+                };
+                if g.annotation || g.char_len < 2 {
+                    continue;
+                }
+                // 縦組みのページの中の横の行もあるので、立てた字と寝かせた字の両方を引く。
+                for upright in [false, true] {
+                    let key = crate::ligature::Key {
+                        font: g.font_id,
+                        weight: g.weight,
+                        glyph: g.glyph_id,
+                        chars: g.char_len,
+                        upright,
+                    };
+                    let Some(seen) = self.ligatures.get(&key) else {
+                        continue;
+                    };
+                    if seen.mixed {
+                        mixed.push((g.char_offset, key));
+                    } else if taken.insert(key) {
+                        let (advance, chars) = (seen.advance, seen.chars.clone());
+                        if let Some(chars) = chars {
+                            let split = self.split(key, advance, chars);
+                            table.push(number, key, None, split);
+                        }
+                    }
+                }
+            }
+        }
+        if !mixed.is_empty() {
+            // 位置の順に、本文を 1 回だけ進みながら字の並びを取り出す。
+            mixed.sort_unstable_by_key(|&(at, key)| (at, key.chars));
+            let text = plain(chapter).unwrap_or_default();
+            let mut rest = text.char_indices();
+            let mut passed = 0usize;
+            let mut here = rest.next();
+            for (at, key) in mixed {
+                while passed < at as usize && here.is_some() {
+                    here = rest.next();
+                    passed += 1;
+                }
+                let Some((from, _)) = here else {
+                    break;
+                };
+                let tail = &text[from..];
+                let length = tail
+                    .char_indices()
+                    .nth(usize::from(key.chars))
+                    .map_or(tail.len(), |(byte, _)| byte);
+                let Some(chars) = crate::ligature::part_lengths(&tail[..length]) else {
+                    continue;
+                };
+                if let Some(seen) = self.ligatures.get(&key) {
+                    let advance = seen.advance;
+                    let split = self.split(key, advance, chars);
+                    table.push(number, key, Some(at), split);
+                }
+            }
+        }
+        if table.is_empty() {
+            return None;
+        }
+        table.finish();
+        Some(Arc::new(table))
+    }
+
+    fn split(
+        &mut self,
+        key: crate::ligature::Key,
+        advance: f32,
+        chars: Box<[u16]>,
+    ) -> crate::ligature::Split {
+        // 立てた字は、字体の横の位置を使えないので等分する。
+        let carets = (!key.upright)
+            .then(|| self.font_carets(key, advance, chars.len() - 1))
+            .flatten();
+        crate::ligature::Split {
+            chars,
+            advance,
+            carets,
+        }
+    }
+
+    /// [`crate::ligature::font_carets`] を、鍵と数ごとに 1 度だけ字体から読む。
+    fn font_carets(
+        &mut self,
+        key: crate::ligature::Key,
+        advance: f32,
+        count: usize,
+    ) -> Option<Box<[f32]>> {
+        let fs = &self.fs;
+        self.carets
+            .entry((key, count))
+            .or_insert_with(|| {
+                fs.db()
+                    .with_face_data(key.font.0, |data, index| {
+                        crate::ligature::font_carets(
+                            data, index, key.glyph, key.weight, advance, count,
+                        )
+                    })
+                    .flatten()
+            })
+            .clone()
+    }
+
     /// 整形して、塗りを付けた字形を返す。
     pub(super) fn shape(
         &mut self,
@@ -1345,6 +1574,8 @@ impl Shaper<'_> {
                 self.ink_in_front(g, upright)
             });
         }
+        // 字間を足す前の前進幅で控える。
+        self.note_ligatures(&glyphs, text, base_offset, vertical, size);
         if style.letter_spacing != 0.0 {
             // 記号は前進幅を持たないので広げない。まとまりの中で直前の前進幅のある字形に付くので、
             // その字形に足した分だけ戻して重ねる。

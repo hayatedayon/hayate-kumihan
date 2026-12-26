@@ -1582,6 +1582,8 @@ impl BookSession {
             if page.background.is_none() {
                 page.background = first.background;
             }
+            // 左右は別々の章の別々の組版なので、合字の分け方の表を混ぜない。見開きの字は分けない。
+            first.ligatures = None;
             page.append(first);
         }
         control.check()?;

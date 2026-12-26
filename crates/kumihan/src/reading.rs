@@ -588,6 +588,7 @@ mod tests {
             items: Vec::new(),
             links: Vec::new(),
             lines: Vec::new(),
+            ligatures: None,
             chapter_index,
             char_start: CharOffset::new(char_start),
             char_end: CharOffset::new(char_end),

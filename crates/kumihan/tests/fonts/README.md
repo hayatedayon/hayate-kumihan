@@ -100,3 +100,11 @@ The seeds of the fuzz target `shape_text` (`crates/kumihan/fuzz/seeds/shape_text
 python3 -I build_render.py HayateTestSerif.ttf OUTDIR [color] [variable] [bitmap] [cbdt] [hinted] \
     [bitmap-dupe] [cbdt-ihdr] [cbdt-depth] [cbdt-index] [bitmap-png] [bitmap-big] [cbdt-wide] [cff] [collection] [bomb] [bomb-variable] [bomb-small] [bang] [ivs] [indic] [notdef]
 ```
+
+## Ligature test fonts
+
+`HayateTestLigatures.ttf` and the other `HayateTestLigatures*.ttf` hold only a few letters drawn as plain boxes by `build_ligatures.py`, so they contain no outline of another font. They ligate "fi", "ffi", the Arabic lam-alef and two em dashes, with caret positions inside the ligatures in `GDEF`, without them, with one that moves with a `wght` axis, with the positions listed from the right, and with "fi" coming out as a mark glyph followed by the ligature.
+
+```sh
+python3 -I build_ligatures.py OUTDIR
+```

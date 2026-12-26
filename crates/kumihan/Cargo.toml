@@ -70,6 +70,7 @@ unicode-linebreak.workspace = true
 unicode-bidi.workspace = true
 unicode-properties.workspace = true
 unicode-normalization.workspace = true
+unicode-segmentation.workspace = true
 image.workspace = true
 # `raster-images` は、SVG の `<image>` が JPEG・PNG・GIF・WebP を描くために要る。
 # 外すと SVG の中のラスタ画像は、`data:` のものも含めて何も描かれない（`gif`・`image-webp`・

@@ -41,6 +41,8 @@ unicode-linebreak = "0.1.5"
 # 既定の機能の木には、この 2 つが新しく入る。
 unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"] }
 unicode-normalization = { version = "0.1.26", default-features = false }
+# 合字の中で、キャレットが入れる所（書記素の境）を決める。
+unicode-segmentation = { version = "1.14.0", default-features = false }
 # 右から左の並べ替え。
 unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data"] }
 tiny-skia = "0.12"

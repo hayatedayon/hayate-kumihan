@@ -541,6 +541,7 @@ pub(crate) fn spread_page(
                 items,
                 links: Vec::new(),
                 lines: Vec::new(),
+                ligatures: None,
                 chapter_index,
                 char_start: CharOffset::new(0),
                 char_end: CharOffset::new(0),

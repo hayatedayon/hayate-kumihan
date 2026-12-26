@@ -247,6 +247,9 @@ mod kinsoku_table_tests;
 mod latin_book;
 mod layout;
 pub mod lazy;
+mod ligature;
+#[cfg(test)]
+mod ligature_tests;
 #[cfg(test)]
 mod line_height_tests;
 #[cfg(test)]
@@ -2858,6 +2861,7 @@ fn merge_scroll_pages(
         items: Vec::new(),
         links: Vec::new(),
         lines: Vec::new(),
+        ligatures: None,
         chapter_index,
         char_start: CharOffset::new(0),
         char_end: CharOffset::new(0),
@@ -3451,6 +3455,7 @@ mod tests {
             items: Vec::new(),
             links: Vec::new(),
             lines: Vec::new(),
+            ligatures: None,
             chapter_index,
             char_start: CharOffset::new(char_start),
             char_end: CharOffset::new(char_end),

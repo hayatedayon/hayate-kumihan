@@ -10678,6 +10678,10 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
                     decorate(page, g, left, y, *cell, *cell, true);
                     links.note(page, g, left, y, *cell, *cell);
                     ink.push(page, placement(g, x, gy, g.advance, size, false));
+                    // 縦中横の合字は、字が行の向きに並ばないので分けない。
+                    if g.char_len >= 2 {
+                        page.keep_unsplit(g.char_offset);
+                    }
                     x += g.advance;
                 }
                 y += cell;
@@ -11181,6 +11185,7 @@ fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings:
                 items: Vec::new(),
                 links: Vec::new(),
                 lines: Vec::new(),
+                ligatures: None,
                 chapter_index: page.chapter_index,
                 char_start: CharOffset::new(0),
                 char_end: CharOffset::new(0),
@@ -13689,6 +13694,7 @@ fn layout_chapters_inner(
         items: Vec::new(),
         links: Vec::new(),
         lines: Vec::new(),
+        ligatures: None,
         chapter_index: range.first().map_or(0, |chapter| chapter.index),
         char_start: CharOffset::new(0),
         char_end: CharOffset::new(0),
@@ -14617,6 +14623,7 @@ fn layout_chapters_inner(
                             items: Vec::new(),
                             links: Vec::new(),
                             lines: Vec::new(),
+                            ligatures: None,
                             chapter_index: page.chapter_index,
                             char_start: CharOffset::new(0),
                             char_end: CharOffset::new(0),
@@ -15830,6 +15837,14 @@ fn layout_chapters_inner(
         run.state
             .note_cut(LayoutCeiling::GlyphAllowance(shaper.glyph_allowance()));
     }
+
+    // 章の本文は、合字の分け方が位置で違うときだけ読む。
+    shaper.keep_ligatures(&mut pages, &mut |chapter| {
+        range
+            .iter()
+            .find(|c| c.index == chapter)
+            .map(|c| crate::html::plain_text_of_markup(c.xhtml, c.href))
+    });
 
     // 位置の調整がすべて済んでから、`transform` のある字と画像のリンクの矩形を、
     // 変形した 4 隅を囲む矩形にする。

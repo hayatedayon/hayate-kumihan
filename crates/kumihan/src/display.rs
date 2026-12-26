@@ -13,6 +13,7 @@
 //! comes from a device (a click, a touch) is divided by the scale before it is
 //! used, and a rectangle is multiplied by the scale to draw it.
 
+use crate::ligature;
 use std::fmt;
 use std::sync::Arc;
 
@@ -59,6 +60,9 @@ pub struct Page {
     pub(crate) links: Vec<LinkArea>,
     // 置いた順の行。項目や矩形を動かすときは一緒に動かす（`shift_from`）。
     pub(crate) lines: Vec<LineBox>,
+    // 何文字かを受け持つ字形の分け方。同じ組版の同じ章のページが分け合う。合字の無い章は `None`。
+    // `Debug` には出さない。
+    pub(crate) ligatures: Option<Arc<ligature::Table>>,
     pub(crate) chapter_index: usize,
     pub(crate) char_start: CharOffset,
     pub(crate) char_end: CharOffset,
@@ -89,6 +93,42 @@ impl fmt::Debug for Page {
             .field("background", &self.background)
             .finish()
     }
+}
+
+/// 合字 `g` を `split` で分けた部分の、描く順で `drawn` 番目の矩形。字間の空きは、終わりの部分に入る。
+fn part_rect(g: &GlyphPlacement, split: &ligature::Split, vertical: bool, drawn: usize) -> Rect {
+    let cell = g.cell();
+    let (start, length) = if vertical {
+        (cell.y, cell.height)
+    } else {
+        (cell.x, cell.width)
+    };
+    let count = split.chars.len();
+    // 描く順の部分の境。
+    let cut = |i: usize| match i {
+        0 => start,
+        i if i >= count => start + length,
+        i => {
+            let equal = split.advance * i as f32 / count as f32;
+            let from_start = split.carets.as_ref().map_or(equal, |carets| {
+                carets.get(i - 1).copied().unwrap_or(split.advance)
+            });
+            start + (from_start * g.font_size).min(length)
+        }
+    };
+    let (near, far) = (cut(drawn), cut(drawn + 1));
+    if vertical {
+        Rect::new(cell.x, near, cell.width, far - near)
+    } else {
+        Rect::new(near, cell.y, far - near, cell.height)
+    }
+}
+
+/// 合字の 1 つの部分（[`Page::parts`]）。
+struct Part {
+    from: usize,
+    to: usize,
+    rect: Rect,
 }
 
 /// One line of a laid-out page: a row, or a column in vertical writing. See
@@ -407,14 +447,21 @@ fn inverse(Transform([a, b, c, d, e, f]): Transform) -> Option<Transform> {
 
 /// `rect` を `transform`（`rect` の左上を原点とする行列）で変形した 4 隅を囲む矩形。
 pub(crate) fn transformed_bounds(rect: Rect, transform: Option<Transform>) -> Rect {
+    transformed_part(rect, rect, transform)
+}
+
+/// 字のマス `rect` の中の矩形 `part` を、マスの左上を原点とする `transform` で描く所を囲む矩形。
+fn transformed_part(rect: Rect, part: Rect, transform: Option<Transform>) -> Rect {
     let Some(m) = transform else {
-        return rect;
+        return part;
     };
+    let (left, top) = (part.x - rect.x, part.y - rect.y);
+    let (right, bottom) = (left + part.width, top + part.height);
     let corners = [
-        m.apply((0.0, 0.0)),
-        m.apply((rect.width, 0.0)),
-        m.apply((0.0, rect.height)),
-        m.apply((rect.width, rect.height)),
+        m.apply((left, top)),
+        m.apply((right, top)),
+        m.apply((left, bottom)),
+        m.apply((right, bottom)),
     ];
     let x0 = corners.iter().map(|c| c.x).fold(f32::MAX, f32::min);
     let y0 = corners.iter().map(|c| c.y).fold(f32::MAX, f32::min);
@@ -491,6 +538,7 @@ impl Page {
             items: Vec::new(),
             links: Vec::new(),
             lines: Vec::new(),
+            ligatures: None,
             chapter_index: 0,
             char_start: CharOffset::new(0),
             char_end: CharOffset::new(0),
@@ -870,8 +918,11 @@ impl Page {
     /// last character of a line, and after the last character of the page, it
     /// stands after that character. Before means on the left in text that runs
     /// left to right and on the right in text that runs right to left. A
-    /// position inside a glyph of several characters, as in a ligature or a
-    /// horizontal-in-vertical group, is drawn before that glyph. `None` when the position is in another
+    /// position between two letters of a ligature stands between them, where the
+    /// font says or else at an equal share of the glyph. Another position inside
+    /// a glyph of several characters, as in an accented letter or a
+    /// horizontal-in-vertical group, is drawn before that letter or glyph.
+    /// `None` when the position is in another
     /// chapter, outside [`Page::range`], or on a page with no text. A spread
     /// composed from fixed-layout pages has an empty range, so it has no
     /// caret.
@@ -1034,11 +1085,23 @@ impl Page {
     /// `glyph` の前（`after` なら後ろ）に立てるキャレット。`offset` はその位置。
     fn caret_beside(&self, glyph: &GlyphPlacement, after: bool, offset: usize) -> Rect {
         let cell = glyph.cell();
-        let drawn = transformed_bounds(cell, glyph.effects().transform);
         let line = self.line_holding(glyph);
         let vertical = self.vertical_line(line);
+        let right_to_left = self.right_to_left(glyph, line);
+        // 合字の中では、位置のある部分の脇に立てる。
+        let part = self.parts(glyph, line, right_to_left).and_then(|parts| {
+            if after {
+                parts.last().map(|p| p.rect)
+            } else {
+                parts
+                    .iter()
+                    .find(|p| (p.from..p.to).contains(&offset))
+                    .map(|p| p.rect)
+            }
+        });
+        let drawn = transformed_part(cell, part.unwrap_or(cell), glyph.effects().transform);
         // 右から左の字の後ろは、字の手前の側。
-        let far_side = after != self.right_to_left(glyph, line);
+        let far_side = after != right_to_left;
         let caret = |across: Rect| {
             // 字の境の線の上の点は、隣の字とどちらとも取れるので、字の内側へわずかに寄せる。
             let along = |from: f32, len: f32| {
@@ -1225,11 +1288,88 @@ impl Page {
         }
     }
 
-    /// `other` の項目・リンク・行を、後ろに足す。
+    /// `other` の項目・リンク・行を、後ろに足す。`other` は、同じ組版の結果のページ。
     pub(crate) fn append(&mut self, other: Page) {
         self.items.extend(other.items);
         self.links.extend(other.links);
         self.lines.extend(other.lines);
+        match (&mut self.ligatures, other.ligatures) {
+            (_, None) => {}
+            (own @ None, more) => *own = more,
+            (Some(own), Some(more)) if Arc::ptr_eq(own, &more) => {}
+            (Some(own), Some(more)) => Arc::make_mut(own).merge(&more),
+        }
+    }
+
+    /// 本文の位置 `at` の合字を分けない。[`ligature::Table`] ができる前の組版の途中で呼ぶ。
+    pub(crate) fn keep_unsplit(&mut self, at: u32) {
+        let chapter = u32::try_from(self.chapter_index).unwrap_or(u32::MAX);
+        Arc::make_mut(self.ligatures.get_or_insert_with(Arc::default)).add_unsplit(chapter, at);
+    }
+
+    /// `g` が [`Page::parts`] で分かれうるか。行を探す前に見る。
+    fn may_split(&self, g: &GlyphPlacement) -> bool {
+        !g.annotation && g.char_len >= 2 && self.ligatures.is_some()
+    }
+
+    /// 合字 `g` の分け方。分けない字形は `None`。`vertical` は字形の行の向き。
+    fn split_of(&self, g: &GlyphPlacement, vertical: bool) -> Option<&ligature::Split> {
+        if !self.may_split(g) {
+            return None;
+        }
+        let key = ligature::Key {
+            font: g.font_id,
+            weight: g.weight,
+            glyph: g.glyph_id,
+            chars: g.char_len,
+            upright: vertical && !g.rotate_cw(),
+        };
+        let chapter = u32::try_from(self.chapter_index).unwrap_or(u32::MAX);
+        self.ligatures.as_ref()?.find(chapter, &key, g.char_offset)
+    }
+
+    /// 合字 `g` の部分。本文の順で、それぞれ字の範囲と、字のマスの中の矩形（`transform` を掛ける前）。
+    /// 分けない字形は `None`。`line` は字形の行。`right_to_left` は [`Page::right_to_left`] の値。
+    fn parts(
+        &self,
+        g: &GlyphPlacement,
+        line: Option<&LineBox>,
+        right_to_left: bool,
+    ) -> Option<Vec<Part>> {
+        let vertical = self.vertical_line(line);
+        let split = self.split_of(g, vertical)?;
+        let count = split.chars.len();
+        let mut from = g.char_offset as usize;
+        Some(
+            split
+                .chars
+                .iter()
+                .enumerate()
+                .map(|(i, &chars)| {
+                    let drawn = if right_to_left { count - 1 - i } else { i };
+                    let part = Part {
+                        from,
+                        to: from + usize::from(chars),
+                        rect: part_rect(g, split, vertical, drawn),
+                    };
+                    from = part.to;
+                    part
+                })
+                .collect(),
+        )
+    }
+
+    /// 点（`x`, `y`）を組んだときのマスの上に戻した点が、`parts` のどれの上か（外なら近い方）。
+    fn part_at<'p>(&self, parts: &'p [Part], vertical: bool, x: f32, y: f32) -> Option<&'p Part> {
+        let gap = |part: &&Part| {
+            let (from, length, at) = if vertical {
+                (part.rect.y, part.rect.height, y)
+            } else {
+                (part.rect.x, part.rect.width, x)
+            };
+            (from - at).max(at - (from + length)).max(0.0)
+        };
+        parts.iter().min_by(|a, b| gap(a).total_cmp(&gap(b)))
     }
 
     /// Move every item, link rectangle and the
@@ -1391,31 +1531,29 @@ impl Page {
         let g = glyph;
         // Which half of the cell: undo the glyph's transform and look at the
         // point in the cell as it was laid out.
-        let (x, y) = match g.effects().transform {
-            None => (x, y),
-            Some(m) => match inverse(m) {
-                Some(back) => {
-                    let Point { x: lx, y: ly } = back.apply((x - g.x, y - g.y));
-                    (g.x + lx, g.y + ly)
-                }
-                None => {
-                    let drawn = transformed_bounds(g.cell(), Some(m));
-                    (
-                        x - (drawn.x + drawn.width / 2.0) + (g.x + g.cell_w / 2.0),
-                        y - (drawn.y + drawn.height / 2.0) + (g.y + g.cell_h / 2.0),
-                    )
-                }
+        let (x, y) = in_cell(g, x, y);
+        let vertical = self.vertical_line(line);
+        let right_to_left = self.right_to_left(g, line);
+        let parts = self.parts(g, line, right_to_left);
+        let part = parts
+            .as_deref()
+            .and_then(|parts| self.part_at(parts, vertical, x, y));
+        let (cell, from, to) = part.map_or_else(
+            || {
+                let from = g.char_offset as usize;
+                (g.cell(), from, from + g.char_len as usize)
             },
-        };
-        let far_side = if self.vertical_line(line) {
-            y > g.y + g.cell_h / 2.0
+            |part| (part.rect, part.from, part.to),
+        );
+        let far_side = if vertical {
+            y > cell.y + cell.height / 2.0
         } else {
-            x > g.x + g.cell_w / 2.0
+            x > cell.x + cell.width / 2.0
         };
-        if far_side != self.right_to_left(g, line) {
-            g.char_offset as usize + g.char_len as usize
+        if far_side != right_to_left {
+            to
         } else {
-            g.char_offset as usize
+            from
         }
     }
 
@@ -1425,7 +1563,9 @@ impl Page {
     }
 
     /// The text of the glyph under a point, for a long press on a word or a
-    /// character. A ligature gives all the characters it covers.
+    /// character. Of a ligature, the characters of the letter under the point
+    /// are given, a letter being a grapheme cluster: an accented letter or an
+    /// emoji sequence is not divided.
     ///
     /// A ruby reading or an emphasis mark gives the text that it belongs to,
     /// the space between the letters of a reading included. A reading may
@@ -1439,13 +1579,25 @@ impl Page {
     /// is wanted, use [`Page::position_at_point`].
     pub fn char_at_point(&self, x: f32, y: f32) -> Option<ChapterRange> {
         let found = self.glyph_at_point(x, y)?;
-        let mut range = found.text_range();
-        if range.is_empty() && found.continues_cluster() {
+        let mut holder = found;
+        if found.text_range().is_empty() && found.continues_cluster() {
             // まとまりの続きの字形は範囲を持たない。終わりが同じ、前の字形の範囲を返す。
-            range = self
-                .base_glyphs()
-                .map(GlyphPlacement::text_range)
-                .find(|r| !r.is_empty() && r.end() == range.end())?;
+            holder = self.base_glyphs().find(|g| {
+                let range = g.text_range();
+                !range.is_empty() && range.end() == found.text_range().end()
+            })?;
+        }
+        let mut range = holder.text_range();
+        if !found.annotation {
+            // 合字は、点の下の部分の字だけ。
+            let line = self.line_holding(holder);
+            let right_to_left = self.right_to_left(holder, line);
+            if let Some(parts) = self.parts(holder, line, right_to_left) {
+                let (x, y) = in_cell(found, x, y);
+                if let Some(part) = self.part_at(&parts, self.vertical_line(line), x, y) {
+                    range = TextRange::new(CharOffset::new(part.from), CharOffset::new(part.to));
+                }
+            }
         }
         (!range.is_empty()).then(|| ChapterRange::new(self.chapter_index, range))
     }
@@ -1547,7 +1699,27 @@ impl Page {
             if !in_range(g, start, end) {
                 continue;
             }
-            let r = g.cell();
+            let mut r = g.cell();
+            // 合字は、範囲に入る部分だけ。全部の字が入る合字はマスのままなので、部分を求めない。
+            let at = g.char_offset as usize;
+            let cut_by_range = at < start.get() || at + usize::from(g.char_len) > end.get();
+            let parts = (cut_by_range && self.may_split(g))
+                .then(|| {
+                    let line = self.line_holding(g);
+                    self.parts(g, line, self.right_to_left(g, line))
+                })
+                .flatten();
+            if let Some(parts) = parts {
+                let inside = parts
+                    .iter()
+                    .filter(|p| p.to > start.get() && p.from < end.get())
+                    .map(|p| p.rect)
+                    .reduce(union_rect);
+                match inside {
+                    Some(inside) => r = inside,
+                    None => continue,
+                }
+            }
             // Merge with the previous rectangle when it is the same
             // column (vertical) or row (horizontal) and contiguous.
             let merged = rects.last_mut().is_some_and(|last: &mut Rect| {
@@ -1576,7 +1748,7 @@ impl Page {
                 rects.push(r);
             }
             let transform = g.effects().transform;
-            let mine = transformed_bounds(r, transform);
+            let mine = transformed_part(g.cell(), r, transform);
             match drawn.get_mut(rects.len() - 1) {
                 Some(d) => *d = (union_rect(d.0, mine), d.1 || transform.is_some()),
                 None => drawn.push((mine, transform.is_some())),
@@ -1601,8 +1773,8 @@ impl Page {
     }
 
     /// Insert rectangles behind the text of this page. A rectangle covers the
-    /// glyphs whose cell centre, as drawn, lies inside it. It goes just before
-    /// the first of those in the topmost layer (a larger `z-index`, or a box
+    /// glyphs whose cell centre, as drawn, lies inside it, and a ligature when
+    /// the centre of one of its letters does. It goes just before the first of those in the topmost layer (a larger `z-index`, or a box
     /// out of the flow or moved by its insets), so it paints over the
     /// backgrounds drawn before that glyph and under the glyph. A rectangle
     /// that covers no glyph goes before the first glyph of the page, or at the
@@ -1621,18 +1793,58 @@ impl Page {
             .items
             .iter()
             .all(|item| paint_layer(item.z_index()) == 0);
+        // 行の向きが混じるページだけ、合字の行を探す。
+        let turned = self
+            .lines
+            .iter()
+            .any(|line| self.vertical_line(Some(line)) != self.vertical);
         for mut rect in rects {
             rect.mark = RectMark::Added;
             let area = rect.rect;
             // `Rect::contains` と違い、右と下の辺も含める。行の端の字の枠にちょうど合わせた
             // 四角は、丸めで中心が辺に乗っても、その字を覆うと数える。
-            let covers = |glyph: &GlyphPlacement| {
-                let cell = transformed_bounds(glyph.cell(), glyph.effects().transform);
+            let holds_centre = |cell: Rect| {
                 let (cx, cy) = (cell.x + cell.width / 2.0, cell.y + cell.height / 2.0);
                 cx >= area.x
                     && cx <= area.x + area.width
                     && cy >= area.y
                     && cy <= area.y + area.height
+            };
+            // 合字は、どれかの部分の中心が入れば覆う。部分を求めるのは、四角が字の一部にだけ重なるとき。
+            let covers = |glyph: &GlyphPlacement| {
+                let transform = glyph.effects().transform;
+                let cell = transformed_bounds(glyph.cell(), transform);
+                if !self.may_split(glyph) {
+                    return holds_centre(cell);
+                }
+                let (right, bottom) = (area.x + area.width, area.y + area.height);
+                if cell.x >= area.x
+                    && cell.y >= area.y
+                    && cell.x + cell.width <= right
+                    && cell.y + cell.height <= bottom
+                {
+                    return true;
+                }
+                if cell.x > right
+                    || cell.y > bottom
+                    || cell.x + cell.width < area.x
+                    || cell.y + cell.height < area.y
+                {
+                    return false;
+                }
+                let vertical = if turned {
+                    self.vertical_line(self.line_holding(glyph))
+                } else {
+                    self.vertical
+                };
+                // どの字がどの部分かは要らないので、描く順の矩形だけを見る。
+                match self.split_of(glyph, vertical) {
+                    Some(split) => (0..split.chars.len()).any(|drawn| {
+                        let part = part_rect(glyph, split, vertical, drawn);
+                        holds_centre(transformed_part(glyph.cell(), part, transform))
+                    }),
+                    None => holds_centre(cell),
+                }
             };
             // 覆う字のうち、上に描くものの中で最初の字。
             let covering = |wanted: Option<TextRange>| {
@@ -1787,6 +1999,26 @@ pub(crate) fn restack(z_index: i32, box_z: i32) -> i32 {
         POSITIONED + box_z
     } else {
         box_z
+    }
+}
+
+/// 点を、字の `transform` を掛ける前のマスの上に戻す。戻せない変形は、中心どうしを合わせる。
+fn in_cell(g: &GlyphPlacement, x: f32, y: f32) -> (f32, f32) {
+    let Some(m) = g.effects().transform else {
+        return (x, y);
+    };
+    match inverse(m) {
+        Some(back) => {
+            let Point { x: lx, y: ly } = back.apply((x - g.x, y - g.y));
+            (g.x + lx, g.y + ly)
+        }
+        None => {
+            let drawn = transformed_bounds(g.cell(), Some(m));
+            (
+                x - (drawn.x + drawn.width / 2.0) + (g.x + g.cell_w / 2.0),
+                y - (drawn.y + drawn.height / 2.0) + (g.y + g.cell_h / 2.0),
+            )
+        }
     }
 }
 

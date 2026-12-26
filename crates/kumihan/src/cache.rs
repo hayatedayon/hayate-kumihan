@@ -1352,6 +1352,7 @@ mod tests {
             items: Vec::new(),
             links: Vec::new(),
             lines: Vec::new(),
+            ligatures: None,
             chapter_index: 0,
             char_start: CharOffset::new(0),
             char_end: CharOffset::new(2),
