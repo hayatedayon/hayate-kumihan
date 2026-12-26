@@ -1722,29 +1722,60 @@ mod tests {
 
     #[test]
     fn a_line_of_unclosed_marks_is_converted_in_linear_time() {
-        // 記号ごとに、小さい方の測定（`times` 回の変換の合計）が手元のデバッグビルドで 100 ミリ秒ほどになる回数にする。
-        for (mark, count, times) in [
-            ("※［＃", 50_000, 10),
-            // 大きいと、大きい方の確保だけが毎回新しいページになり、最適化したビルドでは比が 8 に近づく。
-            ("［＃", 15_000, 40),
-            ("《", 200_000, 6),
-            ("｜漢《かん》", 40_000, 3),
+        for (mark, closed, count) in [
+            ("※［＃", "※［＃］", 50_000),
+            ("［＃", "［＃］", 15_000),
+            ("《", "《》", 200_000),
         ] {
-            crate::test_scaling::assert_not_quadratic(
-                &format!("閉じない記号 {mark}"),
-                count,
-                |n| {
-                    let line = mark.repeat(n);
-                    crate::test_scaling::repeat_timed(times, || {
-                        let start = crate::test_scaling::Stopwatch::start();
-                        let html = one(&line);
-                        let took = start.elapsed();
-                        assert!(!html.is_empty());
-                        took
-                    })
-                },
-            );
+            assert_costs_like_closed_marks(mark, closed, count, one);
         }
+        // 親文字から始まるルビは閉じているので、大きさを変えて確かめる。
+        // 小さい方の測定（3 回の変換の合計）は、手元のデバッグビルドで 100 ミリ秒ほどになる。
+        crate::test_scaling::assert_not_quadratic("親文字の始まるルビ", 40_000, |n| {
+            let line = "｜漢《かん》".repeat(n);
+            crate::test_scaling::repeat_timed(3, || time_of(&line, one))
+        });
+    }
+
+    /// 閉じない記号を後ろに探し続けると 2 乗になることは、この確かめで落ちる。
+    #[test]
+    #[should_panic(expected = "平らな入力の")]
+    fn searching_the_rest_of_the_line_for_each_mark_is_caught() {
+        assert_costs_like_closed_marks("※［＃", "※［＃］", 10_000, |line| {
+            let found = line
+                .match_indices('［')
+                .filter(|(at, _)| line[*at..].contains('］'))
+                .count();
+            found.to_string()
+        });
+    }
+
+    /// `mark` を `count` 回並べた行の変換が、同じ数の閉じた記号 `closed` の行の変換の 4 倍未満で済むことを確かめる。
+    ///
+    /// 大きさの違う行の時間を比べると、混んだマシンでは大きい行だけがキャッシュに入らず、比が上限を超える。
+    /// 同じくらいの大きさの行どうしなら、キャッシュや確保の影響は両方に掛かる。
+    /// 閉じない記号のたびに行の終わりまで探すような 2 乗の処理は、閉じた記号の行では起きないので、比に出る。
+    fn assert_costs_like_closed_marks(
+        mark: &str,
+        closed: &str,
+        count: usize,
+        convert_line: impl Fn(&str) -> String,
+    ) {
+        let (line, flat) = (mark.repeat(count), closed.repeat(count));
+        crate::test_scaling::assert_within_factor(
+            &format!("閉じない記号 {mark}"),
+            4.0,
+            || time_of(&line, &convert_line),
+            || time_of(&flat, &convert_line),
+        );
+    }
+
+    fn time_of(line: &str, convert_line: impl Fn(&str) -> String) -> std::time::Duration {
+        let start = crate::test_scaling::Stopwatch::start();
+        let html = convert_line(line);
+        let took = start.elapsed();
+        assert!(!html.is_empty());
+        took
     }
 
     #[test]
