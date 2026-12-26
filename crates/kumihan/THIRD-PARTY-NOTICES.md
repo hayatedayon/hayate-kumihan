@@ -56,3 +56,45 @@ Unicode 16.0.0 data files (`VerticalOrientation.txt`, UAX #50, and `EastAsianWid
 > not be used in advertising or otherwise to promote the sale, use or other
 > dealings in these Data Files or Software without prior written
 > authorization of the copyright holder.
+
+## Widths of the standard Helvetica and Times fonts
+
+`src/pdf/core14.rs` is modified from the Adobe Core 14 AFM Files (`Helvetica.afm`, `Helvetica-Bold.afm`,
+`Times-Roman.afm`, `Times-Bold.afm`, `Times-Italic.afm` and `Times-BoldItalic.afm`).
+The modification: only the character names, their widths and the codes of StandardEncoding were
+extracted from the original files and turned into Rust tables. The WinAnsiEncoding and
+MacRomanEncoding tables in the same file are not taken from these files. The AFM files themselves
+are not distributed.
+
+The copyright and notice lines of the six files:
+
+```text
+Helvetica.afm
+Comment Copyright (c) 1985, 1987, 1989, 1990, 1997 Adobe Systems Incorporated.  All Rights Reserved.
+Notice Copyright (c) 1985, 1987, 1989, 1990, 1997 Adobe Systems Incorporated.  All Rights Reserved.Helvetica is a trademark of Linotype-Hell AG and/or its subsidiaries.
+
+Helvetica-Bold.afm
+Comment Copyright (c) 1985, 1987, 1989, 1990, 1997 Adobe Systems Incorporated.  All Rights Reserved.
+Notice Copyright (c) 1985, 1987, 1989, 1990, 1997 Adobe Systems Incorporated.  All Rights Reserved.Helvetica is a trademark of Linotype-Hell AG and/or its subsidiaries.
+
+Times-Roman.afm
+Comment Copyright (c) 1985, 1987, 1989, 1990, 1993, 1997 Adobe Systems Incorporated.  All Rights Reserved.
+Notice Copyright (c) 1985, 1987, 1989, 1990, 1993, 1997 Adobe Systems Incorporated.  All Rights Reserved.Times is a trademark of Linotype-Hell AG and/or its subsidiaries.
+
+Times-Bold.afm
+Comment Copyright (c) 1985, 1987, 1989, 1990, 1993, 1997 Adobe Systems Incorporated.  All Rights Reserved.
+Notice Copyright (c) 1985, 1987, 1989, 1990, 1993, 1997 Adobe Systems Incorporated.  All Rights Reserved.Times is a trademark of Linotype-Hell AG and/or its subsidiaries.
+
+Times-Italic.afm
+Comment Copyright (c) 1985, 1987, 1989, 1990, 1993, 1997 Adobe Systems Incorporated.  All Rights Reserved.
+Notice Copyright (c) 1985, 1987, 1989, 1990, 1993, 1997 Adobe Systems Incorporated.  All Rights Reserved.Times is a trademark of Linotype-Hell AG and/or its subsidiaries.
+
+Times-BoldItalic.afm
+Comment Copyright (c) 1985, 1987, 1989, 1990, 1993, 1997 Adobe Systems Incorporated.  All Rights Reserved.
+Notice Copyright (c) 1985, 1987, 1989, 1990, 1993, 1997 Adobe Systems Incorporated.  All Rights Reserved.Times is a trademark of Linotype-Hell AG and/or its subsidiaries.
+```
+
+The condition under which the files are provided, quoted unchanged from the `MustRead.html`
+that accompanies them:
+
+> This file and the 14 PostScript(R) AFM files it accompanies may be used, copied, and distributed for any purpose and without charge, with or without modification, provided that all copyright notices are retained; that the AFM files are not distributed without this file; that all modifications to this file or any of the AFM files are prominently noted in the modified file(s); and that this paragraph is not modified. Adobe Systems has no responsibility or obligation to support the use of the AFM files.

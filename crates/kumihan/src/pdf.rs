@@ -40,6 +40,7 @@ use crate::location::CharOffset;
 use crate::pdf_tail::Tail;
 
 mod column;
+mod core14;
 mod map;
 mod position;
 mod text;

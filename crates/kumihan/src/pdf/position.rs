@@ -12,7 +12,9 @@ use std::rc::Rc;
 
 use lopdf::{Dictionary, Document, Object};
 
-use super::{deref, dict_num, dict_nums, dict_of, get, matrix_compose, Matrix, Operand, IDENTITY};
+use super::{
+    core14, deref, dict_num, dict_nums, dict_of, get, matrix_compose, Matrix, Operand, IDENTITY,
+};
 use super::{name_of, obj_num, MAX_CONTENT_BYTES, MAX_COORDINATE, MAX_GRAPHICS_STACK};
 
 /// 1 ページの続きの数の上限。超えたページは字の場所を作らない。
@@ -67,6 +69,9 @@ enum Widths {
     Unknown { width: f64 },
     /// 幅の表が無くても、どの字も同じ幅だと決まっている標準のフォント。
     Fixed { width: f64 },
+    /// 幅の表の無い標準の Helvetica・Times。符号化を通した、コードごとの幅（1/1000）。
+    /// 表に字の無いコードは [`core14::N`]。
+    Standard { widths: Box<[u16; 256]> },
     Simple {
         first: u32,
         widths: Vec<f32>,
@@ -108,6 +113,10 @@ impl Metrics {
         match &self.widths {
             Widths::Unknown { width } => (*width, true),
             Widths::Fixed { width } => (*width, false),
+            Widths::Standard { widths } => match widths.get(code as usize) {
+                Some(&width) if width != core14::N => (f64::from(width) / 1000.0, false),
+                _ => (0.5, true),
+            },
             Widths::Simple {
                 first,
                 widths,
@@ -204,14 +213,28 @@ fn read_metrics(doc: &Document, font: &Dictionary, room: usize) -> (Metrics, usi
     } else {
         0.001
     };
-    let unknown = match get(doc, font, "BaseFont").and_then(name_of).as_deref() {
+    let base_font = get(doc, font, "BaseFont").and_then(name_of);
+    let unknown = match base_font.as_deref() {
         Some("Courier" | "Courier-Bold" | "Courier-Oblique" | "Courier-BoldOblique") => {
             (Metrics::fixed(0.6), 0)
         }
         _ => (Metrics::unknown(0.5), 0),
     };
     let Some(Object::Array(items)) = get(doc, font, "Widths") else {
-        return unknown;
+        let face = base_font.as_deref().and_then(standard_face);
+        let widths = face
+            .filter(|_| subtype != "Type3" && room >= 256)
+            .and_then(|face| standard_widths(doc, font, face));
+        return match widths {
+            Some(widths) => {
+                let metrics = Metrics {
+                    widths: Widths::Standard { widths },
+                    vertical: None,
+                };
+                (metrics, 256)
+            }
+            None => unknown,
+        };
     };
     let first = dict_num(doc, font, "FirstChar").unwrap_or(0.0).max(0.0) as u32;
     let len = items.len().min(MAX_SIMPLE_WIDTHS).min(room);
@@ -236,6 +259,73 @@ fn read_metrics(doc: &Document, font: &Dictionary, room: usize) -> (Metrics, usi
         vertical: None,
     };
     (metrics, len)
+}
+
+/// 幅の表を省ける標準の書体の名前と、[`core14::WIDTHS`] の列。別名は PDF Reference の
+/// 付録の、標準の 14 書体の代わりの名前。
+fn standard_face(base_font: &str) -> Option<usize> {
+    Some(match base_font {
+        "Helvetica" | "Helvetica-Oblique" | "Arial" | "Arial,Italic" => 0,
+        "Helvetica-Bold" | "Helvetica-BoldOblique" | "Arial,Bold" | "Arial,BoldItalic" => 1,
+        "Times-Roman" | "TimesNewRoman" => 2,
+        "Times-Bold" | "TimesNewRoman,Bold" => 3,
+        "Times-Italic" | "TimesNewRoman,Italic" => 4,
+        "Times-BoldItalic" | "TimesNewRoman,BoldItalic" => 5,
+        _ => return None,
+    })
+}
+
+/// フォントの `Encoding` を通した、コードごとの幅。知らない符号化は `None`。
+fn standard_widths(doc: &Document, font: &Dictionary, face: usize) -> Option<Box<[u16; 256]>> {
+    let table = |name: &[u8]| match name {
+        b"StandardEncoding" => Some(&core14::STANDARD),
+        b"WinAnsiEncoding" => Some(&core14::WIN_ANSI),
+        b"MacRomanEncoding" => Some(&core14::MAC_ROMAN),
+        _ => None,
+    };
+    let mut differences = None;
+    let base = match get(doc, font, "Encoding") {
+        None => &core14::STANDARD,
+        Some(Object::Name(name)) => table(name)?,
+        Some(encoding) => {
+            let encoding = dict_of(doc, encoding)?;
+            differences = get(doc, encoding, "Differences");
+            match get(doc, encoding, "BaseEncoding") {
+                Some(Object::Name(name)) => table(name)?,
+                _ => &core14::STANDARD,
+            }
+        }
+    };
+    let width = |at: u16| {
+        core14::WIDTHS
+            .get(usize::from(at))
+            .map_or(core14::N, |widths| widths[face])
+    };
+    let mut widths = Box::new([core14::N; 256]);
+    for (to, &at) in widths.iter_mut().zip(base) {
+        *to = width(at);
+    }
+    if let Some(Object::Array(items)) = differences {
+        let mut code = None;
+        for item in items {
+            match item {
+                Object::Integer(from) => code = usize::try_from(*from).ok(),
+                Object::Name(name) => {
+                    let Some(at) = code else {
+                        continue;
+                    };
+                    if let Some(to) = widths.get_mut(at) {
+                        *to = core14::NAMES
+                            .binary_search_by(|known| known.as_bytes().cmp(name))
+                            .map_or(core14::N, |found| width(found as u16));
+                    }
+                    code = at.checked_add(1);
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(widths)
 }
 
 fn read_cid_metrics(doc: &Document, font: &Dictionary, room: usize) -> (Metrics, usize) {
