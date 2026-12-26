@@ -86,13 +86,14 @@ pub struct CfiResolution<T> {
 /// Holds where every character of the chapter plain text sits in the
 /// chapter's element tree, so that any number of positions can be converted
 /// after reading the chapter once. Make one with [`Book::chapter_cfi`]. It
-/// does not borrow the book, and does not follow later changes to it.
-pub struct ChapterCfi {
+/// borrows the book, which keeps the chapters it has read, so making one again
+/// is cheap: make it where it is needed rather than keeping it.
+pub struct ChapterCfi<'a> {
     paths: ChapterPaths,
-    spine: Spine,
+    book: &'a Book,
 }
 
-/// 1 つの章の、本文の位置と CFI の道の対応。どの章を指す CFI かを読むには [`Spine`] か本が別に要る。
+/// 1 つの章の、本文の位置と CFI の道の対応。どの章を指す CFI かを読むには本が別に要る。
 struct ChapterPaths {
     chapter_index: usize,
     /// The two steps that name this chapter, in front of the `!`.
@@ -100,7 +101,7 @@ struct ChapterPaths {
     map: Arc<ChapterMap>,
 }
 
-impl std::fmt::Debug for ChapterCfi {
+impl std::fmt::Debug for ChapterCfi<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChapterCfi")
             .field("chapter_index", &self.paths.chapter_index)
@@ -108,7 +109,7 @@ impl std::fmt::Debug for ChapterCfi {
     }
 }
 
-impl ChapterCfi {
+impl ChapterCfi<'_> {
     /// The chapter these CFIs are about.
     pub fn chapter_index(&self) -> usize {
         self.paths.chapter_index
@@ -212,7 +213,13 @@ impl ChapterCfi {
 
     /// Where one end of a CFI leads.
     fn end(&self, target: &Target, starts: bool) -> Result<(CharOffset, CfiMatch)> {
-        let (chapter_index, chapter_how) = self.spine.chapter_of(target)?;
+        // 章を指す名前は、CFI を解くときにだけ本の章の列から探す。
+        let (chapter_index, chapter_how) = chapter_of(
+            spine_step(self.book),
+            spine_entries(self.book),
+            None,
+            target,
+        )?;
         if chapter_index != self.paths.chapter_index {
             return Err(Error::not_found("the CFI names another chapter"));
         }
@@ -225,10 +232,11 @@ impl ChapterPaths {
         let chapter = book
             .chapter_ref(chapter_index)
             .ok_or_else(|| Error::invalid_input("the book has no such chapter"))?;
-        let spine_index = if is_unnumbered(book) {
-            chapter_index
-        } else {
-            chapter.spine_index()
+        // 番号の付いた章があれば、本に番号は付いている。ほかの章を見るのは、この章の番号が 0 の
+        // ときだけでよい。
+        let spine_index = match chapter.spine_index() {
+            0 if is_unnumbered(book) => chapter_index,
+            number => number,
         };
         let head = [
             Component::Step {
@@ -241,7 +249,7 @@ impl ChapterPaths {
             },
         ];
         // 読めない章は、覚えを引く前にエラーにする。
-        if chapter.xhtml()?.len() > MAX_COUNT_BYTES {
+        if chapter.xhtml()?.len() > max_count_bytes() {
             return Err(Error::invalid_input("the chapter is too large for CFIs"));
         }
         let map = book.chapter_cache().map(
@@ -393,48 +401,43 @@ fn spine_step(book: &Book) -> usize {
 /// A book made by hand may leave every `spine_index` at 0; the chapter
 /// index stands in for it then.
 fn is_unnumbered(book: &Book) -> bool {
-    book.chapter_refs().all(|c| c.spine_index() == 0)
+    book.chapter_refs().all(|c| {
+        #[cfg(test)]
+        count_spine_look();
+        c.spine_index() == 0
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many chapters were looked at to tell the chapters apart.
+    static SPINE_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A lower limit of the size of a chapter for one test.
+    static MAX_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_COUNT_BYTES) };
+}
+
+#[cfg(test)]
+fn count_spine_look() {
+    SPINE_LOOKS.set(SPINE_LOOKS.get() + 1);
+}
+
+/// The largest chapter whose positions and numbers fit in 32 bits with room to spare.
+fn max_count_bytes() -> usize {
+    #[cfg(test)]
+    return MAX_BYTES.get();
+    #[cfg(not(test))]
+    MAX_COUNT_BYTES
 }
 
 /// What one chapter is named by: `(itemref id, idref, spine_index)`.
 type SpineEntry<'a> = (Option<&'a str>, Option<&'a str>, usize);
 
 fn spine_entries(book: &Book) -> impl ExactSizeIterator<Item = SpineEntry<'_>> + Clone {
-    book.chapter_refs()
-        .map(|c| (c.itemref_id(), c.idref(), c.spine_index()))
-}
-
-/// What tells the chapters of a book apart in a CFI, copied out of the book for a
-/// [`ChapterCfi`], which does not borrow it.
-struct Spine {
-    step: usize,
-    /// `(itemref id, idref, spine_index)` of every chapter.
-    chapters: Vec<(Option<String>, Option<String>, usize)>,
-}
-
-impl Spine {
-    fn of(book: &Book) -> Self {
-        Self {
-            step: spine_step(book),
-            chapters: spine_entries(book)
-                .map(|(itemref, idref, number)| {
-                    (
-                        itemref.map(str::to_string),
-                        idref.map(str::to_string),
-                        number,
-                    )
-                })
-                .collect(),
-        }
-    }
-
-    fn chapter_of(&self, target: &Target) -> Result<(usize, CfiMatch)> {
-        let chapters = self
-            .chapters
-            .iter()
-            .map(|c| (c.0.as_deref(), c.1.as_deref(), c.2));
-        chapter_of(self.step, chapters, None, target)
-    }
+    book.chapter_refs().map(|c| {
+        #[cfg(test)]
+        count_spine_look();
+        (c.itemref_id(), c.idref(), c.spine_index())
+    })
 }
 
 /// 章を引く表。多くの CFI を解くときに 1 度だけ作る。同じ鍵の章が複数あれば先の章。
@@ -806,17 +809,29 @@ impl Book {
         )
     }
 
-    /// Read one chapter for converting many of its positions and CFIs.
+    /// Read one chapter for converting many of its positions and CFIs. The
+    /// book keeps the chapters it has read, so this is cheap to call again.
+    ///
+    /// ```
+    /// use hayate_kumihan::{Book, CharOffset};
+    ///
+    /// let book = Book::from_html("<html><body><p>朝の海辺</p></body></html>", "作例")?;
+    /// // Made where it is needed, and not kept.
+    /// let cfi = book.chapter_cfi(0)?.cfi_with_text(CharOffset::new(2), 16);
+    /// let position = book.chapter_cfi(0)?.resolve(&cfi.expect("a CFI"))?;
+    /// assert_eq!(position, CharOffset::new(2));
+    /// # Ok::<(), hayate_kumihan::Error>(())
+    /// ```
     ///
     /// # Errors
     ///
     /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) if
     /// `chapter_index` is not a chapter of the book.
-    pub fn chapter_cfi(&self, chapter_index: usize) -> Result<ChapterCfi> {
+    pub fn chapter_cfi(&self, chapter_index: usize) -> Result<ChapterCfi<'_>> {
         crate::book::guard(|| {
             Ok(ChapterCfi {
                 paths: ChapterPaths::build(self, chapter_index)?,
-                spine: Spine::of(self),
+                book: self,
             })
         })
     }
@@ -2313,6 +2328,47 @@ mod tests {
         assert!(held <= 15 * chapter.xhtml.len(), "{held}");
     }
 
+    fn numbered_book(chapters: usize) -> Book {
+        BookParts {
+            chapters: (0..chapters)
+                .map(|i| ChapterPart {
+                    href: format!("{i}.xhtml"),
+                    xhtml: "<html><body><p>あ</p></body></html>".to_string(),
+                    linear: true,
+                    spine_index: i,
+                    idref: Some(format!("c{i}")),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+        .into_book()
+    }
+
+    #[test]
+    fn reading_one_chapter_looks_at_no_more_of_the_spine_in_a_longer_book() {
+        let looks = |chapters: usize| {
+            let book = numbered_book(chapters);
+            SPINE_LOOKS.set(0);
+            crate::location::CHAPTER_READS.set(0);
+            book.chapter_cfi(1).unwrap();
+            (crate::location::CHAPTER_READS.get(), SPINE_LOOKS.get())
+        };
+        assert_eq!(looks(300), looks(3));
+    }
+
+    #[test]
+    fn a_chapter_over_the_size_the_positions_fit_in_is_an_error() {
+        let book = numbered_book(1);
+        MAX_BYTES.set(8);
+        let error = book.chapter_cfi(0).unwrap_err();
+        let cfi = book.cfi_for_position(BookPosition::new(0, CharOffset::new(0)));
+        MAX_BYTES.set(MAX_COUNT_BYTES);
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(cfi, None);
+        assert!(book.chapter_cfi(0).is_ok());
+    }
+
     fn kind_of(book: &Book, cfi: &str) -> ErrorKind {
         book.resolve_cfi(cfi).expect_err(cfi).kind()
     }
@@ -2540,7 +2596,7 @@ mod tests {
     #[test]
     fn a_chapter_cfi_answers_like_the_one_call_entries() {
         fn send_and_sync<T: Send + Sync>() {}
-        send_and_sync::<ChapterCfi>();
+        send_and_sync::<ChapterCfi<'_>>();
 
         for book in [book(), book_with_rules()] {
             for (index, chapter) in book.chapters.iter().enumerate() {
@@ -3605,7 +3661,7 @@ mod tests {
         }
     }
 
-    /// 同じ id の `itemref` を持つ章が 2 つあるときは、本を写した形（[`ChapterCfi`]）でも
+    /// 同じ id の `itemref` を持つ章が 2 つあるときは、章を 1 つ読んだ形（[`ChapterCfi`]）でも
     /// 本をじかに読む形でも、先の章を指す。
     #[test]
     fn the_first_of_two_chapters_of_one_id_is_named() {

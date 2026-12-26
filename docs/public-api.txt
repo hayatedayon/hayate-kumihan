@@ -32,7 +32,7 @@ Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertic
     .resolve_cfi:fn(self: &Self, cfi: &str) -> Result<BookPosition>
     .resolve_cfi_range:fn(self: &Self, cfi: &str) -> Result<BookRange>
     .resolve_cfis:fn<S>(self: &Self, cfis: &[S]) -> Vec<Result<CfiResolution<BookRange>>>
-    .chapter_cfi:fn(self: &Self, chapter_index: usize) -> Result<ChapterCfi>
+    .chapter_cfi:fn(self: &Self, chapter_index: usize) -> Result<ChapterCfi<'_>>
     .cover_thumbnail_png:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Option<Vec<u8>>>
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
 BookFingerprint | struct | {  ..private }
@@ -783,7 +783,7 @@ book::Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, 
     .resolve_cfi:fn(self: &Self, cfi: &str) -> Result<BookPosition>
     .resolve_cfi_range:fn(self: &Self, cfi: &str) -> Result<BookRange>
     .resolve_cfis:fn<S>(self: &Self, cfis: &[S]) -> Vec<Result<CfiResolution<BookRange>>>
-    .chapter_cfi:fn(self: &Self, chapter_index: usize) -> Result<ChapterCfi>
+    .chapter_cfi:fn(self: &Self, chapter_index: usize) -> Result<ChapterCfi<'_>>
     .cover_thumbnail_png:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Option<Vec<u8>>>
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
 book::BookWarning | struct [non_exhaustive] | { kind: BookWarningKind, href: Option<String> }
