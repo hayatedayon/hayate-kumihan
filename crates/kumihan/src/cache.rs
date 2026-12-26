@@ -522,7 +522,9 @@ impl PaginationCache {
     /// white space at the end of a table cell stopped counting towards the width of
     /// its column,
     /// and when formulas with an `alttext` began to be typeset as formulas and rows with a tall
-    /// formula began to be made taller, which moves page boundaries.
+    /// formula began to be made taller, which moves page boundaries, and when the glyphs of a
+    /// formula began to carry the offsets of the characters they come from, which moves the
+    /// ranges of pages that hold formulas.
     pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its

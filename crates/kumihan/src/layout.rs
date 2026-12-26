@@ -8723,7 +8723,7 @@ fn chapter_segments(
                                     style.opacity.clamp(0.0, 1.0)
                                 },
                             ),
-                            *char_offset,
+                            (*char_offset, &before),
                         )
                     }) {
                         Some(mut item) => {

@@ -1,7 +1,8 @@
 //! MathML の数式を、箱の寸法を持つ `Item::Math` に組む。
 
 use super::math_dict::{self, Form, Properties};
-use super::{Glyph, Item, MathExtra, RunStyle, Shaper};
+use super::{Glyph, Item, MathExtra, PlainBefore, RunStyle, Shaper};
+use crate::html::{mathml_to_text_traced, MathPart};
 use std::collections::HashMap;
 
 /// 式を行やページに合わせて縮める倍率の下限。これより小さくなる式は、本文の字にする。
@@ -69,6 +70,7 @@ enum MathNode {
         space_like: bool,
         /// `mo` のとき。
         op: Option<Box<Op>>,
+        source: TokenSource,
     },
     Row(Vec<MathNode>),
     Frac {
@@ -80,8 +82,9 @@ enum MathNode {
         num_align: CellAlign,
         den_align: CellAlign,
     },
-    Sqrt(Box<MathNode>),
-    Root(Box<MathNode>, Box<MathNode>),
+    /// 2 つ目は、開きの根号を持つ要素の開きタグの番号（[`MathTrace::at`]）。
+    Sqrt(Box<MathNode>, u32),
+    Root(Box<MathNode>, Box<MathNode>, u32),
     Sup(Box<MathNode>, Box<MathNode>),
     Sub(Box<MathNode>, Box<MathNode>),
     SubSup(Box<MathNode>, Box<MathNode>, Box<MathNode>),
@@ -683,8 +686,98 @@ impl Variant {
     }
 }
 
+/// 字の並びが、本文の形のどの字に当たるか。
+#[derive(Debug, Clone, Copy, Default)]
+struct TokenSource {
+    /// 要素の開きタグの番号（[`MathTrace::at`]）。
+    at: u32,
+    /// 字の並びを作った順の、本文の部分。本文に無い字の並び（区切り）は空。
+    parts: &'static [MathPart],
+}
+
+/// 開きタグの番号と部分から、本文の字と位置を引く表。本文の字に数えない字は位置を持たない。
+type BodyParts = HashMap<(u32, MathPart), Vec<(char, Option<u32>)>>;
+
+/// 本文の形の字と、本文の中の位置。
+#[derive(Default)]
+struct BodyText {
+    /// 要素の部分ごとの字と位置。
+    parts: BodyParts,
+    /// 式の本文の字のうち、式の字の並びが指すもの。`start` 字目からの番号。
+    pointed: Vec<bool>,
+    start: u32,
+}
+
+impl BodyText {
+    /// `markup` の本文の形。式の本文は章の `start` 字目から始まる。
+    fn new(markup: &str, start: u32, before: &PlainBefore) -> Self {
+        let (text, trace) = mathml_to_text_traced(markup);
+        let mut parts = BodyParts::new();
+        let (mut byte, mut index) = (0usize, 0usize);
+        for piece in &trace {
+            index += text[byte..piece.from].chars().count();
+            let list = parts.entry((piece.at, piece.part)).or_default();
+            for c in text[piece.from..piece.to].chars() {
+                let position = before
+                    .is_counted(index)
+                    .then(|| start.saturating_add(before.at(index)));
+                list.push((c, position));
+                index += 1;
+            }
+            byte = piece.to;
+        }
+        let count = before.at(text.chars().count()) as usize;
+        BodyText {
+            parts,
+            pointed: vec![false; count],
+            start,
+        }
+    }
+
+    /// `text` の字ごとの本文の位置。
+    fn positions(&mut self, text: &str, source: TokenSource) -> Vec<Option<u32>> {
+        let mut candidates = source
+            .parts
+            .iter()
+            .filter_map(|&part| self.parts.get(&(source.at, part)))
+            .flatten();
+        let positions: Vec<Option<u32>> = text
+            .chars()
+            // 本文と組む字で、前後の空白の落とし方が違うことがあるので、同じ字を前から探す。
+            .map(|c| {
+                candidates
+                    .clone()
+                    .position(|&(other, _)| other == c)
+                    .and_then(|skip| candidates.nth(skip))
+                    .and_then(|&(_, position)| position)
+            })
+            .collect();
+        for &position in positions.iter().flatten() {
+            if let Some(mark) = self.pointed.get_mut((position - self.start) as usize) {
+                *mark = true;
+            }
+        }
+        positions
+    }
+
+    /// 字の並びが指さない字（`/` や足した区切り）を、前の字形の範囲に入れる。
+    fn cover(&self, glyph: &mut Glyph) {
+        if glyph.annotation || glyph.char_len == 0 {
+            return;
+        }
+        let from = glyph.char_offset.saturating_sub(self.start) as usize;
+        let mut to = from + usize::from(glyph.char_len);
+        while self.pointed.get(to) == Some(&false) {
+            to += 1;
+        }
+        glyph.char_len = u16::try_from(to - from).unwrap_or(u16::MAX);
+    }
+}
+
 #[derive(Default)]
 struct MathElem {
+    /// 開きタグが何番目のタグか。
+    at: u32,
     tag: String,
     children: Vec<MathElem>,
     text: String,
@@ -742,6 +835,7 @@ fn parse_math_elems(markup: &str) -> Option<MathElem> {
     const MAX_DEPTH: usize = 32;
     let mut nodes = 0usize;
     let mut stack: Vec<MathElem> = vec![MathElem {
+        at: 0,
         tag: "math".to_string(),
         children: Vec::new(),
         text: String::new(),
@@ -751,6 +845,8 @@ fn parse_math_elems(markup: &str) -> Option<MathElem> {
     let mut lexer = crate::html::Lexer::new(markup);
     // タグで区切れるまでの字。本文と同じに、区切りごとに前後の空白を落とす。
     let mut pending = String::new();
+    // タグの番号は、本文の形を作る所（`mathml_to_text_traced`）と同じに数える。
+    let mut tags = 0u32;
     while let Some(lexeme) = lexer.next_lexeme() {
         pending.push_str(&crate::html::decode_entities(lexeme.text));
         if let Some(literal) = lexer.literal(&lexeme) {
@@ -764,6 +860,8 @@ fn parse_math_elems(markup: &str) -> Option<MathElem> {
         let Some(tag) = lexer.body(&lexeme) else {
             break;
         };
+        let number = tags;
+        tags = tags.saturating_add(1);
         let closing = tag.starts_with('/');
         let self_closing = tag.ends_with('/');
         let name = crate::html::tag_local_name(tag);
@@ -798,6 +896,7 @@ fn parse_math_elems(markup: &str) -> Option<MathElem> {
             return None;
         }
         let elem = MathElem {
+            at: number,
             tag: name.into_owned(),
             children: Vec::new(),
             text: String::new(),
@@ -885,18 +984,19 @@ fn math_element(elem: &MathElem) -> MathNode {
                     .unwrap_or_default()
             };
             if elem.text.is_empty() && !elem.children.is_empty() {
-                let token = |text: &str| MathNode::Token {
+                let token = |text: &str, parts| MathNode::Token {
                     text: text.to_string(),
                     identifier: false,
                     space_like: false,
                     op: None,
+                    source: TokenSource { at: elem.at, parts },
                 };
                 let mut row = kids();
                 if !quote("lquote").is_empty() {
-                    row.insert(0, token(quote("lquote")));
+                    row.insert(0, token(quote("lquote"), &[MathPart::Open]));
                 }
                 if !quote("rquote").is_empty() {
-                    row.push(token(quote("rquote")));
+                    row.push(token(quote("rquote"), &[MathPart::Close]));
                 }
                 return MathNode::Row(row);
             }
@@ -906,6 +1006,10 @@ fn math_element(elem: &MathElem) -> MathNode {
                 identifier: elem.tag == "mi",
                 space_like: elem.tag == "mtext",
                 op: (elem.tag == "mo").then(|| Box::new(Op::read(elem))),
+                source: TokenSource {
+                    at: elem.at,
+                    parts: &[MathPart::Open, MathPart::Content, MathPart::Close],
+                },
             }
         }
         "mfrac" => MathNode::Frac {
@@ -922,8 +1026,8 @@ fn math_element(elem: &MathElem) -> MathNode {
                 .copied()
                 .unwrap_or(CellAlign::Center),
         },
-        "msqrt" => MathNode::Sqrt(Box::new(MathNode::Row(kids()))),
-        "mroot" => MathNode::Root(nth(0), nth(1)),
+        "msqrt" => MathNode::Sqrt(Box::new(MathNode::Row(kids())), elem.at),
+        "mroot" => MathNode::Root(nth(0), nth(1), elem.at),
         "msup" => MathNode::Sup(nth(0), nth(1)),
         "msub" => MathNode::Sub(nth(0), nth(1)),
         "msubsup" => MathNode::SubSup(nth(0), nth(1), nth(2)),
@@ -1077,7 +1181,8 @@ fn math_element(elem: &MathElem) -> MathNode {
                 .chars()
                 .filter(|c| !c.is_whitespace())
                 .collect();
-            let token = |text: String, form: Form| MathNode::Token {
+            let token = |text: String, form: Form, parts| MathNode::Token {
+                source: TokenSource { at: elem.at, parts },
                 text,
                 identifier: false,
                 space_like: false,
@@ -1086,15 +1191,15 @@ fn math_element(elem: &MathElem) -> MathNode {
                     ..Op::read(&MathElem::default())
                 })),
             };
-            let mut row = vec![token(open, Form::Prefix)];
+            let mut row = vec![token(open, Form::Prefix, &[MathPart::Open])];
             for (i, kid) in kids().into_iter().enumerate() {
                 if i > 0 && !separators.is_empty() {
                     let sep = separators[(i - 1).min(separators.len() - 1)];
-                    row.push(token(sep.to_string(), Form::Infix));
+                    row.push(token(sep.to_string(), Form::Infix, &[]));
                 }
                 row.push(kid);
             }
-            row.push(token(close, Form::Postfix));
+            row.push(token(close, Form::Postfix, &[MathPart::Close]));
             MathNode::Row(row)
         }
         "semantics" => kids().into_iter().next().unwrap_or(MathNode::Empty),
@@ -1122,6 +1227,10 @@ fn math_element(elem: &MathElem) -> MathNode {
                         identifier: false,
                         space_like: false,
                         op: None,
+                        source: TokenSource {
+                            at: elem.at,
+                            parts: &[MathPart::Content],
+                        },
                     }
                 }
             } else {
@@ -1315,6 +1424,7 @@ struct Typesetter<'a, 'b> {
     shaper: &'a mut Shaper<'b>,
     style: &'a RunStyle,
     offset: usize,
+    body: BodyText,
     /// `mathsize` で大きさを変えた所がある。
     resized: bool,
     /// 字体に無い字の代わりの字形（U+FFFD）。
@@ -1445,7 +1555,13 @@ impl Typesetter<'_, '_> {
         })
     }
 
-    fn token(&mut self, text: &str, identifier: bool, cx: &Context) -> MathBox {
+    fn token(
+        &mut self,
+        text: &str,
+        identifier: bool,
+        source: TokenSource,
+        cx: &Context,
+    ) -> MathBox {
         if text.is_empty() {
             return MathBox::empty();
         }
@@ -1454,11 +1570,32 @@ impl Typesetter<'_, '_> {
         let variant = cx
             .variant
             .or((identifier && single).then_some(Variant::Italic));
-        let glyphs = match variant {
+        let mut glyphs = match variant {
             Some(variant) => self.shape_variant(text, variant, cx),
             None => self.shape(text, cx),
         };
-        self.offset += text.chars().count();
+        // 整形した位置は `text` の中の番号なので、本文の位置に直す。本文に無い字の字形は、
+        // 前の字の後ろで長さ 0。
+        let positions = self.body.positions(text, source);
+        for g in &mut glyphs {
+            let from = (g.char_offset as usize).saturating_sub(self.offset);
+            let to = (from + usize::from(g.char_len)).min(positions.len());
+            let mut covered = positions.get(from..to).unwrap_or_default().iter().flatten();
+            match covered.next() {
+                Some(&first) => {
+                    let end = covered.next_back().copied().unwrap_or(first) + 1;
+                    g.char_offset = first;
+                    g.char_len = u16::try_from(end.saturating_sub(first)).unwrap_or(u16::MAX);
+                }
+                None => {
+                    g.char_offset = u32::try_from(self.offset).unwrap_or(u32::MAX);
+                    g.char_len = 0;
+                }
+            }
+        }
+        if let Some(&last) = positions.iter().flatten().next_back() {
+            self.offset = last as usize + 1;
+        }
         let width: f32 = glyphs.iter().map(|g| g.advance).sum();
         let mut bx = MathBox {
             width,
@@ -1505,14 +1642,20 @@ impl Typesetter<'_, '_> {
                 text,
                 identifier,
                 op,
+                source,
                 ..
             } => {
                 // 大きな演算子は、行の中の式（`displaystyle` が偽）でなければ大きく組む。
                 let large = op.as_ref().is_some_and(|op| op.properties(text).largeop);
                 if large && cx.display {
-                    self.token(text, *identifier, &cx.scaled(consts::LARGE_OP_SCALE))
+                    self.token(
+                        text,
+                        *identifier,
+                        *source,
+                        &cx.scaled(consts::LARGE_OP_SCALE),
+                    )
                 } else {
-                    self.token(text, *identifier, cx)
+                    self.token(text, *identifier, *source, cx)
                 }
             }
             MathNode::Space {
@@ -1653,16 +1796,23 @@ impl Typesetter<'_, '_> {
                 bx.absorb(den_box, den_dx, den_baseline);
                 bx
             }
-            MathNode::Sqrt(inner) | MathNode::Root(inner, _) => {
+            MathNode::Sqrt(inner, at) | MathNode::Root(inner, _, at) => {
                 let index = match node {
-                    MathNode::Root(_, index) => {
+                    MathNode::Root(_, index, _) => {
                         Some(self.layout(index, &cx.script(consts::INDEX_SCALE)))
                     }
                     _ => None,
                 };
                 let inner_box = self.layout(inner, cx);
-                let radical = self.shape("√", cx);
-                let rad_w = radical.first().map(|g| g.advance).unwrap_or(size * 0.6);
+                // 根号は本文の「√(」を指す。中身より後の位置は、この字で戻さない。
+                let end = self.offset;
+                let source = TokenSource {
+                    at: *at,
+                    parts: &[MathPart::Open],
+                };
+                let radical = self.token("√", false, source, cx).glyphs;
+                self.offset = end;
+                let rad_w = radical.first().map(|g| g.0.advance).unwrap_or(size * 0.6);
                 let index_w = index.as_ref().map(|b| b.width * 0.7).unwrap_or(0.0);
                 let gap = size * 0.1;
                 let rule_h = (size * consts::RULE).max(1.0);
@@ -1676,8 +1826,8 @@ impl Typesetter<'_, '_> {
                     let dy = -inner_box.ascent * 0.55;
                     bx.absorb(index_box, 0.0, dy);
                 }
-                for g in radical {
-                    bx.glyphs.push((g, index_w, -inner_box.ascent));
+                for (g, x, _) in radical {
+                    bx.glyphs.push((g, index_w + x, -inner_box.ascent));
                 }
                 let inner_dx = index_w + rad_w;
                 bx.rule(
@@ -2456,12 +2606,12 @@ fn assign_forms(node: &mut MathNode) {
         | MathNode::Padded { child, .. }
         | MathNode::Phantom(child)
         | MathNode::Enclose { child, .. }
-        | MathNode::Sqrt(child) => assign_forms(child),
+        | MathNode::Sqrt(child, _) => assign_forms(child),
         MathNode::Frac { num, den, .. } => {
             assign_forms(num);
             assign_forms(den);
         }
-        MathNode::Root(base, index) => {
+        MathNode::Root(base, index, _) => {
             assign_forms(base);
             assign_forms(index);
         }
@@ -2525,7 +2675,8 @@ pub(super) fn math_item(
     shaper: &mut Shaper,
     // (本文の指定, `mathcolor` などの色に掛ける濃さ)
     (style, paint): (&RunStyle, f32),
-    base_offset: usize,
+    // (式の本文が章で始まる字の番号, 章の本文の数え方)
+    (base_offset, before): (usize, &PlainBefore),
 ) -> Option<Item> {
     let root = parse_math_elems(markup)?;
     let mut node = math_node(&root);
@@ -2538,6 +2689,11 @@ pub(super) fn math_item(
         shaper,
         style,
         offset: base_offset,
+        body: BodyText::new(
+            markup,
+            u32::try_from(base_offset).unwrap_or(u32::MAX),
+            before,
+        ),
         resized: false,
         missing: None,
     };
@@ -2559,8 +2715,9 @@ pub(super) fn math_item(
             bx.width = (bx.width + lspace + rspace).max(0.0);
         }
     }
-    for (_, x, _) in &mut bx.glyphs {
+    for (glyph, x, _) in &mut bx.glyphs {
         *x = x.max(-size);
+        typesetter.body.cover(glyph);
     }
     for rect in &mut bx.rects {
         rect.x = rect.x.max(-size);

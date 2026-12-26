@@ -799,3 +799,85 @@ fn a_described_formula_is_one_character_for_the_caret_and_selection() {
         );
     }
 }
+
+/// 式の字形の、描く字と、指す本文の字。
+fn formula_spans(math: &str) -> (Vec<(char, String)>, String) {
+    let (pages, plain) = laid_out(&format!("<p>a<math>{math}</math>b</p>"), false, "");
+    let text: String = plain.iter().collect();
+    let spans = glyphs(&pages)
+        .iter()
+        .filter(|g| g.ch != 'a' && g.ch != 'b')
+        .map(|g| {
+            let at = g.char_offset as usize;
+            let span = plain[at..at + usize::from(g.char_len)].iter().collect();
+            (g.ch, span)
+        })
+        .collect();
+    (spans, text)
+}
+
+/// 式の字形は、本文の形で足した字（`/` や括弧）を数に入れた位置を指し、足した字は前の字形が持つ。
+#[test]
+fn a_formula_glyph_points_at_the_character_it_came_from() {
+    let span = |ch: char, s: &str| (ch, s.to_string());
+    let cases: [(&str, Vec<(char, String)>); 6] = [
+        (
+            "<mi mathvariant=\"normal\">y</mi><mo>=</mo><mfrac><mn>1</mn><mn>2</mn></mfrac>",
+            vec![
+                span('y', "y"),
+                span('=', "="),
+                span('1', "1/"),
+                span('2', "2"),
+            ],
+        ),
+        (
+            "<mroot><mn>8</mn><mn>3</mn></mroot><mn>5</mn>",
+            vec![
+                span('3', "3)"),
+                span('√', "√("),
+                span('8', "8)^("),
+                span('5', "5"),
+            ],
+        ),
+        (
+            "<mfenced><mn>1</mn><mn>2</mn></mfenced>",
+            vec![
+                span('(', "("),
+                span('1', "1"),
+                span(',', ""),
+                span('2', "2"),
+                span(')', ")"),
+            ],
+        ),
+        (
+            "<ms lquote=\"'\" rquote=\"'\">q</ms><mn>7</mn>",
+            vec![
+                span('\'', "'"),
+                span('q', "q"),
+                span('\'', "'"),
+                span('7', "7"),
+            ],
+        ),
+        (
+            "<mtable><mtr><mtd><mn>1</mn></mtd><mtd><mn>2</mn></mtd></mtr></mtable>",
+            vec![span('1', "1,"), span('2', "2;]")],
+        ),
+        (
+            "<maction selection=\"2\"><mn>1</mn><mn>2</mn></maction><mtext>x\n y</mtext>",
+            vec![],
+        ),
+    ];
+    for (math, expected) in cases {
+        let (spans, text) = formula_spans(math);
+        if expected.is_empty() {
+            for (ch, span) in &spans {
+                assert!(
+                    span.is_empty() || span.starts_with(*ch),
+                    "{math}: {ch:?} points at {span:?} of {text:?}"
+                );
+            }
+        } else {
+            assert_eq!(spans, expected, "{math}: {text:?}");
+        }
+    }
+}
