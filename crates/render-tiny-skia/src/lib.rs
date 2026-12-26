@@ -1368,6 +1368,8 @@ enum Part {
     Both,
     Fill,
     Line,
+    /// 影の形。塗りと線を不透明にして描く。
+    Shape,
 }
 
 impl Plain {
@@ -1466,8 +1468,13 @@ impl Plain {
         fill: &GlyphImage,
         part: Part,
     ) {
+        // 形の層では、塗りも線も不透明にする。
+        let seen = |color: Color| match part {
+            Part::Shape => Color { a: 255, ..color },
+            _ => color,
+        };
         let Some(stroke) = g.effects().stroke else {
-            Renderer::draw_glyph(pixmap, g, fill, g.color());
+            Renderer::draw_glyph(pixmap, g, fill, seen(g.color()));
             return;
         };
         // 線を描かない字（描けないか、細すぎる）の塗りが透明なら、字が消えないように線の色で塗る。
@@ -1478,14 +1485,19 @@ impl Plain {
         let fill_first = stroke.order != StrokeOrder::BelowFill;
         for draws_fill in [fill_first, !fill_first] {
             if draws_fill && part != Part::Line {
-                Renderer::draw_glyph(pixmap, g, fill, fill_color);
+                Renderer::draw_glyph(pixmap, g, fill, seen(fill_color));
             } else if !draws_fill && part != Part::Fill {
                 if let Ok(Some(line)) = &self.line {
-                    Renderer::draw_glyph(pixmap, g, line, stroke.color);
+                    Renderer::draw_glyph(pixmap, g, line, seen(stroke.color));
                 }
             }
         }
     }
+}
+
+/// 塗りか線の色が透けるか。
+fn is_see_through(g: &GlyphPlacement) -> bool {
+    g.color().a < 255 || g.effects().stroke.is_some_and(|line| line.color.a < 255)
 }
 
 /// 字形の画像を置く画素の範囲。
@@ -1669,6 +1681,13 @@ impl Renderer {
         }
         let shadows_cut = all_shadows.len() > MAX_SHADOWS_PER_ITEM;
         all_shadows.truncate(MAX_SHADOWS_PER_ITEM);
+        // 文字の影（`text-shadow`）は字の形から作り、塗りと線の色の透け具合によらない。
+        // `drop-shadow()` は描いた絵から作るので、ここに入れない。色が透けた字だけ、形の層を
+        // もう 1 枚作る。
+        let text_shadows = match item {
+            DisplayItem::Glyph(g) if is_see_through(g) => shadows.len().min(all_shadows.len()),
+            _ => 0,
+        };
         // Layer margin covers shadow offset/blur/spread and
         // filter blur.
         let mut margin = 4.0f32;
@@ -1697,7 +1716,8 @@ impl Renderer {
             .filter(|f| matches!(f, FilterFn::Blur(_)))
             .count() as u64;
         let layer_area = u64::from(lw) * u64::from(lh);
-        let cost = layer_area * (1 + all_shadows.len() as u64 + blur_filters);
+        let shape_layers = u64::from(text_shadows > 0);
+        let cost = layer_area * (1 + all_shadows.len() as u64 + blur_filters + shape_layers);
         // Where the layer lands: its box, or the box of its corners after
         // the transform, which is conjugated into page space (the matrix is
         // local to the item box).
@@ -1763,6 +1783,15 @@ impl Renderer {
         if dropped || shadows_cut {
             self.report.effects_dropped += 1;
         }
+        let shape_layer = if text_shadows > 0 {
+            tiny_skia::Pixmap::new(lw, lh).map(|mut shape| {
+                // 描けなかった字は、上の層で数えてある。
+                let _ = plain.draw(&mut shape.as_mut(), &shifted, &mut self.images, Part::Shape);
+                shape
+            })
+        } else {
+            None
+        };
         // Transform: sample the inverse per destination pixel.
         let inverse = page_matrix.and_then(|m| {
             let [a, b, c, d, e, f] = m.0;
@@ -1869,15 +1898,20 @@ impl Renderer {
                 }
             }
         }
+        let shape = shape_layer.map(|layer| layer_pixels(&layer, part));
         let mut shadow_layer = vec![[0u8; 4]; cw * ch];
-        for shadow in all_shadows.iter().rev() {
+        for (index, shadow) in all_shadows.iter().enumerate().rev() {
             let mut silhouette = vec![[0u8; 4]; cw * ch];
             for y in 0..ch {
                 for x in 0..cw {
                     let sx = (x as i32).saturating_sub(shadow.dx.round() as i32);
                     let sy = (y as i32).saturating_sub(shadow.dy.round() as i32);
                     if sx >= 0 && sy >= 0 && (sx as usize) < cw && (sy as usize) < ch {
-                        let a = pixels[sy as usize * cw + sx as usize][3];
+                        let from = match &shape {
+                            Some(shape) if index < text_shadows => shape,
+                            _ => &pixels,
+                        };
+                        let a = from[sy as usize * cw + sx as usize][3];
                         if a > 0 {
                             silhouette[y * cw + x] = [
                                 shadow.color.r,

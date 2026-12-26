@@ -1512,8 +1512,14 @@ impl RunStyle {
                 break_all: style.break_all,
                 keep_all: style.keep_all,
                 overflow_wrap: style.overflow_wrap,
-                text_shadow: if shown {
-                    style.text_shadow.clone()
+                // 描き手は影を字の形から作るので、`opacity` は影の色にも掛けておく。
+                text_shadow: if shown && style.opacity > 0.0 {
+                    let mut shadows = style.text_shadow.clone();
+                    let opacity = style.opacity.min(1.0);
+                    for shadow in &mut shadows {
+                        shadow.color.a = (f32::from(shadow.color.a) * opacity) as u8;
+                    }
+                    shadows
                 } else {
                     Vec::new()
                 },
