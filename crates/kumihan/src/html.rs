@@ -16,6 +16,7 @@ mod scan;
 mod spans;
 mod styles;
 mod table;
+mod table_grid;
 mod tag;
 #[cfg(test)]
 mod time_tests;
@@ -40,6 +41,7 @@ pub(crate) use spans::RubyEnds;
 use spans::{foreign_close_tags, CloseTags, NextTags};
 pub(crate) use styles::*;
 pub use table::*;
+pub(crate) use table_grid::*;
 pub use tag::*;
 pub(crate) use tree::*;
 

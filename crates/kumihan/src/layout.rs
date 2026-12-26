@@ -10249,31 +10249,23 @@ struct PlacedCell<'a> {
 /// Assign each cell a grid position, skipping slots already
 /// covered by an earlier cell's colspan/rowspan.
 fn place_cells(rows: &[TableRow]) -> (Vec<PlacedCell<'_>>, usize) {
-    let mut occupied: std::collections::HashSet<(usize, usize)> = Default::default();
-    let mut placed = Vec::new();
-    let mut cols = 0usize;
-    for (r, row) in rows.iter().enumerate() {
-        let mut c = 0usize;
-        for cell in &row.cells {
-            while occupied.contains(&(r, c)) {
-                c += 1;
-            }
-            for dr in 0..cell.rowspan {
-                for dc in 0..cell.colspan {
-                    occupied.insert((r + dr, c + dc));
-                }
-            }
-            cols = cols.max(c + cell.colspan);
-            placed.push(PlacedCell {
-                row: r,
-                col: c,
-                cell,
-                border: cell.border.or(row.border),
-            });
-            c += cell.colspan;
-        }
-    }
-    (placed, cols)
+    let grid = crate::html::place_in_grid(
+        rows.iter()
+            .map(|row| row.cells.iter().map(|cell| (cell.colspan, cell.rowspan))),
+    );
+    let cells = rows
+        .iter()
+        .flat_map(|row| row.cells.iter().map(move |cell| (row, cell)));
+    let placed = cells
+        .zip(grid.cells)
+        .map(|((row, cell), (r, c))| PlacedCell {
+            row: r,
+            col: c,
+            cell,
+            border: cell.border.or(row.border),
+        })
+        .collect();
+    (placed, grid.columns)
 }
 
 /// 行ごとの、置いたセルの番号（`placed` の並びのまま）と、前の行から続く rowspan に
