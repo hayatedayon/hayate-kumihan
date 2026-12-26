@@ -33,6 +33,7 @@ use crate::html::{Block, ElemId, ElemRef, ElemTable, Inline};
 use crate::location::{CharOffset, TextRange};
 use crate::whitespace;
 use crate::{FontAlias, Hyphenation, LayoutSettings, PageSide, WritingMode};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -101,6 +102,8 @@ pub(crate) use image_decode::{
     decode_inline_svg, decode_pixels, decode_raster, exif_orientation, image_handle, raster_size,
 };
 use math::math_item;
+#[cfg(test)]
+pub(crate) use math::{FORCE_BREAKS, WHOLE_PAGE};
 use shaper::Shaper;
 use svg::{
     build_svg_font_db, svg_font_emphasis, svg_font_families, svg_has_text, SvgBookImages,
@@ -353,7 +356,8 @@ enum Item {
     },
     /// Alignment change at a block boundary inside a merged
     /// multi-column segment; consumed by the line breaker.
-    AlignChange(TextAlign),
+    /// 行の揃えを変える。2 つ目が真の間は、段落の最後の行もこの揃えにする（独立した行の式）。
+    AlignChange(TextAlign, bool),
     /// First-line indent (kept at column/row start).
     Indent(f32),
     /// Margin space (dropped at column/row start).
@@ -381,6 +385,39 @@ struct MathExtra {
     scale: f32,
     /// 縮めても行に入らないときに、式の代わりに置く本文の字。
     fallback: Vec<Item>,
+    /// 行を分けられる所（`x` の小さい順）。
+    breaks: Vec<MathBreak>,
+    /// 1 つの式を割った一部。
+    split: bool,
+    /// 前の区切りの続き。前の区切りと同じ行には置かず、行の頭に来ても行頭の禁則を掛けない。
+    continues: bool,
+    /// 行は分けても、ページは分けない式（本文の範囲を区切りごとに分けられない式）。
+    whole_page: bool,
+    /// 画面の行の長さに合わせて縮めた倍率。次の行へ送ったときに、戻してそこで合わせ直す。
+    unshrunk: Option<f32>,
+}
+
+/// 式を分けられる所の種類。関係の記号を先に、二項の演算子、区切りの順に選ぶ。
+/// 今は作る所が無く、分ける候補は空。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
+enum MathBreakKind {
+    /// 幅に関係なく分ける。
+    Forced,
+    Relation,
+    Binary,
+    Separator,
+}
+
+/// 式を分けられる 1 つの所。そこより前の幅と、字形と矩形の数を持つ。
+#[derive(Clone, Copy, Debug)]
+struct MathBreak {
+    x: f32,
+    glyphs: usize,
+    rects: usize,
+    kind: MathBreakKind,
+    /// 続きの行の字下げ。
+    indent: f32,
 }
 
 impl Item {
@@ -407,7 +444,7 @@ impl Item {
             | Item::Space(_)
             | Item::Break
             | Item::CellEnd { .. }
-            | Item::AlignChange(_)
+            | Item::AlignChange(..)
             | Item::Rule { .. }
             | Item::InlineImage { .. } => {}
         }
@@ -422,6 +459,27 @@ impl Item {
                 f(glyph);
             }
         });
+    }
+
+    /// 行を分けられない所のうち、いちばん長い幅。式でない項目は送り。
+    fn min_width(&self) -> f32 {
+        match self {
+            Item::Math {
+                advance,
+                width,
+                extra,
+                ..
+            } if !extra.breaks.is_empty() => {
+                let mut start = 0.0;
+                let mut longest = 0.0f32;
+                for x in extra.breaks.iter().map(|b| b.x).chain([*width]) {
+                    longest = longest.max(x - start);
+                    start = x;
+                }
+                longest.min(*advance)
+            }
+            _ => self.advance(),
+        }
     }
 
     /// 項目の先頭の字形（字形を持つ項目だけ）。
@@ -496,7 +554,7 @@ impl Item {
                     0.0
                 }
             }
-            Item::Break | Item::CellEnd { .. } | Item::AlignChange(_) | Item::Rule { .. } => 0.0,
+            Item::Break | Item::CellEnd { .. } | Item::AlignChange(..) | Item::Rule { .. } => 0.0,
         }
     }
     fn first_char(&self) -> Option<char> {
@@ -531,6 +589,9 @@ impl Item {
     /// 付いているので調べない（ドイツ語の `„Hallo“` は、閉じに `“` を使う）。表が働くのは、
     /// 和文の字の間の、1 字だけの引用符である。
     fn kinsoku_head_char(&self) -> Option<char> {
+        if matches!(self, Item::Math { extra, .. } if extra.continues) {
+            return None;
+        }
         self.first_visible_char()
             .filter(|&c| !(matches!(self, Item::Sideways(_)) && is_word_joiner(c)))
     }
@@ -1978,6 +2039,15 @@ fn to_plain_positions(items: &mut [Item], base: usize, flags: &[CharSource]) {
     }
 }
 
+/// 行に何か見えるものを置く項目か（字下げ・空き・揃えの指定と、空白の字でない）。
+fn shows_something(item: &Item) -> bool {
+    match item {
+        Item::Indent(_) | Item::Space(_) | Item::AlignChange(..) => false,
+        Item::Glyph(g) => g.ch != ' ',
+        _ => true,
+    }
+}
+
 /// `items` の本文の字を、`start..end` の範囲に収める。組む文字列が元の本文より長いとき
 /// （数式の組み、引用符の差し替え）に、後ろの本文の位置にはみ出さないようにする。
 fn keep_within(items: &mut [Item], start: usize, end: usize) {
@@ -2001,31 +2071,46 @@ fn keep_within(items: &mut [Item], start: usize, end: usize) {
 fn settle_ranges(items: &mut [Item]) {
     let mut cluster: Option<(u32, u16)> = None;
     for item in items {
-        item.for_each_glyph_mut(|g| {
-            let (start, len) = (g.char_offset, g.char_len);
-            if g.annotation {
-                return;
+        // 式の代わりに置く本文の字は、式の字形と同じ所に置くもう 1 つの並び。式の手前の
+        // まとまりから続けて決め、式の字形とはつなげない。
+        if let Item::Math { glyphs, extra, .. } = item {
+            let mut before = cluster;
+            for item in &mut extra.fallback {
+                item.for_each_glyph_mut(|g| settle_range(&mut before, g));
             }
-            // 位置を直すときに印を付けた字形（増えた字）は、直前のまとまりの続き。
-            let grown = len == 0 && g.flags.continues_cluster();
-            let same_start = len > 0 && cluster.is_some_and(|(at, _)| at == start);
-            if !grown && !same_start {
-                if len > 0 {
-                    cluster = Some((start, len));
-                }
-                return;
+            for (glyph, ..) in glyphs {
+                settle_range(&mut cluster, glyph);
             }
-            if same_start {
-                g.char_offset = start.saturating_add(u32::from(len));
-                g.char_len = 0;
-                g.flags.set_continues_cluster();
-                g.flags.set_held();
-            }
-            if let (Some((at, len)), Some(mark)) = (cluster, g.emphasis_mut()) {
-                mark.char_offset = at;
-                mark.char_len = len;
-            }
-        });
+            continue;
+        }
+        item.for_each_glyph_mut(|g| settle_range(&mut cluster, g));
+    }
+}
+
+/// [`settle_ranges`] の 1 字分。`cluster` は直前のまとまりの位置と長さ。
+fn settle_range(cluster: &mut Option<(u32, u16)>, g: &mut Glyph) {
+    let (start, len) = (g.char_offset, g.char_len);
+    if g.annotation {
+        return;
+    }
+    // 位置を直すときに印を付けた字形（増えた字）は、直前のまとまりの続き。
+    let grown = len == 0 && g.flags.continues_cluster();
+    let same_start = len > 0 && cluster.is_some_and(|(at, _)| at == start);
+    if !grown && !same_start {
+        if len > 0 {
+            *cluster = Some((start, len));
+        }
+        return;
+    }
+    if same_start {
+        g.char_offset = start.saturating_add(u32::from(len));
+        g.char_len = 0;
+        g.flags.set_continues_cluster();
+        g.flags.set_held();
+    }
+    if let (Some((at, len)), Some(mark)) = (*cluster, g.emphasis_mut()) {
+        mark.char_offset = at;
+        mark.char_len = len;
     }
 }
 
@@ -5843,6 +5928,21 @@ impl TextFloatPlanner {
     }
 }
 
+/// ブロックの行の揃え。右から左のブロックは、行の始まりが右（縦組みは下）になる。
+fn flow_align(style: &ComputedStyle, vertical: bool) -> TextAlign {
+    if !style.direction_rtl {
+        return style.text_align;
+    }
+    // RTL: inline start is the right edge (horizontal) / bottom (vertical-rl is
+    // already right-to-left across columns; within a column start stays top).
+    match style.text_align {
+        TextAlign::Start if !vertical => TextAlign::End,
+        TextAlign::End if !vertical => TextAlign::Start,
+        TextAlign::Justify if !vertical => TextAlign::JustifyLastEnd,
+        other => other,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn chapter_segments(
     shaper: &mut Shaper,
@@ -6044,6 +6144,8 @@ fn chapter_segments(
         if block.tag != "li" {
             ol_counter = 0;
         }
+        // 行頭の印の項目の数。
+        let mut marker_items = 0;
         if block.tag == "li" && block_style.display != Display::Contents {
             // List marker (not part of plain text / search).
             let marker_style = if !has_marker {
@@ -6127,6 +6229,7 @@ fn chapter_segments(
                     items.push(Item::Glyph(g));
                 }
             }
+            marker_items = items.len();
         }
 
         // Background/border do not inherit in CSS, but a blockquote
@@ -6358,20 +6461,7 @@ fn chapter_segments(
             if meaningful {
                 segments.push(Segment::Text {
                     items: std::mem::take(items),
-                    align: if block_style.direction_rtl {
-                        // RTL: inline start is the right edge
-                        // (horizontal) / bottom (vertical-rl is
-                        // already right-to-left across columns;
-                        // within a column start stays top).
-                        match block_style.text_align {
-                            TextAlign::Start if !vertical => TextAlign::End,
-                            TextAlign::End if !vertical => TextAlign::Start,
-                            TextAlign::Justify if !vertical => TextAlign::JustifyLastEnd,
-                            other => other,
-                        }
-                    } else {
-                        block_style.text_align
-                    },
+                    align: flow_align(&block_style, vertical),
                     chapter,
                     background: block_background,
                     border: block_border,
@@ -7044,9 +7134,10 @@ fn chapter_segments(
                     markup,
                     text,
                     ctx,
+                    elem,
                     char_offset,
                 } => {
-                    let style = resolve_cached(
+                    let mut style = resolve_cached(
                         &mut style_cache,
                         elems,
                         css,
@@ -7054,6 +7145,30 @@ fn chapter_segments(
                         &root_default,
                         ctx.elem,
                     );
+                    // `math` 要素の指定で読むのは、字の大きさ・色・字体・表示するかどうかだけ。
+                    // 余白・枠・背景などは読まない。
+                    let mut block_set = false;
+                    if let Some(elem) = elem {
+                        let own = resolve_cached(
+                            &mut style_cache,
+                            elems,
+                            css,
+                            resolve_ctx,
+                            &root_default,
+                            *elem,
+                        );
+                        if formula_is_removed(&own) {
+                            continue;
+                        }
+                        block_set = own.display == crate::css::Display::Block;
+                        let mut merged = (*style).clone();
+                        merged.font_size = own.font_size;
+                        merged.font_family = own.font_family.clone();
+                        merged.color = own.color;
+                        merged.color_set = own.color_set;
+                        merged.visibility_hidden = own.visibility_hidden;
+                        style = merged.into();
+                    }
                     let mut run = RunStyle::from_computed(&style, settings, font_aliases);
                     // 見えない字は押せないようにする。
                     run.link = ctx
@@ -7075,26 +7190,59 @@ fn chapter_segments(
                         geometry.content_height()
                     };
                     let max_block = across.max(style.font_size);
+                    // `display="block"` の式は、前後で行を改めて、中央に置く。
+                    let mut beside_marker = false;
+                    let block_math = block_set || crate::html::math_is_block(markup);
+                    if block_math {
+                        let start = items
+                            .iter()
+                            .rposition(|i| matches!(i, Item::Break))
+                            .map_or(0, |p| p + 1);
+                        let text_before = items[start..].iter().any(shows_something);
+                        // 箇条書きの行頭の印だけが前にある式は、行を改めずに印の横に置く。
+                        // `list-style: none` で印の字が無ければ、中央に置く。
+                        beside_marker = start == 0
+                            && items[..marker_items].iter().any(shows_something)
+                            && items[marker_items..].iter().all(|i| !shows_something(i));
+                        // 段落の頭の式には、字下げを掛けない。
+                        if !text_before {
+                            let mut i = 0;
+                            items.retain(|item| {
+                                i += 1;
+                                i <= start || !matches!(item, Item::Indent(_))
+                            });
+                        }
+                        if !beside_marker {
+                            items.push(Item::AlignChange(TextAlign::Center, true));
+                        }
+                    }
                     let from = items.len();
                     // 式を組めないときと、行に入らないときは、本文の形の字を置く。
                     let mut plain = Vec::new();
                     // 式の本文の形は空白の無い長い語になるので、どこでも折り返せるようにする。
                     let mut wrapping = run.clone();
-                    if vertical {
+                    let replaced = crate::html::is_replaced_math(markup);
+                    if !replaced {
                         wrapping.overflow_wrap = crate::css::OverflowWrap::Anywhere;
+                    }
+                    // `alttext` の改行とタブは、空白として置く。本文の位置は元の字で数える。
+                    let shown = match replaced && text.contains(is_dropped_from_plain) {
+                        true => Cow::Owned(text.replace(is_dropped_from_plain, " ")),
+                        false => Cow::Borrowed(text.as_str()),
+                    };
+                    if vertical {
                         push_vertical_text(
                             shaper,
-                            text,
+                            &shown,
                             style.font_size,
                             &wrapping,
                             *char_offset,
                             &mut plain,
                         );
                     } else {
-                        wrapping.break_all = true;
                         push_horizontal_text(
                             shaper,
-                            text,
+                            &shown,
                             style.font_size,
                             &wrapping,
                             *char_offset,
@@ -7105,22 +7253,26 @@ fn chapter_segments(
                         let flags = plain_flags(text, &[]);
                         to_plain_positions(&mut plain, *char_offset, &flags);
                     }
-                    match math_item(
-                        markup,
-                        style.font_size,
-                        vertical,
-                        (max_length, max_block),
-                        shaper,
-                        (
-                            &run,
-                            if style.visibility_hidden {
-                                0.0
-                            } else {
-                                style.opacity.clamp(0.0, 1.0)
-                            },
-                        ),
-                        *char_offset,
-                    ) {
+                    // 字で置くと決まっている式は、組まない。
+                    let formula = (!crate::html::is_replaced_math(markup)).then_some(markup);
+                    match formula.and_then(|markup| {
+                        math_item(
+                            markup,
+                            style.font_size,
+                            vertical,
+                            (max_length, max_block),
+                            shaper,
+                            (
+                                &run,
+                                if style.visibility_hidden {
+                                    0.0
+                                } else {
+                                    style.opacity.clamp(0.0, 1.0)
+                                },
+                            ),
+                            *char_offset,
+                        )
+                    }) {
                         Some(mut item) => {
                             if let Item::Math { extra, .. } = &mut item {
                                 extra.fallback = plain;
@@ -7131,6 +7283,14 @@ fn chapter_segments(
                     }
                     // 数式の組みは、本文の形（`(a)/(b)` など）と字の数が違うことがある。
                     keep_within(&mut items[from..], *char_offset, range.end().get());
+                    if block_math {
+                        let flow = flow_align(&block_style, vertical);
+                        if beside_marker {
+                            // 前で改めていないので、式の後ろで改めるための区切りを置く。
+                            items.push(Item::AlignChange(flow, true));
+                        }
+                        items.push(Item::AlignChange(flow, false));
+                    }
                 }
                 Inline::Image { .. } | Inline::Svg { .. } => {
                     let (src, outside, alt, ctx) = match inline {
@@ -7525,6 +7685,8 @@ struct Line {
     align: TextAlign,
     /// `text-justify: inter-character`: 両端揃えで、keep-all の語の中も空ける。
     inter_character: bool,
+    /// 次の行と同じページに置く（ページを分けない式の途中）。
+    holds_next: bool,
 }
 
 /// 行分けに効く指定。箱の飾りの有無によらず、どの段落にも渡す（飾りの箱を作らずに済ませる小さな値）。
@@ -7582,15 +7744,29 @@ impl BreakStyle {
 
 /// Incremental line breaker: yields one column/row at a time so the
 /// caller can vary `max_len` per line (float wrap-around).
+///
+/// `Clone` は、ページを分けない式の先読みだけが使う（組の最初の行で 1 回）。写すのは
+/// `pending` と `carry` の項目で、段落の項目は借りたまま。
+#[derive(Clone)]
 struct LineBreaker<'a> {
-    /// 式を本文の字に置き換えるときだけ写す。
-    items: std::borrow::Cow<'a, [Item]>,
+    items: &'a [Item],
+    /// `items[pos]` の前に読む項目（分けた式や、置き換えた本文の字）。`pending_pos` より後ろが残り。
+    pending: Vec<Item>,
+    pending_pos: usize,
+    /// 直前に読んだ項目が空き。
+    after_space: bool,
     /// 式を収める長さ。`None` は今の行の長さ（`text-wrap` で行を狭めて試すときに指定する）。
     formula_len: Option<f32>,
+    /// 回り込みの無い行の長さ。回り込みで狭い行にいるときだけ指定する。
+    full_len: Option<f32>,
+    /// 直前に返した行は、式を回り込みの下へ送るために空けた行。
+    skipped: bool,
     pos: usize,
     carry: Vec<Item>,
     align: TextAlign,
-    pending_align: Option<TextAlign>,
+    pending_align: Option<(TextAlign, bool)>,
+    /// 段落の最後の行も `align` で揃える。
+    align_every_line: bool,
     /// `line-break`: strict / loose / anywhere.
     line_break: LineBreak,
     /// `hanging-punctuation`: allow punctuation to hang.
@@ -7668,8 +7844,14 @@ impl<'a> LineBreaker<'a> {
 
     fn with_align(items: &'a [Item], align: TextAlign) -> Self {
         Self {
-            items: std::borrow::Cow::Borrowed(items),
+            items,
+            pending: Vec::new(),
+            pending_pos: 0,
+            after_space: false,
+            align_every_line: false,
             formula_len: None,
+            full_len: None,
+            skipped: false,
             pos: 0,
             carry: Vec::new(),
             align,
@@ -7768,11 +7950,9 @@ impl<'a> LineBreaker<'a> {
         // ハイフンの前では切らない。次の行の頭に来るハイフンは、この行の末尾へ戻す。
         if matches!(self.carry.first(), Some(Item::Hyphen { .. })) {
             line.push(self.carry.remove(0));
-        } else if self.carry.is_empty()
-            && matches!(self.items.get(self.pos), Some(Item::Hyphen { .. }))
-        {
-            line.push(self.items[self.pos].clone());
-            self.pos += 1;
+        } else if self.carry.is_empty() && matches!(self.rest().next(), Some(Item::Hyphen { .. })) {
+            line.extend(self.rest().next().cloned());
+            self.consume();
         }
         if !matches!(line.last(), Some(Item::Hyphen { active: false, .. })) {
             return;
@@ -7785,13 +7965,7 @@ impl<'a> LineBreaker<'a> {
         };
         let mid_word = match self.carry.first() {
             Some(next) => letter(next),
-            None => {
-                self.items.get(self.pos).is_some_and(letter)
-                    && !matches!(
-                        self.pos.checked_sub(1).and_then(|i| self.items.get(i)),
-                        Some(Item::Space(_))
-                    )
-            }
+            None => self.rest().next().is_some_and(letter) && !self.after_space,
         };
         if !mid_word {
             return;
@@ -7858,7 +8032,7 @@ impl<'a> LineBreaker<'a> {
             self.settle_hyphen(&mut items);
         }
         self.settle_line_edges(&mut items);
-        let align = if ends_paragraph {
+        let align = if ends_paragraph && !self.align_every_line {
             self.align_last.unwrap_or(match self.align {
                 TextAlign::JustifyLastEnd => TextAlign::End,
                 other => other,
@@ -7866,16 +8040,53 @@ impl<'a> LineBreaker<'a> {
         } else {
             self.align
         };
+        let holds_next = matches!(
+            self.carry.first().or_else(|| self.rest().next()),
+            Some(Item::Math { extra, .. }) if extra.continues && extra.whole_page
+        );
         let line = Line {
             items,
             ends_paragraph,
             align,
             inter_character: self.inter_character,
+            holds_next,
         };
-        if let Some(next) = self.pending_align.take() {
+        if let Some((next, every_line)) = self.pending_align.take() {
             self.align = next;
+            self.align_every_line = every_line;
         }
         line
+    }
+
+    /// まだ読んでいない項目。
+    fn rest(&self) -> impl Iterator<Item = &Item> {
+        self.pending[self.pending_pos..]
+            .iter()
+            .chain(&self.items[self.pos..])
+    }
+
+    /// 次の項目を読んだことにする。
+    fn consume(&mut self) {
+        let space = matches!(self.rest().next(), Some(Item::Space(_)));
+        self.after_space = space;
+        if self.pending_pos < self.pending.len() {
+            self.pending_pos += 1;
+        } else {
+            self.pos += 1;
+        }
+    }
+
+    /// 次の項目を `with` に置き換える。かかる時間は、置き換える項目の数と残りの `pending` の数。
+    fn replace_next(&mut self, with: impl IntoIterator<Item = Item>) {
+        if self.pending_pos < self.pending.len() {
+            self.pending
+                .splice(self.pending_pos..=self.pending_pos, with);
+        } else {
+            self.pos += 1;
+            self.pending.clear();
+            self.pending_pos = 0;
+            self.pending.extend(with);
+        }
     }
 
     /// 次に置く式に使える長さ。行にあるのが字下げ・空き・始め括弧だけのときは、その分を引く
@@ -7886,10 +8097,104 @@ impl<'a> LineBreaker<'a> {
             matches!(i, Item::Indent(_) | Item::Space(_))
                 || i.kinsoku_tail_char().is_some_and(end_prohibited)
         };
-        if !matches!(self.items.get(self.pos), Some(Item::Math { .. })) || !line.iter().all(leads) {
+        if !matches!(self.rest().next(), Some(Item::Math { .. })) || !line.iter().all(leads) {
             return len;
         }
         len - line.iter().map(Item::advance).sum::<f32>()
+    }
+
+    /// 回り込みで狭くなった行の残りに入らないが、回り込みの無い行には丸ごと入る、
+    /// 分けられる式か。行に何も無ければ、空の行を置いて回り込みの下へ進む。
+    fn moves_past_float(&self, item: &Item, line: &[Item], max_len: f32) -> bool {
+        let Item::Math { advance, extra, .. } = item else {
+            return false;
+        };
+        let Some(full) = self.full_len.filter(|&full| full > max_len + 0.5) else {
+            return false;
+        };
+        let used: f32 = line.iter().map(Item::advance).sum();
+        let forced = extra.breaks.iter().any(|b| b.kind == MathBreakKind::Forced);
+        !self.nowrap
+            && !extra.continues
+            && !forced
+            && !extra.breaks.is_empty()
+            && *advance > max_len - used
+            && *advance <= full
+    }
+
+    /// 次の項目の式を取り出す。`replace_next` で置き換える。
+    fn take_math(&mut self) -> Item {
+        match self.pending.get_mut(self.pending_pos) {
+            Some(item) => std::mem::replace(item, Item::Break),
+            // 段落の項目は借りているので、最初に割るときだけ写す。
+            None => match &self.items[self.pos] {
+                Item::Math {
+                    glyphs,
+                    baseline_size,
+                    extra,
+                    width,
+                    ascent,
+                    height,
+                    advance,
+                    cross,
+                    sideways,
+                } => Item::Math {
+                    glyphs: glyphs.clone(),
+                    baseline_size: *baseline_size,
+                    extra: Box::new(MathExtra {
+                        rects: extra.rects.clone(),
+                        scale: extra.scale,
+                        fallback: Vec::new(),
+                        breaks: extra.breaks.clone(),
+                        split: extra.split,
+                        continues: extra.continues,
+                        whole_page: extra.whole_page,
+                        unshrunk: extra.unshrunk,
+                    }),
+                    width: *width,
+                    ascent: *ascent,
+                    height: *height,
+                    advance: *advance,
+                    cross: *cross,
+                    sideways: *sideways,
+                },
+                item => item.clone(),
+            },
+        }
+    }
+
+    /// 式を分ける所を選ぶ。`rest` は行の残り、`room` は式に使える行の全長、`at_head` は行に式より
+    /// 前の字が無いこと。分けるのは、必ず分ける所と、行の全長より長い式だけ。
+    fn math_cut(item: &Item, rest: f32, room: f32, at_head: bool) -> Option<usize> {
+        let Item::Math { advance, extra, .. } = item else {
+            return None;
+        };
+        let breaks = &extra.breaks;
+        let fits = |b: &MathBreak| b.x <= rest;
+        let forced = breaks
+            .iter()
+            .position(|b| b.kind == MathBreakKind::Forced)
+            .filter(|&k| fits(&breaks[k]));
+        if forced.is_some() {
+            return forced;
+        }
+        if *advance <= room {
+            return None;
+        }
+        let kinds = [
+            MathBreakKind::Relation,
+            MathBreakKind::Binary,
+            MathBreakKind::Separator,
+        ];
+        let last = |kind| breaks.iter().rposition(|b| b.kind == kind && fits(b));
+        // 行の半分より手前でしか分けられない種類は、半分より後ろで分けられる次の種類に譲る。
+        kinds
+            .into_iter()
+            .filter_map(last)
+            .find(|&k| breaks[k].x >= rest * 0.5)
+            .or_else(|| kinds.into_iter().find_map(last))
+            // 行の頭でも入る所が無ければ、最初の所で分けて、その区間だけを縮める。
+            .or_else(|| (at_head && !breaks.is_empty()).then_some(0))
     }
 
     fn next_line(&mut self, max_len: f32) -> Option<Line> {
@@ -7899,6 +8204,20 @@ impl<'a> LineBreaker<'a> {
         }
         self.max_len = max_len;
         let mut line: Vec<Item> = std::mem::take(&mut self.carry);
+        // 前の行から送った式は、この行の長さに合わせて置き直す。
+        if let Some(at) = line.iter().position(|i| matches!(i, Item::Math { .. })) {
+            let again = line.split_off(at).into_iter().map(|mut item| {
+                if let Item::Math { extra, .. } = &mut item {
+                    if let Some(factor) = extra.unshrunk.take() {
+                        scale_math(&mut item, factor.recip());
+                    }
+                }
+                item
+            });
+            let unread = self.pending.split_off(self.pending_pos);
+            self.pending = again.chain(unread).collect();
+            self.pending_pos = 0;
+        }
         let mut used: f32 = line.iter().map(|i| i.advance()).sum();
         if !self.nowrap && used > max_len {
             // The rest of a word split on the previous line is still wider than a line.
@@ -7940,19 +8259,35 @@ impl<'a> LineBreaker<'a> {
                 }
             }
         }
-        while self.pos < self.items.len() {
-            let item = &self.items[self.pos];
+        loop {
+            let item: &Item = match self.pending.get(self.pending_pos) {
+                Some(item) => item,
+                None => match self.items.get(self.pos) {
+                    Some(item) => item,
+                    None => break,
+                },
+            };
             match item {
-                Item::AlignChange(next) => {
-                    let next = *next;
-                    self.pos += 1;
+                Item::AlignChange(next, every_line) => {
+                    let (next, every_line) = (*next, *every_line);
+                    // 独立した行の式の前後では、行を改める。
+                    if (every_line || self.align_every_line)
+                        && line
+                            .iter()
+                            .any(|i| !matches!(i, Item::Indent(_) | Item::Space(_)))
+                    {
+                        trim_trailing_spaces(&mut line);
+                        return Some(self.finish(line, true));
+                    }
+                    self.consume();
                     if line
                         .iter()
                         .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)))
                     {
                         self.align = next;
+                        self.align_every_line = every_line;
                     } else {
-                        self.pending_align = Some(next);
+                        self.pending_align = Some((next, every_line));
                     }
                     continue;
                 }
@@ -7960,14 +8295,14 @@ impl<'a> LineBreaker<'a> {
                     // A forced break ends the line it is on, also an empty one:
                     // `<br/><br/>` and `<p><br/></p>` leave a blank line. The last break
                     // of the items only closes the block, so it adds no empty line.
-                    self.pos += 1;
-                    if !line.is_empty() || self.pos < self.items.len() {
+                    self.consume();
+                    if !line.is_empty() || self.rest().next().is_some() {
                         return Some(self.finish(line, true));
                     }
                     continue;
                 }
                 Item::Space(_) if line.is_empty() => {
-                    self.pos += 1;
+                    self.consume();
                     continue;
                 }
                 Item::Glyph(g)
@@ -7976,22 +8311,60 @@ impl<'a> LineBreaker<'a> {
                             .iter()
                             .all(|i| matches!(i, Item::Indent(_) | Item::Space(_))) =>
                 {
-                    self.pos += 1;
+                    self.consume();
                     continue;
                 }
                 _ => {}
             }
-            // 行より長い式は、行に収まる大きさに縮める。下限より小さくなる式は、本文の字に置き換える。
-            let room = self.formula_room(&line, max_len);
-            if let Item::Math { advance, extra, .. } = item {
-                if *advance > room
+            // 行より長い式は、分けられる所で分け、残りは行に収まる大きさに縮める。
+            // 下限より小さくなる式は、本文の字に置き換える。
+            let mut room = self.formula_room(&line, max_len);
+            // 回り込みで狭い行に、広い行なら丸ごと入る式は、割らずに次の行へ送る。
+            if self.moves_past_float(item, &line, max_len) {
+                trim_trailing_spaces(&mut line);
+                // 何も無い行は、段落の 1 行目に数えず、字下げを次の行へ持ち越す。
+                if !line.iter().any(shows_something) {
+                    self.carry = std::mem::take(&mut line);
+                    self.skipped = true;
+                }
+                return Some(self.finish(line, false));
+            }
+            if let Item::Math { extra, .. } = item {
+                let empty = line
+                    .iter()
+                    .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)));
+                if extra.continues && !empty {
+                    trim_trailing_spaces(&mut line);
+                    return Some(self.finish(line, false));
+                }
+                // 字下げが行の長さと同じほど大きいときは、式の行の字下げを取る。
+                if room <= 1.0 && empty && !line.is_empty() {
+                    line.clear();
+                    used = 0.0;
+                    room = self.formula_len.unwrap_or(max_len);
+                }
+                let longest = item.min_width();
+                if !extra.continues
+                    && longest > room
                     && room > 1.0
-                    && extra.scale * room / advance < math::MIN_FORMULA_SCALE
+                    && extra.scale * room / longest < math::MIN_FORMULA_SCALE
                     && !extra.fallback.is_empty()
                 {
                     let fallback = extra.fallback.clone();
-                    self.items.to_mut().splice(self.pos..=self.pos, fallback);
+                    self.replace_next(fallback);
                     continue;
+                }
+                let leads = line.iter().all(|i| {
+                    matches!(i, Item::Indent(_) | Item::Space(_))
+                        || i.kinsoku_tail_char().is_some_and(end_prohibited)
+                });
+                if !self.nowrap {
+                    if let Some(k) = Self::math_cut(item, max_len - used, room, leads) {
+                        let whole = self.take_math();
+                        let (head, tail) = split_math(whole, k);
+                        self.replace_next([head].into_iter().chain(tail));
+                        continue;
+                    }
                 }
             }
             // 行頭のルビは、前の行の字へ掛けない（その側は親文字の外に空ける）。
@@ -8017,11 +8390,18 @@ impl<'a> LineBreaker<'a> {
                     };
                     &unhung
                 }
-                Item::Math { advance, extra, .. } if *advance > room && room > 1.0 => {
+                Item::Math { advance, extra, .. }
+                    if *advance > room
+                        && room > 1.0
+                        && (extra.breaks.is_empty() || self.nowrap) =>
+                {
                     let factor = (room / advance).max(math::MIN_FORMULA_SCALE / extra.scale);
                     let mut shrunk = item.clone();
                     // 丸めの誤差で次の行へ送らないように、わずかに小さくする。
                     scale_math(&mut shrunk, factor * 0.99999);
+                    if let Item::Math { extra, .. } = &mut shrunk {
+                        extra.unshrunk = Some(factor * 0.99999);
+                    }
                     unhung = shrunk;
                     &unhung
                 }
@@ -8030,7 +8410,7 @@ impl<'a> LineBreaker<'a> {
             // 記号は親の字と同じ行に置く。
             if line.last().is_some_and(|last| item.attaches_to(last)) {
                 line.push(item.clone());
-                self.pos += 1;
+                self.consume();
                 continue;
             }
             let adv = item.advance();
@@ -8043,7 +8423,7 @@ impl<'a> LineBreaker<'a> {
                     {
                         let (head, tail) = split_word(glyphs, max_len - used);
                         line.push(Item::Sideways(head));
-                        self.pos += 1;
+                        self.consume();
                         if !tail.is_empty() {
                             self.carry = vec![Item::Sideways(tail)];
                         }
@@ -8056,8 +8436,8 @@ impl<'a> LineBreaker<'a> {
                 // 空きが長く続いても調べる数は増えない。次の行は頭の空きを読み飛ばすので、
                 // 同じ並びを先まで調べるのは 2 回まで。
                 let next = match item {
-                    Item::Space(_) => self.items[self.pos..]
-                        .iter()
+                    Item::Space(_) => self
+                        .rest()
                         .inspect(|_| {
                             #[cfg(test)]
                             SPACE_LOOKAHEAD_WORK.with(|c| c.set(c.get() + 1));
@@ -8116,7 +8496,7 @@ impl<'a> LineBreaker<'a> {
                                 hang: [0.0, hang[1]],
                             };
                             line.push(head);
-                            self.pos += 1;
+                            self.consume();
                             self.carry = vec![tail];
                             return Some(self.finish(line, false));
                         }
@@ -8147,10 +8527,10 @@ impl<'a> LineBreaker<'a> {
                     // 行頭に置けない字が続くときは、前の字ごと次の行へ送る。調べる数を限るのは、
                     // 長い並びを行のたびに読み直さないためで、超える並びは今までどおりに扱う。
                     // 親の字に重ねる記号と見えない字は、読み飛ばして次の字を見る。
-                    let followed = self.items[self.pos..]
-                        .windows(2)
+                    let followed = self
+                        .rest()
+                        .zip(self.rest().skip(1))
                         .take(HANGING_RUN_LOOKAHEAD)
-                        .map(|pair| (&pair[0], &pair[1]))
                         .filter(|(previous, i)| !i.is_unseen() && !i.attaches_to(previous))
                         .map(|(_, i)| i)
                         .map_while(|i| i.kinsoku_head_char().filter(|&c| prohibited(c)))
@@ -8165,20 +8545,22 @@ impl<'a> LineBreaker<'a> {
                         // any following head-prohibited run on
                         // this line, past the edge if needed.
                         line.push(item.clone());
-                        self.pos += 1;
+                        self.consume();
                         // 行の外へ出す字の数は、先読みと同じ上限まで。
-                        let limit = self.pos + HANGING_RUN_LOOKAHEAD;
-                        while self.pos < self.items.len().min(limit)
-                            && (self.items[self.pos]
-                                .kinsoku_head_char()
-                                .map(prohibited)
-                                .unwrap_or(false)
-                                || line
-                                    .last()
-                                    .is_some_and(|last| self.items[self.pos].attaches_to(last)))
-                        {
-                            line.push(self.items[self.pos].clone());
-                            self.pos += 1;
+                        for _ in 0..HANGING_RUN_LOOKAHEAD {
+                            let next = self
+                                .rest()
+                                .next()
+                                .filter(|next| {
+                                    next.kinsoku_head_char().map(prohibited).unwrap_or(false)
+                                        || line.last().is_some_and(|last| next.attaches_to(last))
+                                })
+                                .cloned();
+                            let Some(next) = next else {
+                                break;
+                            };
+                            line.push(next);
+                            self.consume();
                         }
                         return Some(self.finish(line, false));
                     }
@@ -8207,14 +8589,14 @@ impl<'a> LineBreaker<'a> {
                 }
                 self.carry = moved;
                 if matches!(item, Item::Space(_)) {
-                    self.pos += 1;
+                    self.consume();
                 }
                 trim_trailing_spaces(&mut line);
                 return Some(self.finish(line, false));
             }
             used += adv;
             line.push(item.clone());
-            self.pos += 1;
+            self.consume();
         }
         trim_trailing_spaces(&mut line);
         if line.is_empty() {
@@ -9157,7 +9539,7 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: f
             }
             Item::Indent(px) | Item::Space(px) => y += px,
             // Hyphen points only exist in horizontal text.
-            Item::Hyphen { .. } | Item::AlignChange(_) | Item::Break | Item::CellEnd { .. } => {}
+            Item::Hyphen { .. } | Item::AlignChange(..) | Item::Break | Item::CellEnd { .. } => {}
         }
     }
     links.flush(page);
@@ -9383,7 +9765,7 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
                 )));
             }
             Item::Indent(px) | Item::Space(px) => x += px,
-            Item::AlignChange(_) | Item::Break | Item::CellEnd { .. } => {}
+            Item::AlignChange(..) | Item::Break | Item::CellEnd { .. } => {}
         }
     }
     links.flush(page);
@@ -9540,11 +9922,21 @@ struct TableRow {
 fn cell_content_len(cell: &TableCell) -> f32 {
     let mut best = 0.0f32;
     let mut segment = 0.0f32;
+    // 独立した行の式の中。
+    let mut own_line = false;
     for item in &cell.items {
         match item {
             Item::Break => {
                 best = best.max(segment);
                 segment = 0.0;
+            }
+            // 独立した行の式の前後は、行が分かれる。ほかの揃えの指定は分けない。
+            Item::AlignChange(_, every_line) => {
+                if *every_line || own_line {
+                    best = best.max(segment);
+                    segment = 0.0;
+                }
+                own_line = *every_line;
             }
             Item::Indent(_) | Item::Space(_) => {}
             other => segment += other.advance(),
@@ -9556,10 +9948,12 @@ fn cell_content_len(cell: &TableCell) -> f32 {
 /// Min-content length of a cell: the longest unbreakable unit
 /// (one glyph, one sideways word, one ruby base). Below this a
 /// column would clip content instead of wrapping it.
-fn cell_min_content_len(cell: &TableCell) -> f32 {
+/// 組にして、式を縮めない幅と、下限まで縮めた幅を返す。式の無いセルでは 2 つは同じ。
+fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
     // 折り返さない印でつながる項目は、合わせて 1 つ。長い並びは途中で切れるので、数える字は限る。
     const MAX_JOINED: usize = 1024;
     let mut best = 0.0f32;
+    let mut shrunk = 0.0f32;
     let mut run = 0.0f32;
     let mut count = 0usize;
     // 直前の字の項目との間の空き。つながる並びの中なら、並びの幅に含める。
@@ -9571,6 +9965,7 @@ fn cell_min_content_len(cell: &TableCell) -> f32 {
         // 語を分ける所で折り返す行には、ハイフンの幅も要る。
         if let Item::Hyphen { glyph, .. } = item {
             best = best.max(run + glyph.advance);
+            shrunk = shrunk.max(run + glyph.advance);
         }
         if matches!(item, Item::Indent(_) | Item::Space(_) | Item::Break) {
             continue;
@@ -9578,7 +9973,16 @@ fn cell_min_content_len(cell: &TableCell) -> f32 {
         // `anywhere` の字は、どこでも折り返せるものとして最小の幅を数える。
         if let Some(width) = anywhere_width(item) {
             best = best.max(width);
+            shrunk = shrunk.max(width);
             (run, count) = (0.0, 0);
+            continue;
+        }
+        if let Item::Math { extra, .. } = item {
+            // 式の幅は、分けられる区間の幅。
+            let width = item.min_width();
+            best = best.max(width);
+            shrunk = shrunk.max(width * (math::MIN_FORMULA_SCALE / extra.scale).min(1.0));
+            (run, count, space) = (0.0, 0, 0.0);
             continue;
         }
         let gap = std::mem::take(&mut space);
@@ -9590,8 +9994,9 @@ fn cell_min_content_len(cell: &TableCell) -> f32 {
             count = 1;
         }
         best = best.max(run);
+        shrunk = shrunk.max(run);
     }
-    best
+    (best, shrunk)
 }
 
 /// `overflow-wrap: anywhere` の本文の項目なら、その中の一番広い字の送り。
@@ -9611,6 +10016,10 @@ fn anywhere_width(item: &Item) -> Option<f32> {
 struct ColumnSpec {
     /// Floor: min-content (and CSS `min-width`).
     min: f32,
+    /// 式を下限まで縮めたときの `min`。式の無い列は `min` と同じ。
+    floor: f32,
+    /// 式の列を縮めないと入らない表で、式の無い列に残す幅。
+    comfort: f32,
     /// Ceiling: max-content (and CSS `max-width`).
     max: f32,
     /// CSS `width`, when the author asked for a size. It may
@@ -9618,6 +10027,74 @@ struct ColumnSpec {
     preferred: Option<f32>,
     /// CSS `max-width` ceiling, when set.
     cap: Option<f32>,
+}
+
+/// 式を縮めない幅では表が本文に入らないときの列の幅。式の無い列には読める幅（`comfort`）を
+/// 残し、式の列は入らない分だけ縮める。それでも入らなければ、下限の幅で分け直す。
+fn shrink_formula_columns(
+    specs: &[ColumnSpec],
+    mins: &[f32],
+    floors: &[f32],
+    targets: &[f32],
+    available: f32,
+) -> Vec<f32> {
+    let mut widths: Vec<f32> = specs
+        .iter()
+        .zip(mins)
+        .zip(floors)
+        .map(|((s, &min), &floor)| {
+            if floor < min {
+                floor
+            } else {
+                s.comfort.max(min)
+            }
+        })
+        .collect();
+    let rest = available - widths.iter().sum::<f32>();
+    if rest < 0.0 {
+        // 読める幅が少し足りないときは、下限との間から同じ割合で取る。
+        let low: f32 = floors.iter().sum();
+        if low <= available {
+            let over: f32 = widths.iter().zip(floors).map(|(w, f)| w - f).sum();
+            let share = (available - low) / over;
+            return widths
+                .iter()
+                .zip(floors)
+                .map(|(w, f)| f + (w - f) * share)
+                .collect();
+        }
+        let lowest: Vec<ColumnSpec> = specs
+            .iter()
+            .zip(floors)
+            .map(|(s, &floor)| ColumnSpec { min: floor, ..*s })
+            .collect();
+        return allocate_columns(&lowest, available);
+    }
+    // 先に式の列を縮めない幅へ近づけ、余りを望みの幅へ配る。
+    let grow = |widths: &mut [f32], want: &[f32], rest: f32| -> f32 {
+        let room: Vec<f32> = want
+            .iter()
+            .zip(widths.iter())
+            .map(|(t, w)| (t - w).max(0.0))
+            .collect();
+        let total: f32 = room.iter().sum();
+        let given = rest.min(total);
+        if total > 0.0 {
+            for (w, r) in widths.iter_mut().zip(&room) {
+                *w += given * r / total;
+            }
+        }
+        rest - given
+    };
+    let full: Vec<f32> = widths
+        .iter()
+        .zip(mins)
+        .zip(floors)
+        .map(|((&w, &min), &floor)| if floor < min { min } else { w })
+        .collect();
+    let left = grow(&mut widths, &full, rest);
+    grow(&mut widths, targets, left);
+    widths
 }
 
 /// Distribute `available` across columns honouring min/max:
@@ -9649,6 +10126,11 @@ fn allocate_columns(specs: &[ColumnSpec], available: f32) -> Vec<f32> {
         return targets;
     }
     let min_total: f32 = mins.iter().sum();
+    let floor_of = |(s, min): (&ColumnSpec, &f32)| s.floor.clamp(0.0, *min);
+    let floors: Vec<f32> = specs.iter().zip(&mins).map(floor_of).collect();
+    if min_total > available && floors != mins {
+        return shrink_formula_columns(specs, &mins, &floors, &targets, available);
+    }
     if min_total >= available {
         if min_total <= 0.0 {
             return vec![available / specs.len() as f32; specs.len()];
@@ -9709,6 +10191,29 @@ fn allocate_columns(specs: &[ColumnSpec], available: f32) -> Vec<f32> {
         .collect()
 }
 
+/// `columns` の `keep` を超える分から、合わせて `need` まで、超える分に比例して取る。
+/// 取った幅を返す。
+fn take_width(
+    widths: &mut [f32],
+    columns: &[usize],
+    keep: impl Fn(usize) -> f32,
+    need: f32,
+) -> f32 {
+    let slack: f32 = columns
+        .iter()
+        .map(|&c| (widths[c] - keep(c)).max(0.0))
+        .sum();
+    let take = need.min(slack);
+    if take <= 0.0 {
+        return 0.0;
+    }
+    for &c in columns {
+        let room = (widths[c] - keep(c)).max(0.0);
+        widths[c] -= take * room / slack;
+    }
+    take
+}
+
 /// Column specs from placed cells: single-span cells set the
 /// floor/ceiling/preferred of their column; colspan cells then
 /// widen their span when their min-content needs more than the
@@ -9728,6 +10233,8 @@ fn table_column_sizes(
     let mut specs = vec![
         ColumnSpec {
             min: base_font,
+            floor: base_font,
+            comfort: base_font,
             max: base_font * 2.0,
             preferred: None,
             cap: None,
@@ -9740,16 +10247,24 @@ fn table_column_sizes(
         }
         let pad = pad_of(pc.cell) * 2.0;
         let spec = &mut specs[pc.col];
-        spec.min = spec
-            .min
-            .max(cell_min_content_len(pc.cell) + pad)
-            .max(pc.cell.min_width.unwrap_or(0.0));
-        spec.max = spec.max.max(cell_content_len(pc.cell) + pad);
+        let asked = pc.cell.min_width.unwrap_or(0.0);
+        let (full, shrunk) = cell_min_content_len(pc.cell);
+        let content = cell_content_len(pc.cell) + pad;
+        spec.min = spec.min.max(full + pad).max(asked);
+        spec.floor = spec.floor.max(shrunk + pad).max(asked);
+        spec.max = spec.max.max(content);
+        spec.comfort = spec.comfort.max(content.min(base_font * 4.0 + pad));
         if pc.cell.max_width.is_some() {
             spec.cap = pc.cell.max_width;
         }
         if pc.cell.width.is_some() {
             spec.preferred = pc.cell.width;
+        }
+    }
+    // 字の列に残す幅は、書かれた幅と上限を超えない。
+    for spec in &mut specs {
+        for limit in [spec.cap, spec.preferred].into_iter().flatten() {
+            spec.comfort = spec.comfort.min(limit);
         }
     }
     let mut widths = allocate_columns(&specs, available);
@@ -9764,32 +10279,34 @@ fn table_column_sizes(
         if pc.cell.colspan <= 1 || pc.col + pc.cell.colspan > cols {
             continue;
         }
-        let need = cell_min_content_len(pc.cell) + pad_of(pc.cell) * 2.0;
-        let span: f32 = widths[pc.col..pc.col + pc.cell.colspan].iter().sum();
-        if need <= span {
-            continue;
-        }
-        let deficit = need - span;
-        let outside: Vec<usize> = (0..cols)
-            .filter(|c| *c < pc.col || *c >= pc.col + pc.cell.colspan)
-            .collect();
-        let slack: f32 = outside
-            .iter()
-            .map(|c| (widths[*c] - specs[*c].min).max(0.0))
-            .sum();
-        let take = deficit.min(slack);
-        if take <= 0.0 {
-            continue;
-        }
-        for c in &outside {
-            let room = (widths[*c] - specs[*c].min).max(0.0);
-            if slack > 0.0 {
-                widths[*c] -= take * room / slack;
+        let pad = pad_of(pc.cell) * 2.0;
+        let (full, shrunk) = cell_min_content_len(pc.cell);
+        let inside = pc.col..pc.col + pc.cell.colspan;
+        let outside: Vec<usize> = (0..cols).filter(|c| !inside.contains(c)).collect();
+        let per_column = 1.0 / pc.cell.colspan as f32;
+        // 式のあるセルは、表が本文に入るうちは縮めない。空いた幅を使い、次に範囲の外の列から、
+        // 読める幅を残して取る。
+        if full > shrunk {
+            let span: f32 = widths[inside.clone()].iter().sum();
+            let spare = (available - widths.iter().sum::<f32>()).max(0.0);
+            let grown = (full + pad - span).clamp(0.0, spare);
+            for w in &mut widths[inside.clone()] {
+                *w += grown * per_column;
+            }
+            let taken = take_width(
+                &mut widths,
+                &outside,
+                |c| specs[c].comfort.max(specs[c].min),
+                full + pad - span - grown,
+            );
+            for w in &mut widths[inside.clone()] {
+                *w += taken * per_column;
             }
         }
-        let per = take / pc.cell.colspan as f32;
-        for w in &mut widths[pc.col..pc.col + pc.cell.colspan] {
-            *w += per;
+        let span: f32 = widths[inside.clone()].iter().sum();
+        let taken = take_width(&mut widths, &outside, |c| specs[c].min, shrunk + pad - span);
+        for w in &mut widths[inside] {
+            *w += taken * per_column;
         }
     }
     widths
@@ -10224,7 +10741,7 @@ fn merge_multicol_segments(segments: Vec<Segment>) -> Vec<Segment> {
                 }),
             ) = (segment, out.last_mut())
             {
-                prev_items.push(Item::AlignChange(align));
+                prev_items.push(Item::AlignChange(align, false));
                 prev_items.extend(items);
             }
         } else {
@@ -10345,6 +10862,13 @@ impl Glyph {
     }
 }
 
+/// `math` 要素自身の指定で、式そのものを出さないか。組版のほかに、式を見えるか見ないかで
+/// 分ける所（検索や読み上げ）も、この決まりを使う。`visibility: collapse` は、表の行と列の
+/// ほかでは `hidden` と同じで、場所は残る。
+pub(crate) fn formula_is_removed(style: &ComputedStyle) -> bool {
+    style.display_none
+}
+
 /// 式の項目を `factor` 倍にする。
 fn scale_math(item: &mut Item, factor: f32) {
     let Item::Math {
@@ -10362,6 +10886,10 @@ fn scale_math(item: &mut Item, factor: f32) {
         return;
     };
     extra.scale *= factor;
+    for b in &mut extra.breaks {
+        b.x *= factor;
+        b.indent *= factor;
+    }
     for (g, x, y) in glyphs {
         g.scale(factor);
         *x *= factor;
@@ -10373,9 +10901,79 @@ fn scale_math(item: &mut Item, factor: f32) {
         r.w *= factor;
         r.h *= factor;
     }
-    for length in [baseline_size, width, ascent, height, advance, cross] {
+    for length in [width, advance] {
         *length *= factor;
     }
+    // 割った区切りは、式全体の基線と行の厚みを保つ。
+    if !extra.split {
+        for length in [baseline_size, ascent, height, cross] {
+            *length *= factor;
+        }
+    }
+}
+
+/// 式を `k` 番目の所で割る。2 つ目は残りの式で、続きの行の字下げの分だけ後ろへ寄せて置く。
+/// 中身は写さずに、後ろを切り出す。式でなければ、そのまま返す。
+fn split_math(mut item: Item, k: usize) -> (Item, Option<Item>) {
+    let Item::Math {
+        glyphs,
+        baseline_size,
+        extra,
+        width,
+        ascent,
+        height,
+        advance,
+        cross,
+        sideways,
+    } = &mut item
+    else {
+        return (item, None);
+    };
+    let at = extra.breaks[k];
+    let shift = at.x - at.indent;
+    let mut after = glyphs.split_off(at.glyphs);
+    glyphs.shrink_to_fit();
+    for (_, x, _) in &mut after {
+        *x -= shift;
+    }
+    let mut rects = extra.rects.split_off(at.rects);
+    extra.rects.shrink_to_fit();
+    for r in &mut rects {
+        r.x -= shift;
+    }
+    let mut breaks = extra.breaks.split_off(k + 1);
+    extra.breaks.truncate(k);
+    for b in &mut breaks {
+        b.x -= shift;
+        b.glyphs -= at.glyphs;
+        b.rects -= at.rects;
+    }
+    extra.fallback = Vec::new();
+    extra.split = true;
+    let rest = *width - shift;
+    let tail = Item::Math {
+        glyphs: after,
+        baseline_size: *baseline_size,
+        extra: Box::new(MathExtra {
+            rects,
+            scale: extra.scale,
+            fallback: Vec::new(),
+            breaks,
+            split: true,
+            continues: true,
+            whole_page: extra.whole_page,
+            unshrunk: None,
+        }),
+        width: rest,
+        ascent: *ascent,
+        height: *height,
+        advance: rest,
+        cross: *cross,
+        sideways: *sideways,
+    };
+    *width = at.x;
+    *advance = at.x;
+    (item, Some(tail))
 }
 
 fn content_inline_size(content: &BoxContent) -> f32 {
@@ -11321,7 +11919,12 @@ pub(crate) fn hidden_ranges_of(
             }
             let elem = inline.elem();
             let style = resolve_cached(&mut cache, &elems, &css, &resolve_ctx, &root_default, elem);
-            if !(replaced || style.display_none || style.visibility_hidden) {
+            // `math` 要素の指定で消える式は、組版と同じ判定で決める。
+            let removed = match inline {
+                Inline::Math { .. } => formula_is_removed(&style),
+                _ => style.display_none,
+            };
+            if !(replaced || removed || style.visibility_hidden) {
                 continue;
             }
             match ranges.last_mut() {
@@ -11403,7 +12006,7 @@ struct ChapterText<'a> {
     href: &'a str,
     xhtml: &'a str,
     /// 章が自分で読むシート。`None` は本全体の CSS で組む。
-    css: Option<std::borrow::Cow<'a, str>>,
+    css: Option<Cow<'a, str>>,
     /// 章が文書の初めから始まるか。1 つの文書を分けた 2 つ目より後の章は `false`。
     starts_document: bool,
 }
@@ -13181,43 +13784,68 @@ fn layout_chapters_inner(
                     // Cross-start padding inside the box.
                     let frag_start_cursor = cursor;
                     cursor += pad_cs;
+                    // ページを分けない式の組の途中の行。
+                    let mut held_group = false;
                     loop {
                         floats.retain(|f| f.start_line + f.span > line_no);
-                        let (max_len, offset) = if vertical {
-                            let off = floats
-                                .iter()
-                                .filter(|f| f.start_line <= line_no)
-                                .map(|f| f.offset)
-                                .fold(0.0, f32::max)
-                                .max(*hanging)
-                                + inset_start;
-                            ((full_len - off - inset_end).max(10.0), off + pad_is)
-                        } else {
-                            let left = floats
-                                .iter()
-                                .filter(|f| f.start_line <= line_no && f.side == Float::Left)
-                                .map(|f| f.offset)
-                                .fold(0.0, f32::max)
-                                .max(*hanging)
-                                + inset_start;
-                            let right = floats
-                                .iter()
-                                .filter(|f| f.start_line <= line_no && f.side == Float::Right)
-                                .map(|f| f.offset)
-                                .fold(0.0, f32::max)
-                                + inset_end;
-                            ((full_len - left - right).max(10.0), left + pad_is)
+                        // `at` 行目の、行の長さと行頭の位置。
+                        let room = |at: usize| {
+                            let widest = |side: Option<Float>| {
+                                floats
+                                    .iter()
+                                    .filter(|f| f.start_line <= at && f.start_line + f.span > at)
+                                    .filter(|f| side.is_none_or(|side| f.side == side))
+                                    .map(|f| f.offset)
+                                    .fold(0.0, f32::max)
+                            };
+                            if vertical {
+                                let off = widest(None).max(*hanging) + inset_start;
+                                ((full_len - off - inset_end).max(10.0), off + pad_is)
+                            } else {
+                                let left = widest(Some(Float::Left)).max(*hanging) + inset_start;
+                                let right = widest(Some(Float::Right)) + inset_end;
+                                ((full_len - left - right).max(10.0), left + pad_is)
+                            }
                         };
+                        let (max_len, offset) = room(line_no);
+                        breaker.full_len =
+                            Some((full_len - hanging.max(0.0) - inset_start - inset_end).max(10.0));
                         let Some(line) = breaker.next_line(max_len) else {
                             break;
                         };
                         let line_len: f32 = line.items.iter().map(|i| i.advance()).sum();
-                        let mut advance = line_cross_advance(&line, pitch);
-                        if *heading {
-                            advance = (advance / pitch).ceil() * pitch;
-                        }
+                        // 行を送る量。先読みも実際の行も同じ式で決める。
+                        let advance_of = |line: &Line| {
+                            let advance = line_cross_advance(line, pitch);
+                            if *heading {
+                                (advance / pitch).ceil() * pitch
+                            } else {
+                                advance
+                            }
+                        };
+                        let advance = advance_of(&line);
                         let cross_len = if vertical { text_w } else { text_h };
-                        if cursor > 0.0 && cursor + advance > cross_len + 0.5 {
+                        // ページを分けない式は、続きの行まで入らなければ、ここから次のページへ
+                        // 送る。1 ページより高いときは分ける。先を読むのは、組の最初の行で 1 回だけ。
+                        let mut need = advance;
+                        if line.holds_next && !held_group && cursor > 0.0 {
+                            let mut probe = breaker.clone();
+                            let mut held = true;
+                            let mut at = line_no;
+                            while held && need <= cross_len {
+                                at += 1;
+                                let Some(next) = probe.next_line(room(at).0) else {
+                                    break;
+                                };
+                                held = next.holds_next;
+                                need += advance_of(&next);
+                            }
+                            if need > cross_len {
+                                need = advance;
+                            }
+                        }
+                        held_group = line.holds_next;
+                        if cursor > 0.0 && cursor + need > cross_len + 0.5 {
                             if let Some(mut f) = frag.take() {
                                 f.end_cursor = cursor;
                                 // The page being closed lands at the end
@@ -13273,6 +13901,7 @@ fn layout_chapters_inner(
                                 ends_paragraph: line.ends_paragraph,
                                 align: line.align,
                                 inter_character: line.inter_character,
+                                holds_next: line.holds_next,
                             }
                         } else {
                             line
@@ -13285,7 +13914,7 @@ fn layout_chapters_inner(
                             let y_top = geo.top + cursor;
                             emit_row(&mut page, &line, y_top, geo.left + offset, advance, max_len);
                         }
-                        if first_line_pending {
+                        if first_line_pending && !std::mem::take(&mut breaker.skipped) {
                             first_line_pending = false;
                             if let Some(fl) = first_line.as_deref() {
                                 apply_first_line(&mut page.items[emit_start..], fl);
@@ -13882,6 +14511,8 @@ mod table_alloc_tests {
 
     fn spec(min: f32, max: f32, preferred: Option<f32>) -> ColumnSpec {
         ColumnSpec {
+            floor: min,
+            comfort: min,
             min,
             max,
             preferred,
@@ -13908,6 +14539,36 @@ mod table_alloc_tests {
         let widths = allocate_columns(&[spec(100.0, 200.0, None), spec(100.0, 200.0, None)], 100.0);
         assert_eq!(widths, vec![50.0, 50.0]);
         assert!(allocate_columns(&[], 100.0).is_empty());
+    }
+
+    /// 式の列は、表が本文に入るうちは縮めない。入らないときは、字の列に読める幅を残して、
+    /// 入らない分だけ縮める。
+    #[test]
+    fn a_formula_column_shrinks_only_when_the_table_does_not_fit() {
+        let formula = |full: f32| ColumnSpec {
+            floor: full * 0.3,
+            ..spec(full, full, None)
+        };
+        let text = ColumnSpec {
+            comfort: 80.0,
+            ..spec(20.0, 1000.0, None)
+        };
+        let widths = allocate_columns(&[formula(400.0), text], 500.0);
+        assert_eq!(widths, vec![400.0, 100.0]);
+        let widths = allocate_columns(&[formula(800.0), text], 500.0);
+        assert_eq!(widths, vec![420.0, 80.0]);
+        let widths = allocate_columns(&[formula(3000.0), text], 500.0);
+        assert!(widths.iter().sum::<f32>() <= 500.01 && widths[0] < 500.0);
+        // 少し足りないだけなら、字の列は読める幅から少しずつ狭くなる。
+        let wide = |full: f32| ColumnSpec {
+            floor: full * 0.3,
+            ..formula(full)
+        };
+        let widths = allocate_columns(&[wide(1400.0), text], 490.0);
+        assert!(
+            (widths[0] - 420.0).abs() < 0.01 && widths[1] > 60.0 && widths[1] < 80.0,
+            "{widths:?}"
+        );
     }
 }
 
@@ -14595,6 +15256,71 @@ mod glyph_tests {
             effects: None,
             z_index: 0,
         }
+    }
+
+    fn formula_item(width: f32) -> Item {
+        Item::Math {
+            glyphs: Vec::new(),
+            extra: Box::new(MathExtra {
+                rects: Vec::new(),
+                scale: 1.0,
+                fallback: Vec::new(),
+                breaks: Vec::new(),
+                split: false,
+                continues: false,
+                whole_page: false,
+                unshrunk: None,
+            }),
+            baseline_size: 21.0,
+            width,
+            ascent: 16.0,
+            height: 21.0,
+            advance: width,
+            cross: 21.0,
+            sideways: false,
+        }
+    }
+
+    /// 式の代わりに置く本文の字の範囲は、式の字形のまとまりとは別に決める。
+    #[test]
+    fn the_text_in_place_of_a_formula_keeps_its_own_ranges() {
+        let mut formula = formula_item(10.0);
+        if let Item::Math { glyphs, extra, .. } = &mut formula {
+            let at = |offset| {
+                let mut g = glyph('x', 10.0, false);
+                g.char_offset = offset;
+                g
+            };
+            // 根号のように、式の頭の位置を持つ字形が後ろにある。
+            glyphs.push((at(1), 0.0, 0.0));
+            glyphs.push((at(0), 0.0, 0.0));
+            extra.fallback = vec![Item::Glyph(at(0))];
+        }
+        let mut items = vec![formula];
+        settle_ranges(&mut items);
+        let Item::Math { extra, .. } = &items[0] else {
+            unreachable!()
+        };
+        let Item::Glyph(first) = &extra.fallback[0] else {
+            unreachable!()
+        };
+        assert_eq!((first.char_offset, first.char_len), (0, 1));
+    }
+
+    /// 次の行へ送った式は、その行の長さに合わせて置き直す。狭い行で縮めた分は、広い行では戻す。
+    #[test]
+    fn a_carried_formula_is_fitted_to_the_line_it_lands_on() {
+        let items = Vec::new();
+        let mut breaker = LineBreaker::new(&items);
+        breaker.carry = vec![formula_item(400.0), Item::Glyph(glyph('。', 10.0, false))];
+        let line = breaker.next_line(300.0).unwrap();
+        assert_eq!(line.items.len(), 2);
+        let width = line.items[0].advance();
+        assert!(width < 300.0, "{width}");
+
+        breaker.carry = vec![line.items[0].clone()];
+        let line = breaker.next_line(500.0).unwrap();
+        assert!((line.items[0].advance() - 400.0).abs() < 0.01);
     }
 
     fn hyphen_point() -> Item {

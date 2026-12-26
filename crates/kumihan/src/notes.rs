@@ -231,7 +231,7 @@ fn is_picture(inline: &Inline) -> bool {
     matches!(
         inline,
         Inline::Image { .. } | Inline::Svg { .. } | Inline::Math { .. }
-    )
+    ) && !matches!(inline, Inline::Math { markup, .. } if crate::html::is_replaced_math(markup))
 }
 
 /// 型のある注と、見えるものを何も持たない注の要素の id。
@@ -865,6 +865,8 @@ fn raw_references(book: &Book, parsed: &[ParsedChapter]) -> Vec<RawReference> {
                 let (label, ctx) = match inline {
                     Inline::Text { text, ctx, .. } => (text.clone(), ctx),
                     Inline::Ruby { base, ctx, .. } => (base.clone(), ctx),
+                    // 式は、字にした形を本文の字と同じに読む。
+                    Inline::Math { text, ctx, .. } => (text.clone(), ctx),
                     _ => continue,
                 };
                 let Some(href) = &ctx.link else { continue };
@@ -963,6 +965,8 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
                     let (label, ctx) = match inline {
                         Inline::Text { text, ctx, .. } => (text.clone(), ctx),
                         Inline::Ruby { base, ctx, .. } => (base.clone(), ctx),
+                        // 式は、字にした形を本文の字と同じに読む。
+                        Inline::Math { text, ctx, .. } => (text.clone(), ctx),
                         _ => continue,
                     };
                     let Some(href) = &ctx.link else { continue };

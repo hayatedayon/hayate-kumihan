@@ -38,6 +38,10 @@ mod consts {
     pub(super) const MAX_SCRIPT_PAIRS: usize = 64;
     /// 斜めの線と円を描く点の数の上限。
     pub(super) const MAX_DOTS: usize = 128;
+    /// 1 つの式が持つ、行を分ける候補の数の上限（1 つの式を割る回数も、これより多くならない）。
+    pub(super) const MAX_BREAKS: usize = 64;
+    /// 続きの行の字下げの上限（式の字の大きさに対する比）。
+    pub(super) const MAX_INDENT: f32 = 8.0;
     /// 1 つの式が斜めの線と円に使う点の数の上限。超える線は矩形 1 つで描く。
     pub(super) const MAX_FORMULA_DOTS: usize = 4096;
 }
@@ -2024,7 +2028,7 @@ pub(super) fn math_item(
     let truncated = typesetter.truncated;
     let used = dots - typesetter.dots;
     typesetter.shaper.math_dots -= used;
-    if truncated || (bx.glyphs.is_empty() && bx.rects.is_empty()) || bx.width <= 0.0 {
+    if truncated || bx.width <= 0.0 {
         return None;
     }
     // A formula too wide for a vertical column is set sideways
@@ -2068,6 +2072,25 @@ pub(super) fn math_item(
         Some((g, ..)) if !resized => g.font_size,
         _ => size,
     };
+    // 分ける候補を作る所はまだ無い。
+    #[cfg(not(test))]
+    let (breaks, whole_page) = (Vec::new(), false);
+    #[cfg(test)]
+    let (breaks, whole_page) = (
+        test_breaks(&bx.glyphs, &bx.rects, upright),
+        WHOLE_PAGE.with(std::cell::Cell::get),
+    );
+    let breaks = if breaks.is_empty() {
+        breaks
+    } else {
+        let glyphs: Vec<(f32, f32)> = bx
+            .glyphs
+            .iter()
+            .map(|(g, x, _)| (*x, x + g.advance))
+            .collect();
+        let rects: Vec<(f32, f32)> = bx.rects.iter().map(|r| (r.x, r.x + r.w)).collect();
+        checked_breaks(breaks, &glyphs, &rects, bx.width, size)
+    };
     Some(Item::Math {
         glyphs: bx.glyphs,
         baseline_size,
@@ -2075,6 +2098,11 @@ pub(super) fn math_item(
             rects: bx.rects,
             scale,
             fallback: Vec::new(),
+            breaks,
+            split: false,
+            continues: false,
+            whole_page,
+            unshrunk: None,
         }),
         width: bx.width,
         ascent: bx.ascent,
@@ -2083,6 +2111,194 @@ pub(super) fn math_item(
         cross,
         sideways,
     })
+}
+
+/// 分ける候補が、式の中の所を前から順に指し、字形と矩形を左右に分けているか。1 つでも
+/// 外れていれば、すべて捨てる。候補が多すぎるときは、種類の強いものから上限の数だけ残す。
+fn checked_breaks(
+    mut breaks: Vec<super::MathBreak>,
+    // 字形と矩形の、左端と右端。
+    glyphs: &[(f32, f32)],
+    rects: &[(f32, f32)],
+    width: f32,
+    size: f32,
+) -> Vec<super::MathBreak> {
+    if breaks.is_empty() {
+        return breaks;
+    }
+    // 丸めの誤差を許す幅。
+    const SLACK: f32 = 0.5;
+    let glyph_sides = Sides::new(glyphs);
+    let rect_sides = Sides::new(rects);
+    let mut last = (0.0f32, 0usize, 0usize);
+    let good = breaks.iter().all(|b| {
+        let next = b.x > last.0 && b.glyphs >= last.1 && b.rects >= last.2;
+        let inside = b.x < width && b.glyphs <= glyphs.len() && b.rects <= rects.len();
+        let indent = b.indent >= 0.0 && b.indent <= size * consts::MAX_INDENT;
+        last = (b.x, b.glyphs, b.rects);
+        next && inside
+            && indent
+            && glyph_sides.splits(b.glyphs, b.x, SLACK)
+            && rect_sides.splits(b.rects, b.x, SLACK)
+    });
+    if !good {
+        return Vec::new();
+    }
+    if breaks.len() > consts::MAX_BREAKS {
+        breaks.sort_by_key(|b| b.kind);
+        breaks.truncate(consts::MAX_BREAKS);
+        breaks.sort_by(|a, b| a.x.total_cmp(&b.x));
+    }
+    breaks
+}
+
+/// 番号で前後に分けたときの、前の組の右端と後ろの組の左端。
+struct Sides {
+    /// `right[n]` は前の `n` 個の右端。
+    right: Vec<f32>,
+    /// `left[n]` は `n` 番目より後ろの左端。
+    left: Vec<f32>,
+}
+
+impl Sides {
+    fn new(spans: &[(f32, f32)]) -> Sides {
+        let mut right = vec![f32::NEG_INFINITY];
+        for &(_, end) in spans {
+            right.push(right[right.len() - 1].max(end));
+        }
+        let mut left = vec![f32::INFINITY; spans.len() + 1];
+        for (i, &(start, _)) in spans.iter().enumerate().rev() {
+            left[i] = left[i + 1].min(start);
+        }
+        Sides { right, left }
+    }
+
+    fn splits(&self, n: usize, x: f32, slack: f32) -> bool {
+        self.right[n] <= x + slack && self.left[n] >= x - slack
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 立てると、試験の間の式は、行を分けてもページを分けない。
+    pub(crate) static WHOLE_PAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 立てると、試験の間、`=`・`+`・`,` の後ろに分ける候補を作る（`;` は必ず分ける）。
+    pub(crate) static FORCE_BREAKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn test_breaks(
+    glyphs: &[(Glyph, f32, f32)],
+    rects: &[MathRect],
+    upright: bool,
+) -> Vec<super::MathBreak> {
+    use super::{MathBreak, MathBreakKind};
+    if !FORCE_BREAKS.with(std::cell::Cell::get) || upright {
+        return Vec::new();
+    }
+    let mut breaks = Vec::new();
+    for (i, pair) in glyphs.windows(2).enumerate() {
+        let kind = match pair[0].0.ch {
+            '=' => MathBreakKind::Relation,
+            '+' => MathBreakKind::Binary,
+            ',' => MathBreakKind::Separator,
+            ';' => MathBreakKind::Forced,
+            _ => continue,
+        };
+        let x = pair[1].1;
+        breaks.push(MathBreak {
+            x,
+            glyphs: i + 1,
+            rects: rects.iter().filter(|r| r.x + r.w <= x + 0.5).count(),
+            kind,
+            indent: 0.0,
+        });
+    }
+    breaks
+}
+
+#[cfg(test)]
+mod break_tests {
+    use super::super::{MathBreak, MathBreakKind};
+    use super::{checked_breaks, consts};
+
+    fn at(x: f32, glyphs: usize, rects: usize, indent: f32) -> MathBreak {
+        MathBreak {
+            x,
+            glyphs,
+            rects,
+            kind: MathBreakKind::Binary,
+            indent,
+        }
+    }
+
+    /// 字形 4 個（幅 8、10 ずつ）と矩形 2 個（3 個目の字の下）の、幅 100 の式。
+    fn kept(breaks: &[MathBreak]) -> usize {
+        let glyphs: Vec<(f32, f32)> = (0..4)
+            .map(|i| i as f32 * 10.0)
+            .map(|x| (x, x + 8.0))
+            .collect();
+        let rects = [(20.0, 24.0), (24.0, 28.0)];
+        checked_breaks(breaks.to_vec(), &glyphs, &rects, 100.0, 16.0).len()
+    }
+
+    #[test]
+    fn breaks_out_of_order_or_outside_the_formula_are_all_dropped() {
+        assert_eq!(kept(&[at(10.0, 1, 0, 0.0), at(30.0, 3, 2, 5.0)]), 2);
+        for bad in [
+            [at(30.0, 3, 2, 0.0), at(10.0, 4, 2, 0.0)],
+            [at(10.0, 3, 0, 0.0), at(30.0, 2, 2, 0.0)],
+            [at(10.0, 1, 2, 0.0), at(30.0, 3, 1, 0.0)],
+            [at(10.0, 1, 0, 0.0), at(100.0, 4, 2, 0.0)],
+            [at(10.0, 1, 0, 0.0), at(30.0, 5, 2, 0.0)],
+            [at(10.0, 1, 0, 0.0), at(30.0, 3, 3, 0.0)],
+            [at(10.0, 1, 0, 0.0), at(30.0, 3, 2, -1.0)],
+            [at(10.0, 1, 0, 0.0), at(f32::NAN, 3, 2, 0.0)],
+            [
+                at(10.0, 1, 0, 0.0),
+                at(30.0, 3, 2, 16.0 * consts::MAX_INDENT + 1.0),
+            ],
+        ] {
+            assert_eq!(kept(&bad), 0, "{:?}", bad);
+        }
+    }
+
+    /// 番号では分けても、字形や矩形の位置が左右に分かれない候補は使わない。
+    #[test]
+    fn a_break_that_does_not_split_glyphs_and_rectangles_by_position_is_dropped() {
+        // 前の組の右端（18）より左に `x` がある。
+        assert_eq!(kept(&[at(15.0, 2, 0, 0.0)]), 0);
+        // 後ろの組の左端（30）より右に `x` がある。
+        assert_eq!(kept(&[at(35.0, 3, 2, 0.0)]), 0);
+        // 矩形（20 から 28）の途中。
+        assert_eq!(kept(&[at(26.0, 3, 1, 0.0)]), 0);
+    }
+
+    #[test]
+    fn a_formula_keeps_the_strongest_breaks_up_to_the_limit() {
+        let glyphs: Vec<(f32, f32)> = (0..200)
+            .map(|i| i as f32 * 10.0)
+            .map(|x| (x, x + 8.0))
+            .collect();
+        let breaks: Vec<MathBreak> = (1..200)
+            .map(|i| MathBreak {
+                kind: if i % 50 == 0 {
+                    MathBreakKind::Relation
+                } else {
+                    MathBreakKind::Binary
+                },
+                ..at(i as f32 * 10.0, i, 0, 0.0)
+            })
+            .collect();
+        let kept = checked_breaks(breaks, &glyphs, &[], 2000.0, 16.0);
+        assert_eq!(kept.len(), consts::MAX_BREAKS);
+        assert!(kept.windows(2).all(|p| p[0].x < p[1].x));
+        let relations = kept
+            .iter()
+            .filter(|b| b.kind == MathBreakKind::Relation)
+            .count();
+        assert_eq!(relations, 3);
+    }
 }
 
 #[cfg(test)]

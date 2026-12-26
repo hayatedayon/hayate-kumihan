@@ -72,6 +72,8 @@ pub enum Inline {
         markup: String,
         text: String,
         ctx: InlineContext,
+        /// `math` 要素の行。字の大きさ・色などの指定を読むためだけに使い、行内の箱の並びには入れない。
+        elem: Option<ElemId>,
         char_offset: usize,
     },
     /// Inline `<svg>` element; `markup` is the raw SVG document.
@@ -95,9 +97,12 @@ pub enum Inline {
 }
 
 impl Inline {
-    /// この行内が置かれた要素。
+    /// この行内が置かれた要素。式は `math` 要素。
     pub(crate) fn elem(&self) -> ElemId {
         match self {
+            Inline::Math {
+                elem: Some(elem), ..
+            } => *elem,
             Inline::Text { ctx, .. }
             | Inline::Ruby { ctx, .. }
             | Inline::Math { ctx, .. }

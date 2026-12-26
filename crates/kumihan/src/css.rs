@@ -2868,6 +2868,10 @@ impl StyleSheet {
         }
         let ctx = &ctx_owned;
         let mut style = inherit_from_parent(parent);
+        // MathML Core の `math` は、指定が無ければ行内。`display: block` の指定を見分けられる。
+        if pseudo.is_none() && path.last().is_some_and(|elem| elem.tag == "math") {
+            style.display = Display::Inline;
+        }
         style.custom_properties = custom;
         if pseudo.is_none() {
             if let Some(elem) = path.last() {
@@ -4245,7 +4249,7 @@ fn apply_positioning_declaration(
                 "inline-flex" => Display::InlineFlex,
                 "grid" => Display::Grid,
                 "inline-grid" => Display::InlineGrid,
-                "inline" => Display::Inline,
+                "inline" | "math" | "inline math" | "math inline" => Display::Inline,
                 "inline-block" => Display::InlineBlock,
                 "table" | "inline-table" => Display::Table,
                 "list-item" => Display::ListItem,

@@ -50,6 +50,7 @@ fn shape(parsed: &ParsedChapter) -> Vec<String> {
                     text,
                     char_offset,
                     ctx,
+                    elem: _,
                 } => format!("M {char_offset} {markup:?} {text:?} {}", depth_of(ctx.elem)),
                 Inline::Svg {
                     markup,
