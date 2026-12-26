@@ -19,6 +19,7 @@
 //! その違いが起きなくなったら検査は落ちる（直したら行を消す）。
 
 pub(crate) mod observe;
+mod text;
 pub(crate) mod xml;
 
 #[path = "../../../../crates/kumihan/src/test_chapters.rs"]
@@ -44,6 +45,8 @@ pub(crate) struct Source {
     pub page: Option<PageSize>,
     pub kind: LayoutKind,
     pub mode: Option<WritingMode>,
+    /// `true` なら EPUB でなく、ただ 1 つの `.html` を `Book::from_html` で読む。
+    pub html: bool,
 }
 
 /// 書き換え 1 か所。
@@ -251,6 +254,33 @@ fn random_sources(count: u64, seed: u64) -> Vec<Source> {
                 page: Some(BOX_PAGE),
                 kind: LayoutKind::Pages,
                 mode: Some(mode),
+                html: false,
+            }
+        })
+        .collect()
+}
+
+/// EPUB にしない、HTML として読む乱数の章。
+fn random_html_sources(count: u64, seed: u64) -> Vec<Source> {
+    let mut rng = Rng(seed.wrapping_mul(0xbf58_476d_1ce4_e5b9) | 1);
+    (0..count)
+        .map(|i| {
+            let body = RANDOM_CHAPTERS.body(&mut rng);
+            let html = format!(
+                "<!DOCTYPE html><html lang=\"ja\"><head><title>t</title><style>{RANDOM_CSS}</style></head><body>{body}</body></html>"
+            );
+            let mode = if i % 2 == 0 {
+                WritingMode::Vertical
+            } else {
+                WritingMode::Horizontal
+            };
+            Source {
+                name: format!("random-html-{i}"),
+                files: vec![("index.html".to_string(), html.into_bytes())],
+                page: Some(BOX_PAGE),
+                kind: LayoutKind::Pages,
+                mode: Some(mode),
+                html: true,
             }
         })
         .collect()
@@ -265,12 +295,13 @@ fn sources() -> Vec<Source> {
             page: c.page,
             kind: c.kind,
             mode: c.mode,
+            html: false,
         })
         .collect();
-    out.extend(random_sources(
-        env_number("VERIFY_INVARIANT_CHAPTERS", 30),
-        env_number("VERIFY_INVARIANT_SEED", 1),
-    ));
+    let chapters = env_number("VERIFY_INVARIANT_CHAPTERS", 30);
+    let seed = env_number("VERIFY_INVARIANT_SEED", 1);
+    out.extend(random_sources(chapters, seed));
+    out.extend(random_html_sources(chapters / 2, seed));
     out
 }
 
@@ -647,7 +678,7 @@ pub(crate) fn chapters_of(source: &Source) -> impl Iterator<Item = (usize, &str)
         .files
         .iter()
         .enumerate()
-        .filter(|(_, (name, _))| name.ends_with(".xhtml"))
+        .filter(|(_, (name, _))| name.ends_with("html"))
         .map(|(i, (_, data))| (i, std::str::from_utf8(data).expect("UTF-8")))
 }
 

@@ -72,13 +72,14 @@ impl Transform for Nothing {
     }
 }
 
-fn book(body: &str) -> Source {
+pub(super) fn book(body: &str) -> Source {
     Source {
         name: "one".to_string(),
         files: unzip(&epub("t", RANDOM_CSS, &[body.to_string()], &[], false).epub),
         page: Some(BOX_PAGE),
         kind: LayoutKind::Pages,
         mode: Some(WritingMode::Horizontal),
+        html: false,
     }
 }
 

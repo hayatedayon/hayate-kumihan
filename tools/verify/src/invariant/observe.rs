@@ -8,7 +8,7 @@ use hayate_kumihan::book::chapter_plain_text;
 use hayate_kumihan::display::{DisplayItem, GlyphRole, Page};
 use hayate_kumihan::search::search_book;
 use hayate_kumihan::speech::speech_segments;
-use hayate_kumihan::{CharOffset, Engine, Format, OpenOptions};
+use hayate_kumihan::{Book, CharOffset, Engine, Format, OpenOptions};
 
 use super::Source;
 use crate::baseline::describe_page;
@@ -208,9 +208,13 @@ fn observe_book(source: &Source, queries: &[String]) -> Result<Observation, Stri
     let font = engine
         .load_user_font_bytes(TEST_FONT)
         .map_err(|e| format!("字体を読めない: {e:?}"))?;
-    let book = OpenOptions::default()
-        .open_bytes(&stored_zip(&refs), Format::Epub)
-        .map_err(|e| format!("本を開けない: {e:?}"))?;
+    let book = if source.html {
+        let html = std::str::from_utf8(&source.files[0].1).map_err(|e| e.to_string())?;
+        Book::from_html(html, "t")
+    } else {
+        OpenOptions::default().open_bytes(&stored_zip(&refs), Format::Epub)
+    }
+    .map_err(|e| format!("本を開けない: {e:?}"))?;
     let plain: Vec<String> = book.chapters.iter().map(chapter_plain_text).collect();
     let queries = if queries.is_empty() {
         pick_queries(&plain)
