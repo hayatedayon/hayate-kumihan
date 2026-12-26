@@ -236,6 +236,38 @@ fn a_book_sheet_that_uses_up_the_matching_work_warns_once() {
     );
 }
 
+/// CSS を読む上限で当たらなくなった規則があることは、章ごとに 1 件知らせる。
+#[test]
+fn rules_left_out_at_a_limit_of_reading_css_warn_once() {
+    let warnings = |css: &str, user: Option<&str>| -> Vec<crate::LayoutWarningKind> {
+        let (book, engine, mut settings) = book_and_engine("<p>あ</p>", css);
+        settings.user_css = user.map(Into::into);
+        let laid = engine.session(book).unwrap().layout_chapter(0, &settings);
+        laid.unwrap().warnings.iter().map(|w| w.kind).collect()
+    };
+    let left_out = [crate::LayoutWarningKind::LimitReached(
+        crate::Limit::StyleRules,
+    )];
+    let rules = "p{color:red}".repeat(10_001);
+    assert_eq!(warnings(&rules, None), left_out);
+    let spaces = " ".repeat(5_000);
+    for query in [
+        format!("@media screen{spaces}and (min-width:1px){{p{{color:red}}}}"),
+        format!("@container style(--a:{spaces}1){{p{{color:red}}}}"),
+    ] {
+        assert_eq!(warnings(&query, None), left_out);
+    }
+    let mut nested = "color:red".to_string();
+    for _ in 0..6 {
+        nested = format!("&&&&&&&&{{{nested}}}");
+    }
+    assert_eq!(warnings(&format!("p{{{nested}}}"), None), left_out);
+    // 利用者のシートの上限も同じ。
+    assert_eq!(warnings("", Some(&format!("p{{{nested}}}"))), left_out);
+    let ordinary = "p{color:red} .a{& p{color:blue}} @media screen{p{color:red}}";
+    assert_eq!(warnings(ordinary, Some(ordinary)), []);
+}
+
 #[test]
 fn line_pitch_wins_over_the_line_height_of_the_reader_sheet() {
     let (book, engine, settings) = book_and_engine("<p>あ<br/>い</p>", "");

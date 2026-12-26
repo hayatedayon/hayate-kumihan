@@ -1381,6 +1381,11 @@ impl BookSession {
                         .match_work_spent
                         .then(|| match_work_warning(chapter_index)),
                 )
+                .chain(
+                    outcome
+                        .rules_left_out
+                        .then(|| left_out_warning(chapter_index)),
+                )
                 .chain(resource)
                 .chain(image_warnings(chapter_index, &outcome.unreadable_images))
                 .collect(),
@@ -1815,6 +1820,17 @@ fn match_work_warning(chapter_index: usize) -> LayoutWarning {
             "chapter {chapter_index} used up the work allowed for matching CSS selectors \
              ({} steps): the rules that were not matched yet do not apply",
             crate::css::MAX_MATCH_WORK_PER_CHAPTER
+        ),
+    }
+}
+
+fn left_out_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::StyleRules),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index} has style rules past a limit of reading CSS: \
+             they do not apply"
         ),
     }
 }

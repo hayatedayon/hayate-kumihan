@@ -1392,7 +1392,8 @@ pub struct LayoutSettings {
 ///
 /// Reaching one is reported as [`LayoutWarningKind::LimitReached`]. Most of
 /// them cut the chapter (or a block) short; [`Limit::GlyphAllowance`],
-/// [`Limit::SelectorMatching`], [`Limit::Svg`] and [`Limit::SvgText`] do not
+/// [`Limit::SelectorMatching`], [`Limit::StyleRules`], [`Limit::Svg`] and
+/// [`Limit::SvgText`] do not
 /// leave any of the chapter's text out. Other limits are not reported; see [`LayoutWarning`]
 /// for the list.
 ///
@@ -1433,6 +1434,16 @@ pub enum Limit {
     /// is missing; no text is left out. The warning is given once for a
     /// chapter, beside any other limit the chapter reached.
     SelectorMatching,
+    /// The limits on reading the style sheets of one chapter and
+    /// [`LayoutSettings::user_css`]: 10,000 style rules in a sheet, counting the
+    /// built-in ones; nested rules that, with their parent selectors written
+    /// out, come to more than 64 KiB plus 16 times the bytes of the sheet; and
+    /// `@media` or `@container` queries longer than 4 KiB. The rules past them
+    /// do not apply; no text is left out. The limits on a single rule (its
+    /// selectors, its declarations and how deep it is nested) are not reported.
+    /// The warning is given once for a chapter, beside any other limit the
+    /// chapter reached.
+    StyleRules,
     /// The limits on one SVG: its size, the elements it makes once its
     /// references (`<use>`, `marker`, `pattern` and the like) are followed,
     /// the depth of references, and the amount of filter work and dashed
@@ -1488,8 +1499,8 @@ pub enum Limit {
 pub enum LayoutWarningKind {
     /// Part of a chapter was left out at a safety limit, or (for
     /// [`Limit::GlyphAllowance`]) a font was set aside for some words, or (for
-    /// [`Limit::SelectorMatching`]) some style rules were not applied, with no
-    /// text left out. The [`Limit`] says which one;
+    /// [`Limit::SelectorMatching`] and [`Limit::StyleRules`]) some style rules
+    /// were not applied, with no text left out. The [`Limit`] says which one;
     /// [`LayoutWarning::message`] gives the chapter and the value of the
     /// limit.
     LimitReached(Limit),

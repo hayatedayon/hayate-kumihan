@@ -5017,6 +5017,8 @@ struct RunState {
     match_work_left: std::cell::Cell<u64>,
     /// `@media` の答え。
     media_answers: crate::css::MediaAnswers,
+    /// CSS を読む上限で当たらなくした規則があるシートで組んだ。
+    rules_left_out: std::cell::Cell<bool>,
     /// 画像・リンク先の読み取りの失敗。
     reads: std::cell::RefCell<ReadNotes>,
 }
@@ -5027,6 +5029,7 @@ impl RunState {
             cut: std::cell::Cell::new(None),
             match_work_left: std::cell::Cell::new(limits.match_work),
             media_answers: Default::default(),
+            rules_left_out: Default::default(),
             reads: std::cell::RefCell::default(),
         }
     }
@@ -5527,6 +5530,8 @@ pub(crate) struct LayoutOutcome {
     pub(crate) cut: Option<LayoutCeiling>,
     /// セレクタの照合の仕事量を使い切り、残りの規則が当たらなかった。
     pub(crate) match_work_spent: bool,
+    /// CSS を読む上限で、当たらなくした規則がある。
+    pub(crate) rules_left_out: bool,
     /// 章が読めなかったときの誤り。このときページは無い。
     pub(crate) unreadable: Option<crate::Error>,
     /// 画像かリンク先に、中身が原因で読めない物があった。
@@ -12642,6 +12647,7 @@ fn layout_chapters(
         pages,
         cut,
         match_work_spent,
+        rules_left_out: state.rules_left_out.get(),
         unreadable: None,
         broken_resource: reads.broken,
         unreadable_images: reads.unreadable_images,
@@ -12761,6 +12767,9 @@ fn layout_chapters_inner(
             .css
             .map(|own| run.shared.sheet(book, Source::Chapter(own), settings));
         let active_sheet = chapter_sheet.as_deref().unwrap_or(css);
+        if active_sheet.left_out() {
+            run.state.rules_left_out.set(true);
+        }
         for (name, url) in &active_sheet.data_urls {
             book.data_images.add_named(name, url);
         }

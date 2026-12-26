@@ -114,6 +114,8 @@ pub struct StyleSheet {
     /// 持って分け合うが、照合は子の規則ごとに親をたどるので、親を子に書き写したときの字の長さを
     /// 元の CSS の長さに比例する量までにする。
     nesting_left: usize,
+    /// CSS を読む上限（規則の数、入れ子の枠、問い合わせの長さ）で、当たらなくした規則がある。
+    left_out: bool,
     /// 本か利用者の CSS に `light-dark(` か `color-scheme` がある。無ければ、カスケードは
     /// 宣言をその 2 つのためになめない。
     scheme_words: bool,
@@ -2324,6 +2326,11 @@ impl StyleSheet {
         one
     }
 
+    /// 本か利用者の CSS に、読む上限で当たらなくした規則がある。
+    pub(crate) fn left_out(&self) -> bool {
+        self.left_out || self.user.as_ref().is_some_and(|user| user.left_out)
+    }
+
     /// 規則の上限に数える本数。既定の規則も数える。
     fn rule_count(&self) -> usize {
         self.rules.len() + self.ua.as_ref().map_or(0, |ua| ua.rules.len())
@@ -2336,7 +2343,10 @@ impl StyleSheet {
                 self.nesting_left = left;
                 true
             }
-            None => false,
+            None => {
+                self.left_out = true;
+                false
+            }
         }
     }
 
@@ -2368,7 +2378,11 @@ impl StyleSheet {
         origin: Origin,
         ctx: &ParseCtx,
     ) {
-        if self.rule_count() >= MAX_RULES || selectors.is_empty() {
+        if selectors.is_empty() {
+            return;
+        }
+        if self.rule_count() >= MAX_RULES {
+            self.left_out = true;
             return;
         }
         let mut decls = parse_decls(decls_text);
@@ -2517,6 +2531,7 @@ impl StyleSheet {
             rest = after;
             self.parse_rule_chunk(&prelude, &body, origin, depth, ctx);
             if self.rule_count() >= MAX_RULES {
+                self.left_out |= rest.contains('{');
                 break;
             }
         }
@@ -2557,6 +2572,7 @@ impl StyleSheet {
                     }
                 }
                 "media" => {
+                    self.left_out |= rest.len() > MAX_QUERY_BYTES;
                     let inner = ctx.under(media_condition(rest));
                     self.parse_block(body, origin, depth + 1, &inner);
                 }
@@ -2611,6 +2627,7 @@ impl StyleSheet {
                     // element's own box is not known at style
                     // resolution); style queries evaluate
                     // against inherited custom properties.
+                    self.left_out |= rest.len() > MAX_QUERY_BYTES;
                     let condition = if let Some(style_query) = rest
                         .split_once("style(")
                         .and_then(|(_, tail)| tail.strip_suffix(')'))
@@ -2724,6 +2741,7 @@ impl StyleSheet {
         // Style rule, possibly nested inside another style rule.
         // 上限に達した後の、中に規則の無い規則は読まない。
         if self.rule_count() >= MAX_RULES && !body.contains('{') {
+            self.left_out = true;
             return;
         }
         let (selectors, len, paren) = match &ctx.parent {
