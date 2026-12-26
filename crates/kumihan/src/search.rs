@@ -44,7 +44,7 @@
 //! letter without it, and [`SearchOptions::whole_words`] keeps only the hits
 //! that begin and end at a word boundary.
 
-mod words;
+pub(crate) mod words;
 
 use std::sync::Arc;
 

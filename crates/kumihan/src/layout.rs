@@ -11272,15 +11272,7 @@ pub(crate) fn hidden_ranges_of(
             if range.is_empty() {
                 continue;
             }
-            let elem = match inline {
-                Inline::Text { ctx, .. }
-                | Inline::Ruby { ctx, .. }
-                | Inline::Math { ctx, .. }
-                | Inline::Image { ctx, .. }
-                | Inline::Svg { ctx, .. }
-                | Inline::CellEnd { ctx, .. } => ctx.elem,
-                Inline::Break { elem, .. } => *elem,
-            };
+            let elem = inline.elem();
             let style = resolve_cached(&mut cache, &elems, &css, &resolve_ctx, &root_default, elem);
             if !(replaced || style.display_none || style.visibility_hidden) {
                 continue;

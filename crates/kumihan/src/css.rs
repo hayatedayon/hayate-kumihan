@@ -5817,7 +5817,7 @@ fn parse_compound(s: &str) -> Option<Compound> {
 
 /// 要素自身の `xml:lang`（なければ `lang`）の値。祖先は見ない。属性が無ければ `None`。
 /// 空の値は「言語を示さない」を表すので、空のまま返す。
-fn own_lang_attr(elem: &ElemRef) -> Option<&str> {
+pub(crate) fn own_lang_attr(elem: &ElemRef) -> Option<&str> {
     attr_value(elem, "xml:lang").or_else(|| attr_value(elem, "lang"))
 }
 

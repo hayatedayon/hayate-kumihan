@@ -8,9 +8,18 @@ pub(super) fn is_format(c: char) -> bool {
     c.properties().word_break() == WordBreak::FO
 }
 
+/// Whether this is a mark or format character that the rules join to the
+/// character before it.
+pub(crate) fn is_attached(c: char) -> bool {
+    matches!(
+        c.properties().word_break(),
+        WordBreak::Extend | WordBreak::FO | WordBreak::ZWJ
+    )
+}
+
 /// For each place between characters, from before the first to after the last,
 /// whether UAX #29 puts a word boundary there.
-pub(super) fn word_boundaries(text: &[char]) -> Vec<bool> {
+pub(crate) fn word_boundaries(text: &[char]) -> Vec<bool> {
     use WordBreak::{CR, DQ, EX, HL, KA, LE, LF, MB, ML, MN, NL, NU, RI, SQ};
     let classes: Vec<WordBreak> = text.iter().map(|c| c.properties().word_break()).collect();
     let ignored = |i: usize| {

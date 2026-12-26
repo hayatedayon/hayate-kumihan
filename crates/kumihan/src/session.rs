@@ -9,6 +9,7 @@ use crate::book::{BookParts, ChapterPart};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::assist::word_in_chapter;
 use crate::cache::KeyWriter;
 use crate::control::{CancelToken, LayoutControl};
 use crate::css::StyleSheet;
@@ -18,14 +19,14 @@ use crate::fonts::{font_key, BookFont, FontKey, FontLease, LayoutEnvironmentKey,
 use crate::location::TextRange;
 use crate::search::{search_each_hidden, SearchHit, SearchOptions};
 use crate::speech::{
-    book_ssml_without, chapter_ssml_without, in_window, segments_without, SpeechOptions,
-    SpeechSegment, Ssml, SsmlOptions,
+    book_ssml_without, chapter_ssml_without, in_window, segments_without, sentence_in_chapter,
+    SpeechOptions, SpeechSegment, Ssml, SsmlOptions,
 };
 use crate::{
     book::{self, ImageProblem},
-    decode_woff, decode_woff2, layout, merge_scroll_pages, Book, Engine, Error, ErrorKind,
-    FontAlias, Fonts, LayoutSettings, LayoutWarning, LayoutWarningKind, Limit, Result, ScrollMode,
-    WritingMode,
+    decode_woff, decode_woff2, layout, merge_scroll_pages, Book, BookPosition, ChapterRange,
+    Engine, Error, ErrorKind, FontAlias, Fonts, LayoutSettings, LayoutWarning, LayoutWarningKind,
+    Limit, Result, ScrollMode, WritingMode,
 };
 
 /// The pages of a whole book or of one chapter, with the warnings of the call
@@ -506,6 +507,48 @@ impl BookSession {
             Ok(book_ssml_without(&book, options, &mut |chapter| {
                 self.unspoken_ranges(chapter, &settings, &options.speech)
             }))
+        })
+    }
+
+    /// Like [`Book::sentence_range_at`], split as
+    /// [`BookSession::speech_segments`] splits the text that is shown: hidden
+    /// text ends no sentence and begins none.
+    pub fn sentence_range_at(
+        &mut self,
+        settings: &LayoutSettings,
+        position: BookPosition,
+    ) -> Result<Option<ChapterRange>> {
+        book::guard(|| {
+            let hidden = self.hidden_at(settings, position)?;
+            Ok(sentence_in_chapter(&self.book, position, &hidden))
+        })
+    }
+
+    /// Like [`Book::word_range_at`], leaving out hidden text as
+    /// [`BookSession::speech_segments`] does. A position in hidden text is
+    /// taken as the last shown character before it.
+    pub fn word_range_at(
+        &mut self,
+        settings: &LayoutSettings,
+        position: BookPosition,
+    ) -> Result<Option<ChapterRange>> {
+        book::guard(|| {
+            let hidden = self.hidden_at(settings, position)?;
+            Ok(word_in_chapter(&self.book, position, &hidden))
+        })
+    }
+
+    /// `position` の章の隠れた字の範囲。章が無ければ空。
+    fn hidden_at(
+        &mut self,
+        settings: &LayoutSettings,
+        position: BookPosition,
+    ) -> Result<Arc<Vec<TextRange>>> {
+        let settings = settings.checked()?;
+        Ok(if position.chapter_index < self.book.chapter_len() {
+            self.hidden_ranges(position.chapter_index, &settings)
+        } else {
+            Arc::default()
         })
     }
 
@@ -4560,7 +4603,7 @@ mod hidden_text_tests {
     use super::*;
     use crate::search::{search_book, HitVisibility, SearchError};
     use crate::speech::{book_ssml, speech_segments};
-    use crate::WritingMode;
+    use crate::{CharOffset, WritingMode};
 
     fn book(style: &str, body: &str) -> Book {
         let html = format!("<html><head><style>{style}</style></head><body>{body}</body></html>");
@@ -4632,6 +4675,49 @@ mod hidden_text_tests {
             search_book(session.book(), "猫", &skip),
             Err(SearchError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn words_and_sentences_at_a_position_leave_hidden_text_out() {
+        let mut session = session(
+            "",
+            "<p>読<span hidden=\"\">。秘密。</span>んだ。<span hidden=\"\">尻。</span></p>",
+        );
+        let settings = LayoutSettings::default();
+        let spoken = session
+            .speech_segments(&settings, 0, &SpeechOptions::default())
+            .unwrap();
+        assert_eq!(spoken.len(), 1);
+        for at in [0, 2, 5, 7] {
+            let position = BookPosition::new(0, CharOffset::new(at));
+            let sentence = session.sentence_range_at(&settings, position).unwrap();
+            assert_eq!(sentence, Some(spoken[0].range), "{at}");
+            let word = session.word_range_at(&settings, position).unwrap().unwrap();
+            assert_eq!(
+                (word.range().start().get(), word.range().end().get()),
+                (0, 7),
+                "{at}"
+            );
+        }
+        // Past the end is the last character that is shown.
+        let past = BookPosition::new(0, CharOffset::new(99));
+        let sentence = session.sentence_range_at(&settings, past).unwrap();
+        assert_eq!(sentence, Some(spoken[0].range));
+        assert!(session
+            .word_range_at(&settings, past)
+            .unwrap()
+            .is_some_and(|word| word.range().end().get() == 7));
+        // In hidden text after the last sentence there is no sentence.
+        let tail = BookPosition::new(0, CharOffset::new(9));
+        assert_eq!(session.sentence_range_at(&settings, tail).unwrap(), None);
+        // A book alone reads the hidden text.
+        let alone = session
+            .book()
+            .sentence_range_at(BookPosition::new(0, CharOffset::new(0)));
+        assert_ne!(alone, Some(spoken[0].range));
+        let other = BookPosition::new(1, CharOffset::new(0));
+        assert_eq!(session.sentence_range_at(&settings, other).unwrap(), None);
+        assert_eq!(session.word_range_at(&settings, other).unwrap(), None);
     }
 
     #[test]
