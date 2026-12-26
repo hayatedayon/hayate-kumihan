@@ -487,8 +487,8 @@ pub use book::{
 pub use cfi::{CfiMatch, CfiResolution, ChapterCfi};
 pub use color::Color;
 pub use display::{
-    DisplayItem, GlyphPlacement, ImageHandle, ImagePlacement, LineBox, LinkArea, Page, Rect,
-    RectPlacement,
+    DisplayItem, EncodedImage, GlyphPlacement, ImageHandle, ImagePlacement, LineBox, LinkArea,
+    Page, Rect, RectPlacement,
 };
 pub use error::{Error, ErrorKind, Result};
 pub use fonts::{

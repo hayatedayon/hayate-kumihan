@@ -38,6 +38,10 @@ impl SvgImage {
         match self.0 {}
     }
 
+    pub(crate) fn source(&self) -> Arc<[u8]> {
+        match self.0 {}
+    }
+
     pub(crate) fn copied_bytes(&self) -> usize {
         match self.0 {}
     }
@@ -419,6 +423,11 @@ impl SvgImage {
     /// 描いた絵を見分ける値。中身が同じでも、引く画像や字体が違えば別の値になる。
     pub(crate) fn key(&self) -> u64 {
         self.key
+    }
+
+    /// SVG の中身（SVGZ は展開したもの）。
+    pub(crate) fn source(&self) -> Arc<[u8]> {
+        Arc::clone(&self.data)
     }
 
     /// 本の持つ中身でなく、写しを持っているバイト数。

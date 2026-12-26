@@ -2592,6 +2592,68 @@ struct ImageSource {
     data: ImageData,
 }
 
+/// The file behind an [`ImageHandle`], as [`ImageHandle::encoded`] gives it.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct EncodedImage {
+    /// The bytes of the file. For an SVG, its text (an SVGZ file is given
+    /// unpacked).
+    pub bytes: Arc<[u8]>,
+    /// The media type, such as `image/png` or `image/svg+xml`.
+    pub media_type: &'static str,
+    /// The EXIF orientation (1 to 8) that the handle applies to the pixels of
+    /// the file: 1 is none. A decoder of your own has to turn its pixels the
+    /// same way to match [`ImageHandle::width`] and
+    /// [`ImageHandle::height`].
+    pub exif_orientation: u8,
+}
+
+impl std::fmt::Debug for EncodedImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncodedImage")
+            .field("bytes", &self.bytes.len())
+            .field("media_type", &self.media_type)
+            .field("exif_orientation", &self.exif_orientation)
+            .finish()
+    }
+}
+
+/// `max_width`×`max_height` に収まる、`width`×`height` と同じ比の大きさ。大きくはしない。
+fn fitted((width, height): (u32, u32), (max_width, max_height): (u32, u32)) -> (u32, u32) {
+    if width <= max_width && height <= max_height {
+        return (width, height);
+    }
+    let scaled = |length: u32, max: u32, of: u32| {
+        u32::try_from(u64::from(length) * u64::from(max) / u64::from(of.max(1)))
+            .unwrap_or(u32::MAX)
+            .max(1)
+    };
+    if u64::from(max_width) * u64::from(height) <= u64::from(max_height) * u64::from(width) {
+        (max_width, scaled(height, max_width, width))
+    } else {
+        (scaled(width, max_height, height), max_height)
+    }
+}
+
+/// 乗算済みの画素を縮める。縮める前の画素の平均を取る。
+fn shrunk(pixels: &DecodedImage, (width, height): (u32, u32)) -> crate::Result<Arc<DecodedImage>> {
+    let view = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+        pixels.width,
+        pixels.height,
+        &pixels.rgba,
+    )
+    .ok_or_else(|| crate::Error::new(crate::ErrorKind::Corrupt, "the pixels do not fit"))?;
+    let mut rgba = image::imageops::thumbnail(&view, width, height).into_raw();
+    // 丸めで色が不透明度を超えないようにする（乗算済みの画素の決まり）。
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let alpha = px[3];
+        px[..3].iter_mut().for_each(|c| *c = (*c).min(alpha));
+    }
+    let mut small = DecodedImage::new(width, height, rgba)?;
+    small.left_out = pixels.left_out.clone();
+    Ok(Arc::new(small))
+}
+
 /// 画素の持ち方。
 enum ImageData {
     /// ラスター画像のファイルの中身と、掛ける向き。画素は [`ImageHandle::decode`] の
@@ -2601,6 +2663,27 @@ enum ImageData {
     Decoded(Arc<DecodedImage>),
     /// 検査を通った SVG と、その絵を見分ける値。画素は描くたびに作る。
     Svg(Box<crate::layout::SvgImage>, ImageId),
+}
+
+/// 画像を作る途中で panic しても、呼んだ側まで落ちないようにする。
+fn caught(make: &dyn Fn() -> crate::Result<Arc<DecodedImage>>) -> crate::Result<Arc<DecodedImage>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| {
+        Err(crate::Error::new(
+            crate::ErrorKind::Panicked,
+            "the image decoder panicked",
+        ))
+    })
+}
+
+/// 0 の大きさは描けない。
+fn check_size(width: u32, height: u32) -> crate::Result<()> {
+    if width == 0 || height == 0 {
+        return Err(crate::Error::new(
+            crate::ErrorKind::InvalidInput,
+            "a width or height of 0 cannot be drawn",
+        ));
+    }
+    Ok(())
 }
 
 impl ImageHandle {
@@ -2623,7 +2706,7 @@ impl ImageHandle {
     /// its own form. The pixels that decoding gives are `width * height * 4`
     /// bytes, at most 256 MiB.
     pub fn from_encoded(bytes: impl Into<Arc<[u8]>>) -> crate::Result<Self> {
-        Self::encoded(bytes.into(), None, true)
+        Self::from_file(bytes.into(), None, true)
     }
 
     /// A handle for pixels you made yourself. Its [`ImageId`] is taken from
@@ -2636,7 +2719,7 @@ impl ImageHandle {
         Self::rasterized(ImageId::of_bytes(&key), Arc::new(image), None)
     }
 
-    pub(crate) fn encoded(
+    pub(crate) fn from_file(
         bytes: Arc<[u8]>,
         href: Option<&str>,
         from_image: bool,
@@ -2788,7 +2871,68 @@ impl ImageHandle {
     ///
     /// As [`decode`](ImageHandle::decode).
     pub fn decode_at(&self, width: u32, height: u32) -> crate::Result<Arc<DecodedImage>> {
+        check_size(width, height)?;
         self.pixels(Some((width, height)))
+    }
+
+    /// The pixels, shrunk to fit in `max_width` by `max_height` with the ratio
+    /// of the image kept. An image that already fits is not enlarged. Read the
+    /// size of the result: it can be smaller than the space asked for in one
+    /// or both directions.
+    ///
+    /// A raster image is decoded whole and then shrunk, so this takes the time
+    /// and, while it runs, the memory of [`decode`](ImageHandle::decode); what
+    /// is smaller is the result you keep. An SVG is drawn at the smaller size.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) when a
+    /// width or height is 0, and otherwise as
+    /// [`decode`](ImageHandle::decode).
+    pub fn decode_scaled(
+        &self,
+        max_width: u32,
+        max_height: u32,
+    ) -> crate::Result<Arc<DecodedImage>> {
+        check_size(max_width, max_height)?;
+        let own = (self.inner.width, self.inner.height);
+        let size = fitted(own, (max_width, max_height));
+        let scalable = self.is_scalable() && size != own;
+        let pixels = self.pixels(scalable.then_some(size))?;
+        let made = (pixels.width, pixels.height);
+        if made.0 <= max_width && made.1 <= max_height {
+            return Ok(pixels);
+        }
+        caught(&|| shrunk(&pixels, fitted(made, (max_width, max_height))))
+    }
+
+    /// The file the image is made from, to hand it to a decoder or a drawing
+    /// surface of your own. `None` for a handle made
+    /// [from pixels](ImageHandle::from_decoded).
+    ///
+    /// For an `<svg>` written in a chapter this is the SVG cut out of the
+    /// chapter, before any style of the book is applied. An SVG can name
+    /// images of the book, which are not inside these bytes.
+    ///
+    /// # Errors
+    ///
+    /// None at present: the bytes are held by the handle. A later version may
+    /// read them when they are asked for, and report a failure to read.
+    pub fn encoded(&self) -> crate::Result<Option<EncodedImage>> {
+        Ok(match &self.inner.data {
+            ImageData::Encoded(bytes, orientation) => Some(EncodedImage {
+                bytes: Arc::clone(bytes),
+                media_type: image::guess_format(bytes)
+                    .map_or("application/octet-stream", |format| format.to_mime_type()),
+                exif_orientation: orientation.to_exif(),
+            }),
+            ImageData::Decoded(_) => None,
+            ImageData::Svg(svg, _) => Some(EncodedImage {
+                bytes: svg.source(),
+                media_type: "image/svg+xml",
+                exif_orientation: 1,
+            }),
+        })
     }
 
     /// An estimate of the work of [`decode_at`](ImageHandle::decode_at), to
@@ -2842,15 +2986,6 @@ impl ImageHandle {
     }
 
     fn pixels(&self, size: Option<(u32, u32)>) -> crate::Result<Arc<DecodedImage>> {
-        // A decoder that panics on odd input does not take the caller with it.
-        let caught = |make: &dyn Fn() -> crate::Result<Arc<DecodedImage>>| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| {
-                Err(crate::Error::new(
-                    crate::ErrorKind::Panicked,
-                    "the image decoder panicked",
-                ))
-            })
-        };
         match &self.inner.data {
             ImageData::Decoded(pixels) => Ok(Arc::clone(pixels)),
             ImageData::Encoded(bytes, orientation) => {

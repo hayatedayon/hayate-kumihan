@@ -43,6 +43,7 @@ EPUB などの中の AVIF の画像は、大きさだけを読み、描きませ
 1 つの本の `data:` の画像は展開した大きさの合計が 256 MiB までで、超えた画像は描かず `warnings` で知らせます。
 `<img>` の `src` が `data:` の URL で、`data-src` が本の中の画像を指すときは、`data-src` の画像を描きます。
 `book_images` が返す画像の中身は、`ChapterImage::bytes` で取り出せます。
+自前で描くときは、`ImageHandle::encoded` で画像の元のファイルを、`ImageHandle::decode_scaled` で指定の大きさに収まる画素を取り出せます。
 使えない画像があるときは、組んだ結果の `warnings` に `ImageUnreadable` が入ります。
 上限を超えた SVG を描かないときは `LimitReached(Limit::Svg)`、字だけを描かないときは `LimitReached(Limit::SvgText)` が `warnings` に入ります。
 
