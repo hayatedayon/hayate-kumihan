@@ -23,7 +23,7 @@ fn check(cases: &[(&str, &str)]) {
 fn a_br_with_a_close_tag_is_one_break() {
     check(&[
         ("<p>一<br></br>二</p>", "一\n二"),
-        ("<p>一<br> </br>二</p>", "一\n 二"),
+        ("<p>一<br> </br>二</p>", "一\n二"),
         ("<p>一<br></BR >二</p>", "一\n二"),
         // 単独の閉じタグと、間に字のある形は、そのまま。
         ("<p>一</br>二</p>", "一\n二"),
@@ -85,7 +85,7 @@ fn an_unclosed_quote_does_not_take_the_rest_of_the_chapter() {
         ("<p title='x>y</p>z<p>次</p>", "y\nz\n次"),
         (
             r#"<p t="x> 本文 <!-- 5" --> 後</p><p>次</p>"#,
-            " 本文  後\n次",
+            "本文 後\n次",
         ),
     ]);
 }
@@ -115,7 +115,7 @@ fn a_less_than_that_starts_no_tag_is_text() {
     for (xhtml, expected) in [
         ("<p>前</p><p>a < b", "前\na < b"),
         ("<p>a<", "a<"),
-        ("<p>a < b <c", "a < b "),
+        ("<p>a < b <c", "a < b"),
     ] {
         let book = Book::from_html("<p>x</p>", "c.xhtml").unwrap();
         let mut chapter = book.chapters[0].clone();

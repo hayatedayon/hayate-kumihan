@@ -157,7 +157,12 @@ fn text_runs_hold_the_characters_of_their_chunk() {
                 OriginKind::Text => {
                     let chunk = tree.chunk_at(run.src);
                     let chunk = chunk.unwrap_or_else(|| panic!("{xhtml:?} {run:?}"));
-                    let text: Vec<char> = plain_text_of(&tree.chunks[chunk].text).chars().collect();
+                    // 本文の字になる改行とタブは、本文では空白。
+                    let text: Vec<char> = tree.chunks[chunk]
+                        .text
+                        .chars()
+                        .map(|c| if "\n\r\t".contains(c) { ' ' } else { c })
+                        .collect();
                     let before =
                         tree.chars_before(chunk, run.src, &xhtml, &mut CharCursor::default());
                     // 区画の中の位置から取り出した字が、本文の同じ所の字と同じ。
@@ -256,7 +261,7 @@ fn elements_outside_the_root_have_their_own_steps() {
 #[test]
 fn crafted_chapters_are_read_an_amount_that_grows_with_their_length() {
     type Make = fn(usize) -> String;
-    let chapters: [(&str, Make); 8] = [
+    let chapters: [(&str, Make); 10] = [
         ("deep", |n| "<div>字".repeat(n)),
         ("unclosed", |n| "<span>字<p>".repeat(n)),
         ("long attribute", |n| {
@@ -271,6 +276,12 @@ fn crafted_chapters_are_read_an_amount_that_grows_with_their_length() {
             "字<<epub:switch><epub:default>d</epub:default></epub:switch>".repeat(n)
         }),
         ("stray closes", |n| "字</p></span>".repeat(n)),
+        ("cdata with breaks", |n| {
+            format!("<p><![CDATA[{}]]></p>", "和\n".repeat(n))
+        }),
+        ("cdata in pre", |n| {
+            format!("<pre><![CDATA[{}]]></pre>", "a\r\n".repeat(n))
+        }),
     ];
     for (name, make) in chapters {
         let read = |n: usize| {

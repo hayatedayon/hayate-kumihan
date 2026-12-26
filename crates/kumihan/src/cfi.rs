@@ -168,7 +168,7 @@ impl ChapterCfi {
     pub fn resolve(&self, cfi: &str) -> Result<CharOffset> {
         crate::book::guard(|| {
             let (start, _) = parse(cfi)?;
-            Ok(self.end(&start)?.0)
+            Ok(self.end(&start, true)?.0)
         })
     }
 
@@ -184,10 +184,10 @@ impl ChapterCfi {
     pub fn resolve_detailed(&self, cfi: &str) -> Result<CfiResolution<TextRange>> {
         crate::book::guard(|| {
             let (start, end) = parse(cfi)?;
-            let (start, mut how) = self.end(&start)?;
+            let (start, mut how) = self.end(&start, true)?;
             let end = match &end {
                 Some(end) => {
-                    let (end, end_how) = self.end(end)?;
+                    let (end, end_how) = self.end(end, false)?;
                     how = how.max(end_how);
                     end
                 }
@@ -288,12 +288,16 @@ impl ChapterCfi {
     }
 
     /// Where one end of a CFI leads.
-    fn end(&self, target: &Target) -> Result<(CharOffset, CfiMatch)> {
+    /// 1 つの端を解く。`starts` は、点と範囲の頭（字を指す端）か。
+    fn end(&self, target: &Target, starts: bool) -> Result<(CharOffset, CfiMatch)> {
         let (chapter_index, chapter_how) = self.spine.chapter_of(target)?;
         if chapter_index != self.chapter_index {
             return Err(Error::not_found("the CFI names another chapter"));
         }
-        let located = self.map.locate(&target.content)?;
+        let mut located = self.map.locate(&target.content)?;
+        if starts {
+            located.offset = self.map.past_unasserted_space(&target.content, &located);
+        }
         Ok((
             CharOffset::new(located.offset),
             located.how.max(chapter_how),
@@ -472,7 +476,7 @@ impl<'a> Chapters<'a> {
         }
     }
 
-    fn end(&mut self, target: &Target) -> Result<(BookPosition, CfiMatch)> {
+    fn end(&mut self, target: &Target, starts: bool) -> Result<(BookPosition, CfiMatch)> {
         let (chapter_index, _) = self.spine.chapter_of(target)?;
         match self
             .read
@@ -489,16 +493,16 @@ impl<'a> Chapters<'a> {
                 self.read.insert(0, chapter);
             }
         }
-        let (offset, how) = self.read[0].end(target)?;
+        let (offset, how) = self.read[0].end(target, starts)?;
         Ok((BookPosition::new(chapter_index, offset), how))
     }
 
     fn range(&mut self, cfi: &str) -> Result<CfiResolution<BookRange>> {
         let (start, end) = parse(cfi)?;
-        let (a, mut how) = self.end(&start)?;
+        let (a, mut how) = self.end(&start, true)?;
         let b = match &end {
             Some(end) => {
-                let (b, end_how) = self.end(end)?;
+                let (b, end_how) = self.end(end, false)?;
                 how = how.max(end_how);
                 b
             }
@@ -595,7 +599,7 @@ impl Book {
     pub fn resolve_cfi(&self, cfi: &str) -> Result<BookPosition> {
         crate::book::guard(|| {
             let (start, _) = parse(cfi)?;
-            Ok(Chapters::new(self).end(&start)?.0)
+            Ok(Chapters::new(self).end(&start, true)?.0)
         })
     }
 
@@ -1042,6 +1046,8 @@ struct ChapterMap {
 /// Where a CFI leads in a chapter.
 struct Located {
     offset: usize,
+    /// CFI の番号が、区画の中の改行かタブを指していた。
+    at_break: bool,
     how: CfiMatch,
 }
 
@@ -1326,6 +1332,7 @@ impl ChapterMap {
         let Some(written) = written else {
             return Followed {
                 offset: self.plain.len,
+                at_break: false,
                 found: false,
                 exact: false,
                 moved_by_id: false,
@@ -1336,6 +1343,7 @@ impl ChapterMap {
         if written.is_empty() {
             return Followed {
                 offset: 0,
+                at_break: false,
                 found: true,
                 exact: true,
                 moved_by_id: false,
@@ -1352,7 +1360,7 @@ impl ChapterMap {
             let from = self.by_chunk.partition_point(|&(c, _)| c < chunk);
             let text = &self.tree.chunks[chunk].text;
             let within = utf16.map_or(0, |utf16| plain_within_text(text, utf16));
-            let mut picked: Option<(&Segment, usize)> = None;
+            let mut picked: Option<(&Segment, usize, usize)> = None;
             let mut inside_text = false;
             for &(_, i) in self.by_chunk[from..]
                 .iter()
@@ -1364,19 +1372,25 @@ impl ChapterMap {
                 };
                 if picked.is_none() || base <= within {
                     let inside = within.saturating_sub(base).min(segment.plain_len);
-                    picked = Some((segment, inside));
+                    picked = Some((segment, base, inside));
                     inside_text = base <= within && within <= base + segment.plain_len;
                     if within <= base + segment.plain_len {
                         break;
                     }
                 }
             }
-            if let Some((segment, inside)) = picked {
+            if let Some((segment, base, inside)) = picked {
+                // 指す字が、この区切りの本文の字（数える字）か。
+                let counts_it =
+                    segment.counted && base <= within && within < base + segment.plain_len;
                 // An offset past the text, or between the two halves of a surrogate
                 // pair, is not a place of the text.
                 let written_length = utf16.is_none_or(|u| is_boundary(text, u));
                 return Followed {
                     offset: (segment.plain_start + inside).min(self.plain.len),
+                    at_break: utf16.is_some()
+                        && counts_it
+                        && matches!(text.chars().nth(within), Some('\n' | '\t')),
                     found,
                     exact: segment.counted && inside_text && written_length,
                     moved_by_id: walked.moved_by_id,
@@ -1401,12 +1415,41 @@ impl ChapterMap {
         };
         Followed {
             offset: segment.map_or(self.plain.len, |s| s.plain_start.min(self.plain.len)),
+            at_break: false,
             found,
             exact,
             moved_by_id: walked.moved_by_id,
             id_failed: walked.id_failed,
             id_element,
         }
+    }
+
+    /// 本文が改行とタブを落としていたころの CFI は、その次の字を改行やタブの番号で書いている。
+    ///
+    /// 主張があるときは、主張の後ろが空白で始まらないのに解いた位置が空白なら、主張の言う字まで
+    /// 送る。主張が無いときは、番号の指す改行やタブが今の本文で空白 1 字に数えられていれば、
+    /// その 1 字だけ送る。数えない改行やタブ（消えた物、空白の隣の物、`pre` の中の物）なら、
+    /// 解いた位置がそのまま次の字になるので送らない。
+    fn past_unasserted_space(&self, content: &[Component], located: &Located) -> usize {
+        let offset = located.offset;
+        let assertion = match content.last() {
+            Some(Component::Offset(_)) => None,
+            Some(Component::TextOffset { before, after, .. }) => {
+                Some(Assertion::new(before, after)).filter(|a| !a.is_empty())
+            }
+            _ => return offset,
+        };
+        let Some(assertion) = assertion else {
+            return offset + usize::from(located.at_break);
+        };
+        let old = assertion.len() != assertion.split
+            && !assertion.after_starts_with_space
+            && assertion.matches_at(&self.plain, offset);
+        if !old {
+            return offset;
+        }
+        let rest = &self.plain.text[self.plain.byte_of(offset)..];
+        offset + rest.chars().take_while(|&c| is_space(c)).count()
     }
 
     /// The plain-text offset the components inside the chapter lead to, or an
@@ -1464,7 +1507,11 @@ impl ChapterMap {
         } else {
             CfiMatch::Snapped
         };
-        Ok(Located { offset, how })
+        Ok(Located {
+            offset,
+            at_break: followed.at_break && offset == followed.offset,
+            how,
+        })
     }
 
     /// The stretch of the plain text that an element's segments cover.
@@ -1500,6 +1547,8 @@ impl ChapterMap {
 /// What [`ChapterMap::follow`] found.
 struct Followed {
     offset: usize,
+    /// [`Located::at_break`]。
+    at_break: bool,
     /// The chapter has the place the steps name.
     found: bool,
     /// The steps and the offset name a place of the plain text as they are.
@@ -1687,20 +1736,9 @@ fn element_components(tree: &CountTree, element: usize) -> Vec<Component> {
 }
 
 /// UTF-16 code-unit offset of the position after `plain_within`
-/// counted chars (plain text drops \n/\r/\t).
+/// chars of a chunk.
 fn utf16_offset_for_plain(text: &str, plain_within: usize) -> usize {
-    let mut counted = 0usize;
-    let mut utf16 = 0usize;
-    for c in text.chars() {
-        if counted >= plain_within {
-            break;
-        }
-        utf16 += c.len_utf16();
-        if !matches!(c, '\n' | '\r' | '\t') {
-            counted += 1;
-        }
-    }
-    utf16
+    text.chars().take(plain_within).map(char::len_utf16).sum()
 }
 
 /// Whether `utf16_offset` falls between two characters of `text`, or at either end.
@@ -1724,9 +1762,7 @@ fn plain_within_text(text: &str, utf16_offset: usize) -> usize {
             break;
         }
         utf16 += c.len_utf16();
-        if !matches!(c, '\n' | '\r' | '\t') {
-            counted += 1;
-        }
+        counted += 1;
     }
     counted
 }
@@ -2462,12 +2498,12 @@ mod tests {
                 .to_string(),
         );
         let plain = chapter_plain_text(&book.chapters[0]);
-        assert_eq!(plain, "one twothree four\ntwo");
+        assert_eq!(plain, "one two three four\ntwo");
         let prefix = "epubcfi(/6/4[chap01ref]!/4/2/1";
-        // 文書の改行は、ほかの読み手の主張では空白 1 つになる。本文では落ちているが、合う。
+        // 文書の改行は、主張でも本文でも空白 1 つ。
         assert_eq!(
             resolved(&book, &format!("{prefix}:8[one two ,three])")),
-            (7, CfiMatch::Exact)
+            (8, CfiMatch::Exact)
         );
         // 合わない主張で、本に無い字を言うものは、道の指す所のまま。
         assert_eq!(
@@ -2481,7 +2517,7 @@ mod tests {
         );
         assert_eq!(
             resolved(&book, &format!("{prefix}:1[four])")),
-            (17, CfiMatch::Relocated)
+            (18, CfiMatch::Relocated)
         );
         // 長い主張は、2 か所に合っても、近い方へ移る。
         let long = one_chapter(

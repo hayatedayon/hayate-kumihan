@@ -121,7 +121,13 @@ pub(crate) fn ruby_reading_of(
     chapter_index: usize,
     range: TextRange,
 ) -> Option<RubyReading> {
-    let Inline::Ruby { base, rt, .. } = inline else {
+    let Inline::Ruby {
+        base,
+        rt,
+        plain: mask,
+        ..
+    } = inline
+    else {
         return None;
     };
     if rt.is_empty() {
@@ -129,7 +135,8 @@ pub(crate) fn ruby_reading_of(
     }
     // 親の字の頭と終わりの空白・改行（ソースの字下げ）は、読みの付く字にしない。範囲は平文で
     // 数えるので、平文に数えない改行とタブは先に除く。
-    let plain = crate::html::plain_text_of(base);
+    let mut plain = String::new();
+    mask.push_plain(base, &mut plain);
     let lead = plain.len() - plain.trim_start_matches(' ').len();
     let base = plain.trim_matches(' ');
     if base.is_empty() {

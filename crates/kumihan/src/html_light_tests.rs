@@ -27,6 +27,7 @@ fn shape(parsed: &ParsedChapter) -> Vec<String> {
                     text,
                     char_offset,
                     ctx,
+                    ..
                 } => format!(
                     "T {char_offset} {text:?} {:?} {}",
                     ctx.link,
@@ -37,6 +38,7 @@ fn shape(parsed: &ParsedChapter) -> Vec<String> {
                     rt,
                     char_offset,
                     ctx,
+                    ..
                 } => format!("R {char_offset} {base:?} {rt:?} {}", depth_of(ctx.elem)),
                 Inline::Image {
                     src,
@@ -50,7 +52,7 @@ fn shape(parsed: &ParsedChapter) -> Vec<String> {
                     text,
                     char_offset,
                     ctx,
-                    elem: _,
+                    ..
                 } => format!("M {char_offset} {markup:?} {text:?} {}", depth_of(ctx.elem)),
                 Inline::Svg {
                     markup,

@@ -175,7 +175,7 @@ impl Builder {
         if let Some(Child::Chunk(last)) = self.elements[parent].children.last() {
             let chunk = &mut self.chunks[*last];
             chunk.end = end;
-            let before = chunk.count + plain_char_count(text);
+            let before = chunk.count + text.chars().count();
             chunk.marks.push((start, chunk.count, literal));
             chunk.count = before;
             chunk.text.push_str(text);
@@ -189,7 +189,7 @@ impl Builder {
             end,
             text: text.to_string(),
             marks: vec![(start, 0, literal)],
-            count: plain_char_count(text),
+            count: text.chars().count(),
             order: 0,
         });
         self.elements[parent].children.push(Child::Chunk(chunk));
@@ -347,21 +347,32 @@ impl CountTree {
         else {
             return 0;
         };
-        if literal {
-            return before;
-        }
+        // CDATA の区画の中身は、区画の頭の印の後ろから数える。
+        let from = match literal {
+            true => start + super::lex::CDATA_OPEN.len(),
+            false => start,
+        };
         // 除いた所をまたいで分けた出どころは、塊の途中を指す。
-        if cursor.mark != start || cursor.src > src || cursor.src < start {
+        if cursor.mark != start || cursor.src > src || cursor.src < from {
             *cursor = CharCursor {
                 mark: start,
-                src: start,
+                src: from,
                 chars: before,
             };
         }
         let added = xhtml.get(cursor.src..src).map_or(0, |s| {
             #[cfg(test)]
             count_read(s.len());
-            plain_char_count(&decode_entities(s))
+            let s_lines = line_ends(s);
+            // 前に数えた CR と組の LF は、もう数えてある。
+            let halved = s.starts_with('\n')
+                && cursor.src > from
+                && xhtml.as_bytes()[cursor.src - 1] == b'\r';
+            let count = match literal {
+                true => s_lines.chars().count(),
+                false => decode_entities(&s_lines).chars().count(),
+            };
+            count - usize::from(halved)
         });
         cursor.src = src;
         cursor.chars += added;

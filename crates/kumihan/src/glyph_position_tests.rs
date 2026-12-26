@@ -50,7 +50,8 @@ fn glyphs(pages: &[Page]) -> Vec<GlyphPlacement> {
 
 /// 字の形を変える指定（大文字と小文字、全角）を戻して比べる。
 fn same_char(drawn: char, source: char) -> bool {
-    let space = |c: char| matches!(c, ' ' | '\u{a0}' | '\u{3000}');
+    // CSS で残したタブは、本文では空白 1 つの字。
+    let space = |c: char| matches!(c, ' ' | '\t' | '\u{a0}' | '\u{3000}');
     let narrow = |c: char| match c {
         '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
         c => c,

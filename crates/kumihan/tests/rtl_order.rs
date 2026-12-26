@@ -694,7 +694,7 @@ fn brackets_are_mirrored_only_in_right_to_left_text() {
 }
 
 /// 行の端が今は違う行の数。段落の揃えの対応が入ったら 0 にする。
-const KNOWN_EDGES: usize = 3;
+const KNOWN_EDGES: usize = 1;
 
 /// 右から左の段落は、行を右に揃え、字下げを右に取り、両端揃えの最後の行を右に寄せる。
 #[test]

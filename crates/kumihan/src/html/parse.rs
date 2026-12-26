@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use super::*;
 use crate::book::*;
 use crate::location::CharOffset;
-use crate::whitespace::{self, Carry, Mode, Next};
+use crate::whitespace::{self, Carry, Mode, Next, PlainMask};
 
 /// `<html>` を読み直すときの作り直しの予算。1 章の合計で、行の数（新しい根の行を含む）と、
 /// 写す行の文字列のバイト数。ふつうの章の `<html>` は 1 度か 2 度で、深さ 256 でも 16 回ほどの
@@ -188,7 +188,7 @@ fn text_parts(
     if from == to {
         return Vec::new();
     }
-    let mut left = plain_char_count(text);
+    let mut left = text.chars().count();
     let mut pieces = source_map.pieces(from, to).peekable();
     let mut parts = Vec::new();
     while let Some((a, b)) = pieces.next() {
@@ -197,21 +197,38 @@ fn text_parts(
         } else {
             cleaned
                 .get(a..b)
-                .map_or(0, |s| plain_char_count(&decode_entities(s)).min(left))
+                .map_or(0, |s| decode_entities(s).chars().count().min(left))
         };
         left -= len;
         parts.push(Part {
             src: a,
             len,
             kind: OriginKind::Text,
+            literal: false,
         });
     }
     parts
 }
 
+/// 先頭の改行を除いた字（`without_leading_newline`）が、下ごしらえした字の中で始まる位置。
+fn past_newline(cleaned: &str, from: usize, before: &str, after: &str) -> usize {
+    skip_decoded(cleaned, from, before.len() - after.len(), false)
+}
+
+/// `pre` の類の要素の中なら、整形済みの印。
+fn pre_mask(stack: &[Open]) -> PlainMask {
+    if stack.iter().any(|open| starts_preformatted(&open.tag)) {
+        PlainMask::preformatted()
+    } else {
+        PlainMask::default()
+    }
+}
+
 /// 開いている `ruby` 1 つ。
 struct OpenRuby {
     base: String,
+    /// 整形済みの中かの印。
+    plain: PlainMask,
     rt: Reading,
     in_rt: bool,
     /// `<ruby>` の所の文脈。
@@ -274,6 +291,7 @@ fn close_ruby(
 ) {
     for OpenRuby {
         base,
+        plain,
         rt,
         ctx,
         mut sources,
@@ -284,6 +302,7 @@ fn close_ruby(
         let rt = rt.finish();
         if !rt.is_empty() {
             current.push(Inline::Ruby {
+                plain,
                 base,
                 rt,
                 ctx,
@@ -291,6 +310,7 @@ fn close_ruby(
             });
         } else if !base.is_empty() {
             current.push(Inline::Text {
+                plain,
                 text: base,
                 ctx,
                 char_offset: 0,
@@ -474,20 +494,23 @@ pub(crate) fn parse_chapter_traced(
         if let Some(literal) = lexer.literal(&lexeme) {
             if skip_depth == 0 && !parts.hidden() {
                 let mut text = decode_entities(text);
+                let mut from = lexeme.start - lexeme.text.len();
                 if after_pre_start {
-                    text = without_leading_newline(text);
+                    let stripped = without_leading_newline(text.clone());
+                    from = past_newline(xhtml, from, &text, &stripped);
+                    text = stripped;
                 }
                 after_pre_start &= text.is_empty() && literal.is_empty();
                 if origins.is_on() {
-                    let from = lexeme.start - lexeme.text.len();
                     for part in text_parts(&source_map, xhtml, from, lexeme.start, &text) {
                         origins.wait(part);
                     }
                     if !literal.is_empty() {
                         origins.wait(Part {
                             src: lexeme.start + super::lex::CDATA_OPEN.len(),
-                            len: plain_char_count(literal),
+                            len: literal.chars().count(),
                             kind: OriginKind::Text,
+                            literal: true,
                         });
                     }
                 }
@@ -502,11 +525,13 @@ pub(crate) fn parse_chapter_traced(
             && text.bytes().all(|b| b.is_ascii_whitespace());
         if skip_depth == 0 && !parts.hidden() {
             let mut text = decode_entities(text);
+            let mut from = lexeme.start - lexeme.text.len();
             if after_pre {
-                text = without_leading_newline(text);
+                let stripped = without_leading_newline(text.clone());
+                from = past_newline(xhtml, from, &text, &stripped);
+                text = stripped;
             }
             let mut sources = if origins.is_on() {
-                let from = lexeme.start - lexeme.text.len();
                 origins.take_waiting(text_parts(&source_map, xhtml, from, lexeme.start, &text))
             } else {
                 Vec::new()
@@ -526,6 +551,7 @@ pub(crate) fn parse_chapter_traced(
                 } else {
                     origins.append(blocks.len(), current.len(), &mut sources);
                     current.push(Inline::Text {
+                        plain: pre_mask(&stack),
                         text,
                         ctx: context(&elems, &stack, chapter_href),
                         char_offset: 0,
@@ -699,8 +725,9 @@ pub(crate) fn parse_chapter_traced(
                     current.len(),
                     Part {
                         src: lexeme.start,
-                        len: plain_char_count(&text),
+                        len: text.chars().count(),
                         kind: OriginKind::Added,
+                        literal: false,
                     },
                 );
                 // 字の無い式でも、`mphantom` と `mspace` は場所を空ける。
@@ -718,6 +745,7 @@ pub(crate) fn parse_chapter_traced(
                         || markup.len() > 256 * 1024;
                     if replaced && tag_attr(tag, "display").is_none_or(|v| v != "block") {
                         current.push(Inline::Text {
+                            plain: pre_mask(&stack),
                             text,
                             ctx,
                             char_offset: 0,
@@ -745,6 +773,7 @@ pub(crate) fn parse_chapter_traced(
                             markup
                         };
                         current.push(Inline::Math {
+                            plain: pre_mask(&stack),
                             markup: markup.to_string(),
                             text,
                             ctx,
@@ -887,6 +916,7 @@ pub(crate) fn parse_chapter_traced(
                 if closing {
                     if let Some(OpenRuby {
                         base,
+                        plain,
                         rt,
                         ctx,
                         mut sources,
@@ -897,12 +927,14 @@ pub(crate) fn parse_chapter_traced(
                         let rt = rt.finish();
                         if rt.is_empty() {
                             current.push(Inline::Text {
+                                plain,
                                 text: base,
                                 ctx,
                                 char_offset: 0,
                             });
                         } else {
                             current.push(Inline::Ruby {
+                                plain,
                                 base,
                                 rt,
                                 ctx,
@@ -922,6 +954,7 @@ pub(crate) fn parse_chapter_traced(
                     if let Some(outer) = ruby.last_mut().filter(|r| !r.in_rt) {
                         if !outer.base.is_empty() {
                             current.push(Inline::Text {
+                                plain: outer.plain.clone(),
                                 text: std::mem::take(&mut outer.base),
                                 ctx: outer.ctx.clone(),
                                 char_offset: 0,
@@ -933,6 +966,7 @@ pub(crate) fn parse_chapter_traced(
                         stack.len() - usize::from(stack.last().is_some_and(|o| o.tag == "ruby"));
                     ruby.push(OpenRuby {
                         base: String::new(),
+                        plain: pre_mask(&stack),
                         rt: Reading::default(),
                         in_rt: false,
                         ctx: context(&elems, &stack, chapter_href),
@@ -1123,6 +1157,7 @@ pub(crate) fn parse_chapter_traced(
                 }
                 let rule_elem = ctx.elem;
                 current.push(Inline::Text {
+                    plain: pre_mask(&stack),
                     text: String::new(),
                     ctx,
                     char_offset: 0,
@@ -1159,6 +1194,7 @@ pub(crate) fn parse_chapter_traced(
                 }
                 origins.push(blocks.len(), current.len(), Part::added(lexeme.start, 1));
                 current.push(Inline::Text {
+                    plain: pre_mask(&stack),
                     text: "\u{200b}".to_string(),
                     ctx,
                     char_offset: 0,
@@ -1176,6 +1212,7 @@ pub(crate) fn parse_chapter_traced(
                 }
                 origins.push(blocks.len(), current.len(), Part::added(lexeme.start, 1));
                 current.push(Inline::Text {
+                    plain: pre_mask(&stack),
                     text: if closing { "」" } else { "「" }.to_string(),
                     ctx,
                     char_offset: 0,
@@ -1227,9 +1264,10 @@ pub(crate) fn parse_chapter_traced(
                             origins.push(
                                 blocks.len(),
                                 current.len(),
-                                Part::added(lexeme.start, plain_char_count(&value)),
+                                Part::added(lexeme.start, value.chars().count()),
                             );
                             current.push(Inline::Text {
+                                plain: pre_mask(&stack),
                                 text: value.into_owned(),
                                 ctx,
                                 char_offset: 0,
@@ -1289,12 +1327,14 @@ pub(crate) fn parse_chapter_traced(
         && !parts.hidden()
         && (cut_off || !pending.is_empty() || rest.contains('<'))
     {
+        let mut from = xhtml.len() - lexer.rest().len();
         if after_pre_start && pending.is_empty() {
-            rest = Cow::Owned(without_leading_newline(rest.into_owned()));
+            let stripped = without_leading_newline(rest.to_string());
+            from = past_newline(xhtml, from, &rest, &stripped);
+            rest = Cow::Owned(stripped);
         }
         let rest = decode_entities(&rest);
         let mut sources = if origins.is_on() {
-            let from = xhtml.len() - lexer.rest().len();
             origins.take_waiting(text_parts(&source_map, xhtml, from, xhtml.len(), &rest))
         } else {
             Vec::new()
@@ -1310,6 +1350,7 @@ pub(crate) fn parse_chapter_traced(
         } else {
             origins.append(blocks.len(), current.len(), &mut sources);
             current.push(Inline::Text {
+                plain: pre_mask(&stack),
                 text: pending,
                 ctx: context(&elems, &stack, chapter_href),
                 char_offset: 0,
@@ -1342,6 +1383,7 @@ pub(crate) fn parse_chapter_traced(
     for block in &mut blocks {
         let mut positions = Vec::with_capacity(block.inlines.len() + 1);
         if has_content(block) {
+            mask_block(&mut block.inlines);
             if !first {
                 if opts.build_plain_text {
                     plain_text.push('\n');
@@ -1353,31 +1395,40 @@ pub(crate) fn parse_chapter_traced(
                 positions.push(pos);
                 match inline {
                     Inline::Text {
-                        text, char_offset, ..
+                        text,
+                        plain,
+                        char_offset,
+                        ..
                     } => {
                         *char_offset = pos;
                         if opts.build_plain_text {
-                            plain_text.push_str(&plain_text_of(text));
+                            plain.push_plain(text, &mut plain_text);
                         }
-                        pos += plain_char_count(text);
+                        pos += plain.count(text);
                     }
                     Inline::Ruby {
-                        base, char_offset, ..
+                        base,
+                        plain,
+                        char_offset,
+                        ..
                     } => {
                         *char_offset = pos;
                         if opts.build_plain_text {
-                            plain_text.push_str(&plain_text_of(base));
+                            plain.push_plain(base, &mut plain_text);
                         }
-                        pos += plain_char_count(base);
+                        pos += plain.count(base);
                     }
                     Inline::Math {
-                        text, char_offset, ..
+                        text,
+                        plain,
+                        char_offset,
+                        ..
                     } => {
                         *char_offset = pos;
                         if opts.build_plain_text {
-                            plain_text.push_str(&plain_text_of(text));
+                            plain.push_plain(text, &mut plain_text);
                         }
-                        pos += plain_char_count(text);
+                        pos += plain.count(text);
                     }
                     Inline::Image { char_offset, .. } | Inline::Svg { char_offset, .. } => {
                         *char_offset = pos
@@ -1509,7 +1560,14 @@ pub(crate) fn parse_chapter_traced(
                 near_positions[block].iter_mut().for_each(|p| *p = start);
             }
         }
-        *trace = origins.finish(&near_positions, &content, &near_content, pos);
+        *trace = origins.finish(
+            &blocks,
+            xhtml,
+            &near_positions,
+            &content,
+            &near_content,
+            pos,
+        );
         for run in trace.iter_mut() {
             run.src = source_map.source(run.src);
         }
@@ -1559,17 +1617,26 @@ fn heading_offsets(marks: &[(usize, usize)], blocks: &[Block], end: usize) -> Ve
 
 /// 行内の最初の見える字の文字位置。画像と式は、その位置。
 fn first_visible(inline: &Inline) -> Option<usize> {
-    let after_blank = |text: &str, offset: usize| {
+    let after_blank = |text: &str, plain: &PlainMask, offset: usize| {
         let rest = text.trim_start();
-        (!rest.is_empty()).then(|| offset + plain_char_count(&text[..text.len() - rest.len()]))
+        (!rest.is_empty()).then(|| {
+            let blank = text[..text.len() - rest.len()].chars().count();
+            offset + plain.counted(text).take(blank).filter(|&c| c).count()
+        })
     };
     match inline {
         Inline::Text {
-            text, char_offset, ..
-        } => after_blank(text, *char_offset),
+            text,
+            plain,
+            char_offset,
+            ..
+        } => after_blank(text, plain, *char_offset),
         Inline::Ruby {
-            base, char_offset, ..
-        } => after_blank(base, *char_offset),
+            base,
+            plain,
+            char_offset,
+            ..
+        } => after_blank(base, plain, *char_offset),
         Inline::Image { char_offset, .. }
         | Inline::Math { char_offset, .. }
         | Inline::Svg { char_offset, .. } => Some(*char_offset),

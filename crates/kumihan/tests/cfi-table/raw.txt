@@ -70,19 +70,18 @@ resolve	epubcfi(/6/2!/4/2/2/2/1:0)	-
 ## raw-doctype-subset
 note	今の値: DOCTYPE の内部サブセットの終わり ` ]>` が本文に出る
 html	<!DOCTYPE html [ <!ENTITY x \"y\"> ]><html><head><title>t</title></head><body><p>本文</p></body></html>
-plain	6	 ]>\n本文
-0	epubcfi(/6/2!/999999:0)	0
-1	epubcfi(/6/2!/999999:1)	1
-2	epubcfi(/6/2!/999999:2)	2
-3	epubcfi(/6/2!/999999:3)	3
-4	epubcfi(/6/2!/4/2/1:0)	4
-5	epubcfi(/6/2!/4/2/1:1)	5
-6	epubcfi(/6/2!/4/2/1:2)	6
-resolve	epubcfi(/6/2!/4)	4
-resolve	epubcfi(/6/2!/4/2)	4
+plain	5	]>\n本文
+0	epubcfi(/6/2!/999999:1)	0
+1	epubcfi(/6/2!/999999:2)	1
+2	epubcfi(/6/2!/999999:3)	2
+3	epubcfi(/6/2!/4/2/1:0)	3
+4	epubcfi(/6/2!/4/2/1:1)	4
+5	epubcfi(/6/2!/4/2/1:2)	5
+resolve	epubcfi(/6/2!/4)	3
+resolve	epubcfi(/6/2!/4/2)	3
 resolve	epubcfi(/6/2!/4/4)	-
-resolve	epubcfi(/6/2!/4/2/1:0)	4
-resolve	epubcfi(/6/2!/4/2/1:1)	5
+resolve	epubcfi(/6/2!/4/2/1:0)	3
+resolve	epubcfi(/6/2!/4/2/1:1)	4
 resolve	epubcfi(/6/2!/4/2/2)	-
 resolve	epubcfi(/6/2!/4/2/2/1:0)	-
 resolve	epubcfi(/6/2!/4/2/3:0)	-
@@ -91,7 +90,7 @@ resolve	epubcfi(/6/2!/4/4/2)	-
 resolve	epubcfi(/6/2!/4/6/1:0)	-
 resolve	epubcfi(/6/2!/4/8)	-
 resolve	epubcfi(/6/2!/4/100)	-
-resolve	epubcfi(/6/2!/2)	4
+resolve	epubcfi(/6/2!/2)	3
 resolve	epubcfi(/6/2!/4/2/2/2/1:0)	-
 
 ## raw-html-body-attrs

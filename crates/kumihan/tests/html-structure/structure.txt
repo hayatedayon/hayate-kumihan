@@ -1538,18 +1538,18 @@ layout-no-relations	blocks=1 hash=72f7b3741e8cdaf7 anchors=[]
 layout-all	blocks=1 hash=b75c7b3689dfa799 anchors=[]
 
 ## br-blank-close-tag
-plain	一\n 二\n三
+plain	一\n二\n三
 anchors	[]
 semantics	[]
 B0 tag=p class=- len=3 hash=034a2a40967ae19d tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:2000:d0d1de73b4e6d05fe | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d940d8b6a447e812c]
   T@0 "一" link=- len=3 hash=034a2a40967ae19d tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:2000:d0d1de73b4e6d05fe | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d940d8b6a447e812c]
   BR@1
   T@2 "\n " link=- len=3 hash=034a2a40967ae19d tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:2000:d0d1de73b4e6d05fe | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d940d8b6a447e812c]
-  T@3 "二" link=- len=3 hash=034a2a40967ae19d tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:2000:d0d1de73b4e6d05fe | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d940d8b6a447e812c]
-  BR@4
-  T@5 "三" link=- len=3 hash=034a2a40967ae19d tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:2000:d0d1de73b4e6d05fe | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d940d8b6a447e812c]
-layout-no-relations	blocks=1 hash=8e0cb15fab796d11 anchors=[]
-layout-all	blocks=1 hash=70bfedea49e34ed3 anchors=[]
+  T@2 "二" link=- len=3 hash=034a2a40967ae19d tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:2000:d0d1de73b4e6d05fe | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d940d8b6a447e812c]
+  BR@3
+  T@4 "三" link=- len=3 hash=034a2a40967ae19d tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:2000:d0d1de73b4e6d05fe | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d940d8b6a447e812c]
+layout-no-relations	blocks=1 hash=6d58dc5d72dd526a anchors=[]
+layout-all	blocks=1 hash=a6bfe4c50f0edefc anchors=[]
 
 ## style-block
 plain	本文
@@ -1773,15 +1773,15 @@ layout-all	blocks=1 hash=e3b22b524e7a76f9 anchors=[]
 
 ## raw-doctype-subset
 note	今の値: DOCTYPE の内部サブセットの終わり ` ]>` が本文に出る
-plain	 ]>\n本文
+plain	]>\n本文
 anchors	[]
 semantics	[]
 B0 tag=body class=- len=2 hash=00bcab798e74b9ff tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5154899f60317a0b]
   T@0 " ]>" link=- len=2 hash=41ba2f2bb4cac29c tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
 B1 tag=p class=- len=3 hash=874ec13c55f21a0e tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5154899f60317a0b | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
-  T@4 "本文" link=- len=3 hash=874ec13c55f21a0e tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5154899f60317a0b | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
-layout-no-relations	blocks=2 hash=b804eabe592930cc anchors=[]
-layout-all	blocks=2 hash=273350cbe262602b anchors=[]
+  T@3 "本文" link=- len=3 hash=874ec13c55f21a0e tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5154899f60317a0b | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
+layout-no-relations	blocks=2 hash=7bcd46cffa330491 anchors=[]
+layout-all	blocks=2 hash=f5ca3ae8f9029ff0 anchors=[]
 
 ## raw-html-body-attrs
 plain	本文

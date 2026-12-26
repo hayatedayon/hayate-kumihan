@@ -130,7 +130,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | float/clear、段組み | 対応済み | 縦横両方、段内float。文字のブロックのfloatは、すぐ後ろの兄弟のブロックが `overflow` を `visible` 以外にしているときだけ横に並べる（番号のラベルと本文の形）。範囲外は、後ろが `overflow: visible` の段落の回り込み、右と左のfloatの組み合わせ、floatの中のfloat、`shape-outside`、行内のfloat、段組み・表・flex・grid の中のfloat（いずれもfloatを使わず縦に積む普通のブロックと同じに組む） |
 | display:none、visibility、opacity | 対応済み | visibility:hiddenは空間を保持、collapseは詰める |
 | text-transform、small-caps | 対応済み | 小文字を縮小した大文字で組む（all-small-caps含む） |
-| white-space、word-break、hyphens | 対応済み | `hyphens: none` の本は語を分けず、`manual` の本はソフトハイフンの位置だけで分ける。`auto` の本は、設定 `LayoutSettings::hyphenation` が `Off` でなければ、綴りから推測した位置でも分ける。指定の無い本は、この設定が `Auto`（既定）のときだけ、綴りから推測した位置でも分ける。`pre` は改行で行を分け、1 行より長い語を字の間で折り返し、最初の行に本文の字下げを掛けず、`break-spaces` は `pre-wrap` と同じに読む |
+| white-space、word-break、hyphens | 対応済み | `hyphens: none` の本は語を分けず、`manual` の本はソフトハイフンの位置だけで分ける。`auto` の本は、設定 `LayoutSettings::hyphenation` が `Off` でなければ、綴りから推測した位置でも分ける。指定の無い本は、この設定が `Auto`（既定）のときだけ、綴りから推測した位置でも分ける。`pre` は改行で行を分け、1 行より長い語を字の間で折り返し、最初の行に本文の字下げを掛けず、`break-spaces` は `pre-wrap` と同じに読む。本文の字（検索・読み上げ・文字位置が使う字）の空白は、CSS に関わらず `white-space: normal` の画面と同じで、空きになる改行とタブの並びは空白 1 つ、和字どうしの改行と行頭・行末の空白は本文に無い。`pre`・`listing`・`textarea` の要素の中は改行とタブを除いて書いたとおり。CSS だけで `pre` にした文章を本文から写し取ると、改行は空白 1 つになる |
 | vertical-align（super/sub） | 対応済み | sup/subのUA既定含む |
 | list-style-type | 対応済み | 十進・英字・ローマ・漢数字・かな等 |
 | page-break / break-before/after/inside | 対応済み | inside avoidは可能な範囲 |
