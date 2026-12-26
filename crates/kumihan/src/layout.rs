@@ -17,10 +17,10 @@ use crate::book::{Book, ImageProblem, ReadNotes};
 use crate::color::Color;
 use crate::css::{
     AlignItems, BackgroundRepeat, BackgroundSize, BlendKeyword, BorderImageRepeat, BoxPosition,
-    BoxSizing, CaptionSide, Clear, ComputedStyle, DecorationStyle, Display, EmptyCells,
-    FlexDirection, Float, FontKerning, FontVariantPosition, Hyphens, ItemAlignment, JustifyContent,
-    LineBreak, LineHeight, LineStyle, ObjectFit, Overflow, PageContext, PageParity, Position,
-    ResolveContext, RubyOverhang, StyleSheet, TableLayout, TextAlign, TextAutospace,
+    BoxSizing, CaptionSide, Clear, ComputedStyle, DecorationStyle, Display, ElementWritingMode,
+    EmptyCells, FlexDirection, Float, FontKerning, FontVariantPosition, Hyphens, ItemAlignment,
+    JustifyContent, LineBreak, LineHeight, LineStyle, ObjectFit, Overflow, PageContext, PageParity,
+    Position, ResolveContext, RubyOverhang, StyleSheet, TableLayout, TextAlign, TextAutospace,
     TextOrientation, TextOverflow, TextSpacingTrim, TextWrap, TrackSize, TransformFn,
 };
 use crate::display::{
@@ -4332,14 +4332,14 @@ fn out_of_flow_of(segment: &Segment) -> Option<&OutOfFlow> {
 
 /// 流れから外して置ける区間か。表の行、flex・grid の項目、直交する書字方向の箱は、それぞれの
 /// 組み方が流れの中で組む。
-fn can_leave_the_flow(segment: &Segment) -> bool {
+fn can_leave_the_flow(segment: &Segment, paper: bool) -> bool {
     match segment {
         Segment::Text {
             table_row,
             container,
             writing_override,
             ..
-        } => !*table_row && container.is_none() && writing_override.is_none(),
+        } => !*table_row && container.is_none() && (paper || writing_override.is_none()),
         Segment::Image { container, .. } => container.is_none(),
         Segment::PageBreak(..) => false,
     }
@@ -4347,14 +4347,14 @@ fn can_leave_the_flow(segment: &Segment) -> bool {
 
 /// `start` の区間から続く、同じ要素の区間の並びの終わりと、並びの全部を流れから外せるか。
 /// 並びの中の改ページは並びに含め、外せないものとする。
-fn out_of_flow_run(segments: &[Segment], start: usize, elem: ElemId) -> (usize, bool) {
+fn out_of_flow_run(segments: &[Segment], start: usize, elem: ElemId, paper: bool) -> (usize, bool) {
     let same = |seg: &Segment| out_of_flow_of(seg).is_some_and(|o| o.elem == elem);
     let mut end = start;
     let mut movable = true;
     let mut at = start;
     while let Some(segment) = segments.get(at) {
         if same(segment) {
-            movable &= at == end && can_leave_the_flow(segment);
+            movable &= at == end && can_leave_the_flow(segment, paper);
             end = at + 1;
         } else if !matches!(segment, Segment::PageBreak(..)) {
             break;
@@ -4680,7 +4680,18 @@ fn lay_out_of_flow(
         }
         return Some(placed);
     }
-    let vertical = place.vertical;
+    // 静的な位置はページの向きで、中の行は箱の向きで決める。
+    let page_vertical = place.vertical;
+    let vertical = group
+        .iter()
+        .find_map(|segment| match segment {
+            Segment::Text {
+                writing_override, ..
+            } => *writing_override,
+            _ => None,
+        })
+        .filter(|_| shared.paper)
+        .unwrap_or(page_vertical);
     let st = &*oof.style;
     let (is, ie, cs, ce) = if oof.image {
         (0.0, 0.0, 0.0, 0.0)
@@ -4912,7 +4923,9 @@ fn lay_out_of_flow(
         }
         (Some(left), _) => place.geo.left + left + margin_left,
         (None, Some(right)) => place.geo.width - place.geo.right - right - margin_right - box_w,
-        _ if vertical => place.geo.width - place.geo.right - place.cursor - margin_right - box_w,
+        _ if page_vertical => {
+            place.geo.width - place.geo.right - place.cursor - margin_right - box_w
+        }
         _ => place.geo.left + inset + margin_left,
     };
     let y0 = match (top, bottom) {
@@ -4920,7 +4933,7 @@ fn lay_out_of_flow(
         (None, Some(bottom)) => {
             place.geo.height - place.geo.bottom - bottom - margin_bottom - box_h
         }
-        _ if vertical => place.geo.top + margin_top,
+        _ if page_vertical => place.geo.top + margin_top,
         _ => place.geo.top + place.cursor + margin_top,
     };
     // 中身がページの外に出る箱は、字を失わないように流れに任せる。紙の版面では、外の字は
@@ -7265,6 +7278,10 @@ struct InlineBox {
     row: ElemId,
     style: std::rc::Rc<ComputedStyle>,
     ancestors: Vec<std::rc::Rc<ComputedStyle>>,
+    /// 箱の書字方向。縦なら `true`。
+    vertical: bool,
+    /// ページの向きと違うときの、箱の向き。
+    writing_override: Option<bool>,
     /// 段落の組み立て中は箱の中身、箱の組み立て中は段落の中身を持つ。
     items: Vec<Item>,
     segments: Vec<Segment>,
@@ -7315,8 +7332,10 @@ impl InlineBox {
                 break_style,
                 first_line,
                 mark,
+                writing_override,
                 ..
             } => {
+                *writing_override = self.writing_override;
                 *align = st.text_align;
                 *background = st.background_color;
                 *border = line_border(st);
@@ -8692,9 +8711,10 @@ fn chapter_segments(
         prev_container_key = container_tag.as_ref().map(|t| t.key.clone());
         // Element-level writing-mode differing from the book flow.
         // flex・grid の中の段落は入れ物が組むので、向きの違う箱にせず、行内の切り替えにする。
-        let writing_override = block_style
-            .orthogonal(vertical, resolve_ctx)
-            .filter(|_| container_tag.is_none());
+        // 紙の版面の位置指定の箱は、入れ物の中でも箱の向きで整形する。
+        let writing_override = block_style.orthogonal(vertical, resolve_ctx).filter(|_| {
+            container_tag.is_none() || (run_shared.paper && out_of_flow_depth.is_some())
+        });
         // 表の行と flex・grid の項目の余白は、入れ物の組み方が決める。
         let line_margins = if block.tag == "tr" || container_tag.is_some() {
             (0.0, 0.0)
@@ -8715,6 +8735,7 @@ fn chapter_segments(
         };
         // 本と向きの違う段落は、中の字をその段落の向きで整形する。行内の切り替えの扱いにすると、
         // 段落の字が 1 つのかたまりになって、折り返せない。
+        let page_vertical = vertical;
         let vertical = writing_override.unwrap_or(vertical);
         let mut flushed = 0usize;
         // A block of only no-break or ideographic spaces (and `<br/>`) is a blank line. In
@@ -8740,7 +8761,8 @@ fn chapter_segments(
         let mut flush_text = |segments: &mut Vec<Segment>,
                               items: &mut Vec<Item>,
                               shaper: &mut Shaper,
-                              runs: &mut Vec<word_runs::WordRun>| {
+                              runs: &mut Vec<word_runs::WordRun>,
+                              vertical: bool| {
             if let Some(at) = blank_at {
                 for item in items.iter_mut() {
                     item.for_each_glyph_mut(|glyph| {
@@ -9102,10 +9124,16 @@ fn chapter_segments(
                             }
                             let ancestors = containing_ancestors(&styles, &refs, k, true)?;
                             box_of_row.insert(rows[k], inline_boxes.len());
+                            let own = match styles[k].1.writing_mode {
+                                Some(ElementWritingMode::Other) | None => vertical,
+                                Some(mode) => mode.is_vertical(),
+                            };
                             inline_boxes.push(InlineBox {
                                 row: rows[k],
                                 style: std::rc::Rc::clone(&styles[k].1),
                                 ancestors,
+                                vertical: own,
+                                writing_override: (own != page_vertical).then_some(own),
                                 items: Vec::new(),
                                 segments: Vec::new(),
                                 carry: whitespace::Carry::LINE_START,
@@ -9128,6 +9156,7 @@ fn chapter_segments(
                     in_box = target;
                 }
             }
+            let vertical = in_box.map_or(vertical, |at| inline_boxes[at].vertical);
             ws_carry_update(&mut ws_carry, inline);
             // `<hr>`: 前までの本文を 1 つの区間にして、罫線だけの区間を足す。
             if crate::html::is_rule_mark(elems, inline) {
@@ -9142,10 +9171,10 @@ fn chapter_segments(
                         ctx.elem,
                     );
                     if !(rule_style.display_none || rule_style.visibility_hidden) {
-                        flush_text(&mut segments, &mut items, shaper, &mut word_runs);
+                        flush_text(&mut segments, &mut items, shaper, &mut word_runs, vertical);
                         items.extend(rule_item(&rule_style, settings, font_aliases, vertical));
                         items.push(Item::Break(NO_BREAK_OFFSET));
-                        flush_text(&mut segments, &mut items, shaper, &mut word_runs);
+                        flush_text(&mut segments, &mut items, shaper, &mut word_runs, vertical);
                     }
                 }
                 continue;
@@ -10447,7 +10476,7 @@ fn chapter_segments(
                             });
                             continue;
                         }
-                        flush_text(&mut segments, &mut items, shaper, &mut word_runs);
+                        flush_text(&mut segments, &mut items, shaper, &mut word_runs, vertical);
                         segments.push(Segment::Image {
                             image: img,
                             chapter,
@@ -10640,9 +10669,15 @@ fn chapter_segments(
         }
         items.push(Item::Break(NO_BREAK_OFFSET));
         if block.tag == "caption" && block_style.caption_side == CaptionSide::Bottom {
-            flush_text(&mut deferred_caption, &mut items, shaper, &mut word_runs);
+            flush_text(
+                &mut deferred_caption,
+                &mut items,
+                shaper,
+                &mut word_runs,
+                vertical,
+            );
         } else {
-            flush_text(&mut segments, &mut items, shaper, &mut word_runs);
+            flush_text(&mut segments, &mut items, shaper, &mut word_runs, vertical);
         }
         if !inline_boxes.is_empty() {
             let mut boxed = Vec::new();
@@ -10650,7 +10685,13 @@ fn chapter_segments(
                 let mut carry = whitespace::Carry::LINE_START;
                 inline_box.swap(&mut items, &mut segments, &mut carry);
                 items.push(Item::Break(NO_BREAK_OFFSET));
-                flush_text(&mut segments, &mut items, shaper, &mut word_runs);
+                flush_text(
+                    &mut segments,
+                    &mut items,
+                    shaper,
+                    &mut word_runs,
+                    inline_box.vertical,
+                );
                 inline_box.swap(&mut items, &mut segments, &mut carry);
                 let mut own = std::mem::take(&mut inline_box.segments);
                 own.iter_mut().for_each(|s| inline_box.restyle(s));
@@ -16510,7 +16551,7 @@ fn layout_chapters_inner(
     font_aliases: &[FontAlias],
     range: &[ChapterText],
     css: &StyleSheet,
-    vertical: bool,
+    mut vertical: bool,
     latin: bool,
 ) -> Vec<Page> {
     let settings = run.settings;
@@ -16680,6 +16721,11 @@ fn layout_chapters_inner(
                 // 4 辺がそろわない余白は扱わない。
                 let body =
                     active_sheet.resolve_path_refs(&chain[..chain.len().min(2)], &resolve_ctx);
+                // ページの向きも、ブラウザと同じく本の綴じ方向でなく `html`・`body` の指定で決める。
+                vertical = body
+                    .writing_mode
+                    .is_some_and(ElementWritingMode::is_vertical);
+                frames.vertical = vertical;
                 margin = even_margin(&body).map_or(0.0, |side| {
                     side.clamp(0.0, settings.page_width.min(settings.page_height) / 4.0)
                 });
@@ -16921,7 +16967,7 @@ fn layout_chapters_inner(
         seg_idx += 1;
         if seg_idx > flowing_until {
             if let Some(oof) = out_of_flow_of(segment) {
-                let (end, movable) = out_of_flow_run(&segments, seg_idx - 1, oof.elem);
+                let (end, movable) = out_of_flow_run(&segments, seg_idx - 1, oof.elem, paper);
                 // 紙の版面の位置指定の箱は、`body` の余白でなく紙を基準にする。
                 let place = PageBox {
                     geo: if paper {
@@ -18007,7 +18053,7 @@ fn layout_chapters_inner(
                         // なので、1 ページを超えたら答えは変わらず、そこでやめる。
                         while needed <= cross_full {
                             while segments.get(j).is_some_and(|seg| {
-                                out_of_flow_of(seg).is_some() && can_leave_the_flow(seg)
+                                out_of_flow_of(seg).is_some() && can_leave_the_flow(seg, paper)
                             }) {
                                 #[cfg(test)]
                                 AVOID_LOOKAHEAD_WORK.with(|w| w.set(w.get() + 1));

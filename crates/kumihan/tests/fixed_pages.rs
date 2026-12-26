@@ -7,8 +7,8 @@ use common::png_gray1;
 use hayate_kumihan::{
     display::{ClipCoord, ClipPath, GradientKind, Transform},
     formats::Format,
-    Color, ColorScheme, DisplayItem, Engine, LayoutSettings, OpenOptions, PageLayout, Rect,
-    WritingMode,
+    CharOffset, Color, ColorScheme, DisplayItem, Engine, LayoutSettings, OpenOptions, PageLayout,
+    Rect, TextRange, WritingMode,
 };
 use std::io::Write;
 
@@ -1393,6 +1393,88 @@ fn a_positioned_span_without_a_position_starts_at_the_head_of_its_paragraph() {
         (0.0, 0.0, 30.0, 40.0)
     );
     assert_eq!(glyph(&layout, 'え').y, a.y + 40.0);
+}
+
+#[test]
+fn a_positioned_box_is_set_in_its_own_direction() {
+    let style = "position:absolute;left:100px;top:100px;margin:0;font-size:20px;line-height:20px";
+    for (page, own) in [
+        ("horizontal-tb", "vertical-rl"),
+        ("vertical-rl", "horizontal-tb"),
+    ] {
+        let head = format!("<style>html{{writing-mode:{page}}} body{{margin:0}}</style>");
+        let block = format!(r#"<div style="{style};writing-mode:{own}">あい</div>"#);
+        let span = format!(r#"<p><span style="{style};writing-mode:{own}">あい</span></p>"#);
+        for body in [block, span] {
+            let layout = typeset(&head, &body);
+            let (a, i) = (glyph(&layout, 'あ'), glyph(&layout, 'い'));
+            let (dx, dy, end) = if own == "vertical-rl" {
+                (0.0, 20.0, (i.x + i.width / 2.0, i.y + i.height * 0.75))
+            } else {
+                (20.0, 0.0, (i.x + i.width * 0.75, i.y + i.height / 2.0))
+            };
+            assert_eq!((i.x - a.x, i.y - a.y), (dx, dy), "{page} {body}");
+            // 当たり判定と選択の矩形も、箱の向きで決まる。
+            let after = layout.page.position_at_point(end.0, end.1).unwrap();
+            assert_eq!(after.char_offset.get(), 2, "{page} {body}");
+            let both = TextRange::new(CharOffset::new(0), CharOffset::new(2));
+            let rects = layout
+                .page
+                .rects_for_range(hayate_kumihan::ChapterRange::new(0, both));
+            assert_eq!(rects.len(), 1, "{page} {body} {rects:?}");
+        }
+    }
+}
+
+#[test]
+fn the_direction_of_a_text_page_comes_from_its_style_sheet() {
+    let body = r#"<p style="margin:0">あい</p>"#;
+    let flat = typeset("", body);
+    assert_eq!(flat.page.writing_mode(), WritingMode::Horizontal);
+    let upright = typeset("<style>body{writing-mode:vertical-rl}</style>", body);
+    assert_eq!(upright.page.writing_mode(), WritingMode::Vertical);
+}
+
+#[test]
+fn each_page_of_a_spread_keeps_its_own_direction_for_hit_testing() {
+    let head = "<style>body,p{margin:0;font-size:20px;line-height:20px}</style>";
+    let across = r#"<p>あい</p>"#;
+    let down =
+        r#"<p style="position:absolute;left:100px;top:100px;writing-mode:vertical-rl">うえ</p>"#;
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let font = engine.load_user_font_file(FONT).unwrap();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = font.families[0].clone();
+    let book = OpenOptions::default()
+        .open_bytes(
+            &pages_book(
+                head,
+                &[(across, "page-spread-left"), (down, "page-spread-right")],
+            ),
+            Format::Epub,
+        )
+        .unwrap();
+    let spreads = hayate_kumihan::fixed_layout::fixed_layout_spreads(&book, 1600.0, 1200.0, false);
+    let spread = spreads
+        .iter()
+        .find(|s| s.placements.len() == 2)
+        .expect("a spread of two pages");
+    let mut session = engine.session(book).unwrap();
+    let laid = session
+        .fixed_layout_spread_page_typeset(spread, 1600.0, 1200.0, &settings)
+        .unwrap();
+    for (c, after) in [('い', (0.75, 0.5)), ('え', (0.5, 0.75))] {
+        let cell = glyph(&laid, c);
+        let at = (
+            cell.x + cell.width * after.0,
+            cell.y + cell.height * after.1,
+        );
+        let hit = laid.page.position_at_point(at.0, at.1).unwrap();
+        assert_eq!(hit.char_offset.get(), 2, "{c}");
+    }
 }
 
 /// 紙の版面は改ページしないので、紙より長い本文と float があっても、紙の分だけを組んで終わる。

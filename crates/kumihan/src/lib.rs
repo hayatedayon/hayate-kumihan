@@ -3231,8 +3231,8 @@ mod tests {
     fn a_scaled_fixed_layout_page_scales_transform_moves() {
         let engine = Engine::new();
         let mut book = book_with(
-            "<html><body><p style=\"transform:translate(-100px,40px)\">\
-             <u>固定</u></p></body></html>",
+            "<html><body style=\"writing-mode:vertical-rl\">\
+             <p style=\"transform:translate(-100px,40px)\"><u>固定</u></p></body></html>",
         );
         book.fixed_layout = true;
         book.fixed_layout_pages = vec![crate::book::FixedLayoutPage {
@@ -3326,6 +3326,46 @@ mod tests {
         };
         assert_eq!(calls(&blocks(200)) - calls(&blocks(100)), 100);
         assert_eq!(calls(&spans(200)) - calls(&spans(100)), 100);
+    }
+
+    /// 固定レイアウトの字のページの向きは、本が縦組みと推定されていても、スタイルの指定で決まる。
+    #[test]
+    fn a_fixed_layout_text_page_of_a_vertical_book_is_horizontal_without_a_writing_mode() {
+        let engine = Engine::new();
+        let direction = |css: &str| {
+            let mut book = book_with("<html><body><p>あい</p></body></html>");
+            book.css = css.to_string();
+            book.vertical = true;
+            book.fixed_layout = true;
+            book.fixed_layout_pages = vec![crate::book::FixedLayoutPage {
+                spine_index: 0,
+                chapter_index: Some(0),
+                href: "OEBPS/chap1.xhtml".to_string(),
+                idref: None,
+                linear: true,
+                reflowable: false,
+                width: Some(600),
+                height: Some(800),
+                image: None,
+                page_spread: None,
+                text_map: None,
+                has_more_than_image: false,
+                stretched: Default::default(),
+            }];
+            engine
+                .session(book)
+                .unwrap()
+                .fixed_layout_single_page_typeset(0, 600.0, 800.0, &LayoutSettings::default())
+                .unwrap()
+                .unwrap()
+                .page
+                .writing_mode()
+        };
+        assert_eq!(direction(""), WritingMode::Horizontal);
+        assert_eq!(
+            direction("html { writing-mode: vertical-rl }"),
+            WritingMode::Vertical
+        );
     }
 
     /// 固定レイアウトの字のページは紙の左上を原点にする。設定の余白も本の `@page` の余白も使わず、

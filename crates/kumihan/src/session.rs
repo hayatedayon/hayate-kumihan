@@ -1955,6 +1955,10 @@ impl BookSession {
             ground.z_index = i32::MIN / 2;
             page.items.push(DisplayItem::Rect(ground));
             clip_to_paper(&mut first, paper);
+            // 合成したページの向きは、最初の字のページの向き。字の向きは行の箱が持つ。
+            if done == 0 {
+                page.vertical = first.vertical;
+            }
             if mixed {
                 page.append_spread_page(first);
             } else {

@@ -2218,11 +2218,14 @@ impl Page {
         let mut previous: Option<&GlyphPlacement> = None;
         // 直前の字形の行（式の字形だけ）と、次の式の字形の行を探し始める行。
         let (mut row, mut hint) = (None, 0);
-        // 逆に読む行は回したページにしか無いので、あるときだけ字の行を引く。
-        let turned = self
+        // 向きの違う行か、逆に読む行（回したページだけ）があるページだけ、字の行を引く。
+        let lookup = self
             .lines
             .iter()
-            .any(|l| l.flags & LINE_REVERSED != 0)
+            .any(|l| {
+                l.flags & LINE_REVERSED != 0
+                    || (l.writing_mode() == WritingMode::Vertical) != vertical
+            })
             .then(|| LineLookup::new(&self.lines));
         for g in self.shown_glyphs() {
             if !in_range(g, start, end) || (part != 0 && g.effects().spread_page != part) {
@@ -2260,9 +2263,9 @@ impl Page {
                 }
             }
             // 逆に読む行は、次の字が手前（左か上）に来る。
-            let reversed = turned.as_ref().is_some_and(|lines| {
-                let line = self.line_from(lines, g);
-                self.reading_direction(g, line).is_reversed()
+            let (vertical, reversed) = lookup.as_ref().map_or((vertical, false), |lines| {
+                let direction = self.reading_direction(g, self.line_from(lines, g));
+                (direction.is_vertical(), direction.is_reversed())
             });
             // Merge with the previous rectangle when it is the same
             // column (vertical) or row (horizontal) and contiguous.
@@ -2281,13 +2284,13 @@ impl Page {
                     *last = union_rect(*last, r);
                     return true;
                 }
-                let before = if self.vertical {
+                let before = if vertical {
                     (last.y - (r.y + r.height)).abs() < 2.0
                 } else {
                     (last.x - (r.x + r.width)).abs() < 2.0
                 };
                 if same_line && reversed && before {
-                    if self.vertical {
+                    if vertical {
                         last.height = last.y + last.height - r.y;
                         last.y = r.y;
                     } else {
