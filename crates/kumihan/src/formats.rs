@@ -152,12 +152,16 @@ impl KfxHeader {
     }
 }
 
-/// 先頭の並びが KFX の入れ物の頭か。`CONT` は英単語の始まりでもあるので、版と、頭が指す範囲まで見る。
-/// ファイルの全部は無いことがあるので、範囲は大きさの上限と比べる。版は、読み手は使わないが、
-/// ここでは知っている 1 と 2 だけを当てる。
-fn sniff_kfx(bytes: &[u8]) -> bool {
+/// 先頭の並びが、大きさ `total` の KFX の入れ物の頭か。`CONT` は英単語の始まりでもあるので、版と、
+/// 頭が指す範囲まで見る。版は、読み手は使わないが、ここでは知っている 1 と 2 だけを当てる。
+fn is_kfx_header(bytes: &[u8], total: u64) -> bool {
     KfxHeader::read(bytes)
-        .is_some_and(|header| matches!(header.version, 1 | 2) && header.fits(MAX_KFX_BYTES))
+        .is_some_and(|header| matches!(header.version, 1 | 2) && header.fits(total))
+}
+
+/// [`is_kfx_header`]。ファイルの全部は無いことがあるので、範囲は大きさの上限と比べる。
+fn sniff_kfx(bytes: &[u8]) -> bool {
+    is_kfx_header(bytes, MAX_KFX_BYTES)
 }
 
 /// 文字で書く形式（HTML・FB2・MHTML）を、始まりの部分から見分ける。
@@ -235,9 +239,9 @@ pub enum Format {
     Odt,
     /// XML Paper Specification (`.xps`, `.oxps`).
     Xps,
-    /// A plain `.zip`: an EPUB, Aozora text with illustrations, comic
-    /// pages or one text file. Which one it is, is decided when the file is
-    /// opened.
+    /// A ZIP: an EPUB, DOCX, XPS, ODT, a Web Publication, a KFX package,
+    /// FBZ, Aozora text with illustrations, comic pages or one text file.
+    /// Which one it is, is decided by the entries when the file is opened.
     Zip,
 }
 
@@ -281,11 +285,10 @@ impl Format {
     ///
     /// A ZIP is not looked into: one that begins with the `mimetype` entry of
     /// EPUB or OpenDocument is told apart, and every other ZIP is
-    /// [`Format::Zip`]. Opening as [`Format::Zip`] reads an EPUB, comic pages,
-    /// Aozora text with its illustrations, or one text file. It does not read
-    /// DOCX, XPS, FBZ, a Web Publication or a KFX package, though they are
-    /// answered `Zip` too (opening fails, or takes the pictures inside for
-    /// comic pages): name their format yourself.
+    /// [`Format::Zip`]. Opening as [`Format::Zip`] looks at the names of the
+    /// entries and reads an EPUB, DOCX, XPS, ODT, a Web Publication, a KFX
+    /// package, FBZ, comic pages, Aozora text with its illustrations, or one
+    /// text file.
     ///
     /// ```
     /// use hayate_kumihan::Format;
@@ -531,6 +534,12 @@ fn open_path_as(path: &Path, format: Format, options: &OpenOptions) -> Result<Bo
                 ArchiveKind::Epub => crate::epub::open_epub_path(path, options),
                 #[cfg(not(feature = "epub"))]
                 ArchiveKind::Epub => Err(stub::disabled!("epub")),
+                ArchiveKind::Packaged(format) => match not_built(format) {
+                    Some(error) => Err(error),
+                    None => {
+                        open_path_as(path, format, options).map(|book| with_format(book, format))
+                    }
+                },
                 ArchiveKind::Zip(kind) => {
                     open_zip_kind(path, zip, kind, options.image_byte_limit())
                 }
@@ -882,7 +891,7 @@ pub(crate) use self::zip_book::open_zip_book;
 #[cfg(all(test, feature = "aozora"))]
 use self::zip_book::*;
 #[cfg(feature = "aozora")]
-pub(crate) use self::zip_book::{classify_archive, open_zip_kind, ArchiveKind, ZipKind};
+pub(crate) use self::zip_book::{classify_archive, not_built, open_zip_kind, ArchiveKind, ZipKind};
 #[cfg(feature = "markup")]
 pub(crate) use self::{markdown::open_markdown, markup::open_markup};
 #[cfg(feature = "web")]
