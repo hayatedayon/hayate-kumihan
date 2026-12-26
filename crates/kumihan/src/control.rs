@@ -88,8 +88,9 @@ pub struct Progress {
 /// # }
 /// ```
 ///
-/// `LayoutControl` is not `Send`: make it on the thread that calls the layout
-/// method, and give other threads a clone of the [`CancelToken`].
+/// `LayoutControl` is not `Send`, because its progress function runs on the
+/// thread that calls the layout method and so need not be `Send`: make it on
+/// that thread, and give other threads a clone of the [`CancelToken`].
 #[derive(Default)]
 pub struct LayoutControl<'a> {
     cancel: Option<CancelToken>,

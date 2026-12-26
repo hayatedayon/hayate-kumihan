@@ -700,6 +700,21 @@ const _: () = {
     }
 };
 
+// 別のスレッドへ渡して使える型。欄を足して失わないように、コンパイル時に確かめる。
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<Book>();
+    send_sync::<BookSession>();
+    send_sync::<Engine>();
+    send_sync::<Fonts>();
+    send_sync::<Page>();
+    send_sync::<Layout>();
+    send_sync::<Pagination>();
+    send_sync::<LayoutSettings>();
+    send_sync::<CancelToken>();
+    send_sync::<Error>();
+};
+
 impl GenericFamily {
     /// All of them, in the order of the variants.
     pub(crate) const ALL: [GenericFamily; 5] = [

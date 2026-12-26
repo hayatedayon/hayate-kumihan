@@ -200,6 +200,11 @@ fn catch_render<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 
 /// Rasterises display-list pages with `tiny-skia`.
 ///
+/// # Threads
+///
+/// A renderer is `Send`: it can be moved to another thread with what it keeps.
+/// It draws with `&mut self`, so one thread uses it at a time.
+///
 /// # What could not be drawn
 ///
 /// An image that cannot be decoded, a glyph that has no image and an effect
@@ -2129,6 +2134,12 @@ fn apply_backdrop_filter(
 #[cfg(test)]
 #[path = "../../kumihan/src/test_scaling.rs"]
 mod test_scaling;
+
+/// [`Renderer`] を別のスレッドへ渡せなくする変更は、ここでコンパイルに失敗する。
+const _: () = {
+    const fn send<T: Send>() {}
+    send::<Renderer>();
+};
 
 #[cfg(test)]
 mod tests {
