@@ -242,6 +242,8 @@ mod orientation_tests;
 mod package;
 #[cfg(feature = "pdf")]
 mod pdf;
+#[cfg(feature = "pdf")]
+mod pdf_tail;
 #[cfg(test)]
 mod positioned_tests;
 #[cfg(test)]

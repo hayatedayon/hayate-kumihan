@@ -25,6 +25,7 @@
 
 use crate::book::{BookParts, ChapterPart};
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek};
 use std::path::Path;
 
 use lopdf::{Dictionary, Document, Object, ObjectId};
@@ -35,6 +36,7 @@ use crate::book::{
     PublicationRendition, Rendition, Result, TocEntry,
 };
 use crate::location::CharOffset;
+use crate::pdf_tail::Tail;
 
 pub(crate) const MAX_PDF_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const MAX_PAGES: usize = 5_000;
@@ -3064,8 +3066,44 @@ pub(crate) enum Lock {
 /// `None` when it is not encrypted, when one of the two opens it, and when it
 /// cannot be read far enough to tell.
 pub(crate) fn lock(bytes: &[u8], password: Option<&str>) -> Option<Lock> {
+    let tail = Tail::open(std::io::Cursor::new(bytes), MAX_PDF_BYTES);
+    if let Some(told) = tail.and_then(|mut tail| lock_in_part(&mut tail, password)) {
+        return told;
+    }
     // Without a password a locked file is loaded no further than this needs.
     let doc = Document::load_mem(bytes).ok()?;
+    lock_of(&doc, password)
+}
+
+/// What [`lock`] says of an encrypted file, from its trailer and encryption
+/// dictionary alone. `None` when those do not tell.
+pub(crate) fn lock_in_part<R: Read + Seek>(
+    tail: &mut Tail<R>,
+    password: Option<&str>,
+) -> Option<Option<Lock>> {
+    let mut doc = Document::new();
+    doc.trailer = tail.trailer().clone();
+    let entry = doc.trailer.get(b"Encrypt").ok()?.clone();
+    let entry = match entry {
+        Object::Reference(id) => {
+            let object = tail.object(id)?;
+            doc.objects.insert(id, object.clone());
+            object
+        }
+        object => object,
+    };
+    // A value kept in another object is not followed here.
+    let dictionary = entry.as_dict().ok()?;
+    if dictionary
+        .iter()
+        .any(|(_, value)| matches!(value, Object::Reference(_)))
+    {
+        return None;
+    }
+    Some(lock_of(&doc, password))
+}
+
+fn lock_of(doc: &Document, password: Option<&str>) -> Option<Lock> {
     let (_, entry) = doc.dereference(doc.trailer.get(b"Encrypt").ok()?).ok()?;
     let dictionary = entry.as_dict().ok()?;
     let standard = dictionary
@@ -3354,7 +3392,7 @@ fn parse_pdf_book_unguarded(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     #[test]
     fn pdf_patch_shading_curved_and_edge_reuse() {
@@ -3891,7 +3929,7 @@ mod tests {
             .collect()
     }
 
-    fn encrypted_pdf(user_password: &[u8]) -> Vec<u8> {
+    pub(crate) fn encrypted_pdf(user_password: &[u8]) -> Vec<u8> {
         const PADDING: [u8; 32] = [
             0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA,
             0x01, 0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE,

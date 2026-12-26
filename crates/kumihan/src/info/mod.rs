@@ -386,6 +386,14 @@ fn read_from<R: Read + Seek>(
                     return Ok(info);
                 }
             }
+            #[cfg(feature = "pdf")]
+            if format == Format::Pdf {
+                // A book held in memory has no file name to go by.
+                let password = options.password.as_deref();
+                if let Some(info) = pdf::in_part(&mut reader, Path::new(""), password) {
+                    return Ok(info);
+                }
+            }
             #[cfg(feature = "aozora")]
             if format == Format::Zip {
                 if let Some(info) = zip_fast(&mut reader, no_title, options)? {
