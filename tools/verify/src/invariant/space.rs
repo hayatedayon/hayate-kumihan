@@ -14,9 +14,7 @@ use super::xml::{tokens, Kind, Token};
 use super::*;
 
 /// 中の空白が折りたたまれない（か、別の決まりがある）要素。
-const KEPT: &[&str] = &[
-    "pre", "textarea", "ruby", "rp", "rt", "script", "style", "math", "svg",
-];
+const KEPT: &[&str] = &["pre", "textarea", "script", "style", "math", "svg"];
 
 /// 前と後に空白を足すブロックの要素。表の中の境目は、下の組の検査で見る。
 const BLOCKS: &[&str] = &[
