@@ -133,38 +133,75 @@ impl PlainMask {
 
     /// `white-space: normal` の処理（組版と同じ [`process`]）で `text` に残る字を、本文の字にする印。
     /// 本文の印には字の並びは要らないので、[`Run`] は作らない。
+    #[cfg(test)]
     pub fn from_process(text: &str, carry: &mut Carry, ahead: Ahead) -> PlainMask {
-        let mut marks = Marks::default();
+        Self::write_process(text, carry, ahead, true, None).0
+    }
+
+    /// [`from_process`](PlainMask::from_process) の印を作りながら、同じ 1 回の走査で本文の字を
+    /// `out` に足し、足した字数も返す。印が要らない読みは `keep` を偽にして、印を作らない。
+    pub(crate) fn write_process(
+        text: &str,
+        carry: &mut Carry,
+        ahead: Ahead,
+        keep: bool,
+        out: Option<&mut String>,
+    ) -> (PlainMask, usize) {
+        let mut marks = Marks {
+            keep,
+            out,
+            edges: Vec::new(),
+            flipped: false,
+            count: 0,
+        };
         walk(text, Mode::Collapse, 0, carry, ahead, &mut marks);
-        marks.edges.shrink_to_fit();
-        PlainMask((!marks.edges.is_empty()).then(|| Box::new(marks.edges)))
+        let count = marks.count;
+        let mut edges = marks.edges;
+        edges.shrink_to_fit();
+        (
+            PlainMask((!edges.is_empty()).then(|| Box::new(edges))),
+            count,
+        )
     }
 }
 
-/// [`walk`] の結果から [`PlainMask`] の境を作る。
-#[derive(Default)]
-struct Marks {
+/// [`walk`] の結果から [`PlainMask`] の境を作り、本文の字を書き出す。残る字は [`Sink::text`] と
+/// [`Sink::space`] に渡る字で、改行やタブから残る 1 字も空白なので、ここで書ける。
+struct Marks<'a> {
+    keep: bool,
+    out: Option<&'a mut String>,
     edges: Vec<u32>,
     flipped: bool,
+    /// 本文の字の数。
+    count: usize,
 }
 
-impl Marks {
+impl Marks<'_> {
     /// `raw` 字目から、残る（`kept`）かどうかと、改行・タブか（`dropped`）が同じ字が続く。
     fn mark(&mut self, raw: usize, kept: bool, dropped: bool) {
-        if (kept == dropped) != self.flipped {
+        if self.keep && (kept == dropped) != self.flipped {
             self.flipped = !self.flipped;
             self.edges.extend(u32::try_from(raw).ok());
         }
     }
 }
 
-impl Sink for Marks {
-    fn text(&mut self, _off: usize, raw: usize, _text: &str, _chars: usize) {
+impl Sink for Marks<'_> {
+    fn text(&mut self, _off: usize, raw: usize, text: &str, chars: usize) {
         self.mark(raw, true, false);
+        self.count += chars;
+        if let Some(out) = self.out.as_deref_mut() {
+            out.push_str(text);
+        }
     }
 
-    fn space(&mut self, _off: usize, raw: usize, _c: char, from: u8) {
+    // `Collapse` の処理で残る空白は、元が改行やタブでも空白 1 つ。
+    fn space(&mut self, _off: usize, raw: usize, c: char, from: u8) {
         self.mark(raw, true, is_dropped_byte(from));
+        self.count += 1;
+        if let Some(out) = self.out.as_deref_mut() {
+            out.push(c);
+        }
     }
 
     fn dropped(&mut self, raw: usize, from: u8) {
@@ -400,6 +437,21 @@ fn walk(
             }
             let run = &text[at..end];
             let chars = run.chars().count();
+            // 字の後ろの続いた半角の空白は、次も字なら、1 つが必ず残る。空白ばかりの本文のために、
+            // 残る 1 つは字の続きと一緒に渡し、次の字まで進む。
+            let spaces = bytes[end..].iter().take_while(|&&b| b == b' ').count();
+            if spaces > 0 && bytes.get(end + spaces).is_some_and(|&next| !is_white(next)) {
+                sink.text(off, raw, &text[at..end + 1], chars + 1);
+                // ここに来るのは、続きに含めなかった 2 つ以上の空白だけ。
+                sink.dropped(raw + chars + 1, b' ');
+                off += chars + spaces;
+                raw += chars + spaces;
+                at_space = false;
+                broke = false;
+                at = end + spaces;
+                prev = Some(' ');
+                continue;
+            }
             sink.text(off, raw, run, chars);
             off += chars;
             raw += chars;

@@ -1687,12 +1687,14 @@ pub(crate) fn parse_chapter_traced(
     let mut pos = 0usize;
     let mut first = true;
     let mut hints = Vec::new();
+    // 本文の印は、塊を返す読みと、見出しの位置や出どころを調べる読みだけが後で使う。
+    let keep_masks =
+        opts.keep_blocks || opts.build_blocks || !heading_marks.is_empty() || origins.is_on();
     // pos_at[block][inline] = char offset; extra slot for end-of-block.
     let mut pos_at: Vec<Vec<usize>> = Vec::with_capacity(blocks.len());
     for block in &mut blocks {
         let mut positions = Vec::with_capacity(block.inlines.len() + 1);
         if has_content(block) {
-            mask_block(&mut block.inlines, &mut hints);
             if !first {
                 if opts.build_plain_text {
                     plain_text.push('\n');
@@ -1700,67 +1702,41 @@ pub(crate) fn parse_chapter_traced(
                 pos += 1;
             }
             first = false;
-            for inline in &mut block.inlines {
-                positions.push(pos);
-                match inline {
-                    Inline::Text {
-                        text,
-                        plain,
-                        char_offset,
-                        ..
-                    } => {
-                        *char_offset = pos;
-                        pos += if opts.build_plain_text {
-                            plain.push_plain(text, &mut plain_text)
-                        } else {
-                            plain.count(text)
-                        };
-                    }
-                    Inline::Ruby {
-                        base,
-                        plain,
-                        char_offset,
-                        ..
-                    } => {
-                        *char_offset = pos;
-                        pos += if opts.build_plain_text {
-                            plain.push_plain(base, &mut plain_text)
-                        } else {
-                            plain.count(base)
-                        };
-                    }
-                    Inline::Math {
-                        text,
-                        plain,
-                        char_offset,
-                        ..
-                    } => {
-                        *char_offset = pos;
-                        pos += if opts.build_plain_text {
-                            plain.push_plain(text, &mut plain_text)
-                        } else {
-                            plain.count(text)
-                        };
-                    }
-                    Inline::Image { char_offset, .. } | Inline::Svg { char_offset, .. } => {
-                        *char_offset = pos
-                    }
-                    Inline::Break { char_offset, .. } => {
-                        *char_offset = pos;
-                        if opts.build_plain_text {
-                            plain_text.push('\n');
+            let out = opts.build_plain_text.then_some(&mut plain_text);
+            mask_block(
+                &mut block.inlines,
+                &mut hints,
+                keep_masks,
+                out,
+                |out, inline, count| {
+                    positions.push(pos);
+                    match inline {
+                        Inline::Text { char_offset, .. }
+                        | Inline::Ruby { char_offset, .. }
+                        | Inline::Math { char_offset, .. } => {
+                            *char_offset = pos;
+                            pos += count;
                         }
-                        pos += 1;
-                    }
-                    Inline::CellEnd { char_offset, .. } => {
-                        *char_offset = pos;
-                        if opts.build_plain_text {
-                            plain_text.push('\u{3000}');
+                        Inline::Image { char_offset, .. } | Inline::Svg { char_offset, .. } => {
+                            *char_offset = pos
                         }
-                        pos += 1;
+                        Inline::Break { char_offset, .. } => {
+                            *char_offset = pos;
+                            if let Some(out) = out {
+                                out.push('\n');
+                            }
+                            pos += 1;
+                        }
+                        Inline::CellEnd { char_offset, .. } => {
+                            *char_offset = pos;
+                            if let Some(out) = out {
+                                out.push('\u{3000}');
+                            }
+                            pos += 1;
+                        }
                     }
-                }
-            }
+                },
+            );
         } else {
             for inline in &mut block.inlines {
                 positions.push(pos);

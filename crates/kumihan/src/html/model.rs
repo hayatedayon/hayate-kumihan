@@ -243,6 +243,18 @@ fn fill_next_hints(
 /// `text` を `white-space: normal` で処理して、本文の字の印を作る。字ごとの残る・残らないは、
 /// 返した印の [`PlainMask::counted`] で引ける。
 pub(crate) fn mask_text(text: &str, carry: &mut Carry, ahead: Ahead) -> PlainMask {
+    write_text(text, carry, ahead, true, None).0
+}
+
+/// [`mask_text`] と同じ印を作り、本文の字を `out` に足して字数も返す。印が要らなければ `keep` を
+/// 偽にする。
+fn write_text(
+    text: &str,
+    carry: &mut Carry,
+    ahead: Ahead,
+    keep: bool,
+    out: Option<&mut String>,
+) -> (PlainMask, usize) {
     // 改行もタブも続いた空白も無く、端の空白も残る行内は、すべての字が本文の字になる。
     let bytes = text.as_bytes();
     let kept_first = bytes.first() != Some(&b' ') || (!carry.at_space && !carry.broke);
@@ -255,9 +267,16 @@ pub(crate) fn mask_text(text: &str, carry: &mut Carry, ahead: Ahead) -> PlainMas
             prev: Some(last),
             broke: false,
         };
-        return PlainMask::default();
+        let count = match out {
+            Some(out) => {
+                out.push_str(text);
+                text.chars().count()
+            }
+            None => text.chars().count(),
+        };
+        return (PlainMask::default(), count);
     }
-    PlainMask::from_process(text, carry, ahead)
+    PlainMask::write_process(text, carry, ahead, keep, out)
 }
 
 /// 改行・CR・タブか、続いた半角の空白があるか。
@@ -273,7 +292,16 @@ fn has_break_tab_or_spaces(bytes: &[u8]) -> bool {
 /// `pre` の類の要素の中の字は、印をそのまま残す。
 ///
 /// `hints` は後ろに続くものの表の置き場で、塊ごとに割り当てないように使い回す。
-pub(crate) fn mask_block(inlines: &mut [Inline], hints: &mut Vec<Ahead>) {
+///
+/// 行内ごとに、本文の字を `out` に足してから `each` を呼ぶ（渡すのは `out`、行内、足した字数）。
+/// 印を後で読まない読みは `keep` を偽にする。
+pub(crate) fn mask_block(
+    inlines: &mut [Inline],
+    hints: &mut Vec<Ahead>,
+    keep: bool,
+    mut out: Option<&mut String>,
+    mut each: impl FnMut(Option<&mut String>, &mut Inline, usize),
+) {
     let mut carry = Carry::LINE_START;
     // 行内が 1 つの塊は、後ろが必ず行末。
     if inlines.len() == 1 {
@@ -289,7 +317,7 @@ pub(crate) fn mask_block(inlines: &mut [Inline], hints: &mut Vec<Ahead>) {
     }
     for (inline, &ahead) in inlines.iter_mut().zip(hints.iter()) {
         ws_carry_update(&mut carry, inline);
-        match inline {
+        let count = match inline {
             Inline::Text { text, plain, .. }
             | Inline::Ruby {
                 base: text, plain, ..
@@ -300,17 +328,33 @@ pub(crate) fn mask_block(inlines: &mut [Inline], hints: &mut Vec<Ahead>) {
                         prev: text.chars().next_back(),
                         broke: false,
                     };
+                    match out.as_deref_mut() {
+                        Some(out) => plain.push_plain(text, out),
+                        None => plain.count(text),
+                    }
                 } else {
-                    *plain = mask_text(text, &mut carry, ahead);
+                    let (mask, count) =
+                        write_text(text, &mut carry, ahead, keep, out.as_deref_mut());
+                    *plain = mask;
+                    count
                 }
             }
             // 式の本文は組版の字と別なので、それだけで 1 つの行として扱う。
             Inline::Math { text, plain, .. } => {
                 let mut alone = Carry::LINE_START;
-                *plain = mask_text(text, &mut alone, Next::LineEnd.into());
+                let (mask, count) = write_text(
+                    text,
+                    &mut alone,
+                    Next::LineEnd.into(),
+                    keep,
+                    out.as_deref_mut(),
+                );
+                *plain = mask;
+                count
             }
-            _ => {}
-        }
+            _ => 0,
+        };
+        each(out.as_deref_mut(), inline, count);
     }
 }
 
@@ -461,10 +505,11 @@ mod mask_tests {
     use super::*;
 
     /// 早道を持つ `mask_text` は、どの短い字の並びと前後の状態でも、処理をそのまま通した
-    /// `PlainMask::from_process` と同じ印と同じ引き継ぎを返す。
+    /// `PlainMask::from_process` と同じ印と同じ引き継ぎを返す。印を作りながら書く本文と字数は、
+    /// 印を作ってから [`PlainMask::push_plain`] で書いた物と同じで、印を作らない読みでも同じ。
     #[test]
     fn the_short_way_gives_the_same_mask_as_the_full_processing() {
-        const CHARS: [char; 7] = [' ', '\n', '\r', '\t', 'a', '和', '\u{200b}'];
+        const CHARS: [char; 8] = [' ', '\n', '\r', '\t', 'a', '和', '\u{200b}', '\u{3000}'];
         let mut texts = vec![String::new()];
         let mut from = 0;
         for _ in 0..5 {
@@ -511,6 +556,46 @@ mod mask_tests {
                             (full.at_space, full.prev, full.broke),
                             "{text:?} {before:?} {ahead:?}"
                         );
+                        // 続いた半角の空白は、1 つにしても書く本文が変わらない。
+                        let mut single = text.clone();
+                        while single.contains("  ") {
+                            single = single.replace("  ", " ");
+                        }
+                        let written = |text: &str| {
+                            let (mut carry, mut out) = (before, String::new());
+                            write_text(text, &mut carry, ahead, false, Some(&mut out));
+                            out
+                        };
+                        assert_eq!(
+                            written(text),
+                            written(&single),
+                            "{text:?} {before:?} {ahead:?}"
+                        );
+                        let mut expected = String::from("前");
+                        let count = masks.1.push_plain(text, &mut expected);
+                        for keep in [true, false] {
+                            let mut carry = before;
+                            let mut out = String::from("前");
+                            let got = write_text(text, &mut carry, ahead, keep, Some(&mut out));
+                            assert_eq!(
+                                (&out, got.1),
+                                (&expected, count),
+                                "{text:?} {before:?} {ahead:?} {keep}"
+                            );
+                            assert_eq!(
+                                got.0 == masks.1,
+                                keep || masks.1 == PlainMask::default(),
+                                "{text:?} {before:?} {ahead:?} {keep}"
+                            );
+                            assert_eq!(
+                                (carry.at_space, carry.prev, carry.broke),
+                                (full.at_space, full.prev, full.broke),
+                                "{text:?} {before:?} {ahead:?} {keep}"
+                            );
+                            let mut carry = before;
+                            let counted = write_text(text, &mut carry, ahead, keep, None).1;
+                            assert_eq!(counted, count, "{text:?} {before:?} {ahead:?} {keep}");
+                        }
                     }
                 }
             }
