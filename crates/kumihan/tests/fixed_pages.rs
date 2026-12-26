@@ -1436,6 +1436,36 @@ fn the_direction_of_a_text_page_comes_from_its_style_sheet() {
 }
 
 #[test]
+fn a_child_stays_inside_the_stacking_order_of_its_wrapper() {
+    let at = "position:absolute;left:0;top:0;margin:0;font-size:20px;line-height:20px";
+    let board = "position:absolute;left:0;top:0;width:100px;height:100px";
+    // 下の板の中の字は、`z-index` が大きくても、上の板の下に描く。板の中の順は `z-index` どおり。
+    for context in [
+        "z-index:1",
+        "z-index:1;opacity:0.9",
+        "transform:translate(0,0)",
+    ] {
+        let body = format!(
+            r#"<div style="{board};{context};background:red"><p style="{at};z-index:100">あ</p><p style="{at};z-index:50">い</p></div><div style="{board};z-index:2;background:blue"></div>"#
+        );
+        let layout = typeset("<style>body{margin:0}</style>", &body);
+        let order: Vec<char> = layout
+            .page
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(g) => Some(g.source_char()),
+                // 包みの `opacity` は色の不透明度に掛かるので、色味だけを見る。
+                DisplayItem::Rect(r) if (r.color().r, r.color().b) == (255, 0) => Some('R'),
+                DisplayItem::Rect(r) if (r.color().r, r.color().b) == (0, 255) => Some('B'),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ['R', 'い', 'あ', 'B'], "{context}");
+    }
+}
+
+#[test]
 fn each_page_of_a_spread_keeps_its_own_direction_for_hit_testing() {
     let head = "<style>body,p{margin:0;font-size:20px;line-height:20px}</style>";
     let across = r#"<p>あい</p>"#;
@@ -1475,6 +1505,247 @@ fn each_page_of_a_spread_keeps_its_own_direction_for_hit_testing() {
         let hit = laid.page.position_at_point(at.0, at.1).unwrap();
         assert_eq!(hit.char_offset.get(), 2, "{c}");
     }
+}
+
+/// 描く順。字はその字、赤・緑・青の矩形は `R`・`G`・`B`。
+fn painted(body: &str) -> String {
+    let layout = typeset("<style>body,p{margin:0}</style>", body);
+    layout
+        .page
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Glyph(g) => Some(g.source_char()),
+            // `opacity` は色の不透明度に掛かるので、色味だけを見る。
+            DisplayItem::Rect(r) => match (r.color().r, r.color().g, r.color().b) {
+                (255, 0, 0) => Some('R'),
+                (0, 255, 0) => Some('G'),
+                (0, 0, 255) => Some('B'),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+const BOARD: &str = "position:absolute;left:0;top:0;width:200px;height:200px";
+
+/// `z-index: 0` の包みは重なりの文脈を作り、`auto` の包みは作らない。
+#[test]
+fn a_zero_z_index_contains_its_children_and_auto_does_not() {
+    for (wrapper, order) in [
+        ("z-index:0", "RB"),
+        ("z-index:auto", "BR"),
+        ("", "BR"),
+        // 読めない値の宣言は捨てる。
+        ("z-index:2;z-index:front", "BR"),
+        // `initial` は auto に戻る。
+        ("z-index:2;z-index:initial", "BR"),
+    ] {
+        let body = format!(
+            r#"<div style="{BOARD};{wrapper}"><div style="{BOARD};z-index:5;background:#f00"></div></div><div style="{BOARD};z-index:1;background:#00f"></div>"#
+        );
+        // 包みが文脈を作れば中の箱は包みの順位（0）、作らなければ自分の順位（5）。
+        assert_eq!(painted(&body), order, "{wrapper}");
+    }
+}
+
+/// 負の `z-index` の箱は、流れの字より下、重なりの文脈の根の背景より上に描く。
+#[test]
+fn a_negative_z_index_goes_under_the_text_of_its_context() {
+    let under = format!(r#"<div style="{BOARD};z-index:-1;background:#00f"></div>"#);
+    assert_eq!(painted(&format!("<p>あ</p>{under}")), "Bあ");
+    for context in [
+        "z-index:0",
+        "z-index:2",
+        "opacity:0.9",
+        "transform:translate(0,0)",
+        "filter:blur(1px)",
+        "isolation:isolate",
+        "mix-blend-mode:multiply",
+        "clip-path:inset(0)",
+    ] {
+        let body =
+            format!(r#"<div style="{BOARD};{context};background:#f00"><p>あ</p>{under}</div>"#);
+        assert_eq!(painted(&body), "RBあ", "{context}");
+    }
+    // 包みが文脈を作らなければ、負の箱は包みの背景より下。
+    let body = format!(r#"<div style="{BOARD};background:#f00"><p>あ</p>{under}</div>"#);
+    assert_eq!(painted(&body), "BRあ");
+}
+
+/// `opacity` と `transform` の箱は、`z-index` が 0 の位置指定の箱と同じ順位で、文書の順に描く。
+#[test]
+fn opacity_and_transform_paint_in_document_order_with_positioned_boxes() {
+    let positioned = format!(r#"<div style="{BOARD};background:#f00"></div>"#);
+    for context in ["opacity:0.9", "transform:translate(0,0)"] {
+        let later =
+            format!(r#"<div style="width:200px;height:200px;{context};background:#00f"></div>"#);
+        assert_eq!(painted(&format!("{positioned}{later}")), "RB", "{context}");
+        let higher = format!(r#"<div style="{BOARD};z-index:1;background:#0f0"></div>"#);
+        let wrapper = format!(
+            r#"<div style="{BOARD};{context}"><div style="{BOARD};z-index:5;background:#00f"></div></div>"#
+        );
+        assert_eq!(painted(&format!("{higher}{wrapper}")), "BG", "{context}");
+    }
+}
+
+/// 本文の後ろの `relative` の包みの中の、入れ子の位置指定は、外の箱と一緒に流れに残る。
+#[test]
+fn a_box_in_a_box_in_a_wrapper_after_text_stays_below_the_text() {
+    let body = r#"<p>前</p><div style="position:relative"><div style="position:absolute;top:0;left:0"><p style="position:absolute;left:0;top:0">後</p></div></div>"#;
+    let layout = typeset("<style>body,p{margin:0}</style>", body);
+    let (before, after) = (glyph(&layout, '前'), glyph(&layout, '後'));
+    assert!(after.y >= before.y + before.height, "{before:?} {after:?}");
+}
+
+/// 位置の基準にするだけの低い包みの中の箱は、はみ出して全部見える。
+#[test]
+fn a_box_in_a_short_wrapper_shows_every_line() {
+    for height in ["0", "10px"] {
+        let body = format!(
+            r#"<div style="position:relative;height:{height}"><p style="position:absolute;left:0;top:0;width:200px">あい<br>うえ</p></div>"#
+        );
+        let layout = typeset("<style>body,p{margin:0}</style>", &body);
+        assert!(glyph(&layout, 'う').y > glyph(&layout, 'あ').y, "{height}");
+    }
+}
+
+/// 位置指定の箱の中身の途中に別の箱があっても、外の箱は 1 つに置く。
+#[test]
+fn a_box_split_by_an_inner_box_is_still_one_box() {
+    let body = r#"<div style="position:absolute;left:10px;top:20px;width:300px;height:400px;background:#00f"><p>あ</p><p style="position:absolute;left:200px;top:200px">ぴ</p><p>い</p></div>"#;
+    let layout = typeset("<style>body,p{margin:0}</style>", body);
+    assert_eq!(fills(&layout).len(), 1, "{:?}", fills(&layout));
+    let (first, second) = (glyph(&layout, 'あ'), glyph(&layout, 'い'));
+    assert!(second.y >= first.y + first.height, "{first:?} {second:?}");
+}
+
+/// 位置指定の箱の中の、中身の無い静的な箱は、紙の流れに出ないし、流れも進めない。
+#[test]
+fn an_empty_box_inside_an_absolute_box_does_not_move_the_paper_flow() {
+    let outer = |inner: &str| {
+        format!(
+            r#"<div style="position:absolute;left:10px;top:300px;width:300px"><p>あ</p>{inner}<p>い</p></div><p>う</p>"#
+        )
+    };
+    let head = "<style>body,p{margin:0}</style>";
+    let plain = typeset(head, &outer(""));
+    let with = typeset(
+        head,
+        &outer(r#"<div style="height:20px;background:#f00"></div>"#),
+    );
+    assert_eq!(glyph(&with, 'う'), glyph(&plain, 'う'));
+    let (first, second) = (glyph(&with, 'あ'), glyph(&with, 'い'));
+    assert!(second.y >= first.y + first.height, "{first:?} {second:?}");
+}
+
+/// 中身の無い行内の要素は、高さがあっても流れを進めない（行内の要素は高さを持たない）。
+#[test]
+fn an_empty_inline_element_does_not_move_the_flow() {
+    let head = "<style>body,p{margin:0}</style>";
+    let plain = typeset(head, "<p>あ</p>");
+    for span in [
+        r#"<span style="width:10px;height:100px"></span>"#,
+        r#"<i style="height:100px"></i>"#,
+    ] {
+        let with = typeset(head, &format!("{span}<p>あ</p>"));
+        assert_eq!(glyph(&with, 'あ'), glyph(&plain, 'あ'), "{span}");
+    }
+}
+
+/// 段落から抜いた行内の位置指定の箱は、外の箱の背景より後に描く。
+#[test]
+fn an_inline_box_is_painted_over_the_background_of_its_box() {
+    let body = r#"<div style="position:absolute;left:0;top:0;width:300px;height:300px;background:#f00"><p>あ<span style="position:absolute;left:10px;top:10px">い</span></p></div>"#;
+    let order = painted(body);
+    assert!(
+        order.find('R').unwrap() < order.find('い').unwrap(),
+        "{order}"
+    );
+}
+
+/// 中の箱が外の箱の字より前に書かれていても、外の箱の背景より後に描く。
+#[test]
+fn an_inner_box_written_first_is_painted_over_the_outer_box() {
+    let body = r#"<div style="position:absolute;left:0;top:0;width:300px;height:300px;background:#f00"><p style="position:absolute;left:10px;top:10px">い</p><p>あ</p></div>"#;
+    let order = painted(body);
+    assert!(
+        order.find('R').unwrap() < order.find('い').unwrap(),
+        "{order}"
+    );
+}
+
+/// 位置指定の行内の箱の末尾の改行は、箱の中の改行で、段落の行を増やさない。
+#[test]
+fn a_break_at_the_end_of_an_inline_box_stays_in_the_box() {
+    let head = "<style>body,p{margin:0}</style>";
+    let plain = typeset(head, "<p>あ</p>");
+    let with = typeset(
+        head,
+        r#"<p><span style="position:absolute;left:200px;top:100px">い<br></span>あ</p>"#,
+    );
+    assert_eq!(glyph(&with, 'あ'), glyph(&plain, 'あ'));
+}
+
+/// 重なりの順に箱を並べ直しても、間にある流れの字のリンクは、同じ字を指す。
+#[test]
+fn a_link_between_reordered_boxes_keeps_its_glyph() {
+    let body = r##"<p style="position:absolute;left:100px;top:100px;z-index:2;background:#f00">あ</p><p><a href="#x">リ</a></p><p style="position:absolute;left:100px;top:300px;z-index:1;background:#00f;transform:translate(300px,0)">いうえお</p>"##;
+    let layout = typeset("<style>body,p{margin:0}</style>", body);
+    let item = layout
+        .page
+        .items()
+        .iter()
+        .find(|item| matches!(item, DisplayItem::Glyph(g) if g.source_char() == 'リ'))
+        .expect("the link text");
+    let at = item
+        .effects()
+        .transform
+        .map(|m| m.apply((0.0, 0.0)))
+        .unwrap_or((0.0, 0.0).into());
+    let drawn = item.bounds();
+    let link = &layout.page.links()[0];
+    assert!(
+        (link.rect().x - (drawn.x + at.x)).abs() < 0.5,
+        "{:?} {drawn:?}",
+        link.rect()
+    );
+}
+
+/// 位置指定でない縦書きの `div` は、横書きのページでも、指定の幅の右上から字を並べる。
+#[test]
+fn a_vertical_block_in_a_horizontal_page_starts_at_the_top_right() {
+    let layout = typeset(
+        "<style>body,div{margin:0;font-size:40px}</style>",
+        r#"<div style="writing-mode:vertical-rl;width:800px;height:600px">あい</div>"#,
+    );
+    let (first, second) = (glyph(&layout, 'あ'), glyph(&layout, 'い'));
+    assert!(first.right() > PAGE_W - 40.0 && first.y < 40.0, "{first:?}");
+    assert!(second.y > first.y && second.x == first.x, "{second:?}");
+}
+
+/// 幅の指定の無い縦書きの `div` の列は、紙の中に収まる。
+#[test]
+fn a_vertical_block_without_a_width_stays_on_the_paper() {
+    let layout = typeset(
+        "<style>body,div{margin:0;font-size:40px}</style>",
+        r#"<div style="writing-mode:vertical-rl;height:600px">あい</div>"#,
+    );
+    let first = glyph(&layout, 'あ');
+    assert!(first.x >= 0.0 && first.x < 40.0, "{first:?}");
+}
+
+/// 位置指定の行内の要素の `::after` は、その箱の中に出す。
+#[test]
+fn the_generated_text_of_a_positioned_span_stays_in_its_box() {
+    let layout = typeset(
+        r#"<style>body,p{margin:0;font-size:40px}span::after{content:"後"}</style>"#,
+        r#"<p>本<span style="position:absolute;left:300px;top:300px">注</span>文</p>"#,
+    );
+    let (note, after) = (glyph(&layout, '注'), glyph(&layout, '後'));
+    assert!((after.y - note.y).abs() < 1.0, "{note:?} {after:?}");
+    assert!((after.x - note.right()).abs() < 1.0, "{note:?} {after:?}");
 }
 
 /// 紙の版面は改ページしないので、紙より長い本文と float があっても、紙の分だけを組んで終わる。

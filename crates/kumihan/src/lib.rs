@@ -1534,6 +1534,10 @@ pub enum Limit {
     /// only when nothing heavier was left out ([`Limit::DisplayItems`],
     /// [`Limit::Pages`], [`Limit::BlockItems`] come first).
     GlyphAllowance,
+    /// The cap on the boxes with `position: absolute` or `fixed` that one
+    /// sheet of a typeset fixed-layout page places. The boxes after it stay
+    /// in the flow of the text, where what runs past the sheet is not shown.
+    PositionedBoxes,
     /// The work allowed for matching CSS selectors in one chapter: 50 million
     /// steps, counted over the sheets of the book and
     /// [`LayoutSettings::user_css`] together. Once it is used up, the

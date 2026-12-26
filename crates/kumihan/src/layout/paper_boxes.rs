@@ -106,7 +106,22 @@ pub(super) fn paper_box(
     } else {
         (st.height, top.is_some() && bottom.is_some())
     };
-    let spacer = empty && !absolute && block_size.is_some();
+    // 絶対配置の箱の中の静的な箱は、紙の流れの位置には置けないので描かない。
+    if !absolute
+        && chain[..depth].iter().zip(refs).any(|((_, a), e)| {
+            !matches!(&*e.tag, "html" | "body")
+                && matches!(a.position, Position::Absolute | Position::Fixed)
+        })
+    {
+        return None;
+    }
+    // 流れを進めるのは、ブロックの要素だけ。
+    let block = match st.display {
+        Display::InlineBlock | Display::InlineFlex | Display::InlineGrid => true,
+        Display::Inline => false,
+        _ => crate::html::BLOCK_TAGS.contains(&&*refs[depth].tag),
+    };
+    let spacer = empty && !absolute && block && block_size.is_some();
     if !is_decorated(st) && !spacer {
         return None;
     }
@@ -144,7 +159,7 @@ pub(super) fn paper_box(
         } else {
             BoxFlow::Over
         };
-        (std::rc::Rc::new(own), Vec::new(), flow)
+        (std::rc::Rc::new(own), Default::default(), flow)
     };
     Some(OutOfFlow {
         elem: rows[depth],
@@ -153,6 +168,7 @@ pub(super) fn paper_box(
         image: false,
         ancestors,
         flow,
+        stack: super::stack_of(chain, rows, refs, depth),
     })
 }
 

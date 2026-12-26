@@ -1052,8 +1052,141 @@ struct OutOfFlow {
     /// 画像そのものが位置指定を持つ。画像の飾りは画像の表示項目が持つので、箱は描かない。
     image: bool,
     /// 紙の版面で、基準の箱を作る祖先（位置指定か `transform` を持つ物）。外から順。
-    ancestors: Vec<std::rc::Rc<ComputedStyle>>,
+    ancestors: Ancestors,
     flow: BoxFlow,
+    /// 紙の版面の重なりの順の鍵。[`stack_of`] を参照。
+    stack: std::rc::Rc<[StackLevel]>,
+}
+
+/// 重なりの文脈か位置指定の箱 1 段の順位。`z-index` と、文書の中の順。
+type StackLevel = (i32, usize);
+
+/// 紙の版面の位置指定の箱が、区間ごとに写さずに分け合う祖先の並び。
+type Ancestors = std::rc::Rc<[std::rc::Rc<ComputedStyle>]>;
+
+/// `chain[..=k]` の箱の重なりの順の鍵。外から順に、重なりの文脈を作る要素（`z-index` が `auto` で
+/// ない位置指定、`fixed`・`sticky`、`transform`、1 未満の `opacity`、`filter`、`clip-path`、`mask`、
+/// `mix-blend-mode`、`isolation: isolate`）と、その箱自身（位置指定のとき）を並べる。
+fn stack_of(
+    chain: &[(u32, std::rc::Rc<ComputedStyle>)],
+    rows: &[ElemId],
+    refs: &[&ElemRef],
+    k: usize,
+) -> std::rc::Rc<[StackLevel]> {
+    chain
+        .iter()
+        .zip(rows)
+        .zip(refs)
+        .enumerate()
+        .take(k + 1)
+        .filter_map(|(i, (((_, st), row), elem))| {
+            if matches!(&*elem.tag, "html" | "body") {
+                return None;
+            }
+            let positioned = st.position != Position::Static;
+            let context = (positioned && !st.z_index_auto)
+                || matches!(st.position, Position::Fixed | Position::Sticky)
+                || !st.transform.is_empty()
+                || st.opacity < 1.0
+                || !st.filter.is_empty()
+                || st.clip_path.is_some()
+                || st.mask_image.is_some()
+                || st.mask_gradient.is_some()
+                || st.mix_blend_mode.is_some()
+                || st.isolation;
+            (context || (i == k && positioned))
+                .then(|| (if positioned { st.z_index } else { 0 }, row.index()))
+        })
+        .collect()
+}
+
+/// 置いた箱 1 つの表示項目とリンクの範囲と、重なりの順の鍵。
+struct PlacedBox {
+    items: std::ops::Range<usize>,
+    links: std::ops::Range<usize>,
+    /// `items` の先頭のうち、箱の背景と枠の数。
+    decor: usize,
+    stack: std::rc::Rc<[StackLevel]>,
+}
+
+/// 重なりの文脈の中の箱があるページは、箱のまとまりを CSS の順に並べ直し、文脈の中身を
+/// その文脈の順位にそろえる。中の順は並びで表す。箱の背景と中身は分けて並べ、負の `z-index` の
+/// 箱が、その文脈の根の背景の上、中身の下に入るようにする。
+fn stack_boxes(page: &mut Page, boxes: &[PlacedBox]) {
+    // 重なりの文脈が無く、位置指定の箱が鍵の順にもう並んでいれば、そのままでよい。
+    let keys = || boxes.iter().map(|b| &b.stack).filter(|k| !k.is_empty());
+    if boxes.iter().all(|b| b.stack.len() <= 1) && keys().zip(keys().skip(1)).all(|(a, b)| a <= b) {
+        return;
+    }
+    for placed in boxes.iter().filter(|b| b.stack.len() > 1) {
+        let layer = placed.stack[0].0;
+        for item in &mut page.items[placed.items.clone()] {
+            *item.z_index_mut() = mark_positioned(0, layer);
+        }
+        for link in &mut page.links[placed.links.clone()] {
+            link.z_index = mark_positioned(0, layer);
+        }
+    }
+    let mut parts = Vec::with_capacity(boxes.len() * 2);
+    for placed in boxes {
+        let split = placed.items.start + placed.decor.min(placed.items.len());
+        if split > placed.items.start {
+            parts.push(PlacedBox {
+                items: placed.items.start..split,
+                links: placed.links.start..placed.links.start,
+                decor: 0,
+                stack: placed.stack.clone(),
+            });
+        }
+        // 中身の順位は、負の `z-index` の子より後で、0 以上の子より前。
+        let mut stack = placed.stack.to_vec();
+        stack.push((0, 0));
+        parts.push(PlacedBox {
+            items: split..placed.items.end,
+            links: placed.links.clone(),
+            decor: 0,
+            stack: stack.into(),
+        });
+    }
+    let boxes = &parts[..];
+    let mut order: Vec<&PlacedBox> = boxes.iter().collect();
+    order.sort_by(|a, b| a.stack.cmp(&b.stack));
+    let mut old: Vec<Option<DisplayItem>> = std::mem::take(&mut page.items)
+        .into_iter()
+        .map(Some)
+        .collect();
+    // 古い番号の項目が移った先の番号。
+    let mut moved = vec![0; old.len()];
+    let mut take = |old: &mut [Option<DisplayItem>], i: usize, items: &mut Vec<DisplayItem>| {
+        if let Some(item) = old[i].take() {
+            moved[i] = item_number(items.len());
+            items.push(item);
+        }
+    };
+    let mut at = 0;
+    for (slot, placed) in boxes.iter().zip(order) {
+        for i in at..slot.items.start {
+            take(&mut old, i, &mut page.items);
+        }
+        for i in placed.items.clone() {
+            take(&mut old, i, &mut page.items);
+        }
+        // 次の箱までの項目は、元の位置の後ろから続ける。
+        at = slot.items.end;
+    }
+    for i in at..old.len() {
+        take(&mut old, i, &mut page.items);
+    }
+    for link in &mut page.links {
+        if !link.glyphs.is_empty() {
+            let last = link.glyphs.end as usize - 1;
+            if let (Some(&start), Some(&end)) =
+                (moved.get(link.glyphs.start as usize), moved.get(last))
+            {
+                link.glyphs = start..end + 1;
+            }
+        }
+    }
 }
 
 /// 箱が流れに対してどうあるか。
@@ -4586,6 +4719,8 @@ struct PageBox {
     body: f32,
     vertical: bool,
     pitch: f32,
+    /// 紙の版面の紙の幅と高さ。行はこの長さまで作る（基準の箱からははみ出してよい）。
+    sheet: (f32, f32),
 }
 
 /// 箱の中の 1 区間。`inner` はその要素の中の要素の箱の飾り。
@@ -4615,15 +4750,25 @@ fn lay_out_of_flow(
     book: &Book,
     bg_cache: &mut ImageCache,
     shared: &RunShared,
-) -> Option<(usize, f32)> {
+) -> Option<(usize, f32, usize)> {
     // 基準を作る祖先があれば、その矩形の中の座標で組んでから、紙へ移して変形を掛ける。
     if !oof.ancestors.is_empty() {
         let base = containing_base(&oof.ancestors, place)?;
+        let [top, right, bottom, left] = oof.style.inset;
         // 流れに沿って決まる位置は、流れに何も置いていない紙の頭でだけ分かる。
-        if !base.anchored && place.cursor > place.body + 0.5 {
+        let placed_by_inset = if place.vertical {
+            left.is_some() || right.is_some()
+        } else {
+            top.is_some() || bottom.is_some()
+        };
+        let anchored = if placed_by_inset {
+            base.containing_anchored
+        } else {
+            base.flow_anchored
+        };
+        if !anchored && place.cursor > place.body + 0.5 {
             return None;
         }
-        let [top, right, bottom, left] = oof.style.inset;
         let containing = base.containing;
         if top.is_none() && bottom.is_some() && containing.height.is_none() {
             return None;
@@ -4644,6 +4789,7 @@ fn lay_out_of_flow(
             body: 0.0,
             vertical: place.vertical,
             pitch: place.pitch,
+            sheet: place.sheet,
         };
         let from = PlacedFrom::now(page);
         let own = OutOfFlow {
@@ -4651,8 +4797,9 @@ fn lay_out_of_flow(
             style: std::rc::Rc::clone(&oof.style),
             inner_box: oof.inner_box,
             image: oof.image,
-            ancestors: Vec::new(),
+            ancestors: Default::default(),
             flow: oof.flow,
+            stack: Default::default(),
         };
         let placed = lay_out_of_flow(page, group, &own, &inner, book, bg_cache, shared)?;
         // 位置の指定が無い向きは、基準の箱でなく、親の中身の箱から置く。
@@ -4747,11 +4894,13 @@ fn lay_out_of_flow(
     let mut pending_after = 0.0f32;
     let mut chapter_index = None;
     // 積む向きにページより長くなったら、ページには置けないので、残りの行は作らない。
-    let limit = if vertical {
-        place.geo.width
+    // 紙の版面は、基準の箱でなく紙の長さまで作る。
+    let limit_size = if shared.paper {
+        place.sheet
     } else {
-        place.geo.height
+        (place.geo.width, place.geo.height)
     };
+    let limit = if vertical { limit_size.0 } else { limit_size.1 };
     // 折り返した行が無ければ、箱は最も長い行に縮められる。
     let mut wrapped = false;
     let mut natural = 0.0f32;
@@ -4953,6 +5102,7 @@ fn lay_out_of_flow(
     }
 
     let whole = PlacedFrom::now(page);
+    let mut decor = 0;
     if !oof.image {
         let rects = block_box_items(
             Some(st),
@@ -4962,6 +5112,7 @@ fn lay_out_of_flow(
             book,
             bg_cache,
         );
+        decor = rects.len();
         page.items.extend(rects);
     }
     let mut at = cs;
@@ -5086,15 +5237,20 @@ fn lay_out_of_flow(
     }
     stack_links(&mut page.links[whole.links..], st.z_index);
     // 流れの中の静的な箱は、位置指定の箱より前に描かない。
+    // ただし、中身の無い `opacity`・`transform` の箱は、`z-index` が 0 の位置指定の箱と同じ順位。
+    let lifted =
+        matches!(oof.flow, BoxFlow::Advance(_)) && (st.opacity < 1.0 || !st.transform.is_empty());
     // 中身が流れにある要素の飾りは、位置指定でも持ち上げない（中身の字を隠さない）。
     if oof.flow != BoxFlow::Over && (!flowing || st.position != Position::Static) {
         paint_as_positioned(page, whole, st.z_index);
+    } else if lifted {
+        paint_as_positioned(page, whole, 0);
     }
     let advance = match oof.flow {
         BoxFlow::Advance(margins) => margins + if vertical { box_w } else { box_h },
         BoxFlow::Out | BoxFlow::Over => 0.0,
     };
-    chapter_index.map(|chapter| (chapter, advance))
+    chapter_index.map(|chapter| (chapter, advance, decor))
 }
 
 /// 画像を描く大きさと、`object-fit` で切り抜く所・寄せる量。
@@ -6074,6 +6230,9 @@ thread_local! {
 /// ページを際限なく作らないようにする。実在の本よりずっと大きい。
 const MAX_PAGES: usize = 100_000;
 
+/// 紙の版面の 1 枚に、流れから外して置く箱の数の上限。
+const MAX_SHEET_BOXES: usize = 10_000;
+
 #[cfg(test)]
 thread_local! {
     /// テストでページ数の上限を小さくする（スレッドごとの値）。
@@ -6092,6 +6251,8 @@ pub(crate) struct RunLimits {
     items: usize,
     /// ページ数（[`MAX_PAGES`]）。
     pages: usize,
+    /// 紙の 1 枚に流れから外して置く箱の数（[`MAX_SHEET_BOXES`]）。
+    boxes: usize,
     /// 1 章のセレクタの照合に使える仕事量（[`crate::css::MAX_MATCH_WORK_PER_CHAPTER`]）。
     match_work: u64,
     /// 画像の写しの合計（[`MAX_COPY_BYTES`]）。
@@ -6109,6 +6270,7 @@ impl Default for RunLimits {
         Self {
             items: MAX_DISPLAY_ITEMS,
             pages: MAX_PAGES,
+            boxes: MAX_SHEET_BOXES,
             match_work: crate::css::MAX_MATCH_WORK_PER_CHAPTER,
             copy_bytes: MAX_COPY_BYTES,
             #[cfg(test)]
@@ -6130,6 +6292,7 @@ impl RunLimits {
         Self {
             items: TEST_ITEM_CEILING.get().unwrap_or(default.items),
             pages: TEST_PAGE_CEILING.get().unwrap_or(default.pages),
+            boxes: default.boxes,
             match_work: TEST_MATCH_WORK.get().unwrap_or(default.match_work),
             copy_bytes: TEST_COPY_BYTES.get().unwrap_or(default.copy_bytes),
             text_float_off: TEST_TEXT_FLOAT_OFF.get(),
@@ -6158,6 +6321,8 @@ thread_local! {
 pub(crate) struct Ceilings {
     pub(crate) items: usize,
     pub(crate) pages: usize,
+    /// 紙の版面の 1 枚に、流れから外して置く箱の数（[`MAX_SHEET_BOXES`]）。
+    pub(crate) boxes: usize,
 }
 
 impl Default for Ceilings {
@@ -6165,6 +6330,7 @@ impl Default for Ceilings {
         Self {
             items: MAX_DISPLAY_ITEMS,
             pages: MAX_PAGES,
+            boxes: MAX_SHEET_BOXES,
         }
     }
 }
@@ -6181,6 +6347,12 @@ impl Ceilings {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_boxes(mut self, boxes: usize) -> Self {
+        self.boxes = boxes.min(MAX_SHEET_BOXES);
+        self
+    }
+
     /// 上限に届くと組むページが変わるので、下げたときは字体の環境の鍵に混ぜる。下げていなければ
     /// 鍵は変えない。
     pub(crate) fn keyed(self, key: crate::LayoutEnvironmentKey) -> crate::LayoutEnvironmentKey {
@@ -6192,6 +6364,9 @@ impl Ceilings {
         h.u64(key.0);
         h.u64(self.items as u64);
         h.u64(self.pages as u64);
+        if self.boxes != MAX_SHEET_BOXES {
+            h.u64(self.boxes as u64);
+        }
         crate::LayoutEnvironmentKey(h.finish())
     }
 }
@@ -6283,6 +6458,7 @@ impl RunShared {
     pub(crate) fn with_ceilings(mut self, ceilings: Ceilings) -> Self {
         self.limits.items = self.limits.items.min(ceilings.items);
         self.limits.pages = self.limits.pages.min(ceilings.pages);
+        self.limits.boxes = self.limits.boxes.min(ceilings.boxes);
         self
     }
 
@@ -6538,7 +6714,7 @@ impl RunState {
     fn note_cut(&self, ceiling: LayoutCeiling) {
         fn weight(c: LayoutCeiling) -> u8 {
             match c {
-                LayoutCeiling::GlyphAllowance(_) => 0,
+                LayoutCeiling::GlyphAllowance(_) | LayoutCeiling::PositionedBoxes(_) => 0,
                 LayoutCeiling::BlockItems(_) => 1,
                 LayoutCeiling::DisplayItems(_) | LayoutCeiling::Pages(_) => 2,
             }
@@ -7010,6 +7186,8 @@ pub(crate) enum LayoutCeiling {
     /// 字体が字数より増やす字形の、章ごとの余地（値は、その章の余地）。使い切ったあとは、字形を
     /// 増やす字体を次の字体に回すだけで、本文は切らない。
     GlyphAllowance(usize),
+    /// 紙の版面の 1 枚に流れから外して置く箱の数の上限。超えた箱は流れの中に置く。
+    PositionedBoxes(usize),
 }
 
 /// 章の組版の結果。上限で打ち切ったときは、どの上限で打ち切ったかを `cut` に入れる
@@ -7235,9 +7413,9 @@ fn containing_ancestors(
     refs: &[&ElemRef],
     k: usize,
     paper: bool,
-) -> Option<Vec<std::rc::Rc<ComputedStyle>>> {
+) -> Option<Ancestors> {
     if !placed_from_an_ancestor(chain, refs, k) {
-        return Some(Vec::new());
+        return Some(Default::default());
     }
     if !paper {
         return None;
@@ -7260,7 +7438,7 @@ fn out_of_flow_at(
     chain: &[(u32, std::rc::Rc<ComputedStyle>)],
     refs: &[&ElemRef],
     paper: bool,
-) -> Option<(usize, Vec<std::rc::Rc<ComputedStyle>>)> {
+) -> Option<(usize, Ancestors)> {
     let positioned = |(_, st): &(u32, std::rc::Rc<ComputedStyle>)| {
         matches!(st.position, Position::Absolute | Position::Fixed)
     };
@@ -7277,7 +7455,8 @@ fn out_of_flow_at(
 struct InlineBox {
     row: ElemId,
     style: std::rc::Rc<ComputedStyle>,
-    ancestors: Vec<std::rc::Rc<ComputedStyle>>,
+    ancestors: Ancestors,
+    stack: std::rc::Rc<[StackLevel]>,
     /// 箱の書字方向。縦なら `true`。
     vertical: bool,
     /// ページの向きと違うときの、箱の向き。
@@ -7309,6 +7488,7 @@ impl InlineBox {
             image: false,
             ancestors: self.ancestors.clone(),
             flow: BoxFlow::Out,
+            stack: self.stack.clone(),
         }
     }
 
@@ -7387,8 +7567,9 @@ struct Base<'a> {
     containing: Frame,
     /// 位置の指定が無い子を置く所（いちばん内側の祖先の中身の箱）。
     flow: Frame,
-    /// 位置が本文の流れによらず決まる。
-    anchored: bool,
+    /// `containing`・`flow` の位置が本文の流れによらず決まる。
+    containing_anchored: bool,
+    flow_anchored: bool,
     /// 祖先の `opacity` の積。子には継がれないので、置いた項目に掛ける。
     opacity: f32,
     transforms: Vec<BoxTransform<'a>>,
@@ -7416,7 +7597,8 @@ fn containing_base<'a>(
             width: (place.geo.width - place.body * 2.0).max(0.0),
             height: None,
         },
-        anchored: false,
+        containing_anchored: true,
+        flow_anchored: false,
         opacity: 1.0,
         transforms: Vec::new(),
     };
@@ -7490,16 +7672,29 @@ fn containing_base<'a>(
             width: (width - borders_x).max(0.0),
             height: height.map(|h| (h - borders_y).max(0.0)),
         };
+        // この祖先の位置が本文の流れによらないのは、積む向きの位置の指定で基準の箱から置く
+        // ときは基準の箱の、それ以外は流れの箱の位置がそうであるとき。
+        let inset_along = if place.vertical {
+            left.is_some() || right.is_some()
+        } else {
+            top.is_some() || bottom.is_some()
+        };
+        let anchored = if absolute && inset_along {
+            base.containing_anchored
+        } else {
+            base.flow_anchored
+        };
         if st.position != Position::Static || !st.transform.is_empty() {
             base.containing = padding;
+            base.containing_anchored = anchored;
         }
+        base.flow_anchored = anchored;
         base.flow = Frame {
             x: padding.x + pad_left,
             y: padding.y + pad_top,
             width: (padding.width - pads_x).max(0.0),
             height: padding.height.map(|h| (h - pads_y).max(0.0)),
         };
-        base.anchored |= absolute && (top.is_some() || bottom.is_some());
         base.opacity *= st.opacity.clamp(0.0, 1.0);
     }
     Some(base)
@@ -8627,6 +8822,11 @@ fn chapter_segments(
                     image: false,
                     ancestors: ancestors.clone(),
                     flow: BoxFlow::Out,
+                    stack: if run_shared.paper {
+                        stack_of(&chain, &block_rows, &block_refs, *k)
+                    } else {
+                        Default::default()
+                    },
                 })
             })
         };
@@ -9066,6 +9266,7 @@ fn chapter_segments(
         let mut parked = 0usize;
         // 直前に調べた行内の要素と、それが入る箱。
         let mut last_box: Option<(ElemId, Option<usize>)> = None;
+        let block_vertical = vertical;
         for (inline_index, (inline, range)) in block.inline_ranges().enumerate() {
             if content_replacement.is_some() {
                 break;
@@ -9083,19 +9284,20 @@ fn chapter_segments(
                     .note_cut(LayoutCeiling::BlockItems(run.shared.limits.items));
                 break;
             }
+            // この行内の要素が入る箱。
+            let mut box_target = in_box;
             if run_shared.paper {
-                // 改行は行内の要素を持たないので、次の字と同じ所に入れる。
-                let ctx = inline.context().or_else(|| {
-                    block.inlines[inline_index + 1..]
-                        .iter()
-                        .find_map(Inline::context)
-                });
-                let target = match (ctx, last_box) {
+                // 改行は `<br>` を囲む要素の中にある。
+                let at = match inline.context() {
+                    Some(ctx) => Some(ctx.elem),
+                    None => elems.parent(inline.elem()),
+                };
+                let target = match (at, last_box) {
                     (None, _) => None,
-                    (Some(ctx), Some((elem, found))) if elem == ctx.elem => found,
-                    (Some(ctx), _) => {
+                    (Some(at), Some((elem, found))) if elem == at => found,
+                    (Some(at), _) => {
                         let found = (|| {
-                            let chain = elems.chain(ctx.elem);
+                            let chain = elems.chain(at);
                             let rows = chain.ids();
                             if rows.len() <= block_len {
                                 return None;
@@ -9132,6 +9334,7 @@ fn chapter_segments(
                                 row: rows[k],
                                 style: std::rc::Rc::clone(&styles[k].1),
                                 ancestors,
+                                stack: stack_of(&styles, &rows, &refs, k),
                                 vertical: own,
                                 writing_override: (own != page_vertical).then_some(own),
                                 items: Vec::new(),
@@ -9140,26 +9343,37 @@ fn chapter_segments(
                             });
                             Some(inline_boxes.len() - 1)
                         })();
-                        last_box = Some((ctx.elem, found));
+                        last_box = Some((at, found));
                         found
                     }
                 };
-                if target != in_box {
-                    parked += items.len();
-                    if let Some(at) = in_box {
-                        inline_boxes[at].swap(&mut items, &mut segments, &mut ws_carry);
-                    }
-                    if let Some(at) = target {
-                        inline_boxes[at].swap(&mut items, &mut segments, &mut ws_carry);
-                    }
-                    parked = parked.saturating_sub(items.len());
-                    in_box = target;
-                }
+                box_target = target;
             }
-            let vertical = in_box.map_or(vertical, |at| inline_boxes[at].vertical);
-            ws_carry_update(&mut ws_carry, inline);
+            let mut vertical = in_box.map_or(block_vertical, |at| inline_boxes[at].vertical);
+            if box_target == in_box {
+                ws_carry_update(&mut ws_carry, inline);
+            }
             // `<hr>`: 前までの本文を 1 つの区間にして、罫線だけの区間を足す。
+            // 閉じる要素の `::after` は元の並びに入れるので、並びを入れ替えるのは閉じた後。
+            macro_rules! enter_box {
+                () => {
+                    if box_target != in_box {
+                        parked += items.len();
+                        if let Some(at) = in_box {
+                            inline_boxes[at].swap(&mut items, &mut segments, &mut ws_carry);
+                        }
+                        if let Some(at) = box_target {
+                            inline_boxes[at].swap(&mut items, &mut segments, &mut ws_carry);
+                        }
+                        parked = parked.saturating_sub(items.len());
+                        in_box = box_target;
+                        tail = None;
+                        vertical = in_box.map_or(block_vertical, |at| inline_boxes[at].vertical);
+                    }
+                };
+            }
             if crate::html::is_rule_mark(elems, inline) {
+                enter_box!();
                 ws_carry = whitespace::Carry::LINE_START;
                 if let Inline::Text { ctx, .. } = inline {
                     let rule_style = resolve_cached(
@@ -9275,6 +9489,10 @@ fn chapter_segments(
                     // まとめた割注の中の字は、外の字と詰めない。
                     tail = None;
                 }
+            }
+            if box_target != in_box {
+                enter_box!();
+                ws_carry_update(&mut ws_carry, inline);
             }
             // これから開く要素の中に割注の要素があれば、外の要素の `::before` の後で開く。
             let mut pending = element.filter(|_| open_warichu.is_none());
@@ -10530,6 +10748,11 @@ fn chapter_segments(
                                             image: true,
                                             ancestors,
                                             flow: BoxFlow::Out,
+                                            stack: if run.shared.paper {
+                                                stack_of(&styles, &rows, &refs, own)
+                                            } else {
+                                                Default::default()
+                                            },
                                         })
                                     },
                                 )
@@ -10697,14 +10920,12 @@ fn chapter_segments(
                 own.iter_mut().for_each(|s| inline_box.restyle(s));
                 boxed.append(&mut own);
             }
-            // 静的な位置は段落の頭にする。外の箱の区間の並びは割らない。
-            let mut at = block_segments_start;
-            if let Some((k, _)) = &out_of_flow_depth {
-                let outer = block_rows[*k];
-                while at > 0 && out_of_flow_of(&segments[at - 1]).is_some_and(|o| o.elem == outer) {
-                    at -= 1;
-                }
-            }
+            // 静的な位置は段落の頭にする。位置指定の箱の中の段落では、外の箱の後ろに置く。
+            let at = if out_of_flow_depth.is_some() {
+                segments.len()
+            } else {
+                block_segments_start
+            };
             segments.splice(at..at, boxed);
         }
         if block_style.page_break_after {
@@ -10727,7 +10948,135 @@ fn chapter_segments(
     }
     float_planner.finish(&mut segments, float_cx);
     segments.append(&mut deferred_caption);
+    if run_shared.paper {
+        gather_boxes(&mut segments, elems, run_shared);
+    }
     segments
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`gather_boxes`] が区間と祖先をたどった回数。
+    pub(crate) static GATHER_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 位置指定の箱の区間の並びが中の箱の区間で割れないように、中の箱を外の箱の後ろへ回す
+/// （中の箱の静的な位置は、外の箱の頭で近似する）。
+///
+/// 要素の番号は文書の順（親が子より先）なので、中にあるかは番号の範囲で分かる。区間は 1 回だけ
+/// 読み、開いた箱を積みながら、箱の木を作って外の箱から順に並べる。
+fn gather_boxes(segments: &mut [Segment], elems: &ElemTable, shared: &RunShared) {
+    let step = || {
+        #[cfg(test)]
+        GATHER_STEPS.with(|w| w.set(w.get() + 1));
+    };
+    if !segments.iter().any(|s| out_of_flow_of(s).is_some()) {
+        return;
+    }
+    // 要素ごとの、中の要素の番号の最後。
+    let mut last: Vec<usize> = (0..elems.len()).collect();
+    for row in (0..elems.len()).rev() {
+        if let Some(parent) = elems.parent_index(row) {
+            last[parent] = last[parent].max(last[row]);
+        }
+    }
+    let mut boxes = BoxTree::default();
+    let mut order = Vec::with_capacity(segments.len());
+    for (i, segment) in segments.iter().enumerate() {
+        if i % 1024 == 0 && shared.cancelled() {
+            return;
+        }
+        step();
+        let Some(elem) = out_of_flow_of(segment).map(|o| o.elem.index()) else {
+            boxes.take(&mut order);
+            order.push(i);
+            continue;
+        };
+        while let Some(&top) = boxes.open.last() {
+            let outer = boxes.nodes[top].elem;
+            if outer <= elem && elem <= last[outer] {
+                break;
+            }
+            step();
+            boxes.open.pop();
+        }
+        if boxes.open.is_empty() {
+            // 外の箱を出たので、ここまでの箱を並べる。
+            boxes.take(&mut order);
+        }
+        boxes.push(elem, i);
+    }
+    boxes.take(&mut order);
+    // `order[新しい位置] = 古い位置` を、行き先の表にして入れ替えで当てる。
+    let mut target = vec![0; order.len()];
+    for (new, &old) in order.iter().enumerate() {
+        target[old] = new;
+    }
+    for i in 0..segments.len() {
+        while target[i] != i {
+            let to = target[i];
+            segments.swap(i, to);
+            target.swap(i, to);
+        }
+    }
+}
+
+/// [`gather_boxes`] が作る、1 つの外の箱とその中の箱の木。
+#[derive(Default)]
+struct BoxTree {
+    /// 初めて出た順。先頭が外の箱。
+    nodes: Vec<BoxNode>,
+    by_elem: std::collections::HashMap<usize, usize>,
+    /// 外の箱から今の箱まで。
+    open: Vec<usize>,
+}
+
+struct BoxNode {
+    elem: usize,
+    own: Vec<usize>,
+    children: Vec<usize>,
+}
+
+impl BoxTree {
+    /// 要素 `elem` の箱の区間 `segment` を足す。`open` の先頭は `elem` を中に持つ箱。
+    fn push(&mut self, elem: usize, segment: usize) {
+        let parent = self.open.last().copied();
+        let node = match self.by_elem.get(&elem) {
+            Some(&node) => node,
+            None => {
+                let node = self.nodes.len();
+                self.nodes.push(BoxNode {
+                    elem,
+                    own: Vec::new(),
+                    children: Vec::new(),
+                });
+                self.by_elem.insert(elem, node);
+                if let Some(parent) = parent {
+                    self.nodes[parent].children.push(node);
+                }
+                node
+            }
+        };
+        if parent != Some(node) {
+            self.open.push(node);
+        }
+        self.nodes[node].own.push(segment);
+    }
+
+    /// 木の区間を、外の箱から順に `order` へ移して、木を空にする。
+    fn take(&mut self, order: &mut Vec<usize>) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut next = vec![0];
+        while let Some(node) = next.pop() {
+            order.append(&mut self.nodes[node].own);
+            next.extend(self.nodes[node].children.iter().rev());
+        }
+        self.nodes.clear();
+        self.by_elem.clear();
+        self.open.clear();
+    }
 }
 
 /// The rule an `<hr>` draws, from its computed style: the widest border
@@ -16906,6 +17255,9 @@ fn layout_chapters_inner(
     // この添字より前の区間は、位置指定があっても流れの中に置く。
     let mut flowing_until = 0usize;
     let first_only = run.shared.first_page_only;
+    let mut placed_boxes: Vec<PlacedBox> = Vec::new();
+    // 紙に流れから外して置いた箱の数。
+    let mut sheet_boxes = 0usize;
     'segments: while seg_idx < segments.len()
         && pages.len() < page_ceiling
         && !(first_only && !pages.is_empty())
@@ -16981,10 +17333,17 @@ fn layout_chapters_inner(
                     body: if paper { margin } else { 0.0 },
                     vertical,
                     pitch,
+                    sheet: (settings.page_width, settings.page_height),
                 };
                 let group = &segments[seg_idx - 1..end];
                 let first_on_page = page.items.is_empty();
-                let placed = movable
+                let before = PlacedFrom::now(&page);
+                let box_ceiling = run.shared.limits.boxes;
+                if paper && movable && sheet_boxes >= box_ceiling {
+                    run.state
+                        .note_cut(LayoutCeiling::PositionedBoxes(box_ceiling));
+                }
+                let placed = (movable && (!paper || sheet_boxes < box_ceiling))
                     .then(|| {
                         lay_out_of_flow(
                             &mut page,
@@ -16997,7 +17356,16 @@ fn layout_chapters_inner(
                         )
                     })
                     .flatten();
-                if let Some((chapter, advance)) = placed {
+                if let Some((chapter, advance, decor)) = placed {
+                    sheet_boxes += usize::from(paper);
+                    if paper && pages.is_empty() && !oof.stack.is_empty() {
+                        placed_boxes.push(PlacedBox {
+                            items: before.items..page.items.len(),
+                            links: before.links..page.links.len(),
+                            decor,
+                            stack: oof.stack.clone(),
+                        });
+                    }
                     cursor += advance;
                     if first_on_page {
                         page.chapter_index = chapter;
@@ -17429,12 +17797,42 @@ fn layout_chapters_inner(
                     Some(run.shared),
                     Strut::new(pitch),
                 );
-                let per_page = (((text_w - cs - ce) / pitch) as usize).max(1);
+                // 紙の版面は改ページしないので、箱を割らない。
+                let per_page = if paper {
+                    usize::MAX
+                } else {
+                    (((text_w - cs - ce) / pitch) as usize).max(1)
+                };
                 for (n, part) in lines.chunks(per_page).enumerate() {
                     if n > 0 {
                         new_page!();
                     }
-                    let box_w = (part.len() as f32 * pitch + cs + ce).min(text_w);
+                    // 紙の版面の列の間隔は、本の行の高さにする。指定の幅があれば、箱はその幅で、
+                    // 列は右の端から並べる。
+                    let advance = |line: &Line| {
+                        if paper {
+                            line_cross_advance(line, pitch)
+                        } else {
+                            pitch
+                        }
+                    };
+                    let given = style.filter(|_| paper).and_then(|st| {
+                        st.width.map(|width| {
+                            if st.box_sizing == BoxSizing::BorderBox {
+                                width
+                            } else {
+                                width + cs + ce
+                            }
+                        })
+                    });
+                    let box_w = given.unwrap_or_else(|| {
+                        let columns = if paper {
+                            part.iter().map(advance).sum::<f32>()
+                        } else {
+                            part.len() as f32 * pitch
+                        };
+                        (columns + cs + ce).min(text_w)
+                    });
                     let box_h = (part
                         .iter()
                         .map(|l| l.items.iter().map(|i| i.advance()).sum::<f32>())
@@ -17457,14 +17855,21 @@ fn layout_chapters_inner(
                             mask_img.as_ref(),
                         ));
                     }
+                    let mut taken = 0.0;
                     for (li, line) in part.iter().enumerate() {
-                        let x_center = geo.left + box_w - cs - li as f32 * pitch - pitch / 2.0;
+                        let step = advance(line);
+                        let x_center = if paper {
+                            taken += step;
+                            geo.left + box_w - cs - taken + step / 2.0
+                        } else {
+                            geo.left + box_w - cs - li as f32 * pitch - pitch / 2.0
+                        };
                         emit_column(
                             &mut page,
                             line,
                             x_center,
                             geo.top + cursor + is,
-                            pitch,
+                            step,
                             (col_len - is - ie).max(10.0),
                         );
                     }
@@ -19137,6 +19542,10 @@ fn layout_chapters_inner(
                 }
             }
         }
+    }
+    // 紙の版面は 1 ページだけ。
+    if pages.is_empty() {
+        stack_boxes(&mut page, &placed_boxes);
     }
     // 項目の上限で止まったときは上で控えてある。ここで残りの区間が余っているのは、
     // ページ数の上限でループを抜けたとき。

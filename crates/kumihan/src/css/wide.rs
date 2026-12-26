@@ -180,7 +180,7 @@ table! {
     ["bottom"] false => |d, s| { d.inset[2] = s.inset[2]; }
     ["left"] false => |d, s| { d.inset[3] = s.inset[3]; }
     ["inset"] false => |d, s| { cp!(d, s; inset); }
-    ["z-index"] false => |d, s| { cp!(d, s; z_index); }
+    ["z-index"] false => |d, s| { cp!(d, s; z_index, z_index_auto); }
     ["opacity"] false => |d, s| { cp!(d, s; opacity); }
     ["column-count"] false => |d, s| { cp!(d, s; column_count); }
     ["column-width"] false => |d, s| { cp!(d, s; column_width); }

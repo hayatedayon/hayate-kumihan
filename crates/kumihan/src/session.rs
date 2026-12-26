@@ -2293,6 +2293,13 @@ fn cut_warning(chapter_index: usize, cut: Option<layout::LayoutCeiling>) -> Opti
              the chapter is laid out"
             ),
         ),
+        layout::LayoutCeiling::PositionedBoxes(n) => (
+            Limit::PositionedBoxes,
+            format!(
+                "chapter {chapter_index} reached the limit on the positioned boxes of one sheet \
+             ({n} boxes): the boxes after that stay in the flow of the text"
+            ),
+        ),
         layout::LayoutCeiling::GlyphAllowance(n) => (
             Limit::GlyphAllowance,
             format!(

@@ -86,6 +86,11 @@ impl ElemTable {
         self.rows[id.index()].parent()
     }
 
+    /// 行の番号 `row` の親の行の番号。
+    pub(crate) fn parent_index(&self, row: usize) -> Option<usize> {
+        self.rows[row].parent().map(ElemId::index)
+    }
+
     pub(crate) fn push(&mut self, elem: ElemRef, parent: Option<ElemId>) -> ElemId {
         self.push_within(elem, parent, Self::MAX_HEAP_BYTES)
     }

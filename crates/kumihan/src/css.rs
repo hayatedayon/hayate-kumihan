@@ -1617,6 +1617,8 @@ pub struct ComputedStyle {
     /// top/right/bottom/left offsets in px.
     pub inset: [Option<f32>; 4],
     pub z_index: i32,
+    /// `z-index` が `auto`（初期値）。位置指定の箱でも、重なりの文脈を作らない。
+    pub(crate) z_index_auto: bool,
     pub transform: Vec<TransformFn>,
     /// transform-origin as (x fraction, y fraction, x px, y px).
     pub transform_origin: (f32, f32, f32, f32),
@@ -1850,6 +1852,7 @@ impl Default for ComputedStyle {
             position: Position::Static,
             inset: [None; 4],
             z_index: 0,
+            z_index_auto: true,
             transform: Vec::new(),
             transform_origin: (0.5, 0.5, 0.0, 0.0),
             box_shadow: Vec::new(),
@@ -5832,7 +5835,8 @@ fn apply_positioning_declaration(
             };
         }
         "z-index" => {
-            style.z_index = if v.eq_ignore_ascii_case("auto") {
+            style.z_index_auto = v.eq_ignore_ascii_case("auto");
+            style.z_index = if style.z_index_auto {
                 0
             } else {
                 v.parse::<i32>().unwrap_or(0).clamp(-100_000, 100_000)

@@ -126,11 +126,19 @@ fn pages_with_an_element_per_character_allocate_in_proportion_to_the_characters(
             .map(|i| format!(r#"<div style="{}"><p>あ</p></div>"#, at(i)))
             .collect()
     };
+    // 50 段ずつ位置指定の箱を入れ子にする。深さに比例して増える写しがあれば、ここで上限を超える。
+    let nested = |n: usize| -> String {
+        let open = r#"<div style="position:absolute;left:1px;top:1px">あ"#;
+        (0..n / 50)
+            .map(|_| format!("{}{}", open.repeat(50), "</div>".repeat(50)))
+            .collect()
+    };
     // 上限は 1 字あたりの確保の回数とバイト数。今の値の 2 割増し。
-    let forms: [Form<'_>; 3] = [
+    let forms: [Form<'_>; 4] = [
         ("blocks", &blocks, 130, 12 << 10),
         ("spans", &spans, 125, 11 << 10),
         ("wrapped", &wrapped, 180, 16 << 10),
+        ("nested", &nested, 300, 64 << 10),
     ];
     for (name, body, calls, bytes) in forms {
         let small = measure(&body(1000), 1000);

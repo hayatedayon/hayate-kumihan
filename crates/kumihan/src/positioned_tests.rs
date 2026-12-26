@@ -266,3 +266,55 @@ fn the_first_page_of_a_reflowable_item_is_all_that_is_broken() {
     assert_eq!(items, long_items);
     assert!((size - 40.0).abs() < 0.5, "{size}");
 }
+
+/// 位置指定の箱を深く入れ子にしても、区間を並べ直す仕事は深さの 2 乗にならない。
+#[test]
+fn nested_boxes_are_gathered_in_one_pass() {
+    let depth = 100;
+    let body = format!(
+        "{}{}",
+        "<div style=\"position:absolute\">あ".repeat(depth),
+        "</div>".repeat(depth)
+    );
+    crate::layout::GATHER_STEPS.with(|w| w.set(0));
+    lines_on_paper(body, usize::MAX);
+    let steps = crate::layout::GATHER_STEPS.with(|w| w.get());
+    assert!(steps > 0 && steps <= 8 * depth, "{steps}");
+}
+
+/// 紙の版面の位置指定の箱が上限を超えたら、超えた分は流れの中で組む。
+#[test]
+fn boxes_past_the_limit_of_a_sheet_stay_in_the_flow() {
+    use crate::layout::{Ceilings, RunShared, FLOW_LINES, OUT_OF_FLOW_LINES};
+    let book = BookParts {
+        chapters: vec![ChapterPart {
+            href: "OEBPS/c.xhtml".to_string(),
+            xhtml: format!(
+                "<html><body>{}</body></html>",
+                "<div style=\"position:absolute\">あ</div>".repeat(10)
+            ),
+            linear: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+    .into_book();
+    let settings = LayoutSettings {
+        page_width: 400.0,
+        page_height: 400.0,
+        margin: Some(0.0),
+        font_size: 20.0,
+        ..LayoutSettings::default()
+    };
+    let mut fs = crate::fonts::FontSystem::new();
+    fs.db_mut()
+        .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
+    let shared = RunShared::for_call(None)
+        .with_ceilings(Ceilings::default().with_boxes(3))
+        .on_paper();
+    FLOW_LINES.with(|w| w.set(0));
+    OUT_OF_FLOW_LINES.with(|w| w.set(0));
+    crate::layout::layout_chapter_of(&mut fs, &book, 0, &settings, &[], false, &shared);
+    assert_eq!(OUT_OF_FLOW_LINES.with(|w| w.get()), 3);
+    assert_eq!(FLOW_LINES.with(|w| w.get()), 7);
+}
