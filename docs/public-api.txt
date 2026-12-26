@@ -1,4 +1,10 @@
 # hayate-kumihan
+AccessibilityMetadata | struct [non_exhaustive] | { access_modes: Vec<String>, access_mode_sufficient: Vec<Vec<String>>, features: Vec<String>, hazards: Vec<String>, summary: Option<String>, conforms_to: Vec<String>, certified_by: Option<String>, certifier_credential: Option<String>, certifier_report: Option<String> }
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+BlendMode | enum [non_exhaustive] | { Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity }
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    .from_css:fn(keyword: &str) -> Option<Self>
+    .css_keyword:fn(self: Self) -> &'static str
 Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertical: bool, page_progression: PageProgressionDirection, toc: Vec<TocEntry>, metadata: Metadata, cover: Option<Cover>, fixed_layout: bool, landmarks: Vec<TocEntry>, page_list: Vec<TocEntry>, guide: Vec<GuideEntry>, rendition: Rendition, media_overlays: Vec<MediaOverlay>, spine_cfi_step: usize, fixed_layout_pages: Vec<FixedLayoutPage>, renditions: Vec<PublicationRendition>, selected_rendition: usize, unknown_annotations: Vec<String>, content_features: Vec<String> ..private }
     traits: Clone, Debug, Default
     .word_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
@@ -120,6 +126,12 @@ CharOffset | struct | (_)
     .get:fn(self: Self) -> usize
     .saturating_sub:fn(self: Self, count: usize) -> Self
     .distance:fn(self: Self, earlier: Self) -> usize
+ClipCoord | struct | { value: f32, percent: bool }
+    traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    .resolve:fn(self: &Self, base: f32) -> f32
+ClipPath | enum [non_exhaustive] | { Inset{top: ClipCoord, right: ClipCoord, bottom: ClipCoord, left: ClipCoord, radius: f32}, Circle{radius: ClipCoord, cx: ClipCoord, cy: ClipCoord}, Ellipse{rx: ClipCoord, ry: ClipCoord, cx: ClipCoord, cy: ClipCoord}, Polygon(Vec<(ClipCoord, ClipCoord)>), EvenOddPolygon(Vec<(ClipCoord, ClipCoord)>), PageRect{x: f32, y: f32, w: f32, h: f32} }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    .contains:fn(self: &Self, x: f32, y: f32, w: f32, h: f32, px: f32, py: f32) -> bool
 Color | struct | { r: u8, g: u8, b: u8, a: u8 }
     traits: Clone, Copy, Debug, Default, Eq, From, Hash, PartialEq, StructuralPartialEq
     .BLACK: const Color
@@ -130,6 +142,27 @@ Color | struct | { r: u8, g: u8, b: u8, a: u8 }
     .to_array:fn(self: Self) -> [u8; 4]
 ColorScheme | enum [non_exhaustive] | { Light, Dark }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+Cover | struct [non_exhaustive] | {  ..private }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    .new:fn<impl Into<String>, impl Into<String>>(href: impl Into, media_type: impl Into) -> Self
+    .href:fn(self: &Self) -> &str
+    .media_type:fn(self: &Self) -> &str
+    .width:fn(self: &Self) -> Option<u32>
+    .height:fn(self: &Self) -> Option<u32>
+    .bytes:fn(self: &Self) -> Option<&Arc<[u8]>>
+Creator | struct [non_exhaustive] | { name: String, role: Option<String>, file_as: Option<String>, id: Option<String> }
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+DecodedImage | struct | {  ..private }
+    traits: Debug
+    .new:fn(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self>
+    .images_left_out:fn(self: &Self) -> &[LeftOutImage]
+    .width:fn(self: &Self) -> u32
+    .height:fn(self: &Self) -> u32
+    .rgba:fn(self: &Self) -> &[u8]
+DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, gradient: Option<Gradient>, blend_mode: Option<BlendMode>, backdrop_filter: Vec<FilterFn> }
+    traits: Clone, Debug, Default
+    .is_empty:fn(self: &Self) -> bool
+    .into_arc:fn(self: Self) -> Option<Arc<Self>>
 DisplayItem | enum [non_exhaustive] | { Glyph(GlyphPlacement), Rect(RectPlacement), Image(ImagePlacement) }
     traits: Clone, Debug
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
@@ -170,6 +203,17 @@ Error | struct | {  ..private }
     .new:fn<impl Into<String>>(kind: ErrorKind, message: impl Into) -> Self
 ErrorKind | enum [non_exhaustive] | { Io, Corrupt, Unsupported, LimitExceeded, NoFonts, Panicked, InvalidInput, Cancelled, NotFound, PasswordRequired }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+FilterFn | enum [non_exhaustive] | { Blur(f32), Brightness(f32), Contrast(f32), Grayscale(f32), Sepia(f32), Saturate(f32), HueRotate(f32), Invert(f32), Opacity(f32), DropShadow(Shadow) }
+    traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    .apply_pixel:fn(self: &Self, px: [u8; 4]) -> [u8; 4]
+FixedLayoutImage | struct [non_exhaustive] | { href: String, media_type: String, width: Option<u32>, height: Option<u32> }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+FixedLayoutPage | struct [non_exhaustive] | { spine_index: usize, chapter_index: Option<usize>, href: String, idref: Option<String>, linear: bool, width: Option<u32>, height: Option<u32>, image: Option<FixedLayoutImage>, page_spread: Option<PageSpreadSide> }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+FixedPagePlacement | struct [non_exhaustive] | { page_index: usize, x: f32, y: f32, width: f32, height: f32, scale: f32 }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+FixedSpread | struct [non_exhaustive] | { placements: Vec<FixedPagePlacement> }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
 FontData | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug
     .bytes:fn(self: &Self) -> &[u8]
@@ -207,6 +251,11 @@ GlyphImage | struct [non_exhaustive] | { kind: GlyphImageKind, left: i32, top: i
     .data:fn(self: &Self) -> &[u8]
 GlyphImageKind | enum [non_exhaustive] | { Mask, Color }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+GlyphMut | struct | {  ..private }
+    traits: Debug, Deref
+    .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
+GlyphOrientation | enum [non_exhaustive] | { Upright, Sideways }
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 GlyphPlacement | struct | {  ..private }
     traits: Clone, Debug
     .font:fn(self: &Self) -> FontId
@@ -223,6 +272,15 @@ GlyphPlacement | struct | {  ..private }
     .image_position:fn(self: &Self, image: &GlyphImage) -> Point
     .effects:fn(self: &Self) -> &DisplayEffects
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
+GlyphRole | enum [non_exhaustive] | { Base, Annotation }
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+Gradient | struct [non_exhaustive] | { kind: GradientKind, stops: Vec<(f32, Color)>, repeating: bool }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    .sample:fn(self: &Self, fx: f32, fy: f32) -> Color
+GradientKind | enum [non_exhaustive] | { Linear{angle_deg: f32}, Radial{cx: f32, cy: f32, radius: f32}, Conic{cx: f32, cy: f32, from_deg: f32} }
+    traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+GuideEntry | struct [non_exhaustive] | { kind: String, title: String, href: String, fragment: Option<String>, chapter_index: Option<usize>, char_offset: Option<CharOffset> }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
 Highlight | struct [non_exhaustive] | { range: ChapterRange, color: Color }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     .new:fn(range: ChapterRange, color: Color) -> Self
@@ -247,6 +305,11 @@ ImageHandle | struct | {  ..private }
     .encoded:fn(self: &Self) -> Result<Option<EncodedImage>>
     .decode_cost:fn(self: &Self, width: u32, height: u32) -> u64
     .decode:fn(self: &Self) -> Result<Arc<DecodedImage>>
+ImageId | struct | (_)
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    .get:fn(self: Self) -> u64
+ImageInfo | struct [non_exhaustive] | { href: String, media_type: String, byte_len: usize, width: Option<u32>, height: Option<u32> }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
 ImagePlacement | struct | {  ..private }
     traits: Clone, Debug
     .new:fn(rect: Rect, image: ImageHandle) -> Self
@@ -265,6 +328,8 @@ ImagePlacement | struct | {  ..private }
     .is_upscaled:fn(self: &Self) -> bool
     .fit_scale:fn(self: &Self, max_w: f32, max_h: f32) -> f32
     .fit_size:fn(self: &Self, max_w: f32, max_h: f32) -> (f32, f32)
+ItemMut | enum [non_exhaustive] | { Glyph(GlyphMut<'a>), Rect(&'a mut RectPlacement), Image(&'a mut ImagePlacement) }
+    traits: Debug
 Layout | struct [non_exhaustive] | { pages: Vec<Page>, warnings: Vec<LayoutWarning> ..private }
     traits: Clone, Debug
     .pagination:fn(self: &Self) -> Pagination
@@ -314,6 +379,8 @@ LayoutWarning | struct [non_exhaustive] | { kind: LayoutWarningKind, chapter_ind
     traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
 LayoutWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterFailed, ResourceFailed, ImageUnreadable }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+LeftOutImage | struct [non_exhaustive] | { id: ImageId, href: Option<String> }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
 Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance, SelectorMatching, Svg, SvgText, CssBytes, FontBytes, TocEntries, ImageBytes, EntryBytes, StyleSheets, MediaOverlays, Chapters }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 LineBox | struct | {  ..private }
@@ -327,10 +394,16 @@ LinkArea | struct | {  ..private }
     traits: Clone, Debug
     .rect:fn(self: &Self) -> Rect
     .target:fn(self: &Self) -> &LinkTarget
+LinkTarget | enum [non_exhaustive] | { Internal{href: String, chapter_index: usize, char_offset: Option<CharOffset>}, External{href: String} }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    .href:fn(self: &Self) -> &str
+    .position:fn(self: &Self) -> Option<BookPosition>
 LoadedFont | struct [non_exhaustive] | { families: Vec<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
 MAX_SCALE | constant | f32
 MIN_SCALE | constant | f32
+MediaOverlay | struct [non_exhaustive] | { chapter_index: Option<usize>, smil_href: String, duration_ms: Option<u64>, clips: Vec<OverlayClip> }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
 Metadata | struct [non_exhaustive] | { creators: Vec<String>, creator_details: Vec<Creator>, language: Option<String>, identifier: Option<String>, publisher: Option<String>, description: Option<String>, date: Option<String>, subjects: Vec<String>, contributors: Vec<String>, contributor_details: Vec<Creator>, dc_type: Option<String>, format: Option<String>, source: Option<String>, relation: Option<String>, coverage: Option<String>, rights: Option<String>, accessibility: AccessibilityMetadata, titles: Vec<String>, languages: Vec<String>, identifiers: Vec<String>, modified: Option<String>, series: Option<String>, series_index: Option<String>, meta_properties: Vec<(String, String)> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
 NonLinear | enum | { OutOfFlow, InFlow }
@@ -357,6 +430,8 @@ OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer
     .open_bytes:fn(self: &Self, bytes: &[u8], format: Format) -> Result<Book>
     .open_reader:fn<R>(self: &Self, reader: R, format: Format) -> Result<Book>
 OptionalText | trait | methods: 
+OverlayClip | struct [non_exhaustive] | { fragment: Option<String>, char_offset: Option<CharOffset>, audio_href: String, clip_begin_ms: u64, clip_end_ms: Option<u64> }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
 Page | struct | {  ..private }
     traits: Clone, Debug
     .new:fn(width: f32, height: f32) -> Self
@@ -399,8 +474,15 @@ Page | struct | {  ..private }
 PageLayout | struct [non_exhaustive] | { page: Page, warnings: Vec<LayoutWarning> ..private }
     traits: Clone, Debug
     .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
+PageProgress | struct [non_exhaustive] | { page_index: usize, total_pages: usize, remaining_pages: usize, chapter_page_index: usize, chapter_total_pages: usize, chapter_remaining_pages: usize }
+    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+PageProgressionDirection | enum | { Ltr, Rtl }
+    traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    .is_rtl:fn(self: Self) -> bool
 PageSide | enum [non_exhaustive] | { Left, Right }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+PageSpreadSide | enum [non_exhaustive] | { Left, Right, Center }
+    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
 Paginated | struct [non_exhaustive] | { pagination: Pagination, warnings: Vec<LayoutWarning> }
     traits: Clone, Debug
 Pagination | struct | {  ..private }
@@ -411,10 +493,14 @@ Pagination | struct | {  ..private }
     .chapter_page_range:fn(self: &Self, chapter_index: usize) -> Option<Range<usize>>
     .page_for_position:fn(self: &Self, position: BookPosition) -> Option<usize>
     .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
+Point | struct | { x: f32, y: f32 }
+    traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
 Progress | struct [non_exhaustive] | { done: usize, total: usize, chapter_index: usize }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
 Protection | enum [non_exhaustive] | { Unprotected, Drm, PasswordRequired }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+PublicationRendition | struct [non_exhaustive] | { index: usize, package_href: String, media_type: String, layout: Option<String>, language: Option<String>, access_modes: Vec<String>, label: Option<String>, media: Option<String>, title: Option<String>, selected: bool }
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
 Rect | struct | { x: f32, y: f32, width: f32, height: f32 }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     .new:fn(x: f32, y: f32, width: f32, height: f32) -> Self
@@ -430,15 +516,36 @@ RectPlacement | struct | {  ..private }
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
     .new:fn(rect: Rect, color: Color) -> Self
     .rounded:fn(self: Self, radius: f32) -> Self
+Rendition | struct [non_exhaustive] | { layout: Option<String>, orientation: Option<String>, spread: Option<String>, flow: Option<String>, viewport: Option<(u32, u32)> }
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
 Result | type_alias | = std::result::Result<T, E>
+RubyHandling | enum [non_exhaustive] | { Reading, Base }
+    traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
 ScrollMode | enum [non_exhaustive] | { Flow, Stacked }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+SearchError | enum [non_exhaustive] | { InvalidRegex(String), QueryTooLong, InvalidInput(String) }
+    traits: Clone, Debug, Display, Eq, Error, From, PartialEq, StructuralPartialEq
 SearchHit | struct [non_exhaustive] | { range: ChapterRange, snippet: String, snippet_match: Range<usize>, in_reading: bool, visibility: HitVisibility }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     .position:fn(self: &Self) -> BookPosition
 SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool, fold_diacritics: bool, whole_words: bool, skip_hidden: bool }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
     .with_chapter_end:fn<impl Into<Option<usize>>>(self: Self, value: impl Into) -> Self
+Shadow | struct | { dx: f32, dy: f32, blur: f32, spread: f32, color: Color, inset: bool }
+    traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+SpeechOptions | struct [non_exhaustive] | { ruby: RubyHandling, max_segment_chars: usize, from: Option<BookPosition>, to: Option<BookPosition>, non_linear: NonLinear, include_hidden: bool }
+    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    .with_from:fn<impl Into<Option<BookPosition>>>(self: Self, value: impl Into) -> Self
+    .with_to:fn<impl Into<Option<BookPosition>>>(self: Self, value: impl Into) -> Self
+SpeechSegment | struct [non_exhaustive] | { range: ChapterRange, text: String, spoken: String, language: Option<String> }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+Ssml | struct [non_exhaustive] | { text: String, marks: Vec<SsmlMark>, truncated: bool }
+    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+SsmlMark | struct [non_exhaustive] | { name: String, range: ChapterRange, ssml_bytes: Range<usize> }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+SsmlOptions | struct [non_exhaustive] | { speech: SpeechOptions, marks: bool, sentence_break_ms: u32, language: Option<String> }
+    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    .with_language:fn<impl crate::OptionalText<String>>(self: Self, value: impl OptionalText) -> Self
 TextRange | struct | {  ..private }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     .new:fn(a: CharOffset, b: CharOffset) -> Self
@@ -451,6 +558,13 @@ TextRange | struct | {  ..private }
     .intersects:fn(self: &Self, other: TextRange) -> bool
 TocEntry | struct [non_exhaustive] | { label: String, href: String, fragment: Option<String>, level: usize, chapter_index: Option<usize>, char_offset: Option<CharOffset>, epub_type: Option<String> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+Transform | struct | (pub [f32; 6])
+    traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    .identity:fn() -> Self
+    .translate:fn(dx: f32, dy: f32) -> Self
+    .then:fn(self: Self, other: Transform) -> Transform
+    .apply:fn(self: &Self, x: f32, y: f32) -> (f32, f32)
+    .is_identity:fn(self: &Self) -> bool
 Utf16Offset | struct | (_)
     traits: Add, AddAssign, Clone, Copy, Debug, Default, Display, Eq, From, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
     .new:fn(value: usize) -> Self

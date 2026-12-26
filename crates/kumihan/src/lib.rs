@@ -44,6 +44,14 @@
 //! println!("{} pages", layout.pages.len());
 //! ```
 //!
+//! # Where a type is found
+//!
+//! The types to start with are at the root of the crate, and so is every type
+//! that a field, a variant or a method of one of them names. The rest, and the
+//! free functions for one task, are in the module of that task. A renderer
+//! takes the drawing types (`Point`, `Transform`, `Gradient` and the like) from
+//! [`display`], where their names do not meet those of a drawing library.
+//!
 //! # Errors
 //!
 //! Every fallible call returns [`Result`], whose error is [`Error`]: a
@@ -481,8 +489,10 @@ mod wide_keyword_tests;
 #[cfg(test)]
 mod word_join_tests;
 
-// The names a program needs first. Everything else is reached through its
-// module (`hayate_kumihan::reading::spread_layout`, `display::Gradient`, ...).
+// The names a program needs first, and every type that a field or a method of
+// one of them names (`tools/public-api.sh` fails when one is missing). Everything
+// else is reached through its module (`hayate_kumihan::reading::spread_layout`,
+// `contents::book_links`, ...).
 pub use book::{
     Book, BookWarning, BookWarningKind, Chapter, Metadata, NonLinear, OpenOptions, TocEntry,
 };
@@ -499,6 +509,29 @@ pub use fonts::{
 };
 pub use formats::Format;
 pub use info::{open_info, open_info_reader, BookInfo, Protection};
+
+// Named by the types above. They can be written from the root, but the front
+// page lists them apart, so that the types to start with stand out.
+#[doc(no_inline)]
+pub use book::{
+    AccessibilityMetadata, Cover, Creator, FixedLayoutImage, FixedLayoutPage, GuideEntry,
+    ImageInfo, MediaOverlay, OverlayClip, PageProgressionDirection, PageSpreadSide,
+    PublicationRendition, Rendition,
+};
+#[doc(no_inline)]
+pub use display::{
+    BlendMode, ClipCoord, ClipPath, DecodedImage, DisplayEffects, FilterFn, GlyphMut,
+    GlyphOrientation, GlyphRole, Gradient, GradientKind, ImageId, ItemMut, LeftOutImage,
+    LinkTarget, Point, Shadow, Transform,
+};
+#[doc(no_inline)]
+pub use fixed_layout::{FixedPagePlacement, FixedSpread};
+#[doc(no_inline)]
+pub use reading::PageProgress;
+#[doc(no_inline)]
+pub use search::SearchError;
+#[doc(no_inline)]
+pub use speech::{RubyHandling, SpeechOptions, SpeechSegment, Ssml, SsmlMark, SsmlOptions};
 
 /// Open a book from a file. The format is chosen by the extension of `path`
 /// ([`Format::from_path`]); an extension that is not known is an
@@ -551,31 +584,23 @@ pub fn fuzz_hyphenation(data: &[u8]) {
 use notes::{Footnote, NoteKind, NoteReference};
 #[allow(unused_imports)]
 use {
-    book::{
-        AccessibilityMetadata, Cover, Creator, FixedLayoutImage, FixedLayoutPage, GuideEntry,
-        ImageInfo, MediaOverlay, OverlayClip, PageProgressionDirection, PageSpreadSide,
-        PublicationRendition, Rendition,
-    },
     cache::{book_cache_key, settings_cache_key},
     contents::effective_page_progression,
     css::{
         AlignItems, Clear, ComputedStyle, Display, FlexDirection, Float, FontFace, JustifyContent,
         ResolveContext, StyleSheet, TextAlign, TrackSize,
     },
-    display::{
-        ClipCoord, ClipPath, DecodedImage, DisplayEffects, FilterFn, Gradient, GradientKind,
-        ImageId, ImageMeta, LeftOutImage, Shadow, Transform,
-    },
+    display::ImageMeta,
     fixed_layout::{
         fixed_layout_single_page, fixed_layout_spread_page, fixed_layout_spread_pages,
-        FixedPagePlacement, FixedSpread, FixedSpreadOptions,
+        FixedSpreadOptions,
     },
     formats::list_renditions,
     html::{
         chapter_plain_text, parse_chapter, Block, ElemRef, Inline, InlineContext, ParsedChapter,
         SemanticEntry,
     },
-    search::{search_book, search_book_each, SearchError},
+    search::{search_book, search_book_each},
     text_decode::decode_text_bytes,
 };
 
