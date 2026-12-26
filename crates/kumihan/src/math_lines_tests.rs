@@ -592,7 +592,8 @@ fn search_hits_and_speech_reach_both_lines_of_a_split_formula() {
 fn splitting_takes_time_in_proportion_to_the_formulas() {
     let run = |body: String, whole: bool| {
         WHOLE_PAGE.with(|f| f.set(whole));
-        let start = std::time::Instant::now();
+        // 組版は 1 スレッドで、呼び出し元で動く（`lay_book`）ので、CPU 時間で測れる。
+        let start = crate::test_scaling::Stopwatch::start();
         lay(&body, true, None);
         let taken = start.elapsed();
         WHOLE_PAGE.with(|f| f.set(false));
