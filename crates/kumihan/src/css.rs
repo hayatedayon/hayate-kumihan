@@ -1345,6 +1345,18 @@ impl ImageStyle {
     }
 }
 
+/// The `vertical-align` keywords that place a box against its line rather than shift the
+/// text off the baseline. They are read here and not used by the layout yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BoxAlign {
+    #[default]
+    Baseline,
+    Middle,
+    Top,
+    Bottom,
+}
+
 /// Computed `line-height` other than `normal`. A number is inherited as the factor, so each
 /// element multiplies its own font size; a length or a percentage is turned into pixels on the
 /// element that declares it, and those pixels are inherited.
@@ -3569,6 +3581,12 @@ fn reverted<'m>(matched: &'m [MatchedDecl<'_>], tier: u8, prop: &str) -> Option<
 }
 
 impl ComputedStyle {
+    /// `vertical-align: middle/top/bottom`. Not inherited.
+    #[must_use]
+    pub fn box_align(&self) -> BoxAlign {
+        self.flags.box_align()
+    }
+
     /// 線の種類が `none`（初期値）か `hidden` の辺・`outline`・段の間の線は、幅が無いものにする。
     /// 線を引くのに幅を書いていなければ、初期値の `medium`（3px）にする。書いた印を立てる
     /// ので、宣言を当て終えたスタイルに 1 回だけ呼ぶ。
@@ -3693,7 +3711,7 @@ fn apply_declaration(style: &mut ComputedStyle, prop: &str, v: &str, env: &DeclE
 fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
     ComputedStyle {
         font_size: parent.font_size,
-        flags: parent.flags,
+        flags: parent.flags.without_box_align(),
         han: parent.han,
         font_family: parent.font_family.clone(),
         user_font_family: parent.user_font_family.clone(),
@@ -3905,7 +3923,9 @@ pub(crate) fn resolve_light_dark(value: &str, scheme: crate::ColorScheme) -> Opt
 ///   内側の `lang` が地域を決める言語（`ja` など）なら下りる。空の値や読めない値では変えない。
 /// - CSS の `color-scheme`。`light-dark()` が取る側を決める。
 ///
-/// どちらも継ぎ、`all` でも `han_off` は消えない。
+/// - CSS の `vertical-align` の `middle`・`top`・`bottom`。
+///
+/// 上の 2 つは継ぎ、`all` でも `han_off` は消えない。`vertical-align` は継がないので、子の計算の初めに戻す。
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct CascadeFlags(u8);
 
@@ -3913,6 +3933,24 @@ impl CascadeFlags {
     const HAN_OFF: u8 = 1;
     /// 祖先か自分の `style` 属性に配色の語がある。継いだカスタムプロパティに残るので、子もなめる。
     const MENTIONS_SCHEME: u8 = 8;
+    const BOX_ALIGN: u8 = 0b11_0000;
+
+    fn box_align(self) -> BoxAlign {
+        match (self.0 & Self::BOX_ALIGN) >> 4 {
+            1 => BoxAlign::Middle,
+            2 => BoxAlign::Top,
+            3 => BoxAlign::Bottom,
+            _ => BoxAlign::Baseline,
+        }
+    }
+
+    fn without_box_align(self) -> Self {
+        Self(self.0 & !Self::BOX_ALIGN)
+    }
+
+    fn set_box_align(&mut self, align: BoxAlign) {
+        self.0 = (self.0 & !Self::BOX_ALIGN) | ((align as u8) << 4);
+    }
 
     fn mentions_scheme(self) -> bool {
         self.0 & Self::MENTIONS_SCHEME != 0
@@ -4230,10 +4268,17 @@ fn apply_text_layout_declaration(
             style.overflow_wrap = OverflowWrap::parse(&v.to_ascii_lowercase());
         }
         "vertical-align" => {
-            style.baseline_shift = match v.to_ascii_lowercase().as_str() {
+            let v = v.to_ascii_lowercase();
+            style.flags.set_box_align(match v.as_str() {
+                "middle" => BoxAlign::Middle,
+                "top" => BoxAlign::Top,
+                "bottom" => BoxAlign::Bottom,
+                _ => BoxAlign::Baseline,
+            });
+            style.baseline_shift = match v.as_str() {
                 "super" => 0.35,
                 "sub" => -0.2,
-                _ => parse_length(v, em, ctx).map(|px| px / em).unwrap_or(0.0),
+                _ => parse_length(&v, em, ctx).map(|px| px / em).unwrap_or(0.0),
             }
             .clamp(-1.0, 1.0);
         }

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::css::{ComputedStyle, LineHeight, ResolveContext, StyleSheet};
+use crate::css::{BoxAlign, ComputedStyle, LineHeight, ResolveContext, StyleSheet};
 use crate::html::ElemRef;
 
 fn ctx() -> ResolveContext<'static> {
@@ -310,4 +310,31 @@ fn a_huge_length_stops_at_ten_times_the_font_size() {
         line_height("p { line-height: 9000px }", &["body", "p"]),
         px(200.0)
     );
+}
+
+#[test]
+fn vertical_align_keeps_middle_top_and_bottom() {
+    let align = |css: &str, tags: &[&str]| {
+        let style = style_of(&StyleSheet::parse(css), tags);
+        (style.box_align(), style.baseline_shift)
+    };
+    for (value, expected) in [
+        ("middle", BoxAlign::Middle),
+        ("top", BoxAlign::Top),
+        ("bottom", BoxAlign::Bottom),
+        ("baseline", BoxAlign::Baseline),
+        ("text-top", BoxAlign::Baseline),
+    ] {
+        let css = format!("p {{ vertical-align: {value} }}");
+        assert_eq!(align(&css, &["body", "p"]), (expected, 0.0), "{value}");
+    }
+    // 子は継がない。後の指定は前のキーワードを消す。
+    let css = "p { vertical-align: top }";
+    assert_eq!(align(css, &["body", "p", "span"]).0, BoxAlign::Baseline);
+    let css = "p { vertical-align: middle; vertical-align: super }";
+    let (keyword, shift) = align(css, &["body", "p"]);
+    assert_eq!(keyword, BoxAlign::Baseline);
+    assert!(shift > 0.0);
+    let css = "p { vertical-align: middle } span { vertical-align: inherit }";
+    assert_eq!(align(css, &["body", "p", "span"]).0, BoxAlign::Middle);
 }
