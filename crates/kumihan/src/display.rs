@@ -168,7 +168,7 @@ impl LineBox {
         self.holds(glyph.char_offset as usize)
             && self
                 .rect
-                .contains(cell.x + cell.width / 2.0, cell.y + cell.height / 2.0)
+                .contains((cell.x + cell.width / 2.0, cell.y + cell.height / 2.0))
     }
 
     fn translate(&mut self, dx: f32, dy: f32) {
@@ -277,21 +277,79 @@ impl Rect {
         }
     }
 
-    // 面積のある重なりがあるか。
-    fn intersects(&self, other: Rect) -> bool {
-        self.width > 0.0
-            && self.height > 0.0
-            && other.width > 0.0
-            && other.height > 0.0
+    /// The x of the right edge.
+    pub fn right(&self) -> f32 {
+        self.x + self.width
+    }
+
+    /// The y of the bottom edge.
+    pub fn bottom(&self) -> f32 {
+        self.y + self.height
+    }
+
+    /// The point in the middle.
+    pub fn center(&self) -> Point {
+        Point {
+            x: self.x + self.width / 2.0,
+            y: self.y + self.height / 2.0,
+        }
+    }
+
+    /// Whether the rectangle has no area: its width or height is not above zero.
+    pub fn is_empty(&self) -> bool {
+        !(self.width > 0.0 && self.height > 0.0)
+    }
+
+    /// The smallest rectangle around both. An empty rectangle adds nothing.
+    #[must_use]
+    pub fn union(&self, other: Rect) -> Rect {
+        if self.is_empty() {
+            other
+        } else if other.is_empty() {
+            *self
+        } else {
+            union_rect(*self, other)
+        }
+    }
+
+    /// Whether the two overlap by an area; touching edges do not count.
+    pub fn intersects(&self, other: Rect) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
             && self.x < other.x + other.width
             && other.x < self.x + self.width
             && self.y < other.y + other.height
             && other.y < self.y + self.height
     }
 
-    // 左と上の辺は含み、右と下の辺は含まない。
-    fn contains(&self, x: f32, y: f32) -> bool {
+    /// Whether the point is inside. The left and top edges are inside, the
+    /// right and bottom edges are not. A `(x, y)` pair is taken as well as a
+    /// [`Point`].
+    pub fn contains(&self, point: impl Into<Point>) -> bool {
+        let Point { x, y } = point.into();
         x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
+
+    /// The area both cover, or `None` when they do not overlap by an area (see
+    /// [`intersects`](Rect::intersects)).
+    #[must_use]
+    pub fn intersection(&self, other: Rect) -> Option<Rect> {
+        if !self.intersects(other) {
+            return None;
+        }
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        Some(Rect::new(
+            x,
+            y,
+            self.right().min(other.right()) - x,
+            self.bottom().min(other.bottom()) - y,
+        ))
+    }
+
+    /// The width and height.
+    pub fn size(&self) -> Size {
+        Size::new(self.width, self.height)
     }
 }
 
@@ -535,7 +593,7 @@ impl Page {
             self.links
                 .iter()
                 .rev()
-                .find(|link| link.rect.contains(x, y))
+                .find(|link| link.rect.contains((x, y)))
         };
         on(x, y).or_else(|| {
             if self.links.is_empty() {
@@ -704,7 +762,7 @@ impl Page {
     /// last when several do, or else the nearest line. `None` on a page with
     /// no lines.
     pub fn line_at_point(&self, x: f32, y: f32) -> Option<&LineBox> {
-        if let Some(line) = self.lines.iter().rfind(|l| l.rect.contains(x, y)) {
+        if let Some(line) = self.lines.iter().rfind(|l| l.rect.contains((x, y))) {
             return Some(line);
         }
         let distance = |l: &LineBox| {
@@ -813,7 +871,7 @@ impl Page {
                 if on_line.is_none()
                     && line.is_some_and(|l| {
                         l.rect
-                            .contains(cell.x + cell.width / 2.0, cell.y + cell.height / 2.0)
+                            .contains((cell.x + cell.width / 2.0, cell.y + cell.height / 2.0))
                     })
                 {
                     on_line = Some(g);
@@ -1319,7 +1377,7 @@ impl Page {
                         } =>
                 {
                     let around = union_rect(around, g.cell());
-                    if around.contains(x, y) {
+                    if around.contains((x, y)) {
                         return Some(first);
                     }
                     Some((first, around))
@@ -1454,6 +1512,8 @@ impl Page {
             .all(|item| paint_layer(item.z_index()) == 0);
         for mut rect in rects {
             let area = rect.rect;
+            // `Rect::contains` と違い、右と下の辺も含める。行の端の字の枠にちょうど合わせた
+            // 四角は、丸めで中心が辺に乗っても、その字を覆うと数える。
             let covers = |glyph: &GlyphPlacement| {
                 let cell = transformed_bounds(glyph.cell(), glyph.effects().transform);
                 let (cx, cy) = (cell.x + cell.width / 2.0, cell.y + cell.height / 2.0);
@@ -2483,7 +2543,7 @@ impl ImagePlacement {
     /// drawn with a `transform`, inside the rectangle around its transformed
     /// corners, as for a [`LinkArea`].
     pub fn contains(&self, x: f32, y: f32) -> bool {
-        transformed_bounds(self.rect, self.effects().transform).contains(x, y)
+        transformed_bounds(self.rect, self.effects().transform).contains((x, y))
     }
 
     /// Width / height of the intrinsic image.
@@ -3942,5 +4002,49 @@ mod tests {
             page.items.iter().map(|i| i.bounds().x).collect::<Vec<_>>(),
             xs
         );
+    }
+}
+
+#[cfg(test)]
+mod rect_tests {
+    use super::{Point, Rect};
+
+    #[test]
+    fn a_rectangle_answers_about_its_edges_and_neighbours() {
+        let a = Rect::new(10.0, 20.0, 30.0, 40.0);
+        assert_eq!((a.right(), a.bottom()), (40.0, 60.0));
+        assert_eq!(a.center(), Point { x: 25.0, y: 40.0 });
+        assert!(a.contains((10.0, 20.0)) && !a.contains((40.0, 20.0)) && !a.contains((10.0, 60.0)));
+        assert!(a.intersects(Rect::new(39.0, 59.0, 5.0, 5.0)));
+        assert!(!a.intersects(Rect::new(40.0, 20.0, 5.0, 5.0)));
+        assert_eq!(
+            a.union(Rect::new(0.0, 0.0, 5.0, 5.0)),
+            Rect::new(0.0, 0.0, 40.0, 60.0)
+        );
+        let empty = Rect::new(500.0, 500.0, 0.0, 10.0);
+        assert!(empty.is_empty());
+        assert_eq!(a.union(empty), a);
+        assert_eq!(empty.union(a), a);
+    }
+
+    #[test]
+    fn a_point_is_taken_as_a_pair_or_a_point() {
+        let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+        assert!(rect.contains((5.0, 5.0)));
+        assert!(rect.contains(rect.center()));
+        assert!(!rect.contains(Point { x: 10.0, y: 5.0 }));
+    }
+
+    #[test]
+    fn the_shared_area_and_the_size_of_a_rectangle() {
+        let rect = Rect::new(0.0, 0.0, 10.0, 8.0);
+        assert_eq!(
+            rect.intersection(Rect::new(4.0, -2.0, 10.0, 5.0)),
+            Some(Rect::new(4.0, 0.0, 6.0, 3.0))
+        );
+        // 辺が触れるだけ、または空の四角とは、重ならない。
+        assert_eq!(rect.intersection(Rect::new(10.0, 0.0, 5.0, 5.0)), None);
+        assert_eq!(rect.intersection(Rect::new(1.0, 1.0, 0.0, 5.0)), None);
+        assert_eq!(rect.size(), crate::display::Size::new(10.0, 8.0));
     }
 }

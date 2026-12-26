@@ -617,6 +617,15 @@ Rect | struct | { x: f32, y: f32, width: f32, height: f32 }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .new:fn(x: f32, y: f32, width: f32, height: f32) -> Self
+    .right:fn(self: &Self) -> f32
+    .bottom:fn(self: &Self) -> f32
+    .center:fn(self: &Self) -> Point
+    .is_empty:fn(self: &Self) -> bool
+    .union:fn(self: &Self, other: Rect) -> Rect
+    .intersects:fn(self: &Self, other: Rect) -> bool
+    .contains:fn<impl Into<Point>>(self: &Self, point: impl Into) -> bool
+    .intersection:fn(self: &Self, other: Rect) -> Option<Rect>
+    .size:fn(self: &Self) -> Size
 RectPlacement | struct | {  ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
@@ -1112,6 +1121,15 @@ display::Rect | struct | { x: f32, y: f32, width: f32, height: f32 }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .new:fn(x: f32, y: f32, width: f32, height: f32) -> Self
+    .right:fn(self: &Self) -> f32
+    .bottom:fn(self: &Self) -> f32
+    .center:fn(self: &Self) -> Point
+    .is_empty:fn(self: &Self) -> bool
+    .union:fn(self: &Self, other: Rect) -> Rect
+    .intersects:fn(self: &Self, other: Rect) -> bool
+    .contains:fn<impl Into<Point>>(self: &Self, point: impl Into) -> bool
+    .intersection:fn(self: &Self, other: Rect) -> Option<Rect>
+    .size:fn(self: &Self) -> Size
 display::RectPlacement | struct | {  ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
