@@ -1544,7 +1544,7 @@ optional_text!(std::sync::Arc<str>:
 );
 
 /// A highlighted char range in one chapter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Highlight {
     /// The highlighted characters.

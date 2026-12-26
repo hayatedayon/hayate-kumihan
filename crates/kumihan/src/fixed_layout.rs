@@ -49,7 +49,7 @@ pub struct FixedSpread {
 /// per-book choices a reading app can offer for comics and
 /// fixed-layout books (spread shifted by one page, page-turn
 /// direction reversed against the book's declaration).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct FixedSpreadOptions {
     /// First page (cover) stands alone before pairing starts.

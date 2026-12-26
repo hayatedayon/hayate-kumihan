@@ -135,7 +135,7 @@ impl RenderOptions {
 /// let options = RendererOptions::new().with_kept_buffer(0);
 /// let renderer = Renderer::with_options(options);
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RendererOptions {
     kept_buffer: u64,
     image_cache: u64,

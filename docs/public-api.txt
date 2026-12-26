@@ -297,7 +297,7 @@ GradientKind | enum [non_exhaustive] | { Linear{angle_deg: f32}, Radial{cx: f32,
 GuideEntry | struct [non_exhaustive] | { kind: String, title: String, href: String, fragment: Option<String>, chapter_index: Option<usize>, char_offset: Option<CharOffset> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 Highlight | struct [non_exhaustive] | { range: ChapterRange, color: Color }
-    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
     .new:fn(range: ChapterRange, color: Color) -> Self
 HitVisibility | enum [non_exhaustive] | { NotChecked, Visible, Hidden }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
@@ -546,7 +546,7 @@ SearchHit | struct [non_exhaustive] | { range: ChapterRange, snippet: String, sn
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     .position:fn(self: &Self) -> BookPosition
 SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool, fold_diacritics: bool, whole_words: bool, skip_hidden: bool }
-    traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     .with_chapter_end:fn<impl Into<Option<usize>>>(self: Self, value: impl Into) -> Self
 Shadow | struct | { dx: f32, dy: f32, blur: f32, spread: f32, color: Color, inset: bool }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
@@ -554,7 +554,7 @@ Size | struct | { width: T, height: T }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     .new:fn(width: T, height: T) -> Self
 SpeechOptions | struct [non_exhaustive] | { ruby: RubyHandling, max_segment_chars: usize, from: Option<BookPosition>, to: Option<BookPosition>, non_linear: NonLinear, include_hidden: bool }
-    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     .with_from:fn<impl Into<Option<BookPosition>>>(self: Self, value: impl Into) -> Self
     .with_to:fn<impl Into<Option<BookPosition>>>(self: Self, value: impl Into) -> Self
 SpeechSegment | struct [non_exhaustive] | { range: ChapterRange, text: String, spoken: String, language: Option<String> }
@@ -564,7 +564,7 @@ Ssml | struct [non_exhaustive] | { text: String, marks: Vec<SsmlMark>, truncated
 SsmlMark | struct [non_exhaustive] | { name: String, range: ChapterRange, ssml_bytes: Range<usize> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
 SsmlOptions | struct [non_exhaustive] | { speech: SpeechOptions, marks: bool, sentence_break_ms: u32, language: Option<String> }
-    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     .with_language:fn<impl crate::OptionalText<String>>(self: Self, value: impl OptionalText) -> Self
 TextRange | struct | {  ..private }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
@@ -963,7 +963,7 @@ fixed_layout::FixedPagePlacement | struct [non_exhaustive] | { page_index: usize
 fixed_layout::FixedSpread | struct [non_exhaustive] | { placements: Vec<FixedPagePlacement> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 fixed_layout::FixedSpreadOptions | struct [non_exhaustive] | { cover_alone: bool, shifted: bool, direction: Option<SpreadDirection> }
-    traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     .with_direction:fn<impl Into<Option<SpreadDirection>>>(self: Self, value: impl Into) -> Self
 fixed_layout::FixedViewMode | enum [non_exhaustive] | { Fit, Width, Scroll }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
@@ -1078,7 +1078,7 @@ reading::SpreadDirection | enum [non_exhaustive] | { RightToLeft, LeftToRight }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     .for_writing_mode:fn(mode: WritingMode) -> Self
 reading::SpreadOptions | struct [non_exhaustive] | { page_width: f32, page_height: f32, gutter: f32, cover_alone: bool, direction: SpreadDirection }
-    traits: Clone, Copy, Debug, Default
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
 reading::SpreadPlacement | struct [non_exhaustive] | { page_index: usize, left: bool, x: f32, y: f32, w: f32, h: f32 }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
 reading::bookmark_heading | function | fn(book: &Book, position: BookPosition) -> Option<String>
@@ -1100,7 +1100,7 @@ search::SearchHit | struct [non_exhaustive] | { range: ChapterRange, snippet: St
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     .position:fn(self: &Self) -> BookPosition
 search::SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool, fold_diacritics: bool, whole_words: bool, skip_hidden: bool }
-    traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     .with_chapter_end:fn<impl Into<Option<usize>>>(self: Self, value: impl Into) -> Self
 search::search_book | function | fn(book: &Book, query: &str, options: &SearchOptions) -> Result<Vec<SearchHit>, SearchError>
 search::search_book_each | function | fn(book: &Book, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<usize, SearchError>
@@ -1111,7 +1111,7 @@ speech::MAX_SENTENCES_PER_CHAPTER | constant | usize
 speech::RubyHandling | enum [non_exhaustive] | { Reading, Base }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
 speech::SpeechOptions | struct [non_exhaustive] | { ruby: RubyHandling, max_segment_chars: usize, from: Option<BookPosition>, to: Option<BookPosition>, non_linear: NonLinear, include_hidden: bool }
-    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     .with_from:fn<impl Into<Option<BookPosition>>>(self: Self, value: impl Into) -> Self
     .with_to:fn<impl Into<Option<BookPosition>>>(self: Self, value: impl Into) -> Self
 speech::SpeechSegment | struct [non_exhaustive] | { range: ChapterRange, text: String, spoken: String, language: Option<String> }
@@ -1121,7 +1121,7 @@ speech::Ssml | struct [non_exhaustive] | { text: String, marks: Vec<SsmlMark>, t
 speech::SsmlMark | struct [non_exhaustive] | { name: String, range: ChapterRange, ssml_bytes: Range<usize> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
 speech::SsmlOptions | struct [non_exhaustive] | { speech: SpeechOptions, marks: bool, sentence_break_ms: u32, language: Option<String> }
-    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     .with_language:fn<impl crate::OptionalText<String>>(self: Self, value: impl OptionalText) -> Self
 speech::book_ssml | function | fn(book: &Book, options: &SsmlOptions) -> Ssml
 speech::chapter_ssml | function | fn(book: &Book, chapter_index: usize, options: &SsmlOptions) -> Ssml
@@ -1179,7 +1179,7 @@ Renderer | struct | {  ..private }
     .render:fn(self: &mut Self, page: &Page, options: &RenderOptions) -> Result<Rendered>
     .render_into:fn(self: &mut Self, page: &Page, target: &mut PixmapMut<'_>, options: &RenderOptions) -> Result<RenderReport>
 RendererOptions | struct | {  ..private }
-    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     .MAX_KEPT_BUFFER: const u64
     .new:fn() -> Self
     .with_image_cache:fn(self: Self, max_bytes: u64) -> Self
