@@ -348,6 +348,8 @@ enum NsSel {
 struct MatchCtx<'a> {
     namespaces: &'a [(String, String)],
     scope_index: Option<usize>,
+    /// 既定のシートの規則を照らしている。
+    ua: bool,
     /// [`ResolveContext::match_work`]。
     work: Option<&'a Cell<u64>>,
 }
@@ -2617,7 +2619,7 @@ impl StyleSheet {
         relations
     }
 
-    /// この擬似要素を対象にして `path` の末尾に当たる規則が、本か利用者のシートにあるか。
+    /// この擬似要素を対象にして `path` の末尾に当たる規則が、既定か本か利用者のシートにあるか。
     /// 規則の条件（`@media` など）は見ない。
     fn targets_pseudo(&self, path: &[&ElemRef], ctx: &ResolveContext, pseudo: &str) -> bool {
         let found = self.rules_by_pseudo.get(pseudo).is_some_and(|candidates| {
@@ -2631,6 +2633,7 @@ impl StyleSheet {
                             MatchCtx {
                                 namespaces: &self.namespaces,
                                 scope_index: self.scope_root_index(rule, path, ctx),
+                                ua: rule.origin == Origin::Ua,
                                 work: ctx.match_work,
                             },
                         )
@@ -2638,6 +2641,10 @@ impl StyleSheet {
             })
         });
         found
+            || self
+                .ua
+                .as_ref()
+                .is_some_and(|ua| ua.targets_pseudo(path, ctx, pseudo))
             || self
                 .user
                 .as_ref()
@@ -2762,6 +2769,7 @@ impl StyleSheet {
         let mctx = MatchCtx {
             namespaces: &self.namespaces,
             scope_index: None,
+            ua: false,
             work: ctx.match_work,
         };
         let root_index = (0..path.len()).rev().find(|&i| {
@@ -2831,9 +2839,9 @@ impl StyleSheet {
         // loses. Scope proximity (a nearer @scope root) wins
         // after specificity.
         let mut matched: Vec<MatchedDecl<'_>> = Vec::new();
-        // 既定の規則は、本の `@namespace` で照合する。
+        // 名前空間の宣言は、それを書いたシートだけに効く。
         if let Some(ua) = &self.ua {
-            ua.collect_rules(path, parent, ctx, pseudo, &self.namespaces, &mut matched);
+            ua.collect_rules(path, parent, ctx, pseudo, &ua.namespaces, &mut matched);
         }
         self.collect_rules(path, parent, ctx, pseudo, &self.namespaces, &mut matched);
         if let Some(user) = &self.user {
@@ -2929,6 +2937,7 @@ impl StyleSheet {
             let mctx = MatchCtx {
                 namespaces,
                 scope_index,
+                ua: rule.origin == Origin::Ua,
                 work: ctx.match_work,
             };
             let spec = rule
@@ -6729,6 +6738,12 @@ fn compound_matches(
             // selectors to that namespace; a bare `*`/compound
             // without a type selector is unrestricted.
             Some(uri) if compound.tag.is_some() => elem.namespace() == Some(uri),
+            // 既定の規則の型は本の要素の名前なので、SVG と MathML の同じ名前には当てない。
+            // ほかの語彙（DTBook など）の要素には当てる。
+            _ if mctx.ua && compound.tag.is_some() => !matches!(
+                elem.namespace(),
+                Some("http://www.w3.org/2000/svg" | "http://www.w3.org/1998/Math/MathML")
+            ),
             _ => true,
         },
     };
@@ -10707,6 +10722,64 @@ mod security_tests {
         assert_eq!(one.rules.len(), 1);
         let shared = |sheet: &StyleSheet| std::sync::Arc::clone(sheet.ua.as_ref().unwrap());
         assert!(std::sync::Arc::ptr_eq(&shared(&one), &shared(&other)));
+    }
+
+    #[test]
+    fn default_rules_ignore_the_books_namespaces() {
+        let weight = |css: &str| {
+            StyleSheet::parse(css)
+                .resolve_path(&path("h1"), &ctx())
+                .font_weight
+        };
+        assert_eq!(weight("p { color: red }"), 700);
+        assert_eq!(weight("@namespace url(urn:other);"), 700);
+    }
+
+    #[test]
+    fn default_rules_do_not_reach_other_vocabularies_elements() {
+        let color = |css: &str, namespace: &str| {
+            let mut a = ElemRef::bare("a");
+            a.set_namespace(Some(namespace.to_string()));
+            StyleSheet::parse(css).resolve_path(&[a], &ctx()).color
+        };
+        let plain = color("", "http://www.w3.org/1999/xhtml");
+        let none = StyleSheet::parse("").resolve_path(&path("p"), &ctx()).color;
+        assert_ne!(plain, none);
+        for css in ["p {}", "@namespace url(http://www.w3.org/1999/xhtml);"] {
+            assert_eq!(color(css, "http://www.w3.org/1999/xhtml"), plain, "{css}");
+            assert_eq!(color(css, "http://www.w3.org/2000/svg"), none, "{css}");
+        }
+    }
+
+    /// XHTML でない語彙の本（DTBook など）でも、既定の見た目はそのまま当たる。
+    #[test]
+    fn default_rules_reach_elements_of_other_book_vocabularies() {
+        for namespace in [
+            "http://www.daisy.org/z3986/2005/dtbook/",
+            "urn:not-known",
+            "http://www.w3.org/1999/xhtml/",
+        ] {
+            let mut h1 = ElemRef::bare("h1");
+            h1.set_namespace(Some(namespace.to_string()));
+            let style = StyleSheet::parse("").resolve_path(&[h1], &ctx());
+            assert_eq!(style.font_weight, 700, "{namespace}");
+        }
+        let mut a = ElemRef::bare("a");
+        a.set_namespace(Some("http://www.w3.org/1998/Math/MathML".to_string()));
+        let none = StyleSheet::parse("").resolve_path(&path("p"), &ctx()).color;
+        assert_eq!(StyleSheet::parse("").resolve_path(&[a], &ctx()).color, none);
+    }
+
+    #[test]
+    fn a_default_rule_for_a_pseudo_element_takes_effect() {
+        let mut ua = StyleSheet::default();
+        ua.parse_into("q::before { content: \"x\" }", Origin::Ua);
+        let mut css = StyleSheet::parse("");
+        css.ua = Some(std::sync::Arc::new(ua));
+        let parent = ComputedStyle::default();
+        let style =
+            css.resolve_pseudo_with_parent(&[&ElemRef::bare("q")], &parent, &ctx(), "before");
+        assert_eq!(style.and_then(|s| s.content).as_deref(), Some("\"x\""));
     }
 
     /// 回帰の見張り。クラスの列を伸ばし直す前の実装でも通る。
