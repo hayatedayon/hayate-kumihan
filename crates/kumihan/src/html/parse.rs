@@ -722,6 +722,18 @@ pub(crate) fn parse_chapter_traced(
                 pending.push_str(&text);
                 text = std::mem::take(&mut pending);
             }
+            // 表・行の組・行の直下の空白は、無いものとする（CSS 2.1 §17.2.1）。
+            if ruby.is_empty()
+                && stack.last().is_some_and(|open| {
+                    matches!(
+                        open.tag.as_ref(),
+                        "table" | "thead" | "tbody" | "tfoot" | "tr"
+                    )
+                })
+                && text.bytes().all(|b| b.is_ascii_whitespace())
+            {
+                text.clear();
+            }
             if !text.is_empty() {
                 if let Some(open) = ruby.last_mut() {
                     if !open.in_rt {

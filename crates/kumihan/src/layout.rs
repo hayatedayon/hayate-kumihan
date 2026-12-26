@@ -11312,27 +11312,36 @@ struct TableRow {
 fn cell_content_len(cell: &TableCell) -> f32 {
     let mut best = 0.0f32;
     let mut segment = 0.0f32;
+    // 区間の終わりの空白の幅。行の終わりでは消える（CSS Text 3 §4.1.2）。
+    let mut spaces = 0.0f32;
     // 独立した行の式の中。
     let mut own_line = false;
     for item in &cell.items {
         match item {
             Item::Break(_) => {
-                best = best.max(segment);
-                segment = 0.0;
+                best = best.max(segment - spaces);
+                (segment, spaces) = (0.0, 0.0);
             }
             // 独立した行の式の前後は、行が分かれる。ほかの揃えの指定は分けない。
             Item::AlignChange(_, every_line) => {
                 if *every_line || own_line {
-                    best = best.max(segment);
-                    segment = 0.0;
+                    best = best.max(segment - spaces);
+                    (segment, spaces) = (0.0, 0.0);
                 }
                 own_line = *every_line;
             }
             Item::Indent(_) | Item::Space(_) => {}
-            other => segment += other.advance(),
+            other => {
+                let advance = other.advance();
+                segment += advance;
+                spaces = match other {
+                    Item::Glyph(g) if g.ch == ' ' => spaces + advance,
+                    _ => 0.0,
+                };
+            }
         }
     }
-    best.max(segment)
+    best.max(segment - spaces)
 }
 
 /// Min-content length of a cell: the longest unbreakable unit
@@ -11356,6 +11365,9 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
         if let Item::Hyphen { glyph, .. } = item {
             best = best.max(run + glyph.advance);
             shrunk = shrunk.max(run + glyph.advance);
+        }
+        if matches!(item, Item::Break(_)) {
+            (run, count, space) = (0.0, 0, 0.0);
         }
         if matches!(item, Item::Indent(_) | Item::Space(_) | Item::Break(_)) {
             continue;
@@ -14451,11 +14463,11 @@ fn layout_chapters_inner(
                                     max_width: *max_width,
                                 });
                             }
-                            Item::Break(_) => {}
                             other => current.push(other.clone()),
                         }
                     }
-                    if !current.is_empty() {
+                    // 最後の升目の後ろの改行だけでは、升目を作らない。
+                    if current.iter().any(|item| !matches!(item, Item::Break(_))) {
                         cells.push(TableCell {
                             items: current,
                             background: None,

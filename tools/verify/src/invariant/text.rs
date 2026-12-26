@@ -153,8 +153,7 @@ impl Transform for Instructions {
         Compare::Exact
     }
     fn edits(&self, source: &Source, rng: &mut Rng) -> Vec<Edit> {
-        // 式の中は、下の組の検査で見る。
-        between(source, rng, &["<?pi?>", "<?pi data?>"], &["math"])
+        between(source, rng, &["<?pi?>", "<?pi data?>"], &[])
     }
 }
 
@@ -262,32 +261,9 @@ fn comments_change_nothing() {
     check(&Comments, &[]);
 }
 
-/// 処理命令は閉じない開始タグとして読まれ、後ろの字の並びが分かれて表示リストが変わる。
-/// 行はこの変換の表示リストの違いを全部通すので、直したら行を消して、ほかの違いが無いかを見る。
-const INSTRUCTIONS: &[Known] = &[Known {
-    transform: "processing-instructions",
-    books: &["v-monospace", "h-table-wrap-1"],
-    matches: |d| d.kind == super::observe::Kind::Pages,
-    reason: "処理命令を開始タグとして読み、字の並びが分かれる",
-}];
-
 #[test]
 fn processing_instructions_change_nothing() {
-    check(&Instructions, INSTRUCTIONS);
-}
-
-/// `>` を含む処理命令は、最初の `>` で切れて、残りが本文になる。
-fn leaks_into_the_text(d: &Difference) -> bool {
-    d.kind == super::observe::Kind::Text && d.detail.contains("b?>")
-}
-
-/// 漏れた字があるので、本文より後の比べも違う。
-fn follows_the_leak(d: &Difference) -> bool {
-    use super::observe::Kind;
-    matches!(
-        d.kind,
-        Kind::Pages | Kind::Search | Kind::Speech | Kind::Cfi
-    )
+    check(&Instructions, &[]);
 }
 
 #[test]
@@ -296,19 +272,12 @@ fn an_instruction_with_a_greater_than_sign_is_not_text() {
         super::tests::book("<p>本文の字。</p>"),
         super::tests::book("<p>本文の<?pi a>b?>字。</p>"),
     )];
-    let row = |matches: fn(&Difference) -> bool| Known {
-        transform: "instruction-with-a-greater-than-sign",
-        books: &["one"],
-        matches,
-        reason: "処理命令が最初の `>` で切れる",
-    };
-    let known = [row(leaks_into_the_text), row(follows_the_leak)];
     assert_eq!(
         check_pairs(
             "instruction-with-a-greater-than-sign",
             &pair,
             Compare::Exact,
-            &known
+            &[]
         ),
         Ok(())
     );
@@ -321,18 +290,12 @@ fn an_instruction_inside_a_formula_changes_nothing() {
             "<p>式<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mfrac>{inside}<mn>1</mn><mn>2</mn></mfrac></math>の後。</p>"
         ))
     };
-    let known = [Known {
-        transform: "instruction-inside-a-formula",
-        books: &["one"],
-        matches: |_| true,
-        reason: "処理命令を開始タグとして読み、式の組み立てが変わる",
-    }];
     assert_eq!(
         check_pairs(
             "instruction-inside-a-formula",
             &[(formula(""), formula("<?pi?>"))],
             Compare::Exact,
-            &known
+            &[]
         ),
         Ok(())
     );
