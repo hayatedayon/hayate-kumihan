@@ -222,6 +222,7 @@ Engine | struct | {  ..private }
     .builder:fn() -> EngineBuilder
     .load_user_font_bytes:fn(self: &mut Self, bytes: &[u8]) -> Result<LoadedFont>
     .load_user_font_file:fn<impl AsRef<Path>>(self: &mut Self, path: impl AsRef) -> Result<LoadedFont>
+    .remove_user_font:fn(self: &mut Self, family: &str) -> bool
     .available_font_families:fn(self: &Self) -> Vec<String>
     .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
     .stats:fn(self: &Self) -> EngineStats

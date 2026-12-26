@@ -13,9 +13,11 @@ use crate::assist::word_in_chapter;
 use crate::cache::{settings_cache_key, KeyWriter};
 use crate::control::{CancelToken, LayoutControl};
 use crate::css::StyleSheet;
-use crate::display::Page;
+use crate::display::{DisplayItem, Page};
 use crate::fixed_layout::{spread_page, FixedPagePlacement, FixedSpread};
-use crate::fonts::{font_key, BookFont, FontKey, FontLease, LayoutEnvironmentKey, WorkerPool};
+use crate::fonts::{
+    font_key, BookFont, FontKey, FontLease, LayoutEnvironmentKey, UserFontHold, WorkerPool,
+};
 use crate::location::TextRange;
 use crate::pagination::{BookKey, PageSpan, Pagination, PaginationSource, Spans};
 use crate::search::{search_each_hidden, SearchHit, SearchOptions};
@@ -146,6 +148,23 @@ struct LaidPage {
     warnings: Vec<LayoutWarning>,
 }
 
+impl Laid {
+    /// ページに、その字が使う利用者の字体の持ち手を持たせる。`fonts` は組む前に取ったもの。
+    fn keeping(mut self, fonts: &[Arc<UserFontHold>]) -> Self {
+        for page in &mut self.pages {
+            keep_user_fonts(page, fonts);
+        }
+        self
+    }
+}
+
+impl LaidPage {
+    fn keeping(mut self, fonts: &[Arc<UserFontHold>]) -> Self {
+        keep_user_fonts(&mut self.page, fonts);
+        self
+    }
+}
+
 /// worker が組んだ章の結果と、ページを捨てたときの境。
 type ReadyChapter = (layout::LayoutOutcome, Vec<PageSpan>);
 
@@ -191,6 +210,32 @@ pub struct BookSession {
 
 /// 隠れた字の範囲を左右する設定の値（ページの幅と高さと字の大きさ、配色、利用者の CSS）。
 type HiddenKey = ([u32; 3], crate::ColorScheme, Option<String>);
+
+/// ページの字が使う利用者の字体の持ち手を、ページに持たせる。
+fn keep_user_fonts(page: &mut Page, fonts: &[Arc<UserFontHold>]) {
+    if fonts.is_empty() {
+        return;
+    }
+    // 使っていないページでは、何も確保しない。
+    let mut kept: Vec<Arc<UserFontHold>> = Vec::new();
+    let mut last = None;
+    for item in &page.items {
+        let DisplayItem::Glyph(glyph) = item else {
+            continue;
+        };
+        let id = glyph.font_id.0;
+        if last == Some(id) {
+            continue;
+        }
+        last = Some(id);
+        if let Some(font) = fonts.iter().find(|font| font.ids.contains(&id)) {
+            if !kept.iter().any(|known| Arc::ptr_eq(known, font)) {
+                kept.push(Arc::clone(font));
+            }
+        }
+    }
+    page.user_fonts = (!kept.is_empty()).then(|| kept.into());
+}
 
 impl std::fmt::Debug for BookSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -782,8 +827,13 @@ impl BookSession {
     ) -> Result<Layout> {
         self.catch_panic(stringify!(layout), |session| {
             let settings = settings.checked()?;
+            let held = session.fonts.user_font_holds();
             let (laid_out, spans) = session.layout_unguarded(&settings, &mut control, true)?;
-            Ok((laid_out, spans, settings_cache_key(&settings)))
+            Ok((
+                laid_out.keeping(&held),
+                spans,
+                settings_cache_key(&settings),
+            ))
         })
         .map(|(key, (laid_out, spans, settings_key))| self.lent(laid_out, spans, settings_key, key))
     }
@@ -1196,10 +1246,11 @@ impl BookSession {
             let settings = settings.checked()?;
             let shared =
                 &layout::RunShared::for_call(control.token()).with_ceilings(session.ceilings);
+            let held = session.fonts.user_font_holds();
             let laid_out = session.layout_chapter_unguarded(chapter_index, &settings, shared)?;
             control.report(1, 1, chapter_index);
             control.check()?;
-            Ok((laid_out, settings_cache_key(&settings)))
+            Ok((laid_out.keeping(&held), settings_cache_key(&settings)))
         })
         .map(|(key, (laid_out, settings_key))| {
             let mut spans = Spans::default();
@@ -1420,13 +1471,15 @@ impl BookSession {
     ) -> Result<PageLayout> {
         self.catch_panic(stringify!(fixed_layout_spread_page_typeset), |session| {
             let settings = settings.checked()?;
-            session.fixed_layout_spread_page_typeset_unguarded(
+            let held = session.fonts.user_font_holds();
+            let laid_out = session.fixed_layout_spread_page_typeset_unguarded(
                 spread,
                 viewport_width,
                 viewport_height,
                 &settings,
                 &mut control,
-            )
+            )?;
+            Ok(laid_out.keeping(&held))
         })
         .map(|(key, laid_out)| self.lent_page(laid_out, key))
     }
@@ -1545,13 +1598,15 @@ impl BookSession {
     ) -> Result<Option<PageLayout>> {
         self.catch_panic(stringify!(fixed_layout_single_page_typeset), |session| {
             let settings = settings.checked()?;
-            session.fixed_layout_single_page_typeset_unguarded(
+            let held = session.fonts.user_font_holds();
+            let laid_out = session.fixed_layout_single_page_typeset_unguarded(
                 page_index,
                 viewport_width,
                 viewport_height,
                 &settings,
                 &mut control,
-            )
+            )?;
+            Ok(laid_out.map(|laid_out| laid_out.keeping(&held)))
         })
         .map(|(key, laid_out)| laid_out.map(|laid_out| self.lent_page(laid_out, key)))
     }
@@ -1629,6 +1684,7 @@ impl BookSession {
     ) -> Result<PageLayout> {
         self.catch_panic(stringify!(layout_chapter_scroll), |session| {
             let settings = settings.checked()?;
+            let held = session.fonts.user_font_holds();
             let laid_out = session.layout_chapter_scroll_unguarded(
                 chapter_index,
                 &settings,
@@ -1637,7 +1693,7 @@ impl BookSession {
             )?;
             control.report(1, 1, chapter_index);
             control.check()?;
-            Ok(laid_out)
+            Ok(laid_out.keeping(&held))
         })
         .map(|(key, laid_out)| self.lent_page(laid_out, key))
     }
@@ -1937,7 +1993,7 @@ mod tests {
     use super::*;
     use crate::book::fault;
     use crate::fuzz_tests::engine_without_fonts;
-    use crate::{DisplayItem, ErrorKind};
+    use crate::ErrorKind;
 
     const TEST_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
     /// `the_key_is_a_fixed_number` が求める値。
@@ -2494,6 +2550,259 @@ mod tests {
         for name in ["math", "emoji", "\"FangSong\""] {
             assert!(used(named(name, None)), "{name}");
         }
+    }
+
+    const USER_FAMILY: &str = "HayateUserSerif";
+
+    /// 利用者の字体を足した、字体がほかに 1 つ（テスト用の字体）だけの Engine。
+    fn engine_with_user_font() -> (Engine, Vec<u8>) {
+        let mut engine = engine_without_fonts();
+        engine.load_user_font_bytes(TEST_FONT).unwrap();
+        let font = font_with_widths(USER_FAMILY, 150);
+        engine.load_user_font_bytes(&font).unwrap();
+        (engine, font)
+    }
+
+    fn user_settings() -> LayoutSettings {
+        LayoutSettings {
+            font_family: format!("\"{USER_FAMILY}\""),
+            ..settings()
+        }
+    }
+
+    fn pages_of(engine: &Engine) -> Vec<Page> {
+        let mut session = engine.session(many_chapters(1)).unwrap();
+        session.layout(&user_settings()).unwrap().pages
+    }
+
+    fn first_font(pages: &[Page]) -> crate::FontId {
+        pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .find_map(|item| match item {
+                DisplayItem::Glyph(glyph) => Some(glyph.font_id),
+                _ => None,
+            })
+            .expect("a glyph")
+    }
+
+    fn family_of(engine: &Engine, id: crate::FontId) -> Option<String> {
+        let state = engine.fonts.lock();
+        let face = state.system.db().face(id.0)?;
+        Some(face.families[0].0.clone())
+    }
+
+    #[test]
+    fn a_removed_user_font_is_not_used_by_new_layouts() {
+        let (mut engine, _) = engine_with_user_font();
+        let before = pages_of(&engine);
+        assert_eq!(
+            family_of(&engine, first_font(&before)).as_deref(),
+            Some(USER_FAMILY)
+        );
+        let generation_before = generation(&engine);
+
+        assert!(!engine.remove_user_font("Nosuch"));
+        assert_eq!(generation(&engine), generation_before);
+        // 設定の名前を引くときと同じく、大文字と小文字は区別しない。
+        assert!(engine.remove_user_font(&USER_FAMILY.to_ascii_uppercase()));
+        assert!(!engine.remove_user_font(USER_FAMILY), "already removed");
+        assert!(generation(&engine) > generation_before);
+        assert!(!engine
+            .available_font_families()
+            .contains(&USER_FAMILY.to_string()));
+        assert_eq!(engine.stats().user_fonts, 1);
+
+        let after = pages_of(&engine);
+        assert_ne!(first_font(&after), first_font(&before));
+        assert_ne!(
+            family_of(&engine, first_font(&after)).as_deref(),
+            Some(USER_FAMILY)
+        );
+    }
+
+    #[test]
+    fn pages_keep_drawing_a_removed_user_font_until_the_last_one_is_dropped() {
+        let (mut engine, _) = engine_with_user_font();
+        let pages = pages_of(&engine);
+        let drawn = drawable_glyphs(engine.fonts(), &pages);
+        assert!(drawn > 0);
+        let id = first_font(&pages);
+
+        assert!(engine.remove_user_font(USER_FAMILY));
+        assert_eq!(drawable_glyphs(engine.fonts(), &pages), drawn);
+        assert!(engine.fonts().font_data(id).is_some());
+
+        let copy = pages.clone();
+        drop(pages);
+        assert_eq!(drawable_glyphs(engine.fonts(), &copy), drawn);
+        let glyph = copy[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Glyph(glyph) => Some(glyph.clone()),
+                _ => None,
+            })
+            .unwrap();
+        drop(copy);
+        assert!(engine.fonts().font_data(id).is_none());
+        assert!(matches!(
+            engine.fonts().glyph_image(&glyph, 1.0),
+            Err(crate::GlyphError::UnknownFont)
+        ));
+        assert_eq!(engine.stats().glyph_cache_images, 0);
+        assert_eq!(engine.stats().glyph_cache_bytes, 0);
+        assert!(engine.fonts.lock().retired.is_empty());
+    }
+
+    #[test]
+    fn a_removed_user_font_gives_the_same_outline_while_a_page_is_left() {
+        let (mut engine, _) = engine_with_user_font();
+        let pages = pages_of(&engine);
+        let glyph = pages[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Glyph(glyph) => Some(glyph.clone()),
+                _ => None,
+            })
+            .expect("a glyph");
+        let before = engine.fonts().glyph_outline(&glyph).unwrap();
+        assert!(before.is_some());
+
+        assert!(engine.remove_user_font(USER_FAMILY));
+        assert_eq!(engine.fonts().glyph_outline(&glyph).unwrap(), before);
+        drop(pages);
+        assert!(matches!(
+            engine.fonts().glyph_outline(&glyph),
+            Err(crate::GlyphError::UnknownFont)
+        ));
+    }
+
+    /// ページを返すどの口のページも、そのページだけが残っていても、外した利用者の字体で描ける。
+    #[test]
+    fn every_way_to_get_a_page_keeps_a_removed_user_font() {
+        use crate::{CharOffset, LayoutControl as Control, ScrollMode};
+        type Way = fn(&mut BookSession, &LayoutSettings) -> Page;
+        let ways: [(&str, Way); 4] = [
+            ("chapter_pages", |session, settings| {
+                let mut chapter = session.chapter_pages(0, settings).unwrap();
+                chapter.next_page(session, Control::new()).unwrap().unwrap()
+            }),
+            ("chapter_pages after skip_to", |session, settings| {
+                let mut chapter = session.chapter_pages(0, settings).unwrap();
+                chapter
+                    .skip_to(session, CharOffset::new(0), Control::new())
+                    .unwrap();
+                chapter.next_page(session, Control::new()).unwrap().unwrap()
+            }),
+            ("layout_chapter", |session, settings| {
+                session.layout_chapter(0, settings).unwrap().pages.remove(0)
+            }),
+            ("layout_chapter_scroll", |session, settings| {
+                session
+                    .layout_chapter_scroll(0, settings, ScrollMode::Flow)
+                    .unwrap()
+                    .page
+            }),
+        ];
+        for (way, get) in ways {
+            let (mut engine, _) = engine_with_user_font();
+            let mut session = engine.session(many_chapters(1)).unwrap();
+            let pages = [get(&mut session, &user_settings())];
+            drop(session);
+            let drawn = drawable_glyphs(engine.fonts(), &pages);
+            assert!(drawn > 0, "{way}");
+            assert!(engine.remove_user_font(USER_FAMILY));
+            assert_eq!(drawable_glyphs(engine.fonts(), &pages), drawn, "{way}");
+        }
+    }
+
+    #[test]
+    fn a_session_that_laid_out_no_page_does_not_keep_a_removed_user_font() {
+        let (mut engine, _) = engine_with_user_font();
+        let mut session = engine.session(many_chapters(1)).unwrap();
+        session
+            .paginate(&user_settings(), crate::LayoutControl::new())
+            .unwrap();
+        assert!(engine.remove_user_font(USER_FAMILY));
+        assert!(engine
+            .fonts
+            .lock()
+            .retired
+            .values()
+            .all(|hold| hold.strong_count() == 0));
+    }
+
+    #[test]
+    fn loading_a_removed_font_again_does_not_mix_old_and_new_pages() {
+        let (mut engine, font) = engine_with_user_font();
+        let old = pages_of(&engine);
+        let drawn = drawable_glyphs(engine.fonts(), &old);
+        assert!(engine.remove_user_font(USER_FAMILY));
+        engine.load_user_font_bytes(&font).unwrap();
+        let new = pages_of(&engine);
+        assert_ne!(first_font(&new), first_font(&old));
+        assert_eq!(drawable_glyphs(engine.fonts(), &old), drawn);
+        assert_eq!(drawable_glyphs(engine.fonts(), &new), drawn);
+        drop(old);
+        assert_eq!(drawable_glyphs(engine.fonts(), &new), drawn);
+    }
+
+    #[test]
+    fn a_font_removed_before_any_page_was_laid_out_is_gone_at_once() {
+        let (mut engine, _) = engine_with_user_font();
+        assert!(engine.remove_user_font(USER_FAMILY));
+        assert!(engine
+            .fonts
+            .lock()
+            .retired
+            .values()
+            .all(|hold| hold.strong_count() == 0));
+    }
+
+    #[test]
+    fn removing_a_user_font_gives_back_the_key_and_the_generic_families() {
+        let mut engine = engine_without_fonts();
+        engine.load_user_font_bytes(TEST_FONT).unwrap();
+        let key = engine.layout_environment_key();
+        let serif = |engine: &Engine| {
+            let state = engine.fonts.lock();
+            state
+                .system
+                .db()
+                .family_name(&fontdb::Family::Serif)
+                .to_string()
+        };
+        let generic = serif(&engine);
+        engine
+            .load_user_font_bytes(&font_with_widths(USER_FAMILY, 150))
+            .unwrap();
+        assert_ne!(engine.layout_environment_key(), key);
+        engine
+            .fonts
+            .lock()
+            .system
+            .db_mut()
+            .set_serif_family(USER_FAMILY);
+        assert!(engine.remove_user_font(USER_FAMILY));
+        assert_eq!(serif(&engine), generic);
+        assert_eq!(engine.layout_environment_key(), key);
+    }
+
+    /// 本を開かずに組むページも、外した利用者の字体を持っている。
+    #[test]
+    fn a_page_laid_out_from_text_keeps_a_removed_user_font() {
+        let (mut engine, _) = engine_with_user_font();
+        let page = engine
+            .layout_text("abc def", &user_settings())
+            .unwrap()
+            .page;
+        let pages = [page];
+        let drawn = drawable_glyphs(engine.fonts(), &pages);
+        assert!(drawn > 0);
+        assert!(engine.remove_user_font(USER_FAMILY));
+        assert_eq!(drawable_glyphs(engine.fonts(), &pages), drawn);
     }
 
     /// ページは、session を落としたあとも、本の字体を持っている。最後のページを落とすと、字体とその字の画像が `Engine` から消える。

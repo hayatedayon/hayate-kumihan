@@ -2209,8 +2209,8 @@ pub(crate) struct FontAlias {
 ///
 /// Glyph placements stay valid as long as the engine, a session or a clone of
 /// [`Engine::fonts`] lives; a renderer borrows [`Engine::fonts`] to rasterise
-/// glyphs. An engine is `Send + Sync`; loading a font takes `&mut self`, so
-/// share one between threads behind a lock of your own.
+/// glyphs. An engine is `Send + Sync`; loading and removing a font take
+/// `&mut self`, so share one between threads behind a lock of your own.
 pub struct Engine {
     fonts: Fonts,
     /// Upper bound on layout worker threads; `0` is automatic.
@@ -2456,11 +2456,13 @@ impl Engine {
                 state.refresh_environment_key();
                 return Err(Error::corrupt("no usable font face in input"));
             }
+            // 持ち手を作るときはロックを取らない。
+            let hold = self.fonts.user_font_hold(ids.to_vec());
             state.loaded_fonts.insert(
                 key,
                 fonts::UserFont {
                     family: families[0].clone(),
-                    ids: ids.to_vec(),
+                    hold,
                 },
             );
             state.refresh_environment_key();
@@ -2485,6 +2487,29 @@ impl Engine {
             return Err(too_large());
         }
         self.load_user_font_bytes(&bytes)
+    }
+
+    /// Remove the fonts added with [`Engine::load_user_font_bytes`] and
+    /// [`Engine::load_user_font_file`] that have a face of the family
+    /// `family`, and say whether there was one. The name is matched as
+    /// [`LayoutSettings::font_family`] matches it: the same spelling first,
+    /// and otherwise without regard to ASCII letter case. The system's fonts
+    /// and the fonts of books are not removed, and a system font of the same
+    /// name is used again.
+    ///
+    /// A font file is removed as a whole: a font collection with faces of
+    /// other families takes those away too.
+    ///
+    /// Layouts made after this call do not use the removed fonts, and the
+    /// [`Engine::layout_environment_key`] changes; without other changes it
+    /// is the key from before the fonts were added. Pages laid out before
+    /// keep drawing with them, and their glyphs stay usable with
+    /// [`Fonts::glyph_image`] and [`Fonts::font_data`], until the last of
+    /// those pages (and every clone of them) is dropped. Adding the same
+    /// bytes again registers new faces, so the old pages and the new ones do
+    /// not share a [`FontId`].
+    pub fn remove_user_font(&mut self, family: &str) -> bool {
+        self.fonts.remove_user_font(family)
     }
 
     /// Family names currently available to typesetting
@@ -2766,6 +2791,7 @@ fn merge_scroll_pages(
         vertical,
         background: settings.background_color,
         lease: None,
+        user_fonts: None,
         flow_used: 0.0,
     };
     if pages.is_empty() {
@@ -3354,6 +3380,7 @@ mod tests {
             vertical: true,
             background: None,
             lease: None,
+            user_fonts: None,
             flow_used: 0.0,
         };
         let pages = vec![mk(0, 0, 100), mk(0, 100, 200), mk(1, 0, 50)];

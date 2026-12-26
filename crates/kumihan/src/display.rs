@@ -45,7 +45,9 @@ use crate::WritingMode;
 ///
 /// A page keeps the fonts of its book alive: they stay in the engine's
 /// [`Fonts`](crate::Fonts) until the session and every page laid out by it
-/// (and every clone of such a page) are dropped.
+/// (and every clone of such a page) are dropped. It also keeps the user fonts
+/// its glyphs use, so [`Engine::remove_user_font`](crate::Engine::remove_user_font)
+/// does not change what it draws.
 #[derive(Clone)]
 pub struct Page {
     pub(crate) width: f32,
@@ -65,6 +67,8 @@ pub struct Page {
     /// The fonts of the book this page was laid out from, kept while the page
     /// lives. Not part of what a page says: it is left out of `Debug`.
     pub(crate) lease: Option<Arc<crate::fonts::FontLease>>,
+    /// このページの字が使う利用者の字体の持ち手。字体を外しても、ページが残る間は描ける。
+    pub(crate) user_fonts: Option<Arc<[Arc<crate::fonts::UserFontHold>]>>,
     /// 組版が次のページへ移ったときに、行の箱が本文の区画の始めから使っていた長さ。
     /// スクロールの帯をつなぐのに使う。ページの中身ではないので、`Debug` には出さない。
     pub(crate) flow_used: f32,
@@ -481,6 +485,7 @@ impl Page {
             vertical: false,
             background: None,
             lease: None,
+            user_fonts: None,
             flow_used: 0.0,
         }
     }

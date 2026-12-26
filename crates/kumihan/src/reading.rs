@@ -612,6 +612,7 @@ mod tests {
             vertical: true,
             background: None,
             lease: None,
+            user_fonts: None,
             flow_used: 0.0,
         }
     }

@@ -48,6 +48,29 @@ fn choose(os: Os, generic: Family<'_>, installed: &HashSet<&str>) -> Option<&'st
         .find(|family| installed.contains(family))
 }
 
+/// 総称の行き先の名前（`GENERICS` の順）。
+pub(super) fn current_generic_families(db: &Database) -> [String; 5] {
+    GENERICS.map(|generic| db.family_name(&generic).to_string())
+}
+
+/// [`current_generic_families`] で控えた行き先に戻す。
+pub(super) fn set_generic_families(db: &mut Database, names: &[String; 5]) {
+    for (generic, name) in GENERICS.into_iter().zip(names) {
+        set_generic_family(db, generic, name);
+    }
+}
+
+fn set_generic_family(db: &mut Database, generic: Family<'_>, name: &str) {
+    match generic {
+        Family::Serif => db.set_serif_family(name),
+        Family::SansSerif => db.set_sans_serif_family(name),
+        Family::Monospace => db.set_monospace_family(name),
+        Family::Cursive => db.set_cursive_family(name),
+        Family::Fantasy => db.set_fantasy_family(name),
+        Family::Name(_) => {}
+    }
+}
+
 /// `db` に入っている家族から、総称の行き先を決め直す。候補が 1 つも無い総称は、今の名前のままにする。
 /// 本の字体は、内部の家族名で入っているので、候補にならない。
 pub(crate) fn resolve_generic_families(db: &mut Database, os: Os) {
@@ -63,14 +86,7 @@ pub(crate) fn resolve_generic_families(db: &mut Database, os: Os) {
             .collect()
     };
     for (generic, family) in chosen {
-        match generic {
-            Family::Serif => db.set_serif_family(family),
-            Family::SansSerif => db.set_sans_serif_family(family),
-            Family::Monospace => db.set_monospace_family(family),
-            Family::Cursive => db.set_cursive_family(family),
-            Family::Fantasy => db.set_fantasy_family(family),
-            Family::Name(_) => {}
-        }
+        set_generic_family(db, generic, family);
     }
 }
 

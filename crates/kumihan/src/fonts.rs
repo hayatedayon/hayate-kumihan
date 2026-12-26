@@ -9,7 +9,7 @@
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use swash::scale::image::Content as SwashContent;
 use swash::scale::outline::Outline;
@@ -547,8 +547,47 @@ pub(crate) fn internal_family_name(key: FontKey) -> String {
 pub(crate) struct UserFont {
     /// 最初の家族名。
     pub(crate) family: String,
-    /// データベースに入れた面（TTC なら複数）。システムの字体の鍵から外すために覚える。
+    /// データベースに入れた面と、外したあとに描くための持ち手。engine が持ち、この字体で組んだページも持つ。
+    pub(crate) hold: Arc<UserFontHold>,
+}
+
+/// 利用者の字体の 1 回の読み込み。`Engine` が字体を外すと、面は字体の一覧から抜けて、この持ち手に
+/// 移る。この字体で組んだページが持ち手を持つので、最後のページが落ちるまでは描ける。
+pub(crate) struct UserFontHold {
+    state: Weak<Mutex<FontState>>,
+    /// データベースに入れた面（TTC なら複数）。システムの字体の鍵から外すためにも使う。
     pub(crate) ids: Vec<fontdb::ID>,
+    /// 外したあとに描くための面。外すまでは空。
+    removed: OnceLock<Vec<(fontdb::ID, Option<RenderFont>)>>,
+}
+
+impl UserFontHold {
+    fn face(&self, id: fontdb::ID) -> Option<&Option<RenderFont>> {
+        let faces = self.removed.get()?;
+        faces
+            .iter()
+            .find(|(face, _)| *face == id)
+            .map(|(_, font)| font)
+    }
+}
+
+impl Drop for UserFontHold {
+    /// 外した字体の最後の持ち手なら、覚えた字形の画像を捨てる。`Fonts::lock` を持ったまま落とさない。
+    fn drop(&mut self) {
+        if self.removed.get().is_none() {
+            return;
+        }
+        let Some(shared) = self.state.upgrade() else {
+            return;
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            state.glyphs.forget_fonts(&self.ids);
+            for id in &self.ids {
+                state.retired.remove(id);
+            }
+        }));
+    }
 }
 
 pub(crate) struct FontState {
@@ -559,6 +598,10 @@ pub(crate) struct FontState {
     pub(crate) layout_workers: Option<WorkerPool>,
     /// 利用者が足した字体。同じ字体を 2 度足しても面を二重に登録しない。
     pub(crate) loaded_fonts: HashMap<FontKey, UserFont>,
+    /// 外した利用者の字体の面のうち、ページがまだ持っているもの。
+    pub(crate) retired: HashMap<fontdb::ID, Weak<UserFontHold>>,
+    /// 利用者の字体を足す前の、総称の行き先（`GENERICS` の順）。字体を外したあと、ここから決め直す。
+    base_generics: [String; 5],
     /// 本の字体。中身が同じ字体は、何冊の本が使っても面を 1 つだけ、内部の家族名で登録する。
     pub(crate) book_fonts: HashMap<FontKey, BookFont>,
     /// 字体のデータベースに面を足した・外したときだけ増える番号。作業者の写しが古いかは、
@@ -576,6 +619,14 @@ pub(crate) struct FontState {
     /// database is not remembered. Forgotten with the glyph images of the face.
     render_fonts: HashMap<fontdb::ID, Option<RenderFont>>,
     glyphs: GlyphCache,
+}
+
+impl FontState {
+    /// 外した利用者の字体の面 `id` を持つ持ち手。返り値は、`FontState` のロックより後に落とす
+    /// （最後の持ち手は、落ちるときに同じロックを取る）。
+    pub(crate) fn held(&self, id: fontdb::ID) -> Option<Arc<UserFontHold>> {
+        self.retired.get(&id).and_then(Weak::upgrade)
+    }
 }
 
 /// 字形を 1 つ描くのに使い回す物。
@@ -633,13 +684,21 @@ impl RenderFont {
 
 /// The face `id` as swash needs it, remembered. `Ok(None)` for a face that cannot be read.
 ///
+/// What draws from a face by its id after layout takes it from here: a user font that was
+/// removed is no longer in the database, and `held` (from [`FontState::held`]) has its faces.
+///
 /// A face that is not in the database any more (a book font that was released) is not
 /// remembered, so nothing stays behind for a face that has gone.
 fn render_font<'a>(
     system: &mut FontSystem,
     render_fonts: &'a mut HashMap<fontdb::ID, Option<RenderFont>>,
+    held: Option<&'a UserFontHold>,
     id: fontdb::ID,
 ) -> std::result::Result<Option<&'a RenderFont>, GlyphError> {
+    // 外した字体の面は持ち手が持つ。`render_fonts` に覚えると、ページが落ちても残る。
+    if let Some(font) = held.and_then(|hold| hold.face(id)) {
+        return Ok(font.as_ref());
+    }
     Ok(match render_fonts.entry(id) {
         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut().as_ref(),
         std::collections::hash_map::Entry::Vacant(entry) => {
@@ -1263,7 +1322,7 @@ fn system_faces_key(system: &FontSystem, user: &HashMap<FontKey, UserFont>, h: &
         .db()
         .faces()
         .filter(|face| {
-            !is_book_face(face) && !user.values().any(|font| font.ids.contains(&face.id))
+            !is_book_face(face) && !user.values().any(|font| font.hold.ids.contains(&face.id))
         })
         .map(|face| {
             let mut f = KeyWriter::new();
@@ -1324,7 +1383,7 @@ fn environment_key_of(
     // 足した順（番号の順）が違えば組みが変わりうる。番号は同じ Engine の中でだけ比べる。
     let mut users: Vec<(fontdb::ID, FontKey)> = user
         .iter()
-        .filter_map(|(key, font)| font.ids.iter().min().map(|id| (*id, *key)))
+        .filter_map(|(key, font)| font.hold.ids.iter().min().map(|id| (*id, *key)))
         .collect();
     users.sort_unstable();
     h.usize(users.len());
@@ -1352,11 +1411,14 @@ impl Fonts {
 
     pub(crate) fn new(system: FontSystem) -> Self {
         let environment_key = environment_key_of(&system, &HashMap::new());
+        let base_generics = generic::current_generic_families(system.db());
         Self {
             shared: Arc::new(Mutex::new(FontState {
                 system,
                 layout_workers: None,
                 loaded_fonts: HashMap::new(),
+                retired: HashMap::new(),
+                base_generics,
                 book_fonts: HashMap::new(),
                 generation: 0,
                 environment_key,
@@ -1365,6 +1427,103 @@ impl Fonts {
                 glyphs: GlyphCache::new(),
             })),
         }
+    }
+
+    /// 利用者の字体の持ち手を作る。
+    pub(crate) fn user_font_hold(&self, ids: Vec<fontdb::ID>) -> Arc<UserFontHold> {
+        Arc::new(UserFontHold {
+            state: Arc::downgrade(&self.shared),
+            ids,
+            removed: OnceLock::new(),
+        })
+    }
+
+    /// 今ある利用者の字体の持ち手。組み始める前に取り、組んだページに使った分を持たせる。
+    pub(crate) fn user_font_holds(&self) -> Vec<Arc<UserFontHold>> {
+        self.lock()
+            .loaded_fonts
+            .values()
+            .map(|font| Arc::clone(&font.hold))
+            .collect()
+    }
+
+    /// 家族名が `family` の利用者の字体を外す。外した物が無ければ `false`。
+    ///
+    /// 名前は設定の `font_family` と同じく引く。同じ綴りの家族があればそれだけ、無ければ大文字と
+    /// 小文字の違いを区別しない。
+    pub(crate) fn remove_user_font(&self, family: &str) -> bool {
+        // 外した持ち手と古い字体の一覧は、ロックを放してから落とす。
+        let gone: Vec<UserFont>;
+        let stale_workers;
+        let old_system;
+        {
+            let mut state = self.lock();
+            let matching = |same: &dyn Fn(&str) -> bool| -> Vec<FontKey> {
+                state
+                    .loaded_fonts
+                    .iter()
+                    .filter(|(_, font)| {
+                        font.hold.ids.iter().any(|id| {
+                            state.system.db().face(*id).is_some_and(|face| {
+                                face.families.iter().any(|(name, _)| same(name))
+                            })
+                        })
+                    })
+                    .map(|(key, _)| *key)
+                    .collect()
+            };
+            let mut keys = matching(&|name| name == family);
+            if keys.is_empty() {
+                keys = matching(&|name| name.eq_ignore_ascii_case(family));
+            }
+            if keys.is_empty() {
+                return false;
+            }
+            let ids: Vec<fontdb::ID> = keys
+                .iter()
+                .flat_map(|key| state.loaded_fonts[key].hold.ids.iter().copied())
+                .collect();
+            // ページが持つ字体は、一覧から抜く前に、描く面を読んでおく。
+            for key in &keys {
+                let hold = Arc::clone(&state.loaded_fonts[key].hold);
+                let faces = hold
+                    .ids
+                    .iter()
+                    .map(|&id| (id, RenderFont::new(&mut state.system, id)))
+                    .collect();
+                let _ = hold.removed.set(faces);
+                // ここで持ち手は `loaded_fonts` にもあるので、ロックの中で最後にはならない。
+            }
+            let mut db = state.system.db().clone();
+            for id in &ids {
+                db.remove_face(*id);
+            }
+            generic::set_generic_families(&mut db, &state.base_generics);
+            resolve_generic_families(&mut db, state.system.os());
+            let system = new_font_system_with_han(state.system.han(), db);
+            gone = keys
+                .iter()
+                .filter_map(|key| state.loaded_fonts.remove(key))
+                .collect();
+            state.retired.retain(|_, hold| hold.strong_count() > 0);
+            for font in &gone {
+                for &id in &font.hold.ids {
+                    state.retired.insert(id, Arc::downgrade(&font.hold));
+                }
+            }
+            old_system = std::mem::replace(&mut state.system, system);
+            stale_workers = state.layout_workers.take();
+            state.generation += 1;
+            state.glyphs.forget_fonts(&ids);
+            for id in &ids {
+                state.render_fonts.remove(id);
+            }
+            state.refresh_environment_key();
+        }
+        drop(gone);
+        drop(stale_workers);
+        drop(old_system);
+        true
     }
 
     /// システムと利用者の字体の環境の鍵。`Fonts::lock` を持ったまま呼ばない（ここで同じ錠を取るので、
@@ -1607,7 +1766,10 @@ impl Fonts {
         if !device_size.is_finite() || device_size > MAX_GLYPH_DEVICE_SIZE {
             return Err(GlyphError::TooLarge);
         }
+        // 持ち手は、ロックより後に落ちるように先に置く（落ちるときに同じロックを取る）。
+        let held;
         let mut state = self.lock();
+        held = state.held(glyph.font_id.0);
         let FontState {
             system,
             scaling,
@@ -1617,10 +1779,9 @@ impl Fonts {
         } = &mut *state;
         // 太さは、面が実際に使う値にそろえる。太さの軸の無い面は、求めた太さによらず同じ絵なので 0、
         // 軸のある面は、軸の範囲に収めた値。別の太さを求めた同じ絵を、太さの数だけ覚えない。
-        let weight = match system
-            .get_font(glyph.font_id.0)
-            .and_then(|font| font.weight_axis())
-        {
+        let font = render_font(system, render_fonts, held.as_deref(), glyph.font_id.0)?;
+        let axis = font.and_then(|font| font.font.weight_axis());
+        let weight = match axis {
             None => 0,
             Some((low, high)) => {
                 let (low, high) = (low.ceil() as u16, high.floor() as u16);
@@ -1648,7 +1809,6 @@ impl Fonts {
         }
         #[cfg(test)]
         crate::book::fault::check("glyph");
-        let font = render_font(system, render_fonts, key.font_id)?;
         // Size the glyph before drawing it: the image is allocated whole, and an allocation
         // that fails ends the process, which no guard can stop. An outline is sized from its
         // points; a colour bitmap sizes itself before it is decoded.
@@ -1697,9 +1857,21 @@ impl Fonts {
     /// that becomes unreadable later does not change the answer while these
     /// `Fonts` live.
     pub fn font_data(&self, id: FontId) -> Option<FontData> {
+        // 持ち手は、ロックより後に落ちるように先に置く。
+        let held;
         let mut state = self.lock();
-        // 一度使った面は、同じ写し（mmap）を返す。ファイルを毎回読み直さない。
-        let font = state.system.get_font(id.0)?;
+        held = state.held(id.0);
+        let FontState {
+            system,
+            render_fonts,
+            ..
+        } = &mut *state;
+        // 一度使った面は、同じ写し（mmap）を返す。ファイルを毎回読み直さない。swash が読めない
+        // 面も、ファイルは返せる。
+        let font = match render_font(system, render_fonts, held.as_deref(), id.0) {
+            Ok(Some(font)) => Arc::clone(&font.font),
+            _ => system.get_font(id.0)?,
+        };
         let (bytes, face_index) = (font.shared(), font.index());
         Some(FontData { bytes, face_index })
     }

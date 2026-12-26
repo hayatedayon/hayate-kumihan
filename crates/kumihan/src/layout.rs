@@ -10212,6 +10212,7 @@ fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings:
                 vertical: page.vertical,
                 background: page.background,
                 lease: None,
+                user_fonts: None,
                 flow_used: 0.0,
             },
         ));
@@ -12680,6 +12681,7 @@ fn layout_chapters_inner(
         // 章ごとの地の色は、組み終わりに入れる。
         background: settings.background_color,
         lease: None,
+        user_fonts: None,
         flow_used: 0.0,
     };
     // Cursor: cross-axis position in px from the start edge
@@ -13565,6 +13567,7 @@ fn layout_chapters_inner(
                             vertical: page.vertical,
                             background: page.background,
                             lease: None,
+                            user_fonts: None,
                             flow_used: 0.0,
                         };
                         pages.push(std::mem::replace(&mut page, next));

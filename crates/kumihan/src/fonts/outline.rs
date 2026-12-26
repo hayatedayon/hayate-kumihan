@@ -284,7 +284,10 @@ impl Fonts {
         &self,
         glyph: &GlyphPlacement,
     ) -> Result<Option<GlyphOutline>, GlyphError> {
+        // 持ち手は、ロックより後に落ちるように先に置く。
+        let held;
         let mut state = self.lock();
+        held = state.held(glyph.font_id.0);
         let FontState {
             system,
             scaling,
@@ -293,7 +296,8 @@ impl Fonts {
         } = &mut *state;
         #[cfg(test)]
         crate::book::fault::check("glyph_outline");
-        let Some(font) = render_font(system, render_fonts, glyph.font_id.0)? else {
+        let Some(font) = render_font(system, render_fonts, held.as_deref(), glyph.font_id.0)?
+        else {
             return Err(GlyphError::Failed);
         };
         // 1 em を字体の単位の大きさで作ると、丸めの無い座標が取れる。
