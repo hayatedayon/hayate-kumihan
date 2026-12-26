@@ -6853,7 +6853,9 @@ fn chapter_segments(
             Some((_, st)) => std::rc::Rc::clone(st),
             None => std::rc::Rc::clone(&root_default),
         };
+        // 中身を飛ばす要素の塊は、中身の無い要素と同じで何も出さない。
         if block_style.display_none
+            || block_style.content_hidden
             || (block_style.visibility_hidden && block_style.visibility_collapse)
         {
             continue;
@@ -7474,7 +7476,10 @@ fn chapter_segments(
                 &root_default,
                 ctx.elem,
             );
-            if style.display_none || (style.visibility_hidden && style.visibility_collapse) {
+            if style.display_none
+                || style.content_hidden
+                || (style.visibility_hidden && style.visibility_collapse)
+            {
                 Look::Hidden
             } else if matches!(inline, Inline::Text { .. } | Inline::Ruby { .. })
                 && matches!(
@@ -7695,7 +7700,9 @@ fn chapter_segments(
                     ctx.elem,
                 );
                 // 画像などの置換要素は、`display: contents` でも出ない。
+                // 中身を飛ばすセルは、区切りだけを残して列の場所を保つ。
                 if style.display_none
+                    || (style.content_hidden && !matches!(inline, Inline::CellEnd { .. }))
                     || (style.display == Display::Contents
                         && matches!(inline, Inline::Image { .. } | Inline::Svg { .. }))
                 {
@@ -7728,7 +7735,9 @@ fn chapter_segments(
                         &root_default,
                         ctx.elem,
                     );
-                    if style.display_none || (style.visibility_hidden && style.visibility_collapse)
+                    if style.display_none
+                        || style.content_hidden
+                        || (style.visibility_hidden && style.visibility_collapse)
                     {
                         continue;
                     }
@@ -12260,7 +12269,7 @@ impl Glyph {
 /// 分ける所（検索や読み上げ）も、この決まりを使う。`visibility: collapse` は、表の行と列の
 /// ほかでは `hidden` と同じで、場所は残る。
 pub(crate) fn formula_is_removed(style: &ComputedStyle) -> bool {
-    style.display_none
+    style.display_none || style.content_hidden
 }
 
 /// 式の項目を `factor` 倍にする。
@@ -13346,7 +13355,7 @@ pub(crate) fn hidden_ranges_of(
             // `math` 要素の指定で消える式は、組版と同じ判定で決める。
             let removed = match inline {
                 Inline::Math { .. } => formula_is_removed(&style),
-                _ => style.display_none,
+                _ => style.display_none || style.content_hidden,
             };
             if !(replaced || removed || style.visibility_hidden) {
                 continue;

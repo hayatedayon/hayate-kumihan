@@ -3,7 +3,7 @@
 use crate::book::{Book, Chapter};
 use crate::display::{DisplayItem, LinkTarget, Page};
 use crate::location::{BookPosition, CharOffset};
-use crate::{Engine, LayoutSettings};
+use crate::{Engine, HitVisibility, LayoutSettings, SearchOptions, SpeechOptions};
 
 fn book(css: &str, bodies: &[&str]) -> Book {
     let mut book = Book {
@@ -367,4 +367,91 @@ fn spaces_around_a_hidden_break_keep_words_apart() {
         assert_eq!(words(body), "ab cd", "{body}");
     }
     assert_eq!(words("<p>ab<br class=\"x\"/>cd</p>"), "abcd");
+}
+
+/// `content-visibility: hidden` の要素は、中身の無い要素と同じに組む。中の指定では戻らない。
+#[test]
+fn skipped_contents_are_not_laid_out() {
+    for css in [
+        ".w { content-visibility: hidden }",
+        ".w { content-visibility: hidden } \
+         .w * { content-visibility: visible; visibility: visible; display: block }",
+        ".w { CONTENT-VISIBILITY: HIDDEN } .w::before { content: \"z\" }",
+    ] {
+        let skipped = pages(css, BOXED);
+        assert_eq!(text(&skipped), "ef", "{css}");
+        assert_eq!(painted(&skipped), (0, 0), "{css}");
+    }
+    for css in [
+        ".w { content-visibility: visible }",
+        ".w { content-visibility: auto }",
+    ] {
+        assert_eq!(text(&pages(css, BOXED)), "abcdef", "{css}");
+    }
+    // 自分の字、`br`、一覧の印、擬似要素も中身。
+    let body = "<ul><li class=\"w\">a<br/>b</li></ul><p>c</p>";
+    let skipped = pages(
+        ".w { content-visibility: hidden } .w::after { content: \"z\" }",
+        body,
+    );
+    assert_eq!(text(&skipped), "c");
+}
+
+/// 箱の大きさを中身から切り離せない行内の要素には効かない。置き換える要素と行内の箱には効く。
+#[test]
+fn skipping_does_not_apply_to_inline_boxes() {
+    let body = "<p>a<span class=\"w\">b<img src=\"i.png\"/></span>c</p>";
+    let hidden = ".w { content-visibility: hidden }";
+    assert_eq!(text(&pages(hidden, body)), "abc");
+    assert_eq!(painted(&pages(hidden, body)).1, 1);
+    for display in ["inline-block", "block"] {
+        let css = format!(".w {{ display: {display}; content-visibility: hidden }}");
+        assert_eq!(text(&pages(&css, body)), "ac", "{display}");
+        assert_eq!(painted(&pages(&css, body)).1, 0, "{display}");
+    }
+    let image = pages(hidden, "<p>a<img class=\"w\" src=\"i.png\"/>b</p>");
+    assert_eq!(painted(&image).1, 0);
+}
+
+/// 表のセルは、中身を飛ばしても列の場所を持つ。
+#[test]
+fn a_cell_with_skipped_contents_keeps_its_column() {
+    let body =
+        "<table><tr><td class=\"w\">p</td><td>q</td></tr><tr><td>a</td><td>b</td></tr></table>";
+    let shown = glyphs(&pages(".w { content-visibility: hidden }", body));
+    let left_of = |ch: char| shown.iter().find(|g| g.0 == ch).map(|g| g.2);
+    assert_eq!(left_of('p'), None);
+    assert_eq!(left_of('q'), left_of('b'));
+    assert!(left_of('q') > left_of('a'));
+}
+
+/// 検索と読み上げも、飛ばした中身を隠れた字にする。字の位置は変わらない。
+#[test]
+fn skipped_contents_are_hidden_from_search_and_speech() {
+    let settings = LayoutSettings::default();
+    let mut session = Engine::new()
+        .session(book(
+            ".w { content-visibility: hidden }",
+            &["<p>ねこ。</p><div class=\"w\"><p>ねこ。</p></div><p class=\"w\">ねこ。</p><p>ねこ。</p>"],
+        ))
+        .unwrap();
+    let options = SearchOptions::default();
+    let all = session.search(&settings, "ねこ", &options).unwrap();
+    let seen: Vec<_> = all.iter().map(|hit| hit.visibility).collect();
+    assert_eq!(
+        seen,
+        [
+            HitVisibility::Visible,
+            HitVisibility::Hidden,
+            HitVisibility::Hidden,
+            HitVisibility::Visible,
+        ]
+    );
+    let spoken: String = session
+        .speech_segments(&settings, 0, &SpeechOptions::default())
+        .unwrap()
+        .iter()
+        .map(|s| s.text.as_str())
+        .collect();
+    assert_eq!(spoken.matches("ねこ").count(), 2);
 }

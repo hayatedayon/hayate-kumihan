@@ -1395,6 +1395,19 @@ impl LineHeight {
     }
 }
 
+/// `ComputedStyle::width_given` のビット。
+pub(crate) const BORDERS_GIVEN: u8 = 0b00_1111;
+pub(crate) const OUTLINE_GIVEN: u8 = 0b01_0000;
+pub(crate) const COLUMN_RULE_GIVEN: u8 = 0b10_0000;
+
+fn set_given(given: &mut u8, bit: u8, on: bool) {
+    if on {
+        *given |= bit;
+    } else {
+        *given &= !bit;
+    }
+}
+
 /// Fully resolved style for one element in context.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -1556,6 +1569,10 @@ pub struct ComputedStyle {
     /// `visibility: collapse` (space removed, unlike `hidden`
     /// which keeps its box).
     pub visibility_collapse: bool,
+    /// `content-visibility: hidden`: the element's contents are not laid out, searched or spoken.
+    /// Always `false` on a box the property does not apply to (inline boxes, table rows).
+    /// Not inherited; the elements inside are `display_none`.
+    pub content_hidden: bool,
     /// `font-variant-caps: all-small-caps` (lowercase letters
     /// also become small capitals).
     pub all_small_caps: bool,
@@ -1689,9 +1706,8 @@ pub struct ComputedStyle {
     /// `column-rule-style`。`None` は指定が無いことで、実線で引く。公開しない。
     pub(crate) column_rule_style: Option<LineStyle>,
     /// 線の幅を書いたか（書いていなければ、線を引く時に `medium` にする）。
-    pub(crate) border_width_given: [bool; 4],
-    pub(crate) outline_width_given: bool,
-    pub(crate) column_rule_width_given: bool,
+    /// 辺 4 つ（ビット 0〜3）、`outline`、`column-rule` の順に 1 ビットずつ。
+    pub(crate) width_given: u8,
     /// `hyphenate-character` string, when set.
     pub hyphenate_character: Option<String>,
     /// `hyphenate-limit-chars`: (word, before, after).
@@ -1793,6 +1809,7 @@ impl Default for ComputedStyle {
             grid_column_span: 1,
             grid_row_span: 1,
             visibility_collapse: false,
+            content_hidden: false,
             all_small_caps: false,
             object_position: (0.5, 0.5),
             border_radii: [0.0; 4],
@@ -1893,9 +1910,7 @@ impl Default for ComputedStyle {
             column_span_all: false,
             column_rule: None,
             column_rule_style: None,
-            border_width_given: [false; 4],
-            outline_width_given: false,
-            column_rule_width_given: false,
+            width_given: 0,
             hyphenate_character: None,
             hyphenate_limit_chars: (5, 2, 2),
             text_wrap: TextWrap::Wrap,
@@ -2882,6 +2897,7 @@ impl StyleSheet {
             let words: &[&str] = match &**property {
                 "display" => &["none", "var(", "\\"],
                 "visibility" => &["hidden", "collapse", "var(", "\\"],
+                "content-visibility" => &["hidden", "var(", "\\"],
                 _ => return false,
             };
             let value = value.to_ascii_lowercase();
@@ -3710,8 +3726,15 @@ impl StyleSheet {
             style.inset = [None; 4];
             style.z_index = 0;
         }
-        // `display: none` は子孫にも及ぶ。子の `display` の指定では戻らない。
-        style.display_none |= parent.display_none;
+        if style.content_hidden {
+            let display_declared = matched.iter().any(|decl| decl.5 == "display");
+            style.content_hidden = path
+                .last()
+                .is_some_and(|elem| can_skip_contents(&elem.tag, style.display, display_declared));
+        }
+        // `display: none` は子孫にも及ぶ。子の `display` の指定では戻らない。中身を飛ばす要素の
+        // 中も同じ。
+        style.display_none |= parent.display_none || parent.content_hidden;
         style.settle_line_widths();
         style
     }
@@ -3749,6 +3772,23 @@ fn turn_author_styles(
     }
 }
 
+/// `content-visibility: hidden` が効く箱か。大きさを中身から切り離せる箱に限るので、行内の箱と
+/// 表の行には効かない。置き換える要素は行内でも効く。`display` の指定が無い要素は、要素の名前で
+/// 塊か行内かを見る。
+fn can_skip_contents(tag: &str, display: Display, display_declared: bool) -> bool {
+    if matches!(tag, "img" | "svg" | "video" | "canvas") {
+        return true;
+    }
+    if matches!(tag, "tr" | "tbody" | "thead" | "tfoot" | "col" | "colgroup") {
+        return false;
+    }
+    match display {
+        Display::Inline | Display::Contents | Display::None => false,
+        Display::Block => display_declared || crate::html::is_ruby_boundary(tag),
+        _ => true,
+    }
+}
+
 /// `tier` の段の宣言が `revert` したときに戻る値。本とインラインの宣言は利用者と UA、利用者の
 /// 宣言は UA の、`prop` の最後の宣言に戻る。
 fn reverted<'m>(matched: &'m [MatchedDecl<'_>], tier: u8, prop: &str) -> Option<(u8, &'m str)> {
@@ -3776,34 +3816,27 @@ impl ComputedStyle {
     /// ので、宣言を当て終えたスタイルに 1 回だけ呼ぶ。
     fn settle_line_widths(&mut self) {
         const MEDIUM: f32 = 3.0;
-        let settle = |width: &mut f32, given: &mut bool, line: Option<LineStyle>| {
+        let given = self.width_given;
+        let settle = |width: &mut f32, bit: u8, line: Option<LineStyle>| {
             if matches!(line, None | Some(LineStyle::None | LineStyle::Hidden)) {
                 *width = 0.0;
-            } else if !*given {
+            } else if given & bit == 0 {
                 *width = MEDIUM;
             }
-            *given = true;
         };
-        settle(
-            &mut self.outline_width,
-            &mut self.outline_width_given,
-            self.outline_style,
-        );
-        for ((width, given), line) in self
+        settle(&mut self.outline_width, OUTLINE_GIVEN, self.outline_style);
+        for (side, (width, line)) in self
             .border_widths
             .iter_mut()
-            .zip(&mut self.border_width_given)
             .zip(self.border_styles)
+            .enumerate()
         {
-            settle(width, given, line);
+            settle(width, 1 << side, line);
         }
         self.border_width = self.border_widths.iter().copied().fold(0.0, f32::max);
         let (mut width, color) = self.column_rule.unwrap_or((0.0, None));
-        settle(
-            &mut width,
-            &mut self.column_rule_width_given,
-            self.column_rule_style,
-        );
+        settle(&mut width, COLUMN_RULE_GIVEN, self.column_rule_style);
+        self.width_given = BORDERS_GIVEN | OUTLINE_GIVEN | COLUMN_RULE_GIVEN;
         self.column_rule = (width > 0.0).then_some((width, color));
     }
 
@@ -5120,7 +5153,11 @@ fn apply_positioning_declaration(
                 return true;
             };
             style.column_rule_style = Some(short.line());
-            style.column_rule_width_given = short.width.is_some();
+            set_given(
+                &mut style.width_given,
+                COLUMN_RULE_GIVEN,
+                short.width.is_some(),
+            );
             let width = short.width.unwrap_or(0.0).min(50.0);
             style.column_rule = Some((width, short.color));
         }
@@ -5128,7 +5165,11 @@ fn apply_positioning_declaration(
             let Some(short) = LineShorthand::parse(v, em, ctx) else {
                 return true;
             };
-            style.column_rule_width_given = short.width.is_some();
+            set_given(
+                &mut style.width_given,
+                COLUMN_RULE_GIVEN,
+                short.width.is_some(),
+            );
             let width = short.width.unwrap_or(0.0).min(50.0);
             let color = style.column_rule.and_then(|rule| rule.1);
             style.column_rule = Some((width, color));
@@ -5247,6 +5288,7 @@ fn apply_positioning_declaration(
             style.visibility_hidden = v == "hidden" || v == "collapse";
             style.visibility_collapse = v == "collapse";
         }
+        "content-visibility" => style.content_hidden = v.eq_ignore_ascii_case("hidden"),
         "page-break-before" | "break-before" => {
             let v = v.to_ascii_lowercase();
             style.page_break_before = matches!(
@@ -5387,7 +5429,7 @@ fn line_keyword(t: &str) -> Option<LineStyle> {
 /// 一括指定は、書かなかった幅・種類・色を初期値に戻す。色の初期値は字の色。
 fn reset_side(style: &mut ComputedStyle, side: usize, short: &LineShorthand) {
     style.border_widths[side] = short.width.unwrap_or(0.0);
-    style.border_width_given[side] = short.width.is_some();
+    set_given(&mut style.width_given, 1 << side, short.width.is_some());
     style.border_styles[side] = Some(short.line());
     style.border_colors[side] = short.color;
     style.border_width = style.border_widths.iter().copied().fold(0.0, f32::max);
@@ -5453,7 +5495,7 @@ fn apply_logical_longhand(style: &mut ComputedStyle, prop: &str, v: &str, env: &
             }
             for (&side, px) in sides.iter().zip(widths) {
                 style.border_widths[side] = px;
-                style.border_width_given[side] = true;
+                style.width_given |= 1 << side;
             }
             style.border_width = style.border_widths.iter().copied().fold(0.0, f32::max);
         }
@@ -5539,7 +5581,7 @@ fn apply_border_declaration(
                 _ => style.border_widths,
             };
             if !vals.is_empty() {
-                style.border_width_given = [true; 4];
+                style.width_given |= BORDERS_GIVEN;
             }
             style.border_width = style.border_widths.iter().copied().fold(0.0, f32::max);
         }
@@ -5594,7 +5636,7 @@ fn apply_border_declaration(
             };
             if let Some(px) = line_width(v.trim(), em, ctx) {
                 style.border_widths[side] = px;
-                style.border_width_given[side] = true;
+                style.width_given |= 1 << side;
             }
         }
         "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
@@ -5675,7 +5717,7 @@ fn apply_border_decor_declaration(
         "outline" => {
             style.outline_style = None;
             style.outline_width = 0.0;
-            style.outline_width_given = false;
+            style.width_given &= !OUTLINE_GIVEN;
             for token in split_value_tokens(v) {
                 let t = token.to_ascii_lowercase();
                 match t.as_str() {
@@ -5685,7 +5727,7 @@ fn apply_border_decor_declaration(
                     }
                     "thin" | "medium" | "thick" => {
                         style.outline_width = line_width(&t, em, ctx).unwrap_or(0.0);
-                        style.outline_width_given = true;
+                        style.width_given |= OUTLINE_GIVEN;
                     }
                     _ => {
                         if let Some(px) = parse_length(&t, em, ctx) {
@@ -5694,7 +5736,7 @@ fn apply_border_decor_declaration(
                                 .is_some_and(|c| c.is_ascii_digit() || c == '.')
                             {
                                 style.outline_width = px;
-                                style.outline_width_given = true;
+                                style.width_given |= OUTLINE_GIVEN;
                                 continue;
                             }
                         }
@@ -5708,7 +5750,7 @@ fn apply_border_decor_declaration(
         "outline-width" => {
             if let Some(px) = line_width(v.trim(), em, ctx) {
                 style.outline_width = px;
-                style.outline_width_given = true;
+                style.width_given |= OUTLINE_GIVEN;
             }
         }
         "outline-color" => {
@@ -8886,6 +8928,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "columns",
     "display",
     "visibility",
+    "content-visibility",
     "opacity",
     "text-transform",
     "white-space",
