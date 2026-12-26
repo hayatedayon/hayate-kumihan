@@ -19,8 +19,9 @@ use crate::display::{ClipCoord, ClipPath, FilterFn, Gradient, GradientKind, Shad
 use crate::html::ElemRef;
 use crate::PageSide;
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 mod valid;
@@ -109,6 +110,10 @@ pub struct StyleSheet {
     user: Option<std::sync::Arc<StyleSheet>>,
     /// 解析の間だけ使う、宣言の文字列の控え。
     interned: std::collections::HashSet<std::sync::Arc<str>>,
+    /// 解析の間だけ使う、入れ子の規則が使える残りの枠（バイト）。入れ子は親のセレクタを 1 つだけ
+    /// 持って分け合うが、照合は子の規則ごとに親をたどるので、親を子に書き写したときの字の長さを
+    /// 元の CSS の長さに比例する量までにする。
+    nesting_left: usize,
     /// 本か利用者の CSS に `light-dark(` か `color-scheme` がある。無ければ、カスケードは
     /// 宣言をその 2 つのためになめない。
     scheme_words: bool,
@@ -229,20 +234,22 @@ mod tier {
 
 #[derive(Debug, Clone)]
 struct Rule {
-    selectors: Box<[Selector]>,
+    /// 入れ子の子の規則と `@scope` は、親のセレクタをこれと分け合う。
+    selectors: Arc<[Selector]>,
     decls: Box<[Declaration]>,
     /// `decls` のどれかの値に `light-dark(` がある。
     light_dark: bool,
     order: usize,
     origin: Origin,
     /// Enclosing `@media` / `@supports` conditions (all must hold).
-    conditions: Box<[Condition]>,
+    /// 同じ `@media` などの中の規則は、1 つを分け合う。
+    conditions: Arc<[Condition]>,
     /// Cascade layer rank (index into the sheet's layer order);
     /// `None` = unlayered, which wins over layered for normal
     /// declarations and loses for `!important` ones.
     layer: Option<usize>,
     /// Enclosing `@scope`, when any.
-    scope: Option<Box<ScopeCond>>,
+    scope: Option<Arc<ScopeCond>>,
 }
 
 /// 規則の宣言（プロパティ、値、`!important`）。同じ文字列は、シートの中で 1 つを分け合う。
@@ -252,7 +259,7 @@ type Declaration = (std::sync::Arc<str>, std::sync::Arc<str>, bool);
 /// optional scope-limit selector list.
 #[derive(Debug, Clone)]
 struct ScopeCond {
-    root: Vec<Selector>,
+    root: Arc<[Selector]>,
     limit: Vec<Selector>,
 }
 
@@ -262,11 +269,76 @@ struct ScopeCond {
 /// property set at parse time.
 #[derive(Debug, Clone)]
 enum Condition {
-    Media(String),
+    Media(Arc<MediaQuery>),
     Supports(bool),
     /// `@container style(--name: value)`: evaluated against
     /// the inherited custom properties at resolve time.
-    ContainerStyle(String, String),
+    ContainerStyle(Arc<str>, Arc<str>),
+}
+
+/// 小文字にした `@media` の問い合わせ。`id` は組版の中で答えを覚える鍵。
+#[derive(Debug)]
+struct MediaQuery {
+    id: u64,
+    text: Box<str>,
+}
+
+/// 問い合わせの `id` と、答えが依る値（画面の幅と高さと根の字の大きさ、暗い配色か）。
+type MediaKey = (u64, [u32; 3], bool);
+
+/// 組版 1 回の間の `@media` の答え。
+#[derive(Debug, Default)]
+pub(crate) struct MediaAnswers(RefCell<HashMap<MediaKey, bool>>);
+
+impl MediaAnswers {
+    fn answer(&self, query: &MediaQuery, ctx: &ResolveContext) -> bool {
+        let key = (
+            query.id,
+            [ctx.page_width, ctx.page_height, ctx.root_font_size].map(f32::to_bits),
+            matches!(ctx.color_scheme, crate::ColorScheme::Dark),
+        );
+        *self
+            .0
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| eval_lowercase_media(&query.text, ctx))
+    }
+}
+
+/// 入れ子の子の規則の `&` が指す、親の規則のセレクタ。子は写さずに分け合い、`:is()` と同じく照らす。
+#[derive(Debug)]
+struct NestParent {
+    selectors: Arc<[Selector]>,
+    /// 並びの中でいちばん強い詳細度。
+    specificity: (u32, u32, u32),
+    /// 子ごとに親をたどり直さないように、1 度だけ調べて控える。
+    relations: SelectorRelations,
+    br_order: bool,
+    /// 親を子に書き写したときの字の長さ（上からの見積もり）。枠に数える。
+    len: usize,
+    /// 親を子に書き写したときの括弧の入れ子の深さ。
+    depth: usize,
+}
+
+impl NestParent {
+    fn new(selectors: Arc<[Selector]>, len: usize, depth: usize) -> Arc<Self> {
+        let mut relations = SelectorRelations::default();
+        for selector in selectors.iter() {
+            record_selector_relations(selector, &mut relations);
+        }
+        Arc::new(Self {
+            specificity: selectors
+                .iter()
+                .map(|s| s.specificity)
+                .max()
+                .unwrap_or_default(),
+            br_order: selectors.iter().any(br_by_order),
+            relations,
+            selectors,
+            len,
+            depth,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -394,6 +466,11 @@ enum Pseudo {
     /// `:scope` (and the nesting selector `&`): the scoping
     /// root element; outside `@scope`, the document root.
     Scope,
+    /// 入れ子の規則の `&`。`times` は 1 つの複合セレクタに書いた回数で、詳細度に掛ける。
+    Nest {
+        parent: Arc<NestParent>,
+        times: u32,
+    },
     /// Attribute-driven state: checked/disabled/enabled/
     /// required/optional/read-only/read-write/placeholder-shown/
     /// default/indeterminate/valid/invalid/in-range/out-of-range.
@@ -1802,6 +1879,8 @@ pub struct ResolveContext<'w> {
     /// セレクタの照合に使える残りの仕事量（[`MAX_MATCH_WORK_PER_CHAPTER`]）。組版の 1 回ごとに
     /// 持つ。`None` は上限なし。
     pub match_work: Option<&'w Cell<u64>>,
+    /// 組版 1 回の間の `@media` の答えの控え。`None` は毎回評価する。
+    pub(crate) media_answers: Option<&'w MediaAnswers>,
 }
 
 const UA_CSS: &str = "
@@ -1857,18 +1936,55 @@ const MAX_SELECTOR_PARTS: usize = 32;
 /// 解析も照合も入れ子の深さだけ再帰するので、上限が無いと
 /// 数 KB の CSS でスタックがあふれて落ちる（`catch_unwind` では受けられない）。
 const MAX_SELECTOR_NESTING: usize = 16;
+/// 入れ子で親を書き写したときの字の合計の上限。元の CSS の 1 バイトに当てる量と、短い CSS の分。
+/// 80〜150 バイトの親の下に 20 バイトほどの子の規則が並ぶ CSS は、字が 4〜8 倍になる。
+/// その倍を当てて、手で書く CSS の規則は落とさない。
+const NESTING_PER_SOURCE_BYTE: usize = 16;
+const NESTING_FLOOR: usize = 64 * 1024;
 const MAX_DECLS_PER_RULE: usize = 256;
 const MAX_FONT_FACES: usize = 128;
 
 /// Parser context carried into nested rules / at-rules.
 #[derive(Debug, Clone, Default)]
 struct ParseCtx {
-    conditions: Vec<Condition>,
+    conditions: Arc<[Condition]>,
     layer: Option<usize>,
-    layer_name: Option<String>,
-    scope: Option<ScopeCond>,
-    /// Enclosing style rule's selector text (CSS nesting).
-    parent_selector: Option<String>,
+    layer_name: Option<Arc<str>>,
+    scope: Option<Arc<ScopeCond>>,
+    /// Enclosing style rule's selectors (CSS nesting).
+    parent: Option<Arc<NestParent>>,
+}
+
+impl ParseCtx {
+    /// `condition` を足した、中の規則の文脈。
+    fn under(&self, condition: Condition) -> Self {
+        let mut inner = self.clone();
+        inner.conditions = self.conditions.iter().cloned().chain([condition]).collect();
+        inner
+    }
+}
+
+/// `@media`・`@container` の問い合わせの字の長さの上限。答えの控えが組版ごとに
+/// 読み直すので、手で書く長さを大きく超える物は読まない。
+const MAX_QUERY_BYTES: usize = 4 * 1024;
+
+/// `@layer` の名前（親の名前を足した全体）の長さの上限。超える層は、名前の無い層にする。
+const MAX_LAYER_NAME_BYTES: usize = 1024;
+
+/// CSS 1 本の `@layer` の数の上限。
+const MAX_LAYERS: usize = 256;
+
+/// 上限を超える問い合わせは読まず、当てはまらない条件にする。
+fn media_condition(query: &str) -> Condition {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    if query.len() > MAX_QUERY_BYTES {
+        Condition::Supports(false)
+    } else {
+        Condition::Media(Arc::new(MediaQuery {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            text: query.trim().to_ascii_lowercase().into(),
+        }))
+    }
 }
 
 /// Split a rule body into bare declarations and nested rule
@@ -1916,7 +2032,7 @@ fn split_nested_body(body: &str) -> (String, Vec<(String, String)>) {
                 let prelude = rest[..i].trim().to_string();
                 match take_balanced(&rest[i + 1..]) {
                     Some((inner, after)) => {
-                        if !prelude.is_empty() && chunks.len() < 256 {
+                        if !prelude.is_empty() && chunks.len() < MAX_RULES {
                             chunks.push((prelude, inner));
                         }
                         rest = after;
@@ -1929,24 +2045,116 @@ fn split_nested_body(body: &str) -> (String, Vec<(String, String)>) {
     (decls, chunks)
 }
 
-/// Combine a nested selector with its parent (CSS nesting):
-/// `&` stands for the parent (as `:is(parent)` so selector
-/// lists keep their specificity); a selector without `&` is a
-/// descendant (or combinator continuation) of the parent.
-fn combine_nested_selector(parent: &str, nested: &str) -> String {
-    split_top_level(nested, ',')
+/// 規則の前書きを、セレクタの並びにする。
+fn parse_rule_selectors(prelude: &str) -> Arc<[Selector]> {
+    let parts = split_top_level(prelude, ',');
+    // 残す列は、初めから要る大きさで確保する（あとで縮めると、規則ごとに確保し直す）。
+    let mut selectors = Vec::with_capacity(parts.len().min(MAX_SELECTORS_PER_RULE));
+    selectors.extend(
+        parts
+            .iter()
+            .take(MAX_SELECTORS_PER_RULE)
+            .filter_map(|s| parse_selector(s.trim(), None)),
+    );
+    selectors.into()
+}
+
+/// 入れ子の規則の前書きを読む。`&` は親のセレクタを指し、`&` の無いセレクタは親の子孫
+/// （`>` などで始まるものは、その結合子の相手）になる。返す深さは、親を書き写したときの括弧の深さ。
+fn parse_nested_selectors(parent: &Arc<NestParent>, prelude: &str) -> (Arc<[Selector]>, usize) {
+    let mut selectors = Vec::new();
+    let mut deepest = 0;
+    for part in split_top_level(prelude, ',')
         .iter()
-        .map(|part| {
-            let part = part.trim();
-            if part.contains('&') {
-                part.replace('&', &format!(":is({parent})"))
-            } else {
-                // Descendant or combinator continuation.
-                format!(":is({parent}) {part}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+        .take(MAX_SELECTORS_PER_RULE)
+    {
+        let part = part.trim();
+        let depth = parent.depth + 1 + paren_depth(part);
+        if depth > MAX_SELECTOR_NESTING {
+            continue;
+        }
+        let selector = if has_nesting_selector(part) {
+            parse_selector(part, Some(parent))
+        } else {
+            parse_relative_selector(parent, part)
+        };
+        if let Some(selector) = selector {
+            selectors.push(selector);
+            deepest = deepest.max(depth);
+        }
+    }
+    (selectors.into(), deepest)
+}
+
+/// `&` の無い入れ子のセレクタ。親を指す複合セレクタを前に置く。
+fn parse_relative_selector(parent: &Arc<NestParent>, part: &str) -> Option<Selector> {
+    let (combinator, rest) = split_leading_combinator(part);
+    let inner = parse_selector(rest, Some(parent))?;
+    if inner.parts.len() >= MAX_SELECTOR_PARTS {
+        return None;
+    }
+    let mut pseudos = Vec::with_capacity(1);
+    push_nesting_selector(&mut pseudos, Some(parent));
+    let first = Compound {
+        rare: Some(Box::new(RareCompound {
+            pseudos,
+            ..RareCompound::default()
+        })),
+        ..Compound::default()
+    };
+    let mut parts = Vec::with_capacity(inner.parts.len() + 1);
+    parts.push((None, first));
+    parts.extend(inner.parts.into_vec());
+    parts[1].0 = Some(combinator.unwrap_or(Combinator::Descendant));
+    let (a, b, c) = inner.specificity;
+    let (x, y, z) = parent.specificity;
+    Some(Selector {
+        parts: parts.into_boxed_slice(),
+        specificity: (
+            a.saturating_add(x),
+            b.saturating_add(y),
+            c.saturating_add(z),
+        ),
+    })
+}
+
+/// 先頭の結合子と、その後ろ。
+fn split_leading_combinator(part: &str) -> (Option<Combinator>, &str) {
+    let combinator = match part.as_bytes().first() {
+        Some(b'>') => Combinator::Child,
+        Some(b'+') => Combinator::Adjacent,
+        Some(b'~') => Combinator::Sibling,
+        _ => return (None, part),
+    };
+    (Some(combinator), part[1..].trim())
+}
+
+/// 引用符の外に `&` があるか。
+fn has_nesting_selector(s: &str) -> bool {
+    let mut quote = None;
+    let mut prev = '\0';
+    for c in s.chars() {
+        match quote {
+            Some(q) if c == q && prev != '\\' => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '&' => return true,
+            None => {}
+        }
+        prev = c;
+    }
+    false
+}
+
+/// 親のセレクタを子に書き写したときの字の長さ（バイト）の上からの見積もり。`,` で区切った
+/// それぞれに、`&` の数（無ければ 1）だけ親が入る。
+fn nested_selector_len(parent_len: usize, nested: &str) -> usize {
+    let each = parent_len.saturating_add(":is() , ".len());
+    let places = split_top_level(nested, ',')
+        .iter()
+        .map(|part| part.matches('&').count().max(1))
+        .sum::<usize>();
+    nested.len().saturating_add(places.saturating_mul(each))
 }
 
 /// Parse an `@scope` prelude: `(<root>) to (<limit>)`, either
@@ -1960,7 +2168,7 @@ fn parse_scope_prelude(prelude: &str) -> (Vec<Selector>, Vec<Selector>) {
     // up to ` to `.
     if let Some(stripped) = rest.strip_prefix('(') {
         if let Some(end) = matching_paren(stripped) {
-            root = parse_selector_list(&stripped[..end]);
+            root = parse_selector_list(&stripped[..end], None);
             rest = stripped[end + 1..].trim();
         }
     } else if !rest.is_empty() {
@@ -1968,7 +2176,7 @@ fn parse_scope_prelude(prelude: &str) -> (Vec<Selector>, Vec<Selector>) {
             Some((sel, tail)) => (sel, Some(tail)),
             None => (rest, None),
         };
-        root = parse_selector_list(sel.trim());
+        root = parse_selector_list(sel.trim(), None);
         rest = tail.map(|t| t.trim()).unwrap_or("");
         if tail.is_some() {
             // rest is the limit part, handled below.
@@ -1976,7 +2184,7 @@ fn parse_scope_prelude(prelude: &str) -> (Vec<Selector>, Vec<Selector>) {
                 .strip_prefix('(')
                 .and_then(|t| matching_paren(t).map(|end| &t[..end]))
                 .unwrap_or(rest);
-            limit = parse_selector_list(limit_text.trim());
+            limit = parse_selector_list(limit_text.trim(), None);
             return (root, limit);
         }
         return (root, limit);
@@ -1987,7 +2195,7 @@ fn parse_scope_prelude(prelude: &str) -> (Vec<Selector>, Vec<Selector>) {
             .strip_prefix('(')
             .and_then(|t| matching_paren(t).map(|end| &t[..end]))
             .unwrap_or(tail);
-        limit = parse_selector_list(limit_text.trim());
+        limit = parse_selector_list(limit_text.trim(), None);
     }
     (root, limit)
 }
@@ -2082,6 +2290,10 @@ impl StyleSheet {
     fn parse_into(&mut self, css: &str, origin: Origin) {
         let cleaned = strip_comments(css);
         self.scheme_words |= !matches!(origin, Origin::Ua) && mentions_scheme(&cleaned);
+        self.nesting_left = cleaned
+            .len()
+            .saturating_mul(NESTING_PER_SOURCE_BYTE)
+            .saturating_add(NESTING_FLOOR);
         self.parse_block(&cleaned, origin, 0, &ParseCtx::default());
         self.release_spare_room();
     }
@@ -2117,30 +2329,46 @@ impl StyleSheet {
         self.rules.len() + self.ua.as_ref().map_or(0, |ua| ua.rules.len())
     }
 
+    /// 入れ子で広げる（か使い回す）セレクタの字を、残りの枠から引く。枠が足りなければ `false`。
+    fn charge_nesting(&mut self, bytes: usize) -> bool {
+        match self.nesting_left.checked_sub(bytes) {
+            Some(left) => {
+                self.nesting_left = left;
+                true
+            }
+            None => false,
+        }
+    }
+
     fn register_layer(&mut self, name: &str) -> usize {
         if let Some(pos) = self.layer_order.iter().position(|n| n == name) {
             return pos;
         }
-        if self.layer_order.len() < 256 {
+        if self.layer_order.len() < MAX_LAYERS {
             self.layer_order.push(name.to_string());
         }
         self.layer_order.len() - 1
     }
 
-    fn emit_rule(&mut self, selector_text: &str, decls_text: &str, origin: Origin, ctx: &ParseCtx) {
-        if self.rule_count() >= MAX_RULES {
-            return;
+    /// 点で区切った名前の、親の層から順に登録する。初めて書かれた順が層の順になるので、名前だけを
+    /// 並べる `@layer a.b;` でも `a` を先に登録する。
+    fn register_layer_and_ancestors(&mut self, name: &str) -> usize {
+        if self.layer_order.len() < MAX_LAYERS && !self.layer_order.iter().any(|n| n == name) {
+            for (dot, _) in name.match_indices('.') {
+                self.register_layer(&name[..dot]);
+            }
         }
-        // 残す列は、初めから要る大きさで確保する（あとで縮めると、規則ごとに確保し直す）。
-        let parts = split_top_level(selector_text, ',');
-        let mut selectors = Vec::with_capacity(parts.len().min(MAX_SELECTORS_PER_RULE));
-        selectors.extend(
-            parts
-                .iter()
-                .take(MAX_SELECTORS_PER_RULE)
-                .filter_map(|s| parse_selector(s.trim())),
-        );
-        if selectors.is_empty() {
+        self.register_layer(name)
+    }
+
+    fn emit_rule(
+        &mut self,
+        selectors: Arc<[Selector]>,
+        decls_text: &str,
+        origin: Origin,
+        ctx: &ParseCtx,
+    ) {
+        if self.rule_count() >= MAX_RULES || selectors.is_empty() {
             return;
         }
         let mut decls = parse_decls(decls_text);
@@ -2172,7 +2400,7 @@ impl StyleSheet {
         let sets_display = decls
             .iter()
             .any(|(name, ..)| name == "display" || name == "all");
-        for sel in &selectors {
+        for sel in selectors.iter() {
             self.relations.record(sel, sets_display);
             if let Some(pseudo) = selector_pseudo_element(sel) {
                 push_unique(
@@ -2196,11 +2424,6 @@ impl StyleSheet {
                 push_unique(&mut self.rules_universal, order);
             }
         }
-        if let Some(scope) = &ctx.scope {
-            for sel in scope.root.iter().chain(scope.limit.iter()) {
-                self.relations.record(sel, false);
-            }
-        }
         let light_dark = decls.iter().any(|(_, value, _)| has_light_dark(value));
         let mut interned = Vec::with_capacity(decls.len());
         interned.extend(decls.into_iter().map(|(property, value, important)| {
@@ -2208,14 +2431,14 @@ impl StyleSheet {
         }));
         let decls = interned.into_boxed_slice();
         self.rules.push(Rule {
-            selectors: selectors.into_boxed_slice(),
+            selectors,
             light_dark,
             decls,
             order,
             origin,
-            conditions: ctx.conditions.clone().into_boxed_slice(),
+            conditions: Arc::clone(&ctx.conditions),
             layer: ctx.layer,
-            scope: ctx.scope.clone().map(Box::new),
+            scope: ctx.scope.clone(),
         });
     }
 
@@ -2228,14 +2451,17 @@ impl StyleSheet {
         // Inside a style rule (CSS nesting) or @scope, bare
         // declarations apply to the parent selector / scope
         // root, and nested rules combine with it.
-        if ctx.parent_selector.is_some() || ctx.scope.is_some() {
+        if ctx.parent.is_some() || ctx.scope.is_some() {
             let (decls, chunks) = split_nested_body(css);
             if !decls.trim().is_empty() {
-                let selector = ctx
-                    .parent_selector
-                    .clone()
-                    .unwrap_or_else(|| ":scope".to_string());
-                self.emit_rule(&selector, &decls, origin, ctx);
+                let len = ctx.parent.as_ref().map_or(":scope".len(), |p| p.len);
+                if self.charge_nesting(len) {
+                    let selectors = match &ctx.parent {
+                        Some(parent) => Arc::clone(&parent.selectors),
+                        None => parse_rule_selectors(":scope"),
+                    };
+                    self.emit_rule(selectors, &decls, origin, ctx);
+                }
             }
             for (prelude, body) in chunks {
                 self.parse_rule_chunk(&prelude, &body, origin, depth + 1, ctx);
@@ -2274,8 +2500,8 @@ impl StyleSheet {
                         // mention fixes the cascade order.
                         for name in names.split(',') {
                             let name = name.trim();
-                            if !name.is_empty() {
-                                self.register_layer(name);
+                            if !name.is_empty() && name.len() <= MAX_LAYER_NAME_BYTES {
+                                self.register_layer_and_ancestors(name);
                             }
                         }
                     }
@@ -2331,60 +2557,51 @@ impl StyleSheet {
                     }
                 }
                 "media" => {
-                    let mut inner = ctx.clone();
-                    inner.conditions.push(Condition::Media(rest.to_string()));
+                    let inner = ctx.under(media_condition(rest));
                     self.parse_block(body, origin, depth + 1, &inner);
                 }
                 "supports" => {
-                    let mut inner = ctx.clone();
-                    inner
-                        .conditions
-                        .push(Condition::Supports(eval_supports(rest)));
+                    let inner = ctx.under(Condition::Supports(eval_supports(rest)));
                     self.parse_block(body, origin, depth + 1, &inner);
                 }
                 "layer" => {
                     // Named layers nest by dotted path; an
                     // anonymous layer is unique per occurrence
                     // and ordered where it appears.
-                    let layer_name = if rest.is_empty() {
+                    let name = rest.split(',').next().unwrap_or("").trim();
+                    let parent_len = ctx.layer_name.as_ref().map_or(0, |p| p.len() + 1);
+                    let full = if rest.is_empty() || parent_len + name.len() > MAX_LAYER_NAME_BYTES
+                    {
                         self.anon_layer_count += 1;
                         format!("\u{0}anon{}", self.anon_layer_count)
                     } else {
-                        rest.split(',').next().unwrap_or("").trim().to_string()
-                    };
-                    let full = match &ctx.layer_name {
-                        Some(parent) => format!("{parent}.{layer_name}"),
-                        None => layer_name,
-                    };
-                    // Register ancestors first so a nested
-                    // layer sorts after its parent's own rules
-                    // declared earlier.
-                    let mut prefix = String::new();
-                    for part in full.split('.') {
-                        if !prefix.is_empty() {
-                            prefix.push('.');
+                        match &ctx.layer_name {
+                            Some(parent) => format!("{parent}.{name}"),
+                            None => name.to_string(),
                         }
-                        prefix.push_str(part);
-                        self.register_layer(&prefix.clone());
-                    }
-                    let rank = self.register_layer(&full);
+                    };
+                    let rank = self.register_layer_and_ancestors(&full);
                     let mut inner = ctx.clone();
                     inner.layer = Some(rank);
-                    inner.layer_name = Some(full);
+                    inner.layer_name = Some(full.into());
                     self.parse_block(body, origin, depth + 1, &inner);
                 }
                 "scope" => {
                     let (root, limit) = parse_scope_prelude(rest);
-                    let root = if root.is_empty() {
-                        match &ctx.parent_selector {
-                            Some(parent) => parse_selector_list(parent),
-                            None => parse_selector_list(":root"),
+                    let root: Arc<[Selector]> = if root.is_empty() {
+                        match &ctx.parent {
+                            Some(parent) if !self.charge_nesting(parent.len) => return,
+                            Some(parent) => Arc::clone(&parent.selectors),
+                            None => parse_selector_list(":root", None).into(),
                         }
                     } else {
-                        root
+                        root.into()
                     };
+                    for sel in root.iter().chain(limit.iter()) {
+                        self.relations.record(sel, false);
+                    }
                     let mut inner = ctx.clone();
-                    inner.scope = Some(ScopeCond { root, limit });
+                    inner.scope = Some(Arc::new(ScopeCond { root, limit }));
                     self.parse_block(body, origin, depth + 1, &inner);
                 }
                 "container" => {
@@ -2394,24 +2611,32 @@ impl StyleSheet {
                     // element's own box is not known at style
                     // resolution); style queries evaluate
                     // against inherited custom properties.
-                    let mut inner = ctx.clone();
-                    if let Some(style_query) = rest
+                    let condition = if let Some(style_query) = rest
                         .split_once("style(")
                         .and_then(|(_, tail)| tail.strip_suffix(')'))
                     {
-                        if let Some((prop, value)) = style_query.split_once(':') {
-                            inner.conditions.push(Condition::ContainerStyle(
-                                prop.trim().to_string(),
-                                value.trim().to_string(),
-                            ));
+                        match style_query.split_once(':') {
+                            Some(_) if style_query.len() > MAX_QUERY_BYTES => {
+                                Some(Condition::Supports(false))
+                            }
+                            Some((prop, value)) => Some(Condition::ContainerStyle(
+                                prop.trim().into(),
+                                value.trim().into(),
+                            )),
+                            None => None,
                         }
+                    } else if rest.len() > MAX_QUERY_BYTES {
+                        Some(Condition::Supports(false))
                     } else {
-                        let query = match rest.find('(') {
-                            Some(pos) => rest[pos..].to_string(),
-                            None => rest.to_string(),
-                        };
-                        inner.conditions.push(Condition::Media(query));
-                    }
+                        Some(media_condition(match rest.find('(') {
+                            Some(pos) => &rest[pos..],
+                            None => rest,
+                        }))
+                    };
+                    let inner = match condition {
+                        Some(condition) => ctx.under(condition),
+                        None => ctx.clone(),
+                    };
                     self.parse_block(body, origin, depth + 1, &inner);
                 }
                 "counter-style" => {
@@ -2497,17 +2722,32 @@ impl StyleSheet {
             return;
         }
         // Style rule, possibly nested inside another style rule.
-        let selector_text = match &ctx.parent_selector {
-            Some(parent) => combine_nested_selector(parent, prelude),
-            None => prelude.to_string(),
+        // 上限に達した後の、中に規則の無い規則は読まない。
+        if self.rule_count() >= MAX_RULES && !body.contains('{') {
+            return;
+        }
+        let (selectors, len, paren) = match &ctx.parent {
+            Some(parent) => {
+                let len = nested_selector_len(parent.len, prelude);
+                if !self.charge_nesting(len) {
+                    return;
+                }
+                let (selectors, paren) = parse_nested_selectors(parent, prelude);
+                (selectors, len, paren)
+            }
+            None => (
+                parse_rule_selectors(prelude),
+                prelude.len(),
+                paren_depth(prelude),
+            ),
         };
         let (decls, chunks) = split_nested_body(body);
         if !decls.trim().is_empty() {
-            self.emit_rule(&selector_text, &decls, origin, ctx);
+            self.emit_rule(Arc::clone(&selectors), &decls, origin, ctx);
         }
         if !chunks.is_empty() {
             let mut inner = ctx.clone();
-            inner.parent_selector = Some(selector_text);
+            inner.parent = Some(NestParent::new(selectors, len, paren));
             for (chunk_prelude, chunk_body) in chunks {
                 self.parse_rule_chunk(&chunk_prelude, &chunk_body, origin, depth + 1, &inner);
             }
@@ -2885,6 +3125,10 @@ impl StyleSheet {
         namespaces: &[(String, String)],
         matched: &mut Vec<MatchedDecl<'a>>,
     ) {
+        // 照合の仕事量を使い切った後は、どの規則も当たらない。
+        if ctx.match_work.map(Cell::get) == Some(MATCH_WORK_REFUSED) {
+            return;
+        }
         // 索引から候補ルールの添字だけを集めて照合する。
         let mut candidates: Vec<usize> = Vec::new();
         if let Some(p) = pseudo {
@@ -2914,15 +3158,26 @@ impl StyleSheet {
         }
         for &rule_idx in &candidates {
             let rule = &self.rules[rule_idx];
+            // 条件を調べる分も、照合の仕事量から引く。
             if !rule.conditions.iter().all(|c| match c {
-                Condition::Media(q) => eval_media(q, ctx),
+                Condition::Media(q) => {
+                    charge_match_work(ctx.match_work)
+                        && match ctx.media_answers {
+                            Some(answers) => answers.answer(q, ctx),
+                            None => eval_lowercase_media(&q.text, ctx),
+                        }
+                }
                 Condition::Supports(ok) => *ok,
-                Condition::ContainerStyle(prop, value) => parent
-                    .custom_properties
-                    .iter()
-                    .rev()
-                    .find(|(k, _)| k == prop)
-                    .is_some_and(|(_, v)| v.trim() == value.trim()),
+                // 親で答えが変わるので覚えられない。
+                Condition::ContainerStyle(prop, value) => {
+                    charge_match_work(ctx.match_work)
+                        && parent
+                            .custom_properties
+                            .iter()
+                            .rev()
+                            .find(|(k, _)| k.as_str() == &**prop)
+                            .is_some_and(|(_, v)| v.trim() == value.trim())
+                }
             }) {
                 continue;
             }
@@ -5965,6 +6220,12 @@ fn compound_specificity(c: &Compound) -> (u32, u32, u32) {
                 }
             }
             Pseudo::Where(_) => {}
+            Pseudo::Nest { parent, times } => {
+                let (a, b, c) = parent.specificity;
+                spec.0 = spec.0.saturating_add(a.saturating_mul(*times));
+                spec.1 = spec.1.saturating_add(b.saturating_mul(*times));
+                spec.2 = spec.2.saturating_add(c.saturating_mul(*times));
+            }
             Pseudo::Nth { of: Some(sels), .. } => {
                 spec.1 += 1;
                 if let Some(max) = sels.iter().map(|s| s.specificity).max() {
@@ -5979,38 +6240,42 @@ fn compound_specificity(c: &Compound) -> (u32, u32, u32) {
     spec
 }
 
-/// 括弧の入れ子の深さが `MAX_SELECTOR_NESTING` を超えるか。
+/// 括弧の入れ子のいちばん深い所の深さ。
 /// 引用符は見ない：`parse_compound` が引数を切り出すときの数え方と同じにして、
 /// 再帰の深さが必ずこの値以下に収まるようにする。
-fn selector_nesting_exceeds_limit(s: &str) -> bool {
+fn paren_depth(s: &str) -> usize {
     let mut depth = 0usize;
+    let mut deepest = 0usize;
     for b in s.bytes() {
         match b {
             b'(' => {
                 depth += 1;
-                if depth > MAX_SELECTOR_NESTING {
-                    return true;
-                }
+                deepest = deepest.max(depth);
             }
             b')' => depth = depth.saturating_sub(1),
             _ => {}
         }
     }
-    false
+    deepest
 }
 
-fn parse_selector_list(s: &str) -> Vec<Selector> {
+/// 括弧の入れ子が `MAX_SELECTOR_NESTING` を超えるか。
+fn selector_nesting_exceeds_limit(s: &str) -> bool {
+    paren_depth(s) > MAX_SELECTOR_NESTING
+}
+
+fn parse_selector_list(s: &str, nest: Option<&Arc<NestParent>>) -> Vec<Selector> {
     if selector_nesting_exceeds_limit(s) {
         return Vec::new();
     }
     split_top_level(s, ',')
         .iter()
         .take(MAX_SELECTORS_PER_RULE)
-        .filter_map(|part| parse_selector(part.trim()))
+        .filter_map(|part| parse_selector(part.trim(), nest))
         .collect()
 }
 
-fn parse_selector(s: &str) -> Option<Selector> {
+fn parse_selector(s: &str, nest: Option<&Arc<NestParent>>) -> Option<Selector> {
     if s.is_empty() || selector_nesting_exceeds_limit(s) {
         return None;
     }
@@ -6069,7 +6334,7 @@ fn parse_selector(s: &str) -> Option<Selector> {
             "+" => pending = Some(Combinator::Adjacent),
             "~" => pending = Some(Combinator::Sibling),
             _ => {
-                let compound = parse_compound(&token)?;
+                let compound = parse_compound(&token, nest)?;
                 let cs = compound_specificity(&compound);
                 specificity.0 += cs.0;
                 specificity.1 += cs.1;
@@ -6157,7 +6422,7 @@ fn parse_attr_selector(inner: &str) -> Option<AttrSelector> {
     })
 }
 
-fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<Pseudo> {
+fn parse_pseudo(name: &str, arg: Option<&str>, nest: Option<&Arc<NestParent>>) -> Option<Pseudo> {
     Some(match name {
         "first-child" => Pseudo::FirstChild,
         "last-child" => Pseudo::LastChild,
@@ -6172,15 +6437,17 @@ fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<Pseudo> {
                 b,
                 from_end: name.contains("last"),
                 of_type: name.contains("of-type"),
-                of: of.map(|o| parse_selector_list(&o)),
+                of: of.map(|o| parse_selector_list(&o, nest)),
             }
         }
         "empty" => Pseudo::Empty,
         "root" => Pseudo::Root,
         "link" | "any-link" => Pseudo::Link,
-        "not" => Pseudo::Not(parse_selector_list(arg?)),
-        "is" | "matches" | "-webkit-any" | "-moz-any" => Pseudo::Is(parse_selector_list(arg?)),
-        "where" => Pseudo::Where(parse_selector_list(arg?)),
+        "not" => Pseudo::Not(parse_selector_list(arg?, nest)),
+        "is" | "matches" | "-webkit-any" | "-moz-any" => {
+            Pseudo::Is(parse_selector_list(arg?, nest))
+        }
+        "where" => Pseudo::Where(parse_selector_list(arg?, nest)),
         "has" => {
             let mut rels = Vec::new();
             for part in split_top_level(arg?, ',') {
@@ -6194,7 +6461,7 @@ fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<Pseudo> {
                 } else {
                     (None, part)
                 };
-                if let Some(sel) = parse_selector(rest) {
+                if let Some(sel) = parse_selector(rest, nest) {
                     rels.push((comb, sel));
                 }
             }
@@ -6240,14 +6507,33 @@ const PSEUDO_ELEMENTS: &[&str] = &[
     "view-transition-new",
 ];
 
-fn parse_compound(s: &str) -> Option<Compound> {
+/// `&` を 1 つ足す。入れ子の中では親を指し、ほかでは `:scope` と同じ。
+fn push_nesting_selector(pseudos: &mut Vec<Pseudo>, nest: Option<&Arc<NestParent>>) {
+    let Some(nest) = nest else {
+        pseudos.push(Pseudo::Scope);
+        return;
+    };
+    // 同じ複合セレクタの 2 つ目からは数えるだけにして、親を何度も照らさない。
+    for pseudo in pseudos.iter_mut() {
+        if let Pseudo::Nest { times, .. } = pseudo {
+            *times = times.saturating_add(1);
+            return;
+        }
+    }
+    pseudos.push(Pseudo::Nest {
+        parent: Arc::clone(nest),
+        times: 1,
+    });
+}
+
+fn parse_compound(s: &str, nest: Option<&Arc<NestParent>>) -> Option<Compound> {
     let mut compound = Compound::default();
     let mut classes: Vec<Box<str>> = Vec::new();
     let mut rare = RareCompound::default();
     let mut rest = s;
     // Nesting selector `&` (also the @scope root reference).
     if let Some(stripped) = rest.strip_prefix('&') {
-        rare.pseudos.push(Pseudo::Scope);
+        push_nesting_selector(&mut rare.pseudos, nest);
         rest = stripped;
     }
     // Optional namespace prefix: `ns|tag`, `*|tag`, `|tag`.
@@ -6272,7 +6558,10 @@ fn parse_compound(s: &str) -> Option<Compound> {
     } else if let Some((tag, tail)) = read_ident(rest) {
         // A leading ident is a type selector only when what
         // follows starts a new simple selector (or ends).
-        if tail.is_empty() || tail.starts_with(['.', '#', '[', ':']) {
+        if tail.is_empty()
+            || tail.starts_with(['.', '#', '[', ':'])
+            || (nest.is_some() && tail.starts_with('&'))
+        {
             compound.tag = Some(tag.to_ascii_lowercase().into());
             rest = tail;
         }
@@ -6342,12 +6631,13 @@ fn parse_compound(s: &str) -> Option<Compound> {
                         return None;
                     }
                 } else {
-                    rare.pseudos.push(parse_pseudo(&name, arg.as_deref())?);
+                    rare.pseudos
+                        .push(parse_pseudo(&name, arg.as_deref(), nest)?);
                 }
                 rest = after;
             }
             '&' => {
-                rare.pseudos.push(Pseudo::Scope);
+                push_nesting_selector(&mut rare.pseudos, nest);
                 rest = &rest[1..];
             }
             _ => return None,
@@ -6484,6 +6774,10 @@ fn pseudo_matches(pseudo: &Pseudo, elem: &ElemRef, path: &[&ElemRef], mctx: Matc
             .iter()
             .any(|sel| selector_matches(sel, path, mctx)),
         Pseudo::Is(selectors) | Pseudo::Where(selectors) => selectors
+            .iter()
+            .any(|sel| selector_matches(sel, path, mctx)),
+        Pseudo::Nest { parent, .. } => parent
+            .selectors
             .iter()
             .any(|sel| selector_matches(sel, path, mctx)),
         Pseudo::Has(rels) => rels
@@ -6868,32 +7162,35 @@ fn selector_matches_first(
 }
 
 /// `sel` の主語が `<br>` になりえて、どれに当たるかが兄弟の並びで変わるか。
+/// 末尾の複合セレクタが、兄弟の並びで相手を選ぶか。
+fn br_by_order(sel: &Selector) -> bool {
+    sel.parts.last().is_some_and(|(comb, compound)| {
+        matches!(comb, Some(Combinator::Adjacent | Combinator::Sibling))
+            || compound.pseudos().iter().any(|pseudo| match pseudo {
+                Pseudo::FirstChild
+                | Pseudo::LastChild
+                | Pseudo::OnlyChild
+                | Pseudo::FirstOfType
+                | Pseudo::LastOfType
+                | Pseudo::OnlyOfType
+                | Pseudo::Nth { .. }
+                | Pseudo::Has(_) => true,
+                Pseudo::Not(sels) | Pseudo::Is(sels) | Pseudo::Where(sels) => {
+                    sels.iter().any(br_by_order)
+                }
+                Pseudo::Nest { parent, .. } => parent.br_order,
+                _ => false,
+            })
+    })
+}
+
 fn br_depends_on_order(sel: &Selector) -> bool {
-    fn by_order(sel: &Selector) -> bool {
-        sel.parts.last().is_some_and(|(comb, compound)| {
-            matches!(comb, Some(Combinator::Adjacent | Combinator::Sibling))
-                || compound.pseudos().iter().any(|pseudo| match pseudo {
-                    Pseudo::FirstChild
-                    | Pseudo::LastChild
-                    | Pseudo::OnlyChild
-                    | Pseudo::FirstOfType
-                    | Pseudo::LastOfType
-                    | Pseudo::OnlyOfType
-                    | Pseudo::Nth { .. }
-                    | Pseudo::Has(_) => true,
-                    Pseudo::Not(sels) | Pseudo::Is(sels) | Pseudo::Where(sels) => {
-                        sels.iter().any(by_order)
-                    }
-                    _ => false,
-                })
-        })
-    }
     sel.parts.last().is_some_and(|(_, compound)| {
         compound
             .tag
             .as_ref()
             .is_none_or(|tag| tag.eq_ignore_ascii_case("br"))
-    }) && by_order(sel)
+    }) && br_by_order(sel)
 }
 
 fn record_selector_relations(sel: &Selector, rel: &mut SelectorRelations) {
@@ -6923,6 +7220,7 @@ fn record_selector_relations(sel: &Selector, rel: &mut SelectorRelations) {
                         record_selector_relations(s, rel);
                     }
                 }
+                Pseudo::Nest { parent, .. } => rel.merge(parent.relations),
                 _ => {}
             }
         }
@@ -7770,12 +8068,17 @@ pub(crate) fn eval_media_in(
             abs_scale: 1.0,
             color_scheme,
             match_work: None,
+            media_answers: None,
         },
     )
 }
 
 fn eval_media(query: &str, ctx: &ResolveContext) -> bool {
-    let q = query.trim().to_ascii_lowercase();
+    eval_lowercase_media(&query.trim().to_ascii_lowercase(), ctx)
+}
+
+/// [`eval_media`] の、小文字にして前後の空白を外した問い合わせの形。
+fn eval_lowercase_media(q: &str, ctx: &ResolveContext) -> bool {
     if q.is_empty() {
         return true;
     }
@@ -8085,7 +8388,7 @@ fn eval_supports(query: &str) -> bool {
             .strip_prefix("selector(")
             .and_then(|s| s.strip_suffix(')'))
         {
-            return parse_selector(sel.trim()).is_some();
+            return parse_selector(sel.trim(), None).is_some();
         }
         if let Some(fmt) = inner
             .strip_prefix("font-format(")
@@ -9569,6 +9872,7 @@ mod tests {
             abs_scale: 1.0,
             color_scheme: crate::ColorScheme::Light,
             match_work: None,
+            media_answers: None,
         }
     }
 
@@ -10699,6 +11003,7 @@ mod security_tests {
             abs_scale: 1.0,
             color_scheme: crate::ColorScheme::Light,
             match_work: None,
+            media_answers: None,
         }
     }
 
@@ -10780,6 +11085,200 @@ mod security_tests {
         let style =
             css.resolve_pseudo_with_parent(&[&ElemRef::bare("q")], &parent, &ctx(), "before");
         assert_eq!(style.and_then(|s| s.content).as_deref(), Some("\"x\""));
+    }
+
+    #[test]
+    fn rules_under_one_condition_share_it() {
+        let sheet = StyleSheet::parse(
+            "@media screen { p { color: red } q { color: red } }
+             @scope (.a) { p { color: red } q { color: red } }",
+        );
+        let rules = &sheet.rules;
+        assert_eq!(rules.len(), 4);
+        assert_eq!(rules[0].conditions.as_ptr(), rules[1].conditions.as_ptr());
+        let scope = |i: usize| rules[i].scope.as_deref().map(std::ptr::from_ref);
+        assert!(scope(2).is_some() && scope(2) == scope(3));
+    }
+
+    #[test]
+    fn a_very_long_query_does_not_match() {
+        let long = "x".repeat(5000);
+        let color = |css: String| {
+            StyleSheet::parse(&css)
+                .resolve_path(&path("p"), &ctx())
+                .color
+        };
+        let none = color(String::new());
+        for at in [
+            format!("@media screen, {long}"),
+            format!("@container (min-width: 0px), {long}"),
+        ] {
+            assert_eq!(color(format!("{at} {{ p {{ color: red }} }}")), none);
+        }
+    }
+
+    #[test]
+    fn long_layer_names_keep_their_rules_and_take_bounded_room() {
+        let long = "x".repeat(3000);
+        let css = format!(
+            "@layer {long} {{ p {{ color: red }} }} @layer b {{ p {{ color: blue }} }}
+             @layer c {{ @layer {long} {{ q {{ color: red }} }} }}"
+        );
+        let sheet = StyleSheet::parse(&css);
+        assert_eq!(sheet.rules.len(), 3);
+        // 名前の無い層として順に並ぶので、後の層が勝つ。
+        let blue = StyleSheet::parse("p { color: blue }").resolve_path(&path("p"), &ctx());
+        assert_eq!(sheet.resolve_path(&path("p"), &ctx()).color, blue.color);
+        assert!(sheet.layer_order.iter().all(|name| name.len() <= 1024));
+        let many = format!("@layer {long}{} {{ }}", ".a".repeat(300));
+        let stored: usize = StyleSheet::parse(&many)
+            .layer_order
+            .iter()
+            .map(String::len)
+            .sum();
+        assert!(stored < 4096, "{stored}");
+    }
+
+    #[test]
+    fn dotted_layer_names_are_read_in_linear_time() {
+        crate::test_scaling::assert_not_quadratic("層の名前の部品の数", 16_000, |n| {
+            let css = format!("@layer a{} {{ p {{ color: red }} }}", ".a".repeat(n));
+            let start = crate::test_scaling::Stopwatch::start();
+            let sheet = StyleSheet::parse(&css);
+            let took = start.elapsed();
+            assert_eq!(sheet.rules.len(), 1);
+            took
+        });
+    }
+
+    #[test]
+    fn conditions_count_against_the_matching_work() {
+        let spent = |css: &str| {
+            let work = std::cell::Cell::new(100);
+            let context = ResolveContext {
+                match_work: Some(&work),
+                ..ctx()
+            };
+            StyleSheet::parse(css).resolve_path(&path("p"), &context);
+            100 - work.get()
+        };
+        // 条件が当てはまらない規則は照合まで進まないので、増える分は条件の評価。
+        for under in ["@container style(--a: 1)", "@media (max-width: 1px)"] {
+            assert!(spent(&format!("{under} {{ p {{ color: red }} }}")) > spent(""));
+        }
+    }
+
+    #[test]
+    fn a_layer_statement_places_the_parent_layer_first() {
+        let color = |css: &str| {
+            StyleSheet::parse(css)
+                .resolve_path(&path("p"), &ctx())
+                .color
+        };
+        // `a` は 1 行目で `c` より先に並ぶので、`c` が勝つ。
+        let css = "@layer a.b; @layer a.b { p { color: red } }
+                   @layer c { p { color: blue } } @layer a { p { color: red } }";
+        assert_eq!(color(css), color("p { color: blue }"));
+    }
+
+    #[test]
+    fn media_answers_follow_the_page_they_are_asked_about() {
+        let css = StyleSheet::parse("@media (MIN-WIDTH: 1000px) { p { color: red } }");
+        let red = |width: f32| {
+            let context = ResolveContext {
+                page_width: width,
+                ..ctx()
+            };
+            css.resolve_path(&path("p"), &context).color == [255, 0, 0, 255]
+        };
+        assert!(red(1200.0) && !red(800.0) && red(1200.0));
+    }
+
+    #[test]
+    fn a_query_is_read_up_to_its_ceiling() {
+        let color = |len: usize| {
+            let tail = "and (min-width:1px)";
+            let query = format!(
+                "screen{}{tail}",
+                " ".repeat(len - "screen".len() - tail.len())
+            );
+            let css = format!("@media {query}{{ p {{ color: red }} }}");
+            StyleSheet::parse(&css)
+                .resolve_path(&path("p"), &ctx())
+                .color
+        };
+        assert_eq!(color(4096), [255, 0, 0, 255]);
+        assert_ne!(color(4097), [255, 0, 0, 255]);
+    }
+
+    /// 長い親の下に短い子の規則がたくさんある、ふつうの形の入れ子は 1 本も落とさない。
+    #[test]
+    fn many_short_rules_under_a_long_parent_are_all_read() {
+        let parent = ".article .body .section .paragraph .emphasis .term .note .figure .caption x";
+        for parent in [parent.to_string(), format!("{parent}, {parent}y")] {
+            let children = (0..2000).fold(String::new(), |mut css, i| {
+                css.push_str(&format!("& .c{i} {{color:red}}"));
+                css
+            });
+            let sheet = StyleSheet::parse(&format!("{parent} {{ {children} }}"));
+            assert_eq!(sheet.rules.len(), 2000);
+        }
+    }
+
+    #[test]
+    fn a_nested_rule_matches_and_weighs_as_is_of_its_parent() {
+        let color = |css: &str| {
+            let mut p = ElemRef::bare("p");
+            p.class = Some("x".into());
+            let mut outer = ElemRef::bare("div");
+            outer.class = Some("a".into());
+            StyleSheet::parse(css)
+                .resolve_path(&[outer, p], &ctx())
+                .color
+        };
+        let red = [255, 0, 0, 255];
+        for css in [
+            "p.x { color: blue } .a { & p { color: red } }",
+            ".a { p { color: red } } p { color: blue }",
+            ".a { > p { color: red } }",
+            "#no, .a { & > p { color: red } } .a p.x { color: blue }",
+            ".a { && p { color: red } } .a p { color: blue }",
+            "p { &.x { color: red } } .x { color: blue }",
+            "p { :not(& + q) { color: red } }",
+            ".a { p { @media screen { color: red } } } p { color: blue }",
+            ".a { @scope { p { color: red } } }",
+        ] {
+            assert_eq!(color(css), red, "{css}");
+        }
+    }
+
+    #[test]
+    fn nested_rules_share_their_parent() {
+        let sheet = StyleSheet::parse(".a { color: red; @media screen { color: blue } }");
+        assert_eq!(sheet.rules.len(), 2);
+        assert_eq!(
+            sheet.rules[0].selectors.as_ptr(),
+            sheet.rules[1].selectors.as_ptr()
+        );
+    }
+
+    #[test]
+    fn nesting_does_not_multiply_the_parsed_size() {
+        let refs = "&&&&&&&&";
+        let mut css = "color: red".to_string();
+        for _ in 0..6 {
+            css = format!("{refs} {{ {css} }}");
+        }
+        let css = format!("p {{ {css} }}");
+        assert!(StyleSheet::parse(&css).rules.is_empty());
+        // 大きい親のセレクタを、中の規則が何度も使い回す形。
+        let parent = ".a".repeat(50_000);
+        let body = "@media screen { color: red }".repeat(200);
+        let sheet = StyleSheet::parse(&format!("p{parent} {{ {body} }}"));
+        assert!(sheet.rules.len() < 20, "{}", sheet.rules.len());
+        // ふつうの入れ子は、今までどおり当たる。
+        let nested = StyleSheet::parse(".c { & p { color: red } @media screen { color: blue } }");
+        assert_eq!(nested.rules.len(), 2);
     }
 
     /// 回帰の見張り。クラスの列を伸ばし直す前の実装でも通る。

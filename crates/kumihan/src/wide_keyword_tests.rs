@@ -24,6 +24,7 @@ fn ctx() -> ResolveContext<'static> {
         abs_scale: F / 16.0,
         color_scheme: crate::ColorScheme::Light,
         match_work: None,
+        media_answers: None,
     }
 }
 

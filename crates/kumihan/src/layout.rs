@@ -5015,6 +5015,8 @@ struct RunState {
     cut: std::cell::Cell<Option<LayoutCeiling>>,
     /// セレクタの照合に使える残りの仕事量。
     match_work_left: std::cell::Cell<u64>,
+    /// `@media` の答え。
+    media_answers: crate::css::MediaAnswers,
     /// 画像・リンク先の読み取りの失敗。
     reads: std::cell::RefCell<ReadNotes>,
 }
@@ -5024,6 +5026,7 @@ impl RunState {
         Self {
             cut: std::cell::Cell::new(None),
             match_work_left: std::cell::Cell::new(limits.match_work),
+            media_answers: Default::default(),
             reads: std::cell::RefCell::default(),
         }
     }
@@ -5180,9 +5183,9 @@ impl PageGeometry {
         settings: &LayoutSettings,
         vertical: bool,
         shared: &RunShared,
-        match_work: &std::cell::Cell<u64>,
+        state: &RunState,
     ) -> Self {
-        let ctx = page_rule_context(settings, shared, match_work);
+        let ctx = page_rule_context(settings, shared, state);
         Self::compose(
             settings,
             vertical,
@@ -5225,7 +5228,7 @@ impl PageGeometry {
 fn page_rule_context<'a>(
     settings: &LayoutSettings,
     shared: &RunShared,
-    match_work: &'a std::cell::Cell<u64>,
+    state: &'a RunState,
 ) -> ResolveContext<'a> {
     let (screen_width, screen_height) = shared
         .viewport
@@ -5240,7 +5243,8 @@ fn page_rule_context<'a>(
         root_line_height: 1.8,
         abs_scale: settings.font_size / 16.0,
         color_scheme: settings.color_scheme,
-        match_work: Some(match_work),
+        match_work: Some(&state.match_work_left),
+        media_answers: Some(&state.media_answers),
     }
 }
 
@@ -12341,7 +12345,7 @@ pub(crate) fn screen_geometry(
 ) -> (PageGeometry, Arc<StyleSheet>) {
     let css = shared.book_sheet(book, settings);
     let state = RunState::new(&shared.limits);
-    let geometry = PageGeometry::of_page(&css, settings, vertical, shared, &state.match_work_left);
+    let geometry = PageGeometry::of_page(&css, settings, vertical, shared, &state);
     (geometry, css)
 }
 
@@ -12463,6 +12467,7 @@ pub(crate) fn hidden_ranges_of(
         abs_scale: settings.font_size / 16.0,
         color_scheme: settings.color_scheme,
         match_work: Some(&state.match_work_left),
+        media_answers: Some(&state.media_answers),
     };
     let root_default = std::rc::Rc::new(ComputedStyle {
         font_size: settings.font_size,
@@ -12609,7 +12614,7 @@ fn layout_chapters(
             height: settings.page_height,
             ..screen
         },
-        None => PageGeometry::of_page(&css, settings, vertical, shared, &state.match_work_left),
+        None => PageGeometry::of_page(&css, settings, vertical, shared, &state),
     };
     let run = LayoutRun {
         settings,
@@ -12684,6 +12689,7 @@ fn layout_chapters_inner(
         abs_scale: settings.font_size / 16.0,
         color_scheme: settings.color_scheme,
         match_work: Some(&run.state.match_work_left),
+        media_answers: Some(&run.state.media_answers),
     };
     let body_path = [ElemRef::new("html"), ElemRef::bare("body")];
     let body_style = css.resolve_path_refs(&[&body_path[0], &body_path[1]], &resolve_ctx);
@@ -12701,7 +12707,7 @@ fn layout_chapters_inner(
             (
                 MarginBase::new(settings, vertical, run.shared.default_margin()),
                 css,
-                page_rule_context(settings, run.shared, &run.state.match_work_left),
+                page_rule_context(settings, run.shared, run.state),
             )
         }),
         fallback: run.geometry,

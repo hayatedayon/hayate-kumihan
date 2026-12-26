@@ -715,6 +715,7 @@ mod tests {
             abs_scale: 1.0,
             color_scheme: crate::ColorScheme::Light,
             match_work: None,
+            media_answers: None,
         }
     }
 

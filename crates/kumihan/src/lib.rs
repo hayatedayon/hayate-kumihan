@@ -7221,6 +7221,7 @@ mod fuzz_tests {
                 abs_scale: 1.0,
                 color_scheme: crate::ColorScheme::Light,
                 match_work: None,
+                media_answers: None,
             };
             for block in &parsed.blocks {
                 let _ = sheet.resolve_path_refs(&parsed.elems.chain(block.elem).refs(), &ctx);

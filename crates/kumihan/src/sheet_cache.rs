@@ -21,7 +21,7 @@ const MAX_KEPT_BYTES: usize = 32 * 1024 * 1024;
 /// 結果は元の 10〜13 倍で、これに確保の管理の分を足した値。
 const BYTES_PER_SOURCE_BYTE: usize = 16;
 
-/// 見積もりで、セレクタ 1 つ（`,` と `{` の数）に足す量。短いセレクタを並べた CSS は、
+/// 見積もりで、セレクタか中の指定 1 つ（`,`・`{`・`[`・`(` の数）に足す量。短いセレクタを並べた CSS は、
 /// 1 バイトあたりの量だけでは 3 倍ほど足りない。
 const BYTES_PER_SELECTOR: usize = 96;
 
@@ -33,7 +33,10 @@ const BYTES_PER_SHEET: usize = 4 * 1024;
 
 /// CSS `text` の解析結果の大きさの見積もりのうち、中身に比例する分（バイト）。
 fn parsed_cost(text: &str) -> usize {
-    let selectors = text.bytes().filter(|&b| b == b',' || b == b'{').count();
+    let selectors = text
+        .bytes()
+        .filter(|&b| matches!(b, b',' | b'{' | b'[' | b'('))
+        .count();
     text.len()
         .saturating_mul(BYTES_PER_SOURCE_BYTE)
         .saturating_add(selectors.saturating_mul(BYTES_PER_SELECTOR))
@@ -558,6 +561,14 @@ mod tests {
     fn dense_selectors_count_more_than_their_bytes() {
         let dense = format!("{}{{x:y}}", vec!["a"; 64].join(",")).repeat(1000);
         assert!(parsed_cost(&dense) > 6_500_000);
+        // 属性だけのセレクタと、括弧で入れ子にする擬似クラスも数える。
+        for one in ["[a]", "()"] {
+            let text = one.repeat(1000);
+            assert!(
+                parsed_cost(&text) >= text.len() * BYTES_PER_SOURCE_BYTE + 96_000,
+                "{one}"
+            );
+        }
     }
 
     #[test]

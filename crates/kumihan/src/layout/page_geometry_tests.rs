@@ -272,7 +272,7 @@ fn a_percentage_in_the_page_rule_is_of_the_side_it_is_on() {
             &settings,
             vertical,
             &super::RunShared::for_call(None),
-            &std::cell::Cell::new(u64::MAX),
+            &super::RunState::new(&super::RunLimits::default()),
         );
         assert_eq!(insets(geometry), [90.0, 30.0, 180.0, 90.0]);
     }
