@@ -1,101 +1,27 @@
 //! 取り出した字の場所を、章の本文の字の番号に合わせて、本が持つ形にする。
 //!
-//! 字の番号は、章を読んだ結果の本文で数える。行は本文の段落と 1 対 1 に並び、
-//! 読みが落とした字や置き換えた字は、段落ごとに突き合わせて外す。
+//! 字の番号は、章を読んだ本文で数える。章の XHTML は行を 1 段落ずつ書くので、
+//! 章を読まずに、行の字へ読みと同じ空白の決まり（[`mask_text`]）を掛けて番号を決める。
 
+use crate::html::mask_text;
 use crate::text_map::{
     MapLine, MapRun, PageTextMap, RunDirection, EDGE_STRIDE, RUN_APPROXIMATE, RUN_INVISIBLE, UNIT,
 };
+use crate::whitespace::{Carry, Next, PlainMask};
 
 use super::position::{Cell, Direction, PageText, Placement};
 use super::Matrix;
 
 /// 画像がページの箱を覆う割合が、これ以上なら「ほぼ全体」とする。
 const COVERS_PAGE: f64 = 0.95;
-/// 行の字（空白を除く）のうち、本文の字に合った割合がページ全体でこれを
-/// 下回る時は、行と段落がずれているとみて位置を出さない。今の読みは行の字を
-/// どれも本文に残すので、正しく並んだページは 1 になる。1 割は読みの決まりが
-/// 変わって少しの字が合わなくなる時の余裕。
-const MIN_MATCHED: f64 = 0.9;
-
 /// 前の字の終わりから次の字の始まりまでが、字の大きさのこの割合を超えて
 /// 離れる所で続きを切る。続きは字の終わりしか持たないので、空きを失わないため。
 const GAP: f64 = 0.25;
 
-/// 行の字が本文の段落の何字目かを、行の頭から順に突き合わせる。段落は
-/// 写さずに 1 回だけなめる。
-struct Align<'a> {
-    line: std::str::Chars<'a>,
-    /// 次に読む、行の中の字の番号。
-    next: usize,
-    paragraph: std::iter::Peekable<std::str::Chars<'a>>,
-    /// 次に読む、段落の中の字の番号。
-    at: u32,
-    /// 読んだ行の字のうち空白でない物の数と、そのうち合った数。
-    seen: usize,
-    matched: usize,
-}
-
-impl<'a> Align<'a> {
-    fn new(line: &'a str, paragraph: &'a str) -> Align<'a> {
-        Align {
-            line: line.chars(),
-            next: 0,
-            paragraph: paragraph.chars().peekable(),
-            at: 0,
-            seen: 0,
-            matched: 0,
-        }
-    }
-
-    /// 行の残りを突き合わせて、空白でない字の数と合った数を返す。
-    fn finish(mut self) -> (usize, usize) {
-        while let Some(c) = self.line.next() {
-            self.step(c);
-        }
-        (self.seen, self.matched)
-    }
-
-    /// 行の `index` 字目の、段落の中の番号。本文に無い字は `None`。
-    /// `index` は呼ぶたびに大きくする。
-    fn find(&mut self, index: usize) -> Option<u32> {
-        let mut found = None;
-        while self.next <= index {
-            self.next += 1;
-            let c = self.line.next()?;
-            found = self.step(c);
-        }
-        found
-    }
-
-    fn step(&mut self, c: char) -> Option<u32> {
-        let found = self.matching(c);
-        if !c.is_whitespace() {
-            self.seen += 1;
-            self.matched += usize::from(found.is_some());
-        }
-        found
-    }
-
-    fn matching(&mut self, c: char) -> Option<u32> {
-        let mut p = *self.paragraph.peek()?;
-        if p != c {
-            while p.is_whitespace() && !c.is_whitespace() {
-                self.paragraph.next();
-                self.at += 1;
-                p = *self.paragraph.peek()?;
-                if p == c {
-                    break;
-                }
-            }
-            if p != c && !(c.is_ascii_whitespace() && p.is_whitespace()) {
-                return None;
-            }
-        }
-        self.paragraph.next();
-        self.at += 1;
-        Some(self.at - 1)
-    }
+/// 1 行を 1 段落として読んだときの、本文の字の印。
+fn mask_line(line: &str) -> PlainMask {
+    let mut carry = Carry::LINE_START;
+    mask_text(line, &mut carry, Next::LineEnd.into())
 }
 
 /// 画像を置いた矩形が、ページの箱のどれだけを覆うか。
@@ -124,7 +50,9 @@ fn coverage(placement: &Matrix, page_box: (f64, f64, f64, f64)) -> f64 {
 }
 
 fn unit(value: f64) -> u16 {
-    (value * UNIT).round().clamp(0.0, UNIT) as u16
+    // 範囲に収めた値は負でないので、0.5 を足して切り捨てると四捨五入になる。字ごとに呼ぶので、
+    // 命令にならない `round` は使わない。非数は 0。
+    ((value * UNIT).clamp(0.0, UNIT) + 0.5) as u16
 }
 
 fn across_of(cell: &Cell) -> f64 {
@@ -164,15 +92,15 @@ impl Builder {
         let Some(head) = cells.first() else {
             return;
         };
-        let union = cells.iter().fold(*head, |mut all, c| {
-            all.x0 = all.x0.min(c.x0);
-            all.y0 = all.y0.min(c.y0);
-            all.x1 = all.x1.max(c.x1);
-            all.y1 = all.y1.max(c.y1);
-            all
-        });
+        let (mut union, mut thickest) = (*head, 0.0f64);
+        for cell in cells {
+            union.x0 = union.x0.min(cell.x0);
+            union.y0 = union.y0.min(cell.y0);
+            union.x1 = union.x1.max(cell.x1);
+            union.y1 = union.y1.max(cell.y1);
+            thickest = thickest.max(across_of(cell));
+        }
         // 傾きの大きい続きは、囲む矩形が字よりずっと太るので、字ごとに分ける。
-        let thickest = cells.iter().map(across_of).fold(0.0, f64::max);
         if cells.len() > 1 && across_of(&union) > 2.0 * thickest {
             for (i, cell) in cells.iter().enumerate() {
                 self.push(first + i as u32, std::slice::from_ref(cell));
@@ -240,20 +168,17 @@ fn follows(a: &Cell, b: &Cell, size: (f64, f64)) -> bool {
     (gap * along_size).abs() <= GAP * across_of(a) * across_size
 }
 
-/// ページの字の場所を作る。行と本文の段落が合わない時と、場所のある字が無い時は
-/// `None`。`body` は章を読んだ本文で、先頭の段落から行が並ぶ。
+/// ページの字の場所を作る。行の字の数が合わない時と、場所のある字が無い時は `None`。
 pub(super) fn build(
     builder: &mut Builder,
     text: &PageText,
     lines: &[String],
-    body: &str,
     image: &Matrix,
     page_box: (f64, f64, f64, f64),
 ) -> Option<PageTextMap> {
     let placement = Placement::new(image)?;
     let map = (text.lines.len() == lines.len())
-        .then(|| fill(builder, text, lines, body, &placement))
-        .flatten()
+        .then(|| fill(builder, text, lines, &placement))
         .filter(|()| !builder.runs.is_empty())
         .map(|()| PageTextMap {
             lines: builder.lines.as_slice().into(),
@@ -270,25 +195,34 @@ pub(super) fn build(
     map
 }
 
-/// 行を順に突き合わせて、続きを `builder` に足す。段落が足りない時は `None`。
-fn fill(
-    builder: &mut Builder,
-    text: &PageText,
-    lines: &[String],
-    body: &str,
-    placement: &Placement,
-) -> Option<()> {
+/// 行を順に読んで、続きを `builder` に足す。
+fn fill(builder: &mut Builder, text: &PageText, lines: &[String], placement: &Placement) {
     let size = (placement.width, placement.height);
-    let mut paragraphs = body.split('\n');
     let mut start = 0u32;
-    let (mut seen, mut matched) = (0usize, 0usize);
     for (index, line) in lines.iter().enumerate() {
-        let paragraph = paragraphs.next()?;
-        let mut align = Align::new(line, paragraph);
+        let mask = mask_line(line);
+        // 全部の字が本文の字の行は、行の中の番号がそのまま段落の中の番号になる。
+        let simple = mask.is_default(line);
+        let mut counted = mask.counted(line);
+        // 次に `counted` から読む行の中の番号と、そこまでの本文の字の数。
+        let (mut next, mut before) = (0usize, 0u32);
         text.each_cell(index, placement, |at, c| {
-            // 本文に無い字は飛ばす。
-            let Some(at) = align.find(at) else { return };
-            let number = start.saturating_add(at);
+            let within = if simple {
+                at as u32
+            } else {
+                while next < at {
+                    before += u32::from(counted.next() == Some(true));
+                    next += 1;
+                }
+                next += 1;
+                // 本文に無い字は飛ばす。
+                if counted.next() != Some(true) {
+                    return;
+                }
+                before += 1;
+                before - 1
+            };
+            let number = start.saturating_add(within);
             let group = &builder.group;
             let joins = group.cells.last().is_some_and(|last| {
                 last.direction == c.direction
@@ -306,17 +240,11 @@ fn fill(
             builder.group.cells.push(c);
         });
         builder.flush();
-        let (line_seen, line_matched) = align.finish();
-        seen += line_seen;
-        matched += line_matched;
-        let chars = paragraph.chars().count() as u32;
+        let chars = mask.count(line) as u32;
         builder.lines.push(MapLine { start, chars });
         // 段落の区切りの改行も 1 字。
         start = start.saturating_add(chars).saturating_add(1);
     }
-    // 行より段落が多い本文は、どこかで並びがずれている。
-    let left = paragraphs.all(str::is_empty);
-    (left && matched as f64 >= seen as f64 * MIN_MATCHED).then_some(())
 }
 
 /// 2 つの字の枠が、読む向きに直角の方向で半分より多く重なるか。

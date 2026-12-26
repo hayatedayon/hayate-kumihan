@@ -3185,8 +3185,7 @@ fn parse_pdf_book_unguarded(
             if text.overflowed() {
                 warnings.push(TEXT_LIMIT, Some(&href));
             }
-            let plain = crate::html::plain_text_of_markup(&xhtml, &href);
-            let built = map::build(&mut builder, &text, &lines, &plain, &placement, page_box);
+            let built = map::build(&mut builder, &text, &lines, &placement, page_box);
             if let Some(map) = built {
                 match left.checked_sub(map.bytes()) {
                     Some(rest) => {

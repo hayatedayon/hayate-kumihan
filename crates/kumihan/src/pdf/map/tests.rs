@@ -6,7 +6,7 @@ use super::super::position::{placement_of, MetricsCache};
 use super::super::tests::{assemble, stream};
 use super::super::{
     extract_page_text, may_place_picture, page_box, page_resources, parse_pdf_book,
-    parse_pdf_book_unguarded, MAX_TEXT_MAP_BYTES,
+    parse_pdf_book_unguarded, xml_escape, MAX_TEXT_MAP_BYTES,
 };
 use super::*;
 use crate::book::{Book, BookWarningKind};
@@ -117,23 +117,6 @@ fn characters_the_reader_drops_are_left_out_of_the_numbers() {
     let kept: String = texts(&book, 0).concat();
     assert_eq!(kept, body.trim_end().replace('\n', ""));
     assert_eq!(map_of(&book, 0).lines.len(), 2);
-}
-
-#[test]
-fn alignment_skips_and_matches() {
-    let all = |line: &str, paragraph: &str| {
-        let mut align = Align::new(line, paragraph);
-        (0..line.chars().count())
-            .map(|i| align.find(i))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(all("a\tb", "ab"), [Some(0), None, Some(1)]);
-    assert_eq!(all("a  b", "a b"), [Some(0), Some(1), None, Some(2)]);
-    assert_eq!(all("a\tb", "a b"), [Some(0), Some(1), Some(2)]);
-    assert_eq!(all("ab", "a b"), [Some(0), Some(2)]);
-    assert_eq!(all("a\u{1}b", "ab"), [Some(0), None, Some(1)]);
-    // 間の字を聞かなくても、同じ番号になる。
-    assert_eq!(Align::new("a\tbc", "abc").find(3), Some(2));
 }
 
 #[test]
@@ -257,8 +240,8 @@ fn pages_left_without_positions_keep_their_text_and_pictures() {
     }
 }
 
-/// 1 ページ分の字の場所を作る。`body` は突き合わせる本文で、`None` は読んだ本文。
-fn built(content: &str, body: Option<&str>) -> Option<PageTextMap> {
+/// 1 ページ分の字の場所を作る。
+fn built(content: &str) -> Option<PageTextMap> {
     let doc = lopdf::Document::load_mem(&pdf(&[content.to_string()])).unwrap();
     let id = *doc.get_pages().values().next().unwrap();
     let stream = doc.get_page_content(id);
@@ -272,101 +255,155 @@ fn built(content: &str, body: Option<&str>) -> Option<PageTextMap> {
         &mut Default::default(),
     );
     let placement = placement_of(&page.images, &page.draws, &page.images[0]).unwrap();
-    let own = page.lines.join("\n") + "\n";
     build(
         &mut Builder::default(),
         &page.text,
         &page.lines,
-        body.unwrap_or(&own),
         &placement,
         box_,
     )
 }
 
-#[test]
-fn a_body_that_does_not_line_up_with_the_lines_gives_no_positions() {
-    let content =
-        scanned("20 300 Td (first line) Tj 0 -20 Td (second one) Tj 0 -20 Td (third row) Tj");
-    assert!(built(&content, None).is_some());
-    let fits = "first line\nsecond one\nthird row\n";
-    assert!(built(&content, Some(fits)).is_some());
-    // 段落が 1 つ多い。
-    assert!(built(&content, Some("extra\nfirst line\nsecond one\nthird row\n")).is_none());
-    assert!(built(&content, Some("first line\nsecond one\nthird row\nextra\n")).is_none());
-    // 1 つ足りない。
-    assert!(built(&content, Some("first line\nsecond one\n")).is_none());
-    // 数は同じで、1 つずれている。合う字が少ないので捨てる。
-    assert!(built(&content, Some("second one\nthird row\nfourth\n")).is_none());
+/// 行の並びから、章を読まずに求めた本文（段落の区切りは改行）。
+fn direct_body(lines: &[&str]) -> String {
+    let mut body = String::new();
+    for line in lines {
+        mask_line(line).push_plain(line, &mut body);
+        body.push('\n');
+    }
+    body
+}
+
+/// ページと同じ形の章を読んだ本文。
+fn read_body(lines: &[&str], picture: bool) -> String {
+    let mut body = String::new();
+    for line in lines {
+        body.push_str(&format!("<p>{}</p>", xml_escape(line)));
+    }
+    if picture {
+        body.push_str("<p><img src=\"images/page0001-vector.svg\" alt=\"\"/></p>");
+    }
+    let xhtml = format!(
+        "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>t 1</title></head><body>{body}</body></html>"
+    );
+    crate::html::plain_text_of_markup(&xhtml, "page0001.xhtml")
 }
 
 #[test]
-fn a_number_given_by_alignment_always_names_the_same_character() {
-    // 並びを作る種の違う擬似乱数。空白・落ちる字・置き換わらない字を混ぜる。
-    let letters = [
-        ' ', '\t', 'a', 'b', 'あ', '\u{3000}', '\u{1}', '&', '<', '\0',
+fn the_body_computed_from_the_lines_is_the_body_of_the_chapter() {
+    let pieces = [
+        "a",
+        "b",
+        "あ",
+        "漢",
+        " ",
+        "  ",
+        "\t",
+        "\n",
+        "\r",
+        "\r\n",
+        "\u{3000}",
+        "\u{a0}",
+        "\u{b}",
+        "\u{c}",
+        "\u{85}",
+        "\u{2028}",
+        "\u{feff}",
+        "\u{200b}",
+        "\0",
+        "\u{1}",
+        "&",
+        "<",
+        ">",
+        "&amp;",
+        "&lt;",
+        "&#x41;",
+        "&nbsp;",
+        "]]>",
+        "<![CDATA[",
+        "<!--",
+        "</p>",
+        "<br/>",
+        ";",
+        "\"",
+        "'",
     ];
+    // 種の違う擬似乱数の行。行は、取り出しと同じく端の空白を除き、空の行は捨てる。
     let mut seed = 1u32;
-    for _ in 0..500 {
-        let line: String = (0..24)
+    let mut random = move |below: usize| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 16) as usize % below
+    };
+    for page in 0..2000 {
+        let raw: Vec<String> = (0..1 + random(6))
             .map(|_| {
-                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-                letters[(seed >> 16) as usize % letters.len()]
+                (0..random(16))
+                    .map(|_| pieces[random(pieces.len())])
+                    .collect()
             })
             .collect();
-        let line = line.trim();
-        if line.is_empty() {
+        let lines: Vec<&str> = raw
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
+            .collect();
+        if lines.is_empty() {
             continue;
         }
-        let escaped = line.replace('&', "&amp;").replace('<', "&lt;");
-        let xhtml = format!("<html><body><p>{escaped}</p></body></html>");
-        let body = crate::html::plain_text_of_markup(&xhtml, "c.xhtml");
-        let paragraph: Vec<char> = body.split('\n').next().unwrap().chars().collect();
-        let mut align = Align::new(line, body.split('\n').next().unwrap());
-        let mut last = None;
-        for (i, c) in line.chars().enumerate() {
-            let Some(at) = align.find(i) else { continue };
-            let got = paragraph[at as usize];
-            assert!(
-                got == c || (got.is_whitespace() && c.is_whitespace()),
-                "{line:?} {i} {at}"
+        let read = read_body(&lines, page % 2 == 0);
+        let direct = direct_body(&lines);
+        assert_eq!(
+            read.trim_end_matches('\n'),
+            direct.trim_end_matches('\n'),
+            "{lines:?}"
+        );
+        // 段落ごとの字の数も合う。
+        for (line, paragraph) in lines.iter().zip(read.split('\n')) {
+            assert_eq!(
+                mask_line(line).count(line),
+                paragraph.chars().count(),
+                "{line:?}"
             );
-            assert!(last.is_none_or(|last| last < at), "{line:?}");
-            last = Some(at);
         }
-        // 読みは、空白でない字をどれも本文に残すので、割合は 1 になる。
-        let (seen, matched) = Align::new(line, body.split('\n').next().unwrap()).finish();
-        assert_eq!(seen, matched, "{line:?}");
     }
 }
 
 #[test]
-fn characters_after_a_replaced_one_get_no_number() {
-    let mut align = Align::new("axc", "abc");
+fn a_dropped_character_in_a_line_moves_the_later_numbers() {
+    // タブと改行と続いた空白を含む行と、そのあとの行。
+    let book = open(&[scanned(
+        "20 300 Td (a\\tb  c) Tj 0 -20 Td (d e) Tj 0 -20 Td (   ) Tj 0 -20 Td (f) Tj",
+    )]);
+    let body = crate::chapter_plain_text(&book.chapters[0]);
+    assert!(body.starts_with("a b c\nd e\nf"), "{body:?}");
+    // 落ちた空白の分だけ離れるので、続きはそこで切れる。
+    assert_eq!(texts(&book, 0), ["a b ", "c", "d e", "f"]);
     assert_eq!(
-        [align.find(0), align.find(1), align.find(2)],
-        [Some(0), None, None]
+        &*map_of(&book, 0).lines,
+        [
+            MapLine { start: 0, chars: 5 },
+            MapLine { start: 6, chars: 3 },
+            MapLine {
+                start: 10,
+                chars: 1
+            }
+        ]
     );
 }
 
 #[test]
 fn a_flipped_or_turned_picture_keeps_characters_on_their_place() {
     // 左右を返して置くと、右へ進む字は画像の上で左へ進む。
-    let flipped = built(
-        "q -200 0 0 400 200 0 cm /Im Do Q BT /F1 10 Tf 3 Tr 10 100 Td (AB) Tj ET",
-        None,
-    )
-    .unwrap();
+    let flipped =
+        built("q -200 0 0 400 200 0 cm /Im Do Q BT /F1 10 Tf 3 Tr 10 100 Td (AB) Tj ET").unwrap();
     let run = flipped.runs[0];
     assert_eq!(run.direction, RunDirection::Left);
     near(run.x, 180.0 / 200.0);
     near(run.along, 10.0 / 200.0);
     near(flipped.edges[0], 0.5);
     // 90 度回して置くと、画像の上では下へ進む。
-    let turned = built(
-        "q 0 400 -200 0 200 0 cm /Im Do Q BT /F1 10 Tf 3 Tr 10 100 Td (AB) Tj ET",
-        None,
-    )
-    .unwrap();
+    let turned =
+        built("q 0 400 -200 0 200 0 cm /Im Do Q BT /F1 10 Tf 3 Tr 10 100 Td (AB) Tj ET").unwrap();
     let run = turned.runs[0];
     assert_eq!(run.direction, RunDirection::Down);
     near(run.x, 98.8 / 400.0);
@@ -376,10 +413,9 @@ fn a_flipped_or_turned_picture_keeps_characters_on_their_place() {
 
 #[test]
 fn the_wider_placement_of_a_picture_is_used() {
-    let map = built(
-        &format!("{FULL}q 50 0 0 100 0 0 cm /Im Do Q BT /F1 10 Tf 3 Tr 20 300 Td (A) Tj ET"),
-        None,
-    )
+    let map = built(&format!(
+        "{FULL}q 50 0 0 100 0 0 cm /Im Do Q BT /F1 10 Tf 3 Tr 20 300 Td (A) Tj ET"
+    ))
     .unwrap();
     near(map.runs[0].x, 20.0 / 200.0);
 }
@@ -402,7 +438,7 @@ fn the_start_of_the_edges_is_kept_every_so_many_runs() {
     let lines: String = (0..150)
         .map(|i| format!("1 0 0 1 20 {} Tm (AB) Tj (C) Tj ", 390 - i * 2))
         .collect();
-    let map = built(&scanned(&format!("/F1 1 Tf {lines}")), None).unwrap();
+    let map = built(&scanned(&format!("/F1 1 Tf {lines}"))).unwrap();
     assert!(map.runs.len() > 2 * EDGE_STRIDE);
     assert_eq!(map.edge_starts.len(), map.runs.len().div_ceil(EDGE_STRIDE));
     let mut start = 0u32;
