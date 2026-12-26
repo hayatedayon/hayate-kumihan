@@ -4753,6 +4753,8 @@ pub(crate) struct RunShared {
     user_sheet: std::sync::OnceLock<Arc<StyleSheet>>,
     /// 本全体の CSS を読み済みの表。余白を先に合成した呼び出しが、章の組版に渡す。
     stylesheet: Option<Arc<StyleSheet>>,
+    /// 本の全部の章を組む呼び出し。入りきらない本では、1 章だけが読むシートを本の表に入れない。
+    whole_book: bool,
     /// この呼び出しで何度も読む CSS の解析結果。本の控えから捨てられても、呼び出しの間は持つ。
     sheets: SheetCache,
     /// この呼び出しの中だけの止める印。呼び出し全体の失敗が決まった後に、ほかのスレッドを止める。
@@ -4799,6 +4801,7 @@ impl RunShared {
             skip_user_css: false,
             user_sheet: std::sync::OnceLock::new(),
             stylesheet: None,
+            whole_book: false,
             sheets: SheetCache::default(),
             stopped: std::sync::atomic::AtomicBool::new(false),
             copies_left: std::sync::atomic::AtomicUsize::new(limits.copy_bytes),
@@ -4854,6 +4857,12 @@ impl RunShared {
         self
     }
 
+    /// 本の全部の章を組む。
+    pub(crate) fn whole_book(mut self) -> Self {
+        self.whole_book = true;
+        self
+    }
+
     /// 章の本文を、読み済みの本全体の CSS で組む。
     pub(crate) fn with_stylesheet(mut self, sheet: Arc<StyleSheet>) -> Self {
         self.stylesheet = Some(sheet);
@@ -4878,12 +4887,13 @@ impl RunShared {
             .user_css
             .as_ref()
             .filter(|user| !user.is_empty() && !self.skip_user_css && !self.paper);
-        self.sheets.sheet(&book.sheets, css, user, || {
+        // 全部の章を組むと本の表を追い出し合う本では、1 度しか読まないシートを入れても次に
+        // 使う前に捨てられる。
+        let keep_single =
+            !(self.whole_book && book.sheet_totals.overflow(user.map(|user| &**user)));
+        self.sheets.sheet(&book.sheets, css, user, keep_single, || {
             let user = user.map(|user| {
-                Arc::clone(
-                    self.user_sheet
-                        .get_or_init(|| Arc::new(StyleSheet::parse_user(user))),
-                )
+                Arc::clone(self.user_sheet.get_or_init(|| book.sheets.user_sheet(user)))
             });
             StyleSheet::parse(css.text()).with_user(user)
         })

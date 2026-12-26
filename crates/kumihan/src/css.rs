@@ -103,8 +103,12 @@ pub struct StyleSheet {
     anon_layer_count: usize,
     /// 規則の値で名前に置き換えた `data:` の URL。
     pub(crate) data_urls: HashMap<String, Arc<str>>,
+    /// 既定のスタイルシート。解析は 1 回で、本の CSS の結果はどれも同じものを指す。
+    ua: Option<std::sync::Arc<StyleSheet>>,
     /// 利用者のスタイルシート。本の CSS と別に 1 回だけ解析し、照合で両方を引く。
     user: Option<std::sync::Arc<StyleSheet>>,
+    /// 解析の間だけ使う、宣言の文字列の控え。
+    interned: std::collections::HashSet<std::sync::Arc<str>>,
     /// 本か利用者の CSS に `light-dark(` か `color-scheme` がある。無ければ、カスケードは
     /// 宣言をその 2 つのためになめない。
     scheme_words: bool,
@@ -225,21 +229,24 @@ mod tier {
 
 #[derive(Debug, Clone)]
 struct Rule {
-    selectors: Vec<Selector>,
-    decls: Vec<(String, String, bool)>, // (property, value, important)
+    selectors: Box<[Selector]>,
+    decls: Box<[Declaration]>,
     /// `decls` のどれかの値に `light-dark(` がある。
     light_dark: bool,
     order: usize,
     origin: Origin,
     /// Enclosing `@media` / `@supports` conditions (all must hold).
-    conditions: Vec<Condition>,
+    conditions: Box<[Condition]>,
     /// Cascade layer rank (index into the sheet's layer order);
     /// `None` = unlayered, which wins over layered for normal
     /// declarations and loses for `!important` ones.
     layer: Option<usize>,
     /// Enclosing `@scope`, when any.
-    scope: Option<ScopeCond>,
+    scope: Option<Box<ScopeCond>>,
 }
+
+/// 規則の宣言（プロパティ、値、`!important`）。同じ文字列は、シートの中で 1 つを分け合う。
+type Declaration = (std::sync::Arc<str>, std::sync::Arc<str>, bool);
 
 /// One `@scope` condition: a scoping-root selector list and an
 /// optional scope-limit selector list.
@@ -266,7 +273,7 @@ enum Condition {
 struct Selector {
     /// Compounds left to right; each carries the combinator joining it
     /// to the previous compound (`None` for the first).
-    parts: Vec<(Option<Combinator>, Compound)>,
+    parts: Box<[(Option<Combinator>, Compound)]>,
     specificity: (u32, u32, u32),
 }
 
@@ -280,15 +287,39 @@ enum Combinator {
 
 #[derive(Debug, Clone, Default)]
 struct Compound {
+    tag: Option<Box<str>>,
+    id: Option<Box<str>>,
+    classes: Box<[Box<str>]>,
+    /// まれにしか書かれない指定。無ければ場所を取らない。
+    rare: Option<Box<RareCompound>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RareCompound {
     /// Namespace selector (`ns|tag`, `*|tag`, `|tag`);
     /// `None` = no prefix written.
     namespace: Option<NsSel>,
-    tag: Option<String>,
-    id: Option<String>,
-    classes: Vec<String>,
     attrs: Vec<AttrSelector>,
     pseudos: Vec<Pseudo>,
     pseudo_element: Option<String>,
+}
+
+impl Compound {
+    fn namespace(&self) -> Option<&NsSel> {
+        self.rare.as_ref()?.namespace.as_ref()
+    }
+
+    fn attrs(&self) -> &[AttrSelector] {
+        self.rare.as_ref().map_or(&[], |rare| &rare.attrs)
+    }
+
+    fn pseudos(&self) -> &[Pseudo] {
+        self.rare.as_ref().map_or(&[], |rare| &rare.pseudos)
+    }
+
+    fn pseudo_element(&self) -> Option<&str> {
+        self.rare.as_ref()?.pseudo_element.as_deref()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1987,10 +2018,24 @@ fn matching_paren(s: &str) -> Option<usize> {
 pub(crate) static PARSED_USER_SHEETS: std::sync::Mutex<Vec<String>> =
     std::sync::Mutex::new(Vec::new());
 
-impl StyleSheet {
-    pub fn parse(css: &str) -> Self {
+/// 既定のスタイルシートを解析した結果。
+fn ua_sheet() -> std::sync::Arc<StyleSheet> {
+    static SHEET: std::sync::OnceLock<std::sync::Arc<StyleSheet>> = std::sync::OnceLock::new();
+    std::sync::Arc::clone(SHEET.get_or_init(|| {
         let mut sheet = StyleSheet::default();
         sheet.parse_into(UA_CSS, Origin::Ua);
+        std::sync::Arc::new(sheet)
+    }))
+}
+
+impl StyleSheet {
+    pub fn parse(css: &str) -> Self {
+        let ua = ua_sheet();
+        let mut sheet = StyleSheet {
+            relations: ua.relations,
+            ua: Some(ua),
+            ..StyleSheet::default()
+        };
         let css = if css.len() > MAX_CSS_BYTES {
             let mut end = MAX_CSS_BYTES;
             while !css.is_char_boundary(end) {
@@ -2013,8 +2058,15 @@ impl StyleSheet {
         let mut sheet = StyleSheet::default();
         sheet.parse_into(css, Origin::User);
         for rule in &mut sheet.rules {
-            rule.decls
-                .retain(|(property, _, _)| !property.eq_ignore_ascii_case("page"));
+            if rule
+                .decls
+                .iter()
+                .any(|(property, _, _)| property.eq_ignore_ascii_case("page"))
+            {
+                let mut decls = std::mem::take(&mut rule.decls).into_vec();
+                decls.retain(|(property, _, _)| !property.eq_ignore_ascii_case("page"));
+                rule.decls = decls.into_boxed_slice();
+            }
         }
         sheet
     }
@@ -2029,6 +2081,38 @@ impl StyleSheet {
         let cleaned = strip_comments(css);
         self.scheme_words |= !matches!(origin, Origin::Ua) && mentions_scheme(&cleaned);
         self.parse_block(&cleaned, origin, 0, &ParseCtx::default());
+        self.release_spare_room();
+    }
+
+    /// 解析が済んだあとに、控えと余った容量を手放す。
+    fn release_spare_room(&mut self) {
+        self.interned = Default::default();
+        self.rules.shrink_to_fit();
+        for index in [
+            &mut self.rules_by_id,
+            &mut self.rules_by_class,
+            &mut self.rules_by_tag,
+            &mut self.rules_by_pseudo,
+        ] {
+            index.shrink_to_fit();
+            index.values_mut().for_each(Vec::shrink_to_fit);
+        }
+        self.rules_universal.shrink_to_fit();
+    }
+
+    /// 同じ中身の文字列は、1 つを分け合う。
+    fn intern(&mut self, text: String) -> std::sync::Arc<str> {
+        if let Some(one) = self.interned.get(text.as_str()) {
+            return std::sync::Arc::clone(one);
+        }
+        let one = std::sync::Arc::<str>::from(text);
+        self.interned.insert(std::sync::Arc::clone(&one));
+        one
+    }
+
+    /// 規則の上限に数える本数。既定の規則も数える。
+    fn rule_count(&self) -> usize {
+        self.rules.len() + self.ua.as_ref().map_or(0, |ua| ua.rules.len())
     }
 
     fn register_layer(&mut self, name: &str) -> usize {
@@ -2042,14 +2126,18 @@ impl StyleSheet {
     }
 
     fn emit_rule(&mut self, selector_text: &str, decls_text: &str, origin: Origin, ctx: &ParseCtx) {
-        if self.rules.len() >= MAX_RULES {
+        if self.rule_count() >= MAX_RULES {
             return;
         }
-        let selectors: Vec<Selector> = split_top_level(selector_text, ',')
-            .iter()
-            .take(MAX_SELECTORS_PER_RULE)
-            .filter_map(|s| parse_selector(s.trim()))
-            .collect();
+        // 残す列は、初めから要る大きさで確保する（あとで縮めると、規則ごとに確保し直す）。
+        let parts = split_top_level(selector_text, ',');
+        let mut selectors = Vec::with_capacity(parts.len().min(MAX_SELECTORS_PER_RULE));
+        selectors.extend(
+            parts
+                .iter()
+                .take(MAX_SELECTORS_PER_RULE)
+                .filter_map(|s| parse_selector(s.trim())),
+        );
         if selectors.is_empty() {
             return;
         }
@@ -2071,6 +2159,10 @@ impl StyleSheet {
         // 擬似要素セレクタは擬似要素名ごとのバケットへ分ける。
         let push_unique = |bucket: &mut Vec<usize>, idx: usize| {
             if bucket.last() != Some(&idx) {
+                // 規則が 1 本だけの束が多い。
+                if bucket.capacity() == 0 {
+                    bucket.reserve_exact(1);
+                }
                 bucket.push(idx);
             }
         };
@@ -2087,11 +2179,14 @@ impl StyleSheet {
                 );
             } else if let Some((_, compound)) = sel.parts.last() {
                 if let Some(id) = &compound.id {
-                    push_unique(self.rules_by_id.entry(id.clone()).or_default(), order);
+                    push_unique(self.rules_by_id.entry(id.to_string()).or_default(), order);
                 } else if let Some(cls) = compound.classes.first() {
-                    push_unique(self.rules_by_class.entry(cls.clone()).or_default(), order);
+                    push_unique(
+                        self.rules_by_class.entry(cls.to_string()).or_default(),
+                        order,
+                    );
                 } else if let Some(tag) = &compound.tag {
-                    push_unique(self.rules_by_tag.entry(tag.clone()).or_default(), order);
+                    push_unique(self.rules_by_tag.entry(tag.to_string()).or_default(), order);
                 } else {
                     push_unique(&mut self.rules_universal, order);
                 }
@@ -2105,15 +2200,20 @@ impl StyleSheet {
             }
         }
         let light_dark = decls.iter().any(|(_, value, _)| has_light_dark(value));
+        let mut interned = Vec::with_capacity(decls.len());
+        interned.extend(decls.into_iter().map(|(property, value, important)| {
+            (self.intern(property), self.intern(value), important)
+        }));
+        let decls = interned.into_boxed_slice();
         self.rules.push(Rule {
-            selectors,
+            selectors: selectors.into_boxed_slice(),
             light_dark,
             decls,
             order,
             origin,
-            conditions: ctx.conditions.clone(),
+            conditions: ctx.conditions.clone().into_boxed_slice(),
             layer: ctx.layer,
-            scope: ctx.scope.clone(),
+            scope: ctx.scope.clone().map(Box::new),
         });
     }
 
@@ -2188,7 +2288,7 @@ impl StyleSheet {
             };
             rest = after;
             self.parse_rule_chunk(&prelude, &body, origin, depth, ctx);
-            if self.rules.len() >= MAX_RULES {
+            if self.rule_count() >= MAX_RULES {
                 break;
             }
         }
@@ -2447,8 +2547,8 @@ impl StyleSheet {
     /// 本か利用者の指定に、要素を見えなくできる宣言があるか。`false` なら、本文を隠すのは
     /// 要素の属性だけ（[`ElemTable::may_hide`](crate::html::ElemTable)）。
     pub(crate) fn may_hide(&self) -> bool {
-        let hides = |(property, value, _): &(String, String, bool)| {
-            let words: &[&str] = match property.as_str() {
+        let hides = |(property, value, _): &Declaration| {
+            let words: &[&str] = match &**property {
                 "display" => &["none", "var(", "\\"],
                 "visibility" => &["hidden", "collapse", "var(", "\\"],
                 _ => return false,
@@ -2461,7 +2561,7 @@ impl StyleSheet {
             self.rules.get(index).is_some_and(|rule| {
                 rule.origin != Origin::Ua
                     && rule.decls.iter().any(|(property, value, _)| {
-                        property == "content" && value != "normal" && value != "none"
+                        &**property == "content" && &**value != "normal" && &**value != "none"
                     })
             })
         };
@@ -2501,6 +2601,7 @@ impl StyleSheet {
     /// 指定した擬似要素を対象とするルールが 1 つでもあれば true。
     pub(crate) fn has_pseudo(&self, pseudo: &str) -> bool {
         self.rules_by_pseudo.contains_key(pseudo)
+            || self.ua.as_ref().is_some_and(|ua| ua.has_pseudo(pseudo))
             || self
                 .user
                 .as_ref()
@@ -2730,9 +2831,13 @@ impl StyleSheet {
         // loses. Scope proximity (a nearer @scope root) wins
         // after specificity.
         let mut matched: Vec<MatchedDecl<'_>> = Vec::new();
-        self.collect_rules(path, parent, ctx, pseudo, &mut matched);
+        // 既定の規則は、本の `@namespace` で照合する。
+        if let Some(ua) = &self.ua {
+            ua.collect_rules(path, parent, ctx, pseudo, &self.namespaces, &mut matched);
+        }
+        self.collect_rules(path, parent, ctx, pseudo, &self.namespaces, &mut matched);
         if let Some(user) = &self.user {
-            user.collect_rules(path, parent, ctx, pseudo, &mut matched);
+            user.collect_rules(path, parent, ctx, pseudo, &user.namespaces, &mut matched);
         }
         if pseudo.is_none() {
             if let Some(inline) = path.last().and_then(|e| e.style()) {
@@ -2769,6 +2874,7 @@ impl StyleSheet {
         parent: &ComputedStyle,
         ctx: &ResolveContext,
         pseudo: Option<&str>,
+        namespaces: &[(String, String)],
         matched: &mut Vec<MatchedDecl<'a>>,
     ) {
         // 索引から候補ルールの添字だけを集めて照合する。
@@ -2821,7 +2927,7 @@ impl StyleSheet {
                 None
             };
             let mctx = MatchCtx {
-                namespaces: &self.namespaces,
+                namespaces,
                 scope_index,
                 work: ctx.match_work,
             };
@@ -2854,8 +2960,8 @@ impl StyleSheet {
                     spec,
                     scope_index.unwrap_or(0),
                     rule.order,
-                    Cow::Borrowed(prop.as_str()),
-                    Cow::Borrowed(value.as_str()),
+                    Cow::Borrowed(&**prop),
+                    Cow::Borrowed(&**value),
                     rule.light_dark && has_light_dark(value),
                 ));
             }
@@ -5830,10 +5936,10 @@ fn first_family(v: &str) -> Option<String> {
 fn compound_specificity(c: &Compound) -> (u32, u32, u32) {
     let mut spec = (
         u32::from(c.id.is_some()),
-        c.classes.len() as u32 + c.attrs.len() as u32,
-        u32::from(c.tag.is_some()) + u32::from(c.pseudo_element.is_some()),
+        c.classes.len() as u32 + c.attrs().len() as u32,
+        u32::from(c.tag.is_some()) + u32::from(c.pseudo_element().is_some()),
     );
-    for pseudo in &c.pseudos {
+    for pseudo in c.pseudos() {
         match pseudo {
             Pseudo::Not(sels) | Pseudo::Is(sels) => {
                 if let Some(max) = sels.iter().map(|s| s.specificity).max() {
@@ -5940,7 +6046,12 @@ fn parse_selector(s: &str) -> Option<Selector> {
     if !cur.trim().is_empty() {
         tokens.push(cur.trim().to_string());
     }
-    let mut parts: Vec<(Option<Combinator>, Compound)> = Vec::new();
+    let compounds = tokens
+        .iter()
+        .filter(|token| !matches!(token.as_str(), ">" | "+" | "~"))
+        .count();
+    let mut parts: Vec<(Option<Combinator>, Compound)> =
+        Vec::with_capacity(compounds.min(MAX_SELECTOR_PARTS + 1));
     let mut specificity = (0u32, 0u32, 0u32);
     let mut pending: Option<Combinator> = None;
     for token in tokens {
@@ -5970,6 +6081,7 @@ fn parse_selector(s: &str) -> Option<Selector> {
     if parts.is_empty() {
         None
     } else {
+        let parts = parts.into_boxed_slice();
         Some(Selector { parts, specificity })
     }
 }
@@ -6121,10 +6233,12 @@ const PSEUDO_ELEMENTS: &[&str] = &[
 
 fn parse_compound(s: &str) -> Option<Compound> {
     let mut compound = Compound::default();
+    let mut classes: Vec<Box<str>> = Vec::new();
+    let mut rare = RareCompound::default();
     let mut rest = s;
     // Nesting selector `&` (also the @scope root reference).
     if let Some(stripped) = rest.strip_prefix('&') {
-        compound.pseudos.push(Pseudo::Scope);
+        rare.pseudos.push(Pseudo::Scope);
         rest = stripped;
     }
     // Optional namespace prefix: `ns|tag`, `*|tag`, `|tag`.
@@ -6136,7 +6250,7 @@ fn parse_compound(s: &str) -> Option<Compound> {
                 .chars()
                 .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
         {
-            compound.namespace = Some(match before {
+            rare.namespace = Some(match before {
                 "" => NsSel::None,
                 "*" => NsSel::Any,
                 _ => NsSel::Prefix(before.to_ascii_lowercase()),
@@ -6150,7 +6264,7 @@ fn parse_compound(s: &str) -> Option<Compound> {
         // A leading ident is a type selector only when what
         // follows starts a new simple selector (or ends).
         if tail.is_empty() || tail.starts_with(['.', '#', '[', ':']) {
-            compound.tag = Some(tag.to_ascii_lowercase());
+            compound.tag = Some(tag.to_ascii_lowercase().into());
             rest = tail;
         }
     }
@@ -6159,17 +6273,21 @@ fn parse_compound(s: &str) -> Option<Compound> {
         match kind {
             '.' => {
                 let (name, tail) = read_ident(&rest[1..])?;
-                compound.classes.push(name);
+                // クラス 1 つが多いので初めはちょうどで確保し、2 つ目からは倍に伸ばす。
+                if classes.is_empty() {
+                    classes.reserve_exact(1);
+                }
+                classes.push(name.into());
                 rest = tail;
             }
             '#' => {
                 let (name, tail) = read_ident(&rest[1..])?;
-                compound.id = Some(name);
+                compound.id = Some(name.into());
                 rest = tail;
             }
             '[' => {
                 let end = rest.find(']')?;
-                compound.attrs.push(parse_attr_selector(&rest[1..end])?);
+                rare.attrs.push(parse_attr_selector(&rest[1..end])?);
                 rest = &rest[end + 1..];
             }
             ':' => {
@@ -6210,21 +6328,33 @@ fn parse_compound(s: &str) -> Option<Compound> {
                     )
                 {
                     if PSEUDO_ELEMENTS.contains(&name.as_str()) || is_element {
-                        compound.pseudo_element = Some(name);
+                        rare.pseudo_element = Some(name);
                     } else {
                         return None;
                     }
                 } else {
-                    compound.pseudos.push(parse_pseudo(&name, arg.as_deref())?);
+                    rare.pseudos.push(parse_pseudo(&name, arg.as_deref())?);
                 }
                 rest = after;
             }
             '&' => {
-                compound.pseudos.push(Pseudo::Scope);
+                rare.pseudos.push(Pseudo::Scope);
                 rest = &rest[1..];
             }
             _ => return None,
         }
+    }
+    compound.classes = classes.into_boxed_slice();
+    let RareCompound {
+        namespace,
+        attrs,
+        pseudos,
+        pseudo_element,
+    } = &mut rare;
+    if namespace.is_some() || pseudo_element.is_some() || !attrs.is_empty() || !pseudos.is_empty() {
+        attrs.shrink_to_fit();
+        pseudos.shrink_to_fit();
+        compound.rare = Some(Box::new(rare));
     }
     Some(compound)
 }
@@ -6587,7 +6717,7 @@ fn compound_matches(
         return false;
     }
     // Namespace constraint on the type/universal selector.
-    let ns_ok = match &compound.namespace {
+    let ns_ok = match compound.namespace() {
         Some(NsSel::Any) => true,
         Some(NsSel::None) => elem.namespace().is_none(),
         Some(NsSel::Prefix(prefix)) => match mctx.resolve_prefix(prefix) {
@@ -6606,19 +6736,19 @@ fn compound_matches(
         return false;
     }
     if let Some(tag) = &compound.tag {
-        if elem.tag != *tag {
+        if *elem.tag != **tag {
             return false;
         }
     }
     if let Some(id) = &compound.id {
-        if elem.id.as_deref() != Some(id.as_str()) && attr_value(elem, "id") != Some(id.as_str()) {
+        if elem.id.as_deref() != Some(&**id) && attr_value(elem, "id") != Some(&**id) {
             return false;
         }
     }
     if !compound.classes.iter().all(|c| elem.has_class(c)) {
         return false;
     }
-    for attr in &compound.attrs {
+    for attr in compound.attrs() {
         let Some(value) = attr_selector_value(elem, attr, mctx) else {
             return false;
         };
@@ -6643,7 +6773,7 @@ fn compound_matches(
         }
     }
     compound
-        .pseudos
+        .pseudos()
         .iter()
         .all(|p| pseudo_matches(p, elem, path, mctx))
 }
@@ -6727,7 +6857,7 @@ fn br_depends_on_order(sel: &Selector) -> bool {
     fn by_order(sel: &Selector) -> bool {
         sel.parts.last().is_some_and(|(comb, compound)| {
             matches!(comb, Some(Combinator::Adjacent | Combinator::Sibling))
-                || compound.pseudos.iter().any(|pseudo| match pseudo {
+                || compound.pseudos().iter().any(|pseudo| match pseudo {
                     Pseudo::FirstChild
                     | Pseudo::LastChild
                     | Pseudo::OnlyChild
@@ -6756,7 +6886,7 @@ fn record_selector_relations(sel: &Selector, rel: &mut SelectorRelations) {
         if matches!(comb, Some(Combinator::Adjacent | Combinator::Sibling)) {
             rel.prev_siblings = true;
         }
-        for pseudo in &compound.pseudos {
+        for pseudo in compound.pseudos() {
             match pseudo {
                 Pseudo::Nth { of: Some(sels), .. } => {
                     rel.prev_siblings = true;
@@ -6786,10 +6916,7 @@ fn record_selector_relations(sel: &Selector, rel: &mut SelectorRelations) {
 
 /// The pseudo-element a selector targets, if any (last compound).
 fn selector_pseudo_element(selector: &Selector) -> Option<&str> {
-    selector
-        .parts
-        .last()
-        .and_then(|(_, c)| c.pseudo_element.as_deref())
+    selector.parts.last().and_then(|(_, c)| c.pseudo_element())
 }
 
 fn parse_weight(v: &str, parent: u16) -> u16 {
@@ -10571,6 +10698,28 @@ mod security_tests {
 
     fn path(tag: &str) -> Vec<ElemRef> {
         vec![ElemRef::bare(tag)]
+    }
+
+    #[test]
+    fn the_default_rules_are_parsed_once_and_shared() {
+        let one = StyleSheet::parse("p { color: red }");
+        let other = StyleSheet::parse("div { color: blue }");
+        assert_eq!(one.rules.len(), 1);
+        let shared = |sheet: &StyleSheet| std::sync::Arc::clone(sheet.ua.as_ref().unwrap());
+        assert!(std::sync::Arc::ptr_eq(&shared(&one), &shared(&other)));
+    }
+
+    /// 回帰の見張り。クラスの列を伸ばし直す前の実装でも通る。
+    #[test]
+    fn many_classes_in_one_compound_are_read_in_linear_time() {
+        crate::test_scaling::assert_not_quadratic("複合のクラスの数", 25_000, |n| {
+            let css = format!("{} {{ color: red }}", ".a".repeat(n));
+            let start = crate::test_scaling::Stopwatch::start();
+            let sheet = StyleSheet::parse(&css);
+            let took = start.elapsed();
+            assert_eq!(sheet.rules.len(), 1);
+            took
+        });
     }
 
     #[test]

@@ -897,7 +897,9 @@ impl BookSession {
             .filter(|chapter| settings.non_linear.includes_linear(chapter.linear()))
             .map(|chapter| chapter.index())
             .collect();
-        let shared = &layout::RunShared::for_call(control.token()).with_ceilings(self.ceilings);
+        let shared = &layout::RunShared::for_call(control.token())
+            .with_ceilings(self.ceilings)
+            .whole_book();
         let threads = layout_thread_count(self.max_layout_threads, linear.len());
         let work_bytes: usize = linear
             .iter()
@@ -2101,6 +2103,50 @@ mod tests {
             });
         }
         book.into_book()
+    }
+
+    /// 章ごとに違う CSS を持つ、`count` 章の本。
+    fn distinct_css_book(count: usize) -> Book {
+        let mut book = BookParts::default();
+        for i in 0..count {
+            book.chapters.push(ChapterPart {
+                href: format!("c{i}.xhtml"),
+                xhtml: format!("<html><body><p class=\"a{i}\">{i}</p></body></html>"),
+                linear: true,
+                ..Default::default()
+            });
+            book.chapter_css
+                .push(Some(format!(".a{i} {{ color: red }}")));
+        }
+        book.into_book()
+    }
+
+    fn sized(font_size: f32) -> LayoutSettings {
+        LayoutSettings {
+            font_size,
+            ..settings()
+        }
+    }
+
+    #[test]
+    fn a_whole_book_layout_keeps_single_use_sheets_only_when_they_all_fit() {
+        let mut session = Engine::new().session(distinct_css_book(40)).unwrap();
+        session.layout(&settings()).unwrap();
+        let sheets = |session: &BookSession| {
+            let sheets = &session.book().sheets;
+            (sheets.len(), sheets.parsed())
+        };
+        let (kept, parsed) = sheets(&session);
+        assert!(kept <= 2, "{kept}");
+        session.layout_chapter(3, &sized(30.0)).unwrap();
+        session.layout_chapter(3, &sized(31.0)).unwrap();
+        assert_eq!(sheets(&session), (kept + 1, parsed + 1));
+
+        let mut session = Engine::new().session(distinct_css_book(8)).unwrap();
+        session.layout(&settings()).unwrap();
+        let first = sheets(&session);
+        session.layout(&sized(30.0)).unwrap();
+        assert_eq!(sheets(&session), first);
     }
 
     /// 本の字体は複製しても共有され、字体のデータベースもそのバイト列を共有する（コピーしない）。

@@ -16,7 +16,7 @@ pub(crate) use crate::error::{Error, Result};
 pub use crate::html::{chapter_plain_text, SemanticEntry};
 use crate::image::{guess_image_media_type, image_dimensions, svg_dimensions};
 use crate::location::{BookPosition, BookRange, CharOffset};
-use crate::sheet_cache::{CssText, SheetCache};
+use crate::sheet_cache::{CssText, SheetCache, SheetTotals};
 use crate::ErrorKind;
 
 /// Image bytes of a loader, in the shape [`Book`] keeps them.
@@ -255,6 +255,8 @@ pub struct Book {
     pub(crate) chapter_css: Vec<Option<Arc<CssText>>>,
     /// 解析した CSS の控え。鍵は中身なので、本の写しは分け合う。
     pub(crate) sheets: Arc<SheetCache>,
+    /// 章の CSS の本数と大きさの見積もり。全部の章を組むときに、本の表に入りきるかを見る。
+    pub(crate) sheet_totals: SheetTotals,
     /// Font resources keyed by archive path: TTF/OTF/TTC bytes, or WOFF/WOFF2
     /// bytes, which are unpacked when the font is registered for layout.
     /// Obfuscated (IDPF/Adobe) fonts are restored when the book is opened,
@@ -418,10 +420,13 @@ impl BookParts {
             format,
             protection,
         } = self;
+        let chapter_css = CssText::shared(chapter_css);
+        let sheet_totals = SheetTotals::of(&chapter_css, &css);
         Book {
             text_lengths: TextLengths::default(),
             sheets: Default::default(),
             chapter_cache: ChapterCache::default(),
+            sheet_totals,
             warnings,
             title,
             chapters,
@@ -429,7 +434,7 @@ impl BookParts {
             page_progression,
             css,
             css_files,
-            chapter_css: CssText::shared(chapter_css),
+            chapter_css,
             fonts,
             images,
             data_images: Default::default(),
