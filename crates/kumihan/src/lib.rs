@@ -260,6 +260,7 @@ pub mod search;
 mod session;
 #[cfg(test)]
 mod settings_tests;
+mod sheet_cache;
 pub mod speech;
 mod stats;
 #[cfg(feature = "serde")]
