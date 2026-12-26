@@ -919,6 +919,37 @@ fn determinant(m: &Matrix) -> f64 {
 }
 
 impl PageText {
+    /// `groups` の行を、それぞれ 1 つの行につなぐ。`lines` はつなぐ前の行の数で、
+    /// 場所を持たないページ（行が合わない）では何もしない。
+    pub(super) fn join(&mut self, lines: usize, groups: &[std::ops::Range<usize>]) {
+        if groups.is_empty() || self.lines.len() != lines {
+            return;
+        }
+        let mut to = 0;
+        let mut at = 0;
+        let mut groups = groups.iter().peekable();
+        while at < self.lines.len() {
+            let end = groups
+                .next_if(|group| group.start == at)
+                .map_or(at + 1, |group| group.end);
+            // まとめる行は 1 字ずつなので、k 番目の行の字は k 字目になる。
+            for (k, line) in (at..end).enumerate() {
+                for run in &mut self.runs[self.lines[line].runs.clone()] {
+                    run.first += k as u32;
+                }
+            }
+            let runs = self.lines[at].runs.start..self.lines[end - 1].runs.end;
+            self.lines[to] = Line {
+                #[cfg(test)]
+                chars: self.lines[at..end].iter().map(|line| line.chars).sum(),
+                runs,
+            };
+            to += 1;
+            at = end;
+        }
+        self.lines.truncate(to);
+    }
+
     /// 上限を超えて、このページの場所を作らなかった。
     pub(super) fn overflowed(&self) -> bool {
         self.overflow

@@ -39,6 +39,7 @@ use crate::book::{
 use crate::location::CharOffset;
 use crate::pdf_tail::Tail;
 
+mod column;
 mod map;
 mod position;
 mod text;
@@ -1188,6 +1189,9 @@ struct PageInterpreter<'a> {
     /// `images` と同じ並びの、置いた時の変形。
     draws: Vec<Option<Matrix>>,
     positions: Positions,
+    column: column::Column,
+    /// `lines` と同じ並びの、和文の 1 字だけの行を置いた所。
+    marks: Vec<Option<column::Mark>>,
     vectors: VectorBuilder,
     total_content_bytes: usize,
     form_invocations: usize,
@@ -1208,6 +1212,8 @@ impl<'a> PageInterpreter<'a> {
             images: Vec::new(),
             draws: Vec::new(),
             positions: Positions::default(),
+            column: column::Column::default(),
+            marks: Vec::new(),
             vectors,
             total_content_bytes: 0,
             form_invocations: 0,
@@ -1222,7 +1228,9 @@ impl<'a> PageInterpreter<'a> {
         let lead = self.current.chars().count() - self.current.trim_start().chars().count();
         self.positions
             .end_line(lead, kept.then(|| line.chars().count()));
+        let mark = self.column.end_line(&line);
         if kept {
+            self.marks.push(mark);
             self.lines.push(line);
         }
         self.current.clear();
@@ -1230,6 +1238,7 @@ impl<'a> PageInterpreter<'a> {
 
     /// 字を描く文字列 1 つを、本文と字の場所に足す。
     fn show(&mut self, bytes: &[u8], font: Option<&FontInfo>) {
+        self.column.shown();
         let positions = &mut self.positions;
         decode_text(&mut self.current, bytes, font, |code, single, chars| {
             positions.glyph(code, single, chars)
@@ -1442,6 +1451,7 @@ impl<'a> PageInterpreter<'a> {
         };
         self.vectors.clear();
         let saved_positions = self.positions.enter(&matrix, true);
+        let saved_column = self.column.enter();
         self.run(
             &content,
             group_resources.or(resources),
@@ -1449,6 +1459,7 @@ impl<'a> PageInterpreter<'a> {
             depth + 1,
         );
         self.positions.leave(saved_positions);
+        self.column.leave(saved_column);
         let mask_paths = std::mem::replace(&mut self.vectors.painted, saved_painted);
         self.vectors.state = saved_state;
         self.vectors.stack = saved_stack;
@@ -1897,6 +1908,7 @@ impl<'a> PageInterpreter<'a> {
                 self.vectors.state.ctm = matrix_compose(&saved_state.ctm, &matrix);
                 self.vectors.clear();
                 let saved_positions = self.positions.enter(&matrix, false);
+                let saved_column = self.column.enter();
                 self.run(
                     &content,
                     form_resources.or(resources),
@@ -1904,6 +1916,7 @@ impl<'a> PageInterpreter<'a> {
                     depth + 1,
                 );
                 self.positions.leave(saved_positions);
+                self.column.leave(saved_column);
                 self.vectors.state = saved_state;
                 self.vectors.stack = saved_stack;
                 self.vectors.d = saved_path.0;
@@ -2032,6 +2045,10 @@ impl<'a> PageInterpreter<'a> {
                         .and_then(|n| fonts.get(n).map(Rc::as_ref));
                     self.positions
                         .operator(self.doc, resources, &word, &operands);
+                    // `'`・`"` は、行を切る前に置いた所を失わないよう、後で渡す。
+                    if !matches!(word.as_str(), "'" | "\"") {
+                        self.column.operator(&word, &operands);
+                    }
                     match word.as_str() {
                         "Tf" => {
                             if let Some(Operand::Name(name)) = operands.first() {
@@ -2041,6 +2058,7 @@ impl<'a> PageInterpreter<'a> {
                         "Tj" | "'" | "\"" => {
                             if word != "Tj" {
                                 self.push_line();
+                                self.column.operator(&word, &operands);
                             }
                             if let Some(Operand::Str(s)) = operands.last() {
                                 self.show(s, font);
@@ -2463,7 +2481,10 @@ fn extract_page_text(
     }
     interpreter.run(content, resources, &fonts, 0);
     *font_cache = std::mem::take(&mut interpreter.font_cache);
-    let (text, cache) = interpreter.positions.finish();
+    let (mut text, cache) = interpreter.positions.finish();
+    let groups = column::columns(&interpreter.marks);
+    text.join(interpreter.lines.len(), &groups);
+    column::join_lines(&mut interpreter.lines, &groups);
     if let Some(widths) = widths {
         *widths = cache.unwrap_or_default();
     }

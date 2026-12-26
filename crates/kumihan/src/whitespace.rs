@@ -421,7 +421,7 @@ fn joins_without_space(before: Option<char>, after: Next) -> bool {
 
 /// East Asian Width が F・W・H で、ハングルでない字。
 /// 絵文字など、日本語の本文に混ざらない範囲は含めない（改行は空白になる）。
-fn is_wide_non_hangul(c: char) -> bool {
+pub(crate) fn is_wide_non_hangul(c: char) -> bool {
     let u = c as u32;
     let hangul = matches!(u,
         0x1100..=0x11FF | 0x3130..=0x318F | 0x3200..=0x321E | 0x3260..=0x327E
