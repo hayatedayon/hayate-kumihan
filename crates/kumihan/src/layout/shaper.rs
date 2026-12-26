@@ -7,7 +7,7 @@ use super::{
     GlyphDeco, Item, PaintStyle, RunStyle, SettingFamily, ShapeStyle,
 };
 use crate::css::TextOrientation;
-use crate::display::DisplayEffects;
+use crate::display::{DisplayEffects, PaintMarks};
 use crate::fonts::{FontSystem, VerticalForms};
 use crate::{FontAlias, GenericFamily};
 use fontdb::{Family, Stretch, Style, Weight};
@@ -1965,9 +1965,11 @@ fn paint(glyphs: &mut [Glyph], style: &RunStyle) {
     // 直近に塗った装飾（塗る前と塗った後）の 2 件。区間の装飾は圏点の有無の 2 通りで、空白の字形を
     // はさんで入れ替わる。
     let mut recent: [Option<(Deco, Deco)>; 2] = [None, None];
+    let mut effects = PaintedEffects::default();
     for g in glyphs {
         g.color = paint.color;
         g.z_index = paint.z_index;
+        effects.apply(&mut g.effects, g.font_size, paint);
         let same = |(from, _): &(Deco, Deco)| {
             from.as_ref().map(Arc::as_ptr) == g.deco.as_ref().map(Arc::as_ptr)
         };
@@ -1983,6 +1985,46 @@ fn paint(glyphs: &mut [Glyph], style: &RunStyle) {
     }
 }
 
+/// 線と塗りの印を字形の装飾に足す。同じ装飾と大きさの字は、1 つの割り当てを分け合う。
+#[derive(Default)]
+struct PaintedEffects {
+    /// 直近に作った（足す前、字の大きさのビット、足した後）。
+    recent: Option<(Option<Arc<DisplayEffects>>, u32, Arc<DisplayEffects>)>,
+}
+
+impl PaintedEffects {
+    fn apply(&mut self, effects: &mut Option<Arc<DisplayEffects>>, size: f32, paint: &PaintStyle) {
+        if paint.stroke.is_none() && !paint.own_fill && paint.faded == 0 {
+            return;
+        }
+        let size_bits = size.to_bits();
+        if let Some((from, bits, to)) = &self.recent {
+            if *bits == size_bits
+                && from.as_ref().map(Arc::as_ptr) == effects.as_ref().map(Arc::as_ptr)
+            {
+                *effects = Some(to.clone());
+                return;
+            }
+        }
+        let mut made = effects.as_deref().cloned().unwrap_or_default();
+        made.paint_faded = paint.faded;
+        if paint.own_fill {
+            made.paint_marks |= PaintMarks::OWN_FILL;
+        }
+        if let Some((mut stroke, current)) = paint.stroke {
+            // 1 em を超える線は、字が読めなくなるだけなので切る。
+            stroke.width = stroke.width.min(size);
+            made.stroke = Some(stroke);
+            if current {
+                made.paint_marks |= PaintMarks::CURRENT_STROKE;
+            }
+        }
+        let made = Arc::new(made);
+        self.recent = Some((effects.take(), size_bits, made.clone()));
+        *effects = Some(made);
+    }
+}
+
 /// 整形が決めた装飾（圏点と基準線のずれ）に、塗りの装飾を足す。
 fn painted_deco(shaped: Option<&GlyphDeco>, style: &RunStyle) -> Option<Arc<GlyphDeco>> {
     let paint = &style.paint;
@@ -1995,10 +2037,18 @@ fn painted_deco(shaped: Option<&GlyphDeco>, style: &RunStyle) -> Option<Arc<Glyp
     deco.decoration_style = paint.decoration_style;
     deco.decoration_color = paint.decoration_color;
     deco.decoration_thickness = paint.decoration_thickness;
+    let lined = paint.underline || paint.overline || paint.line_through || paint.link.is_some();
+    deco.text_color = (lined && paint.color != paint.text_color).then_some(paint.text_color);
     if let Some(mark) = &mut deco.emphasis {
         // 圏点は、下線・背景・リンクを持たない。
-        mark.color = style.shape.emphasis_color.unwrap_or(paint.color);
+        mark.color = style.shape.emphasis_color.unwrap_or(paint.text_color);
         mark.z_index = paint.z_index;
+        // 圏点は `text-emphasis-color` で塗る。線は字と同じ指定で付く。
+        let lined = PaintStyle {
+            own_fill: false,
+            ..paint.clone()
+        };
+        PaintedEffects::default().apply(&mut mark.effects, mark.font_size, &lined);
         let of_mark = GlyphDeco {
             decoration_style: paint.decoration_style,
             decoration_color: paint.decoration_color,

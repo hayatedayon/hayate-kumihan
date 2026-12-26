@@ -330,6 +330,7 @@ pub(super) fn em_key(key: PaintKey, em: f32) -> GlyphKey {
             key.flags.bits() | GlyphFlags::DISABLE_HINTING.bits(),
         ),
         foreground: None,
+        stroke: 0,
     }
 }
 
@@ -717,6 +718,31 @@ mod tests {
             assert_eq!(image.kind, GlyphImageKind::Mask);
             // 上限ではないので、数えない。
             assert_eq!(engine.stats().reduced_color_glyphs, 0);
+        }
+    }
+
+    #[cfg(feature = "color-glyphs")]
+    #[test]
+    fn a_line_follows_whether_the_fill_is_one_colour() {
+        let lined = |ch: char| {
+            let html = format!("<p style=\"-webkit-text-stroke:1px red\">{ch}</p>");
+            let (engine, found) = glyphs(LAYERS, &html);
+            (engine, found[0].clone())
+        };
+        // 色の絵で塗る字形には引かない。
+        let (engine, glyph) = lined('\u{1F600}');
+        assert_eq!(
+            engine.fonts().glyph_stroke_image(&glyph, 1.0),
+            Err(GlyphError::NoOutline)
+        );
+        // 層があっても、単色の絵になる字形には引く。上限を超えて単色になる大きさも同じ。
+        for (ch, scale) in [('\u{1F606}', 1.0), ('\u{1F604}', 20.0)] {
+            let (engine, glyph) = lined(ch);
+            let line = engine.fonts().glyph_stroke_image(&glyph, scale);
+            assert!(matches!(line, Ok(Some(_))), "{ch}: {line:?}");
+            // 数は塗りを描くときにだけ増える。
+            assert_eq!(engine.stats().reduced_color_glyphs, 0);
+            assert_eq!(engine.stats().refused_color_glyphs, 0);
         }
     }
 

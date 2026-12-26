@@ -26,8 +26,8 @@ use crate::css::{
 use crate::display::{
     mark_positioned, restack, transformed_bounds, union_rect, ClipCoord, ClipPath, DisplayEffects,
     DisplayItem, FilterFn, GlyphPlacement, Gradient, ImageHandle, ImageMeta, ImagePlacement,
-    LineInk, LinkArea, LinkTarget, Page, PlacedFrom, Rect, RectMark, RectPlacement, Shadow,
-    Transform, NO_BREAK_OFFSET, UNCOUNTED_BREAK,
+    LineInk, LinkArea, LinkTarget, Page, PaintMarks, PlacedFrom, Rect, RectMark, RectPlacement,
+    Shadow, StrokeOrder, TextStroke, Transform, NO_BREAK_OFFSET, UNCOUNTED_BREAK,
 };
 use crate::fonts::{FontId, FontSystem, FontWeight, GlyphFlags};
 use crate::html::{
@@ -147,6 +147,8 @@ struct GlyphDeco {
     /// `text-decoration-style` (solid/dashed/dotted/double/wavy).
     decoration_style: Option<DecorationStyle>,
     decoration_color: Option<[u8; 4]>,
+    /// CSS の `color`。塗りの色と違う字の、下線の色を決める。
+    text_color: Option<[u8; 4]>,
     decoration_thickness: Option<f32>,
     /// `vertical-align` baseline shift, ratio of font size.
     baseline_shift: f32,
@@ -164,6 +166,7 @@ impl GlyphDeco {
             && self.background.is_none()
             && self.decoration_style.is_none()
             && self.decoration_color.is_none()
+            && self.text_color.is_none()
             && self.decoration_thickness.is_none()
             && self.baseline_shift == 0.0
     }
@@ -375,6 +378,14 @@ impl Glyph {
     }
     fn decoration_color(&self) -> Option<[u8; 4]> {
         self.deco.as_deref().and_then(|d| d.decoration_color)
+    }
+
+    /// CSS の `color`。下線の色のもと。
+    fn text_color(&self) -> [u8; 4] {
+        self.deco
+            .as_deref()
+            .and_then(|d| d.text_color)
+            .unwrap_or(self.color)
     }
     fn decoration_thickness(&self) -> Option<f32> {
         self.deco.as_deref().and_then(|d| d.decoration_thickness)
@@ -1153,7 +1164,16 @@ struct ShapeStyle {
 /// 字形の形と位置を変えない指定。整形の後で付ける。
 #[derive(Clone)]
 struct PaintStyle {
+    /// 字の塗りの色。
     color: [u8; 4],
+    /// CSS の `color`。下線・傍線・圏点と、線の色の `currentColor` はこれ。
+    text_color: [u8; 4],
+    /// 塗りの色が `-webkit-text-fill-color` から来た。
+    own_fill: bool,
+    /// `opacity` と `visibility` が塗りの色の濃さを下げた量。
+    faded: u8,
+    /// 字の線と、色が `currentColor` かの印。太さは字の大きさで切る前の値。
+    stroke: Option<(TextStroke, bool)>,
     link: Option<Arc<str>>,
     underline: bool,
     overline: bool,
@@ -1422,6 +1442,31 @@ impl RunStyle {
         if !shown {
             color[3] = 0;
         }
+        // 本の色を上書きする設定では、塗りは設定の色にして、線は描かない。
+        let text_paint = if settings.override_css_color && settings.text_color.is_some() {
+            crate::css::TextPaint::default()
+        } else {
+            style.text_paint()
+        };
+        let own_color = |mut c: [u8; 4]| {
+            c[3] = (f32::from(c[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
+            if !shown {
+                c[3] = 0;
+            }
+            c
+        };
+        let fill = text_paint.fill.map(own_color);
+        let stroke = (text_paint.width > 0.0).then(|| {
+            let line = text_paint.color.map_or(color, own_color);
+            let order = if text_paint.stroke_first {
+                StrokeOrder::BelowFill
+            } else {
+                StrokeOrder::AboveFill
+            };
+            let stroke = TextStroke::new(text_paint.width, line.into()).with_order(order);
+            (stroke, text_paint.color.is_none())
+        });
+        let stroke = stroke.filter(|(s, _)| shown && s.color.a > 0);
         // font-variation-settings: the registered axes the shaper
         // can express map onto weight/stretch/slant. Custom axes
         // have no shaping path and are dropped
@@ -1489,7 +1534,15 @@ impl RunStyle {
                 han_off: style.flags.han_off(),
             }),
             paint: PaintStyle {
-                color,
+                color: fill.unwrap_or(color),
+                text_color: color,
+                own_fill: fill.is_some(),
+                faded: if shown {
+                    255 - (style.opacity.clamp(0.0, 1.0) * 255.0) as u8
+                } else {
+                    255
+                },
+                stroke,
                 link: None,
                 underline: shown && style.underline,
                 overline: shown && style.overline,
@@ -3280,6 +3333,7 @@ fn paint_box(
                 mask: style.mask_gradient.clone(),
                 mask_image: mask_image.cloned(),
                 backdrop_filter: style.backdrop_filter.clone(),
+                ..DisplayEffects::default()
             }
             .into_arc(),
             z_index: style.z_index,
@@ -3772,18 +3826,156 @@ fn out_of_flow_run(segments: &[Segment], start: usize, elem: ElemId) -> (usize, 
     (end, movable)
 }
 
+/// `::first-line` の計算済みのスタイルに、塗りと線の指定はこの擬似要素が変えた分だけを残す。
+/// 継いだだけの指定は、字が持つ指定のままにする。色を上書きする設定では残さない。
+fn declared_first_line(
+    mut style: ComputedStyle,
+    block: &ComputedStyle,
+    settings: &LayoutSettings,
+) -> ComputedStyle {
+    let overridden = settings.override_css_color && settings.text_color.is_some();
+    let mut own = style.text_paint();
+    let base = block.text_paint();
+    style.text_paint = (!overridden && own != base).then(|| {
+        own.base = Some(crate::css::PaintBase {
+            fill: base.fill,
+            width: base.width,
+            color: base.color,
+            stroke_first: base.stroke_first,
+        });
+        Arc::new(own)
+    });
+    style
+}
+
+/// `opacity` と `visibility` が下げた量を、色の濃さに掛ける。
+fn faded_color(mut color: [u8; 4], faded: u8) -> [u8; 4] {
+    color[3] = (u16::from(color[3]) * u16::from(255 - faded) / 255) as u8;
+    color
+}
+
+fn stroke_order(below: bool) -> StrokeOrder {
+    if below {
+        StrokeOrder::BelowFill
+    } else {
+        StrokeOrder::AboveFill
+    }
+}
+
+/// 字の線が、ブロックの指定 `base` を継いだままのものか。そうでなければ、中の要素が自分で
+/// 書いた指定なので、`::first-line` は上書きしない。
+fn inherits_stroke(g: &GlyphPlacement, base: &crate::css::PaintBase) -> bool {
+    let effects = g.effects();
+    let width = base.width.min(g.font_size);
+    let color = base
+        .color
+        .map(|color| faded_color(color, effects.paint_faded));
+    let expected = width > 0.0 && color.is_none_or(|color| color[3] > 0);
+    match effects.stroke {
+        None => !expected,
+        Some(stroke) => {
+            expected
+                && stroke.width == width
+                && stroke.order == stroke_order(base.stroke_first)
+                && match color {
+                    Some(color) => stroke.color == color.into(),
+                    None => effects.paint_marks & PaintMarks::CURRENT_STROKE != 0,
+                }
+        }
+    }
+}
+
 /// `::first-line` の色と太さを、1 行目の字に当てる。下線などの飾りは、字を置くときに
 /// 字の指定から描くので、ここでは変えない。
 fn apply_first_line(items: &mut [DisplayItem], style: &ComputedStyle) {
+    // `::first-line` 自体が塗りや線を書いたときだけ入っている（`declared_first_line`）。
+    let declared = style.text_paint.as_deref();
+    // 同じ装飾を持つ字は、直した後の装飾も分け合う。
+    let mut shared: Option<(Arc<DisplayEffects>, Option<TextStroke>, Arc<DisplayEffects>)> = None;
     for item in items {
         if let DisplayItem::Glyph(g) = item {
-            if style.color_set {
-                g.color = style.color.into();
+            let marks = g.effects().paint_marks;
+            let faded = g.effects().paint_faded;
+            let base = declared.and_then(|paint| paint.base);
+            // 線は、塗りを変える前の字の装飾で調べる。
+            let replaced = declared.filter(|_| base.is_some_and(|base| inherits_stroke(g, &base)));
+            if let Some(fill) = declared.and_then(|p| p.fill) {
+                let own = marks & PaintMarks::OWN_FILL != 0
+                    && !base
+                        .and_then(|base| base.fill)
+                        .is_some_and(|fill| g.color == faded_color(fill, faded).into());
+                if !own {
+                    g.color = faded_color(fill, faded).into();
+                }
+            } else if style.color_set && marks & PaintMarks::OWN_FILL == 0 {
+                g.color = faded_color(style.color, faded).into();
+            }
+            let stroke = if let Some(paint) = replaced {
+                let color = faded_color(paint.color.unwrap_or(style.color), faded);
+                (paint.width > 0.0 && color[3] > 0).then(|| {
+                    TextStroke::new(paint.width.min(g.font_size), color.into())
+                        .with_order(stroke_order(paint.stroke_first))
+                })
+            } else if style.color_set && marks & PaintMarks::CURRENT_STROKE != 0 {
+                let color = faded_color(style.color, faded);
+                g.effects()
+                    .stroke
+                    .filter(|_| color[3] > 0)
+                    .map(|mut stroke| {
+                        stroke.color = color.into();
+                        stroke
+                    })
+            } else {
+                g.effects().stroke
+            };
+            if g.effects().stroke != stroke {
+                match (&g.effects, &shared) {
+                    (Some(from), Some((seen, line, to)))
+                        if Arc::ptr_eq(from, seen) && *line == stroke =>
+                    {
+                        g.effects = Some(to.clone());
+                    }
+                    (Some(from), _) => {
+                        let from = from.clone();
+                        g.effects_mut().stroke = stroke;
+                        shared = g.effects.clone().map(|to| (from, stroke, to));
+                    }
+                    (None, _) => g.effects_mut().stroke = stroke,
+                }
             }
             if style.font_weight > 400 {
                 g.weight = FontWeight(style.font_weight);
             }
         }
+    }
+}
+
+/// `::first-line` のための控え（[`PaintMarks`] と濃さ）を、組み終えたページから消す。
+fn drop_paint_marks(pages: &mut [Page]) {
+    let mut shared: Option<(Arc<DisplayEffects>, Option<Arc<DisplayEffects>>)> = None;
+    for item in pages.iter_mut().flat_map(|page| &mut page.items) {
+        let DisplayItem::Glyph(g) = item else {
+            continue;
+        };
+        let Some(from) = &g.effects else {
+            continue;
+        };
+        if from.paint_marks == 0 && from.paint_faded == 0 {
+            continue;
+        }
+        if let Some((seen, to)) = &shared {
+            if Arc::ptr_eq(from, seen) {
+                g.effects = to.clone();
+                continue;
+            }
+        }
+        let from = from.clone();
+        let mut cleared = DisplayEffects::clone(&from);
+        cleared.paint_marks = 0;
+        cleared.paint_faded = 0;
+        let to = cleared.into_arc();
+        g.effects = to.clone();
+        shared = Some((from, to));
     }
 }
 
@@ -7136,6 +7328,7 @@ fn chapter_segments(
         } else {
             let resolved = css
                 .resolve_pseudo_with_parent(&block_refs, &block_style, resolve_ctx, "first-line")
+                .map(|style| declared_first_line(style, &block_style, settings))
                 .map(std::rc::Rc::new);
             first_line_cache.insert(block_node, resolved.clone());
             resolved.as_deref().cloned().map(Box::new)
@@ -10365,7 +10558,7 @@ impl LinkTracker {
                 self.flush(page);
                 self.current = Some(LinkRun {
                     href: href.clone(),
-                    color: g.color,
+                    color: g.text_color(),
                     x0: x,
                     y0: y,
                     x1: x + w,
@@ -10488,7 +10681,7 @@ fn push_decorations(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, 
     let t = g
         .decoration_thickness()
         .unwrap_or_else(|| (g.font_size * 0.045).max(1.5));
-    let color = g.decoration_color().unwrap_or(g.color);
+    let color = g.decoration_color().unwrap_or_else(|| g.text_color());
     // One decoration line along the flow axis at cross offset
     // `cross` (distance from the cell's cross-start edge, may be
     // negative), honouring text-decoration-style.
@@ -15718,6 +15911,7 @@ fn layout_chapters_inner(
     if !page.items.is_empty() || pages.is_empty() {
         pages.push(page);
     }
+    drop_paint_marks(&mut pages);
     // 章の終わりの空きページは、後に続くものが無いので残さない。
     while pages.len() > 1 && blank_pages.last() == Some(&(pages.len() - 1)) {
         pages.pop();
@@ -16245,6 +16439,10 @@ mod hyphen_tests {
                 han_off: false,
             }),
             paint: PaintStyle {
+                text_color: [0, 0, 0, 255],
+                own_fill: false,
+                faded: 0,
+                stroke: None,
                 color: [0, 0, 0, 255],
                 link: None,
                 underline: false,

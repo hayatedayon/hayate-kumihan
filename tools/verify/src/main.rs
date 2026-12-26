@@ -49,7 +49,8 @@ use hayate_kumihan::display::{
 };
 use hayate_kumihan::fixed_layout::fixed_layout_spreads;
 use hayate_kumihan::{
-    BookSession, Engine, FontId, Fonts, LayoutSettings, NonLinear, ScrollMode, WritingMode,
+    BookSession, Engine, FontId, Fonts, LayoutSettings, NonLinear, ScrollMode, StrokeOrder,
+    WritingMode,
 };
 
 /// 本の入った場所。環境変数で必ず渡す（道具の中に既定の場所は持たない）。
@@ -580,6 +581,7 @@ fn effects_are_empty(e: &DisplayEffects) -> bool {
         && e.gradient.is_none()
         && e.blend_mode.is_none()
         && e.backdrop_filter.is_empty()
+        && e.stroke.is_none()
 }
 
 fn write_effects<W: Write>(bw: &mut BinWriter<W>, e: &DisplayEffects) {
@@ -635,6 +637,18 @@ fn write_effects<W: Write>(bw: &mut BinWriter<W>, e: &DisplayEffects) {
     bw.u64(e.backdrop_filter.len() as u64);
     for f in &e.backdrop_filter {
         write_filter(bw, f);
+    }
+    // 線の無い字の記録は変えないので、線がある時だけ書き足す。
+    // 後で足す欄と読み違えないように、印を先に書く。
+    if let Some(stroke) = e.stroke {
+        bw.u8(1);
+        bw.f32(stroke.width);
+        bw.rgba(stroke.color);
+        bw.u8(match stroke.order {
+            StrokeOrder::AboveFill => 0,
+            StrokeOrder::BelowFill => 1,
+            _ => panic!("unknown variant"),
+        });
     }
 }
 

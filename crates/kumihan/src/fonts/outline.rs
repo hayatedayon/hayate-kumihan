@@ -232,7 +232,14 @@ impl Fonts {
     /// Fill it with the [color](GlyphPlacement::color) of the glyph and the
     /// nonzero rule. Shadows, underlines and the other
     /// [effects](GlyphPlacement::effects) are not part of it: draw them
-    /// yourself.
+    /// yourself. For a [stroke](crate::DisplayEffects::stroke), place the path
+    /// with [`GlyphPlacement::outline_transform`] and then draw a line of
+    /// [`TextStroke::width`](crate::TextStroke::width) along it with round
+    /// joins (if the line is drawn before the transform is applied, its width
+    /// is `width / font_size`), over the fill or under it as
+    /// [`TextStroke::order`](crate::TextStroke::order) says. In PDF that is
+    /// `1 j` and `B`, or `S` then `f`. For glyphs shown as text, the
+    /// rendering mode `2 Tr` with `w` draws the line over the fill.
     ///
     /// Returns `Ok(None)` when there is nothing to draw (a space).
     ///

@@ -265,7 +265,8 @@ pub enum GlyphError {
     /// font code failed on it.
     Failed,
     /// The glyph is drawn from colour layers or a bitmap, so it has no outline
-    /// to give. Only [`Fonts::glyph_outline`] returns it.
+    /// to give. [`Fonts::glyph_outline`] and [`Fonts::glyph_stroke_image`]
+    /// return it.
     NoOutline,
 }
 
@@ -668,6 +669,8 @@ pub(crate) struct GlyphKey {
     flags: GlyphFlags,
     /// 字の色で絵が変わる字形だけ `Some`。ほかの字形は、どの色の字も同じ 1 つの絵。
     foreground: Option<[u8; 4]>,
+    /// 線の画像なら、装置の画素で測った太さ（1/8 画素の数）。塗りの画像は 0。
+    stroke: u32,
 }
 
 /// A face as swash needs it: the loaded face (it keeps the bytes), the offset of the face in them
@@ -918,13 +921,16 @@ struct GlyphCache {
 }
 
 /// The most bytes of glyph images [`Fonts`] keeps (the pixels, plus
-/// [`GLYPH_ENTRY_BYTES`] for each image).
+/// [`GLYPH_ENTRY_BYTES`] for each image). The image of a stroke counts here
+/// too; it is larger than the fill image of the same glyph.
 const MAX_GLYPH_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// The most glyph images [`Fonts`] keeps. A few thousand are enough for a
 /// page of Japanese text at one size; this is room for several sizes and fonts.
 const MAX_GLYPH_CACHE_ENTRIES: usize = 32 * 1024;
 /// What an image costs besides its pixels (the key, the map and the queue).
 const GLYPH_ENTRY_BYTES: usize = 128;
+// 鍵は表と順番の列の 2 か所に持つ。
+const _: () = assert!(2 * std::mem::size_of::<GlyphKey>() <= GLYPH_ENTRY_BYTES);
 
 impl GlyphCache {
     fn new() -> Self {
@@ -1012,6 +1018,14 @@ const MAX_GLYPH_DEVICE_SIZE: f32 = 16_384.0;
 /// (a curve stays inside the box of its points). `Some(u64::MAX)` for
 /// coordinates that are not finite.
 fn outline_pixels(commands: impl IntoIterator<Item = impl Borrow<Command>>) -> Option<u64> {
+    outline_pixels_grown(commands, 0.0)
+}
+
+/// [`outline_pixels`] with a line of `grow` pixels along the outline.
+fn outline_pixels_grown(
+    commands: impl IntoIterator<Item = impl Borrow<Command>>,
+    grow: f32,
+) -> Option<u64> {
     let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
     let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
     let mut any = false;
@@ -1040,7 +1054,7 @@ fn outline_pixels(commands: impl IntoIterator<Item = impl Borrow<Command>>) -> O
     if !any {
         return None;
     }
-    let (width, height) = (max_x - min_x, max_y - min_y);
+    let (width, height) = (max_x - min_x + grow, max_y - min_y + grow);
     if !width.is_finite() || !height.is_finite() {
         return Some(u64::MAX);
     }
@@ -1168,6 +1182,141 @@ fn drawn_weight(font: Option<&RenderFont>, glyph: &GlyphPlacement) -> u16 {
 
 /// Draw the glyph of `key`: its image, `Ok(None)` when it has nothing to
 /// draw, or why it cannot be drawn.
+/// 線を引く輪郭の手順の上限。線を引く手間は手順の数に比例し、太い線では 1 手順が重い。
+const MAX_STROKE_COMMANDS: usize = 16 * 1024;
+/// 線を引く手間の見積もり（[`stroke_cost`]）の上限。塗りを覆いにする手間は、1 行を横切る辺の数の
+/// 2 乗で増え、線は辺を増やして長くする。上限いっぱいの形は、1 字形で 0.2 秒ほどになる。
+const MAX_STROKE_COST: f64 = 8.0 * 1024.0 * 1024.0;
+
+/// 高さ `rows` 画素の画像に、太さ `width` の線を道に沿って引く手間の見積もり。道の |dx|+|dy| と
+/// 手順ごとの太さ（角の丸めが足す辺）の和を、行の数で分けて、2 乗して足し合わせた値。
+fn stroke_cost(commands: impl IntoIterator<Item = impl Borrow<Command>>, width: f32) -> f64 {
+    let width = f64::from(width);
+    let (mut start, mut at) = ((0.0, 0.0), (0.0, 0.0));
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut travel = 0.0;
+    for command in commands {
+        let mut to = |point: &swash::zeno::Point| {
+            let next = (f64::from(point.x), f64::from(point.y));
+            travel += (next.0 - at.0).abs() + (next.1 - at.1).abs();
+            at = next;
+            min_y = min_y.min(next.1);
+            max_y = max_y.max(next.1);
+        };
+        match command.borrow() {
+            // 移るだけで、辺は無い。
+            Command::MoveTo(a) => {
+                at = (f64::from(a.x), f64::from(a.y));
+                start = at;
+                min_y = min_y.min(at.1);
+                max_y = max_y.max(at.1);
+                continue;
+            }
+            Command::LineTo(a) => to(a),
+            Command::QuadTo(a, b) => {
+                to(a);
+                to(b);
+            }
+            Command::CurveTo(a, b, c) => {
+                to(a);
+                to(b);
+                to(c);
+            }
+            Command::Close => {
+                travel += (start.0 - at.0).abs() + (start.1 - at.1).abs();
+                at = start;
+            }
+        }
+        travel += width;
+    }
+    let rows = (max_y - min_y + width).max(1.0);
+    travel * travel / rows
+}
+
+/// 字形の輪郭に沿った線の画像。塗りと同じ縮尺・ヒンティング・斜体の輪郭に引く。
+fn draw_stroke(
+    scaling: &mut Scaling,
+    png_cache: &mut color_bitmap::PngCache,
+    #[cfg(feature = "color-glyphs")] paints: &mut paint::PaintCache,
+    font: &RenderFont,
+    key: &GlyphKey,
+    scale: f32,
+) -> Drawing {
+    // 塗りが色の絵になる字形には、線を引かない。色の層や絵があっても、塗りが単色の画像に
+    // なる字形には引く。
+    #[cfg_attr(not(feature = "color-glyphs"), allow(unused_mut))]
+    let mut fill = GlyphKey { stroke: 0, ..*key };
+    #[cfg(feature = "color-glyphs")]
+    let layered = paint::has_color_layers(font, key.glyph_id);
+    #[cfg(not(feature = "color-glyphs"))]
+    let layered = false;
+    if layered || color_bitmap::has_bitmap(font.font.data(), font.index, key.glyph_id) {
+        #[cfg(feature = "color-glyphs")]
+        let image = if layered {
+            // 断った数と落とした数は、塗りを描くときに数える。ここでは変えない。
+            let counted = (paints.reduced, paints.refused);
+            let color = crate::Color::from([0, 0, 0, 255]);
+            let image = draw_layers(scaling, png_cache, paints, font, &mut fill, color, scale);
+            (paints.reduced, paints.refused) = counted;
+            image
+        } else {
+            draw_glyph(scaling, png_cache, font, &fill, scale)
+        };
+        #[cfg(not(feature = "color-glyphs"))]
+        let image = draw_glyph(scaling, png_cache, font, &fill, scale);
+        match image {
+            Ok(Some(image)) if image.kind == GlyphImageKind::Mask => {}
+            _ => return Err(GlyphError::NoOutline),
+        }
+    }
+    match scale_glyph(&mut scaling.context, &mut scaling.outline, font, key) {
+        Some(Scaled::Plain) => {}
+        Some(Scaled::Layers) => return Err(GlyphError::NoOutline),
+        None if has_nothing_to_draw(font, key) => return Ok(None),
+        None => return Err(GlyphError::Failed),
+    }
+    let path = scaling.outline.path();
+    if path.commands().count() > MAX_STROKE_COMMANDS {
+        return Err(GlyphError::TooLarge);
+    }
+    let width = key.stroke as f32 / 8.0;
+    // 非数の見積もりも断る。
+    let cost = stroke_cost(path.commands(), width);
+    if cost.is_nan() || cost > MAX_STROKE_COST {
+        return Err(GlyphError::TooLarge);
+    }
+    // 画像は丸ごと確保するので、先に大きさを確かめる。
+    match outline_pixels_grown(path.commands(), width) {
+        None => return Ok(None),
+        Some(pixels) if pixels > MAX_GLYPH_PIXELS => return Err(GlyphError::TooLarge),
+        Some(_) => {}
+    }
+    let mut line = swash::zeno::Stroke::new(width);
+    line.join(swash::zeno::Join::Round)
+        .cap(swash::zeno::Cap::Round);
+    // `render` は大きさを決める前に上端を計算するので、swash の塗りと同じく、大きさを受け取って
+    // から `render_into` で描く。
+    let mut data = Vec::new();
+    let placement = swash::zeno::Mask::with_scratch(path, &mut scaling.raster)
+        .format(Format::Alpha)
+        .origin(swash::zeno::Origin::BottomLeft)
+        .style(line)
+        .inspect(|format, width, height| data.resize(format.buffer_size(width, height), 0))
+        .render_into(&mut data[..], None);
+    if placement.width == 0 || placement.height == 0 {
+        return Ok(None);
+    }
+    Ok(Some(GlyphImage {
+        kind: GlyphImageKind::Mask,
+        left: placement.left,
+        top: placement.top,
+        width: placement.width,
+        height: placement.height,
+        data: data.into(),
+        scale_bits: scale.to_bits(),
+    }))
+}
+
 fn draw_glyph(
     scaling: &mut Scaling,
     png_cache: &mut color_bitmap::PngCache,
@@ -1889,11 +2038,62 @@ impl Fonts {
         // panic in it is a failed glyph, not a crashed renderer.
         crate::book::guarded(
             || Err(GlyphError::Failed),
-            || self.glyph_image_unguarded(glyph, scale),
+            || self.glyph_image_unguarded(glyph, scale, 0),
         )
     }
 
-    fn glyph_image_unguarded(&self, glyph: &GlyphPlacement, scale: f32) -> Drawing {
+    /// The image of the line of a glyph (`-webkit-text-stroke`), placed like
+    /// [`Fonts::glyph_image`]: a mask to be painted in the colour of
+    /// [`DisplayEffects::stroke`]. The line lies half inside and half outside
+    /// the outline the fill is drawn from, with round joins.
+    ///
+    /// Draw the fill first and the line over it, or the other way round for
+    /// [`StrokeOrder::BelowFill`]. So that the line of one glyph is not covered
+    /// by the next, draw all the fills of consecutive glyphs that have the same
+    /// stroke and no other effect, then all their lines (or the other way round).
+    ///
+    /// Returns `Ok(None)` when the glyph has no stroke, when the line is thinner
+    /// than 1/16 of a device pixel, or when there is nothing to draw (a space).
+    /// When no line is drawn (it cannot be, or it is too thin) and the fill is
+    /// transparent, paint the glyph in the colour of the line so that the text
+    /// does not vanish.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fonts::glyph_image`], and [`GlyphError::NoOutline`] for a glyph
+    /// whose fill is a colour picture, [`GlyphError::TooLarge`] when the
+    /// line along the outline would be too large or take too long to draw (a
+    /// very wide line on a very large glyph, or an outline with very many
+    /// steps).
+    ///
+    /// [`DisplayEffects::stroke`]: crate::DisplayEffects::stroke
+    /// [`StrokeOrder::BelowFill`]: crate::StrokeOrder::BelowFill
+    pub fn glyph_stroke_image(
+        &self,
+        glyph: &GlyphPlacement,
+        scale: f32,
+    ) -> std::result::Result<Option<GlyphImage>, GlyphError> {
+        if !is_valid_scale(scale) {
+            return Err(GlyphError::InvalidScale);
+        }
+        let Some(line) = glyph.effects().stroke else {
+            return Ok(None);
+        };
+        // 装置の画素で 1/8 きざみに丸める。非数と 0 以下は、線が無い。
+        let units = (line.width * scale * 8.0).round();
+        if units.is_nan() || units < 1.0 {
+            return Ok(None);
+        }
+        if units > MAX_GLYPH_DEVICE_SIZE * 8.0 {
+            return Err(GlyphError::TooLarge);
+        }
+        crate::book::guarded(
+            || Err(GlyphError::Failed),
+            || self.glyph_image_unguarded(glyph, scale, units as u32),
+        )
+    }
+
+    fn glyph_image_unguarded(&self, glyph: &GlyphPlacement, scale: f32, stroke: u32) -> Drawing {
         let device_size = glyph.font_size * scale;
         if !device_size.is_finite() || device_size > MAX_GLYPH_DEVICE_SIZE {
             return Err(GlyphError::TooLarge);
@@ -1920,8 +2120,11 @@ impl Fonts {
             weight,
             flags: glyph.flags(),
             foreground: None,
+            stroke,
         };
-        if !paints.foreground.is_empty()
+        // 線は覆いの画像で、字の色で絵が変わらない。
+        if stroke == 0
+            && !paints.foreground.is_empty()
             && paints.foreground.contains(&paint::PaintKey::of(&key))
             && !glyphs.images.contains_key(&key)
         {
@@ -1942,6 +2145,15 @@ impl Fonts {
         // points; a colour bitmap sizes itself before it is decoded.
         let drawing = match font {
             None => Err(GlyphError::Failed),
+            Some(font) if key.stroke > 0 => draw_stroke(
+                scaling,
+                &mut glyphs.png,
+                #[cfg(feature = "color-glyphs")]
+                paints,
+                font,
+                &key,
+                scale,
+            ),
             #[cfg(feature = "color-glyphs")]
             Some(font) if paint::has_color_layers(font, key.glyph_id) => draw_layers(
                 scaling,
@@ -2224,6 +2436,7 @@ mod tests {
             font_id: fontdb::ID::dummy(),
             glyph_id,
             size_bits: 20.0f32.to_bits(),
+            stroke: 0,
             weight: 400,
             flags: GlyphFlags::empty(),
             foreground: None,
@@ -2240,6 +2453,24 @@ mod tests {
             data: vec![1; bytes].into(),
             scale_bits: 1.0f32.to_bits(),
         }))
+    }
+
+    #[test]
+    fn a_path_that_crosses_itself_many_times_is_not_stroked() {
+        let point = |x: f32, y: f32| swash::zeno::Point::new(x, y);
+        let zigzag = |count: usize, em: f32| {
+            let mut path = vec![Command::MoveTo(point(0.0, 0.0))];
+            for i in 1..count {
+                let y = if i % 2 == 1 { em } else { 0.0 };
+                path.push(Command::LineTo(point(i as f32 * em / count as f32, y)));
+            }
+            path.push(Command::Close);
+            path
+        };
+        assert!(stroke_cost(zigzag(512, 256.0), 16.0) > MAX_STROKE_COST);
+        // 本文と見出しの大きさの、手順の多い字は通る。
+        assert!(stroke_cost(zigzag(400, 16.0), 2.0) < MAX_STROKE_COST);
+        assert!(stroke_cost(zigzag(60, 200.0), 20.0) < MAX_STROKE_COST);
     }
 
     #[test]
@@ -2338,6 +2569,7 @@ mod tests {
                         weight: g.weight.0,
                         flags,
                         foreground: None,
+                        stroke: 0,
                     };
                     // その字を実際に持つ面から描く。
                     let data = engine.fonts().font_data(g.font_id).expect("a face");

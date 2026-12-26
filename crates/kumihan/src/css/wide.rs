@@ -114,6 +114,11 @@ table! {
     ["ruby-align"] true => |d, s| { cp!(d, s; ruby_align); }
     ["quotes"] true => |d, s| { cp!(d, s; quotes); }
     ["text-shadow"] true => |d, s| { cp!(d, s; text_shadow); }
+    ["text-fill-color"] true => |d, s| { let from = s.text_paint(); d.change_text_paint(|p| p.fill = from.fill); }
+    ["text-stroke-width"] true => |d, s| { let from = s.text_paint(); d.change_text_paint(|p| p.width = from.width); }
+    ["text-stroke-color"] true => |d, s| { let from = s.text_paint(); d.change_text_paint(|p| p.color = from.color); }
+    ["text-stroke"] true => |d, s| { let from = s.text_paint(); d.change_text_paint(|p| (p.width, p.color) = (from.width, from.color)); }
+    ["paint-order"] true => |d, s| { let from = s.text_paint(); d.change_text_paint(|p| p.stroke_first = from.stroke_first); }
     ["text-underline-offset"] true => |d, s| { cp!(d, s; text_underline_offset); }
     ["text-emphasis"] true => |d, s| { cp!(d, s; text_emphasis, emphasis_mark, emphasis_color, emphasis_under); }
     ["text-emphasis-style"] true => |d, s| { cp!(d, s; text_emphasis, emphasis_mark); }

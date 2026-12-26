@@ -207,7 +207,7 @@ DecodedImage | struct | {  ..private }
     .width:fn(self: &Self) -> u32
     .height:fn(self: &Self) -> u32
     .rgba:fn(self: &Self) -> &[u8]
-DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, gradient: Option<Gradient>, blend_mode: Option<BlendMode>, backdrop_filter: Vec<FilterFn> }
+DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, gradient: Option<Gradient>, blend_mode: Option<BlendMode>, backdrop_filter: Vec<FilterFn>, stroke: Option<TextStroke> ..private }
     traits: Clone, Debug, Default
     auto: Send, Sync, Unpin
     .is_empty:fn(self: &Self) -> bool
@@ -297,6 +297,7 @@ Fonts | struct | {  ..private }
     .MIN_GLYPH_SCALE: const f32
     .MAX_GLYPH_SCALE: const f32
     .glyph_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
+    .glyph_stroke_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .clear_glyph_cache:fn(self: &Self)
     .font_data:fn(self: &Self, id: FontId) -> Option<FontData>
 Format | enum [non_exhaustive] | { Epub, Aozora, Html, Markdown, Fb2, Mobi, Kfx, Pdb, Pdf, Cbz, Cb7, Cbt, Mhtml, Warc, Webpub, Fbz, Rst, Org, AsciiDoc, Tex, Rtf, Docx, Odt, Xps, Zip }
@@ -765,6 +766,9 @@ SsmlOptions | struct [non_exhaustive] | { speech: SpeechOptions, marks: bool, se
 StaleReason | enum [non_exhaustive] | { Book, Settings, Environment }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+StrokeOrder | enum [non_exhaustive] | { AboveFill, BelowFill }
+    traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 SweepBrush | struct [non_exhaustive] | { center: Point, start_deg: f32, end_deg: f32, stops: Vec<ColorStop>, spread: GradientSpread }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -779,6 +783,11 @@ TextRange | struct | {  ..private }
     .is_empty:fn(self: &Self) -> bool
     .contains:fn(self: &Self, offset: CharOffset) -> bool
     .intersects:fn(self: &Self, other: TextRange) -> bool
+TextStroke | struct [non_exhaustive] | { width: f32, color: Color, order: StrokeOrder }
+    traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .new:fn(width: f32, color: Color) -> Self
+    .with_order:fn(self: Self, order: StrokeOrder) -> Self
 TocEntry | struct [non_exhaustive] | { label: String, href: String, fragment: Option<String>, level: usize, chapter_index: Option<usize>, char_offset: Option<CharOffset>, epub_type: Option<String> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1036,7 +1045,7 @@ display::DecodedImage | struct | {  ..private }
     .width:fn(self: &Self) -> u32
     .height:fn(self: &Self) -> u32
     .rgba:fn(self: &Self) -> &[u8]
-display::DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, gradient: Option<Gradient>, blend_mode: Option<BlendMode>, backdrop_filter: Vec<FilterFn> }
+display::DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, gradient: Option<Gradient>, blend_mode: Option<BlendMode>, backdrop_filter: Vec<FilterFn>, stroke: Option<TextStroke> ..private }
     traits: Clone, Debug, Default
     auto: Send, Sync, Unpin
     .is_empty:fn(self: &Self) -> bool
@@ -1238,6 +1247,14 @@ display::Size | struct | { width: T, height: T }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .new:fn(width: T, height: T) -> Self
+display::StrokeOrder | enum [non_exhaustive] | { AboveFill, BelowFill }
+    traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+display::TextStroke | struct [non_exhaustive] | { width: f32, color: Color, order: StrokeOrder }
+    traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .new:fn(width: f32, color: Color) -> Self
+    .with_order:fn(self: Self, order: StrokeOrder) -> Self
 display::Transform | struct | (pub [f32; 6])
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1295,6 +1312,7 @@ fonts::Fonts | struct | {  ..private }
     .MIN_GLYPH_SCALE: const f32
     .MAX_GLYPH_SCALE: const f32
     .glyph_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
+    .glyph_stroke_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .clear_glyph_cache:fn(self: &Self)
     .font_data:fn(self: &Self, id: FontId) -> Option<FontData>
 fonts::GlyphError | enum [non_exhaustive] | { InvalidScale, UnknownFont, TooLarge, Failed, NoOutline }

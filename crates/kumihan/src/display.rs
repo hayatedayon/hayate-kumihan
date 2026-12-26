@@ -804,7 +804,9 @@ impl Page {
     /// items: the cells of the glyphs, the rectangles and the images. Glyphs
     /// hidden with `visibility: hidden` are not counted. It is `None` for a page
     /// with nothing else on it. Shadows, blurs and `transform`s are
-    /// not counted; [`DisplayItem::paint_bounds`] covers them.
+    /// not counted; [`DisplayItem::paint_bounds`] covers them. A
+    /// [stroke](DisplayEffects::stroke) is not counted either: a page cut to
+    /// this rectangle loses the outer half of a line at its edges.
     ///
     /// A background is a rectangle and is counted, so a page whose `body` or
     /// `html` has a background gives a rectangle as large as that background.
@@ -1436,6 +1438,9 @@ impl Page {
                 if let Some(Transform([.., e, f])) = &mut effects.transform {
                     *e *= scale;
                     *f *= scale;
+                }
+                if let Some(stroke) = &mut effects.stroke {
+                    stroke.width *= scale;
                 }
                 for shadow in &mut effects.shadow {
                     shadow.dx *= scale;
@@ -2578,6 +2583,9 @@ static NO_EFFECTS: DisplayEffects = DisplayEffects {
     gradient: None,
     blend_mode: None,
     backdrop_filter: Vec::new(),
+    stroke: None,
+    paint_marks: 0,
+    paint_faded: 0,
 };
 
 /// How a decorated item is blended with what is behind it: the values of the
@@ -2692,6 +2700,68 @@ pub struct DisplayEffects {
     pub blend_mode: Option<BlendMode>,
     /// `backdrop-filter` functions (rectangles/images).
     pub backdrop_filter: Vec<FilterFn>,
+    /// `-webkit-text-stroke` (glyphs). A renderer draws it: text whose fill is
+    /// transparent is only seen through its stroke.
+    pub stroke: Option<TextStroke>,
+    /// [`PaintMarks`]。`::first-line` を当てるための控えで、ページを組み終えたら消す。
+    pub(crate) paint_marks: u8,
+    /// 字の塗りと線の色の濃さを `opacity` と `visibility` がどれだけ下げたか（0 は下げない）。
+    /// [`Self::paint_marks`] と同じく、ページを組む間だけ持つ。
+    pub(crate) paint_faded: u8,
+}
+
+/// [`DisplayEffects::paint_marks`] の位。`::first-line` の色の当て方を決める。
+pub(crate) struct PaintMarks;
+
+impl PaintMarks {
+    /// 塗りの色が `-webkit-text-fill-color` から来た。
+    pub(crate) const OWN_FILL: u8 = 1;
+    /// 線の色が `currentColor`。
+    pub(crate) const CURRENT_STROKE: u8 = 2;
+}
+
+/// The line drawn along the outline of a glyph (`-webkit-text-stroke`). Half
+/// of the width lies outside the outline; the joins are round.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct TextStroke {
+    /// Width of the line in page units, at most the font size of the glyph.
+    pub width: f32,
+    /// Colour of the line.
+    pub color: Color,
+    /// Whether the line is drawn over the fill of the glyph or under it
+    /// (`paint-order`).
+    pub order: StrokeOrder,
+}
+
+impl TextStroke {
+    /// A line of `width` page units in `color`, over the fill.
+    #[must_use]
+    pub fn new(width: f32, color: Color) -> Self {
+        Self {
+            width,
+            color,
+            order: StrokeOrder::AboveFill,
+        }
+    }
+
+    /// The same line drawn in `order`.
+    #[must_use]
+    pub fn with_order(mut self, order: StrokeOrder) -> Self {
+        self.order = order;
+        self
+    }
+}
+
+/// Which of the fill and the line of a glyph is drawn first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum StrokeOrder {
+    /// The fill, then the line over it (the default).
+    #[default]
+    AboveFill,
+    /// The line, then the fill over it (`paint-order: stroke`).
+    BelowFill,
 }
 
 impl DisplayEffects {
@@ -2706,6 +2776,7 @@ impl DisplayEffects {
             && self.gradient.is_none()
             && self.blend_mode.is_none()
             && self.backdrop_filter.is_empty()
+            && self.stroke.is_none()
     }
 
     /// Wrap in the shared allocation, or `None` when empty so
@@ -4134,7 +4205,9 @@ impl DisplayItem {
                 reach = reach.max(2.0 * radius.abs());
             }
         }
-        let reach = reach + ROUNDING;
+        // 線は輪郭の外へ太さの半分だけ出る。角は丸いので、それより外へは出ない。
+        let line = effects.stroke.map_or(0.0, |s| s.width.abs() / 2.0);
+        let reach = reach + line + ROUNDING;
         let (left, top) = (ink.x - reach, ink.y - reach);
         let (right, bottom) = (ink.x + ink.width + reach, ink.y + ink.height + reach);
         let (mut x0, mut y0, mut x1, mut y1) = (left, top, right, bottom);

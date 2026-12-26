@@ -1368,6 +1368,30 @@ pub enum BoxAlign {
     Bottom,
 }
 
+/// 字の塗りと縁の線（`-webkit-text-fill-color`・`-webkit-text-stroke`・`paint-order`）。どれも継ぐ。
+/// `None` の色は `currentColor`。全部が初期値なら持たない（[`ComputedStyle::text_paint`]）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct TextPaint {
+    pub fill: Option<[u8; 4]>,
+    /// 線の太さ（px）。0 は線なし。
+    pub width: f32,
+    pub color: Option<[u8; 4]>,
+    /// `paint-order` で線が塗りより先。
+    pub stroke_first: bool,
+    /// `::first-line` の指定のとき、ブロックが持つ指定。中の要素が自分で書いた指定と、継いだだけの
+    /// 指定を分ける。
+    pub base: Option<PaintBase>,
+}
+
+/// [`TextPaint::base`]。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PaintBase {
+    pub fill: Option<[u8; 4]>,
+    pub width: f32,
+    pub color: Option<[u8; 4]>,
+    pub stroke_first: bool,
+}
+
 /// Computed `line-height` other than `normal`. A number is inherited as the factor, so each
 /// element multiplies its own font size; a length or a percentage is turned into pixels on the
 /// element that declares it, and those pixels are inherited.
@@ -1597,6 +1621,8 @@ pub struct ComputedStyle {
     pub transform_origin: (f32, f32, f32, f32),
     pub box_shadow: Vec<Shadow>,
     pub text_shadow: Vec<Shadow>,
+    /// 字の塗りと線。[`ComputedStyle::text_paint`] で読む。
+    pub(crate) text_paint: Option<Arc<TextPaint>>,
     pub background_gradient: Option<Gradient>,
     /// `background-image: url(...)` raw reference (internal only).
     pub background_image: Option<String>,
@@ -1824,6 +1850,7 @@ impl Default for ComputedStyle {
             transform_origin: (0.5, 0.5, 0.0, 0.0),
             box_shadow: Vec::new(),
             text_shadow: Vec::new(),
+            text_paint: None,
             background_gradient: None,
             background_image: None,
             background_size: None,
@@ -3732,6 +3759,7 @@ impl StyleSheet {
                 .last()
                 .is_some_and(|elem| can_skip_contents(&elem.tag, style.display, display_declared));
         }
+        drop_clear_text_of_a_text_clip(&mut style, parent, &matched);
         // `display: none` は子孫にも及ぶ。子の `display` の指定では戻らない。中身を飛ばす要素の
         // 中も同じ。
         style.display_none |= parent.display_none || parent.content_hidden;
@@ -3805,6 +3833,18 @@ fn reverted<'m>(matched: &'m [MatchedDecl<'_>], tier: u8, prop: &str) -> Option<
 }
 
 impl ComputedStyle {
+    /// 字の塗りと線の指定。
+    pub(crate) fn text_paint(&self) -> TextPaint {
+        self.text_paint.as_deref().copied().unwrap_or_default()
+    }
+
+    /// 字の塗りと線の指定を 1 つ書き換える。全部が初期値になれば持たない。
+    pub(crate) fn change_text_paint(&mut self, change: impl FnOnce(&mut TextPaint)) {
+        let mut paint = self.text_paint();
+        change(&mut paint);
+        self.text_paint = (paint != TextPaint::default()).then(|| Arc::new(paint));
+    }
+
     /// `vertical-align: middle/top/bottom`. Not inherited.
     #[must_use]
     pub fn box_align(&self) -> BoxAlign {
@@ -3874,6 +3914,41 @@ impl ComputedStyle {
         if let Some((width, _)) = self.column_rule {
             self.column_rule = Some((width, Some(CLEAR)));
         }
+    }
+}
+
+/// `background-clip: text` は読まない（背景を字の形に切り抜かない）。そのままでは、字の形を背景に
+/// 見せるために透明にした塗りや色の字が消えるので、この指定の要素では透明な塗りを捨て、要素が自分で
+/// 書いた透明な `color` は親の色にする。
+fn drop_clear_text_of_a_text_clip(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    matched: &[MatchedDecl<'_>],
+) {
+    // 透明な塗りも色も無ければ、捨てるものが無い。宣言を探す前に返る。
+    if style.color[3] != 0 && !style.text_paint().fill.is_some_and(|c| c[3] == 0) {
+        return;
+    }
+    let last = |names: [&str; 2]| {
+        matched
+            .iter()
+            .rev()
+            .find(|decl| names.contains(&decl.5.as_ref()))
+    };
+    let clips_text = last(["background-clip", "background"]).is_some_and(|decl| {
+        split_value_tokens(&decl.6)
+            .iter()
+            .any(|token| token.eq_ignore_ascii_case("text"))
+    });
+    if !clips_text {
+        return;
+    }
+    if style.text_paint().fill.is_some_and(|c| c[3] == 0) {
+        style.change_text_paint(|p| p.fill = None);
+    }
+    if style.color[3] == 0 && last(["color", "color"]).is_some() {
+        style.color = parent.color;
+        style.color_set = parent.color_set;
     }
 }
 
@@ -4018,6 +4093,7 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         text_orientation: parent.text_orientation,
         custom_properties: parent.custom_properties.clone(),
         text_shadow: parent.text_shadow.clone(),
+        text_paint: parent.text_paint.clone(),
         quotes: parent.quotes.clone(),
         line_break: parent.line_break,
         text_justify: parent.text_justify,
@@ -4080,6 +4156,7 @@ fn takes_a_colour(prop: &str) -> bool {
             | "column-rule"
             | "box-shadow"
             | "text-shadow"
+            | "text-stroke"
             | "filter"
             | "backdrop-filter"
             | "mask"
@@ -4613,6 +4690,31 @@ fn apply_text_style_declaration(
             if let Some(c) = parse_color(v) {
                 style.color = c;
                 style.color_set = true;
+            }
+        }
+        "text-fill-color" => {
+            if let Some(color) = parse_paint_color(v) {
+                style.change_text_paint(|p| p.fill = color);
+            }
+        }
+        "text-stroke-color" => {
+            if let Some(color) = parse_paint_color(v) {
+                style.change_text_paint(|p| p.color = color);
+            }
+        }
+        "text-stroke-width" => {
+            if let Some(width) = parse_stroke_width(v, em, ctx) {
+                style.change_text_paint(|p| p.width = width);
+            }
+        }
+        "text-stroke" => {
+            if let Some((width, color)) = parse_text_stroke(v, em, ctx) {
+                style.change_text_paint(|p| (p.width, p.color) = (width, color));
+            }
+        }
+        "paint-order" => {
+            if let Some(stroke_first) = parse_paint_order(v) {
+                style.change_text_paint(|p| p.stroke_first = stroke_first);
             }
         }
         "ruby-position" => {
@@ -5406,6 +5508,73 @@ fn line_width(token: &str, em: f32, ctx: &ResolveContext) -> Option<f32> {
         "thick" => Some(5.0),
         _ => parse_length(token, em, ctx).map(|px| px.max(0.0)),
     }
+}
+
+/// 塗りや線の色。`currentColor` は `Some(None)`、読めなければ `None`。
+fn parse_paint_color(v: &str) -> Option<Option<[u8; 4]>> {
+    if v.eq_ignore_ascii_case("currentcolor") {
+        return Some(None);
+    }
+    parse_color(v).map(Some)
+}
+
+/// `-webkit-text-stroke-width` の値（px）。負と % は読めない。計算の結果が有限でなければ 0。
+pub(crate) fn parse_stroke_width(v: &str, em: f32, ctx: &ResolveContext) -> Option<f32> {
+    let px = match v.to_ascii_lowercase().as_str() {
+        "thin" => 1.0,
+        "medium" => 3.0,
+        "thick" => 5.0,
+        t if t.ends_with('%') => return None,
+        _ => parse_length(v, em, ctx)?,
+    };
+    if !px.is_finite() {
+        return Some(0.0);
+    }
+    (px >= 0.0).then_some(px)
+}
+
+/// `-webkit-text-stroke` の太さと色。省いた側は初期値（太さ 0、`currentColor`）。
+pub(crate) fn parse_text_stroke(
+    v: &str,
+    em: f32,
+    ctx: &ResolveContext,
+) -> Option<(f32, Option<[u8; 4]>)> {
+    let tokens = split_value_tokens(v);
+    if !(1..=2).contains(&tokens.len()) {
+        return None;
+    }
+    let (mut width, mut color) = (None, None);
+    for token in &tokens {
+        match (parse_stroke_width(token, em, ctx), parse_paint_color(token)) {
+            (Some(w), _) if width.is_none() => width = Some(w),
+            (_, Some(c)) if color.is_none() => color = Some(c),
+            _ => return None,
+        }
+    }
+    Some((width.unwrap_or(0.0), color.flatten()))
+}
+
+/// `paint-order` で線が塗りより先か。読めなければ `None`。
+pub(crate) fn parse_paint_order(v: &str) -> Option<bool> {
+    if v.eq_ignore_ascii_case("normal") {
+        return Some(false);
+    }
+    let mut named: Vec<&str> = Vec::new();
+    for token in v.split_ascii_whitespace() {
+        let name = ["fill", "stroke", "markers"]
+            .into_iter()
+            .find(|name| token.eq_ignore_ascii_case(name))?;
+        if named.contains(&name) {
+            return None;
+        }
+        named.push(name);
+    }
+    if named.is_empty() {
+        return None;
+    }
+    // 書かなかった語は、塗り → 線の順で後ろに続く。
+    let at = |name, at_end| named.iter().position(|n| *n == name).unwrap_or(at_end);
+    Some(at("stroke", 4) < at("fill", 3))
 }
 
 /// 線の種類の語。知らない語は `None`。
@@ -8990,6 +9159,11 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "scale",
     "box-shadow",
     "text-shadow",
+    "text-fill-color",
+    "text-stroke",
+    "text-stroke-width",
+    "text-stroke-color",
+    "paint-order",
     "background-image",
     "background-size",
     "background-position",
