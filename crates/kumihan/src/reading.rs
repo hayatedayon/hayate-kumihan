@@ -4,6 +4,7 @@
 //! [`Book`] / [`Page`], so hosts can call them without the
 //! layout engine.
 
+use crate::assist::char_cuts;
 use crate::book::{Book, NonLinear};
 use crate::chapter_cache::Admit;
 use crate::display::Page;
@@ -430,16 +431,26 @@ pub fn dictionary_context(
         let range = selection.range();
         let (char_start, char_end) = (range.start(), range.end());
         let text = book.cached_text(chapter_index, Admit::Evict)?;
-        let plain: Vec<char> = text.chars().collect();
-        let (lo, hi) = (
-            char_start.min(char_end).get().min(plain.len()),
-            char_start.max(char_end).get().min(plain.len()),
+        let [(_, lo), (_, hi)] = char_cuts(
+            &text,
+            [
+                char_start.min(char_end).get(),
+                char_start.max(char_end).get(),
+            ],
         );
-        let context_start = lo.saturating_sub(context_chars);
-        let context_end = hi.saturating_add(context_chars).min(plain.len());
-        let selected: String = plain[lo..hi].iter().collect();
-        let before: String = plain[context_start..lo].iter().collect();
-        let after: String = plain[hi..context_end].iter().collect();
+        let [from, selection_start, selection_end, to] = char_cuts(
+            &text,
+            [
+                lo.saturating_sub(context_chars),
+                lo,
+                hi,
+                hi.saturating_add(context_chars),
+            ],
+        );
+        let (context_start, context_end) = (from.1, to.1);
+        let selected = text[selection_start.0..selection_end.0].to_string();
+        let before = text[from.0..selection_start.0].to_string();
+        let after = text[selection_end.0..to.0].to_string();
         Some(DictionaryContext {
             selection: ChapterRange::new(
                 chapter_index,

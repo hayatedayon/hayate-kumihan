@@ -451,6 +451,37 @@ fn words_of(line: &[char]) -> impl Iterator<Item = (usize, usize)> + '_ {
     })
 }
 
+/// 字の番号 `at`（小さい順）のそれぞれの、バイトの位置と、本文の長さで切った番号。本文を
+/// `Vec<char>` に写さずに切り出すためのもので、読むのは最後の番号までになる。
+pub(crate) fn char_cuts<const N: usize>(text: &str, at: [usize; N]) -> [(usize, usize); N] {
+    debug_assert!(at.windows(2).all(|w| w[0] <= w[1]));
+    // 字の先頭のバイト（続きのバイトでない物）を数える。まとまりごとなら 1 字ずつより速い。
+    const BLOCK: usize = 128;
+    let heads = |byte: &u8| u8::from((*byte as i8) >= -0x40);
+    let bytes = text.as_bytes();
+    // `index` は `byte` より前にある字の数。
+    let (mut byte, mut index) = (0, 0);
+    at.map(|target| {
+        while let Some(block) = bytes.get(byte..byte + BLOCK) {
+            let inside = usize::from(block.iter().map(heads).sum::<u8>());
+            if index + inside > target {
+                break;
+            }
+            (byte, index) = (byte + BLOCK, index + inside);
+        }
+        while let Some(next) = bytes.get(byte) {
+            if heads(next) == 1 {
+                if index == target {
+                    break;
+                }
+                index += 1;
+            }
+            byte += 1;
+        }
+        (byte, index)
+    })
+}
+
 /// The lines of `text`, each with the offset of its first character and its
 /// length in characters.
 fn lines_of(text: &str) -> impl Iterator<Item = (usize, usize, &str)> {
@@ -711,16 +742,27 @@ pub fn hit_context(
 ) -> Option<(String, String, String)> {
     crate::book::guarded_default(|| {
         let text = book.cached_text(hit.range.chapter_index(), Admit::Evict)?;
-        let plain: Vec<char> = text.chars().collect();
-        let start = hit.range.range().start().get().min(plain.len());
-        let end = hit.range.range().end().get().min(plain.len());
-        let after_end = end.saturating_add(context_chars).min(plain.len());
-        let before: String = plain[start.saturating_sub(context_chars)..start]
-            .iter()
-            .collect();
-        let matched: String = plain[start..end].iter().collect();
-        let after: String = plain[end..after_end].iter().collect();
-        Some((before, matched, after))
+        let range = hit.range.range();
+        let (start, end) = (range.start().get(), range.end().get());
+        if start > end {
+            return None;
+        }
+        let [(_, start), (_, end)] = char_cuts(&text, [start, end]);
+        let [before, matched, after, rest] = char_cuts(
+            &text,
+            [
+                start.saturating_sub(context_chars),
+                start,
+                end,
+                end.saturating_add(context_chars),
+            ],
+        )
+        .map(|(byte, _)| byte);
+        Some((
+            text[before..matched].to_string(),
+            text[matched..after].to_string(),
+            text[after..rest].to_string(),
+        ))
     })
 }
 
@@ -849,6 +891,23 @@ mod tests {
             dictionary_lookup(&book, BookPosition::new(0, CharOffset::new(at)), 4).unwrap();
         assert_eq!(lookup.word, "Running");
         assert!(lookup.lemma_candidates.contains(&"run".to_string()));
+    }
+
+    #[test]
+    fn char_cuts_give_the_same_pieces_as_a_copy_of_the_characters() {
+        // 長いほうは、まとめて数える所の境を、どのバイト数の字もまたぐ。
+        let short = "aあ\n𠮷 é b";
+        for text in [short.to_string(), short.repeat(30)] {
+            let chars: Vec<char> = text.chars().collect();
+            for from in 0..chars.len() + 3 {
+                for to in from..chars.len() + 3 {
+                    let [a, b] = char_cuts(&text, [from, to]);
+                    let (from, to) = (from.min(chars.len()), to.min(chars.len()));
+                    assert_eq!((a.1, b.1), (from, to));
+                    assert_eq!(&text[a.0..b.0], chars[from..to].iter().collect::<String>());
+                }
+            }
+        }
     }
 
     #[test]
