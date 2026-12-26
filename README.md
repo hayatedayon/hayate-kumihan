@@ -21,6 +21,7 @@ WebView は使わず、ネットワークにも出ません。
 - 縦書きと横書き、禁則、ルビ、縦中横、傍点、段組み、表、flex と grid、MathML、SVG を組めます。
 - 縦書きの中の英単語を、横に倒して組めます（横倒し）。
 - 欧文の長い語は本の CSS の `hyphens` に従って行末で分けられ、指定の無い本の扱いは `LayoutSettings` の `hyphenation` で選べます。
+- しおりや注釈を保存する鍵には、本を開かずにファイルの中身から作る `BookFingerprint` を使えます（ファイルを書き換えると値も変わることがあります）。
 - 全文検索、見開きと進み具合の計算、EPUB CFI で位置を表せることなど、読書アプリが頼る機能を備えます。検索で `SearchOptions` の `readings` を有効にすると、ルビの読みでも本を探せます。
 - 組版は別のスレッドから取り消せて、章ごとの進み具合も受け取れます（`layout_with` などの `_with` の付くメソッド）。
 - 総ページ数や各ページの本文の範囲だけが要るときは、`BookSession::paginate` を呼ぶと、ページの中身を手元に残さずに求められます。
@@ -58,6 +59,7 @@ use hayate_kumihan::{Engine, LayoutSettings};
 use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("{}", hayate_kumihan::BookFingerprint::of_path("book.epub")?);
     let book = hayate_kumihan::open("book.epub")?;
     println!("{} ({} chapters)", book.title, book.chapters.len());
 

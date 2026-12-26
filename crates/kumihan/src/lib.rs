@@ -207,6 +207,7 @@ mod emphasis_tests;
 #[cfg(feature = "epub")]
 mod epub;
 mod error;
+mod fingerprint;
 pub mod fixed_layout;
 mod font_order;
 #[cfg(test)]
@@ -554,6 +555,7 @@ pub use display::{
     Page, Rect, RectPlacement,
 };
 pub use error::{Error, ErrorKind, Result};
+pub use fingerprint::BookFingerprint;
 pub use fonts::{
     FontData, FontId, FontWeight, Fonts, GlyphError, GlyphFlags, GlyphImage, GlyphImageKind,
     GlyphOutline, LayoutEnvironmentKey, PathCommand,

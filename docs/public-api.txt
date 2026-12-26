@@ -35,6 +35,13 @@ Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertic
     .chapter_cfi:fn(self: &Self, chapter_index: usize) -> Result<ChapterCfi>
     .cover_thumbnail_png:fn(self: &Self, max_width: u32, max_height: u32) -> Option<Vec<u8>>
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
+BookFingerprint | struct | {  ..private }
+    traits: Clone, Copy, Debug, Display, Eq, FromStr, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .of_path:fn<impl AsRef<Path>>(path: impl AsRef) -> Result<Self>
+    .of_reader:fn<R>(reader: R) -> Result<Self>
+    .of_bytes:fn(bytes: &[u8]) -> Self
+    .byte_len:fn(self: &Self) -> u64
 BookInfo | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin

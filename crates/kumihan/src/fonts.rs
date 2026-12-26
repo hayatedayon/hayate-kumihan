@@ -526,7 +526,14 @@ impl Drop for FontLease {
 
 /// FNV-1a 64。バイト列の指紋で、実行のたびに同じ値になる。
 pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a64_update(FNV1A64_START, bytes)
+}
+
+/// 何も足していない FNV-1a 64 の値。
+pub(crate) const FNV1A64_START: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// `hash` に続きのバイト列を足す。分けて足しても、まとめて足した値と同じになる。
+pub(crate) fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
     for &byte in bytes {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);

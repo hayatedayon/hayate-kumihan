@@ -21,6 +21,7 @@ The public API will change until 0.2.0 is released.
 - It typesets vertical and horizontal text, line-breaking rules (kinsoku), ruby, tate-chu-yoko, emphasis dots, multiple columns, tables, flex and grid, MathML and SVG.
 - It typesets English words inside vertical text sideways (yokodaoshi).
 - Long words in Latin script are split at line ends according to the book's CSS `hyphens`, and the `hyphenation` field of `LayoutSettings` chooses what happens to books that do not set it.
+- As the key for saving bookmarks and notes, you can use `BookFingerprint`, which is made from the contents of the file without opening the book (rewriting the file can change the value).
 - It provides the features a reading app relies on, such as full-text search, spread and progress calculations, and the ability to express a position with an EPUB CFI. Turn on `readings` in `SearchOptions` to search a book by its ruby readings too.
 - A layout can be cancelled from another thread, and you can receive its progress chapter by chapter (`layout_with` and the other `_with` methods).
 - When you only need the total page count or the text range of each page, `BookSession::paginate` finds them without keeping the contents of the pages.
@@ -58,6 +59,7 @@ use hayate_kumihan::{Engine, LayoutSettings};
 use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("{}", hayate_kumihan::BookFingerprint::of_path("book.epub")?);
     let book = hayate_kumihan::open("book.epub")?;
     println!("{} ({} chapters)", book.title, book.chapters.len());
 
