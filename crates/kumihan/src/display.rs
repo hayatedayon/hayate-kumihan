@@ -2002,6 +2002,38 @@ impl GlyphPlacement {
         }
     }
 
+    /// Where the outline of the glyph (from [`crate::Fonts::glyph_outline`])
+    /// goes on the page: the transform from the outline's coordinates (ems) to
+    /// page units. It scales the outline to the font size of the glyph, places
+    /// the baseline and turns a sideways glyph as
+    /// [`GlyphPlacement::image_position`] does for the image. The item's own
+    /// [effects](GlyphPlacement::effects), such as a CSS `transform`, apply on
+    /// top of it.
+    pub fn outline_transform(&self, outline: &crate::GlyphOutline) -> Transform {
+        let [right, down] = self.offset.map(|units| f32::from(units) / 64.0);
+        let size = self.font_size;
+        if !self.rotate_cw() {
+            let baseline = self.y + size * BASELINE_RATIO;
+            return Transform([size, 0.0, 0.0, size, self.x + right, baseline + down]);
+        }
+        let ink = outline.bounds();
+        let (left, top) = (ink.x * size, ink.y * size);
+        let (end, bottom) = (left + ink.width * size, top + ink.height * size);
+        // `image_position` の横倒しと同じ置き方を、画像の代わりに輪郭の範囲で求める。
+        let y = if self.cell_h == 0.0 || is_fullwidth_bracket(self.ch) {
+            self.y
+        } else {
+            self.y + (self.cell_h - left - end) / 2.0
+        };
+        let x = if self.centred_across() {
+            self.x + (self.cell_w + top + bottom) / 2.0
+        } else {
+            self.x + (self.cell_w + self.font_size) / 2.0 - self.font_size * BASELINE_RATIO
+        };
+        // 右回りの 90 度: (x, y) → (-y, x)。ずれも字と一緒に回る。
+        Transform([0.0, size, -size, 0.0, x - down, y + right])
+    }
+
     /// The decorations of the glyph (an empty set when it has none).
     pub fn effects(&self) -> &DisplayEffects {
         self.effects.as_deref().unwrap_or(&NO_EFFECTS)
