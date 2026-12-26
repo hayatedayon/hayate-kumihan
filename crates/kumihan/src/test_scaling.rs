@@ -108,9 +108,13 @@ const GROWTH: usize = 4;
 /// そうなったテストは、呼ぶ側の大きさを上げる。
 const MAX_GROWTHS: u32 = 3;
 
-/// これだけ長い測定は、ほかの処理に邪魔される割合が小さいので、超えていても測り直さずに落とす。
+/// これだけ長い測定は、超えたときの測り直しを [`LONG_ROUNDS`] 回でやめる。
 /// 2 乗の処理が遅い環境で何度も測り直して、何分もかかるのを避ける。
 const LONG_ENOUGH: Duration = Duration::from_secs(10);
+
+/// [`LONG_ENOUGH`] を超える測定でも、ここまでは測る。混んだマシンでは 1 回だけ 3 倍に延びることがあるので、
+/// 1 回の測定では落とさない。
+const LONG_ROUNDS: usize = 3;
 
 /// 比が上限を超えたとき、最低でもこの回数は測り直す（1 回ごとに、比べる 2 つを両方とも測り足す）。
 /// 混んだマシンでは、CPU 時間でも同じ仕事が 3 倍近くに延びる回があり、延びは数秒続くことがある。
@@ -145,7 +149,7 @@ pub fn keep_measuring(
     longest: Duration,
 ) -> bool {
     round < MAX_ROUNDS
-        && longest < LONG_ENOUGH
+        && (longest < LONG_ENOUGH || round < LONG_ROUNDS)
         && elapsed < GIVE_UP
         && (round < MIN_ROUNDS || measured < BUDGET)
 }

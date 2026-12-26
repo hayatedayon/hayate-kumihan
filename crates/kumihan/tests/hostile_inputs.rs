@@ -462,10 +462,12 @@ fn a_table_with_many_rows_is_laid_out_in_reasonable_time() {
             settings
         }),
     ] {
-        scaling::assert_not_quadratic(&format!("表の行数（{writing}）"), 8_000, |rows| {
+        // セルは空にする。1 行の組版が軽いほど、行ごとに全部のセルを調べ直す 2 乗の部分が、
+        // 小さい表でも時間に出る。
+        scaling::assert_not_quadratic(&format!("表の行数（{writing}）"), 2_000, |rows| {
             let body = format!(
                 "<table>{}</table>",
-                "<tr><td>x</td><td>y</td></tr>".repeat(rows)
+                "<tr><td></td><td></td></tr>".repeat(rows)
             );
             timed_layout("many-rows", &body, "", &settings)
         });

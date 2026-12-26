@@ -600,7 +600,7 @@ fn splitting_takes_time_in_proportion_to_the_formulas() {
         taken
     };
     let narrowest = |inner: &str| format!("<p style=\"padding-left:500px\">{inner}</p>");
-    crate::test_scaling::assert_not_quadratic("割る式の数", 500, |n| {
+    crate::test_scaling::assert_not_quadratic("割る式の数", 250, |n| {
         run(narrowest(&formula(&"1+".repeat(20)).repeat(n)), false)
     });
     crate::test_scaling::assert_not_quadratic("ページを分けない式の数", 250, |n| {

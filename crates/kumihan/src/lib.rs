@@ -352,7 +352,38 @@ mod test_scaling_check {
         assert!(!keep_measuring(10, secs(30), secs(120), secs(1)));
         assert!(keep_measuring(10, secs(5), secs(120), secs(1)));
         assert!(!keep_measuring(3, secs(5), secs(180), secs(1)));
-        assert!(!keep_measuring(1, secs(12), secs(12), secs(10)));
+        assert!(keep_measuring(2, secs(24), secs(24), secs(10)));
+        assert!(!keep_measuring(3, secs(36), secs(36), secs(10)));
+    }
+
+    /// 大きい方が 10 秒を超える回が 1 回だけ外れても、それ 1 回では落とさずに測り直す。
+    #[test]
+    fn one_slow_round_of_a_long_measurement_is_measured_again() {
+        let mut calls = 0;
+        crate::test_scaling::assert_not_quadratic(
+            "1 回目だけ遅い長い線形の処理",
+            600,
+            |n| {
+                calls += 1;
+                let secs = Duration::from_secs;
+                // 1 回の測りは、小さい方を SIZE_FACTOR 回と、大きい方を 1 回。
+                match (calls <= crate::test_scaling::SIZE_FACTOR + 1, n) {
+                    (true, 600) => secs(2),
+                    (true, _) => secs(20),
+                    (false, 600) => secs(2),
+                    (false, _) => secs(8),
+                }
+            },
+        );
+    }
+
+    /// 長い測定の 2 乗の処理は、測り直しを数回でやめて落とす。何分も掛けない。
+    #[test]
+    #[should_panic(expected = "3 回測った")]
+    fn a_long_quadratic_measurement_stops_after_a_few_rounds() {
+        crate::test_scaling::assert_not_quadratic("長い 2 乗の処理", 600, |n| {
+            Duration::from_secs(if n == 600 { 1 } else { 16 })
+        });
     }
 
     /// ほかの処理で混んだマシンの模型。50 ミリ秒ごとの初めの 10 ミリ秒だけ CPU を 1 つ使え、
