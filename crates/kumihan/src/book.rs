@@ -71,6 +71,9 @@ pub(crate) fn guarded_default<T: Default>(f: impl FnOnce() -> T) -> T {
 #[cfg(test)]
 pub(crate) mod fault;
 
+#[cfg(feature = "epub")]
+pub(crate) mod prepare;
+
 /// How chapters whose spine `linear` attribute is `"no"`
 /// (notes, answers, ...) take part in the reading flow.
 ///
@@ -2061,36 +2064,6 @@ pub(crate) fn read_resource<R: Read + Seek>(
         return None;
     }
     Some(buf)
-}
-}
-
-cfg_zip! {
-/// 章が読む CSS を、同じファイルは 1 度だけ読んで返す。読んだ量の合計が
-/// `MAX_TOTAL_CHAPTER_CSS_BYTES` を超えるファイルは、無いものとして扱う。
-pub(crate) fn load_linked_sheet<R: Read + Seek>(
-    zip: &mut zip::ZipArchive<R>,
-    raw_cache: &mut HashMap<String, Option<String>>,
-    css_files: &mut Vec<(String, String)>,
-    linked_bytes: &mut usize,
-    href: &str,
-) -> Option<String> {
-    if let Some(cached) = raw_cache.get(href) {
-        return cached.clone();
-    }
-    let loaded = read_entry(zip, href).ok().filter(|css| {
-        if linked_bytes.saturating_add(css.len()) > MAX_TOTAL_CHAPTER_CSS_BYTES {
-            return false;
-        }
-        *linked_bytes += css.len();
-        true
-    });
-    if let Some(css) = &loaded {
-        if !css_files.iter().any(|(h, _)| h == href) {
-            css_files.push((href.to_string(), css.clone()));
-        }
-    }
-    raw_cache.insert(href.to_string(), loaded.clone());
-    loaded
 }
 }
 
