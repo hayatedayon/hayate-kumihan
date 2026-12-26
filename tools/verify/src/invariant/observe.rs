@@ -315,9 +315,10 @@ fn observe_book(source: &Source, queries: &[String]) -> Result<Observation, Stri
     let mut misplaced = Vec::new();
     let mut drawn = HashSet::new();
     for page in &pages {
-        let chapter = page.range().chapter_index();
         for item in page.items() {
             if let DisplayItem::Glyph(g) = item {
+                // 章の違うページを合わせた見開きは、字ごとに章が違う。
+                let chapter = page.chapter_of(g);
                 chars.push(g.source_char());
                 if g.role() == GlyphRole::Annotation {
                     chars.push('\u{2}');

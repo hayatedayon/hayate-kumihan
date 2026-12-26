@@ -400,6 +400,9 @@ impl Page {
         for line in &mut self.lines {
             turn.line(line, page);
         }
+        for part in &mut self.spread_pages {
+            part.inline = turn.flow(part.inline);
+        }
         self.content = turn.rect(self.content, page.0, page.1);
         (self.width, self.height) = turn.size(page.0, page.1);
         self.set_flow(PageFlow {
@@ -565,10 +568,37 @@ mod tests {
         for item in &original.items {
             if let DisplayItem::Glyph(g) = item {
                 let expected = original.line_holding(g);
-                assert_eq!(lines.holding(g), expected, "{:?}", g.source_char());
+                assert_eq!(lines.holding(g, None), expected, "{:?}", g.source_char());
                 found += usize::from(expected.is_some());
             }
         }
         assert!(found > 10, "{found} {:?}", original.lines());
+    }
+
+    /// 章の違う見開きでは、相手のページの行の箱が字を囲んでいても、字の章の行を引く。
+    #[test]
+    fn a_line_lookup_of_a_mixed_spread_keeps_to_the_chapter_of_the_glyph() {
+        let left = page("", "<p>あい</p><p>う</p>");
+        let mut right = page("", "<p>か</p><p>きく</p>");
+        right.chapter_index = 1;
+        for line in &mut right.lines {
+            line.chapter = 1;
+        }
+        right.translate(300.0, 0.0);
+        let mut spread = Page::new(600.0, 200.0);
+        spread.append_spread_page(left);
+        spread.append_spread_page(right);
+        let everywhere = Rect::new(0.0, 0.0, 600.0, 200.0);
+        for line in spread.lines.iter_mut().filter(|l| l.chapter == 1) {
+            (line.rect, line.text) = (everywhere, everywhere);
+        }
+        let lines = LineLookup::new(spread.lines());
+        let mut seen = 0;
+        for g in spread.shown_glyphs().filter(|g| spread.chapter_of(g) == 0) {
+            let line = spread.line_from(&lines, g).unwrap();
+            assert_eq!(line.range().chapter_index(), 0, "{:?}", g.source_char());
+            seen += 1;
+        }
+        assert_eq!(seen, 3);
     }
 }

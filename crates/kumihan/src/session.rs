@@ -1542,6 +1542,8 @@ impl BookSession {
             })
             .collect();
         let total = texts.len();
+        // 章の違うページを合わせるときは、字ごとにどのページのものかを控える。
+        let mixed = texts.windows(2).any(|w| w[0].2 != w[1].2);
         for (done, (placement, fixed, chapter_index)) in texts.into_iter().enumerate() {
             let declared_w = fixed.width.filter(|&w| w > 0).unwrap_or(1000) as f32;
             let declared_h = fixed.height.filter(|&h| h > 0).unwrap_or(1400) as f32;
@@ -1585,7 +1587,11 @@ impl BookSession {
             }
             // 左右は別々の章の別々の組版なので、合字の分け方の表を混ぜない。見開きの字は分けない。
             first.ligatures = None;
-            page.append(first);
+            if mixed {
+                page.append_spread_page(first);
+            } else {
+                page.append(first);
+            }
         }
         control.check()?;
         // The images and the typeset pages are composed: order them as one.
