@@ -484,6 +484,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
     let vertical =
         crate::direction::is_vertical(css_vertical, rtl_spine, metadata.language.as_deref());
     Ok(BookParts {
+        layered_css: false,
         title,
         chapters,
         vertical,

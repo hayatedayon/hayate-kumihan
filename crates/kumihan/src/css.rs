@@ -2341,6 +2341,15 @@ fn matching_paren(s: &str) -> Option<usize> {
 pub(crate) static PARSED_USER_SHEETS: std::sync::Mutex<Vec<String>> =
     std::sync::Mutex::new(Vec::new());
 
+/// `css` の初めの [`MAX_CSS_BYTES`] まで（字の境目で切る）。
+fn within_css_limit(css: &str) -> &str {
+    let mut end = css.len().min(MAX_CSS_BYTES);
+    while !css.is_char_boundary(end) {
+        end -= 1;
+    }
+    &css[..end]
+}
+
 /// 既定のスタイルシートを解析した結果。
 fn ua_sheet() -> std::sync::Arc<StyleSheet> {
     static SHEET: std::sync::OnceLock<std::sync::Arc<StyleSheet>> = std::sync::OnceLock::new();
@@ -2359,17 +2368,15 @@ impl StyleSheet {
             ua: Some(ua),
             ..StyleSheet::default()
         };
-        let css = if css.len() > MAX_CSS_BYTES {
-            let mut end = MAX_CSS_BYTES;
-            while !css.is_char_boundary(end) {
-                end -= 1;
-            }
-            &css[..end]
-        } else {
-            css
-        };
-        sheet.parse_into(css, Origin::Book);
+        sheet.parse_into(within_css_limit(css), Origin::Book);
         sheet
+    }
+
+    /// 解析済みの本の CSS の後ろに `css` を足す。`css` も [`StyleSheet::parse`] と同じ長さで切る。
+    /// どちらもその長さに収まれば、2 つをつないで解析した結果と同じになる。
+    pub(crate) fn appended(mut self, css: &str) -> Self {
+        self.parse_into(within_css_limit(css), Origin::Book);
+        self
     }
 
     /// 利用者のスタイルシートを解析する。読むのはスタイルの規則と、それを囲む `@media` などだけで、

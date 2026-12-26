@@ -5624,7 +5624,17 @@ impl RunShared {
         // 使う前に捨てられる。
         let keep_single =
             !(self.whole_book && book.sheet_totals.overflow(user.map(|user| &**user)));
+        // 本全体の CSS の上に章の分を重ねる本では、解析済みの本全体の写しに章の分を足す。
+        let layered = book.layered_css && matches!(css, Source::Chapter(_));
+        // 章の分が本全体の CSS と同じ文字列なら、表の上で本全体の分と同じ鍵になる。同じ規則を 2 度
+        // 並べても組んだ結果は変わらないので、本全体の分をそのまま使う。
+        if layered && css.text() == book.book_css() {
+            return self.book_sheet(book, settings);
+        }
         self.sheets.sheet(&book.sheets, css, user, keep_single, || {
+            if layered {
+                return StyleSheet::clone(&self.book_sheet(book, settings)).appended(css.text());
+            }
             let user = user.map(|user| {
                 Arc::clone(self.user_sheet.get_or_init(|| book.sheets.user_sheet(user)))
             });

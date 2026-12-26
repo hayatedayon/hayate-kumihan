@@ -302,7 +302,7 @@ fn is_external_sheet(href: &str) -> bool {
 /// depth are capped; a media query on the import wraps the
 /// expanded sheet in `@media`. `load` fetches a sheet by
 /// archive path.
-fn expand_css_imports(
+pub(super) fn expand_css_imports(
     css: &str,
     base_href: &str,
     depth: usize,

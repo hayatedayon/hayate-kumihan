@@ -1,0 +1,483 @@
+//! [`BookBuilder`] で組み立てた本。
+
+use crate::book::{BookParts, ChapterPart};
+use crate::cache::book_cache_key;
+use crate::{
+    Book, BookBuilder, BookPosition, BookWarningKind, ChapterSpec, CharOffset, Engine, ErrorKind,
+    LayoutSettings, Metadata, PageProgressionDirection, TocItem, WritingMode,
+};
+
+const LINKED: &str = "<html><head><link rel=\"stylesheet\" href=\"s.css\"/>\
+    <style>.b { text-indent: 2em }</style></head>\
+    <body><p class=\"a\">一つ目の段落。</p><p class=\"b\">二つ目の段落。</p></body></html>";
+const STYLED: &str = "<html><head><style>.b { text-indent: 2em }</style></head>\
+    <body><p class=\"a\">一つ目の段落。</p><p class=\"b\">二つ目の段落。</p></body></html>";
+const COMMON: &str = "@layer base, extra; .a { margin-left: 3em } .b { font-size: 1.5em } \
+    @layer extra { p { line-height: 2 } } @layer base { p { line-height: 3 } }";
+const SHEET: &str = ".b { font-size: 2em } @layer base { p { letter-spacing: 0.2em } }";
+
+fn settings() -> LayoutSettings {
+    LayoutSettings {
+        user_css: Some("p.a { text-align: right }".into()),
+        ..LayoutSettings::default()
+    }
+}
+
+/// 章 1 つを組んだページ。画像の番号のような、本ごとに違う値を持たない章で使う。
+fn pages(book: Book, chapter: usize) -> String {
+    pages_with(book, chapter, &settings())
+}
+
+fn pages_with(book: Book, chapter: usize, settings: &LayoutSettings) -> String {
+    let mut session = Engine::new().session(book).unwrap();
+    let layout = session.layout_chapter(chapter, settings).unwrap();
+    layout
+        .pages
+        .iter()
+        .map(|page| format!("{:?}", page.items()))
+        .collect()
+}
+
+#[test]
+fn a_chapter_reads_the_common_css_and_then_its_own_as_if_they_were_one_sheet() {
+    let built = BookBuilder::new()
+        .common_css(COMMON)
+        .stylesheet("s.css", SHEET)
+        .chapter_html("c.xhtml", LINKED)
+        .build()
+        .unwrap();
+    let joined = BookParts {
+        chapters: vec![ChapterPart {
+            href: "c.xhtml".to_string(),
+            xhtml: LINKED.to_string(),
+            linear: true,
+            ..ChapterPart::default()
+        }],
+        css: format!("{COMMON}\n"),
+        chapter_css: vec![Some(format!(
+            "{COMMON}\n{SHEET}\n.b {{ text-indent: 2em }}\n"
+        ))],
+        ..BookParts::default()
+    }
+    .into_book();
+    assert_eq!(pages(built, 0), pages(joined, 0));
+}
+
+#[test]
+fn a_style_sheet_applies_only_to_the_chapters_that_name_it() {
+    let builder = || {
+        BookBuilder::new()
+            .common_css(COMMON)
+            .chapter_html("a.xhtml", LINKED)
+            .chapter_html("b.xhtml", STYLED)
+    };
+    let with = builder().stylesheet("s.css", SHEET).build().unwrap();
+    let without = builder().build().unwrap();
+    assert!(with.warnings().is_empty());
+    assert_eq!(without.warnings().len(), 1);
+    assert_eq!(
+        without.warnings()[0].kind,
+        BookWarningKind::StyleSheetSkipped
+    );
+    assert_eq!(pages(with.clone(), 1), pages(without.clone(), 1));
+    assert_ne!(pages(with.clone(), 0), pages(without.clone(), 0));
+    // 章のシートだけが違う本は、保存したページ割りを使い回さない。
+    let changed = builder().stylesheet("s.css", ".b {}").build().unwrap();
+    assert_ne!(book_cache_key(&with), book_cache_key(&changed));
+}
+
+#[test]
+fn a_chapter_from_text_is_typeset_as_the_book_from_the_text() {
+    let text = "一行目 <そのまま>\n\n  三行目";
+    let built = BookBuilder::new()
+        .chapter(ChapterSpec::from_text("index.html", text))
+        .build()
+        .unwrap();
+    assert_eq!(
+        pages(built, 0),
+        pages(Book::from_text(text, "").unwrap(), 0)
+    );
+}
+
+/// 組み立てた本と、同じ CSS を章ごとに 1 枚へつないだ本とで、全部の章のページが同じになることを
+/// 確かめる。`chapters` は章の本文と、その章が読むシートと `<style>` の中身。
+fn assert_layered_as_joined(common: &str, sheet: &str, chapters: &[(&str, bool)]) {
+    let mut builder = BookBuilder::new()
+        .common_css(common)
+        .stylesheet("s.css", sheet);
+    let mut parts = BookParts {
+        css: format!("{common}\n"),
+        ..BookParts::default()
+    };
+    for (i, &(body, linked)) in chapters.iter().enumerate() {
+        let link = if linked {
+            "<link rel=\"stylesheet\" href=\"s.css\"/>"
+        } else {
+            ""
+        };
+        let href = format!("c{i}.xhtml");
+        let xhtml = format!("<html><head>{link}</head><body>{body}</body></html>");
+        builder = builder.chapter_html(href.as_str(), xhtml.as_str());
+        parts.chapters.push(ChapterPart {
+            href,
+            xhtml,
+            linear: true,
+            spine_index: i,
+            ..ChapterPart::default()
+        });
+        parts
+            .chapter_css
+            .push(linked.then(|| format!("{common}\n{sheet}\n")));
+    }
+    for settings in [settings(), LayoutSettings::default()] {
+        let built = builder.clone().build().unwrap();
+        let joined = parts.clone().into_book();
+        for chapter in 0..chapters.len() {
+            assert_eq!(
+                pages_with(built.clone(), chapter, &settings),
+                pages_with(joined.clone(), chapter, &settings),
+                "chapter {chapter} of {common} + {sheet}"
+            );
+        }
+    }
+}
+
+const BODY: &str = "<p class=\"a\">一つ目の段落。</p><p class=\"a b\">二つ目の段落。</p>\
+    <div class=\"c\"><p>三つ目の段落。</p></div>\
+    <svg:p xmlns:svg=\"urn:x\" class=\"b\">四つ目の段落。</svg:p>";
+
+#[test]
+fn layers_importance_namespaces_media_and_nesting_keep_their_order_across_the_two_parts() {
+    let cases = [
+        (
+            "@layer one, two; @layer two { .a { font-size: 2em } } \
+             @layer one { .a { font-size: 3em !important } }",
+            "@layer three, one; @layer one { .a { font-size: 4em } } \
+             @layer three { .a { font-size: 5em !important } } @layer two { .b { margin-left: 2em } }",
+        ),
+        (
+            ".a { margin-left: 3em !important } .b { margin-left: 1em }",
+            ".a { margin-left: 5em } .b { margin-left: 2em !important }",
+        ),
+        (
+            "@namespace x url(urn:x); x|p { font-size: 2em } p { text-indent: 1em }",
+            "@namespace y url(urn:x); y|p { margin-left: 3em } x|p { margin-top: 2em }",
+        ),
+        (
+            "@media screen { .a { font-size: 2em } } .c { & p { margin-left: 2em } }",
+            "@media print { .a { font-size: 3em } } .c { margin-left: 1em; & p { font-size: 2em } }",
+        ),
+    ];
+    for (common, sheet) in cases {
+        assert_layered_as_joined(common, sheet, &[(BODY, true)]);
+    }
+}
+
+#[test]
+fn a_sheet_with_the_text_of_the_common_css_is_typeset_as_the_two_joined() {
+    let css = ".a { font-size: 2em } @layer l { .b { margin-left: 2em } }";
+    assert_layered_as_joined(css, css, &[(BODY, true), (BODY, false)]);
+}
+
+#[test]
+fn the_common_css_is_parsed_once_for_the_chapters() {
+    let linked = "<html><head><link rel=\"stylesheet\" href=\"s.css\"/></head>\
+        <body><p>一</p></body></html>";
+    let book = BookBuilder::new()
+        .common_css(COMMON)
+        .stylesheet("s.css", SHEET)
+        .chapter_html("a.xhtml", linked)
+        .chapter_html("b.xhtml", "<html><body><p>二</p></body></html>")
+        .chapter_html("c.xhtml", linked)
+        .build()
+        .unwrap();
+    let mut session = Engine::new().session(book).unwrap();
+    session.layout(&LayoutSettings::default()).unwrap();
+    // 共通の CSS と、シートを読む章の分の 2 枚。
+    assert_eq!(session.book().sheets.parsed(), 2);
+}
+
+#[test]
+fn the_sheets_of_a_chapter_are_read_up_to_four_mebibytes() {
+    let build = |tail: &str| {
+        let sheet = format!("{}{tail}", " ".repeat(4 * 1024 * 1024));
+        BookBuilder::new()
+            .common_css(".b { margin-left: 2em }")
+            .stylesheet("s.css", sheet)
+            .chapter_html("c.xhtml", LINKED)
+            .build()
+            .unwrap()
+    };
+    assert_eq!(
+        pages(build(".a { font-size: 3em }"), 0),
+        pages(build(""), 0)
+    );
+}
+
+#[test]
+fn the_language_and_the_title_that_were_named_come_before_the_metadata() {
+    let mut metadata = Metadata::default();
+    metadata.titles.push("B".to_string());
+    metadata.language = Some("ja".to_string());
+    let book = BookBuilder::new()
+        .title("A")
+        .language("zh-TW")
+        .metadata(metadata.clone())
+        .build()
+        .unwrap();
+    assert_eq!(book.title, "A");
+    assert_eq!(book.metadata.titles, ["A", "B"]);
+    assert_eq!(book.metadata.language.as_deref(), Some("zh-TW"));
+    assert_eq!(book.metadata.languages, ["zh-TW"]);
+
+    let book = BookBuilder::new().metadata(metadata).build().unwrap();
+    assert_eq!(book.title, "B");
+    assert_eq!(book.metadata.language.as_deref(), Some("ja"));
+}
+
+#[test]
+fn a_style_sheet_that_no_chapter_reads_is_reported() {
+    let link = "<html><head><link rel=\"stylesheet\" href=\"css/a.css\"/></head><body/></html>";
+    let book = BookBuilder::new()
+        .common_css("@import url(more.css);")
+        .stylesheet("css/a.css", "@import url(b.css);")
+        .stylesheet(
+            "css/b.css",
+            "@FONT-FACE { font-family: F; src: url(../fonts/a.ttf) }",
+        )
+        .stylesheet("css/c.css", "p {}")
+        .font("fonts/a.ttf", vec![0])
+        .chapter_html("c.xhtml", link)
+        .build()
+        .unwrap();
+    let mut warnings: Vec<_> = book
+        .warnings()
+        .iter()
+        .map(|w| (w.kind, w.href.as_deref()))
+        .collect();
+    warnings.sort_by_key(|w| w.1);
+    assert_eq!(
+        warnings,
+        [
+            (BookWarningKind::UnusedResource, Some("css/c.css")),
+            (BookWarningKind::StyleSheetSkipped, Some("more.css")),
+        ]
+    );
+}
+
+#[test]
+fn an_error_names_the_path_it_is_about() {
+    for builder in [
+        BookBuilder::new()
+            .image("dup/x", vec![0])
+            .image("dup/x", vec![0]),
+        BookBuilder::new()
+            .font("dup/x", vec![0])
+            .font("dup/x", vec![0]),
+        BookBuilder::new()
+            .stylesheet("dup/x", "")
+            .stylesheet("dup/x", ""),
+        BookBuilder::new()
+            .chapter_html("dup/x", "")
+            .chapter_html("dup/x", ""),
+        BookBuilder::new().cover("dup/x"),
+        BookBuilder::new().image_page("dup/x"),
+    ] {
+        let error = builder.build().unwrap_err();
+        assert!(error.to_string().contains("dup/x"), "{error}");
+    }
+}
+
+#[test]
+fn one_image_can_be_shown_on_several_pages() {
+    let book = BookBuilder::new()
+        .image("blank.png", vec![0])
+        .image_page("blank.png")
+        .image_page("blank.png")
+        .build()
+        .unwrap();
+    let pages: Vec<_> = book
+        .fixed_layout_pages
+        .iter()
+        .map(|page| (page.spine_index, page.href.as_str()))
+        .collect();
+    assert_eq!(pages, [(0, "blank.png"), (1, "blank.png")]);
+}
+
+#[test]
+fn a_font_of_another_length_changes_the_key_of_saved_pages() {
+    let key =
+        |bytes: Vec<u8>| book_cache_key(&BookBuilder::new().font("a.ttf", bytes).build().unwrap());
+    assert_ne!(key(vec![0]), key(vec![0, 0]));
+}
+
+#[test]
+fn positions_search_and_speech_work_on_a_built_book() {
+    let book = BookBuilder::new()
+        .language("ja")
+        .chapter_html("a.xhtml", "<html><body><p>始めの章。</p></body></html>")
+        .chapter(
+            ChapterSpec::new(
+                "b.xhtml",
+                "<html><body><p>前の文。</p><p id=\"t\">探す言葉の文。</p></body></html>",
+            )
+            .with_idref("second"),
+        )
+        .toc_entry(TocItem::new("始め", "a.xhtml"))
+        .toc_entry(TocItem::new("言葉", "b.xhtml#t"))
+        .build()
+        .unwrap();
+    let hits = crate::search_book(&book, "言葉", &Default::default()).unwrap();
+    assert_eq!(hits.len(), 1);
+    let found = hits[0].range;
+    assert_eq!(found.chapter_index(), 1);
+    let at = BookPosition::new(1, found.range().start());
+    assert_eq!(
+        crate::contents::toc_entry_at(&book, at).unwrap().label,
+        "言葉"
+    );
+    for position in [BookPosition::new(0, CharOffset::new(2)), at] {
+        let cfi = book.cfi_for_position(position).unwrap();
+        assert_eq!(book.resolve_cfi(&cfi).unwrap(), position, "{cfi}");
+    }
+    let spoken = crate::speech::speech_segments(&book, 1, &Default::default());
+    assert_eq!(spoken.len(), 2);
+    assert_eq!(spoken[1].language.as_deref(), Some("ja"));
+}
+
+#[test]
+fn entries_lead_to_chapters_and_the_others_are_reported() {
+    let book = BookBuilder::new()
+        .title("題")
+        .chapter_html(
+            "text/1.xhtml",
+            "<html><body><p>前</p><p id=\"a\">後</p></body></html>",
+        )
+        .toc_entry(TocItem::new("後", "text/1.xhtml#a"))
+        .landmark(TocItem::new("本文", "text/1.xhtml").with_epub_type("bodymatter"))
+        .page_list_entry(TocItem::new("9", "text/2.xhtml").with_level(1))
+        .build()
+        .unwrap();
+    assert_eq!(book.toc[0].chapter_index, Some(0));
+    assert!(book.toc[0].char_offset.is_some_and(|at| at.get() > 0));
+    assert_eq!(book.landmarks[0].epub_type.as_deref(), Some("bodymatter"));
+    assert_eq!(book.page_list[0].chapter_index, None);
+    assert_eq!(book.warnings().len(), 1);
+    assert_eq!(book.warnings()[0].kind, BookWarningKind::TocTargetMissing);
+    assert_eq!(book.metadata.titles, ["題"]);
+    assert_eq!(book.info().format(), None);
+}
+
+#[test]
+fn a_font_that_no_font_face_names_is_reported() {
+    let face = "@font-face { font-family: F; src: url(fonts/a.ttf) }";
+    let style = format!(
+        "<html><head><style>{}</style></head><body/></html>",
+        face.replace("a.ttf", "b.ttf")
+    );
+    let book = BookBuilder::new()
+        .common_css(face)
+        .font("fonts/a.ttf", vec![0])
+        .font("fonts/b.ttf", vec![0])
+        .chapter_html("c.xhtml", style)
+        .build()
+        .unwrap();
+    let unused: Vec<_> = book
+        .warnings()
+        .iter()
+        .filter(|w| w.kind == BookWarningKind::UnusedResource)
+        .map(|w| w.href.as_deref())
+        .collect();
+    assert_eq!(unused, [Some("fonts/b.ttf")]);
+}
+
+#[test]
+fn the_writing_mode_is_read_from_the_css_unless_it_is_given() {
+    let vertical = || BookBuilder::new().common_css("html { writing-mode: vertical-rl }");
+    assert!(vertical().build().unwrap().vertical);
+    let given = vertical()
+        .writing_mode(WritingMode::Horizontal)
+        .build()
+        .unwrap();
+    assert!(!given.vertical);
+    assert!(!BookBuilder::new().build().unwrap().vertical);
+}
+
+#[test]
+fn parts_that_do_not_fit_together_are_refused() {
+    let page = "<html><body/></html>";
+    let cases = [
+        BookBuilder::new()
+            .chapter_html("a", page)
+            .chapter_html("./a", page),
+        BookBuilder::new().image("a", vec![0]).image("a", vec![0]),
+        BookBuilder::new().font("a", vec![0]).font("a", vec![0]),
+        BookBuilder::new().stylesheet("a", "").stylesheet("a", ""),
+        BookBuilder::new().cover("a"),
+        BookBuilder::new().image_page("a"),
+        BookBuilder::new()
+            .chapter_html("c", page)
+            .image("a", vec![0])
+            .image_page("a"),
+    ];
+    for builder in cases {
+        let described = format!("{builder:?}");
+        let error = builder.build().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{described}");
+    }
+    let mut many = BookBuilder::new();
+    for i in 0..=crate::book::MAX_CHAPTERS {
+        many = many.chapter_html(format!("{i}"), "");
+    }
+    assert_eq!(many.build().unwrap_err().kind(), ErrorKind::LimitExceeded);
+}
+
+#[test]
+fn debug_shows_sizes_and_not_contents() {
+    let builder = BookBuilder::new()
+        .chapter_html("c", "secret-text")
+        .common_css("secret-css")
+        .image("i", b"secret-image".to_vec());
+    let shown = format!("{builder:?} {:?}", ChapterSpec::new("c", "secret-text"));
+    assert!(!shown.contains("secret"), "{shown}");
+    assert!(shown.contains("image_bytes: 12"), "{shown}");
+}
+
+#[cfg(feature = "comic")]
+#[test]
+fn image_pages_make_the_book_a_comic_archive_of_them_makes() {
+    // 画素の数だけを読む PNG の頭。
+    let png = |width: u32, height: u32| {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes.extend([8, 2, 0, 0, 0]);
+        bytes
+    };
+    let entries = vec![
+        ("1.png".to_string(), png(60, 80)),
+        ("2.png".to_string(), png(80, 60)),
+        // 大きさの読めない画像も、同じようにページになる。
+        ("3.png".to_string(), vec![0]),
+    ];
+    let mut builder = BookBuilder::new().page_progression(PageProgressionDirection::Rtl);
+    for (name, bytes) in &entries {
+        builder = builder.image(name.as_str(), bytes.clone()).image_page(name);
+    }
+    let built = builder.build().unwrap();
+    let comic = crate::comic::comic_book(
+        std::path::Path::new("x.cbz"),
+        "application/x-cbz",
+        entries,
+        None,
+        Default::default(),
+    )
+    .unwrap()
+    .into_book();
+    assert_eq!(built.fixed_layout_pages, comic.fixed_layout_pages);
+    assert_eq!(built.fixed_layout, comic.fixed_layout);
+    assert_eq!(built.rendition, comic.rendition);
+    assert_eq!(built.cover, comic.cover);
+    assert_eq!(built.vertical, comic.vertical);
+    assert_eq!(built.page_progression, comic.page_progression);
+}

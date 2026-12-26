@@ -44,12 +44,8 @@ pub(crate) fn parse_html_book(html: &str, title_hint: &str) -> Result<BookParts>
     crate::book::guard(|| Ok(html_book(html, title_hint)))
 }
 
-/// 普通の文字列を、字をそのまま本文にした 1 章の本にする。
-///
-/// 段落は 1 つで、改行は `<br/>`。行ごとに `<p>` に分けると、空の `<p>` は高さも本文の字も
-/// 持たないので、空行が消える。`html_book` を通さないのは、本文に書かれた `vertical-rl` の
-/// ような語で縦書きにしないため。
-pub(crate) fn text_book(text: &str, title_hint: &str) -> Book {
+/// 素の文字列を、1 章の XHTML にする。
+pub(crate) fn text_xhtml(title: &str, text: &str) -> String {
     // 本文の写しを作らず、1 回のなめで章の XHTML の中身を書く。
     let mut body = String::with_capacity(text.len() + 64);
     body.push_str(
@@ -64,9 +60,19 @@ pub(crate) fn text_book(text: &str, title_hint: &str) -> Book {
         }
     }
     body.push_str("</pre>");
+    wrap_xhtml(title, &body)
+}
+
+/// 普通の文字列を、字をそのまま本文にした 1 章の本にする。
+///
+/// 段落は 1 つで、改行は `<br/>`。行ごとに `<p>` に分けると、空の `<p>` は高さも本文の字も
+/// 持たないので、空行が消える。`html_book` を通さないのは、本文に書かれた `vertical-rl` の
+/// ような語で縦書きにしないため。
+pub(crate) fn text_book(text: &str, title_hint: &str) -> Book {
+    let xhtml = text_xhtml(title_hint, text);
     Book {
         title: title_hint.to_string(),
-        chapters: vec![chapter("index.html", wrap_xhtml(title_hint, &body), 0)],
+        chapters: vec![chapter("index.html", xhtml, 0)],
         page_progression: PageProgressionDirection::Ltr,
         metadata: Metadata {
             titles: vec![title_hint.to_string()],

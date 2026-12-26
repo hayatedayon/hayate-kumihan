@@ -196,6 +196,8 @@ mod blank_line_tests;
 mod blank_range_tests;
 pub mod book;
 #[cfg(test)]
+mod book_builder_tests;
+#[cfg(test)]
 mod box_paint_tests;
 #[cfg(test)]
 mod break_style_tests;
@@ -604,7 +606,8 @@ mod word_join_tests;
 // else is reached through its module (`hayate_kumihan::reading::spread_layout`,
 // `contents::book_links`, ...).
 pub use book::{
-    Book, BookWarning, BookWarningKind, Chapter, Metadata, NonLinear, OpenOptions, TocEntry,
+    Book, BookBuilder, BookWarning, BookWarningKind, Chapter, ChapterSpec, Metadata, NonLinear,
+    OpenOptions, TocEntry, TocItem,
 };
 pub use cfi::{CfiMatch, CfiResolution, ChapterCfi};
 pub use color::Color;

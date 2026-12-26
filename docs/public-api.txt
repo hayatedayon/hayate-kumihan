@@ -35,6 +35,27 @@ Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertic
     .chapter_cfi:fn(self: &Self, chapter_index: usize) -> Result<ChapterCfi<'_>>
     .cover_thumbnail_png:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Option<Vec<u8>>>
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
+BookBuilder | struct | {  ..private }
+    traits: Clone, Debug, Default
+    auto: Send, Sync, Unpin
+    .new:fn() -> Self
+    .title:fn<impl Into<String>>(self: Self, title: impl Into) -> Self
+    .metadata:fn(self: Self, metadata: Metadata) -> Self
+    .language:fn<impl Into<String>>(self: Self, language: impl Into) -> Self
+    .chapter:fn(self: Self, chapter: ChapterSpec) -> Self
+    .chapter_html:fn<impl Into<String>, impl Into<String>>(self: Self, href: impl Into, xhtml: impl Into) -> Self
+    .common_css:fn<impl Into<String>>(self: Self, css: impl Into) -> Self
+    .stylesheet:fn<impl Into<String>, impl Into<String>>(self: Self, path: impl Into, css: impl Into) -> Self
+    .image:fn<impl Into<String>, impl Into<Arc<[u8]>>>(self: Self, href: impl Into, bytes: impl Into) -> Self
+    .image_page:fn<impl Into<String>>(self: Self, href: impl Into) -> Self
+    .font:fn<impl Into<String>, impl Into<Arc<[u8]>>>(self: Self, href: impl Into, bytes: impl Into) -> Self
+    .cover:fn<impl Into<String>>(self: Self, href: impl Into) -> Self
+    .toc_entry:fn(self: Self, item: TocItem) -> Self
+    .landmark:fn(self: Self, item: TocItem) -> Self
+    .page_list_entry:fn(self: Self, item: TocItem) -> Self
+    .writing_mode:fn(self: Self, mode: WritingMode) -> Self
+    .page_progression:fn(self: Self, direction: PageProgressionDirection) -> Self
+    .build:fn(self: Self) -> Result<Book>
 BookFingerprint | struct | {  ..private }
     traits: Clone, Copy, Debug, Display, Eq, FromStr, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -103,7 +124,7 @@ BookSession | struct | {  ..private }
 BookWarning | struct [non_exhaustive] | { kind: BookWarningKind, href: Option<String> }
     traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-BookWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterMissing, ResourceMissing, ResourceUnreadable, ResourceUnsupported, StyleSheetSkipped, TocUnreadable, TocTargetMissing, AnnotationIgnored, MoreWarnings }
+BookWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterMissing, ResourceMissing, ResourceUnreadable, ResourceUnsupported, StyleSheetSkipped, TocUnreadable, TocTargetMissing, AnnotationIgnored, UnusedResource, MoreWarnings }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 CacheError | enum [non_exhaustive] | { Invalid(String), UnsupportedVersion(u32), Stale(StaleReason), ChapterOutOfRange(usize), ChapterConflict(usize), Incomplete, TooManyPages }
@@ -157,6 +178,13 @@ ChapterRange | struct | {  ..private }
     .is_empty:fn(self: &Self) -> bool
     .contains:fn(self: &Self, position: BookPosition) -> bool
     .intersects:fn(self: &Self, other: ChapterRange) -> bool
+ChapterSpec | struct | {  ..private }
+    traits: Clone, Debug
+    auto: Send, Sync, Unpin
+    .new:fn<impl Into<String>, impl Into<String>>(href: impl Into, xhtml: impl Into) -> Self
+    .from_text:fn<impl Into<String>>(href: impl Into, text: &str) -> Self
+    .with_linear:fn(self: Self, linear: bool) -> Self
+    .with_idref:fn<impl Into<String>>(self: Self, idref: impl Into) -> Self
 CharOffset | struct | (_)
     traits: Add, AddAssign, Clone, Copy, Debug, Default, Display, Eq, From, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -791,6 +819,12 @@ TextStroke | struct [non_exhaustive] | { width: f32, color: Color, order: Stroke
 TocEntry | struct [non_exhaustive] | { label: String, href: String, fragment: Option<String>, level: usize, chapter_index: Option<usize>, char_offset: Option<CharOffset>, epub_type: Option<String> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+TocItem | struct | {  ..private }
+    traits: Clone, Debug
+    auto: Send, Sync, Unpin
+    .new:fn<impl Into<String>, impl Into<String>>(label: impl Into, href: impl Into) -> Self
+    .with_level:fn(self: Self, level: usize) -> Self
+    .with_epub_type:fn<impl Into<String>>(self: Self, epub_type: impl Into) -> Self
 Transform | struct | (pub [f32; 6])
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -852,15 +886,43 @@ book::Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, 
     .chapter_cfi:fn(self: &Self, chapter_index: usize) -> Result<ChapterCfi<'_>>
     .cover_thumbnail_png:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Option<Vec<u8>>>
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
+book::BookBuilder | struct | {  ..private }
+    traits: Clone, Debug, Default
+    auto: Send, Sync, Unpin
+    .new:fn() -> Self
+    .title:fn<impl Into<String>>(self: Self, title: impl Into) -> Self
+    .metadata:fn(self: Self, metadata: Metadata) -> Self
+    .language:fn<impl Into<String>>(self: Self, language: impl Into) -> Self
+    .chapter:fn(self: Self, chapter: ChapterSpec) -> Self
+    .chapter_html:fn<impl Into<String>, impl Into<String>>(self: Self, href: impl Into, xhtml: impl Into) -> Self
+    .common_css:fn<impl Into<String>>(self: Self, css: impl Into) -> Self
+    .stylesheet:fn<impl Into<String>, impl Into<String>>(self: Self, path: impl Into, css: impl Into) -> Self
+    .image:fn<impl Into<String>, impl Into<Arc<[u8]>>>(self: Self, href: impl Into, bytes: impl Into) -> Self
+    .image_page:fn<impl Into<String>>(self: Self, href: impl Into) -> Self
+    .font:fn<impl Into<String>, impl Into<Arc<[u8]>>>(self: Self, href: impl Into, bytes: impl Into) -> Self
+    .cover:fn<impl Into<String>>(self: Self, href: impl Into) -> Self
+    .toc_entry:fn(self: Self, item: TocItem) -> Self
+    .landmark:fn(self: Self, item: TocItem) -> Self
+    .page_list_entry:fn(self: Self, item: TocItem) -> Self
+    .writing_mode:fn(self: Self, mode: WritingMode) -> Self
+    .page_progression:fn(self: Self, direction: PageProgressionDirection) -> Self
+    .build:fn(self: Self) -> Result<Book>
 book::BookWarning | struct [non_exhaustive] | { kind: BookWarningKind, href: Option<String> }
     traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-book::BookWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterMissing, ResourceMissing, ResourceUnreadable, ResourceUnsupported, StyleSheetSkipped, TocUnreadable, TocTargetMissing, AnnotationIgnored, MoreWarnings }
+book::BookWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterMissing, ResourceMissing, ResourceUnreadable, ResourceUnsupported, StyleSheetSkipped, TocUnreadable, TocTargetMissing, AnnotationIgnored, UnusedResource, MoreWarnings }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 book::Chapter | struct [non_exhaustive] | { href: String, xhtml: String, linear: bool, spine_index: usize, idref: Option<String>, itemref_id: Option<String>, semantic_types: Vec<String> ..private }
     traits: Clone, Debug, Default
     auto: Send, Sync, Unpin
+book::ChapterSpec | struct | {  ..private }
+    traits: Clone, Debug
+    auto: Send, Sync, Unpin
+    .new:fn<impl Into<String>, impl Into<String>>(href: impl Into, xhtml: impl Into) -> Self
+    .from_text:fn<impl Into<String>>(href: impl Into, text: &str) -> Self
+    .with_linear:fn(self: Self, linear: bool) -> Self
+    .with_idref:fn<impl Into<String>>(self: Self, idref: impl Into) -> Self
 book::Cover | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -940,6 +1002,12 @@ book::SemanticEntry | struct [non_exhaustive] | { types: Vec<String>, tag: Strin
 book::TocEntry | struct [non_exhaustive] | { label: String, href: String, fragment: Option<String>, level: usize, chapter_index: Option<usize>, char_offset: Option<CharOffset>, epub_type: Option<String> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+book::TocItem | struct | {  ..private }
+    traits: Clone, Debug
+    auto: Send, Sync, Unpin
+    .new:fn<impl Into<String>, impl Into<String>>(label: impl Into, href: impl Into) -> Self
+    .with_level:fn(self: Self, level: usize) -> Self
+    .with_epub_type:fn<impl Into<String>>(self: Self, epub_type: impl Into) -> Self
 book::chapter_plain_text | function | fn(chapter: &Chapter) -> String
 cache | mod | 
 cache::CacheError | enum [non_exhaustive] | { Invalid(String), UnsupportedVersion(u32), Stale(StaleReason), ChapterOutOfRange(usize), ChapterConflict(usize), Incomplete, TooManyPages }

@@ -283,6 +283,14 @@ pub(crate) fn book_cache_key(book: &Book) -> u64 {
         h.bool(chapter.linear());
     }
     h.str(book.book_css());
+    // 組み立てた本の章のシートは、本全体の CSS にも章の本文にも入らないので、ここで書く。
+    if book.layered_css {
+        h.str("built-book");
+        for (href, css) in book.css_files() {
+            h.str(href);
+            h.str(css);
+        }
+    }
     h.bool(book.is_vertical());
     // 本の言語が決める漢字の字体の地域。言語の札そのものでなく決めた地域を書くので、同じ地域に
     // なる札どうしは鍵が同じになる。決められない本（言語なしを含む）は何も書かず、前の鍵のまま。
@@ -301,6 +309,24 @@ pub(crate) fn book_cache_key(book: &Book) -> u64 {
     for href in hrefs {
         h.str(href);
         h.usize(book.image(href).map_or(0, |bytes| bytes.len()));
+    }
+    // 字体を差し替えると行の折り返しが変わる。字体の無い本の鍵には何も足さない。
+    let mut fonts: Vec<&str> = book.font_hrefs().collect();
+    fonts.sort_unstable();
+    for href in fonts {
+        h.str("font");
+        h.str(href);
+        // 読めない字体は、長さとしてありえない値を書く。
+        let Ok(Some(bytes)) = book.font_bytes(href) else {
+            h.usize(usize::MAX);
+            continue;
+        };
+        h.usize(bytes.len());
+        // 組み立てた本は同じ名前と長さで字体を差し替えられる。初めと終わりの 64 KiB ずつを読む。
+        // 字体の表の一覧は初めにあり、表ごとの検査値を持つ。
+        if book.layered_css {
+            h.str(&crate::BookFingerprint::of_bytes(&bytes).to_string());
+        }
     }
     h.finish()
 }
@@ -521,10 +547,11 @@ impl PaginationCache {
     /// when the white space directly inside tables stopped being text and the
     /// white space at the end of a table cell stopped counting towards the width of
     /// its column,
-    /// and when formulas with an `alttext` began to be typeset as formulas and rows with a tall
-    /// formula began to be made taller, which moves page boundaries, and when the glyphs of a
+    /// when formulas with an `alttext` began to be typeset as formulas and rows with a tall
+    /// formula began to be made taller, which moves page boundaries, when the glyphs of a
     /// formula began to carry the offsets of the characters they come from, which moves the
-    /// ranges of pages that hold formulas.
+    /// ranges of pages that hold formulas,
+    /// and when the fonts of a book entered the book key.
     pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its

@@ -103,7 +103,16 @@ impl CssText {
     }
 
     /// 章ごとの CSS を、同じ中身は 1 つにまとめる。
-    pub(crate) fn shared(texts: Vec<Option<String>>) -> Vec<Option<Arc<CssText>>> {
+    /// `under` は章の解析結果が一緒に持つ CSS（無ければ空）で、大きさの見積もりに足す。
+    pub(crate) fn shared_over(
+        texts: Vec<Option<String>>,
+        under: &str,
+    ) -> Vec<Option<Arc<CssText>>> {
+        let under = if under.is_empty() {
+            0
+        } else {
+            parsed_cost(under)
+        };
         let mut count: HashMap<&str, usize> = HashMap::new();
         for text in texts.iter().flatten() {
             *count.entry(text).or_default() += 1;
@@ -113,9 +122,11 @@ impl CssText {
             .iter()
             .map(|text| {
                 let text = text.as_deref()?;
-                let one = made
-                    .entry(text)
-                    .or_insert_with(|| Arc::new(Self::new(text, count[text] > 1)));
+                let one = made.entry(text).or_insert_with(|| {
+                    let mut css = Self::new(text, count[text] > 1);
+                    css.cost = css.cost.saturating_add(under);
+                    Arc::new(css)
+                });
                 Some(Arc::clone(one))
             })
             .collect()
@@ -444,7 +455,7 @@ mod tests {
     }
 
     fn chapters(texts: &[&str]) -> Vec<Arc<CssText>> {
-        CssText::shared(texts.iter().map(|t| Some((*t).to_string())).collect())
+        CssText::shared_over(texts.iter().map(|t| Some((*t).to_string())).collect(), "")
             .into_iter()
             .flatten()
             .collect()

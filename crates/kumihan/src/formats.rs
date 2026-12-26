@@ -858,6 +858,7 @@ mod webpub;
 #[cfg(feature = "aozora")]
 mod zip_book;
 
+pub(crate) use self::common::chapter;
 #[cfg(test)]
 pub(crate) use self::common::percent_decode;
 #[cfg_attr(not(feature = "full"), allow(dead_code, unused_imports))]
@@ -883,7 +884,7 @@ pub(crate) use self::palmdoc::open_pdb;
 #[cfg(feature = "mobi")]
 pub(crate) use self::palmdoc::parse_pdb_book;
 pub(crate) use self::single_html::parse_html_book;
-pub(crate) use self::single_html::{html_book, text_book};
+pub(crate) use self::single_html::{html_book, text_book, text_xhtml};
 #[allow(unused_imports)]
 pub use self::stub::*;
 #[cfg(feature = "aozora")]

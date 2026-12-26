@@ -128,6 +128,28 @@ The checking CLI enables `full`, so it opens every format.
 To typeset HTML or plain text as a single page, call `Engine::layout_html` or `Engine::layout_text` without opening a book.
 The returned page belongs to no book, so when you need selection or text positions, make a book and a session as before.
 
+To make a book from the XHTML of chapters or from image pages without opening a file, use `BookBuilder`.
+The CSS given to `common_css` applies to every chapter, and a style sheet added with `stylesheet` applies only to the chapters that load its path.
+
+```rust
+use hayate_kumihan::{BookBuilder, Engine, LayoutSettings, TocItem};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let chapter = "<html><body><h1 id=\"start\">Start</h1><p>Text.</p></body></html>";
+    let book = BookBuilder::new()
+        .title("Guide")
+        .language("en")
+        .common_css("body { line-height: 1.8 }")
+        .chapter_html("1.xhtml", chapter)
+        .toc_entry(TocItem::new("Start", "1.xhtml#start"))
+        .build()?;
+    let mut session = Engine::new().session(book)?;
+    let pages = session.layout(&LayoutSettings::default())?.pages;
+    println!("{} pages", pages.len());
+    Ok(())
+}
+```
+
 The lines of a laid-out page are read in order with `Page::lines`, and from a point or a position in the book `line_at_point` and `line_of` find a line and `caret_rect` the place to draw a caret.
 Inside a ligature such as `fi` the caret stands between the letters, and the character under a point and a selected range are taken letter by letter.
 These are for a screen that shows a book: there is nothing for editing text (inserting or deleting characters, or laying out again only the part that changed).

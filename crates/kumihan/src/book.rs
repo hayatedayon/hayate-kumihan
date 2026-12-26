@@ -71,8 +71,9 @@ pub(crate) fn guarded_default<T: Default>(f: impl FnOnce() -> T) -> T {
 #[cfg(test)]
 pub(crate) mod fault;
 
-#[cfg(feature = "epub")]
+mod builder;
 pub(crate) mod prepare;
+pub use builder::{BookBuilder, ChapterSpec, TocItem};
 
 /// How chapters whose spine `linear` attribute is `"no"`
 /// (notes, answers, ...) take part in the reading flow.
@@ -258,6 +259,9 @@ pub struct Book {
     pub(crate) chapter_css: Vec<Option<Arc<CssText>>>,
     /// 解析した CSS の控え。鍵は中身なので、本の写しは分け合う。
     pub(crate) sheets: Arc<SheetCache>,
+    /// [`BookBuilder`] で組み立てた本。章の CSS（`chapter_css`）は章の分だけで、本全体の CSS の上に
+    /// 重ねて解析する。
+    pub(crate) layered_css: bool,
     /// 章の CSS の本数と大きさの見積もり。全部の章を組むときに、本の表に入りきるかを見る。
     pub(crate) sheet_totals: SheetTotals,
     /// Font resources keyed by archive path: TTF/OTF/TTC bytes, or WOFF/WOFF2
@@ -356,6 +360,8 @@ pub(crate) struct BookParts {
     pub(crate) css: String,
     pub(crate) css_files: Vec<(String, String)>,
     pub(crate) chapter_css: Vec<Option<String>>,
+    /// [`BookBuilder`] で組み立てた本。章の CSS は章の分だけを持ち、本全体の CSS の上に重ねて解析する。
+    pub(crate) layered_css: bool,
     pub(crate) fonts: HashMap<String, Arc<Vec<u8>>>,
     pub(crate) images: HashMap<String, Arc<[u8]>>,
     pub(crate) toc: Vec<TocEntry>,
@@ -403,6 +409,7 @@ impl BookParts {
             css,
             css_files,
             chapter_css,
+            layered_css,
             fonts,
             images,
             toc,
@@ -423,7 +430,8 @@ impl BookParts {
             format,
             protection,
         } = self;
-        let chapter_css = CssText::shared(chapter_css);
+        let under = if layered_css { css.as_str() } else { "" };
+        let chapter_css = CssText::shared_over(chapter_css, under);
         let sheet_totals = SheetTotals::of(&chapter_css, &css);
         Book {
             text_lengths: TextLengths::default(),
@@ -438,6 +446,7 @@ impl BookParts {
             css,
             css_files,
             chapter_css,
+            layered_css,
             fonts,
             images,
             data_images: Default::default(),
@@ -664,6 +673,7 @@ impl std::fmt::Display for BookWarning {
             BookWarningKind::TocUnreadable => "table of contents could not be read",
             BookWarningKind::TocTargetMissing => "entry of the contents leads nowhere",
             BookWarningKind::AnnotationIgnored => "annotation not understood",
+            BookWarningKind::UnusedResource => "resource that nothing uses",
             BookWarningKind::MoreWarnings => "there were more warnings than are kept",
         })?;
         match &self.href {
@@ -707,6 +717,10 @@ pub enum BookWarningKind {
     /// An annotation of an Aozora Bunko text was not understood, and has no
     /// effect.
     AnnotationIgnored,
+    /// A font given to [`BookBuilder::font`] that no `@font-face` rule names,
+    /// or a style sheet given to [`BookBuilder::stylesheet`] that no chapter
+    /// reads.
+    UnusedResource,
     /// More was left out than the list holds. It is the last warning.
     MoreWarnings,
 }

@@ -128,6 +128,28 @@ feature を足していない形式を開こうとすると、feature の名前�
 HTML や普通の文字列を 1 枚に組むだけなら、本を開かずに `Engine::layout_html` か `Engine::layout_text` を呼べます。
 返るページはどの本にも属さないので、選択や位置の扱いが要るときは、これまでどおり本とセッションを作ってください。
 
+ファイルを開かずに、章の XHTML や画像のページから本を作るときは、`BookBuilder` を使います。
+`common_css` で渡した CSS は全部の章に掛かり、`stylesheet` で足した CSS は、そのパスを読み込む章にだけ掛かります。
+
+```rust
+use hayate_kumihan::{BookBuilder, Engine, LayoutSettings, TocItem};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let chapter = "<html><body><h1 id=\"start\">はじめに</h1><p>本文です。</p></body></html>";
+    let book = BookBuilder::new()
+        .title("手引き")
+        .language("ja")
+        .common_css("body { line-height: 1.8 }")
+        .chapter_html("1.xhtml", chapter)
+        .toc_entry(TocItem::new("はじめに", "1.xhtml#start"))
+        .build()?;
+    let mut session = Engine::new().session(book)?;
+    let pages = session.layout(&LayoutSettings::default())?.pages;
+    println!("{} pages", pages.len());
+    Ok(())
+}
+```
+
 組んだページの行は `Page::lines` で順に読め、点や本の中の位置からは `line_at_point`・`line_of` で行を、`caret_rect` でキャレットを描く場所を引けます。
 `fi` のような合字の中でも、字の間にキャレットが立ち、点の下の字や選んだ範囲は 1 字ずつ扱えます。
 これらは読む画面のための口で、文章を編集する機能（字の挿入や削除、直した所だけの組み直し）はありません。
