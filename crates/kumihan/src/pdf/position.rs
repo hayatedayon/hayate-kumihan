@@ -798,6 +798,24 @@ impl Positions {
                 && usable(&state.ctm)
         });
         let drawable = settled && usable(&[advance, low, high, self.text[4], self.text[5]]);
+        // 大半の字はここ: 開いている横書きの続きに、1 字を足す。続きは字を描く文字列 1 つの中で
+        // しか開いていないので、字の枠の両端は変わらない。
+        if let Some(open) = &mut self.open {
+            if drawable
+                && chars == 1
+                && !vertical
+                && !open.run.vertical
+                && self.page.ends.len() < MAX_PAGE_CHARS
+                && self.page.runs.len() < MAX_PAGE_RUNS
+            {
+                open.run.approximate |= approximate;
+                open.pen += advance;
+                self.page.ends.push(open.pen as f32);
+                open.run.chars += 1;
+                self.advance(false, advance);
+                return;
+            }
+        }
         if !drawable {
             self.close_run();
         } else if chars > 0 || self.open.is_some() {
@@ -1067,70 +1085,171 @@ impl PageText {
 
     /// `line` 行目の字ごとの場所を、画像の上の割合にして、行の中の順に渡す。
     /// 場所の無い字は渡さない。
+    #[cfg(test)]
     pub(super) fn each_cell(
         &self,
         line: usize,
         image: &Placement,
         mut each: impl FnMut(usize, Cell),
     ) {
-        let Some(line) = self.lines.get(line) else {
+        for run in self.line_runs(line) {
+            self.run_cells(run, image, &mut each);
+        }
+    }
+
+    /// `line` 行目の続き。
+    pub(super) fn line_runs(&self, line: usize) -> &[Run] {
+        self.lines
+            .get(line)
+            .map_or(&[], |line| &self.runs[line.runs.clone()])
+    }
+
+    fn ends_of(&self, run: &Run) -> &[f32] {
+        &self.ends[run.ends_at as usize..(run.ends_at + run.chars) as usize]
+    }
+
+    /// 続き 1 つの [`PageText::each_cell`]。
+    pub(super) fn run_cells(
+        &self,
+        run: &Run,
+        image: &Placement,
+        mut each: impl FnMut(usize, Cell),
+    ) {
+        let m = &run.matrix;
+        if determinant(m).abs() < 1e-9 || !m.iter().all(|v| v.is_finite()) {
             return;
+        }
+        // 字の空間から画像の割合への変形。続きの中の字は同じ変形を使う。
+        let [ux, vx, uy, vy, u0, v0] = matrix_compose(&image.ratio, m);
+        // 進む向きと直角の向きに 1 進むと動く量。
+        let (along, across) = if run.vertical {
+            ((-uy, -vy), (ux, vx))
+        } else {
+            ((ux, vx), (uy, vy))
         };
-        for run in &self.runs[line.runs.clone()] {
-            let m = &run.matrix;
-            if determinant(m).abs() < 1e-9 || !m.iter().all(|v| v.is_finite()) {
+        // 割合は縦と横で尺度が違うので、画像の辺の長さで比べる。
+        let (dx, dy) = (along.0 * image.width, along.1 * image.height);
+        let direction = match (dx.abs() >= dy.abs(), dx >= 0.0, dy >= 0.0) {
+            (true, true, _) => Direction::Right,
+            (true, false, _) => Direction::Left,
+            (false, _, true) => Direction::Down,
+            (false, _, false) => Direction::Up,
+        };
+        let (low, high) = (f64::from(run.low), f64::from(run.high));
+        let u_low = u0 + (across.0 * low).min(across.0 * high);
+        let u_high = u0 + (across.0 * low).max(across.0 * high);
+        let v_low = v0 + (across.1 * low).min(across.1 * high);
+        let v_high = v0 + (across.1 * low).max(across.1 * high);
+        let from = f64::from(run.start);
+        let mut before = (along.0 * from, along.1 * from);
+        for (i, &end) in self.ends_of(run).iter().enumerate() {
+            let end = f64::from(end);
+            let after = (along.0 * end, along.1 * end);
+            let x0 = u_low + before.0.min(after.0);
+            let x1 = u_high + before.0.max(after.0);
+            let y0 = v_low + before.1.min(after.1);
+            let y1 = v_high + before.1.max(after.1);
+            before = after;
+            // 全部が画像の外の字は落とし、またぐ字は端で切る。
+            if !(x1 >= 0.0 && x0 <= 1.0 && y1 >= 0.0 && y0 <= 1.0) {
                 continue;
             }
-            // 字の空間から画像の割合への変形。続きの中の字は同じ変形を使う。
-            let [ux, vx, uy, vy, u0, v0] = matrix_compose(&image.ratio, m);
-            // 進む向きと直角の向きに 1 進むと動く量。
-            let (along, across) = if run.vertical {
-                ((-uy, -vy), (ux, vx))
-            } else {
-                ((ux, vx), (uy, vy))
-            };
-            // 割合は縦と横で尺度が違うので、画像の辺の長さで比べる。
-            let (dx, dy) = (along.0 * image.width, along.1 * image.height);
-            let direction = match (dx.abs() >= dy.abs(), dx >= 0.0, dy >= 0.0) {
-                (true, true, _) => Direction::Right,
-                (true, false, _) => Direction::Left,
-                (false, _, true) => Direction::Down,
-                (false, _, false) => Direction::Up,
-            };
-            let (low, high) = (f64::from(run.low), f64::from(run.high));
-            let u_low = u0 + (across.0 * low).min(across.0 * high);
-            let u_high = u0 + (across.0 * low).max(across.0 * high);
-            let v_low = v0 + (across.1 * low).min(across.1 * high);
-            let v_high = v0 + (across.1 * low).max(across.1 * high);
-            let ends = &self.ends[run.ends_at as usize..(run.ends_at + run.chars) as usize];
-            let from = f64::from(run.start);
-            let mut before = (along.0 * from, along.1 * from);
-            for (i, &end) in ends.iter().enumerate() {
-                let end = f64::from(end);
-                let after = (along.0 * end, along.1 * end);
-                let x0 = u_low + before.0.min(after.0);
-                let x1 = u_high + before.0.max(after.0);
-                let y0 = v_low + before.1.min(after.1);
-                let y1 = v_high + before.1.max(after.1);
-                before = after;
-                // 全部が画像の外の字は落とし、またぐ字は端で切る。
-                if !(x1 >= 0.0 && x0 <= 1.0 && y1 >= 0.0 && y0 <= 1.0) {
-                    continue;
-                }
-                each(
-                    run.first as usize + i,
-                    Cell {
-                        x0: x0.clamp(0.0, 1.0),
-                        y0: y0.clamp(0.0, 1.0),
-                        x1: x1.clamp(0.0, 1.0),
-                        y1: y1.clamp(0.0, 1.0),
-                        direction,
-                        invisible: run.invisible,
-                        approximate: run.approximate,
-                    },
-                );
-            }
+            each(
+                run.first as usize + i,
+                Cell {
+                    x0: x0.clamp(0.0, 1.0),
+                    y0: y0.clamp(0.0, 1.0),
+                    x1: x1.clamp(0.0, 1.0),
+                    y1: y1.clamp(0.0, 1.0),
+                    direction,
+                    invisible: run.invisible,
+                    approximate: run.approximate,
+                },
+            );
         }
+    }
+
+    /// 続きの字が、画像の上で右へ隙間なく並び、どれも画像の中に収まる時の、まとめた形。
+    /// そうでない続き（傾き、縦、戻る字、はみ出る字、幅の分からない字、1 字）は `None`。
+    pub(super) fn straight(&self, run: &Run, image: &Placement) -> Option<Straight<'_>> {
+        if run.vertical || run.approximate || run.chars < 2 || run.chars > u32::from(u16::MAX) {
+            return None;
+        }
+        let m = &run.matrix;
+        if determinant(m).abs() < 1e-9 || !m.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let [ux, vx, uy, vy, u0, v0] = matrix_compose(&image.ratio, m);
+        if !(vx == 0.0 && uy == 0.0 && ux > 0.0) {
+            return None;
+        }
+        // 計算の順は [`PageText::run_cells`] と同じ（結果を 1 ビットも違えないため）。
+        let (low, high) = (f64::from(run.low), f64::from(run.high));
+        let ends = self.ends_of(run);
+        let straight = Straight {
+            left: u0 + (uy * low).min(uy * high),
+            right: u0 + (uy * low).max(uy * high),
+            y0: v0 + (vy * low).min(vy * high),
+            y1: v0 + (vy * low).max(vy * high),
+            scale: ux,
+            start: run.start,
+            ends,
+            first: run.first,
+            invisible: run.invisible,
+        };
+        // 終わりが戻らなければ、左端は先頭の字、右端は末尾の字が持つ。
+        let mut last = run.start;
+        let forward = ends.iter().fold(true, |ok, &end| {
+            ok & (std::mem::replace(&mut last, end) <= end)
+        });
+        let inside = straight.cell(0).x0 >= 0.0
+            && straight.cell(ends.len() - 1).x1 <= 1.0
+            && straight.y0 >= 0.0
+            && straight.y1 <= 1.0
+            && straight.y1 > straight.y0;
+        (forward && inside).then_some(straight)
+    }
+}
+
+/// 右へ隙間なく並ぶ続き（[`PageText::straight`]）。字の上下はどれも同じ。
+pub(super) struct Straight<'a> {
+    left: f64,
+    right: f64,
+    pub(super) y0: f64,
+    pub(super) y1: f64,
+    /// 進む向きに 1 進むと、画像の割合で右へ動く量。
+    scale: f64,
+    start: f32,
+    ends: &'a [f32],
+    /// 行の中で、先頭の字が何字目か。
+    pub(super) first: u32,
+    pub(super) invisible: bool,
+}
+
+impl Straight<'_> {
+    pub(super) fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// `index` 字目の枠。
+    pub(super) fn cell(&self, index: usize) -> Cell {
+        let from = index.checked_sub(1).map_or(self.start, |at| self.ends[at]);
+        Cell {
+            x0: self.left + self.scale * f64::from(from),
+            y0: self.y0,
+            x1: self.right + self.scale * f64::from(self.ends[index]),
+            y1: self.y1,
+            direction: Direction::Right,
+            invisible: self.invisible,
+            approximate: false,
+        }
+    }
+
+    /// 字ごとの右端。
+    pub(super) fn rights(&self) -> impl ExactSizeIterator<Item = f64> + '_ {
+        self.ends
+            .iter()
+            .map(|&end| self.right + self.scale * f64::from(end))
     }
 }
 

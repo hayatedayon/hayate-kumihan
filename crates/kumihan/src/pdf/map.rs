@@ -9,7 +9,7 @@ use crate::text_map::{
 };
 use crate::whitespace::{Carry, Next, PlainMask};
 
-use super::position::{Cell, Direction, PageText, Placement};
+use super::position::{Cell, Direction, PageText, Placement, Straight};
 use super::Matrix;
 
 /// 画像がページの箱を覆う割合が、これ以上なら「ほぼ全体」とする。
@@ -77,6 +77,9 @@ pub(super) struct Builder {
     edges: Vec<u16>,
     edge_starts: Vec<u32>,
     group: Group,
+    /// まとめて作る道を使わない（結果を比べるテストで使う）。
+    #[cfg(test)]
+    cells_only: bool,
 }
 
 impl Builder {
@@ -86,6 +89,73 @@ impl Builder {
         self.push(self.group.first, &cells);
         cells.clear();
         self.group.cells = cells;
+    }
+
+    fn takes_straight(&self) -> bool {
+        #[cfg(test)]
+        let cells_only = self.cells_only;
+        #[cfg(not(test))]
+        let cells_only = false;
+        !cells_only
+    }
+
+    /// 字 1 つを足す。前の字に続かなければ、そこまでを続きにする。
+    fn add(&mut self, number: u32, c: Cell, size: (f64, f64)) {
+        let group = &self.group;
+        let joins = group.cells.last().is_some_and(|last| joins(last, &c, size))
+            && group.first + group.cells.len() as u32 == number
+            && group.cells.len() < usize::from(u16::MAX);
+        if !joins {
+            self.flush();
+            self.group.first = number;
+        }
+        self.group.cells.push(c);
+    }
+
+    /// まとめて持っていた続き `pending` を、字ごとの枠にする。
+    fn spread(&mut self, pending: &mut Option<(u32, Straight<'_>)>) {
+        if let Some((first, run)) = pending.take() {
+            self.group.first = first;
+            self.group.cells.extend((0..run.len()).map(|i| run.cell(i)));
+        }
+    }
+
+    /// まとめて持っていた続き `pending` を、続きにする。[`Builder::push`] に字ごとの枠を
+    /// 渡したのと同じ値になる。
+    fn settle(&mut self, pending: &mut Option<(u32, Straight<'_>)>) {
+        let Some((first, run)) = pending.take() else {
+            return;
+        };
+        let x0 = run.cell(0).x0;
+        let x1 = run.cell(run.len() - 1).x1;
+        let along = x1 - x0;
+        self.start_edges();
+        // 右端は戻らないので、前の終わりに揃える手間は要らない。
+        self.edges.extend(run.rights().map(|right| {
+            unit(if along > 0.0 {
+                (right - x0) / along
+            } else {
+                0.0
+            })
+        }));
+        self.runs.push(MapRun {
+            first,
+            chars: run.len() as u16,
+            direction: RunDirection::Right,
+            flags: if run.invisible { RUN_INVISIBLE } else { 0 },
+            x: unit(x0),
+            y: unit(run.y0),
+            along: unit(along),
+            across: unit(run.y1 - run.y0),
+        });
+    }
+
+    /// 次の続きの、端の値の始まりを控える。
+    fn start_edges(&mut self) {
+        if self.runs.len().is_multiple_of(EDGE_STRIDE) {
+            // 字の数の上限より、ずっと小さい。
+            self.edge_starts.push(self.edges.len() as u32);
+        }
     }
 
     fn push(&mut self, first: u32, cells: &[Cell]) {
@@ -113,10 +183,7 @@ impl Builder {
         } else {
             (union.y1 - union.y0, union.x1 - union.x0)
         };
-        if self.runs.len().is_multiple_of(EDGE_STRIDE) {
-            // 字の数の上限より、ずっと小さい。
-            self.edge_starts.push(self.edges.len() as u32);
-        }
+        self.start_edges();
         if cells.len() > 1 {
             // 読む向きの始まりから測った字の終わり。戻る字は前の終わりに揃える。
             let mut last = 0.0f64;
@@ -168,6 +235,16 @@ fn follows(a: &Cell, b: &Cell, size: (f64, f64)) -> bool {
     (gap * along_size).abs() <= GAP * across_of(a) * across_size
 }
 
+/// 2 つの字を、同じ続きにできるか（番号と数は別に見る）。
+fn joins(last: &Cell, c: &Cell, size: (f64, f64)) -> bool {
+    last.direction == c.direction
+        && last.invisible == c.invisible
+        && last.approximate == c.approximate
+        // 同じ線の上に並ぶ字だけを 1 つにする。
+        && same_line(last, c)
+        && follows(last, c, size)
+}
+
 /// ページの字の場所を作る。行の字の数が合わない時と、場所のある字が無い時は `None`。
 pub(super) fn build(
     builder: &mut Builder,
@@ -206,39 +283,55 @@ fn fill(builder: &mut Builder, text: &PageText, lines: &[String], placement: &Pl
         let mut counted = mask.counted(line);
         // 次に `counted` から読む行の中の番号と、そこまでの本文の字の数。
         let (mut next, mut before) = (0usize, 0u32);
-        text.each_cell(index, placement, |at, c| {
-            let within = if simple {
-                at as u32
-            } else {
-                while next < at {
-                    before += u32::from(counted.next() == Some(true));
-                    next += 1;
+        // まとめて持つ続き。これがある間、`builder` の字の枠は空。
+        let mut pending: Option<(u32, Straight<'_>)> = None;
+        for run in text.line_runs(index) {
+            // 本文に無い字のある行は、字ごとに見る。
+            let straight = (simple && builder.takes_straight())
+                .then(|| text.straight(run, placement))
+                .flatten();
+            if let Some(straight) = straight {
+                let number = start.saturating_add(straight.first);
+                let head = straight.cell(0);
+                let joined = match &pending {
+                    Some((first, last)) => {
+                        first + last.len() as u32 == number
+                            && joins(&last.cell(last.len() - 1), &head, size)
+                    }
+                    None => builder.group.cells.last().is_some_and(|last| {
+                        builder.group.first + builder.group.cells.len() as u32 == number
+                            && joins(last, &head, size)
+                    }),
+                };
+                if !joined {
+                    builder.settle(&mut pending);
+                    builder.flush();
+                    pending = Some((number, straight));
+                    continue;
                 }
-                next += 1;
-                // 本文に無い字は飛ばす。
-                if counted.next() != Some(true) {
-                    return;
-                }
-                before += 1;
-                before - 1
-            };
-            let number = start.saturating_add(within);
-            let group = &builder.group;
-            let joins = group.cells.last().is_some_and(|last| {
-                last.direction == c.direction
-                    && last.invisible == c.invisible
-                    && last.approximate == c.approximate
-                    // 同じ線の上に並ぶ字だけを 1 つにする。
-                    && same_line(last, &c)
-                    && follows(last, &c, size)
-            }) && group.first + group.cells.len() as u32 == number
-                && group.cells.len() < usize::from(u16::MAX);
-            if !joins {
-                builder.flush();
-                builder.group.first = number;
             }
-            builder.group.cells.push(c);
-        });
+            // 続く字があるかもしれないので、まとめて持っていた続きは字の枠に戻す。
+            builder.spread(&mut pending);
+            text.run_cells(run, placement, |at, c| {
+                let within = if simple {
+                    at as u32
+                } else {
+                    while next < at {
+                        before += u32::from(counted.next() == Some(true));
+                        next += 1;
+                    }
+                    next += 1;
+                    // 本文に無い字は飛ばす。
+                    if counted.next() != Some(true) {
+                        return;
+                    }
+                    before += 1;
+                    before - 1
+                };
+                builder.add(start.saturating_add(within), c, size);
+            });
+        }
+        builder.settle(&mut pending);
         builder.flush();
         let chars = mask.count(line) as u32;
         builder.lines.push(MapLine { start, chars });

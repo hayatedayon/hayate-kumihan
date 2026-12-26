@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use super::super::position::{placement_of, MetricsCache};
+use super::super::position::{placement_of, MetricsCache, Placement};
 use super::super::tests::{assemble, stream};
 use super::super::{
     extract_page_text, may_place_picture, page_box, page_resources, parse_pdf_book,
@@ -463,4 +463,112 @@ fn only_pages_that_can_place_a_picture_are_followed() {
     assert!(!may_place_picture(&doc, None));
     let fonts_only = lopdf::dictionary! { "Font" => lopdf::dictionary! {} };
     assert!(!may_place_picture(&doc, Some(&fonts_only)));
+}
+
+/// 続きをまとめて作る道と、字ごとに作る道で同じページを作り、まとめられる続きの数も返す。
+fn both_ways(content: &str) -> (Option<PageTextMap>, Option<PageTextMap>, usize) {
+    let doc = lopdf::Document::load_mem(&pdf(&[content.to_string()])).unwrap();
+    let id = *doc.get_pages().values().next().unwrap();
+    let stream = doc.get_page_content(id);
+    let box_ = page_box(&doc, id);
+    let page = extract_page_text(
+        &doc,
+        &stream,
+        page_resources(&doc, id),
+        box_,
+        Some(&mut MetricsCache::default()),
+        &mut Default::default(),
+    );
+    let placement = placement_of(&page.images, &page.draws, &page.images[0]).unwrap();
+    let measured = Placement::new(&placement);
+    let straight = measured.map_or(0, |image| {
+        (0..page.lines.len())
+            .flat_map(|line| page.text.line_runs(line))
+            .filter(|run| page.text.straight(run, &image).is_some())
+            .count()
+    });
+    let mut builder = Builder::default();
+    let fast = build(&mut builder, &page.text, &page.lines, &placement, box_);
+    builder.cells_only = true;
+    let plain = build(&mut builder, &page.text, &page.lines, &placement, box_);
+    (fast, plain, straight)
+}
+
+#[test]
+fn runs_made_at_once_are_the_runs_made_character_by_character() {
+    let mut seed = 1u32;
+    let mut random = move |below: usize| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 16) as usize % below
+    };
+    let images = [
+        "200 0 0 400 0 0",
+        "180 0 0 360 10 20",
+        "333 0 0 517 -40 -30",
+        "-200 0 0 400 200 0",
+        "0 400 -200 0 200 0",
+        "200 0 0 -400 0 400",
+    ];
+    let (mut straight, mut pages) = (0usize, 0usize);
+    for _ in 0..1500 {
+        let mut content = format!(
+            "q {} cm /Im Do Q BT /F1 10 Tf ",
+            images[random(images.len())]
+        );
+        for _ in 0..1 + random(24) {
+            let op = match random(14) {
+                0 => format!(
+                    "/F1 {} Tf ",
+                    ["10", "7.3", "1", "0.013", "-10", "55"][random(6)]
+                ),
+                1 => format!("{} Tc ", ["0", "0.7", "-2", "-8", "30"][random(5)]),
+                2 => format!("{} Tw ", ["0", "3", "-20"][random(3)]),
+                3 => format!("{} Tz ", ["100", "63.7", "-100", "310"][random(4)]),
+                4 => format!("{} Ts {} Tr ", random(9) as i32 - 4, [0, 3, 7][random(3)]),
+                5 => {
+                    let matrix = [
+                        "1 0 0 1",
+                        "1 0 0 1",
+                        "2.5 0 0 1.5",
+                        "-1 0 0 1",
+                        "1 1 -1 1",
+                        "0 1 -1 0",
+                    ];
+                    format!(
+                        "{} {}.{} {}.{} Tm ",
+                        matrix[random(matrix.len())],
+                        random(260) as i32 - 30,
+                        random(100),
+                        random(460) as i32 - 30,
+                        random(100)
+                    )
+                }
+                6 => format!(
+                    "{} {} Td ",
+                    random(60) as i32 - 20,
+                    [0, 0, -12, -1, 3][random(5)]
+                ),
+                7 => format!(
+                    "[(ab) {} (c d) {} (e)] TJ ",
+                    random(900) as i32 - 450,
+                    random(2400) as i32 - 1200
+                ),
+                _ => {
+                    let pieces = ["a", "b", "word", " ", " ", "  ", "\\t", "x y"];
+                    let text: String = (0..random(9))
+                        .map(|_| pieces[random(pieces.len())])
+                        .collect();
+                    format!("({text}) Tj ")
+                }
+            };
+            content.push_str(&op);
+        }
+        content.push_str("ET");
+        let (fast, plain, at_once) = both_ways(&content);
+        assert_eq!(fast, plain, "{content}");
+        straight += at_once;
+        pages += usize::from(fast.is_some());
+    }
+    // 両方の道が実際に通っている。
+    assert!(straight > 500 && pages > 500, "{straight} {pages}");
 }
