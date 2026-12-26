@@ -162,6 +162,17 @@ fn marks_after_base(glyphs: &mut [Sg], size: f32) {
     }
 }
 
+/// 区間の語の字形を、見た目の順（語の並びの順）のまま `out` に足す。
+fn push_visual(words: &[Word], size: f32, out: &mut Vec<RawGlyph>) {
+    for word in words {
+        for sg in &word.glyphs {
+            let mut glyph = sg.glyph.clone();
+            glyph.w = size.mul_add(sg.x_advance, 0.0);
+            out.push(glyph);
+        }
+    }
+}
+
 /// 語の字形を、まとまりの順が字の位置の増える順になるように足す。
 fn push_logical(glyphs: &[Sg], rtl: bool, size: f32, out: &mut Vec<RawGlyph>) {
     let mut push = |sg: &Sg| {
@@ -655,6 +666,11 @@ impl NativeShaper {
             }
             return;
         }
+        // 区間が 1 つなら、並べ替えるものが無い。
+        if let [span] = spans.as_slice() {
+            push_visual(&span.words, spec.size, out);
+            return;
+        }
         // 区間（空でないもの）を L2 の規則で並べ替え、行が右から左なら逆の順に出す。
         let ranges: Vec<usize> = (0..spans.len())
             .filter(|&i| !spans[i].words.is_empty())
@@ -665,13 +681,7 @@ impl NativeShaper {
             order.reverse();
         }
         for position in order {
-            for word in &spans[ranges[position]].words {
-                for sg in &word.glyphs {
-                    let mut glyph = sg.glyph.clone();
-                    glyph.w = spec.size.mul_add(sg.x_advance, 0.0);
-                    out.push(glyph);
-                }
-            }
+            push_visual(&spans[ranges[position]].words, spec.size, out);
         }
     }
 
