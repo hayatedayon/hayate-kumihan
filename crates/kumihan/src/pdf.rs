@@ -38,6 +38,11 @@ use crate::book::{
 use crate::location::CharOffset;
 use crate::pdf_tail::Tail;
 
+mod position;
+mod text;
+use position::{MetricsCache, PageText, Positions};
+use text::{decode_text, page_fonts, FontInfo};
+
 pub(crate) const MAX_PDF_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const MAX_PAGES: usize = 5_000;
 const MAX_CONTENT_BYTES: usize = 32 * 1024 * 1024;
@@ -130,279 +135,6 @@ fn info_string(doc: &Document, info: &Dictionary, key: &str) -> Option<String> {
         }
         _ => None,
     }
-}
-
-/// One font's decoding table.
-#[derive(Default)]
-struct FontInfo {
-    /// Code -> Unicode string from ToUnicode.
-    to_unicode: HashMap<u32, String>,
-    /// Bytes per code (2 for Type0/CID fonts, else 1).
-    code_len: usize,
-    /// Differences array: code -> glyph name.
-    differences: HashMap<u32, String>,
-}
-
-fn parse_tounicode(text: &str, map: &mut HashMap<u32, String>) {
-    // bfchar: <src> <dst>; bfrange: <lo> <hi> <dst> or [<..> <..>]
-    let mut tokens = Vec::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '<' => {
-                if chars.peek() == Some(&'<') {
-                    chars.next();
-                    continue;
-                }
-                let mut hex = String::new();
-                for c in chars.by_ref() {
-                    if c == '>' {
-                        break;
-                    }
-                    if c.is_ascii_hexdigit() {
-                        hex.push(c);
-                    }
-                }
-                tokens.push(Token::Hex(hex));
-            }
-            '[' => tokens.push(Token::Open),
-            ']' => tokens.push(Token::Close),
-            c if c.is_whitespace() => {}
-            c => {
-                let mut word = String::new();
-                word.push(c);
-                while let Some(&c) = chars.peek() {
-                    if c.is_whitespace() || matches!(c, '<' | '[' | ']') {
-                        break;
-                    }
-                    word.push(c);
-                    chars.next();
-                }
-                tokens.push(Token::Word(word));
-            }
-        }
-    }
-    #[derive(Debug)]
-    enum Token {
-        Hex(String),
-        Word(String),
-        Open,
-        Close,
-    }
-    fn hex_code(hex: &str) -> Option<u32> {
-        u32::from_str_radix(hex, 16).ok()
-    }
-    fn hex_text(hex: &str) -> String {
-        let bytes: Vec<u8> = (0..hex.len())
-            .step_by(2)
-            .filter_map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
-            .collect();
-        if bytes.len().is_multiple_of(2) && bytes.len() >= 2 {
-            let units: Vec<u16> = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_be_bytes(*c))
-                .collect();
-            // A single unit below 0x100 could still be a real
-            // UTF-16BE value; generators write full units.
-            return String::from_utf16_lossy(&units);
-        }
-        bytes.iter().map(|&b| b as char).collect()
-    }
-    let mut i = 0;
-    let mut mode = "";
-    while i < tokens.len() {
-        match &tokens[i] {
-            Token::Word(w) if w == "beginbfchar" => mode = "char",
-            Token::Word(w) if w == "beginbfrange" => mode = "range",
-            Token::Word(w) if w.starts_with("endbf") => mode = "",
-            Token::Hex(src) if mode == "char" => {
-                if let (Some(code), Some(Token::Hex(dst))) = (hex_code(src), tokens.get(i + 1)) {
-                    if map.len() < 200_000 {
-                        map.insert(code, hex_text(dst));
-                    }
-                    i += 1;
-                }
-            }
-            Token::Hex(lo) if mode == "range" => {
-                let lo = hex_code(lo);
-                match (lo, tokens.get(i + 1), tokens.get(i + 2)) {
-                    (Some(lo), Some(Token::Hex(hi)), Some(Token::Hex(dst))) => {
-                        if let (Some(hi), Some(base)) = (hex_code(hi), hex_code(dst)) {
-                            for code in lo..=hi.min(lo + 65_535) {
-                                if map.len() >= 200_000 {
-                                    break;
-                                }
-                                if let Some(ch) = char::from_u32(base + (code - lo)) {
-                                    map.insert(code, ch.to_string());
-                                }
-                            }
-                        }
-                        i += 2;
-                    }
-                    (Some(lo), Some(Token::Hex(_)), Some(Token::Open)) => {
-                        let mut j = i + 3;
-                        let mut code = lo;
-                        while let Some(Token::Hex(dst)) = tokens.get(j) {
-                            if map.len() < 200_000 {
-                                map.insert(code, hex_text(dst));
-                            }
-                            code += 1;
-                            j += 1;
-                        }
-                        i = j;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-}
-
-fn font_info(doc: &Document, dict: &Dictionary) -> FontInfo {
-    let mut info = FontInfo {
-        code_len: 1,
-        ..FontInfo::default()
-    };
-    let subtype = get(doc, dict, "Subtype")
-        .and_then(name_of)
-        .unwrap_or_default();
-    if subtype == "Type0" {
-        info.code_len = 2;
-    }
-    if let Some(Object::Stream(stream)) = dict.get(b"ToUnicode").ok().and_then(|o| deref(doc, o)) {
-        if let Ok(data) = stream.decompressed_content_with_limit(MAX_CONTENT_BYTES) {
-            parse_tounicode(&String::from_utf8_lossy(&data), &mut info.to_unicode);
-            if info.to_unicode.keys().any(|&k| k > 0xFF) {
-                info.code_len = 2;
-            }
-        }
-    }
-    if let Some(enc) = get(doc, dict, "Encoding").and_then(|o| dict_of(doc, o)) {
-        if let Some(Object::Array(items)) = get(doc, enc, "Differences") {
-            let mut code: Option<u32> = None;
-            for item in items {
-                match item {
-                    Object::Integer(n) => code = Some(*n as u32),
-                    Object::Name(name) => {
-                        if let Some(c) = code {
-                            info.differences
-                                .insert(c, String::from_utf8_lossy(name).into_owned());
-                            code = Some(c + 1);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    info
-}
-
-/// Glyph name to Unicode for the common cases (single letters,
-/// uniXXXX, uXXXXX, and a few named punctuation).
-fn glyph_name_text(name: &str) -> Option<String> {
-    let base = name.split('.').next().unwrap_or(name);
-    if base.chars().count() == 1 {
-        return Some(base.to_string());
-    }
-    if let Some(hex) = base.strip_prefix("uni") {
-        if hex.len() % 4 == 0 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-            let s: String = (0..hex.len())
-                .step_by(4)
-                .filter_map(|i| {
-                    u32::from_str_radix(&hex[i..i + 4], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                })
-                .collect();
-            if !s.is_empty() {
-                return Some(s);
-            }
-        }
-    }
-    if let Some(hex) = base.strip_prefix('u') {
-        if (4..=6).contains(&hex.len()) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-            if let Some(ch) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) {
-                return Some(ch.to_string());
-            }
-        }
-    }
-    let ch = match base {
-        "space" => ' ',
-        "hyphen" | "minus" => '-',
-        "period" => '.',
-        "comma" => ',',
-        "colon" => ':',
-        "semicolon" => ';',
-        "question" => '?',
-        "exclam" => '!',
-        "parenleft" => '(',
-        "parenright" => ')',
-        "bracketleft" => '[',
-        "bracketright" => ']',
-        "quoteleft" => '\u{2018}',
-        "quoteright" => '\u{2019}',
-        "quotedblleft" => '\u{201C}',
-        "quotedblright" => '\u{201D}',
-        "endash" => '\u{2013}',
-        "emdash" => '\u{2014}',
-        "bullet" => '\u{2022}',
-        "ellipsis" => '\u{2026}',
-        _ => return None,
-    };
-    Some(ch.to_string())
-}
-
-fn decode_text_bytes(bytes: &[u8], font: Option<&FontInfo>) -> String {
-    let mut out = String::new();
-    let code_len = font.map(|f| f.code_len).unwrap_or(1).max(1);
-    let mut i = 0;
-    while i < bytes.len() {
-        let take = code_len.min(bytes.len() - i);
-        let code = bytes[i..i + take]
-            .iter()
-            .fold(0u32, |acc, &b| (acc << 8) | b as u32);
-        i += take;
-        if let Some(text) = font.and_then(|f| f.to_unicode.get(&code)) {
-            out.push_str(text);
-        } else if let Some(text) = font
-            .and_then(|f| f.differences.get(&code))
-            .and_then(|name| glyph_name_text(name))
-        {
-            out.push_str(&text);
-        } else if code_len == 1 {
-            // WinAnsiEncoding approximation: Latin-1 plus the
-            // printable range 0x80..0x9F mapped roughly.
-            let ch = match code {
-                0x80 => '\u{20AC}',
-                0x85 => '\u{2026}',
-                0x91 => '\u{2018}',
-                0x92 => '\u{2019}',
-                0x93 => '\u{201C}',
-                0x94 => '\u{201D}',
-                0x95 => '\u{2022}',
-                0x96 => '\u{2013}',
-                0x97 => '\u{2014}',
-                c => char::from_u32(c).unwrap_or('\u{FFFD}'),
-            };
-            if ch != '\0' {
-                out.push(ch);
-            }
-        } else if let Some(ch) = char::from_u32(code) {
-            // Identity mapping fallback for CID fonts without
-            // ToUnicode: often wrong, but keeps text searchable
-            // for the subset where CID == Unicode.
-            if !ch.is_control() {
-                out.push(ch);
-            }
-        }
-    }
-    out
 }
 
 #[derive(Debug, Clone)]
@@ -1448,6 +1180,9 @@ struct PageInterpreter<'a> {
     lines: Vec<String>,
     current: String,
     images: Vec<Object>,
+    /// `images` と同じ並びの、置いた時の変形。
+    draws: Vec<Option<Matrix>>,
+    positions: Positions,
     vectors: VectorBuilder,
     total_content_bytes: usize,
     form_invocations: usize,
@@ -1465,6 +1200,8 @@ impl<'a> PageInterpreter<'a> {
             lines: Vec::new(),
             current: String::new(),
             images: Vec::new(),
+            draws: Vec::new(),
+            positions: Positions::default(),
             vectors,
             total_content_bytes: 0,
             form_invocations: 0,
@@ -1474,10 +1211,22 @@ impl<'a> PageInterpreter<'a> {
 
     fn push_line(&mut self) {
         let line = self.current.trim().to_string();
-        if !line.is_empty() && self.lines.len() < 200_000 {
+        let kept = !line.is_empty() && self.lines.len() < 200_000;
+        let lead = self.current.chars().count() - self.current.trim_start().chars().count();
+        self.positions
+            .end_line(lead, kept.then(|| line.chars().count()));
+        if kept {
             self.lines.push(line);
         }
         self.current.clear();
+    }
+
+    /// 字を描く文字列 1 つを、本文と字の場所に足す。
+    fn show(&mut self, bytes: &[u8], font: Option<&FontInfo>) {
+        let positions = &mut self.positions;
+        decode_text(&mut self.current, bytes, font, |code, single, chars| {
+            positions.glyph(code, single, chars)
+        });
     }
 
     fn resource_dict(
@@ -1685,12 +1434,14 @@ impl<'a> PageInterpreter<'a> {
             ..GraphicsState::default()
         };
         self.vectors.clear();
+        let saved_positions = self.positions.enter(&matrix, true);
         self.run(
             &content,
             group_resources.or(resources),
             group_fonts,
             depth + 1,
         );
+        self.positions.leave(saved_positions);
         let mask_paths = std::mem::replace(&mut self.vectors.painted, saved_painted);
         self.vectors.state = saved_state;
         self.vectors.stack = saved_stack;
@@ -2091,6 +1842,8 @@ impl<'a> PageInterpreter<'a> {
             "Image" => {
                 if self.images.len() < 4096 {
                     self.images.push(obj);
+                    let placed = !self.positions.is_hidden();
+                    self.draws.push(placed.then(|| self.positions.ctm()));
                 }
             }
             "Form" => {
@@ -2136,12 +1889,14 @@ impl<'a> PageInterpreter<'a> {
                 );
                 self.vectors.state.ctm = matrix_compose(&saved_state.ctm, &matrix);
                 self.vectors.clear();
+                let saved_positions = self.positions.enter(&matrix, false);
                 self.run(
                     &content,
                     form_resources.or(resources),
                     form_fonts,
                     depth + 1,
                 );
+                self.positions.leave(saved_positions);
                 self.vectors.state = saved_state;
                 self.vectors.stack = saved_stack;
                 self.vectors.d = saved_path.0;
@@ -2266,6 +2021,8 @@ impl<'a> PageInterpreter<'a> {
                     }
                     // Operator.
                     let font = font_name.as_ref().and_then(|n| fonts.get(n));
+                    self.positions
+                        .operator(self.doc, resources, &word, &operands);
                     match word.as_str() {
                         "Tf" => {
                             if let Some(Operand::Name(name)) = operands.first() {
@@ -2277,26 +2034,29 @@ impl<'a> PageInterpreter<'a> {
                                 self.push_line();
                             }
                             if let Some(Operand::Str(s)) = operands.last() {
-                                self.current.push_str(&decode_text_bytes(s, font));
+                                self.show(s, font);
+                                self.positions.close_run();
                             }
                         }
                         "TJ" => {
                             if let Some(Operand::Array(items)) = operands.last() {
                                 for item in items {
                                     match item {
-                                        Operand::Str(s) => {
-                                            self.current.push_str(&decode_text_bytes(s, font))
-                                        }
-                                        Operand::Num(adj)
+                                        Operand::Str(s) => self.show(s, font),
+                                        Operand::Num(adj) => {
+                                            self.positions.adjust(*adj);
                                             if *adj < -250.0
                                                 && !self.current.ends_with(' ')
-                                                && !self.current.is_empty() =>
-                                        {
-                                            self.current.push(' ');
+                                                && !self.current.is_empty()
+                                            {
+                                                self.current.push(' ');
+                                                self.positions.space();
+                                            }
                                         }
                                         _ => {}
                                     }
                                 }
+                                self.positions.close_run();
                             }
                         }
                         "Td" | "TD" => {
@@ -2647,23 +2407,49 @@ impl<'a> PageInterpreter<'a> {
     }
 }
 
-/// Interpret one page content stream. Returns (lines, image
-/// XObjects in order, painted vector paths, SVG definitions).
+/// What one page's content stream holds.
+struct PageContent {
+    lines: Vec<String>,
+    /// Image XObjects in the order they are drawn.
+    images: Vec<Object>,
+    painted: Vec<PaintedPath>,
+    defs: Vec<String>,
+    /// 字の場所。行は `lines` と 1 対 1 に並ぶ。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "本に持たせるまで、テストから読む")
+    )]
+    text: PageText,
+    /// `images` と同じ並びの、置いた時の変形。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "本に持たせるまで、テストから読む")
+    )]
+    draws: Vec<Option<Matrix>>,
+}
+
+/// Interpret one page content stream.
 fn extract_page_text(
     doc: &Document,
     content: &[u8],
     resources: Option<&Dictionary>,
     page_box: (f64, f64, f64, f64),
-) -> (Vec<String>, Vec<Object>, Vec<PaintedPath>, Vec<String>) {
+    widths: &mut MetricsCache,
+) -> PageContent {
     let fonts = page_fonts(doc, resources);
     let mut interpreter = PageInterpreter::new(doc, page_box);
+    interpreter.positions = Positions::new(std::mem::take(widths));
     interpreter.run(content, resources, &fonts, 0);
-    (
-        interpreter.lines,
-        interpreter.images,
-        interpreter.vectors.painted,
-        interpreter.vectors.defs,
-    )
+    let (text, cache) = interpreter.positions.finish();
+    *widths = cache.unwrap_or_default();
+    PageContent {
+        lines: interpreter.lines,
+        images: interpreter.images,
+        painted: interpreter.vectors.painted,
+        defs: interpreter.vectors.defs,
+        text,
+        draws: interpreter.draws,
+    }
 }
 
 fn is_delimiter(b: u8) -> bool {
@@ -2820,28 +2606,6 @@ fn page_resources(doc: &Document, page_id: ObjectId) -> Option<&Dictionary> {
         current = deref(doc, current)?;
     }
     None
-}
-
-fn page_fonts(doc: &Document, resources: Option<&Dictionary>) -> HashMap<String, FontInfo> {
-    let mut fonts = HashMap::new();
-    let Some(font_dict) = resources
-        .and_then(|r| get(doc, r, "Font"))
-        .and_then(|o| dict_of(doc, o))
-    else {
-        return fonts;
-    };
-    for (name, obj) in font_dict.iter() {
-        if fonts.len() >= 1024 {
-            break;
-        }
-        if let Some(dict) = dict_of(doc, obj) {
-            fonts.insert(
-                String::from_utf8_lossy(name).into_owned(),
-                font_info(doc, dict),
-            );
-        }
-    }
-    fonts
 }
 
 /// The warning for an image that [`extract_image`] does not take out, or
@@ -3186,6 +2950,7 @@ fn parse_pdf_book_unguarded(
     let mut total_text = 0usize;
     let mut total_image_bytes = 0usize;
     let mut image_only_pages = 0usize;
+    let mut widths = MetricsCache::default();
     let mut warnings = Warnings::default();
 
     for (index, page_id) in page_ids.iter().enumerate() {
@@ -3195,8 +2960,13 @@ fn parse_pdf_book_unguarded(
             .get_page_content_with_limit(*page_id, MAX_CONTENT_BYTES)
             .unwrap_or_default();
         let page_box = page_box(&doc, *page_id);
-        let (lines, image_objects, mut painted, vector_defs) =
-            extract_page_text(&doc, &content, resources, page_box);
+        let PageContent {
+            lines,
+            images: image_objects,
+            mut painted,
+            defs: vector_defs,
+            ..
+        } = extract_page_text(&doc, &content, resources, page_box, &mut widths);
         // A page-covering filled rectangle painted first is a
         // slide/page background. On a text page it would only
         // add a blank page-sized block after the text in
@@ -3501,7 +3271,7 @@ pub(crate) mod tests {
         out.into_bytes()
     }
 
-    fn stream(content: &str) -> String {
+    pub(super) fn stream(content: &str) -> String {
         format!(
             "<< /Length {} >>\nstream\n{}\nendstream",
             content.len(),
@@ -3533,7 +3303,7 @@ pub(crate) mod tests {
 
     /// Assemble a PDF from raw object bodies (1-based) and a
     /// trailer dictionary body.
-    fn assemble(objects: &[Vec<u8>], trailer: &str) -> Vec<u8> {
+    pub(super) fn assemble(objects: &[Vec<u8>], trailer: &str) -> Vec<u8> {
         let mut out = b"%PDF-1.4\n".to_vec();
         let mut offsets = Vec::new();
         for (i, obj) in objects.iter().enumerate() {
@@ -3700,16 +3470,28 @@ pub(crate) mod tests {
         let doc = Document::new();
         // Painted-path cap.
         let content = "0 0 10 10 re f ".repeat(MAX_VECTOR_PATHS + 100);
-        let (_, _, painted, _) =
-            extract_page_text(&doc, content.as_bytes(), None, (0.0, 0.0, 200.0, 200.0));
+        let painted = extract_page_text(
+            &doc,
+            content.as_bytes(),
+            None,
+            (0.0, 0.0, 200.0, 200.0),
+            &mut MetricsCache::default(),
+        )
+        .painted;
         assert_eq!(painted.len(), MAX_VECTOR_PATHS);
         // Point cap: 3 points per curve, operator cap is
         // higher, so the point cap is what stops growth.
         let mut content = String::from("0 0 m ");
         content.push_str(&"1 1 2 2 3 3 c ".repeat(70_000));
         content.push('f');
-        let (_, _, painted, _) =
-            extract_page_text(&doc, content.as_bytes(), None, (0.0, 0.0, 200.0, 200.0));
+        let painted = extract_page_text(
+            &doc,
+            content.as_bytes(),
+            None,
+            (0.0, 0.0, 200.0, 200.0),
+            &mut MetricsCache::default(),
+        )
+        .painted;
         assert_eq!(painted.len(), 1);
         assert!(painted[0].d.len() < 1_200_000, "{}", painted[0].d.len());
         // Deep q nesting is capped and Q underflow is harmless;
@@ -3717,17 +3499,25 @@ pub(crate) mod tests {
         let mut content = "q ".repeat(1_000);
         content.push_str(&"Q ".repeat(1_000));
         content.push_str("1 0 0 rg 0 0 10 10 re f");
-        let (_, _, painted, _) =
-            extract_page_text(&doc, content.as_bytes(), None, (0.0, 0.0, 200.0, 200.0));
+        let painted = extract_page_text(
+            &doc,
+            content.as_bytes(),
+            None,
+            (0.0, 0.0, 200.0, 200.0),
+            &mut MetricsCache::default(),
+        )
+        .painted;
         assert_eq!(painted.len(), 1);
         // Non-finite / absurd coordinates are dropped, not
         // emitted into the SVG.
-        let (_, _, painted, _) = extract_page_text(
+        let painted = extract_page_text(
             &doc,
             b"1e999 0 m 0 0 l S 99999999 0 m 0 0 l S 0 0 10 10 re f",
             None,
             (0.0, 0.0, 200.0, 200.0),
-        );
+            &mut MetricsCache::default(),
+        )
+        .painted;
         assert_eq!(painted.len(), 1);
     }
 
