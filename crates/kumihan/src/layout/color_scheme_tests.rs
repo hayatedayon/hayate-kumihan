@@ -371,7 +371,7 @@ fn light_dark_takes_linear_time() {
         // 解ける入れ子の中に長い値を置く。上限を超える数の入れ子は、そのまま返す。
         let value = "light-dark(a,".repeat(64) + &"(x)".repeat(n) + &")".repeat(64);
         let too_many = "light-dark(".repeat(n);
-        let started = std::time::Instant::now();
+        let started = crate::test_scaling::Stopwatch::start();
         std::hint::black_box(crate::css::resolve_light_dark(&value, ColorScheme::Dark));
         assert!(crate::css::resolve_light_dark(&too_many, ColorScheme::Dark).is_none());
         started.elapsed()

@@ -2602,23 +2602,22 @@ mod tests {
         assert!(matched > 500, "{matched}");
     }
 
-    /// 同じ字の続く長い章で、長い主張が合わなくても、時間は章の長さに比例する。
+    /// 同じ字の続く長い章で、長い主張が合わなくても、時間は章の長さに比例し、主張の長さは掛からない。
+    /// 位置ごとに主張を比べ直しても章の長さには比例するので、大きさの比でなく、短い主張との比で確かめる。
     #[test]
     fn a_long_assertion_against_one_repeated_letter_takes_linear_time() {
-        let time = |letters: usize| {
-            let plain = Plain::new("a".repeat(letters));
-            let assertion = Assertion::new(&"a".repeat(1000), "b");
-            let start = std::time::Instant::now();
-            for _ in 0..3 {
-                assert_eq!(assertion.search(&plain, 0, None).matches, 0);
-            }
-            start.elapsed()
+        let plain = Plain::new("a".repeat(200_000));
+        let time = |assertion_letters: usize| {
+            let assertion = Assertion::new(&"a".repeat(assertion_letters), "b");
+            let stopwatch = crate::test_scaling::Stopwatch::start();
+            assert_eq!(assertion.search(&plain, 0, None).matches, 0);
+            stopwatch.elapsed()
         };
-        // 1 度読むだけなら、長さ 4 倍で時間もおよそ 4 倍。位置ごとに比べると、主張の長さ（1000）も掛かる。
-        let (small, large) = (time(50_000), time(200_000));
-        assert!(
-            large < small * 16 + std::time::Duration::from_millis(200),
-            "{small:?} {large:?}"
+        crate::test_scaling::assert_within_factor(
+            "同じ字の続く章の長い主張",
+            4.0,
+            || time(1000),
+            || time(10),
         );
     }
 
