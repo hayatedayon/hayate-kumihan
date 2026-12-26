@@ -342,7 +342,7 @@ ImagePlacement | struct | {  ..private }
     .aspect_ratio:fn(self: &Self) -> f32
     .is_upscaled:fn(self: &Self) -> bool
     .fit_scale:fn(self: &Self, max_w: f32, max_h: f32) -> f32
-    .fit_size:fn(self: &Self, max_w: f32, max_h: f32) -> (f32, f32)
+    .fit_size:fn(self: &Self, max_w: f32, max_h: f32) -> Size
 ItemMut | enum [non_exhaustive] | { Glyph(GlyphMut<'a>), Rect(&'a mut RectPlacement), Image(&'a mut ImagePlacement) }
     traits: Debug
 Layout | struct [non_exhaustive] | { pages: Vec<Page>, warnings: Vec<LayoutWarning> ..private }
@@ -424,13 +424,13 @@ Metadata | struct [non_exhaustive] | { creators: Vec<String>, creator_details: V
 NonLinear | enum | { OutOfFlow, InFlow }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     .includes:fn(self: Self, chapter: &Chapter) -> bool
-OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<(f32, f32)>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken>, password: Option<String> }
+OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<Size>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken>, password: Option<String> }
     traits: Clone, Debug, Default
     .with_rendition_index:fn<impl Into<Option<usize>>>(self: Self, index: impl Into) -> Self
     .with_prefer_layout:fn<impl crate::OptionalText<String>>(self: Self, layout: impl OptionalText) -> Self
     .with_prefer_language:fn<impl crate::OptionalText<String>>(self: Self, language: impl OptionalText) -> Self
     .with_prefer_access_mode:fn<impl crate::OptionalText<String>>(self: Self, mode: impl OptionalText) -> Self
-    .with_viewport:fn<impl Into<Option<(f32, f32)>>>(self: Self, viewport: impl Into) -> Self
+    .with_viewport:fn<impl Into<Option<Size>>>(self: Self, viewport: impl Into) -> Self
     .with_max_text_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
     .with_max_total_image_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
     .with_max_chapters:fn<impl Into<Option<usize>>>(self: Self, chapters: impl Into) -> Self
@@ -511,7 +511,7 @@ Pagination | struct | {  ..private }
 PathCommand | enum [non_exhaustive] | { MoveTo(Point), LineTo(Point), QuadTo(Point, Point), CurveTo(Point, Point, Point), Close }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
 Point | struct | { x: f32, y: f32 }
-    traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    traits: Clone, Copy, Debug, From, PartialEq, StructuralPartialEq
 Progress | struct [non_exhaustive] | { done: usize, total: usize, chapter_index: usize }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
 Protection | enum [non_exhaustive] | { Unprotected, Drm, PasswordRequired }
@@ -533,7 +533,7 @@ RectPlacement | struct | {  ..private }
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
     .new:fn(rect: Rect, color: Color) -> Self
     .rounded:fn(self: Self, radius: f32) -> Self
-Rendition | struct [non_exhaustive] | { layout: Option<String>, orientation: Option<String>, spread: Option<String>, flow: Option<String>, viewport: Option<(u32, u32)> }
+Rendition | struct [non_exhaustive] | { layout: Option<String>, orientation: Option<String>, spread: Option<String>, flow: Option<String>, viewport: Option<Size<u32>> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
 Result | type_alias | = std::result::Result<T, E>
 RubyHandling | enum [non_exhaustive] | { Reading, Base }
@@ -550,6 +550,9 @@ SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_widt
     .with_chapter_end:fn<impl Into<Option<usize>>>(self: Self, value: impl Into) -> Self
 Shadow | struct | { dx: f32, dy: f32, blur: f32, spread: f32, color: Color, inset: bool }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+Size | struct | { width: T, height: T }
+    traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    .new:fn(width: T, height: T) -> Self
 SpeechOptions | struct [non_exhaustive] | { ruby: RubyHandling, max_segment_chars: usize, from: Option<BookPosition>, to: Option<BookPosition>, non_linear: NonLinear, include_hidden: bool }
     traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
     .with_from:fn<impl Into<Option<BookPosition>>>(self: Self, value: impl Into) -> Self
@@ -580,7 +583,7 @@ Transform | struct | (pub [f32; 6])
     .identity:fn() -> Self
     .translate:fn(dx: f32, dy: f32) -> Self
     .then:fn(self: Self, other: Transform) -> Transform
-    .apply:fn(self: &Self, x: f32, y: f32) -> (f32, f32)
+    .apply:fn<impl Into<Point>>(self: &Self, point: impl Into) -> Point
     .is_identity:fn(self: &Self) -> bool
 Utf16Offset | struct | (_)
     traits: Add, AddAssign, Clone, Copy, Debug, Default, Display, Eq, From, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
@@ -665,13 +668,13 @@ book::Metadata | struct [non_exhaustive] | { creators: Vec<String>, creator_deta
 book::NonLinear | enum | { OutOfFlow, InFlow }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     .includes:fn(self: Self, chapter: &Chapter) -> bool
-book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<(f32, f32)>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken>, password: Option<String> }
+book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<Size>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken>, password: Option<String> }
     traits: Clone, Debug, Default
     .with_rendition_index:fn<impl Into<Option<usize>>>(self: Self, index: impl Into) -> Self
     .with_prefer_layout:fn<impl crate::OptionalText<String>>(self: Self, layout: impl OptionalText) -> Self
     .with_prefer_language:fn<impl crate::OptionalText<String>>(self: Self, language: impl OptionalText) -> Self
     .with_prefer_access_mode:fn<impl crate::OptionalText<String>>(self: Self, mode: impl OptionalText) -> Self
-    .with_viewport:fn<impl Into<Option<(f32, f32)>>>(self: Self, viewport: impl Into) -> Self
+    .with_viewport:fn<impl Into<Option<Size>>>(self: Self, viewport: impl Into) -> Self
     .with_max_text_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
     .with_max_total_image_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
     .with_max_chapters:fn<impl Into<Option<usize>>>(self: Self, chapters: impl Into) -> Self
@@ -694,7 +697,7 @@ book::PageSpreadSide | enum [non_exhaustive] | { Left, Right, Center }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
 book::PublicationRendition | struct [non_exhaustive] | { index: usize, package_href: String, media_type: String, layout: Option<String>, language: Option<String>, access_modes: Vec<String>, label: Option<String>, media: Option<String>, title: Option<String>, selected: bool }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
-book::Rendition | struct [non_exhaustive] | { layout: Option<String>, orientation: Option<String>, spread: Option<String>, flow: Option<String>, viewport: Option<(u32, u32)> }
+book::Rendition | struct [non_exhaustive] | { layout: Option<String>, orientation: Option<String>, spread: Option<String>, flow: Option<String>, viewport: Option<Size<u32>> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
 book::SemanticEntry | struct [non_exhaustive] | { types: Vec<String>, tag: String, id: Option<String>, char_offset: CharOffset }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
@@ -866,7 +869,7 @@ display::ImagePlacement | struct | {  ..private }
     .aspect_ratio:fn(self: &Self) -> f32
     .is_upscaled:fn(self: &Self) -> bool
     .fit_scale:fn(self: &Self, max_w: f32, max_h: f32) -> f32
-    .fit_size:fn(self: &Self, max_w: f32, max_h: f32) -> (f32, f32)
+    .fit_size:fn(self: &Self, max_w: f32, max_h: f32) -> Size
 display::ItemMut | enum [non_exhaustive] | { Glyph(GlyphMut<'a>), Rect(&'a mut RectPlacement), Image(&'a mut ImagePlacement) }
     traits: Debug
 display::LeftOutImage | struct [non_exhaustive] | { id: ImageId, href: Option<String> }
@@ -926,7 +929,7 @@ display::Page | struct | {  ..private }
     .images:fn(self: &Self) -> impl Iterator
     .image_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&ImagePlacement>
 display::Point | struct | { x: f32, y: f32 }
-    traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    traits: Clone, Copy, Debug, From, PartialEq, StructuralPartialEq
 display::Rect | struct | { x: f32, y: f32, width: f32, height: f32 }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     .new:fn(x: f32, y: f32, width: f32, height: f32) -> Self
@@ -944,12 +947,15 @@ display::RectPlacement | struct | {  ..private }
     .rounded:fn(self: Self, radius: f32) -> Self
 display::Shadow | struct | { dx: f32, dy: f32, blur: f32, spread: f32, color: Color, inset: bool }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+display::Size | struct | { width: T, height: T }
+    traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    .new:fn(width: T, height: T) -> Self
 display::Transform | struct | (pub [f32; 6])
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     .identity:fn() -> Self
     .translate:fn(dx: f32, dy: f32) -> Self
     .then:fn(self: Self, other: Transform) -> Transform
-    .apply:fn(self: &Self, x: f32, y: f32) -> (f32, f32)
+    .apply:fn<impl Into<Point>>(self: &Self, point: impl Into) -> Point
     .is_identity:fn(self: &Self) -> bool
 fixed_layout | mod | 
 fixed_layout::FixedPagePlacement | struct [non_exhaustive] | { page_index: usize, x: f32, y: f32, width: f32, height: f32, scale: f32 }

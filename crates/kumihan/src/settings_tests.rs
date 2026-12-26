@@ -276,7 +276,7 @@ fn the_with_methods_take_a_value_or_none_for_what_can_be_left_unset() {
 
     let options = OpenOptions::default()
         .with_max_chapters(2)
-        .with_viewport((100.0, 200.0))
+        .with_viewport(crate::display::Size::new(100.0, 200.0))
         .with_prefer_layout("reflowable")
         .with_password("secret");
     assert_eq!(options.max_chapters, Some(2));

@@ -1522,15 +1522,15 @@ impl Renderer {
         let (mut dx0, mut dy0, mut dx1, mut dy1) = (ox, oy, ox + lw as f32, oy + lh as f32);
         if let Some(m) = page_matrix {
             let corners = [
-                m.apply(ox, oy),
-                m.apply(ox + lw as f32, oy),
-                m.apply(ox, oy + lh as f32),
-                m.apply(ox + lw as f32, oy + lh as f32),
+                m.apply((ox, oy)),
+                m.apply((ox + lw as f32, oy)),
+                m.apply((ox, oy + lh as f32)),
+                m.apply((ox + lw as f32, oy + lh as f32)),
             ];
-            dx0 = corners.iter().map(|c| c.0).fold(f32::MAX, f32::min);
-            dy0 = corners.iter().map(|c| c.1).fold(f32::MAX, f32::min);
-            dx1 = corners.iter().map(|c| c.0).fold(f32::MIN, f32::max);
-            dy1 = corners.iter().map(|c| c.1).fold(f32::MIN, f32::max);
+            dx0 = corners.iter().map(|c| c.x).fold(f32::MAX, f32::min);
+            dy0 = corners.iter().map(|c| c.y).fold(f32::MAX, f32::min);
+            dx1 = corners.iter().map(|c| c.x).fold(f32::MIN, f32::max);
+            dy1 = corners.iter().map(|c| c.y).fold(f32::MIN, f32::max);
         }
         let fits = layer_area <= MAX_LAYER_PIXELS
             && self.effect_pixels.saturating_add(cost) <= self.effect_limit;
@@ -1596,7 +1596,10 @@ impl Renderer {
         // The pixel of the layer that a pixel of the pixmap shows.
         let source = |px: i32, py: i32| {
             let (sx, sy) = match inverse {
-                Some(inv) => inv.apply(px as f32 + 0.5, py as f32 + 0.5),
+                Some(inv) => {
+                    let p = inv.apply((px as f32 + 0.5, py as f32 + 0.5));
+                    (p.x, p.y)
+                }
                 None => (px as f32 + 0.5, py as f32 + 0.5),
             };
             ((sx - ox).floor() as i32, (sy - oy).floor() as i32)

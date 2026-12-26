@@ -51,8 +51,8 @@ fn lay(body: &str, vertical: bool) -> Vec<Page> {
 fn drawn_at(item: &DisplayItem) -> (f32, f32) {
     let r = item.bounds();
     let m = item.effects().transform.unwrap_or(Transform::identity());
-    let (x, y) = m.apply(0.0, 0.0);
-    (r.x + x, r.y + y)
+    let p = m.apply((0.0, 0.0));
+    (r.x + p.x, r.y + p.y)
 }
 
 fn text(n: usize) -> String {

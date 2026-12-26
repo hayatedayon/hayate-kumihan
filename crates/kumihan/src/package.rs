@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek};
 
 use crate::book::*;
+use crate::display::Size;
 use crate::epub::parse_clock_ms;
 use crate::html::*;
 
@@ -183,8 +184,8 @@ pub(crate) fn select_rendition(
                 score += 1;
             }
         }
-        if let (Some((w, h)), Some(media)) = (options.viewport, &rendition.media) {
-            if crate::css::eval_media_query(media, w, h) {
+        if let (Some(size), Some(media)) = (options.viewport, &rendition.media) {
+            if crate::css::eval_media_query(media, size.width, size.height) {
                 score += 8;
             } else {
                 score -= 8;
@@ -960,7 +961,8 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                             ("meta", Some("rendition:viewport"))
                                 if rendition.viewport.is_none() =>
                             {
-                                rendition.viewport = parse_viewport(&value);
+                                rendition.viewport =
+                                    parse_viewport(&value).map(|(w, h)| Size::new(w, h));
                             }
                             ("meta", Some(prop @ ("role" | "file-as"))) => {
                                 if let Some(target) = elem_id {

@@ -522,7 +522,7 @@ pub use book::{
 pub use display::{
     BlendMode, ClipCoord, ClipPath, DecodedImage, DisplayEffects, FilterFn, GlyphMut,
     GlyphOrientation, GlyphRole, Gradient, GradientKind, ImageId, ItemMut, LeftOutImage,
-    LinkTarget, Point, Shadow, Transform,
+    LinkTarget, Point, Shadow, Size, Transform,
 };
 #[doc(no_inline)]
 pub use fixed_layout::{FixedPagePlacement, FixedSpread};
@@ -2961,8 +2961,8 @@ mod tests {
                 .map(|item| {
                     let r = item.bounds();
                     let m = item.effects().transform.unwrap_or(Transform::identity());
-                    let (x, y) = m.apply(0.0, 0.0);
-                    (r.x + x, r.y + y)
+                    let p = m.apply((0.0, 0.0));
+                    (r.x + p.x, r.y + p.y)
                 })
                 .collect()
         };
@@ -5784,7 +5784,10 @@ mod layout_tests {
             .expect("image hit");
         assert_eq!(hit.href(), img.href());
         assert!(page.image_at_point(1.0, 1.0).is_none());
-        assert_eq!(img.fit_size(100.0, 50.0), (50.0, 50.0));
+        assert_eq!(
+            img.fit_size(100.0, 50.0),
+            crate::display::Size::new(50.0, 50.0)
+        );
     }
 
     #[test]

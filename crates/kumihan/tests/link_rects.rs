@@ -94,13 +94,13 @@ fn drawn(g: &GlyphPlacement) -> Rect {
         return cell;
     };
     let corners = [
-        m.apply(0.0, 0.0),
-        m.apply(cell.width, 0.0),
-        m.apply(0.0, cell.height),
-        m.apply(cell.width, cell.height),
+        m.apply((0.0, 0.0)),
+        m.apply((cell.width, 0.0)),
+        m.apply((0.0, cell.height)),
+        m.apply((cell.width, cell.height)),
     ];
     let mut r: Option<Rect> = None;
-    for (x, y) in corners {
+    for hayate_kumihan::Point { x, y } in corners {
         let p = Rect {
             x: cell.x + x,
             y: cell.y + y,

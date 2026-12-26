@@ -324,15 +324,15 @@ pub(crate) fn transformed_bounds(rect: Rect, transform: Option<Transform>) -> Re
         return rect;
     };
     let corners = [
-        m.apply(0.0, 0.0),
-        m.apply(rect.width, 0.0),
-        m.apply(0.0, rect.height),
-        m.apply(rect.width, rect.height),
+        m.apply((0.0, 0.0)),
+        m.apply((rect.width, 0.0)),
+        m.apply((0.0, rect.height)),
+        m.apply((rect.width, rect.height)),
     ];
-    let x0 = corners.iter().map(|c| c.0).fold(f32::MAX, f32::min);
-    let y0 = corners.iter().map(|c| c.1).fold(f32::MAX, f32::min);
-    let x1 = corners.iter().map(|c| c.0).fold(f32::MIN, f32::max);
-    let y1 = corners.iter().map(|c| c.1).fold(f32::MIN, f32::max);
+    let x0 = corners.iter().map(|c| c.x).fold(f32::MAX, f32::min);
+    let y0 = corners.iter().map(|c| c.y).fold(f32::MAX, f32::min);
+    let x1 = corners.iter().map(|c| c.x).fold(f32::MIN, f32::max);
+    let y1 = corners.iter().map(|c| c.y).fold(f32::MIN, f32::max);
     Rect {
         x: rect.x + x0,
         y: rect.y + y0,
@@ -353,6 +353,26 @@ pub(crate) fn union_rect(a: Rect, b: Rect) -> Rect {
     }
 }
 
+/// A width and a height, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[allow(
+    clippy::exhaustive_structs,
+    reason = "a size is always a width and a height"
+)]
+pub struct Size<T = f32> {
+    /// Width.
+    pub width: T,
+    /// Height.
+    pub height: T,
+}
+
+impl<T> Size<T> {
+    /// A size of `width` by `height`.
+    pub const fn new(width: T, height: T) -> Self {
+        Self { width, height }
+    }
+}
+
 /// A point in page coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[allow(clippy::exhaustive_structs, reason = "a point is always x and y")]
@@ -361,6 +381,13 @@ pub struct Point {
     pub x: f32,
     /// Distance from the top edge.
     pub y: f32,
+}
+
+impl From<(f32, f32)> for Point {
+    /// The point at (`x`, `y`).
+    fn from((x, y): (f32, f32)) -> Self {
+        Self { x, y }
+    }
 }
 
 impl Page {
@@ -1199,7 +1226,7 @@ impl Page {
             None => (x, y),
             Some(m) => match inverse(m) {
                 Some(back) => {
-                    let (lx, ly) = back.apply(x - g.x, y - g.y);
+                    let Point { x: lx, y: ly } = back.apply((x - g.x, y - g.y));
                     (g.x + lx, g.y + ly)
                 }
                 None => {
@@ -1586,7 +1613,7 @@ fn covers_point(g: &GlyphPlacement, x: f32, y: f32) -> bool {
         None => (cell, x, y),
         Some(m) => match inverse(m) {
             Some(back) => {
-                let (lx, ly) = back.apply(x - g.x, y - g.y);
+                let Point { x: lx, y: ly } = back.apply((x - g.x, y - g.y));
                 (cell, g.x + lx, g.y + ly)
             }
             None => (transformed_bounds(cell, Some(m)), x, y),
@@ -2488,9 +2515,9 @@ impl ImagePlacement {
 
     /// Display size when zoomed to fit a viewport, keeping the
     /// aspect ratio.
-    pub fn fit_size(&self, max_w: f32, max_h: f32) -> (f32, f32) {
+    pub fn fit_size(&self, max_w: f32, max_h: f32) -> Size {
         let scale = self.fit_scale(max_w, max_h);
-        (
+        Size::new(
             self.intrinsic_width as f32 * scale,
             self.intrinsic_height as f32 * scale,
         )
@@ -3100,10 +3127,14 @@ impl Transform {
             b * k + d * l + f,
         ])
     }
-    /// Where the point `(x, y)` goes.
-    pub fn apply(&self, x: f32, y: f32) -> (f32, f32) {
+    /// Where `point` goes. A `(x, y)` pair is taken as well as a [`Point`].
+    pub fn apply(&self, point: impl Into<Point>) -> Point {
+        let Point { x, y } = point.into();
         let [a, b, c, d, e, f] = self.0;
-        (a * x + c * y + e, b * x + d * y + f)
+        Point {
+            x: a * x + c * y + e,
+            y: b * x + d * y + f,
+        }
     }
     /// Whether this is the transform that changes nothing.
     pub fn is_identity(&self) -> bool {
@@ -3597,7 +3628,7 @@ impl DisplayItem {
                 .then(matrix)
                 .then(Transform::translate(-base.x, -base.y));
             for (x, y) in [(left, top), (right, top), (left, bottom), (right, bottom)] {
-                let (x, y) = matrix.apply(x, y);
+                let Point { x, y } = matrix.apply((x, y));
                 (x0, y0) = (x0.min(x - ROUNDING), y0.min(y - ROUNDING));
                 (x1, y1) = (x1.max(x + ROUNDING), y1.max(y + ROUNDING));
             }
