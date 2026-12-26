@@ -563,6 +563,7 @@ Page | struct | {  ..private }
     .lines:fn(self: &Self) -> &[LineBox]
     .line_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&LineBox>
     .line_of:fn(self: &Self, at: BookPosition) -> Option<&LineBox>
+    .line_index_of:fn(self: &Self, at: BookPosition) -> Option<usize>
     .caret_rect:fn(self: &Self, at: BookPosition) -> Option<Rect>
     .caret_rect_on:fn(self: &Self, line: &LineBox, at: BookPosition) -> Option<Rect>
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
@@ -1121,6 +1122,7 @@ display::Page | struct | {  ..private }
     .lines:fn(self: &Self) -> &[LineBox]
     .line_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&LineBox>
     .line_of:fn(self: &Self, at: BookPosition) -> Option<&LineBox>
+    .line_index_of:fn(self: &Self, at: BookPosition) -> Option<usize>
     .caret_rect:fn(self: &Self, at: BookPosition) -> Option<Rect>
     .caret_rect_on:fn(self: &Self, line: &LineBox, at: BookPosition) -> Option<Rect>
     .translate:fn(self: &mut Self, dx: f32, dy: f32)

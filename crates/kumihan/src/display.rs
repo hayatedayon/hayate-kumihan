@@ -105,6 +105,11 @@ pub struct LineBox {
 
 const LINE_VERTICAL: u8 = 1;
 const LINE_ENDS_PARAGRAPH: u8 = 2;
+/// 強制の改行が作る空行で、範囲がその改行の位置。
+const LINE_BLANK: u8 = 4;
+
+/// [`Page::push_line`] の、空行の改行の位置が無いことの印。
+pub(crate) const NO_BREAK_OFFSET: u32 = u32::MAX;
 
 impl LineBox {
     /// The box of the line. Along the line it covers the whole length the line
@@ -127,8 +132,11 @@ impl LineBox {
     /// The characters of the chapter's text on this line. Ruby readings and
     /// list markers are not counted. A line without text has an empty range.
     /// The ranges of two lines can overlap, as when one formula is broken over
-    /// them. The place of an empty range says little: it is where the line
-    /// placed before ended, which can be in another box.
+    /// them. A blank line made by a forced line break, such as the second of
+    /// `<br/><br/>`, has an empty range at the position of that break, when the
+    /// break is within [`Page::range`]. The place of another empty range says
+    /// little: it is where the line placed before ended, which can be in
+    /// another box.
     pub fn range(&self) -> ChapterRange {
         let chapter = match self.chapter {
             u32::MAX => ChapterRange::DETACHED,
@@ -156,6 +164,11 @@ impl LineBox {
     /// forced line break.
     pub fn ends_paragraph(&self) -> bool {
         self.flags & LINE_ENDS_PARAGRAPH != 0
+    }
+
+    /// `offset` の改行が作った空行か。
+    fn is_blank_at(&self, offset: usize) -> bool {
+        self.flags & LINE_BLANK != 0 && self.start as usize == offset && self.end == self.start
     }
 
     fn holds(&self, offset: usize) -> bool {
@@ -762,8 +775,18 @@ impl Page {
     /// last when several do, or else the nearest line. `None` on a page with
     /// no lines.
     pub fn line_at_point(&self, x: f32, y: f32) -> Option<&LineBox> {
-        if let Some(line) = self.lines.iter().rfind(|l| l.rect.contains((x, y))) {
-            return Some(line);
+        let mut under = self.lines.iter().filter(|l| l.rect.contains((x, y)));
+        if let Some(first) = under.next() {
+            let Some(second) = under.next() else {
+                return Some(first);
+            };
+            // 箱が重なる所は、上に描いた字の行。項目は描く順なので、後ろから探す。
+            let candidates: Vec<&LineBox> = [first, second].into_iter().chain(under).collect();
+            let drawn = self
+                .base_glyphs()
+                .rev()
+                .find_map(|g| candidates.iter().rev().find(|l| l.has_glyph(g)).copied());
+            return drawn.or_else(|| candidates.last().copied());
         }
         let distance = |l: &LineBox| {
             let r = l.rect;
@@ -783,19 +806,47 @@ impl Page {
     /// caret for and that no line holds or ends at. The ranges of two lines can overlap, as when one
     /// formula is broken over them; the first such line is returned.
     pub fn line_of(&self, at: BookPosition) -> Option<&LineBox> {
+        self.lines.get(self.line_index_of(at)?)
+    }
+
+    /// The place in [`lines`](Page::lines) of the line that
+    /// [`line_of`](Page::line_of) returns for `at`, for moving to the line
+    /// before or after it.
+    pub fn line_index_of(&self, at: BookPosition) -> Option<usize> {
         let offset = at.char_offset.get();
         let here = || {
             self.lines
                 .iter()
-                .filter(|l| l.range().chapter_index() == at.chapter_index)
+                .enumerate()
+                .filter(|(_, l)| l.range().chapter_index() == at.chapter_index)
         };
         here()
-            .find(|l| l.holds(offset))
-            .or_else(|| here().rfind(|l| l.end as usize == offset))
+            .find(|(_, l)| l.holds(offset))
+            .or_else(|| here().rfind(|(_, l)| l.end as usize == offset))
+            .map(|(index, _)| index)
             .or_else(|| {
                 let ((glyph, _), _) = self.caret_glyphs(at, None)?;
-                self.line_holding(glyph)
+                self.lines.iter().rposition(|l| l.has_glyph(glyph))
             })
+    }
+
+    /// 位置 `at` の改行が作った空行。
+    fn blank_line(&self, at: BookPosition) -> Option<&LineBox> {
+        if at.chapter_index != self.chapter_index {
+            return None;
+        }
+        let offset = at.char_offset.get();
+        self.lines.iter().find(|l| l.is_blank_at(offset))
+    }
+
+    /// 空行の頭に立てるキャレット。
+    fn caret_at_start(line: &LineBox) -> Rect {
+        let r = line.rect;
+        if line.writing_mode() == WritingMode::Vertical {
+            Rect::new(r.x, r.y + (r.height / 4.0).min(0.01), r.width, 0.0)
+        } else {
+            Rect::new(r.x + (r.width / 4.0).min(0.01), r.y, 0.0, r.height)
+        }
     }
 
     /// Where to draw a caret for the position `at`: a rectangle of no
@@ -822,6 +873,9 @@ impl Page {
     /// not made for editing text: it has no insertion or deletion, and a page
     /// is not laid out again in part.
     pub fn caret_rect(&self, at: BookPosition) -> Option<Rect> {
+        if let Some(line) = self.blank_line(at) {
+            return Some(Self::caret_at_start(line));
+        }
         let (glyph, after) = self.caret_glyphs(at, None)?.0;
         Some(self.caret_beside(glyph, after, at.char_offset.get()))
     }
@@ -833,6 +887,9 @@ impl Page {
     /// gives.
     pub fn caret_rect_on(&self, line: &LineBox, at: BookPosition) -> Option<Rect> {
         let offset = at.char_offset.get();
+        if let Some(blank) = self.blank_line(at) {
+            return Some(Self::caret_at_start(blank));
+        }
         let range = line.range();
         let at_end = range.chapter_index() == at.chapter_index
             && !range.range().is_empty()
@@ -1013,6 +1070,8 @@ impl Page {
         mut rect: Rect,
         vertical: bool,
         ends_paragraph: bool,
+        // この行が空行なら、行を作った改行の位置。無ければ `NO_BREAK_OFFSET`。
+        break_offset: u32,
     ) {
         debug_assert_eq!(
             ink,
@@ -1020,8 +1079,13 @@ impl Page {
             "字形は LineInk::push で置く"
         );
         let LineInk { text, range } = ink;
-        // 字の無い行の範囲は、前の行の終わり。ページの範囲を決めたあとで、その中に収める。
+        // 字の無い行の範囲は、改行が作った空行ならその改行の位置、ほかは前の行の終わり。
+        // ページの範囲を決めたあとで、その中に収める。
+        let blank = range.is_none() && break_offset != NO_BREAK_OFFSET;
         let (start, end) = range.unwrap_or_else(|| {
+            if blank {
+                return (break_offset, break_offset);
+            }
             let at = self.lines.last().map_or(0, |l| l.end);
             (at, at)
         });
@@ -1043,6 +1107,9 @@ impl Page {
         }
         if ends_paragraph {
             flags |= LINE_ENDS_PARAGRAPH;
+        }
+        if blank {
+            flags |= LINE_BLANK;
         }
         self.lines.push(LineBox {
             rect,
@@ -1122,10 +1189,14 @@ impl Page {
     }
 
     /// 行の範囲をページの範囲に収める。字のある行は元から中にあるので、動くのは字の無い行だけ。
+    /// 改行がページの範囲の外にある空行は、位置を持つ空行ではなくする。
     pub(crate) fn clamp_line_ranges(&mut self) {
         let low = u32::try_from(self.char_start.get()).unwrap_or(u32::MAX);
         let high = u32::try_from(self.char_end.get()).unwrap_or(u32::MAX);
         for line in &mut self.lines {
+            if !(low..high).contains(&line.start) {
+                line.flags &= !LINE_BLANK;
+            }
             line.start = line.start.clamp(low, high);
             line.end = line.end.clamp(low, high);
         }
@@ -1227,7 +1298,7 @@ impl Page {
         self.base_glyphs().next().is_some()
     }
 
-    fn base_glyphs(&self) -> impl Iterator<Item = &GlyphPlacement> {
+    fn base_glyphs(&self) -> impl DoubleEndedIterator<Item = &GlyphPlacement> {
         self.items.iter().filter_map(|item| match item {
             DisplayItem::Glyph(g) if !g.annotation => Some(g),
             _ => None,
@@ -1262,6 +1333,19 @@ impl Page {
             _ => None,
         }
         .filter(|&r| self.shown_glyphs().any(|g| in_range(g, r.start(), r.end())));
+        // 字の無い所で空行の中なら、その改行の位置。
+        if self.glyph_at_point(x, y).is_none() {
+            let blank = self
+                .lines
+                .iter()
+                .rfind(|l| l.flags & LINE_BLANK != 0 && l.rect.contains((x, y)));
+            if let Some(line) = blank {
+                return Some(BookPosition::new(
+                    self.chapter_index,
+                    CharOffset::new(line.start as usize),
+                ));
+            }
+        }
         let shown = self
             .shown_glyphs()
             .filter(|g| within.is_none_or(|r| in_range(g, r.start(), r.end())));

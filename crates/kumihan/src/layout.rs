@@ -27,7 +27,7 @@ use crate::display::{
     mark_positioned, restack, transformed_bounds, union_rect, ClipCoord, ClipPath, DisplayEffects,
     DisplayItem, FilterFn, GlyphPlacement, Gradient, ImageHandle, ImageMeta, ImagePlacement,
     LineInk, LinkArea, LinkTarget, Page, PlacedFrom, Rect, RectMark, RectPlacement, Shadow,
-    Transform,
+    Transform, NO_BREAK_OFFSET,
 };
 use crate::fonts::{FontId, FontSystem, FontWeight, GlyphFlags};
 use crate::html::{
@@ -370,7 +370,8 @@ enum Item {
     Indent(f32),
     /// Margin space (dropped at column/row start).
     Space(f32),
-    Break,
+    /// 強制の改行。本文の位置に数える改行はその位置、ほかは `NO_BREAK_OFFSET`。
+    Break(u32),
     /// Table cell boundary with the cell's own style.
     CellEnd {
         background: Option<[u8; 4]>,
@@ -450,7 +451,7 @@ impl Item {
             }
             Item::Indent(_)
             | Item::Space(_)
-            | Item::Break
+            | Item::Break(_)
             | Item::CellEnd { .. }
             | Item::AlignChange(..)
             | Item::Rule { .. }
@@ -562,7 +563,9 @@ impl Item {
                     0.0
                 }
             }
-            Item::Break | Item::CellEnd { .. } | Item::AlignChange(..) | Item::Rule { .. } => 0.0,
+            Item::Break(_) | Item::CellEnd { .. } | Item::AlignChange(..) | Item::Rule { .. } => {
+                0.0
+            }
         }
     }
     fn first_char(&self) -> Option<char> {
@@ -6533,14 +6536,14 @@ fn chapter_segments(
             // glyph to make the line count: a block of only those gets a forced break instead.
             if !has_text && blank_text_block && items.iter().any(|i| matches!(i, Item::Space(_))) {
                 if let Some(last) = items.len().checked_sub(1) {
-                    items.insert(last, Item::Break);
+                    items.insert(last, Item::Break(NO_BREAK_OFFSET));
                 }
             }
             // A forced break (`<br/>`) before the block's closing break is a blank line of its own.
             let meaningful = has_text
                 || items
                     .split_last()
-                    .is_some_and(|(_, rest)| rest.iter().any(|i| matches!(i, Item::Break)));
+                    .is_some_and(|(_, rest)| rest.iter().any(|i| matches!(i, Item::Break(_))));
             if meaningful {
                 segments.push(Segment::Text {
                     items: std::mem::take(items),
@@ -6783,7 +6786,7 @@ fn chapter_segments(
                     if !(rule_style.display_none || rule_style.visibility_hidden) {
                         flush_text(&mut segments, &mut items);
                         items.extend(rule_item(&rule_style, settings, font_aliases, vertical));
-                        items.push(Item::Break);
+                        items.push(Item::Break(NO_BREAK_OFFSET));
                         flush_text(&mut segments, &mut items);
                     }
                 }
@@ -7010,7 +7013,7 @@ fn chapter_segments(
                             break;
                         }
                         if keeps_newlines && ws_run.text == "\n" {
-                            items.push(Item::Break);
+                            items.push(Item::Break(NO_BREAK_OFFSET));
                             continue;
                         }
                         let raw = if style.white_space == crate::css::WhiteSpace::Nowrap {
@@ -7501,7 +7504,7 @@ fn chapter_segments(
                     if block_math {
                         let start = items
                             .iter()
-                            .rposition(|i| matches!(i, Item::Break))
+                            .rposition(|i| matches!(i, Item::Break(_)))
                             .map_or(0, |p| p + 1);
                         let text_before = items[start..].iter().any(shows_something);
                         // 箇条書きの行頭の印だけが前にある式は、行を改めずに印の横に置く。
@@ -7842,7 +7845,9 @@ fn chapter_segments(
                         });
                     }
                 }
-                Inline::Break { .. } => items.push(Item::Break),
+                Inline::Break { char_offset, .. } => items.push(Item::Break(
+                    u32::try_from(*char_offset).unwrap_or(NO_BREAK_OFFSET),
+                )),
                 Inline::CellEnd { ctx, .. } => {
                     let style = resolve_cached(
                         &mut style_cache,
@@ -7925,7 +7930,7 @@ fn chapter_segments(
                 }
             }
         }
-        items.push(Item::Break);
+        items.push(Item::Break(NO_BREAK_OFFSET));
         if block.tag == "caption" && block_style.caption_side == CaptionSide::Bottom {
             flush_text(&mut deferred_caption, &mut items);
         } else {
@@ -8014,6 +8019,8 @@ struct Line {
     inter_character: bool,
     /// 次の行と同じページに置く（ページを分けない式の途中）。
     holds_next: bool,
+    /// 強制の改行が作る空行なら、その改行の本文の位置。ほかは `NO_BREAK_OFFSET`。
+    break_offset: u32,
 }
 
 /// 行分けに効く指定。箱の飾りの有無によらず、どの段落にも渡す（飾りの箱を作らずに済ませる小さな値）。
@@ -8377,6 +8384,7 @@ impl<'a> LineBreaker<'a> {
             align,
             inter_character: self.inter_character,
             holds_next,
+            break_offset: NO_BREAK_OFFSET,
         };
         if let Some((next, every_line)) = self.pending_align.take() {
             self.align = next;
@@ -8452,7 +8460,7 @@ impl<'a> LineBreaker<'a> {
     /// 次の項目の式を取り出す。`replace_next` で置き換える。
     fn take_math(&mut self) -> Item {
         match self.pending.get_mut(self.pending_pos) {
-            Some(item) => std::mem::replace(item, Item::Break),
+            Some(item) => std::mem::replace(item, Item::Break(NO_BREAK_OFFSET)),
             // 段落の項目は借りているので、最初に割るときだけ写す。
             None => match &self.items[self.pos] {
                 Item::Math {
@@ -8618,13 +8626,20 @@ impl<'a> LineBreaker<'a> {
                     }
                     continue;
                 }
-                Item::Break => {
+                Item::Break(at) => {
+                    let at = *at;
                     // A forced break ends the line it is on, also an empty one:
                     // `<br/><br/>` and `<p><br/></p>` leave a blank line. The last break
                     // of the items only closes the block, so it adds no empty line.
                     self.consume();
                     if !line.is_empty() || self.rest().next().is_some() {
-                        return Some(self.finish(line, true));
+                        // 行に字下げや空きだけがあるものも空行。
+                        let blank = !line.iter().any(shows_something);
+                        let mut finished = self.finish(line, true);
+                        if blank {
+                            finished.break_offset = at;
+                        }
+                        return Some(finished);
                     }
                     continue;
                 }
@@ -9878,12 +9893,20 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, advance: f
             }
             Item::Indent(px) | Item::Space(px) => y += px,
             // Hyphen points only exist in horizontal text.
-            Item::Hyphen { .. } | Item::AlignChange(..) | Item::Break | Item::CellEnd { .. } => {}
+            Item::Hyphen { .. } | Item::AlignChange(..) | Item::Break(_) | Item::CellEnd { .. } => {
+            }
         }
     }
     links.flush(page);
     let rect = Rect::new(x_center - advance / 2.0, top, advance, max_len);
-    page.push_line(from, ink, rect, true, line.ends_paragraph);
+    page.push_line(
+        from,
+        ink,
+        rect,
+        true,
+        line.ends_paragraph,
+        line.break_offset,
+    );
 }
 
 /// Emit one horizontal row into the page with row-box top `y_top`.
@@ -10097,12 +10120,19 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
                 )));
             }
             Item::Indent(px) | Item::Space(px) => x += px,
-            Item::AlignChange(..) | Item::Break | Item::CellEnd { .. } => {}
+            Item::AlignChange(..) | Item::Break(_) | Item::CellEnd { .. } => {}
         }
     }
     links.flush(page);
     let rect = Rect::new(left, y_top, max_len, pitch);
-    page.push_line(from, ink, rect, false, line.ends_paragraph);
+    page.push_line(
+        from,
+        ink,
+        rect,
+        false,
+        line.ends_paragraph,
+        line.break_offset,
+    );
 }
 
 /// `pages` を、ページ数と表示項目の数の上限に収める。超える分はページごと捨てる。1 ページ目だけで
@@ -10272,7 +10302,7 @@ fn cell_content_len(cell: &TableCell) -> f32 {
     let mut own_line = false;
     for item in &cell.items {
         match item {
-            Item::Break => {
+            Item::Break(_) => {
                 best = best.max(segment);
                 segment = 0.0;
             }
@@ -10313,7 +10343,7 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
             best = best.max(run + glyph.advance);
             shrunk = shrunk.max(run + glyph.advance);
         }
-        if matches!(item, Item::Indent(_) | Item::Space(_) | Item::Break) {
+        if matches!(item, Item::Indent(_) | Item::Space(_) | Item::Break(_)) {
             continue;
         }
         // `anywhere` の字は、どこでも折り返せるものとして最小の幅を数える。
@@ -10899,7 +10929,7 @@ fn emit_table(
                     .cell
                     .items
                     .iter()
-                    .all(|i| matches!(i, Item::Break | Item::Space(_)));
+                    .all(|i| matches!(i, Item::Break(_) | Item::Space(_)));
                 if let Some(color) = pc.cell.background.filter(|_| !(empty_hide && cell_empty)) {
                     page.items.push(DisplayItem::Rect(RectPlacement {
                         rect: Rect {
@@ -10992,7 +11022,7 @@ fn emit_table(
                     .cell
                     .items
                     .iter()
-                    .all(|i| matches!(i, Item::Break | Item::Space(_)));
+                    .all(|i| matches!(i, Item::Break(_) | Item::Space(_)));
                 if let Some(color) = pc.cell.background.filter(|_| !(empty_hide && cell_empty)) {
                     page.items.push(DisplayItem::Rect(RectPlacement {
                         rect: Rect {
@@ -12862,7 +12892,7 @@ fn layout_chapters_inner(
                                 backdrop_filter: tag.item.backdrop_filter.clone(),
                             });
                         } else if let Some(last) = contents.last_mut() {
-                            last.items.push(Item::Break);
+                            last.items.push(Item::Break(NO_BREAK_OFFSET));
                             last.items.extend(items.iter().cloned());
                         }
                     }
@@ -13320,7 +13350,7 @@ fn layout_chapters_inner(
                                     max_width: *max_width,
                                 });
                             }
-                            Item::Break => {}
+                            Item::Break(_) => {}
                             other => current.push(other.clone()),
                         }
                     }
@@ -14280,6 +14310,7 @@ fn layout_chapters_inner(
                             Line {
                                 items: trimmed,
                                 ends_paragraph: line.ends_paragraph,
+                                break_offset: line.break_offset,
                                 align: line.align,
                                 inter_character: line.inter_character,
                                 holds_next: line.holds_next,

@@ -549,7 +549,7 @@ fn a_page_cut_at_the_item_limit_keeps_the_lines_of_what_is_left() {
     assert!(!last.is_empty());
 }
 
-/// どの字形にも当たらない位置では、行はキャレットの立つ所の行になる。
+/// 字形の無い改行の位置でも、行はキャレットの立つ所の行。
 #[test]
 fn the_line_of_a_position_without_a_glyph_is_the_line_of_its_caret() {
     let mut engine = Engine::builder()
@@ -559,7 +559,7 @@ fn the_line_of_a_position_without_a_glyph_is_the_line_of_its_caret() {
     let font = engine.load_user_font_file(FONT).unwrap();
     let mut settings = LayoutSettings::default();
     settings.font_family = font.families[0].clone();
-    // 改行も位置に数える本。位置 2 は 2 つ目の改行で、字形が無く、どの行もそこで終わらない。
+    // 改行も位置に数える本。位置 2 は 2 つ目の改行で、空行を作る。
     let book = Book::from_text("a\n\nb", "t").unwrap();
     let p = engine
         .session(book)
@@ -568,7 +568,9 @@ fn the_line_of_a_position_without_a_glyph_is_the_line_of_its_caret() {
         .unwrap()
         .page;
     let caret = p.caret_rect(at(2)).unwrap();
-    assert_eq!(p.line_of(at(2)), p.lines().last(), "{caret:?}");
+    let line = p.line_of(at(2)).unwrap();
+    assert_eq!(Some(line), p.lines().get(1));
+    assert_eq!(caret.y, line.rect().y);
 }
 
 /// 右から左の字の向きは、高さがそろわなくても、同じ行の字と比べて決める。
