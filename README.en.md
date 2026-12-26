@@ -132,6 +132,11 @@ The lines of a laid-out page are read in order with `Page::lines`, and from a po
 Inside a ligature such as `fi` the caret stands between the letters, and the character under a point and a selected range are taken letter by letter.
 These are for a screen that shows a book: there is nothing for editing text (inserting or deleting characters, or laying out again only the part that changed).
 
+### Updating from an earlier version
+
+If you draw the display list yourself, also draw the line around the characters, `GlyphPlacement::effects().stroke` (without it, some books have characters with a transparent fill that cannot be seen).
+`Fonts::glyph_stroke_image` makes the pixels of the line; a renderer that draws paths traces the outline from `Fonts::glyph_outline` with a line of `stroke.width` with round joins in `stroke.color`, and puts it over or under the fill as `stroke.order` says.
+
 ## Platforms
 
 What CI checks, and how the library is used, differ by platform.
