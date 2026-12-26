@@ -173,6 +173,11 @@ impl RendererOptions {
     /// images of the page being read and of the one
     /// [preloaded](crate::Renderer::preload) keeps the first from being
     /// dropped for the second.
+    ///
+    /// An image shown at half of its size or less is kept shrunk: at a half, a
+    /// quarter or an eighth of each side, the smallest of these that is not
+    /// smaller than what is shown. So it takes less of the cache, and it is
+    /// decoded again when it is drawn at a size that needs another step.
     pub fn with_image_cache(mut self, max_bytes: u64) -> Self {
         self.image_cache = max_bytes;
         self

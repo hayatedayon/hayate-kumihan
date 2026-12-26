@@ -8,7 +8,9 @@ use hayate_kumihan::display::{DecodedImage, ImageHandle, ImageId};
 use hayate_kumihan::{CancelToken, DisplayItem, ErrorKind, Page, Result};
 
 use crate::images::{bytes_of_size, decode, decode_cost, take};
-use crate::{catch_render, check_scale, svg_size, RenderOptions, RenderReport, Renderer};
+use crate::{
+    cache_size, catch_render, check_scale, svg_size, RenderOptions, RenderReport, Renderer,
+};
 
 /// The images of a page to decode, from
 /// [`Renderer::plan_preload`]. It borrows nothing from the renderer, so it can
@@ -298,11 +300,10 @@ impl Renderer {
         let mut planned = HashMap::new();
         for item in page.items() {
             let placed = match item {
-                DisplayItem::Image(img) if img.image().is_scalable() => {
-                    // 切り抜きが空の画像は描かないので、作らない。
-                    svg_size(img, scale).map(|size| (img.image(), img.href(), Some(size)))
-                }
-                DisplayItem::Image(img) => Some((img.image(), img.href(), None)),
+                // 切り抜きが空の画像は描かないので、作らない。
+                DisplayItem::Image(img) => svg_size(img, scale)
+                    .is_some()
+                    .then(|| (img.image(), img.href(), cache_size(img, scale))),
                 _ => None,
             };
             let mask = item.effects().mask_image.as_ref();
@@ -402,6 +403,10 @@ impl Renderer {
         times: usize,
     ) {
         self.images.note_left_out(image, pixels);
+        // SVG でない画像の大きさは覚えの段で、小さくしか描けなかったことではない。
+        if size.is_some() && !image.is_scalable() {
+            return;
+        }
         // マスクは大きさを頼まないので、画像の大きさと比べる。
         let (w, h) = size.unwrap_or((image.width(), image.height()));
         if pixels.width() < w || pixels.height() < h {

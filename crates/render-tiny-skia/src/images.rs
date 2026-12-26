@@ -14,7 +14,8 @@ fn next_epoch() -> u64 {
     EPOCH.fetch_add(1, Ordering::Relaxed)
 }
 
-/// 覚えの見出し（画像の目印と大きさ）。SVG は描く大きさごとの絵で、ほかの画像は大きさを 0 とする。
+/// 覚えの見出し（画像の目印と大きさ）。SVG は描く大きさごとの絵で、ほかの画像は縮めた段の
+/// 大きさ、元の大きさなら 0。失敗は、SVG でなければ大きさに依らないので 0 で覚える。
 pub(crate) type Key = (u64, u32, u32);
 
 /// 覚えておく失敗の数の上限。超えたら忘れて、次に出たときにもう一度試す。
@@ -257,6 +258,12 @@ impl ImageCache {
         self.limit.saturating_sub(kept)
     }
 
+    /// テストで、覚えている失敗の数を見る。
+    #[cfg(test)]
+    pub(crate) fn failures(&self) -> usize {
+        self.failures
+    }
+
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -300,12 +307,12 @@ impl ImageCache {
 
     /// 先読みで画素にしても覚えに残らない画像。
     pub(crate) fn too_large_to_keep(&self, image: &ImageHandle, size: Option<(u32, u32)>) -> bool {
-        bytes_of_size(image, size.filter(|_| image.is_scalable())) > self.limit
+        bytes_of_size(image, size) > self.limit
     }
 
     /// `image` の画素。覚えに無ければ展開する。SVG の中の描けない画像は
-    /// [`ImageCache::left_out`] に控える。`size` は SVG を描く大きさで、
-    /// `None` なら元の大きさ。ほかの画像では使わない。
+    /// [`ImageCache::left_out`] に控える。`size` は SVG を描く大きさか、ほかの画像を縮める
+    /// 段の大きさで、`None` なら元の大きさ。
     pub(crate) fn get(
         &mut self,
         image: &ImageHandle,
@@ -337,7 +344,6 @@ impl ImageCache {
         if image.holds_pixels() {
             return image.decode().map_err(|error| error.kind());
         }
-        let size = size.filter(|_| image.is_scalable());
         let key = self.key(image, size);
         if let Some(found) = self.lookup(key, image) {
             return found.map_err(|(kind, _)| kind);
@@ -411,7 +417,7 @@ impl ImageCache {
                 return Some(Ok(pixels));
             }
         }
-        let slots = self.failed.get_mut(&key)?;
+        let slots = self.failed.get_mut(&failure_key(key, image))?;
         let (failed, kind, id) = slots
             .iter_mut()
             .find(|(failed, ..)| failed.same_image(image))?;
@@ -432,7 +438,6 @@ impl ImageCache {
         made: Result<&Arc<DecodedImage>, ErrorKind>,
         boundary: u64,
     ) {
-        let size = size.filter(|_| image.is_scalable());
         let key = self.key(image, size);
         match made {
             Ok(pixels) => {
@@ -459,7 +464,7 @@ impl ImageCache {
             self.failed.clear();
             self.failures = 0;
         }
-        let slots = self.failed.entry(key).or_default();
+        let slots = self.failed.entry(failure_key(key, image)).or_default();
         if slots.len() >= SLOTS {
             slots.remove(0);
             self.failures -= 1;
@@ -469,7 +474,7 @@ impl ImageCache {
     }
 
     pub(crate) fn key(&self, image: &ImageHandle, size: Option<(u32, u32)>) -> Key {
-        let (width, height) = size.filter(|_| image.is_scalable()).unwrap_or((0, 0));
+        let (width, height) = size.unwrap_or((0, 0));
         (self.id_of(image), width, height)
     }
 
@@ -538,6 +543,15 @@ impl ImageCache {
     }
 }
 
+/// 失敗を覚える見出し。ラスター画像の展開の失敗は、どの段でも同じ。
+fn failure_key(key: Key, image: &ImageHandle) -> Key {
+    if image.is_scalable() {
+        key
+    } else {
+        (key.0, 0, 0)
+    }
+}
+
 /// 覚えの見出しに使う目印。[`ImageHandle::id`] はラスター画像の中身を全部読むので、描画器の
 /// 錠の中で呼ばないように、長さと所々のバイトから作る。同じ目印の別の画像は
 /// [`ImageHandle::same_image`] で分ける。
@@ -591,7 +605,8 @@ pub(crate) fn decode(
     size: Option<(u32, u32)>,
 ) -> Result<Arc<DecodedImage>, ErrorKind> {
     match size {
-        Some((width, height)) => image.decode_at(width, height),
+        Some((width, height)) if image.is_scalable() => image.decode_at(width, height),
+        Some((width, height)) => image.decode_scaled(width, height),
         None => image.decode(),
     }
     .map_err(|error| error.kind())
