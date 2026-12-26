@@ -559,7 +559,7 @@ fn open_path_as(path: &Path, format: Format, options: &OpenOptions) -> Result<Bo
         #[cfg(not(feature = "mobi"))]
         Format::Mobi => Err(stub::disabled!("mobi")),
         #[cfg(feature = "kfx")]
-        Format::Kfx => open_kfx(path),
+        Format::Kfx => open_kfx(path, !options.skip_page_text_positions),
         #[cfg(not(feature = "kfx"))]
         Format::Kfx => Err(stub::disabled!("kfx")),
         #[cfg(feature = "mobi")]
@@ -567,7 +567,11 @@ fn open_path_as(path: &Path, format: Format, options: &OpenOptions) -> Result<Bo
         #[cfg(not(feature = "mobi"))]
         Format::Pdb => Err(stub::disabled!("mobi")),
         #[cfg(feature = "pdf")]
-        Format::Pdf => open_pdf(path, options.password.as_deref()),
+        Format::Pdf => open_pdf(
+            path,
+            options.password.as_deref(),
+            !options.skip_page_text_positions,
+        ),
         #[cfg(not(feature = "pdf"))]
         Format::Pdf => Err(stub::disabled!("pdf")),
         #[cfg(feature = "comic")]
@@ -722,7 +726,7 @@ fn open_bytes_as(bytes: &[u8], format: Format, options: &OpenOptions) -> Result<
         #[cfg(not(feature = "mobi"))]
         Format::Mobi => Err(stub::disabled!("mobi")),
         #[cfg(feature = "kfx")]
-        Format::Kfx => parse_kfx_book(bytes),
+        Format::Kfx => parse_kfx_book(bytes, !options.skip_page_text_positions),
         #[cfg(not(feature = "kfx"))]
         Format::Kfx => Err(stub::disabled!("kfx")),
         #[cfg(feature = "mobi")]
@@ -739,7 +743,12 @@ fn open_bytes_as(bytes: &[u8], format: Format, options: &OpenOptions) -> Result<
             if bytes.len() as u64 > crate::pdf::MAX_PDF_BYTES {
                 return Err(Error::limit_exceeded("pdf file bytes"));
             }
-            parse_pdf_book(bytes, Path::new(""), options.password.as_deref())
+            parse_pdf_book(
+                bytes,
+                Path::new(""),
+                options.password.as_deref(),
+                !options.skip_page_text_positions,
+            )
         }
         #[cfg(not(feature = "pdf"))]
         Format::Pdf => Err(stub::disabled!("pdf")),

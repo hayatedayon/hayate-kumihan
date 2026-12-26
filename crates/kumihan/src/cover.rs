@@ -208,6 +208,7 @@ mod tests {
                     height: Some(2),
                 }),
                 page_spread: None,
+                text_map: None,
             }],
             ..BookParts::default()
         };

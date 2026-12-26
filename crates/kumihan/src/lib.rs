@@ -281,6 +281,7 @@ mod test_chapters;
 mod test_faces;
 #[cfg(test)]
 mod test_scaling;
+mod text_map;
 #[cfg(test)]
 mod test_scaling_check {
     use std::time::Duration;
@@ -1405,6 +1406,13 @@ pub enum Limit {
     /// The cap on the chapters, where a format leaves out the ones past it
     /// rather than refuse the book.
     Chapters,
+    /// The cap on the positions of the text over the picture pages of a PDF
+    /// (see [`FixedLayoutPage::has_text_positions`]): 64 MiB a book, and
+    /// 200,000 runs or a million characters a page. The pages past it have no
+    /// positions; no text is left out.
+    ///
+    /// [`FixedLayoutPage::has_text_positions`]: crate::FixedLayoutPage::has_text_positions
+    TextPositions,
 }
 
 /// What a [`LayoutWarning`] is about.
@@ -2966,6 +2974,7 @@ mod tests {
             height: Some(800),
             image: None,
             page_spread: None,
+            text_map: None,
         }];
         let lay = |scale: f32| {
             engine
@@ -3023,6 +3032,7 @@ mod tests {
                 height: Some(800),
                 image: None,
                 page_spread: None,
+                text_map: None,
             }];
             let settings = LayoutSettings {
                 page_width: 300.0,
@@ -3067,6 +3077,7 @@ mod tests {
             height: Some(800),
             image: None,
             page_spread: None,
+            text_map: None,
         }];
         // Image-only path leaves it empty; typeset path fills it.
         let empty = fixed_layout_single_page(&book, 0, 1200.0, 1600.0).unwrap();
@@ -4031,6 +4042,7 @@ mod layout_tests {
             height: Some(800),
             image,
             page_spread: None,
+            text_map: None,
         };
         book.fixed_layout_pages = vec![
             // 画像のページ（z は 0）が先、文字のページ（-1 の箱）が後に組まれる。

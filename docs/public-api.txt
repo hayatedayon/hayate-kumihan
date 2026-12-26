@@ -254,9 +254,10 @@ FilterFn | enum [non_exhaustive] | { Blur(f32), Brightness(f32), Contrast(f32), 
 FixedLayoutImage | struct [non_exhaustive] | { href: String, media_type: String, width: Option<u32>, height: Option<u32> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-FixedLayoutPage | struct [non_exhaustive] | { spine_index: usize, chapter_index: Option<usize>, href: String, idref: Option<String>, linear: bool, width: Option<u32>, height: Option<u32>, image: Option<FixedLayoutImage>, page_spread: Option<PageSpreadSide> }
+FixedLayoutPage | struct [non_exhaustive] | { spine_index: usize, chapter_index: Option<usize>, href: String, idref: Option<String>, linear: bool, width: Option<u32>, height: Option<u32>, image: Option<FixedLayoutImage>, page_spread: Option<PageSpreadSide> ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+    .has_text_positions:fn(self: &Self) -> bool
 FixedPagePlacement | struct [non_exhaustive] | { page_index: usize, x: f32, y: f32, width: f32, height: f32, scale: f32 }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -474,7 +475,7 @@ LayoutWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterFailed
 LeftOutImage | struct [non_exhaustive] | { id: ImageId, href: Option<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance, SelectorMatching, Svg, SvgText, CssBytes, FontBytes, TocEntries, ImageBytes, EntryBytes, StyleSheets, MediaOverlays, Chapters }
+Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance, SelectorMatching, Svg, SvgText, CssBytes, FontBytes, TocEntries, ImageBytes, EntryBytes, StyleSheets, MediaOverlays, Chapters, TextPositions }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 LineBox | struct | {  ..private }
@@ -508,7 +509,7 @@ NonLinear | enum | { OutOfFlow, InFlow }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .includes:fn(self: Self, chapter: &Chapter) -> bool
-OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<Size>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken>, password: Option<String> }
+OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<Size>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken>, password: Option<String> ..private }
     traits: Clone, Debug, Default
     auto: Send, Sync, Unpin
     .with_rendition_index:fn<impl Into<Option<usize>>>(self: Self, index: impl Into) -> Self
@@ -516,6 +517,7 @@ OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer
     .with_prefer_language:fn<impl crate::OptionalText<String>>(self: Self, language: impl OptionalText) -> Self
     .with_prefer_access_mode:fn<impl crate::OptionalText<String>>(self: Self, mode: impl OptionalText) -> Self
     .with_viewport:fn<impl Into<Option<Size>>>(self: Self, viewport: impl Into) -> Self
+    .with_page_text_positions:fn(self: Self, on: bool) -> Self
     .with_max_text_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
     .with_max_total_image_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
     .with_max_chapters:fn<impl Into<Option<usize>>>(self: Self, chapters: impl Into) -> Self
@@ -799,9 +801,10 @@ book::Creator | struct [non_exhaustive] | { name: String, role: Option<String>, 
 book::FixedLayoutImage | struct [non_exhaustive] | { href: String, media_type: String, width: Option<u32>, height: Option<u32> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-book::FixedLayoutPage | struct [non_exhaustive] | { spine_index: usize, chapter_index: Option<usize>, href: String, idref: Option<String>, linear: bool, width: Option<u32>, height: Option<u32>, image: Option<FixedLayoutImage>, page_spread: Option<PageSpreadSide> }
+book::FixedLayoutPage | struct [non_exhaustive] | { spine_index: usize, chapter_index: Option<usize>, href: String, idref: Option<String>, linear: bool, width: Option<u32>, height: Option<u32>, image: Option<FixedLayoutImage>, page_spread: Option<PageSpreadSide> ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+    .has_text_positions:fn(self: &Self) -> bool
 book::GuideEntry | struct [non_exhaustive] | { kind: String, title: String, href: String, fragment: Option<String>, chapter_index: Option<usize>, char_offset: Option<CharOffset> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -818,7 +821,7 @@ book::NonLinear | enum | { OutOfFlow, InFlow }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .includes:fn(self: Self, chapter: &Chapter) -> bool
-book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<Size>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken>, password: Option<String> }
+book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<Size>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken>, password: Option<String> ..private }
     traits: Clone, Debug, Default
     auto: Send, Sync, Unpin
     .with_rendition_index:fn<impl Into<Option<usize>>>(self: Self, index: impl Into) -> Self
@@ -826,6 +829,7 @@ book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, 
     .with_prefer_language:fn<impl crate::OptionalText<String>>(self: Self, language: impl OptionalText) -> Self
     .with_prefer_access_mode:fn<impl crate::OptionalText<String>>(self: Self, mode: impl OptionalText) -> Self
     .with_viewport:fn<impl Into<Option<Size>>>(self: Self, viewport: impl Into) -> Self
+    .with_page_text_positions:fn(self: Self, on: bool) -> Self
     .with_max_text_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
     .with_max_total_image_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
     .with_max_chapters:fn<impl Into<Option<usize>>>(self: Self, chapters: impl Into) -> Self

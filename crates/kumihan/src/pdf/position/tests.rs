@@ -53,7 +53,8 @@ fn read(font: &str, resources: &str, content: &str, extra: &[String]) -> PageCon
         &content,
         page_resources(&doc, id),
         page_box(&doc, id),
-        &mut MetricsCache::default(),
+        Some(&mut MetricsCache::default()),
+        &mut Default::default(),
     );
     // 場所を持つページは、本文の行と字数が 1 対 1 に並ぶ。
     if !page.text.lines.is_empty() {
@@ -356,6 +357,60 @@ fn a_font_without_widths_is_approximate() {
     let cell = cells(&page, 0)[1];
     assert!(cell.unwrap().approximate);
     expect(cell, em(15.0, 20.0, 100.0, 10.0), Direction::Right);
+}
+
+#[test]
+fn courier_without_widths_advances_by_600() {
+    for name in [
+        "Courier",
+        "Courier-Bold",
+        "Courier-Oblique",
+        "Courier-BoldOblique",
+    ] {
+        let font = format!("<< /Type /Font /Subtype /Type1 /BaseFont /{name} >>");
+        let page = read(
+            &font,
+            "",
+            &format!("{FULL}BT /F1 10 Tf 10 100 Td (Ai) Tj ET"),
+            &[],
+        );
+        let cell = cells(&page, 0)[1];
+        assert!(!cell.unwrap().approximate, "{name}");
+        expect(cell, em(16.0, 22.0, 100.0, 10.0), Direction::Right);
+    }
+}
+
+#[test]
+fn a_q_left_out_at_the_limit_takes_its_q_with_it() {
+    let depth = MAX_GRAPHICS_STACK;
+    let content = format!(
+        "{} q 1 0 0 1 50 0 cm Q {} BT /F1 10 Tf 10 100 Td (A) Tj ET",
+        "q 1 0 0 1 1 0 cm ".repeat(depth),
+        "Q ".repeat(depth),
+    );
+    let page = simple(&content);
+    // 積んだ分を全部戻すので、字は元の位置にある。
+    expect(
+        cells(&page, 0)[0],
+        em(10.0, 15.0, 100.0, 10.0),
+        Direction::Right,
+    );
+}
+
+#[test]
+fn a_rotated_page_keeps_places_on_the_picture() {
+    // 回して見せる指定は、画像の上の割合を変えない。
+    let page = read(
+        &simple_font(),
+        ">> /Rotate 90 /Extra <<",
+        &format!("{FULL}BT /F1 10 Tf 10 100 Td (A) Tj ET"),
+        &[],
+    );
+    expect(
+        cells(&page, 0)[0],
+        em(10.0, 15.0, 100.0, 10.0),
+        Direction::Right,
+    );
 }
 
 #[test]

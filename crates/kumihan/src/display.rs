@@ -3792,6 +3792,7 @@ mod tests {
                 height: Some(800),
                 image: None,
                 page_spread: None,
+                text_map: None,
             });
         }
         let spread = crate::fixed_layout::FixedSpread {

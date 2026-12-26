@@ -27,6 +27,7 @@ use crate::book::{BookParts, ChapterPart};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 use std::path::Path;
+use std::rc::Rc;
 
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
@@ -38,10 +39,11 @@ use crate::book::{
 use crate::location::CharOffset;
 use crate::pdf_tail::Tail;
 
+mod map;
 mod position;
 mod text;
-use position::{MetricsCache, PageText, Positions};
-use text::{decode_text, page_fonts, FontInfo};
+use position::{placement_of, MetricsCache, PageText, Positions};
+use text::{decode_text, page_fonts, FontCache, FontInfo};
 
 pub(crate) const MAX_PDF_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const MAX_PAGES: usize = 5_000;
@@ -66,19 +68,22 @@ const MAX_PATTERN_INVOCATIONS: usize = 256;
 /// real pages are a few thousand points across, and unbounded
 /// values would only bloat or break the generated SVG.
 const MAX_COORDINATE: f64 = 1_000_000.0;
+/// 本 1 冊の字の位置に使うメモリの上限。超えた後のページには位置を作らない。
+const MAX_TEXT_MAP_BYTES: usize = 64 * 1024 * 1024;
+const TEXT_LIMIT: BookWarningKind = BookWarningKind::LimitReached(crate::Limit::TextPositions);
 
 /// Open a PDF file as a book.
-pub(crate) fn open_pdf(path: &Path, password: Option<&str>) -> Result<BookParts> {
-    crate::book::guard(|| open_pdf_unguarded(path, password))
+pub(crate) fn open_pdf(path: &Path, password: Option<&str>, positions: bool) -> Result<BookParts> {
+    crate::book::guard(|| open_pdf_unguarded(path, password, positions))
 }
 
-fn open_pdf_unguarded(path: &Path, password: Option<&str>) -> Result<BookParts> {
+fn open_pdf_unguarded(path: &Path, password: Option<&str>, positions: bool) -> Result<BookParts> {
     let meta = std::fs::metadata(path)?;
     if meta.len() > MAX_PDF_BYTES {
         return Err(Error::limit_exceeded("pdf file bytes"));
     }
     let bytes = crate::cancel::read_file(path)?;
-    parse_pdf_book(&bytes, path, password)
+    parse_pdf_book(&bytes, path, password, positions)
 }
 
 fn deref<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Object> {
@@ -1187,6 +1192,7 @@ struct PageInterpreter<'a> {
     total_content_bytes: usize,
     form_invocations: usize,
     pattern_invocations: usize,
+    font_cache: FontCache,
 }
 
 impl<'a> PageInterpreter<'a> {
@@ -1206,6 +1212,7 @@ impl<'a> PageInterpreter<'a> {
             total_content_bytes: 0,
             form_invocations: 0,
             pattern_invocations: 0,
+            font_cache: FontCache::default(),
         }
     }
 
@@ -1299,7 +1306,7 @@ impl<'a> PageInterpreter<'a> {
         let pattern_resources = get(self.doc, dict, "Resources")
             .and_then(|o| dict_of(self.doc, o))
             .or(resources);
-        let fonts = page_fonts(self.doc, pattern_resources);
+        let fonts = page_fonts(self.doc, pattern_resources, &mut self.font_cache);
         let prefix = format!("p{}-", self.pattern_invocations);
         let mut sub = PageInterpreter::new(self.doc, (x0, y0, x1, y1));
         sub.vectors.def_prefix = prefix.clone();
@@ -1376,7 +1383,7 @@ impl<'a> PageInterpreter<'a> {
     fn soft_mask_def(
         &mut self,
         resources: Option<&Dictionary>,
-        fonts: &HashMap<String, FontInfo>,
+        fonts: &HashMap<String, Rc<FontInfo>>,
         ext_gstate: &Dictionary,
         depth: usize,
     ) -> Option<Option<String>> {
@@ -1412,7 +1419,7 @@ impl<'a> PageInterpreter<'a> {
             get(self.doc, group_dict, "Resources").and_then(|o| dict_of(self.doc, o));
         let owned_fonts;
         let group_fonts = if group_resources.is_some() {
-            owned_fonts = page_fonts(self.doc, group_resources);
+            owned_fonts = page_fonts(self.doc, group_resources, &mut self.font_cache);
             &owned_fonts
         } else {
             fonts
@@ -1820,7 +1827,7 @@ impl<'a> PageInterpreter<'a> {
     fn do_xobject(
         &mut self,
         resources: Option<&Dictionary>,
-        fonts: &HashMap<String, FontInfo>,
+        fonts: &HashMap<String, Rc<FontInfo>>,
         name: &str,
         depth: usize,
     ) {
@@ -1868,7 +1875,7 @@ impl<'a> PageInterpreter<'a> {
                     get(self.doc, dict, "Resources").and_then(|o| dict_of(self.doc, o));
                 let owned_fonts;
                 let form_fonts = if form_resources.is_some() {
-                    owned_fonts = page_fonts(self.doc, form_resources);
+                    owned_fonts = page_fonts(self.doc, form_resources, &mut self.font_cache);
                     &owned_fonts
                 } else {
                     fonts
@@ -1918,7 +1925,7 @@ impl<'a> PageInterpreter<'a> {
         &mut self,
         content: &[u8],
         resources: Option<&Dictionary>,
-        fonts: &HashMap<String, FontInfo>,
+        fonts: &HashMap<String, Rc<FontInfo>>,
         depth: usize,
     ) {
         self.total_content_bytes = self.total_content_bytes.saturating_add(content.len());
@@ -2020,7 +2027,9 @@ impl<'a> PageInterpreter<'a> {
                         continue;
                     }
                     // Operator.
-                    let font = font_name.as_ref().and_then(|n| fonts.get(n));
+                    let font = font_name
+                        .as_ref()
+                        .and_then(|n| fonts.get(n).map(Rc::as_ref));
                     self.positions
                         .operator(self.doc, resources, &word, &operands);
                     match word.as_str() {
@@ -2415,17 +2424,25 @@ struct PageContent {
     painted: Vec<PaintedPath>,
     defs: Vec<String>,
     /// 字の場所。行は `lines` と 1 対 1 に並ぶ。
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "本に持たせるまで、テストから読む")
-    )]
     text: PageText,
     /// `images` と同じ並びの、置いた時の変形。
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "本に持たせるまで、テストから読む")
-    )]
     draws: Vec<Option<Matrix>>,
+}
+
+/// 内容の流れが画像を置けるページか。置けないページは字の場所を追わない。
+/// 画像は、資源の画像かフォームを `Do` で描いて置く。
+fn may_place_picture(doc: &Document, resources: Option<&Dictionary>) -> bool {
+    resources
+        .and_then(|r| get(doc, r, "XObject"))
+        .and_then(|o| dict_of(doc, o))
+        .is_some_and(|objects| {
+            objects.iter().any(|(_, obj)| {
+                dict_of(doc, obj)
+                    .and_then(|d| get(doc, d, "Subtype"))
+                    .and_then(name_of)
+                    .is_some_and(|subtype| subtype == "Image" || subtype == "Form")
+            })
+        })
 }
 
 /// Interpret one page content stream.
@@ -2434,14 +2451,22 @@ fn extract_page_text(
     content: &[u8],
     resources: Option<&Dictionary>,
     page_box: (f64, f64, f64, f64),
-    widths: &mut MetricsCache,
+    widths: Option<&mut MetricsCache>,
+    font_cache: &mut FontCache,
 ) -> PageContent {
-    let fonts = page_fonts(doc, resources);
+    let fonts = page_fonts(doc, resources, font_cache);
     let mut interpreter = PageInterpreter::new(doc, page_box);
-    interpreter.positions = Positions::new(std::mem::take(widths));
+    interpreter.font_cache = std::mem::take(font_cache);
+    let mut widths = widths;
+    if let Some(widths) = widths.as_deref_mut() {
+        interpreter.positions = Positions::new(std::mem::take(widths));
+    }
     interpreter.run(content, resources, &fonts, 0);
+    *font_cache = std::mem::take(&mut interpreter.font_cache);
     let (text, cache) = interpreter.positions.finish();
-    *widths = cache.unwrap_or_default();
+    if let Some(widths) = widths {
+        *widths = cache.unwrap_or_default();
+    }
     PageContent {
         lines: interpreter.lines,
         images: interpreter.images,
@@ -2890,14 +2915,18 @@ pub(crate) fn parse_pdf_book(
     bytes: &[u8],
     path: &Path,
     password: Option<&str>,
+    positions: bool,
 ) -> Result<BookParts> {
-    crate::book::guard(|| parse_pdf_book_unguarded(bytes, path, password))
+    let budget = positions.then_some(MAX_TEXT_MAP_BYTES);
+    crate::book::guard(|| parse_pdf_book_unguarded(bytes, path, password, budget))
 }
 
+/// `budget` は字の位置に使えるメモリの残り。`None` は作らない。
 fn parse_pdf_book_unguarded(
     bytes: &[u8],
     path: &Path,
     password: Option<&str>,
+    mut budget: Option<usize>,
 ) -> Result<BookParts> {
     if !bytes.starts_with(b"%PDF-") {
         return Err(Error::unsupported("not a pdf"));
@@ -2951,6 +2980,8 @@ fn parse_pdf_book_unguarded(
     let mut total_image_bytes = 0usize;
     let mut image_only_pages = 0usize;
     let mut widths = MetricsCache::default();
+    let mut font_cache = FontCache::default();
+    let mut builder = map::Builder::default();
     let mut warnings = Warnings::default();
 
     for (index, page_id) in page_ids.iter().enumerate() {
@@ -2965,8 +2996,16 @@ fn parse_pdf_book_unguarded(
             images: image_objects,
             mut painted,
             defs: vector_defs,
-            ..
-        } = extract_page_text(&doc, &content, resources, page_box, &mut widths);
+            text,
+            draws,
+        } = extract_page_text(
+            &doc,
+            &content,
+            resources,
+            page_box,
+            (budget.is_some() && may_place_picture(&doc, resources)).then_some(&mut widths),
+            &mut font_cache,
+        );
         // A page-covering filled rectangle painted first is a
         // slide/page background. On a text page it would only
         // add a blank page-sized block after the text in
@@ -3007,7 +3046,8 @@ fn parse_pdf_book_unguarded(
         // Why a picture of the page was not taken out, told only when
         // the page is left with none.
         let mut dropped = None;
-        for obj in candidates.iter().take(256) {
+        let mut best_object = None;
+        for (at, obj) in candidates.iter().enumerate().take(256) {
             let extracted = extract_image(&doc, obj);
             if extracted.is_none() {
                 dropped = dropped.or_else(|| undrawn_picture(&doc, obj));
@@ -3020,6 +3060,7 @@ fn parse_pdf_book_unguarded(
                     .unwrap_or(0);
                 if area > best_area {
                     best = Some(img);
+                    best_object = Some(at);
                 }
             }
         }
@@ -3055,6 +3096,7 @@ fn parse_pdf_book_unguarded(
                     height: Some(height),
                 }),
                 page_spread: None,
+                text_map: None,
             });
             img_tag = format!("<p><img src=\"{href}\" alt=\"\"/></p>");
             if lines.is_empty() {
@@ -3092,6 +3134,7 @@ fn parse_pdf_book_unguarded(
                         height: Some(height),
                     }),
                     page_spread: None,
+                    text_map: None,
                 });
                 image_only_pages += 1;
             }
@@ -3112,6 +3155,32 @@ fn parse_pdf_book_unguarded(
             index + 1,
             body
         );
+        // 内容の流れで描いた画像が固定のページの絵になる時だけ、字の位置を作る。
+        let placement =
+            best_object.and_then(|at| placement_of(&candidates, &draws, &candidates[at]));
+        if let (Some(left), Some(placement), false) = (budget, placement, lines.is_empty()) {
+            let href = format!("page{:04}.xhtml", index + 1);
+            if text.overflowed() {
+                warnings.push(TEXT_LIMIT, Some(&href));
+            }
+            let plain = crate::html::plain_text_of_markup(&xhtml, &href);
+            let built = map::build(&mut builder, &text, &lines, &plain, &placement, page_box);
+            if let Some(map) = built {
+                match left.checked_sub(map.bytes()) {
+                    Some(rest) => {
+                        budget = Some(rest);
+                        if let Some(page) = fixed_pages.last_mut() {
+                            page.text_map = Some(std::sync::Arc::new(map));
+                        }
+                    }
+                    None => {
+                        budget = None;
+                        warnings.push(TEXT_LIMIT, Some(&href));
+                    }
+                }
+            }
+        }
+        widths.recycle(text);
         chapters.push(ChapterPart {
             href: format!("page{:04}.xhtml", index + 1),
             xhtml,
@@ -3222,6 +3291,7 @@ pub(crate) mod tests {
             &assemble(&objects, "/Root 1 0 R"),
             Path::new("patch.pdf"),
             None,
+            true,
         )
         .unwrap();
         let svg = String::from_utf8_lossy(&book.images["images/page0001-vector.svg"]);
@@ -3281,7 +3351,7 @@ pub(crate) mod tests {
 
     #[test]
     fn pdf_text_tounicode_outline_metadata() {
-        let book = parse_pdf_book(&sample_pdf(), Path::new("sample.pdf"), None).unwrap();
+        let book = parse_pdf_book(&sample_pdf(), Path::new("sample.pdf"), None, true).unwrap();
         assert_eq!(book.title, "Self Made PDF");
         assert_eq!(book.metadata.creators, vec!["Self Author"]);
         assert_eq!(book.chapters.len(), 2);
@@ -3297,8 +3367,8 @@ pub(crate) mod tests {
         assert_eq!(book.toc[0].chapter_index, Some(0));
         assert!(!book.fixed_layout);
         // Garbage errors, never panics.
-        assert!(parse_pdf_book(b"%PDF- garbage", Path::new("x.pdf"), None).is_err());
-        assert!(parse_pdf_book(b"not pdf", Path::new("x.pdf"), None).is_err());
+        assert!(parse_pdf_book(b"%PDF- garbage", Path::new("x.pdf"), None, true).is_err());
+        assert!(parse_pdf_book(b"not pdf", Path::new("x.pdf"), None, true).is_err());
     }
 
     /// Assemble a PDF from raw object bodies (1-based) and a
@@ -3353,7 +3423,7 @@ pub(crate) mod tests {
             image("/Width 100000 /Height 100000"),
         ];
         let bytes = assemble(&objects, "/Root 1 0 R");
-        let book = parse_pdf_book(&bytes, Path::new("a.pdf"), None)
+        let book = parse_pdf_book(&bytes, Path::new("a.pdf"), None, true)
             .unwrap()
             .into_book();
         let told: Vec<_> = book
@@ -3401,7 +3471,7 @@ pub(crate) mod tests {
 
     #[test]
     fn pdf_vector_paths_become_page_svg() {
-        let book = parse_pdf_book(&vector_pdf(), Path::new("v.pdf"), None)
+        let book = parse_pdf_book(&vector_pdf(), Path::new("v.pdf"), None, true)
             .unwrap()
             .into_book();
         assert!(book.chapters[0].xhtml.contains("Vector Page"));
@@ -3459,8 +3529,13 @@ pub(crate) mod tests {
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>".to_vec(),
             stream("1 0 0 rg 10 10 180 180 re f").into_bytes(),
         ];
-        let book =
-            parse_pdf_book(&assemble(&objects, "/Root 1 0 R"), Path::new("v.pdf"), None).unwrap();
+        let book = parse_pdf_book(
+            &assemble(&objects, "/Root 1 0 R"),
+            Path::new("v.pdf"),
+            None,
+            true,
+        )
+        .unwrap();
         assert!(book.fixed_layout);
         assert_eq!(book.fixed_layout_pages.len(), 1);
     }
@@ -3475,7 +3550,8 @@ pub(crate) mod tests {
             content.as_bytes(),
             None,
             (0.0, 0.0, 200.0, 200.0),
-            &mut MetricsCache::default(),
+            Some(&mut MetricsCache::default()),
+            &mut Default::default(),
         )
         .painted;
         assert_eq!(painted.len(), MAX_VECTOR_PATHS);
@@ -3489,7 +3565,8 @@ pub(crate) mod tests {
             content.as_bytes(),
             None,
             (0.0, 0.0, 200.0, 200.0),
-            &mut MetricsCache::default(),
+            Some(&mut MetricsCache::default()),
+            &mut Default::default(),
         )
         .painted;
         assert_eq!(painted.len(), 1);
@@ -3504,7 +3581,8 @@ pub(crate) mod tests {
             content.as_bytes(),
             None,
             (0.0, 0.0, 200.0, 200.0),
-            &mut MetricsCache::default(),
+            Some(&mut MetricsCache::default()),
+            &mut Default::default(),
         )
         .painted;
         assert_eq!(painted.len(), 1);
@@ -3515,7 +3593,8 @@ pub(crate) mod tests {
             b"1e999 0 m 0 0 l S 99999999 0 m 0 0 l S 0 0 10 10 re f",
             None,
             (0.0, 0.0, 200.0, 200.0),
-            &mut MetricsCache::default(),
+            Some(&mut MetricsCache::default()),
+            &mut Default::default(),
         )
         .painted;
         assert_eq!(painted.len(), 1);
@@ -3553,6 +3632,7 @@ pub(crate) mod tests {
             &assemble(&objects, "/Root 1 0 R"),
             Path::new("advanced.pdf"),
             None,
+            true,
         )
         .unwrap();
         assert!(
@@ -3616,6 +3696,7 @@ pub(crate) mod tests {
             &assemble(&objects, "/Root 1 0 R"),
             Path::new("mesh.pdf"),
             None,
+            true,
         )
         .unwrap();
         let svg = String::from_utf8_lossy(&book.images["images/page0001-vector.svg"]);
@@ -3810,7 +3891,7 @@ pub(crate) mod tests {
                 .collect::<String>(),
             "d41d8cd98f00b204e9800998ecf8427e"
         );
-        let book = parse_pdf_book(&encrypted_pdf(b""), Path::new("enc.pdf"), None)
+        let book = parse_pdf_book(&encrypted_pdf(b""), Path::new("enc.pdf"), None, true)
             .unwrap()
             .into_book();
         assert_eq!(book.title, "Empty Password PDF");
@@ -3824,7 +3905,7 @@ pub(crate) mod tests {
         let info = crate::open_info_reader(locked, crate::Format::Pdf).unwrap();
         assert_eq!(info.protection(), crate::Protection::PasswordRequired);
         assert_eq!(info.chapter_count(), None);
-        match parse_pdf_book(&encrypted_pdf(b"secret"), Path::new("enc.pdf"), None) {
+        match parse_pdf_book(&encrypted_pdf(b"secret"), Path::new("enc.pdf"), None, true) {
             Err(e) if e.to_string() == "password required: encrypted pdf" => {}
             other => panic!("expected encrypted-pdf error, got {other:?}"),
         }

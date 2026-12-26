@@ -269,6 +269,7 @@ fn fixed_layout_text_is_typeset_at_medium_of_the_declared_page() {
                 height: Some(800),
                 image: None,
                 page_spread: None,
+                text_map: None,
             }],
             ..Default::default()
         }

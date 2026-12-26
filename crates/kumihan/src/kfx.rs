@@ -1263,11 +1263,11 @@ fn length_em(value: &Ion) -> Option<f64> {
 }
 
 /// Open a KFX file from disk.
-pub(crate) fn open_kfx(path: &Path) -> Result<BookParts> {
-    crate::book::guard(|| open_kfx_unguarded(path))
+pub(crate) fn open_kfx(path: &Path, positions: bool) -> Result<BookParts> {
+    crate::book::guard(|| open_kfx_unguarded(path, positions))
 }
 
-fn open_kfx_unguarded(path: &Path) -> Result<BookParts> {
+fn open_kfx_unguarded(path: &Path, positions: bool) -> Result<BookParts> {
     let mut file = std::fs::File::open(path)?;
     // 長さは、開いたファイルから取る（開く前に取ると、差し替えられたファイルの長さになりうる）。
     let file_len = file.metadata()?.len();
@@ -1284,34 +1284,34 @@ fn open_kfx_unguarded(path: &Path) -> Result<BookParts> {
         crate::cancel::Stoppable(file.by_ref())
             .take(MAX_FILE_BYTES + 1)
             .read_to_end(&mut bytes)?;
-        return parse_kfx_book(&bytes);
+        return parse_kfx_book(&bytes, positions);
     }
     let source = FileSource {
         file: RefCell::new(file),
         len: file_len as usize,
     };
-    parse_kfx_source(&source)
+    parse_kfx_source(&source, positions)
 }
 
 /// Print Replica に埋め込まれた PDF を、PDF の読み手で本にする。読み手が無い構成（feature `pdf` が無効）では `Unsupported` で断る。
 #[cfg(feature = "pdf")]
-fn print_replica_pdf(pdf: &[u8]) -> Result<BookParts> {
-    crate::formats::parse_pdf_book(pdf, Path::new("print-replica.pdf"), None)
+fn print_replica_pdf(pdf: &[u8], positions: bool) -> Result<BookParts> {
+    crate::formats::parse_pdf_book(pdf, Path::new("print-replica.pdf"), None, positions)
 }
 
 #[cfg(not(feature = "pdf"))]
-fn print_replica_pdf(_pdf: &[u8]) -> Result<BookParts> {
+fn print_replica_pdf(_pdf: &[u8], _positions: bool) -> Result<BookParts> {
     Err(Error::unsupported("pdf (feature `pdf` is disabled)"))
 }
 
 /// Parse DRM-free KFX bytes (a CONT container, or a
 /// KFX-ZIP wrapping one or more CONT fragments) into a
 /// [`Book`].
-pub(crate) fn parse_kfx_book(bytes: &[u8]) -> Result<BookParts> {
-    crate::book::guard(|| parse_kfx_book_unguarded(bytes))
+pub(crate) fn parse_kfx_book(bytes: &[u8], positions: bool) -> Result<BookParts> {
+    crate::book::guard(|| parse_kfx_book_unguarded(bytes, positions))
 }
 
-fn parse_kfx_book_unguarded(bytes: &[u8]) -> Result<BookParts> {
+fn parse_kfx_book_unguarded(bytes: &[u8], positions: bool) -> Result<BookParts> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(Error::limit_exceeded("kfx file size"));
     }
@@ -1328,20 +1328,20 @@ fn parse_kfx_book_unguarded(bytes: &[u8]) -> Result<BookParts> {
             .map(|fragment| parse_container(fragment))
             .collect::<Result<Vec<_>>>()?;
         let (entities, symbols) = merge_containers(containers)?;
-        return build_book(&source, &entities, &symbols);
+        return build_book(&source, &entities, &symbols, positions);
     }
     let (entities, symbols) = merge_containers(vec![parse_container(&source)?])?;
-    build_book(&source, &entities, &symbols)
+    build_book(&source, &entities, &symbols, positions)
 }
 
 /// CONT の本を読む。ファイルでもメモリでも、ここから先は同じ。
-fn parse_kfx_source(source: &dyn Source) -> Result<BookParts> {
+fn parse_kfx_source(source: &dyn Source, positions: bool) -> Result<BookParts> {
     if source.len() as u64 > MAX_FILE_BYTES {
         return Err(Error::limit_exceeded("kfx file size"));
     }
     check_drm_markers(source)?;
     let (entities, symbols) = merge_containers(vec![parse_container(source)?])?;
-    build_book(source, &entities, &symbols)
+    build_book(source, &entities, &symbols, positions)
 }
 
 /// Voucher-based DRM markers anywhere in the head of the
@@ -1926,6 +1926,7 @@ fn build_book(
     source: &dyn Source,
     entities: &[Entity<'_>],
     symbols: &HashMap<u64, String>,
+    positions: bool,
 ) -> Result<BookParts> {
     let mut book = BookParts::default();
     let mut facts = KfxFacts::default();
@@ -2169,7 +2170,7 @@ fn build_book(
     if let Some(media) = pdf_candidate {
         if storylines.is_empty() {
             let pdf = media_bytes(source, media)?;
-            let mut pdf_book = print_replica_pdf(&pdf)?;
+            let mut pdf_book = print_replica_pdf(&pdf, positions)?;
             if !book.title.is_empty() {
                 pdf_book.title = book.title.clone();
                 found_metadata.titles = vec![book.title.clone()];
@@ -2376,6 +2377,7 @@ fn build_book(
                     height,
                 }),
                 page_spread: None,
+                text_map: None,
             });
             if pages.len() > MAX_CHAPTERS {
                 return Err(Error::limit_exceeded("kfx fixed page count"));
@@ -3186,7 +3188,7 @@ mod tests {
     /// The parser under test, for every book these tests make: what
     /// `open_info` says of it is also what opening it says.
     fn parse_kfx_book(bytes: &[u8]) -> Result<Book> {
-        let opened = super::parse_kfx_book(bytes).map(crate::book::BookParts::into_book);
+        let opened = super::parse_kfx_book(bytes, true).map(crate::book::BookParts::into_book);
         let info = crate::open_info_reader(std::io::Cursor::new(bytes), crate::Format::Kfx);
         match &opened {
             Ok(_) => {
@@ -3790,7 +3792,7 @@ mod tests {
         let open_file = |name: &str, bytes: &[u8]| {
             let path = dir.0.join(name);
             std::fs::write(&path, bytes).unwrap();
-            open_kfx(&path).map(crate::book::BookParts::into_book)
+            open_kfx(&path, true).map(crate::book::BookParts::into_book)
         };
         for (name, bytes) in [
             ("text.kfx", fixture(false)),
@@ -3871,7 +3873,7 @@ mod tests {
         let path = dir.0.join("overlap.kfx");
         std::fs::write(&path, &bytes).unwrap();
         assert!(refused(
-            open_kfx(&path).map(crate::book::BookParts::into_book)
+            open_kfx(&path, true).map(crate::book::BookParts::into_book)
         ));
         // 重ならない本は、これまでどおり開く。
         assert!(parse_kfx_book(&fixture(false)).is_ok());
@@ -5945,6 +5947,32 @@ mod tests {
         assert!(!book.chapters.is_empty());
     }
 
+    /// 中の PDF の字の位置は、開くときの指定に従う。
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn print_replica_takes_the_choice_about_text_positions() {
+        let pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 400] /Resources << /XObject << /Im 5 0 R >> >> /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length 66 >>\nstream\nq 200 0 0 400 0 0 cm /Im Do Q BT /F1 10 Tf 20 300 Td (Hello) Tj ET\nendstream\nendobj\n5 0 obj\n<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n0\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n";
+        let bytes = container(
+            &["name_pdf", "name_png", "resource/rsrc1", "resource/rsrc2"],
+            vec![
+                resource_entity(853, "resource/rsrc1", "application/pdf"),
+                resource_entity(854, "resource/rsrc2", "image/png"),
+                raw_entity(856, &png_bytes(1, 2)),
+                raw_entity(855, pdf),
+            ],
+            false,
+        );
+        let open = |positions| {
+            super::parse_kfx_book(&bytes, positions)
+                .unwrap()
+                .into_book()
+        };
+        let (on, off) = (open(true), open(false));
+        assert!(on.fixed_layout_pages[0].has_text_positions());
+        assert!(!off.fixed_layout_pages[0].has_text_positions());
+        assert_eq!(on.chapters[0].xhtml, off.chapters[0].xhtml);
+    }
+
     /// Print Replica は、候補のうちいちばん長い PDF を、本の組み立てのあとで 1 回だけ読んで
     /// 使う。ファイルから開く道（範囲を読む）とバイト列から開く道で、同じ本になること。
     /// 短い候補は PDF として読めない中身にしてあり、取り違えれば失敗する。
@@ -5988,7 +6016,7 @@ mod tests {
         let dir = TempDir::new("kumihan-kfx-pdf");
         let path = dir.0.join("replica.kfx");
         std::fs::write(&path, &bytes).unwrap();
-        let from_file = open_kfx(&path).unwrap().into_book();
+        let from_file = open_kfx(&path, true).unwrap().into_book();
         for book in [&from_bytes, &from_file] {
             assert!(book.fixed_layout);
             assert_eq!(book.title, "複製本");

@@ -5005,6 +5005,7 @@ mod tests {
                 height: Some(800),
                 image: None,
                 page_spread: None,
+                text_map: None,
             })
             .collect();
         let path = rename_book_font(&mut book, "fault-spread.ttf");

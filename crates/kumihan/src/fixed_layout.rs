@@ -741,6 +741,7 @@ mod tests {
                 height: Some(height),
             }),
             page_spread: None,
+            text_map: None,
         }
     }
 

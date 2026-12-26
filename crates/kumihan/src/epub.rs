@@ -660,6 +660,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
                     height: declared.map(|d| d.1),
                     image,
                     page_spread,
+                    text_map: None,
                 })
             })
             .collect()

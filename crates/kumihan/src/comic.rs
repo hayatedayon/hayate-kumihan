@@ -242,6 +242,7 @@ pub(crate) fn comic_book(
                 height,
             }),
             page_spread: None,
+            text_map: None,
         });
     }
     if pages.is_empty() {

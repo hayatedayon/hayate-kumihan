@@ -65,6 +65,8 @@ pub(super) struct Metrics {
 enum Widths {
     /// 幅の分からないフォント。
     Unknown { width: f64 },
+    /// 幅の表が無くても、どの字も同じ幅だと決まっている標準のフォント。
+    Fixed { width: f64 },
     Simple {
         first: u32,
         widths: Vec<f32>,
@@ -94,10 +96,18 @@ impl Metrics {
         }
     }
 
+    fn fixed(width: f64) -> Metrics {
+        Metrics {
+            widths: Widths::Fixed { width },
+            vertical: None,
+        }
+    }
+
     /// 文字コードの幅と、幅が近似か。
     fn width(&self, code: u32) -> (f64, bool) {
         match &self.widths {
             Widths::Unknown { width } => (*width, true),
+            Widths::Fixed { width } => (*width, false),
             Widths::Simple {
                 first,
                 widths,
@@ -140,9 +150,24 @@ impl Metrics {
 pub(super) struct MetricsCache {
     fonts: HashMap<usize, Rc<Metrics>>,
     widths: usize,
+    /// 次のページで使い回す領域。
+    spare: PageText,
 }
 
 impl MetricsCache {
+    /// 使い終えたページの領域を、次のページのために受け取る。
+    pub(super) fn recycle(&mut self, mut page: PageText) {
+        // 場所を追わなかったページの空の領域で、大きい方を捨てない。
+        if page.ends.capacity() < self.spare.ends.capacity() {
+            return;
+        }
+        page.lines.clear();
+        page.runs.clear();
+        page.ends.clear();
+        page.overflow = false;
+        self.spare = page;
+    }
+
     fn get(&mut self, doc: &Document, font: &Dictionary) -> Rc<Metrics> {
         let key = std::ptr::from_ref(font) as usize;
         if let Some(found) = self.fonts.get(&key) {
@@ -179,7 +204,12 @@ fn read_metrics(doc: &Document, font: &Dictionary, room: usize) -> (Metrics, usi
     } else {
         0.001
     };
-    let unknown = (Metrics::unknown(0.5), 0);
+    let unknown = match get(doc, font, "BaseFont").and_then(name_of).as_deref() {
+        Some("Courier" | "Courier-Bold" | "Courier-Oblique" | "Courier-BoldOblique") => {
+            (Metrics::fixed(0.6), 0)
+        }
+        _ => (Metrics::unknown(0.5), 0),
+    };
     let Some(Object::Array(items)) = get(doc, font, "Widths") else {
         return unknown;
     };
@@ -390,6 +420,7 @@ impl Default for State {
 pub(super) struct Saved {
     state: State,
     stack: Vec<State>,
+    dropped: usize,
     text: Matrix,
     line: Matrix,
     hidden: bool,
@@ -419,6 +450,7 @@ pub(super) struct Run {
 #[derive(Debug, Clone)]
 pub(super) struct Line {
     /// 行の字数。
+    #[cfg(test)]
     pub(super) chars: u32,
     /// `PageText::runs` の中の、この行の続き。
     pub(super) runs: std::ops::Range<usize>,
@@ -431,6 +463,8 @@ pub(super) struct PageText {
     pub(super) runs: Vec<Run>,
     /// 字ごとの終わり。続きの始まりから、進む向きに測る。
     ends: Vec<f32>,
+    /// 上限を超えて、場所を作らなかった。
+    overflow: bool,
 }
 
 /// 作っている途中の続き。
@@ -446,12 +480,14 @@ pub(super) struct Positions {
     pub(super) cache: Option<MetricsCache>,
     state: State,
     stack: Vec<State>,
+    /// 積み上げの上限で捨てた `q` の数。同じ数の `Q` は何も戻さない。
+    dropped: usize,
+    /// 今の状態と変形が使える数か。`None` はまだ見ていない。
+    checked: Option<bool>,
     text: Matrix,
     line: Matrix,
     /// 中の字に場所を付けない（透明の覆いの中）。
     hidden: bool,
-    /// 上限を超えたので、このページの場所は作らない。
-    overflow: bool,
     open: Option<Open>,
     page: PageText,
     /// 今の行の字数。
@@ -480,8 +516,9 @@ fn tail<const N: usize>(operands: &[Operand]) -> Option<[f64; N]> {
 }
 
 impl Positions {
-    pub(super) fn new(cache: MetricsCache) -> Positions {
+    pub(super) fn new(mut cache: MetricsCache) -> Positions {
         Positions {
+            page: std::mem::take(&mut cache.spare),
             cache: Some(cache),
             text: IDENTITY,
             line: IDENTITY,
@@ -509,6 +546,7 @@ impl Positions {
         if self.cache.is_none() {
             return;
         }
+        self.checked = None;
         match word {
             "cm" => {
                 if let Some(m) = tail::<6>(operands) {
@@ -518,10 +556,14 @@ impl Positions {
             "q" => {
                 if self.stack.len() < MAX_GRAPHICS_STACK {
                     self.stack.push(self.state.clone());
+                } else {
+                    self.dropped += 1;
                 }
             }
             "Q" => {
-                if let Some(state) = self.stack.pop() {
+                if self.dropped > 0 {
+                    self.dropped -= 1;
+                } else if let Some(state) = self.stack.pop() {
                     self.state = state;
                 }
             }
@@ -592,11 +634,13 @@ impl Positions {
         let saved = Saved {
             state: self.state.clone(),
             stack: std::mem::take(&mut self.stack),
+            dropped: std::mem::take(&mut self.dropped),
             text: self.text,
             line: self.line,
             hidden: self.hidden,
         };
         self.state.ctm = matrix_compose(&self.state.ctm, matrix);
+        self.checked = None;
         self.hidden |= hidden;
         saved
     }
@@ -605,6 +649,8 @@ impl Positions {
         self.close_run();
         self.state = saved.state;
         self.stack = saved.stack;
+        self.dropped = saved.dropped;
+        self.checked = None;
         self.text = saved.text;
         self.line = saved.line;
         self.hidden = saved.hidden;
@@ -619,7 +665,7 @@ impl Positions {
         self.chars = self
             .chars
             .saturating_add(u32::try_from(chars).unwrap_or(u32::MAX));
-        if self.hidden || self.overflow {
+        if self.hidden || self.page.overflow {
             return;
         }
         let state = &self.state;
@@ -647,19 +693,21 @@ impl Positions {
         };
         let vertical = vertical.is_some();
         let (ctm, rise, invisible) = (state.ctm, state.rise, matches!(state.render, 3 | 7));
-        let drawable = state.size != 0.0
-            && usable(&[
-                state.size,
-                state.char_space,
-                state.word_space,
-                state.scale,
-                state.rise,
-                advance,
-                low,
-                high,
-            ])
-            && usable(&self.text)
-            && usable(&ctm);
+        // 状態と変形は、変える演算子が来た時にだけ見直す。字ごとに変わるのは、
+        // 進みと字の枠と、今の位置。
+        let settled = *self.checked.get_or_insert_with(|| {
+            state.size != 0.0
+                && usable(&[
+                    state.size,
+                    state.char_space,
+                    state.word_space,
+                    state.scale,
+                    state.rise,
+                ])
+                && usable(&self.text[..4])
+                && usable(&state.ctm)
+        });
+        let drawable = settled && usable(&[advance, low, high, self.text[4], self.text[5]]);
         if !drawable {
             self.close_run();
         } else if chars > 0 || self.open.is_some() {
@@ -672,9 +720,11 @@ impl Positions {
             }
             let room = MAX_PAGE_CHARS.saturating_sub(self.page.ends.len());
             if chars > room || self.page.runs.len() >= MAX_PAGE_RUNS {
-                self.overflow = true;
                 self.open = None;
-                self.page = PageText::default();
+                self.page = PageText {
+                    overflow: true,
+                    ..PageText::default()
+                };
                 return;
             }
             let open = self.open.get_or_insert_with(|| Open {
@@ -716,7 +766,10 @@ impl Positions {
         } else {
             (along, 0.0)
         };
-        self.text = matrix_compose(&self.text, &[1.0, 0.0, 0.0, 1.0, x, y]);
+        // 平行移動を掛けると、変わるのは移動の 2 項だけ。
+        let [a, b, c, d, e, f] = &mut self.text;
+        *e += *a * x + *c * y;
+        *f += *b * x + *d * y;
     }
 
     /// `TJ` の数。大きく飛ぶ所で続きを切る。
@@ -782,7 +835,7 @@ impl Positions {
         self.close_run();
         self.chars = 0;
         let from = self.line_runs.min(self.page.runs.len());
-        let Some(keep) = keep.filter(|_| !self.overflow) else {
+        let Some(keep) = keep.filter(|_| !self.page.overflow) else {
             if let Some(run) = self.page.runs.get(from) {
                 self.page.ends.truncate(run.ends_at as usize);
             }
@@ -811,6 +864,7 @@ impl Positions {
         }
         self.page.runs.truncate(to);
         self.page.lines.push(Line {
+            #[cfg(test)]
             chars: keep,
             runs: from..to,
         });
@@ -819,12 +873,7 @@ impl Positions {
 
     /// ページの字の場所と、次のページで使い回すフォントの幅を取り出す。
     pub(super) fn finish(self) -> (PageText, Option<MetricsCache>) {
-        let page = if self.overflow {
-            PageText::default()
-        } else {
-            self.page
-        };
-        (page, self.cache)
+        (self.page, self.cache)
     }
 }
 
@@ -851,10 +900,6 @@ pub(super) struct Cell {
 
 /// 同じ画像を何度も置いた時は、いちばん広く置いた時の変形を使う。
 /// `draws` は `images` と同じ並びの、置いた変形。
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "本に持たせるまで、テストから読む")
-)]
 pub(super) fn placement_of(
     images: &[Object],
     draws: &[Option<Matrix>],
@@ -874,99 +919,130 @@ fn determinant(m: &Matrix) -> f64 {
 }
 
 impl PageText {
-    /// `line` 行目の字ごとの場所を、画像を置いた変形 `image`（画像の単位の
-    /// 正方形からページの座標へ）の上の割合にする。場所の無い字は `None`。
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "本に持たせるまで、テストから読む")
-    )]
+    /// 上限を超えて、このページの場所を作らなかった。
+    pub(super) fn overflowed(&self) -> bool {
+        self.overflow
+    }
+
+    /// `line` 行目の字の数。
+    #[cfg(test)]
+    pub(super) fn chars(&self, line: usize) -> usize {
+        self.lines.get(line).map_or(0, |line| line.chars as usize)
+    }
+
+    /// [`PageText::each_cell`] を、行の字の数の並びにする。場所の無い字は `None`。
+    #[cfg(test)]
     pub(super) fn cells(&self, line: usize, image: &Matrix) -> Vec<Option<Cell>> {
-        let Some(line) = self.lines.get(line) else {
-            return Vec::new();
-        };
-        let mut cells = vec![None; line.chars as usize];
-        let det = determinant(image);
-        if !usable(image) || det.abs() < 1e-9 {
-            return cells;
+        let mut cells = vec![None; self.chars(line)];
+        if let Some(placement) = Placement::new(image) {
+            self.each_cell(line, &placement, |at, cell| {
+                if let Some(slot) = cells.get_mut(at) {
+                    *slot = Some(cell);
+                }
+            });
         }
-        // 画像の正方形は下が 0 なので、上下を返す。
-        let ratio = |x: f64, y: f64| {
-            let (x, y) = (x - image[4], y - image[5]);
-            let u = (image[3] * x - image[2] * y) / det;
-            let v = (image[0] * y - image[1] * x) / det;
-            (u, 1.0 - v)
+        cells
+    }
+
+    /// `line` 行目の字ごとの場所を、画像の上の割合にして、行の中の順に渡す。
+    /// 場所の無い字は渡さない。
+    pub(super) fn each_cell(
+        &self,
+        line: usize,
+        image: &Placement,
+        mut each: impl FnMut(usize, Cell),
+    ) {
+        let Some(line) = self.lines.get(line) else {
+            return;
         };
         for run in &self.runs[line.runs.clone()] {
             let m = &run.matrix;
-            if determinant(m).abs() < 1e-9 {
+            if determinant(m).abs() < 1e-9 || !m.iter().all(|v| v.is_finite()) {
                 continue;
             }
-            let point = |x: f64, y: f64| {
-                let (x, y) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
-                usable(&[x, y]).then(|| ratio(x, y))
+            // 字の空間から画像の割合への変形。続きの中の字は同じ変形を使う。
+            let [ux, vx, uy, vy, u0, v0] = matrix_compose(&image.ratio, m);
+            // 進む向きと直角の向きに 1 進むと動く量。
+            let (along, across) = if run.vertical {
+                ((-uy, -vy), (ux, vx))
+            } else {
+                ((ux, vx), (uy, vy))
             };
-            let direction = {
-                let along: (f64, f64) = if run.vertical {
-                    (0.0, -1.0)
-                } else {
-                    (1.0, 0.0)
-                };
-                let (Some(a), Some(b)) = (point(0.0, 0.0), point(along.0, along.1)) else {
-                    continue;
-                };
-                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-                // 割合は縦と横で尺度が違うので、画像の辺の長さで比べる。
-                let dx = dx * image[0].hypot(image[1]);
-                let dy = dy * image[2].hypot(image[3]);
-                match (dx.abs() >= dy.abs(), dx >= 0.0, dy >= 0.0) {
-                    (true, true, _) => Direction::Right,
-                    (true, false, _) => Direction::Left,
-                    (false, _, true) => Direction::Down,
-                    (false, _, false) => Direction::Up,
-                }
+            // 割合は縦と横で尺度が違うので、画像の辺の長さで比べる。
+            let (dx, dy) = (along.0 * image.width, along.1 * image.height);
+            let direction = match (dx.abs() >= dy.abs(), dx >= 0.0, dy >= 0.0) {
+                (true, true, _) => Direction::Right,
+                (true, false, _) => Direction::Left,
+                (false, _, true) => Direction::Down,
+                (false, _, false) => Direction::Up,
             };
+            let (low, high) = (f64::from(run.low), f64::from(run.high));
+            let u_low = u0 + (across.0 * low).min(across.0 * high);
+            let u_high = u0 + (across.0 * low).max(across.0 * high);
+            let v_low = v0 + (across.1 * low).min(across.1 * high);
+            let v_high = v0 + (across.1 * low).max(across.1 * high);
             let ends = &self.ends[run.ends_at as usize..(run.ends_at + run.chars) as usize];
-            let mut from = f64::from(run.start);
+            let from = f64::from(run.start);
+            let mut before = (along.0 * from, along.1 * from);
             for (i, &end) in ends.iter().enumerate() {
                 let end = f64::from(end);
-                let (low, high) = (f64::from(run.low), f64::from(run.high));
-                let corners =
-                    [(from, low), (from, high), (end, low), (end, high)].map(|(along, across)| {
-                        if run.vertical {
-                            point(across, -along)
-                        } else {
-                            point(along, across)
-                        }
-                    });
-                from = end;
-                let Some(slot) = cells.get_mut(run.first as usize + i) else {
-                    continue;
-                };
-                let [Some(a), Some(b), Some(c), Some(d)] = corners else {
-                    continue;
-                };
-                let xs = [a.0, b.0, c.0, d.0];
-                let ys = [a.1, b.1, c.1, d.1];
-                let x0 = xs.into_iter().fold(f64::INFINITY, f64::min);
-                let x1 = xs.into_iter().fold(f64::NEG_INFINITY, f64::max);
-                let y0 = ys.into_iter().fold(f64::INFINITY, f64::min);
-                let y1 = ys.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                let after = (along.0 * end, along.1 * end);
+                let x0 = u_low + before.0.min(after.0);
+                let x1 = u_high + before.0.max(after.0);
+                let y0 = v_low + before.1.min(after.1);
+                let y1 = v_high + before.1.max(after.1);
+                before = after;
                 // 全部が画像の外の字は落とし、またぐ字は端で切る。
-                if x1 < 0.0 || x0 > 1.0 || y1 < 0.0 || y0 > 1.0 {
+                if !(x1 >= 0.0 && x0 <= 1.0 && y1 >= 0.0 && y0 <= 1.0) {
                     continue;
                 }
-                *slot = Some(Cell {
-                    x0: x0.clamp(0.0, 1.0),
-                    y0: y0.clamp(0.0, 1.0),
-                    x1: x1.clamp(0.0, 1.0),
-                    y1: y1.clamp(0.0, 1.0),
-                    direction,
-                    invisible: run.invisible,
-                    approximate: run.approximate,
-                });
+                each(
+                    run.first as usize + i,
+                    Cell {
+                        x0: x0.clamp(0.0, 1.0),
+                        y0: y0.clamp(0.0, 1.0),
+                        x1: x1.clamp(0.0, 1.0),
+                        y1: y1.clamp(0.0, 1.0),
+                        direction,
+                        invisible: run.invisible,
+                        approximate: run.approximate,
+                    },
+                );
             }
         }
-        cells
+    }
+}
+
+/// 画像を置いた変形から求める、ページの座標と画像の割合の関係。
+pub(super) struct Placement {
+    /// ページの座標から、画像の割合（左上が 0,0）への変形。
+    ratio: Matrix,
+    /// ページの座標で測った画像の横と縦の長さ。
+    pub(super) width: f64,
+    pub(super) height: f64,
+}
+
+impl Placement {
+    /// `image` は画像の単位の正方形からページの座標への変形。潰れた変形は `None`。
+    pub(super) fn new(image: &Matrix) -> Option<Placement> {
+        let det = determinant(image);
+        if !usable(image) || det.abs() < 1e-9 {
+            return None;
+        }
+        let [a, b, c, d, e, f] = *image;
+        // 画像の正方形は下が 0 なので、上下を返す。
+        Some(Placement {
+            ratio: [
+                d / det,
+                b / det,
+                -c / det,
+                -a / det,
+                (c * f - d * e) / det,
+                1.0 + (a * f - b * e) / det,
+            ],
+            width: a.hypot(b),
+            height: c.hypot(d),
+        })
     }
 }
 

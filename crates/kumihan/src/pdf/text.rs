@@ -1,6 +1,7 @@
 //! PDF の字の読み取り: フォントごとの文字への対応と、内容の流れの文字列の復号。
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use lopdf::{Dictionary, Document, Object};
 
@@ -286,10 +287,40 @@ pub(super) fn decode_text(
     }
 }
 
+/// 控えておく、字の対応の数の上限。超えた後のフォントはページごとに読み直す。
+const MAX_CACHED_CODES: usize = 400_000;
+
+/// 本 1 冊で使い回す、フォントの字の対応。鍵はフォントの物の番号。
+#[derive(Default)]
+pub(super) struct FontCache {
+    fonts: HashMap<lopdf::ObjectId, Rc<FontInfo>>,
+    codes: usize,
+}
+
+impl FontCache {
+    fn get(&mut self, doc: &Document, obj: &Object) -> Option<Rc<FontInfo>> {
+        let id = obj.as_reference().ok();
+        if let Some(found) = id.and_then(|id| self.fonts.get(&id)) {
+            return Some(found.clone());
+        }
+        let info = Rc::new(font_info(doc, dict_of(doc, obj)?));
+        // 対応の無いフォントも 1 つと数え、数だけでも増え続けないようにする。
+        let codes = 1 + info.to_unicode.len() + info.differences.len();
+        if let Some(id) = id {
+            if self.codes.saturating_add(codes) <= MAX_CACHED_CODES {
+                self.codes += codes;
+                self.fonts.insert(id, info.clone());
+            }
+        }
+        Some(info)
+    }
+}
+
 pub(super) fn page_fonts(
     doc: &Document,
     resources: Option<&Dictionary>,
-) -> HashMap<String, FontInfo> {
+    cache: &mut FontCache,
+) -> HashMap<String, Rc<FontInfo>> {
     let mut fonts = HashMap::new();
     let Some(font_dict) = resources
         .and_then(|r| get(doc, r, "Font"))
@@ -301,11 +332,8 @@ pub(super) fn page_fonts(
         if fonts.len() >= 1024 {
             break;
         }
-        if let Some(dict) = dict_of(doc, obj) {
-            fonts.insert(
-                String::from_utf8_lossy(name).into_owned(),
-                font_info(doc, dict),
-            );
+        if let Some(info) = cache.get(doc, obj) {
+            fonts.insert(String::from_utf8_lossy(name).into_owned(), info);
         }
     }
     fonts

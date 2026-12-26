@@ -496,6 +496,25 @@ pub struct FixedLayoutPage {
     pub image: Option<FixedLayoutImage>,
     /// Which side of a spread the page belongs on, when declared.
     pub page_spread: Option<PageSpreadSide>,
+    /// 画像の上の字の位置。
+    pub(crate) text_map: Option<Arc<crate::text_map::PageTextMap>>,
+}
+
+impl FixedLayoutPage {
+    /// Whether the book knows where the text of this page lies on its picture.
+    ///
+    /// Only a PDF page whose picture is drawn by the page, over which the
+    /// page shows text, has positions; a scanned page with an invisible OCR
+    /// layer is the usual case. The book of such a PDF is not
+    /// [fixed layout](Book::fixed_layout): it opens as text to reflow, and the
+    /// pictures and their positions are in
+    /// [`fixed_layout_pages`](Book::fixed_layout_pages) for an app that shows
+    /// the scans. Opening with
+    /// [`OpenOptions::with_page_text_positions`] set to `false` makes none.
+    #[must_use]
+    pub fn has_text_positions(&self) -> bool {
+        self.text_map.is_some()
+    }
 }
 
 /// The image backing a fixed-layout page.
@@ -612,6 +631,9 @@ impl std::fmt::Display for BookWarning {
             }
             BookWarningKind::LimitReached(Limit::EntryBytes) => {
                 "left out, being larger than one file of a book may be"
+            }
+            BookWarningKind::LimitReached(Limit::TextPositions) => {
+                "text positions of pictures left out at the limit"
             }
             BookWarningKind::LimitReached(Limit::Chapters) => {
                 "chapters left out at the limit of chapters"
@@ -800,6 +822,8 @@ pub struct OpenOptions {
     /// options does not show it. The copies of it made while the file is read
     /// are freed, not wiped.
     pub password: Option<String>,
+    /// `with_page_text_positions(false)` を指定した。
+    pub(crate) skip_page_text_positions: bool,
 }
 
 impl std::fmt::Debug for OpenOptions {
@@ -819,6 +843,7 @@ impl std::fmt::Debug for OpenOptions {
             max_cover_bytes,
             cancel_token,
             password,
+            skip_page_text_positions,
         } = self;
         f.debug_struct("OpenOptions")
             .field("rendition_index", rendition_index)
@@ -834,6 +859,7 @@ impl std::fmt::Debug for OpenOptions {
             .field("max_cover_bytes", max_cover_bytes)
             .field("cancel_token", cancel_token)
             .field("password", &password.as_ref().map(|_| "(hidden)"))
+            .field("page_text_positions", &!skip_page_text_positions)
             .finish()
     }
 }
@@ -884,6 +910,18 @@ impl OpenOptions {
     #[must_use]
     pub fn with_viewport(mut self, viewport: impl Into<Option<Size>>) -> Self {
         self.viewport = viewport.into();
+        self
+    }
+
+    /// Whether to find where the text of a page lies on its picture
+    /// ([`FixedLayoutPage::has_text_positions`]). It applies to PDF, including
+    /// the PDF inside a KFX Print Replica; no other format has positions yet.
+    /// They are found by default; an app that shows these books only as
+    /// reflowed text can turn it off to open them with less time and memory.
+    /// The text of the book is the same either way.
+    #[must_use]
+    pub fn with_page_text_positions(mut self, on: bool) -> Self {
+        self.skip_page_text_positions = !on;
         self
     }
 
