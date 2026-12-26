@@ -1869,11 +1869,16 @@ impl Renderer {
                 }
             }
         }
-        // Composite shadow under item.
-        for (dst, src) in shadow_layer.iter_mut().zip(pixels.iter()) {
-            over_straight(dst, *src);
-        }
-        let composed = shadow_layer;
+        // Composite shadow under item. With no shadow the layer under it is
+        // empty, and an item put on an empty layer is the item.
+        let composed = if all_shadows.iter().all(|shadow| shadow.inset) {
+            pixels
+        } else {
+            for (dst, src) in shadow_layer.iter_mut().zip(pixels.iter()) {
+                over_straight(dst, *src);
+            }
+            shadow_layer
+        };
         let dest = pixmap.pixels_mut();
         // Ranges without their end: an inclusive one is checked on every step.
         for py in top..bottom + 1 {

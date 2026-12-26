@@ -89,15 +89,19 @@ fn taps(span: Span, size: u32, boxed: f64, from: u32, to: u32, pixelated: bool) 
         .collect()
 }
 
-/// 元の 1 行を横に混ぜる（8 ビットの小数を付けた値）。
-fn across(row: &[u8], columns: &[Taps], out: &mut [u16]) {
+/// 元の 1 行を横に混ぜる（8 ビットの小数を付けた値）。`N` はどの列の画素の数よりも小さくない数で、
+/// 余る分は重みが 0。回る数を型で決めると、列ごとの分岐が無くなる。
+fn across<const N: usize>(row: &[u8], columns: &[Taps], out: &mut [u16]) {
     for (taps, out) in columns.iter().zip(out.as_chunks_mut::<4>().0) {
         let mut sum = [ONE >> 7; 4];
-        for n in 0..taps.count {
-            let at = taps.at[n] as usize * 4;
-            if let Some(pixel) = row.get(at..at + 4) {
+        for (&at, &weight) in taps.at.iter().zip(&taps.weight).take(N) {
+            let pixel = row
+                .get(at as usize * 4..)
+                .and_then(<[u8]>::first_chunk::<4>);
+            if let Some(pixel) = pixel {
                 for (sum, &value) in sum.iter_mut().zip(pixel) {
-                    *sum += u32::from(value) * taps.weight[n];
+                    // 重みは 16 ビットに収まる。16 ビット同士の掛け算にすると、まとめて計算できる。
+                    *sum += u32::from(u16::from(value)) * u32::from(weight as u16);
                 }
             }
         }
@@ -156,6 +160,12 @@ pub(crate) fn draw(
     );
     let across_width = columns.len() * 4;
     let stride = source.width() as usize * 4;
+    let across: fn(&[u8], &[Taps], &mut [u16]) =
+        match columns.iter().map(|taps| taps.count).max().unwrap_or(0) {
+            0..=2 => across::<2>,
+            3 => across::<3>,
+            _ => across::<MAX_TAPS>,
+        };
     // 横に混ぜた行。隣の行は同じ元の行を使うので、少しだけ覚える。
     let mut kept: Vec<(u32, Vec<u16>)> = Vec::new();
     let mut next = 0;
@@ -185,12 +195,18 @@ pub(crate) fn draw(
                     across(row, &columns, &mut kept[slot].1);
                     slot
                 });
-                let weight = taps.weight[n];
+                let weight = u32::from(taps.weight[n] as u16);
                 for (sum, &value) in sum.iter_mut().zip(&kept[found].1) {
                     *sum += u32::from(value) * weight;
                 }
             }
             band.extend(sum.iter().map(|&v| (v >> 22) as u8));
+        }
+        let at = (left as i64 + i64::from(x0), top as i64 + i64::from(start));
+        // 不透明な画素を重ねた結果は、その画素そのもの。行ごとに写す。
+        if band.iter().skip(3).step_by(4).fold(u8::MAX, |a, &b| a & b) == u8::MAX {
+            copy_rows(pixmap, &band, columns.len(), at);
+            continue;
         }
         let Some(made) =
             tiny_skia::PixmapRef::from_bytes(&band, columns.len() as u32, rows.len() as u32)
@@ -198,13 +214,44 @@ pub(crate) fn draw(
             continue;
         };
         pixmap.draw_pixmap(
-            (left as i64 + i64::from(x0)) as i32,
-            (top as i64 + i64::from(start)) as i32,
+            at.0 as i32,
+            at.1 as i32,
             made,
             &tiny_skia::PixmapPaint::default(),
             tiny_skia::Transform::identity(),
             None,
         );
+    }
+}
+
+/// 幅 `columns` の画素の行の並び `made` を、左上を `(x, y)` にして `pixmap` に写す。はみ出る所は
+/// 写さない。
+fn copy_rows(
+    pixmap: &mut tiny_skia::PixmapMut<'_>,
+    made: &[u8],
+    columns: usize,
+    (x, y): (i64, i64),
+) {
+    let (width, height) = (pixmap.width() as usize, pixmap.height() as usize);
+    let skipped = |at: i64| usize::try_from(-at).unwrap_or(0);
+    let kept = |at: i64| usize::try_from(at).unwrap_or(0);
+    let length = columns
+        .saturating_sub(skipped(x))
+        .min(width.saturating_sub(kept(x)))
+        * 4;
+    let data = pixmap.data_mut();
+    for (row, to) in made
+        .chunks_exact(columns * 4)
+        .skip(skipped(y))
+        .zip(kept(y)..height)
+    {
+        let from = skipped(x) * 4;
+        let to = (to * width + kept(x)) * 4;
+        if let (Some(from), Some(to)) =
+            (row.get(from..from + length), data.get_mut(to..to + length))
+        {
+            to.copy_from_slice(from);
+        }
     }
 }
 
@@ -251,7 +298,11 @@ pub(crate) fn between(
     (x, y): (f32, f32),
 ) -> [u8; 4] {
     // 画素の中心を単位にした位置を、1/256 画素の整数にする。
-    let fixed = |v: f32| ((v - 0.5) * 256.0).round() as i64;
+    // `round` と同じ丸め（0.5 は 0 から遠い方）を、関数の呼び出し無しで行う。
+    let fixed = |v: f32| {
+        let v = (v - 0.5) * 256.0;
+        (v + 0.499_999_97_f32.copysign(v)) as i64
+    };
     let (x, y) = (fixed(x), fixed(y));
     let (left, top) = (x >> 8, y >> 8);
     let (fx, fy) = ((x & 255) as u32, (y & 255) as u32);
@@ -456,6 +507,54 @@ mod tests {
         assert_eq!(at(0.5), [255; 4]);
         assert_eq!(at(1.0), [255, 255, 255, 128]);
         assert_eq!(at(1.5), [0; 4]);
+    }
+
+    #[test]
+    fn sampling_opaque_pixels_is_the_weighted_mean_of_the_four_around_the_point() {
+        let (width, height) = (5_usize, 4_usize);
+        let pixels: Vec<[u8; 4]> = (0..height as u32)
+            .flat_map(|y| (0..width as u32).map(move |x| noise(x, y)))
+            .collect();
+        // 層の端の外まで含めて、半端な位置を順に見る。
+        for step_y in -40..=200 {
+            for step_x in -40..=240 {
+                let (x, y) = (step_x as f32 * 0.0273, step_y as f32 * 0.0273);
+                let fixed = |v: f32| ((v - 0.5) * 256.0).round() as i64;
+                let (fixed_x, fixed_y) = (fixed(x), fixed(y));
+                let (fx, fy) = ((fixed_x & 255) as u32, (fixed_y & 255) as u32);
+                let mut sum = [0_u32; 4];
+                for (dx, dy, weight) in [
+                    (0, 0, (256 - fx) * (256 - fy)),
+                    (1, 0, fx * (256 - fy)),
+                    (0, 1, (256 - fx) * fy),
+                    (1, 1, fx * fy),
+                ] {
+                    let (px, py) = ((fixed_x >> 8) + dx, (fixed_y >> 8) + dy);
+                    let inside =
+                        (0..width as i64).contains(&px) && (0..height as i64).contains(&py);
+                    let pixel = if inside {
+                        pixels[py as usize * width + px as usize]
+                    } else {
+                        [0; 4]
+                    };
+                    // 画素は不透明か、層の外の透明。色は透明度の重みで混ぜる。
+                    for (sum, value) in sum.iter_mut().zip(pixel) {
+                        *sum += u32::from(value) * weight;
+                    }
+                }
+                // `sum[3]` は透明度の重み付きの和、`opaque` は層の中の画素の重みの和。
+                let (alpha, opaque) = (sum[3], sum[3] / 255);
+                let expected = if alpha < 1 << 15 {
+                    [0; 4]
+                } else {
+                    let color = |c: usize| ((sum[c] + opaque / 2) / opaque) as u8;
+                    let shown = ((alpha + (1 << 15)) >> 16) as u8;
+                    [color(0), color(1), color(2), shown]
+                };
+                let got = super::between(&pixels, (width, height), (x, y));
+                assert_eq!(got, expected, "({x}, {y})");
+            }
+        }
     }
 
     #[test]
