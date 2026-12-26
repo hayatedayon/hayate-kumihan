@@ -331,6 +331,7 @@ pub struct RenderReport {
     pub(crate) image_failures: Vec<ImageFailure>,
     pub(crate) glyphs_not_drawn: usize,
     pub(crate) effects_dropped: usize,
+    pub(crate) strokes_dropped: usize,
     pub(crate) images_shrunk: usize,
     pub(crate) effect_budget_used: u64,
 }
@@ -381,6 +382,13 @@ impl RenderReport {
         self.effects_dropped
     }
 
+    /// The glyphs drawn without their stroke: those of colour layers or a
+    /// bitmap, and those whose outline has too many steps. Glyphs with a clear
+    /// fill are painted in the colour of the stroke instead.
+    pub fn strokes_dropped(&self) -> usize {
+        self.strokes_dropped
+    }
+
     /// How many times an SVG was drawn smaller than shown and stretched,
     /// because of the limits on an image or on the work of drawing it.
     pub fn images_shrunk(&self) -> usize {
@@ -393,6 +401,7 @@ impl RenderReport {
         self.images_not_drawn == 0
             && self.glyphs_not_drawn == 0
             && self.effects_dropped == 0
+            && self.strokes_dropped == 0
             && self.images_shrunk == 0
     }
 

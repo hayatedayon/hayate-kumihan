@@ -1565,6 +1565,7 @@ RenderReport | struct | {  ..private }
     .image_failures:fn(self: &Self) -> &[ImageFailure]
     .glyphs_not_drawn:fn(self: &Self) -> usize
     .effects_dropped:fn(self: &Self) -> usize
+    .strokes_dropped:fn(self: &Self) -> usize
     .images_shrunk:fn(self: &Self) -> usize
     .is_clean:fn(self: &Self) -> bool
 Rendered | struct | {  ..private }

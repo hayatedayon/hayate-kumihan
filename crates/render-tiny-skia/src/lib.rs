@@ -12,18 +12,19 @@ mod report;
 mod sample;
 
 use images::ImageCache;
+use std::borrow::Cow;
 
 pub use preload::{PreloadPlan, Preloaded};
 
 pub use report::{ImageFailure, PixelRect, RenderOptions, RenderReport, Rendered, RendererOptions};
 
 use hayate_kumihan::{
-    DisplayItem, Error, ErrorKind, Fonts, GlyphImage, GlyphImageKind, GlyphPlacement,
+    Color, DisplayItem, Error, ErrorKind, Fonts, GlyphImage, GlyphImageKind, GlyphPlacement,
     ImagePlacement, ImageRendering, Page, Result,
 };
 
 use hayate_kumihan::display::{
-    BlendMode, ClipCoord, DisplayEffects, GlyphOrientation, ImageHandle, Rect, Shadow,
+    BlendMode, ClipCoord, DisplayEffects, GlyphOrientation, ImageHandle, Rect, Shadow, StrokeOrder,
 };
 
 /// The `tiny-skia` this renderer draws with, re-exported so callers use the
@@ -482,9 +483,7 @@ impl Renderer {
         let Some(window) = placing.window else {
             target.fill(background);
             // `page.items()` is already in painting order.
-            for item in page.items() {
-                self.draw_item(page.fonts(), target, item, scale, (0, 0), None);
-            }
+            self.draw_items(page.fonts(), target, page.items(), scale, (0, 0), None);
             return Ok(());
         };
 
@@ -531,16 +530,14 @@ impl Renderer {
             y1: needed.y1 - origin.1,
         };
         fill_area(&mut sheet.as_mut(), drawn, background);
-        for item in page.items() {
-            self.draw_item(
-                page.fonts(),
-                &mut sheet.as_mut(),
-                item,
-                scale,
-                origin,
-                Some(drawn),
-            );
-        }
+        self.draw_items(
+            page.fonts(),
+            &mut sheet.as_mut(),
+            page.items(),
+            scale,
+            origin,
+            Some(drawn),
+        );
 
         let stride = sheet_width as usize;
         let (left, top) = (i64::from(window.x), i64::from(window.y));
@@ -608,7 +605,12 @@ impl Renderer {
     }
 
     /// Draw a glyph whose image is `image`.
-    fn draw_glyph(pixmap: &mut tiny_skia::PixmapMut<'_>, g: &GlyphPlacement, image: &GlyphImage) {
+    fn draw_glyph(
+        pixmap: &mut tiny_skia::PixmapMut<'_>,
+        g: &GlyphPlacement,
+        image: &GlyphImage,
+        color: Color,
+    ) {
         // Colour glyphs (CBDT/COLR emoji) arrive as RGBA images;
         // monochrome glyphs as alpha masks.
         let is_color = image.kind == GlyphImageKind::Color;
@@ -634,7 +636,7 @@ impl Renderer {
                 ox.round() as i32,
                 oy.round() as i32,
                 rotated,
-                g.color().to_array(),
+                color.to_array(),
             );
         }
     }
@@ -951,7 +953,14 @@ fn scaled_item(item: &DisplayItem, scale: f32) -> DisplayItem {
     match item {
         DisplayItem::Glyph(g) => {
             let mut g = g.clone();
-            if !g.effects().is_empty() {
+            // 線だけの字は写さない（線の太さは `glyph_stroke_image` が倍率を掛ける）。
+            let e = g.effects();
+            let has_lengths = !e.shadow.is_empty()
+                || e.transform.is_some()
+                || e.clip.is_some()
+                || !e.filter.is_empty()
+                || !e.backdrop_filter.is_empty();
+            if has_lengths {
                 let effects = scale_effects(g.effects(), scale);
                 *g.effects_mut() = effects;
             }
@@ -982,6 +991,23 @@ fn scaled_item(item: &DisplayItem, scale: f32) -> DisplayItem {
         }
         other => other.clone(),
     }
+}
+
+/// The item in the pixels of a pixmap whose top-left corner is `origin`, or
+/// the item itself when that changes nothing.
+fn placed_item(item: &DisplayItem, scale: f32, origin: (i64, i64)) -> Cow<'_, DisplayItem> {
+    if scale == 1.0 && origin == (0, 0) {
+        return Cow::Borrowed(item);
+    }
+    let mut moved = if scale == 1.0 {
+        item.clone()
+    } else {
+        scaled_item(item, scale)
+    };
+    if origin != (0, 0) {
+        moved = move_item(&moved, -(origin.0 as f32), -(origin.1 as f32), scale);
+    }
+    Cow::Owned(moved)
 }
 
 /// 点がすべて箱に対する割合の多角形の切り抜きか。
@@ -1034,6 +1060,22 @@ type ItemEffects = (
     Option<hayate_kumihan::display::Gradient>,
     Option<ImageHandle>,
 );
+
+/// The stroke of a glyph that has no other effect (so that it can be drawn in
+/// two passes with its neighbours).
+fn line_only(item: &DisplayItem) -> Option<hayate_kumihan::display::TextStroke> {
+    let DisplayItem::Glyph(glyph) = item else {
+        return None;
+    };
+    let e = glyph.effects();
+    let plain = e.shadow.is_empty()
+        && e.transform.is_none()
+        && e.clip.is_none()
+        && e.filter.is_empty()
+        && e.mask.is_none()
+        && e.mask_image.is_none();
+    e.stroke.filter(|_| plain)
+}
 
 fn item_effects(item: &DisplayItem) -> ItemEffects {
     let e = item.effects();
@@ -1316,6 +1358,16 @@ enum Miss {
 struct Plain {
     area: Area,
     glyph: Option<std::result::Result<Option<GlyphImage>, ()>>,
+    /// 字の線の画像。線の無い字は `Ok(None)`。
+    line: std::result::Result<Option<GlyphImage>, ()>,
+}
+
+/// 線のある字の、どちらを描くか。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Both,
+    Fill,
+    Line,
 }
 
 impl Plain {
@@ -1327,15 +1379,7 @@ impl Plain {
                     None => Err(()),
                 };
                 let area = match &glyph {
-                    Ok(Some(image)) => {
-                        let at = g.image_position(image);
-                        let (width, height) = match g.orientation() {
-                            GlyphOrientation::Sideways => (image.height, image.width),
-                            _ => (image.width, image.height),
-                        };
-                        let (x, y) = (at.x.round(), at.y.round());
-                        Area::around(x, y, x + width as f32, y + height as f32)
-                    }
+                    Ok(Some(image)) => image_area(g, image),
                     // No image: the cell and one em around it says where it
                     // would have been.
                     _ => {
@@ -1349,9 +1393,18 @@ impl Plain {
                         )
                     }
                 };
+                let line = match fonts {
+                    Some(fonts) => fonts.glyph_stroke_image(g, scale).map_err(|_| ()),
+                    None => Ok(None),
+                };
+                let area = match &line {
+                    Ok(Some(image)) => area.union(image_area(g, image)),
+                    _ => area,
+                };
                 Self {
                     area,
                     glyph: Some(glyph),
+                    line,
                 }
             }
             DisplayItem::Rect(r) => {
@@ -1359,6 +1412,7 @@ impl Plain {
                 Self {
                     area: Area::around(r.x, r.y, r.x + r.width, r.y + r.height),
                     glyph: None,
+                    line: Ok(None),
                 }
             }
             DisplayItem::Image(img) => {
@@ -1372,11 +1426,13 @@ impl Plain {
                         (r.y + r.height).round().max(top + 1.0),
                     ),
                     glyph: None,
+                    line: Ok(None),
                 }
             }
             _ => Self {
                 area: Area::sized(0, 0, 0, 0),
                 glyph: None,
+                line: Ok(None),
             },
         }
     }
@@ -1386,10 +1442,11 @@ impl Plain {
         pixmap: &mut tiny_skia::PixmapMut<'_>,
         item: &DisplayItem,
         images: &mut ImageCache,
+        part: Part,
     ) -> std::result::Result<(), Miss> {
         match (item, &self.glyph) {
             (DisplayItem::Glyph(g), Some(Ok(Some(image)))) => {
-                Renderer::draw_glyph(pixmap, g, image)
+                self.draw_parts(pixmap, g, image, part)
             }
             // A blank glyph has nothing to draw.
             (DisplayItem::Glyph(_), Some(Ok(None))) => {}
@@ -1400,6 +1457,46 @@ impl Plain {
         }
         Ok(())
     }
+
+    /// 字の塗りと線を、`part` の分だけ `paint-order` の順に描く。
+    fn draw_parts(
+        &self,
+        pixmap: &mut tiny_skia::PixmapMut<'_>,
+        g: &GlyphPlacement,
+        fill: &GlyphImage,
+        part: Part,
+    ) {
+        let Some(stroke) = g.effects().stroke else {
+            Renderer::draw_glyph(pixmap, g, fill, g.color());
+            return;
+        };
+        // 線を描かない字（描けないか、細すぎる）の塗りが透明なら、字が消えないように線の色で塗る。
+        let fill_color = match self.line {
+            Err(()) | Ok(None) if g.color().a == 0 => stroke.color,
+            _ => g.color(),
+        };
+        let fill_first = stroke.order != StrokeOrder::BelowFill;
+        for draws_fill in [fill_first, !fill_first] {
+            if draws_fill && part != Part::Line {
+                Renderer::draw_glyph(pixmap, g, fill, fill_color);
+            } else if !draws_fill && part != Part::Fill {
+                if let Ok(Some(line)) = &self.line {
+                    Renderer::draw_glyph(pixmap, g, line, stroke.color);
+                }
+            }
+        }
+    }
+}
+
+/// 字形の画像を置く画素の範囲。
+fn image_area(g: &GlyphPlacement, image: &GlyphImage) -> Area {
+    let at = g.image_position(image);
+    let (width, height) = match g.orientation() {
+        GlyphOrientation::Sideways => (image.height, image.width),
+        _ => (image.width, image.height),
+    };
+    let (x, y) = (at.x.round(), at.y.round());
+    Area::around(x, y, x + width as f32, y + height as f32)
 }
 
 impl Renderer {
@@ -1416,10 +1513,96 @@ impl Renderer {
         }
     }
 
+    /// Draw the items in their order. Consecutive glyphs with the same stroke
+    /// and nothing else are drawn in two passes, all fills and then all lines
+    /// (or the other way round), so that no glyph covers the line or the fill
+    /// of its neighbour.
+    fn draw_items(
+        &mut self,
+        fonts: Option<&Fonts>,
+        pixmap: &mut tiny_skia::PixmapMut<'_>,
+        items: &[DisplayItem],
+        scale: f32,
+        origin: (i64, i64),
+        drawn: Option<Area>,
+    ) {
+        let mut at = 0;
+        while at < items.len() {
+            let Some(order) = line_only(&items[at]).map(|stroke| stroke.order) else {
+                self.draw_item(fonts, pixmap, &items[at], scale, origin, drawn);
+                at += 1;
+                continue;
+            };
+            let stroke = line_only(&items[at]);
+            let run = items[at..]
+                .iter()
+                .take_while(|item| line_only(item) == stroke)
+                .count();
+            let parts = if order == StrokeOrder::BelowFill {
+                [Part::Line, Part::Fill]
+            } else {
+                [Part::Fill, Part::Line]
+            };
+            self.draw_lined_run(
+                fonts,
+                pixmap,
+                &items[at..at + run],
+                parts,
+                scale,
+                origin,
+                drawn,
+            );
+            at += run;
+        }
+    }
+
+    /// Draw glyphs that have only a stroke in the two passes of `parts`. Each
+    /// glyph is moved and asked of the fonts once, and counted once.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_lined_run(
+        &mut self,
+        fonts: Option<&Fonts>,
+        pixmap: &mut tiny_skia::PixmapMut<'_>,
+        items: &[DisplayItem],
+        parts: [Part; 2],
+        scale: f32,
+        origin: (i64, i64),
+        drawn: Option<Area>,
+    ) {
+        let made: Vec<_> = items
+            .iter()
+            .map(|item| {
+                let item = placed_item(item, scale, origin);
+                let plain = Plain::new(fonts, &item, scale);
+                (item, plain)
+            })
+            .collect();
+        for part in parts {
+            for (item, plain) in &made {
+                let wanted = drawn.is_none_or(|drawn| drawn.meets(plain.area));
+                if !wanted {
+                    if part == Part::Fill {
+                        self.report.items_skipped += 1;
+                    }
+                    continue;
+                }
+                let outcome = plain.draw(pixmap, item, &mut self.images, part);
+                // 2 回に分けて描くので、塗りの回で 1 度だけ数える。
+                if part == Part::Fill {
+                    if plain.line.is_err() {
+                        self.report.strokes_dropped += 1;
+                    }
+                    self.count(item, outcome);
+                }
+            }
+        }
+    }
+
     /// Draw `item` on `pixmap`, whose top-left corner is `origin` on the page.
     /// With `drawn`, the part of the pixmap that is wanted, an item that does
     /// not reach into it is not drawn; its effects still count toward the
     /// limit of the page.
+    #[allow(clippy::too_many_arguments)]
     fn draw_item(
         &mut self,
         fonts: Option<&Fonts>,
@@ -1430,21 +1613,7 @@ impl Renderer {
         drawn: Option<Area>,
     ) {
         // From here on the item is in device pixels (a glyph apart: see `scaled_item`).
-        let scaled;
-        let item = if scale == 1.0 && origin == (0, 0) {
-            item
-        } else {
-            let mut moved = if scale == 1.0 {
-                item.clone()
-            } else {
-                scaled_item(item, scale)
-            };
-            if origin != (0, 0) {
-                moved = move_item(&moved, -(origin.0 as f32), -(origin.1 as f32), scale);
-            }
-            scaled = moved;
-            &scaled
-        };
+        let item = &*placed_item(item, scale, origin);
         let meets = |area: Area| drawn.is_none_or(|drawn| drawn.meets(area));
         let (shadows, transform, clip, filters, blend, mask_gradient, mask_image) =
             item_effects(item);
@@ -1476,7 +1645,10 @@ impl Renderer {
         if !has_effects {
             let plain = Plain::new(fonts, item, scale);
             if meets(plain.area) || backdrop {
-                let outcome = plain.draw(pixmap, item, &mut self.images);
+                let outcome = plain.draw(pixmap, item, &mut self.images, Part::Both);
+                if plain.line.is_err() {
+                    self.report.strokes_dropped += 1;
+                }
                 self.count(item, outcome);
                 if dropped {
                     self.report.effects_dropped += 1;
@@ -1508,6 +1680,9 @@ impl Renderer {
             if let FilterFn::Blur(r) = filter {
                 margin = margin.max(r * 2.0 + 4.0);
             }
+        }
+        if let Some(stroke) = item.effects().stroke {
+            margin = margin.max(stroke.width * scale / 2.0 + 4.0);
         }
         let margin = margin.min(512.0);
         let ox = bx - margin;
@@ -1570,7 +1745,7 @@ impl Renderer {
             }
             let plain = Plain::new(fonts, item, scale);
             if meets(plain.area) || backdrop || (visible && !fits) {
-                let outcome = plain.draw(pixmap, item, &mut self.images);
+                let outcome = plain.draw(pixmap, item, &mut self.images, Part::Both);
                 self.count(item, outcome);
                 self.report.effects_dropped += 1;
             } else {
@@ -1579,11 +1754,11 @@ impl Renderer {
             return;
         };
         let shifted = shift_item(item, -ox, -oy, scale);
-        let outcome = Plain::new(fonts, &shifted, scale).draw(
-            &mut layer.as_mut(),
-            &shifted,
-            &mut self.images,
-        );
+        let plain = Plain::new(fonts, &shifted, scale);
+        if plain.line.is_err() {
+            self.report.strokes_dropped += 1;
+        }
+        let outcome = plain.draw(&mut layer.as_mut(), &shifted, &mut self.images, Part::Both);
         self.count(item, outcome);
         if dropped || shadows_cut {
             self.report.effects_dropped += 1;
