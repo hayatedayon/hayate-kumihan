@@ -185,6 +185,7 @@ mod break_style_tests;
 pub mod cache;
 mod cancel;
 pub mod cfi;
+mod chapter_cache;
 mod color;
 #[cfg(feature = "comic")]
 mod comic;

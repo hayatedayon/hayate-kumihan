@@ -34,10 +34,13 @@
 //! matter) resolve to the nearest plain-text position.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::book::Book;
 use crate::error::{Error, Result};
-use crate::html::{trace_origins, CharCursor, CountNode, CountOrder, CountTree, OriginKind};
+use crate::html::{
+    heap_of, trace_origins, CharCursor, CountNode, CountOrder, CountTree, OriginKind,
+};
 use crate::location::{BookPosition, BookRange, ChapterRange, CharOffset, TextRange};
 
 const MAX_CFI_BYTES: usize = 8192;
@@ -91,7 +94,7 @@ struct ChapterPaths {
     chapter_index: usize,
     /// The two steps that name this chapter, in front of the `!`.
     head: [Component; 2],
-    map: ChapterMap,
+    map: Arc<ChapterMap>,
 }
 
 impl std::fmt::Debug for ChapterCfi {
@@ -208,8 +211,6 @@ impl ChapterCfi {
 
 impl ChapterPaths {
     fn build(book: &Book, chapter_index: usize) -> Result<Self> {
-        #[cfg(test)]
-        crate::location::count_chapter_read();
         let chapter = book
             .chapter_ref(chapter_index)
             .ok_or_else(|| Error::invalid_input("the book has no such chapter"))?;
@@ -228,10 +229,18 @@ impl ChapterPaths {
                 assertion: chapter.itemref_id().map(str::to_string),
             },
         ];
+        let xhtml = chapter.xhtml()?;
+        let map =
+            book.chapter_cache()
+                .map(chapter_index, &book.chapters[chapter_index], |text| {
+                    #[cfg(test)]
+                    crate::location::count_chapter_read();
+                    Ok(ChapterMap::build(xhtml, chapter.href(), text))
+                })?;
         Ok(Self {
             chapter_index,
             head,
-            map: ChapterMap::build(chapter.xhtml()?, chapter.href()),
+            map,
         })
     }
 
@@ -671,6 +680,12 @@ impl Book {
     /// [`cfi_for_position`](Self::cfi_for_position) writes them, so the string
     /// holds text of the book; [`ChapterCfi::cfi_for_range`] writes the range
     /// without it.
+    ///
+    /// To convert many ranges of one chapter, make one
+    /// [`chapter_cfi`](Self::chapter_cfi) and ask its
+    /// [`cfi_for_range_with_text`](ChapterCfi::cfi_for_range_with_text) for
+    /// each, with 16 characters of context to get the same string: every call
+    /// here first compares the chapter with the one it remembers reading.
     pub fn cfi_for_chapter_range(&self, range: ChapterRange) -> Option<String> {
         crate::book::guarded_default(|| {
             ChapterPaths::build(self, range.chapter_index())
@@ -1090,7 +1105,7 @@ impl Segment {
 
 /// The chapter plain text, with a table to find a character without counting from the start.
 struct Plain {
-    text: String,
+    text: Arc<String>,
     /// The byte offset of every [`Plain::STRIDE`]th character.
     marks: Vec<usize>,
     len: usize,
@@ -1099,7 +1114,7 @@ struct Plain {
 impl Plain {
     const STRIDE: usize = 512;
 
-    fn new(text: String) -> Self {
+    fn new(text: Arc<String>) -> Self {
         let mut marks = Vec::new();
         let mut len = 0;
         for (byte, _) in text.char_indices() {
@@ -1108,6 +1123,7 @@ impl Plain {
             }
             len += 1;
         }
+        marks.shrink_to_fit();
         Self { text, marks, len }
     }
 
@@ -1130,7 +1146,7 @@ impl Plain {
 /// Where every part of the chapter plain text sits in the element tree that CFI steps count.
 /// The characters come from the text reading itself ([`trace_origins`]); the tree only says
 /// which child each element and text chunk is.
-struct ChapterMap {
+pub(crate) struct ChapterMap {
     tree: CountTree,
     /// In the order of the plain text.
     segments: Vec<Segment>,
@@ -1152,8 +1168,55 @@ struct Located {
 }
 
 impl ChapterMap {
-    fn build(xhtml: &str, href: &str) -> Self {
+    /// この対応が持つ本文。
+    pub(crate) fn text(&self) -> Arc<String> {
+        Arc::clone(&self.plain.text)
+    }
+
+    /// 持っているヒープの見積もり（バイト）。欄を全部並べて取り出し、欄を足したらここが
+    /// コンパイルで落ちるようにする。
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let Self {
+            tree,
+            segments,
+            counted,
+            by_chunk,
+            by_order,
+            plain:
+                Plain {
+                    text,
+                    marks,
+                    len: _,
+                },
+        } = self;
+        size_of::<Self>()
+            + tree.heap_bytes()
+            + heap_of(segments)
+            + heap_of(counted)
+            + heap_of(by_chunk)
+            + heap_of(by_order)
+            + heap_of(marks)
+            + text.capacity()
+    }
+
+    /// `text` は、この章の本文を覚えていればそれ。同じ本文を 2 本持たないために、そちらを持つ。
+    fn build(xhtml: &str, href: &str, text: Option<Arc<String>>) -> Self {
         let (plain, runs) = trace_origins(xhtml, href);
+        let plain = match text {
+            Some(known) => {
+                debug_assert_eq!(*known, plain, "the two readings of a chapter");
+                if *known == plain {
+                    known
+                } else {
+                    Arc::new(plain)
+                }
+            }
+            None => {
+                let mut plain = plain;
+                plain.shrink_to_fit();
+                Arc::new(plain)
+            }
+        };
         let tree = CountTree::build(xhtml);
         let closed: HashMap<usize, usize> = tree
             .elements
@@ -1201,7 +1264,7 @@ impl ChapterMap {
                         // the text that follows. A cell end belongs to the cell.
                         let e = &tree.elements[element];
                         match e.parent {
-                            Some(parent) if e.name == "q" => (
+                            Some(parent) if &*e.name == "q" => (
                                 SegmentNode::After(element),
                                 tree.gap_order(parent, e.step + 1),
                             ),
@@ -1214,7 +1277,7 @@ impl ChapterMap {
                         OriginKind::Added
                             if tree
                                 .opened_at(run.src)
-                                .is_some_and(|e| tree.elements[e].name == "input") =>
+                                .is_some_and(|e| &*tree.elements[e].name == "input") =>
                         {
                             SegmentKind::Value
                         }
@@ -1236,7 +1299,7 @@ impl ChapterMap {
         debug_assert!(segments
             .windows(2)
             .all(|w| w[0].plain_start <= w[1].plain_start));
-        let counted = (0..segments.len())
+        let mut counted: Vec<usize> = (0..segments.len())
             .filter(|&i| segments[i].counted)
             .collect();
         let mut by_chunk: Vec<(usize, usize)> = segments
@@ -1250,6 +1313,11 @@ impl ChapterMap {
         by_chunk.sort_unstable();
         let mut by_order: Vec<usize> = (0..segments.len()).collect();
         by_order.sort_by_key(|&i| segments[i].order);
+        // 覚えに持つので、伸ばしながら作った余りを返す。
+        segments.shrink_to_fit();
+        counted.shrink_to_fit();
+        by_chunk.shrink_to_fit();
+        by_order.shrink_to_fit();
         Self {
             tree,
             segments,
@@ -2653,7 +2721,7 @@ mod tests {
             if assertion.is_empty() {
                 continue;
             }
-            let plain = Plain::new(text.clone());
+            let plain = Plain::new(Arc::new(text.clone()));
             let chars: Vec<char> = text.chars().collect();
             let near = next(chars.len() + 1);
             let solid = |from: &[char]| -> Vec<char> {
@@ -2706,7 +2774,7 @@ mod tests {
     /// 位置ごとに主張を比べ直しても章の長さには比例するので、大きさの比でなく、短い主張との比で確かめる。
     #[test]
     fn a_long_assertion_against_one_repeated_letter_takes_linear_time() {
-        let plain = Plain::new("a".repeat(200_000));
+        let plain = Plain::new(Arc::new("a".repeat(200_000)));
         let time = |assertion_letters: usize| {
             let assertion = Assertion::new(&"a".repeat(assertion_letters), "b");
             let stopwatch = crate::test_scaling::Stopwatch::start();
@@ -2790,9 +2858,34 @@ mod tests {
         }
     }
 
+    /// 同じ章の位置を続けて CFI にして読み戻すと、章の解析は 1 回。複数のスレッドから引いても同じ答え。
+    #[test]
+    fn a_chapter_is_read_once_for_positions_asked_one_by_one() {
+        let book = book();
+        let convert = |book: &Book| -> Vec<String> {
+            (0..3)
+                .map(|offset| {
+                    let position = BookPosition::new(0, CharOffset::new(offset));
+                    let cfi = book.cfi_for_position(position).unwrap();
+                    assert_eq!(book.resolve_cfi(&cfi).unwrap(), position);
+                    cfi
+                })
+                .collect()
+        };
+        crate::location::CHAPTER_READS.with(|reads| reads.set(0));
+        let alone = convert(&book);
+        assert_eq!(crate::location::CHAPTER_READS.with(std::cell::Cell::get), 1);
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4).map(|_| scope.spawn(|| convert(&book))).collect();
+            for thread in threads {
+                assert_eq!(thread.join().unwrap(), alone);
+            }
+        });
+    }
+
     #[test]
     fn highlights_split_by_chapter_read_each_chapter_once() {
-        let mut book = book();
+        let book = book();
         let chapters = book.chapters.len();
         assert!(chapters >= 2);
         let cfis: Vec<String> = (0..1000)
@@ -2802,6 +2895,8 @@ mod tests {
                     .unwrap()
             })
             .collect();
+        // 写した本は章の読みの覚えを持たないので、ここからの読みを数えられる。
+        let mut book = book.clone();
         crate::location::CHAPTER_READS.with(|reads| reads.set(0));
         let ranges: Vec<ChapterRange> = book
             .resolve_cfis(&cfis)

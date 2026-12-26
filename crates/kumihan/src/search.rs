@@ -52,6 +52,7 @@ use unicode_normalization::char::canonical_combining_class;
 use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
 
 use crate::book::{Book, NonLinear};
+use crate::chapter_cache::Admit;
 use crate::html;
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
 use crate::{Color, Highlight};
@@ -1055,10 +1056,14 @@ pub(crate) fn search_each_hidden(
         }
         let (plain, readings) = if options.readings {
             let (plain, blocks) = html::plain_text_and_blocks(&chapter.xhtml, &chapter.href);
-            (plain.chars().collect(), searchable_readings(&blocks))
+            (
+                plain.chars().collect::<Vec<char>>(),
+                searchable_readings(&blocks),
+            )
         } else {
-            let plain: Vec<char> = html::chapter_plain_text(chapter).chars().collect();
-            (plain, Vec::new())
+            // 本の全部の章をなめるので、空きがあるときだけ覚える。
+            let text = book.cached_text(ci, Admit::IfRoom).unwrap_or_default();
+            (text.chars().collect::<Vec<char>>(), Vec::new())
         };
         // In regex mode, case folding is the regex engine's job;
         // normalizing here too would break escapes/classes.

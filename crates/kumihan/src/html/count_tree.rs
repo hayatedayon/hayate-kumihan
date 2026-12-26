@@ -56,7 +56,8 @@ enum Child {
 
 #[derive(Debug, Default)]
 pub(crate) struct CountElement {
-    pub(crate) name: String,
+    /// 同じ名前は 1 つの確保を指す。
+    pub(crate) name: Tag,
     pub(crate) id: Option<String>,
     /// 親の要素。根と文書は持たない。
     pub(crate) parent: Option<usize>,
@@ -139,6 +140,66 @@ fn step_key(step: usize) -> (u8, usize) {
     }
 }
 
+/// `vec` が持っているヒープ（バイト）。中身がさらに持つ分は含まない。
+pub(crate) fn heap_of<T>(vec: &Vec<T>) -> usize {
+    vec.capacity() * size_of::<T>()
+}
+
+impl CountTree {
+    /// 持っているヒープの見積もり（バイト）。要素の名前は数十種類を共有するので数えない。`id` の表は
+    /// 後から作られることがあるので、要素 1 つを表の 1 項目と見て、`id` の字の写しと合わせて数える。
+    ///
+    /// 欄を全部並べて取り出し、欄を足したらここがコンパイルで落ちるようにする。
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let Self {
+            elements,
+            chunks,
+            root: _,
+            flattened: _,
+            ids: _,
+        } = self;
+        let in_elements: usize = elements
+            .iter()
+            .map(|element| {
+                let CountElement {
+                    name: _,
+                    id,
+                    parent: _,
+                    step: _,
+                    open: _,
+                    close: _,
+                    order: _,
+                    end_order: _,
+                    depth: _,
+                    children,
+                } = element;
+                id.as_ref().map_or(0, |id| id.capacity() + id.len()) + heap_of(children)
+            })
+            .sum();
+        let in_chunks: usize = chunks
+            .iter()
+            .map(|chunk| {
+                let Chunk {
+                    parent: _,
+                    step: _,
+                    start: _,
+                    end: _,
+                    text,
+                    marks,
+                    count: _,
+                    order: _,
+                } = chunk;
+                text.capacity() + heap_of(marks)
+            })
+            .sum();
+        heap_of(elements)
+            + elements.len() * size_of::<(String, Option<usize>)>()
+            + heap_of(chunks)
+            + in_elements
+            + in_chunks
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct CountTree {
     /// 0 番目は文書。
@@ -163,6 +224,7 @@ fn line_ends(written: &str) -> Cow<'_, str> {
 }
 
 struct Builder {
+    names: Interner,
     elements: Vec<CountElement>,
     chunks: Vec<Chunk>,
 }
@@ -203,6 +265,7 @@ impl Builder {
 impl CountTree {
     pub(crate) fn build(xhtml: &str) -> Self {
         let mut tree = Builder {
+            names: Interner::default(),
             elements: vec![CountElement::default()],
             chunks: Vec::new(),
         };
@@ -251,7 +314,7 @@ impl CountTree {
                 continue;
             }
             if closing {
-                let found = stack.iter().rposition(|&e| tree.elements[e].name == name);
+                let found = stack.iter().rposition(|&e| *tree.elements[e].name == *name);
                 if let Some(pos) = found.filter(|&pos| pos > 0) {
                     // 閉じない要素は、閉じタグの来た要素の子にする。
                     let matched = stack[pos];
@@ -281,7 +344,8 @@ impl CountTree {
                     && written == name
                     && !stack
                         .iter()
-                        .any(|&e| matches!(tree.elements[e].name.as_str(), "svg" | "math")));
+                        .any(|&e| matches!(&*tree.elements[e].name, "svg" | "math")));
+            let name = tree.names.tag(&name);
             tree.elements.push(CountElement {
                 name,
                 id,
@@ -309,12 +373,23 @@ impl CountTree {
             }
         }
         let Builder {
+            names: _,
             mut elements,
             mut chunks,
         } = tree;
         let root = choose_root(&elements);
         number(&mut elements, &mut chunks, root);
         order(&mut elements, &mut chunks, root);
+        // 覚えに持つことがあるので、伸ばしながら作った余りを返す。
+        for element in &mut elements {
+            element.children.shrink_to_fit();
+        }
+        for chunk in &mut chunks {
+            chunk.text.shrink_to_fit();
+            chunk.marks.shrink_to_fit();
+        }
+        elements.shrink_to_fit();
+        chunks.shrink_to_fit();
         CountTree {
             elements,
             chunks,
@@ -553,8 +628,8 @@ fn choose_root(elements: &[CountElement]) -> usize {
         })
     };
     top()
-        .find(|&e| elements[e].name == "html")
-        .or_else(|| top().find(|&e| !NOT_ROOT.contains(&elements[e].name.as_str())))
+        .find(|&e| &*elements[e].name == "html")
+        .or_else(|| top().find(|&e| !NOT_ROOT.contains(&&*elements[e].name)))
         .or_else(|| top().next())
         .unwrap_or(0)
 }
@@ -668,7 +743,7 @@ mod tests {
         let element = tree
             .elements
             .iter()
-            .position(|e| e.name == name)
+            .position(|e| &*e.name == name)
             .expect(name);
         tree.path(element)
             .into_iter()

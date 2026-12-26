@@ -3,6 +3,7 @@
 //! planning.
 
 use crate::book::Book;
+use crate::chapter_cache::Admit;
 use crate::html::{parse_chapter_without_relations, Block, Inline};
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
 use crate::search::{words, SearchHit};
@@ -485,8 +486,7 @@ pub(crate) fn word_in_chapter(
     position: BookPosition,
     hidden: &[TextRange],
 ) -> Option<ChapterRange> {
-    let chapter = book.chapters.get(position.chapter_index)?;
-    let plain = crate::book::chapter_plain_text(chapter);
+    let plain = book.cached_text(position.chapter_index, Admit::Evict)?;
     let len = plain.chars().count();
     let at = position.char_offset.get().min(len.checked_sub(1)?);
     let (start, end) = if hidden.is_empty() {
@@ -558,13 +558,12 @@ impl Book {
         crate::book::guarded_default(|| {
             let mut ranges = Vec::new();
             let (from, to) = (range.range().start().get(), range.range().end().get());
-            let Some(chapter) = self.chapters.get(range.chapter_index()) else {
-                return ranges;
-            };
             if from >= to {
                 return ranges;
             }
-            let plain = crate::book::chapter_plain_text(chapter);
+            let Some(plain) = self.cached_text(range.chapter_index(), Admit::Evict) else {
+                return ranges;
+            };
             for (start, len, line) in lines_of(&plain) {
                 if start >= to {
                     break;
@@ -595,8 +594,7 @@ pub fn dictionary_lookup(
 ) -> Option<DictionaryLookup> {
     crate::book::guarded_default(|| {
         let (chapter_index, char_offset) = (position.chapter_index, position.char_offset);
-        let chapter = book.chapters.get(chapter_index)?;
-        let plain = crate::book::chapter_plain_text(chapter);
+        let plain = book.cached_text(chapter_index, Admit::Evict)?;
         let at = char_offset.get().min(plain.chars().count().checked_sub(1)?);
         let (start, end) = word_at(&plain, at)?;
         let slice =
@@ -712,8 +710,8 @@ pub fn hit_context(
     context_chars: usize,
 ) -> Option<(String, String, String)> {
     crate::book::guarded_default(|| {
-        let chapter = book.chapters.get(hit.range.chapter_index())?;
-        let plain: Vec<char> = crate::book::chapter_plain_text(chapter).chars().collect();
+        let text = book.cached_text(hit.range.chapter_index(), Admit::Evict)?;
+        let plain: Vec<char> = text.chars().collect();
         let start = hit.range.range().start().get().min(plain.len());
         let end = hit.range.range().end().get().min(plain.len());
         let after_end = end.saturating_add(context_chars).min(plain.len());

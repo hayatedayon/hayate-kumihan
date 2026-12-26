@@ -4,7 +4,8 @@
 //! [`Book`] / [`Page`], so hosts can call them without the
 //! layout engine.
 
-use crate::book::{chapter_plain_text, Book, NonLinear};
+use crate::book::{Book, NonLinear};
+use crate::chapter_cache::Admit;
 use crate::display::Page;
 use crate::{BookPosition, ChapterRange, CharOffset, TextRange, WritingMode};
 
@@ -440,8 +441,8 @@ pub fn dictionary_context(
         let chapter_index = selection.chapter_index();
         let range = selection.range();
         let (char_start, char_end) = (range.start(), range.end());
-        let chapter = book.chapters.get(chapter_index)?;
-        let plain: Vec<char> = chapter_plain_text(chapter).chars().collect();
+        let text = book.cached_text(chapter_index, Admit::Evict)?;
+        let plain: Vec<char> = text.chars().collect();
         let (lo, hi) = (
             char_start.min(char_end).get().min(plain.len()),
             char_start.max(char_end).get().min(plain.len()),
@@ -488,10 +489,9 @@ pub(crate) fn tidy_excerpt(text: &str, max_chars: usize) -> String {
 pub fn page_excerpt(book: &Book, position: BookPosition) -> String {
     crate::book::guarded_default(|| {
         let (chapter_index, char_offset) = (position.chapter_index, position.char_offset);
-        let Some(chapter) = book.chapters.get(chapter_index) else {
+        let Some(plain) = book.cached_text(chapter_index, Admit::Evict) else {
             return String::new();
         };
-        let plain = chapter_plain_text(chapter);
         let rest: String = plain.chars().skip(char_offset.get()).collect();
         tidy_excerpt(&rest, MAX_EXCERPT_CHARS)
     })

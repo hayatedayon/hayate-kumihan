@@ -5,6 +5,7 @@
 //! the book was opened from.
 #![cfg_attr(not(feature = "epub"), allow(dead_code))]
 
+use crate::chapter_cache::{Admit, ChapterCache};
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::path::Path;
@@ -334,6 +335,8 @@ pub struct Book {
     pub(crate) protection: crate::info::Protection,
     /// 章ごとの本文の字数の覚え。
     pub(crate) text_lengths: TextLengths,
+    /// 章の本文と CFI の対応の覚え。
+    pub(crate) chapter_cache: ChapterCache,
 }
 
 /// 形式ごとの読み手とクレートの中のテストが作る、本の材料。欄は [`Book`] と同じで、
@@ -418,6 +421,7 @@ impl BookParts {
         Book {
             text_lengths: TextLengths::default(),
             sheets: Default::default(),
+            chapter_cache: ChapterCache::default(),
             warnings,
             title,
             chapters,
@@ -1198,9 +1202,6 @@ impl Book {
             let mut out = String::new();
             let last = end.chapter_index.min(self.chapters.len().saturating_sub(1));
             for index in start.chapter_index..=last {
-                let Some(chapter) = self.chapters.get(index) else {
-                    continue;
-                };
                 let from = if index == start.chapter_index {
                     start.char_offset.get()
                 } else {
@@ -1212,12 +1213,18 @@ impl Book {
                     usize::MAX
                 };
                 if from < to {
-                    let text = chapter_plain_text(chapter);
+                    let Some(text) = self.cached_text(index, Admit::IfRoom) else {
+                        continue;
+                    };
                     out.extend(text.chars().skip(from).take(to - from));
                 }
             }
             out
         })
+    }
+
+    pub(crate) fn chapter_cache(&self) -> &ChapterCache {
+        &self.chapter_cache
     }
 
     fn lengths(&self) -> MutexGuard<'_, HashMap<usize, (usize, usize, usize)>> {
