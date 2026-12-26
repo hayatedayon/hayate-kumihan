@@ -1567,7 +1567,7 @@ impl Book {
         (index < self.chapters.len()).then_some(ChapterRef { book: self, index })
     }
 
-    pub(crate) fn chapter_refs(&self) -> impl ExactSizeIterator<Item = ChapterRef<'_>> {
+    pub(crate) fn chapter_refs(&self) -> impl ExactSizeIterator<Item = ChapterRef<'_>> + Clone {
         (0..self.chapters.len()).map(|index| ChapterRef { book: self, index })
     }
 
@@ -2237,6 +2237,14 @@ pub(crate) fn resolve_toc(
     anchor_offset: &mut dyn FnMut(usize, &str) -> Option<usize>,
 ) -> Vec<TocEntry> {
     raw.truncate(MAX_TOC_ENTRIES);
+    // 項目ごとに章の列を探すと、章の多い本で「項目 × 章」になる。同じ名前の章は先の物を指す。
+    let mut chapter_indices = HashMap::new();
+    if !raw.is_empty() {
+        chapter_indices.reserve(chapter_hrefs.len());
+        for (index, href) in chapter_hrefs.iter().enumerate() {
+            chapter_indices.entry(*href).or_insert(index);
+        }
+    }
     raw.into_iter()
         .map(|(label, href, level, epub_type)| {
             let (path_part, fragment) = match href.split_once('#') {
@@ -2252,7 +2260,7 @@ pub(crate) fn resolve_toc(
                 None if path_part.is_empty() => base_path.to_string(),
                 None => resolve(base_path, &path_part),
             };
-            let chapter_index = chapter_hrefs.iter().position(|c| *c == resolved);
+            let chapter_index = chapter_indices.get(resolved.as_str()).copied();
             let char_offset = match (chapter_index, &fragment) {
                 (Some(ci), Some(frag)) => anchor_offset(ci, frag),
                 (Some(_), None) => Some(0),
@@ -2367,5 +2375,18 @@ mod read_seam_tests {
             }
         }
         assert!(found.is_empty(), "本の欄をじかに読んでいる: {found:#?}");
+    }
+}
+
+#[cfg(test)]
+mod toc_resolution_tests {
+    #[test]
+    fn a_link_to_an_href_two_chapters_share_names_the_first() {
+        let raw = ["b.xhtml", "a.xhtml", "none.xhtml"]
+            .map(|href| (String::new(), href.to_string(), 0, None));
+        let hrefs = ["a.xhtml", "b.xhtml", "a.xhtml", "b.xhtml"];
+        let entries = super::resolve_toc(raw.to_vec(), "", &hrefs, &mut |_, _| None);
+        let found: Vec<_> = entries.iter().map(|e| e.chapter_index).collect();
+        assert_eq!(found, [Some(1), Some(0), None]);
     }
 }
