@@ -1104,6 +1104,12 @@ ImageFailure | struct | {  ..private }
 PixelRect | struct | { x: u32, y: u32, width: u32, height: u32 }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     .new:fn(x: u32, y: u32, width: u32, height: u32) -> Self
+PreloadPlan | struct | {  ..private }
+    traits: Debug
+    .is_empty:fn(self: &Self) -> bool
+    .decode:fn(self: Self, cancel: &CancelToken) -> Preloaded
+Preloaded | struct | {  ..private }
+    traits: Debug
 RenderOptions | struct | {  ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     .MAX_EFFECT_BUDGET: const u64
@@ -1132,9 +1138,11 @@ Rendered | struct | {  ..private }
     .into_parts:fn(self: Self) -> (Pixmap, RenderReport)
 Renderer | struct | {  ..private }
     traits: Debug, Default
+    .preload:fn(self: &mut Self, page: &Page, options: &RenderOptions) -> Result<RenderReport>
+    .plan_preload:fn(self: &mut Self, page: &Page, options: &RenderOptions) -> Result<PreloadPlan>
+    .keep_preloaded:fn(self: &mut Self, preloaded: Preloaded) -> Result<RenderReport>
     .new:fn() -> Self
     .with_options:fn(options: RendererOptions) -> Self
-    .preload:fn(self: &mut Self, page: &Page, options: &RenderOptions) -> Result<RenderReport>
     .clear_image_cache:fn(self: &mut Self)
     .release_buffer:fn(self: &mut Self)
     .render:fn(self: &mut Self, page: &Page, options: &RenderOptions) -> Result<Rendered>
