@@ -5,6 +5,7 @@ use crate::book::{chapter_plain_text, Book};
 use crate::book::{BookParts, ChapterPart};
 use crate::display::{DisplayItem, GlyphPlacement, Page};
 use crate::location::{ChapterRange, CharOffset, TextRange};
+use crate::test_chapters::Rng;
 use crate::{Engine, LayoutSettings};
 
 fn book(body: &str, vertical: bool, css: &str) -> Book {
@@ -175,22 +176,6 @@ fn a_link_in_a_blank_paragraph_does_not_take_in_the_link_after_it() {
         links("<a href=\"#t\"><p>先</p><p>\u{3000}</p><p>あと</p></a>"),
         [(0, "先あと".to_string()), (2, "\u{3000}".to_string())]
     );
-}
-
-/// 決まった列を返す乱数。
-struct Rng(u64);
-
-impl Rng {
-    fn below(&mut self, n: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 % n as u64) as usize
-    }
-
-    fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
-        from[self.below(from.len())]
-    }
 }
 
 /// 字のある段落と、本文に字を出さない段落を混ぜた章。2 つ目は、後者を抜いたもの。

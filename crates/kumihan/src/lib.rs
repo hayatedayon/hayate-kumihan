@@ -260,6 +260,8 @@ mod stats;
 #[cfg(feature = "serde")]
 mod stored;
 #[cfg(test)]
+mod test_chapters;
+#[cfg(test)]
 mod test_faces;
 #[cfg(test)]
 mod test_scaling;

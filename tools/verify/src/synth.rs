@@ -55,7 +55,13 @@ const CONTAINER: &str = r#"<?xml version="1.0"?>
 </container>"#;
 
 /// 章（本文の XHTML の `<body>` の中身）と、足すファイルから EPUB を作る。
-fn epub(title: &str, css: &str, bodies: &[String], extra: &[(&str, Vec<u8>)], rtl: bool) -> Book {
+pub(crate) fn epub(
+    title: &str,
+    css: &str,
+    bodies: &[String],
+    extra: &[(&str, Vec<u8>)],
+    rtl: bool,
+) -> Book {
     let mut items = String::from(r#"<item id="css" href="style.css" media-type="text/css"/>"#);
     let mut spine = String::new();
     for i in 0..bodies.len() {

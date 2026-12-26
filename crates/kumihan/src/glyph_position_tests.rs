@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use crate::book::{chapter_plain_text, Book};
 use crate::display::{DisplayItem, GlyphPlacement, Page};
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
+use crate::test_chapters::{Rng, Spec};
 use crate::{Engine, LayoutSettings};
 
 fn book(body: &str, vertical: bool, css: &str) -> Book {
@@ -246,24 +247,9 @@ fn a_formula_and_a_replaced_quotation_mark_stay_in_their_own_range() {
     }
 }
 
-/// 同じ種から同じ列を作る乱数。
-struct Rng(u64);
-
-impl Rng {
-    fn below(&mut self, n: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 % n as u64) as usize
-    }
-
-    fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
-        from[self.below(from.len())]
-    }
-}
-
-fn random_text(rng: &mut Rng) -> String {
-    const PIECES: [&str; 25] = [
+/// 整形済みの指定と、字を変える指定と、行内の箱を混ぜた章。
+const CHAPTERS: Spec = Spec {
+    pieces: &[
         "a",
         "b",
         "word",
@@ -289,38 +275,33 @@ fn random_text(rng: &mut Rng) -> String {
         "ｶﾞ",
         "e\u{301}",
         "regular&#xad;ly",
-    ];
-    (0..1 + rng.below(12)).map(|_| rng.pick(&PIECES)).collect()
-}
-
-fn random_inline(rng: &mut Rng) -> String {
-    match rng.below(11) {
-        0 => format!(
-            "<ruby>{}<rt>よみ</rt></ruby>",
-            rng.pick(&["本気", "本\n気", "\t字"])
-        ),
-        1 => format!("<span class=warichu>{}</span>", random_text(rng)),
-        2 => format!("<span class=tcy>{}</span>", rng.pick(&["12", "ab", "!?"])),
-        3 => format!("<span class=h>{}</span>", random_text(rng)),
-        4 => format!("<span class=g>{}</span>", random_text(rng)),
-        5 => format!("<span class=t>{}</span>", random_text(rng)),
-        6 => "<br/>".to_string(),
-        7 => format!("<span class=e>{}</span>", random_text(rng)),
-        8 => format!("<span class=a>{}</span>", random_text(rng)),
-        _ => random_text(rng),
-    }
-}
-
-fn random_block(rng: &mut Rng) -> String {
-    let body: String = (0..1 + rng.below(5)).map(|_| random_inline(rng)).collect();
-    let class = rng.pick(&["", "n", "w", "l", "p", "q", "u", "s", "f"]);
-    match rng.below(6) {
-        0 => format!("<pre>{body}</pre>"),
-        1 => format!("<ul><li class=\"{class}\">{body}</li></ul>"),
-        2 => format!("<table><tr><td class=\"{class}\">{body}</td><td>{body}</td></tr></table>"),
-        _ => format!("<p class=\"{class}\">{body}</p>"),
-    }
-}
+    ],
+    pieces_max: 12,
+    inlines: &[
+        "<ruby>{pick:本気|本\n気|\t字}<rt>よみ</rt></ruby>",
+        "<span class=warichu>{text}</span>",
+        "<span class=tcy>{pick:12|ab|!?}</span>",
+        "<span class=h>{text}</span>",
+        "<span class=g>{text}</span>",
+        "<span class=t>{text}</span>",
+        "<br/>",
+        "<span class=e>{text}</span>",
+        "<span class=a>{text}</span>",
+        "{text}",
+        "{text}",
+    ],
+    inlines_max: 5,
+    blocks: &[
+        "<pre>{body}</pre>",
+        "<ul><li class=\"{class}\">{body}</li></ul>",
+        "<table><tr><td class=\"{class}\">{body}</td><td>{body}</td></tr></table>",
+        "<p class=\"{class}\">{body}</p>",
+        "<p class=\"{class}\">{body}</p>",
+        "<p class=\"{class}\">{body}</p>",
+    ],
+    blocks_max: 4,
+    classes: &["", "n", "w", "l", "p", "q", "u", "s", "f"],
+};
 
 #[test]
 fn glyph_positions_match_the_text_in_random_chapters() {
@@ -334,9 +315,7 @@ fn glyph_positions_match_the_text_in_random_chapters() {
                .n::after { content: 'w'; }";
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     for _ in 0..600 {
-        let body: String = (0..1 + rng.below(4))
-            .map(|_| random_block(&mut rng))
-            .collect();
+        let body = CHAPTERS.body(&mut rng);
         check(&body, rng.below(2) == 0, css, visible);
     }
 }

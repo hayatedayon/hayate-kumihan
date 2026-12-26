@@ -30,6 +30,8 @@ mod baseline;
 mod chars;
 mod compare;
 mod glyphs;
+#[cfg(test)]
+mod invariant;
 mod synth;
 
 use std::cell::RefCell;
@@ -233,6 +235,21 @@ fn font_names() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     FORCE_FONT_NAMES.with(std::cell::Cell::get)
         || *ON.get_or_init(|| std::env::args().any(|a| a == "--font-names"))
+}
+
+thread_local! {
+    /// 本文の位置（字の範囲の始まり、ページの範囲、リンクの先の位置）を 0 として書く。
+    /// 空白の書き方だけを変えた本どうしを比べるときに使う。
+    pub(crate) static OMIT_POSITIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 書き出す本文の位置。
+fn position(at: usize) -> usize {
+    if OMIT_POSITIONS.with(std::cell::Cell::get) {
+        0
+    } else {
+        at
+    }
 }
 
 thread_local! {
@@ -631,7 +648,7 @@ fn write_glyph<W: Write>(bw: &mut BinWriter<W>, g: &GlyphPlacement) {
     bw.f32(cell.width);
     bw.f32(cell.height);
     bw.f32(g.font_size());
-    bw.u32(range.start().get() as u32);
+    bw.u32(position(range.start().get()) as u32);
     bw.rgba(g.color());
     bw.u32(g.source_char() as u32);
     bw.u32(g.flags().bits());
@@ -703,7 +720,7 @@ fn write_link<W: Write>(bw: &mut BinWriter<W>, l: &LinkArea) {
         } => {
             bw.str(href);
             bw.opt_usize(Some(*chapter_index));
-            bw.opt_usize(char_offset.map(|c| c.get()));
+            bw.opt_usize(char_offset.map(|c| position(c.get())));
         }
         LinkTarget::External { href } => {
             bw.str(href);
@@ -721,8 +738,8 @@ pub(crate) fn encode_page(page: &Page) -> Vec<u8> {
     bw.f32(page.height());
     let range = page.range();
     bw.u64(range.chapter_index() as u64);
-    bw.u64(range.range().start().get() as u64);
-    bw.u64(range.range().end().get() as u64);
+    bw.u64(position(range.range().start().get()) as u64);
+    bw.u64(position(range.range().end().get()) as u64);
     bw.bool(page.writing_mode() == WritingMode::Vertical);
     match page.background() {
         None => bw.u8(0),

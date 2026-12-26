@@ -7,7 +7,8 @@ use crate::html::{
     chapter_plain_text, parse_chapter, parse_chapter_anchors, parse_chapter_without_relations,
     Inline, ParsedChapter,
 };
-use crate::html_test_inputs::{input, Xorshift};
+use crate::html_test_inputs::input;
+use crate::test_chapters::Rng;
 
 /// ブロックと行内のうち、字と位置と種類だけを文字にする（関係の一覧は比べない）。
 fn shape(parsed: &ParsedChapter) -> Vec<String> {
@@ -67,7 +68,7 @@ fn shape(parsed: &ParsedChapter) -> Vec<String> {
 
 #[test]
 fn light_and_relation_free_reads_match_the_full_parse_on_random_fragments() {
-    let mut rng = Xorshift(0x9E37_79B9_7F4A_7C15);
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     for case in 0..4000 {
         let xhtml = input(&mut rng);
         let chapter = ChapterPart {
