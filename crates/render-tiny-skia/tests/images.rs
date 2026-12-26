@@ -381,12 +381,14 @@ fn a_chapter_typeset_from_a_saved_pagination_warns_again() {
     let engine = Engine::new();
     let settings = LayoutSettings::default();
     let mut session = engine.session(book.clone()).unwrap();
-    let pages = session.layout(&settings).unwrap().pages;
-    let saved =
-        PaginationCache::from_pages(&book, &settings, session.layout_environment_key(), &pages)
-            .to_text();
+    let layout = session.layout(&settings).unwrap();
+    let saved = PaginationCache::from_pagination(&layout.pagination())
+        .unwrap()
+        .to_text();
     let restored = PaginationCache::from_text(&saved).unwrap();
-    assert!(restored.matches(&book, &settings, session.layout_environment_key()));
+    assert!(restored
+        .check(&book, &settings, session.layout_environment_key())
+        .is_ok());
     let chapter = engine
         .session(book)
         .unwrap()

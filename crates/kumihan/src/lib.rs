@@ -521,6 +521,8 @@ pub use book::{
     PublicationRendition, Rendition,
 };
 #[doc(no_inline)]
+pub use cache::{CacheError, StaleReason};
+#[doc(no_inline)]
 pub use display::{
     BlendMode, ClipCoord, ClipPath, DecodedImage, DisplayEffects, FilterFn, GlyphMut,
     GlyphOrientation, GlyphRole, Gradient, GradientKind, ImageId, ItemMut, LeftOutImage,
@@ -594,7 +596,6 @@ pub fn fuzz_hyphenation(data: &[u8]) {
 use notes::{Footnote, NoteKind, NoteReference};
 #[allow(unused_imports)]
 use {
-    cache::{book_cache_key, settings_cache_key},
     contents::effective_page_progression,
     css::{
         AlignItems, Clear, ComputedStyle, Display, FlexDirection, Float, FontFace, JustifyContent,
@@ -1138,7 +1139,7 @@ pub struct LayoutSettings {
     ///
     /// A list may hold up to 32 names, each of at most 1,024 bytes. The map is
     /// part of the cache key when it has a name in it
-    /// ([`cache::settings_cache_key`]).
+    /// ([`LayoutSettings::pagination_key`]).
     ///
     /// ```
     /// use hayate_kumihan::{GenericFamily, LayoutSettings};
@@ -1906,7 +1907,7 @@ impl LayoutSettings {
     /// The ranges that depend on another field use the value of that field
     /// after its own range is applied. A value inside its range is used as it
     /// is, so settings that need no change lay out and cache exactly as
-    /// before ([`cache::settings_cache_key`] is the key of the values after
+    /// before ([`LayoutSettings::pagination_key`] is the key of the values after
     /// the ranges are applied).
     ///
     /// # Errors
@@ -7846,11 +7847,10 @@ mod linear_tests {
             .unwrap()
             .pages;
         let saved = cache::PaginationCache::from_pages(&book, &out, key, &out_pages);
-        assert!(saved.matches(&book, &out, key));
-        assert!(!saved.matches(&book, &inside, key));
+        assert_eq!(saved.check(&book, &out, key), Ok(()));
         assert_eq!(
             saved.check(&book, &inside, key),
-            Err(cache::CacheError::Mismatch)
+            Err(cache::CacheError::Stale(cache::StaleReason::Settings))
         );
         let in_pages = engine
             .session(book.clone())
@@ -7860,8 +7860,8 @@ mod linear_tests {
             .pages;
         assert!(in_pages.len() > out_pages.len());
         let restored = cache::PaginationCache::from_pages(&book, &inside, key, &in_pages);
-        assert!(restored.matches(&book, &inside, key));
-        assert!(!restored.matches(&book, &out, key));
+        assert!(restored.check(&book, &inside, key).is_ok());
+        assert!(restored.check(&book, &out, key).is_err());
     }
 
     #[test]

@@ -320,63 +320,78 @@ pub struct PageLabel {
 /// unlisted pages), sequential numbers elsewhere.
 pub fn page_labels(book: &Book, pages: &[Page]) -> Vec<PageLabel> {
     crate::book::guarded_default(|| {
-        // (chapter, offset, label) in document order.
-        let mut breaks: Vec<(usize, CharOffset, String)> = book
-            .page_list
-            .iter()
-            .filter_map(|entry| {
-                Some((
-                    entry.chapter_index?,
-                    entry.char_offset.unwrap_or(CharOffset::new(0)),
-                    entry.label.clone(),
-                ))
-            })
-            .collect();
-        breaks.sort_by_key(|(chapter, offset, _)| (*chapter, *offset));
-
-        pages
-            .iter()
-            .enumerate()
-            .map(|(page_index, page)| {
-                // Latest break at or before this page's last char.
-                let page_end = page.char_end.saturating_sub(1).max(page.char_start);
-                let applicable = breaks
-                    .iter()
-                    .enumerate()
-                    .rfind(|(_, (chapter, offset, _))| {
-                        (*chapter, *offset) <= (page.chapter_index, page_end)
-                    });
-                match applicable {
-                    Some((break_index, (_, _, print))) => {
-                        // Pages since the break's own page increment
-                        // a trailing number in the print label.
-                        let (chapter, offset, _) = &breaks[break_index];
-                        let break_page = BookPosition::new(*chapter, *offset)
-                            .page_in(pages)
-                            .filter(|&i| pages[i].chapter_index == *chapter);
-                        let delta = break_page.map(|bp| page_index.saturating_sub(bp));
-                        let label = match delta {
-                            Some(0) | None => print.clone(),
-                            Some(delta) => increment_label(print, delta)
-                                .unwrap_or_else(|| (page_index + 1).to_string()),
-                        };
-                        PageLabel {
-                            page_index,
-                            label,
-                            print_label: Some(print.clone()),
-                            source: PageLabelSource::Print,
-                        }
-                    }
-                    None => PageLabel {
-                        page_index,
-                        label: (page_index + 1).to_string(),
-                        print_label: None,
-                        source: PageLabelSource::Sequential,
-                    },
-                }
-            })
-            .collect()
+        labels_of(
+            book,
+            pages
+                .iter()
+                .map(|page| (page.chapter_index, page.char_start, page.char_end)),
+            |position| {
+                position
+                    .page_in(pages)
+                    .filter(|&i| pages[i].chapter_index == position.chapter_index)
+            },
+        )
     })
+}
+
+/// [`page_labels`] の中身。ページは章・始まり・終わりの並びで受け取り、`page_of` は位置の章の
+/// ページのうち、位置を持つものの番号を返す。ページ割りの記録からも引く。
+pub(crate) fn labels_of(
+    book: &Book,
+    pages: impl Iterator<Item = (usize, CharOffset, CharOffset)>,
+    page_of: impl Fn(BookPosition) -> Option<usize>,
+) -> Vec<PageLabel> {
+    // (chapter, offset, label) in document order.
+    let mut breaks: Vec<(usize, CharOffset, String)> = book
+        .page_list
+        .iter()
+        .filter_map(|entry| {
+            Some((
+                entry.chapter_index?,
+                entry.char_offset.unwrap_or(CharOffset::new(0)),
+                entry.label.clone(),
+            ))
+        })
+        .collect();
+    breaks.sort_by_key(|(chapter, offset, _)| (*chapter, *offset));
+
+    pages
+        .enumerate()
+        .map(|(page_index, (page_chapter, page_start, page_stop))| {
+            // Latest break at or before this page's last char.
+            let page_end = page_stop.saturating_sub(1).max(page_start);
+            let applicable = breaks
+                .iter()
+                .enumerate()
+                .rfind(|(_, (chapter, offset, _))| (*chapter, *offset) <= (page_chapter, page_end));
+            match applicable {
+                Some((break_index, (_, _, print))) => {
+                    // Pages since the break's own page increment
+                    // a trailing number in the print label.
+                    let (chapter, offset, _) = &breaks[break_index];
+                    let break_page = page_of(BookPosition::new(*chapter, *offset));
+                    let delta = break_page.map(|bp| page_index.saturating_sub(bp));
+                    let label = match delta {
+                        Some(0) | None => print.clone(),
+                        Some(delta) => increment_label(print, delta)
+                            .unwrap_or_else(|| (page_index + 1).to_string()),
+                    };
+                    PageLabel {
+                        page_index,
+                        label,
+                        print_label: Some(print.clone()),
+                        source: PageLabelSource::Print,
+                    }
+                }
+                None => PageLabel {
+                    page_index,
+                    label: (page_index + 1).to_string(),
+                    print_label: None,
+                    source: PageLabelSource::Sequential,
+                },
+            }
+        })
+        .collect()
 }
 
 /// Add `delta` to a trailing integer in a label (`12` -> `14`,

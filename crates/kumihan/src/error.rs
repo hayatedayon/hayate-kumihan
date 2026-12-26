@@ -75,6 +75,7 @@ enum Detail {
     /// An `Unsupported` failure because the book is protected.
     Protected(crate::info::Protection, &'static str),
     Search(crate::SearchError),
+    Cache(crate::cache::CacheError),
 }
 
 /// `Result` with [`Error`] as the default error type.
@@ -205,6 +206,13 @@ impl Error {
         }
     }
 
+    pub(crate) fn cache(kind: ErrorKind, error: crate::cache::CacheError) -> Self {
+        Self {
+            kind,
+            detail: Detail::Cache(error),
+        }
+    }
+
     pub(crate) fn no_fonts() -> Self {
         Self {
             kind: ErrorKind::NoFonts,
@@ -234,6 +242,7 @@ impl fmt::Display for Error {
             }
             Detail::Protected(_, what) => write!(f, "unsupported: {what}"),
             Detail::Search(error) => error.fmt(f),
+            Detail::Cache(error) => error.fmt(f),
         }
     }
 }
@@ -243,6 +252,7 @@ impl std::error::Error for Error {
         match &self.detail {
             Detail::Io(error) => Some(error),
             Detail::Search(error) => Some(error),
+            Detail::Cache(error) => Some(error),
             _ => None,
         }
     }

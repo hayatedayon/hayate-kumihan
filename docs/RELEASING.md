@@ -179,7 +179,12 @@ Claude の共著行には、`Claude Opus 5.5` のように先頭が `Claude` の
 - `Engine::take_layout_warnings` は無くなり、警告は `Layout::warnings` と `PageLayout::warnings` で受け取ります。
 - `LayoutWarningKind::LimitReached` は、届いた上限を `Limit` で持つ `LimitReached(Limit)` になりました。
 - `EngineStats::embedded_fonts` は `user_fonts` と `book_fonts` に分かれ、章のキャッシュの欄は無くなりました。
-- `PaginationCache` の `from_pages`・`matches`・`check` は字体の環境の鍵を引数に取り、保存の形は版 9 になって、版 8 以前の記録は読みません。
+- `PaginationCache::from_pages` を呼んでいた所は、本全体の `Pagination` を `from_pagination` に渡すか、章ごとの `Pagination` を `builder` に `push` する形に直します。
+- 記録が使えるかは `matches` に代わる `check` に本・設定・字体の環境の鍵を渡して調べ、どれかが違えば違うものを持つ `CacheError::Stale` を受け取ります。
+- ページの数と範囲を欄や `CachedPage` 型から読んでいた所は、`page_count` と `page_range` に直します。
+- 設定の鍵は `cache::settings_cache_key` の代わりに色を含まない `LayoutSettings::pagination_key` で作り、本の鍵を作る `cache::book_cache_key` は公開をやめました。
+- 20 万を超えるページは切り捨てず、記録を作るときと読むときの両方で `CacheError::TooManyPages` になります。
+- 前に保存した版 11 以前の記録は読めないので、版 12 の記録を組み直して作ります。
 
 ### 修正した不具合の書き方
 

@@ -75,11 +75,11 @@ impl Layout {
     }
 
     /// The key of the fonts and limits this layout was made with: the key
-    /// [`BookSession::layout_environment_key`] had during the whole call. Give it to
-    /// [`PaginationCache::from_pages`](crate::cache::PaginationCache::from_pages)
-    /// with the pages: the cache then says it was made for these fonts even if a
-    /// font was added after the layout, and a cache made for a chapter at a time
-    /// can be joined into one when the keys of the chapters are equal.
+    /// [`BookSession::layout_environment_key`] had during the whole call. A
+    /// [`PaginationCache`](crate::cache::PaginationCache) made from
+    /// [`pagination`](Layout::pagination) says it was made for these fonts even
+    /// if a font was added after the layout, and chapters laid out one at a time
+    /// can be joined into one cache when their keys are equal.
     ///
     /// If a font was added while the call was running, the pages may be a mix of
     /// the fonts before and after, so the key is a value no set of fonts has: a
@@ -4200,8 +4200,8 @@ mod tests {
             mixed.layout_environment_key(),
             &mixed.pages,
         );
-        assert!(!cache.matches(&book, &settings(), before));
-        assert!(!cache.matches(&book, &settings(), after));
+        assert!(cache.check(&book, &settings(), before).is_err());
+        assert!(cache.check(&book, &settings(), after).is_err());
         // 組み直せば、足したあとの鍵になる。
         let again = session.layout(&settings()).unwrap();
         assert_eq!(again.layout_environment_key(), after);
@@ -4249,11 +4249,11 @@ mod tests {
         assert_mixed_key(key, before, session.layout_environment_key());
     }
 
-    /// 組んだあとで字体を足しても、`from_pages` に組んだときの鍵を渡せば、足したあとの鍵では合わない
+    /// 組んだあとで字体を足しても、記録に組んだときの鍵が付いていれば、足したあとの鍵では合わない
     /// （古い境に新しい鍵が付かない）。
     #[test]
     fn a_cache_made_before_a_font_was_added_does_not_match_after() {
-        use crate::cache::{CacheError, PaginationCache};
+        use crate::cache::{CacheError, PaginationCache, StaleReason};
         let mut engine = Engine::builder().system_fonts(false).build();
         let book = many_chapters(3);
         let mut session = engine.session(book.clone()).unwrap();
@@ -4264,19 +4264,20 @@ mod tests {
             laid_out.layout_environment_key(),
             &laid_out.pages,
         );
-        assert!(cache.matches(&book, &settings(), session.layout_environment_key()));
+        assert!(cache
+            .check(&book, &settings(), session.layout_environment_key())
+            .is_ok());
         engine
             .load_user_font_bytes(&font_with_widths("HayateSwapFont_", 100))
             .unwrap();
         let after = session.layout_environment_key();
-        assert!(!cache.matches(&book, &settings(), after));
         assert_eq!(
             cache.check(&book, &settings(), after),
-            Err(CacheError::Mismatch)
+            Err(CacheError::Stale(StaleReason::Environment))
         );
         // 今の鍵を渡して作った記録は、今の鍵に合う（組んだ時の鍵とは別）。
         let remade = PaginationCache::from_pages(&book, &settings(), after, &laid_out.pages);
-        assert!(remade.matches(&book, &settings(), after));
+        assert!(remade.check(&book, &settings(), after).is_ok());
         assert_ne!(remade, cache);
     }
 

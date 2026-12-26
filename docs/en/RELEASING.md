@@ -180,7 +180,12 @@ This list covers only the changes to how a book is opened, to `BookSession`, to 
 - `Engine::take_layout_warnings` is gone, and you receive the warnings in `Layout::warnings` and `PageLayout::warnings`.
 - `LayoutWarningKind::LimitReached` is now `LimitReached(Limit)`, which holds the limit that was reached in a `Limit`.
 - `EngineStats::embedded_fonts` is split into `user_fonts` and `book_fonts`, and the fields about the chapter cache are gone.
-- `from_pages`, `matches` and `check` of `PaginationCache` take the font environment key as an argument, the saved form is now version 9, and records of version 8 and earlier are not read.
+- `from_pages` of `PaginationCache` is gone: make a cache with `from_pagination` when you have the `Pagination` of the whole book, or `push` chapter by chapter into a `builder`.
+- `matches` is gone, and `check`, which takes the book, the settings and the font environment key, says which of them differs with `CacheError::Stale`.
+- The fields of `PaginationCache` and the `CachedPage` type are not public, so read the number of pages and their ranges with `page_count` and `page_range`.
+- `cache::settings_cache_key` is replaced by `LayoutSettings::pagination_key`, which does not include the colours, and `cache::book_cache_key` is not public.
+- Above 200,000 pages, making a cache and reading one return `CacheError::TooManyPages` instead of cutting the rest off.
+- The saved form is version 12, and records of version 11 and earlier are not read.
 
 ### Writing about bug fixes
 
