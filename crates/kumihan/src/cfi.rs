@@ -129,9 +129,10 @@ impl ChapterCfi {
     /// so that the position can be found again when the numeric path has
     /// drifted. A position that is not inside a run of text gets no assertion.
     ///
-    /// The characters are those of the chapter plain text, so the assertion
-    /// helps when the CFI is read back by this library. Another reading system
-    /// may not find them in its document and should then ignore it.
+    /// The characters are those of the document, with each run of white space as one
+    /// space. Characters that the chapter plain text does not have, such as the reading in
+    /// an `rt`, are left out, which differs from the specification; a reading system that
+    /// does not find the asserted text in its document should ignore it.
     pub fn cfi_with_text(&self, offset: CharOffset, context_chars: usize) -> Option<String> {
         crate::book::guarded_default(|| self.paths.cfi_with_text(offset, context_chars))
     }
@@ -289,8 +290,7 @@ impl ChapterPaths {
 
     /// Put a text assertion on a point that ends in a character offset.
     fn assert_text(&self, point: &mut [Component], offset: usize, context_chars: usize) {
-        let plain = &self.map.plain;
-        let mut offset = offset.min(plain.len);
+        let mut offset = offset.min(self.map.plain.len);
         // Where the path cannot name the position (inside a formula, say), assert the text
         // at the place it does name, so that the CFI resolves there.
         if let Some(at) = point.iter().position(|c| *c == Component::Indirection) {
@@ -304,12 +304,8 @@ impl ChapterPaths {
             if let Component::Offset(n) = *last {
                 *last = Component::TextOffset {
                     offset: n,
-                    before: plain
-                        .slice(offset.saturating_sub(context), offset)
-                        .to_string(),
-                    after: plain
-                        .slice(offset, (offset + context).min(plain.len))
-                        .to_string(),
+                    before: self.map.text_before(offset, context),
+                    after: self.map.text_after(offset, context),
                 };
             }
         }
@@ -1137,10 +1133,6 @@ impl Plain {
             .nth(index % Self::STRIDE)
             .map_or(self.text.len(), |(byte, _)| from + byte)
     }
-
-    fn slice(&self, from: usize, to: usize) -> &str {
-        &self.text[self.byte_of(from)..self.byte_of(to)]
-    }
 }
 
 /// Where every part of the chapter plain text sits in the element tree that CFI steps count.
@@ -1157,6 +1149,135 @@ pub(crate) struct ChapterMap {
     /// Indices into `segments` in document order, which the plain text does not always follow.
     by_order: Vec<usize>,
     plain: Plain,
+    /// Where the white space of the document differs from that of the plain text.
+    spaces: Spaces,
+}
+
+/// The specification takes the asserted text from the document, ignoring element boundaries,
+/// with each run of white space collapsed to one space. The plain text drops some of the
+/// document's white space (at the ends of blocks, say) and adds line ends of its own between
+/// blocks, so both are noted here as plain-text offsets, in order.
+#[derive(Default)]
+struct Spaces {
+    /// The document has white space, which the plain text may not have, in front of the
+    /// character at this offset.
+    dropped: Vec<usize>,
+    /// The white space at this offset is not in the document.
+    added: Vec<usize>,
+}
+
+/// The text chunk being read, and how far into it.
+struct ChunkCursor {
+    chunk: usize,
+    byte: usize,
+    /// Characters in front of `byte`.
+    read: usize,
+}
+
+/// The bytes the first `characters` of `text` take, or all of `text` if it is shorter.
+/// The characters are counted a block at a time, without decoding them.
+fn bytes_of_chars(text: &str, characters: usize) -> usize {
+    const BLOCK: usize = 64;
+    // Every byte but a continuation byte starts a character.
+    let starts = |byte: &u8| (*byte as i8) >= -0x40;
+    let mut left = characters;
+    let mut at = 0;
+    for block in text.as_bytes().as_chunks::<BLOCK>().0 {
+        // Summed in a byte, which the compiler turns into wide vector instructions.
+        let found = usize::from(block.iter().map(|b| u8::from(starts(b))).sum::<u8>());
+        if found > left {
+            break;
+        }
+        left -= found;
+        at += BLOCK;
+    }
+    text.as_bytes()[at..]
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| starts(b))
+        .nth(left)
+        .map_or(text.len(), |(byte, _)| at + byte)
+}
+
+fn has_space(text: &str) -> bool {
+    text.bytes().any(|b| is_space(char::from(b)))
+}
+
+impl Spaces {
+    fn of(tree: &CountTree, segments: &[Segment], plain: &str) -> Self {
+        let mut spaces = Self::default();
+        let texts = segments.iter().filter(|s| s.is_text() && s.plain_len > 0);
+        let mut cursor: Option<ChunkCursor> = None;
+        // The first chunk that has not been looked at.
+        let mut unseen = 0;
+        for segment in texts.clone() {
+            let SegmentKind::Text { chunk, base } = segment.kind else {
+                continue;
+            };
+            let mut space = false;
+            let at = match &mut cursor {
+                Some(at) if at.chunk == chunk && at.read <= base => at,
+                _ => {
+                    // What is left of the chunk before, and the chunks that are not read at
+                    // all, such as the indentation between two blocks.
+                    if let Some(previous) = cursor.as_ref().filter(|c| c.chunk < chunk) {
+                        space |= has_space(&tree.chunks[previous.chunk].text[previous.byte..]);
+                        space |= tree.chunks[unseen.min(chunk)..chunk]
+                            .iter()
+                            .any(|c| has_space(&c.text));
+                    }
+                    unseen = unseen.max(chunk + 1);
+                    cursor.insert(ChunkCursor {
+                        chunk,
+                        byte: 0,
+                        read: 0,
+                    })
+                }
+            };
+            let text = &tree.chunks[chunk].text;
+            let passed = bytes_of_chars(&text[at.byte..], base - at.read);
+            space |= has_space(&text[at.byte..at.byte + passed]);
+            at.byte += passed;
+            at.byte += bytes_of_chars(&text[at.byte..], segment.plain_len);
+            at.read = base + segment.plain_len;
+            if space {
+                spaces.dropped.push(segment.plain_start);
+            }
+        }
+        // White space that no written text holds, such as the line end between blocks:
+        // only what stands between two written texts is read.
+        let (mut at, mut byte) = (0, 0);
+        let ends = texts.map(|s| (s.plain_start, s.plain_end()));
+        for (start, end) in ends.chain([(usize::MAX, usize::MAX)]) {
+            if start > at {
+                let gap = &plain[byte..byte + bytes_of_chars(&plain[byte..], start - at)];
+                for (i, c) in gap.chars().enumerate() {
+                    if is_space(c) {
+                        spaces.added.push(at + i);
+                    }
+                }
+                byte += gap.len();
+                at = start;
+            }
+            if end > at {
+                byte += bytes_of_chars(&plain[byte..], end - at);
+                at = end;
+            }
+        }
+        spaces.dropped.sort_unstable();
+        // 章の対応は覚えて使うので、余りを持たない。
+        spaces.dropped.shrink_to_fit();
+        spaces.added.shrink_to_fit();
+        spaces
+    }
+
+    fn drops_before(&self, offset: usize) -> bool {
+        self.dropped.binary_search(&offset).is_ok()
+    }
+
+    fn adds(&self, offset: usize) -> bool {
+        self.added.binary_search(&offset).is_ok()
+    }
 }
 
 /// Where a CFI leads in a chapter.
@@ -1188,6 +1309,7 @@ impl ChapterMap {
                     marks,
                     len: _,
                 },
+            spaces: Spaces { dropped, added },
         } = self;
         size_of::<Self>()
             + tree.heap_bytes()
@@ -1197,6 +1319,8 @@ impl ChapterMap {
             + heap_of(by_order)
             + heap_of(marks)
             + text.capacity()
+            + heap_of(dropped)
+            + heap_of(added)
     }
 
     /// `text` は、この章の本文を覚えていればそれ。同じ本文を 2 本持たないために、そちらを持つ。
@@ -1319,13 +1443,57 @@ impl ChapterMap {
         by_chunk.shrink_to_fit();
         by_order.shrink_to_fit();
         Self {
+            spaces: Spaces::of(&tree, &segments, &plain),
+            plain: Plain::new(plain),
             tree,
             segments,
             counted,
             by_chunk,
             by_order,
-            plain: Plain::new(plain),
         }
+    }
+
+    /// Up to `most` characters of the document in front of the character at `offset`, as an
+    /// assertion writes them.
+    fn text_before(&self, offset: usize, most: usize) -> String {
+        let mut out: Vec<char> = Vec::new();
+        if self.spaces.drops_before(offset) {
+            push_collapsed(&mut out, ' ', most);
+        }
+        let head = &self.plain.text[..self.plain.byte_of(offset)];
+        for (at, c) in (0..offset.min(self.plain.len))
+            .rev()
+            .zip(head.chars().rev())
+        {
+            if out.len() >= most {
+                break;
+            }
+            if !self.spaces.adds(at) {
+                push_collapsed(&mut out, c, most);
+            }
+            if self.spaces.drops_before(at) {
+                push_collapsed(&mut out, ' ', most);
+            }
+        }
+        out.into_iter().rev().collect()
+    }
+
+    /// Up to `most` characters of the document from the character at `offset` on.
+    fn text_after(&self, offset: usize, most: usize) -> String {
+        let mut out: Vec<char> = Vec::new();
+        let tail = &self.plain.text[self.plain.byte_of(offset)..];
+        for (at, c) in (offset..).zip(tail.chars()) {
+            if out.len() >= most {
+                break;
+            }
+            if at > offset && self.spaces.drops_before(at) {
+                push_collapsed(&mut out, ' ', most);
+            }
+            if !self.spaces.adds(at) {
+                push_collapsed(&mut out, c, most);
+            }
+        }
+        out.into_iter().collect()
     }
 
     /// Some elements were nested too deeply and flattened, so the tree does not follow the
@@ -1617,7 +1785,12 @@ impl ChapterMap {
             return offset;
         }
         let rest = &self.plain.text[self.plain.byte_of(offset)..];
-        offset + rest.chars().take_while(|&c| is_space(c)).count()
+        offset
+            + rest
+                .chars()
+                .zip(offset..)
+                .take_while(|&(c, at)| is_space(c) && !self.spaces.adds(at))
+                .count()
     }
 
     /// The plain-text offset the components inside the chapter lead to, or an
@@ -1632,7 +1805,12 @@ impl ChapterMap {
         let mut found = followed.found;
         let mut relocated = followed.moved_by_id;
         let mut as_written = true;
-        if let Some(Component::TextOffset { before, after, .. }) = content.last() {
+        if let Some(Component::TextOffset {
+            offset: written,
+            before,
+            after,
+        }) = content.last()
+        {
             let assertion = Assertion::new(before, after);
             if !assertion.is_empty() && !(found && assertion.matches_at(&self.plain, offset)) {
                 as_written = false;
@@ -1643,7 +1821,9 @@ impl ChapterMap {
                 // text is looked for inside it only, so that a repeated phrase elsewhere
                 // does not take a position out of it.
                 let within = followed.id_element.map(|e| self.plain_range(e));
-                let search = assertion.search(&self.plain, offset, within);
+                // A point at the head of a text node stands behind what parts it from the
+                // text before; any other point stands in front of that.
+                let search = assertion.search(&self.plain, offset, within, *written == 0);
                 match (search.nearest, search.within) {
                     // The path is the one written for that place (a position inside a
                     // formula, say): the assertion only says which of its places.
@@ -1748,6 +1928,14 @@ fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
+/// Adds `c` to asserted text, where a run of white space is one space.
+fn push_collapsed(out: &mut Vec<char>, c: char, most: usize) {
+    let c = if is_space(c) { ' ' } else { c };
+    if out.len() < most && !(c == ' ' && out.last() == Some(&' ')) {
+        out.push(c);
+    }
+}
+
 /// A text assertion, ready to be compared with plain text.
 struct Assertion {
     /// The text in front and behind, without white space.
@@ -1794,7 +1982,17 @@ impl Assertion {
     /// Every place of the asserted text, read once from the start: how many there are, the
     /// one nearest to `near`, and the nearest one inside `within`. Takes time linear in the
     /// chapter and in the assertion.
-    fn search(&self, plain: &Plain, near: usize, within: Option<(usize, usize)>) -> Search {
+    ///
+    /// A place can be written in more than one way where white space, or nothing but the
+    /// end of a block, stands between the two sides. White space in the assertion says on
+    /// which side the point is; without it, `starts_node` does.
+    fn search(
+        &self,
+        plain: &Plain,
+        near: usize,
+        within: Option<(usize, usize)>,
+        starts_node: bool,
+    ) -> Search {
         let needle = &self.needle;
         // Knuth-Morris-Pratt: the longest proper border of every prefix of the needle.
         let mut border = vec![0usize; needle.len()];
@@ -1823,10 +2021,10 @@ impl Assertion {
         let mut take = |lo: usize, hi: usize| {
             let pos = if self.before_ends_with_space {
                 hi
-            } else if self.after_starts_with_space {
+            } else if self.after_starts_with_space || !starts_node {
                 lo
             } else {
-                near.clamp(lo, hi)
+                hi
             };
             count += 1;
             let closer = |best: Option<usize>| {
@@ -2041,8 +2239,178 @@ mod tests {
         book.chapters[0].xhtml = "<meta/><link/><div>あ</div><p>い</p>".to_string();
         let at = BookPosition::new(0, CharOffset::new(2));
         let cfi = book.cfi_for_position(at).unwrap();
-        assert_eq!(cfi, "epubcfi(/6/4[chap01ref]!/4/1:0[あ\n,い])");
+        assert_eq!(cfi, "epubcfi(/6/4[chap01ref]!/4/1:0[あ,い])");
         assert_eq!(book.resolve_cfi(&cfi).unwrap(), at);
+    }
+
+    fn html_chapter(body: &str) -> Book {
+        one_chapter(format!("<html><head></head><body>{body}</body></html>"))
+    }
+
+    fn plain_of(book: &Book) -> Vec<char> {
+        chapter_plain_text(&book.chapters[0]).chars().collect()
+    }
+
+    /// 塊ごとに数える数え方は、1 字ずつ数えるのと同じ所で切れる。
+    #[test]
+    fn counting_characters_by_blocks_cuts_where_decoding_does() {
+        for text in [
+            "a".repeat(200),
+            "a朝𠮷é".repeat(40),
+            format!("a{}", "朝".repeat(100)),
+        ] {
+            for characters in 0..=text.chars().count() + 1 {
+                let decoded = text
+                    .char_indices()
+                    .nth(characters)
+                    .map_or(text.len(), |(byte, _)| byte);
+                assert_eq!(bytes_of_chars(&text, characters), decoded, "{characters}");
+            }
+        }
+    }
+
+    fn resolved_offset(book: &Book, cfi: &str) -> Option<usize> {
+        resolve_cfi(book, cfi).map(|at| at.char_offset.get())
+    }
+
+    /// 仕様は、主張の字を要素の境を無視して文書から取り、空白の並びを 1 つの空白にする。
+    /// 本文が足す改行は入れず、本文が落とした空白は空白として入れる。
+    #[test]
+    fn a_text_assertion_has_the_white_space_of_the_document() {
+        let asserted = |body: &str, offset: usize| {
+            let book = html_chapter(body);
+            let at = BookPosition::new(0, CharOffset::new(offset));
+            let cfi = cfi_for_position_with_text_assertion(&book, at, 8).unwrap();
+            assert_eq!(resolve_cfi(&book, &cfi), Some(at), "{cfi}");
+            cfi.rsplit_once('[')
+                .unwrap()
+                .1
+                .trim_end_matches("])")
+                .to_string()
+        };
+        // ブロックの間に空白が無ければ、つながる。
+        assert_eq!(asserted("<p>朝だ</p><p>夕だ</p>", 3), "朝だ,夕だ");
+        // 字下げや改行は、空白 1 つ。どちら側かは位置で決まる。
+        assert_eq!(asserted("<p>朝だ</p>\n  <p>夕だ</p>", 3), "朝だ ,夕だ");
+        assert_eq!(asserted("<p>朝だ</p>\n  <p>夕だ</p>", 2), "朝だ, 夕だ");
+        // 段落の頭と終わりの空白。
+        assert_eq!(asserted("<p>朝だ\n</p><p>\n  夕だ</p>", 3), "朝だ ,夕だ");
+        assert_eq!(asserted("<p>朝だ\n</p><p>\n  夕だ</p>", 2), "朝だ, 夕だ");
+        // 段落の中の行末と、並んだ空白。
+        assert_eq!(asserted("<p>a  b c</p>", 1), "a, b c");
+        // `pre` の改行も本文には無いので、空白として入る。
+        assert_eq!(asserted("<pre>四\n\n五</pre>", 1), "四 ,五");
+        // `br` は文書の字ではない。
+        assert_eq!(asserted("<p>朝<br/>夕</p>", 1), "朝,夕");
+        // 要素の境は無視する（仕様の形の文書）。
+        assert_eq!(asserted("<p>xxx<em>yyy</em>0123</p>", 3), "xxx,yyy0123");
+    }
+
+    /// 前の段落を足しても消しても、後ろへ足しても、全部の位置が元の字の所へ戻る。
+    #[test]
+    fn a_text_assertion_brings_every_position_back_after_the_chapter_changed() {
+        const PREFACE: &str = "<p>前書きの段落</p>";
+        for body in [
+            "<p>朝だよ今日は</p><p>夕だね明日も</p>",
+            "<p>朝だよ今日は</p>\n  <p>夕だね明日も</p>",
+            "<p>朝が来て<br/>夕が来る</p>",
+            "<p>朝だよ今日は\n</p><p>\n  夕だね明日も</p>",
+            "<p><b>朝だよ</b><i>今日は</i></p><p><b>夕だね</b>\n<i>明日も</i></p>",
+        ] {
+            let original = html_chapter(body);
+            let length = plain_of(&original).len();
+            for preface in [PREFACE.to_string(), format!("{PREFACE}\n")] {
+                let grown = html_chapter(&format!("{preface}{body}"));
+                let shift = plain_of(&grown).len() - length;
+                let longer = html_chapter(&format!("{body}<p>後書きの段落</p>"));
+                for offset in 0..=length {
+                    // 段落を消す向きは、主張が消す段落にかからない位置と長さで確かめる。
+                    let removed =
+                        (offset >= 3).then_some((&grown, offset + shift, &original, offset, 3));
+                    for (from, from_offset, to, to_offset, context) in [
+                        Some((&original, offset, &grown, offset + shift, 16)),
+                        removed,
+                        Some((&original, offset, &longer, offset, 16)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        let at = BookPosition::new(0, CharOffset::new(from_offset));
+                        let cfi = cfi_for_position_with_text_assertion(from, at, context).unwrap();
+                        // 章の端の位置などは、章が同じでも戻らないので除く。
+                        if resolved_offset(from, &cfi) != Some(from_offset) {
+                            continue;
+                        }
+                        // 章の端は、足した段落との境になるので除く。
+                        if offset == length {
+                            continue;
+                        }
+                        assert_eq!(
+                            resolved_offset(to, &cfi),
+                            Some(to_offset),
+                            "{body:?} {preface:?} {offset} {cfi:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// ほかの読み手が仕様のとおりに書いた CFI は、道がずれていても、主張の字で元の位置へ戻る。
+    #[test]
+    fn a_text_assertion_of_the_specification_finds_its_place_when_the_path_drifted() {
+        let tight = html_chapter("<p>朝だよ今日は</p><p>夕だね明日も</p>");
+        for (cfi, offset) in [
+            ("/4/40/1:0[朝だよ今日は,夕だね明日も]", 7),
+            ("/4/40/1:6[朝だよ今日は,夕だね明日も]", 6),
+        ] {
+            let cfi = format!("epubcfi(/6/4[chap01ref]!{cfi})");
+            assert_eq!(resolved_offset(&tight, &cfi), Some(offset), "{cfi}");
+        }
+    }
+
+    /// 前の版が書いた文字列。保存してある CFI の戻り先は変わらない。
+    #[test]
+    fn text_assertions_written_by_earlier_versions_resolve_to_the_same_places() {
+        let written: &[(&str, &[(&str, usize)])] = &[
+            (
+                "<p>朝だよ今日は</p><p>夕だね明日も</p>",
+                &[
+                    ("/4/2/1:6[朝だよ今日は,\n夕だね明日も]", 6),
+                    ("/4/4/1:0[朝だよ今日は\n,夕だね明日も]", 7),
+                    ("/4/4/1:2[だよ今日は\n夕だ,ね明日も]", 9),
+                ],
+            ),
+            (
+                "<p>朝が来て<br/>夕が来る</p>",
+                &[
+                    ("/4/2/1:4[朝が来て,\n夕が来る]", 4),
+                    ("/4/2/3:0[朝が来て\n,夕が来る]", 5),
+                ],
+            ),
+            (
+                "<p>一行目は\n二行目です</p>\n  <p>夜になる</p>",
+                &[
+                    ("/4/2/1:3[一行目,は二行目です\n夜]", 3),
+                    ("/4/2/1:5[一行目は,二行目です\n夜に]", 4),
+                    ("/4/4/1:0[目は二行目です\n,夜になる]", 10),
+                ],
+            ),
+        ];
+        for (body, cfis) in written {
+            let book = html_chapter(body);
+            for (cfi, offset) in *cfis {
+                let cfi = format!("epubcfi(/6/4[chap01ref]!{cfi})");
+                assert_eq!(resolved_offset(&book, &cfi), Some(*offset), "{cfi:?}");
+                // 道がずれていても、主張の字で同じ所へ戻る。
+                let drifted = cfi.replacen("!/4/", "!/4/40/", 1);
+                assert_eq!(
+                    resolved_offset(&book, &drifted),
+                    Some(*offset),
+                    "{drifted:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2724,6 +3092,7 @@ mod tests {
             let plain = Plain::new(Arc::new(text.clone()));
             let chars: Vec<char> = text.chars().collect();
             let near = next(chars.len() + 1);
+            let starts_node = next(2) == 0;
             let solid = |from: &[char]| -> Vec<char> {
                 from.iter().copied().filter(|&c| !is_space(c)).collect()
             };
@@ -2749,8 +3118,10 @@ mod tests {
                         high
                     } else if assertion.after_starts_with_space {
                         low
+                    } else if starts_node {
+                        high
                     } else {
-                        near.clamp(low, high)
+                        low
                     }
                 })
                 .min_by_key(|pos| pos.abs_diff(near));
@@ -2758,7 +3129,7 @@ mod tests {
                 matches: count,
                 nearest: found,
                 ..
-            } = assertion.search(&plain, near, None);
+            } = assertion.search(&plain, near, None, starts_node);
             assert_eq!(count, places.len(), "{text:?} {before:?} {after:?}");
             assert_eq!(
                 found.map(|p| p.abs_diff(near)),
@@ -2778,7 +3149,7 @@ mod tests {
         let time = |assertion_letters: usize| {
             let assertion = Assertion::new(&"a".repeat(assertion_letters), "b");
             let stopwatch = crate::test_scaling::Stopwatch::start();
-            assert_eq!(assertion.search(&plain, 0, None).matches, 0);
+            assert_eq!(assertion.search(&plain, 0, None, false).matches, 0);
             stopwatch.elapsed()
         };
         crate::test_scaling::assert_within_factor(
