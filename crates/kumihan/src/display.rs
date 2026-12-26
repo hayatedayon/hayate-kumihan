@@ -63,6 +63,9 @@ pub struct Page {
     /// The fonts of the book this page was laid out from, kept while the page
     /// lives. Not part of what a page says: it is left out of `Debug`.
     pub(crate) lease: Option<Arc<crate::fonts::FontLease>>,
+    /// 組版が次のページへ移ったときに、行の箱が本文の区画の始めから使っていた長さ。
+    /// スクロールの帯をつなぐのに使う。ページの中身ではないので、`Debug` には出さない。
+    pub(crate) flow_used: f32,
 }
 
 impl fmt::Debug for Page {
@@ -215,6 +218,7 @@ impl Page {
             vertical: false,
             background: None,
             lease: None,
+            flow_used: 0.0,
         }
     }
 

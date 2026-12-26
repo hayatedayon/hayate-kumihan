@@ -536,6 +536,7 @@ pub(crate) fn spread_page(
                 vertical: book.is_vertical(),
                 background: None,
                 lease: None,
+                flow_used: 0.0,
             };
             (page, reads)
         },
