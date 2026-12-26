@@ -18,7 +18,10 @@ pub fn run(args: &Args) -> Result<()> {
     let hits = session.search(&settings, QUERY, &SearchOptions::default())?;
     println!("{} hits", hits.len());
     for hit in hits.iter().take(3) {
-        println!("  {}", hit.snippet);
+        // 当たった字は `snippet_match` で切り分ける。一覧ではここを太字にする。
+        let (before, rest) = hit.snippet.split_at(hit.snippet_match.start);
+        let (found, after) = rest.split_at(hit.snippet_match.len());
+        println!("  {before}[{found}]{after}");
     }
 
     let mut pages = session.layout(&settings)?.pages;
