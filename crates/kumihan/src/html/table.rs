@@ -243,10 +243,17 @@ impl<'a> ElemChain<'a> {
 
     /// 根から末尾へ、要素を並べる。照合の関数が取る形。呼び出しごとに 1 度だけ広げる。
     pub(crate) fn refs(&self) -> Vec<&'a ElemRef> {
-        self.ids()
-            .into_iter()
-            .map(|id| &self.table.rows[id.index()].elem)
-            .collect()
+        let table: &'a ElemTable = self.table;
+        let mut out = vec![&table.rows[self.leaf.index()].elem; self.len()];
+        let mut id = self.leaf;
+        for slot in out.iter_mut().rev() {
+            *slot = &table.rows[id.index()].elem;
+            match table.rows[id.index()].parent() {
+                Some(p) => id = p,
+                None => break,
+            }
+        }
+        out
     }
 
     /// 末尾から根へ向かって、`f` が真になる最初の要素の行の番号。

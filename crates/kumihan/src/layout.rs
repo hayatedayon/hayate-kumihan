@@ -6099,7 +6099,8 @@ struct StyleCache {
     nodes: Vec<(u32, ElemId, std::rc::Rc<ComputedStyle>)>,
     /// （親の節の番号、要素）のハッシュ -> 節の番号。ハッシュが重なった節は全部持ち、
     /// 親の番号と要素の完全な比較で確かめる。
-    index: HashMap<u64, Vec<u32>>,
+    /// ハッシュごとに、先頭の節の番号と、重なった残り（ふつうは空で、確保しない）。
+    index: HashMap<u64, (u32, Vec<u32>)>,
     /// （親の節の番号、兄弟の中の位置を除いた要素）のハッシュ -> 節の番号。位置を見る指定が無いとき、
     /// 同じ形の兄弟が、スタイルを解き直さずに分け合う。節（要素の区別に使う番号）は分けない。
     alike: HashMap<u64, u32>,
@@ -6180,8 +6181,11 @@ impl StyleCache {
     ) -> u32 {
         let elem = table.get(row);
         let mut found = None;
-        if let Some(ids) = self.index.get(&key) {
-            for &id in ids.iter().take(MAX_SAME_HASH_COMPARES) {
+        if let Some((first, rest)) = self.index.get(&key) {
+            for &id in std::iter::once(first)
+                .chain(rest)
+                .take(MAX_SAME_HASH_COMPARES)
+            {
                 let node = &self.nodes[id as usize];
                 #[cfg(test)]
                 {
@@ -6193,7 +6197,7 @@ impl StyleCache {
                 }
             }
             #[cfg(test)]
-            if found.is_none() && ids.len() > MAX_SAME_HASH_COMPARES {
+            if found.is_none() && rest.len() >= MAX_SAME_HASH_COMPARES {
                 self.capped += 1;
             }
         }
@@ -6218,7 +6222,10 @@ impl StyleCache {
                     }
                 };
                 self.nodes.push((parent, row, style));
-                self.index.entry(key).or_default().push(id);
+                self.index
+                    .entry(key)
+                    .and_modify(|(_, rest)| rest.push(id))
+                    .or_insert((id, Vec::new()));
                 id
             }
         };
@@ -6293,6 +6300,15 @@ fn resolve_cached(
     let rows = chain.ids();
     let refs = chain.refs();
     let position_free = css.selector_relations().position_free();
+    // 親の行を引いてあれば、親の節から 1 段だけ引く。鎖は、スタイルを解くときにだけ作る。
+    let parent_node = table.parent(leaf).map(|row| cache.node_of(row));
+    if let Some(parent_node) = parent_node.filter(|&node| node != u32::MAX) {
+        let parent_style = std::rc::Rc::clone(&cache.nodes[parent_node as usize].2);
+        let node = cache.child(table, parent_node, leaf, position_free, || {
+            css.resolve_step(&table.chain(leaf).refs(), &parent_style, resolve_ctx, false)
+        });
+        return std::rc::Rc::clone(&cache.nodes[node as usize].2);
+    }
     let mut parent_id = u32::MAX;
     let mut style = std::rc::Rc::clone(root_default);
     for depth in 1..=rows.len() {
