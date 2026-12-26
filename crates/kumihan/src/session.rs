@@ -2252,6 +2252,116 @@ mod tests {
             .count()
     }
 
+    /// 本の字で、本の字体を使う字の数と、すべての字の数。
+    fn book_font_glyphs(engine: &Engine, book: Book) -> (usize, usize) {
+        let pages = engine
+            .session(book)
+            .unwrap()
+            .layout(&settings())
+            .unwrap()
+            .pages;
+        let state = engine.fonts.lock();
+        let glyphs: Vec<bool> = pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(glyph) => Some(glyph),
+                _ => None,
+            })
+            .map(|glyph| {
+                let face = state.system.db().face(glyph.font_id.0).unwrap();
+                crate::fonts::is_book_face(face)
+            })
+            .collect();
+        (glyphs.iter().filter(|&&own| own).count(), glyphs.len())
+    }
+
+    const OTHER_GENERICS: [&str; 8] = [
+        "FangSong",
+        "ui-serif",
+        "system-ui",
+        "ui-sans-serif",
+        "ui-rounded",
+        "ui-monospace",
+        "math",
+        "emoji",
+    ];
+
+    /// 本が総称の別の語と同じ名前の字体を持てば、引用符が無くてもその字体で組む。
+    #[test]
+    fn a_book_font_named_like_a_generic_family_is_used() {
+        let engine = engine_without_fonts();
+        engine
+            .fonts
+            .lock()
+            .system
+            .db_mut()
+            .load_font_data(TEST_FONT.to_vec());
+        for name in OTHER_GENERICS {
+            let book = book_with_font(name, font_with_widths("HayateTestSerif", 100), "abc");
+            let (own, all) = book_font_glyphs(&engine, book);
+            assert!(all > 0 && own == all, "{name}: {own} of {all}");
+        }
+    }
+
+    /// 本に同じ名前の字体が無いか読めなければ、総称として読む（並びの後ろの名前へは進まない）。
+    #[test]
+    fn a_generic_family_word_without_a_usable_book_font_is_the_generic_family() {
+        let mut engine = engine_without_fonts();
+        engine
+            .fonts
+            .lock()
+            .system
+            .db_mut()
+            .load_font_data(TEST_FONT.to_vec());
+        engine
+            .load_user_font_bytes(&font_with_widths("HayateUserSerif", 150))
+            .unwrap();
+        let used = |book: Book| {
+            let pages = engine
+                .session(book)
+                .unwrap()
+                .layout(&settings())
+                .unwrap()
+                .pages;
+            with_family_names(engine.fonts(), &pages).contains("HayateUserSerif")
+        };
+        let named = |css_family: &str, font: Option<Vec<u8>>| {
+            let mut book = BookParts {
+                chapters: vec![ChapterPart {
+                    href: "c.xhtml".to_string(),
+                    xhtml: "<html><body><p class=\"e\">abc</p></body></html>".to_string(),
+                    linear: true,
+                    ..Default::default()
+                }],
+                css: format!("p.e {{ font-family: {css_family}, HayateUserSerif; }}"),
+                ..Default::default()
+            };
+            if let Some(font) = font {
+                book.css_files = vec![(
+                    "s.css".to_string(),
+                    format!(
+                        "@font-face {{ font-family: \"{css_family}\"; src: url(f.ttf); }} \
+                         p.e {{ font-family: {css_family}, HayateUserSerif; }}"
+                    ),
+                )];
+                book.fonts.insert("f.ttf".to_string(), Arc::new(font));
+            }
+            book.into_book()
+        };
+        for name in ["FangSong", "system-ui", "ui-monospace"] {
+            assert!(!used(named(name, None)), "{name}: no book font");
+            assert!(
+                !used(named(name, Some(b"not a font".to_vec()))),
+                "{name}: a book font that cannot be read"
+            );
+        }
+        // 行き先の無い語は飛ばす。引用符で囲めば、ただの名前。
+        for name in ["math", "emoji", "\"FangSong\""] {
+            assert!(used(named(name, None)), "{name}");
+        }
+    }
+
     /// ページは、session を落としたあとも、本の字体を持っている。最後のページを落とすと、字体とその字の画像が `Engine` から消える。
     #[test]
     fn pages_keep_the_fonts_of_their_book_until_the_last_one_is_dropped() {

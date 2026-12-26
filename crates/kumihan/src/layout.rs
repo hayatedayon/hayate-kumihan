@@ -1097,6 +1097,8 @@ fn setting_families(list: &str) -> impl Iterator<Item = SettingFamily<'_>> {
             ("cursive", SettingFamily::Cursive),
             ("fantasy", SettingFamily::Fantasy),
         ];
+        // ほかの総称は、本の CSS と同じく寄せる。行き先の無い語は飛ばす。
+        let entry = crate::css::generic_alias(entry).unwrap_or(Some(entry))?;
         Some(
             generics
                 .into_iter()
@@ -1133,6 +1135,27 @@ fn svg_setting_families<'a>(
     })
 }
 
+/// 本の並びの 1 つの名前を、字体を引く名前にする。引用符の無い総称の別の語（[`generic_alias`]）は、
+/// 本に同じ名前の字体があれば名前のまま引き、無ければ（読めなかった字体を含む）総称に寄せる。
+/// 行き先の無い語は `None`。引用符で囲んだ名前は、そのまま名前。
+///
+/// [`generic_alias`]: crate::css::generic_alias
+fn book_family_name<'a>(entry: &'a str, font_aliases: &[FontAlias]) -> Option<&'a str> {
+    if let Some(quoted) = entry.strip_prefix('"').and_then(|e| e.strip_suffix('"')) {
+        return Some(quoted);
+    }
+    match crate::css::generic_alias(entry) {
+        Some(generic)
+            if !font_aliases
+                .iter()
+                .any(|alias| alias.family.eq_ignore_ascii_case(entry)) =>
+        {
+            generic
+        }
+        _ => Some(entry),
+    }
+}
+
 /// CSS の `hyphens`（`None` は指定なし）とアプリの設定から、実際に使う値を決める。
 fn effective_hyphens(css: Option<Hyphens>, setting: Hyphenation) -> Hyphens {
     match (css, setting) {
@@ -1163,6 +1186,7 @@ impl RunStyle {
                 list.split(',')
                     .map(|f| f.trim())
                     .filter(|f| !f.is_empty())
+                    .filter_map(|f| book_family_name(f, font_aliases))
                     .collect()
             })
             .unwrap_or_default();
@@ -15653,6 +15677,22 @@ mod glyph_tests {
         breaker.carry = vec![line.items[0].clone()];
         let line = breaker.next_line(500.0).unwrap();
         assert!((line.items[0].advance() - 400.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_setting_reads_the_other_generic_families_too() {
+        let list = "math, \"system-ui\", system-ui, emoji, ui-monospace, fangsong";
+        let got: Vec<String> = setting_families(list)
+            .map(|family| match family {
+                SettingFamily::Name(name) => format!("'{name}'"),
+                SettingFamily::Serif => "serif".to_string(),
+                SettingFamily::SansSerif => "sans-serif".to_string(),
+                SettingFamily::Monospace => "monospace".to_string(),
+                SettingFamily::Cursive => "cursive".to_string(),
+                SettingFamily::Fantasy => "fantasy".to_string(),
+            })
+            .collect();
+        assert_eq!(got, ["'system-ui'", "sans-serif", "monospace", "serif"]);
     }
 
     fn hyphen_point() -> Item {

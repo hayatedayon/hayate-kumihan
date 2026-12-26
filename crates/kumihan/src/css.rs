@@ -3498,17 +3498,7 @@ fn apply_font_declaration(
             // Keep the whole fallback list; layout
             // picks the primary and uses the rest for
             // unicode-range / missing-glyph fallback.
-            let families: Vec<String> = split_top_level(v, ',')
-                .iter()
-                .map(|f| f.trim().trim_matches(['"', '\'']).to_string())
-                .filter(|f| !f.is_empty())
-                .take(16)
-                .collect();
-            style.font_family = if families.is_empty() {
-                None
-            } else {
-                Some(families.join(", "))
-            };
+            style.font_family = family_list(v);
         }
         "font-weight" => {
             style.font_weight = parse_weight(v, parent.font_weight);
@@ -3634,7 +3624,7 @@ fn apply_font_declaration(
                         .map(|n| n.clamp(0.5, 10.0));
                 }
                 if i + 1 < tokens.len() {
-                    style.font_family = first_family(&tokens[i + 1..].join(" "));
+                    style.font_family = family_list(&tokens[i + 1..].join(" "));
                 }
             }
         }
@@ -5739,6 +5729,43 @@ fn name_data_urls(value: &str, found: &mut HashMap<String, Arc<str>>) -> Option<
     }
     out.push_str(&value[copied..]);
     Some(out)
+}
+
+/// CSS の総称のうち、このエンジンが持つ 5 つの外のもの。寄せる先の総称の語を返し、行き先の無い
+/// `math`・`emoji` は `Some(None)`。総称でない語は `None`。引用符で囲んだ名前は、呼ぶ側で除く。
+pub(crate) fn generic_alias(word: &str) -> Option<Option<&'static str>> {
+    [
+        ("ui-serif", Some("serif")),
+        ("fangsong", Some("serif")),
+        ("system-ui", Some("sans-serif")),
+        ("ui-sans-serif", Some("sans-serif")),
+        ("ui-rounded", Some("sans-serif")),
+        ("ui-monospace", Some("monospace")),
+        ("math", None),
+        ("emoji", None),
+    ]
+    .into_iter()
+    .find(|(alias, _)| word.eq_ignore_ascii_case(alias))
+    .map(|(_, generic)| generic)
+}
+
+/// `font-family` の値を、引き当てに使う名前の並び（16 個まで）にする。名前が無ければ `None`。
+fn family_list(v: &str) -> Option<String> {
+    let families: Vec<String> = used_families(v).take(16).collect();
+    (!families.is_empty()).then(|| families.join(", "))
+}
+
+/// `font-family` の並びの名前。引用符は外す。ほかの総称の語は、本の同じ名前の字体があるかで読み方が
+/// 変わるので、組むときに寄せる。そのため、引用符で囲んだ同じ名前は、引用符を残して区別する。
+fn used_families(v: &str) -> impl Iterator<Item = String> + '_ {
+    split_top_level(v, ',').into_iter().filter_map(|entry| {
+        let entry = entry.trim();
+        let name = entry.trim_matches(['"', '\'']);
+        if name.len() != entry.len() && generic_alias(name).is_some() {
+            return Some(format!("\"{name}\""));
+        }
+        (!name.is_empty()).then(|| name.to_string())
+    })
 }
 
 fn first_family(v: &str) -> Option<String> {
@@ -9913,6 +9940,35 @@ mod tests {
             css.resolve_path(&path, &ctx()).font_family.as_deref(),
             Some("Sub, serif")
         );
+    }
+
+    /// 並びにはほかの総称の語を書いたまま残す。引用符で囲んだ同じ名前は、引用符を残して区別する。
+    #[test]
+    fn other_generic_family_words_stay_in_the_list_as_written() {
+        // 読み方は本の字体があるかで変わるので、並びには書いた語のまま残る。
+        for (value, families) in [
+            ("ui-serif", Some("ui-serif")),
+            ("math, emoji, A", Some("math, emoji, A")),
+            (
+                "\"system-ui\", 'emoji', 'B C'",
+                Some("\"system-ui\", \"emoji\", B C"),
+            ),
+        ] {
+            let style = style_with(&format!("font-family: {value}"));
+            assert_eq!(style.font_family.as_deref(), families, "{value}");
+        }
+        for (value, family) in [
+            ("12px system-ui", Some("system-ui")),
+            ("12px/1.5 A, \"B C\", serif", Some("A, B C, serif")),
+            (
+                "12px emoji, ui-monospace, A",
+                Some("emoji, ui-monospace, A"),
+            ),
+            ("12px \"system-ui\"", Some("\"system-ui\"")),
+        ] {
+            let style = style_with(&format!("font: {value}"));
+            assert_eq!(style.font_family.as_deref(), family, "{value}");
+        }
     }
 
     /// 値を 1 つのプロパティに書いた `p` の、計算済みのスタイル。
