@@ -567,6 +567,7 @@ Page | struct | {  ..private }
     .highlight_rects:fn<impl Into<BookRange>>(self: &Self, range: impl Into, color: Color) -> Vec<RectPlacement>
     .insert_behind_text:fn(self: &mut Self, rects: Vec<RectPlacement>)
     .apply_highlights:fn(self: &mut Self, highlights: &[Highlight])
+    .clear_highlights:fn(self: &mut Self)
     .images:fn(self: &Self) -> impl Iterator
     .image_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&ImagePlacement>
 PageLayout | struct [non_exhaustive] | { page: Page, warnings: Vec<LayoutWarning> ..private }
@@ -1112,6 +1113,7 @@ display::Page | struct | {  ..private }
     .highlight_rects:fn<impl Into<BookRange>>(self: &Self, range: impl Into, color: Color) -> Vec<RectPlacement>
     .insert_behind_text:fn(self: &mut Self, rects: Vec<RectPlacement>)
     .apply_highlights:fn(self: &mut Self, highlights: &[Highlight])
+    .clear_highlights:fn(self: &mut Self)
     .images:fn(self: &Self) -> impl Iterator
     .image_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&ImagePlacement>
 display::Point | struct | { x: f32, y: f32 }

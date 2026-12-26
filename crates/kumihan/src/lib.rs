@@ -5424,6 +5424,50 @@ mod layout_tests {
         for (a, b) in without.iter().zip(&laid_out) {
             assert_eq!(a.bounds(), b.bounds());
         }
+        // まとめて除くと、足した四角だけが無くなる。
+        page.clear_highlights();
+        assert_eq!(page.items.len(), laid_out.len());
+        for (a, b) in page.items.iter().zip(&laid_out) {
+            assert_eq!(a.bounds(), b.bounds());
+        }
+    }
+
+    #[test]
+    fn clearing_highlights_keeps_what_the_book_drew_also_on_a_clone_and_after_scaling() {
+        let engine = Engine::new();
+        let book = book(
+            vec![
+                "<html><body><p style=\"background:#fcc\"><u>下線の字</u>です。</p>\
+<table style=\"border:1px solid #000\"><tr><td style=\"border:1px solid #000\">表</td></tr></table></body></html>",
+            ],
+            false,
+        );
+        let mut page = engine
+            .session(book)
+            .unwrap()
+            .layout(&small_settings())
+            .unwrap()
+            .pages
+            .remove(0);
+        let bounds =
+            |page: &Page| -> Vec<Rect> { page.items.iter().map(DisplayItem::bounds).collect() };
+        let laid_out = bounds(&page);
+        // 何も足していないページは変わらない。
+        page.clear_highlights();
+        assert_eq!(bounds(&page), laid_out);
+        // 呼ぶ側が入れた四角も、足した四角に入る。
+        page.insert_behind_text(vec![RectPlacement::new(
+            Rect::new(0.0, 0.0, 40.0, 40.0),
+            Color::rgba(1, 2, 3, 255),
+        )]);
+        assert_eq!(page.items.len(), laid_out.len() + 1);
+        let mut copy = page.clone();
+        copy.scale_translate(2.0, 3.0, 4.0);
+        copy.clear_highlights();
+        assert_eq!(copy.items.len(), laid_out.len());
+        page.clear_highlights();
+        page.clear_highlights();
+        assert_eq!(bounds(&page), laid_out);
     }
 
     #[test]

@@ -1188,7 +1188,7 @@ impl Page {
                         *radius *= scale;
                     }
                     scale_effects(&mut r.effects, scale, dx, dy);
-                    if let Some(anchor) = &mut r.glyph_anchor {
+                    if let RectMark::Glyph(anchor) = &mut r.mark {
                         anchor.iter_mut().for_each(|v| *v *= scale);
                     }
                 }
@@ -1511,6 +1511,7 @@ impl Page {
             .iter()
             .all(|item| paint_layer(item.z_index()) == 0);
         for mut rect in rects {
+            rect.mark = RectMark::Added;
             let area = rect.rect;
             // `Rect::contains` と違い、右と下の辺も含める。行の端の字の枠にちょうど合わせた
             // 四角は、丸めで中心が辺に乗っても、その字を覆うと数える。
@@ -1561,6 +1562,12 @@ impl Page {
     /// [`Page::insert_behind_text`]. Only the highlights of this page's
     /// chapter are used. Call it on a page you got from the engine; the
     /// page boundaries do not change.
+    ///
+    /// This writes the highlight into the page, which suits a page that is
+    /// saved or drawn once. For a highlight that moves (a selection, the
+    /// current search hit), draw the rectangles of
+    /// [`Page::highlight_rects`] over or under the page yourself, or take them
+    /// out again with [`Page::clear_highlights`].
     pub fn apply_highlights(&mut self, highlights: &[crate::Highlight]) {
         for highlight in highlights {
             if highlight.range.chapter_index() == self.chapter_index {
@@ -1568,6 +1575,17 @@ impl Page {
                 self.insert_behind_glyphs(rects, Some(highlight.range.range()));
             }
         }
+    }
+
+    /// Remove every rectangle that [`Page::apply_highlights`] and
+    /// [`Page::insert_behind_text`] added, leaving the page as it was laid out.
+    /// That includes the rectangles you gave to `insert_behind_text` yourself:
+    /// put the ones to keep in again afterwards. A rectangle added with
+    /// [`push_rect`](Page::push_rect), or put into `items` directly, stays.
+    pub fn clear_highlights(&mut self) {
+        self.items.retain(
+            |item| !matches!(item, DisplayItem::Rect(rect) if matches!(rect.mark, RectMark::Added)),
+        );
     }
 
     /// Put the items in painting order: a stable sort by `z-index`, and within
@@ -2307,6 +2325,17 @@ impl DisplayEffects {
     }
 }
 
+/// 四角の出どころ。2 つの印は使う時が重ならないので、1 つの欄に持つ（表示項目の大きさを増やさないため）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RectMark {
+    Plain,
+    /// 字と一緒に描く四角（下線・傍線・背景）の、字の枠の四角からの位置と字の大きさ。
+    /// ページを組む間だけ使い、ブロックの `transform` を字と同じように掛ける。
+    Glyph([f32; 3]),
+    /// [`Page::insert_behind_text`]・[`Page::apply_highlights`] で後から足した四角。
+    Added,
+}
+
 /// A filled rectangle: a background, a border, a rule or a table cell.
 ///
 /// ```
@@ -2328,10 +2357,8 @@ pub struct RectPlacement {
     /// `z-index` stacking order, used only while a page is composed: the
     /// items of a finished page are already in painting order.
     pub(crate) z_index: i32,
-    /// For a rectangle drawn with characters (underline, side line, background): the
-    /// offset of the character's cell from the rectangle and its font size, used while a
-    /// page is composed so that the block's `transform` reaches it as it does the character.
-    pub(crate) glyph_anchor: Option<[f32; 3]>,
+    /// 組版の途中と、組み上がったページとで使う印。
+    pub(crate) mark: RectMark,
 }
 
 impl RectPlacement {
@@ -2394,7 +2421,7 @@ impl RectPlacement {
             corner_radii: [0.0; 4],
             effects: None,
             z_index: 0,
-            glyph_anchor: None,
+            mark: RectMark::Plain,
         }
     }
 
