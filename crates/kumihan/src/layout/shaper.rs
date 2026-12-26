@@ -1203,6 +1203,8 @@ impl Shaper<'_> {
         style: &ShapeStyle,
         base_offset: usize,
     ) -> Vec<Glyph> {
+        #[cfg(test)]
+        SHAPE_CALLS.set(SHAPE_CALLS.get() + 1);
         // unicode-range: runs outside the primary face's range
         // shape with the fallback family.
         if !style.unicode_ranges.is_empty()
@@ -2213,6 +2215,12 @@ pub(super) fn is_yakumono(c: char) -> bool {
             // 分離禁止の字（ダッシュ・リーダー）
             | '—' | '―' | '…' | '‥'
     )
+}
+
+// このスレッドで整形を呼んだ回数。
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SHAPE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `rest` の先頭のまとまりが、前進幅 0 の字形を 0 のまま置くか。まとまりに前進幅のある字形がある

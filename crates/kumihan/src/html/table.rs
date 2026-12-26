@@ -246,6 +246,11 @@ impl ElemTable {
         self.rows.iter().any(|r| f(&r.elem))
     }
 
+    /// 作った順で `index` 番目の行の番号。文書の順に要素をたどる。
+    pub(crate) fn id(&self, index: usize) -> Option<ElemId> {
+        (index < self.rows.len()).then_some(ElemId(index as u32))
+    }
+
     pub(crate) fn get(&self, id: ElemId) -> &ElemRef {
         &self.rows[id.index()].elem
     }

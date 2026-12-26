@@ -100,6 +100,27 @@ fn typeset(head: &str, body: &str) -> PageLayout {
     typeset_with(head, body, |_| {})
 }
 
+/// 相対配置の要素の中の箱が流れに置かれても、要素の背景はその字と後の本文より先に描く。
+#[test]
+fn the_decoration_of_a_relative_element_is_drawn_under_the_text_in_the_flow() {
+    let layout = typeset(
+        "<style>body,p,div{margin:0}</style>",
+        r#"<p>本</p><div style="position:relative;width:600px;height:420px;background:#eef"><div style="position:absolute;top:10px;left:0;width:300px">外</div></div><p>後</p>"#,
+    );
+    let items = layout.page.items();
+    let at = |c: char| {
+        items
+            .iter()
+            .position(|i| matches!(i, DisplayItem::Glyph(g) if g.source_char() == c))
+            .expect("the glyph")
+    };
+    let background = items
+        .iter()
+        .position(|i| (i.bounds().height - 420.0).abs() < 0.5)
+        .expect("the background");
+    assert!(background < at('外') && background < at('後'), "{items:?}");
+}
+
 fn glyph(layout: &PageLayout, c: char) -> Rect {
     let found: Vec<Rect> = layout
         .page
@@ -1186,6 +1207,192 @@ fn a_transform_on_the_body_or_the_root_scales_the_whole_sheet() {
         r#"<div style="position:absolute;left:0;top:0;transform:translate(100px,0)">口</div>"#,
     );
     assert!((corner(&moved, '口').0 - 50.0).abs() < 0.5);
+}
+
+/// 大きさが CSS で決まる `relative`・`transform` の祖先の中の位置指定の箱は、祖先を基準に置いて、
+/// 祖先の変形を掛ける（紙の大きさの 20 倍で組んで 1/20 に縮める形）。
+#[test]
+fn a_box_in_a_scaled_wrapper_is_placed_from_the_wrapper() {
+    let body = r#"<div style="position:relative;width:16000px;height:24000px;transform:scale(0.05);transform-origin:0 0"><p style="position:absolute;left:2000px;top:4000px;margin:0;font-size:320px;line-height:320px">あ</p></div>"#;
+    let layout = typeset("<style>body{margin:0}</style>", body);
+    let item = layout
+        .page
+        .items()
+        .iter()
+        .find(|item| matches!(item, DisplayItem::Glyph(_)))
+        .expect("a glyph");
+    let cell = item.bounds();
+    let moved = item.effects().transform.expect("scaled").apply((0.0, 0.0));
+    let at = (moved.x, moved.y);
+    assert!((cell.x + at.0 - 100.0).abs() < 1.0, "{cell:?} {at:?}");
+    assert!((cell.y + at.1 - 200.0).abs() < 2.0, "{cell:?} {at:?}");
+}
+
+/// `relative` の祖先の中の位置指定は、祖先の余白と `inset` の分ずれる。
+#[test]
+fn a_box_in_a_relative_wrapper_is_placed_from_the_wrapper() {
+    let body = r#"<div style="position:relative;left:30px;top:40px;margin:10px;width:600px;height:900px;border:5px solid"><p style="position:absolute;left:100px;top:200px;margin:0">あ</p></div>"#;
+    let layout = typeset("<style>body{margin:0}</style>", body);
+    let at = glyph(&layout, 'あ');
+    assert!((at.x - 145.0).abs() < 0.5, "{at:?}");
+    assert!((at.y - (255.0 + 1.6)).abs() < 1.0, "{at:?}");
+}
+
+/// 絶対配置の包みの中の絶対配置は、包みから置く。`right` と `bottom` は包みの端から数える。
+#[test]
+fn a_box_in_an_absolute_wrapper_is_placed_from_the_wrapper() {
+    let body = r#"<div style="position:absolute;left:100px;top:200px;width:600px;height:900px"><div style="position:absolute;left:50px;top:60px;width:400px;height:500px"><p style="position:absolute;left:10px;top:20px;margin:0">あ</p><p style="position:absolute;right:0;bottom:0;width:32px;height:32px;margin:0">い</p></div></div>"#;
+    let layout = typeset("<style>body{margin:0}</style>", body);
+    let a = glyph(&layout, 'あ');
+    assert!((a.x - 160.0).abs() < 0.5, "{a:?}");
+    assert!((a.y - (280.0 + 1.6)).abs() < 1.0, "{a:?}");
+    let i = glyph(&layout, 'い');
+    assert!((i.x - 518.0).abs() < 0.5, "{i:?}");
+    assert!((i.y - (728.0 + 1.6)).abs() < 1.0, "{i:?}");
+}
+
+/// `margin: 0 auto` の包みは中央に寄り、中の位置指定はそこから置く。
+#[test]
+fn a_box_in_a_centred_wrapper_is_placed_from_the_wrapper() {
+    let body = r#"<div style="position:relative;width:400px;height:600px;margin:0 auto"><p style="position:absolute;left:10px;top:20px;margin:0">あ</p></div>"#;
+    let layout = typeset("<style>body{margin:0}</style>", body);
+    let a = glyph(&layout, 'あ');
+    assert!((a.x - 210.0).abs() < 0.5, "{a:?}");
+    assert!((a.y - (20.0 + 1.6)).abs() < 1.0, "{a:?}");
+}
+
+/// 祖先の `opacity` は、祖先から置いた字にも掛かる。
+#[test]
+fn a_box_in_a_faded_wrapper_is_faded() {
+    let body = r#"<div style="position:absolute;left:0;top:0;width:400px;height:600px;opacity:0"><p style="position:absolute;left:10px;top:20px;margin:0">あ</p></div>"#;
+    let layout = typeset("<style>body{margin:0}</style>", body);
+    let alpha = layout.page.items().iter().find_map(|item| match item {
+        DisplayItem::Glyph(g) => Some(g.color().a),
+        _ => None,
+    });
+    assert_eq!(alpha, Some(0));
+}
+
+/// 塗りの矩形と、その色。紙の地の色は除く。
+fn fills(layout: &PageLayout) -> Vec<(Rect, Color)> {
+    layout
+        .page
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Rect(r) if r.color() != Color::WHITE => Some((r.rect(), r.color())),
+            _ => None,
+        })
+        .collect()
+}
+
+const RED: Color = Color::rgb(255, 0, 0);
+const BLUE: Color = Color::rgb(0, 0, 255);
+
+/// 中身の無い位置指定の箱の背景と、位置指定の包みの背景を描く。
+#[test]
+fn empty_boxes_and_wrappers_are_painted() {
+    let body = r#"<div style="position:absolute;left:10px;top:20px;width:30px;height:40px;background:#f00"></div><div style="position:absolute;left:100px;top:200px;width:300px;height:400px;background:#00f"><p style="position:absolute;left:10px;top:10px;margin:0">あ</p></div>"#;
+    let layout = typeset("<style>body{margin:0}</style>", body);
+    let rect = |x, y, width, height| Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    assert_eq!(
+        fills(&layout),
+        [
+            (rect(10.0, 20.0, 30.0, 40.0), RED),
+            (rect(100.0, 200.0, 300.0, 400.0), BLUE),
+        ]
+    );
+}
+
+/// 流れの中の中身の無い箱は、幅を埋めて高さだけ流れを進める。
+#[test]
+fn an_empty_block_in_the_flow_takes_its_height() {
+    let body = r#"<div style="height:100px;background:#f00"></div><div style="height:50px"></div><p style="margin:0">あ</p>"#;
+    let layout = typeset("<style>body{margin:8px}</style>", body);
+    assert_eq!(
+        fills(&layout),
+        [(
+            Rect {
+                x: 8.0,
+                y: 8.0,
+                width: 784.0,
+                height: 100.0
+            },
+            RED
+        )]
+    );
+    let a = glyph(&layout, 'あ');
+    assert!((a.y - (158.0 + 1.6)).abs() < 1.0, "{a:?}");
+}
+
+/// `top` と `bottom` の両方がある箱は、高さを紙から決める。
+#[test]
+fn an_empty_box_stretches_between_its_sides() {
+    let body = r#"<div style="position:absolute;left:0;right:0;top:100px;bottom:200px;background:#f00"></div>"#;
+    let layout = typeset("<style>body{margin:0}</style>", body);
+    assert_eq!(
+        fills(&layout),
+        [(
+            Rect {
+                x: 0.0,
+                y: 100.0,
+                width: 800.0,
+                height: 900.0
+            },
+            RED
+        )]
+    );
+}
+
+/// `body` の背景画像は紙いっぱいに 1 度だけ描き、段落の後ろには敷かない。
+#[test]
+fn the_background_picture_of_the_body_covers_the_paper_once() {
+    let head =
+        "<style>body{margin:0;background:url(p.png) no-repeat;background-size:100% 100%}</style>";
+    let layout = typeset(head, "<p>あ</p><p>い</p>");
+    assert_eq!(images(&layout), [WHOLE]);
+}
+
+#[test]
+fn a_positioned_span_leaves_its_paragraph_whole() {
+    let line = "margin:0;font-size:20px;line-height:20px";
+    let body = format!(
+        r#"<p style="{line}">あ<span style="position:absolute;left:100px;top:50px">い<br/>え</span>う</p>"#
+    );
+    let layout = typeset("<style>body{margin:0}</style>", &body);
+    let (a, i, u, e) = (
+        glyph(&layout, 'あ'),
+        glyph(&layout, 'い'),
+        glyph(&layout, 'う'),
+        glyph(&layout, 'え'),
+    );
+    // 段落は割れず、抜いた箱の分も空かない。
+    assert_eq!((u.x, u.y), (a.x + a.width, a.y));
+    // 箱は指定の位置に置く。箱の中の改行は箱の中に残る。
+    assert_eq!((i.x, i.y), (100.0, a.y + 50.0));
+    assert_eq!((e.x, e.y), (100.0, i.y + 20.0));
+}
+
+#[test]
+fn a_positioned_span_without_a_position_starts_at_the_head_of_its_paragraph() {
+    let line = "margin:0;font-size:20px;line-height:20px";
+    let body = format!(
+        r#"<p style="{line}">あ<br/>い<span style="position:absolute"><img src="q.png" style="width:30px;height:40px"/>え</span></p>"#
+    );
+    let layout = typeset("<style>body{margin:0}</style>", &body);
+    let (a, i) = (glyph(&layout, 'あ'), glyph(&layout, 'い'));
+    assert_eq!(i.y, a.y + 20.0);
+    let picture = images(&layout)[0];
+    assert_eq!(
+        (picture.x, picture.y, picture.width, picture.height),
+        (0.0, 0.0, 30.0, 40.0)
+    );
+    assert_eq!(glyph(&layout, 'え').y, a.y + 40.0);
 }
 
 /// 紙の版面は改ページしないので、紙より長い本文と float があっても、紙の分だけを組んで終わる。

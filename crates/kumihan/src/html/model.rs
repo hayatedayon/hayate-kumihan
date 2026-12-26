@@ -220,6 +220,19 @@ impl Inline {
         }
     }
 
+    /// 改行のほかは、書かれた要素を持つ。
+    pub(crate) fn context(&self) -> Option<&InlineContext> {
+        match self {
+            Inline::Text { ctx, .. }
+            | Inline::Ruby { ctx, .. }
+            | Inline::Image { ctx, .. }
+            | Inline::Math { ctx, .. }
+            | Inline::Svg { ctx, .. }
+            | Inline::CellEnd { ctx, .. } => Some(ctx),
+            Inline::Break { .. } => None,
+        }
+    }
+
     pub fn char_offset(&self) -> usize {
         match self {
             Inline::Text { char_offset, .. }

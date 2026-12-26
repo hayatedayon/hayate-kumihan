@@ -3287,6 +3287,47 @@ mod tests {
         }
     }
 
+    /// 固定レイアウトの字のページで 1 字ずつ要素を置いても、整形は字ごとに 1 回しか呼ばない。
+    #[test]
+    fn a_fixed_layout_page_with_an_element_per_character_shapes_each_character_once() {
+        let engine = Engine::new();
+        let calls = |body: &str| {
+            let mut book = book_with(&format!("<html><body>{body}</body></html>"));
+            book.vertical = false;
+            book.fixed_layout = true;
+            book.fixed_layout_pages = vec![crate::book::FixedLayoutPage {
+                spine_index: 0,
+                chapter_index: Some(0),
+                href: "OEBPS/chap1.xhtml".to_string(),
+                idref: None,
+                linear: true,
+                reflowable: false,
+                width: Some(600),
+                height: Some(800),
+                image: None,
+                page_spread: None,
+                text_map: None,
+                has_more_than_image: false,
+                stretched: Default::default(),
+            }];
+            let mut session = engine.session(book).unwrap();
+            let before = crate::layout::SHAPE_CALLS.get();
+            session
+                .fixed_layout_single_page_typeset(0, 600.0, 800.0, &LayoutSettings::default())
+                .unwrap()
+                .unwrap();
+            crate::layout::SHAPE_CALLS.get() - before
+        };
+        let at = "position:absolute;left:10px;top:10px";
+        let blocks = |n: usize| format!(r#"<div style="{at}">a</div>"#).repeat(n);
+        let spans = |n: usize| {
+            let spans = format!(r#"<span style="{at}">a</span>"#).repeat(n);
+            format!("<p>{spans}</p>")
+        };
+        assert_eq!(calls(&blocks(200)) - calls(&blocks(100)), 100);
+        assert_eq!(calls(&spans(200)) - calls(&spans(100)), 100);
+    }
+
     /// 固定レイアウトの字のページは紙の左上を原点にする。設定の余白も本の `@page` の余白も使わず、
     /// `body` の既定の余白 (8px) だけを空ける。
     #[test]
