@@ -35,11 +35,21 @@ pub struct ElemRef {
 impl PartialEq for ElemRef {
     fn eq(&self, other: &Self) -> bool {
         self.sibling_index == other.sibling_index
-            && self.depth == other.depth
-            && self.tag == other.tag
             && self.type_index == other.type_index
             && self.sibling_count == other.sibling_count
             && self.type_count == other.type_count
+            && self.eq_apart_from_position(other)
+    }
+}
+
+impl Eq for ElemRef {}
+
+impl ElemRef {
+    /// 兄弟の中の位置（何番目か・何個あるか）を除いて等しいか。位置を見る指定の無いスタイルシートでは、
+    /// 親が同じでこれが真の要素どうしは、同じスタイルになる。
+    pub(crate) fn eq_apart_from_position(&self, other: &Self) -> bool {
+        self.depth == other.depth
+            && self.tag == other.tag
             && self.is_empty == other.is_empty
             && self.colspan == other.colspan
             && self.rowspan == other.rowspan
@@ -55,10 +65,20 @@ impl PartialEq for ElemRef {
     }
 }
 
-impl Eq for ElemRef {}
-
 impl std::hash::Hash for ElemRef {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.sibling_index.hash(state);
+        self.sibling_count.hash(state);
+        self.type_index.hash(state);
+        self.type_count.hash(state);
+        self.hash_apart_from_position(state);
+    }
+}
+
+impl ElemRef {
+    /// `eq_apart_from_position` と合う hash。
+    pub(crate) fn hash_apart_from_position<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash;
         // 関係は、一覧の長さと、前・次の兄弟と子の印を入れる（`Rel::hash_rel`）。
         // 等しい要素どうしは同じ hash 値になる。
         self.tag.hash(state);
@@ -73,10 +93,6 @@ impl std::hash::Hash for ElemRef {
         self.rowspan.hash(state);
         self.epub_type().hash(state);
         self.attrs().hash(state);
-        self.sibling_index.hash(state);
-        self.sibling_count.hash(state);
-        self.type_index.hash(state);
-        self.type_count.hash(state);
         self.is_empty.hash(state);
         self.rel.hash_rel(state);
     }

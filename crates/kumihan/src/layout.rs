@@ -6100,6 +6100,9 @@ struct StyleCache {
     /// （親の節の番号、要素）のハッシュ -> 節の番号。ハッシュが重なった節は全部持ち、
     /// 親の番号と要素の完全な比較で確かめる。
     index: HashMap<u64, Vec<u32>>,
+    /// （親の節の番号、兄弟の中の位置を除いた要素）のハッシュ -> 節の番号。位置を見る指定が無いとき、
+    /// 同じ形の兄弟が、スタイルを解き直さずに分け合う。節（要素の区別に使う番号）は分けない。
+    alike: HashMap<u64, u32>,
     /// 行の番号 -> 引いた節の番号（まだ引いていない行は `u32::MAX`）。
     row_node: Vec<u32>,
     state: std::hash::RandomState,
@@ -6121,6 +6124,7 @@ impl StyleCache {
         Self {
             nodes: Vec::new(),
             index: HashMap::new(),
+            alike: HashMap::new(),
             row_node: Vec::new(),
             state: std::hash::RandomState::new(),
             #[cfg(test)]
@@ -6141,6 +6145,7 @@ impl StyleCache {
         table: &ElemTable,
         parent: u32,
         row: ElemId,
+        position_free: bool,
         make: impl FnOnce() -> ComputedStyle,
     ) -> u32 {
         use std::hash::{BuildHasher, Hash, Hasher};
@@ -6154,7 +6159,13 @@ impl StyleCache {
         parent.hash(&mut hasher);
         elem.hash(&mut hasher);
         let key = hasher.finish();
-        self.child_with_key(table, parent, row, key, make)
+        let alike = position_free.then(|| {
+            let mut hasher = self.state.build_hasher();
+            parent.hash(&mut hasher);
+            table.get(row).hash_apart_from_position(&mut hasher);
+            hasher.finish()
+        });
+        self.child_with_key(table, parent, row, key, alike, make)
     }
 
     /// `child` の、hash を受け取る形。同じ hash が重なったときの動きを、テストが確かめる。
@@ -6164,6 +6175,7 @@ impl StyleCache {
         parent: u32,
         row: ElemId,
         key: u64,
+        alike: Option<u64>,
         make: impl FnOnce() -> ComputedStyle,
     ) -> u32 {
         let elem = table.get(row);
@@ -6189,7 +6201,23 @@ impl StyleCache {
             Some(id) => id,
             None => {
                 let id = self.nodes.len() as u32;
-                self.nodes.push((parent, row, std::rc::Rc::new(make())));
+                let same = alike
+                    .and_then(|key| self.alike.get(&key))
+                    .map(|&id| &self.nodes[id as usize])
+                    .filter(|node| {
+                        node.0 == parent && table.get(node.1).eq_apart_from_position(elem)
+                    })
+                    .map(|node| std::rc::Rc::clone(&node.2));
+                let style = match same {
+                    Some(style) => style,
+                    None => {
+                        if let Some(key) = alike {
+                            self.alike.insert(key, id);
+                        }
+                        std::rc::Rc::new(make())
+                    }
+                };
+                self.nodes.push((parent, row, style));
                 self.index.entry(key).or_default().push(id);
                 id
             }
@@ -6230,6 +6258,7 @@ fn resolve_chain(
     rows: &[ElemId],
     refs: &[&ElemRef],
 ) -> Vec<(u32, std::rc::Rc<ComputedStyle>)> {
+    let position_free = css.selector_relations().position_free();
     let mut out: Vec<(u32, std::rc::Rc<ComputedStyle>)> = Vec::with_capacity(rows.len());
     let mut parent_id = u32::MAX;
     for depth in 1..=rows.len() {
@@ -6237,7 +6266,7 @@ fn resolve_chain(
             Some((_, st)) => std::rc::Rc::clone(st),
             None => std::rc::Rc::clone(root_default),
         };
-        let id = cache.child(table, parent_id, rows[depth - 1], || {
+        let id = cache.child(table, parent_id, rows[depth - 1], position_free, || {
             css.resolve_step(&refs[..depth], &parent_style, resolve_ctx, depth == 1)
         });
         out.push((id, std::rc::Rc::clone(&cache.nodes[id as usize].2)));
@@ -6263,11 +6292,12 @@ fn resolve_cached(
     let chain = table.chain(leaf);
     let rows = chain.ids();
     let refs = chain.refs();
+    let position_free = css.selector_relations().position_free();
     let mut parent_id = u32::MAX;
     let mut style = std::rc::Rc::clone(root_default);
     for depth in 1..=rows.len() {
         let parent_style = style;
-        parent_id = cache.child(table, parent_id, rows[depth - 1], || {
+        parent_id = cache.child(table, parent_id, rows[depth - 1], position_free, || {
             css.resolve_step(&refs[..depth], &parent_style, resolve_ctx, depth == 1)
         });
         style = std::rc::Rc::clone(&cache.nodes[parent_id as usize].2);
@@ -17722,7 +17752,7 @@ mod glyph_tests {
         table
             .ids_for_test(tag)
             .into_iter()
-            .map(|row| cache.child(&table, u32::MAX, row, ComputedStyle::default))
+            .map(|row| cache.child(&table, u32::MAX, row, false, ComputedStyle::default))
             .collect()
     }
 
@@ -17779,6 +17809,7 @@ mod glyph_tests {
             next_siblings: true,
             has_tree: false,
             br_order: false,
+            positional: false,
         };
         let nodes = share_a_node(
             "<div><h1>a</h1><p>x</p></div><div><h1>a</h1><p>x</p></div>",
@@ -17839,9 +17870,9 @@ mod glyph_tests {
             .into_iter()
             .map(|row| {
                 if same_hash {
-                    cache.child_with_key(&table, u32::MAX, row, 7, ComputedStyle::default)
+                    cache.child_with_key(&table, u32::MAX, row, 7, None, ComputedStyle::default)
                 } else {
-                    cache.child(&table, u32::MAX, row, ComputedStyle::default)
+                    cache.child(&table, u32::MAX, row, false, ComputedStyle::default)
                 }
             })
             .collect();
@@ -17931,7 +17962,9 @@ mod glyph_tests {
         let mut cache = StyleCache::new();
         let nodes: Vec<u32> = rows
             .iter()
-            .map(|&row| cache.child_with_key(&table, u32::MAX, row, 7, ComputedStyle::default))
+            .map(|&row| {
+                cache.child_with_key(&table, u32::MAX, row, 7, None, ComputedStyle::default)
+            })
             .collect();
         assert!(
             cache.compares <= (rows.len() * MAX_SAME_HASH_COMPARES) as u64,
@@ -17941,8 +17974,63 @@ mod glyph_tests {
         assert!(cache.capped > 0, "上限に当たる形のはずが、当たらなかった");
         assert_sharing_is_sound(&nodes, &table, "body");
         // 同じ行を引き直すと、同じ節に戻る（行ごとの覚え）。
-        let again = cache.child_with_key(&table, u32::MAX, rows[0], 7, ComputedStyle::default);
+        let again =
+            cache.child_with_key(&table, u32::MAX, rows[0], 7, None, ComputedStyle::default);
         assert_eq!(again, nodes[0]);
+    }
+
+    /// 位置を見る指定が無いシートでは、同じ形の兄弟はスタイルを分け合い、節は分けたままにする。
+    #[test]
+    fn style_cache_lets_alike_siblings_share_a_style_without_sharing_a_node() {
+        let (_, table, _) = crate::html::parse_blocks_for_layout(
+            "<html><body><p><b>1</b><b>2</b><b class=\"a\">3</b></p></body></html>",
+            "c.xhtml",
+            crate::css::SelectorRelations::default(),
+            false,
+        );
+        for (position_free, shared) in [(true, true), (false, false)] {
+            let mut cache = StyleCache::new();
+            let nodes: Vec<u32> = table
+                .ids_for_test("b")
+                .into_iter()
+                .map(|row| {
+                    cache.child(&table, u32::MAX, row, position_free, ComputedStyle::default)
+                })
+                .collect();
+            assert!(nodes[0] != nodes[1] && nodes[1] != nodes[2]);
+            let style = |i: usize| &cache.nodes[nodes[i] as usize].2;
+            assert_eq!(std::rc::Rc::ptr_eq(style(0), style(1)), shared);
+            assert!(!std::rc::Rc::ptr_eq(style(0), style(2)));
+        }
+    }
+
+    /// 兄弟の位置や並びを見るセレクタがあれば、位置の違う要素にスタイルを分け合わせない。
+    #[test]
+    fn selectors_that_look_at_siblings_keep_styles_apart() {
+        let free = |css: &str| {
+            crate::css::StyleSheet::parse(css)
+                .selector_relations()
+                .position_free()
+        };
+        for css in [
+            "p { color: red }",
+            "div p, .a > b:not(.c):lang(ja) { color: red }",
+        ] {
+            assert!(free(css), "{css}");
+        }
+        for css in [
+            "li:first-child { color: red }",
+            "li:last-of-type { color: red }",
+            "p:only-child { color: red }",
+            "p:nth-child(2n) { color: red }",
+            "p:not(:first-of-type) { color: red }",
+            "div :is(p, li:nth-last-child(1)) b { color: red }",
+            "a + b { color: red }",
+            "a ~ b { color: red }",
+            "p:has(img) { color: red }",
+        ] {
+            assert!(!free(css), "{css}");
+        }
     }
 
     /// ふつうの章（合成の章の全部）では、同じ hash の節が上限に届かない。
@@ -17954,7 +18042,7 @@ mod glyph_tests {
             let mut cache = StyleCache::new();
             for i in 0..table.len() {
                 let row = ElemId::from_index_for_test(i);
-                cache.child(&table, u32::MAX, row, ComputedStyle::default);
+                cache.child(&table, u32::MAX, row, false, ComputedStyle::default);
             }
             assert_eq!(cache.capped, 0, "{name}: 比べる数の上限に当たった");
         }

@@ -37,6 +37,8 @@ pub(crate) struct SelectorRelations {
     pub has_tree: bool,
     /// `<br>` に当たりうる指定が、兄弟の並びで相手を選ぶ。`<br>` の行を使い回せない。
     pub br_order: bool,
+    /// 兄弟の中の位置（`:first-child`・`:nth-*()` など）で相手を選ぶ指定がある。
+    pub positional: bool,
 }
 
 impl SelectorRelations {
@@ -50,7 +52,13 @@ impl SelectorRelations {
             next_siblings: true,
             has_tree: true,
             br_order: true,
+            positional: true,
         }
+    }
+
+    /// 兄弟の中の位置が違うだけの要素が、同じスタイルになると言えるか。
+    pub(crate) const fn position_free(self) -> bool {
+        !(self.prev_siblings || self.next_siblings || self.has_tree || self.positional)
     }
 
     /// 規則のセレクタ 1 つが要る関係を足す。`sets_display` は、その規則が `display` を
@@ -67,11 +75,13 @@ impl SelectorRelations {
             next_siblings,
             has_tree,
             br_order,
+            positional,
         } = other;
         self.prev_siblings |= prev_siblings;
         self.next_siblings |= next_siblings;
         self.has_tree |= has_tree;
         self.br_order |= br_order;
+        self.positional |= positional;
     }
 }
 
@@ -7501,6 +7511,18 @@ fn record_selector_relations(sel: &Selector, rel: &mut SelectorRelations) {
             rel.prev_siblings = true;
         }
         for pseudo in compound.pseudos() {
+            if matches!(
+                pseudo,
+                Pseudo::FirstChild
+                    | Pseudo::LastChild
+                    | Pseudo::OnlyChild
+                    | Pseudo::FirstOfType
+                    | Pseudo::LastOfType
+                    | Pseudo::OnlyOfType
+                    | Pseudo::Nth { .. }
+            ) {
+                rel.positional = true;
+            }
             match pseudo {
                 Pseudo::Nth { of: Some(sels), .. } => {
                     rel.prev_siblings = true;

@@ -189,7 +189,8 @@ fn the_user_sheet_does_not_name_a_page_of_the_book() {
 /// 使い切ったことは、本のシートだけのときも、章ごとに 1 件知らせる。
 #[test]
 fn a_user_sheet_draws_on_the_same_matching_work_as_the_book() {
-    let body = "<p>あ</p>".repeat(50);
+    // 段落を 1 つずつ違う形にする（同じ形の段落はスタイルを分け合い、照合が増えない）。
+    let body: String = (0..50).map(|i| format!("<p id=\"p{i}\">あ</p>")).collect();
     let red = |user: Option<String>| {
         let (book, engine, mut settings) = book_and_engine(&body, "p { color: #f00 }");
         settings.user_css = user.map(Into::into);
@@ -223,7 +224,8 @@ fn a_book_sheet_that_uses_up_the_matching_work_warns_once() {
     let rules: String = (0..500)
         .map(|i| format!("div p {{ margin-left: {i}px }}\n"))
         .collect();
-    let (book, engine, settings) = book_and_engine(&"<p>あ</p>".repeat(50), &rules);
+    let body: String = (0..50).map(|i| format!("<p id=\"p{i}\">あ</p>")).collect();
+    let (book, engine, settings) = book_and_engine(&body, &rules);
     crate::layout::TEST_MATCH_WORK.set(Some(2_000));
     let laid = engine.session(book).unwrap().layout_chapter(0, &settings);
     crate::layout::TEST_MATCH_WORK.set(None);

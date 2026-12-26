@@ -175,7 +175,8 @@ pub(super) fn build_box_tree(
                 None => (u32::MAX, Rc::clone(&root_default)),
             };
             let is_root = refs.len() == 1;
-            let style_node = cache.child(elems, parent_node, row, || {
+            let position_free = css.selector_relations().position_free();
+            let style_node = cache.child(elems, parent_node, row, position_free, || {
                 css.resolve_step(&refs, &parent_style, resolve_ctx, is_root)
             });
             let style = Rc::clone(&cache.nodes[style_node as usize].2);
