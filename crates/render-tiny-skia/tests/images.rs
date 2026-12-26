@@ -991,3 +991,41 @@ fn preload_before_any_drawing_keeps_the_images_of_the_preload_before_it() {
     renderer.preload(&second[0], &scale).unwrap();
     assert_eq!(draw(&mut renderer, &both[0]).report().images_not_drawn(), 0);
 }
+
+#[test]
+fn preload_counts_the_images_it_made_smaller() {
+    let svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' viewBox='0 0 100 100'>{}</svg>",
+        "<rect width='100' height='100' fill='#000'/>".repeat(1000)
+    );
+    let images = [("a.svg", svg.into_bytes())];
+    let (pages, _) = lay_out(&images, &img("a.svg"));
+    let report = Renderer::new()
+        .preload(&pages[0], &RenderOptions::new(20.0))
+        .unwrap();
+    assert_eq!(report.images_shrunk(), 1);
+}
+
+#[test]
+fn preload_does_not_make_an_svg_of_which_nothing_is_shown() {
+    let images = [
+        ("a.svg", CIRCLE.as_bytes().to_vec()),
+        ("b.png", noise_png(2)),
+        ("c.png", noise_png(3)),
+    ];
+    let body =
+        "<img src=\"a.svg\" style=\"width:0px;height:50px;object-fit:none\"/><img src=\"b.png\"/>";
+    let (pages, _) = lay_out(&images, body);
+    // 幅 0 の画像も表示リストには入り、切り抜きが空になる。
+    assert_eq!(images_of(&pages[0]), 2);
+    let (after, _) = lay_out(&images, &[img("c.png"), img("b.png")].concat());
+    let options = RendererOptions::new().with_decode_budget(1);
+    let mut renderer = Renderer::with_options(options);
+    let scale = RenderOptions::new(1.0);
+    renderer.preload(&pages[0], &scale).unwrap();
+    // 予算 1 の先読みは 1 枚だけ作るので、b があれば、何も見えない SVG は作っていない。
+    assert_eq!(
+        draw(&mut renderer, &after[0]).report().images_not_drawn(),
+        0
+    );
+}

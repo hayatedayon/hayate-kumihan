@@ -13,6 +13,7 @@ use crate::html::{is_blank_line_block, ElemId, ElemTable, Inline};
 use crate::location::{BookPosition, CharOffset};
 use crate::reading::SpreadDirection;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 const MAX_CATALOG_ITEMS: usize = 100_000;
 
@@ -491,6 +492,38 @@ pub struct ChapterImage {
     /// `alt` text as written (empty when absent — itself an
     /// accessibility signal hosts may surface).
     pub alt: String,
+    /// この章の画像と `<svg>` の中で何番目か。中身を引くときに使う。
+    nth: usize,
+}
+
+impl ChapterImage {
+    /// The bytes of the image, as `book` has them: the file of
+    /// [`ImageSource::Book`], the decoded content of a `data:` URL, or the
+    /// markup of an SVG written in the chapter. `book` must be the one the
+    /// list was made from. `None` for a URL outside the book, which is never
+    /// fetched, and when there is nothing to read. The bytes may not be a
+    /// usable image.
+    pub fn bytes(&self, book: &Book) -> Option<Arc<[u8]>> {
+        crate::book::guarded_default(|| match &self.source {
+            ImageSource::Book(name) => book.image(name),
+            ImageSource::External(_) => None,
+            ImageSource::Data | ImageSource::InlineSvg => {
+                let chapter = book.chapters.get(self.at.chapter_index)?;
+                let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
+                let inline = parsed
+                    .blocks
+                    .iter()
+                    .flat_map(|block| &block.inlines)
+                    .filter(|inline| matches!(inline, Inline::Image { .. } | Inline::Svg { .. }))
+                    .nth(self.nth)?;
+                match inline {
+                    Inline::Image { src, .. } => crate::data_url::decode(src).map(Arc::from),
+                    Inline::Svg { markup, .. } => Some(Arc::from(markup.as_bytes())),
+                    _ => None,
+                }
+            }
+        })
+    }
 }
 
 /// Where an image of a chapter comes from.
@@ -501,7 +534,7 @@ pub enum ImageSource {
     Book(String),
     /// A URL that points outside the book, as written. It is never fetched.
     External(String),
-    /// A `data:` URL.
+    /// A `data:` URL. [`ChapterImage::bytes`] gives what it holds.
     Data,
     /// SVG written in the chapter itself.
     InlineSvg,
@@ -513,18 +546,25 @@ pub fn book_images(book: &Book) -> Vec<ChapterImage> {
         let mut out = Vec::new();
         for (chapter_index, chapter) in book.chapters.iter().enumerate() {
             let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
+            let mut nth = 0;
             for block in &parsed.blocks {
                 for inline in &block.inlines {
                     match inline {
                         Inline::Image {
                             src,
                             outside,
+                            deferred,
                             alt,
                             char_offset,
                             ..
                         } => out.push(ChapterImage {
                             at: BookPosition::new(chapter_index, CharOffset::new(*char_offset)),
-                            source: if !*outside {
+                            source: if let Some(name) = deferred
+                                .as_deref()
+                                .filter(|name| book.images.contains_key(*name))
+                            {
+                                ImageSource::Book(name.to_string())
+                            } else if !*outside {
                                 ImageSource::Book(src.clone())
                             } else if crate::book::is_data_url(src) {
                                 ImageSource::Data
@@ -532,13 +572,18 @@ pub fn book_images(book: &Book) -> Vec<ChapterImage> {
                                 ImageSource::External(src.clone())
                             },
                             alt: alt.clone(),
+                            nth,
                         }),
                         Inline::Svg { char_offset, .. } => out.push(ChapterImage {
                             at: BookPosition::new(chapter_index, CharOffset::new(*char_offset)),
                             source: ImageSource::InlineSvg,
                             alt: String::new(),
+                            nth,
                         }),
                         _ => {}
+                    }
+                    if matches!(inline, Inline::Image { .. } | Inline::Svg { .. }) {
+                        nth += 1;
                     }
                     if out.len() >= MAX_CATALOG_ITEMS {
                         return out;

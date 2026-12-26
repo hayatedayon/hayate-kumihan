@@ -1980,9 +1980,6 @@ struct ImageSource {
     /// 本の中の画像の名前。
     href: Option<Arc<str>>,
     data: ImageData,
-    /// 本の中身でなく、この画像のために作った写しのバイト数（`data:` の URL を展開したもの）。
-    /// SVG が中に持つ写しは数えに含まない。
-    copied: usize,
 }
 
 /// 画素の持ち方。
@@ -2049,7 +2046,6 @@ impl ImageHandle {
                 height,
                 href: href.map(Arc::from),
                 data: ImageData::Encoded(bytes, orientation),
-                copied: 0,
             }),
         })
     }
@@ -2065,7 +2061,6 @@ impl ImageHandle {
                 height,
                 href: href.map(Arc::from),
                 data: ImageData::Svg(Box::new(svg), picture),
-                copied: 0,
             }),
         }
     }
@@ -2079,7 +2074,6 @@ impl ImageHandle {
                 height: pixels.height,
                 href: href.map(Arc::from),
                 data: ImageData::Decoded(pixels),
-                copied: 0,
             }),
         }
     }
@@ -2100,15 +2094,6 @@ impl ImageHandle {
             ImageData::Svg(svg, _) => svg.refused_names(),
             _ => &[],
         }
-    }
-
-    /// 中身の `length` バイトが、本の中身でなく作った写しであることを控える。
-    /// 作ったばかりの handle に呼ぶ。
-    pub(crate) fn mark_copy(mut self, length: usize) -> Self {
-        if let Some(source) = Arc::get_mut(&mut self.inner) {
-            source.copied = length;
-        }
-        self
     }
 
     /// Width of the image in pixels (for an SVG, its intrinsic size, capped at
@@ -2216,11 +2201,10 @@ impl ImageHandle {
 
     /// The bytes this handle keeps that are not those of a file of the book.
     pub(crate) fn copied_bytes(&self) -> usize {
-        let inside = match &self.inner.data {
+        match &self.inner.data {
             ImageData::Svg(svg, _) => svg.copied_bytes(),
             _ => 0,
-        };
-        self.inner.copied.saturating_add(inside)
+        }
     }
 
     /// The pixels, at the size of the image.

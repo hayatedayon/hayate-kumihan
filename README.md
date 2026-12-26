@@ -39,6 +39,10 @@ DRM のある本は、復号せずにエラーにします。
 CBR と DjVu は開けず、対応していない形式のエラーにします。
 EPUB などの中の AVIF の画像は、大きさだけを読み、描きません。
 `<img>` の行き先が `http:`・`file:`・`tel:` などの知っているスキームか `//` で始まると、本の外の URL として扱い、本に同じ名前のファイルがあっても描きません。
+`<img>` や CSS の背景などでは、`data:` の URL で書いた画像も、本のファイルの画像と同じ形式と上限で描きます。
+1 つの本の `data:` の画像は展開した大きさの合計が 256 MiB までで、超えた画像は描かず `warnings` で知らせます。
+`<img>` の `src` が `data:` の URL で、`data-src` が本の中の画像を指すときは、`data-src` の画像を描きます。
+`book_images` が返す画像の中身は、`ChapterImage::bytes` で取り出せます。
 使えない画像があるときは、組んだ結果の `warnings` に `ImageUnreadable` が入ります。
 上限を超えた SVG を描かないときは `LimitReached(Limit::Svg)`、字だけを描かないときは `LimitReached(Limit::SvgText)` が `warnings` に入ります。
 

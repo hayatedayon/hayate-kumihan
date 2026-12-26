@@ -58,6 +58,9 @@ pub enum Inline {
         /// 本の外を指す URL か（`data:` を含む）。書かれたままの `src` を解析のときに 1 度だけ
         /// 見て決める。印があれば、同じ名前のファイルが本にあっても読まない。
         outside: bool,
+        /// `src` が `data:` のときの `data-src` の本の中の名前。本にこの画像があれば、こちらを使う
+        /// （小さい仮の画像を置いて、読み込みを遅らせる書き方）。
+        deferred: Option<Box<str>>,
         alt: String,
         ctx: InlineContext,
         char_offset: usize,

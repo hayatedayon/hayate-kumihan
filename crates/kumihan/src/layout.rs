@@ -4313,7 +4313,11 @@ fn resolve_image_url(
     book: &Book,
     cache: &mut ImageCache,
 ) -> Option<ImageHandle> {
-    let url = &url.to_string();
+    let url = &if crate::book::is_data_url(url) {
+        book.data_images.add(url)
+    } else {
+        url.to_string()
+    };
     // 向きを変えて置いた画像は、別に覚える。
     let key = if from_image {
         url.clone()
@@ -4323,23 +4327,7 @@ fn resolve_image_url(
     if let Some(cached) = cache.found.get(&key) {
         return cached.clone();
     }
-    let decoded = if let Some(data) = url.strip_prefix("data:") {
-        // data:[<mediatype>][;base64],<data>
-        let (meta, payload) = data.split_once(',')?;
-        let bytes = if meta.ends_with(";base64") {
-            base64_decode(payload)
-        } else {
-            Some(payload.as_bytes().to_vec())
-        };
-        bytes.and_then(|bytes| {
-            // 展開した中身は本の持つ物でなく、組んだ結果に残る写し。
-            let length = bytes.len();
-            let _watch = crate::cancel::watch(cache.shared.cancel.as_ref());
-            let handle = image_handle(bytes.into(), None, from_image, None)
-                .map(|image| image.mark_copy(length));
-            cache.note_unreadable(handle, "a data: image")
-        })
-    } else if url.contains("://") {
+    let decoded = if url.contains("://") {
         None
     } else {
         // Match by full path or basename (CSS url() is relative
@@ -4354,6 +4342,10 @@ fn resolve_image_url(
                 .min()?;
             cache.bytes(book, name).map(|b| (b, name))
         });
+        // `data:` の画像は、書いた所に中身があるので、展開できなければ知らせる。
+        if found.is_none() && crate::book::is_data_url(url) && !cache.shared.cancelled() {
+            cache.reads.borrow_mut().unreadable_image("a data: image");
+        }
         found.and_then(|(bytes, name)| {
             let _watch = crate::cancel::watch(cache.shared.cancel.as_ref());
             let handle = image_handle(bytes, Some(name), from_image, None);
@@ -4362,29 +4354,6 @@ fn resolve_image_url(
     };
     cache.found.insert(key, decoded.clone());
     decoded
-}
-
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::new();
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for c in input.bytes() {
-        if c == b'=' || c.is_ascii_whitespace() {
-            continue;
-        }
-        let value = TABLE.iter().position(|&t| t == c)? as u32;
-        acc = (acc << 6) | value;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-        if out.len() > 64 * 1024 * 1024 {
-            return None;
-        }
-    }
-    Some(out)
 }
 
 /// Most display items one layout call may produce (all chapters
@@ -4410,8 +4379,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// 組版 1 回の結果が持つ、本の中身でない画像の写し（展開した SVGZ、本文の `<svg>`、`data:` の
-/// 画像、SVG の中の向けた写真）の合計の上限。
+/// 組版 1 回の結果が持つ、本の中身でない画像の写し（展開した SVGZ、本文の `<svg>`、
+/// SVG の中の向けた写真）の合計の上限。
 pub(crate) const MAX_COPY_BYTES: usize = 256 * 1024 * 1024;
 
 /// 組版の上限。製品は [`Default`] の値で組み、テストは小さい値に差し替える。
@@ -4774,6 +4743,12 @@ impl<'a> ImageCache<'a> {
         name: &str,
     ) -> Option<ImageHandle> {
         // 写しを持つ画像は、本の中身と別に残るので、組版 1 回の合計に上限を置く。
+        // `data:` の名前は知らせに出さない。
+        let name = if crate::book::is_data_url(name) {
+            "a data: image"
+        } else {
+            name
+        };
         let handle = handle.and_then(|image| {
             if self.shared.keep_copy(image.copied_bytes()) {
                 Ok(image)
@@ -7293,18 +7268,29 @@ fn chapter_segments(
                     }
                 }
                 Inline::Image { .. } | Inline::Svg { .. } => {
-                    let (src, outside, alt, ctx) = match inline {
+                    let (src, outside, deferred, alt, ctx) = match inline {
                         Inline::Image {
                             src,
                             outside,
+                            deferred,
                             alt,
                             ctx,
                             ..
-                        } => (src, *outside, alt.clone(), ctx),
-                        Inline::Svg { markup, ctx, .. } => (markup, false, String::new(), ctx),
+                        } => (src, *outside, deferred.as_deref(), alt.clone(), ctx),
+                        Inline::Svg { markup, ctx, .. } => {
+                            (markup, false, None, String::new(), ctx)
+                        }
                         _ => unreachable!(),
                     };
                     let is_svg_markup = matches!(inline, Inline::Svg { .. });
+                    let shown;
+                    let (src, outside) = match book.shown_image(src, outside, deferred) {
+                        Some(name) => {
+                            shown = name;
+                            (&shown, false)
+                        }
+                        None => (src, outside),
+                    };
                     let chapter_href = book
                         .chapter_ref(chapter)
                         .map(|c| c.href())
@@ -12199,6 +12185,9 @@ fn layout_chapters_inner(
                 .clone()
         });
         let active_sheet = chapter_sheet.as_deref().unwrap_or(css);
+        for (name, url) in &active_sheet.data_urls {
+            book.data_images.add_named(name, url);
+        }
         if run.shared.cancelled() {
             break;
         }

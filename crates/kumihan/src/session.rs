@@ -4171,54 +4171,6 @@ mod tests {
     }
 
     #[test]
-    fn data_images_past_the_limit_of_a_layout_are_told_and_left_out() {
-        let png = |gray: u8| {
-            let mut png = Vec::new();
-            image::RgbaImage::from_pixel(8, 8, image::Rgba([gray, gray, gray, 255]))
-                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-                .unwrap();
-            png
-        };
-        let url = |bytes: &[u8]| {
-            const TABLE: &[u8] =
-                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            let mut out = String::new();
-            for chunk in bytes.chunks(3) {
-                let n = chunk
-                    .iter()
-                    .enumerate()
-                    .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
-                for i in 0..4 {
-                    if i <= chunk.len() {
-                        out.push(TABLE[(n >> (18 - 6 * i)) as usize & 63] as char);
-                    } else {
-                        out.push('=');
-                    }
-                }
-            }
-            format!("data:image/png;base64,{out}")
-        };
-        let (a, b) = (png(10), png(200));
-        let html = format!(
-            "<div style=\"background-image:url({})\">一</div><div style=\"background-image:url({})\">二</div>",
-            url(&a),
-            url(&b)
-        );
-        let book = book_with_resources("data-copies", &html, "");
-        let engine = Engine::new();
-        let mut session = engine.session(book).unwrap();
-        let all = session.layout_chapter(0, &settings()).unwrap();
-        assert!(all.warnings.is_empty(), "{:?}", all.warnings);
-
-        // 1 つ分しか残らないので、後の 1 つは置かずに知らせる。
-        layout::TEST_COPY_BYTES.set(Some(a.len() + 1));
-        let limited = session.layout_chapter(0, &settings()).unwrap();
-        layout::TEST_COPY_BYTES.set(None);
-        let kinds: Vec<_> = limited.warnings.iter().map(|w| w.kind).collect();
-        assert_eq!(kinds, [LayoutWarningKind::ImageUnreadable]);
-    }
-
-    #[test]
     fn an_img_that_the_book_does_not_hold_is_told_by_its_name() {
         let html = "<p>本文</p><img src=\"nowhere.png\" alt=\"無い絵\">\
             <img src=\"nowhere.png\"><img src=\"https://example.com/a.png\">\
@@ -4244,6 +4196,211 @@ mod tests {
         assert!(told[0].contains("a data: image"), "{told:?}");
         assert!(told[1].contains("https://example.com/a.png"), "{told:?}");
         assert!(told[2].contains("nowhere.png"), "{told:?}");
+    }
+
+    #[cfg(feature = "svg")]
+    #[test]
+    fn a_data_image_is_drawn_wherever_a_file_is() {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 10, 10, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        // base64 を作る代わりに、全部の byte を `%` で書く。
+        let percent: String = png.iter().map(|b| format!("%{b:02X}")).collect();
+        let raster = format!("data:image/png,{percent}");
+        let wrong_type = format!("data:text/plain,{percent}");
+        let svg = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='8' \
+            height='8'><rect width='8' height='8' transform='scale(1)'/></svg>";
+        let box_ = "width:40px;height:40px";
+        let cases = [
+            ("img", format!("<img src=\"{raster}\">"), String::new()),
+            (
+                "wrong type",
+                format!("<img src=\"{wrong_type}\">"),
+                String::new(),
+            ),
+            (
+                "srcset",
+                format!("<img srcset=\"{raster} 1x\">"),
+                String::new(),
+            ),
+            (
+                "picture",
+                format!("<picture><source srcset=\"{raster}\"><img src=\"\"></picture>"),
+                String::new(),
+            ),
+            (
+                "svg img",
+                format!("<img src=\"{}\">", svg.replace('<', "&lt;")),
+                String::new(),
+            ),
+            (
+                "svg image",
+                format!(
+                    "<svg width=\"40\" height=\"40\"><image href=\"{raster}\" width=\"40\" \
+                     height=\"40\"/></svg>"
+                ),
+                String::new(),
+            ),
+            (
+                "background",
+                "<div class=\"b\">背景</div>".to_string(),
+                format!(".b {{ {box_}; background-image: url({raster}) }}"),
+            ),
+            (
+                "svg background",
+                "<div class=\"b\">背景</div>".to_string(),
+                format!(".b {{ {box_}; background: url(\"{svg}\") no-repeat }}"),
+            ),
+            (
+                "inline style",
+                format!("<div style=\"{box_};background-image:url({raster})\">背景</div>"),
+                String::new(),
+            ),
+            (
+                "custom property",
+                "<div class=\"b\">背景</div>".to_string(),
+                format!(".b {{ {box_}; --a: url({raster}); background-image: var(--a) }}"),
+            ),
+            (
+                "border",
+                "<div class=\"b\">枠</div>".to_string(),
+                format!(".b {{ border: 8px solid; border-image: url({raster}) 2 }}"),
+            ),
+            (
+                "list",
+                "<ul class=\"b\"><li>項目</li></ul>".to_string(),
+                format!(".b li {{ list-style-image: url({raster}) }}"),
+            ),
+        ];
+        for (name, body, css) in cases {
+            let mut book = faulty_chapters(name);
+            book.chapters[0].xhtml = format!("<html><body>{body}</body></html>");
+            book.css = css;
+            let layout = Engine::new()
+                .session(book)
+                .unwrap()
+                .layout_chapter(0, &settings())
+                .unwrap();
+            assert!(layout.warnings.is_empty(), "{name}: {:?}", layout.warnings);
+            let images: Vec<_> = layout
+                .pages
+                .iter()
+                .flat_map(|page| page.items())
+                .filter_map(|item| match item {
+                    crate::display::DisplayItem::Image(image) => Some(image),
+                    _ => None,
+                })
+                .collect();
+            assert!(!images.is_empty(), "{name}");
+            for image in images {
+                let href = image.href().unwrap_or("");
+                assert!(href.len() < 60, "{name}: {}", href.len());
+            }
+        }
+    }
+
+    #[test]
+    fn data_src_is_used_over_a_data_placeholder_when_the_book_has_it() {
+        for (name, html, warned) in [
+            (
+                "later",
+                "<img src=\"data:,x\" data-src=\"fault-later.png\">",
+                0,
+            ),
+            (
+                "absent",
+                "<img src=\"data:,x\" data-src=\"nowhere.png\">",
+                1,
+            ),
+            (
+                "outside",
+                "<img src=\"data:,x\" data-src=\"https://example.com/a.png\">",
+                1,
+            ),
+        ] {
+            let book = book_with_resources(name, html, "");
+            let sources: Vec<_> = crate::contents::book_images(&book)
+                .into_iter()
+                .map(|image| image.source)
+                .collect();
+            let expected = if warned == 0 {
+                crate::contents::ImageSource::Book(format!("fault-{name}.png"))
+            } else {
+                crate::contents::ImageSource::Data
+            };
+            assert_eq!(sources, [expected], "{name}");
+            let layout = Engine::new()
+                .session(book)
+                .unwrap()
+                .layout_chapter(0, &settings())
+                .unwrap();
+            assert_eq!(
+                layout.warnings.len(),
+                warned,
+                "{name}: {:?}",
+                layout.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn the_content_of_a_data_image_and_of_a_chapter_svg_can_be_taken_out() {
+        let book = book_with_resources(
+            "data-bytes",
+            "<p><img src=\"data:image/gif,GIF89a%00\"><img src=\"https://example.com/a.png\">\
+             <svg width=\"1\" height=\"1\"></svg><img src=\"DATA:;base64,aGVsbG8=\"></p>",
+            "",
+        );
+        let found: Vec<_> = crate::contents::book_images(&book)
+            .iter()
+            .map(|image| image.bytes(&book).map(|bytes| bytes.to_vec()))
+            .collect();
+        assert_eq!(found.len(), 4, "{found:?}");
+        assert_eq!(found[0].as_deref(), Some(&b"GIF89a\0"[..]));
+        assert_eq!(found[1], None);
+        assert!(found[2]
+            .as_ref()
+            .is_some_and(|svg| svg.starts_with(b"<svg")));
+        assert_eq!(found[3].as_deref(), Some(&b"hello"[..]));
+    }
+
+    #[test]
+    fn a_data_image_that_cannot_be_read_is_told_once_without_its_content() {
+        let book = book_with_resources(
+            "data-broken",
+            "<p><img src=\"data:image/png;base64,!!!SECRET\"><img src=\"data:,SECRET\">\
+             <img src=\"data:,SECRET2\"></p>",
+            "",
+        );
+        let layout = Engine::new()
+            .session(book)
+            .unwrap()
+            .layout_chapter(0, &settings())
+            .unwrap();
+        assert_eq!(layout.warnings.len(), 1, "{:?}", layout.warnings);
+        let message = &layout.warnings[0].message;
+        assert!(message.contains("a data: image"), "{message}");
+        assert!(
+            !message.contains("SECRET") && !message.contains("sha1"),
+            "{message}"
+        );
+
+        let book = book_with_resources(
+            "data-broken-css",
+            "<div class=\"b\">背景</div>",
+            ".b { background-image: url(data:image/png;base64,!!!SECRET) }",
+        );
+        let layout = Engine::new()
+            .session(book)
+            .unwrap()
+            .layout_chapter(0, &settings())
+            .unwrap();
+        let told: Vec<_> = layout.warnings.iter().map(|w| w.message.as_str()).collect();
+        assert_eq!(
+            told,
+            ["chapter 0: a data: image cannot be used as an image"]
+        );
     }
 
     #[test]

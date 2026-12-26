@@ -564,8 +564,9 @@ contents::BookLink | struct [non_exhaustive] | { at: BookPosition, target: Optio
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 contents::BookStats | struct [non_exhaustive] | { chapters: Vec<ChapterStats>, total_chars: usize, total_chars_all: usize, total_images: usize, total_links: usize, toc_entries: usize, estimated_minutes: f32 }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
-contents::ChapterImage | struct [non_exhaustive] | { at: BookPosition, source: ImageSource, alt: String }
+contents::ChapterImage | struct [non_exhaustive] | { at: BookPosition, source: ImageSource, alt: String ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    .bytes:fn(self: &Self, book: &Book) -> Option<Arc<[u8]>>
 contents::ChapterStats | struct [non_exhaustive] | { chapter_index: usize, href: String, linear: bool, chars: usize, images: usize, links: usize }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
 contents::DEFAULT_CHARS_PER_MINUTE | constant | f32

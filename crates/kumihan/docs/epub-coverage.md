@@ -60,7 +60,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | 見出し・段落・リスト・引用・表 | 対応済み | colspan/rowspan、セル幅配分、罫線 |
 | ルビ（rt/rp、左ルビ） | 対応済み | `rb`/`rtc`も処理（第2注釈は本文・検索を汚さない）。`ruby-overhang: none`は注釈を親文字幅へ圧縮。親文字より長い読みは隣のかなに掛けて組み、漢字と隣の読みには掛けず、行頭と行末では行の外の字にも掛けない。`rt`・`rp`・`rb`・`rtc` の閉じタグは省けて、`</ruby>` の無いルビは、次の塊が始まる所か、外側の要素を閉じる所で閉じる。ページの上の点から字を調べると、読みの上の点には、`rt` がいくつあっても `rt` ごとに分けず、その `ruby` の親文字の全体を返す |
 | 脚注（noteref/footnote/aside） | 対応済み | ポップアップ用本文取得 |
-| 画像（img/image、picture内img） | 対応済み | alt保持、拡大支援、float回り込み。文字のある段落の中の、floatのない1行に収まる画像は、行の中の字と字の間に置く。`srcset`（w/x記述子）と`picture/source`選択に対応 |
+| 画像（img/image、picture内img） | 対応済み | alt保持、拡大支援、float回り込み。文字のある段落の中の、floatのない1行に収まる画像は、行の中の字と字の間に置く。`srcset`（w/x記述子）と`picture/source`選択に対応。`data:` の URL で書いた画像も、本のファイルの画像と同じ形式で描く。`<img>` の `src` が `data:` の URL で、`data-src` が本の中の画像を指すときは、`data-src` の画像を描く。 |
 | インラインSVG・SVG内文字 | 対応済み | 入れ子含む。`<svg>` の中の `<image>` は、本の中の JPEG・PNG・GIF・WebP と `data:` の画像を描き、1 つの `<svg>` に 16 枚まで |
 | MathML | 対応済み | 扱いの詳細は下の「MathML の対応」 |
 | figure/figcaption、details/summary | 対応済み | |

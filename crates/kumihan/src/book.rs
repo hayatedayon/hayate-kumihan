@@ -261,6 +261,8 @@ pub struct Book {
     /// reads them through [`Book::image`] so the book stays free to load
     /// them lazily.
     pub(crate) images: HashMap<String, Arc<[u8]>>,
+    /// Images written as `data:` URLs, decoded as they are asked for.
+    pub(crate) data_images: crate::data_url::DataImages,
     /// Table of contents from the EPUB 3 nav document, falling back to
     /// the EPUB 2 NCX. Empty when the book declares neither.
     pub toc: Vec<TocEntry>,
@@ -422,6 +424,7 @@ impl BookParts {
             chapter_css,
             fonts,
             images,
+            data_images: Default::default(),
             toc,
             metadata,
             cover,
@@ -1311,7 +1314,26 @@ impl Book {
     /// path such as `OEBPS/img/a.png`). Cloning is cheap: the bytes are
     /// shared with the book.
     pub fn image(&self, href: &str) -> Option<Arc<[u8]>> {
+        if crate::data_url::is_name(href) {
+            if let Some(bytes) = self.data_images.get(href) {
+                return Some(bytes);
+            }
+        }
         self.images.get(href).cloned()
+    }
+
+    /// `<img>` の行き先のうち、本の画像として読む名前。`data-src` が本の画像を指せばそれ、
+    /// `data:` の URL ならそれに付けた名前。どちらでもなければ `None`（書かれた行き先のまま）。
+    pub(crate) fn shown_image(
+        &self,
+        src: &str,
+        outside: bool,
+        deferred: Option<&str>,
+    ) -> Option<String> {
+        if let Some(name) = deferred.filter(|name| self.images.contains_key(*name)) {
+            return Some(name.to_string());
+        }
+        (outside && is_data_url(src)).then(|| self.data_images.add(src))
     }
 
     /// The archive paths of the book's images, sorted.
@@ -2093,29 +2115,23 @@ pub(crate) fn normalize_str(path: &str) -> String {
 /// tab/newline/carriage-return removed anywhere, lowercased.
 /// `None` for relative references.
 pub(crate) fn url_scheme(href: &str) -> Option<String> {
-    let stripped: String = href
+    // `:` までだけを読む。`data:` の URL は長いので、全体を写さない。
+    let mut chars = href
         .trim_start_matches(|c: char| (c as u32) <= 0x20)
         .chars()
-        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
-        .collect();
-    let colon = stripped.find(':')?;
-    let scheme = &stripped[..colon];
-    if scheme.is_empty()
-        || !scheme
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic())
-        || !scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
-        return None;
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'));
+    let first = chars.next().filter(char::is_ascii_alphabetic)?;
+    let mut scheme = String::from(first.to_ascii_lowercase());
+    for c in chars {
+        if c == ':' {
+            return Some(scheme);
+        }
+        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+            return None;
+        }
+        scheme.push(c.to_ascii_lowercase());
     }
-    // A colon after a path separator is not a scheme.
-    if stripped[..colon].contains(['/', '?', '#']) {
-        return None;
-    }
-    Some(scheme.to_ascii_lowercase())
+    None
 }
 
 /// Schemes a link may carry out of the book. Everything else

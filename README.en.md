@@ -39,6 +39,10 @@ A book with DRM is rejected with an error, without being decrypted.
 CBR and DjVu cannot be opened, and a file of either kind is rejected with an unsupported-format error.
 An AVIF image inside an EPUB or another book is read only for its dimensions and is not drawn.
 An `<img>` source that starts with `//` or a known scheme such as `http:`, `file:` or `tel:` is treated as a URL outside the book and is not drawn, even when the book has a file of that name.
+An image written as a `data:` URL, in `<img>`, a CSS background and elsewhere, is drawn in the same formats and under the same limits as a file of the book.
+The `data:` images of one book may take up to 256 MiB once decoded, and an image over that is not drawn and is reported in `warnings`.
+When the `src` of an `<img>` is a `data:` URL and its `data-src` names an image in the book, the image of `data-src` is drawn.
+`ChapterImage::bytes` gives the content of an image that `book_images` lists.
 When an image cannot be used, the `warnings` of the layout hold `ImageUnreadable`.
 When an SVG is left out because it is over a limit, `warnings` holds `LimitReached(Limit::Svg)`; when only its text is left out, it holds `LimitReached(Limit::SvgText)`.
 
