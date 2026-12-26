@@ -90,6 +90,8 @@ If you write your own renderer, make the pixels of an SVG by passing the size on
 `ImageHandle::decode` of a raster image of a book also makes the pixels on every call, so keep them in the same way.
 The pixels you get may be smaller than the size you asked for, so read their width and height.
 The reference renderer keeps the pixels; empty them with `clear_image_cache` when you close a book.
+Call `preload` to make the images of the next page before it is drawn.
+To make them on another thread without making the drawing wait, call `plan_preload`, `PreloadPlan::decode` and `keep_preloaded` in turn.
 An image left out because of the limit of one drawing may appear in the next one.
 An SVG with many shapes or characters can also be put off to the next drawing by this limit.
 SVG pixels are kept for each size, so stretch the previous picture while the reader is pinch-zooming.

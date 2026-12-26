@@ -4850,6 +4850,31 @@ mod tests {
         }
     }
 
+    /// 番号はファイルを全部読むので、聞かれるまで作らない。
+    #[test]
+    fn laying_out_does_not_make_the_id_of_an_image() {
+        let body = "<p><img src=\"fault-lazy-id.png\" alt=\"図\"/></p>\
+                    <p class=\"b\">背景</p>";
+        let css = ".b { background-image: url(fault-lazy-id.png) }";
+        let book = book_with_resources("lazy-id", body, css);
+        let layout = Engine::new()
+            .session(book)
+            .unwrap()
+            .layout_chapter(0, &settings())
+            .unwrap();
+        let images: Vec<_> = layout
+            .pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter_map(|item| match item {
+                crate::display::DisplayItem::Image(placed) => Some(&placed.image),
+                _ => None,
+            })
+            .collect();
+        assert!(!images.is_empty());
+        assert!(images.iter().all(|image| !image.has_made_its_id()));
+    }
+
     #[test]
     fn an_image_without_a_source_is_not_warned_about() {
         // SVG を描く機能が無ければ、章の中の SVG は使えない画像として知らせる。

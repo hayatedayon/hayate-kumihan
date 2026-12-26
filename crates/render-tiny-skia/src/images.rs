@@ -1,40 +1,74 @@
 //! 画像の画素の覚え。組んだページは画像のファイルを持つだけなので、描くときに画素にする。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use hayate_kumihan::display::{DecodedImage, ImageHandle, ImageId};
 use hayate_kumihan::ErrorKind;
 
-/// 覚えの見出し。SVG は描く大きさごとの絵で、ほかの画像は大きさを 0 とする。
-type Key = (ImageId, u32, u32);
+/// 覚えの中身が入れ替わるたびの番号。別の覚えや、忘れる前の計画の画素を入れないためのもの。
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn next_epoch() -> u64 {
+    EPOCH.fetch_add(1, Ordering::Relaxed)
+}
+
+/// 覚えの見出し（画像の目印と大きさ）。SVG は描く大きさごとの絵で、ほかの画像は大きさを 0 とする。
+pub(crate) type Key = (u64, u32, u32);
 
 /// 覚えておく失敗の数の上限。超えたら忘れて、次に出たときにもう一度試す。
 const MAX_REMEMBERED_FAILURES: usize = 4096;
+
+/// 1 つの見出しに覚える画素と失敗の数。目印が同じ別の画像が、席を奪い合わないように。
+/// 同じ目印の画像が 5 枚以上あるページは、また取り合う（そう作った本だけ）。
+const SLOTS: usize = 4;
+
+/// ページをめくったと分かるように覚える、先読みの計画の数と、1 計画の見出しの数の上限。
+const PLANS_REMEMBERED: usize = 4;
+const KEYS_PER_PLAN: usize = 4096;
+
+/// 先読みの計画に入っていた画像の見出し（作らなかった物も含む）。
+struct Planned {
+    number: u64,
+    keys: HashSet<Key>,
+}
 
 struct Entry {
     /// 画素を作った画像。指紋が同じ別の画像には、この画素を出さない。
     image: ImageHandle,
     pixels: Arc<DecodedImage>,
     used_at: u64,
+    /// 次のページの分として先読みして、まだ描いていない。
+    pending: bool,
 }
 
 pub(crate) struct ImageCache {
     /// 覚えておく画素の量の上限（バイト）。
     limit: u64,
     held: u64,
-    entries: HashMap<Key, Entry>,
+    entries: HashMap<Key, Vec<Entry>>,
     /// 使った順（古いものが先）。
     order: BTreeMap<u64, Key>,
     clock: u64,
     /// 最後の描画が始まったときの時刻。これより後に使った画素は、見せているページの物。
     drawn_after: Option<u64>,
-    /// 先読みの間は、これより後に使った画素を追い出さない。描画の間は `None`。
+    /// 今のページのまとまりの、最初の描画が始まったときの時刻。
+    since: Option<u64>,
+    /// 始めた先読みの数。
+    plans: u64,
+    /// 描いた画像が入っていた計画の番号の、いちばん大きいもの。
+    turned: u64,
+    /// 最後にページをめくったと分かったときの `plans`。
+    turned_at: u64,
+    /// 新しい順で後ろの、覚えている計画。
+    planned: VecDeque<Planned>,
+    /// 先読みで画素を入れる間は、これより後に使った画素を追い出さない。ほかでは `None`。
     keep_after: Option<u64>,
-    /// 先読みの間の、追い出さない画素の量。画像ごとに覚えの全部を数え直さないように持つ。
-    kept: u64,
+    epoch: u64,
     /// 展開できなかった画像。2 度は試さない。
-    failed: HashMap<Key, (ImageHandle, ErrorKind)>,
+    failed: HashMap<Key, Vec<(ImageHandle, ErrorKind, ImageId)>>,
+    failures: usize,
     /// 1 回の描画で新しく展開してよい量（バイト）と、その残り。
     budget: u64,
     left: u64,
@@ -48,9 +82,15 @@ pub(crate) struct ImageCache {
     pub(crate) shrunk: usize,
     /// この描画で使った SVG の中の、描けなかった画像と、その SVG の名前。同じ画像は 1 つ。
     pub(crate) left_out: Vec<(ImageId, Option<String>)>,
+    /// 先読みの結果を入れる間の、残す画素の量。画素を入れるたびに数え直すと手間が
+    /// 画像の数の 2 乗になるので、1 度数えて足し引きする。`None` はまだ数えていない。
+    kept: Option<u64>,
+    /// テストで、残す量を数えるのに見た画素の数。
+    #[cfg(test)]
+    pub(crate) visited: std::cell::Cell<u64>,
     /// テストで、指紋が同じ別の画像を作るためのもの。
     #[cfg(test)]
-    forced_id: Option<ImageId>,
+    forced_id: Option<u64>,
 }
 
 impl ImageCache {
@@ -62,9 +102,15 @@ impl ImageCache {
             order: BTreeMap::new(),
             clock: 0,
             drawn_after: None,
+            since: None,
+            plans: 0,
+            turned: 0,
+            turned_at: 0,
+            planned: VecDeque::new(),
             keep_after: None,
-            kept: 0,
+            epoch: next_epoch(),
             failed: HashMap::new(),
+            failures: 0,
             budget,
             left: budget,
             failed_left: budget,
@@ -72,6 +118,9 @@ impl ImageCache {
             large_used: false,
             shrunk: 0,
             left_out: Vec::new(),
+            kept: None,
+            #[cfg(test)]
+            visited: std::cell::Cell::new(0),
             #[cfg(test)]
             forced_id: None,
         }
@@ -80,21 +129,140 @@ impl ImageCache {
     /// 1 回の描画の始まり。
     pub(crate) fn begin(&mut self) {
         self.drawn_after = Some(self.clock);
+        self.since.get_or_insert(self.clock);
         self.reset();
     }
 
-    /// 1 回の先読みの始まり。最後の描画で使った画素と、この先読みで使った画素は追い出さない。
-    pub(crate) fn begin_preload(&mut self) {
+    /// 1 回の先読みの始まり。追い出さない画素の境を返し、[`ImageCache::end_preload`] まで
+    /// それより後に使った画素を追い出さない。
+    pub(crate) fn begin_preload(&mut self) -> u64 {
         self.reset();
+        let boundary = self.protected_after();
+        self.plans += 1;
+        self.planned.push_back(Planned {
+            number: self.plans,
+            keys: HashSet::new(),
+        });
+        if self.planned.len() > PLANS_REMEMBERED {
+            self.planned.pop_front();
+        }
+        self.keep_after = Some(boundary);
+        boundary
+    }
+
+    pub(crate) fn end_preload(&mut self) {
+        self.keep_after = None;
+    }
+
+    /// 計画の結果を入れ始める。計画ごとに境が違うので、残す量は数え直す。
+    pub(crate) fn resume(&mut self) {
+        self.kept = None;
+    }
+
+    /// 今の計画に `image` を入れる。
+    pub(crate) fn plan_image(&mut self, image: &ImageHandle, size: Option<(u32, u32)>) -> Key {
+        let key = self.key(image, size);
+        if let Some(plan) = self.planned.back_mut() {
+            if plan.keys.len() < KEYS_PER_PLAN {
+                plan.keys.insert(key);
+            }
+        }
+        key
+    }
+
+    /// 今のまとまりで使っていない画像を描いた。それが計画に入っていれば、ページをめくった。
+    /// 見開きのように、間に計画を作らずに次の計画の画像を描くのは、同じページの続き。
+    fn drawn(&mut self, key: Key) {
+        let found = self
+            .planned
+            .iter()
+            .rev()
+            .find(|plan| plan.keys.contains(&key));
+        let Some(number) = found.map(|plan| plan.number) else {
+            return;
+        };
+        if number > self.turned && self.plans != self.turned_at {
+            self.since = self.drawn_after;
+            self.turned_at = self.plans;
+        }
+        self.turned = self.turned.max(number);
+    }
+
+    fn entry_at(&self, used_at: u64, key: &Key) -> Option<&Entry> {
+        let slots = self.entries.get(key)?;
+        slots.iter().find(|entry| entry.used_at == used_at)
+    }
+
+    fn remove(&mut self, key: Key, used_at: u64) {
+        self.order.remove(&used_at);
+        let Some(slots) = self.entries.get_mut(&key) else {
+            return;
+        };
+        if let Some(at) = slots.iter().position(|entry| entry.used_at == used_at) {
+            self.held -= slots.remove(at).pixels.rgba().len() as u64;
+        }
+        if slots.is_empty() {
+            self.entries.remove(&key);
+        }
+    }
+
+    /// これより後に使った画素は、見せているページの物。最後の描画の分は必ず残し、同じページの
+    /// その前の描画（見開きの片側や、窓に分けた描画）の分は、新しい物から合わせて覚えの
+    /// 半分まで残す。ページをめくったと分かるのは、計画に入っていた画像を描いたとき。半分に限る
+    /// のは、それが分からないときに、残す量が増え続けて何も作れなくならないようにするため。
+    fn protected_after(&self) -> u64 {
         // まだ描いていなければ、覚えの中はどれも先読みの画素なので、全部残す。
-        let after = self.drawn_after.unwrap_or(0);
-        self.keep_after = Some(after);
-        self.kept = self
-            .entries
-            .values()
-            .filter(|entry| entry.used_at > after)
+        let Some(last) = self.drawn_after else {
+            return 0;
+        };
+        let since = self.since.unwrap_or(last);
+        let mut held = 0_u64;
+        for (&used_at, key) in self.order.range(..=last).rev() {
+            if used_at <= since {
+                break;
+            }
+            #[cfg(test)]
+            self.visited.set(self.visited.get() + 1);
+            // まだ描いていない先読みの画素は、今のページの分に数えない。
+            let bytes = self
+                .entry_at(used_at, key)
+                .filter(|entry| !entry.pending)
+                .map_or(0, |entry| entry.pixels.rgba().len() as u64);
+            held = held.saturating_add(bytes);
+            if held > self.limit / 2 {
+                return used_at;
+            }
+        }
+        since
+    }
+
+    /// テストで、次の先読みが覚えに足せる量を見る。
+    #[cfg(test)]
+    pub(crate) fn free_for_a_preload(&self) -> u64 {
+        self.room_after(self.protected_after())
+    }
+
+    /// `boundary` より後に使った画素を残すときに、覚えに足せる量。
+    pub(crate) fn room_after(&self, boundary: u64) -> u64 {
+        let kept: u64 = self
+            .order
+            .range(boundary.saturating_add(1)..)
+            .filter_map(|(&used_at, key)| self.entry_at(used_at, key))
+            .inspect(|_| {
+                #[cfg(test)]
+                self.visited.set(self.visited.get() + 1);
+            })
             .map(|entry| entry.pixels.rgba().len() as u64)
             .sum();
+        self.limit.saturating_sub(kept)
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub(crate) fn budget(&self) -> u64 {
+        self.budget
     }
 
     fn reset(&mut self) {
@@ -104,6 +272,7 @@ impl ImageCache {
         self.large_used = false;
         self.shrunk = 0;
         self.left_out.clear();
+        self.kept = None;
     }
 
     /// 1 回の描画の終わり。覚えに入らない画像は、この描画で使わなければ手放す。
@@ -119,26 +288,19 @@ impl ImageCache {
         self.entries.clear();
         self.order.clear();
         self.failed.clear();
+        self.failures = 0;
+        self.planned.clear();
         self.large = None;
+        self.since = None;
+        self.kept = None;
+        self.turned = self.plans;
+        self.turned_at = self.plans;
+        self.epoch = next_epoch();
     }
 
     /// 先読みで画素にしても覚えに残らない画像。
     pub(crate) fn too_large_to_keep(&self, image: &ImageHandle, size: Option<(u32, u32)>) -> bool {
         bytes_of_size(image, size.filter(|_| image.is_scalable())) > self.limit
-    }
-
-    /// 先読みで、追い出さずに `image` を覚えに足せるか（もう持っている画像は足せる）。
-    pub(crate) fn has_room(&self, image: &ImageHandle, size: Option<(u32, u32)>) -> bool {
-        if self.keep_after.is_none() {
-            return true;
-        }
-        let size = size.filter(|_| image.is_scalable());
-        let (width, height) = size.unwrap_or((0, 0));
-        let held = self.entries.get(&(self.id_of(image), width, height));
-        if held.is_some_and(|entry| entry.image.same_image(image)) {
-            return true;
-        }
-        self.kept.saturating_add(bytes_of_size(image, size)) <= self.limit
     }
 
     /// `image` の画素。覚えに無ければ展開する。SVG の中の描けない画像は
@@ -150,6 +312,12 @@ impl ImageCache {
         size: Option<(u32, u32)>,
     ) -> Result<Arc<DecodedImage>, ErrorKind> {
         let pixels = self.pixels(image, size)?;
+        self.note_left_out(image, &pixels);
+        Ok(pixels)
+    }
+
+    /// `pixels`（`image` の画素）で描けなかった中の画像を控える。
+    pub(crate) fn note_left_out(&mut self, image: &ImageHandle, pixels: &DecodedImage) {
         for inner in pixels.images_left_out() {
             if !self.left_out.iter().any(|(seen, _)| *seen == inner.id) {
                 // 名前の無い中の画像は、SVG の名前で知らせる。
@@ -158,7 +326,6 @@ impl ImageCache {
                 self.left_out.push((inner.id, href));
             }
         }
-        Ok(pixels)
     }
 
     fn pixels(
@@ -171,83 +338,147 @@ impl ImageCache {
             return image.decode().map_err(|error| error.kind());
         }
         let size = size.filter(|_| image.is_scalable());
-        let (width, height) = size.unwrap_or((0, 0));
-        let key = (self.id_of(image), width, height);
-        if let Some(entry) = self.entries.get_mut(&key) {
-            if entry.image.same_image(image) {
-                if self.keep_after.is_some_and(|after| entry.used_at <= after) {
-                    self.kept += entry.pixels.rgba().len() as u64;
-                }
-                // 次からは指し先の比べで済むように、新しいほうの handle を持つ。
-                entry.image = image.clone();
-                self.clock += 1;
-                self.order.remove(&entry.used_at);
-                self.order.insert(self.clock, key);
-                entry.used_at = self.clock;
-                return Ok(Arc::clone(&entry.pixels));
-            }
+        let key = self.key(image, size);
+        if let Some(found) = self.lookup(key, image) {
+            return found.map_err(|(kind, _)| kind);
         }
-        if let Some((large_key, large, pixels)) = &mut self.large {
-            if (large_key.1, large_key.2) == (width, height) && large.same_image(image) {
-                *large = image.clone();
-                self.large_used = true;
-                return Ok(Arc::clone(pixels));
-            }
-        }
-        if let Some((failed, kind)) = self.failed.get_mut(&key) {
-            if failed.same_image(image) {
-                *failed = image.clone();
-                return Err(*kind);
-            }
-        }
-        // SVG は出来上がりの画素でなく、描く仕事の見積もりを引く。
-        let bytes = match size {
-            Some((width, height)) => image.decode_cost(width, height),
-            None => image.decode_cost(image.width(), image.height()),
-        };
-        // 予算の全部より重い画像も、まだ何も引いていなければ 1 つは試す。そうしないと、
-        // いつまでも描かれない。
-        let take = |left: u64, budget: u64| {
-            left.checked_sub(bytes)
-                .or_else(|| (left == budget && budget > 0).then_some(0))
-                .ok_or(ErrorKind::LimitExceeded)
-        };
-        let left = take(self.left, self.budget)?;
+        self.drawn(key);
+        let bytes = decode_cost(image, size);
+        let left = take(self.left, self.budget, bytes)?;
         // 失敗が分かるまでに展開の仕事を全部することがあるので、失敗の残りが足りなければ
         // 試さない（覚えもしない）。
-        let failed_left = take(self.failed_left, self.budget)?;
+        let failed_left = take(self.failed_left, self.budget, bytes)?;
         if bytes_of_size(image, size) > self.limit {
             // 2 枚の大きい画像を同時に持たないように、先に手放す。
             self.large = None;
         }
-        let decoded = match size {
-            Some((width, height)) => image.decode_at(width, height),
-            None => image.decode(),
-        };
-        match decoded {
+        match decode(image, size) {
             Ok(pixels) => {
                 self.left = left;
                 self.keep(key, image, &pixels);
                 Ok(pixels)
             }
             // 展開できなかった画像は、成功の残りでなく失敗の残りから引く。
-            Err(error) => {
+            Err(kind) => {
                 self.failed_left = failed_left;
-                if self.failed.len() >= MAX_REMEMBERED_FAILURES {
-                    self.failed.clear();
-                }
-                self.failed.insert(key, (image.clone(), error.kind()));
-                Err(error.kind())
+                self.remember_failure(key, image, kind);
+                Err(kind)
             }
         }
     }
 
-    fn id_of(&self, image: &ImageHandle) -> ImageId {
+    /// 覚えにある画素か失敗。画素は使ったことにする。失敗には、覚えたときの画像の番号を付ける。
+    pub(crate) fn lookup(
+        &mut self,
+        key: Key,
+        image: &ImageHandle,
+    ) -> Option<Result<Arc<DecodedImage>, (ErrorKind, ImageId)>> {
+        let drawing = self.keep_after.is_none();
+        let since = self.since.unwrap_or(0);
+        let slots = self.entries.get_mut(&key);
+        if let Some(entry) =
+            slots.and_then(|slots| slots.iter_mut().find(|entry| entry.image.same_image(image)))
+        {
+            // 次からは指し先の比べで済むように、新しいほうの handle を持つ。
+            entry.image = image.clone();
+            // 先読みの計画で、見せているページの物でなければ、次のページの分。
+            if self.keep_after.is_some_and(|after| entry.used_at <= after) {
+                entry.pending = true;
+            }
+            let fresh = drawing && (entry.pending || entry.used_at <= since);
+            if drawing {
+                entry.pending = false;
+            }
+            self.clock += 1;
+            self.order.remove(&entry.used_at);
+            self.order.insert(self.clock, key);
+            entry.used_at = self.clock;
+            let pixels = Arc::clone(&entry.pixels);
+            self.kept = None;
+            if fresh {
+                self.drawn(key);
+            }
+            return Some(Ok(pixels));
+        }
+        if let Some((large_key, large, pixels)) = &mut self.large {
+            if (large_key.1, large_key.2) == (key.1, key.2) && large.same_image(image) {
+                *large = image.clone();
+                self.large_used = true;
+                let pixels = Arc::clone(pixels);
+                if drawing {
+                    self.drawn(key);
+                }
+                return Some(Ok(pixels));
+            }
+        }
+        let slots = self.failed.get_mut(&key)?;
+        let (failed, kind, id) = slots
+            .iter_mut()
+            .find(|(failed, ..)| failed.same_image(image))?;
+        *failed = image.clone();
+        let found = (*kind, *id);
+        if drawing {
+            self.drawn(key);
+        }
+        Some(Err(found))
+    }
+
+    /// 先読みで覚えの外で展開した結果を入れる。`boundary` より後に使った画素は追い出さず、
+    /// 入りきらなければ捨てる。先に描画が作っていれば、それを残す。
+    pub(crate) fn put(
+        &mut self,
+        image: &ImageHandle,
+        size: Option<(u32, u32)>,
+        made: Result<&Arc<DecodedImage>, ErrorKind>,
+        boundary: u64,
+    ) {
+        let size = size.filter(|_| image.is_scalable());
+        let key = self.key(image, size);
+        match made {
+            Ok(pixels) => {
+                let held = self.entries.get(&key);
+                if held.is_some_and(|slots| slots.iter().any(|e| e.image.same_image(image))) {
+                    return;
+                }
+                self.keep_after = Some(boundary);
+                self.keep(key, image, pixels);
+                self.keep_after = None;
+                let clock = self.clock;
+                let slots = self.entries.get_mut(&key);
+                let added = slots.and_then(|slots| slots.iter_mut().find(|e| e.used_at == clock));
+                if let Some(entry) = added.filter(|entry| entry.image.same_image(image)) {
+                    entry.pending = true;
+                }
+            }
+            Err(kind) => self.remember_failure(key, image, kind),
+        }
+    }
+
+    fn remember_failure(&mut self, key: Key, image: &ImageHandle, kind: ErrorKind) {
+        if self.failures >= MAX_REMEMBERED_FAILURES {
+            self.failed.clear();
+            self.failures = 0;
+        }
+        let slots = self.failed.entry(key).or_default();
+        if slots.len() >= SLOTS {
+            slots.remove(0);
+            self.failures -= 1;
+        }
+        slots.push((image.clone(), kind, image.id()));
+        self.failures += 1;
+    }
+
+    pub(crate) fn key(&self, image: &ImageHandle, size: Option<(u32, u32)>) -> Key {
+        let (width, height) = size.filter(|_| image.is_scalable()).unwrap_or((0, 0));
+        (self.id_of(image), width, height)
+    }
+
+    fn id_of(&self, image: &ImageHandle) -> u64 {
         #[cfg(test)]
         if let Some(id) = self.forced_id {
             return id;
         }
-        image.cache_key()
+        fingerprint(image)
     }
 
     fn keep(&mut self, key: Key, image: &ImageHandle, pixels: &Arc<DecodedImage>) {
@@ -261,47 +492,113 @@ impl ImageCache {
             self.large_used = true;
             return;
         }
-        // 指紋が同じ別の画像の画素があれば、置き換える。
-        if let Some(entry) = self.entries.remove(&key) {
-            self.order.remove(&entry.used_at);
-            self.held -= entry.pixels.rgba().len() as u64;
-            if self.keep_after.is_some_and(|after| entry.used_at > after) {
-                self.kept -= entry.pixels.rgba().len() as u64;
+        // 先読みでは、残す画素を除いて全部出しても入らなければ、何も追い出さない。
+        // 目印が同じ別の画像で席が埋まっていれば、いちばん古い物と入れ替える。
+        let crowded = self
+            .entries
+            .get(&key)
+            .filter(|slots| slots.len() >= SLOTS)
+            .and_then(|slots| slots.iter().map(|entry| entry.used_at).min());
+        // 入れた画素は境より後に使ったことになるので、残す量に足す。
+        // 先読みでは、残す画素を除いて全部出しても入らなければ、何も追い出さない。
+        if let Some(after) = self.keep_after {
+            if crowded.is_some_and(|used_at| used_at > after) {
+                return;
             }
+            let kept = match self.kept {
+                Some(kept) => kept,
+                None => self.limit - self.room_after(after),
+            };
+            if kept.saturating_add(bytes) > self.limit {
+                return;
+            }
+            self.kept = Some(kept + bytes);
+        }
+        if let Some(used_at) = crowded {
+            self.remove(key, used_at);
         }
         while self.held + bytes > self.limit {
-            let Some((&used_at, _)) = self.order.first_key_value() else {
+            let Some((&used_at, &oldest)) = self.order.first_key_value() else {
                 break;
             };
             if self.keep_after.is_some_and(|after| used_at > after) {
                 return;
             }
-            let Some((_, oldest)) = self.order.pop_first() else {
-                break;
-            };
-            if let Some(entry) = self.entries.remove(&oldest) {
-                self.held -= entry.pixels.rgba().len() as u64;
-            }
-        }
-        if self.keep_after.is_some() {
-            self.kept += bytes;
+            self.remove(oldest, used_at);
         }
         self.clock += 1;
         self.held += bytes;
         self.order.insert(self.clock, key);
-        self.entries.insert(
-            key,
-            Entry {
-                image: image.clone(),
-                pixels: Arc::clone(pixels),
-                used_at: self.clock,
-            },
-        );
+        self.entries.entry(key).or_default().push(Entry {
+            image: image.clone(),
+            pixels: Arc::clone(pixels),
+            used_at: self.clock,
+            pending: false,
+        });
     }
 }
 
+/// 覚えの見出しに使う目印。[`ImageHandle::id`] はラスター画像の中身を全部読むので、描画器の
+/// 錠の中で呼ばないように、長さと所々のバイトから作る。同じ目印の別の画像は
+/// [`ImageHandle::same_image`] で分ける。
+fn fingerprint(image: &ImageHandle) -> u64 {
+    const PIECES: usize = 8;
+    const PIECE: usize = 32;
+    // SVG と、画素を持つ画像の番号は、作るときに決まっている。
+    let file = match image.encoded() {
+        Ok(Some(file)) if !image.is_scalable() => file,
+        _ => return image.cache_key().get(),
+    };
+    let bytes = file.bytes;
+    let step = (bytes.len() / PIECES).max(PIECE);
+    let sampled = bytes
+        .chunks(step)
+        .map(|chunk| &chunk[..chunk.len().min(PIECE)])
+        .chain([&bytes[bytes.len().saturating_sub(PIECE)..]]);
+    let head = (bytes.len() as u64) << 8 | u64::from(file.exif_orientation);
+    let mut hash = head ^ 0xcbf2_9ce4_8422_2325;
+    for chunk in sampled {
+        // 引くたびに作るので、8 バイトずつ混ぜる。
+        for word in chunk.chunks(8) {
+            let mut bytes = [0; 8];
+            bytes[..word.len()].copy_from_slice(word);
+            hash = (hash ^ u64::from_le_bytes(bytes))
+                .wrapping_mul(0x0000_0100_0000_01b3)
+                .rotate_left(29);
+        }
+    }
+    hash
+}
+
+/// 展開に引く量。SVG は出来上がりの画素でなく、描く仕事の見積もりを引く。
+pub(crate) fn decode_cost(image: &ImageHandle, size: Option<(u32, u32)>) -> u64 {
+    match size {
+        Some((width, height)) => image.decode_cost(width, height),
+        None => image.decode_cost(image.width(), image.height()),
+    }
+}
+
+/// `left` から `bytes` を引いた残り。予算の全部より重い画像も、まだ何も引いていなければ
+/// 1 つは試す。そうしないと、いつまでも描かれない。
+pub(crate) fn take(left: u64, budget: u64, bytes: u64) -> Result<u64, ErrorKind> {
+    left.checked_sub(bytes)
+        .or_else(|| (left == budget && budget > 0).then_some(0))
+        .ok_or(ErrorKind::LimitExceeded)
+}
+
+pub(crate) fn decode(
+    image: &ImageHandle,
+    size: Option<(u32, u32)>,
+) -> Result<Arc<DecodedImage>, ErrorKind> {
+    match size {
+        Some((width, height)) => image.decode_at(width, height),
+        None => image.decode(),
+    }
+    .map_err(|error| error.kind())
+}
+
 /// 出来上がりの画素のバイト数。
-fn bytes_of_size(image: &ImageHandle, size: Option<(u32, u32)>) -> u64 {
+pub(crate) fn bytes_of_size(image: &ImageHandle, size: Option<(u32, u32)>) -> u64 {
     size.map_or_else(
         || bytes_of(image),
         |(width, height)| u64::from(width) * u64::from(height) * 4,
@@ -315,7 +612,7 @@ fn bytes_of(image: &ImageHandle) -> u64 {
 impl std::fmt::Debug for ImageCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ImageCache")
-            .field("images", &self.entries.len())
+            .field("images", &self.order.len())
             .field("bytes", &self.held)
             .field("limit", &self.limit)
             .finish_non_exhaustive()
@@ -338,7 +635,7 @@ mod tests {
         // 覚えに入る大きさと、入らない大きさ。
         for limit in [1024, 0] {
             let mut cache = ImageCache::new(limit, 1024);
-            cache.forced_id = Some(dark.id());
+            cache.forced_id = Some(1);
             cache.begin();
             for (image, shade) in [(&dark, 10), (&light, 200), (&dark, 10)] {
                 assert_eq!(
@@ -349,6 +646,60 @@ mod tests {
             }
             cache.end();
         }
+    }
+
+    #[test]
+    fn images_with_the_same_fingerprint_are_not_decoded_again() {
+        let (dark, light) = (png(10), png(200));
+        // 1 回の描画では 1 枚しか展開できない。
+        let mut cache = ImageCache::new(1024, 1);
+        cache.forced_id = Some(1);
+        cache.begin();
+        let first = cache.get(&dark, None).unwrap();
+        assert!(cache.get(&light, None).is_err());
+        cache.end();
+        cache.begin();
+        assert!(Arc::ptr_eq(&first, &cache.get(&dark, None).unwrap()));
+        let second = cache.get(&light, None).unwrap();
+        cache.end();
+        cache.begin();
+        assert!(Arc::ptr_eq(&first, &cache.get(&dark, None).unwrap()));
+        assert!(Arc::ptr_eq(&second, &cache.get(&light, None).unwrap()));
+        cache.end();
+        // 先読みで入れた同じ目印の画像は、見せている画素を外さない。
+        let third = png(100);
+        let boundary = cache.begin_preload();
+        cache.end_preload();
+        cache.put(&third, None, Ok(&third.decode().unwrap()), boundary);
+        cache.begin();
+        assert!(Arc::ptr_eq(&first, &cache.get(&dark, None).unwrap()));
+        assert!(Arc::ptr_eq(&second, &cache.get(&light, None).unwrap()));
+        cache.end();
+    }
+
+    #[test]
+    fn failures_of_images_with_the_same_fingerprint_are_all_remembered() {
+        // 頭だけ読める PNG を、色を変えて 4 つ。
+        let broken: Vec<_> = [10, 80, 150, 220]
+            .into_iter()
+            .map(|shade| {
+                let file = png(shade).encoded().unwrap().unwrap().bytes;
+                ImageHandle::from_encoded(file[..file.len() - 20].to_vec()).unwrap()
+            })
+            .collect();
+        let mut cache = ImageCache::new(1024, 1024);
+        cache.forced_id = Some(1);
+        cache.begin();
+        for image in &broken {
+            assert!(cache.get(image, None).is_err());
+        }
+        cache.end();
+        cache.begin();
+        for image in &broken {
+            let key = cache.key(image, None);
+            assert!(matches!(cache.lookup(key, image), Some(Err(_))));
+        }
+        cache.end();
     }
 
     #[test]

@@ -3,7 +3,8 @@
 
 use hayate_kumihan::cache::PaginationCache;
 use hayate_kumihan::{
-    Book, Chapter, DisplayItem, Engine, ErrorKind, LayoutSettings, LayoutWarningKind, Limit, Page,
+    Book, CancelToken, Chapter, DisplayItem, Engine, ErrorKind, LayoutSettings, LayoutWarningKind,
+    Limit, Page,
 };
 use hayate_kumihan_render_tiny_skia::{
     PixelRect, RenderOptions, Rendered, Renderer, RendererOptions,
@@ -1062,4 +1063,214 @@ fn preload_makes_the_image_a_picture_with_media_shows() {
         let name = report.image_failures().first().and_then(|f| f.href());
         assert_eq!(name, failed, "{scheme:?}");
     }
+}
+
+/// 64 画素四方の画像を並べたページ。
+fn pages_of(names: &[&str]) -> Vec<Page> {
+    let images: Vec<(&str, Vec<u8>)> = ["a.png", "b.png", "c.png", "d.png", "e.png"]
+        .into_iter()
+        .zip((1..).map(noise_png))
+        .collect();
+    let body: String = names.iter().map(|name| img(name)).collect();
+    lay_out(&images, &body).0
+}
+
+/// 1 回の描画で 1 枚しか展開しないので、描けなかった数が「覚えに無い数 - 1」になる。
+fn one_at_a_time(kept: u64) -> Renderer {
+    let options = RendererOptions::new()
+        .with_image_cache(BYTES * kept)
+        .with_decode_budget(1);
+    Renderer::with_options(options)
+}
+
+fn left_out(renderer: &mut Renderer, page: &Page) -> usize {
+    draw(renderer, page).report().images_not_drawn()
+}
+
+/// 3 段の先読みを 1 回する。予算に入らなかった画像は、`preload` と同じく数える。
+fn three_steps(renderer: &mut Renderer, page: &Page) -> usize {
+    let plan = renderer
+        .plan_preload(page, &RenderOptions::new(1.0))
+        .unwrap();
+    let made = std::thread::spawn(move || plan.decode(&CancelToken::new()))
+        .join()
+        .unwrap();
+    renderer.keep_preloaded(made).unwrap().images_not_drawn()
+}
+
+#[test]
+fn a_preload_in_three_steps_makes_what_the_drawing_asks_for() {
+    let pages = pages_of(&["a.png", "b.png", "a.png"]);
+    let mut renderer = one_at_a_time(4);
+    // 予算 1 の先読みは 1 枚だけ作る。
+    // a は 2 回出るので、1 回目に残るのは b の 1 つ。
+    assert_eq!(three_steps(&mut renderer, &pages[0]), 1);
+    assert_eq!(three_steps(&mut renderer, &pages[0]), 0);
+    let drawn = draw(&mut renderer, &pages[0]);
+    assert!(drawn.report().is_clean());
+    let expected = draw(&mut Renderer::new(), &pages[0]);
+    assert_eq!(drawn.pixmap().data(), expected.pixmap().data());
+}
+
+#[test]
+fn a_plan_that_is_dropped_or_cancelled_reserves_nothing() {
+    let pages = pages_of(&["a.png", "b.png"]);
+    let at = RenderOptions::new(1.0);
+    let mut renderer = one_at_a_time(2);
+    drop(renderer.plan_preload(&pages[0], &at).unwrap());
+    let token = CancelToken::new();
+    token.cancel();
+    let plan = renderer.plan_preload(&pages[0], &at).unwrap();
+    assert!(renderer
+        .keep_preloaded(plan.decode(&token))
+        .unwrap()
+        .is_clean());
+    // 何も作っていないので、描画は 1 枚を作り、1 枚を残す。次の先読みで残りを作れる。
+    assert_eq!(left_out(&mut renderer, &pages[0]), 1);
+    three_steps(&mut renderer, &pages[0]);
+    assert_eq!(left_out(&mut renderer, &pages[0]), 0);
+}
+
+#[test]
+fn two_plans_made_together_do_not_push_out_what_is_protected() {
+    let shown = pages_of(&["a.png"]);
+    let first = pages_of(&["b.png"]);
+    let second = pages_of(&["c.png"]);
+    let both = pages_of(&["a.png", "b.png", "c.png"]);
+    let at = RenderOptions::new(1.0);
+    // 覚えは 2 枚分で、見せているページの 1 枚のほかに、空きは 1 枚。
+    let mut renderer = one_at_a_time(2);
+    draw(&mut renderer, &shown[0]);
+    let one = renderer.plan_preload(&first[0], &at).unwrap();
+    let two = renderer.plan_preload(&second[0], &at).unwrap();
+    let one = one.decode(&CancelToken::new());
+    let two = two.decode(&CancelToken::new());
+    renderer.keep_preloaded(one).unwrap();
+    renderer.keep_preloaded(two).unwrap();
+    // 見せている a と先に入れた b が残り、無いのは c だけ。
+    assert_eq!(left_out(&mut renderer, &both[0]), 0);
+}
+
+#[test]
+fn what_was_planned_before_the_cache_was_cleared_is_not_kept() {
+    let pages = pages_of(&["a.png", "b.png"]);
+    let at = RenderOptions::new(1.0);
+    let mut renderer = one_at_a_time(4);
+    let plan = renderer.plan_preload(&pages[0], &at).unwrap();
+    let made = plan.decode(&CancelToken::new());
+    renderer.clear_image_cache();
+    renderer.keep_preloaded(made).unwrap();
+    // ほかの描画器の計画の画素も、入れない。
+    let plan = one_at_a_time(4).plan_preload(&pages[0], &at).unwrap();
+    renderer
+        .keep_preloaded(plan.decode(&CancelToken::new()))
+        .unwrap();
+    assert_eq!(left_out(&mut renderer, &pages[0]), 1);
+}
+
+#[test]
+fn preload_keeps_both_pages_of_a_spread() {
+    let left = pages_of(&["a.png"]);
+    let right = pages_of(&["b.png"]);
+    let next = pages_of(&["c.png", "d.png", "e.png"]);
+    let mut renderer = one_at_a_time(4);
+    draw(&mut renderer, &left[0]);
+    draw(&mut renderer, &right[0]);
+    for _ in 0..3 {
+        three_steps(&mut renderer, &next[0]);
+    }
+    // 空きは 2 枚で、c と d を作る。a と b は追い出さない。
+    let cd = pages_of(&["a.png", "b.png", "c.png", "d.png"]);
+    assert_eq!(left_out(&mut renderer, &cd[0]), 0);
+}
+
+#[test]
+fn the_drawings_before_the_last_are_protected_up_to_half_of_the_cache() {
+    let names = ["a.png", "b.png", "c.png", "d.png"];
+    let mut renderer = one_at_a_time(4);
+    for name in names {
+        draw(&mut renderer, &pages_of(&[name])[0]);
+    }
+    // 最後の d と、その前の半分の c と b を残す。いちばん古い a の場所に e が入る。
+    renderer
+        .preload(&pages_of(&["e.png"])[0], &RenderOptions::new(1.0))
+        .unwrap();
+    let kept = pages_of(&["b.png", "c.png", "d.png", "e.png"]);
+    assert_eq!(left_out(&mut renderer, &kept[0]), 0);
+}
+
+#[test]
+fn a_damaged_image_is_counted_each_time_it_is_shown() {
+    let (pages, _) = lay_out(
+        &[("bad.png", cut_png(1))],
+        &[img("bad.png"), img("bad.png")].concat(),
+    );
+    let at = RenderOptions::new(1.0);
+    let mut renderer = Renderer::new();
+    let report = renderer.preload(&pages[0], &at).unwrap();
+    assert_eq!(report.images_not_drawn(), 2);
+    let report = renderer.preload(&pages[0], &at).unwrap();
+    assert_eq!(report.images_not_drawn(), 2);
+}
+
+#[test]
+fn a_drawing_between_the_plan_and_the_keeping_is_not_pushed_out() {
+    let next = pages_of(&["a.png", "b.png"]);
+    let between = pages_of(&["c.png", "d.png"]);
+    let at = RenderOptions::new(1.0);
+    let mut renderer = one_at_a_time(2);
+    let plan = renderer.plan_preload(&next[0], &at).unwrap();
+    let made = plan.decode(&CancelToken::new());
+    // 間の描画が 2 回で覚えを埋める。
+    draw(&mut renderer, &between[0]);
+    draw(&mut renderer, &between[0]);
+    renderer.keep_preloaded(made).unwrap();
+    assert_eq!(left_out(&mut renderer, &between[0]), 0);
+}
+
+#[test]
+fn a_drawing_that_made_the_same_image_first_is_not_doubled() {
+    let pages = pages_of(&["a.png"]);
+    let at = RenderOptions::new(1.0);
+    let mut renderer = one_at_a_time(2);
+    let plan = renderer.plan_preload(&pages[0], &at).unwrap();
+    let made = plan.decode(&CancelToken::new());
+    draw(&mut renderer, &pages[0]);
+    assert!(renderer.keep_preloaded(made).unwrap().is_clean());
+    // 覚えは 2 枚分で、2 重に入っていなければ、もう 1 枚入る。
+    three_steps(&mut renderer, &pages_of(&["b.png"])[0]);
+    let both = pages_of(&["a.png", "b.png", "c.png"]);
+    assert_eq!(left_out(&mut renderer, &both[0]), 0);
+}
+
+#[test]
+fn drawing_one_page_of_a_spread_again_keeps_the_other() {
+    let left = pages_of(&["a.png"]);
+    let right = pages_of(&["b.png"]);
+    let mut renderer = one_at_a_time(4);
+    let at = RenderOptions::new(1.0);
+    draw(&mut renderer, &left[0]);
+    draw(&mut renderer, &right[0]);
+    let next = pages_of(&["c.png", "d.png"]);
+    renderer.preload(&next[0], &at).unwrap();
+    renderer.preload(&next[0], &at).unwrap();
+    draw(&mut renderer, &left[0]);
+    renderer.preload(&pages_of(&["e.png"])[0], &at).unwrap();
+    let both = pages_of(&["a.png", "b.png", "c.png", "d.png"]);
+    assert_eq!(left_out(&mut renderer, &both[0]), 0);
+}
+
+#[test]
+fn pages_without_preloaded_images_stay_protected_only_up_to_half() {
+    let none = Page::new(10.0, 10.0);
+    let mut renderer = one_at_a_time(4);
+    let at = RenderOptions::new(1.0);
+    assert!(renderer.plan_preload(&none, &at).unwrap().is_empty());
+    for name in ["a.png", "b.png", "c.png", "d.png"] {
+        draw(&mut renderer, &pages_of(&[name])[0]);
+        renderer.preload(&none, &at).unwrap();
+    }
+    renderer.preload(&pages_of(&["e.png"])[0], &at).unwrap();
+    let kept = pages_of(&["b.png", "c.png", "d.png", "e.png"]);
+    assert_eq!(left_out(&mut renderer, &kept[0]), 0);
 }
