@@ -5,7 +5,6 @@
 //! the book was opened from.
 #![cfg_attr(not(feature = "epub"), allow(dead_code))]
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::path::Path;
@@ -15,6 +14,7 @@ pub(crate) use crate::error::{Error, Result};
 pub use crate::html::{chapter_plain_text, SemanticEntry};
 use crate::image::{guess_image_media_type, image_dimensions, svg_dimensions};
 use crate::location::{BookPosition, BookRange, CharOffset};
+use crate::sheet_cache::{CssText, SheetCache};
 use crate::ErrorKind;
 
 /// Image bytes of a loader, in the shape [`Book`] keeps them.
@@ -250,7 +250,9 @@ pub struct Book {
     /// book-wide `css` applies; `Some("")` means it declared
     /// stylesheets that resolved to nothing. Without this, a
     /// chapter-specific sheet leaked into every chapter.
-    pub(crate) chapter_css: Vec<Option<String>>,
+    pub(crate) chapter_css: Vec<Option<Arc<CssText>>>,
+    /// 解析した CSS の控え。鍵は中身なので、本の写しは分け合う。
+    pub(crate) sheets: Arc<SheetCache>,
     /// Font resources keyed by archive path: TTF/OTF/TTC bytes, or WOFF/WOFF2
     /// bytes, which are unpacked when the font is registered for layout.
     /// Obfuscated (IDPF/Adobe) fonts are restored when the book is opened,
@@ -414,6 +416,7 @@ impl BookParts {
         } = self;
         Book {
             text_lengths: TextLengths::default(),
+            sheets: Default::default(),
             warnings,
             title,
             chapters,
@@ -421,7 +424,7 @@ impl BookParts {
             page_progression,
             css,
             css_files,
-            chapter_css,
+            chapter_css: CssText::shared(chapter_css),
             fonts,
             images,
             data_images: Default::default(),
@@ -1671,15 +1674,14 @@ impl<'a> ChapterRef<'a> {
     }
 
     /// 章が自分で読むシートをつないだもの。`None` は本全体の CSS で組む。
-    pub(crate) fn css(self) -> Result<Option<Cow<'a, str>>> {
+    pub(crate) fn css(self) -> Result<Option<&'a Arc<CssText>>> {
         #[cfg(test)]
         read_fault::check(self.href(), read_fault::Part::Css)?;
         Ok(self
             .book
             .chapter_css
             .get(self.index)
-            .and_then(Option::as_deref)
-            .map(Cow::Borrowed))
+            .and_then(Option::as_ref))
     }
 }
 

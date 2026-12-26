@@ -3014,7 +3014,7 @@ mod legacy_tests {
         );
         let book = crate::open(&path).unwrap();
         std::fs::remove_file(&path).ok();
-        let css = book.chapter_css[0].as_deref().unwrap();
+        let css: &str = book.chapter_css[0].as_deref().unwrap();
         assert!(
             css.starts_with("@media (prefers-color-scheme: dark) {"),
             "{css}"

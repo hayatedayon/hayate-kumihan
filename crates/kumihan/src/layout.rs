@@ -31,6 +31,7 @@ use crate::display::{
 use crate::fonts::{FontId, FontSystem, FontWeight, GlyphFlags};
 use crate::html::{is_dropped_from_plain, Block, ElemId, ElemRef, ElemTable, Inline};
 use crate::location::{CharOffset, TextRange};
+use crate::sheet_cache::{CssText, SheetCache, Source};
 use crate::whitespace;
 use crate::{FontAlias, Hyphenation, LayoutSettings, PageSide, WritingMode};
 use std::borrow::Cow;
@@ -4605,6 +4606,8 @@ pub(crate) struct RunShared {
     user_sheet: std::sync::OnceLock<Arc<StyleSheet>>,
     /// 本全体の CSS を読み済みの表。余白を先に合成した呼び出しが、章の組版に渡す。
     stylesheet: Option<Arc<StyleSheet>>,
+    /// この呼び出しで何度も読む CSS の解析結果。本の控えから捨てられても、呼び出しの間は持つ。
+    sheets: SheetCache,
     /// この呼び出しの中だけの止める印。呼び出し全体の失敗が決まった後に、ほかのスレッドを止める。
     /// 利用者の印は立てない（同じ印を渡したほかの呼び出しまで止まるため）。
     stopped: std::sync::atomic::AtomicBool,
@@ -4649,6 +4652,7 @@ impl RunShared {
             skip_user_css: false,
             user_sheet: std::sync::OnceLock::new(),
             stylesheet: None,
+            sheets: SheetCache::default(),
             stopped: std::sync::atomic::AtomicBool::new(false),
             copies_left: std::sync::atomic::AtomicUsize::new(limits.copy_bytes),
             limits,
@@ -4722,23 +4726,25 @@ impl RunShared {
 
     /// 本の CSS `css` を解析し、利用者のスタイルシートを重ねる。固定レイアウトの字のページには
     /// 重ねない（本のページの絵が崩れるため）。
-    fn sheet(&self, css: &str, settings: &LayoutSettings) -> StyleSheet {
+    fn sheet(&self, book: &Book, css: Source<'_>, settings: &LayoutSettings) -> Arc<StyleSheet> {
         let user = settings
             .user_css
-            .as_deref()
-            .filter(|user| !user.is_empty() && !self.skip_user_css && !self.paper)
-            .map(|user| {
+            .as_ref()
+            .filter(|user| !user.is_empty() && !self.skip_user_css && !self.paper);
+        self.sheets.sheet(&book.sheets, css, user, || {
+            let user = user.map(|user| {
                 Arc::clone(
                     self.user_sheet
                         .get_or_init(|| Arc::new(StyleSheet::parse_user(user))),
                 )
             });
-        StyleSheet::parse(css).with_user(user)
+            StyleSheet::parse(css.text()).with_user(user)
+        })
     }
 
     /// 本全体の CSS の解析結果。章をまたいで使い回す呼び出しが持つ。
     pub(crate) fn book_sheet(&self, book: &Book, settings: &LayoutSettings) -> Arc<StyleSheet> {
-        Arc::new(self.sheet(book.book_css(), settings))
+        self.sheet(book, Source::Book(book.book_css()), settings)
     }
 
     fn default_margin(&self) -> f32 {
@@ -12073,7 +12079,7 @@ pub(crate) fn screen_geometry(
     vertical: bool,
     shared: &RunShared,
 ) -> (PageGeometry, Arc<StyleSheet>) {
-    let css = Arc::new(shared.sheet(book.book_css(), settings));
+    let css = shared.book_sheet(book, settings);
     let state = RunState::new(&shared.limits);
     let geometry = PageGeometry::of_page(&css, settings, vertical, shared, &state.match_work_left);
     (geometry, css)
@@ -12155,9 +12161,10 @@ pub(crate) fn hidden_ranges_of(
     let (Ok(xhtml), Ok(chapter_css)) = (chapter.xhtml(), chapter.css()) else {
         return Vec::new();
     };
-    let css = match (chapter_css.as_deref(), &shared.stylesheet) {
+    let css = match (chapter_css, &shared.stylesheet) {
         (None, Some(sheet)) => Arc::clone(sheet),
-        (own, _) => Arc::new(shared.sheet(own.unwrap_or(book.book_css()), settings)),
+        (None, None) => shared.book_sheet(book, settings),
+        (Some(own), _) => shared.sheet(book, Source::Chapter(own), settings),
     };
     let css_may_hide = css.may_hide();
     if !css_may_hide && !markup_may_hide(xhtml) {
@@ -12306,7 +12313,7 @@ struct ChapterText<'a> {
     href: &'a str,
     xhtml: &'a str,
     /// 章が自分で読むシート。`None` は本全体の CSS で組む。
-    css: Option<Cow<'a, str>>,
+    css: Option<&'a Arc<CssText>>,
     /// 章が文書の初めから始まるか。1 つの文書を分けた 2 つ目より後の章は `false`。
     starts_document: bool,
 }
@@ -12332,7 +12339,7 @@ fn layout_chapters(
     let css = shared
         .stylesheet
         .clone()
-        .unwrap_or_else(|| Arc::new(shared.sheet(book.book_css(), settings)));
+        .unwrap_or_else(|| shared.book_sheet(book, settings));
     debug_rss("css parsed");
     let font_size_cap = shared.font_size_cap(settings);
     // 長い帯に組むスクロールは、画面のページで合成した余白を渡してくる（帯を基準にしない）。
@@ -12472,10 +12479,6 @@ fn layout_chapters_inner(
     let mut bg_cache = ImageCache::new(&run.state.reads, run.shared);
     let mut svg_fonts: SvgFontCache = None;
     let mut segments: Vec<Segment> = Vec::new();
-    // Chapter-declared stylesheets (link/style/@import) replace
-    // the book-wide sheet for that chapter; parsed once per
-    // distinct chapter sheet in this range.
-    let mut chapter_sheets: HashMap<usize, std::sync::Arc<StyleSheet>> = HashMap::new();
     // 組版する章のアンカーはブロック解析と同時に得ておき、章内リンクの解決で再利用する。
     let mut anchors_cache: HashMap<usize, HashMap<String, usize>> = HashMap::new();
     // 章ごとのページの地の色。
@@ -12488,12 +12491,9 @@ fn layout_chapters_inner(
         if n > 0 {
             segments.push(Segment::PageBreak(None, Some(0)));
         }
-        let chapter_sheet = chapter.css.as_deref().map(|text| {
-            chapter_sheets
-                .entry(i)
-                .or_insert_with(|| std::sync::Arc::new(run.shared.sheet(text, settings)))
-                .clone()
-        });
+        let chapter_sheet = chapter
+            .css
+            .map(|own| run.shared.sheet(book, Source::Chapter(own), settings));
         let active_sheet = chapter_sheet.as_deref().unwrap_or(css);
         for (name, url) in &active_sheet.data_urls {
             book.data_images.add_named(name, url);
