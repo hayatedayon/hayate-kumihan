@@ -71,6 +71,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 例の `RenderOptions::new(1.0)` の `1.0` は倍率で、CSS の 1 px を画像の何画素にするかを指定します。
 `LayoutSettings` の長さはどの画面でも CSS の px のままで、画素の多い画面では、この倍率だけを上げて、設定の長さには掛けません。
+
+使い方ごとの見本は `crates/render-tiny-skia/examples/` に置いてあり、たとえば `cargo run -p hayate-kumihan-render-tiny-skia --example render_page` で実行できます。
+見本のプログラムは 6 つで、横組みと縦組みの描画は `render_page`、ページ送りと読んでいる位置の保存は `reading_app`、検索と範囲の選択は `search_and_select`、目次・リンク・注は `navigate`、書誌と表紙は `book_info`、読み上げは `read_aloud` です。
+どの見本も引数が無ければ自分で組み立てた短い本を使い、`--` の後に EPUB などの本のファイルを指定するとその本で動きます。
+
 既定の設定は、ページが 600×800、字の大きさが 21、余白の指定はありません。指定が無い辺は本の `@page` の余白で組み、本にも無ければ 45 にします。`LayoutSettings::margin` や辺ごとの欄で指定した余白は、`@page` より優先します。`page` プロパティと名前付きの `@page`、`:first` で指定した余白にも対応します。`:left` と `:right` は、`LayoutSettings::first_page_side` で章の 1 ページ目の側を指定したときに効きます。見開きの綴じ側だけを広げるときは、左右の余白を広げて組み、`Page::translate` で外側へ寄せます。
 `LayoutSettings` は欄への代入のほか `with_*` の関数をつないで組み立てられ、範囲の外の値が実際にいくつで使われるかは `normalized` で分かります。
 段落の間を広げる、背景を消すといった読み手の好みは、利用者のスタイルシートとして `LayoutSettings::user_css` に CSS で指定できます。`!important` を付けない宣言は本の CSS が指定していない所にだけ効くので、本の指定より優先したい宣言には付けてください。このシートの `@import`・`@font-face`・`@page`、`page` プロパティ、`url()` を含む宣言は読まず、256 KiB を超えるシートは `validate` がエラーにします。

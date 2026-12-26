@@ -71,6 +71,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The argument of `RenderOptions::new` is the scale, the number of pixels in which one CSS px of the page is drawn.
 The lengths of `LayoutSettings` stay in CSS px on every screen, and on a screen with more pixels you raise only this scale and do not multiply the lengths of the settings by it.
+
+Examples for each kind of use are in `crates/render-tiny-skia/examples/`; run one with, for example, `cargo run -p hayate-kumihan-render-tiny-skia --example render_page`.
+There are six example programs: `render_page` draws horizontal and vertical text, `reading_app` turns pages and saves the reading position, `search_and_select` searches and selects a range, `navigate` follows the table of contents, links and notes, `book_info` reads the metadata and cover, and `read_aloud` is for reading aloud.
+Without arguments each one uses a short book that it builds itself, and a book file such as an EPUB given after `--` runs it on that book.
+
 The default settings are a page of 600×800, a font size of 21 and no margin of its own: a side takes the margin of the book's `@page`, or 45 where the book gives none. A margin set with `LayoutSettings::margin` or a per-side field beats `@page`. Margins given through the `page` property, named `@page` rules and `:first` are supported as well. `:left` and `:right` take effect when `LayoutSettings::first_page_side` gives the side of the first page of a chapter. To widen only the binding margin of a spread, widen both side margins and move each page outwards with `Page::translate`.
 Besides assigning its fields, you can build `LayoutSettings` by chaining the `with_*` methods, and `normalized` tells you the value used for a number outside its range.
 A reader's own preferences, such as more space between paragraphs or no backgrounds, can be given as a CSS user stylesheet in `LayoutSettings::user_css`. A normal declaration takes effect only where the book's CSS says nothing, so add `!important` to one that should beat the book. The sheet's `@import`, `@font-face`, `@page`, the `page` property and declarations with `url()` are not read, and `validate` rejects a sheet longer than 256 KiB.
