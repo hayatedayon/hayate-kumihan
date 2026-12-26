@@ -661,7 +661,7 @@ fn searchable_readings(blocks: &[html::Block]) -> Vec<(TextRange, String)> {
         .flat_map(html::Block::inline_ranges)
         .filter_map(|(inline, range)| crate::assist::ruby_reading_of(inline, 0, range))
         .filter_map(|ruby| {
-            let reading = html::plain_text_of(&ruby.reading);
+            let reading = html::shown_text_of(&ruby.reading);
             let reading = reading.trim();
             let words = reading
                 .chars()

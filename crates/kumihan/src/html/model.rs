@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::location::{CharOffset, TextRange};
+use crate::whitespace::{Ahead, Carry, Next, PlainMask};
 
 /// Style/link context of an inline: the ancestor chain from `body`
 /// down to the inline element itself, plus the enclosing link target.
@@ -36,17 +37,22 @@ impl InlineContext {
 /// ([`chapter_plain_text`]) where this inline starts. Plain text
 /// excludes ruby readings (`rt`/`rp`), image alt text and markup;
 /// blocks are separated by one `\n`, `<br>` counts as one `\n`, and
-/// `\n`/`\r`/`\t` inside text are dropped.
+/// white space inside text is counted as `white-space: normal` shows it
+/// (see [`chapter_plain_text`]).
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Inline {
     Text {
         text: String,
+        /// `text` のうち本文の字（[`mask_block`] が決める）。
+        plain: PlainMask,
         ctx: InlineContext,
         char_offset: usize,
     },
     Ruby {
         base: String,
+        /// `base` のうち本文の字。
+        plain: PlainMask,
         rt: String,
         ctx: InlineContext,
         char_offset: usize,
@@ -74,6 +80,8 @@ pub enum Inline {
     Math {
         markup: String,
         text: String,
+        /// `text` のうち本文の字。
+        plain: PlainMask,
         ctx: InlineContext,
         /// `math` 要素の行。字の大きさ・色などの指定を読むためだけに使い、行内の箱の並びには入れない。
         elem: Option<ElemId>,
@@ -132,10 +140,149 @@ impl Inline {
     /// あるので、[`Block::inline_ranges`] で作る。
     pub(crate) fn char_len(&self) -> usize {
         match self {
-            Inline::Text { text, .. } | Inline::Math { text, .. } => plain_char_count(text),
-            Inline::Ruby { base, .. } => plain_char_count(base),
+            Inline::Text { text, plain, .. } | Inline::Math { text, plain, .. } => {
+                plain.count(text)
+            }
+            Inline::Ruby { base, plain, .. } => plain.count(base),
             Inline::Image { .. } | Inline::Svg { .. } => 0,
             Inline::Break { .. } | Inline::CellEnd { .. } => 1,
+        }
+    }
+}
+
+/// 本文以外のインラインの後に引き継ぐ、空白の処理の状態。本文とルビの親の字は、呼び手が
+/// 処理の結果で更新する。
+pub(crate) fn ws_carry_update(carry: &mut Carry, inline: &Inline) {
+    *carry = match inline {
+        Inline::Text { .. } | Inline::Ruby { .. } => return,
+        Inline::Break { .. } => Carry::LINE_START,
+        _ => Carry {
+            at_space: false,
+            prev: None,
+            broke: false,
+        },
+    };
+}
+
+/// 後ろの字を探すときの、行内の見え方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    Normal,
+    /// 画面に出ないので飛ばす。
+    Hidden,
+    /// 空白と改行を書いたとおりに残す。
+    Preserved,
+}
+
+/// 塊の各行内の後ろに続くもの。改行の前後の字を調べる手がかりにする。行内ごとに後ろを探すと、
+/// 空白だけの行内が続く段落で 2 乗の時間になるので、後ろから 1 回なめて表にする。
+/// `look` は行内ごとに 1 回呼ぶ。
+pub(crate) fn next_hints(inlines: &[Inline], mut look: impl FnMut(&Inline) -> Look) -> Vec<Ahead> {
+    let mut ahead = Ahead::from(Next::LineEnd);
+    let mut table = vec![ahead; inlines.len()];
+    for (entry, inline) in table.iter_mut().zip(inlines).rev() {
+        *entry = ahead;
+        let look = look(inline);
+        if look == Look::Hidden {
+            continue;
+        }
+        let text = match inline {
+            Inline::Text { text, .. } => text,
+            Inline::Ruby { base, .. } => base,
+            Inline::Break { .. } => {
+                ahead = Next::LineEnd.into();
+                continue;
+            }
+            _ => {
+                ahead = Next::Other.into();
+                continue;
+            }
+        };
+        if look == Look::Preserved {
+            if let Some(c) = text.chars().next() {
+                ahead = if c.is_ascii_whitespace() {
+                    Next::Other.into()
+                } else {
+                    Next::Char(c).into()
+                };
+            }
+            continue;
+        }
+        // 要素をまたいで続く空白と改行は 1 つにまとめるので、空白だけの行内は飛ばす。
+        let first = text
+            .char_indices()
+            .find(|(_, c)| !matches!(c, ' ' | '\t' | '\n' | '\r'));
+        let blank = &text[..first.map_or(text.len(), |(at, _)| at)];
+        let breaks = blank.contains(['\n', '\r']);
+        match first {
+            Some((_, c)) => {
+                ahead = Ahead {
+                    next: Next::Char(c),
+                    broke: breaks,
+                }
+            }
+            None => ahead.broke |= breaks,
+        }
+    }
+    table
+}
+
+/// `text` を `white-space: normal` で処理して、本文の字の印を作る。
+fn mask_text(text: &str, carry: &mut Carry, ahead: Ahead) -> PlainMask {
+    // 改行もタブも続いた空白も無く、端の空白も残る行内は、すべての字が本文の字になる。
+    let bytes = text.as_bytes();
+    let kept_first = bytes.first() != Some(&b' ') || (!carry.at_space && !carry.broke);
+    let kept_last =
+        bytes.last() != Some(&b' ') || (!ahead.broke && !matches!(ahead.next, Next::LineEnd));
+    let simple = kept_first
+        && kept_last
+        && !bytes.iter().enumerate().any(|(i, &b)| {
+            matches!(b, b'\n' | b'\r' | b'\t') || (b == b' ' && bytes.get(i + 1) == Some(&b' '))
+        });
+    if let Some(last) = text.chars().next_back().filter(|_| simple) {
+        *carry = Carry {
+            at_space: last == ' ',
+            prev: Some(last),
+            broke: false,
+        };
+        return PlainMask::default();
+    }
+    PlainMask::from_process(text, carry, ahead)
+}
+
+/// 塊の行内の順に、本文の字の印を決める。組版の `white-space: normal` と同じ処理を、同じ順で通す。
+/// `pre` の類の要素の中の字は、印をそのまま残す。
+pub(crate) fn mask_block(inlines: &mut [Inline]) {
+    let mut carry = Carry::LINE_START;
+    let hints = next_hints(inlines, |inline| match inline {
+        Inline::Text { plain, .. } | Inline::Ruby { plain, .. } if plain.is_preformatted() => {
+            Look::Preserved
+        }
+        _ => Look::Normal,
+    });
+    for (inline, ahead) in inlines.iter_mut().zip(hints) {
+        ws_carry_update(&mut carry, inline);
+        match inline {
+            Inline::Text { text, plain, .. }
+            | Inline::Ruby {
+                base: text, plain, ..
+            } => {
+                if plain.is_preformatted() {
+                    carry = Carry {
+                        at_space: false,
+                        prev: text.chars().next_back(),
+                        broke: false,
+                    };
+                } else {
+                    *plain = mask_text(text, &mut carry, ahead);
+                }
+            }
+            // 式の本文は組版の字と別なので、それだけで 1 つの行として扱う。
+            Inline::Math { text, plain, .. } => {
+                let mut alone = Carry::LINE_START;
+                *plain = mask_text(text, &mut alone, Next::LineEnd.into());
+            }
+            _ => {}
         }
     }
 }
@@ -183,13 +330,12 @@ pub(crate) fn is_dropped_from_plain(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\t')
 }
 
-/// Characters counted in plain text: everything except `\n`/`\r`/`\t`.
-pub fn plain_char_count(s: &str) -> usize {
-    s.chars().filter(|&c| !is_dropped_from_plain(c)).count()
-}
-
-pub(crate) fn plain_text_of(s: &str) -> String {
-    s.chars().filter(|&c| !is_dropped_from_plain(c)).collect()
+/// `text` を 1 つの行として `white-space: normal` で処理した字（本文でないルビの読みに使う）。
+pub(crate) fn shown_text_of(text: &str) -> String {
+    let mut carry = Carry::LINE_START;
+    let mut shown = String::new();
+    mask_text(text, &mut carry, Next::LineEnd.into()).push_plain(text, &mut shown);
+    shown
 }
 
 /// A block (paragraph-ish unit) of inline content.
@@ -271,4 +417,66 @@ pub struct SemanticEntry {
     pub id: Option<String>,
     /// Char offset where the element starts in the plain text.
     pub char_offset: CharOffset,
+}
+
+#[cfg(test)]
+mod mask_tests {
+    use super::*;
+
+    /// 早道を持つ `mask_text` は、どの短い字の並びと前後の状態でも、処理をそのまま通した
+    /// `PlainMask::from_process` と同じ印と同じ引き継ぎを返す。
+    #[test]
+    fn the_short_way_gives_the_same_mask_as_the_full_processing() {
+        const CHARS: [char; 7] = [' ', '\n', '\r', '\t', 'a', '和', '\u{200b}'];
+        let mut texts = vec![String::new()];
+        let mut from = 0;
+        for _ in 0..5 {
+            let to = texts.len();
+            for i in from..to {
+                for c in CHARS {
+                    let longer = format!("{}{c}", texts[i]);
+                    texts.push(longer);
+                }
+            }
+            from = to;
+        }
+        let carry = |at_space, prev, broke| Carry {
+            at_space,
+            prev,
+            broke,
+        };
+        let carries = [
+            Carry::LINE_START,
+            carry(false, Some('a'), false),
+            carry(false, Some('和'), false),
+            carry(true, Some(' '), false),
+            carry(true, Some(' '), true),
+        ];
+        let nexts = [
+            Next::Char('a'),
+            Next::Char('和'),
+            Next::LineEnd,
+            Next::Other,
+        ];
+        for text in &texts {
+            for before in carries {
+                for next in nexts {
+                    for broke in [false, true] {
+                        let ahead = Ahead { next, broke };
+                        let (mut short, mut full) = (before, before);
+                        let masks = (
+                            mask_text(text, &mut short, ahead),
+                            PlainMask::from_process(text, &mut full, ahead),
+                        );
+                        assert_eq!(masks.0, masks.1, "{text:?} {before:?} {ahead:?}");
+                        assert_eq!(
+                            (short.at_space, short.prev, short.broke),
+                            (full.at_space, full.prev, full.broke),
+                            "{text:?} {before:?} {ahead:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

@@ -1,5 +1,7 @@
 //! 本文の字が、章のどこから来たか。文字位置を原文の要素と字に結ぶときだけ控える。
 
+use super::{decode_entities, Block, Inline};
+
 /// 控える字の出どころの種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OriginKind {
@@ -11,12 +13,14 @@ pub(crate) enum OriginKind {
     Anchor,
 }
 
-/// 行内の中に続けて入る、出どころ 1 つ。`len` は本文で数える字の数。
+/// 行内の中に続けて入る、出どころ 1 つ。`len` は行内の字の数（本文で数えない字も含む）。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Part {
     pub(crate) src: usize,
     pub(crate) len: usize,
     pub(crate) kind: OriginKind,
+    /// 字が文字参照を含まない（CDATA の区画の字）。
+    pub(crate) literal: bool,
 }
 
 impl Part {
@@ -25,6 +29,7 @@ impl Part {
             src,
             len,
             kind: OriginKind::Added,
+            literal: false,
         }
     }
 
@@ -33,6 +38,7 @@ impl Part {
             src,
             len: 0,
             kind: OriginKind::Anchor,
+            literal: false,
         }
     }
 }
@@ -47,6 +53,28 @@ pub(crate) struct OriginRun {
     pub(crate) kind: OriginKind,
     /// この位置を CFI にするときの手がかりに使えるか。本文に数えない塊の字は、長さ 0。
     pub(crate) counted: bool,
+}
+
+/// `source` の `from` から、戻した字で `n` 字ぶん進んだ位置。
+pub(crate) fn skip_decoded(source: &str, mut from: usize, n: usize, literal: bool) -> usize {
+    for _ in 0..n {
+        let Some(rest) = source.get(from..) else {
+            break;
+        };
+        let Some(c) = rest.chars().next() else { break };
+        let mut width = c.len_utf8();
+        if c == '&' && !literal {
+            // [`decode_entities`] と同じ幅の中で `;` を探す。戻らない参照は、書いた字のまま。
+            let end = rest.bytes().take(34).position(|b| b == b';');
+            if let Some(entity) = end.map(|end| &rest[..=end]) {
+                if decode_entities(entity) != entity {
+                    width = entity.len();
+                }
+            }
+        }
+        from += width;
+    }
+    from
 }
 
 struct Piece {
@@ -107,11 +135,14 @@ impl Origins {
         parts
     }
 
-    /// 文字位置が決まった後で、出どころを本文の順の並びにする。`positions[塊][行内]` はその行内の
+    /// 文字位置が決まった後で、出どころを本文の順の並びにする。本文で数えない字の所で並びを分ける。
+    /// `blocks` は本文の塊、`source` は出どころの位置が指す章の文字列。`positions[塊][行内]` はその行内の
     /// 文字位置（末尾の 1 つは塊の終わり）、`content[塊]` はその塊の字を本文に数えるか、`counted[塊]`
     /// は位置の手がかりに使えるか、`end` は章の字数。
     pub(crate) fn finish(
         mut self,
+        blocks: &[Block],
+        source: &str,
         positions: &[Vec<usize>],
         content: &[bool],
         counted: &[bool],
@@ -121,6 +152,9 @@ impl Origins {
         self.pieces.sort_by_key(|p| (p.block, p.inline));
         let mut runs: Vec<OriginRun> = Vec::with_capacity(self.pieces.len());
         let mut previous: Option<(usize, usize, usize)> = None;
+        // 今の行内の字ごとの「本文で数える」の印と、そこまで使った字の数。
+        let mut flags: Vec<bool> = Vec::new();
+        let mut used = 0usize;
         for Piece {
             block,
             inline,
@@ -128,27 +162,64 @@ impl Origins {
         } in self.pieces
         {
             let counted = counted.get(block).copied().unwrap_or(true);
-            let start = match previous {
+            let mut start = match previous {
                 Some((b, i, next)) if (b, i) == (block, inline) => next,
-                _ => positions
-                    .get(block)
-                    .and_then(|p| p.get(inline).or_else(|| p.last()))
-                    .copied()
-                    .unwrap_or(end),
+                _ => {
+                    flags.clear();
+                    used = 0;
+                    let text = blocks.get(block).and_then(|b| b.inlines.get(inline));
+                    if let Some(
+                        Inline::Text { text, plain, .. }
+                        | Inline::Ruby {
+                            base: text, plain, ..
+                        }
+                        | Inline::Math { text, plain, .. },
+                    ) = text
+                    {
+                        flags.extend(plain.counted(text));
+                    }
+                    positions
+                        .get(block)
+                        .and_then(|p| p.get(inline).or_else(|| p.last()))
+                        .copied()
+                        .unwrap_or(end)
+                }
             };
-            let len = if content.get(block).copied().unwrap_or(true) {
-                part.len
-            } else {
-                0
-            };
-            previous = Some((block, inline, start + len));
-            runs.push(OriginRun {
-                plain_start: start,
-                plain_len: len,
-                src: part.src,
+            let run = |plain_start, plain_len, src| OriginRun {
+                plain_start,
+                plain_len,
+                src,
                 kind: part.kind,
                 counted,
-            });
+            };
+            let is_counted = |i: usize| flags.get(used + i).copied().unwrap_or(true);
+            let in_content = content.get(block).copied().unwrap_or(true);
+            let mut pushed = false;
+            if in_content {
+                let (mut i, mut src, mut at) = (0, part.src, 0);
+                while i < part.len {
+                    if !is_counted(i) {
+                        i += 1;
+                        continue;
+                    }
+                    let from = i;
+                    while i < part.len && is_counted(i) {
+                        i += 1;
+                    }
+                    if part.kind == OriginKind::Text {
+                        src = skip_decoded(source, src, from - at, part.literal);
+                        at = from;
+                    }
+                    runs.push(run(start, i - from, src));
+                    start += i - from;
+                    pushed = true;
+                }
+            }
+            if !pushed {
+                runs.push(run(start, 0, part.src));
+            }
+            used += part.len;
+            previous = Some((block, inline, start));
         }
         runs
     }

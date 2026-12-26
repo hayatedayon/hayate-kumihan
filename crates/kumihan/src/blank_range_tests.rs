@@ -364,8 +364,11 @@ fn links_to_one_place_are_joined_only_when_their_chars_are_next_to_each_other() 
     let one = |at: usize| vec![(at, "あい".to_string())];
     assert_eq!(link_list(&format!("<p>{a}{b}</p>")), one(0));
     // 字の無い印と画像は挟まってもよい。
-    let between = "<span id=\"x\"></span><img src=\"i.png\"/>\n";
+    let between = "<span id=\"x\"></span><img src=\"i.png\"/>";
     assert_eq!(link_list(&format!("<p>{a}{between}{b}</p>")), one(0));
+    // 画面で空きになる改行は、本文でも空白の字なので分ける。和字どうしの改行は空きにならない。
+    assert_eq!(link_list(&format!("<p>{a}{between}\n{b}</p>")), two(0, 2));
+    assert_eq!(link_list(&format!("<p>{a}\n{b}</p>")), one(0));
     // 字や段落の区切りが挟まれば分ける。
     assert_eq!(link_list(&format!("<p>{a} {b}</p>")), two(0, 2));
     assert_eq!(link_list(&format!("<p>{a}と{b}</p>")), two(0, 2));

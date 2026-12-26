@@ -211,6 +211,7 @@ fn inline_line(elems: &ElemTable, inline: &Inline) -> String {
             text,
             ctx,
             char_offset,
+            ..
         } => format!(
             "T@{char_offset} {} {}",
             quoted(text),
@@ -221,6 +222,7 @@ fn inline_line(elems: &ElemTable, inline: &Inline) -> String {
             rt,
             ctx,
             char_offset,
+            ..
         } => format!(
             "R@{char_offset} {}/{} {}",
             quoted(base),
@@ -245,6 +247,7 @@ fn inline_line(elems: &ElemTable, inline: &Inline) -> String {
             ctx,
             elem: _,
             char_offset,
+            ..
         } => format!(
             "M@{char_offset} {} {} {}",
             fnv(markup),

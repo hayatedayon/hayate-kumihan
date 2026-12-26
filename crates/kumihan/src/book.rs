@@ -1151,10 +1151,11 @@ impl Book {
     /// [`ErrorKind::Panicked`] error.
     ///
     /// The plain text of the chapter, in which character positions are counted,
-    /// has the line breaks of the given text as `\n`. In this version, layout
-    /// leaves tabs out of it, does not draw ASCII spaces and tabs at the start
-    /// of a line, and gives a chapter with no text for one line of only spaces.
-    /// To indent a line, write an ideographic space (U+3000).
+    /// has the line breaks of the given text as `\n`, and runs of spaces and
+    /// tabs count as one space, those at the start and the end of a line left
+    /// out. In this version, layout does not draw ASCII spaces and tabs at the
+    /// start of a line, and gives a chapter with no text for one line of only
+    /// spaces. To indent a line, write an ideographic space (U+3000).
     ///
     /// A text longer than 32 MiB, the limit for a text file that is opened, is
     /// an [`ErrorKind::LimitExceeded`] error.

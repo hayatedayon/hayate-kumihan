@@ -30,10 +30,13 @@ use crate::display::{
     Transform,
 };
 use crate::fonts::{FontId, FontSystem, FontWeight, GlyphFlags};
-use crate::html::{is_dropped_from_plain, Block, ElemId, ElemRef, ElemTable, Inline};
+use crate::html::{
+    is_dropped_from_plain, next_hints, ws_carry_update, Block, ElemId, ElemRef, ElemTable, Inline,
+    Look,
+};
 use crate::location::{CharOffset, TextRange};
 use crate::sheet_cache::{CssText, SheetCache, Source};
-use crate::whitespace;
+use crate::whitespace::{self, PlainMask};
 use crate::{FontAlias, Hyphenation, LayoutSettings, PageSide, WritingMode};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -1927,56 +1930,10 @@ fn positioned_chars(
     let _ = start;
 }
 
-/// 本文以外のインラインの後に引き継ぐ、空白の処理の状態。
-/// 本文（`Inline::Text`）は、処理した結果で呼び手が更新する。
-fn ws_carry_update(carry: &mut whitespace::Carry, inline: &Inline) {
-    *carry = match inline {
-        // 本文とルビの親の字は、呼び手が処理の結果で更新する。
-        Inline::Text { .. } | Inline::Ruby { .. } => return,
-        Inline::Break { .. } => whitespace::Carry::LINE_START,
-        _ => whitespace::Carry {
-            at_space: false,
-            prev: None,
-        },
-    };
-}
-
 #[cfg(test)]
 thread_local! {
     /// 次の字を探して見た行内の数の合計（テストだけ）。
     pub(crate) static NEXT_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// 塊の各行内の後ろに続くもの。改行の前後の字を調べる手がかりにする。行内ごとに後ろを探すと、
-/// 空白だけの行内が続く段落で 2 乗の時間になるので、後ろから 1 回なめて表にする。
-fn next_text_chars(inlines: &[Inline]) -> Vec<whitespace::Next> {
-    let mut next = whitespace::Next::LineEnd;
-    let mut table = vec![next; inlines.len()];
-    for (entry, inline) in table.iter_mut().zip(inlines).rev() {
-        *entry = next;
-        #[cfg(test)]
-        NEXT_VISITED.with(|c| c.set(c.get() + 1));
-        let text = match inline {
-            Inline::Text { text, .. } => text,
-            Inline::Ruby { base, .. } => base,
-            Inline::Break { .. } => {
-                next = whitespace::Next::LineEnd;
-                continue;
-            }
-            _ => {
-                next = whitespace::Next::Other;
-                continue;
-            }
-        };
-        // 要素をまたいで続く空白と改行は 1 つにまとめるので、空白だけの行内は飛ばす。
-        if let Some(c) = text
-            .chars()
-            .find(|c| !matches!(c, ' ' | '\t' | '\n' | '\r'))
-        {
-            next = whitespace::Next::Char(c);
-        }
-    }
-    table
 }
 
 /// 組む文字列の 1 字が、本文の何から来たか。
@@ -1990,31 +1947,106 @@ enum CharSource {
     Added,
 }
 
-/// 組む文字列の字の出どころ。`no_pos` は足した空白の番号（小さい方から）。
-fn plain_flags(text: &str, no_pos: &[usize]) -> Vec<CharSource> {
-    let mut no_pos = no_pos.iter().copied().peekable();
-    text.chars()
-        .enumerate()
-        .map(|(i, c)| {
-            if no_pos.next_if_eq(&i).is_none() && !is_dropped_from_plain(c) {
-                CharSource::Plain
-            } else {
-                CharSource::Added
-            }
+/// 組む文字列の 1 字の出どころと、組み始めの位置から数えた本文の位置。
+#[derive(Debug, Clone, Copy)]
+struct CharPos {
+    source: CharSource,
+    at: u32,
+}
+
+impl CharPos {
+    /// この字の後ろの本文の位置。
+    fn end(self) -> u32 {
+        self.at + u32::from(self.source == CharSource::Plain)
+    }
+}
+
+/// 行内の字の番号から、行内の頭から数えた本文の位置を引く表。
+struct PlainBefore(Option<Vec<u32>>);
+
+impl PlainBefore {
+    fn new(mask: &PlainMask, text: &str) -> Self {
+        Self((!mask.is_default(text)).then(|| {
+            let mut count = 0u32;
+            std::iter::once(0)
+                .chain(mask.counted(text).map(|counted| {
+                    count += u32::from(counted);
+                    count
+                }))
+                .collect()
+        }))
+    }
+
+    /// `raw` 字目より前にある本文の字の数。
+    fn at(&self, raw: usize) -> u32 {
+        match &self.0 {
+            Some(before) => before[raw.min(before.len() - 1)],
+            None => u32::try_from(raw).unwrap_or(u32::MAX),
+        }
+    }
+
+    fn is_counted(&self, raw: usize) -> bool {
+        self.at(raw + 1) > self.at(raw)
+    }
+
+    /// 行内の字 `raws` から順に作った文字列の、各字の出どころ。位置は初めの字の所から数える。
+    /// 同じ字が続くとき（タブを広げた空白）は、2 つ目から本文の字を持たない。
+    fn positions(&self, raws: impl Iterator<Item = usize>) -> Vec<CharPos> {
+        let mut base = None;
+        let mut previous: Option<(usize, CharPos)> = None;
+        raws.map(|raw| {
+            let base = *base.get_or_insert_with(|| self.at(raw));
+            let position = match previous {
+                Some((same, p)) if same == raw => CharPos {
+                    source: CharSource::Added,
+                    at: p.end(),
+                },
+                _ => CharPos {
+                    source: if self.is_counted(raw) {
+                        CharSource::Plain
+                    } else {
+                        CharSource::Added
+                    },
+                    at: self.at(raw).saturating_sub(base),
+                },
+            };
+            previous = Some((raw, position));
+            position
         })
         .collect()
+    }
 }
 
 /// 1 字が `count` 字に増える変換の後の出どころ。本文の字は、増えた字のうち最初の 1 字が持つ。
-fn expand_flags(flags: &[CharSource], counts: impl Iterator<Item = usize>) -> Vec<CharSource> {
+fn expand_flags(flags: &[CharPos], counts: impl Iterator<Item = usize>) -> Vec<CharPos> {
     let mut out = Vec::with_capacity(flags.len());
     for (&flag, count) in flags.iter().zip(counts) {
-        out.extend((0..count).map(|k| match flag {
-            CharSource::Plain if k > 0 => CharSource::Grown,
-            other => other,
+        out.extend((0..count).map(|k| match flag.source {
+            _ if k == 0 => flag,
+            CharSource::Plain => CharPos {
+                source: CharSource::Grown,
+                at: flag.end(),
+            },
+            _ => flag,
         }));
     }
     out
+}
+
+/// 組んだ文字列の番号が、そのまま本文の位置になるか。
+fn is_identity(flags: &[CharPos]) -> bool {
+    flags
+        .iter()
+        .zip(0u32..)
+        .all(|(f, i)| f.source == CharSource::Plain && f.at == i)
+}
+
+/// 組んだ文字列の `index` 字目の本文の位置。末尾の後ろは、最後の字の後ろ。
+fn position_at(flags: &[CharPos], index: usize) -> u32 {
+    match flags.get(index) {
+        Some(flag) => flag.at,
+        None => flags.last().map_or(0, |f| f.end()),
+    }
 }
 
 /// `text-transform` で、`text` の各字が何字になるか。[`apply_text_transform`] と同じ決め方。
@@ -2045,15 +2077,15 @@ fn transformed_char_counts<'a>(
 /// 改行やタブ、足した空白の分だけ本文の位置とずれるので、段落の字を引く前に直す。
 struct PlainPositions {
     base: u32,
-    /// `before[i]` は、`i` 字目より前にある本文の字の数。
+    /// `before[i]` は、`i` 字目の本文の位置（`base` からの数え）。末尾の後ろも持つ。
     before: Vec<u32>,
 }
 
 impl PlainPositions {
-    fn new(base: usize, flags: &[CharSource]) -> Self {
+    fn new(base: usize, flags: &[CharPos]) -> Self {
         Self {
             base: u32::try_from(base).unwrap_or(u32::MAX),
-            before: plain_counts(flags),
+            before: (0..=flags.len()).map(|i| position_at(flags, i)).collect(),
         }
     }
 
@@ -2069,21 +2101,9 @@ impl PlainPositions {
     }
 }
 
-/// 組む文字列の各字の前にある本文の字の数（末尾の後ろも含む）。
-fn plain_counts(flags: &[CharSource]) -> Vec<u32> {
-    let mut before = Vec::with_capacity(flags.len() + 1);
-    let mut count = 0u32;
-    before.push(count);
-    for &flag in flags {
-        count += u32::from(flag == CharSource::Plain);
-        before.push(count);
-    }
-    before
-}
-
 /// `items` の本文の字の位置を、組んだ文字列の番号（`base` からの数え）から、本文の位置へ直す。
 /// `flags` は組んだ文字列の各字の出どころ。増えた字だけを描く字形は、まとまりの 2 つ目と同じく扱う。
-fn to_plain_positions(items: &mut [Item], base: usize, flags: &[CharSource]) {
+fn to_plain_positions(items: &mut [Item], base: usize, flags: &[CharPos]) {
     if let Some(mut place) = plain_placer(base, flags) {
         for item in items {
             item.for_each_positioned_glyph_mut(&mut place);
@@ -2092,18 +2112,23 @@ fn to_plain_positions(items: &mut [Item], base: usize, flags: &[CharSource]) {
 }
 
 /// 組んだ文字列の番号の位置を本文の位置に直す手続き。直す所が無ければ `None`。
-fn plain_placer(base: usize, flags: &[CharSource]) -> Option<impl FnMut(&mut Glyph) + '_> {
-    if flags.iter().all(|&f| f == CharSource::Plain) {
+fn plain_placer(base: usize, flags: &[CharPos]) -> Option<impl FnMut(&mut Glyph) + '_> {
+    if is_identity(flags) {
         return None;
     }
-    let before = plain_counts(flags);
     let base = u32::try_from(base).unwrap_or(u32::MAX);
     Some(move |g: &mut Glyph| {
         let start = (g.char_offset.saturating_sub(base) as usize).min(flags.len());
         let end = (start + usize::from(g.char_len)).min(flags.len());
-        g.char_offset = base.saturating_add(before[start]);
-        g.char_len = u16::try_from(before[end] - before[start]).unwrap_or(u16::MAX);
-        if g.char_len == 0 && flags.get(start) == Some(&CharSource::Grown) {
+        let from = position_at(flags, start);
+        let to = if end > start {
+            flags[end - 1].end()
+        } else {
+            from
+        };
+        g.char_offset = base.saturating_add(from);
+        g.char_len = u16::try_from(to.saturating_sub(from)).unwrap_or(u16::MAX);
+        if g.char_len == 0 && flags.get(start).map(|f| f.source) == Some(CharSource::Grown) {
             g.flags.set_continues_cluster();
         }
     })
@@ -2202,30 +2227,18 @@ fn split_trailing_spaces(
     let mut tail = Vec::new();
     while let Some(mut run) = runs.pop() {
         let kept = run.text.trim_end_matches(' ').len();
-        let spaces = run.text.len() - kept;
-        if spaces == 0 {
+        if kept == run.text.len() {
             runs.push(run);
             break;
         }
-        // 分ける所より前にある字の数と、そのうち本文の字を持たない字の数。
         let chars = run.text[..kept].chars().count();
-        let (before, after): (Vec<usize>, Vec<usize>) = run
-            .no_pos
-            .as_slice()
-            .iter()
-            .partition(|&&index| index < chars);
-        tail.push(whitespace::Run {
-            text: run.text.split_off(kept),
-            offset: run.offset + chars - before.len(),
-            no_pos: after
-                .into_iter()
-                .map(|index| index - chars)
-                .collect::<Vec<_>>()
-                .into(),
-        });
+        let raws: Vec<usize> = run.raws().collect();
+        tail.push(whitespace::Run::from_raws(
+            run.text.split_off(kept),
+            &raws[chars..],
+        ));
         if kept > 0 {
-            run.no_pos = before.into();
-            runs.push(run);
+            runs.push(whitespace::Run::from_raws(run.text, &raws[..chars]));
             break;
         }
     }
@@ -2234,8 +2247,6 @@ fn split_trailing_spaces(
 }
 
 /// 空白の処理の結果を改行で分け、改行だけの [`whitespace::Run`] に直す（`pre` 系の `white-space` 用）。
-///
-/// 改行は本文の字に数えないので、後ろの断片の `offset` は改行の分を進めない。
 fn split_runs_at_newlines(runs: Vec<whitespace::Run>) -> Vec<whitespace::Run> {
     let mut out = Vec::with_capacity(runs.len());
     for run in runs {
@@ -2243,34 +2254,24 @@ fn split_runs_at_newlines(runs: Vec<whitespace::Run>) -> Vec<whitespace::Run> {
             out.push(run);
             continue;
         }
+        let raws: Vec<usize> = run.raws().collect();
         let total = run.text.split('\n').count();
-        let mut offset = run.offset;
-        // `text` の字の番号と、まだ振り分けていない `no_pos`。
+        // `text` の字の番号。
         let mut index = 0;
-        let mut no_pos = run.no_pos.as_slice().iter().copied().peekable();
         for (i, piece) in run.text.split('\n').enumerate() {
             if !piece.is_empty() {
                 let chars = piece.chars().count();
-                let mut own = Vec::new();
-                while let Some(n) = no_pos.next_if(|&n| n < index + chars) {
-                    own.push(n - index);
-                }
-                let plain =
-                    piece.chars().filter(|&c| !is_dropped_from_plain(c)).count() - own.len();
-                out.push(whitespace::Run {
-                    text: piece.to_string(),
-                    offset,
-                    no_pos: own.into(),
-                });
-                offset += plain;
+                out.push(whitespace::Run::from_raws(
+                    piece.to_string(),
+                    &raws[index..index + chars],
+                ));
                 index += chars;
             }
             if i + 1 < total {
-                out.push(whitespace::Run {
-                    text: "\n".to_string(),
-                    offset,
-                    no_pos: whitespace::NoPos::default(),
-                });
+                out.push(whitespace::Run::from_raws(
+                    "\n".to_string(),
+                    &raws[index..=index],
+                ));
                 index += 1;
             }
         }
@@ -6687,21 +6688,63 @@ fn chapter_segments(
         if marks {
             for inline in &block.inlines {
                 if let Inline::Text {
-                    text, char_offset, ..
+                    text,
+                    plain,
+                    char_offset,
+                    ..
                 }
                 | Inline::Ruby {
                     base: text,
+                    plain,
                     char_offset,
                     ..
                 } = inline
                 {
-                    // 本文の位置は改行とタブを数えない。
-                    let chars = text.chars().filter(|&c| !is_dropped_from_plain(c));
+                    // 本文の字だけを、本文の並びで控える。
+                    let chars = text
+                        .chars()
+                        .zip(plain.counted(text))
+                        .filter_map(|(c, counted)| counted.then_some(c));
                     positioned_chars(chars, *char_offset, &mut shaper.block_chars);
                 }
             }
         }
-        let next_chars = next_text_chars(&block.inlines);
+        // 次の字は、画面に出る行内から探す。整形済みの行内の空白と改行は、まとめない字。
+        let next_chars = next_hints(&block.inlines, |inline| {
+            #[cfg(test)]
+            NEXT_VISITED.with(|c| c.set(c.get() + 1));
+            let (Inline::Text { ctx, .. }
+            | Inline::Ruby { ctx, .. }
+            | Inline::Math { ctx, .. }
+            | Inline::Image { ctx, .. }
+            | Inline::Svg { ctx, .. }
+            | Inline::CellEnd { ctx, .. }) = inline
+            else {
+                return Look::Normal;
+            };
+            let style = resolve_cached(
+                &mut style_cache,
+                elems,
+                css,
+                resolve_ctx,
+                &root_default,
+                ctx.elem,
+            );
+            if style.display_none || (style.visibility_hidden && style.visibility_collapse) {
+                Look::Hidden
+            } else if matches!(inline, Inline::Text { .. } | Inline::Ruby { .. })
+                && matches!(
+                    style.white_space,
+                    crate::css::WhiteSpace::Pre
+                        | crate::css::WhiteSpace::PreWrap
+                        | crate::css::WhiteSpace::PreLine
+                )
+            {
+                Look::Preserved
+            } else {
+                Look::Normal
+            }
+        });
         for (inline_index, (inline, range)) in block.inline_ranges().enumerate() {
             ws_carry_update(&mut ws_carry, inline);
             if content_replacement.is_some() {
@@ -6763,8 +6806,10 @@ fn chapter_segments(
                 Inline::Text {
                     text,
                     ctx,
+                    plain,
                     char_offset,
                 } => {
+                    let before = PlainBefore::new(plain, text);
                     // 項目は 1 文字に 1 つ以上できるので、残りの項目の数より長い本文は、
                     // その長さ（バイト）で切る。
                     let keep = text.floor_char_boundary(block_item_limit - items.len());
@@ -6909,31 +6954,26 @@ fn chapter_segments(
                     let tab_width = (style.tab_size.round() as usize).clamp(1, 32);
                     let next_hint = next_chars[inline_index];
                     // 改行・タブ・続いた空白は CSS Text 3 の決まりで処理する。
-                    // 字の位置は本文の数え方に合わせ、取り除いた字の分は位置の隙間にする。
+                    // 字の位置は、本文の字の印（[`PlainBefore`]）から引く。
                     let ws_runs: Vec<whitespace::Run> = if pre {
                         let mut raw = String::with_capacity(text.len());
-                        // タブを広げた空白は、本文の字を持たない。
-                        let mut no_pos = Vec::new();
-                        let mut len = 0;
-                        for c in text.chars() {
+                        // 組む字が、行内の何字目から来たか。
+                        let mut raws = Vec::with_capacity(text.len());
+                        for (index, c) in text.chars().enumerate() {
                             if c == '\t' {
-                                no_pos.extend(len..len + tab_width);
                                 raw.extend(std::iter::repeat_n(' ', tab_width));
-                                len += tab_width;
+                                raws.extend(std::iter::repeat_n(index, tab_width));
                             } else {
                                 raw.push(c);
-                                len += 1;
+                                raws.push(index);
                             }
                         }
                         ws_carry = whitespace::Carry {
                             at_space: false,
                             prev: raw.chars().last(),
+                            broke: false,
                         };
-                        vec![whitespace::Run {
-                            text: raw,
-                            offset: 0,
-                            no_pos: no_pos.into(),
-                        }]
+                        vec![whitespace::Run::from_raws(raw, &raws)]
                     } else {
                         let mode = if style.white_space == crate::css::WhiteSpace::PreLine {
                             whitespace::Mode::PreLine
@@ -6968,7 +7008,7 @@ fn chapter_segments(
                         } else {
                             ws_run.text.clone()
                         };
-                        let char_offset = &(*char_offset + ws_run.offset);
+                        let char_offset = &(*char_offset + before.at(ws_run.offset) as usize);
                         let items_before = items.len();
                         // 約物の詰めを掛ける境。頭の 1 字の指定が分かれると、その後ろへ進める。
                         let mut join_from = items_before;
@@ -6977,10 +7017,10 @@ fn chapter_segments(
                         let changes_length = style.small_caps
                             || style.text_transform != crate::css::TextTransform::None;
                         let flags = (changes_length
-                            || !ws_run.no_pos.as_slice().is_empty()
-                            || raw.contains(is_dropped_from_plain))
+                            || before.0.is_some()
+                            || !ws_run.is_contiguous())
                         .then(|| {
-                            let flags = plain_flags(&raw, ws_run.no_pos.as_slice());
+                            let flags = before.positions(ws_run.raws());
                             if changes_length {
                                 expand_flags(&flags, transformed_char_counts(&raw, &style))
                             } else {
@@ -7242,8 +7282,10 @@ fn chapter_segments(
                     base,
                     rt,
                     ctx,
+                    plain,
                     char_offset,
                 } => {
+                    let before = PlainBefore::new(plain, base);
                     let style = resolve_cached(
                         &mut style_cache,
                         elems,
@@ -7288,12 +7330,10 @@ fn chapter_segments(
                         ws_carry = whitespace::Carry {
                             at_space: false,
                             prev: base.chars().last(),
+                            broke: false,
                         };
-                        vec![whitespace::Run {
-                            text: base.clone(),
-                            offset: 0,
-                            no_pos: whitespace::NoPos::default(),
-                        }]
+                        let raws: Vec<usize> = (0..base.chars().count()).collect();
+                        vec![whitespace::Run::from_raws(base.clone(), &raws)]
                     } else {
                         whitespace::process(
                             base,
@@ -7316,10 +7356,11 @@ fn chapter_segments(
                         split_trailing_spaces(runs)
                     };
                     // 外に置いた空白の分は、読みが持つ親の字の範囲に入れない。
-                    let outside: usize = tail
+                    let outside = tail
                         .iter()
-                        .map(|part| part.text.len() - part.no_pos.as_slice().len())
-                        .sum();
+                        .flat_map(whitespace::Run::raws)
+                        .filter(|&raw| before.is_counted(raw))
+                        .count();
                     let base_len =
                         base_len.saturating_sub(u16::try_from(outside).unwrap_or(u16::MAX));
                     for g in &mut rt_glyphs {
@@ -7328,15 +7369,11 @@ fn chapter_segments(
                     let changes_length = style.text_transform != crate::css::TextTransform::None;
                     let mut base_glyphs = Vec::new();
                     for part in runs {
-                        let at = *char_offset + part.offset;
+                        let at = *char_offset + before.at(part.offset) as usize;
                         let drawn = apply_text_transform(&part.text, &style);
                         let mut glyphs = shaper.shape(&drawn, style.font_size, vertical, &run, at);
-                        let no_pos = part.no_pos.as_slice();
-                        if changes_length
-                            || !no_pos.is_empty()
-                            || part.text.contains(is_dropped_from_plain)
-                        {
-                            let mut flags = plain_flags(&part.text, no_pos);
+                        if changes_length || before.0.is_some() || !part.is_contiguous() {
+                            let mut flags = before.positions(part.raws());
                             if changes_length {
                                 flags = expand_flags(
                                     &flags,
@@ -7357,7 +7394,7 @@ fn chapter_segments(
                         hang: [0.0; 2],
                     });
                     for part in tail {
-                        let at = *char_offset + part.offset;
+                        let at = *char_offset + before.at(part.offset) as usize;
                         let spaces = if style.white_space == crate::css::WhiteSpace::Nowrap {
                             part.text.replace(' ', "\u{00a0}")
                         } else {
@@ -7383,7 +7420,7 @@ fn chapter_segments(
                                 &mut items,
                             );
                         }
-                        let flags = plain_flags(&spaces, part.no_pos.as_slice());
+                        let flags = before.positions(part.raws());
                         to_plain_positions(&mut items[from..], at, &flags);
                     }
                 }
@@ -7392,6 +7429,7 @@ fn chapter_segments(
                     text,
                     ctx,
                     elem,
+                    plain: mask,
                     char_offset,
                 } => {
                     let mut style = resolve_cached(
@@ -7506,8 +7544,9 @@ fn chapter_segments(
                             &mut plain,
                         );
                     }
-                    if text.contains(is_dropped_from_plain) {
-                        let flags = plain_flags(text, &[]);
+                    let before = PlainBefore::new(mask, text);
+                    if before.0.is_some() {
+                        let flags = before.positions(0..text.chars().count());
                         to_plain_positions(&mut plain, *char_offset, &flags);
                     }
                     // 字で置くと決まっている式は、組まない。

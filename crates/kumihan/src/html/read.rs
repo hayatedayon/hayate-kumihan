@@ -6,6 +6,16 @@ use super::*;
 use crate::book::*;
 
 /// Plain text of one chapter, for search and position anchoring.
+///
+/// Character positions everywhere in this crate count the characters of this
+/// text. Its white space is what `white-space: normal` shows, whatever the CSS
+/// of the book or of the reader says: a run of spaces, tabs and line breaks
+/// that shows as a gap is one space, and one that shows as nothing (at the
+/// start or end of a line, or between two wide characters) is not in the text.
+/// Blocks and `<br>` are separated by one `\n`. Inside `pre`, `listing` and
+/// `textarea` elements the text is as written, without line breaks and tabs.
+/// Text that only CSS makes preformatted therefore copies with one space where
+/// the source had a line break.
 pub fn chapter_plain_text(chapter: &Chapter) -> String {
     crate::book::guarded_default(|| plain_text_of_markup(&chapter.xhtml, &chapter.href))
 }

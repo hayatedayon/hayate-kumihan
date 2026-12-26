@@ -477,6 +477,8 @@ mod ruby_end_tag_tests;
 #[cfg(test)]
 mod ruby_space_tests;
 #[cfg(test)]
+mod source_newline_tests;
+#[cfg(test)]
 mod test_vectors;
 mod text_decode;
 #[cfg(test)]
@@ -9199,23 +9201,23 @@ mod segment_break_tests {
     }
 
     #[test]
-    fn char_positions_do_not_move() {
-        // 改行と、通常の組みのタブは位置を数えない。字形の位置は、以前と同じく
-        // この字を除いた本文の位置になり、足した空白は位置を持たない。
+    fn char_positions_follow_the_shown_spaces() {
+        // 画面で空白 1 つになる改行とタブは本文の字で、消える改行は本文にも無い。
         let body = "one\ntwo  three\t four\n日本\n語 end\n";
-        let plain: Vec<char> = body.chars().filter(|c| !matches!(c, '\n' | '\t')).collect();
-        let g = glyphs(&format!("<p>{body}</p>"), false);
+        let source = format!("<p>{body}</p>");
+        let plain: Vec<char> = crate::html::plain_text_of_markup(&source, "c.xhtml")
+            .chars()
+            .collect();
+        assert_eq!(
+            plain.iter().collect::<String>(),
+            "one two three four 日本語 end"
+        );
+        let g = glyphs(&source, false);
         assert_eq!(text(&g), "one two three four 日本語 end");
-        let mut synth = 0;
         for (ch, offset, len) in g {
-            if len == 0 {
-                synth += 1;
-                assert_eq!(ch, ' ');
-            } else if ch != ' ' {
-                assert_eq!(plain[offset], ch, "offset {offset}");
-            }
+            assert_eq!(len, 1, "{ch} {offset}");
+            assert_eq!(plain[offset], ch, "offset {offset}");
         }
-        assert_eq!(synth, 2);
     }
 }
 

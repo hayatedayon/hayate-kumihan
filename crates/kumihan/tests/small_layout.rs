@@ -48,14 +48,11 @@ fn the_text_of_a_book_from_text_is_the_text_with_newlines_normalized() {
         ("a\r\nb\rc", "a\nb\nc"),
         ("a\n\nb\n\n\nc", "a\n\nb\n\n\nc"),
         ("\na\n", "\na\n"),
-        (
-            "  lead\n\u{3000}字下げ\nend  ",
-            "  lead\n\u{3000}字下げ\nend  ",
-        ),
+        ("  lead\n\u{3000}字下げ\nend  ", "lead\n\u{3000}字下げ\nend"),
         ("<b>&amp;</b>", "<b>&amp;</b>"),
-        // 今の版の組版はタブを落とし、空白だけの 1 行には字を残さない。組版の側が直ったら、
+        // 今の版はタブを空白 1 つにまとめ、空白だけの 1 行には字を残さない。組版の側が直ったら、
         // この 2 つの期待値を替える。
-        ("a\tb", "ab"),
+        ("a\tb", "a b"),
         ("", ""),
         ("   ", ""),
     ] {
