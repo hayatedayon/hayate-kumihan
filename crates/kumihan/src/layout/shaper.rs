@@ -1532,7 +1532,6 @@ impl Shaper<'_> {
         mark_style.letter_spacing = 0.0;
         mark_style.word_spacing = 0.0;
         mark_style.emphasis = false;
-        mark_style.link = None;
         let mut set = Vec::with_capacity(glyphs.len());
         for mut g in std::mem::take(glyphs) {
             if g.glyph_id != 0 && is_oriented_mark(g.ch) {

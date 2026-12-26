@@ -16455,6 +16455,35 @@ mod glyph_tests {
         }
     }
 
+    /// 組み直したダッシュも、リンクの中の字のまま。
+    #[test]
+    fn a_reshaped_dash_stays_in_its_link() {
+        let mut fs =
+            FontSystem::new_with_locale_and_db("en-US".to_string(), fontdb::Database::new());
+        fs.db_mut().load_font_data(DASH.to_vec());
+        let mut shaper = Shaper::new(&mut fs);
+        let computed = ComputedStyle {
+            font_family: Some("HayateTestDash".to_string()),
+            ..ComputedStyle::default()
+        };
+        for orientation in [TextOrientation::Mixed, TextOrientation::Upright] {
+            let mut style = RunStyle::from_computed(&computed, &LayoutSettings::default(), &[]);
+            style.text_orientation = orientation;
+            style.link = Some("x".into());
+            let mut items = Vec::new();
+            let text = "\u{2014}\u{2014}\u{2015}";
+            push_vertical_text(&mut shaper, text, 40.0, &style, 0, &mut items);
+            assert!(!items.is_empty());
+            for item in &items {
+                let Item::Glyph(g) = item else {
+                    panic!("字形でない");
+                };
+                let link = g.deco.as_ref().and_then(|d| d.link.as_deref());
+                assert_eq!(link, Some("x"), "{orientation:?}");
+            }
+        }
+    }
+
     /// 2 つ続く `—` は間で折り返さない。1 つの `—` の前は折り返せる。
     #[test]
     fn a_pair_of_em_dashes_is_not_broken() {
