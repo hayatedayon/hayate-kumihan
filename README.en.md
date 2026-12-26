@@ -117,6 +117,7 @@ To typeset HTML or plain text as a single page, call `Engine::layout_html` or `E
 The returned page belongs to no book, so when you need selection or text positions, make a book and a session as before.
 
 The lines of a laid-out page are read in order with `Page::lines`, and from a point or a position in the book `line_at_point` and `line_of` find a line and `caret_rect` the place to draw a caret.
+These are for a screen that shows a book: there is nothing for editing text (inserting or deleting characters, or laying out again only the part that changed).
 
 ## Platforms
 

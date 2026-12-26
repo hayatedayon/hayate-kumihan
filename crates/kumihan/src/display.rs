@@ -817,6 +817,10 @@ impl Page {
     /// [`position_at_point`](Page::position_at_point) gives back a
     /// position that was taken from it, except where the boxes of two
     /// characters overlap there.
+    ///
+    /// The caret is for showing a place in a book that is read. The library is
+    /// not made for editing text: it has no insertion or deletion, and a page
+    /// is not laid out again in part.
     pub fn caret_rect(&self, at: BookPosition) -> Option<Rect> {
         let (glyph, after) = self.caret_glyphs(at, None)?.0;
         Some(self.caret_beside(glyph, after, at.char_offset.get()))
