@@ -39,7 +39,7 @@
 //! let book = open("book.epub").unwrap();
 //! println!("{} ({} chapters)", book.title(), book.chapters().len());
 //! let engine = Engine::new();
-//! let mut session = engine.session(book).unwrap();
+//! let mut session = engine.session(&book).unwrap();
 //! let layout = session.layout(&LayoutSettings::default()).unwrap();
 //! println!("{} pages", layout.pages.len());
 //! ```

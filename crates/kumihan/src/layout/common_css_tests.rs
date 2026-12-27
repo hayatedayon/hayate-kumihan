@@ -1,11 +1,12 @@
 //! 画像の寄せ、一覧の印の後の空き、既定の字下げを付ける箱。
 
-use crate::book::{Book, Chapter};
+use crate::book::Chapter;
+use crate::book::Inner;
 use crate::display::{DisplayItem, Page};
 use crate::{Engine, LayoutSettings};
 
 fn page(body: &str, css: &str, vertical: bool) -> Page {
-    let mut book = Book {
+    let mut book = Inner {
         vertical,
         chapters: vec![Chapter {
             href: "c.xhtml".into(),
@@ -15,7 +16,8 @@ fn page(body: &str, css: &str, vertical: bool) -> Page {
         }],
         css: css.to_string(),
         ..Default::default()
-    };
+    }
+    .into_test_book();
     let mut png = std::io::Cursor::new(Vec::new());
     image::RgbaImage::new(100, 100)
         .write_to(&mut png, image::ImageFormat::Png)

@@ -1,12 +1,13 @@
 //! `display: none`・`visibility: hidden`・`hidden` 属性で隠した所の組みのテスト。
 
+use crate::book::Inner;
 use crate::book::{Book, Chapter};
 use crate::display::{DisplayItem, LinkTarget, Page};
 use crate::location::{BookPosition, CharOffset};
 use crate::{Engine, HitVisibility, LayoutSettings, SearchOptions, SpeechOptions};
 
 fn book(css: &str, bodies: &[&str]) -> Book {
-    let mut book = Book {
+    let mut book = Inner {
         chapters: bodies
             .iter()
             .enumerate()
@@ -20,7 +21,8 @@ fn book(css: &str, bodies: &[&str]) -> Book {
             .collect(),
         css: css.to_string(),
         ..Default::default()
-    };
+    }
+    .into_test_book();
     book.images.insert("i.png".into(), tiny_png(40, 40).into());
     book
 }

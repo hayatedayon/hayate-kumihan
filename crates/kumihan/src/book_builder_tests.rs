@@ -440,6 +440,36 @@ fn another_language_is_used_as_if_the_book_said_it() {
 }
 
 #[test]
+fn copies_of_a_book_share_their_contents() {
+    let book = BookBuilder::new()
+        .chapter_html("c.xhtml", "<html><body><p>本文</p></body></html>")
+        .build()
+        .unwrap();
+    for copy in [
+        book.clone(),
+        book.with_language("ko"),
+        book.without_language(),
+    ] {
+        assert!(std::ptr::eq(book.chapters(), copy.chapters()));
+    }
+    let engine = Engine::new();
+    let session = engine.session(&book).unwrap();
+    assert!(std::ptr::eq(book.chapters(), session.book().chapters()));
+}
+
+#[test]
+fn debug_output_of_a_book_does_not_hold_its_contents() {
+    let book = BookBuilder::new()
+        .title("題")
+        .chapter_html("c.xhtml", "<html><body><p>中身の文</p></body></html>")
+        .build()
+        .unwrap();
+    let out = format!("{book:?}");
+    assert!(out.contains("題") && out.contains("chapters: 1"), "{out}");
+    assert!(!out.contains("中身の文"), "{out}");
+}
+
+#[test]
 fn the_writing_mode_is_read_from_the_css_unless_it_is_given() {
     let vertical = || BookBuilder::new().common_css("html { writing-mode: vertical-rl }");
     assert!(vertical().build().unwrap().vertical);

@@ -254,7 +254,7 @@ impl Fonts {
     /// #     "/tests/fonts/HayateTestSerif.ttf"
     /// # )))?;
     /// let book = Book::from_html("<p>永い</p>", "title")?;
-    /// let pages = engine.session(book)?.layout(&LayoutSettings::default())?.pages;
+    /// let pages = engine.session(&book)?.layout(&LayoutSettings::default())?.pages;
     /// for item in pages[0].items() {
     ///     let DisplayItem::Glyph(glyph) = item else {
     ///         continue;

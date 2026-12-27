@@ -169,9 +169,7 @@ fn dropping_a_job_midway_leaves_the_session_usable() {
 fn another_session_is_refused_and_ends_the_job() {
     let (engine, mut session, settings) = open(book());
     // 同じ本を同じ engine で開き直しても、別の session。
-    let mut other = engine
-        .session(std::sync::Arc::clone(session.book()))
-        .unwrap();
+    let mut other = engine.session(session.book()).unwrap();
     for start in [false, true] {
         let mut job = session.chapter_pages(0, &settings).unwrap();
         if start {

@@ -1,13 +1,14 @@
 //! 一覧の印の番号（`ol`・`li` の属性、`list-style-type`、`list-item` の counter）。
 
-use crate::book::{Book, Chapter};
+use crate::book::Chapter;
+use crate::book::Inner;
 use crate::display::DisplayItem;
 use crate::{Engine, LayoutSettings};
 
 /// 章を横と縦で組み、印の字（注記の字形）を並べた文字列が同じであることを確かめて返す。
 fn markers(body: &str, css: &str) -> String {
     let [horizontal, vertical] = [false, true].map(|vertical| {
-        let book = Book {
+        let book = Inner {
             vertical,
             chapters: vec![Chapter {
                 href: "c.xhtml".into(),
@@ -17,7 +18,8 @@ fn markers(body: &str, css: &str) -> String {
             }],
             css: css.to_string(),
             ..Default::default()
-        };
+        }
+        .into_test_book();
         let mut engine = Engine::builder().system_fonts(false).build();
         let family = engine
             .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))
@@ -170,7 +172,7 @@ fn numbers_at_the_ends_of_the_ranges_are_written_in_digits_or_cycled() {
 
 /// 絵の表示項目の数。
 fn pictures(body: &str, css: &str, vertical: bool, size: (u32, u32)) -> Vec<(f32, f32)> {
-    let mut book = Book {
+    let mut book = Inner {
         vertical,
         chapters: vec![Chapter {
             href: "c.xhtml".into(),
@@ -180,7 +182,8 @@ fn pictures(body: &str, css: &str, vertical: bool, size: (u32, u32)) -> Vec<(f32
         }],
         css: css.to_string(),
         ..Default::default()
-    };
+    }
+    .into_test_book();
     let mut png = std::io::Cursor::new(Vec::new());
     image::RgbaImage::new(size.0, size.1)
         .write_to(&mut png, image::ImageFormat::Png)
@@ -287,7 +290,7 @@ fn an_unreadable_marker_picture_falls_back_to_the_marker_of_the_type() {
 fn justification_does_not_widen_the_space_after_a_marker() {
     // 印の後ろの端と本文の 1 字目の間。
     let gap = |align: &str, vertical: bool| {
-        let book = Book {
+        let book = Inner {
             vertical,
             chapters: vec![Chapter {
                 href: "c.xhtml".into(),
@@ -300,7 +303,8 @@ fn justification_does_not_widen_the_space_after_a_marker() {
             }],
             css: format!("li {{ text-align: {align}; text-indent: 1em }}"),
             ..Default::default()
-        };
+        }
+        .into_test_book();
         let mut engine = Engine::builder().system_fonts(false).build();
         let family = engine
             .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))
@@ -362,7 +366,7 @@ fn justification_does_not_widen_the_space_after_a_marker_picture() {
         image::RgbaImage::new(10, 10)
             .write_to(&mut png, image::ImageFormat::Png)
             .unwrap();
-        let mut book = Book {
+        let mut book = Inner {
             vertical,
             chapters: vec![Chapter {
                 href: "c.xhtml".into(),
@@ -372,7 +376,8 @@ fn justification_does_not_widen_the_space_after_a_marker_picture() {
             }],
             css: css.to_string(),
             ..Default::default()
-        };
+        }
+        .into_test_book();
         book.insert_image("m.png", png.into_inner());
         let mut engine = Engine::builder().system_fonts(false).build();
         let family = engine

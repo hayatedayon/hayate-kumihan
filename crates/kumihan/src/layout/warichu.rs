@@ -332,8 +332,9 @@ pub(super) fn rows(content: &[Item], split: usize, outer: Outer) -> [(Line, f32)
 
 #[cfg(test)]
 mod tests {
+    use crate::book::Inner;
     use crate::display::{DisplayItem, GlyphPlacement, Page};
-    use crate::{Book, Chapter, Engine, LayoutSettings, WritingMode};
+    use crate::{Chapter, Engine, LayoutSettings, WritingMode};
 
     const SERIF: &[u8] = include_bytes!("../../tests/fonts/HayateTestSerif.ttf");
 
@@ -344,7 +345,7 @@ mod tests {
             .max_layout_threads(1)
             .build();
         engine.load_user_font_bytes(SERIF).unwrap();
-        let book = Book {
+        let book = Inner {
             chapters: vec![Chapter {
                 href: "c.xhtml".to_string(),
                 xhtml: format!("<html><body><p>{body}</p></body></html>"),
@@ -357,8 +358,9 @@ mod tests {
                 ".aozora-warichu { font-size: 0.5em; } p { margin: 0; text-indent: 0; }"
                     .to_string(),
             )],
-            ..Book::default()
-        };
+            ..Inner::default()
+        }
+        .into_test_book();
         let settings = LayoutSettings {
             writing_mode: Some(if vertical {
                 WritingMode::Vertical
@@ -703,15 +705,16 @@ mod tests {
         crate::layout::TEST_ITEM_CEILING.with(|c| c.set(Some(100)));
         let mut engine = Engine::builder().system_fonts(false).build();
         engine.load_user_font_bytes(SERIF).unwrap();
-        let book = Book {
+        let book = Inner {
             chapters: vec![Chapter {
                 href: "c.xhtml".to_string(),
                 xhtml: format!("<html><body><p>{body}</p></body></html>"),
                 linear: true,
                 ..Default::default()
             }],
-            ..Book::default()
-        };
+            ..Inner::default()
+        }
+        .into_test_book();
         let out = engine
             .session(book)
             .unwrap()

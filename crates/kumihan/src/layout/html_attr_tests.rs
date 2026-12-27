@@ -1,6 +1,7 @@
 //! HTML の見た目の属性（`align`・`bgcolor`・`<font color face>`・`<center>`・`img` の寸法）。
 
-use crate::book::{Book, Chapter};
+use crate::book::Chapter;
+use crate::book::Inner;
 use crate::display::{DisplayItem, Page};
 use crate::{Engine, LayoutSettings};
 
@@ -11,7 +12,7 @@ fn page(body: &str, css: &str, vertical: bool) -> Page {
 }
 
 fn page_with(body: &str, css: &str, vertical: bool, set: impl Fn(&mut LayoutSettings)) -> Page {
-    let mut book = Book {
+    let mut book = Inner {
         vertical,
         chapters: vec![Chapter {
             href: "c.xhtml".into(),
@@ -21,7 +22,8 @@ fn page_with(body: &str, css: &str, vertical: bool, set: impl Fn(&mut LayoutSett
         }],
         css: css.to_string(),
         ..Default::default()
-    };
+    }
+    .into_test_book();
     let mut png = std::io::Cursor::new(Vec::new());
     image::RgbaImage::new(10, 10)
         .write_to(&mut png, image::ImageFormat::Png)
@@ -142,7 +144,7 @@ fn the_size_attributes_of_an_image_are_read() {
 
 /// 400 × 600 のページに組んだ、100 × 50 の絵の (幅, 高さ)。
 fn wide_picture(attributes: &str, css: &str, vertical: bool) -> (f32, f32) {
-    let mut book = Book {
+    let mut book = Inner {
         vertical,
         chapters: vec![Chapter {
             href: "c.xhtml".into(),
@@ -152,7 +154,8 @@ fn wide_picture(attributes: &str, css: &str, vertical: bool) -> (f32, f32) {
         }],
         css: css.to_string(),
         ..Default::default()
-    };
+    }
+    .into_test_book();
     let mut png = std::io::Cursor::new(Vec::new());
     image::RgbaImage::new(100, 50)
         .write_to(&mut png, image::ImageFormat::Png)

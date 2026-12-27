@@ -3445,8 +3445,8 @@ mod tests {
                     .unwrap()
             })
             .collect();
-        // 写した本は章の読みの覚えを持たないので、ここからの読みを数えられる。
-        let mut book = book.clone();
+        // 写しは章の読みの覚えを共有するので、作り直した本で読みを数える。
+        let mut book = self::book();
         crate::location::CHAPTER_READS.with(|reads| reads.set(0));
         let ranges: Vec<ChapterRange> = book
             .resolve_cfis(&cfis)

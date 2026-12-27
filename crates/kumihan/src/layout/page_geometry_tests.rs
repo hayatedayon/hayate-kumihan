@@ -1,6 +1,7 @@
 //! 余白の合成（`PageGeometry`）と、ページの箱を基準にする長さ。
 
 use super::PageGeometry;
+use crate::book::Inner;
 use crate::book::{Book, Chapter};
 use crate::display::{ClipPath, DisplayItem, Page, Rect};
 use crate::{Engine, LayoutSettings, ScrollMode, WritingMode};
@@ -107,7 +108,7 @@ fn every_item_moves_by_the_difference_of_the_margins() {
         <div class=\"cols\"><p>段組の文章を長く続けて書いて、二つの段に分けます。</p></div>\
         <div class=\"abs\">位置</div><p><math><mi>x</mi><mo>=</mo><mn>1</mn></math></p>\
         <aside epub:type=\"footnote\" id=\"n\"><p>注の本文</p></aside>";
-    let book = Book {
+    let book = Inner {
         chapters: vec![Chapter {
             href: "c.xhtml".into(),
             xhtml: format!(
@@ -121,7 +122,8 @@ fn every_item_moves_by_the_difference_of_the_margins() {
             .abs { position: absolute; top: 2em; left: 3em } td { border: 1px solid }"
             .into(),
         ..Default::default()
-    };
+    }
+    .into_test_book();
     let (_, engine, mut settings) = book_and_engine("");
     let mut session = engine.session(book).unwrap();
     for mode in [WritingMode::Horizontal, WritingMode::Vertical] {
@@ -188,7 +190,7 @@ fn the_same_margin_on_both_sides_gives_the_same_area_as_twice_the_margin() {
 /// `vh` と `vw` は、余白を引く前のページの大きさを指す。
 #[test]
 fn viewport_units_read_the_page_whatever_the_margins() {
-    let book = Book {
+    let book = Inner {
         chapters: vec![Chapter {
             href: "c.xhtml".into(),
             xhtml: "<html><body><p><span style=\"font-size:5vw\">あ</span><span style=\"font-size:5vh\">い</span></p></body></html>".into(),
@@ -196,7 +198,7 @@ fn viewport_units_read_the_page_whatever_the_margins() {
             ..Default::default()
         }],
         ..Default::default()
-    };
+    }.into_test_book();
     let mut engine = Engine::builder().system_fonts(false).build();
     let family = engine
         .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))
@@ -228,7 +230,7 @@ fn viewport_units_read_the_page_whatever_the_margins() {
 
 /// テスト用の字体だけで、1 章の本を組むエンジンと設定。
 fn book_and_engine(css: &str) -> (Book, Engine, LayoutSettings) {
-    let book = Book {
+    let book = Inner {
         chapters: vec![Chapter {
             href: "c.xhtml".into(),
             xhtml: "<html><body><p>あいうえお</p></body></html>".into(),
@@ -237,7 +239,8 @@ fn book_and_engine(css: &str) -> (Book, Engine, LayoutSettings) {
         }],
         css: format!("p {{ margin: 0; text-indent: 0 }} {css}"),
         ..Default::default()
-    };
+    }
+    .into_test_book();
     let mut engine = Engine::builder().system_fonts(false).build();
     let family = engine
         .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))

@@ -1,5 +1,6 @@
 //! 辞書を行があふれた所で引いても、項目を作るときに引くのと同じ行になることを、乱数の段落で比べる。
 
+use crate::book::Inner;
 use crate::book::{Book, Chapter};
 use crate::{Engine, LayoutSettings};
 
@@ -142,7 +143,7 @@ fn book(seed: u64) -> Book {
         ));
     }
     let lang = if japanese { "ja" } else { "en" };
-    Book {
+    Inner {
         chapters: vec![Chapter {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html lang=\"{lang}\"><body>{body}<p id=\"x\">x</p></body></html>"),
@@ -155,6 +156,7 @@ fn book(seed: u64) -> Book {
             .to_string(),
         ..Default::default()
     }
+    .into_test_book()
 }
 
 fn lay(engine: &Engine, seed: u64, size: (f32, f32), eager: bool) -> String {
@@ -252,7 +254,7 @@ fn words_are_split_after_their_positions_move() {
             format!("<p>{word}</p>"),
         ),
     ] {
-        let book = Book {
+        let book = Inner {
             chapters: vec![Chapter {
                 href: "OEBPS/c.xhtml".to_string(),
                 xhtml: format!("<html lang=\"en\"><body>{body}</body></html>"),
@@ -261,7 +263,7 @@ fn words_are_split_after_their_positions_move() {
             }],
             css: format!("p {{ margin: 0 }} {css}"),
             ..Default::default()
-        };
+        }.into_test_book();
         for width in 130..260 {
             let lay = |eager: bool| {
                 crate::layout::set_eager_hyphenation(eager);
@@ -288,7 +290,7 @@ fn words_are_split_after_their_positions_move() {
 
 /// 章の本文を 1 度組むのにかかる時間。
 fn time(engine: &Engine, body: &str, vertical: bool) -> std::time::Duration {
-    let book = Book {
+    let book = Inner {
         chapters: vec![Chapter {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html lang=\"en\"><body>{body}</body></html>"),
@@ -297,7 +299,8 @@ fn time(engine: &Engine, body: &str, vertical: bool) -> std::time::Duration {
         }],
         vertical,
         ..Default::default()
-    };
+    }
+    .into_test_book();
     let settings = LayoutSettings::default();
     let mut session = engine.session(book).unwrap();
     let started = std::time::Instant::now();
@@ -355,15 +358,18 @@ fn hyphenating_uppercased_letters_at_the_overflow_gives_the_same_lines() {
     let body = "<p style=\"text-transform: uppercase\">straße straßenbahn information \
         großzügig incomprehensibilities responsibility</p>"
         .repeat(3);
-    let book = || Book {
-        chapters: vec![Chapter {
-            href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html lang=\"ja\"><body>{body}</body></html>"),
-            linear: true,
+    let book = || {
+        Inner {
+            chapters: vec![Chapter {
+                href: "OEBPS/c.xhtml".to_string(),
+                xhtml: format!("<html lang=\"ja\"><body>{body}</body></html>"),
+                linear: true,
+                ..Default::default()
+            }],
+            vertical: true,
             ..Default::default()
-        }],
-        vertical: true,
-        ..Default::default()
+        }
+        .into_test_book()
     };
     let mut split = false;
     for height in (150..600).step_by(11) {

@@ -1,5 +1,6 @@
 //! 式を行に分ける所と、独立した行の式のテスト。分ける候補は試験の印で作る。
 
+use crate::book::Inner;
 use crate::book::{Book, Chapter};
 use crate::display::{DisplayItem, GlyphPlacement, Page};
 use crate::layout::{FORCE_BREAKS, NO_BREAKS, WHOLE_PAGE};
@@ -19,7 +20,7 @@ fn book(body: &str) -> Book {
         Some((css, body)) => (css.to_string(), body),
         None => (String::new(), body),
     };
-    Book {
+    Inner {
         css,
         chapters: vec![Chapter {
             href: "OEBPS/c.xhtml".to_string(),
@@ -29,6 +30,7 @@ fn book(body: &str) -> Book {
         }],
         ..Default::default()
     }
+    .into_test_book()
 }
 
 /// 幅 600px（余白 30px、行の長さ 540px）のページに組む。`split` は試験の分ける候補を作り、

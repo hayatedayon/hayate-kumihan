@@ -272,6 +272,7 @@ impl Book {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::book::Inner;
     use crate::location::{BookPosition, CharOffset};
 
     const SMALL: Limits = Limits {
@@ -345,10 +346,11 @@ mod tests {
     }
 
     fn book_of(chapters: Vec<Chapter>) -> Book {
-        Book {
+        Inner {
             chapters,
             ..Default::default()
         }
+        .into_test_book()
     }
 
     /// 覚えのある本の、本文と CFI の答えが、覚えの無い写しと同じ。

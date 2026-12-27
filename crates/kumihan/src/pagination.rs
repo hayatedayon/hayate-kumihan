@@ -180,12 +180,12 @@ impl Spans {
 /// 本は変わらないので、値も変わらない。
 #[derive(Clone)]
 pub(crate) struct BookKey {
-    book: Arc<Book>,
+    book: Book,
     key: Arc<OnceLock<u64>>,
 }
 
 impl BookKey {
-    pub(crate) fn new(book: Arc<Book>) -> Self {
+    pub(crate) fn new(book: Book) -> Self {
         Self {
             book,
             key: Arc::default(),

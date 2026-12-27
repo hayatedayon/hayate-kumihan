@@ -77,7 +77,7 @@ impl BookSession {
     /// # fn main() -> hayate_kumihan::Result<()> {
     /// # let mut engine = Engine::builder().system_fonts(false).build();
     /// # engine.load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))?;
-    /// # let mut session = engine.session(Book::from_text("a", "t")?)?;
+    /// # let mut session = engine.session(&Book::from_text("a", "t")?)?;
     /// let settings = LayoutSettings::default();
     /// let mut chapter = session.chapter_pages(0, &settings)?;
     /// while let Some(page) = chapter.next_page(&mut session, LayoutControl::new())? {

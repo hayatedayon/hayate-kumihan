@@ -64,7 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{} ({} chapters)", book.title(), book.chapters().len());
 
     let engine = Engine::new();
-    let mut session = engine.session(book)?;
+    let mut session = engine.session(&book)?;
     let pages = session.layout(&LayoutSettings::default())?.pages;
     let mut renderer = Renderer::new();
     let drawn = renderer.render(&pages[0], &RenderOptions::new(1.0))?;
@@ -143,7 +143,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .chapter_html("1.xhtml", chapter)
         .toc_entry(TocItem::new("はじめに", "1.xhtml#start"))
         .build()?;
-    let mut session = Engine::new().session(book)?;
+    let mut session = Engine::new().session(&book)?;
     let pages = session.layout(&LayoutSettings::default())?.pages;
     println!("{} pages", pages.len());
     Ok(())

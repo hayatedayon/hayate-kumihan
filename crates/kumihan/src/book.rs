@@ -225,8 +225,19 @@ thread_local! {
 /// same methods of [`OpenOptions`]. The resources (images, fonts, style
 /// sheets) are private; read them through the accessors such as
 /// [`Book::image`] and [`Book::cover_bytes`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Book {
+    /// 本の中身。写しは分け合う。
+    inner: Arc<Inner>,
+    /// [`Book::with_language`]・[`Book::without_language`] が本の言語の代わりに使う値。
+    /// `None` は代わりが無いこと、`Some(None)` は言語を無いものにすること。
+    pub(crate) language_override: Option<Option<Arc<str>>>,
+}
+
+/// What a [`Book`] holds. It has nothing to read from outside the crate.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct Inner {
     /// What making the book left out. See [`Book::warnings`].
     pub(crate) warnings: Vec<BookWarning>,
     pub(crate) title: String,
@@ -287,9 +298,61 @@ pub struct Book {
     pub(crate) text_lengths: TextLengths,
     /// 章の本文と CFI の対応の覚え。
     pub(crate) chapter_cache: ChapterCache,
-    /// [`Book::with_language`]・[`Book::without_language`] が本の言語の代わりに使う値。
-    /// `None` は代わりが無いこと、`Some(None)` は言語を無いものにすること。
-    pub(crate) language_override: Option<Option<Arc<str>>>,
+}
+
+// クレートの中は欄を `book.欄` で読む。
+#[doc(hidden)]
+impl std::ops::Deref for Book {
+    type Target = Inner;
+
+    fn deref(&self) -> &Inner {
+        &self.inner
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for Book {
+    fn deref_mut(&mut self) -> &mut Inner {
+        Arc::make_mut(&mut self.inner)
+    }
+}
+
+impl std::fmt::Debug for Book {
+    /// 中身は出さない。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Book")
+            .field("title", &self.title)
+            .field("chapters", &self.chapters.len())
+            .field("language", &self.language())
+            .finish_non_exhaustive()
+    }
+}
+
+// 本・本の情報・開き方は、スレッドの間で渡せて分け合える。
+const _: () = {
+    const fn shared<T: Send + Sync>() {}
+    shared::<Book>();
+    shared::<crate::info::BookInfo>();
+    shared::<OpenOptions>();
+};
+
+#[cfg(test)]
+impl Inner {
+    /// テストが欄を書いて作った中身を本にする。
+    pub(crate) fn into_test_book(self) -> Book {
+        Book {
+            inner: Arc::new(self),
+            language_override: None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Default for Inner {
+    fn default() -> Self {
+        let book = BookParts::default().into_book();
+        Arc::unwrap_or_clone(book.inner)
+    }
 }
 
 /// クレートの中のテストが、要る欄だけを書いて本を作る。
@@ -383,7 +446,7 @@ impl BookParts {
         let under = if layered_css { css.as_str() } else { "" };
         let chapter_css = CssText::shared_over(chapter_css, under);
         let sheet_totals = SheetTotals::of(&chapter_css, &css);
-        Book {
+        let inner = Inner {
             text_lengths: TextLengths::default(),
             sheets: Default::default(),
             chapter_cache: ChapterCache::default(),
@@ -416,6 +479,9 @@ impl BookParts {
             content_features,
             format,
             protection,
+        };
+        Book {
+            inner: Arc::new(inner),
             language_override: None,
         }
     }
@@ -681,12 +747,19 @@ pub enum BookWarningKind {
 pub(crate) struct Warnings(pub(crate) Vec<BookWarning>);
 
 impl Book {
+    /// 作った本の中身を書き換える。写しがあれば、そちらは変えない。
+    #[allow(dead_code)] // 形式の feature がどれも無いと、呼ぶ所が無い
+    pub(crate) fn inner_mut(&mut self) -> &mut Inner {
+        Arc::make_mut(&mut self.inner)
+    }
+
     /// Adds a warning to a book that is already made.
     #[allow(dead_code)] // 形式の feature がどれも無いと、呼ぶ所が無い
     pub(crate) fn warn(&mut self, kind: BookWarningKind, href: Option<&str>) {
-        let mut warnings = Warnings(std::mem::take(&mut self.warnings));
+        let inner = self.inner_mut();
+        let mut warnings = Warnings(std::mem::take(&mut inner.warnings));
         warnings.push(kind, href);
-        self.warnings = warnings.0;
+        inner.warnings = warnings.0;
     }
 }
 

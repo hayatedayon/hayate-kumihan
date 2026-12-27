@@ -586,7 +586,7 @@ impl PaginationCache {
     /// # use hayate_kumihan::{cache::PaginationCache, Engine, LayoutControl, LayoutSettings};
     /// # fn example(engine: Engine, book: hayate_kumihan::Book) -> hayate_kumihan::Result<()> {
     /// let settings = LayoutSettings::default();
-    /// let mut session = engine.session(book.clone())?;
+    /// let mut session = engine.session(&book)?;
     /// let paginated = session.paginate(&settings, LayoutControl::new())?;
     /// let cache = PaginationCache::from_pagination(&paginated.pagination)?;
     /// cache.check(&book, &settings, session.layout_environment_key())?;
@@ -629,7 +629,7 @@ impl PaginationCache {
     /// # use hayate_kumihan::{cache::PaginationCache, Engine, LayoutSettings};
     /// # fn example(engine: Engine, book: hayate_kumihan::Book) -> hayate_kumihan::Result<()> {
     /// let settings = LayoutSettings::default();
-    /// let mut session = engine.session(book.clone())?;
+    /// let mut session = engine.session(&book)?;
     /// let mut builder =
     ///     PaginationCache::builder(&book, &settings, session.layout_environment_key());
     /// for chapter in 0..book.chapters().len() {

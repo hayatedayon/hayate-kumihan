@@ -1,6 +1,7 @@
 //! 分かち書きする文字の語と、`word-break: keep-all` の字の並びが、行の途中で切れないことのテスト。
 
-use crate::book::{Book, Chapter};
+use crate::book::Chapter;
+use crate::book::Inner;
 use crate::display::{DisplayItem, GlyphPlacement, Page};
 use crate::{BookSession, Engine, Hyphenation, LayoutSettings};
 
@@ -20,7 +21,7 @@ fn engine() -> Engine {
 
 /// 字 21 px、行の長さ `width` px で組んだ、全部のページ。
 fn pages(body: &str, css: &str, vertical: bool, width: f32) -> Vec<Page> {
-    let book = Book {
+    let book = Inner {
         chapters: vec![Chapter {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html><body>{body}</body></html>"),
@@ -30,7 +31,8 @@ fn pages(body: &str, css: &str, vertical: bool, width: f32) -> Vec<Page> {
         vertical,
         css: format!("p {{ text-indent: 0; margin: 0 }} {css}"),
         ..Default::default()
-    };
+    }
+    .into_test_book();
     let settings = LayoutSettings {
         page_width: if vertical { 400.0 } else { width + 80.0 },
         page_height: if vertical { width + 80.0 } else { 400.0 },
@@ -639,7 +641,7 @@ fn keep_all_stays_across_soft_hyphens_when_hyphens_are_none() {
 
 /// 横書きの本文 1 つ分の組版。幅と設定を変えて何度も組む。
 fn session(body: &str, css: &str) -> BookSession {
-    let book = Book {
+    let book = Inner {
         chapters: vec![Chapter {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html lang=\"en\"><body>{body}</body></html>"),
@@ -648,7 +650,8 @@ fn session(body: &str, css: &str) -> BookSession {
         }],
         css: format!("p {{ text-indent: 0; margin: 0 }} {css}"),
         ..Default::default()
-    };
+    }
+    .into_test_book();
     engine().session(book).unwrap()
 }
 

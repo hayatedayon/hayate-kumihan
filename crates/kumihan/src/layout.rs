@@ -19159,7 +19159,7 @@ mod glyph_tests {
                 .unwrap();
             engine
         };
-        let book = crate::book::Book {
+        let book = crate::book::Inner {
             chapters: vec![crate::book::Chapter {
                 href: "c.xhtml".into(),
                 xhtml: "<html><body><p><em>then</em>\u{2026} it</p></body></html>".into(),
@@ -19167,7 +19167,8 @@ mod glyph_tests {
                 ..Default::default()
             }],
             ..Default::default()
-        };
+        }
+        .into_test_book();
         let settings = LayoutSettings {
             writing_mode: Some(crate::WritingMode::Vertical),
             font_family: "HayateTestSerif".into(),

@@ -1,12 +1,13 @@
 //! `EngineBuilder` が下げる、組むときの上限。
 
+use crate::book::Inner;
 use crate::book::{Book, Chapter};
 use crate::{Engine, LayoutSettings, LayoutWarningKind, Limit};
 
 const SERIF: &[u8] = include_bytes!("../../tests/fonts/HayateTestSerif.ttf");
 
 fn book() -> Book {
-    Book {
+    Inner {
         chapters: vec![Chapter {
             href: "c.xhtml".into(),
             xhtml: format!(
@@ -18,6 +19,7 @@ fn book() -> Book {
         }],
         ..Default::default()
     }
+    .into_test_book()
 }
 
 fn laid(engine: &Engine) -> (usize, Vec<LayoutWarningKind>) {

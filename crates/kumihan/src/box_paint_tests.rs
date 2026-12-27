@@ -1,6 +1,7 @@
 //! 箱の塗り（枠・`outline`・段の間の線・角丸・背景）のテスト。
 
-use crate::book::{Book, Chapter};
+use crate::book::Chapter;
+use crate::book::Inner;
 use crate::display::{ClipPath, DisplayItem, Page, RectPlacement};
 use crate::{Engine, LayoutSettings};
 
@@ -23,7 +24,7 @@ fn pages_with(css: &str, body: &str, settings: &LayoutSettings) -> Vec<Page> {
 }
 
 fn pages_of(css: &str, xhtml: &str, settings: &LayoutSettings) -> Vec<Page> {
-    let book = Book {
+    let book = Inner {
         chapters: vec![Chapter {
             href: "c.xhtml".to_string(),
             xhtml: xhtml.to_string(),
@@ -32,7 +33,8 @@ fn pages_of(css: &str, xhtml: &str, settings: &LayoutSettings) -> Vec<Page> {
         }],
         css: css.to_string(),
         ..Default::default()
-    };
+    }
+    .into_test_book();
     Engine::new()
         .session(book)
         .unwrap()

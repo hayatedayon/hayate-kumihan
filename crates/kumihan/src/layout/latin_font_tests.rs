@@ -3,6 +3,7 @@
 //! 欧文の字体にする `HayateTestHinted` は `A B C a b c 0-3` と少しのかなしか持たないので、ほかの字は
 //! 設定の字体（`HayateTestSerif`）に進む。
 
+use crate::book::Inner;
 use std::sync::Arc;
 
 use crate::book::{Book, Chapter};
@@ -15,7 +16,7 @@ const HINTED: &[u8] = include_bytes!("../../tests/fonts/HayateTestHinted.ttf");
 const BOOK: &str = "book";
 
 fn book(css: &str, body: &str) -> Book {
-    Book {
+    Inner {
         chapters: vec![Chapter {
             href: "c.xhtml".into(),
             xhtml: format!("<html><body>{body}</body></html>"),
@@ -26,6 +27,7 @@ fn book(css: &str, body: &str) -> Book {
         css: css.to_string(),
         ..Default::default()
     }
+    .into_test_book()
 }
 
 fn engine() -> Engine {

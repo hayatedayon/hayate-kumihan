@@ -1,11 +1,12 @@
 //! 利用者のスタイルシート（`LayoutSettings::user_css`）。
 
+use crate::book::Inner;
 use crate::book::{Book, Chapter, FixedLayoutPage};
 use crate::display::{DisplayItem, Page};
 use crate::{cache, css, Engine, LayoutSettings, ScrollMode};
 
 fn book_and_engine(body: &str, css: &str) -> (Book, Engine, LayoutSettings) {
-    let book = Book {
+    let book = Inner {
         chapters: vec![Chapter {
             href: "c.xhtml".into(),
             xhtml: format!("<html><body>{body}</body></html>"),
@@ -14,7 +15,8 @@ fn book_and_engine(body: &str, css: &str) -> (Book, Engine, LayoutSettings) {
         }],
         css: css.to_string(),
         ..Default::default()
-    };
+    }
+    .into_test_book();
     let mut engine = Engine::builder().system_fonts(false).build();
     let family = engine
         .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))

@@ -71,7 +71,7 @@ pub struct Progress {
 /// # let Ok(font) = std::fs::read(font) else { return Ok(()) };
 /// # engine.load_user_font_bytes(&font)?;
 /// let book = hayate_kumihan::Book::from_html("<p>text</p>", "title")?;
-/// let mut session = engine.session(book)?;
+/// let mut session = engine.session(&book)?;
 /// let token = CancelToken::new();
 /// // Keep a clone to cancel from another thread.
 /// let for_ui = token.clone();

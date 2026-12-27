@@ -5235,13 +5235,13 @@ mod tests {
         assert_eq!(cover.media_type, "image/png");
         assert!(book.image(&cover.href).is_some());
         let book = cover_book(Some("img_a"));
-        assert_eq!(book.cover.unwrap().href, "kfx/resource/rsrc1.jpg");
+        assert_eq!(book.cover.as_ref().unwrap().href, "kfx/resource/rsrc1.jpg");
         // No name, an unknown name, and the name of a resource
         // with no image all give the first image the chapters
         // show.
         for name in [None, Some("nothing"), Some("img_c")] {
             let book = cover_book(name);
-            let cover = book.cover.unwrap();
+            let cover = book.cover.as_ref().unwrap();
             assert_eq!(cover.href, "kfx/resource/rsrc1.jpg");
             assert_eq!(cover.media_type, "image/jpeg");
         }

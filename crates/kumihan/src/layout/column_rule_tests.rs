@@ -1,12 +1,13 @@
 //! 段組みの段の間の線（`column-rule`）。
 
-use crate::book::{Book, Chapter};
+use crate::book::Chapter;
+use crate::book::Inner;
 use crate::display::DisplayItem;
 use crate::{Engine, LayoutSettings};
 
 /// 章を組んで、指定の色で塗る矩形の (幅, 高さ) を返す。
 fn red_rects(body: &str, css: &str, vertical: bool) -> Vec<(f32, f32)> {
-    let book = Book {
+    let book = Inner {
         vertical,
         chapters: vec![Chapter {
             href: "c.xhtml".into(),
@@ -16,7 +17,8 @@ fn red_rects(body: &str, css: &str, vertical: bool) -> Vec<(f32, f32)> {
         }],
         css: css.to_string(),
         ..Default::default()
-    };
+    }
+    .into_test_book();
     let mut engine = Engine::builder().system_fonts(false).build();
     let family = engine
         .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))

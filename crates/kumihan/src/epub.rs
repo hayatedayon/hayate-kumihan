@@ -1427,13 +1427,13 @@ mod manifest_order_tests {
             &[png("k1", "one.png"), png("k2", "two.png")],
             &files,
         );
-        assert_eq!(book.cover.unwrap().href, "one.png");
+        assert_eq!(book.cover.as_ref().unwrap().href, "one.png");
         let book = open_with(
             "cover-21.epub",
             &[png("k2", "two.png"), png("k1", "one.png")],
             &files,
         );
-        assert_eq!(book.cover.unwrap().href, "two.png");
+        assert_eq!(book.cover.as_ref().unwrap().href, "two.png");
     }
 }
 

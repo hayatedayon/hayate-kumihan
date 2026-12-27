@@ -187,7 +187,7 @@ pub struct BookSession {
     identity: Arc<()>,
     /// 本文の見本に漢字・かな・ハングルが多いか。本は変わらないので、1 度だけ調べる。
     mostly_cjk: std::sync::OnceLock<bool>,
-    book: Arc<Book>,
+    book: Book,
     /// ページ割りの記録に使う本の鍵。
     book_key: BookKey,
     fonts: Fonts,
@@ -309,15 +309,15 @@ impl Engine {
     /// text that names them; a glyph they lack is taken from the system and user
     /// fonts, not from the fonts of another open book.
     ///
-    /// `book` is a [`Book`] or an `Arc<Book>`: give an `Arc` to share one book
-    /// between sessions.
-    pub fn session(&self, book: impl Into<Arc<Book>>) -> Result<BookSession> {
+    /// `book` is a [`Book`], a `&Book` or an `Arc<Book>`. Copies of a book
+    /// share its contents, so sessions made from one book do not copy it.
+    pub fn session(&self, book: impl std::borrow::Borrow<Book>) -> Result<BookSession> {
         crate::book::guard(|| {
-            let book = book.into();
+            let book: &Book = book.borrow();
             // The lease is made first, so a failure in the middle of the
             // registration gives back what was registered so far.
             let mut lease = FontLease::new(&self.fonts);
-            let (aliases, broken_font) = register_book_fonts(&self.fonts, &book, &mut lease)?;
+            let (aliases, broken_font) = register_book_fonts(&self.fonts, book, &mut lease)?;
             Ok(BookSession::new(
                 book.clone(),
                 self.fonts.clone(),
@@ -370,8 +370,8 @@ impl Engine {
     /// # use hayate_kumihan::{Book, Engine, LayoutSettings, ScrollMode};
     /// # fn main() -> hayate_kumihan::Result<()> {
     /// # let (engine, settings, html) = (Engine::new(), LayoutSettings::default(), "<p>a</p>");
-    /// let book = std::sync::Arc::new(Book::from_html(html, "")?);
-    /// let mut session = engine.session(book.clone())?;
+    /// let book = Book::from_html(html, "")?;
+    /// let mut session = engine.session(&book)?;
     /// let page = session.layout_chapter_scroll(0, &settings, ScrollMode::Flow)?.page;
     /// # let _ = page;
     /// # Ok(())
@@ -445,7 +445,7 @@ impl Engine {
 
 impl BookSession {
     fn new(
-        book: Arc<Book>,
+        book: Book,
         fonts: Fonts,
         font_aliases: Vec<FontAlias>,
         lease: Arc<FontLease>,
@@ -459,7 +459,7 @@ impl BookSession {
             hidden: HashMap::new(),
             hidden_key: None,
             hidden_sheet: None,
-            book_key: BookKey::new(Arc::clone(&book)),
+            book_key: BookKey::new(book.clone()),
             book,
             fonts,
             font_aliases,
@@ -482,7 +482,7 @@ impl BookSession {
     }
 
     /// The book of this session.
-    pub fn book(&self) -> &Arc<Book> {
+    pub fn book(&self) -> &Book {
         &self.book
     }
 
@@ -672,7 +672,7 @@ impl BookSession {
     ) -> Result<usize> {
         book::guard(|| {
             let settings = settings.checked()?;
-            let book = Arc::clone(&self.book);
+            let book = self.book.clone();
             search_each_hidden(
                 &book,
                 query,
@@ -729,7 +729,7 @@ impl BookSession {
     pub fn book_ssml(&mut self, settings: &LayoutSettings, options: &SsmlOptions) -> Result<Ssml> {
         book::guard(|| {
             let settings = settings.checked()?;
-            let book = Arc::clone(&self.book);
+            let book = self.book.clone();
             Ok(book_ssml_without(&book, options, &mut |chapter| {
                 self.unspoken_ranges(chapter, &settings, &options.speech)
             }))
@@ -906,7 +906,7 @@ impl BookSession {
             return Err(Error::no_fonts());
         }
         control.check()?;
-        let book = Arc::clone(&self.book);
+        let book = self.book.clone();
         let linear: Vec<usize> = book
             .chapter_refs()
             .filter(|chapter| settings.non_linear.includes_linear(chapter.linear()))
@@ -1316,7 +1316,7 @@ impl BookSession {
         }
         // 1 つの章の組版が落ちても、本全体を 0 ページにしない。落ちた章は
         // 「表示できません」の代わりの表示にして、残りの章は組む。
-        let book = Arc::clone(&self.book);
+        let book = self.book.clone();
         let laid_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
             #[cfg(test)]
             check_chapter_fault(&book, chapter_index);
@@ -1381,7 +1381,7 @@ impl BookSession {
                 "layout_chapter {chapter_index}: {}",
                 book::warning_text(&error.to_string())
             );
-            let book = Arc::clone(&self.book);
+            let book = self.book.clone();
             return Ok(self.failed_chapter(&book, chapter_index, settings, shared, message));
         }
         let resource = outcome
@@ -1515,7 +1515,7 @@ impl BookSession {
         control: &mut LayoutControl<'_>,
     ) -> Result<LaidPage> {
         control.check()?;
-        let book = Arc::clone(&self.book);
+        let book = self.book.clone();
         let (mut page, reads) = spread_page(&book, spread, viewport_width, viewport_height);
         if let Some(error) = reads.retry {
             return Err(error);
@@ -1646,7 +1646,7 @@ impl BookSession {
         control: &mut LayoutControl<'_>,
     ) -> Result<Option<LaidPage>> {
         control.check()?;
-        let book = Arc::clone(&self.book);
+        let book = self.book.clone();
         let Some(fixed) = book.fixed_pages().get(page_index) else {
             return Ok(None);
         };
@@ -3094,7 +3094,7 @@ mod tests {
     /// A を開き、B を並列に組み、A を閉じて C を開き、B と C を並列に組む。どれも、新しい `Engine` で組んだものと同じになる。
     #[test]
     fn workers_stay_correct_while_books_open_and_close() {
-        let fresh = |book: &Arc<Book>| {
+        let fresh = |book: &Book| {
             let engine = Engine::builder().max_layout_threads(3).build();
             let laid = engine
                 .session(book.clone())
@@ -4115,7 +4115,7 @@ mod tests {
         let engine = Engine::builder().max_layout_threads(3).build();
         let book_a = Arc::new(many_chapters(12));
         let book_b = Arc::new(many_chapters(10));
-        let reference = |book: &Arc<Book>| {
+        let reference = |book: &Book| {
             let fresh = Engine::builder().max_layout_threads(3).build();
             let laid = fresh
                 .session(book.clone())
@@ -4170,15 +4170,15 @@ mod tests {
             .is_some());
     }
 
-    /// `Arc<Book>` を渡すと、同じ本を共有する。
+    /// 同じ本から作った session は、本の中身を分け合う。
     #[test]
     fn a_session_shares_the_book_it_is_given() {
         let book = Arc::new(many_chapters(2));
         let engine = Engine::new();
         let first = engine.session(Arc::clone(&book)).unwrap();
         let second = engine.session(Arc::clone(&book)).unwrap();
-        assert!(Arc::ptr_eq(first.book(), &book));
-        assert!(Arc::ptr_eq(second.book(), &book));
+        assert!(std::ptr::eq(first.book().chapters(), book.chapters()));
+        assert!(std::ptr::eq(second.book().chapters(), book.chapters()));
     }
 
     /// 字体が 1 つも無い `Engine` でも session は作れ、組むときに `NoFonts` を返す。

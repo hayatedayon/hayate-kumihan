@@ -486,14 +486,15 @@ fn drop_fonts_past_limit(book: &mut Book, options: &OpenOptions) {
     if book.fonts.values().map(|bytes| bytes.len()).sum::<usize>() <= limit {
         return;
     }
-    let mut names: Vec<String> = book.fonts.keys().cloned().collect();
+    let inner = book.inner_mut();
+    let mut names: Vec<String> = inner.fonts.keys().cloned().collect();
     names.sort();
-    let mut warnings = Warnings(std::mem::take(&mut book.warnings));
+    let mut warnings = Warnings(std::mem::take(&mut inner.warnings));
     let mut total = 0usize;
     for name in names {
-        let len = book.fonts.get(&name).map_or(0, |bytes| bytes.len());
+        let len = inner.fonts.get(&name).map_or(0, |bytes| bytes.len());
         if total + len > limit {
-            book.fonts.remove(&name);
+            inner.fonts.remove(&name);
             warnings.push(
                 BookWarningKind::LimitReached(crate::Limit::FontBytes),
                 Some(&name),
@@ -502,7 +503,7 @@ fn drop_fonts_past_limit(book: &mut Book, options: &OpenOptions) {
             total += len;
         }
     }
-    book.warnings = warnings.0;
+    inner.warnings = warnings.0;
 }
 
 /// `html` as a book, for [`Book::from_html`].

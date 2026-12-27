@@ -2058,6 +2058,7 @@ fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::book::Inner;
     use crate::{Book, Chapter};
 
     fn tree(body: &str) -> A11yTree {
@@ -2310,10 +2311,11 @@ mod tests {
             xhtml: format!("<html><body>{body}</body></html>"),
             ..Chapter::default()
         };
-        let mut book = Book {
+        let mut book = Inner {
             vertical: true,
-            ..Book::default()
-        };
+            ..Inner::default()
+        }
+        .into_test_book();
         book.chapters.push(chapter);
         let vertical = accessibility_tree(&book, 0).unwrap();
         assert!(vertical

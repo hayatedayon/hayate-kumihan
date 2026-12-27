@@ -118,7 +118,7 @@ BookSession | struct | {  ..private }
     traits: Debug
     auto: Send, Sync, Unpin
     .chapter_pages:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings) -> Result<ChapterPages>
-    .book:fn(self: &Self) -> &Arc<Book>
+    .book:fn(self: &Self) -> &Book
     .page_progression:fn(self: &Self, settings: &LayoutSettings) -> PageProgressionDirection
     .spread_direction:fn(self: &Self, settings: &LayoutSettings) -> SpreadDirection
     .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
@@ -273,7 +273,7 @@ EncodedImage | struct [non_exhaustive] | { bytes: Arc<[u8]>, media_type: &'stati
 Engine | struct | {  ..private }
     traits: Debug, Default
     auto: Send, Sync, Unpin
-    .session:fn<impl Into<Arc<Book>>>(self: &Self, book: impl Into) -> Result<BookSession>
+    .session:fn<impl std::borrow::Borrow<Book>>(self: &Self, book: impl Borrow) -> Result<BookSession>
     .layout_html:fn(self: &Self, html: &str, settings: &LayoutSettings) -> Result<PageLayout>
     .layout_html_with:fn(self: &Self, html: &str, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<PageLayout>
     .layout_text:fn(self: &Self, text: &str, settings: &LayoutSettings) -> Result<PageLayout>
