@@ -7,8 +7,8 @@ use common::png_gray1;
 use hayate_kumihan::{
     display::{ClipCoord, ClipPath, GradientKind, ImageRendering, Transform},
     formats::Format,
-    CharOffset, Color, ColorScheme, DisplayItem, Engine, LayoutSettings, OpenOptions, PageLayout,
-    Rect, TextRange, WritingMode,
+    CharOffset, Color, ColorScheme, DisplayItem, Engine, LayoutSettings, LinePitchMode,
+    OpenOptions, PageLayout, Rect, TextRange, WritingMode,
 };
 use std::io::Write;
 
@@ -1836,4 +1836,33 @@ fn a_long_text_beside_a_float_ends_on_one_sheet() {
         glyph(&layout, '浮');
         glyph(&layout, '始');
     }
+}
+
+/// 行の高さは CSS の行の箱のとおり。長さで書いた `line-height` を大きい字が継ぐと、基線より
+/// 上は大きい字、下は小さい字が決めるので、その行は指定より高くなる。
+#[test]
+fn a_line_of_mixed_sizes_is_as_tall_as_the_css_line_box() {
+    let head = "<style>body,p{margin:0;padding:0;font-size:100px;line-height:200px}\
+                span{font-size:200px}</style>";
+    let layout = typeset(head, "<p>前<span>大</span></p><p>後</p>");
+    // 1 行目は、上が 176px（大きい字）、下が 62px（小さい字）で 238px。2 行目の字はその下の
+    // 半分の行間 50px の次。
+    let next = glyph(&layout, '後');
+    assert!((next.y - 288.0).abs() < 1.0, "{next:?}");
+}
+
+/// 行送りを上書きする設定で開いても、字のページの行内の要素の `line-height` は本の指定のまま。
+#[test]
+fn an_inline_line_height_is_kept_under_a_line_pitch_of_the_settings() {
+    let head = "<style>body,p{margin:0;padding:0;font-size:40px;line-height:50px}\
+                span{line-height:200px}</style>";
+    let body = "<p>前<span>高</span></p><p>後</p>";
+    let tall = |layout: &PageLayout| glyph(layout, '後').y - glyph(layout, '前').y;
+    let as_published = typeset(head, body);
+    let overridden = typeset_with(head, body, |settings| {
+        settings.line_pitch = Some(20.0);
+        settings.line_pitch_mode = LinePitchMode::Override;
+    });
+    assert!(tall(&as_published) > 100.0, "{}", tall(&as_published));
+    assert!((tall(&overridden) - tall(&as_published)).abs() < 0.01);
 }

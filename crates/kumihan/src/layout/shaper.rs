@@ -1448,7 +1448,6 @@ impl Shaper<'_> {
         let deco = GlyphDeco {
             baseline_shift: style.baseline_shift,
             line_height: style.line_height,
-            line_quarters: style.line_quarters,
             ..GlyphDeco::default()
         };
         let deco: Option<Arc<GlyphDeco>> = (!deco.is_default()).then(|| Arc::new(deco));
