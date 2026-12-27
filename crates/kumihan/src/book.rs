@@ -6,6 +6,7 @@
 #![cfg_attr(not(feature = "epub"), allow(dead_code))]
 
 use crate::chapter_cache::{Admit, ChapterCache};
+use crate::WritingMode;
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::path::Path;
@@ -224,26 +225,14 @@ thread_local! {
 /// same methods of [`OpenOptions`]. The resources (images, fonts, style
 /// sheets) are private; read them through the accessors such as
 /// [`Book::image`] and [`Book::cover_bytes`].
-#[derive(Debug, Clone, Default)]
-#[non_exhaustive]
+#[derive(Debug, Clone)]
 pub struct Book {
     /// What making the book left out. See [`Book::warnings`].
     pub(crate) warnings: Vec<BookWarning>,
-    /// Title of the book.
-    pub title: String,
-    /// The chapters in reading order.
-    pub chapters: Vec<Chapter>,
-    /// True when the book is set vertically: CSS declares a vertical
-    /// `writing-mode`, or the OPF (or WebPub manifest) declares
-    /// right-to-left progression and the book's language is not one written
-    /// right to left.
-    pub vertical: bool,
-    /// Declared page progression (`page-progression-direction`,
-    /// ComicInfo `Manga=RightToLeft`, or Rtl for Aozora text).
-    /// Separate from `vertical`: a horizontal book can still be
-    /// right-bound, and hosts need this for page-turn keys,
-    /// spread pairing and progress bars.
-    pub page_progression: PageProgressionDirection,
+    pub(crate) title: String,
+    pub(crate) chapters: Vec<Chapter>,
+    pub(crate) vertical: bool,
+    pub(crate) page_progression: PageProgressionDirection,
     /// Concatenated text of all `text/css` resources in the manifest.
     pub(crate) css: String,
     /// CSS resources as (archive path, text) pairs, so `@font-face`
@@ -276,68 +265,20 @@ pub struct Book {
     pub(crate) images: HashMap<String, Arc<[u8]>>,
     /// Images written as `data:` URLs, decoded as they are asked for.
     pub(crate) data_images: crate::data_url::DataImages,
-    /// Table of contents from the EPUB 3 nav document, falling back to
-    /// the EPUB 2 NCX. Empty when the book declares neither.
-    pub toc: Vec<TocEntry>,
-    /// Dublin Core metadata from the OPF.
-    pub metadata: Metadata,
-    /// Cover image, when declared (`properties="cover-image"` or
-    /// the EPUB 2 `<meta name="cover">`). Bytes are in
-    /// the book's images under `cover.href` ([`Book::image`]), or via
-    /// [`Book::cover_bytes`].
-    pub cover: Option<Cover>,
-    /// True when the book declares fixed layout
-    /// (`rendition:layout` = `pre-paginated`, globally or on a
-    /// spine item). This core typesets reflowable text only;
-    /// fixed-layout page images reach the renderer as a display
-    /// list via `fixed_layout::fixed_layout_spread_pages`.
-    pub fixed_layout: bool,
-    /// EPUB 3 nav landmarks (`epub:type="landmarks"`), separate
-    /// from the table of contents.
-    pub landmarks: Vec<TocEntry>,
-    /// EPUB 3 nav page list (`epub:type="page-list"`): print
-    /// page-break targets in order.
-    pub page_list: Vec<TocEntry>,
-    /// EPUB 2 `<guide>` references.
-    pub guide: Vec<GuideEntry>,
-    /// Rendition properties (`rendition:layout/orientation/
-    /// spread/flow`, viewport) as declared.
-    pub rendition: Rendition,
-    /// Media overlays (SMIL synchronisation), parsed for the
-    /// host application to play; this core does not play audio.
-    pub media_overlays: Vec<MediaOverlay>,
-    /// CFI step that addresses the `spine` element inside the
-    /// package document (normally 6: metadata, manifest, spine).
-    /// Zero in a hand-built `Book` means the usual 6.
-    pub spine_cfi_step: usize,
-    /// Fixed-layout (pre-paginated) pages in spine order: page
-    /// dimensions and the page image, for hosts that display
-    /// fixed-layout books as images. Empty for reflowable books.
-    /// This core does not typeset these pages; their images are
-    /// placed into a display list by
-    /// `fixed_layout::fixed_layout_spread_page` (pages without a
-    /// decodable image become empty pages there).
-    pub fixed_layout_pages: Vec<FixedLayoutPage>,
-    /// All renditions declared in container.xml (multiple
-    /// renditions). The opened rendition is
-    /// `renditions[selected_rendition]`; a single-rendition book
-    /// has one entry.
-    pub renditions: Vec<PublicationRendition>,
-    /// Index into `renditions` of the rendition that was opened.
-    pub selected_rendition: usize,
-    /// Aozora annotations the converter did not recognise
-    /// (deduplicated, capped). The Aozora converter drops
-    /// unknown annotations without recording them, so this is
-    /// always empty for now.
-    pub unknown_annotations: Vec<String>,
-    /// Manifest `properties` values declared anywhere in the
-    /// package (`nav`, `cover-image`, `scripted`, `mathml`,
-    /// `svg`, `remote-resources`, `media-overlay` targets...),
-    /// sorted and deduplicated. Hosts use this to warn about
-    /// scripted or remote-resource books; this core never runs
-    /// scripts or fetches remote resources, and scripted
-    /// chapters still typeset their static text.
-    pub content_features: Vec<String>,
+    pub(crate) toc: Vec<TocEntry>,
+    pub(crate) metadata: Metadata,
+    pub(crate) cover: Option<Cover>,
+    pub(crate) fixed_layout: bool,
+    pub(crate) landmarks: Vec<TocEntry>,
+    pub(crate) page_list: Vec<TocEntry>,
+    pub(crate) guide: Vec<GuideEntry>,
+    pub(crate) rendition: Rendition,
+    pub(crate) media_overlays: Vec<MediaOverlay>,
+    pub(crate) spine_cfi_step: usize,
+    pub(crate) fixed_layout_pages: Vec<FixedLayoutPage>,
+    pub(crate) renditions: Vec<PublicationRendition>,
+    pub(crate) selected_rendition: usize,
+    pub(crate) content_features: Vec<String>,
     /// The format the book was opened as; `None` for a book built by hand.
     pub(crate) format: Option<crate::formats::Format>,
     /// What keeps parts of the book from being read.
@@ -346,6 +287,17 @@ pub struct Book {
     pub(crate) text_lengths: TextLengths,
     /// 章の本文と CFI の対応の覚え。
     pub(crate) chapter_cache: ChapterCache,
+    /// [`Book::with_language`]・[`Book::without_language`] が本の言語の代わりに使う値。
+    /// `None` は代わりが無いこと、`Some(None)` は言語を無いものにすること。
+    pub(crate) language_override: Option<Option<Arc<str>>>,
+}
+
+/// クレートの中のテストが、要る欄だけを書いて本を作る。
+#[cfg(test)]
+impl Default for Book {
+    fn default() -> Self {
+        BookParts::default().into_book()
+    }
 }
 
 /// 形式ごとの読み手とクレートの中のテストが作る、本の材料。欄は [`Book`] と同じで、
@@ -377,7 +329,6 @@ pub(crate) struct BookParts {
     pub(crate) fixed_layout_pages: Vec<FixedLayoutPage>,
     pub(crate) renditions: Vec<PublicationRendition>,
     pub(crate) selected_rendition: usize,
-    pub(crate) unknown_annotations: Vec<String>,
     pub(crate) content_features: Vec<String>,
     pub(crate) format: Option<crate::formats::Format>,
     pub(crate) protection: crate::info::Protection,
@@ -392,7 +343,7 @@ impl BookParts {
         self.warnings = warnings.0;
     }
 
-    /// [`Book::insert_image`] の、材料の側。
+    /// 画像を `href` に足す。同じ名前があれば置き換える。
     #[cfg(any(test, feature = "kfx"))]
     pub(crate) fn insert_image(&mut self, href: impl Into<String>, bytes: impl Into<Arc<[u8]>>) {
         self.images.insert(href.into(), bytes.into());
@@ -425,7 +376,6 @@ impl BookParts {
             fixed_layout_pages,
             renditions,
             selected_rendition,
-            unknown_annotations,
             content_features,
             format,
             protection,
@@ -463,10 +413,10 @@ impl BookParts {
             fixed_layout_pages,
             renditions,
             selected_rendition,
-            unknown_annotations,
             content_features,
             format,
             protection,
+            language_override: None,
         }
     }
 }
@@ -523,7 +473,7 @@ impl FixedLayoutPage {
     /// Only a PDF page whose picture is drawn by the page, over which the
     /// page shows text, has positions; a scanned page with an invisible OCR
     /// layer is the usual case. The book of such a PDF is not
-    /// [fixed layout](Book::fixed_layout): it opens as text to reflow, and the
+    /// [fixed layout](Book::is_fixed_layout): it opens as text to reflow, and the
     /// pictures and their positions are in
     /// [`fixed_layout_pages`](Book::fixed_layout_pages) for an app that shows
     /// the scans. Opening with
@@ -1443,17 +1393,239 @@ impl Book {
         (outside && is_data_url(src)).then(|| self.data_images.add(src))
     }
 
+    /// Title of the book.
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// The chapters in reading order.
+    pub fn chapters(&self) -> &[Chapter] {
+        &self.chapters
+    }
+
+    /// How the book is set. Vertical when CSS declares a vertical
+    /// `writing-mode`, or the OPF (or WebPub manifest) declares
+    /// right-to-left progression and the book's language is not one written
+    /// right to left. [`Book::with_language`] does not change it.
+    pub fn writing_mode(&self) -> WritingMode {
+        if self.vertical {
+            WritingMode::Vertical
+        } else {
+            WritingMode::Horizontal
+        }
+    }
+
+    /// Declared page progression (`page-progression-direction`,
+    /// ComicInfo `Manga=RightToLeft`, or Rtl for Aozora text).
+    /// Separate from [`Book::writing_mode`]: a horizontal book can still be
+    /// right-bound, and hosts need this for page-turn keys,
+    /// spread pairing and progress bars.
+    pub fn page_progression(&self) -> PageProgressionDirection {
+        self.page_progression
+    }
+
+    /// Table of contents from the EPUB 3 nav document, falling back to
+    /// the EPUB 2 NCX. Empty when the book declares neither.
+    pub fn toc(&self) -> &[TocEntry] {
+        &self.toc
+    }
+
+    /// Dublin Core metadata of the book, as the book says it.
+    /// [`Book::with_language`] does not change it; [`Book::language`] is the
+    /// language in effect.
+    pub fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+
+    /// Cover image, when declared (`properties="cover-image"` or
+    /// the EPUB 2 `<meta name="cover">`). Bytes are in
+    /// the book's images under `cover.href` ([`Book::image`]), or via
+    /// [`Book::cover_bytes`].
+    pub fn cover(&self) -> Option<&Cover> {
+        self.cover.as_ref()
+    }
+
+    /// True when the book declares fixed layout
+    /// (`rendition:layout` = `pre-paginated`, globally or on a
+    /// spine item). This core typesets reflowable text only;
+    /// fixed-layout page images reach the renderer as a display
+    /// list via `fixed_layout::fixed_layout_spread_pages`.
+    pub fn is_fixed_layout(&self) -> bool {
+        self.fixed_layout
+    }
+
+    /// EPUB 3 nav landmarks (`epub:type="landmarks"`), separate
+    /// from the table of contents.
+    pub fn landmarks(&self) -> &[TocEntry] {
+        &self.landmarks
+    }
+
+    /// EPUB 3 nav page list (`epub:type="page-list"`): print
+    /// page-break targets in order.
+    pub fn page_list(&self) -> &[TocEntry] {
+        &self.page_list
+    }
+
+    /// EPUB 2 `<guide>` references.
+    pub fn guide(&self) -> &[GuideEntry] {
+        &self.guide
+    }
+
+    /// Rendition properties (`rendition:layout/orientation/spread/flow`,
+    /// viewport) as declared. A book made by [`BookBuilder`] declares no
+    /// spread.
+    pub fn rendition(&self) -> &Rendition {
+        &self.rendition
+    }
+
+    /// Media overlays (SMIL synchronisation), parsed for the
+    /// host application to play; this core does not play audio.
+    pub fn media_overlays(&self) -> &[MediaOverlay] {
+        &self.media_overlays
+    }
+
+    /// CFI step that addresses the `spine` element inside the package
+    /// document (normally 6: metadata, manifest, spine). Zero means the
+    /// usual 6.
+    pub fn spine_cfi_step(&self) -> usize {
+        self.spine_cfi_step
+    }
+
+    /// Fixed-layout (pre-paginated) pages in spine order: page
+    /// dimensions and the page image, for hosts that display
+    /// fixed-layout books as images. Empty for reflowable books.
+    /// This core does not typeset these pages; their images are
+    /// placed into a display list by
+    /// `fixed_layout::fixed_layout_spread_page` (pages without a
+    /// decodable image become empty pages there).
+    pub fn fixed_layout_pages(&self) -> &[FixedLayoutPage] {
+        &self.fixed_layout_pages
+    }
+
+    /// All renditions declared in container.xml (multiple
+    /// renditions). The opened rendition is
+    /// `renditions[selected_rendition]`; a single-rendition book
+    /// has one entry.
+    pub fn renditions(&self) -> &[PublicationRendition] {
+        &self.renditions
+    }
+
+    /// Index into `renditions` of the rendition that was opened.
+    pub fn selected_rendition(&self) -> usize {
+        self.selected_rendition
+    }
+
+    /// Manifest `properties` values declared anywhere in the
+    /// package (`nav`, `cover-image`, `scripted`, `mathml`,
+    /// `svg`, `remote-resources`, `media-overlay` targets...),
+    /// sorted and deduplicated. Hosts use this to warn about
+    /// scripted or remote-resource books; this core never runs
+    /// scripts or fetches remote resources, and scripted
+    /// chapters still typeset their static text.
+    pub fn content_features(&self) -> &[String] {
+        &self.content_features
+    }
+
+    /// The language of the book: the one given to [`Book::with_language`],
+    /// or else `language` of [`Book::metadata`]. `None` after
+    /// [`Book::without_language`].
+    pub fn language(&self) -> Option<&str> {
+        match &self.language_override {
+            Some(language) => language.as_deref(),
+            None => self.metadata.language.as_deref(),
+        }
+    }
+
+    /// The same book in the language `language`, which stands for both
+    /// `language` and `languages` of [`Book::metadata`]: the forms of Han
+    /// characters, hyphenation, the body font of a Latin book, the language
+    /// of speech and the key of saved pages follow it. This book is not
+    /// changed. Call it before making a session, since a session keeps the
+    /// book it was made with.
+    ///
+    /// ```
+    /// use hayate_kumihan::BookBuilder;
+    ///
+    /// let book = BookBuilder::new().language("ja").build()?;
+    /// let korean = book.with_language("ko");
+    /// assert_eq!(korean.language(), Some("ko"));
+    /// assert_eq!(book.language(), Some("ja"));
+    /// # Ok::<(), hayate_kumihan::Error>(())
+    /// ```
+    pub fn with_language(&self, language: impl Into<String>) -> Book {
+        let language: String = language.into();
+        let mut book = self.clone();
+        book.language_override = Some(Some(language.into()));
+        book
+    }
+
+    /// The same book treated as one that names no language, as
+    /// [`Book::with_language`] does for another language.
+    pub fn without_language(&self) -> Book {
+        let mut book = self.clone();
+        book.language_override = Some(None);
+        book
+    }
+
+    /// 本の言語の札。[`Book::with_language`] で言った言語があれば、それだけ。
+    fn language_tags(&self) -> impl Iterator<Item = &str> {
+        let (given, said) = match &self.language_override {
+            Some(language) => (language.as_deref(), None),
+            None => (self.metadata.language.as_deref(), Some(&self.metadata)),
+        };
+        given.into_iter().chain(
+            said.into_iter()
+                .flat_map(|metadata| metadata.languages.iter().take(MAX_LANGUAGES_READ))
+                .map(String::as_str),
+        )
+    }
+
+    /// The form of Han characters the book's language asks for: the first of
+    /// the language tags of the book that decides one. One place reads the
+    /// book's language, so layout and the cache key agree. A book may list far
+    /// more languages than [`MAX_LANGUAGES_READ`] (a KFX book adds every one it
+    /// finds); reading is bounded because it is repeated for every chapter laid
+    /// out.
+    pub(crate) fn han_form(&self) -> Option<crate::font_order::HanForm> {
+        self.language_tags()
+            .find_map(crate::font_order::HanForm::of_language)
+    }
+
+    /// 本の言語が決める、語を分ける辞書の選び方。漢字の地域を決める言語を持つ本は
+    /// （[`Book::han_form`] と同じく）日本語などの本とし、ほかは言語を示す最初の札を使う。
+    pub(crate) fn word_lang(&self) -> Option<crate::layout::hyphenate::WordLang> {
+        if self.han_form().is_some() {
+            return Some(crate::layout::hyphenate::WordLang::Cjk);
+        }
+        self.language_tags()
+            .find_map(crate::layout::hyphenate::WordLang::of_tag)
+    }
+
+    /// What the book's language says about whether the book is a Latin book
+    /// (a language other than Japanese, Korean and Chinese): `Some(false)` when it
+    /// decides a form of Han characters,
+    /// `Some(true)` when it names another language, `None` when it says nothing.
+    /// Reads the same tags as [`Book::han_form`].
+    pub(crate) fn latin_by_language(&self) -> Option<bool> {
+        if self.han_form().is_some() {
+            return Some(false);
+        }
+        self.language_tags()
+            .any(crate::font_order::HanForm::names_other_language)
+            .then_some(true)
+    }
+
+    /// テストが、開いた本の形に画像を足す。
+    #[cfg(test)]
+    pub(crate) fn insert_image(&mut self, href: impl Into<String>, bytes: impl Into<Arc<[u8]>>) {
+        self.images.insert(href.into(), bytes.into());
+    }
+
     /// The archive paths of the book's images, sorted.
     pub fn image_hrefs(&self) -> impl Iterator<Item = &str> {
         let mut hrefs: Vec<&str> = self.images.keys().map(String::as_str).collect();
         hrefs.sort_unstable();
         hrefs.into_iter()
-    }
-
-    /// Store an image under `href`, replacing one that is already there.
-    /// For building a `Book` by hand.
-    pub fn insert_image(&mut self, href: impl Into<String>, bytes: impl Into<Arc<[u8]>>) {
-        self.images.insert(href.into(), bytes.into());
     }
 }
 
@@ -1678,22 +1850,6 @@ impl Book {
     pub(crate) fn fixed_pages(&self) -> &[FixedLayoutPage] {
         &self.fixed_layout_pages
     }
-
-    pub(crate) fn title(&self) -> &str {
-        &self.title
-    }
-
-    pub(crate) fn metadata(&self) -> &Metadata {
-        &self.metadata
-    }
-
-    pub(crate) fn page_progression(&self) -> PageProgressionDirection {
-        self.page_progression
-    }
-
-    pub(crate) fn rendition(&self) -> &Rendition {
-        &self.rendition
-    }
 }
 
 /// 本の中の 1 章の読み取り口。
@@ -1825,49 +1981,6 @@ pub struct Metadata {
 /// How many entries of [`Metadata::languages`] are read to decide the form of Han characters.
 pub(crate) const MAX_LANGUAGES_READ: usize = 16;
 
-impl Metadata {
-    /// The form of Han characters the book's language asks for: the first of
-    /// `language` and then the first [`MAX_LANGUAGES_READ`] of `languages` that
-    /// decides one. One place reads the book's language, so layout and the cache
-    /// key agree. A book may list far more languages than that (a KFX book adds
-    /// every one it finds); reading is bounded because it is repeated for every
-    /// chapter laid out.
-    pub(crate) fn han_form(&self) -> Option<crate::font_order::HanForm> {
-        self.language
-            .iter()
-            .chain(self.languages.iter().take(MAX_LANGUAGES_READ))
-            .find_map(|tag| crate::font_order::HanForm::of_language(tag))
-    }
-
-    /// 本の言語が決める、語を分ける辞書の選び方。漢字の地域を決める言語を持つ本は
-    /// （[`Metadata::han_form`] と同じく）日本語などの本とし、ほかは言語を示す最初の札を使う。
-    pub(crate) fn word_lang(&self) -> Option<crate::layout::hyphenate::WordLang> {
-        if self.han_form().is_some() {
-            return Some(crate::layout::hyphenate::WordLang::Cjk);
-        }
-        self.language
-            .iter()
-            .chain(self.languages.iter().take(MAX_LANGUAGES_READ))
-            .find_map(|tag| crate::layout::hyphenate::WordLang::of_tag(tag))
-    }
-
-    /// What the book's language says about whether the book is a Latin book
-    /// (a language other than Japanese, Korean and Chinese): `Some(false)` when it
-    /// decides a form of Han characters,
-    /// `Some(true)` when it names another language, `None` when it says nothing.
-    /// Reads the same tags as [`Metadata::han_form`].
-    pub(crate) fn latin_by_language(&self) -> Option<bool> {
-        if self.han_form().is_some() {
-            return Some(false);
-        }
-        self.language
-            .iter()
-            .chain(self.languages.iter().take(MAX_LANGUAGES_READ))
-            .any(|tag| crate::font_order::HanForm::names_other_language(tag))
-            .then_some(true)
-    }
-}
-
 /// One `dc:creator` / `dc:contributor` entry with its role.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
@@ -1942,8 +2055,7 @@ pub struct Cover {
 }
 
 impl Cover {
-    /// A cover that names an image of a book, for building a [`Book`] by hand
-    /// (see [`Book::insert_image`]). It carries no bytes and no size.
+    /// A cover that names an image of a book. It carries no bytes and no size.
     pub fn new(href: impl Into<String>, media_type: impl Into<String>) -> Self {
         Self {
             href: href.into(),

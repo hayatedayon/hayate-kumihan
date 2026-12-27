@@ -295,17 +295,17 @@ pub(crate) fn book_cache_key(book: &Book) -> u64 {
     h.bool(book.is_vertical());
     // 本の言語が決める漢字の字体の地域。言語の札そのものでなく決めた地域を書くので、同じ地域に
     // なる札どうしは鍵が同じになる。決められない本（言語なしを含む）は何も書かず、前の鍵のまま。
-    if let Some(han) = book.metadata().han_form() {
+    if let Some(han) = book.han_form() {
         h.str("han-form");
         h.u8(han.code());
     }
     // 欧文の本は本文の家族が変わる。本の言語がそう言うときだけ書く。本文の見本は章の中身で決まり、
     // 章は上で書いている。
     // 英語の本は語を辞書で分ける。ほかの欧文の本と組みが違う。
-    if book.metadata().word_lang() == Some(WordLang::English) {
+    if book.word_lang() == Some(WordLang::English) {
         h.str("english-book");
     }
-    if book.metadata().latin_by_language() == Some(true) {
+    if book.latin_by_language() == Some(true) {
         h.str("latin-book");
     }
     // Walk the images by href: a `HashMap` has no stable order.
@@ -630,8 +630,8 @@ impl PaginationCache {
     /// let mut session = engine.session(book.clone())?;
     /// let mut builder =
     ///     PaginationCache::builder(&book, &settings, session.layout_environment_key());
-    /// for chapter in 0..book.chapters.len() {
-    ///     if settings.non_linear.includes(&book.chapters[chapter]) {
+    /// for chapter in 0..book.chapters().len() {
+    ///     if settings.non_linear.includes(&book.chapters()[chapter]) {
     ///         let layout = session.layout_chapter(chapter, &settings)?;
     ///         builder.push(&layout.pagination())?;
     ///     }

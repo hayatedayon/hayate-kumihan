@@ -21,7 +21,7 @@ fn chapter_pages(
 pub fn run(args: &Args) -> Result<()> {
     let (engine, settings) = args.engine()?;
     let mut session = engine.session(args.open()?)?;
-    let chapters = session.book().chapters.len();
+    let chapters = session.book().chapters().len();
     let mut renderer = Renderer::new();
 
     // 最初のページは、1 章目を組めば出せる。

@@ -1971,7 +1971,7 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Option<A11yTree>
         Some(build(
             parsed,
             chapter_index,
-            book.metadata.language.as_deref(),
+            book.language(),
             &chapter.href,
             book.vertical,
         ))
@@ -2421,6 +2421,23 @@ mod tests {
                 "Document(Paragraph(Ruby:東京(Link(Text:東) Link(Text:京))))"
             );
         }
+    }
+
+    #[test]
+    fn the_language_follows_the_one_given_to_the_book() {
+        let mut book = Book::default();
+        book.metadata.language = Some("ja".to_string());
+        book.chapters.push(Chapter {
+            xhtml: "<html><body><p>字</p></body></html>".to_string(),
+            ..Chapter::default()
+        });
+        let language = |book: &Book| {
+            let tree = accessibility_tree(book, 0).expect("chapter 0");
+            tree.root().language().map(str::to_string)
+        };
+        assert_eq!(language(&book).as_deref(), Some("ja"));
+        assert_eq!(language(&book.with_language("ko")).as_deref(), Some("ko"));
+        assert_eq!(language(&book.without_language()), None);
     }
 
     #[test]

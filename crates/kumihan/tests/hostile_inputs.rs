@@ -103,7 +103,7 @@ fn pdf_outline_that_points_at_itself_finishes_quickly() {
             &small_settings(),
         );
         let book = book.expect("開ける");
-        assert!(book.toc.len() <= 2, "{}", book.toc.len());
+        assert!(book.toc().len() <= 2, "{}", book.toc().len());
         assert!(
             started.elapsed().as_secs() < 20,
             "{n}: {:?}",
@@ -433,7 +433,7 @@ fn timed_layout(
     let engine = Engine::new();
     let started = scaling::Stopwatch::start();
     let book = hayate_kumihan::open(&file.0).unwrap_or_else(|e| panic!("{tag}: {e}"));
-    let chapters = book.chapters.len();
+    let chapters = book.chapters().len();
     let layout = engine
         .session(book)
         .and_then(|mut session| session.layout_chapter(0, settings))

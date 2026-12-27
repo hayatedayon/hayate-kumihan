@@ -23,8 +23,7 @@ const MAX_CHAPTERS: usize = 256;
 
 /// 本と設定の言語だけで見て、欧文の本か。本の言語が何も決めないときは、設定の既定の言語で決める。
 pub(crate) fn names_latin(book: &Book, settings: &LayoutSettings) -> bool {
-    book.metadata()
-        .latin_by_language()
+    book.latin_by_language()
         .unwrap_or_else(|| settings.default_latin())
 }
 

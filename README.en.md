@@ -61,7 +61,7 @@ use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", hayate_kumihan::BookFingerprint::of_path("book.epub")?);
     let book = hayate_kumihan::open("book.epub")?;
-    println!("{} ({} chapters)", book.title, book.chapters.len());
+    println!("{} ({} chapters)", book.title(), book.chapters().len());
 
     let engine = Engine::new();
     let mut session = engine.session(book)?;

@@ -44,13 +44,10 @@ pub struct RubyReading {
 ///
 /// ```
 /// use hayate_kumihan::assist::ruby_readings;
-/// use hayate_kumihan::{Book, Chapter};
+/// use hayate_kumihan::BookBuilder;
 ///
-/// let mut chapter = Chapter::default();
-/// chapter.xhtml =
-///     "<html><body><p>本<ruby>気<rt>マジ</rt></ruby>だ。</p></body></html>".to_string();
-/// let mut book = Book::default();
-/// book.chapters.push(chapter);
+/// let xhtml = "<html><body><p>本<ruby>気<rt>マジ</rt></ruby>だ。</p></body></html>";
+/// let book = BookBuilder::new().chapter_html("c.xhtml", xhtml).build()?;
 ///
 /// let readings = ruby_readings(&book, 0);
 /// assert_eq!(readings.len(), 1);
@@ -58,6 +55,7 @@ pub struct RubyReading {
 /// assert_eq!(readings[0].reading, "マジ");
 /// let range = readings[0].range.range();
 /// assert_eq!((range.start().get(), range.end().get()), (1, 2));
+/// # Ok::<(), hayate_kumihan::Error>(())
 /// ```
 pub fn ruby_readings(book: &Book, chapter_index: usize) -> Vec<RubyReading> {
     crate::book::guarded_default(|| {

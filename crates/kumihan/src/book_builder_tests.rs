@@ -392,6 +392,54 @@ fn a_font_that_no_font_face_names_is_reported() {
 }
 
 #[test]
+fn another_language_is_used_as_if_the_book_said_it() {
+    let built = |language: Option<&str>| {
+        let builder = BookBuilder::new().chapter_html(
+            "c.xhtml",
+            "<html><body><p>骨の直し方。The quick brown fox.</p></body></html>",
+        );
+        match language {
+            Some(language) => builder.language(language),
+            None => builder,
+        }
+        .build()
+        .unwrap()
+    };
+    let japanese = built(Some("ja"));
+    for language in [Some("ko"), Some("en-US"), None] {
+        let given = match language {
+            Some(language) => japanese.with_language(language),
+            None => japanese.without_language(),
+        };
+        let said = built(language);
+        assert_eq!(given.language(), language);
+        assert_eq!(
+            book_cache_key(&given),
+            book_cache_key(&said),
+            "{language:?}"
+        );
+        let spoken = |book: &Book| {
+            crate::speech::speech_segments(book, 0, &Default::default())
+                .iter()
+                .map(|segment| segment.language.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(spoken(&given), spoken(&said), "{language:?}");
+        assert_eq!(pages(given, 0), pages(said, 0), "{language:?}");
+    }
+    // 元の本と、本に書いてある値は変わらない。
+    assert_eq!(japanese.language(), Some("ja"));
+    assert_eq!(
+        japanese.with_language("ko").metadata().language.as_deref(),
+        Some("ja")
+    );
+    assert_ne!(
+        book_cache_key(&japanese),
+        book_cache_key(&japanese.with_language("ko"))
+    );
+}
+
+#[test]
 fn the_writing_mode_is_read_from_the_css_unless_it_is_given() {
     let vertical = || BookBuilder::new().common_css("html { writing-mode: vertical-rl }");
     assert!(vertical().build().unwrap().vertical);

@@ -43,20 +43,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let book = hayate_kumihan::open(&epub_path)?;
     println!(
         "title={:?} chapters={} vertical={} fixed_layout={}",
-        book.title,
-        book.chapters.len(),
-        book.vertical,
-        book.fixed_layout
+        book.title(),
+        book.chapters().len(),
+        book.writing_mode() == WritingMode::Vertical,
+        book.is_fixed_layout()
     );
     println!(
         "creators={:?} language={:?} publisher={:?} cover={:?} cover_bytes={}",
-        book.metadata.creators,
-        book.metadata.language,
-        book.metadata.publisher,
-        book.cover.as_ref().map(|c| c.href()),
+        book.metadata().creators,
+        book.metadata().language,
+        book.metadata().publisher,
+        book.cover().map(|c| c.href()),
         book.cover_bytes().map(|b| b.len()).unwrap_or(0)
     );
-    for entry in &book.toc {
+    for entry in book.toc() {
         println!(
             "toc {}{:?} -> {} chapter={:?} offset={:?}",
             "  ".repeat(entry.level),

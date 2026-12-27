@@ -16,7 +16,7 @@ pub fn run(args: &Args) -> Result<()> {
     let mut renderer = Renderer::new();
 
     // 目次。行き先の章が分かる項目は、位置にしてページを引く。
-    for (i, entry) in session.book().toc.iter().enumerate() {
+    for (i, entry) in session.book().toc().iter().enumerate() {
         let Some(chapter) = entry.chapter_index else {
             continue;
         };

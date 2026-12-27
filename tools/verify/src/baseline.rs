@@ -459,7 +459,7 @@ mod tests {
     fn chapter_pages_gives_the_pages_of_a_chapter_layout() {
         for case in cases() {
             let (mut session, settings) = open_case(&case).expect(&case.name);
-            let chapters = session.book().chapters.len();
+            let chapters = session.book().chapters().len();
             for chapter in 0..chapters {
                 let layout = session
                     .layout_chapter(chapter, &settings)

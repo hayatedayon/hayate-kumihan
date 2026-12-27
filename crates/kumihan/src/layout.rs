@@ -14735,20 +14735,13 @@ fn layout_chapters_inner(
         .map(|c| text_chars(c.xhtml))
         .fold(0, usize::saturating_add);
     // 漢字の代わりの字体は、本の言語、設定の既定の言語、OS の言語の順で決める。
-    let han = book
-        .metadata()
-        .han_form()
-        .or_else(|| settings.default_han());
+    let han = book.han_form().or_else(|| settings.default_han());
     let mut shaper = Shaper::new(fs)
         .with_item_limit(run.shared.limits.items)
         .with_run_shared(run.shared)
         .with_own_fonts(font_aliases)
         .with_han(han)
-        .with_word_lang(
-            book.metadata()
-                .word_lang()
-                .or_else(|| settings.default_word_lang()),
-        )
+        .with_word_lang(book.word_lang().or_else(|| settings.default_word_lang()))
         .with_generic_families(&settings.generic_families)
         .with_body_family(&settings.font_family)
         .with_latin_family(settings.latin_font_family.as_deref())

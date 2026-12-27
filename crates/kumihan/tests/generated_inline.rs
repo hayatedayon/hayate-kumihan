@@ -21,7 +21,8 @@ fn book_with(language: &str, css: &str, body: &str) -> Book {
          xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"i\">x</dc:identifier>\
          <dc:title>t</dc:title><dc:language>{language}</dc:language></metadata><manifest>\
          <item id=\"s\" href=\"s.css\" media-type=\"text/css\"/>\
-         <item id=\"c\" href=\"c.xhtml\" media-type=\"application/xhtml+xml\"/></manifest>\
+         <item id=\"c\" href=\"c.xhtml\" media-type=\"application/xhtml+xml\"/>\
+         <item id=\"b\" href=\"bad.png\" media-type=\"image/png\"/></manifest>\
          <spine><itemref idref=\"c\"/></spine></package>"
     );
     let chapter = format!(
@@ -36,6 +37,7 @@ fn book_with(language: &str, css: &str, body: &str) -> Book {
         ("content.opf", opf.as_str()),
         ("s.css", css),
         ("c.xhtml", chapter.as_str()),
+        ("bad.png", "not a picture"),
     ] {
         zip.start_file(name, options).unwrap();
         zip.write_all(body.as_bytes()).unwrap();
@@ -360,8 +362,7 @@ fn a_generated_image_that_is_not_a_picture_is_reported_once() {
         let css = format!("p::before{{content:url(\"{url}\") / \"*\"}}");
         let mut engine = Engine::builder().system_fonts(false).build();
         engine.load_user_font_bytes(FONT).unwrap();
-        let mut book = book_with("en", &css, "<p>a</p>");
-        book.insert_image("bad.png", b"not a picture".to_vec());
+        let book = book_with("en", &css, "<p>a</p>");
         let mut session = engine.session(book).unwrap();
         let layout = session.layout(&LayoutSettings::default()).unwrap();
         let kinds: Vec<_> = layout.warnings.iter().map(|w| w.kind).collect();

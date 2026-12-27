@@ -4027,6 +4027,6 @@ pub(crate) mod tests {
         assert_eq!(info.writing_mode(), book.writing_mode());
         assert_eq!(info.page_progression(), book.page_progression());
         assert_eq!(info.cover(), None);
-        assert_eq!(info.fixed_layout(), None);
+        assert_eq!(info.is_fixed_layout(), None);
     }
 }

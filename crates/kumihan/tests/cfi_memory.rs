@@ -45,7 +45,7 @@ fn book(chapters: usize) -> Book {
 
 /// 最後の章の位置を CFI にして読み戻す間の、確保の回数。
 fn allocations(book: &Book) -> usize {
-    let position = BookPosition::new(book.chapters.len() - 1, CharOffset::new(2));
+    let position = BookPosition::new(book.chapters().len() - 1, CharOffset::new(2));
     let before = ALLOCATIONS.load(Ordering::Relaxed);
     let cfi = book.cfi_for_position(position).expect("a CFI");
     assert_eq!(book.resolve_cfi(&cfi).expect("the position"), position);

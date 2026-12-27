@@ -58,7 +58,7 @@ fn peak_per_input_byte(tags: &str, count: usize) -> f64 {
     let book = Book::from_html(&html, "c.xhtml").expect("the chapter opens");
     let before = CURRENT.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
-    let plain = chapter_plain_text(&book.chapters[0]);
+    let plain = chapter_plain_text(&book.chapters()[0]);
     let growth = PEAK.load(Ordering::Relaxed).saturating_sub(before);
     drop(plain);
     growth as f64 / html.len() as f64

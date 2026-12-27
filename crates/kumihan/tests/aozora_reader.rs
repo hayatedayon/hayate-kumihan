@@ -116,12 +116,12 @@ fn every_sample_converts_to_what_hayate_reader_wrote() {
 
         // 書誌
         assert_eq!(
-            book.title,
+            book.title(),
             expected["title"].as_str().unwrap(),
             "{name}: title"
         );
         assert_eq!(
-            book.metadata.creators.first().map_or("", String::as_str),
+            book.metadata().creators.first().map_or("", String::as_str),
             expected["author"].as_str().unwrap(),
             "{name}: author"
         );
@@ -132,36 +132,36 @@ fn every_sample_converts_to_what_hayate_reader_wrote() {
             .map(|a| (a["name"].as_str().unwrap(), a["role"].as_str().unwrap()))
             .collect();
         let actual: Vec<(&str, &str)> = book
-            .metadata
+            .metadata()
             .creator_details
             .iter()
             .map(|c| (c.name.as_str(), c.role.as_deref().unwrap_or("")))
             .collect();
         assert_eq!(actual, authors, "{name}: authors");
         assert_eq!(
-            book.metadata.identifier.as_deref().unwrap_or(""),
+            book.metadata().identifier.as_deref().unwrap_or(""),
             expected["identifier"].as_str().unwrap(),
             "{name}: identifier"
         );
         assert_eq!(
-            book.metadata.language.as_deref(),
+            book.metadata().language.as_deref(),
             expected["language"].as_str()
         );
         assert_eq!(expected["direction"], "rtl");
         assert_eq!(expected["writing_mode"], "vertical-rl");
-        assert!(book.vertical, "{name}");
+        assert_eq!(book.writing_mode(), WritingMode::Vertical, "{name}");
         assert_eq!(
-            book.page_progression,
+            book.page_progression(),
             hayate_kumihan::book::PageProgressionDirection::Rtl,
             "{name}"
         );
 
         // 章 (バイト単位)
         let bodies = strings(&expected["chapters"]);
-        assert_eq!(book.chapters.len(), bodies.len(), "{name}: chapter count");
+        assert_eq!(book.chapters().len(), bodies.len(), "{name}: chapter count");
         let spine = expected["spine"].as_array().unwrap();
         for (index, body) in bodies.iter().enumerate() {
-            let chapter = &book.chapters[index];
+            let chapter = &book.chapters()[index];
             let full = format!("{head}{body}{tail}");
             assert!(chapter.xhtml == full, "{name}: chapter {index} differs");
             assert_eq!(chapter.idref.as_deref(), spine[index][0].as_str(), "{name}");
@@ -184,7 +184,7 @@ fn every_sample_converts_to_what_hayate_reader_wrote() {
             })
             .collect();
         let actual: Vec<(u64, &str, String)> = book
-            .toc
+            .toc()
             .iter()
             .map(|item| {
                 (

@@ -74,13 +74,13 @@ fn from_text_reads_no_markup_or_notation() {
 #[test]
 fn a_writing_mode_name_in_the_text_does_not_turn_the_book() {
     let book = Book::from_text("writing-mode: vertical-rl", "t").unwrap();
-    assert!(!book.vertical);
+    assert_eq!(book.writing_mode(), WritingMode::Horizontal);
 }
 
 #[test]
 fn the_title_hint_names_a_book_from_text() {
     let book = Book::from_text("本文", "題").unwrap();
-    assert_eq!(book.title, "題");
+    assert_eq!(book.title(), "題");
 }
 
 #[test]

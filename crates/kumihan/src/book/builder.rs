@@ -145,7 +145,7 @@ pub struct BookBuilder {
     stylesheets: Vec<(String, String)>,
     images: Vec<(String, Arc<[u8]>)>,
     image_pages: Vec<String>,
-    fonts: Vec<(String, Arc<[u8]>)>,
+    fonts: Vec<(String, Vec<u8>)>,
     cover: Option<String>,
     toc: Vec<TocItem>,
     landmarks: Vec<TocItem>,
@@ -163,7 +163,9 @@ const _: fn() = || {
 impl std::fmt::Debug for BookBuilder {
     /// 中身は出さず、数と大きさだけを出す。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let bytes = |items: &[(String, Arc<[u8]>)]| items.iter().map(|i| i.1.len()).sum::<usize>();
+        fn bytes<T: AsRef<[u8]>>(items: &[(String, T)]) -> usize {
+            items.iter().map(|i| i.1.as_ref().len()).sum()
+        }
         f.debug_struct("BookBuilder")
             .field("chapters", &self.chapters.len())
             .field("image_pages", &self.image_pages.len())
@@ -260,7 +262,7 @@ impl BookBuilder {
     /// family of an `@font-face` rule whose `src` names it, in
     /// [`common_css`](Self::common_css) or in a style sheet that a chapter
     /// links. A `@font-face` in a `<style>` element is not read.
-    pub fn font(mut self, href: impl Into<String>, bytes: impl Into<Arc<[u8]>>) -> Self {
+    pub fn font(mut self, href: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
         self.fonts.push((href.into(), bytes.into()));
         self
     }
@@ -394,7 +396,7 @@ impl BookBuilder {
             if total_fonts > MAX_TOTAL_FONT_BYTES {
                 return Err(Error::limit_exceeded("total font bytes"));
             }
-            let bytes = Arc::new(bytes.to_vec());
+            let bytes = Arc::new(bytes);
             if parts.fonts.insert(normalize_str(&href), bytes).is_some() {
                 return Err(refused("two fonts with the same path", &href));
             }

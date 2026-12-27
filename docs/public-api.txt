@@ -7,8 +7,8 @@ BlendMode | enum [non_exhaustive] | { Multiply, Screen, Overlay, Darken, Lighten
     auto: Send, Sync, Unpin
     .from_css:fn(keyword: &str) -> Option<Self>
     .css_keyword:fn(self: Self) -> &'static str
-Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertical: bool, page_progression: PageProgressionDirection, toc: Vec<TocEntry>, metadata: Metadata, cover: Option<Cover>, fixed_layout: bool, landmarks: Vec<TocEntry>, page_list: Vec<TocEntry>, guide: Vec<GuideEntry>, rendition: Rendition, media_overlays: Vec<MediaOverlay>, spine_cfi_step: usize, fixed_layout_pages: Vec<FixedLayoutPage>, renditions: Vec<PublicationRendition>, selected_rendition: usize, unknown_annotations: Vec<String>, content_features: Vec<String> ..private }
-    traits: Clone, Debug, Default
+Book | struct | {  ..private }
+    traits: Clone, Debug
     auto: Send, Sync, Unpin
     .word_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
     .word_ranges:fn(self: &Self, chapter_index: usize) -> Vec<TextRange>
@@ -24,8 +24,28 @@ Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertic
     .image_infos:fn(self: &Self) -> Vec<ImageInfo>
     .cover_bytes:fn(self: &Self) -> Option<Arc<[u8]>>
     .image:fn(self: &Self, href: &str) -> Option<Arc<[u8]>>
+    .title:fn(self: &Self) -> &str
+    .chapters:fn(self: &Self) -> &[Chapter]
+    .writing_mode:fn(self: &Self) -> WritingMode
+    .page_progression:fn(self: &Self) -> PageProgressionDirection
+    .toc:fn(self: &Self) -> &[TocEntry]
+    .metadata:fn(self: &Self) -> &Metadata
+    .cover:fn(self: &Self) -> Option<&Cover>
+    .is_fixed_layout:fn(self: &Self) -> bool
+    .landmarks:fn(self: &Self) -> &[TocEntry]
+    .page_list:fn(self: &Self) -> &[TocEntry]
+    .guide:fn(self: &Self) -> &[GuideEntry]
+    .rendition:fn(self: &Self) -> &Rendition
+    .media_overlays:fn(self: &Self) -> &[MediaOverlay]
+    .spine_cfi_step:fn(self: &Self) -> usize
+    .fixed_layout_pages:fn(self: &Self) -> &[FixedLayoutPage]
+    .renditions:fn(self: &Self) -> &[PublicationRendition]
+    .selected_rendition:fn(self: &Self) -> usize
+    .content_features:fn(self: &Self) -> &[String]
+    .language:fn(self: &Self) -> Option<&str>
+    .with_language:fn<impl Into<String>>(self: &Self, language: impl Into) -> Book
+    .without_language:fn(self: &Self) -> Book
     .image_hrefs:fn(self: &Self) -> impl Iterator
-    .insert_image:fn<impl Into<String>, impl Into<Arc<[u8]>>>(self: &mut Self, href: impl Into, bytes: impl Into)
     .cfi_for_position:fn(self: &Self, position: BookPosition) -> Option<String>
     .cfi_for_range:fn(self: &Self, range: BookRange) -> Option<String>
     .cfi_for_chapter_range:fn(self: &Self, range: ChapterRange) -> Option<String>
@@ -48,7 +68,7 @@ BookBuilder | struct | {  ..private }
     .stylesheet:fn<impl Into<String>, impl Into<String>>(self: Self, path: impl Into, css: impl Into) -> Self
     .image:fn<impl Into<String>, impl Into<Arc<[u8]>>>(self: Self, href: impl Into, bytes: impl Into) -> Self
     .image_page:fn<impl Into<String>>(self: Self, href: impl Into) -> Self
-    .font:fn<impl Into<String>, impl Into<Arc<[u8]>>>(self: Self, href: impl Into, bytes: impl Into) -> Self
+    .font:fn<impl Into<String>, impl Into<Vec<u8>>>(self: Self, href: impl Into, bytes: impl Into) -> Self
     .cover:fn<impl Into<String>>(self: Self, href: impl Into) -> Self
     .toc_entry:fn(self: Self, item: TocItem) -> Self
     .landmark:fn(self: Self, item: TocItem) -> Self
@@ -73,7 +93,7 @@ BookInfo | struct [non_exhaustive] | {  ..private }
     .cover:fn(self: &Self) -> Option<&Cover>
     .writing_mode:fn(self: &Self) -> Option<WritingMode>
     .page_progression:fn(self: &Self) -> Option<PageProgressionDirection>
-    .fixed_layout:fn(self: &Self) -> Option<bool>
+    .is_fixed_layout:fn(self: &Self) -> Option<bool>
     .chapter_count:fn(self: &Self) -> Option<usize>
     .protection:fn(self: &Self) -> Protection
     .renditions:fn(self: &Self) -> &[PublicationRendition]
@@ -976,8 +996,8 @@ book | mod |
 book::AccessibilityMetadata | struct [non_exhaustive] | { access_modes: Vec<String>, access_mode_sufficient: Vec<Vec<String>>, features: Vec<String>, hazards: Vec<String>, summary: Option<String>, conforms_to: Vec<String>, certified_by: Option<String>, certifier_credential: Option<String>, certifier_report: Option<String> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-book::Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertical: bool, page_progression: PageProgressionDirection, toc: Vec<TocEntry>, metadata: Metadata, cover: Option<Cover>, fixed_layout: bool, landmarks: Vec<TocEntry>, page_list: Vec<TocEntry>, guide: Vec<GuideEntry>, rendition: Rendition, media_overlays: Vec<MediaOverlay>, spine_cfi_step: usize, fixed_layout_pages: Vec<FixedLayoutPage>, renditions: Vec<PublicationRendition>, selected_rendition: usize, unknown_annotations: Vec<String>, content_features: Vec<String> ..private }
-    traits: Clone, Debug, Default
+book::Book | struct | {  ..private }
+    traits: Clone, Debug
     auto: Send, Sync, Unpin
     .word_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
     .word_ranges:fn(self: &Self, chapter_index: usize) -> Vec<TextRange>
@@ -993,8 +1013,28 @@ book::Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, 
     .image_infos:fn(self: &Self) -> Vec<ImageInfo>
     .cover_bytes:fn(self: &Self) -> Option<Arc<[u8]>>
     .image:fn(self: &Self, href: &str) -> Option<Arc<[u8]>>
+    .title:fn(self: &Self) -> &str
+    .chapters:fn(self: &Self) -> &[Chapter]
+    .writing_mode:fn(self: &Self) -> WritingMode
+    .page_progression:fn(self: &Self) -> PageProgressionDirection
+    .toc:fn(self: &Self) -> &[TocEntry]
+    .metadata:fn(self: &Self) -> &Metadata
+    .cover:fn(self: &Self) -> Option<&Cover>
+    .is_fixed_layout:fn(self: &Self) -> bool
+    .landmarks:fn(self: &Self) -> &[TocEntry]
+    .page_list:fn(self: &Self) -> &[TocEntry]
+    .guide:fn(self: &Self) -> &[GuideEntry]
+    .rendition:fn(self: &Self) -> &Rendition
+    .media_overlays:fn(self: &Self) -> &[MediaOverlay]
+    .spine_cfi_step:fn(self: &Self) -> usize
+    .fixed_layout_pages:fn(self: &Self) -> &[FixedLayoutPage]
+    .renditions:fn(self: &Self) -> &[PublicationRendition]
+    .selected_rendition:fn(self: &Self) -> usize
+    .content_features:fn(self: &Self) -> &[String]
+    .language:fn(self: &Self) -> Option<&str>
+    .with_language:fn<impl Into<String>>(self: &Self, language: impl Into) -> Book
+    .without_language:fn(self: &Self) -> Book
     .image_hrefs:fn(self: &Self) -> impl Iterator
-    .insert_image:fn<impl Into<String>, impl Into<Arc<[u8]>>>(self: &mut Self, href: impl Into, bytes: impl Into)
     .cfi_for_position:fn(self: &Self, position: BookPosition) -> Option<String>
     .cfi_for_range:fn(self: &Self, range: BookRange) -> Option<String>
     .cfi_for_chapter_range:fn(self: &Self, range: ChapterRange) -> Option<String>
@@ -1017,7 +1057,7 @@ book::BookBuilder | struct | {  ..private }
     .stylesheet:fn<impl Into<String>, impl Into<String>>(self: Self, path: impl Into, css: impl Into) -> Self
     .image:fn<impl Into<String>, impl Into<Arc<[u8]>>>(self: Self, href: impl Into, bytes: impl Into) -> Self
     .image_page:fn<impl Into<String>>(self: Self, href: impl Into) -> Self
-    .font:fn<impl Into<String>, impl Into<Arc<[u8]>>>(self: Self, href: impl Into, bytes: impl Into) -> Self
+    .font:fn<impl Into<String>, impl Into<Vec<u8>>>(self: Self, href: impl Into, bytes: impl Into) -> Self
     .cover:fn<impl Into<String>>(self: Self, href: impl Into) -> Self
     .toc_entry:fn(self: Self, item: TocItem) -> Self
     .landmark:fn(self: Self, item: TocItem) -> Self

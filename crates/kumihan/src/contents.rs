@@ -96,7 +96,7 @@ pub fn effective_page_progression(
 
 // ---------------------------------------------------------------- toc position
 
-/// Index into `book.toc` of the entry governing a reading
+/// Index into [`Book::toc`] of the entry governing a reading
 /// position: the last entry at or before `position` in reading order. `None` before the first
 /// entry or when the book has no table of contents. This is the
 /// "highlight the current chapter in the sidebar" lookup.

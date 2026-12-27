@@ -49,7 +49,7 @@ fn output_types_a_test_needs_to_build_have_a_way() {
         .chapter_html("c.xhtml", "<p>x</p>")
         .build()
         .unwrap();
-    assert_eq!(book.chapters.len(), 1);
+    assert_eq!(book.chapters().len(), 1);
 }
 
 fn describe_kind(kind: ErrorKind) -> &'static str {
@@ -195,7 +195,7 @@ fn a_session_takes_a_book_or_a_shared_book_and_returns_warnings_next_to_the_page
     let mut owned = engine.session(shared.as_ref().clone()).unwrap();
     let mut session = engine.session(Arc::clone(&shared)).unwrap();
     assert!(Arc::ptr_eq(session.book(), &shared));
-    assert_eq!(owned.book().chapters.len(), 1);
+    assert_eq!(owned.book().chapters().len(), 1);
 
     let whole = session.layout(&settings).unwrap();
     assert!(!whole.pages.is_empty());

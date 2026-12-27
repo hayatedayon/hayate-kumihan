@@ -4562,7 +4562,7 @@ mod tests {
         let info =
             crate::open_info_reader(std::io::Cursor::new(&bytes), crate::Format::Kfx).unwrap();
         assert_eq!(info.chapter_count(), None, "read in part");
-        assert_eq!(info.fixed_layout(), Some(true));
+        assert_eq!(info.is_fixed_layout(), Some(true));
     }
 
     /// A resource that is a PDF makes the book fixed layout, also in part.
@@ -4579,7 +4579,7 @@ mod tests {
         assert!(parse_kfx_book(&bytes).unwrap().fixed_layout);
         let info =
             crate::open_info_reader(std::io::Cursor::new(&bytes), crate::Format::Kfx).unwrap();
-        assert_eq!(info.fixed_layout(), Some(true));
+        assert_eq!(info.is_fixed_layout(), Some(true));
     }
 
     #[test]
@@ -4605,7 +4605,7 @@ mod tests {
         assert_eq!(info.metadata().creators, ["著者"]);
         assert_eq!(info.chapter_count(), None);
         // What marks fixed layout may be among the encrypted parts.
-        assert_eq!(info.fixed_layout(), None);
+        assert_eq!(info.is_fixed_layout(), None);
     }
 
     #[test]

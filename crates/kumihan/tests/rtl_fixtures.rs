@@ -37,7 +37,7 @@ fn every_rtl_book_opens_and_lays_out_without_panicking() {
             let book = hayate_kumihan::OpenOptions::default()
                 .open_bytes(&rtl.epub, Format::Epub)
                 .unwrap_or_else(|e| panic!("{}: open: {e}", rtl.name));
-            assert_eq!(book.chapters.len(), 1, "{}", rtl.name);
+            assert_eq!(book.chapters().len(), 1, "{}", rtl.name);
             let laid = engine
                 .session(book)
                 .and_then(|mut session| session.layout(&settings(width, vertical)))

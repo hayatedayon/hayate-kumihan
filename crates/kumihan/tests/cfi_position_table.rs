@@ -103,7 +103,7 @@ fn table_text(items: &[Item]) -> String {
     out.push_str("# `note` の行は、今の動きが不具合だと分かっている章の、今の値の説明。直したときは、その章の行が変わる。\n");
     for item in items {
         let (c_name, html, book) = (&item.name, &item.html, &item.book);
-        let plain = chapter_plain_text(&book.chapters[0]);
+        let plain = chapter_plain_text(&book.chapters()[0]);
         let len = plain.chars().count();
         writeln!(out, "\n## {c_name}").unwrap();
         if !item.note.is_empty() {
@@ -219,7 +219,7 @@ fn a_position_moves_to_a_pointable_one_and_never_backwards_past_a_character() {
     for c in cases().iter() {
         let html = chapter_html(&c.body);
         let book = Book::from_html(&html, "c.xhtml").unwrap();
-        let len = chapter_plain_text(&book.chapters[0]).chars().count();
+        let len = chapter_plain_text(&book.chapters()[0]).chars().count();
         let rows = rows_for(&book, len);
         let Some(resolved) = rows
             .iter()

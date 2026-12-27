@@ -70,7 +70,7 @@ pub(crate) fn text_xhtml(title: &str, text: &str) -> String {
 /// ような語で縦書きにしないため。
 pub(crate) fn text_book(text: &str, title_hint: &str) -> Book {
     let xhtml = text_xhtml(title_hint, text);
-    Book {
+    BookParts {
         title: title_hint.to_string(),
         chapters: vec![chapter("index.html", xhtml, 0)],
         page_progression: PageProgressionDirection::Ltr,
@@ -78,8 +78,9 @@ pub(crate) fn text_book(text: &str, title_hint: &str) -> Book {
             titles: vec![title_hint.to_string()],
             ..Metadata::default()
         },
-        ..Book::default()
+        ..BookParts::default()
     }
+    .into_book()
 }
 
 /// `<style>` の中身として本に持つ CSS の量の上限。

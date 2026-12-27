@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "open_sample={:.3}s chapters={} rss={:.1}MiB",
         t.elapsed().as_secs_f64(),
-        book.chapters.len(),
+        book.chapters().len(),
         rss_mib()
     );
 
@@ -121,7 +121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let many_book = hayate_kumihan::open(&many_path)?;
     println!(
         "open_many={} chapters chars={}",
-        many_book.chapters.len(),
+        many_book.chapters().len(),
         many.chars().count()
     );
     let mut by_threads: std::collections::HashMap<usize, Engine> = std::collections::HashMap::new();

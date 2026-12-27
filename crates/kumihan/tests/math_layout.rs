@@ -982,7 +982,7 @@ fn body_and_drawn(inner: &str) -> (String, String) {
     let book = OpenOptions::default()
         .open_bytes(&single_chapter_epub("t", "", &math(inner)), Format::Epub)
         .unwrap();
-    let plain = hayate_kumihan::book::chapter_plain_text(&book.chapters[0]);
+    let plain = hayate_kumihan::book::chapter_plain_text(&book.chapters()[0]);
     let drawn = drawn(&lay(inner));
     (plain.trim().to_string(), drawn)
 }
@@ -1038,7 +1038,7 @@ fn a_position_after_an_maction_comes_back_from_its_cfi() {
             Format::Epub,
         )
         .unwrap();
-    let plain = hayate_kumihan::book::chapter_plain_text(&book.chapters[0]);
+    let plain = hayate_kumihan::book::chapter_plain_text(&book.chapters()[0]);
     let at = plain.chars().position(|c| c == '後').unwrap();
     let position = hayate_kumihan::BookPosition::new(0, hayate_kumihan::CharOffset::new(at));
     let cfi = book.cfi_for_position(position).unwrap();

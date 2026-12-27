@@ -507,7 +507,6 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         fixed_layout_pages,
         renditions,
         selected_rendition,
-        unknown_annotations: Vec::new(),
         content_features,
         format: Some(crate::formats::Format::Epub),
         protection,
@@ -1511,10 +1510,7 @@ mod open_error_tests {
         assert_eq!(book.title, "Test Series 3");
         assert_eq!(book.metadata.creators, ["Author A", "Author B"]);
         assert_eq!(book.metadata.language.as_deref(), Some("ja"));
-        assert_eq!(
-            book.metadata.han_form(),
-            Some(crate::font_order::HanForm::Ja)
-        );
+        assert_eq!(book.han_form(), Some(crate::font_order::HanForm::Ja));
         assert_eq!(book.metadata.series.as_deref(), Some("Test Series"));
         assert_eq!(book.metadata.series_index.as_deref(), Some("3"));
         assert!(book.fixed_layout);

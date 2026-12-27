@@ -180,8 +180,7 @@ fn the_builder_refuses_pages_of_another_book_other_settings_or_other_fonts() {
     let layout = session.layout_chapter(0, &settings).unwrap();
     let env = layout.layout_environment_key();
 
-    let mut other_book = book.clone();
-    other_book.chapters.pop();
+    let other_book = builder(3).build().unwrap();
     let mut larger = settings.clone();
     larger.font_size += 1.0;
     for (book, settings, reason) in [
@@ -225,8 +224,7 @@ fn check_says_why_a_cache_cannot_be_used() {
     let env = layout.layout_environment_key();
     let cache = PaginationCache::from_pagination(&layout.pagination()).unwrap();
 
-    let mut other_book = book.clone();
-    other_book.chapters.pop();
+    let other_book = builder(3).build().unwrap();
     assert_eq!(
         cache.check(&other_book, &settings, env),
         Err(CacheError::Stale(StaleReason::Book))

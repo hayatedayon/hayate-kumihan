@@ -688,17 +688,16 @@ impl Book {
     /// alone.
     ///
     /// ```
-    /// use hayate_kumihan::{Book, BookPosition, Chapter, CharOffset};
+    /// use hayate_kumihan::{BookBuilder, BookPosition, CharOffset};
     ///
-    /// let mut chapter = Chapter::default();
-    /// chapter.xhtml = "<html><head></head><body><p>本文です。</p></body></html>".to_string();
-    /// let mut book = Book::default();
-    /// book.chapters.push(chapter);
+    /// let xhtml = "<html><head></head><body><p>本文です。</p></body></html>";
+    /// let book = BookBuilder::new().chapter_html("c.xhtml", xhtml).build()?;
     ///
     /// let position = BookPosition::new(0, CharOffset::new(2));
     /// let cfi = book.cfi_for_position(position).unwrap();
     /// assert_eq!(cfi, "epubcfi(/6/2!/4/2/1:2[本文,です。])");
     /// assert_eq!(book.resolve_cfi(&cfi).unwrap(), position);
+    /// # Ok::<(), hayate_kumihan::Error>(())
     /// ```
     pub fn cfi_for_position(&self, position: BookPosition) -> Option<String> {
         crate::book::guarded_default(|| {

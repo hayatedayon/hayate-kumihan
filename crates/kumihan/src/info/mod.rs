@@ -123,7 +123,7 @@ impl BookInfo {
     /// `None` for a protected book when what can be read does not say.
     /// [`Book::info`] always knows it, and a `Some` is what opening the book
     /// would say.
-    pub fn fixed_layout(&self) -> Option<bool> {
+    pub fn is_fixed_layout(&self) -> Option<bool> {
         self.fixed_layout
     }
 

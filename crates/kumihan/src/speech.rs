@@ -461,7 +461,7 @@ pub(crate) fn segments_without(
         &mut |chars, start, end, range, readings, language| {
             let language = language
                 .map(|language| &*language.tag)
-                .or(book.metadata.language.as_deref())
+                .or(book.language())
                 .filter(|language| !language.is_empty())
                 .map(str::to_string);
             let text: String = chars[start..end].iter().collect();
@@ -570,7 +570,7 @@ impl<'a> SsmlWriter<'a> {
         let lang = options
             .language
             .as_deref()
-            .or(book.metadata.language.as_deref())
+            .or(book.language())
             .unwrap_or("ja");
         let language = lang.to_string();
         let mut out = String::new();

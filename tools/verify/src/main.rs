@@ -194,7 +194,7 @@ pub(crate) fn layout_pages(
                 ScrollMode::Stacked
             };
             let mut pages = Vec::new();
-            for chapter in 0..session.book().chapters.len() {
+            for chapter in 0..session.book().chapters().len() {
                 let laid = session
                     .layout_chapter_scroll(chapter, settings, mode)
                     .expect("スクロールで組む");
@@ -214,7 +214,7 @@ pub(crate) fn layout_pages(
                 warnings.extend(laid.warnings);
                 pages.push(laid.page);
             }
-            for index in 0..session.book().fixed_layout_pages.len() {
+            for index in 0..session.book().fixed_layout_pages().len() {
                 let laid = session
                     .fixed_layout_single_page_typeset(index, w, h, settings)
                     .expect("1 ページを組む");
@@ -1364,8 +1364,8 @@ mod tests {
         let font = engine.load_user_font_bytes(TEST_FONT).expect("字体を読む");
         let book = hayate_kumihan::open(&file).expect("本を開く");
         fs::remove_dir_all(&dir).unwrap();
-        assert!(book.fixed_layout);
-        assert_eq!(book.fixed_layout_pages.len(), 3);
+        assert!(book.is_fixed_layout());
+        assert_eq!(book.fixed_layout_pages().len(), 3);
         let mut settings = verify_settings();
         settings.font_family = font.families[0].clone();
         let page = engine

@@ -453,7 +453,7 @@ mod single_html {
             ),
         ] {
             let book = crate::open_bytes(html.as_bytes(), Format::Html).unwrap();
-            assert_eq!(book.metadata.han_form(), None);
+            assert_eq!(book.han_form(), None);
             for default in [None, Some("ja"), Some("zh-TW")] {
                 assert_regions(&book.chapters[0].xhtml, "en-US", default, &[('漢', want)]);
             }

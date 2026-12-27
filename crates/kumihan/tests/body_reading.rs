@@ -7,7 +7,7 @@ use hayate_kumihan::{Book, BookBuilder};
 fn plain(body: &str) -> String {
     let html = format!("<html><head><title>t</title></head><body>{body}</body></html>");
     let book = Book::from_html(&html, "c.xhtml").unwrap();
-    chapter_plain_text(&book.chapters[0])
+    chapter_plain_text(&book.chapters()[0])
 }
 
 fn check(cases: &[(&str, &str)]) {
@@ -121,7 +121,11 @@ fn a_less_than_that_starts_no_tag_is_text() {
             .chapter_html("c.xhtml", xhtml)
             .build()
             .unwrap();
-        assert_eq!(chapter_plain_text(&book.chapters[0]), expected, "{xhtml:?}");
+        assert_eq!(
+            chapter_plain_text(&book.chapters()[0]),
+            expected,
+            "{xhtml:?}"
+        );
     }
 }
 
@@ -144,6 +148,10 @@ fn text_after_the_last_tag_is_read_while_the_root_is_open() {
             .chapter_html("c.xhtml", xhtml)
             .build()
             .unwrap();
-        assert_eq!(chapter_plain_text(&book.chapters[0]), expected, "{xhtml:?}");
+        assert_eq!(
+            chapter_plain_text(&book.chapters()[0]),
+            expected,
+            "{xhtml:?}"
+        );
     }
 }

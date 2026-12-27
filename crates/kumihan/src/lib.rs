@@ -37,7 +37,7 @@
 //! use hayate_kumihan::{open, Engine, LayoutSettings};
 //!
 //! let book = open("book.epub").unwrap();
-//! println!("{} ({} chapters)", book.title, book.chapters.len());
+//! println!("{} ({} chapters)", book.title(), book.chapters().len());
 //! let engine = Engine::new();
 //! let mut session = engine.session(book).unwrap();
 //! let layout = session.layout(&LayoutSettings::default()).unwrap();
@@ -1417,8 +1417,9 @@ pub struct LayoutSettings {
     ///
     /// The form is decided by the first of these that decides one: the
     /// language of the book, this field, the language of the operating system,
-    /// and then Japanese. The language of the book is `book.metadata.language`,
-    /// then the first 16 of `book.metadata.languages`.
+    /// and then Japanese. The language of the book is the one given to
+    /// [`Book::with_language`], or else `language` and then the first 16 of
+    /// `languages` in [`Book::metadata`].
     ///
     /// Give a BCP 47 tag such as `ja`, `ko`, `zh-Hans` or `zh-TW`. A value
     /// like `zh_TW.UTF-8` is read too. `None`, the default, leaves it to the
@@ -1426,7 +1427,7 @@ pub struct LayoutSettings {
     /// characters, a language that decides no form, such as `en`, is skipped like
     /// an absent one, and so is text that is not a tag.
     ///
-    /// To change the language of a book, set `book.metadata.language` before
+    /// To change the language of a book, use [`Book::with_language`] before
     /// the book is given to [`Engine::session`]. The `language` of
     /// [`speech::SsmlOptions`] has the opposite priority: the option wins over
     /// the book.
