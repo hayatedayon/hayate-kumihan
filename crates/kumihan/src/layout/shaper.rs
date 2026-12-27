@@ -71,6 +71,8 @@ pub(super) struct Shaper<'a> {
     pub(super) break_scratch: super::math::BreakScratch,
     /// 字体の名前（小文字）に当たる、字体の一覧の家族名。無ければ `None`。
     installed: HashMap<String, Option<Arc<str>>>,
+    /// `installed` を引く小文字の名前を作るのに使い回す入れ物。
+    lowercase: String,
     /// 設定の `font_family`。
     body_setting: String,
     /// アプリが選んだ総称の家族（`GenericFamily` の順）。入っている名前だけを持つ。
@@ -201,6 +203,7 @@ impl<'a> Shaper<'a> {
             line_heights_seen: false,
             break_scratch: Default::default(),
             installed: HashMap::new(),
+            lowercase: String::new(),
             body_setting: String::new(),
             generics: ChosenGenerics::default(),
             body: None,
@@ -437,12 +440,16 @@ impl<'a> Shaper<'a> {
     /// 一覧の綴りで引く。本の字体の面と内部の名前は数えない（大文字にした内部の名前で、ほかに開いている
     /// 本の字体を指せないように。本の字体は別名で引く）。
     fn installed_name(&mut self, name: &str) -> Option<&Arc<str>> {
-        let key: std::borrow::Cow<'_, str> = if name.bytes().any(|b| b.is_ascii_uppercase()) {
-            name.to_ascii_lowercase().into()
+        let mut lowercase = std::mem::take(&mut self.lowercase);
+        let key: &str = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            lowercase.clear();
+            lowercase.push_str(name);
+            lowercase.make_ascii_lowercase();
+            &lowercase
         } else {
-            name.into()
+            name
         };
-        if !self.installed.contains_key(&*key) {
+        if !self.installed.contains_key(key) {
             let mut found = None;
             let families = self
                 .fs
@@ -462,7 +469,9 @@ impl<'a> Shaper<'a> {
             }
             self.installed.insert(key.to_string(), found.map(Arc::from));
         }
-        self.installed[&*key].as_ref()
+        let found = self.installed.get(key).and_then(Option::as_ref);
+        self.lowercase = lowercase;
+        found
     }
 
     /// 字体の名前の字体が、字体の一覧にあるか。
