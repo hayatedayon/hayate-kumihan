@@ -3189,13 +3189,37 @@ fn split_trailing_spaces(
     (runs, tail)
 }
 
-/// ルビの親の字の空白の処理。`<br>` の前後は、行の終わりと始まりとして扱う。
+/// ルビの親の字の空白の処理。`<br>` の前後は、行の終わりと始まりとして扱う。`breaks` は行を
+/// 改める `br` の字の番号、`hidden` は `display: none` の `br` の字の番号（どちらも順）。隠れた
+/// `br` は、本文と同じに、無いものとして前後の空白をまとめる。
 fn process_ruby_base(
     base: &str,
-    breaks: &[(usize, ElemId)],
+    breaks: &[usize],
+    hidden: &[usize],
     carry: &mut whitespace::Carry,
     ahead: whitespace::Ahead,
 ) -> Vec<whitespace::Run> {
+    if !hidden.is_empty() {
+        let mut skip = hidden.iter().copied().peekable();
+        let (mut shown, mut origin) = (String::with_capacity(base.len()), Vec::new());
+        for (at, c) in base.chars().enumerate() {
+            if skip.next_if_eq(&at).is_none() {
+                shown.push(c);
+                origin.push(at);
+            }
+        }
+        let breaks: Vec<usize> = breaks
+            .iter()
+            .map(|&at| origin.partition_point(|&from| from < at))
+            .collect();
+        return process_ruby_base(&shown, &breaks, &[], carry, ahead)
+            .into_iter()
+            .map(|run| {
+                let raws: Vec<usize> = run.raws().map(|raw| origin[raw]).collect();
+                whitespace::Run::from_raws(run.text, &raws)
+            })
+            .collect();
+    }
     if breaks.is_empty() {
         return whitespace::process(base, whitespace::Mode::Collapse, 0, carry, ahead);
     }
@@ -3203,7 +3227,7 @@ fn process_ruby_base(
     let bytes: Vec<usize> = base.char_indices().map(|c| c.0).collect();
     let byte = |at: usize| bytes.get(at).copied().unwrap_or(base.len());
     let mut from_char = 0;
-    for end in breaks.iter().map(|b| Some(b.0)).chain([None]) {
+    for end in breaks.iter().copied().map(Some).chain([None]) {
         let from = byte(from_char);
         let to = end.map_or(base.len(), byte);
         let part_ahead = match end {
@@ -10714,6 +10738,23 @@ fn chapter_segments(
                         }
                     }
                     // 親の字の空白と改行は、本文と同じ決まりでまとめる。整形済みはそのまま組む。
+                    // 親の字の中の `<br>` の番号を、行を改める物と `display: none` の物に分ける。
+                    let (mut shown_breaks, mut hidden_breaks) = (Vec::new(), Vec::new());
+                    for &(at, elem) in ruby_runs.breaks() {
+                        let own = resolve_cached(
+                            &mut style_cache,
+                            elems,
+                            css,
+                            resolve_ctx,
+                            &root_default,
+                            elem,
+                        );
+                        if own.display_none {
+                            hidden_breaks.push(at);
+                        } else {
+                            shown_breaks.push(at);
+                        }
+                    }
                     let runs = if matches!(
                         style.white_space,
                         crate::css::WhiteSpace::Pre
@@ -10730,7 +10771,8 @@ fn chapter_segments(
                     } else {
                         process_ruby_base(
                             base,
-                            ruby_runs.breaks(),
+                            &shown_breaks,
+                            &hidden_breaks,
                             &mut ws_carry,
                             next_chars[inline_index],
                         )
@@ -10969,22 +11011,10 @@ fn chapter_segments(
                         overhang: style.ruby_overhang != RubyOverhang::None,
                         hang: [0.0; 2],
                     };
-                    // 親の字の中の `<br>` の位置。`display: none` の `<br>` は行を改めない。
-                    let breaks: Vec<u32> = ruby_runs
-                        .breaks()
+                    // 親の字の中の、行を改める `<br>` の位置。
+                    let breaks: Vec<u32> = shown_breaks
                         .iter()
-                        .filter(|&&(_, elem)| {
-                            !resolve_cached(
-                                &mut style_cache,
-                                elems,
-                                css,
-                                resolve_ctx,
-                                &root_default,
-                                elem,
-                            )
-                            .display_none
-                        })
-                        .map(|&(at, _)| {
+                        .map(|&at| {
                             let at = *char_offset + before.at(at) as usize;
                             u32::try_from(at).unwrap_or(u32::MAX)
                         })

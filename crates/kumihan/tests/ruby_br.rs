@@ -255,3 +255,43 @@ fn positions_in_ruby_with_breaks_go_to_cfi_and_back() {
         }
     }
 }
+
+/// 右から左の字の親文字でも、`br` の前の字は前の行に、後の字は後の行に残る。
+#[test]
+fn a_break_in_a_right_to_left_base_splits_by_character() {
+    let page = lay(
+        "<p dir=\"rtl\"><ruby>אב<br/>גד<rt>よみ</rt></ruby></p>",
+        false,
+    );
+    let base = lines(&page, false, GlyphRole::Base);
+    let chars: Vec<String> = base
+        .iter()
+        .map(|line| {
+            let mut chars: Vec<char> = line.0.chars().collect();
+            chars.sort_unstable();
+            chars.into_iter().collect()
+        })
+        .collect();
+    assert_eq!(chars, ["אב", "גד"], "{base:?}");
+}
+
+/// `display: none` の `br` の前後の空白は、本文の同じ書き方と同じにまとまる。
+#[test]
+fn a_hidden_break_in_the_base_leaves_the_spaces_as_in_body_text() {
+    let placed = |body: &str| -> Vec<(char, f32)> {
+        glyphs(&lay(body, false))
+            .filter(|g| g.role() == GlyphRole::Base)
+            .map(|g| (g.source_char(), g.cell().x))
+            .collect()
+    };
+    for (open, br) in [
+        ("p", " <br style=\"display:none\"/> "),
+        ("p", "<br hidden=\"\"/>"),
+    ] {
+        for style in ["", " style=\"white-space:pre-wrap\""] {
+            let body = format!("<{open}{style}>ab{br}cd</{open}>");
+            let ruby = format!("<{open}{style}><ruby>ab{br}cd<rt>x</rt></ruby></{open}>");
+            assert_eq!(placed(&ruby), placed(&body), "{ruby}");
+        }
+    }
+}

@@ -41,8 +41,9 @@ pub struct RubyReading {
 /// without a reading is left out, because there is nothing to read in its
 /// place. An unknown chapter gives an empty list.
 ///
-/// A ruby whose base holds only white space has no reading to report and is
-/// left out.
+/// A ruby whose base holds only white space or line breaks (`br`) has no
+/// characters to report a reading over and is left out, even though a layout
+/// draws the reading of a base that is only a `br`.
 ///
 /// ```
 /// use hayate_kumihan::assist::ruby_readings;
