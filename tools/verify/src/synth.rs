@@ -603,6 +603,40 @@ fn border_styles() -> Book {
     )
 }
 
+/// 箱ごとの効果（`opacity`・`filter`・`clip-path`・`mask`・`mix-blend-mode`・`transform`）を、子のある箱と
+/// 葉の箱と画像に掛ける。まとまりで描く組み方に変えるときに、動く所を見る。
+fn box_effects() -> Book {
+    boxed_with_images(
+        "p{margin:0}div{margin:2px 0}.o{opacity:.5}.g{filter:grayscale(1)}.c{clip-path:circle(40%);background:#9cf}.m{-webkit-mask-image:linear-gradient(to right,#000,transparent);mask-image:linear-gradient(to right,#000,transparent)}.b{background:#fc9}.x{mix-blend-mode:multiply;background:#9fc}.t{transform:translate(8px,2px);opacity:.5;background:#eef}.r{overflow:hidden;border-radius:10px;border:1px solid #333}.d{border:2px solid #369;background:#eef}.z{position:relative;z-index:2;background:#fee}img{width:24px}",
+        "<p class=\"o\">字だけのあわい段落。</p><p><img class=\"o\" src=\"img/a.png\" alt=\"図\"/></p><div class=\"o\"><p>あわい箱の字。</p><p><img src=\"img/b.png\" alt=\"図\"/></p></div><div class=\"o d\"><p>わくと地のあるあわい箱。</p></div><div class=\"o\"><p class=\"o\">あわい箱の中のあわい段落。</p></div><div class=\"g\"><p>はいいろにする箱の字。</p><p><img src=\"img/a.png\" alt=\"図\"/></p></div><p class=\"c\">まるくきる段落の字の列。</p><p class=\"m\">あわくなる段落の字の列。</p><div class=\"b\"><div class=\"x\"><p>地の上の重ねの字。</p></div></div><p class=\"t\">ずらしてあわい箱。</p><div class=\"o\"><p>ページの先まで続くあわい箱。吾輩は猫である。名前はまだ知らぬ。窓から海と船が見える朝であった。新しい本を開いて、ゆっくり読んだ。横に長い路を、一人で歩いて行く。</p></div><div class=\"r\"><p><img src=\"img/b.png\" alt=\"図\"/></p></div><div class=\"o\"><p class=\"z\">あわい箱の中の手前の字。</p></div>",
+    )
+}
+
+/// `display: table`・`table-row`・`table-cell`・`table-caption`・`inline-table` の `div`。今はタグが
+/// `table` の要素だけを表にする。
+fn display_table() -> Book {
+    boxed(
+        "p{margin:0}div{margin:2px 0}.t{display:table}.i{display:inline-table}.r{display:table-row}.c{display:table-cell;border:1px solid #333;padding:2px}.h{display:table-caption}",
+        "<div class=\"t\"><div class=\"h\">表の題</div><div class=\"r\"><div class=\"c\">左の列</div><div class=\"c\">右の列</div></div><div class=\"r\"><div class=\"c\">下の左</div><div class=\"c\">下の右</div></div></div><div class=\"t\"><div class=\"c\">行のない列一</div><div class=\"c\">行のない列二</div></div><p>前の字<span class=\"i\"><span class=\"c\">内の列</span></span>後の字。</p>",
+    )
+}
+
+/// ラッパーの `break-inside`・`break-before`・`break-after` の `avoid`。今は段落の指定だけが効く。
+fn avoid_wrapper() -> Book {
+    boxed(
+        "p{margin:0}.i{break-inside:avoid;border:1px solid #333}.a{break-after:avoid}.b{break-before:avoid}",
+        "<p>吾輩は猫である。名前はまだ知らぬ。窓から海と船が見える朝であった。新しい本を開いて、ゆっくり読んだ。</p><p>横に長い路を歩く。</p><div class=\"i\"><p>割らない箱の一。窓から海と船が見える。</p><p>割らない箱の二。新しい本を開いた。</p></div><p>横に長い路を、一人で歩いて行く。吾輩は猫である。</p><div class=\"a\"><p>後ろと離さない箱。</p></div><p>後ろの段落。窓から海と船が見える朝であった。新しい本を開いて、ゆっくり読んだ。</p><div class=\"b\"><p>前と離さない箱。</p></div><p>後の段落。</p>",
+    )
+}
+
+/// `content-visibility: hidden`・`visibility: hidden`／`collapse`・`display: none` の中身と、その後の文。
+fn hidden_boxes() -> Book {
+    boxed(
+        "p{margin:0}div{margin:2px 0}table{border-collapse:collapse}td{border:1px solid #333;padding:2px}.c{content-visibility:hidden;border:1px solid #333}.h{visibility:hidden}.k{visibility:collapse}.n{display:none}",
+        "<p>前の文。</p><div class=\"c\"><p>隠す中身の字。</p></div><p class=\"c\">段落の隠す中身。</p><div class=\"h\"><p>見えないが場ところを取る。</p></div><div class=\"k\"><p>たたむ箱の字。</p></div><table><tr><td>一行目</td></tr><tr class=\"k\"><td>たたむ行</td></tr><tr><td>三行目</td></tr></table><div class=\"n\"><p>出さない字。</p></div><p>後の文。</p>",
+    )
+}
+
 /// 箱の組の本の一覧。
 fn box_books() -> Vec<(&'static str, Book)> {
     vec![
@@ -635,6 +669,10 @@ fn box_books() -> Vec<(&'static str, Book)> {
         ("background-layers-1", background_layers()),
         ("border-style-1", border_styles()),
         ("math-1", math_box()),
+        ("effects-1", box_effects()),
+        ("display-table-1", display_table()),
+        ("avoid-wrap-1", avoid_wrapper()),
+        ("hidden-1", hidden_boxes()),
     ]
 }
 
