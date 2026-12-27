@@ -103,6 +103,8 @@ mod native_shaper;
 #[cfg(test)]
 mod nested_align_tests;
 #[cfg(test)]
+mod padding_nest_tests;
+#[cfg(test)]
 mod page_geometry_tests;
 mod paper_boxes;
 #[cfg(test)]
@@ -1247,7 +1249,8 @@ fn cell_lead(
         .filter(|(_, st)| st.float == Float::None)
         .map(|(_, st)| st.padding_sides[side])
         .sum();
-    (line_margins(chain, vertical, length, None, paper).0 + padding).clamp(0.0, length * 0.75)
+    (line_margins(chain, vertical, length, None, paper, None, false).0 + padding)
+        .clamp(0.0, length * 0.75)
 }
 
 /// 塊の区間に表の行があり、前の行と別の表なら、その行に印を付ける。内側の表と外側の表は、
@@ -8729,8 +8732,13 @@ fn even_margin(style: &ComputedStyle) -> Option<f32> {
 }
 
 /// 行の頭と終わりに空ける量。組んでいる要素とその祖先の、行の方向の `margin` の和（負の値は
-/// 外の余白を引く。本文の外へは出ない）。浮かせた要素と位置を指定した要素の余白は、箱の置き場が
-/// 使うので足さず、位置を指定した要素より外の余白も届かない。`%` は行の長さに対する割合。
+/// 外の余白を引く。本文の外へは出ない）と、枠も背景も無い要素の `padding` の和。浮かせた要素と位置を指定した要素の余白は、
+/// 箱の置き場が使うので足さず、位置を指定した要素より外の余白も届かない。`%` は行の長さに対する割合。
+///
+/// 段落の箱は一番内側の 1 つだけなので、`boxed` の位置の要素の `padding` は箱が持ち、ここでは足さない。
+/// 入れ子のすべての要素の箱が余白を持つようになったら、`padding` を足す所は要らなくなる。
+///
+/// 欄の中の字下げ（`cell_lead`）は `padding` を自分で足すので、`with_padding` を外して呼ぶ。
 #[inline(always)]
 fn line_margins(
     chain: &[(u32, std::rc::Rc<ComputedStyle>)],
@@ -8739,15 +8747,14 @@ fn line_margins(
     // 余白を別の所で当てる要素の、`chain` の中の番号。
     skip: Option<usize>,
     paper: bool,
+    boxed: Option<usize>,
+    with_padding: bool,
 ) -> (f32, f32) {
     let sides: [usize; 2] = if vertical { [0, 2] } else { [3, 1] };
     let mut sums = [0.0f32; 2];
     // 位置指定か `transform` を持つ祖先があれば、箱はその祖先を基準に置く。
     let mut anchored = false;
     for (at, (_, style)) in chain.iter().enumerate() {
-        if skip == Some(at) {
-            continue;
-        }
         if matches!(style.position, Position::Absolute | Position::Fixed) {
             // 紙の版面で、祖先がすべて静的で、行の向きの位置の指定が無い箱は、静的な位置に置く。
             // その位置は、祖先の余白を含む。
@@ -8772,8 +8779,15 @@ fn line_margins(
         ];
         for (sum, &side) in sums.iter_mut().zip(&sides) {
             let value = style.margin_pct[side].map_or(px[side], |pct| length * pct / 100.0);
-            if value.is_finite() {
+            if skip != Some(at) && value.is_finite() {
                 *sum += value;
+            }
+            if with_padding
+                && boxed != Some(at)
+                && !has_background(style)
+                && style.border_width <= 0.0
+            {
+                *sum += style.padding_sides[side];
             }
         }
     }
@@ -9411,6 +9425,8 @@ fn chapter_segments(
                 };
                 (block.tag != "hr" && style_has_box(&own)).then(|| Box::new((*own).clone()))
             });
+        // 箱の余白を持つ要素。`hr` の線の余白は、線の置き方が持つ。
+        let boxed = box_depth.or((block.tag == "hr").then(|| box_len.saturating_sub(1)));
         let box_depth = box_depth.or((block.tag != "hr").then(|| box_len.saturating_sub(1)));
         let out_of_flow = || {
             out_of_flow_depth.as_ref().map(|(k, ancestors)| {
@@ -9530,6 +9546,8 @@ fn chapter_segments(
                 line.length,
                 page_margin,
                 run_shared.paper,
+                boxed,
+                true,
             )
         };
         // 本と向きの違う段落は、中の字をその段落の向きで整形する。行内の切り替えの扱いにすると、
