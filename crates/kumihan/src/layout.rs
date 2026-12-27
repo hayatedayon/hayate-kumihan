@@ -7438,6 +7438,9 @@ struct StyleCache {
     /// （親の節の番号、兄弟の中の位置を除いた要素）のハッシュ -> 節の番号。位置を見る指定が無いとき、
     /// 同じ形の兄弟が、スタイルを解き直さずに分け合う。節（要素の区別に使う番号）は分けない。
     alike: HashMap<u64, u32>,
+    /// 節の番号 -> 同じスタイルを分け合う節の代表の番号（分け合わない節は自分の番号）。代表が同じ
+    /// 親の下の同じ形の子は、親の節が違っても分け合える。
+    class: Vec<u32>,
     /// 行の番号 -> 引いた節の番号（まだ引いていない行は `u32::MAX`）。
     row_node: Vec<u32>,
     state: std::hash::RandomState,
@@ -7460,6 +7463,7 @@ impl StyleCache {
             nodes: Vec::new(),
             index: HashMap::new(),
             alike: HashMap::new(),
+            class: Vec::new(),
             row_node: Vec::new(),
             state: std::hash::RandomState::new(),
             #[cfg(test)]
@@ -7496,11 +7500,16 @@ impl StyleCache {
         let key = hasher.finish();
         let alike = position_free.then(|| {
             let mut hasher = self.state.build_hasher();
-            parent.hash(&mut hasher);
+            self.class_of(parent).hash(&mut hasher);
             table.get(row).hash_apart_from_position(&mut hasher);
             hasher.finish()
         });
         self.child_with_key(table, parent, row, key, alike, make)
+    }
+
+    /// `node` とスタイルを分け合う節の代表。根の下の節の親（`u32::MAX`）はそのまま返す。
+    fn class_of(&self, node: u32) -> u32 {
+        self.class.get(node as usize).copied().unwrap_or(node)
     }
 
     /// `child` の、hash を受け取る形。同じ hash が重なったときの動きを、テストが確かめる。
@@ -7540,14 +7549,15 @@ impl StyleCache {
             None => {
                 let id = self.nodes.len() as u32;
                 let same = alike
-                    .and_then(|key| self.alike.get(&key))
-                    .map(|&id| &self.nodes[id as usize])
-                    .filter(|node| {
-                        node.0 == parent && table.get(node.1).eq_apart_from_position(elem)
-                    })
-                    .map(|node| std::rc::Rc::clone(&node.2));
+                    .and_then(|key| self.alike.get(&key).copied())
+                    .filter(|&same| {
+                        let node = &self.nodes[same as usize];
+                        self.class_of(node.0) == self.class_of(parent)
+                            && table.get(node.1).eq_apart_from_position(elem)
+                    });
+                self.class.push(same.unwrap_or(id));
                 let style = match same {
-                    Some(style) => style,
+                    Some(same) => std::rc::Rc::clone(&self.nodes[same as usize].2),
                     None => {
                         if let Some(key) = alike {
                             self.alike.insert(key, id);
@@ -23000,6 +23010,38 @@ mod glyph_tests {
                 .collect();
             assert!(nodes[0] != nodes[1] && nodes[1] != nodes[2]);
             let style = |i: usize| &cache.nodes[nodes[i] as usize].2;
+            assert_eq!(std::rc::Rc::ptr_eq(style(0), style(1)), shared);
+            assert!(!std::rc::Rc::ptr_eq(style(0), style(2)));
+        }
+    }
+
+    /// 親どうしがスタイルを分け合っていれば、同じ形の子も分け合う。親の節は違っても、鎖の中身が
+    /// 位置のほかは同じだから。
+    #[test]
+    fn style_cache_lets_children_of_alike_parents_share_a_style() {
+        let (_, table, _) = crate::html::parse_blocks_for_layout(
+            "<html><body><p><b><i>1</i></b><b><i>2</i></b><b class=\"a\"><i>3</i></b></p></body></html>",
+            "c.xhtml",
+            crate::css::SelectorRelations::default(),
+            false,
+        );
+        for (position_free, shared) in [(true, true), (false, false)] {
+            let mut cache = StyleCache::new();
+            let mut node = |row, parent| {
+                cache.child(&table, parent, row, position_free, ComputedStyle::default)
+            };
+            let parents: Vec<u32> = table
+                .ids_for_test("b")
+                .into_iter()
+                .map(|row| node(row, u32::MAX))
+                .collect();
+            let children: Vec<u32> = table
+                .ids_for_test("i")
+                .into_iter()
+                .zip(&parents)
+                .map(|(row, &parent)| node(row, parent))
+                .collect();
+            let style = |i: usize| &cache.nodes[children[i] as usize].2;
             assert_eq!(std::rc::Rc::ptr_eq(style(0), style(1)), shared);
             assert!(!std::rc::Rc::ptr_eq(style(0), style(2)));
         }
