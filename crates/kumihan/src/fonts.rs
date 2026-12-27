@@ -135,7 +135,7 @@ impl GlyphFlags {
     }
 
     /// 整形で 1 まとまりになった字形の 2 つ目より後。前の字形との間で、行もページも分けない。
-    const HELD: Self = Self(1 << 3);
+    pub(crate) const HELD: Self = Self(1 << 3);
 
     pub(crate) fn set_held(&mut self) {
         self.0 |= Self::HELD.0;
@@ -168,6 +168,7 @@ impl GlyphFlags {
     }
 
     /// 描く欄のビットから、中で使う印も落とさずに作る。
+    /// 描く欄の 8 の位は、ページと一緒に回した字の印で、ここの「分けない」の印ではない。
     pub(crate) const fn keep_all_bits(bits: u8) -> Self {
         Self(bits)
     }

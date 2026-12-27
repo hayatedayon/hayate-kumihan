@@ -22,6 +22,9 @@ use crate::fonts::{FontId, FontWeight, GlyphFlags};
 use crate::location::{BookPosition, BookRange, ChapterRange, CharOffset, TextRange};
 use crate::WritingMode;
 
+mod turn;
+pub use turn::PageTurn;
+
 /// One laid-out page.
 ///
 /// Read it with the methods: [`items`](Page::items) is what to draw,
@@ -67,6 +70,10 @@ pub struct Page {
     pub(crate) char_start: CharOffset,
     pub(crate) char_end: CharOffset,
     pub(crate) vertical: bool,
+    // 行が、いつもの逆に進む（縦は左から右へ、横は下から上へ）。
+    pub(crate) lines_reversed: bool,
+    // 行を、いつもの逆に読む（縦は下から上へ、横は右から左へ）。
+    pub(crate) inline_reversed: bool,
     pub(crate) background: Option<Color>,
     /// The fonts of the book this page was laid out from, kept while the page
     /// lives. Not part of what a page says: it is left out of `Debug`.
@@ -80,8 +87,12 @@ pub struct Page {
 
 impl fmt::Debug for Page {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Page")
-            .field("width", &self.width)
+        let mut page = f.debug_struct("Page");
+        // 既定の向きのページには出さない。
+        if self.lines_reversed || self.inline_reversed {
+            page.field("flow", &self.flow());
+        }
+        page.field("width", &self.width)
             .field("height", &self.height)
             .field("items", &self.items)
             .field("links", &self.links)
@@ -98,6 +109,12 @@ impl fmt::Debug for Page {
 /// 合字 `g` を `split` で分けた部分の、描く順で `drawn` 番目の矩形。字間の空きは、終わりの部分に入る。
 fn part_rect(g: &GlyphPlacement, split: &ligature::Split, vertical: bool, drawn: usize) -> Rect {
     let cell = g.cell();
+    // 丸ごと回した字のうち、字の始めの側が行の終わりの側に来る物は、反対の端から数える。
+    let from_end = match g.orientation() {
+        GlyphOrientation::TurnedLeft => vertical,
+        GlyphOrientation::TurnedRight => !vertical,
+        GlyphOrientation::Upright | GlyphOrientation::Sideways => false,
+    };
     let (start, length) = if vertical {
         (cell.y, cell.height)
     } else {
@@ -116,11 +133,61 @@ fn part_rect(g: &GlyphPlacement, split: &ligature::Split, vertical: bool, drawn:
             start + (from_start * g.font_size).min(length)
         }
     };
-    let (near, far) = (cut(drawn), cut(drawn + 1));
+    let (mut near, mut far) = (cut(drawn), cut(drawn + 1));
+    if from_end {
+        (near, far) = (2.0 * start + length - far, 2.0 * start + length - near);
+    }
     if vertical {
         Rect::new(cell.x, near, cell.width, far - near)
     } else {
         Rect::new(near, cell.y, far - near, cell.height)
+    }
+}
+
+/// 字の範囲で引ける行の一覧。行の字を次々に引くときに、行の数だけなめない。
+struct LineLookup<'a> {
+    lines: &'a [LineBox],
+    /// 行の番号を、範囲の始まりの順に並べた物。
+    by_start: Vec<usize>,
+    /// `by_start` のそこまでの行の、範囲の終わりの最も大きいもの。
+    reach: Vec<u32>,
+}
+
+impl<'a> LineLookup<'a> {
+    fn new(lines: &'a [LineBox]) -> Self {
+        let mut by_start: Vec<usize> = (0..lines.len()).collect();
+        by_start.sort_by_key(|&i| lines[i].start);
+        let reach = by_start
+            .iter()
+            .scan(0, |most, &i| {
+                *most = lines[i].end.max(*most);
+                Some(*most)
+            })
+            .collect();
+        Self {
+            lines,
+            by_start,
+            reach,
+        }
+    }
+
+    /// [`Page::line_holding`] と同じ行。
+    fn holding(&self, glyph: &GlyphPlacement) -> Option<&'a LineBox> {
+        let offset = glyph.char_offset;
+        let started = self
+            .by_start
+            .partition_point(|&i| self.lines[i].start <= offset);
+        let mut found = None;
+        for at in (0..started).rev() {
+            if self.reach[at] <= offset {
+                break;
+            }
+            let line = self.by_start[at];
+            if found.is_none_or(|f| line > f) && self.lines[line].has_glyph(glyph) {
+                found = Some(line);
+            }
+        }
+        found.map(|line| &self.lines[line])
     }
 }
 
@@ -153,6 +220,25 @@ const LINE_ENDS_PARAGRAPH: u8 = 2;
 const LINE_BLANK: u8 = 4;
 /// 本文の字に数えない改行（CSS の `white-space` が保つ改行）が作る空行で、範囲が次の字の位置。
 const LINE_UNCOUNTED_BLANK: u8 = 8;
+/// 行の字を、横なら右から左へ、縦なら下から上へ読む。
+const LINE_REVERSED: u8 = 16;
+/// 行の印の全部。印を足すときはここにも足す。
+const LINE_FLAGS: [u8; 5] = [
+    LINE_VERTICAL,
+    LINE_ENDS_PARAGRAPH,
+    LINE_BLANK,
+    LINE_UNCOUNTED_BLANK,
+    LINE_REVERSED,
+];
+// 行の印の位は重ならない。
+const _: () = {
+    let (mut all, mut at) = (0u8, 0);
+    while at < LINE_FLAGS.len() {
+        all |= LINE_FLAGS[at];
+        at += 1;
+    }
+    assert!(all.count_ones() as usize == LINE_FLAGS.len());
+};
 
 /// [`Page::push_line`] の、空行の改行の位置が無いことの印。
 pub(crate) const NO_BREAK_OFFSET: u32 = u32::MAX;
@@ -218,6 +304,17 @@ impl LineBox {
         }
     }
 
+    /// Which way the line runs: left to right or right to left for a row, and
+    /// top to bottom or bottom to top for a column. Text of the other direction
+    /// of the bidirectional algorithm runs against it. A row runs right to
+    /// left only on a page that was turned as a whole.
+    pub fn inline_direction(&self) -> FlowDirection {
+        inline_flow(
+            self.flags & LINE_VERTICAL != 0,
+            self.flags & LINE_REVERSED != 0,
+        )
+    }
+
     /// Whether this is the last line of its paragraph, or the line before a
     /// forced line break.
     pub fn ends_paragraph(&self) -> bool {
@@ -231,6 +328,11 @@ impl LineBox {
 
     fn holds(&self, offset: usize) -> bool {
         offset >= self.start as usize && offset < self.end as usize
+    }
+
+    /// 回したページの、左か上へ読み進む行か。
+    fn is_reversed(&self) -> bool {
+        self.flags & LINE_REVERSED != 0
     }
 
     /// この行に置いた本文の字形か。字の範囲と、字のマスの中心が行の箱にあることで見分ける。
@@ -562,6 +664,8 @@ impl Page {
             char_start: CharOffset::new(0),
             char_end: CharOffset::new(0),
             vertical: false,
+            lines_reversed: false,
+            inline_reversed: false,
             background: None,
             lease: None,
             user_fonts: None,
@@ -671,6 +775,26 @@ impl Page {
         }
     }
 
+    /// Which way the lines of the page follow one another and which way the
+    /// characters of a line do. [`Page::writing_mode`] says only whether the
+    /// lines are rows or columns.
+    ///
+    /// [`PageFlow::VERTICAL_RL`] is the flow of both `vertical-rl` and
+    /// `sideways-rl`: whether the characters stand upright or lie on their
+    /// side is told by [`GlyphPlacement::orientation`].
+    pub fn flow(&self) -> PageFlow {
+        use FlowDirection::{BottomToTop, LeftToRight, RightToLeft, TopToBottom};
+        PageFlow {
+            lines: match (self.vertical, self.lines_reversed) {
+                (false, false) => TopToBottom,
+                (false, true) => BottomToTop,
+                (true, false) => RightToLeft,
+                (true, true) => LeftToRight,
+            },
+            inline: inline_flow(self.vertical, self.inline_reversed),
+        }
+    }
+
     /// The link whose rectangle contains the point; when rectangles overlap,
     /// the later one in [`Page::links`].
     /// A rectangle contains its left and top edges but not its right and
@@ -716,7 +840,29 @@ impl Page {
     /// This page with its lines running as `mode` says.
     pub fn with_writing_mode(mut self, mode: WritingMode) -> Self {
         self.vertical = mode == WritingMode::Vertical;
+        (self.lines_reversed, self.inline_reversed) = (false, false);
         self
+    }
+
+    /// This page with its lines in the given directions, for a page put
+    /// together by hand. [`Page::with_writing_mode`] does the same for the
+    /// two common cases. Only the directions of the page change: the glyphs
+    /// already on it stay as they are.
+    pub fn with_flow(mut self, flow: PageFlow) -> Self {
+        self.set_flow(flow);
+        self
+    }
+
+    fn set_flow(&mut self, flow: PageFlow) {
+        use FlowDirection::{BottomToTop, LeftToRight, RightToLeft, TopToBottom};
+        self.vertical = matches!(flow.inline, TopToBottom | BottomToTop);
+        self.inline_reversed = matches!(flow.inline, BottomToTop | RightToLeft);
+        self.lines_reversed = flow.lines
+            == if self.vertical {
+                LeftToRight
+            } else {
+                BottomToTop
+            };
     }
 
     /// This page with the given background colour (`None` for the renderer's
@@ -929,10 +1075,13 @@ impl Page {
     /// 空行の頭に立てるキャレット。
     fn caret_at_start(line: &LineBox) -> Rect {
         let r = line.rect;
-        if line.writing_mode() == WritingMode::Vertical {
-            Rect::new(r.x, r.y + (r.height / 4.0).min(0.01), r.width, 0.0)
-        } else {
-            Rect::new(r.x + (r.width / 4.0).min(0.01), r.y, 0.0, r.height)
+        // 読み始めの端の、内側へわずかに寄せた所。
+        let (x, y) = ((r.width / 4.0).min(0.01), (r.height / 4.0).min(0.01));
+        match line.inline_direction() {
+            FlowDirection::LeftToRight => Rect::new(r.x + x, r.y, 0.0, r.height),
+            FlowDirection::RightToLeft => Rect::new(r.x + r.width - x, r.y, 0.0, r.height),
+            FlowDirection::TopToBottom => Rect::new(r.x, r.y + y, r.width, 0.0),
+            FlowDirection::BottomToTop => Rect::new(r.x, r.y + r.height - y, r.width, 0.0),
         }
     }
 
@@ -1016,22 +1165,28 @@ impl Page {
             (None, None, None, None, None);
         // 同じ範囲の字形（`alttext` の式）は 1 つの大きな字で、前の位置は先頭の行の行に沿った
         // 先頭の字形、後ろの位置は最後の行の末尾の字形で決める。
-        let vertical = self.vertical_line(line);
-        let lead = |g: &GlyphPlacement| if vertical { g.y } else { g.x };
-        let trail = |g: &GlyphPlacement| {
-            if vertical {
-                g.y + g.cell_h
-            } else {
-                g.x + g.cell_w
-            }
-        };
         // 選んだ字形は、行の番号と組で持つ。行は式の字形だけで引き、前の字形の行から探す。
         type Placed<'a> = (&'a GlyphPlacement, Option<usize>);
+        // 行を読み進むほど大きくなる値の、字の手前の端と後ろの端。回したページの逆に読む行では、
+        // 左か上が後ろになる。行は式の字形の行で、行を渡されなくても回した向きが分かる。
+        let ends = |(g, row): Placed| {
+            let line = row.map(|i| &self.lines[i]).or(line);
+            let (start, length) = if self.vertical_line(line) {
+                (g.y, g.cell_h)
+            } else {
+                (g.x, g.cell_w)
+            };
+            if line.is_some_and(LineBox::is_reversed) {
+                (-(start + length), -start)
+            } else {
+                (start, start + length)
+            }
+        };
         let before = |g: Placed, chosen: Placed| {
-            same_chars(g.0, chosen.0) && (g.1, lead(g.0)) < (chosen.1, lead(chosen.0))
+            same_chars(g.0, chosen.0) && (g.1, ends(g).0) < (chosen.1, ends(chosen).0)
         };
         let past = |g: Placed, chosen: Placed| {
-            same_chars(g.0, chosen.0) && (g.1, trail(g.0)) > (chosen.1, trail(chosen.0))
+            same_chars(g.0, chosen.0) && (g.1, ends(g).1) > (chosen.1, ends(chosen).1)
         };
         let mut row = 0;
         for g in self.base_glyphs() {
@@ -1092,7 +1247,8 @@ impl Page {
         };
         let at = glyph.char_offset;
         let (mut before, mut after) = (None, None);
-        let vertical = self.vertical_line(line);
+        let direction = self.reading_direction(glyph, line);
+        let vertical = direction.is_vertical();
         for g in self.base_glyphs() {
             // 行の分からない字は、字のマスが同じ高さ（縦なら同じ位置）の字と比べる。
             let same_row = match line {
@@ -1130,7 +1286,13 @@ impl Page {
                 after = Some((g.char_offset, g));
             }
         }
-        let along = |g: &GlyphPlacement| if vertical { g.y } else { g.x };
+        // 行を読み進むほど大きくなる値。
+        let along = |g: &GlyphPlacement| match direction {
+            FlowDirection::LeftToRight => g.x,
+            FlowDirection::RightToLeft => -g.x,
+            FlowDirection::TopToBottom => g.y,
+            FlowDirection::BottomToTop => -g.y,
+        };
         // 右から左の字どうしは、本文で隣り合うものだけを比べる（間に左から右の字があれば別の区間）。
         if strong_rtl {
             let end = at + u32::from(glyph.char_len);
@@ -1148,7 +1310,8 @@ impl Page {
     fn caret_beside(&self, glyph: &GlyphPlacement, after: bool, offset: usize) -> Rect {
         let cell = glyph.cell();
         let line = self.line_holding(glyph);
-        let vertical = self.vertical_line(line);
+        let direction = self.reading_direction(glyph, line);
+        let vertical = direction.is_vertical();
         let right_to_left = self.right_to_left(glyph, line);
         // 合字の中では、位置のある部分の脇に立てる。
         let part = self.parts(glyph, line, right_to_left).and_then(|parts| {
@@ -1162,8 +1325,8 @@ impl Page {
             }
         });
         let drawn = transformed_part(cell, part.unwrap_or(cell), glyph.effects().transform);
-        // 右から左の字の後ろは、字の手前の側。
-        let far_side = after != right_to_left;
+        // 右から左の字の後ろは、字の手前の側。右から左や下から上へ読む行は、両側が入れ替わる。
+        let far_side = (after != right_to_left) != direction.is_reversed();
         let caret = |across: Rect| {
             // 字の境の線の上の点は、隣の字とどちらとも取れるので、字の内側へわずかに寄せる。
             let along = |from: f32, len: f32| {
@@ -1205,8 +1368,20 @@ impl Page {
         }
     }
 
+    /// 行の字を縦に並べるか。行が分からなければページの向き。
     fn vertical_line(&self, line: Option<&LineBox>) -> bool {
         line.map_or(self.vertical, |l| l.writing_mode() == WritingMode::Vertical)
+    }
+
+    /// `glyph` の字を読み進む向き。行があれば行の向き、無ければ回した字は字の向き、
+    /// ほかはページの向き。
+    fn reading_direction(&self, glyph: &GlyphPlacement, line: Option<&LineBox>) -> FlowDirection {
+        match (line, glyph.orientation()) {
+            (Some(line), _) => line.inline_direction(),
+            (None, GlyphOrientation::TurnedRight) => FlowDirection::TopToBottom,
+            (None, GlyphOrientation::TurnedLeft) => FlowDirection::BottomToTop,
+            (None, _) => inline_flow(self.vertical, self.inline_reversed),
+        }
     }
 
     /// 置いた字形（`ink`）から、1 行を控える。`from` はこの行より前の項目の数、`rect` は行の箱で、
@@ -1398,7 +1573,12 @@ impl Page {
             weight: g.weight,
             glyph: g.glyph_id,
             chars: g.char_len,
-            upright: vertical && !g.rotate_cw(),
+            // 組んだときに立てた字か。丸ごと回した字は、組んだ行の向きが今の行と直角。
+            upright: match g.orientation() {
+                GlyphOrientation::Upright => vertical,
+                GlyphOrientation::TurnedRight | GlyphOrientation::TurnedLeft => !vertical,
+                GlyphOrientation::Sideways => false,
+            },
         };
         let chapter = u32::try_from(self.chapter_index).unwrap_or(u32::MAX);
         self.ligatures.as_ref()?.find(chapter, &key, g.char_offset)
@@ -1612,9 +1792,16 @@ impl Page {
             let far_side = match self.lines_around(glyph, line) {
                 (false, true) => false,
                 (true, false) => true,
-                // 式は左から右に組むので、右から左の段落でも向きを反転しない。
-                _ if self.vertical_line(line) => y > all.y + all.height / 2.0,
-                _ => x > all.x + all.width / 2.0,
+                // 式は左から右に組むので、右から左の段落でも向きを反転しない。反転するのは、
+                // 回したページの逆に読む行だけ。
+                _ => {
+                    let past_middle = if self.vertical_line(line) {
+                        y > all.y + all.height / 2.0
+                    } else {
+                        x > all.x + all.width / 2.0
+                    };
+                    past_middle != line.is_some_and(LineBox::is_reversed)
+                }
             };
             return g.char_offset as usize + if far_side { usize::from(g.char_len) } else { 0 };
         }
@@ -1634,11 +1821,13 @@ impl Page {
             },
             |part| (part.rect, part.from, part.to),
         );
-        let far_side = if vertical {
+        let direction = self.reading_direction(g, line);
+        let past_middle = if direction.is_vertical() {
             y > cell.y + cell.height / 2.0
         } else {
             x > cell.x + cell.width / 2.0
         };
+        let far_side = past_middle != direction.is_reversed();
         if far_side != right_to_left {
             to
         } else {
@@ -1837,6 +2026,12 @@ impl Page {
         let mut previous: Option<&GlyphPlacement> = None;
         // 直前の字形の行（式の字形だけ）と、次の式の字形の行を探し始める行。
         let (mut row, mut hint) = (None, 0);
+        // 逆に読む行は回したページにしか無いので、あるときだけ字の行を引く。
+        let turned = self
+            .lines
+            .iter()
+            .any(|l| l.flags & LINE_REVERSED != 0)
+            .then(|| LineLookup::new(&self.lines));
         for g in self.shown_glyphs() {
             if !in_range(g, start, end) {
                 continue;
@@ -1852,8 +2047,9 @@ impl Page {
             previous = Some(g);
             let mut r = g.cell();
             // 合字は、範囲に入る部分だけ。全部の字が入る合字はマスのままなので、部分を求めない。
-            let at = g.char_offset as usize;
-            let cut_by_range = at < start.get() || at + usize::from(g.char_len) > end.get();
+            let at_char = g.char_offset as usize;
+            let cut_by_range =
+                at_char < start.get() || at_char + usize::from(g.char_len) > end.get();
             let parts = (cut_by_range && self.may_split(g))
                 .then(|| {
                     let line = self.line_holding(g);
@@ -1871,6 +2067,11 @@ impl Page {
                     None => continue,
                 }
             }
+            // 逆に読む行は、次の字が手前（左か上）に来る。
+            let reversed = turned.as_ref().is_some_and(|lines| {
+                let line = lines.holding(g);
+                self.reading_direction(g, line).is_reversed()
+            });
             // Merge with the previous rectangle when it is the same
             // column (vertical) or row (horizontal) and contiguous.
             let merged = rects.last_mut().is_some_and(|last: &mut Rect| {
@@ -1886,6 +2087,21 @@ impl Page {
                 };
                 if joined {
                     *last = union_rect(*last, r);
+                    return true;
+                }
+                let before = if self.vertical {
+                    (last.y - (r.y + r.height)).abs() < 2.0
+                } else {
+                    (last.x - (r.x + r.width)).abs() < 2.0
+                };
+                if same_line && reversed && before {
+                    if self.vertical {
+                        last.height = last.y + last.height - r.y;
+                        last.y = r.y;
+                    } else {
+                        last.width = last.x + last.width - r.x;
+                        last.x = r.x;
+                    }
                     true
                 } else if same_line && contiguous {
                     if self.vertical {
@@ -2331,7 +2547,88 @@ impl GlyphMut<'_> {
     }
 }
 
+/// A direction on the page, along which lines or characters follow one
+/// another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FlowDirection {
+    /// Towards the right.
+    LeftToRight,
+    /// Towards the left.
+    RightToLeft,
+    /// Downwards.
+    TopToBottom,
+    /// Upwards.
+    BottomToTop,
+}
+
+/// Which way the lines of a page follow one another and which way the
+/// characters of a line do. See [`Page::flow`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PageFlow {
+    lines: FlowDirection,
+    inline: FlowDirection,
+}
+
+impl PageFlow {
+    /// Rows from top to bottom, read from left to right (`horizontal-tb`).
+    pub const HORIZONTAL: Self = Self {
+        lines: FlowDirection::TopToBottom,
+        inline: FlowDirection::LeftToRight,
+    };
+    /// Columns from right to left, read downwards (`vertical-rl` and
+    /// `sideways-rl`).
+    pub const VERTICAL_RL: Self = Self {
+        lines: FlowDirection::RightToLeft,
+        inline: FlowDirection::TopToBottom,
+    };
+    /// Columns from left to right, read downwards (`vertical-lr`).
+    pub const VERTICAL_LR: Self = Self {
+        lines: FlowDirection::LeftToRight,
+        inline: FlowDirection::TopToBottom,
+    };
+    /// Columns from left to right, read upwards (`sideways-lr`).
+    pub const SIDEWAYS_LR: Self = Self {
+        lines: FlowDirection::LeftToRight,
+        inline: FlowDirection::BottomToTop,
+    };
+
+    /// The direction in which each line follows the one before it.
+    pub fn lines(&self) -> FlowDirection {
+        self.lines
+    }
+
+    /// The direction in which the characters of a line follow one another.
+    pub fn inline(&self) -> FlowDirection {
+        self.inline
+    }
+}
+
+impl FlowDirection {
+    fn is_vertical(self) -> bool {
+        matches!(self, Self::TopToBottom | Self::BottomToTop)
+    }
+
+    fn is_reversed(self) -> bool {
+        matches!(self, Self::RightToLeft | Self::BottomToTop)
+    }
+}
+
+/// 行を読み進む向き。`reversed` は、いつもの向き（横は左から右、縦は上から下）の逆。
+fn inline_flow(vertical: bool, reversed: bool) -> FlowDirection {
+    match (vertical, reversed) {
+        (false, false) => FlowDirection::LeftToRight,
+        (false, true) => FlowDirection::RightToLeft,
+        (true, false) => FlowDirection::TopToBottom,
+        (true, true) => FlowDirection::BottomToTop,
+    }
+}
+
 /// How a glyph sits in its cell.
+///
+/// A renderer that does not draw [`TurnedRight`](Self::TurnedRight) and
+/// [`TurnedLeft`](Self::TurnedLeft) shows the characters of a turned page
+/// standing upright.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum GlyphOrientation {
@@ -2340,6 +2637,15 @@ pub enum GlyphOrientation {
     /// Turned 90 degrees clockwise inside its cell: sideways Latin text in
     /// vertical writing.
     Sideways,
+    /// Set as in horizontal text and then turned 90 degrees clockwise with
+    /// the whole page: the line runs from top to bottom. It differs from
+    /// [`Sideways`](Self::Sideways) in where the baseline is; a renderer that
+    /// places the glyph with [`GlyphPlacement::image_position`] or
+    /// [`GlyphPlacement::outline_transform`] does not need to know.
+    TurnedRight,
+    /// Set as in horizontal text and then turned 90 degrees counterclockwise
+    /// with the whole page: the line runs from bottom to top.
+    TurnedLeft,
 }
 
 /// What a glyph is in the text.
@@ -2432,8 +2738,12 @@ const CONTINUES_CLUSTER: u8 = 0x40;
 const HIDDEN: u8 = 0x10;
 /// [`GlyphFlags`] の中だけの印のうち、親文字の読みと圏点の位。
 const OF_BASE: u8 = 0x20;
+/// ページと一緒に回した字の位。`SIDEWAYS` も立っていれば左回り、無ければ右回り。
+/// `GlyphFlags` の「分けない」の印と同じ位で、その印は組む間の字形だけが持つ。
+const TURNED: u8 = 0x08;
+// 組む間の字形の「分けない」の印と同じ位であること。`draw_bits` はこの位を落とす。
+const _: () = assert!(GlyphFlags::HELD.bits() == TURNED as u32);
 // 公開の印は、中だけの位の下に収める。
-// いちばん下の中だけの位（`GlyphFlags` の「分けない」の印）は 8。
 const _: () = assert!(GlyphFlags::from_bits_truncate(u32::MAX).bits() < 0x08);
 
 /// Baseline of an upright glyph, as a fraction of the font size below the
@@ -2485,7 +2795,7 @@ impl GlyphPlacement {
     }
 
     pub(crate) fn draw_bits(flags: GlyphFlags, sideways: bool) -> u8 {
-        flags.bits() as u8 | if sideways { SIDEWAYS } else { 0 }
+        flags.bits() as u8 & !TURNED | if sideways { SIDEWAYS } else { 0 }
     }
 
     fn centred_across(&self) -> bool {
@@ -2493,8 +2803,22 @@ impl GlyphPlacement {
         GlyphFlags::keep_all_bits(self.draw).centred_across()
     }
 
+    #[cfg(test)]
     pub(crate) fn rotate_cw(&self) -> bool {
-        self.draw & SIDEWAYS != 0
+        self.draw & (SIDEWAYS | TURNED) == SIDEWAYS
+    }
+
+    /// ページを回した後の字の向きの印。180 度回した字は無いので、そうなる組み合わせと
+    /// 縦組みの横倒しの字は `None`（向きを変えない）。
+    fn turned_bits(&self, turn: PageTurn) -> Option<u8> {
+        use GlyphOrientation::{TurnedLeft, TurnedRight, Upright};
+        match (turn, self.orientation()) {
+            (PageTurn::Mirror, _) => Some(self.draw & (SIDEWAYS | TURNED)),
+            (PageTurn::Right, Upright) => Some(TURNED),
+            (PageTurn::Left, Upright) => Some(TURNED | SIDEWAYS),
+            (PageTurn::Left, TurnedRight) | (PageTurn::Right, TurnedLeft) => Some(0),
+            _ => None,
+        }
     }
 
     pub(crate) const fn hidden(&self) -> bool {
@@ -2532,10 +2856,11 @@ impl GlyphPlacement {
 
     /// How the glyph sits in its cell.
     pub fn orientation(&self) -> GlyphOrientation {
-        if self.rotate_cw() {
-            GlyphOrientation::Sideways
-        } else {
-            GlyphOrientation::Upright
+        match (self.draw & TURNED != 0, self.draw & SIDEWAYS != 0) {
+            (false, false) => GlyphOrientation::Upright,
+            (false, true) => GlyphOrientation::Sideways,
+            (true, false) => GlyphOrientation::TurnedRight,
+            (true, true) => GlyphOrientation::TurnedLeft,
         }
     }
 
@@ -2589,6 +2914,10 @@ impl GlyphPlacement {
     ///
     /// An upright glyph's baseline lies `0.88` of the font size below the top
     /// of its cell, and the image sits `left` right of the cell's left edge.
+    /// A turned glyph ([`GlyphOrientation::TurnedRight`] and
+    /// [`GlyphOrientation::TurnedLeft`]) is placed as an upright one in a cell
+    /// of the swapped size and then turned with the cell, the offset included.
+    ///
     /// A sideways glyph is turned 90 degrees clockwise about its baseline:
     /// the em box (a square of the font size) is centred across the cell's
     /// width, so the baseline lies `0.88` of the font size left of the box's
@@ -2596,8 +2925,8 @@ impl GlyphPlacement {
     /// along the line the image is centred in the cell's height (a full-width
     /// bracket instead keeps its side bearing, as a mark without an advance
     /// does). The point
-    /// returned for a sideways glyph is the top-left corner of the image
-    /// after it has been turned.
+    /// returned for a sideways or turned glyph is the top-left corner of the
+    /// image after it has been turned.
     ///
     /// Some marks of vertical text, such as dashes, leaders and rule lines
     /// that are turned to run along the column, have their ink centred across
@@ -2610,7 +2939,21 @@ impl GlyphPlacement {
         let (cell_w, cell_h) = (self.cell_w * scale, self.cell_h * scale);
         let font_size = self.font_size * scale;
         let [right, down] = self.offset.map(|units| f32::from(units) / 64.0 * scale);
-        if self.rotate_cw() {
+        // まっすぐに置いたときの、マスの左上からの画像の位置。回した字はこれをマスごと回す。
+        let along_line = image.left as f32 + right;
+        let below_top = font_size * BASELINE_RATIO - image.top as f32 + down;
+        let orientation = self.orientation();
+        if orientation == GlyphOrientation::TurnedRight {
+            Point {
+                x: x + cell_w - below_top - image.height as f32,
+                y: y + along_line,
+            }
+        } else if orientation == GlyphOrientation::TurnedLeft {
+            Point {
+                x: x + below_top,
+                y: y + cell_h - along_line - image.width as f32,
+            }
+        } else if orientation == GlyphOrientation::Sideways {
             let baseline_x = x + (cell_w + font_size) / 2.0 - font_size * BASELINE_RATIO;
             // A glyph without an advance (a mark) keeps its own side bearing:
             // there is no cell height to centre it in.
@@ -2664,9 +3007,21 @@ impl GlyphPlacement {
     fn em_transform(&self, ink: Rect) -> Transform {
         let [right, down] = self.offset.map(|units| f32::from(units) / 64.0);
         let size = self.font_size;
-        if !self.rotate_cw() {
-            let baseline = self.y + size * BASELINE_RATIO;
-            return Transform([size, 0.0, 0.0, size, self.x + right, baseline + down]);
+        let below_top = size * BASELINE_RATIO + down;
+        match self.orientation() {
+            GlyphOrientation::Upright => {
+                let baseline = self.y + size * BASELINE_RATIO;
+                return Transform([size, 0.0, 0.0, size, self.x + right, baseline + down]);
+            }
+            GlyphOrientation::TurnedRight => {
+                let x = self.x + self.cell_w - below_top;
+                return Transform([0.0, size, -size, 0.0, x, self.y + right]);
+            }
+            GlyphOrientation::TurnedLeft => {
+                let y = self.y + self.cell_h - right;
+                return Transform([0.0, -size, size, 0.0, self.x + below_top, y]);
+            }
+            GlyphOrientation::Sideways => {}
         }
         let (left, top) = (ink.x * size, ink.y * size);
         let (end, bottom) = (left + ink.width * size, top + ink.height * size);
@@ -4330,12 +4685,14 @@ impl DisplayItem {
         let mut ink = base;
         if let DisplayItem::Glyph(g) = self {
             let em = g.font_size;
-            ink = Rect::new(
-                base.x - em,
-                base.y - em,
-                base.width.max(em) + em * 2.0,
-                base.height.max(em) + em * 2.0,
-            );
+            let (width, height) = (base.width.max(em), base.height.max(em));
+            // 回した字は、まっすぐな字の範囲をマスごと回した範囲。
+            let (x, y) = match g.orientation() {
+                GlyphOrientation::TurnedRight => (base.x + base.width - width, base.y),
+                GlyphOrientation::TurnedLeft => (base.x, base.y + base.height - height),
+                _ => (base.x, base.y),
+            };
+            ink = Rect::new(x - em, y - em, width + em * 2.0, height + em * 2.0);
         }
         let effects = self.effects();
         let dropped = effects.filter.iter().filter_map(|filter| match filter {

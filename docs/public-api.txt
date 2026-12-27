@@ -306,6 +306,9 @@ FixedPagePlacement | struct [non_exhaustive] | { page_index: usize, x: f32, y: f
 FixedSpread | struct [non_exhaustive] | { placements: Vec<FixedPagePlacement> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+FlowDirection | enum [non_exhaustive] | { LeftToRight, RightToLeft, TopToBottom, BottomToTop }
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 FontData | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
@@ -370,7 +373,7 @@ GlyphMut | struct | {  ..private }
     traits: Debug, Deref
     auto: Send, Sync, Unpin
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
-GlyphOrientation | enum [non_exhaustive] | { Upright, Sideways }
+GlyphOrientation | enum [non_exhaustive] | { Upright, Sideways, TurnedRight, TurnedLeft }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 GlyphOutline | struct | {  ..private }
@@ -571,6 +574,7 @@ LineBox | struct | {  ..private }
     .text_rect:fn(self: &Self) -> Rect
     .range:fn(self: &Self) -> ChapterRange
     .writing_mode:fn(self: &Self) -> WritingMode
+    .inline_direction:fn(self: &Self) -> FlowDirection
     .ends_paragraph:fn(self: &Self) -> bool
 LinearBrush | struct [non_exhaustive] | { p0: Point, p1: Point, stops: Vec<ColorStop>, spread: GradientSpread }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
@@ -638,9 +642,11 @@ Page | struct | {  ..private }
     .background:fn(self: &Self) -> Option<Color>
     .range:fn(self: &Self) -> ChapterRange
     .writing_mode:fn(self: &Self) -> WritingMode
+    .flow:fn(self: &Self) -> PageFlow
     .link_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&LinkArea>
     .with_range:fn(self: Self, range: ChapterRange) -> Self
     .with_writing_mode:fn(self: Self, mode: WritingMode) -> Self
+    .with_flow:fn(self: Self, flow: PageFlow) -> Self
     .with_background:fn<impl Into<Option<Color>>>(self: Self, color: impl Into) -> Self
     .push_rect:fn(self: &mut Self, rect: RectPlacement)
     .push_image:fn(self: &mut Self, image: ImagePlacement)
@@ -665,6 +671,15 @@ Page | struct | {  ..private }
     .clear_highlights:fn(self: &mut Self)
     .images:fn(self: &Self) -> impl Iterator
     .image_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&ImagePlacement>
+PageFlow | struct | {  ..private }
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .HORIZONTAL: const Self
+    .VERTICAL_RL: const Self
+    .VERTICAL_LR: const Self
+    .SIDEWAYS_LR: const Self
+    .lines:fn(self: &Self) -> FlowDirection
+    .inline:fn(self: &Self) -> FlowDirection
 PageLayout | struct [non_exhaustive] | { page: Page, warnings: Vec<LayoutWarning> ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
@@ -1235,11 +1250,14 @@ display::FilterFn | enum [non_exhaustive] | { Blur(f32), Brightness(f32), Contra
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .apply_pixel:fn(self: &Self, px: [u8; 4]) -> [u8; 4]
+display::FlowDirection | enum [non_exhaustive] | { LeftToRight, RightToLeft, TopToBottom, BottomToTop }
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 display::GlyphMut | struct | {  ..private }
     traits: Debug, Deref
     auto: Send, Sync, Unpin
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
-display::GlyphOrientation | enum [non_exhaustive] | { Upright, Sideways }
+display::GlyphOrientation | enum [non_exhaustive] | { Upright, Sideways, TurnedRight, TurnedLeft }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 display::GlyphPlacement | struct | {  ..private }
@@ -1330,6 +1348,7 @@ display::LineBox | struct | {  ..private }
     .text_rect:fn(self: &Self) -> Rect
     .range:fn(self: &Self) -> ChapterRange
     .writing_mode:fn(self: &Self) -> WritingMode
+    .inline_direction:fn(self: &Self) -> FlowDirection
     .ends_paragraph:fn(self: &Self) -> bool
 display::LinkArea | struct | {  ..private }
     traits: Clone, Debug
@@ -1355,9 +1374,11 @@ display::Page | struct | {  ..private }
     .background:fn(self: &Self) -> Option<Color>
     .range:fn(self: &Self) -> ChapterRange
     .writing_mode:fn(self: &Self) -> WritingMode
+    .flow:fn(self: &Self) -> PageFlow
     .link_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&LinkArea>
     .with_range:fn(self: Self, range: ChapterRange) -> Self
     .with_writing_mode:fn(self: Self, mode: WritingMode) -> Self
+    .with_flow:fn(self: Self, flow: PageFlow) -> Self
     .with_background:fn<impl Into<Option<Color>>>(self: Self, color: impl Into) -> Self
     .push_rect:fn(self: &mut Self, rect: RectPlacement)
     .push_image:fn(self: &mut Self, image: ImagePlacement)
@@ -1382,6 +1403,15 @@ display::Page | struct | {  ..private }
     .clear_highlights:fn(self: &mut Self)
     .images:fn(self: &Self) -> impl Iterator
     .image_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&ImagePlacement>
+display::PageFlow | struct | {  ..private }
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .HORIZONTAL: const Self
+    .VERTICAL_RL: const Self
+    .VERTICAL_LR: const Self
+    .SIDEWAYS_LR: const Self
+    .lines:fn(self: &Self) -> FlowDirection
+    .inline:fn(self: &Self) -> FlowDirection
 display::Point | struct | { x: f32, y: f32 }
     traits: Clone, Copy, Debug, From, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin

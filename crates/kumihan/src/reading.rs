@@ -593,6 +593,8 @@ mod tests {
             char_start: CharOffset::new(char_start),
             char_end: CharOffset::new(char_end),
             vertical: true,
+            lines_reversed: false,
+            inline_reversed: false,
             background: None,
             lease: None,
             user_fonts: None,

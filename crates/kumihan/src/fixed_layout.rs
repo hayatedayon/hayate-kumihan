@@ -546,6 +546,8 @@ pub(crate) fn spread_page(
                 char_start: CharOffset::new(0),
                 char_end: CharOffset::new(0),
                 vertical: book.is_vertical(),
+                lines_reversed: false,
+                inline_reversed: false,
                 background: None,
                 lease: None,
                 user_fonts: None,

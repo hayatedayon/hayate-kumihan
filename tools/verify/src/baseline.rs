@@ -53,8 +53,12 @@ pub(crate) fn describe_page(index: usize, page: &Page) -> Vec<String> {
             DisplayItem::Glyph(g) => {
                 let cell = g.cell();
                 let mut flags = String::new();
-                if g.orientation() == GlyphOrientation::Sideways {
-                    flags.push('s');
+                match g.orientation() {
+                    GlyphOrientation::Upright => {}
+                    GlyphOrientation::Sideways => flags.push('s'),
+                    GlyphOrientation::TurnedRight => flags.push('r'),
+                    GlyphOrientation::TurnedLeft => flags.push('l'),
+                    _ => flags.push('?'),
                 }
                 if g.role() == GlyphRole::Annotation {
                     flags.push('a');

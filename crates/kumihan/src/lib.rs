@@ -637,11 +637,14 @@ pub use book::{
 };
 #[doc(no_inline)]
 pub use cache::{CacheError, StaleReason};
+#[doc(hidden)]
+pub use display::PageTurn;
 #[doc(no_inline)]
 pub use display::{
-    BlendMode, ClipCoord, ClipPath, DecodedImage, DisplayEffects, FilterFn, GlyphMut,
-    GlyphOrientation, GlyphRole, Gradient, GradientKind, ImageId, ImageRendering, ItemMut,
-    LeftOutImage, LinkTarget, Point, Shadow, Size, StrokeOrder, TextStroke, Transform,
+    BlendMode, ClipCoord, ClipPath, DecodedImage, DisplayEffects, FilterFn, FlowDirection,
+    GlyphMut, GlyphOrientation, GlyphRole, Gradient, GradientKind, ImageId, ImageRendering,
+    ItemMut, LeftOutImage, LinkTarget, PageFlow, Point, Shadow, Size, StrokeOrder, TextStroke,
+    Transform,
 };
 #[doc(no_inline)]
 pub use fixed_layout::{FixedPagePlacement, FixedSpread};
@@ -2940,6 +2943,8 @@ fn merge_scroll_pages(
         char_start: CharOffset::new(0),
         char_end: CharOffset::new(0),
         vertical,
+        lines_reversed: false,
+        inline_reversed: false,
         background: settings.background_color,
         lease: None,
         user_fonts: None,
@@ -3536,6 +3541,8 @@ mod tests {
             char_start: CharOffset::new(char_start),
             char_end: CharOffset::new(char_end),
             vertical: true,
+            lines_reversed: false,
+            inline_reversed: false,
             background: None,
             lease: None,
             user_fonts: None,

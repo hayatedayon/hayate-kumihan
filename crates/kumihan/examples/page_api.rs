@@ -95,7 +95,7 @@ impl Canvas {
                         continue;
                     };
                     let at = glyph.image_position(&bitmap);
-                    let sideways = glyph.orientation() == GlyphOrientation::Sideways;
+                    let orientation = glyph.orientation();
                     for row in 0..bitmap.height {
                         for column in 0..bitmap.width {
                             let index = (row * bitmap.width + column) as usize;
@@ -111,11 +111,13 @@ impl Canvas {
                                     color
                                 }),
                             };
-                            // A sideways glyph is turned a quarter clockwise.
-                            let (dx, dy) = if sideways {
-                                (bitmap.height - 1 - row, column)
-                            } else {
-                                (column, row)
+                            // A sideways or turned glyph is turned a quarter.
+                            let (dx, dy) = match orientation {
+                                GlyphOrientation::Sideways | GlyphOrientation::TurnedRight => {
+                                    (bitmap.height - 1 - row, column)
+                                }
+                                GlyphOrientation::TurnedLeft => (row, bitmap.width - 1 - column),
+                                _ => (column, row),
                             };
                             if let Some(color) = color {
                                 canvas.blend(

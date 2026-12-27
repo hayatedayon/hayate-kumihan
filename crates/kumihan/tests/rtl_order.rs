@@ -808,7 +808,13 @@ fn digest(page: &Page, detail: &mut String) -> u64 {
                     tenth(cell.y),
                     tenth(cell.width),
                     tenth(cell.height),
-                    i64::from(g.orientation() == GlyphOrientation::Sideways),
+                    match g.orientation() {
+                        GlyphOrientation::Upright => 0,
+                        GlyphOrientation::Sideways => 1,
+                        GlyphOrientation::TurnedRight => 2,
+                        GlyphOrientation::TurnedLeft => 3,
+                        _ => -1,
+                    },
                 ]);
             }
             DisplayItem::Rect(r) => {

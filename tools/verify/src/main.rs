@@ -674,7 +674,14 @@ fn write_glyph<W: Write>(bw: &mut BinWriter<W>, g: &GlyphPlacement) {
     bw.u16(g.weight().0);
     // 字の数も位置の差。空白をたたんだ字形は、ソースの空白の数だけ長くなる。
     bw.u16(position(range.end().get() - range.start().get()) as u16);
-    bw.bool(g.orientation() == GlyphOrientation::Sideways);
+    // 縦組みの横倒しまでは真偽の値と同じバイトになる。
+    bw.u8(match g.orientation() {
+        GlyphOrientation::Upright => 0,
+        GlyphOrientation::Sideways => 1,
+        GlyphOrientation::TurnedRight => 2,
+        GlyphOrientation::TurnedLeft => 3,
+        _ => u8::MAX,
+    });
     bw.bool(g.role() == GlyphRole::Annotation);
 }
 
@@ -936,7 +943,7 @@ fn pagesum(out: &Path) {
             for it in p.items() {
                 if let DisplayItem::Glyph(g) = it {
                     glyphs += 1;
-                    if g.orientation() == GlyphOrientation::Sideways {
+                    if g.orientation() != GlyphOrientation::Upright {
                         rotated += 1;
                     }
                 }
@@ -996,7 +1003,7 @@ fn pagedetail(book_name: &str, keys: &str, out: &Path) {
                     g.cell().width,
                     g.cell().height,
                     g.font_size(),
-                    g.orientation() == GlyphOrientation::Sideways,
+                    g.orientation() != GlyphOrientation::Upright,
                     g.role() == GlyphRole::Annotation
                 )
                 .unwrap();
@@ -1023,7 +1030,7 @@ fn pixsum(out: &Path) {
             let rotated = p
                 .items()
                 .iter()
-                .filter(|it| matches!(it, DisplayItem::Glyph(g) if g.orientation() == GlyphOrientation::Sideways))
+                .filter(|it| matches!(it, DisplayItem::Glyph(g) if g.orientation() != GlyphOrientation::Upright))
                 .count();
             writeln!(
                 w,

@@ -614,7 +614,7 @@ impl Renderer {
         // Colour glyphs (CBDT/COLR emoji) arrive as RGBA images;
         // monochrome glyphs as alpha masks.
         let is_color = image.kind == GlyphImageKind::Color;
-        let rotated = g.orientation() == GlyphOrientation::Sideways;
+        let rotated = Quarter::of(g);
         let pos = g.image_position(image);
         let (ox, oy) = (pos.x, pos.y);
         if is_color {
@@ -638,6 +638,34 @@ impl Renderer {
                 rotated,
                 color.to_array(),
             );
+        }
+    }
+}
+
+/// How a glyph image is turned when it is drawn.
+#[derive(Clone, Copy)]
+enum Quarter {
+    None,
+    Clockwise,
+    Counterclockwise,
+}
+
+impl Quarter {
+    fn of(g: &GlyphPlacement) -> Self {
+        match g.orientation() {
+            GlyphOrientation::Sideways | GlyphOrientation::TurnedRight => Quarter::Clockwise,
+            GlyphOrientation::TurnedLeft => Quarter::Counterclockwise,
+            _ => Quarter::None,
+        }
+    }
+
+    /// Where the pixel (`x`, `y`) of an image of `w` x `h` pixels goes in the
+    /// turned image.
+    fn place(self, x: i32, y: i32, w: u32, h: u32) -> (i32, i32) {
+        match self {
+            Quarter::None => (x, y),
+            Quarter::Clockwise => (h as i32 - 1 - y, x),
+            Quarter::Counterclockwise => (y, w as i32 - 1 - x),
         }
     }
 }
@@ -669,7 +697,7 @@ fn blit_mask(
     h: u32,
     ox: i32,
     oy: i32,
-    rotate: bool,
+    rotate: Quarter,
     color: [u8; 4],
 ) {
     let pw = pixmap.width() as i32;
@@ -681,11 +709,7 @@ fn blit_mask(
             if a == 0 {
                 continue;
             }
-            let (dx, dy) = if rotate {
-                (h as i32 - 1 - y, x)
-            } else {
-                (x, y)
-            };
+            let (dx, dy) = rotate.place(x, y, w, h);
             let px = ox.saturating_add(dx);
             let py = oy.saturating_add(dy);
             if px < 0 || py < 0 || px >= pw || py >= ph {
@@ -801,7 +825,7 @@ fn blit_color(
     h: u32,
     ox: i32,
     oy: i32,
-    rotate: bool,
+    rotate: Quarter,
 ) {
     let pw = pixmap.width() as i32;
     let ph = pixmap.height() as i32;
@@ -816,11 +840,7 @@ fn blit_color(
             if a == 0 {
                 continue;
             }
-            let (dx, dy) = if rotate {
-                (h as i32 - 1 - y, x)
-            } else {
-                (x, y)
-            };
+            let (dx, dy) = rotate.place(x, y, w, h);
             let (px_x, px_y) = (ox.saturating_add(dx), oy.saturating_add(dy));
             if px_x < 0 || px_y < 0 || px_x >= pw || px_y >= ph {
                 continue;
@@ -852,12 +872,17 @@ use hayate_kumihan::display::{ClipPath, FilterFn, Transform};
 fn item_box(item: &DisplayItem, scale: f32) -> (f32, f32, f32, f32) {
     let b = item.bounds();
     match item {
-        DisplayItem::Glyph(g) => (
-            b.x * scale,
-            b.y * scale,
-            (b.width * scale).max(g.font_size() * scale),
-            (b.height * scale).max(g.font_size() * scale),
-        ),
+        DisplayItem::Glyph(g) => {
+            let em = g.font_size();
+            let (width, height) = (b.width.max(em), b.height.max(em));
+            // 回した字は、まっすぐな字の箱をマスごと回した箱。マスより広げる側も一緒に回る。
+            let (x, y) = match g.orientation() {
+                GlyphOrientation::TurnedRight => (b.x + b.width - width, b.y),
+                GlyphOrientation::TurnedLeft => (b.x, b.y + b.height - height),
+                _ => (b.x, b.y),
+            };
+            (x * scale, y * scale, width * scale, height * scale)
+        }
         _ => (b.x, b.y, b.width, b.height),
     }
 }
@@ -1503,9 +1528,9 @@ fn is_see_through(g: &GlyphPlacement) -> bool {
 /// 字形の画像を置く画素の範囲。
 fn image_area(g: &GlyphPlacement, image: &GlyphImage) -> Area {
     let at = g.image_position(image);
-    let (width, height) = match g.orientation() {
-        GlyphOrientation::Sideways => (image.height, image.width),
-        _ => (image.width, image.height),
+    let (width, height) = match Quarter::of(g) {
+        Quarter::None => (image.width, image.height),
+        _ => (image.height, image.width),
     };
     let (x, y) = (at.x.round(), at.y.round());
     Area::around(x, y, x + width as f32, y + height as f32)
@@ -1722,9 +1747,14 @@ impl Renderer {
         // the transform, which is conjugated into page space (the matrix is
         // local to the item box).
         let page_matrix = transform.map(|m| {
-            Transform::translate(bx, by)
+            // 原点は項目の箱の左上。字はマスの左上（回した字の描く箱はマスより先に始まることがある）。
+            let (ax, ay) = match item {
+                DisplayItem::Glyph(g) => (g.cell().x * scale, g.cell().y * scale),
+                _ => (bx, by),
+            };
+            Transform::translate(ax, ay)
                 .then(m)
-                .then(Transform::translate(-bx, -by))
+                .then(Transform::translate(-ax, -ay))
         });
         let (mut dx0, mut dy0, mut dx1, mut dy1) = (ox, oy, ox + lw as f32, oy + lh as f32);
         if let Some(m) = page_matrix {
