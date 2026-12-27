@@ -522,6 +522,29 @@ fn a_second_layout_does_not_parse_the_css_again() {
     assert_eq!(crate::css::SHEET_PARSES.with(std::cell::Cell::get), 0);
 }
 
+#[test]
+fn the_urls_of_a_src_are_tried_in_the_order_written() {
+    for src in [
+        "url(../fonts/none.ttf), url(../fonts/i.ttf)",
+        "url(../fonts/broken.ttf) format(\"truetype\"), url(../fonts/i.ttf)",
+        "local(Nosuch), URL('../fonts/i.ttf'), url(../fonts/s.ttf)",
+    ] {
+        let style = format!("@font-face {{ font-family: Bk; src: {src} }} {BK}");
+        let book = Epub {
+            chapters: &[chapter(&style, "<p>A</p>")],
+            sheet: None,
+            fonts: &[
+                ("i.ttf", INDIC.to_vec()),
+                ("s.ttf", SERIF.to_vec()),
+                ("broken.ttf", b"not a font".to_vec()),
+            ],
+            encryption: None,
+        }
+        .open();
+        assert_eq!(drawn(&engine(), book), [row(0, 'A', I)], "{src}");
+    }
+}
+
 /// 画面の大きさの条件は本を開くときに分からないので、合わない条件の中の宣言も候補に残る。
 /// 合う宣言より前にあれば、後の合う宣言が選ばれる。
 #[test]

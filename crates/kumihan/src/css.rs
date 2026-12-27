@@ -193,6 +193,8 @@ pub struct FontFace {
     pub family: String,
     /// Raw `src` URL (first `url(...)`), unresolved.
     pub src: String,
+    /// `src` の 2 つ目からの URL。前の物が読めないときに、書かれた順に試す。
+    pub(crate) other_srcs: Vec<String>,
     /// `font-weight` descriptor: single weight, or the low end of a
     /// variable-font range (`font-weight: 100 900`).
     pub weight: Option<u16>,
@@ -6968,7 +6970,9 @@ fn parse_font_face(body: &str) -> Option<FontFace> {
     };
     let family = first_family(&get("font-family")?)?;
     let src_decl = get("src")?;
-    let src = extract_url(&src_decl)?;
+    let mut srcs = src_urls(&src_decl).into_iter();
+    let src = srcs.next()?;
+    let other_srcs = srcs.collect();
     let (weight, weight_max) = match get("font-weight") {
         Some(v) => {
             let nums: Vec<u16> = v
@@ -7027,6 +7031,7 @@ fn parse_font_face(body: &str) -> Option<FontFace> {
     Some(FontFace {
         family,
         src,
+        other_srcs,
         weight,
         weight_max,
         weight_auto,
@@ -7082,6 +7087,51 @@ fn url_token(rest: &str) -> Option<(&str, usize)> {
     }
     let end = rest.find(')')?;
     Some((rest[..end].trim().trim_matches(['"', '\'']), end + 1))
+}
+
+/// 1 つの `src` で試す URL の数の上限。
+const MAX_FONT_SRCS: usize = 16;
+
+/// `src` の値の `url()` を、書かれた順に返す。`local()` などの中と文字列の中は数えない。
+fn src_urls(value: &str) -> Vec<String> {
+    let bytes = value.as_bytes();
+    let mut urls = Vec::new();
+    let mut at = 0;
+    let mut depth = 0usize;
+    while at < bytes.len() && urls.len() < MAX_FONT_SRCS {
+        match bytes[at] {
+            quote @ (b'"' | b'\'') => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != quote {
+                    at += 1 + usize::from(bytes[at] == b'\\');
+                }
+                at += 1;
+            }
+            b'(' => {
+                depth += 1;
+                at += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                at += 1;
+            }
+            _ if depth == 0
+                && bytes
+                    .get(at..at + 4)
+                    .is_some_and(|word| word.eq_ignore_ascii_case(b"url(")) =>
+            {
+                let Some((url, len)) = url_token(&value[at + 4..]) else {
+                    break;
+                };
+                if !url.is_empty() {
+                    urls.push(url.to_string());
+                }
+                at += 4 + len;
+            }
+            _ => at += 1,
+        }
+    }
+    urls
 }
 
 fn extract_url(v: &str) -> Option<String> {

@@ -2443,26 +2443,38 @@ pub(crate) fn register_book_fonts(
         }
         let sheet = StyleSheet::parse(css_text);
         for face in &sheet.font_faces {
-            // 読み込みで名前に置き換えた `data:` の字体は、名前で本の字体を引く。
-            let path = if crate::data_url::is_name(&face.src) {
-                face.src.clone()
-            } else if crate::book::is_data_url(&face.src) || face.src.contains("://") {
-                continue;
-            } else {
-                book::resolve_href(css_href, &face.src)
-            };
-            let Some(bytes) = reads.take(book.font_bytes(&path)) else {
-                if let Some(error) = reads.retry.take() {
-                    return Err(error);
+            // `src` は書かれた順に試し、読めない物と無い物は次へ進む。
+            let mut registered = None;
+            for src in std::iter::once(&face.src).chain(&face.other_srcs) {
+                // 読み込みで名前に置き換えた `data:` の字体は、名前で本の字体を引く。
+                let path = if crate::data_url::is_name(src) {
+                    src.clone()
+                } else if crate::book::is_data_url(src) || src.contains("://") {
+                    continue;
+                } else {
+                    book::resolve_href(css_href, src)
+                };
+                let Some(bytes) = reads.take(book.font_bytes(&path)) else {
+                    if let Some(error) = reads.retry.take() {
+                        return Err(error);
+                    }
+                    continue;
+                };
+                let key = *keys.entry(path).or_insert_with_key(|_| font_key(&bytes));
+                if unreadable.contains(&key) {
+                    continue;
                 }
-                continue;
-            };
-            let key = *keys.entry(path).or_insert_with_key(|_| font_key(&bytes));
-            if unreadable.contains(&key) {
-                continue;
+                match register_book_font(fonts, key, &bytes, lease) {
+                    Some(font) => {
+                        registered = Some(font);
+                        break;
+                    }
+                    None => {
+                        unreadable.insert(key);
+                    }
+                }
             }
-            let Some(font) = register_book_font(fonts, key, &bytes, lease) else {
-                unreadable.insert(key);
+            let Some(font) = registered else {
                 continue;
             };
             // Descriptors win over the file's own metadata:

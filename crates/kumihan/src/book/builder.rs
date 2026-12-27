@@ -499,7 +499,9 @@ impl BookBuilder {
                     continue;
                 }
                 for face in &crate::css::StyleSheet::parse(css).font_faces {
-                    named.insert(resolve(css_href, &face.src));
+                    for src in std::iter::once(&face.src).chain(&face.other_srcs) {
+                        named.insert(resolve(css_href, src));
+                    }
                 }
             }
             let mut unused: Vec<String> = parts
