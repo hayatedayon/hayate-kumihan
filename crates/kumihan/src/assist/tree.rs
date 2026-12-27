@@ -3119,15 +3119,11 @@ mod tests {
 
     /// 組版の升目が木と合わない形（理由、本文）。木は HTML の表のとおりで、違いは組版の作り。
     /// 組版が直ったら、`table_cells_are_placed_as_the_layout_places_them` へ移す。
-    const LAYOUT_DIFFERS: [(&str, &str); 3] = [
+    const LAYOUT_DIFFERS: [(&str, &str); 2] = [
         (
             "入れ子の表: 組版は中の表で外の表を分ける",
             "<table><tr><td>a<table><tr><td>in</td></tr></table></td><td>b</td></tr>\
              <tr><td>c</td><td>d</td></tr></table>",
-        ),
-        (
-            "セルの中にブロックのある表: 組版は表として置かない",
-            "<table><tr><td><p>a</p><p>b</p></td><td>c</td></tr></table>",
         ),
         (
             "行より長い rowspan: 組版は切らない",
@@ -3157,6 +3153,7 @@ mod tests {
             "<table><caption>c</caption><tr><td>a</td></tr></table>",
             "<table>\n <tr>\n  <td>a<br/>b</td>\n  <td>c</td>\n </tr>\n</table>",
             "<table><tr><td>a</td></tr><tr><td>b</td><td>c</td></tr></table>",
+            "<table><tr><td><p>a</p><p>b</p></td><td>c</td></tr></table>",
             "<table><tr><td>a</td></tr></table><table><tr><td>b</td><td>c</td></tr></table>",
         ]
         .map(str::to_string)
@@ -3164,7 +3161,7 @@ mod tests {
         bodies.extend(
             html_cases::cases()
                 .into_iter()
-                .filter(|c| c.body.contains("<table") && c.name != "table-block-in-cell")
+                .filter(|c| c.body.contains("<table"))
                 .map(|c| c.body),
         );
         for body in bodies {

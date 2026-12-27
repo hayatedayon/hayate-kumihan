@@ -483,6 +483,14 @@ fn adjacent_tables() -> Book {
     )
 }
 
+/// 段落・見出し・引用・一覧の入ったセル。`colspan`・`rowspan` と空のセルを含む。
+fn cell_blocks() -> Book {
+    boxed(
+        "p{margin:0}h3{margin:0}blockquote{margin:0}table{border-collapse:collapse}td,th{border:1px solid #333;padding:2px}",
+        "<table><tr><th><h3>表の題</h3></th><th colspan=\"2\"><p>段落の一</p><p>段落の二</p></th></tr><tr><td rowspan=\"2\"><div>項目一</div></td><td><ol start=\"3\"><li>一号の項</li><li>二号の項<ul><li>中の項</li></ul></li></ol></td><td>三<div>四</div>五</td></tr><tr><td><blockquote>引用の一。</blockquote></td><td><div></div></td></tr></table><p>後の段落です。</p>",
+    )
+}
+
 /// 段落を持つリストの項目と、緩いリスト。
 fn loose_list() -> Book {
     boxed(
@@ -663,6 +671,7 @@ fn box_books() -> Vec<(&'static str, Book)> {
         ("table-wrap-1", table_wrap()),
         ("contents-1", contents_box()),
         ("cell-valign-1", cell_valign()),
+        ("cell-blocks-1", cell_blocks()),
         ("overflow-1", overflow_box()),
         ("inline-block-1", inline_block()),
         ("column-break-1", column_break()),
