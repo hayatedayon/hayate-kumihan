@@ -74,6 +74,8 @@ mod html_attr_tests;
 pub(crate) mod hyphenate;
 mod image_decode;
 #[cfg(test)]
+mod inline_margin_tests;
+#[cfg(test)]
 mod latin_body_tests;
 #[cfg(test)]
 mod latin_font_tests;
@@ -1022,6 +1024,8 @@ enum Segment {
         /// (`margin-inline-start`); with `text-indent` this
         /// makes a hanging indent （折り返し字下げ）.
         hanging: f32,
+        /// Space left at the end of every line (end-side `margin`).
+        trailing: f32,
         /// Block-direction margins (cross-axis space before /
         /// after the block), already picked for the writing
         /// mode. Zero for table rows and merged continuations.
@@ -4371,6 +4375,7 @@ fn lay_out_of_flow(
                 box_style,
                 break_style,
                 hanging,
+                trailing,
                 first_line,
                 ..
             } => {
@@ -4379,10 +4384,8 @@ fn lay_out_of_flow(
                 let (inner_is, inner_ie, inner_cs, inner_ce) = inner
                     .map(|st| box_insets(st, vertical))
                     .unwrap_or((0.0, 0.0, 0.0, 0.0));
-                // `hanging` は箱の内側の余白も含むので、その分は除いて足す。
-                let pad_left = inner.unwrap_or(st).padding_sides[3];
-                let indent = (*hanging - pad_left).max(0.0);
-                let len = (content - inner_is - inner_ie - indent).max(10.0);
+                let indent = *hanging;
+                let len = (content - inner_is - inner_ie - indent - *trailing).max(10.0);
                 let before = if parts.is_empty() {
                     0.0
                 } else {
@@ -4416,7 +4419,7 @@ fn lay_out_of_flow(
                 for line in &lines {
                     wrapped |= !line.ends_paragraph;
                     let advance: f32 = line.items.iter().map(Item::advance).sum();
-                    natural = natural.max(advance + inner_is + inner_ie + indent);
+                    natural = natural.max(advance + inner_is + inner_ie + indent + *trailing);
                 }
                 parts.push(OutPart::Lines {
                     lines,
@@ -7252,6 +7255,41 @@ impl TextFloatPlanner {
     }
 }
 
+/// 行の頭と終わりに空ける量。組んでいる要素とその祖先の、行の方向の `margin` の和（負の値は
+/// 外の余白を引く。本文の外へは出ない）。浮かせた要素と位置を指定した要素の余白は、箱の置き場が
+/// 使うので足さず、位置を指定した要素より外の余白も届かない。`%` は行の長さに対する割合。
+fn line_margins(
+    chain: &[(u32, std::rc::Rc<ComputedStyle>)],
+    vertical: bool,
+    length: f32,
+) -> (f32, f32) {
+    let sides: [usize; 2] = if vertical { [0, 2] } else { [3, 1] };
+    let mut sums = [0.0f32; 2];
+    for (_, style) in chain {
+        if matches!(style.position, Position::Absolute | Position::Fixed) {
+            sums = [0.0; 2];
+            continue;
+        }
+        if style.float != Float::None {
+            continue;
+        }
+        let px = [
+            style.margin_top,
+            style.margin_right,
+            style.margin_bottom,
+            style.margin_left,
+        ];
+        for (sum, &side) in sums.iter_mut().zip(&sides) {
+            let value = style.margin_pct[side].map_or(px[side], |pct| length * pct / 100.0);
+            if value.is_finite() {
+                *sum += value;
+            }
+        }
+    }
+    let [start, end] = sums.map(|sum| sum.clamp(0.0, length * 0.75));
+    (start, end)
+}
+
 /// ブロックの行の揃え。右から左のブロックは、行の始まりが右（縦組みは下）になる。
 fn flow_align(style: &ComputedStyle, vertical: bool) -> TextAlign {
     if !style.direction_rtl {
@@ -7758,6 +7796,12 @@ fn chapter_segments(
         let writing_override = block_style
             .orthogonal(vertical, resolve_ctx)
             .filter(|_| container_tag.is_none());
+        // 表の行と flex・grid の項目の余白は、入れ物の組み方が決める。
+        let line_margins = if block.tag == "tr" || container_tag.is_some() {
+            (0.0, 0.0)
+        } else {
+            line_margins(&chain, writing_override.unwrap_or(vertical), line.length)
+        };
         // 本と向きの違う段落は、中の字をその段落の向きで整形する。行内の切り替えの扱いにすると、
         // 段落の字が 1 つのかたまりになって、折り返せない。
         let vertical = writing_override.unwrap_or(vertical);
@@ -7848,7 +7892,8 @@ fn chapter_segments(
                     } else {
                         block_columns.clone()
                     },
-                    hanging: block_style.inline_start_indent,
+                    hanging: line_margins.0,
+                    trailing: line_margins.1,
                     block_before: if flushed == 0 {
                         margin_before.clamp(0.0, 10_000.0)
                     } else {
@@ -13220,6 +13265,7 @@ fn merge_multicol_segments(segments: Vec<Segment>) -> Vec<Segment> {
                     clear: Clear::None,
                     columns: Some(cols),
                     hanging,
+                    trailing,
                     container: None,
                     writing_override: None,
                     mark: None,
@@ -13233,6 +13279,7 @@ fn merge_multicol_segments(segments: Vec<Segment>) -> Vec<Segment> {
                     table_row: false,
                     columns: Some(prev_cols),
                     hanging: prev_hanging,
+                    trailing: prev_trailing,
                     mark: None,
                     box_style: prev_box,
                     ..
@@ -13243,6 +13290,7 @@ fn merge_multicol_segments(segments: Vec<Segment>) -> Vec<Segment> {
                     && border == prev_border
                     && cols == prev_cols
                     && hanging == prev_hanging
+                    && trailing == prev_trailing
                     && merged_box_keeps_transform(box_style.as_deref(), prev_box.as_deref())
             }
             _ => false,
@@ -14531,14 +14579,14 @@ struct FloatState {
     side: Float,
 }
 
-/// 上端が `at` にある行の、長さと行頭の位置。`full_len` は float が無いときの行の長さ、`hanging` は
-/// 字下げ、`insets` は後ろの箱が文字の float のために縮める量（頭側、終わり側）。
+/// 上端が `at` にある行の、長さと行頭の位置。`full_len` は float が無いときの行の長さ、`margins` は
+/// 行の余白、`insets` は後ろの箱が文字の float のために縮める量（どちらも頭側、終わり側）。
 fn line_room(
     floats: &[FloatState],
     at: f32,
     vertical: bool,
     full_len: f32,
-    hanging: f32,
+    margins: (f32, f32),
     insets: (f32, f32),
 ) -> (f32, f32) {
     let widest = |side: Option<Float>| {
@@ -14550,11 +14598,11 @@ fn line_room(
             .fold(0.0, f32::max)
     };
     let (start, end) = if vertical {
-        (widest(None).max(hanging) + insets.0, insets.1)
+        (widest(None).max(margins.0) + insets.0, margins.1 + insets.1)
     } else {
         (
-            widest(Some(Float::Left)).max(hanging) + insets.0,
-            widest(Some(Float::Right)) + insets.1,
+            widest(Some(Float::Left)).max(margins.0) + insets.0,
+            widest(Some(Float::Right)).max(margins.1) + insets.1,
         )
     };
     ((full_len - start - end).max(10.0), start)
@@ -15851,6 +15899,7 @@ fn layout_chapters_inner(
                 clear,
                 columns,
                 hanging,
+                trailing,
                 block_before,
                 block_after,
                 heading,
@@ -16074,13 +16123,13 @@ fn layout_chapters_inner(
                         let mut breaker = LineBreaker::with_style(items, *align, break_style);
                         breaker.shared = Some(run.shared);
                         breaker.full_len =
-                            Some((len - hanging.max(0.0) - inset_start - inset_end).max(10.0));
+                            Some((len - hanging - trailing - inset_start - inset_end).max(10.0));
                         let mut at = cursor + pad_cs;
                         let (mut total, mut fitting) = (0, 0);
                         let insets = (inset_start, inset_end);
-                        while let Some(line) = breaker
-                            .next_line(line_room(&floats, at, vertical, len, *hanging, insets).0)
-                        {
+                        while let Some(line) = breaker.next_line(
+                            line_room(&floats, at, vertical, len, (*hanging, *trailing), insets).0,
+                        ) {
                             at += flow_line_advance(&line, pitch, *heading);
                             total += 1;
                             fitting += usize::from(at <= cross_full + 0.5);
@@ -16156,7 +16205,8 @@ fn layout_chapters_inner(
                 });
                 if let Some((n, gap)) = multicol {
                     let col_len =
-                        (((flow_len - gap * (n - 1) as f32) / n as f32) - hanging).max(10.0);
+                        (((flow_len - gap * (n - 1) as f32) / n as f32) - hanging - trailing)
+                            .max(10.0);
                     // Float intrusion into the first column: the
                     // widest active float shortens the lines that
                     // sit beside it. Anything that cannot fit
@@ -16259,7 +16309,7 @@ fn layout_chapters_inner(
                                     let tier_top = geo.top
                                         + hanging
                                         + float_off
-                                        + col as f32 * (col_len + gap + hanging);
+                                        + col as f32 * (col_len + gap + hanging + trailing);
                                     emit_column(
                                         &mut page,
                                         line,
@@ -16276,7 +16326,7 @@ fn layout_chapters_inner(
                                         geo.left
                                             + hanging
                                             + float_off
-                                            + col as f32 * (col_len + gap + hanging),
+                                            + col as f32 * (col_len + gap + hanging + trailing),
                                         advance,
                                         fit,
                                         col_len - float_off,
@@ -16301,7 +16351,8 @@ fn layout_chapters_inner(
                                     )
                                 } else {
                                     (
-                                        geo.left + col as f32 * (col_len + gap + hanging)
+                                        geo.left
+                                            + col as f32 * (col_len + gap + hanging + trailing)
                                             - gap / 2.0
                                             - rule_w / 2.0,
                                         geo.top + start_cursor,
@@ -16432,7 +16483,8 @@ fn layout_chapters_inner(
                             .first()
                             .and_then(|p| p.box_style.as_deref())
                             .map_or(0.0, |st| box_insets(st, vertical).2);
-                        let probe_len = (full_len - *hanging - inset_start - inset_end).max(10.0);
+                        let probe_len =
+                            (full_len - *hanging - *trailing - inset_start - inset_end).max(10.0);
                         let first_advance = {
                             let mut probe = LineBreaker::with_style(items, *align, break_style);
                             probe.shared = Some(run.shared);
@@ -16539,13 +16591,20 @@ fn layout_chapters_inner(
                         // 上端が `at` にある行の、長さと行頭の位置。
                         let room = |floats: &[FloatState], at: f32| {
                             let insets = (inset_start, inset_end);
-                            let (len, off) =
-                                line_room(floats, at, vertical, full_len, *hanging, insets);
+                            let (len, off) = line_room(
+                                floats,
+                                at,
+                                vertical,
+                                full_len,
+                                (*hanging, *trailing),
+                                insets,
+                            );
                             (len, off + pad_is)
                         };
                         let (max_len, offset) = room(&floats, cursor);
-                        breaker.full_len =
-                            Some((full_len - hanging.max(0.0) - inset_start - inset_end).max(10.0));
+                        breaker.full_len = Some(
+                            (full_len - hanging - trailing - inset_start - inset_end).max(10.0),
+                        );
                         // float の横で分けた行が次のページに回るときは、そのページの長さで
                         // 分け直す。
                         let before_line = (!floats.is_empty()).then(|| breaker.clone());

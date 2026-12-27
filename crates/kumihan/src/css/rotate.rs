@@ -82,7 +82,11 @@ pub(super) fn declared(
         matched
             .iter()
             .rev()
-            .filter(|d| (super::tier::BOOK..=super::tier::INLINE_IMPORTANT).contains(&d.0))
+            .filter(|d| {
+                // UA の指定は、`dir` 属性の `direction` を持つ。
+                d.0 == super::tier::UA
+                    || (super::tier::BOOK..=super::tier::INLINE_IMPORTANT).contains(&d.0)
+            })
             .filter(|d| names.contains(&d.5.as_ref()))
             .map(|d| d.6.trim())
             .find(|v| !matches!(super::wide::parse(v), Some(super::wide::Wide::Revert)))
@@ -153,7 +157,6 @@ impl Turn {
 }
 
 /// 論理の指定を、`flow` の向きの物理の指定に直す。ほかの指定はそのまま返す。
-/// `margin-inline-start`・`padding-inline-start` は向きによらない欄に入るので直さない。
 pub(super) fn physical<'a>(
     prop: &'a str,
     value: &'a str,
@@ -174,31 +177,18 @@ pub(super) fn physical<'a>(
             None,
         ]
     };
-    // `padding-inline`・`margin-inline` の始まりは、辺の指定に加えて行の字下げにもする。字下げは
-    // `*-inline-start` の指定が持つので、後から書いた指定が勝つ。
-    let indented = |decls: [Option<(Cow<'a, str>, Cow<'a, str>)>; 3], name: &'static str| {
-        let [start, end, _] = decls;
-        let indent = start
-            .as_ref()
-            .map(|(_, v)| (Cow::Borrowed(name), v.clone()));
-        [start, end, indent]
-    };
     match prop {
         "margin-block-start" => one(format!("margin-{block_start}")),
         "margin-block-end" => one(format!("margin-{block_end}")),
         "margin-block" => two("margin-", block_start, block_end),
+        "margin-inline-start" => one(format!("margin-{inline_start}")),
         "margin-inline-end" => one(format!("margin-{inline_end}")),
-        "margin-inline" => indented(
-            two("margin-", inline_start, inline_end),
-            "margin-inline-start",
-        ),
+        "margin-inline" => two("margin-", inline_start, inline_end),
         "padding-block-start" => one(format!("padding-{block_start}")),
         "padding-block-end" => one(format!("padding-{block_end}")),
         "padding-block" => two("padding-", block_start, block_end),
-        "padding-inline" => indented(
-            two("padding-", inline_start, inline_end),
-            "padding-inline-start",
-        ),
+        "padding-inline" => two("padding-", inline_start, inline_end),
+        "padding-inline-start" => one(format!("padding-{inline_start}")),
         "padding-inline-end" => one(format!("padding-{inline_end}")),
         "inset-block-start" => one(block_start.to_string()),
         "inset-block-end" => one(block_end.to_string()),

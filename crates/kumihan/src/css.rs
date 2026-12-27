@@ -1464,11 +1464,11 @@ pub struct ComputedStyle {
     /// `None` when no rule sets it (layout applies its default);
     /// explicit `text-indent: 0` is `Some(0.0)`.
     pub text_indent: Option<f32>,
-    /// Block margins in px. Layout picks the block-direction
-    /// pair for the writing mode (top/bottom horizontal,
-    /// right/left vertical-rl) as cross-axis space between
-    /// blocks; the inline pair is not applied (except
-    /// `margin-inline-start`, see `inline_start_indent`).
+    /// Margins in px, by physical side (logical properties are mapped to
+    /// these by the writing mode and direction). Layout takes the block-direction
+    /// pair (top/bottom horizontal, right/left vertical-rl) as space between
+    /// blocks, and sums the line-direction pair over the elements around a block
+    /// as its indent from both ends of the line.
     pub margin_top: f32,
     pub margin_bottom: f32,
     pub margin_left: f32,
@@ -1479,11 +1479,6 @@ pub struct ComputedStyle {
     pub(crate) margin_pct: [Option<f32>; 4],
     /// 辺ごとに、`margin` が書かれていたか（`0` と書かれたのと、書かれていないのを分ける）。公開しない。
     pub(crate) margin_set: [bool; 4],
-    /// `margin-inline-start` / `padding-inline-start` in px:
-    /// every line of the block starts this far from the inline
-    /// start edge (hanging indent when combined with a smaller
-    /// or negative `text-indent`).
-    pub inline_start_indent: f32,
     /// `ruby-position: under`: reading on the left in vertical
     /// writing, below the base in horizontal (Aozora left ruby).
     pub ruby_under: bool,
@@ -1772,7 +1767,6 @@ impl Default for ComputedStyle {
             margin_right: 0.0,
             margin_pct: [None; 4],
             margin_set: [false; 4],
-            inline_start_indent: 0.0,
             ruby_under: false,
             line_height: None,
             text_align: TextAlign::Justify,
@@ -3719,7 +3713,7 @@ impl StyleSheet {
             if let Some(t) = turn.filter(|_| turns && !author_turned) {
                 if *tier == tier::USER_IMPORTANT {
                     author_turned = true;
-                    turn_author_styles(&mut style, &matched, t, keep_size);
+                    rotate::rotate(&mut style, t.from, t.to, keep_size);
                 }
             }
             let env = if matches!(*tier, tier::USER | tier::USER_IMPORTANT) {
@@ -3786,7 +3780,7 @@ impl StyleSheet {
             if !author_started {
                 rotate::rotate(&mut style, t.to, t.from, keep_size);
             }
-            turn_author_styles(&mut style, &matched, t, keep_size);
+            rotate::rotate(&mut style, t.from, t.to, keep_size);
         }
         // 上下左右で置く指定は、本の向きのページを前提にしている。向きを上書きしたら流れに置く。
         if turn.is_some() && matches!(style.position, Position::Absolute | Position::Fixed) {
@@ -3816,29 +3810,6 @@ fn drop_user_writing_modes(matched: &mut Vec<MatchedDecl<'_>>) {
         !matches!(d.5.as_ref(), "writing-mode" | "-epub-writing-mode")
             || !matches!(d.0, tier::USER | tier::USER_IMPORTANT)
     });
-}
-
-/// 本の向きで解いた指定を、組む向きへ回す。
-fn turn_author_styles(
-    style: &mut ComputedStyle,
-    matched: &[MatchedDecl<'_>],
-    t: rotate::Turn,
-    keep_size: bool,
-) {
-    // `padding` の短い指定は左の辺を行の字下げにも使うので、回った先の左の辺にそろえる。
-    let named = |name: &str| matched.iter().any(|d| d.5 == name);
-    let all = named("padding");
-    if all
-        && !named("padding-inline")
-        && !named("padding-inline-start")
-        && style.inline_start_indent == style.padding_sides[3]
-    {
-        style.inline_start_indent = 0.0;
-    }
-    rotate::rotate(style, t.from, t.to, keep_size);
-    if all {
-        style.inline_start_indent = style.inline_start_indent.max(style.padding_sides[3]);
-    }
 }
 
 /// `content-visibility: hidden` が効く箱か。大きさを中身から切り離せる箱に限るので、行内の箱と
@@ -5337,9 +5308,16 @@ fn apply_box_model_declaration(
     let DeclEnv { ctx, em, .. } = *env;
     match _prop {
         "margin" => {
-            let vals: Vec<f32> = v
-                .split_whitespace()
-                .filter_map(|x| parse_length(x, em, ctx))
+            // `auto` は 0 として数え、後ろの値の位置をずらさない。
+            let vals: Vec<f32> = split_value_tokens(v)
+                .iter()
+                .filter_map(|x| {
+                    if x.eq_ignore_ascii_case("auto") {
+                        Some(0.0)
+                    } else {
+                        parse_length(x, em, ctx)
+                    }
+                })
                 .collect();
             match vals.len() {
                 1 => {
@@ -5387,11 +5365,6 @@ fn apply_box_model_declaration(
         "margin-right" => {
             if let Some(px) = parse_length(v, em, ctx) {
                 style.margin_right = px;
-            }
-        }
-        "margin-inline-start" | "padding-inline-start" => {
-            if let Some(px) = parse_length(v, em, ctx) {
-                style.inline_start_indent = px.max(0.0);
             }
         }
         // Percentages on box sizes refer to the page, not
@@ -5469,9 +5442,6 @@ fn apply_box_model_declaration(
                 _ => style.padding_sides,
             };
             style.padding = style.padding_sides[0];
-            if style.padding_sides[3] > 0.0 {
-                style.inline_start_indent = style.inline_start_indent.max(style.padding_sides[3]);
-            }
         }
         "min-height" => style.min_height = parse_box_length(v, em, ctx, ctx.page_height),
         "max-height" => style.max_height = parse_box_length(v, em, ctx, ctx.page_height),
@@ -5496,16 +5466,6 @@ fn apply_box_model_declaration(
                 style.padding_sides[3] = px.max(0.0);
             }
         }
-        "margin-inline" => {
-            let vals: Vec<f32> = split_value_tokens(v)
-                .iter()
-                .filter_map(|t| parse_length(t, em, ctx))
-                .collect();
-            if let Some(&first) = vals.first() {
-                style.inline_start_indent = first.max(0.0);
-            }
-        }
-        "margin-inline-end" => {}
         "box-sizing" => style.box_sizing = BoxSizing::parse(&v.to_ascii_lowercase()),
         "overflow" => {
             let tokens = split_value_tokens(v);
