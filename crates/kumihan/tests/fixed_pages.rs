@@ -1239,6 +1239,33 @@ fn a_transform_on_the_body_or_the_root_scales_the_whole_sheet() {
     assert!((corner(&moved, '口').0 - 50.0).abs() < 0.5);
 }
 
+/// 静的な位置の絶対配置の箱は、祖先の余白に加えて、箱自身の余白の分も内へ寄る。
+#[test]
+fn an_absolute_box_at_its_static_position_keeps_its_own_margin() {
+    let body = r#"<div style="margin-left:100px"><p style="position:absolute;margin:20px 0 0 30px">あ</p></div>"#;
+    let layout = typeset("<style>body{margin:0}</style>", body);
+    let at = glyph(&layout, 'あ');
+    assert!((at.x - 130.0).abs() < 0.5, "{at:?}");
+    assert!((at.y - (20.0 + 1.6)).abs() < 1.0, "{at:?}");
+}
+
+/// 縦組みの紙でも、静的な位置の絶対配置の箱は、自身の右の余白の分だけ左へ寄る。
+#[test]
+fn an_absolute_box_on_a_vertical_page_keeps_its_own_margin() {
+    let body = r#"<p style="position:absolute;margin:0 30px 0 0">あ</p>"#;
+    let layout = typeset(
+        "<style>body{margin:0;writing-mode:vertical-rl}</style>",
+        body,
+    );
+    let at = glyph(&layout, 'あ');
+    let bare = typeset(
+        "<style>body{margin:0;writing-mode:vertical-rl}</style>",
+        r#"<p style="position:absolute;margin:0">あ</p>"#,
+    );
+    let bare = glyph(&bare, 'あ');
+    assert!((bare.x - at.x - 30.0).abs() < 0.5, "{at:?} {bare:?}");
+}
+
 /// 大きさが CSS で決まる `relative`・`transform` の祖先の中の位置指定の箱は、祖先を基準に置いて、
 /// 祖先の変形を掛ける（紙の大きさの 20 倍で組んで 1/20 に縮める形）。
 #[test]

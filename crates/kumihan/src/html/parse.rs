@@ -2156,4 +2156,23 @@ mod tests {
         assert!(line_breaks_at(text, &[]).is_empty());
         assert_eq!(line_breaks_at("", &[0]), [false]);
     }
+
+    /// 大きい `colspan`・`rowspan` は、0 に回り込まず 64 に切る。
+    #[test]
+    fn a_large_span_is_cut_and_does_not_wrap_around() {
+        for span in [65, 256, 512, 100_000] {
+            let xhtml = format!(
+                "<html><body><table><tr><td colspan=\"{span}\" rowspan=\"{span}\">a</td></tr></table></body></html>"
+            );
+            let (_, elems, _) = crate::html::parse_blocks_for_layout(
+                &xhtml,
+                "a.xhtml",
+                crate::css::SelectorRelations::default(),
+                false,
+            );
+            let cell = elems.last_with_tag("td").expect("a cell");
+            let cell = *elems.chain(cell).refs().last().expect("the cell itself");
+            assert_eq!((cell.colspan, cell.rowspan), (64, 64), "{span}");
+        }
+    }
 }

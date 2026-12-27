@@ -11932,14 +11932,16 @@ struct Line {
     holds_next: bool,
     /// 強制の改行が作る空行なら、その改行の本文の位置。ほかは `NO_BREAK_OFFSET`。
     break_offset: u32,
-    /// 指定のあるブロックの行は、組んだときに量った物を持つ。
+    /// 指定のあるブロックの行は、組んだときに量った物を持つ。持つ行を支柱に指定があるときに
+    /// 読むのは、作ったときと同じ支柱だけ（[`line_metrics`] は持った物を返し、支柱を見直さない）。
+    /// 指定の無い支柱（[`Strut::new`]）で読むのは、紙の版面の行を置く側が持った物を使うため。
     metrics: Option<LineMetrics>,
 }
 
 impl Line {
     /// 字の下の端より下に残す長さ。`None` は [`under_text`]。
     fn under(&self) -> Option<f32> {
-        self.metrics.and_then(|m| m.under)
+        self.metrics.map(|m| m.under).filter(|u| !u.is_nan())
     }
 }
 
@@ -13582,8 +13584,9 @@ fn no_line_height(item: &Item) -> bool {
 struct LineMetrics {
     /// 次の行までの送り。
     advance: f32,
-    /// 指定のあるブロックの横組みの行で、字の下の端より下に残す長さ。`None` は [`under_text`]。
-    under: Option<f32>,
+    /// 指定のあるブロックの横組みの行で、字の下の端より下に残す長さ。無ければ NaN で、
+    /// [`under_text`] を使う（`Option` にすると行が 4 バイト大きくなる）。
+    under: f32,
     /// 字と注記が占める範囲（[`item_extent`] の座標）。指定の無いブロックは空。
     low: f32,
     high: f32,
@@ -13595,6 +13598,26 @@ struct LineMetrics {
 }
 
 impl LineMetrics {
+    fn under_or(&self, advance: f32) -> f32 {
+        if self.under.is_nan() {
+            under_text(advance)
+        } else {
+            self.under
+        }
+    }
+
+    /// 量り直した値 `again` と合うか。`fit` は持った `under` を下げることがある。
+    fn agrees_with(&self, again: &Self) -> bool {
+        self.advance == again.advance
+            && self.low == again.low
+            && self.high == again.high
+            && self.font == again.font
+            && self.vertical == again.vertical
+            && self.paper == again.paper
+            && (self.under.is_nan() == again.under.is_nan())
+            && (self.under.is_nan() || self.under <= again.under)
+    }
+
     /// 字の枠と注記が行の箱の外に出る量（頭の側と終わりの側）。頭の側は横組みの上と
     /// 縦組みの右。指定の無いブロックは、どちらも 0。
     fn overflow(&self) -> (f32, f32) {
@@ -13605,7 +13628,7 @@ impl LineMetrics {
         let origin = if self.vertical {
             self.advance / 2.0
         } else {
-            self.under.unwrap_or_else(|| under_text(self.advance))
+            self.under_or(self.advance)
         };
         (
             (origin + self.high - self.advance).max(0.0),
@@ -13620,7 +13643,9 @@ impl LineMetrics {
             return;
         }
         self.advance = cross;
-        self.under = self.under.map(|u| u.min((cross - self.font).max(0.0)));
+        if !self.under.is_nan() {
+            self.under = self.under.min((cross - self.font).max(0.0));
+        }
         if let Some(metrics) = &mut line.metrics {
             metrics.under = self.under;
         }
@@ -13636,11 +13661,20 @@ impl LineMetrics {
 fn line_metrics(line: &Line, strut: Strut) -> LineMetrics {
     // 行を組んだときに量った物があれば、それを使う。
     if let Some(metrics) = line.metrics {
+        debug_assert!(
+            strut.block.is_none() || metrics.agrees_with(&measure_line(line, strut)),
+            "量った値を持つ行を、違う支柱で読んだ"
+        );
         return metrics;
     }
+    measure_line(line, strut)
+}
+
+/// [`line_metrics`] の、持った値を見ずに量る形。
+fn measure_line(line: &Line, strut: Strut) -> LineMetrics {
     let mut metrics = LineMetrics {
         advance: 0.0,
-        under: None,
+        under: f32::NAN,
         low: f32::INFINITY,
         high: f32::NEG_INFINITY,
         font: 0.0,
@@ -13738,7 +13772,7 @@ fn line_metrics(line: &Line, strut: Strut) -> LineMetrics {
         } else {
             (block.line * 0.12).min(half_leading)
         };
-        metrics.under = Some(base + below - strut_below);
+        metrics.under = base + below - strut_below;
     }
     metrics
 }
@@ -22664,6 +22698,7 @@ mod glyph_tests {
             ("InlineContext", size_of::<crate::html::InlineContext>(), 48),
             ("Segment", size_of::<Segment>(), 160),
             ("Inline", size_of::<crate::html::Inline>(), 112),
+            ("Line", size_of::<Line>(), 56),
         ];
         for (name, now, ceiling) in sizes {
             assert!(
@@ -22671,6 +22706,34 @@ mod glyph_tests {
                 "{name} grew: {now} bytes (ceiling {ceiling})"
             );
         }
+    }
+
+    /// 量った値を持つ行を、違う支柱で読むと、デバッグの版では落ちる。
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "違う支柱")]
+    fn reading_stored_line_metrics_with_another_strut_is_caught() {
+        let strut = |px: f32| {
+            let height = BlockHeight {
+                line: px,
+                font: 16.0,
+                px,
+                ratio: 0.0,
+                paper: false,
+            };
+            Strut::flow(30.0, false, Some(height), false, 1.0, 0.0, false)
+        };
+        let mut line = Line {
+            items: Vec::new(),
+            ends_paragraph: true,
+            align: TextAlign::Start,
+            inter_character: false,
+            holds_next: false,
+            break_offset: NO_BREAK_OFFSET,
+            metrics: None,
+        };
+        line.metrics = Some(line_metrics(&line, strut(24.0)));
+        line_metrics(&line, strut(48.0));
     }
 
     #[test]
