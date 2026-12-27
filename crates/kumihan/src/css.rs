@@ -1540,6 +1540,9 @@ pub struct ComputedStyle {
     /// `vertical-align: super/sub` as a baseline shift ratio
     /// of the font size (positive raises, horizontal writing).
     pub baseline_shift: f32,
+    /// この要素の `vertical-align` だけが決めたずれ（字の大きさに対する比）。継がない。`baseline_shift` は、
+    /// 行内の祖先のずれを足した後の値になる。
+    pub(crate) own_shift: f32,
     /// `list-style-type` value as written, lowercased.
     pub list_style_type: Option<String>,
     /// `page-break-before/after: always` / `break-*: page`.
@@ -1802,6 +1805,7 @@ impl Default for ComputedStyle {
             break_all: false,
             keep_all: false,
             baseline_shift: 0.0,
+            own_shift: 0.0,
             list_style_type: None,
             page_break_before: false,
             page_break_after: false,
@@ -3806,8 +3810,60 @@ impl StyleSheet {
             style.flags.set_link_plain(parent.flags.link_plain());
         }
         style.settle_line_widths();
+        let tag = match pseudo {
+            None => path.last().map(|e| e.tag.as_str()),
+            Some(_) => None,
+        };
+        let display_declared = matched.iter().any(|decl| decl.5 == "display");
+        add_outer_shift(
+            &mut style,
+            parent,
+            tag,
+            display_declared,
+            ctx.root_font_size,
+        );
         style
     }
+}
+
+/// 行内の要素は、行内の親の基線から `vertical-align` の分だけずれる。親までのずれを長さで足して、
+/// 自分の字の大きさに対する比に直す。`top`・`bottom` は行の箱にそろえるので、足さない。`tag` は
+/// 擬似要素では `None`。
+fn add_outer_shift(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    tag: Option<&str>,
+    display_declared: bool,
+    root_font_size: f32,
+) {
+    // 別の行を組む要素。画像と、ルビの読み、表の中。
+    let apart = tag.is_some_and(|t| {
+        matches!(
+            t,
+            "img" | "rt" | "rtc" | "table" | "caption" | "thead" | "tbody" | "tfoot" | "td" | "th"
+        )
+    });
+    let inline = if display_declared || tag.is_none() {
+        matches!(style.display, Display::Inline | Display::Contents)
+    } else {
+        tag.is_some_and(|t| !crate::html::BLOCK_TAGS.contains(&t) && !matches!(t, "html" | "body"))
+    };
+    let passes = inline && !apart;
+    style.flags.set_passes_shift(passes);
+    if !passes
+        || !parent.flags.passes_shift()
+        || matches!(style.box_align(), BoxAlign::Top | BoxAlign::Bottom)
+    {
+        return;
+    }
+    let outer = parent.baseline_shift * parent.font_size;
+    if outer == 0.0 || style.font_size <= 0.0 {
+        return;
+    }
+    // 深い入れ子で、字がページの外まで離れないようにする。
+    let most = root_font_size * 3.0;
+    let shift = (outer + style.own_shift * style.font_size).clamp(-most, most);
+    style.baseline_shift = shift / style.font_size;
 }
 
 /// 設定が向きを指定したときに読まない、利用者の `writing-mode` を除く。本の指定は、根のものも
@@ -4441,7 +4497,7 @@ pub(crate) fn resolve_light_dark(value: &str, scheme: crate::ColorScheme) -> Opt
 /// - 要素の言語（`xml:lang`・`lang`）が決めた、語を分ける辞書の選び方。
 ///
 /// 上の 2 つと言語は継ぎ、`all` でも `han_off` は消えない。`vertical-align` は継がないので、子の計算の初めに戻す。
-/// `img` の寸法の印も継がない。
+/// `img` の寸法の印と、ずれを渡す印も継がない。
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct CascadeFlags(u16);
 
@@ -4453,6 +4509,16 @@ impl CascadeFlags {
     const SIZE_FROM_ATTRIBUTES: u16 = 256;
     /// `a` 要素の `text-decoration` が線を外した。リンクの下線を引かない。`a` の中にだけ継ぐ。
     const LINK_PLAIN: u16 = 512;
+    /// 中の行内の要素へ `vertical-align` のずれを渡す。ブロックや別の行を組む要素は渡さない。継がない。
+    const PASSES_SHIFT: u16 = 1024;
+
+    fn passes_shift(self) -> bool {
+        self.0 & Self::PASSES_SHIFT != 0
+    }
+
+    fn set_passes_shift(&mut self, passes: bool) {
+        self.0 = (self.0 & !Self::PASSES_SHIFT) | (u16::from(passes) * Self::PASSES_SHIFT);
+    }
 
     pub(crate) fn link_plain(self) -> bool {
         self.0 & Self::LINK_PLAIN != 0
@@ -4467,7 +4533,7 @@ impl CascadeFlags {
     }
 
     fn inherited(self) -> Self {
-        Self(self.0 & !Self::SIZE_FROM_ATTRIBUTES)
+        Self(self.0 & !(Self::SIZE_FROM_ATTRIBUTES | Self::PASSES_SHIFT))
     }
 
     pub(crate) fn size_from_attributes(self) -> bool {
@@ -4866,6 +4932,7 @@ fn apply_text_layout_declaration(
                 _ => parse_length(&v, em, ctx).map(|px| px / em).unwrap_or(0.0),
             }
             .clamp(-1.0, 1.0);
+            style.own_shift = style.baseline_shift;
         }
         "direction" => {
             style.direction_rtl = v.eq_ignore_ascii_case("rtl");

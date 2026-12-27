@@ -143,7 +143,7 @@ table! {
     ["text-decoration-style"] false => |d, s| { cp!(d, s; decoration_style); }
     ["unicode-bidi"] false => |d, s| { cp!(d, s; unicode_bidi); }
     ["text-overflow"] false => |d, s| { cp!(d, s; text_overflow); }
-    ["vertical-align"] false => |d, s| { cp!(d, s; baseline_shift); d.flags.set_box_align(s.box_align()); }
+    ["vertical-align"] false => |d, s| { d.baseline_shift = s.own_shift; d.own_shift = s.own_shift; d.flags.set_box_align(s.box_align()); }
     ["initial-letter"] false => |d, s| { cp!(d, s; initial_letter); }
     ["content"] false => |d, s| { cp!(d, s; content); }
     ["counter-reset"] false => |d, s| { cp!(d, s; counter_reset); }

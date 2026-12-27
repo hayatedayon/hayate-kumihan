@@ -94,6 +94,8 @@ mod monospace_tests;
 mod named_pages_tests;
 mod native_shaper;
 #[cfg(test)]
+mod nested_align_tests;
+#[cfg(test)]
 mod page_geometry_tests;
 mod round_border;
 #[cfg(test)]
