@@ -150,11 +150,11 @@ table! {
     ["counter-increment"] false => |d, s| { cp!(d, s; counter_increment); }
     ["counter-set"] false => |d, s| { cp!(d, s; counter_set); }
     // 箱
-    ["margin"] false => |d, s| { cp!(d, s; margin_top, margin_bottom, margin_left, margin_right, margin_pct, margin_set); }
-    ["margin-top"] false => |d, s| { d.margin_top = s.margin_top; d.margin_pct[0] = s.margin_pct[0]; d.margin_set[0] = s.margin_set[0]; }
-    ["margin-right"] false => |d, s| { d.margin_right = s.margin_right; d.margin_pct[1] = s.margin_pct[1]; d.margin_set[1] = s.margin_set[1]; }
-    ["margin-bottom"] false => |d, s| { d.margin_bottom = s.margin_bottom; d.margin_pct[2] = s.margin_pct[2]; d.margin_set[2] = s.margin_set[2]; }
-    ["margin-left"] false => |d, s| { d.margin_left = s.margin_left; d.margin_pct[3] = s.margin_pct[3]; d.margin_set[3] = s.margin_set[3]; }
+    ["margin"] false => |d, s| { cp!(d, s; margin_top, margin_bottom, margin_left, margin_right, margin_pct, margin_set, margin_auto); }
+    ["margin-top"] false => |d, s| { d.margin_top = s.margin_top; d.margin_pct[0] = s.margin_pct[0]; d.margin_set[0] = s.margin_set[0]; d.margin_auto = (d.margin_auto & !1) | (s.margin_auto & 1); }
+    ["margin-right"] false => |d, s| { d.margin_right = s.margin_right; d.margin_pct[1] = s.margin_pct[1]; d.margin_set[1] = s.margin_set[1]; d.margin_auto = (d.margin_auto & !2) | (s.margin_auto & 2); }
+    ["margin-bottom"] false => |d, s| { d.margin_bottom = s.margin_bottom; d.margin_pct[2] = s.margin_pct[2]; d.margin_set[2] = s.margin_set[2]; d.margin_auto = (d.margin_auto & !4) | (s.margin_auto & 4); }
+    ["margin-left"] false => |d, s| { d.margin_left = s.margin_left; d.margin_pct[3] = s.margin_pct[3]; d.margin_set[3] = s.margin_set[3]; d.margin_auto = (d.margin_auto & !8) | (s.margin_auto & 8); }
     ["padding"] false => |d, s| { cp!(d, s; padding, padding_sides); }
     ["padding-top"] false => |d, s| { d.padding_sides[0] = s.padding_sides[0]; }
     ["padding-right"] false => |d, s| { d.padding_sides[1] = s.padding_sides[1]; }

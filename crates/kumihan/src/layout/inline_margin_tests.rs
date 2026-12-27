@@ -178,3 +178,96 @@ fn in_right_to_left_text_the_start_side_is_the_right() {
     let moved = lines(&body, "p { margin-inline-start: 40px }", false);
     assert!(moved[1].1 <= plain[1].1 - 40.0, "{moved:?} {plain:?}");
 }
+
+/// 100 × 50 の絵を 1 枚置いた章の、絵の (x, y, 幅, 高さ)。ページは 400 × 400、余白は 20。
+fn picture(css: &str, vertical: bool, rtl: bool) -> (f32, f32, f32, f32) {
+    let dir = if rtl { " dir=\"rtl\"" } else { "" };
+    let mut book = crate::book::Inner {
+        vertical,
+        chapters: vec![Chapter {
+            href: "c.xhtml".into(),
+            xhtml: format!("<html{dir}><body><p><img src=\"a.png\"/></p></body></html>"),
+            linear: true,
+            ..Default::default()
+        }],
+        css: css.to_string(),
+        ..Default::default()
+    }
+    .into_test_book();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(100, 50)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    book.insert_image("a.png", png.into_inner());
+    let mut engine = Engine::builder().system_fonts(false).build();
+    let family = engine
+        .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))
+        .unwrap()
+        .families[0]
+        .clone();
+    let settings = LayoutSettings {
+        font_family: family,
+        page_width: 400.0,
+        page_height: 400.0,
+        margin: Some(20.0),
+        ..LayoutSettings::default()
+    };
+    let mut session = engine.session(book).unwrap();
+    session.layout_chapter(0, &settings).unwrap().pages[0]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::Image(i) => Some((i.rect.x, i.rect.y, i.rect.width, i.rect.height)),
+            _ => None,
+        })
+        .expect("絵がある")
+}
+
+#[test]
+fn auto_margins_place_a_block_picture() {
+    for vertical in [false, true] {
+        let (start, end) = sides(vertical);
+        // 行の向きの (始まり, 長さ)。
+        let along = |css: &str, rtl: bool| {
+            let (x, y, w, h) = picture(css, vertical, rtl);
+            if vertical {
+                (y, h)
+            } else {
+                (x, w)
+            }
+        };
+        for rtl in [false, true] {
+            let block = "img { display: block }";
+            let (at, len) = along(block, rtl);
+            // 本文の行の向きの長さは 360。
+            let spare = 360.0 - len;
+            let centered = format!("{block} img {{ margin-{start}: auto; margin-{end}: auto }}");
+            assert_eq!(
+                along(&centered, rtl).0,
+                at + spare / 2.0,
+                "{vertical} {rtl}"
+            );
+            assert_eq!(
+                along(&format!("{block} img {{ margin: auto }}"), rtl).0,
+                at + spare / 2.0,
+                "{vertical} {rtl}"
+            );
+            assert_eq!(
+                along(&format!("{block} img {{ margin-{start}: auto }}"), rtl).0,
+                at + spare,
+                "{vertical} {rtl}"
+            );
+            assert_eq!(
+                along(&format!("{block} img {{ margin-{end}: auto }}"), rtl).0,
+                at,
+                "{vertical} {rtl}"
+            );
+            // 後の指定が勝つ。
+            assert_eq!(
+                along(&format!("{centered} img {{ margin: 0 }}"), rtl).0,
+                at,
+                "{vertical} {rtl}"
+            );
+        }
+    }
+}

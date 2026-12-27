@@ -16921,18 +16921,30 @@ fn layout_chapters_inner(
                     } else {
                         w < text_w * 0.8
                     };
-                // 浮かせていない行内の画像は、継いだ `text-align` で寄せる。
+                // 浮かせていない画像は、行内なら継いだ `text-align` で、塊なら `margin` の `auto` で
+                // 寄せる。
                 let shift = match img_style.as_deref() {
-                    Some(s) if !floated && s.display != Display::Block => {
+                    Some(s) if !floated => {
                         let spare = if vertical {
                             text_h - h - 2.0 * fit_dy
                         } else {
                             text_w - w - 2.0 * fit_dx
-                        };
-                        match s.text_align {
-                            TextAlign::Center => spare.max(0.0) / 2.0,
-                            TextAlign::End => spare.max(0.0),
-                            _ => 0.0,
+                        }
+                        .max(0.0);
+                        if s.display == Display::Block {
+                            // 行の向きの始まりと終わりの辺（`margin_auto` の位）。
+                            let (start, end) = if vertical { (1, 4) } else { (8, 2) };
+                            match (s.margin_auto & start != 0, s.margin_auto & end != 0) {
+                                (true, true) => spare / 2.0,
+                                (true, false) => spare,
+                                _ => 0.0,
+                            }
+                        } else {
+                            match s.text_align {
+                                TextAlign::Center => spare / 2.0,
+                                TextAlign::End => spare,
+                                _ => 0.0,
+                            }
                         }
                     }
                     _ => 0.0,

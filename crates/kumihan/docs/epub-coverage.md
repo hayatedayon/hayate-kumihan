@@ -63,7 +63,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | 画像（img/image、picture内img） | 対応済み | alt保持、拡大支援、float回り込み。文字のある段落の中の、floatのない1行に収まる画像は、行の中の字と字の間に置く。`srcset`（w/x記述子）と`picture/source`選択に対応。`data:` の URL で書いた画像も、本のファイルの画像と同じ形式で描く。`<img>` の `src` が `data:` の URL で、`data-src` が本の中の画像を指すときは、`data-src` の画像を描く。 |
 | インラインSVG・SVG内文字 | 対応済み | 入れ子含む。`<svg>` の中の `<image>` は、本の中の JPEG・PNG・GIF・WebP と `data:` の画像を描き、1 つの `<svg>` に 16 枚まで |
 | MathML | 対応済み | 扱いの詳細は下の「MathML の対応」 |
-| figure/figcaption、details/summary | 対応済み | 浮かせていない画像は、継いだ `text-align` の `center`・`right`（`end`）で寄せる。`display: block` の画像は寄せない。`margin: auto` は効かない。画像が占める高さは行の送りの整数倍に切り上げるので、説明との間が空く |
+| figure/figcaption、details/summary | 対応済み | 浮かせていない画像は、継いだ `text-align` の `center`・`right`（`end`）で寄せる。`display: block` の画像は、行の向きの両端の `margin` が `auto` なら中央、始まりの側だけなら終わりの側へ寄せる。画像が占める高さは行の送りの整数倍に切り上げるので、説明との間が空く |
 | header/footer/main/nav/address等 | 対応済み | ブロックとして組版 |
 | q（引用符）、mark、code/kbd/samp/var、dfn/cite、abbr | 対応済み | UAスタイル |
 | hr、wbr、br | 対応済み | `<hr>`は本のCSSの罫線で描き（縦組みは縦の線）、本文に字を足さない |

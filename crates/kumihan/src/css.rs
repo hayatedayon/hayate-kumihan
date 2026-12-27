@@ -1479,6 +1479,8 @@ pub struct ComputedStyle {
     pub(crate) margin_pct: [Option<f32>; 4],
     /// 辺ごとに、`margin` が書かれていたか（`0` と書かれたのと、書かれていないのを分ける）。公開しない。
     pub(crate) margin_set: [bool; 4],
+    /// 辺ごとに `margin` が `auto` か（1・2・4・8 が上・右・下・左）。塊の画像の寄せに使う。公開しない。
+    pub(crate) margin_auto: u8,
     /// `ruby-position: under`: reading on the left in vertical
     /// writing, below the base in horizontal (Aozora left ruby).
     pub ruby_under: bool,
@@ -1767,6 +1769,7 @@ impl Default for ComputedStyle {
             margin_right: 0.0,
             margin_pct: [None; 4],
             margin_set: [false; 4],
+            margin_auto: 0,
             ruby_under: false,
             line_height: None,
             text_align: TextAlign::Justify,
@@ -5330,13 +5333,7 @@ fn apply_box_model_declaration(
             // `auto` は 0 として数え、後ろの値の位置をずらさない。
             let vals: Vec<f32> = split_value_tokens(v)
                 .iter()
-                .filter_map(|x| {
-                    if x.eq_ignore_ascii_case("auto") {
-                        Some(0.0)
-                    } else {
-                        parse_length(x, em, ctx)
-                    }
-                })
+                .filter_map(|x| parse_length_or_auto(x, em, ctx))
                 .collect();
             match vals.len() {
                 1 => {
@@ -5367,22 +5364,22 @@ fn apply_box_model_declaration(
             }
         }
         "margin-top" => {
-            if let Some(px) = parse_length(v, em, ctx) {
+            if let Some(px) = parse_length_or_auto(v, em, ctx) {
                 style.margin_top = px;
             }
         }
         "margin-bottom" => {
-            if let Some(px) = parse_length(v, em, ctx) {
+            if let Some(px) = parse_length_or_auto(v, em, ctx) {
                 style.margin_bottom = px;
             }
         }
         "margin-left" => {
-            if let Some(px) = parse_length(v, em, ctx) {
+            if let Some(px) = parse_length_or_auto(v, em, ctx) {
                 style.margin_left = px;
             }
         }
         "margin-right" => {
-            if let Some(px) = parse_length(v, em, ctx) {
+            if let Some(px) = parse_length_or_auto(v, em, ctx) {
                 style.margin_right = px;
             }
         }
@@ -9913,6 +9910,15 @@ fn parse_page_rule(selector: Option<String>, body: &str) -> PageRule {
     rule
 }
 
+/// `margin` の値。`auto` は、長さとしては 0。
+fn parse_length_or_auto(v: &str, em: f32, ctx: &ResolveContext) -> Option<f32> {
+    if v.eq_ignore_ascii_case("auto") {
+        Some(0.0)
+    } else {
+        parse_length(v, em, ctx)
+    }
+}
+
 /// `10%` のように、`%` だけの長さの値（単位が `%` の 1 つの数）。
 fn pure_percent(v: &str) -> Option<f32> {
     let n: f32 = v.trim().strip_suffix('%')?.trim().parse().ok()?;
@@ -9924,18 +9930,18 @@ fn pure_percent(v: &str) -> Option<f32> {
 /// （`margin`・`margin-block` など）と同じ並べ方にする。
 fn note_margin_spec(style: &mut ComputedStyle, prop: &str, v: &str, em: f32, ctx: &ResolveContext) {
     // （辺の番号の並び, 値）。辺は上 0・右 1・下 2・左 3。
+    let auto = |token: &str| token.eq_ignore_ascii_case("auto");
+    let readable = |token: &str| auto(token) || parse_length(token, em, ctx).is_some();
     let mut put = |sides: &[usize], token: &str| {
         for &i in sides {
+            style.margin_auto = (style.margin_auto & !(1 << i)) | (u8::from(auto(token)) << i);
             style.margin_set[i] = true;
             style.margin_pct[i] = pure_percent(token);
         }
     };
     match prop {
         "margin" => {
-            let tokens: Vec<&str> = v
-                .split_whitespace()
-                .filter(|t| parse_length(t, em, ctx).is_some())
-                .collect();
+            let tokens: Vec<&str> = v.split_whitespace().filter(|t| readable(t)).collect();
             match tokens.len() {
                 1 => put(&[0, 1, 2, 3], tokens[0]),
                 2 => {
@@ -9956,9 +9962,7 @@ fn note_margin_spec(style: &mut ComputedStyle, prop: &str, v: &str, em: f32, ctx
                 _ => {}
             }
         }
-        "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
-            if parse_length(v, em, ctx).is_some() =>
-        {
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" if readable(v) => {
             let side = match prop {
                 "margin-top" => 0,
                 "margin-right" => 1,
