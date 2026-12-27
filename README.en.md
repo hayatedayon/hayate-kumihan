@@ -115,7 +115,7 @@ In an environment with no fonts at all, it skips typesetting and `layout` return
 A chapter with characters that no usable font has is reported as `GlyphsMissing` in `warnings`.
 To check before opening a book whether the fonts of the OS and those you added have the characters, use `Engine::covers`.
 Each format has its own Cargo feature, and the features enabled by default are `epub` for EPUB, `aozora` for Aozora Bunko text and telling a `.zip` apart, `comic` for CBZ and CBT comics, `svg` for SVG, and `regex` for regular-expression search.
-The `color-glyphs` feature, with which `glyph_image` draws colour-layer glyphs (`COLR` version 0) in colour, is enabled by default.
+The `color-glyphs` feature, with which `glyph_image` draws colour-layer glyphs (`COLR` versions 0 and 1) in colour, is enabled by default.
 Without this feature, a colour-layer glyph is drawn from its one-colour outline, and a glyph without an outline cannot be drawn.
 `color-glyphs` draws with `tiny-skia`, so `tiny-skia` is a dependency while this feature is enabled, even with `svg` turned off.
 You can open MOBI (`mobi`), KFX (`kfx`), FB2 (`fb2`), PDF (`pdf`), CB7 (`cb7`), DOCX and the like (`documents`), HTML files and the like (`web`), and Markdown and the like (`markup`) by adding the feature to `features` in `Cargo.toml`, and you can open every format by adding `full`.

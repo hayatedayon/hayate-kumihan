@@ -8,6 +8,9 @@
                           gets), U+1F605 1024 layers, U+1F606 a blank layer over an outline of its
                           own, U+1F607 a layer record that points past the layers, over an outline
                           of its own, U+1F608 one opaque layer.
+  HayateTestColorPaint.ttf  Colour glyphs (COLR v1) with gradients, a composite, transforms and the
+                          colour of the text, and glyphs that are drawn in one colour instead (over a
+                          limit, or a paint graph the crate does not draw). See `color_paint`.
   HayateTestVariable.ttf  A variable font with a `wght` axis (100 to 900, default 400);
                           the heavier the weight, the wider and the lower the glyphs.
   HayateTestBitmap.ttf    Colour bitmap glyphs (sbix, PNG): U+1F600 is a bitmap of 255 x 255
@@ -77,8 +80,8 @@ the family name, the glyph set and the tables below differ.
 The fonts are written to a temporary folder first and moved to the output folder at the end.
 A font that is already in the output folder is never overwritten: the script stops before it
 builds anything. Name the fonts to build (color, variable, bitmap, cbdt, hinted, bitmap-dupe,
-cbdt-ihdr, cbdt-depth, cbdt-index, bitmap-png, bitmap-big, cbdt-wide, cff, collection, bomb, bomb-variable, bomb-small, bang, ivs, indic, notdef, color-layers)
-to build only those; without names it builds all twenty-two.
+cbdt-ihdr, cbdt-depth, cbdt-index, bitmap-png, bitmap-big, cbdt-wide, cff, collection, bomb, bomb-variable, bomb-small, bang, ivs, indic, notdef, color-layers, color-paint)
+to build only those; without names it builds all twenty-three.
 
 fontTools 4.61.1 built the fonts in the repository (a rebuild does not give the same bytes:
 fontTools writes the time into `head`; the tests compare pixels, not bytes).
@@ -86,7 +89,7 @@ fontTools writes the time into `head`; the tests compare pixels, not bytes).
 Usage (needs fontTools):
   python3 -I build_render.py HayateTestSerif.ttf OUTDIR [color] [variable] [bitmap] [cbdt] [hinted]
                           [bitmap-dupe] [cbdt-ihdr] [cbdt-depth] [cbdt-index] [bitmap-png]
-                          [bitmap-big] [cbdt-wide] [cff] [collection] [bomb] [bomb-variable] [bomb-small] [bang] [ivs] [indic] [notdef] [color-layers]
+                          [bitmap-big] [cbdt-wide] [cff] [collection] [bomb] [bomb-variable] [bomb-small] [bang] [ivs] [indic] [notdef] [color-layers] [color-paint]
 """
 import copy
 import os
@@ -110,6 +113,7 @@ src, final_dir = sys.argv[1], sys.argv[2]
 NAMES = {
     "color": "HayateTestColor.ttf",
     "color-layers": "HayateTestColorLayers.ttf",
+    "color-paint": "HayateTestColorPaint.ttf",
     "variable": "HayateTestVariable.ttf",
     "bitmap": "HayateTestBitmap.ttf",
     "cbdt": "HayateTestCbdt.ttf",
@@ -264,6 +268,110 @@ def color_layers():
             struct.pack_into(">H", data, at + 4, 60000)
     with open(path, "wb") as f:
         f.write(data)
+
+
+def color_paint():
+    from fontTools.ttLib.tables import otTables as ot
+    from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
+    from fontTools.ttLib.tables._g_l_y_f import Glyph
+
+    font = cut(TEXT)
+    cmap = font.getBestCmap()
+    circle, star = cmap[0x25CB], cmap[0x2605]
+    glyf = font["glyf"]
+    F = ot.PaintFormat
+
+    def solid(index, alpha=1.0):
+        return {"Format": F.PaintSolid, "PaletteIndex": index, "Alpha": alpha}
+
+    def clip(glyph, paint):
+        return {"Format": F.PaintGlyph, "Glyph": glyph, "Paint": paint}
+
+    def layers(*paints):
+        return {"Format": F.PaintColrLayers, "Layers": list(paints)}
+
+    def ref(name):
+        return {"Format": F.PaintColrGlyph, "Glyph": name}
+
+    def over(source, mode, backdrop):
+        return {"Format": F.PaintComposite, "SourcePaint": source, "CompositeMode": mode,
+                "BackdropPaint": backdrop}
+
+    def line(stops, extend="pad"):
+        return {"Extend": extend, "ColorStop": [
+            {"StopOffset": o, "PaletteIndex": i, "Alpha": a} for o, i, a in stops]}
+
+    def linear(stops, extend="pad"):
+        return {"Format": F.PaintLinearGradient, "ColorLine": line(stops, extend),
+                "x0": 0, "y0": 0, "x1": 1000, "y1": 0, "x2": 0, "y2": 1000}
+
+    def radial(stops, r0, r1, extend="pad"):
+        return {"Format": F.PaintRadialGradient, "ColorLine": line(stops, extend),
+                "x0": 500, "y0": 350, "r0": r0, "x1": 500, "y1": 350, "r1": r1}
+
+    def sweep(stops, start, end):
+        return {"Format": F.PaintSweepGradient, "ColorLine": line(stops),
+                "centerX": 500, "centerY": 350, "startAngle": start, "endAngle": end}
+
+    red_blue = [(0.0, 0, 1.0), (1.0, 1, 1.0)]
+    base = {
+        # The characters U+1F600 and on, in this order.
+        "linear": clip(circle, linear(red_blue)),
+        "radial": clip(circle, radial([(0.0, 0, 1.0), (1.0, 1, 0.25)], 0, 500)),
+        "sweep": clip(circle, sweep(red_blue, 0, 180)),
+        "composite": over(clip(star, solid(0)), "src_in", clip(circle, solid(1, 0.5))),
+        "turned": {"Format": F.PaintRotateAroundCenter, "angle": 90, "centerX": 500,
+                   "centerY": 350, "Paint": clip(star, {"Format": F.PaintTranslate, "dx": 0,
+                                                        "dy": 0, "Paint": linear(red_blue)})},
+        "ink": layers(clip(circle, solid(0xFFFF)),
+                      clip(star, linear([(0.0, 0xFFFF, 0.5), (1.0, 1, 1.0)]))),
+        "stacked": clip(circle, linear([(0.5, 0, 1.0), (0.5, 1, 1.0)])),
+        "negative": clip(circle, radial([(0.5, 0, 1.0), (1.5, 1, 1.0)], 0, 200, "repeat")),
+        # Drawn in one colour: more to walk than a glyph gets.
+        "wide": layers(ref("wide1"), ref("wide1")),
+        "nested": clip(circle, ref("nest1")),
+        "cycle": clip(circle, ref("cycle")),
+        "deep": ref("deep1"),
+        "loose": clip(circle, layers(solid(0), clip(star, solid(1)))),
+        "blankwide": layers(ref("wide1"), ref("wide1")),
+    }
+    for i in range(1, 20):
+        base["wide%d" % i] = layers(ref("wide%d" % (i + 1)), ref("wide%d" % (i + 1)))
+        base["nest%d" % i] = clip(circle, ref("nest%d" % (i + 1)))
+    base["wide20"] = clip(circle, solid(0))
+    base["nest20"] = clip(circle, solid(0))
+    for i in range(1, 70):
+        base["deep%d" % i] = {"Format": F.PaintTranslate, "dx": 1, "dy": 0,
+                              "Paint": ref("deep%d" % (i + 1))}
+    base["deep70"] = clip(circle, solid(0))
+
+    order = font.getGlyphOrder() + list(base)
+    font.setGlyphOrder(order)
+    for name in base:
+        if name == "blankwide":
+            glyf[name] = Glyph()
+            font["hmtx"].metrics[name] = (1000, 0)
+        else:
+            glyf[name] = copy.deepcopy(glyf[star])
+            font["hmtx"].metrics[name] = font["hmtx"].metrics[star]
+        if "vmtx" in font:
+            font["vmtx"].metrics[name] = font["vmtx"].metrics[star]
+    font["maxp"].numGlyphs = len(order)
+    wide = CmapSubtable.newSubtable(12)
+    wide.platformID, wide.platEncID, wide.language = 3, 10, 0
+    wide.cmap = dict(cmap)
+    mapped = ["linear", "radial", "sweep", "composite", "turned", "ink", "stacked", "negative",
+              "wide", "nested", "cycle", "deep", "loose", "blankwide"]
+    for i, name in enumerate(mapped):
+        wide.cmap[0x1F600 + i] = name
+    font["cmap"].tables = [wide]
+    font["COLR"] = buildCOLR(base, version=1, glyphMap=font.getReverseGlyphMap(),
+                             # The first box holds its glyph; the second cuts it.
+                              clipBoxes={"linear": (0, -200, 2048, 1800),
+                                         "radial": (0, -100, 1000, 800)})
+    font["CPAL"] = buildCPAL([[(1.0, 0.0, 0.0, 1.0), (0.0, 0.0, 1.0, 1.0)]])
+    rename(font, "HayateTestColorPaint")
+    font.save(os.path.join(outdir, "HayateTestColorPaint.ttf"))
 
 
 def variable():
@@ -897,6 +1005,7 @@ def indic():
 BUILDERS = {
     "color": color,
     "color-layers": color_layers,
+    "color-paint": color_paint,
     "variable": variable,
     "bitmap": bitmap,
     "cbdt": cbdt,

@@ -35,8 +35,8 @@
 //! - a clip never crosses a layer: one pushed inside a layer is popped inside
 //!   it, and one pushed outside is popped outside;
 //! - at most 16 layers are open at a time;
-//! - gradient stops are two or more, in order, from 0 to 1, with at most two
-//!   at the same offset;
+//! - gradient stops are two or more, in order, the first at offset 0 and the
+//!   last at offset 1, with at most two at the same offset;
 //! - points, radii and transforms are finite, and transforms can be inverted.
 //!
 //! The colours of the stops are sRGB values, not premultiplied by alpha, and

@@ -1,6 +1,6 @@
-//! 字形を描く手順を作る。単色の字形と、`COLR` の版 0 の色の層。
+//! 字形を描く手順を作る。単色の字形と、`COLR` の色の層（版 0 と版 1）。版 1 は [`super::colr_v1`] で作る。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use skrifa::color::{Brush, ColorGlyph, ColorGlyphFormat, ColorPainter, CompositeMode};
 use skrifa::raw::types::BoundingBox;
@@ -10,18 +10,26 @@ use swash::scale::ScaleContext;
 use swash::zeno::PathData as _;
 
 use super::{
-    color_bitmap, drawn_weight, fake_italic, has_nothing_to_draw, render_font, scale_glyph, scaler,
-    FontState, Fonts, GlyphError, GlyphKey, GlyphOutline, RenderFont, Scaled,
+    color_bitmap, colr_v1, drawn_weight, fake_italic, has_nothing_to_draw, render_font,
+    scale_glyph, scaler, FontState, Fonts, GlyphError, GlyphKey, GlyphOutline, RenderFont, Scaled,
 };
 use crate::display::{GlyphPlacement, Rect, Transform};
 use crate::glyph_paint::{GlyphBrush, GlyphPaint, GlyphPaintFeatures, GlyphPaintStep, PaintColor};
 use crate::{Color, GlyphFlags};
 
-// 字形 1 つの上限。実物の絵文字の字体で数え直すまでの仮の値。
+// 字形 1 つの上限。
 /// 版 0 の色の層の数。
 pub(super) const MAX_COLOR_LAYERS: usize = 1024;
+/// 手順の数。
+pub(super) const MAX_PAINT_STEPS: usize = 32_768;
 /// 手順の道の命令の合計。
-pub(super) const MAX_PAINT_COMMANDS: usize = 65_536;
+pub(super) const MAX_PAINT_COMMANDS: usize = 262_144;
+/// 版 1 の塗りの木を辿る節の数。
+pub(super) const MAX_PAINT_VISITS: u64 = 16_384;
+/// 版 1 の 1 つの勾配の止まりの数。
+pub(super) const MAX_PAINT_STOPS_PER_GRADIENT: usize = 256;
+/// 版 1 の字形の止まりの合計。
+pub(super) const MAX_PAINT_STOPS: u64 = 4096;
 /// 描くときに同時に生きる層と切り抜きの画素のバイト数。
 #[cfg(feature = "color-glyphs")]
 pub(super) const MAX_LIVE_BYTES: u64 = 256 * 1024 * 1024;
@@ -41,8 +49,8 @@ pub(super) const MAX_SWEEP_STOPS: usize = 4096;
 
 /// 覚える手順の数の上限。超えたら全部忘れる。
 const MAX_PAINT_ENTRIES: usize = 1024;
-/// 覚える手順の道の命令の合計の上限。超えたら全部忘れる。
-const MAX_PAINT_CACHE_COMMANDS: usize = 4 * MAX_PAINT_COMMANDS;
+/// 覚える手順の数と道の命令の合計の上限。超えたら全部忘れる。1 つで超える字形は、それだけを覚える。
+const MAX_PAINT_CACHE_COMMANDS: usize = 262_144;
 
 /// 手順の覚えの鍵。大きさと字の色に依らない。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -78,6 +86,8 @@ type Painted = Result<Option<GlyphPaint>, GlyphError>;
 #[derive(Default)]
 pub(super) struct PaintCache {
     paints: HashMap<PaintKey, Painted>,
+    /// 覚えた順。あふれたら、古い物から忘れる。
+    order: VecDeque<PaintKey>,
     commands: usize,
     /// 字の色で絵が変わる字形。普通の本では空なので、字形の画像を引くときの手間が増えない。
     pub(super) foreground: HashSet<PaintKey>,
@@ -90,6 +100,7 @@ pub(super) struct PaintCache {
 impl PaintCache {
     pub(super) fn clear(&mut self) {
         self.paints.clear();
+        self.order.clear();
         self.commands = 0;
         self.foreground.clear();
     }
@@ -107,22 +118,32 @@ impl PaintCache {
     pub(super) fn forget_fonts(&mut self, gone: &[fontdb::ID]) {
         self.paints.retain(|key, _| !gone.contains(&key.font_id));
         self.foreground.retain(|key| !gone.contains(&key.font_id));
+        self.order.retain(|key| !gone.contains(&key.font_id));
         self.commands = self.paints.values().map(commands_of).sum();
     }
 
     fn insert(&mut self, key: PaintKey, painted: Painted) {
         let commands = commands_of(&painted);
-        if self.paints.len() >= MAX_PAINT_ENTRIES
+        // 1 つで合計を超える手順は、ほかを全部忘れて、それだけを覚える。作り直す手間の方が重い。
+        while self.paints.len() >= MAX_PAINT_ENTRIES
             || self.commands + commands > MAX_PAINT_CACHE_COMMANDS
         {
-            self.paints.clear();
-            self.commands = 0;
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(gone) = self.paints.remove(&old) {
+                self.commands -= commands_of(&gone);
+            }
         }
         self.commands += commands;
-        self.paints.insert(key, painted);
+        self.order.push_back(key);
+        if let Some(replaced) = self.paints.insert(key, painted) {
+            self.commands -= commands_of(&replaced);
+        }
     }
 }
 
+/// 覚えの重さ。手順の数と道の命令の数の合計。
 fn commands_of(painted: &Painted) -> usize {
     let Ok(Some(paint)) = painted else {
         return 0;
@@ -152,7 +173,10 @@ fn color_layers(font: &RenderFont, glyph_id: u16) -> Option<(FontRef<'_>, ColorG
 
 /// この字形を色の層で描くか。
 pub(super) fn has_color_layers(font: &RenderFont, glyph_id: u16) -> bool {
-    color_layers(font, glyph_id).is_some()
+    font.colr
+        && (FontRef::from_index(font.font.data(), font.index)
+            .is_ok_and(|face| colr_v1::has_paint(&face, glyph_id))
+            || color_layers(font, glyph_id).is_some())
 }
 
 /// 色の層の字形の手順。覚えてあれば、それを返す。
@@ -166,7 +190,10 @@ pub(super) fn color_paint(
     if let Some(painted) = cache.paints.get(&key) {
         return painted.clone();
     }
-    let painted = match layered(context, outline, font, key) {
+    // 版 1 があれば、版 0 より先に使う。
+    let built = painted_v1(context, outline, font, key)
+        .unwrap_or_else(|| layered(context, outline, font, key));
+    let painted = match built {
         Layered::Paint(paint) => Ok(paint),
         // 層が読めない・何も描かない字形は、自分の輪郭があれば単色にする。上限ではないので数えない。
         Layered::Failed => match plain(context, outline, font, key) {
@@ -236,6 +263,31 @@ impl ColorPainter for Layers {
     fn pop_clip(&mut self) {}
     fn fill(&mut self, _: Brush<'_>) {}
     fn push_layer(&mut self, _: CompositeMode) {}
+}
+
+/// 版 1 の塗りを手順にする。版 1 が無ければ `None`。
+fn painted_v1(
+    context: &mut ScaleContext,
+    buffer: &mut Outline,
+    font: &RenderFont,
+    key: PaintKey,
+) -> Option<Layered> {
+    let face = FontRef::from_index(font.font.data(), font.index).ok()?;
+    if !colr_v1::has_paint(&face, key.glyph_id) {
+        return None;
+    }
+    let em = em_of(font)?;
+    let glyph_key = em_key(key, em);
+    let scaler = scaler(context, font.font_ref(), &glyph_key);
+    let italic = key.flags.contains(GlyphFlags::FAKE_ITALIC);
+    Some(
+        match colr_v1::paint(&face, key.glyph_id, key.weight, italic, em, scaler, buffer) {
+            Ok(Some(paint)) => Layered::Paint(Some(paint)),
+            // 塗りがあるのに何も描かない字形は、空白ではなく失敗。
+            Ok(None) => Layered::Failed,
+            Err(colr_v1::Refused) => Layered::OverLimit,
+        },
+    )
 }
 
 /// 版 0 の色の層を、層ごとの 3 つの手順にする。
@@ -413,12 +465,13 @@ impl Fonts {
     ///
     /// Every glyph that has an outline or colour layers gives steps: a
     /// one-colour glyph gives three. The colour layers are those of the `COLR`
-    /// table (version 0), in the first palette of the font.
+    /// table (versions 0 and 1), in the first palette of the font.
     ///
     /// Returns `Ok(None)` when there is nothing to draw (a space).
     ///
-    /// A glyph whose colour layers are over a limit (1,024 layers, or 65,536
-    /// steps of paths) gives the steps of its one-colour outline, with
+    /// A glyph whose colour layers are over a limit (1,024 layers of version
+    /// 0, 32,768 steps, 262,144 commands of paths, or a paint graph that is
+    /// too deep or too large) gives the steps of its one-colour outline, with
     /// [`GlyphPaintFeatures::REDUCED`] set. So does a glyph whose colour layers
     /// cannot be read or draw nothing, when it has an outline of its own.
     ///
@@ -486,6 +539,7 @@ mod tests {
     const COLOR: &[u8] = include_bytes!("../../tests/fonts/HayateTestColor.ttf");
     const LAYERS: &[u8] = include_bytes!("../../tests/fonts/HayateTestColorLayers.ttf");
     const BITMAP: &[u8] = include_bytes!("../../tests/fonts/HayateTestBitmapPng.ttf");
+    const PAINT: &[u8] = include_bytes!("../../tests/fonts/HayateTestColorPaint.ttf");
 
     fn glyphs(font: &[u8], html: &str) -> (Engine, Vec<GlyphPlacement>) {
         let mut engine = Engine::builder().system_fonts(false).build();
@@ -543,11 +597,14 @@ mod tests {
         for step in paint.steps() {
             match step {
                 GlyphPaintStep::PushClip(outline) => {
+                    // 中の切り抜きは、外の切り抜き（字体の箱）からはみ出してよい。
+                    if clips == 0 {
+                        let ink = outline.bounds();
+                        assert!(ink.x >= bounds.x - 1e-4 && ink.y >= bounds.y - 1e-4);
+                        assert!(ink.x + ink.width <= bounds.x + bounds.width + 1e-4);
+                        assert!(ink.y + ink.height <= bounds.y + bounds.height + 1e-4);
+                    }
                     clips += 1;
-                    let ink = outline.bounds();
-                    assert!(ink.x >= bounds.x - 1e-4 && ink.y >= bounds.y - 1e-4);
-                    assert!(ink.x + ink.width <= bounds.x + bounds.width + 1e-4);
-                    assert!(ink.y + ink.height <= bounds.y + bounds.height + 1e-4);
                 }
                 GlyphPaintStep::PopClip => clips -= 1,
                 GlyphPaintStep::PushLayer => layers += 1,
@@ -768,6 +825,101 @@ mod tests {
         let fonts = engine.fonts();
         assert_eq!(fonts.glyph_paint(&glyph), Err(GlyphError::Failed));
         assert_eq!(fonts.glyph_image(&glyph, 1.0), Err(GlyphError::Failed));
+    }
+
+    fn gradient_stops(paint: &GlyphPaint) -> Vec<&[crate::glyph_paint::ColorStop]> {
+        paint
+            .steps()
+            .iter()
+            .filter_map(|step| match step {
+                GlyphPaintStep::Fill { brush, .. } => match brush {
+                    GlyphBrush::Solid(_) => None,
+                    GlyphBrush::Linear(b) => Some(&b.stops[..]),
+                    GlyphBrush::Radial(b) => Some(&b.stops[..]),
+                    GlyphBrush::Sweep(b) => Some(&b.stops[..]),
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn version_1_graphs_become_steps_whose_stops_start_at_0_and_end_at_1() {
+        for (ch, gradients) in ('\u{1F600}'..='\u{1F607}').zip([1, 1, 1, 0, 1, 1, 1, 1]) {
+            let (engine, glyph) = one(PAINT, ch);
+            let fonts = engine.fonts();
+            let paint = fonts.glyph_paint(&glyph).unwrap().unwrap();
+            assert_well_formed(&paint);
+            assert!(
+                !paint.features().contains(GlyphPaintFeatures::REDUCED),
+                "{ch:?}"
+            );
+            let found = gradient_stops(&paint);
+            assert_eq!(found.len(), gradients, "{ch:?}");
+            for stops in found {
+                assert_eq!(stops.first().map(|s| s.offset), Some(0.0), "{ch:?}");
+                assert_eq!(stops.last().map(|s| s.offset), Some(1.0), "{ch:?}");
+            }
+            assert!(fonts.glyph_image(&glyph, 1.0).unwrap().is_some(), "{ch:?}");
+        }
+    }
+
+    /// 同じ節を何度も指す木は、辿ると指す回数が段ごとに倍になる。下見は節を 1 回だけ数えるので、
+    /// すぐ終わる。
+    #[test]
+    fn graphs_that_are_too_much_to_walk_are_drawn_in_one_colour() {
+        for ch in '\u{1F608}'..='\u{1F60C}' {
+            let (engine, glyph) = one(PAINT, ch);
+            let paint = engine.fonts().glyph_paint(&glyph).unwrap().unwrap();
+            assert!(
+                paint.features().contains(GlyphPaintFeatures::REDUCED),
+                "{ch:?}"
+            );
+            assert_eq!(paint.steps().len(), 3, "{ch:?}");
+            assert_eq!(engine.stats().reduced_color_glyphs, 1, "{ch:?}");
+        }
+        let (engine, glyph) = one(PAINT, '\u{1F60D}');
+        assert_eq!(
+            engine.fonts().glyph_paint(&glyph),
+            Err(GlyphError::TooLarge)
+        );
+        assert_eq!(engine.stats().refused_color_glyphs, 1);
+    }
+
+    /// 字体の切り抜きの箱は、中の切り抜きがすべて収まれば、描くときに省ける形で出る。
+    #[cfg(feature = "color-glyphs")]
+    #[test]
+    fn the_clip_box_of_a_font_costs_no_mask_when_the_clips_are_inside_it() {
+        let (engine, glyph) = one(PAINT, '\u{1F600}');
+        let paint = engine.fonts().glyph_paint(&glyph).unwrap().unwrap();
+        assert_eq!(paint.steps().len(), 5);
+        assert_eq!(crate::fonts::draw::without_box(paint.steps()).len(), 3);
+        // 中の形を削る箱は残る。
+        let (engine, glyph) = one(PAINT, '\u{1F601}');
+        let paint = engine.fonts().glyph_paint(&glyph).unwrap().unwrap();
+        assert_eq!(paint.steps().len(), 5);
+        assert_eq!(crate::fonts::draw::without_box(paint.steps()).len(), 5);
+    }
+
+    #[test]
+    fn the_paint_cache_forgets_the_oldest_first_and_keeps_one_that_is_over_alone() {
+        let key = |glyph| PaintKey::new(fontdb::ID::dummy(), glyph, 400, GlyphFlags::empty());
+        let (engine, glyph) = one(COLOR, '\u{1F600}');
+        let paint = engine.fonts().glyph_paint(&glyph).unwrap();
+        let weight = commands_of(&Ok(paint.clone()));
+        assert!(weight > 0);
+        let mut cache = PaintCache::default();
+        for id in 0..MAX_PAINT_ENTRIES as u16 + 2 {
+            cache.insert(key(id), Ok(None));
+        }
+        assert_eq!(cache.paints.len(), MAX_PAINT_ENTRIES);
+        assert!(!cache.paints.contains_key(&key(1)) && cache.paints.contains_key(&key(2)));
+        cache.clear();
+        cache.commands = MAX_PAINT_CACHE_COMMANDS;
+        cache.insert(key(0), Ok(paint));
+        // 数だけが残っていて落とす物が無くても、新しい 1 つは覚える。
+        assert_eq!(cache.paints.len(), 1);
+        assert_eq!(cache.commands, MAX_PAINT_CACHE_COMMANDS + weight);
     }
 
     #[cfg(not(feature = "color-glyphs"))]

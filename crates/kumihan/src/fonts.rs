@@ -18,6 +18,7 @@ use swash::zeno::{Command, Format, Mask, Origin, PathData, Scratch, Transform};
 
 mod cblc;
 mod color_bitmap;
+mod colr_v1;
 #[cfg(feature = "color-glyphs")]
 mod draw;
 mod generic;
@@ -1013,6 +1014,93 @@ impl GlyphCache {
 /// large from a font size close to the largest page, so it never shows up in
 /// a book that is laid out for a screen.
 const MAX_GLYPH_PIXELS: u64 = 16 * 1024 * 1024;
+
+/// 1 字形の道を塗る手間（[`RowWork`]）の上限。塗る手間は、画素の数とは別に、行を横切る辺の数の
+/// 2 乗で増えるので、画素の上限とは別に数える。
+#[cfg(feature = "color-glyphs")]
+const MAX_ROW_WORK: u64 = 40_000_000;
+
+/// 道を塗る手間の見積もり。zeno は、行ごとの升の並びを先頭から辿って升を足すので、手間は行に
+/// 足す升の数と並びの長さの積で増える。面の行ごとに、辺が足す升の数を合計し、
+/// その数 × min(その数, 幅) を足し合わせる。
+#[cfg(feature = "color-glyphs")]
+#[derive(Default)]
+struct RowWork {
+    /// 行ごとの升の数の、前の行との差。使い終えた所は 0 に戻す。
+    rows: Vec<f64>,
+}
+
+#[cfg(feature = "color-glyphs")]
+impl RowWork {
+    /// `commands` は `width`×`height` の面の座標。曲線は制御点の折れ線で数え、
+    /// 閉じていない輪郭は閉じる辺も数える。
+    fn of(
+        &mut self,
+        commands: impl IntoIterator<Item = impl Borrow<Command>>,
+        width: u32,
+        height: u32,
+    ) -> u64 {
+        if width == 0 || height == 0 {
+            return 0;
+        }
+        self.rows.resize(height as usize + 1, 0.0);
+        let (wide, last) = (f64::from(width), f64::from(height - 1));
+        let rows = &mut self.rows;
+        let (mut first, mut end) = (usize::MAX, 0);
+        let mut line = |from: &mut (f32, f32), to: (f32, f32)| {
+            let dx = f64::from((to.0 - from.0).abs());
+            let (low, high) = (f64::from(from.1.min(to.1)), f64::from(from.1.max(to.1)));
+            *from = to;
+            if high < 0.0 || low >= f64::from(height) {
+                return;
+            }
+            // 真横の辺は、zeno が終点の升へ移るだけで、行を辿らない。
+            let cells = if low == high {
+                1.0
+            } else {
+                (dx / (high - low).max(1.0) + 1.0).min(wide + 1.0)
+            };
+            let top = low.max(0.0) as usize;
+            let bottom = high.min(last) as usize + 1;
+            rows[top] += cells;
+            rows[bottom] -= cells;
+            (first, end) = (first.min(top), end.max(bottom));
+        };
+        let (mut start, mut at) = ((0.0f32, 0.0f32), None);
+        for command in commands {
+            let from = at.get_or_insert(start);
+            match *command.borrow() {
+                Command::MoveTo(a) => {
+                    line(from, start);
+                    (start, at) = ((a.x, a.y), Some((a.x, a.y)));
+                }
+                Command::LineTo(a) => line(from, (a.x, a.y)),
+                Command::QuadTo(a, b) => {
+                    line(from, (a.x, a.y));
+                    line(from, (b.x, b.y));
+                }
+                Command::CurveTo(a, b, c) => {
+                    line(from, (a.x, a.y));
+                    line(from, (b.x, b.y));
+                    line(from, (c.x, c.y));
+                }
+                Command::Close => line(from, start),
+            }
+        }
+        if let Some(from) = at.as_mut() {
+            line(from, start);
+        }
+        if first > end {
+            return 0;
+        }
+        let (mut cells, mut work) = (0.0f64, 0.0f64);
+        for difference in &mut self.rows[first..=end] {
+            cells += std::mem::take(difference);
+            work += cells * cells.min(wide);
+        }
+        work as u64
+    }
+}
 
 /// The largest size, in device pixels, that a glyph is drawn at. A glyph of
 /// this size is already past [`MAX_GLYPH_PIXELS`], so a larger one is refused
@@ -2015,11 +2103,12 @@ impl Fonts {
     /// the device is over 16,384 px, or the font could not draw it. A
     /// renderer skips a glyph that has no image.
     ///
-    /// A glyph of colour layers (the `COLR` table, version 0) is drawn in
+    /// A glyph of colour layers (the `COLR` table, versions 0 and 1) is drawn in
     /// colour, in the first palette of the font, from the steps that
     /// [`Fonts::glyph_paint`] gives; a layer in the colour of the text takes
     /// the [colour](GlyphPlacement::color) of the glyph. When it has too many
-    /// layers or would take too much painting, or when the `color-glyphs`
+    /// layers, would take too much painting, or has paths that add up to more
+    /// than 2,000,000 px at this size, or when the `color-glyphs`
     /// feature is off, its one-colour outline is drawn as a mask instead, and
     /// a glyph without one is a [`GlyphError`].
     /// These glyphs are not hinted: their steps are the same at every size.

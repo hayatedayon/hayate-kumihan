@@ -13,8 +13,8 @@ use tiny_skia::{
 use super::paint::{
     MAX_LIVE_BYTES, MAX_PAINTED_PIXELS, MAX_PAINT_OVERDRAW, MAX_SWEEP_STOPS, MIN_PAINT_BUDGET,
 };
-use super::{GlyphOutline, PathCommand, MAX_GLYPH_PIXELS};
-use crate::display::{BlendMode, Point, Transform};
+use super::{GlyphOutline, PathCommand, RowWork, MAX_GLYPH_PIXELS, MAX_ROW_WORK};
+use crate::display::{BlendMode, Point, Rect, Transform};
 use crate::glyph_paint::{
     ColorStop, GlyphBrush, GlyphComposite, GlyphPaint, GlyphPaintStep, GradientSpread, PaintColor,
     PorterDuff, SweepBrush,
@@ -61,8 +61,9 @@ pub(super) fn render(
     }
     let (width, height) = (width as u32, height as u32);
     let device = Ts::from_row(size, 0.0, 0.0, size, -x0, -y0);
-    check_cost(paint.steps(), device, width, height)?;
-    let Some(mut canvas) = draw(paint.steps(), device, width, height, foreground)? else {
+    let steps = without_box(paint.steps());
+    check_cost(steps, device, width, height)?;
+    let Some(mut canvas) = draw(steps, device, width, height, foreground)? else {
         return Ok(None);
     };
     // 掛けた値を、面の中でその場で戻す。写しを作らない。
@@ -84,15 +85,95 @@ pub(super) fn render(
     }))
 }
 
+/// 先頭の切り抜きの箱が何も削らないときは、それを省いた手順。
+///
+/// 面は手順の範囲（箱があれば箱）の大きさなので、中の塗りがすべて箱に収まる切り抜きの
+/// 下にあれば、箱の分のマスクを作らなくても同じ絵になる。傾いた箱と、切り抜きの無い
+/// 塗りがある手順は、そのまま返す。
+pub(super) fn without_box(steps: &[GlyphPaintStep]) -> &[GlyphPaintStep] {
+    let [GlyphPaintStep::PushClip(outline), inner @ .., GlyphPaintStep::PopClip] = steps else {
+        return steps;
+    };
+    if !is_upright_box(outline) {
+        return steps;
+    }
+    let around = outline.bounds();
+    let inside = |ink: Rect| {
+        const SLACK: f32 = 1.0e-4;
+        ink.x >= around.x - SLACK
+            && ink.y >= around.y - SLACK
+            && ink.x + ink.width <= around.x + around.width + SLACK
+            && ink.y + ink.height <= around.y + around.height + SLACK
+    };
+    let mut depth = 0u32;
+    // 箱の直下の切り抜きが、どれも箱に収まるか。
+    let mut enclosed = true;
+    for step in inner {
+        match step {
+            GlyphPaintStep::PushClip(clip) => {
+                enclosed &= depth > 0 || inside(clip.bounds());
+                depth += 1;
+            }
+            // 先頭の切り抜きが途中で閉じる手順は、全体を包む箱ではない。
+            GlyphPaintStep::PopClip => match depth.checked_sub(1) {
+                Some(less) => depth = less,
+                None => return steps,
+            },
+            GlyphPaintStep::Fill { .. } => enclosed &= depth > 0,
+            GlyphPaintStep::PushLayer | GlyphPaintStep::PopLayer(_) => {}
+        }
+    }
+    if enclosed {
+        inner
+    } else {
+        steps
+    }
+}
+
+/// 辺が縦と横の矩形の道か。
+fn is_upright_box(outline: &GlyphOutline) -> bool {
+    let [PathCommand::MoveTo(a), PathCommand::LineTo(b), PathCommand::LineTo(c), PathCommand::LineTo(d), PathCommand::Close] =
+        outline.commands()
+    else {
+        return false;
+    };
+    let level = |p: &Point, q: &Point| p.x == q.x || p.y == q.y;
+    level(a, b) && level(b, c) && level(c, d) && level(d, a)
+}
+
+/// 勾配の塗りと層の合成は、1 画素の手間が単色の塗りの数倍なので、予算で重く数える。
+const SLOW_PIXEL: u64 = 4;
+
+fn weight_of(brush: &GlyphBrush) -> u64 {
+    match brush {
+        GlyphBrush::Solid(_) => 1,
+        _ => SLOW_PIXEL,
+    }
+}
+
+/// 道を、面の画素の座標に移して塗る手間を見積もる。
+fn work_of(rows: &mut RowWork, outline: &GlyphOutline, device: Ts, width: u32, height: u32) -> u64 {
+    let at = |p: Point| Vector::new(p.x * device.sx + device.tx, p.y * device.sy + device.ty);
+    let commands = outline.commands().iter().map(|command| match *command {
+        PathCommand::MoveTo(a) => Command::MoveTo(at(a)),
+        PathCommand::LineTo(a) => Command::LineTo(at(a)),
+        PathCommand::QuadTo(a, b) => Command::QuadTo(at(a), at(b)),
+        PathCommand::CurveTo(a, b, c) => Command::CurveTo(at(a), at(b), at(c)),
+        PathCommand::Close => Command::Close,
+    });
+    rows.of(commands, width, height)
+}
+
 /// 道の箱の、面の中の画素の数。
 fn path_pixels(outline: &GlyphOutline, device: Ts, width: u32, height: u32) -> u64 {
     let ink = outline.bounds();
-    let span = |low: f32, length: f32, offset: f32, max: u32| {
-        let from = (low * device.sx + offset).floor().max(0.0);
-        let to = ((low + length) * device.sx + offset).ceil().min(max as f32);
+    let span = |low: f32, length: f32, scale: f32, offset: f32, max: u32| {
+        let from = (low * scale + offset).floor().max(0.0);
+        let to = ((low + length) * scale + offset).ceil().min(max as f32);
         (to - from).max(0.0) as u64
     };
-    span(ink.x, ink.width, device.tx, width) * span(ink.y, ink.height, device.ty, height)
+    span(ink.x, ink.width, device.sx, device.tx, width)
+        * span(ink.y, ink.height, device.sy, device.ty, height)
 }
 
 /// 「切り抜き、塗り、戻す」の 3 手順。
@@ -121,10 +202,18 @@ fn check_cost(
         .saturating_mul(MAX_PAINT_OVERDRAW)
         .clamp(MIN_PAINT_BUDGET, MAX_PAINTED_PIXELS);
     let (mut painted, mut layers, mut masks) = (0u64, 1u64, 0u64);
+    let (mut work, mut rows) = (0u64, RowWork::default());
     let mut at = 0;
     while let Some(step) = steps.get(at) {
-        if let Some((outline, ..)) = clipped_fill(&steps[at..]) {
-            painted = painted.saturating_add(path_pixels(outline, device, width, height));
+        if let GlyphPaintStep::PushClip(outline) = step {
+            work = work.saturating_add(work_of(&mut rows, outline, device, width, height));
+            if work > MAX_ROW_WORK {
+                return Err(OverLimit);
+            }
+        }
+        if let Some((outline, brush, _)) = clipped_fill(&steps[at..]) {
+            let pixels = path_pixels(outline, device, width, height);
+            painted = painted.saturating_add(pixels.saturating_mul(weight_of(brush)));
             at += 3;
         } else {
             match step {
@@ -133,11 +222,12 @@ fn check_cost(
                     painted = painted.saturating_add(area);
                 }
                 GlyphPaintStep::PopClip => masks = masks.saturating_sub(1),
-                GlyphPaintStep::Fill { .. } | GlyphPaintStep::PopLayer(_) => {
-                    painted = painted.saturating_add(area);
-                    if matches!(step, GlyphPaintStep::PopLayer(_)) {
-                        layers = layers.saturating_sub(1);
-                    }
+                GlyphPaintStep::Fill { brush, .. } => {
+                    painted = painted.saturating_add(area.saturating_mul(weight_of(brush)));
+                }
+                GlyphPaintStep::PopLayer(_) => {
+                    painted = painted.saturating_add(area.saturating_mul(SLOW_PIXEL));
+                    layers = layers.saturating_sub(1);
                 }
                 GlyphPaintStep::PushLayer => {
                     layers += 1;
@@ -681,6 +771,37 @@ mod tests {
             brush,
             transform: Transform::identity(),
         }
+    }
+
+    #[test]
+    fn a_clip_box_is_left_out_only_when_every_fill_is_clipped_inside_it() {
+        let side = 1000;
+        let device = Ts::from_scale(side as f32, side as f32);
+        let boxed = |extra: Option<GlyphPaintStep>| {
+            let mut steps = vec![GlyphPaintStep::PushClip(rect(0.0, 0.0, 1.0, 1.0))];
+            for _ in 0..64 {
+                steps.extend(solid(rect(0.0, 0.0, 1.0, 1.0), RED));
+            }
+            steps.extend(extra);
+            steps.push(GlyphPaintStep::PopClip);
+            steps
+        };
+        // 箱いっぱいの塗り 64 枚は、箱のマスクを作らなければ予算に収まる。
+        let steps = boxed(None);
+        assert_eq!(check_cost(without_box(&steps), device, side, side), Ok(()));
+        assert_eq!(check_cost(&steps, device, side, side), Err(OverLimit));
+        // 切り抜きの無い塗りがあれば、箱は省けず、同じ層の数でも上限を超える。
+        let steps = boxed(Some(fill(GlyphBrush::Solid(PaintColor::Color(BLUE)))));
+        assert_eq!(without_box(&steps).len(), steps.len());
+        assert_eq!(
+            check_cost(without_box(&steps), device, side, side),
+            Err(OverLimit)
+        );
+        // 箱からはみ出す切り抜きがあれば、省かない。
+        let mut steps = vec![GlyphPaintStep::PushClip(rect(0.0, 0.0, 0.5, 0.5))];
+        steps.extend(solid(rect(0.0, 0.0, 1.0, 1.0), RED));
+        steps.push(GlyphPaintStep::PopClip);
+        assert_eq!(without_box(&steps).len(), steps.len());
     }
 
     fn solid(outline: GlyphOutline, color: Color) -> [GlyphPaintStep; 3] {

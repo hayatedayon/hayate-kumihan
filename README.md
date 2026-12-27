@@ -115,7 +115,7 @@ CSS の `image-rendering` で `pixelated` か `crisp-edges` を指定した画�
 使えるフォントのどれにも無い字がある章は、`warnings` の `GlyphsMissing` で分かります。
 本を開く前に、OS と利用者のフォントに字があるかを確かめるには、`Engine::covers` を使います。
 形式ごとに Cargo の feature があり、既定で有効なのは、EPUB の `epub`、青空文庫のテキストと `.zip` の見分けの `aozora`、コミックの CBZ と CBT の `comic`、SVG の `svg`、検索の正規表現の `regex` です。
-色の層の字形（`COLR` の版 0）を `glyph_image` が色のまま描く `color-glyphs` の feature は、既定で有効です。
+色の層の字形（`COLR` の版 0 と版 1）を `glyph_image` が色のまま描く `color-glyphs` の feature は、既定で有効です。
 この feature を切ると、色の層の字形は単色の輪郭で描き、輪郭の無い字形は描けません。
 `color-glyphs` は描画に `tiny-skia` を使うので、`svg` を切っても、この feature が有効なら `tiny-skia` が依存に入ります。
 MOBI の `mobi`・KFX の `kfx`・FB2 の `fb2`・PDF の `pdf`・CB7 の `cb7`・DOCX などの `documents`・HTML のファイルなどの `web`・Markdown などの `markup` は、`Cargo.toml` の `features` に足すと開けるようになり、`full` を足すと全部の形式を開けます。
