@@ -84,6 +84,23 @@ fn a_caret_stands_between_the_letters_of_a_ligature() {
     }
 }
 
+/// 同じ語の 2 回目からの整形は章の覚えから答えるが、合字の分け方はどれにも付く。
+#[test]
+fn a_repeated_word_splits_every_ligature() {
+    let page = page(CARETS, "<p>fi fi fi</p>", false);
+    let all: Vec<_> = glyphs(&page)
+        .into_iter()
+        .filter(|g| g.text_range().end().get() - g.text_range().start().get() == 2)
+        .collect();
+    assert_eq!(all.len(), 3);
+    for (i, g) in all.into_iter().enumerate() {
+        assert!(
+            close(caret_x(&page, i * 3 + 1), across(g, 600.0 / 900.0)),
+            "{i}"
+        );
+    }
+}
+
 #[test]
 fn three_letters_take_two_carets_of_the_font() {
     let page = page(CARETS, "<p>ffi</p>", false);

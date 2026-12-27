@@ -249,6 +249,8 @@ pub(super) struct NativeShaper {
     /// 飛ばすかを調べた手数（テスト用）。
     #[cfg(test)]
     work: BlankWork,
+    /// この章の整形の覚え。
+    cache: ShapeCache,
     /// 語の整形で使い回す入れ物（中身は語ごとに作り直す）。
     scripts: Vec<Script>,
     tried: Vec<ID>,
@@ -391,6 +393,7 @@ impl NativeShaper {
             feature_lists: HashMap::new(),
             #[cfg(test)]
             work: BlankWork::default(),
+            cache: ShapeCache::default(),
             scripts: Vec::new(),
             tried: Vec::new(),
             features: Vec::new(),
@@ -789,6 +792,7 @@ impl NativeShaper {
             spec,
             &features_of(spec),
             (self.is_stopped(id), allowed),
+            None,
         );
         self.note_blowup(id, outcome == Outcome::TooMany, by_budget);
         if outcome != Outcome::Shaped {
@@ -809,6 +813,74 @@ impl NativeShaper {
             }
         }
         false
+    }
+
+    /// `shape_face` と同じ結果を返す。前後の文脈の無い短い語は、この章の覚えから答える。
+    fn shape_remembered(
+        &mut self,
+        face: &Face,
+        part: Run<'_>,
+        spec: &Spec<'_>,
+        features: &[harfrust::Feature],
+        (stopped, allowed): (bool, usize),
+    ) -> (Vec<Sg>, Vec<usize>, Outcome) {
+        let run = &part.line[part.start..part.end];
+        let cache = &mut self.cache;
+        #[cfg(test)]
+        let stopped_here = stopped || cache.off;
+        #[cfg(not(test))]
+        let stopped_here = stopped;
+        if stopped_here
+            || part.context.is_some()
+            || run.len() > CACHE_MAX_RUN
+            || spec.features.len() > CACHE_MAX_FEATURES
+        {
+            return shape_face(face, part, spec, features, (stopped, allowed), None);
+        }
+        let weight = spec.weight.0;
+        let key = {
+            use std::hash::{BuildHasher, Hash, Hasher};
+            let mut h = cache.hasher.build_hasher();
+            (face.id, weight, part.rtl, spec.top_to_bottom, run).hash(&mut h);
+            spec.features.hash(&mut h);
+            h.finish()
+        };
+        if let Some(&e) = cache.entries.get(&key) {
+            let text = e.run_at as usize..e.run_at as usize + usize::from(e.run_len);
+            let units = e.units_at as usize..e.units_at as usize + usize::from(e.units_len);
+            if e.face == face.id
+                && e.weight == weight
+                && e.rtl == part.rtl
+                && e.top_to_bottom == spec.top_to_bottom
+                && cache.text[text] == *run
+                && *cache.features[usize::from(e.features)] == *spec.features
+                // 余地が覚えた字形より小さいときは、整形し直して、上限の扱いを通す。
+                && units.len() <= allowed
+            {
+                #[cfg(test)]
+                {
+                    cache.hits += 1;
+                }
+                let units = cache.units[units].iter().copied();
+                let (glyphs, missing) =
+                    glyphs_of(units, face, part.start..part.end, part.rtl, spec);
+                return (glyphs, missing, Outcome::Shaped);
+            }
+            return shape_face(face, part, spec, features, (stopped, allowed), None);
+        }
+        cache.scratch.clear();
+        let result = shape_face(
+            face,
+            part,
+            spec,
+            features,
+            (stopped, allowed),
+            Some(&mut cache.scratch),
+        );
+        if result.2 == Outcome::Shaped {
+            cache.remember(key, face.id, part.rtl, spec, run);
+        }
+        result
     }
 
     fn candidates(
@@ -982,7 +1054,7 @@ impl NativeShaper {
                 break;
             }
             let (glyphs, missing, outcome) =
-                shape_face(&face, part, spec, &features, (self.is_stopped(id), allowed));
+                self.shape_remembered(&face, part, spec, &features, (self.is_stopped(id), allowed));
             self.note_blowup(id, outcome == Outcome::TooMany, by_budget);
             if outcome == Outcome::Shaped {
                 if let Some(plain) = plain {
@@ -1022,7 +1094,7 @@ impl NativeShaper {
                 continue;
             }
             let (mut fallback, fb_missing, outcome) =
-                shape_face(&face, part, spec, &features, (self.is_stopped(id), allowed));
+                self.shape_remembered(&face, part, spec, &features, (self.is_stopped(id), allowed));
             self.note_blowup(id, outcome == Outcome::TooMany, by_budget);
             if outcome != Outcome::Shaped {
                 continue;
@@ -1116,7 +1188,8 @@ impl NativeShaper {
         if let Some(face) = skipped {
             let left = |sg: &Sg| sg.glyph.font_id == face.id && sg.glyph.glyph_id == 0;
             if out.iter().any(left) {
-                let (real, _, _) = shape_face(&face, part, spec, &features, (false, allowed));
+                let (real, _, _) =
+                    self.shape_remembered(&face, part, spec, &features, (false, allowed));
                 for sg in out.iter_mut().filter(|sg| left(sg)) {
                     if let Some(found) = real.iter().find(|r| r.glyph.start == sg.glyph.start) {
                         sg.glyph = found.glyph.clone();
@@ -1304,6 +1377,7 @@ fn shape_with_face(
             false,
             word_glyph_limit(line[start_run..end_run].chars().count()),
         ),
+        None,
     );
     (glyphs, missing)
 }
@@ -1330,6 +1404,174 @@ enum Outcome {
     TooMany,
 }
 
+/// 覚える語の長さ（バイト）の上限。日本語は 1 字ずつ、欧文は改行できる位置ごとの語が入る。
+const CACHE_MAX_RUN: usize = 32;
+/// 1 章で覚える語の数、語の字（バイト）の合計、字形の合計の上限。どれかに当たったら足さない
+/// （よく出る語は章の早いうちに入る）。覚えのメモリは、これで 1 章あたり 1 MB より小さい。
+const CACHE_MAX_ENTRIES: usize = 3584;
+const CACHE_MAX_TEXT: usize = 32 * 1024;
+const CACHE_MAX_GLYPHS: usize = 8 * 1024;
+/// 覚える語の機能の指定の並びの、種類と長さの上限。
+const CACHE_MAX_FEATURE_LISTS: usize = 8;
+const CACHE_MAX_FEATURES: usize = 16;
+
+/// 機能の指定の並び。
+type FeatureList = Box<[([u8; 4], u32)]>;
+
+/// 同じ章で同じ語を同じ面に整形させた結果の覚え。鍵が同じなら整形器の出力は同じで、位置と字の
+/// 大きさは当たったときに付ける。
+#[derive(Default)]
+struct ShapeCache {
+    /// 鍵の hash ごとに 1 件。hash が重なった語は覚えない。
+    entries: HashMap<u64, Remembered>,
+    hasher: std::collections::hash_map::RandomState,
+    /// 覚えた語の字と字形を、続けて持つ。
+    text: String,
+    units: Vec<Unit>,
+    /// 覚えた語の機能の指定の並び。
+    features: Vec<FeatureList>,
+    /// 覚える前の字形を受ける入れ物。
+    scratch: Vec<Unit>,
+    /// 覚えから答えた回数。
+    #[cfg(test)]
+    hits: usize,
+    /// 覚えを使わない（出力を比べる試験用）。
+    #[cfg(test)]
+    off: bool,
+}
+
+/// 覚えの 1 件。鍵の欄と、字と字形の置き場所。
+#[derive(Clone, Copy)]
+struct Remembered {
+    face: ID,
+    weight: u16,
+    rtl: bool,
+    top_to_bottom: bool,
+    features: u8,
+    run_at: u32,
+    run_len: u8,
+    units_at: u32,
+    units_len: u16,
+}
+
+impl ShapeCache {
+    /// `scratch` に受けた字形を、上限の内なら覚える。整形に失敗した（字形が無い）語は覚えない。
+    fn remember(&mut self, key: u64, face: ID, rtl: bool, spec: &Spec<'_>, run: &str) {
+        let glyphs = self.scratch.len();
+        if glyphs == 0
+            || self.entries.len() >= CACHE_MAX_ENTRIES
+            || self.text.len() + run.len() > CACHE_MAX_TEXT
+            || self.units.len() + glyphs > CACHE_MAX_GLYPHS
+        {
+            return;
+        }
+        let features = match self.features.iter().position(|f| **f == *spec.features) {
+            Some(at) => at,
+            None if self.features.len() < CACHE_MAX_FEATURE_LISTS => {
+                self.features.push(spec.features.into());
+                self.features.len() - 1
+            }
+            None => return,
+        };
+        self.entries.insert(
+            key,
+            Remembered {
+                face,
+                weight: spec.weight.0,
+                rtl,
+                top_to_bottom: spec.top_to_bottom,
+                features: features as u8,
+                run_at: self.text.len() as u32,
+                run_len: run.len() as u8,
+                units_at: self.units.len() as u32,
+                units_len: glyphs as u16,
+            },
+        );
+        self.text.push_str(run);
+        self.units.extend_from_slice(&self.scratch);
+    }
+}
+
+/// 整形器が出した字形 1 つ。長さは字体の単位で、字の大きさを持たない。
+#[derive(Clone, Copy)]
+struct Unit {
+    /// まとまりの番号（語の頭からのバイト位置）。
+    cluster: u32,
+    glyph: u16,
+    /// 前進幅。上から下へ整形した語では縦の送り（下へ向かって正）。
+    advance: i32,
+    x_offset: i32,
+    y_offset: i32,
+}
+
+/// 整形器の字形から、行の中の位置と字の大きさを付けた字形と、字が無い位置を作る。
+fn glyphs_of(
+    units: impl ExactSizeIterator<Item = Unit>,
+    face: &Face,
+    run: std::ops::Range<usize>,
+    rtl: bool,
+    spec: &Spec<'_>,
+) -> (Vec<Sg>, Vec<usize>) {
+    let (start_run, end_run) = (run.start, run.end);
+    let fake_italic =
+        !face.italic_or_oblique && (spec.style == Style::Italic || spec.style == Style::Oblique);
+    let flags = if fake_italic {
+        GlyphFlags::FAKE_ITALIC
+    } else {
+        GlyphFlags::empty()
+    };
+    let mut missing = Vec::new();
+    let mut glyphs: Vec<Sg> = Vec::with_capacity(units.len());
+    for unit in units {
+        let start = start_run + unit.cluster as usize;
+        let glyph_id = unit.glyph;
+        if glyph_id == 0 {
+            missing.push(start);
+        }
+        glyphs.push(Sg {
+            glyph: RawGlyph {
+                start,
+                end: end_run,
+                font_id: face.id,
+                glyph_id,
+                font_weight: spec.weight,
+                cache_key_flags: flags,
+                font_size: spec.size,
+                w: 0.0,
+                x_offset: spec.size * unit.x_offset as f32 / face.units_per_em,
+                y_offset: spec.size * unit.y_offset as f32 / face.units_per_em,
+                span_level: SpanLevel(unicode_bidi::Level::ltr()),
+            },
+            x_advance: unit.advance as f32 / face.units_per_em,
+        });
+    }
+    // 字形の終わりは、次の字形の始まり（右から左では、前の字形の始まり）。
+    if rtl && !spec.top_to_bottom {
+        for i in 1..glyphs.len() {
+            let next_start = glyphs[i - 1].glyph.start;
+            let next_end = glyphs[i - 1].glyph.end;
+            let prev = &mut glyphs[i].glyph;
+            prev.end = if prev.start == next_start {
+                next_end
+            } else {
+                next_start
+            };
+        }
+    } else {
+        for i in (1..glyphs.len()).rev() {
+            let next_start = glyphs[i].glyph.start;
+            let next_end = glyphs[i].glyph.end;
+            let prev = &mut glyphs[i - 1].glyph;
+            prev.end = if prev.start == next_start {
+                next_end
+            } else {
+                next_start
+            };
+        }
+    }
+    (glyphs, missing)
+}
+
 /// `shape_with_face` に、この字体をもう使わないか（`stopped`）と、字形の数の上限（`allowed`）を渡し、
 /// 結果の種類（3 つ目）も返す。使えなかった面（`Stopped`・`TooMany`）の字は、無いものとして返す。
 fn shape_face(
@@ -1338,6 +1580,7 @@ fn shape_face(
     spec: &Spec<'_>,
     features: &[harfrust::Feature],
     (stopped, allowed): (bool, usize),
+    mut kept: Option<&mut Vec<Unit>>,
 ) -> (Vec<Sg>, Vec<usize>, Outcome) {
     let Run {
         line,
@@ -1396,67 +1639,32 @@ fn shape_face(
         let (glyphs, missing) = all_missing(face, run, start_run, rtl, spec);
         return (glyphs, missing, Outcome::TooMany);
     }
-    let fake_italic =
-        !face.italic_or_oblique && (spec.style == Style::Italic || spec.style == Style::Oblique);
-    let flags = if fake_italic {
-        GlyphFlags::FAKE_ITALIC
-    } else {
-        GlyphFlags::empty()
-    };
-    let mut missing = Vec::new();
-    let mut glyphs: Vec<Sg> = Vec::with_capacity(infos.len());
-    for (info, position) in infos.iter().zip(positions.iter()) {
-        let start = start_run + info.cluster as usize;
-        // 字形の番号が 16 ビットに収まらない字体（壊れた字体）の字形は、無いものとして扱う。
-        let glyph_id = u16::try_from(info.glyph_id).unwrap_or(0);
-        if glyph_id == 0 {
-            missing.push(start);
-        }
-        glyphs.push(Sg {
-            glyph: RawGlyph {
-                start,
-                end: end_run,
-                font_id: face.id,
-                glyph_id,
-                font_weight: spec.weight,
-                cache_key_flags: flags,
-                font_size: spec.size,
-                w: 0.0,
-                x_offset: spec.size * position.x_offset as f32 / face.units_per_em,
-                y_offset: spec.size * position.y_offset as f32 / face.units_per_em,
-                span_level: SpanLevel(unicode_bidi::Level::ltr()),
-            },
-            x_advance: if spec.top_to_bottom {
-                -position.y_advance as f32 / face.units_per_em
-            } else {
-                position.x_advance as f32 / face.units_per_em
-            },
-        });
-    }
-    // 字形の終わりは、次の字形の始まり（右から左では、前の字形の始まり）。
-    if rtl && !spec.top_to_bottom {
-        for i in 1..glyphs.len() {
-            let next_start = glyphs[i - 1].glyph.start;
-            let next_end = glyphs[i - 1].glyph.end;
-            let prev = &mut glyphs[i].glyph;
-            prev.end = if prev.start == next_start {
-                next_end
-            } else {
-                next_start
-            };
-        }
-    } else {
-        for i in (1..glyphs.len()).rev() {
-            let next_start = glyphs[i].glyph.start;
-            let next_end = glyphs[i].glyph.end;
-            let prev = &mut glyphs[i - 1].glyph;
-            prev.end = if prev.start == next_start {
-                next_end
-            } else {
-                next_start
-            };
-        }
-    }
+    let (glyphs, missing) = glyphs_of(
+        infos
+            .iter()
+            .zip(positions.iter())
+            .map(|(info, position)| Unit {
+                cluster: info.cluster,
+                // 字形の番号が 16 ビットに収まらない字体（壊れた字体）の字形は、無いものとして扱う。
+                glyph: u16::try_from(info.glyph_id).unwrap_or(0),
+                advance: if spec.top_to_bottom {
+                    -position.y_advance
+                } else {
+                    position.x_advance
+                },
+                x_offset: position.x_offset,
+                y_offset: position.y_offset,
+            })
+            .inspect(|&unit| {
+                if let Some(kept) = kept.as_deref_mut() {
+                    kept.push(unit);
+                }
+            }),
+        face,
+        start_run..end_run,
+        rtl,
+        spec,
+    );
     // 次の語で使い回す。大きくなりすぎた入れ物は持ち続けない。入れ物の容量は `harfrust` から読めないが、
     // 容量は、入れた字の数と出た字形の数の大きいほうより小さくならないので、その大きいほうで決める
     // （字形が少ない結果でも、長い語を入れた入れ物は、大きいまま残る）。
@@ -2676,5 +2884,111 @@ mod tests {
         // 分けた結果は、行の並び（左から右）で返るので、整形の並び（右から左）に直す。
         split.reverse();
         assert_eq!(split, whole);
+    }
+
+    /// 覚えを使う整形と使わない整形を並べて、語の列を整形し、結果・余地・上限の知らせが毎回同じことを
+    /// 確かめる。覚えから答えた回数を返す。
+    fn assert_cache_changes_nothing(
+        fs: &mut FontSystem,
+        specs: &[super::Spec<'_>],
+        texts: &[&str],
+        limit: usize,
+    ) -> usize {
+        let mut kept = super::NativeShaper::new(limit);
+        let mut plain = super::NativeShaper::new(limit);
+        plain.cache.off = true;
+        for round in 0..3 {
+            for (i, spec) in specs.iter().enumerate() {
+                for text in texts {
+                    let a = kept.shape_line(fs, text, spec, &ShapeLevels::Detect);
+                    let b = plain.shape_line(fs, text, spec, &ShapeLevels::Detect);
+                    let at = format!("{text:?} spec {i} round {round}");
+                    assert_eq!(format!("{a:?}"), format!("{b:?}"), "{at}");
+                    assert_eq!(kept.remaining(), plain.remaining(), "{at}");
+                    assert_eq!(kept.take_limit_hit(), plain.take_limit_hit(), "{at}");
+                }
+            }
+        }
+        assert_eq!(plain.cache.hits, 0);
+        kept.cache.hits
+    }
+
+    /// 同じ語を覚えから答えても、整形し直したときと結果が同じ。字の大きさ・斜体・縦組み・機能の指定が
+    /// 違う指定を混ぜ、右から左の語と、どの面にも無い字も通す。
+    #[test]
+    fn a_word_answered_from_the_cache_shapes_as_it_did() {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("../../tests/fonts/HayateTestSerif.ttf").to_vec());
+        db.set_serif_family("HayateTestSerif");
+        db.load_font_data(include_bytes!("../../tests/fonts/rtl/HayateTestArabic.ttf").to_vec());
+        db.load_font_data(include_bytes!("../../tests/fonts/HayateTestLigatures.ttf").to_vec());
+        let mut fs = crate::fonts::new_font_system("ja".to_string(), db);
+        let off: &[([u8; 4], u32)] = &[(*b"liga", 0)];
+        let mut specs = Vec::new();
+        for family in ["HayateTestSerif", "HayateTestLigatures"] {
+            let base = spec_for(family);
+            specs.push(base);
+            let mut s = spec_for(family);
+            s.size = 31.0;
+            specs.push(s);
+            let mut s = spec_for(family);
+            s.style = fontdb::Style::Italic;
+            specs.push(s);
+            let mut s = spec_for(family);
+            s.top_to_bottom = true;
+            specs.push(s);
+            let mut s = spec_for(family);
+            s.features = off;
+            specs.push(s);
+            let mut s = spec_for(family);
+            s.weight = fontdb::Weight(700);
+            specs.push(s);
+        }
+        let texts = [
+            "あ",
+            "。",
+            "「",
+            "fi ffi fi ",
+            "abc abc abc",
+            "\u{627}\u{644}\u{644}\u{647} \u{627}\u{644}\u{644}\u{647}",
+            "か\u{3099}",
+            "\u{3400}",
+        ];
+        assert!(assert_cache_changes_nothing(&mut fs, &specs, &texts, usize::MAX) > 0);
+    }
+
+    /// 章の余地が尽きかけているときも、覚えの有無で結果が変わらない。1 字を多くの字形にする字体を使い、
+    /// 覚えた字形より余地が小さくなるところを通す。
+    #[test]
+    fn the_cache_does_not_get_past_the_glyph_allowance() {
+        let (mut fs, family) = fonts_with_bomb();
+        let specs = [spec_for(&family)];
+        let texts = ["あ", "い", "ああ", "あ", "abc"];
+        for limit in [0, 1, 2, 5, 40, 70_000, 200_000] {
+            assert_cache_changes_nothing(&mut fs, &specs, &texts, limit);
+        }
+        let (mut fs, family) = fonts_with_indic();
+        let specs = [spec_for(&family)];
+        let texts = ["\u{915}\u{93f}", "\u{915}\u{94d}\u{937}", "\u{e01}\u{e33}"];
+        for limit in [0, 1, 2, 3, 5, 100] {
+            assert_cache_changes_nothing(&mut fs, &specs, &texts, limit);
+        }
+    }
+
+    /// 覚える量は章ごとの上限で止まり、超えた語は毎回整形する。
+    #[test]
+    fn the_cache_stops_growing_at_its_limits() {
+        let (mut fs, ids) = crate::test_faces::font_system("ja");
+        let spec = spec_for("DejaVu Sans");
+        assert!(fs.face(ids[0], 400).is_some());
+        let mut shaper = super::NativeShaper::new(usize::MAX);
+        for i in 0..super::CACHE_MAX_ENTRIES + 500 {
+            shaper.shape_line(&mut fs, &format!("w{i:05}"), &spec, &ShapeLevels::Detect);
+        }
+        let cache = &shaper.cache;
+        assert!(cache.entries.len() <= super::CACHE_MAX_ENTRIES);
+        assert!(cache.text.len() <= super::CACHE_MAX_TEXT);
+        assert!(cache.units.len() <= super::CACHE_MAX_GLYPHS);
+        assert!(cache.entries.len() > 1_000, "{}", cache.entries.len());
     }
 }
