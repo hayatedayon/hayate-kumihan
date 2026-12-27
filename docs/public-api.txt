@@ -1816,16 +1816,6 @@ glyph_paint::RadialBrush | struct [non_exhaustive] | { c0: Point, r0: f32, c1: P
 glyph_paint::SweepBrush | struct [non_exhaustive] | { center: Point, start_deg: f32, end_deg: f32, stops: Vec<ColorStop>, spread: GradientSpread }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-lazy | mod | 
-lazy::BookInfo | struct [non_exhaustive] | { title: String, metadata: Metadata, toc: Vec<TocEntry>, chapters: Vec<ChapterInfo>, fixed_layout: bool, rtl: bool, vertical: bool, cover_href: Option<String>, entry_count: usize }
-    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
-    auto: Send, Sync, Unpin
-    .load_chapter_xhtml:fn(self: &Self, path: &Path, chapter_index: usize) -> Result<String>
-lazy::ChapterInfo | struct [non_exhaustive] | { href: String, linear: bool, spine_index: usize, idref: Option<String> }
-    traits: Clone, Debug, PartialEq, StructuralPartialEq
-    auto: Send, Sync, Unpin
-lazy::load_book_resource | function | fn(path: &Path, href: &str) -> Result<Vec<u8>>
-lazy::open_book_info | function | fn(path: &Path) -> Result<BookInfo>
 media_overlay | mod | 
 media_overlay::OverlayPosition | struct [non_exhaustive] | { position: BookPosition, anchored: bool, clip_index: usize, audio_href: String, clip_elapsed_ms: u64 }
     traits: Clone, Debug, PartialEq, StructuralPartialEq

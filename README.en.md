@@ -124,7 +124,6 @@ With the `serde` feature you can save layout settings and positions in a book as
 The saved shape may change between versions of the library, but what an earlier version saved can still be read.
 If the way the library counts the characters of a book changes, a position number can point somewhere else, so for bookmarks that are kept for a long time an EPUB CFI made with `Book::cfi_for_position` is a better choice.
 `cfi`, `notes` and `media_overlay` work without `epub`, so a build with `aozora` and without `epub` still has EPUB CFI.
-`lazy` works only when `epub` is enabled, and without it its functions return `Unsupported`.
 You can run the checking CLI with `cargo run -p hayate-kumihan-cli -- book.epub page.png`.
 The checking CLI enables `full`, so it opens every format.
 

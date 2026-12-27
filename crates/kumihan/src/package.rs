@@ -2,12 +2,12 @@
 //! document, the manifest, the spine, the CSS that sets the writing
 //! direction and the table of contents (nav or NCX).
 //!
-//! [`crate::epub`] (the full opening) and [`crate::lazy`] (the opening that
-//! reads no chapter body) both read the package through the functions here,
-//! so the two always take the same rendition, the same metadata, the same
-//! reading order and the same table of contents from the same archive.
-//! What stays in `epub` is what only the full opening reads: the guide, the
-//! media overlays, fonts and images, and the chapter text itself.
+//! [`crate::epub`] (the full opening) and [`crate::open_info`] (which reads no
+//! chapter body) both read the package through the functions here, so the two
+//! always take the same rendition, the same metadata, the same reading order
+//! and the same table of contents from the same archive. What only the full
+//! opening reads stays in `epub`: the media overlays, fonts and images, and
+//! the chapter text itself.
 
 use std::collections::HashMap;
 use std::io::{Read, Seek};
@@ -250,7 +250,7 @@ impl Manifest {
 
     /// 表紙の項目。`cover-image` を持つ項目のうち書かれた順の最初のもの。
     /// 無ければ、`<meta name="cover" content="id">` が指す項目。
-    /// `epub::open` と `lazy::epub_info` が同じ規則で選ぶための入口。
+    /// `epub::open` と `open_info` が同じ規則で選ぶための入口。
     pub(crate) fn cover_item(&self, cover_meta_id: Option<&str>) -> Option<&ManifestItem> {
         self.values()
             .find(|item| {
@@ -310,8 +310,8 @@ pub(crate) fn is_chapter_media(media: &str) -> bool {
     )
 }
 
-/// The chapters of a spine, with the rules both [`open`] and the lazy
-/// opening share: an `itemref` that names no manifest item is not part of
+/// The chapters of a spine, with the rules both the full opening
+/// and `open_info` share: an `itemref` that names no manifest item is not part of
 /// the reading order and is not counted in `spine_index`; the item's
 /// fallback chain picks the document actually read; XHTML, DTBook, legacy
 /// HTML and SVG documents are chapters, other items (raster images, ...)
@@ -649,8 +649,8 @@ pub(crate) struct Package {
     /// to right when none does.
     pub(crate) progression_declared: bool,
     pub(crate) rendition: Rendition,
-    /// EPUB 2 `<reference>` elements: (type, title, href). Only the full
-    /// opening reads the guide.
+    /// EPUB 2 `<reference>` elements: (type, title, href). `open_info`
+    /// resolves them only with the navigation.
     pub(crate) guide_raw: Vec<(String, String, String)>,
     /// The identifier the package names as its unique one.
     pub(crate) unique_id: Option<String>,

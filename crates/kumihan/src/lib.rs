@@ -101,8 +101,7 @@
 //! `svg` draws SVG images and the SVG in a chapter (the `resvg` crate), and
 //! `regex` searches with regular expressions (the `regex` crate). The modules `cfi`, `notes` and
 //! `media_overlay` work without `epub`, so a build with `aozora` and without `epub`
-//! still has EPUB CFI. The module `lazy` works only with `epub`; without it, its
-//! functions return [`ErrorKind::Unsupported`].
+//! still has EPUB CFI.
 //!
 //! With a feature off, `Format` still has its variant and the functions still
 //! exist: opening such a file is an [`ErrorKind::Unsupported`] error that names
@@ -251,7 +250,6 @@ mod kfx;
 mod kinsoku_table_tests;
 mod latin_book;
 mod layout;
-pub mod lazy;
 #[cfg(test)]
 mod lazy_hyphen_tests;
 mod ligature;
@@ -298,6 +296,8 @@ mod pre_wrap_tests;
 pub mod reading;
 #[cfg(test)]
 mod root_element_tests;
+#[cfg(all(test, feature = "epub"))]
+mod rtl_spread_tests;
 #[cfg(test)]
 mod ruby_overhang_tests;
 pub mod search;
@@ -9319,7 +9319,7 @@ mod coverage_tests {
     /// 公開関数を足したら、ここに加えて同じ入口を通す。
     #[test]
     fn functions_that_read_a_book_start_inside_a_guard() {
-        let sources: [(&str, &str); 23] = [
+        let sources: [(&str, &str); 22] = [
             ("book.rs", include_str!("book.rs")),
             ("html/read.rs", include_str!("html/read.rs")),
             ("search.rs", include_str!("search.rs")),
@@ -9342,7 +9342,6 @@ mod coverage_tests {
             ("aozora/mod.rs", include_str!("aozora/mod.rs")),
             ("aozora/text.rs", include_str!("aozora/text.rs")),
             ("text_decode.rs", include_str!("text_decode.rs")),
-            ("lazy.rs", include_str!("lazy.rs")),
             ("speech.rs", include_str!("speech.rs")),
             ("location.rs", include_str!("location.rs")),
             ("session.rs", include_str!("session.rs")),
@@ -9403,7 +9402,6 @@ mod coverage_tests {
             ("formats/markup.rs", "parse_markup_book"),
             ("aozora/mod.rs", "parse_aozora_text"),
             ("text_decode.rs", "decode_text_bytes"),
-            ("lazy.rs", "load_chapter_xhtml"),
             ("session.rs", "session"),
         ];
         for (file, name) in guarded {

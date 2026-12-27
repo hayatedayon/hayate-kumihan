@@ -124,7 +124,6 @@ feature を足していない形式を開こうとすると、feature の名前�
 保存する形はライブラリの版が上がると変わる場合がありますが、前の版で保存した内容は引き続き読み込めます。
 ライブラリが本の中の文字を数える方法が変わると、位置の番号が指す場所はずれることがあるので、長く残すしおりには `Book::cfi_for_position` で作る EPUB CFI が向いています。
 `cfi`・`notes`・`media_overlay` は `epub` を有効にしなくても使えるので、`aozora` だけを有効にしたビルドでも EPUB CFI があります。
-`lazy` は `epub` を有効にしたときだけ動き、無効なときの関数は `Unsupported` を返します。
 確認用の CLI は、`cargo run -p hayate-kumihan-cli -- book.epub page.png` で動かせます。
 確認用の CLI は `full` を有効にしているので、全部の形式を開けます。
 

@@ -193,7 +193,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | 目次の現在章印 | toc_entry_at | 対応済み |
 | 位置スライダー・残りページ・% | reading_progress＋page_progress_in＋組版キャッシュ | 対応済み |
 | 本文検索 | 正規化・正規表現・ルビの読み含む | 対応済み。章範囲・件数上限・ストリーミング（`search_each`、途中停止可）。`readings` でルビの読みでも探し、当たりの範囲は親の字の全体になる。`fold_kana` はひらがなとカタカナを同じに見る指定で、本文と読みの両方に効く。点だけの読み、`rtc` の第 2 の読み、片方の親の字と別の読みをまたぐ語は探せない。`fold_diacritics` は記号付きの字を基の字と同じに見る指定で、アラビア文字とヘブライ文字の母音記号は付いていなくても当たり、日本語の濁点と半濁点は区別する。`whole_words` は UAX #29 の語の境で始まって終わる当たりだけを返す指定で、漢字とひらがなは 1 字ずつを語と見る。 |
-| 遅延オープン | 対応済み | `open_book_info`（EPUBはcontainer/OPF/navのみ、CBZは目録＋ComicInfoのみ）＋上限付き個別取得 `load_book_resource` |
+| 開かずに読む書誌 | 対応済み | `open_info`（EPUBはcontainer/OPFと表紙、画像のzipは目録・ComicInfo・1ページ目）。`OpenOptions::with_navigation` で目次と章の一覧も返す |
 | 著者役割・表示 | 対応済み | opf:role／refining meta（refines優先・最後優先・不正値は役割除去）、shared-format規則で正規化 |
 | 表示設定（辺別余白・最大行長） | 対応済み | `margin_top`等、`max_line_length`（超過分は両側余白へ）。綴じ側の余白は辺別余白とページの平行移動で広げる |
 | 注ポップアップ | footnotes API | 対応済み |
@@ -274,7 +274,6 @@ EPUB CSSプロファイルと電子書籍で使われるCSSを棚卸しし、
 
 形式の解析器は、形式ごとの Cargo の feature が有効なときだけビルドに入り、無効な形式を開こうとすると、feature の名前を入れた `Unsupported` を返す。
 `cfi`・`notes`・`media_overlay` は `epub` を有効にしなくても使えるので、`aozora` だけを有効にしたビルドでも EPUB CFI がある。
-`lazy` は `epub` を有効にしたときだけ動き、無効なときの関数は `Unsupported` を返す。
 
 | 機能 | 状態 | 備考 |
 | --- | --- | --- |

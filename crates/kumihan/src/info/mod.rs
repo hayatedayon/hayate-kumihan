@@ -19,6 +19,8 @@ mod kfx;
 mod mobi;
 #[cfg(test)]
 mod navigation_tests;
+#[cfg(all(test, feature = "epub"))]
+mod package_tests;
 #[cfg(feature = "pdf")]
 mod pdf;
 #[cfg(test)]
