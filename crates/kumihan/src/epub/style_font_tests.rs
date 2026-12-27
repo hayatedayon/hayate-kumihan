@@ -454,6 +454,27 @@ fn a_font_of_a_single_html_document_written_as_a_data_url_is_registered() {
     assert_eq!(drawn(&engine(), book), [row(0, 'A', S)]);
 }
 
+/// 1 つの HTML の本でも、下げた字体の上限が効く。
+#[cfg(feature = "web")]
+#[test]
+fn a_data_url_font_of_a_single_html_document_past_a_lowered_limit_is_left_out() {
+    let html = format!(
+        "<html><head><style>{}{BK}</style></head><body><p>A</p></body></html>",
+        face("Bk", &data_url(SERIF))
+    );
+    let book = crate::OpenOptions::default()
+        .with_max_total_font_bytes(SERIF.len() as u64 - 1)
+        .open_bytes(html.as_bytes(), crate::formats::Format::Html)
+        .unwrap();
+    assert_eq!(book.font_hrefs().count(), 0);
+    assert_eq!(
+        kinds(&book),
+        [crate::BookWarningKind::LimitReached(
+            crate::Limit::FontBytes
+        )]
+    );
+}
+
 fn kinds(book: &Book) -> Vec<crate::BookWarningKind> {
     book.warnings().iter().map(|w| w.kind).collect()
 }
