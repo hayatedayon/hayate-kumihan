@@ -1,14 +1,12 @@
 //! 字形の輪郭。画素にしないで描く利用者（PDF の書き出し、GPU、印刷）のためのもの。
 
-use swash::scale::outline::Outline;
-use swash::zeno::{Command, PathData as _};
+use std::sync::Arc;
 
-use super::{
-    color_bitmap, has_nothing_to_draw, render_font, scale_glyph, scaler, FontState, Fonts,
-    GlyphError, GlyphKey, Scaled,
-};
+use swash::zeno::Command;
+
+use super::paint::{has_color_layers, plain_outline, PaintKey};
+use super::{drawn_weight, render_font, FontState, Fonts, GlyphError};
 use crate::display::{GlyphPlacement, Point, Rect};
-use crate::GlyphFlags;
 
 /// 1 つの字形の輪郭の命令の上限。本物の字形は、多くても数千。
 const MAX_OUTLINE_COMMANDS: usize = 65_536;
@@ -38,11 +36,19 @@ pub enum PathCommand {
 /// with the nonzero rule, in ems. It does not depend on the font size, so one
 /// outline serves every size of the glyph. Where it goes on the page, and at
 /// what size, is [`GlyphPlacement::outline_transform`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct GlyphOutline {
-    commands: Vec<PathCommand>,
+    commands: Arc<[PathCommand]>,
     min: Point,
     max: Point,
+}
+
+impl PartialEq for GlyphOutline {
+    fn eq(&self, other: &Self) -> bool {
+        self.min == other.min
+            && self.max == other.max
+            && (Arc::ptr_eq(&self.commands, &other.commands) || self.commands == other.commands)
+    }
 }
 
 impl GlyphOutline {
@@ -64,7 +70,7 @@ impl GlyphOutline {
 
     /// 1 em が `em` 単位の swash の命令（上が正）を、em 単位で下が正の列にする。線も曲線も
     /// 無ければ `None`。
-    fn from_commands(
+    pub(super) fn from_commands(
         source: impl IntoIterator<Item = Command>,
         em: f32,
     ) -> Result<Option<Self>, GlyphError> {
@@ -122,7 +128,11 @@ impl GlyphOutline {
             return Err(GlyphError::Failed);
         }
         let Extent { min, max } = extent;
-        Ok(draws.then_some(Self { commands, min, max }))
+        Ok(draws.then(|| Self {
+            commands: commands.into(),
+            min,
+            max,
+        }))
     }
 }
 
@@ -300,37 +310,12 @@ impl Fonts {
         else {
             return Err(GlyphError::Failed);
         };
-        // 1 em を字体の単位の大きさで作ると、丸めの無い座標が取れる。
-        let em = f32::from(font.font_ref().metrics(&[]).units_per_em);
-        if em <= 0.0 {
-            return Err(GlyphError::Failed);
-        }
-        let key = GlyphKey {
-            font_id: glyph.font_id.0,
-            glyph_id: glyph.glyph_id,
-            size_bits: em.to_bits(),
-            weight: glyph.weight.0,
-            flags: GlyphFlags::from_bits_truncate(
-                glyph.flags().bits() | GlyphFlags::DISABLE_HINTING.bits(),
-            ),
-        };
-        let layered = {
-            let mut scaler = scaler(&mut scaling.context, font.font_ref(), &key);
-            scaler.has_color_outlines()
-                && scaler.scale_color_outline_into(key.glyph_id, &mut Outline::new())
-        };
-        if layered || color_bitmap::has_bitmap(font.font.data(), font.index, key.glyph_id) {
+        if has_color_layers(font, glyph.glyph_id) {
             return Err(GlyphError::NoOutline);
         }
-        match scale_glyph(&mut scaling.context, &mut scaling.outline, font, &key) {
-            // 描く命令が無いだけなら、空白のような字形。
-            Some(Scaled::Plain) => {
-                GlyphOutline::from_commands(scaling.outline.path().commands(), em)
-            }
-            Some(Scaled::Layers) => Err(GlyphError::NoOutline),
-            None if has_nothing_to_draw(font, &key) => Ok(None),
-            None => Err(GlyphError::Failed),
-        }
+        let weight = drawn_weight(Some(font), glyph);
+        let key = PaintKey::new(glyph.font_id.0, glyph.glyph_id, weight, glyph.flags());
+        plain_outline(&mut scaling.context, &mut scaling.outline, font, key)
     }
 }
 
@@ -338,7 +323,7 @@ impl Fonts {
 mod tests {
     use super::*;
     use crate::display::DisplayItem;
-    use crate::{Book, Engine, FontId, GlyphImage, LayoutSettings};
+    use crate::{Book, Engine, FontId, GlyphFlags, GlyphImage, LayoutSettings};
 
     const SERIF: &[u8] = include_bytes!("../../tests/fonts/HayateTestSerif.ttf");
     const COLOR: &[u8] = include_bytes!("../../tests/fonts/HayateTestColor.ttf");

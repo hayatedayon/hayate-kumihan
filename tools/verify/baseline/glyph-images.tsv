@@ -130,12 +130,12 @@ G	HayateTestColor/400/upright	13	41.625	400	0	@1	mask 2 35 38x38 1e2d72a830f993e
 G	HayateTestColor/400/upright	13	41.625	400	0	@2	mask 4 69 75x75 b6a7c688153028c9
 G	HayateTestColor/400/upright	14	18	400	0	@1	mask 1 15 16x17 72f99ea5782c455c
 G	HayateTestColor/400/upright	14	18	400	0	@2	mask 3 29 30x31 b9bec6eec51e50ca
-G	HayateTestColor/400/upright	20	18	400	0	@1	color 0 16 18x17 c45845995e24d36a
-G	HayateTestColor/400/upright	20	18	400	0	@2	color 0 32 35x34 70fc94f74c7d62ef
-G	HayateTestColor/400/upright	20	41.625	400	0	@1	color 0 37 41x40 c8d7465f852f6713
-G	HayateTestColor/400/upright	20	41.625	400	0	@2	color 1 72 81x78 41404a2daf498351
-S	1.0	@1	ea51c3bce30dcbbe
-S	1.0	@2	81c6cee34c45aada
+G	HayateTestColor/400/upright	20	18	400	0	@1	color 0 16 18x18 2ffdb1ba2e24e55d
+G	HayateTestColor/400/upright	20	18	400	0	@2	color 0 31 36x34 8c2910aa9d94858c
+G	HayateTestColor/400/upright	20	41.625	400	0	@1	color 0 36 41x40 1d0e51d6ef497ec2
+G	HayateTestColor/400/upright	20	41.625	400	0	@2	color 1 72 81x79 6d4ad09cef7d6fb6
+S	1.0	@1	46f14b44d5868245
+S	1.0	@2	aae6f44a5cfc98f6
 G	HayateTestVariable/400/upright	10	18	100	0	@1	mask 0 16 10x16 7bcdcc212638240c
 G	HayateTestVariable/400/upright	10	18	100	0	@2	mask 0 31 19x32 a2dd5b90fde37cb2
 G	HayateTestVariable/400/upright	10	18	250	0	@1	mask 0 16 10x16 8c8885892b94598c

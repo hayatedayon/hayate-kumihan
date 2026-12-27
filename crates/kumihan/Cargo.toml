@@ -22,11 +22,11 @@ all-features = true
 # 無効な形式も `Format` の変種と関数は残り、開こうとすると `ErrorKind::Unsupported` を
 # 返す。公開の型・関数・欄は feature で変わらない。`serde` はトレイトの実装だけを足す。
 # 既定は、EPUB・コミック（CBZ・CBT）・青空文庫と、SVG・正規表現の検索。
-default = ["epub", "aozora", "comic", "svg", "regex"]
+default = ["epub", "aozora", "comic", "svg", "regex", "color-glyphs"]
 # 全部。
 full = [
     "epub", "comic", "cb7", "aozora", "pdf", "mobi", "kfx", "fb2", "documents", "web",
-    "markup", "svg", "regex", "serde",
+    "markup", "svg", "regex", "serde", "color-glyphs",
 ]
 # EPUB 2・3。
 epub = ["dep:zip", "dep:quick-xml"]
@@ -50,6 +50,8 @@ web = ["dep:zip"]
 markup = []
 # SVG の画像と、章の中の SVG の描画。
 svg = ["dep:resvg", "dep:simplecss"]
+# 色の層の字形（`COLR`）を `glyph_image` で色のまま描く。切ると単色の輪郭を描く。
+color-glyphs = ["dep:tiny-skia"]
 # 検索の正規表現。
 regex = ["dep:regex"]
 # 設定と位置の型に、serde の `Serialize`・`Deserialize` を足す。
@@ -76,6 +78,8 @@ image.workspace = true
 # 外すと SVG の中のラスタ画像は、`data:` のものも含めて何も描かれない（`gif`・`image-webp`・
 # `zune-jpeg` を足すが、どれも `image` の依存として、すでに入っている）。
 resvg = { version = "0.51", default-features = false, features = ["text", "fontdb", "memmap-fonts", "raster-images"], optional = true }
+# 色の層の字形を画素にする。勾配と合成を持つ描き手で、`svg` の resvg が使う物と同じ版。
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"], optional = true }
 # SVG の CSS を、resvg（usvg）と同じ読み方で読んで、解析の前に参照を数える。
 simplecss = { version = "0.2", optional = true }
 flate2 = "1"

@@ -231,6 +231,7 @@ mod font_order;
 mod font_size_tests;
 pub mod fonts;
 pub mod formats;
+pub mod glyph_paint;
 #[cfg(test)]
 mod glyph_position_tests;
 #[cfg(test)]
@@ -618,6 +619,7 @@ pub use fonts::{
     GlyphOutline, LayoutEnvironmentKey, PathCommand,
 };
 pub use formats::Format;
+pub use glyph_paint::{GlyphPaint, GlyphPaintStep};
 pub use info::{open_info, open_info_reader, BookInfo, Protection};
 
 // Named by the types above. They can be written from the root, but the front
@@ -638,6 +640,11 @@ pub use display::{
 };
 #[doc(no_inline)]
 pub use fixed_layout::{FixedPagePlacement, FixedSpread};
+#[doc(no_inline)]
+pub use glyph_paint::{
+    ColorStop, GlyphBrush, GlyphComposite, GlyphPaintFeatures, GradientSpread, LinearBrush,
+    PaintColor, PorterDuff, RadialBrush, SweepBrush,
+};
 #[doc(no_inline)]
 pub use reading::{PageProgress, SpreadDirection};
 #[doc(no_inline)]
@@ -2663,6 +2670,7 @@ impl Engine {
     /// fonts that open books borrow, and the glyph images that renderers drew.
     pub fn stats(&self) -> EngineStats {
         let (glyph_cache_images, glyph_cache_bytes) = self.fonts.glyph_cache_size();
+        let (reduced_color_glyphs, refused_color_glyphs) = self.fonts.color_glyph_limits();
         let (user_fonts, book_fonts) = {
             let state = self.fonts.lock();
             (state.loaded_fonts.len(), state.book_fonts.len())
@@ -2672,6 +2680,8 @@ impl Engine {
             book_fonts,
             glyph_cache_images,
             glyph_cache_bytes,
+            reduced_color_glyphs,
+            refused_color_glyphs,
         }
     }
 

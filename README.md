@@ -94,6 +94,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 返る画素は頼んだ大きさより小さいことがあるので、返った大きさを読んでください。
 字を画素ではなく道形で描く描画器は、`Fonts::glyph_outline` で字形の輪郭を取り、`GlyphPlacement::outline_transform` でページの位置へ移して塗ります。
 色の層や画像でできた字形には輪郭が無く `GlyphError::NoOutline` が返るので、`Fonts::glyph_image` の画素で描いてください。
+色の層の字形も道と塗りで描くときは、`Fonts::glyph_paint` が返す切り抜きと塗りの手順を使い、`GlyphPlacement::paint_transform` でページの位置へ移してください。
 参照の描画器は画素を覚えるので、本を閉じるときは `clear_image_cache` で空にできます。
 次のページの画像は、`preload` を呼ぶと描画の前に作れます。
 描画を待たせずに別のスレッドで作るときは、`plan_preload`、`PreloadPlan::decode`、`keep_preloaded` の順に呼びます。
@@ -111,6 +112,9 @@ CSS の `image-rendering` で `pixelated` か `crisp-edges` を指定した画�
 使えるフォントのどれにも無い字がある章は、`warnings` の `GlyphsMissing` で分かります。
 本を開く前に、OS と利用者のフォントに字があるかを確かめるには、`Engine::covers` を使います。
 形式ごとに Cargo の feature があり、既定で有効なのは、EPUB の `epub`、青空文庫のテキストと `.zip` の見分けの `aozora`、コミックの CBZ と CBT の `comic`、SVG の `svg`、検索の正規表現の `regex` です。
+色の層の字形（`COLR` の版 0）を `glyph_image` が色のまま描く `color-glyphs` の feature は、既定で有効です。
+この feature を切ると、色の層の字形は単色の輪郭で描き、輪郭の無い字形は描けません。
+`color-glyphs` は描画に `tiny-skia` を使うので、`svg` を切っても、この feature が有効なら `tiny-skia` が依存に入ります。
 MOBI の `mobi`・KFX の `kfx`・FB2 の `fb2`・PDF の `pdf`・CB7 の `cb7`・DOCX などの `documents`・HTML のファイルなどの `web`・Markdown などの `markup` は、`Cargo.toml` の `features` に足すと開けるようになり、`full` を足すと全部の形式を開けます。
 feature を足していない形式を開こうとすると、feature の名前が入った、対応していない形式のエラー（`ErrorKind::Unsupported`）になります。
 組版の設定や本の中の位置は、`serde` の feature を有効にすると、JSON などで保存して読み込めます。

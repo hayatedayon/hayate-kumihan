@@ -19,4 +19,12 @@ pub struct EngineStats {
     /// image). At most 64 MiB, with the oldest forgotten first.
     /// [`Fonts::clear_glyph_cache`](crate::fonts::Fonts::clear_glyph_cache) empties it.
     pub glyph_cache_bytes: usize,
+    /// How many times a glyph of colour layers was over a limit and was reduced
+    /// to its one-colour outline, since the engine was made. A glyph given from
+    /// the glyph caches is not counted again; one that is drawn or built again
+    /// (another size or colour, or after the caches are cleared) is.
+    pub reduced_color_glyphs: usize,
+    /// How many times such a glyph had no one-colour outline either, and could
+    /// not be drawn.
+    pub refused_color_glyphs: usize,
 }

@@ -14,7 +14,8 @@ categories = ["rendering", "graphics"]
 include = ["/src/**", "/LICENSE"]
 
 [dependencies]
-hayate-kumihan = { workspace = true }
+# 色の層の字形を色のまま描く。tiny-skia はこのクレートも使うので、増える物は無い。
+hayate-kumihan = { workspace = true, features = ["color-glyphs"] }
 tiny-skia.workspace = true
 
 [dev-dependencies]

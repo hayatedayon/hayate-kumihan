@@ -13,13 +13,16 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use swash::scale::image::Content as SwashContent;
 use swash::scale::outline::Outline;
-use swash::scale::{Render, ScaleContext, Source, StrikeWith};
-use swash::zeno::{Command, Format, Mask, Origin, PathData, Scratch, Transform, Vector};
+use swash::scale::{ScaleContext, Source, StrikeWith};
+use swash::zeno::{Command, Format, Mask, Origin, PathData, Scratch, Transform};
 
 mod cblc;
 mod color_bitmap;
+#[cfg(feature = "color-glyphs")]
+mod draw;
 mod generic;
 mod outline;
+mod paint;
 mod system;
 
 pub use outline::{GlyphOutline, PathCommand};
@@ -319,8 +322,8 @@ impl GlyphImage {
     }
 
     /// The pixels: `width * height` bytes for `Mask` and
-    /// `width * height * 4` bytes (RGBA) for `Color`, row by row from the
-    /// top.
+    /// `width * height * 4` bytes (RGBA, not premultiplied by alpha) for
+    /// `Color`, row by row from the top.
     pub fn data(&self) -> &[u8] {
         &self.data
     }
@@ -595,6 +598,7 @@ impl Drop for UserFontHold {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
             state.glyphs.forget_fonts(&self.ids);
+            state.paints.forget_fonts(&self.ids);
             for id in &self.ids {
                 state.retired.remove(id);
             }
@@ -631,6 +635,8 @@ pub(crate) struct FontState {
     /// database is not remembered. Forgotten with the glyph images of the face.
     render_fonts: HashMap<fontdb::ID, Option<RenderFont>>,
     glyphs: GlyphCache,
+    /// 色の字形の手順の覚え。
+    paints: paint::PaintCache,
 }
 
 impl FontState {
@@ -652,7 +658,7 @@ struct Scaling {
 }
 
 /// What a glyph image is looked up by: the face, the glyph, the size in device pixels (as bits),
-/// the weight and the flags. Two glyphs with the same key are drawn the same.
+/// the weight, the flags and, for a glyph drawn with it, the colour of the text. Two glyphs with the same key are drawn the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct GlyphKey {
     font_id: fontdb::ID,
@@ -660,6 +666,8 @@ pub(crate) struct GlyphKey {
     size_bits: u32,
     weight: u16,
     flags: GlyphFlags,
+    /// 字の色で絵が変わる字形だけ `Some`。ほかの字形は、どの色の字も同じ 1 つの絵。
+    foreground: Option<[u8; 4]>,
 }
 
 /// A face as swash needs it: the loaded face (it keeps the bytes), the offset of the face in them
@@ -670,6 +678,8 @@ struct RenderFont {
     index: u32,
     offset: u32,
     key: swash::CacheKey,
+    /// `COLR` の表があるか。無い字体では、色の層を探さない。
+    colr: bool,
 }
 
 impl RenderFont {
@@ -677,11 +687,14 @@ impl RenderFont {
         let (font, index) = loaded_face(system, id)?;
         let font_ref = swash::FontRef::from_index(font.data(), index as usize)?;
         let (offset, key) = (font_ref.offset, font_ref.key);
+        let colr = skrifa::FontRef::from_index(font.data(), index)
+            .is_ok_and(|face| skrifa::raw::TableProvider::colr(&face).is_ok());
         Some(Self {
             font,
             index,
             offset,
             key,
+            colr,
         })
     }
 
@@ -1080,6 +1093,79 @@ fn fake_italic() -> Transform {
     }
 }
 
+/// 色の層の字形を、手順から描く。上限を超える字形は、単色の輪郭の絵にする。字の色を使う字形は、
+/// `key` に色を入れる。
+#[cfg(feature = "color-glyphs")]
+fn draw_layers(
+    scaling: &mut Scaling,
+    png_cache: &mut color_bitmap::PngCache,
+    paints: &mut paint::PaintCache,
+    font: &RenderFont,
+    key: &mut GlyphKey,
+    color: crate::Color,
+    scale: f32,
+) -> Drawing {
+    use crate::glyph_paint::GlyphPaintFeatures;
+
+    let paint_key = paint::PaintKey::of(key);
+    let painted = paint::color_paint(
+        &mut scaling.context,
+        &mut scaling.outline,
+        paints,
+        font,
+        paint_key,
+    )?;
+    let Some(painted) = painted else {
+        return Ok(None);
+    };
+    if painted.features().contains(GlyphPaintFeatures::REDUCED) {
+        return draw_glyph(scaling, png_cache, font, key, scale);
+    }
+    if painted.uses_foreground() {
+        paints.foreground.insert(paint_key);
+        key.foreground = Some(color.to_array());
+    }
+    match draw::render(&painted, f32::from_bits(key.size_bits), color) {
+        Ok(drawn) => Ok(drawn.map(|drawn| GlyphImage {
+            kind: GlyphImageKind::Color,
+            left: drawn.left,
+            top: drawn.top,
+            width: drawn.width,
+            height: drawn.height,
+            data: drawn.data.into(),
+            scale_bits: scale.to_bits(),
+        })),
+        Err(draw::OverLimit) => {
+            // 単色の絵は字の色に依らないので、色なしの鍵で覚える。
+            key.foreground = None;
+            let plain = draw_glyph(scaling, png_cache, font, key, scale);
+            if matches!(plain, Ok(Some(_))) {
+                paints.reduced += 1;
+                plain
+            } else {
+                paints.refused += 1;
+                Err(GlyphError::TooLarge)
+            }
+        }
+    }
+}
+
+/// 太さは、面が実際に使う値にそろえる。太さの軸の無い面は、求めた太さによらず同じ絵なので 0、
+/// 軸のある面は、軸の範囲に収めた値。別の太さを求めた同じ絵を、太さの数だけ覚えない。
+fn drawn_weight(font: Option<&RenderFont>, glyph: &GlyphPlacement) -> u16 {
+    match font.and_then(|font| font.font.weight_axis()) {
+        None => 0,
+        Some((low, high)) => {
+            let (low, high) = (low.ceil() as u16, high.floor() as u16);
+            if low <= high {
+                glyph.weight.0.clamp(low, high)
+            } else {
+                glyph.weight.0
+            }
+        }
+    }
+}
+
 /// Draw the glyph of `key`: its image, `Ok(None)` when it has nothing to
 /// draw, or why it cannot be drawn.
 fn draw_glyph(
@@ -1247,11 +1333,12 @@ fn scale_glyph(
     Some(scaled)
 }
 
-/// 字形を描く。最初のパレットの色の輪郭、最も合う大きさの色のビットマップ、輪郭の順に試す。
+/// 字形を描く。最も合う大きさの色のビットマップ、輪郭の順に試す（色の層の字形は、先に
+/// `draw_layers` が手順から描く）。
 ///
 /// 色のビットマップは swash に描かせず、[`color_bitmap`] で読み、大きさを決め、確保する前に断る
 /// （字体は、運ぶときは小さく拡大すると大きいビットマップを持てるし、実際より小さいと言い張る
-/// こともできる）。swash が描くのは色の輪郭だけ。単色の輪郭は、大きさを確かめたときの物を塗る
+/// こともできる）。単色の輪郭は、大きさを確かめたときの物を塗る
 /// （縮尺とヒンティングを 2 回しない）。
 fn render_image(
     scaling: &mut Scaling,
@@ -1260,25 +1347,6 @@ fn render_image(
     key: &GlyphKey,
     scaled: Option<Scaled>,
 ) -> Rendering {
-    let first = {
-        let mut scaler = scaler(&mut scaling.context, font.font_ref(), key);
-        if scaler.has_color_outlines() {
-            Render::new(&[Source::ColorOutline(0)])
-                .format(Format::Alpha)
-                .offset(Vector::new(0.0, 0.0))
-                .transform(
-                    key.flags
-                        .contains(GlyphFlags::FAKE_ITALIC)
-                        .then(fake_italic),
-                )
-                .render(&mut scaler, key.glyph_id)
-        } else {
-            None
-        }
-    };
-    if let Some(image) = first {
-        return Rendering::Image(image);
-    }
     match color_bitmap::render(
         key.font_id,
         font.font.data(),
@@ -1437,6 +1505,7 @@ impl Fonts {
                 scaling: Scaling::default(),
                 render_fonts: HashMap::new(),
                 glyphs: GlyphCache::new(),
+                paints: paint::PaintCache::default(),
             })),
         }
     }
@@ -1527,6 +1596,7 @@ impl Fonts {
             stale_workers = state.layout_workers.take();
             state.generation += 1;
             state.glyphs.forget_fonts(&ids);
+            state.paints.forget_fonts(&ids);
             for id in &ids {
                 state.render_fonts.remove(id);
             }
@@ -1685,6 +1755,7 @@ impl Fonts {
                     }
                     old_system = Some(std::mem::replace(&mut state.system, system));
                     state.glyphs.forget_fonts(&gone_ids);
+                    state.paints.forget_fonts(&gone_ids);
                     for id in &gone_ids {
                         state.render_fonts.remove(id);
                     }
@@ -1789,6 +1860,15 @@ impl Fonts {
     /// the device is over 16,384 px, or the font could not draw it. A
     /// renderer skips a glyph that has no image.
     ///
+    /// A glyph of colour layers (the `COLR` table, version 0) is drawn in
+    /// colour, in the first palette of the font, from the steps that
+    /// [`Fonts::glyph_paint`] gives; a layer in the colour of the text takes
+    /// the [colour](GlyphPlacement::color) of the glyph. When it has too many
+    /// layers or would take too much painting, or when the `color-glyphs`
+    /// feature is off, its one-colour outline is drawn as a mask instead, and
+    /// a glyph without one is a [`GlyphError`].
+    /// These glyphs are not hinted: their steps are the same at every size.
+    ///
     /// A glyph that a colour bitmap font (`sbix`, or `CBLC` and `CBDT`) holds as a PNG is drawn from that
     /// PNG. It gets no image, and its outline is not drawn in its place, when the PNG says it is more
     /// than 2,048 pixels on a side or more than 4 Mpx, when the PNG is too short to hold the pixels
@@ -1827,30 +1907,26 @@ impl Fonts {
             scaling,
             render_fonts,
             glyphs,
+            paints,
             ..
         } = &mut *state;
-        // 太さは、面が実際に使う値にそろえる。太さの軸の無い面は、求めた太さによらず同じ絵なので 0、
-        // 軸のある面は、軸の範囲に収めた値。別の太さを求めた同じ絵を、太さの数だけ覚えない。
         let font = render_font(system, render_fonts, held.as_deref(), glyph.font_id.0)?;
-        let axis = font.and_then(|font| font.font.weight_axis());
-        let weight = match axis {
-            None => 0,
-            Some((low, high)) => {
-                let (low, high) = (low.ceil() as u16, high.floor() as u16);
-                if low <= high {
-                    glyph.weight.0.clamp(low, high)
-                } else {
-                    glyph.weight.0
-                }
-            }
-        };
-        let key = GlyphKey {
+        let weight = drawn_weight(font, glyph);
+        #[cfg_attr(not(feature = "color-glyphs"), allow(unused_mut))]
+        let mut key = GlyphKey {
             font_id: glyph.font_id.0,
             glyph_id: glyph.glyph_id,
             size_bits: device_size.to_bits(),
             weight,
             flags: glyph.flags(),
+            foreground: None,
         };
+        if !paints.foreground.is_empty()
+            && paints.foreground.contains(&paint::PaintKey::of(&key))
+            && !glyphs.images.contains_key(&key)
+        {
+            key.foreground = Some(glyph.color().to_array());
+        }
         if let Some(drawing) = glyphs.images.get(&key) {
             return drawing.clone().map(|image| {
                 image.map(|image| GlyphImage {
@@ -1866,6 +1942,16 @@ impl Fonts {
         // points; a colour bitmap sizes itself before it is decoded.
         let drawing = match font {
             None => Err(GlyphError::Failed),
+            #[cfg(feature = "color-glyphs")]
+            Some(font) if paint::has_color_layers(font, key.glyph_id) => draw_layers(
+                scaling,
+                &mut glyphs.png,
+                paints,
+                font,
+                &mut key,
+                glyph.color(),
+                scale,
+            ),
             Some(font) => draw_glyph(scaling, &mut glyphs.png, font, &key, scale),
         };
         glyphs.insert(key, drawing.clone());
@@ -1886,7 +1972,9 @@ impl Fonts {
     /// [`EngineStats::glyph_cache_images`]: crate::EngineStats::glyph_cache_images
     /// [`EngineStats::glyph_cache_bytes`]: crate::EngineStats::glyph_cache_bytes
     pub fn clear_glyph_cache(&self) {
-        self.lock().glyphs.clear();
+        let mut state = self.lock();
+        state.glyphs.clear();
+        state.paints.clear();
     }
 
     /// How many glyph images are remembered and how many bytes they take
@@ -1896,6 +1984,12 @@ impl Fonts {
     pub(crate) fn glyph_cache_size(&self) -> (usize, usize) {
         let state = self.lock();
         (state.glyphs.order.len(), state.glyphs.bytes)
+    }
+
+    /// 上限を超えて単色にした色の字形の数と、単色でも出せなかった数。
+    pub(crate) fn color_glyph_limits(&self) -> (usize, usize) {
+        let state = self.lock();
+        (state.paints.reduced, state.paints.refused)
     }
 }
 
@@ -2132,6 +2226,7 @@ mod tests {
             size_bits: 20.0f32.to_bits(),
             weight: 400,
             flags: GlyphFlags::empty(),
+            foreground: None,
         }
     }
 
@@ -2187,6 +2282,8 @@ mod tests {
     fn an_outline_is_filled_as_swash_renders_it() {
         use crate::display::DisplayItem;
         use crate::{Book, Engine, LayoutSettings};
+        use swash::scale::Render;
+        use swash::zeno::Vector;
         let cases: [(&str, &[u8]); 4] = [
             (
                 "HayateTestSerif",
@@ -2240,6 +2337,7 @@ mod tests {
                         size_bits: size.to_bits(),
                         weight: g.weight.0,
                         flags,
+                        foreground: None,
                     };
                     // その字を実際に持つ面から描く。
                     let data = engine.fonts().font_data(g.font_id).expect("a face");

@@ -1,6 +1,13 @@
 """Build the fonts that the glyph-image tests draw with.
 
   HayateTestColor.ttf     U+1F600 is a colour glyph (COLR v0, two layers, CPAL).
+  HayateTestColorLayers.ttf  Colour glyphs (COLR v0) at the edges, each with the star as its own outline
+                          unless said: U+1F600 has a layer in the colour of the text (0xFFFF), U+1F601
+                          1025 layers, U+1F602 1025 layers and no outline of its own, U+1F603 one layer
+                          that is blank (and no outline), U+1F604 100 layers (more painting than a glyph
+                          gets), U+1F605 1024 layers, U+1F606 a blank layer over an outline of its
+                          own, U+1F607 a layer record that points past the layers, over an outline
+                          of its own, U+1F608 one opaque layer.
   HayateTestVariable.ttf  A variable font with a `wght` axis (100 to 900, default 400);
                           the heavier the weight, the wider and the lower the glyphs.
   HayateTestBitmap.ttf    Colour bitmap glyphs (sbix, PNG): U+1F600 is a bitmap of 255 x 255
@@ -70,8 +77,8 @@ the family name, the glyph set and the tables below differ.
 The fonts are written to a temporary folder first and moved to the output folder at the end.
 A font that is already in the output folder is never overwritten: the script stops before it
 builds anything. Name the fonts to build (color, variable, bitmap, cbdt, hinted, bitmap-dupe,
-cbdt-ihdr, cbdt-depth, cbdt-index, bitmap-png, bitmap-big, cbdt-wide, cff, collection, bomb, bomb-variable, bomb-small, bang, ivs, indic, notdef)
-to build only those; without names it builds all twenty-one.
+cbdt-ihdr, cbdt-depth, cbdt-index, bitmap-png, bitmap-big, cbdt-wide, cff, collection, bomb, bomb-variable, bomb-small, bang, ivs, indic, notdef, color-layers)
+to build only those; without names it builds all twenty-two.
 
 fontTools 4.61.1 built the fonts in the repository (a rebuild does not give the same bytes:
 fontTools writes the time into `head`; the tests compare pixels, not bytes).
@@ -79,7 +86,7 @@ fontTools writes the time into `head`; the tests compare pixels, not bytes).
 Usage (needs fontTools):
   python3 -I build_render.py HayateTestSerif.ttf OUTDIR [color] [variable] [bitmap] [cbdt] [hinted]
                           [bitmap-dupe] [cbdt-ihdr] [cbdt-depth] [cbdt-index] [bitmap-png]
-                          [bitmap-big] [cbdt-wide] [cff] [collection] [bomb] [bomb-variable] [bomb-small] [bang] [ivs] [indic] [notdef]
+                          [bitmap-big] [cbdt-wide] [cff] [collection] [bomb] [bomb-variable] [bomb-small] [bang] [ivs] [indic] [notdef] [color-layers]
 """
 import copy
 import os
@@ -102,6 +109,7 @@ from fontTools.varLib import build as build_variable
 src, final_dir = sys.argv[1], sys.argv[2]
 NAMES = {
     "color": "HayateTestColor.ttf",
+    "color-layers": "HayateTestColorLayers.ttf",
     "variable": "HayateTestVariable.ttf",
     "bitmap": "HayateTestBitmap.ttf",
     "cbdt": "HayateTestCbdt.ttf",
@@ -194,6 +202,68 @@ def color():
     font["CPAL"] = buildCPAL([[(0.9, 0.2, 0.1, 1.0), (0.1, 0.3, 0.9, 0.8)]])
     rename(font, "HayateTestColor")
     font.save(os.path.join(outdir, "HayateTestColor.ttf"))
+
+
+def color_layers():
+    from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
+    from fontTools.ttLib.tables._g_l_y_f import Glyph
+
+    font = cut(TEXT)
+    cmap = font.getBestCmap()
+    circle, star, space = cmap[0x25CB], cmap[0x2605], cmap[0x20]
+    glyf = font["glyf"]
+    names = ["fg", "over", "overblank", "blank", "heavy", "full", "blankown", "broken", "single"]
+    order = font.getGlyphOrder() + names
+    font.setGlyphOrder(order)
+    for name in names:
+        if name in ("overblank", "blank"):
+            glyf[name] = Glyph()
+            font["hmtx"].metrics[name] = (1000, 0)
+        else:
+            glyf[name] = copy.deepcopy(glyf[star])
+            font["hmtx"].metrics[name] = font["hmtx"].metrics[star]
+        if "vmtx" in font:
+            font["vmtx"].metrics[name] = font["vmtx"].metrics[star]
+    font["maxp"].numGlyphs = len(order)
+    wide = CmapSubtable.newSubtable(12)
+    wide.platformID, wide.platEncID, wide.language = 3, 10, 0
+    wide.cmap = dict(cmap)
+    for i, name in enumerate(names):
+        wide.cmap[0x1F600 + i] = name
+    font["cmap"].tables = [wide]
+    font["COLR"] = buildCOLR(
+        {
+            "fg": [(circle, 0xFFFF), (star, 0)],
+            "over": [(circle, 0)] * 1025,
+            "overblank": [(circle, 0)] * 1025,
+            "blank": [(space, 0)],
+            "heavy": [(circle, 0)] * 100,
+            "full": [(circle, 0)] * 1024,
+            "blankown": [(space, 0)],
+            "broken": [(circle, 0)],
+            "single": [(circle, 0)],
+        },
+        version=0,
+    )
+    font["CPAL"] = buildCPAL([[(0.9, 0.2, 0.1, 1.0)]])
+    rename(font, "HayateTestColorLayers")
+    font.save(os.path.join(outdir, "HayateTestColorLayers.ttf"))
+    # fontTools only writes layer records that exist, so the last glyph's count is changed in
+    # the saved file.
+    path = os.path.join(outdir, "HayateTestColorLayers.ttf")
+    saved = TTFont(path)
+    gid = order.index("broken")
+    table = saved.reader.tables["COLR"].offset
+    saved.close()
+    with open(path, "rb") as f:
+        data = bytearray(f.read())
+    count, records = struct.unpack_from(">HI", data, table + 2)
+    for i in range(count):
+        at = table + records + 6 * i
+        if struct.unpack_from(">H", data, at)[0] == gid:
+            struct.pack_into(">H", data, at + 4, 60000)
+    with open(path, "wb") as f:
+        f.write(data)
 
 
 def variable():
@@ -826,6 +896,7 @@ def indic():
 
 BUILDERS = {
     "color": color,
+    "color-layers": color_layers,
     "variable": variable,
     "bitmap": bitmap,
     "cbdt": cbdt,

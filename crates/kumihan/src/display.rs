@@ -2498,13 +2498,24 @@ impl GlyphPlacement {
     /// [effects](GlyphPlacement::effects), such as a CSS `transform`, apply on
     /// top of it.
     pub fn outline_transform(&self, outline: &crate::GlyphOutline) -> Transform {
+        self.em_transform(outline.bounds())
+    }
+
+    /// Where the steps of the glyph (from [`crate::Fonts::glyph_paint`]) go on
+    /// the page: the transform from their coordinates (ems) to page units. It
+    /// places them as [`GlyphPlacement::outline_transform`] places an outline.
+    pub fn paint_transform(&self, paint: &crate::GlyphPaint) -> Transform {
+        self.em_transform(paint.bounds())
+    }
+
+    /// 墨の範囲が `ink`（em 単位）の字形を、ページに置く変換。
+    fn em_transform(&self, ink: Rect) -> Transform {
         let [right, down] = self.offset.map(|units| f32::from(units) / 64.0);
         let size = self.font_size;
         if !self.rotate_cw() {
             let baseline = self.y + size * BASELINE_RATIO;
             return Transform([size, 0.0, 0.0, size, self.x + right, baseline + down]);
         }
-        let ink = outline.bounds();
         let (left, top) = (ink.x * size, ink.y * size);
         let (end, bottom) = (left + ink.width * size, top + ink.height * size);
         // `image_position` の横倒しと同じ置き方を、画像の代わりに輪郭の範囲で求める。

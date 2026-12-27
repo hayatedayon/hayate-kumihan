@@ -94,6 +94,7 @@ If you write your own renderer, make the pixels of an SVG by passing the size on
 The pixels you get may be smaller than the size you asked for, so read their width and height.
 A renderer that draws characters as paths instead of pixels gets the outline of a glyph from `Fonts::glyph_outline` and fills it where `GlyphPlacement::outline_transform` puts it on the page.
 A glyph made of colour layers or a bitmap has no outline and gives `GlyphError::NoOutline`, so draw it with the pixels of `Fonts::glyph_image`.
+To draw colour-layer glyphs with paths and fills too, take the clip and fill steps from `Fonts::glyph_paint` and put them on the page with `GlyphPlacement::paint_transform`.
 The reference renderer keeps the pixels; empty them with `clear_image_cache` when you close a book.
 Call `preload` to make the images of the next page before it is drawn.
 To make them on another thread without making the drawing wait, call `plan_preload`, `PreloadPlan::decode` and `keep_preloaded` in turn.
@@ -111,6 +112,9 @@ In an environment with no fonts at all, it skips typesetting and `layout` return
 A chapter with characters that no usable font has is reported as `GlyphsMissing` in `warnings`.
 To check before opening a book whether the fonts of the OS and those you added have the characters, use `Engine::covers`.
 Each format has its own Cargo feature, and the features enabled by default are `epub` for EPUB, `aozora` for Aozora Bunko text and telling a `.zip` apart, `comic` for CBZ and CBT comics, `svg` for SVG, and `regex` for regular-expression search.
+The `color-glyphs` feature, with which `glyph_image` draws colour-layer glyphs (`COLR` version 0) in colour, is enabled by default.
+Without this feature, a colour-layer glyph is drawn from its one-colour outline, and a glyph without an outline cannot be drawn.
+`color-glyphs` draws with `tiny-skia`, so `tiny-skia` is a dependency while this feature is enabled, even with `svg` turned off.
 You can open MOBI (`mobi`), KFX (`kfx`), FB2 (`fb2`), PDF (`pdf`), CB7 (`cb7`), DOCX and the like (`documents`), HTML files and the like (`web`), and Markdown and the like (`markup`) by adding the feature to `features` in `Cargo.toml`, and you can open every format by adding `full`.
 If you try to open a format whose feature is not enabled, you get an unsupported-format error (`ErrorKind::Unsupported`) that names the feature.
 With the `serde` feature you can save layout settings and positions in a book as JSON or the like, and read them back.
