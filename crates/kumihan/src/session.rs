@@ -1149,7 +1149,8 @@ impl BookSession {
     /// 控えを捨てる。
     fn hidden_shared(&mut self, settings: &LayoutSettings) -> layout::RunShared {
         self.refresh_hidden_key(settings);
-        let shared = layout::RunShared::for_call(None).with_ceilings(self.ceilings);
+        let shared = layout::RunShared::for_call(None, self.fonts.dictionaries())
+            .with_ceilings(self.ceilings);
         let sheet = self
             .hidden_sheet
             .get_or_insert_with(|| shared.book_sheet(&self.book, settings));
@@ -1191,8 +1192,9 @@ impl BookSession {
             return Ok(Arc::clone(known));
         }
         let ceilings = self.ceilings;
+        let dictionaries = self.fonts.dictionaries();
         let book = &self.book;
-        let shared = layout::RunShared::for_call(None).with_ceilings(ceilings);
+        let shared = layout::RunShared::for_call(None, dictionaries).with_ceilings(ceilings);
         let sheet = self
             .hidden_sheet
             .get_or_insert_with(|| shared.book_sheet(book, settings));
@@ -1294,7 +1296,7 @@ impl BookSession {
             .filter(|chapter| settings.non_linear.includes_linear(chapter.linear()))
             .map(|chapter| chapter.index())
             .collect();
-        let shared = &layout::RunShared::for_call(control.token())
+        let shared = &layout::RunShared::for_call(control.token(), self.fonts.dictionaries())
             .with_ceilings(self.ceilings)
             .with_anchors(Arc::clone(&self.anchors))
             .whole_book();
@@ -1643,9 +1645,10 @@ impl BookSession {
     ) -> Result<Layout> {
         self.catch_panic(stringify!(layout_chapter), |session| {
             let settings = settings.checked()?;
-            let shared = &layout::RunShared::for_call(control.token())
-                .with_ceilings(session.ceilings)
-                .with_anchors(Arc::clone(&session.anchors));
+            let shared =
+                &layout::RunShared::for_call(control.token(), session.fonts.dictionaries())
+                    .with_ceilings(session.ceilings)
+                    .with_anchors(Arc::clone(&session.anchors));
             let held = session.fonts.user_font_holds();
             let laid_out = session.layout_chapter_unguarded(chapter_index, &settings, shared)?;
             control.report(1, 1, chapter_index);
@@ -1999,10 +2002,11 @@ impl BookSession {
                 page_settings.font_size = settings.font_size * margin_scale;
                 page_settings.line_pitch = settings.line_pitch.map(|v| v * margin_scale);
                 page_settings.letter_spacing = settings.letter_spacing * margin_scale;
-                let shared = &layout::RunShared::for_call(control.token())
-                    .with_ceilings(self.ceilings)
-                    .with_anchors(Arc::clone(&self.anchors))
-                    .first_page_only();
+                let shared =
+                    &layout::RunShared::for_call(control.token(), self.fonts.dictionaries())
+                        .with_ceilings(self.ceilings)
+                        .with_anchors(Arc::clone(&self.anchors))
+                        .first_page_only();
                 let chapter = self.layout_chapter_unguarded(
                     chapter_index,
                     &page_settings.checked()?,
@@ -2043,7 +2047,7 @@ impl BookSession {
             page_settings.writing_mode = None;
             page_settings.hyphenation = LayoutSettings::default().hyphenation;
             // 公開の `layout_chapter` を呼ぶと、本の字体の知らせがページごとに重なる。
-            let shared = &layout::RunShared::for_call(control.token())
+            let shared = &layout::RunShared::for_call(control.token(), self.fonts.dictionaries())
                 .with_ceilings(self.ceilings)
                 .with_anchors(Arc::clone(&self.anchors))
                 .on_paper();
@@ -2227,7 +2231,8 @@ impl BookSession {
         mode: ScrollMode,
         cancel: Option<&CancelToken>,
     ) -> Result<LaidPage> {
-        let shared = &layout::RunShared::for_call(cancel)
+        let dictionaries = self.fonts.dictionaries();
+        let shared = &layout::RunShared::for_call(cancel, Arc::clone(&dictionaries))
             .with_ceilings(self.ceilings)
             .with_anchors(Arc::clone(&self.anchors));
         let vertical = match settings.writing_mode {
@@ -2237,7 +2242,7 @@ impl BookSession {
         };
         let (screen, sheet) = layout::screen_geometry(&self.book, settings, vertical, shared);
         if mode == ScrollMode::Stacked {
-            let shared = &layout::RunShared::for_call(cancel)
+            let shared = &layout::RunShared::for_call(cancel, Arc::clone(&dictionaries))
                 .with_ceilings(self.ceilings)
                 .with_anchors(Arc::clone(&self.anchors))
                 .with_stylesheet(sheet)
@@ -2265,7 +2270,7 @@ impl BookSession {
             strip.page_height = 2_000_000.0;
         }
         // 本の CSS が指定できる字の大きさは、帯でなく元のページで決める。
-        let shared = &layout::RunShared::for_call(cancel)
+        let shared = &layout::RunShared::for_call(cancel, dictionaries)
             .with_ceilings(self.ceilings)
             .with_anchors(Arc::clone(&self.anchors))
             .with_font_size_cap(settings.page_width.max(settings.page_height))
@@ -2631,7 +2636,11 @@ mod tests {
 
     const TEST_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
     /// `the_key_is_a_fixed_number` が求める値。
+    #[cfg(feature = "hyphenation-en")]
     const FIXED_KEY: u64 = 0x510e_be7e_7661_fe2e;
+    /// 同梱の英語の型を切ったときの値。
+    #[cfg(not(feature = "hyphenation-en"))]
+    const FIXED_KEY: u64 = 0xe07c_548e_ba1a_d04b;
 
     /// テスト用の字体を、字の幅を `percent` % にし、家族名を `family`（15 文字）に変えて作る。
     /// 同じ家族名で幅の違う 2 つの字体は、家族名だけで引くと取り違える。
@@ -5338,7 +5347,7 @@ mod tests {
         // 章ごとの入口は `session_layout` の引っかけを通らないので、守りの入口に直接つなぐ。
         let result = session.catch_panic("probe", |session| {
             crate::book::fault::check("session_layout");
-            let shared = &layout::RunShared::for_call(None);
+            let shared = &layout::RunShared::for_call(None, Default::default());
             session.layout_chapter_unguarded(0, &settings(), shared)
         });
         let (key, _) = result.unwrap();
@@ -6296,7 +6305,7 @@ mod tests {
         let session = engine.session(book).unwrap();
         let token = CancelToken::new();
         token.cancel();
-        let shared = layout::RunShared::for_call(Some(&token));
+        let shared = layout::RunShared::for_call(Some(&token), Default::default());
         let mut state = session.fonts.lock();
         let outcome = layout::layout_chapter_of(
             &mut state.system,
@@ -6763,7 +6772,7 @@ mod hidden_text_tests {
         };
         assert!(settings.page_width >= 500.0);
         let engine = Engine::new();
-        let shared = || layout::RunShared::for_call(None);
+        let shared = || layout::RunShared::for_call(None, Default::default());
         for round in 0..150 {
             let mut body = String::new();
             for _ in 0..1 + next(4) {
@@ -6934,7 +6943,7 @@ mod hidden_text_tests {
 
     #[test]
     fn a_chapter_that_cannot_hide_text_has_no_hidden_ranges() {
-        let shared = layout::RunShared::for_call(None);
+        let shared = layout::RunShared::for_call(None, Default::default());
         let settings = LayoutSettings::default();
         let plain = book(
             "p { display: block; border: none }",

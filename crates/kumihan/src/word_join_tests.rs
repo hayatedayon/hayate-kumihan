@@ -526,6 +526,7 @@ fn many_inline_elements_do_not_take_quadratic_time() {
 }
 
 /// 要素で分かれた語をハイフンの位置まで戻して分けるときは、行末にハイフンを描く。
+#[cfg(feature = "hyphenation-en")]
 #[test]
 fn a_hyphenated_word_split_by_an_element_draws_its_hyphen() {
     let body =
@@ -783,6 +784,7 @@ fn a_line_never_ends_inside_a_word_without_a_hyphen() {
     assert!(drawn > 0);
 }
 
+#[cfg(feature = "hyphenation-en")]
 #[test]
 fn a_line_in_a_column_or_a_cell_never_ends_inside_a_word_without_a_hyphen() {
     let text = "A little consideration of the international organization is necessary.";
@@ -939,6 +941,7 @@ fn justified_lines_open_no_gap_at_a_soft_hyphen_in_a_spaced_script() {
 }
 
 /// 分ける位置の前後にルビがある語でも、語の途中でハイフンなしに行が終わらず、字が消えない。
+#[cfg(feature = "hyphenation-en")]
 #[test]
 fn words_next_to_ruby_never_break_without_a_hyphen() {
     let ruby = "<ruby>語<rt>ごのよみ</rt></ruby>";
@@ -983,6 +986,7 @@ fn words_next_to_ruby_never_break_without_a_hyphen() {
 }
 
 /// タブの展開で組む字が本文より長くなっても、要素で分かれた語は、本文の同じ所で分ける。
+#[cfg(feature = "hyphenation-en")]
 #[test]
 fn an_expanded_tab_does_not_move_the_hyphenation_points() {
     let body = |gap: &str| {

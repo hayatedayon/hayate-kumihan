@@ -1750,7 +1750,7 @@ impl Book {
     /// （[`Book::han_form`] と同じく）日本語などの本とし、ほかは言語を示す最初の札を使う。
     pub(crate) fn word_lang(&self) -> Option<crate::layout::hyphenate::WordLang> {
         if self.han_form().is_some() {
-            return Some(crate::layout::hyphenate::WordLang::Cjk);
+            return Some(crate::layout::hyphenate::WordLang::CJK);
         }
         self.language_tags()
             .find_map(crate::layout::hyphenate::WordLang::of_tag)

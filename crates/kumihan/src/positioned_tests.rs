@@ -115,7 +115,7 @@ fn lines_on_paper(body: String, items: usize) -> (usize, usize) {
     let mut fs = crate::fonts::FontSystem::new();
     fs.db_mut()
         .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
-    let shared = RunShared::for_call(None)
+    let shared = RunShared::for_call(None, Default::default())
         .with_ceilings(Ceilings::default().with_items(items))
         .on_paper();
     FLOW_LINES.with(|w| w.set(0));
@@ -317,7 +317,7 @@ fn boxes_past_the_limit_of_a_sheet_stay_in_the_flow() {
     let mut fs = crate::fonts::FontSystem::new();
     fs.db_mut()
         .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
-    let shared = RunShared::for_call(None)
+    let shared = RunShared::for_call(None, Default::default())
         .with_ceilings(Ceilings::default().with_boxes(3))
         .on_paper();
     FLOW_LINES.with(|w| w.set(0));

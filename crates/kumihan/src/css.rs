@@ -1472,6 +1472,9 @@ pub struct ComputedStyle {
     /// 親から引き継ぎ、字形の地域を決めない言語（`en` など）や空の `lang` は外側の値のままにする。
     /// `all` でも消えない。`None` は、本の言語・設定の既定・OS の順に決める。
     pub(crate) han: Option<crate::font_order::HanForm>,
+    /// 要素の言語（`xml:lang`・`lang`）が決めた、語を分ける辞書の選び方。継ぐ。`None` は、本の言語と
+    /// 設定の既定で決める。
+    pub(crate) word_lang: Option<WordLang>,
     /// 言語・配色の指定と、画像の寸法の出どころの印。
     pub(crate) flags: CascadeFlags,
     /// First family from `font-family`, if set (generic names kept).
@@ -1790,6 +1793,7 @@ impl Default for ComputedStyle {
         Self {
             font_size: 16.0,
             han: None,
+            word_lang: None,
             flags: CascadeFlags::default(),
             font_family: None,
             user_font_family: None,
@@ -3645,9 +3649,9 @@ impl StyleSheet {
                             .next()
                             .is_some_and(|p| p.eq_ignore_ascii_case("und"));
                     if unknown {
-                        style.flags.set_word_lang(Some(WordLang::Other));
+                        style.word_lang = Some(WordLang::UNKNOWN);
                     } else if let Some(lang) = WordLang::of_tag(tag) {
-                        style.flags.set_word_lang(Some(lang));
+                        style.word_lang = Some(lang);
                     }
                 }
             }
@@ -4397,6 +4401,7 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         font_size: parent.font_size,
         flags: parent.flags.without_box_align().inherited(),
         han: parent.han,
+        word_lang: parent.word_lang,
         font_family: parent.font_family.clone(),
         user_font_family: parent.user_font_family.clone(),
         font_weight: parent.font_weight,
@@ -4673,7 +4678,6 @@ impl CascadeFlags {
     }
 
     const BOX_ALIGN: u16 = 0b11_0000;
-    const WORD_LANG: u16 = 0b1100_0000;
 
     fn box_align(self) -> BoxAlign {
         match (self.0 & Self::BOX_ALIGN) >> 4 {
@@ -4690,27 +4694,6 @@ impl CascadeFlags {
 
     fn set_box_align(&mut self, align: BoxAlign) {
         self.0 = (self.0 & !Self::BOX_ALIGN) | (u16::from(align as u8) << 4);
-    }
-
-    /// 要素の言語（`xml:lang`・`lang`）が決めた、語を分ける辞書の選び方。継ぐ。`None` は、本の言語と
-    /// 設定の既定で決める。
-    pub(crate) fn word_lang(self) -> Option<WordLang> {
-        match (self.0 & Self::WORD_LANG) >> 6 {
-            1 => Some(WordLang::English),
-            2 => Some(WordLang::Cjk),
-            3 => Some(WordLang::Other),
-            _ => None,
-        }
-    }
-
-    fn set_word_lang(&mut self, lang: Option<WordLang>) {
-        let bits: u16 = match lang {
-            None => 0,
-            Some(WordLang::English) => 1,
-            Some(WordLang::Cjk) => 2,
-            Some(WordLang::Other) => 3,
-        };
-        self.0 = (self.0 & !Self::WORD_LANG) | (bits << 6);
     }
 
     fn mentions_scheme(self) -> bool {
@@ -6846,10 +6829,11 @@ fn apply_all_declaration(
     let mut keep_flags = CascadeFlags::default();
     keep_flags.set_han_off(style.flags.han_off());
     keep_flags.set_mentions_scheme(style.flags.mentions_scheme());
-    keep_flags.set_word_lang(style.flags.word_lang());
+    let keep_word_lang = style.word_lang;
     *style = ComputedStyle {
         font_size: keep_font,
         han: keep_han,
+        word_lang: keep_word_lang,
         flags: keep_flags,
         custom_properties: keep_custom,
         ..ComputedStyle::default()

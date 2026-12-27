@@ -105,6 +105,8 @@ fn assert_words_unbroken(cols: &[String], text: &str, words: &[&str], height: f3
     }
 }
 
+// 語を分ける所は、同梱の英語の辞書で決まる。
+#[cfg(feature = "hyphenation-en")]
 #[test]
 fn a_word_is_not_cut_between_letters() {
     let body = "<p>これは internationalization と communication の話です</p>";
@@ -249,6 +251,8 @@ fn selection_and_link_rects_follow_a_split_word() {
 }
 
 /// 行末でハイフンで分けた語も、列ごとの行の範囲はその列の字で、ハイフンを押した位置はその列の中。
+// 語を分ける所は、同梱の英語の辞書で決まる。
+#[cfg(feature = "hyphenation-en")]
 #[test]
 fn lines_and_taps_follow_a_split_word() {
     let body = "<p>これは internationalization です</p>";
@@ -281,6 +285,8 @@ fn lines_and_taps_follow_a_split_word() {
     assert!(split_seen);
 }
 
+// 語を分ける所は、同梱の英語の辞書で決まる。
+#[cfg(feature = "hyphenation-en")]
 #[test]
 fn a_word_split_by_elements_breaks_like_the_whole_word() {
     let mut cut = false;
@@ -302,6 +308,8 @@ fn a_word_split_by_elements_breaks_like_the_whole_word() {
     assert!(cut);
 }
 
+// 語を分ける所は、同梱の英語の辞書で決まる。
+#[cfg(feature = "hyphenation-en")]
 #[test]
 fn a_hyphen_of_a_rotated_word_is_rotated_too() {
     let body =

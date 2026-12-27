@@ -878,6 +878,7 @@ struct WordSplit {
     /// 字形の位置は整形の後で本文の位置に直るので、切れ目は頭の字形からの数で当てる。
     lead: u32,
     lang: hyphenate::WordLang,
+    dictionaries: Arc<hyphenate::Dictionaries>,
     limits: (usize, usize, usize),
     points: std::sync::OnceLock<Vec<usize>>,
     cache: Arc<word_runs::PointCache>,
@@ -896,7 +897,7 @@ impl WordSplit {
             };
             let mut next = 1;
             self.cache
-                .get(chars, self.lang, self.limits)
+                .get(chars, self.lang, &self.dictionaries, self.limits)
                 .iter()
                 .copied()
                 .filter_map(|p| {
@@ -2169,7 +2170,7 @@ impl RunStyle {
                 text_orientation: style.text_orientation.unwrap_or(TextOrientation::Mixed),
                 han: style.han,
                 han_off: style.flags.han_off(),
-                word_lang: style.flags.word_lang(),
+                word_lang: style.word_lang,
             }),
             paint: PaintStyle {
                 color: fill.unwrap_or(color),
@@ -3853,6 +3854,7 @@ fn push_word(
             lead: u32::try_from(lead).ok()?,
             range,
             lang,
+            dictionaries: Arc::clone(shaper.dictionaries()),
             limits: style.shape.hyphenate_limit_chars,
             points: std::sync::OnceLock::new(),
             cache: Arc::clone(shaper.point_cache()),
@@ -3881,14 +3883,11 @@ fn split_candidate(
     word: &[Glyph],
     style: &RunStyle,
 ) -> Option<(hyphenate::WordLang, Range<usize>)> {
-    use hyphenate::WordLang;
     if style.shape.hyphens != Hyphens::Auto {
         return None;
     }
-    let lang = match style.shape.word_lang.or(shaper.word_lang()) {
-        Some(lang @ (WordLang::English | WordLang::Cjk)) => lang,
-        Some(WordLang::Other) | None => return None,
-    };
+    let lang = style.shape.word_lang.or(shaper.word_lang())?;
+    shaper.dictionaries().of(lang)?;
     // 短い語は、字形の範囲を調べる前にやめる。
     if word.iter().map(|g| usize::from(g.char_len)).sum::<usize>()
         < style.shape.hyphenate_limit_chars.0
@@ -3909,14 +3908,15 @@ fn split_candidate(
 }
 
 /// 語の字の並び（前後の引用符や句読点を含んでよい）を分けてよい所を、`chars` の中の番号で返す。
-/// 字でないもの（数字や `-` など）が中にある語は、分けない。
+/// `-` でつないだ語は部分ごとに引く。ほかに字でないもの（数字など）がある部分は、分けない。
 fn word_points(
     chars: &[char],
     lang: Option<hyphenate::WordLang>,
+    dictionaries: &hyphenate::Dictionaries,
     (limit_word, limit_before, limit_after): (usize, usize, usize),
 ) -> Vec<usize> {
     use hyphenate::WordLang;
-    let Some(lang @ (WordLang::English | WordLang::Cjk)) = lang else {
+    let Some((lang, patterns)) = lang.and_then(|lang| Some((lang, dictionaries.of(lang)?))) else {
         return Vec::new();
     };
     let Some(lead) = chars.iter().position(|c| c.is_alphanumeric()) else {
@@ -3930,21 +3930,26 @@ fn word_points(
     let Some(mut core) = chars.get(lead..chars.len() - trail) else {
         return Vec::new();
     };
-    // 所有格の `’s` は落として引く（引用符は辞書の字に無い）。
+    // 英語の所有格の `’s` は落として引く（引用符は辞書の字に無い）。
     if let [head @ .., '\'' | '\u{2019}', 's' | 'S'] = core {
-        core = head;
+        if lang.is_english() || lang == WordLang::CJK {
+            core = head;
+        }
     }
     // 日本語・中国語・韓国語の中の欧文には、ASCII の語だけに英語の辞書を当てる。
-    if core.len() < limit_word || (lang == WordLang::Cjk && !core.iter().all(char::is_ascii)) {
+    if core.len() < limit_word || (lang == WordLang::CJK && !core.iter().all(char::is_ascii)) {
         return Vec::new();
     }
-    let Some(patterns) = hyphenate::english() else {
-        return Vec::new();
-    };
     let mut points = Vec::new();
-    patterns.points(core, &mut points);
-    points.retain(|&p| p >= limit_before && core.len() - p >= limit_after);
-    points.iter_mut().for_each(|p| *p += lead);
+    let mut found = Vec::new();
+    let mut start = lead;
+    for part in core.split(|&c| matches!(c, '-' | '\u{2010}')) {
+        found.clear();
+        patterns.points(part, &mut found);
+        found.retain(|&p| p >= limit_before && part.len() - p >= limit_after);
+        points.extend(found.iter().map(|&p| p + start));
+        start += part.len() + 1;
+    }
     points
 }
 
@@ -6995,6 +7000,8 @@ pub(crate) struct RunShared {
     continuous: bool,
     /// 利用者のスタイルシートを掛けない。組版できなかった章の知らせのページが立てる。
     skip_user_css: bool,
+    /// アプリが載せた辞書の、呼び出しを受けた時の一式。
+    dictionaries: Arc<hyphenate::Dictionaries>,
     /// 利用者のスタイルシートの解析結果。呼び出しの中で 1 回だけ解析する。
     user_sheet: std::sync::OnceLock<Arc<StyleSheet>>,
     /// 本全体の CSS を読み済みの表。余白を先に合成した呼び出しが、章の組版に渡す。
@@ -7038,7 +7045,12 @@ impl RunShared {
 
     /// 呼び出しを受けたスレッドで 1 回だけ作り、参照で渡す。テストの差し替えはスレッドごとの値なので、
     /// 組むスレッドで作ると効かない。
-    pub(crate) fn for_call(cancel: Option<&crate::CancelToken>) -> Self {
+    /// `dictionaries` は語を分けるときに引く辞書。入口で渡し忘れると同梱の英語だけになるので、
+    /// 作るときに受け取る。
+    pub(crate) fn for_call(
+        cancel: Option<&crate::CancelToken>,
+        dictionaries: Arc<hyphenate::Dictionaries>,
+    ) -> Self {
         #[cfg(not(test))]
         let limits = RunLimits::default();
         #[cfg(test)]
@@ -7050,6 +7062,7 @@ impl RunShared {
             viewport: None,
             continuous: false,
             skip_user_css: false,
+            dictionaries,
             user_sheet: std::sync::OnceLock::new(),
             stylesheet: None,
             whole_book: false,
@@ -7138,7 +7151,8 @@ impl RunShared {
     /// 組版できなかった章の知らせを組むための値。取り消しの印と上限は同じで、余白は `screen` にする。
     /// 知らせは別の本なので、読み済みの CSS は渡さない。
     pub(crate) fn for_notice(&self, screen: PageGeometry) -> Self {
-        let mut notice = Self::for_call(self.cancel.as_ref()).with_geometry(screen);
+        let mut notice = Self::for_call(self.cancel.as_ref(), Arc::clone(&self.dictionaries))
+            .with_geometry(screen);
         notice.font_size_cap = self.font_size_cap;
         notice.skip_user_css = true;
         notice
@@ -11323,10 +11337,11 @@ fn chapter_segments(
                         );
                         // 語が項目をまたぐときに辞書を引き直せるように、本文の字を覚える。
                         let word_lang = run.shape.word_lang.or(shaper.word_lang());
-                        if matches!(word_lang, Some(hyphenate::WordLang::English))
-                            || (word_lang == Some(hyphenate::WordLang::Cjk)
-                                && raw.bytes().any(|b| b.is_ascii_graphic()))
-                        {
+                        if word_lang.is_some_and(|lang| {
+                            shaper.dictionaries().of(lang).is_some()
+                                && (lang != hyphenate::WordLang::CJK
+                                    || raw.bytes().any(|b| b.is_ascii_graphic()))
+                        }) {
                             let chars = if before.0.is_some() || !ws_run.is_contiguous() {
                                 plain_chars(&raw, &before.positions(ws_run.raws()))
                             } else {
@@ -18657,7 +18672,7 @@ pub(crate) fn layout_chapter(
     font_aliases: &[FontAlias],
 ) -> LayoutOutcome {
     let latin = crate::latin_book::is_latin(book, settings);
-    let shared = RunShared::for_call(None);
+    let shared = RunShared::for_call(None, Default::default());
     layout_chapter_of(
         fs,
         book,
@@ -22855,7 +22870,7 @@ mod flow_advance_tests {
         });
         set_test_cancel_trip(Some(trip.clone()));
         let token = crate::CancelToken::new();
-        let mut shared = RunShared::for_call(Some(&token));
+        let mut shared = RunShared::for_call(Some(&token), Default::default());
         set_test_cancel_trip(None);
         shared.first_page_only = first_page_only;
         STEPS.set(Some(Vec::new()));
@@ -23325,6 +23340,7 @@ mod hyphen_tests {
         );
     }
 
+    #[cfg(feature = "hyphenation-en")]
     #[test]
     fn a_split_word_stays_in_order_when_the_next_line_is_narrower() {
         // 2 行目から狭くなる段落と、浮きの横の段落。語は要素で分かれている。
@@ -23390,6 +23406,7 @@ mod hyphen_tests {
         }
     }
 
+    #[cfg(feature = "hyphenation-en")]
     #[test]
     fn an_earlier_part_of_a_word_split_across_elements_still_breaks() {
         // 後ろの部分の切れ目がどれも収まらないときは、前の部分の切れ目で分ける。
@@ -23398,11 +23415,17 @@ mod hyphen_tests {
         assert_eq!(lines, whole);
     }
 
+    #[cfg(feature = "hyphenation-en")]
     #[test]
     fn a_word_in_pieces_breaks_where_the_whole_word_breaks() {
         // 要素の境・small-caps・頭の 1 字の要素で分かれた語も、語全体を辞書で引く。
         let chars: Vec<char> = "incomprehensibilities".chars().collect();
-        let points = word_points(&chars, Some(hyphenate::WordLang::English), (5, 2, 3));
+        let points = word_points(
+            &chars,
+            Some(hyphenate::WordLang::ENGLISH),
+            &Default::default(),
+            (5, 2, 3),
+        );
         let whole: Vec<Vec<String>> = (60..400)
             .step_by(10)
             .map(|w| english_lines("<p>one incomprehensibilities two</p>", w as f32).0)
@@ -23435,6 +23458,7 @@ mod hyphen_tests {
         }
     }
 
+    #[cfg(feature = "hyphenation-en")]
     #[test]
     fn an_empty_or_undetermined_lang_is_not_hyphenated() {
         for lang in ["", "und", "und-Latn"] {
@@ -23455,15 +23479,26 @@ mod hyphen_tests {
         assert!(lines.iter().any(|l| l.ends_with('-')), "{lines:?}");
     }
 
+    #[cfg(feature = "hyphenation-en")]
     #[test]
     fn a_possessive_is_hyphenated_like_the_word_without_it() {
         for word in ["incomprehensibility's", "incomprehensibility\u{2019}s"] {
             let chars: Vec<char> = word.chars().collect();
-            let points = word_points(&chars, Some(hyphenate::WordLang::English), (5, 2, 3));
+            let points = word_points(
+                &chars,
+                Some(hyphenate::WordLang::ENGLISH),
+                &Default::default(),
+                (5, 2, 3),
+            );
             let plain: Vec<char> = "incomprehensibility".chars().collect();
             assert_eq!(
                 points,
-                word_points(&plain, Some(hyphenate::WordLang::English), (5, 2, 3)),
+                word_points(
+                    &plain,
+                    Some(hyphenate::WordLang::ENGLISH),
+                    &Default::default(),
+                    (5, 2, 3)
+                ),
                 "{word}"
             );
             assert!(!points.is_empty());
@@ -23479,6 +23514,7 @@ mod hyphen_tests {
         assert!(lines.iter().any(|l| l.ends_with("incompre=")), "{lines:?}");
     }
 
+    #[cfg(feature = "hyphenation-en")]
     #[test]
     fn an_ascii_word_in_japanese_text_splits_with_a_hyphen() {
         let body = "<p lang=\"ja\">これはincomprehensibilitiesという語です。</p>";
@@ -23508,6 +23544,7 @@ mod hyphen_tests {
             .remove(0)
     }
 
+    #[cfg(feature = "hyphenation-en")]
     #[test]
     fn a_hyphen_of_a_split_word_is_not_part_of_the_text() {
         let body = "<p>one incomprehensibilities two</p>";
@@ -23554,10 +23591,12 @@ mod hyphen_tests {
         }
     }
 
+    #[cfg(feature = "hyphenation-en")]
     #[test]
     fn words_split_where_the_english_patterns_split_them() {
-        use hyphenate::WordLang::{Cjk, English, Other};
-        let en = Some(English);
+        const CJK_LANG: hyphenate::WordLang = hyphenate::WordLang::CJK;
+        const OTHER: hyphenate::WordLang = hyphenate::WordLang::UNKNOWN;
+        let en = Some(hyphenate::WordLang::ENGLISH);
         assert_eq!(split("hyphenation", en), "hy-phen-ation");
         // `ffi` は 1 つの字形になるので、その中の切れ目は使わない（ここでは字形の頭の字だけが並ぶ）。
         let ligatures = FamilyChoice::Name("HayateTestLigatures".into());
@@ -23565,20 +23604,21 @@ mod hyphen_tests {
         assert_eq!(split("algorithm", en), "al-go-rithm");
         // 語の前後の引用符や句読点は、数えない。
         assert_eq!(split("(hyphenation),", en), "(hy-phen-ation),");
-        // 数字や `-` が中にある語は、分けない。
+        // 数字が中にある語は、分けない。`-` のある語は、`-` で分けた部分ごとに型を引く。
         assert_eq!(split("hyphenation2", en), "hyphenation2");
-        assert_eq!(split("hyphen-ation", en), "hyphen-ation");
+        assert_eq!(split("hyphen-ation", en), "hy-phen-ation");
         // 辞書の無い言語と、言語の分からない語は、分けない。
-        assert_eq!(split("hyphenation", Some(Other)), "hyphenation");
+        assert_eq!(split("hyphenation", Some(OTHER)), "hyphenation");
         assert_eq!(split("hyphenation", None), "hyphenation");
         // 日本語などの中の欧文は、ASCII の語だけを英語として分ける。
-        assert_eq!(split("hyphenation", Some(Cjk)), "hy-phen-ation");
-        assert_eq!(split("préhistorique", Some(Cjk)), "préhistorique");
+        assert_eq!(split("hyphenation", Some(CJK_LANG)), "hy-phen-ation");
+        assert_eq!(split("préhistorique", Some(CJK_LANG)), "préhistorique");
     }
 
+    #[cfg(feature = "hyphenation-en")]
     #[test]
     fn a_word_next_to_a_soft_hyphen_is_split_only_there() {
-        let en = Some(hyphenate::WordLang::English);
+        let en = Some(hyphenate::WordLang::ENGLISH);
         assert_eq!(split("hyphen\u{ad}ation", en), "hyphen-ation");
         // ソフトハイフンに接しない語は、辞書で分ける。
         assert_eq!(
@@ -23593,7 +23633,7 @@ mod hyphen_tests {
             let word = "hyphenation".repeat(repeats);
             crate::test_scaling::repeat_timed(7, || {
                 let started = crate::test_scaling::Stopwatch::start();
-                let split = split(&word, Some(hyphenate::WordLang::English));
+                let split = split(&word, Some(hyphenate::WordLang::ENGLISH));
                 let took = started.elapsed();
                 assert_eq!(split.len(), word.len());
                 took
@@ -24118,7 +24158,7 @@ mod security_tests {
                 .insert(format!("dir{width}/mark.png"), png.into());
         }
         let reads = std::cell::RefCell::default();
-        let shared = RunShared::for_call(None);
+        let shared = RunShared::for_call(None, Default::default());
         let mut images = ImageCache::new(&reads, &shared);
         let book = book.into_book();
         let found = resolve_image_url("mark.png", true, &book, &mut images).unwrap();
@@ -24450,7 +24490,8 @@ mod glyph_tests {
                 chars: "information".chars().collect::<Vec<_>>().into(),
                 lead: 0,
                 range: 0..11,
-                lang: hyphenate::WordLang::English,
+                lang: hyphenate::WordLang::ENGLISH,
+                dictionaries: Default::default(),
                 limits: (5, 2, 3),
                 points: std::sync::OnceLock::new(),
                 cache: Default::default(),
@@ -24623,6 +24664,7 @@ mod glyph_tests {
             (
                 "ComputedStyle",
                 size_of::<crate::css::ComputedStyle>(),
+                // 割合の `width`・`height` を覚える 2 つの `bool` の分を含む。
                 1520,
             ),
             ("ElemRef", size_of::<crate::html::ElemRef>(), 104),

@@ -439,6 +439,9 @@ Engine | struct | {  ..private }
     .layout_text:fn(self: &Self, text: &str, settings: &LayoutSettings) -> Result<PageLayout>
     .layout_text_with:fn(self: &Self, text: &str, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<PageLayout>
     .new:fn() -> Self
+    .set_hyphenation:fn(self: &Self, language: &str, patterns: HyphenationPatterns) -> Result<()>
+    .remove_hyphenation:fn(self: &Self, language: &str) -> bool
+    .hyphenation_languages:fn(self: &Self) -> Vec<String>
     .builder:fn() -> EngineBuilder
     .covers:fn(self: &Self, text: &str) -> bool
     .load_user_font_bytes:fn(self: &mut Self, bytes: &[u8]) -> Result<LoadedFont>
@@ -638,6 +641,11 @@ HitVisibility | enum [non_exhaustive] | { NotChecked, Visible, Hidden }
 Hyphenation | enum [non_exhaustive] | { Auto, FollowCss, Off }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+HyphenationPatterns | struct | {  ..private }
+    traits: Clone, Debug
+    auto: Send, Sync, Unpin
+    .from_tex:fn(patterns: &str, exceptions: &str) -> Result<Self>
+    .with_min_chars:fn(self: Self, before: usize, after: usize) -> Self
 ImageHandle | struct | {  ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin

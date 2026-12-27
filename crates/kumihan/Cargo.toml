@@ -22,12 +22,14 @@ all-features = true
 # 無効な形式も `Format` の変種と関数は残り、開こうとすると `ErrorKind::Unsupported` を
 # 返す。公開の型・関数・欄は feature で変わらない。`serde` はトレイトの実装だけを足す。
 # 既定は、EPUB・コミック（CBZ・CBT）・青空文庫と、SVG・正規表現の検索。
-default = ["epub", "aozora", "comic", "svg", "regex", "color-glyphs"]
+default = ["epub", "aozora", "comic", "svg", "regex", "color-glyphs", "hyphenation-en"]
 # 全部。
 full = [
     "epub", "comic", "cb7", "aozora", "pdf", "mobi", "kfx", "fb2", "documents", "web",
-    "markup", "svg", "regex", "serde", "color-glyphs",
+    "markup", "svg", "regex", "serde", "color-glyphs", "hyphenation-en",
 ]
+# 同梱の英語（米）の、語を分ける辞書。切ると、アプリが載せた辞書だけで分ける。
+hyphenation-en = []
 # EPUB 2・3。
 epub = ["dep:zip", "dep:quick-xml"]
 # CBZ・CBT と ComicInfo。

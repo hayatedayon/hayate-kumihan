@@ -1,6 +1,6 @@
 //! 文字列を整形して、字形（`Glyph`）の列にする `Shaper`。
 
-use super::hyphenate::WordLang;
+use super::hyphenate::{Dictionaries, WordLang};
 use super::native_shaper::{RawGlyph, ShapeLevels};
 use super::{
     east_asian_width, narrowed_pair, resolve_font_alias_entry, resolve_transform,
@@ -82,6 +82,7 @@ pub(super) struct Shaper<'a> {
     /// 欧文の本か（`latin_book`）。
     latin: bool,
     word_lang: Option<WordLang>,
+    dictionaries: std::sync::Arc<Dictionaries>,
     /// この章で辞書を引いた語の覚え。
     point_cache: std::sync::Arc<super::word_runs::PointCache>,
     /// この章で最近整形したハイフンの字形（書式、字の大きさ、横倒しか）。並びごとに整形し直さない。
@@ -210,6 +211,7 @@ impl<'a> Shaper<'a> {
             latin: false,
             front_ink: HashMap::new(),
             word_lang: None,
+            dictionaries: Default::default(),
             point_cache: Default::default(),
             hyphen_glyphs: Vec::new(),
             setting_mincho: None,
@@ -235,6 +237,7 @@ impl<'a> Shaper<'a> {
 
     pub(super) fn with_run_shared(mut self, shared: &'a super::RunShared) -> Self {
         self.shared = Some(shared);
+        self.dictionaries = std::sync::Arc::clone(&shared.dictionaries);
         self
     }
 
@@ -378,6 +381,10 @@ impl<'a> Shaper<'a> {
     /// 要素が言語を示さない語の、辞書の選び方（本の言語、設定の既定の順）。
     pub(super) fn word_lang(&self) -> Option<WordLang> {
         self.word_lang
+    }
+
+    pub(super) fn dictionaries(&self) -> &std::sync::Arc<Dictionaries> {
+        &self.dictionaries
     }
 
     pub(super) fn point_cache(&self) -> &std::sync::Arc<super::word_runs::PointCache> {

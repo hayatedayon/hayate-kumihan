@@ -1,7 +1,7 @@
 //! 整形の呼び出し（行内の要素の境や small-caps）で断片に分かれた欧文の語を、語全体で辞書に引き直し、
 //! 切れ目を断片へ配る。
 
-use super::hyphenate::WordLang;
+use super::hyphenate::{Dictionaries, WordLang};
 use super::{
     is_word_joiner, is_word_letter, word_points, Glyph, GlyphDeco, Item, RunStyle, Shaper,
     WordSplit,
@@ -40,6 +40,7 @@ pub(super) struct WordRun {
 /// 分け合って持つ。語ごとには何も確保しない。
 pub(super) struct LazyWord {
     lang: WordLang,
+    dictionaries: Arc<Dictionaries>,
     limits: (usize, usize, usize),
     hyphen: Arc<Glyph>,
     /// 並びの本文の字と、その頭の章の本文の中の番号。
@@ -56,7 +57,7 @@ pub(super) struct PointCache(Mutex<Remembered>);
 #[derive(Default)]
 struct Remembered {
     count: usize,
-    words: HashMap<(bool, (usize, usize, usize)), Words>,
+    words: HashMap<(WordLang, (usize, usize, usize)), Words>,
 }
 
 /// 語の字から、切れ目への表。
@@ -72,18 +73,19 @@ impl PointCache {
         &self,
         chars: &[char],
         lang: WordLang,
+        dictionaries: &Dictionaries,
         limits: (usize, usize, usize),
     ) -> Arc<[usize]> {
         if chars.len() > MAX_REMEMBERED_CHARS {
-            return word_points(chars, Some(lang), limits).into();
+            return word_points(chars, Some(lang), dictionaries, limits).into();
         }
-        // 辞書を引くのは英語と CJK の中の ASCII の語だけ。
-        let key = (lang == WordLang::Cjk, limits);
+        // 覚えは 1 回の呼び出しの中だけなので、辞書は言語で決まる。
+        let key = (lang, limits);
         let mut remembered = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(points) = remembered.words.get(&key).and_then(|w| w.get(chars)) {
             return Arc::clone(points);
         }
-        let points: Arc<[usize]> = word_points(chars, Some(lang), limits).into();
+        let points: Arc<[usize]> = word_points(chars, Some(lang), dictionaries, limits).into();
         if remembered.count < MAX_REMEMBERED_WORDS {
             remembered.count += 1;
             remembered
@@ -161,7 +163,7 @@ impl LazyWord {
             chars.extend_from_slice(text);
         }
         self.cache
-            .get(chars, self.lang, self.limits)
+            .get(chars, self.lang, &self.dictionaries, self.limits)
             .iter()
             .filter_map(|point| heads.binary_search(point).ok().filter(|&k| k > 0))
             .collect()
@@ -215,10 +217,8 @@ pub(super) fn mark(
     if eager_for_test() {
         return None;
     }
-    let lang = run.style.shape.word_lang.or(shaper.word_lang());
-    let Some(lang @ (WordLang::English | WordLang::Cjk)) = lang else {
-        return None;
-    };
+    let lang = run.style.shape.word_lang.or(shaper.word_lang())?;
+    shaper.dictionaries().of(lang)?;
     if soft_hyphens || run.style.shape.hyphens != Hyphens::Auto {
         return None;
     }
@@ -246,6 +246,7 @@ pub(super) fn mark(
     let hyphen = shaper.hyphen(&run.style, size, true)?;
     let word = Arc::new(LazyWord {
         lang,
+        dictionaries: Arc::clone(shaper.dictionaries()),
         limits: run.style.shape.hyphenate_limit_chars,
         hyphen,
         chars: run.chars.clone(),
@@ -520,7 +521,7 @@ fn split_word(
     let lang = head.and_then(lang_of);
     let limits = head.map(|head| head.run.style.shape.hyphenate_limit_chars);
     let points = match limits {
-        Some(limits) => word_points(&chars, lang, limits),
+        Some(limits) => word_points(&chars, lang, cx.shaper.dictionaries(), limits),
         None => Vec::new(),
     };
     let mut own: Vec<Vec<usize>> = vec![Vec::new(); pieces.len()];
@@ -552,7 +553,8 @@ fn split_word(
                     chars: Arc::from([]),
                     lead: 0,
                     range: 0..0,
-                    lang: WordLang::Other,
+                    lang: WordLang::UNKNOWN,
+                    dictionaries: Arc::default(),
                     limits: (0, 0, 0),
                     points: std::sync::OnceLock::from(points),
                     cache: Arc::clone(cx.shaper.point_cache()),

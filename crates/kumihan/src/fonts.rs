@@ -33,6 +33,7 @@ pub(crate) use system::{system_locale_and_db, Face, Font, FontSystem};
 
 use crate::cache::KeyWriter;
 use crate::display::GlyphPlacement;
+use crate::layout::hyphenate::Dictionaries;
 
 /// Names the fonts a layout was made with, to tell a layout that can be kept
 /// from one that must be made again.
@@ -616,6 +617,8 @@ impl Drop for UserFontHold {
 }
 
 pub(crate) struct FontState {
+    /// アプリが載せた辞書。組版の呼び出しは、始めに一式を受け取る。
+    pub(crate) dictionaries: Arc<Dictionaries>,
     pub(crate) system: FontSystem,
     /// The worker font systems no layout is using now. A layout takes what it
     /// needs and puts them back when it ends normally; one that finds the
@@ -1876,6 +1879,7 @@ fn system_faces_key(system: &FontSystem, user: &HashMap<FontKey, UserFont>, h: &
 fn environment_key_of(
     system: &FontSystem,
     user: &HashMap<FontKey, UserFont>,
+    dictionaries: &Dictionaries,
 ) -> LayoutEnvironmentKey {
     let mut h = KeyWriter::new();
     h.str("font-environment");
@@ -1908,13 +1912,19 @@ fn environment_key_of(
         h.u64(hash);
         h.usize(len);
     }
+    // アプリが載せた辞書は、語の分け方、つまりページの切れ目を変える。
+    dictionaries.hash_into(&mut h);
+    // 同梱の英語の型が無いビルドは、英語の語の分け方が違う。
+    #[cfg(not(feature = "hyphenation-en"))]
+    h.str("no-bundled-english");
     LayoutEnvironmentKey(h.finish())
 }
 
 impl FontState {
     /// 鍵を作り直す。システムの字体か利用者の字体が変わったあとに呼ぶ。
     pub(crate) fn refresh_environment_key(&mut self) {
-        self.environment_key = environment_key_of(&self.system, &self.loaded_fonts);
+        self.environment_key =
+            environment_key_of(&self.system, &self.loaded_fonts, &self.dictionaries);
     }
 }
 
@@ -1927,13 +1937,15 @@ impl Fonts {
     pub const MAX_GLYPH_SCALE: f32 = 64.0;
 
     pub(crate) fn new(system: FontSystem) -> Self {
-        let environment_key = environment_key_of(&system, &HashMap::new());
+        let environment_key =
+            environment_key_of(&system, &HashMap::new(), &Dictionaries::default());
         let base_generics = generic::current_generic_families(system.db());
         Self {
             shared: Arc::new(Mutex::new(FontState {
                 system,
                 layout_workers: None,
                 loaded_fonts: HashMap::new(),
+                dictionaries: Arc::default(),
                 retired: HashMap::new(),
                 base_generics,
                 book_fonts: HashMap::new(),
@@ -2048,6 +2060,36 @@ impl Fonts {
 
     /// システムと利用者の字体の環境の鍵。`Fonts::lock` を持ったまま呼ばない（ここで同じ錠を取るので、
     /// 持ったまま呼ぶと固まる）。
+    pub(crate) fn dictionaries(&self) -> Arc<Dictionaries> {
+        Arc::clone(&self.lock().dictionaries)
+    }
+
+    /// `language` の辞書を足すか置き換える。
+    pub(crate) fn set_hyphenation(
+        &self,
+        language: &str,
+        patterns: crate::HyphenationPatterns,
+    ) -> crate::Result<()> {
+        let mut state = self.lock();
+        let mut dictionaries = Dictionaries::clone(&state.dictionaries);
+        dictionaries.insert(language, patterns)?;
+        state.dictionaries = Arc::new(dictionaries);
+        state.refresh_environment_key();
+        Ok(())
+    }
+
+    /// `language` の辞書を外す。載っていなければ `false`。
+    pub(crate) fn remove_hyphenation(&self, language: &str) -> bool {
+        let mut state = self.lock();
+        let mut dictionaries = Dictionaries::clone(&state.dictionaries);
+        if !dictionaries.remove(language) {
+            return false;
+        }
+        state.dictionaries = Arc::new(dictionaries);
+        state.refresh_environment_key();
+        true
+    }
+
     pub(crate) fn environment_key(&self) -> LayoutEnvironmentKey {
         self.lock().environment_key
     }
@@ -4409,7 +4451,7 @@ mod tests {
     fn installing_a_mincho_changes_the_layout_environment_key() {
         let (mut system, _) = crate::test_faces::font_system("ja");
         crate::test_faces::remove_mincho(system.db_mut());
-        let before = environment_key_of(&system, &HashMap::new());
+        let before = environment_key_of(&system, &HashMap::new(), &Dictionaries::default());
         let mut info = system.db().faces().next().expect("面がある").clone();
         info.families = vec![(
             "Yu Mincho".to_string(),
@@ -4417,6 +4459,9 @@ mod tests {
         )];
         info.post_script_name = "YuMincho-Regular".to_string();
         system.db_mut().push_face_info(info);
-        assert_ne!(environment_key_of(&system, &HashMap::new()), before);
+        assert_ne!(
+            environment_key_of(&system, &HashMap::new(), &Dictionaries::default()),
+            before
+        );
     }
 }

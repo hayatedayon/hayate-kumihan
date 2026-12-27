@@ -352,6 +352,7 @@ fn a_vertical_word_longer_than_a_line_takes_linear_time() {
 }
 
 /// 本文の字と組んだ字の数が違っても（`ß` は大文字で 2 字）、後から引く道と先に引く道は同じになる。
+#[cfg(feature = "hyphenation-en")]
 #[test]
 fn hyphenating_uppercased_letters_at_the_overflow_gives_the_same_lines() {
     let engine = engine();

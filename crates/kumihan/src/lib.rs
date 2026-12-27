@@ -240,6 +240,8 @@ mod glyph_position_tests;
 #[cfg(test)]
 mod heading_break_tests;
 mod html;
+#[cfg(test)]
+mod hyphenation_api_tests;
 mod image;
 mod info;
 #[cfg(test)]
@@ -638,6 +640,7 @@ pub use fonts::{
 pub use formats::Format;
 pub use glyph_paint::{GlyphPaint, GlyphPaintStep};
 pub use info::{open_info, open_info_reader, BookInfo, BookNavigation, ChapterInfo, Protection};
+pub use layout::hyphenate::HyphenationPatterns;
 
 // Named by the types above. They can be written from the root, but the front
 // page lists them apart, so that the types to start with stand out.
@@ -799,12 +802,14 @@ pub enum LinePitchMode {
 /// never hyphenates, not even at a soft hyphen (U+00AD), and `manual` hyphenates
 /// only at the soft hyphens of the book.
 ///
-/// Automatic hyphenation uses the bundled patterns for American English. A
-/// word is English when the nearest `lang` of its elements, else the language
-/// of the book, else [`default_language`](LayoutSettings::default_language)
-/// is English, and an ASCII word in Japanese, Chinese or Korean text is
-/// treated as English too. Words in other languages, and words of no stated
-/// language, are not hyphenated automatically.
+/// Automatic hyphenation uses the patterns of the word's language: the bundled
+/// ones for American English (the `hyphenation-en` feature) and the ones loaded
+/// with [`Engine::set_hyphenation`]. The language of a word is the nearest
+/// `lang` of its elements, else the language of the book, else
+/// [`default_language`](LayoutSettings::default_language), and an ASCII word in
+/// Japanese, Chinese or Korean text is treated as English. Words of a language
+/// with no patterns, and words of no stated language, are not hyphenated
+/// automatically.
 /// An element with `lang=""` or `und` has no stated language. A word that
 /// several elements or small capitals split is looked up as a whole, and the
 /// minimum width of a table column counts the pieces the word can be split
@@ -2587,6 +2592,46 @@ impl Engine {
     /// `Engine::builder().build()`.
     pub fn new() -> Self {
         Self::builder().build()
+    }
+
+    /// Load the hyphenation patterns of a language, so that Latin words in it
+    /// are split at line ends where the CSS `hyphens` allows. Patterns already
+    /// loaded for the language are replaced, and `en` replaces the bundled
+    /// American English ones (`en-US` is taken as `en`).
+    ///
+    /// `language` is a language tag such as `de`, `de-CH` or `sr-Latn`. Words
+    /// are looked up by language, script and region, then by language and
+    /// script, then by language and region, and then by language alone, so
+    /// `de` also serves `de-AT`. Variants such as `1901` or `1996` are not looked
+    /// at, so `de-1901` and `de-1996` are the same language. The common
+    /// three-letter codes, such as `ger` or `deu`, are read as their two-letter
+    /// forms (a code that is not among them is its own language), and `no` as
+    /// `nb`. Books that are laid out after this call use the
+    /// new patterns, and [`layout_environment_key`](Engine::layout_environment_key)
+    /// changes.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`] for a tag that names no language or names
+    /// Japanese, Chinese or Korean (their text is not split by a dictionary of
+    /// its own), and [`ErrorKind::LimitExceeded`] for more than 64 languages.
+    pub fn set_hyphenation(&self, language: &str, patterns: HyphenationPatterns) -> Result<()> {
+        self.fonts.set_hyphenation(language, patterns)
+    }
+
+    /// Remove the patterns loaded for a language with
+    /// [`set_hyphenation`](Engine::set_hyphenation), and return whether there
+    /// were any. The tag is read as in that method. After removing `en`, the
+    /// bundled American English patterns are used again.
+    pub fn remove_hyphenation(&self, language: &str) -> bool {
+        self.fonts.remove_hyphenation(language)
+    }
+
+    /// The languages that words are split in, as lower-case tags in order: the
+    /// ones loaded with [`set_hyphenation`](Engine::set_hyphenation) and `en`,
+    /// bundled when the `hyphenation-en` feature is on.
+    pub fn hyphenation_languages(&self) -> Vec<String> {
+        self.fonts.dictionaries().languages()
     }
 
     /// Start building an engine with non-default settings.
@@ -4913,6 +4958,7 @@ mod layout_tests {
         );
     }
 
+    #[cfg(feature = "hyphenation-en")]
     #[test]
     fn curly_quotes_around_a_word_keep_its_hyphenation_points() {
         // 引用符で囲んだ語も、囲まない語と同じところでハイフンを入れて切れる。
@@ -4983,6 +5029,7 @@ mod layout_tests {
         count
     }
 
+    #[cfg(feature = "hyphenation-en")]
     #[test]
     fn hyphens_and_the_setting_decide_where_a_word_is_split() {
         use Hyphenation::{Auto, FollowCss, Off};
