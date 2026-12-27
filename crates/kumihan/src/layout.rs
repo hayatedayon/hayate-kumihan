@@ -103,6 +103,7 @@ mod list_numbers;
 mod list_spacing_tests;
 mod math;
 mod math_dict;
+mod math_table;
 #[cfg(test)]
 mod mincho_tests;
 #[cfg(test)]

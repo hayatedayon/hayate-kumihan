@@ -1749,3 +1749,284 @@ fn a_display_formula_is_broken_into_lines_on_a_fixed_sheet() {
     );
     assert!(ones[3].1 > ones[0].1, "{ones:?}");
 }
+
+/// MATH 表の寸法で組む。分数の分子と分母の基線は表の量だけ離れ、大きな演算子の上の添え物は、
+/// 基の字の墨の上端から表の間だけ離れる。
+#[test]
+fn a_formula_takes_its_positions_and_glyph_heights_from_the_math_table() {
+    const TABLE: &[u8] = include_bytes!("../tests/fonts/HayateTestMathTable.ttf");
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let body = engine
+        .load_user_font_bytes(SERIF)
+        .unwrap()
+        .families
+        .remove(0);
+    engine.load_user_font_bytes(TABLE).unwrap();
+    let inner = "<mfrac><mn>1</mn><mn>2</mn></mfrac><mover><mn>5</mn><mo>=</mo></mover>";
+    let style = format!("<math style=\"font-family:'{body}',HayateTestMathTable\" ");
+    let xhtml = mathml(inner, true).replace("<math ", &style);
+    let settings = LayoutSettings {
+        font_family: body,
+        ..Default::default()
+    };
+    let pages = engine
+        .session(book(&xhtml))
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages;
+    let all = glyphs(&pages);
+    let of = |c| all.iter().find(|g| g.source_char() == c).unwrap();
+    let (num, den) = (of('1'), of('2'));
+    let size = num.font_size();
+    let apart = den.cell().y - num.cell().y;
+    assert!((apart - size * 1.7).abs() < 0.05, "{apart} {size}");
+    let (base, over) = (of('5'), of('='));
+    let baseline = |g: &GlyphPlacement| g.cell().y + g.font_size() * 0.8;
+    let rise = baseline(base) - baseline(over);
+    assert!((rise - size * 0.8).abs() < 0.05, "{rise} {size}");
+}
+
+/// 中身が高い括弧は版の字形を、版より高ければ部品をつないだ字形を使う。版で幅が変わった分は
+/// 後ろの字をずらす。大きな演算子も版で大きくする。
+#[test]
+fn a_formula_grows_its_fences_and_operators_with_the_glyphs_of_the_font() {
+    const TABLE: &[u8] = include_bytes!("../tests/fonts/HayateTestMathTable.ttf");
+    let laid = |inner: &str| {
+        let mut engine = Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        let body = engine
+            .load_user_font_bytes(SERIF)
+            .unwrap()
+            .families
+            .remove(0);
+        engine.load_user_font_bytes(TABLE).unwrap();
+        let style = format!("<math style=\"font-family:HayateTestMathTable,'{body}'\" ");
+        let xhtml = mathml(inner, true).replace("<math ", &style);
+        let settings = LayoutSettings {
+            font_family: body,
+            ..Default::default()
+        };
+        let pages = engine
+            .session(book(&xhtml))
+            .unwrap()
+            .layout(&settings)
+            .unwrap()
+            .pages;
+        glyphs(&pages)
+            .iter()
+            .map(|g| (g.source_char(), g.glyph_id, g.font_size(), g.cell().x))
+            .collect::<Vec<_>>()
+    };
+    let count = |all: &[(char, u16, f32, f32)], c| all.iter().filter(|g| g.0 == c).count();
+    let ids = |all: &[(char, u16, f32, f32)], c| {
+        all.iter()
+            .filter(|g| g.0 == c)
+            .map(|g| g.1)
+            .collect::<Vec<_>>()
+    };
+    let small = laid("<mrow><mo>(</mo><mn>1</mn><mo>)</mo></mrow>");
+    let high = |rows: usize| {
+        let tall = (0..rows).fold(String::from("<mn>1</mn>"), |inner, _| {
+            format!("<mfrac>{inner}<mn>2</mn></mfrac>")
+        });
+        laid(&format!("<mrow><mo>(</mo>{tall}<mn>3</mn></mrow>"))
+    };
+    let (two, many) = (high(1), high(5));
+    assert_eq!(count(&two, '('), 1);
+    assert_ne!(ids(&two, '('), ids(&small, '('), "{two:?}");
+    assert!(many.len() > two.len() + 4, "{many:?}");
+    assert!(count(&many, '(') >= 3, "{many:?}");
+    // 版の幅は元より広いので、後ろの字は右へ寄る。
+    let x = |all: &[(char, u16, f32, f32)], c| all.iter().find(|g| g.0 == c).unwrap().3;
+    let gap = x(&two, '3') - x(&two, '(');
+    assert!(gap > x(&small, ')') - x(&small, '('), "{two:?} {small:?}");
+
+    let face = ttf_parser::Face::parse(TABLE, 0).unwrap();
+    let base = face.glyph_index('∑').unwrap().0;
+    let sum = laid("<mo>∑</mo>");
+    assert_eq!(count(&sum, '∑'), 1);
+    assert_ne!(ids(&sum, '∑'), vec![base], "{sum:?}");
+}
+
+/// 添字は字体の添字向けの字形を使い、斜体の補正と角の寄せで基の右からずらす。
+#[test]
+fn a_formula_places_scripts_with_the_corrections_of_the_font() {
+    const TABLE: &[u8] = include_bytes!("../tests/fonts/HayateTestMathTable.ttf");
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let body = engine
+        .load_user_font_bytes(SERIF)
+        .unwrap()
+        .families
+        .remove(0);
+    engine.load_user_font_bytes(TABLE).unwrap();
+    let inner = "<msup><mn>a</mn><mn>2</mn></msup><mo>+</mo><msup><mn>b</mn><mn>2</mn></msup>\
+                 <mn>2</mn>";
+    let style = format!("<math style=\"font-family:HayateTestMathTable,'{body}'\" ");
+    let xhtml = mathml(inner, true).replace("<math ", &style);
+    let settings = LayoutSettings {
+        font_family: body,
+        ..Default::default()
+    };
+    let pages = engine
+        .session(book(&xhtml))
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages;
+    let all = glyphs(&pages);
+    let of = |c| {
+        all.iter()
+            .filter(|g| g.source_char() == c)
+            .collect::<Vec<_>>()
+    };
+    let (a, b, twos) = (of('a')[0], of('b')[0], of('2'));
+    let step = |base: &GlyphPlacement, script: &GlyphPlacement| script.cell().x - base.cell().x;
+    // 補正 0.1em と寄せ -0.05em の分だけ、`a` の上付きは `b` より右。
+    let more = step(a, twos[0]) - step(b, twos[1]);
+    assert!((more - a.font_size() * 0.05).abs() < 0.05, "{more}");
+    let face = ttf_parser::Face::parse(TABLE, 0).unwrap();
+    let plain = face.glyph_index('2').unwrap().0;
+    assert_eq!(twos[2].glyph_id, plain);
+    assert_ne!(twos[0].glyph_id, plain);
+}
+
+/// 表の無い字体でも、伸びる添え物は基の幅に合わせる。上線は矩形、`^` は字を大きくする。
+#[test]
+fn an_accent_stretches_to_the_width_of_its_base_without_a_math_table() {
+    let base = "<mrow><mn>1</mn><mn>2</mn><mn>3</mn><mn>4</mn><mn>5</mn><mn>6</mn></mrow>";
+    let laid = |accent: &str| {
+        let inner = format!("<mover>{base}<mo>{accent}</mo></mover>");
+        as_published(&mathml(&inner, true))
+    };
+    let widest = |pages: &[Page]| {
+        pages
+            .iter()
+            .flat_map(|p| p.items())
+            .filter_map(|i| match i {
+                DisplayItem::Rect(r) => Some(r.rect().width),
+                _ => None,
+            })
+            .fold(0.0, f32::max)
+    };
+    let span = |pages: &[Page]| {
+        let all = glyphs(pages);
+        let digits: Vec<_> = all
+            .iter()
+            .filter(|g| g.source_char().is_ascii_digit())
+            .collect();
+        let right = digits.last().unwrap().cell();
+        right.x + right.width - digits[0].cell().x
+    };
+    let line = laid("\u{af}");
+    assert!(
+        (widest(&line) - span(&line)).abs() < 0.5,
+        "{}",
+        widest(&line)
+    );
+    let hat = laid("^");
+    let size = |c| {
+        glyphs(&hat)
+            .iter()
+            .find(|g| g.source_char() == c)
+            .unwrap()
+            .font_size()
+    };
+    assert!(size('^') > size('1') * 1.5, "{} {}", size('^'), size('1'));
+}
+
+/// 同じ家族名で MATH 表の値だけが違う字体は、環境の鍵が違う。ページの割りの控えを使い回さない。
+#[test]
+fn a_font_that_differs_only_in_its_math_table_changes_the_environment_key() {
+    const TABLE: &[u8] = include_bytes!("../tests/fonts/HayateTestMathTable.ttf");
+    let records = u16::from_be_bytes([TABLE[4], TABLE[5]]) as usize;
+    let math = (0..records)
+        .map(|i| &TABLE[12 + i * 16..28 + i * 16])
+        .find(|record| &record[..4] == b"MATH")
+        .map(|record| u32::from_be_bytes(record[8..12].try_into().unwrap()) as usize)
+        .unwrap();
+    // 定数の表の先頭は、添字の大きさの百分率。
+    let constants = math + u16::from_be_bytes([TABLE[math + 4], TABLE[math + 5]]) as usize;
+    let mut changed = TABLE.to_vec();
+    changed[constants..constants + 2].copy_from_slice(&50i16.to_be_bytes());
+    let laid = |bytes: &[u8]| {
+        let mut engine = Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        engine.load_user_font_bytes(SERIF).unwrap();
+        engine.load_user_font_bytes(bytes).unwrap();
+        let inner = "<msup><mn>2</mn><mn>3</mn></msup>";
+        let styled = "<math style=\"font-family:HayateTestMathTable\" ";
+        let xhtml = format!("<p>{}</p>", mathml(inner, false).replace("<math ", styled));
+        let layout = engine
+            .session(book(&xhtml))
+            .unwrap()
+            .layout(&LayoutSettings::default())
+            .unwrap();
+        let script = glyphs(&layout.pages)
+            .iter()
+            .find(|g| g.source_char() == '3')
+            .unwrap()
+            .font_size();
+        (engine.layout_environment_key(), script)
+    };
+    let (before, after) = (laid(TABLE), laid(&changed));
+    assert!(after.1 < before.1, "{before:?} {after:?}");
+    assert_ne!(before.0, after.0);
+}
+
+/// `math` の CSS の家族に MATH 表を持つものがあれば、式の字はその字体で組み、寸法を表から取る。
+/// `mtext` と式の外の字は家族の先頭の字体のまま。指定が無ければ固定の比。
+#[test]
+fn a_formula_in_a_font_with_a_math_table_takes_its_metrics() {
+    const TABLE: &[u8] = include_bytes!("../tests/fonts/HayateTestMathTable.ttf");
+    let laid = |style: &str| {
+        let mut engine = Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        let body = engine
+            .load_user_font_bytes(SERIF)
+            .unwrap()
+            .families
+            .remove(0);
+        engine.load_user_font_bytes(TABLE).unwrap();
+        let style = style.replace("BODY", &body);
+        let settings = LayoutSettings {
+            font_family: body,
+            ..Default::default()
+        };
+        let inner = "<msup><mn>2</mn><mn>3</mn></msup><mtext>ab</mtext>";
+        let xhtml = format!("<p>1{}</p>", mathml(inner, false).replace("<math ", &style));
+        let pages = engine
+            .session(book(&xhtml))
+            .unwrap()
+            .layout(&settings)
+            .unwrap()
+            .pages;
+        glyphs(&pages)
+            .iter()
+            .map(|g| (g.source_char(), g.font_id, g.font_size()))
+            .collect::<Vec<_>>()
+    };
+    let of = |all: &[(char, _, f32)], c| all.iter().find(|g| g.0 == c).map(|g| (g.1, g.2)).unwrap();
+    let fixed = laid("<math ");
+    let table = laid("<math style=\"font-family:'BODY',HayateTestMathTable\" ");
+    for all in [&fixed, &table] {
+        let (base, script) = (of(all, '2').1, of(all, '3').1);
+        let scale = if all == &fixed { 0.7 } else { 0.6 };
+        assert!((script - base * scale).abs() < 0.01, "{all:?}");
+    }
+    assert_eq!(of(&table, '1').0, of(&fixed, '1').0);
+    assert_eq!(of(&table, 'a').0, of(&fixed, 'a').0);
+    assert_ne!(of(&table, '2').0, of(&fixed, '2').0);
+}

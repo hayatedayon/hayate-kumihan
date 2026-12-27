@@ -68,6 +68,7 @@ serde = ["dep:serde"]
 zip = { workspace = true, optional = true }
 quick-xml = { workspace = true, optional = true }
 fontdb.workspace = true
+ttf-parser.workspace = true
 sys-locale.workspace = true
 swash.workspace = true
 skrifa.workspace = true

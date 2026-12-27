@@ -20,6 +20,8 @@ quick-xml = "0.42"
 # `fonts/system.rs` の 1 つの関数がメモリに写して読み込む。fontdb 自身も、一覧を作る `load_system_fonts` と
 # 面の中身を調べる `with_face_data` で、同じファイルを写す（fontdb の `memmap` 機能）。
 fontdb = "0.23"
+# 式の字体の OpenType MATH 表を読む。fontdb が使う版と同じ。
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout"] }
 # 組版の言語（ロケール）。
 sys-locale = "0.3"
 # 字形の画像を描く。版は `Cargo.lock` で

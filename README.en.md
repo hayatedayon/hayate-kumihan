@@ -119,6 +119,7 @@ The crates are not published on crates.io yet, so `cargo add` cannot install the
 The library uses the fonts of the OS, and you can add more with `load_user_font_file`.
 In an environment with no fonts at all, it skips typesetting and `layout` returns an `ErrorKind::NoFonts` error.
 A chapter with characters that no usable font has is reported as `GlyphsMissing` in `warnings`.
+Formula dimensions depend on the math fonts available, so the same book can break into pages differently from one environment to another.
 To check before opening a book whether the fonts of the OS and those you added have the characters, use `Engine::covers`.
 Each format has its own Cargo feature, and the features enabled by default are `epub` for EPUB, `aozora` for Aozora Bunko text and telling a `.zip` apart, `comic` for CBZ and CBT comics, `svg` for SVG, and `regex` for regular-expression search.
 The `color-glyphs` feature, with which `glyph_image` draws colour-layer glyphs (`COLR` versions 0 and 1) in colour, is enabled by default.

@@ -63,6 +63,13 @@ pub(super) struct Shaper<'a> {
     starts: Vec<usize>,
     /// 字体の合字内キャレットの覚え（鍵と部分の数ごと）。
     carets: HashMap<(crate::ligature::Key, usize), Option<Box<[f32]>>>,
+    /// 数式の字体を家族の名前ごとに調べた結果。MATH 表が無ければ `None`。
+    math_fonts: HashMap<std::sync::Arc<str>, Option<super::math_table::MathMetrics>>,
+    math_inks: HashMap<(fontdb::ID, u16), Option<(f32, f32)>>,
+    math_system: Option<Option<(FamilyChoice, super::math_table::MathMetrics)>>,
+    math_glyphs: HashMap<(fontdb::ID, u16), Option<std::rc::Rc<super::math_table::GlyphMath>>>,
+    math_constructions:
+        HashMap<(fontdb::ID, u16, bool), Option<std::rc::Rc<super::math_table::Construction>>>,
     /// この章の数式が、斜めの線と円にまだ使える点の数。
     pub(super) math_dots: usize,
     /// 行内の要素の `line-height` を持つ字を作った。区間を作る所で読んで戻す。
@@ -203,6 +210,11 @@ impl<'a> Shaper<'a> {
             math_dots: MAX_CHAPTER_DOTS,
             line_heights_seen: false,
             break_scratch: Default::default(),
+            math_fonts: HashMap::new(),
+            math_inks: HashMap::new(),
+            math_glyphs: HashMap::new(),
+            math_system: None,
+            math_constructions: HashMap::new(),
             installed: HashMap::new(),
             lowercase: String::new(),
             body_setting: String::new(),
@@ -638,6 +650,106 @@ impl<'a> Shaper<'a> {
             FamilyChoice::Name(name) => Some((name.to_string(), false)),
             _ => None,
         }
+    }
+
+    /// 式の字を組む家族と、その字体の MATH 表の寸法。`math` に効く CSS の家族の並び、OS によくある
+    /// 数学用の字体の順で、表を持つ最初の家族。無ければ `None`。
+    pub(super) fn math_font(
+        &mut self,
+        style: &ShapeStyle,
+    ) -> Option<(FamilyChoice, super::math_table::MathMetrics)> {
+        let listed = std::iter::once(&style.family).chain(&style.family_rest);
+        for family in listed {
+            let name = match family {
+                FamilyChoice::Name(name) | FamilyChoice::Book { name, .. } => name,
+                _ => continue,
+            };
+            if let Some(metrics) = self.math_metrics(name) {
+                return Some((family.clone(), metrics));
+            }
+        }
+        // 実行環境の字体は式の指定に依らないので、1 度だけ引く。
+        if self.math_system.is_none() {
+            let found = super::math_table::SYSTEM_MATH_FONTS
+                .into_iter()
+                .find_map(|name| {
+                    let metrics = self.math_metrics(name)?;
+                    Some((FamilyChoice::Name(name.into()), metrics))
+                });
+            self.math_system = Some(found);
+        }
+        self.math_system.clone().flatten()
+    }
+
+    /// 字形の斜体の補正と角の寄せ。引いた結果は 1024 字形まで覚える。
+    pub(super) fn glyph_math(
+        &mut self,
+        id: fontdb::ID,
+        glyph: u16,
+    ) -> Option<std::rc::Rc<super::math_table::GlyphMath>> {
+        if let Some(found) = self.math_glyphs.get(&(id, glyph)) {
+            return found.clone();
+        }
+        let found = self.fs.get_font(id).and_then(|font| {
+            super::math_table::glyph_math(font.data(), font.index(), glyph).map(std::rc::Rc::new)
+        });
+        if self.math_glyphs.len() < 1024 {
+            self.math_glyphs.insert((id, glyph), found.clone());
+        }
+        found
+    }
+
+    /// 字形を伸ばす版と部品。引いた結果は 1024 字形まで覚える。
+    pub(super) fn math_construction(
+        &mut self,
+        id: fontdb::ID,
+        glyph: u16,
+        vertical: bool,
+    ) -> Option<std::rc::Rc<super::math_table::Construction>> {
+        if let Some(found) = self.math_constructions.get(&(id, glyph, vertical)) {
+            return found.clone();
+        }
+        let found = self.fs.get_font(id).and_then(|font| {
+            super::math_table::construction(font.data(), font.index(), glyph, vertical)
+                .map(std::rc::Rc::new)
+        });
+        if self.math_constructions.len() < 1024 {
+            self.math_constructions
+                .insert((id, glyph, vertical), found.clone());
+        }
+        found
+    }
+
+    /// 字形の墨の上端と下端。数学用の字体の字だけに使い、引いた値は 4096 字形まで覚える。
+    pub(super) fn glyph_ink(&mut self, id: fontdb::ID, glyph: u16) -> Option<(f32, f32)> {
+        if let Some(found) = self.math_inks.get(&(id, glyph)) {
+            return *found;
+        }
+        let found = self
+            .fs
+            .get_font(id)
+            .and_then(|font| super::math_table::ink(font.data(), font.index(), glyph));
+        if self.math_inks.len() < 4096 {
+            self.math_inks.insert((id, glyph), found);
+        }
+        found
+    }
+
+    fn math_metrics(&mut self, name: &str) -> Option<super::math_table::MathMetrics> {
+        if let Some(found) = self.math_fonts.get(name) {
+            return *found;
+        }
+        let found = self
+            .fs
+            .db()
+            .query(&fontdb::Query {
+                families: &[Family::Name(name)],
+                ..Default::default()
+            })
+            .and_then(|id| self.fs.get_font(id))
+            .and_then(|font| super::math_table::MathMetrics::read(font.data(), font.index()));
+        self.math_fonts.insert(name.into(), found);
+        found
     }
 
     /// `font-family` の先頭から見て、使える最初の字体か総称。先頭の字体が無いときは、

@@ -611,6 +611,9 @@ impl PaginationCache {
     /// when the `line-height` of each element began to set the height of its lines,
     /// when letters sticking out of those lines began to be kept inside the page, and
     /// columns to be filled by the heights of the lines, which moves where pages break,
+    /// when formulas began to be typeset with the font that has a `MATH` table and to take
+    /// their sizes from it, and the accents above and below to stretch to the width of
+    /// their base, which moves where pages break,
     /// when the fonts of a book entered the book key,
     /// and when fonts declared in `<style>` elements or written as `data:` URLs
     /// began to be used, and a book that declares one family with several fonts to

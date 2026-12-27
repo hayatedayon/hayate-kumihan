@@ -558,6 +558,7 @@ dependencies = [
  "swash",
  "sys-locale",
  "tiny-skia",
+ "ttf-parser",
  "unicode-bidi",
  "unicode-linebreak",
  "unicode-normalization",

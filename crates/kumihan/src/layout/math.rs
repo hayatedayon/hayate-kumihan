@@ -1,7 +1,8 @@
 //! MathML の数式を、箱の寸法を持つ `Item::Math` に組む。
 
 use super::math_dict::{self, Form, Properties};
-use super::{Glyph, Item, MathExtra, PlainBefore, RunStyle, Shaper};
+use super::math_table::MathMetrics;
+use super::{FamilyChoice, Glyph, Item, MathExtra, PlainBefore, RunStyle, Shaper};
 use crate::html::{mathml_to_text_traced, MathPart};
 use std::collections::HashMap;
 
@@ -10,24 +11,6 @@ pub(super) const MIN_FORMULA_SCALE: f32 = consts::MIN_SIZE;
 
 /// 組版の比と上限。比は字の大きさに対する値。
 mod consts {
-    /// 上下の添字の字の大きさ。
-    pub(super) const SCRIPT_SCALE: f32 = 0.7;
-    /// 分数の分子と分母の字の大きさ。
-    pub(super) const FRACTION_SCALE: f32 = 0.72;
-    /// 冪根の指数の字の大きさ。
-    pub(super) const INDEX_SCALE: f32 = 0.55;
-    /// 表のセルの字の大きさ。
-    /// 大きな演算子（∑ など）の字の大きさ。
-    pub(super) const LARGE_OP_SCALE: f32 = 1.35;
-    /// 字の上下の枠。
-    pub(super) const ASCENT: f32 = 0.8;
-    pub(super) const DESCENT: f32 = 0.2;
-    /// 分数の横線の高さと太さ。
-    pub(super) const AXIS: f32 = 0.28;
-    pub(super) const RULE: f32 = 0.045;
-    /// 上付きを上げる量と下付きを下げる量。
-    pub(super) const SUP_RAISE: f32 = 0.45;
-    pub(super) const SUB_LOWER: f32 = 0.25;
     /// 字の大きさの下限と上限（式の元の字の大きさに対する比）。
     pub(super) const MIN_SIZE: f32 = 0.3;
     pub(super) const MAX_SIZE: f32 = 6.0;
@@ -422,7 +405,7 @@ impl Thickness {
     }
 
     fn px(self, size: f32) -> f32 {
-        let standard = (size * consts::RULE).max(1.0);
+        let standard = (size * MathMetrics::FIXED.rule).max(1.0);
         let px = match self {
             Thickness::Factor(f) => standard * f,
             Thickness::Length(l) => l.px(size, standard),
@@ -539,9 +522,9 @@ enum MathSize {
 impl StyleAttrs {
     fn read(elem: &MathElem) -> Option<StyleAttrs> {
         let size = elem.attr("mathsize").and_then(|v| match v.trim() {
-            "small" => Some(MathSize::Factor(consts::SCRIPT_SCALE)),
+            "small" => Some(MathSize::Factor(MathMetrics::FIXED.script_scale)),
             "normal" => Some(MathSize::Factor(1.0)),
-            "big" => Some(MathSize::Factor(1.0 / consts::SCRIPT_SCALE)),
+            "big" => Some(MathSize::Factor(1.0 / MathMetrics::FIXED.script_scale)),
             other => Length::parse(other).map(MathSize::Length),
         });
         let script_level = elem.attr("scriptlevel").and_then(|v| {
@@ -1588,6 +1571,13 @@ pub(super) struct MathRect {
     pub(super) color: [u8; 4],
 }
 
+/// 縦に伸ばした字形。`glyphs` の 2 つ目は、墨の上端を 0 とした字の枠の上端。
+struct Tall {
+    glyphs: Vec<(Glyph, f32)>,
+    advance: f32,
+    height: f32,
+}
+
 /// A laid-out math box: glyphs and rules positioned relative to
 /// the box's left edge and baseline (y down, so glyph tops are
 /// negative).
@@ -1734,7 +1724,7 @@ impl Context {
         }
     }
 
-    fn with(&self, attrs: &StyleAttrs) -> Context {
+    fn with(&self, attrs: &StyleAttrs, metrics: &MathMetrics) -> Context {
         let mut next = *self;
         if let Some((relative, level)) = attrs.script_level {
             let level = if relative {
@@ -1744,7 +1734,7 @@ impl Context {
             };
             let steps = i32::from(level) - i32::from(self.script_level);
             next.script_level = level;
-            next.size = self.clamp(self.size * consts::SCRIPT_SCALE.powi(steps.clamp(-8, 8)));
+            next.size = self.clamp(self.size * metrics.script_scale.powi(steps.clamp(-8, 8)));
         }
         match attrs.size {
             Some(MathSize::Factor(f)) => next.size = self.clamp(next.size * f),
@@ -1765,6 +1755,12 @@ struct Typesetter<'a, 'b> {
     body: BodyText,
     /// `mathsize` で大きさを変えた所がある。
     resized: bool,
+    /// 寸法の比。
+    metrics: MathMetrics,
+    /// 式の字（`mtext` のほか）を組む、MATH 表を持つ家族。無ければ本文の字体。
+    math_family: Option<FamilyChoice>,
+    /// 組んでいる token が本文の字体のもの（`mtext`）。
+    text_font: bool,
     /// 字体に無い字の代わりの字形（U+FFFD）。
     missing: Option<(fontdb::ID, u16)>,
     /// 斜めの線と円に残る点の数。
@@ -1794,9 +1790,26 @@ enum Choice {
 }
 
 impl Typesetter<'_, '_> {
-    fn shape(&mut self, text: &str, cx: &Context) -> Vec<Glyph> {
+    /// 式の字を組む指定。
+    fn formula_style(&self, cx: &Context) -> RunStyle {
         let mut style = self.style.clone();
         style.paint.color = cx.color;
+        if let Some(family) = self.math_family.as_ref().filter(|_| !self.text_font) {
+            let shape = std::rc::Rc::make_mut(&mut style.shape);
+            shape.family = family.clone();
+            // 添字は、字体が持つ添字向けの字形にする。
+            if self.metrics.table.is_some() && cx.script_level > 0 {
+                let level = cx.script_level.min(2).unsigned_abs();
+                shape
+                    .font_features
+                    .push(("ssty".to_string(), u32::from(level)));
+            }
+        }
+        style
+    }
+
+    fn shape(&mut self, text: &str, cx: &Context) -> Vec<Glyph> {
+        let style = self.formula_style(cx);
         self.shaper.shape(text, cx.size, false, &style, self.offset)
     }
 
@@ -1877,8 +1890,7 @@ impl Typesetter<'_, '_> {
     /// 本文の書体を斜体・太字にして `text` を整形する。
     fn shape_face(&mut self, text: &str, variant: Variant, cx: &Context) -> Vec<Glyph> {
         let (italic, bold) = faces_of(variant);
-        let mut style = self.style.clone();
-        style.paint.color = cx.color;
+        let mut style = self.formula_style(cx);
         std::rc::Rc::make_mut(&mut style.shape).italic |= italic;
         if bold {
             std::rc::Rc::make_mut(&mut style.shape).weight = 700;
@@ -1942,25 +1954,323 @@ impl Typesetter<'_, '_> {
             self.offset = last as usize + 1;
         }
         let width: f32 = glyphs.iter().map(|g| g.advance).sum();
+        let (ascent, descent) = self.ink_extent(&glyphs).map_or(
+            (self.metrics.ascent, self.metrics.descent),
+            |(top, bottom)| (top, (-bottom).max(0.0)),
+        );
         let mut bx = MathBox {
             width,
-            ascent: cx.size * consts::ASCENT,
-            descent: cx.size * consts::DESCENT,
+            ascent: cx.size * ascent,
+            descent: cx.size * descent,
             ..MathBox::empty()
         };
         let mut x = 0.0;
         for g in glyphs {
             let advance = g.advance;
-            bx.glyphs.push((g, x, -cx.size * consts::ASCENT));
+            bx.glyphs.push((g, x, -cx.size * self.metrics.ascent));
             x += advance;
         }
         bx
     }
 
+    /// 表のある字体の字なら、字形の墨の上端と下端（比）。
+    fn ink_extent(&mut self, glyphs: &[Glyph]) -> Option<(f32, f32)> {
+        if self.metrics.table.is_none() || self.text_font {
+            return None;
+        }
+        glyphs
+            .iter()
+            .filter_map(|g| self.shaper.glyph_ink(g.font_id, g.glyph_id))
+            .reduce(|a, b| (a.0.max(b.0), a.1.min(b.1)))
+    }
+
+    /// `g` を縦に `target`（画素）以上へ伸ばした版か組み立て。表を持たない字体の字や、版も部品も無い
+    /// 字では `None`。版が届かず組み立てもできなければ、いちばん大きい版。
+    fn tall(&mut self, g: &Glyph, target: f32) -> Option<Tall> {
+        self.metrics.table?;
+        let size = g.font_size;
+        let built = self.shaper.math_construction(g.font_id, g.glyph_id, true)?;
+        let em = target / size;
+        let baseline = size * self.metrics.ascent;
+        let variant = built.variants.iter().find(|v| v.1 >= em);
+        if variant.is_none() {
+            if let Some((parts, length)) =
+                super::math_table::assemble(&built.parts, built.min_overlap, em)
+            {
+                let mut glyphs = Vec::with_capacity(parts.len());
+                let mut advance = 0.0_f32;
+                for (part, at) in parts {
+                    let (_, bottom) = self.shaper.glyph_ink(g.font_id, part.glyph)?;
+                    let mut piece = g.clone();
+                    piece.glyph_id = part.glyph;
+                    piece.advance = part.advance * size;
+                    piece.annotation = true;
+                    piece.char_len = 0;
+                    advance = advance.max(piece.advance);
+                    // 部品の墨の下端を、下から `at` の所に置く。
+                    let y = (length - at + bottom) * size - baseline;
+                    glyphs.push((piece, y));
+                }
+                return Some(Tall {
+                    glyphs,
+                    advance,
+                    height: length * size,
+                });
+            }
+        }
+        let &(id, _, width) =
+            variant.or_else(|| built.variants.iter().max_by(|a, b| a.1.total_cmp(&b.1)))?;
+        let (top, bottom) = self.shaper.glyph_ink(g.font_id, id)?;
+        let mut tall = g.clone();
+        tall.glyph_id = id;
+        tall.advance = width * size;
+        Some(Tall {
+            advance: tall.advance,
+            glyphs: vec![(tall, top * size - baseline)],
+            height: (top - bottom) * size,
+        })
+    }
+
+    /// 添え物の 1 字を `target` の幅へ伸ばす。表があれば横の版と組み立て、無ければ上線と下線は
+    /// 矩形、矢印は矩形と矢じりの字、ほかは字を大きくする（3.5 倍まで）。
+    fn stretch_wide(&mut self, bx: &mut MathBox, target: f32) {
+        let ([(g, x, y)], true) = (bx.glyphs.as_slice(), bx.rects.is_empty()) else {
+            return;
+        };
+        if g.advance >= target * 0.95 || !target.is_finite() {
+            return;
+        }
+        let (g, x, y) = (g.clone(), *x, *y);
+        if let Some((glyphs, width)) = self.wide_glyphs(&g, target) {
+            bx.glyphs = glyphs
+                .into_iter()
+                .map(|(piece, dx)| (piece, x + dx, y))
+                .collect();
+            bx.width = bx.width.max(width);
+            return;
+        }
+        let size = g.font_size;
+        let thick = (size * self.metrics.rule).max(1.0);
+        let color = g.color;
+        if matches!(
+            g.ch,
+            '_' | '\u{af}' | '\u{203e}' | '\u{2015}' | '\u{305}' | '\u{332}'
+        ) {
+            // 線は矩形で描き、字は本文の位置のためだけに見えなくして残す。
+            let mut hidden = g;
+            hidden.color[3] = 0;
+            bx.glyphs = vec![(hidden, x, y)];
+            bx.rects.clear();
+            bx.ascent = thick + size * 0.1;
+            bx.descent = 0.0;
+            bx.width = target;
+            bx.rule(0.0, -thick, target, thick, color);
+            return;
+        }
+        let ink = self.shaper.glyph_ink(g.font_id, g.glyph_id);
+        if let (true, Some((top, bottom))) = (matches!(g.ch, '\u{2192}' | '\u{2190}'), ink) {
+            // 矢じりの字を端に置き、残りを軸の高さの矩形でつなぐ。
+            let baseline = y + size * self.metrics.ascent;
+            let middle = baseline - (top + bottom) / 2.0 * size;
+            let head = g.advance;
+            let (glyph_x, from) = if g.ch == '\u{2192}' {
+                (target - head, 0.0)
+            } else {
+                (0.0, head / 2.0)
+            };
+            bx.glyphs = vec![(g, glyph_x, y)];
+            bx.width = target;
+            bx.rule(
+                from,
+                middle - thick / 2.0,
+                target - head / 2.0,
+                thick,
+                color,
+            );
+            return;
+        }
+        let factor = (target / g.advance).min(3.5);
+        if factor.is_finite() && factor > 1.0 {
+            let mut scaled = g;
+            scaled.scale(factor);
+            bx.width = bx.width.max(scaled.advance);
+            bx.glyphs = vec![(scaled, x, y * factor)];
+            bx.ascent *= factor;
+            bx.descent *= factor;
+        }
+    }
+
+    /// `g` を横に `target`（画素）以上へ伸ばした版か組み立て。表の無い字体の字では `None`。
+    /// 字形と、左端からの位置と、全体の幅を返す。
+    fn wide_glyphs(&mut self, g: &Glyph, target: f32) -> Option<(Vec<(Glyph, f32)>, f32)> {
+        self.metrics.table?;
+        let size = g.font_size;
+        let built = self
+            .shaper
+            .math_construction(g.font_id, g.glyph_id, false)?;
+        let em = target / size;
+        let variant = built.variants.iter().find(|v| v.1 >= em);
+        if variant.is_none() {
+            if let Some((parts, length)) =
+                super::math_table::assemble(&built.parts, built.min_overlap, em)
+            {
+                let glyphs = parts
+                    .into_iter()
+                    .map(|(part, at)| {
+                        let mut piece = g.clone();
+                        piece.glyph_id = part.glyph;
+                        piece.advance = part.advance * size;
+                        piece.annotation = true;
+                        piece.char_len = 0;
+                        (piece, at * size)
+                    })
+                    .collect();
+                return Some((glyphs, length * size));
+            }
+        }
+        let &(id, _, width) =
+            variant.or_else(|| built.variants.iter().max_by(|a, b| a.1.total_cmp(&b.1)))?;
+        let mut wide = g.clone();
+        wide.glyph_id = id;
+        wide.advance = width * size;
+        Some((vec![(wide, 0.0)], width * size))
+    }
+
+    /// 表の版で大きくした大きな演算子。中心は軸の高さ。版が無ければ `None`。
+    fn large_operator(
+        &mut self,
+        text: &str,
+        identifier: bool,
+        source: TokenSource,
+        cx: &Context,
+    ) -> Option<MathBox> {
+        let table = self.metrics.table?;
+        let offset = self.offset;
+        let mut bx = self.token(text, identifier, source, cx);
+        let grown = match bx.glyphs.as_slice() {
+            [(g, ..)] => self.tall(g, cx.size * table.display_op_height),
+            _ => None,
+        };
+        let Some(grown) = grown else {
+            self.offset = offset;
+            return None;
+        };
+        let (_, x, _) = bx.glyphs.remove(0);
+        let axis = cx.size * self.metrics.axis;
+        let top = -axis - grown.height / 2.0;
+        bx.width = x + grown.advance;
+        bx.ascent = -top;
+        bx.descent = top + grown.height;
+        bx.glyphs
+            .extend(grown.glyphs.into_iter().map(|(g, y)| (g, x, top + y)));
+        Some(bx)
+    }
+
+    /// 上付きを上げる量と下付きを下げる量。表があれば、基と添字の墨の高さも見る。
+    fn script_shifts(
+        &self,
+        size: f32,
+        base: &MathBox,
+        sub: Option<&MathBox>,
+        sup: Option<&MathBox>,
+    ) -> (f32, f32) {
+        let mut raise = size * self.metrics.sup_raise;
+        let mut lower = size * self.metrics.sub_lower;
+        let Some(t) = self.metrics.table else {
+            return (raise, lower);
+        };
+        if let Some(sup) = sup {
+            raise = raise
+                .max(sup.descent + size * t.sup_bottom_min)
+                .max(base.ascent - size * t.sup_drop_max);
+        }
+        if let Some(sub) = sub {
+            lower = lower
+                .max(sub.ascent - size * t.sub_top_max)
+                .max(base.descent + size * t.sub_drop_min);
+        }
+        if let (Some(sub), Some(sup)) = (sub, sup) {
+            let gap = (raise - sup.descent) - (sub.ascent - lower);
+            let short = size * t.sub_sup_gap - gap;
+            if short > 0.0 {
+                // まず上付きを上げ、上げ切れない分は下付きを下げる。
+                let room = size * t.sup_bottom_max_with_sub - (raise - sup.descent);
+                let up = short.min(room.max(0.0));
+                raise += up;
+                lower += short - up;
+            }
+        }
+        (raise, lower)
+    }
+
+    /// 添字を基の右端から横に寄せる量（上付き、下付き）。基が 1 字で、表の字体のときだけ寄せる。
+    fn script_offsets(
+        &mut self,
+        base: &MathBox,
+        sub: Option<(&MathBox, f32)>,
+        sup: Option<(&MathBox, f32)>,
+    ) -> (f32, f32) {
+        let ([(g, ..)], true) = (base.glyphs.as_slice(), base.rects.is_empty()) else {
+            return (0.0, 0.0);
+        };
+        if self.metrics.table.is_none() {
+            return (0.0, 0.0);
+        }
+        let (size, ascent, descent) = (g.font_size, base.ascent, base.descent);
+        let Some(of_base) = self.shaper.glyph_math(g.font_id, g.glyph_id) else {
+            return (0.0, 0.0);
+        };
+        let mut script = |bx: &MathBox| {
+            bx.glyphs
+                .first()
+                .map(|(g, ..)| (self.shaper.glyph_math(g.font_id, g.glyph_id), g.font_size))
+        };
+        // 2 つの高さ（添字の墨の端と基の墨の端）で角の寄せを足し、小さいほうを使う。
+        let at = |heights: [f32; 2],
+                  rise: f32,
+                  ssize: f32,
+                  base_corner: &dyn Fn(f32) -> f32,
+                  script_corner: &dyn Fn(f32) -> f32| {
+            heights
+                .into_iter()
+                .map(|h| base_corner(h / size) * size + script_corner((h - rise) / ssize) * ssize)
+                .fold(f32::INFINITY, f32::min)
+        };
+        let sup = sup.map_or(0.0, |(bx, raise)| {
+            let (of_script, ssize) = script(bx).unwrap_or((None, size));
+            let kern = at(
+                [raise - bx.descent, ascent],
+                raise,
+                ssize,
+                &|h| of_base.top_right.at(h),
+                &|h| of_script.as_ref().map_or(0.0, |m| m.bottom_left.at(h)),
+            );
+            of_base.italics * size + kern
+        });
+        let sub = sub.map_or(0.0, |(bx, lower)| {
+            let (of_script, ssize) = script(bx).unwrap_or((None, size));
+            at(
+                [bx.ascent - lower, -descent],
+                -lower,
+                ssize,
+                &|h| of_base.bottom_right.at(h),
+                &|h| of_script.as_ref().map_or(0.0, |m| m.top_left.at(h)),
+            )
+        });
+        (sup, sub)
+    }
+
+    /// 添字の後ろに足す空き。
+    fn after_script(&self, size: f32) -> f32 {
+        self.metrics
+            .table
+            .map_or(0.0, |t| size * t.space_after_script)
+    }
+
     /// 本文の字ではない字形（分数の斜線など）。字の位置を数えない。
     fn decoration(&mut self, ch: char, size: f32, cx: &Context) -> Option<Glyph> {
-        let mut style = self.style.clone();
-        style.paint.color = cx.color;
+        self.text_font = false;
+        let mut style = self.formula_style(cx);
         std::rc::Rc::make_mut(&mut style.shape).emphasis = false;
         let mut glyph = self
             .shaper
@@ -1987,8 +2297,8 @@ impl Typesetter<'_, '_> {
         match node {
             MathNode::Empty => MathBox {
                 width: 0.0,
-                ascent: size * consts::ASCENT,
-                descent: size * consts::DESCENT,
+                ascent: size * self.metrics.ascent,
+                descent: size * self.metrics.descent,
                 ..MathBox::empty()
             },
             MathNode::Token {
@@ -1996,16 +2306,21 @@ impl Typesetter<'_, '_> {
                 identifier,
                 op,
                 source,
-                ..
+                space_like,
             } => {
+                // 空白扱いの token は `mtext` で、本文の字体で組む。
+                self.text_font = *space_like;
                 // 大きな演算子は、行の中の式（`displaystyle` が偽）でなければ大きく組む。
                 let large = op.as_ref().is_some_and(|op| op.properties(text).largeop);
                 if large && cx.display {
+                    if let Some(bx) = self.large_operator(text, *identifier, *source, cx) {
+                        return bx;
+                    }
                     self.token(
                         text,
                         *identifier,
                         *source,
-                        &cx.scaled(consts::LARGE_OP_SCALE),
+                        &cx.scaled(self.metrics.large_op_scale),
                     )
                 } else {
                     self.token(text, *identifier, *source, cx)
@@ -2028,7 +2343,7 @@ impl Typesetter<'_, '_> {
             }
             MathNode::Styled { attrs, child } => {
                 self.resized |= attrs.size.is_some();
-                let next = cx.with(attrs);
+                let next = cx.with(attrs, &self.metrics);
                 let mut bx = self.layout(child, &next);
                 if let Some(color) = attrs.background {
                     let mut behind = MathBox::empty();
@@ -2134,8 +2449,8 @@ impl Typesetter<'_, '_> {
                 // 負の空きで戻しても、行の幅は負にしない。
                 bx.width = bx.width.max(0.0);
                 if bx.ascent == 0.0 && bx.descent == 0.0 {
-                    bx.ascent = size * consts::ASCENT;
-                    bx.descent = size * consts::DESCENT;
+                    bx.ascent = size * self.metrics.ascent;
+                    bx.descent = size * self.metrics.descent;
                 }
                 let moved = self.stretch(&mut bx, &fences, cx, collect);
                 if collect {
@@ -2171,20 +2486,30 @@ impl Typesetter<'_, '_> {
                         ..*cx
                     }
                 } else {
-                    cx.script(consts::FRACTION_SCALE)
+                    cx.script(self.metrics.fraction_scale)
                 };
                 let num_box = self.layout(num, &small);
                 let den_box = self.layout(den, &small);
-                let rule_h = thickness.map_or((size * consts::RULE).max(1.0), |t| t.px(size));
-                let rule_y = -size * consts::AXIS;
+                let rule_h = thickness.map_or((size * self.metrics.rule).max(1.0), |t| t.px(size));
+                let rule_y = -size * self.metrics.axis;
                 if *bevelled {
                     return self.bevel(num_box, den_box, cx);
                 }
                 let pad = size * 0.18;
                 let width = num_box.width.max(den_box.width) + pad * 2.0;
                 let gap = size * 0.12;
-                let num_baseline = rule_y - gap - num_box.descent;
-                let den_baseline = rule_y + rule_h + gap + den_box.ascent;
+                let mut rule_y = rule_y;
+                let mut num_baseline = rule_y - gap - num_box.descent;
+                let mut den_baseline = rule_y + rule_h + gap + den_box.ascent;
+                if let Some(t) = self.metrics.table {
+                    // 表の軸は横線の中心。
+                    rule_y -= rule_h / 2.0;
+                    let pick = |display, plain| size * if cx.display { display } else { plain };
+                    num_baseline = (-pick(t.num_shift_display, t.num_shift))
+                        .min(rule_y - pick(t.num_gap_display, t.num_gap) - num_box.descent);
+                    den_baseline = pick(t.den_shift_display, t.den_shift)
+                        .max(rule_y + rule_h + pick(t.den_gap_display, t.den_gap) + den_box.ascent);
+                }
                 let mut bx = MathBox {
                     width,
                     ascent: -(num_baseline - num_box.ascent),
@@ -2206,7 +2531,7 @@ impl Typesetter<'_, '_> {
             MathNode::Sqrt(inner, at) | MathNode::Root(inner, _, at) => {
                 let index = match node {
                     MathNode::Root(_, index, _) => {
-                        Some(self.layout(index, &cx.script(consts::INDEX_SCALE)))
+                        Some(self.layout(index, &cx.script(self.metrics.index_scale)))
                     }
                     _ => None,
                 };
@@ -2217,24 +2542,66 @@ impl Typesetter<'_, '_> {
                     at: *at,
                     parts: &[MathPart::Open],
                 };
+                self.text_font = false;
                 let radical = self.token("√", false, source, cx).glyphs;
                 self.offset = end;
-                let rad_w = radical.first().map(|g| g.0.advance).unwrap_or(size * 0.6);
-                let index_w = index.as_ref().map(|b| b.width * 0.7).unwrap_or(0.0);
-                let gap = size * 0.1;
-                let rule_h = (size * consts::RULE).max(1.0);
+                let mut rad_w = radical.first().map(|g| g.0.advance).unwrap_or(size * 0.6);
+                let table = self.metrics.table;
+                let mut index_w = index.as_ref().map(|b| b.width * 0.7).unwrap_or(0.0);
+                let mut index_dx = 0.0;
+                let mut gap = size * 0.1;
+                let mut rule_h = (size * self.metrics.rule).max(1.0);
+                let mut extra = 0.0;
+                if let Some(t) = table {
+                    let display = if cx.display {
+                        t.radical_gap_display
+                    } else {
+                        t.radical_gap
+                    };
+                    gap = size * display;
+                    rule_h = (size * t.radical_rule).max(1.0);
+                    extra = size * t.radical_extra;
+                    if let Some(index_box) = &index {
+                        index_dx = size * t.kern_before;
+                        index_w = (index_dx + index_box.width + size * t.kern_after).max(0.0);
+                    }
+                }
+                // 表があれば、横線の上端から中身の下端までを覆う版か組み立てにする。
+                let top = -(inner_box.ascent + gap + rule_h);
+                let grown = match radical.first() {
+                    Some((g, ..)) => self.tall(g, inner_box.descent - top),
+                    None => None,
+                };
+                if let Some(grown) = &grown {
+                    rad_w = grown.advance;
+                }
                 let mut bx = MathBox {
                     width: index_w + rad_w + inner_box.width + gap,
-                    ascent: inner_box.ascent + gap + rule_h,
+                    ascent: inner_box.ascent + gap + rule_h + extra,
                     descent: inner_box.descent,
                     ..MathBox::empty()
                 };
                 if let Some(index_box) = index {
-                    let dy = -inner_box.ascent * 0.55;
-                    bx.absorb(index_box, 0.0, dy);
+                    let mut dy = -inner_box.ascent * 0.55;
+                    if let Some(t) = table {
+                        // 指数の下端を、根号の高さのこの割合の所に置く。
+                        let height = inner_box.ascent + gap + rule_h + inner_box.descent;
+                        dy = inner_box.descent - height * t.degree_raise - index_box.descent;
+                        bx.ascent = bx.ascent.max(index_box.ascent - dy);
+                    }
+                    bx.absorb(index_box, index_dx, dy);
                 }
-                for (g, x, _) in radical {
-                    bx.glyphs.push((g, index_w + x, -inner_box.ascent));
+                match grown {
+                    Some(grown) => {
+                        bx.descent = bx.descent.max(top + grown.height);
+                        bx.glyphs
+                            .extend(grown.glyphs.into_iter().map(|(g, y)| (g, index_w, top + y)));
+                    }
+                    None => {
+                        for (g, x, _) in radical {
+                            bx.glyphs.push((g, index_w + x, -inner_box.ascent));
+                        }
+                    }
                 }
                 let inner_dx = index_w + rad_w;
                 bx.rule(
@@ -2249,30 +2616,32 @@ impl Typesetter<'_, '_> {
             }
             MathNode::Sup(base, sup) => {
                 let base_box = self.layout(base, cx);
-                let sup_box = self.layout(sup, &cx.script(consts::SCRIPT_SCALE));
-                let raise = size * consts::SUP_RAISE;
+                let sup_box = self.layout(sup, &cx.script(self.metrics.script_scale));
+                let (raise, _) = self.script_shifts(size, &base_box, None, Some(&sup_box));
+                let (kern, _) = self.script_offsets(&base_box, None, Some((&sup_box, raise)));
                 let mut bx = MathBox {
-                    width: base_box.width + sup_box.width,
+                    width: base_box.width + sup_box.width + kern + self.after_script(size),
                     ascent: base_box.ascent.max(raise + sup_box.ascent),
                     descent: base_box.descent,
                     ..MathBox::empty()
                 };
-                let dx = base_box.width;
+                let dx = base_box.width + kern;
                 bx.absorb(base_box, 0.0, 0.0);
                 bx.absorb(sup_box, dx, -raise);
                 bx
             }
             MathNode::Sub(base, sub) => {
                 let base_box = self.layout(base, cx);
-                let sub_box = self.layout(sub, &cx.script(consts::SCRIPT_SCALE));
-                let lower = size * consts::SUB_LOWER;
+                let sub_box = self.layout(sub, &cx.script(self.metrics.script_scale));
+                let (_, lower) = self.script_shifts(size, &base_box, Some(&sub_box), None);
+                let (_, kern) = self.script_offsets(&base_box, Some((&sub_box, lower)), None);
                 let mut bx = MathBox {
-                    width: base_box.width + sub_box.width,
+                    width: base_box.width + sub_box.width + kern + self.after_script(size),
                     ascent: base_box.ascent,
                     descent: base_box.descent.max(lower + sub_box.descent),
                     ..MathBox::empty()
                 };
-                let dx = base_box.width;
+                let dx = base_box.width + kern;
                 bx.absorb(base_box, 0.0, 0.0);
                 bx.absorb(sub_box, dx, lower);
                 bx
@@ -2284,7 +2653,7 @@ impl Typesetter<'_, '_> {
             MathNode::Multi { base, post, pre } => {
                 // 字の位置は本文の形と同じく、基、後ろの添字、前の添字の順に数える。
                 let base_box = self.layout(base, cx);
-                let script = cx.script(consts::SCRIPT_SCALE);
+                let script = cx.script(self.metrics.script_scale);
                 let post: Vec<(MathBox, MathBox)> = post
                     .iter()
                     .map(|(sub, sup)| (self.layout(sub, &script), self.layout(sup, &script)))
@@ -2293,8 +2662,13 @@ impl Typesetter<'_, '_> {
                     .iter()
                     .map(|(sub, sup)| (self.layout(sub, &script), self.layout(sup, &script)))
                     .collect();
-                let raise = size * consts::SUP_RAISE;
-                let lower = size * consts::SUB_LOWER;
+                // 全部の添字の組で、同じ上げ下げにする。
+                let (mut raise, mut lower) = self.script_shifts(size, &base_box, None, None);
+                for (sub, sup) in pre.iter().chain(&post) {
+                    let (up, down) = self.script_shifts(size, &base_box, Some(sub), Some(sup));
+                    (raise, lower) = (raise.max(up), lower.max(down));
+                }
+                let after = self.after_script(size);
                 let mut bx = MathBox {
                     ascent: base_box.ascent,
                     descent: base_box.descent,
@@ -2313,7 +2687,7 @@ impl Typesetter<'_, '_> {
                     let x = bx.width;
                     bx.absorb(sup, x + sup_dx, -raise);
                     bx.absorb(sub, x + sub_dx, lower);
-                    bx.width += width;
+                    bx.width += width + after;
                 };
                 for (sub, sup) in pre {
                     attach(&mut bx, sub, sup, true);
@@ -2344,12 +2718,14 @@ impl Typesetter<'_, '_> {
         sup: &MathNode,
         cx: &Context,
     ) -> MathBox {
-        let script = cx.script(consts::SCRIPT_SCALE);
+        let script = cx.script(self.metrics.script_scale);
         let sub_box = self.layout(sub, &script);
         let sup_box = self.layout(sup, &script);
-        let raise = cx.size * consts::SUP_RAISE;
-        let lower = cx.size * consts::SUB_LOWER;
-        let script_w = sub_box.width.max(sup_box.width);
+        let (raise, lower) = self.script_shifts(cx.size, &base_box, Some(&sub_box), Some(&sup_box));
+        let (sup_kern, sub_kern) =
+            self.script_offsets(&base_box, Some((&sub_box, lower)), Some((&sup_box, raise)));
+        let script_w =
+            (sup_kern + sup_box.width).max(sub_kern + sub_box.width) + self.after_script(cx.size);
         let mut bx = MathBox {
             width: base_box.width + script_w,
             ascent: base_box.ascent.max(raise + sup_box.ascent),
@@ -2358,8 +2734,8 @@ impl Typesetter<'_, '_> {
         };
         let dx = base_box.width;
         bx.absorb(base_box, 0.0, 0.0);
-        bx.absorb(sup_box, dx, -raise);
-        bx.absorb(sub_box, dx, lower);
+        bx.absorb(sup_box, dx + sup_kern, -raise);
+        bx.absorb(sub_box, dx + sub_kern, lower);
         bx
     }
 
@@ -2382,11 +2758,14 @@ impl Typesetter<'_, '_> {
                 (Some(under), Some(over)) => self.sub_sup(base_box, under, over, cx),
                 (Some(script), None) | (None, Some(script)) => {
                     let up = over.is_some();
-                    let script_box = self.layout(script, &cx.script(consts::SCRIPT_SCALE));
+                    let script_box = self.layout(script, &cx.script(self.metrics.script_scale));
                     let shift = if up {
-                        -size * consts::SUP_RAISE
+                        -self
+                            .script_shifts(size, &base_box, None, Some(&script_box))
+                            .0
                     } else {
-                        size * consts::SUB_LOWER
+                        self.script_shifts(size, &base_box, Some(&script_box), None)
+                            .1
                     };
                     let mut bx = MathBox {
                         width: base_box.width + script_box.width,
@@ -2403,24 +2782,38 @@ impl Typesetter<'_, '_> {
             };
         }
         let base_box = self.layout(base, cx);
-        let script = cx.script(consts::SCRIPT_SCALE);
+        let script = cx.script(self.metrics.script_scale);
         let under_cx = if accent_under { cx } else { &script };
         let over_cx = if accent { cx } else { &script };
-        let under_box = under.as_ref().map(|n| self.layout(n, under_cx));
-        let over_box = over.as_ref().map(|n| self.layout(n, over_cx));
+        let mut under_box = under.as_ref().map(|n| self.layout(n, under_cx));
+        let mut over_box = over.as_ref().map(|n| self.layout(n, over_cx));
+        // 横に伸びる添え物は、基の幅に合わせる。
+        for (node, bx) in [(under, &mut under_box), (over, &mut over_box)] {
+            if let (Some(node), Some(bx)) = (node, bx.as_mut()) {
+                if stretches_across(node) {
+                    self.stretch_wide(bx, base_box.width);
+                }
+            }
+        }
         let width = base_box
             .width
             .max(under_box.as_ref().map(|b| b.width).unwrap_or(0.0))
             .max(over_box.as_ref().map(|b| b.width).unwrap_or(0.0));
         let gap = size * 0.08;
-        let over_h = over_box
-            .as_ref()
-            .map(|b| b.ascent + b.descent + gap)
-            .unwrap_or(0.0);
-        let under_h = under_box
-            .as_ref()
-            .map(|b| b.ascent + b.descent + gap)
-            .unwrap_or(0.0);
+        // 基の上端と下端から、添え物の基線までの離れ。表があれば、大きな演算子の決まりを使う。
+        let table = self.metrics.table;
+        let over_rise = over_box.as_ref().map_or(0.0, |b| {
+            table.filter(|_| !accent).map_or(gap + b.descent, |t| {
+                (size * t.upper_gap + b.descent).max(size * t.upper_rise)
+            })
+        });
+        let under_drop = under_box.as_ref().map_or(0.0, |b| {
+            table.filter(|_| !accent_under).map_or(gap + b.ascent, |t| {
+                (size * t.lower_gap + b.ascent).max(size * t.lower_drop)
+            })
+        });
+        let over_h = over_box.as_ref().map_or(0.0, |b| over_rise + b.ascent);
+        let under_h = under_box.as_ref().map_or(0.0, |b| under_drop + b.descent);
         let mut bx = MathBox {
             width,
             ascent: base_box.ascent + over_h,
@@ -2429,7 +2822,7 @@ impl Typesetter<'_, '_> {
         };
         if let Some(over_box) = over_box {
             let dx = (width - over_box.width) / 2.0;
-            let dy = -(base_box.ascent + gap + over_box.descent);
+            let dy = -(base_box.ascent + over_rise);
             bx.absorb(over_box, dx, dy);
         }
         let base_dx = (width - base_box.width) / 2.0;
@@ -2438,7 +2831,7 @@ impl Typesetter<'_, '_> {
             let dx = (width - under_box.width) / 2.0;
             // Base descent is not in scope after absorb; use
             // the box descent minus the under script height.
-            let dy = bx.descent - under_h + gap + under_box.ascent;
+            let dy = bx.descent - under_h + under_drop;
             bx.absorb(under_box, dx, dy);
         }
         bx
@@ -2566,7 +2959,7 @@ impl Typesetter<'_, '_> {
         let width: f32 = col_w.iter().sum::<f32>() + col_gaps.iter().sum::<f32>() + edge_x * 2.0;
         let height: f32 = row_h.iter().sum::<f32>() + row_gaps.iter().sum::<f32>() + edge_y * 2.0;
         // 表の中ほどを、数式の軸に合わせる。
-        let ascent = height / 2.0 + size * consts::AXIS;
+        let ascent = height / 2.0 + size * self.metrics.axis;
         let mut bx = MathBox {
             width,
             ascent,
@@ -2600,7 +2993,7 @@ impl Typesetter<'_, '_> {
             bx.absorb(cell_box, dx, dy);
         }
         // 罫線は、欄の間の真ん中に引く。
-        let thick = (size * consts::RULE).max(1.0);
+        let thick = (size * self.metrics.rule).max(1.0);
         for i in 0..cols.saturating_sub(1) {
             let style = nth_or_last(&attrs.column_lines, i).unwrap_or_default();
             let x = col_x[i] + col_w[i] + col_gaps[i] / 2.0 - thick / 2.0;
@@ -2665,19 +3058,19 @@ impl Typesetter<'_, '_> {
     /// `bevelled` の分数: 分子を左上、分母を右下に置き、間に斜線を引く。
     fn bevel(&mut self, num: MathBox, den: MathBox, cx: &Context) -> MathBox {
         let size = cx.size;
-        let shift = size * consts::AXIS;
+        let shift = size * self.metrics.axis;
         let slash = self.decoration('/', size, cx);
         let slash_w = slash.as_ref().map_or(size * 0.3, |g| g.advance);
         let mut bx = MathBox {
             width: num.width + slash_w + den.width,
-            ascent: (num.ascent + shift).max(size * consts::ASCENT),
-            descent: (den.descent + shift).max(size * consts::DESCENT),
+            ascent: (num.ascent + shift).max(size * self.metrics.ascent),
+            descent: (den.descent + shift).max(size * self.metrics.descent),
             ..MathBox::empty()
         };
         let (num_w, den_x) = (num.width, num.width + slash_w);
         bx.absorb(num, 0.0, -shift);
         if let Some(g) = slash {
-            bx.glyphs.push((g, num_w, -size * consts::ASCENT));
+            bx.glyphs.push((g, num_w, -size * self.metrics.ascent));
         }
         bx.absorb(den, den_x, shift);
         bx
@@ -2686,7 +3079,7 @@ impl Typesetter<'_, '_> {
     /// `menclose` の囲みと打ち消しの線。
     fn enclose(&mut self, notations: &[String], inner: MathBox, cx: &Context) -> MathBox {
         let size = cx.size;
-        let thick = (size * consts::RULE).max(1.0);
+        let thick = (size * self.metrics.rule).max(1.0);
         let pad = size * 0.15 + thick;
         let has = |name: &str| notations.iter().any(|n| n == name);
         let mut bx = MathBox {
@@ -2795,7 +3188,7 @@ impl Typesetter<'_, '_> {
         }
         // 伸ばす先の寸法は、伸ばす前の中身から決める。
         let (content_ascent, content_descent) = (bx.ascent, bx.descent);
-        let axis = size * consts::AXIS;
+        let axis = size * self.metrics.axis;
         fn pieces(ch: char) -> Option<(char, char, Option<char>, char)> {
             // (top, extension, middle, bottom)
             Some(match ch {
@@ -2810,6 +3203,8 @@ impl Typesetter<'_, '_> {
             })
         }
         let mut assembled: Vec<(Glyph, f32, f32)> = Vec::new();
+        // 版で幅が変わった分。その右端より右のものをずらす。
+        let mut shifts: Vec<(f32, f32)> = Vec::new();
         // `fences` は字形の番号の昇順。
         let mut next = fences.iter().peekable();
         for (index, (g, x, y)) in bx.glyphs.drain(..).enumerate() {
@@ -2840,6 +3235,17 @@ impl Typesetter<'_, '_> {
             (ascent, descent) = (ascent - cut, descent - cut);
             bx.ascent = bx.ascent.max(ascent);
             bx.descent = bx.descent.max(descent);
+            if let Some(grown) = self.tall(&g, height) {
+                let top = -ascent + (height - grown.height) / 2.0;
+                let wider = grown.advance - g.advance;
+                if wider != 0.0 {
+                    shifts.push((x + g.advance, wider));
+                }
+                bx.ascent = bx.ascent.max(-top);
+                bx.descent = bx.descent.max(top + grown.height);
+                assembled.extend(grown.glyphs.into_iter().map(|(g, y)| (g, x, top + y)));
+                continue;
+            }
             let Some((top, ext, mid, bottom)) = pieces(g.ch) else {
                 let mut scaled = g.clone();
                 let factor = (height / size).min(3.5);
@@ -2896,6 +3302,32 @@ impl Typesetter<'_, '_> {
             self.shaper.break_scratch.moved = moved;
         }
         bx.glyphs = assembled;
+        if !shifts.is_empty() {
+            let moved_x = |x: f32| {
+                let wider: f32 = shifts
+                    .iter()
+                    .filter(|(from, _)| x >= from - 0.01)
+                    .map(|(_, by)| by)
+                    .sum();
+                x + wider
+            };
+            for (_, x, _) in &mut bx.glyphs {
+                *x = moved_x(*x);
+            }
+            for r in &mut bx.rects {
+                r.x = moved_x(r.x);
+            }
+            if track {
+                for found in &mut self.shaper.break_scratch.found {
+                    found.x = moved_x(found.x);
+                }
+                for slot in &mut self.shaper.break_scratch.slots {
+                    slot.before = moved_x(slot.before);
+                    slot.after = moved_x(slot.after);
+                }
+            }
+            bx.width = moved_x(bx.width).max(0.0);
+        }
         track
     }
 }
@@ -2928,6 +3360,23 @@ fn stretch_of(node: &MathNode) -> Option<Stretch> {
         }
         MathNode::Styled { child, .. } => stretch_of(child),
         _ => None,
+    }
+}
+
+/// 基の幅に合わせて横に伸びる演算子 1 字の添え物なら真。
+fn stretches_across(node: &MathNode) -> bool {
+    match node {
+        MathNode::Token {
+            text, op: Some(op), ..
+        } => {
+            let mut chars = text.chars();
+            matches!(
+                (chars.next(), chars.next()),
+                (Some(c), None) if math_dict::inline_axis(c)
+            ) && op.properties(text).stretchy
+        }
+        MathNode::Styled { child, .. } => stretches_across(child),
+        _ => false,
     }
 }
 
@@ -3112,6 +3561,8 @@ pub(super) fn math_item(
     let dots = shaper.math_dots.min(consts::MAX_FORMULA_DOTS);
     shaper.break_scratch.slots.clear();
     shaper.break_scratch.found.clear();
+    let font = shaper.math_font(&style.shape);
+    let metrics = font.as_ref().map_or(MathMetrics::FIXED, |f| f.1);
     let mut typesetter = Typesetter {
         dots,
         truncated: false,
@@ -3125,6 +3576,9 @@ pub(super) fn math_item(
             before,
         ),
         resized: false,
+        metrics,
+        math_family: font.map(|f| f.0),
+        text_font: false,
         missing: None,
         collect: false,
         breaking: Breaking::read(&root, size, max_length),
