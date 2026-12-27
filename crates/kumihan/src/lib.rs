@@ -633,7 +633,7 @@ pub use fonts::{
 };
 pub use formats::Format;
 pub use glyph_paint::{GlyphPaint, GlyphPaintStep};
-pub use info::{open_info, open_info_reader, BookInfo, Protection};
+pub use info::{open_info, open_info_reader, BookInfo, BookNavigation, ChapterInfo, Protection};
 
 // Named by the types above. They can be written from the root, but the front
 // page lists them apart, so that the types to start with stand out.

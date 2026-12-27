@@ -17,6 +17,8 @@ mod epub;
 mod kfx;
 #[cfg(feature = "mobi")]
 mod mobi;
+#[cfg(test)]
+mod navigation_tests;
 #[cfg(feature = "pdf")]
 mod pdf;
 #[cfg(test)]
@@ -28,8 +30,10 @@ use std::sync::Arc;
 
 use crate::book::{Book, Cover, Metadata, PageProgressionDirection, PublicationRendition};
 use crate::book::{BookWarning, Error, OpenOptions, Result};
+use crate::book::{BookWarningKind, GuideEntry, TocEntry};
 use crate::formats::{Format, NO_TITLE};
 use crate::image::{image_dimensions, svg_dimensions};
+use crate::ErrorKind;
 use crate::WritingMode;
 
 /// What keeps parts of a book from being read.
@@ -67,6 +71,116 @@ pub struct BookInfo {
     protection: Protection,
     renditions: Vec<PublicationRendition>,
     warnings: Vec<BookWarning>,
+    // 目次を読まない一覧の書誌が大きくならないように Box に入れる。
+    navigation: Option<Box<BookNavigation>>,
+}
+
+/// The contents of a book: what [`open_info`] gives besides the facts when
+/// [`OpenOptions::with_navigation`] asks for it.
+///
+/// It is what the opened book says, with one difference. For an EPUB the text
+/// of the chapters is not read, so an entry that names a fragment has no
+/// `char_offset`: open the book to find the position.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct BookNavigation {
+    toc: Vec<TocEntry>,
+    landmarks: Vec<TocEntry>,
+    page_list: Vec<TocEntry>,
+    guide: Vec<GuideEntry>,
+    chapters: Vec<ChapterInfo>,
+}
+
+impl BookNavigation {
+    /// The table of contents, in document order.
+    pub fn toc(&self) -> &[TocEntry] {
+        &self.toc
+    }
+
+    /// The landmarks of an EPUB 3 navigation document.
+    pub fn landmarks(&self) -> &[TocEntry] {
+        &self.landmarks
+    }
+
+    /// The page list: the pages of the printed edition.
+    pub fn page_list(&self) -> &[TocEntry] {
+        &self.page_list
+    }
+
+    /// The references of an EPUB 2 `guide`.
+    pub fn guide(&self) -> &[GuideEntry] {
+        &self.guide
+    }
+
+    /// The chapters in reading order. Of a comic these are its pages.
+    pub fn chapters(&self) -> &[ChapterInfo] {
+        &self.chapters
+    }
+
+    fn of_book(book: &Book) -> Self {
+        let chapters = if matches!(book.format, Some(Format::Cbz | Format::Cb7 | Format::Cbt)) {
+            book.fixed_layout_pages()
+                .iter()
+                .map(|page| ChapterInfo {
+                    href: page.href.clone(),
+                    linear: page.linear,
+                    spine_index: page.spine_index,
+                    idref: page.idref.clone(),
+                })
+                .collect()
+        } else {
+            book.chapters()
+                .iter()
+                .map(|chapter| ChapterInfo {
+                    href: chapter.href.clone(),
+                    linear: chapter.linear,
+                    spine_index: chapter.spine_index,
+                    idref: chapter.idref.clone(),
+                })
+                .collect()
+        };
+        Self {
+            toc: book.toc().to_vec(),
+            landmarks: book.landmarks().to_vec(),
+            page_list: book.page_list().to_vec(),
+            guide: book.guide().to_vec(),
+            chapters,
+        }
+    }
+}
+
+/// One chapter of a [`BookNavigation`], without its text.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ChapterInfo {
+    href: String,
+    linear: bool,
+    spine_index: usize,
+    idref: Option<String>,
+}
+
+impl ChapterInfo {
+    /// Archive path of the chapter document, or of the page of a comic.
+    pub fn href(&self) -> &str {
+        &self.href
+    }
+
+    /// Whether the chapter is in the main reading flow.
+    pub fn linear(&self) -> bool {
+        self.linear
+    }
+
+    /// Zero-based position in the spine once `itemref`s that name no manifest
+    /// item are left out, as `Chapter::spine_index` of the opened book. Comics
+    /// number their pages in order.
+    pub fn spine_index(&self) -> usize {
+        self.spine_index
+    }
+
+    /// Manifest id from the spine `itemref`, when there is one.
+    pub fn idref(&self) -> Option<&str> {
+        self.idref.as_deref()
+    }
 }
 
 impl BookInfo {
@@ -153,6 +267,16 @@ impl BookInfo {
         &self.warnings
     }
 
+    /// The contents, when [`OpenOptions::with_navigation`] asked for them.
+    ///
+    /// `None` when they were not asked for, for a protected book (see
+    /// [`BookInfo::protection`]) and when the text that holds them could not be
+    /// read (see [`BookInfo::warnings`]). [`Book::info`] gives `None`: the
+    /// book itself has its contents.
+    pub fn navigation(&self) -> Option<&BookNavigation> {
+        self.navigation.as_deref()
+    }
+
     /// The facts of an open book, from its fields.
     pub(crate) fn of_book(book: &Book) -> Self {
         Self::of_book_with(book, Limits::default())
@@ -191,6 +315,7 @@ impl BookInfo {
             protection: book.protection,
             renditions: book.renditions.clone(),
             warnings: book.warnings.clone(),
+            navigation: None,
         }
     }
 
@@ -209,6 +334,7 @@ impl BookInfo {
             protection,
             renditions: Vec::new(),
             warnings: Vec::new(),
+            navigation: None,
         }
     }
 }
@@ -350,29 +476,35 @@ fn read_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
             std::fs::File::open(path)?,
         )))
     };
+    if options.navigation && opens_for_contents(format) {
+        let (plain, whole) = split_for_contents(options);
+        return opened_for_contents(whole.open(path), format, path, limits, || {
+            read_path(path, &plain)
+        });
+    }
     match format {
         #[cfg(feature = "epub")]
         Format::Epub => epub::read(file()?, limits, options),
         #[cfg(feature = "comic")]
-        Format::Cbz => comic::read(file()?, path, limits),
+        Format::Cbz => comic::read(file()?, path, limits, options.navigation),
         #[cfg(feature = "mobi")]
         Format::Mobi => mobi::read(file()?, path, limits),
         #[cfg(feature = "kfx")]
         Format::Kfx => match kfx::read(file()?, path, limits)? {
             Some(info) => Ok(info),
-            None => full(options.open(path), format, path, limits),
+            None => full(options.open(path), format, path, limits, options.navigation),
         },
         #[cfg(feature = "pdf")]
         Format::Pdf => match pdf::read_file(path, options.password.as_deref())? {
             Some(info) => Ok(info),
-            None => full(options.open(path), format, path, limits),
+            None => full(options.open(path), format, path, limits, options.navigation),
         },
         #[cfg(feature = "aozora")]
         Format::Zip => match zip_fast(&mut file()?, path, options)? {
             Some(info) => Ok(info),
-            None => full(options.open(path), format, path, limits),
+            None => full(options.open(path), format, path, limits, options.navigation),
         },
-        _ => full(options.open(path), format, path, limits),
+        _ => full(options.open(path), format, path, limits, options.navigation),
     }
 }
 
@@ -384,29 +516,36 @@ pub(crate) fn info_of_reader<R: Read + Seek>(
     crate::cancel::scope(options.cancel_token.as_ref(), || {
         // A failed read is an error, not facts with parts missing.
         crate::cancel::watched_unbuffered(reader, |reader| {
-            within_limits(read_from(reader, format, options)?, options)
+            within_limits(read_from(&mut { reader }, format, options)?, options)
         })
     })
 }
 
 fn read_from<R: Read + Seek>(
-    mut reader: R,
+    reader: &mut R,
     format: Format,
     options: &OpenOptions,
 ) -> Result<BookInfo> {
     let limits = Limits::of(options);
     let no_title = Path::new(NO_TITLE);
+    if options.navigation && opens_for_contents(format) {
+        let (plain, whole) = split_for_contents(options);
+        let opened = read_to_cap(reader, format).and_then(|bytes| whole.open_bytes(&bytes, format));
+        return opened_for_contents(opened, format, no_title, limits, || {
+            read_from(reader, format, &plain)
+        });
+    }
     match format {
         #[cfg(feature = "epub")]
         Format::Epub => epub::read(reader, limits, options),
         #[cfg(feature = "comic")]
-        Format::Cbz => comic::read(reader, no_title, limits),
+        Format::Cbz => comic::read(reader, no_title, limits, options.navigation),
         #[cfg(feature = "mobi")]
         Format::Mobi => mobi::read(reader, no_title, limits),
         _ => {
             #[cfg(feature = "kfx")]
             if format == Format::Kfx {
-                if let Some(info) = kfx::read(&mut reader, no_title, limits)? {
+                if let Some(info) = kfx::read(&mut *reader, no_title, limits)? {
                     return Ok(info);
                 }
             }
@@ -414,38 +553,94 @@ fn read_from<R: Read + Seek>(
             if format == Format::Pdf {
                 // A book held in memory has no file name to go by.
                 let password = options.password.as_deref();
-                if let Some(info) = pdf::in_part(&mut reader, Path::new(""), password) {
+                if let Some(info) = pdf::in_part(&mut *reader, Path::new(""), password) {
                     return Ok(info);
                 }
             }
             #[cfg(feature = "aozora")]
             if format == Format::Zip {
-                if let Some(info) = zip_fast(&mut reader, no_title, options)? {
+                if let Some(info) = zip_fast(&mut *reader, no_title, options)? {
                     return Ok(info);
                 }
             }
             // A format that is not built is refused before anything is read.
             if !is_built(format) {
-                return full(options.open_bytes(&[], format), format, no_title, limits);
+                return full(
+                    options.open_bytes(&[], format),
+                    format,
+                    no_title,
+                    limits,
+                    false,
+                );
             }
-            let cap = reader_cap(format);
-            reader.seek(SeekFrom::Start(0))?;
-            let mut bytes = Vec::new();
-            reader.take(cap + 1).read_to_end(&mut bytes)?;
+            let bytes = read_to_cap(reader, format)?;
             #[cfg(feature = "pdf")]
-            if format == Format::Pdf && bytes.len() as u64 <= cap {
+            if format == Format::Pdf {
                 // A book held in memory has no file name to go by.
                 let password = options.password.as_deref();
                 if let Some(info) = pdf::read(&bytes, Path::new(""), password) {
                     return Ok(info);
                 }
             }
-            if bytes.len() as u64 > cap {
-                return Err(Error::limit_exceeded("file size"));
-            }
-            full(options.open_bytes(&bytes, format), format, no_title, limits)
+            full(
+                options.open_bytes(&bytes, format),
+                format,
+                no_title,
+                limits,
+                options.navigation,
+            )
         }
     }
+}
+
+/// 本を開くために持つ全部のバイト。形式ごとのファイルの上限まで読む。
+fn read_to_cap<R: Read + Seek>(reader: &mut R, format: Format) -> Result<Vec<u8>> {
+    let cap = reader_cap(format);
+    reader.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    reader.take(cap + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(Error::limit_exceeded("file size"));
+    }
+    Ok(bytes)
+}
+
+/// MOBI・KFX・PDF の目次は本文の側にあるので、本を開いて読む。
+/// 本文が読めないときも、部分の読みで分かる書誌は返す。
+fn opened_for_contents(
+    opened: Result<Book>,
+    format: Format,
+    path: &Path,
+    limits: Limits,
+    in_part: impl FnOnce() -> Result<BookInfo>,
+) -> Result<BookInfo> {
+    match opened {
+        Err(error) if !matches!(error.kind(), ErrorKind::Cancelled | ErrorKind::Io) => {
+            let mut info = in_part()?;
+            if info.protection == Protection::Unprotected {
+                info.warnings.push(BookWarning {
+                    kind: BookWarningKind::TocUnreadable,
+                    href: None,
+                });
+            }
+            Ok(info)
+        }
+        opened => full(opened, format, path, limits, true),
+    }
+}
+
+/// 書誌は部分の読みで分かるが、目次には本を開く必要がある形式か。
+fn opens_for_contents(format: Format) -> bool {
+    matches!(format, Format::Mobi | Format::Kfx | Format::Pdf) && is_built(format)
+}
+
+/// 書誌だけを読むときの指定と、目次のためだけに本を開くときの指定。
+/// 後者ではページの上の字の位置は要らない。
+fn split_for_contents(options: &OpenOptions) -> (OpenOptions, OpenOptions) {
+    (
+        options.clone().with_navigation(false),
+        options.clone().with_page_text_positions(false),
+    )
 }
 
 /// The facts of a `.zip` that holds an EPUB or a comic; `None` for the others,
@@ -469,7 +664,9 @@ fn zip_fast<R: Read + Seek>(
         #[cfg(feature = "epub")]
         ArchiveKind::Epub => Some(epub::read(reader, limits, options)?),
         #[cfg(feature = "comic")]
-        ArchiveKind::Zip(ZipKind::Comic) => Some(comic::read(reader, path, limits)?),
+        ArchiveKind::Zip(ZipKind::Comic) => {
+            Some(comic::read(reader, path, limits, options.navigation)?)
+        }
         _ => None,
     })
 }
@@ -529,9 +726,21 @@ pub(crate) fn is_built(format: Format) -> bool {
 
 /// The facts of a book that was opened in full, or of one that stayed closed
 /// because it is protected.
-fn full(opened: Result<Book>, format: Format, path: &Path, limits: Limits) -> Result<BookInfo> {
+fn full(
+    opened: Result<Book>,
+    format: Format,
+    path: &Path,
+    limits: Limits,
+    navigation: bool,
+) -> Result<BookInfo> {
     match opened {
-        Ok(book) => Ok(BookInfo::of_book_with(&book, limits)),
+        Ok(book) => {
+            let mut info = BookInfo::of_book_with(&book, limits);
+            if navigation && info.protection == Protection::Unprotected {
+                info.navigation = Some(Box::new(BookNavigation::of_book(&book)));
+            }
+            Ok(info)
+        }
         Err(error) => match error.protection() {
             Some(protection) => {
                 let title = path

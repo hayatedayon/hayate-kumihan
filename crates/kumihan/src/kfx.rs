@@ -3248,6 +3248,16 @@ mod tests {
                 let info =
                     info.unwrap_or_else(|e| panic!("{e:?} {:?}", &bytes[..40.min(bytes.len())]));
                 crate::info::tests::assert_same_facts(&info, &book.info(), "kfx");
+                let asked = crate::OpenOptions::default().with_navigation(true);
+                let info = asked
+                    .open_info_reader(std::io::Cursor::new(bytes), crate::Format::Kfx)
+                    .unwrap();
+                if let Some(navigation) = info.navigation() {
+                    assert_eq!(navigation.toc(), book.toc());
+                    assert_eq!(navigation.chapters().len(), book.chapters().len());
+                } else {
+                    assert_ne!(info.protection(), crate::Protection::Unprotected);
+                }
             }
             Err(error) if error.protection().is_some() => {
                 assert_eq!(info.unwrap().protection(), error.protection().unwrap());

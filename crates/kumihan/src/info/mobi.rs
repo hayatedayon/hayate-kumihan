@@ -42,5 +42,6 @@ pub(super) fn read<R: Read + Seek>(source: R, path: &Path, limits: Limits) -> Re
         },
         renditions: Vec::new(),
         warnings: Vec::new(),
+        navigation: None,
     })
 }

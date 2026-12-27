@@ -171,6 +171,7 @@ fn facts(information: Information, pages: usize, path: &Path) -> BookInfo {
             ..PublicationRendition::default()
         }],
         warnings: Vec::new(),
+        navigation: None,
     }
 }
 

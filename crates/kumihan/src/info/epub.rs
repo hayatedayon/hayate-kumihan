@@ -3,10 +3,10 @@
 
 use std::io::{Read, Seek};
 
-use super::{attach, read_cover, BookInfo, Limits};
-use crate::book::{Cover, OpenOptions, Result};
+use super::{attach, read_cover, BookInfo, BookNavigation, ChapterInfo, Limits};
+use crate::book::{Cover, OpenOptions, Result, Warnings};
 use crate::book::{Error, MAX_CHAPTERS, MAX_ZIP_ENTRIES};
-use crate::epub::{encrypted_paths, fill_identifier, protection_of};
+use crate::epub::{encrypted_paths, fill_identifier, load_toc, protection_of, resolve_guide};
 use crate::formats::Format;
 use crate::package::{
     cover_effective_item, effective_item, locate_package, parse_package, spine_chapter_entries,
@@ -40,6 +40,8 @@ pub(super) fn read<R: Read + Seek>(
         rtl_spine,
         page_progression,
         progression_declared,
+        spine_toc,
+        guide_raw,
         ..
     } = parse_package(&opf)?;
     fill_identifier(&mut zip, &mut metadata);
@@ -92,6 +94,41 @@ pub(super) fn read<R: Read + Seek>(
         cover
     });
 
+    // 目次の読みは本を開くときと同じ。章を読まないので、
+    // フラグメントが指す文字位置は分からない。
+    let mut warnings = Warnings::default();
+    let chapter_count = chapters.len();
+    let navigation = (options.navigation && protection == Protection::Unprotected).then(|| {
+        let hrefs: Vec<&str> = chapters.iter().map(|c| c.href.as_str()).collect();
+        let mut unknown = |_: usize, _: &str| None;
+        let (toc, landmarks, page_list) = load_toc(
+            &mut zip,
+            &opf_path,
+            &manifest,
+            spine_toc.as_deref(),
+            &hrefs,
+            &mut unknown,
+            &mut warnings,
+        );
+        let guide = resolve_guide(guide_raw, &opf_path, &hrefs, &mut unknown);
+        drop(hrefs);
+        Box::new(BookNavigation {
+            toc,
+            landmarks,
+            page_list,
+            guide,
+            chapters: chapters
+                .into_iter()
+                .map(|entry| ChapterInfo {
+                    href: entry.href,
+                    linear: entry.linear,
+                    spine_index: entry.spine_index,
+                    idref: Some(entry.idref),
+                })
+                .collect(),
+        })
+    });
+
     Ok(BookInfo {
         format: Some(Format::Epub),
         title,
@@ -102,9 +139,10 @@ pub(super) fn read<R: Read + Seek>(
         writing_mode: vertical.then_some(WritingMode::Vertical),
         page_progression: progression_declared.then_some(page_progression),
         fixed_layout: Some(fixed_layout),
-        chapter_count: (protection == Protection::Unprotected).then_some(chapters.len()),
+        chapter_count: (protection == Protection::Unprotected).then_some(chapter_count),
         protection,
         renditions,
-        warnings: Vec::new(),
+        warnings: warnings.0,
+        navigation,
     })
 }

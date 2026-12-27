@@ -5,7 +5,7 @@
 //! lives in [`crate::css`]; this module only extracts raw material.
 
 use crate::book::prepare::{self, scan_epub_types, SheetRead};
-use crate::book::{BookParts, ChapterPart};
+use crate::book::{anchor_offsets, resolve_toc, BookParts, ChapterPart};
 use crate::data_url::sha1;
 use std::collections::HashMap;
 use std::io::{Read, Seek};
@@ -624,15 +624,19 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         cover
     });
 
+    let chapter_hrefs: Vec<&str> = chapters.iter().map(|c| c.href.as_str()).collect();
+    let mut anchors = anchor_offsets(&chapters);
     let (toc, landmarks, page_list) = load_toc(
         &mut zip,
         &opf_path,
         &manifest,
         spine_toc.as_deref(),
-        &chapters,
+        &chapter_hrefs,
+        &mut anchors,
         &mut warnings,
     );
-    let guide = resolve_guide(guide_raw, &opf_path, &chapters);
+    let guide = resolve_guide(guide_raw, &opf_path, &chapter_hrefs, &mut anchors);
+    drop(anchors);
     let media_overlays = load_media_overlays(
         &mut zip,
         &opf_path,
@@ -953,12 +957,13 @@ fn deobfuscate_font(bytes: &mut [u8], algo: Obfuscation, unique_id: &str) {
 
 /// Load the table of contents (EPUB 3 nav first, NCX fallback),
 /// plus landmarks and page-list from the nav document.
-fn load_toc<R: Read + Seek>(
+pub(crate) fn load_toc<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     opf_path: &str,
     manifest: &Manifest,
     spine_toc: Option<&str>,
-    chapters: &[Chapter],
+    chapter_hrefs: &[&str],
+    anchor_offset: &mut dyn FnMut(usize, &str) -> Option<usize>,
     warnings: &mut Warnings,
 ) -> (Vec<TocEntry>, Vec<TocEntry>, Vec<TocEntry>) {
     let source = read_toc_source(zip, opf_path, manifest, spine_toc);
@@ -974,9 +979,19 @@ fn load_toc<R: Read + Seek>(
             None,
         );
     }
-    let toc = resolve_entries(source.toc, &source.toc_base, chapters);
-    let landmarks = resolve_entries(source.landmarks, &source.nav_base, chapters);
-    let page_list = resolve_entries(source.page_list, &source.nav_base, chapters);
+    let toc = resolve_toc(source.toc, &source.toc_base, chapter_hrefs, anchor_offset);
+    let landmarks = resolve_toc(
+        source.landmarks,
+        &source.nav_base,
+        chapter_hrefs,
+        anchor_offset,
+    );
+    let page_list = resolve_toc(
+        source.page_list,
+        &source.nav_base,
+        chapter_hrefs,
+        anchor_offset,
+    );
     // An entry of the contents that names no chapter leads nowhere. Landmarks
     // and page lists often name documents outside the reading order (the
     // contents page itself), so those count only when the file is not there.
@@ -998,14 +1013,20 @@ fn load_toc<R: Read + Seek>(
 }
 
 /// Resolve EPUB 2 guide references against chapters.
-fn resolve_guide(
+pub(crate) fn resolve_guide(
     raw: Vec<(String, String, String)>,
     opf_path: &str,
-    chapters: &[Chapter],
+    chapter_hrefs: &[&str],
+    anchor_offset: &mut dyn FnMut(usize, &str) -> Option<usize>,
 ) -> Vec<GuideEntry> {
     raw.into_iter()
         .map(|(kind, title, href)| {
-            let entries = resolve_entries(vec![(title.clone(), href, 0, None)], opf_path, chapters);
+            let entries = resolve_toc(
+                vec![(title.clone(), href, 0, None)],
+                opf_path,
+                chapter_hrefs,
+                anchor_offset,
+            );
             let entry = entries.into_iter().next();
             GuideEntry {
                 kind,

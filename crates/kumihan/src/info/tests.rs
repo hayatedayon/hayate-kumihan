@@ -33,6 +33,27 @@ pub(crate) fn assert_info_matches(path: &Path, format: Format, bytes: &[u8]) {
     let book = open_bytes(bytes, format).unwrap();
     let info = open_info_reader(Cursor::new(bytes), format).unwrap();
     assert_same_facts(&info, &book.info(), &name);
+
+    // 目次を頼むと、開いた本の目次が返る。
+    let asked = OpenOptions::default().with_navigation(true);
+    let info = asked.open_info_reader(Cursor::new(bytes), format).unwrap();
+    let navigation = info.navigation().expect(&name);
+    assert_eq!(navigation.toc().len(), book.toc().len(), "{name}");
+    for (read, opened) in navigation.toc().iter().zip(book.toc()) {
+        assert_eq!(
+            (&read.label, &read.href, &read.fragment, read.chapter_index),
+            (
+                &opened.label,
+                &opened.href,
+                &opened.fragment,
+                opened.chapter_index
+            ),
+            "{name}"
+        );
+    }
+    if let Some(count) = info.chapter_count() {
+        assert_eq!(navigation.chapters().len(), count, "{name}");
+    }
 }
 
 #[test]

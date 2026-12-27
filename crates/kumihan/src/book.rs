@@ -918,6 +918,8 @@ pub struct OpenOptions {
     pub password: Option<String>,
     /// `with_page_text_positions(false)` を指定した。
     pub(crate) skip_page_text_positions: bool,
+    /// `with_navigation(true)` を指定した。
+    pub(crate) navigation: bool,
 }
 
 impl std::fmt::Debug for OpenOptions {
@@ -938,6 +940,7 @@ impl std::fmt::Debug for OpenOptions {
             cancel_token,
             password,
             skip_page_text_positions,
+            navigation,
         } = self;
         f.debug_struct("OpenOptions")
             .field("rendition_index", rendition_index)
@@ -954,6 +957,7 @@ impl std::fmt::Debug for OpenOptions {
             .field("cancel_token", cancel_token)
             .field("password", &password.as_ref().map(|_| "(hidden)"))
             .field("page_text_positions", &!skip_page_text_positions)
+            .field("navigation", navigation)
             .finish()
     }
 }
@@ -1016,6 +1020,22 @@ impl OpenOptions {
     #[must_use]
     pub fn with_page_text_positions(mut self, on: bool) -> Self {
         self.skip_page_text_positions = !on;
+        self
+    }
+
+    /// Only [`open_info`](OpenOptions::open_info) and
+    /// [`open_info_reader`](OpenOptions::open_info_reader) look at this; the
+    /// openings of a book do not.
+    ///
+    /// `true` makes them read the contents too, which
+    /// [`BookInfo::navigation`](crate::BookInfo::navigation) then gives. Off by
+    /// default: a list of books does not need them.
+    ///
+    /// For an EPUB and a comic zip only the documents that hold the contents
+    /// are read besides what is read anyway. Every other format is opened.
+    #[must_use]
+    pub fn with_navigation(mut self, on: bool) -> Self {
+        self.navigation = on;
         self
     }
 
@@ -2579,10 +2599,17 @@ pub(crate) fn resolve_entries(
     chapters: &[Chapter],
 ) -> Vec<TocEntry> {
     let hrefs: Vec<&str> = chapters.iter().map(|c| c.href.as_str()).collect();
+    resolve_toc(raw, base_path, &hrefs, &mut anchor_offsets(chapters))
+}
+
+/// 章の番号とアンカーの名前から、章の中の文字位置を返す。
+pub(crate) fn anchor_offsets(
+    chapters: &[Chapter],
+) -> impl FnMut(usize, &str) -> Option<usize> + '_ {
     // Anchor offsets per chapter, computed lazily only for chapters the
     // entries actually point into with a fragment.
     let mut anchors_cache: HashMap<usize, HashMap<String, usize>> = HashMap::new();
-    resolve_toc(raw, base_path, &hrefs, &mut |ci, frag| {
+    move |ci, frag| {
         anchors_cache
             .entry(ci)
             .or_insert_with(|| {
@@ -2591,7 +2618,7 @@ pub(crate) fn resolve_entries(
             })
             .get(frag)
             .copied()
-    })
+    }
 }
 
 #[cfg(test)]

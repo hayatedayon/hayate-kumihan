@@ -217,6 +217,15 @@ BookInfo | struct [non_exhaustive] | {  ..private }
     .protection:fn(self: &Self) -> Protection
     .renditions:fn(self: &Self) -> &[PublicationRendition]
     .warnings:fn(self: &Self) -> &[BookWarning]
+    .navigation:fn(self: &Self) -> Option<&BookNavigation>
+BookNavigation | struct [non_exhaustive] | {  ..private }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .toc:fn(self: &Self) -> &[TocEntry]
+    .landmarks:fn(self: &Self) -> &[TocEntry]
+    .page_list:fn(self: &Self) -> &[TocEntry]
+    .guide:fn(self: &Self) -> &[GuideEntry]
+    .chapters:fn(self: &Self) -> &[ChapterInfo]
 BookPosition | struct [non_exhaustive] | { chapter_index: usize, char_offset: CharOffset }
     traits: Clone, Copy, Debug, Eq, From, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -296,6 +305,13 @@ ChapterCfi | struct | {  ..private }
     .resolve:fn(self: &Self, cfi: &str) -> Result<CharOffset>
     .resolve_range:fn(self: &Self, cfi: &str) -> Result<TextRange>
     .resolve_detailed:fn(self: &Self, cfi: &str) -> Result<CfiResolution<TextRange>>
+ChapterInfo | struct [non_exhaustive] | {  ..private }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .href:fn(self: &Self) -> &str
+    .linear:fn(self: &Self) -> bool
+    .spine_index:fn(self: &Self) -> usize
+    .idref:fn(self: &Self) -> Option<&str>
 ChapterPages | struct | {  ..private }
     traits: Debug
     auto: Send, Sync, Unpin
@@ -756,6 +772,7 @@ OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer
     .with_prefer_access_mode:fn<impl crate::OptionalText<String>>(self: Self, mode: impl OptionalText) -> Self
     .with_viewport:fn<impl Into<Option<Size>>>(self: Self, viewport: impl Into) -> Self
     .with_page_text_positions:fn(self: Self, on: bool) -> Self
+    .with_navigation:fn(self: Self, on: bool) -> Self
     .with_max_text_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
     .with_max_total_image_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
     .with_max_chapters:fn<impl Into<Option<usize>>>(self: Self, chapters: impl Into) -> Self
@@ -1265,6 +1282,7 @@ book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, 
     .with_prefer_access_mode:fn<impl crate::OptionalText<String>>(self: Self, mode: impl OptionalText) -> Self
     .with_viewport:fn<impl Into<Option<Size>>>(self: Self, viewport: impl Into) -> Self
     .with_page_text_positions:fn(self: Self, on: bool) -> Self
+    .with_navigation:fn(self: Self, on: bool) -> Self
     .with_max_text_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
     .with_max_total_image_bytes:fn<impl Into<Option<u64>>>(self: Self, bytes: impl Into) -> Self
     .with_max_chapters:fn<impl Into<Option<usize>>>(self: Self, chapters: impl Into) -> Self

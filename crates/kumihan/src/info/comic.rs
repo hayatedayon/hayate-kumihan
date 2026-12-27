@@ -4,7 +4,7 @@
 use std::io::{Read, Seek};
 use std::path::Path;
 
-use super::{attach, read_cover, BookInfo, Limits};
+use super::{attach, read_cover, BookInfo, BookNavigation, ChapterInfo, Limits};
 use crate::book::{Cover, PageProgressionDirection, Result};
 use crate::book::{Error, MAX_RESOURCE_BYTES, MAX_SPINE_ITEMS, MAX_ZIP_ENTRIES};
 use crate::comic::{
@@ -15,7 +15,12 @@ use crate::image::guess_image_media_type;
 use crate::Protection;
 use crate::WritingMode;
 
-pub(super) fn read<R: Read + Seek>(source: R, path: &Path, limits: Limits) -> Result<BookInfo> {
+pub(super) fn read<R: Read + Seek>(
+    source: R,
+    path: &Path,
+    limits: Limits,
+    navigation: bool,
+) -> Result<BookInfo> {
     let mut zip = zip::ZipArchive::new(source).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(Error::limit_exceeded("zip entry count"));
@@ -49,7 +54,17 @@ pub(super) fn read<R: Read + Seek>(source: R, path: &Path, limits: Limits) -> Re
         }
     }
     let count = pages.len();
-    let first = pages.into_iter().min_by(|a, b| page_order(a, b));
+    // ページの一覧には全部を順に並べる。表紙だけなら最初の 1 枚でよい。
+    let navigation = navigation && !locked;
+    let (first, pages) = if navigation {
+        pages.sort_by(|a, b| page_order(a, b));
+        (pages.first().cloned(), pages)
+    } else {
+        (
+            pages.into_iter().min_by(|a, b| page_order(a, b)),
+            Vec::new(),
+        )
+    };
     if first.is_none() && !locked {
         return Err(Error::missing("comic pages"));
     }
@@ -95,5 +110,23 @@ pub(super) fn read<R: Read + Seek>(source: R, path: &Path, limits: Limits) -> Re
         },
         renditions: vec![comic_rendition("application/x-cbz")],
         warnings: Vec::new(),
+        navigation: navigation.then(|| {
+            Box::new(BookNavigation {
+                toc: Vec::new(),
+                landmarks: Vec::new(),
+                page_list: Vec::new(),
+                guide: Vec::new(),
+                chapters: pages
+                    .into_iter()
+                    .enumerate()
+                    .map(|(spine_index, href)| ChapterInfo {
+                        href,
+                        linear: true,
+                        spine_index,
+                        idref: None,
+                    })
+                    .collect(),
+            })
+        }),
     })
 }
