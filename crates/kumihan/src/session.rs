@@ -2636,11 +2636,15 @@ mod tests {
 
     const TEST_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
     /// `the_key_is_a_fixed_number` が求める値。
-    #[cfg(feature = "hyphenation-en")]
+    #[cfg(all(feature = "hyphenation-en", not(feature = "complex-scripts")))]
     const FIXED_KEY: u64 = 0x510e_be7e_7661_fe2e;
     /// 同梱の英語の型を切ったときの値。
-    #[cfg(not(feature = "hyphenation-en"))]
+    #[cfg(all(not(feature = "hyphenation-en"), not(feature = "complex-scripts")))]
     const FIXED_KEY: u64 = 0xe07c_548e_ba1a_d04b;
+    #[cfg(all(feature = "hyphenation-en", feature = "complex-scripts"))]
+    const FIXED_KEY: u64 = 0xfe29_37f6_3813_56a4;
+    #[cfg(all(not(feature = "hyphenation-en"), feature = "complex-scripts"))]
+    const FIXED_KEY: u64 = 0x189d_88f6_fa74_1e37;
 
     /// テスト用の字体を、字の幅を `percent` % にし、家族名を `family`（15 文字）に変えて作る。
     /// 同じ家族名で幅の違う 2 つの字体は、家族名だけで引くと取り違える。
@@ -5188,6 +5192,7 @@ mod tests {
     /// 計算の手順（家族名・太さ・傾き・幅・面の番号・等幅か・PostScript 名を面ごとに混ぜ、整列し、
     /// 漢字の字体の地域の番号・総称の行き先と並べる）を、このコードと別の短い書き方（Python）で確かめて決めた。
     /// 総称の行き先は既定が環境で違うので、テストの中で決めている。変えるときは、版も上げる。
+    // 組み込んだ辞書の機能は鍵に入るので、機能の組み合わせごとに値を持つ。
     #[test]
     fn the_key_is_a_fixed_number() {
         if std::env::var_os("HAYATE_TEST_FONT").is_some() {

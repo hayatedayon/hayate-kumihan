@@ -64,6 +64,8 @@ mod color_scheme_tests;
 mod column_rule_tests;
 #[cfg(test)]
 mod common_css_tests;
+#[cfg(feature = "complex-scripts")]
+pub(crate) mod complex;
 mod east_asian_width;
 #[cfg(test)]
 mod element_language_tests;
@@ -2837,6 +2839,31 @@ fn is_latin_mark(chars: &[(u32, char)], at: usize) -> bool {
 fn has_mark_to_place(text: &str) -> bool {
     text.chars()
         .any(|c| is_leader_dots(c) || shaper::is_dash(c))
+}
+
+/// 行内の字と親の字のうち、本文の字だけを、本文の並びの (位置, 字) にする。
+fn body_chars(inlines: &[Inline], into: &mut Vec<(u32, char)>) {
+    for inline in inlines {
+        if let Inline::Text {
+            text,
+            plain,
+            char_offset,
+            ..
+        }
+        | Inline::Ruby {
+            base: text,
+            plain,
+            char_offset,
+            ..
+        } = inline
+        {
+            let chars = text
+                .chars()
+                .zip(plain.counted(text))
+                .filter_map(|(c, counted)| counted.then_some(c));
+            positioned_chars(chars, *char_offset, into);
+        }
+    }
 }
 
 /// 本文の字を、位置の順の (位置, 字) にする。
@@ -6296,6 +6323,8 @@ impl Generator<'_, '_, '_> {
         if text.is_empty() {
             return;
         }
+        #[cfg(feature = "complex-scripts")]
+        let from = items.len();
         if !self.vertical {
             push_horizontal_text(self.shaper, text, style.font_size, run, 0, items);
         } else if style.text_combine_upright && tcy_applies(text, style.text_combine_max_digits) {
@@ -6303,6 +6332,8 @@ impl Generator<'_, '_, '_> {
         } else {
             push_vertical_text(self.shaper, text, style.font_size, run, 0, items);
         }
+        #[cfg(feature = "complex-scripts")]
+        complex::mark_generated(&mut items[from..], text);
     }
 
     /// `ruby` の中の要素の擬似要素の字。親文字と読みは字形の並びなので、画像は代わりの文字にする。
@@ -10288,6 +10319,9 @@ fn chapter_segments(
         let cell_align = Some(flow_align(&block_style, vertical)).filter(|&align| {
             align != TextAlign::Start && cell.is_some_and(|c| block_refs.len() > c.cell_depth)
         });
+        // 辞書で語に分ける文字の区切りは、要素の境をまたいで段落の画面の字から引く。
+        #[cfg(feature = "complex-scripts")]
+        let dictionary_words = complex::DisplayWords::of(&block.inlines);
         // 欄が狭くても、行頭の印は本文の最初の字から離さない。印の項目の数は、最初に書き出す
         // 項目にだけ当てはまる。
         let mut after_marker = (in_cell && marker_items > 0).then_some(marker_items);
@@ -10577,28 +10611,7 @@ fn chapter_segments(
                 _ => false,
             });
         if marks {
-            for inline in &block.inlines {
-                if let Inline::Text {
-                    text,
-                    plain,
-                    char_offset,
-                    ..
-                }
-                | Inline::Ruby {
-                    base: text,
-                    plain,
-                    char_offset,
-                    ..
-                } = inline
-                {
-                    // 本文の字だけを、本文の並びで控える。
-                    let chars = text
-                        .chars()
-                        .zip(plain.counted(text))
-                        .filter_map(|(c, counted)| counted.then_some(c));
-                    positioned_chars(chars, *char_offset, &mut shaper.block_chars);
-                }
-            }
+            body_chars(&block.inlines, &mut shaper.block_chars);
         }
         // 次の字は、画面に出る行内から探す。整形済みの行内の空白と改行は、まとめない字。
         let next_chars = next_hints(&block.inlines, |inline| {
@@ -11304,6 +11317,16 @@ fn chapter_segments(
                                 &mut items,
                             );
                         }
+                        #[cfg(feature = "complex-scripts")]
+                        if let Some(words) = &dictionary_words {
+                            let raws: Vec<usize> = ws_run.raws().collect();
+                            words.mark(
+                                &mut items[items_before..],
+                                inline_index,
+                                &raws,
+                                *char_offset,
+                            );
+                        }
                         // 組んだ文字列の番号で付いた位置を、本文の位置へ直す。
                         shaper.plain = None;
                         if let Some(mut flags) = flags {
@@ -11739,6 +11762,10 @@ fn chapter_segments(
                         g.flags.set_of_base();
                         g.char_offset = u32::try_from(*char_offset).unwrap_or(u32::MAX);
                         g.char_len = base_len;
+                    }
+                    #[cfg(feature = "complex-scripts")]
+                    if let Some(words) = &dictionary_words {
+                        words.mark_base(&mut base_glyphs, inline_index);
                     }
                     let ruby = Item::Ruby {
                         base: base_glyphs,

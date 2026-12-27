@@ -97,6 +97,8 @@
 //! - `documents`: DOCX, ODT, RTF and XPS.
 //! - `web`: HTML files, MHTML, WARC and WebPub.
 //! - `markup`: Markdown, reStructuredText, Org, AsciiDoc and TeX.
+//! - `complex-scripts`: Thai, Lao, Khmer and Burmese lines break at the word boundaries of a
+//!   dictionary (the `icu_segmenter` crate) instead of between any two characters.
 //!
 //! `svg` draws SVG images and the SVG in a chapter (the `resvg` crate), and
 //! `regex` searches with regular expressions (the `regex` crate). The modules `cfi`, `notes` and
@@ -209,6 +211,8 @@ mod chapter_fonts;
 mod color;
 #[cfg(feature = "comic")]
 mod comic;
+#[cfg(test)]
+mod complex_script_tests;
 pub mod contents;
 mod control;
 pub mod cover;

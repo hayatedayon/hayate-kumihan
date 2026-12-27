@@ -36,6 +36,7 @@ unicode-script = "0.5"
 # WebAssembly を動かす）は有効にしない（`deny.toml` の `[bans]` で禁じてある）。
 harfrust = "0.16.2"
 unicode-linebreak = "0.1.5"
+icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }
 # 長い語を分ける位置で、前の字から切り離せない字（結合文字など）を調べる。どちらも、全機能の依存の木に
 # すでにある crate（`stringprep` が使う）と同じ版なので、全機能の木には新しい crate が増えないが、
 # 既定の機能の木には、この 2 つが新しく入る。

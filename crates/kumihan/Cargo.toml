@@ -26,8 +26,11 @@ default = ["epub", "aozora", "comic", "svg", "regex", "color-glyphs", "hyphenati
 # 全部。
 full = [
     "epub", "comic", "cb7", "aozora", "pdf", "mobi", "kfx", "fb2", "documents", "web",
-    "markup", "svg", "regex", "serde", "color-glyphs", "hyphenation-en",
+    "markup", "svg", "regex", "serde", "color-glyphs", "hyphenation-en", "complex-scripts",
 ]
+# タイ語・ラオ語・クメール語・ビルマ語の行を、辞書で引いた語の切れ目で折る。辞書のデータが
+# 実行ファイルに入る。
+complex-scripts = ["dep:icu_segmenter"]
 # 同梱の英語（米）の、語を分ける辞書。切ると、アプリが載せた辞書だけで分ける。
 hyphenation-en = []
 # EPUB 2・3。
@@ -71,6 +74,7 @@ skrifa.workspace = true
 unicode-script.workspace = true
 harfrust.workspace = true
 unicode-linebreak.workspace = true
+icu_segmenter = { workspace = true, optional = true }
 unicode-bidi.workspace = true
 unicode-properties.workspace = true
 unicode-normalization.workspace = true

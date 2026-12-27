@@ -1917,6 +1917,14 @@ fn environment_key_of(
     // 同梱の英語の型が無いビルドは、英語の語の分け方が違う。
     #[cfg(not(feature = "hyphenation-en"))]
     h.str("no-bundled-english");
+    // タイ語などを辞書で語に分ける機能は、行の分け方を変える。
+    #[cfg(feature = "complex-scripts")]
+    {
+        h.str("complex-scripts");
+        for (_, version) in crate::layout::complex::DICTIONARY_VERSIONS {
+            h.str(version);
+        }
+    }
     LayoutEnvironmentKey(h.finish())
 }
 
