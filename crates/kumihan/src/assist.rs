@@ -500,12 +500,66 @@ fn word_at(text: &str, at: usize) -> Option<(usize, usize)> {
         let (start, _, line) = lines_of(text).find(|&(start, len, _)| at < start + len)?;
         let at = at.checked_sub(start)?;
         let line: Vec<char> = line.chars().collect();
-        let found = words_of(&line)
-            .take_while(|&(from, _)| from <= at)
-            .find(|&(_, to)| at < to);
-        found.map(|(from, to)| (start + from, start + to))
+        word_in_line(&line, at).map(|(from, to)| (start + from, start + to))
     };
     holding(at).or_else(|| at.checked_sub(1).and_then(holding))
+}
+
+/// The word of one line that holds the character at `at`.
+fn word_in_line(line: &[char], at: usize) -> Option<(usize, usize)> {
+    words_of(line)
+        .take_while(|&(from, _)| from <= at)
+        .find(|&(_, to)| at < to)
+}
+
+/// One line of the text shown once the characters of `hidden` are left out:
+/// the line of the last shown character at or before `at`, or of the first
+/// shown one when there is none.
+struct ShownLine {
+    chars: Vec<char>,
+    /// Where in the chapter each of `chars` is.
+    origin: Vec<usize>,
+    /// Where in `chars` that character is. `chars.len()` when it is the break
+    /// that ends the line.
+    at: usize,
+}
+
+/// Reads `text` up to the end of that line, and keeps no more than one line.
+fn shown_line(text: &str, hidden: &[TextRange], at: usize) -> ShownLine {
+    let mut line = ShownLine {
+        chars: Vec::new(),
+        origin: Vec::new(),
+        at: 0,
+    };
+    let mut ranges = hidden.iter().peekable();
+    // Whether a character was taken, and whether the last one ended the line.
+    let (mut found, mut ended) = (false, false);
+    for (index, c) in text.chars().enumerate() {
+        while ranges.next_if(|range| range.end().get() <= index).is_some() {}
+        if ranges
+            .peek()
+            .is_some_and(|range| index >= range.start().get())
+        {
+            continue;
+        }
+        // Up to `at` every shown character takes over from the one before it.
+        if index <= at || !found {
+            if ended {
+                line.chars.clear();
+                line.origin.clear();
+            }
+            line.at = line.chars.len();
+            found = true;
+            ended = c == '\n';
+        } else if ended || c == '\n' {
+            break;
+        }
+        if c != '\n' {
+            line.chars.push(c);
+            line.origin.push(index);
+        }
+    }
+    line
 }
 
 /// [`word_at`] in the text of a chapter as `position` takes it: a position
@@ -523,24 +577,10 @@ pub(crate) fn word_in_chapter(
     let (start, end) = if hidden.is_empty() {
         word_at(&plain, at)?
     } else {
-        let mut ranges = hidden.iter().peekable();
-        // `origin` holds where in the chapter each shown character is.
-        let (mut shown, mut origin) = (String::new(), Vec::new());
-        for (index, c) in plain.chars().enumerate() {
-            while ranges.next_if(|range| range.end().get() <= index).is_some() {}
-            if ranges
-                .peek()
-                .is_none_or(|range| index < range.start().get())
-            {
-                shown.push(c);
-                origin.push(index);
-            }
-        }
-        let at = origin
-            .partition_point(|&index| index <= at)
-            .saturating_sub(1);
-        let (start, end) = word_at(&shown, at)?;
-        (origin[start], origin[end - 1] + 1)
+        let line = shown_line(&plain, hidden, at);
+        let (start, end) = word_in_line(&line.chars, line.at)
+            .or_else(|| word_in_line(&line.chars, line.at.checked_sub(1)?))?;
+        (line.origin[start], line.origin[end - 1] + 1)
     };
     Some(ChapterRange::new(
         position.chapter_index,
@@ -787,6 +827,47 @@ mod tests {
             ..BookParts::default()
         }
         .into_book()
+    }
+
+    #[test]
+    fn a_word_beside_hidden_text_is_the_one_of_the_shown_text() {
+        let book = book(
+            "<html><body><p>alpha beta-gamma delta</p><p>漢字を読む。ひらがなカタカナ</p><p>x</p>\
+             <p>one<br/>two three</p><p>終わりの語 last</p></body></html>",
+        );
+        let plain: Vec<char> = book.cached_text(0, Admit::Evict).unwrap().chars().collect();
+        // 決まった種の擬似乱数で、隠す範囲（改行をまたぐ物を含む）を作る。
+        let mut seed = 7u64;
+        let mut next = |bound: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % bound
+        };
+        for round in 0..400 {
+            let mut hidden = Vec::new();
+            let mut from = next(plain.len());
+            while round > 0 && from < plain.len() {
+                let to = from + 1 + next(1 + round % 12);
+                hidden.push(text_range(from, to.min(plain.len())));
+                from = to + 1 + next(20);
+            }
+            let origin: Vec<usize> = (0..plain.len())
+                .filter(|&i| {
+                    !hidden
+                        .iter()
+                        .any(|r| (r.start().get()..r.end().get()).contains(&i))
+                })
+                .collect();
+            let shown: String = origin.iter().map(|&i| plain[i]).collect();
+            for at in 0..=plain.len() + 1 {
+                let clamped = at.min(plain.len() - 1);
+                let near = origin.partition_point(|&i| i <= clamped).saturating_sub(1);
+                let expected = word_at(&shown, near)
+                    .map(|(start, end)| text_range(origin[start], origin[end - 1] + 1));
+                let position = BookPosition::new(0, CharOffset::new(at));
+                let found = word_in_chapter(&book, position, &hidden).map(|r| r.range());
+                assert_eq!(found, expected, "{at} {hidden:?}");
+            }
+        }
     }
 
     #[test]
