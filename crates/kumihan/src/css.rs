@@ -578,10 +578,10 @@ fn read_ident(s: &str) -> Option<(String, &str)> {
 }
 
 fn parse_nth(arg: &str) -> Option<(i32, i32, Option<String>)> {
-    let lower = arg.trim().to_ascii_lowercase();
+    let lower = ascii_lower(arg.trim());
     let (expr, of) = match lower.split_once(" of ") {
         Some((e, o)) => (e.trim().to_string(), Some(o.trim().to_string())),
-        None => (lower.clone(), None),
+        None => (lower.to_string(), None),
     };
     let expr = expr.replace(' ', "");
     let (a, b) = match expr.as_str() {
@@ -2779,10 +2779,10 @@ impl StyleSheet {
                     self.parse_block(body, origin, depth + 1, &inner);
                 }
                 "counter-style" => {
-                    let style_name = rest.to_ascii_lowercase();
+                    let style_name = ascii_lower(rest);
                     if !style_name.is_empty() && self.counter_styles.len() < 256 {
                         self.counter_styles
-                            .insert(style_name, parse_counter_style(body));
+                            .insert(style_name.into_owned(), parse_counter_style(body));
                     }
                 }
                 "page" => {
@@ -2937,7 +2937,7 @@ impl StyleSheet {
                 "content-visibility" => &["hidden", "var(", "\\"],
                 _ => return false,
             };
-            let value = value.to_ascii_lowercase();
+            let value = ascii_lower(value);
             words.iter().any(|word| value.contains(word))
         };
         // `content` は、擬似要素でない要素に書いたときだけ、その中身の代わりになる。
@@ -4029,7 +4029,7 @@ fn presentational_hints<'a>(elem: &ElemRef, vertical: bool, matched: &mut Vec<Ma
             let height = property == "height" || property == logical_height;
             if (width || height)
                 && !matches!(
-                    decl.6.trim().to_ascii_lowercase().as_str(),
+                    &*ascii_lower(decl.6.trim()),
                     "auto" | "initial" | "unset" | "revert" | "revert-layer"
                 )
             {
@@ -4569,8 +4569,8 @@ pub(crate) enum SchemeProperty {
 impl SchemeProperty {
     /// `color-scheme` の値を読む。空の値は `None`。
     fn parse(value: &str, parent: Self) -> Option<Self> {
-        let value = value.trim().to_ascii_lowercase();
-        match value.as_str() {
+        let value = ascii_lower(value.trim());
+        match &*value {
             "" => return None,
             "inherit" | "unset" => return Some(parent),
             "initial" | "revert" | "revert-layer" => return Some(Self::Normal),
@@ -4624,7 +4624,7 @@ fn apply_font_declaration(
             style.italic = v.starts_with("italic") || v.starts_with("oblique");
         }
         "font-variant" => {
-            let v = v.to_ascii_lowercase();
+            let v = ascii_lower(v);
             style.all_small_caps = v.contains("all-small-caps");
             style.small_caps = style.all_small_caps || v.contains("small-caps");
             style.font_variant_numeric = numeric_font_features(&v);
@@ -4634,7 +4634,7 @@ fn apply_font_declaration(
             style.font_variant_alternates = String::new();
         }
         "font-variant-caps" => {
-            let v = v.to_ascii_lowercase();
+            let v = ascii_lower(v);
             style.all_small_caps = v.contains("all-small-caps");
             style.small_caps = style.all_small_caps || v.contains("small-caps");
         }
@@ -4671,7 +4671,7 @@ fn apply_font_declaration(
         }
         "font-kerning" => style.font_kerning = FontKerning::parse(&v.to_ascii_lowercase()),
         "font-stretch" | "font-width" => {
-            let v = v.trim().to_ascii_lowercase();
+            let v = ascii_lower(v.trim());
             style.font_stretch = font_stretch_keyword(&v)
                 .or_else(|| v.strip_suffix('%').and_then(|n| n.parse::<f32>().ok()))
                 .unwrap_or(100.0)
@@ -4697,8 +4697,8 @@ fn apply_font_declaration(
             // 書かなかった欄は初期値に戻る。大きさが読めなければ何も変えない。
             let (mut italic, mut small_caps, mut weight, mut stretch) = (false, false, 400, 100.0);
             for (i, token) in tokens.iter().enumerate() {
-                let t = token.to_ascii_lowercase();
-                match t.as_str() {
+                let t = ascii_lower(token);
+                match &*t {
                     "italic" | "oblique" => italic = true,
                     "small-caps" => small_caps = true,
                     "bold" | "bolder" | "lighter" => weight = parse_weight(&t, parent.font_weight),
@@ -4787,7 +4787,7 @@ fn apply_text_layout_declaration(
         }
         "text-align" => {
             style.text_align_last = None;
-            style.text_align = match v.to_ascii_lowercase().as_str() {
+            style.text_align = match &*ascii_lower(v) {
                 "center" => TextAlign::Center,
                 "right" | "end" => TextAlign::End,
                 "justify" | "justify-all" => TextAlign::Justify,
@@ -4826,7 +4826,7 @@ fn apply_text_layout_declaration(
             }
         }
         "text-wrap" | "text-wrap-mode" | "text-wrap-style" => {
-            let v = v.trim().to_ascii_lowercase();
+            let v = ascii_lower(v.trim());
             style.text_wrap = TextWrap::parse(&v);
         }
         "letter-spacing" => {
@@ -4837,7 +4837,7 @@ fn apply_text_layout_declaration(
             }
         }
         "hyphens" | "-epub-hyphens" | "-webkit-hyphens" => {
-            style.hyphens = match v.to_ascii_lowercase().as_str() {
+            style.hyphens = match &*ascii_lower(v) {
                 "none" => Some(Hyphens::None),
                 "manual" => Some(Hyphens::Manual),
                 "auto" => Some(Hyphens::Auto),
@@ -4845,7 +4845,7 @@ fn apply_text_layout_declaration(
             };
         }
         "white-space" => {
-            style.white_space = match v.to_ascii_lowercase().as_str() {
+            style.white_space = match &*ascii_lower(v) {
                 "pre" => WhiteSpace::Pre,
                 "pre-wrap" | "break-spaces" => WhiteSpace::PreWrap,
                 "nowrap" => WhiteSpace::Nowrap,
@@ -4861,14 +4861,14 @@ fn apply_text_layout_declaration(
             style.overflow_wrap = OverflowWrap::parse(&v.to_ascii_lowercase());
         }
         "vertical-align" => {
-            let v = v.to_ascii_lowercase();
-            style.flags.set_box_align(match v.as_str() {
+            let v = ascii_lower(v);
+            style.flags.set_box_align(match &*v {
                 "middle" => BoxAlign::Middle,
                 "top" => BoxAlign::Top,
                 "bottom" => BoxAlign::Bottom,
                 _ => BoxAlign::Baseline,
             });
-            style.baseline_shift = match v.as_str() {
+            style.baseline_shift = match &*v {
                 "super" => 0.35,
                 "sub" => -0.2,
                 _ => parse_length(&v, em, ctx).map(|px| px / em).unwrap_or(0.0),
@@ -4890,7 +4890,7 @@ fn apply_text_layout_declaration(
         }
         "image-rendering" => {
             use crate::display::ImageRendering;
-            let rendering = match v.to_ascii_lowercase().as_str() {
+            let rendering = match &*ascii_lower(v) {
                 "pixelated" | "crisp-edges" | "-moz-crisp-edges" => ImageRendering::Pixelated,
                 "auto" | "smooth" | "high-quality" | "-webkit-optimize-contrast" => {
                     ImageRendering::Auto
@@ -4906,7 +4906,7 @@ fn apply_text_layout_declaration(
         "line-break" => style.line_break = LineBreak::parse(&v.to_ascii_lowercase()),
         "text-justify" => style.text_justify = TextJustify::parse(&v.to_ascii_lowercase()),
         "text-align-last" => {
-            style.text_align_last = Some(match v.to_ascii_lowercase().as_str() {
+            style.text_align_last = Some(match &*ascii_lower(v) {
                 "center" => TextAlign::Center,
                 "right" | "end" => TextAlign::End,
                 "justify" => TextAlign::Justify,
@@ -5003,7 +5003,7 @@ fn apply_text_style_declaration(
             style.emphasis_color = parse_color(v);
         }
         "text-emphasis-position" => {
-            let v = v.to_ascii_lowercase();
+            let v = ascii_lower(v);
             style.emphasis_under = v.contains("under") || v.contains("left");
         }
         "text-spacing-trim" => {
@@ -5075,7 +5075,7 @@ fn apply_text_style_declaration(
             style.decoration_thickness = parse_length(v, em, ctx).map(|px| px.clamp(0.5, 100.0));
         }
         "text-transform" => {
-            style.text_transform = match v.to_ascii_lowercase().as_str() {
+            style.text_transform = match &*ascii_lower(v) {
                 "uppercase" => TextTransform::Uppercase,
                 "lowercase" => TextTransform::Lowercase,
                 "capitalize" => TextTransform::Capitalize,
@@ -5145,13 +5145,13 @@ fn apply_paint_declaration(
                 if t == "/" {
                     after_slash = true;
                 } else if matches!(
-                    t.as_str(),
+                    &*t,
                     "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"
                 ) {
                     style.background_repeat = BackgroundRepeat::parse(&t);
-                } else if matches!(t.as_str(), "cover" | "contain" | "auto") {
+                } else if matches!(&*t, "cover" | "contain" | "auto") {
                     size.push(t);
-                } else if matches!(t.as_str(), "left" | "right" | "top" | "bottom" | "center")
+                } else if matches!(&*t, "left" | "right" | "top" | "bottom" | "center")
                     || parse_percent_or_number(&t).is_some()
                     || parse_length(&t, em, ctx).is_some()
                 {
@@ -5173,7 +5173,7 @@ fn apply_paint_declaration(
                 .map(|l| split_value_tokens(l))
                 .unwrap_or_default()
             {
-                let t = token.to_ascii_lowercase();
+                let t = ascii_lower(&token);
                 if t == "currentcolor" {
                     style.background_color = Some(style.color);
                 } else if let Some(c) = parse_color(&t) {
@@ -5195,8 +5195,8 @@ fn apply_paint_declaration(
         "object-position" => {
             let mut pos = (0.5f32, 0.5f32);
             for token in v.split_whitespace() {
-                let t = token.to_ascii_lowercase();
-                match t.as_str() {
+                let t = ascii_lower(token);
+                match &*t {
                     "left" => pos.0 = 0.0,
                     "right" => pos.0 = 1.0,
                     "top" => pos.1 = 0.0,
@@ -5520,7 +5520,7 @@ fn apply_box_model_declaration(
         "overflow-x" => style.overflow_x = Overflow::parse(&v.to_ascii_lowercase()),
         "overflow-y" => style.overflow_y = Overflow::parse(&v.to_ascii_lowercase()),
         "aspect-ratio" => {
-            let v = v.trim().to_ascii_lowercase();
+            let v = ascii_lower(v.trim());
             style.aspect_ratio = if v == "auto" {
                 None
             } else if let Some((a, b)) = v.split_once('/') {
@@ -5615,7 +5615,7 @@ fn apply_positioning_declaration(
             };
         }
         "float" => {
-            style.float = match v.to_ascii_lowercase().as_str() {
+            style.float = match &*ascii_lower(v) {
                 "left" => Float::Left,
                 "right" => Float::Right,
                 // Logical floats resolve against the
@@ -5640,7 +5640,7 @@ fn apply_positioning_declaration(
             };
         }
         "clear" => {
-            style.clear = match v.to_ascii_lowercase().as_str() {
+            style.clear = match &*ascii_lower(v) {
                 "left" => Clear::Left,
                 "right" => Clear::Right,
                 "both" => Clear::Both,
@@ -5690,7 +5690,7 @@ fn apply_positioning_declaration(
             }
         }
         "display" => {
-            style.display = match v.to_ascii_lowercase().as_str() {
+            style.display = match &*ascii_lower(v) {
                 "none" => Display::None,
                 "contents" => Display::Contents,
                 "flex" => Display::Flex,
@@ -5706,35 +5706,35 @@ fn apply_positioning_declaration(
             style.display_none = style.display == Display::None;
         }
         "visibility" => {
-            let v = v.to_ascii_lowercase();
+            let v = ascii_lower(v);
             style.visibility_hidden = v == "hidden" || v == "collapse";
             style.visibility_collapse = v == "collapse";
         }
         "content-visibility" => style.content_hidden = v.eq_ignore_ascii_case("hidden"),
         "page-break-before" | "break-before" => {
-            let v = v.to_ascii_lowercase();
+            let v = ascii_lower(v);
             style.page_break_before = matches!(
-                v.as_str(),
+                &*v,
                 "always" | "page" | "left" | "right" | "recto" | "verso"
             );
             style.break_before_parity = page_parity(&v);
             style.break_before_column = v == "column";
         }
         "page-break-after" | "break-after" => {
-            let v = v.to_ascii_lowercase();
+            let v = ascii_lower(v);
             style.page_break_after = matches!(
-                v.as_str(),
+                &*v,
                 "always" | "page" | "left" | "right" | "recto" | "verso"
             );
             style.break_after_parity = page_parity(&v);
             style.break_after_column = v == "column";
-            style.break_after_avoid = matches!(v.as_str(), "avoid" | "avoid-page");
+            style.break_after_avoid = matches!(&*v, "avoid" | "avoid-page");
         }
         "page-break-inside" | "break-inside" => {
             style.break_inside_avoid = v.eq_ignore_ascii_case("avoid");
         }
         "position" => {
-            style.position = match v.to_ascii_lowercase().as_str() {
+            style.position = match &*ascii_lower(v) {
                 "relative" => Position::Relative,
                 "absolute" => Position::Absolute,
                 "fixed" => Position::Fixed,
@@ -5789,8 +5789,8 @@ impl LineShorthand {
             color: None,
         };
         for token in split_value_tokens(v) {
-            let t = token.to_ascii_lowercase();
-            match t.as_str() {
+            let t = ascii_lower(&token);
+            match &*t {
                 "thin" | "medium" | "thick" => out.width = line_width(&t, em, ctx),
                 "currentcolor" => out.color = None,
                 _ => {
@@ -5822,7 +5822,7 @@ impl LineShorthand {
 
 /// 線の幅の値。`thin`・`medium`・`thick` は 1px・3px・5px。
 fn line_width(token: &str, em: f32, ctx: &ResolveContext) -> Option<f32> {
-    match token.to_ascii_lowercase().as_str() {
+    match &*ascii_lower(token) {
         "thin" => Some(1.0),
         "medium" => Some(3.0),
         "thick" => Some(5.0),
@@ -5840,7 +5840,7 @@ fn parse_paint_color(v: &str) -> Option<Option<[u8; 4]>> {
 
 /// `-webkit-text-stroke-width` の値（px）。負と % は読めない。計算の結果が有限でなければ 0。
 pub(crate) fn parse_stroke_width(v: &str, em: f32, ctx: &ResolveContext) -> Option<f32> {
-    let px = match v.to_ascii_lowercase().as_str() {
+    let px = match &*ascii_lower(v) {
         "thin" => 1.0,
         "medium" => 3.0,
         "thick" => 5.0,
@@ -6211,8 +6211,8 @@ fn apply_border_decor_declaration(
             style.outline_width = 0.0;
             style.width_given &= !OUTLINE_GIVEN;
             for token in split_value_tokens(v) {
-                let t = token.to_ascii_lowercase();
-                match t.as_str() {
+                let t = ascii_lower(&token);
+                match &*t {
                     "none" | "hidden" | "solid" | "dashed" | "dotted" | "double" | "groove"
                     | "ridge" | "inset" | "outset" | "auto" => {
                         style.outline_style = Some(LineStyle::parse(&t));
@@ -6269,8 +6269,8 @@ fn apply_border_decor_declaration(
             // Shorthand may carry slice / repeat after
             // the source: `url(x) 30% round`.
             for token in split_value_tokens(v) {
-                let t = token.to_ascii_lowercase();
-                if matches!(t.as_str(), "stretch" | "repeat" | "round" | "space") {
+                let t = ascii_lower(&token);
+                if matches!(&*t, "stretch" | "repeat" | "round" | "space") {
                     style.border_image_repeat = BorderImageRepeat::parse(&t);
                 } else if let Some(pct) = t.strip_suffix('%') {
                     if let Ok(n) = pct.parse::<f32>() {
@@ -6318,7 +6318,7 @@ fn apply_flex_grid_declaration(
     let DeclEnv { ctx, em, .. } = *env;
     match _prop {
         "flex-direction" => {
-            style.flex_direction = match v.to_ascii_lowercase().as_str() {
+            style.flex_direction = match &*ascii_lower(v) {
                 "row-reverse" => FlexDirection::RowReverse,
                 "column" => FlexDirection::Column,
                 "column-reverse" => FlexDirection::ColumnReverse,
@@ -6326,13 +6326,13 @@ fn apply_flex_grid_declaration(
             };
         }
         "flex-wrap" => {
-            style.flex_wrap = matches!(v.to_ascii_lowercase().as_str(), "wrap" | "wrap-reverse");
+            style.flex_wrap = matches!(&*ascii_lower(v), "wrap" | "wrap-reverse");
         }
         "flex-flow" => {
             style.flex_direction = FlexDirection::Row;
             style.flex_wrap = false;
             for token in v.split_whitespace() {
-                match token.to_ascii_lowercase().as_str() {
+                match &*ascii_lower(token) {
                     "row-reverse" => style.flex_direction = FlexDirection::RowReverse,
                     "column" => style.flex_direction = FlexDirection::Column,
                     "column-reverse" => style.flex_direction = FlexDirection::ColumnReverse,
@@ -6393,7 +6393,7 @@ fn apply_flex_grid_declaration(
         }
         "flex" => {
             // Shorthand: none | auto | <grow> [<shrink>] [<basis>].
-            let lower = v.to_ascii_lowercase();
+            let lower = ascii_lower(v);
             let (grow, shrink, basis) = match lower.trim() {
                 "none" => (0.0, 0.0, None),
                 "auto" => (1.0, 1.0, None),
@@ -6607,7 +6607,7 @@ fn apply_list_table_declaration(
             style.list_style_position = ListStylePosition::Outside;
             style.list_style_image = None;
             for token in split_value_tokens(v) {
-                let t = token.to_ascii_lowercase();
+                let t = ascii_lower(&token);
                 if t == "inside" || t == "outside" {
                     style.list_style_position = ListStylePosition::parse(&t);
                 } else if t == "none" {
@@ -6753,7 +6753,7 @@ fn take_balanced(s: &str) -> Option<(String, &str)> {
 /// `horizontal 整数` も全部を組む。整数は今は `all` と同じに扱い、値は見ない。
 /// `none` と、読めない値は組まない。
 fn parse_text_combine(value: &str, epub: bool) -> (bool, Option<u8>) {
-    let value = value.trim().to_ascii_lowercase();
+    let value = ascii_lower(value.trim());
     let mut words = value.split_whitespace();
     match (words.next(), words.next(), words.next()) {
         (Some("all"), None, None) => (true, None),
@@ -6934,7 +6934,7 @@ fn parse_font_face(body: &str) -> Option<FontFace> {
 fn parse_unicode_ranges(v: &str) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
     for part in v.split(',').take(256) {
-        let part = part.trim().to_ascii_lowercase();
+        let part = ascii_lower(part.trim());
         let Some(rest) = part.strip_prefix("u+") else {
             continue;
         };
@@ -7496,12 +7496,9 @@ fn parse_compound(s: &str, nest: Option<&Arc<NestParent>>) -> Option<Compound> {
                     (None, after)
                 };
                 if is_element
-                    || matches!(
-                        name.as_str(),
-                        "before" | "after" | "first-line" | "first-letter"
-                    )
+                    || matches!(&*name, "before" | "after" | "first-line" | "first-letter")
                 {
-                    if PSEUDO_ELEMENTS.contains(&name.as_str()) || is_element {
+                    if PSEUDO_ELEMENTS.contains(&&*name) || is_element {
                         rare.pseudo_element = Some(name);
                     } else {
                         return None;
@@ -7666,7 +7663,7 @@ fn pseudo_matches(pseudo: &Pseudo, elem: &ElemRef, path: &[&ElemRef], mctx: Matc
             .rev()
             .find_map(|e| own_lang_attr(e))
             .is_some_and(|v| {
-                let v = v.to_ascii_lowercase();
+                let v = ascii_lower(v);
                 v == *lang || v.starts_with(&format!("{lang}-"))
             }),
         Pseudo::Dir(dir) => {
@@ -8121,7 +8118,7 @@ fn selector_pseudo_element(selector: &Selector) -> Option<&str> {
 }
 
 fn parse_weight(v: &str, parent: u16) -> u16 {
-    match v.trim().to_ascii_lowercase().as_str() {
+    match &*ascii_lower(v.trim()) {
         "normal" => 400,
         "bold" => 700,
         "bolder" => (parent + 300).min(900),
@@ -8290,7 +8287,7 @@ const NAMED_COLORS: &[(&str, [u8; 4])] = &[
 /// full named-colour set. `currentcolor` returns None (callers
 /// substitute the element colour).
 pub fn parse_color(v: &str) -> Option<[u8; 4]> {
-    let v = v.trim().to_ascii_lowercase();
+    let v = ascii_lower(v.trim());
     if v == "transparent" {
         return Some([0, 0, 0, 0]);
     }
@@ -8586,6 +8583,15 @@ fn parse_box_length(v: &str, em_base: f32, ctx: &ResolveContext, pct_base: f32) 
     parse_length_pct(v, em_base, ctx, pct_base)
 }
 
+/// ASCII の大文字を小文字にした値。大文字が無ければ、写さずに借りる。
+fn ascii_lower(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
 /// Parse a CSS length to px. `em_base` is the reference for em
 /// (parent font size for `font-size`, own font size elsewhere);
 /// `%` resolves against the font size here (see
@@ -8657,7 +8663,7 @@ fn is_font_size_keyword(v: &str) -> bool {
 /// 割合で、親の大きさには掛けない。`larger`・`smaller` は親の 1.2 倍と 1/1.2 倍。
 fn parse_font_size(v: &str, parent_font: f32, ctx: &ResolveContext) -> Option<f32> {
     let medium = ctx.root_font_size;
-    match v.trim().to_ascii_lowercase().as_str() {
+    match &*ascii_lower(v.trim()) {
         "xx-small" => Some(medium * 3.0 / 5.0),
         "x-small" => Some(medium * 3.0 / 4.0),
         "small" => Some(medium * 8.0 / 9.0),
@@ -8673,7 +8679,7 @@ fn parse_font_size(v: &str, parent_font: f32, ctx: &ResolveContext) -> Option<f3
 }
 
 fn parse_scaled_length(v: &str, em_base: f32, ctx: &ResolveContext, pct_base: f32) -> Option<f32> {
-    let v = v.trim().to_ascii_lowercase();
+    let v = ascii_lower(v.trim());
     let px = eval_length_expr(&v, em_base, ctx, pct_base, 0)?;
     // Reject inf/NaN and absurd magnitudes: layout arithmetic
     // must stay finite and page-bounded.
@@ -8722,16 +8728,17 @@ fn eval_length_expr(
     // Binary operators at top level (lowest precedence first).
     // A leading sign belongs to the first term.
     for ops in [['+', '-'], ['*', '/']] {
-        let bytes: Vec<char> = v.chars().collect();
         let mut level = 0i32;
         let mut split_at: Option<(usize, char)> = None;
-        for (i, &c) in bytes.iter().enumerate() {
+        let mut previous = None;
+        for (i, c) in v.char_indices() {
+            let before = previous.replace(c);
             match c {
                 '(' => level += 1,
                 ')' => level -= 1,
                 _ if level == 0 && i > 0 && ops.contains(&c) => {
                     // `1e-3` exponent sign is not an operator.
-                    if c == '-' && matches!(bytes[i - 1], 'e' | 'E') {
+                    if c == '-' && matches!(before, Some('e' | 'E')) {
                         continue;
                     }
                     split_at = Some((i, c));
@@ -8740,10 +8747,10 @@ fn eval_length_expr(
             }
         }
         if let Some((i, op)) = split_at {
-            let left: String = bytes[..i].iter().collect();
-            let right: String = bytes[i + 1..].iter().collect();
-            let l = eval_length_expr(&left, em_base, ctx, pct_base, depth + 1)?;
-            let r = eval_length_expr(&right, em_base, ctx, pct_base, depth + 1)?;
+            // 演算子は ASCII の 1 バイト。
+            let (left, right) = (&v[..i], &v[i + 1..]);
+            let l = eval_length_expr(left, em_base, ctx, pct_base, depth + 1)?;
+            let r = eval_length_expr(right, em_base, ctx, pct_base, depth + 1)?;
             return match op {
                 '+' => Some(l + r),
                 '-' => Some(l - r),
@@ -8828,7 +8835,7 @@ fn eval_length_expr(
 }
 
 fn parse_justify(v: &str) -> JustifyContent {
-    match v.trim().to_ascii_lowercase().as_str() {
+    match &*ascii_lower(v.trim()) {
         "flex-end" | "end" | "right" => JustifyContent::End,
         "center" => JustifyContent::Center,
         "space-between" => JustifyContent::SpaceBetween,
@@ -8839,7 +8846,7 @@ fn parse_justify(v: &str) -> JustifyContent {
 }
 
 fn parse_align(v: &str) -> AlignItems {
-    match v.trim().to_ascii_lowercase().as_str() {
+    match &*ascii_lower(v.trim()) {
         "flex-start" | "start" | "self-start" => AlignItems::Start,
         "flex-end" | "end" | "self-end" => AlignItems::End,
         "center" => AlignItems::Center,
@@ -8850,7 +8857,7 @@ fn parse_align(v: &str) -> AlignItems {
 
 /// `grid-column: span 2` / `1 / span 2` / `1 / 3` -> span count.
 fn parse_span(v: &str) -> Option<usize> {
-    let lower = v.to_ascii_lowercase();
+    let lower = ascii_lower(v);
     if let Some(pos) = lower.find("span") {
         let n: usize = lower[pos + 4..].split_whitespace().next()?.parse().ok()?;
         return Some(n.clamp(1, 64));
@@ -8871,7 +8878,7 @@ fn parse_span(v: &str) -> Option<usize> {
 /// fr side). Track count is capped.
 fn parse_tracks(v: &str, em: f32, ctx: &ResolveContext) -> Vec<TrackSize> {
     fn one(token: &str, em: f32, ctx: &ResolveContext) -> Option<TrackSize> {
-        let t = token.trim().to_ascii_lowercase();
+        let t = ascii_lower(token.trim());
         if t == "auto" || t == "min-content" || t == "max-content" {
             return Some(TrackSize::Auto);
         }
@@ -8924,7 +8931,7 @@ fn parse_tracks(v: &str, em: f32, ctx: &ResolveContext) -> Vec<TrackSize> {
     }
     let mut tracks = Vec::new();
     for token in tokens {
-        let lower = token.to_ascii_lowercase();
+        let lower = ascii_lower(&token);
         if let Some(inner) = lower
             .strip_prefix("repeat(")
             .and_then(|s| s.strip_suffix(')'))
@@ -9203,9 +9210,9 @@ fn marker_type_name(name: &str) -> String {
         "initial",
         "unset",
     ];
-    let lower = name.to_ascii_lowercase();
-    if BUILT_IN.contains(&lower.as_str()) {
-        lower
+    let lower = ascii_lower(name);
+    if BUILT_IN.contains(&&*lower) {
+        lower.into_owned()
     } else {
         name.to_string()
     }
@@ -9269,7 +9276,7 @@ fn parse_emphasis_style(v: &str) -> Option<(Option<String>, String)> {
     let mut shape = None;
     let mut tail = Vec::new();
     for token in v.split_whitespace() {
-        match token.to_ascii_lowercase().as_str() {
+        match &*ascii_lower(token) {
             "filled" => filled = true,
             "open" => filled = false,
             "dot" | "circle" | "double-circle" | "triangle" | "sesame" => {
@@ -9340,7 +9347,7 @@ fn substitute_env(value: &str) -> String {
 }
 
 fn eval_supports(query: &str) -> bool {
-    let q = query.trim().to_ascii_lowercase();
+    let q = ascii_lower(query.trim());
     // Tokenise into terms joined by and/or/not at top level.
     fn eval_expr(q: &str) -> bool {
         let q = q.trim();
@@ -9835,7 +9842,7 @@ fn page_specificity(selector: Option<&str>, page: &PageContext<'_>) -> Option<(u
         let mut matches = name.is_empty() || page.name == Some(name);
         let mut specificity = (u8::from(!name.is_empty()), 0u8, 0u8);
         for pseudo in pieces {
-            let (hit, first_like) = match pseudo.to_ascii_lowercase().as_str() {
+            let (hit, first_like) = match &*ascii_lower(pseudo) {
                 "first" => (page.first, true),
                 // 空きページは区間の規則のままにするので、当たらない。
                 "blank" => (false, true),
@@ -10025,7 +10032,7 @@ fn split_value_tokens(v: &str) -> Vec<String> {
 
 /// Parse an angle to degrees (deg/grad/rad/turn, bare = deg).
 fn parse_angle(v: &str) -> Option<f32> {
-    let v = v.trim().to_ascii_lowercase();
+    let v = ascii_lower(v.trim());
     for (unit, factor) in [
         ("deg", 1.0f32),
         ("grad", 0.9),
@@ -10219,7 +10226,7 @@ fn parse_feature_settings(v: &str) -> Vec<(String, u32)> {
             }
             let value = tokens
                 .get(1)
-                .map(|t| match t.to_ascii_lowercase().as_str() {
+                .map(|t| match &*ascii_lower(t) {
                     "on" => 1,
                     "off" => 0,
                     other => other.parse().unwrap_or(1),
@@ -10244,7 +10251,7 @@ fn parse_shadows(v: &str, em: f32, ctx: &ResolveContext, current: [u8; 4]) -> Ve
             let mut color = current;
             let mut inset = false;
             for token in split_value_tokens(part.trim()) {
-                let t = token.to_ascii_lowercase();
+                let t = ascii_lower(&token);
                 if t == "inset" {
                     inset = true;
                 } else if let Some(px) = parse_length(&t, em, ctx) {
@@ -10284,7 +10291,7 @@ fn parse_shadows(v: &str, em: f32, ctx: &ResolveContext, current: [u8; 4]) -> Ve
 
 /// Parse a gradient function value, when the value contains one.
 fn parse_gradient(v: &str, em: f32, ctx: &ResolveContext) -> Option<Gradient> {
-    let lower = v.to_ascii_lowercase();
+    let lower = ascii_lower(v);
     let (kind_name, start) = [
         "repeating-linear-gradient(",
         "repeating-radial-gradient(",
@@ -10332,7 +10339,7 @@ fn parse_gradient(v: &str, em: f32, ctx: &ResolveContext) -> Option<Gradient> {
     let mut stops: Vec<(Option<f32>, [u8; 4])> = Vec::new();
     for (index, part) in parts.iter().enumerate() {
         let part = part.trim();
-        let part_lower = part.to_ascii_lowercase();
+        let part_lower = ascii_lower(part);
         if index == 0 {
             // Direction / shape preamble.
             let mut consumed = false;
@@ -10477,7 +10484,7 @@ fn parse_position(v: &str) -> (f32, f32) {
     let mut x: Option<f32> = None;
     let mut y: Option<f32> = None;
     for token in v.split_whitespace() {
-        match token.to_ascii_lowercase().as_str() {
+        match &*ascii_lower(token) {
             "left" => x = Some(0.0),
             "right" => x = Some(1.0),
             "top" => y = Some(0.0),
@@ -10699,7 +10706,7 @@ fn parse_filter(v: &str, em: f32, ctx: &ResolveContext, current: [u8; 4]) -> Vec
 
 /// Parse `clip-path` basic shapes.
 fn parse_clip_path(v: &str, em: f32, ctx: &ResolveContext) -> Option<ClipPath> {
-    let v = v.trim().to_ascii_lowercase();
+    let v = ascii_lower(v.trim());
     let coord = |t: &str| -> ClipCoord {
         if let Some(pct) = t.strip_suffix('%') {
             ClipCoord {
@@ -12654,6 +12661,25 @@ mod security_tests {
         let style = sheet.resolve_path(&[elem("body", None), p], &ctx());
         assert_eq!(style.color, [0, 0, 255, 255]);
         assert!(!style.italic);
+    }
+
+    #[test]
+    fn length_expressions_split_at_the_last_top_level_operator() {
+        let ctx = ctx();
+        let px = |v: &str| parse_length(v, 10.0, &ctx);
+        for (value, expected) in [
+            ("calc(10px - 3px - 2px)", Some(5.0)),
+            ("calc(2px + 3px * 4)", Some(14.0)),
+            ("calc((2px + 3px) * 4)", Some(20.0)),
+            ("calc(24px / 2 / 3)", Some(4.0)),
+            ("CALC(2EM + 1PX)", Some(21.0)),
+            ("max(calc(1em - 4px), -2px)", Some(6.0)),
+            ("-3px", Some(-3.0)),
+            ("calc(１px + 2px)", None),
+            ("calc(2px +)", None),
+        ] {
+            assert_eq!(px(value), expected, "{value}");
+        }
     }
 
     #[test]

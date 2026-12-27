@@ -11,7 +11,7 @@
 
 #![allow(clippy::clone_on_copy)]
 
-use super::{ComputedStyle, Hyphens, BORDERS_GIVEN, COLUMN_RULE_GIVEN, OUTLINE_GIVEN};
+use super::{ascii_lower, ComputedStyle, Hyphens, BORDERS_GIVEN, COLUMN_RULE_GIVEN, OUTLINE_GIVEN};
 
 /// `bits` の「幅を書いた」の印を `src` から写す。
 fn cp_given(dst: &mut ComputedStyle, src: &ComputedStyle, bits: u8) {
@@ -29,7 +29,7 @@ pub(super) enum Wide {
 
 /// 宣言の値がこのキーワードなら返す。
 pub(super) fn parse(v: &str) -> Option<Wide> {
-    match v.trim().to_ascii_lowercase().as_str() {
+    match &*ascii_lower(v.trim()) {
         "inherit" => Some(Wide::Inherit),
         "initial" => Some(Wide::Initial),
         "unset" | "revert-layer" => Some(Wide::Unset),

@@ -5,7 +5,9 @@
 //! 文法にあるが組版が扱わない値（`line-break` の将来の値など）を持つための値で、文法にない値は
 //! ここで落ちるので `Other` にならない。
 
-use super::{parse_box_length, parse_color, parse_length, split_value_tokens, ResolveContext};
+use super::{
+    ascii_lower, parse_box_length, parse_color, parse_length, split_value_tokens, ResolveContext,
+};
 
 /// 線の幅の値（`thin`・`medium`・`thick` か長さ）。
 fn line_width_ok(l: &str, v: &str, em: f32, ctx: &ResolveContext) -> bool {
@@ -15,15 +17,15 @@ fn line_width_ok(l: &str, v: &str, em: f32, ctx: &ResolveContext) -> bool {
 /// 宣言の値 `v`（`var()` を解き、前後の空白を除いたもの）が、`prop` の文法で読めるか。
 /// 知らないプロパティと、値の文法を調べないプロパティは `true`。
 pub(super) fn is_valid(prop: &str, v: &str, em: f32, ctx: &ResolveContext) -> bool {
-    let lower = v.trim().to_ascii_lowercase();
+    let lower = ascii_lower(v.trim());
     // 全部のプロパティで書ける値。ここでは「読めた」ことにして、今までの扱いを変えない。
     if matches!(
-        lower.as_str(),
+        &*lower,
         "inherit" | "initial" | "unset" | "revert" | "revert-layer"
     ) {
         return true;
     }
-    let l = lower.as_str();
+    let l = &*lower;
     match prop {
         // 行の組み方
         "text-align" => one_of(l, TEXT_ALIGN),
@@ -632,12 +634,12 @@ fn is_function(value: &str) -> bool {
 }
 
 fn length_ok(v: &str, em: f32, ctx: &ResolveContext) -> bool {
-    parse_length(v, em, ctx).is_some() || is_function(&v.trim().to_ascii_lowercase())
+    parse_length(v, em, ctx).is_some() || is_function(&ascii_lower(v.trim()))
 }
 
 /// `width`・`height` などの箱の大きさ。`auto` と、組版が扱わない大きさのキーワードも読める値。
 fn box_length_ok(v: &str, em: f32, ctx: &ResolveContext) -> bool {
-    let l = v.trim().to_ascii_lowercase();
+    let l = ascii_lower(v.trim());
     one_of(
         &l,
         &[
@@ -665,7 +667,7 @@ fn length_free_angle(token: &str) -> bool {
 
 /// 色として読める値か。`currentcolor` と `transparent`、色の関数（読めない色空間のものも）を含む。
 fn color_ok(value: &str) -> bool {
-    let l = value.trim().to_ascii_lowercase();
+    let l = ascii_lower(value.trim());
     if l.starts_with("light-dark(") {
         // カスケードは置き換えてから読む。`@supports` はここで、両方の色が読めるかを見る。
         return [crate::ColorScheme::Light, crate::ColorScheme::Dark]
