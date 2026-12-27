@@ -5,22 +5,64 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use super::ruby_reading_of;
+use crate::anchor_table::{AnchorTable, Anchors};
 use crate::book::Book;
 use crate::css::own_lang_attr;
 use crate::html::{
     decode_entities, parse_chapter_numbered, place_in_grid, resolve_link, tag_qname, Block, ElemId,
     ElemRef, Inline, Lexer, ParsedChapter,
 };
+use crate::layout::{chapter_for_a11y, HiddenStyles, RunShared, Shown};
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
+use crate::speech::spoken_reading;
+use crate::{LayoutSettings, Limit, Result, RubyHandling};
+
+/// 作り終えた木が読む属性。
+const KEPT_ATTRIBUTES: [&str; 2] = ["title", "role"];
 
 /// 節の数の上限。超えた分は捨てて、`is_truncated()` を真にする。
 const MAX_NODES: usize = 1_000_000;
 /// 番号に入る要素の通し番号の上限。
 const MAX_ELEMENT_NUMBER: u32 = (1 << 20) - 1;
 const NONE: u32 = u32::MAX;
+
+/// What to put in the tree of
+/// [`BookSession::accessibility_tree`](crate::BookSession::accessibility_tree).
+/// [`Default::default()`] leaves hidden content out.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct A11yOptions {
+    hidden: bool,
+    aria_hidden: bool,
+}
+
+impl A11yOptions {
+    /// The default options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Also put in the content that the layout does not show: `display: none`,
+    /// `visibility: hidden` and `collapse`, `content-visibility: hidden`, the
+    /// `hidden` attribute and contents replaced by `content`. Its nodes answer
+    /// true to [`A11yNode::is_hidden`].
+    #[must_use]
+    pub fn with_hidden(mut self, value: bool) -> Self {
+        self.hidden = value;
+        self
+    }
+
+    /// Also put in the content under `aria-hidden="true"`. Its nodes answer
+    /// true to [`A11yNode::is_hidden`].
+    #[must_use]
+    pub fn with_aria_hidden(mut self, value: bool) -> Self {
+        self.aria_hidden = value;
+        self
+    }
+}
 
 /// What a node is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,6 +390,8 @@ struct Node {
     styles: A11yStyles,
     role: A11yRole,
     direction: A11yDirection,
+    /// 隠れた節（`with_hidden`・`with_aria_hidden` で入れたものと、列を保つための隠れたセル）。
+    hidden: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -366,6 +410,8 @@ struct Rare {
     /// `tables` の番号。表の節だけ。
     table: Option<u32>,
     cell: Option<Box<CellData>>,
+    /// 本の中のリンクの行き先。
+    target: Option<BookPosition>,
     /// 表の行の節の、0 から数えた行。
     row_index: Option<u32>,
 }
@@ -405,6 +451,10 @@ pub struct A11yTree {
     langs: Vec<Box<str>>,
     tables: Vec<TableData>,
     truncated: bool,
+    /// 節にしなかった字の範囲（前から順、重なり無し）。読み上げる字の区切りに数えない。
+    dropped: Vec<(u32, u32)>,
+    /// 隠れの判定で当たった上限。
+    limits: Vec<Limit>,
     /// 節の番号の順の節。最初の `by_id` で作る。
     by_id: OnceLock<Vec<u32>>,
     /// `id` 属性の順の、属性を持つ節。最初の `by_element_id` で作る。
@@ -648,6 +698,36 @@ impl A11yTree {
             .map(move |at| A11yNode { tree: self, at })
     }
 
+    /// 字の範囲 `gap` のうち、節にしなかった範囲と `passed` の外にある空白を `out` に足す。
+    fn push_gap(&self, out: &mut String, gap: (u32, u32), passed: &[(u32, u32)]) {
+        let (from, to) = gap;
+        let first = self.dropped.partition_point(|&(_, end)| end <= from);
+        let mut left_out: Vec<(u32, u32)> = self.dropped[first..]
+            .iter()
+            .take_while(|&&(start, _)| start < to)
+            .chain(passed)
+            .copied()
+            .collect();
+        left_out.sort_unstable();
+        let mut at = from;
+        for (start, end) in left_out.into_iter().chain([(to, to)]) {
+            let start = start.min(to);
+            if at < start {
+                let part = self.text(at, start);
+                out.extend(part.chars().filter(|c| c.is_whitespace()));
+            }
+            at = at.max(end);
+        }
+    }
+
+    /// The limits of the style sheets that were hit while deciding what is hidden, as a layout
+    /// reports them in its warnings: [`Limit::SelectorMatching`] and [`Limit::StyleRules`].
+    /// Elements that a sheet hides may then be in the tree. Empty otherwise, and always empty for
+    /// [`assist::accessibility_tree`](crate::assist::accessibility_tree).
+    pub fn limits_reached(&self) -> &[Limit] {
+        &self.limits
+    }
+
     /// Whether a limit was hit, so that the tree lacks part of the book.
     ///
     /// It becomes true at these limits: 1,000,000 nodes; element number 1,048,575; 65,536 nodes
@@ -811,6 +891,24 @@ impl<'a> A11yNode<'a> {
         self.rare()?.row_index.map(|r| r as usize)
     }
 
+    /// The place in the book that a link or note reference leads to. `None` for
+    /// a link that leaves the book, for one whose target is not found and for
+    /// one whose `#` part is in a chapter that cannot be read. Tell
+    /// them apart with [`link`](A11yNode::link): a link that leaves the book
+    /// keeps a URL with a scheme (such as `https:`), or is empty when the scheme
+    /// is not allowed, and any other one names a file of the book whose chapter,
+    /// or whose `#` part, was not found.
+    pub fn link_position(self) -> Option<BookPosition> {
+        self.rare().and_then(|r| r.target)
+    }
+
+    /// Whether this node is hidden: put in by
+    /// [`A11yOptions::with_hidden`] or [`A11yOptions::with_aria_hidden`], or a
+    /// table cell kept empty because it is `visibility: hidden`.
+    pub fn is_hidden(self) -> bool {
+        self.node().hidden
+    }
+
     /// The target of a link or note reference.
     pub fn link(self) -> Option<&'a str> {
         self.rare().and_then(|r| r.link.as_deref())
@@ -840,6 +938,55 @@ impl<'a> A11yNode<'a> {
     /// The direction in which the text runs.
     pub fn direction(self) -> A11yDirection {
         self.node().direction
+    }
+
+    /// The text of this node as a speech engine would be given it: the text
+    /// of the text, formula and ruby nodes below it, with the spaces and line
+    /// breaks between them. With [`RubyHandling::Reading`] a ruby is read by
+    /// its reading.
+    ///
+    /// Hidden nodes below this node are passed over; when this node is hidden
+    /// itself, the text below it is read. Each call goes through every node
+    /// below, so calling it for every node from the root down takes time in
+    /// proportion to the square of the number of nodes.
+    pub fn spoken_text(self, ruby: RubyHandling) -> String {
+        let end = self.node().end;
+        let mut out = String::new();
+        let mut last = None;
+        let mut at = self.at;
+        let pass_hidden = !self.node().hidden;
+        // 直前に読んだ字より後で飛ばした節の範囲。
+        let mut passed: Vec<(u32, u32)> = Vec::new();
+        while at < end {
+            let node = &self.tree.nodes[at as usize];
+            if pass_hidden && node.hidden {
+                passed.push((node.start_char, node.end_char));
+                at = node.end;
+                continue;
+            }
+            let current = self.at_index(at);
+            let reading = (node.role == A11yRole::Ruby && ruby == RubyHandling::Reading)
+                .then(|| current.reading().and_then(spoken_reading))
+                .flatten();
+            let leaf = node.end == at + 1;
+            let speaks = reading.is_some()
+                || (leaf && matches!(node.role, A11yRole::Text | A11yRole::Ruby | A11yRole::Math));
+            if speaks && node.start_char < node.end_char {
+                if let Some(last) = last.filter(|&last| last < node.start_char) {
+                    // 間の区切り（空白と改行）は残す。落とした字と飛ばした節の中の字は足さない。
+                    self.tree
+                        .push_gap(&mut out, (last, node.start_char), &passed);
+                }
+                passed.clear();
+                last = Some(node.end_char);
+                match &reading {
+                    Some(reading) => out.push_str(reading),
+                    None => out.push_str(self.tree.text(node.start_char, node.end_char)),
+                }
+            }
+            at = if reading.is_some() { node.end } else { at + 1 };
+        }
+        out
     }
 
     /// The text of the text and ruby nodes below this node, joined.
@@ -1057,16 +1204,18 @@ fn role_of(elem: &ElemRef, plain_table: bool) -> Option<A11yRole> {
 }
 
 /// その要素の下を木に入れないか。
-fn hides(elem: &ElemRef) -> bool {
+fn aria_hidden(elem: &ElemRef) -> bool {
     elem.attr("aria-hidden")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
-        || elem.attr("hidden").is_some()
 }
 
 /// 要素の鎖の 1 段の、下の行内にも引き継ぐもの。
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Inherited {
+    /// `hidden` 属性。
     hidden: bool,
+    /// `aria-hidden="true"`。
+    aria_hidden: bool,
     plain_table: bool,
     styles: A11yStyles,
     lang: u32,
@@ -1112,6 +1261,16 @@ struct Builder<'b> {
     href: &'b str,
     /// 根の最後の子。ほかの節の分は `open` が持つ。
     root_last_child: u32,
+    book: &'b Book,
+    /// 表示の判定。本だけで作る木には無い。
+    styles: Option<HiddenStyles>,
+    options: A11yOptions,
+    /// 今のブロックの中身が `content` の指定で置き換わるか。
+    replaced: bool,
+    /// リンクの行き先を引くセッションの表。本だけで作る木には無く、章の名前は本から引く。
+    links: Option<&'b AnchorTable>,
+    /// この木で引いた章の錨。表の鎖を毎回取らない。
+    anchors: HashMap<usize, Option<Anchors>>,
 }
 
 impl Builder<'_> {
@@ -1132,6 +1291,7 @@ impl Builder<'_> {
             Some(v) => v,
             None => Inherited {
                 hidden: false,
+                aria_hidden: false,
                 plain_table: false,
                 styles: A11yStyles::default(),
                 lang: match self.book_language {
@@ -1148,7 +1308,9 @@ impl Builder<'_> {
         for &i in path.iter().rev() {
             let elem = self.tree.parsed.elems.get(i);
             let lang = own_lang_attr(elem);
-            value.hidden |= hides(elem);
+            // 表示の判定がある章では、`hidden` 属性もシートの指定に従う。
+            value.hidden |= self.styles.is_none() && elem.attr("hidden").is_some();
+            value.aria_hidden |= aria_hidden(elem);
             let tag = elem.tag.as_str();
             if tag == "table" {
                 value.plain_table = elem.attr("role").is_some_and(|r| {
@@ -1177,6 +1339,73 @@ impl Builder<'_> {
             self.inherited[i.index()] = Some(value);
         }
         value
+    }
+
+    /// `inline` の画面への出方。本だけで作る木では、いつも出る。
+    fn shown(&mut self, inline: &Inline) -> Shown {
+        match &mut self.styles {
+            Some(_) if self.replaced => Shown::Removed,
+            Some(styles) => styles.shown(&self.tree.parsed.elems, inline),
+            None => Shown::Yes,
+        }
+    }
+
+    /// 属性と表示から、木に入れないか。
+    fn left_out(&self, inherited: Inherited, shown: Shown) -> bool {
+        (inherited.hidden && !self.options.hidden)
+            || (inherited.aria_hidden && !self.options.aria_hidden)
+            || (shown != Shown::Yes && !self.options.hidden)
+    }
+
+    /// 節にしない字の範囲を控える。呼ぶ順は字の順。
+    fn drop_range(&mut self, from: u32, to: u32) {
+        if from >= to {
+            return;
+        }
+        match self.tree.dropped.last_mut() {
+            Some(last) if last.1 >= from => last.1 = last.1.max(to),
+            _ => self.tree.dropped.push((from, to)),
+        }
+    }
+
+    /// リンクの行き先の本の中の位置。
+    fn target(&mut self, link: &str) -> Option<BookPosition> {
+        let (path, fragment) = match link.split_once('#') {
+            Some((path, fragment)) => (path, Some(fragment)),
+            None => (link, None),
+        };
+        let chapter = if path == self.href {
+            self.tree.chapter_index
+        } else {
+            match self.links {
+                Some(links) => links.chapter(self.book, path)?,
+                None => (0..self.book.chapter_len())
+                    .find(|&i| self.book.chapter_ref(i).is_some_and(|c| c.href() == path))?,
+            }
+        };
+        let offset = match fragment {
+            None => 0,
+            Some(fragment) if chapter == self.tree.chapter_index => {
+                *self.tree.parsed.anchors.get(fragment)?
+            }
+            Some(fragment) => {
+                let (book, links) = (self.book, self.links);
+                let found = self.anchors.entry(chapter).or_insert_with(|| {
+                    let read = || {
+                        let chapter = book.chapter_ref(chapter)?;
+                        Some((chapter.xhtml().ok()?, chapter.href()))
+                    };
+                    match links {
+                        Some(links) => links.anchors(chapter, read),
+                        None => read().map(|(xhtml, href)| {
+                            Arc::new(crate::html::parse_chapter_anchors(xhtml, href))
+                        }),
+                    }
+                });
+                *found.as_ref()?.get(fragment)?
+            }
+        };
+        Some(BookPosition::new(chapter, CharOffset::new(offset)))
     }
 
     /// `id` の要素の鎖で節になる要素（根の側から）を `path_of` に置く。
@@ -1289,6 +1518,8 @@ impl Builder<'_> {
                         .map(|h| resolve_link(self.href, h).into_boxed_str())
                 })
                 .flatten();
+            let target = link.as_deref().and_then(|link| self.target(link));
+            let elem = self.tree.parsed.elems.get(elem_id);
             let level = match role {
                 A11yRole::Heading => elem
                     .tag
@@ -1307,7 +1538,12 @@ impl Builder<'_> {
                 }
                 _ => 0,
             };
-            let lang = self.inherited(elem_id).lang;
+            let inherited = self.inherited(elem_id);
+            let lang = inherited.lang;
+            let removed = self.styles.as_mut().is_some_and(|styles| {
+                styles.element(&self.tree.parsed.elems, elem_id) == Shown::Removed
+            });
+            let hidden = inherited.hidden || inherited.aria_hidden || removed;
             let at_number = number as usize;
             if self.pieces.len() <= at_number {
                 self.pieces.resize(at_number + 1, 0);
@@ -1328,6 +1564,7 @@ impl Builder<'_> {
                 media_source,
                 elem: Some(elem_id),
                 level,
+                target,
                 ..Rare::default()
             });
             let node = Node {
@@ -1341,7 +1578,8 @@ impl Builder<'_> {
                 lang,
                 styles: A11yStyles::default(),
                 role,
-                direction: self.inherited(elem_id).direction,
+                direction: inherited.direction,
+                hidden,
             };
             if let Some(node) = self.push(node) {
                 self.open.push(Open {
@@ -1369,7 +1607,9 @@ impl Builder<'_> {
         let (from, to) = (range.start().get() as u32, range.end().get() as u32);
         if from >= to {
             let id = inline.elem();
-            if !self.inherited(id).hidden {
+            let inherited = self.inherited(id);
+            let shown = self.shown(inline);
+            if !self.left_out(inherited, shown) {
                 self.open_path(id, from);
             }
             return;
@@ -1378,15 +1618,19 @@ impl Builder<'_> {
         if matches!(inline, Inline::Ruby { base_runs, .. } if base_runs.is_empty()) {
             let id = inline.elem();
             let inherited = self.inherited(id);
-            if !inherited.hidden {
-                self.open_path(id, from);
-                let rare = self.ruby_rare(inline, range);
-                self.leaf(A11yRole::Ruby, from, to, inherited, rare);
+            let shown = self.shown(inline);
+            if self.left_out(inherited, shown) {
+                self.drop_range(from, to);
+                return;
             }
+            self.open_path(id, from);
+            let rare = self.ruby_rare(inline, range);
+            let hidden = inherited.hidden || inherited.aria_hidden || shown != Shown::Yes;
+            self.leaf(A11yRole::Ruby, (from, to), inherited, hidden, rare);
             return;
         }
-        // 区切りごとの（範囲、節になる鎖、受け継ぐもの）。隠れた区切りと空の区切りは落とす。
-        let mut parts: Vec<(u32, u32, Path, Inherited)> = Vec::new();
+        // 区切りごとの（範囲、節になる鎖、受け継ぐもの、隠れ）。落とす区切りと空の区切りは除く。
+        let mut parts: Vec<(u32, u32, Path, Inherited, bool)> = Vec::new();
         for piece in inline.pieces(range) {
             let (start, end) = (
                 piece.range.start().get() as u32,
@@ -1394,16 +1638,31 @@ impl Builder<'_> {
             );
             let Some(ctx) = piece.ctx else { continue };
             let inherited = self.inherited(ctx.elem);
-            if start >= end || inherited.hidden {
+            let shown = match &mut self.styles {
+                Some(_) if self.replaced => Shown::Removed,
+                Some(styles) => styles.element(&self.tree.parsed.elems, ctx.elem),
+                None => Shown::Yes,
+            };
+            if start >= end {
                 continue;
             }
+            if self.left_out(inherited, shown) {
+                self.drop_range(start, end);
+                continue;
+            }
+            let hidden = inherited.hidden || inherited.aria_hidden || shown != Shown::Yes;
             self.path(ctx.elem);
             let path = self.path_of.as_ref().expect("set by path").1.clone();
             match parts.last_mut() {
-                Some(last) if last.1 == start && last.2 == path && last.3 == inherited => {
+                Some(last)
+                    if last.1 == start
+                        && last.2 == path
+                        && last.3 == inherited
+                        && last.4 == hidden =>
+                {
                     last.1 = end;
                 }
-                _ => parts.push((start, end, path, inherited)),
+                _ => parts.push((start, end, path, inherited, hidden)),
             }
         }
         let Some(first) = parts.first() else { return };
@@ -1424,13 +1683,14 @@ impl Builder<'_> {
         self.open_nodes(&outer, same, start);
         let rare = self.ruby_rare(inline, range);
         if parts.len() == 1 && parts[0].2.len() == common {
-            let inherited = parts[0].3;
-            self.leaf(A11yRole::Ruby, start, end, inherited, rare);
+            let (inherited, hidden) = (parts[0].3, parts[0].4);
+            self.leaf(A11yRole::Ruby, (start, end), inherited, hidden, rare);
             return;
         }
         // ルビの要素そのものの印と言語。
         let own = self.inherited(inline.elem());
-        self.leaf(A11yRole::Ruby, start, end, own, rare);
+        let all_hidden = parts.iter().all(|part| part.4);
+        self.leaf(A11yRole::Ruby, (start, end), own, all_hidden, rare);
         let Some(ruby) = self.tree.nodes.len().checked_sub(1) else {
             return;
         };
@@ -1444,7 +1704,7 @@ impl Builder<'_> {
             node: ruby as u32,
             last_child: NONE,
         });
-        for (start, end, path, inherited) in &parts {
+        for (start, end, path, inherited, hidden) in &parts {
             let same = self.open[depth + 1..]
                 .iter()
                 .zip(&path[common..])
@@ -1452,15 +1712,23 @@ impl Builder<'_> {
                 .count();
             self.close_to(depth + 1 + same);
             self.open_nodes(path, common + same, *start);
-            if !self.join_text(*start, *end, *inherited) {
-                self.leaf(A11yRole::Text, *start, *end, *inherited, Rare::default());
+            if !self.join_text(*start, *end, *inherited, *hidden) {
+                let range = (*start, *end);
+                self.leaf(A11yRole::Text, range, *inherited, *hidden, Rare::default());
             }
         }
         self.close_to(depth);
     }
 
     /// いま開いている節の下に、葉を足す。
-    fn leaf(&mut self, role: A11yRole, from: u32, to: u32, inherited: Inherited, rare: Rare) {
+    fn leaf(
+        &mut self,
+        role: A11yRole,
+        (from, to): (u32, u32),
+        inherited: Inherited,
+        hidden: bool,
+        rare: Rare,
+    ) {
         let kind = match role {
             A11yRole::Text => KIND_TEXT,
             A11yRole::LineBreak => KIND_BREAK,
@@ -1495,6 +1763,7 @@ impl Builder<'_> {
             styles: inherited.styles,
             role,
             direction: inherited.direction,
+            hidden,
         };
         if self.push(node).is_some() {
             let parent = self.open.last().map_or(0, |o| o.node);
@@ -1504,7 +1773,7 @@ impl Builder<'_> {
     }
 
     /// 直前の葉が同じ字の節で、すぐ続くなら、つなぐ。
-    fn join_text(&mut self, from: u32, to: u32, inherited: Inherited) -> bool {
+    fn join_text(&mut self, from: u32, to: u32, inherited: Inherited, hidden: bool) -> bool {
         let parent = self.open.last().map_or(0, |o| o.node);
         let Some(last) = self.tree.nodes.len().checked_sub(1) else {
             return false;
@@ -1515,7 +1784,8 @@ impl Builder<'_> {
             && node.end_char == from
             && node.styles == inherited.styles
             && node.lang == inherited.lang
-            && node.direction == inherited.direction;
+            && node.direction == inherited.direction
+            && node.hidden == hidden;
         if joins {
             node.end_char = to;
             let parent = &mut self.tree.nodes[parent as usize];
@@ -1532,15 +1802,30 @@ impl Builder<'_> {
         }
         let id = inline.elem();
         let inherited = self.inherited(id);
-        if inherited.hidden {
-            return;
+        let shown = self.shown(inline);
+        let hidden = inherited.hidden || inherited.aria_hidden || shown != Shown::Yes;
+        if self.left_out(inherited, shown) {
+            // `visibility: hidden` のセルは、列の番号を保つために中身の無いセルとして残す。
+            let kept_cell = shown == Shown::Invisible
+                && !self.left_out(inherited, Shown::Yes)
+                && matches!(inline, Inline::CellEnd { .. });
+            if !kept_cell {
+                self.drop_range(from, to);
+                return;
+            }
         }
         match inline {
             Inline::Text { .. } => {
                 // 空の字は節にしないが、要素（`hr`・空の段落）の節は開く。
                 self.open_path(id, from);
-                if from < to && !is_blank && !self.join_text(from, to, inherited) {
-                    self.leaf(A11yRole::Text, from, to, inherited, Rare::default());
+                if from < to && !is_blank && !self.join_text(from, to, inherited, hidden) {
+                    self.leaf(
+                        A11yRole::Text,
+                        (from, to),
+                        inherited,
+                        hidden,
+                        Rare::default(),
+                    );
                 }
             }
             // 上で分けている。
@@ -1564,7 +1849,7 @@ impl Builder<'_> {
                     ..Rare::default()
                 };
                 self.open_path(id, from);
-                self.leaf(A11yRole::Image, from, to, inherited, rare);
+                self.leaf(A11yRole::Image, (from, to), inherited, hidden, rare);
             }
             Inline::Svg { markup, .. } => {
                 self.open_path(id, from);
@@ -1577,7 +1862,7 @@ impl Builder<'_> {
                     elem: Some(id),
                     ..Rare::default()
                 };
-                self.leaf(A11yRole::Image, from, to, inherited, rare);
+                self.leaf(A11yRole::Image, (from, to), inherited, hidden, rare);
             }
             Inline::Math { markup, .. } => {
                 self.open_path(id, from);
@@ -1586,11 +1871,17 @@ impl Builder<'_> {
                     elem: Some(id),
                     ..Rare::default()
                 };
-                self.leaf(A11yRole::Math, from, to, inherited, rare);
+                self.leaf(A11yRole::Math, (from, to), inherited, hidden, rare);
             }
             Inline::Break { .. } => {
                 self.open_path(id, from);
-                self.leaf(A11yRole::LineBreak, from, to, inherited, Rare::default());
+                self.leaf(
+                    A11yRole::LineBreak,
+                    (from, to),
+                    inherited,
+                    hidden,
+                    Rare::default(),
+                );
             }
             Inline::CellEnd { .. } => {
                 // セルの終わりの 1 字は、セルの範囲に入る。
@@ -1598,6 +1889,7 @@ impl Builder<'_> {
                 if let Some(open) = self.open.last() {
                     let node = &mut self.tree.nodes[open.node as usize];
                     node.end_char = node.end_char.max(to);
+                    node.hidden |= hidden;
                 }
             }
         }
@@ -1966,25 +2258,55 @@ fn scan_line(
 /// again, so build the tree once for a chapter and keep it.
 pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Option<A11yTree> {
     crate::book::guarded_default(|| {
-        let chapter = book.chapters.get(chapter_index)?;
-        let parsed = parse_chapter_numbered(&chapter.xhtml, &chapter.href);
+        let chapter = book.chapter_ref(chapter_index)?;
+        let parsed = parse_chapter_numbered(chapter.xhtml().ok()?, chapter.href());
         Some(build(
+            book,
             parsed,
             chapter_index,
-            book.language(),
-            &chapter.href,
-            book.vertical,
+            None,
+            false,
+            &A11yOptions::default(),
+            None,
         ))
     })
 }
 
+/// 設定で隠れるものを組版と同じ判定で落とした、章の木。
+pub(crate) fn tree_for_screen(
+    book: &Book,
+    chapter_index: usize,
+    settings: &LayoutSettings,
+    shared: &RunShared,
+    options: &A11yOptions,
+    links: &AnchorTable,
+) -> Result<A11yTree> {
+    let chapter = chapter_for_a11y(book, chapter_index, settings, shared)?;
+    Ok(build(
+        book,
+        chapter.parsed,
+        chapter_index,
+        chapter.styles,
+        chapter.rules_left_out,
+        options,
+        Some(links),
+    ))
+}
+
 fn build(
+    book: &Book,
     mut parsed: ParsedChapter,
     chapter_index: usize,
-    book_language: Option<&str>,
-    href: &str,
-    vertical: bool,
+    styles: Option<HiddenStyles>,
+    rules_left_out: bool,
+    options: &A11yOptions,
+    links: Option<&AnchorTable>,
 ) -> A11yTree {
+    let book_language = book.language();
+    let href = book
+        .chapter_ref(chapter_index)
+        .map_or("", |chapter| chapter.href());
+    let vertical = book.is_vertical();
     let mut offsets: Vec<u32> = parsed
         .plain_text
         .char_indices()
@@ -2014,6 +2336,7 @@ fn build(
             } else {
                 A11yDirection::LeftToRight
             },
+            hidden: false,
         }],
         rare: Vec::new(),
         langs: Vec::new(),
@@ -2021,6 +2344,8 @@ fn build(
         truncated: lost,
         by_id: OnceLock::new(),
         by_element_id: OnceLock::new(),
+        limits: Vec::new(),
+        dropped: Vec::new(),
     };
     let mut builder = Builder {
         tree,
@@ -2033,11 +2358,21 @@ fn build(
         href,
         vertical,
         root_last_child: NONE,
+        book,
+        styles,
+        options: options.clone(),
+        replaced: false,
+        links,
+        anchors: HashMap::new(),
     };
     if let Some(language) = book_language {
         builder.tree.nodes[0].lang = lang_index(&mut builder.tree.langs, language);
     }
     for block in &blocks {
+        builder.replaced = builder
+            .styles
+            .as_mut()
+            .is_some_and(|styles| styles.replaces_children(&builder.tree.parsed.elems, block.elem));
         let inlines: Vec<_> = block.inline_ranges().collect();
         let blank = inlines
             .iter()
@@ -2047,11 +2382,26 @@ fn build(
         }
     }
     builder.close_to(0);
+    let limits = builder
+        .styles
+        .as_ref()
+        .map_or_else(Vec::new, HiddenStyles::limits_reached);
     let mut tree = builder.tree;
     number_items(&mut tree);
     lay_out_tables(&mut tree);
     tree.nodes[0].end = tree.nodes.len() as u32;
     tree.nodes[0].end_char = chars;
+    tree.limits = limits;
+    if rules_left_out {
+        tree.limits.push(Limit::StyleRules);
+    }
+    // 木を作った後は読まないものを手放す。
+    tree.parsed.elems.keep_only(&KEPT_ATTRIBUTES);
+    tree.parsed.semantics = Vec::new();
+    tree.parsed.headings = Vec::new();
+    tree.nodes.shrink_to_fit();
+    tree.rare.shrink_to_fit();
+    tree.dropped.shrink_to_fit();
     tree
 }
 
@@ -2824,5 +3174,466 @@ mod tests {
             let (ours, theirs) = grids(&body);
             assert_eq!(ours, theirs, "{body}");
         }
+    }
+
+    /// 章を 1 つか 2 つ持つ本の、設定に合わせた木。
+    fn screen(chapters: &[&str], settings: &LayoutSettings, options: &A11yOptions) -> A11yTree {
+        let mut book = Book::default();
+        for (i, body) in chapters.iter().enumerate() {
+            book.chapters.push(Chapter {
+                xhtml: format!("<html><body>{body}</body></html>"),
+                href: ["c.xhtml", "d.xhtml"][i].to_string(),
+                linear: true,
+                ..Chapter::default()
+            });
+        }
+        let engine = crate::Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        let mut session = engine.session(book).expect("session");
+        session
+            .accessibility_tree(settings, 0, options)
+            .expect("chapter 0")
+    }
+
+    /// `href` が `fault-` で始まる章 1 つの本の、セッションの木。
+    fn faulty(body: &str, css: &str, href: &str) -> crate::Result<A11yTree> {
+        let mut book = Book::default();
+        book.css = css.to_string();
+        book.chapters.push(Chapter {
+            xhtml: format!("<html><body>{body}</body></html>"),
+            href: href.to_string(),
+            ..Chapter::default()
+        });
+        let engine = crate::Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        engine.session(book).expect("session").accessibility_tree(
+            &LayoutSettings::default(),
+            0,
+            &A11yOptions::new(),
+        )
+    }
+
+    #[test]
+    fn an_unreadable_chapter_is_an_error_and_an_empty_one_is_not() {
+        use crate::book::read_fault::{arm, Part};
+        for (part, href) in [
+            (Part::Xhtml, "a11y/fault-xhtml.xhtml"),
+            (Part::Css, "a11y/fault-css.xhtml"),
+        ] {
+            let _armed = arm(href, part, crate::ErrorKind::Io);
+            let error = faulty("<p>a</p>", "", href).expect_err("unreadable");
+            assert_eq!(error.kind(), crate::ErrorKind::Io);
+        }
+        let tree = faulty("", "", "a11y/fault-none.xhtml").expect("empty chapter");
+        assert_eq!(tree.nodes().count(), 1);
+    }
+
+    #[test]
+    fn spoken_text_passes_over_hidden_nodes_unless_asked_from_one() {
+        let settings = LayoutSettings::default();
+        let body =
+            "<p>a<span style=\"display:none\">b</span>c<span aria-hidden=\"true\">d</span>e</p>\
+                    <p hidden=\"\">f</p><p><ruby>漢<rt>かん</rt></ruby></p>";
+        let plain = screen(&[body], &settings, &A11yOptions::new());
+        let spoken = plain.root().spoken_text(RubyHandling::Reading);
+        for options in [
+            A11yOptions::new().with_hidden(true),
+            A11yOptions::new().with_aria_hidden(true),
+            A11yOptions::new().with_hidden(true).with_aria_hidden(true),
+        ] {
+            let tree = screen(&[body], &settings, &options);
+            assert_eq!(
+                tree.root().spoken_text(RubyHandling::Reading),
+                spoken,
+                "{options:?}"
+            );
+        }
+        let all = screen(
+            &[body],
+            &settings,
+            &A11yOptions::new().with_hidden(true).with_aria_hidden(true),
+        );
+        let own: Vec<String> = all
+            .nodes()
+            .filter(|n| n.is_hidden())
+            .map(|n| n.spoken_text(RubyHandling::Reading))
+            .collect();
+        for wanted in ["b", "d", "f"] {
+            assert!(own.iter().any(|text| text == wanted), "{wanted}: {own:?}");
+        }
+    }
+
+    #[test]
+    fn a_book_that_shows_hidden_elements_keeps_them() {
+        let settings = LayoutSettings {
+            user_css: Some("[hidden] { display: block }".into()),
+            ..LayoutSettings::default()
+        };
+        let tree = screen(
+            &["<p hidden=\"\">g</p><p>h</p>"],
+            &settings,
+            &A11yOptions::new(),
+        );
+        assert_eq!(tree.root().spoken_text(RubyHandling::Base), "g\nh");
+        assert!(tree.nodes().all(|n| !n.is_hidden()));
+    }
+
+    #[test]
+    fn collapsed_rows_take_no_room_as_in_the_layout() {
+        let body = "<table><tr style=\"visibility:collapse\"><td>a</td><td>b</td></tr>\
+                    <tr><td>c</td><td>d</td></tr></table>";
+        let tree = screen(&[body], &LayoutSettings::default(), &A11yOptions::new());
+        let rows = tree.nodes().filter(|n| n.role() == A11yRole::Row).count();
+        assert_eq!(rows, 1, "{}", shape(tree.root()));
+    }
+
+    #[test]
+    fn the_font_size_can_change_what_a_media_query_hides() {
+        let body = "<p class=\"w\">a</p>";
+        let css = "@media (min-width: 30em) { .w { display: none } }";
+        let tree = |font_size: f32| {
+            let settings = LayoutSettings {
+                page_width: 600.0,
+                font_size,
+                user_css: Some(css.into()),
+                ..LayoutSettings::default()
+            };
+            screen(&[body], &settings, &A11yOptions::new())
+                .root()
+                .spoken_text(RubyHandling::Base)
+        };
+        assert_eq!(tree(16.0), "");
+        assert_eq!(tree(40.0), "a");
+    }
+
+    #[test]
+    fn link_targets_parse_each_chapter_once_in_a_session() {
+        let mut book = Book::default();
+        let index: String = (1..6)
+            .map(|i| {
+                format!("<p><a href=\"c{i}.xhtml#h\">{i}</a><a href=\"c{i}.xhtml\">章</a></p>")
+            })
+            .collect();
+        for i in 0..6 {
+            let body = if i == 0 {
+                index.clone()
+            } else {
+                "<p>ab<span id=\"h\">c</span></p>".to_string()
+            };
+            book.chapters.push(Chapter {
+                xhtml: format!("<html><body>{body}</body></html>"),
+                href: format!("c{i}.xhtml"),
+                linear: true,
+                ..Chapter::default()
+            });
+        }
+        let engine = crate::Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        let mut session = engine.session(book).expect("session");
+        let settings = LayoutSettings::default();
+        let options = A11yOptions::new();
+        let targets = |tree: &A11yTree| -> Vec<(usize, usize)> {
+            tree.nodes()
+                .filter_map(A11yNode::link_position)
+                .map(|p| (p.chapter_index, p.char_offset.get()))
+                .collect()
+        };
+        let first = session.accessibility_tree(&settings, 0, &options).unwrap();
+        assert_eq!(session.anchor_parses(), 5);
+        let wanted: Vec<(usize, usize)> = (1..6).flat_map(|i| [(i, 2), (i, 0)]).collect();
+        assert_eq!(targets(&first), wanted);
+        let second = session.accessibility_tree(&settings, 0, &options).unwrap();
+        assert_eq!(session.anchor_parses(), 5);
+        assert_eq!(targets(&second), wanted);
+        // 組版も同じ表を使う。
+        session.layout_chapter(0, &settings).unwrap();
+        assert_eq!(session.anchor_parses(), 5);
+    }
+
+    #[test]
+    fn resolving_only_marked_elements_gives_what_resolving_all_gives() {
+        let body = "<p>a<span style=\"display:none\">b<em>c</em></span>d</p>\
+            <div hidden=\"\"><p>e</p></div>\
+            <p style=\"visibility:hidden\">f<span style=\"visibility:visible\">g</span></p>\
+            <p style=\"color:red\">h</p><ruby>漢<rt>かん</rt></ruby><p><math style=\"display:none\"><mi>x</mi></math>i</p>\
+            <table><tr style=\"visibility:collapse\"><td>j</td></tr><tr><td>k</td></tr></table>\
+            <p><template><b>l</b></template>m<ruby>字<rp>(</rp><rt>じ</rt><rp>)</rp></ruby></p>";
+        let describe = |tree: &A11yTree| -> Vec<(String, String, bool)> {
+            tree.nodes()
+                .map(|n| {
+                    (
+                        format!("{:?}", n.role()),
+                        n.text().to_string(),
+                        n.is_hidden(),
+                    )
+                })
+                .collect()
+        };
+        for options in [A11yOptions::new(), A11yOptions::new().with_hidden(true)] {
+            let marked = screen(&[body], &LayoutSettings::default(), &options);
+            let all = LayoutSettings {
+                user_css: Some(".none-such { display: none }".into()),
+                ..LayoutSettings::default()
+            };
+            let all = screen(&[body], &all, &options);
+            assert_eq!(describe(&marked), describe(&all), "{options:?}");
+        }
+    }
+
+    #[test]
+    fn a_tree_says_when_a_limit_of_the_sheets_was_hit() {
+        let settings = LayoutSettings {
+            user_css: Some("p { display: none }".into()),
+            ..LayoutSettings::default()
+        };
+        let body = "<p>a</p><p>b</p>";
+        let tree = screen(&[body], &settings, &A11yOptions::new());
+        assert!(tree.limits_reached().is_empty());
+        crate::layout::TEST_MATCH_WORK.set(Some(1));
+        let tree = screen(&[body], &settings, &A11yOptions::new());
+        crate::layout::TEST_MATCH_WORK.set(None);
+        assert_eq!(tree.limits_reached(), [crate::Limit::SelectorMatching]);
+    }
+
+    #[test]
+    fn spoken_text_adds_no_space_from_what_is_left_out() {
+        let body = "<p>甲<span style=\"display:none\"> 注 一 </span>乙\
+                    <span aria-hidden=\"true\"> 二 三 </span>丙\
+                    <ruby>漢<rt>かん</rt></ruby>丁</p>\
+                    <div hidden=\"\"><p> 五 六 </p></div><p>戊</p>";
+        let mut book = Book::default();
+        book.chapters.push(Chapter {
+            xhtml: format!("<html><body>{body}</body></html>"),
+            href: "c.xhtml".to_string(),
+            linear: true,
+            ..Chapter::default()
+        });
+        let engine = crate::Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        let mut session = engine.session(book).expect("session");
+        let settings = LayoutSettings::default();
+        let speech: String = session
+            .speech_segments(&settings, 0, &crate::SpeechOptions::default())
+            .expect("speech")
+            .iter()
+            .map(|s| s.spoken.as_str())
+            .collect();
+        for options in [
+            A11yOptions::new(),
+            A11yOptions::new().with_hidden(true),
+            A11yOptions::new().with_hidden(true).with_aria_hidden(true),
+        ] {
+            let tree = session
+                .accessibility_tree(&settings, 0, &options)
+                .expect("tree");
+            let spoken = tree.root().spoken_text(RubyHandling::Reading);
+            assert_eq!(spoken.replace('\n', ""), speech, "{options:?}");
+        }
+    }
+
+    #[test]
+    fn a_tree_says_when_rules_were_left_out_even_where_nothing_hides() {
+        let css: String = (0..10_001)
+            .map(|i| format!(".a{i} {{ color: red }}\n"))
+            .collect();
+        let settings = LayoutSettings {
+            user_css: Some(css.into()),
+            ..LayoutSettings::default()
+        };
+        let tree = screen(&["<p>a</p>"], &settings, &A11yOptions::new());
+        assert_eq!(tree.limits_reached(), [crate::Limit::StyleRules]);
+    }
+
+    const HIDING: &str = "<p>a<span style=\"display:none\">b</span>c</p>\
+        <div style=\"display:none\"><img src=\"i.png\" alt=\"絵\"/><hr/></div>\
+        <p style=\"visibility:hidden\">d<span style=\"visibility:visible\">e</span></p>\
+        <p aria-hidden=\"true\">f</p><p hidden=\"\">g</p><hr style=\"display:none\"/>\
+        <p><math style=\"display:none\"><mi>x</mi></math>h</p>";
+
+    #[test]
+    fn what_the_layout_does_not_show_is_not_in_the_tree() {
+        let settings = LayoutSettings::default();
+        let tree = screen(&[HIDING], &settings, &A11yOptions::new());
+        assert_eq!(
+            shape(tree.root()),
+            "Document(Paragraph(Text:a Text:c) Paragraph(Text:e) Paragraph(Text:h))"
+        );
+        assert!(tree.nodes().all(|n| !n.is_hidden()));
+    }
+
+    #[test]
+    fn skipped_and_replaced_contents_are_not_in_the_tree() {
+        let body = "<div style=\"content-visibility:hidden\"><p>a</p><img src=\"i.png\" alt=\"絵\"/></div>\
+            <p style=\"content:'x'\">b</p><p>c</p>";
+        let tree = screen(&[body], &LayoutSettings::default(), &A11yOptions::new());
+        assert_eq!(shape(tree.root()), "Document(Paragraph(Text:c))");
+    }
+
+    #[test]
+    fn hidden_content_can_be_asked_for_and_is_marked() {
+        let settings = LayoutSettings::default();
+        let tree = screen(&[HIDING], &settings, &A11yOptions::new().with_hidden(true));
+        let hidden: Vec<_> = tree
+            .nodes()
+            .filter(|n| n.is_hidden())
+            .map(|n| (n.role(), n.text()))
+            .collect();
+        for wanted in [
+            (A11yRole::Text, "b"),
+            (A11yRole::Text, "d"),
+            (A11yRole::Text, "g"),
+        ] {
+            assert!(hidden.contains(&wanted), "{hidden:?}");
+        }
+        assert!(hidden.iter().any(|h| h.0 == A11yRole::Image));
+        assert!(hidden.iter().any(|h| h.0 == A11yRole::Math));
+        assert!(!hidden.contains(&(A11yRole::Text, "f")));
+        let tree = screen(
+            &[HIDING],
+            &settings,
+            &A11yOptions::new().with_aria_hidden(true),
+        );
+        let shown: Vec<_> = tree.nodes().filter(|n| n.text() == "f").collect();
+        assert!(shown.len() == 1 && shown[0].is_hidden());
+        assert!(tree.nodes().all(|n| n.text() != "b"));
+    }
+
+    #[test]
+    fn hidden_table_cells_keep_their_place_only_when_they_take_room() {
+        let settings = LayoutSettings::default();
+        let body = "<table><tr><td>a</td><td style=\"visibility:hidden\">b</td><td>c</td></tr>\
+            <tr><td>d</td><td style=\"display:none\">e</td><td>f</td></tr></table>";
+        let tree = screen(&[body], &settings, &A11yOptions::new());
+        let cells: Vec<_> = tree
+            .nodes()
+            .filter_map(|n| {
+                let cell = n.cell()?;
+                Some((cell.row(), cell.column(), n.visible_text().to_string()))
+            })
+            .collect();
+        let wanted = [
+            (0, 0, "a"),
+            (0, 1, ""),
+            (0, 2, "c"),
+            (1, 0, "d"),
+            (1, 1, "f"),
+        ];
+        assert_eq!(cells, wanted.map(|(r, c, t)| (r, c, t.to_string())));
+    }
+
+    #[test]
+    fn the_settings_decide_what_is_hidden_and_ids_stay() {
+        let body = "<p class=\"wide\">a</p><p>b</p>";
+        let css = "@media (max-width: 400px) { .wide { display: none } }";
+        let wide = LayoutSettings {
+            user_css: Some(css.into()),
+            ..LayoutSettings::default()
+        };
+        let narrow = LayoutSettings {
+            page_width: 300.0,
+            ..wide.clone()
+        };
+        let user = LayoutSettings {
+            user_css: Some(".wide { display: none }".into()),
+            ..LayoutSettings::default()
+        };
+        let options = A11yOptions::new();
+        let id_of_b = |settings: &LayoutSettings| {
+            let tree = screen(&[body], settings, &options);
+            let texts: Vec<_> = tree.nodes().map(|n| n.text().to_string()).collect();
+            let b = tree.nodes().find(|n| n.text() == "b").unwrap().id();
+            (texts.concat(), b)
+        };
+        let (all, id) = id_of_b(&wide);
+        assert_eq!(all, "ab");
+        assert_eq!(id_of_b(&narrow), ("b".to_string(), id));
+        assert_eq!(id_of_b(&user), ("b".to_string(), id));
+    }
+
+    #[test]
+    fn a_link_knows_where_it_leads_in_the_book() {
+        let chapters = [
+            "<p><a href=\"#h\">x</a> <a href=\"d.xhtml#t\">y</a> <a href=\"d.xhtml\">z</a> \
+             <a href=\"https://example.com/\">w</a> <a href=\"#none\">v</a></p><p id=\"h\">here</p>",
+            "<p>abc</p><p id=\"t\">there</p>",
+        ];
+        let tree = screen(&chapters, &LayoutSettings::default(), &A11yOptions::new());
+        let targets: Vec<_> = tree
+            .nodes()
+            .filter(|n| n.role() == A11yRole::Link)
+            .map(|n| {
+                n.link_position()
+                    .map(|at| (at.chapter_index, at.char_offset.get()))
+            })
+            .collect();
+        let here = tree
+            .by_element_id("h")
+            .unwrap()
+            .range()
+            .start()
+            .char_offset
+            .get();
+        assert_eq!(
+            targets,
+            [Some((0, here)), Some((1, 4)), Some((1, 0)), None, None]
+        );
+    }
+
+    #[test]
+    fn spoken_text_reads_ruby_as_speech_does() {
+        let body = "<p><ruby>漢字<rt>かんじ</rt></ruby>を<br/>書く。<ruby>東<rt>・</rt></ruby>へ\
+                    <ruby>京<a href=\"#x\">都</a><rt>きょうと</rt></ruby>。</p>";
+        let tree = tree(body);
+        let spoken = tree.root().spoken_text(RubyHandling::Reading);
+        assert_eq!(spoken, "かんじを\n書く。東へきょうと。");
+        assert_eq!(
+            tree.root().spoken_text(RubyHandling::Base),
+            "漢字を\n書く。東へ京都。"
+        );
+        let mut book = Book::default();
+        book.chapters.push(Chapter {
+            xhtml: format!("<html><body>{body}</body></html>"),
+            href: "c.xhtml".to_string(),
+            ..Chapter::default()
+        });
+        let speech: String =
+            crate::speech::speech_segments(&book, 0, &crate::SpeechOptions::default())
+                .iter()
+                .map(|s| s.spoken.as_str())
+                .collect();
+        assert_eq!(speech, spoken.replace('\n', ""));
+    }
+
+    #[test]
+    fn speech_can_leave_out_aria_hidden_content() {
+        let mut book = Book::default();
+        book.chapters.push(Chapter {
+            xhtml: "<html><body><p>a<span aria-hidden=\"true\">b</span>c。\
+                    <ruby>漢<span aria-hidden=\"true\">字</span><rt>かんじ</rt></ruby>。</p>\
+                    </body></html>"
+                .to_string(),
+            href: "c.xhtml".to_string(),
+            ..Chapter::default()
+        });
+        let spoken = |skip: bool| {
+            let options = crate::SpeechOptions {
+                include_aria_hidden: !skip,
+                ..Default::default()
+            };
+            crate::speech::speech_segments(&book, 0, &options)
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<String>()
+        };
+        assert_eq!(spoken(false), "abc。漢字。");
+        assert_eq!(spoken(true), "ac。漢。");
     }
 }

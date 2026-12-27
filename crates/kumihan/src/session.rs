@@ -5,6 +5,7 @@
 //! returns its warnings next to its result, so nothing is kept between calls
 //! for the caller to take later.
 
+use crate::anchor_table::AnchorTable;
 use crate::book::{BookParts, ChapterPart};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -210,6 +211,8 @@ pub struct BookSession {
     /// 章ごとの隠れた字の範囲。`hidden_key` の設定で求めた値。
     hidden: HashMap<usize, Arc<Vec<TextRange>>>,
     hidden_key: Option<HiddenKey>,
+    /// 本の中のリンクを解く表。本は変わらないので、呼び出しをまたいで使う。
+    anchors: Arc<AnchorTable>,
 }
 
 /// 隠れた字の範囲を左右する設定の値（ページの幅と高さと字の大きさ、配色、利用者の CSS）。
@@ -739,6 +742,7 @@ impl BookSession {
             broken_font,
             hidden: HashMap::new(),
             hidden_key: None,
+            anchors: Arc::default(),
             hidden_sheet: None,
             book_key: BookKey::new(book.clone()),
             book,
@@ -1072,12 +1076,77 @@ impl BookSession {
         self.hidden_ranges(chapter_index, settings)
     }
 
-    /// 章の隠れた字の範囲。求めた値は、左右する設定が変わるまで持つ。
-    fn hidden_ranges(
+    /// The accessibility tree of a chapter as the settings show it.
+    ///
+    /// Elements that the layout does not show (`display: none`,
+    /// `visibility: hidden` and `collapse`, `content-visibility: hidden`, the
+    /// `hidden` attribute, contents replaced by `content`) and those under
+    /// `aria-hidden="true"` are not in the tree unless
+    /// [`A11yOptions`](crate::assist::A11yOptions) asks for them. A table cell
+    /// with `visibility: hidden` stays, empty, so that columns keep their
+    /// numbers. The `hidden` attribute is read as the style sheets resolve it,
+    /// so an element that a sheet shows again stays. Where a limit of the style
+    /// sheets is reached,
+    /// [`limits_reached`](crate::assist::A11yTree::limits_reached) says so.
+    ///
+    /// Each call parses the chapter again, so build the tree once for a chapter
+    /// and keep it until one of the settings that can change what is hidden
+    /// changes: [`page_width`](LayoutSettings::page_width),
+    /// [`page_height`](LayoutSettings::page_height),
+    /// [`font_size`](LayoutSettings::font_size) (through `em` in `@media`),
+    /// [`color_scheme`](LayoutSettings::color_scheme) and
+    /// [`user_css`](LayoutSettings::user_css). Unlike
+    /// [`assist::accessibility_tree`](crate::assist::accessibility_tree), this
+    /// reads the style sheets.
+    ///
+    /// Fails with [`ErrorKind::InvalidInput`] when `chapter_index` is out of
+    /// range, and with the error of the read when the chapter or its style sheet
+    /// cannot be read.
+    pub fn accessibility_tree(
         &mut self,
-        chapter_index: usize,
         settings: &LayoutSettings,
-    ) -> Arc<Vec<TextRange>> {
+        chapter_index: usize,
+        options: &crate::assist::A11yOptions,
+    ) -> Result<crate::assist::A11yTree> {
+        book::guard(|| {
+            let settings = settings.checked()?;
+            if chapter_index >= self.book.chapter_len() {
+                return Err(chapter_out_of_range(chapter_index, self.book.chapter_len()));
+            }
+            let shared = self.hidden_shared(&settings);
+            crate::assist::tree_for_screen(
+                &self.book,
+                chapter_index,
+                &settings,
+                &shared,
+                options,
+                &self.anchors,
+            )
+        })
+    }
+
+    /// リンクの行き先を引くために章を解析した回数。
+    #[cfg(test)]
+    pub(crate) fn anchor_parses(&self) -> usize {
+        self.anchors
+            .parses
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 隠れの判定に使う、本全体の CSS を持った呼び出しの共有物。左右する設定が変わったら、
+    /// 控えを捨てる。
+    fn hidden_shared(&mut self, settings: &LayoutSettings) -> layout::RunShared {
+        self.refresh_hidden_key(settings);
+        let shared = layout::RunShared::for_call(None).with_ceilings(self.ceilings);
+        let sheet = self
+            .hidden_sheet
+            .get_or_insert_with(|| shared.book_sheet(&self.book, settings));
+        let sheet = Arc::clone(sheet);
+        shared.with_stylesheet(sheet)
+    }
+
+    /// 隠れの控えが、今の設定のものでなければ捨てる。
+    fn refresh_hidden_key(&mut self, settings: &LayoutSettings) {
         let size = [
             settings.page_width.to_bits(),
             settings.page_height.to_bits(),
@@ -1097,6 +1166,15 @@ impl BookSession {
             let user_css = settings.user_css.as_deref().map(str::to_string);
             self.hidden_key = Some((size, settings.color_scheme, user_css));
         }
+    }
+
+    /// 章の隠れた字の範囲。求めた値は、左右する設定が変わるまで持つ。
+    fn hidden_ranges(
+        &mut self,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+    ) -> Arc<Vec<TextRange>> {
+        self.refresh_hidden_key(settings);
         let ceilings = self.ceilings;
         let book = &self.book;
         let sheet = &mut self.hidden_sheet;
@@ -1195,6 +1273,7 @@ impl BookSession {
             .collect();
         let shared = &layout::RunShared::for_call(control.token())
             .with_ceilings(self.ceilings)
+            .with_anchors(Arc::clone(&self.anchors))
             .whole_book();
         let threads = layout_thread_count(self.max_layout_threads, linear.len());
         let work_bytes: usize = linear
@@ -1541,8 +1620,9 @@ impl BookSession {
     ) -> Result<Layout> {
         self.catch_panic(stringify!(layout_chapter), |session| {
             let settings = settings.checked()?;
-            let shared =
-                &layout::RunShared::for_call(control.token()).with_ceilings(session.ceilings);
+            let shared = &layout::RunShared::for_call(control.token())
+                .with_ceilings(session.ceilings)
+                .with_anchors(Arc::clone(&session.anchors));
             let held = session.fonts.user_font_holds();
             let laid_out = session.layout_chapter_unguarded(chapter_index, &settings, shared)?;
             control.report(1, 1, chapter_index);
@@ -1893,6 +1973,7 @@ impl BookSession {
                 page_settings.letter_spacing = settings.letter_spacing * margin_scale;
                 let shared = &layout::RunShared::for_call(control.token())
                     .with_ceilings(self.ceilings)
+                    .with_anchors(Arc::clone(&self.anchors))
                     .first_page_only();
                 let chapter = self.layout_chapter_unguarded(
                     chapter_index,
@@ -1936,6 +2017,7 @@ impl BookSession {
             // 公開の `layout_chapter` を呼ぶと、本の字体の知らせがページごとに重なる。
             let shared = &layout::RunShared::for_call(control.token())
                 .with_ceilings(self.ceilings)
+                .with_anchors(Arc::clone(&self.anchors))
                 .on_paper();
             let chapter =
                 self.layout_chapter_unguarded(chapter_index, &page_settings.checked()?, shared)?;
@@ -2117,7 +2199,9 @@ impl BookSession {
         mode: ScrollMode,
         cancel: Option<&CancelToken>,
     ) -> Result<LaidPage> {
-        let shared = &layout::RunShared::for_call(cancel).with_ceilings(self.ceilings);
+        let shared = &layout::RunShared::for_call(cancel)
+            .with_ceilings(self.ceilings)
+            .with_anchors(Arc::clone(&self.anchors));
         let vertical = match settings.writing_mode {
             Some(WritingMode::Vertical) => true,
             Some(WritingMode::Horizontal) => false,
@@ -2127,6 +2211,7 @@ impl BookSession {
         if mode == ScrollMode::Stacked {
             let shared = &layout::RunShared::for_call(cancel)
                 .with_ceilings(self.ceilings)
+                .with_anchors(Arc::clone(&self.anchors))
                 .with_stylesheet(sheet)
                 .continuous();
             let chapter = self.layout_chapter_unguarded(chapter_index, settings, shared)?;
@@ -2154,6 +2239,7 @@ impl BookSession {
         // 本の CSS が指定できる字の大きさは、帯でなく元のページで決める。
         let shared = &layout::RunShared::for_call(cancel)
             .with_ceilings(self.ceilings)
+            .with_anchors(Arc::clone(&self.anchors))
             .with_font_size_cap(settings.page_width.max(settings.page_height))
             .with_geometry(screen)
             .with_viewport(settings.page_width, settings.page_height)
@@ -5785,9 +5871,13 @@ mod tests {
             let book =
                 book_with_resources(&name, &body.replace("{}", &file), &css.replace("{}", &file));
             let engine = Engine::new();
-            let mut session = engine.session(book).unwrap();
+            let mut session = engine.session(book.clone()).unwrap();
             let clean = session.layout_chapter(0, &settings()).unwrap();
             assert!(clean.warnings.is_empty(), "{kind}: {:?}", clean.warnings);
+            // 読めた章の行き先の表はセッションが持つので、行き先の章の失敗は新しいセッションで見る。
+            if kind == "anchor" {
+                session = engine.session(book).unwrap();
+            }
             let (href, part) = match kind {
                 "anchor" => (format!("{file}-1.xhtml"), Part::Xhtml),
                 _ => (format!("{file}.png"), Part::Image),

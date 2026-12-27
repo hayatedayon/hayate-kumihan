@@ -163,6 +163,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 今までの詰め方にするには `line_pitch` を指定してください。
 表示リストを自分で描く場合は、字の縁の線 `GlyphPlacement::effects().stroke` も描いてください（描かないと、塗りが透明な字が見えない本があります）。
 線の画素は `Fonts::glyph_stroke_image` で作れ、道形で描く場合は `Fonts::glyph_outline` の輪郭を太さ `stroke.width` の角の丸い線にして `stroke.color` で描き、塗りとの前後は `stroke.order` に従います。
+読み上げは、既定で `aria-hidden="true"` の下の字を読まなくなりました。
+読むには、足した `SpeechOptions::include_aria_hidden` を真にしてください。
 
 ## 対応する環境
 

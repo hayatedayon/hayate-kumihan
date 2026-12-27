@@ -202,8 +202,9 @@ impl ChapterPages {
             return Ok(());
         }
         let (key, laid) = session.catch_panic(stringify!(chapter_pages), |session| {
-            let shared =
-                layout::RunShared::for_call(control.token()).with_ceilings(session.ceilings);
+            let shared = layout::RunShared::for_call(control.token())
+                .with_ceilings(session.ceilings)
+                .with_anchors(Arc::clone(&session.anchors));
             let held = session.fonts.user_font_holds();
             let laid =
                 session.layout_chapter_unguarded(self.chapter_index, &self.settings, &shared)?;

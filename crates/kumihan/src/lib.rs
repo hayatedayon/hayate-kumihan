@@ -185,6 +185,7 @@ macro_rules! cfg_xml {
     };
 }
 
+mod anchor_table;
 #[cfg(feature = "aozora")]
 mod aozora;
 pub mod assist;
@@ -609,6 +610,10 @@ mod word_join_tests;
 // one of them names (`tools/public-api.sh` fails when one is missing). Everything
 // else is reached through its module (`hayate_kumihan::reading::spread_layout`,
 // `contents::book_links`, ...).
+pub use assist::{
+    A11yCell, A11yDirection, A11yNode, A11yNodeId, A11yOptions, A11yRole, A11ySetPosition,
+    A11yStyles, A11yTable, A11yText, A11yTextUnit, A11yTree,
+};
 pub use book::{
     Book, BookBuilder, BookWarning, BookWarningKind, Chapter, ChapterSpec, Metadata, NonLinear,
     OpenOptions, TocEntry, TocItem,

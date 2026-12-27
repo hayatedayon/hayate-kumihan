@@ -13,6 +13,7 @@
 //! - Each chapter starts on a new page; headings get no first-line indent.
 //! - `text-align` start/end/center/justify applies per block.
 
+use crate::anchor_table::{AnchorTable, Anchors};
 use crate::book::{Book, ImageProblem, ReadNotes};
 use crate::color::Color;
 use crate::css::{
@@ -38,7 +39,9 @@ use crate::html::{
 use crate::location::{CharOffset, TextRange};
 use crate::sheet_cache::{CssText, SheetCache, Source};
 use crate::whitespace::{self, PlainMask};
-use crate::{FontAlias, Hyphenation, LayoutSettings, LinePitchMode, PageSide, WritingMode};
+use crate::{
+    FontAlias, Hyphenation, LayoutSettings, Limit, LinePitchMode, PageSide, Result, WritingMode,
+};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -6421,6 +6424,8 @@ pub(crate) struct RunShared {
     stopped: std::sync::atomic::AtomicBool,
     /// 組んだ結果が持つ SVG の写しに使える残り（バイト）。並列に組むスレッドも同じ残りを使う。
     copies_left: std::sync::atomic::AtomicUsize,
+    /// 本の中のリンクを解く表。セッションのものを持てば、章の解析が呼び出しをまたいで 1 度で済む。
+    anchors: Option<Arc<AnchorTable>>,
 }
 
 impl RunShared {
@@ -6464,6 +6469,7 @@ impl RunShared {
             first_page_only: false,
             stopped: std::sync::atomic::AtomicBool::new(false),
             copies_left: std::sync::atomic::AtomicUsize::new(limits.copy_bytes),
+            anchors: None,
             limits,
         }
     }
@@ -6473,6 +6479,12 @@ impl RunShared {
         self.limits.items = self.limits.items.min(ceilings.items);
         self.limits.pages = self.limits.pages.min(ceilings.pages);
         self.limits.boxes = self.limits.boxes.min(ceilings.boxes);
+        self
+    }
+
+    /// 本の中のリンクを解く表を持つ。
+    pub(crate) fn with_anchors(mut self, anchors: Arc<AnchorTable>) -> Self {
+        self.anchors = Some(anchors);
         self
     }
 
@@ -16629,6 +16641,234 @@ fn markup_may_hide(xhtml: &str) -> bool {
         })
 }
 
+/// 要素が画面に出るか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shown {
+    Yes,
+    /// 場所は取るが描かない（`visibility: hidden`）。
+    Invisible,
+    /// 箱を作らない（`display: none`・`content-visibility: hidden` の中）。
+    Removed,
+}
+
+/// 場所を取らないか（`display: none`・`content-visibility: hidden`・`visibility: collapse`）。
+fn takes_no_room(style: &ComputedStyle) -> bool {
+    style.display_none
+        || style.content_hidden
+        || (style.visibility_hidden && style.visibility_collapse)
+}
+
+/// 章の要素が画面に出るかを、組版と同じスタイルの解決で引く。
+pub(crate) struct HiddenStyles {
+    css: Arc<StyleSheet>,
+    state: RunState,
+    cache: StyleCache,
+    root_default: std::rc::Rc<ComputedStyle>,
+    font_size: f32,
+    page_width: f32,
+    page_height: f32,
+    font_size_cap: f32,
+    line_height: f32,
+    color_scheme: crate::ColorScheme,
+    /// シートに隠す指定が無いとき。隠しうるのは `hidden`・`style` 属性と、UA の指定の当たる
+    /// 要素だけなので、その要素と下だけを解く。
+    only_marked: bool,
+    /// 要素の番号ごとの、自分か祖先が隠しうるか。
+    marked: HashMap<usize, bool>,
+}
+
+impl HiddenStyles {
+    pub(crate) fn new(
+        book: &Book,
+        css: &Arc<StyleSheet>,
+        settings: &LayoutSettings,
+        shared: &RunShared,
+    ) -> Self {
+        let vertical = match settings.writing_mode {
+            Some(WritingMode::Vertical) => true,
+            Some(WritingMode::Horizontal) => false,
+            None => book.is_vertical(),
+        };
+        HiddenStyles {
+            css: Arc::clone(css),
+            state: RunState::new(&shared.limits),
+            cache: StyleCache::new(),
+            root_default: std::rc::Rc::new(ComputedStyle {
+                font_size: settings.font_size,
+                ..ComputedStyle::default()
+            }),
+            font_size: settings.font_size,
+            page_width: settings.page_width,
+            page_height: settings.page_height,
+            font_size_cap: shared.font_size_cap(settings),
+            line_height: if vertical { 1.9 } else { 1.8 },
+            color_scheme: settings.color_scheme,
+            only_marked: !css.may_hide(),
+            marked: HashMap::new(),
+        }
+    }
+
+    /// `elem` の表示を解かなくてよいか。
+    fn surely_shown(&mut self, elems: &ElemTable, elem: ElemId) -> bool {
+        if !self.only_marked {
+            return false;
+        }
+        let mut path = Vec::new();
+        let mut at = Some(elem);
+        let mut marked = false;
+        while let Some(i) = at {
+            if let Some(&known) = self.marked.get(&i.index()) {
+                marked = known;
+                break;
+            }
+            path.push(i);
+            at = elems.parent(i);
+        }
+        for &i in path.iter().rev() {
+            marked = marked || crate::html::may_hide_element(elems.get(i));
+            self.marked.insert(i.index(), marked);
+        }
+        !marked
+    }
+
+    /// 照合や規則の読み込みの上限に当たって、隠れるはずの要素が隠れていないかもしれないときの上限。
+    pub(crate) fn limits_reached(&self) -> Vec<Limit> {
+        let mut limits = Vec::new();
+        if self.state.match_work_left.get() == crate::css::MATCH_WORK_REFUSED {
+            limits.push(Limit::SelectorMatching);
+        }
+        limits
+    }
+
+    fn resolve(&mut self, elems: &ElemTable, elem: ElemId) -> std::rc::Rc<ComputedStyle> {
+        // 表示の有無を左右するのは、ページの大きさと配色（`@media` と `color-scheme`）、指定の重なりだけ。
+        let ctx = ResolveContext {
+            root_font_size: self.font_size,
+            rem_font_size: self.font_size,
+            page_width: self.page_width,
+            page_height: self.page_height,
+            font_size_cap: self.font_size_cap,
+            line_height: self.line_height,
+            root_line_height: self.line_height,
+            abs_scale: self.font_size / 16.0,
+            color_scheme: self.color_scheme,
+            match_work: Some(&self.state.match_work_left),
+            media_answers: Some(&self.state.media_answers),
+            // `writing-mode` は表示の有無を変えないので、向きの読み替えはしない。
+            forced_vertical: None,
+            setting_vertical: None,
+            unmarked_vertical: false,
+            turned: false,
+        };
+        resolve_cached(
+            &mut self.cache,
+            elems,
+            &self.css,
+            &ctx,
+            &self.root_default,
+            elem,
+        )
+    }
+
+    /// `elem` の中身が `content` の指定で置き換わるか。
+    pub(crate) fn replaces_children(&mut self, elems: &ElemTable, elem: ElemId) -> bool {
+        if self.surely_shown(elems, elem) {
+            return false;
+        }
+        let style = self.resolve(elems, elem);
+        style.content.as_deref().is_some_and(replaces_children)
+    }
+
+    /// 要素が画面に出るか。
+    pub(crate) fn element(&mut self, elems: &ElemTable, elem: ElemId) -> Shown {
+        if self.surely_shown(elems, elem) {
+            return Shown::Yes;
+        }
+        let style = self.resolve(elems, elem);
+        if takes_no_room(&style) {
+            Shown::Removed
+        } else if style.visibility_hidden {
+            Shown::Invisible
+        } else {
+            Shown::Yes
+        }
+    }
+
+    /// 行内が画面に出るか。
+    pub(crate) fn shown(&mut self, elems: &ElemTable, inline: &Inline) -> Shown {
+        if self.surely_shown(elems, inline.elem()) {
+            return Shown::Yes;
+        }
+        let style = self.resolve(elems, inline.elem());
+        // `math` 要素の指定で消える式は、組版と同じ判定で決める。
+        let removed = match inline {
+            Inline::Math { .. } => formula_is_removed(&style),
+            _ => takes_no_room(&style),
+        };
+        if removed {
+            Shown::Removed
+        } else if style.visibility_hidden {
+            Shown::Invisible
+        } else {
+            Shown::Yes
+        }
+    }
+}
+
+/// 読み上げの木を設定に合わせて作るための、章の読みと表示の判定。`sheet` は本全体の CSS の
+/// 解析結果で、組版と同じ読み方をする。隠す指定がどこにも無い章は、本だけの木と同じ軽い読み方を
+/// して、表示の判定を返さない。
+pub(crate) struct A11yChapter {
+    pub(crate) parsed: crate::html::ParsedChapter,
+    pub(crate) styles: Option<HiddenStyles>,
+    /// シートの読み込みの上限で落とした規則があるか。
+    pub(crate) rules_left_out: bool,
+}
+
+pub(crate) fn chapter_for_a11y(
+    book: &Book,
+    chapter_index: usize,
+    settings: &LayoutSettings,
+    shared: &RunShared,
+) -> Result<A11yChapter> {
+    let chapter = book.chapter_ref(chapter_index).ok_or_else(|| {
+        crate::Error::new(crate::ErrorKind::InvalidInput, "chapter index out of range")
+    })?;
+    let xhtml = chapter.xhtml()?;
+    let css = match (chapter.css()?, &shared.stylesheet) {
+        (None, Some(sheet)) => Arc::clone(sheet),
+        (None, None) => shared.book_sheet(book, settings),
+        (Some(own), _) => shared.sheet(book, Source::Chapter(own), settings),
+    };
+    let rules_left_out = css.left_out();
+    // `picture` は画面で絵を選ぶので、画面を渡す読み方が要る。
+    let markup_hides = markup_may_hide(xhtml) || xhtml.contains("<picture");
+    if !css.may_hide() && !markup_hides {
+        return Ok(A11yChapter {
+            parsed: crate::html::parse_chapter_numbered(xhtml, chapter.href()),
+            styles: None,
+            rules_left_out,
+        });
+    }
+    let parsed = crate::html::parse_chapter_numbered_for_screen(
+        xhtml,
+        chapter.href(),
+        css.selector_relations(),
+        Some(crate::html::MediaTarget {
+            width: settings.page_width,
+            height: settings.page_height,
+            color_scheme: settings.color_scheme,
+        }),
+    );
+    let styles = (css.may_hide() || parsed.elems.may_hide())
+        .then(|| HiddenStyles::new(book, &css, settings, shared));
+    Ok(A11yChapter {
+        parsed,
+        styles,
+        rules_left_out,
+    })
+}
+
 /// 章の本文のうち、組版が出さない字（`display: none`・`hidden` 属性・`visibility: hidden`・
 /// 要素の `content` の置き換え）の範囲。
 /// 前から順に、重なりと隣り合いをつないで返す。隠す指定がどこにも無い章は、スタイルを解かない。
@@ -16669,60 +16909,15 @@ pub(crate) fn hidden_ranges_of(
     if !css_may_hide && !elems.may_hide() {
         return Vec::new();
     }
-    let state = RunState::new(&shared.limits);
-    let vertical = match settings.writing_mode {
-        Some(WritingMode::Vertical) => true,
-        Some(WritingMode::Horizontal) => false,
-        None => book.is_vertical(),
-    };
-    let line_height = if vertical { 1.9 } else { 1.8 };
-    // 表示の有無を左右するのは、ページの大きさと配色（`@media` と `color-scheme`）、指定の重なりだけ。
-    let resolve_ctx = ResolveContext {
-        root_font_size: settings.font_size,
-        rem_font_size: settings.font_size,
-        page_width: settings.page_width,
-        page_height: settings.page_height,
-        font_size_cap: shared.font_size_cap(settings),
-        line_height,
-        root_line_height: line_height,
-        abs_scale: settings.font_size / 16.0,
-        color_scheme: settings.color_scheme,
-        match_work: Some(&state.match_work_left),
-        media_answers: Some(&state.media_answers),
-        // `writing-mode` は表示の有無を変えないので、向きの読み替えはしない。
-        forced_vertical: None,
-        setting_vertical: None,
-        unmarked_vertical: false,
-        turned: false,
-    };
-    let root_default = std::rc::Rc::new(ComputedStyle {
-        font_size: settings.font_size,
-        ..ComputedStyle::default()
-    });
-    let mut cache = StyleCache::new();
+    let mut styles = HiddenStyles::new(book, &css, settings, shared);
     let mut ranges: Vec<TextRange> = Vec::new();
     for block in &blocks {
-        let style = resolve_cached(
-            &mut cache,
-            &elems,
-            &css,
-            &resolve_ctx,
-            &root_default,
-            block.elem,
-        );
-        let replaced = style.content.as_deref().is_some_and(replaces_children);
+        let replaced = styles.replaces_children(&elems, block.elem);
         for (inline, range) in block.inline_ranges() {
             if range.is_empty() {
                 continue;
             }
-            let elem = inline.elem();
-            let style = resolve_cached(&mut cache, &elems, &css, &resolve_ctx, &root_default, elem);
-            // `math` 要素の指定で消える式は、組版と同じ判定で決める。
-            let removed = match inline {
-                Inline::Math { .. } => formula_is_removed(&style),
-                _ => style.display_none || style.content_hidden,
-            };
-            if !(replaced || removed || style.visibility_hidden) {
+            if !(replaced || styles.shown(&elems, inline) != Shown::Yes) {
                 continue;
             }
             match ranges.last_mut() {
@@ -17048,7 +17243,7 @@ fn layout_chapters_inner(
     let mut segments: Vec<Segment> = Vec::new();
     let mut flow_marks = Vec::new();
     // 組版する章のアンカーはブロック解析と同時に得ておき、章内リンクの解決で再利用する。
-    let mut anchors_cache: HashMap<usize, HashMap<String, usize>> = HashMap::new();
+    let mut anchors_cache: HashMap<usize, Anchors> = HashMap::new();
     // 章ごとのページの地の色。
     let mut roots = None;
     let mut grounds: HashMap<usize, Option<Color>> = HashMap::new();
@@ -17089,7 +17284,7 @@ fn layout_chapters_inner(
             }),
             active_sheet.has_pseudo("before") || active_sheet.has_pseudo("after"),
         );
-        anchors_cache.insert(i, chapter_anchors);
+        anchors_cache.insert(i, Arc::new(chapter_anchors));
         debug_rss("blocks parsed");
         // 紙の版面の `body` の余白は、章が読むシートと、章の実際の `html`・`body` で決める。
         if run.shared.paper {
@@ -19847,16 +20042,21 @@ fn layout_chapters_inner(
                         Some(frag) => anchors_cache
                             .entry(ci)
                             .or_insert_with(|| {
-                                let chapter = book.chapter_ref(ci);
-                                chapter
-                                    .and_then(|c| {
-                                        let xhtml = c.xhtml().map(Some);
-                                        Some((run.state.reads.borrow_mut().take(xhtml)?, c.href()))
-                                    })
-                                    .map(|(xhtml, href)| {
-                                        crate::html::parse_chapter_anchors(xhtml, href)
-                                    })
-                                    .unwrap_or_default()
+                                let read = || {
+                                    let chapter = book.chapter_ref(ci)?;
+                                    let xhtml = chapter.xhtml().map(Some);
+                                    Some((
+                                        run.state.reads.borrow_mut().take(xhtml)?,
+                                        chapter.href(),
+                                    ))
+                                };
+                                match &run.shared.anchors {
+                                    Some(table) => table.anchors(ci, read),
+                                    None => read().map(|(xhtml, href)| {
+                                        Arc::new(crate::html::parse_chapter_anchors(xhtml, href))
+                                    }),
+                                }
+                                .unwrap_or_default()
                             })
                             .get(frag)
                             .copied()

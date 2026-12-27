@@ -686,9 +686,15 @@ pub(super) fn parse_chapter_limited(
     // `math`・`svg` の閉じタグの対応。どちらかの開きタグがある章だけで作り、2 つの読みで共有する。
     let foreign: OnceCell<CloseTags> = OnceCell::new();
     // 1 つ目の読みが作る木。要素の行は、この木の要素の番号を持ち、関係の一覧を木から引く。
-    let tree: Option<Arc<ElemTree>> = opts
-        .relations
-        .map(|rel| element_tree(xhtml, rel, opts.number_elements, &mut interner, &foreign));
+    let tree: Option<Arc<ElemTree>> = opts.relations.map(|rel| {
+        element_tree(
+            xhtml,
+            rel,
+            opts.number_elements && !opts.all_attrs,
+            &mut interner,
+            &foreign,
+        )
+    });
     let tree_elem = |seq: Option<usize>| -> ElemRef {
         match (&tree, seq) {
             (Some(t), Some(s)) => t.elem(s),

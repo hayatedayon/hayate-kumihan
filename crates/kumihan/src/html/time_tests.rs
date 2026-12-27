@@ -22,6 +22,7 @@ fn read_time(xhtml: &str) -> Duration {
             media: None,
             mark_empty: false,
             number_elements: false,
+            all_attrs: false,
         },
     );
     let full = parse_chapter_without_relations(xhtml, "c.xhtml");

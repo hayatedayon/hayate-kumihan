@@ -27,7 +27,9 @@ use std::sync::Arc;
 use crate::assist::ruby_reading_of;
 use crate::book::{Book, NonLinear};
 use crate::css::own_lang_attr;
-use crate::html::{parse_chapter_without_relations, Block, ElemId, ParsedChapter};
+use crate::html::{
+    parse_chapter_numbered, parse_chapter_without_relations, Block, ElemId, ParsedChapter,
+};
 use crate::{BookPosition, ChapterRange, CharOffset, TextRange};
 
 /// How the readings of ruby are used.
@@ -81,6 +83,11 @@ pub struct SpeechOptions {
     /// shown character, so its [`text`](SpeechSegment::text) is that slice
     /// without the hidden characters.
     pub include_hidden: bool,
+    /// Also read the content under `aria-hidden="true"`. Default false: it is
+    /// not read, as screen readers do. It is left out as hidden text is: it does
+    /// not end a sentence. This applies to the book-only functions and to the
+    /// ones of [`BookSession`](crate::BookSession).
+    pub include_aria_hidden: bool,
 }
 
 impl SpeechOptions {
@@ -108,6 +115,7 @@ impl Default for SpeechOptions {
             to: None,
             non_linear: NonLinear::OutOfFlow,
             include_hidden: false,
+            include_aria_hidden: false,
         }
     }
 }
@@ -546,6 +554,75 @@ pub(crate) fn book_ssml_without(
     writer.finish()
 }
 
+/// ルビの読みを読み上げる形。傍点の記号だけの読み（「・」「﹅」「ヽ」など）は読み上げられないので
+/// `None` にして、基底の字を読む。属性に入れても `spoken` に入れても同じ文字列になるよう、前後の
+/// 空白を落とし、空白の連なりを 1 字の空白にそろえる。
+pub(crate) fn spoken_reading(reading: &str) -> Option<String> {
+    reading
+        .chars()
+        .any(|c| c.is_alphanumeric() && !EMPHASIS_MARKS.contains(&c))
+        .then(|| reading.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// `aria-hidden="true"` の要素の下にある字の範囲（前から順）。
+fn aria_hidden_ranges(parsed: &ParsedChapter) -> Vec<TextRange> {
+    let mut ranges: Vec<TextRange> = Vec::new();
+    // 要素ごとに決まった答え。深い入れ子で祖先を何度もたどらない。
+    let mut known: HashMap<ElemId, bool> = HashMap::new();
+    for (inline, range) in parsed.blocks.iter().flat_map(Block::inline_ranges) {
+        for piece in inline.pieces(range) {
+            let Some(ctx) = piece.ctx else { continue };
+            if piece.range.is_empty() {
+                continue;
+            }
+            let mut path = Vec::new();
+            let mut at = Some(ctx.elem);
+            let mut hidden = false;
+            while let Some(id) = at {
+                if let Some(&answer) = known.get(&id) {
+                    hidden = answer;
+                    break;
+                }
+                path.push(id);
+                at = parsed.elems.parent(id);
+            }
+            for &id in path.iter().rev() {
+                hidden |= parsed
+                    .elems
+                    .get(id)
+                    .attr("aria-hidden")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+                known.insert(id, hidden);
+            }
+            if hidden {
+                match ranges.last_mut() {
+                    Some(last) if piece.range.start() <= last.end() => {
+                        *last = TextRange::new(last.start(), last.end().max(piece.range.end()));
+                    }
+                    _ => ranges.push(piece.range),
+                }
+            }
+        }
+    }
+    ranges
+}
+
+/// 2 つの範囲の並び（それぞれ前から順）を、重なりをつないだ 1 つの並びにする。
+fn merge_ranges(a: &[TextRange], b: &[TextRange]) -> Vec<TextRange> {
+    let mut all: Vec<TextRange> = a.iter().chain(b).copied().collect();
+    all.sort_by_key(|r| r.start());
+    let mut out: Vec<TextRange> = Vec::with_capacity(all.len());
+    for range in all {
+        match out.last_mut() {
+            Some(last) if range.start() <= last.end() => {
+                *last = TextRange::new(last.start(), last.end().max(range.end()));
+            }
+            _ => out.push(range),
+        }
+    }
+    out
+}
+
 /// 章が `from`・`to` の中にあるか。
 pub(crate) fn in_window(options: &SpeechOptions, chapter_index: usize) -> bool {
     !(options
@@ -702,7 +779,20 @@ fn read_chapter(
     if !in_window(options, chapter_index) {
         return false;
     }
-    let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
+    // `aria-hidden` を読まないときだけ、要素の属性も残る読み方をする。
+    let skips_aria = !options.include_aria_hidden && chapter.xhtml.contains("aria-hidden");
+    let parsed = if skips_aria {
+        parse_chapter_numbered(&chapter.xhtml, &chapter.href)
+    } else {
+        parse_chapter_without_relations(&chapter.xhtml, &chapter.href)
+    };
+    let merged;
+    let hidden = if skips_aria {
+        merged = merge_ranges(hidden, &aria_hidden_ranges(&parsed));
+        &merged[..]
+    } else {
+        hidden
+    };
     let chars: Vec<char> = parsed.plain_text.chars().collect();
     let max = if options.max_segment_chars == 0 {
         DEFAULT_MAX_SEGMENT_CHARS
@@ -724,25 +814,13 @@ fn read_chapter(
             .iter()
             .flat_map(Block::inline_ranges)
             .filter_map(|(inline, range)| ruby_reading_of(inline, chapter_index, range))
-            // 傍点の記号だけの読み（「・」「﹅」「ヽ」など）は読み上げられないので、基底の字を読む。
-            .filter(|ruby| {
-                ruby.reading
-                    .chars()
-                    .any(|c| c.is_alphanumeric() && !EMPHASIS_MARKS.contains(&c))
-            })
-            .map(|ruby| {
-                // 属性に入れても `spoken` に入れても同じ文字列になるよう、前後の空白を落とし、
-                // 空白の連なりを 1 字の空白にそろえる。
-                let reading = ruby
-                    .reading
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                (
+            .filter_map(|ruby| {
+                let reading = spoken_reading(&ruby.reading)?;
+                Some((
                     ruby.range.range().start().get(),
                     ruby.range.range().end().get(),
                     reading,
-                )
+                ))
             })
             .collect()
     } else {

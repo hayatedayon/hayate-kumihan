@@ -263,18 +263,22 @@ impl ElemTable {
     /// 要素そのものの書き方で本文が隠れうる行があるか（`hidden` 属性、`template`、
     /// `style` 属性の `display`・`visibility`）。
     pub(crate) fn may_hide(&self) -> bool {
-        self.rows.iter().any(|row| {
-            let elem = &row.elem;
-            elem.tag == "template"
-                || elem.tag == "rp"
-                || elem.attrs().iter().any(|(name, _)| *name == "hidden")
-                || elem.style().is_some_and(|style| {
-                    let style = style.to_ascii_lowercase();
-                    ["display", "visibility", "content", "\\"]
-                        .iter()
-                        .any(|word| style.contains(word))
-                })
-        })
+        self.rows.iter().any(|row| may_hide_element(&row.elem))
+    }
+
+    /// 木を返した後に読まないものを手放す。兄弟や子の関係の木と、`keep` に無い属性、`class`・
+    /// `style`、番号とルビの控え。
+    pub(crate) fn keep_only(&mut self, keep: &[&str]) {
+        // 関係の木は行の属性を分け合うので、先に全部の行から外す。
+        for row in &mut self.rows {
+            row.elem.drop_relations();
+        }
+        for row in &mut self.rows {
+            row.elem.keep_attrs(keep);
+        }
+        self.ruby_marks = Default::default();
+        self.numbers = None;
+        self.rows.shrink_to_fit();
     }
 
     /// タグが `tag` の、最後に作った行。
@@ -295,6 +299,19 @@ impl ElemTable {
     pub(crate) fn heap_bytes(&self) -> usize {
         self.heap
     }
+}
+
+/// `elem` が、シートの指定が無くても表示から消えうるか（`hidden`・`style` 属性か、UA の指定）。
+pub(crate) fn may_hide_element(elem: &ElemRef) -> bool {
+    elem.tag == "template"
+        || elem.tag == "rp"
+        || elem.attrs().iter().any(|(name, _)| *name == "hidden")
+        || elem.style().is_some_and(|style| {
+            let style = style.to_ascii_lowercase();
+            ["display", "visibility", "content", "\\"]
+                .iter()
+                .any(|word| style.contains(word))
+        })
 }
 
 #[cfg(test)]

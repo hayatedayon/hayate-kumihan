@@ -3,10 +3,11 @@
 //! planning.
 
 mod tree;
+pub(crate) use tree::tree_for_screen;
 
 pub use tree::{
-    accessibility_tree, A11yCell, A11yDirection, A11yNode, A11yNodeId, A11yRole, A11ySetPosition,
-    A11yStyles, A11yTable, A11yText, A11yTextUnit, A11yTree,
+    accessibility_tree, A11yCell, A11yDirection, A11yNode, A11yNodeId, A11yOptions, A11yRole,
+    A11ySetPosition, A11yStyles, A11yTable, A11yText, A11yTextUnit, A11yTree,
 };
 
 use crate::book::Book;

@@ -163,6 +163,8 @@ The `line-height` of each element now sets the height of its lines, so without a
 Set `line_pitch` to keep the earlier spacing.
 If you draw the display list yourself, also draw the line around the characters, `GlyphPlacement::effects().stroke` (without it, some books have characters with a transparent fill that cannot be seen).
 `Fonts::glyph_stroke_image` makes the pixels of the line; a renderer that draws paths traces the outline from `Fonts::glyph_outline` with a line of `stroke.width` with round joins in `stroke.color`, and puts it over or under the fill as `stroke.order` says.
+Speech no longer reads the text under `aria-hidden="true"` by default.
+To read it, set the new `SpeechOptions::include_aria_hidden` to true.
 
 ## Platforms
 

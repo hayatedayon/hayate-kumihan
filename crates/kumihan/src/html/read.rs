@@ -38,6 +38,7 @@ pub(crate) fn trace_origins(xhtml: &str, chapter_href: &str) -> (String, Vec<Ori
                 media: None,
                 mark_empty: false,
                 number_elements: false,
+                all_attrs: false,
             },
             Some(&mut runs),
         );
@@ -72,6 +73,7 @@ fn plain_text_of_markup_limited(xhtml: &str, href: &str, letters: Option<usize>)
                 media: None,
                 mark_empty: false,
                 number_elements: false,
+                all_attrs: false,
             },
             None,
             letters,
@@ -95,6 +97,7 @@ pub(crate) fn plain_text_and_blocks(xhtml: &str, href: &str) -> (String, Vec<Blo
             media: None,
             mark_empty: false,
             number_elements: false,
+            all_attrs: false,
         },
     );
     (parsed.plain_text, parsed.blocks)
@@ -125,6 +128,8 @@ pub(crate) struct ParseChapterOpts {
     pub(super) media: Option<MediaTarget>,
     /// 要素の表の行に、章の開きタグの順の番号を控える。
     pub(super) number_elements: bool,
+    /// `number_elements` でも、要素の属性を全部残す（CSS を照合する呼び手）。
+    pub(super) all_attrs: bool,
 }
 
 /// `media` を評価する画面の大きさと配色。
@@ -158,6 +163,7 @@ pub(crate) fn heading_positions(xhtml: &str, chapter_href: &str) -> Vec<(usize, 
                 media: None,
                 mark_empty: false,
                 number_elements: false,
+                all_attrs: false,
             },
         )
         .headings
@@ -198,6 +204,7 @@ pub(crate) fn parse_blocks_for_screen(
             media,
             mark_empty,
             number_elements: false,
+            all_attrs: false,
         },
     );
     (parsed.blocks, parsed.elems, parsed.anchors)
@@ -221,6 +228,7 @@ pub(crate) fn parse_chapter_anchors(xhtml: &str, chapter_href: &str) -> HashMap<
             media: None,
             mark_empty: false,
             number_elements: false,
+            all_attrs: false,
         },
     )
     .anchors
@@ -258,6 +266,7 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                     media: None,
                     mark_empty: false,
                     number_elements: false,
+                    all_attrs: false,
                 },
             )
         },
@@ -288,6 +297,33 @@ pub(crate) fn parse_chapter_numbered(xhtml: &str, chapter_href: &str) -> ParsedC
             media: None,
             mark_empty: false,
             number_elements: true,
+            all_attrs: false,
+        },
+    )
+}
+
+/// [`parse_chapter_numbered`] を、CSS の照合にも使える形で読む。要素の関係と属性を残し、
+/// `<picture>` の `source` は `media` の画面で選ぶ。
+pub(crate) fn parse_chapter_numbered_for_screen(
+    xhtml: &str,
+    chapter_href: &str,
+    relations: crate::css::SelectorRelations,
+    media: Option<MediaTarget>,
+) -> ParsedChapter {
+    parse_chapter_inner(
+        xhtml,
+        chapter_href,
+        ParseChapterOpts {
+            relations: Some(relations),
+            build_plain_text: true,
+            build_semantics: false,
+            build_blocks: true,
+            mark_headings: false,
+            keep_blocks: false,
+            media,
+            mark_empty: false,
+            number_elements: true,
+            all_attrs: true,
         },
     )
 }
@@ -319,6 +355,7 @@ pub(crate) fn parse_chapter_without_relations(xhtml: &str, chapter_href: &str) -
                     media: None,
                     mark_empty: false,
                     number_elements: false,
+                    all_attrs: false,
                 },
             )
         },

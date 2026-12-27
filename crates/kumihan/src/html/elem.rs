@@ -171,6 +171,43 @@ impl ElemRef {
         self.own.as_deref().and_then(|o| o.epub_type.as_deref())
     }
 
+    pub(super) fn drop_relations(&mut self) {
+        self.rel = Rel::default();
+    }
+
+    /// `keep` の属性と、`epub:type`・リンク先のほかを手放す。
+    pub(super) fn keep_attrs(&mut self, keep: &[&str]) {
+        self.class = None;
+        if let Some(data) = &self.attr_data {
+            let extra = data.namespace.is_some()
+                || !data.attr_namespaces.is_empty()
+                || data.attrs.iter().any(|(k, _)| !keep.contains(&k.as_str()));
+            if extra {
+                let attrs: Box<[_]> = data
+                    .attrs
+                    .iter()
+                    .filter(|(k, _)| keep.contains(&k.as_str()))
+                    .cloned()
+                    .collect();
+                self.attr_data = (!attrs.is_empty()).then(|| {
+                    Arc::new(AttrData {
+                        attrs,
+                        ..AttrData::default()
+                    })
+                });
+            }
+        }
+        if let Some(own) = &self.own {
+            if own.style.is_some() {
+                let own = OwnData {
+                    style: None,
+                    ..OwnData::clone(own)
+                };
+                self.own = (own != OwnData::default()).then(|| Arc::new(own));
+            }
+        }
+    }
+
     fn attr_data_mut(&mut self) -> &mut AttrData {
         Arc::make_mut(self.attr_data.get_or_insert_with(Default::default))
     }
