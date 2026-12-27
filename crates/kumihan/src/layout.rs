@@ -13427,15 +13427,15 @@ fn item_extent(item: &Item, vertical: bool, shifted: bool, reach: &mut dyn FnMut
         }
         Item::VerticalRun(glyphs) => glyphs.iter().for_each(|g| letter(g, false, reach)),
         Item::Ruby { base, rt, left, .. } => {
-            base.iter().for_each(|g| letter(g, false, reach));
-            if let Some(reading) = rt.first() {
-                let size = base.first().map_or(0.0, |g| g.font_size);
+            base.iter().for_each(|g| letter(g, true, reach));
+            // 読みと、読みの外に出る圏点は、置き方と同じ値から測る。
+            let size = base.first().map_or(0.0, |g| g.font_size);
+            let lift = if shifted { ruby_lift(base, *left) } else { 0.0 };
+            let side = ReadingSide::new(rt, *left, size, lift);
+            let [over, under] = side.reach(base, shifted, mark_gap);
+            if over > 0.0 || under > 0.0 {
                 let (low, high) = span(size, 0.0);
-                let gap = decoration_gap(size);
-                match *left {
-                    true => reach(low - gap - reading.font_size, low - gap, size),
-                    false => reach(high + gap, high + gap + reading.font_size, size),
-                }
+                reach(low - under, high + over, size);
             }
         }
         Item::Hyphen {
@@ -13830,8 +13830,8 @@ impl ReadingSide {
 
     /// このルビの読みと圏点が、親の字の箱の端から出る量。順に、上（縦組みは右）と下（左）。
     /// 行の高さの見積もりが使う量で、置き方と同じ値から出す。
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn reach(&self, base: &[Glyph]) -> [f32; 2] {
+    /// `shifted` が偽なら、親の字の上げ下げを数えない。`mark_gap` は圏点の前に空ける幅。
+    fn reach(&self, base: &[Glyph], shifted: bool, mark_gap: f32) -> [f32; 2] {
         // `under` の側を向きにした、親の字の上げ下げ。
         let toward = |shift: f32, under: bool| if under { -shift } else { shift };
         let mut reach = [0.0f32; 2];
@@ -13840,11 +13840,21 @@ impl ReadingSide {
         }
         for g in base {
             let under = g.emphasis_under();
-            let mark = g
-                .emphasis()
-                .map_or(0.0, |mark| self.clear(g) + mark.font_size + 1.0);
+            let shift = if shifted {
+                g.baseline_shift() * g.font_size
+            } else {
+                0.0
+            };
+            let mark = g.emphasis().map_or(0.0, |mark| {
+                // 上げ下げを数えないときは、読みの深さだけを越える。
+                let clear = match self.clear(g) {
+                    clear if shifted || clear == 0.0 => clear,
+                    _ => self.depth,
+                };
+                clear + mark.font_size + mark_gap
+            });
             let side = &mut reach[usize::from(under)];
-            *side = side.max(toward(g.baseline_shift() * g.font_size, under) + mark);
+            *side = side.max(toward(shift, under) + mark);
         }
         reach
     }
@@ -14601,11 +14611,8 @@ fn item_top(item: &Item) -> f32 {
         Item::Sideways(glyphs, _) => glyphs.iter().map(glyph_top).fold(0.0, f32::max),
         Item::Ruby { base, rt, left, .. } => {
             let base_size = base.first().map_or(0.0, |g| g.font_size);
-            let reading = reading_size(rt);
-            match *left || rt.is_empty() {
-                true => base_size,
-                false => base_size + reading + decoration_gap(base_size),
-            }
+            let side = ReadingSide::new(rt, *left, base_size, ruby_lift(base, *left));
+            base_size + side.reach(base, true, 1.0)[0].max(0.0)
         }
         Item::Math { .. } | Item::InlineImage { .. } => 0.0,
         _ => item_font(item),
@@ -22269,10 +22276,10 @@ mod glyph_tests {
         ] {
             let side = ReadingSide::new(&rt, left, 21.0, lift);
             assert_eq!(side.size, 12.0);
-            assert_eq!(side.reach(&base), expected, "{left} {lift}");
+            assert_eq!(side.reach(&base, true, 1.0), expected, "{left} {lift}");
         }
         assert_eq!(
-            ReadingSide::new(&[], false, 21.0, 0.0).reach(&base),
+            ReadingSide::new(&[], false, 21.0, 0.0).reach(&base, true, 1.0),
             [0.0, 0.0]
         );
     }

@@ -67,7 +67,7 @@ fn along_and_over(g: &GlyphPlacement, vertical: bool) -> (f32, f32) {
 fn marks(page: &Page) -> Vec<&GlyphPlacement> {
     glyphs(page)
         .into_iter()
-        .filter(|g| g.source_char() == '•')
+        .filter(|g| matches!(g.source_char(), '•' | '﹅'))
         .collect()
 }
 
@@ -165,5 +165,73 @@ fn punctuation_is_trimmed_across_elements_in_the_base() {
             edged.last().unwrap().1 > one.last().unwrap().1,
             "{vertical}"
         );
+    }
+}
+
+/// 行を重ねる向きの、字の欄の始まりと終わり（頭の側が小さい）。
+fn across(g: &GlyphPlacement, vertical: bool) -> (f32, f32) {
+    let cell = g.cell();
+    let start = along_and_over(g, vertical).1;
+    let size = if vertical { cell.width } else { cell.height };
+    (start, start + size)
+}
+
+#[test]
+fn the_first_line_keeps_room_for_a_raised_ruby() {
+    for vertical in [false, true] {
+        for ruby in [
+            "<ruby style=\"vertical-align:super\">漢<rt>かん</rt></ruby>",
+            "<ruby><span style=\"vertical-align:super\">漢</span><rt>かん</rt></ruby>",
+            "<ruby style=\"text-emphasis:filled\">漢<rt>かん</rt></ruby>",
+        ] {
+            let page = lay(&format!("<p style=\"line-height:1\">{ruby}</p>"), vertical);
+            let plain = lay("<p style=\"line-height:1\">一</p>", vertical);
+            let head = across(find(&plain, '一'), vertical).0;
+            for g in glyphs(&page) {
+                assert!(across(g, vertical).0 >= head - 0.5, "{vertical} {ruby}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_mark_outside_a_reading_does_not_reach_the_line_before() {
+    for vertical in [false, true] {
+        let body = "<p style=\"line-height:1.2\">一一一<br/><ruby style=\"text-emphasis:filled\">漢<rt>かん</rt></ruby></p>";
+        let page = lay(body, vertical);
+        let before = across(find(&page, '一'), vertical).1;
+        assert!(!marks(&page).is_empty());
+        // 行の下限は、圏点の前の空きを横組みの幅（1）で数える。縦組みは空きが 2 なので、1 だけ食い込む。
+        for mark in marks(&page) {
+            assert!(across(mark, vertical).0 >= before - 1.5, "{vertical}");
+        }
+    }
+}
+
+#[test]
+fn the_base_takes_the_shift_of_the_elements_around_the_ruby() {
+    for vertical in [false, true] {
+        let over = |body: &str, c: char| {
+            let page = lay(body, vertical);
+            along_and_over(find(&page, c), vertical).1
+                - along_and_over(find(&page, '前'), vertical).1
+        };
+        for (ruby, plain) in [
+            (
+                "<sup><ruby>漢<rt>かん</rt></ruby></sup>",
+                "<sup><span>漢</span></sup>",
+            ),
+            (
+                "<span style=\"vertical-align:super\"><ruby><span style=\"vertical-align:super\">漢</span><rt>かん</rt></ruby></span>",
+                "<span style=\"vertical-align:super\"><span style=\"vertical-align:super\">漢</span></span>",
+            ),
+        ] {
+            let body = |inner: &str| format!("<p>前{inner}</p>");
+            assert_eq!(over(&body(ruby), '漢'), over(&body(plain), '漢'), "{vertical} {ruby}");
+            // 読みは親文字と一緒に動く。
+            let flat = body("<ruby>漢<rt>かん</rt></ruby>");
+            let gap = |b: &str| over(b, 'か') - over(b, '漢');
+            assert!((gap(&body(ruby)) - gap(&flat)).abs() < 6.0, "{vertical} {ruby}");
+        }
     }
 }

@@ -568,6 +568,8 @@ impl PaginationCache {
     /// trimmed across elements,
     /// when the side of a reading began to come from the style of the reading, and a
     /// reading over nothing but a `br` began to be shown,
+    /// when the height of a line began to count how far the base of a ruby is raised
+    /// and the emphasis marks outside its reading,
     /// when the white space directly inside tables stopped being text and the
     /// white space at the end of a table cell stopped counting towards the width of
     /// its column,
