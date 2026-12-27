@@ -10922,6 +10922,17 @@ fn line_cross_advance(line: &Line, pitch: f32) -> f32 {
     pitch.max(line_max_font(line) * 1.35)
 }
 
+/// 本文の流れで 1 行を送る量。先読みも実際の行もこれで決める。見出しは行の送りの倍数に
+/// 切り上げて、後の本文の行がそろうようにする。
+fn flow_line_advance(line: &Line, pitch: f32, heading: bool) -> f32 {
+    let advance = line_cross_advance(line, pitch);
+    if heading {
+        (advance / pitch).ceil() * pitch
+    } else {
+        advance
+    }
+}
+
 /// Ruby reading step along the base span. A reading no longer than
 /// the base spreads evenly over it (mono / group ruby). A longer one
 /// keeps its natural step: the item grows by `ruby_padding` instead of
@@ -15661,13 +15672,8 @@ fn layout_chapters_inner(
                                 part_break,
                                 Some(run.shared),
                             );
-                            let rows = fit_rows(&broken, |line| {
-                                let advance = line_cross_advance(line, pitch);
-                                match *heading {
-                                    true => (advance / pitch).ceil() * pitch,
-                                    false => advance,
-                                }
-                            });
+                            let rows =
+                                fit_rows(&broken, |line| flow_line_advance(line, pitch, *heading));
                             let mut lines = Vec::new();
                             for (line, (advance, fit)) in broken.into_iter().zip(rows) {
                                 let fit = match vertical {
@@ -15873,12 +15879,7 @@ fn layout_chapters_inner(
                                 .iter()
                                 .take(take)
                                 .map(|l| {
-                                    let a = line_cross_advance(l, pitch);
-                                    let a = if heading {
-                                        (a / pitch).ceil() * pitch
-                                    } else {
-                                        a
-                                    };
+                                    let a = flow_line_advance(l, pitch, heading);
                                     match vertical {
                                         true => a,
                                         false => {
@@ -16112,13 +16113,7 @@ fn layout_chapters_inner(
                                     break;
                                 }
                                 let line = &lines[li];
-                                let mut advance = line_cross_advance(line, pitch);
-                                if *heading {
-                                    // Snap heading columns to the
-                                    // pitch grid so body columns
-                                    // after it stay aligned.
-                                    advance = (advance / pitch).ceil() * pitch;
-                                }
+                                let advance = flow_line_advance(line, pitch, *heading);
                                 // Lines beside an intruding float
                                 // start past it (first column/tier
                                 // only; later columns are clear of
@@ -16135,13 +16130,7 @@ fn layout_chapters_inner(
                                             .get(li + 1)
                                             .filter(|_| row + 1 < per_col && li + 1 < idx + chunk)
                                             .map(|next| {
-                                                let advance = line_cross_advance(next, pitch);
-                                                match *heading {
-                                                    true => {
-                                                        (next, (advance / pitch).ceil() * pitch)
-                                                    }
-                                                    false => (next, advance),
-                                                }
+                                                (next, flow_line_advance(next, pitch, *heading))
                                             });
                                         let fit =
                                             formula_fit(line, advance, room_below(line, next));
@@ -16334,14 +16323,9 @@ fn layout_chapters_inner(
                         let first_advance = {
                             let mut probe = LineBreaker::with_style(items, *align, break_style);
                             probe.shared = Some(run.shared);
-                            probe.next_line(probe_len).map_or(0.0, |l| {
-                                let a = line_cross_advance(&l, pitch);
-                                if *heading {
-                                    (a / pitch).ceil() * pitch
-                                } else {
-                                    a
-                                }
-                            })
+                            probe
+                                .next_line(probe_len)
+                                .map_or(0.0, |l| flow_line_advance(&l, pitch, *heading))
                         };
                         let cross_len = if vertical { text_w } else { text_h };
                         let need = (fpad + active.span as f32 * pitch).max(pad_cs + first_advance);
@@ -16467,16 +16451,7 @@ fn layout_chapters_inner(
                             break;
                         };
                         let line_len: f32 = line.items.iter().map(|i| i.advance()).sum();
-                        // 行を送る量。先読みも実際の行も同じ式で決める。
-                        let advance_of = |line: &Line| {
-                            let advance = line_cross_advance(line, pitch);
-                            if *heading {
-                                (advance / pitch).ceil() * pitch
-                            } else {
-                                advance
-                            }
-                        };
-                        let advance = advance_of(&line);
+                        let advance = flow_line_advance(&line, pitch, *heading);
                         // 下に何も使えないときの、行に足す厚み。ページの終わりはこれで決める。
                         let grown = |line: &Line, advance: f32| match vertical {
                             true => advance,
@@ -16500,7 +16475,7 @@ fn layout_chapters_inner(
                                     break;
                                 };
                                 held = next.holds_next;
-                                need += grown(&next, advance_of(&next));
+                                need += grown(&next, flow_line_advance(&next, pitch, *heading));
                             }
                             if need > cross_len {
                                 need = grown(&line, advance);
@@ -16580,7 +16555,7 @@ fn layout_chapters_inner(
                                 let next = next
                                     .as_ref()
                                     .filter(|next| !next.holds_next)
-                                    .map(|next| (next, advance_of(next)));
+                                    .map(|next| (next, flow_line_advance(next, pitch, *heading)));
                                 let fit = formula_fit(&line, advance, room_below(&line, next));
                                 let fits = next.is_some_and(|(next, after)| {
                                     cursor + advance + fit.extra + grown(next, after)
