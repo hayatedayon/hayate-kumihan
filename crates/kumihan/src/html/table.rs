@@ -134,6 +134,11 @@ impl ElemTable {
         self.rows.len()
     }
 
+    /// 根からこの行までの行の数（根の行は 1）。
+    pub(crate) fn chain_len(&self, id: ElemId) -> usize {
+        self.rows[id.index()].len as usize
+    }
+
     /// 表の 1 行と、木の 1 要素の大きさ（バイト）。型の大きさのテストが読む。
     #[cfg(test)]
     pub(crate) fn row_and_tree_node_sizes_for_test() -> (usize, usize) {

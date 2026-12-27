@@ -136,7 +136,7 @@ impl Seam<'_> {
     /// 2 つの要素の字の間に、余白・枠・詰めのある要素の辺があるか。共通の祖先の辺は、間に無い。
     fn crosses_an_edge(&self, a: ElemId, b: ElemId, edge: &mut impl FnMut(ElemId) -> bool) -> bool {
         // 深い方を同じ深さまで上げてから、両方を親へたどる。出会う前に通る要素が、間の辺を持ちうる。
-        let depth = |id| std::iter::successors(Some(id), |&id| self.elems.parent(id)).count();
+        let depth = |id| self.elems.chain_len(id);
         let (mut a, mut b) = (Some(a), Some(b));
         let (mut deep_a, mut deep_b) = (a.map_or(0, depth), b.map_or(0, depth));
         while a != b {
