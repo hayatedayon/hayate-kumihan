@@ -56,7 +56,10 @@ pub enum Inline {
         /// `base` のうち本文の字。
         plain: PlainMask,
         rt: String,
+        /// `ruby` の要素の文脈。
         ctx: InlineContext,
+        /// 中の要素が親の字の途中で変わるときの区切り。親の字の全部が `ctx` の中なら空。
+        base_runs: BaseRuns,
         char_offset: usize,
     },
     /// `<img>`; `src` is resolved to an archive path keying
@@ -110,7 +113,97 @@ pub enum Inline {
     },
 }
 
+/// 親の字の区切り。`start` 字目（`base` の字の番号）から次の区切りの手前までが `ctx` の中にある。
+#[derive(Debug, Clone, PartialEq)]
+pub struct BaseRun {
+    pub start: usize,
+    pub ctx: InlineContext,
+}
+
+/// ルビの親の字の区切りの並び。ほとんどのルビには無いので、`Inline` を大きくしないように、
+/// 無いときに場所を取らない形で持つ。
+#[derive(Debug, Clone, Default, PartialEq)]
+#[expect(clippy::box_collection, reason = "無いときの大きさを小さくするため")]
+pub struct BaseRuns(Option<Box<Vec<BaseRun>>>);
+
+impl BaseRuns {
+    pub(crate) fn new(runs: Vec<BaseRun>) -> Self {
+        BaseRuns((!runs.is_empty()).then(|| Box::new(runs)))
+    }
+}
+
+impl std::ops::Deref for BaseRuns {
+    type Target = [BaseRun];
+
+    fn deref(&self) -> &[BaseRun] {
+        self.0.as_ref().map_or(&[], |runs| runs.as_slice())
+    }
+}
+
+/// 行内のうち、当たる要素が同じ 1 続き。
+pub(crate) struct Piece<'a> {
+    pub text: &'a str,
+    /// 改行には無い。
+    pub ctx: Option<&'a InlineContext>,
+    pub char_offset: usize,
+    pub range: TextRange,
+}
+
 impl Inline {
+    /// 行内を、当たる要素が同じ続きに分ける。`range` はこの行内の本文の範囲。分かれるのは、中で
+    /// 要素が変わるルビだけで、ほかの行内は全体で 1 つ。
+    pub(crate) fn pieces(&self, range: TextRange) -> impl Iterator<Item = Piece<'_>> {
+        let (text, ctx) = match self {
+            Inline::Text { text, ctx, .. } | Inline::Math { text, ctx, .. } => {
+                (text.as_str(), Some(ctx))
+            }
+            Inline::Ruby { base, ctx, .. } => (base.as_str(), Some(ctx)),
+            Inline::Image { alt, ctx, .. } => (alt.as_str(), Some(ctx)),
+            Inline::Svg { ctx, .. } | Inline::CellEnd { ctx, .. } => ("", Some(ctx)),
+            Inline::Break { .. } => ("", None),
+        };
+        let (runs, plain): (&[BaseRun], _) = match self {
+            Inline::Ruby {
+                base_runs, plain, ..
+            } => (base_runs, Some(plain)),
+            _ => (&[], None),
+        };
+        let whole = runs.is_empty().then(|| Piece {
+            text,
+            ctx,
+            char_offset: self.char_offset(),
+            range,
+        });
+        let mut counted = plain.into_iter().flat_map(|p| p.counted(text));
+        let mut chars = text.char_indices();
+        let mut end_char = 0;
+        let mut byte = 0;
+        let mut offset = range.start().get();
+        let parts = runs.iter().enumerate().map(move |(i, run)| {
+            let next = runs.get(i + 1).map_or(usize::MAX, |n| n.start);
+            let (from, start) = (byte, offset);
+            while end_char < next {
+                let Some((at, c)) = chars.next() else {
+                    break;
+                };
+                end_char += 1;
+                byte = at + c.len_utf8();
+                offset += usize::from(counted.next().unwrap_or(true));
+            }
+            let end = range.end().get();
+            Piece {
+                text: &text[from..byte],
+                ctx: Some(&run.ctx),
+                char_offset: start.min(end),
+                range: TextRange::new(
+                    CharOffset::new(start.min(end)),
+                    CharOffset::new(offset.min(end)),
+                ),
+            }
+        });
+        whole.into_iter().chain(parts)
+    }
+
     /// この行内が置かれた要素。式は `math` 要素。
     pub(crate) fn elem(&self) -> ElemId {
         match self {

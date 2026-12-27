@@ -14,7 +14,7 @@ use crate::contents::chapter_indexes;
 use crate::contents::count_work;
 use crate::html::{
     is_blank_line_block, is_rule_mark, parse_chapter_without_relations, Block, ElemId, ElemTable,
-    Inline, InlineContext, ParsedChapter,
+    Inline, InlineContext, ParsedChapter, Piece,
 };
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -861,14 +861,9 @@ fn raw_references(book: &Book, parsed: &[ParsedChapter]) -> Vec<RawReference> {
     for (ci, chapter) in parsed.iter().enumerate() {
         for block in &chapter.blocks {
             let before_block = refs.len();
-            for (inline, range) in block.inline_ranges() {
-                let (label, ctx) = match inline {
-                    Inline::Text { text, ctx, .. } => (text.clone(), ctx),
-                    Inline::Ruby { base, ctx, .. } => (base.clone(), ctx),
-                    // 式は、字にした形を本文の字と同じに読む。
-                    Inline::Math { text, ctx, .. } => (text.clone(), ctx),
-                    _ => continue,
-                };
+            for piece in label_pieces(block) {
+                let (label, range) = (piece.text.to_owned(), piece.range);
+                let Some(ctx) = piece.ctx else { continue };
                 let Some(href) = &ctx.link else { continue };
                 let typed = ctx.has_epub_type(&chapter.elems, "noteref")
                     || chapter.elems.chain(ctx.elem).any(|e| {
@@ -911,6 +906,19 @@ fn raw_references(book: &Book, parsed: &[ParsedChapter]) -> Vec<RawReference> {
         }
     }
     refs
+}
+
+/// 参照の字になりうる行内の、要素ごとの続き。式は、字にした形を本文の字と同じに読む。
+fn label_pieces(block: &Block) -> impl Iterator<Item = Piece<'_>> {
+    block
+        .inline_ranges()
+        .filter(|(inline, _)| {
+            matches!(
+                inline,
+                Inline::Text { .. } | Inline::Ruby { .. } | Inline::Math { .. }
+            )
+        })
+        .flat_map(|(inline, range)| inline.pieces(range))
 }
 
 fn resolve_target(
@@ -961,14 +969,9 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
         // Plain links whose target is a note body.
         for (ci, chapter) in parsed.iter().enumerate() {
             for block in &chapter.blocks {
-                for (inline, range) in block.inline_ranges() {
-                    let (label, ctx) = match inline {
-                        Inline::Text { text, ctx, .. } => (text.clone(), ctx),
-                        Inline::Ruby { base, ctx, .. } => (base.clone(), ctx),
-                        // 式は、字にした形を本文の字と同じに読む。
-                        Inline::Math { text, ctx, .. } => (text.clone(), ctx),
-                        _ => continue,
-                    };
+                for piece in label_pieces(block) {
+                    let (label, range) = (piece.text.to_owned(), piece.range);
+                    let Some(ctx) = piece.ctx else { continue };
                     let Some(href) = &ctx.link else { continue };
                     if ctx.has_epub_type(&chapter.elems, "noteref") {
                         continue;

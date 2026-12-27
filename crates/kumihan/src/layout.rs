@@ -2475,6 +2475,43 @@ fn split_trailing_spaces(
     (runs, tail)
 }
 
+/// ルビの親の字の空白の処理の結果を、要素の区切りでも分ける。組にした番号は `base_runs` の番号で、
+/// 区切りが無いときは `None`。
+fn split_by_base_runs(
+    runs: Vec<whitespace::Run>,
+    base_runs: &[crate::html::BaseRun],
+) -> Vec<(whitespace::Run, Option<usize>)> {
+    if base_runs.is_empty() {
+        return runs.into_iter().map(|run| (run, None)).collect();
+    }
+    let at = |raw: usize| {
+        base_runs
+            .partition_point(|r| r.start <= raw)
+            .saturating_sub(1)
+    };
+    let mut out = Vec::new();
+    for run in runs {
+        let mut text = String::new();
+        let mut raws = Vec::new();
+        let mut current = 0;
+        for (c, raw) in run.text.chars().zip(run.raws()) {
+            let index = at(raw);
+            if index != current && !raws.is_empty() {
+                let piece = whitespace::Run::from_raws(std::mem::take(&mut text), &raws);
+                out.push((piece, Some(current)));
+                raws.clear();
+            }
+            current = index;
+            text.push(c);
+            raws.push(raw);
+        }
+        if !raws.is_empty() {
+            out.push((whitespace::Run::from_raws(text, &raws), Some(current)));
+        }
+    }
+    out
+}
+
 /// 空白の処理の結果を改行で分け、改行だけの [`whitespace::Run`] に直す（`pre` 系の `white-space` 用）。
 fn split_runs_at_newlines(runs: Vec<whitespace::Run>) -> Vec<whitespace::Run> {
     let mut out = Vec::with_capacity(runs.len());
@@ -8365,6 +8402,7 @@ fn chapter_segments(
                     base,
                     rt,
                     ctx,
+                    base_runs,
                     plain,
                     char_offset,
                 } => {
@@ -8437,18 +8475,46 @@ fn chapter_segments(
                         .flat_map(whitespace::Run::raws)
                         .filter(|&raw| before.is_counted(raw))
                         .count();
-                    let changes_length = style.text_transform != crate::css::TextTransform::None;
+                    // 親の字の途中で要素が変わる所は、要素ごとの指定とリンクで整形する。
+                    let looks: Vec<_> = base_runs
+                        .iter()
+                        .map(|base_run| {
+                            let style = resolve_cached(
+                                &mut style_cache,
+                                elems,
+                                css,
+                                resolve_ctx,
+                                &root_default,
+                                base_run.ctx.elem,
+                            );
+                            let style = warichu::scaled(&open_warichu, style);
+                            let mut run = RunStyle::from_computed(&style, settings, font_aliases);
+                            run.paint.link = base_run
+                                .ctx
+                                .link
+                                .as_deref()
+                                .filter(|_| !style.visibility_hidden)
+                                .map(Arc::from);
+                            (style, run)
+                        })
+                        .collect();
                     let mut base_glyphs = Vec::new();
-                    for part in runs {
+                    for (part, look) in split_by_base_runs(runs, base_runs) {
+                        let (style, run) = look.map_or((&style, &run), |i| {
+                            let (style, run) = &looks[i];
+                            (style, run)
+                        });
+                        let changes_length =
+                            style.text_transform != crate::css::TextTransform::None;
                         let at = *char_offset + before.at(part.offset) as usize;
-                        let drawn = apply_text_transform(&part.text, &style);
-                        let mut glyphs = shaper.shape(&drawn, style.font_size, vertical, &run, at);
+                        let drawn = apply_text_transform(&part.text, style);
+                        let mut glyphs = shaper.shape(&drawn, style.font_size, vertical, run, at);
                         if changes_length || before.0.is_some() || !part.is_contiguous() {
                             let mut flags = before.positions(part.raws());
                             if changes_length {
                                 flags = expand_flags(
                                     &flags,
-                                    transformed_char_counts(&part.text, &style),
+                                    transformed_char_counts(&part.text, style),
                                 );
                             }
                             if let Some(place) = plain_placer(at, &flags) {
@@ -8521,12 +8587,23 @@ fn chapter_segments(
                                     } else {
                                         before.at(inside) as usize
                                     };
+                                // 親の字の中の要素が足す字は、その位置の字のリンクを持つ。
+                                let edge = if entering {
+                                    mark.start
+                                } else {
+                                    mark.end.saturating_sub(1)
+                                };
+                                let link = base_runs
+                                    .iter()
+                                    .rev()
+                                    .find(|r| !rt_side && r.start <= edge)
+                                    .map_or(&ctx.link, |r| &r.ctx.link);
                                 let added = generator.ruby_glyphs(
                                     &pseudo,
                                     elems.get(mark.elem),
                                     &counters,
                                     &mut quotes_open,
-                                    ctx.link.as_deref(),
+                                    link.as_deref(),
                                     at,
                                 );
                                 let at = u32::try_from(at).unwrap_or(u32::MAX);

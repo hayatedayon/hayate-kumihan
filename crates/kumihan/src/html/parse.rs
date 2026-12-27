@@ -258,7 +258,6 @@ struct OpenRuby {
     /// `marks` のうち、まだ閉じていない要素の番号。内側が末尾。
     open: Vec<usize>,
     /// 親の字を、当たる要素が変わる所で区切る。区切りの始まり（バイト位置）と、そこからの文脈。
-    /// 読みの無いルビと、中のルビより前の字を、要素ごとの行内にするために控える。
     runs: Vec<(usize, InlineContext)>,
 }
 
@@ -298,6 +297,33 @@ impl OpenRuby {
                 ctx = next;
             }
         }
+    }
+
+    /// 控えた区切りを、読みの付くルビの親の字の区切りにする。親の字の全部が `ruby` の文脈なら空。
+    fn take_base_runs(&mut self) -> BaseRuns {
+        let mut out: Vec<BaseRun> = Vec::new();
+        let mut starts = vec![(0, self.ctx.clone())];
+        starts.append(&mut self.runs);
+        let mut chars = 0;
+        let mut byte = 0;
+        let mut starts = starts.into_iter().peekable();
+        while let Some((from, ctx)) = starts.next() {
+            let to = starts.peek().map_or(self.base.len(), |next| next.0);
+            if to == from {
+                continue;
+            }
+            chars += self.base[byte..from].chars().count();
+            byte = from;
+            if out.last().is_none_or(|last| last.ctx != ctx) {
+                out.push(BaseRun { start: chars, ctx });
+            }
+        }
+        if let [only] = out.as_slice() {
+            if only.ctx == self.ctx {
+                out.clear();
+            }
+        }
+        BaseRuns::new(out)
     }
 
     /// いま字を足している側の字の数。
@@ -430,6 +456,7 @@ fn close_ruby(
             open.push_base(current, mark_empty);
             continue;
         }
+        let base_runs = open.take_base_runs();
         let OpenRuby {
             base,
             plain,
@@ -443,6 +470,7 @@ fn close_ruby(
             plain,
             rt,
             ctx,
+            base_runs,
             char_offset: 0,
         });
     }
@@ -1256,6 +1284,7 @@ pub(super) fn parse_chapter_limited(
                                 });
                             }
                         } else {
+                            let base_runs = open.take_base_runs();
                             let OpenRuby {
                                 base,
                                 plain,
@@ -1269,6 +1298,7 @@ pub(super) fn parse_chapter_limited(
                                 base,
                                 rt,
                                 ctx,
+                                base_runs,
                                 char_offset: 0,
                             });
                         }

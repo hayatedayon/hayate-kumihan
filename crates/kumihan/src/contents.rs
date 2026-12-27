@@ -9,8 +9,8 @@
 
 use crate::book::{Book, PageProgressionDirection, TocEntry};
 use crate::html::parse_chapter_without_relations;
-use crate::html::{is_blank_line_block, ElemId, ElemTable, Inline};
-use crate::location::{BookPosition, CharOffset};
+use crate::html::{is_blank_line_block, ElemId, Inline};
+use crate::location::{BookPosition, CharOffset, TextRange};
 use crate::reading::SpreadDirection;
 use crate::WritingMode;
 use std::collections::{BTreeMap, HashMap};
@@ -209,11 +209,14 @@ pub fn book_stats(book: &Book) -> BookStats {
                             Inline::Image { .. } | Inline::Svg { .. } => images += 1,
                             _ => {}
                         }
-                        let link = inline_link(inline);
-                        if link.is_some() && link != prev_link {
-                            links += 1;
+                        let at = CharOffset::new(inline.char_offset());
+                        for piece in inline.pieces(TextRange::new(at, at)) {
+                            let link = piece.ctx.and_then(|ctx| ctx.link.as_deref());
+                            if link.is_some() && link != prev_link {
+                                links += 1;
+                            }
+                            prev_link = link;
                         }
-                        prev_link = link;
                     }
                 }
                 total_chars_all += chars;
@@ -251,40 +254,6 @@ struct LinkEnd {
     end: usize,
     /// その行内を包む `<a>`。
     element: Option<ElemId>,
-}
-
-fn link_element(elems: &ElemTable, inline: &Inline) -> Option<ElemId> {
-    let elem = match inline {
-        Inline::Text { ctx, .. }
-        | Inline::Ruby { ctx, .. }
-        | Inline::Image { ctx, .. }
-        | Inline::Math { ctx, .. }
-        | Inline::Svg { ctx, .. }
-        | Inline::CellEnd { ctx, .. } => ctx.elem,
-        Inline::Break { .. } => return None,
-    };
-    elems.chain(elem).nearest(|e| e.tag == "a")
-}
-
-fn inline_link(inline: &Inline) -> Option<&str> {
-    match inline {
-        Inline::Text { ctx, .. }
-        | Inline::Ruby { ctx, .. }
-        | Inline::Image { ctx, .. }
-        | Inline::Math { ctx, .. }
-        | Inline::Svg { ctx, .. }
-        | Inline::CellEnd { ctx, .. } => ctx.link.as_deref(),
-        Inline::Break { .. } => None,
-    }
-}
-
-fn inline_text(inline: &Inline) -> &str {
-    match inline {
-        Inline::Text { text, .. } | Inline::Math { text, .. } => text,
-        Inline::Ruby { base, .. } => base,
-        Inline::Image { alt, .. } => alt,
-        _ => "",
-    }
 }
 
 // ---------------------------------------------------------------- links
@@ -368,13 +337,17 @@ fn collect_links(book: &Book, resolve: bool) -> Vec<BookLink> {
             // 空白だけの段落は本文に字を出さず、位置は次の字を指す。そのリンクは一覧に残すが、
             // 字のあるリンクとはつなげない（つなげると、位置と字がずれる）。
             let blank = is_blank_line_block(&block.inlines);
-            for (inline, range) in block.inline_ranges() {
-                let Some(href) = inline_link(inline) else {
+            let pieces = block
+                .inline_ranges()
+                .flat_map(|(inline, range)| inline.pieces(range));
+            for piece in pieces {
+                let Some(ctx) = piece.ctx else { continue };
+                let Some(href) = ctx.link.as_deref() else {
                     continue;
                 };
-                let offset = inline.char_offset();
-                let element = link_element(&parsed.elems, inline);
-                let end = range.end().get();
+                let offset = piece.char_offset;
+                let element = parsed.elems.chain(ctx.elem).nearest(|e| e.tag == "a");
+                let end = piece.range.end().get();
                 let previous = if blank {
                     // 間に字のある項目が無いときだけ。
                     last_blank.filter(|p| p.index + 1 == out.len())
@@ -389,7 +362,7 @@ fn collect_links(book: &Book, resolve: bool) -> Vec<BookLink> {
                         && (p.end == offset || (element.is_some() && p.element == element))
                 });
                 if let Some(previous) = joined {
-                    let text = inline_text(inline);
+                    let text = piece.text;
                     let last = &mut out[previous.index];
                     if last.text.len() + text.len() <= 4096 {
                         last.text.push_str(text);
@@ -436,7 +409,7 @@ fn collect_links(book: &Book, resolve: bool) -> Vec<BookLink> {
                 }
                 out.push(BookLink {
                     at: BookPosition::new(chapter_index, CharOffset::new(offset)),
-                    text: inline_text(inline).chars().take(1024).collect(),
+                    text: piece.text.chars().take(1024).collect(),
                     href: href.to_string(),
                     kind,
                     target,

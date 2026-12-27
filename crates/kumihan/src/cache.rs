@@ -544,6 +544,8 @@ impl PaginationCache {
     /// and `sideways-lr` began to be read as vertical,
     /// when inline elements began to show their `::before` and `::after` content,
     /// when the styles of elements inside some rubies began to be kept,
+    /// when the styles and links of elements inside the base of a ruby with a reading
+    /// began to apply to its letters,
     /// when the white space directly inside tables stopped being text and the
     /// white space at the end of a table cell stopped counting towards the width of
     /// its column,

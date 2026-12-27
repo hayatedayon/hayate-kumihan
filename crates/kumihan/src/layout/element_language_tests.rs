@@ -274,16 +274,15 @@ fn ruby_text_follows_the_ruby_element() {
     );
 }
 
-/// 今の制限: ルビの中の要素（`rb`、親文字の `span`、`rt` の中の `span`）に付いた言語は読まない。
-/// ルビの字は `<ruby>` の文脈で 1 つの文字列として集めるので、`<ruby>` とその外側の言語で組む。
-/// 要素の木を作り替えて直すときは、この期待を替える。
+/// 親文字の中の要素（`rb`、`span`）に付いた言語は、その中の字に効く。
 #[test]
-fn a_language_on_an_rb_or_a_span_inside_ruby_is_not_read_yet() {
+fn a_language_on_an_rb_or_a_span_in_the_base_is_read() {
     for xhtml in [
         "<p><ruby><rb lang=\"ko\">文</rb><rt>字</rt></ruby></p>",
         "<p><ruby><span lang=\"ko\">文</span><rt>字</rt></ruby></p>",
     ] {
-        assert_all_families(xhtml, "en-US", &[HanForm::Ja], &[HanForm::Ko]);
+        // 読みは `<ruby>` の言語のまま。
+        assert_all_families(xhtml, "en-US", &[HanForm::Ja, HanForm::Ko], &[]);
     }
 }
 
