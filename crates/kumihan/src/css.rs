@@ -1863,7 +1863,7 @@ impl Default for ComputedStyle {
             outline_offset: 0.0,
             border_image_gradient: None,
             border_image_source: None,
-            border_image_slice: [0.333, 0.333, 0.333, 0.333],
+            border_image_slice: INITIAL_BORDER_IMAGE_SLICE,
             border_image_repeat: BorderImageRepeat::Stretch,
             filter: Vec::new(),
             backdrop_filter: Vec::new(),
@@ -4431,7 +4431,17 @@ fn apply_font_declaration(
         "font-style" => {
             style.italic = v.starts_with("italic") || v.starts_with("oblique");
         }
-        "font-variant" | "font-variant-caps" => {
+        "font-variant" => {
+            let v = v.to_ascii_lowercase();
+            style.all_small_caps = v.contains("all-small-caps");
+            style.small_caps = style.all_small_caps || v.contains("small-caps");
+            style.font_variant_numeric = numeric_font_features(&v);
+            style.font_variant_ligatures = ligature_font_features(&v);
+            style.font_variant_position = FontVariantPosition::parse(&v);
+            style.font_variant_east_asian = east_asian_font_features(&v);
+            style.font_variant_alternates = String::new();
+        }
+        "font-variant-caps" => {
             let v = v.to_ascii_lowercase();
             style.all_small_caps = v.contains("all-small-caps");
             style.small_caps = style.all_small_caps || v.contains("small-caps");
@@ -4469,22 +4479,11 @@ fn apply_font_declaration(
         }
         "font-kerning" => style.font_kerning = FontKerning::parse(&v.to_ascii_lowercase()),
         "font-stretch" | "font-width" => {
-            style.font_stretch = match v.trim().to_ascii_lowercase().as_str() {
-                "ultra-condensed" => 50.0,
-                "extra-condensed" => 62.5,
-                "condensed" => 75.0,
-                "semi-condensed" => 87.5,
-                "normal" => 100.0,
-                "semi-expanded" => 112.5,
-                "expanded" => 125.0,
-                "extra-expanded" => 150.0,
-                "ultra-expanded" => 200.0,
-                other => other
-                    .strip_suffix('%')
-                    .and_then(|n| n.parse::<f32>().ok())
-                    .unwrap_or(100.0),
-            }
-            .clamp(10.0, 400.0);
+            let v = v.trim().to_ascii_lowercase();
+            style.font_stretch = font_stretch_keyword(&v)
+                .or_else(|| v.strip_suffix('%').and_then(|n| n.parse::<f32>().ok()))
+                .unwrap_or(100.0)
+                .clamp(10.0, 400.0);
         }
         "font-variation-settings" => {
             style.font_variation_settings = split_top_level(v, ',')
@@ -4503,19 +4502,25 @@ fn apply_font_declaration(
             // font: [style] [variant] [weight] size[/line-height] family
             let tokens = split_value_tokens(v);
             let mut size_idx = None;
+            // 書かなかった欄は初期値に戻る。大きさが読めなければ何も変えない。
+            let (mut italic, mut small_caps, mut weight, mut stretch) = (false, false, 400, 100.0);
             for (i, token) in tokens.iter().enumerate() {
                 let t = token.to_ascii_lowercase();
                 match t.as_str() {
-                    "italic" | "oblique" => style.italic = true,
-                    "small-caps" => style.small_caps = true,
-                    "bold" => style.font_weight = 700,
+                    "italic" | "oblique" => italic = true,
+                    "small-caps" => small_caps = true,
+                    "bold" | "bolder" | "lighter" => weight = parse_weight(&t, parent.font_weight),
                     "normal" => {}
                     _ => {
                         if let Ok(w) = t.parse::<u16>() {
-                            if (100..=900).contains(&w) {
-                                style.font_weight = w;
+                            if (1..=1000).contains(&w) {
+                                weight = w;
                                 continue;
                             }
+                        }
+                        if let Some(percent) = font_stretch_keyword(&t) {
+                            stretch = percent;
+                            continue;
                         }
                         let size_part = t.split('/').next().unwrap_or("");
                         if is_font_size_keyword(size_part)
@@ -4529,6 +4534,18 @@ fn apply_font_declaration(
                 }
             }
             if let Some(i) = size_idx {
+                style.italic = italic;
+                style.small_caps = small_caps;
+                style.all_small_caps = false;
+                style.font_weight = weight;
+                style.font_stretch = stretch;
+                style.line_height = None;
+                style.font_variant_numeric = Vec::new();
+                style.font_variant_ligatures = Vec::new();
+                style.font_variant_position = FontVariantPosition::Normal;
+                style.font_variant_east_asian = Vec::new();
+                style.font_variant_alternates = String::new();
+                style.font_kerning = FontKerning::Auto;
                 let token = tokens[i].clone();
                 if let Some(px) =
                     parse_font_size(token.split('/').next().unwrap_or(""), parent_font, ctx)
@@ -4577,6 +4594,7 @@ fn apply_text_layout_declaration(
             }
         }
         "text-align" => {
+            style.text_align_last = None;
             style.text_align = match v.to_ascii_lowercase().as_str() {
                 "center" => TextAlign::Center,
                 "right" | "end" => TextAlign::End,
@@ -4725,12 +4743,12 @@ fn apply_text_layout_declaration(
 /// 扱うプロパティなら `true`、扱わないなら何もせず `false` を返す。
 fn apply_text_style_declaration(
     style: &mut ComputedStyle,
-    _prop: &str,
+    prop: &str,
     v: &str,
     env: &DeclEnv<'_>,
 ) -> bool {
     let DeclEnv { ctx, em, .. } = *env;
-    match _prop {
+    match prop {
         "color" => {
             if let Some(c) = parse_color(v) {
                 style.color = c;
@@ -4766,16 +4784,22 @@ fn apply_text_style_declaration(
             style.ruby_under = v.to_ascii_lowercase().contains("under");
         }
         "text-emphasis" => {
-            // Shorthand: <style> || <color>.
-            let mut rest = v.trim().to_string();
-            if let Some((mark, tail)) = parse_emphasis_style(&rest) {
-                style.text_emphasis = mark.is_some();
-                style.emphasis_mark = mark;
-                rest = tail;
+            // Shorthand: <style> || <color>. 順はどちらでもよく、書かなかった欄は初期値に戻る。
+            let mut color = None;
+            let mut rest = Vec::new();
+            for token in split_value_tokens(v) {
+                match parse_color(&token) {
+                    Some(c) => color = Some(c),
+                    None if token.eq_ignore_ascii_case("currentcolor") => {}
+                    None => rest.push(token),
+                }
             }
-            if let Some(color) = parse_color(rest.trim()) {
-                style.emphasis_color = Some(color);
-            }
+            let mark = parse_emphasis_style(&rest.join(" "))
+                .and_then(|(mark, _)| mark)
+                .filter(|_| !rest.is_empty());
+            style.text_emphasis = mark.is_some();
+            style.emphasis_mark = mark;
+            style.emphasis_color = color;
         }
         "text-emphasis-style" => {
             if let Some((mark, _)) = parse_emphasis_style(v) {
@@ -4817,15 +4841,39 @@ fn apply_text_style_declaration(
             };
         }
         "text-decoration" | "text-decoration-line" => {
-            let v = v.to_ascii_lowercase();
-            if v.trim() == "none" {
-                style.underline = false;
-                style.overline = false;
-                style.line_through = false;
-            } else {
-                style.underline |= v.contains("underline");
-                style.overline |= v.contains("overline");
-                style.line_through |= v.contains("line-through");
+            let tokens: Vec<String> = split_value_tokens(v)
+                .iter()
+                .map(|t| t.to_ascii_lowercase())
+                .collect();
+            let has = |line: &str| tokens.iter().any(|t| t == line);
+            // 祖先が引いた線は子で消えない（`none` でも）。親の分は残して、自分の分を入れ替える。
+            let parent = env.parent;
+            style.underline = parent.underline || has("underline");
+            style.overline = parent.overline || has("overline");
+            style.line_through = parent.line_through || has("line-through");
+            if prop == "text-decoration" {
+                // 一括指定は、書かなかった欄を初期値に戻す。祖先の線があるときは、その形・色・
+                // 太さを残す。
+                let inherited = parent.underline || parent.overline || parent.line_through;
+                style.decoration_style = parent.decoration_style.filter(|_| inherited);
+                style.decoration_color = parent.decoration_color.filter(|_| inherited);
+                style.decoration_thickness = parent.decoration_thickness.filter(|_| inherited);
+                for t in &tokens {
+                    match t.as_str() {
+                        "solid" | "double" | "dotted" | "dashed" | "wavy" => {
+                            style.decoration_style = Some(DecorationStyle::parse(t));
+                        }
+                        "none" | "underline" | "overline" | "line-through" | "blink" | "auto"
+                        | "from-font" | "currentcolor" => {}
+                        _ => {
+                            if let Some(color) = parse_color(t) {
+                                style.decoration_color = Some(color);
+                            } else if let Some(px) = parse_length(t, em, ctx) {
+                                style.decoration_thickness = Some(px.clamp(0.5, 100.0));
+                            }
+                        }
+                    }
+                }
             }
         }
         "text-decoration-color" => {
@@ -4881,31 +4929,63 @@ fn apply_paint_declaration(
             };
         }
         "background" => {
-            if let Some(gradient) = parse_gradient(v, em, ctx) {
-                style.background_gradient = Some(gradient);
-            }
-            if let Some(url) = extract_url(v) {
-                style.background_image = Some(url);
-            }
-            for token in split_value_tokens(v) {
+            // 一括指定は、書かなかった欄を初期値に戻す。
+            style.background_color = None;
+            style.background_repeat = BackgroundRepeat::Repeat;
+            style.background_size = None;
+            style.background_position = (0.0, 0.0);
+            // カンマで重ねた層のうち、描くのは 1 枚。位置・繰り返し・大きさは、その画像を書いた
+            // 層から取る。色は最後の層にだけ書ける。
+            let layers = split_top_level(v, ',');
+            style.background_gradient = layers.iter().find_map(|l| parse_gradient(l, em, ctx));
+            style.background_image = layers.iter().find_map(|l| extract_url(l));
+            let drawn = layers
+                .iter()
+                .find(|l| extract_url(l).is_some())
+                .or_else(|| layers.first())
+                .map_or("", |l| &**l);
+            // `/` の前は位置、後ろは大きさ。
+            let mut position = Vec::new();
+            let mut size = Vec::new();
+            let mut after_slash = false;
+            for token in split_value_tokens(&spaced_slashes(drawn)) {
                 let t = token.to_ascii_lowercase();
-                if let Some(c) = parse_color(&t) {
-                    style.background_color = Some(c);
+                if t == "/" {
+                    after_slash = true;
                 } else if matches!(
                     t.as_str(),
                     "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"
                 ) {
                     style.background_repeat = BackgroundRepeat::parse(&t);
                 } else if matches!(t.as_str(), "cover" | "contain" | "auto") {
-                    style.background_size = Some(BackgroundSize::parse(&t));
+                    size.push(t);
+                } else if matches!(t.as_str(), "left" | "right" | "top" | "bottom" | "center")
+                    || parse_percent_or_number(&t).is_some()
+                    || parse_length(&t, em, ctx).is_some()
+                {
+                    if after_slash {
+                        size.push(t);
+                    } else {
+                        position.push(t);
+                    }
                 }
             }
-            if let Some((_, size)) = v.split_once('/') {
-                let size = size.trim();
-                if !size.is_empty() {
-                    style.background_size = Some(BackgroundSize::parse(
-                        size.split_whitespace().next().unwrap_or(size),
-                    ));
+            if !position.is_empty() {
+                style.background_position = parse_position(&position.join(" "));
+            }
+            if !size.is_empty() {
+                style.background_size = Some(BackgroundSize::parse(&size.join(" ")));
+            }
+            for token in layers
+                .last()
+                .map(|l| split_value_tokens(l))
+                .unwrap_or_default()
+            {
+                let t = token.to_ascii_lowercase();
+                if t == "currentcolor" {
+                    style.background_color = Some(style.color);
+                } else if let Some(c) = parse_color(&t) {
+                    style.background_color = Some(c);
                 }
             }
         }
@@ -5402,6 +5482,8 @@ fn apply_positioning_declaration(
         }
         "columns" => {
             // Shorthand: count and/or width in any order.
+            style.column_count = None;
+            style.column_width = None;
             for token in v.split_whitespace() {
                 if let Ok(n) = token.parse::<usize>() {
                     if n >= 1 {
@@ -5778,6 +5860,8 @@ fn apply_border_declaration(
             let Some(short) = LineShorthand::parse(v, em, ctx) else {
                 return true;
             };
+            style.border_image_gradient = None;
+            style.border_image_source = None;
             for side in 0..4 {
                 reset_side(style, side, &short);
             }
@@ -5930,6 +6014,7 @@ fn apply_border_decor_declaration(
         }
         "outline" => {
             style.outline_style = None;
+            style.outline_color = None;
             style.outline_width = 0.0;
             style.width_given &= !OUTLINE_GIVEN;
             for token in split_value_tokens(v) {
@@ -5977,6 +6062,12 @@ fn apply_border_decor_declaration(
             style.outline_offset = parse_length(v, em, ctx).unwrap_or(0.0);
         }
         "border-image" | "border-image-source" => {
+            if _prop == "border-image" {
+                style.border_image_gradient = None;
+                style.border_image_source = None;
+                style.border_image_slice = INITIAL_BORDER_IMAGE_SLICE;
+                style.border_image_repeat = BorderImageRepeat::Stretch;
+            }
             if let Some(gradient) = parse_gradient(v, em, ctx) {
                 style.border_image_gradient = Some(gradient);
             } else {
@@ -6045,6 +6136,8 @@ fn apply_flex_grid_declaration(
             style.flex_wrap = matches!(v.to_ascii_lowercase().as_str(), "wrap" | "wrap-reverse");
         }
         "flex-flow" => {
+            style.flex_direction = FlexDirection::Row;
+            style.flex_wrap = false;
             for token in v.split_whitespace() {
                 match token.to_ascii_lowercase().as_str() {
                     "row-reverse" => style.flex_direction = FlexDirection::RowReverse,
@@ -6073,12 +6166,14 @@ fn apply_flex_grid_declaration(
             style.align_content = Some(parse_justify(v));
         }
         "gap" | "grid-gap" => {
-            let vals: Vec<f32> = v
-                .split_whitespace()
-                .filter_map(|x| parse_length(x, em, ctx))
+            let vals: Vec<Option<f32>> = split_value_tokens(v)
+                .iter()
+                .map(|x| parse_length(x, em, ctx).map(|px| px.max(0.0)))
                 .collect();
             if let Some(&row) = vals.first() {
-                style.gap = (row.max(0.0), vals.get(1).copied().unwrap_or(row).max(0.0));
+                let column = vals.get(1).copied().unwrap_or(row);
+                style.gap = (row.unwrap_or(0.0), column.unwrap_or(0.0));
+                style.column_gap = column;
             }
         }
         "row-gap" | "grid-row-gap" => {
@@ -6104,31 +6199,37 @@ fn apply_flex_grid_declaration(
             style.flex_basis = parse_box_length(v, em, ctx, ctx.page_width).filter(|w| *w >= 0.0);
         }
         "flex" => {
-            // Shorthand: none | <grow> [<shrink>] [<basis>].
+            // Shorthand: none | auto | <grow> [<shrink>] [<basis>].
             let lower = v.to_ascii_lowercase();
-            if lower.trim() == "none" {
-                style.flex_grow = 0.0;
-                style.flex_shrink = 0.0;
-            } else {
-                let mut nums = Vec::new();
-                for token in lower.split_whitespace() {
-                    if let Ok(n) = token.parse::<f32>() {
-                        nums.push(n);
-                    } else if let Some(px) = parse_box_length(token, em, ctx, ctx.page_width) {
-                        style.flex_basis = Some(px.max(0.0));
+            let (grow, shrink, basis) = match lower.trim() {
+                "none" => (0.0, 0.0, None),
+                "auto" => (1.0, 1.0, None),
+                "initial" => (0.0, 1.0, None),
+                value => {
+                    let mut nums = Vec::new();
+                    // 書かなかった基準は 0%（大きさを書いたとき、`auto` を書いたときを除く）。
+                    let mut basis = Some(0.0);
+                    for token in split_value_tokens(value) {
+                        match token.parse::<f32>() {
+                            Ok(n) if n.is_finite() && nums.len() < 2 => {
+                                nums.push(n.clamp(0.0, 1000.0));
+                            }
+                            _ => {
+                                basis = parse_box_length(&token, em, ctx, ctx.page_width)
+                                    .map(|px| px.max(0.0));
+                            }
+                        }
                     }
+                    (
+                        nums.first().copied().unwrap_or(1.0),
+                        nums.get(1).copied().unwrap_or(1.0),
+                        basis,
+                    )
                 }
-                if let Some(&g) = nums.first() {
-                    style.flex_grow = g.clamp(0.0, 1000.0);
-                }
-                if let Some(&sh) = nums.get(1) {
-                    style.flex_shrink = sh.clamp(0.0, 1000.0);
-                }
-                if nums.len() == 1 && style.flex_basis.is_none() {
-                    // `flex: 1` means basis 0%.
-                    style.flex_basis = Some(0.0);
-                }
-            }
+            };
+            style.flex_grow = grow;
+            style.flex_shrink = shrink;
+            style.flex_basis = basis;
         }
         "order" => {
             if let Ok(n) = v.parse::<i32>() {
@@ -6142,6 +6243,7 @@ fn apply_flex_grid_declaration(
             style.grid_template_rows = parse_tracks(v, em, ctx);
         }
         "grid-column" => {
+            style.grid_column_span = 1;
             let parts: Vec<&str> = v.split('/').collect();
             style.grid_column_start = parts.first().and_then(|p| p.trim().parse().ok());
             style.grid_column_end = parts.get(1).and_then(|p| p.trim().parse().ok());
@@ -6162,6 +6264,7 @@ fn apply_flex_grid_declaration(
             }
         }
         "grid-row" => {
+            style.grid_row_span = 1;
             let parts: Vec<&str> = v.split('/').collect();
             style.grid_row_start = parts.first().and_then(|p| p.trim().parse().ok());
             style.grid_row_end = parts.get(1).and_then(|p| p.trim().parse().ok());
@@ -6227,25 +6330,36 @@ fn apply_flex_grid_declaration(
                 .take(64)
                 .collect();
         }
-        "grid-template" => {
-            // "areas" rows / columns shorthand: take the
-            // column track list after '/', area rows before.
-            if let Some((areas, cols)) = v.split_once('/') {
-                style.grid_template_columns = parse_tracks(cols, em, ctx);
-                style.grid_template_areas = split_value_tokens(areas)
-                    .into_iter()
-                    .filter(|t| t.starts_with('"') || t.starts_with('\''))
-                    .map(|row| {
-                        row.trim_matches(['"', '\''])
-                            .split_whitespace()
-                            .map(|c| c.to_string())
-                            .collect()
-                    })
-                    .take(64)
-                    .collect();
-            } else {
-                style.grid_template_rows = parse_tracks(v, em, ctx);
+        // `grid` は、`grid-template` と同じ書き方だけを読む。
+        // `grid` の `auto-flow` の書き方は読まないが、書いていない `grid-template-*` は戻す。
+        "grid" if v.contains("auto-flow") => {
+            style.grid_template_areas = Vec::new();
+            style.grid_template_rows = Vec::new();
+            style.grid_template_columns = Vec::new();
+        }
+        "grid-template" | "grid" => {
+            // `<rows> / <columns>`。行の側には、領域の名前の行を書ける。書かなかった欄は空に戻る。
+            let (rows, columns) = v.split_once('/').map_or((v, ""), |(r, c)| (r, c));
+            let mut areas = Vec::new();
+            let mut tracks = Vec::new();
+            for token in split_value_tokens(rows) {
+                if token.starts_with('"') || token.starts_with('\'') {
+                    if areas.len() < 64 {
+                        areas.push(
+                            token
+                                .trim_matches(['"', '\''])
+                                .split_whitespace()
+                                .map(|c| c.to_string())
+                                .collect(),
+                        );
+                    }
+                } else {
+                    tracks.push(token);
+                }
             }
+            style.grid_template_areas = areas;
+            style.grid_template_rows = parse_tracks(&tracks.join(" "), em, ctx);
+            style.grid_template_columns = parse_tracks(columns, em, ctx);
         }
         "grid-column-start" => {
             style.grid_column_start = v.trim().parse().ok();
@@ -6289,32 +6403,32 @@ fn apply_list_table_declaration(
                 {
                     trimmed.to_string()
                 } else {
-                    trimmed.to_ascii_lowercase()
+                    marker_type_name(trimmed)
                 },
             );
         }
         "list-style" => {
-            for token in v.split_whitespace() {
+            // <type> || <position> || <image>。書かなかった欄は初期値（`disc`・`outside`・`none`）に戻る。
+            let mut kind = None;
+            let mut none = false;
+            style.list_style_position = ListStylePosition::Outside;
+            style.list_style_image = None;
+            for token in split_value_tokens(v) {
                 let t = token.to_ascii_lowercase();
-                if matches!(
-                    t.as_str(),
-                    "none"
-                        | "disc"
-                        | "circle"
-                        | "square"
-                        | "decimal"
-                        | "decimal-leading-zero"
-                        | "lower-alpha"
-                        | "upper-alpha"
-                        | "lower-roman"
-                        | "upper-roman"
-                        | "cjk-ideographic"
-                        | "hiragana"
-                        | "katakana"
-                ) {
-                    style.list_style_type = Some(t);
+                if t == "inside" || t == "outside" {
+                    style.list_style_position = ListStylePosition::parse(&t);
+                } else if t == "none" {
+                    none = true;
+                } else if t.starts_with("url(") {
+                    style.list_style_image = extract_url(&token);
+                } else if t.starts_with(['"', '\'']) || t.starts_with("symbols(") {
+                    kind = Some(token);
+                } else {
+                    kind = Some(marker_type_name(&token));
                 }
             }
+            let fallback = if none { "none" } else { "disc" };
+            style.list_style_type = Some(kind.unwrap_or_else(|| fallback.to_string()));
         }
         "caption-side" => style.caption_side = CaptionSide::parse(&v.to_ascii_lowercase()),
         "empty-cells" => style.empty_cells = EmptyCells::parse(&v.to_ascii_lowercase()),
@@ -8870,6 +8984,81 @@ fn eval_media_feature(feature: &str, ctx: &ResolveContext) -> bool {
 /// triangle/sesame`, a quoted string, or `none`. Returns the
 /// mark (None for `none`) and the unconsumed tail (for the
 /// shorthand's colour part).
+/// `list-style-type` の名前。決まった名前は大文字小文字を区別せず小文字にし、
+/// `@counter-style` の名前は書いたまま持つ。
+fn marker_type_name(name: &str) -> String {
+    const BUILT_IN: [&str; 21] = [
+        "none",
+        "disc",
+        "circle",
+        "square",
+        "decimal",
+        "decimal-leading-zero",
+        "lower-alpha",
+        "lower-latin",
+        "upper-alpha",
+        "upper-latin",
+        "lower-roman",
+        "upper-roman",
+        "hiragana",
+        "hiragana-iroha",
+        "katakana",
+        "katakana-iroha",
+        "cjk-decimal",
+        "cjk-ideographic",
+        "inherit",
+        "initial",
+        "unset",
+    ];
+    let lower = name.to_ascii_lowercase();
+    if BUILT_IN.contains(&lower.as_str()) {
+        lower
+    } else {
+        name.to_string()
+    }
+}
+
+/// `border-image-slice` の初期値（各辺の 3 分の 1）。
+const INITIAL_BORDER_IMAGE_SLICE: [f32; 4] = [0.333, 0.333, 0.333, 0.333];
+
+/// `font-stretch` の名前の値（%）。
+fn font_stretch_keyword(v: &str) -> Option<f32> {
+    Some(match v {
+        "ultra-condensed" => 50.0,
+        "extra-condensed" => 62.5,
+        "condensed" => 75.0,
+        "semi-condensed" => 87.5,
+        "normal" => 100.0,
+        "semi-expanded" => 112.5,
+        "expanded" => 125.0,
+        "extra-expanded" => 150.0,
+        "ultra-expanded" => 200.0,
+        _ => return None,
+    })
+}
+
+/// `/` を 1 つの語にする（括弧と引用符の中は、そのまま）。
+fn spaced_slashes(v: &str) -> String {
+    let mut out = String::with_capacity(v.len() + 2);
+    let (mut depth, mut quote) = (0usize, None);
+    for c in v.chars() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            (None, '/') if depth == 0 => {
+                out.push_str(" / ");
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn parse_emphasis_style(v: &str) -> Option<(Option<String>, String)> {
     let v = v.trim();
     if v.eq_ignore_ascii_case("none") {
@@ -11087,6 +11276,196 @@ mod tests {
     }
 
     #[test]
+    fn text_decoration_resets_what_it_does_not_say() {
+        let style = style_with("text-decoration: underline dotted red 2px");
+        assert!(style.underline);
+        assert_eq!(style.decoration_style, Some(DecorationStyle::Dotted));
+        assert_eq!(style.decoration_color, Some([255, 0, 0, 255]));
+        assert_eq!(style.decoration_thickness, Some(2.0));
+        let style =
+            style_with("text-decoration: underline wavy red 2px; text-decoration: line-through");
+        assert_eq!((style.underline, style.line_through), (false, true));
+        assert_eq!(style.decoration_style, None);
+        assert_eq!(style.decoration_color, None);
+        assert_eq!(style.decoration_thickness, None);
+        let style = style_with("text-decoration: underline wavy red; text-decoration: none");
+        assert_eq!(style.decoration_style, None);
+        assert_eq!(style.decoration_color, None);
+        let style = style_with("text-decoration-line: underline; text-decoration-line: overline");
+        assert_eq!((style.underline, style.overline), (false, true));
+        let css = StyleSheet::parse(
+            "body { text-decoration: underline dashed } p { text-decoration: line-through }",
+        );
+        let style = css.resolve_path(&[elem("body", None), elem("p", None)], &ctx());
+        assert_eq!((style.underline, style.line_through), (true, true));
+        assert_eq!(style.decoration_style, Some(DecorationStyle::Dashed));
+    }
+
+    #[test]
+    fn font_shorthand_resets_what_it_does_not_say() {
+        let style = style_with(
+            "font-style: italic; font-weight: bold; line-height: 3; font-variant: small-caps; \
+             font-stretch: condensed; font: 20px serif",
+        );
+        assert!(!style.italic && !style.small_caps);
+        assert_eq!(style.font_weight, 400);
+        assert_eq!(style.line_height, None);
+        assert_eq!(style.font_stretch, 100.0);
+        let style = style_with("font: italic bolder condensed 20px/2 serif");
+        assert!(style.italic);
+        assert_eq!(style.font_weight, 700);
+        assert_eq!(style.font_stretch, 75.0);
+        assert_eq!(style.line_height, Some(LineHeight::Number(2.0)));
+    }
+
+    #[test]
+    fn background_shorthand_resets_what_it_does_not_say() {
+        let style =
+            style_with("background-color: red; background-image: url(a.png); background: none");
+        assert_eq!(style.background_color, None);
+        assert_eq!(style.background_image, None);
+        let style = style_with(
+            "background-repeat: no-repeat; background-size: cover; \
+             background-position: right bottom; background: url(b.png)",
+        );
+        let initial = style_with("");
+        assert_eq!(style.background_repeat, initial.background_repeat);
+        assert_eq!(style.background_size, initial.background_size);
+        assert_eq!(style.background_position, initial.background_position);
+        let style = style_with(
+            "background: url(a.png) no-repeat left top, url(b.png) repeat-x left bottom, red",
+        );
+        assert_eq!(style.background_image.as_deref(), Some("a.png"));
+        assert_eq!(style.background_position, (0.0, 0.0));
+        assert_eq!(
+            style.background_repeat,
+            BackgroundRepeat::parse("no-repeat")
+        );
+        assert_eq!(style.background_color, Some([255, 0, 0, 255]));
+        let style = style_with("background: url(b.png) right bottom / contain no-repeat");
+        assert_eq!(style.background_position, (1.0, 1.0));
+        assert_eq!(
+            style.background_repeat,
+            BackgroundRepeat::parse("no-repeat")
+        );
+        assert_eq!(
+            style.background_size,
+            Some(BackgroundSize::parse("contain"))
+        );
+    }
+
+    #[test]
+    fn list_style_shorthand_reads_type_position_and_image() {
+        let style = style_with("list-style-type: square; list-style: inside");
+        assert_eq!(style.list_style_type.as_deref(), Some("disc"));
+        assert_eq!(
+            style.list_style_position,
+            ListStylePosition::parse("inside")
+        );
+        let style = style_with("list-style: url(m.png) cjk-decimal");
+        assert!(style.list_style_image.is_some());
+        assert_eq!(style.list_style_type.as_deref(), Some("cjk-decimal"));
+        let style = style_with("list-style-image: url(m.png); list-style: none");
+        assert_eq!(style.list_style_image, None);
+        assert_eq!(style.list_style_type.as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn line_and_column_shorthands_reset_what_they_do_not_say() {
+        let style = style_with("outline-color: red; outline: 1px solid");
+        assert_eq!(style.outline_color, None);
+        let style = style_with("column-count: 3; columns: 10em");
+        assert_eq!(style.column_count, None);
+        let style = style_with("column-width: 10em; columns: 2");
+        assert_eq!(style.column_width, None);
+        let style = style_with("border-image: url(a.png) 30% round; border: 1px solid");
+        assert_eq!(style.border_image_source, None);
+        let style = style_with("text-align-last: right; text-align: center");
+        assert_eq!(style.text_align_last, None);
+        let style = style_with("gap: 10px 20px");
+        assert_eq!(style.column_gap, Some(20.0));
+        let style = style_with("text-emphasis: filled sesame; text-emphasis: red");
+        assert!(!style.text_emphasis);
+        let style = style_with("text-emphasis: red sesame");
+        assert!(style.text_emphasis);
+        assert_eq!(style.emphasis_color, Some([255, 0, 0, 255]));
+        let style = style_with("font-variant-numeric: oldstyle-nums; font-variant: small-caps");
+        assert!(style.small_caps && style.font_variant_numeric.is_empty());
+    }
+
+    #[test]
+    fn flex_and_grid_shorthands_reset_what_they_do_not_say() {
+        let flex = |s: &ComputedStyle| (s.flex_grow, s.flex_shrink, s.flex_basis);
+        assert_eq!(flex(&style_with("flex: auto")), (1.0, 1.0, None));
+        assert_eq!(flex(&style_with("flex: 10px")), (1.0, 1.0, Some(10.0)));
+        assert_eq!(
+            flex(&style_with("flex-basis: 100px; flex: 2")),
+            (2.0, 1.0, Some(0.0))
+        );
+        assert_eq!(flex(&style_with("flex: 2 3 0")), (2.0, 3.0, Some(0.0)));
+        assert_eq!(flex(&style_with("flex: 2; flex: none")), (0.0, 0.0, None));
+        let style = style_with("flex-direction: column; flex-wrap: wrap; flex-flow: wrap");
+        assert_eq!(style.flex_direction, FlexDirection::Row);
+        let style = style_with("flex-wrap: wrap; flex-flow: column");
+        assert!(!style.flex_wrap);
+        let style = style_with("grid-column: 1 / 4; grid-column: 2");
+        assert_eq!(
+            (
+                style.grid_column_start,
+                style.grid_column_end,
+                style.grid_column_span
+            ),
+            (Some(2), None, 1)
+        );
+        let style = style_with("grid-template-areas: \"a\"; grid-template: 10px 20px / 30px");
+        assert_eq!(style.grid_template_rows.len(), 2);
+        assert_eq!(style.grid_template_columns.len(), 1);
+        assert!(style.grid_template_areas.is_empty());
+        let style = style_with("grid: 10px 20px / 1fr 2fr");
+        assert_eq!(style.grid_template_rows.len(), 2);
+        assert_eq!(style.grid_template_columns.len(), 2);
+    }
+
+    #[test]
+    fn grid_with_auto_flow_drops_the_template_written_before() {
+        let style = style_with("grid-template: 10px 20px / 30px; grid: auto-flow / 1fr");
+        assert!(style.grid_template_rows.is_empty());
+        assert!(style.grid_template_columns.is_empty());
+    }
+
+    #[test]
+    fn text_decoration_of_a_child_keeps_the_lines_of_its_ancestors() {
+        let css = StyleSheet::parse(
+            "body { text-decoration: underline wavy red 3px } \
+             p { text-decoration: none } span { text-decoration: line-through }",
+        );
+        for tag in ["p", "span"] {
+            let style = css.resolve_path(&[elem("body", None), elem(tag, None)], &ctx());
+            assert!(style.underline, "{tag}");
+            assert_eq!(style.line_through, tag == "span");
+            assert_eq!(style.decoration_style, Some(DecorationStyle::parse("wavy")));
+            assert_eq!(style.decoration_color, parse_color("red"));
+            assert_eq!(style.decoration_thickness, Some(3.0));
+        }
+    }
+
+    #[test]
+    fn list_style_keeps_the_case_of_a_counter_style_name() {
+        let style = style_with("list-style: inside MyMarks");
+        assert_eq!(style.list_style_type.as_deref(), Some("MyMarks"));
+        let style = style_with("list-style-type: MyMarks");
+        assert_eq!(style.list_style_type.as_deref(), Some("MyMarks"));
+        let style = style_with("list-style: Upper-Roman");
+        assert_eq!(style.list_style_type.as_deref(), Some("upper-roman"));
+        let style = style_with("list-style: none inside");
+        assert_eq!(style.list_style_type.as_deref(), Some("none"));
+        assert_eq!(
+            style.list_style_position,
+            ListStylePosition::parse("inside")
+        );
+    }
+
+    #[test]
     fn border_shorthands_keep_the_line_style() {
         use LineStyle::{Dashed, Dotted, Double, Solid};
         assert_eq!(
@@ -11418,13 +11797,10 @@ mod tests {
                 height: None,
             })
         );
-        // 一括指定の `/` の後ろは、小文字にせず最初の語だけを読む。
+        // 一括指定の `/` の後ろも、キーワードは大文字小文字を区別しない。
         assert_eq!(
             style_with("background: url(a.png) center / COVER;").background_size,
-            Some(BackgroundSize::Explicit {
-                width: None,
-                height: None,
-            })
+            Some(BackgroundSize::Cover)
         );
     }
 

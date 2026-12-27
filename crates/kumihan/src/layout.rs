@@ -54,6 +54,8 @@ mod boxtree;
 mod ceilings_tests;
 #[cfg(test)]
 mod color_scheme_tests;
+#[cfg(test)]
+mod column_rule_tests;
 mod east_asian_width;
 #[cfg(test)]
 mod element_language_tests;
@@ -1002,10 +1004,10 @@ enum Segment {
         table_row: bool,
         /// `clear`: start below matching floats.
         clear: Clear,
-        /// Multi-column spec (count, width, gap) from the nearest
-        /// ancestor that sets it. Horizontal: side-by-side columns;
-        /// vertical: stacked tiers (上段・下段).
-        columns: Option<(Option<usize>, Option<f32>, Option<f32>)>,
+        /// Multi-column spec from the nearest ancestor that sets it.
+        /// Horizontal: side-by-side columns; vertical: stacked tiers
+        /// (上段・下段).
+        columns: Option<Box<MultiColumn>>,
         /// Inline-start indent applied to every line
         /// (`margin-inline-start`); with `text-indent` this
         /// makes a hanging indent （折り返し字下げ）.
@@ -7652,7 +7654,7 @@ fn chapter_segments(
                 block_border = line_border(&st);
             }
             if st.column_count.is_some() || st.column_width.is_some() {
-                block_columns = Some((st.column_count, st.column_width, st.column_gap));
+                block_columns = Some(Box::new(MultiColumn::of(&st)));
             }
             if st.border_radius > 0.0 {
                 block_radius = st.border_radius;
@@ -7848,7 +7850,7 @@ fn chapter_segments(
                     columns: if block_style.column_span_all {
                         None
                     } else {
-                        block_columns
+                        block_columns.clone()
                     },
                     hanging: block_style.inline_start_indent,
                     block_before: if flushed == 0 {
@@ -13099,6 +13101,42 @@ fn merged_box_keeps_transform(a: Option<&ComputedStyle>, b: Option<&ComputedStyl
     })
 }
 
+/// 段組みの指定。段を持つ箱の指定を、中の段落へ持ち運ぶ。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MultiColumn {
+    count: Option<usize>,
+    width: Option<f32>,
+    gap: Option<f32>,
+    /// `column-rule`。段を持つ箱に余白や枠が無くても引けるように、ここで持つ。
+    rule: Option<ColumnRule>,
+}
+
+/// 段の間の線。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ColumnRule {
+    width: f32,
+    color: [u8; 4],
+    line: LineStyle,
+}
+
+impl MultiColumn {
+    fn of(style: &ComputedStyle) -> Self {
+        Self {
+            count: style.column_count,
+            width: style.column_width,
+            gap: style.column_gap,
+            rule: style
+                .column_rule
+                .filter(|rule| rule.0 > 0.0)
+                .map(|(width, color)| ColumnRule {
+                    width,
+                    color: color.unwrap_or(style.color),
+                    line: style.column_rule_style.unwrap_or(LineStyle::Solid),
+                }),
+        }
+    }
+}
+
 /// Merge consecutive text segments that share one multi-column
 /// spec (same container, same chapter, same box) into a single
 /// segment, so columns flow across paragraph boundaries instead
@@ -15975,7 +16013,10 @@ fn layout_chapters_inner(
                 let (pad_is, pad_ie, pad_cs, pad_ce) = style_ref
                     .map(|st| box_insets(st, vertical))
                     .unwrap_or((0.0, 0.0, 0.0, 0.0));
-                let multicol = columns.and_then(|(count, width, gap)| {
+                let multicol = columns.as_deref().and_then(|&spec| {
+                    let MultiColumn {
+                        count, width, gap, ..
+                    } = spec;
                     let gap = gap
                         .unwrap_or(settings.font_size)
                         .clamp(0.0, flow_len.max(0.0));
@@ -16137,13 +16178,8 @@ fn layout_chapters_inner(
                             col_height = col_height.max(cross - cursor);
                         }
                         // `column-rule`: a line in each gutter.
-                        if let Some((rule_w, rule_color)) = style_ref
-                            .and_then(|st| st.column_rule)
-                            .filter(|rule| rule.0 > 0.0)
-                        {
-                            let color = rule_color.unwrap_or_else(|| {
-                                style_ref.map(|st| st.color).unwrap_or([0, 0, 0, 255])
-                            });
+                        if let Some(column_rule) = columns.as_deref().and_then(|spec| spec.rule) {
+                            let rule_w = column_rule.width;
                             for col in 1..n {
                                 let (x, y, w, h) = if vertical {
                                     (
@@ -16164,17 +16200,14 @@ fn layout_chapters_inner(
                                         col_height,
                                     )
                                 };
-                                let line = style_ref
-                                    .and_then(|st| st.column_rule_style)
-                                    .unwrap_or(LineStyle::Solid);
                                 // 段の間の線は、上か左の辺として明暗を付ける。
                                 let side = if vertical { 0 } else { 3 };
                                 for mut rule in line_parts(
                                     (x, y, w, h),
                                     vertical,
                                     rule_w,
-                                    line,
-                                    round_border::shades(line, side, color),
+                                    column_rule.line,
+                                    round_border::shades(column_rule.line, side, column_rule.color),
                                     false,
                                 )
                                 .into_iter()
