@@ -7560,6 +7560,8 @@ struct StyleCache {
     /// ルビの中の要素のために値を変えて作った指定。鍵は、写す前の指定の番地と、変えた値。
     /// 写す前の指定を一緒に持つので、番地が別の指定に使われることは無い。
     copies: HashMap<(usize, Changed), (std::rc::Rc<ComputedStyle>, std::rc::Rc<ComputedStyle>)>,
+    /// 直前に引いた、`ruby` の直下の要素。（`ruby` の節の代表、要素の節の代表）。
+    last_child: Option<(u32, u32)>,
     /// ルビの中で使う、指定ごとの整形と塗りの指定。鍵は指定の番地。
     looks: HashMap<(usize, bool), (std::rc::Rc<ComputedStyle>, RunStyle)>,
     /// 要素の完全な比べ（`==`）をした回数。比べる数が要素の数の 2 乗にならないことをテストが数える。
@@ -7644,6 +7646,7 @@ impl StyleCache {
             state: std::hash::RandomState::new(),
             copies: HashMap::new(),
             looks: HashMap::new(),
+            last_child: None,
             #[cfg(test)]
             compares: 0,
             #[cfg(test)]
@@ -7654,6 +7657,43 @@ impl StyleCache {
     /// 引いたことのある行の節の番号。
     fn node_of(&self, row: ElemId) -> u32 {
         self.row_node.get(row.index()).copied().unwrap_or(u32::MAX)
+    }
+
+    /// `ruby` の直下の `row` が、直前に [`Self::remember_child`] で覚えた要素と、位置を除いて同じ形
+    /// なら、節を作って同じ指定を返す。分け合う条件は `alike` と同じで、hash を作らない。
+    /// 呼ぶ側は、位置を見る指定が無いことを確かめる。
+    fn like_last_child(
+        &mut self,
+        table: &ElemTable,
+        ruby: ElemId,
+        row: ElemId,
+    ) -> Option<std::rc::Rc<ComputedStyle>> {
+        let (class, same) = self.last_child?;
+        let parent = self.node_of(ruby);
+        if parent == u32::MAX || self.node_of(row) != u32::MAX || self.class_of(parent) != class {
+            return None;
+        }
+        let node = &self.nodes[same as usize];
+        if !table.get(node.1).eq_apart_from_position(table.get(row)) {
+            return None;
+        }
+        let style = std::rc::Rc::clone(&node.2);
+        let id = self.nodes.len() as u32;
+        self.class.push(same);
+        self.nodes.push((parent, row, std::rc::Rc::clone(&style)));
+        if self.row_node.len() <= row.index() {
+            self.row_node
+                .resize(table.len().max(row.index() + 1), u32::MAX);
+        }
+        self.row_node[row.index()] = id;
+        Some(style)
+    }
+
+    fn remember_child(&mut self, ruby: ElemId, row: ElemId) {
+        let (parent, node) = (self.node_of(ruby), self.node_of(row));
+        if parent != u32::MAX && node != u32::MAX {
+            self.last_child = Some((self.class_of(parent), self.class_of(node)));
+        }
     }
 
     /// `parent` の下の、行 `row` の要素の節を返す。無ければ `make` で作る。
@@ -8143,10 +8183,24 @@ fn resolve_in_ruby(
     ruby: ElemId,
     ruby_opacity: f32,
 ) -> std::rc::Rc<ComputedStyle> {
-    let style = resolve_cached(cache, table, css, resolve_ctx, root_default, leaf);
     if leaf == ruby {
-        return style;
+        return resolve_cached(cache, table, css, resolve_ctx, root_default, leaf);
     }
+    // `ruby` の直下の要素（`rt` など）は、直前に引いた同じ形の要素があれば、hash を作らずに分け合う。
+    let direct = css.selector_relations().position_free() && table.parent(leaf) == Some(ruby);
+    let style = match direct
+        .then(|| cache.like_last_child(table, ruby, leaf))
+        .flatten()
+    {
+        Some(style) => style,
+        None => {
+            let style = resolve_cached(cache, table, css, resolve_ctx, root_default, leaf);
+            if direct {
+                cache.remember_child(ruby, leaf);
+            }
+            style
+        }
+    };
     let mut opacity = ruby_opacity * style.opacity;
     let mut at = leaf;
     while let Some(parent) = table.parent(at).filter(|&parent| parent != ruby) {
@@ -8173,9 +8227,6 @@ fn resolve_cached(
             return std::rc::Rc::clone(&cache.nodes[node as usize].2);
         }
     }
-    let chain = table.chain(leaf);
-    let rows = chain.ids();
-    let refs = chain.refs();
     let position_free = css.selector_relations().position_free();
     // 親の行を引いてあれば、親の節から 1 段だけ引く。鎖は、スタイルを解くときにだけ作る。
     let parent_node = table.parent(leaf).map(|row| cache.node_of(row));
@@ -8186,6 +8237,9 @@ fn resolve_cached(
         });
         return std::rc::Rc::clone(&cache.nodes[node as usize].2);
     }
+    let chain = table.chain(leaf);
+    let rows = chain.ids();
+    let refs = chain.refs();
     let mut parent_id = u32::MAX;
     let mut style = std::rc::Rc::clone(root_default);
     for depth in 1..=rows.len() {

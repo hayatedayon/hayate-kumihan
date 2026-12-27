@@ -470,6 +470,24 @@ impl Reading {
         if self.pending.is_empty() {
             return;
         }
+        // 空白が無く、文脈が 1 つの区間（ほとんどの読み）は、そのまま足す。
+        if let [(0, ctx)] = self.pending_runs.as_slice() {
+            if !self.pending.bytes().any(|b| b.is_ascii_whitespace()) {
+                if self.runs.last().is_none_or(|last| &last.ctx != ctx) {
+                    self.runs.reserve_exact(1);
+                    self.runs.push(BaseRun {
+                        start: self.done_chars,
+                        ctx: ctx.clone(),
+                    });
+                }
+                self.done.reserve_exact(self.pending.len());
+                self.done.push_str(&self.pending);
+                self.done_chars += self.pending.chars().count();
+                self.pending.clear();
+                self.pending_runs.clear();
+                return;
+            }
+        }
         let mut carry = Carry::LINE_START;
         let mut chars: Vec<(char, usize)> = Vec::new();
         for run in whitespace::process(&self.pending, Mode::Collapse, 0, &mut carry, Next::LineEnd)
