@@ -1207,7 +1207,7 @@ mod tests {
             </ol></li>
             </ol></nav>
             </body></html>"#;
-        let entries = parse_nav(nav);
+        let entries = parse_nav_document(nav).toc;
         assert_eq!(
             entries,
             vec![

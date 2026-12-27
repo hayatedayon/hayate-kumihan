@@ -2230,7 +2230,7 @@ pub(crate) fn percent_decode(s: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 cfg_xml! {
 
@@ -2270,17 +2270,17 @@ pub(crate) fn resolve_toc(
     raw.into_iter()
         .map(|(label, href, level, epub_type)| {
             let (path_part, fragment) = match href.split_once('#') {
-                Some((p, f)) => (p.to_string(), Some(percent_decode(f))),
-                None => (href.clone(), None),
+                Some((p, f)) => (p, Some(percent_decode(f))),
+                None => (href.as_str(), None),
             };
-            let resolved = match url_scheme(&path_part) {
+            let resolved = match url_scheme(path_part) {
                 // Allowed external schemes pass through raw;
                 // dangerous ones (javascript:, file:, data:, ...)
                 // are dropped to an empty href.
-                Some(scheme) if scheme_allowed(&scheme) => path_part,
+                Some(scheme) if scheme_allowed(&scheme) => path_part.to_string(),
                 Some(_) => String::new(),
                 None if path_part.is_empty() => base_path.to_string(),
-                None => resolve(base_path, &path_part),
+                None => resolve(base_path, path_part),
             };
             let chapter_index = chapter_indices.get(resolved.as_str()).copied();
             let char_offset = match (chapter_index, &fragment) {
@@ -2410,5 +2410,30 @@ mod toc_resolution_tests {
         let entries = super::resolve_toc(raw.to_vec(), "", &hrefs, &mut |_, _| None);
         let found: Vec<_> = entries.iter().map(|e| e.chapter_index).collect();
         assert_eq!(found, [Some(1), Some(0), None]);
+    }
+
+    #[test]
+    fn hrefs_resolve_to_the_same_path_and_fragment() {
+        let cases = [
+            ("a.xhtml", "OEBPS/a.xhtml", None),
+            ("a.xhtml#s%E3%81%82", "OEBPS/a.xhtml", Some("sあ")),
+            ("#top", "OEBPS/nav.xhtml", Some("top")),
+            ("", "OEBPS/nav.xhtml", None),
+            (
+                "https://example.com/x#y",
+                "https://example.com/x",
+                Some("y"),
+            ),
+            ("javascript:alert(1)", "", None),
+            ("a.xhtml#%ff", "OEBPS/a.xhtml", Some("\u{fffd}")),
+        ];
+        let raw = cases
+            .map(|(href, _, _)| (String::new(), href.to_string(), 0, None))
+            .to_vec();
+        let entries = super::resolve_toc(raw, "OEBPS/nav.xhtml", &[], &mut |_, _| None);
+        for (entry, (href, path, fragment)) in entries.iter().zip(cases) {
+            assert_eq!(entry.href, path, "{href}");
+            assert_eq!(entry.fragment.as_deref(), fragment, "{href}");
+        }
     }
 }

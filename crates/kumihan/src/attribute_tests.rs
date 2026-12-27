@@ -191,9 +191,10 @@ fn a_value_is_decoded_once() {
 #[cfg(feature = "epub")]
 #[test]
 fn a_value_in_the_table_of_contents_is_decoded_once() {
-    let entries = crate::package::parse_nav(
+    let entries = crate::package::parse_nav_document(
         r#"<nav epub:type="toc"><ol><li><a href="c.xhtml?a=&amp;amp;b">章</a></li></ol></nav>"#,
-    );
+    )
+    .toc;
     assert_eq!(entries[0].1, "c.xhtml?a=&amp;b");
     let entries = crate::package::parse_ncx(
         r#"<navMap><navPoint><navLabel><text>章</text></navLabel><content src="c.xhtml?a=&amp;amp;b"/></navPoint></navMap>"#,

@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use crate::package::{parse_nav, parse_nav_typed, parse_ncx};
+use crate::package::{parse_nav_document, parse_ncx};
 
 type Entries = Vec<(String, String, usize, Option<String>)>;
 
@@ -79,9 +79,12 @@ fn the_table_of_contents_reading_does_not_change() {
             "<?xml version=\"1.0\"?><html xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>t</title></head><body>{body}</body></html>"
         );
         actual.push_str(&format!("## nav {name}\n"));
-        lines(&mut actual, &parse_nav(&nav));
-        for kind in ["landmarks", "page-list"] {
-            let entries = parse_nav_typed(&nav, kind);
+        let lists = parse_nav_document(&nav);
+        lines(&mut actual, &lists.toc);
+        for (kind, entries) in [
+            ("landmarks", lists.landmarks),
+            ("page-list", lists.page_list),
+        ] {
             if !entries.is_empty() {
                 actual.push_str(&format!(" {kind}\n"));
                 lines(&mut actual, &entries);
@@ -125,8 +128,7 @@ fn a_table_of_contents_of_broken_tags_is_read_in_proportion_to_its_length() {
     ] {
         let src = piece.repeat(2_000);
         crate::html::take_scanned();
-        parse_nav(&src);
-        parse_nav_typed(&src, "landmarks");
+        parse_nav_document(&src);
         parse_ncx(&src);
         let work = crate::html::take_scanned();
         assert!(work <= 30 * src.len(), "{piece}: {work}");

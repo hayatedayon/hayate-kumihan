@@ -449,21 +449,30 @@ pub(crate) fn parse_viewport(value: &str) -> Option<(u32, u32)> {
 
 type TocEntries = Vec<(String, String, usize, Option<String>)>;
 
-/// Parse an EPUB 3 nav document: the `epub:type="toc"` nav (or the
-/// first nav, or the whole document), nested `ol`/`li`/`a`.
-/// Returns (label, href, level, epub:type).
-pub(crate) fn parse_nav(xhtml: &str) -> TocEntries {
-    // 本文と同じ下ごしらえと区切り方で読む。
-    let cleaned = prepare(xhtml);
-    nav_entries_of(&cleaned, |tag| has_epub_type(tag, "toc"))
-        .or_else(|| nav_entries_of(&cleaned, |_| true))
-        .unwrap_or_else(|| list_entries(&mut Nodes::new(&cleaned), false))
+/// The lists of an EPUB 3 nav document. Entries are (label, href, level, epub:type).
+pub(crate) struct NavDocument {
+    /// The `epub:type="toc"` nav (or the first nav, or the whole document),
+    /// nested `ol`/`li`/`a`.
+    pub(crate) toc: TocEntries,
+    /// The `landmarks` nav; empty when there is none.
+    pub(crate) landmarks: TocEntries,
+    /// The `page-list` nav; empty when there is none.
+    pub(crate) page_list: TocEntries,
 }
 
-/// Parse a typed nav (`landmarks` / `page-list`); empty when the
-/// nav document has no such section.
-pub(crate) fn parse_nav_typed(xhtml: &str, kind: &str) -> TocEntries {
-    nav_entries_of(&prepare(xhtml), |tag| has_epub_type(tag, kind)).unwrap_or_default()
+/// Parse an EPUB 3 nav document.
+pub(crate) fn parse_nav_document(xhtml: &str) -> NavDocument {
+    // 本文と同じ下ごしらえと区切り方で読む。下ごしらえは 3 つの読みで 1 回。
+    let cleaned = prepare(xhtml);
+    let typed =
+        |kind: &str| nav_entries_of(&cleaned, |tag| has_epub_type(tag, kind)).unwrap_or_default();
+    NavDocument {
+        toc: nav_entries_of(&cleaned, |tag| has_epub_type(tag, "toc"))
+            .or_else(|| nav_entries_of(&cleaned, |_| true))
+            .unwrap_or_else(|| list_entries(&mut Nodes::new(&cleaned), false)),
+        landmarks: typed("landmarks"),
+        page_list: typed("page-list"),
+    }
 }
 
 fn has_epub_type(tag: &str, kind: &str) -> bool {
@@ -1209,9 +1218,10 @@ pub(crate) fn read_toc_source<R: Read + Seek>(
         source.toc_base = resolve(opf_path, &item.href);
         source.nav_base = source.toc_base.clone();
         if let Ok(nav) = read_entry(zip, &source.toc_base) {
-            source.toc = parse_nav(&nav);
-            source.landmarks = parse_nav_typed(&nav, "landmarks");
-            source.page_list = parse_nav_typed(&nav, "page-list");
+            let lists = parse_nav_document(&nav);
+            source.toc = lists.toc;
+            source.landmarks = lists.landmarks;
+            source.page_list = lists.page_list;
         } else {
             failed = Some(source.toc_base.clone());
         }
