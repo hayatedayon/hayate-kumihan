@@ -1366,7 +1366,7 @@ mod tests {
             .inlines
             .iter()
             .filter_map(|i| match i {
-                Inline::Ruby { base, rt, .. } => Some((base.as_str(), rt.as_str())),
+                Inline::Ruby { base, rt, .. } => Some((base.as_str(), &**rt)),
                 _ => None,
             })
             .collect();

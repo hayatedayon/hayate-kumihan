@@ -1332,9 +1332,10 @@ pub struct LayoutSettings {
     /// `line-height` of every element, [`LinePitchMode::Base`] keeps their
     /// proportions.
     pub line_pitch_mode: LinePitchMode,
-    /// Ruby font size as a fraction of the base size.
+    /// Size of ruby readings. 0.5 keeps the size the book gives them.
     ///
-    /// Against the book's CSS: always overrides; the `font-size` the book gives ruby readings is not read.
+    /// Against the book's CSS: multiplies the `font-size` of `rt` (half of the base size unless
+    /// the book says otherwise) by `ruby_scale / 0.5`. There is no minimum size.
     pub ruby_scale: f32,
     /// Show ruby readings. False hides them (base text only),
     /// for readers who do not want furigana.

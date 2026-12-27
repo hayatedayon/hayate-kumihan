@@ -77,7 +77,7 @@ pub(super) struct Open {
     /// 中身の始まりの項目の番号。
     from: usize,
     /// 割注の行の字の大きさを、中の本文の字の大きさから出す倍率。
-    scale: f32,
+    pub(super) scale: f32,
     /// 親の行の字の大きさ（2 行を合わせた幅）。
     size: f32,
     outer: Outer,

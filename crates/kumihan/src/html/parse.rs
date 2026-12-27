@@ -285,11 +285,14 @@ impl OpenRuby {
     fn push_base(&mut self, current: &mut Vec<Inline>, mark_empty: bool) {
         let base = std::mem::take(&mut self.base);
         self.base_chars = 0;
-        // `<br>` は、区切りの中でも改行の行内にする。
+        // `<br>` は、区切りの中でも改行の行内にする。字の番号は増える順なので、親の字は 1 回だけたどる。
+        let mut chars = base.char_indices();
+        let mut passed = 0;
         let breaks: Vec<(usize, ElemId)> = std::mem::take(&mut self.breaks)
             .into_iter()
             .map(|(at, elem)| {
-                let byte = base.char_indices().nth(at).map_or(base.len(), |c| c.0);
+                let byte = chars.nth(at - passed).map_or(base.len(), |c| c.0);
+                passed = at + 1;
                 (byte, elem)
             })
             .collect();
@@ -538,11 +541,12 @@ fn close_ruby(
             open.push_base(current, mark_empty);
             continue;
         }
-        let runs = RubyRuns::new(RubyDivisions {
+        let divisions = RubyDivisions {
             base: open.take_base_runs(),
             rt: rt_runs,
             breaks: std::mem::take(&mut open.breaks),
-        });
+        };
+        let runs = RubyRuns::new(divisions, open.ctx.link.as_deref());
         let OpenRuby {
             base,
             plain,
@@ -554,7 +558,7 @@ fn close_ruby(
         current.push(Inline::Ruby {
             base,
             plain,
-            rt,
+            rt: rt.into_boxed_str(),
             ctx,
             runs,
             char_offset: 0,
@@ -1391,11 +1395,12 @@ pub(super) fn parse_chapter_limited(
                                 });
                             }
                         } else {
-                            let runs = RubyRuns::new(RubyDivisions {
+                            let divisions = RubyDivisions {
                                 base: open.take_base_runs(),
                                 rt: rt_runs,
                                 breaks: std::mem::take(&mut open.breaks),
-                            });
+                            };
+                            let runs = RubyRuns::new(divisions, open.ctx.link.as_deref());
                             let OpenRuby {
                                 base,
                                 plain,
@@ -1407,7 +1412,7 @@ pub(super) fn parse_chapter_limited(
                             current.push(Inline::Ruby {
                                 plain,
                                 base,
-                                rt,
+                                rt: rt.into_boxed_str(),
                                 ctx,
                                 runs,
                                 char_offset: 0,

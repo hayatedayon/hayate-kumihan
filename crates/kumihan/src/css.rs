@@ -5102,7 +5102,9 @@ fn apply_text_style_declaration(
             }
         }
         "ruby-position" => {
-            style.ruby_under = v.to_ascii_lowercase().contains("under");
+            // `-webkit-ruby-position` の `after` は `under`、`before` は `over`。
+            let v = v.to_ascii_lowercase();
+            style.ruby_under = v.contains("under") || v.trim() == "after";
         }
         "text-emphasis" => {
             // Shorthand: <style> || <color>. 順はどちらでもよく、書かなかった欄は初期値に戻る。

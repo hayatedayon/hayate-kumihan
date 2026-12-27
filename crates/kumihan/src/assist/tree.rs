@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use super::ruby_reading_of;
+use super::{break_offsets, ruby_reading_of};
 use crate::anchor_table::{AnchorTable, Anchors};
 use crate::book::Book;
 use crate::css::own_lang_attr;
@@ -177,6 +177,20 @@ impl A11yTextUnit {
             A11yTextUnit::Utf8 => c.len_utf8(),
         }
     }
+}
+
+/// ルビの親の字の中の `br` の、本文の位置と要素。`from` はルビの本文の始まり。
+fn ruby_breaks(inline: &Inline, from: u32) -> Vec<(u32, ElemId)> {
+    let Inline::Ruby {
+        base, plain, runs, ..
+    } = inline
+    else {
+        return Vec::new();
+    };
+    break_offsets(base, plain, runs)
+        .into_iter()
+        .map(|(at, elem)| (from + at as u32, elem))
+        .collect()
 }
 
 /// The text below a node to hand to a screen reader: the text of its text and ruby nodes, in order.
@@ -1601,6 +1615,19 @@ impl Builder<'_> {
         }
     }
 
+    /// 字の節を足す。直前の字の節に続けられれば、伸ばす。
+    fn text_leaf(&mut self, from: u32, to: u32, inherited: Inherited, hidden: bool) {
+        if !self.join_text(from, to, inherited, hidden) {
+            self.leaf(
+                A11yRole::Text,
+                (from, to),
+                inherited,
+                hidden,
+                Rare::default(),
+            );
+        }
+    }
+
     /// ルビの節。親の字の全部が同じ節と印の中なら葉にする。途中で変わるなら、ルビを入れ物にして、
     /// 字の節（リンクの中の字は `Link` の下）を並べる。
     fn ruby(&mut self, inline: &Inline, range: TextRange) {
@@ -1614,8 +1641,10 @@ impl Builder<'_> {
             }
             return;
         }
-        // ほとんどのルビは、親の字の途中で要素が変わらない。区切りを集めずに葉にする。
-        if matches!(inline, Inline::Ruby { runs, .. } if runs.base().is_empty()) {
+        // ほとんどのルビは、親の字の途中で要素も行も変わらない。区切りを集めずに葉にする。
+        if matches!(inline, Inline::Ruby { runs, .. }
+            if runs.base().is_empty() && runs.breaks().is_empty())
+        {
             let id = inline.elem();
             let inherited = self.inherited(id);
             let shown = self.shown(inline);
@@ -1629,41 +1658,24 @@ impl Builder<'_> {
             self.leaf(A11yRole::Ruby, (from, to), inherited, hidden, rare);
             return;
         }
-        // 区切りごとの（範囲、節になる鎖、受け継ぐもの、隠れ）。落とす区切りと空の区切りは除く。
-        let mut parts: Vec<(u32, u32, Path, Inherited, bool)> = Vec::new();
+        // 区切りごとの（範囲、節になる鎖、受け継ぐもの、隠れ、改行か）。落とす区切りと空の区切りは
+        // 除く。親の字の中の `br` は、本文の `br` と同じ節にするので、字の区切りと分ける。
+        let mut parts: Vec<(u32, u32, Path, Inherited, bool, bool)> = Vec::new();
+        let breaks = ruby_breaks(inline, from);
+        let mut ahead = breaks.iter().copied().peekable();
         for piece in inline.pieces(range) {
             let (start, end) = (
                 piece.range.start().get() as u32,
                 piece.range.end().get() as u32,
             );
             let Some(ctx) = piece.ctx else { continue };
-            let inherited = self.inherited(ctx.elem);
-            let shown = match &mut self.styles {
-                Some(_) if self.replaced => Shown::Removed,
-                Some(styles) => styles.element(&self.tree.parsed.elems, ctx.elem),
-                None => Shown::Yes,
-            };
-            if start >= end {
-                continue;
+            let mut at = start;
+            while let Some((br, elem)) = ahead.next_if(|b| b.0 < end) {
+                self.ruby_part(&mut parts, (at, br), ctx.elem, ctx.elem);
+                self.ruby_part(&mut parts, (br, br + 1), elem, ctx.elem);
+                at = br + 1;
             }
-            if self.left_out(inherited, shown) {
-                self.drop_range(start, end);
-                continue;
-            }
-            let hidden = inherited.hidden || inherited.aria_hidden || shown != Shown::Yes;
-            self.path(ctx.elem);
-            let path = self.path_of.as_ref().expect("set by path").1.clone();
-            match parts.last_mut() {
-                Some(last)
-                    if last.1 == start
-                        && last.2 == path
-                        && last.3 == inherited
-                        && last.4 == hidden =>
-                {
-                    last.1 = end;
-                }
-                _ => parts.push((start, end, path, inherited, hidden)),
-            }
+            self.ruby_part(&mut parts, (at, end), ctx.elem, ctx.elem);
         }
         let Some(first) = parts.first() else { return };
         let common = parts.iter().fold(first.2.len(), |n, part| {
@@ -1682,7 +1694,7 @@ impl Builder<'_> {
         self.close_to(same);
         self.open_nodes(&outer, same, start);
         let rare = self.ruby_rare(inline, range);
-        if parts.len() == 1 && parts[0].2.len() == common {
+        if breaks.is_empty() && parts.len() == 1 && parts[0].2.len() == common {
             let (inherited, hidden) = (parts[0].3, parts[0].4);
             self.leaf(A11yRole::Ruby, (start, end), inherited, hidden, rare);
             return;
@@ -1704,7 +1716,7 @@ impl Builder<'_> {
             node: ruby as u32,
             last_child: NONE,
         });
-        for (start, end, path, inherited, hidden) in &parts {
+        for (start, end, path, inherited, hidden, br) in &parts {
             let same = self.open[depth + 1..]
                 .iter()
                 .zip(&path[common..])
@@ -1712,12 +1724,61 @@ impl Builder<'_> {
                 .count();
             self.close_to(depth + 1 + same);
             self.open_nodes(path, common + same, *start);
-            if !self.join_text(*start, *end, *inherited, *hidden) {
+            if *br {
                 let range = (*start, *end);
-                self.leaf(A11yRole::Text, range, *inherited, *hidden, Rare::default());
+                self.leaf(
+                    A11yRole::LineBreak,
+                    range,
+                    *inherited,
+                    *hidden,
+                    Rare::default(),
+                );
+            } else {
+                self.text_leaf(*start, *end, *inherited, *hidden);
             }
         }
         self.close_to(depth);
+    }
+
+    /// ルビの区切りを 1 つ `parts` に足す。`elem` は隠れと受け継ぐものを決める要素（字なら
+    /// その区切り、改行なら `br`）、`at` は節を置く鎖の要素。落とす区切りは、範囲を控える。
+    fn ruby_part(
+        &mut self,
+        parts: &mut Vec<(u32, u32, Path, Inherited, bool, bool)>,
+        (start, end): (u32, u32),
+        elem: ElemId,
+        at: ElemId,
+    ) {
+        if start >= end {
+            return;
+        }
+        let inherited = self.inherited(elem);
+        let shown = match &mut self.styles {
+            Some(_) if self.replaced => Shown::Removed,
+            Some(styles) => styles.element(&self.tree.parsed.elems, elem),
+            None => Shown::Yes,
+        };
+        if self.left_out(inherited, shown) {
+            self.drop_range(start, end);
+            return;
+        }
+        let hidden = inherited.hidden || inherited.aria_hidden || shown != Shown::Yes;
+        let br = elem != at;
+        self.path(at);
+        let path = self.path_of.as_ref().expect("set by path").1.clone();
+        match parts.last_mut() {
+            Some(last)
+                if !br
+                    && !last.5
+                    && last.1 == start
+                    && last.2 == path
+                    && last.3 == inherited
+                    && last.4 == hidden =>
+            {
+                last.1 = end;
+            }
+            _ => parts.push((start, end, path, inherited, hidden, br)),
+        }
     }
 
     /// いま開いている節の下に、葉を足す。
@@ -2717,6 +2778,28 @@ mod tests {
             .collect();
         assert_eq!(found, [A11yRole::Text, A11yRole::Image, A11yRole::Text]);
         assert!(accessibility_tree(&Book::default(), 0).is_none());
+    }
+
+    #[test]
+    fn a_break_in_the_base_of_ruby_is_a_line_break_node() {
+        for vertical in [false, true] {
+            let shown = tree_in(vertical, "<p>前<ruby>漢<br/>字<rt>かんじ</rt></ruby>後</p>");
+            assert_eq!(
+                shape(shown.root()),
+                "Document(Paragraph(Text:前 Ruby:漢\n字(Text:漢 LineBreak Text:字) Text:後))"
+            );
+            let ruby = shown.nodes().find(|n| n.role() == A11yRole::Ruby).unwrap();
+            assert_eq!(ruby.reading(), Some("かんじ"));
+            assert_eq!(ruby.visible_text().to_string(), "漢字");
+
+            let hidden = tree_in(
+                vertical,
+                "<p><ruby>漢<br hidden=\"\"/>字<rt>かんじ</rt></ruby></p>",
+            );
+            assert!(hidden.nodes().all(|n| n.role() != A11yRole::LineBreak));
+            let ruby = hidden.nodes().find(|n| n.role() == A11yRole::Ruby).unwrap();
+            assert_eq!(ruby.visible_text().to_string(), "漢字");
+        }
     }
 
     #[test]

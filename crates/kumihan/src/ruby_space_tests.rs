@@ -100,7 +100,7 @@ fn a_reading_has_no_white_space_from_the_source() {
             .iter()
             .flat_map(|b| &b.inlines)
             .filter_map(|inline| match inline {
-                Inline::Ruby { rt, .. } => Some(rt.clone()),
+                Inline::Ruby { rt, .. } => Some(rt.to_string()),
                 _ => None,
             })
             .collect()

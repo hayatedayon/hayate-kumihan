@@ -217,3 +217,20 @@ fn the_lists_of_links_and_notes_see_a_link_opened_inside_ruby() {
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert_eq!(notes[0].label, "注");
 }
+
+/// 読みの中だけにあるリンクは、読みの字を押すと開く。親の字はリンクにならない。
+#[test]
+fn a_link_only_in_the_reading_is_on_the_letters_of_the_reading() {
+    for vertical in [false, true] {
+        let page = lay(
+            &format!("<p><ruby>漢<rt><a href=\"#x\">かん</a></rt></ruby>だ</p>{TARGET}"),
+            vertical,
+        );
+        assert_eq!(link_on(&page, '漢'), None, "{vertical}");
+        for g in glyphs(&page).filter(|g| g.role() == GlyphRole::Annotation) {
+            let cell = g.cell();
+            let hit = page.link_at_point(cell.x + cell.width / 2.0, cell.y + cell.height / 2.0);
+            assert!(hit.is_some(), "{vertical} {}", g.source_char());
+        }
+    }
+}

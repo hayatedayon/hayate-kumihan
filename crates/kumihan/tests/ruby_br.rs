@@ -172,3 +172,86 @@ fn breaks_at_the_edges_and_in_a_row_are_kept() {
         }
     }
 }
+
+/// 親の字が `br` だけでも読みは捨てず、空の親の字に付けて改行の前の行に置く。
+#[test]
+fn a_reading_over_nothing_but_a_break_is_kept() {
+    for body in [
+        "<p>前<ruby><br/><rt>かん</rt></ruby>後</p>",
+        "<p>前<ruby><br/><br/><rt>かん</rt></ruby>後</p>",
+    ] {
+        for vertical in [false, true] {
+            let page = lay(body, vertical);
+            let reading: String = lines(&page, vertical, GlyphRole::Annotation)
+                .into_iter()
+                .map(|line| line.0)
+                .collect();
+            assert_eq!(reading, "かん", "{body} {vertical}");
+        }
+    }
+}
+
+/// `white-space: pre` でも、`br` は 1 回だけ行を改め、次の行の頭に改行の字形を残さない。
+#[test]
+fn a_break_in_preformatted_ruby_breaks_the_line_once() {
+    let pre = "<p style=\"white-space:pre\">前<ruby>漢<br/>字<rt>かんじ</rt></ruby>後</p>";
+    for vertical in [false, true] {
+        let cells = |body| -> Vec<(char, i32, i32)> {
+            glyphs(&lay(body, vertical))
+                .filter(|g| g.role() == GlyphRole::Base)
+                .map(|g| (g.source_char(), g.cell().x as i32, g.cell().y as i32))
+                .collect()
+        };
+        assert_eq!(cells(pre), cells(BODY), "{vertical}");
+    }
+}
+
+/// `display: none` の `br` は行を改めないが、本文の 1 字には数える。
+#[test]
+fn a_hidden_break_counts_a_character_without_breaking() {
+    let body = "<p>前<ruby>漢<br style=\"display:none\"/>字<rt>かんじ</rt></ruby>後</p>";
+    for vertical in [false, true] {
+        assert_eq!(
+            lines(&lay(body, vertical), vertical, GlyphRole::Base),
+            [("前漢字後".to_owned(), vec![0, 1, 3, 4])],
+            "{vertical}"
+        );
+    }
+}
+
+/// `br` のあるルビでも、読みの一覧の範囲の字は、親の字と同じ。
+#[test]
+fn the_range_of_a_reading_holds_its_base() {
+    let book = open(BODY, false);
+    let text: Vec<char> = chapter_plain_text(&book.chapters()[0]).chars().collect();
+    let reading = &ruby_readings(&book, 0)[0];
+    let range = reading.range.range();
+    let held: String = text[range.start().get()..range.end().get()]
+        .iter()
+        .collect();
+    assert_eq!(held, reading.base);
+    assert_eq!(reading.base, "漢\n字");
+}
+
+/// 入れ子のルビ・熟語のルビ・読みの中の `br` と重なっても、本文の位置は CFI と行き帰りできる。
+#[test]
+fn positions_in_ruby_with_breaks_go_to_cfi_and_back() {
+    for body in [
+        "<p>前<ruby><ruby>漢<br/><rt>かん</rt></ruby><br/>字<rt>じ</rt></ruby>後</p>",
+        "<p>前<ruby>漢<rt>かん</rt><br/>字<rt>じ</rt></ruby>後</p>",
+        "<p>前<ruby>漢<br/>字<rt>かん<br/>じ</rt></ruby>後</p>",
+    ] {
+        let book = open(body, false);
+        let length = chapter_plain_text(&book.chapters()[0]).chars().count();
+        for offset in 0..length {
+            let position =
+                hayate_kumihan::BookPosition::new(0, hayate_kumihan::CharOffset::new(offset));
+            let cfi = book.cfi_for_position(position).expect("cfi");
+            assert_eq!(
+                book.resolve_cfi(&cfi).unwrap(),
+                position,
+                "{body} {offset} {cfi}"
+            );
+        }
+    }
+}

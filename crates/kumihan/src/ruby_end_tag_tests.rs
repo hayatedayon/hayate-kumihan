@@ -181,7 +181,7 @@ fn rubies(xhtml: &str) -> Vec<(String, String)> {
         .iter()
         .flat_map(|b| &b.inlines)
         .filter_map(|i| match i {
-            Inline::Ruby { base, rt, .. } => Some((base.clone(), rt.clone())),
+            Inline::Ruby { base, rt, .. } => Some((base.clone(), rt.to_string())),
             _ => None,
         })
         .collect()

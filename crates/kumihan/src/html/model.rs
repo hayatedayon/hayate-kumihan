@@ -55,7 +55,8 @@ pub enum Inline {
         base: String,
         /// `base` のうち本文の字。
         plain: PlainMask,
-        rt: String,
+        /// 読み。`Inline` を大きくしないよう、余りの確保を持たない形にする。
+        rt: Box<str>,
         /// `ruby` の要素の文脈。
         ctx: InlineContext,
         /// 親の字と読みの、中の要素の区切り。
@@ -120,9 +121,19 @@ pub struct BaseRun {
     pub ctx: InlineContext,
 }
 
-/// ルビの中の区切り。どれも無いルビは場所を取らない（`Inline` を大きくしないため）。
+/// ルビの中の区切り。区切りの無いルビと、読みの全部が 1 つの要素の中にあるだけのルビは、場所を
+/// 確保しない（ほとんどのルビは後者）。
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct RubyRuns(Option<Box<RubyDivisions>>);
+pub struct RubyRuns(Divisions);
+
+#[derive(Debug, Clone, Default, PartialEq)]
+enum Divisions {
+    #[default]
+    None,
+    /// 区切りは読みの 1 つだけで、そのリンクは `ruby` と同じ。
+    Reading(ElemId),
+    Many(Box<RubyDivisions>),
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct RubyDivisions {
@@ -135,20 +146,48 @@ pub(crate) struct RubyDivisions {
 }
 
 impl RubyRuns {
-    pub(crate) fn new(divisions: RubyDivisions) -> Self {
-        RubyRuns((divisions != RubyDivisions::default()).then(|| Box::new(divisions)))
+    /// `link` は `ruby` のリンク。
+    pub(crate) fn new(mut divisions: RubyDivisions, link: Option<&str>) -> Self {
+        if divisions == RubyDivisions::default() {
+            return RubyRuns(Divisions::None);
+        }
+        if divisions.base.is_empty() && divisions.breaks.is_empty() {
+            if let [only] = divisions.rt.as_slice() {
+                if only.start == 0 && only.ctx.link.as_deref() == link {
+                    return RubyRuns(Divisions::Reading(only.ctx.elem));
+                }
+            }
+        }
+        divisions.base.shrink_to_fit();
+        divisions.rt.shrink_to_fit();
+        RubyRuns(Divisions::Many(Box::new(divisions)))
+    }
+
+    fn many(&self) -> Option<&RubyDivisions> {
+        match &self.0 {
+            Divisions::Many(divisions) => Some(divisions),
+            _ => None,
+        }
+    }
+
+    /// 読みの全部が 1 つの要素の中にあるだけの形の、その要素。このとき [`Self::rt`] は空。
+    pub(crate) fn reading(&self) -> Option<ElemId> {
+        match self.0 {
+            Divisions::Reading(elem) => Some(elem),
+            _ => None,
+        }
     }
 
     pub(crate) fn base(&self) -> &[BaseRun] {
-        self.0.as_ref().map_or(&[], |d| &d.base)
+        self.many().map_or(&[], |d| &d.base)
     }
 
     pub(crate) fn rt(&self) -> &[BaseRun] {
-        self.0.as_ref().map_or(&[], |d| &d.rt)
+        self.many().map_or(&[], |d| &d.rt)
     }
 
     pub(crate) fn breaks(&self) -> &[(usize, ElemId)] {
-        self.0.as_ref().map_or(&[], |d| &d.breaks)
+        self.many().map_or(&[], |d| &d.breaks)
     }
 }
 

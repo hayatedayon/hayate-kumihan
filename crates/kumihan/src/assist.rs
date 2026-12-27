@@ -12,9 +12,10 @@ pub use tree::{
 
 use crate::book::Book;
 use crate::chapter_cache::Admit;
-use crate::html::{parse_chapter_without_relations, Block, Inline};
+use crate::html::{parse_chapter_without_relations, Block, ElemId, Inline, RubyRuns};
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
 use crate::search::{words, SearchHit};
+use crate::whitespace::PlainMask;
 
 /// The reading of one ruby annotation in a chapter, with the text it sits
 /// over.
@@ -73,6 +74,26 @@ pub fn ruby_readings(book: &Book, chapter_index: usize) -> Vec<RubyReading> {
     })
 }
 
+/// ルビの親の字の中の `br` が、親の字のうち本文の字で何字目かと、その要素。
+pub(crate) fn break_offsets(
+    base: &str,
+    plain: &PlainMask,
+    runs: &RubyRuns,
+) -> Vec<(usize, ElemId)> {
+    let mut counted = plain.counted(base);
+    let (mut passed, mut at) = (0, 0);
+    runs.breaks()
+        .iter()
+        .map(|&(index, elem)| {
+            // `br` は増える順なので、親の字は 1 回だけたどる。
+            let before = counted.by_ref().take(index - passed);
+            at += before.filter(|&counted| counted).count();
+            passed = index;
+            (at, elem)
+        })
+        .collect()
+}
+
 /// The reading an inline carries, when it is a ruby with a reading. Both
 /// [`ruby_readings`] and [`accessibility_tree`] take readings from here, so
 /// they cannot disagree.
@@ -85,6 +106,7 @@ pub(crate) fn ruby_reading_of(
         base,
         rt,
         plain: mask,
+        runs,
         ..
     } = inline
     else {
@@ -97,9 +119,22 @@ pub(crate) fn ruby_reading_of(
     // 数えるので、平文に数えない改行とタブは先に除く。
     let mut plain = String::new();
     mask.push_plain(base, &mut plain);
+    // `br` の字は本文では改行。空白にまとめる前の字ではないので、ここで改行に戻す。
+    let breaks = break_offsets(base, mask, runs);
+    if !breaks.is_empty() {
+        let mut breaks = breaks.iter().map(|b| b.0).peekable();
+        plain = plain
+            .chars()
+            .enumerate()
+            .map(|(i, c)| match breaks.next_if_eq(&i) {
+                Some(_) => '\n',
+                None => c,
+            })
+            .collect();
+    }
     let lead = plain.len() - plain.trim_start_matches(' ').len();
     let base = plain.trim_matches(' ');
-    if base.is_empty() {
+    if base.trim_matches([' ', '\n']).is_empty() {
         return None;
     }
     let start = range.start().get() + lead;
@@ -110,7 +145,7 @@ pub(crate) fn ruby_reading_of(
     Some(RubyReading {
         range: ChapterRange::new(chapter_index, range),
         base: base.to_string(),
-        reading: rt.clone(),
+        reading: rt.to_string(),
     })
 }
 

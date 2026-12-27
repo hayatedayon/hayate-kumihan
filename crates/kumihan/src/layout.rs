@@ -3232,8 +3232,8 @@ fn process_ruby_base(
 /// 比で分ける。
 fn push_broken_ruby(ruby: Item, breaks: &[u32], items: &mut Vec<Item>) {
     let Item::Ruby {
-        mut base,
-        mut rt,
+        base,
+        rt,
         left,
         overhang,
         hang,
@@ -3255,39 +3255,42 @@ fn push_broken_ruby(ruby: Item, breaks: &[u32], items: &mut Vec<Item>) {
     let total = base.len();
     let count = ruby_count(&rt);
     let (mut done, mut done_rt) = (0, 0);
+    // 行ごとに残りを作り直さないよう、親の字と読みの字を前から 1 回だけ取り出す。
+    let mut base = base.into_iter().peekable();
+    let mut rt = rt.into_iter().peekable();
     for end in breaks.iter().copied().map(Some).chain([None]) {
-        let fit = end.map_or(base.len(), |end| {
-            base.partition_point(|g| g.char_offset < end)
-        });
-        let tail = base.split_off(fit);
-        done += base.len();
+        let line: Vec<Glyph> =
+            std::iter::from_fn(|| base.next_if(|g| end.is_none_or(|end| g.char_offset < end)))
+                .collect();
+        done += line.len();
         // 読みは前進幅のある字形で数える。
         let upto = (count * done + total / 2)
             .checked_div(total)
             .unwrap_or(count);
-        let cut = rt
-            .iter()
-            .enumerate()
-            .filter(|(_, g)| g.advance > 0.0)
-            .nth(upto - done_rt)
-            .map_or(rt.len(), |(i, _)| i);
-        let rt_tail = rt.split_off(cut);
-        done_rt = upto;
-        if !base.is_empty() {
-            let from = base[0].char_offset;
-            let len = base
+        let mut reading: Vec<Glyph> = std::iter::from_fn(|| {
+            let g = rt.next_if(|g| g.advance <= 0.0 || done_rt < upto)?;
+            done_rt += usize::from(g.advance > 0.0);
+            Some(g)
+        })
+        .collect();
+        if let Some(first) = line.first() {
+            let from = first.char_offset;
+            let len = line
                 .iter()
                 .map(|g| g.char_offset.saturating_add(u32::from(g.char_len)))
                 .max()
                 .unwrap_or(from)
                 - from;
-            for g in &mut rt {
+            for g in &mut reading {
                 g.char_offset = from;
                 g.char_len = u16::try_from(len).unwrap_or(u16::MAX);
             }
+        }
+        // 親の字が改行だけのルビは、読みを空の親の字に付ける。
+        if !line.is_empty() || !reading.is_empty() {
             items.push(Item::Ruby {
-                base,
-                rt,
+                base: line,
+                rt: reading,
                 left,
                 overhang,
                 hang,
@@ -3296,8 +3299,6 @@ fn push_broken_ruby(ruby: Item, breaks: &[u32], items: &mut Vec<Item>) {
         if let Some(end) = end {
             items.push(Item::Break(end));
         }
-        base = tail;
-        rt = rt_tail;
     }
 }
 
@@ -7556,6 +7557,11 @@ struct StyleCache {
     /// 行の番号 -> 引いた節の番号（まだ引いていない行は `u32::MAX`）。
     row_node: Vec<u32>,
     state: std::hash::RandomState,
+    /// ルビの中の要素のために値を変えて作った指定。鍵は、写す前の指定の番地と、変えた値。
+    /// 写す前の指定を一緒に持つので、番地が別の指定に使われることは無い。
+    copies: HashMap<(usize, Changed), (std::rc::Rc<ComputedStyle>, std::rc::Rc<ComputedStyle>)>,
+    /// ルビの中で使う、指定ごとの整形と塗りの指定。鍵は指定の番地。
+    looks: HashMap<(usize, bool), (std::rc::Rc<ComputedStyle>, RunStyle)>,
     /// 要素の完全な比べ（`==`）をした回数。比べる数が要素の数の 2 乗にならないことをテストが数える。
     #[cfg(test)]
     compares: u64,
@@ -7569,7 +7575,65 @@ struct StyleCache {
 /// 比べる数が要素の数の 2 乗にならないようにする。ふつうの章は、同じ hash の節が数個もない。
 const MAX_SAME_HASH_COMPARES: usize = 32;
 
+/// 指定の写しで変える値。`f32` はビット列で持つ。
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Changed {
+    Opacity(u32),
+    FontScale(u32),
+}
+
 impl StyleCache {
+    /// `from` の値を 1 つ変えた指定。同じ指定と値なら、同じものを返す。
+    fn copy(
+        &mut self,
+        from: &std::rc::Rc<ComputedStyle>,
+        changed: Changed,
+    ) -> std::rc::Rc<ComputedStyle> {
+        let key = (std::rc::Rc::as_ptr(from) as usize, changed);
+        let entry = self.copies.entry(key).or_insert_with(|| {
+            let mut own = (**from).clone();
+            match changed {
+                Changed::Opacity(bits) => own.opacity = f32::from_bits(bits),
+                Changed::FontScale(bits) => own.font_size *= f32::from_bits(bits),
+            }
+            (std::rc::Rc::clone(from), std::rc::Rc::new(own))
+        });
+        std::rc::Rc::clone(&entry.1)
+    }
+
+    /// 割注の中なら、字を小さくした指定。
+    fn in_warichu(
+        &mut self,
+        open: &Option<warichu::Open>,
+        style: std::rc::Rc<ComputedStyle>,
+    ) -> std::rc::Rc<ComputedStyle> {
+        match open {
+            Some(open) if open.scale != 1.0 => {
+                self.copy(&style, Changed::FontScale(open.scale.to_bits()))
+            }
+            _ => style,
+        }
+    }
+
+    /// `style` の整形と塗りの指定。リンクは呼ぶ側が付ける。行の高さがブロック `block` と
+    /// 同じなら、字は値を持たない（[`RunStyle::share_line_height`]）。
+    fn look(
+        &mut self,
+        style: &std::rc::Rc<ComputedStyle>,
+        block: &ComputedStyle,
+        settings: &LayoutSettings,
+        font_aliases: &FontTable,
+    ) -> RunStyle {
+        let shared = style.line_height == block.line_height;
+        let key = (std::rc::Rc::as_ptr(style) as usize, shared);
+        let entry = self.looks.entry(key).or_insert_with(|| {
+            let mut run = RunStyle::from_computed(style, settings, font_aliases);
+            run.share_line_height(style, block);
+            (std::rc::Rc::clone(style), run)
+        });
+        entry.1.clone()
+    }
+
     fn new() -> Self {
         Self {
             nodes: Vec::new(),
@@ -7578,6 +7642,8 @@ impl StyleCache {
             class: Vec::new(),
             row_node: Vec::new(),
             state: std::hash::RandomState::new(),
+            copies: HashMap::new(),
+            looks: HashMap::new(),
             #[cfg(test)]
             compares: 0,
             #[cfg(test)]
@@ -8090,9 +8156,7 @@ fn resolve_in_ruby(
     if opacity == style.opacity {
         return style;
     }
-    let mut own = (*style).clone();
-    own.opacity = opacity;
-    std::rc::Rc::new(own)
+    cache.copy(&style, Changed::Opacity(opacity.to_bits()))
 }
 
 fn resolve_cached(
@@ -10506,9 +10570,8 @@ fn chapter_segments(
                         &root_default,
                         ctx.elem,
                     );
-                    let style = warichu::scaled(&open_warichu, style);
-                    let mut run = RunStyle::from_computed(&style, settings, font_aliases);
-                    run.share_line_height(&style, &block_style);
+                    let style = style_cache.in_warichu(&open_warichu, style);
+                    let mut run = style_cache.look(&style, &block_style, settings, font_aliases);
                     // 見えない字は押せないようにする。
                     run.paint.link = ctx
                         .link
@@ -10519,8 +10582,22 @@ fn chapter_segments(
                     // 親の半分）。
                     let reading_scale = settings.ruby_scale / 0.5;
                     let mut rt_glyphs = Vec::new();
+                    // 読みを置く側は、読みの指定で決める（継承するので、`ruby` に書いた指定も届く）。
+                    let mut under = None;
                     if settings.ruby_visible {
-                        let rt_runs = ruby_runs.rt();
+                        // 読みの全部が 1 つの要素の中にある形は、区切りを持たず要素だけを持つ。
+                        let only;
+                        let reading = ruby_runs.reading();
+                        let rt_runs = match reading {
+                            Some(elem) => {
+                                only = [crate::html::BaseRun {
+                                    start: 0,
+                                    ctx: crate::html::InlineContext { elem, link: None },
+                                }];
+                                &only[..]
+                            }
+                            None => ruby_runs.rt(),
+                        };
                         if rt_runs.is_empty() {
                             rt_glyphs = shaper.shape(
                                 rt,
@@ -10531,11 +10608,14 @@ fn chapter_segments(
                             );
                         }
                         let mut from = 0;
+                        // 区切りの始まりは増える順なので、読みの字は 1 回だけたどる。
+                        let mut chars = rt.char_indices();
+                        let mut passed = 0;
                         for (i, rt_run) in rt_runs.iter().enumerate() {
                             let to = rt_runs.get(i + 1).map_or(rt.len(), |next| {
-                                rt.char_indices()
-                                    .nth(next.start)
-                                    .map_or(rt.len(), |(byte, _)| byte)
+                                let byte = chars.nth(next.start - passed).map(|c| c.0);
+                                passed = next.start + 1;
+                                byte.unwrap_or(rt.len())
                             });
                             let text = &rt[from..to];
                             from = to;
@@ -10552,10 +10632,20 @@ fn chapter_segments(
                             if own.display_none {
                                 continue;
                             }
-                            let own = warichu::scaled(&open_warichu, own);
-                            let mut look = RunStyle::from_computed(&own, settings, font_aliases);
-                            // 読みの中の `a` はリンクにせず、ルビのリンクを引き継ぐ。
-                            look.paint.link = run.paint.link.clone();
+                            under.get_or_insert(own.ruby_under);
+                            let own = style_cache.in_warichu(&open_warichu, own);
+                            let mut look = style_cache.look(&own, &own, settings, font_aliases);
+                            // 読みの中だけのリンクは、読みの字に付ける。ほかはルビのリンク。
+                            look.paint.link = if reading.is_some() || rt_run.ctx.link == ctx.link {
+                                run.paint.link.clone()
+                            } else {
+                                rt_run
+                                    .ctx
+                                    .link
+                                    .as_deref()
+                                    .filter(|_| !own.visibility_hidden)
+                                    .map(Arc::from)
+                            };
                             rt_glyphs.append(&mut shaper.shape(
                                 text,
                                 own.font_size * reading_scale,
@@ -10620,9 +10710,9 @@ fn chapter_segments(
                                 ctx.elem,
                                 style.opacity,
                             );
-                            let style = warichu::scaled(&open_warichu, style);
-                            let mut run = RunStyle::from_computed(&style, settings, font_aliases);
-                            run.share_line_height(&style, &block_style);
+                            let style = style_cache.in_warichu(&open_warichu, style);
+                            let mut run =
+                                style_cache.look(&style, &block_style, settings, font_aliases);
                             run.paint.link = base_run
                                 .ctx
                                 .link
@@ -10633,21 +10723,25 @@ fn chapter_segments(
                         })
                         .collect();
                     // 要素ごとに整形する親の字は、本文と同じく境の約物を詰める。
+                    // 1 続きだけの親の字は、隣と組む字が無いので、そのまま親の字にする。
+                    let parts = split_by_base_runs(runs, base_runs);
+                    let alone = parts.len() == 1;
+                    let mut base_glyphs: Vec<Glyph> = Vec::new();
                     let mut joined = Vec::new();
                     let mut base_tail = None;
                     let mut done = 0;
-                    for (part, look) in split_by_base_runs(runs, base_runs) {
+                    let mut breaks_ahead = ruby_runs.breaks();
+                    for (part, look) in parts {
                         let (style, run) = look.map_or((&style, &run), |i| {
                             let (style, run) = &looks[i];
                             (style, run)
                         });
                         // 改行をはさむ 2 字は組にしない。
                         let end = part.offset + part.text.chars().count();
-                        if ruby_runs
-                            .breaks()
-                            .iter()
-                            .any(|b| (done..=part.offset).contains(&b.0))
-                        {
+                        while breaks_ahead.first().is_some_and(|b| b.0 < done) {
+                            breaks_ahead = &breaks_ahead[1..];
+                        }
+                        if breaks_ahead.first().is_some_and(|b| b.0 <= part.offset) {
                             base_tail = None;
                         }
                         done = end;
@@ -10670,6 +10764,10 @@ fn chapter_segments(
                             if let Some(place) = plain_placer(at, &flags) {
                                 glyphs.iter_mut().for_each(place);
                             };
+                        }
+                        if alone {
+                            base_glyphs = glyphs;
+                            continue;
                         }
                         let from = joined.len();
                         joined.extend(glyphs.into_iter().map(Item::Glyph));
@@ -10695,13 +10793,15 @@ fn chapter_segments(
                             },
                         );
                     }
-                    let mut base_glyphs: Vec<Glyph> = joined
-                        .into_iter()
-                        .filter_map(|item| match item {
-                            Item::Glyph(g) => Some(g),
-                            _ => None,
-                        })
-                        .collect();
+                    if !alone {
+                        base_glyphs = joined
+                            .into_iter()
+                            .filter_map(|item| match item {
+                                Item::Glyph(g) => Some(g),
+                                _ => None,
+                            })
+                            .collect();
+                    }
                     let marks = elems.ruby_marks(ctx.elem);
                     if (has_before || has_after) && !marks.is_empty() {
                         for (rt_side, glyphs) in [(false, &mut base_glyphs), (true, &mut rt_glyphs)]
@@ -10772,9 +10872,9 @@ fn chapter_segments(
                                     mark.end.saturating_sub(1)
                                 };
                                 let link = base_runs
-                                    .iter()
-                                    .rev()
-                                    .find(|r| !rt_side && r.start <= edge)
+                                    [..base_runs.partition_point(|r| r.start <= edge)]
+                                    .last()
+                                    .filter(|_| !rt_side)
                                     .map_or(&ctx.link, |r| &r.ctx.link);
                                 let added = generator.ruby_glyphs(
                                     &pseudo,
@@ -10807,7 +10907,7 @@ fn chapter_segments(
                     let ruby = Item::Ruby {
                         base: base_glyphs,
                         rt: rt_glyphs,
-                        left: style.ruby_under,
+                        left: under.unwrap_or(style.ruby_under),
                         overhang: style.ruby_overhang != RubyOverhang::None,
                         hang: [0.0; 2],
                     };
@@ -13599,6 +13699,12 @@ fn ruby_step(span: f32, rt_total: f32, count: usize) -> f32 {
     }
 }
 
+/// 読みの字 `g` が、親の字 `base` と違うリンクを持つ。同じリンクは親の字の欄で押せる。
+fn own_link(g: &Glyph, base: &[Glyph]) -> bool {
+    g.link()
+        .is_some_and(|href| base.first().and_then(Glyph::link) != Some(href))
+}
+
 /// ルビの読みの、場所を取る字形（前進幅のある字形）の数。記号は親の字に重ねるので数えない。
 fn ruby_count(rt: &[Glyph]) -> usize {
     rt.iter().filter(|g| g.advance > 0.0).count()
@@ -13691,9 +13797,16 @@ fn ruby_lift(base: &[Glyph], left: bool) -> f32 {
     lift.unwrap_or(0.0)
 }
 
+/// 読みの字の大きさ。字ごとに違えば、いちばん大きい字の大きさ。
+fn reading_size(rt: &[Glyph]) -> f32 {
+    rt.iter().map(|g| g.font_size).fold(0.0, f32::max)
+}
+
 /// 読みのある側。圏点は読みの外に置く。
 struct ReadingSide {
     left: bool,
+    /// 読みの字の大きさ（[`reading_size`]）。
+    size: f32,
     /// 親の字の端から読みの外の端まで。読みが無ければ 0。
     depth: f32,
     lift: f32,
@@ -13701,10 +13814,39 @@ struct ReadingSide {
 
 impl ReadingSide {
     fn new(rt: &[Glyph], left: bool, base_size: f32, lift: f32) -> Self {
-        let depth = rt
-            .first()
-            .map_or(0.0, |g| g.font_size + decoration_gap(base_size));
-        ReadingSide { left, depth, lift }
+        let size = reading_size(rt);
+        let depth = if rt.is_empty() {
+            0.0
+        } else {
+            size + decoration_gap(base_size)
+        };
+        ReadingSide {
+            left,
+            size,
+            depth,
+            lift,
+        }
+    }
+
+    /// このルビの読みと圏点が、親の字の箱の端から出る量。順に、上（縦組みは右）と下（左）。
+    /// 行の高さの見積もりが使う量で、置き方と同じ値から出す。
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn reach(&self, base: &[Glyph]) -> [f32; 2] {
+        // `under` の側を向きにした、親の字の上げ下げ。
+        let toward = |shift: f32, under: bool| if under { -shift } else { shift };
+        let mut reach = [0.0f32; 2];
+        if self.depth > 0.0 {
+            reach[usize::from(self.left)] = toward(self.lift, self.left) + self.depth;
+        }
+        for g in base {
+            let under = g.emphasis_under();
+            let mark = g
+                .emphasis()
+                .map_or(0.0, |mark| self.clear(g) + mark.font_size + 1.0);
+            let side = &mut reach[usize::from(under)];
+            *side = side.max(toward(g.baseline_shift() * g.font_size, under) + mark);
+        }
+        reach
     }
 
     /// 親の字 `g` の圏点が、読みを越えるために空ける幅。
@@ -14099,10 +14241,10 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
                 let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
                 let (pad_before, pad_after) = ruby_padding(span, rt_total, *hang);
                 y += pad_before;
-                let rt_size = rt.first().map(|g| g.font_size).unwrap_or(0.0);
                 // 読みは、上げ下げした親の字の外側に付ける。
                 let lift = ruby_lift(base, *left);
                 let outside = ReadingSide::new(rt, *left, base_size, lift);
+                let rt_size = outside.size;
                 let mut by = y;
                 for g in base {
                     let shift = g.baseline_shift() * g.font_size;
@@ -14133,6 +14275,15 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
                         x_center + base_size / 2.0 + decoration_gap(base_size)
                     };
                 for (g, gy) in rt.iter().zip(ruby_positions(rt, start_y, step)) {
+                    // 小さい字は、親の字の側に寄せる。
+                    let rt_x = if *left {
+                        rt_x + (rt_size - g.font_size)
+                    } else {
+                        rt_x
+                    };
+                    if own_link(g, base) {
+                        links.note(page, g, rt_x, gy, g.font_size, g.advance);
+                    }
                     ink.push(
                         page,
                         placement(g, rt_x, gy, g.font_size, g.advance, g.rotated_in_vertical()),
@@ -14450,7 +14601,7 @@ fn item_top(item: &Item) -> f32 {
         Item::Sideways(glyphs, _) => glyphs.iter().map(glyph_top).fold(0.0, f32::max),
         Item::Ruby { base, rt, left, .. } => {
             let base_size = base.first().map_or(0.0, |g| g.font_size);
-            let reading = rt.first().map_or(0.0, |g| g.font_size);
+            let reading = reading_size(rt);
             match *left || rt.is_empty() {
                 true => base_size,
                 false => base_size + reading + decoration_gap(base_size),
@@ -14600,9 +14751,9 @@ fn place_row(
                 let (pad_before, pad_after) = ruby_padding(span, rt_total, *hang);
                 x += pad_before;
                 let gy = y_top + pitch - base_size - under;
-                let rt_size = rt.first().map(|g| g.font_size).unwrap_or(0.0);
                 let lift = ruby_lift(base, *left);
                 let outside = ReadingSide::new(rt, *left, base_size, lift);
+                let rt_size = outside.size;
                 let mut bx = x;
                 for g in base {
                     let own =
@@ -14622,6 +14773,15 @@ fn place_row(
                     gy - rt_size - decoration_gap(base_size)
                 } - lift;
                 for (g, gx) in rt.iter().zip(ruby_positions(rt, start_x, step)) {
+                    // 小さい字は、親の字の側に寄せる。
+                    let ry = if *left {
+                        ry
+                    } else {
+                        ry + (rt_size - g.font_size)
+                    };
+                    if own_link(g, base) {
+                        links.note(page, g, gx, ry, g.advance, g.font_size);
+                    }
                     ink.push(page, placement(g, gx, ry, g.advance, g.font_size, false));
                 }
                 x += span + pad_after;
@@ -22056,6 +22216,65 @@ mod glyph_tests {
             keep_joined(&mut line, &mut carry, &next, 105.0);
             stopwatch.elapsed()
         });
+    }
+
+    /// 改行で分けた親の字と読みは、行ごとの字の分だけを確保して持つ。残り全部の分を抱えると、
+    /// 行の数の 2 乗のメモリを使う。
+    #[test]
+    fn the_lines_of_a_broken_ruby_do_not_keep_room_for_the_rest() {
+        let lines = 1_000u32;
+        let base = (0..lines)
+            .map(|i| {
+                let mut g = glyph('字', 10.0, false);
+                g.char_offset = i * 2;
+                g
+            })
+            .collect();
+        let ruby = Item::Ruby {
+            base,
+            rt: (0..lines).map(|_| glyph('よ', 5.0, false)).collect(),
+            left: false,
+            overhang: false,
+            hang: [0.0; 2],
+        };
+        let breaks: Vec<u32> = (0..lines).map(|i| i * 2 + 1).collect();
+        let mut items = Vec::new();
+        push_broken_ruby(ruby, &breaks, &mut items);
+        let kept: usize = items
+            .iter()
+            .map(|item| match item {
+                Item::Ruby { base, rt, .. } => base.capacity() + rt.capacity(),
+                _ => 0,
+            })
+            .sum();
+        assert!(kept <= 16 * lines as usize, "{kept}");
+    }
+
+    /// ルビが箱から出る量は、読みのある側で、いちばん大きい読みの字と、親の字の上げ下げから出る。
+    #[test]
+    fn the_reach_of_a_reading_comes_from_its_largest_letter() {
+        let reading = |size: f32| {
+            let mut g = glyph('よ', 5.0, false);
+            g.font_size = size;
+            g
+        };
+        let base = [glyph('字', 21.0, false)];
+        let rt = [reading(8.0), reading(12.0)];
+        let gap = decoration_gap(21.0);
+        for (left, lift, expected) in [
+            (false, 0.0, [12.0 + gap, 0.0]),
+            (true, 0.0, [0.0, 12.0 + gap]),
+            (false, 3.0, [15.0 + gap, 0.0]),
+            (true, -3.0, [0.0, 15.0 + gap]),
+        ] {
+            let side = ReadingSide::new(&rt, left, 21.0, lift);
+            assert_eq!(side.size, 12.0);
+            assert_eq!(side.reach(&base), expected, "{left} {lift}");
+        }
+        assert_eq!(
+            ReadingSide::new(&[], false, 21.0, 0.0).reach(&base),
+            [0.0, 0.0]
+        );
     }
 
     fn glyph(ch: char, advance: f32, joined: bool) -> Glyph {

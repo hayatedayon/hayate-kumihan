@@ -158,6 +158,9 @@ pub(super) fn is_valid(prop: &str, v: &str, em: f32, ctx: &ResolveContext) -> bo
                 "inter-character",
                 "left",
                 "right",
+                // `-webkit-ruby-position` の値。
+                "before",
+                "after",
             ],
             3,
         ),
