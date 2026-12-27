@@ -97,8 +97,22 @@ fn all_inputs() -> impl Iterator<Item = String> {
         .into_iter()
         .map(|c| format!("<html><body>{}</body></html>", c.body))
         .chain(raw_cases().into_iter().map(|c| c.xhtml))
+        .chain(
+            SPLIT_RUBY
+                .iter()
+                .map(|body| format!("<html><body>{body}</body></html>")),
+        )
         .chain(random_chapters(10_000))
 }
+
+/// 閉じる所でいくつもの行内に分かれるルビ。
+const SPLIT_RUBY: &[&str] = &[
+    "<p><ruby>漢\n<br/>\n  字</ruby>後</p>",
+    "<p><ruby> 漢<br/> 字 </ruby>後</p>",
+    "<p><ruby><br/>\n漢<br/><br/>\n字<br/></ruby>後</p>",
+    "<p><ruby>漢\n<br/>\n  字<rt>かんじ</rt></ruby>後</p>",
+    "<p><ruby>漢<span>\n\n字</span>\n体</ruby>後</p>",
+];
 
 fn traced(xhtml: &str) -> (Vec<char>, Vec<OriginRun>) {
     let mut runs = Vec::new();

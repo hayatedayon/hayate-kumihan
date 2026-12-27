@@ -40,8 +40,8 @@ fn a_break_in_a_ruby_reading_is_not_a_character_of_the_text() {
             "<p><ruby>漢<rtc><rt>か<br></br>ん</rt></rtc></ruby>字</p>",
             "漢字",
         ),
-        // 読みの外の改行は、今までどおり。
-        ("<p><ruby>漢<br/><rt>かん</rt></ruby></p>", "\n漢"),
+        // 親文字の中の改行は、書いた位置の本文の改行。
+        ("<p><ruby>漢<br/><rt>かん</rt></ruby></p>", "漢\n"),
     ]);
 }
 

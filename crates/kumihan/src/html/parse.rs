@@ -260,6 +260,8 @@ struct OpenRuby {
     open: Vec<usize>,
     /// 親の字を、当たる要素が変わる所で区切る。区切りの始まり（バイト位置）と、そこからの文脈。
     runs: Vec<(usize, InlineContext)>,
+    /// 親の字の中の `<br>`。`base` の字の番号と、`<br>` の要素の行。
+    breaks: Vec<(usize, ElemId)>,
 }
 
 /// 1 つの `ruby` で範囲を控える要素の上限。超えた要素の `::before`・`::after` は出さない。
@@ -283,6 +285,15 @@ impl OpenRuby {
     fn push_base(&mut self, current: &mut Vec<Inline>, mark_empty: bool) {
         let base = std::mem::take(&mut self.base);
         self.base_chars = 0;
+        // `<br>` は、区切りの中でも改行の行内にする。
+        let breaks: Vec<(usize, ElemId)> = std::mem::take(&mut self.breaks)
+            .into_iter()
+            .map(|(at, elem)| {
+                let byte = base.char_indices().nth(at).map_or(base.len(), |c| c.0);
+                (byte, elem)
+            })
+            .collect();
+        let mut breaks = breaks.into_iter().peekable();
         let mut start = 0;
         let mut ctx = self.ctx.clone();
         for (end, next) in std::mem::take(&mut self.runs)
@@ -290,15 +301,28 @@ impl OpenRuby {
             .map(|(end, next)| (end, Some(next)))
             .chain([(base.len(), None)])
         {
-            if end > start || (mark_empty && ctx.elem != self.ctx.elem) {
-                current.push(Inline::Text {
-                    plain: self.plain.clone(),
-                    text: base[start..end].to_owned(),
-                    ctx: ctx.clone(),
+            let text = |from: usize, to: usize| Inline::Text {
+                plain: self.plain.clone(),
+                text: base[from..to].to_owned(),
+                ctx: ctx.clone(),
+                char_offset: 0,
+            };
+            let mut broke = false;
+            while let Some((at, elem)) = breaks.next_if(|b| b.0 < end) {
+                if at > start {
+                    current.push(text(start, at));
+                }
+                current.push(Inline::Break {
+                    elem,
                     char_offset: 0,
                 });
+                start = at + 1;
+                broke = true;
             }
-            start = end;
+            if end > start || (!broke && mark_empty && ctx.elem != self.ctx.elem) {
+                current.push(text(start, end));
+            }
+            start = start.max(end);
             if let Some(next) = next {
                 ctx = next;
             }
@@ -351,6 +375,13 @@ impl OpenRuby {
             self.base.push_str(text);
             self.base_chars += chars;
         }
+    }
+
+    /// 親の字の中の `<br>` を、本文の改行の字にする。
+    fn base_break(&mut self, elem: ElemId) {
+        self.breaks.push((self.base_chars, elem));
+        self.base.push('\n');
+        self.base_chars += 1;
     }
 
     /// 読みの中の `<br>` を、読みの字の改行にする。
@@ -507,7 +538,11 @@ fn close_ruby(
             open.push_base(current, mark_empty);
             continue;
         }
-        let runs = RubyRuns::new(open.take_base_runs(), rt_runs);
+        let runs = RubyRuns::new(RubyDivisions {
+            base: open.take_base_runs(),
+            rt: rt_runs,
+            breaks: std::mem::take(&mut open.breaks),
+        });
         let OpenRuby {
             base,
             plain,
@@ -1356,7 +1391,11 @@ pub(super) fn parse_chapter_limited(
                                 });
                             }
                         } else {
-                            let runs = RubyRuns::new(open.take_base_runs(), rt_runs);
+                            let runs = RubyRuns::new(RubyDivisions {
+                                base: open.take_base_runs(),
+                                rt: rt_runs,
+                                breaks: std::mem::take(&mut open.breaks),
+                            });
                             let OpenRuby {
                                 base,
                                 plain,
@@ -1408,6 +1447,7 @@ pub(super) fn parse_chapter_limited(
                         marks: Vec::new(),
                         open: Vec::new(),
                         runs: Vec::new(),
+                        breaks: Vec::new(),
                     });
                     // ルビの印は、中の画像や改行より前に置く。親の字は、後で `ruby` の行内に付く。
                     origins.push(blocks.len(), current.len(), Part::anchor(lexeme.start));
@@ -1551,11 +1591,18 @@ pub(super) fn parse_chapter_limited(
                                 }
                             };
                         }
-                        origins.push(blocks.len(), current.len(), Part::added(lexeme.start, 1));
-                        current.push(Inline::Break {
-                            elem: elem_row,
-                            char_offset: 0,
-                        });
+                        if let Some(open) = ruby.last_mut() {
+                            if origins.is_on() {
+                                open.sources.push(Part::added(lexeme.start, 1));
+                            }
+                            open.base_break(elem_row);
+                        } else {
+                            origins.push(blocks.len(), current.len(), Part::added(lexeme.start, 1));
+                            current.push(Inline::Break {
+                                elem: elem_row,
+                                char_offset: 0,
+                            });
+                        }
                     }
                 }
                 after_br = !closing && !self_closing;

@@ -120,22 +120,35 @@ pub struct BaseRun {
     pub ctx: InlineContext,
 }
 
-/// ルビの中の要素の区切り。`base` は親の字で要素が変わる所（親の字の全部が `ruby` の中だけなら
-/// 空）、`rt` は読みの字の区切り。どちらも無いルビは場所を取らない（`Inline` を大きくしないため）。
+/// ルビの中の区切り。どれも無いルビは場所を取らない（`Inline` を大きくしないため）。
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct RubyRuns(Option<Box<(Vec<BaseRun>, Vec<BaseRun>)>>);
+pub struct RubyRuns(Option<Box<RubyDivisions>>);
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct RubyDivisions {
+    /// 親の字で要素が変わる所。親の字の全部が `ruby` の中だけなら空。
+    pub base: Vec<BaseRun>,
+    /// 読みの字の区切り。
+    pub rt: Vec<BaseRun>,
+    /// 親の字の中の `<br>`。`base` の字の番号（そこには `\n` がある）と、`<br>` の要素の行。
+    pub breaks: Vec<(usize, ElemId)>,
+}
 
 impl RubyRuns {
-    pub(crate) fn new(base: Vec<BaseRun>, rt: Vec<BaseRun>) -> Self {
-        RubyRuns((!base.is_empty() || !rt.is_empty()).then(|| Box::new((base, rt))))
+    pub(crate) fn new(divisions: RubyDivisions) -> Self {
+        RubyRuns((divisions != RubyDivisions::default()).then(|| Box::new(divisions)))
     }
 
     pub(crate) fn base(&self) -> &[BaseRun] {
-        self.0.as_ref().map_or(&[], |runs| &runs.0)
+        self.0.as_ref().map_or(&[], |d| &d.base)
     }
 
     pub(crate) fn rt(&self) -> &[BaseRun] {
-        self.0.as_ref().map_or(&[], |runs| &runs.1)
+        self.0.as_ref().map_or(&[], |d| &d.rt)
+    }
+
+    pub(crate) fn breaks(&self) -> &[(usize, ElemId)] {
+        self.0.as_ref().map_or(&[], |d| &d.breaks)
     }
 }
 
@@ -383,6 +396,46 @@ fn write_text(
     PlainMask::write_process(text, carry, ahead, keep, out)
 }
 
+/// `<br>` を含むルビの親の字の印。`breaks` 字目の `\n` は改行で、前後の区間は行の終わりと始まりと
+/// して空白を処理する。
+fn write_broken_text(
+    text: &str,
+    breaks: &[usize],
+    carry: &mut Carry,
+    ahead: Ahead,
+    mut out: Option<&mut String>,
+) -> (PlainMask, usize) {
+    let mut counted = Vec::new();
+    let mut count = 0;
+    let bytes: Vec<usize> = text.char_indices().map(|c| c.0).collect();
+    let byte = |at: usize| bytes.get(at).copied().unwrap_or(text.len());
+    let mut from_char = 0;
+    for end in breaks.iter().copied().map(Some).chain([None]) {
+        let from = byte(from_char);
+        let to = end.map_or(text.len(), byte);
+        let part = &text[from..to];
+        let part_ahead = match end {
+            Some(_) => Next::LineEnd.into(),
+            None => ahead,
+        };
+        if !part.is_empty() {
+            let (mask, n) = write_text(part, carry, part_ahead, true, out.as_deref_mut());
+            counted.extend(mask.counted(part));
+            count += n;
+        }
+        if let Some(end) = end {
+            counted.push(true);
+            count += 1;
+            if let Some(out) = out.as_deref_mut() {
+                out.push('\n');
+            }
+            *carry = Carry::LINE_START;
+            from_char = end + 1;
+        }
+    }
+    (PlainMask::from_counted(text, counted), count)
+}
+
 /// 改行・CR・タブか、続いた半角の空白があるか。
 fn has_break_tab_or_spaces(bytes: &[u8]) -> bool {
     let mut space = false;
@@ -421,12 +474,24 @@ pub(crate) fn mask_block(
     }
     for (inline, &ahead) in inlines.iter_mut().zip(hints.iter()) {
         ws_carry_update(&mut carry, inline);
+        let inline_breaks = match inline {
+            Inline::Ruby { runs, .. } if !runs.breaks().is_empty() => {
+                Some(runs.breaks().iter().map(|b| b.0).collect::<Vec<_>>())
+            }
+            _ => None,
+        };
         let count = match inline {
             Inline::Text { text, plain, .. }
             | Inline::Ruby {
                 base: text, plain, ..
             } => {
-                if plain.is_preformatted() {
+                let breaks = inline_breaks.unwrap_or_default();
+                if !breaks.is_empty() && !plain.is_preformatted() {
+                    let (mask, count) =
+                        write_broken_text(text, &breaks, &mut carry, ahead, out.as_deref_mut());
+                    *plain = mask;
+                    count
+                } else if plain.is_preformatted() {
                     carry = Carry {
                         at_space: false,
                         prev: text.chars().next_back(),

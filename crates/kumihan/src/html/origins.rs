@@ -155,6 +155,11 @@ impl Origins {
         // 今の行内の字ごとの「本文で数える」の印と、そこまで使った字の数。
         let mut flags: Vec<bool> = Vec::new();
         let mut used = 0usize;
+        // 出どころのある行内。1 つの出どころの並びが、後ろの行内へ続くことがある（分かれたルビ）。
+        let mut holders: Vec<(usize, usize)> =
+            self.pieces.iter().map(|p| (p.block, p.inline)).collect();
+        holders.dedup();
+        let mut holders = holders.into_iter().skip(1);
         for Piece {
             block,
             inline,
@@ -167,16 +172,21 @@ impl Origins {
                 _ => {
                     flags.clear();
                     used = 0;
-                    let text = blocks.get(block).and_then(|b| b.inlines.get(inline));
-                    if let Some(
-                        Inline::Text { text, plain, .. }
-                        | Inline::Ruby {
-                            base: text, plain, ..
+                    let next = holders.next().filter(|next| next.0 == block).map(|n| n.1);
+                    let inlines = blocks.get(block).map_or(&[][..], |b| &b.inlines[..]);
+                    let to = next.unwrap_or(inlines.len()).min(inlines.len());
+                    for inline in inlines.get(inline..to).unwrap_or_default() {
+                        match inline {
+                            Inline::Text { text, plain, .. }
+                            | Inline::Ruby {
+                                base: text, plain, ..
+                            }
+                            | Inline::Math { text, plain, .. } => {
+                                flags.extend(plain.counted(text));
+                            }
+                            Inline::Break { .. } => flags.push(true),
+                            _ => break,
                         }
-                        | Inline::Math { text, plain, .. },
-                    ) = text
-                    {
-                        flags.extend(plain.counted(text));
                     }
                     positions
                         .get(block)

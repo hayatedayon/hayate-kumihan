@@ -131,6 +131,19 @@ impl PlainMask {
         }
     }
 
+    /// 字ごとの「本文の字か」から印を作る。`pre` の類の要素の外の字にだけ使う。
+    pub fn from_counted(text: &str, counted: impl IntoIterator<Item = bool>) -> PlainMask {
+        let mut flips = Vec::new();
+        let mut flipped = false;
+        for ((c, i), counted) in text.chars().zip(0u32..).zip(counted) {
+            if (!is_dropped_from_plain(c) ^ flipped) != counted {
+                flipped = !flipped;
+                flips.push(i);
+            }
+        }
+        PlainMask((!flips.is_empty()).then(|| Box::new(flips)))
+    }
+
     /// `white-space: normal` の処理（組版と同じ [`process`]）で `text` に残る字を、本文の字にする印。
     /// 本文の印には字の並びは要らないので、[`Run`] は作らない。
     #[cfg(test)]

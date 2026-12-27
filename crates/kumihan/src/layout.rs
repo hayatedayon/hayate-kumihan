@@ -3189,6 +3189,118 @@ fn split_trailing_spaces(
     (runs, tail)
 }
 
+/// ルビの親の字の空白の処理。`<br>` の前後は、行の終わりと始まりとして扱う。
+fn process_ruby_base(
+    base: &str,
+    breaks: &[(usize, ElemId)],
+    carry: &mut whitespace::Carry,
+    ahead: whitespace::Ahead,
+) -> Vec<whitespace::Run> {
+    if breaks.is_empty() {
+        return whitespace::process(base, whitespace::Mode::Collapse, 0, carry, ahead);
+    }
+    let mut out = Vec::new();
+    let bytes: Vec<usize> = base.char_indices().map(|c| c.0).collect();
+    let byte = |at: usize| bytes.get(at).copied().unwrap_or(base.len());
+    let mut from_char = 0;
+    for end in breaks.iter().map(|b| Some(b.0)).chain([None]) {
+        let from = byte(from_char);
+        let to = end.map_or(base.len(), byte);
+        let part_ahead = match end {
+            Some(_) => whitespace::Next::LineEnd.into(),
+            None => ahead,
+        };
+        for run in whitespace::process(
+            &base[from..to],
+            whitespace::Mode::Collapse,
+            0,
+            carry,
+            part_ahead,
+        ) {
+            let raws: Vec<usize> = run.raws().map(|raw| raw + from_char).collect();
+            out.push(whitespace::Run::from_raws(run.text, &raws));
+        }
+        if let Some(end) = end {
+            *carry = whitespace::Carry::LINE_START;
+            from_char = end + 1;
+        }
+    }
+    out
+}
+
+/// 読みの付くルビを、`breaks` の位置の改行で分けて積む。読みは、行をまたぐルビと同じく、親の字の数の
+/// 比で分ける。
+fn push_broken_ruby(ruby: Item, breaks: &[u32], items: &mut Vec<Item>) {
+    let Item::Ruby {
+        mut base,
+        mut rt,
+        left,
+        overhang,
+        hang,
+    } = ruby
+    else {
+        items.push(ruby);
+        return;
+    };
+    if breaks.is_empty() {
+        items.push(Item::Ruby {
+            base,
+            rt,
+            left,
+            overhang,
+            hang,
+        });
+        return;
+    }
+    let total = base.len();
+    let count = ruby_count(&rt);
+    let (mut done, mut done_rt) = (0, 0);
+    for end in breaks.iter().copied().map(Some).chain([None]) {
+        let fit = end.map_or(base.len(), |end| {
+            base.partition_point(|g| g.char_offset < end)
+        });
+        let tail = base.split_off(fit);
+        done += base.len();
+        // 読みは前進幅のある字形で数える。
+        let upto = (count * done + total / 2)
+            .checked_div(total)
+            .unwrap_or(count);
+        let cut = rt
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.advance > 0.0)
+            .nth(upto - done_rt)
+            .map_or(rt.len(), |(i, _)| i);
+        let rt_tail = rt.split_off(cut);
+        done_rt = upto;
+        if !base.is_empty() {
+            let from = base[0].char_offset;
+            let len = base
+                .iter()
+                .map(|g| g.char_offset.saturating_add(u32::from(g.char_len)))
+                .max()
+                .unwrap_or(from)
+                - from;
+            for g in &mut rt {
+                g.char_offset = from;
+                g.char_len = u16::try_from(len).unwrap_or(u16::MAX);
+            }
+            items.push(Item::Ruby {
+                base,
+                rt,
+                left,
+                overhang,
+                hang,
+            });
+        }
+        if let Some(end) = end {
+            items.push(Item::Break(end));
+        }
+        base = tail;
+        rt = rt_tail;
+    }
+}
+
 /// ルビの親の字の空白の処理の結果を、要素の区切りでも分ける。組にした番号は `base_runs` の番号で、
 /// 区切りが無いときは `None`。
 fn split_by_base_runs(
@@ -10468,10 +10580,9 @@ fn chapter_segments(
                         let raws: Vec<usize> = (0..base.chars().count()).collect();
                         vec![whitespace::Run::from_raws(base.clone(), &raws)]
                     } else {
-                        whitespace::process(
+                        process_ruby_base(
                             base,
-                            whitespace::Mode::Collapse,
-                            0,
+                            ruby_runs.breaks(),
                             &mut ws_carry,
                             next_chars[inline_index],
                         )
@@ -10648,13 +10759,34 @@ fn chapter_segments(
                         g.char_offset = u32::try_from(*char_offset).unwrap_or(u32::MAX);
                         g.char_len = base_len;
                     }
-                    items.push(Item::Ruby {
+                    let ruby = Item::Ruby {
                         base: base_glyphs,
                         rt: rt_glyphs,
                         left: style.ruby_under,
                         overhang: style.ruby_overhang != RubyOverhang::None,
                         hang: [0.0; 2],
-                    });
+                    };
+                    // 親の字の中の `<br>` の位置。`display: none` の `<br>` は行を改めない。
+                    let breaks: Vec<u32> = ruby_runs
+                        .breaks()
+                        .iter()
+                        .filter(|&&(_, elem)| {
+                            !resolve_cached(
+                                &mut style_cache,
+                                elems,
+                                css,
+                                resolve_ctx,
+                                &root_default,
+                                elem,
+                            )
+                            .display_none
+                        })
+                        .map(|&(at, _)| {
+                            let at = *char_offset + before.at(at) as usize;
+                            u32::try_from(at).unwrap_or(u32::MAX)
+                        })
+                        .collect();
+                    push_broken_ruby(ruby, &breaks, &mut items);
                     for part in tail {
                         let at = *char_offset + before.at(part.offset) as usize;
                         let spaces = if style.white_space == crate::css::WhiteSpace::Nowrap {
