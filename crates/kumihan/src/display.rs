@@ -1354,7 +1354,21 @@ impl Page {
         // 行の直角の向きは行の箱いっぱい。変形した字は、描いた所に合わせる。
         // 縦中横のように字が横に並ぶ所は、行いっぱいの線の中心が隣の字に当たるので、字の幅にする。
         let full = caret(match line {
-            Some(line) if glyph.effects().transform.is_none() => line.rect,
+            Some(line) if glyph.effects().transform.is_none() => {
+                // `line-height` を詰めた行は箱が字より低いので、字の端まで伸ばす。
+                let (row, letter) = (line.rect, drawn);
+                if vertical && row.width < letter.width {
+                    let x = row.x.min(letter.x);
+                    let right = (row.x + row.width).max(letter.x + letter.width);
+                    Rect::new(x, row.y, right - x, row.height)
+                } else if !vertical && row.height < letter.height {
+                    let y = row.y.min(letter.y);
+                    let bottom = (row.y + row.height).max(letter.y + letter.height);
+                    Rect::new(row.x, y, row.width, bottom - y)
+                } else {
+                    row
+                }
+            }
             _ => drawn,
         });
         if gives_back(full) {

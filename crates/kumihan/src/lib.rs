@@ -258,6 +258,8 @@ mod ligature_tests;
 #[cfg(test)]
 mod line_height_tests;
 #[cfg(test)]
+mod line_rows_tests;
+#[cfg(test)]
 mod link_list_tests;
 mod location;
 #[cfg(test)]
@@ -755,6 +757,26 @@ pub enum WritingMode {
     Horizontal,
 }
 
+/// What a [`line_pitch`](LayoutSettings::line_pitch) does to the `line-height`
+/// of the book, for [`LayoutSettings::line_pitch_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "kebab-case")
+)]
+#[non_exhaustive]
+pub enum LinePitchMode {
+    /// Every line takes `line_pitch`, and the `line-height` of elements is not
+    /// read.
+    #[default]
+    Override,
+    /// `line_pitch` stands in for the `line-height` of the `body` element, and
+    /// the `line-height` of each element is scaled by the same factor. An
+    /// element without one takes `line_pitch`.
+    Base,
+}
+
 /// Where the engine may hyphenate a word, set in
 /// [`LayoutSettings::hyphenation`].
 ///
@@ -1009,7 +1031,9 @@ pub enum PageSide {
 /// [`normalized`](LayoutSettings::normalized) gives the values a layout uses.
 /// To set an optional field back to `None`, assign to the field.
 /// A [`line_pitch`](LayoutSettings::line_pitch) wins over the `line-height` of
-/// [`user_css`](LayoutSettings::user_css).
+/// [`user_css`](LayoutSettings::user_css), unless
+/// [`line_pitch_mode`](LayoutSettings::line_pitch_mode) is
+/// [`Base`](LinePitchMode::Base).
 ///
 /// # Saving settings
 ///
@@ -1283,10 +1307,23 @@ pub struct LayoutSettings {
     /// Against the book's CSS: decides where a generic family that the book writes leads.
     pub generic_families: BTreeMap<GenericFamily, Vec<String>>,
     /// Column pitch (vertical) / line height (horizontal).
-    /// `None` derives it from CSS `line-height` or a default ratio.
+    /// `None` derives it from the `line-height` of the `body` element or a
+    /// default ratio, and lets the `line-height` of each element set the
+    /// height of its lines.
     ///
-    /// Against the book's CSS: `Some` overrides the `line-height` of the book, `None` follows it.
+    /// Against the book's CSS: `Some` overrides the `line-height` of every
+    /// element under [`LinePitchMode::Override`], the default, and stands in
+    /// for the one of `body` under [`LinePitchMode::Base`]. `None` follows the
+    /// book.
     pub line_pitch: Option<f32>,
+    /// What a [`line_pitch`](LayoutSettings::line_pitch) does to the
+    /// `line-height` of the book. It makes no difference while `line_pitch` is
+    /// `None`.
+    ///
+    /// Against the book's CSS: [`LinePitchMode::Override`] replaces the
+    /// `line-height` of every element, [`LinePitchMode::Base`] keeps their
+    /// proportions.
+    pub line_pitch_mode: LinePitchMode,
     /// Ruby font size as a fraction of the base size.
     ///
     /// Against the book's CSS: always overrides; the `font-size` the book gives ruby readings is not read.
@@ -1772,6 +1809,7 @@ impl Default for LayoutSettings {
             latin_font_family: None,
             generic_families: BTreeMap::new(),
             line_pitch: None,
+            line_pitch_mode: LinePitchMode::Override,
             ruby_scale: 0.5,
             ruby_visible: true,
             letter_spacing: 0.0,
@@ -1967,6 +2005,14 @@ impl LayoutSettings {
         self
     }
 
+    /// These settings with
+    /// [`line_pitch_mode`](LayoutSettings::line_pitch_mode) set.
+    #[must_use]
+    pub fn with_line_pitch_mode(mut self, value: LinePitchMode) -> Self {
+        self.line_pitch_mode = value;
+        self
+    }
+
     /// These settings with [`ruby_visible`](LayoutSettings::ruby_visible) set.
     #[must_use]
     pub fn with_ruby_visible(mut self, value: bool) -> Self {
@@ -2100,6 +2146,7 @@ impl LayoutSettings {
             latin_font_family,
             generic_families,
             line_pitch,
+            line_pitch_mode: _,
             ruby_scale,
             ruby_visible: _,
             letter_spacing,
@@ -2239,6 +2286,7 @@ impl LayoutSettings {
             latin_font_family: _,
             generic_families: _,
             line_pitch: _,
+            line_pitch_mode: _,
             ruby_scale: _,
             ruby_visible: _,
             letter_spacing: _,

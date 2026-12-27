@@ -6,7 +6,9 @@
 //! 本ごとに「書字方向」と「組み方」（ページ割り・スクロール・固定レイアウト）が決まっていて、
 //! 基準の 1 ファイルが 1 つの組に当たる。
 
+use hayate_kumihan::Format;
 use hayate_kumihan::WritingMode;
+use hayate_kumihan::{LayoutSettings, LinePitchMode};
 
 use crate::{png, stored_zip, synthetic_fixed_epub, synthetic_fixed_files, LayoutKind};
 
@@ -24,8 +26,33 @@ pub(crate) struct Case {
     pub page: Option<PageSize>,
     pub epub: Vec<u8>,
     pub kind: LayoutKind,
+    /// 本の形式。
+    pub format: Format,
+    /// 行の送りの設定。
+    pub pitch: Pitch,
     /// 書字方向。`None` なら本の CSS に任せる。
     pub mode: Option<WritingMode>,
+}
+
+/// 行の送りの設定。`line-height` を読むのは `Book` と `Base` だけ。
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Pitch {
+    /// 基準の設定の送りで全部の行を組む。
+    Fixed,
+    /// 送りを指定せず、本に従う。
+    Book,
+    /// 基準の設定の送りを `body` の行の高さに置き換える。
+    Base,
+}
+
+impl Pitch {
+    pub(crate) fn apply(self, settings: &mut LayoutSettings) {
+        match self {
+            Pitch::Fixed => {}
+            Pitch::Book => settings.line_pitch = None,
+            Pitch::Base => settings.line_pitch_mode = LinePitchMode::Base,
+        }
+    }
 }
 
 /// 小さいページの大きさ。箱の組の本は短い文で何度もページが変わるように、小さく組む。
@@ -611,6 +638,94 @@ fn box_books() -> Vec<(&'static str, Book)> {
     ]
 }
 
+/// `line-height` を書かない本。
+fn lh_none() -> Book {
+    boxed(
+        "p{margin:0}h2{margin:0;font-size:1.5em}.b{font-size:2em}td{border:1px solid #333}",
+        "<h2>本のままの見出し</h2><p>朝の光で<span class=\"b\">大きい字</span>を見ていた。<ruby>車<rt>くるま</rt></ruby>は海から来た。</p><p style=\"-webkit-text-emphasis:dot\">港の船の音が町に寄る。</p><table><tr><td>朝</td><td>光と音</td></tr></table><p>新しい本を開いて、ゆっくり読んだ。横に長い路を、一人で歩いて行く。窓から海が見える朝であった。</p>",
+    )
+}
+
+/// `body` の指定、切り上げの止まる見出し、大きさの混ざる行、長さと数の指定、`sup`。
+fn lh_body(body: &str) -> Book {
+    let css = format!(
+        "body{{line-height:{body}}}p{{margin:0}}h1,h2,h3{{margin:0}}.b{{font-size:2em}}.px{{line-height:24px}}.n{{line-height:1.1}}sup{{line-height:0}}"
+    );
+    boxed(
+        &css,
+        "<h1>大見出し</h1><h2>中見出し</h2><h3>小見出し</h3><p>地の文に<big>大きな字</big>と<span class=\"b\">二倍の字</span>を入れる。</p><p class=\"px\">長さで書いた段落。<span class=\"b\">大きい字</span>の後も続く。</p><p class=\"n\">数で書いた段落。<span class=\"b\">大きい字</span>の後も続く。</p><p>注の号<sup>1</sup>のある段落。風は海から来て、港の船の音がゆっくりと町に寄る。新しい本を開いて、ゆっくり読んだ。</p><p>横に長い路を、一人で歩いて行く。窓から海が見える朝であった。</p>",
+    )
+}
+
+/// 詰めた段落の、左右のルビと両側の圏点。ページの頭と終わりに来る。
+fn lh_ruby() -> Book {
+    boxed(
+        "p{margin:0;line-height:1.2}.l ruby{ruby-position:under}.e{-webkit-text-emphasis:dot}.u{-webkit-text-emphasis:dot;text-emphasis-position:under}",
+        "<p><ruby>朝<rt>あさ</rt></ruby>の<ruby>光<rt>ひかり</rt></ruby>が差し込み、本の上の紙を白く見せていた。</p><p class=\"l\"><ruby>車<rt>くるま</rt></ruby>は<ruby>海<rt>うみ</rt></ruby>から来て、港の船の音がゆっくりと町に寄る。</p><p><span class=\"e\">上の点</span>と<span class=\"u\">下の点</span>を置く段落。新しい本を開いて、ゆっくり読んだ。</p><p>横に長い路を、一人で歩いて行く。<ruby>窓<rt>まど</rt></ruby>から海が見える朝であった。名前はまだ知らぬ。</p><p><ruby>船<rt>ふね</rt></ruby>が出る。<span class=\"u\">下の点</span>がページの終わりに来る。</p>",
+    )
+}
+
+/// 段組みの中の、高さの違う段落。ページをまたぐ長さにする。
+fn lh_columns() -> Book {
+    let pair = "<p class=\"a\">詰めた段落。吾輩は猫である。名前はまだ知らぬ。窓から海と船が見える朝であった。</p><p class=\"c\">空きのある段落。新しい本を開いて、ゆっくり読んだ。</p>";
+    boxed(
+        "p{margin:0}.m{column-count:2;column-gap:12px}.a{line-height:1}.c{line-height:3}",
+        &format!(
+            "<div class=\"m\">{}</div><p>段の後の段落。</p>",
+            pair.repeat(4)
+        ),
+    )
+}
+
+/// 字より低い行の下線・縁取り・行内の式。
+fn lh_tight() -> Book {
+    boxed(
+        "p{margin:0;line-height:0.5}.u{text-decoration:underline}.s{-webkit-text-stroke:1px #c00}",
+        "<p><span class=\"u\">下線のある詰めた行。吾輩は猫である。</span></p><p class=\"s\">線のある詰めた行。名前はまだ知らぬ。</p><p>式<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mfrac><mi>a</mi><mi>b</mi></mfrac></math>のある行。窓から海と船が見える朝であった。新しい本を開いて、ゆっくり読んだ。</p>",
+    )
+}
+
+/// 青空文庫の本文。注記の行内の `line-height: 0` を通る。
+fn lh_aozora() -> Book {
+    let text = "自作の本\n自作の著者\n\n朝の光《ひかり》が差し込み、本の上の紙を白く見せていた。\n［＃「大きな字」は２段階大きな文字］大きな字の行と、［＃「小さな字」は１段階小さな文字］小さな字の行。\n風は海から来て、港の船の音がゆっくりと町に寄る。\n新しい本を開いて、ゆっくり読んだ。\n";
+    Book {
+        epub: text.as_bytes().to_vec(),
+        // 注記はページに出ないので、字体に要る字に数えない。
+        text: "自作の本自作の著者朝の光ひかりが差し込み、本の上の紙を白く見せていた。大きな字の行と、小さな字の行。風は海から来て、港の船の音がゆっくりと町に寄る。新しい本を開いて、ゆっくり読んだ。".to_string(),
+    }
+}
+
+/// `line_pitch` を指定しない設定と `Base` で組む本。
+fn line_height_cases() -> Vec<Case> {
+    let (h, v) = (Some(WritingMode::Horizontal), Some(WritingMode::Vertical));
+    let case = |name: &str, book: Book, pitch, mode| Case {
+        name: name.into(),
+        set: "line-height",
+        page: Some(BOX_PAGE),
+        epub: book.epub,
+        kind: LayoutKind::Pages,
+        format: Format::Epub,
+        pitch,
+        mode,
+    };
+    let mut list = vec![
+        case("h-lh-none", lh_none(), Pitch::Book, h),
+        case("v-lh-none", lh_none(), Pitch::Book, v),
+        case("h-lh-body", lh_body("1.6"), Pitch::Book, h),
+        case("v-lh-ruby", lh_ruby(), Pitch::Book, v),
+        case("h-lh-columns", lh_columns(), Pitch::Book, h),
+        case("h-lh-base", lh_body("3"), Pitch::Base, h),
+        case("h-lh-base-zero", lh_body("0"), Pitch::Base, h),
+        case("v-lh-base", lh_ruby(), Pitch::Base, v),
+        case("h-lh-tight", lh_tight(), Pitch::Book, h),
+    ];
+    list.push(Case {
+        format: Format::Aozora,
+        ..case("h-lh-aozora", lh_aozora(), Pitch::Book, h)
+    });
+    list
+}
+
 /// 基準に使う本の一覧（名前順ではなく、足した順）。
 pub(crate) fn cases() -> Vec<Case> {
     let case = |name: &str, book: Book, kind, mode| Case {
@@ -619,6 +734,8 @@ pub(crate) fn cases() -> Vec<Case> {
         page: None,
         epub: book.epub,
         kind,
+        format: Format::Epub,
+        pitch: Pitch::Fixed,
         mode,
     };
     let v = Some(WritingMode::Vertical);
@@ -639,6 +756,8 @@ pub(crate) fn cases() -> Vec<Case> {
             name: "fixed-layout".into(),
             epub: synthetic_fixed_epub(),
             kind: LayoutKind::Fixed,
+            format: Format::Epub,
+            pitch: Pitch::Fixed,
             mode: h,
         },
         Case {
@@ -647,6 +766,8 @@ pub(crate) fn cases() -> Vec<Case> {
             name: "scroll-flow".into(),
             epub: scroll_book(5).epub,
             kind: LayoutKind::Flow,
+            format: Format::Epub,
+            pitch: Pitch::Fixed,
             mode: h,
         },
         Case {
@@ -655,6 +776,8 @@ pub(crate) fn cases() -> Vec<Case> {
             name: "scroll-stacked".into(),
             epub: scroll_book(5).epub,
             kind: LayoutKind::Stacked,
+            format: Format::Epub,
+            pitch: Pitch::Fixed,
             mode: v,
         },
     ];
@@ -666,10 +789,13 @@ pub(crate) fn cases() -> Vec<Case> {
                 page: Some(BOX_PAGE),
                 epub: book.epub.clone(),
                 kind: LayoutKind::Pages,
+                format: Format::Epub,
+                pitch: Pitch::Fixed,
                 mode,
             });
         }
     }
+    list.extend(line_height_cases());
     list
 }
 
@@ -685,6 +811,12 @@ pub(crate) fn used_chars() -> std::collections::BTreeSet<char> {
         bidi(),
         long_horizontal(),
         monospace_mix(),
+        lh_none(),
+        lh_body("1.6"),
+        lh_ruby(),
+        lh_columns(),
+        lh_tight(),
+        lh_aozora(),
     ];
     for book in &books {
         set.extend(book.text.chars());

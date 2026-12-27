@@ -18,9 +18,9 @@ use crate::color::Color;
 use crate::css::{
     AlignItems, BackgroundRepeat, BackgroundSize, BlendKeyword, BorderImageRepeat, BoxSizing,
     CaptionSide, Clear, ComputedStyle, DecorationStyle, Display, EmptyCells, FlexDirection, Float,
-    FontKerning, FontVariantPosition, Hyphens, ItemAlignment, JustifyContent, LineBreak, LineStyle,
-    ObjectFit, Overflow, PageContext, PageParity, Position, ResolveContext, RubyOverhang,
-    StyleSheet, TableLayout, TextAlign, TextAutospace, TextOrientation, TextOverflow,
+    FontKerning, FontVariantPosition, Hyphens, ItemAlignment, JustifyContent, LineBreak,
+    LineHeight, LineStyle, ObjectFit, Overflow, PageContext, PageParity, Position, ResolveContext,
+    RubyOverhang, StyleSheet, TableLayout, TextAlign, TextAutospace, TextOrientation, TextOverflow,
     TextSpacingTrim, TextWrap, TrackSize, TransformFn,
 };
 use crate::display::{
@@ -37,7 +37,7 @@ use crate::html::{
 use crate::location::{CharOffset, TextRange};
 use crate::sheet_cache::{CssText, SheetCache, Source};
 use crate::whitespace::{self, PlainMask};
-use crate::{FontAlias, Hyphenation, LayoutSettings, PageSide, WritingMode};
+use crate::{FontAlias, Hyphenation, LayoutSettings, LinePitchMode, PageSide, WritingMode};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -170,6 +170,8 @@ struct GlyphDeco {
     decoration_thickness: Option<f32>,
     /// `vertical-align` baseline shift, ratio of font size.
     baseline_shift: f32,
+    /// 字の要素の `line-height` の px（掛け直す前）。指定が無いか、読まないときは 0。
+    line_height: f32,
     /// 縦組みの横倒しの欧文の字に付く、分ける所を引くための材料（並びの字が分け合う）。
     word: Option<Arc<word_runs::LazyWord>>,
 }
@@ -190,6 +192,7 @@ impl GlyphDeco {
             && self.text_color.is_none()
             && self.decoration_thickness.is_none()
             && self.baseline_shift == 0.0
+            && self.line_height == 0.0
     }
 }
 
@@ -1043,15 +1046,21 @@ enum Segment {
         block_after: f32,
         /// Heading block: line advance snaps to the pitch grid.
         heading: bool,
+        /// ルビと傍点が要る行の高さ（[`note_floor`]）。
+        notes: f32,
+        /// ブロックの `line-height`。指定が無いか、読まないときは `None`。
+        height: Option<BlockHeight>,
+        /// 行内の要素の `line-height` を持つ字がある。
+        inline_heights: bool,
         /// `border-radius` for the block background box.
         radius: f32,
         /// `break-inside: avoid`.
         break_inside_avoid: bool,
         /// `break-after: avoid`: keep this block with the start of the next one.
         break_after_avoid: bool,
-        /// `orphans` / `widows` for this block.
-        orphans: usize,
-        widows: usize,
+        /// `orphans` / `widows` for this block（CSS で 1〜100 に抑えてある）。
+        orphans: u8,
+        widows: u8,
         /// Flex/grid container this block is an item of.
         container: Option<Box<ContainerTag>>,
         /// Element-level `writing-mode` differing from the book
@@ -1313,6 +1322,8 @@ struct ShapeStyle {
     hyphens: Hyphens,
     letter_spacing: f32,
     baseline_shift: f32,
+    /// 字の要素の `line-height` の px（掛け直す前）。指定が無いか、読まないときは 0。
+    line_height: f32,
     break_all: bool,
     keep_all: bool,
     overflow_wrap: crate::css::OverflowWrap,
@@ -1512,6 +1523,14 @@ fn effective_hyphens(css: Option<Hyphens>, setting: Hyphenation) -> Hyphens {
 }
 
 impl RunStyle {
+    /// ブロックと同じ `line-height` の字は、値を持たない。行の高さを測る側がブロックの指定を
+    /// 使うので、字の装飾を確保せずに済む。
+    fn share_line_height(&mut self, own: &ComputedStyle, block: &ComputedStyle) {
+        if self.shape.line_height != 0.0 && own.line_height == block.line_height {
+            std::rc::Rc::make_mut(&mut self.shape).line_height = 0.0;
+        }
+    }
+
     fn from_computed(
         style: &ComputedStyle,
         settings: &LayoutSettings,
@@ -1688,6 +1707,15 @@ impl RunStyle {
                 hyphens: effective_hyphens(style.hyphens, settings.hyphenation),
                 letter_spacing: style.letter_spacing + settings.letter_spacing,
                 baseline_shift: style.baseline_shift,
+                line_height: match style.line_height {
+                    Some(lh)
+                        if settings.line_pitch.is_none()
+                            || settings.line_pitch_mode == LinePitchMode::Base =>
+                    {
+                        lh.used_ratio(style.font_size) * style.font_size
+                    }
+                    _ => 0.0,
+                },
                 break_all: style.break_all,
                 keep_all: style.keep_all,
                 overflow_wrap: style.overflow_wrap,
@@ -4405,7 +4433,8 @@ fn lay_out_of_flow(
                 };
                 pending_after = *block_after;
                 used += before + inner_cs + inner_ce;
-                let mut breaker = LineBreaker::with_style(items, *align, break_style);
+                let mut breaker =
+                    LineBreaker::with_style(items, *align, break_style, Strut::new(place.pitch));
                 breaker.shared = Some(shared);
                 let mut lines = Vec::new();
                 while let Some(line) = breaker.next_line(len) {
@@ -4419,7 +4448,9 @@ fn lay_out_of_flow(
                 }
                 // `text-wrap: balance` などは、行の数がページに収まる長さのときだけ組み直す。
                 if break_style.wrap != TextWrap::Wrap {
-                    lines = break_lines_styled(items, *align, len, break_style, Some(shared));
+                    let strut = Strut::new(place.pitch);
+                    lines =
+                        break_lines_styled(items, *align, len, break_style, Some(shared), strut);
                 }
                 if !vertical {
                     let rows = fit_rows(&lines, |l| line_advance(l, Strut::new(place.pitch)));
@@ -7334,10 +7365,12 @@ fn chapter_segments(
     svg_fonts: &mut SvgFontCache,
     frames: &mut PageFrames,
     pitch: f32,
+    height_scale: f32,
 ) -> Vec<Segment> {
     let settings = run.settings;
     // 式の点の上限は章ごと。まとめて組んでも、章ごとに組んでも、同じ結果にする。
     shaper.math_dots = shaper::MAX_CHAPTER_DOTS;
+    shaper.line_heights_seen = false;
     // 中で `run` は行内の組み方の名前に使うので、止める印は別の名前で持つ。
     let run_shared = run.shared;
     let named = run.shared.reads_page_selectors();
@@ -7549,7 +7582,8 @@ fn chapter_segments(
                 resolved
             };
             let effective: &ComputedStyle = marker_style.as_deref().unwrap_or(block_style.as_ref());
-            let run = RunStyle::from_computed(effective, settings, font_aliases);
+            let mut run = RunStyle::from_computed(effective, settings, font_aliases);
+            run.share_line_height(effective, &block_style);
             let ordered = block_refs
                 .iter()
                 .rev()
@@ -7891,7 +7925,13 @@ fn chapter_segments(
                     .split_last()
                     .is_some_and(|(_, rest)| rest.iter().any(|i| matches!(i, Item::Break(_))));
             if meaningful {
+                // 注記の下限は、指定のあるブロックと `Base` でしか使わない。
+                let wants_notes = (height_scale > 0.0 && block_style.line_height.is_some())
+                    || (settings.line_pitch.is_some()
+                        && settings.line_pitch_mode == LinePitchMode::Base);
+                let notes = if wants_notes { note_floor(items) } else { 0.0 };
                 segments.push(Segment::Text {
+                    inline_heights: std::mem::take(&mut shaper.line_heights_seen),
                     items: std::mem::take(items),
                     align: flow_align(&block_style, vertical),
                     chapter,
@@ -7913,11 +7953,19 @@ fn chapter_segments(
                     },
                     block_after: margin_after.clamp(0.0, 10_000.0),
                     heading: block.is_heading(),
+                    notes,
+                    height: block_style
+                        .line_height
+                        .filter(|_| height_scale > 0.0)
+                        .map(|lh| {
+                            let font = block_style.font_size;
+                            BlockHeight::new(lh, font, height_scale, notes)
+                        }),
                     radius: block_radius,
                     break_inside_avoid: block_style.break_inside_avoid,
                     break_after_avoid: block_style.break_after_avoid,
-                    orphans: block_style.orphans,
-                    widows: block_style.widows,
+                    orphans: u8::try_from(block_style.orphans).unwrap_or(u8::MAX),
+                    widows: u8::try_from(block_style.widows).unwrap_or(u8::MAX),
                     container: container_tag.clone().map(|mut tag| {
                         if flushed > 0 {
                             tag.new_item = false;
@@ -8022,7 +8070,8 @@ fn chapter_segments(
         place_without_chars(&mut items, block_start);
         if let Some(text) = &content_replacement {
             if !text.is_empty() {
-                let run = RunStyle::from_computed(&block_style, settings, font_aliases);
+                let mut run = RunStyle::from_computed(&block_style, settings, font_aliases);
+                run.share_line_height(&block_style, &block_style);
                 let from = items.len();
                 if vertical {
                     push_vertical_text(shaper, text, block_style.font_size, &run, 0, &mut items);
@@ -8365,6 +8414,7 @@ fn chapter_segments(
                     let style = warichu::scaled(&open_warichu, style);
                     let ctx_node = style_cache.node_of(ctx.elem);
                     let mut run = RunStyle::from_computed(&style, settings, font_aliases);
+                    run.share_line_height(&style, &block_style);
                     if ctx_node == block_node {
                         // Block background paints as a box; the
                         // inline run must not paint it again
@@ -8532,7 +8582,8 @@ fn chapter_segments(
                         {
                             let fl = first_letter_style.as_ref().expect("checked");
                             first_letter_done = true;
-                            let fl_run = RunStyle::from_computed(fl, settings, font_aliases);
+                            let mut fl_run = RunStyle::from_computed(fl, settings, font_aliases);
+                            fl_run.share_line_height(fl, &block_style);
                             let first: String = t.chars().take(1).collect();
                             let rest: String = t.chars().skip(1).collect();
                             if vertical {
@@ -8798,6 +8849,7 @@ fn chapter_segments(
                     );
                     let style = warichu::scaled(&open_warichu, style);
                     let mut run = RunStyle::from_computed(&style, settings, font_aliases);
+                    run.share_line_height(&style, &block_style);
                     // 見えない字は押せないようにする。
                     run.paint.link = ctx
                         .link
@@ -8870,6 +8922,7 @@ fn chapter_segments(
                             );
                             let style = warichu::scaled(&open_warichu, style);
                             let mut run = RunStyle::from_computed(&style, settings, font_aliases);
+                            run.share_line_height(&style, &block_style);
                             run.paint.link = base_run
                                 .ctx
                                 .link
@@ -9087,6 +9140,7 @@ fn chapter_segments(
                     }
                     let style = warichu::scaled(&open_warichu, style);
                     let mut run = RunStyle::from_computed(&style, settings, font_aliases);
+                    run.share_line_height(&style, &block_style);
                     // 見えない字は押せないようにする。
                     run.paint.link = ctx
                         .link
@@ -9689,6 +9743,8 @@ struct Line {
     holds_next: bool,
     /// 強制の改行が作る空行なら、その改行の本文の位置。ほかは `NO_BREAK_OFFSET`。
     break_offset: u32,
+    /// 字の下の端より下に残す長さ。`None` は [`under_text`]。
+    under: Option<f32>,
 }
 
 /// 行分けに効く指定。箱の飾りの有無によらず、どの段落にも渡す（飾りの箱を作らずに済ませる小さな値）。
@@ -9752,6 +9808,8 @@ impl BreakStyle {
 #[derive(Clone)]
 struct LineBreaker<'a> {
     items: &'a [Item],
+    /// 行の高さを決める指定。指定のある横組みのブロックでは、行を返すときに下の余りを入れる。
+    strut: Option<Strut>,
     /// `items[pos]` の前に読む項目（分けた式や、置き換えた本文の字）。次に読む項目が末尾に来る
     /// 逆順で持つので、次の項目を置き換える手間は、残りの項目の数によらない。
     pending: Vec<Item>,
@@ -9854,6 +9912,7 @@ impl<'a> LineBreaker<'a> {
     fn with_align(items: &'a [Item], align: TextAlign) -> Self {
         Self {
             items,
+            strut: None,
             pending: Vec::new(),
             word_buffer: Vec::new(),
             after_space: false,
@@ -9878,8 +9937,9 @@ impl<'a> LineBreaker<'a> {
         }
     }
 
-    fn with_style(items: &'a [Item], align: TextAlign, style: &BreakStyle) -> Self {
+    fn with_style(items: &'a [Item], align: TextAlign, style: &BreakStyle, strut: Strut) -> Self {
         let mut breaker = Self::with_align(items, align);
+        breaker.strut = Some(strut);
         breaker.line_break = style.line_break;
         breaker.hanging = style.hanging;
         breaker.align_last = style.align_last;
@@ -10086,6 +10146,7 @@ impl<'a> LineBreaker<'a> {
             inter_character: self.inter_character,
             holds_next,
             break_offset: NO_BREAK_OFFSET,
+            under: None,
         };
         if let Some((next, every_line)) = self.pending_align.take() {
             self.align = next;
@@ -10238,6 +10299,14 @@ impl<'a> LineBreaker<'a> {
     }
 
     fn next_line(&mut self, max_len: f32) -> Option<Line> {
+        let mut line = self.break_line(max_len)?;
+        if let Some(strut) = self.strut.filter(|s| s.block.is_some() && !s.vertical) {
+            line.under = line_metrics(&line, strut).under;
+        }
+        Some(line)
+    }
+
+    fn break_line(&mut self, max_len: f32) -> Option<Line> {
         // 取り消されたら行を作らない。途中の結果は呼んだ側が捨てる。
         if self.shared.is_some_and(RunShared::cancelled) {
             return None;
@@ -10816,12 +10885,13 @@ fn under_text(advance: f32) -> f32 {
     advance * 0.12
 }
 
-/// 横書きの行の中の字の下の端の、行の上の端からの位置。行の厚みは `advance`。
-fn text_bottom(advance: f32) -> f32 {
-    advance - under_text(advance)
+/// 横書きの行の中の字の下の端の、行の上の端からの位置。行の厚みは `advance` で、下の余りは
+/// 行が持つ物（無ければ [`under_text`]）。
+fn line_bottom(line: &Line, advance: f32) -> f32 {
+    advance - line.under.unwrap_or_else(|| under_text(advance))
 }
 
-/// 式の基準線の、行の上の端からの位置。`bottom` は [`text_bottom`]。
+/// 式の基準線の、行の上の端からの位置。`bottom` は [`line_bottom`]。
 fn math_baseline(bottom: f32, baseline_size: f32) -> f32 {
     bottom - baseline_size * 0.2
 }
@@ -10997,9 +11067,67 @@ thread_local! {
 
 /// `break-after: avoid` の先読みが区間から使う長さ。
 struct KeptMeasure {
+    /// 先頭の行がページの頭に来たときに下げる量。
+    lowering: f32,
     first: f32,
     head: f32,
     full: f32,
+}
+
+/// ブロックの `line-height`。
+#[derive(Debug, Clone, Copy)]
+struct BlockHeight {
+    /// 行の高さ（px）。
+    line: f32,
+    /// ブロックの字の大きさ。
+    font: f32,
+    /// 掛け直す前の指定の px。
+    px: f32,
+    /// 数の指定の倍率。長さの指定は 0。
+    ratio: f32,
+}
+
+impl BlockHeight {
+    /// `px`（掛け直す前の指定）のブロック。字の大きさの半分より低くはしない。行が低いほど
+    /// 1 ページに入る行が増えて、際限が無くなるので。
+    fn new(height: LineHeight, font: f32, scale: f32, notes: f32) -> Self {
+        let px = height.used_ratio(font) * font;
+        Self {
+            line: (px * scale).max(font * 0.5).max(notes),
+            font,
+            px,
+            ratio: match height {
+                LineHeight::Number(_) => height.used_ratio(font),
+                _ => 0.0,
+            },
+        }
+    }
+}
+
+impl BlockHeight {
+    /// 同じ指定のブロックかを比べる値。
+    fn key(self) -> (u32, u32) {
+        (self.line.to_bits(), self.ratio.to_bits())
+    }
+}
+
+/// ブロックのルビと傍点が要る行の高さ。親の字と、上下の注記の場所を足した物で、注記が無ければ 0。
+/// ルビのある行と無い行で間が変わらないように、ブロックの全部の行の下限にする。
+fn note_floor(items: &[Item]) -> f32 {
+    let (mut base, mut over, mut under) = (0.0f32, 0.0f32, 0.0f32);
+    for item in items {
+        item_extent(item, false, false, &mut |low, high, size| {
+            if high > size || low < 0.0 {
+                base = base.max(size);
+                over = over.max(high - size);
+                under = under.max(-low);
+            }
+        });
+    }
+    match base > 0.0 {
+        true => base + over + under,
+        false => 0.0,
+    }
 }
 
 /// 行の厚みを決める、ブロックの側の指定。
@@ -11009,34 +11137,296 @@ struct Strut {
     pitch: f32,
     /// 厚みを行の送りの倍数に切り上げる。見出しの後の本文の行がそろうようにする。
     snaps: bool,
+    /// ブロックに指定があるときの行の高さ。あれば、行の送りと切り上げは使わない。
+    block: Option<BlockHeight>,
+    /// 行内の要素の指定に掛ける比。0 なら読まない。
+    scale: f32,
+    /// 指定の無いブロックの行の下限（[`note_floor`]）。
+    notes: f32,
+    vertical: bool,
 }
 
 impl Strut {
+    /// 要素の `line-height` を読まない所（表、箱、流れから外した箱）。
     fn new(pitch: f32) -> Self {
         Self {
             pitch,
             snaps: false,
+            block: None,
+            scale: 0.0,
+            notes: 0.0,
+            vertical: false,
         }
     }
 
-    /// 本文の流れのブロック。見出しは行の送りの倍数に切り上げる。
-    fn flow(pitch: f32, heading: bool) -> Self {
+    /// 本文の流れのブロック。指定の無い見出しは行の送りの倍数に切り上げる。
+    fn flow(
+        pitch: f32,
+        heading: bool,
+        block: Option<BlockHeight>,
+        inline: bool,
+        scale: f32,
+        notes: f32,
+        vertical: bool,
+    ) -> Self {
         Self {
             pitch,
-            snaps: heading,
+            snaps: heading && block.is_none(),
+            block,
+            scale: if block.is_some() || inline {
+                scale
+            } else {
+                0.0
+            },
+            notes,
+            vertical,
         }
     }
 }
 
-/// 1 行の厚み（次の行までの送り）。先読みも実際の行もこれで決める。行の送りより大きい字の
-/// ある行は、字が隣の行に重ならないように広げる。
-fn line_advance(line: &Line, strut: Strut) -> f32 {
-    let advance = strut.pitch.max(line_max_font(line) * 1.35);
-    if strut.snaps {
-        (advance / strut.pitch).ceil() * strut.pitch
-    } else {
-        advance
+/// 項目の字・ルビの読み・圏点が占める範囲（下の端, 上の端, 親の字の大きさ）を渡す。横組みは
+/// 字の下の端、縦組みは行の中央が 0 で、行の頭の側（上、縦組みは右）が正。`shifted` なら
+/// `vertical-align` の上げ下げも数える。
+fn item_extent(item: &Item, vertical: bool, shifted: bool, reach: &mut dyn FnMut(f32, f32, f32)) {
+    let span = |size: f32, shift: f32| {
+        let low = if vertical { -size / 2.0 } else { 0.0 } + shift * size;
+        (low, low + size)
+    };
+    let mark_gap = if vertical { 2.0 } else { 1.0 };
+    let letter = |g: &Glyph, shift: bool, reach: &mut dyn FnMut(f32, f32, f32)| {
+        let size = g.font_size;
+        let moved = if shift && shifted {
+            g.baseline_shift()
+        } else {
+            0.0
+        };
+        let (low, high) = span(size, moved);
+        reach(low, high, size);
+        if let Some(mark) = g.emphasis() {
+            match g.emphasis_under() {
+                true => reach(low - mark_gap - mark.font_size, low - mark_gap, size),
+                false => reach(high + mark_gap, high + mark_gap + mark.font_size, size),
+            }
+        }
+    };
+    match item {
+        Item::Glyph(g) => letter(g, true, reach),
+        Item::Tcy { glyphs, .. } | Item::Sideways(glyphs, _) => {
+            glyphs.iter().for_each(|g| letter(g, true, reach))
+        }
+        Item::VerticalRun(glyphs) => glyphs.iter().for_each(|g| letter(g, false, reach)),
+        Item::Ruby { base, rt, left, .. } => {
+            base.iter().for_each(|g| letter(g, false, reach));
+            if let Some(reading) = rt.first() {
+                let size = base.first().map_or(0.0, |g| g.font_size);
+                let (low, high) = span(size, 0.0);
+                let gap = decoration_gap(size);
+                match *left {
+                    true => reach(low - gap - reading.font_size, low - gap, size),
+                    false => reach(high + gap, high + gap + reading.font_size, size),
+                }
+            }
+        }
+        Item::Hyphen {
+            glyph,
+            active: true,
+        } => letter(glyph, false, reach),
+        Item::Warichu { size, .. } => {
+            let (low, high) = span(*size, 0.0);
+            reach(low, high, *size);
+        }
+        _ => {}
     }
+}
+
+/// 項目の字の大きさと指定の行の高さ（指定が無ければ 0）を渡す。式と画像は、大きさを
+/// 下限として返す。
+fn item_heights(item: &Item, each: &mut dyn FnMut(f32, f32)) -> f32 {
+    let mut glyph = |g: &Glyph| {
+        let own = g.deco.as_deref().map_or(0.0, |d| d.line_height);
+        each(g.font_size, own);
+    };
+    match item {
+        Item::Glyph(g) => glyph(g),
+        Item::Ruby { base, .. } => base.iter().for_each(&mut glyph),
+        Item::Tcy { glyphs, .. } | Item::Sideways(glyphs, _) | Item::VerticalRun(glyphs) => {
+            glyphs.iter().for_each(&mut glyph)
+        }
+        Item::Warichu { size, .. } => each(*size, 0.0),
+        Item::Math { cross, .. } | Item::InlineImage { cross, .. } => return *cross,
+        _ => {}
+    }
+    0.0
+}
+
+/// 1 行の高さの量。
+#[derive(Debug, Clone, Copy)]
+struct LineMetrics {
+    /// 次の行までの送り。
+    advance: f32,
+    /// 指定のあるブロックの横組みの行で、字の下の端より下に残す長さ。`None` は [`under_text`]。
+    under: Option<f32>,
+    /// 字と注記が占める範囲（[`item_extent`] の座標）。指定の無いブロックは空。
+    low: f32,
+    high: f32,
+    /// 範囲の中の、いちばん大きい字。
+    font: f32,
+    vertical: bool,
+}
+
+impl LineMetrics {
+    /// 字の枠と注記が行の箱の外に出る量（頭の側と終わりの側）。頭の側は横組みの上と
+    /// 縦組みの右。指定の無いブロックは、どちらも 0。
+    fn overflow(&self) -> (f32, f32) {
+        if self.low > self.high {
+            return (0.0, 0.0);
+        }
+        // 行の終わりの側の端から、`item_extent` の 0 までの長さ。
+        let origin = if self.vertical {
+            self.advance / 2.0
+        } else {
+            self.under.unwrap_or_else(|| under_text(self.advance))
+        };
+        (
+            (origin + self.high - self.advance).max(0.0),
+            (-origin - self.low).max(0.0),
+        )
+    }
+
+    /// ページや段（`cross` 高）より高い行は、その高さに抑える。
+    fn fit(&mut self, line: &mut Line, cross: f32) {
+        if self.advance <= cross {
+            return;
+        }
+        self.advance = cross;
+        self.under = self.under.map(|u| u.min((cross - self.font).max(0.0)));
+        line.under = self.under;
+        let (head, tail) = self.overflow();
+        self.advance = (cross - head - tail).max(0.0);
+    }
+}
+
+/// 1 行の高さの量を、行の項目を 1 回なめて求める。先読みも実際の行もこれで決める。
+///
+/// 指定の無いブロックは行の送りで、行の送りより大きい字の行と、行内で高い指定を持つ行は広げる。
+/// 指定のあるブロックは、支柱と行内の項目の高さから決める。
+fn line_metrics(line: &Line, strut: Strut) -> LineMetrics {
+    let mut metrics = LineMetrics {
+        advance: 0.0,
+        under: None,
+        low: f32::INFINITY,
+        high: f32::NEG_INFINITY,
+        font: 0.0,
+        vertical: strut.vertical,
+    };
+    let Some(block) = strut.block else {
+        let mut own_height = 0.0f32;
+        for item in &line.items {
+            metrics.font = metrics.font.max(item_font(item));
+            if strut.scale > 0.0 {
+                item_heights(item, &mut |_, own| {
+                    own_height = own_height.max(own * strut.scale)
+                });
+            }
+        }
+        let advance = strut
+            .pitch
+            .max(metrics.font * 1.35)
+            .max(strut.notes)
+            .max(own_height);
+        metrics.advance = if strut.snaps {
+            (advance / strut.pitch).ceil() * strut.pitch
+        } else {
+            advance
+        };
+        return metrics;
+    };
+    let halves = |font: f32, height: f32| {
+        let lead = (height - font) / 2.0;
+        (font * 0.88 + lead, font * 0.12 + lead)
+    };
+    let (mut above, strut_below) = halves(block.font, block.line);
+    let (mut below, mut tallest, mut floor) = (strut_below, block.line, 0.0f32);
+    for item in &line.items {
+        let flat = item_heights(item, &mut |font, own| {
+            // 自分の指定が無い字は、ブロックの指定。数の指定は、その字の大きさに掛ける。
+            let height = if own > 0.0 {
+                own * strut.scale
+            } else if block.ratio > 0.0 {
+                block.ratio * font * strut.scale
+            } else {
+                block.line
+            };
+            metrics.font = metrics.font.max(font);
+            tallest = tallest.max(height);
+            let (a, b) = halves(font, height);
+            above = above.max(a);
+            below = below.max(b);
+        });
+        floor = floor.max(flat);
+        item_extent(item, strut.vertical, true, &mut |low, high, _| {
+            metrics.low = metrics.low.min(low);
+            metrics.high = metrics.high.max(high);
+        });
+    }
+    if strut.vertical {
+        // 縦組みは字を行の中央にそろえるので、高い方を取る。
+        metrics.advance = tallest.max(floor);
+    } else {
+        metrics.advance = (above + below).max(floor);
+        let base = (block.line * 0.12).min((block.line - block.font) / 2.0);
+        metrics.under = Some(base + below - strut_below);
+    }
+    metrics
+}
+
+/// 1 行の厚み（次の行までの送り）。
+fn line_advance(line: &Line, strut: Strut) -> f32 {
+    line_metrics(line, strut).advance
+}
+
+/// 行の厚みと、頭の側と終わりの側のはみ出し。
+fn line_overflow(line: &Line, strut: Strut) -> (f32, f32) {
+    line_metrics(line, strut).overflow()
+}
+
+/// 段の高さ `limit` まで、行を先頭から `n` 段に詰め、各段の終わりを返す。行は（段の頭に
+/// 来たとき下げる量、行の厚み、下にはみ出す量）。どの段にも 1 行は置く。
+fn fill_columns(lines: &[(f32, f32, f32)], limit: f32, n: usize) -> Vec<usize> {
+    let mut ends = Vec::with_capacity(n);
+    let mut at = 0;
+    while ends.len() < n && at < lines.len() {
+        let mut height = lines[at].0 + lines[at].1;
+        at += 1;
+        while let Some(&(_, advance, tail)) = lines.get(at) {
+            if height + advance + tail > limit + 0.5 {
+                break;
+            }
+            height += advance;
+            at += 1;
+        }
+        ends.push(at);
+    }
+    ends
+}
+
+/// 残りの行のうち、高さ `avail` の段の組に置く分を、各段の終わりで返す。全部が入る組では、
+/// 段の高さがそろうように配る。
+fn balance_columns(lines: &[(f32, f32, f32)], avail: f32, n: usize) -> Vec<usize> {
+    let full = fill_columns(lines, avail, n);
+    if full.last() != Some(&lines.len()) {
+        return full;
+    }
+    let (mut low, mut high) = (0.0f32, avail.max(0.0));
+    for _ in 0..24 {
+        let middle = (low + high) / 2.0;
+        if fill_columns(lines, middle, n).last() == Some(&lines.len()) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    fill_columns(lines, high, n)
 }
 
 /// Ruby reading step along the base span. A reading no longer than
@@ -11814,7 +12204,7 @@ fn formula_fit(line: &Line, advance: f32, below: f32) -> RowFit {
     if !line.items.iter().any(|i| matches!(i, Item::Math { .. })) {
         return RowFit::default();
     }
-    let bottom = text_bottom(advance);
+    let bottom = line_bottom(line, advance);
     let top = line
         .items
         .iter()
@@ -11901,7 +12291,7 @@ fn room_below(line: &Line, next: Option<(&Line, f32)>) -> f32 {
         Item::Ruby { .. } | Item::Warichu { .. } | Item::InlineImage { .. } => false,
         _ => true,
     });
-    let bottom = text_bottom(advance);
+    let bottom = line_bottom(next, advance);
     if !plain {
         // ルビや圏点が次の行の上へ出るときは、その分だけ負にする。
         return (bottom - next.items.iter().map(item_top).fold(0.0, f32::max)).min(0.0);
@@ -11981,6 +12371,7 @@ fn place_row(
     pitch: f32,
     max_len: f32,
 ) -> LineInk {
+    let under = line.under.unwrap_or_else(|| under_text(pitch));
     let mut ink = LineInk::default();
     let (offset, gaps, space_gap) = align_offsets(line, max_len, line.align);
     let mut links = LinkTracker::new(false);
@@ -11989,10 +12380,7 @@ fn place_row(
         x += gaps.get(idx).copied().unwrap_or(0.0);
         match item {
             Item::Glyph(g) => {
-                let gy = y_top + pitch
-                    - g.font_size
-                    - under_text(pitch)
-                    - g.baseline_shift() * g.font_size;
+                let gy = y_top + pitch - g.font_size - under - g.baseline_shift() * g.font_size;
                 decorate(page, g, x, gy, g.advance, g.font_size, false);
                 links.note(page, g, x, gy, g.advance, g.font_size);
                 emit_emphasis_horizontal(page, g, x, gy);
@@ -12014,7 +12402,7 @@ fn place_row(
                 let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
                 let (pad_before, pad_after) = ruby_padding(span, rt_total, *hang);
                 x += pad_before;
-                let gy = y_top + pitch - base_size - under_text(pitch);
+                let gy = y_top + pitch - base_size - under;
                 let mut bx = x;
                 for g in base {
                     decorate(page, g, bx, gy, g.advance, g.font_size, false);
@@ -12038,7 +12426,7 @@ fn place_row(
             }
             Item::Tcy { glyphs, .. } => {
                 for g in glyphs {
-                    let gy = y_top + pitch - g.font_size - under_text(pitch);
+                    let gy = y_top + pitch - g.font_size - under;
                     decorate(page, g, x, gy, g.advance, g.font_size, false);
                     links.note(page, g, x, gy, g.advance, g.font_size);
                     ink.push(page, placement(g, x, gy, g.advance, g.font_size, false));
@@ -12049,10 +12437,7 @@ fn place_row(
             // 上げ下げ（`baseline_shift`）を基線に反映する。
             Item::Sideways(glyphs, _) => {
                 for g in glyphs {
-                    let gy = y_top + pitch
-                        - g.font_size
-                        - under_text(pitch)
-                        - g.baseline_shift() * g.font_size;
+                    let gy = y_top + pitch - g.font_size - under - g.baseline_shift() * g.font_size;
                     decorate(page, g, x, gy, g.advance, g.font_size, false);
                     links.note(page, g, x, gy, g.advance, g.font_size);
                     emit_emphasis_horizontal(page, g, x, gy);
@@ -12066,7 +12451,7 @@ fn place_row(
                 size,
                 outer,
             } => {
-                let top = y_top + pitch - size - under_text(pitch);
+                let top = y_top + pitch - size - under;
                 match outer.cell(content, *size) {
                     Some(cell) => {
                         decorate(page, &cell, x, top, item.advance(), *size, false);
@@ -12105,7 +12490,7 @@ fn place_row(
             }
             Item::Hyphen { glyph, active } => {
                 if *active {
-                    let gy = y_top + pitch - glyph.font_size - under_text(pitch);
+                    let gy = y_top + pitch - glyph.font_size - under;
                     ink.push(
                         page,
                         placement(glyph, x, gy, glyph.advance, glyph.font_size, false),
@@ -12122,7 +12507,7 @@ fn place_row(
                 ..
             } => {
                 // Baseline aligned with the surrounding text.
-                let baseline = y_top + math_baseline(text_bottom(pitch), *baseline_size);
+                let baseline = y_top + math_baseline(pitch - under, *baseline_size);
                 for r in &extra.rects {
                     page.items.push(DisplayItem::Rect(RectPlacement {
                         rect: Rect {
@@ -12158,7 +12543,7 @@ fn place_row(
                 let top = match lift {
                     // The bottom edge on the baseline (the same line as the glyphs'),
                     // kept inside the row.
-                    Some(rise) => (y_top + pitch - under_text(pitch) - rise - height).max(line_top),
+                    Some(rise) => (y_top + pitch - under - rise - height).max(line_top),
                     None => (y_top + (pitch - height) / 2.0).max(line_top),
                 };
                 if !*hidden {
@@ -13340,12 +13725,32 @@ fn merge_multicol_segments(segments: Vec<Segment>) -> Vec<Segment> {
         };
         if mergeable {
             if let (
-                Segment::Text { items, align, .. },
+                Segment::Text {
+                    mut items,
+                    align,
+                    height,
+                    inline_heights,
+                    ..
+                },
                 Some(Segment::Text {
-                    items: prev_items, ..
+                    items: prev_items,
+                    height: prev_height,
+                    inline_heights: prev_inline,
+                    ..
                 }),
             ) = (segment, out.last_mut())
             {
+                *prev_inline |= inline_heights;
+                if height.map(BlockHeight::key) != prev_height.map(BlockHeight::key) {
+                    // 支柱は 1 つなので低い方にして、高い方のブロックの字には自分の指定を持たせる。
+                    keep_line_height(prev_items, *prev_height);
+                    keep_line_height(&mut items, height);
+                    *prev_height =
+                        prev_height
+                            .zip(height)
+                            .map(|(a, b)| if a.line <= b.line { a } else { b });
+                    *prev_inline = true;
+                }
                 prev_items.push(Item::AlignChange(align, false));
                 prev_items.extend(items);
             }
@@ -13354,6 +13759,34 @@ fn merge_multicol_segments(segments: Vec<Segment>) -> Vec<Segment> {
         }
     }
     out
+}
+
+/// ブロックの指定を、自分の指定の無い字に持たせる。段組みで高さの違うブロックを 1 つにするとき。
+fn keep_line_height(items: &mut [Item], height: Option<BlockHeight>) {
+    let Some(block) = height else {
+        return;
+    };
+    let keep = |g: &mut Glyph| {
+        if g.deco.as_deref().map_or(0.0, |d| d.line_height) > 0.0 {
+            return;
+        }
+        let own = if block.ratio > 0.0 {
+            block.ratio * g.font_size
+        } else {
+            block.px
+        };
+        Arc::make_mut(g.deco.get_or_insert_with(Default::default)).line_height = own;
+    };
+    for item in items {
+        match item {
+            Item::Glyph(g) => keep(g),
+            Item::Ruby { base, .. } => base.iter_mut().for_each(keep),
+            Item::Tcy { glyphs, .. } | Item::Sideways(glyphs, _) | Item::VerticalRun(glyphs) => {
+                glyphs.iter_mut().for_each(keep)
+            }
+            _ => {}
+        }
+    }
 }
 
 // ---------- Flex / grid container layout ----------
@@ -13402,7 +13835,14 @@ struct Placement {
 }
 
 fn break_lines(items: &[Item], align: TextAlign, len: f32) -> Vec<Line> {
-    break_lines_styled(items, align, len, &BreakStyle::default(), None)
+    break_lines_styled(
+        items,
+        align,
+        len,
+        &BreakStyle::default(),
+        None,
+        Strut::new(len),
+    )
 }
 
 fn break_lines_styled(
@@ -13411,9 +13851,10 @@ fn break_lines_styled(
     len: f32,
     style: &BreakStyle,
     shared: Option<&RunShared>,
+    strut: Strut,
 ) -> Vec<Line> {
     let break_at = |width: f32| -> Vec<Line> {
-        let mut breaker = LineBreaker::with_style(items, align, style);
+        let mut breaker = LineBreaker::with_style(items, align, style, strut);
         breaker.shared = shared;
         breaker.formula_len = Some(len);
         let mut lines = Vec::new();
@@ -13634,6 +14075,7 @@ fn item_cross_size_v(
         content_inline,
         &BreakStyle::of(&content.style),
         Some(shared),
+        Strut::new(pitch),
     );
     let mut cross = lines
         .iter()
@@ -14355,6 +14797,7 @@ fn layout_grid(
                     (inline_size - is - ie).max(10.0),
                     &BreakStyle::of(&contents[i].style),
                     Some(shared),
+                    Strut::new(pitch),
                 )
             },
         });
@@ -14827,6 +15270,26 @@ fn layout_chapters_inner(
             body_style.font_size * ratio
         })
         .clamp(1.0, run.font_size_cap);
+    // 要素の `line-height` に掛ける比。0 は読まない。
+    let height_scale = match (settings.line_pitch, settings.line_pitch_mode) {
+        (None, _) => 1.0,
+        (Some(_), LinePitchMode::Override) => 0.0,
+        (Some(_), LinePitchMode::Base) => {
+            // `body { font-size: 0 }` は空きを消すための指定で、下限の 1px になる。行の高さの
+            // 基準にすると指定のある行が何十倍にもなるので、本文の字の大きさを基準にする。
+            let font = if body_style.font_size > 1.0 {
+                body_style.font_size
+            } else {
+                settings.font_size
+            };
+            let base = body_style
+                .line_height
+                .map_or(if vertical { 1.9 } else { 1.8 }, |lh| lh.used_ratio(font));
+            pitch / (font * base)
+        }
+    };
+    let notes_scale =
+        f32::from(settings.line_pitch.is_some() && settings.line_pitch_mode == LinePitchMode::Base);
     let mut frames = PageFrames {
         rules: run.shared.reads_page_selectors().then(|| {
             (
@@ -14928,6 +15391,7 @@ fn layout_chapters_inner(
             &mut svg_fonts,
             &mut frames,
             pitch,
+            height_scale,
         ));
     }
 
@@ -14986,6 +15450,8 @@ fn layout_chapters_inner(
     // (right edge for vertical, top for horizontal). Columns/rows
     // advance by their own width, so heading lines get more room.
     let mut cursor = 0.0f32;
+    // いまのページで、行の下（縦組みは左）へ出た字の終わり。帯をつなぐ長さに入れる。
+    let mut tail_end = 0.0f32;
     let mut text_w = geo.content_width();
     let mut text_h = geo.content_height();
     let mut lines_per_page;
@@ -15035,6 +15501,7 @@ fn layout_chapters_inner(
         // 改ページ。1 つの区間が何ページにもなるので、上限はここでも見て、届いたら残りを組まない。
         macro_rules! new_page {
             () => {{
+                cursor = cursor.max(std::mem::take(&mut tail_end));
                 push_page(&mut pages, &mut page, &mut cursor, settings);
                 // float は置いたページにだけある。位置は次のページで 0 から数え直す。
                 floats.clear();
@@ -15515,6 +15982,7 @@ fn layout_chapters_inner(
                     (col_len - is - ie).max(10.0),
                     break_style,
                     Some(run.shared),
+                    Strut::new(pitch),
                 );
                 let per_page = (((text_w - cs - ce) / pitch) as usize).max(1);
                 for (n, part) in lines.chunks(per_page).enumerate() {
@@ -15587,6 +16055,7 @@ fn layout_chapters_inner(
                     (text_w * 0.85 - is - ie).max(10.0),
                     break_style,
                     Some(run.shared),
+                    Strut::new(pitch),
                 );
                 let avail = text_h - cs - ce;
                 // 段に入る高さは、式のために足す厚みも数える。次の行との間で決まる量と、段の
@@ -15834,9 +16303,13 @@ fn layout_chapters_inner(
                                 width,
                                 part_break,
                                 Some(run.shared),
+                                Strut::flow(pitch, *heading, None, false, 0.0, 0.0, vertical),
                             );
                             let rows = fit_rows(&broken, |line| {
-                                line_advance(line, Strut::flow(pitch, *heading))
+                                line_advance(
+                                    line,
+                                    Strut::flow(pitch, *heading, None, false, 0.0, 0.0, vertical),
+                                )
                             });
                             let mut lines = Vec::new();
                             for (line, (advance, fit)) in broken.into_iter().zip(rows) {
@@ -15947,6 +16420,9 @@ fn layout_chapters_inner(
                 block_before,
                 block_after,
                 heading,
+                height: block_height,
+                inline_heights,
+                notes,
                 radius: _,
                 break_inside_avoid,
                 break_after_avoid,
@@ -15958,6 +16434,16 @@ fn layout_chapters_inner(
                 mark,
                 ..
             } => {
+                let (orphans, widows) = (usize::from(*orphans), usize::from(*widows));
+                let strut = Strut::flow(
+                    pitch,
+                    *heading,
+                    *block_height,
+                    *inline_heights,
+                    height_scale,
+                    *notes * notes_scale,
+                    vertical,
+                );
                 if page.items.is_empty() {
                     page.chapter_index = *chapter;
                 }
@@ -16002,16 +16488,33 @@ fn layout_chapters_inner(
                 if *break_inside_avoid && cursor > 0.0 && columns.is_none() {
                     let full_len = if vertical { text_h } else { text_w };
                     let cross_full = if vertical { text_w } else { text_h };
-                    let lines =
-                        break_lines_styled(items, *align, full_len, break_style, Some(run.shared));
-                    let needed: f32 = fit_rows(&lines, |l| line_advance(l, Strut::new(pitch)))
-                        .iter()
-                        .map(|(advance, fit)| match vertical {
-                            true => *advance,
-                            false => advance + fit.extra,
-                        })
-                        .sum();
-                    if needed <= cross_full && cursor + needed > cross_full + 0.5 {
+                    let lines = break_lines_styled(
+                        items,
+                        *align,
+                        full_len,
+                        break_style,
+                        Some(run.shared),
+                        strut,
+                    );
+                    let edge = |l: Option<&Line>| l.map_or((0.0, 0.0), |l| line_overflow(l, strut));
+                    let (lower, tail) = (edge(lines.first()).0, edge(lines.last()).1);
+                    let needed: f32 = fit_rows(&lines, |l| {
+                        line_advance(
+                            l,
+                            Strut {
+                                snaps: false,
+                                ..strut
+                            },
+                        )
+                    })
+                    .iter()
+                    .map(|(advance, fit)| match vertical {
+                        true => *advance,
+                        false => advance + fit.extra,
+                    })
+                    .sum();
+                    let needed = needed + tail;
+                    if needed + lower <= cross_full && cursor + needed > cross_full + 0.5 {
                         new_page!();
                     }
                 }
@@ -16025,30 +16528,35 @@ fn layout_chapters_inner(
                     let measure = |items: &[Item],
                                    align: TextAlign,
                                    bs: &BreakStyle,
-                                   heading: bool,
+                                   strut: Strut,
                                    orphans: usize,
                                    widows: usize| {
                         #[cfg(test)]
                         AVOID_LOOKAHEAD_WORK.with(|w| w.set(w.get() + 1));
                         let lines =
-                            break_lines_styled(items, align, full_len, bs, Some(run.shared));
+                            break_lines_styled(items, align, full_len, bs, Some(run.shared), strut);
                         let cross = |take: usize| {
                             lines
                                 .iter()
                                 .take(take)
                                 .map(|l| {
-                                    let a = line_advance(l, Strut::flow(pitch, heading));
+                                    let a = line_advance(l, strut);
                                     match vertical {
                                         true => a,
                                         false => {
-                                            a + on_grid(formula_fit(l, a, 0.0), heading, pitch)
+                                            a + on_grid(formula_fit(l, a, 0.0), strut.snaps, pitch)
                                                 .extra
                                         }
                                     }
                                 })
                                 .sum::<f32>()
+                                + take
+                                    .min(lines.len())
+                                    .checked_sub(1)
+                                    .map_or(0.0, |last| line_overflow(&lines[last], strut).1)
                         };
                         KeptMeasure {
+                            lowering: lines.first().map_or(0.0, |l| line_overflow(l, strut).0),
                             first: cross(1),
                             // 分けられない長さのブロックは、全部が同じページに要る。
                             head: cross(if lines.len() < orphans.max(1) + widows {
@@ -16066,7 +16574,7 @@ fn layout_chapters_inner(
                         .as_deref()
                         .map_or(0.0, |st| box_insets(st, vertical).2);
                     let this = kept_measures.remove(&(seg_idx - 1)).unwrap_or_else(|| {
-                        measure(items, *align, break_style, *heading, *orphans, *widows)
+                        measure(items, *align, break_style, strut, orphans, widows)
                     });
                     let first_fits = this.first + pad_first + cursor <= cross_full + 0.5;
                     if first_fits {
@@ -16090,6 +16598,9 @@ fn layout_chapters_inner(
                                 columns: None,
                                 mark: None,
                                 heading: next_heading,
+                                height: next_height,
+                                inline_heights: next_inline,
+                                notes: next_notes,
                                 block_before: next_before,
                                 block_after: next_after,
                                 break_after_avoid: next_avoid,
@@ -16107,9 +16618,17 @@ fn layout_chapters_inner(
                                     next_items,
                                     *next_align,
                                     next_break,
-                                    *next_heading,
-                                    *next_orphans,
-                                    *next_widows,
+                                    Strut::flow(
+                                        pitch,
+                                        *next_heading,
+                                        *next_height,
+                                        *next_inline,
+                                        height_scale,
+                                        *next_notes * notes_scale,
+                                        vertical,
+                                    ),
+                                    usize::from(*next_orphans),
+                                    usize::from(*next_widows),
                                 )
                             });
                             needed += *next_before;
@@ -16121,7 +16640,9 @@ fn layout_chapters_inner(
                             needed += next.head;
                             break;
                         }
-                        if needed <= cross_full && cursor + needed > cross_full + 0.5 {
+                        if needed + this.lowering <= cross_full
+                            && cursor + needed > cross_full + 0.5
+                        {
                             new_page!();
                         }
                     }
@@ -16135,7 +16656,7 @@ fn layout_chapters_inner(
                 // strand too few lines here (or leave a widow
                 // and the whole block fits one page) it moves
                 // to the next page whole.
-                if cursor > 0.0 && columns.is_none() && (*orphans > 1 || *widows > 1) {
+                if cursor > 0.0 && columns.is_none() && (orphans > 1 || widows > 1) {
                     let full_len = if vertical { text_h } else { text_w };
                     let cross_full = if vertical { text_w } else { text_h };
                     // 直前が、後ろと離さないブロック（見出しなど）か。
@@ -16149,13 +16670,15 @@ fn layout_chapters_inner(
                         );
                     // float の横の短い行と、見出しの後の切り所は、実際に流すのと同じ長さで
                     // 行を分けて数える。
-                    let (total, fitting) = if floats.is_empty() && !after_kept {
+                    let (total, fitting) = if floats.is_empty() && !after_kept && strut.scale == 0.0
+                    {
                         let lines = break_lines_styled(
                             items,
                             *align,
                             full_len,
                             break_style,
                             Some(run.shared),
+                            strut,
                         );
                         let fitting = ((cross_full - cursor) / pitch).floor() as usize;
                         (lines.len(), fitting)
@@ -16164,7 +16687,8 @@ fn layout_chapters_inner(
                             .as_deref()
                             .map_or((0.0, 0.0, 0.0, 0.0), |st| box_insets(st, vertical));
                         let len = full_len - pad_is - pad_ie;
-                        let mut breaker = LineBreaker::with_style(items, *align, break_style);
+                        let mut breaker =
+                            LineBreaker::with_style(items, *align, break_style, strut);
                         breaker.shared = Some(run.shared);
                         breaker.full_len =
                             Some((len - hanging - trailing - inset_start - inset_end).max(10.0));
@@ -16174,13 +16698,19 @@ fn layout_chapters_inner(
                         while let Some(line) = breaker.next_line(
                             line_room(&floats, at, vertical, len, (*hanging, *trailing), insets).0,
                         ) {
-                            at += line_advance(&line, Strut::flow(pitch, *heading));
+                            let metrics = line_metrics(&line, strut);
+                            let (head, tail) = metrics.overflow();
+                            // ページの頭の行は下げるので、その分も数える。
+                            if total == 0 && page.items.is_empty() && page.lines.is_empty() {
+                                at += head;
+                            }
+                            at += metrics.advance.min(cross_full);
                             total += 1;
-                            fitting += usize::from(at <= cross_full + 0.5);
+                            fitting += usize::from(at + tail <= cross_full + 0.5);
                         }
                         (total, fitting)
                     };
-                    let orphan_violation = total > fitting && fitting < *orphans;
+                    let orphan_violation = total > fitting && fitting < orphans;
                     // まとめて移る先は次のページなので、そのページの行数で見る。
                     let next = frames.page(page_name, pages.len() + 1);
                     let next_cross = if vertical {
@@ -16190,15 +16720,15 @@ fn layout_chapters_inner(
                     };
                     let next_lines = (next_cross / pitch).floor().max(1.0) as usize;
                     let widow_violation =
-                        total > fitting && total - fitting < *widows && total <= next_lines;
+                        total > fitting && total - fitting < widows && total <= next_lines;
                     // 見出しの後は、まとめて送ると見出しだけが残る。`widows` 行を次のページに
                     // 回して分けられるなら、そこで分ける。
                     if widow_violation
                         && !orphan_violation
                         && after_kept
-                        && total >= orphans.max(&1) + *widows
+                        && total >= orphans.max(1) + widows
                     {
-                        split_after = Some(total - *widows);
+                        split_after = Some(total - widows);
                     } else if orphan_violation || widow_violation {
                         new_page!();
                     }
@@ -16284,7 +16814,7 @@ fn layout_chapters_inner(
                         }
                         None => None,
                     };
-                    let mut breaker = LineBreaker::with_style(items, *align, break_style);
+                    let mut breaker = LineBreaker::with_style(items, *align, break_style, strut);
                     breaker.shared = Some(run.shared);
                     // 隣の段の字に重ならないように、ぶら下げは段の間まで。
                     // 行を分けるときは段に配る前で、最後の段かどうかは分からないので、どの段も同じにする。
@@ -16302,27 +16832,69 @@ fn layout_chapters_inner(
                         };
                         lines.push(line);
                     }
+                    // 行の高さがそろわないブロックは、高さを足して段に配る。段より高い行は、
+                    // 段の高さに抑える。
+                    let measured: Vec<LineMetrics> = lines
+                        .iter_mut()
+                        .map(|line| {
+                            let mut metrics = line_metrics(line, strut);
+                            metrics.fit(line, cross_len);
+                            metrics
+                        })
+                        .collect();
+                    let uneven = strut.scale > 0.0;
+                    let heights: Vec<(f32, f32, f32)> = if uneven {
+                        measured
+                            .iter()
+                            .map(|m| {
+                                let (head, tail) = m.overflow();
+                                (head, m.advance, tail)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     let mut idx = 0usize;
                     while idx < lines.len() {
-                        let rows_cap = (((cross_len - cursor) / pitch).floor() as usize).max(1);
-                        if cursor > 0.0 && rows_cap < 2 && lines.len() - idx > n {
-                            new_page!();
-                            continue;
-                        }
-                        let chunk = (lines.len() - idx).min(rows_cap * n);
-                        let per_col = chunk.div_ceil(n).min(rows_cap).max(1);
+                        let ends: Vec<usize> = if uneven {
+                            let rest = &heights[idx..];
+                            let avail = cross_len - cursor;
+                            let first = rest[0].0 + rest[0].1 + rest[0].2;
+                            let second = rest.get(1).map_or(0.0, |r| r.1);
+                            if cursor > 0.0
+                                && (first > avail + 0.5
+                                    || (rest.len() > n && first + second > avail + 0.5))
+                            {
+                                new_page!();
+                                continue;
+                            }
+                            balance_columns(rest, avail, n)
+                                .into_iter()
+                                .map(|end| idx + end)
+                                .collect()
+                        } else {
+                            let rows_cap = (((cross_len - cursor) / pitch).floor() as usize).max(1);
+                            if cursor > 0.0 && rows_cap < 2 && lines.len() - idx > n {
+                                new_page!();
+                                continue;
+                            }
+                            let chunk = (lines.len() - idx).min(rows_cap * n);
+                            let per_col = chunk.div_ceil(n).min(rows_cap).max(1);
+                            (1..=n).map(|col| idx + chunk.min(col * per_col)).collect()
+                        };
+                        let next_idx = ends.last().copied().unwrap_or(lines.len());
                         let placed_from = PlacedFrom::now(&page);
                         let start_cursor = cursor;
                         let mut col_height = 0.0f32;
-                        for col in 0..n {
+                        let mut from = idx;
+                        for (col, &until) in ends.iter().enumerate() {
                             let mut cross = cursor;
-                            for row in 0..per_col {
-                                let li = idx + col * per_col + row;
-                                if li >= idx + chunk {
-                                    break;
-                                }
+                            if from < until {
+                                cross += heights.get(from).map_or(0.0, |h| h.0);
+                            }
+                            for li in from..until {
                                 let line = &lines[li];
-                                let advance = line_advance(line, Strut::flow(pitch, *heading));
+                                let advance = measured[li].advance;
                                 // Lines beside an intruding float
                                 // start past it (first column/tier
                                 // only; later columns are clear of
@@ -16337,19 +16909,11 @@ fn layout_chapters_inner(
                                     false => {
                                         let next = lines
                                             .get(li + 1)
-                                            .filter(|_| row + 1 < per_col && li + 1 < idx + chunk)
-                                            .map(|next| {
-                                                (
-                                                    next,
-                                                    line_advance(
-                                                        next,
-                                                        Strut::flow(pitch, *heading),
-                                                    ),
-                                                )
-                                            });
+                                            .filter(|_| li + 1 < until)
+                                            .map(|next| (next, measured[li + 1].advance));
                                         let fit =
                                             formula_fit(line, advance, room_below(line, next));
-                                        on_grid(fit, *heading, pitch)
+                                        on_grid(fit, strut.snaps, pitch)
                                     }
                                 };
                                 if vertical {
@@ -16384,7 +16948,13 @@ fn layout_chapters_inner(
                                 }
                                 cross += advance + fit.extra;
                             }
-                            col_height = col_height.max(cross - cursor);
+                            // 段の最後の行の下へ出る分まで、段組の高さにする。
+                            let tail = match until.checked_sub(1) {
+                                Some(last) if from < until => measured[last].overflow().1,
+                                _ => 0.0,
+                            };
+                            col_height = col_height.max(cross - cursor + tail);
+                            from = until;
                         }
                         // `column-rule`: a line in each gutter.
                         if let Some(column_rule) = columns.as_deref().and_then(|spec| spec.rule) {
@@ -16432,7 +17002,7 @@ fn layout_chapters_inner(
                             }
                         }
                         cursor += col_height;
-                        idx += chunk;
+                        idx = next_idx;
                         // Block box behind this page's column group.
                         if background.is_some()
                             || border.is_some()
@@ -16517,7 +17087,7 @@ fn layout_chapters_inner(
                     let mut frags: Vec<Frag> = Vec::new();
                     let mut frag: Option<Frag> = None;
                     let full_len = (if vertical { text_h } else { text_w }) - pad_is - pad_ie;
-                    let mut breaker = LineBreaker::with_style(items, *align, break_style);
+                    let mut breaker = LineBreaker::with_style(items, *align, break_style, strut);
                     breaker.shared = Some(run.shared);
                     let mut first_line_pending = first_line.is_some();
                     // float の箱を置く。後ろの箱の 1 行目と同じページに置くので、入らなければ、
@@ -16536,11 +17106,12 @@ fn layout_chapters_inner(
                         let probe_len =
                             (full_len - *hanging - *trailing - inset_start - inset_end).max(10.0);
                         let first_advance = {
-                            let mut probe = LineBreaker::with_style(items, *align, break_style);
+                            let mut probe =
+                                LineBreaker::with_style(items, *align, break_style, strut);
                             probe.shared = Some(run.shared);
                             probe
                                 .next_line(probe_len)
-                                .map_or(0.0, |l| line_advance(&l, Strut::flow(pitch, *heading)))
+                                .map_or(0.0, |l| line_advance(&l, strut))
                         };
                         let cross_len = if vertical { text_w } else { text_h };
                         let need = (fpad + active.span as f32 * pitch).max(pad_cs + first_advance);
@@ -16658,24 +17229,32 @@ fn layout_chapters_inner(
                         // float の横で分けた行が次のページに回るときは、そのページの長さで
                         // 分け直す。
                         let before_line = (!floats.is_empty()).then(|| breaker.clone());
-                        let Some(line) = breaker.next_line(max_len) else {
+                        let Some(mut line) = breaker.next_line(max_len) else {
                             break;
                         };
                         let line_len: f32 = line.items.iter().map(|i| i.advance()).sum();
-                        let advance = line_advance(&line, Strut::flow(pitch, *heading));
+                        let cross_len = if vertical { text_w } else { text_h };
+                        let mut metrics = line_metrics(&line, strut);
+                        metrics.fit(&mut line, cross_len);
+                        let advance = metrics.advance;
+                        let (over_head, over_tail) = metrics.overflow();
+                        // ページの頭の行は、上（縦組みは右）にはみ出す分だけ下げる。
+                        let at_head = |page: &Page| page.items.is_empty() && page.lines.is_empty();
                         // 下に何も使えないときの、行に足す厚み。ページの終わりはこれで決める。
                         let grown = |line: &Line, advance: f32| match vertical {
                             true => advance,
                             false => {
                                 advance
-                                    + on_grid(formula_fit(line, advance, 0.0), *heading, pitch)
+                                    + on_grid(formula_fit(line, advance, 0.0), strut.snaps, pitch)
                                         .extra
                             }
                         };
-                        let cross_len = if vertical { text_w } else { text_h };
                         // ページを分けない式は、続きの行まで入らなければ、ここから次のページへ
                         // 送る。1 ページより高いときは分ける。先を読むのは、組の最初の行で 1 回だけ。
-                        let mut need = grown(&line, advance);
+                        let alone = grown(&line, advance)
+                            + over_tail
+                            + if at_head(&page) { over_head } else { 0.0 };
+                        let mut need = alone;
                         if line.holds_next && !held_group && cursor > 0.0 {
                             let mut probe = breaker.clone();
                             let mut held = true;
@@ -16686,11 +17265,10 @@ fn layout_chapters_inner(
                                     break;
                                 };
                                 held = next.holds_next;
-                                need +=
-                                    grown(&next, line_advance(&next, Strut::flow(pitch, *heading)));
+                                need += grown(&next, line_advance(&next, strut));
                             }
                             if need > cross_len {
-                                need = grown(&line, advance);
+                                need = alone;
                             }
                         }
                         held_group = line.holds_next;
@@ -16730,6 +17308,9 @@ fn layout_chapters_inner(
                         if let Some(f) = &mut frag {
                             f.max_len = f.max_len.max(line_len);
                         }
+                        if at_head(&page) {
+                            cursor += over_head;
+                        }
                         let line = if style_ref
                             .is_some_and(|st| st.text_overflow == TextOverflow::Ellipsis)
                             && line_len > max_len
@@ -16757,6 +17338,7 @@ fn layout_chapters_inner(
                                 align: line.align,
                                 inter_character: line.inter_character,
                                 holds_next: line.holds_next,
+                                under: line.under,
                             }
                         } else {
                             line
@@ -16770,10 +17352,10 @@ fn layout_chapters_inner(
                             false => {
                                 let next =
                                     breaker.clone().next_line(room(&floats, cursor + advance).0);
-                                let next =
-                                    next.as_ref().filter(|next| !next.holds_next).map(|next| {
-                                        (next, line_advance(next, Strut::flow(pitch, *heading)))
-                                    });
+                                let next = next
+                                    .as_ref()
+                                    .filter(|next| !next.holds_next)
+                                    .map(|next| (next, line_advance(next, strut)));
                                 let fit = formula_fit(&line, advance, room_below(&line, next));
                                 let fits = next.is_some_and(|(next, after)| {
                                     cursor + advance + fit.extra + grown(next, after)
@@ -16783,7 +17365,7 @@ fn layout_chapters_inner(
                                     true => fit,
                                     false => formula_fit(&line, advance, 0.0),
                                 };
-                                on_grid(fit, *heading, pitch)
+                                on_grid(fit, strut.snaps, pitch)
                             }
                         };
                         let emit_start = page.items.len();
@@ -16809,6 +17391,7 @@ fn layout_chapters_inner(
                             }
                         }
                         cursor += advance + fit.extra;
+                        tail_end = tail_end.max(cursor + over_tail);
                         placed += 1;
                     }
                     cursor += pad_ce;
@@ -17955,6 +18538,7 @@ mod hyphen_tests {
                 family_rest: Vec::new(),
                 book_faces: Vec::new(),
                 face_chosen: false,
+                line_height: 0.0,
                 weight: 400,
                 italic: false,
                 emphasis: false,

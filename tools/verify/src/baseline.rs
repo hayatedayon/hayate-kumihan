@@ -16,7 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use hayate_kumihan::display::{DisplayItem, GlyphOrientation, GlyphRole, Page};
-use hayate_kumihan::{BookSession, Engine, Format, LayoutSettings, OpenOptions};
+use hayate_kumihan::{BookSession, Engine, LayoutSettings, OpenOptions};
 
 use crate::synth::{cases, Case, TEST_FONT};
 use crate::{
@@ -110,7 +110,7 @@ fn open_case(case: &Case) -> Result<(BookSession, LayoutSettings), String> {
         .load_user_font_bytes(TEST_FONT)
         .map_err(|e| format!("字体を読めない: {e:?}"))?;
     let book = OpenOptions::default()
-        .open_bytes(&case.epub, Format::Epub)
+        .open_bytes(&case.epub, case.format)
         .map_err(|e| format!("本を開けない: {e:?}"))?;
     let session = engine
         .session(book)
@@ -122,6 +122,7 @@ fn open_case(case: &Case) -> Result<(BookSession, LayoutSettings), String> {
         settings.margin = Some(page.margin);
     }
     settings.font_family = font.families[0].clone();
+    case.pitch.apply(&mut settings);
     Ok((session, settings))
 }
 

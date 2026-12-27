@@ -83,6 +83,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 既定の設定は、ページが 600×800、字の大きさが 21、余白の指定はありません。指定が無い辺は本の `@page` の余白で組み、本にも無ければ 45 にします。`LayoutSettings::margin` や辺ごとの欄で指定した余白は、`@page` より優先します。`page` プロパティと名前付きの `@page`、`:first` で指定した余白にも対応します。`:left` と `:right` は、`LayoutSettings::first_page_side` で章の 1 ページ目の側を指定したときに効きます。見開きの綴じ側だけを広げるときは、左右の余白を広げて組み、`Page::translate` で外側へ寄せます。
 `LayoutSettings` は欄への代入のほか `with_*` の関数をつないで組み立てられ、範囲の外の値が実際にいくつで使われるかは `normalized` で分かります。
 段落の間を広げる、背景を消すといった読み手の好みは、利用者のスタイルシートとして `LayoutSettings::user_css` に CSS で指定できます。`!important` を付けない宣言は本の CSS が指定していない所にだけ効くので、本の指定より優先したい宣言には付けてください。このシートの `@import`・`@font-face`・`@page`、`page` プロパティ、`url()` を含む宣言は読まず、256 KiB を超えるシートは `validate` がエラーにします。
+行の高さは、本の要素ごとの `line-height` に従います。指定の無い所は `body` の指定か、指定が無ければ字の大きさの 1.8 倍（縦組みは 1.9 倍）を送りにします。
+`LayoutSettings::line_pitch` を指定すると全部の行がその送りになり、`line_pitch_mode` を `LinePitchMode::Base` にすると、`body` の行の高さだけを置き換えて、ほかの要素は `body` との比を保ちます。
+表のセルと回り込みの箱の中の行は、まだ要素の `line-height` を読みません。
 `LayoutSettings::color_scheme` を `ColorScheme::Dark` にすると、本やスタイルシートが `@media (prefers-color-scheme: dark)` に用意した暗い配色で組みます。本が `light-dark()` で指定した色や、`picture` の `source` の `media` で用意した画像も、この設定に従って切り替わります。dark の指定が無い本を暗くするには、`background_color` と、`override_css_color` を `true` にした `text_color` で色を指定してください（指定した色は本の色より優先します）。
 `LayoutSettings::latin_font_family` に字体の名前を指定すると、本が字体を書いていないか `serif` を指定した所で、欧文の字と数字をその字体で組めます。`override_css_font_family` を `true` にすると本の字体指定の代わりに設定の字体で組めますが、利用者のスタイルシートの字体指定と等幅の指定は残り、本に埋め込んだ字体は設定の字体に無い字にだけ使います。
 メモリの少ない端末では、`EngineBuilder` の `max_pages`・`max_display_items`・`max_user_font_bytes` で、組むときの上限を下げられます。
@@ -156,6 +159,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### 版を上げるときの手直し
 
+要素の `line-height` が行の高さに効くようになったので、`line_pitch` を指定しない設定では、指定のある本の行の高さとページの切れ目が変わります。
+今までの詰め方にするには `line_pitch` を指定してください。
 表示リストを自分で描く場合は、字の縁の線 `GlyphPlacement::effects().stroke` も描いてください（描かないと、塗りが透明な字が見えない本があります）。
 線の画素は `Fonts::glyph_stroke_image` で作れ、道形で描く場合は `Fonts::glyph_outline` の輪郭を太さ `stroke.width` の角の丸い線にして `stroke.color` で描き、塗りとの前後は `stroke.order` に従います。
 

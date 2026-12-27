@@ -2,7 +2,7 @@
 //! 範囲の中の値は丸めても変わらず、範囲の外の値は範囲の端になり、ページ割りの鍵は丸めた値で決まる。
 
 use crate::cache::settings_cache_key;
-use crate::{earlier_default_settings, LayoutSettings, NonLinear, WritingMode};
+use crate::{earlier_default_settings, LayoutSettings, LinePitchMode, NonLinear, WritingMode};
 
 fn in_range_cases() -> Vec<LayoutSettings> {
     let mut cases = vec![LayoutSettings::default(), earlier_default_settings()];
@@ -160,7 +160,8 @@ fn the_with_methods_make_the_same_settings_as_assignment() {
         .with_color_scheme(ColorScheme::Dark)
         .with_user_css("p {}")
         .with_default_language("ko")
-        .with_hyphenation(Hyphenation::Off);
+        .with_hyphenation(Hyphenation::Off)
+        .with_line_pitch_mode(LinePitchMode::Base);
     let by_assignment = LayoutSettings {
         page_width: 700.0,
         page_height: 900.0,
@@ -177,6 +178,7 @@ fn the_with_methods_make_the_same_settings_as_assignment() {
         latin_font_family: Some("B".to_string()),
         generic_families: fonts,
         line_pitch: Some(30.0),
+        line_pitch_mode: LinePitchMode::Base,
         ruby_scale: 0.4,
         ruby_visible: false,
         letter_spacing: 1.0,
@@ -216,6 +218,7 @@ fn the_with_methods_make_the_same_settings_as_assignment() {
         latin_font_family,
         generic_families,
         line_pitch,
+        line_pitch_mode,
         ruby_scale,
         ruby_visible,
         letter_spacing,

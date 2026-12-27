@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use hayate_kumihan::display::Rect;
 use hayate_kumihan::{
     BookPosition, CharOffset, Color, ColorScheme, GenericFamily, Hyphenation, LayoutSettings,
-    NonLinear, PageSide, WritingMode,
+    LinePitchMode, NonLinear, PageSide, WritingMode,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -32,6 +32,7 @@ fn every_field() -> LayoutSettings {
             (GenericFamily::Monospace, vec!["Mono D".to_string()]),
         ]))
         .with_line_pitch(30.0)
+        .with_line_pitch_mode(LinePitchMode::Base)
         .with_ruby_scale(0.4)
         .with_ruby_visible(false)
         .with_letter_spacing(1.5)

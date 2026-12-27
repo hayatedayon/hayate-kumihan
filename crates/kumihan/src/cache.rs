@@ -36,8 +36,8 @@ use crate::location::{BookPosition, CharOffset, PageBounds};
 use crate::pagination::{PageSpan, Pagination};
 use crate::reading::{self, PageLabel, PageProgress};
 use crate::{
-    ChapterRange, Color, Error, ErrorKind, GenericFamily, Hyphenation, LayoutSettings, NonLinear,
-    TextRange, WritingMode,
+    ChapterRange, Color, Error, ErrorKind, GenericFamily, Hyphenation, LayoutSettings,
+    LinePitchMode, NonLinear, TextRange, WritingMode,
 };
 
 /// FNV-1a over 64 bits, fed through explicit methods.
@@ -375,6 +375,7 @@ pub(crate) fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         latin_font_family,
         generic_families,
         line_pitch,
+        line_pitch_mode,
         ruby_scale,
         ruby_visible,
         letter_spacing,
@@ -434,6 +435,10 @@ pub(crate) fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         h.str(latin);
     }
     h.option(*line_pitch, KeyWriter::f32);
+    // `line_pitch` があるときだけ組み方が変わる。既定の値では書かず、前の設定の鍵を変えない。
+    if line_pitch.is_some() && *line_pitch_mode == LinePitchMode::Base {
+        h.str("line-pitch-base");
+    }
     if let Some(css) = user_css.as_deref().filter(|css| !css.is_empty()) {
         h.str("user-css");
         h.str(css);
@@ -574,6 +579,9 @@ impl PaginationCache {
     /// when a heading stopped being left alone at the end of a page,
     /// when formulas longer than a line began to be split into lines at their operators,
     /// which moves where pages break,
+    /// when the `line-height` of each element began to set the height of its lines,
+    /// when letters sticking out of those lines began to be kept inside the page, and
+    /// columns to be filled by the heights of the lines, which moves where pages break,
     /// and when the fonts of a book entered the book key.
     pub const FORMAT: u32 = 13;
 

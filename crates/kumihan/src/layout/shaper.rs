@@ -64,6 +64,8 @@ pub(super) struct Shaper<'a> {
     carets: HashMap<(crate::ligature::Key, usize), Option<Box<[f32]>>>,
     /// この章の数式が、斜めの線と円にまだ使える点の数。
     pub(super) math_dots: usize,
+    /// 行内の要素の `line-height` を持つ字を作った。区間を作る所で読んで戻す。
+    pub(super) line_heights_seen: bool,
     /// 字体の名前（小文字）に当たる、字体の一覧の家族名。無ければ `None`。
     installed: HashMap<String, Option<Arc<str>>>,
     /// 設定の `font_family`。
@@ -193,6 +195,7 @@ impl<'a> Shaper<'a> {
             starts: Vec::new(),
             carets: HashMap::new(),
             math_dots: MAX_CHAPTER_DOTS,
+            line_heights_seen: false,
             installed: HashMap::new(),
             body_setting: String::new(),
             generics: ChosenGenerics::default(),
@@ -1441,8 +1444,10 @@ impl Shaper<'_> {
         }
         .into_arc();
         // 区間の字形は、まれな装飾を 1 つの `GlyphDeco` で共有する（全部が既定なら作らない）。
+        self.line_heights_seen |= style.line_height != 0.0;
         let deco = GlyphDeco {
             baseline_shift: style.baseline_shift,
+            line_height: style.line_height,
             ..GlyphDeco::default()
         };
         let deco: Option<Arc<GlyphDeco>> = (!deco.is_default()).then(|| Arc::new(deco));

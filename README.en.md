@@ -86,6 +86,9 @@ A reader's own preferences, such as more space between paragraphs or no backgrou
 With `LayoutSettings::color_scheme` set to `ColorScheme::Dark`, pages are laid out with the dark colours that a book or a style sheet gives in `@media (prefers-color-scheme: dark)`. The setting also chooses the colours a book writes with `light-dark()` and the pictures it gives in the `media` attribute of a `source` in a `picture`. To darken a book that has no dark rules, set `background_color`, and `text_color` with `override_css_color` set to `true`; these colours win over the colours of the book.
 With a font name in `LayoutSettings::latin_font_family`, Latin letters and digits are set in that font wherever the book names no font or `serif`. Setting `override_css_font_family` to `true` uses your font instead of the book's `font-family`; a `font-family` of your own stylesheet still applies, monospace text stays monospace, and fonts embedded in the book are used only for characters your font lacks.
 On a device with little memory, the limits used while laying out can be lowered with `max_pages`, `max_display_items` and `max_user_font_bytes` of `EngineBuilder`.
+Line heights follow the `line-height` of each element of the book. Where there is none, the pitch comes from `body`, or is 1.8 times the font size (1.9 in vertical writing).
+Setting `LayoutSettings::line_pitch` gives every line that pitch; with `line_pitch_mode` set to `LinePitchMode::Base`, it replaces only the line height of `body`, and other elements keep their proportion to it.
+Lines in table cells and in floated boxes do not read the `line-height` of elements yet.
 The font size corresponds to the CSS `medium`, and the font size, line pitch, indent and letter spacing that a book writes in `px` or `pt` are multiplied by this value divided by 16.
 Lengths written in `em`, `rem` or `%`, and the lengths of margins, widths, borders and images, are not multiplied by this scale.
 The pixels of an image, SVG included, are made when a page is drawn, not when it is typeset.
@@ -156,6 +159,8 @@ These are for a screen that shows a book: there is nothing for editing text (ins
 
 ### Updating from an earlier version
 
+The `line-height` of each element now sets the height of its lines, so without a `line_pitch` the line heights and page breaks of books that specify it change.
+Set `line_pitch` to keep the earlier spacing.
 If you draw the display list yourself, also draw the line around the characters, `GlyphPlacement::effects().stroke` (without it, some books have characters with a transparent fill that cannot be seen).
 `Fonts::glyph_stroke_image` makes the pixels of the line; a renderer that draws paths traces the outline from `Fonts::glyph_outline` with a line of `stroke.width` with round joins in `stroke.color`, and puts it over or under the fill as `stroke.order` says.
 

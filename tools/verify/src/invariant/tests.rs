@@ -272,7 +272,7 @@ fn miss(offset: usize) -> Miss {
 }
 
 /// 式のある合成の本。
-const FORMULA_BOOKS: &[&str] = &["h-math-1", "v-math-1"];
+const FORMULA_BOOKS: &[&str] = &["h-math-1", "v-math-1", "h-lh-tight"];
 
 /// 式は 1 つのまとまりなので、中を指す CFI は式の後ろへ寄る。[`Known`] の行は乱数の章にも掛かるので、[`FORMULA_BOOKS`] だけをこの表に照らす。
 const FORMULAS: &[Known] = &[Known {

@@ -3,8 +3,7 @@
 
 use hayate_kumihan::display::GlyphRole;
 use hayate_kumihan::{
-    CharOffset, DisplayItem, Engine, Format, GlyphPlacement, LineBox, OpenOptions, Page,
-    WritingMode,
+    CharOffset, DisplayItem, Engine, GlyphPlacement, LineBox, OpenOptions, Page, WritingMode,
 };
 
 use crate::synth::{cases, TEST_FONT};
@@ -137,7 +136,7 @@ fn every_glyph_of_the_synthetic_books_is_on_a_line() {
         let mut engine = Engine::builder().system_fonts(false).build();
         let font = engine.load_user_font_bytes(TEST_FONT).expect("字体を読む");
         let book = OpenOptions::default()
-            .open_bytes(&case.epub, Format::Epub)
+            .open_bytes(&case.epub, case.format)
             .expect("本を開ける");
         let mut session = engine.session(book).expect("本を開ける");
         let mut settings = base_settings(case.mode);
@@ -147,6 +146,7 @@ fn every_glyph_of_the_synthetic_books_is_on_a_line() {
             settings.margin = Some(page.margin);
         }
         settings.font_family = font.families[0].clone();
+        case.pitch.apply(&mut settings);
         let pages = layout_pages(&mut session, &settings, case.kind).expect("組む");
         for (index, page) in pages.iter().enumerate() {
             check_page(&case.name, index, page, &mut problems);
