@@ -1904,10 +1904,17 @@ impl BookSession {
                 if let Some(mut first) = chapter.pages.into_iter().next() {
                     let scale = (placement.width / declared_w).min(placement.height / declared_h);
                     first.scale_translate(scale, placement.x, placement.y);
-                    page.items.extend(first.items);
-                    page.links.extend(first.links);
                     if page.background.is_none() {
                         page.background = first.background;
+                    }
+                    if mixed {
+                        // 行は持たせず、項目にどのページの物かの印だけを付けて合わせる。
+                        first.lines.clear();
+                        first.ligatures = None;
+                        page.append_spread_page(first);
+                    } else {
+                        page.items.extend(first.items);
+                        page.links.extend(first.links);
                     }
                 }
                 continue;
@@ -1953,8 +1960,9 @@ impl BookSession {
             let mut ground = RectPlacement::new(paper, color);
             // 描く順の鍵は 2 倍して比べるので、あふれない最小の値にする。
             ground.z_index = i32::MIN / 2;
-            page.items.push(DisplayItem::Rect(ground));
             clip_to_paper(&mut first, paper);
+            // 地もこのページの物なので、ページの項目の先頭に置いてから合わせる。
+            first.items.insert(0, DisplayItem::Rect(ground));
             // 合成したページの向きは、最初の字のページの向き。字の向きは行の箱が持つ。
             if done == 0 {
                 page.vertical = first.vertical;

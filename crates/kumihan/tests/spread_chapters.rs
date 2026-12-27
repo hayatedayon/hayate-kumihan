@@ -1,10 +1,13 @@
 //! 章の違う 2 ページを合わせた固定レイアウトの見開きで、点や範囲がそれぞれのページの章で答える。
 #![cfg(feature = "epub")]
 
+mod common;
+
+use common::png_gray1;
 use hayate_kumihan::{
-    display::PageTurn, formats::Format, BookPosition, BookRange, ChapterRange, CharOffset, Color,
-    DisplayItem, Engine, GlyphPlacement, Highlight, LayoutSettings, LinkTarget, OpenOptions, Page,
-    Rect, TextRange, WritingMode,
+    display::PageTurn, formats::Format, Book, BookPosition, BookRange, ChapterRange, CharOffset,
+    Color, DisplayItem, Engine, GlyphPlacement, Highlight, LayoutSettings, LinkTarget, OpenOptions,
+    Page, Rect, TextRange, WritingMode,
 };
 use std::io::Write;
 
@@ -15,7 +18,8 @@ const FONT: &str = concat!(
 const PAGE_W: f32 = 800.0;
 const PAGE_H: f32 = 1200.0;
 
-fn book(vertical: bool, rtl: bool, bodies: [&str; 2]) -> Vec<u8> {
+/// `item` は、章の番号と、その章の spine の項目に足す指定。
+fn book(vertical: bool, rtl: bool, bodies: [&str; 2], item: (usize, &str)) -> Vec<u8> {
     let mode = if vertical {
         "vertical-rl"
     } else {
@@ -31,8 +35,10 @@ fn book(vertical: bool, rtl: bool, bodies: [&str; 2]) -> Vec<u8> {
     } else {
         ("ltr", "left", "right")
     };
+    let extra = |chapter| if item.0 == chapter { item.1 } else { "" };
+    let (more_first, more_second) = (extra(0), extra(1));
     let opf = format!(
-        r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">x</dc:identifier><dc:title>t</dc:title><dc:language>ja</dc:language><meta property="rendition:layout">pre-paginated</meta></metadata><manifest><item id="c0" href="c0.xhtml" media-type="application/xhtml+xml"/><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest><spine page-progression-direction="{direction}"><itemref idref="c0" properties="page-spread-{first}"/><itemref idref="c1" properties="page-spread-{second}"/></spine></package>"#
+        r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">x</dc:identifier><dc:title>t</dc:title><dc:language>ja</dc:language><meta property="rendition:layout">pre-paginated</meta></metadata><manifest><item id="c0" href="c0.xhtml" media-type="application/xhtml+xml"/><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/><item id="p" href="p.png" media-type="image/png"/></manifest><spine page-progression-direction="{direction}"><itemref idref="c0" properties="{more_first} page-spread-{first}"/><itemref idref="c1" properties="{more_second} page-spread-{second}"/></spine></package>"#
     );
     let container = r#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
     let mut buf = Vec::new();
@@ -47,6 +53,9 @@ fn book(vertical: bool, rtl: bool, bodies: [&str; 2]) -> Vec<u8> {
             .unwrap();
         zip.write_all(data.as_bytes()).unwrap();
     }
+    zip.start_file("p.png", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(&png_gray1(20, 20)).unwrap();
     zip.finish().unwrap();
     buf
 }
@@ -56,6 +65,16 @@ fn spread(vertical: bool, rtl: bool) -> Page {
 }
 
 fn spread_of(vertical: bool, rtl: bool, bodies: [&str; 2]) -> Page {
+    typeset(vertical, book(vertical, rtl, bodies, (0, "")))
+}
+
+fn open(bytes: &[u8]) -> Book {
+    OpenOptions::default()
+        .open_bytes(bytes, Format::Epub)
+        .unwrap()
+}
+
+fn typeset(vertical: bool, bytes: Vec<u8>) -> Page {
     let mut engine = Engine::builder()
         .system_fonts(false)
         .max_layout_threads(1)
@@ -68,13 +87,10 @@ fn spread_of(vertical: bool, rtl: bool, bodies: [&str; 2]) -> Page {
     } else {
         WritingMode::Horizontal
     });
-    let bytes = book(vertical, rtl, bodies);
-    let book = OpenOptions::default()
-        .open_bytes(&bytes, Format::Epub)
-        .unwrap();
+    let book = open(&bytes);
     let spreads =
         hayate_kumihan::fixed_layout::fixed_layout_spreads(&book, 2.0 * PAGE_W, PAGE_H, false);
-    assert_eq!(spreads.len(), 1, "{vertical} {rtl}");
+    assert_eq!(spreads.len(), 1, "{vertical}");
     let mut session = engine.session(book).unwrap();
     session
         .fixed_layout_spread_page_typeset(&spreads[0], 2.0 * PAGE_W, PAGE_H, &settings)
@@ -358,6 +374,107 @@ fn a_mixed_spread_tells_the_range_of_each_of_its_pages() {
         for (chapter, text) in TEXT {
             for c in text {
                 assert_eq!(page.range_of(glyph(&page, c)), chars(chapter, 0, 3));
+            }
+        }
+    }
+}
+
+/// 章の違う見開きでは、矩形と画像もそれぞれのページの章で答える。
+#[test]
+fn rects_and_images_answer_with_the_chapter_of_their_own_page() {
+    let body = r#"<p style="background:#ff0000">あいう</p><p><img src="p.png"/></p>"#;
+    for (vertical, rtl) in [(true, true), (false, false), (false, true)] {
+        let page = spread_of(vertical, rtl, [body, body]);
+        let (mut images, mut rects) = ([0; 2], [0; 2]);
+        for item in page.items() {
+            let (rect, count) = match item {
+                DisplayItem::Image(image) => (image.rect(), &mut images),
+                DisplayItem::Rect(rect) => (rect.rect(), &mut rects),
+                _ => continue,
+            };
+            // 右開きでは、最初の章が右のページ。
+            let chapter = usize::from((rect.x + rect.width / 2.0 < PAGE_W) == rtl);
+            assert_eq!(
+                page.chapter_of_item(item),
+                chapter,
+                "{vertical} {rtl} {item:?}"
+            );
+            count[chapter] += 1;
+        }
+        // 各ページに、画像 1 つと、紙の地と段落の背景がある。
+        assert_eq!(images, [1, 1], "{vertical} {rtl}");
+        assert!(rects.iter().all(|&n| n >= 2), "{vertical} {rtl} {rects:?}");
+    }
+}
+
+const PICTURE: &str = r#"<p><img src="p.png"/></p>"#;
+
+/// 画像ごとの章を、左のページから順に。
+fn image_chapters(page: &Page) -> Vec<usize> {
+    let mut images: Vec<(f32, usize)> = page
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Image(image) => Some((image.rect().x, page.chapter_of_item(item))),
+            _ => None,
+        })
+        .collect();
+    images.sort_by(|a, b| a.0.total_cmp(&b.0));
+    images.into_iter().map(|(_, chapter)| chapter).collect()
+}
+
+#[test]
+fn images_of_picture_pages_answer_with_the_chapter_of_their_own_page() {
+    let bytes = book(false, false, [PICTURE, PICTURE], (0, ""));
+    let pictures = open(&bytes);
+    let spreads =
+        hayate_kumihan::fixed_layout::fixed_layout_spreads(&pictures, 2.0 * PAGE_W, PAGE_H, false);
+    let page = hayate_kumihan::fixed_layout::fixed_layout_spread_page(
+        &pictures,
+        &spreads[0],
+        2.0 * PAGE_W,
+        PAGE_H,
+    );
+    assert_eq!(image_chapters(&page), [0, 1]);
+    assert_eq!(image_chapters(&typeset(false, bytes)), [0, 1]);
+}
+
+#[test]
+fn a_picture_page_keeps_its_chapter_beside_a_text_page() {
+    for bodies in [[PICTURE, "<p>かきく</p>"], ["<p>あいう</p>", PICTURE]] {
+        let page = spread_of(false, false, bodies);
+        let picture = usize::from(bodies[1] == PICTURE);
+        assert_eq!(image_chapters(&page), [picture], "{bodies:?}");
+        let text = 1 - picture;
+        let glyph = page
+            .items()
+            .iter()
+            .find(|item| matches!(item, DisplayItem::Glyph(_)))
+            .unwrap();
+        assert_eq!(page.chapter_of_item(glyph), text, "{bodies:?}");
+        // 章が 1 つの字のページの範囲は、その章の全体のまま。
+        assert_eq!(page.range(), chars(text, 0, 3), "{bodies:?}");
+        assert_eq!(page.ranges(), [chars(text, 0, 3)], "{bodies:?}");
+    }
+}
+
+#[test]
+fn a_reflowable_page_of_a_mixed_spread_answers_in_its_own_chapter() {
+    for reflowable in [0, 1] {
+        let bytes = book(
+            false,
+            false,
+            ["<p>あいう</p>", "<p>かきく</p>"],
+            (reflowable, "rendition:layout-reflowable"),
+        );
+        let page = typeset(false, bytes);
+        for (chapter, text) in TEXT {
+            for c in text {
+                assert_eq!(
+                    page.chapter_of(glyph(&page, c)),
+                    chapter,
+                    "{c} {reflowable}"
+                );
             }
         }
     }

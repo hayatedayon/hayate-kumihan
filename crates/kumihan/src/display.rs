@@ -76,7 +76,7 @@ pub struct Page {
     // 行を、いつもの逆に読む（縦は下から上へ、横は右から左へ）。
     pub(crate) inline_reversed: bool,
     pub(crate) background: Option<Color>,
-    // 章の違う字のページを合わせた見開きだけが持つ、字のページごとの章と向き。字の
+    // 章の違う字のページを合わせた見開きだけが持つ、字のページごとの章と向き。項目の
     // `DisplayEffects::spread_page` が 1 から数えて指す。ほかのページは空（確保しない）。
     pub(crate) spread_pages: Vec<SpreadPage>,
     /// The fonts of the book this page was laid out from, kept while the page
@@ -1818,6 +1818,26 @@ impl Page {
             .map_or(self.chapter_index, |part| part.chapter)
     }
 
+    /// The chapter of the page an item of this page comes from: what
+    /// [`chapter_of`](Page::chapter_of) says of a glyph, for rectangles and
+    /// images as well.
+    pub fn chapter_of_item(&self, item: &DisplayItem) -> usize {
+        let effects = match item {
+            DisplayItem::Glyph(glyph) => return self.chapter_of(glyph),
+            DisplayItem::Rect(rect) => rect.effects.as_deref(),
+            DisplayItem::Image(image) => {
+                if let Some(chapter) = image.meta.as_ref().and_then(|meta| meta.chapter) {
+                    return chapter;
+                }
+                image.effects.as_deref()
+            }
+        };
+        effects
+            .and_then(|e| e.spread_page.checked_sub(1))
+            .and_then(|i| self.spread_pages.get(usize::from(i)))
+            .map_or(self.chapter_index, |part| part.chapter)
+    }
+
     /// The range of text of the page a glyph comes from: that of
     /// [`range`](Page::range), except on a spread composed from typeset pages
     /// of different chapters, where it is the range of the glyph's own page.
@@ -1869,7 +1889,7 @@ impl Page {
         lines.holding(glyph, chapter)
     }
 
-    /// 章の違う字のページ `other` を、後ろに足す。`other` の字に、何枚目の字かの印を付ける。
+    /// 章の違う字のページ `other` を、後ろに足す。`other` の項目に、何枚目のページの物かの印を付ける。
     pub(crate) fn append_spread_page(&mut self, mut other: Page) {
         let Ok(part) = u16::try_from(self.spread_pages.len() + 1) else {
             return;
@@ -1879,21 +1899,23 @@ impl Page {
             inline: inline_flow(other.vertical, other.inline_reversed),
             text: TextRange::new(other.char_start, other.char_end),
         });
-        // 装飾は 1 つの区間の字で分け合っているので、印を付けた写しも分け合う。
+        // 装飾は 1 つの区間の項目で分け合っているので、印を付けた写しも分け合う。
         let mut marked: HashMap<*const DisplayEffects, Arc<DisplayEffects>> = HashMap::new();
         let mut originals = Vec::new();
         for item in &mut other.items {
-            let DisplayItem::Glyph(glyph) = item else {
-                continue;
+            let own = match item {
+                DisplayItem::Glyph(glyph) => &mut glyph.effects,
+                DisplayItem::Rect(rect) => &mut rect.effects,
+                DisplayItem::Image(image) => &mut image.effects,
             };
-            let key = glyph.effects.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
+            let key = own.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
             let effects = marked.entry(key).or_insert_with(|| {
-                originals.extend(glyph.effects.clone());
-                let mut effects = glyph.effects().clone();
+                originals.extend(own.clone());
+                let mut effects = own.as_deref().cloned().unwrap_or_default();
                 effects.spread_page = part;
                 Arc::new(effects)
             });
-            glyph.effects = Some(Arc::clone(effects));
+            *own = Some(Arc::clone(effects));
         }
         self.append(other);
     }
@@ -3702,6 +3724,8 @@ pub(crate) struct ImageMeta {
     pub(crate) link: Option<Arc<str>>,
     // `image-rendering`。
     pub(crate) rendering: ImageRendering,
+    // 章の違うページを合わせた見開きに置いた、画像だけのページの章。ほかは `None`。
+    pub(crate) chapter: Option<usize>,
 }
 
 /// How the pixels of an image are meant to be shown when it is drawn larger

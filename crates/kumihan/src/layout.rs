@@ -4208,6 +4208,7 @@ fn paint_box(
                                 crop: Some(crop),
                                 link: None,
                                 rendering: Default::default(),
+                                chapter: None,
                             })),
                             intrinsic_width: img.width(),
                             intrinsic_height: img.height(),
@@ -5395,6 +5396,7 @@ fn image_item(
             crop,
             link: link.clone(),
             rendering: Default::default(),
+            chapter: None,
         })),
         intrinsic_width: img.width(),
         intrinsic_height: img.height(),
@@ -5945,6 +5947,7 @@ impl Generator<'_, '_, '_> {
                 crop: None,
                 link: link.map(Arc::from),
                 rendering: style.images.rendering(),
+                chapter: None,
             })),
         }
     }
@@ -10726,6 +10729,7 @@ fn chapter_segments(
                                         .filter(|_| !img_style.visibility_hidden)
                                         .map(Arc::from),
                                     rendering: img_style.images.rendering(),
+                                    chapter: None,
                                 })),
                             });
                             continue;
@@ -17730,6 +17734,7 @@ fn layout_chapters_inner(
                                         crop: None,
                                         link: link.clone(),
                                         rendering: Default::default(),
+                                        chapter: None,
                                     })),
                                     intrinsic_width: img.width(),
                                     intrinsic_height: img.height(),

@@ -483,6 +483,14 @@ pub(crate) fn spread_page(
             // The same image can back both sides of a spread (or be
             // repeated by a hand-built placement list); decode once.
             let mut decoded: HashMap<&str, Option<ImageHandle>> = HashMap::new();
+            // 置くページの章が違えば、画像にもそのページの章を付ける。
+            let mut chapters = spread
+                .placements
+                .iter()
+                .filter(|p| p.width > 0.0 && p.height > 0.0)
+                .filter_map(|p| book.fixed_pages().get(p.page_index)?.chapter_index);
+            let first = chapters.next();
+            let mixed = chapters.any(|chapter| Some(chapter) != first);
             for (order, placement) in spread.placements.iter().enumerate() {
                 if !placement.x.is_finite()
                     || !placement.y.is_finite()
@@ -544,6 +552,7 @@ pub(crate) fn spread_page(
                         crop: None,
                         link: None,
                         rendering,
+                        chapter: page.chapter_index.filter(|_| mixed),
                     })),
                     corner_radius: 0.0,
                     effects: None,
