@@ -1866,3 +1866,16 @@ fn an_inline_line_height_is_kept_under_a_line_pitch_of_the_settings() {
     assert!(tall(&as_published) > 100.0, "{}", tall(&as_published));
     assert!((tall(&overridden) - tall(&as_published)).abs() < 0.01);
 }
+
+/// 位置指定の祖先が無く、行の向きの位置の指定も無い絶対配置の箱は、静的な祖先の余白の内側の
+/// 位置に置く。
+#[test]
+fn an_absolute_box_at_its_static_place_keeps_the_margins_of_its_ancestors() {
+    let head = "<style>body,p,div{margin:0;padding:0}</style>";
+    let x = |body: &str| glyph(&typeset(head, body), '字').x;
+    let under = x("<div style='margin-left:100px'><p style='position:absolute'>字</p></div>");
+    assert!((under - 100.0).abs() < 0.01, "{under}");
+    let inset =
+        x("<div style='margin-left:100px'><p style='position:absolute;left:0'>字</p></div>");
+    assert!(inset.abs() < 0.01, "{inset}");
+}

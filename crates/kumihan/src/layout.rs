@@ -8236,17 +8236,29 @@ fn line_margins(
     length: f32,
     // 余白を別の所で当てる要素の、`chain` の中の番号。
     skip: Option<usize>,
+    paper: bool,
 ) -> (f32, f32) {
     let sides: [usize; 2] = if vertical { [0, 2] } else { [3, 1] };
     let mut sums = [0.0f32; 2];
+    // 位置指定か `transform` を持つ祖先があれば、箱はその祖先を基準に置く。
+    let mut anchored = false;
     for (at, (_, style)) in chain.iter().enumerate() {
         if skip == Some(at) {
             continue;
         }
         if matches!(style.position, Position::Absolute | Position::Fixed) {
-            sums = [0.0; 2];
+            // 紙の版面で、祖先がすべて静的で、行の向きの位置の指定が無い箱は、静的な位置に置く。
+            // その位置は、祖先の余白を含む。
+            let static_place =
+                paper && !anchored && sides.iter().all(|&s| style.inset[s].is_none());
+            if !static_place {
+                sums = [0.0; 2];
+            }
+            anchored = true;
             continue;
         }
+        // 1 番目と 2 番目は `html` と `body`。
+        anchored |= at > 1 && (style.position != Position::Static || !style.transform.is_empty());
         if style.float != Float::None {
             continue;
         }
@@ -8974,6 +8986,7 @@ fn chapter_segments(
                 writing_override.unwrap_or(vertical),
                 line.length,
                 page_margin,
+                run_shared.paper,
             )
         };
         // 本と向きの違う段落は、中の字をその段落の向きで整形する。行内の切り替えの扱いにすると、
