@@ -7952,6 +7952,37 @@ fn resolve_chain(
     out
 }
 
+/// ルビの中の要素のスタイル。`opacity` は子に継がれないので、`ruby` の要素から `leaf` までの値を
+/// 掛けたものにする。
+#[allow(clippy::too_many_arguments)]
+fn resolve_in_ruby(
+    cache: &mut StyleCache,
+    table: &ElemTable,
+    css: &StyleSheet,
+    resolve_ctx: &ResolveContext,
+    root_default: &std::rc::Rc<ComputedStyle>,
+    leaf: ElemId,
+    ruby: ElemId,
+    ruby_opacity: f32,
+) -> std::rc::Rc<ComputedStyle> {
+    let style = resolve_cached(cache, table, css, resolve_ctx, root_default, leaf);
+    if leaf == ruby {
+        return style;
+    }
+    let mut opacity = ruby_opacity * style.opacity;
+    let mut at = leaf;
+    while let Some(parent) = table.parent(at).filter(|&parent| parent != ruby) {
+        opacity *= resolve_cached(cache, table, css, resolve_ctx, root_default, parent).opacity;
+        at = parent;
+    }
+    if opacity == style.opacity {
+        return style;
+    }
+    let mut own = (*style).clone();
+    own.opacity = opacity;
+    std::rc::Rc::new(own)
+}
+
 fn resolve_cached(
     cache: &mut StyleCache,
     table: &ElemTable,
@@ -10350,7 +10381,7 @@ fn chapter_segments(
                     base,
                     rt,
                     ctx,
-                    base_runs,
+                    runs: ruby_runs,
                     plain,
                     char_offset,
                 } => {
@@ -10372,17 +10403,56 @@ fn chapter_segments(
                         .as_deref()
                         .filter(|_| !style.visibility_hidden)
                         .map(Arc::from);
-                    let mut rt_glyphs = if settings.ruby_visible {
-                        shaper.shape(
-                            rt,
-                            style.font_size * settings.ruby_scale,
-                            vertical,
-                            &run,
-                            *char_offset,
-                        )
-                    } else {
-                        Vec::new()
-                    };
+                    // 読みの大きさは `rt` の指定に、読み手の読みの大きさを掛ける（既定の指定は
+                    // 親の半分）。
+                    let reading_scale = settings.ruby_scale / 0.5;
+                    let mut rt_glyphs = Vec::new();
+                    if settings.ruby_visible {
+                        let rt_runs = ruby_runs.rt();
+                        if rt_runs.is_empty() {
+                            rt_glyphs = shaper.shape(
+                                rt,
+                                style.font_size * settings.ruby_scale,
+                                vertical,
+                                &run,
+                                *char_offset,
+                            );
+                        }
+                        let mut from = 0;
+                        for (i, rt_run) in rt_runs.iter().enumerate() {
+                            let to = rt_runs.get(i + 1).map_or(rt.len(), |next| {
+                                rt.char_indices()
+                                    .nth(next.start)
+                                    .map_or(rt.len(), |(byte, _)| byte)
+                            });
+                            let text = &rt[from..to];
+                            from = to;
+                            let own = resolve_in_ruby(
+                                &mut style_cache,
+                                elems,
+                                css,
+                                resolve_ctx,
+                                &root_default,
+                                rt_run.ctx.elem,
+                                ctx.elem,
+                                style.opacity,
+                            );
+                            if own.display_none {
+                                continue;
+                            }
+                            let own = warichu::scaled(&open_warichu, own);
+                            let mut look = RunStyle::from_computed(&own, settings, font_aliases);
+                            // 読みの中の `a` はリンクにせず、ルビのリンクを引き継ぐ。
+                            look.paint.link = run.paint.link.clone();
+                            rt_glyphs.append(&mut shaper.shape(
+                                text,
+                                own.font_size * reading_scale,
+                                vertical,
+                                &look,
+                                *char_offset,
+                            ));
+                        }
+                    }
                     // 親の字の空白と改行は、本文と同じ決まりでまとめる。整形済みはそのまま組む。
                     let runs = if matches!(
                         style.white_space,
@@ -10425,16 +10495,19 @@ fn chapter_segments(
                         .filter(|&raw| before.is_counted(raw))
                         .count();
                     // 親の字の途中で要素が変わる所は、要素ごとの指定とリンクで整形する。
+                    let base_runs = ruby_runs.base();
                     let looks: Vec<_> = base_runs
                         .iter()
                         .map(|base_run| {
-                            let style = resolve_cached(
+                            let style = resolve_in_ruby(
                                 &mut style_cache,
                                 elems,
                                 css,
                                 resolve_ctx,
                                 &root_default,
                                 base_run.ctx.elem,
+                                ctx.elem,
+                                style.opacity,
                             );
                             let style = warichu::scaled(&open_warichu, style);
                             let mut run = RunStyle::from_computed(&style, settings, font_aliases);
@@ -10475,7 +10548,6 @@ fn chapter_segments(
                     }
                     let marks = elems.ruby_marks(ctx.elem);
                     if (has_before || has_after) && !marks.is_empty() {
-                        let rt_size = style.font_size * settings.ruby_scale;
                         for (rt_side, glyphs) in [(false, &mut base_glyphs), (true, &mut rt_glyphs)]
                         {
                             if rt_side && !settings.ruby_visible {
@@ -10515,7 +10587,7 @@ fn chapter_segments(
                                 // 読みの側の要素は、読みの字の大きさを継ぐ。
                                 let own = if rt_side {
                                     let mut own = (*own).clone();
-                                    own.font_size = rt_size;
+                                    own.font_size *= reading_scale;
                                     std::rc::Rc::new(own)
                                 } else {
                                     own

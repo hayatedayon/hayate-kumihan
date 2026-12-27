@@ -266,6 +266,11 @@ struct OpenRuby {
 const MAX_RUBY_MARKS: usize = 1000;
 
 impl OpenRuby {
+    /// いまの読みの字の終わりから、文脈を `ctx` にする。
+    fn rt_run(&mut self, ctx: InlineContext) {
+        self.rt.run(ctx);
+    }
+
     /// いまの親の字の終わりから、文脈を `ctx` にする。
     fn run(&mut self, ctx: InlineContext) {
         if self.runs.last().map_or(&self.ctx, |r| &r.1) != &ctx {
@@ -301,7 +306,7 @@ impl OpenRuby {
     }
 
     /// 控えた区切りを、読みの付くルビの親の字の区切りにする。親の字の全部が `ruby` の文脈なら空。
-    fn take_base_runs(&mut self) -> BaseRuns {
+    fn take_base_runs(&mut self) -> Vec<BaseRun> {
         let mut out: Vec<BaseRun> = Vec::new();
         let mut starts = vec![(0, self.ctx.clone())];
         starts.append(&mut self.runs);
@@ -324,7 +329,7 @@ impl OpenRuby {
                 out.clear();
             }
         }
-        BaseRuns::new(out)
+        out
     }
 
     /// いま字を足している側の字の数。
@@ -404,13 +409,26 @@ impl OpenRuby {
 struct Reading {
     /// まとめ終えた読み。
     done: String,
+    /// `done` の字の数。
+    done_chars: usize,
+    /// `done` の区切り。
+    runs: Vec<BaseRun>,
     /// 読みのタグや `<br>` で区切られていない、今の区間の字。
     pending: String,
+    /// `pending` の区切り。始まり（`pending` のバイト位置）と、そこからの文脈。
+    pending_runs: Vec<(usize, InlineContext)>,
 }
 
 impl Reading {
     fn push_str(&mut self, text: &str) {
         self.pending.push_str(text);
+    }
+
+    /// 次に足す字からの文脈を `ctx` にする。
+    fn run(&mut self, ctx: InlineContext) {
+        if self.pending_runs.last().is_none_or(|last| last.1 != ctx) {
+            self.pending_runs.push((self.pending.len(), ctx));
+        }
     }
 
     /// 区間の字の空白をまとめ、頭と終わりの空白を落として足す。
@@ -419,23 +437,55 @@ impl Reading {
             return;
         }
         let mut carry = Carry::LINE_START;
-        let mut text = String::new();
+        let mut chars: Vec<(char, usize)> = Vec::new();
         for run in whitespace::process(&self.pending, Mode::Collapse, 0, &mut carry, Next::LineEnd)
         {
-            text.push_str(&run.text);
+            chars.extend(run.text.chars().zip(run.raws()));
         }
-        self.done.push_str(text.trim_matches(' '));
+        let from = chars.iter().position(|c| c.0 != ' ').unwrap_or(chars.len());
+        let to = chars
+            .iter()
+            .rposition(|c| c.0 != ' ')
+            .map_or(from, |i| i + 1);
+        // 区切りの始まりを、区間の字の番号にする。
+        let mut byte = 0;
+        let mut at = 0;
+        let starts: Vec<(usize, InlineContext)> = std::mem::take(&mut self.pending_runs)
+            .into_iter()
+            .map(|(start, ctx)| {
+                at += self.pending[byte..start].chars().count();
+                byte = start;
+                (at, ctx)
+            })
+            .collect();
+        let mut next = 0;
+        for &(c, raw) in &chars[from..to] {
+            while starts.get(next + 1).is_some_and(|s| s.0 <= raw) {
+                next += 1;
+            }
+            if let Some((_, ctx)) = starts.get(next) {
+                if self.runs.last().is_none_or(|last| &last.ctx != ctx) {
+                    self.runs.push(BaseRun {
+                        start: self.done_chars,
+                        ctx: ctx.clone(),
+                    });
+                }
+            }
+            self.done.push(c);
+            self.done_chars += 1;
+        }
         self.pending.clear();
     }
 
     fn line_break(&mut self) {
         self.flush();
         self.done.push('\n');
+        self.done_chars += 1;
     }
 
-    fn finish(mut self) -> String {
+    fn finish(mut self) -> (String, Vec<BaseRun>) {
         self.flush();
-        self.done
+        (self.done, self.runs)
     }
 }
 
@@ -452,12 +502,12 @@ fn close_ruby(
     for mut open in ruby.drain(from..) {
         open.close_marks();
         origins.append(block, current.len(), &mut open.sources);
-        let rt = std::mem::take(&mut open.rt).finish();
+        let (rt, rt_runs) = std::mem::take(&mut open.rt).finish();
         if rt.is_empty() {
             open.push_base(current, mark_empty);
             continue;
         }
-        let base_runs = open.take_base_runs();
+        let runs = RubyRuns::new(open.take_base_runs(), rt_runs);
         let OpenRuby {
             base,
             plain,
@@ -471,7 +521,7 @@ fn close_ruby(
             plain,
             rt,
             ctx,
-            base_runs,
+            runs,
             char_offset: 0,
         });
     }
@@ -796,8 +846,11 @@ pub(super) fn parse_chapter_limited(
             }
             if !text.is_empty() {
                 if let Some(open) = ruby.last_mut() {
-                    if !open.in_rt {
-                        open.run(context(&elems, &stack, chapter_href));
+                    let ctx = context(&elems, &stack, chapter_href);
+                    if open.in_rt {
+                        open.rt_run(ctx);
+                    } else {
+                        open.run(ctx);
                     }
                     open.push(&text);
                     if !open.in_rt {
@@ -1290,7 +1343,7 @@ pub(super) fn parse_chapter_limited(
                     if let Some(mut open) = ruby.pop() {
                         open.close_marks();
                         origins.append(blocks.len(), current.len(), &mut open.sources);
-                        let rt = std::mem::take(&mut open.rt).finish();
+                        let (rt, rt_runs) = std::mem::take(&mut open.rt).finish();
                         if rt.is_empty() {
                             let from = current.len();
                             open.push_base(&mut current, opts.mark_empty);
@@ -1303,7 +1356,7 @@ pub(super) fn parse_chapter_limited(
                                 });
                             }
                         } else {
-                            let base_runs = open.take_base_runs();
+                            let runs = RubyRuns::new(open.take_base_runs(), rt_runs);
                             let OpenRuby {
                                 base,
                                 plain,
@@ -1317,7 +1370,7 @@ pub(super) fn parse_chapter_limited(
                                 base,
                                 rt,
                                 ctx,
-                                base_runs,
+                                runs,
                                 char_offset: 0,
                             });
                         }
@@ -1721,8 +1774,11 @@ pub(super) fn parse_chapter_limited(
         };
         pending.push_str(&rest);
         if let Some(open) = ruby.last_mut() {
-            if !open.in_rt {
-                open.run(context(&elems, &stack, chapter_href));
+            let ctx = context(&elems, &stack, chapter_href);
+            if open.in_rt {
+                open.rt_run(ctx);
+            } else {
+                open.run(ctx);
             }
             open.push(&pending);
             if !open.in_rt {

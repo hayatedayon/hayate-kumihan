@@ -256,10 +256,9 @@ fn assert_all_families(xhtml: &str, locale: &str, want: &[HanForm], not: &[HanFo
     }
 }
 
-/// 今の制限: ルビの字は、`<ruby>` 要素の言語で組む。`<rt>` 自身の言語は読まない（ルビの字は `<ruby>` の
-/// 文脈で 1 つの文字列として集める）。
+/// 読みの字は `<ruby>` の言語で組み、`<rt>` に言語があればそれで組む。
 #[test]
-fn ruby_text_follows_the_ruby_element() {
+fn ruby_text_follows_the_ruby_element_and_rt() {
     assert_all_families(
         "<p><ruby lang=\"ko\">文<rt>字</rt></ruby></p>",
         "en-US",
@@ -269,8 +268,8 @@ fn ruby_text_follows_the_ruby_element() {
     assert_all_families(
         "<p><ruby>文<rt lang=\"zh-TW\">字</rt></ruby></p>",
         "en-US",
-        &[HanForm::Ja],
-        &[HanForm::Tc],
+        &[HanForm::Ja, HanForm::Tc],
+        &[],
     );
 }
 
@@ -281,19 +280,19 @@ fn a_language_on_an_rb_or_a_span_in_the_base_is_read() {
         "<p><ruby><rb lang=\"ko\">文</rb><rt>字</rt></ruby></p>",
         "<p><ruby><span lang=\"ko\">文</span><rt>字</rt></ruby></p>",
     ] {
-        // 読みは `<ruby>` の言語のまま。
+        // 読みは `<rt>` に言語が無いので `<ruby>` の言語。
         assert_all_families(xhtml, "en-US", &[HanForm::Ja, HanForm::Ko], &[]);
     }
 }
 
-/// 今の制限: `<rt>` の中の `span` に付いた言語も読まない（`rt` 自身の言語と同じ）。
+/// `<rt>` の中の `span` に付いた言語は、その中の読みの字に効く。
 #[test]
-fn a_language_on_a_span_inside_rt_is_not_read_yet() {
+fn a_language_on_a_span_inside_rt_is_read() {
     assert_all_families(
         "<p><ruby>文<rt><span lang=\"ko\">字</span></rt></ruby></p>",
         "en-US",
-        &[HanForm::Ja],
-        &[HanForm::Ko],
+        &[HanForm::Ja, HanForm::Ko],
+        &[],
     );
 }
 

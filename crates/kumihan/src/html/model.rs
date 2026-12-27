@@ -58,8 +58,8 @@ pub enum Inline {
         rt: String,
         /// `ruby` の要素の文脈。
         ctx: InlineContext,
-        /// 中の要素が親の字の途中で変わるときの区切り。親の字の全部が `ctx` の中なら空。
-        base_runs: BaseRuns,
+        /// 親の字と読みの、中の要素の区切り。
+        runs: RubyRuns,
         char_offset: usize,
     },
     /// `<img>`; `src` is resolved to an archive path keying
@@ -120,23 +120,22 @@ pub struct BaseRun {
     pub ctx: InlineContext,
 }
 
-/// ルビの親の字の区切りの並び。ほとんどのルビには無いので、`Inline` を大きくしないように、
-/// 無いときに場所を取らない形で持つ。
+/// ルビの中の要素の区切り。`base` は親の字で要素が変わる所（親の字の全部が `ruby` の中だけなら
+/// 空）、`rt` は読みの字の区切り。どちらも無いルビは場所を取らない（`Inline` を大きくしないため）。
 #[derive(Debug, Clone, Default, PartialEq)]
-#[expect(clippy::box_collection, reason = "無いときの大きさを小さくするため")]
-pub struct BaseRuns(Option<Box<Vec<BaseRun>>>);
+pub struct RubyRuns(Option<Box<(Vec<BaseRun>, Vec<BaseRun>)>>);
 
-impl BaseRuns {
-    pub(crate) fn new(runs: Vec<BaseRun>) -> Self {
-        BaseRuns((!runs.is_empty()).then(|| Box::new(runs)))
+impl RubyRuns {
+    pub(crate) fn new(base: Vec<BaseRun>, rt: Vec<BaseRun>) -> Self {
+        RubyRuns((!base.is_empty() || !rt.is_empty()).then(|| Box::new((base, rt))))
     }
-}
 
-impl std::ops::Deref for BaseRuns {
-    type Target = [BaseRun];
+    pub(crate) fn base(&self) -> &[BaseRun] {
+        self.0.as_ref().map_or(&[], |runs| &runs.0)
+    }
 
-    fn deref(&self) -> &[BaseRun] {
-        self.0.as_ref().map_or(&[], |runs| runs.as_slice())
+    pub(crate) fn rt(&self) -> &[BaseRun] {
+        self.0.as_ref().map_or(&[], |runs| &runs.1)
     }
 }
 
@@ -163,9 +162,7 @@ impl Inline {
             Inline::Break { .. } => ("", None),
         };
         let (runs, plain): (&[BaseRun], _) = match self {
-            Inline::Ruby {
-                base_runs, plain, ..
-            } => (base_runs, Some(plain)),
+            Inline::Ruby { runs, plain, .. } => (runs.base(), Some(plain)),
             _ => (&[], None),
         };
         let whole = runs.is_empty().then(|| Piece {

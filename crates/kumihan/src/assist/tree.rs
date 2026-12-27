@@ -1615,7 +1615,7 @@ impl Builder<'_> {
             return;
         }
         // ほとんどのルビは、親の字の途中で要素が変わらない。区切りを集めずに葉にする。
-        if matches!(inline, Inline::Ruby { base_runs, .. } if base_runs.is_empty()) {
+        if matches!(inline, Inline::Ruby { runs, .. } if runs.base().is_empty()) {
             let id = inline.elem();
             let inherited = self.inherited(id);
             let shown = self.shown(inline);

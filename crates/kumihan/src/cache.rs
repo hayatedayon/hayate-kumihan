@@ -559,6 +559,8 @@ impl PaginationCache {
     /// when the styles of elements inside some rubies began to be kept,
     /// when the styles and links of elements inside the base of a ruby with a reading
     /// began to apply to its letters,
+    /// when the styles of `rt` and of the elements inside it began to apply to the
+    /// reading,
     /// when the white space directly inside tables stopped being text and the
     /// white space at the end of a table cell stopped counting towards the width of
     /// its column,

@@ -2043,6 +2043,7 @@ h4, h5, h6 { font-size: 1.05em; font-weight: bold; }
 b, strong { font-weight: bold; }
 i, em { font-style: italic; }
 a { color: #0645ad; }
+ruby rt { font-size: 50%; }
 u, ins { text-decoration: underline; }
 s, del, strike { text-decoration: line-through; }
 th { font-weight: bold; }

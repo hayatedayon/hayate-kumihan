@@ -1485,10 +1485,8 @@ pub struct LayoutSettings {
     /// included, decide the form for the text of that element and win over
     /// all of the above; a value that decides no form, such as `en`, or an
     /// empty one, leaves it to the enclosing element.
-    /// A language on an element in the base of a ruby (`rb`, or an element in
-    /// the base) decides the form for its letters. A language on `rt` or an
-    /// element inside it is not read: the reading is laid out in the language
-    /// of `<ruby>` and of the elements outside it.
+    /// A language on an element inside `<ruby>` (`rb`, `rt`, or an element in
+    /// them) decides the form for its letters.
     ///
     /// The cache key holds what this field decides, not the tag: `zh-CN` and
     /// `zh-Hans` share a key, so do `en` and `fr`, and text that is not a tag,
