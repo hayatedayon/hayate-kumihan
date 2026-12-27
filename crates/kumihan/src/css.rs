@@ -3798,6 +3798,10 @@ impl StyleSheet {
         // `display: none` は子孫にも及ぶ。子の `display` の指定では戻らない。中身を飛ばす要素の
         // 中も同じ。
         style.display_none |= parent.display_none || parent.content_hidden;
+        // リンクの下線を外す指定は `a` のもの。ほかの要素は親の値を継ぐ。
+        if pseudo.is_some() || path.last().is_none_or(|elem| elem.tag != "a") {
+            style.flags.set_link_plain(parent.flags.link_plain());
+        }
         style.settle_line_widths();
         style
     }
@@ -4444,6 +4448,20 @@ impl CascadeFlags {
     const MENTIONS_SCHEME: u16 = 8;
     /// `img` の寸法の両方が、HTML の属性から来た。継がない。
     const SIZE_FROM_ATTRIBUTES: u16 = 256;
+    /// `a` 要素の `text-decoration` が線を外した。リンクの下線を引かない。`a` の中にだけ継ぐ。
+    const LINK_PLAIN: u16 = 512;
+
+    pub(crate) fn link_plain(self) -> bool {
+        self.0 & Self::LINK_PLAIN != 0
+    }
+
+    fn set_link_plain(&mut self, plain: bool) {
+        self.0 = if plain {
+            self.0 | Self::LINK_PLAIN
+        } else {
+            self.0 & !Self::LINK_PLAIN
+        };
+    }
 
     fn inherited(self) -> Self {
         Self(self.0 & !Self::SIZE_FROM_ATTRIBUTES)
@@ -5009,6 +5027,7 @@ fn apply_text_style_declaration(
                 .map(|t| t.to_ascii_lowercase())
                 .collect();
             let has = |line: &str| tokens.iter().any(|t| t == line);
+            style.flags.set_link_plain(has("none") && !has("underline"));
             // 祖先が引いた線は子で消えない（`none` でも）。親の分は残して、自分の分を入れ替える。
             let parent = env.parent;
             style.underline = parent.underline || has("underline");

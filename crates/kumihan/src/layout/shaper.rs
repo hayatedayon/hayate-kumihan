@@ -2084,6 +2084,7 @@ fn painted_deco(shaped: Option<&GlyphDeco>, style: &RunStyle) -> Option<Arc<Glyp
     let paint = &style.paint;
     let mut deco = shaped.cloned().unwrap_or_default();
     deco.link = paint.link.clone();
+    deco.link_plain = paint.link_plain && paint.link.is_some();
     deco.underline = paint.underline;
     deco.overline = paint.overline;
     deco.line_through = paint.line_through;

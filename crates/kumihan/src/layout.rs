@@ -80,6 +80,8 @@ mod latin_body_tests;
 #[cfg(test)]
 mod latin_font_tests;
 #[cfg(test)]
+mod link_line_tests;
+#[cfg(test)]
 mod list_marker_tests;
 mod list_numbers;
 mod math;
@@ -150,6 +152,8 @@ use word_joins::WordWrap;
 #[derive(Clone, Default)]
 struct GlyphDeco {
     link: Option<Arc<str>>,
+    /// リンクの字で、本がリンクの下線を外した。
+    link_plain: bool,
     /// 圏点 mark glyph (half size), when text-emphasis applies.
     emphasis: Option<Box<Glyph>>,
     /// Mark on the under side (`text-emphasis-position`).
@@ -325,6 +329,12 @@ impl Glyph {
     }
     fn link(&self) -> Option<&Arc<str>> {
         self.deco.as_deref().and_then(|d| d.link.as_ref())
+    }
+    /// この字の下線を `LinkTracker` が引くか。
+    fn link_draws_underline(&self) -> bool {
+        self.deco
+            .as_deref()
+            .is_some_and(|d| d.link.is_some() && !d.link_plain)
     }
     fn emphasis(&self) -> Option<&Glyph> {
         self.deco.as_deref().and_then(|d| d.emphasis.as_deref())
@@ -1343,6 +1353,7 @@ struct PaintStyle {
     /// 字の線と、色が `currentColor` かの印。太さは字の大きさで切る前の値。
     stroke: Option<(TextStroke, bool)>,
     link: Option<Arc<str>>,
+    link_plain: bool,
     underline: bool,
     overline: bool,
     line_through: bool,
@@ -1719,6 +1730,7 @@ impl RunStyle {
                 },
                 stroke,
                 link: None,
+                link_plain: style.flags.link_plain(),
                 underline: shown && style.underline,
                 overline: shown && style.overline,
                 line_through: shown && style.line_through,
@@ -11143,6 +11155,8 @@ fn emit_emphasis_horizontal(page: &mut Page, g: &Glyph, x: f32, gy: f32) {
 struct LinkRun {
     href: Arc<str>,
     color: [u8; 4],
+    /// 本がリンクの下線を外した。
+    plain: bool,
     x0: f32,
     y0: f32,
     x1: f32,
@@ -11199,6 +11213,7 @@ impl LinkTracker {
                 self.current = Some(LinkRun {
                     href: href.clone(),
                     color: g.text_color(),
+                    plain: !g.link_draws_underline(),
                     x0: x,
                     y0: y,
                     x1: x + w,
@@ -11215,6 +11230,7 @@ impl LinkTracker {
         let Some(LinkRun {
             href,
             color,
+            plain,
             x0,
             y0,
             x1,
@@ -11239,7 +11255,8 @@ impl LinkTracker {
             };
             RectPlacement::new(rect, color.into())
         };
-        if pieces.is_empty() {
+        if plain {
+        } else if pieces.is_empty() {
             let (from, to) = if vertical { (y0, y1) } else { (x0, x1) };
             let mut line = underline(from, to - from);
             line.mark = RectMark::Glyph([0.0; 3]);
@@ -11384,7 +11401,7 @@ fn push_decorations(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, 
         }
     };
     if vertical {
-        if g.underline() && g.link().is_none() {
+        if g.underline() && !g.link_draws_underline() {
             line(page, w + decoration_gap(g.font_size));
         }
         if g.overline() {
@@ -11394,7 +11411,7 @@ fn push_decorations(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, 
             line(page, w / 2.0 - t / 2.0);
         }
     } else {
-        if g.underline() && g.link().is_none() {
+        if g.underline() && !g.link_draws_underline() {
             line(page, h + decoration_gap(g.font_size));
         }
         if g.overline() {
@@ -17930,6 +17947,7 @@ mod hyphen_tests {
                 stroke: None,
                 color: [0, 0, 0, 255],
                 link: None,
+                link_plain: false,
                 underline: false,
                 overline: false,
                 line_through: false,
