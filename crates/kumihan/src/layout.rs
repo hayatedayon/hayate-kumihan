@@ -10811,9 +10811,14 @@ fn mark_described(mut item: DisplayItem, described: bool) -> DisplayItem {
     item
 }
 
+/// 横書きの行の中で、字の下の端より下に残す長さ。行の厚みは `advance`。
+fn under_text(advance: f32) -> f32 {
+    advance * 0.12
+}
+
 /// 横書きの行の中の字の下の端の、行の上の端からの位置。行の厚みは `advance`。
 fn text_bottom(advance: f32) -> f32 {
-    advance - advance * 0.12
+    advance - under_text(advance)
 }
 
 /// 式の基準線の、行の上の端からの位置。`bottom` は [`text_bottom`]。
@@ -11965,8 +11970,10 @@ fn place_row(
         x += gaps.get(idx).copied().unwrap_or(0.0);
         match item {
             Item::Glyph(g) => {
-                let gy =
-                    y_top + pitch - g.font_size - pitch * 0.12 - g.baseline_shift() * g.font_size;
+                let gy = y_top + pitch
+                    - g.font_size
+                    - under_text(pitch)
+                    - g.baseline_shift() * g.font_size;
                 decorate(page, g, x, gy, g.advance, g.font_size, false);
                 links.note(page, g, x, gy, g.advance, g.font_size);
                 emit_emphasis_horizontal(page, g, x, gy);
@@ -11988,7 +11995,7 @@ fn place_row(
                 let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
                 let (pad_before, pad_after) = ruby_padding(span, rt_total, *hang);
                 x += pad_before;
-                let gy = y_top + pitch - base_size - pitch * 0.12;
+                let gy = y_top + pitch - base_size - under_text(pitch);
                 let mut bx = x;
                 for g in base {
                     decorate(page, g, bx, gy, g.advance, g.font_size, false);
@@ -12012,7 +12019,7 @@ fn place_row(
             }
             Item::Tcy { glyphs, .. } => {
                 for g in glyphs {
-                    let gy = y_top + pitch - g.font_size - pitch * 0.12;
+                    let gy = y_top + pitch - g.font_size - under_text(pitch);
                     decorate(page, g, x, gy, g.advance, g.font_size, false);
                     links.note(page, g, x, gy, g.advance, g.font_size);
                     ink.push(page, placement(g, x, gy, g.advance, g.font_size, false));
@@ -12025,7 +12032,7 @@ fn place_row(
                 for g in glyphs {
                     let gy = y_top + pitch
                         - g.font_size
-                        - pitch * 0.12
+                        - under_text(pitch)
                         - g.baseline_shift() * g.font_size;
                     decorate(page, g, x, gy, g.advance, g.font_size, false);
                     links.note(page, g, x, gy, g.advance, g.font_size);
@@ -12040,7 +12047,7 @@ fn place_row(
                 size,
                 outer,
             } => {
-                let top = y_top + pitch - size - pitch * 0.12;
+                let top = y_top + pitch - size - under_text(pitch);
                 match outer.cell(content, *size) {
                     Some(cell) => {
                         decorate(page, &cell, x, top, item.advance(), *size, false);
@@ -12079,7 +12086,7 @@ fn place_row(
             }
             Item::Hyphen { glyph, active } => {
                 if *active {
-                    let gy = y_top + pitch - glyph.font_size - pitch * 0.12;
+                    let gy = y_top + pitch - glyph.font_size - under_text(pitch);
                     ink.push(
                         page,
                         placement(glyph, x, gy, glyph.advance, glyph.font_size, false),
@@ -12132,7 +12139,7 @@ fn place_row(
                 let top = match lift {
                     // The bottom edge on the baseline (the same line as the glyphs'),
                     // kept inside the row.
-                    Some(rise) => (y_top + pitch - pitch * 0.12 - rise - height).max(line_top),
+                    Some(rise) => (y_top + pitch - under_text(pitch) - rise - height).max(line_top),
                     None => (y_top + (pitch - height) / 2.0).max(line_top),
                 };
                 if !*hidden {
