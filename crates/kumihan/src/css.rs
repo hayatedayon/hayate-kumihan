@@ -2011,6 +2011,7 @@ u, ins { text-decoration: underline; }
 s, del, strike { text-decoration: line-through; }
 th { font-weight: bold; }
 small { font-size: 0.8em; }
+img { display: inline; }
 big { font-size: larger; }
 font[size=\"0\"], font[size=\"1\"], font[size=\"-2\"], font[size=\"-3\"], font[size=\"-4\"], font[size=\"-5\"], font[size=\"-6\"], font[size=\"-7\"] { font-size: x-small; }
 font[size=\"2\"], font[size=\"-1\"] { font-size: small; }

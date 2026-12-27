@@ -16749,6 +16749,22 @@ fn layout_chapters_inner(
                     } else {
                         w < text_w * 0.8
                     };
+                // 浮かせていない行内の画像は、継いだ `text-align` で寄せる。
+                let shift = match img_style.as_deref() {
+                    Some(s) if !floated && s.display != Display::Block => {
+                        let spare = if vertical {
+                            text_h - h - 2.0 * fit_dy
+                        } else {
+                            text_w - w - 2.0 * fit_dx
+                        };
+                        match s.text_align {
+                            TextAlign::Center => spare.max(0.0) / 2.0,
+                            TextAlign::End => spare.max(0.0),
+                            _ => 0.0,
+                        }
+                    }
+                    _ => 0.0,
+                };
                 if vertical {
                     let span = ((w / pitch).ceil() as usize).clamp(1, lines_per_page);
                     // Queue after floats already covering future
@@ -16772,7 +16788,7 @@ fn layout_chapters_inner(
                         img,
                         Rect {
                             x: x_right - w + fit_dx,
-                            y: geo.top + fit_dy,
+                            y: geo.top + fit_dy + shift,
                             width: w,
                             height: h,
                         },
@@ -16818,7 +16834,7 @@ fn layout_chapters_inner(
                     let x = if *float == Float::Right {
                         geo.width - geo.right - w
                     } else {
-                        geo.left
+                        geo.left + shift
                     };
                     image_marks.push((pages.len(), *char_offset));
                     page.items.extend(image_item(
