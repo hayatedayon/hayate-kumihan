@@ -572,6 +572,8 @@ impl PaginationCache {
     /// when the space a float takes began to be a range of positions that ends with its
     /// page,
     /// when a heading stopped being left alone at the end of a page,
+    /// when formulas longer than a line began to be split into lines at their operators,
+    /// which moves where pages break,
     /// and when the fonts of a book entered the book key.
     pub const FORMAT: u32 = 13;
 

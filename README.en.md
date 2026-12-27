@@ -18,7 +18,7 @@ The public API will change until 0.2.0 is released.
 
 ## Features
 
-- It typesets vertical and horizontal text, line-breaking rules (kinsoku), ruby, tate-chu-yoko, emphasis dots, multiple columns, tables, flex and grid, MathML and SVG.
+- It typesets vertical and horizontal text, line-breaking rules (kinsoku), ruby, tate-chu-yoko, emphasis dots, multiple columns, tables, flex and grid, MathML and SVG. Formulas longer than a line are split at operators.
 - It typesets English words inside vertical text sideways (yokodaoshi).
 - Long words in Latin script are split at line ends according to the book's CSS `hyphens`. Automatic hyphenation uses the bundled patterns for American English, for words in English books and ASCII words in Japanese, Chinese and Korean books, and the `hyphenation` field of `LayoutSettings` chooses what happens to books that do not set it.
 - As the key for saving bookmarks and notes, you can use `BookFingerprint`, which is made from the contents of the file without opening the book (rewriting the file can change the value).

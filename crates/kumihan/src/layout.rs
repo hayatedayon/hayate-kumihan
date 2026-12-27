@@ -125,7 +125,7 @@ pub(crate) use image_decode::{
 };
 use math::math_item;
 #[cfg(test)]
-pub(crate) use math::{FORCE_BREAKS, WHOLE_PAGE};
+pub(crate) use math::{FORCE_BREAKS, NO_BREAKS, WHOLE_PAGE};
 use shaper::Shaper;
 use svg::{
     build_svg_font_db, svg_font_emphasis, svg_font_families, svg_has_text, SvgBookImages,
@@ -553,9 +553,7 @@ struct MathExtra {
 }
 
 /// 式を分けられる所の種類。関係の記号を先に、二項の演算子、区切りの順に選ぶ。
-/// 今は作る所が無く、分ける候補は空。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-#[cfg_attr(not(test), allow(dead_code))]
 enum MathBreakKind {
     /// 幅に関係なく分ける。
     Forced,
@@ -571,6 +569,8 @@ struct MathBreak {
     glyphs: usize,
     rects: usize,
     kind: MathBreakKind,
+    /// 同じ種類の中の順。大きいほど先に選ぶ。
+    rank: u8,
     /// 続きの行の字下げ。
     indent: f32,
 }
@@ -10146,7 +10146,12 @@ impl<'a> LineBreaker<'a> {
             MathBreakKind::Binary,
             MathBreakKind::Separator,
         ];
-        let last = |kind| breaks.iter().rposition(|b| b.kind == kind && fits(b));
+        // 順が同じ中では、いちばん後ろの所。
+        let last = |kind| {
+            (0..breaks.len())
+                .filter(|&k| breaks[k].kind == kind && fits(&breaks[k]))
+                .max_by_key(|&k| (breaks[k].rank, k))
+        };
         // 行の半分より手前でしか分けられない種類は、半分より後ろで分けられる次の種類に譲る。
         kinds
             .into_iter()

@@ -91,17 +91,54 @@ fn category(content: &str, form: Form) -> Category {
         .map_or(Category::Default, |&(_, category, _, _)| category)
 }
 
+/// 形を決めていない字が、その形に無ければ、ほかの形（中置、後置、前置の順）で引き直した分類。
+fn resolved_category(content: &str, form: Form, explicit: bool) -> Category {
+    let found = category(content, form);
+    if found != Category::Default || explicit {
+        return found;
+    }
+    [Form::Infix, Form::Postfix, Form::Prefix]
+        .into_iter()
+        .map(|form| category(content, form))
+        .find(|&c| c != Category::Default)
+        .unwrap_or(Category::Default)
+}
+
+/// 式を行に分けるときの、演算子の役目。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BreakClass {
+    Relation,
+    Binary,
+    Separator,
+    Open,
+    Close,
+    Other,
+}
+
+pub(super) fn break_class(content: &str, form: Form, explicit: bool) -> BreakClass {
+    if matches!(content, "," | ";") {
+        return BreakClass::Separator;
+    }
+    // 見えない演算子と、字の名前の演算子では分けない。
+    if content
+        .chars()
+        .all(|c| c.is_alphabetic() || ('\u{2061}'..='\u{2064}').contains(&c))
+    {
+        return BreakClass::Other;
+    }
+    match resolved_category(content, form, explicit) {
+        Category::F => BreakClass::Open,
+        Category::G => BreakClass::Close,
+        Category::Default | Category::A if form == Form::Infix => BreakClass::Relation,
+        Category::B | Category::C | Category::K if form == Form::Infix => BreakClass::Binary,
+        _ => BreakClass::Other,
+    }
+}
+
 /// `mo` の性質。`explicit` は `form` 属性で形を決めたか。決めていなければ、
 /// その形に無い字はほかの形（中置、後置、前置の順）で引き直す。
 pub(super) fn properties(content: &str, form: Form, explicit: bool) -> Properties {
-    let mut found = category(content, form);
-    if found == Category::Default && !explicit {
-        found = [Form::Infix, Form::Postfix, Form::Prefix]
-            .into_iter()
-            .map(|form| category(content, form))
-            .find(|&c| c != Category::Default)
-            .unwrap_or(Category::Default);
-    }
+    let found = resolved_category(content, form, explicit);
     let (lspace, rspace, names) = CATEGORIES
         .iter()
         .find(|(c, ..)| *c == found)

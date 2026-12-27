@@ -2,7 +2,7 @@
 
 use crate::book::{Book, Chapter};
 use crate::display::{DisplayItem, GlyphPlacement, Page};
-use crate::layout::{FORCE_BREAKS, WHOLE_PAGE};
+use crate::layout::{FORCE_BREAKS, NO_BREAKS, WHOLE_PAGE};
 use crate::{
     BookPosition, ChapterRange, CharOffset, Engine, LayoutSettings, TextRange, WritingMode,
 };
@@ -31,7 +31,8 @@ fn book(body: &str) -> Book {
     }
 }
 
-/// 幅 600px（余白 30px、行の長さ 540px）のページに組む。`split` は分ける候補を作る。
+/// 幅 600px（余白 30px、行の長さ 540px）のページに組む。`split` は試験の分ける候補を作り、
+/// 偽なら候補を持たない式にする。
 fn lay(body: &str, split: bool, mode: Option<WritingMode>) -> Vec<Page> {
     lay_book(book(body), split, mode)
 }
@@ -47,6 +48,20 @@ fn lay_pitched(
     mode: Option<WritingMode>,
     pitch: Option<f32>,
 ) -> Vec<Page> {
+    NO_BREAKS.with(|f| f.set(!split));
+    FORCE_BREAKS.with(|f| f.set(split));
+    let pages = lay_with(book, mode, pitch);
+    NO_BREAKS.with(|f| f.set(false));
+    FORCE_BREAKS.with(|f| f.set(false));
+    pages
+}
+
+/// 演算子の辞書から決まる候補のまま組む。
+fn lay_as_published(book: Book, mode: Option<WritingMode>) -> Vec<Page> {
+    lay_with(book, mode, None)
+}
+
+fn lay_with(book: Book, mode: Option<WritingMode>, pitch: Option<f32>) -> Vec<Page> {
     let mut engine = Engine::builder()
         .system_fonts(false)
         .max_layout_threads(1)
@@ -65,15 +80,12 @@ fn lay_pitched(
         line_pitch: pitch,
         ..Default::default()
     };
-    FORCE_BREAKS.with(|f| f.set(split));
-    let pages = engine
+    engine
         .session(book)
         .unwrap()
         .layout(&settings)
         .unwrap()
-        .pages;
-    FORCE_BREAKS.with(|f| f.set(false));
-    pages
+        .pages
 }
 
 fn glyphs(pages: &[Page]) -> Vec<&GlyphPlacement> {
@@ -224,10 +236,11 @@ fn pieces_keep_the_baseline_of_the_formula() {
         lines.sort_by(f32::total_cmp);
         lines.dedup_by(|a, b| (*a - *b).abs() < 0.5);
         assert!(lines.len() > 1, "{mode:?} {lines:?}");
-        // 行の間隔はどこも同じ。
-        let steps: Vec<f32> = lines.windows(2).map(|w| w[1] - w[0]).collect();
+        // 行の間隔はどこも同じ。最後の行は下に行が無く、式を上げる量が違うことがあるので除く。
+        let mut steps: Vec<f32> = lines.windows(2).map(|w| w[1] - w[0]).collect();
+        steps.pop();
         assert!(
-            steps.iter().all(|s| (s - steps[0]).abs() < 0.5),
+            !steps.is_empty() && steps.iter().all(|s| (s - steps[0]).abs() < 0.5),
             "{mode:?} {lines:?}"
         );
     }
@@ -1051,19 +1064,35 @@ fn a_split_formula_does_not_start_on_the_last_line_of_the_one_before() {
 #[test]
 fn a_split_formula_with_alttext_puts_the_caret_and_selection_on_its_lines() {
     let source = formula("1+2+3+4+5+6+7").replacen("<math ", "<math alttext=\"甲乙丙\" ", 1);
-    for (body, vertical) in [
+    for (body, vertical, published) in [
         (
             format!("<p style=\"padding-left:340px\">ab{source}</p>"),
+            false,
             false,
         ),
         // 向きを設定で縦にした本では、左の余白が行の始まりになる。
         (
             format!("<p style=\"padding-left:340px\">ab{source}</p>"),
             true,
+            false,
+        ),
+        (
+            format!("<p style=\"padding-left:340px\">ab{source}</p>"),
+            false,
+            true,
+        ),
+        (
+            format!("<p style=\"padding-left:340px\">ab{source}</p>"),
+            true,
+            true,
         ),
     ] {
         let mode = vertical.then_some(WritingMode::Vertical);
-        let pages = lay(&body, true, mode);
+        let pages = if published {
+            lay_as_published(book(&body), mode)
+        } else {
+            lay(&body, true, mode)
+        };
         let page = &pages[0];
         let parts: Vec<&GlyphPlacement> = glyphs(&pages)
             .into_iter()
@@ -1219,4 +1248,198 @@ fn rows_with_tall_formulas_in_a_turned_paragraph_stay_in_the_page() {
             g.source_char()
         );
     }
+}
+
+/// 行を分ける候補を、演算子の辞書から作る。
+fn real(body: &str) -> Vec<String> {
+    rows(&lay_as_published(book(body), None))
+}
+
+#[test]
+fn a_long_inline_formula_is_split_after_its_operators() {
+    let pages = lay_as_published(book(&narrow(&formula("1+2+3+4+5+6+7+8+9"))), None);
+    let rows = rows(&pages);
+    assert!(rows.len() >= 2, "{rows:?}");
+    assert!(
+        rows[..rows.len() - 1].iter().all(|r| r.ends_with('+')),
+        "{rows:?}"
+    );
+    assert_eq!(rows.concat(), "1+2+3+4+5+6+7+8+9");
+    // 分けるので、字は縮めない。
+    let size = glyphs(&pages)[0].font_size;
+    assert!(glyphs(&pages)
+        .iter()
+        .all(|g| g.font_size == size && size > 15.0));
+}
+
+#[test]
+fn a_long_display_formula_is_split_before_its_operators_and_indented() {
+    let source = formula("1=2+3+4+5+6+7+8+9+1+2").replace("<math ", "<math display=\"block\" ");
+    let pages = lay_as_published(book(&narrow(&source)), None);
+    let rows = rows(&pages);
+    assert!(rows.len() >= 2, "{rows:?}");
+    assert!(rows[1..].iter().all(|r| r.starts_with('+')), "{rows:?}");
+    // 続きの行の頭は、最初の関係の記号の後ろの字にそろう。
+    let all = glyphs(&pages);
+    let second = all.iter().position(|g| g.source_char() == '2').unwrap();
+    let first_of = |row: usize| {
+        let at: usize = rows[..row].iter().map(|r| r.chars().count()).sum();
+        all[at].cell().x
+    };
+    assert!(first_of(1) >= all[second].cell().x - 0.5, "{rows:?}");
+}
+
+#[test]
+fn a_formula_is_not_split_inside_parentheses_or_after_a_sign() {
+    let body = narrow(&formula("1+2+(3+4+5+6+7)+8"));
+    for row in real(&body) {
+        let open = row.matches('(').count();
+        assert_eq!(open, row.matches(')').count(), "{row:?}");
+    }
+    let body = narrow(&formula("1234567890=-12345"));
+    assert!(
+        real(&body).iter().all(|r| !r.ends_with('-')),
+        "{:?}",
+        real(&body)
+    );
+}
+
+#[test]
+fn a_formula_is_split_through_wrappers_but_not_inside_fractions_or_backgrounds() {
+    let row = |inner: &str| {
+        (1..=9)
+            .map(|i| format!("<mn>{i}</mn><mo>+</mo>"))
+            .collect::<String>()
+            + inner
+    };
+    for wrapped in [
+        math(&format!(
+            "<mstyle><mrow>{}</mrow></mstyle>",
+            row("<mn>1</mn>")
+        )),
+        math(&format!(
+            "<semantics><mrow>{}</mrow></semantics>",
+            row("<mn>1</mn>")
+        )),
+    ] {
+        assert!(real(&narrow(&wrapped)).len() >= 2, "{wrapped}");
+    }
+    let frac = math(&format!(
+        "<mfrac><mrow>{}</mrow><mn>2</mn></mfrac>",
+        row("<mn>1</mn>")
+    ));
+    let shaded = math(&format!(
+        "<mstyle mathbackground=\"#ff0\"><mrow>{}</mrow></mstyle>",
+        row("<mn>1</mn>")
+    ));
+    for whole in [frac, shaded] {
+        let pages = lay_as_published(book(&narrow(&whole)), None);
+        let top = glyphs(&pages)[0].cell().y;
+        assert!(
+            glyphs(&pages)[..9]
+                .iter()
+                .all(|g| (g.cell().y - top).abs() < 1.0),
+            "{whole}"
+        );
+    }
+}
+
+#[test]
+fn linebreak_on_an_operator_and_a_space_is_followed() {
+    let body = math("<mn>1</mn><mo linebreak=\"newline\">+</mo><mn>2</mn>");
+    assert_eq!(real(&format!("<p>{body}</p>")), ["1+", "2"]);
+    let body = math("<mn>1</mn><mo>+</mo><mn>2</mn><mspace linebreak=\"newline\"/><mn>3</mn>");
+    assert_eq!(real(&format!("<p>{body}</p>")), ["1+2", "3"]);
+    let body =
+        math("<mn>1</mn><mo linebreak=\"newline\" linebreakstyle=\"before\">+</mo><mn>2</mn>");
+    assert_eq!(real(&format!("<p>{body}</p>")), ["1", "+2"]);
+    let source = "<mn>1</mn><mo linebreak=\"nobreak\">+</mo>".repeat(12) + "<mn>2</mn>";
+    let pages = lay_as_published(book(&narrow(&math(&source))), None);
+    assert_eq!(rows(&pages).len(), 1, "{:?}", rows(&pages));
+}
+
+#[test]
+fn a_long_formula_in_a_vertical_book_is_split() {
+    let pages = lay_as_published(
+        book(&format!("<p>{}</p>", formula(&"1+".repeat(60)))),
+        Some(WritingMode::Vertical),
+    );
+    let mut columns: Vec<f32> = Vec::new();
+    for g in glyphs(&pages) {
+        let x = g.cell().x;
+        if !columns.iter().any(|c| (c - x).abs() < 10.0) {
+            columns.push(x);
+        }
+    }
+    assert!(columns.len() >= 2, "{columns:?}");
+}
+
+/// 辞書の候補で分けても、字形の指す本文の位置は変わらず、背の高い区切りの行は広がって、
+/// 前の行にも次の行にも掛からない。
+#[test]
+fn split_rows_with_tall_pieces_keep_positions_and_their_own_space() {
+    let formula = math(&"<mfrac><mn>1</mn><mn>2</mn></mfrac><mo>+</mo>".repeat(12));
+    let body = narrow(&format!("前の行の字<br/>{formula}<br/>次の行の字"));
+    let split = lay_as_published(book(&body), None);
+    let whole = lay(&body, false, None);
+    let text = |pages: &[Page]| -> Vec<(char, usize, usize)> {
+        glyphs(pages)
+            .iter()
+            .map(|g| {
+                let r = g.text_range();
+                (g.source_char(), r.start().get(), r.end().get())
+            })
+            .collect()
+    };
+    assert_eq!(text(&split), text(&whole));
+    assert_eq!(split.len(), 1);
+    let lines: Vec<crate::Rect> = split[0].lines().iter().map(|l| l.rect()).collect();
+    assert!(lines.len() >= 4, "{lines:?}");
+    for pair in lines.windows(2) {
+        assert!(pair[0].y + pair[0].height <= pair[1].y + 0.5, "{pair:?}");
+    }
+    // 字の中ほどで行を決め、別の行の字どうしが重ならないことを見る。
+    let cells: Vec<(usize, crate::Rect)> = glyphs(&split)
+        .iter()
+        .map(|g| {
+            let c = g.cell();
+            let middle = c.y + c.height / 2.0;
+            let line = lines
+                .iter()
+                .position(|l| middle >= l.y && middle < l.y + l.height)
+                .unwrap_or_else(|| panic!("{c:?} {lines:?}"));
+            (line, c)
+        })
+        .collect();
+    for (i, &(line, a)) in cells.iter().enumerate() {
+        for &(other, b) in &cells[i + 1..] {
+            let across = a.x < b.x + b.width - 0.5 && b.x < a.x + a.width - 0.5;
+            let along = a.y < b.y + b.height - 0.5 && b.y < a.y + a.height - 0.5;
+            assert!(line == other || !(across && along), "{a:?} {b:?} {lines:?}");
+        }
+    }
+}
+
+/// 組める大きさで演算子の多い式は、分ける回数が上限までで、時間は演算子の数の 2 乗にならない。
+/// 要素が上限を超える数千の演算子の式は、本文の字になり、これも 2 乗にならない。
+#[test]
+fn a_formula_with_many_operators_is_split_a_bounded_number_of_times() {
+    let body = |n: usize| format!("<p>{}</p>", math(&"<mn>1</mn><mo>+</mo>".repeat(n)));
+    let lay_one = |n: usize| {
+        let book = book(&body(n));
+        let start = crate::test_scaling::Stopwatch::start();
+        let pages = lay_as_published(book, None);
+        (start.elapsed(), pages)
+    };
+    let pages = lay_one(999).1;
+    assert_eq!(glyphs(&pages).len(), 1998);
+    let lines: usize = pages.iter().map(|p| p.lines().len()).sum();
+    assert!((2..=65).contains(&lines), "{lines}");
+    assert_eq!(glyphs(&lay_one(3000).1).len(), 6000);
+    crate::test_scaling::assert_not_quadratic("1 つの式の演算子の数", 200, |n| {
+        lay_one(n).0
+    });
+    crate::test_scaling::assert_not_quadratic("字になる式の演算子の数", 2_000, |n| {
+        lay_one(n).0
+    });
 }

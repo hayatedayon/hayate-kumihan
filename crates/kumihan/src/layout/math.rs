@@ -114,6 +114,7 @@ enum MathNode {
         width: Option<Length>,
         height: Option<Length>,
         depth: Option<Length>,
+        linebreak: Option<LineBreakHint>,
     },
     /// `mphantom`: 場所だけ取り、描かず、字の位置も数えない。
     Phantom(Box<MathNode>),
@@ -260,6 +261,9 @@ struct Op {
     movablelimits: Option<bool>,
     minsize: Option<Length>,
     maxsize: Option<Length>,
+    linebreak: Option<LineBreakHint>,
+    /// `linebreakstyle`。行を演算子の前で分けるか（後ろなら偽）。
+    break_before: Option<bool>,
     /// 引いた性質。形を決めた後に、初めて使うときに入れる。
     found: std::cell::OnceCell<Properties>,
 }
@@ -293,6 +297,14 @@ impl Op {
             movablelimits: flag("movablelimits"),
             minsize: length("minsize"),
             maxsize: length("maxsize"),
+            linebreak: LineBreakHint::read(elem),
+            break_before: elem.attr("linebreakstyle").and_then(|v| {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "before" => Some(true),
+                    "after" => Some(false),
+                    _ => None,
+                }
+            }),
             found: std::cell::OnceCell::new(),
         }
     }
@@ -695,6 +707,204 @@ struct TokenSource {
     parts: &'static [MathPart],
 }
 
+/// `mo`・`mspace` の `linebreak`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineBreakHint {
+    Newline,
+    NoBreak,
+    Good,
+    Bad,
+}
+
+impl LineBreakHint {
+    fn read(elem: &MathElem) -> Option<LineBreakHint> {
+        match elem.attr("linebreak")?.trim().to_ascii_lowercase().as_str() {
+            "newline" => Some(LineBreakHint::Newline),
+            "nobreak" => Some(LineBreakHint::NoBreak),
+            "goodbreak" => Some(LineBreakHint::Good),
+            "badbreak" => Some(LineBreakHint::Bad),
+            _ => None,
+        }
+    }
+}
+
+/// 分ける行の直接の子が、行の中で占める所。
+struct Slot {
+    /// 子の左端と、後ろの空きの右端。
+    before: f32,
+    after: f32,
+    /// 子の前と後ろの、字形と矩形の数。
+    from: (usize, usize),
+    to: (usize, usize),
+}
+
+/// 式を分ける所の作り方。
+struct Breaking {
+    /// 独立した行の式は、演算子の前で分けて、続きの行を字下げする。
+    block: bool,
+    /// `indentshift`。
+    shift: Option<f32>,
+    /// `indentalign="left"`。
+    left: bool,
+    size: f32,
+    max_length: f32,
+}
+
+impl Breaking {
+    fn read(root: &MathElem, size: f32, max_length: f32) -> Breaking {
+        let attr = |name: &str| root.attr(name).map(str::trim);
+        Breaking {
+            block: attr("display").is_some_and(|v| v.eq_ignore_ascii_case("block")),
+            shift: attr("indentshift")
+                .and_then(Length::parse)
+                .map(|l| l.px(size, 0.0)),
+            left: attr("indentalign").is_some_and(|v| v.eq_ignore_ascii_case("left")),
+            size,
+            max_length,
+        }
+    }
+
+    /// 続きの行の字下げ。`relation` は最初の関係の記号の後ろの位置。
+    fn indent(&self, relation: Option<f32>) -> f32 {
+        if !self.block {
+            return 0.0;
+        }
+        let fallback = self.size * 2.0;
+        let indent = match (self.shift, self.left) {
+            (Some(shift), _) => shift,
+            (None, true) => 0.0,
+            (None, false) => relation
+                .filter(|&x| x <= self.max_length / 2.0)
+                .unwrap_or(fallback),
+        };
+        indent.clamp(0.0, self.size * consts::MAX_INDENT)
+    }
+
+    /// 行 `children` を分けられる所。`bx` は伸ばした後の行。
+    fn row(&self, children: &[MathNode], slots: &[Slot], bx: &MathBox) -> Vec<super::MathBreak> {
+        use math_dict::BreakClass as Class;
+        let classes: Vec<Option<Class>> = children
+            .iter()
+            .map(|child| {
+                core_op(child).map(|(text, op)| {
+                    let form = op.explicit.unwrap_or(op.form);
+                    math_dict::break_class(text, form, op.explicit.is_some())
+                })
+            })
+            .collect();
+        // 平らに並んだ括弧の中では分けない。対にならなければ、深さは見ない。
+        let mut depth = 0i64;
+        let mut lowest = 0i64;
+        let depths: Vec<i64> = classes
+            .iter()
+            .map(|class| {
+                if *class == Some(Class::Close) {
+                    depth -= 1;
+                    lowest = lowest.min(depth);
+                }
+                let here = depth;
+                if *class == Some(Class::Open) {
+                    depth += 1;
+                }
+                here
+            })
+            .collect();
+        let balanced = depth == 0 && lowest == 0;
+        let mut relation = None;
+        let mut previous = None;
+        let mut found: Vec<(f32, usize, usize, super::MathBreakKind, u8)> = Vec::new();
+        for (i, (child, slot)) in children.iter().zip(slots).enumerate() {
+            let class = classes[i];
+            let after_operator = matches!(
+                previous,
+                Some(Class::Relation | Class::Binary | Class::Separator | Class::Open)
+            );
+            if !is_space_like(child) {
+                previous = class;
+            }
+            if balanced && depths[i] != 0 {
+                continue;
+            }
+            let (hint, style) = match (child, core_op(child)) {
+                (MathNode::Space { linebreak, .. }, _) => (*linebreak, None),
+                (_, Some((_, op))) => (op.linebreak, op.break_before),
+                _ => (None, None),
+            };
+            let kind = match class {
+                // 演算子の直後の演算子は、符号。
+                Some(Class::Relation | Class::Binary) if after_operator => None,
+                Some(Class::Relation) => Some(super::MathBreakKind::Relation),
+                Some(Class::Binary) => Some(super::MathBreakKind::Binary),
+                Some(Class::Separator) => Some(super::MathBreakKind::Separator),
+                _ => None,
+            };
+            let space = matches!(child, MathNode::Space { .. });
+            let kind = match (hint, kind) {
+                (Some(LineBreakHint::NoBreak), _) => None,
+                (Some(LineBreakHint::Newline), _) if space || class.is_some() => {
+                    Some(super::MathBreakKind::Forced)
+                }
+                (Some(LineBreakHint::Good), None) if space => Some(super::MathBreakKind::Binary),
+                (_, kind) => kind,
+            };
+            if kind == Some(super::MathBreakKind::Relation) && relation.is_none() {
+                relation = Some(slot.after);
+            }
+            let Some(kind) = kind else {
+                continue;
+            };
+            let rank = match hint {
+                Some(LineBreakHint::Good) => 2,
+                Some(LineBreakHint::Bad) => 0,
+                _ => 1,
+            };
+            let before =
+                style.unwrap_or(self.block && !space && kind != super::MathBreakKind::Separator);
+            let (x, (glyphs, rects)) = if before {
+                (slot.before, slot.from)
+            } else {
+                (slot.after, slot.to)
+            };
+            // 前にも後ろにも字形がある所だけを、前から順に残す。
+            let last = found.last().map_or(0.0, |b| b.0);
+            if x > last && x < bx.width && glyphs > 0 && glyphs < bx.glyphs.len() {
+                found.push((x, glyphs, rects, kind, rank));
+            }
+        }
+        let indent = self.indent(relation);
+        found
+            .into_iter()
+            .map(|(x, glyphs, rects, kind, rank)| super::MathBreak {
+                x,
+                glyphs,
+                rects,
+                kind,
+                rank,
+                indent,
+            })
+            .collect()
+    }
+}
+
+/// 子が、行を分けられる所になりうるか。前後の並びで決まることは [`Breaking::row`] が見る。
+fn may_split_at(child: &MathNode) -> bool {
+    use math_dict::BreakClass as Class;
+    if let MathNode::Space { linebreak, .. } = child {
+        return matches!(
+            linebreak,
+            Some(LineBreakHint::Newline | LineBreakHint::Good)
+        );
+    }
+    core_op(child).is_some_and(|(text, op)| match op.linebreak {
+        Some(LineBreakHint::Newline) => true,
+        Some(LineBreakHint::NoBreak) => false,
+        _ => matches!(
+            math_dict::break_class(text, op.explicit.unwrap_or(op.form), op.explicit.is_some()),
+            Class::Relation | Class::Binary | Class::Separator
+        ),
+    })
+}
+
 /// 開きタグの番号と部分から、本文の字と位置を引く表。本文の字に数えない字は位置を持たない。
 type BodyParts = HashMap<(u32, MathPart), Vec<(char, Option<u32>)>>;
 
@@ -758,6 +968,30 @@ impl BodyText {
             }
         }
         positions
+    }
+
+    /// 本文より組んだ字が多く、区切りの字形がどれも長さ 0 のときは、その区切りの最初の字形に
+    /// 式の本文の最後の 1 字を持たせて、当たりと選択が効くようにする。
+    fn fill_empty_segments(&self, glyphs: &mut [(Glyph, f32, f32)], breaks: &[super::MathBreak]) {
+        let Some(last) = self.pointed.len().checked_sub(1) else {
+            return;
+        };
+        let ends = breaks
+            .iter()
+            .map(|b| b.glyphs)
+            .skip(1)
+            .chain([glyphs.len()]);
+        for (from, to) in breaks.iter().map(|b| b.glyphs).zip(ends) {
+            let Some(segment) = glyphs.get_mut(from..to) else {
+                continue;
+            };
+            if segment.iter().all(|(g, ..)| g.char_len == 0) {
+                if let Some((g, ..)) = segment.first_mut() {
+                    g.char_offset = self.start.saturating_add(u32::try_from(last).unwrap_or(0));
+                    g.char_len = 1;
+                }
+            }
+        }
     }
 
     /// 字の並びが指さない字（`/` や足した区切り）を、前の字形の範囲に入れる。
@@ -1146,6 +1380,7 @@ fn math_element(elem: &MathElem) -> MathNode {
             }
         }
         "mspace" => MathNode::Space {
+            linebreak: LineBreakHint::read(elem),
             width: length("width"),
             height: length("height"),
             depth: length("depth"),
@@ -1435,6 +1670,11 @@ struct Typesetter<'a, 'b> {
     truncated: bool,
     /// 書体を移した字をどう組むか（字と書体ごとに 1 度だけ決める）。
     choices: HashMap<(String, Variant), Choice>,
+    /// 次に組む行が、式全体を分ける行になりうるか。
+    collect: bool,
+    breaking: Breaking,
+    /// 分ける行で見つけた、分けられる所。
+    breaks: Vec<super::MathBreak>,
 }
 
 /// `mathvariant` の字の組み方。
@@ -1631,6 +1871,14 @@ impl Typesetter<'_, '_> {
 
     fn layout(&mut self, node: &MathNode, cx: &Context) -> MathBox {
         let size = cx.size;
+        // 式の全体を分ける行は、外側の 1 子の行と、背景の無い指定だけをたどった先。
+        let collect = std::mem::take(&mut self.collect);
+        self.collect = collect
+            && match node {
+                MathNode::Row(children) => children.len() == 1,
+                MathNode::Styled { attrs, .. } => attrs.background.is_none(),
+                _ => false,
+            };
         match node {
             MathNode::Empty => MathBox {
                 width: 0.0,
@@ -1662,6 +1910,7 @@ impl Typesetter<'_, '_> {
                 width,
                 height,
                 depth,
+                ..
             } => {
                 let of = |l: &Option<Length>| l.map_or(0.0, |l| l.px(size, 0.0).max(0.0));
                 MathBox {
@@ -1725,7 +1974,11 @@ impl Typesetter<'_, '_> {
                 let mut fences = Vec::new();
                 // 行そのものが演算子なら、空きは外の行が足す。
                 let add_space = embellished(children).is_none();
+                // 分けられる子の無い行では、位置を控えない（確保を増やさない）。
+                let collect = collect && children.len() > 1 && children.iter().any(may_split_at);
+                let mut slots = Vec::new();
                 for child in children {
+                    let from = (bx.glyphs.len(), bx.rects.len());
                     let child_box = self.layout(child, cx);
                     let (lspace, rspace) = match core_op(child) {
                         Some((text, op)) if add_space => op.spaces(text, cx.size),
@@ -1740,6 +1993,14 @@ impl Typesetter<'_, '_> {
                     let dx = bx.width + lspace;
                     bx.width = dx + child_box.width + rspace;
                     bx.absorb(child_box, dx, 0.0);
+                    if collect {
+                        slots.push(Slot {
+                            before: dx,
+                            after: bx.width,
+                            from,
+                            to: (bx.glyphs.len(), bx.rects.len()),
+                        });
+                    }
                 }
                 // 負の空きで戻しても、行の幅は負にしない。
                 bx.width = bx.width.max(0.0);
@@ -1747,7 +2008,16 @@ impl Typesetter<'_, '_> {
                     bx.ascent = size * consts::ASCENT;
                     bx.descent = size * consts::DESCENT;
                 }
-                self.stretch(&mut bx, &fences, cx);
+                let moved = self.stretch(&mut bx, &fences, cx);
+                if collect {
+                    if let Some(moved) = moved {
+                        for slot in &mut slots {
+                            slot.from.0 = moved[slot.from.0];
+                            slot.to.0 = moved[slot.to.0];
+                        }
+                    }
+                    self.breaks = self.breaking.row(children, &slots, &bx);
+                }
                 bx
             }
             MathNode::Frac {
@@ -2368,11 +2638,18 @@ impl Typesetter<'_, '_> {
     /// MATH glyph-assembly approach, without needing a MATH table
     /// in the font. Fences without pieces fall back to a scaled
     /// glyph.
-    fn stretch(&mut self, bx: &mut MathBox, fences: &[(usize, Stretch)], cx: &Context) {
+    /// 伸ばして字形の数が変わりうるときは、前の番号（末尾の次を含む）ごとの新しい番号を返す。
+    fn stretch(
+        &mut self,
+        bx: &mut MathBox,
+        fences: &[(usize, Stretch)],
+        cx: &Context,
+    ) -> Option<Vec<usize>> {
         let size = cx.size;
         if fences.is_empty() {
-            return;
+            return None;
         }
+        let mut moved = Vec::with_capacity(bx.glyphs.len() + 1);
         // 伸ばす先の寸法は、伸ばす前の中身から決める。
         let (content_ascent, content_descent) = (bx.ascent, bx.descent);
         let axis = size * consts::AXIS;
@@ -2393,6 +2670,7 @@ impl Typesetter<'_, '_> {
         // `fences` は字形の番号の昇順。
         let mut next = fences.iter().peekable();
         for (index, (g, x, y)) in bx.glyphs.drain(..).enumerate() {
+            moved.push(assembled.len());
             let Some(&(_, stretch)) = next.next_if(|(i, _)| *i == index) else {
                 assembled.push((g, x, y));
                 continue;
@@ -2468,7 +2746,9 @@ impl Typesetter<'_, '_> {
                 assembled.push((pg, x, -ascent + step * i as f32));
             }
         }
+        moved.push(assembled.len());
         bx.glyphs = assembled;
+        Some(moved)
     }
 }
 
@@ -2696,6 +2976,9 @@ pub(super) fn math_item(
         ),
         resized: false,
         missing: None,
+        collect: false,
+        breaking: Breaking::read(&root, size, max_length),
+        breaks: Vec::new(),
     };
     let cx = Context {
         size,
@@ -2706,6 +2989,7 @@ pub(super) fn math_item(
         display: false,
         script_level: 0,
     };
+    typesetter.collect = true;
     let mut bx = typesetter.layout(&node, &cx);
     // 式全体が演算子 1 つなら、空きはここで足す。
     if let MathNode::Row(children) = &node {
@@ -2742,8 +3026,22 @@ pub(super) fn math_item(
     } else {
         (bx.width, tall)
     };
+    let mut breaks = if upright {
+        Vec::new()
+    } else {
+        std::mem::take(&mut typesetter.breaks)
+    };
+    #[cfg(test)]
+    if NO_BREAKS.with(std::cell::Cell::get) {
+        breaks.clear();
+    }
+    #[cfg(test)]
+    if FORCE_BREAKS.with(std::cell::Cell::get) {
+        breaks = test_breaks(&bx.glyphs, &bx.rects, upright);
+    }
+    // 分けられる式の行の長さは、行に分けるときに区切りごとに合わせる。
     let mut scale = 1.0f32;
-    if along > max_length && max_length > 0.0 {
+    if along > max_length && max_length > 0.0 && breaks.is_empty() {
         scale = max_length / along;
     }
     // 行を重ねる向きの寸法も、ページの本文の長さに収める。
@@ -2756,7 +3054,12 @@ pub(super) fn math_item(
     }
     if scale < 1.0 {
         bx.scale(scale);
+        for b in &mut breaks {
+            b.x *= scale;
+            b.indent *= scale;
+        }
     }
+    typesetter.body.fill_empty_segments(&mut bx.glyphs, &breaks);
     let height = bx.ascent + bx.descent;
     let (advance, cross) = if sideways {
         (bx.width, height)
@@ -2770,14 +3073,10 @@ pub(super) fn math_item(
         Some((g, ..)) if !resized => g.font_size,
         _ => size,
     };
-    // 分ける候補を作る所はまだ無い。
     #[cfg(not(test))]
-    let (breaks, whole_page) = (Vec::new(), false);
+    let whole_page = false;
     #[cfg(test)]
-    let (breaks, whole_page) = (
-        test_breaks(&bx.glyphs, &bx.rects, upright),
-        WHOLE_PAGE.with(std::cell::Cell::get),
-    );
+    let whole_page = WHOLE_PAGE.with(std::cell::Cell::get);
     let breaks = if breaks.is_empty() {
         breaks
     } else {
@@ -2787,7 +3086,7 @@ pub(super) fn math_item(
             .map(|(g, x, _)| (*x, x + g.advance))
             .collect();
         let rects: Vec<(f32, f32)> = bx.rects.iter().map(|r| (r.x, r.x + r.w)).collect();
-        checked_breaks(breaks, &glyphs, &rects, bx.width, size)
+        checked_breaks(breaks, &glyphs, &rects, bx.width, size * scale)
     };
     Some(Item::Math {
         glyphs: bx.glyphs,
@@ -2894,6 +3193,8 @@ thread_local! {
     pub(crate) static WHOLE_PAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// 立てると、試験の間、`=`・`+`・`,` の後ろに分ける候補を作る（`;` は必ず分ける）。
     pub(crate) static FORCE_BREAKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 立てると、試験の間の式は、分ける候補を持たない。
+    pub(crate) static NO_BREAKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -2921,6 +3222,7 @@ fn test_breaks(
             glyphs: i + 1,
             rects: rects.iter().filter(|r| r.x + r.w <= x + 0.5).count(),
             kind,
+            rank: 1,
             indent: 0.0,
         });
     }
@@ -2938,6 +3240,7 @@ mod break_tests {
             glyphs,
             rects,
             kind: MathBreakKind::Binary,
+            rank: 1,
             indent,
         }
     }

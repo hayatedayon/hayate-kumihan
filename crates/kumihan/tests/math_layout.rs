@@ -470,11 +470,11 @@ fn lay_narrow_bytes(bytes: Vec<u8>) -> Vec<Page> {
     session.layout(&settings).unwrap().pages
 }
 
-/// 「前」に続く、`pairs` 組の `1+` の式。
+/// 「前」に続く、`pairs` 組の `1+` の式。行を分けられない式にする。
 fn sum(pairs: usize) -> String {
     format!(
         "前<math xmlns=\"http://www.w3.org/1998/Math/MathML\">{}</math>",
-        "<mn>1</mn><mo>+</mo>".repeat(pairs)
+        "<mn>1</mn><mo linebreak=\"nobreak\">+</mo>".repeat(pairs)
     )
 }
 
