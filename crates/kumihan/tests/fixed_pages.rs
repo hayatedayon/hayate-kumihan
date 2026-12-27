@@ -5,7 +5,7 @@ mod common;
 
 use common::png_gray1;
 use hayate_kumihan::{
-    display::{ClipCoord, ClipPath, GradientKind, Transform},
+    display::{ClipCoord, ClipPath, GradientKind, ImageRendering, Transform},
     formats::Format,
     CharOffset, Color, ColorScheme, DisplayItem, Engine, LayoutSettings, OpenOptions, PageLayout,
     Rect, TextRange, WritingMode,
@@ -1004,6 +1004,36 @@ fn a_one_image_page_is_stretched_by_the_css_of_the_reading_colors() {
             .unwrap()
             .expect("page 0");
         assert_eq!(images(&layout), [want], "{scheme:?}");
+    }
+}
+
+/// 画像 1 枚だけのページの画像にも、本の `image-rendering` が当たる。
+#[test]
+fn a_one_image_page_follows_the_image_rendering_of_the_book() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 800 1200"><image width="800" height="1200" xlink:href="p.png"/></svg>"#;
+    let pixelated = "<style>img, svg { image-rendering: pixelated }</style>";
+    for (head, body, want) in [
+        ("", r#"<img src="p.png"/>"#, ImageRendering::Auto),
+        (
+            pixelated,
+            r#"<img src="p.png"/>"#,
+            ImageRendering::Pixelated,
+        ),
+        (
+            "",
+            r#"<img src="p.png" style="image-rendering: pixelated"/>"#,
+            ImageRendering::Pixelated,
+        ),
+        (pixelated, svg, ImageRendering::Pixelated),
+        (
+            "<style>body { image-rendering: pixelated }</style>",
+            r#"<img src="p.png"/>"#,
+            ImageRendering::Pixelated,
+        ),
+    ] {
+        let layout = typeset(head, body);
+        let got: Vec<_> = layout.page.images().map(|i| i.image_rendering()).collect();
+        assert_eq!(got, [want], "{head} {body}");
     }
 }
 

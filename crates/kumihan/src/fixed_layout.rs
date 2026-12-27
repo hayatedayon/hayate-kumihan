@@ -12,7 +12,9 @@ use crate::book::{Book, FixedLayoutPage};
 use crate::contents::spread_direction_for_book;
 #[cfg(feature = "epub")]
 use crate::css::{ComputedStyle, ObjectFit, ResolveContext, StyleSheet};
-use crate::display::{DisplayItem, ImageHandle, ImageMeta, ImagePlacement, Page, Rect};
+use crate::display::{
+    DisplayItem, ImageHandle, ImageMeta, ImagePlacement, ImageRendering, Page, Rect,
+};
 use crate::error::Result;
 use crate::html::{parse_chapter_without_relations, Inline};
 use crate::layout::image_handle;
@@ -522,13 +524,15 @@ pub(crate) fn spread_page(
                 let rect = contain(whole, decoded_image.width(), decoded_image.height());
                 // 本が `preserveAspectRatio="none"` で引き伸ばすと決めているページは、そのまま。
                 let rect = if rect != whole
-                    && *page.stretched.0[scheme as usize]
+                    && *page.stretched.stretched[scheme as usize]
                         .get_or_init(|| stretches_image(book, page, scheme))
                 {
                     whole
                 } else {
                     rect
                 };
+                let rendering = *page.stretched.rendering[scheme as usize]
+                    .get_or_init(|| image_rendering_of(book, page, scheme));
                 items.push(DisplayItem::Image(ImagePlacement {
                     rect,
                     intrinsic_width: decoded_image.width(),
@@ -539,7 +543,7 @@ pub(crate) fn spread_page(
                         alt: fixed_page_image_alt(book, page, &image.href, &mut reads),
                         crop: None,
                         link: None,
-                        rendering: Default::default(),
+                        rendering,
                     })),
                     corner_radius: 0.0,
                     effects: None,
@@ -637,7 +641,45 @@ fn stretches_image(_: &Book, _: &FixedLayoutPage, _: crate::ColorScheme) -> bool
     false
 }
 
-/// 文書の最初の `img` に当たるスタイル。
+/// ページの画像に当たる `image-rendering`。書いていない本は、文書もシートも解かない。
+#[cfg(feature = "epub")]
+fn image_rendering_of(
+    book: &Book,
+    page: &FixedLayoutPage,
+    scheme: crate::ColorScheme,
+) -> ImageRendering {
+    let Some(chapter) = page.chapter_index.and_then(|i| book.chapter_ref(i)) else {
+        return ImageRendering::Auto;
+    };
+    let Ok(xhtml) = chapter.xhtml() else {
+        return ImageRendering::Auto;
+    };
+    let css = chapter.css().ok().flatten();
+    let css: Option<&str> = css.map(|css| -> &str { css });
+    let css = css.unwrap_or(book.book_css());
+    if !names_image_rendering(xhtml) && !names_image_rendering(css) {
+        return ImageRendering::Auto;
+    }
+    let sheet = StyleSheet::parse(css);
+    image_style(&sheet, xhtml, chapter.href(), page, scheme)
+        .map_or(ImageRendering::Auto, |s| s.images.rendering())
+}
+
+#[cfg(not(feature = "epub"))]
+fn image_rendering_of(_: &Book, _: &FixedLayoutPage, _: crate::ColorScheme) -> ImageRendering {
+    ImageRendering::Auto
+}
+
+/// CSS の性質の名前は大文字と小文字を区別しない。
+#[cfg(feature = "epub")]
+fn names_image_rendering(text: &str) -> bool {
+    const NAME: &[u8] = b"image-rendering";
+    text.as_bytes()
+        .windows(NAME.len())
+        .any(|w| w.eq_ignore_ascii_case(NAME))
+}
+
+/// 文書の最初の `img`（無ければ最初の `svg`）に当たるスタイル。
 #[cfg(feature = "epub")]
 fn image_style(
     sheet: &StyleSheet,
@@ -660,13 +702,19 @@ fn image_style(
         Some(media),
         false,
     );
-    let ctx = blocks.iter().flat_map(|b| &b.inlines).find_map(|inline| {
-        if let Inline::Image { ctx, .. } = inline {
-            Some(ctx)
-        } else {
-            None
-        }
-    })?;
+    // SVG で包んだページの画像は、本文の解析では `svg` が 1 つのまとまりなので、その要素に当てる。
+    let inlines = || blocks.iter().flat_map(|b| &b.inlines);
+    let ctx = inlines()
+        .find_map(|inline| match inline {
+            Inline::Image { ctx, .. } => Some(ctx),
+            _ => None,
+        })
+        .or_else(|| {
+            inlines().find_map(|inline| match inline {
+                Inline::Svg { ctx, .. } => Some(ctx),
+                _ => None,
+            })
+        })?;
     let match_work = std::cell::Cell::new(crate::css::MAX_MATCH_WORK_PER_CHAPTER);
     let resolve = ResolveContext {
         root_font_size: 16.0,
