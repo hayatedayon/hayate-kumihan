@@ -4440,10 +4440,10 @@ mod layout_tests {
         let html = "<html><body><p>前<a href=\"x.xhtml\"><img src=\"img/a.png\" alt=\"押す\" style=\"width:1em;height:1em\"/></a>後</p></body></html>";
         let mut b = book(vec![html], false);
         b.insert_image("OEBPS/img/a.png".to_string(), dot_png());
-        let nodes = assist::accessibility_tree(&b, 0);
-        assert!(nodes
-            .iter()
-            .any(|n| n.role == assist::A11yRole::Image && n.text == "押す"));
+        let tree = assist::accessibility_tree(&b, 0).expect("chapter 0");
+        assert!(tree
+            .nodes()
+            .any(|n| n.role() == assist::A11yRole::Image && n.label() == Some("押す")));
         let pages = Engine::new()
             .session(b.clone())
             .unwrap()
@@ -9155,7 +9155,7 @@ mod coverage_tests {
     /// 公開関数を足したら、ここに加えて同じ入口を通す。
     #[test]
     fn functions_that_read_a_book_start_inside_a_guard() {
-        let sources: [(&str, &str); 22] = [
+        let sources: [(&str, &str); 23] = [
             ("book.rs", include_str!("book.rs")),
             ("html/read.rs", include_str!("html/read.rs")),
             ("search.rs", include_str!("search.rs")),
@@ -9165,6 +9165,7 @@ mod coverage_tests {
             ("media_overlay.rs", include_str!("media_overlay.rs")),
             ("cfi.rs", include_str!("cfi.rs")),
             ("assist.rs", include_str!("assist.rs")),
+            ("assist/tree.rs", include_str!("assist/tree.rs")),
             ("reading.rs", include_str!("reading.rs")),
             ("cover.rs", include_str!("cover.rs")),
             (
@@ -9215,7 +9216,7 @@ mod coverage_tests {
             ("cfi.rs", "resolve_cfi_range"),
             ("cfi.rs", "chapter_cfi"),
             ("location.rs", "chapter_ranges"),
-            ("assist.rs", "accessibility_tree"),
+            ("assist/tree.rs", "accessibility_tree"),
             ("assist.rs", "ruby_readings"),
             ("assist.rs", "dictionary_lookup"),
             ("assist.rs", "hit_context"),

@@ -1,0 +1,2809 @@
+//! 読み上げソフト向けの、章の入れ子の木。
+//!
+//! 節は文書の順の 1 本の配列に並べ、親の番号と子孫の終わりを持つ。字は写さず、章の平文を
+//! 木が 1 つ持って、節の範囲で切り出す。
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use super::ruby_reading_of;
+use crate::book::Book;
+use crate::css::own_lang_attr;
+use crate::html::{
+    decode_entities, parse_chapter_numbered, place_in_grid, resolve_link, tag_qname, Block, ElemId,
+    ElemRef, Inline, Lexer, ParsedChapter,
+};
+use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
+
+/// 節の数の上限。超えた分は捨てて、`is_truncated()` を真にする。
+const MAX_NODES: usize = 1_000_000;
+/// 番号に入る要素の通し番号の上限。
+const MAX_ELEMENT_NUMBER: u32 = (1 << 20) - 1;
+const NONE: u32 = u32::MAX;
+
+/// What a node is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum A11yRole {
+    /// The root of the chapter.
+    Document,
+    /// A section (`section`, `article`, `nav` and so on).
+    Section,
+    /// A heading.
+    Heading,
+    /// A paragraph.
+    Paragraph,
+    /// A block quotation.
+    BlockQuote,
+    /// Preformatted text.
+    Preformatted,
+    /// A list.
+    List,
+    /// An item of a list.
+    ListItem,
+    /// A description list (`dl`).
+    DescriptionList,
+    /// The term being described (`dt`).
+    Term,
+    /// A description (`dd`).
+    Definition,
+    /// A table.
+    Table,
+    /// A table row.
+    Row,
+    /// A table cell.
+    Cell,
+    /// A cell that heads a column.
+    ColumnHeader,
+    /// A cell that heads a row.
+    RowHeader,
+    /// The caption of a table (`caption`).
+    Caption,
+    /// A figure.
+    Figure,
+    /// The caption of a figure (`figcaption`).
+    FigureCaption,
+    /// An image.
+    Image,
+    /// A formula.
+    Math,
+    /// A separator line.
+    Separator,
+    /// A note.
+    Note,
+    /// A page break of the printed book.
+    PageBreak,
+    /// A group that has a name or the like and is nothing else.
+    Group,
+    /// An audio element.
+    Audio,
+    /// A video element.
+    Video,
+    /// A run of text.
+    Text,
+    /// A link.
+    Link,
+    /// A reference to a note.
+    NoteRef,
+    /// Base text with a ruby reading. It has children when an element starts or ends inside the
+    /// base text.
+    Ruby,
+    /// A line break (`br`).
+    LineBreak,
+}
+
+/// The direction in which text runs. It is `TopToBottom` in a vertical chapter, and otherwise
+/// follows the `dir` attribute and `bdo`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum A11yDirection {
+    #[default]
+    /// Left to right.
+    LeftToRight,
+    /// Right to left.
+    RightToLeft,
+    /// Top to bottom.
+    TopToBottom,
+}
+
+/// The unit in which characters are counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum A11yTextUnit {
+    /// Unicode scalar values.
+    Char,
+    /// UTF-16 code units.
+    Utf16,
+    /// UTF-8 bytes.
+    Utf8,
+}
+
+impl A11yTextUnit {
+    fn index(self) -> usize {
+        match self {
+            A11yTextUnit::Char => 0,
+            A11yTextUnit::Utf16 => 1,
+            A11yTextUnit::Utf8 => 2,
+        }
+    }
+
+    fn length(self, c: char) -> usize {
+        match self {
+            A11yTextUnit::Char => 1,
+            A11yTextUnit::Utf16 => c.len_utf16(),
+            A11yTextUnit::Utf8 => c.len_utf8(),
+        }
+    }
+}
+
+/// The text below a node to hand to a screen reader: the text of its text and ruby nodes, in order.
+/// A ruby node with children is counted through them. The text of images, formulas and line breaks
+/// is not in it.
+#[derive(Debug)]
+pub struct A11yText<'a> {
+    tree: &'a A11yTree,
+    /// 片ごとの（本文の始まり、終わり、ここまでの長さ 3 通り）。
+    pieces: Vec<(u32, u32, [u32; 3])>,
+    total: [u32; 3],
+}
+
+impl<'a> A11yText<'a> {
+    /// `from` から `to` の手前までの節の字。子を持つルビの字は、子の字の節が数える。
+    fn new(tree: &'a A11yTree, from: u32, to: u32) -> Self {
+        let mut pieces = Vec::new();
+        let mut total = [0u32; 3];
+        for at in from..to {
+            let node = &tree.nodes[at as usize];
+            let counts = match node.role {
+                A11yRole::Text => true,
+                A11yRole::Ruby => node.end == at + 1,
+                _ => false,
+            };
+            if !counts || node.start_char == node.end_char {
+                continue;
+            }
+            pieces.push((node.start_char, node.end_char, total));
+            let text = tree.text(node.start_char, node.end_char);
+            total[0] += node.end_char - node.start_char;
+            total[1] += text.encode_utf16().count() as u32;
+            total[2] += text.len() as u32;
+        }
+        A11yText {
+            tree,
+            pieces,
+            total,
+        }
+    }
+
+    /// The pieces of the text, read without copying.
+    pub fn pieces(&self) -> impl Iterator<Item = &'a str> + '_ {
+        let tree = self.tree;
+        self.pieces
+            .iter()
+            .map(move |&(start, end, _)| tree.text(start, end))
+    }
+
+    /// The length counted in `unit`.
+    pub fn len(&self, unit: A11yTextUnit) -> usize {
+        self.total[unit.index()] as usize
+    }
+
+    /// Whether there is no text.
+    pub fn is_empty(&self) -> bool {
+        self.pieces.is_empty()
+    }
+
+    /// The position in the chapter text of the character at `offset`. An offset inside a character
+    /// gives that character, and the offset at the end gives the position after the last one.
+    pub fn position_at(&self, offset: usize, unit: A11yTextUnit) -> Option<BookPosition> {
+        let k = unit.index();
+        if offset > self.len(unit) {
+            return None;
+        }
+        let at = self
+            .pieces
+            .partition_point(|p| p.2[k] as usize <= offset)
+            .checked_sub(1)?;
+        let (start, end, before) = self.pieces[at];
+        let mut left = offset - before[k] as usize;
+        let mut position = start;
+        for c in self.tree.text(start, end).chars() {
+            let width = unit.length(c);
+            if left < width {
+                break;
+            }
+            left -= width;
+            position += 1;
+        }
+        Some(BookPosition::new(
+            self.tree.chapter_index,
+            CharOffset::new(position as usize),
+        ))
+    }
+
+    /// The offset of the character at position `at` of the chapter text. `None` for a position that
+    /// is not in this text.
+    pub fn offset_of(&self, at: BookPosition, unit: A11yTextUnit) -> Option<usize> {
+        if at.chapter_index != self.tree.chapter_index {
+            return None;
+        }
+        let want = at.char_offset.get() as u32;
+        let i = self.pieces.partition_point(|p| p.1 <= want);
+        let &(start, end, before) = self.pieces.get(i)?;
+        if want < start {
+            return None;
+        }
+        let inside: usize = self
+            .tree
+            .text(start, end)
+            .chars()
+            .take((want - start) as usize)
+            .map(|c| unit.length(c))
+            .sum();
+        Some(before[unit.index()] as usize + inside)
+    }
+}
+
+impl std::fmt::Display for A11yText<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.pieces().try_for_each(|p| f.write_str(p))
+    }
+}
+
+/// The meaning marks of a text node. They come from element names only, not from how CSS makes the
+/// text look.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct A11yStyles(u16);
+
+macro_rules! styles {
+    ($($(#[$doc:meta])* $method:ident = $bit:literal, [$($tag:literal),+];)+) => {
+        impl A11yStyles {
+            fn of(tag: &str) -> Self {
+                A11yStyles(match tag {
+                    $($($tag)|+ => 1 << $bit,)+
+                    _ => 0,
+                })
+            }
+
+            $(
+                $(#[$doc])*
+                pub fn $method(self) -> bool {
+                    self.0 & (1 << $bit) != 0
+                }
+            )+
+        }
+    };
+}
+
+styles! {
+    /// Whether it is inside `em`.
+    is_emphasis = 0, ["em"];
+    /// Whether it is inside `strong`.
+    is_strong = 1, ["strong"];
+    /// Whether it is inside `mark`.
+    is_marked = 2, ["mark"];
+    /// Whether it is inside `del` or `s`.
+    is_deleted = 3, ["del", "s"];
+    /// Whether it is inside `ins`.
+    is_inserted = 4, ["ins"];
+    /// Whether it is inside `code`, `kbd`, `samp` or `var`.
+    is_code = 5, ["code", "kbd", "samp", "var"];
+    /// Whether it is inside `sub`.
+    is_subscript = 6, ["sub"];
+    /// Whether it is inside `sup`.
+    is_superscript = 7, ["sup"];
+    /// Whether it is inside `abbr`.
+    is_abbreviation = 8, ["abbr"];
+    /// Whether it is inside `i`.
+    is_italic = 9, ["i"];
+    /// Whether it is inside `b`.
+    is_bold = 10, ["b"];
+    /// Whether it is inside `u`.
+    is_underlined = 11, ["u"];
+    /// Whether it is inside `cite`.
+    is_citation = 12, ["cite"];
+    /// Whether it is inside `dfn`.
+    is_definition = 13, ["dfn"];
+    /// Whether it is inside `q`.
+    is_quotation = 14, ["q"];
+}
+
+/// The number of a node. It stays the same while the same book is read by the same version of this
+/// crate, and changing settings or CSS does not change it. It is not stable across versions, and
+/// how it is made up is not part of the API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct A11yNodeId(u64);
+
+impl A11yNodeId {
+    /// The number as an integer. Use it only to compare or remember nodes.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+
+    fn new(chapter: usize, kind: u64, key: u64) -> Self {
+        A11yNodeId(((chapter as u64 & 0xff_ffff) << 40) | (kind << 36) | (key & 0xf_ffff_ffff))
+    }
+}
+
+const KIND_ROOT: u64 = 0;
+const KIND_ELEMENT: u64 = 1;
+const KIND_TEXT: u64 = 2;
+const KIND_BREAK: u64 = 3;
+const KIND_LEAF: u64 = 4;
+
+#[derive(Debug, Clone)]
+struct Node {
+    id: A11yNodeId,
+    parent: u32,
+    /// 子孫の次の番号。
+    end: u32,
+    prev_sibling: u32,
+    start_char: u32,
+    end_char: u32,
+    /// `rare` の番号。
+    rare: u32,
+    /// `langs` の番号。
+    lang: u32,
+    styles: A11yStyles,
+    role: A11yRole,
+    direction: A11yDirection,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Rare {
+    label: Option<Box<str>>,
+    link: Option<Box<str>>,
+    reading: Option<Box<str>>,
+    math_markup: Option<Box<str>>,
+    media_source: Option<Box<str>>,
+    elem: Option<ElemId>,
+    level: u8,
+    /// 項目の（何番目, 全部で）。
+    set: Option<(u32, u32)>,
+    /// 表示の番号。
+    ordinal: Option<i32>,
+    /// `tables` の番号。表の節だけ。
+    table: Option<u32>,
+    cell: Option<Box<CellData>>,
+    /// 表の行の節の、0 から数えた行。
+    row_index: Option<u32>,
+}
+
+/// 見出しを持てる数の上限。超えたら残りを捨てて、`is_truncated()` を真にする。
+const MAX_HEADERS: usize = 64;
+
+#[derive(Debug, Clone, Default)]
+struct CellData {
+    row: u32,
+    column: u32,
+    row_span: u32,
+    column_span: u32,
+    row_headers: Vec<u32>,
+    column_headers: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TableData {
+    rows: u32,
+    columns: u32,
+    /// 文書の順のセルの節。
+    cells: Vec<u32>,
+    /// 行ごとの、その行を覆うセルの節（列の順）。
+    lines: Vec<Vec<u32>>,
+}
+
+/// The tree of a chapter.
+#[derive(Debug)]
+pub struct A11yTree {
+    chapter_index: usize,
+    parsed: ParsedChapter,
+    /// 章の平文の字ごとの頭のバイト位置と、終わり。
+    offsets: Vec<u32>,
+    nodes: Vec<Node>,
+    rare: Vec<Rare>,
+    langs: Vec<Box<str>>,
+    tables: Vec<TableData>,
+    truncated: bool,
+    /// 節の番号の順の節。最初の `by_id` で作る。
+    by_id: OnceLock<Vec<u32>>,
+    /// `id` 属性の順の、属性を持つ節。最初の `by_element_id` で作る。
+    by_element_id: OnceLock<Vec<u32>>,
+}
+
+/// The place of an item in its list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct A11ySetPosition {
+    index: u32,
+    size: u32,
+}
+
+impl A11ySetPosition {
+    /// The position, counted from 1.
+    pub fn index(self) -> usize {
+        self.index as usize
+    }
+
+    /// The number of items in the list.
+    pub fn size(self) -> usize {
+        self.size as usize
+    }
+}
+
+/// The grid of a table node.
+#[derive(Debug, Clone, Copy)]
+pub struct A11yTable<'a> {
+    tree: &'a A11yTree,
+    data: &'a TableData,
+}
+
+impl<'a> A11yTable<'a> {
+    /// The number of rows.
+    pub fn rows(self) -> usize {
+        self.data.rows as usize
+    }
+
+    /// The number of columns.
+    pub fn columns(self) -> usize {
+        self.data.columns as usize
+    }
+
+    /// The cells that head columns.
+    pub fn column_headers(self) -> impl Iterator<Item = A11yNode<'a>> {
+        self.headers(A11yRole::ColumnHeader)
+    }
+
+    /// The cells that head rows.
+    pub fn row_headers(self) -> impl Iterator<Item = A11yNode<'a>> {
+        self.headers(A11yRole::RowHeader)
+    }
+
+    /// The cell that covers the slot at `row` and `column`.
+    pub fn cell_at(self, row: usize, column: usize) -> Option<A11yNode<'a>> {
+        let line = self.data.lines.get(row)?;
+        let node = |at| A11yNode {
+            tree: self.tree,
+            at,
+        };
+        // 前から始まる広いセルが覆うこともあるので、始まりが `column` 以下の物を後ろから探す。
+        let after =
+            line.partition_point(|&at| node(at).cell().is_some_and(|c| c.column() <= column));
+        line[..after].iter().rev().map(|&at| node(at)).find(|n| {
+            n.cell()
+                .is_some_and(|c| column < c.column() + c.column_span())
+        })
+    }
+
+    fn headers(self, role: A11yRole) -> impl Iterator<Item = A11yNode<'a>> {
+        self.data
+            .cells
+            .iter()
+            .map(move |&at| A11yNode {
+                tree: self.tree,
+                at,
+            })
+            .filter(move |n| n.role() == role)
+    }
+}
+
+/// Where a cell node is in its table, and its headers.
+#[derive(Debug, Clone, Copy)]
+pub struct A11yCell<'a> {
+    tree: &'a A11yTree,
+    data: &'a CellData,
+}
+
+impl<'a> A11yCell<'a> {
+    /// The row, counted from 0.
+    pub fn row(self) -> usize {
+        self.data.row as usize
+    }
+
+    /// The column, counted from 0.
+    pub fn column(self) -> usize {
+        self.data.column as usize
+    }
+
+    /// The number of rows the cell covers.
+    pub fn row_span(self) -> usize {
+        self.data.row_span as usize
+    }
+
+    /// The number of columns the cell covers.
+    pub fn column_span(self) -> usize {
+        self.data.column_span as usize
+    }
+
+    /// The row headers of this cell.
+    pub fn row_headers(self) -> impl Iterator<Item = A11yNode<'a>> {
+        self.nodes(&self.data.row_headers)
+    }
+
+    /// The column headers of this cell.
+    pub fn column_headers(self) -> impl Iterator<Item = A11yNode<'a>> {
+        self.nodes(&self.data.column_headers)
+    }
+
+    fn nodes(self, list: &'a [u32]) -> impl Iterator<Item = A11yNode<'a>> {
+        let tree = self.tree;
+        list.iter().map(move |&at| A11yNode { tree, at })
+    }
+}
+
+/// A cheap borrowed node. Two of them are equal when they are the same node of the same tree.
+#[derive(Debug, Clone, Copy)]
+pub struct A11yNode<'a> {
+    tree: &'a A11yTree,
+    at: u32,
+}
+
+impl A11yTree {
+    /// The index of the chapter of this tree.
+    pub fn chapter_index(&self) -> usize {
+        self.chapter_index
+    }
+
+    /// The number of nodes. It is never 0, because there is a root.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// The root node (`Document`).
+    pub fn root(&self) -> A11yNode<'_> {
+        A11yNode { tree: self, at: 0 }
+    }
+
+    /// The node at `index` in document order.
+    pub fn node(&self, index: usize) -> Option<A11yNode<'_>> {
+        (index < self.nodes.len()).then_some(A11yNode {
+            tree: self,
+            at: index as u32,
+        })
+    }
+
+    /// All nodes in document order.
+    pub fn nodes(&self) -> impl Iterator<Item = A11yNode<'_>> {
+        (0..self.nodes.len() as u32).map(move |at| A11yNode { tree: self, at })
+    }
+
+    /// The node with number `id`.
+    pub fn by_id(&self, id: A11yNodeId) -> Option<A11yNode<'_>> {
+        let order = self.by_id.get_or_init(|| {
+            let mut order: Vec<u32> = (0..self.nodes.len() as u32).collect();
+            order.sort_by_key(|&at| (self.nodes[at as usize].id.0, at));
+            order
+        });
+        let first = order.partition_point(|&at| self.nodes[at as usize].id.0 < id.0);
+        let &at = order.get(first)?;
+        (self.nodes[at as usize].id == id).then_some(A11yNode { tree: self, at })
+    }
+
+    /// The node of the element whose `id` attribute is `id`.
+    pub fn by_element_id(&self, id: &str) -> Option<A11yNode<'_>> {
+        let id_of = |at: u32| A11yNode { tree: self, at }.element_id();
+        let order = self.by_element_id.get_or_init(|| {
+            let mut order: Vec<u32> = (0..self.nodes.len() as u32)
+                .filter(|&at| id_of(at).is_some())
+                .collect();
+            order.sort_by_key(|&at| (id_of(at), at));
+            order
+        });
+        let first = order.partition_point(|&at| id_of(at) < Some(id));
+        let &at = order.get(first)?;
+        (id_of(at) == Some(id)).then_some(A11yNode { tree: self, at })
+    }
+
+    /// The deepest node whose range holds the character at `at`. Nodes with empty ranges are not
+    /// returned. The position at the end of the chapter gives the node of the last character.
+    pub fn node_at(&self, at: BookPosition) -> Option<A11yNode<'_>> {
+        if at.chapter_index != self.chapter_index {
+            return None;
+        }
+        let chars = self.offsets.len() - 1;
+        let offset = at.char_offset.get().min(chars.checked_sub(1)?) as u32;
+        Some(A11yNode {
+            tree: self,
+            at: self.deepest_at(offset),
+        })
+    }
+
+    /// `offset` の字を持つ、いちばん深い節。節の始まりは文書の順に増えるので、`offset` 以前に
+    /// 始まる最後の節から親へたどる。
+    fn deepest_at(&self, offset: u32) -> u32 {
+        let after = self.nodes.partition_point(|n| n.start_char <= offset);
+        let mut at = after.saturating_sub(1) as u32;
+        loop {
+            let node = &self.nodes[at as usize];
+            if (node.start_char <= offset && offset < node.end_char) || node.parent == NONE {
+                return at;
+            }
+            at = node.parent;
+        }
+    }
+
+    /// The leaves whose ranges overlap `range`, and the empty leaves whose positions are inside it.
+    pub fn nodes_in(&self, range: ChapterRange) -> impl Iterator<Item = A11yNode<'_>> {
+        let here = range.chapter_index() == self.chapter_index;
+        let (from, to) = (
+            range.range().start().get() as u32,
+            range.range().end().get() as u32,
+        );
+        // `from` より前に始まって `from` にかかる葉は、`from` の字を持つ節の先にある。
+        let begin = self
+            .nodes
+            .partition_point(|n| n.start_char < from)
+            .min(self.deepest_at(from) as usize);
+        (begin as u32..self.nodes.len() as u32)
+            .take_while(move |&at| here && self.nodes[at as usize].start_char < to)
+            .filter(move |&at| {
+                let node = &self.nodes[at as usize];
+                node.end == at + 1
+                    && if node.start_char == node.end_char {
+                        from <= node.start_char
+                    } else {
+                        from < node.end_char
+                    }
+            })
+            .map(move |at| A11yNode { tree: self, at })
+    }
+
+    /// Whether a limit was hit, so that the tree lacks part of the book.
+    ///
+    /// It becomes true at these limits: 1,000,000 nodes; element number 1,048,575; 65,536 nodes
+    /// made from one element; 64 headers for one cell; 200,000 elements in a chapter; 32 attributes
+    /// on one tag; and the total size of the strings in the element table (beyond it, the
+    /// attributes of heavy elements are dropped). At the last three, `aria-hidden`, `hidden` and
+    /// `role="presentation"` can be missed, so that text meant to be hidden enters the tree.
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    fn text(&self, start: u32, end: u32) -> &str {
+        let (from, to) = (self.offsets[start as usize], self.offsets[end as usize]);
+        &self.parsed.plain_text[from as usize..to as usize]
+    }
+}
+
+impl PartialEq for A11yNode<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.tree, other.tree) && self.at == other.at
+    }
+}
+
+impl Eq for A11yNode<'_> {}
+
+impl<'a> A11yNode<'a> {
+    fn node(self) -> &'a Node {
+        &self.tree.nodes[self.at as usize]
+    }
+
+    fn rare(self) -> Option<&'a Rare> {
+        self.tree.rare.get(self.node().rare as usize)
+    }
+
+    fn elem(self) -> Option<&'a ElemRef> {
+        self.rare()
+            .and_then(|r| r.elem)
+            .map(|id| self.tree.parsed.elems.get(id))
+    }
+
+    fn at_index(self, at: u32) -> Self {
+        A11yNode {
+            tree: self.tree,
+            at,
+        }
+    }
+
+    /// The index in document order.
+    pub fn index(self) -> usize {
+        self.at as usize
+    }
+
+    /// The number of the node, which does not change with settings.
+    pub fn id(self) -> A11yNodeId {
+        self.node().id
+    }
+
+    /// What the node is.
+    pub fn role(self) -> A11yRole {
+        self.node().role
+    }
+
+    /// The parent node. `None` for the root.
+    pub fn parent(self) -> Option<Self> {
+        let parent = self.node().parent;
+        (parent != NONE).then(|| self.at_index(parent))
+    }
+
+    /// The depth from the root, which is 0. It is counted by walking up the parents.
+    pub fn depth(self) -> usize {
+        std::iter::successors(self.parent(), |n| n.parent()).count()
+    }
+
+    /// The child nodes.
+    pub fn children(self) -> impl Iterator<Item = A11yNode<'a>> {
+        let end = self.node().end;
+        let first = (self.at + 1 < end).then(|| self.at_index(self.at + 1));
+        std::iter::successors(first, move |c| {
+            let next = c.node().end;
+            (next < end).then(|| c.at_index(next))
+        })
+    }
+
+    /// The descendant nodes in document order.
+    pub fn descendants(self) -> impl Iterator<Item = A11yNode<'a>> {
+        (self.at + 1..self.node().end).map(move |at| self.at_index(at))
+    }
+
+    /// The previous sibling.
+    pub fn prev_sibling(self) -> Option<Self> {
+        let prev = self.node().prev_sibling;
+        (prev != NONE).then(|| self.at_index(prev))
+    }
+
+    /// The next sibling.
+    pub fn next_sibling(self) -> Option<Self> {
+        let next = self.node().end;
+        let parent = self.parent()?;
+        (next < parent.node().end).then(|| self.at_index(next))
+    }
+
+    /// The range in the chapter text, including the descendants.
+    pub fn range(self) -> ChapterRange {
+        let node = self.node();
+        ChapterRange::new(
+            self.tree.chapter_index,
+            TextRange::new(
+                CharOffset::new(node.start_char as usize),
+                CharOffset::new(node.end_char as usize),
+            ),
+        )
+    }
+
+    /// The text of a text, ruby or math node, cut from the chapter text. Empty for other nodes.
+    pub fn text(self) -> &'a str {
+        let node = self.node();
+        match node.role {
+            A11yRole::Text | A11yRole::Ruby | A11yRole::Math => {
+                self.tree.text(node.start_char, node.end_char)
+            }
+            _ => "",
+        }
+    }
+
+    /// The name given by the author (`aria-label`, `alt`, `title`).
+    pub fn label(self) -> Option<&'a str> {
+        self.rare().and_then(|r| r.label.as_deref())
+    }
+
+    /// The description, apart from `aria-describedby`. It is the `title` when that was not used as
+    /// the name.
+    pub fn description(self) -> Option<&'a str> {
+        let elem = self.elem()?;
+        let title = elem.attr("title")?;
+        (self.label() != Some(&*label_of(title))).then_some(title)
+    }
+
+    /// The language in effect.
+    pub fn language(self) -> Option<&'a str> {
+        self.tree.langs.get(self.node().lang as usize).map(|l| &**l)
+    }
+
+    /// The level of a heading node (1 to 6). A heading other than `h1` to `h6` (such as `doctitle`)
+    /// is 2.
+    pub fn heading_level(self) -> Option<u8> {
+        (self.role() == A11yRole::Heading)
+            .then(|| self.rare().map(|r| r.level))
+            .flatten()
+    }
+
+    /// How deeply the list of a list or item node is nested, from 1. A list and its items have the
+    /// same value.
+    pub fn list_depth(self) -> Option<u8> {
+        matches!(self.role(), A11yRole::List | A11yRole::ListItem)
+            .then(|| self.rare().map(|r| r.level))
+            .flatten()
+    }
+
+    /// The row of a table row node, counted from 0.
+    pub fn row_index(self) -> Option<usize> {
+        self.rare()?.row_index.map(|r| r as usize)
+    }
+
+    /// The target of a link or note reference.
+    pub fn link(self) -> Option<&'a str> {
+        self.rare().and_then(|r| r.link.as_deref())
+    }
+
+    /// The reading of a ruby node.
+    pub fn reading(self) -> Option<&'a str> {
+        self.rare().and_then(|r| r.reading.as_deref())
+    }
+
+    /// The target of an audio or video element (its `src` attribute; `source` children are not
+    /// chosen from).
+    pub fn media_source(self) -> Option<&'a str> {
+        self.rare().and_then(|r| r.media_source.as_deref())
+    }
+
+    /// The MathML of a formula.
+    pub fn math_markup(self) -> Option<&'a str> {
+        self.rare().and_then(|r| r.math_markup.as_deref())
+    }
+
+    /// The meaning marks of a text node.
+    pub fn styles(self) -> A11yStyles {
+        self.node().styles
+    }
+
+    /// The direction in which the text runs.
+    pub fn direction(self) -> A11yDirection {
+        self.node().direction
+    }
+
+    /// The text of the text and ruby nodes below this node, joined.
+    pub fn visible_text(self) -> A11yText<'a> {
+        let node = self.node();
+        A11yText::new(self.tree, self.at, node.end)
+    }
+
+    /// The place of an item in its list.
+    pub fn set_position(self) -> Option<A11ySetPosition> {
+        let (index, size) = self.rare()?.set?;
+        Some(A11ySetPosition { index, size })
+    }
+
+    /// The displayed number of an item of a numbered list (`ol`).
+    pub fn ordinal(self) -> Option<i64> {
+        self.rare()?.ordinal.map(i64::from)
+    }
+
+    /// The grid of a table node.
+    pub fn table(self) -> Option<A11yTable<'a>> {
+        let data = &self.tree.tables[self.rare()?.table? as usize];
+        Some(A11yTable {
+            tree: self.tree,
+            data,
+        })
+    }
+
+    /// The place and headers of a cell node.
+    pub fn cell(self) -> Option<A11yCell<'a>> {
+        let data = self.rare()?.cell.as_deref()?;
+        Some(A11yCell {
+            tree: self.tree,
+            data,
+        })
+    }
+
+    /// The name of the element.
+    pub fn element_name(self) -> Option<&'a str> {
+        self.elem().map(|e| e.tag.as_str())
+    }
+
+    /// The `id` attribute of the element.
+    pub fn element_id(self) -> Option<&'a str> {
+        self.elem().and_then(|e| e.id.as_deref())
+    }
+
+    /// The `epub:type` values of the element.
+    pub fn epub_types(self) -> impl Iterator<Item = &'a str> {
+        self.elem()
+            .and_then(ElemRef::epub_type)
+            .unwrap_or("")
+            .split_whitespace()
+    }
+
+    /// The `role` attribute as written.
+    pub fn aria_role(self) -> Option<&'a str> {
+        self.elem().and_then(|e| e.attr("role"))
+    }
+}
+
+/// 名前の長さの上限（字の数）。
+const MAX_LABEL_CHARS: usize = 4096;
+
+fn label_of(value: &str) -> Box<str> {
+    match value.char_indices().nth(MAX_LABEL_CHARS) {
+        Some((end, _)) => value[..end].into(),
+        None => value.into(),
+    }
+}
+
+/// SVG の名前。`title` 要素、無ければ `text` 要素の中の字をつないだもの。
+fn svg_label(markup: &str) -> Option<Box<str>> {
+    let (mut title, mut texts) = (String::new(), String::new());
+    let (mut in_title, mut in_text) = (0usize, 0usize);
+    let mut lexer = Lexer::new(markup);
+    while let Some(lexeme) = lexer.next_lexeme() {
+        let before = match lexer.literal(&lexeme) {
+            Some(literal) => Cow::Borrowed(literal),
+            None => Cow::Owned(decode_entities(lexeme.text)),
+        };
+        if in_title > 0 {
+            title.push_str(&before);
+        } else if in_text > 0 && texts.len() < MAX_LABEL_CHARS * 4 {
+            texts.push_str(&before);
+        }
+        if lexer.literal(&lexeme).is_some() {
+            continue;
+        }
+        let Some(tag) = lexer.body(&lexeme) else {
+            break;
+        };
+        let (closing, open) = (tag.starts_with('/'), !tag.ends_with('/'));
+        let (_, name) = tag_qname(tag);
+        let depth = match &*name {
+            "title" => &mut in_title,
+            "text" => &mut in_text,
+            _ => continue,
+        };
+        if closing {
+            *depth = depth.saturating_sub(1);
+            if name == "text" && !texts.ends_with(' ') && !texts.is_empty() {
+                texts.push(' ');
+            }
+        } else if open {
+            *depth += 1;
+        }
+    }
+    let label = [title.trim(), texts.trim()]
+        .into_iter()
+        .find(|s| !s.is_empty())?;
+    Some(label_of(label))
+}
+
+/// 中身が無ければ節にしないか。升目や行き先のように、空でも意味のあるものは残す。
+fn drops_when_empty(role: A11yRole) -> bool {
+    matches!(
+        role,
+        A11yRole::Section
+            | A11yRole::Paragraph
+            | A11yRole::BlockQuote
+            | A11yRole::Preformatted
+            | A11yRole::ListItem
+            | A11yRole::Term
+            | A11yRole::Definition
+            | A11yRole::Group
+            | A11yRole::Note
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Row,
+    Column,
+}
+
+/// `th` の `scope` 属性。無いか知らない値なら `None`。
+fn header_scope(elem: &ElemRef) -> Option<Scope> {
+    let scope = elem.attr("scope")?.trim();
+    if scope.eq_ignore_ascii_case("row") || scope.eq_ignore_ascii_case("rowgroup") {
+        Some(Scope::Row)
+    } else if scope.eq_ignore_ascii_case("col") || scope.eq_ignore_ascii_case("colgroup") {
+        Some(Scope::Column)
+    } else {
+        None
+    }
+}
+
+/// 要素が節になるときの役割。`None` は節にせず、中身だけを残す。
+fn role_of(elem: &ElemRef, plain_table: bool) -> Option<A11yRole> {
+    let tag = elem.tag.as_str();
+    let role = elem.attr("role").unwrap_or("");
+    let has_role = |want: &str| role.split_whitespace().any(|r| r == want);
+    if has_role("presentation") || has_role("none") {
+        return None;
+    }
+    if elem.has_epub_type("pagebreak") || has_role("doc-pagebreak") {
+        return Some(A11yRole::PageBreak);
+    }
+    Some(match tag {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "doctitle" | "covertitle" | "bridgehead" => {
+            A11yRole::Heading
+        }
+        "p" => A11yRole::Paragraph,
+        "blockquote" => A11yRole::BlockQuote,
+        "pre" => A11yRole::Preformatted,
+        "ul" | "ol" => A11yRole::List,
+        "li" => A11yRole::ListItem,
+        "dl" => A11yRole::DescriptionList,
+        "dt" => A11yRole::Term,
+        "dd" => A11yRole::Definition,
+        "table" if !plain_table => A11yRole::Table,
+        "tr" if !plain_table => A11yRole::Row,
+        "td" if !plain_table => A11yRole::Cell,
+        // `scope` の無い `th` の役割は、升目を置いてから決め直す。
+        "th" if !plain_table => match header_scope(elem) {
+            Some(Scope::Row) => A11yRole::RowHeader,
+            _ => A11yRole::ColumnHeader,
+        },
+        "caption" => A11yRole::Caption,
+        "figure" => A11yRole::Figure,
+        "figcaption" => A11yRole::FigureCaption,
+        "hr" => A11yRole::Separator,
+        "aside" => {
+            if ["footnote", "endnote", "rearnote", "note"]
+                .iter()
+                .any(|t| elem.has_epub_type(t))
+                || has_role("doc-footnote")
+                || has_role("note")
+            {
+                A11yRole::Note
+            } else {
+                A11yRole::Section
+            }
+        }
+        "section" | "article" | "nav" | "header" | "footer" | "main" => A11yRole::Section,
+        "video" => A11yRole::Video,
+        "audio" => A11yRole::Audio,
+        "a" if elem.href().is_some() => {
+            if elem.has_epub_type("noteref") || has_role("doc-noteref") {
+                A11yRole::NoteRef
+            } else {
+                A11yRole::Link
+            }
+        }
+        "html" | "body" => return None,
+        _ if elem.attr("aria-label").is_some()
+            || !role.is_empty()
+            || elem.epub_type().is_some() =>
+        {
+            A11yRole::Group
+        }
+        _ => return None,
+    })
+}
+
+/// その要素の下を木に入れないか。
+fn hides(elem: &ElemRef) -> bool {
+    elem.attr("aria-hidden")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+        || elem.attr("hidden").is_some()
+}
+
+/// 要素の鎖の 1 段の、下の行内にも引き継ぐもの。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Inherited {
+    hidden: bool,
+    plain_table: bool,
+    styles: A11yStyles,
+    lang: u32,
+    direction: A11yDirection,
+}
+
+/// `langs` の中の `value` の番号。無ければ足す。
+fn lang_index(langs: &mut Vec<Box<str>>, value: &str) -> u32 {
+    let value = value.trim();
+    if value.is_empty() {
+        return NONE;
+    }
+    if let Some(i) = langs.iter().position(|l| &**l == value) {
+        return i as u32;
+    }
+    langs.push(value.into());
+    (langs.len() - 1) as u32
+}
+
+/// 節になる要素の鎖。要素の番号、要素、役割。
+type Path = Vec<(u32, ElemId, A11yRole)>;
+
+struct Open {
+    number: u32,
+    node: u32,
+    last_child: u32,
+}
+
+struct Builder<'b> {
+    tree: A11yTree,
+    open: Vec<Open>,
+    /// 要素の番号ごとの、節にした回数。
+    pieces: Vec<u32>,
+    /// 要素の表の行ごとに、決まったもの。
+    inherited: Vec<Option<Inherited>>,
+    /// 直前の行内の要素と、その鎖で節になる要素。
+    path_of: Option<(ElemId, Path)>,
+    /// `path` の作業用。行内ごとに確保し直さない。
+    chain: Vec<ElemId>,
+    book_language: Option<&'b str>,
+    vertical: bool,
+    /// 章の名前。リンク先の解決に使う。
+    href: &'b str,
+    /// 根の最後の子。ほかの節の分は `open` が持つ。
+    root_last_child: u32,
+}
+
+impl Builder<'_> {
+    /// `id` の要素までの鎖から決まるもの。祖先の答えは控える（深い入れ子で二乗にしない）。
+    fn inherited(&mut self, id: ElemId) -> Inherited {
+        let mut path = Vec::new();
+        let mut at = Some(id);
+        let mut base = None;
+        while let Some(i) = at {
+            if let Some(Some(known)) = self.inherited.get(i.index()) {
+                base = Some(*known);
+                break;
+            }
+            path.push(i);
+            at = self.tree.parsed.elems.parent(i);
+        }
+        let mut value = match base {
+            Some(v) => v,
+            None => Inherited {
+                hidden: false,
+                plain_table: false,
+                styles: A11yStyles::default(),
+                lang: match self.book_language {
+                    Some(l) => lang_index(&mut self.tree.langs, l),
+                    None => NONE,
+                },
+                direction: if self.vertical {
+                    A11yDirection::TopToBottom
+                } else {
+                    A11yDirection::LeftToRight
+                },
+            },
+        };
+        for &i in path.iter().rev() {
+            let elem = self.tree.parsed.elems.get(i);
+            let lang = own_lang_attr(elem);
+            value.hidden |= hides(elem);
+            let tag = elem.tag.as_str();
+            if tag == "table" {
+                value.plain_table = elem.attr("role").is_some_and(|r| {
+                    r.split_whitespace()
+                        .any(|r| r == "presentation" || r == "none")
+                });
+            }
+            value.styles.0 |= A11yStyles::of(tag).0;
+            if !self.vertical {
+                match elem.attr("dir").map(str::trim) {
+                    Some(d) if d.eq_ignore_ascii_case("rtl") => {
+                        value.direction = A11yDirection::RightToLeft;
+                    }
+                    Some(d) if d.eq_ignore_ascii_case("ltr") => {
+                        value.direction = A11yDirection::LeftToRight;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(lang) = lang {
+                value.lang = lang_index(&mut self.tree.langs, lang);
+            }
+            if self.inherited.len() <= i.index() {
+                self.inherited.resize(i.index() + 1, None);
+            }
+            self.inherited[i.index()] = Some(value);
+        }
+        value
+    }
+
+    /// `id` の要素の鎖で節になる要素（根の側から）を `path_of` に置く。
+    fn path(&mut self, id: ElemId) {
+        if self.path_of.as_ref().is_some_and(|(of, _)| *of == id) {
+            return;
+        }
+        let mut path = self.path_of.take().map_or_else(Vec::new, |(_, p)| p);
+        path.clear();
+        let mut chain = std::mem::take(&mut self.chain);
+        chain.clear();
+        let mut at = Some(id);
+        while let Some(i) = at {
+            chain.push(i);
+            at = self.tree.parsed.elems.parent(i);
+        }
+        for &i in chain.iter().rev() {
+            let plain_table = self.inherited(i).plain_table;
+            let Some(number) = self.tree.parsed.elems.number(i) else {
+                continue;
+            };
+            let Some(role) = role_of(self.tree.parsed.elems.get(i), plain_table) else {
+                continue;
+            };
+            if number > MAX_ELEMENT_NUMBER {
+                self.tree.truncated = true;
+                continue;
+            }
+            path.push((number, i, role));
+        }
+        self.chain = chain;
+        self.path_of = Some((id, path));
+    }
+
+    fn push(&mut self, node: Node) -> Option<u32> {
+        if self.tree.nodes.len() >= MAX_NODES {
+            self.tree.truncated = true;
+            return None;
+        }
+        let at = self.tree.nodes.len() as u32;
+        let mut node = node;
+        node.parent = self.open.last().map_or(0, |o| o.node);
+        let last = match self.open.last_mut() {
+            Some(open) => &mut open.last_child,
+            None => &mut self.root_last_child,
+        };
+        node.prev_sibling = std::mem::replace(last, at);
+        node.end = at + 1;
+        self.tree.nodes.push(node);
+        Some(at)
+    }
+
+    /// 開いている節を `depth` 個まで閉じる。
+    fn close_to(&mut self, depth: usize) {
+        while self.open.len() > depth {
+            let open = self.open.pop().expect("checked");
+            let end = self.tree.nodes.len() as u32;
+            if end == open.node + 1 && drops_when_empty(self.tree.nodes[open.node as usize].role) {
+                let node = self.tree.nodes.pop().expect("checked");
+                if node.rare != NONE && node.rare as usize + 1 == self.tree.rare.len() {
+                    self.tree.rare.pop();
+                }
+                match self.open.last_mut() {
+                    Some(open) => open.last_child = node.prev_sibling,
+                    None => self.root_last_child = node.prev_sibling,
+                }
+                continue;
+            }
+            let node = &mut self.tree.nodes[open.node as usize];
+            node.end = end;
+            let (parent, last) = (node.parent, node.end_char);
+            let parent = &mut self.tree.nodes[parent as usize];
+            parent.end_char = parent.end_char.max(last);
+        }
+    }
+
+    /// `id` の要素の鎖に合わせて、入れ物の節を開き直す。`at` は、新しく開く節の始まる位置。
+    fn open_path(&mut self, id: ElemId, at: u32) {
+        self.path(id);
+        // 節を開く間だけ借り出し、最後に戻す。
+        let (of, path) = self.path_of.take().expect("set by path");
+        let same = self
+            .open
+            .iter()
+            .zip(&path)
+            .take_while(|(o, p)| o.number == p.0)
+            .count();
+        self.close_to(same);
+        self.open_nodes(&path, same, at);
+        self.path_of = Some((of, path));
+    }
+
+    /// `path` の `from` 番目から後の節を開く。
+    fn open_nodes(&mut self, path: &[(u32, ElemId, A11yRole)], from: usize, at: u32) {
+        for &(number, elem_id, role) in &path[from..] {
+            let elem = self.tree.parsed.elems.get(elem_id);
+            let label = elem
+                .attr("aria-label")
+                .or_else(|| elem.attr("title"))
+                .map(label_of);
+            let media_source = matches!(role, A11yRole::Audio | A11yRole::Video)
+                .then(|| {
+                    elem.attr("src")
+                        .map(|s| resolve_link(self.href, s).into_boxed_str())
+                })
+                .flatten();
+            let link = matches!(role, A11yRole::Link | A11yRole::NoteRef)
+                .then(|| {
+                    elem.href()
+                        .map(|h| resolve_link(self.href, h).into_boxed_str())
+                })
+                .flatten();
+            let level = match role {
+                A11yRole::Heading => elem
+                    .tag
+                    .chars()
+                    .last()
+                    .and_then(|c| c.to_digit(10))
+                    .unwrap_or(2) as u8,
+                A11yRole::List | A11yRole::ListItem => {
+                    let lists = path
+                        .iter()
+                        .take_while(|p| p.1 != elem_id)
+                        .filter(|p| p.2 == A11yRole::List)
+                        .count();
+                    let own = usize::from(role == A11yRole::List);
+                    u8::try_from(lists + own).unwrap_or(u8::MAX)
+                }
+                _ => 0,
+            };
+            let lang = self.inherited(elem_id).lang;
+            let at_number = number as usize;
+            if self.pieces.len() <= at_number {
+                self.pieces.resize(at_number + 1, 0);
+            }
+            let piece = &mut self.pieces[at_number];
+            if *piece > 0xffff {
+                self.tree.truncated = true;
+                continue;
+            }
+            let key = (u64::from(number) << 16) | u64::from(*piece);
+            *piece += 1;
+            let rare = self.tree.rare.len() as u32;
+            self.tree.rare.push(Rare {
+                label,
+                link,
+                reading: None,
+                math_markup: None,
+                media_source,
+                elem: Some(elem_id),
+                level,
+                ..Rare::default()
+            });
+            let node = Node {
+                id: A11yNodeId::new(self.tree.chapter_index, KIND_ELEMENT, key),
+                parent: 0,
+                end: 0,
+                prev_sibling: NONE,
+                start_char: at,
+                end_char: at,
+                rare,
+                lang,
+                styles: A11yStyles::default(),
+                role,
+                direction: self.inherited(elem_id).direction,
+            };
+            if let Some(node) = self.push(node) {
+                self.open.push(Open {
+                    number,
+                    node,
+                    last_child: NONE,
+                });
+            }
+        }
+    }
+
+    /// ルビの読みを持つ欄。
+    fn ruby_rare(&self, inline: &Inline, range: TextRange) -> Rare {
+        let reading = ruby_reading_of(inline, self.tree.chapter_index, range)
+            .map(|r| r.reading.into_boxed_str());
+        Rare {
+            reading,
+            ..Rare::default()
+        }
+    }
+
+    /// ルビの節。親の字の全部が同じ節と印の中なら葉にする。途中で変わるなら、ルビを入れ物にして、
+    /// 字の節（リンクの中の字は `Link` の下）を並べる。
+    fn ruby(&mut self, inline: &Inline, range: TextRange) {
+        let (from, to) = (range.start().get() as u32, range.end().get() as u32);
+        if from >= to {
+            let id = inline.elem();
+            if !self.inherited(id).hidden {
+                self.open_path(id, from);
+            }
+            return;
+        }
+        // ほとんどのルビは、親の字の途中で要素が変わらない。区切りを集めずに葉にする。
+        if matches!(inline, Inline::Ruby { base_runs, .. } if base_runs.is_empty()) {
+            let id = inline.elem();
+            let inherited = self.inherited(id);
+            if !inherited.hidden {
+                self.open_path(id, from);
+                let rare = self.ruby_rare(inline, range);
+                self.leaf(A11yRole::Ruby, from, to, inherited, rare);
+            }
+            return;
+        }
+        // 区切りごとの（範囲、節になる鎖、受け継ぐもの）。隠れた区切りと空の区切りは落とす。
+        let mut parts: Vec<(u32, u32, Path, Inherited)> = Vec::new();
+        for piece in inline.pieces(range) {
+            let (start, end) = (
+                piece.range.start().get() as u32,
+                piece.range.end().get() as u32,
+            );
+            let Some(ctx) = piece.ctx else { continue };
+            let inherited = self.inherited(ctx.elem);
+            if start >= end || inherited.hidden {
+                continue;
+            }
+            self.path(ctx.elem);
+            let path = self.path_of.as_ref().expect("set by path").1.clone();
+            match parts.last_mut() {
+                Some(last) if last.1 == start && last.2 == path && last.3 == inherited => {
+                    last.1 = end;
+                }
+                _ => parts.push((start, end, path, inherited)),
+            }
+        }
+        let Some(first) = parts.first() else { return };
+        let common = parts.iter().fold(first.2.len(), |n, part| {
+            let same = first.2.iter().zip(&part.2).take(n);
+            same.take_while(|(a, b)| a.0 == b.0).count()
+        });
+        let outer = first.2[..common].to_vec();
+        let start = first.0;
+        let end = parts.last().expect("not empty").1;
+        let same = self
+            .open
+            .iter()
+            .zip(&outer)
+            .take_while(|(o, p)| o.number == p.0)
+            .count();
+        self.close_to(same);
+        self.open_nodes(&outer, same, start);
+        let rare = self.ruby_rare(inline, range);
+        if parts.len() == 1 && parts[0].2.len() == common {
+            let inherited = parts[0].3;
+            self.leaf(A11yRole::Ruby, start, end, inherited, rare);
+            return;
+        }
+        // ルビの要素そのものの印と言語。
+        let own = self.inherited(inline.elem());
+        self.leaf(A11yRole::Ruby, start, end, own, rare);
+        let Some(ruby) = self.tree.nodes.len().checked_sub(1) else {
+            return;
+        };
+        if self.tree.nodes[ruby].role != A11yRole::Ruby {
+            return;
+        }
+        // 中の節を並べる間、どの要素の番号とも重ならない番号で積む。
+        let depth = self.open.len();
+        self.open.push(Open {
+            number: NONE,
+            node: ruby as u32,
+            last_child: NONE,
+        });
+        for (start, end, path, inherited) in &parts {
+            let same = self.open[depth + 1..]
+                .iter()
+                .zip(&path[common..])
+                .take_while(|(o, p)| o.number == p.0)
+                .count();
+            self.close_to(depth + 1 + same);
+            self.open_nodes(path, common + same, *start);
+            if !self.join_text(*start, *end, *inherited) {
+                self.leaf(A11yRole::Text, *start, *end, *inherited, Rare::default());
+            }
+        }
+        self.close_to(depth);
+    }
+
+    /// いま開いている節の下に、葉を足す。
+    fn leaf(&mut self, role: A11yRole, from: u32, to: u32, inherited: Inherited, rare: Rare) {
+        let kind = match role {
+            A11yRole::Text => KIND_TEXT,
+            A11yRole::LineBreak => KIND_BREAK,
+            _ => KIND_LEAF,
+        };
+        // 画像のように字の無い葉は、同じ位置に続くので、要素の番号も鍵に入れる。
+        let number = rare.elem.and_then(|e| self.tree.parsed.elems.number(e));
+        let key = match (kind, number) {
+            (KIND_LEAF, Some(n)) if from == to => (1 << 35) | u64::from(n),
+            _ => u64::from(from),
+        };
+        let rare_at = if rare.elem.is_some()
+            || rare.label.is_some()
+            || rare.link.is_some()
+            || rare.reading.is_some()
+            || rare.math_markup.is_some()
+        {
+            self.tree.rare.push(rare);
+            (self.tree.rare.len() - 1) as u32
+        } else {
+            NONE
+        };
+        let node = Node {
+            id: A11yNodeId::new(self.tree.chapter_index, kind, key),
+            parent: 0,
+            end: 0,
+            prev_sibling: NONE,
+            start_char: from,
+            end_char: to,
+            rare: rare_at,
+            lang: inherited.lang,
+            styles: inherited.styles,
+            role,
+            direction: inherited.direction,
+        };
+        if self.push(node).is_some() {
+            let parent = self.open.last().map_or(0, |o| o.node);
+            let parent = &mut self.tree.nodes[parent as usize];
+            parent.end_char = parent.end_char.max(to);
+        }
+    }
+
+    /// 直前の葉が同じ字の節で、すぐ続くなら、つなぐ。
+    fn join_text(&mut self, from: u32, to: u32, inherited: Inherited) -> bool {
+        let parent = self.open.last().map_or(0, |o| o.node);
+        let Some(last) = self.tree.nodes.len().checked_sub(1) else {
+            return false;
+        };
+        let node = &mut self.tree.nodes[last];
+        let joins = node.role == A11yRole::Text
+            && node.parent == parent
+            && node.end_char == from
+            && node.styles == inherited.styles
+            && node.lang == inherited.lang
+            && node.direction == inherited.direction;
+        if joins {
+            node.end_char = to;
+            let parent = &mut self.tree.nodes[parent as usize];
+            parent.end_char = parent.end_char.max(to);
+        }
+        joins
+    }
+
+    fn inline(&mut self, inline: &Inline, range: TextRange, is_blank: bool) {
+        let (from, to) = (range.start().get() as u32, range.end().get() as u32);
+        if matches!(inline, Inline::Ruby { .. }) {
+            self.ruby(inline, range);
+            return;
+        }
+        let id = inline.elem();
+        let inherited = self.inherited(id);
+        if inherited.hidden {
+            return;
+        }
+        match inline {
+            Inline::Text { .. } => {
+                // 空の字は節にしないが、要素（`hr`・空の段落）の節は開く。
+                self.open_path(id, from);
+                if from < to && !is_blank && !self.join_text(from, to, inherited) {
+                    self.leaf(A11yRole::Text, from, to, inherited, Rare::default());
+                }
+            }
+            // 上で分けている。
+            Inline::Ruby { .. } => {}
+            Inline::Image { alt, .. } => {
+                let elem = self.tree.parsed.elems.get(id);
+                // `alt=""` は飾り。`alt` が無い画像は、名前の無い画像として残す。画像だけの
+                // リンクは行き先があるので、リンクの節は開く。
+                if alt.is_empty() && elem.attr("alt") == Some("") {
+                    self.open_path(id, from);
+                    return;
+                }
+                let label = elem
+                    .attr("aria-label")
+                    .or((!alt.is_empty()).then_some(alt.as_str()))
+                    .or_else(|| elem.attr("title"))
+                    .map(label_of);
+                let rare = Rare {
+                    label,
+                    elem: Some(id),
+                    ..Rare::default()
+                };
+                self.open_path(id, from);
+                self.leaf(A11yRole::Image, from, to, inherited, rare);
+            }
+            Inline::Svg { markup, .. } => {
+                self.open_path(id, from);
+                let elem = self.tree.parsed.elems.get(id);
+                let rare = Rare {
+                    label: elem
+                        .attr("aria-label")
+                        .map(label_of)
+                        .or_else(|| svg_label(markup)),
+                    elem: Some(id),
+                    ..Rare::default()
+                };
+                self.leaf(A11yRole::Image, from, to, inherited, rare);
+            }
+            Inline::Math { markup, .. } => {
+                self.open_path(id, from);
+                let rare = Rare {
+                    math_markup: Some(markup.as_str().into()),
+                    elem: Some(id),
+                    ..Rare::default()
+                };
+                self.leaf(A11yRole::Math, from, to, inherited, rare);
+            }
+            Inline::Break { .. } => {
+                self.open_path(id, from);
+                self.leaf(A11yRole::LineBreak, from, to, inherited, Rare::default());
+            }
+            Inline::CellEnd { .. } => {
+                // セルの終わりの 1 字は、セルの範囲に入る。
+                self.open_path(id, from);
+                if let Some(open) = self.open.last() {
+                    let node = &mut self.tree.nodes[open.node as usize];
+                    node.end_char = node.end_char.max(to);
+                }
+            }
+        }
+    }
+}
+
+/// 並びの項目の、位置と表示の番号を決める。
+fn number_items(tree: &mut A11yTree) {
+    for list in 0..tree.nodes.len() as u32 {
+        if tree.nodes[list as usize].role != A11yRole::List {
+            continue;
+        }
+        let at = A11yNode { tree, at: list };
+        let items: Vec<u32> = at
+            .children()
+            .filter(|c| c.role() == A11yRole::ListItem)
+            .map(|c| c.at)
+            .collect();
+        let size = items.len() as u32;
+        let elem = at.elem();
+        let ordered = elem.is_some_and(|e| e.tag == "ol");
+        let reversed = elem.is_some_and(|e| e.attr("reversed").is_some());
+        let step = if reversed { -1 } else { 1 };
+        let mut next = elem
+            .and_then(|e| e.attr("start"))
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .unwrap_or(if reversed { size as i32 } else { 1 });
+        let numbers: Vec<Option<i32>> = items
+            .iter()
+            .map(|&item| {
+                if !ordered {
+                    return None;
+                }
+                let value = A11yNode { tree, at: item }
+                    .elem()
+                    .and_then(|e| e.attr("value"))
+                    .and_then(|v| v.trim().parse::<i32>().ok());
+                let number = value.unwrap_or(next);
+                next = number.saturating_add(step);
+                Some(number)
+            })
+            .collect();
+        for (i, (&item, ordinal)) in items.iter().zip(numbers).enumerate() {
+            let rare = tree.nodes[item as usize].rare as usize;
+            if let Some(rare) = tree.rare.get_mut(rare) {
+                rare.set = Some((i as u32 + 1, size));
+                rare.ordinal = ordinal;
+            }
+        }
+    }
+}
+
+/// 表ごとに、セルの行と列と見出しを決める。数え方は組版と同じ `place_in_grid`。
+fn lay_out_tables(tree: &mut A11yTree) {
+    for table in 0..tree.nodes.len() as u32 {
+        if tree.nodes[table as usize].role != A11yRole::Table {
+            continue;
+        }
+        let at = A11yNode { tree, at: table };
+        // 中の表の行は、その表のもの。
+        let mut row_nodes: Vec<u32> = Vec::new();
+        let mut rows: Vec<Vec<u32>> = Vec::new();
+        let mut next = at.at + 1;
+        let end = tree.nodes[table as usize].end;
+        while next < end {
+            let node = &tree.nodes[next as usize];
+            match node.role {
+                A11yRole::Row => {
+                    let cells = A11yNode { tree, at: next }
+                        .children()
+                        .filter(|c| is_cell(c.role()))
+                        .map(|c| c.at)
+                        .collect();
+                    rows.push(cells);
+                    row_nodes.push(next);
+                    next = node.end;
+                }
+                A11yRole::Table => next = node.end,
+                _ => next += 1,
+            }
+        }
+        let spans: Vec<Vec<(usize, usize)>> = rows
+            .iter()
+            .map(|cells| {
+                cells
+                    .iter()
+                    .map(|&c| {
+                        let elem = A11yNode { tree, at: c }.elem();
+                        elem.map_or((1, 1), |e| {
+                            (usize::from(e.colspan.max(1)), usize::from(e.rowspan.max(1)))
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        let grid = place_in_grid(spans.iter().map(|row| row.iter().copied()));
+        let row_count = rows.len() as u32;
+        let cells: Vec<u32> = rows.into_iter().flatten().collect();
+        let mut placed: Vec<CellData> = grid
+            .cells
+            .iter()
+            .zip(spans.into_iter().flatten())
+            .map(|(&(row, column), (column_span, row_span))| CellData {
+                row: row as u32,
+                column: column as u32,
+                row_span: (row_span as u32).min(row_count - row as u32),
+                column_span: column_span as u32,
+                ..CellData::default()
+            })
+            .collect();
+        let columns = grid.columns;
+        let lines = settle_headers(tree, &cells, &mut placed, row_count as usize, columns);
+        find_headers(tree, &cells, &mut placed, &lines);
+        let lines: Vec<Vec<u32>> = lines
+            .rows
+            .iter()
+            .map(|line| line.iter().map(|&i| cells[i]).collect())
+            .collect();
+        for (&cell, data) in cells.iter().zip(placed) {
+            let rare = tree.nodes[cell as usize].rare as usize;
+            if let Some(rare) = tree.rare.get_mut(rare) {
+                rare.cell = Some(Box::new(data));
+            }
+        }
+        for (row, &node) in row_nodes.iter().enumerate() {
+            let rare = tree.nodes[node as usize].rare as usize;
+            if let Some(rare) = tree.rare.get_mut(rare) {
+                rare.row_index = Some(row as u32);
+            }
+        }
+        let rare = tree.nodes[table as usize].rare as usize;
+        if let Some(rare) = tree.rare.get_mut(rare) {
+            rare.table = Some(tree.tables.len() as u32);
+            tree.tables.push(TableData {
+                rows: row_count,
+                columns: columns as u32,
+                cells,
+                lines,
+            });
+        }
+    }
+}
+
+/// 列ごとと行ごとの、そこを覆うセル（`cells` の番号）。列は行の順、行は列の順。
+struct Lines {
+    columns: Vec<Vec<usize>>,
+    rows: Vec<Vec<usize>>,
+}
+
+/// 升目を置いた後に、`scope` の無い `th` の役割を決める（HTML の決まり）。覆う行に `td` が
+/// 1 つも無ければ列の見出し、そうでなく覆う列に `td` が無ければ行の見出し、どちらでもなければ
+/// ふつうのセル。
+fn settle_headers(
+    tree: &mut A11yTree,
+    cells: &[u32],
+    placed: &mut [CellData],
+    row_count: usize,
+    column_count: usize,
+) -> Lines {
+    let mut lines = Lines {
+        columns: vec![Vec::new(); column_count],
+        rows: vec![Vec::new(); row_count],
+    };
+    let (mut data_rows, mut data_columns) = (vec![false; row_count], vec![false; column_count]);
+    for (i, data) in placed.iter().enumerate() {
+        let columns = data.column as usize..(data.column + data.column_span) as usize;
+        let rows = data.row as usize..(data.row + data.row_span) as usize;
+        let is_data = tree.nodes[cells[i] as usize].role == A11yRole::Cell;
+        for c in columns.filter(|&c| c < column_count) {
+            lines.columns[c].push(i);
+            data_columns[c] |= is_data;
+        }
+        for r in rows.filter(|&r| r < row_count) {
+            lines.rows[r].push(i);
+            data_rows[r] |= is_data;
+        }
+    }
+    for line in &mut lines.rows {
+        line.sort_by_key(|&i| placed[i].column);
+    }
+    for (i, data) in placed.iter().enumerate() {
+        let node = cells[i];
+        let is_auto = (A11yNode { tree, at: node })
+            .elem()
+            .is_some_and(|e| e.tag == "th" && header_scope(e).is_none());
+        if !is_auto {
+            continue;
+        }
+        let rows = data.row as usize..(data.row + data.row_span) as usize;
+        let columns = data.column as usize..(data.column + data.column_span) as usize;
+        let role = if !rows.clone().any(|r| data_rows.get(r) == Some(&true)) {
+            A11yRole::ColumnHeader
+        } else if !columns.clone().any(|c| data_columns.get(c) == Some(&true)) {
+            A11yRole::RowHeader
+        } else {
+            A11yRole::Cell
+        };
+        tree.nodes[node as usize].role = role;
+    }
+    lines
+}
+
+fn is_cell(role: A11yRole) -> bool {
+    matches!(
+        role,
+        A11yRole::Cell | A11yRole::ColumnHeader | A11yRole::RowHeader
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 見出し探しが見た見出しの数。テストが仕事の量を数える。
+    static HEADER_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// HTML の決まりで、セルの見出しを決める。`headers` 属性があれば指す `id`、無ければ同じ列の上と
+/// 同じ行の左の見出しのセル。
+fn find_headers(tree: &mut A11yTree, cells: &[u32], placed: &mut [CellData], lines: &Lines) {
+    let roles: Vec<A11yRole> = cells.iter().map(|&c| tree.nodes[c as usize].role).collect();
+    let mut by_id: HashMap<&str, usize> = HashMap::new();
+    for (i, &cell) in cells.iter().enumerate() {
+        if let Some(id) = (A11yNode { tree, at: cell }).element_id() {
+            by_id.entry(id).or_insert(i);
+        }
+    }
+    let named: Vec<Option<&str>> = cells
+        .iter()
+        .map(|&at| {
+            (A11yNode { tree, at })
+                .elem()
+                .and_then(|e| e.attr("headers"))
+        })
+        .collect();
+    let mut found: Vec<(Vec<u32>, Vec<u32>)> = vec![Default::default(); cells.len()];
+    let mut truncated = false;
+    for (i, named) in named.iter().enumerate() {
+        let Some(named) = named else {
+            continue;
+        };
+        for &h in named.split_whitespace().filter_map(|id| by_id.get(id)) {
+            let list = match roles[h] {
+                A11yRole::RowHeader => &mut found[i].0,
+                _ => &mut found[i].1,
+            };
+            if h != i {
+                truncated |= !add_header(list, cells[h]);
+            }
+        }
+    }
+    let header: Vec<bool> = cells
+        .iter()
+        .map(|&at| {
+            (A11yNode { tree, at })
+                .elem()
+                .is_some_and(|e| e.tag == "th")
+        })
+        .collect();
+    let mut cut = false;
+    for line in &lines.columns {
+        cut |= scan_line(
+            line,
+            &header,
+            |h| roles[h] == A11yRole::ColumnHeader,
+            |h| (placed[h].column, placed[h].column_span),
+            |i, h| {
+                if named[i].is_none() {
+                    truncated |= !add_header(&mut found[i].1, cells[h]);
+                }
+            },
+        );
+    }
+    for line in &lines.rows {
+        cut |= scan_line(
+            line,
+            &header,
+            |h| roles[h] == A11yRole::RowHeader,
+            |h| (placed[h].row, placed[h].row_span),
+            |i, h| {
+                if named[i].is_none() {
+                    truncated |= !add_header(&mut found[i].0, cells[h]);
+                }
+            },
+        );
+    }
+    for (data, (mut row_headers, mut column_headers)) in placed.iter_mut().zip(found) {
+        row_headers.sort_unstable();
+        column_headers.sort_unstable();
+        data.row_headers = row_headers;
+        data.column_headers = column_headers;
+    }
+    tree.truncated |= truncated || cut;
+}
+
+/// 見出しを足す。上限で入らなければ `false`。
+fn add_header(list: &mut Vec<u32>, cell: u32) -> bool {
+    if list.contains(&cell) {
+        return true;
+    }
+    if list.len() == MAX_HEADERS {
+        return false;
+    }
+    list.push(cell);
+    true
+}
+
+/// 1 本の列（か行）を前から順に見て、セルごとに、前にある効く見出しを `emit` に渡す。HTML の
+/// 決まりのとおり、データのセルを挟んで前にある、同じ幅の見出しは、後の見出しに隠れる。`wanted`
+/// でない見出し（列を見るときの行の見出し）は、隠すだけで渡さない。1 つのセルの仕事は、残って
+/// いる見出しの数（上限 `MAX_HEADERS` の 2 倍）まで。上限で見出しを落としたら `true`。
+fn scan_line(
+    line: &[usize],
+    header: &[bool],
+    wanted: impl Fn(usize) -> bool,
+    key: impl Fn(usize) -> (u32, u32),
+    mut emit: impl FnMut(usize, usize),
+) -> bool {
+    let mut cut = false;
+    // 続いた見出し（後ろほど近い）と、その幅。データを挟んで前の効く見出し（前ほど近い）。
+    let mut block: Vec<usize> = Vec::new();
+    let mut widths: Vec<(u32, u32)> = Vec::new();
+    let mut older: Vec<usize> = Vec::new();
+    for &i in line {
+        #[cfg(test)]
+        HEADER_WORK.with(|w| w.set(w.get() + 1 + block.len() + widths.len() + older.len()));
+        if header[i] {
+            let own = key(i);
+            for &h in block.iter().rev() {
+                emit(i, h);
+            }
+            for &h in &older {
+                if key(h) != own && !widths.contains(&key(h)) {
+                    emit(i, h);
+                }
+            }
+            if wanted(i) {
+                if block.len() == MAX_HEADERS {
+                    block.remove(0);
+                    cut = true;
+                }
+                block.push(i);
+            }
+            if !widths.contains(&own) && widths.len() < MAX_HEADERS {
+                widths.push(own);
+            }
+        } else {
+            if !widths.is_empty() {
+                older.retain(|&h| !widths.contains(&key(h)));
+                older.splice(0..0, block.drain(..).rev());
+                widths.clear();
+                if older.len() > MAX_HEADERS {
+                    older.truncate(MAX_HEADERS);
+                    cut = true;
+                }
+            }
+            for &h in &older {
+                emit(i, h);
+            }
+        }
+    }
+    cut
+}
+
+/// Builds the tree of a chapter from the book alone. `None` when the chapter index is out of range.
+///
+/// Style sheets are not read, so elements hidden by CSS are nodes too. Each call parses the chapter
+/// again, so build the tree once for a chapter and keep it.
+pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Option<A11yTree> {
+    crate::book::guarded_default(|| {
+        let chapter = book.chapters.get(chapter_index)?;
+        let parsed = parse_chapter_numbered(&chapter.xhtml, &chapter.href);
+        Some(build(
+            parsed,
+            chapter_index,
+            book.metadata.language.as_deref(),
+            &chapter.href,
+            book.vertical,
+        ))
+    })
+}
+
+fn build(
+    mut parsed: ParsedChapter,
+    chapter_index: usize,
+    book_language: Option<&str>,
+    href: &str,
+    vertical: bool,
+) -> A11yTree {
+    let mut offsets: Vec<u32> = parsed
+        .plain_text
+        .char_indices()
+        .map(|(i, _)| i as u32)
+        .collect();
+    offsets.push(parsed.plain_text.len() as u32);
+    let chars = (offsets.len() - 1) as u32;
+    let blocks: Vec<Block> = std::mem::take(&mut parsed.blocks);
+    let lost = parsed.elems.lost();
+    let tree = A11yTree {
+        chapter_index,
+        parsed,
+        offsets,
+        nodes: vec![Node {
+            id: A11yNodeId::new(chapter_index, KIND_ROOT, 0),
+            parent: NONE,
+            end: 1,
+            prev_sibling: NONE,
+            start_char: 0,
+            end_char: chars,
+            rare: NONE,
+            lang: NONE,
+            styles: A11yStyles::default(),
+            role: A11yRole::Document,
+            direction: if vertical {
+                A11yDirection::TopToBottom
+            } else {
+                A11yDirection::LeftToRight
+            },
+        }],
+        rare: Vec::new(),
+        langs: Vec::new(),
+        tables: Vec::new(),
+        truncated: lost,
+        by_id: OnceLock::new(),
+        by_element_id: OnceLock::new(),
+    };
+    let mut builder = Builder {
+        tree,
+        open: Vec::new(),
+        pieces: Vec::new(),
+        inherited: Vec::new(),
+        path_of: None,
+        chain: Vec::new(),
+        book_language,
+        href,
+        vertical,
+        root_last_child: NONE,
+    };
+    if let Some(language) = book_language {
+        builder.tree.nodes[0].lang = lang_index(&mut builder.tree.langs, language);
+    }
+    for block in &blocks {
+        let inlines: Vec<_> = block.inline_ranges().collect();
+        let blank = inlines
+            .iter()
+            .all(|(_, range)| range.start() == range.end());
+        for (inline, range) in inlines {
+            builder.inline(inline, range, blank);
+        }
+    }
+    builder.close_to(0);
+    let mut tree = builder.tree;
+    number_items(&mut tree);
+    lay_out_tables(&mut tree);
+    tree.nodes[0].end = tree.nodes.len() as u32;
+    tree.nodes[0].end_char = chars;
+    tree
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Book, Chapter};
+
+    fn tree(body: &str) -> A11yTree {
+        tree_in(false, body)
+    }
+
+    fn tree_in(vertical: bool, body: &str) -> A11yTree {
+        let chapter = Chapter {
+            xhtml: format!("<html><body>{body}</body></html>"),
+            href: "c.xhtml".to_string(),
+            ..Chapter::default()
+        };
+        let mut book = Book::default();
+        book.metadata.language = Some("ja".to_string());
+        book.chapters.push(chapter);
+        book.vertical = vertical;
+        accessibility_tree(&book, 0).expect("chapter 0")
+    }
+
+    /// 節を `役割:字` の入れ子で書く。
+    fn shape(node: A11yNode<'_>) -> String {
+        let mut out = format!("{:?}", node.role());
+        if !node.text().is_empty() {
+            out += &format!(":{}", node.text());
+        }
+        let children: Vec<String> = node.children().map(shape).collect();
+        if !children.is_empty() {
+            out += &format!("({})", children.join(" "));
+        }
+        out
+    }
+
+    #[test]
+    fn containers_nest_and_text_splits_at_links_and_styles() {
+        let tree = tree(
+            "<section><h2>見出し</h2><p>a<em>b</em>c<a href=\"#x\">d</a><br/>e</p></section>\
+             <ul><li>f</li><li><p>g</p></li></ul>",
+        );
+        assert_eq!(
+            shape(tree.root()),
+            "Document(Section(Heading(Text:見出し) Paragraph(Text:a Text:b Text:c Link(Text:d) \
+             LineBreak Text:e)) List(ListItem(Text:f) ListItem(Paragraph(Text:g))))"
+        );
+        let styled: Vec<bool> = tree
+            .nodes()
+            .filter(|n| n.role() == A11yRole::Text)
+            .map(|n| n.styles().is_emphasis())
+            .collect();
+        assert!(styled.contains(&true));
+        let heading = tree
+            .nodes()
+            .find(|n| n.role() == A11yRole::Heading)
+            .unwrap();
+        assert_eq!(heading.heading_level(), Some(2));
+        assert_eq!(heading.list_depth(), None);
+        let link = tree.nodes().find(|n| n.role() == A11yRole::Link).unwrap();
+        assert_eq!(link.link(), Some("c.xhtml#x"));
+        let items: Vec<_> = tree
+            .nodes()
+            .filter(|n| n.role() == A11yRole::ListItem)
+            .filter_map(|n| n.list_depth())
+            .collect();
+        assert_eq!(items, [1, 1]);
+    }
+
+    #[test]
+    fn text_is_a_slice_of_the_body_and_ranges_contain_children() {
+        let tree = tree(
+            "<p>ab  \n cd<ruby>漢<rt>かん</rt></ruby></p>\
+             <table><tr><td>x</td><td></td></tr></table><hr/><p>z</p>",
+        );
+        let plain = tree.parsed.plain_text.clone();
+        for node in tree.nodes() {
+            let range = node.range().range();
+            let (start, end) = (range.start().get(), range.end().get());
+            if !node.text().is_empty() {
+                let want: String = plain.chars().skip(start).take(end - start).collect();
+                assert_eq!(node.text(), want);
+            }
+            if let Some(parent) = node.parent() {
+                let outer = parent.range().range();
+                assert!(
+                    outer.start().get() <= start && end <= outer.end().get(),
+                    "{node:?}"
+                );
+            }
+        }
+        assert_eq!(
+            shape(tree.root()),
+            "Document(Paragraph(Text:ab cd Ruby:漢) Table(Row(Cell(Text:x) Cell)) Separator \
+             Paragraph(Text:z))"
+        );
+        let ruby = tree.nodes().find(|n| n.role() == A11yRole::Ruby).unwrap();
+        assert_eq!(ruby.reading(), Some("かん"));
+        let cell = tree.nodes().find(|n| n.role() == A11yRole::Cell).unwrap();
+        assert_eq!(
+            cell.range().range().len(),
+            2,
+            "区切りの字はセルの範囲に入る"
+        );
+    }
+
+    #[test]
+    fn hidden_and_decorative_things_are_left_out() {
+        let tree = tree(
+            "<p aria-hidden=\"true\">no</p><div hidden=\"\">no</div>\
+             <p>a<img src=\"i.png\" alt=\"\"/><img src=\"j.png\" alt=\"図\"/>\
+             <img src=\"k.png\"/></p><table role=\"presentation\"><tr><td>t</td></tr></table>",
+        );
+        assert_eq!(
+            shape(tree.root()),
+            "Document(Paragraph(Text:a Image Image) Text:t)"
+        );
+        let labels: Vec<_> = tree
+            .nodes()
+            .filter(|n| n.role() == A11yRole::Image)
+            .map(|n| n.label())
+            .collect();
+        assert_eq!(labels, [Some("図"), None]);
+    }
+
+    #[test]
+    fn ids_are_unique_and_stay_the_same() {
+        let body = "<p><a href=\"#a\">x<em>y</em></a></p><p><a href=\"#a\">z</a>\
+                    <q>w</q><img src=\"i.png\" alt=\"i\"/><img src=\"i.png\" alt=\"i\"/></p>\
+                    <table><tr><td>1</td><td>2</td></tr></table>";
+        let one = tree(body);
+        let mut ids: Vec<u64> = one.nodes().map(|n| n.id().get()).collect();
+        let again: Vec<u64> = tree(body).nodes().map(|n| n.id().get()).collect();
+        assert_eq!(ids, again);
+        let len = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), len, "{:?}", shape(one.root()));
+    }
+
+    #[test]
+    fn list_items_know_their_place_and_number() {
+        let tree = tree(
+            "<ol start=\"3\"><li>a</li><li value=\"9\">b</li><li>c</li></ol>\
+             <ol reversed=\"\"><li>d</li><li>e</li></ol><ul><li>f</li></ul>",
+        );
+        let got: Vec<(usize, usize, Option<i64>)> = tree
+            .nodes()
+            .filter_map(|n| {
+                let at = n.set_position()?;
+                Some((at.index(), at.size(), n.ordinal()))
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (1, 3, Some(3)),
+                (2, 3, Some(9)),
+                (3, 3, Some(10)),
+                (1, 2, Some(2)),
+                (2, 2, Some(1)),
+                (1, 1, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn cells_know_their_place_and_headers() {
+        let tree = tree(
+            "<table><tr><th>A</th><th colspan=\"2\">B</th></tr>\
+             <tr><th scope=\"row\" rowspan=\"2\">R</th><td>1</td><td>2</td></tr>\
+             <tr><td>3</td><td headers=\"x\">4</td></tr><tr><td id=\"x\">5</td></tr></table>",
+        );
+        let table = tree.nodes().find(|n| n.role() == A11yRole::Table).unwrap();
+        let grid = table.table().unwrap();
+        assert_eq!((grid.rows(), grid.columns()), (4, 3));
+        let text = |n: A11yNode<'_>| {
+            n.descendants()
+                .map(|c| c.text().to_string())
+                .collect::<String>()
+        };
+        let place: Vec<(String, usize, usize, usize, usize)> = tree
+            .nodes()
+            .filter_map(|n| {
+                let c = n.cell()?;
+                Some((text(n), c.row(), c.column(), c.row_span(), c.column_span()))
+            })
+            .collect();
+        assert_eq!(place[1], ("B".to_string(), 0, 1, 1, 2));
+        assert_eq!(place[2], ("R".to_string(), 1, 0, 2, 1));
+        assert_eq!(place[5], ("3".to_string(), 2, 1, 1, 1));
+        let grid_of = table.table().expect("table");
+        let two = grid_of.cell_at(1, 2).expect("cell").cell().unwrap();
+        assert_eq!(two.column_headers().map(text).collect::<Vec<_>>(), ["B"]);
+        assert_eq!(two.row_headers().map(text).collect::<Vec<_>>(), ["R"]);
+        assert_eq!(text(grid_of.cell_at(2, 0).unwrap()), "R");
+        assert_eq!(text(grid_of.cell_at(3, 0).unwrap()), "5");
+        assert_eq!(grid_of.cell_at(3, 1), None);
+        let rows: Vec<_> = tree.nodes().filter_map(|n| n.row_index()).collect();
+        assert_eq!(rows, [0, 1, 2, 3]);
+        assert_eq!(
+            grid.column_headers().map(text).collect::<Vec<_>>(),
+            ["A", "B"]
+        );
+        assert_eq!(grid.row_headers().map(text).collect::<Vec<_>>(), ["R"]);
+    }
+
+    #[test]
+    fn visible_text_converts_between_offsets_and_positions() {
+        let tree = tree("<p>a𠮷<img src=\"i.png\" alt=\"i\"/><ruby>漢<rt>かん</rt></ruby>b</p>");
+        let p = tree
+            .nodes()
+            .find(|n| n.role() == A11yRole::Paragraph)
+            .unwrap();
+        let text = p.visible_text();
+        assert_eq!(text.to_string(), "a𠮷漢b");
+        assert_eq!(text.len(A11yTextUnit::Char), 4);
+        assert_eq!(text.len(A11yTextUnit::Utf16), 5);
+        assert_eq!(text.len(A11yTextUnit::Utf8), 1 + 4 + 3 + 1);
+        for unit in [A11yTextUnit::Char, A11yTextUnit::Utf16, A11yTextUnit::Utf8] {
+            let mut at = 0;
+            for (i, c) in "a𠮷漢b".chars().enumerate() {
+                let position = text.position_at(at, unit).unwrap();
+                assert_eq!(position.char_offset.get(), i, "{unit:?}");
+                assert_eq!(text.offset_of(position, unit), Some(at), "{unit:?}");
+                at += unit.length(c);
+            }
+            assert_eq!(text.position_at(at, unit).unwrap().char_offset.get(), 4);
+            assert_eq!(text.position_at(at + 1, unit), None);
+        }
+        // 字の中を指す番号は、その字の位置。
+        let inside = text.position_at(2, A11yTextUnit::Utf16).unwrap();
+        assert_eq!(inside.char_offset.get(), 1);
+    }
+
+    #[test]
+    fn direction_follows_dir_and_vertical_books() {
+        let body = "<p>a</p><p dir=\"rtl\">b<span dir=\"ltr\">c</span></p>";
+        let horizontal = tree(body);
+        let got: Vec<A11yDirection> = horizontal
+            .nodes()
+            .filter(|n| n.role() == A11yRole::Text)
+            .map(|n| n.direction())
+            .collect();
+        assert_eq!(
+            got,
+            [
+                A11yDirection::LeftToRight,
+                A11yDirection::RightToLeft,
+                A11yDirection::LeftToRight,
+            ]
+        );
+        let chapter = Chapter {
+            xhtml: format!("<html><body>{body}</body></html>"),
+            ..Chapter::default()
+        };
+        let mut book = Book {
+            vertical: true,
+            ..Book::default()
+        };
+        book.chapters.push(chapter);
+        let vertical = accessibility_tree(&book, 0).unwrap();
+        assert!(vertical
+            .nodes()
+            .all(|n| n.direction() == A11yDirection::TopToBottom));
+    }
+
+    #[test]
+    fn svg_and_media_have_names_and_sources() {
+        let tree = tree(
+            "<p><svg><title>図 &amp; 表</title><text>x</text></svg>\
+             <svg><text>a</text><text>b</text></svg><svg></svg></p>\
+             <video src=\"v.mp4\" aria-label=\"映像\">控え</video>",
+        );
+        let labels: Vec<Option<&str>> = tree
+            .nodes()
+            .filter(|n| n.role() == A11yRole::Image)
+            .map(|n| n.label())
+            .collect();
+        assert_eq!(labels, [Some("図 & 表"), Some("a b"), None]);
+        let video = tree.nodes().find(|n| n.role() == A11yRole::Video).unwrap();
+        assert_eq!(video.media_source(), Some("v.mp4"));
+        assert_eq!(video.label(), Some("映像"));
+    }
+
+    #[test]
+    fn a_chapter_that_lost_attributes_is_marked_truncated() {
+        assert!(!tree("<p>a</p>").is_truncated());
+        let many: String = (0..40).map(|i| format!(" data-{i}=\"1\"")).collect();
+        assert!(tree(&format!("<p{many}>a</p>")).is_truncated());
+    }
+
+    #[test]
+    fn lookups_follow_ranges() {
+        let tree = tree("<p id=\"p\">ab</p><p>c<img src=\"i.png\" alt=\"i\"/>d</p>");
+        let chapter = 0;
+        let at = |o| BookPosition::new(chapter, CharOffset::new(o));
+        assert_eq!(tree.node_at(at(0)).unwrap().text(), "ab");
+        assert_eq!(tree.node_at(at(3)).unwrap().text(), "c");
+        assert_eq!(tree.node_at(at(999)).unwrap().text(), "d");
+        assert_eq!(tree.node_at(at(2)).unwrap().role(), A11yRole::Document);
+        assert_eq!(tree.by_element_id("p").unwrap().role(), A11yRole::Paragraph);
+        let found: Vec<A11yRole> = tree
+            .nodes_in(ChapterRange::new(
+                chapter,
+                TextRange::new(CharOffset::new(3), CharOffset::new(5)),
+            ))
+            .map(|n| n.role())
+            .collect();
+        assert_eq!(found, [A11yRole::Text, A11yRole::Image, A11yRole::Text]);
+        assert!(accessibility_tree(&Book::default(), 0).is_none());
+    }
+
+    #[test]
+    fn a_link_opened_inside_ruby_is_a_link_node() {
+        for vertical in [false, true] {
+            // 親の字の全部が 1 つの `a` の中。
+            let whole = tree_in(
+                vertical,
+                "<p><ruby><a href=\"#x\">漢字</a><rt>かんじ</rt></ruby></p>",
+            );
+            assert_eq!(shape(whole.root()), "Document(Paragraph(Link(Ruby:漢字)))");
+            let ruby = whole.nodes().find(|n| n.role() == A11yRole::Ruby).unwrap();
+            assert_eq!(ruby.reading(), Some("かんじ"));
+            assert_eq!(ruby.parent().unwrap().link(), Some("c.xhtml#x"));
+
+            // 一部だけが `a` の中。読みはルビが持ち、字は 1 度だけ数える。
+            let part = tree_in(
+                vertical,
+                "<p><ruby>東<a href=\"#x\">京</a><rt>とうきょう</rt></ruby>へ</p>",
+            );
+            assert_eq!(
+                shape(part.root()),
+                "Document(Paragraph(Ruby:東京(Text:東 Link(Text:京)) Text:へ))"
+            );
+            let ruby = part.nodes().find(|n| n.role() == A11yRole::Ruby).unwrap();
+            assert_eq!(ruby.reading(), Some("とうきょう"));
+            let paragraph = ruby.parent().unwrap().visible_text();
+            assert_eq!(paragraph.to_string(), "東京へ");
+            assert_eq!(paragraph.len(A11yTextUnit::Char), 3);
+            assert_eq!(ruby.visible_text().to_string(), "東京");
+            let at = paragraph.position_at(2, A11yTextUnit::Char).unwrap();
+            assert_eq!(paragraph.offset_of(at, A11yTextUnit::Char), Some(2));
+            let second = paragraph.position_at(1, A11yTextUnit::Char).unwrap();
+            assert_eq!(part.node_at(second).unwrap().text(), "京");
+
+            // 熟語ルビと、隣り合う 2 つの `a`。
+            let jukugo = tree_in(
+                vertical,
+                "<p><ruby><a href=\"#x\">東</a><rt>とう</rt>\
+                 <a href=\"#y\">京</a><rt>きょう</rt></ruby></p>",
+            );
+            let links: Vec<_> = jukugo.nodes().filter_map(|n| n.link()).collect();
+            assert_eq!(links, ["c.xhtml#x", "c.xhtml#y"]);
+            let readings: Vec<_> = jukugo.nodes().filter_map(|n| n.reading()).collect();
+            // 解析は熟語ルビを 1 つのルビにするので、読みは 1 つ。
+            assert_eq!(readings, ["とうきょう"]);
+            let two = tree_in(
+                vertical,
+                "<p><ruby><a href=\"#x\">東</a><a href=\"#y\">京</a>\
+                 <rt>とうきょう</rt></ruby></p>",
+            );
+            assert_eq!(
+                shape(two.root()),
+                "Document(Paragraph(Ruby:東京(Link(Text:東) Link(Text:京))))"
+            );
+        }
+    }
+
+    #[test]
+    fn marks_and_languages_inside_ruby_follow_their_part() {
+        let tree = tree(
+            "<p><ruby>漢<em lang=\"zh\">字</em><rt>かんじ<a href=\"#x\">注</a></rt></ruby></p>",
+        );
+        assert!(tree.nodes().all(|n| n.link().is_none()));
+        let texts: Vec<_> = tree
+            .nodes()
+            .filter(|n| n.role() == A11yRole::Text)
+            .collect();
+        assert_eq!(texts.len(), 2);
+        assert!(!texts[0].styles().is_emphasis());
+        assert!(texts[1].styles().is_emphasis());
+        assert_eq!(texts[1].language(), Some("zh"));
+    }
+
+    #[test]
+    fn a_table_written_with_white_space_matches_the_body_text() {
+        let body =
+            "<table>\n  <tr>\n    <th scope=\"row\">あ</th>\n    <td>い<br/>う</td>\n  </tr>\n  \
+                    <tr>\n    <th scope=\"row\">え</th>\n    <td>お</td>\n  </tr>\n</table>";
+        let tree = tree(body);
+        let body_text = crate::html::parse_chapter_without_relations(
+            &format!("<html><body>{body}</body></html>"),
+            "c.xhtml",
+        )
+        .plain_text;
+        let chars: Vec<char> = body_text.chars().collect();
+        assert_eq!(tree.root().range().range().end().get(), chars.len());
+        for node in tree.nodes().filter(|n| n.role() == A11yRole::Text) {
+            let range = node.range().range();
+            let slice: String = chars[range.start().get()..range.end().get()]
+                .iter()
+                .collect();
+            assert_eq!(node.text(), slice);
+        }
+        let cells: Vec<String> = tree
+            .nodes()
+            .filter(|n| is_cell(n.role()))
+            .map(|n| n.visible_text().to_string())
+            .collect();
+        assert_eq!(cells, ["あ", "いう", "え", "お"]);
+        let rows: Vec<usize> = tree
+            .nodes()
+            .filter(|n| n.role() == A11yRole::Row)
+            .map(|n| n.children().count())
+            .collect();
+        assert_eq!(rows, [2, 2]);
+    }
+
+    fn text_of(node: A11yNode<'_>) -> String {
+        node.visible_text().to_string()
+    }
+
+    fn headers_of(node: A11yNode<'_>) -> (Vec<String>, Vec<String>) {
+        let cell = node.cell().expect("cell");
+        (
+            cell.row_headers().map(text_of).collect(),
+            cell.column_headers().map(text_of).collect(),
+        )
+    }
+
+    fn cell_of<'a>(tree: &'a A11yTree, want: &str) -> A11yNode<'a> {
+        tree.nodes()
+            .find(|n| n.cell().is_some() && text_of(*n) == want)
+            .expect("cell")
+    }
+
+    #[test]
+    fn a_header_cell_without_scope_heads_a_row_or_a_column_by_its_neighbors() {
+        let tree = tree(
+            "<table><tr><th>隅</th><th>列</th></tr><tr><th>行</th><td>値</td></tr></table>\
+             <table><tr><th>迷</th><td>x</td></tr><tr><td>y</td><td>z</td></tr></table>",
+        );
+        assert_eq!(cell_of(&tree, "隅").role(), A11yRole::ColumnHeader);
+        assert_eq!(cell_of(&tree, "列").role(), A11yRole::ColumnHeader);
+        assert_eq!(cell_of(&tree, "行").role(), A11yRole::RowHeader);
+        assert_eq!(
+            headers_of(cell_of(&tree, "値")),
+            (vec!["行".to_string()], vec!["列".to_string()])
+        );
+        // 行にも列にもデータのセルがある `th` は、どちらの見出しでもない。
+        assert_eq!(cell_of(&tree, "迷").role(), A11yRole::Cell);
+        assert_eq!(headers_of(cell_of(&tree, "z")), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_header_of_the_same_width_behind_data_is_hidden_by_a_nearer_one() {
+        let tree = tree(
+            "<table><tr><th scope=\"col\">上</th></tr><tr><td>1</td></tr>\
+             <tr><th scope=\"col\">下</th></tr><tr><td>2</td></tr></table>",
+        );
+        assert_eq!(headers_of(cell_of(&tree, "2")).1, ["下"]);
+        assert_eq!(headers_of(cell_of(&tree, "1")).1, ["上"]);
+    }
+
+    fn header_rows_table(rows: usize) -> String {
+        let mut body = String::from("<table>");
+        for i in 0..rows {
+            body.push_str(&format!("<tr><th>h{i}</th><td>v{i}</td></tr>"));
+        }
+        body.push_str("</table>");
+        body
+    }
+
+    #[test]
+    fn a_table_of_row_headers_without_scope_gives_each_row_its_own_header() {
+        let tree = tree(&header_rows_table(200));
+        for i in [0, 100, 199] {
+            assert_eq!(
+                headers_of(cell_of(&tree, &format!("v{i}"))),
+                (vec![format!("h{i}")], vec![])
+            );
+        }
+        assert!(!tree.is_truncated());
+    }
+
+    #[test]
+    fn finding_headers_grows_with_the_number_of_rows() {
+        for body in [
+            header_rows_table,
+            // 見出しの行が何度も挟まる表。
+            |rows| {
+                let mut body = String::from("<table>");
+                for i in 0..rows {
+                    let tag = if i % 2 == 0 { "th" } else { "td" };
+                    body.push_str(&format!("<tr><{tag}>c{i}</{tag}></tr>"));
+                }
+                body.push_str("</table>");
+                body
+            },
+        ] {
+            let work = |rows| {
+                HEADER_WORK.with(|w| w.set(0));
+                tree(&body(rows));
+                HEADER_WORK.with(std::cell::Cell::get)
+            };
+            let (small, large) = (work(2000), work(4000));
+            assert!(large <= small * 9 / 4, "{small} {large}");
+        }
+    }
+
+    #[test]
+    fn ids_lead_back_to_nodes_and_the_first_element_wins() {
+        let tree = tree("<p id=\"a\">1</p><p id=\"a\">2</p><p id=\"b\">3</p>");
+        for node in tree.nodes() {
+            assert_eq!(tree.by_id(node.id()), Some(node));
+        }
+        assert_eq!(text_of(tree.by_element_id("a").unwrap()), "1");
+        assert_eq!(text_of(tree.by_element_id("b").unwrap()), "3");
+        assert_eq!(tree.by_element_id("c"), None);
+    }
+
+    #[test]
+    fn a_link_that_holds_only_a_decorative_image_stays_without_children() {
+        let tree = tree("<p>前<a href=\"#x\"><img src=\"a.png\" alt=\"\"/></a></p>");
+        let link = tree
+            .nodes()
+            .find(|n| n.role() == A11yRole::Link)
+            .expect("link");
+        assert_eq!(link.link(), Some("c.xhtml#x"));
+        assert_eq!(link.children().count(), 0);
+        assert!(tree.nodes().all(|n| n.role() != A11yRole::Image));
+    }
+
+    #[test]
+    fn a_quotation_is_marked() {
+        let tree = tree("<p><q>引</q></p>");
+        assert!(tree.nodes().any(|n| n.styles().is_quotation()));
+    }
+
+    #[test]
+    fn dropped_empty_containers_leave_no_data_behind() {
+        let tree = tree("<p></p><p> </p><p>a</p><p></p>");
+        let used = tree.nodes.iter().filter(|n| n.rare != NONE).count();
+        assert_eq!(tree.rare.len(), used);
+    }
+
+    #[allow(dead_code)]
+    mod html_cases {
+        include!("../../tests/html-cases/cases.rs");
+    }
+
+    struct Case {
+        chapter_xhtml: String,
+        tree: A11yTree,
+    }
+
+    /// 合成の章の一覧の全部。
+    fn cases_trees() -> Vec<Case> {
+        let mut chapters: Vec<String> = html_cases::cases()
+            .into_iter()
+            .map(|c| format!("<html><body>{}</body></html>", c.body))
+            .collect();
+        chapters.extend(html_cases::raw_cases().into_iter().map(|c| c.xhtml));
+        chapters.push(
+            "<html><body><p>a<br/><br/><img src=\"1\"/><img src=\"2\"/>b<em>c<br/></em></p>\
+             <ul><li></li><li>d</li></ul></body></html>"
+                .to_string(),
+        );
+        chapters
+            .into_iter()
+            .map(|xhtml| {
+                let chapter = Chapter {
+                    xhtml: xhtml.clone(),
+                    href: "c.xhtml".to_string(),
+                    ..Chapter::default()
+                };
+                let mut book = Book::default();
+                book.chapters.push(chapter);
+                Case {
+                    tree: accessibility_tree(&book, 0).expect("chapter 0"),
+                    chapter_xhtml: xhtml,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ids_do_not_collide() {
+        for Case { tree, .. } in cases_trees() {
+            let mut ids: Vec<u64> = tree.nodes().map(|n| n.id().get()).collect();
+            let count = ids.len();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), count);
+        }
+    }
+
+    #[test]
+    fn looking_up_a_position_or_a_range_matches_looking_at_every_node() {
+        for Case { tree, .. } in cases_trees() {
+            let chars = tree.offsets.len() - 1;
+            let step = (chars / 200).max(1);
+            for at in (0..chars).step_by(step) {
+                let slow = tree
+                    .nodes()
+                    .filter(|n| {
+                        let r = n.range().range();
+                        r.start().get() <= at && at < r.end().get()
+                    })
+                    .last()
+                    .map_or(0, A11yNode::index);
+                let position = BookPosition::new(0, CharOffset::new(at));
+                assert_eq!(tree.node_at(position).map(A11yNode::index), Some(slow));
+                for length in [0, 1, 7] {
+                    let to = (at + length).min(chars);
+                    let range = ChapterRange::new(
+                        0,
+                        TextRange::new(CharOffset::new(at), CharOffset::new(to)),
+                    );
+                    let slow: Vec<usize> = tree
+                        .nodes()
+                        .filter(|n| {
+                            let r = n.range().range();
+                            let (start, end) = (r.start().get(), r.end().get());
+                            n.children().next().is_none()
+                                && if start == end {
+                                    at <= start && start < to
+                                } else {
+                                    start < to && at < end
+                                }
+                        })
+                        .map(A11yNode::index)
+                        .collect();
+                    let fast: Vec<usize> = tree.nodes_in(range).map(A11yNode::index).collect();
+                    assert_eq!(fast, slow, "{at}..{to}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_tree_reads_the_same_body_text_as_the_search_does() {
+        for tree in cases_trees() {
+            let xhtml = &tree.chapter_xhtml;
+            let body = crate::html::parse_chapter_without_relations(xhtml, "c.xhtml").plain_text;
+            assert_eq!(tree.tree.parsed.plain_text, body);
+        }
+    }
+
+    /// 組版が置いた表と、木の表の升目。表は文書の順に（行、列、横の幅、縦の幅）。
+    type Grids = Vec<Vec<(usize, usize, usize, usize)>>;
+
+    fn grids(body: &str) -> (Grids, Grids) {
+        let chapter = Chapter {
+            xhtml: format!("<html><body>{body}</body></html>"),
+            href: "c.xhtml".to_string(),
+            linear: true,
+            ..Chapter::default()
+        };
+        let mut book = Book::default();
+        book.chapters.push(chapter);
+        let tree = accessibility_tree(&book, 0).expect("chapter 0");
+        let ours = tree
+            .nodes()
+            .filter_map(A11yNode::table)
+            .map(|table| {
+                table
+                    .data
+                    .cells
+                    .iter()
+                    .filter_map(|&at| A11yNode { tree: &tree, at }.cell())
+                    .map(|c| (c.row(), c.column(), c.column_span(), c.row_span()))
+                    .collect()
+            })
+            .collect();
+        let mut engine = crate::Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        engine
+            .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))
+            .expect("font");
+        let mut session = engine.session(book).expect("session");
+        crate::layout::PLACED_TABLES.with(|t| t.borrow_mut().clear());
+        session
+            .layout(&crate::LayoutSettings::default())
+            .expect("layout");
+        let mut theirs: Grids =
+            crate::layout::PLACED_TABLES.with(|t| std::mem::take(&mut *t.borrow_mut()));
+        theirs.dedup();
+        (ours, theirs)
+    }
+
+    /// 組版の升目が木と合わない形（理由、本文）。木は HTML の表のとおりで、違いは組版の作り。
+    /// 組版が直ったら、`table_cells_are_placed_as_the_layout_places_them` へ移す。
+    const LAYOUT_DIFFERS: [(&str, &str); 4] = [
+        (
+            "入れ子の表: 組版は中の表で外の表を分ける",
+            "<table><tr><td>a<table><tr><td>in</td></tr></table></td><td>b</td></tr>\
+             <tr><td>c</td><td>d</td></tr></table>",
+        ),
+        (
+            "隣り合う表: 組版は続いた tr を 1 つの表にする",
+            "<table><tr><td>a</td></tr></table><table><tr><td>b</td><td>c</td></tr></table>",
+        ),
+        (
+            "セルの中にブロックのある表: 組版は表として置かない",
+            "<table><tr><td><p>a</p><p>b</p></td><td>c</td></tr></table>",
+        ),
+        (
+            "行より長い rowspan: 組版は切らない",
+            "<table><tr><td rowspan=\"9\">a</td><td>b</td></tr></table>",
+        ),
+    ];
+
+    #[test]
+    fn known_table_differences_from_the_layout_are_still_there() {
+        for (why, body) in LAYOUT_DIFFERS {
+            let (ours, theirs) = grids(body);
+            assert_ne!(ours, theirs, "{why}");
+        }
+    }
+
+    /// 表の升目は組版と同じになる。
+    #[test]
+    fn table_cells_are_placed_as_the_layout_places_them() {
+        let mut bodies: Vec<String> = [
+            "<table><tr><th>A</th><th colspan=\"2\">B</th></tr><tr><th rowspan=\"2\">R</th>\
+             <td>1</td><td>2</td></tr><tr><td>3</td><td>4</td></tr></table>",
+            "<table><thead><tr><th>h</th></tr></thead><tfoot><tr><td>f</td></tr></tfoot>\
+             <tbody><tr><td>b</td></tr></tbody></table>",
+            "<table><tr>x<td>a</td></tr></table>",
+            "<table><tr></tr><tr><td>a</td></tr><tr/><tr><td>b</td></tr></table>",
+            "<table><tr><td/><td>a</td></tr><tr><td></td><td></td></tr></table>",
+            "<table><caption>c</caption><tr><td>a</td></tr></table>",
+            "<table>\n <tr>\n  <td>a<br/>b</td>\n  <td>c</td>\n </tr>\n</table>",
+            "<table><tr><td>a</td></tr><tr><td>b</td><td>c</td></tr></table>",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        bodies.extend(
+            html_cases::cases()
+                .into_iter()
+                .filter(|c| c.body.contains("<table") && c.name != "table-block-in-cell")
+                .map(|c| c.body),
+        );
+        for body in bodies {
+            let (ours, theirs) = grids(&body);
+            assert_eq!(ours, theirs, "{body}");
+        }
+    }
+}

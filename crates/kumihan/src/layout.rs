@@ -12162,6 +12162,17 @@ fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings:
     *cursor = 0.0;
 }
 
+/// 組版が表に置いた升目（行・列・横と縦の幅）。
+#[cfg(test)]
+pub(crate) type PlacedTable = Vec<(usize, usize, usize, usize)>;
+
+#[cfg(test)]
+thread_local! {
+    /// 組版が升目を置くたびの（行、列、横の幅、縦の幅）。読み上げの木と比べるテストが読む。
+    pub(crate) static PLACED_TABLES: std::cell::RefCell<Vec<PlacedTable>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 struct TableCell {
     items: Vec<Item>,
     background: Option<[u8; 4]>,
@@ -12190,6 +12201,17 @@ fn place_cells(rows: &[TableRow]) -> (Vec<PlacedCell<'_>>, usize) {
         rows.iter()
             .map(|row| row.cells.iter().map(|cell| (cell.colspan, cell.rowspan))),
     );
+    #[cfg(test)]
+    PLACED_TABLES.with(|tables| {
+        let spans = rows.iter().flat_map(|row| &row.cells);
+        tables.borrow_mut().push(
+            grid.cells
+                .iter()
+                .zip(spans)
+                .map(|(&(r, c), cell)| (r, c, cell.colspan.max(1), cell.rowspan.max(1)))
+                .collect(),
+        );
+    });
     let cells = rows
         .iter()
         .flat_map(|row| row.cells.iter().map(move |cell| (row, cell)));

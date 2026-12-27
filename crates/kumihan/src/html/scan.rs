@@ -434,7 +434,7 @@ pub(super) fn root_language_attrs(tag: &str) -> Vec<(String, String)> {
 /// Parse all attributes out of a raw tag body (capped).
 pub(crate) fn parse_attrs(tag: &str) -> Vec<(String, String)> {
     attributes(tag)
-        .take(32)
+        .take(MAX_ATTRIBUTES)
         .map(|a| {
             (
                 a.name.to_ascii_lowercase(),

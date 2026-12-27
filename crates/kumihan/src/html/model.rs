@@ -529,11 +529,6 @@ pub struct Block {
 }
 
 impl Block {
-    /// `epub:type` declared on the block element itself.
-    pub(crate) fn epub_type<'a>(&self, table: &'a ElemTable) -> Option<&'a str> {
-        table.get(self.elem).epub_type()
-    }
-
     /// このブロックの行内と、本文（`plain_text`）の中の範囲。空きを作る空白だけの段落は本文に
     /// 字を出さないので、どの行内も次の字の位置の空の範囲になる。
     /// 範囲は本文の順に並び、重ならない（隠れた字の範囲を作る側がこれに頼る）。

@@ -53,6 +53,7 @@ pub(crate) fn names_an_image<S: AsRef<str>>(src: &S) -> bool {
 
 fn add_row(elems: &mut ElemTable, elem: ElemRef, parent: ElemId) -> ElemId {
     if elems.is_full() {
+        elems.mark_lost();
         parent
     } else {
         elems.push(elem, Some(parent))
@@ -572,6 +573,9 @@ pub(super) fn parse_chapter_limited(
     // 経路の要素は章の表（`elems`）の行で持つ。`html` と `body` はいつも先頭の 2 行。
     // 軽い読み（ブロックを作らない設定）は、行を作らず、開いている要素のタグだけを覚える。
     let mut elems = ElemTable::default();
+    if opts.number_elements && opts.build_blocks {
+        elems.keep_numbers();
+    }
     let (html_row, body_row) = if opts.build_blocks {
         let html = elems.push(ElemRef::new("html"), None);
         let body = elems.push(ElemRef::new("body"), Some(html));
@@ -684,7 +688,7 @@ pub(super) fn parse_chapter_limited(
     // 1 つ目の読みが作る木。要素の行は、この木の要素の番号を持ち、関係の一覧を木から引く。
     let tree: Option<Arc<ElemTree>> = opts
         .relations
-        .map(|rel| element_tree(xhtml, rel, &mut interner, &foreign));
+        .map(|rel| element_tree(xhtml, rel, opts.number_elements, &mut interner, &foreign));
     let tree_elem = |seq: Option<usize>| -> ElemRef {
         match (&tree, seq) {
             (Some(t), Some(s)) => t.elem(s),
@@ -894,6 +898,15 @@ pub(super) fn parse_chapter_limited(
             elem_seq += 1;
             Some(s)
         };
+        elems.set_number(cur_seq);
+        // 読み上げの木は、隠す指定の属性を読み落とした章を、欠けているとする。
+        if elems.keeps_numbers()
+            && !closing
+            && (attributes(tag).nth(MAX_ATTRIBUTES).is_some()
+                || cur_seq.is_some_and(|s| s >= MAX_META_NODES))
+        {
+            elems.mark_lost();
+        }
         // 閉じない `ruby` が後ろの塊を親の字に抱えないように、次の塊が始まる所でも閉じる。
         // 塊の番号を取る印より前に置く（印は `current` が空かを見る）。
         if is_ruby_boundary(&name) {

@@ -44,6 +44,8 @@ pub struct ElemTable {
     /// `ruby` の中の要素の範囲。`ruby` の行の番号で引く。`::before`・`::after` のある本の組版の
     /// 読みだけが作る。
     ruby_marks: std::collections::HashMap<u32, Vec<RubyMark>>,
+    /// 要素の通し番号を控える読みだけが使う。それ以外は空で、確保しない。
+    numbers: Option<Box<Numbers>>,
 }
 
 /// `ruby` の中の要素 1 つが、親文字か読みの何字目から何字目かを占めるか。
@@ -57,6 +59,15 @@ pub(crate) struct RubyMark {
     pub(crate) end: usize,
     /// 同じ `ruby` の中で、外にある要素の数。
     pub(crate) depth: usize,
+}
+
+/// 行ごとの要素の番号（章の開きタグの順）と、いま読んでいるタグの番号。
+#[derive(Debug, Clone)]
+struct Numbers {
+    rows: Vec<u32>,
+    current: u32,
+    /// 上限で、要素か属性を読み落とした。
+    lost: bool,
 }
 
 impl ElemTable {
@@ -94,17 +105,70 @@ impl ElemTable {
         let mut heap = elem.heap_bytes();
         if heap > HEAVY_ELEMENT_HEAP_BYTES && self.heap + heap > budget {
             elem = elem.slimmed();
+            self.mark_lost();
             heap = elem.heap_bytes();
         }
         self.heap += heap;
         let len = parent.map_or(1, |p| self.rows[p.index()].len + 1);
         let id = ElemId(self.rows.len() as u32);
+        if let Some(numbers) = &mut self.numbers {
+            numbers.rows.push(numbers.current);
+        }
         self.rows.push(Row {
             elem,
             parent: parent.map_or(NO_NODE, |p| p.0),
             len,
         });
         id
+    }
+
+    /// 全部の行の番号を、作った順に返す。
+    #[cfg(test)]
+    fn rows_in_order(&self) -> impl Iterator<Item = ElemId> {
+        (0..self.len()).map(ElemId::from_index_for_test)
+    }
+
+    /// ここから足す行に、要素の番号を控える。行を足す前（空の表）に呼ぶ。
+    pub(super) fn keep_numbers(&mut self) {
+        debug_assert!(self.rows.is_empty());
+        self.numbers = Some(Box::new(Numbers {
+            rows: Vec::new(),
+            current: NO_NODE,
+            lost: false,
+        }));
+    }
+
+    /// 要素か属性を読み落としたことを控える。番号を控える読みのほかは、何もしない。
+    pub(super) fn mark_lost(&mut self) {
+        if let Some(numbers) = &mut self.numbers {
+            numbers.lost = true;
+        }
+    }
+
+    pub(super) fn keeps_numbers(&self) -> bool {
+        self.numbers.is_some()
+    }
+
+    /// 上限で要素か属性を読み落としたか。番号を控える読みだけが答える。
+    pub(crate) fn lost(&self) -> bool {
+        self.numbers.as_deref().is_some_and(|n| n.lost)
+    }
+
+    /// 次に足す行の要素の番号。閉じタグのように要素を開かないタグは `None`。
+    pub(super) fn set_number(&mut self, number: Option<usize>) {
+        if let Some(numbers) = &mut self.numbers {
+            numbers.current = number
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(NO_NODE);
+        }
+    }
+
+    /// 行の要素の番号。同じ要素から足した行（`img` の 2 行目など）は同じ番号を持つ。要素を開く
+    /// タグから作っていない行と、番号を控えない読みの行は `None`。
+    #[cfg_attr(not(test), allow(dead_code, reason = "読み上げの木が使う"))]
+    pub(crate) fn number(&self, id: ElemId) -> Option<u32> {
+        let number = *self.numbers.as_deref()?.rows.get(id.index())?;
+        (number != NO_NODE).then_some(number)
     }
 
     /// 行の数の上限。テストは、小さい上限に替えて、上限に届いたあとの動きを小さい入力で確かめる。
@@ -297,5 +361,40 @@ impl<'a> ElemChain<'a> {
     #[cfg(test)]
     pub(crate) fn to_vec(self) -> Vec<ElemRef> {
         self.refs().into_iter().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod number_tests {
+    use crate::html::parse_chapter_numbered;
+
+    /// 同じ要素から足した行は同じ番号を持ち、違う要素は違う番号を持つ。閉じタグだけの行は
+    /// 番号を持たない。
+    #[test]
+    fn rows_of_one_element_share_its_number() {
+        let parsed = parse_chapter_numbered(
+            "<html><body><p class=\"a\">x<img src=\"i.png\"/><em>y<br/>z</em></p>\
+             <table><tr><td>1</td><td>2</td></tr></table></td><p>w</p></body></html>",
+            "c.xhtml",
+        );
+        let numbered: Vec<(&str, u32)> = parsed
+            .elems
+            .rows_in_order()
+            .filter_map(|id| Some((parsed.elems.get(id).tag.as_str(), parsed.elems.number(id)?)))
+            .collect();
+        let mut by_number = std::collections::BTreeMap::new();
+        for (tag, number) in &numbered {
+            assert_eq!(
+                *by_number.entry(*number).or_insert(*tag),
+                *tag,
+                "{numbered:?}"
+            );
+        }
+        let tags: Vec<&str> = by_number.values().copied().collect();
+        assert_eq!(
+            tags,
+            ["body", "p", "img", "em", "br", "table", "tr", "td", "td", "p"],
+            "{numbered:?}"
+        );
     }
 }

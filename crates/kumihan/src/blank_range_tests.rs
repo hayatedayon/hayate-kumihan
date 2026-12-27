@@ -127,15 +127,19 @@ fn a_page_ending_in_a_blank_paragraph_does_not_reach_into_the_next_page() {
 fn assert_nodes_do_not_overlap(body: &str) {
     let book = book(body, false, "");
     let len = chapter_plain_text(&book.chapters[0]).chars().count();
-    let nodes = accessibility_tree(&book, 0);
+    let tree = accessibility_tree(&book, 0).expect("chapter 0");
+    let nodes: Vec<_> = tree
+        .nodes()
+        .filter(|n| n.children().next().is_none())
+        .collect();
     for pair in nodes.windows(2) {
         assert!(
-            pair[0].range.range().end() <= pair[1].range.range().start(),
+            pair[0].range().range().end() <= pair[1].range().range().start(),
             "{body}: {pair:?}"
         );
     }
     for node in &nodes {
-        assert!(node.range.range().end().get() <= len, "{body}: {node:?}");
+        assert!(node.range().range().end().get() <= len, "{body}: {node:?}");
     }
 }
 
@@ -225,23 +229,21 @@ fn ranges_of(book: &Book) -> String {
     let plain = chapter_plain_text(&book.chapters[0]);
     let len = plain.chars().count();
     let mut out = format!("{plain:?}\n");
-    let nodes: Vec<_> = accessibility_tree(book, 0)
-        .into_iter()
-        .filter(|n| !n.text.is_empty())
-        .collect();
+    let tree = accessibility_tree(book, 0).expect("chapter 0");
+    let nodes: Vec<_> = tree.nodes().filter(|n| !n.text().is_empty()).collect();
     for pair in nodes.windows(2) {
         assert!(
-            pair[0].range.range().end() <= pair[1].range.range().start(),
+            pair[0].range().range().end() <= pair[1].range().range().start(),
             "{pair:?}"
         );
     }
     for node in &nodes {
-        assert!(node.range.range().end().get() <= len, "{node:?}");
+        assert!(node.range().range().end().get() <= len, "{node:?}");
         out += &format!(
             "{}..{} {}\n",
-            node.range.range().start().get(),
-            node.range.range().end().get(),
-            node.text
+            node.range().range().start().get(),
+            node.range().range().end().get(),
+            node.text()
         );
     }
     for ruby in ruby_readings(book, 0) {

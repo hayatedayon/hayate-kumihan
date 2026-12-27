@@ -2,58 +2,18 @@
 //! boundaries, search-hit highlights/context, page prerender
 //! planning.
 
+mod tree;
+
+pub use tree::{
+    accessibility_tree, A11yCell, A11yDirection, A11yNode, A11yNodeId, A11yRole, A11ySetPosition,
+    A11yStyles, A11yTable, A11yText, A11yTextUnit, A11yTree,
+};
+
 use crate::book::Book;
 use crate::chapter_cache::Admit;
 use crate::html::{parse_chapter_without_relations, Block, Inline};
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
 use crate::search::{words, SearchHit};
-
-// ---------- accessibility tree ----------
-
-/// The role of an [`A11yNode`], as a screen reader announces it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum A11yRole {
-    /// A heading (`h1` to `h6`).
-    Heading,
-    /// A paragraph of text.
-    Paragraph,
-    /// A list item.
-    ListItem,
-    /// A block quotation.
-    BlockQuote,
-    /// A table data cell.
-    TableCell,
-    /// A table header cell.
-    TableHeader,
-    /// A figure (`figure`).
-    Figure,
-    /// An image.
-    Image,
-    /// A caption (`figcaption`, `caption`).
-    Caption,
-    /// A note (`aside`).
-    Note,
-    /// A separator (`hr`).
-    Separator,
-}
-
-/// One block of a chapter in the order a screen reader reads it; see [`accessibility_tree`].
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub struct A11yNode {
-    /// What kind of block it is.
-    pub role: A11yRole,
-    /// Heading level (1-6) for headings, 0 otherwise.
-    pub level: usize,
-    /// Spoken text: ruby readings follow their base in
-    /// parentheses, images speak their alt text.
-    pub text: String,
-    /// The characters, in the chapter's plain text.
-    pub range: ChapterRange,
-    /// `epub:type` values on the block, when declared.
-    pub epub_types: Vec<String>,
-}
 
 /// The reading of one ruby annotation in a chapter, with the text it sits
 /// over.
@@ -152,142 +112,6 @@ pub(crate) fn ruby_reading_of(
         range: ChapterRange::new(chapter_index, range),
         base: base.to_string(),
         reading: rt.clone(),
-    })
-}
-
-/// Structured reading order for one chapter, for screen readers
-/// and other assistive hosts. Offsets use the same counting as
-/// search/selection (ruby readings excluded).
-pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
-    crate::book::guarded_default(|| {
-        let Some(chapter) = book.chapters.get(chapter_index) else {
-            return Vec::new();
-        };
-        let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
-        // `display: none` などで見えない式は、読み上げない。式の無い章では調べない。
-        let has_math = parsed
-            .blocks
-            .iter()
-            .any(|b| b.inlines.iter().any(|i| matches!(i, Inline::Math { .. })));
-        let hidden = if has_math {
-            crate::layout::hidden_ranges_of(
-                book,
-                chapter_index,
-                &crate::LayoutSettings::default(),
-                &crate::layout::RunShared::for_call(None),
-            )
-        } else {
-            Vec::new()
-        };
-        let mut nodes = Vec::new();
-        for block in &parsed.blocks {
-            let mut text = String::new();
-            let mut char_start: Option<usize> = None;
-            let mut char_end = 0usize;
-            let mut images: Vec<(String, usize)> = Vec::new();
-            for (inline, range) in block.inline_ranges() {
-                match inline {
-                    Inline::Text {
-                        text: t,
-                        char_offset,
-                        ..
-                    } => {
-                        text.push_str(t);
-                        char_start.get_or_insert(*char_offset);
-                        char_end = char_end.max(range.end().get());
-                    }
-                    Inline::Ruby {
-                        base, char_offset, ..
-                    } => {
-                        text.push_str(base);
-                        if let Some(ruby) = ruby_reading_of(inline, chapter_index, range) {
-                            text.push_str(&format!("（{}）", ruby.reading));
-                        }
-                        char_start.get_or_insert(*char_offset);
-                        char_end = char_end.max(range.end().get());
-                    }
-                    Inline::Math {
-                        text: t,
-                        char_offset,
-                        ..
-                    } => {
-                        // 隠れた範囲は、前から順に重ならずに並ぶ。
-                        let at = hidden.partition_point(|h| h.end() < range.end());
-                        if hidden.get(at).is_some_and(|h| h.start() <= range.start()) {
-                            continue;
-                        }
-                        text.push_str(t);
-                        char_start.get_or_insert(*char_offset);
-                        char_end = char_end.max(range.end().get());
-                    }
-                    Inline::Image { alt, .. } => {
-                        images.push((alt.clone(), char_start.unwrap_or(char_end)));
-                    }
-                    _ => {}
-                }
-            }
-            let epub_types: Vec<String> = block
-                .epub_type(&parsed.elems)
-                .map(|t| t.split_whitespace().map(|s| s.to_string()).collect())
-                .unwrap_or_default();
-            let in_list = parsed.elems.chain(block.elem).any(|e| e.tag == "li");
-            let (role, level) = if block.is_heading() {
-                let level = block
-                    .tag
-                    .chars()
-                    .last()
-                    .and_then(|c| c.to_digit(10))
-                    .unwrap_or(2) as usize;
-                (A11yRole::Heading, level)
-            } else {
-                let role = match block.tag.as_str() {
-                    "li" => A11yRole::ListItem,
-                    "blockquote" => A11yRole::BlockQuote,
-                    "td" => A11yRole::TableCell,
-                    "th" => A11yRole::TableHeader,
-                    "figcaption" | "caption" => A11yRole::Caption,
-                    "figure" => A11yRole::Figure,
-                    "hr" => A11yRole::Separator,
-                    "aside" => A11yRole::Note,
-                    _ if in_list => A11yRole::ListItem,
-                    _ => A11yRole::Paragraph,
-                };
-                (role, 0)
-            };
-            let trimmed = text.trim().to_string();
-            if !trimmed.is_empty() || role == A11yRole::Separator {
-                nodes.push(A11yNode {
-                    role,
-                    level,
-                    text: trimmed,
-                    range: ChapterRange::new(
-                        chapter_index,
-                        TextRange::new(
-                            CharOffset::new(char_start.unwrap_or(0)),
-                            CharOffset::new(char_end),
-                        ),
-                    ),
-                    epub_types: epub_types.clone(),
-                });
-            }
-            for (alt, at) in images {
-                nodes.push(A11yNode {
-                    role: A11yRole::Image,
-                    level: 0,
-                    text: if alt.trim().is_empty() {
-                        "画像".to_string()
-                    } else {
-                        alt
-                    },
-                    range: ChapterRange::new(
-                        chapter_index,
-                        TextRange::empty_at(CharOffset::new(at)),
-                    ),
-                    epub_types: epub_types.clone(),
-                });
-            }
-        }
-        nodes
     })
 }
 
@@ -876,21 +700,24 @@ mod tests {
             "<html><body><h1>見出し</h1><p><ruby>漢字<rt>かんじ</rt></ruby>の本文。</p>\
              <ul><li>項目</li></ul><p><img src=\"a.png\" alt=\"図の説明\"/></p></body></html>",
         );
-        let nodes = accessibility_tree(&book, 0);
-        assert_eq!(nodes[0].role, A11yRole::Heading);
-        assert_eq!(nodes[0].level, 1);
-        assert!(nodes[1].text.contains("漢字（かんじ）"));
-        assert!(nodes.iter().any(|n| n.role == A11yRole::ListItem));
-        assert!(nodes
-            .iter()
-            .any(|n| n.role == A11yRole::Image && n.text == "図の説明"));
+        let tree = accessibility_tree(&book, 0).expect("chapter 0");
+        let heading = tree.root().children().next().expect("heading");
+        assert_eq!(heading.role(), A11yRole::Heading);
+        assert_eq!(heading.heading_level(), Some(1));
+        let ruby = tree.nodes().find(|n| n.role() == A11yRole::Ruby).unwrap();
+        assert_eq!((ruby.text(), ruby.reading()), ("漢字", Some("かんじ")));
+        assert!(tree.nodes().any(|n| n.role() == A11yRole::ListItem));
+        assert!(tree
+            .nodes()
+            .any(|n| n.role() == A11yRole::Image && n.label() == Some("図の説明")));
     }
 
     #[test]
     fn an_hr_is_a_separator_node_that_holds_no_text() {
         let book = book("<html><body><p>前</p><hr/><p>後</p></body></html>");
-        let nodes = accessibility_tree(&book, 0);
-        let roles: Vec<A11yRole> = nodes.iter().map(|n| n.role).collect();
+        let tree = accessibility_tree(&book, 0).expect("chapter 0");
+        let nodes: Vec<_> = tree.root().children().collect();
+        let roles: Vec<A11yRole> = nodes.iter().map(|n| n.role()).collect();
         assert_eq!(
             roles,
             [
@@ -900,12 +727,13 @@ mod tests {
             ]
         );
         // 罫線は字を持たない。位置は、その後ろの本文が始まる所にある。
-        assert_eq!(nodes[1].text, "");
+        assert_eq!(nodes[1].text(), "");
+        let range = nodes[1].range().range();
         assert_eq!(
-            (nodes[1].range.range().start(), nodes[1].range.range().end()),
+            (range.start(), range.end()),
             (CharOffset::new(2), CharOffset::new(2))
         );
-        assert_eq!(nodes[2].range.range().start(), CharOffset::new(2));
+        assert_eq!(nodes[2].range().range().start(), CharOffset::new(2));
     }
 
     #[test]
@@ -953,9 +781,11 @@ mod tests {
         let book =
             book("<html><body><p>これは<ruby>漢字<rt>かんじ</rt></ruby>だ。</p></body></html>");
         let ruby = &ruby_readings(&book, 0)[0];
-        let nodes = accessibility_tree(&book, 0);
-        let spoken = format!("{}（{}）", ruby.base, ruby.reading);
-        assert!(nodes[0].text.contains(&spoken), "{:?}", nodes[0].text);
+        let tree = accessibility_tree(&book, 0).expect("chapter 0");
+        let node = tree.nodes().find(|n| n.role() == A11yRole::Ruby).unwrap();
+        assert_eq!(node.text(), ruby.base);
+        assert_eq!(node.reading(), Some(ruby.reading.as_str()));
+        assert_eq!(node.range(), ruby.range);
     }
 
     #[test]

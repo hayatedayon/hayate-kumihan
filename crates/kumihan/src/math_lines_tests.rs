@@ -914,12 +914,21 @@ fn the_accessibility_tree_reads_formulas() {
         alt(block),
         alt(&format!("{block} style=\"display: none\"")),
     );
-    let nodes = crate::assist::accessibility_tree(&book(&body), 0);
-    let texts: Vec<&str> = nodes.iter().map(|n| n.text.as_str()).collect();
-    assert_eq!(texts, ["a", "b後", "前c", "前甲後", "甲", "前後"]);
-    for node in &nodes[..5] {
-        let length = node.range.range().len();
-        assert_eq!(length, node.text.chars().count(), "{node:?}");
+    // 本だけの木は CSS を見ないので、`display: none` の式も入る。
+    let tree = crate::assist::accessibility_tree(&book(&body), 0).expect("chapter 0");
+    let paragraphs: Vec<_> = tree
+        .root()
+        .children()
+        .filter(|n| n.role() == crate::assist::A11yRole::Paragraph)
+        .collect();
+    let texts: Vec<String> = paragraphs
+        .iter()
+        .map(|p| p.descendants().map(|n| n.text()).collect())
+        .collect();
+    assert_eq!(texts, ["a", "b後", "前c", "前甲後", "甲", "甲", "前z後"]);
+    for (node, text) in paragraphs.iter().zip(&texts) {
+        let length = node.range().range().len();
+        assert_eq!(length, text.chars().count(), "{node:?}");
     }
 }
 

@@ -838,19 +838,122 @@ WritingMode | enum | { Vertical, Horizontal }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 assist | mod | 
-assist::A11yNode | struct [non_exhaustive] | { role: A11yRole, level: usize, text: String, range: ChapterRange, epub_types: Vec<String> }
-    traits: Clone, Debug, PartialEq, StructuralPartialEq
+assist::A11yCell | struct | {  ..private }
+    traits: Clone, Copy, Debug
     auto: Send, Sync, Unpin
-assist::A11yRole | enum [non_exhaustive] | { Heading, Paragraph, ListItem, BlockQuote, TableCell, TableHeader, Figure, Image, Caption, Note, Separator }
+    .row:fn(self: Self) -> usize
+    .column:fn(self: Self) -> usize
+    .row_span:fn(self: Self) -> usize
+    .column_span:fn(self: Self) -> usize
+    .row_headers:fn(self: Self) -> impl Iterator
+    .column_headers:fn(self: Self) -> impl Iterator
+assist::A11yDirection | enum [non_exhaustive] | { LeftToRight, RightToLeft, TopToBottom }
+    traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+assist::A11yNode | struct | {  ..private }
+    traits: Clone, Copy, Debug, Eq, PartialEq
+    auto: Send, Sync, Unpin
+    .index:fn(self: Self) -> usize
+    .id:fn(self: Self) -> A11yNodeId
+    .role:fn(self: Self) -> A11yRole
+    .parent:fn(self: Self) -> Option<Self>
+    .depth:fn(self: Self) -> usize
+    .children:fn(self: Self) -> impl Iterator
+    .descendants:fn(self: Self) -> impl Iterator
+    .prev_sibling:fn(self: Self) -> Option<Self>
+    .next_sibling:fn(self: Self) -> Option<Self>
+    .range:fn(self: Self) -> ChapterRange
+    .text:fn(self: Self) -> &'a str
+    .label:fn(self: Self) -> Option<&'a str>
+    .description:fn(self: Self) -> Option<&'a str>
+    .language:fn(self: Self) -> Option<&'a str>
+    .heading_level:fn(self: Self) -> Option<u8>
+    .list_depth:fn(self: Self) -> Option<u8>
+    .row_index:fn(self: Self) -> Option<usize>
+    .link:fn(self: Self) -> Option<&'a str>
+    .reading:fn(self: Self) -> Option<&'a str>
+    .media_source:fn(self: Self) -> Option<&'a str>
+    .math_markup:fn(self: Self) -> Option<&'a str>
+    .styles:fn(self: Self) -> A11yStyles
+    .direction:fn(self: Self) -> A11yDirection
+    .visible_text:fn(self: Self) -> A11yText<'a>
+    .set_position:fn(self: Self) -> Option<A11ySetPosition>
+    .ordinal:fn(self: Self) -> Option<i64>
+    .table:fn(self: Self) -> Option<A11yTable<'a>>
+    .cell:fn(self: Self) -> Option<A11yCell<'a>>
+    .element_name:fn(self: Self) -> Option<&'a str>
+    .element_id:fn(self: Self) -> Option<&'a str>
+    .epub_types:fn(self: Self) -> impl Iterator
+    .aria_role:fn(self: Self) -> Option<&'a str>
+assist::A11yNodeId | struct | (_)
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .get:fn(self: Self) -> u64
+assist::A11yRole | enum [non_exhaustive] | { Document, Section, Heading, Paragraph, BlockQuote, Preformatted, List, ListItem, DescriptionList, Term, Definition, Table, Row, Cell, ColumnHeader, RowHeader, Caption, Figure, FigureCaption, Image, Math, Separator, Note, PageBreak, Group, Audio, Video, Text, Link, NoteRef, Ruby, LineBreak }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+assist::A11ySetPosition | struct | {  ..private }
+    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .index:fn(self: Self) -> usize
+    .size:fn(self: Self) -> usize
+assist::A11yStyles | struct | (_)
+    traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .is_emphasis:fn(self: Self) -> bool
+    .is_strong:fn(self: Self) -> bool
+    .is_marked:fn(self: Self) -> bool
+    .is_deleted:fn(self: Self) -> bool
+    .is_inserted:fn(self: Self) -> bool
+    .is_code:fn(self: Self) -> bool
+    .is_subscript:fn(self: Self) -> bool
+    .is_superscript:fn(self: Self) -> bool
+    .is_abbreviation:fn(self: Self) -> bool
+    .is_italic:fn(self: Self) -> bool
+    .is_bold:fn(self: Self) -> bool
+    .is_underlined:fn(self: Self) -> bool
+    .is_citation:fn(self: Self) -> bool
+    .is_definition:fn(self: Self) -> bool
+    .is_quotation:fn(self: Self) -> bool
+assist::A11yTable | struct | {  ..private }
+    traits: Clone, Copy, Debug
+    auto: Send, Sync, Unpin
+    .rows:fn(self: Self) -> usize
+    .columns:fn(self: Self) -> usize
+    .column_headers:fn(self: Self) -> impl Iterator
+    .row_headers:fn(self: Self) -> impl Iterator
+    .cell_at:fn(self: Self, row: usize, column: usize) -> Option<A11yNode<'a>>
+assist::A11yText | struct | {  ..private }
+    traits: Debug, Display
+    auto: Send, Sync, Unpin
+    .pieces:fn(self: &Self) -> impl Iterator+?
+    .len:fn(self: &Self, unit: A11yTextUnit) -> usize
+    .is_empty:fn(self: &Self) -> bool
+    .position_at:fn(self: &Self, offset: usize, unit: A11yTextUnit) -> Option<BookPosition>
+    .offset_of:fn(self: &Self, at: BookPosition, unit: A11yTextUnit) -> Option<usize>
+assist::A11yTextUnit | enum [non_exhaustive] | { Char, Utf16, Utf8 }
+    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+assist::A11yTree | struct | {  ..private }
+    traits: Debug
+    auto: Send, Sync, Unpin
+    .chapter_index:fn(self: &Self) -> usize
+    .len:fn(self: &Self) -> usize
+    .root:fn(self: &Self) -> A11yNode<'_>
+    .node:fn(self: &Self, index: usize) -> Option<A11yNode<'_>>
+    .nodes:fn(self: &Self) -> impl Iterator
+    .by_id:fn(self: &Self, id: A11yNodeId) -> Option<A11yNode<'_>>
+    .by_element_id:fn(self: &Self, id: &str) -> Option<A11yNode<'_>>
+    .node_at:fn(self: &Self, at: BookPosition) -> Option<A11yNode<'_>>
+    .nodes_in:fn(self: &Self, range: ChapterRange) -> impl Iterator
+    .is_truncated:fn(self: &Self) -> bool
 assist::DictionaryLookup | struct [non_exhaustive] | { range: ChapterRange, word: String, lemma_candidates: Vec<String>, before: String, after: String }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 assist::RubyReading | struct [non_exhaustive] | { range: ChapterRange, base: String, reading: String }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-assist::accessibility_tree | function | fn(book: &Book, chapter_index: usize) -> Vec<A11yNode>
+assist::accessibility_tree | function | fn(book: &Book, chapter_index: usize) -> Option<A11yTree>
 assist::dictionary_lookup | function | fn(book: &Book, position: BookPosition, context_chars: usize) -> Option<DictionaryLookup>
 assist::hit_context | function | fn(book: &Book, hit: &SearchHit, context_chars: usize) -> Option<(String, String, String)>
 assist::ruby_readings | function | fn(book: &Book, chapter_index: usize) -> Vec<RubyReading>

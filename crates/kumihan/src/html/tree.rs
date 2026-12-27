@@ -569,13 +569,33 @@ fn resolve_ns<'a>(
 /// they are looked up as ranges of the parent's child list, with the same caps as before
 /// (64 for previous / next siblings and children, 128 for descendants and following,
 /// 256 pending when walking descendants), so selector matching cannot turn quadratic.
+/// 読み上げの木が要素から読む属性。`class`・`style` などは持たずに、確保を減らす。
+const READING_ATTRS: &[&str] = &[
+    "alt",
+    "aria-hidden",
+    "aria-label",
+    "dir",
+    "headers",
+    "hidden",
+    "id",
+    "lang",
+    "reversed",
+    "role",
+    "scope",
+    "src",
+    "start",
+    "title",
+    "value",
+    "xml:lang",
+];
+
 pub(super) fn element_tree(
     xhtml: &str,
     rel: crate::css::SelectorRelations,
+    reading_only: bool,
     interner: &mut Interner,
     foreign: &OnceCell<CloseTags>,
 ) -> Arc<ElemTree> {
-    const MAX_META_NODES: usize = 200_000;
     let mut nodes: Vec<TreeNode> = Vec::new();
     let mut has_text: Vec<bool> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
@@ -658,8 +678,12 @@ pub(super) fn element_tree(
                 resolve_ns(pre, &decls, &ns_frames, &root_decls)
                     .map(|uri| (k.clone(), uri.to_string()))
             })
-            .take(32)
+            .take(if reading_only { 0 } else { 32 })
             .collect();
+        let mut attrs = attrs;
+        if reading_only {
+            attrs.retain(|(k, _)| READING_ATTRS.contains(&k.as_str()));
+        }
         let attr_data = if namespace.is_none() && attr_namespaces.is_empty() && attrs.is_empty() {
             None
         } else if attr_namespaces.is_empty()

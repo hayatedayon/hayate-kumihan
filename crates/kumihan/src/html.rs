@@ -119,6 +119,10 @@ pub(crate) const MAX_ATTR_VALUE_BYTES: usize = 8192;
 /// selector matching), and the open-element stack grows with the depth, so
 /// unbounded depth is a CPU amplifier proportional to depth × blocks.
 pub(crate) const MAX_ELEMENT_DEPTH: usize = 256;
+/// 1 つのタグから読む属性の数の上限。
+pub(crate) const MAX_ATTRIBUTES: usize = 32;
+/// 属性と兄弟の関係を持つ要素の数の上限。
+pub(crate) const MAX_META_NODES: usize = 200_000;
 
 /// 中身を持たない要素。要素のスタックに積まない。
 pub(crate) const VOID_ELEMENTS: &[&str] = &[

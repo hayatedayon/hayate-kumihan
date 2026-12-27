@@ -108,6 +108,7 @@ fn the_main_types_are_send_and_sync() {
     assert::<hayate_kumihan::SearchHit>();
     assert::<hayate_kumihan::assist::RubyReading>();
     assert::<hayate_kumihan::assist::A11yNode>();
+    assert::<hayate_kumihan::assist::A11yTree>();
     assert::<hayate_kumihan::assist::DictionaryLookup>();
     assert::<hayate_kumihan::reading::DictionaryContext>();
     assert::<hayate_kumihan::contents::BookLink>();
