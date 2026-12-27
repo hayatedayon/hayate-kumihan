@@ -109,15 +109,13 @@ struct Sg {
     x_advance: f32,
 }
 
-/// 語。
-struct Word {
-    glyphs: Vec<Sg>,
-}
-
 /// 同じ水準の字の続きを整形した区間。
 struct Span {
     level: unicode_bidi::Level,
-    words: Vec<Word>,
+    /// 区間の字形。語ごとに確保せず、1 本に続けて持つ。
+    glyphs: Vec<Sg>,
+    /// 語ごとの `glyphs` の範囲。並びが語の順。
+    words: Vec<std::ops::Range<usize>>,
 }
 
 impl Span {
@@ -125,8 +123,8 @@ impl Span {
     /// 区間は語の並びを逆にする。
     fn mirror_for_line(&mut self, line_rtl: bool) {
         if line_rtl {
-            for word in &mut self.words {
-                reverse_clusters(&mut word.glyphs);
+            for word in &self.words {
+                reverse_clusters(&mut self.glyphs[word.clone()]);
             }
         }
         if line_rtl != self.level.is_rtl() {
@@ -163,9 +161,9 @@ fn marks_after_base(glyphs: &mut [Sg], size: f32) {
 }
 
 /// 区間の語の字形を、見た目の順（語の並びの順）のまま `out` に足す。
-fn push_visual(words: &[Word], size: f32, out: &mut Vec<RawGlyph>) {
-    for word in words {
-        for sg in &word.glyphs {
+fn push_visual(span: &Span, size: f32, out: &mut Vec<RawGlyph>) {
+    for word in &span.words {
+        for sg in &span.glyphs[word.clone()] {
             let mut glyph = sg.glyph.clone();
             glyph.w = size.mul_add(sg.x_advance, 0.0);
             out.push(glyph);
@@ -251,6 +249,8 @@ pub(super) struct NativeShaper {
     work: BlankWork,
     /// この章の整形の覚え。
     cache: ShapeCache,
+    /// 前の語の字形を受けた入れ物（中身は空）。覚えから答えるときに使い回す。
+    spare: Vec<Sg>,
     /// 語の整形で使い回す入れ物（中身は語ごとに作り直す）。
     scripts: Vec<Script>,
     tried: Vec<ID>,
@@ -394,6 +394,7 @@ impl NativeShaper {
             #[cfg(test)]
             work: BlankWork::default(),
             cache: ShapeCache::default(),
+            spare: Vec::new(),
             scripts: Vec::new(),
             tried: Vec::new(),
             features: Vec::new(),
@@ -647,8 +648,8 @@ impl NativeShaper {
         let mut x = 0.0f32;
         if stretch_tabs {
             for span in &mut spans {
-                for word in &mut span.words {
-                    for sg in &mut word.glyphs {
+                for word in &span.words {
+                    for sg in &mut span.glyphs[word.clone()] {
                         if line.get(sg.glyph.start..sg.glyph.end) == Some("\t") {
                             let tab_x_advance = f32::from(TAB_WIDTH) * sg.x_advance;
                             let tab_stop = ((x / tab_x_advance).floor() + 1.0) * tab_x_advance;
@@ -664,14 +665,15 @@ impl NativeShaper {
             // 逆にする。
             for span in &spans {
                 for word in &span.words {
-                    push_logical(&word.glyphs, span.level.is_rtl(), spec.size, out);
+                    let glyphs = &span.glyphs[word.clone()];
+                    push_logical(glyphs, span.level.is_rtl(), spec.size, out);
                 }
             }
             return;
         }
         // 区間が 1 つなら、並べ替えるものが無い。
         if let [span] = spans.as_slice() {
-            push_visual(&span.words, spec.size, out);
+            push_visual(span, spec.size, out);
             return;
         }
         // 区間（空でないもの）を L2 の規則で並べ替え、行が右から左なら逆の順に出す。
@@ -684,7 +686,7 @@ impl NativeShaper {
             order.reverse();
         }
         for position in order {
-            push_visual(&spans[ranges[position]].words, spec.size, out);
+            push_visual(&spans[ranges[position]], spec.size, out);
         }
     }
 
@@ -698,7 +700,8 @@ impl NativeShaper {
         spec: &Spec<'_>,
     ) -> Span {
         let span = &line[span_range.clone()];
-        let mut words: Vec<Word> = Vec::new();
+        let mut glyphs: Vec<Sg> = Vec::new();
+        let mut words = Vec::new();
         let mut start_word = 0;
         for (end_lb, _) in unicode_linebreak::linebreaks(span) {
             if spec.stop.is_some_and(super::RunShared::cancelled) {
@@ -720,33 +723,44 @@ impl NativeShaper {
             }
             if start_word < start_lb {
                 let range = span_range.start + start_word..span_range.start + start_lb;
-                words.push(Word {
-                    glyphs: self.shape_word(fs, line, range, level.is_rtl(), spec),
-                });
+                let word = self.shape_word(fs, line, range, level.is_rtl(), spec);
+                self.add_word(word, &mut glyphs, &mut words);
             }
             if start_lb < end_lb {
                 for (i, c) in span[start_lb..end_lb].char_indices() {
                     let from = span_range.start + start_lb + i;
-                    words.push(Word {
-                        glyphs: self.shape_word(
-                            fs,
-                            line,
-                            from..from + c.len_utf8(),
-                            level.is_rtl(),
-                            spec,
-                        ),
-                    });
+                    let range = from..from + c.len_utf8();
+                    let word = self.shape_word(fs, line, range, level.is_rtl(), spec);
+                    self.add_word(word, &mut glyphs, &mut words);
                 }
             }
             start_word = end_lb;
         }
-        for word in &mut words {
-            for sg in &mut word.glyphs {
+        for word in &words {
+            let word = &mut glyphs[word.clone()];
+            for sg in word.iter_mut() {
                 sg.glyph.span_level = SpanLevel(level);
             }
-            marks_after_base(&mut word.glyphs, spec.size);
+            marks_after_base(word, spec.size);
         }
-        Span { level, words }
+        Span {
+            level,
+            glyphs,
+            words,
+        }
+    }
+
+    /// 整形した語を区間の末尾に足し、空いた入れ物を次の語の整形に回す。
+    fn add_word(
+        &mut self,
+        mut word: Vec<Sg>,
+        glyphs: &mut Vec<Sg>,
+        words: &mut Vec<std::ops::Range<usize>>,
+    ) {
+        let from = glyphs.len();
+        glyphs.append(&mut word);
+        words.push(from..glyphs.len());
+        self.spare = word;
     }
 
     /// 約物 2 つの間の切れ目で、その 2 文字が合字になるか、文脈によって別の字形になるか。
@@ -862,8 +876,14 @@ impl NativeShaper {
                     cache.hits += 1;
                 }
                 let units = cache.units[units].iter().copied();
-                let (glyphs, missing) =
-                    glyphs_of(units, face, part.start..part.end, part.rtl, spec);
+                let (glyphs, missing) = glyphs_of(
+                    units,
+                    face,
+                    part.start..part.end,
+                    part.rtl,
+                    spec,
+                    std::mem::take(&mut self.spare),
+                );
                 return (glyphs, missing, Outcome::Shaped);
             }
             return shape_face(face, part, spec, features, (stopped, allowed), None);
@@ -1511,6 +1531,7 @@ fn glyphs_of(
     run: std::ops::Range<usize>,
     rtl: bool,
     spec: &Spec<'_>,
+    mut glyphs: Vec<Sg>,
 ) -> (Vec<Sg>, Vec<usize>) {
     let (start_run, end_run) = (run.start, run.end);
     let fake_italic =
@@ -1521,7 +1542,8 @@ fn glyphs_of(
         GlyphFlags::empty()
     };
     let mut missing = Vec::new();
-    let mut glyphs: Vec<Sg> = Vec::with_capacity(units.len());
+    glyphs.clear();
+    glyphs.reserve(units.len());
     for unit in units {
         let start = start_run + unit.cluster as usize;
         let glyph_id = unit.glyph;
@@ -1664,6 +1686,7 @@ fn shape_face(
         start_run..end_run,
         rtl,
         spec,
+        Vec::new(),
     );
     // 次の語で使い回す。大きくなりすぎた入れ物は持ち続けない。入れ物の容量は `harfrust` から読めないが、
     // 容量は、入れた字の数と出た字形の数の大きいほうより小さくならないので、その大きいほうで決める
