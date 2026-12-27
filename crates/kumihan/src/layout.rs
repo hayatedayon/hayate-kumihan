@@ -10632,12 +10632,28 @@ fn chapter_segments(
                             (style, run)
                         })
                         .collect();
-                    let mut base_glyphs = Vec::new();
+                    // 要素ごとに整形する親の字は、本文と同じく境の約物を詰める。
+                    let mut joined = Vec::new();
+                    let mut base_tail = None;
+                    let mut done = 0;
                     for (part, look) in split_by_base_runs(runs, base_runs) {
                         let (style, run) = look.map_or((&style, &run), |i| {
                             let (style, run) = &looks[i];
                             (style, run)
                         });
+                        // 改行をはさむ 2 字は組にしない。
+                        let end = part.offset + part.text.chars().count();
+                        if ruby_runs
+                            .breaks()
+                            .iter()
+                            .any(|b| (done..=part.offset).contains(&b.0))
+                        {
+                            base_tail = None;
+                        }
+                        done = end;
+                        if style.display_none {
+                            continue;
+                        }
                         let changes_length =
                             style.text_transform != crate::css::TextTransform::None;
                         let at = *char_offset + before.at(part.offset) as usize;
@@ -10655,8 +10671,37 @@ fn chapter_segments(
                                 glyphs.iter_mut().for_each(place);
                             };
                         }
-                        base_glyphs.append(&mut glyphs);
+                        let from = joined.len();
+                        joined.extend(glyphs.into_iter().map(Item::Glyph));
+                        let elem = look.map_or(ctx.elem, |i| base_runs[i].ctx.elem);
+                        seam.join(
+                            &mut base_tail,
+                            shaper,
+                            &mut joined,
+                            from,
+                            elem,
+                            seams::Trim::of(run, vertical),
+                            false,
+                            |id| {
+                                let style = resolve_cached(
+                                    &mut style_cache,
+                                    elems,
+                                    css,
+                                    resolve_ctx,
+                                    &root_default,
+                                    id,
+                                );
+                                seams::has_inline_edge(&style, vertical)
+                            },
+                        );
                     }
+                    let mut base_glyphs: Vec<Glyph> = joined
+                        .into_iter()
+                        .filter_map(|item| match item {
+                            Item::Glyph(g) => Some(g),
+                            _ => None,
+                        })
+                        .collect();
                     let marks = elems.ruby_marks(ctx.elem);
                     if (has_before || has_after) && !marks.is_empty() {
                         for (rt_side, glyphs) in [(false, &mut base_glyphs), (true, &mut rt_glyphs)]
@@ -13635,14 +13680,52 @@ fn settle_ruby_hang(items: &mut [Item]) {
     }
 }
 
+/// 親の字の上げ下げのうち、読みの側へいちばん寄った字の分（`vertical-align`。上げる向きが正）。
+fn ruby_lift(base: &[Glyph], left: bool) -> f32 {
+    let shifts = base.iter().map(|g| g.baseline_shift() * g.font_size);
+    let lift = if left {
+        shifts.reduce(f32::min)
+    } else {
+        shifts.reduce(f32::max)
+    };
+    lift.unwrap_or(0.0)
+}
+
+/// 読みのある側。圏点は読みの外に置く。
+struct ReadingSide {
+    left: bool,
+    /// 親の字の端から読みの外の端まで。読みが無ければ 0。
+    depth: f32,
+    lift: f32,
+}
+
+impl ReadingSide {
+    fn new(rt: &[Glyph], left: bool, base_size: f32, lift: f32) -> Self {
+        let depth = rt
+            .first()
+            .map_or(0.0, |g| g.font_size + decoration_gap(base_size));
+        ReadingSide { left, depth, lift }
+    }
+
+    /// 親の字 `g` の圏点が、読みを越えるために空ける幅。
+    fn clear(&self, g: &Glyph) -> f32 {
+        if g.emphasis_under() != self.left || self.depth == 0.0 {
+            return 0.0;
+        }
+        let beyond = self.lift - g.baseline_shift() * g.font_size;
+        self.depth + if self.left { -beyond } else { beyond }
+    }
+}
+
 /// Place a 圏点 mark right of the base glyph (vertical) — the same
 /// side as ruby, per Japanese typesetting convention.
-fn emit_emphasis_vertical(page: &mut Page, g: &Glyph, x_center: f32, y: f32) {
+/// `clear` は、字と圏点の間に空ける幅（同じ側の読み）。
+fn emit_emphasis_vertical(page: &mut Page, g: &Glyph, x_center: f32, y: f32, clear: f32) {
     if let Some(mark) = g.emphasis() {
         let mx = if g.emphasis_under() {
-            x_center - g.font_size / 2.0 - mark.font_size - 2.0
+            x_center - g.font_size / 2.0 - mark.font_size - 2.0 - clear
         } else {
-            x_center + g.font_size / 2.0 + 2.0
+            x_center + g.font_size / 2.0 + 2.0 + clear
         };
         let my = y + (g.advance - mark.advance) / 2.0;
         page.items.push(mark_placement(
@@ -13657,13 +13740,13 @@ fn emit_emphasis_vertical(page: &mut Page, g: &Glyph, x_center: f32, y: f32) {
 }
 
 /// Place a 圏点 mark above the base glyph (horizontal).
-fn emit_emphasis_horizontal(page: &mut Page, g: &Glyph, x: f32, gy: f32) {
+fn emit_emphasis_horizontal(page: &mut Page, g: &Glyph, x: f32, gy: f32, clear: f32) {
     if let Some(mark) = g.emphasis() {
         let mx = x + (g.advance - mark.advance) / 2.0;
         let my = if g.emphasis_under() {
-            gy + g.font_size + 1.0
+            gy + g.font_size + 1.0 + clear
         } else {
-            gy - mark.font_size - 1.0
+            gy - mark.font_size - 1.0 - clear
         };
         page.items.push(mark_placement(
             g,
@@ -13987,7 +14070,7 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
                 let cell_x = x_center - g.font_size / 2.0 + g.baseline_shift() * g.font_size;
                 decorate(page, g, cell_x, y, g.font_size, g.advance, true);
                 links.note(page, g, cell_x, y, g.font_size, g.advance);
-                emit_emphasis_vertical(page, g, cell_x + g.font_size / 2.0, y);
+                emit_emphasis_vertical(page, g, cell_x + g.font_size / 2.0, y, 0.0);
                 ink.push(
                     page,
                     placement(
@@ -14016,31 +14099,22 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
                 let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
                 let (pad_before, pad_after) = ruby_padding(span, rt_total, *hang);
                 y += pad_before;
+                let rt_size = rt.first().map(|g| g.font_size).unwrap_or(0.0);
+                // 読みは、上げ下げした親の字の外側に付ける。
+                let lift = ruby_lift(base, *left);
+                let outside = ReadingSide::new(rt, *left, base_size, lift);
                 let mut by = y;
                 for g in base {
-                    decorate(
-                        page,
-                        g,
-                        x_center - g.font_size / 2.0,
-                        by,
-                        g.font_size,
-                        g.advance,
-                        true,
-                    );
-                    links.note(
-                        page,
-                        g,
-                        x_center - g.font_size / 2.0,
-                        by,
-                        g.font_size,
-                        g.advance,
-                    );
-                    emit_emphasis_vertical(page, g, x_center, by);
+                    let shift = g.baseline_shift() * g.font_size;
+                    let cell_x = x_center - g.font_size / 2.0 + shift;
+                    decorate(page, g, cell_x, by, g.font_size, g.advance, true);
+                    links.note(page, g, cell_x, by, g.font_size, g.advance);
+                    emit_emphasis_vertical(page, g, x_center + shift, by, outside.clear(g));
                     ink.push(
                         page,
                         placement(
                             g,
-                            x_center - g.font_size / 2.0,
+                            cell_x,
                             by,
                             g.font_size,
                             g.advance,
@@ -14052,12 +14126,12 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
                 let count = ruby_count(rt);
                 let step = ruby_step(span, rt_total, count);
                 let start_y = y + (span - step * count.max(1) as f32) / 2.0;
-                let rt_size = rt.first().map(|g| g.font_size).unwrap_or(0.0);
-                let rt_x = if *left {
-                    x_center - base_size / 2.0 - decoration_gap(base_size) - rt_size
-                } else {
-                    x_center + base_size / 2.0 + decoration_gap(base_size)
-                };
+                let rt_x = lift
+                    + if *left {
+                        x_center - base_size / 2.0 - decoration_gap(base_size) - rt_size
+                    } else {
+                        x_center + base_size / 2.0 + decoration_gap(base_size)
+                    };
                 for (g, gy) in rt.iter().zip(ruby_positions(rt, start_y, step)) {
                     ink.push(
                         page,
@@ -14092,7 +14166,7 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
                     let cell_x = x_center - g.font_size / 2.0 + g.baseline_shift() * g.font_size;
                     decorate(page, g, cell_x, y, g.font_size, g.advance, true);
                     links.note(page, g, cell_x, y, g.font_size, g.advance);
-                    emit_emphasis_vertical(page, g, cell_x + g.font_size / 2.0, y);
+                    emit_emphasis_vertical(page, g, cell_x + g.font_size / 2.0, y, 0.0);
                     ink.push(page, placement(g, cell_x, y, g.font_size, g.advance, true));
                     y += g.advance;
                 }
@@ -14506,7 +14580,7 @@ fn place_row(
                 let gy = y_top + pitch - g.font_size - under - g.baseline_shift() * g.font_size;
                 decorate(page, g, x, gy, g.advance, g.font_size, false);
                 links.note(page, g, x, gy, g.advance, g.font_size);
-                emit_emphasis_horizontal(page, g, x, gy);
+                emit_emphasis_horizontal(page, g, x, gy, 0.0);
                 ink.push(page, placement(g, x, gy, g.advance, g.font_size, false));
                 x += g.advance;
                 if g.ch == ' ' && !g.annotation {
@@ -14526,14 +14600,19 @@ fn place_row(
                 let (pad_before, pad_after) = ruby_padding(span, rt_total, *hang);
                 x += pad_before;
                 let gy = y_top + pitch - base_size - under;
+                let rt_size = rt.first().map(|g| g.font_size).unwrap_or(0.0);
+                let lift = ruby_lift(base, *left);
+                let outside = ReadingSide::new(rt, *left, base_size, lift);
                 let mut bx = x;
                 for g in base {
-                    decorate(page, g, bx, gy, g.advance, g.font_size, false);
-                    links.note(page, g, bx, gy, g.advance, g.font_size);
-                    ink.push(page, placement(g, bx, gy, g.advance, g.font_size, false));
+                    let own =
+                        y_top + pitch - g.font_size - under - g.baseline_shift() * g.font_size;
+                    decorate(page, g, bx, own, g.advance, g.font_size, false);
+                    links.note(page, g, bx, own, g.advance, g.font_size);
+                    emit_emphasis_horizontal(page, g, bx, own, outside.clear(g));
+                    ink.push(page, placement(g, bx, own, g.advance, g.font_size, false));
                     bx += g.advance;
                 }
-                let rt_size = rt.first().map(|g| g.font_size).unwrap_or(0.0);
                 let count = ruby_count(rt);
                 let step = ruby_step(span, rt_total, count);
                 let start_x = x + (span - step * count.max(1) as f32) / 2.0;
@@ -14541,7 +14620,7 @@ fn place_row(
                     gy + base_size + decoration_gap(base_size)
                 } else {
                     gy - rt_size - decoration_gap(base_size)
-                };
+                } - lift;
                 for (g, gx) in rt.iter().zip(ruby_positions(rt, start_x, step)) {
                     ink.push(page, placement(g, gx, ry, g.advance, g.font_size, false));
                 }
@@ -14563,7 +14642,7 @@ fn place_row(
                     let gy = y_top + pitch - g.font_size - under - g.baseline_shift() * g.font_size;
                     decorate(page, g, x, gy, g.advance, g.font_size, false);
                     links.note(page, g, x, gy, g.advance, g.font_size);
-                    emit_emphasis_horizontal(page, g, x, gy);
+                    emit_emphasis_horizontal(page, g, x, gy, 0.0);
                     ink.push(page, placement(g, x, gy, g.advance, g.font_size, false));
                     x += g.advance;
                 }

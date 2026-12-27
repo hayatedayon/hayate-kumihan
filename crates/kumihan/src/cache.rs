@@ -563,6 +563,9 @@ impl PaginationCache {
     /// reading,
     /// when a `br` inside the base of a ruby began to break the line where it is
     /// written,
+    /// when `display: none`, `vertical-align` and `text-emphasis` began to apply
+    /// to the base of a ruby with a reading, and punctuation there began to be
+    /// trimmed across elements,
     /// when the white space directly inside tables stopped being text and the
     /// white space at the end of a table cell stopped counting towards the width of
     /// its column,
