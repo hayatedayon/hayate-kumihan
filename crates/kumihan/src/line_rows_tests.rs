@@ -362,6 +362,88 @@ fn the_length_of_a_band_takes_what_sticks_out_below_its_last_line() {
 }
 
 #[test]
+fn what_stuck_out_on_a_page_does_not_lengthen_the_band_after_a_table() {
+    // 下の傍点のある段落、ページをまたぐ表、短い段落、強制の改ページの順。
+    let css = "p { line-height: 1; margin: 0 } td { padding: 0 } \
+               .u { -webkit-text-emphasis: dot; text-emphasis-position: under } \
+               .next { page-break-before: always }";
+    let body = format!(
+        "{}<table>{}</table><p>う</p><p class=\"next\">え</p>",
+        "<p class=\"u\">あ</p>".repeat(6),
+        "<tr><td>い</td></tr>".repeat(4),
+    );
+    let low = LayoutSettings {
+        page_height: 200.0,
+        margin: Some(0.0),
+        ..settings()
+    };
+    let pages = lay_out(css, &body, low);
+    assert!(pages.len() >= 3, "{}", pages.len());
+    // 強制の改ページの前のページ。表の続きと短い段落がある。
+    let page = &pages[pages.len() - 2];
+    let last = page.lines().last().unwrap().rect();
+    let end = last.y + last.height - page.content_rect().y;
+    assert!(
+        (page.flow_used - end).abs() < 0.01,
+        "{} {end}",
+        page.flow_used
+    );
+}
+
+/// 注記の分の高さが行の送りより高い、`Base` の設定。
+fn low_base(page_height: f32) -> LayoutSettings {
+    LayoutSettings {
+        page_height,
+        margin: Some(0.0),
+        line_pitch: Some(20.0),
+        line_pitch_mode: LinePitchMode::Base,
+        ..settings()
+    }
+}
+
+#[test]
+fn widows_count_the_room_the_readings_take_under_a_low_base_pitch() {
+    // 3 行のうち 2 行しか入らないので、残りを 1 行にしないために段落ごと次のページへ送る。
+    let body = format!(
+        "<p>あ</p><p>{}</p>",
+        ["<ruby>漢<rt>かん</rt></ruby>"; 3].join("<br/>")
+    );
+    let pages = lay_out("p { margin: 0 }", &body, low_base(100.0));
+    let lines: Vec<usize> = pages.iter().map(|p| p.lines().len()).collect();
+    assert_eq!(lines, [1, 3]);
+}
+
+#[test]
+fn columns_count_the_room_the_readings_take_under_a_low_base_pitch() {
+    let body = format!(
+        "<p>{}</p>",
+        ["<ruby>漢<rt>かん</rt></ruby>"; 16].join("<br/>")
+    );
+    let css = "body { column-count: 2 } p { margin: 0 }";
+    let pages = lay_out(css, &body, low_base(100.0));
+    // ルビは行の上の余白に出るので、行の箱で確かめる。
+    for line in pages.iter().flat_map(|p| p.lines()) {
+        assert!(line.rect().y + line.rect().height <= 100.01, "{line:?}");
+    }
+}
+
+#[test]
+fn a_caret_on_a_turned_page_is_as_tall_as_its_letters() {
+    let css = "p { line-height: 12px; margin: 0 } body { direction: rtl }";
+    let pages = lay_out(css, "<p>\u{5d0}\u{5d1}</p>", settings());
+    let caret = pages[0].caret_rect(pages[0].range().start()).unwrap();
+    assert!(caret.height >= 20.0 - 0.01, "{caret:?}");
+}
+
+/// 段の高さに合わせて配った結果、同じ比の違う大きさのブロックも、それぞれの高さを保つ。
+#[test]
+fn blocks_of_one_ratio_keep_their_own_heights_in_a_column_group() {
+    let css = "body { column-count: 2; line-height: 1.5 } p { margin: 0 } .b { font-size: 2em }";
+    let body = r#"<p class="b">あ<br/>い</p><p>う<br/>え</p>"#;
+    assert_rows(css, body, settings(), &[60.0, 60.0, 30.0, 30.0]);
+}
+
+#[test]
 fn a_tall_formula_on_tight_lines_stays_on_its_page() {
     let formula = r#"<math xmlns="http://www.w3.org/1998/Math/MathML"><mfrac><mi>a</mi><mfrac><mi>b</mi><mi>c</mi></mfrac></mfrac></math>"#;
     let body = format!("<p>あ{formula}い</p>").repeat(30);

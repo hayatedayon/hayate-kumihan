@@ -7950,7 +7950,11 @@ fn chapter_segments(
                         && settings.line_pitch_mode == LinePitchMode::Base);
                 let notes = if wants_notes { note_floor(items) } else { 0.0 };
                 segments.push(Segment::Text {
-                    inline_heights: std::mem::take(&mut shaper.line_heights_seen),
+                    inline_heights: {
+                        let seen = std::mem::take(&mut shaper.line_heights_seen);
+                        debug_assert!(seen || items.iter().all(no_line_height), "印の無い指定");
+                        seen
+                    },
                     items: std::mem::take(items),
                     align: flow_align(&block_style, vertical),
                     chapter,
@@ -11192,6 +11196,11 @@ impl Strut {
         }
     }
 
+    /// どの行も `pitch` の行の送りか。行の数だけで入る量を数えられる。
+    fn even(&self, pitch: f32) -> bool {
+        self.scale == 0.0 && self.notes <= pitch
+    }
+
     /// 本文の流れのブロック。指定の無い見出しは行の送りの倍数に切り上げる。
     fn flow(
         pitch: f32,
@@ -11292,6 +11301,13 @@ fn item_heights(item: &Item, each: &mut dyn FnMut(f32, f32)) -> f32 {
     0.0
 }
 
+/// 項目のどの字も、行内の `line-height` を持たないか。
+fn no_line_height(item: &Item) -> bool {
+    let mut none = true;
+    item_heights(item, &mut |_, own| none &= own == 0.0);
+    none
+}
+
 /// 1 行の高さの量。
 #[derive(Debug, Clone, Copy)]
 struct LineMetrics {
@@ -11327,6 +11343,7 @@ impl LineMetrics {
     }
 
     /// ページや段（`cross` 高）より高い行は、その高さに抑える。
+    /// 引いた後の厚みにはみ出しを足し直すと、使う長さは引く量によらず、字と注記の範囲と字の下の余りになる。
     fn fit(&mut self, line: &mut Line, cross: f32) {
         if self.advance <= cross {
             return;
@@ -12686,11 +12703,12 @@ fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings:
             },
         ));
         if let Some(finished) = pages.last_mut() {
-            finished.flow_used = *cursor;
+            finished.flow_used = cursor.max(finished.flow_used);
         }
     } else {
         // 項目の無いページは次のページに使うので、字の無い行を持ち越さない。
         page.lines.clear();
+        page.flow_used = 0.0;
     }
     *cursor = 0.0;
 }
@@ -13774,7 +13792,17 @@ fn merge_multicol_segments(segments: Vec<Segment>) -> Vec<Segment> {
             ) = (segment, out.last_mut())
             {
                 *prev_inline |= inline_heights;
-                if height.map(BlockHeight::key) != prev_height.map(BlockHeight::key) {
+                // 数の指定の比が同じなら、字が自分の値を持たなくても同じ高さになる。
+                let same_ratio = matches!(
+                    (height, *prev_height),
+                    (Some(a), Some(b)) if a.ratio > 0.0 && a.ratio == b.ratio
+                );
+                if same_ratio {
+                    *prev_height =
+                        prev_height
+                            .zip(height)
+                            .map(|(a, b)| if a.line <= b.line { a } else { b });
+                } else if height.map(BlockHeight::key) != prev_height.map(BlockHeight::key) {
                     // 支柱は 1 つなので低い方にして、高い方のブロックの字には自分の指定を持たせる。
                     keep_line_height(prev_items, *prev_height);
                     keep_line_height(&mut items, height);
@@ -15499,8 +15527,6 @@ fn layout_chapters_inner(
     // (right edge for vertical, top for horizontal). Columns/rows
     // advance by their own width, so heading lines get more room.
     let mut cursor = 0.0f32;
-    // いまのページで、行の下（縦組みは左）へ出た字の終わり。帯をつなぐ長さに入れる。
-    let mut tail_end = 0.0f32;
     let mut text_w = geo.content_width();
     let mut text_h = geo.content_height();
     let mut lines_per_page;
@@ -15550,7 +15576,6 @@ fn layout_chapters_inner(
         // 改ページ。1 つの区間が何ページにもなるので、上限はここでも見て、届いたら残りを組まない。
         macro_rules! new_page {
             () => {{
-                cursor = cursor.max(std::mem::take(&mut tail_end));
                 push_page(&mut pages, &mut page, &mut cursor, settings);
                 // float は置いたページにだけある。位置は次のページで 0 から数え直す。
                 floats.clear();
@@ -16719,7 +16744,7 @@ fn layout_chapters_inner(
                         );
                     // float の横の短い行と、見出しの後の切り所は、実際に流すのと同じ長さで
                     // 行を分けて数える。
-                    let (total, fitting) = if floats.is_empty() && !after_kept && strut.scale == 0.0
+                    let (total, fitting) = if floats.is_empty() && !after_kept && strut.even(pitch)
                     {
                         let lines = break_lines_styled(
                             items,
@@ -16891,7 +16916,7 @@ fn layout_chapters_inner(
                             metrics
                         })
                         .collect();
-                    let uneven = strut.scale > 0.0;
+                    let uneven = !strut.even(pitch);
                     let heights: Vec<(f32, f32, f32)> = if uneven {
                         measured
                             .iter()
@@ -17440,7 +17465,8 @@ fn layout_chapters_inner(
                             }
                         }
                         cursor += advance + fit.extra;
-                        tail_end = tail_end.max(cursor + over_tail);
+                        // 最後の行の下へのはみ出し。`push_page` が帯の長さに数える。
+                        page.flow_used = page.flow_used.max(cursor + over_tail);
                         placed += 1;
                     }
                     cursor += pad_ce;
@@ -17717,6 +17743,8 @@ fn layout_chapters_inner(
         run.state.note_cut(LayoutCeiling::Pages(page_ceiling));
     }
     if !page.items.is_empty() || pages.is_empty() {
+        // 章の最後のページの帯の長さは、読む側が決める。
+        page.flow_used = 0.0;
         pages.push(page);
     }
     drop_paint_marks(&mut pages);
