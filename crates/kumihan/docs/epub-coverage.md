@@ -137,7 +137,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | text-transform、small-caps | 対応済み | 小文字を縮小した大文字で組む（all-small-caps含む） |
 | white-space、word-break、hyphens | 対応済み | `hyphens: none` の本は語を分けず、`manual` の本はソフトハイフンの位置だけで分ける。`auto` の本は、設定 `LayoutSettings::hyphenation` が `Off` でなければ、綴りから推測した位置でも分ける。指定の無い本は、この設定が `Auto`（既定）のときだけ、綴りから推測した位置でも分ける。`pre` は改行で行を分け、1 行より長い語を字の間で折り返し、最初の行に本文の字下げを掛けず、`break-spaces` は `pre-wrap` と同じに読む。本文の字（検索・読み上げ・文字位置が使う字）の空白は、CSS に関わらず `white-space: normal` の画面と同じで、空きになる改行とタブの並びは空白 1 つ、和字どうしの改行と行頭・行末の空白は本文に無い。`pre`・`listing`・`textarea` の要素の中は、改行もタブも書いたとおりの 1 字（CR と LF の組は改行 1 字）で、タブは画面では `tab-size` の位置まで送る。`Book::from_text` と `Engine::layout_text` も、渡した文字列の字を同じように本文に持つ。CSS だけで `white-space: pre` にした段落は、画面では行頭の空白とタブを CSS のとおりに描くが、本文では `normal` と同じ（行頭の空白は無く、改行とタブは空白 1 つ）なので、写し取ると書いたとおりにはならない |
 | vertical-align（super/sub） | 対応済み | sup/subのUA既定含む |
-| list-style-type | 対応済み | 十進・英字・ローマ・漢数字・かな等 |
+| list-style-type | 対応済み | 十進・英字・ローマ・漢数字・かな等。番号は `ol` ごとに数え、`start`・`reversed`・`type`・`li value`・`li type` に従う。横組みでは番号と黒丸の印の後ろに空白を 1 つ置く（縦組みは空けない） |
 | page-break / break-before/after/inside | 対応済み | inside avoidは可能な範囲 |
 | direction: rtl | 対応済み | text-alignのstart/endを反転して配置 |
 | min/max-width/height、width/height | 対応済み | 表・画像 |
@@ -226,7 +226,7 @@ EPUB CSSプロファイルと電子書籍で使われるCSSを棚卸しし、
 | flex/grid細部（align-content、place-items、grid-area、grid-template-areas、auto-flow dense/column、明示配置） | 対応済み | |
 | 表（table-layout、border-collapse/spacing、caption-side、empty-cells） | 対応済み | |
 | @page（margin・マージンボックス）、@namespace、@property、@layer、@container、@scope | 対応済み | @page四辺marginを辺別に適用し、設定の余白があればそちらを使う（名前付き@page・`page:`指定・:firstに対応し、:left・:rightは`first_page_side`を指定したときだけ当てる。:blankは未適用）。@layerは宣言順・無名層・入れ子・!important反転まで、@scopeはルート/リミット/近接度まで、CSSネスト（&・暗黙子孫・入れ子at規則）に対応。@containerサイズはページ箱で評価（要素箱ではない）、style()クエリは継承カスタムプロパティで評価 |
-| list-style（position・image）、ruby-align、accent/caret-color、text-underline-offset | 対応済み | list-style-imageはインライン画像マーカー（読めなければ記号）。文字列マーカー・symbols()にも対応 |
+| list-style（position・image）、ruby-align、accent/caret-color、text-underline-offset | 対応済み | list-style-imageはインライン画像マーカー（読めなければ記号）で、`ul`・`ol` の指定を項目が継ぐ。文字列マーカー・symbols()にも対応 |
 | EPUB CSSプロファイル別名・論理プロパティ | 対応済み | `-epub-`等の接頭辞を正規化（-epub-text-orientation等）。inline-size/block-size・border-inline/block・float/clear: inline-start/endを書き方向で解決。text-emphasis詳細（記号・色・位置）・full-width変換・column-span/rule・hyphenate-character/limit-chars・break recto/verso（白ページ挿入）に対応。break: columnの段内適用は未対応 |
 | @keyframes / アニメーション | 対象外 | 対応しない方針。静止状態で表示 |
 | 外部接続を要する値（外部url取得） | 対象外 | ネットワーク通信をしない設計。内部参照のみ解決 |

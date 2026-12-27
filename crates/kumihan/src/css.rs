@@ -3252,6 +3252,11 @@ impl StyleSheet {
                 }
             }
         }
+        if pseudo.is_none() {
+            if let Some(elem) = path.last() {
+                presentational_hints(elem, &mut matched);
+            }
+        }
         if matched.len() > 1 {
             matched.sort_by_key(|a| (a.0, a.1, a.2, a.3, a.4));
         }
@@ -3486,6 +3491,14 @@ impl StyleSheet {
         }
         style.flags.set_scheme(scheme);
         style.flags.set_mentions_scheme(from_inline);
+        // 一覧の要素は、外側の一覧の印の形を継がない（ブラウザーの既定のスタイルと同じ）。
+        if pseudo.is_none()
+            && path
+                .last()
+                .is_some_and(|e| matches!(e.tag.as_ref(), "ol" | "ul" | "menu"))
+        {
+            style.list_style_type = None;
+        }
         style.custom_properties = custom;
         // 本が向きを CSS 以外で決めているときも、論理の指定が設定の向きの辺に当たるようにする。
         if let Some(vertical) = ctx.setting_vertical {
@@ -3986,6 +3999,43 @@ type MatchedDecl<'a> = (
     bool,
 );
 
+/// HTML の見た目の属性を、CSS より弱い宣言にする（HTML の規格の Rendering の章）。本の宣言の
+/// 一番下に置くので、UA の宣言と利用者の `!important` でない宣言には勝ち、本のスタイルシートと
+/// `style` 属性のどの宣言にも負ける。
+fn presentational_hints<'a>(elem: &ElemRef, matched: &mut Vec<MatchedDecl<'a>>) {
+    let mut push = |property: &'static str, value: Cow<'a, str>| {
+        matched.push((
+            tier::BOOK,
+            i64::MIN,
+            (0, 0, 0),
+            usize::MAX,
+            0,
+            Cow::Borrowed(property),
+            value,
+            false,
+        ));
+    };
+    let tag = elem.tag.as_str();
+    if matches!(tag, "ol" | "ul" | "li") {
+        if let Some(kind) = elem.attr("type") {
+            let value = match kind {
+                "1" => "decimal",
+                "a" => "lower-alpha",
+                "A" => "upper-alpha",
+                "i" => "lower-roman",
+                "I" => "upper-roman",
+                _ => ["disc", "circle", "square", "none"]
+                    .into_iter()
+                    .find(|name| kind.eq_ignore_ascii_case(name))
+                    .unwrap_or_default(),
+            };
+            if !value.is_empty() {
+                push("list-style-type", Cow::Borrowed(value));
+            }
+        }
+    }
+}
+
 impl DeclEnv<'_> {
     /// 論理の寸法と辺を読む向きが縦か。
     fn is_vertical(&self) -> bool {
@@ -4137,6 +4187,7 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         border_collapse: parent.border_collapse,
         border_spacing: parent.border_spacing,
         list_style_position: parent.list_style_position,
+        list_style_image: parent.list_style_image.clone(),
         ruby_align: parent.ruby_align,
         ..ComputedStyle::default()
     }

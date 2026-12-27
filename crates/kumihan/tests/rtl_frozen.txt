@@ -498,17 +498,17 @@ page vertical=false a0e5123e26c7ea6f
 ϛνζξ, τζνξ
 (cba) 321.
 == rtl-list 360
-page vertical=false 795628ae3ec9510d
+page vertical=false 5b41442b5f49bc4d
 ・αθδ
 ・ϛϝκκξ
-1.ϛνζϛ
-2.αϙβτ
+1. ϛνζϛ
+2. αϙβτ
 == rtl-list 180
-page vertical=false 00871f76a538f6f1
+page vertical=false 8438428a64850879
 ・αθδ
 ・ϛϝκκξ
-1.ϛνζϛ
-2.αϙβτ
+1. ϛνζϛ
+2. αϙβτ
 == rtl-table 360
 page vertical=false aa7a563d4c704a99
 αθδ|ϛϝκκξ

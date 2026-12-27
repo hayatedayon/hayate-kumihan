@@ -56,6 +56,8 @@ mod ceilings_tests;
 mod color_scheme_tests;
 #[cfg(test)]
 mod column_rule_tests;
+#[cfg(test)]
+mod common_css_tests;
 mod east_asian_width;
 #[cfg(test)]
 mod element_language_tests;
@@ -73,6 +75,9 @@ mod image_decode;
 mod latin_body_tests;
 #[cfg(test)]
 mod latin_font_tests;
+#[cfg(test)]
+mod list_marker_tests;
+mod list_numbers;
 mod math;
 mod math_dict;
 #[cfg(test)]
@@ -3312,49 +3317,9 @@ fn apply_text_transform<'a>(text: &'a str, style: &ComputedStyle) -> std::borrow
     }
 }
 
-/// Marker text for one list item under `list-style-type`.
-/// Ordered counters advance even when the marker is suppressed
-/// only for `none` (CSS still counts, it just does not paint).
-fn list_marker(style: Option<&str>, in_ol: bool, counter: &mut usize) -> String {
-    fn alpha(mut n: usize, upper: bool) -> String {
-        let mut out = String::new();
-        while n > 0 {
-            n -= 1;
-            let c = (b'a' + (n % 26) as u8) as char;
-            out.push(if upper { c.to_ascii_uppercase() } else { c });
-            n /= 26;
-        }
-        out.chars().rev().collect()
-    }
-    fn roman(mut n: usize, upper: bool) -> String {
-        let table = [
-            (1000, "m"),
-            (900, "cm"),
-            (500, "d"),
-            (400, "cd"),
-            (100, "c"),
-            (90, "xc"),
-            (50, "l"),
-            (40, "xl"),
-            (10, "x"),
-            (9, "ix"),
-            (5, "v"),
-            (4, "iv"),
-            (1, "i"),
-        ];
-        let mut out = String::new();
-        for (value, numeral) in table {
-            while n >= value {
-                out.push_str(numeral);
-                n -= value;
-            }
-        }
-        if upper {
-            out.to_ascii_uppercase()
-        } else {
-            out
-        }
-    }
+/// `list-style-type` の下の、項目 1 つの印。`ordered` は、番号の付く一覧（`ol`）の項目か。
+/// `number` は項目の番号。
+fn list_marker(style: Option<&str>, ordered: bool, number: i64) -> String {
     fn cjk(n: usize) -> String {
         const DIGITS: [&str; 10] = ["〇", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
         if n == 0 {
@@ -3379,11 +3344,18 @@ fn list_marker(style: Option<&str>, in_ol: bool, counter: &mut usize) -> String 
         }
         n.to_string()
     }
+    let counted = |style: &str| crate::css::format_counter_named(number, style, None);
+    let kana = |table: &str| {
+        let count = table.chars().count() as i64;
+        table
+            .chars()
+            .nth((number - 1).rem_euclid(count) as usize)
+            .map_or_else(String::new, |c| format!("{c}、"))
+    };
     // String markers and symbols() cycle through their glyphs.
     if let Some(raw) = style {
         let raw = raw.trim();
         if raw.starts_with(['"', '\'']) {
-            *counter += 1;
             return crate::css::unquote_pub(raw);
         }
         if raw.to_ascii_lowercase().starts_with("symbols(") {
@@ -3396,65 +3368,30 @@ fn list_marker(style: Option<&str>, in_ol: bool, counter: &mut usize) -> String 
             .map(|t| crate::css::unquote_pub(&t))
             .collect();
             if !glyphs.is_empty() {
-                *counter += 1;
-                return glyphs[(*counter - 1) % glyphs.len()].clone();
+                return glyphs[(number - 1).rem_euclid(glyphs.len() as i64) as usize].clone();
             }
         }
     }
     match style {
-        Some("none") => {
-            if in_ol {
-                *counter += 1;
-            }
-            String::new()
-        }
+        Some("none") => String::new(),
         Some("disc") => "•".to_string(),
         Some("circle") => "○".to_string(),
         Some("square") => "■".to_string(),
-        Some("decimal") | Some("decimal-leading-zero") => {
-            *counter += 1;
-            if style == Some("decimal-leading-zero") {
-                format!("{:02}.", *counter)
-            } else {
-                format!("{}.", *counter)
-            }
-        }
-        Some("lower-alpha") | Some("lower-latin") => {
-            *counter += 1;
-            format!("{}.", alpha(*counter, false))
-        }
-        Some("upper-alpha") | Some("upper-latin") => {
-            *counter += 1;
-            format!("{}.", alpha(*counter, true))
-        }
-        Some("lower-roman") => {
-            *counter += 1;
-            format!("{}.", roman(*counter, false))
-        }
-        Some("upper-roman") => {
-            *counter += 1;
-            format!("{}.", roman(*counter, true))
-        }
-        Some("cjk-ideographic") | Some("cjk-decimal") => {
-            *counter += 1;
-            format!("{}、", cjk(*counter))
-        }
-        Some("hiragana") => {
-            *counter += 1;
-            const KANA: &str = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん";
-            let c = KANA.chars().nth((*counter - 1) % 46).unwrap_or('あ');
-            format!("{c}、")
-        }
-        Some("katakana") => {
-            *counter += 1;
-            const KANA: &str = "アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲン";
-            let c = KANA.chars().nth((*counter - 1) % 46).unwrap_or('ア');
-            format!("{c}、")
-        }
-        _ if in_ol => {
-            *counter += 1;
-            format!("{}.", *counter)
-        }
+        Some(
+            name @ ("decimal" | "decimal-leading-zero" | "lower-alpha" | "lower-latin"
+            | "upper-alpha" | "upper-latin" | "lower-roman" | "upper-roman"),
+        ) => format!("{}.", counted(name)),
+        Some("cjk-ideographic") | Some("cjk-decimal") => match usize::try_from(number) {
+            Ok(n) => format!("{}、", cjk(n)),
+            Err(_) => format!("{number}、"),
+        },
+        Some("hiragana") => kana(
+            "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん",
+        ),
+        Some("katakana") => kana(
+            "アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲン",
+        ),
+        _ if ordered => format!("{number}."),
         _ => "・".to_string(),
     }
 }
@@ -5556,7 +5493,8 @@ fn apply_inline_counters(
 }
 
 fn apply_counters(style: &ComputedStyle, counters: &mut HashMap<String, Vec<i64>>) {
-    for (name, value) in &style.counter_reset {
+    // `list-item` は、一覧ごとに `list_numbers` が数える。
+    for (name, value) in style.counter_reset.iter().filter(|(n, _)| n != "list-item") {
         counters
             .entry(name.clone())
             .or_default()
@@ -5567,13 +5505,17 @@ fn apply_counters(style: &ComputedStyle, counters: &mut HashMap<String, Vec<i64>
             }
         }
     }
-    for (name, value) in &style.counter_set {
+    for (name, value) in style.counter_set.iter().filter(|(n, _)| n != "list-item") {
         let stack = counters.entry(name.clone()).or_insert_with(|| vec![0]);
         if let Some(last) = stack.last_mut() {
             *last = i64::from(*value);
         }
     }
-    for (name, delta) in &style.counter_increment {
+    for (name, delta) in style
+        .counter_increment
+        .iter()
+        .filter(|(n, _)| n != "list-item")
+    {
         let stack = counters.entry(name.clone()).or_insert_with(|| vec![0]);
         if let Some(last) = stack.last_mut() {
             *last += i64::from(*delta);
@@ -7374,7 +7316,7 @@ fn chapter_segments(
     // 背景を外した `html` と `body` のスタイル（元のスタイルと組）。ブロックごとに写さない。
     let mut without_background: [Option<(std::rc::Rc<ComputedStyle>, std::rc::Rc<ComputedStyle>)>;
         2] = [None, None];
-    let mut ol_counter = 0usize;
+    let mut list_numbers = list_numbers::ListNumbers::default();
     let mut prev_container_key: Option<String> = None;
     // CSS counters: name -> stack of values (nested scopes).
     let mut counters: HashMap<String, Vec<i64>> = HashMap::new();
@@ -7403,6 +7345,13 @@ fn chapter_segments(
             &block_rows,
             &block_refs,
         );
+        // 一覧の項目の番号。隠れた項目も、位置を数えるためにここで見る。
+        let item_numbers = if block_refs.iter().any(|e| e.tag == "li") {
+            let styles: Vec<&ComputedStyle> = chain.iter().map(|(_, st)| &**st).collect();
+            list_numbers.number(&block_rows, &block_refs, &styles)
+        } else {
+            Vec::new()
+        };
         // 経路の値が決まる節の番号（スタイルの木の節は、経路の値が等しければ同じ）。
         let block_node = chain.last().map_or(u32::MAX, |(id, _)| *id);
         let block_style = match chain.last() {
@@ -7484,6 +7433,11 @@ fn chapter_segments(
                 apply_counters(st, &mut counters);
             }
         }
+        if item_numbers.is_empty() {
+            counters.remove("list-item");
+        } else {
+            counters.insert("list-item".to_string(), item_numbers.clone());
+        }
         // A deferred bottom caption flushes when the table ends.
         if block.tag != "tr" && block.tag != "caption" && !deferred_caption.is_empty() {
             segments.append(&mut deferred_caption);
@@ -7505,9 +7459,6 @@ fn chapter_segments(
             // first line starts before the wrapped lines.
             items.push(Item::Indent(indent));
         }
-        if block.tag != "li" {
-            ol_counter = 0;
-        }
         // 行頭の印の項目の数。
         let mut marker_items = 0;
         if block.tag == "li" && block_style.display != Display::Contents {
@@ -7525,7 +7476,16 @@ fn chapter_segments(
             };
             let effective: &ComputedStyle = marker_style.as_deref().unwrap_or(block_style.as_ref());
             let run = RunStyle::from_computed(effective, settings, font_aliases);
-            let in_ol = block_chain.any(|e| e.tag == "ol");
+            let ordered = block_refs
+                .iter()
+                .rev()
+                .find(|e| matches!(e.tag.as_ref(), "ol" | "ul" | "menu"))
+                .is_some_and(|e| e.tag == "ol");
+            let number = item_numbers.last().copied().unwrap_or(1);
+            // 読めない絵の印は、`list-style-type` の印に戻る。
+            let marker_image = block_style.list_style_image.as_deref().and_then(|url| {
+                resolve_image_url(url, !block_style.images.as_stored(), book, image_cache)
+            });
             let marker = if let Some(content) = &effective.content {
                 if content != "normal" && content != "none" {
                     generated_content(
@@ -7540,16 +7500,12 @@ fn chapter_segments(
                 } else {
                     String::new()
                 }
-            } else if block_style.list_style_image.is_some() {
-                // Resolved below as an inline image item; the
-                // bullet is only the fallback when the image
-                // cannot be decoded.
-                "\u{2022} ".to_string()
+            } else if marker_image.is_some() {
+                String::new()
             } else if let Some(name) = block_style.list_style_type.as_deref() {
                 if css.counter_styles.contains_key(name) {
-                    ol_counter += 1;
                     let rendered = crate::css::format_counter_named(
-                        ol_counter as i64,
+                        number,
                         name,
                         css.counter_styles.get(name),
                     );
@@ -7560,16 +7516,22 @@ fn chapter_segments(
                         .unwrap_or_else(|| ". ".to_string());
                     format!("{rendered}{suffix}")
                 } else {
-                    list_marker(Some(name), in_ol, &mut ol_counter)
+                    list_marker(Some(name), ordered, number)
                 }
             } else {
-                list_marker(None, in_ol, &mut ol_counter)
+                list_marker(None, ordered, number)
             };
-            let marker_image = block_style.list_style_image.as_deref().and_then(|url| {
-                resolve_image_url(url, !block_style.images.as_stored(), book, image_cache)
-            });
             if let Some(image) = marker_image {
-                let size = block_style.font_size * 0.9;
+                // 高さは 0.9em、幅は絵の比から。横に長い絵は 2em に収める。縦書きでも絵は回さない。
+                let ratio = image.width() as f32 / image.height().max(1) as f32;
+                let mut height = block_style.font_size * 0.9;
+                let width = (height * ratio).min(block_style.font_size * 2.0);
+                height = height.min(width / ratio);
+                let (advance, cross) = if vertical {
+                    (height, width)
+                } else {
+                    (width, height)
+                };
                 let rendering = block_style.images.rendering();
                 let meta = (rendering != Default::default()).then(|| {
                     Box::new(ImageMeta {
@@ -7579,10 +7541,10 @@ fn chapter_segments(
                 });
                 items.push(Item::InlineImage {
                     image,
-                    width: size,
-                    height: size,
-                    advance: size * 1.2,
-                    cross: size,
+                    width,
+                    height,
+                    advance: advance + block_style.font_size * 0.18,
+                    cross,
                     hidden: block_style.visibility_hidden,
                     lift: None,
                     meta,
@@ -7596,6 +7558,16 @@ fn chapter_segments(
                 }
                 items.push(item);
             } else {
+                // 番号と黒丸の印は、横組みでは後ろを空ける。本が字で指定した印には足さない。
+                let written = effective.content.is_some()
+                    || block_style.list_style_type.as_deref().is_some_and(|t| {
+                        let t = t.trim_start();
+                        t.starts_with(['"', '\'']) || t.starts_with("symbols(")
+                    });
+                let mut marker = marker;
+                if !vertical && !written && marker.ends_with(['.', '•', '○', '■']) {
+                    marker.push(' ');
+                }
                 for mut g in shaper.shape(&marker, block_style.font_size, vertical, &run, 0) {
                     g.annotation = true;
                     items.push(Item::Glyph(g));
@@ -10781,7 +10753,7 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Vec<f32>,
                 let spaces = line
                     .items
                     .iter()
-                    .filter(|i| matches!(i, Item::Glyph(g) if g.ch == ' '))
+                    .filter(|i| matches!(i, Item::Glyph(g) if g.ch == ' ' && !g.annotation))
                     .count();
                 let cap = line_max_font(line).max(1.0);
                 let (space_gap, rest) = if spaces > 0 {
@@ -10796,7 +10768,24 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Vec<f32>,
                 // punctuation.
                 let mut gaps = vec![0.0; line.items.len()];
                 let mut allowed: Vec<usize> = Vec::new();
-                for i in 1..line.items.len() {
+                // 行の頭の一覧の印と、その後ろは空けない。印の前には字下げが並ぶことがある。
+                let is_marker = |item: &Item| {
+                    matches!(item, Item::Glyph(g) if g.annotation)
+                        || matches!(item, Item::InlineImage { lift: None, .. })
+                        || matches!(item, Item::Tcy { glyphs, .. }
+                            if glyphs.iter().all(|g| g.annotation))
+                };
+                let head = line
+                    .items
+                    .iter()
+                    .take_while(|item| is_marker(item) || matches!(item, Item::Indent(_)))
+                    .count();
+                let marker = if line.items[..head].iter().any(is_marker) {
+                    head
+                } else {
+                    0
+                };
+                for i in marker + 1..line.items.len() {
                     let prev_open = tail_char(&line.items[..i]).is_some_and(end_prohibited);
                     let this_head = line.items[i]
                         .kinsoku_head_char()
@@ -11373,7 +11362,7 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
                     ),
                 );
                 y += g.advance;
-                if g.ch == ' ' {
+                if g.ch == ' ' && !g.annotation {
                     y += space_gap;
                 }
             }
@@ -11871,7 +11860,7 @@ fn place_row(
                 emit_emphasis_horizontal(page, g, x, gy);
                 ink.push(page, placement(g, x, gy, g.advance, g.font_size, false));
                 x += g.advance;
-                if g.ch == ' ' {
+                if g.ch == ' ' && !g.annotation {
                     x += space_gap;
                 }
             }
@@ -14704,10 +14693,12 @@ fn layout_chapters_inner(
             break;
         }
         debug_rss("before parse_blocks");
+        let mut relations = active_sheet.selector_relations();
+        relations.prev_siblings |= list_numbers::needs_siblings(chapter.xhtml);
         let (blocks, elems, chapter_anchors) = crate::html::parse_blocks_for_screen(
             chapter.xhtml,
             chapter.href,
-            active_sheet.selector_relations(),
+            relations,
             Some(crate::html::MediaTarget {
                 width: resolve_ctx.page_width,
                 height: resolve_ctx.page_height,
