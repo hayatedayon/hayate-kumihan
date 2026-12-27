@@ -346,3 +346,19 @@ fn a_reading_gives_no_link_of_the_other_page() {
     assert_eq!(link_on('き'), None);
     assert_eq!(link_on('け'), Some("http://example.com/b"));
 }
+
+#[test]
+fn a_mixed_spread_tells_the_range_of_each_of_its_pages() {
+    for (vertical, rtl) in WAYS {
+        let page = spread(vertical, rtl);
+        assert!(page.range().is_empty(), "{vertical} {rtl}");
+        let mut ranges = page.ranges();
+        ranges.sort_by_key(|r| r.chapter_index());
+        assert_eq!(ranges, [chars(0, 0, 3), chars(1, 0, 3)], "{vertical} {rtl}");
+        for (chapter, text) in TEXT {
+            for c in text {
+                assert_eq!(page.range_of(glyph(&page, c)), chars(chapter, 0, 3));
+            }
+        }
+    }
+}

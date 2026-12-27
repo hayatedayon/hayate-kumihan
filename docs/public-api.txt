@@ -687,6 +687,8 @@ Page | struct | {  ..private }
     .caret_rect_on:fn(self: &Self, line: &LineBox, at: BookPosition) -> Option<Rect>
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
     .chapter_of:fn(self: &Self, glyph: &GlyphPlacement) -> usize
+    .range_of:fn(self: &Self, glyph: &GlyphPlacement) -> ChapterRange
+    .ranges:fn(self: &Self) -> Vec<ChapterRange>
     .has_text:fn(self: &Self) -> bool
     .position_at_point:fn(self: &Self, x: f32, y: f32) -> Option<BookPosition>
     .char_at_point:fn(self: &Self, x: f32, y: f32) -> Option<ChapterRange>
@@ -1441,6 +1443,8 @@ display::Page | struct | {  ..private }
     .caret_rect_on:fn(self: &Self, line: &LineBox, at: BookPosition) -> Option<Rect>
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
     .chapter_of:fn(self: &Self, glyph: &GlyphPlacement) -> usize
+    .range_of:fn(self: &Self, glyph: &GlyphPlacement) -> ChapterRange
+    .ranges:fn(self: &Self) -> Vec<ChapterRange>
     .has_text:fn(self: &Self) -> bool
     .position_at_point:fn(self: &Self, x: f32, y: f32) -> Option<BookPosition>
     .char_at_point:fn(self: &Self, x: f32, y: f32) -> Option<ChapterRange>

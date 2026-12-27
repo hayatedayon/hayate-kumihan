@@ -1748,6 +1748,23 @@ fn the_generated_text_of_a_positioned_span_stays_in_its_box() {
     assert!((after.x - note.right()).abs() < 1.0, "{note:?} {after:?}");
 }
 
+/// 字のページは、1 章分の範囲を 1 つだけ持つ。
+#[test]
+fn a_single_typeset_page_has_one_range() {
+    let layout = typeset("", "<p>あい</p>");
+    let page = &layout.page;
+    assert_eq!(page.ranges(), [page.range()]);
+    let g = page
+        .items()
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::Glyph(g) => Some(g),
+            _ => None,
+        })
+        .expect("a glyph");
+    assert_eq!(page.range_of(g), page.range());
+}
+
 /// 紙の版面は改ページしないので、紙より長い本文と float があっても、紙の分だけを組んで終わる。
 #[test]
 fn a_long_text_beside_a_float_ends_on_one_sheet() {

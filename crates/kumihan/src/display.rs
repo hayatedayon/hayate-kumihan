@@ -96,6 +96,8 @@ pub(crate) struct SpreadPage {
     /// このページの字を読み進む向き。ページを回すときは一緒に回す。行の進む向きは、見開きで
     /// 1 つの [`Page::flow`] が持つ（当たりの判定と矩形は、行の進む向きを使わない）。
     pub(crate) inline: FlowDirection,
+    /// このページが出す本文の範囲。
+    pub(crate) text: TextRange,
 }
 
 impl fmt::Debug for Page {
@@ -801,6 +803,10 @@ impl Page {
     /// [`Page::has_text`]. A fixed-layout page shown as a picture has no
     /// place in the text, and its range is 0 to 0; a typeset one covers the
     /// whole text of its chapter.
+    ///
+    /// A spread composed from typeset pages of different chapters has no one
+    /// chapter, and its range is empty. Use [`ranges`](Page::ranges) or
+    /// [`range_of`](Page::range_of) there.
     pub fn range(&self) -> ChapterRange {
         ChapterRange::new(
             self.chapter_index,
@@ -1812,6 +1818,27 @@ impl Page {
             .map_or(self.chapter_index, |part| part.chapter)
     }
 
+    /// The range of text of the page a glyph comes from: that of
+    /// [`range`](Page::range), except on a spread composed from typeset pages
+    /// of different chapters, where it is the range of the glyph's own page.
+    pub fn range_of(&self, glyph: &GlyphPlacement) -> ChapterRange {
+        self.spread_page_of(glyph)
+            .map_or_else(|| self.range(), |p| ChapterRange::new(p.chapter, p.text))
+    }
+
+    /// The ranges of text the page shows: one for each typeset page of a
+    /// spread composed from pages of different chapters, and otherwise
+    /// [`range`](Page::range) alone.
+    pub fn ranges(&self) -> Vec<ChapterRange> {
+        if self.spread_pages.is_empty() {
+            return vec![self.range()];
+        }
+        self.spread_pages
+            .iter()
+            .map(|p| ChapterRange::new(p.chapter, p.text))
+            .collect()
+    }
+
     fn spread_page_of(&self, glyph: &GlyphPlacement) -> Option<&SpreadPage> {
         let index = usize::from(glyph.effects().spread_page.checked_sub(1)?);
         self.spread_pages.get(index)
@@ -1850,6 +1877,7 @@ impl Page {
         self.spread_pages.push(SpreadPage {
             chapter: other.chapter_index,
             inline: inline_flow(other.vertical, other.inline_reversed),
+            text: TextRange::new(other.char_start, other.char_end),
         });
         // 装飾は 1 つの区間の字で分け合っているので、印を付けた写しも分け合う。
         let mut marked: HashMap<*const DisplayEffects, Arc<DisplayEffects>> = HashMap::new();
