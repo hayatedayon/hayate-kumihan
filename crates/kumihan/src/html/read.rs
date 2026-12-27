@@ -45,10 +45,20 @@ pub(crate) fn trace_origins(xhtml: &str, chapter_href: &str) -> (String, Vec<Ori
 }
 
 pub(crate) fn plain_text_of_markup(xhtml: &str, href: &str) -> String {
+    plain_text_of_markup_limited(xhtml, href, None)
+}
+
+/// [`plain_text_of_markup`] のうち、先頭の字（`char::is_alphabetic`）`letters` 個までが要るときの読み。
+/// その数がたまった所で読むのをやめるので、返る本文は短いことがある。
+pub(crate) fn plain_text_of_markup_letters(xhtml: &str, href: &str, letters: usize) -> String {
+    plain_text_of_markup_limited(xhtml, href, Some(letters))
+}
+
+fn plain_text_of_markup_limited(xhtml: &str, href: &str, letters: Option<usize>) -> String {
     crate::book::guarded_default(|| {
         #[cfg(test)]
         fault::check("content");
-        parse_chapter_inner(
+        parse_chapter_limited(
             xhtml,
             href,
             ParseChapterOpts {
@@ -61,6 +71,8 @@ pub(crate) fn plain_text_of_markup(xhtml: &str, href: &str) -> String {
                 media: None,
                 mark_empty: false,
             },
+            None,
+            letters,
         )
         .plain_text
     })

@@ -73,10 +73,11 @@ fn sample(book: &Book) -> Result<Sample> {
         let head = &rest[..rest.floor_char_boundary(CHAPTER_BYTES)];
         // `<body` が無いときは、終わりまで探している。
         bytes += start.map_or(reach.len(), |start| start + head.len());
-        for c in crate::html::plain_text_of_markup(head, chapter.href())
+        let want = CHAPTER_LETTERS.min(SAMPLE_LETTERS - out.letters);
+        for c in crate::html::plain_text_of_markup_letters(head, chapter.href(), want)
             .chars()
             .filter(|c| c.is_alphabetic())
-            .take(CHAPTER_LETTERS.min(SAMPLE_LETTERS - out.letters))
+            .take(want)
         {
             out.letters += 1;
             out.cjk += usize::from(

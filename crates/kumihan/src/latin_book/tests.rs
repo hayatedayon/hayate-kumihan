@@ -217,3 +217,46 @@ fn the_sample_reads_a_limited_number_of_chapters() {
     let read = super::sample(&book(Some("en"), &[], empty)).unwrap();
     assert_eq!((read.chapters, read.letters), (super::MAX_CHAPTERS, 0));
 }
+
+#[test]
+fn the_sample_reads_only_as_far_as_the_letters_it_takes() {
+    let body = "<p>abcdefghij</p>".repeat(3_000);
+    let book = english(&body);
+    crate::html::take_scanned();
+    assert!(!super::mostly_cjk(&book).unwrap());
+    let work = crate::html::take_scanned();
+    // 1 章から取るのは 500 字で、本文は 5 万バイトある。
+    assert!(work < body.len() / 20, "{work} / {}", body.len());
+}
+
+#[test]
+fn stopping_early_takes_the_same_letters_wherever_the_chapter_is_cut() {
+    let xhtml = concat!(
+        "<?xml version=\"1.0\"?><html xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>t</title>",
+        "<style>p{}</style></head><body><h1>Ti&#x74;le</h1>\n<p>ab <em>cd</em>&amp;ef&#28450;gh</p>",
+        "<!-- note --><p>ij<![CDATA[kl<m>]]>no<br/></br>pq</p><pre>\nrs  t</pre>",
+        "<p><ruby>漢<rp>(</rp><rt>かん</rt><rp>)</rp>字<rt>じ</rt></ruby>uv<ruby>w<ruby>x<rt>y</rt></ruby></ruby></p>",
+        "<template><p>no</p></template><epub:switch><epub:case required-namespace=\"urn:x\">no</epub:case>",
+        "<epub:default>zz</epub:default></epub:switch><table><caption>ca</caption><tr><td>da</td></tr></table>",
+        "<math alttext=\"e\"><mi>f</mi></math><svg><text>g</text></svg><script>var h;</script>",
+        "<hr/><ul><li>li</li></ul><html lang=\"en\"><div>mm <img alt=\"n\" src=\"a.png\"/> oo</div>",
+        "</body></html>after<p>tail",
+    );
+    let letters = |text: String, n: usize| -> String {
+        text.chars().filter(|c| c.is_alphabetic()).take(n).collect()
+    };
+    let cuts = xhtml.char_indices().map(|(at, _)| at).chain([xhtml.len()]);
+    for cut in cuts {
+        let head = &xhtml[..cut];
+        let whole = crate::html::plain_text_of_markup(head, "c.xhtml");
+        let total = whole.chars().filter(|c| c.is_alphabetic()).count();
+        for n in 0..=total + 1 {
+            let short = crate::html::plain_text_of_markup_letters(head, "c.xhtml", n);
+            assert_eq!(
+                letters(short, n),
+                letters(whole.clone(), n),
+                "{n} 字、{head:?}"
+            );
+        }
+    }
+}

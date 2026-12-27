@@ -510,6 +510,19 @@ pub(crate) fn parse_chapter_traced(
     opts: ParseChapterOpts,
     trace: Option<&mut Vec<OriginRun>>,
 ) -> ParsedChapter {
+    parse_chapter_limited(xhtml, chapter_href, opts, trace, None)
+}
+
+/// [`parse_chapter_traced`] と同じ読み。`letters` があれば、本文の字（`char::is_alphabetic`）が
+/// その数たまった所で、ルビの外なら読むのをやめる。先頭からその数までの字は、全部読んだときと同じになる
+/// （本文の字は文書の順に足すだけで、後から消したり並べ替えたりしない）。
+pub(super) fn parse_chapter_limited(
+    xhtml: &str,
+    chapter_href: &str,
+    opts: ParseChapterOpts,
+    trace: Option<&mut Vec<OriginRun>>,
+    mut letters: Option<usize>,
+) -> ParsedChapter {
     #[cfg(test)]
     fault::check("content");
     // epub:switch branch selection, epub:trigger and
@@ -666,7 +679,16 @@ pub(crate) fn parse_chapter_traced(
     let mut lexer = Lexer::new(xhtml);
     let mut node_count = 0usize;
     let mut truncated = false;
-    while let Some(lexeme) = lexer.next_lexeme() {
+    // `letters` の数がたまって、残りを読まなかった。
+    let mut enough = false;
+    loop {
+        if letters == Some(0) && ruby.is_empty() && pending.is_empty() && skip_depth == 0 {
+            enough = true;
+            break;
+        }
+        let Some(lexeme) = lexer.next_lexeme() else {
+            break;
+        };
         node_count += 1;
         if node_count > MAX_CHAPTER_NODES {
             truncated = true;
@@ -745,6 +767,11 @@ pub(crate) fn parse_chapter_traced(
                     }
                 } else {
                     origins.append(blocks.len(), current.len(), &mut sources);
+                    // ここで数えない字（ルビの親文字や代わりの字）の分は、多めに読むだけになる。
+                    if let Some(left) = &mut letters {
+                        let found = text.chars().filter(|c| c.is_alphabetic()).count();
+                        *left = left.saturating_sub(found);
+                    }
                     current.push(Inline::Text {
                         plain: pre_mask(&stack),
                         text,
@@ -1626,6 +1653,7 @@ pub(crate) fn parse_chapter_traced(
     let mut rest = Cow::Borrowed(lexer.rest());
     let cut_off = root.is_open() && !rest.bytes().all(|b| b.is_ascii_whitespace());
     if !truncated
+        && !enough
         && skip_depth == 0
         && !parts.hidden()
         && (cut_off || !pending.is_empty() || rest.contains('<'))
