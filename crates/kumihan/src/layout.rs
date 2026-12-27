@@ -575,6 +575,8 @@ struct MathExtra {
     display: bool,
     /// 分けた独立した行の式の、行をそろえる枠の幅。分ける前は 0。
     measure: f32,
+    /// 親の `vertical-align` で式ごと上げる量（px。下げるときは負）。
+    lift: f32,
 }
 
 /// 式を分けられる所の種類。関係の記号を先に、二項の演算子、区切りの順に選ぶ。
@@ -9174,6 +9176,7 @@ fn chapter_segments(
                         &root_default,
                         ctx.elem,
                     );
+                    let lift = style.baseline_shift * style.font_size;
                     // `math` 要素の指定で読むのは、字の大きさ・色・字体・表示するかどうかだけ。
                     // 余白・枠・背景などは読まない。
                     let mut block_set = false;
@@ -9311,6 +9314,7 @@ fn chapter_segments(
                         Some(mut item) => {
                             if let Item::Math { glyphs, extra, .. } = &mut item {
                                 extra.fallback = plain;
+                                extra.lift = lift;
                                 // 字形は `alttext` の字と対応しないので、どれも全体を指す。区切りを
                                 // ページに分けると同じ範囲が 2 つのページに出るため、分けない。
                                 if described {
@@ -10308,6 +10312,7 @@ impl<'a> LineBreaker<'a> {
                         unshrunk: extra.unshrunk,
                         display: extra.display,
                         measure: extra.measure,
+                        lift: extra.lift,
                     }),
                     width: *width,
                     ascent: *ascent,
@@ -12114,6 +12119,8 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
                 sideways,
                 ..
             } => {
+                // 上げる向きは、縦組みでは右。
+                let x_center = x_center + extra.lift;
                 if *sideways {
                     // Box rotated 90° clockwise: box (u, v) maps
                     // to page (x_center + height/2 - v, y + u).
@@ -12303,13 +12310,14 @@ fn formula_fit(line: &Line, advance: f32, below: f32) -> RowFit {
     let mut need = 0.0f32;
     for item in &line.items {
         if let Item::Math {
+            extra,
             baseline_size,
             ascent,
             height,
             ..
         } = item
         {
-            let baseline = math_baseline(bottom, *baseline_size);
+            let baseline = math_baseline(bottom, *baseline_size) - extra.lift;
             need = need.max(baseline + (height - ascent) - advance - below);
             room = room.min(baseline - ascent);
         }
@@ -12391,10 +12399,11 @@ fn room_below(line: &Line, next: Option<(&Line, f32)>) -> f32 {
         .iter()
         .map(|item| match item {
             Item::Math {
+                extra,
                 baseline_size,
                 ascent,
                 ..
-            } => baseline_size * 0.2 + ascent,
+            } => baseline_size * 0.2 + ascent + extra.lift,
             _ => 0.0,
         })
         .fold(size, f32::max);
@@ -12596,7 +12605,7 @@ fn place_row(
                 ..
             } => {
                 // Baseline aligned with the surrounding text.
-                let baseline = y_top + math_baseline(pitch - under, *baseline_size);
+                let baseline = y_top + math_baseline(pitch - under, *baseline_size) - extra.lift;
                 for r in &extra.rects {
                     page.items.push(DisplayItem::Rect(RectPlacement {
                         rect: Rect {
@@ -14128,6 +14137,7 @@ fn split_math(mut item: Item, k: usize, room: f32) -> (Item, Option<Item>) {
             unshrunk: None,
             display: extra.display,
             measure: extra.measure,
+            lift: extra.lift,
         }),
         width: rest,
         ascent: *ascent,
@@ -19378,6 +19388,7 @@ mod glyph_tests {
                 unshrunk: None,
                 display: false,
                 measure: 0.0,
+                lift: 0.0,
             }),
             baseline_size: 21.0,
             width,

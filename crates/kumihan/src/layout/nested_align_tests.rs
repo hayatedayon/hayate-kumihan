@@ -249,3 +249,32 @@ fn an_inline_image_is_raised_with_its_parent() {
         assert!(mark * own > 0.0, "{vertical} {mark}");
     }
 }
+
+#[test]
+fn a_formula_is_raised_with_its_parent() {
+    let css = "sup.n, sub.n { vertical-align: baseline }";
+    // 3 つめは、縦組みで横倒しになる長さの式。
+    for mn in ["1", "123456"] {
+        for vertical in [false, true] {
+            let at = |body: &str| one(body, css, vertical).0;
+            for tag in ["sup", "sub"] {
+                // 同じ字の大きさの字が受ける上げ下げ。
+                let shift = at(&format!("<p>x<{tag}>1</{tag}></p>"))
+                    - at(&format!("<p>x<{tag} class='n'>1</{tag}></p>"));
+                assert_ne!(shift, 0.0);
+                for (open, close) in [("", ""), ("<span>", "</span>")] {
+                    let formula = |class: &str| {
+                        at(&format!(
+                            "<p>x<{tag}{class}>{open}<math><mn>{mn}</mn></math>{close}</{tag}></p>"
+                        ))
+                    };
+                    let moved = formula("") - formula(" class='n'");
+                    assert!(
+                        (moved - shift).abs() < 0.01,
+                        "{vertical} {tag} {open} {mn} {moved} {shift}"
+                    );
+                }
+            }
+        }
+    }
+}

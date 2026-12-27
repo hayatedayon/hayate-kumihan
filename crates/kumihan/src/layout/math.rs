@@ -3255,6 +3255,7 @@ pub(super) fn math_item(
             split: false,
             display: typesetter.breaking.block,
             measure: 0.0,
+            lift: 0.0,
             continues: false,
             described: false,
             whole_page,
