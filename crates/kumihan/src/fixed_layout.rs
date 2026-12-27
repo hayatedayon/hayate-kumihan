@@ -530,17 +530,19 @@ pub(crate) fn spread_page(
                     height: placement.height,
                 };
                 let rect = contain(whole, decoded_image.width(), decoded_image.height());
+                // 引き伸ばしと `image-rendering` の判定は、画像のスタイルを分け合う。
+                let style = std::cell::OnceCell::new();
                 // 本が `preserveAspectRatio="none"` で引き伸ばすと決めているページは、そのまま。
                 let rect = if rect != whole
                     && *page.stretched.stretched[scheme as usize]
-                        .get_or_init(|| stretches_image(book, page, scheme))
+                        .get_or_init(|| stretches_image(book, page, scheme, &style))
                 {
                     whole
                 } else {
                     rect
                 };
                 let rendering = *page.stretched.rendering[scheme as usize]
-                    .get_or_init(|| image_rendering_of(book, page, scheme));
+                    .get_or_init(|| image_rendering_of(book, page, scheme, &style));
                 items.push(DisplayItem::Image(ImagePlacement {
                     rect,
                     intrinsic_width: decoded_image.width(),
@@ -618,7 +620,12 @@ fn contain(whole: Rect, width: u32, height: u32) -> Rect {
 /// `object-fit` が `fill` のとき（CSS の初期値）。比が違うページだけで呼ぶので、ふつうの漫画は
 /// 文書もシートも解かない。
 #[cfg(feature = "epub")]
-fn stretches_image(book: &Book, page: &FixedLayoutPage, scheme: crate::ColorScheme) -> bool {
+fn stretches_image(
+    book: &Book,
+    page: &FixedLayoutPage,
+    scheme: crate::ColorScheme,
+    style: &std::cell::OnceCell<Option<ComputedStyle>>,
+) -> bool {
     #[cfg(test)]
     STRETCH_CHECKS.with(|n| n.set(n.get() + 1));
     let Some(chapter) = page.chapter_index.and_then(|i| book.chapter_ref(i)) else {
@@ -633,11 +640,12 @@ fn stretches_image(book: &Book, page: &FixedLayoutPage, scheme: crate::ColorSche
         Some(crate::epub::PageImageElement::Img { width, height }) => {
             let css = chapter.css().ok().flatten();
             let css: Option<&str> = css.map(|css| -> &str { css });
-            let sheet = StyleSheet::parse(css.unwrap_or(book.book_css()));
-            let style = image_style(&sheet, xhtml, chapter.href(), page, scheme);
+            let css = css.unwrap_or(book.book_css());
+            let style = style.get_or_init(|| image_style(css, xhtml, chapter.href(), page, scheme));
             let width = width || style.as_ref().is_some_and(|s| s.width.is_some());
             let height = height || style.as_ref().is_some_and(|s| s.height.is_some());
             let fill = style
+                .as_ref()
                 .and_then(|s| s.object_fit)
                 .is_none_or(|fit| fit == ObjectFit::Fill);
             width && height && fill
@@ -646,7 +654,12 @@ fn stretches_image(book: &Book, page: &FixedLayoutPage, scheme: crate::ColorSche
 }
 
 #[cfg(not(feature = "epub"))]
-fn stretches_image(_: &Book, _: &FixedLayoutPage, _: crate::ColorScheme) -> bool {
+fn stretches_image(
+    _: &Book,
+    _: &FixedLayoutPage,
+    _: crate::ColorScheme,
+    _: &std::cell::OnceCell<Option<crate::css::ComputedStyle>>,
+) -> bool {
     false
 }
 
@@ -656,6 +669,7 @@ fn image_rendering_of(
     book: &Book,
     page: &FixedLayoutPage,
     scheme: crate::ColorScheme,
+    style: &std::cell::OnceCell<Option<ComputedStyle>>,
 ) -> ImageRendering {
     let Some(chapter) = page.chapter_index.and_then(|i| book.chapter_ref(i)) else {
         return ImageRendering::Auto;
@@ -669,13 +683,19 @@ fn image_rendering_of(
     if !names_image_rendering(xhtml) && !names_image_rendering(css) {
         return ImageRendering::Auto;
     }
-    let sheet = StyleSheet::parse(css);
-    image_style(&sheet, xhtml, chapter.href(), page, scheme)
+    style
+        .get_or_init(|| image_style(css, xhtml, chapter.href(), page, scheme))
+        .as_ref()
         .map_or(ImageRendering::Auto, |s| s.images.rendering())
 }
 
 #[cfg(not(feature = "epub"))]
-fn image_rendering_of(_: &Book, _: &FixedLayoutPage, _: crate::ColorScheme) -> ImageRendering {
+fn image_rendering_of(
+    _: &Book,
+    _: &FixedLayoutPage,
+    _: crate::ColorScheme,
+    _: &std::cell::OnceCell<Option<crate::css::ComputedStyle>>,
+) -> ImageRendering {
     ImageRendering::Auto
 }
 
@@ -691,7 +711,7 @@ fn names_image_rendering(text: &str) -> bool {
 /// 文書の最初の `img`（無ければ最初の `svg`）に当たるスタイル。
 #[cfg(feature = "epub")]
 fn image_style(
-    sheet: &StyleSheet,
+    css: &str,
     xhtml: &str,
     href: &str,
     page: &FixedLayoutPage,
@@ -699,6 +719,9 @@ fn image_style(
 ) -> Option<ComputedStyle> {
     let page_width = page.width.filter(|&w| w > 0).unwrap_or(1000) as f32;
     let page_height = page.height.filter(|&h| h > 0).unwrap_or(1400) as f32;
+    #[cfg(test)]
+    STYLE_READS.with(|n| n.set(n.get() + 1));
+    let sheet = StyleSheet::parse(css);
     let media = crate::html::MediaTarget {
         width: page_width,
         height: page_height,
@@ -877,6 +900,7 @@ fn fixed_page_image_alt(
 #[cfg(test)]
 thread_local! {
     static STRETCH_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STYLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1087,6 +1111,29 @@ mod tests {
             fixed_layout_single_page(&book, 0, 800.0, 600.0).unwrap();
         }
         assert_eq!(STRETCH_CHECKS.with(std::cell::Cell::get), 1);
+    }
+
+    #[test]
+    #[cfg(feature = "epub")]
+    fn stretching_and_image_rendering_read_the_style_of_an_image_once() {
+        let mut book = BookParts {
+            title: "固定".to_string(),
+            chapters: vec![chapter(
+                "p0.xhtml",
+                "<p><img src=\"p.png\" style=\"image-rendering:pixelated\"/></p>",
+            )],
+            fixed_layout: true,
+            fixed_layout_pages: vec![fixed_page(0, Some(0), Some(("p.png", 100, 100)))],
+            ..BookParts::default()
+        }
+        .into_book();
+        book.images.insert(
+            "p.png".to_string(),
+            png_bytes(100, 100, [0, 0, 0, 255]).into(),
+        );
+        STYLE_READS.with(|n| n.set(0));
+        fixed_layout_single_page(&book, 0, 800.0, 600.0).unwrap();
+        assert_eq!(STYLE_READS.with(std::cell::Cell::get), 1);
     }
 
     #[test]
