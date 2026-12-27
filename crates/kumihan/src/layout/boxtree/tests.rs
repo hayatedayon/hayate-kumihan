@@ -310,5 +310,41 @@ fn nesting_beyond_the_parser_limit_stays_bounded() {
 
 #[test]
 fn box_node_stays_small() {
-    assert_eq!(std::mem::size_of::<BoxNode>(), 40);
+    assert_eq!(std::mem::size_of::<BoxNode>(), 48);
+}
+
+#[test]
+fn content_hidden_elements_leave_no_box_for_their_contents() {
+    let p = build(
+        ".h{content-visibility:hidden}",
+        "<div class=\"h\">地<p>中</p></div><p class=\"h\">段</p><p>後</p>",
+    );
+    check(&p);
+    assert_eq!(shape(&p, ROOT), "root(body:Block(p:Block(L3)))");
+}
+
+#[test]
+fn a_display_table_element_gets_the_table_kind() {
+    let p = build(".t{display:table}", "<div class=\"t\"><p>中</p></div>");
+    check_all_blocks_present(&p);
+    assert_eq!(shape(&p, ROOT), "root(body:Block(div:Table(p:Block(L0))))");
+}
+
+#[test]
+fn a_table_row_is_one_leaf_for_all_its_cells() {
+    let p = build("", "<table><tr><td>甲<br/>乙</td><td>丙</td></tr></table>");
+    check_all_blocks_present(&p);
+    assert_eq!(
+        shape(&p, ROOT),
+        "root(body:Block(table:Table(tr:TableRow(L0))))"
+    );
+}
+
+#[test]
+fn boxes_made_from_elements_are_not_anonymous() {
+    let p = build(
+        ".t{display:table}",
+        "<div class=\"t\"><p>中</p></div><ul><li>項</li></ul>",
+    );
+    assert!(p.tree.nodes.iter().all(|node| !node.anonymous));
 }

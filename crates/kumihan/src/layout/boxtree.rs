@@ -43,10 +43,12 @@ pub(super) struct BoxNode {
     pub(super) kind: BoxKind,
     /// この箱が覆う本文の字の範囲 `[start, end)`。字の無い葉は、前の葉の終わりの空の範囲。
     pub(super) span: (u32, u32),
-    /// この箱の要素。根は `html` の行。要素の無い箱（疑似要素や名無しの箱）を足すときは、
-    /// 種類でそう分かるようにして、ここにはその箱を生んだ要素を、`style` にはその箱のために
-    /// 作った値を置く。
+    /// この箱の要素。根は `html` の行。要素の無い箱（疑似要素や名無しの箱）は `anonymous` を立て、
+    /// ここにはその箱を生んだ要素を、`style` にはその箱のために作った値を置く。
     pub(super) elem: ElemId,
+    /// この箱に元の要素が無い。今は立てる所が無い。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) anonymous: bool,
     /// この箱の要素の計算済みスタイル。葉はブロックの要素のもので、箱を作らない要素
     /// （`display: contents`）の直下の字の葉だけは親の箱と違う。葉からは箱の指定を読まない。
     pub(super) style: Rc<ComputedStyle>,
@@ -127,6 +129,7 @@ pub(super) fn build_box_tree(
             kind: BoxKind::Block,
             span: (0, 0),
             elem: ElemId::default(),
+            anonymous: false,
             style: Rc::clone(&root_default),
         }],
         last_child: vec![NO_BOX],
@@ -195,7 +198,12 @@ pub(super) fn build_box_tree(
         }
         let Some(own) = open.last() else { continue };
         let style = Rc::clone(&own.style);
-        if style.display_none || (style.visibility_hidden && style.visibility_collapse) {
+        // 中身を飛ばす要素は、区間を作る側と同じく、その要素の行を木に入れない（子孫は
+        // `display_none` になる）。
+        if style.display_none
+            || style.content_hidden
+            || (style.visibility_hidden && style.visibility_collapse)
+        {
             continue;
         }
         while made < open.len() {
@@ -297,6 +305,7 @@ impl Builder {
             kind,
             span,
             elem,
+            anonymous: false,
             style: Rc::clone(style),
         });
         self.last_child.push(NO_BOX);
