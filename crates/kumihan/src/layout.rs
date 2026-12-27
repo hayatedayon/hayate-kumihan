@@ -14470,6 +14470,46 @@ struct ActiveTextFloat {
 /// float の占める範囲と行の上端を比べるときの、位置の和の誤差の許し。
 const FLOAT_EPS: f32 = 0.5;
 
+/// ページの中の 1 つの float が占める所。
+struct FloatState {
+    /// 占める範囲（行の積む向きの、本文の頭からの位置。`cursor` と同じ物差し）。
+    start: f32,
+    end: f32,
+    /// Vertical: image height + gap (text starts below it).
+    /// Horizontal: image width + gap (text narrows by it).
+    offset: f32,
+    side: Float,
+}
+
+/// 上端が `at` にある行の、長さと行頭の位置。`full_len` は float が無いときの行の長さ、`hanging` は
+/// 字下げ、`insets` は後ろの箱が文字の float のために縮める量（頭側、終わり側）。
+fn line_room(
+    floats: &[FloatState],
+    at: f32,
+    vertical: bool,
+    full_len: f32,
+    hanging: f32,
+    insets: (f32, f32),
+) -> (f32, f32) {
+    let widest = |side: Option<Float>| {
+        floats
+            .iter()
+            .filter(|f| f.start <= at + FLOAT_EPS && f.end > at + FLOAT_EPS)
+            .filter(|f| side.is_none_or(|side| f.side == side))
+            .map(|f| f.offset)
+            .fold(0.0, f32::max)
+    };
+    let (start, end) = if vertical {
+        (widest(None).max(hanging) + insets.0, insets.1)
+    } else {
+        (
+            widest(Some(Float::Left)).max(hanging) + insets.0,
+            widest(Some(Float::Right)) + insets.1,
+        )
+    };
+    ((full_len - start - end).max(10.0), start)
+}
+
 /// ブロックの背景と枠の表示項目。`rect` は（左, 上, 右, 下）。
 fn block_box_items(
     style: Option<&ComputedStyle>,
@@ -14833,15 +14873,6 @@ fn layout_chapters_inner(
     // stacking axis of the current page, and shortens/offsets the lines
     // whose top is in it. A new float queues after existing ones, except
     // a horizontal float on the opposite side, which shares the range.
-    struct FloatState {
-        /// 占める範囲（行の積む向きの、本文の頭からの位置。`cursor` と同じ物差し）。
-        start: f32,
-        end: f32,
-        /// Vertical: image height + gap (text starts below it).
-        /// Horizontal: image width + gap (text narrows by it).
-        offset: f32,
-        side: Float,
-    }
     let mut floats: Vec<FloatState> = Vec::new();
     // 文字のブロックの float: 並べている組と、並べるのをやめた組。
     let mut text_float: Option<ActiveTextFloat> = None;
@@ -15855,7 +15886,8 @@ fn layout_chapters_inner(
                                    align: TextAlign,
                                    bs: &BreakStyle,
                                    heading: bool,
-                                   orphans: usize| {
+                                   orphans: usize,
+                                   widows: usize| {
                         #[cfg(test)]
                         AVOID_LOOKAHEAD_WORK.with(|w| w.set(w.get() + 1));
                         let lines =
@@ -15878,7 +15910,12 @@ fn layout_chapters_inner(
                         };
                         KeptMeasure {
                             first: cross(1),
-                            head: cross(orphans.max(1)),
+                            // 分けられない長さのブロックは、全部が同じページに要る。
+                            head: cross(if lines.len() < orphans.max(1) + widows {
+                                lines.len()
+                            } else {
+                                orphans.max(1)
+                            }),
                             full: cross(lines.len()),
                         }
                     };
@@ -15888,9 +15925,9 @@ fn layout_chapters_inner(
                     let pad_first = box_style
                         .as_deref()
                         .map_or(0.0, |st| box_insets(st, vertical).2);
-                    let this = kept_measures
-                        .remove(&(seg_idx - 1))
-                        .unwrap_or_else(|| measure(items, *align, break_style, *heading, *orphans));
+                    let this = kept_measures.remove(&(seg_idx - 1)).unwrap_or_else(|| {
+                        measure(items, *align, break_style, *heading, *orphans, *widows)
+                    });
                     let first_fits = this.first + pad_first + cursor <= cross_full + 0.5;
                     if first_fits {
                         let mut needed = this.full + *block_after;
@@ -15917,6 +15954,7 @@ fn layout_chapters_inner(
                                 block_after: next_after,
                                 break_after_avoid: next_avoid,
                                 orphans: next_orphans,
+                                widows: next_widows,
                                 ..
                             }) = segments.get(j)
                             else {
@@ -15931,6 +15969,7 @@ fn layout_chapters_inner(
                                     next_break,
                                     *next_heading,
                                     *next_orphans,
+                                    *next_widows,
                                 )
                             });
                             needed += *next_before;
@@ -15947,6 +15986,8 @@ fn layout_chapters_inner(
                         }
                     }
                 }
+                // このブロックで、ここまでの行数を置いたら改ページする。
+                let mut split_after = None;
                 // orphans/widows: keep at least `orphans` lines
                 // of the block on this page and `widows` lines
                 // together on the next. The streaming breaker
@@ -15957,10 +15998,48 @@ fn layout_chapters_inner(
                 if cursor > 0.0 && columns.is_none() && (*orphans > 1 || *widows > 1) {
                     let full_len = if vertical { text_h } else { text_w };
                     let cross_full = if vertical { text_w } else { text_h };
-                    let total =
-                        break_lines_styled(items, *align, full_len, break_style, Some(run.shared))
-                            .len();
-                    let fitting = ((cross_full - cursor) / pitch).floor() as usize;
+                    // 直前が、後ろと離さないブロック（見出しなど）か。
+                    let after_kept = seg_idx >= 2
+                        && matches!(
+                            segments.get(seg_idx - 2),
+                            Some(Segment::Text {
+                                break_after_avoid: true,
+                                ..
+                            })
+                        );
+                    // float の横の短い行と、見出しの後の切り所は、実際に流すのと同じ長さで
+                    // 行を分けて数える。
+                    let (total, fitting) = if floats.is_empty() && !after_kept {
+                        let lines = break_lines_styled(
+                            items,
+                            *align,
+                            full_len,
+                            break_style,
+                            Some(run.shared),
+                        );
+                        let fitting = ((cross_full - cursor) / pitch).floor() as usize;
+                        (lines.len(), fitting)
+                    } else {
+                        let (pad_is, pad_ie, pad_cs, _) = box_style
+                            .as_deref()
+                            .map_or((0.0, 0.0, 0.0, 0.0), |st| box_insets(st, vertical));
+                        let len = full_len - pad_is - pad_ie;
+                        let mut breaker = LineBreaker::with_style(items, *align, break_style);
+                        breaker.shared = Some(run.shared);
+                        breaker.full_len =
+                            Some((len - hanging.max(0.0) - inset_start - inset_end).max(10.0));
+                        let mut at = cursor + pad_cs;
+                        let (mut total, mut fitting) = (0, 0);
+                        let insets = (inset_start, inset_end);
+                        while let Some(line) = breaker
+                            .next_line(line_room(&floats, at, vertical, len, *hanging, insets).0)
+                        {
+                            at += flow_line_advance(&line, pitch, *heading);
+                            total += 1;
+                            fitting += usize::from(at <= cross_full + 0.5);
+                        }
+                        (total, fitting)
+                    };
                     let orphan_violation = total > fitting && fitting < *orphans;
                     // まとめて移る先は次のページなので、そのページの行数で見る。
                     let next = frames.page(page_name, pages.len() + 1);
@@ -15972,7 +16051,15 @@ fn layout_chapters_inner(
                     let next_lines = (next_cross / pitch).floor().max(1.0) as usize;
                     let widow_violation =
                         total > fitting && total - fitting < *widows && total <= next_lines;
-                    if orphan_violation || widow_violation {
+                    // 見出しの後は、まとめて送ると見出しだけが残る。`widows` 行を次のページに
+                    // 回して分けられるなら、そこで分ける。
+                    if widow_violation
+                        && !orphan_violation
+                        && after_kept
+                        && total >= orphans.max(&1) + *widows
+                    {
+                        split_after = Some(total - *widows);
+                    } else if orphan_violation || widow_violation {
                         new_page!();
                     }
                 }
@@ -16399,26 +16486,15 @@ fn layout_chapters_inner(
                     cursor += pad_cs;
                     // ページを分けない式の組の途中の行。
                     let mut held_group = false;
+                    let mut placed = 0usize;
                     loop {
                         floats.retain(|f| f.end > cursor + FLOAT_EPS);
                         // 上端が `at` にある行の、長さと行頭の位置。
                         let room = |floats: &[FloatState], at: f32| {
-                            let widest = |side: Option<Float>| {
-                                floats
-                                    .iter()
-                                    .filter(|f| f.start <= at + FLOAT_EPS && f.end > at + FLOAT_EPS)
-                                    .filter(|f| side.is_none_or(|side| f.side == side))
-                                    .map(|f| f.offset)
-                                    .fold(0.0, f32::max)
-                            };
-                            if vertical {
-                                let off = widest(None).max(*hanging) + inset_start;
-                                ((full_len - off - inset_end).max(10.0), off + pad_is)
-                            } else {
-                                let left = widest(Some(Float::Left)).max(*hanging) + inset_start;
-                                let right = widest(Some(Float::Right)) + inset_end;
-                                ((full_len - left - right).max(10.0), left + pad_is)
-                            }
+                            let insets = (inset_start, inset_end);
+                            let (len, off) =
+                                line_room(floats, at, vertical, full_len, *hanging, insets);
+                            (len, off + pad_is)
                         };
                         let (max_len, offset) = room(&floats, cursor);
                         breaker.full_len =
@@ -16461,7 +16537,9 @@ fn layout_chapters_inner(
                             }
                         }
                         held_group = line.holds_next;
-                        if cursor > 0.0 && cursor + need > cross_len + 0.5 {
+                        if cursor > 0.0
+                            && (cursor + need > cross_len + 0.5 || split_after == Some(placed))
+                        {
                             if let Some(mut f) = frag.take() {
                                 f.end_cursor = cursor;
                                 // The page being closed lands at the end
@@ -16473,6 +16551,7 @@ fn layout_chapters_inner(
                                 frags.push(f);
                             }
                             new_page!();
+                            split_after = None;
                             if let Some(before) = before_line {
                                 breaker = before;
                                 continue;
@@ -16573,6 +16652,7 @@ fn layout_chapters_inner(
                             }
                         }
                         cursor += advance + fit.extra;
+                        placed += 1;
                     }
                     cursor += pad_ce;
                     if let Some(mut f) = frag.take() {

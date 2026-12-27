@@ -258,6 +258,78 @@ fn a_float_does_not_narrow_the_page_after_a_box_of_the_other_direction() {
     }
 }
 
+/// A heading stays with the start of the paragraph after it, whatever the length
+/// of the paragraph and with or without a picture beside them.
+fn assert_heading_keeps_its_paragraph(picture: bool) {
+    for mode in [H, V] {
+        for count in 1..80 {
+            let body = format!(
+                r#"<h1 style="font-size: 3em; margin: 0">う</h1><p>{}</p>"#,
+                "い".repeat(count * 8)
+            );
+            let pages = if picture {
+                pages(&body, mode)
+            } else {
+                pages_without_picture(&body, mode)
+            };
+            let has = |page: &Page, ch| {
+                page.items()
+                    .iter()
+                    .any(|item| matches!(item, DisplayItem::Glyph(g) if g.source_char() == ch))
+            };
+            for (n, page) in pages.iter().enumerate() {
+                assert!(
+                    !has(page, 'う') || has(page, 'い'),
+                    "{mode:?}, {count}: the heading is alone on page {n}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_heading_is_not_left_behind_by_its_paragraph() {
+    assert_heading_keeps_its_paragraph(false);
+}
+
+#[test]
+fn a_heading_beside_a_float_is_not_left_behind_by_its_paragraph() {
+    assert_heading_keeps_its_paragraph(true);
+}
+
+/// A paragraph beside a picture moves to the next page whole only when it would
+/// leave a single line there, counted as the lines are laid out.
+#[test]
+fn a_paragraph_beside_a_float_is_measured_at_the_width_it_gets() {
+    let has = |page: &Page| {
+        page.items()
+            .iter()
+            .any(|item| matches!(item, DisplayItem::Glyph(g) if g.source_char() == 'い'))
+    };
+    for mode in [H, V] {
+        for count in 200..400 {
+            let text = "い".repeat(count);
+            let split = pages(
+                &format!(r#"<p>あ</p><p style="widows: 1; orphans: 1">{text}</p>"#),
+                mode,
+            );
+            if split.len() < 2 {
+                continue;
+            }
+            let carried = split[1]
+                .lines()
+                .iter()
+                .filter(|line| !line.rect().is_empty())
+                .count();
+            let kept = pages(&format!("<p>あ</p><p>{text}</p>"), mode);
+            assert!(
+                carried < 2 || has(&kept[0]),
+                "{mode:?}, {count}: the whole paragraph moved"
+            );
+        }
+    }
+}
+
 /// A line cut short by a picture at the foot of a page is cut again on the next.
 #[test]
 fn a_line_carried_to_the_next_page_has_the_length_of_that_page() {
