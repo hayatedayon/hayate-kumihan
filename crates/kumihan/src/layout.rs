@@ -12177,6 +12177,7 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
                 width,
                 height,
                 advance,
+                lift,
                 meta,
                 hidden,
                 ..
@@ -12184,7 +12185,8 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
                 if !*hidden {
                     page.items.push(DisplayItem::Image(ImagePlacement {
                         rect: Rect {
-                            x: x_center - width / 2.0,
+                            // 上げ下げは字と同じで、右へ送る。
+                            x: x_center - width / 2.0 + lift.unwrap_or(0.0),
                             y,
                             width: *width,
                             height: *height,

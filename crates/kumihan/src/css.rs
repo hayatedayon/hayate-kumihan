@@ -3836,11 +3836,11 @@ fn add_outer_shift(
     display_declared: bool,
     root_font_size: f32,
 ) {
-    // 別の行を組む要素。画像と、ルビの読み、表の中。
+    // 別の行を組む要素。ルビの読みと、表の中。
     let apart = tag.is_some_and(|t| {
         matches!(
             t,
-            "img" | "rt" | "rtc" | "table" | "caption" | "thead" | "tbody" | "tfoot" | "td" | "th"
+            "rt" | "rtc" | "table" | "caption" | "thead" | "tbody" | "tfoot" | "td" | "th"
         )
     });
     let inline = if display_declared || tag.is_none() {
@@ -3850,7 +3850,9 @@ fn add_outer_shift(
     };
     let passes = inline && !apart;
     style.flags.set_passes_shift(passes);
-    if !passes
+    // 行内の画像は、`inline-block` でも、行内の親の基線に置く。
+    let takes = passes || (tag == Some("img") && style.display == Display::InlineBlock);
+    if !takes
         || !parent.flags.passes_shift()
         || matches!(style.box_align(), BoxAlign::Top | BoxAlign::Bottom)
     {

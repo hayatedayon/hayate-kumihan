@@ -177,3 +177,75 @@ fn an_inherited_vertical_align_is_the_parents_own_amount() {
         assert_eq!(deep(40), deep(60), "{vertical}");
     }
 }
+
+#[test]
+fn an_inline_image_is_raised_with_its_parent() {
+    let css = "span.u { vertical-align: 5px } img.u { vertical-align: 5px } img { width: 8px; height: 8px }";
+    for vertical in [false, true] {
+        // `x` から見た絵の、行を送る向きの位置。
+        let at = |body: &str| {
+            let mut book = Inner {
+                vertical,
+                chapters: vec![Chapter {
+                    href: "c.xhtml".into(),
+                    xhtml: format!("<html><body>{body}</body></html>"),
+                    linear: true,
+                    ..Default::default()
+                }],
+                css: css.to_string(),
+                ..Default::default()
+            }
+            .into_test_book();
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(8, 8)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            book.insert_image("a.png", png.into_inner());
+            let mut engine = Engine::builder().system_fonts(false).build();
+            let family = engine
+                .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))
+                .unwrap()
+                .families[0]
+                .clone();
+            let settings = LayoutSettings {
+                font_family: family,
+                ..LayoutSettings::default()
+            };
+            let mut session = engine.session(book).unwrap();
+            let page = session
+                .layout_chapter(0, &settings)
+                .unwrap()
+                .pages
+                .remove(0);
+            let picture = page
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    DisplayItem::Image(i) => Some(if vertical { i.rect.x } else { i.rect.y }),
+                    _ => None,
+                })
+                .expect("絵がある");
+            let x = page
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    DisplayItem::Glyph(g) if g.ch == 'x' => Some(if vertical { g.x } else { g.y }),
+                    _ => None,
+                })
+                .expect("x がある");
+            picture - x
+        };
+        let plain = at("<p>x<img src='a.png'/></p>");
+        let own = at("<p>x<img class='u' src='a.png'/></p>") - plain;
+        assert_ne!(own, 0.0);
+        let inherited = at("<p>x<span class='u'><img src='a.png'/></span></p>") - plain;
+        assert!(
+            (inherited - own).abs() < 0.01,
+            "{vertical} {inherited} {own}"
+        );
+        let both = at("<p>x<span class='u'><img class='u' src='a.png'/></span></p>") - plain;
+        assert!((both - 2.0 * own).abs() < 0.01, "{vertical} {both}");
+        let mark = at("<p>x<sup><a href='#n'><img src='a.png'/></a></sup></p>") - plain;
+        assert!(mark * own > 0.0, "{vertical} {mark}");
+    }
+}
