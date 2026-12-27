@@ -593,6 +593,8 @@ mod ruby_space_tests;
 #[cfg(test)]
 mod source_newline_tests;
 #[cfg(test)]
+mod table_cell_block_tests;
+#[cfg(test)]
 mod table_whitespace_tests;
 #[cfg(test)]
 mod test_vectors;

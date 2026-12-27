@@ -14425,22 +14425,36 @@ fn cell_content_len(cell: &TableCell) -> f32 {
     let mut spaces = 0.0f32;
     // 独立した行の式の中。
     let mut own_line = false;
+    // 区間に項目がある。行の頭の空きは、行を組むときに消える。
+    let mut started = false;
     for item in &cell.items {
         match item {
             Item::Break(_) => {
                 best = best.max(segment - spaces);
-                (segment, spaces) = (0.0, 0.0);
+                (segment, spaces, started) = (0.0, 0.0, false);
             }
             // 独立した行の式の前後は、行が分かれる。ほかの揃えの指定は分けない。
             Item::AlignChange(_, every_line) => {
                 if *every_line || own_line {
                     best = best.max(segment - spaces);
-                    (segment, spaces) = (0.0, 0.0);
+                    (segment, spaces, started) = (0.0, 0.0, false);
                 }
                 own_line = *every_line;
             }
-            Item::Indent(_) | Item::Space(_) => {}
+            // ぶら下げ（負の字下げ）は、列を狭めない。
+            Item::Indent(px) => {
+                segment += px.max(0.0);
+                spaces = 0.0;
+                started = true;
+            }
+            Item::Space(px) => {
+                if started {
+                    segment += px;
+                    spaces += px;
+                }
+            }
             other => {
+                started = true;
                 let advance = other.advance();
                 segment += advance;
                 spaces = match other {
@@ -14467,6 +14481,8 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
     let mut count = 0usize;
     // 直前の字の項目との間の空き。つながる並びの中なら、並びの幅に含める。
     let mut space = 0.0f32;
+    // 行の頭の字下げ。最初の並びの幅に含める。
+    let mut lead = 0.0f32;
     // 直前の字の項目の末尾が、行末に置けない字（始め括弧など）か。
     let mut after_opening = false;
     // 縦組みの語は、分ける位置の印を入れて数える。写すのは、その語の項目だけ。
@@ -14494,7 +14510,10 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
                 shrunk = shrunk.max(run + glyph.advance);
             }
             if matches!(item, Item::Break(_)) {
-                (run, count, space) = (0.0, 0, 0.0);
+                (run, count, space, lead) = (0.0, 0, 0.0, 0.0);
+            }
+            if let Item::Indent(px) = item {
+                lead += px.max(0.0);
             }
             if matches!(item, Item::Indent(_) | Item::Space(_) | Item::Break(_)) {
                 after_opening &= !matches!(item, Item::Break(_));
@@ -14506,6 +14525,7 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
             }
             // `anywhere` の字は、どこでも折り返せるものとして最小の幅を数える。
             if let Some(width) = anywhere_width(item) {
+                let width = width + std::mem::take(&mut lead);
                 best = best.max(width);
                 shrunk = shrunk.max(width);
                 (run, count) = (0.0, 0);
@@ -14515,8 +14535,10 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
             if let Item::Math { extra, .. } = item {
                 // 式の幅は、分けられる区間の幅。
                 let width = item.min_width();
-                best = best.max(width);
-                shrunk = shrunk.max(width * (math::MIN_FORMULA_SCALE / extra.scale).min(1.0));
+                let lead = std::mem::take(&mut lead);
+                best = best.max(width + lead);
+                shrunk =
+                    shrunk.max(width * (math::MIN_FORMULA_SCALE / extra.scale).min(1.0) + lead);
                 (run, count, space) = (0.0, 0, 0.0);
                 continue;
             }
@@ -14545,10 +14567,10 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
                         .map(|g| g.advance)
                         .sum();
                     if std::mem::take(&mut first) {
-                        run += gap + width;
+                        run += gap + width + std::mem::take(&mut lead);
                         count += 1;
                     } else {
-                        run = width;
+                        run = width + std::mem::take(&mut lead);
                         count = 1;
                     }
                     // 最後の断片のほかは、ここで行が終わるとハイフンが付く。
@@ -14564,10 +14586,10 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
                 continue;
             }
             if glued && count < MAX_JOINED {
-                run += gap + item.advance();
+                run += gap + item.advance() + std::mem::take(&mut lead);
                 count += 1;
             } else {
-                run = item.advance();
+                run = item.advance() + std::mem::take(&mut lead);
                 count = 1;
             }
             best = best.max(run);
