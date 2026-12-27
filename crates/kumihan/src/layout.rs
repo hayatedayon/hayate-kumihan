@@ -11195,6 +11195,10 @@ impl BlockHeight {
 fn note_floor(items: &[Item]) -> f32 {
     let (mut base, mut over, mut under) = (0.0f32, 0.0f32, 0.0f32);
     for item in items {
+        // ずらさずに測るので、圏点の無い字は字の枠から出ない。
+        if matches!(item, Item::Glyph(g) if g.emphasis().is_none()) {
+            continue;
+        }
         item_extent(item, false, false, &mut |low, high, size| {
             if high > size || low < 0.0 {
                 base = base.max(size);
@@ -11439,23 +11443,42 @@ fn line_metrics(line: &Line, strut: Strut) -> LineMetrics {
     };
     let (mut above, strut_below) = halves(block.font, block.line);
     let (mut below, mut tallest, mut floor) = (strut_below, block.line, 0.0f32);
+    let mut letter = |font: f32, own: f32| {
+        // 自分の指定が無い字は、ブロックの指定。数の指定は、その字の大きさに掛ける。
+        let height = if own > 0.0 {
+            own * strut.scale
+        } else if block.ratio > 0.0 {
+            block.ratio * font * strut.scale
+        } else {
+            block.line
+        };
+        metrics.font = metrics.font.max(font);
+        tallest = tallest.max(height);
+        let (a, b) = halves(font, height);
+        above = above.max(a);
+        below = below.max(b);
+    };
+    // ずらしも圏点も無い字は、大きさと指定が同じなら高さも範囲も同じなので、続く分は数えない。
+    let mut counted = (f32::NAN, f32::NAN);
     for item in &line.items {
-        let flat = item_heights(item, &mut |font, own| {
-            // 自分の指定が無い字は、ブロックの指定。数の指定は、その字の大きさに掛ける。
-            let height = if own > 0.0 {
-                own * strut.scale
-            } else if block.ratio > 0.0 {
-                block.ratio * font * strut.scale
-            } else {
-                block.line
-            };
-            metrics.font = metrics.font.max(font);
-            tallest = tallest.max(height);
-            let (a, b) = halves(font, height);
-            above = above.max(a);
-            below = below.max(b);
-        });
-        floor = floor.max(flat);
+        if let Item::Glyph(g) = item {
+            if g.baseline_shift() == 0.0 && g.emphasis().is_none() {
+                let own = g.deco.as_deref().map_or(0.0, |d| d.line_height);
+                if counted != (g.font_size, own) {
+                    counted = (g.font_size, own);
+                    letter(g.font_size, own);
+                    let low = if strut.vertical {
+                        -g.font_size / 2.0
+                    } else {
+                        0.0
+                    };
+                    metrics.low = metrics.low.min(low);
+                    metrics.high = metrics.high.max(low + g.font_size);
+                }
+                continue;
+            }
+        }
+        floor = floor.max(item_heights(item, &mut letter));
         item_extent(item, strut.vertical, true, &mut |low, high, _| {
             metrics.low = metrics.low.min(low);
             metrics.high = metrics.high.max(high);
