@@ -130,7 +130,7 @@ pub(super) fn break_class(content: &str, form: Form, explicit: bool) -> BreakCla
         Category::F => BreakClass::Open,
         Category::G => BreakClass::Close,
         Category::Default | Category::A if form == Form::Infix => BreakClass::Relation,
-        Category::B | Category::C | Category::K if form == Form::Infix => BreakClass::Binary,
+        Category::B | Category::C if form == Form::Infix => BreakClass::Binary,
         _ => BreakClass::Other,
     }
 }

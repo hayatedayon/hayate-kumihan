@@ -565,6 +565,10 @@ struct MathExtra {
     described: bool,
     /// 画面の行の長さに合わせて縮めた倍率。次の行へ送ったときに、戻してそこで合わせ直す。
     unshrunk: Option<f32>,
+    /// 独立した行の式。分けた行は、同じ幅の枠に入れて位置をそろえる。
+    display: bool,
+    /// 分けた独立した行の式の、行をそろえる枠の幅。分ける前は 0。
+    measure: f32,
 }
 
 /// 式を分けられる所の種類。関係の記号を先に、二項の演算子、区切りの順に選ぶ。
@@ -584,10 +588,18 @@ struct MathBreak {
     glyphs: usize,
     rects: usize,
     kind: MathBreakKind,
-    /// 同じ種類の中の順。大きいほど先に選ぶ。
+    /// 同じ種類の中の順。大きいほど先に選ぶ。入れ子の行の中の所は、深さの分だけ下げる。
+    /// [`MathBreak::BAD`] 以下は、種類によらず最後に選ぶ。
     rank: u8,
     /// 続きの行の字下げ。
     indent: f32,
+}
+
+impl MathBreak {
+    const GOOD: u8 = 160;
+    const NORMAL: u8 = 100;
+    /// 入れ子の深さ（上限 32）を引いても、ほかの順と重ならない。
+    const BAD: u8 = 40;
 }
 
 impl Item {
@@ -644,11 +656,18 @@ impl Item {
                 extra,
                 ..
             } if !extra.breaks.is_empty() => {
-                let mut start = 0.0;
+                // 続きの区切りは、字下げの分も要る。
+                let (mut start, mut indent) = (0.0, 0.0);
                 let mut longest = 0.0f32;
-                for x in extra.breaks.iter().map(|b| b.x).chain([*width]) {
-                    longest = longest.max(x - start);
+                for (x, next_indent) in extra
+                    .breaks
+                    .iter()
+                    .map(|b| (b.x, b.indent))
+                    .chain([(*width, 0.0)])
+                {
+                    longest = longest.max(x - start + indent);
                     start = x;
+                    indent = next_indent;
                 }
                 longest.min(*advance)
             }
@@ -10246,6 +10265,8 @@ impl<'a> LineBreaker<'a> {
                         whole_page: extra.whole_page,
                         described: extra.described,
                         unshrunk: extra.unshrunk,
+                        display: extra.display,
+                        measure: extra.measure,
                     }),
                     width: *width,
                     ascent: *ascent,
@@ -10282,18 +10303,24 @@ impl<'a> LineBreaker<'a> {
             MathBreakKind::Binary,
             MathBreakKind::Separator,
         ];
-        // 順が同じ中では、いちばん後ろの所。
-        let last = |kind| {
-            (0..breaks.len())
-                .filter(|&k| breaks[k].kind == kind && fits(&breaks[k]))
-                .max_by_key(|&k| (breaks[k].rank, k))
+        // 行の半分より後ろで分けられる種類を先に選び、順が同じ中では、いちばん後ろの所。
+        let pick = |bad: bool, from: f32| {
+            kinds.into_iter().find_map(|kind| {
+                (0..breaks.len())
+                    .filter(|&k| {
+                        let b = &breaks[k];
+                        b.kind == kind
+                            && (b.rank <= MathBreak::BAD) == bad
+                            && b.x >= from
+                            && fits(b)
+                    })
+                    .max_by_key(|&k| (breaks[k].rank, k))
+            })
         };
-        // 行の半分より手前でしか分けられない種類は、半分より後ろで分けられる次の種類に譲る。
-        kinds
-            .into_iter()
-            .filter_map(last)
-            .find(|&k| breaks[k].x >= rest * 0.5)
-            .or_else(|| kinds.into_iter().find_map(last))
+        pick(false, rest * 0.5)
+            .or_else(|| pick(false, 0.0))
+            .or_else(|| pick(true, rest * 0.5))
+            .or_else(|| pick(true, 0.0))
             // 行の頭でも入る所が無ければ、最初の所で分けて、その区間だけを縮める。
             .or_else(|| (at_head && !breaks.is_empty()).then_some(0))
     }
@@ -10516,7 +10543,7 @@ impl<'a> LineBreaker<'a> {
                 if !self.nowrap {
                     if let Some(k) = Self::math_cut(item, max_len - used, room, leads) {
                         let whole = self.take_math();
-                        let (head, tail) = split_math(whole, k);
+                        let (head, tail) = split_math(whole, k, room);
                         self.replace_next([head].into_iter().chain(tail));
                         continue;
                     }
@@ -10905,11 +10932,17 @@ fn math_baseline(bottom: f32, baseline_size: f32) -> f32 {
 /// justified CJK lines stay even instead of opening holes
 /// around brackets.
 fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Vec<f32>, f32) {
+    // 分けた独立した行の式は、行ごとに中央へ寄せず、同じ幅の枠の頭にそろえる。
+    let measure = line.items.iter().find_map(|i| match i {
+        Item::Math { extra, .. } => Some(extra.measure),
+        _ => None,
+    });
     let len: f32 = line
         .items
         .iter()
         .map(|i| i.advance())
         .sum::<f32>()
+        .max(measure.unwrap_or(0.0))
         .min(max_len);
     let slack = (max_len - len).max(0.0);
     let zero = vec![0.0; line.items.len()];
@@ -13962,7 +13995,7 @@ fn scale_math(item: &mut Item, factor: f32) {
 
 /// 式を `k` 番目の所で割る。2 つ目は残りの式で、続きの行の字下げの分だけ後ろへ寄せて置く。
 /// 中身は写さずに、後ろを切り出す。式でなければ、そのまま返す。
-fn split_math(mut item: Item, k: usize) -> (Item, Option<Item>) {
+fn split_math(mut item: Item, k: usize, room: f32) -> (Item, Option<Item>) {
     let Item::Math {
         glyphs,
         baseline_size,
@@ -13978,7 +14011,21 @@ fn split_math(mut item: Item, k: usize) -> (Item, Option<Item>) {
         return (item, None);
     };
     let at = extra.breaks[k];
-    let shift = at.x - at.indent;
+    if extra.display && extra.measure == 0.0 {
+        // 必ず分ける所で区切った中の、いちばん長い幅。行より長ければ行の幅。
+        let (mut start, mut indent, mut longest) = (0.0, 0.0, 0.0f32);
+        for b in &extra.breaks {
+            if b.kind == MathBreakKind::Forced {
+                longest = longest.max(b.x - start + indent);
+                (start, indent) = (b.x, b.indent);
+            }
+        }
+        extra.measure = longest.max(*width - start + indent).min(room);
+    }
+    // 字下げは行の半分までで、次の区切りが字下げのためだけに縮まないようにする。
+    let next = extra.breaks.get(k + 1).map_or(*width, |b| b.x) - at.x;
+    let indent = at.indent.min(room * 0.5).min((room - next).max(0.0));
+    let shift = at.x - indent;
     let mut after = glyphs.split_off(at.glyphs);
     glyphs.shrink_to_fit();
     for (_, x, _) in &mut after {
@@ -14012,6 +14059,8 @@ fn split_math(mut item: Item, k: usize) -> (Item, Option<Item>) {
             whole_page: extra.whole_page,
             described: extra.described,
             unshrunk: None,
+            display: extra.display,
+            measure: extra.measure,
         }),
         width: rest,
         ascent: *ascent,
@@ -19265,6 +19314,8 @@ mod glyph_tests {
                 whole_page: false,
                 described: false,
                 unshrunk: None,
+                display: false,
+                measure: 0.0,
             }),
             baseline_size: 21.0,
             width,

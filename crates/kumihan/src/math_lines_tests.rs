@@ -1445,3 +1445,220 @@ fn a_formula_with_many_operators_is_split_a_bounded_number_of_times() {
         lay_one(n).0
     });
 }
+
+/// 式の演算子 `target` がある行の数。横組みは字の縦の位置、縦組みは横の位置で数える。
+fn lines_with(pages: &[Page], target: char, vertical: bool) -> usize {
+    let mut at: Vec<(usize, f32)> = pages
+        .iter()
+        .enumerate()
+        .flat_map(|(page, p)| {
+            glyphs(std::slice::from_ref(p))
+                .into_iter()
+                .filter(|g| g.source_char() == target)
+                .map(move |g| {
+                    let cell = g.cell();
+                    (page, if vertical { cell.x } else { cell.y })
+                })
+        })
+        .collect();
+    at.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    at.dedup_by(|a, b| a.0 == b.0 && (a.1 - b.1).abs() < 8.0);
+    at.len()
+}
+
+fn mathml(inner: &str, block: bool) -> String {
+    let display = if block { " display=\"block\"" } else { "" };
+    format!("<math xmlns=\"http://www.w3.org/1998/Math/MathML\"{display}>{inner}</math>")
+}
+
+/// `1+2+…` の形の行の中身。
+fn sum(terms: usize) -> String {
+    (0..terms)
+        .map(|n| format!("<mn>{}</mn>", n % 9 + 1))
+        .collect::<Vec<_>>()
+        .join("<mo>+</mo>")
+}
+
+fn as_published(body: &str) -> Vec<Page> {
+    lay_as_published(book(body), None)
+}
+
+/// 伸ばした括弧が隣にはみ出しても、ほかの所では分ける。
+#[test]
+fn a_formula_with_tall_fences_is_still_split() {
+    let tall =
+        "<mfrac><mfrac><mn>1</mn><mn>2</mn></mfrac><mfrac><mn>3</mn><mn>4</mn></mfrac></mfrac>";
+    for (open, close) in [("⟨", "⟩"), ("⌈", "⌉"), ("⌊", "⌋")] {
+        let inner = format!(
+            "<mi>x</mi><mo>=</mo><mo>{open}</mo>{tall}<mo>{close}</mo><mo>+</mo>{}",
+            sum(12)
+        );
+        let pages = as_published(&narrow(&mathml(&inner, true)));
+        assert!(
+            lines_with(&pages, '+', false) >= 2,
+            "{open}{close}: {:?}",
+            rows(&pages)
+        );
+    }
+}
+
+/// 括弧で囲んでいない入れ子の行の中でも分ける。括弧で囲んだ行の中では分けない。
+#[test]
+fn a_formula_is_split_inside_nested_rows() {
+    for wrap in ["mrow", "mstyle"] {
+        let inner = format!("<mi>a</mi><mo>=</mo><{wrap}>{}</{wrap}>", sum(14));
+        let pages = as_published(&narrow(&mathml(&inner, false)));
+        let rows = rows(&pages);
+        assert!(rows.len() >= 2, "{wrap}: {rows:?}");
+        assert!(rows[0].ends_with('+'), "{wrap}: {rows:?}");
+        assert_eq!(rows.concat().matches('+').count(), 13, "{wrap}: {rows:?}");
+    }
+    let fenced = format!(
+        "<mi>a</mi><mo>=</mo><mrow><mo>(</mo>{}<mo>)</mo></mrow>",
+        sum(14)
+    );
+    let pages = as_published(&narrow(&mathml(&fenced, false)));
+    assert_eq!(lines_with(&pages, '+', false), 1, "{:?}", rows(&pages));
+}
+
+/// 浅い行で分けられるなら、入れ子の中では分けない。
+#[test]
+fn a_shallow_row_is_split_first() {
+    let term = "<mrow><mn>1</mn><mo>+</mo><mn>2</mn></mrow>";
+    let inner = [term; 8].join("<mo>+</mo>");
+    let rows = rows(&as_published(&narrow(&mathml(&inner, false))));
+    for row in &rows[..rows.len() - 1] {
+        assert!(row.ends_with("2+"), "{rows:?}");
+    }
+}
+
+/// 本文より字の多い式（空の区切りに足した区切り記号）も、どの字も本文の字を指し、
+/// ページの範囲は重ならない。
+#[test]
+fn characters_added_to_empty_pieces_point_into_the_body() {
+    let inner = "<mfenced open=\"\" close=\"\" separators=\";\"><mi>x</mi>\
+                 <mspace width=\"7em\"/><mspace width=\"7em\"/></mfenced>";
+    for lead in 1..30 {
+        let body = format!(
+            "{}{}<p>後の文</p>",
+            "<p style=\"margin:0\">文</p>".repeat(lead),
+            narrow(&mathml(inner, false))
+        );
+        let pages = as_published(&body);
+        let mut lines: Vec<(f32, bool)> = Vec::new();
+        for g in glyphs(&pages) {
+            let (y, chars) = (g.cell().y, !g.text_range().is_empty());
+            match lines.iter_mut().find(|l| (l.0 - y).abs() < 8.0) {
+                Some(line) => line.1 |= chars,
+                None => lines.push((y, chars)),
+            }
+        }
+        assert!(
+            lines.iter().all(|l| l.1),
+            "{lead}: {lines:?} {:?}",
+            rows(&pages)
+        );
+        for pair in pages.windows(2) {
+            assert!(
+                pair[0].range().end() <= pair[1].range().start(),
+                "{lead}: {:?} {:?}",
+                pair[0].range(),
+                pair[1].range()
+            );
+        }
+    }
+}
+
+/// 分かれる式を含む行が次のページに回って分け直されても、字は 1 度ずつ出る。
+#[test]
+fn a_split_formula_cut_again_on_the_next_page_keeps_every_character() {
+    let image = "<div style=\"float:left;width:200px;height:200px\">浮</div>";
+    let formula = mathml(&format!("<mi>a</mi><mo>=</mo>{}", sum(40)), false);
+    let shapes: [(Option<WritingMode>, &str, bool); 4] = [
+        (None, "", false),
+        (Some(WritingMode::Vertical), "", false),
+        (None, "column-count:2", false),
+        (None, "", true),
+    ];
+    for (mode, style, fixed) in shapes {
+        for lead in 1..40 {
+            let body = format!(
+                "<div style=\"{style}\">{}{image}<p style=\"margin:0\">{formula}</p></div>",
+                "<p style=\"margin:0\">文</p>".repeat(lead)
+            );
+            let mut source = book(&body);
+            source.fixed_layout = fixed;
+            let pages = lay_as_published(source, mode);
+            let all: String = glyphs(&pages)
+                .iter()
+                .map(|g| g.source_char())
+                .filter(|c| c.is_ascii_digit() || matches!(c, 'a' | '=' | '+'))
+                .collect();
+            if !fixed {
+                assert_eq!(all.matches('+').count(), 39, "{mode:?} {style} {lead}");
+                assert_eq!(all.chars().count(), 81, "{mode:?} {style} {lead}");
+            }
+            for pair in pages.windows(2) {
+                assert!(
+                    pair[0].range().end() <= pair[1].range().start(),
+                    "{mode:?} {style} {lead}"
+                );
+            }
+        }
+    }
+}
+
+/// 続きの行は、関係の記号で始まれば最初の関係の記号の頭に、ほかはその後ろにそろえる。
+#[test]
+fn continuation_lines_align_to_the_first_relation() {
+    let terms = format!("<mi>a</mi><mo>=</mo>{}<mo>=</mo>{}", sum(4), sum(12));
+    let pages = as_published(&narrow(&mathml(&terms, true)));
+    let all = glyphs(&pages);
+    let first = all.iter().find(|g| g.source_char() == '=').unwrap().cell();
+    let mut lines: Vec<(f32, f32, char)> = Vec::new();
+    for g in &all {
+        let c = g.cell();
+        match lines.iter_mut().find(|l| (l.0 - c.y).abs() < 8.0) {
+            Some(l) if c.x < l.1 => *l = (l.0, c.x, g.source_char()),
+            Some(_) => {}
+            None => lines.push((c.y, c.x, g.source_char())),
+        }
+    }
+    assert!(lines.len() >= 3, "{:?}", rows(&pages));
+    assert!(lines[1..].iter().any(|l| l.2 == '='), "{:?}", rows(&pages));
+    assert!(lines[1..].iter().any(|l| l.2 == '+'), "{:?}", rows(&pages));
+    for &(_, x, c) in &lines[1..] {
+        match c {
+            '=' => assert!((x - first.x).abs() < 1.0, "{x} {} {lines:?}", first.x),
+            '+' => assert!(x > first.x + first.width / 2.0, "{x} {lines:?}"),
+            _ => {}
+        }
+    }
+}
+
+/// 斜線と下線の所では分けない。
+#[test]
+fn a_formula_is_not_split_at_a_slash() {
+    for op in ["/", "_", "\\"] {
+        let inner = ["<mn>12</mn>"; 16].join(&format!("<mo>{op}</mo>"));
+        let pages = as_published(&narrow(&mathml(&inner, false)));
+        assert_eq!(rows(&pages).len(), 1, "{op}: {:?}", rows(&pages));
+    }
+}
+
+/// `goodbreak` は演算子でない記号の後ろも候補にし、`badbreak` はほかに分けられる所が
+/// あれば選ばない。
+#[test]
+fn line_break_hints_add_and_demote_candidates() {
+    let digits = ["<mn>1</mn>"; 8].join("");
+    let inner = format!("{digits}<mo linebreak=\"goodbreak\">!</mo>{digits}");
+    let good = rows(&as_published(&narrow(&mathml(&inner, false))));
+    assert!(good.len() == 2 && good[0].ends_with('!'), "{good:?}");
+
+    let inner = "<mn>1</mn><mo>+</mo>".repeat(5)
+        + "<mo linebreak=\"badbreak\">=</mo>"
+        + &"<mn>1</mn><mo>+</mo>".repeat(5)
+        + "<mn>1</mn>";
+    let bad = rows(&as_published(&narrow(&mathml(&inner, false))));
+    assert!(bad[0].ends_with('+'), "{bad:?}");
+}

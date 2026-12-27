@@ -66,6 +66,8 @@ pub(super) struct Shaper<'a> {
     pub(super) math_dots: usize,
     /// 行内の要素の `line-height` を持つ字を作った。区間を作る所で読んで戻す。
     pub(super) line_heights_seen: bool,
+    /// 数式を分ける所を探すのに使い回す入れ物。
+    pub(super) break_scratch: super::math::BreakScratch,
     /// 字体の名前（小文字）に当たる、字体の一覧の家族名。無ければ `None`。
     installed: HashMap<String, Option<Arc<str>>>,
     /// 設定の `font_family`。
@@ -196,6 +198,7 @@ impl<'a> Shaper<'a> {
             carets: HashMap::new(),
             math_dots: MAX_CHAPTER_DOTS,
             line_heights_seen: false,
+            break_scratch: Default::default(),
             installed: HashMap::new(),
             body_setting: String::new(),
             generics: ChosenGenerics::default(),
