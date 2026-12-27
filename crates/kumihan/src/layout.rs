@@ -97,6 +97,8 @@ mod native_shaper;
 mod nested_align_tests;
 #[cfg(test)]
 mod page_geometry_tests;
+#[cfg(test)]
+mod root_dir_tests;
 mod round_border;
 #[cfg(test)]
 mod run_state_tests;

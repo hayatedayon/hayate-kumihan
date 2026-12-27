@@ -422,12 +422,13 @@ pub(crate) fn html_comment_len(tail: &str) -> Option<usize> {
     Some(tail.len())
 }
 
-/// 根の要素（`html`）の属性のうち、言語（`xml:lang`・`lang`）だけ。根の行はほかの属性を持たないので、
-/// 言語だけを足す。要素の言語が漢字の字形を選ぶ道（`ElemRef::attrs`）は、根の要素にも通る。
+/// 根の要素（`html`）の属性のうち、言語（`xml:lang`・`lang`）と `dir` だけ。根の行はほかの属性を
+/// 持たないので、この 2 つだけを足す。要素の言語が漢字の字形を選ぶ道（`ElemRef::attrs`）は、根の
+/// 要素にも通る。`dir` は、書字の向きを決める UA の指定が読む。
 pub(super) fn root_language_attrs(tag: &str) -> Vec<(String, String)> {
     parse_attrs(tag)
         .into_iter()
-        .filter(|(name, _)| name == "lang" || name == "xml:lang")
+        .filter(|(name, _)| name == "lang" || name == "xml:lang" || name == "dir")
         .collect()
 }
 
