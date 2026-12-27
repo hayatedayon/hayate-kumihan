@@ -133,9 +133,10 @@ fn nowrap_works_on_a_plain_paragraph() {
 fn overflow_wrap_breaks_a_long_word_on_a_plain_paragraph() {
     let body = format!("<p>{}</p>", "a".repeat(80));
     let right = |gs: &[GlyphPlacement]| gs.iter().map(|g| g.x + g.cell_w).fold(0.0f32, f32::max);
+    // 指定が無くても、1 行に入らない語は紙の外へ出さない。
     let plain = glyphs(&body, "", false);
-    assert!(right(&plain) > 361.0, "{}", right(&plain));
-    for value in ["break-word", "anywhere"] {
+    assert!(right(&plain) <= 360.5, "{}", right(&plain));
+    for value in ["normal", "break-word", "anywhere"] {
         let wrapped = glyphs(&body, &format!("p {{ overflow-wrap: {value} }}"), false);
         assert!(right(&wrapped) <= 360.5, "{value} {}", right(&wrapped));
         assert!(line_count(&wrapped, false) >= 2, "{value}");

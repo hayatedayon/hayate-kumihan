@@ -941,6 +941,40 @@ fn split_at_points(item: &Item) -> Option<Vec<Item>> {
     Some(pieces)
 }
 
+/// 行を分けるときの割り方。辞書の切れ目が無い語（URL など）は、`/` の後で割る。幅の見積もりは
+/// 語のままなので、行を分ける所だけがこれを使う。
+fn split_for_break(item: &Item) -> Option<Vec<Item>> {
+    split_at_points(item).or_else(|| match item {
+        Item::Sideways(word, _) => split_after_slashes(word),
+        _ => None,
+    })
+}
+
+/// 語の `/` の後で割れる所か。字の前だけで割る。数字の前（日付や分数）と `/` の前では割らず、
+/// 閉じ括弧や句読点の前で割ると行頭に置けないので、記号の前でも割らない。
+fn breaks_after_slash(a: char, b: char) -> bool {
+    a == '/' && b.is_alphabetic()
+}
+
+/// 語を `/` の後で割る位置。
+fn slash_points(word: &[Glyph]) -> Vec<usize> {
+    (1..word.len())
+        .filter(|&i| breaks_after_slash(word[i - 1].ch, word[i].ch))
+        .collect()
+}
+
+/// 語を `/` の後で断片に割る。割る所が無ければ `None`。
+fn split_after_slashes(word: &[Glyph]) -> Option<Vec<Item>> {
+    if slash_points(word).is_empty() {
+        return None;
+    }
+    let pieces = word
+        .chunk_by(|a, b| !breaks_after_slash(a.ch, b.ch))
+        .map(|piece| Item::Sideways(piece.to_vec(), None))
+        .collect();
+    Some(pieces)
+}
+
 /// `line[k]` が、まだ引いていない縦組みの語の頭なら、分ける位置の印を入れた並びに替える。
 fn expand_word_at(line: &mut Vec<Item>, k: usize) {
     let Some(word) = line.get(k).and_then(word_runs::lazy_word) else {
@@ -962,7 +996,7 @@ fn split_tail_words(line: &mut Vec<Item>) {
     while k > 0 {
         k -= 1;
         expand_word_at(line, k);
-        if let Some(pieces) = line.get(k).and_then(split_at_points) {
+        if let Some(pieces) = line.get(k).and_then(split_for_break) {
             line.splice(k..=k, pieces);
         }
         let Some(item) = line.get(k) else {
@@ -985,8 +1019,14 @@ fn split_tail_words(line: &mut Vec<Item>) {
 
 /// 行の語をすべて断片に割る。かかる時間は、項目の数に比例する。
 fn split_all_words(line: &mut Vec<Item>) {
-    let whole =
-        |i: &Item| word_runs::lazy_word(i).is_some() || matches!(i, Item::Sideways(_, Some(_)));
+    split_each_word(line, split_for_break);
+}
+
+fn split_each_word(line: &mut Vec<Item>, split: fn(&Item) -> Option<Vec<Item>>) {
+    let whole = |i: &Item| {
+        word_runs::lazy_word(i).is_some()
+            || matches!(i, Item::Sideways(word, split) if split.is_some() || word.iter().any(|g| g.ch == '/'))
+    };
     if !line.iter().any(whole) {
         return;
     }
@@ -1002,7 +1042,7 @@ fn split_all_words(line: &mut Vec<Item>) {
             k = end;
             continue;
         }
-        match split_at_points(item) {
+        match split(item) {
             Some(pieces) => line.extend(pieces),
             None => line.push(item.clone()),
         }
@@ -10283,7 +10323,7 @@ fn chapter_segments(
             // 先に引く形と比べるテストでは、語も先にすべて断片に割っておく。
             #[cfg(test)]
             if word_runs::eager_for_test() {
-                split_all_words(items);
+                split_each_word(items, split_at_points);
             }
             runs.clear();
             settle_ranges(items);
@@ -10407,7 +10447,6 @@ fn chapter_segments(
                             })
                         {
                             style.flags &= !BreakStyle::NOWRAP;
-                            style.flags |= BreakStyle::BREAK_LONG_WORDS;
                         }
                         style
                     },
@@ -12819,7 +12858,7 @@ struct BreakStyle {
     align_last: Option<TextAlign>,
     /// `text-wrap`。
     wrap: TextWrap,
-    /// 下の 4 つの指定の有無。区間の型を大きくしないように、1 バイトにまとめる。
+    /// 下の 3 つの指定の有無。区間の型を大きくしないように、1 バイトにまとめる。
     flags: u8,
 }
 
@@ -12828,10 +12867,8 @@ impl BreakStyle {
     const HANGING: u8 = 1;
     /// `white-space: nowrap` / `pre`、`text-wrap: nowrap`: 行を折り返さない。
     const NOWRAP: u8 = 2;
-    /// `white-space: pre-wrap`・`overflow-wrap: break-word` / `anywhere`: 1 行より長い語を字の間で分ける。
-    const BREAK_LONG_WORDS: u8 = 4;
     /// `text-justify: inter-character`。
-    const INTER_CHARACTER: u8 = 8;
+    const INTER_CHARACTER: u8 = 4;
 
     fn has(&self, flag: u8) -> bool {
         self.flags & flag != 0
@@ -12851,22 +12888,16 @@ impl Default for BreakStyle {
 
 impl BreakStyle {
     fn of(style: &ComputedStyle) -> Self {
-        use crate::css::{OverflowWrap, WhiteSpace};
+        use crate::css::WhiteSpace;
         let flag = |on: bool, flag: u8| if on { flag } else { 0 };
         let nowrap = matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre)
             || style.text_wrap == TextWrap::Nowrap;
-        let break_long_words = style.white_space == WhiteSpace::PreWrap
-            || matches!(
-                style.overflow_wrap,
-                OverflowWrap::BreakWord | OverflowWrap::Anywhere
-            );
         Self {
             line_break: style.line_break,
             align_last: style.text_align_last,
             wrap: style.text_wrap,
             flags: flag(style.hanging_punctuation, Self::HANGING)
                 | flag(nowrap, Self::NOWRAP)
-                | flag(break_long_words, Self::BREAK_LONG_WORDS)
                 | flag(
                     style.text_justify == crate::css::TextJustify::InterCharacter,
                     Self::INTER_CHARACTER,
@@ -12907,6 +12938,8 @@ struct LineBreaker<'a> {
     skipped: bool,
     pos: usize,
     carry: Vec<Item>,
+    /// 行に入らない語の残り。`pending` より前に読む。
+    long_word: Option<LongWord>,
     align: TextAlign,
     pending_align: Option<(TextAlign, bool)>,
     /// [`Item::EndInset`] の今の値。
@@ -12926,9 +12959,6 @@ struct LineBreaker<'a> {
     align_last: Option<TextAlign>,
     /// `white-space: nowrap` / `pre`: no soft breaks.
     nowrap: bool,
-    /// `white-space: pre-wrap`: a word wider than a whole line is
-    /// split between its glyphs instead of running past the line end.
-    break_long_words: bool,
     /// `text-justify: inter-character`。
     inter_character: bool,
     /// 今の行の長さ（`finish` が、行の端のルビを直したあとの長さを確かめるのに使う）。
@@ -12937,16 +12967,21 @@ struct LineBreaker<'a> {
     shared: Option<&'a RunShared>,
 }
 
-/// Split a word after the last glyph that fits in `room`, keeping at least one
-/// glyph in the head so the split always makes progress.
-fn split_word(glyphs: &[Glyph], room: f32) -> (Vec<Glyph>, Vec<Glyph>) {
+/// `room` に入る、語の頭の字形の数。分けるたびに進むように、少なくとも 1 まとまりは入れる。
+fn word_fit(glyphs: &[Glyph], room: f32) -> usize {
     let mut used = 0.0;
     let mut fit = 0;
     while fit < glyphs.len() {
-        // 前進幅の無い字形の前と、整形の 1 まとまりの中では分けないので、そこまでを 1 度に数える。
-        let end = glyphs[fit + 1..]
-            .iter()
-            .position(|g| g.advance > 0.0 && !g.flags.held())
+        // 前進幅の無い字形の前と、整形の 1 まとまりの中と、禁則で離せない字の間では分けないので、
+        // そこまでを 1 度に数える。
+        let end = glyphs[fit..]
+            .windows(2)
+            .position(|w| {
+                w[1].advance > 0.0
+                    && !w[1].flags.held()
+                    && !head_prohibited(w[1].ch)
+                    && !end_prohibited(w[0].ch)
+            })
             .map_or(glyphs.len(), |n| fit + 1 + n);
         let width: f32 = glyphs[fit..end].iter().map(|g| g.advance).sum();
         if fit > 0 && width > 0.0 && used + width > room {
@@ -12955,14 +12990,33 @@ fn split_word(glyphs: &[Glyph], room: f32) -> (Vec<Glyph>, Vec<Glyph>) {
         used += width;
         fit = end;
     }
-    (glyphs[..fit].to_vec(), glyphs[fit..].to_vec())
+    fit
 }
 
-/// `overflow-wrap: break-word` / `anywhere` の字の語か（行内の要素に指定したときも効く）。
-fn wraps_long_word(glyphs: &[Glyph]) -> bool {
-    glyphs
-        .first()
-        .is_some_and(|g| matches!(g.wrap, WordWrap::BreakWord | WordWrap::Anywhere))
+/// 行に入らない語の、まだ行に置いていない残り。行の長さは行ごとに違う（回り込みの横など）ので、
+/// 行を作るたびに `room` に入る分だけを切り出す。写すのは切り出した分だけで、残りの長さによらない。
+#[derive(Clone)]
+struct LongWord {
+    /// 行を組み直すときに組み手ごと写すので、字形は共有する。
+    glyphs: std::sync::Arc<[Glyph]>,
+    at: usize,
+}
+
+impl LongWord {
+    /// 次の行に置く断片。
+    fn cut(&mut self, room: f32) -> Vec<Glyph> {
+        let len = word_fit(&self.glyphs[self.at..], room);
+        let mut piece = self.glyphs[self.at..self.at + len].to_vec();
+        if self.at > 0 {
+            piece[0].joined = false;
+        }
+        self.at += len;
+        piece
+    }
+
+    fn is_done(&self) -> bool {
+        self.at >= self.glyphs.len()
+    }
 }
 
 /// 行の終わりの項目を、記号なら親の字ごと `moved` へ移す（`moved` は後ろの項目が先）。
@@ -13009,6 +13063,7 @@ impl<'a> LineBreaker<'a> {
             skipped: false,
             pos: 0,
             carry: Vec::new(),
+            long_word: None,
             align,
             pending_align: None,
             end_inset: 0.0,
@@ -13018,7 +13073,6 @@ impl<'a> LineBreaker<'a> {
             overflow_room: f32::INFINITY,
             align_last: None,
             nowrap: false,
-            break_long_words: false,
             inter_character: false,
             max_len: f32::INFINITY,
             shared: None,
@@ -13032,7 +13086,6 @@ impl<'a> LineBreaker<'a> {
         breaker.hanging = style.has(BreakStyle::HANGING);
         breaker.align_last = style.align_last;
         breaker.nowrap = style.has(BreakStyle::NOWRAP);
-        breaker.break_long_words = style.has(BreakStyle::BREAK_LONG_WORDS);
         breaker.inter_character = style.has(BreakStyle::INTER_CHARACTER);
         breaker
     }
@@ -13227,10 +13280,11 @@ impl<'a> LineBreaker<'a> {
         if self.line_inset > 0.0 {
             items.push(Item::EndInset(self.line_inset));
         }
-        let holds_next = matches!(
-            self.carry.first().or_else(|| self.rest().next()),
-            Some(Item::Math { extra, .. }) if extra.continues && extra.whole_page
-        );
+        let holds_next = self.long_word.is_none()
+            && matches!(
+                self.carry.first().or_else(|| self.rest().next()),
+                Some(Item::Math { extra, .. }) if extra.continues && extra.whole_page
+            );
         let line = Line {
             items,
             ends_paragraph,
@@ -13417,6 +13471,15 @@ impl<'a> LineBreaker<'a> {
         let mut max_len = full_len - self.end_inset;
         self.max_len = max_len;
         self.line_inset = self.end_inset;
+        if let Some(mut word) = self.long_word.take() {
+            let piece = Item::Sideways(word.cut(max_len), None);
+            if !word.is_done() {
+                self.long_word = Some(word);
+                return Some(self.finish(vec![piece], false));
+            }
+            // 最後の断片は、後ろの項目と同じ行に並ぶ。
+            self.pending.push(piece);
+        }
         let mut line: Vec<Item> = std::mem::take(&mut self.carry);
         // 行より 1 つ多く読んでから戻すので、少し余分に取る。はじめの行は、残りの項目の数まで。
         let expected = match self.last_len {
@@ -13443,14 +13506,16 @@ impl<'a> LineBreaker<'a> {
             // The rest of a word split on the previous line is still wider than a line.
             if let Some(Item::Sideways(glyphs, _)) = line.first() {
                 let wide = glyphs.iter().map(|g| g.advance).sum::<f32>() > max_len;
-                if wide && (self.break_long_words || wraps_long_word(glyphs)) {
-                    let (head, tail) = split_word(glyphs, max_len);
-                    self.carry = (!tail.is_empty())
-                        .then_some(Item::Sideways(tail, None))
-                        .into_iter()
-                        .chain(line.drain(1..))
-                        .collect();
-                    return Some(self.finish(vec![Item::Sideways(head, None)], false));
+                if wide {
+                    let mut word = LongWord {
+                        glyphs: glyphs.as_slice().into(),
+                        at: 0,
+                    };
+                    let head = Item::Sideways(word.cut(max_len), None);
+                    // 残りは次に読む項目の前に積む。`carry` に置くと、行のたびに全部を写す。
+                    self.pending.extend(line.drain(1..).rev());
+                    self.long_word = Some(word);
+                    return Some(self.finish(vec![head], false));
                 }
             }
             // 送った語が分ける位置を持ち、この行より長い（前の行より狭い行など）。収まる所で
@@ -13723,24 +13788,30 @@ impl<'a> LineBreaker<'a> {
                 }
             }
             if !self.nowrap && used + adv > max_len {
-                if let Some(pieces) = split_at_points(item) {
+                if let Some(pieces) = split_for_break(item) {
                     self.replace_next(pieces);
                     continue;
                 }
             }
             if !self.nowrap && adv > max_len {
                 if let Item::Sideways(glyphs, _) = item {
-                    if (self.break_long_words || wraps_long_word(glyphs))
-                        && line
-                            .iter()
-                            .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)))
+                    if line
+                        .iter()
+                        .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)))
                     {
-                        let (head, tail) = split_word(glyphs, max_len - used);
-                        line.push(Item::Sideways(head, None));
-                        self.consume();
-                        if !tail.is_empty() {
-                            self.carry = vec![Item::Sideways(tail, None)];
+                        let room = max_len - used;
+                        if word_fit(glyphs, room) < glyphs.len() {
+                            let mut word = LongWord {
+                                glyphs: glyphs.as_slice().into(),
+                                at: 0,
+                            };
+                            line.push(Item::Sideways(word.cut(room), None));
+                            self.consume();
+                            self.long_word = Some(word);
+                            return Some(self.finish(line, false));
                         }
+                        line.push(Item::Sideways(glyphs.clone(), None));
+                        self.consume();
                         return Some(self.finish(line, false));
                     }
                 }
@@ -14144,9 +14215,23 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32
                             || splits_spaced_script(line, i)
                             || is_em_dash_pair(&line.items[i - 1], &line.items[i]));
                     let mark = line.items[i].attaches_to(&line.items[i - 1]);
+                    // URL などを `/` の後で分けた所は、折り返せるだけで、字の間は空けない。
+                    let slash = !line.inter_character
+                        && line.items[i - 1].last_glyph().is_some_and(|g| g.ch == '/')
+                        && line.items[i]
+                            .first_glyph()
+                            .is_some_and(|g| g.ch != ' ' && g.ch < '\u{2E80}');
                     // 行の末尾で右の端を空ける印の前には、空きを置かない。
                     let end = matches!(line.items[i], Item::EndInset(_));
-                    if !prev_open && !this_head && !indent && !joined && !hyphen && !mark && !end {
+                    if !(prev_open
+                        || this_head
+                        || indent
+                        || joined
+                        || hyphen
+                        || mark
+                        || slash
+                        || end)
+                    {
                         allowed.push(i);
                     }
                 }
@@ -16386,15 +16471,20 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
             );
             let glued =
                 item.joined() || was_after || item.kinsoku_head_char().is_some_and(head_prohibited);
-            // 分けられる語は、割らずに断片の幅を順に数える。
-            if let Item::Sideways(word, Some(split)) = item {
+            // 分けられる語は、割らずに断片の幅を順に数える。分ける位置の無い語は `/` の後で割れる。
+            let cuts = match item {
+                Item::Sideways(word, split) => split
+                    .as_ref()
+                    .map(|split| (split.points(word).to_vec(), split.hyphen.advance))
+                    .filter(|(points, _)| !points.is_empty())
+                    .or_else(|| Some((slash_points(word), 0.0)).filter(|(p, _)| !p.is_empty()))
+                    .map(|(points, hyphen)| (word, points, hyphen)),
+                _ => None,
+            };
+            if let Some((word, points, hyphen_advance)) = cuts {
                 let mut start = 0;
                 let mut first = glued && count < MAX_JOINED;
-                for &point in split
-                    .points(word)
-                    .iter()
-                    .chain(std::iter::once(&word.len()))
-                {
+                for &point in points.iter().chain(std::iter::once(&word.len())) {
                     let width: f32 = word
                         .get(start..point)
                         .into_iter()
@@ -16410,7 +16500,7 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
                     }
                     // 最後の断片のほかは、ここで行が終わるとハイフンが付く。
                     let hyphen = if point < word.len() {
-                        split.hyphen.advance
+                        hyphen_advance
                     } else {
                         0.0
                     };
@@ -24477,15 +24567,14 @@ mod glyph_tests {
             g
         };
         let word = [glyph('a', 30.0, false), glyph('b', 30.0, false), held('c')];
-        let (head, tail) = split_word(&word, 65.0);
+        let (head, tail) = word.split_at(word_fit(&word, 65.0));
         assert_eq!((head.len(), tail.len()), (1, 2));
 
-        let (head, tail) = split_word(&word[1..], 40.0);
+        let (head, tail) = word[1..].split_at(word_fit(&word[1..], 40.0));
         assert_eq!((head.len(), tail.len()), (2, 0));
 
         let items = vec![Item::Sideways(word.to_vec(), None)];
         let mut breaker = LineBreaker::new(&items);
-        breaker.break_long_words = true;
         let lines: Vec<usize> = std::iter::from_fn(|| breaker.next_line(40.0))
             .take(5)
             .map(|line| match line.items.as_slice() {

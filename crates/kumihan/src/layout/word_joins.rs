@@ -117,6 +117,27 @@ pub(super) fn join_across_items(items: &mut [Item], vertical: bool) {
         }
         start += len.max(1);
     }
+    if vertical {
+        join_slash_digits(items);
+    }
+}
+
+/// 縦中横の数字と `/` の間では折り返さない（日付や分数）。
+fn join_slash_digits(items: &mut [Item]) {
+    for i in 1..items.len() {
+        let joins = match (&items[i - 1], &items[i]) {
+            (Item::Tcy { .. }, Item::Glyph(g)) => g.ch == '/',
+            (Item::Glyph(g), Item::Tcy { glyphs, .. }) => {
+                g.ch == '/' && glyphs.first().is_some_and(|d| d.ch.is_numeric())
+            }
+            _ => false,
+        };
+        if joins {
+            if let Some(g) = items[i].first_glyph_mut() {
+                g.joined = true;
+            }
+        }
+    }
 }
 
 fn join_chain(chain: &mut [Item], vertical: bool) {
@@ -134,7 +155,10 @@ fn join_chain(chain: &mut [Item], vertical: bool) {
         }
         // 欧文の語。縦書きでは、横倒しにする字の並びを語にする（立てる字は 1 字ずつ折れる）。
         let word = |c: char| is_word_letter(c) || is_word_joiner(c);
-        let latin = (!vertical || (a.rotated_in_vertical() && b.rotated_in_vertical()))
+        // URL などは `/` の後の字の前で折り返せる。
+        let after_slash = super::breaks_after_slash(a.ch, b.ch);
+        let latin = !after_slash
+            && (!vertical || (a.rotated_in_vertical() && b.rotated_in_vertical()))
             && word(a.ch)
             && word(b.ch)
             // 引用符どうしは字ごと。改行できない空白の前後では、要素が無くても折れない。
