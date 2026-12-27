@@ -3423,6 +3423,8 @@ fn push_horizontal_text(
     let from = items.len();
     let mut offset = base_offset;
     let mut first = true;
+    // 語の字形をためる入れ物。区間の語で使い回し、項目には語の長さの写しを渡す。
+    let mut word: Vec<Glyph> = Vec::new();
     let mut parts = text.split('\u{00ad}').peekable();
     while let Some(part) = parts.next() {
         let first_part = first;
@@ -3463,7 +3465,7 @@ fn push_horizontal_text(
             shared: std::cell::OnceCell::new(),
         };
         offset += len + 1; // +1 for the soft hyphen
-        let mut word: Vec<Glyph> = Vec::new();
+
         // 語に字が 1 つでもあるか。引用符や空白だけの並びは語にせず、1 字ずつの項目にして禁則の表で扱う。
         let mut has_letter = false;
         for g in glyphs {
@@ -3754,11 +3756,12 @@ fn flush_word(
     style: &RunStyle,
     items: &mut Vec<Item>,
 ) {
-    let glyphs = std::mem::take(word);
     if std::mem::take(has_letter) {
-        push_word(shaper, source, glyphs, size, style, items);
+        let mut exact = Vec::with_capacity(word.len());
+        exact.append(word);
+        push_word(shaper, source, exact, size, style, items);
     } else {
-        for g in glyphs {
+        for g in word.drain(..) {
             push_spaced(items, Item::Glyph(g), size, false, style.shape.autospace);
         }
     }
