@@ -161,7 +161,7 @@ fn work_of(rows: &mut RowWork, outline: &GlyphOutline, device: Ts, width: u32, h
         PathCommand::CurveTo(a, b, c) => Command::CurveTo(at(a), at(b), at(c)),
         PathCommand::Close => Command::Close,
     });
-    rows.of(commands, width, height)
+    rows.of(commands, width, height, 0.0)
 }
 
 /// 道の箱の、面の中の画素の数。

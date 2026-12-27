@@ -1016,78 +1016,98 @@ impl GlyphCache {
 const MAX_GLYPH_PIXELS: u64 = 16 * 1024 * 1024;
 
 /// 1 字形の道を塗る手間（[`RowWork`]）の上限。塗る手間は、画素の数とは別に、行を横切る辺の数の
-/// 2 乗で増えるので、画素の上限とは別に数える。
-#[cfg(feature = "color-glyphs")]
-const MAX_ROW_WORK: u64 = 40_000_000;
+/// 2 乗で増えるので、画素の上限とは別に数える。単色の字、色の層、字の縁で同じ値を使う。
+/// 上限いっぱいの形でも、1 字形の塗りは 1 秒ほどで終わる。
+const MAX_ROW_WORK: u64 = 100_000_000;
 
 /// 道を塗る手間の見積もり。zeno は、行ごとの升の並びを先頭から辿って升を足すので、手間は行に
-/// 足す升の数と並びの長さの積で増える。面の行ごとに、辺が足す升の数を合計し、
+/// 足す升の数と並びの長さの積で増える。画像の行ごとに、辺が足す升の数を合計し、
 /// その数 × min(その数, 幅) を足し合わせる。
-#[cfg(feature = "color-glyphs")]
 #[derive(Default)]
 struct RowWork {
     /// 行ごとの升の数の、前の行との差。使い終えた所は 0 に戻す。
     rows: Vec<f64>,
 }
 
-#[cfg(feature = "color-glyphs")]
 impl RowWork {
-    /// `commands` は `width`×`height` の面の座標。曲線は制御点の折れ線で数え、
-    /// 閉じていない輪郭は閉じる辺も数える。
+    /// `commands` は `width`×`height` の画像の座標。曲線は制御点の折れ線で数え、
+    /// 閉じていない輪郭は閉じる辺も数える。`stroke` が 0 なら塗り、正ならその太さの線で、
+    /// 辺を道の両側の 2 本にし、頂点ごとに丸い角の辺を足す。
     fn of(
         &mut self,
         commands: impl IntoIterator<Item = impl Borrow<Command>>,
         width: u32,
         height: u32,
+        stroke: f32,
     ) -> u64 {
         if width == 0 || height == 0 {
             return 0;
         }
         self.rows.resize(height as usize + 1, 0.0);
         let (wide, last) = (f64::from(width), f64::from(height - 1));
+        let half = f64::from(stroke) / 2.0;
         let rows = &mut self.rows;
         let (mut first, mut end) = (usize::MAX, 0);
-        let mut line = |from: &mut (f32, f32), to: (f32, f32)| {
-            let dx = f64::from((to.0 - from.0).abs());
-            let (low, high) = (f64::from(from.1.min(to.1)), f64::from(from.1.max(to.1)));
-            *from = to;
+        // `low`..=`high` の行に、`cells` 個ずつ升を足す。
+        let mut add = |low: f64, high: f64, cells: f64| {
             if high < 0.0 || low >= f64::from(height) {
                 return;
             }
-            // 真横の辺は、zeno が終点の升へ移るだけで、行を辿らない。
-            let cells = if low == high {
-                1.0
-            } else {
-                (dx / (high - low).max(1.0) + 1.0).min(wide + 1.0)
-            };
             let top = low.max(0.0) as usize;
             let bottom = high.min(last) as usize + 1;
             rows[top] += cells;
             rows[bottom] -= cells;
             (first, end) = (first.min(top), end.max(bottom));
         };
+        let mut line = |from: &mut (f32, f32), to: (f32, f32)| {
+            let dx = f64::from((to.0 - from.0).abs());
+            let (low, high) = (f64::from(from.1.min(to.1)), f64::from(from.1.max(to.1)));
+            *from = to;
+            // 真横の辺は、zeno が終点の升へ移るだけで、行を辿らない。
+            let cells = if low == high {
+                1.0
+            } else {
+                (dx / (high - low).max(1.0) + 1.0).min(wide + 1.0)
+            };
+            if half > 0.0 {
+                add(low - half, high - half, cells);
+                add(low + half, high + half, cells);
+                let y = f64::from(to.1);
+                add(y - half, y + half, 2.0);
+            } else {
+                add(low, high, cells);
+            }
+        };
         let (mut start, mut at) = ((0.0f32, 0.0f32), None);
+        // 移るだけの所と、始点に居るときの閉じには、辺が無い。
         for command in commands {
-            let from = at.get_or_insert(start);
             match *command.borrow() {
                 Command::MoveTo(a) => {
-                    line(from, start);
+                    if let Some(from) = at.as_mut().filter(|from| **from != start) {
+                        line(from, start);
+                    }
                     (start, at) = ((a.x, a.y), Some((a.x, a.y)));
                 }
-                Command::LineTo(a) => line(from, (a.x, a.y)),
+                Command::LineTo(a) => line(at.get_or_insert(start), (a.x, a.y)),
                 Command::QuadTo(a, b) => {
+                    let from = at.get_or_insert(start);
                     line(from, (a.x, a.y));
                     line(from, (b.x, b.y));
                 }
                 Command::CurveTo(a, b, c) => {
+                    let from = at.get_or_insert(start);
                     line(from, (a.x, a.y));
                     line(from, (b.x, b.y));
                     line(from, (c.x, c.y));
                 }
-                Command::Close => line(from, start),
+                Command::Close => {
+                    if let Some(from) = at.as_mut().filter(|from| **from != start) {
+                        line(from, start);
+                    }
+                }
             }
         }
-        if let Some(from) = at.as_mut() {
+        if let Some(from) = at.as_mut().filter(|from| **from != start) {
             line(from, start);
         }
         if first > end {
@@ -1100,6 +1120,48 @@ impl RowWork {
         }
         work as u64
     }
+}
+
+/// 道の箱に合わせた画像で、[`RowWork`] を数える。画像は太さ `stroke` の分だけ広げる。
+/// 数でない座標と、字を描く大きさを大きく超える箱は `u64::MAX`。
+fn path_work<C: Borrow<Command>>(
+    commands: impl IntoIterator<Item = C> + Clone,
+    stroke: f32,
+) -> u64 {
+    let mut low = swash::zeno::Point::new(f32::INFINITY, f32::INFINITY);
+    let mut high = swash::zeno::Point::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let mut see = |point: swash::zeno::Point| {
+        (low.x, low.y) = (low.x.min(point.x), low.y.min(point.y));
+        (high.x, high.y) = (high.x.max(point.x), high.y.max(point.y));
+    };
+    for command in commands.clone() {
+        match *command.borrow() {
+            Command::MoveTo(a) | Command::LineTo(a) => see(a),
+            Command::QuadTo(a, b) => [a, b].into_iter().for_each(&mut see),
+            Command::CurveTo(a, b, c) => [a, b, c].into_iter().for_each(&mut see),
+            Command::Close => {}
+        }
+    }
+    if low.x > high.x {
+        return 0;
+    }
+    let width = (high.x - low.x + stroke).ceil() + 1.0;
+    let height = (high.y - low.y + stroke).ceil() + 1.0;
+    let most = 4.0 * MAX_GLYPH_DEVICE_SIZE;
+    if !(width <= most && height <= most) {
+        return u64::MAX;
+    }
+    let grow = stroke / 2.0;
+    let at =
+        |p: swash::zeno::Point| swash::zeno::Point::new(p.x - low.x + grow, p.y - low.y + grow);
+    let moved = commands.into_iter().map(|command| match *command.borrow() {
+        Command::MoveTo(a) => Command::MoveTo(at(a)),
+        Command::LineTo(a) => Command::LineTo(at(a)),
+        Command::QuadTo(a, b) => Command::QuadTo(at(a), at(b)),
+        Command::CurveTo(a, b, c) => Command::CurveTo(at(a), at(b), at(c)),
+        Command::Close => Command::Close,
+    });
+    RowWork::default().of(moved, width as u32, height as u32, stroke)
 }
 
 /// The largest size, in device pixels, that a glyph is drawn at. A glyph of
@@ -1274,58 +1336,8 @@ fn drawn_weight(font: Option<&RenderFont>, glyph: &GlyphPlacement) -> u16 {
     }
 }
 
-/// Draw the glyph of `key`: its image, `Ok(None)` when it has nothing to
-/// draw, or why it cannot be drawn.
 /// 線を引く輪郭の手順の上限。線を引く手間は手順の数に比例し、太い線では 1 手順が重い。
 const MAX_STROKE_COMMANDS: usize = 16 * 1024;
-/// 線を引く手間の見積もり（[`stroke_cost`]）の上限。塗りを覆いにする手間は、1 行を横切る辺の数の
-/// 2 乗で増え、線は辺を増やして長くする。上限いっぱいの形は、1 字形で 0.2 秒ほどになる。
-const MAX_STROKE_COST: f64 = 8.0 * 1024.0 * 1024.0;
-
-/// 高さ `rows` 画素の画像に、太さ `width` の線を道に沿って引く手間の見積もり。道の |dx|+|dy| と
-/// 手順ごとの太さ（角の丸めが足す辺）の和を、行の数で分けて、2 乗して足し合わせた値。
-fn stroke_cost(commands: impl IntoIterator<Item = impl Borrow<Command>>, width: f32) -> f64 {
-    let width = f64::from(width);
-    let (mut start, mut at) = ((0.0, 0.0), (0.0, 0.0));
-    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut travel = 0.0;
-    for command in commands {
-        let mut to = |point: &swash::zeno::Point| {
-            let next = (f64::from(point.x), f64::from(point.y));
-            travel += (next.0 - at.0).abs() + (next.1 - at.1).abs();
-            at = next;
-            min_y = min_y.min(next.1);
-            max_y = max_y.max(next.1);
-        };
-        match command.borrow() {
-            // 移るだけで、辺は無い。
-            Command::MoveTo(a) => {
-                at = (f64::from(a.x), f64::from(a.y));
-                start = at;
-                min_y = min_y.min(at.1);
-                max_y = max_y.max(at.1);
-                continue;
-            }
-            Command::LineTo(a) => to(a),
-            Command::QuadTo(a, b) => {
-                to(a);
-                to(b);
-            }
-            Command::CurveTo(a, b, c) => {
-                to(a);
-                to(b);
-                to(c);
-            }
-            Command::Close => {
-                travel += (start.0 - at.0).abs() + (start.1 - at.1).abs();
-                at = start;
-            }
-        }
-        travel += width;
-    }
-    let rows = (max_y - min_y + width).max(1.0);
-    travel * travel / rows
-}
 
 /// 字形の輪郭に沿った線の画像。塗りと同じ縮尺・ヒンティング・斜体の輪郭に引く。
 fn draw_stroke(
@@ -1374,9 +1386,7 @@ fn draw_stroke(
         return Err(GlyphError::TooLarge);
     }
     let width = key.stroke as f32 / 8.0;
-    // 非数の見積もりも断る。
-    let cost = stroke_cost(path.commands(), width);
-    if cost.is_nan() || cost > MAX_STROKE_COST {
+    if path_work(path.commands(), width) > MAX_ROW_WORK {
         return Err(GlyphError::TooLarge);
     }
     // 画像は丸ごと確保するので、先に大きさを確かめる。
@@ -1411,6 +1421,8 @@ fn draw_stroke(
     }))
 }
 
+/// Draw the glyph of `key`: its image, `Ok(None)` when it has nothing to
+/// draw, or why it cannot be drawn.
 fn draw_glyph(
     scaling: &mut Scaling,
     png_cache: &mut color_bitmap::PngCache,
@@ -1422,11 +1434,13 @@ fn draw_glyph(
     // that fails ends the process, which no guard can stop. An outline is sized from its
     // points; a colour bitmap sizes itself before it is decoded.
     let scaled = scale_glyph(&mut scaling.context, &mut scaling.outline, font, key);
-    if scaled.is_some()
-        && outline_pixels(scaling.outline.path().commands())
-            .is_some_and(|pixels| pixels > MAX_GLYPH_PIXELS)
-    {
-        return Err(GlyphError::TooLarge);
+    if scaled.is_some() {
+        let commands = scaling.outline.path().commands();
+        if outline_pixels(commands.clone()).is_some_and(|pixels| pixels > MAX_GLYPH_PIXELS)
+            || path_work(commands, 0.0) > MAX_ROW_WORK
+        {
+            return Err(GlyphError::TooLarge);
+        }
     }
     let image = match render_image(scaling, png_cache, font, key, scaled) {
         Rendering::Image(image) => image,
@@ -2100,17 +2114,18 @@ impl Fonts {
     /// [`GlyphError`] when the glyph should be drawn and cannot be: `scale`
     /// is not a number from [`Fonts::MIN_GLYPH_SCALE`] to [`Fonts::MAX_GLYPH_SCALE`], the font is not
     /// in these `Fonts`, the image would have more than 16 Mpx or the size on
-    /// the device is over 16,384 px, or the font could not draw it. A
-    /// renderer skips a glyph that has no image.
+    /// the device is over 16,384 px, the outline has so many edges across the
+    /// same rows that filling it would take too long, or the font could not
+    /// draw it. A renderer skips a glyph that has no image.
     ///
     /// A glyph of colour layers (the `COLR` table, versions 0 and 1) is drawn in
     /// colour, in the first palette of the font, from the steps that
     /// [`Fonts::glyph_paint`] gives; a layer in the colour of the text takes
     /// the [colour](GlyphPlacement::color) of the glyph. When it has too many
-    /// layers, would take too much painting, or has paths that add up to more
-    /// than 2,000,000 px at this size, or when the `color-glyphs`
-    /// feature is off, its one-colour outline is drawn as a mask instead, and
-    /// a glyph without one is a [`GlyphError`].
+    /// layers or would take too much painting at this size (too many pixels, or
+    /// paths with too many edges across the same rows), or when the
+    /// `color-glyphs` feature is off, its one-colour outline is drawn as a mask
+    /// instead, and a glyph without one is a [`GlyphError`].
     /// These glyphs are not hinted: their steps are the same at every size.
     ///
     /// A glyph that a colour bitmap font (`sbix`, or `CBLC` and `CBDT`) holds as a PNG is drawn from that
@@ -2588,10 +2603,44 @@ mod tests {
             path.push(Command::Close);
             path
         };
-        assert!(stroke_cost(zigzag(512, 256.0), 16.0) > MAX_STROKE_COST);
+        assert!(path_work(&zigzag(1024, 256.0), 16.0) > MAX_ROW_WORK);
         // 本文と見出しの大きさの、手順の多い字は通る。
-        assert!(stroke_cost(zigzag(400, 16.0), 2.0) < MAX_STROKE_COST);
-        assert!(stroke_cost(zigzag(60, 200.0), 20.0) < MAX_STROKE_COST);
+        assert!(path_work(&zigzag(400, 16.0), 2.0) < MAX_ROW_WORK);
+        assert!(path_work(&zigzag(60, 200.0), 20.0) < MAX_ROW_WORK);
+    }
+
+    #[test]
+    fn a_path_with_many_edges_across_the_same_rows_is_over_the_limit() {
+        let point = |x: f32, y: f32| swash::zeno::Point::new(x, y);
+        // 幅と高さが `em` の箱を、縦の辺 `count` 本で往復する。
+        let columns = |count: usize, em: f32| {
+            let mut path = vec![Command::MoveTo(point(0.0, 0.0))];
+            for i in 1..count {
+                let y = if i % 2 == 1 { em } else { 0.0 };
+                path.push(Command::LineTo(point(i as f32 * em / count as f32, y)));
+            }
+            path.push(Command::Close);
+            path
+        };
+        assert!(path_work(&columns(400, 4000.0), 0.0) > MAX_ROW_WORK);
+        assert!(path_work(&columns(60, 4000.0), 0.0) < MAX_ROW_WORK);
+        // 手順が多くても、行ごとに重ならなければ通る。
+        let steps: Vec<Command> = (0..10_000)
+            .map(|i| {
+                let at = point((i % 2) as f32 * 40.0, i as f32 * 0.4);
+                if i == 0 {
+                    Command::MoveTo(at)
+                } else {
+                    Command::LineTo(at)
+                }
+            })
+            .collect();
+        assert!(path_work(&steps, 0.0) < MAX_ROW_WORK);
+        let broken = [
+            Command::MoveTo(point(0.0, 0.0)),
+            Command::LineTo(point(f32::INFINITY, 1.0)),
+        ];
+        assert_eq!(path_work(&broken, 0.0), u64::MAX);
     }
 
     #[test]
