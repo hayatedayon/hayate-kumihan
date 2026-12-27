@@ -76,9 +76,10 @@ pub enum Inline {
     /// Inline MathML. `markup` is the raw `<math>` element for
     /// typesetting; `text` is the flattened approximation that
     /// plain text, search and offsets are based on (unchanged
-    /// from the text-only handling). When the author supplied
-    /// `alttext`, that text is used as a plain Text inline
-    /// instead and no Math inline is produced.
+    /// from the text-only handling). `text` is the `alttext` when
+    /// the author supplied one. A formula whose `alttext` or markup
+    /// is too long to typeset is a plain Text inline instead (a
+    /// display formula keeps a stub `markup`).
     Math {
         markup: String,
         text: String,

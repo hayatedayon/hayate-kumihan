@@ -995,7 +995,7 @@ impl Shaper<'_> {
                 let crate::DisplayItem::Glyph(g) = item else {
                     continue;
                 };
-                if g.annotation || g.char_len < 2 {
+                if !g.may_be_ligature() {
                     continue;
                 }
                 // 縦組みのページの中の横の行もあるので、立てた字と寝かせた字の両方を引く。

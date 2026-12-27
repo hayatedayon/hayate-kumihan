@@ -1308,7 +1308,7 @@ mod manifest_order_tests {
             .iter()
             .flat_map(|p| &p.items)
             .filter_map(|i| match i {
-                crate::DisplayItem::Glyph(g) if !g.annotation => Some(g.ch),
+                crate::DisplayItem::Glyph(g) if !g.annotation() => Some(g.ch),
                 _ => None,
             })
             .collect();

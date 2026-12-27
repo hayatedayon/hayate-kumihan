@@ -36,7 +36,7 @@ fn lay(body: &str, vertical: bool) -> Page {
 fn marks(page: &Page) -> usize {
     page.items
         .iter()
-        .filter(|item| matches!(item, DisplayItem::Glyph(g) if g.annotation))
+        .filter(|item| matches!(item, DisplayItem::Glyph(g) if g.annotation()))
         .count()
 }
 

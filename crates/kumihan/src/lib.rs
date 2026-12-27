@@ -4671,7 +4671,7 @@ mod layout_tests {
                     .pages;
                 count += glyphs(&pages[0])
                     .iter()
-                    .filter(|g| g.annotation && g.ch == '-')
+                    .filter(|g| g.annotation() && g.ch == '-')
                     .count();
             }
             count
@@ -4707,7 +4707,7 @@ mod layout_tests {
                 .pages;
             count += glyphs(&pages[0])
                 .iter()
-                .filter(|g| g.annotation && g.ch == '-')
+                .filter(|g| g.annotation() && g.ch == '-')
                 .count();
         }
         count
@@ -5043,8 +5043,8 @@ mod layout_tests {
                         "glyph off page: vertical={vertical} {:?}",
                         (g.ch, g.x, g.y)
                     );
-                    assert!(g.char_offset >= previous_offset || g.annotation);
-                    if !g.annotation {
+                    assert!(g.char_offset >= previous_offset || g.annotation());
+                    if !g.annotation() {
                         previous_offset = g.char_offset;
                     }
                 }
@@ -5053,7 +5053,7 @@ mod layout_tests {
                 // order of each group.
                 let mut heads: std::collections::HashMap<i32, &GlyphPlacement> =
                     std::collections::HashMap::new();
-                for g in gs.iter().filter(|g| !g.annotation) {
+                for g in gs.iter().filter(|g| !g.annotation()) {
                     let key = if vertical {
                         (g.x / 4.0).round() as i32
                     } else {
@@ -5440,7 +5440,7 @@ mod layout_tests {
             .position(|page| {
                 glyphs(page)
                     .iter()
-                    .any(|g| !g.annotation && g.char_offset as usize == offset && g.ch == '終')
+                    .any(|g| !g.annotation() && g.char_offset as usize == offset && g.ch == '終')
             })
             .expect("the heading is on a page");
         assert!(page > 0, "the heading is not on the first page");
@@ -5472,7 +5472,7 @@ mod layout_tests {
         let mut page_of = std::collections::BTreeMap::new();
         for (index, page) in pages.iter().enumerate() {
             // The readings of ruby are drawn at their base character's offset.
-            for glyph in glyphs(page).into_iter().filter(|g| !g.annotation) {
+            for glyph in glyphs(page).into_iter().filter(|g| !g.annotation()) {
                 page_of.insert(glyph.char_offset as usize, (index, glyph.ch));
             }
         }
@@ -6865,7 +6865,7 @@ mod layout_tests {
             })
             .collect();
         let base = glyphs.iter().find(|g| g.ch == '町').unwrap();
-        let rt = glyphs.iter().find(|g| g.annotation).unwrap();
+        let rt = glyphs.iter().find(|g| g.annotation()).unwrap();
         assert!(rt.x < base.x, "left ruby {} vs base {}", rt.x, base.x);
 
         // Hanging indent: first column starts at 2em, wrapped
@@ -6887,7 +6887,7 @@ mod layout_tests {
             .items
             .iter()
             .filter_map(|item| match item {
-                DisplayItem::Glyph(g) if !g.annotation => Some(g),
+                DisplayItem::Glyph(g) if !g.annotation() => Some(g),
                 _ => None,
             })
             .collect();
@@ -8170,7 +8170,7 @@ mod coverage_tests {
             .enumerate()
             .flat_map(|(n, p)| p.items.iter().map(move |i| (n, i)))
             .filter_map(|(n, i)| match i {
-                DisplayItem::Glyph(g) if !g.annotation => Some((n, g.ch, g.x, g.y)),
+                DisplayItem::Glyph(g) if !g.annotation() => Some((n, g.ch, g.x, g.y)),
                 _ => None,
             })
             .collect()
@@ -8284,7 +8284,7 @@ mod coverage_tests {
             .iter()
             .flat_map(|p| &p.items)
             .filter_map(|i| match i {
-                DisplayItem::Glyph(g) if !g.annotation => Some(g.ch),
+                DisplayItem::Glyph(g) if !g.annotation() => Some(g.ch),
                 _ => None,
             })
             .collect()
@@ -9515,7 +9515,7 @@ mod segment_break_tests {
             .iter()
             .flat_map(|p| &p.items)
             .filter_map(|i| match i {
-                DisplayItem::Glyph(g) if !g.annotation => {
+                DisplayItem::Glyph(g) if !g.annotation() => {
                     Some((g.ch, g.char_offset as usize, g.char_len as usize))
                 }
                 _ => None,

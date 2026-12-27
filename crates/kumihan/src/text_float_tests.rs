@@ -56,7 +56,7 @@ fn glyphs(page: &Page) -> Vec<&GlyphPlacement> {
     page.items
         .iter()
         .filter_map(|i| match i {
-            DisplayItem::Glyph(g) if !g.annotation => Some(g),
+            DisplayItem::Glyph(g) if !g.annotation() => Some(g),
             _ => None,
         })
         .collect()

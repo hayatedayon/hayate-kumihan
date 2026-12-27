@@ -45,7 +45,10 @@ pub(crate) fn srcset_pick(srcset: &str) -> Option<String> {
     best.map(|(_, url)| url)
 }
 
-/// `display="block"` の式で、組まずに本文の字で置くもの（`alttext` のある式と大きすぎる式）の、
+/// これより長い `alttext`（字の数）の式と、大きすぎる式は、組まずに本文の字で置く。
+pub(crate) const MAX_TYPESET_ALTTEXT: usize = 4096;
+
+/// `display="block"` の式で、組まずに本文の字で置くもの（長すぎる `alttext` の式と大きすぎる式）の、
 /// 本文に残す印。行の置き方と `math` 要素の指定は、組む式と同じに扱う。
 /// `markup` を読む所を足すときは、この印を先に見る。
 pub(crate) const REPLACED_BLOCK_MATH: &str = "<math display=\"block\"/>";
@@ -67,15 +70,17 @@ pub(crate) fn math_is_block(markup: &str) -> bool {
     tag_attr(&markup[..end], "display").is_some_and(|v| v == "block")
 }
 
-pub(crate) fn mathml_to_text(markup: &str) -> String {
-    // `alttext` は `math` の開きタグのものだけを読む。
+/// `math` の開きタグの、空でない `alttext`。
+pub(crate) fn math_alttext(markup: &str) -> Option<Cow<'_, str>> {
     let root_end = TagEnds::default()
         .end(markup, 0)
         .map_or(markup.len(), |end| end - 1);
-    if let Some(alt) = tag_attr(&markup[..root_end], "alttext") {
-        if !alt.trim().is_empty() {
-            return alt.into_owned();
-        }
+    tag_attr(&markup[..root_end], "alttext").filter(|alt| !alt.trim().is_empty())
+}
+
+pub(crate) fn mathml_to_text(markup: &str) -> String {
+    if let Some(alt) = math_alttext(markup) {
+        return alt.into_owned();
     }
     let mut out = String::new();
     // (tag, element children seen)
@@ -88,6 +93,8 @@ pub(crate) fn mathml_to_text(markup: &str) -> String {
     // CDATA の区画で区切れた字。
     let mut pending = String::new();
     let mut lexer = Lexer::new(markup);
+    // 開いている `maction`。出す字は、選ばれた子の分だけ。
+    let mut actions: Vec<Action> = Vec::new();
     while let Some(lexeme) = lexer.next_lexeme() {
         if hidden_depth == 0 {
             pending.push_str(&decode_entities(lexeme.text));
@@ -106,6 +113,14 @@ pub(crate) fn mathml_to_text(markup: &str) -> String {
         let closing = tag.starts_with('/');
         let self_closing = tag.ends_with('/');
         let name = tag_local_name(tag);
+        // `maction` の子の始まり（隠す要素も数える）。
+        if !closing {
+            if let Some(action) = actions.last_mut() {
+                if action.depth == stack.len() {
+                    action.children.push(out.len());
+                }
+            }
+        }
         if closing {
             if matches!(&*name, "mphantom" | "annotation" | "annotation-xml") && hidden_depth > 0 {
                 hidden_depth -= 1;
@@ -116,11 +131,17 @@ pub(crate) fn mathml_to_text(markup: &str) -> String {
                 .map(|pos| stack[pos].2.clone());
             if let Some(pos) = stack.iter().rposition(|(t, _, _)| *t == name) {
                 stack.truncate(pos);
+                while actions.last().is_some_and(|a| a.depth > pos) {
+                    if let Some(action) = actions.pop() {
+                        action.keep_selected(&mut out);
+                    }
+                }
             }
             if hidden_depth == 0 {
                 match &*name {
                     "msqrt" | "mroot" => out.push(')'),
                     "mfenced" => out.push_str(close_text.as_deref().unwrap_or(")")),
+                    "ms" => out.push_str(close_text.as_deref().unwrap_or("")),
                     "mtable" => out.push(']'),
                     "mtr" | "mlabeledtr" => out.push(';'),
                     _ => {}
@@ -175,17 +196,69 @@ pub(crate) fn mathml_to_text(markup: &str) -> String {
             }
             "mtable" => out.push('['),
             "mspace" => out.push(' '),
+            // 画像の字形は使わず、`alt` の字を出す。字を持つ要素の外では、組まないので出さない。
+            "mglyph" if stack.last().is_some_and(|(t, ..)| is_math_token(t)) => {
+                out.push_str(tag_attr(tag, "alt").as_deref().unwrap_or(""))
+            }
+            // `ms` の引用符は、指定があるときだけ出す。
+            "ms" => {
+                out.push_str(tag_attr(tag, "lquote").as_deref().unwrap_or(""));
+                close_text = tag_attr(tag, "rquote").map_or_else(String::new, |v| v.into_owned());
+            }
             _ => {}
         }
-        if name == "mfenced" && self_closing {
+        if matches!(&*name, "mfenced" | "ms") && self_closing {
             out.push_str(&close_text);
         }
         if !self_closing && stack.len() < MAX_ELEMENT_DEPTH {
+            if name == "maction" {
+                actions.push(Action {
+                    depth: stack.len() + 1,
+                    selection: tag_attr(tag, "selection").and_then(|v| v.trim().parse().ok()),
+                    start: out.len(),
+                    children: Vec::new(),
+                });
+            }
             stack.push((name, 0, close_text));
         }
         if out.len() > 64 * 1024 {
             break;
         }
     }
+    while let Some(action) = actions.pop() {
+        action.keep_selected(&mut out);
+    }
     out
+}
+
+/// 字を持つ MathML の要素か。
+pub(crate) fn is_math_token(name: &str) -> bool {
+    matches!(name, "mi" | "mn" | "mo" | "mtext" | "ms" | "mchar")
+}
+
+/// 開いている `maction` の、出した字の中の位置。
+struct Action {
+    /// 子の要素を数える、要素の入れ子の深さ。
+    depth: usize,
+    selection: Option<usize>,
+    /// `maction` の中の字の始まり。
+    start: usize,
+    /// 子の要素ごとの、字の始まり。
+    children: Vec<usize>,
+}
+
+impl Action {
+    /// 中の字を、選ばれた子（1 始まり。無いか範囲の外なら 1 つ目）の字だけにする。
+    fn keep_selected(self, out: &mut String) {
+        let index = self
+            .selection
+            .filter(|&n| n >= 1 && n <= self.children.len())
+            .unwrap_or(1)
+            - 1;
+        let from = self.children.get(index).copied().unwrap_or(out.len());
+        let to = self.children.get(index + 1).copied().unwrap_or(out.len());
+        let kept = out[from..to].to_string();
+        out.truncate(self.start);
+        out.push_str(&kept);
+    }
 }

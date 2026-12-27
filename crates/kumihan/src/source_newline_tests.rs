@@ -42,7 +42,7 @@ fn glyphs(body: &str, vertical: bool) -> Vec<(char, i32, i32, u32, u16)> {
         .iter()
         .filter_map(|item| match item {
             // 読みや圏点の字形は、本文の字ではないので比べない。
-            DisplayItem::Glyph(g) if !g.annotation => Some((
+            DisplayItem::Glyph(g) if !g.annotation() => Some((
                 g.ch,
                 (g.x * 4.0).round() as i32,
                 (g.y * 4.0).round() as i32,

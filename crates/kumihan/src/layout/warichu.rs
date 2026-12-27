@@ -381,7 +381,7 @@ mod tests {
             .iter()
             .flat_map(|p| &p.items)
             .filter_map(|i| match i {
-                DisplayItem::Glyph(g) if !g.annotation => Some(g),
+                DisplayItem::Glyph(g) if !g.annotation() => Some(g),
                 _ => None,
             })
             .collect()

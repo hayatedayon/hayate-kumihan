@@ -225,10 +225,10 @@ anchors	[]
 semantics	[]
 B0 tag=p class=- len=3 hash=ed78e11917d270e9 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:2000:d8e2e585047acd697 | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d9dd33219bfbcf756]
   T@0 "式" link=- len=3 hash=ed78e11917d270e9 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:2000:d8e2e585047acd697 | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d9dd33219bfbcf756]
-  T@1 "x+y" link=- len=3 hash=ed78e11917d270e9 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:2000:d8e2e585047acd697 | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d9dd33219bfbcf756]
+  M@1 13604548995330293702 "x+y" link=- len=3 hash=ed78e11917d270e9 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:2000:d8e2e585047acd697 | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d9dd33219bfbcf756]
   T@4 "後" link=- len=3 hash=ed78e11917d270e9 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:2000:d8e2e585047acd697 | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d9dd33219bfbcf756]
-layout-no-relations	blocks=1 hash=ea5cf372bce002cc anchors=[]
-layout-all	blocks=1 hash=9c4a0659f7dcebcc anchors=[]
+layout-no-relations	blocks=1 hash=eb97003d9830b862 anchors=[]
+layout-all	blocks=1 hash=52a1e68dae930b6a anchors=[]
 
 ## math-structure
 plain	前a/bx^2√(z)後

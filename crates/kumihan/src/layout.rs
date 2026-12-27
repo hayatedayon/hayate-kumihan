@@ -25,9 +25,9 @@ use crate::css::{
 };
 use crate::display::{
     mark_positioned, restack, transformed_bounds, union_rect, ClipCoord, ClipPath, DisplayEffects,
-    DisplayItem, FilterFn, GlyphPlacement, Gradient, ImageHandle, ImageMeta, ImagePlacement,
-    LineInk, LinkArea, LinkTarget, Page, PaintMarks, PlacedFrom, Rect, RectMark, RectPlacement,
-    Shadow, StrokeOrder, TextStroke, Transform, NO_BREAK_OFFSET, UNCOUNTED_BREAK,
+    DisplayItem, FilterFn, GlyphKind, GlyphPlacement, Gradient, ImageHandle, ImageMeta,
+    ImagePlacement, LineInk, LinkArea, LinkTarget, Page, PaintMarks, PlacedFrom, Rect, RectMark,
+    RectPlacement, Shadow, StrokeOrder, TextStroke, Transform, NO_BREAK_OFFSET, UNCOUNTED_BREAK,
 };
 use crate::fonts::{FontId, FontSystem, FontWeight, GlyphFlags};
 use crate::html::{
@@ -76,6 +76,7 @@ mod latin_body_tests;
 #[cfg(test)]
 mod latin_font_tests;
 mod math;
+mod math_dict;
 #[cfg(test)]
 mod mincho_tests;
 #[cfg(test)]
@@ -529,6 +530,8 @@ struct MathExtra {
     continues: bool,
     /// 行は分けても、ページは分けない式（本文の範囲を区切りごとに分けられない式）。
     whole_page: bool,
+    /// 本文が `alttext` の式で、どの字形も式の全体を指す。
+    described: bool,
     /// 画面の行の長さに合わせて縮めた倍率。次の行へ送ったときに、戻してそこで合わせ直す。
     unshrunk: Option<f32>,
 }
@@ -1594,7 +1597,7 @@ fn cover_transformed_glyphs(page: &mut Page) {
         let range = link.glyphs.start as usize..link.glyphs.end as usize;
         let glyphs = items.get(range).unwrap_or_default().iter();
         let glyphs = glyphs.filter_map(|item| match item {
-            DisplayItem::Glyph(g) if !g.annotation => Some(g),
+            DisplayItem::Glyph(g) if !g.annotation() => Some(g),
             _ => None,
         });
         if !glyphs.clone().any(|g| g.effects().transform.is_some()) {
@@ -2396,8 +2399,11 @@ fn settle_ranges(items: &mut [Item]) {
             for item in &mut extra.fallback {
                 item.for_each_glyph_mut(|g| settle_range(&mut before, g));
             }
-            for (glyph, ..) in glyphs {
-                settle_range(&mut cluster, glyph);
+            // ページを分けない式の字形は、どれも式の全体を指したままにする。
+            if !extra.whole_page {
+                for (glyph, ..) in glyphs {
+                    settle_range(&mut cluster, glyph);
+                }
             }
             continue;
         }
@@ -4122,6 +4128,13 @@ fn lay_out_of_flow(
                 if break_style.wrap != TextWrap::Wrap {
                     lines = break_lines_styled(items, *align, len, break_style, Some(shared));
                 }
+                if !vertical {
+                    let rows = fit_rows(&lines, |l| line_cross_advance(l, place.pitch));
+                    used += rows.iter().map(|(_, fit)| fit.extra).sum::<f32>();
+                    if used > limit {
+                        return None;
+                    }
+                }
                 for line in &lines {
                     wrapped |= !line.ends_paragraph;
                     let advance: f32 = line.items.iter().map(Item::advance).sum();
@@ -4262,14 +4275,15 @@ fn lay_out_of_flow(
                 at += inner_cs;
                 let len = (content - inner_is - inner_ie - indent).max(0.0);
                 let head = is + inner_is + indent;
-                for (number, line) in lines.iter().enumerate() {
-                    let advance = line_cross_advance(line, place.pitch);
+                let rows = fit_rows(&lines, |l| line_cross_advance(l, place.pitch));
+                for (number, (line, (advance, fit))) in lines.iter().zip(rows).enumerate() {
                     let from = page.items.len();
                     if vertical {
                         let x_center = x0 + box_w - at - advance / 2.0;
                         emit_column(page, line, x_center, y0 + head, advance, len);
                     } else {
-                        emit_row(page, line, y0 + at, x0 + head, advance, len);
+                        emit_row(page, line, y0 + at, x0 + head, advance, fit, len);
+                        at += fit.extra;
                     }
                     if let (0, Some(style)) = (number, first_line) {
                         apply_first_line(&mut page.items[from..], style);
@@ -8657,12 +8671,14 @@ fn chapter_segments(
                     // 式の本文の形は空白の無い長い語になるので、どこでも折り返せるようにする。
                     let mut wrapping = run.clone();
                     let replaced = crate::html::is_replaced_math(markup);
-                    if !replaced {
+                    // 本文が `alttext` の式は、著者の書いた文なので、本文と同じに折り返す。
+                    let described = replaced || crate::html::math_alttext(markup).is_some();
+                    if !described {
                         std::rc::Rc::make_mut(&mut wrapping.shape).overflow_wrap =
                             crate::css::OverflowWrap::Anywhere;
                     }
                     // `alttext` の改行とタブは、空白として置く。本文の位置は元の字で数える。
-                    let shown = match replaced && text.contains(is_dropped_from_plain) {
+                    let shown = match described && text.contains(is_dropped_from_plain) {
                         true => Cow::Owned(text.replace(is_dropped_from_plain, " ")),
                         false => Cow::Borrowed(text.as_str()),
                     };
@@ -8711,8 +8727,23 @@ fn chapter_segments(
                         )
                     }) {
                         Some(mut item) => {
-                            if let Item::Math { extra, .. } = &mut item {
+                            if let Item::Math { glyphs, extra, .. } = &mut item {
                                 extra.fallback = plain;
+                                // 字形は `alttext` の字と対応しないので、どれも全体を指す。区切りを
+                                // ページに分けると同じ範囲が 2 つのページに出るため、分けない。
+                                if described {
+                                    // 本文に入る alttext の字の数。畳まれる空白などは数えない。
+                                    let count = mask.count(text);
+                                    let count = u16::try_from(count).unwrap_or(u16::MAX);
+                                    for (glyph, ..) in glyphs {
+                                        glyph.char_offset =
+                                            u32::try_from(*char_offset).unwrap_or(u32::MAX);
+                                        // 伸ばした括弧の部品や斜線のような飾りは、字数を持たない。
+                                        glyph.char_len = if glyph.annotation { 0 } else { count };
+                                    }
+                                    extra.whole_page = true;
+                                    extra.described = true;
+                                }
                             }
                             items.push(item);
                         }
@@ -9661,6 +9692,7 @@ impl<'a> LineBreaker<'a> {
                         split: extra.split,
                         continues: extra.continues,
                         whole_page: extra.whole_page,
+                        described: extra.described,
                         unshrunk: extra.unshrunk,
                     }),
                     width: *width,
@@ -9879,6 +9911,19 @@ impl<'a> LineBreaker<'a> {
                     .iter()
                     .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)));
                 if extra.continues && !empty {
+                    trim_trailing_spaces(&mut line);
+                    return Some(self.finish(line, false));
+                }
+                // ページを分けない式の終わりの行に、次の同じ式の頭を分けて置くと、2 つの組が行で
+                // つながり、ページの境でどちらも分かれうる。次の式は行を改めてから分ける。
+                if extra.whole_page
+                    && !extra.continues
+                    && !extra.breaks.is_empty()
+                    && item.advance() > max_len - used
+                    && line.iter().any(|i| {
+                        matches!(i, Item::Math { extra, .. } if extra.continues && extra.whole_page)
+                    })
+                {
                     trim_trailing_spaces(&mut line);
                     return Some(self.finish(line, false));
                 }
@@ -10201,8 +10246,31 @@ fn placement(g: &Glyph, x: f32, y: f32, cell_w: f32, cell_h: f32, rotate: bool) 
         char_len: g.char_len,
         draw: GlyphPlacement::draw_bits(g.flags, rotate),
         offset: g.offset,
-        annotation: g.annotation,
+        kind: match g.annotation {
+            true => GlyphKind::Annotation,
+            false => GlyphKind::Text,
+        },
     })
+}
+
+/// `alttext` の式の本文の字形に印を付ける。
+fn mark_described(mut item: DisplayItem, described: bool) -> DisplayItem {
+    if let DisplayItem::Glyph(g) = &mut item {
+        if described && g.kind == GlyphKind::Text {
+            g.kind = GlyphKind::Described;
+        }
+    }
+    item
+}
+
+/// 横書きの行の中の字の下の端の、行の上の端からの位置。行の厚みは `advance`。
+fn text_bottom(advance: f32) -> f32 {
+    advance - advance * 0.12
+}
+
+/// 式の基準線の、行の上の端からの位置。`bottom` は [`text_bottom`]。
+fn math_baseline(bottom: f32, baseline_size: f32) -> f32 {
+    bottom - baseline_size * 0.2
 }
 
 /// Start offset, per-item extra gaps (indexed by item, applied
@@ -10317,26 +10385,28 @@ fn splits_spaced_script(line: &Line, i: usize) -> bool {
 /// Largest base font size in a line (ruby readings and emphasis
 /// marks excluded; warichu counts at its full size).
 fn line_max_font(line: &Line) -> f32 {
+    line.items.iter().map(item_font).fold(0.0, f32::max)
+}
+
+/// 項目の字の大きさ。式と行内の画像は、行の厚みを決める大きさを返す。
+fn item_font(item: &Item) -> f32 {
     fn glyph_max(glyphs: &[Glyph]) -> f32 {
         glyphs.iter().map(|g| g.font_size).fold(0.0, f32::max)
     }
-    line.items
-        .iter()
-        .map(|item| match item {
-            Item::Glyph(g) => g.font_size,
-            Item::Ruby { base, .. } => glyph_max(base),
-            Item::Tcy { glyphs, cell } => glyph_max(glyphs).max(*cell),
-            Item::Sideways(glyphs) => glyph_max(glyphs),
-            Item::VerticalRun(glyphs) => glyph_max(glyphs),
-            Item::Warichu { size, .. } => *size,
-            // Cross size converted back through the 1.35 factor
-            // in line_cross_advance.
-            Item::Math { cross, .. } => cross / 1.35,
-            // `line_cross_advance` multiplies by 1.35 again; the image takes its own extent.
-            Item::InlineImage { cross, .. } => *cross / 1.35,
-            _ => 0.0,
-        })
-        .fold(0.0, f32::max)
+    match item {
+        Item::Glyph(g) => g.font_size,
+        Item::Ruby { base, .. } => glyph_max(base),
+        Item::Tcy { glyphs, cell } => glyph_max(glyphs).max(*cell),
+        Item::Sideways(glyphs) => glyph_max(glyphs),
+        Item::VerticalRun(glyphs) => glyph_max(glyphs),
+        Item::Warichu { size, .. } => *size,
+        // Cross size converted back through the 1.35 factor
+        // in line_cross_advance.
+        Item::Math { cross, .. } => cross / 1.35,
+        // `line_cross_advance` multiplies by 1.35 again; the image takes its own extent.
+        Item::InlineImage { cross, .. } => *cross / 1.35,
+        _ => 0.0,
+    }
 }
 
 #[cfg(test)]
@@ -10984,17 +11054,15 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
                     for (g, dx, dy) in glyphs {
                         let v = ascent + dy;
                         links.note(page, g, x_center - height / 2.0, y, *height, *advance);
-                        ink.push(
-                            page,
-                            placement(
-                                g,
-                                x_center + height / 2.0 - (v + g.font_size),
-                                y + dx,
-                                g.font_size,
-                                g.advance,
-                                true,
-                            ),
+                        let glyph = placement(
+                            g,
+                            x_center + height / 2.0 - (v + g.font_size),
+                            y + dx,
+                            g.font_size,
+                            g.advance,
+                            true,
                         );
+                        ink.push(page, mark_described(glyph, extra.described));
                     }
                     y += advance;
                     continue;
@@ -11018,10 +11086,9 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
                 }
                 for (g, dx, dy) in glyphs {
                     links.note(page, g, left, y, *width, *advance);
-                    ink.push(
-                        page,
-                        placement(g, left + dx, y + ascent + dy, g.advance, g.font_size, false),
-                    );
+                    let glyph =
+                        placement(g, left + dx, y + ascent + dy, g.advance, g.font_size, false);
+                    ink.push(page, mark_described(glyph, extra.described));
                 }
                 y += advance;
             }
@@ -11112,11 +11179,169 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
     ink
 }
 
-/// Emit one horizontal row into the page with row-box top `y_top`.
-fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max_len: f32) {
+/// 背の高い式のある行の置き方。
+#[derive(Debug, Clone, Copy, Default)]
+struct RowFit {
+    /// 行の中の字と式を上げる量（負なら下げる）。
+    up: f32,
+    /// 行の下に足す厚み。
+    extra: f32,
+}
+
+/// 式が下の字に掛からないように、行の字と式を合わせて上げる量と、上げ切れない分だけ行に足す
+/// 厚みを決める。`below` は、行の下の端より下で使ってよい空き。行の中の字の上の端は行より
+/// 上へ出さない。`advance` は行の厚みで、行の中の字の置き場はこれで決まる。
+fn formula_fit(line: &Line, advance: f32, below: f32) -> RowFit {
+    if !line.items.iter().any(|i| matches!(i, Item::Math { .. })) {
+        return RowFit::default();
+    }
+    let bottom = text_bottom(advance);
+    let top = line
+        .items
+        .iter()
+        .map(item_top)
+        .fold(text_size(line), f32::max);
+    let mut room = (bottom - top).max(0.0);
+    let mut need = 0.0f32;
+    for item in &line.items {
+        if let Item::Math {
+            baseline_size,
+            ascent,
+            height,
+            ..
+        } = item
+        {
+            let baseline = math_baseline(bottom, *baseline_size);
+            need = need.max(baseline + (height - ascent) - advance - below);
+            room = room.min(baseline - ascent);
+        }
+    }
+    let up = need.min(room);
+    // 行の厚みは式の高さ以上なので、下げた式（`up` が負）も、足した厚みの中に収まる。
+    RowFit {
+        up,
+        extra: (need - up).max(0.0),
+    }
+}
+
+/// 行の本文の字の大きさ。式だけの行は、式の字の大きさ。
+fn text_size(line: &Line) -> f32 {
+    line.items
+        .iter()
+        .map(|item| match item {
+            Item::Math { baseline_size, .. } => *baseline_size,
+            Item::InlineImage { .. } => 0.0,
+            _ => item_font(item),
+        })
+        .fold(0.0, f32::max)
+}
+
+/// 項目の字が、字の下の端から上へ届く高さ。ルビ・圏点・上付きを含む。
+fn item_top(item: &Item) -> f32 {
+    fn glyph_top(g: &Glyph) -> f32 {
+        let mark = match g.emphasis() {
+            Some(mark) if !g.emphasis_under() => mark.font_size + 1.0,
+            _ => 0.0,
+        };
+        g.font_size * (1.0 + g.baseline_shift().max(0.0)) + mark
+    }
+    match item {
+        Item::Glyph(g) => glyph_top(g),
+        Item::Sideways(glyphs) => glyphs.iter().map(glyph_top).fold(0.0, f32::max),
+        Item::Ruby { base, rt, left, .. } => {
+            let base_size = base.first().map_or(0.0, |g| g.font_size);
+            let reading = rt.first().map_or(0.0, |g| g.font_size);
+            match *left || rt.is_empty() {
+                true => base_size,
+                false => base_size + reading + decoration_gap(base_size),
+            }
+        }
+        Item::Math { .. } | Item::InlineImage { .. } => 0.0,
+        _ => item_font(item),
+    }
+}
+
+/// 行の下の端より下で、式が使ってよい空き。次の行が `line` と同じ大きさの普通の字と式だけなら、
+/// その上の端までの空きから、次の行そのものが上がる分を引く。次の行が無いときと、ルビや圏点を
+/// 持つときは、空きを使わない。
+fn room_below(line: &Line, next: Option<(&Line, f32)>) -> f32 {
+    let Some((next, advance)) = next else {
+        return 0.0;
+    };
+    let size = text_size(line);
+    let glyph = |g: &Glyph| {
+        (g.font_size - size).abs() < 0.01
+            && g.baseline_shift() <= 0.0
+            && (g.emphasis().is_none() || g.emphasis_under())
+    };
+    let plain = next.items.iter().all(|item| match item {
+        Item::Glyph(g) => glyph(g),
+        Item::Sideways(glyphs) | Item::Tcy { glyphs, .. } => glyphs.iter().all(glyph),
+        // 式の上の端は、下で数える。
+        Item::Math { .. } => true,
+        Item::Ruby { .. } | Item::Warichu { .. } | Item::InlineImage { .. } => false,
+        _ => true,
+    });
+    let bottom = text_bottom(advance);
+    if !plain {
+        // ルビや圏点が次の行の上へ出るときは、その分だけ負にする。
+        return (bottom - next.items.iter().map(item_top).fold(0.0, f32::max)).min(0.0);
+    }
+    // 字の下の端から、次の行のいちばん高い所まで。
+    let top = next
+        .items
+        .iter()
+        .map(|item| match item {
+            Item::Math {
+                baseline_size,
+                ascent,
+                ..
+            } => baseline_size * 0.2 + ascent,
+            _ => 0.0,
+        })
+        .fold(size, f32::max);
+    // 次の行が上がる量は、その下の空きが広いほど小さいので、空きが無いときの量で足りる。
+    bottom - top - formula_fit(next, advance, 0.0).up
+}
+
+/// 見出しの行は行送りの倍数に置くので、足す厚みも倍数にする。
+fn on_grid(mut fit: RowFit, heading: bool, pitch: f32) -> RowFit {
+    if heading && fit.extra > 0.0 {
+        fit.extra = (fit.extra / pitch).ceil() * pitch;
+    }
+    fit
+}
+
+/// 続けて置く行の、行の厚みと式のための置き方。高さを測る側と字を置く側は、同じ `advance_of` を
+/// 渡す。
+fn fit_rows(lines: &[Line], advance_of: impl Fn(&Line) -> f32) -> Vec<(f32, RowFit)> {
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let advance = advance_of(line);
+            let next = lines.get(i + 1).map(|next| (next, advance_of(next)));
+            (advance, formula_fit(line, advance, room_below(line, next)))
+        })
+        .collect()
+}
+
+/// Emit one horizontal row into the page with row-box top `line_top`. The row
+/// is `advance` thick, plus `fit.extra` below for a tall formula.
+fn emit_row(
+    page: &mut Page,
+    line: &Line,
+    line_top: f32,
+    left: f32,
+    pitch: f32,
+    fit: RowFit,
+    max_len: f32,
+) {
+    let y_top = line_top - fit.up;
     let from = page.items.len();
-    let ink = place_row(page, line, y_top, left, pitch, max_len);
-    let rect = Rect::new(left, y_top, max_len, pitch);
+    let ink = place_row(page, line, (y_top, line_top), left, pitch, max_len);
+    // 行の箱の上の端は動かさない。動かすのは中の字と式だけ。
+    let rect = Rect::new(left, line_top, max_len, pitch + fit.extra);
     page.push_line(
         from,
         ink,
@@ -11131,7 +11356,8 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
 fn place_row(
     page: &mut Page,
     line: &Line,
-    y_top: f32,
+    // (中の字と式の上の端, 行の箱の上の端)
+    (y_top, line_top): (f32, f32),
     left: f32,
     pitch: f32,
     max_len: f32,
@@ -11231,7 +11457,7 @@ fn place_row(
                     // First row on top, second below. `pitch` 0 puts the glyph
                     // bottom at the `y_top` given here.
                     let bottom = top + size * if side > 0.0 { 0.5 } else { 1.0 };
-                    ink.merge(place_row(page, &row, bottom, x, 0.0, max_len));
+                    ink.merge(place_row(page, &row, (bottom, bottom), x, 0.0, max_len));
                 }
                 x += item.advance();
             }
@@ -11275,7 +11501,7 @@ fn place_row(
                 ..
             } => {
                 // Baseline aligned with the surrounding text.
-                let baseline = y_top + pitch - pitch * 0.12 - baseline_size * 0.2;
+                let baseline = y_top + math_baseline(text_bottom(pitch), *baseline_size);
                 for r in &extra.rects {
                     page.items.push(DisplayItem::Rect(RectPlacement {
                         rect: Rect {
@@ -11293,10 +11519,8 @@ fn place_row(
                 }
                 for (g, dx, dy) in glyphs {
                     links.note(page, g, x, baseline + dy, *width, g.font_size);
-                    ink.push(
-                        page,
-                        placement(g, x + dx, baseline + dy, g.advance, g.font_size, false),
-                    );
+                    let glyph = placement(g, x + dx, baseline + dy, g.advance, g.font_size, false);
+                    ink.push(page, mark_described(glyph, extra.described));
                 }
                 x += advance;
             }
@@ -11313,8 +11537,8 @@ fn place_row(
                 let top = match lift {
                     // The bottom edge on the baseline (the same line as the glyphs'),
                     // kept inside the row.
-                    Some(rise) => (y_top + pitch - pitch * 0.12 - rise - height).max(y_top),
-                    None => y_top + (pitch - height) / 2.0,
+                    Some(rise) => (y_top + pitch - pitch * 0.12 - rise - height).max(line_top),
+                    None => (y_top + (pitch - height) / 2.0).max(line_top),
                 };
                 if !*hidden {
                     page.items.push(DisplayItem::Image(ImagePlacement {
@@ -12106,13 +12330,21 @@ fn emit_table(
         let mut row_h = vec![pitch; rows.len()];
         for (pc, lines) in placed.iter().zip(&wrapped) {
             if pc.cell.rowspan == 1 {
-                row_h[pc.row] =
-                    row_h[pc.row].max(lines.len() as f32 * pitch * 0.9 + pad_of(pc.cell) * 2.0);
+                let added: f32 = fit_rows(lines, |_| pitch * 0.9)
+                    .iter()
+                    .map(|(_, fit)| fit.extra)
+                    .sum();
+                row_h[pc.row] = row_h[pc.row]
+                    .max(lines.len() as f32 * pitch * 0.9 + added + pad_of(pc.cell) * 2.0);
             }
         }
         for (pc, lines) in placed.iter().zip(&wrapped) {
             if pc.cell.rowspan > 1 {
-                let need = lines.len() as f32 * pitch * 0.9 + pad_of(pc.cell) * 2.0;
+                let added: f32 = fit_rows(lines, |_| pitch * 0.9)
+                    .iter()
+                    .map(|(_, fit)| fit.extra)
+                    .sum();
+                let need = lines.len() as f32 * pitch * 0.9 + added + pad_of(pc.cell) * 2.0;
                 let last = (pc.row + pc.cell.rowspan - 1).min(rows.len() - 1);
                 let have: f32 = row_h[pc.row..=last].iter().sum();
                 if need > have {
@@ -12179,15 +12411,19 @@ fn emit_table(
                         mark: RectMark::Plain,
                     }));
                 }
-                for (i, line) in lines.iter().enumerate() {
+                let mut added = 0.0;
+                let rows = fit_rows(lines, |_| pitch * 0.9);
+                for (i, (line, (advance, fit))) in lines.iter().zip(rows).enumerate() {
                     emit_row(
                         page,
                         line,
-                        y0 + pad + i as f32 * pitch * 0.9,
+                        y0 + pad + i as f32 * pitch * 0.9 + added,
                         x + pad,
-                        pitch * 0.9,
+                        advance,
+                        fit,
                         (w - pad * 2.0).max(10.0),
                     );
+                    added += fit.extra;
                 }
                 if let Some(border) = pc.border.filter(|_| !(empty_hide && cell_empty)) {
                     border_rects(page, x, y0, w, h, border);
@@ -12581,6 +12817,7 @@ fn split_math(mut item: Item, k: usize) -> (Item, Option<Item>) {
             split: true,
             continues: true,
             whole_page: extra.whole_page,
+            described: extra.described,
             unshrunk: None,
         }),
         width: rest,
@@ -12653,6 +12890,13 @@ fn item_cross_size_v(
         .max(pitch)
         + cs
         + ce;
+    if !vertical {
+        // 中の行は `pitch` ごとに置く。
+        cross += fit_rows(&lines, |_| pitch)
+            .iter()
+            .map(|(_, fit)| fit.extra)
+            .sum::<f32>();
+    }
     if let Some(ratio) = content.style.aspect_ratio {
         if ratio > 0.0 {
             cross = cross.max(inline_size / ratio);
@@ -13590,7 +13834,7 @@ pub(crate) fn hidden_ranges_of(
 /// 文字のブロックの float の箱の、区間ごとの行（行の送り付き）と背景。
 #[derive(Default)]
 struct TextFloatPart {
-    lines: Vec<(Line, f32)>,
+    lines: Vec<(Line, f32, RowFit)>,
     background: Option<[u8; 4]>,
     border: Option<LineBorder>,
     box_style: Option<Box<ComputedStyle>>,
@@ -14381,7 +14625,9 @@ fn layout_chapters_inner(
                                 .with_image_rendering(content.style.images.rendering()),
                             ));
                         }
-                        for (li, line) in placement.lines.iter().enumerate() {
+                        let rows = fit_rows(&placement.lines, |_| pitch);
+                        let mut added = 0.0;
+                        for (li, (line, (_, fit))) in placement.lines.iter().zip(rows).enumerate() {
                             if vertical {
                                 let x_center = geo.width
                                     - geo.right
@@ -14402,11 +14648,13 @@ fn layout_chapters_inner(
                                 emit_row(
                                     &mut page,
                                     line,
-                                    geo.top + cursor + cross_rel + cs + li as f32 * pitch,
+                                    geo.top + cursor + cross_rel + cs + li as f32 * pitch + added,
                                     geo.left + placement.inline_pos + is,
                                     pitch,
+                                    fit,
                                     (placement.inline_size - is - ie).max(10.0),
                                 );
+                                added += fit.extra;
                             }
                         }
                         // Block paint (transform/clip/filter/z)
@@ -14557,8 +14805,29 @@ fn layout_chapters_inner(
                     break_style,
                     Some(run.shared),
                 );
-                let per_page = (((text_h - cs - ce) / pitch) as usize).max(1);
-                for part in lines.chunks(per_page) {
+                let avail = text_h - cs - ce;
+                // 段に入る高さは、式のために足す厚みも数える。次の行との間で決まる量と、段の
+                // 最後の行になるときの量の、大きい方で数える。
+                let heights: Vec<f32> = fit_rows(&lines, |_| pitch)
+                    .iter()
+                    .zip(&lines)
+                    .map(|((_, fit), line)| {
+                        pitch + fit.extra.max(formula_fit(line, pitch, 0.0).extra)
+                    })
+                    .collect();
+                let mut rest = 0;
+                while rest < lines.len() {
+                    let mut used = 0.0;
+                    let count = heights[rest..]
+                        .iter()
+                        .take_while(|&&h| {
+                            used += h;
+                            used <= avail
+                        })
+                        .count()
+                        .max(1);
+                    let part = &lines[rest..rest + count];
+                    rest += count;
                     let box_w = (part
                         .iter()
                         .map(|l| l.items.iter().map(|i| i.advance()).sum::<f32>())
@@ -14566,7 +14835,9 @@ fn layout_chapters_inner(
                         + is
                         + ie)
                         .clamp(pitch, text_w);
-                    let box_h = part.len() as f32 * pitch + cs + ce;
+                    let rows = fit_rows(part, |_| pitch);
+                    let added: f32 = rows.iter().map(|(_, fit)| fit.extra).sum();
+                    let box_h = part.len() as f32 * pitch + added + cs + ce;
                     if cursor > 0.0 && cursor + box_w > text_w + 0.5 && box_w <= text_w {
                         line_no = 0;
                         new_page!();
@@ -14587,15 +14858,18 @@ fn layout_chapters_inner(
                             mask_img.as_ref(),
                         ));
                     }
-                    for (li, line) in part.iter().enumerate() {
+                    let mut added = 0.0;
+                    for (li, (line, (_, fit))) in part.iter().zip(rows).enumerate() {
                         emit_row(
                             &mut page,
                             line,
-                            geo.top + cs + li as f32 * pitch,
+                            geo.top + cs + li as f32 * pitch + added,
                             x0 + is,
                             pitch,
+                            fit,
                             (box_w - is - ie).max(10.0),
                         );
+                        added += fit.extra;
                     }
                     if let Some(st) = style {
                         apply_block_paint(
@@ -14773,20 +15047,28 @@ fn layout_chapters_inner(
                                 .filter(|i| !matches!(i, Item::Indent(_)))
                                 .cloned()
                                 .collect();
-                            let mut lines = Vec::new();
-                            for line in break_lines_styled(
+                            let broken = break_lines_styled(
                                 &items,
                                 *align,
                                 width,
                                 part_break,
                                 Some(run.shared),
-                            ) {
-                                let mut advance = line_cross_advance(&line, pitch);
-                                if *heading {
-                                    advance = (advance / pitch).ceil() * pitch;
+                            );
+                            let rows = fit_rows(&broken, |line| {
+                                let advance = line_cross_advance(line, pitch);
+                                match *heading {
+                                    true => (advance / pitch).ceil() * pitch,
+                                    false => advance,
                                 }
-                                height += advance;
-                                lines.push((line, advance));
+                            });
+                            let mut lines = Vec::new();
+                            for (line, (advance, fit)) in broken.into_iter().zip(rows) {
+                                let fit = match vertical {
+                                    true => RowFit::default(),
+                                    false => on_grid(fit, *heading, pitch),
+                                };
+                                height += advance + fit.extra;
+                                lines.push((line, advance, fit));
                             }
                             parts.push(TextFloatPart {
                                 lines,
@@ -14950,7 +15232,13 @@ fn layout_chapters_inner(
                     let cross_full = if vertical { text_w } else { text_h };
                     let lines =
                         break_lines_styled(items, *align, full_len, break_style, Some(run.shared));
-                    let needed: f32 = lines.iter().map(|l| line_cross_advance(l, pitch)).sum();
+                    let needed: f32 = fit_rows(&lines, |l| line_cross_advance(l, pitch))
+                        .iter()
+                        .map(|(advance, fit)| match vertical {
+                            true => *advance,
+                            false => advance + fit.extra,
+                        })
+                        .sum();
                     if needed <= cross_full && cursor + needed > cross_full + 0.5 {
                         floats.clear();
                         line_no = 0;
@@ -14979,10 +15267,17 @@ fn layout_chapters_inner(
                                 .take(take)
                                 .map(|l| {
                                     let a = line_cross_advance(l, pitch);
-                                    if heading {
+                                    let a = if heading {
                                         (a / pitch).ceil() * pitch
                                     } else {
                                         a
+                                    };
+                                    match vertical {
+                                        true => a,
+                                        false => {
+                                            a + on_grid(formula_fit(l, a, 0.0), heading, pitch)
+                                                .extra
+                                        }
                                     }
                                 })
                                 .sum::<f32>()
@@ -15220,6 +15515,26 @@ fn layout_chapters_inner(
                                     Some((offset, span)) if col == 0 && li < span => offset,
                                     _ => 0.0,
                                 };
+                                let fit = match vertical {
+                                    true => RowFit::default(),
+                                    false => {
+                                        let next = lines
+                                            .get(li + 1)
+                                            .filter(|_| row + 1 < per_col && li + 1 < idx + chunk)
+                                            .map(|next| {
+                                                let advance = line_cross_advance(next, pitch);
+                                                match *heading {
+                                                    true => {
+                                                        (next, (advance / pitch).ceil() * pitch)
+                                                    }
+                                                    false => (next, advance),
+                                                }
+                                            });
+                                        let fit =
+                                            formula_fit(line, advance, room_below(line, next));
+                                        on_grid(fit, *heading, pitch)
+                                    }
+                                };
                                 if vertical {
                                     // Tier `col` from the top; columns
                                     // inside it run right to left.
@@ -15246,10 +15561,11 @@ fn layout_chapters_inner(
                                             + float_off
                                             + col as f32 * (col_len + gap + hanging),
                                         advance,
+                                        fit,
                                         col_len - float_off,
                                     );
                                 }
-                                cross += advance;
+                                cross += advance + fit.extra;
                             }
                             col_height = col_height.max(cross - cursor);
                         }
@@ -15439,7 +15755,7 @@ fn layout_chapters_inner(
                         for part in &parts {
                             let placed_from = PlacedFrom::now(&page);
                             let part_start = acc;
-                            for (line, advance) in &part.lines {
+                            for (line, advance, fit) in &part.lines {
                                 if vertical {
                                     let x_center =
                                         geo.width - geo.right - fcur - acc - advance / 2.0;
@@ -15458,10 +15774,11 @@ fn layout_chapters_inner(
                                         geo.top + fcur + acc,
                                         x,
                                         *advance,
+                                        *fit,
                                         active.width,
                                     );
                                 }
-                                acc += advance;
+                                acc += advance + fit.extra;
                             }
                             let style = part.box_style.as_deref();
                             if acc > part_start
@@ -15520,7 +15837,7 @@ fn layout_chapters_inner(
                     loop {
                         floats.retain(|f| f.start_line + f.span > line_no);
                         // `at` 行目の、行の長さと行頭の位置。
-                        let room = |at: usize| {
+                        let room = |floats: &[FloatState], at: usize| {
                             let widest = |side: Option<Float>| {
                                 floats
                                     .iter()
@@ -15538,7 +15855,7 @@ fn layout_chapters_inner(
                                 ((full_len - left - right).max(10.0), left + pad_is)
                             }
                         };
-                        let (max_len, offset) = room(line_no);
+                        let (max_len, offset) = room(&floats, line_no);
                         breaker.full_len =
                             Some((full_len - hanging.max(0.0) - inset_start - inset_end).max(10.0));
                         let Some(line) = breaker.next_line(max_len) else {
@@ -15555,24 +15872,33 @@ fn layout_chapters_inner(
                             }
                         };
                         let advance = advance_of(&line);
+                        // 下に何も使えないときの、行に足す厚み。ページの終わりはこれで決める。
+                        let grown = |line: &Line, advance: f32| match vertical {
+                            true => advance,
+                            false => {
+                                advance
+                                    + on_grid(formula_fit(line, advance, 0.0), *heading, pitch)
+                                        .extra
+                            }
+                        };
                         let cross_len = if vertical { text_w } else { text_h };
                         // ページを分けない式は、続きの行まで入らなければ、ここから次のページへ
                         // 送る。1 ページより高いときは分ける。先を読むのは、組の最初の行で 1 回だけ。
-                        let mut need = advance;
+                        let mut need = grown(&line, advance);
                         if line.holds_next && !held_group && cursor > 0.0 {
                             let mut probe = breaker.clone();
                             let mut held = true;
                             let mut at = line_no;
                             while held && need <= cross_len {
                                 at += 1;
-                                let Some(next) = probe.next_line(room(at).0) else {
+                                let Some(next) = probe.next_line(room(&floats, at).0) else {
                                     break;
                                 };
                                 held = next.holds_next;
-                                need += advance_of(&next);
+                                need += grown(&next, advance_of(&next));
                             }
                             if need > cross_len {
-                                need = advance;
+                                need = grown(&line, advance);
                             }
                         }
                         held_group = line.holds_next;
@@ -15638,6 +15964,30 @@ fn layout_chapters_inner(
                         } else {
                             line
                         };
+                        // 次の行が同じページに来るときだけ、式は次の行の字の上の空きを使う。続きと
+                        // まとめて次のページへ送られうる次の行（`holds_next`）の空きは使わない。
+                        let fit = match vertical
+                            || !line.items.iter().any(|i| matches!(i, Item::Math { .. }))
+                        {
+                            true => RowFit::default(),
+                            false => {
+                                let next = breaker.clone().next_line(room(&floats, line_no + 1).0);
+                                let next = next
+                                    .as_ref()
+                                    .filter(|next| !next.holds_next)
+                                    .map(|next| (next, advance_of(next)));
+                                let fit = formula_fit(&line, advance, room_below(&line, next));
+                                let fits = next.is_some_and(|(next, after)| {
+                                    cursor + advance + fit.extra + grown(next, after)
+                                        <= cross_len + 0.5
+                                });
+                                let fit = match fits {
+                                    true => fit,
+                                    false => formula_fit(&line, advance, 0.0),
+                                };
+                                on_grid(fit, *heading, pitch)
+                            }
+                        };
                         let emit_start = page.items.len();
                         if vertical {
                             let x_center = geo.width - geo.right - cursor - advance / 2.0;
@@ -15651,7 +16001,8 @@ fn layout_chapters_inner(
                             );
                         } else {
                             let y_top = geo.top + cursor;
-                            emit_row(&mut page, &line, y_top, geo.left + offset, advance, max_len);
+                            let left = geo.left + offset;
+                            emit_row(&mut page, &line, y_top, left, advance, fit, max_len);
                         }
                         if first_line_pending && !std::mem::take(&mut breaker.skipped) {
                             first_line_pending = false;
@@ -15659,7 +16010,7 @@ fn layout_chapters_inner(
                                 apply_first_line(&mut page.items[emit_start..], fl);
                             }
                         }
-                        cursor += advance;
+                        cursor += advance + fit.extra;
                         line_no += 1;
                     }
                     cursor += pad_ce;
@@ -15937,7 +16288,7 @@ fn layout_chapters_inner(
         let mut range: Option<(usize, usize)> = None;
         for item in &page.items {
             if let DisplayItem::Glyph(g) = item {
-                if g.annotation {
+                if g.annotation() {
                     continue;
                 }
                 let end = g.char_offset as usize + g.char_len as usize;
@@ -16053,7 +16404,7 @@ fn layout_chapters_inner(
                     for g in &glyphs {
                         let mut item = placement(g, gx, y, g.advance, size, false);
                         if let DisplayItem::Glyph(gp) = &mut item {
-                            gp.annotation = true;
+                            gp.kind = crate::display::GlyphKind::Annotation;
                             // ページの欄外の字は、ページの本文の初めにあって字を持たない。
                             gp.char_offset =
                                 u32::try_from(page.char_start.get()).unwrap_or(u32::MAX);
@@ -17135,6 +17486,7 @@ mod glyph_tests {
                 split: false,
                 continues: false,
                 whole_page: false,
+                described: false,
                 unshrunk: None,
             }),
             baseline_size: 21.0,

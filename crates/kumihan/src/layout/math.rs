@@ -1,5 +1,6 @@
 //! MathML の数式を、箱の寸法を持つ `Item::Math` に組む。
 
+use super::math_dict::{self, Form, Properties};
 use super::{Glyph, Item, MathExtra, RunStyle, Shaper};
 use std::collections::HashMap;
 
@@ -15,7 +16,6 @@ mod consts {
     /// 冪根の指数の字の大きさ。
     pub(super) const INDEX_SCALE: f32 = 0.55;
     /// 表のセルの字の大きさ。
-    pub(super) const CELL_SCALE: f32 = 0.85;
     /// 大きな演算子（∑ など）の字の大きさ。
     pub(super) const LARGE_OP_SCALE: f32 = 1.35;
     /// 字の上下の枠。
@@ -65,19 +65,10 @@ enum MathNode {
     Token {
         text: String,
         identifier: bool,
-        /// `lspace`・`rspace`（指定があるときだけ）。
-        lspace: Option<Length>,
-        rspace: Option<Length>,
-        /// `mo` の `movablelimits`（指定があるときだけ）。
-        movable_limits: Option<bool>,
-    },
-    /// Stretchy operator (`<mo stretchy="true">` or a fence
-    /// character): assembled from top/extension/middle/bottom
-    /// pieces to the row height.
-    Stretchy {
-        text: String,
-        lspace: Option<Length>,
-        rspace: Option<Length>,
+        /// `mtext` は、演算子の位置を数えるときに飛ばす。
+        space_like: bool,
+        /// `mo` のとき。
+        op: Option<Box<Op>>,
     },
     Row(Vec<MathNode>),
     Frac {
@@ -85,6 +76,9 @@ enum MathNode {
         den: Box<MathNode>,
         thickness: Option<Thickness>,
         bevelled: bool,
+        /// `numalign` と `denomalign`。
+        num_align: CellAlign,
+        den_align: CellAlign,
     },
     Sqrt(Box<MathNode>),
     Root(Box<MathNode>, Box<MathNode>),
@@ -97,6 +91,9 @@ enum MathNode {
         base: Box<MathNode>,
         under: Option<Box<MathNode>>,
         over: Option<Box<MathNode>>,
+        /// `accent`・`accentunder`。真の側の添字は小さくしない。
+        accent: bool,
+        accent_under: bool,
     },
     /// `mmultiscripts`: 添字の組を、基の後ろと前に並べる。
     Multi {
@@ -106,9 +103,8 @@ enum MathNode {
     },
     /// mtable: rows of cells, grid-aligned.
     Table {
-        rows: Vec<Vec<Cell>>,
-        /// Per-column alignment from `columnalign` (left/center/right).
-        column_align: Vec<String>,
+        rows: Vec<TableRow>,
+        attrs: Box<TableAttrs>,
     },
     /// `mspace`。
     Space {
@@ -143,8 +139,183 @@ struct Cell {
     node: MathNode,
     columns: usize,
     rows: usize,
-    /// `mtd columnalign`。
-    align: Option<String>,
+    /// `mtd` の `columnalign` と `rowalign`。
+    align: Option<CellAlign>,
+    valign: Option<RowAlign>,
+}
+
+#[derive(Debug)]
+struct TableRow {
+    cells: Vec<Cell>,
+    /// `mtr` の `columnalign`（列ごと）と `rowalign`。
+    align: Vec<CellAlign>,
+    valign: Option<RowAlign>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellAlign {
+    Left,
+    Center,
+    Right,
+}
+
+impl CellAlign {
+    fn parse(text: &str) -> Self {
+        match text {
+            "left" => CellAlign::Left,
+            "right" => CellAlign::Right,
+            _ => CellAlign::Center,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowAlign {
+    Baseline,
+    Top,
+    Bottom,
+    Center,
+}
+
+impl RowAlign {
+    fn parse(text: &str) -> Self {
+        match text {
+            "top" => RowAlign::Top,
+            "bottom" => RowAlign::Bottom,
+            // `axis` は中央と同じに置く。
+            "center" | "axis" => RowAlign::Center,
+            _ => RowAlign::Baseline,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum LineStyle {
+    #[default]
+    None,
+    Solid,
+    Dashed,
+}
+
+impl LineStyle {
+    fn parse(text: &str) -> Self {
+        match text {
+            "solid" => LineStyle::Solid,
+            "dashed" => LineStyle::Dashed,
+            _ => LineStyle::None,
+        }
+    }
+}
+
+/// `mtable` の指定。列ごと・行ごとの並びは、足りない分に最後の値を使う。
+#[derive(Debug, Default)]
+struct TableAttrs {
+    align: Vec<CellAlign>,
+    valign: Vec<RowAlign>,
+    column_lines: Vec<LineStyle>,
+    row_lines: Vec<LineStyle>,
+    frame: LineStyle,
+    column_spacing: Vec<Length>,
+    row_spacing: Vec<Length>,
+    /// 枠と欄の間（横、縦）。
+    frame_spacing: Vec<Length>,
+    equal_rows: bool,
+    equal_columns: bool,
+    /// `displaystyle`。指定が無ければ行の中の組み方。
+    display: bool,
+}
+
+/// 空白で区切った属性の値の並び。
+fn list<T>(elem: &MathElem, name: &str, parse: impl Fn(&str) -> T) -> Vec<T> {
+    elem.attr(name)
+        .map(|v| {
+            v.split_whitespace()
+                .take(consts::MAX_TRACKS)
+                .map(|a| parse(&a.to_ascii_lowercase()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 並びの `i` 番目。足りなければ最後の値。
+fn nth_or_last<T: Copy>(values: &[T], i: usize) -> Option<T> {
+    values.get(i).or_else(|| values.last()).copied()
+}
+
+/// `mo` の指定と、置き場所で決まる形。
+#[derive(Debug)]
+struct Op {
+    /// `form` 属性。
+    explicit: Option<Form>,
+    /// 置き場所で決まる形（`explicit` があれば使わない）。
+    form: Form,
+    lspace: Option<Length>,
+    rspace: Option<Length>,
+    stretchy: Option<bool>,
+    symmetric: Option<bool>,
+    largeop: Option<bool>,
+    movablelimits: Option<bool>,
+    minsize: Option<Length>,
+    maxsize: Option<Length>,
+    /// 引いた性質。形を決めた後に、初めて使うときに入れる。
+    found: std::cell::OnceCell<Properties>,
+}
+
+impl Op {
+    fn read(elem: &MathElem) -> Op {
+        let flag = |name: &str| {
+            elem.attr(name)
+                .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                })
+        };
+        let length = |name: &str| elem.attr(name).and_then(Length::parse);
+        Op {
+            explicit: elem.attr("form").and_then(|v| {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "infix" => Some(Form::Infix),
+                    "prefix" => Some(Form::Prefix),
+                    "postfix" => Some(Form::Postfix),
+                    _ => None,
+                }
+            }),
+            form: Form::Infix,
+            lspace: length("lspace"),
+            rspace: length("rspace"),
+            stretchy: flag("stretchy"),
+            symmetric: flag("symmetric"),
+            largeop: flag("largeop"),
+            movablelimits: flag("movablelimits"),
+            minsize: length("minsize"),
+            maxsize: length("maxsize"),
+            found: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// 辞書と属性を合わせた性質。
+    fn properties(&self, text: &str) -> Properties {
+        *self.found.get_or_init(|| {
+            let form = self.explicit.unwrap_or(self.form);
+            let mut found = math_dict::properties(text, form, self.explicit.is_some());
+            found.stretchy = self.stretchy.unwrap_or(found.stretchy);
+            found.symmetric = self.symmetric.unwrap_or(found.symmetric);
+            found.largeop = self.largeop.unwrap_or(found.largeop);
+            found.movablelimits = self.movablelimits.unwrap_or(found.movablelimits);
+            found
+        })
+    }
+
+    /// 前後の空き（画素）。割合は辞書の値に掛ける。
+    fn spaces(&self, text: &str, size: f32) -> (f32, f32) {
+        let found = self.properties(text);
+        let of = |attr: Option<Length>, dictionary: u8| {
+            let dictionary = f32::from(dictionary) / 18.0 * size;
+            attr.map_or(dictionary, |l| l.px(size, dictionary))
+        };
+        (of(self.lspace, found.lspace), of(self.rspace, found.rspace))
+    }
 }
 
 /// 長さの指定。
@@ -512,6 +683,7 @@ impl Variant {
     }
 }
 
+#[derive(Default)]
 struct MathElem {
     tag: String,
     children: Vec<MathElem>,
@@ -577,15 +749,18 @@ fn parse_math_elems(markup: &str) -> Option<MathElem> {
     }];
     // 本文と同じ区切り方で読む。
     let mut lexer = crate::html::Lexer::new(markup);
+    // タグで区切れるまでの字。本文と同じに、区切りごとに前後の空白を落とす。
+    let mut pending = String::new();
     while let Some(lexeme) = lexer.next_lexeme() {
-        if let Some(top) = stack.last_mut() {
-            top.text
-                .push_str(&crate::html::decode_entities(lexeme.text));
-            if let Some(literal) = lexer.literal(&lexeme) {
-                top.text.push_str(literal);
-                continue;
-            }
+        pending.push_str(&crate::html::decode_entities(lexeme.text));
+        if let Some(literal) = lexer.literal(&lexeme) {
+            pending.push_str(literal);
+            continue;
         }
+        if let Some(top) = stack.last_mut() {
+            top.text.push_str(pending.trim());
+        }
+        pending.clear();
         let Some(tag) = lexer.body(&lexeme) else {
             break;
         };
@@ -628,6 +803,14 @@ fn parse_math_elems(markup: &str) -> Option<MathElem> {
             text: String::new(),
             attrs: math_attrs(tag),
         };
+        // `mglyph` は画像を使わず、`alt` の字を、字を持つ要素の中の字の並びに足す。
+        if elem.tag == "mglyph" {
+            if let Some(parent) = stack.last_mut() {
+                if crate::html::is_math_token(&parent.tag) {
+                    parent.text.push_str(elem.attr("alt").unwrap_or(""));
+                }
+            }
+        }
         if self_closing {
             if let Some(parent) = stack.last_mut() {
                 parent.children.push(elem);
@@ -689,32 +872,40 @@ fn math_element(elem: &MathElem) -> MathNode {
         )
     };
     let length = |name: &str| elem.attr(name).and_then(Length::parse);
+    let flag = |name: &str| {
+        elem.attr(name)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    };
     match elem.tag.as_str() {
         "mi" | "mn" | "mo" | "mtext" | "ms" | "mchar" => {
-            if elem.text.trim().is_empty() && !elem.children.is_empty() {
-                return MathNode::Row(kids());
+            // `ms` の引用符は、指定があるときだけ出す（MathML Core は既定で出さない）。
+            let quote = |name: &str| {
+                elem.attr(name)
+                    .filter(|_| elem.tag == "ms")
+                    .unwrap_or_default()
+            };
+            if elem.text.is_empty() && !elem.children.is_empty() {
+                let token = |text: &str| MathNode::Token {
+                    text: text.to_string(),
+                    identifier: false,
+                    space_like: false,
+                    op: None,
+                };
+                let mut row = kids();
+                if !quote("lquote").is_empty() {
+                    row.insert(0, token(quote("lquote")));
+                }
+                if !quote("rquote").is_empty() {
+                    row.push(token(quote("rquote")));
+                }
+                return MathNode::Row(row);
             }
-            let text = elem.text.trim().to_string();
-            let stretchy = elem.tag == "mo"
-                && elem.attr("stretchy").is_none_or(|v| v != "false")
-                && text.chars().count() == 1
-                && "()[]{}|‖⟨⟩⌈⌉⌊⌋".contains(text.chars().next().unwrap_or(' '));
-            let mo = |name: &str| (elem.tag == "mo").then(|| length(name)).flatten();
-            let (lspace, rspace) = (mo("lspace"), mo("rspace"));
-            if stretchy {
-                MathNode::Stretchy {
-                    text,
-                    lspace,
-                    rspace,
-                }
-            } else {
-                MathNode::Token {
-                    text,
-                    identifier: elem.tag == "mi",
-                    lspace,
-                    rspace,
-                    movable_limits: elem.attr("movablelimits").map(|v| v.trim() == "true"),
-                }
+            let text = format!("{}{}{}", quote("lquote"), elem.text, quote("rquote"));
+            MathNode::Token {
+                text,
+                identifier: elem.tag == "mi",
+                space_like: elem.tag == "mtext",
+                op: (elem.tag == "mo").then(|| Box::new(Op::read(elem))),
             }
         }
         "mfrac" => MathNode::Frac {
@@ -722,6 +913,14 @@ fn math_element(elem: &MathElem) -> MathNode {
             den: nth(1),
             thickness: elem.attr("linethickness").and_then(Thickness::parse),
             bevelled: elem.attr("bevelled").is_some_and(|v| v.trim() == "true"),
+            num_align: list(elem, "numalign", CellAlign::parse)
+                .first()
+                .copied()
+                .unwrap_or(CellAlign::Center),
+            den_align: list(elem, "denomalign", CellAlign::parse)
+                .first()
+                .copied()
+                .unwrap_or(CellAlign::Center),
         },
         "msqrt" => MathNode::Sqrt(Box::new(MathNode::Row(kids()))),
         "mroot" => MathNode::Root(nth(0), nth(1)),
@@ -732,16 +931,22 @@ fn math_element(elem: &MathElem) -> MathNode {
             base: nth(0),
             under: None,
             over: Some(nth(1)),
+            accent: flag("accent"),
+            accent_under: false,
         },
         "munder" => MathNode::UnderOver {
             base: nth(0),
             under: Some(nth(1)),
             over: None,
+            accent: false,
+            accent_under: flag("accentunder"),
         },
         "munderover" => MathNode::UnderOver {
             base: nth(0),
             under: Some(nth(1)),
             over: Some(nth(2)),
+            accent: flag("accent"),
+            accent_under: flag("accentunder"),
         },
         "mmultiscripts" => {
             let mut post = Vec::new();
@@ -781,13 +986,14 @@ fn math_element(elem: &MathElem) -> MathNode {
                     .unwrap_or(1)
                     .clamp(1, consts::MAX_TRACKS)
             };
-            let rows: Vec<Vec<Cell>> = elem
+            let rows: Vec<TableRow> = elem
                 .children
                 .iter()
                 .filter(|row| row.tag == "mtr" || row.tag == "mlabeledtr")
                 .take(consts::MAX_TRACKS)
-                .map(|row| {
-                    row.children
+                .map(|row| TableRow {
+                    cells: row
+                        .children
                         .iter()
                         .filter(|cell| cell.tag == "mtd")
                         .take(consts::MAX_TRACKS)
@@ -795,26 +1001,44 @@ fn math_element(elem: &MathElem) -> MathNode {
                             node: math_node(cell),
                             columns: span(cell, "columnspan"),
                             rows: span(cell, "rowspan"),
-                            align: cell
-                                .attr("columnalign")
-                                .map(|a| a.trim().to_ascii_lowercase()),
+                            align: list(cell, "columnalign", CellAlign::parse).first().copied(),
+                            valign: list(cell, "rowalign", RowAlign::parse).first().copied(),
                         })
-                        .collect()
+                        .collect(),
+                    align: list(row, "columnalign", CellAlign::parse),
+                    valign: list(row, "rowalign", RowAlign::parse).first().copied(),
                 })
                 .collect();
             if rows.is_empty() {
                 MathNode::Row(kids())
             } else {
-                let column_align: Vec<String> = elem
-                    .attr("columnalign")
-                    .map(|v| {
-                        v.split_whitespace()
-                            .take(consts::MAX_TRACKS)
-                            .map(|a| a.to_ascii_lowercase())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                MathNode::Table { rows, column_align }
+                let lengths = |name: &str| -> Vec<Length> {
+                    list(elem, name, Length::parse)
+                        .into_iter()
+                        .flatten()
+                        .collect()
+                };
+                let flag = |name: &str| elem.attr(name).is_some_and(|v| v.trim() == "true");
+                let attrs = TableAttrs {
+                    align: list(elem, "columnalign", CellAlign::parse),
+                    valign: list(elem, "rowalign", RowAlign::parse),
+                    column_lines: list(elem, "columnlines", LineStyle::parse),
+                    row_lines: list(elem, "rowlines", LineStyle::parse),
+                    frame: list(elem, "frame", LineStyle::parse)
+                        .first()
+                        .copied()
+                        .unwrap_or_default(),
+                    column_spacing: lengths("columnspacing"),
+                    row_spacing: lengths("rowspacing"),
+                    frame_spacing: lengths("framespacing"),
+                    equal_rows: flag("equalrows"),
+                    equal_columns: flag("equalcolumns"),
+                    display: flag("displaystyle"),
+                };
+                MathNode::Table {
+                    rows,
+                    attrs: Box::new(attrs),
+                }
             }
         }
         "mspace" => MathNode::Space {
@@ -853,29 +1077,36 @@ fn math_element(elem: &MathElem) -> MathNode {
                 .chars()
                 .filter(|c| !c.is_whitespace())
                 .collect();
-            let fence = |text: String| MathNode::Stretchy {
+            let token = |text: String, form: Form| MathNode::Token {
                 text,
-                lspace: None,
-                rspace: None,
+                identifier: false,
+                space_like: false,
+                op: Some(Box::new(Op {
+                    explicit: Some(form),
+                    ..Op::read(&MathElem::default())
+                })),
             };
-            let mut row = vec![fence(open)];
+            let mut row = vec![token(open, Form::Prefix)];
             for (i, kid) in kids().into_iter().enumerate() {
                 if i > 0 && !separators.is_empty() {
                     let sep = separators[(i - 1).min(separators.len() - 1)];
-                    row.push(MathNode::Token {
-                        text: sep.to_string(),
-                        identifier: false,
-                        lspace: None,
-                        rspace: None,
-                        movable_limits: None,
-                    });
+                    row.push(token(sep.to_string(), Form::Infix));
                 }
                 row.push(kid);
             }
-            row.push(fence(close));
+            row.push(token(close, Form::Postfix));
             MathNode::Row(row)
         }
         "semantics" => kids().into_iter().next().unwrap_or(MathNode::Empty),
+        // 選ばれた子（1 始まり。無いか範囲の外なら 1 つ目）だけを組む。
+        "maction" => {
+            let selected = elem
+                .attr("selection")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&n| n >= 1 && n <= elem.children.len())
+                .unwrap_or(1);
+            *nth(selected - 1)
+        }
         "annotation" | "annotation-xml" => MathNode::Empty,
         // math, mrow, mstyle, merror, mtr/mtd, and anything
         // unknown: sequence of children, or its own text when it
@@ -889,9 +1120,8 @@ fn math_element(elem: &MathElem) -> MathNode {
                     MathNode::Token {
                         text,
                         identifier: false,
-                        lspace: None,
-                        rspace: None,
-                        movable_limits: None,
+                        space_like: false,
+                        op: None,
                     }
                 }
             } else {
@@ -1020,8 +1250,8 @@ struct Context {
     /// 本文の指定（`visibility`・`opacity`）で、`mathcolor` などの色に掛ける濃さ。
     paint: f32,
     variant: Option<Variant>,
-    /// `displaystyle`。`None` はどこにも指定が無い。
-    display: Option<bool>,
+    /// `displaystyle`。`display="block"` でも指定でもない式は偽。
+    display: bool,
     script_level: i8,
 }
 
@@ -1051,7 +1281,7 @@ impl Context {
     /// 添字の組み方。
     fn script(&self, factor: f32) -> Context {
         Context {
-            display: self.display.map(|_| false),
+            display: false,
             script_level: self.script_level.saturating_add(1),
             ..self.scaled(factor)
         }
@@ -1076,7 +1306,7 @@ impl Context {
         }
         next.color = attrs.color.map_or(next.color, |c| next.painted(c));
         next.variant = attrs.variant.or(next.variant);
-        next.display = attrs.display.or(next.display);
+        next.display = attrs.display.unwrap_or(next.display);
         next
     }
 }
@@ -1274,28 +1504,16 @@ impl Typesetter<'_, '_> {
             MathNode::Token {
                 text,
                 identifier,
-                lspace,
-                rspace,
+                op,
                 ..
             } => {
-                let mut bx = self.token(text, *identifier, cx);
-                let pad = |l: &Option<Length>| l.map_or(0.0, |l| l.px(size, 0.0).max(0.0));
-                let (left, right) = (pad(lspace), pad(rspace));
-                bx.shift(left, 0.0);
-                bx.width += left + right;
-                bx
-            }
-            MathNode::Stretchy {
-                text,
-                lspace,
-                rspace,
-            } => {
-                let mut bx = self.token(text, false, cx);
-                let pad = |l: &Option<Length>| l.map_or(0.0, |l| l.px(size, 0.0).max(0.0));
-                let (left, right) = (pad(lspace), pad(rspace));
-                bx.shift(left, 0.0);
-                bx.width += left + right;
-                bx
+                // 大きな演算子は、行の中の式（`displaystyle` が偽）でなければ大きく組む。
+                let large = op.as_ref().is_some_and(|op| op.properties(text).largeop);
+                if large && cx.display {
+                    self.token(text, *identifier, &cx.scaled(consts::LARGE_OP_SCALE))
+                } else {
+                    self.token(text, *identifier, cx)
+                }
             }
             MathNode::Space {
                 width,
@@ -1304,7 +1522,8 @@ impl Typesetter<'_, '_> {
             } => {
                 let of = |l: &Option<Length>| l.map_or(0.0, |l| l.px(size, 0.0).max(0.0));
                 MathBox {
-                    width: of(width),
+                    // 幅は負にでき、後ろの中身を前へ戻す。
+                    width: width.map_or(0.0, |l| l.px(size, 0.0)),
                     ascent: of(height),
                     descent: of(depth),
                     ..MathBox::empty()
@@ -1361,18 +1580,26 @@ impl Typesetter<'_, '_> {
                 let mut bx = MathBox::empty();
                 // この行が直接持つ伸びる演算子の字形の番号。
                 let mut fences = Vec::new();
+                // 行そのものが演算子なら、空きは外の行が足す。
+                let add_space = embellished(children).is_none();
                 for child in children {
                     let child_box = self.layout(child, cx);
-                    if is_stretchy(child) {
+                    let (lspace, rspace) = match core_op(child) {
+                        Some((text, op)) if add_space => op.spaces(text, cx.size),
+                        _ => (0.0, 0.0),
+                    };
+                    if let Some(stretch) = stretch_of(child) {
                         let from = bx.glyphs.len();
-                        fences.extend(from..from + child_box.glyphs.len());
+                        fences.extend((from..from + child_box.glyphs.len()).map(|i| (i, stretch)));
                     }
                     bx.ascent = bx.ascent.max(child_box.ascent);
                     bx.descent = bx.descent.max(child_box.descent);
-                    let dx = bx.width;
-                    bx.width += child_box.width;
+                    let dx = bx.width + lspace;
+                    bx.width = dx + child_box.width + rspace;
                     bx.absorb(child_box, dx, 0.0);
                 }
+                // 負の空きで戻しても、行の幅は負にしない。
+                bx.width = bx.width.max(0.0);
                 if bx.ascent == 0.0 && bx.descent == 0.0 {
                     bx.ascent = size * consts::ASCENT;
                     bx.descent = size * consts::DESCENT;
@@ -1385,10 +1612,12 @@ impl Typesetter<'_, '_> {
                 den,
                 thickness,
                 bevelled,
+                num_align,
+                den_align,
             } => {
-                let small = if cx.display == Some(true) {
+                let small = if cx.display {
                     Context {
-                        display: Some(false),
+                        display: false,
                         ..*cx
                     }
                 } else {
@@ -1412,10 +1641,15 @@ impl Typesetter<'_, '_> {
                     descent: den_baseline + den_box.descent,
                     ..MathBox::empty()
                 };
-                let num_dx = (width - num_box.width) / 2.0;
+                let shift = |align: CellAlign, w: f32| match align {
+                    CellAlign::Left => pad,
+                    CellAlign::Right => width - pad - w,
+                    CellAlign::Center => (width - w) / 2.0,
+                };
+                let num_dx = shift(*num_align, num_box.width);
                 bx.absorb(num_box, num_dx, num_baseline);
                 bx.rule(0.0, rule_y, width, rule_h, cx.color);
-                let den_dx = (width - den_box.width) / 2.0;
+                let den_dx = shift(*den_align, den_box.width);
                 bx.absorb(den_box, den_dx, den_baseline);
                 bx
             }
@@ -1535,8 +1769,14 @@ impl Typesetter<'_, '_> {
                 }
                 bx
             }
-            MathNode::UnderOver { base, under, over } => self.under_over(base, under, over, cx),
-            MathNode::Table { rows, column_align } => self.table(rows, column_align, cx),
+            MathNode::UnderOver {
+                base,
+                under,
+                over,
+                accent,
+                accent_under,
+            } => self.under_over(base, under, over, (*accent, *accent_under), cx),
+            MathNode::Table { rows, attrs } => self.table(rows, attrs, cx),
         }
     }
 
@@ -1574,16 +1814,12 @@ impl Typesetter<'_, '_> {
         base: &MathNode,
         under: &Option<Box<MathNode>>,
         over: &Option<Box<MathNode>>,
+        (accent, accent_under): (bool, bool),
         cx: &Context,
     ) -> MathBox {
         let size = cx.size;
-        let (base_text, movable) = core_operator(base);
-        let large_op = base_text.chars().count() == 1
-            && base_text
-                .chars()
-                .next()
-                .is_some_and(|c| "∑∏∫∮∬∭⋃⋂⨁⨂".contains(c));
-        if cx.display == Some(false) && movable.unwrap_or(large_op) {
+        let movable = core_op(base).is_some_and(|(text, op)| op.properties(text).movablelimits);
+        if !cx.display && movable {
             let base_box = self.layout(base, cx);
             return match (under, over) {
                 (Some(under), Some(over)) => self.sub_sup(base_box, under, over, cx),
@@ -1609,15 +1845,12 @@ impl Typesetter<'_, '_> {
                 (None, None) => base_box,
             };
         }
-        let base_cx = if large_op && cx.display != Some(false) {
-            cx.scaled(consts::LARGE_OP_SCALE)
-        } else {
-            *cx
-        };
-        let base_box = self.layout(base, &base_cx);
+        let base_box = self.layout(base, cx);
         let script = cx.script(consts::SCRIPT_SCALE);
-        let under_box = under.as_ref().map(|n| self.layout(n, &script));
-        let over_box = over.as_ref().map(|n| self.layout(n, &script));
+        let under_cx = if accent_under { cx } else { &script };
+        let over_cx = if accent { cx } else { &script };
+        let under_box = under.as_ref().map(|n| self.layout(n, under_cx));
+        let over_box = over.as_ref().map(|n| self.layout(n, over_cx));
         let width = base_box
             .width
             .max(under_box.as_ref().map(|b| b.width).unwrap_or(0.0))
@@ -1654,11 +1887,11 @@ impl Typesetter<'_, '_> {
         bx
     }
 
-    fn table(&mut self, rows: &[Vec<Cell>], column_align: &[String], cx: &Context) -> MathBox {
+    fn table(&mut self, rows: &[TableRow], attrs: &TableAttrs, cx: &Context) -> MathBox {
         let size = cx.size;
         let cell_cx = Context {
-            display: cx.display.map(|_| false),
-            ..cx.scaled(consts::CELL_SCALE)
+            display: attrs.display,
+            ..*cx
         };
         // 各セルの置き場（行、列、行の数、列の数）。上の行の `rowspan` が使う列は飛ばす。
         let mut taken = vec![0usize; consts::MAX_TRACKS];
@@ -1666,7 +1899,7 @@ impl Typesetter<'_, '_> {
         let mut cols = 0;
         for (r, row) in rows.iter().enumerate() {
             let mut c = 0;
-            for cell in row {
+            for cell in &row.cells {
                 while c < consts::MAX_TRACKS && taken[c] > r {
                     c += 1;
                 }
@@ -1685,53 +1918,102 @@ impl Typesetter<'_, '_> {
                 cols = cols.max(c);
             }
         }
-        let col_gap = size * 0.45;
-        let row_gap = size * 0.18;
+        // 欄の間。指定が無ければ、欄の余白 0.5ex と 0.4em の 2 つ分。
+        let (pad_x, pad_y) = (size * 0.4, size * 0.25);
+        let gaps = |values: &[Length], count: usize, default: f32| -> Vec<f32> {
+            (0..count.saturating_sub(1))
+                .map(|i| nth_or_last(values, i).map_or(default, |l| l.px(size, size).max(0.0)))
+                .collect()
+        };
+        let col_gaps = gaps(&attrs.column_spacing, cols, pad_x * 2.0);
+        let row_gaps = gaps(&attrs.row_spacing, rows.len(), pad_y * 2.0);
+        // 表の外側と欄の間。
+        let edge = |i: usize, default: f32| match attrs.frame {
+            LineStyle::None => default,
+            _ => attrs
+                .frame_spacing
+                .get(i)
+                .map_or(default, |l| l.px(size, size).max(0.0)),
+        };
+        let (edge_x, edge_y) = (edge(0, pad_x), edge(1, pad_y));
+        let valign = |r: usize, rowspan: usize, cell: &Cell| {
+            let align = cell
+                .valign
+                .or(rows[r].valign)
+                .or_else(|| nth_or_last(&attrs.valign, r))
+                .unwrap_or(RowAlign::Baseline);
+            // 複数の行にまたがる欄は、どの行のベースラインにもそろえない。
+            match align {
+                RowAlign::Baseline if rowspan > 1 => RowAlign::Center,
+                other => other,
+            }
+        };
         let mut col_w = vec![0.0f32; cols];
-        let mut row_h = vec![cell_cx.size; rows.len()];
-        for (r, c, height, width, _, bx) in &placed {
+        // 行ごとの、ベースラインにそろえる欄の上と下の高さと、ほかの欄の高さ。
+        let mut above = vec![0.0f32; rows.len()];
+        let mut below = vec![0.0f32; rows.len()];
+        let mut other = vec![size; rows.len()];
+        for (r, c, height, width, cell, bx) in &placed {
             if *width == 1 {
                 col_w[*c] = col_w[*c].max(bx.width);
             }
             if *height == 1 {
-                row_h[*r] = row_h[*r].max(bx.ascent + bx.descent);
+                if valign(*r, 1, cell) == RowAlign::Baseline {
+                    above[*r] = above[*r].max(bx.ascent);
+                    below[*r] = below[*r].max(bx.descent);
+                } else {
+                    other[*r] = other[*r].max(bx.ascent + bx.descent);
+                }
             }
         }
+        let mut row_h: Vec<f32> = (0..rows.len())
+            .map(|r| (above[r] + below[r]).max(other[r]))
+            .collect();
         // またがるセルが入りきらない分は、最後の列と行に足す。
         for (r, c, height, width, _, bx) in &placed {
             if *width > 1 {
-                let have: f32 =
-                    col_w[*c..c + width].iter().sum::<f32>() + col_gap * (width - 1) as f32;
+                let have: f32 = col_w[*c..c + width].iter().sum::<f32>()
+                    + col_gaps[*c..c + width - 1].iter().sum::<f32>();
                 col_w[c + width - 1] += (bx.width - have).max(0.0);
             }
             if *height > 1 {
-                let have: f32 =
-                    row_h[*r..r + height].iter().sum::<f32>() + row_gap * (height - 1) as f32;
+                let have: f32 = row_h[*r..r + height].iter().sum::<f32>()
+                    + row_gaps[*r..r + height - 1].iter().sum::<f32>();
                 row_h[r + height - 1] += (bx.ascent + bx.descent - have).max(0.0);
             }
         }
-        let starts = |sizes: &[f32], gap: f32| -> Vec<f32> {
-            let mut at = 0.0;
+        let equalize = |sizes: &mut [f32]| {
+            let largest = sizes.iter().copied().fold(0.0, f32::max);
+            sizes.fill(largest);
+        };
+        if attrs.equal_columns {
+            equalize(&mut col_w);
+        }
+        if attrs.equal_rows {
+            equalize(&mut row_h);
+        }
+        let starts = |sizes: &[f32], gaps: &[f32], from: f32| -> Vec<f32> {
+            let mut at = from;
             sizes
                 .iter()
-                .map(|s| {
+                .enumerate()
+                .map(|(i, s)| {
                     let start = at;
-                    at += s + gap;
+                    at += s + gaps.get(i).copied().unwrap_or(0.0);
                     start
                 })
                 .collect()
         };
-        let col_x = starts(&col_w, col_gap);
-        let row_y = starts(&row_h, row_gap);
-        let width: f32 = col_w.iter().sum::<f32>() + col_gap * cols.saturating_sub(1) as f32;
-        let height: f32 = row_h.iter().sum::<f32>() + row_gap * rows.len().saturating_sub(1) as f32;
-        // Baseline through the vertical centre, like a
-        // bracketed matrix in running text.
-        let ascent = height / 2.0 + size * 0.3;
+        let col_x = starts(&col_w, &col_gaps, edge_x);
+        let row_y = starts(&row_h, &row_gaps, edge_y);
+        let width: f32 = col_w.iter().sum::<f32>() + col_gaps.iter().sum::<f32>() + edge_x * 2.0;
+        let height: f32 = row_h.iter().sum::<f32>() + row_gaps.iter().sum::<f32>() + edge_y * 2.0;
+        // 表の中ほどを、数式の軸に合わせる。
+        let ascent = height / 2.0 + size * consts::AXIS;
         let mut bx = MathBox {
             width,
             ascent,
-            descent: height - ascent + size * 0.6,
+            descent: height - ascent,
             ..MathBox::empty()
         };
         for (r, c, rowspan, colspan, cell, cell_box) in placed {
@@ -1739,22 +2021,88 @@ impl Typesetter<'_, '_> {
             let area_h = row_y[r + rowspan - 1] + row_h[r + rowspan - 1] - row_y[r];
             let align = cell
                 .align
-                .as_deref()
-                .or_else(|| column_align.get(c).map(|a| a.as_str()))
-                .unwrap_or("center");
+                .or_else(|| nth_or_last(&rows[r].align, c))
+                .or_else(|| nth_or_last(&attrs.align, c))
+                .unwrap_or(CellAlign::Center);
             let dx = col_x[c]
                 + match align {
-                    "left" => 0.0,
-                    "right" => (area_w - cell_box.width).max(0.0),
-                    _ => (area_w - cell_box.width) / 2.0,
+                    CellAlign::Left => 0.0,
+                    CellAlign::Right => (area_w - cell_box.width).max(0.0),
+                    CellAlign::Center => (area_w - cell_box.width) / 2.0,
                 };
-            let dy = -ascent
-                + row_y[r]
-                + (area_h - (cell_box.ascent + cell_box.descent)) / 2.0
-                + cell_box.ascent;
+            let top = -ascent + row_y[r];
+            let dy = top
+                + match valign(r, rowspan, cell) {
+                    RowAlign::Baseline => above[r],
+                    RowAlign::Top => cell_box.ascent,
+                    RowAlign::Bottom => area_h - cell_box.descent,
+                    RowAlign::Center => {
+                        (area_h - (cell_box.ascent + cell_box.descent)) / 2.0 + cell_box.ascent
+                    }
+                };
             bx.absorb(cell_box, dx, dy);
         }
+        // 罫線は、欄の間の真ん中に引く。
+        let thick = (size * consts::RULE).max(1.0);
+        for i in 0..cols.saturating_sub(1) {
+            let style = nth_or_last(&attrs.column_lines, i).unwrap_or_default();
+            let x = col_x[i] + col_w[i] + col_gaps[i] / 2.0 - thick / 2.0;
+            self.stroke(&mut bx, style, (x, -ascent), true, height, thick, cx);
+        }
+        for i in 0..rows.len().saturating_sub(1) {
+            let style = nth_or_last(&attrs.row_lines, i).unwrap_or_default();
+            let y = -ascent + row_y[i] + row_h[i] + row_gaps[i] / 2.0 - thick / 2.0;
+            self.stroke(&mut bx, style, (0.0, y), false, width, thick, cx);
+        }
+        let bottom = height - ascent;
+        for (at, upright, length) in [
+            ((0.0, -ascent), false, width),
+            ((0.0, bottom - thick), false, width),
+            ((0.0, -ascent), true, height),
+            ((width - thick, -ascent), true, height),
+        ] {
+            self.stroke(&mut bx, attrs.frame, at, upright, length, thick, cx);
+        }
         bx
+    }
+
+    /// `from` から横か縦に `length` の罫線を引く。破線の短い矩形は式の点の上限に数え、
+    /// 足りなければ実線にする。
+    #[allow(clippy::too_many_arguments)]
+    fn stroke(
+        &mut self,
+        bx: &mut MathBox,
+        style: LineStyle,
+        (x, y): (f32, f32),
+        upright: bool,
+        length: f32,
+        thick: f32,
+        cx: &Context,
+    ) {
+        let mut piece = |from: f32, len: f32| {
+            if upright {
+                bx.rule(x, y + from, thick, len, cx.color);
+            } else {
+                bx.rule(x + from, y, len, thick, cx.color);
+            }
+        };
+        match style {
+            LineStyle::None => {}
+            LineStyle::Solid => piece(0.0, length),
+            LineStyle::Dashed => {
+                let (dash, gap) = (cx.size * 0.3, cx.size * 0.2);
+                let count = (length / (dash + gap)).ceil().max(1.0) as usize;
+                let Some(left) = self.dots.checked_sub(count) else {
+                    piece(0.0, length);
+                    return;
+                };
+                self.dots = left;
+                for i in 0..count {
+                    let from = i as f32 * (dash + gap);
+                    piece(from, dash.min(length - from));
+                }
+            }
+        }
     }
 
     /// `bevelled` の分数: 分子を左上、分母を右下に置き、間に斜線を引く。
@@ -1870,12 +2218,14 @@ impl Typesetter<'_, '_> {
     /// MATH glyph-assembly approach, without needing a MATH table
     /// in the font. Fences without pieces fall back to a scaled
     /// glyph.
-    fn stretch(&mut self, bx: &mut MathBox, fences: &[usize], cx: &Context) {
+    fn stretch(&mut self, bx: &mut MathBox, fences: &[(usize, Stretch)], cx: &Context) {
         let size = cx.size;
-        let height = bx.ascent + bx.descent;
-        if height <= size * 1.25 || fences.is_empty() {
+        if fences.is_empty() {
             return;
         }
+        // 伸ばす先の寸法は、伸ばす前の中身から決める。
+        let (content_ascent, content_descent) = (bx.ascent, bx.descent);
+        let axis = size * consts::AXIS;
         fn pieces(ch: char) -> Option<(char, char, Option<char>, char)> {
             // (top, extension, middle, bottom)
             Some(match ch {
@@ -1890,11 +2240,38 @@ impl Typesetter<'_, '_> {
             })
         }
         let mut assembled: Vec<(Glyph, f32, f32)> = Vec::new();
+        // `fences` は字形の番号の昇順。
+        let mut next = fences.iter().peekable();
         for (index, (g, x, y)) in bx.glyphs.drain(..).enumerate() {
-            let Some((top, ext, mid, bottom)) =
-                fences.contains(&index).then(|| pieces(g.ch)).flatten()
-            else {
+            let Some(&(_, stretch)) = next.next_if(|(i, _)| *i == index) else {
                 assembled.push((g, x, y));
+                continue;
+            };
+            let (mut ascent, mut descent) = (content_ascent, content_descent);
+            if stretch.symmetric {
+                let half = (ascent - axis).max(descent + axis);
+                (ascent, descent) = (half + axis, half - axis);
+            }
+            // `minsize`・`maxsize` の割合は、伸ばす前の大きさに掛ける。
+            let natural = size;
+            let least = stretch.minsize.map_or(natural, |l| l.px(size, natural));
+            let most = stretch
+                .maxsize
+                .map_or(f32::INFINITY, |l| l.px(size, natural));
+            let height = (ascent + descent).min(most).max(least);
+            if height <= size * 1.25 {
+                assembled.push((g, x, y));
+                continue;
+            }
+            let cut = (ascent + descent - height) / 2.0;
+            (ascent, descent) = (ascent - cut, descent - cut);
+            bx.ascent = bx.ascent.max(ascent);
+            bx.descent = bx.descent.max(descent);
+            let Some((top, ext, mid, bottom)) = pieces(g.ch) else {
+                let mut scaled = g.clone();
+                let factor = (height / size).min(3.5);
+                scaled.scale(factor);
+                assembled.push((scaled, x, -ascent + (height - size * factor * 0.8) / 2.0));
                 continue;
             };
             let count = ((height / (size * 0.85)).ceil() as usize).clamp(2, 24);
@@ -1930,11 +2307,7 @@ impl Typesetter<'_, '_> {
                         let mut scaled = g.clone();
                         let factor = (height / size).min(3.5);
                         scaled.scale(factor);
-                        assembled.push((
-                            scaled,
-                            x,
-                            -bx.ascent + (height - size * factor * 0.8) / 2.0,
-                        ));
+                        assembled.push((scaled, x, -ascent + (height - size * factor * 0.8) / 2.0));
                     }
                     break;
                 };
@@ -1942,33 +2315,183 @@ impl Typesetter<'_, '_> {
                 pg.annotation = true;
                 pg.char_offset = g.char_offset;
                 pg.char_len = 0;
-                assembled.push((pg, x, -bx.ascent + step * i as f32));
+                assembled.push((pg, x, -ascent + step * i as f32));
             }
         }
         bx.glyphs = assembled;
     }
 }
 
-/// 行の直接の子が、高さに合わせて伸びる演算子か。
-fn is_stretchy(node: &MathNode) -> bool {
+/// 伸ばす演算子の指定。
+#[derive(Debug, Clone, Copy)]
+struct Stretch {
+    symmetric: bool,
+    minsize: Option<Length>,
+    maxsize: Option<Length>,
+}
+
+/// 行の直接の子が、高さに合わせて伸びる演算子なら、その指定。
+fn stretch_of(node: &MathNode) -> Option<Stretch> {
     match node {
-        MathNode::Stretchy { .. } => true,
-        MathNode::Styled { child, .. } => is_stretchy(child),
+        MathNode::Token {
+            text, op: Some(op), ..
+        } => {
+            let found = op.properties(text);
+            let mut chars = text.chars();
+            let block = matches!(
+                (chars.next(), chars.next()),
+                (Some(c), None) if !math_dict::inline_axis(c)
+            );
+            (found.stretchy && block).then_some(Stretch {
+                symmetric: found.symmetric,
+                minsize: op.minsize,
+                maxsize: op.maxsize,
+            })
+        }
+        MathNode::Styled { child, .. } => stretch_of(child),
+        _ => None,
+    }
+}
+
+/// 中身が演算子 1 つと空白の類いだけの行なら、その子の番号。
+fn embellished(children: &[MathNode]) -> Option<usize> {
+    let mut found = children
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !is_space_like(c));
+    match (found.next(), found.next()) {
+        (Some((i, child)), None) if core_op(child).is_some() => Some(i),
+        _ => None,
+    }
+}
+
+fn is_space_like(node: &MathNode) -> bool {
+    match node {
+        MathNode::Empty | MathNode::Space { .. } => true,
+        MathNode::Token { space_like, .. } => *space_like,
+        MathNode::Row(children) => children.iter().all(is_space_like),
+        MathNode::Styled { child, .. }
+        | MathNode::Padded { child, .. }
+        | MathNode::Phantom(child) => is_space_like(child),
         _ => false,
     }
 }
 
-/// 上下の添字の基になる演算子の字と、その `movablelimits`。
-fn core_operator(node: &MathNode) -> (&str, Option<bool>) {
+/// 演算子を芯に持つ中身の、次に内側の子の番号を含めた辿り方。
+fn core_child(node: &MathNode) -> Option<&MathNode> {
+    match node {
+        MathNode::Row(children) => embellished(children).map(|i| &children[i]),
+        MathNode::Styled { child, .. }
+        | MathNode::Padded { child, .. }
+        | MathNode::Phantom(child) => Some(child),
+        MathNode::Frac { num: base, .. }
+        | MathNode::Sup(base, _)
+        | MathNode::Sub(base, _)
+        | MathNode::SubSup(base, _, _)
+        | MathNode::UnderOver { base, .. }
+        | MathNode::Multi { base, .. } => Some(base),
+        _ => None,
+    }
+}
+
+/// 芯の演算子の字と指定。添字や分数の付いた演算子は、基（分子）の演算子を返す。
+fn core_op(node: &MathNode) -> Option<(&str, &Op)> {
     match node {
         MathNode::Token {
-            text,
-            movable_limits,
-            ..
-        } => (text.trim(), *movable_limits),
-        MathNode::Styled { child, .. } => core_operator(child),
-        MathNode::Stretchy { text, .. } => (text.trim(), None),
-        _ => ("", None),
+            text, op: Some(op), ..
+        } => Some((text.trim(), op)),
+        _ => core_child(node).and_then(core_op),
+    }
+}
+
+/// 芯の演算子の形を、置き場所の形にする。
+fn set_form(node: &mut MathNode, form: Form) {
+    match node {
+        MathNode::Token { op: Some(op), .. } => op.form = form,
+        MathNode::Row(children) => {
+            if let Some(i) = embellished(children) {
+                set_form(&mut children[i], form);
+            }
+        }
+        MathNode::Styled { child, .. }
+        | MathNode::Padded { child, .. }
+        | MathNode::Phantom(child) => set_form(child, form),
+        MathNode::Frac { num: base, .. }
+        | MathNode::Sup(base, _)
+        | MathNode::Sub(base, _)
+        | MathNode::SubSup(base, _, _)
+        | MathNode::UnderOver { base, .. }
+        | MathNode::Multi { base, .. } => set_form(base, form),
+        _ => {}
+    }
+}
+
+/// `form` 属性の無い `mo` の形を、行の中の位置から決める。内側を先に決め、
+/// 外の位置で決め直す。
+fn assign_forms(node: &mut MathNode) {
+    let postfix = |node: &mut MathNode| {
+        assign_forms(node);
+        set_form(node, Form::Postfix);
+    };
+    match node {
+        MathNode::Row(children) => {
+            children.iter_mut().for_each(assign_forms);
+            let placed: Vec<usize> = (0..children.len())
+                .filter(|&i| !is_space_like(&children[i]))
+                .collect();
+            if placed.len() > 1 {
+                for (n, &i) in placed.iter().enumerate() {
+                    let form = if n == 0 {
+                        Form::Prefix
+                    } else if n + 1 == placed.len() {
+                        Form::Postfix
+                    } else {
+                        Form::Infix
+                    };
+                    set_form(&mut children[i], form);
+                }
+            }
+        }
+        MathNode::Styled { child, .. }
+        | MathNode::Padded { child, .. }
+        | MathNode::Phantom(child)
+        | MathNode::Enclose { child, .. }
+        | MathNode::Sqrt(child) => assign_forms(child),
+        MathNode::Frac { num, den, .. } => {
+            assign_forms(num);
+            assign_forms(den);
+        }
+        MathNode::Root(base, index) => {
+            assign_forms(base);
+            assign_forms(index);
+        }
+        MathNode::Sup(base, script) | MathNode::Sub(base, script) => {
+            assign_forms(base);
+            postfix(script);
+        }
+        MathNode::SubSup(base, sub, sup) => {
+            assign_forms(base);
+            postfix(sub);
+            postfix(sup);
+        }
+        MathNode::UnderOver {
+            base, under, over, ..
+        } => {
+            assign_forms(base);
+            under.iter_mut().chain(over).for_each(|s| postfix(s));
+        }
+        MathNode::Multi { base, post, pre } => {
+            assign_forms(base);
+            for (sub, sup) in post.iter_mut().chain(pre) {
+                postfix(sub);
+                postfix(sup);
+            }
+        }
+        MathNode::Table { rows, .. } => rows
+            .iter_mut()
+            .flat_map(|row| &mut row.cells)
+            .for_each(|cell| assign_forms(&mut cell.node)),
+        MathNode::Token { .. } | MathNode::Space { .. } | MathNode::Empty => {}
     }
 }
 
@@ -2005,7 +2528,8 @@ pub(super) fn math_item(
     base_offset: usize,
 ) -> Option<Item> {
     let root = parse_math_elems(markup)?;
-    let node = math_node(&root);
+    let mut node = math_node(&root);
+    assign_forms(&mut node);
     let dots = shaper.math_dots.min(consts::MAX_FORMULA_DOTS);
     let mut typesetter = Typesetter {
         dots,
@@ -2023,10 +2547,24 @@ pub(super) fn math_item(
         color: style.paint.color,
         paint,
         variant: None,
-        display: None,
+        display: false,
         script_level: 0,
     };
     let mut bx = typesetter.layout(&node, &cx);
+    // 式全体が演算子 1 つなら、空きはここで足す。
+    if let MathNode::Row(children) = &node {
+        if let (Some(_), Some((text, op))) = (embellished(children), core_op(&node)) {
+            let (lspace, rspace) = op.spaces(text, size);
+            bx.shift(lspace, 0.0);
+            bx.width = (bx.width + lspace + rspace).max(0.0);
+        }
+    }
+    for (_, x, _) in &mut bx.glyphs {
+        *x = x.max(-size);
+    }
+    for rect in &mut bx.rects {
+        rect.x = rect.x.max(-size);
+    }
     let resized = typesetter.resized;
     let truncated = typesetter.truncated;
     let used = dots - typesetter.dots;
@@ -2104,6 +2642,7 @@ pub(super) fn math_item(
             breaks,
             split: false,
             continues: false,
+            described: false,
             whole_page,
             unshrunk: None,
         }),
@@ -2148,9 +2687,20 @@ fn checked_breaks(
         return Vec::new();
     }
     if breaks.len() > consts::MAX_BREAKS {
+        // 種類の強いものから残す。入りきらない種類は、左に寄せず、式の全体に間を空けて残す。
         breaks.sort_by_key(|b| b.kind);
-        breaks.truncate(consts::MAX_BREAKS);
-        breaks.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let mut kept: Vec<super::MathBreak> = Vec::with_capacity(consts::MAX_BREAKS);
+        for group in breaks.chunk_by(|a, b| a.kind == b.kind) {
+            let room = consts::MAX_BREAKS - kept.len();
+            if group.len() <= room {
+                kept.extend_from_slice(group);
+            } else {
+                kept.extend((0..room).map(|i| group[(2 * i + 1) * group.len() / (2 * room)]));
+                break;
+            }
+        }
+        kept.sort_by(|a, b| a.x.total_cmp(&b.x));
+        breaks = kept;
     }
     breaks
 }
@@ -2301,6 +2851,12 @@ mod break_tests {
             .filter(|b| b.kind == MathBreakKind::Relation)
             .count();
         assert_eq!(relations, 3);
+        // 残す候補は式の全体に散らす。区切りの無い長い区間を残さない。
+        let mut ends = vec![0.0];
+        ends.extend(kept.iter().map(|b| b.x));
+        ends.push(2000.0);
+        let longest = ends.windows(2).map(|p| p[1] - p[0]).fold(0.0, f32::max);
+        assert!(longest <= 60.0, "{longest}");
     }
 }
 

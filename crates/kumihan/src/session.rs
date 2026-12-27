@@ -6011,7 +6011,7 @@ mod hidden_text_tests {
             .iter()
             .flat_map(|page| &page.items)
             .filter_map(|item| match item {
-                crate::DisplayItem::Glyph(glyph) if !glyph.annotation && glyph.color.a != 0 => {
+                crate::DisplayItem::Glyph(glyph) if !glyph.annotation() && glyph.color.a != 0 => {
                     Some(glyph)
                 }
                 _ => None,

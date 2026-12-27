@@ -947,7 +947,7 @@ fn words_next_to_ruby_never_break_without_a_hyphen() {
         let mut lines = rows(&mut laid, Hyphenation::Auto, width as f32);
         lines
             .iter_mut()
-            .for_each(|line| line.retain(|g| !g.annotation || g.ch == '-'));
+            .for_each(|line| line.retain(|g| !g.annotation() || g.ch == '-'));
         lines.retain(|line| !line.is_empty());
         let letters: String = lines
             .iter()

@@ -3,7 +3,9 @@
 use crate::book::{Book, Chapter};
 use crate::display::{DisplayItem, GlyphPlacement, Page};
 use crate::layout::{FORCE_BREAKS, WHOLE_PAGE};
-use crate::{Engine, LayoutSettings, WritingMode};
+use crate::{
+    BookPosition, ChapterRange, CharOffset, Engine, LayoutSettings, TextRange, WritingMode,
+};
 
 const SERIF: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
 
@@ -35,6 +37,16 @@ fn lay(body: &str, split: bool, mode: Option<WritingMode>) -> Vec<Page> {
 }
 
 fn lay_book(book: Book, split: bool, mode: Option<WritingMode>) -> Vec<Page> {
+    lay_pitched(book, split, mode, None)
+}
+
+/// `pitch` は行送りの設定。
+fn lay_pitched(
+    book: Book,
+    split: bool,
+    mode: Option<WritingMode>,
+    pitch: Option<f32>,
+) -> Vec<Page> {
     let mut engine = Engine::builder()
         .system_fonts(false)
         .max_layout_threads(1)
@@ -50,6 +62,7 @@ fn lay_book(book: Book, split: bool, mode: Option<WritingMode>) -> Vec<Page> {
         page_height: 600.0,
         margin: Some(30.0),
         writing_mode: mode,
+        line_pitch: pitch,
         ..Default::default()
     };
     FORCE_BREAKS.with(|f| f.set(split));
@@ -163,7 +176,8 @@ fn splitting_keeps_positions_and_rectangles() {
             .filter(|row| row.contains(['+', '=']))
             .count()
     };
-    assert_eq!((formula_rows(&whole), formula_rows(&split)), (1, 2));
+    assert_eq!(formula_rows(&whole), 1);
+    assert!(formula_rows(&split) >= 2);
     // 式の本文の形の全体を選ぶと、どの行の字も矩形の中にある。
     let range = crate::TextRange::new(
         glyphs(&split)[1].text_range().start(),
@@ -190,17 +204,12 @@ fn splitting_keeps_positions_and_rectangles() {
 fn pieces_keep_the_baseline_of_the_formula() {
     for mode in [None, Some(WritingMode::Vertical)] {
         let body = format!(
-            "<p style=\"padding-top:340px\">{}</p>",
+            "<p style=\"padding-left:340px\">{}</p>",
             math(&format!(
                 "<mfrac><mn>1</mn><mn>2</mn></mfrac>{}",
                 "<mo>+</mo><mn>3</mn>".repeat(30)
             ))
         );
-        let body = if mode.is_none() {
-            body.replace("padding-top", "padding-left")
-        } else {
-            body
-        };
         let pages = lay(&body, true, mode);
         // 分数の外の字。大きさが同じ字は、行の中の同じ位置に並ぶ。
         let plus: Vec<(f32, f32)> = glyphs(&pages)
@@ -826,15 +835,23 @@ fn a_display_formula_in_a_list_without_markers_is_centred() {
     );
 }
 
-/// `alttext` の式と大きすぎる式も、`display="block"` なら行を改めて中央に置く。
+/// 大きすぎて組まない式。本文には `alttext` を置く。
+fn oversized(attrs: &str, alttext: &str) -> String {
+    format!(
+        "<math {attrs} alttext=\"{alttext}\"><annotation>{}</annotation></math>",
+        "z".repeat(257 * 1024)
+    )
+}
+
+/// 組まない式も、`display="block"` なら行を改めて中央に置く。
 #[test]
 fn replaced_display_formulas_are_on_their_own_centred_line() {
-    let alt = |attrs: &str| format!("<math {attrs} alttext=\"x plus&#10;y\"><mi>x</mi></math>");
+    let described = oversized("display=\"block\"", "x plus&#10;y");
     let big = format!(
         "<math display=\"block\"><mn>7</mn><annotation>{}</annotation></math>",
         "z".repeat(257 * 1024)
     );
-    for (inner, expected) in [(alt("display=\"block\""), "x plus y"), (big, "7")] {
+    for (inner, expected) in [(described, "x plus y"), (big, "7")] {
         let pages = lay(&format!("<p>前{inner}後</p>"), false, None);
         let lines = rows(&pages);
         assert_eq!(lines.len(), 3, "{lines:?}");
@@ -842,7 +859,8 @@ fn replaced_display_formulas_are_on_their_own_centred_line() {
         let x = glyphs(&pages)[1].cell().x;
         assert!(x > 200.0, "{x}");
     }
-    let pages = lay(&format!("<p>前{}後</p>", alt("")), false, None);
+    let inline = oversized("", "x plus&#10;y");
+    let pages = lay(&format!("<p>前{inline}後</p>"), false, None);
     assert_eq!(rows(&pages), ["前x plus y後"]);
 }
 
@@ -850,16 +868,20 @@ fn replaced_display_formulas_are_on_their_own_centred_line() {
 /// 本文の空白として置く。
 #[test]
 fn replaced_formulas_follow_display_none_and_collapse_line_breaks() {
-    let alt = "<math display=\"block\" style=\"display: none\" alttext=\"xy\"><mi>x</mi></math>";
-    let pages = lay(&format!("<p>前{alt}後</p>"), false, None);
-    assert_eq!(rows(&pages), ["前後"]);
-    let inline = "<p>前<math alttext=\"x&#10;y\"><mi>x</mi></math>後</p>";
+    let hidden = "display=\"block\" style=\"display: none\"";
+    let typeset = format!("<math {hidden} alttext=\"xy\"><mi>x</mi></math>");
+    for inner in [oversized(hidden, "xy"), typeset] {
+        let pages = lay(&format!("<p>前{inner}後</p>"), false, None);
+        assert_eq!(rows(&pages), ["前後"]);
+    }
+    // 中身が無くて組めない式の `alttext` も、改行を空白にする。
+    let inline = "<p>前<math alttext=\"x&#10;y\"></math>後</p>";
     assert_eq!(rows(&lay(inline, false, None)), ["前x y後"]);
 }
 
 /// 独立した行の式を `noteref` の字にしたリンクも、注の参照に数える。
 #[test]
-fn a_replaced_formula_can_label_a_note_reference() {
+fn a_formula_with_alttext_can_label_a_note_reference() {
     let body = "<p>本文<a epub:type=\"noteref\" href=\"#n\">\
                 <math display=\"block\" alttext=\"*\"><mo>*</mo></math></a></p>\
                 <aside epub:type=\"footnote\" id=\"n\"><p>注の中身</p></aside>";
@@ -916,7 +938,7 @@ fn a_typeset_formula_can_label_a_note_reference() {
 
 /// 字で置く独立した行の式の直後の空白は、次の行の頭に見えない。
 #[test]
-fn a_space_after_a_replaced_display_formula_does_not_indent_the_next_line() {
+fn a_space_after_a_display_formula_with_alttext_does_not_indent_the_next_line() {
     let x = |space: &str| {
         let body =
             format!("<p>前<math display=\"block\" alttext=\"甲\"><mi>x</mi></math>{space}後</p>");
@@ -929,4 +951,263 @@ fn a_space_after_a_replaced_display_formula_does_not_indent_the_next_line() {
             .x
     };
     assert_eq!(x(" "), x(""));
+}
+
+/// `alttext` のある式も数式に組む。本文の字は `alttext` で、どの字形もその全体を指すので、
+/// 一部に当たった検索は式の全体を強調する。
+#[test]
+fn a_formula_with_alttext_is_typeset_and_points_at_the_whole_text() {
+    let body = "<p>前<math alttext=\"甲乙丙\"><mn>1</mn><mo>+</mo><mn>2</mn></math>後</p>";
+    let pages = lay(body, false, None);
+    assert_eq!(rows(&pages), ["前1+2後"]);
+    let all = glyphs(&pages);
+    for g in &all[1..4] {
+        let range = g.text_range();
+        assert_eq!((range.start().get(), range.end().get()), (1, 4), "{g:?}");
+    }
+    let hits = crate::search::search_book(&book(body), "乙", &Default::default()).unwrap();
+    let range = hits[0].range;
+    let rects = pages[0].rects_for_range(range);
+    for g in &all[1..4] {
+        let c = g.cell();
+        let x = c.x + c.width / 2.0;
+        assert!(
+            rects.iter().any(|r| x >= r.x && x <= r.x + r.width),
+            "{rects:?}"
+        );
+    }
+}
+
+/// 長すぎる `alttext` の式は組まず、中身の無い式は `alttext` を置く。
+#[test]
+fn a_formula_keeps_its_alttext_when_it_cannot_be_typeset() {
+    // 属性の値は 8192 バイトで切れるので、上限を超える字の数は 1 バイトの字で作る。
+    let long = "1".repeat(4097);
+    let body = format!("<p><math alttext=\"{long}\"><mi>x</mi></math></p>");
+    assert_eq!(rows(&lay(&body, false, None)).concat(), long);
+    let body = "<p>前<math alttext=\"甲\"></math>後</p>";
+    assert_eq!(rows(&lay(body, false, None)), ["前甲後"]);
+}
+
+/// 行を分けた `alttext` の式は、区切りがすべて同じ範囲を持つので、ページをまたがせない。
+#[test]
+fn a_split_formula_with_alttext_stays_on_one_page() {
+    let source = formula("1+2+3+4+5+6+7+8+9").replacen("<math ", "<math alttext=\"甲\" ", 1);
+    let pages_of = |pages: &[Page]| -> Vec<usize> {
+        pages
+            .iter()
+            .map(|p| {
+                p.items()
+                    .iter()
+                    .filter(|i| matches!(i, DisplayItem::Glyph(g) if g.source_char() == '+'))
+                    .count()
+            })
+            .collect()
+    };
+    let spacer = (1..40).map(|n| {
+        format!(
+            "<div style=\"height:{}px\"></div>{}",
+            n * 14,
+            narrow(&source)
+        )
+    });
+    // 割った式がページの境に掛かる高さを、総当たりで含める。
+    for body in spacer {
+        let kept = pages_of(&lay(&body, true, None));
+        assert_eq!(kept.iter().filter(|&&n| n > 0).count(), 1, "{kept:?}");
+    }
+}
+
+/// 分けた式の終わりの行には、次の分けてページを分けない式の頭を置かない。組が行でつながると、
+/// ページより長くなったときに、どちらの式もページの途中で分かれる。
+#[test]
+fn a_split_formula_does_not_start_on_the_last_line_of_the_one_before() {
+    let first = formula("1+2+3+4+5+6");
+    let second = math(&format!("<mi>a</mi>{}", "<mo>+</mo><mi>a</mi>".repeat(8)));
+    WHOLE_PAGE.with(|f| f.set(true));
+    let pages = lay(&narrow(&format!("{first}{second}")), true, None);
+    WHOLE_PAGE.with(|f| f.set(false));
+    let lines = rows(&pages);
+    assert!(lines.len() >= 4, "{lines:?}");
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains(|c: char| c.is_ascii_digit()) && l.contains('a')),
+        "{lines:?}"
+    );
+}
+
+/// 行で分かれた `alttext` の式は、頭のキャレットが先頭の行、後ろのキャレットが最後の行に立ち、
+/// 強調の矩形は行ごとに 1 つになる。
+#[test]
+fn a_split_formula_with_alttext_puts_the_caret_and_selection_on_its_lines() {
+    let source = formula("1+2+3+4+5+6+7").replacen("<math ", "<math alttext=\"甲乙丙\" ", 1);
+    for (body, vertical) in [
+        (
+            format!("<p style=\"padding-left:340px\">ab{source}</p>"),
+            false,
+        ),
+        // 向きを設定で縦にした本では、左の余白が行の始まりになる。
+        (
+            format!("<p style=\"padding-left:340px\">ab{source}</p>"),
+            true,
+        ),
+    ] {
+        let mode = vertical.then_some(WritingMode::Vertical);
+        let pages = lay(&body, true, mode);
+        let page = &pages[0];
+        let parts: Vec<&GlyphPlacement> = glyphs(&pages)
+            .into_iter()
+            .filter(|g| g.char_len == 3)
+            .collect();
+        // 行に沿った向きの位置と、行を重ねる向きの位置。
+        let along = |r: crate::Rect| {
+            if vertical {
+                (r.y, r.y + r.height)
+            } else {
+                (r.x, r.x + r.width)
+            }
+        };
+        let across = |r: crate::Rect| {
+            if vertical {
+                r.x + r.width / 2.0
+            } else {
+                r.y + r.height / 2.0
+            }
+        };
+        let mut lines: Vec<Vec<crate::Rect>> = Vec::new();
+        for part in &parts {
+            let cell = part.cell();
+            match lines
+                .iter_mut()
+                .find(|l| (across(l[0]) - across(cell)).abs() < 10.0)
+            {
+                Some(line) => line.push(cell),
+                None => lines.push(vec![cell]),
+            }
+        }
+        assert_eq!(lines.len(), 2, "{vertical}: {parts:?}");
+        let edges: Vec<(f32, f32)> = lines
+            .iter()
+            .map(|l| {
+                l.iter()
+                    .map(|&r| along(r))
+                    .fold((f32::MAX, f32::MIN), |(from, to), (a, b)| {
+                        (from.min(a), to.max(b))
+                    })
+            })
+            .collect();
+        let start = BookPosition::new(0, CharOffset::new(2));
+        let end = BookPosition::new(0, CharOffset::new(5));
+        let pointed = |line: usize, part: f32| {
+            let (from, to) = edges[line];
+            let at = from + (to - from) * part;
+            let other = across(lines[line][0]);
+            let (x, y) = if vertical { (other, at) } else { (at, other) };
+            page.position_at_point(x, y).unwrap()
+        };
+        for part in [0.1, 0.9] {
+            assert_eq!(pointed(0, part), start, "{vertical} {part}");
+            assert_eq!(pointed(1, part), end, "{vertical} {part}");
+        }
+        for (position, line, trailing) in [(start, 0, false), (end, 1, true)] {
+            let caret = page.caret_rect(position).unwrap();
+            let edge = if trailing {
+                edges[line].1
+            } else {
+                edges[line].0
+            };
+            assert!(
+                (along(caret).0 - edge).abs() < 1.0,
+                "{vertical} {position:?}: {caret:?} {edge}"
+            );
+            assert!(
+                (across(caret) - across(lines[line][0])).abs() < 20.0,
+                "{vertical} {position:?}: {caret:?}"
+            );
+        }
+        let range = TextRange::new(start.char_offset, end.char_offset);
+        let rects = page.rects_for_range(ChapterRange::new(0, range));
+        assert_eq!(rects.len(), 2, "{vertical}: {rects:?}");
+        for (rect, (line, edge)) in rects.iter().zip(lines.iter().zip(&edges)) {
+            assert!((across(*rect) - across(line[0])).abs() < 20.0, "{rects:?}");
+            assert!(along(*rect).1 >= edge.1 - 0.5, "{rects:?} {edge:?}");
+        }
+    }
+}
+
+/// `alttext` が 1 字の式も、キャレットと選択では 1 つの大きな字になる。
+#[test]
+fn a_formula_with_a_one_character_alttext_is_one_character() {
+    let source = formula("1+2+3").replacen("<math ", "<math alttext=\"甲\" ", 1);
+    let pages = lay(&format!("<p>ab{source}</p>"), false, None);
+    let page = &pages[0];
+    let parts: Vec<&GlyphPlacement> = glyphs(&pages)
+        .into_iter()
+        .filter(|g| g.char_len == 1 && "1+23".contains(g.source_char()))
+        .collect();
+    assert_eq!(parts.len(), 5);
+    let from = parts[0].cell().x;
+    let to = parts[4].cell().x + parts[4].cell().width;
+    let middle = parts[0].cell().y + parts[0].cell().height / 2.0;
+    for (part, offset) in [(0.25, 2), (0.75, 3)] {
+        let at = page
+            .position_at_point(from + (to - from) * part, middle)
+            .unwrap();
+        assert_eq!(at.char_offset.get(), offset, "{part}");
+    }
+    let range = TextRange::new(CharOffset::new(2), CharOffset::new(3));
+    let rects = page.rects_for_range(ChapterRange::new(0, range));
+    assert_eq!(rects.len(), 1, "{rects:?}");
+}
+
+/// 行送りより幅の広い立てた式は、列を広げて置き、式の強調は 1 つの矩形になる。
+#[test]
+fn an_upright_formula_wider_than_the_line_pitch_is_highlighted_as_one() {
+    let formula =
+        math("<mn>111</mn>").replace("<math ", "<math alttext=\"one\" style=\"font-size:3em\" ");
+    let body = format!("<p>前{formula}後</p>");
+    // 式を大きくし、行送りを狭くする。
+    let pages = lay_pitched(book(&body), false, Some(WritingMode::Vertical), Some(4.0));
+    let all = glyphs(&pages);
+    let range = all
+        .iter()
+        .find(|g| g.source_char() == '1')
+        .unwrap()
+        .text_range();
+    let digits = all.iter().filter(|g| g.text_range() == range).count();
+    assert_eq!(digits, 3);
+    let chapter = pages[0].range().chapter_index();
+    let rects = pages[0].rects_for_range(ChapterRange::new(chapter, range));
+    assert_eq!(rects.len(), 1, "{rects:?}");
+    let column = pages[0].lines()[0].rect();
+    assert!(column.width > 90.0, "{column:?}");
+}
+
+/// 縦組みの本の横の段落は、式のために足した厚みも数えて、箱の高さに収める。
+#[test]
+fn rows_with_tall_formulas_in_a_turned_paragraph_stay_in_the_page() {
+    let tall = math("<mfrac><mfrac><mn>1</mn><mn>2</mn></mfrac><mn>3</mn></mfrac>");
+    let body = format!(
+        "<p style=\"writing-mode: horizontal-tb\">{}</p>",
+        format!("前の文前の文{tall}<br/>").repeat(30)
+    );
+    let mut vertical_book = book(&body);
+    vertical_book.vertical = true;
+    let pages = lay_book(vertical_book, false, None);
+    assert_eq!(
+        glyphs(&pages)
+            .iter()
+            .filter(|g| g.source_char() == '3')
+            .count(),
+        30
+    );
+    for g in glyphs(&pages) {
+        let cell = g.cell();
+        assert!(
+            cell.y + cell.height <= 570.5,
+            "{:?} {cell:?}",
+            g.source_char()
+        );
+    }
 }

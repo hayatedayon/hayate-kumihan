@@ -38,7 +38,7 @@ fn base_glyphs(pages: &[Page]) -> Vec<GlyphPlacement> {
         .iter()
         .flat_map(|p| &p.items)
         .filter_map(|i| match i {
-            DisplayItem::Glyph(g) if !g.annotation => Some(g.clone()),
+            DisplayItem::Glyph(g) if !g.annotation() => Some(g.clone()),
             _ => None,
         })
         .collect()

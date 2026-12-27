@@ -518,9 +518,11 @@ impl PaginationCache {
     /// and `sideways-lr` began to be read as vertical,
     /// when inline elements began to show their `::before` and `::after` content,
     /// when the styles of elements inside some rubies began to be kept,
-    /// and when the white space directly inside tables stopped being text and the
+    /// when the white space directly inside tables stopped being text and the
     /// white space at the end of a table cell stopped counting towards the width of
-    /// its column.
+    /// its column,
+    /// and when formulas with an `alttext` began to be typeset as formulas and rows with a tall
+    /// formula began to be made taller, which moves page boundaries.
     pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its
@@ -1386,10 +1388,10 @@ mod tests {
         assert!(PaginationCache::from_text("garbage").is_err());
     }
 
-    /// ページの区切りが変わる直しのたびに版を上げてきた。今の版（12）より前の記録は、読まずに断る。
+    /// ページの区切りが変わる直しのたびに版を上げてきた。今の版（13）より前の記録は、読まずに断る。
     #[test]
     fn a_cache_from_a_previous_version_is_not_reused() {
-        for old in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] {
+        for old in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
             let text = format!(
                 "hayate-pagination-cache {old}\nbook 0000000000000000\nsettings 0000000000000000\npages 0\n"
             );

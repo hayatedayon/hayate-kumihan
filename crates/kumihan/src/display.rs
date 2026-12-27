@@ -163,7 +163,8 @@ impl LineBox {
     /// The box of the line. Along the line it covers the whole length the line
     /// was broken to, and more when text runs past it; across the line it
     /// covers the line's share of the line pitch, so that the lines of a
-    /// paragraph meet without gaps.
+    /// paragraph meet without gaps. A formula taller than the text can reach
+    /// below the box, into the space over the letters of the next line.
     pub fn rect(&self) -> Rect {
         self.rect
     }
@@ -235,10 +236,15 @@ impl LineBox {
     /// この行に置いた本文の字形か。字の範囲と、字のマスの中心が行の箱にあることで見分ける。
     fn has_glyph(&self, glyph: &GlyphPlacement) -> bool {
         let cell = glyph.cell();
+        // `alttext` の式は、行の下へ出たり列より広かったりして行の箱から出るので、行の向きに
+        // よらず、行に置いた字形の囲みで見分ける。行どうしの字は重ならないので、次の行の囲みには
+        // 入らない。
+        let area = match glyph.described() {
+            true => self.text,
+            false => self.rect,
+        };
         self.holds(glyph.char_offset as usize)
-            && self
-                .rect
-                .contains((cell.x + cell.width / 2.0, cell.y + cell.height / 2.0))
+            && area.contains((cell.x + cell.width / 2.0, cell.y + cell.height / 2.0))
     }
 
     fn translate(&mut self, dx: f32, dy: f32) {
@@ -306,7 +312,7 @@ impl LineInk {
         let DisplayItem::Glyph(g) = item else {
             return;
         };
-        if g.annotation {
+        if g.annotation() {
             return;
         }
         if g.cell_w > 0.0 && g.cell_h > 0.0 {
@@ -1008,6 +1014,26 @@ impl Page {
         }
         let (mut holding, mut ending, mut following, mut last, mut on_line) =
             (None, None, None, None, None);
+        // 同じ範囲の字形（`alttext` の式）は 1 つの大きな字で、前の位置は先頭の行の行に沿った
+        // 先頭の字形、後ろの位置は最後の行の末尾の字形で決める。
+        let vertical = self.vertical_line(line);
+        let lead = |g: &GlyphPlacement| if vertical { g.y } else { g.x };
+        let trail = |g: &GlyphPlacement| {
+            if vertical {
+                g.y + g.cell_h
+            } else {
+                g.x + g.cell_w
+            }
+        };
+        // 選んだ字形は、行の番号と組で持つ。行は式の字形だけで引き、前の字形の行から探す。
+        type Placed<'a> = (&'a GlyphPlacement, Option<usize>);
+        let before = |g: Placed, chosen: Placed| {
+            same_chars(g.0, chosen.0) && (g.1, lead(g.0)) < (chosen.1, lead(chosen.0))
+        };
+        let past = |g: Placed, chosen: Placed| {
+            same_chars(g.0, chosen.0) && (g.1, trail(g.0)) > (chosen.1, trail(chosen.0))
+        };
+        let mut row = 0;
         for g in self.base_glyphs() {
             let start = g.char_offset as usize;
             let end = start + usize::from(g.char_len);
@@ -1015,34 +1041,38 @@ impl Page {
             if g.char_len == 0 || g.cell_w <= 0.0 || g.cell_h <= 0.0 || end > self.char_end.get() {
                 continue;
             }
-            if holding.is_none() && start <= offset && offset < end {
-                holding = Some(g);
+            let index = g
+                .described()
+                .then(|| self.line_index_from(g, row))
+                .flatten();
+            row = index.unwrap_or(row);
+            let p = (g, index);
+            if start <= offset && offset < end && holding.is_none_or(|h| before(p, h)) {
+                holding = Some(p);
             }
             if end == offset {
-                ending = ending.or(Some(g));
-                let cell = g.cell();
-                if on_line.is_none()
-                    && line.is_some_and(|l| {
-                        l.rect
-                            .contains((cell.x + cell.width / 2.0, cell.y + cell.height / 2.0))
-                    })
-                {
-                    on_line = Some(g);
+                if ending.is_none_or(|e| past(p, e)) {
+                    ending = Some(p);
+                }
+                if on_line.is_none_or(|o| past(p, o)) && line.is_some_and(|l| l.has_glyph(g)) {
+                    on_line = Some(p);
                 }
             }
-            if start > offset && following.is_none_or(|(s, _)| start < s) {
-                following = Some((start, g));
+            if start > offset && following.is_none_or(|(s, f)| start < s || before(p, f)) {
+                following = Some((start, p));
             }
-            if last.is_none_or(|(e, _)| end >= e) {
-                last = Some((end, g));
+            if last.is_none_or(|(e, l): (usize, Placed)| {
+                end > e || (end == e && (!same_chars(g, l.0) || past(p, l)))
+            }) {
+                last = Some((end, p));
             }
         }
         let chosen = holding
-            .map(|g| (g, false))
-            .or_else(|| ending.map(|g| (g, true)))
-            .or_else(|| following.map(|(_, g)| (g, false)))
-            .or_else(|| last.map(|(_, g)| (g, true)))?;
-        Some((chosen, on_line))
+            .map(|p| (p.0, false))
+            .or_else(|| ending.map(|p| (p.0, true)))
+            .or_else(|| following.map(|(_, p)| (p.0, false)))
+            .or_else(|| last.map(|(_, p)| (p.0, true)))?;
+        Some((chosen, on_line.map(|p| p.0)))
     }
 
     /// `glyph` の字が右から左に並ぶか。左から右の字と数字はいつも左から右。右から左の字と、
@@ -1051,6 +1081,9 @@ impl Page {
     /// との位置。`line` は字形の行で、比べる相手はその行の字形に限る。
     fn right_to_left(&self, glyph: &GlyphPlacement, line: Option<&LineBox>) -> bool {
         use unicode_bidi::BidiClass::{AL, AN, EN, L, R};
+        if self.cell_of_same_chars(glyph, line).is_some() {
+            return false;
+        }
         let strong = |c: char| matches!(unicode_bidi::bidi_class(c), R | AL);
         let strong_rtl = match unicode_bidi::bidi_class(glyph.source_char()) {
             R | AL => true,
@@ -1282,7 +1315,7 @@ impl Page {
         for item in &self.items {
             let mut next = lines;
             if let DisplayItem::Glyph(g) = item {
-                if !g.annotation
+                if !g.annotation()
                     && g.char_len > 0
                     && !(lines > 0 && self.lines[lines - 1].has_glyph(g))
                 {
@@ -1352,7 +1385,7 @@ impl Page {
 
     /// `g` が [`Page::parts`] で分かれうるか。行を探す前に見る。
     fn may_split(&self, g: &GlyphPlacement) -> bool {
-        !g.annotation && g.char_len >= 2 && self.ligatures.is_some()
+        g.may_be_ligature() && self.ligatures.is_some()
     }
 
     /// 合字 `g` の分け方。分けない字形は `None`。`vertical` は字形の行の向き。
@@ -1509,7 +1542,7 @@ impl Page {
 
     fn base_glyphs(&self) -> impl DoubleEndedIterator<Item = &GlyphPlacement> {
         self.items.iter().filter_map(|item| match item {
-            DisplayItem::Glyph(g) if !g.annotation => Some(g),
+            DisplayItem::Glyph(g) if !g.annotation() => Some(g),
             _ => None,
         })
     }
@@ -1574,6 +1607,17 @@ impl Page {
         y: f32,
     ) -> usize {
         let g = glyph;
+        if let Some(all) = self.cell_of_same_chars(glyph, line) {
+            // 行で分かれた式は、先頭の行を指すと前、最後の行を指すと後ろ。
+            let far_side = match self.lines_around(glyph, line) {
+                (false, true) => false,
+                (true, false) => true,
+                // 式は左から右に組むので、右から左の段落でも向きを反転しない。
+                _ if self.vertical_line(line) => y > all.y + all.height / 2.0,
+                _ => x > all.x + all.width / 2.0,
+            };
+            return g.char_offset as usize + if far_side { usize::from(g.char_len) } else { 0 };
+        }
         // Which half of the cell: undo the glyph's transform and look at the
         // point in the cell as it was laid out.
         let (x, y) = in_cell(g, x, y);
@@ -1602,9 +1646,59 @@ impl Page {
         }
     }
 
+    /// `glyph` と同じ範囲を持つ字形（`alttext` の式）がほかにもあれば、まとめて囲む矩形。`line` を
+    /// 渡したときは、その行の字形だけを囲む。
+    fn cell_of_same_chars(&self, glyph: &GlyphPlacement, line: Option<&LineBox>) -> Option<Rect> {
+        // 式の字形でなければ、ページの字形をなめない。
+        if !glyph.described() || glyph.char_len == 0 {
+            return None;
+        }
+        let mut count = 0usize;
+        let all = self
+            .shown_glyphs()
+            .filter(|g| same_chars(g, glyph))
+            .inspect(|_| count += 1)
+            .filter(|g| line.is_none_or(|l| l.has_glyph(g)))
+            .map(GlyphPlacement::cell)
+            .reduce(union_rect);
+        all.filter(|_| count > 1)
+    }
+
+    /// `glyph` と同じ範囲の字形が、`line` より前の行と後ろの行にあるか。
+    fn lines_around(&self, glyph: &GlyphPlacement, line: Option<&LineBox>) -> (bool, bool) {
+        let Some(at) = line.and_then(|line| self.lines.iter().position(|l| l == line)) else {
+            return (false, false);
+        };
+        let mut row = at;
+        self.shown_glyphs()
+            .filter(|g| same_chars(g, glyph))
+            .filter_map(|g| {
+                let index = self.line_index_from(g, row);
+                row = index.unwrap_or(row);
+                index
+            })
+            .fold((false, false), |(before, after), i| {
+                (before || i < at, after || i > at)
+            })
+    }
+
     /// `glyph` を置いた行。
     fn line_holding(&self, glyph: &GlyphPlacement) -> Option<&LineBox> {
-        self.lines.iter().rfind(|l| l.has_glyph(glyph))
+        self.line_index(glyph).map(|i| &self.lines[i])
+    }
+
+    /// `glyph` を置いた行の番号。
+    fn line_index(&self, glyph: &GlyphPlacement) -> Option<usize> {
+        self.lines.iter().rposition(|l| l.has_glyph(glyph))
+    }
+
+    /// 式の字形を置いた行の番号。`from` の行から先を先に探す。字形は行の順に並ぶので、続けて
+    /// 引くと、行の数だけなめ直さずに済む。
+    fn line_index_from(&self, glyph: &GlyphPlacement, from: usize) -> Option<usize> {
+        let from = from.min(self.lines.len());
+        (from..self.lines.len())
+            .chain(0..from)
+            .find(|&i| self.lines[i].has_glyph(glyph))
     }
 
     /// The text of the glyph under a point, for a long press on a word or a
@@ -1633,7 +1727,7 @@ impl Page {
             })?;
         }
         let mut range = holder.text_range();
-        if !found.annotation {
+        if !found.annotation() {
             // 合字は、点の下の部分の字だけ。
             let line = self.line_holding(holder);
             let right_to_left = self.right_to_left(holder, line);
@@ -1651,7 +1745,7 @@ impl Page {
     fn glyph_at_point(&self, x: f32, y: f32) -> Option<&GlyphPlacement> {
         let glyphs = || {
             self.items.iter().filter_map(|item| match item {
-                DisplayItem::Glyph(g) if (!g.annotation || g.of_base()) && !g.hidden() => Some(g),
+                DisplayItem::Glyph(g) if (!g.annotation() || g.of_base()) && !g.hidden() => Some(g),
                 _ => None,
             })
         };
@@ -1662,8 +1756,8 @@ impl Page {
             let above = |(top, k): (&GlyphPlacement, i32)| {
                 layer > k
                     || (layer == k
-                        && (top.annotation && !g.annotation
-                            || top.annotation == g.annotation && paints_over(layer, k)))
+                        && (top.annotation() && !g.annotation()
+                            || top.annotation() == g.annotation() && paints_over(layer, k)))
             };
             if found.is_none_or(above) {
                 found = Some((g, layer));
@@ -1740,10 +1834,22 @@ impl Page {
         let mut rects: Vec<Rect> = Vec::new();
         // 区間ごとの、描く所を囲む矩形と、`transform` のある字があるか。
         let mut drawn: Vec<(Rect, bool)> = Vec::new();
+        let mut previous: Option<&GlyphPlacement> = None;
+        // 直前の字形の行（式の字形だけ）と、次の式の字形の行を探し始める行。
+        let (mut row, mut hint) = (None, 0);
         for g in self.shown_glyphs() {
             if !in_range(g, start, end) {
                 continue;
             }
+            // 同じ範囲の字形（`alttext` の式）は、行ごとにまとめて 1 つの矩形にする。
+            let above = row;
+            row = g
+                .described()
+                .then(|| self.line_index_from(g, hint))
+                .flatten();
+            hint = row.unwrap_or(hint);
+            let joined = previous.is_some_and(|p| same_chars(p, g)) && above == row;
+            previous = Some(g);
             let mut r = g.cell();
             // 合字は、範囲に入る部分だけ。全部の字が入る合字はマスのままなので、部分を求めない。
             let at = g.char_offset as usize;
@@ -1778,7 +1884,10 @@ impl Page {
                 } else {
                     (r.x - (last.x + last.width)).abs() < 2.0
                 };
-                if same_line && contiguous {
+                if joined {
+                    *last = union_rect(*last, r);
+                    true
+                } else if same_line && contiguous {
                     if self.vertical {
                         last.height = r.y + r.height - last.y;
                     } else {
@@ -1899,7 +2008,7 @@ impl Page {
                         continue;
                     };
                     let wanted = wanted
-                        .is_none_or(|r| !glyph.annotation && in_range(glyph, r.start(), r.end()));
+                        .is_none_or(|r| !glyph.annotation() && in_range(glyph, r.start(), r.end()));
                     let layer = paint_layer(glyph.z_index);
                     if wanted && covers(glyph) && found.is_none_or(|(_, l)| layer > l) {
                         found = Some((index, layer));
@@ -1996,6 +2105,15 @@ impl Page {
 const POSITIONED: i32 = 1 << 30;
 
 /// 点にいちばん近いマスの字形。
+/// 本文の同じ字の並びを指す字形か。
+fn same_chars(a: &GlyphPlacement, b: &GlyphPlacement) -> bool {
+    a.described()
+        && b.described()
+        && a.char_offset == b.char_offset
+        && a.char_len == b.char_len
+        && a.char_len > 0
+}
+
 fn nearest_glyph<'a>(
     glyphs: impl Iterator<Item = &'a GlyphPlacement>,
     x: f32,
@@ -2293,8 +2411,17 @@ pub struct GlyphPlacement {
     /// Chars covered by this glyph (ligatures cover several),
     /// saturating at `u16::MAX`.
     pub(crate) char_len: u16,
+    pub(crate) kind: GlyphKind,
+}
+
+/// 字形が本文の何か。表示項目を大きくしないよう、1 バイトに収める。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GlyphKind {
+    Text,
     /// Annotation glyph (ruby reading, emphasis mark, list marker).
-    pub(crate) annotation: bool,
+    Annotation,
+    /// `alttext` の式の本文の字形。どれも式の全体を指す。
+    Described,
 }
 
 /// Bits of [`GlyphPlacement::draw`] above the [`GlyphFlags`] bits.
@@ -2314,6 +2441,21 @@ const _: () = assert!(GlyphFlags::from_bits_truncate(u32::MAX).bits() < 0x08);
 const BASELINE_RATIO: f32 = 0.88;
 
 impl GlyphPlacement {
+    /// Annotation glyph (ruby reading, emphasis mark, list marker).
+    pub(crate) fn annotation(&self) -> bool {
+        self.kind == GlyphKind::Annotation
+    }
+
+    /// 何字もまとめた 1 つの字形（合字）でありうるか。`alttext` の式の字形は、式の本文を全部
+    /// 持つだけなので、数えない。
+    pub(crate) fn may_be_ligature(&self) -> bool {
+        self.kind == GlyphKind::Text && self.char_len >= 2
+    }
+
+    fn described(&self) -> bool {
+        self.kind == GlyphKind::Described
+    }
+
     /// The font of the glyph. Its glyph index is [`GlyphPlacement::glyph_id`].
     pub fn font(&self) -> FontId {
         self.font_id
@@ -2399,7 +2541,7 @@ impl GlyphPlacement {
 
     /// What the glyph is in the text: base text or an annotation.
     pub fn role(&self) -> GlyphRole {
-        if self.annotation {
+        if self.annotation() {
             GlyphRole::Annotation
         } else {
             GlyphRole::Base
@@ -2411,6 +2553,11 @@ impl GlyphPlacement {
     /// widened from a tab, generated content) has an empty range where it sits.
     /// Where a cluster is drawn with more than one glyph (`ｶﾞ`), the first
     /// covers it and the others have an empty range at its end.
+    ///
+    /// The glyphs of a formula set from its `alttext` each carry the range of
+    /// the whole text, so several glyphs can share one range; glyphs that only
+    /// draw a part of the formula, such as a stretched bracket, have an empty
+    /// range.
     ///
     /// Annotations lie in the text too: a ruby reading carries the range of its
     /// base, an emphasis mark that of its character, a list marker and `::before`

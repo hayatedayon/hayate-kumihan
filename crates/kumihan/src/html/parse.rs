@@ -916,7 +916,7 @@ pub(crate) fn parse_chapter_traced(
 
         // MathML: keep the markup for typesetting, with the
         // flattened text approximation as the plain-text form.
-        // Author-supplied alttext stays plain text.
+        // Author-supplied alttext is that plain-text form.
         if name == "math" && !closing && !self_closing {
             let spans = foreign.get_or_init(|| foreign_close_tags(xhtml));
             if let Some(end) = spans.end_at(CloseTags::MATH, lexeme.start) {
@@ -942,9 +942,10 @@ pub(crate) fn parse_chapter_traced(
                 };
                 if !text.is_empty() || has("mphantom") || has("mspace") {
                     let ctx = context(&elems, &stack, chapter_href);
-                    // `alttext` のある式と大きすぎる式は、組まずに中の字を置く。独立した行の式は、
+                    // `alttext` が長すぎる式と大きすぎる式は、組まずに中の字を置く。独立した行の式は、
                     // 行の置き方を組む式とそろえるため、式の項目にする。
-                    let replaced = tag_attr(tag, "alttext").is_some_and(|a| !a.trim().is_empty())
+                    let replaced = math_alttext(markup)
+                        .is_some_and(|a| a.chars().count() > MAX_TYPESET_ALTTEXT)
                         || markup.len() > 256 * 1024;
                     if replaced && tag_attr(tag, "display").is_none_or(|v| v != "block") {
                         current.push(Inline::Text {

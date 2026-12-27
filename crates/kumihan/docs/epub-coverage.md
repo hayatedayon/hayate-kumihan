@@ -86,31 +86,35 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 独立した行の式（`display="block"` 属性か CSS の `display: block`）は前後で改行して中央寄せにし、字の並びに置き換えるときもそうする。
 式の見た目に効く CSS は `math` 要素の文字サイズ、色、フォント、`display`、`visibility` で、余白と枠と背景は無視する。
 表の列を割り振るために式を縮めるのは表が本文の幅を超えるときだけで、隣の字の列には 4 字ほどの幅を残す。
-組まずに字で出す式（`alttext` 属性があるか、256 KiB より大きいもの）を独立した行にできるのは `display="block"` 属性だけで、CSS の指定は行に効かない。
-組まずに字で出す式のうち行の中に置くものは、`math` 要素に書いた CSS を受けず、周りの要素の指定で表示する。
-たとえば行内の `alttext` の式は、`math` 要素に `display: none` を書いても消えずに表示される。
+数式に組まないのは `alttext` が 4096 字を超える式と 256 KiB より大きい式で、本文の字には `alttext` を、無ければ中の字を置く。
+こうした式を独立した行にできるのは `display="block"` 属性だけで、CSS の指定は行に効かない。
+行の中に置くそうした式は `math` 要素に書いた CSS を受けず、たとえば `display: none` を書いても表示される。
+それ以外の式は `alttext` があっても数式に組み、検索と読み上げと字の位置は `alttext` の字を使う。
+そのため、式の一部に当たった検索も、式の全体を指す。
 点や番号などの行頭の印がある項目では、頭に来る独立した行の式を印の横に続けて置き、中央には寄せない。
 
 | 要素と属性 | 組版での扱い |
 |---|---|
-| `math` | 子を数式にする。`display="block"` は `displaystyle="true"` の扱い。空でない `alttext` があるときは数式にせず、その文を本文の字で出す |
+| `math` | 子を数式にする。`displaystyle` は `display="block"` の式で真、ほかの式で偽から始まる。`alttext` のある式も数式にする |
 | `altimg` | 画像は使わず MathML を組む |
 | `mi` | 1 字は斜体で、本文の字体の数学用英数字、本文の字体の斜体、ほかの字体の数学用英数字、立体の字の順に使う |
-| `mn`、`mtext`、`ms` | 中の字を順に置く |
-| `mo` | `stretchy`、`movablelimits` に対応。`lspace` と `rspace` は書かれた分だけ空ける。`mrow` の子の `()[]{}\|` は部品を重ねて高さに合わせる |
+| `mn`、`mtext`、`ms` | 中の字を順に置く。`ms` の `lquote`・`rquote` を指定すると中の字の前後に置き、検索と読み上げの対象にもなる |
+| `mo` | 空きと性質は MathML Core の演算子の辞書が既定で、`lspace`、`rspace`、`stretchy`、`symmetric`、`largeop`、`movablelimits`、`minsize`、`maxsize`、`form` で変えられる。大型にするのは `displaystyle` が真のとき。`mrow` の子の `()[]{}\|` は部品を重ねて高さに合わせる |
 | `mrow`、一覧に無い要素 | 子を横一列にする |
-| `mfrac` | `linethickness`、`bevelled` に対応 |
+| `mfrac` | `linethickness`、`bevelled`、`numalign`、`denomalign` に対応 |
 | `msqrt`、`mroot` | 根号を組み、`mroot` には指数が付く |
 | `msub`、`msup`、`msubsup` | 右側の下と上の添字 |
 | `mmultiscripts` | `mprescripts` 以降を左の添字にし、`none` は空にする。左右それぞれ 64 組が上限 |
-| `munder`、`mover`、`munderover` | 上下の添え物。`∑` などは大型にする。`movablelimits` の演算子は、`displaystyle="false"` なら添え物を右の添字にする |
-| `mtable`、`mtr`、`mtd` | `columnalign`、`columnspan`、`rowspan` に対応 |
+| `munder`、`mover`、`munderover` | 上下の添え物。`accent`・`accentunder` が真なら添え物の字を小さくしない。`displaystyle` が偽で演算子が `movablelimits` なら、添え物は右の添字になる |
+| `mtable`、`mtr`、`mtd` | `columnalign`、`rowalign`、`columnspan`、`rowspan`、`columnlines`、`rowlines`、`frame`、`columnspacing`、`rowspacing`、`framespacing`、`equalrows`、`equalcolumns`、`displaystyle` が効く。欄の字は元の大きさのまま、行はベースラインでそろえる。背の高い式が次の行の字に掛かるときは、同じ行の字と式を一緒に上げ、上げ切れない分は行を広げる |
 | `mfenced` | `open`、`close`、`separators` に対応 |
-| `mspace` | `width`、`height`、`depth` を空ける。書かなければ 0 |
+| `mspace` | `width`、`height`、`depth` の分を空け、指定が無ければ 0。`width` を負にすると後ろが前に寄るが、式の頭から左へ 1em より先には出ない |
 | `mphantom` | 寸法だけを持ち、字は描かない |
 | `menclose` | `notation` の `box`、`roundedbox`（角は丸くならない）、`circle`、`top`、`bottom`、`left`、`right`、`longdiv`、`actuarial`、`madruwb`、`radical`、`phasorangle`、`horizontalstrike`、`verticalstrike`、`updiagonalstrike`、`downdiagonalstrike` |
 | `mpadded` | `width`、`height`、`depth`、`lspace`、`voffset` に対応 |
 | `semantics` | 1 番目の子を組み、`annotation` と `annotation-xml` は出さない |
+| `maction` | `selection` が指す子を組む（指定が無いか範囲の外なら 1 番目）。本文の字もその子だけ |
+| `mglyph` | 画像の代わりに `alt` の字を、`mi`、`mn`、`mo`、`mtext`、`ms` の中の書かれた位置に置き、本文の字にも数える。これら以外の中の `mglyph` は何も出さない |
 | 要素に付ける指定 | `mathsize`、`mathcolor`、`mathbackground`、`mathvariant`、`displaystyle`、`scriptlevel`（`mstyle` でも指定できる） |
 | 上限 | 要素数 2000、入れ子 32 段、表 64 行と 64 列、左右の添字各 64 組。超える式と 256 KiB を超える `math` は本文の字にする。斜めの線と円は小さい点を並べて描き、点の数が 1 つの式か章の上限を超えるときは、その線を矩形 1 個で代える。添字や `mathsize` で変わる字の大きさは、本文の字の 0.3 倍から 6 倍 |
 
