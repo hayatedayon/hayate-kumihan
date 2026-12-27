@@ -12330,6 +12330,9 @@ impl BreakStyle {
     }
 }
 
+/// 前の行が無いときに、行の配列をはじめに取る大きさの上限（項目の数）。
+const FIRST_LINE_ITEMS: usize = 48;
+
 /// Incremental line breaker: yields one column/row at a time so the
 /// caller can vary `max_len` per line (float wrap-around).
 ///
@@ -12347,6 +12350,8 @@ struct LineBreaker<'a> {
     word_buffer: Vec<Item>,
     /// 直前に読んだ項目が空き。
     after_space: bool,
+    /// 直前に返した行の項目の数。次の行の配列は、この大きさで始める（伸ばし直さないため）。
+    last_len: usize,
     /// 直前の行が、改行でなく行の長さで折り返された。
     wrapped: bool,
     /// 式を収める長さ。`None` は今の行の長さ（`text-wrap` で行を狭めて試すときに指定する）。
@@ -12447,6 +12452,7 @@ impl<'a> LineBreaker<'a> {
             pending: Vec::new(),
             word_buffer: Vec::new(),
             after_space: false,
+            last_len: 0,
             wrapped: false,
             align_every_line: false,
             formula_len: None,
@@ -12840,6 +12846,7 @@ impl<'a> LineBreaker<'a> {
 
     fn next_line(&mut self, max_len: f32) -> Option<Line> {
         let mut line = self.break_line(max_len)?;
+        self.last_len = line.items.len();
         if let Some(strut) = self.strut.filter(|s| s.block.is_some()) {
             line.metrics = Some(line_metrics(&line, strut));
         }
@@ -12853,6 +12860,12 @@ impl<'a> LineBreaker<'a> {
         }
         self.max_len = max_len;
         let mut line: Vec<Item> = std::mem::take(&mut self.carry);
+        // 行より 1 つ多く読んでから戻すので、少し余分に取る。はじめの行は、残りの項目の数まで。
+        let expected = match self.last_len {
+            0 => (self.items.len() - self.pos.min(self.items.len())).min(FIRST_LINE_ITEMS),
+            last => last + 4,
+        };
+        line.reserve(expected.saturating_sub(line.len()));
         // 前の行から送った式は、この行の長さに合わせて置き直す。
         if let Some(at) = line.iter().position(|i| matches!(i, Item::Math { .. })) {
             let again = line.split_off(at).into_iter().map(|mut item| {
