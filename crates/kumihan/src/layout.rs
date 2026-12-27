@@ -1891,7 +1891,10 @@ impl RunStyle {
                 ),
                 autospace: style.text_autospace != TextAutospace::NoAutospace,
                 hyphenate_character: style.hyphenate_character.clone(),
-                hyphenate_limit_chars: style.hyphenate_limit_chars,
+                hyphenate_limit_chars: {
+                    let (word, before, after) = style.hyphenate_limit_chars;
+                    (word.into(), before.into(), after.into())
+                },
                 hyphens: effective_hyphens(style.hyphens, settings.hyphenation),
                 letter_spacing: style.letter_spacing + settings.letter_spacing,
                 baseline_shift: style.baseline_shift,
@@ -21440,7 +21443,7 @@ mod glyph_tests {
             (
                 "ComputedStyle",
                 size_of::<crate::css::ComputedStyle>(),
-                1536,
+                1520,
             ),
             ("ElemRef", size_of::<crate::html::ElemRef>(), 104),
             (

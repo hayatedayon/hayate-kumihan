@@ -1742,7 +1742,7 @@ pub struct ComputedStyle {
     /// `hyphenate-character` string, when set.
     pub hyphenate_character: Option<String>,
     /// `hyphenate-limit-chars`: (word, before, after).
-    pub hyphenate_limit_chars: (usize, usize, usize),
+    pub hyphenate_limit_chars: (u8, u8, u8),
     /// `text-wrap-mode` / `text-wrap-style` / `text-wrap`
     /// keywords (inherited): nowrap/balance/pretty/stable.
     pub text_wrap: TextWrap,
@@ -4911,11 +4911,11 @@ fn apply_text_layout_declaration(
                 .map(|t| t.parse::<usize>().unwrap_or(0))
                 .collect();
             if !nums.is_empty() {
-                style.hyphenate_limit_chars = (
-                    nums[0].clamp(1, 100),
-                    nums.get(1).copied().unwrap_or(2).clamp(1, 50),
-                    nums.get(2).copied().unwrap_or(2).clamp(1, 50),
-                );
+                let at = |i: usize, max: usize| {
+                    let n = nums.get(i).copied().unwrap_or(2).clamp(1, max);
+                    u8::try_from(n).unwrap_or(u8::MAX)
+                };
+                style.hyphenate_limit_chars = (at(0, 100), at(1, 50), at(2, 50));
             }
         }
         "text-wrap" | "text-wrap-mode" | "text-wrap-style" => {
