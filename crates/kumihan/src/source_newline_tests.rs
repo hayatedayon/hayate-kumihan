@@ -333,9 +333,13 @@ fn kept_spaces_and_tabs_at_the_start_of_a_line_are_drawn() {
         let four = at("    a");
         let step = two[0].1 - bare[0].1;
         assert!(step > 0, "{open} {two:?}");
-        assert_eq!(four[0].1 - two[0].1, step, "{open}");
+        // `lefts` は位置を丸めるので、丸めの差を許す。
+        assert!(
+            (four[0].1 - two[0].1 - step).abs() <= 1,
+            "{open} {two:?} {four:?}"
+        );
         // 改行の後ろの行の頭も同じ。
-        assert_eq!(at("x<br/>  a")[1].1, two[0].1, "{open}");
+        assert!((at("x<br/>  a")[1].1 - two[0].1).abs() <= 1, "{open}");
     }
 }
 
