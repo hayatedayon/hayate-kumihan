@@ -478,7 +478,11 @@ impl Order {
 /// 指定に近い順の面の並べ方を、指定ごとに覚える。字体の一覧が変わったら `clear` する。
 #[derive(Default)]
 pub(crate) struct MatchCache {
-    entries: HashMap<String, Matches>,
+    /// 指定の鍵から、`matches` の番号。
+    entries: HashMap<String, usize>,
+    matches: Vec<Matches>,
+    /// `last` の指定の番号。同じ指定が続く間は、鍵を引き直さない。
+    current: Option<usize>,
     /// 面ごとの太さの軸の範囲。
     axes: AxisCache,
     /// 前に引いた指定（同じ指定が続くとき、鍵を組み立て直さない）。
@@ -493,9 +497,15 @@ const MATCH_CACHE_LIMIT: usize = 256;
 impl MatchCache {
     /// 字体の一覧が変わったとき（面を足した・外した）に呼ぶ。
     pub(crate) fn clear(&mut self) {
-        self.entries.clear();
+        self.forget_matches();
         self.axes.clear();
         self.last = None;
+    }
+
+    fn forget_matches(&mut self) {
+        self.entries.clear();
+        self.matches.clear();
+        self.current = None;
     }
 }
 
@@ -661,21 +671,25 @@ pub(crate) fn candidates_cached(
     scripts: &[Script],
     word: &str,
 ) -> Order {
-    if cache.entries.len() >= MATCH_CACHE_LIMIT {
-        cache.entries.clear();
+    if cache.matches.len() >= MATCH_CACHE_LIMIT {
+        cache.forget_matches();
     }
     if !cache
         .last
         .as_ref()
         .is_some_and(|last| last.is(os, extra_forbidden, request))
     {
+        cache.current = None;
         request_key(&mut cache.key, os, extra_forbidden, request);
         match cache.last.as_mut() {
             Some(last) => last.set(os, extra_forbidden, request),
             None => cache.last = Some(LastRequest::of(os, extra_forbidden, request)),
         }
     }
-    if !cache.entries.contains_key(cache.key.as_str()) {
+    if cache.current.is_none() {
+        cache.current = cache.entries.get(cache.key.as_str()).copied();
+    }
+    if cache.current.is_none() {
         let keys = match_keys(db, &mut cache.axes, request);
         let forbidden: Vec<&&str> = os.forbidden().iter().chain(extra_forbidden).collect();
         let tail: Arc<[ID]> = keys
@@ -700,21 +714,20 @@ pub(crate) fn candidates_cached(
         } else {
             (None, None)
         };
-        cache.entries.insert(
-            cache.key.clone(),
-            Matches {
-                keys,
-                first: HashMap::new(),
-                tail,
-                default,
-                default_near,
-                default_other,
-                near: HashMap::new(),
-                heads: HashMap::new(),
-            },
-        );
+        cache.current = Some(cache.matches.len());
+        cache.entries.insert(cache.key.clone(), cache.matches.len());
+        cache.matches.push(Matches {
+            keys,
+            first: HashMap::new(),
+            tail,
+            default,
+            default_near,
+            default_other,
+            near: HashMap::new(),
+            heads: HashMap::new(),
+        });
     }
-    let Some(matches) = cache.entries.get_mut(cache.key.as_str()) else {
+    let Some(matches) = cache.current.and_then(|i| cache.matches.get_mut(i)) else {
         // 入れたばかりなので、ここへは来ない。
         return Order {
             head: Arc::new(Vec::new()),

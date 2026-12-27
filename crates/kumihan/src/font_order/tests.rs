@@ -797,7 +797,7 @@ fn the_remembered_head_follows_the_han_form() {
         }
     }
     // かなだけの並びは 1 つの覚えを共有し、漢字を含む並びは地域ごとに持つ。
-    let entry = cache.entries.values().next().expect("指定の覚えがある");
+    let entry = cache.matches.first().expect("指定の覚えがある");
     assert_eq!(entry.heads.len(), 4);
     let slots = |scripts: &[Script]| {
         let slots = &entry.heads[scripts];
@@ -890,7 +890,7 @@ fn a_new_slot_of_a_remembered_set_does_not_clear_the_others() {
     for scripts in &sets {
         call(&mut cache, HanForm::Ja, scripts);
     }
-    let heads = |cache: &MatchCache| cache.entries.values().next().expect("覚え").heads.len();
+    let heads = |cache: &MatchCache| cache.matches.first().expect("覚え").heads.len();
     assert_eq!(heads(&cache), HEADS_LIMIT);
     // 覚えてある組の別の地域: 捨てない。
     call(&mut cache, HanForm::Ko, &sets[0]);

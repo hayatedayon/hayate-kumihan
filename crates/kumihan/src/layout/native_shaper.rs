@@ -314,8 +314,11 @@ fn plain_run(run: &str) -> Option<(Script, usize)> {
                 | '\u{20000}'..='\u{3ffff}'
         );
         chars += 1;
+        if !plain || chars > BLANK_MAX_CHARS {
+            return None;
+        }
         let own = c.script();
-        if !plain || chars > BLANK_MAX_CHARS || own == Script::Unknown {
+        if own == Script::Unknown {
             return None;
         }
         if script == Script::Common {
@@ -988,6 +991,10 @@ impl NativeShaper {
         let mut scripts = std::mem::take(&mut self.scripts);
         scripts.clear();
         for c in line[range.clone()].chars() {
+            // ASCII の字は欧文か共通の文字種なので、表を引かない。
+            if c.is_ascii() {
+                continue;
+            }
             match c.script() {
                 Script::Common | Script::Inherited | Script::Latin | Script::Unknown => (),
                 script => {

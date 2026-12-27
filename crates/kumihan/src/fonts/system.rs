@@ -5,6 +5,7 @@
 //! SVG の中の文字の字体も、この関数が写したものを共有する。
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
 use fontdb::{Database, Source, ID};
@@ -106,6 +107,37 @@ impl Face {
     }
 }
 
+/// 面の番号と太さだけを鍵にする表。鍵は字体の一覧が振る番号で、本や利用者の値は入らないので、
+/// 衝突させにくい重いハッシュは要らない。語ごとに引く。
+type IdMap<K, V> = HashMap<K, V, BuildHasherDefault<IdHasher>>;
+
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u16(&mut self, n: u16) {
+        self.write_u64(u64::from(n));
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
 /// 整形に使う面を覚える数の上限。超えたら覚えを捨てて、また作る。
 const FACE_LIMIT: usize = 512;
 
@@ -117,8 +149,8 @@ pub(crate) struct FontSystem {
     /// 代わりの字体の表を引く OS。動いている OS（`Os::HOST`）で、試験だけが替える。
     os: crate::font_order::Os,
     db: Database,
-    fonts: HashMap<ID, Option<Arc<Font>>>,
-    faces: HashMap<(ID, u16), Option<Arc<Face>>>,
+    fonts: IdMap<ID, Option<Arc<Font>>>,
+    faces: IdMap<(ID, u16), Option<Arc<Face>>>,
     /// 代わりの字体の探し方で、指定ごとに覚える面の並べ方。
     pub(crate) matches: crate::font_order::MatchCache,
 }
@@ -136,8 +168,8 @@ impl FontSystem {
             han,
             os: crate::font_order::Os::HOST,
             db,
-            fonts: HashMap::new(),
-            faces: HashMap::new(),
+            fonts: IdMap::default(),
+            faces: IdMap::default(),
             matches: crate::font_order::MatchCache::default(),
         }
     }

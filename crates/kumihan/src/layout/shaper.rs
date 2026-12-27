@@ -1419,22 +1419,17 @@ impl Shaper<'_> {
         // chars per glyph made shaping quadratic in run length.
         // ASCII のみの区間はバイト位置と文字位置が一致するため表を作らない。
         let is_ascii = text.is_ascii();
-        let char_map: Vec<(usize, usize)> = if is_ascii {
-            Vec::new()
+        // バイト位置ごとの、その位置より前に始まる字の数。字形の数だけ引くので、二分探索しない。
+        let (char_map, char_count) = if is_ascii {
+            (Vec::new(), text.len())
         } else {
-            text.char_indices()
-                .enumerate()
-                .map(|(ci, (byte, _))| (byte, ci))
-                .collect()
+            char_positions(text)
         };
         let char_at = |byte: usize| -> usize {
             if is_ascii {
                 byte
             } else {
-                match char_map.binary_search_by_key(&byte, |&(b, _)| b) {
-                    Ok(i) => char_map[i].1,
-                    Err(i) => i,
-                }
+                char_map.get(byte).map_or(char_count, |&n| n as usize)
             }
         };
         let effects = DisplayEffects {
@@ -1455,7 +1450,7 @@ impl Shaper<'_> {
         };
         let deco: Option<Arc<GlyphDeco>> = (!deco.is_default()).then(|| Arc::new(deco));
         // Snap to character boundaries so a range from the shaper can never split a character.
-        let mut glyphs = Vec::with_capacity(if is_ascii { text.len() } else { char_map.len() });
+        let mut glyphs = Vec::with_capacity(char_count);
         // いまのまとまり（同じ位置から始まる字形）が、字体の前進幅 0 をそのまま使うか。
         let mut cluster = (usize::MAX, false);
         for (i, g) in raw.iter().enumerate() {
@@ -2021,6 +2016,19 @@ impl Shaper<'_> {
 /// 字形が持つ装飾。
 type Deco = Option<Arc<GlyphDeco>>;
 
+/// `text` のバイト位置（末尾を含む）ごとの、その位置より前に始まる字の数と、全体の字の数。
+fn char_positions(text: &str) -> (Vec<u32>, usize) {
+    let mut positions = Vec::with_capacity(text.len() + 1);
+    let mut count = 0u32;
+    for c in text.chars() {
+        positions.push(count);
+        count += 1;
+        positions.extend(std::iter::repeat_n(count, c.len_utf8() - 1));
+    }
+    positions.push(count);
+    (positions, count as usize)
+}
+
 /// 整形した字形に塗りを付ける。同じ装飾を分け合う字形は、塗った後も 1 つの `GlyphDeco` を分け合う。
 fn paint(glyphs: &mut [Glyph], style: &RunStyle) {
     let paint = &style.paint;
@@ -2482,6 +2490,21 @@ mod latin_char_tests {
             '\u{2066}',
         ] {
             assert!(follows_previous(c), "{c:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod char_position_tests {
+    #[test]
+    fn a_byte_position_gives_the_number_of_characters_that_start_before_it() {
+        let text = "aあ𠀋b";
+        let (positions, count) = super::char_positions(text);
+        assert_eq!(count, 4);
+        assert_eq!(positions.len(), text.len() + 1);
+        for (byte, &number) in positions.iter().enumerate() {
+            let before = text.char_indices().filter(|&(at, _)| at < byte).count();
+            assert_eq!(number as usize, before, "{byte}");
         }
     }
 }
