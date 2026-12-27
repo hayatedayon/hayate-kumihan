@@ -2296,7 +2296,9 @@ pub(crate) fn read_entry<R: Read + Seek>(
     if file.size() > MAX_ENTRY_BYTES {
         return Err(Error::limit_exceeded("entry size"));
     }
-    let mut buf = String::new();
+    // 小さい項目に大きいバッファを取らず、大きい項目を伸ばし直さないように、
+    // 書かれた大きさを先に取る。大きさは偽れるので、先に取る量は抑える。
+    let mut buf = String::with_capacity(file.size().min(1 << 20) as usize);
     crate::cancel::Stoppable(file)
         .take(MAX_ENTRY_BYTES + 1)
         .read_to_string(&mut buf)?;
@@ -2356,7 +2358,10 @@ pub(crate) fn resolve_href(base: &str, href: &str) -> String {
 pub(crate) fn resolve(base: &str, href: &str) -> String {
     let href = href.split('#').next().unwrap_or(href);
     let href = href.split('?').next().unwrap_or(href);
-    let decoded = percent_decode(href).replace('\\', "/");
+    let mut decoded = percent_decode(href);
+    if decoded.contains('\\') {
+        decoded = decoded.replace('\\', "/");
+    }
     // Archive-absolute hrefs resolve from the archive root, never
     // from the host filesystem: entries are only ever looked up
     // by name inside the zip, and `..` is clamped at the root.
@@ -2463,17 +2468,16 @@ pub(crate) fn url_scheme(href: &str) -> Option<String> {
         .chars()
         .filter(|c| !matches!(c, '\t' | '\n' | '\r'));
     let first = chars.next().filter(char::is_ascii_alphabetic)?;
-    let mut scheme = String::from(first.to_ascii_lowercase());
-    for c in chars {
-        if c == ':' {
-            return Some(scheme);
-        }
-        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
-            return None;
-        }
-        scheme.push(c.to_ascii_lowercase());
-    }
-    None
+    // 本の中への相対の参照では文字列を作らないように、`:` があると分かってから写す。
+    let rest = chars.clone();
+    let length = chars
+        .by_ref()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.' | ':'))
+        .position(|c| c == ':')?;
+    let mut scheme = String::with_capacity(length + 1);
+    scheme.push(first.to_ascii_lowercase());
+    scheme.extend(rest.take(length).map(|c| c.to_ascii_lowercase()));
+    Some(scheme)
 }
 
 /// Schemes a link may carry out of the book. Everything else

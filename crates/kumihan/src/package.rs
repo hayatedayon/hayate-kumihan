@@ -322,6 +322,8 @@ pub(crate) fn spine_chapter_entries<'a>(
     spine: impl Iterator<Item = (&'a str, bool, Option<&'a str>)>,
 ) -> Vec<SpineChapterEntry> {
     let mut out = Vec::new();
+    // 章はたいてい spine の項目と同じ数なので、伸ばし直さないように先に取る。
+    out.reserve_exact(spine.size_hint().1.unwrap_or(0));
     let known = spine.filter(|(idref, _, _)| manifest.contains_key(idref));
     for (spine_index, (idref, linear, itemref_id)) in known.enumerate() {
         let item = effective_item(manifest, &manifest[idref]);

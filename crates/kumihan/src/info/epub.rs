@@ -44,6 +44,8 @@ pub(super) fn read<R: Read + Seek>(
         guide_raw,
         ..
     } = parse_package(&opf)?;
+    // この後は要らない。目次を読む間まで持たない。
+    drop(opf);
     fill_identifier(&mut zip, &mut metadata);
     // The stylesheets are not read, so only what the package alone settles is said.
     let vertical = crate::direction::is_vertical(false, rtl_spine, metadata.language.as_deref());
@@ -71,6 +73,7 @@ pub(super) fn read<R: Read + Seek>(
         spine.iter().map(|(idref, ..)| idref.as_str()),
         fixed_layout,
     );
+    drop(spine);
 
     // The same choice of cover as the full opening, which holds the image only
     // when the manifest lists it as one.

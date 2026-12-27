@@ -9,7 +9,7 @@ use super::*;
 /// 開きタグ。
 pub(crate) struct OpenTag<'a> {
     /// 小文字にした名前（接頭辞を含む）。
-    pub(crate) name: String,
+    pub(crate) name: Cow<'a, str>,
     /// `<` と `>` を除いた中身。属性を読むのに使う。
     pub(crate) tag: &'a str,
     pub(crate) self_closing: bool,
@@ -32,7 +32,7 @@ pub(crate) fn local_of(name: &str) -> &str {
 pub(crate) enum Node<'a> {
     Open(OpenTag<'a>),
     /// 閉じタグの、小文字にした名前。
-    Close(String),
+    Close(Cow<'a, str>),
     /// 実体参照を戻した字か、CDATA の区画の中身そのまま。
     Text(Cow<'a, str>),
 }
@@ -102,7 +102,13 @@ impl<'a> Nodes<'a> {
     }
 
     fn tag(&mut self, tag: &'a str, start: usize) -> Option<Node<'a>> {
-        let name = qname_slice(tag).to_ascii_lowercase();
+        // たいていの本のタグ名は小文字なので、そのときは写さない。
+        let name = qname_slice(tag);
+        let name = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(name)
+        };
         if name.is_empty() {
             return None;
         }
