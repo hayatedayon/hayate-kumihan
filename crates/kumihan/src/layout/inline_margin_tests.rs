@@ -241,25 +241,27 @@ fn auto_margins_place_a_block_picture() {
             let (at, len) = along(block, rtl);
             // 本文の行の向きの長さは 360。
             let spare = 360.0 - len;
+            // 右から左の横組みは、指定の無い塊の絵を右に置く。`auto` は左からの位置で決まる。
+            let start_at = if rtl && !vertical { at - spare } else { at };
             let centered = format!("{block} img {{ margin-{start}: auto; margin-{end}: auto }}");
             assert_eq!(
                 along(&centered, rtl).0,
-                at + spare / 2.0,
+                start_at + spare / 2.0,
                 "{vertical} {rtl}"
             );
             assert_eq!(
                 along(&format!("{block} img {{ margin: auto }}"), rtl).0,
-                at + spare / 2.0,
+                start_at + spare / 2.0,
                 "{vertical} {rtl}"
             );
             assert_eq!(
                 along(&format!("{block} img {{ margin-{start}: auto }}"), rtl).0,
-                at + spare,
+                start_at + spare,
                 "{vertical} {rtl}"
             );
             assert_eq!(
                 along(&format!("{block} img {{ margin-{end}: auto }}"), rtl).0,
-                at,
+                start_at,
                 "{vertical} {rtl}"
             );
             // 後の指定が勝つ。

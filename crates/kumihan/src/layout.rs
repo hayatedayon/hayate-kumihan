@@ -74,6 +74,8 @@ mod html_attr_tests;
 pub(crate) mod hyphenate;
 mod image_decode;
 #[cfg(test)]
+mod image_margin_tests;
+#[cfg(test)]
 mod inline_margin_tests;
 #[cfg(test)]
 mod latin_body_tests;
@@ -7354,6 +7356,37 @@ fn line_margins(
     }
     let [start, end] = sums.map(|sum| sum.clamp(0.0, length * 0.75));
     (start, end)
+}
+
+/// 塊の画像を、行の始まりの端から送る長さ。`margin` の `auto` は余りを受け、長さと `%`（行の長さに
+/// 対する割合）は、絵をその分だけ端から離す。両方が長さの右から左の章では、終わりの側を守る。
+/// 縦組みは、右から左の章でも上から始める。
+fn block_image_shift(style: &ComputedStyle, vertical: bool, length: f32, spare: f32) -> f32 {
+    // 行の始まりと終わりの辺。上 0・右 1・下 2・左 3。
+    let (start, end) = if vertical { (0, 2) } else { (3, 1) };
+    let auto = |side: usize| style.margin_auto & (1 << side) != 0;
+    let margin = |side: usize| {
+        let px = [
+            style.margin_top,
+            style.margin_right,
+            style.margin_bottom,
+            style.margin_left,
+        ];
+        let value = style.margin_pct[side].map_or(px[side], |pct| length * pct / 100.0);
+        if auto(side) || !value.is_finite() {
+            0.0
+        } else {
+            value.max(0.0)
+        }
+    };
+    let shift = match (auto(start), auto(end)) {
+        (true, true) => spare / 2.0,
+        (true, false) => spare - margin(end),
+        (false, true) => margin(start),
+        (false, false) if style.direction_rtl && !vertical => spare - margin(end),
+        (false, false) => margin(start),
+    };
+    shift.clamp(0.0, spare)
 }
 
 /// ブロックの行の揃え。右から左のブロックは、行の始まりが右（縦組みは下）になる。
@@ -17630,13 +17663,8 @@ fn layout_chapters_inner(
                         }
                         .max(0.0);
                         if s.display == Display::Block {
-                            // 行の向きの始まりと終わりの辺（`margin_auto` の位）。
-                            let (start, end) = if vertical { (1, 4) } else { (8, 2) };
-                            match (s.margin_auto & start != 0, s.margin_auto & end != 0) {
-                                (true, true) => spare / 2.0,
-                                (true, false) => spare,
-                                _ => 0.0,
-                            }
+                            let length = if vertical { text_h } else { text_w };
+                            block_image_shift(s, vertical, length, spare)
                         } else {
                             match s.text_align {
                                 TextAlign::Center => spare / 2.0,
