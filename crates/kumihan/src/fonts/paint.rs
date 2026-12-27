@@ -33,16 +33,23 @@ pub(super) const MAX_PAINT_STOPS: u64 = 4096;
 /// 描くときに同時に生きる層と切り抜きの画素のバイト数。
 #[cfg(feature = "color-glyphs")]
 pub(super) const MAX_LIVE_BYTES: u64 = 256 * 1024 * 1024;
-/// 描くときに触る画素の合計は、字形の箱の画素のこの倍まで。ただし [`MIN_PAINT_BUDGET`] より小さくも
-/// [`MAX_PAINTED_PIXELS`] より大きくもしない。
+/// 描くときに触る画素の合計は、字形の箱の画素（字の大きさで頭打ちにした箱）のこの倍まで。小さい箱は
+/// 下の下限まで通し、どの箱も [`MAX_PAINTED_PIXELS`] を超えない。
 #[cfg(feature = "color-glyphs")]
-pub(super) const MAX_PAINT_OVERDRAW: u64 = 64;
+pub(super) const MAX_PAINT_OVERDRAW: u64 = 512;
+/// ごく小さい字では、上の倍で足りないことがあるので、箱の画素のこの倍（[`PAINT_FLOOR`] 以上、
+/// [`MIN_PAINT_BUDGET`] 以下）までは通す。
+#[cfg(feature = "color-glyphs")]
+pub(super) const SMALL_PAINT_OVERDRAW: u64 = 1024;
 /// 描くときに触ってよい画素の合計の下限。
 #[cfg(feature = "color-glyphs")]
 pub(super) const MIN_PAINT_BUDGET: u64 = 4_000_000;
+/// 箱が何画素でも、これだけは触れる。
+#[cfg(feature = "color-glyphs")]
+pub(super) const PAINT_FLOOR: u64 = 65_536;
 /// 描くときに触る画素の合計。
 #[cfg(feature = "color-glyphs")]
-pub(super) const MAX_PAINTED_PIXELS: u64 = 256_000_000;
+pub(super) const MAX_PAINTED_PIXELS: u64 = 1 << 32;
 /// 扇形の勾配を 1 周に並べ直したあとの止まりの数。
 #[cfg(feature = "color-glyphs")]
 pub(super) const MAX_SWEEP_STOPS: usize = 4096;
@@ -143,7 +150,16 @@ impl PaintCache {
     }
 }
 
-/// 覚えの重さ。手順の数と道の命令の数の合計。
+fn stops_of(brush: &GlyphBrush) -> usize {
+    match brush {
+        GlyphBrush::Solid(_) => 0,
+        GlyphBrush::Linear(brush) => brush.stops.len(),
+        GlyphBrush::Radial(brush) => brush.stops.len(),
+        GlyphBrush::Sweep(brush) => brush.stops.len(),
+    }
+}
+
+/// 覚えの重さ。手順の数、道の命令の数、勾配の止まりの数の合計。
 fn commands_of(painted: &Painted) -> usize {
     let Ok(Some(paint)) = painted else {
         return 0;
@@ -153,6 +169,7 @@ fn commands_of(painted: &Painted) -> usize {
         .iter()
         .map(|step| match step {
             GlyphPaintStep::PushClip(outline) => outline.commands().len(),
+            GlyphPaintStep::Fill { brush, .. } => 1 + stops_of(brush),
             _ => 1,
         })
         .sum()
@@ -191,8 +208,15 @@ pub(super) fn color_paint(
         return painted.clone();
     }
     // 版 1 があれば、版 0 より先に使う。
-    let built = painted_v1(context, outline, font, key)
-        .unwrap_or_else(|| layered(context, outline, font, key));
+    let built = match painted_v1(context, outline, font, key) {
+        // 版 1 を断ったら、版 0 の色の層があるか見る。
+        Some(Layered::OverLimit) => match layered(context, outline, font, key) {
+            older @ Layered::Paint(_) => older,
+            _ => Layered::OverLimit,
+        },
+        Some(built) => built,
+        None => layered(context, outline, font, key),
+    };
     let painted = match built {
         Layered::Paint(paint) => Ok(paint),
         // 層が読めない・何も描かない字形は、自分の輪郭があれば単色にする。上限ではないので数えない。
@@ -215,6 +239,24 @@ pub(super) fn color_paint(
     };
     cache.insert(key, painted.clone());
     painted
+}
+
+/// 版 1 の手順が描く手間の上限を超えた字形の、版 0 の色の層。版 1 の無い字形は、
+/// [`color_paint`] が版 0 を返しているので `None`。
+pub(super) fn older_layers(
+    context: &mut ScaleContext,
+    outline: &mut Outline,
+    font: &RenderFont,
+    key: PaintKey,
+) -> Option<GlyphPaint> {
+    let face = FontRef::from_index(font.font.data(), font.index).ok()?;
+    if !colr_v1::has_paint(&face, key.glyph_id) {
+        return None;
+    }
+    match layered(context, outline, font, key) {
+        Layered::Paint(paint) => paint,
+        _ => None,
+    }
 }
 
 /// 色を出せなかった印を立てた手順。
@@ -471,7 +513,9 @@ impl Fonts {
     ///
     /// A glyph whose colour layers are over a limit (1,024 layers of version
     /// 0, 32,768 steps, 262,144 commands of paths, or a paint graph that is
-    /// too deep or too large) gives the steps of its one-colour outline, with
+    /// too deep or too large) gives the steps of its layers of version 0 when it
+    /// is a glyph of version 1 that has them too and they are within the limits,
+    /// and otherwise those of its one-colour outline, with
     /// [`GlyphPaintFeatures::REDUCED`] set. So does a glyph whose colour layers
     /// cannot be read or draw nothing, when it has an outline of its own.
     ///
@@ -540,6 +584,8 @@ mod tests {
     const LAYERS: &[u8] = include_bytes!("../../tests/fonts/HayateTestColorLayers.ttf");
     const BITMAP: &[u8] = include_bytes!("../../tests/fonts/HayateTestBitmapPng.ttf");
     const PAINT: &[u8] = include_bytes!("../../tests/fonts/HayateTestColorPaint.ttf");
+    #[cfg(feature = "color-glyphs")]
+    const VARIED: &[u8] = include_bytes!("../../tests/fonts/HayateTestColorVar.ttf");
 
     fn glyphs(font: &[u8], html: &str) -> (Engine, Vec<GlyphPlacement>) {
         let mut engine = Engine::builder().system_fonts(false).build();
@@ -762,7 +808,7 @@ mod tests {
         let fonts = engine.fonts();
         assert_eq!(
             fonts.glyph_paint(&glyph).unwrap().unwrap().steps().len(),
-            300
+            1800
         );
         let image = fonts.glyph_image(&glyph, 1.0).unwrap().unwrap();
         assert_eq!(image.kind, GlyphImageKind::Color);
@@ -786,6 +832,21 @@ mod tests {
             // 上限ではないので、数えない。
             assert_eq!(engine.stats().reduced_color_glyphs, 0);
         }
+    }
+
+    /// 太さの軸の端で止まりが 1 か所に集まる pad の勾配も、色の絵で描ける。
+    #[cfg(feature = "color-glyphs")]
+    #[test]
+    fn a_gradient_whose_stops_meet_at_another_weight_is_still_drawn() {
+        let drawn = |weight: u32| {
+            let html = format!("<p style=\"font-weight:{weight}\">\u{1F600}</p>");
+            let (engine, found) = glyphs(VARIED, &html);
+            let image = engine.fonts().glyph_image(&found[0], 1.0).unwrap().unwrap();
+            assert_eq!(image.kind, GlyphImageKind::Color, "{weight}");
+            assert_eq!(engine.stats().reduced_color_glyphs, 0, "{weight}");
+            image.data().to_vec()
+        };
+        assert_ne!(drawn(400), drawn(900));
     }
 
     #[cfg(feature = "color-glyphs")]
@@ -862,6 +923,84 @@ mod tests {
             }
             assert!(fonts.glyph_image(&glyph, 1.0).unwrap().is_some(), "{ch:?}");
         }
+    }
+
+    #[test]
+    fn a_path_used_as_a_clip_many_times_is_built_once() {
+        use crate::fonts::colr_v1::BUILDS;
+        // 線にならない字形を 200 回切り抜きにしてから、丸を 1 回描く。
+        let (engine, glyph) = one(PAINT, '\u{1F60E}');
+        BUILDS.with(|b| b.set((0, 0)));
+        let paint = engine.fonts().glyph_paint(&glyph).unwrap().unwrap();
+        assert!(!paint.features().contains(GlyphPaintFeatures::REDUCED));
+        assert_eq!(paint.steps().len(), 3);
+        let (count, spent) = BUILDS.with(std::cell::Cell::get);
+        assert_eq!(count, 2);
+        // 描かない道の命令も数える。
+        assert!(spent > 2 * 64);
+    }
+
+    #[test]
+    fn a_refused_version_1_glyph_is_drawn_from_its_version_0_layers() {
+        // 辿る手間で断る字形は、手順も版 0。
+        let (engine, glyph) = one(PAINT, '\u{1F60F}');
+        let paint = engine.fonts().glyph_paint(&glyph).unwrap().unwrap();
+        assert!(!paint.features().contains(GlyphPaintFeatures::REDUCED));
+        assert_eq!(paint.steps().len(), 3);
+    }
+
+    #[cfg(feature = "color-glyphs")]
+    #[test]
+    fn a_version_1_glyph_too_slow_to_fill_is_drawn_from_its_version_0_layers() {
+        // 描く手間で断る字形は、画像を版 0 から作る。
+        let (engine, glyph) = one(PAINT, '\u{1F610}');
+        for _ in 0..2 {
+            let image = engine.fonts().glyph_image(&glyph, 5.0).unwrap().unwrap();
+            assert_eq!(image.kind, GlyphImageKind::Color);
+        }
+        assert_eq!(engine.stats().reduced_color_glyphs, 0);
+        assert_eq!(engine.stats().refused_color_glyphs, 0);
+    }
+
+    #[test]
+    fn a_sweep_of_no_width_does_not_take_the_shape_of_a_later_gradient() {
+        let (engine, glyph) = one(PAINT, '\u{1F612}');
+        let paint = engine.fonts().glyph_paint(&glyph).unwrap().unwrap();
+        let sweeps: Vec<(f32, f32, usize)> = paint
+            .steps()
+            .iter()
+            .filter_map(|step| match step {
+                GlyphPaintStep::Fill {
+                    brush: GlyphBrush::Sweep(sweep),
+                    ..
+                } => Some((sweep.start_deg, sweep.end_deg, sweep.stops.len())),
+                _ => None,
+            })
+            .collect();
+        // 1 つ目は幅の無い扇のまま、2 つ目は 2 色の段（止まり 4 つ）。
+        assert_eq!(sweeps.len(), 2, "{sweeps:?}");
+        assert!(sweeps[0].0 == sweeps[0].1, "{sweeps:?}");
+        assert!(sweeps[1].0 < sweeps[1].1 && sweeps[1].2 == 4, "{sweeps:?}");
+    }
+
+    #[test]
+    fn the_box_of_an_inner_glyph_does_not_bound_the_whole_glyph() {
+        let (engine, glyph) = one(PAINT, '\u{1F613}');
+        let paint = engine.fonts().glyph_paint(&glyph).unwrap().unwrap();
+        // 中の箱は 2,048 の em の 100 の幅。後ろの層の星は、その外にも描く。
+        assert!(paint.bounds().width > 0.2, "{:?}", paint.bounds());
+    }
+
+    #[test]
+    fn the_work_a_glyph_may_cost_grows_with_its_size() {
+        // 往復する辺が 800 本の字形。
+        let (engine, glyph) = one(PAINT, '\u{1F611}');
+        let fonts = engine.fonts();
+        assert!(fonts.glyph_image(&glyph, 0.25).unwrap().is_some());
+        for _ in 0..2 {
+            assert_eq!(fonts.glyph_image(&glyph, 4.0), Err(GlyphError::TooLarge));
+        }
+        assert_eq!(engine.stats().refused_glyphs, 1);
     }
 
     /// 同じ節を何度も指す木は、辿ると指す回数が段ごとに倍になる。下見は節を 1 回だけ数えるので、

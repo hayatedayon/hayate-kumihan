@@ -403,6 +403,10 @@ impl Renderer {
     /// window at a time. [`ErrorKind::Panicked`] when drawing panicked (a
     /// glyph rasteriser or tiny-skia bug on odd input); the panic is caught
     /// and the renderer stays usable.
+    ///
+    /// A glyph that [`hayate_kumihan::Fonts::glyph_image`] refuses, for
+    /// example as too large or too slow to draw, is not an error: it is left
+    /// out and counted in [`RenderReport::glyphs_not_drawn`].
     pub fn render(&mut self, page: &Page, options: &RenderOptions) -> Result<Rendered> {
         let placing = Placing::new(page, options)?;
         let (width, height) = placing.output();

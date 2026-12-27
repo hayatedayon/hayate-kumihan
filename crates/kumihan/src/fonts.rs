@@ -640,6 +640,8 @@ pub(crate) struct FontState {
     glyphs: GlyphCache,
     /// 色の字形の手順の覚え。
     paints: paint::PaintCache,
+    /// 上限を超えて画像や線を作らなかった回数。色の層の分は `paints` で数える。
+    refused: usize,
 }
 
 impl FontState {
@@ -658,6 +660,8 @@ struct Scaling {
     outline: Outline,
     /// 塗るときの作業域。
     raster: Scratch,
+    /// 塗る手間を見積もる作業域。
+    rows: RowWork,
 }
 
 /// What a glyph image is looked up by: the face, the glyph, the size in device pixels (as bits),
@@ -1015,10 +1019,72 @@ impl GlyphCache {
 /// a book that is laid out for a screen.
 const MAX_GLYPH_PIXELS: u64 = 16 * 1024 * 1024;
 
-/// 1 字形の道を塗る手間（[`RowWork`]）の上限。塗る手間は、画素の数とは別に、行を横切る辺の数の
-/// 2 乗で増えるので、画素の上限とは別に数える。単色の字、色の層、字の縁で同じ値を使う。
-/// 上限いっぱいの形でも、1 字形の塗りは 1 秒ほどで終わる。
+/// 1 字形の道を塗る手間（[`RowWork`]）の天井。塗る手間は、画素の数とは別に、行を横切る辺の数の
+/// 2 乗で増えるので、画素の上限とは別に数える。天井いっぱいの形でも、1 字形の塗りは 1 秒ほどで
+/// 終わる。
 const MAX_ROW_WORK: u64 = 100_000_000;
+
+/// 上限の下限。ごく小さい字でも、ふつうの形が当たらない。
+const MIN_ROW_WORK: u64 = 65_536;
+
+/// 字の縁の下限。小さい字の込んだ字形は線が隣の画に重なり、手間が大きさの 2 乗ほどには
+/// 減らないので、単色の塗りより高くする。OS の字体のいちばん込んだ字で測り、10 画素までは
+/// 太さが大きさの 1/4 でも 4 倍の余裕がある。
+const MIN_LINE_ROW_WORK: u64 = 3 << 18;
+
+/// 色の層は 1 字形で道を何度も塗り、小さい字でも手間があまり減らないので、下限を高くする。
+const MIN_COLOR_ROW_WORK: u64 = 3 << 22;
+/// 色の層の字形と字の縁の天井。どちらも行を横切る辺が多いので、単色の塗りより高くする。
+/// 天井いっぱいの形では、1 字形に数秒かかる。
+const MAX_DENSE_ROW_WORK: u64 = 480_000_000;
+
+/// 画像の 1 行あたり、行を横切る辺をこの数まで通す（幅がこれより狭ければ、幅いっぱいまで）。
+const ROW_EDGES: u64 = 256;
+
+/// 上限に使う箱の縦横は、装置の画素で測った字の大きさのこの倍までにする。箱の大きさは字体が
+/// 決めるので、そのまま使うと、小さい字でも上限が天井まで上がる。同梱の字体と OS の字体の
+/// 輪郭の箱は 3 倍まで、色の字は 2 倍までだった。
+const FILL_BOX_EMS: f32 = 6.0;
+#[cfg(feature = "color-glyphs")]
+const COLOR_BOX_EMS: f32 = 4.0;
+
+/// 箱の 1 辺を、字の大きさの `ems` 倍（と、端の 1 画素）で頭打ちにする。
+fn capped(side: u32, size: f32, ems: f32) -> u32 {
+    side.min(((size * ems).ceil() as u32).saturating_add(1))
+}
+
+/// `width`×`height` の画像の、どの行も辺が [`ROW_EDGES`] のときの手間。
+fn full_rows(width: u32, height: u32) -> u64 {
+    u64::from(height) * u64::from(width).min(ROW_EDGES) * ROW_EDGES
+}
+
+/// 単色の字の塗りの上限。`size` は装置の画素で測った字の大きさ。
+fn fill_work_limit(width: u32, height: u32, size: f32) -> u64 {
+    full_rows(
+        capped(width, size, FILL_BOX_EMS),
+        capped(height, size, FILL_BOX_EMS),
+    )
+    .clamp(MIN_ROW_WORK, MAX_ROW_WORK)
+}
+
+/// 色の層の字形の上限。どの層の手間も足した値と比べる。
+#[cfg(feature = "color-glyphs")]
+fn color_work_limit(width: u32, height: u32, size: f32) -> u64 {
+    full_rows(
+        capped(width, size, COLOR_BOX_EMS),
+        capped(height, size, COLOR_BOX_EMS),
+    )
+    .saturating_mul(32)
+    .clamp(MIN_COLOR_ROW_WORK, MAX_DENSE_ROW_WORK)
+}
+
+/// 字の縁の上限。線の太さは字の大きさに合わせて決めることが多く、手間は大きさの 2 乗に
+/// 近く増える。縁は字より太って重なるので、画像の画素でなく字の大きさで決める。手間は
+/// 線にした道で数える。
+fn line_work_limit(size: f32) -> u64 {
+    ((f64::from(size) * f64::from(size) * 4096.0) as u64)
+        .clamp(MIN_LINE_ROW_WORK, MAX_DENSE_ROW_WORK)
+}
 
 /// 道を塗る手間の見積もり。zeno は、行ごとの升の並びを先頭から辿って升を足すので、手間は行に
 /// 足す升の数と並びの長さの積で増える。画像の行ごとに、辺が足す升の数を合計し、
@@ -1031,21 +1097,18 @@ struct RowWork {
 
 impl RowWork {
     /// `commands` は `width`×`height` の画像の座標。曲線は制御点の折れ線で数え、
-    /// 閉じていない輪郭は閉じる辺も数える。`stroke` が 0 なら塗り、正ならその太さの線で、
-    /// 辺を道の両側の 2 本にし、頂点ごとに丸い角の辺を足す。
+    /// 閉じていない輪郭は閉じる辺も数える。
     fn of(
         &mut self,
         commands: impl IntoIterator<Item = impl Borrow<Command>>,
         width: u32,
         height: u32,
-        stroke: f32,
     ) -> u64 {
         if width == 0 || height == 0 {
             return 0;
         }
         self.rows.resize(height as usize + 1, 0.0);
         let (wide, last) = (f64::from(width), f64::from(height - 1));
-        let half = f64::from(stroke) / 2.0;
         let rows = &mut self.rows;
         let (mut first, mut end) = (usize::MAX, 0);
         // `low`..=`high` の行に、`cells` 個ずつ升を足す。
@@ -1069,14 +1132,7 @@ impl RowWork {
             } else {
                 (dx / (high - low).max(1.0) + 1.0).min(wide + 1.0)
             };
-            if half > 0.0 {
-                add(low - half, high - half, cells);
-                add(low + half, high + half, cells);
-                let y = f64::from(to.1);
-                add(y - half, y + half, 2.0);
-            } else {
-                add(low, high, cells);
-            }
+            add(low, high, cells);
         };
         let (mut start, mut at) = ((0.0f32, 0.0f32), None);
         // 移るだけの所と、始点に居るときの閉じには、辺が無い。
@@ -1122,12 +1178,12 @@ impl RowWork {
     }
 }
 
-/// 道の箱に合わせた画像で、[`RowWork`] を数える。画像は太さ `stroke` の分だけ広げる。
+/// 道の箱に合わせた画像で、[`RowWork`] を数える。
 /// 数でない座標と、字を描く大きさを大きく超える箱は `u64::MAX`。
-fn path_work<C: Borrow<Command>>(
+fn path_cost<C: Borrow<Command>>(
+    rows: &mut RowWork,
     commands: impl IntoIterator<Item = C> + Clone,
-    stroke: f32,
-) -> u64 {
+) -> (u64, u32, u32) {
     let mut low = swash::zeno::Point::new(f32::INFINITY, f32::INFINITY);
     let mut high = swash::zeno::Point::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
     let mut see = |point: swash::zeno::Point| {
@@ -1143,17 +1199,15 @@ fn path_work<C: Borrow<Command>>(
         }
     }
     if low.x > high.x {
-        return 0;
+        return (0, 0, 0);
     }
-    let width = (high.x - low.x + stroke).ceil() + 1.0;
-    let height = (high.y - low.y + stroke).ceil() + 1.0;
+    let width = (high.x - low.x).ceil() + 1.0;
+    let height = (high.y - low.y).ceil() + 1.0;
     let most = 4.0 * MAX_GLYPH_DEVICE_SIZE;
     if !(width <= most && height <= most) {
-        return u64::MAX;
+        return (u64::MAX, 0, 0);
     }
-    let grow = stroke / 2.0;
-    let at =
-        |p: swash::zeno::Point| swash::zeno::Point::new(p.x - low.x + grow, p.y - low.y + grow);
+    let at = |p: swash::zeno::Point| swash::zeno::Point::new(p.x - low.x, p.y - low.y);
     let moved = commands.into_iter().map(|command| match *command.borrow() {
         Command::MoveTo(a) => Command::MoveTo(at(a)),
         Command::LineTo(a) => Command::LineTo(at(a)),
@@ -1161,7 +1215,8 @@ fn path_work<C: Borrow<Command>>(
         Command::CurveTo(a, b, c) => Command::CurveTo(at(a), at(b), at(c)),
         Command::Close => Command::Close,
     });
-    RowWork::default().of(moved, width as u32, height as u32, stroke)
+    let (width, height) = (width as u32, height as u32);
+    (rows.of(moved, width, height), width, height)
 }
 
 /// The largest size, in device pixels, that a glyph is drawn at. A glyph of
@@ -1174,14 +1229,6 @@ const MAX_GLYPH_DEVICE_SIZE: f32 = 16_384.0;
 /// (a curve stays inside the box of its points). `Some(u64::MAX)` for
 /// coordinates that are not finite.
 fn outline_pixels(commands: impl IntoIterator<Item = impl Borrow<Command>>) -> Option<u64> {
-    outline_pixels_grown(commands, 0.0)
-}
-
-/// [`outline_pixels`] with a line of `grow` pixels along the outline.
-fn outline_pixels_grown(
-    commands: impl IntoIterator<Item = impl Borrow<Command>>,
-    grow: f32,
-) -> Option<u64> {
     let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
     let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
     let mut any = false;
@@ -1210,7 +1257,7 @@ fn outline_pixels_grown(
     if !any {
         return None;
     }
-    let (width, height) = (max_x - min_x + grow, max_y - min_y + grow);
+    let (width, height) = (max_x - min_x, max_y - min_y);
     if !width.is_finite() || !height.is_finite() {
         return Some(u64::MAX);
     }
@@ -1295,8 +1342,9 @@ fn draw_layers(
         paints.foreground.insert(paint_key);
         key.foreground = Some(color.to_array());
     }
-    match draw::render(&painted, f32::from_bits(key.size_bits), color) {
-        Ok(drawn) => Ok(drawn.map(|drawn| GlyphImage {
+    let size = f32::from_bits(key.size_bits);
+    let image = |drawn: Option<draw::Drawn>| {
+        drawn.map(|drawn| GlyphImage {
             kind: GlyphImageKind::Color,
             left: drawn.left,
             top: drawn.top,
@@ -1304,8 +1352,23 @@ fn draw_layers(
             height: drawn.height,
             data: drawn.data.into(),
             scale_bits: scale.to_bits(),
-        })),
+        })
+    };
+    match draw::render(&painted, size, color) {
+        Ok(drawn) => Ok(image(drawn)),
         Err(draw::OverLimit) => {
+            // 版 1 が描けなくても、同じ字形に版 0 の色の層があれば、それを描く。
+            let older =
+                paint::older_layers(&mut scaling.context, &mut scaling.outline, font, paint_key);
+            if let Some(older) = older {
+                if let Ok(drawn) = draw::render(&older, size, color) {
+                    if older.uses_foreground() {
+                        paints.foreground.insert(paint_key);
+                        key.foreground = Some(color.to_array());
+                    }
+                    return Ok(image(drawn));
+                }
+            }
             // 単色の絵は字の色に依らないので、色なしの鍵で覚える。
             key.foreground = None;
             let plain = draw_glyph(scaling, png_cache, font, key, scale);
@@ -1338,6 +1401,94 @@ fn drawn_weight(font: Option<&RenderFont>, glyph: &GlyphPlacement) -> u16 {
 
 /// 線を引く輪郭の手順の上限。線を引く手間は手順の数に比例し、太い線では 1 手順が重い。
 const MAX_STROKE_COMMANDS: usize = 16 * 1024;
+
+/// 線にした道の手順の上限。道の手順 1 つは、線にすると多くの手順になるので、作りながら数えて
+/// 超えた分を捨てる。この数の手順が取るメモリは、字の画像の画素の上限より小さい。
+const MAX_LINE_COMMANDS: usize = 512 * 1024;
+const _: () = assert!(MAX_LINE_COMMANDS * size_of::<Command>() <= MAX_GLYPH_PIXELS as usize);
+
+/// 手順を [`MAX_LINE_COMMANDS`] まで受け取り、超えた分は捨てる。
+/// 超えた後も `apply` は残りの輪郭を最後まで回し、出てきた手順を捨てるだけになる。輪郭は
+/// [`MAX_STROKE_COMMANDS`] 手順までで、1 手順から出る数にも限りがあるので、手間は短く終わる。
+#[derive(Default)]
+struct Capped {
+    commands: Vec<Command>,
+    over: bool,
+}
+
+impl Capped {
+    fn push(&mut self, command: Command) -> &mut Self {
+        if self.commands.len() < MAX_LINE_COMMANDS {
+            self.commands.push(command);
+        } else {
+            self.over = true;
+        }
+        self
+    }
+}
+
+impl swash::zeno::PathBuilder for Capped {
+    fn current_point(&self) -> swash::zeno::Point {
+        self.commands.current_point()
+    }
+
+    fn move_to(&mut self, to: impl Into<swash::zeno::Point>) -> &mut Self {
+        self.push(Command::MoveTo(to.into()))
+    }
+
+    fn line_to(&mut self, to: impl Into<swash::zeno::Point>) -> &mut Self {
+        self.push(Command::LineTo(to.into()))
+    }
+
+    fn quad_to(
+        &mut self,
+        control: impl Into<swash::zeno::Point>,
+        to: impl Into<swash::zeno::Point>,
+    ) -> &mut Self {
+        self.push(Command::QuadTo(control.into(), to.into()))
+    }
+
+    fn curve_to(
+        &mut self,
+        control1: impl Into<swash::zeno::Point>,
+        control2: impl Into<swash::zeno::Point>,
+        to: impl Into<swash::zeno::Point>,
+    ) -> &mut Self {
+        self.push(Command::CurveTo(
+            control1.into(),
+            control2.into(),
+            to.into(),
+        ))
+    }
+
+    fn close(&mut self) -> &mut Self {
+        self.push(Command::Close)
+    }
+}
+
+/// `path` を太さ `width` の線にした道。角と端は丸くする。座標が数でなくなる道と、手順が
+/// [`MAX_LINE_COMMANDS`] を超える道は `None`。
+fn stroked(path: impl swash::zeno::PathData, width: f32) -> Option<Vec<Command>> {
+    let mut stroke = swash::zeno::Stroke::new(width);
+    stroke
+        .join(swash::zeno::Join::Round)
+        .cap(swash::zeno::Cap::Round);
+    let mut capped = Capped::default();
+    swash::zeno::apply(path, stroke, None, &mut capped);
+    if capped.over {
+        return None;
+    }
+    let line = capped.commands;
+    let finite = |p: &swash::zeno::Point| p.x.is_finite() && p.y.is_finite();
+    line.iter()
+        .all(|command| match command {
+            Command::MoveTo(a) | Command::LineTo(a) => finite(a),
+            Command::QuadTo(a, b) => finite(a) && finite(b),
+            Command::CurveTo(a, b, c) => finite(a) && finite(b) && finite(c),
+            Command::Close => true,
+        })
+        .then_some(line)
+}
 
 /// 字形の輪郭に沿った線の画像。塗りと同じ縮尺・ヒンティング・斜体の輪郭に引く。
 fn draw_stroke(
@@ -1385,26 +1536,27 @@ fn draw_stroke(
     if path.commands().count() > MAX_STROKE_COMMANDS {
         return Err(GlyphError::TooLarge);
     }
-    let width = key.stroke as f32 / 8.0;
-    if path_work(path.commands(), width) > MAX_ROW_WORK {
+    // zeno は、折り返す曲線の制御点を輪郭から太さの何千倍も離れた所へ置くことがある。手間も
+    // 画像の大きさも、輪郭と太さから見積もらずに、線にした道で確かめる。
+    let Some(line) = stroked(path, key.stroke as f32 / 8.0) else {
         return Err(GlyphError::TooLarge);
-    }
+    };
     // 画像は丸ごと確保するので、先に大きさを確かめる。
-    match outline_pixels_grown(path.commands(), width) {
+    match outline_pixels(&line) {
         None => return Ok(None),
         Some(pixels) if pixels > MAX_GLYPH_PIXELS => return Err(GlyphError::TooLarge),
         Some(_) => {}
     }
-    let mut line = swash::zeno::Stroke::new(width);
-    line.join(swash::zeno::Join::Round)
-        .cap(swash::zeno::Cap::Round);
+    if path_cost(&mut scaling.rows, line.iter()).0 > line_work_limit(f32::from_bits(key.size_bits))
+    {
+        return Err(GlyphError::TooLarge);
+    }
     // `render` は大きさを決める前に上端を計算するので、swash の塗りと同じく、大きさを受け取って
     // から `render_into` で描く。
     let mut data = Vec::new();
-    let placement = swash::zeno::Mask::with_scratch(path, &mut scaling.raster)
+    let placement = swash::zeno::Mask::with_scratch(&line, &mut scaling.raster)
         .format(Format::Alpha)
         .origin(swash::zeno::Origin::BottomLeft)
-        .style(line)
         .inspect(|format, width, height| data.resize(format.buffer_size(width, height), 0))
         .render_into(&mut data[..], None);
     if placement.width == 0 || placement.height == 0 {
@@ -1436,9 +1588,11 @@ fn draw_glyph(
     let scaled = scale_glyph(&mut scaling.context, &mut scaling.outline, font, key);
     if scaled.is_some() {
         let commands = scaling.outline.path().commands();
-        if outline_pixels(commands.clone()).is_some_and(|pixels| pixels > MAX_GLYPH_PIXELS)
-            || path_work(commands, 0.0) > MAX_ROW_WORK
-        {
+        if outline_pixels(commands.clone()).is_some_and(|pixels| pixels > MAX_GLYPH_PIXELS) {
+            return Err(GlyphError::TooLarge);
+        }
+        let (work, width, height) = path_cost(&mut scaling.rows, commands);
+        if work > fill_work_limit(width, height, f32::from_bits(key.size_bits)) {
             return Err(GlyphError::TooLarge);
         }
     }
@@ -1763,6 +1917,7 @@ impl Fonts {
                 render_fonts: HashMap::new(),
                 glyphs: GlyphCache::new(),
                 paints: paint::PaintCache::default(),
+                refused: 0,
             })),
         }
     }
@@ -2118,6 +2273,12 @@ impl Fonts {
     /// same rows that filling it would take too long, or the font could not
     /// draw it. A renderer skips a glyph that has no image.
     ///
+    /// How long filling may take grows with the pixels of the image, up to a
+    /// fixed ceiling, so a very intricate outline that is drawn in small text
+    /// may be refused when it is drawn large. Ordinary fonts stay well inside
+    /// the limit. [`EngineStats::refused_glyphs`](crate::EngineStats::refused_glyphs)
+    /// counts the glyphs that are refused as [`GlyphError::TooLarge`].
+    ///
     /// A glyph of colour layers (the `COLR` table, versions 0 and 1) is drawn in
     /// colour, in the first palette of the font, from the steps that
     /// [`Fonts::glyph_paint`] gives; a layer in the colour of the text takes
@@ -2125,7 +2286,9 @@ impl Fonts {
     /// layers or would take too much painting at this size (too many pixels, or
     /// paths with too many edges across the same rows), or when the
     /// `color-glyphs` feature is off, its one-colour outline is drawn as a mask
-    /// instead, and a glyph without one is a [`GlyphError`].
+    /// instead, and a glyph without one is a [`GlyphError`]. A glyph with layers
+    /// of both versions is drawn from those of version 0 when version 1 is over
+    /// a limit and they are not.
     /// These glyphs are not hinted: their steps are the same at every size.
     ///
     /// A glyph that a colour bitmap font (`sbix`, or `CBLC` and `CBDT`) holds as a PNG is drawn from that
@@ -2168,16 +2331,26 @@ impl Fonts {
     /// transparent, paint the glyph in the colour of the line so that the text
     /// does not vanish.
     ///
+    /// The work allowed for one line grows with the text only up to a fixed
+    /// amount, so at very large sizes dense glyphs lose a wide line and the
+    /// same text can look different when the drawing is enlarged. In a
+    /// measurement with a dense CJK font, a line 1/3 of the size wide was
+    /// first refused at about 1,300 device pixels and one 1/4 of the size at
+    /// about 2,200. At 4,000 most such lines are refused because their images
+    /// would be too large. [`EngineStats::refused_glyphs`] counts the
+    /// refusals.
+    ///
     /// # Errors
     ///
     /// As [`Fonts::glyph_image`], and [`GlyphError::NoOutline`] for a glyph
     /// whose fill is a colour picture, [`GlyphError::TooLarge`] when the
     /// line along the outline would be too large or take too long to draw (a
-    /// very wide line on a very large glyph, or an outline with very many
-    /// steps).
+    /// very wide line on a very large glyph, a line that is very wide for
+    /// small text, or an outline with very many steps).
     ///
     /// [`DisplayEffects::stroke`]: crate::DisplayEffects::stroke
     /// [`StrokeOrder::BelowFill`]: crate::StrokeOrder::BelowFill
+    /// [`EngineStats::refused_glyphs`]: crate::EngineStats::refused_glyphs
     pub fn glyph_stroke_image(
         &self,
         glyph: &GlyphPlacement,
@@ -2218,6 +2391,7 @@ impl Fonts {
             render_fonts,
             glyphs,
             paints,
+            refused,
             ..
         } = &mut *state;
         let font = render_font(system, render_fonts, held.as_deref(), glyph.font_id.0)?;
@@ -2253,6 +2427,7 @@ impl Fonts {
         // Size the glyph before drawing it: the image is allocated whole, and an allocation
         // that fails ends the process, which no guard can stop. An outline is sized from its
         // points; a colour bitmap sizes itself before it is decoded.
+        let refused_color = paints.refused;
         let drawing = match font {
             None => Err(GlyphError::Failed),
             Some(font) if key.stroke > 0 => draw_stroke(
@@ -2276,6 +2451,10 @@ impl Fonts {
             ),
             Some(font) => draw_glyph(scaling, &mut glyphs.png, font, &key, scale),
         };
+        // 色の層の字形を単色でも出せなかった分は、描く所で数えてある。
+        if drawing == Err(GlyphError::TooLarge) && paints.refused == refused_color {
+            *refused += 1;
+        }
         glyphs.insert(key, drawing.clone());
         drawing
     }
@@ -2334,6 +2513,11 @@ impl Fonts {
         (state.glyphs.order.len(), state.glyphs.bytes)
     }
 
+    /// 上限を超えて画像や線を作らなかった回数。
+    pub(crate) fn refused_glyphs(&self) -> usize {
+        self.lock().refused
+    }
+
     /// 上限を超えて単色にした色の字形の数と、単色でも出せなかった数。
     pub(crate) fn color_glyph_limits(&self) -> (usize, usize) {
         let state = self.lock();
@@ -2380,6 +2564,124 @@ impl fmt::Debug for Fonts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn path_work<C: Borrow<Command>>(
+        rows: &mut RowWork,
+        commands: impl IntoIterator<Item = C> + Clone,
+    ) -> u64 {
+        path_cost(rows, commands).0
+    }
+
+    #[test]
+    fn the_limits_grow_with_the_picture_between_a_floor_and_a_ceiling() {
+        assert_eq!(fill_work_limit(8, 8, 8.0), MIN_ROW_WORK);
+        assert_eq!(fill_work_limit(100, 100, 100.0), 100 * 100 * 256);
+        assert_eq!(fill_work_limit(1000, 100, 1000.0), 100 * 256 * 256);
+        assert_eq!(fill_work_limit(1000, 4000, 1000.0), MAX_ROW_WORK);
+        // 箱が字の大きさよりずっと大きいと言っても、上限は字の大きさで決まる。
+        assert_eq!(fill_work_limit(3000, 3000, 10.0), 61 * 61 * 256);
+        assert_eq!(line_work_limit(2.0), MIN_LINE_ROW_WORK);
+        assert_eq!(line_work_limit(10.0), MIN_LINE_ROW_WORK);
+        assert_eq!(line_work_limit(100.0), 100 * 100 * 4096);
+        assert_eq!(line_work_limit(1000.0), MAX_DENSE_ROW_WORK);
+    }
+
+    #[cfg(feature = "color-glyphs")]
+    #[test]
+    fn the_colour_limit_grows_with_the_picture_between_a_floor_and_a_ceiling() {
+        assert_eq!(color_work_limit(16, 16, 16.0), MIN_COLOR_ROW_WORK);
+        assert_eq!(color_work_limit(100, 100, 100.0), 100 * 100 * 256 * 32);
+        assert_eq!(color_work_limit(1000, 1000, 1000.0), MAX_DENSE_ROW_WORK);
+        assert_eq!(color_work_limit(3000, 3000, 10.0), 41 * 41 * 256 * 32);
+    }
+
+    /// 字体が遠くに点を置いて箱を大きく言っても、小さい字の上限は上がらない。
+    #[test]
+    fn the_box_a_font_claims_does_not_raise_the_limit() {
+        use swash::zeno::Point;
+        let mut commands = Vec::new();
+        for x in 0..100 {
+            let x = x as f32;
+            commands.push(Command::MoveTo(Point::new(x, 0.0)));
+            commands.push(Command::LineTo(Point::new(x, 200.0)));
+            commands.push(Command::Close);
+        }
+        let mut rows = RowWork::default();
+        let (small, width, height) = path_cost(&mut rows, commands.iter());
+        let limit = fill_work_limit(width, height, 10.0);
+        assert!(small > limit, "{small} {limit}");
+        commands.push(Command::MoveTo(Point::new(5000.0, 5000.0)));
+        let (claimed, width, height) = path_cost(&mut rows, commands.iter());
+        assert!(claimed > fill_work_limit(width, height, 10.0));
+        assert_eq!(fill_work_limit(width, height, 10.0), 61 * 61 * 256);
+    }
+
+    #[test]
+    fn no_glyph_of_the_ordinary_test_fonts_is_refused_at_any_size() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fonts");
+        let mut context = ScaleContext::new();
+        let mut rows = RowWork::default();
+        let mut seen = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            // 上限を超えるように作った字体は除く。
+            if ![".ttf", ".otf", ".ttc"]
+                .iter()
+                .any(|end| name.ends_with(end))
+                || ["Bomb", "ColorPaint", "ColorLayers", "Cbdt", "Stroke"]
+                    .iter()
+                    .any(|made| name.contains(made))
+            {
+                continue;
+            }
+            let data = std::fs::read(&path).unwrap();
+            for font in (0..).map_while(|face| swash::FontRef::from_index(&data, face)) {
+                for size in [6.0f32, 10.0, 16.0, 48.0, 256.0, 2048.0, 4000.0] {
+                    let mut scaler = context.builder(font).size(size).hint(true).build();
+                    for id in 0..font.glyph_metrics(&[]).glyph_count() {
+                        let Some(outline) = scaler.scale_outline(id) else {
+                            continue;
+                        };
+                        if outline_pixels(outline.path().commands())
+                            .is_some_and(|pixels| pixels > MAX_GLYPH_PIXELS)
+                        {
+                            continue;
+                        }
+                        let (work, width, height) = path_cost(&mut rows, outline.path().commands());
+                        assert!(
+                            work <= fill_work_limit(width, height, size),
+                            "{name} {id} {size}: {work}"
+                        );
+                        seen += 1;
+                        // 縁も同じ字形で確かめる。太さは字の大きさに合わせた 4 通りと、
+                        // 小さい字の 1 画素。4000 画素の太い縁は上限に当たることがあるので除く。
+                        if size > 2048.0 {
+                            continue;
+                        }
+                        let thin = (size <= 16.0).then_some(1.0);
+                        for width in [32.0, 16.0, 8.0, 4.0]
+                            .map(|part| size / part)
+                            .into_iter()
+                            .chain(thin)
+                        {
+                            let line = stroked(outline.path(), width).expect(&name);
+                            if outline_pixels(&line).is_some_and(|pixels| pixels > MAX_GLYPH_PIXELS)
+                            {
+                                continue;
+                            }
+                            let work = path_cost(&mut rows, line.iter()).0;
+                            assert!(
+                                work <= line_work_limit(size),
+                                "{name} {id} {size} {width}: {work}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(seen > 1000, "{seen}");
+    }
 
     #[test]
     fn glyph_flags_keep_the_bit_values() {
@@ -2591,6 +2893,74 @@ mod tests {
         }))
     }
 
+    fn line_work(path: &[Command], width: f32) -> u64 {
+        let line = stroked(path, width).unwrap();
+        path_work(&mut RowWork::default(), line.iter())
+    }
+
+    #[test]
+    fn a_line_over_a_limit_is_refused_and_counted_and_the_fill_is_drawn() {
+        use crate::display::DisplayItem;
+        use crate::{Book, Engine, LayoutSettings};
+        const STROKE: &[u8] = include_bytes!("../tests/fonts/HayateTestStroke.ttf");
+        let mut engine = Engine::builder().system_fonts(false).build();
+        let family = engine
+            .load_user_font_bytes(STROKE)
+            .unwrap()
+            .families
+            .remove(0);
+        let settings = LayoutSettings {
+            font_family: family,
+            font_size: 2048.0,
+            page_width: 4096.0,
+            page_height: 4096.0,
+            ..LayoutSettings::default()
+        };
+        // 制御点が遠くへ置かれて線の画像が画素の上限を超える字と、線の手間が上限を超える字。
+        for (ch, width) in [('\u{25CB}', 40), ('\u{2605}', 512)] {
+            let html = format!("<p style=\"-webkit-text-stroke:{width}px red\">{ch}</p>");
+            let pages = engine
+                .session(Book::from_html(&html, "t").unwrap())
+                .unwrap()
+                .layout(&settings)
+                .unwrap()
+                .pages;
+            let glyph = pages
+                .iter()
+                .flat_map(|page| page.items())
+                .find_map(|item| match item {
+                    DisplayItem::Glyph(g) => Some(g.clone()),
+                    _ => None,
+                })
+                .expect("the glyph");
+            let before = engine.stats().refused_glyphs;
+            assert_eq!(
+                engine.fonts().glyph_stroke_image(&glyph, 1.0),
+                Err(GlyphError::TooLarge),
+                "{ch}"
+            );
+            assert_eq!(engine.stats().refused_glyphs, before + 1, "{ch}");
+            assert!(
+                matches!(engine.fonts().glyph_image(&glyph, 1.0), Ok(Some(_))),
+                "{ch}"
+            );
+        }
+    }
+
+    /// 線にした道の手順は、上限まで受け取って、超えた分を捨てる。
+    #[test]
+    fn the_commands_of_a_line_are_not_kept_past_the_limit() {
+        use swash::zeno::PathBuilder as _;
+        let mut capped = Capped::default();
+        for _ in 0..MAX_LINE_COMMANDS {
+            capped.line_to((0.0, 0.0));
+        }
+        assert!(!capped.over);
+        capped.line_to((0.0, 0.0));
+        assert!(capped.over);
+        assert_eq!(capped.commands.len(), MAX_LINE_COMMANDS);
+    }
+
     #[test]
     fn a_path_that_crosses_itself_many_times_is_not_stroked() {
         let point = |x: f32, y: f32| swash::zeno::Point::new(x, y);
@@ -2603,10 +2973,10 @@ mod tests {
             path.push(Command::Close);
             path
         };
-        assert!(path_work(&zigzag(1024, 256.0), 16.0) > MAX_ROW_WORK);
+        assert!(line_work(&zigzag(1024, 256.0), 16.0) > MAX_ROW_WORK);
         // 本文と見出しの大きさの、手順の多い字は通る。
-        assert!(path_work(&zigzag(400, 16.0), 2.0) < MAX_ROW_WORK);
-        assert!(path_work(&zigzag(60, 200.0), 20.0) < MAX_ROW_WORK);
+        assert!(line_work(&zigzag(400, 16.0), 2.0) < MAX_ROW_WORK);
+        assert!(line_work(&zigzag(60, 200.0), 20.0) < MAX_ROW_WORK);
     }
 
     #[test]
@@ -2622,8 +2992,8 @@ mod tests {
             path.push(Command::Close);
             path
         };
-        assert!(path_work(&columns(400, 4000.0), 0.0) > MAX_ROW_WORK);
-        assert!(path_work(&columns(60, 4000.0), 0.0) < MAX_ROW_WORK);
+        assert!(path_work(&mut RowWork::default(), &columns(400, 4000.0)) > MAX_ROW_WORK);
+        assert!(path_work(&mut RowWork::default(), &columns(60, 4000.0)) < MAX_ROW_WORK);
         // 手順が多くても、行ごとに重ならなければ通る。
         let steps: Vec<Command> = (0..10_000)
             .map(|i| {
@@ -2635,12 +3005,12 @@ mod tests {
                 }
             })
             .collect();
-        assert!(path_work(&steps, 0.0) < MAX_ROW_WORK);
+        assert!(path_work(&mut RowWork::default(), &steps) < MAX_ROW_WORK);
         let broken = [
             Command::MoveTo(point(0.0, 0.0)),
             Command::LineTo(point(f32::INFINITY, 1.0)),
         ];
-        assert_eq!(path_work(&broken, 0.0), u64::MAX);
+        assert_eq!(path_work(&mut RowWork::default(), &broken), u64::MAX);
     }
 
     #[test]

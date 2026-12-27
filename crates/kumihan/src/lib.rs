@@ -2788,6 +2788,7 @@ impl Engine {
             glyph_cache_bytes,
             reduced_color_glyphs,
             refused_color_glyphs,
+            refused_glyphs: self.fonts.refused_glyphs(),
         }
     }
 

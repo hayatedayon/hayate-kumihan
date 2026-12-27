@@ -27,6 +27,12 @@ pub struct EngineStats {
     /// How many times such a glyph had no one-colour outline either, and could
     /// not be drawn.
     pub refused_color_glyphs: usize,
+    /// How many times any other glyph image or line was not made because it
+    /// was over a limit ([`GlyphError::TooLarge`](crate::fonts::GlyphError::TooLarge)):
+    /// too many pixels, or too much work to draw for the size of the glyph.
+    /// The answer is remembered with the glyph images, so asking again does not
+    /// count. A renderer that asks for glyph images leaves such a glyph out.
+    pub refused_glyphs: usize,
     /// Font systems of layout worker threads that are idle and kept for the
     /// next parallel layout.
     /// [`Engine::release_memory`](crate::Engine::release_memory) drops them.

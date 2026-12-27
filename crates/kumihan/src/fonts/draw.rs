@@ -12,8 +12,12 @@ use tiny_skia::{
 
 use super::paint::{
     MAX_LIVE_BYTES, MAX_PAINTED_PIXELS, MAX_PAINT_OVERDRAW, MAX_SWEEP_STOPS, MIN_PAINT_BUDGET,
+    PAINT_FLOOR, SMALL_PAINT_OVERDRAW,
 };
-use super::{GlyphOutline, PathCommand, RowWork, MAX_GLYPH_PIXELS, MAX_ROW_WORK};
+use super::{
+    capped, color_work_limit, GlyphOutline, PathCommand, RowWork, COLOR_BOX_EMS, MAX_GLYPH_PIXELS,
+    MAX_ROW_WORK,
+};
 use crate::display::{BlendMode, Point, Rect, Transform};
 use crate::glyph_paint::{
     ColorStop, GlyphBrush, GlyphComposite, GlyphPaint, GlyphPaintStep, GradientSpread, PaintColor,
@@ -62,7 +66,14 @@ pub(super) fn render(
     let (width, height) = (width as u32, height as u32);
     let device = Ts::from_row(size, 0.0, 0.0, size, -x0, -y0);
     let steps = without_box(paint.steps());
-    check_cost(steps, device, width, height)?;
+    check_cost(
+        steps,
+        device,
+        width,
+        height,
+        size,
+        color_work_limit(width, height, size),
+    )?;
     let Some(mut canvas) = draw(steps, device, width, height, foreground)? else {
         return Ok(None);
     };
@@ -161,7 +172,7 @@ fn work_of(rows: &mut RowWork, outline: &GlyphOutline, device: Ts, width: u32, h
         PathCommand::CurveTo(a, b, c) => Command::CurveTo(at(a), at(b), at(c)),
         PathCommand::Close => Command::Close,
     });
-    rows.of(commands, width, height, 0.0)
+    rows.of(commands, width, height)
 }
 
 /// 道の箱の、面の中の画素の数。
@@ -195,19 +206,29 @@ fn check_cost(
     device: Ts,
     width: u32,
     height: u32,
+    size: f32,
+    limit: u64,
 ) -> Result<(), OverLimit> {
+    // 触る画素の予算は、字の大きさで頭打ちにした箱で決める。メモリは実際の大きさで数える。
     let area = u64::from(width) * u64::from(height);
+    let counted = u64::from(capped(width, size, COLOR_BOX_EMS))
+        * u64::from(capped(height, size, COLOR_BOX_EMS));
     // 小さい字では、箱の倍で数えると手間が僅かでも超えるので、下限を置く。
-    let budget = area
-        .saturating_mul(MAX_PAINT_OVERDRAW)
-        .clamp(MIN_PAINT_BUDGET, MAX_PAINTED_PIXELS);
+    let budget = counted.saturating_mul(MAX_PAINT_OVERDRAW).clamp(
+        counted
+            .saturating_mul(SMALL_PAINT_OVERDRAW)
+            .clamp(PAINT_FLOOR, MIN_PAINT_BUDGET),
+        MAX_PAINTED_PIXELS,
+    );
     let (mut painted, mut layers, mut masks) = (0u64, 1u64, 0u64);
     let (mut work, mut rows) = (0u64, RowWork::default());
     let mut at = 0;
     while let Some(step) = steps.get(at) {
         if let GlyphPaintStep::PushClip(outline) = step {
-            work = work.saturating_add(work_of(&mut rows, outline, device, width, height));
-            if work > MAX_ROW_WORK {
+            let one = work_of(&mut rows, outline, device, width, height);
+            work = work.saturating_add(one);
+            // 道 1 本を塗る呼び出しは途中で止められないので、合計とは別に抑える。
+            if one > MAX_ROW_WORK || work > limit {
                 return Err(OverLimit);
             }
         }
@@ -741,6 +762,7 @@ fn blend_of(composite: GlyphComposite) -> Mode {
 
 #[cfg(test)]
 mod tests {
+    use super::super::MAX_ROW_WORK;
     use super::*;
     use crate::display::Rect;
     use crate::glyph_paint::{GlyphPaintFeatures, LinearBrush, RadialBrush};
@@ -779,22 +801,42 @@ mod tests {
         let device = Ts::from_scale(side as f32, side as f32);
         let boxed = |extra: Option<GlyphPaintStep>| {
             let mut steps = vec![GlyphPaintStep::PushClip(rect(0.0, 0.0, 1.0, 1.0))];
-            for _ in 0..64 {
+            for _ in 0..MAX_PAINT_OVERDRAW {
                 steps.extend(solid(rect(0.0, 0.0, 1.0, 1.0), RED));
             }
             steps.extend(extra);
             steps.push(GlyphPaintStep::PopClip);
             steps
         };
-        // 箱いっぱいの塗り 64 枚は、箱のマスクを作らなければ予算に収まる。
+        // 予算ちょうどの枚数の、箱いっぱいの塗りは、箱のマスクを作らなければ予算に収まる。
         let steps = boxed(None);
-        assert_eq!(check_cost(without_box(&steps), device, side, side), Ok(()));
-        assert_eq!(check_cost(&steps, device, side, side), Err(OverLimit));
+        assert_eq!(
+            check_cost(
+                without_box(&steps),
+                device,
+                side,
+                side,
+                side as f32,
+                MAX_ROW_WORK
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_cost(&steps, device, side, side, side as f32, MAX_ROW_WORK),
+            Err(OverLimit)
+        );
         // 切り抜きの無い塗りがあれば、箱は省けず、同じ層の数でも上限を超える。
         let steps = boxed(Some(fill(GlyphBrush::Solid(PaintColor::Color(BLUE)))));
         assert_eq!(without_box(&steps).len(), steps.len());
         assert_eq!(
-            check_cost(without_box(&steps), device, side, side),
+            check_cost(
+                without_box(&steps),
+                device,
+                side,
+                side,
+                side as f32,
+                MAX_ROW_WORK
+            ),
             Err(OverLimit)
         );
         // 箱からはみ出す切り抜きがあれば、省かない。
@@ -1170,21 +1212,39 @@ mod tests {
         };
         // 小さい面は下限まで、中ほどは面の倍まで、大きい面は上限まで。
         for (side, most) in [
-            (100, (MIN_PAINT_BUDGET / 10_000) as usize),
+            (4, (PAINT_FLOOR / 16) as usize),
+            (20, SMALL_PAINT_OVERDRAW as usize),
+            (80, (MIN_PAINT_BUDGET / 6400) as usize),
             (1000, MAX_PAINT_OVERDRAW as usize),
             (4000, (MAX_PAINTED_PIXELS / 16_000_000) as usize),
         ] {
             let device = Ts::from_scale(side as f32, side as f32);
-            assert_eq!(check_cost(&layers(most), device, side, side), Ok(()));
             assert_eq!(
-                check_cost(&layers(most + 1), device, side, side),
+                check_cost(&layers(most), device, side, side, side as f32, MAX_ROW_WORK),
+                Ok(())
+            );
+            assert_eq!(
+                check_cost(
+                    &layers(most + 1),
+                    device,
+                    side,
+                    side,
+                    side as f32,
+                    MAX_ROW_WORK
+                ),
                 Err(OverLimit)
             );
         }
         // 生きている層の画素。
         let deep = |n: usize| vec![GlyphPaintStep::PushLayer; n];
-        assert_eq!(check_cost(&deep(3), device, 4096, 4096), Ok(()));
-        assert_eq!(check_cost(&deep(4), device, 4096, 4096), Err(OverLimit));
+        assert_eq!(
+            check_cost(&deep(3), device, 4096, 4096, 4096.0, MAX_ROW_WORK),
+            Ok(())
+        );
+        assert_eq!(
+            check_cost(&deep(4), device, 4096, 4096, 4096.0, MAX_ROW_WORK),
+            Err(OverLimit)
+        );
     }
 
     #[test]

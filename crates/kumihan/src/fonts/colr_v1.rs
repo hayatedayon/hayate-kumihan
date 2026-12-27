@@ -7,6 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use skrifa::color::{Brush, ColorPainter, CompositeMode, Extend};
 use skrifa::raw::tables::colr::{Colr, Paint};
 use skrifa::raw::types::BoundingBox;
+use skrifa::raw::ReadError;
 use skrifa::raw::TableProvider as _;
 use skrifa::{FontRef, GlyphId, MetadataProvider as _};
 use swash::scale::outline::Outline;
@@ -31,6 +32,16 @@ const MAX_DEPTH: u32 = 64;
 const MAX_LAYERS: u32 = 16;
 /// 放射の勾配の半径が負になるとき、周期をずらす数の上限。
 const MAX_SHIFT: f32 = 4096.0;
+/// 切り抜きの道を 1 つ組み立てる手間を、返る命令の数に足して数える数。可変の字体は、命令が
+/// 少なくても組み立てが重いことがある。
+const BUILD_COST: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    /// 切り抜きの道を組み立てた回数と、数えた手間。
+    pub(super) static BUILDS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
 
 /// 手順にできなかった理由。どれも、単色の輪郭に落とす。
 pub(super) struct Refused;
@@ -130,14 +141,20 @@ impl<'a> Survey<'a> {
             }
             Paint::VarLinearGradient(p) => {
                 let line = p.color_line().map_err(|_| Refused)?;
+                let offsets = line.color_stops().iter().map(|s| s.stop_offset().to_f32());
+                Self::refuse_stacked(offsets, line.extend())?;
                 gradient(fill, line.num_stops())?
             }
             Paint::VarRadialGradient(p) => {
                 let line = p.color_line().map_err(|_| Refused)?;
+                let offsets = line.color_stops().iter().map(|s| s.stop_offset().to_f32());
+                Self::refuse_stacked(offsets, line.extend())?;
                 gradient(fill, line.num_stops())?
             }
             Paint::VarSweepGradient(p) => {
                 let line = p.color_line().map_err(|_| Refused)?;
+                let offsets = line.color_stops().iter().map(|s| s.stop_offset().to_f32());
+                Self::refuse_stacked(offsets, line.extend())?;
                 gradient(fill, line.num_stops())?
             }
             Paint::ColrLayers(p) => {
@@ -172,7 +189,8 @@ impl<'a> Survey<'a> {
                 if child.below == Below::Loose {
                     return Err(Refused);
                 }
-                // `skrifa` が辿る量を数える。
+                // `skrifa` が辿る量を数える。`skrifa` を上げるときは、2 倍の数え方を外す
+                // （0.50 は同じ節を 2 回辿らない）。
                 let times = if child.below == Below::Enclosed { 2 } else { 1 };
                 Shape {
                     visits: child.visits.saturating_mul(times).saturating_add(1),
@@ -189,7 +207,7 @@ impl<'a> Survey<'a> {
                     .map_err(|_| Refused)?
                     .ok_or(Refused)?;
                 let child = self.shape(&base, depth + 1)?;
-                let boxed = self.colr.v1_clip_box(id).map_err(|_| Refused)?.is_some();
+                let boxed = has_clip_box(&self.colr, id)?;
                 Shape {
                     visits: child.visits.saturating_add(1),
                     height: child.height + 1,
@@ -220,6 +238,18 @@ impl<'a> Survey<'a> {
                 }
             }
         })
+    }
+
+    /// 可変の勾配の元の形は集めないので、全部の止まりが同じ位置の pad は断る。見るのは変化量を
+    /// 足す前の位置で、今の太さでだけそろう勾配は、最後の色 1 色で塗られる。
+    fn refuse_stacked(offsets: impl Iterator<Item = f32>, extend: Extend) -> Result<(), Refused> {
+        let mut offsets = offsets;
+        match offsets.next() {
+            Some(first) if extend == Extend::Pad && offsets.all(|offset| offset == first) => {
+                Err(Refused)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn note(&mut self, offsets: impl Iterator<Item = f32>) {
@@ -270,6 +300,50 @@ fn transformed<'a>(paint: &Paint<'a>) -> Option<Result<Paint<'a>, Refused>> {
 
 // ---- 全部の止まりが同じ位置の pad ----
 
+/// 辿りが軸を 1 点に潰して渡した、止まりが全部同じ位置の pad の、終わりの色。辿りはそろった
+/// 止まりを 0 にして終わりの色を 1 にもう 1 つ足し、扇は順を逆にして位置を 1 から引く。
+fn last_of_stacked(brush: &Brush<'_>) -> Option<(u16, f32)> {
+    let (stops, extend, reversed) = match brush {
+        Brush::LinearGradient {
+            color_stops,
+            extend,
+            ..
+        }
+        | Brush::RadialGradient {
+            color_stops,
+            extend,
+            ..
+        } => (color_stops, extend, false),
+        Brush::SweepGradient {
+            color_stops,
+            extend,
+            ..
+        } => (color_stops, extend, true),
+        Brush::Solid { .. } => return None,
+    };
+    let (end, rest) = if reversed {
+        let (first, rest) = stops.split_first()?;
+        (first, rest)
+    } else {
+        let (last, rest) = stops.split_last()?;
+        (last, rest)
+    };
+    let (mine, others) = if reversed { (0.0, 1.0) } else { (1.0, 0.0) };
+    // 足した終わりの色は、そろった中の端の色と同じ。
+    let near = if reversed {
+        rest.first()?
+    } else {
+        rest.last()?
+    };
+    (*extend == Extend::Pad
+        && rest.len() >= 2
+        && end.offset == mine
+        && rest.iter().all(|stop| stop.offset == others)
+        && near.palette_index == end.palette_index
+        && near.alpha == end.alpha)
+        .then_some((end.palette_index, end.alpha))
+}
+
 /// 止まりが全部同じ位置にある pad の勾配。辿りは軸を 1 点に潰すので、表の元の形を持っておく。
 struct Stacked {
     /// 止まりの位置。
@@ -277,6 +351,45 @@ struct Stacked {
     first: (u16, f32),
     last: (u16, f32),
     axis: Axis,
+}
+
+impl Stacked {
+    /// `brush` が、この勾配を辿りが渡した物か。辿りは同じ位置の止まりを 0 にし、終わりの色を
+    /// 1 にもう 1 つ足して渡す。
+    fn matches(&self, brush: &Brush<'_>) -> bool {
+        let (stops, same_kind) = match brush {
+            Brush::LinearGradient { color_stops, .. } => {
+                (color_stops, matches!(self.axis, Axis::Linear { .. }))
+            }
+            Brush::RadialGradient { color_stops, .. } => {
+                (color_stops, matches!(self.axis, Axis::Radial { .. }))
+            }
+            Brush::SweepGradient { color_stops, .. } => {
+                (color_stops, matches!(self.axis, Axis::Sweep { .. }))
+            }
+            Brush::Solid { .. } => return false,
+        };
+        // 扇は、角度が同じだと止まりを逆順にし、位置を 1 から引いて渡す。
+        let reversed = matches!(brush, Brush::SweepGradient { .. });
+        let count = stops.len();
+        let at = |index: usize| {
+            let stop = &stops[if reversed { count - 1 - index } else { index }];
+            let offset = if reversed {
+                1.0 - stop.offset
+            } else {
+                stop.offset
+            };
+            (offset, (stop.palette_index, stop.alpha))
+        };
+        if count < 2 {
+            return false;
+        }
+        same_kind
+            && (0..count - 1).all(|index| at(index).0 == 0.0)
+            && at(count - 1) == (1.0, self.last)
+            && at(0).1 == self.first
+            && at(count - 2).1 == self.last
+    }
 }
 
 enum Axis {
@@ -418,9 +531,16 @@ struct Builder<'a, 'b> {
     extent: Option<[f32; 4]>,
     /// 一番外の切り抜きの箱。
     boxed: Option<[f32; 4]>,
+    /// 根の字形に箱があるか。
+    root_box: bool,
     /// 範囲の決まらない塗りがあった。
     unbounded: bool,
     stacked: VecDeque<Stacked>,
+    /// 組み立てた道（字体の単位）。同じ字形は 1 回だけ組み立てる。描く物の無い字形は空。
+    /// 覚える命令の合計は、`spent` の上限に収まる。
+    built: HashMap<u16, Vec<Command>>,
+    /// 組み立てた道の手間の合計。描かない切り抜きの道も数える。
+    spent: usize,
     refused: bool,
 }
 
@@ -494,6 +614,29 @@ impl Builder<'_, '_> {
             Command::Close => Command::Close,
         });
         GlyphOutline::from_commands(moved, self.em).map_err(|_| ())
+    }
+
+    /// 字形の道を組み立てて覚える。手間が上限を超えたら、字形ごと断る。
+    fn build(&mut self, glyph: u16) {
+        if self.built.contains_key(&glyph) {
+            return;
+        }
+        let commands: Vec<Command> = if self.scaler.scale_outline_into(glyph, self.buffer) {
+            self.buffer.path().commands().collect()
+        } else {
+            Vec::new()
+        };
+        let cost = commands.len() + BUILD_COST;
+        self.spent += cost;
+        #[cfg(test)]
+        BUILDS.with(|b| {
+            let (count, spent) = b.get();
+            b.set((count + 1, spent + cost));
+        });
+        if self.spent > MAX_PAINT_COMMANDS {
+            self.refused = true;
+        }
+        self.built.insert(glyph, commands);
     }
 
     fn color(&mut self, index: u16, alpha: f32) -> PaintColor {
@@ -867,11 +1010,12 @@ impl ColorPainter for Builder<'_, '_> {
         let outline = match u16::try_from(glyph_id.to_u32()) {
             // 閉じるまで何も出さない切り抜きの中では、道を作らない。
             Ok(glyph) if self.dead == 0 && !self.refused => {
-                if self.scaler.scale_outline_into(glyph, self.buffer) {
-                    let commands: Vec<Command> = self.buffer.path().commands().collect();
-                    self.outline(commands.into_iter())
-                } else {
-                    Ok(None)
+                self.build(glyph);
+                match self.built.get(&glyph) {
+                    Some(commands) if !commands.is_empty() && !self.refused => {
+                        self.outline(commands.iter().copied())
+                    }
+                    _ => Ok(None),
                 }
             }
             _ => Ok(None),
@@ -890,7 +1034,8 @@ impl ColorPainter for Builder<'_, '_> {
             ]
             .into_iter(),
         );
-        if self.steps.is_empty() && self.clips.is_empty() {
+        // 根の字形の箱は、最初に渡る。根に箱が無ければ、中の字形の箱は全体の範囲ではない。
+        if self.root_box && self.steps.is_empty() && self.clips.is_empty() {
             if let Ok(Some(outline)) = &outline {
                 self.boxed = union(None, outline.bounds());
             }
@@ -907,7 +1052,8 @@ impl ColorPainter for Builder<'_, '_> {
     }
 
     fn fill(&mut self, brush: Brush<'_>) {
-        // 段に直す勾配は、軸が 1 点に潰れて渡る。
+        // 段に直す勾配は、軸が 1 点に潰れて渡る。扇は、始めと終わりが同じ角度の字体の物も
+        // あるので、止まりの形と色も照らす。
         let collapsed = match &brush {
             Brush::LinearGradient { p0, p1, .. } => p0 == p1,
             Brush::RadialGradient { c0, r0, c1, r1, .. } => c0 == c1 && r0 == r1,
@@ -919,15 +1065,10 @@ impl ColorPainter for Builder<'_, '_> {
             Brush::Solid { .. } => false,
         };
         let stacked = if collapsed {
-            let same_kind = self.stacked.front().is_some_and(|s| {
-                matches!(
-                    (&s.axis, &brush),
-                    (Axis::Linear { .. }, Brush::LinearGradient { .. })
-                        | (Axis::Radial { .. }, Brush::RadialGradient { .. })
-                        | (Axis::Sweep { .. }, Brush::SweepGradient { .. })
-                )
-            });
-            same_kind.then(|| self.stacked.pop_front()).flatten()
+            self.stacked
+                .iter()
+                .position(|stacked| stacked.matches(&brush))
+                .and_then(|at| self.stacked.remove(at))
         } else {
             None
         };
@@ -936,6 +1077,11 @@ impl ColorPainter for Builder<'_, '_> {
         }
         if let Some(stacked) = stacked {
             return self.step_gradient(&stacked);
+        }
+        // 可変の勾配が今の太さでだけそろうと、元の形を集めていないので、ここへ来る。
+        if let Some((palette_index, alpha)) = collapsed.then(|| last_of_stacked(&brush)).flatten() {
+            let color = self.color(palette_index, alpha);
+            return self.fill_with(GlyphBrush::Solid(color));
         }
         match brush {
             Brush::Solid {
@@ -1048,6 +1194,16 @@ pub(super) fn has_paint(face: &FontRef<'_>, glyph_id: u16) -> bool {
     })
 }
 
+/// `id` の切り抜きの箱があるか。箱の一覧 (ClipList) は無くてよく、その字体は読み取りが
+/// 「位置が空」の誤りになるので、箱が無いのと同じに扱う。
+fn has_clip_box(colr: &Colr<'_>, id: GlyphId) -> Result<bool, Refused> {
+    match colr.v1_clip_box(id) {
+        Ok(found) => Ok(found.is_some()),
+        Err(ReadError::NullOffset) => Ok(false),
+        Err(_) => Err(Refused),
+    }
+}
+
 /// 版 1 の塗りの木を手順にする。`Ok(None)` は、何も描かない木。
 ///
 /// `scaler` は 1 em が `em` の大きさで、ヒンティング無し。
@@ -1100,8 +1256,11 @@ pub(super) fn paint(
         features: GlyphPaintFeatures::empty(),
         extent: None,
         boxed: None,
+        root_box: has_clip_box(&colr, id)?,
         unbounded: false,
         stacked,
+        built: HashMap::new(),
+        spent: 0,
         refused: false,
     };
     // 可変の字体は、今の太さの位置で読む。`weight` が 0 なら太さの軸が無い。

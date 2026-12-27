@@ -4,6 +4,7 @@ use hayate_kumihan::{Book, Engine, LayoutSettings, Page, WritingMode};
 use hayate_kumihan_render_tiny_skia::{PixelRect, RenderOptions, Rendered, Renderer};
 
 const SERIF: &[u8] = include_bytes!("../../kumihan/tests/fonts/HayateTestSerif.ttf");
+const STROKE: &[u8] = include_bytes!("../../kumihan/tests/fonts/HayateTestStroke.ttf");
 const BITMAP: &[u8] = include_bytes!("../../kumihan/tests/fonts/HayateTestBitmap.ttf");
 
 fn page(font: &[u8], css: &str, body: &str, mode: WritingMode) -> Page {
@@ -164,6 +165,38 @@ fn a_glyph_without_an_outline_does_not_vanish() {
     );
     let drawn = render(&page, 1.0);
     assert_eq!(drawn.report().strokes_dropped(), 1);
+}
+
+#[test]
+fn a_line_over_a_limit_is_dropped_and_the_fill_is_still_drawn() {
+    // 線の手間が上限を超え、塗りの手間は超えない、縦の辺の多い字。
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let family = engine
+        .load_user_font_bytes(STROKE)
+        .expect("test font")
+        .families
+        .remove(0);
+    let html = "<p style=\"color: black; -webkit-text-stroke: 512px red\">\u{2605}</p>";
+    let mut settings = LayoutSettings::default();
+    settings.font_family = family;
+    settings.font_size = 2048.0;
+    settings.page_width = 4096.0;
+    settings.page_height = 4096.0;
+    let page = engine
+        .session(Book::from_html(html, "t").expect("book"))
+        .expect("session")
+        .layout(&settings)
+        .expect("layout")
+        .pages
+        .swap_remove(0);
+    let drawn = render(&page, 1.0);
+    assert_eq!(drawn.report().strokes_dropped(), 1);
+    assert_eq!(drawn.report().glyphs_not_drawn(), 0);
+    assert!(pixels_of(&drawn, BLACK) > 500);
+    assert_eq!(pixels_of(&drawn, RED), 0);
 }
 
 #[test]

@@ -458,7 +458,7 @@ EngineBuilder | struct [non_exhaustive] | {  ..private }
     .max_pages:fn(self: Self, pages: usize) -> Self
     .max_user_font_bytes:fn(self: Self, bytes: u64) -> Self
     .build:fn(self: Self) -> Engine
-EngineStats | struct [non_exhaustive] | { user_fonts: usize, book_fonts: usize, glyph_cache_images: usize, glyph_cache_bytes: usize, reduced_color_glyphs: usize, refused_color_glyphs: usize, layout_workers: usize }
+EngineStats | struct [non_exhaustive] | { user_fonts: usize, book_fonts: usize, glyph_cache_images: usize, glyph_cache_bytes: usize, reduced_color_glyphs: usize, refused_color_glyphs: usize, refused_glyphs: usize, layout_workers: usize }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 Error | struct | {  ..private }
