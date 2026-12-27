@@ -46,21 +46,66 @@ pub(crate) fn parse_html_book(html: &str, title_hint: &str) -> Result<BookParts>
 
 /// 素の文字列を、1 章の XHTML にする。
 pub(crate) fn text_xhtml(title: &str, text: &str) -> String {
-    // 本文の写しを作らず、1 回のなめで章の XHTML の中身を書く。
-    let mut body = String::with_capacity(text.len() + 64);
-    body.push_str(
-        "<pre style=\"white-space:pre-wrap;text-indent:0;margin:0;font-family:inherit\">",
-    );
-    let mut rest = text.chars().peekable();
-    while let Some(c) = rest.next() {
-        match c {
-            '\r' if rest.peek() == Some(&'\n') => {}
-            '\r' | '\n' => body.push_str("<br/>"),
-            c => push_escaped(&mut body, c),
+    const OPEN: &str =
+        "<pre style=\"white-space:pre-wrap;text-indent:0;margin:0;font-family:inherit\">";
+    const CLOSE: &str = "</pre>";
+    // 先に大きさを数え、本文の写しを作らずに章の XHTML を 1 つの文字列に書く。
+    let len = OPEN.len() + CLOSE.len() + written_len(text);
+    xhtml_document(title, "", "", len, |out| {
+        out.push_str(OPEN);
+        write_text(out, text);
+        out.push_str(CLOSE);
+    })
+}
+
+/// 素の文字列を章に書く形にしたときのバイト数。
+fn written_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut len = bytes.len();
+    // 短い区間を狭い型で足すと、まとめて数えられる。
+    for chunk in bytes.chunks(64) {
+        len += usize::from(chunk.iter().fold(0u16, |sum, &byte| {
+            sum + u16::from(byte == b'&') * 4
+                + u16::from((byte == b'<') | (byte == b'>')) * 3
+                + u16::from(byte == b'"') * 5
+                + u16::from((byte == b'\n') | (byte == b'\r')) * 4
+        }));
+    }
+    // `\r\n` は改行 1 つで、`\r` は何も書かない。
+    let pairs = bytes.windows(2).filter(|pair| pair == b"\r\n").count();
+    len - pairs * 5
+}
+
+/// 素の文字列を章に書く形で `out` に足す。そのまま書ける区間は、まとめて写す。
+fn write_text(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    for (number, chunk) in bytes.chunks(32).enumerate() {
+        // 置き換える字の場所を、区間ごとにまとめて調べる。
+        let mut found = 0u32;
+        for (offset, &byte) in chunk.iter().enumerate() {
+            let special = (byte == b'&')
+                | (byte == b'<')
+                | (byte == b'>')
+                | (byte == b'"')
+                | (byte == b'\n')
+                | (byte == b'\r');
+            found |= u32::from(special) << offset;
+        }
+        while found != 0 {
+            let at = number * 32 + found.trailing_zeros() as usize;
+            found &= found - 1;
+            // 置き換える字はどれも ASCII なので、ほかの字の途中では切れない。
+            out.push_str(&text[start..at]);
+            match bytes[at] {
+                b'\r' if bytes.get(at + 1) == Some(&b'\n') => {}
+                b'\r' | b'\n' => out.push_str("<br/>"),
+                byte => push_escaped(out, char::from(byte)),
+            }
+            start = at + 1;
         }
     }
-    body.push_str("</pre>");
-    wrap_xhtml(title, &body)
+    out.push_str(&text[start..]);
 }
 
 /// 普通の文字列を、字をそのまま本文にした 1 章の本にする。
@@ -244,4 +289,34 @@ pub(crate) fn html_book(html: &str, title_hint: &str) -> BookParts {
     book.toc = heading_toc(&book.chapters, "index.html");
     crate::html::warn_pictures_not_in_book(&mut book);
     book
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::text_xhtml;
+
+    #[test]
+    fn plain_text_is_written_the_same_wherever_the_replaced_characters_fall() {
+        // 区間の境の前後に、置き換える字と `\r\n` が来るようにずらす。
+        for padding in 0..70 {
+            for piece in ["&", "<", ">", "\"", "\n", "\r", "\r\n", "\n\r", "字\r\n&<"] {
+                let text = format!("{}{piece}{}{piece}", "a".repeat(padding), "字".repeat(3));
+                let expected = text
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .replace('"', "&quot;")
+                    .replace('\n', "<br/>");
+                let written = text_xhtml("", &text);
+                let body = written
+                    .split_once("font-family:inherit\">")
+                    .and_then(|(_, rest)| rest.split_once("</pre>"))
+                    .map(|(body, _)| body);
+                assert_eq!(body, Some(expected.as_str()), "{text:?}");
+                assert_eq!(written.capacity(), written.len(), "{text:?}");
+            }
+        }
+    }
 }

@@ -1343,12 +1343,15 @@ impl Facts {
 /// of 64 KiB.
 const MAX_HEADER_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
+/// Path and media type of a cover, and its bytes when within the limit.
+pub(crate) type MobiCover = (String, String, Option<Arc<[u8]>>);
+
 /// What [`read_bibliography`] reads of a MOBI book.
 pub(crate) struct MobiBibliography {
     pub(crate) title: String,
     pub(crate) metadata: Metadata,
     /// Path and media type of the cover, and its bytes when within the limit.
-    pub(crate) cover: Option<(String, String, Option<Vec<u8>>)>,
+    pub(crate) cover: Option<MobiCover>,
     /// `None` when the header gives none: the stylesheets then decide.
     pub(crate) page_progression: Option<PageProgressionDirection>,
     pub(crate) fixed_layout: bool,
@@ -1427,15 +1430,11 @@ pub(crate) fn read_bibliography<R: Read + Seek>(
                     break;
                 }
                 if index == offset {
-                    let bytes = if max_cover_bytes > 0 && size as u64 <= max_cover_bytes {
-                        Some(record(first + index, size)?)
-                    } else {
-                        None
-                    };
+                    let wanted = max_cover_bytes > 0 && size as u64 <= max_cover_bytes;
                     cover = Some((
                         resource_image_href(index, ext),
                         format!("image/{ext}"),
-                        bytes,
+                        wanted.then_some((start, size)),
                     ));
                 }
             }
@@ -1444,6 +1443,19 @@ pub(crate) fn read_bibliography<R: Read + Seek>(
             }
         }
     }
+    // 表紙の大きさの確保は 1 回で、写しを作らない。
+    let cover = match cover {
+        Some((href, media_type, Some((start, size)))) => {
+            let mut bytes: Arc<[u8]> = std::iter::repeat_n(0, size).collect();
+            if let Some(buffer) = Arc::get_mut(&mut bytes) {
+                source.seek(SeekFrom::Start(start as u64))?;
+                source.read_exact(buffer)?;
+            }
+            Some((href, media_type, Some(bytes)))
+        }
+        Some((href, media_type, None)) => Some((href, media_type, None)),
+        None => None,
+    };
     Ok(MobiBibliography {
         title: facts.title,
         metadata: facts.metadata,

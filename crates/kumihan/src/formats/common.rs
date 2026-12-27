@@ -22,12 +22,20 @@ pub(crate) fn escape_html(s: &str) -> String {
 
 /// 字 1 つを、マークアップに置ける形で `out` に足す。
 pub(crate) fn push_escaped(out: &mut String, c: char) {
+    match escaped(c) {
+        Some(entity) => out.push_str(entity),
+        None => out.push(c),
+    }
+}
+
+/// マークアップにそのまま置けない字の実体。
+fn escaped(c: char) -> Option<&'static str> {
     match c {
-        '&' => out.push_str("&amp;"),
-        '<' => out.push_str("&lt;"),
-        '>' => out.push_str("&gt;"),
-        '"' => out.push_str("&quot;"),
-        _ => out.push(c),
+        '&' => Some("&amp;"),
+        '<' => Some("&lt;"),
+        '>' => Some("&gt;"),
+        '"' => Some("&quot;"),
+        _ => None,
     }
 }
 
@@ -55,11 +63,37 @@ pub(crate) fn wrap_xhtml_with_language(
     html_language: &str,
     body_language: &str,
 ) -> String {
-    format!(
-"<html xmlns=\"http://www.w3.org/1999/xhtml\"{html_language}><head><title>{}</title></head><body{body_language}>{}</body></html>",
-escape_html(title),
-body
-)
+    xhtml_document(title, html_language, body_language, body.len(), |out| {
+        out.push_str(body)
+    })
+}
+
+/// `wrap_xhtml_with_language` と同じ文書を、`<body>` の中身を `body` に書かせて作る。`body_len` は
+/// 中身のバイト数で、そのとおりなら文書の確保は 1 回で済み、中身の写しは残らない。
+pub(crate) fn xhtml_document(
+    title: &str,
+    html_language: &str,
+    body_language: &str,
+    body_len: usize,
+    body: impl FnOnce(&mut String),
+) -> String {
+    let title = escape_html(title);
+    let parts = [
+        "<html xmlns=\"http://www.w3.org/1999/xhtml\"",
+        html_language,
+        "><head><title>",
+        &title,
+        "</title></head><body",
+        body_language,
+        ">",
+    ];
+    let end = "</body></html>";
+    let around: usize = parts.iter().map(|part| part.len()).sum::<usize>() + end.len();
+    let mut out = String::with_capacity(around + body_len);
+    parts.iter().for_each(|part| out.push_str(part));
+    body(&mut out);
+    out.push_str(end);
+    out
 }
 
 /// 文書の中の最初の `<tag ...>`（`tag` は小文字）が持つ言語の属性（`xml:lang`・`lang`）を、

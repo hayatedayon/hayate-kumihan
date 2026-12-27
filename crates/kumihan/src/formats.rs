@@ -862,6 +862,8 @@ mod zip_book;
 pub(crate) use self::common::chapter;
 #[cfg(test)]
 pub(crate) use self::common::percent_decode;
+#[cfg(feature = "kfx")]
+pub(crate) use self::common::push_escaped;
 #[cfg_attr(not(feature = "full"), allow(dead_code, unused_imports))]
 pub(crate) use self::common::{decode_entities, escape_html, heading_toc, is_image_name};
 #[cfg(feature = "mobi")]

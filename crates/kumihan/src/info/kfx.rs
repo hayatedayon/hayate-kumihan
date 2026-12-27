@@ -24,7 +24,7 @@ pub(super) fn read<R: Read + Seek>(
     let cover = found.cover.map(|(href, media_type, bytes)| {
         let mut cover = Cover::new(href, media_type);
         if let Some(bytes) = bytes {
-            attach(&mut cover, bytes.into());
+            attach(&mut cover, bytes);
         }
         cover
     });

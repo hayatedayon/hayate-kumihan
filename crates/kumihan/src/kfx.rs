@@ -44,7 +44,7 @@ use crate::book::{
     PageProgressionDirection, PageSpreadSide, PublicationRendition, Rendition, Result, TocEntry,
     MAX_TOC_ENTRIES,
 };
-use crate::formats::escape_html;
+use crate::formats::{escape_html, push_escaped};
 use crate::formats::{KfxHeader, KFX_HEADER_BYTES};
 use crate::image::image_dimensions;
 use crate::location::CharOffset;
@@ -53,6 +53,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 use std::path::Path;
+use std::sync::Arc;
 
 pub(crate) const MAX_FILE_BYTES: u64 = crate::formats::MAX_KFX_BYTES;
 const MAX_ENTITIES: usize = 100_000;
@@ -497,6 +498,8 @@ trait Source {
     fn len(&self) -> usize;
     /// `[start, end)` を返す。範囲が `len` の内にあることは、呼ぶ側が確かめてある。
     fn read(&self, start: usize, end: usize) -> Result<Cow<'_, [u8]>>;
+    /// `start` から `buffer` の長さだけを、`buffer` に読む。範囲は [`read`](Self::read) と同じ。
+    fn read_into(&self, start: usize, buffer: &mut [u8]) -> Result<()>;
     /// 生のメディアを、読まずに範囲だけで持つか。
     fn lazy_media(&self) -> bool;
 }
@@ -512,6 +515,10 @@ impl Source for MemSource<'_> {
             .get(start..end)
             .map(Cow::Borrowed)
             .ok_or(Error::missing("kfx byte range"))
+    }
+    fn read_into(&self, start: usize, buffer: &mut [u8]) -> Result<()> {
+        buffer.copy_from_slice(&self.read(start, start.saturating_add(buffer.len()))?);
+        Ok(())
     }
     fn lazy_media(&self) -> bool {
         false
@@ -533,27 +540,46 @@ impl<R: Read + Seek> Source for FileSource<R> {
             return Err(Error::missing("kfx byte range"));
         }
         let mut buffer = vec![0u8; end - start];
+        self.read_into(start, &mut buffer)?;
+        Ok(Cow::Owned(buffer))
+    }
+    fn read_into(&self, start: usize, buffer: &mut [u8]) -> Result<()> {
+        crate::cancel::check()?;
+        if start
+            .checked_add(buffer.len())
+            .is_none_or(|end| end > self.len)
+        {
+            return Err(Error::missing("kfx byte range"));
+        }
         let mut file = self.file.borrow_mut();
         file.seek(std::io::SeekFrom::Start(start as u64))?;
-        file.read_exact(&mut buffer)?;
-        Ok(Cow::Owned(buffer))
+        file.read_exact(buffer)?;
+        Ok(())
     }
     fn lazy_media(&self) -> bool {
         true
     }
 }
 
-/// 生のメディアの `[from, from + n)` ほどを返す（先頭の判別に使う）。
-fn media_head<'s>(
-    source: &'s dyn Source,
-    media: &'s Payload<'_>,
-    n: usize,
-) -> Result<Cow<'s, [u8]>> {
+/// 生のメディアが PDF の頭で始まるか。範囲だけで持つものは、頭だけを読む。
+fn media_is_pdf(source: &dyn Source, media: &Payload<'_>) -> Result<bool> {
     match media {
-        Payload::Bytes(bytes) => Ok(Cow::Borrowed(&bytes[..bytes.len().min(n)])),
-        Payload::Range { start, end } => source.read(*start, (*end).min(start.saturating_add(n))),
+        Payload::Bytes(bytes) => Ok(bytes.starts_with(PDF_HEAD)),
+        Payload::Range { start, end } => starts_with_pdf(source, *start, *end),
     }
 }
+
+/// `[start, end)` が PDF の頭で始まるか。
+fn starts_with_pdf(source: &dyn Source, start: usize, end: usize) -> Result<bool> {
+    let mut head = [0u8; PDF_HEAD.len()];
+    if end.saturating_sub(start) < head.len() {
+        return Ok(false);
+    }
+    source.read_into(start, &mut head)?;
+    Ok(&head == PDF_HEAD)
+}
+
+const PDF_HEAD: &[u8; 5] = b"%PDF-";
 
 /// 生のメディアの全体を返す。範囲だけで持つものは、ここで読む。
 fn media_bytes<'s>(source: &'s dyn Source, media: &'s Payload<'_>) -> Result<Cow<'s, [u8]>> {
@@ -1592,9 +1618,9 @@ fn document_direction(value: &Ion) -> (bool, bool) {
 }
 
 /// An external resource: its name, location and MIME type.
-fn external_resource(value: &Ion) -> Option<(u64, Option<String>, Option<String>)> {
+fn external_resource(value: &Ion) -> Option<(u64, Option<&str>, Option<&str>)> {
     let name = value.field(F_RESOURCE_NAME).and_then(Ion::as_symbol)?;
-    let text = |id: u64| value.field(id).and_then(Ion::as_str).map(str::to_string);
+    let text = |id: u64| value.field(id).and_then(Ion::as_str);
     Some((name, text(F_LOCATION), text(F_MIME)))
 }
 
@@ -1635,12 +1661,14 @@ fn fixed_rendition() -> PublicationRendition {
 /// is opened in full.
 const MAX_BIBLIOGRAPHY_ENTITY_BYTES: usize = 1024 * 1024;
 
+/// Path and media type of a cover, and its bytes when within the limit.
+pub(crate) type KfxCover = (String, &'static str, Option<Arc<[u8]>>);
+
 /// What [`read_bibliography`] reads of a KFX book.
 pub(crate) struct KfxBibliography {
     pub(crate) title: String,
     pub(crate) metadata: Metadata,
-    /// Path and media type of the cover, and its bytes when within the limit.
-    pub(crate) cover: Option<(String, &'static str, Option<Vec<u8>>)>,
+    pub(crate) cover: Option<KfxCover>,
     /// `None` when the document data could not be read.
     pub(crate) vertical: Option<bool>,
     pub(crate) page_progression: Option<PageProgressionDirection>,
@@ -1776,8 +1804,11 @@ fn read_head<R: Read + Seek>(
             if envelope.drm || envelope.compressed {
                 return Ok(None);
             }
-            if let Ok(value) = parse_ion(&envelope.raw[envelope.header..]) {
-                facts.fixed_layout |= marks_fixed_layout(&value);
+            let ion = &envelope.raw[envelope.header..];
+            if may_mark_fixed_layout(ion) {
+                if let Ok(value) = parse_ion(ion) {
+                    facts.fixed_layout |= marks_fixed_layout(&value);
+                }
             }
         }
     }
@@ -1831,6 +1862,13 @@ const TYPES_WITHOUT_LAYOUT_MARK: [u64; 14] = [
     T_EXTERNAL_RESOURCE,
 ];
 
+/// Whether an entity of these Ion bytes may hold a mark of fixed layout. The
+/// marks are looked for in string values, which hold their UTF-8 bytes as
+/// written, so without `yj_` in the bytes there is no need to build the value.
+fn may_mark_fixed_layout(ion: &[u8]) -> bool {
+    ion.windows(3).any(|window| window == b"yj_")
+}
+
 /// Whether an entity of another type says the book is fixed layout.
 fn marks_fixed_layout(value: &Ion) -> bool {
     ion_contains_string(value, "yj_fixed_layout", 0)
@@ -1847,24 +1885,23 @@ fn holds_pdf(source: &dyn Source, index: &ContainerIndex, resources: &[Ion]) -> 
         .filter(|row| row.1 == T_BC_RAW_MEDIA)
         .map(|&(id, _, start, end)| (id, (start, end)))
         .collect();
-    let named: HashMap<u64, (Option<String>, Option<String>)> = resources
+    let named: HashMap<u64, (Option<&str>, Option<&str>)> = resources
         .iter()
         .filter_map(external_resource)
         .map(|(name, location, mime)| (name, (location, mime)))
         .collect();
     for (location, mime) in named.values() {
         let Some(&(start, end)) = location
-            .as_deref()
             .and_then(|location| ids.get(location))
             .and_then(|id| media.get(id))
         else {
             continue;
         };
-        if mime.as_deref() == Some("application/pdf") {
+        if *mime == Some("application/pdf") {
             return Ok(true);
         }
         let at = start + read_envelope(source, start, end, 64)?.header;
-        if source.read(at, end.min(at + 5))?.starts_with(b"%PDF-") {
+        if starts_with_pdf(source, at, end)? {
             return Ok(true);
         }
     }
@@ -1872,14 +1909,13 @@ fn holds_pdf(source: &dyn Source, index: &ContainerIndex, resources: &[Ion]) -> 
 }
 
 /// The cover the metadata names, when it can be found.
-#[allow(clippy::type_complexity)]
 fn bibliography_cover(
     source: &dyn Source,
     index: &ContainerIndex,
     facts: &KfxFacts,
     resources: &[Ion],
     max_cover_bytes: u64,
-) -> Result<Option<(String, &'static str, Option<Vec<u8>>)>> {
+) -> Result<Option<KfxCover>> {
     let ids = symbol_ids(&index.symbols);
     let Some(&name) = facts.cover_name.as_deref().and_then(|name| ids.get(name)) else {
         return Ok(None);
@@ -1892,7 +1928,7 @@ fn bibliography_cover(
     else {
         return Ok(None);
     };
-    let Some(&media_id) = ids.get(location.as_str()) else {
+    let Some(&media_id) = ids.get(location) else {
         return Ok(None);
     };
     let Some(&(_, _, start, end)) = index
@@ -1909,12 +1945,17 @@ fn bibliography_cover(
         return Ok(None);
     }
     let head = source.read(at, end.min(at + 16))?;
-    if head.starts_with(b"%PDF-") || mime.as_deref() == Some("application/pdf") {
+    if head.starts_with(b"%PDF-") || mime == Some("application/pdf") {
         return Ok(None);
     }
-    let path = image_path(&location, name, image_extension(mime.as_deref(), &head));
+    let path = image_path(location, name, image_extension(mime, &head));
     let bytes = if max_cover_bytes > 0 && size as u64 <= max_cover_bytes {
-        Some(source.read(at, end)?.into_owned())
+        // 画像と同じ大きさの確保は 1 回で、写しを作らない。
+        let mut bytes: Arc<[u8]> = std::iter::repeat_n(0, size).collect();
+        if let Some(buffer) = Arc::get_mut(&mut bytes) {
+            source.read_into(at, buffer)?;
+        }
+        Some(bytes)
     } else {
         None
     };
@@ -2090,7 +2131,8 @@ fn build_book(
             }
             T_EXTERNAL_RESOURCE => {
                 if let Some((name, location, mime)) = external_resource(&value) {
-                    resources.insert(name, (location, mime));
+                    let owned = |text: Option<&str>| text.map(str::to_string);
+                    resources.insert(name, (owned(location), owned(mime)));
                 }
             }
             _ => {
@@ -2137,9 +2179,7 @@ fn build_book(
             warnings.push(BookWarningKind::ResourceMissing, Some(location));
             continue;
         };
-        if media_head(source, media, 5)?.starts_with(b"%PDF-")
-            || mime.as_deref() == Some("application/pdf")
-        {
+        if media_is_pdf(source, media)? || mime.as_deref() == Some("application/pdf") {
             // Print Replica: the embedded PDF is the book.
             if pdf_candidate.is_none_or(|current| media.len() > current.len()) {
                 pdf_candidate = Some(media);
@@ -2956,7 +2996,11 @@ impl ChapterRender<'_> {
             self.element_chapter.entry(id).or_insert(self.chapter_index);
         }
         match child.field(F_TYPE).and_then(Ion::as_symbol) {
-            Some(SYM_IMAGE) => self.image(child, "", false),
+            Some(SYM_IMAGE) => {
+                let mut out = String::new();
+                self.image(child, "", false, &mut out);
+                out
+            }
             Some(SYM_TEXT) | Some(SYM_INLINE) | None => {
                 let class = self.attributes(child);
                 let text = self.text(child, depth);
@@ -2974,29 +3018,34 @@ impl ChapterRender<'_> {
         }
     }
 
-    /// An image item as `<img>`, wrapped in a paragraph with
-    /// the item's style class unless it is inline. Empty when
-    /// the resource is not in the book.
-    fn image(&mut self, item: &Ion, class: &str, block: bool) -> String {
+    /// Append an image item to `out` as `<img>`, wrapped in a
+    /// paragraph with the item's style class unless it is inline.
+    /// Nothing when the resource is not in the book.
+    fn image(&mut self, item: &Ion, class: &str, block: bool, out: &mut String) {
         let alt = item.field(F_ALT_TEXT).and_then(Ion::as_str).unwrap_or("");
         let Some(path) = item
             .field(F_RESOURCE_NAME)
             .and_then(Ion::as_symbol)
             .and_then(|name| self.resource_paths.get(&name))
         else {
-            return String::new();
+            return;
         };
-        let img = format!(
-            "<img src=\"{}\" alt=\"{}\"/>",
-            escape_html(chapter_relative(path)),
-            escape_html(alt)
-        );
-        self.images.push(path.clone());
         if block {
-            format!("<p{class}>{img}</p>")
-        } else {
-            img
+            out.push_str("<p");
+            out.push_str(class);
+            out.push('>');
         }
+        out.push_str("<img src=\"");
+        chapter_relative(path)
+            .chars()
+            .for_each(|c| push_escaped(out, c));
+        out.push_str("\" alt=\"");
+        alt.chars().for_each(|c| push_escaped(out, c));
+        out.push_str("\"/>");
+        if block {
+            out.push_str("</p>");
+        }
+        self.images.push(path.clone());
     }
 
     fn children(&mut self, item: &Ion, depth: usize, out: &mut String) {
@@ -3046,7 +3095,7 @@ impl ChapterRender<'_> {
         let typ = item.field(F_TYPE).and_then(Ion::as_symbol);
         let attrs = self.attributes(item);
         match typ {
-            Some(SYM_IMAGE) => out.push_str(&self.image(item, &attrs, true)),
+            Some(SYM_IMAGE) => self.image(item, &attrs, true, out),
             Some(SYM_LIST) => {
                 out.push_str(&format!("<ul{attrs}>"));
                 self.children(item, depth, out);

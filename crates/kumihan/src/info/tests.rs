@@ -694,3 +694,14 @@ fn the_reader_limit_is_not_below_the_format_limit() {
         assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{format:?}");
     }
 }
+
+#[cfg(any(feature = "epub", feature = "comic"))]
+#[test]
+fn cover_bytes_are_those_read_even_when_the_stated_size_is_wrong() {
+    let data: &[u8] = b"cover";
+    for stated in [0, 2, 5, 9] {
+        let read = read_sized(data, stated, 5);
+        assert_eq!(read.as_deref(), Some(data), "stated size {stated}");
+    }
+    assert!(read_sized(data, 2, 4).is_none());
+}
