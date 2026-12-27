@@ -17712,6 +17712,8 @@ pub(crate) struct A11yChapter {
     pub(crate) styles: Option<HiddenStyles>,
     /// シートの読み込みの上限で落とした規則があるか。
     pub(crate) rules_left_out: bool,
+    /// 読み手の設定がルビの読みを出すか。本だけで作る木では、いつも出す。
+    pub(crate) ruby_visible: bool,
 }
 
 pub(crate) fn chapter_for_a11y(
@@ -17737,6 +17739,7 @@ pub(crate) fn chapter_for_a11y(
             parsed: crate::html::parse_chapter_numbered(xhtml, chapter.href()),
             styles: None,
             rules_left_out,
+            ruby_visible: settings.ruby_visible,
         });
     }
     let parsed = crate::html::parse_chapter_numbered_for_screen(
@@ -17755,6 +17758,7 @@ pub(crate) fn chapter_for_a11y(
         parsed,
         styles,
         rules_left_out,
+        ruby_visible: settings.ruby_visible,
     })
 }
 
@@ -17802,18 +17806,29 @@ pub(crate) fn hidden_ranges_of(
     let mut ranges: Vec<TextRange> = Vec::new();
     for block in &blocks {
         let replaced = styles.replaces_children(&elems, block.elem);
+        let mut hide = |range: TextRange| match ranges.last_mut() {
+            Some(last) if range.start() <= last.end() => {
+                *last = TextRange::new(last.start(), last.end().max(range.end()));
+            }
+            _ => ranges.push(range),
+        };
         for (inline, range) in block.inline_ranges() {
             if range.is_empty() {
                 continue;
             }
-            if !(replaced || styles.shown(&elems, inline) != Shown::Yes) {
+            if replaced || styles.shown(&elems, inline) != Shown::Yes {
+                hide(range);
                 continue;
             }
-            match ranges.last_mut() {
-                Some(last) if range.start() <= last.end() => {
-                    *last = TextRange::new(last.start(), last.end().max(range.end()));
+            // ルビの親の字は、中の要素だけが隠れることがある。組版はその字を置かないので、同じに除く。
+            if !matches!(inline, Inline::Ruby { runs, .. } if !runs.base().is_empty()) {
+                continue;
+            }
+            for piece in inline.pieces(range) {
+                let Some(ctx) = piece.ctx else { continue };
+                if !piece.range.is_empty() && styles.element(&elems, ctx.elem) != Shown::Yes {
+                    hide(piece.range);
                 }
-                _ => ranges.push(range),
             }
         }
     }

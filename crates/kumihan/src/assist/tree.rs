@@ -15,7 +15,7 @@ use crate::html::{
     decode_entities, parse_chapter_numbered, place_in_grid, resolve_link, tag_qname, Block, ElemId,
     ElemRef, Inline, Lexer, ParsedChapter,
 };
-use crate::layout::{chapter_for_a11y, HiddenStyles, RunShared, Shown};
+use crate::layout::{chapter_for_a11y, A11yChapter, HiddenStyles, RunShared, Shown};
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
 use crate::speech::spoken_reading;
 use crate::{LayoutSettings, Limit, Result, RubyHandling};
@@ -413,6 +413,8 @@ struct Rare {
     label: Option<Box<str>>,
     link: Option<Box<str>>,
     reading: Option<Box<str>>,
+    /// 読みが画面に出ていない（`is_reading_hidden`）。
+    reading_hidden: bool,
     math_markup: Option<Box<str>>,
     media_source: Option<Box<str>>,
     elem: Option<ElemId>,
@@ -933,6 +935,14 @@ impl<'a> A11yNode<'a> {
         self.rare().and_then(|r| r.reading.as_deref())
     }
 
+    /// Whether the reading of a ruby node is not drawn: `ruby_visible` is off,
+    /// or every part of the reading is hidden by a style. The reading is kept
+    /// either way, and reading aloud still uses it. A tree built from the book
+    /// alone, without layout settings, always answers false.
+    pub fn is_reading_hidden(self) -> bool {
+        self.rare().is_some_and(|r| r.reading_hidden)
+    }
+
     /// The target of an audio or video element (its `src` attribute; `source` children are not
     /// chosen from).
     pub fn media_source(self) -> Option<&'a str> {
@@ -1278,6 +1288,8 @@ struct Builder<'b> {
     book: &'b Book,
     /// 表示の判定。本だけで作る木には無い。
     styles: Option<HiddenStyles>,
+    /// 読み手の設定がルビの読みを出すか。本だけで作る木では、いつも出す。
+    ruby_visible: bool,
     options: A11yOptions,
     /// 今のブロックの中身が `content` の指定で置き換わるか。
     replaced: bool,
@@ -1605,12 +1617,31 @@ impl Builder<'_> {
         }
     }
 
+    /// ルビの読みが画面に出るか。読みの区切りが 1 つでも出れば、出る。
+    fn reading_drawn(&mut self, inline: &Inline) -> bool {
+        if !self.ruby_visible {
+            return false;
+        }
+        let (Inline::Ruby { runs, .. }, Some(styles)) = (inline, self.styles.as_mut()) else {
+            return true;
+        };
+        let elems = &self.tree.parsed.elems;
+        let mut drawn = |elem| !self.replaced && styles.element(elems, elem) == Shown::Yes;
+        match runs.reading() {
+            Some(elem) => drawn(elem),
+            None if runs.rt().is_empty() => drawn(inline.elem()),
+            None => runs.rt().iter().any(|run| drawn(run.ctx.elem)),
+        }
+    }
+
     /// ルビの読みを持つ欄。
-    fn ruby_rare(&self, inline: &Inline, range: TextRange) -> Rare {
+    fn ruby_rare(&mut self, inline: &Inline, range: TextRange) -> Rare {
         let reading = ruby_reading_of(inline, self.tree.chapter_index, range)
             .map(|r| r.reading.into_boxed_str());
+        let reading_hidden = reading.is_some() && !self.reading_drawn(inline);
         Rare {
             reading,
+            reading_hidden,
             ..Rare::default()
         }
     }
@@ -2321,12 +2352,16 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Option<A11yTree>
     crate::book::guarded_default(|| {
         let chapter = book.chapter_ref(chapter_index)?;
         let parsed = parse_chapter_numbered(chapter.xhtml().ok()?, chapter.href());
+        let chapter = A11yChapter {
+            parsed,
+            styles: None,
+            rules_left_out: false,
+            ruby_visible: true,
+        };
         Some(build(
             book,
-            parsed,
+            chapter,
             chapter_index,
-            None,
-            false,
             &A11yOptions::default(),
             None,
         ))
@@ -2343,26 +2378,22 @@ pub(crate) fn tree_for_screen(
     links: &AnchorTable,
 ) -> Result<A11yTree> {
     let chapter = chapter_for_a11y(book, chapter_index, settings, shared)?;
-    Ok(build(
-        book,
-        chapter.parsed,
-        chapter_index,
-        chapter.styles,
-        chapter.rules_left_out,
-        options,
-        Some(links),
-    ))
+    Ok(build(book, chapter, chapter_index, options, Some(links)))
 }
 
 fn build(
     book: &Book,
-    mut parsed: ParsedChapter,
+    chapter: A11yChapter,
     chapter_index: usize,
-    styles: Option<HiddenStyles>,
-    rules_left_out: bool,
     options: &A11yOptions,
     links: Option<&AnchorTable>,
 ) -> A11yTree {
+    let A11yChapter {
+        mut parsed,
+        styles,
+        rules_left_out,
+        ruby_visible,
+    } = chapter;
     let book_language = book.language();
     let href = book
         .chapter_ref(chapter_index)
@@ -2421,6 +2452,7 @@ fn build(
         root_last_child: NONE,
         book,
         styles,
+        ruby_visible,
         options: options.clone(),
         replaced: false,
         links,
