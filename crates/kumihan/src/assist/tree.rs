@@ -3119,15 +3119,11 @@ mod tests {
 
     /// 組版の升目が木と合わない形（理由、本文）。木は HTML の表のとおりで、違いは組版の作り。
     /// 組版が直ったら、`table_cells_are_placed_as_the_layout_places_them` へ移す。
-    const LAYOUT_DIFFERS: [(&str, &str); 4] = [
+    const LAYOUT_DIFFERS: [(&str, &str); 3] = [
         (
             "入れ子の表: 組版は中の表で外の表を分ける",
             "<table><tr><td>a<table><tr><td>in</td></tr></table></td><td>b</td></tr>\
              <tr><td>c</td><td>d</td></tr></table>",
-        ),
-        (
-            "隣り合う表: 組版は続いた tr を 1 つの表にする",
-            "<table><tr><td>a</td></tr></table><table><tr><td>b</td><td>c</td></tr></table>",
         ),
         (
             "セルの中にブロックのある表: 組版は表として置かない",
@@ -3161,6 +3157,7 @@ mod tests {
             "<table><caption>c</caption><tr><td>a</td></tr></table>",
             "<table>\n <tr>\n  <td>a<br/>b</td>\n  <td>c</td>\n </tr>\n</table>",
             "<table><tr><td>a</td></tr><tr><td>b</td><td>c</td></tr></table>",
+            "<table><tr><td>a</td></tr></table><table><tr><td>b</td><td>c</td></tr></table>",
         ]
         .map(str::to_string)
         .to_vec();

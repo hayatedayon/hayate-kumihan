@@ -1207,6 +1207,35 @@ enum BoxFlow {
     Advance(f32),
 }
 
+/// 塊の区間に表の行があり、前の行と別の表なら、その行に印を付ける。内側の表と外側の表は、
+/// 今までどおり続けて 1 つの表にする。
+fn start_table(
+    segments: &mut [Segment],
+    previous: &mut Vec<ElemId>,
+    rows: &[ElemId],
+    path: &[&ElemRef],
+) {
+    let Some(first) = segments.iter_mut().find_map(|segment| match segment {
+        Segment::Text {
+            table_row: true,
+            table_start,
+            ..
+        } => Some(table_start),
+        _ => None,
+    }) else {
+        return;
+    };
+    let tables: Vec<ElemId> = path
+        .iter()
+        .zip(rows)
+        .filter(|(elem, _)| elem.tag == "table")
+        .map(|(_, &id)| id)
+        .collect();
+    let nested = tables.starts_with(previous) || previous.starts_with(&tables);
+    *first = !previous.is_empty() && !nested;
+    *previous = tables;
+}
+
 enum Segment {
     Text {
         items: Vec<Item>,
@@ -1219,6 +1248,8 @@ enum Segment {
         border: Option<LineBorder>,
         /// True for `<tr>` rows; consecutive rows form a table.
         table_row: bool,
+        /// この行から新しい表を始める（前の行と違う `table` の行）。
+        table_start: bool,
         /// `clear`: start below matching floats.
         clear: Clear,
         /// Multi-column spec from the nearest ancestor that sets it.
@@ -8488,6 +8519,8 @@ fn chapter_segments(
     let mut counter_applied: std::collections::HashSet<u32> = std::collections::HashSet::new();
     // Caption deferred for `caption-side: bottom`.
     let mut deferred_caption: Vec<Segment> = Vec::new();
+    // 直前の行を囲む `table` の要素（外から順）。
+    let mut row_tables: Vec<ElemId> = Vec::new();
     // 1 ページ目だけ要るときの、行を積む向きの長さの 2 倍と、そこまでに確かに積んだ長さ。
     let (page_w, page_h) = (settings.page_width, settings.page_height);
     let (line_len, page_extent) = if vertical {
@@ -9100,6 +9133,7 @@ fn chapter_segments(
                     background: block_background,
                     border: block_border,
                     table_row: block.tag == "tr",
+                    table_start: false,
                     clear: block_style.clear,
                     columns: if block_style.column_span_all {
                         None
@@ -11013,6 +11047,14 @@ fn chapter_segments(
             &mut segments,
             float_cx,
         );
+        if block.tag == "tr" {
+            start_table(
+                &mut segments[block_segments_start..],
+                &mut row_tables,
+                &block_rows,
+                &block_refs,
+            );
+        }
     }
     if let Some(boxes) = paper_boxes.as_mut() {
         for row in boxes.empty_before(elems.len(), elems) {
@@ -18276,7 +18318,7 @@ fn layout_chapters_inner(
             }
             continue;
         }
-        // Consecutive table rows form one table.
+        // Consecutive rows of one table form a table.
         if matches!(
             segment,
             Segment::Text {
@@ -18362,6 +18404,7 @@ fn layout_chapters_inner(
                     &segments[seg_idx],
                     Segment::Text {
                         table_row: true,
+                        table_start: false,
                         ..
                     }
                 )

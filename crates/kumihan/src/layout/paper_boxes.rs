@@ -181,6 +181,7 @@ pub(super) fn box_segment(chapter: usize, mark: OutOfFlow) -> Segment {
         background: None,
         border: None,
         table_row: false,
+        table_start: false,
         clear: Clear::None,
         columns: None,
         hanging: 0.0,

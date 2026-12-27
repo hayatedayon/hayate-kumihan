@@ -80,3 +80,23 @@ fn a_column_counts_the_space_between_scripts_and_the_indent() {
         );
     }
 }
+
+#[test]
+fn adjacent_tables_keep_their_own_columns() {
+    for vertical in [false, true] {
+        let alone = lay("<table><tr><td>p</td><td>q</td></tr></table>", "", vertical);
+        let glyphs = lay(
+            "<table><tr><td>abcdefgh</td><td>x</td></tr></table>\
+             <table><tr><td>p</td><td>q</td></tr></table>",
+            "",
+            vertical,
+        );
+        let gap = |g: &[Placed]| find(g, 'q').0 - find(g, 'p').0;
+        assert!(
+            (gap(&glyphs) - gap(&alone)).abs() < 1.0,
+            "後ろの表の列が前の表の列の幅になる: {} {}",
+            gap(&glyphs),
+            gap(&alone)
+        );
+    }
+}
