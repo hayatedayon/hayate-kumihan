@@ -201,9 +201,21 @@ fn a_mark_outside_a_reading_does_not_reach_the_line_before() {
         let page = lay(body, vertical);
         let before = across(find(&page, '一'), vertical).1;
         assert!(!marks(&page).is_empty());
-        // 行の下限は、圏点の前の空きを横組みの幅（1）で数える。縦組みは空きが 2 なので、1 だけ食い込む。
         for mark in marks(&page) {
-            assert!(across(mark, vertical).0 >= before - 1.5, "{vertical}");
+            assert!(across(mark, vertical).0 >= before - 0.5, "{vertical}");
+        }
+    }
+}
+
+#[test]
+fn a_mark_on_a_plain_letter_does_not_reach_the_line_before() {
+    for vertical in [false, true] {
+        let body = "<p style=\"line-height:1.2\">一一一<br/><span style=\"text-emphasis:filled\">漢</span></p>";
+        let page = lay(body, vertical);
+        let before = across(find(&page, '一'), vertical).1;
+        assert!(!marks(&page).is_empty());
+        for mark in marks(&page) {
+            assert!(across(mark, vertical).0 >= before - 0.5, "{vertical}");
         }
     }
 }

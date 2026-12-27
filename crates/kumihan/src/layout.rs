@@ -9592,7 +9592,11 @@ fn chapter_segments(
                 let wants_notes = (height_scale > 0.0 && block_style.line_height.is_some())
                     || (settings.line_pitch.is_some()
                         && settings.line_pitch_mode == LinePitchMode::Base);
-                let notes = if wants_notes { note_floor(items) } else { 0.0 };
+                let notes = if wants_notes {
+                    note_floor(items, vertical)
+                } else {
+                    0.0
+                };
                 segments.push(Segment::Text {
                     inline_heights: {
                         let seen = std::mem::take(&mut shaper.line_heights_seen);
@@ -13355,16 +13359,26 @@ impl BlockHeight {
     }
 }
 
+/// 字と圏点の間に空ける幅。
+fn mark_gap(vertical: bool) -> f32 {
+    if vertical {
+        2.0
+    } else {
+        1.0
+    }
+}
+
 /// ブロックのルビと傍点が要る行の高さ。親の字と、上下の注記の場所を足した物で、注記が無ければ 0。
 /// ルビのある行と無い行で間が変わらないように、ブロックの全部の行の下限にする。
-fn note_floor(items: &[Item]) -> f32 {
+fn note_floor(items: &[Item], vertical: bool) -> f32 {
+    let mark_gap = mark_gap(vertical);
     let (mut base, mut over, mut under) = (0.0f32, 0.0f32, 0.0f32);
     for item in items {
         // ずらさずに測るので、圏点の無い字は字の枠から出ない。
         if matches!(item, Item::Glyph(g) if g.emphasis().is_none()) {
             continue;
         }
-        item_extent(item, false, false, &mut |low, high, size| {
+        item_extent(item, false, false, mark_gap, &mut |low, high, size| {
             if high > size || low < 0.0 {
                 base = base.max(size);
                 over = over.max(high - size);
@@ -13452,12 +13466,17 @@ impl Strut {
 /// 項目の字・ルビの読み・圏点が占める範囲（下の端, 上の端, 親の字の大きさ）を渡す。横組みは
 /// 字の下の端、縦組みは行の中央が 0 で、行の頭の側（上、縦組みは右）が正。`shifted` なら
 /// `vertical-align` の上げ下げも数える。
-fn item_extent(item: &Item, vertical: bool, shifted: bool, reach: &mut dyn FnMut(f32, f32, f32)) {
+fn item_extent(
+    item: &Item,
+    vertical: bool,
+    shifted: bool,
+    mark_gap: f32,
+    reach: &mut dyn FnMut(f32, f32, f32),
+) {
     let span = |size: f32, shift: f32| {
         let low = if vertical { -size / 2.0 } else { 0.0 } + shift * size;
         (low, low + size)
     };
-    let mark_gap = if vertical { 2.0 } else { 1.0 };
     let letter = |g: &Glyph, shift: bool, reach: &mut dyn FnMut(f32, f32, f32)| {
         let size = g.font_size;
         let moved = if shift && shifted {
@@ -13669,10 +13688,16 @@ fn line_metrics(line: &Line, strut: Strut) -> LineMetrics {
         }
         floor = floor.max(item_heights(item, &mut letter));
         if !block.paper {
-            item_extent(item, strut.vertical, true, &mut |low, high, _| {
-                metrics.low = metrics.low.min(low);
-                metrics.high = metrics.high.max(high);
-            });
+            item_extent(
+                item,
+                strut.vertical,
+                true,
+                mark_gap(strut.vertical),
+                &mut |low, high, _| {
+                    metrics.low = metrics.low.min(low);
+                    metrics.high = metrics.high.max(high);
+                },
+            );
         }
     }
     if strut.vertical {
