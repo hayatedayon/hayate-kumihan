@@ -1765,6 +1765,33 @@ fn a_single_typeset_page_has_one_range() {
     assert_eq!(page.range_of(g), page.range());
 }
 
+/// 本文の後ろに始まる相対配置の要素の中の絶対配置の箱は、要素の始まる位置から置く。
+#[test]
+fn a_box_in_a_relative_element_after_text_is_placed_from_that_element() {
+    let layout = typeset(
+        "<style>body,p,div{margin:0;font-size:40px}</style>",
+        r#"<p>本</p><div style="position:relative"><p>前</p><div style="position:absolute;top:0;left:100px">注</div></div>"#,
+    );
+    let (before, note) = (glyph(&layout, '前'), glyph(&layout, '注'));
+    assert!((note.x - 100.0).abs() < 1.0, "{note:?}");
+    assert!((note.y - before.y).abs() < 1.0, "{note:?} {before:?}");
+}
+
+/// 縦書きでは、相対配置の要素の始まる右端から置く。
+#[test]
+fn a_box_in_a_relative_element_after_vertical_text_is_placed_from_that_element() {
+    let layout = typeset(
+        "<style>body{writing-mode:vertical-rl}body,p,div{margin:0;font-size:40px}</style>",
+        r#"<p>本</p><div style="position:relative"><p>前</p><div style="position:absolute;top:100px;right:0">注</div></div>"#,
+    );
+    let (before, note) = (glyph(&layout, '前'), glyph(&layout, '注'));
+    assert!((note.y - 100.0).abs() < 1.0, "{note:?}");
+    assert!(
+        (note.right() - before.right()).abs() < 1.0,
+        "{note:?} {before:?}"
+    );
+}
+
 /// 紙の版面は改ページしないので、紙より長い本文と float があっても、紙の分だけを組んで終わる。
 #[test]
 fn a_long_text_beside_a_float_ends_on_one_sheet() {

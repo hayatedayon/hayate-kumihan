@@ -1061,8 +1061,12 @@ struct OutOfFlow {
 /// 重なりの文脈か位置指定の箱 1 段の順位。`z-index` と、文書の中の順。
 type StackLevel = (i32, usize);
 
+/// 紙の流れの中の相対配置や `transform` を持つ要素の、始まりの位置（行を積む向きの紙の座標）。
+/// 要素の番号で引く。
+type FlowStarts = std::collections::HashMap<usize, f32>;
+
 /// 紙の版面の位置指定の箱が、区間ごとに写さずに分け合う祖先の並び。
-type Ancestors = std::rc::Rc<[std::rc::Rc<ComputedStyle>]>;
+type Ancestors = std::rc::Rc<[(ElemId, std::rc::Rc<ComputedStyle>)]>;
 
 /// `chain[..=k]` の箱の重なりの順の鍵。外から順に、重なりの文脈を作る要素（`z-index` が `auto` で
 /// ない位置指定、`fixed`・`sticky`、`transform`、1 未満の `opacity`、`filter`、`clip-path`、`mask`、
@@ -4742,6 +4746,7 @@ enum OutPart<'a> {
 
 /// `position: absolute`・`fixed` の要素を、流れを進めずに、ページを基準に置く。ページに収まらない
 /// ときは何も置かずに `None` を返すので、呼んだ側が流れの中に置く。置けたら章の番号を返す。
+#[allow(clippy::too_many_arguments)]
 fn lay_out_of_flow(
     page: &mut Page,
     group: &[Segment],
@@ -4750,10 +4755,11 @@ fn lay_out_of_flow(
     book: &Book,
     bg_cache: &mut ImageCache,
     shared: &RunShared,
+    starts: &FlowStarts,
 ) -> Option<(usize, f32, usize)> {
     // 基準を作る祖先があれば、その矩形の中の座標で組んでから、紙へ移して変形を掛ける。
     if !oof.ancestors.is_empty() {
-        let base = containing_base(&oof.ancestors, place)?;
+        let base = containing_base(&oof.ancestors, place, starts)?;
         let [top, right, bottom, left] = oof.style.inset;
         // 流れに沿って決まる位置は、流れに何も置いていない紙の頭でだけ分かる。
         let placed_by_inset = if place.vertical {
@@ -4801,7 +4807,7 @@ fn lay_out_of_flow(
             flow: oof.flow,
             stack: Default::default(),
         };
-        let placed = lay_out_of_flow(page, group, &own, &inner, book, bg_cache, shared)?;
+        let placed = lay_out_of_flow(page, group, &own, &inner, book, bg_cache, shared, starts)?;
         // 位置の指定が無い向きは、基準の箱でなく、親の中身の箱から置く。
         let dx = if left.is_none() && right.is_none() {
             base.flow.x
@@ -7389,8 +7395,9 @@ impl StyleCache {
     }
 }
 
-/// `chain[k]` の `position: absolute`・`fixed` が、ページではなく祖先の箱を基準にするか。祖先の
-/// 箱を基準に置くことはしていないので、そのような要素は流れの中に置く。`absolute` の基準になるのは
+/// `chain[k]` の `position: absolute`・`fixed` が、ページではなく祖先の箱を基準にするか。流し込みの
+/// 本は祖先の箱を基準に置かないので、そのような要素は流れの中に置く。紙の版面は、[`containing_base`]
+/// が祖先の箱を解けるときに、その箱を基準に置く。`absolute` の基準になるのは
 /// 位置指定か `transform` のある祖先、`fixed` の基準になるのは `transform` のある祖先。`html` と
 /// `body` の箱はほぼページなので数えない。
 fn placed_from_an_ancestor(
@@ -7411,6 +7418,7 @@ fn placed_from_an_ancestor(
 fn containing_ancestors(
     chain: &[(u32, std::rc::Rc<ComputedStyle>)],
     refs: &[&ElemRef],
+    rows: &[ElemId],
     k: usize,
     paper: bool,
 ) -> Option<Ancestors> {
@@ -7424,9 +7432,10 @@ fn containing_ancestors(
         chain
             .iter()
             .zip(refs)
+            .zip(rows)
             .take(k)
-            .filter(|(_, elem)| !matches!(&*elem.tag, "html" | "body"))
-            .map(|((_, st), _)| std::rc::Rc::clone(st))
+            .filter(|((_, elem), _)| !matches!(&*elem.tag, "html" | "body"))
+            .map(|(((_, st), _), &row)| (row, std::rc::Rc::clone(st)))
             .collect(),
     )
 }
@@ -7437,6 +7446,7 @@ fn containing_ancestors(
 fn out_of_flow_at(
     chain: &[(u32, std::rc::Rc<ComputedStyle>)],
     refs: &[&ElemRef],
+    rows: &[ElemId],
     paper: bool,
 ) -> Option<(usize, Ancestors)> {
     let positioned = |(_, st): &(u32, std::rc::Rc<ComputedStyle>)| {
@@ -7447,7 +7457,7 @@ fn out_of_flow_at(
     } else {
         chain.iter().position(positioned)?
     };
-    containing_ancestors(chain, refs, k, paper).map(|ancestors| (k, ancestors))
+    containing_ancestors(chain, refs, rows, k, paper).map(|ancestors| (k, ancestors))
 }
 
 /// 紙の版面で、段落の途中にある位置指定の行内の要素。中の字と画像は段落から抜いて、
@@ -7580,8 +7590,9 @@ type BoxTransform<'a> = (&'a ComputedStyle, (f32, f32, f32, f32));
 
 /// 祖先の位置と大きさを外から順に解く。CSS だけで決まらない辺を使う祖先があれば `None`。
 fn containing_base<'a>(
-    ancestors: &'a [std::rc::Rc<ComputedStyle>],
+    ancestors: &'a [(ElemId, std::rc::Rc<ComputedStyle>)],
     place: &PageBox,
+    starts: &FlowStarts,
 ) -> Option<Base<'a>> {
     let paper = Frame {
         x: 0.0,
@@ -7602,7 +7613,7 @@ fn containing_base<'a>(
         opacity: 1.0,
         transforms: Vec::new(),
     };
-    for st in ancestors {
+    for (row, st) in ancestors {
         let [top, right, bottom, left] = st.inset;
         let [pad_top, pad_right, pad_bottom, pad_left] = st.padding_sides;
         let [border_top, border_right, border_bottom, border_left] = st.border_widths;
@@ -7624,6 +7635,15 @@ fn containing_base<'a>(
                 size + pads + borders
             }
         };
+        // 本文の後ろに始まる流れの中の要素は、組んだときに控えた始まりの位置から置く。
+        let start = starts.get(&row.index()).copied().filter(|_| !absolute);
+        if let Some(start) = start {
+            if place.vertical {
+                base.flow.width = (place.geo.width - start - base.flow.x).max(0.0);
+            } else {
+                base.flow.y = start;
+            }
+        }
         let frame = if absolute { base.containing } else { base.flow };
         let margins_x = st.margin_left + st.margin_right;
         let explicit = st.width.map(|w| outer(w, pads_x, borders_x));
@@ -7686,7 +7706,7 @@ fn containing_base<'a>(
         };
         if st.position != Position::Static || !st.transform.is_empty() {
             base.containing = padding;
-            base.containing_anchored = anchored;
+            base.containing_anchored = anchored || start.is_some();
         }
         base.flow_anchored = anchored;
         base.flow = Frame {
@@ -8361,6 +8381,8 @@ fn chapter_segments(
     frames: &mut PageFrames,
     pitch: f32,
     height_scale: f32,
+    // 紙の版面の流れの中の要素と、その始まりの区間の番号。区間の順。
+    flow_marks: &mut Vec<(usize, ElemId)>,
 ) -> Vec<Segment> {
     let settings = run.settings;
     // 式の点の上限は章ごと。まとめて組んでも、章ごとに組んでも、同じ結果にする。
@@ -8444,6 +8466,7 @@ fn chapter_segments(
     let mut paper_boxes = run_shared
         .paper
         .then(|| paper_boxes::PaperBoxes::new(&blocks, elems));
+    let mut marked = std::collections::HashSet::new();
     // `row` の要素の箱を区間にする。`empty` は中身が無いか。
     let box_segment = |row: ElemId, empty: bool, cache: &mut StyleCache| {
         let element = elems.chain(row);
@@ -8538,6 +8561,19 @@ fn chapter_segments(
                 _ => true,
             });
         }
+        if run_shared.paper {
+            for (((_, st), elem), &row) in chain.iter().zip(&block_refs).zip(&block_rows) {
+                // 絶対配置の箱の中は、紙の流れの位置を持たない。
+                if matches!(st.position, Position::Absolute | Position::Fixed) {
+                    break;
+                }
+                let holds = matches!(st.position, Position::Relative | Position::Sticky)
+                    || !st.transform.is_empty();
+                if holds && !matches!(&*elem.tag, "html" | "body") && marked.insert(row) {
+                    flow_marks.push((segments.len(), row));
+                }
+            }
+        }
         if let Some(boxes) = paper_boxes.as_mut() {
             for row in boxes.empty_before(block.elem.index(), elems) {
                 if boxes.take(row) {
@@ -8545,7 +8581,7 @@ fn chapter_segments(
                 }
             }
             // 段落の区間が飾りを描く要素は、位置指定の箱と、いちばん内の飾りの要素。
-            let positioned = out_of_flow_at(&chain, &block_refs, true).map(|(k, _)| k);
+            let positioned = out_of_flow_at(&chain, &block_refs, &block_rows, true).map(|(k, _)| k);
             let boxed = chain.iter().rposition(|(_, st)| style_has_box(st));
             for (depth, &row) in block_rows.iter().enumerate() {
                 if boxes.take(row) && Some(depth) != positioned && Some(depth) != boxed {
@@ -8756,7 +8792,7 @@ fn chapter_segments(
         let mut block_radius = 0.0f32;
         let mut box_style_rc: Option<std::rc::Rc<ComputedStyle>> = None;
         let mut box_depth = None;
-        let out_of_flow_depth = out_of_flow_at(&chain, &block_refs, run_shared.paper);
+        let out_of_flow_depth = out_of_flow_at(&chain, &block_refs, &block_rows, run_shared.paper);
         for depth in 1..=block_len {
             // A rule draws its own border and background as the line.
             if block.tag == "hr" && depth == block_len {
@@ -9324,7 +9360,7 @@ fn chapter_segments(
                             if let Some(&at) = box_of_row.get(&rows[k]) {
                                 return Some(at);
                             }
-                            let ancestors = containing_ancestors(&styles, &refs, k, true)?;
+                            let ancestors = containing_ancestors(&styles, &refs, &rows, k, true)?;
                             box_of_row.insert(rows[k], inline_boxes.len());
                             let own = match styles[k].1.writing_mode {
                                 Some(ElementWritingMode::Other) | None => vertical,
@@ -10739,8 +10775,8 @@ fn chapter_segments(
                                     &refs,
                                 );
                                 let own = styles.len().checked_sub(1)?;
-                                containing_ancestors(&styles, &refs, own, run.shared.paper).map(
-                                    |ancestors| {
+                                containing_ancestors(&styles, &refs, &rows, own, run.shared.paper)
+                                    .map(|ancestors| {
                                         Box::new(OutOfFlow {
                                             elem: ctx.elem,
                                             style: img_style.clone(),
@@ -10754,8 +10790,7 @@ fn chapter_segments(
                                                 Default::default()
                                             },
                                         })
-                                    },
-                                )
+                                    })
                             }),
                         });
                     }
@@ -15321,49 +15356,62 @@ impl MultiColumn {
 /// of restarting — and re-balancing — at every block. Per-block
 /// alignment survives as [`Item::AlignChange`] markers. A block
 /// with `clear` or a table row breaks the run.
-fn merge_multicol_segments(segments: Vec<Segment>) -> Vec<Segment> {
+///
+/// `flow_marks` の区間の番号は、まとめた後の番号に直す。番号の区間は前とまとめない。
+fn merge_multicol_segments(
+    segments: Vec<Segment>,
+    flow_marks: &mut [(usize, ElemId)],
+) -> Vec<Segment> {
     let mut out: Vec<Segment> = Vec::with_capacity(segments.len());
-    for segment in segments {
-        let mergeable = match (&segment, out.last()) {
-            (
-                Segment::Text {
-                    chapter,
-                    background,
-                    border,
-                    table_row: false,
-                    clear: Clear::None,
-                    columns: Some(cols),
-                    hanging,
-                    trailing,
-                    container: None,
-                    writing_override: None,
-                    mark: None,
-                    box_style,
-                    ..
-                },
-                Some(Segment::Text {
-                    chapter: prev_chapter,
-                    background: prev_bg,
-                    border: prev_border,
-                    table_row: false,
-                    columns: Some(prev_cols),
-                    hanging: prev_hanging,
-                    trailing: prev_trailing,
-                    mark: None,
-                    box_style: prev_box,
-                    ..
-                }),
-            ) => {
-                chapter == prev_chapter
-                    && background == prev_bg
-                    && border == prev_border
-                    && cols == prev_cols
-                    && hanging == prev_hanging
-                    && trailing == prev_trailing
-                    && merged_box_keeps_transform(box_style.as_deref(), prev_box.as_deref())
-            }
-            _ => false,
-        };
+    let mut next = 0;
+    for (i, segment) in segments.into_iter().enumerate() {
+        let mut marked = false;
+        while flow_marks.get(next).is_some_and(|mark| mark.0 == i) {
+            flow_marks[next].0 = out.len();
+            next += 1;
+            marked = true;
+        }
+        let mergeable = !marked
+            && match (&segment, out.last()) {
+                (
+                    Segment::Text {
+                        chapter,
+                        background,
+                        border,
+                        table_row: false,
+                        clear: Clear::None,
+                        columns: Some(cols),
+                        hanging,
+                        trailing,
+                        container: None,
+                        writing_override: None,
+                        mark: None,
+                        box_style,
+                        ..
+                    },
+                    Some(Segment::Text {
+                        chapter: prev_chapter,
+                        background: prev_bg,
+                        border: prev_border,
+                        table_row: false,
+                        columns: Some(prev_cols),
+                        hanging: prev_hanging,
+                        trailing: prev_trailing,
+                        mark: None,
+                        box_style: prev_box,
+                        ..
+                    }),
+                ) => {
+                    chapter == prev_chapter
+                        && background == prev_bg
+                        && border == prev_border
+                        && cols == prev_cols
+                        && hanging == prev_hanging
+                        && trailing == prev_trailing
+                        && merged_box_keeps_transform(box_style.as_deref(), prev_box.as_deref())
+                }
+                _ => false,
+            };
         if mergeable {
             if let (
                 Segment::Text {
@@ -15408,6 +15456,9 @@ fn merge_multicol_segments(segments: Vec<Segment>) -> Vec<Segment> {
         } else {
             out.push(segment);
         }
+    }
+    for mark in &mut flow_marks[next..] {
+        mark.0 = out.len();
     }
     out
 }
@@ -17004,6 +17055,7 @@ fn layout_chapters_inner(
     let mut bg_cache = ImageCache::new(&run.state.reads, run.shared);
     let mut svg_fonts: SvgFontCache = None;
     let mut segments: Vec<Segment> = Vec::new();
+    let mut flow_marks = Vec::new();
     // 組版する章のアンカーはブロック解析と同時に得ておき、章内リンクの解決で再利用する。
     let mut anchors_cache: HashMap<usize, HashMap<String, usize>> = HashMap::new();
     // 章ごとのページの地の色。
@@ -17095,6 +17147,7 @@ fn layout_chapters_inner(
         if run.shared.paper {
             roots = sheet_roots(&blocks, &elems, active_sheet, &resolve_ctx);
         }
+        let (first_mark, offset) = (flow_marks.len(), segments.len());
         segments.extend(chapter_segments(
             &mut shaper,
             i,
@@ -17111,7 +17164,11 @@ fn layout_chapters_inner(
             &mut frames,
             pitch,
             height_scale,
+            &mut flow_marks,
         ));
+        for mark in &mut flow_marks[first_mark..] {
+            mark.0 += offset;
+        }
     }
 
     // 取り消されたら、後始末をせずに返す（途中の結果は呼んだ側が捨てる）。
@@ -17129,7 +17186,7 @@ fn layout_chapters_inner(
             }
         )
     }) {
-        merge_multicol_segments(segments)
+        merge_multicol_segments(segments, &mut flow_marks)
     } else {
         segments
     };
@@ -17256,6 +17313,8 @@ fn layout_chapters_inner(
     let mut flowing_until = 0usize;
     let first_only = run.shared.first_page_only;
     let mut placed_boxes: Vec<PlacedBox> = Vec::new();
+    let mut starts = FlowStarts::new();
+    let mut next_mark = 0;
     // 紙に流れから外して置いた箱の数。
     let mut sheet_boxes = 0usize;
     'segments: while seg_idx < segments.len()
@@ -17315,6 +17374,13 @@ fn layout_chapters_inner(
                 .note_cut(LayoutCeiling::DisplayItems(item_ceiling));
             break;
         }
+        while let Some(&(at, row)) = flow_marks.get(next_mark) {
+            if at > seg_idx {
+                break;
+            }
+            starts.insert(row.index(), cursor + margin);
+            next_mark += 1;
+        }
         let segment = &segments[seg_idx];
         seg_idx += 1;
         if seg_idx > flowing_until {
@@ -17353,6 +17419,7 @@ fn layout_chapters_inner(
                             book,
                             &mut bg_cache,
                             run.shared,
+                            &starts,
                         )
                     })
                     .flatten();

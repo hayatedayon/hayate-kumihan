@@ -139,7 +139,7 @@ pub(super) fn paper_box(
         return None;
     }
     let (style, ancestors, flow) = if absolute {
-        let ancestors = containing_ancestors(&chain[..=depth], &refs[..=depth], depth, true)?;
+        let ancestors = containing_ancestors(&chain[..=depth], &refs[..=depth], rows, depth, true)?;
         (std::rc::Rc::clone(st), ancestors, BoxFlow::Out)
     } else {
         // 流れの中の箱は、流れの今の位置に置く。`relative` のずらしは余白に足す。
