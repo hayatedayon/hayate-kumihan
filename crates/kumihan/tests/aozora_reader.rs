@@ -3,7 +3,9 @@
 //! 見本のどれも、このライブラリの変換の結果が Hayate Reader の変換の出力と 1 バイトずつ同じになること。
 #![cfg(feature = "aozora")]
 
-use hayate_kumihan::{open, Book, DisplayItem, Engine, LayoutSettings, WritingMode};
+use hayate_kumihan::{
+    open, Book, DisplayItem, Engine, LayoutSettings, LayoutWarningKind, WritingMode,
+};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::Read;
@@ -250,7 +252,15 @@ fn every_sample_can_be_typeset_vertically_and_horizontally() {
                 .unwrap()
                 .layout(&settings)
                 .unwrap();
-            assert!(laid.warnings.is_empty(), "{name}: {mode:?}: layout error");
+            // 見本にはテスト用の字体に無い字があるので、和文の字体が無い機械では、
+            // その字がどの字体にも無いという知らせだけは出る。
+            assert!(
+                laid.warnings
+                    .iter()
+                    .all(|w| w.kind == LayoutWarningKind::GlyphsMissing),
+                "{name}: {mode:?}: {:?}",
+                laid.warnings
+            );
             let pages = laid.pages;
             assert!(
                 !pages.is_empty() && pages.len() <= MAX_PAGES,

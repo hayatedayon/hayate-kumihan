@@ -9040,7 +9040,7 @@ mod coverage_tests {
     /// ほかの章は組まれる（以前は本全体が 0 ページになった）。
     #[test]
     fn a_chapter_that_cannot_be_laid_out_is_replaced_and_the_rest_is_kept() {
-        let mut book = book_with("<p>最初の章です。</p>", "");
+        let mut book = book_with("<p>一つ目の章です。</p>", "");
         for text in ["二つ目の章です。", "三つ目の章です。"] {
             book.chapters.push(ChapterPart {
                 href: format!("{text}.xhtml"),
@@ -9079,7 +9079,7 @@ mod coverage_tests {
             .layout(&settings)
             .unwrap();
         assert_eq!(again.pages.len(), 3);
-        assert!(page_text(&again.pages[..1]).contains("最初の章"));
+        assert!(page_text(&again.pages[..1]).contains("一つ目の章"));
         assert!(again.warnings.is_empty());
     }
 

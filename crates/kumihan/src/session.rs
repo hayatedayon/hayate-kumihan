@@ -2166,8 +2166,8 @@ mod tests {
             book.chapters.push(ChapterPart {
                 href: format!("c{i}.xhtml"),
                 xhtml: format!(
-                    "<html><body><p>{i} 番目の章の本文です。{}</p></body></html>",
-                    "章を順に組む。".repeat(120)
+                    "<html><body><p>{i} 回目の章の本文です。{}</p></body></html>",
+                    "章を次に組む。".repeat(120)
                 ),
                 linear: true,
                 ..Default::default()
@@ -5111,7 +5111,7 @@ mod tests {
             ),
             (
                 "border",
-                "<div class=\"b\">枠</div>".to_string(),
+                "<div class=\"b\">線</div>".to_string(),
                 format!(".b {{ border: 8px solid; border-image: url({raster}) 2 }}"),
             ),
             (
