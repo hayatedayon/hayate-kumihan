@@ -4,7 +4,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hayate_kumihan::{Book, Chapter, Engine, LayoutControl, LayoutSettings};
+use hayate_kumihan::{BookBuilder, Engine, LayoutControl, LayoutSettings};
 
 // No `unsafe` was added to the library itself: the `unsafe impl` below is a
 // test-only allocator that counts allocated bytes, and a test binary is not
@@ -71,15 +71,13 @@ const SERIF: &[u8] = include_bytes!("fonts/HayateTestSerif.ttf");
 
 #[test]
 fn paginate_keeps_less_in_memory_than_a_layout() {
-    let mut book = Book::default();
+    let mut book = BookBuilder::new();
     for i in 0..24 {
-        let mut chapter = Chapter::default();
-        chapter.href = format!("c{i}.xhtml");
         let body = "<p>これは章の本文の段落で、ページを何枚か使う長さにします。</p>".repeat(200);
-        chapter.xhtml = format!("<html><body>{body}</body></html>");
-        chapter.linear = true;
-        book.chapters.push(chapter);
+        let xhtml = format!("<html><body>{body}</body></html>");
+        book = book.chapter_html(format!("c{i}.xhtml"), xhtml);
     }
+    let book = book.build().unwrap();
     for threads in [1, 4] {
         let mut engine = Engine::builder()
             .system_fonts(false)

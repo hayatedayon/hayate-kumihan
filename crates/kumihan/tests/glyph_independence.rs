@@ -2,7 +2,7 @@
 //! 中身と設定と字体だけで決まる（先に組んだ別の章・別の本、章を並べて組む作業者の数、章だけの組み直しに
 //! よらない）ことを確かめる。字形を増やしすぎた整形の回数は、章ごとに数える。
 use hayate_kumihan::display::DisplayItem;
-use hayate_kumihan::{Book, Chapter, Engine, LayoutSettings};
+use hayate_kumihan::{Book, BookBuilder, Engine, LayoutSettings};
 
 const SERIF: &[u8] = include_bytes!("fonts/HayateTestSerif.ttf");
 const BOMB: &[u8] = include_bytes!("fonts/HayateTestBomb.ttf");
@@ -13,15 +13,12 @@ const MANY: &str = "<p>あ あ あ あ あ あ あ あ</p>";
 const PLAIN: &str = "<p>いうえ abc 吾輩 あ</p>";
 
 fn book_of(bodies: &[&str]) -> Book {
-    let mut book = Book::default();
+    let mut book = BookBuilder::new();
     for (i, body) in bodies.iter().enumerate() {
-        let mut chapter = Chapter::default();
-        chapter.href = format!("c{i}.xhtml");
-        chapter.xhtml = format!("<html><body>{body}</body></html>");
-        chapter.linear = true;
-        book.chapters.push(chapter);
+        let xhtml = format!("<html><body>{body}</body></html>");
+        book = book.chapter_html(format!("c{i}.xhtml"), xhtml);
     }
-    book
+    book.build().unwrap()
 }
 
 fn engine(threads: usize) -> (Engine, LayoutSettings) {

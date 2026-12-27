@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 
 use hayate_kumihan::book::chapter_plain_text;
-use hayate_kumihan::{Book, CharOffset};
+use hayate_kumihan::{Book, BookBuilder, CharOffset};
 
 include!("html-cases/cases.rs");
 
@@ -51,9 +51,10 @@ fn rows_for(book: &Book, len: usize) -> Vec<Row> {
 /// `html` と `body` を含む文書全体の XHTML を、そのまま章に入れた本。`Book::from_html` は本文だけを取り出して `html` と `body` を付け直すので、
 /// 文書全体の読み（XML 宣言・DOCTYPE・`html` と `body` の属性・`</body>` の後ろ）は、この作り方で試す。
 fn raw_book(xhtml: &str) -> Book {
-    let mut book = Book::from_html("<p>x</p>", "c.xhtml").expect("the stub chapter opens");
-    book.chapters[0].xhtml = xhtml.to_string();
-    book
+    BookBuilder::new()
+        .chapter_html("c.xhtml", xhtml)
+        .build()
+        .expect("the chapter builds")
 }
 
 /// 章ごとの入力。名前・今の値の注記・章の XHTML 全体・本。

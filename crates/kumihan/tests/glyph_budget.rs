@@ -7,7 +7,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use hayate_kumihan::display::DisplayItem;
-use hayate_kumihan::{Book, Chapter, Engine, LayoutSettings, LayoutWarningKind, Limit};
+use hayate_kumihan::{
+    Book, BookBuilder, Engine, LayoutSettings, LayoutWarningKind, Limit, WritingMode,
+};
 
 // No `unsafe` was added to the library itself: the `unsafe impl` below is a
 // test-only allocator that counts allocated bytes, and a test binary is not
@@ -77,26 +79,26 @@ const BANG: &[u8] = include_bytes!("fonts/HayateTestBang.ttf");
 
 /// 1 つの章の本を作る。
 fn book_of(body: &str, vertical: bool) -> Book {
-    let mut book = Book::default();
-    book.vertical = vertical;
-    let mut chapter = Chapter::default();
-    chapter.href = "c.xhtml".to_string();
-    chapter.xhtml = format!("<html><body>{body}</body></html>");
-    chapter.linear = true;
-    book.chapters.push(chapter);
-    book
+    let mode = if vertical {
+        WritingMode::Vertical
+    } else {
+        WritingMode::Horizontal
+    };
+    BookBuilder::new()
+        .writing_mode(mode)
+        .chapter_html("c.xhtml", format!("<html><body>{body}</body></html>"))
+        .build()
+        .unwrap()
 }
 
 /// 同じ章を `chapters` 回並べた本。
 fn book_of_chapters(body: &str, chapters: usize) -> Book {
-    let mut book = book_of(body, false);
-    let first = book.chapters[0].clone();
-    for i in 1..chapters {
-        let mut next = first.clone();
-        next.href = format!("c{i}.xhtml");
-        book.chapters.push(next);
+    let mut book = BookBuilder::new();
+    for i in 0..chapters {
+        let xhtml = format!("<html><body>{body}</body></html>");
+        book = book.chapter_html(format!("c{i}.xhtml"), xhtml);
     }
-    book
+    book.build().unwrap()
 }
 
 struct Measured {

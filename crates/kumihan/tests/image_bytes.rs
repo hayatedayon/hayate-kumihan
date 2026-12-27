@@ -3,7 +3,7 @@
 use hayate_kumihan::display::{DecodedImage, ImageHandle};
 use hayate_kumihan::ErrorKind;
 #[cfg(feature = "svg")]
-use hayate_kumihan::{Book, Chapter, DisplayItem, Engine, LayoutSettings};
+use hayate_kumihan::{BookBuilder, DisplayItem, Engine, LayoutSettings};
 use image::{ImageEncoder, Rgb, RgbImage};
 
 fn png(width: u32, height: u32) -> Vec<u8> {
@@ -34,15 +34,12 @@ fn turned_jpeg() -> Vec<u8> {
 /// holds `files`.
 #[cfg(feature = "svg")]
 fn placed(files: &[(&str, &[u8])], body: &str) -> Vec<ImageHandle> {
-    let mut book = Book::default();
+    let xhtml = format!("<html><body>{body}</body></html>");
+    let mut book = BookBuilder::new().chapter_html("OEBPS/chap1.xhtml", xhtml);
     for (name, bytes) in files {
-        book.insert_image(format!("OEBPS/{name}"), bytes.to_vec());
+        book = book.image(format!("OEBPS/{name}"), bytes.to_vec());
     }
-    let mut chapter = Chapter::default();
-    chapter.href = "OEBPS/chap1.xhtml".to_string();
-    chapter.xhtml = format!("<html><body>{body}</body></html>");
-    chapter.linear = true;
-    book.chapters = vec![chapter];
+    let book = book.build().unwrap();
     let pages = Engine::new()
         .session(book)
         .unwrap()

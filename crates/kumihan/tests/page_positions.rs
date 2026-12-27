@@ -7,7 +7,7 @@ use common::{epub_bytes, xhtml, EpubItem};
 use hayate_kumihan::{
     display::{GlyphRole, Transform},
     formats::Format,
-    Book, BookPosition, BookRange, Chapter, ChapterRange, CharOffset, Color, DisplayItem, Engine,
+    BookBuilder, BookPosition, BookRange, ChapterRange, CharOffset, Color, DisplayItem, Engine,
     GlyphPlacement, LayoutSettings, OpenOptions, Page, TextRange,
 };
 
@@ -422,15 +422,11 @@ fn a_glyph_of_a_turned_box_is_found_where_it_is_drawn() {
 
 #[test]
 fn a_range_over_two_chapters_covers_each_page_and_gives_the_whole_text() {
-    let mut first = Chapter::default();
-    first.linear = true;
-    first.xhtml = "<html><body><p>あいうえお</p></body></html>".to_string();
-    let mut second = Chapter::default();
-    second.linear = true;
-    second.xhtml = "<html><body><p>かきくけこ</p></body></html>".to_string();
-    let mut book = Book::default();
-    book.chapters.push(first);
-    book.chapters.push(second);
+    let book = BookBuilder::new()
+        .chapter_html("a.xhtml", "<html><body><p>あいうえお</p></body></html>")
+        .chapter_html("b.xhtml", "<html><body><p>かきくけこ</p></body></html>")
+        .build()
+        .unwrap();
     let at = |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset));
     let range = BookRange::new(at(0, 3), at(1, 2));
     assert_eq!(book.text_in(range), "えおかき");

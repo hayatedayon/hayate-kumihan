@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use std::time::Instant;
 
 use hayate_kumihan::display::DisplayItem;
-use hayate_kumihan::{Book, Chapter, Engine, Layout, LayoutSettings};
+use hayate_kumihan::{BookBuilder, Engine, Layout, LayoutSettings};
 use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
 
 /// `svg` を置いた章を組んで描く。図が置けて、組版も描画器も何も知らせなかったかを返す。
@@ -57,13 +57,14 @@ fn layout_of(svg: &str) -> Layout {
 }
 
 fn layout_with(svg: &str, content: &str) -> Layout {
-    let mut book = Book::default();
-    book.insert_image("OEBPS/a.svg".to_string(), svg.as_bytes().to_vec());
-    let mut chapter = Chapter::default();
-    chapter.href = "OEBPS/chap1.xhtml".to_string();
-    chapter.xhtml = format!("<html><body>{content}</body></html>");
-    chapter.linear = true;
-    book.chapters = vec![chapter];
+    let book = BookBuilder::new()
+        .image("OEBPS/a.svg", svg.as_bytes().to_vec())
+        .chapter_html(
+            "OEBPS/chap1.xhtml",
+            format!("<html><body>{content}</body></html>"),
+        )
+        .build()
+        .unwrap();
     let mut engine = Engine::new();
     let mut settings = LayoutSettings::default();
     settings.font_family = engine

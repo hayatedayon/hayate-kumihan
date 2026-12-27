@@ -1,7 +1,7 @@
 //! ブラウザなら出る章の字が、本文から消えないこと。
 
 use hayate_kumihan::book::chapter_plain_text;
-use hayate_kumihan::Book;
+use hayate_kumihan::{Book, BookBuilder};
 
 /// `body` の中身を読んだ本文。
 fn plain(body: &str) -> String {
@@ -117,10 +117,11 @@ fn a_less_than_that_starts_no_tag_is_text() {
         ("<p>a<", "a<"),
         ("<p>a < b <c", "a < b"),
     ] {
-        let book = Book::from_html("<p>x</p>", "c.xhtml").unwrap();
-        let mut chapter = book.chapters[0].clone();
-        chapter.xhtml = xhtml.into();
-        assert_eq!(chapter_plain_text(&chapter), expected, "{xhtml:?}");
+        let book = BookBuilder::new()
+            .chapter_html("c.xhtml", xhtml)
+            .build()
+            .unwrap();
+        assert_eq!(chapter_plain_text(&book.chapters[0]), expected, "{xhtml:?}");
     }
 }
 
@@ -139,9 +140,10 @@ fn text_after_the_last_tag_is_read_while_the_root_is_open() {
         ("<br/>junk", "\njunk"),
         ("<html><body><p>a</p>\n  ", "a"),
     ] {
-        let book = Book::from_html("<p>x</p>", "c.xhtml").unwrap();
-        let mut chapter = book.chapters[0].clone();
-        chapter.xhtml = xhtml.into();
-        assert_eq!(chapter_plain_text(&chapter), expected, "{xhtml:?}");
+        let book = BookBuilder::new()
+            .chapter_html("c.xhtml", xhtml)
+            .build()
+            .unwrap();
+        assert_eq!(chapter_plain_text(&book.chapters[0]), expected, "{xhtml:?}");
     }
 }

@@ -3,7 +3,7 @@
 
 use hayate_kumihan::cache::PaginationCache;
 use hayate_kumihan::{
-    Book, CancelToken, Chapter, DisplayItem, Engine, ErrorKind, LayoutSettings, LayoutWarningKind,
+    BookBuilder, CancelToken, DisplayItem, Engine, ErrorKind, LayoutSettings, LayoutWarningKind,
     Limit, Page,
 };
 use hayate_kumihan_render_tiny_skia::{
@@ -45,15 +45,12 @@ fn lay_out(
     images: &[(&str, Vec<u8>)],
     body: &str,
 ) -> (Vec<Page>, Vec<(LayoutWarningKind, String)>) {
-    let mut book = Book::default();
+    let xhtml = format!("<html><body>{body}</body></html>");
+    let mut book = BookBuilder::new().chapter_html("OEBPS/chap1.xhtml", xhtml);
     for (name, bytes) in images {
-        book.insert_image(format!("OEBPS/{name}"), bytes.clone());
+        book = book.image(format!("OEBPS/{name}"), bytes.clone());
     }
-    let mut chapter = Chapter::default();
-    chapter.href = "OEBPS/chap1.xhtml".to_string();
-    chapter.xhtml = format!("<html><body>{body}</body></html>");
-    chapter.linear = true;
-    book.chapters = vec![chapter];
+    let book = book.build().unwrap();
     let mut engine = Engine::new();
     let mut settings = LayoutSettings::default();
     settings.font_family = engine
@@ -371,13 +368,14 @@ fn a_damaged_mask_is_counted_and_the_box_is_drawn() {
 
 #[test]
 fn a_chapter_typeset_from_a_saved_pagination_warns_again() {
-    let mut book = Book::default();
-    book.insert_image("OEBPS/bad.png".to_string(), b"not an image".to_vec());
-    let mut chapter = Chapter::default();
-    chapter.href = "OEBPS/chap1.xhtml".to_string();
-    chapter.xhtml = "<html><body><p>a</p><img src=\"bad.png\"/></body></html>".to_string();
-    chapter.linear = true;
-    book.chapters = vec![chapter];
+    let book = BookBuilder::new()
+        .image("OEBPS/bad.png", b"not an image".to_vec())
+        .chapter_html(
+            "OEBPS/chap1.xhtml",
+            "<html><body><p>a</p><img src=\"bad.png\"/></body></html>",
+        )
+        .build()
+        .unwrap();
     let engine = Engine::new();
     let settings = LayoutSettings::default();
     let mut session = engine.session(book.clone()).unwrap();
@@ -1035,18 +1033,18 @@ fn preload_does_not_make_an_svg_of_which_nothing_is_shown() {
 
 #[test]
 fn preload_makes_the_image_a_picture_with_media_shows() {
-    let mut book = Book::default();
-    book.insert_image("OEBPS/light.png", noise_png(1));
-    // 暗い画面の絵は壊しておく。先読みが読もうとすれば、知らせに名前が出る。
-    book.insert_image("OEBPS/dark.png", cut_png(2));
-    let mut chapter = Chapter::default();
-    chapter.href = "OEBPS/chap1.xhtml".to_string();
-    chapter.xhtml = "<html><body><picture>\
+    let book = BookBuilder::new()
+        .image("OEBPS/light.png", noise_png(1))
+        // 暗い画面の絵は壊しておく。先読みが読もうとすれば、知らせに名前が出る。
+        .image("OEBPS/dark.png", cut_png(2))
+        .chapter_html(
+            "OEBPS/chap1.xhtml",
+            "<html><body><picture>\
         <source srcset=\"dark.png\" media=\"(prefers-color-scheme: dark)\"/>\
-        <img src=\"light.png\" alt=\"\"/></picture></body></html>"
-        .to_string();
-    chapter.linear = true;
-    book.chapters = vec![chapter];
+        <img src=\"light.png\" alt=\"\"/></picture></body></html>",
+        )
+        .build()
+        .unwrap();
     for (scheme, failed) in [
         (hayate_kumihan::ColorScheme::Light, None),
         (hayate_kumihan::ColorScheme::Dark, Some("OEBPS/dark.png")),

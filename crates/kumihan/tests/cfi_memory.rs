@@ -4,7 +4,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hayate_kumihan::{Book, BookPosition, Chapter, CharOffset};
+use hayate_kumihan::{Book, BookBuilder, BookPosition, ChapterSpec, CharOffset};
 
 // No `unsafe` was added to the library itself: the `unsafe impl` below is a
 // test-only allocator that counts allocations, and a test binary is not
@@ -34,17 +34,13 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOCATOR: Counting = Counting;
 
 fn book(chapters: usize) -> Book {
-    let mut book = Book::default();
+    let mut book = BookBuilder::new();
     for i in 0..chapters {
-        let mut chapter = Chapter::default();
-        chapter.href = format!("{i}.xhtml");
-        chapter.xhtml = "<html><head></head><body><p>本文です。</p></body></html>".to_string();
-        chapter.spine_index = i;
-        chapter.idref = Some(format!("item{i}"));
-        chapter.itemref_id = Some(format!("ref{i}"));
-        book.chapters.push(chapter);
+        let xhtml = "<html><head></head><body><p>本文です。</p></body></html>";
+        let chapter = ChapterSpec::new(format!("{i}.xhtml"), xhtml).with_idref(format!("item{i}"));
+        book = book.chapter(chapter);
     }
-    book
+    book.build().unwrap()
 }
 
 /// 最後の章の位置を CFI にして読み戻す間の、確保の回数。

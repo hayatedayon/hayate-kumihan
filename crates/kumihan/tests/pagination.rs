@@ -1,26 +1,24 @@
 //! `BookSession::paginate` と `Layout::pagination` の検査。`paginate` の境は、同じ設定の `layout` の
 //! ページの範囲の列と同じで、警告も同じ。
 use hayate_kumihan::{
-    Book, BookPosition, BookSession, CancelToken, Chapter, ChapterRange, CharOffset, Engine,
-    ErrorKind, LayoutControl, LayoutSettings, Pagination,
+    Book, BookBuilder, BookPosition, BookSession, CancelToken, ChapterRange, ChapterSpec,
+    CharOffset, Engine, ErrorKind, LayoutControl, LayoutSettings, Pagination,
 };
 
 const SERIF: &[u8] = include_bytes!("fonts/HayateTestSerif.ttf");
 
 /// 章ごとに長さの違う本。並列に組む大きさにする。
 fn book(chapters: usize) -> Book {
-    let mut book = Book::default();
+    let mut book = BookBuilder::new();
     for i in 0..chapters {
-        let mut chapter = Chapter::default();
-        chapter.href = format!("c{i}.xhtml");
         let body =
             "<p>これは章の本文の段落で、ページを何枚か使う長さにします。</p>".repeat(60 + i * 17);
-        chapter.xhtml = format!("<html><body><h1>章{i}</h1>{body}</body></html>");
+        let xhtml = format!("<html><body><h1>章{i}</h1>{body}</body></html>");
         // 3 つ目の章は、本の流れの外に置く。
-        chapter.linear = i != 2;
-        book.chapters.push(chapter);
+        let chapter = ChapterSpec::new(format!("c{i}.xhtml"), xhtml).with_linear(i != 2);
+        book = book.chapter(chapter);
     }
-    book
+    book.build().unwrap()
 }
 
 fn session(threads: usize, book: Book) -> (BookSession, LayoutSettings) {
@@ -79,7 +77,6 @@ fn paginate_counts_the_pages_a_layout_makes() {
 fn book_with_textless_pages() -> Book {
     let rule = "<div style=\"break-before: page; break-after: page\"><hr/></div>";
     let text = "<p>これは章の本文の段落で、ページを何枚か使う長さにします。</p>".repeat(40);
-    let mut book = Book::default();
     let bodies = [
         format!("{rule}{text}{rule}{text}"),
         format!("{text}{rule}{rule}{text}{rule}"),
@@ -87,14 +84,13 @@ fn book_with_textless_pages() -> Book {
         String::new(),
         text.clone(),
     ];
+    let mut book = BookBuilder::new();
     for (i, body) in bodies.into_iter().enumerate() {
-        let mut chapter = Chapter::default();
-        chapter.href = format!("c{i}.xhtml");
-        chapter.xhtml = format!("<html><body>{body}</body></html>");
-        chapter.linear = i != 4;
-        book.chapters.push(chapter);
+        let xhtml = format!("<html><body>{body}</body></html>");
+        let chapter = ChapterSpec::new(format!("c{i}.xhtml"), xhtml).with_linear(i != 4);
+        book = book.chapter(chapter);
     }
-    book
+    book.build().unwrap()
 }
 
 #[test]
@@ -177,7 +173,7 @@ fn paginate_reports_progress_and_can_be_cancelled() {
 
 #[test]
 fn paginate_fails_where_layout_fails() {
-    let (mut session, settings) = session(1, Book::default());
+    let (mut session, settings) = session(1, BookBuilder::new().build().unwrap());
     let error = session
         .paginate(&settings, LayoutControl::new())
         .unwrap_err();

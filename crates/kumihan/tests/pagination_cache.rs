@@ -3,23 +3,32 @@
 use hayate_kumihan::cache::{CacheError, PaginationCache, StaleReason};
 use hayate_kumihan::reading::page_labels;
 use hayate_kumihan::{
-    Book, BookPosition, Chapter, CharOffset, Color, Engine, Error, ErrorKind, LayoutControl,
-    LayoutSettings, NonLinear, TocEntry,
+    Book, BookBuilder, BookPosition, ChapterSpec, CharOffset, Color, Engine, Error, ErrorKind,
+    LayoutControl, LayoutSettings, NonLinear, TocItem,
 };
 
 const SERIF: &[u8] = include_bytes!("fonts/HayateTestSerif.ttf");
 
 /// 4 章の本。2 番目は字が無く、3 番目は本の流れの外にある。
 fn book() -> Book {
-    let mut book = Book::default();
-    for i in 0..4 {
-        let mut chapter = Chapter::default();
-        chapter.href = format!("c{i}.xhtml");
-        let body = "<p>これは章の本文の段落で、ページを何枚か使う長さにします。</p>"
-            .repeat(if i == 1 { 0 } else { 20 + i * 7 });
-        chapter.xhtml = format!("<html><body>{body}</body></html>");
-        chapter.linear = i != 2;
-        book.chapters.push(chapter);
+    builder(4).build().unwrap()
+}
+
+/// [`book`] の初めの `chapters` 章を持つ本の作り手。
+fn builder(chapters: usize) -> BookBuilder {
+    let mut book = BookBuilder::new();
+    for i in 0..chapters {
+        let mut body: String = (0..if i == 1 { 0 } else { 20 + i * 7 })
+            .map(|p| {
+                format!(
+                    "<p id=\"p{p}\">これは章の本文の段落で、ページを何枚か使う長さにします。</p>"
+                )
+            })
+            .collect();
+        body.insert_str(0, "<div id=\"top\"></div>");
+        let xhtml = format!("<html><body>{body}</body></html>");
+        let chapter = ChapterSpec::new(format!("c{i}.xhtml"), xhtml).with_linear(i != 2);
+        book = book.chapter(chapter);
     }
     book
 }
@@ -93,14 +102,16 @@ fn a_cache_finds_the_page_and_the_progress_that_the_pages_give() {
 #[test]
 fn a_cache_gives_the_page_labels_of_the_pages() {
     let (engine, settings) = engine();
-    let mut book = book();
-    for (chapter, offset, label) in [(0, 40, "iv"), (3, 0, "12"), (3, 200, "20")] {
-        let mut entry = TocEntry::default();
-        entry.label = label.to_string();
-        entry.chapter_index = Some(chapter);
-        entry.char_offset = Some(CharOffset::new(offset));
-        book.page_list.push(entry);
+    let mut book = builder(4);
+    for (target, label) in [
+        ("c0.xhtml#p1", "iv"),
+        ("c3.xhtml#top", "12"),
+        ("c3.xhtml#p6", "20"),
+    ] {
+        book = book.page_list_entry(TocItem::new(label, target));
     }
+    let book = book.build().unwrap();
+    assert!(book.warnings().is_empty());
     let layout = engine
         .session(book.clone())
         .unwrap()
@@ -146,8 +157,7 @@ fn a_cache_is_not_made_from_part_of_a_book() {
 #[test]
 fn a_layout_of_one_chapter_goes_to_a_builder_even_when_it_is_the_only_chapter() {
     let (engine, settings) = engine();
-    let mut book = book();
-    book.chapters.truncate(1);
+    let book = builder(1).build().unwrap();
     let layout = engine
         .session(book.clone())
         .unwrap()

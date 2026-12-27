@@ -1,7 +1,7 @@
 //! A window has the same pixels as that part of the whole page.
 
 use hayate_kumihan::{
-    Book, Chapter, Color, Engine, ErrorKind, LayoutSettings, Page, Rect, RectPlacement,
+    BookBuilder, Color, Engine, ErrorKind, LayoutSettings, Page, Rect, RectPlacement,
 };
 use hayate_kumihan_render_tiny_skia::{PixelRect, RenderOptions, Rendered, Renderer};
 
@@ -207,15 +207,12 @@ fn block(random: &mut Random, depth: u32) -> String {
 fn pages(seed: u64) -> (Engine, Vec<Page>) {
     let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let body: String = (0..12).map(|_| block(&mut random, 0)).collect();
-    let mut book = Book::default();
+    let xhtml = format!("<html><body>{body}</body></html>");
+    let mut book = BookBuilder::new().chapter_html("OEBPS/chap1.xhtml", xhtml);
     for i in 0..3 {
-        book.insert_image(format!("OEBPS/p{i}.png"), image_png(&mut random));
+        book = book.image(format!("OEBPS/p{i}.png"), image_png(&mut random));
     }
-    let mut chapter = Chapter::default();
-    chapter.href = "OEBPS/chap1.xhtml".to_string();
-    chapter.xhtml = format!("<html><body>{body}</body></html>");
-    chapter.linear = true;
-    book.chapters = vec![chapter];
+    let book = book.build().unwrap();
     let (engine, mut settings) = engine_and_settings();
     settings.page_width = 360.0;
     settings.page_height = 520.0;
@@ -362,12 +359,10 @@ fn a_small_window_of_far_reaching_effects_is_that_part_of_the_page() {
         )
     })
     .collect();
-    let mut chapter = Chapter::default();
-    chapter.href = "chap1.xhtml".to_string();
-    chapter.xhtml = format!("<html><body>{boxes}</body></html>");
-    chapter.linear = true;
-    let mut book = Book::default();
-    book.chapters = vec![chapter];
+    let book = BookBuilder::new()
+        .chapter_html("chap1.xhtml", format!("<html><body>{boxes}</body></html>"))
+        .build()
+        .unwrap();
     let (engine, mut settings) = engine_and_settings();
     settings.page_width = 360.0;
     settings.page_height = 520.0;
@@ -405,9 +400,6 @@ fn a_small_window_of_far_reaching_effects_is_that_part_of_the_page() {
 #[test]
 fn a_page_longer_than_a_pixmap_is_drawn_in_windows() {
     let scroll = |paragraphs: usize| {
-        let mut chapter = Chapter::default();
-        chapter.href = "chap1.xhtml".to_string();
-        chapter.linear = true;
         let body: String = (0..paragraphs)
             .map(|i| match i % 5 {
                 0 => {
@@ -419,9 +411,10 @@ fn a_page_longer_than_a_pixmap_is_drawn_in_windows() {
                 _ => "<p>本の字の行。</p>",
             })
             .collect();
-        chapter.xhtml = format!("<html><body>{body}</body></html>");
-        let mut book = Book::default();
-        book.chapters = vec![chapter];
+        let book = BookBuilder::new()
+            .chapter_html("chap1.xhtml", format!("<html><body>{body}</body></html>"))
+            .build()
+            .unwrap();
         let (engine, mut settings) = engine_and_settings();
         settings.page_width = 300.0;
         settings.page_height = 600.0;
@@ -671,12 +664,10 @@ fn paint_bounds_is_not_narrower_than_what_is_drawn() {
 /// One chapter of horizontal text on a narrow page, laid out as pages or,
 /// with `flow`, as one long page.
 fn boxes_page(body: &str, flow: bool) -> Page {
-    let mut chapter = Chapter::default();
-    chapter.href = "chap1.xhtml".to_string();
-    chapter.linear = true;
-    chapter.xhtml = format!("<html><body>{body}</body></html>");
-    let mut book = Book::default();
-    book.chapters = vec![chapter];
+    let book = BookBuilder::new()
+        .chapter_html("chap1.xhtml", format!("<html><body>{body}</body></html>"))
+        .build()
+        .unwrap();
     let (engine, mut settings) = engine_and_settings();
     settings.page_width = 300.0;
     settings.page_height = 600.0;
@@ -834,12 +825,10 @@ fn overlapping_windows_of_a_page_longer_than_a_pixmap_agree() {
 #[test]
 fn what_is_left_out_is_counted() {
     let page = |xhtml: &str, font_size: f32| {
-        let mut book = Book::default();
-        let mut chapter = Chapter::default();
-        chapter.href = "chap1.xhtml".to_string();
-        chapter.linear = true;
-        chapter.xhtml = format!("<html><body>{xhtml}</body></html>");
-        book.chapters = vec![chapter];
+        let book = BookBuilder::new()
+            .chapter_html("chap1.xhtml", format!("<html><body>{xhtml}</body></html>"))
+            .build()
+            .unwrap();
         let (engine, mut settings) = engine_and_settings();
         settings.font_size = font_size;
         engine

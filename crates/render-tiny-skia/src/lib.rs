@@ -2535,20 +2535,21 @@ mod tests {
     }
 
     fn vertical_page_with(font: &[u8], body: &str) -> (hayate_kumihan::Engine, Page) {
-        use hayate_kumihan::{Book, Chapter, Engine, LayoutSettings};
+        use hayate_kumihan::{BookBuilder, Engine, LayoutSettings, WritingMode};
         let mut engine = Engine::builder().max_layout_threads(1).build();
         let family = engine
             .load_user_font_bytes(font)
             .expect("test font")
             .families
             .remove(0);
-        let mut chapter = Chapter::default();
-        chapter.href = "OEBPS/chap1.xhtml".to_string();
-        chapter.xhtml = format!("<html><body><p>{body}</p></body></html>");
-        chapter.linear = true;
-        let mut book = Book::default();
-        book.chapters = vec![chapter];
-        book.vertical = true;
+        let book = BookBuilder::new()
+            .writing_mode(WritingMode::Vertical)
+            .chapter_html(
+                "OEBPS/chap1.xhtml",
+                format!("<html><body><p>{body}</p></body></html>"),
+            )
+            .build()
+            .unwrap();
         let mut settings = LayoutSettings::default();
         settings.page_width = 400.0;
         settings.page_height = 600.0;
@@ -2929,7 +2930,7 @@ mod tests {
     /// 長さ（`css` の `{}` に `factor` 倍の px を入れる）を同じ倍にして、倍率 `factor` で描いた絵と
     /// 比べる相手を作る。
     fn page_scaled_by(body: &str, factor: f32) -> (hayate_kumihan::Engine, Page) {
-        use hayate_kumihan::{Book, Chapter, Engine, LayoutSettings};
+        use hayate_kumihan::{BookBuilder, Engine, LayoutSettings, WritingMode};
         let mut engine = Engine::builder().max_layout_threads(1).build();
         let family = engine
             .load_user_font_bytes(include_bytes!(
@@ -2938,13 +2939,14 @@ mod tests {
             .expect("test font")
             .families
             .remove(0);
-        let mut chapter = Chapter::default();
-        chapter.href = "OEBPS/chap1.xhtml".to_string();
-        chapter.xhtml = format!("<html><body>{body}</body></html>");
-        chapter.linear = true;
-        let mut book = Book::default();
-        book.chapters = vec![chapter];
-        book.vertical = true;
+        let book = BookBuilder::new()
+            .writing_mode(WritingMode::Vertical)
+            .chapter_html(
+                "OEBPS/chap1.xhtml",
+                format!("<html><body>{body}</body></html>"),
+            )
+            .build()
+            .unwrap();
         let mut settings = LayoutSettings::default();
         settings.page_width = 400.0 * factor;
         settings.page_height = 600.0 * factor;
@@ -3359,18 +3361,17 @@ mod tests {
 
     /// 黒 1 色の画像を 1 つ組み、その配置（`ImagePlacement`）を取り出す。
     fn black_image_placement() -> hayate_kumihan::ImagePlacement {
-        use hayate_kumihan::{Book, Chapter};
+        use hayate_kumihan::BookBuilder;
         let mut pixmap = tiny_skia::Pixmap::new(8, 8).unwrap();
         pixmap.fill(tiny_skia::Color::BLACK);
-        let mut book = Book::default();
-        book.insert_image("OEBPS/black.png", pixmap.encode_png().unwrap());
-        let mut chapter = Chapter::default();
-        chapter.href = "OEBPS/chap1.xhtml".to_string();
-        chapter.xhtml =
-            "<html><body><p><img src=\"black.png\" style=\"width:40px;height:40px\"/></p></body></html>"
-                .to_string();
-        chapter.linear = true;
-        book.chapters = vec![chapter];
+        let book = BookBuilder::new()
+            .image("OEBPS/black.png", pixmap.encode_png().unwrap())
+            .chapter_html(
+                "OEBPS/chap1.xhtml",
+                "<html><body><p><img src=\"black.png\" style=\"width:40px;height:40px\"/></p></body></html>",
+            )
+            .build()
+            .unwrap();
         let (engine, mut settings) = engine_and_settings();
         settings.page_width = 400.0;
         settings.page_height = 600.0;

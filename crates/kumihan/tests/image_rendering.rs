@@ -1,7 +1,7 @@
 //! The CSS `image-rendering` of an element reaches the images it places.
 
 use hayate_kumihan::display::{ImagePlacement, ImageRendering};
-use hayate_kumihan::{Book, Chapter, DisplayItem, Engine, LayoutSettings};
+use hayate_kumihan::{BookBuilder, DisplayItem, Engine, LayoutSettings};
 use image::{ImageEncoder, RgbImage};
 
 fn png() -> Vec<u8> {
@@ -15,13 +15,14 @@ fn png() -> Vec<u8> {
 
 /// The images a chapter with `body` places.
 fn placed(body: &str) -> Vec<ImagePlacement> {
-    let mut book = Book::default();
-    book.insert_image("OEBPS/a.png".to_string(), png());
-    let mut chapter = Chapter::default();
-    chapter.href = "OEBPS/chap1.xhtml".to_string();
-    chapter.xhtml = format!("<html><body>{body}</body></html>");
-    chapter.linear = true;
-    book.chapters = vec![chapter];
+    let book = BookBuilder::new()
+        .image("OEBPS/a.png", png())
+        .chapter_html(
+            "OEBPS/chap1.xhtml",
+            format!("<html><body>{body}</body></html>"),
+        )
+        .build()
+        .unwrap();
     let pages = Engine::new()
         .session(book)
         .unwrap()

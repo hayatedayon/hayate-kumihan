@@ -7,9 +7,10 @@
 
 use hayate_kumihan::fixed_layout::FixedSpreadOptions;
 use hayate_kumihan::{
-    Book, BookPosition, BookSession, Chapter, ChapterRange, CharOffset, Color, DisplayItem, Engine,
-    EngineBuilder, EngineStats, Error, ErrorKind, FontData, Fonts, Format, Highlight, ImageHandle,
-    Layout, LayoutSettings, LayoutWarning, OpenOptions, Page, PageLayout, SearchOptions, TextRange,
+    Book, BookBuilder, BookPosition, BookSession, ChapterRange, CharOffset, Color, DisplayItem,
+    Engine, EngineBuilder, EngineStats, Error, ErrorKind, FontData, Fonts, Format, Highlight,
+    ImageHandle, Layout, LayoutSettings, LayoutWarning, OpenOptions, Page, PageLayout,
+    SearchOptions, TextRange,
 };
 
 #[test]
@@ -43,11 +44,11 @@ fn output_types_a_test_needs_to_build_have_a_way() {
     assert_eq!(page.range().chapter_index(), 2);
     assert!(page.items().is_empty());
 
-    let mut book = Book::default();
-    book.title = "t".to_string();
-    let mut chapter = Chapter::default();
-    chapter.xhtml = "<p>x</p>".to_string();
-    book.chapters.push(chapter);
+    let book = BookBuilder::new()
+        .title("t")
+        .chapter_html("c.xhtml", "<p>x</p>")
+        .build()
+        .unwrap();
     assert_eq!(book.chapters.len(), 1);
 }
 
@@ -138,11 +139,10 @@ fn an_engine_without_system_fonts_has_no_fonts_until_one_is_loaded() {
         .system_fonts(false)
         .max_layout_threads(1)
         .build();
-    let mut book = Book::default();
-    let mut chapter = Chapter::default();
-    chapter.xhtml = "<p>text</p>".to_string();
-    chapter.linear = true;
-    book.chapters.push(chapter);
+    let book = BookBuilder::new()
+        .chapter_html("c.xhtml", "<p>text</p>")
+        .build()
+        .unwrap();
     let error = engine
         .session(book.clone())
         .unwrap()
@@ -185,11 +185,10 @@ fn a_session_takes_a_book_or_a_shared_book_and_returns_warnings_next_to_the_page
     let mut settings = LayoutSettings::default();
     settings.font_family = loaded.families[0].clone();
 
-    let mut book = Book::default();
-    let mut chapter = Chapter::default();
-    chapter.xhtml = "<p>text</p>".to_string();
-    chapter.linear = true;
-    book.chapters.push(chapter);
+    let book = BookBuilder::new()
+        .chapter_html("c.xhtml", "<p>text</p>")
+        .build()
+        .unwrap();
     let shared = Arc::new(book);
 
     let mut owned = engine.session(shared.as_ref().clone()).unwrap();
