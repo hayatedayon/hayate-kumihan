@@ -1627,6 +1627,16 @@ fn continuation_lines_align_to_the_first_relation() {
     assert!(lines.len() >= 3, "{:?}", rows(&pages));
     assert!(lines[1..].iter().any(|l| l.2 == '='), "{:?}", rows(&pages));
     assert!(lines[1..].iter().any(|l| l.2 == '+'), "{:?}", rows(&pages));
+    // 続きの行は行ごとに中央へ寄せず、同じ位置から始める。
+    let plus: Vec<f32> = lines[1..]
+        .iter()
+        .filter(|l| l.2 == '+')
+        .map(|l| l.1)
+        .collect();
+    assert!(
+        plus.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01),
+        "{plus:?}"
+    );
     for &(_, x, c) in &lines[1..] {
         match c {
             '=' => assert!((x - first.x).abs() < 1.0, "{x} {} {lines:?}", first.x),
