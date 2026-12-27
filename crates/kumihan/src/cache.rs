@@ -569,6 +569,8 @@ impl PaginationCache {
     /// by one with a space after the marker, pictures began to follow `text-align`, only
     /// paragraphs began to take the default first-line indent, and HTML attributes such as
     /// `align` and the size of an image began to be read,
+    /// when the space a float takes began to be a range of positions that ends with its
+    /// page,
     /// and when the fonts of a book entered the book key.
     pub const FORMAT: u32 = 13;
 

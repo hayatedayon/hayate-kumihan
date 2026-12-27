@@ -14462,11 +14462,13 @@ struct ActiveTextFloat {
     /// まだ置いていない float の箱。後ろの箱の 1 行目を組むときに置く。
     pending: Option<Vec<TextFloatPart>>,
     span: usize,
-    /// float を置いたページの番号と、float の箱の終わり（`cursor` の値）、置いたときの行の番号。
+    /// float を置いたページの番号と、float の箱の終わり（`cursor` の値）。
     page_idx: usize,
     bottom: f32,
-    line_no0: usize,
 }
+
+/// float の占める範囲と行の上端を比べるときの、位置の和の誤差の許し。
+const FLOAT_EPS: f32 = 0.5;
 
 /// ブロックの背景と枠の表示項目。`rect` は（左, 上, 右, 下）。
 fn block_box_items(
@@ -14827,20 +14829,20 @@ fn layout_chapters_inner(
     }
     fit_page!();
 
-    // Active floats: each covers a range of line numbers on the
-    // current page and shortens/offsets those lines. A new float
-    // queues after existing ones, except a horizontal float on the
-    // opposite side, which shares the same rows.
+    // Active floats: each covers a range of positions along the line
+    // stacking axis of the current page, and shortens/offsets the lines
+    // whose top is in it. A new float queues after existing ones, except
+    // a horizontal float on the opposite side, which shares the range.
     struct FloatState {
-        start_line: usize,
-        span: usize,
+        /// 占める範囲（行の積む向きの、本文の頭からの位置。`cursor` と同じ物差し）。
+        start: f32,
+        end: f32,
         /// Vertical: image height + gap (text starts below it).
         /// Horizontal: image width + gap (text narrows by it).
         offset: f32,
         side: Float,
     }
     let mut floats: Vec<FloatState> = Vec::new();
-    let mut line_no = 0usize;
     // 文字のブロックの float: 並べている組と、並べるのをやめた組。
     let mut text_float: Option<ActiveTextFloat> = None;
     let mut rejected_text_float: Option<u32> = None;
@@ -14867,6 +14869,8 @@ fn layout_chapters_inner(
         macro_rules! new_page {
             () => {{
                 push_page(&mut pages, &mut page, &mut cursor, settings);
+                // float は置いたページにだけある。位置は次のページで 0 から数え直す。
+                floats.clear();
                 while counted_pages < pages.len() {
                     let done = &pages[counted_pages];
                     finished_items += done.items.len() + done.lines.len();
@@ -15120,7 +15124,6 @@ fn layout_chapters_inner(
                         && band_end - cross_shift > avail + 0.5
                         && band_end - cross_shift <= cross_full + 0.5
                     {
-                        line_no = 0;
                         new_page!();
                         continue;
                     }
@@ -15298,13 +15301,11 @@ fn layout_chapters_inner(
                         }
                     }
                     cursor += here_end - cross_shift;
-                    line_no += ((here_end - cross_shift) / pitch).ceil() as usize;
                     if rest.is_empty() {
                         break;
                     }
                     cross_shift = here_end;
                     remaining = rest;
-                    line_no = 0;
                     new_page!();
                 }
                 let _ = total_cross;
@@ -15332,7 +15333,6 @@ fn layout_chapters_inner(
                 // height (or full height on a fresh page).
                 let avail_h = text_h - cursor;
                 let col_len = if avail_h < pitch * 4.0 && cursor > 0.0 {
-                    line_no = 0;
                     new_page!();
                     text_h
                 } else {
@@ -15352,7 +15352,6 @@ fn layout_chapters_inner(
                 let per_page = (((text_w - cs - ce) / pitch) as usize).max(1);
                 for (n, part) in lines.chunks(per_page).enumerate() {
                     if n > 0 {
-                        line_no = 0;
                         new_page!();
                     }
                     let box_w = (part.len() as f32 * pitch + cs + ce).min(text_w);
@@ -15406,7 +15405,6 @@ fn layout_chapters_inner(
                         }
                     }
                     cursor += box_h + pitch * 0.5;
-                    line_no += (box_h / pitch).ceil() as usize;
                 }
             } else {
                 // Horizontal box in a vertical book: rows
@@ -15457,7 +15455,6 @@ fn layout_chapters_inner(
                     let added: f32 = rows.iter().map(|(_, fit)| fit.extra).sum();
                     let box_h = part.len() as f32 * pitch + added + cs + ce;
                     if cursor > 0.0 && cursor + box_w > text_w + 0.5 && box_w <= text_w {
-                        line_no = 0;
                         new_page!();
                     }
                     let x0 = geo.width - geo.right - cursor - box_w;
@@ -15506,7 +15503,6 @@ fn layout_chapters_inner(
                         }
                     }
                     cursor += box_w + pitch * 0.5;
-                    line_no += (box_w / pitch).ceil() as usize;
                 }
             }
             continue;
@@ -15637,7 +15633,7 @@ fn layout_chapters_inner(
                 let has_beside = segments
                     .get(end)
                     .is_some_and(|seg| in_group(seg, TextFloatRole::Beside));
-                floats.retain(|f| f.start_line + f.span > line_no);
+                floats.retain(|f| f.end > cursor + FLOAT_EPS);
                 let inline_full = if vertical { text_h } else { text_w };
                 let cross_full = if vertical { text_w } else { text_h };
                 let mut parts: Vec<TextFloatPart> = Vec::new();
@@ -15709,7 +15705,6 @@ fn layout_chapters_inner(
                         span,
                         page_idx: 0,
                         bottom: 0.0,
-                        line_no0: 0,
                     });
                     seg_idx = end;
                     continue;
@@ -15719,8 +15714,6 @@ fn layout_chapters_inner(
         }
         match segment {
             Segment::PageBreak(parity, renamed) => {
-                floats.clear();
-                line_no = 0;
                 new_page!();
                 if let Some(name) = *renamed {
                     page_name = name;
@@ -15820,14 +15813,9 @@ fn layout_chapters_inner(
                     let target = floats
                         .iter()
                         .filter(|f| matches_side(f.side))
-                        .map(|f| f.start_line + f.span)
-                        .max();
-                    if let Some(target) = target {
-                        if target > line_no {
-                            cursor += (target - line_no) as f32 * pitch;
-                            line_no = target;
-                        }
-                    }
+                        .map(|f| f.end)
+                        .fold(cursor, f32::max);
+                    cursor = target;
                     floats.retain(|f| !matches_side(f.side));
                 }
                 if page.items.is_empty() {
@@ -15853,8 +15841,6 @@ fn layout_chapters_inner(
                         })
                         .sum();
                     if needed <= cross_full && cursor + needed > cross_full + 0.5 {
-                        floats.clear();
-                        line_no = 0;
                         new_page!();
                     }
                 }
@@ -15957,8 +15943,6 @@ fn layout_chapters_inner(
                             break;
                         }
                         if needed <= cross_full && cursor + needed > cross_full + 0.5 {
-                            floats.clear();
-                            line_no = 0;
                             new_page!();
                         }
                     }
@@ -15989,8 +15973,6 @@ fn layout_chapters_inner(
                     let widow_violation =
                         total > fitting && total - fitting < *widows && total <= next_lines;
                     if orphan_violation || widow_violation {
-                        floats.clear();
-                        line_no = 0;
                         new_page!();
                     }
                 }
@@ -16045,29 +16027,29 @@ fn layout_chapters_inner(
                     // widest active float shortens the lines that
                     // sit beside it. Anything that cannot fit
                     // beside a column clears below the float.
-                    floats.retain(|f| f.start_line + f.span > line_no);
+                    floats.retain(|f| f.end > cursor + FLOAT_EPS);
                     let intrusion = floats
                         .iter()
-                        .filter(|f| f.start_line <= line_no)
-                        .map(|f| (f.offset, f.start_line + f.span - line_no, f.side))
-                        .fold(None::<(f32, usize, Float)>, |acc, cur| match acc {
+                        .filter(|f| f.start <= cursor + FLOAT_EPS)
+                        .map(|f| (f.offset, f.end, f.side))
+                        .fold(None::<(f32, f32, Float)>, |acc, cur| match acc {
                             Some(prev) if prev.0 >= cur.0 => Some(prev),
                             _ => Some(cur),
                         });
                     let intrusion = match intrusion {
-                        Some((offset, span, side))
+                        Some((offset, end, side))
                             if offset < col_len && (vertical || side == Float::Left) =>
                         {
-                            Some((offset, span))
+                            // float の横に来る行の数。
+                            let rows = ((end - cursor - FLOAT_EPS) / pitch).ceil();
+                            Some((offset, (rows as usize).max(1)))
                         }
-                        Some((_, span, _)) => {
+                        Some((_, end, _)) => {
                             // Clear: start the columns past the
                             // float instead of overlapping it.
-                            cursor += span as f32 * pitch;
-                            line_no += span;
+                            cursor = end;
                             floats.clear();
                             if cursor >= cross_len {
-                                line_no = 0;
                                 new_page!();
                             }
                             None
@@ -16096,7 +16078,6 @@ fn layout_chapters_inner(
                     while idx < lines.len() {
                         let rows_cap = (((cross_len - cursor) / pitch).floor() as usize).max(1);
                         if cursor > 0.0 && rows_cap < 2 && lines.len() - idx > n {
-                            line_no = 0;
                             new_page!();
                             continue;
                         }
@@ -16216,7 +16197,6 @@ fn layout_chapters_inner(
                             }
                         }
                         cursor += col_height;
-                        line_no += chunk;
                         idx += chunk;
                         // Block box behind this page's column group.
                         if background.is_some()
@@ -16278,7 +16258,6 @@ fn layout_chapters_inner(
                             }
                         }
                         if idx < lines.len() {
-                            line_no = 0;
                             new_page!();
                         }
                     }
@@ -16330,8 +16309,6 @@ fn layout_chapters_inner(
                         let cross_len = if vertical { text_w } else { text_h };
                         let need = (fpad + active.span as f32 * pitch).max(pad_cs + first_advance);
                         if cursor > 0.0 && cursor + need > cross_len + 0.5 {
-                            floats.clear();
-                            line_no = 0;
                             new_page!();
                         }
                         let fcur = cursor + fpad;
@@ -16415,7 +16392,6 @@ fn layout_chapters_inner(
                         }
                         active.page_idx = pages.len();
                         active.bottom = fcur + active.span as f32 * pitch;
-                        active.line_no0 = line_no;
                         cursor += fpad;
                     }
                     // Cross-start padding inside the box.
@@ -16424,13 +16400,13 @@ fn layout_chapters_inner(
                     // ページを分けない式の組の途中の行。
                     let mut held_group = false;
                     loop {
-                        floats.retain(|f| f.start_line + f.span > line_no);
-                        // `at` 行目の、行の長さと行頭の位置。
-                        let room = |floats: &[FloatState], at: usize| {
+                        floats.retain(|f| f.end > cursor + FLOAT_EPS);
+                        // 上端が `at` にある行の、長さと行頭の位置。
+                        let room = |floats: &[FloatState], at: f32| {
                             let widest = |side: Option<Float>| {
                                 floats
                                     .iter()
-                                    .filter(|f| f.start_line <= at && f.start_line + f.span > at)
+                                    .filter(|f| f.start <= at + FLOAT_EPS && f.end > at + FLOAT_EPS)
                                     .filter(|f| side.is_none_or(|side| f.side == side))
                                     .map(|f| f.offset)
                                     .fold(0.0, f32::max)
@@ -16444,9 +16420,12 @@ fn layout_chapters_inner(
                                 ((full_len - left - right).max(10.0), left + pad_is)
                             }
                         };
-                        let (max_len, offset) = room(&floats, line_no);
+                        let (max_len, offset) = room(&floats, cursor);
                         breaker.full_len =
                             Some((full_len - hanging.max(0.0) - inset_start - inset_end).max(10.0));
+                        // float の横で分けた行が次のページに回るときは、そのページの長さで
+                        // 分け直す。
+                        let before_line = (!floats.is_empty()).then(|| breaker.clone());
                         let Some(line) = breaker.next_line(max_len) else {
                             break;
                         };
@@ -16468,9 +16447,9 @@ fn layout_chapters_inner(
                         if line.holds_next && !held_group && cursor > 0.0 {
                             let mut probe = breaker.clone();
                             let mut held = true;
-                            let mut at = line_no;
+                            // `need` は、ここまでの行の高さの和。次の行の上端はその下。
                             while held && need <= cross_len {
-                                at += 1;
+                                let at = cursor + need;
                                 let Some(next) = probe.next_line(room(&floats, at).0) else {
                                     break;
                                 };
@@ -16493,9 +16472,11 @@ fn layout_chapters_inner(
                                 f.page_idx = (!page.items.is_empty()).then_some(pages.len());
                                 frags.push(f);
                             }
-                            floats.clear();
-                            line_no = 0;
                             new_page!();
+                            if let Some(before) = before_line {
+                                breaker = before;
+                                continue;
+                            }
                         }
                         if boxed && frag.is_none() {
                             frag = Some(Frag {
@@ -16551,7 +16532,8 @@ fn layout_chapters_inner(
                         {
                             true => RowFit::default(),
                             false => {
-                                let next = breaker.clone().next_line(room(&floats, line_no + 1).0);
+                                let next =
+                                    breaker.clone().next_line(room(&floats, cursor + advance).0);
                                 let next = next
                                     .as_ref()
                                     .filter(|next| !next.holds_next)
@@ -16591,7 +16573,6 @@ fn layout_chapters_inner(
                             }
                         }
                         cursor += advance + fit.extra;
-                        line_no += 1;
                     }
                     cursor += pad_ce;
                     if let Some(mut f) = frag.take() {
@@ -16690,7 +16671,6 @@ fn layout_chapters_inner(
                         if let Some(a) = text_float.take() {
                             if a.pending.is_none() && pages.len() == a.page_idx && cursor < a.bottom
                             {
-                                line_no = line_no.max(a.line_no0 + a.span);
                                 cursor = a.bottom;
                             }
                         }
@@ -16758,20 +16738,18 @@ fn layout_chapters_inner(
                     let span = ((w / pitch).ceil() as usize).clamp(1, lines_per_page);
                     // Queue after floats already covering future
                     // columns so images do not overlap each other.
-                    let mut start_line = line_no;
+                    let mut start = cursor;
                     if floated {
                         for f in &floats {
-                            start_line = start_line.max(f.start_line + f.span);
+                            start = start.max(f.end);
                         }
                     }
-                    let queued = start_line - line_no;
-                    if cursor > 0.0 && cursor + (queued + span) as f32 * pitch > text_w + 0.5 {
-                        floats.clear();
-                        line_no = 0;
-                        start_line = 0;
+                    let extent = span as f32 * pitch;
+                    if cursor > 0.0 && start + extent > text_w + 0.5 {
                         new_page!();
+                        start = cursor;
                     }
-                    let x_right = geo.width - geo.right - cursor - pitch * queued as f32;
+                    let x_right = geo.width - geo.right - start;
                     image_marks.push((pages.len(), *char_offset));
                     page.items.extend(image_item(
                         img,
@@ -16791,34 +16769,31 @@ fn layout_chapters_inner(
                         // Text flows below the image in the columns
                         // the image overlaps.
                         floats.push(FloatState {
-                            start_line,
-                            span,
+                            start,
+                            end: start + extent,
                             offset: h + gap,
                             side: *float,
                         });
                     } else {
                         floats.clear();
-                        cursor += span as f32 * pitch;
-                        line_no += span;
+                        cursor += extent;
                     }
                 } else {
                     let span = ((h / pitch).ceil() as usize).clamp(1, lines_per_page);
                     // Same-side floats queue below earlier ones; an
                     // opposite-side float shares the current rows.
-                    let mut start_line = line_no;
+                    let mut start = cursor;
                     if floated {
                         for f in &floats {
                             if f.side == *float {
-                                start_line = start_line.max(f.start_line + f.span);
+                                start = start.max(f.end);
                             }
                         }
                     }
-                    let queued = start_line - line_no;
-                    if cursor > 0.0 && cursor + (queued + span) as f32 * pitch > text_h + 0.5 {
-                        floats.clear();
-                        line_no = 0;
-                        start_line = 0;
+                    let extent = span as f32 * pitch;
+                    if cursor > 0.0 && start + extent > text_h + 0.5 {
                         new_page!();
+                        start = cursor;
                     }
                     let x = if *float == Float::Right {
                         geo.width - geo.right - w
@@ -16830,7 +16805,7 @@ fn layout_chapters_inner(
                         img,
                         Rect {
                             x: x + fit_dx,
-                            y: geo.top + cursor + pitch * queued as f32 + fit_dy,
+                            y: geo.top + start + fit_dy,
                             width: w,
                             height: h,
                         },
@@ -16842,15 +16817,14 @@ fn layout_chapters_inner(
                     ));
                     if floated {
                         floats.push(FloatState {
-                            start_line,
-                            span,
+                            start,
+                            end: start + extent,
                             offset: w + gap,
                             side: *float,
                         });
                     } else {
                         floats.clear();
-                        cursor += span as f32 * pitch;
-                        line_no += span;
+                        cursor += extent;
                     }
                 }
             }
