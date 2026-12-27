@@ -4411,7 +4411,7 @@ fn lay_out_of_flow(
                 while let Some(line) = breaker.next_line(len) {
                     #[cfg(test)]
                     OUT_OF_FLOW_LINES.with(|w| w.set(w.get() + 1));
-                    used += line_cross_advance(&line, place.pitch);
+                    used += line_advance(&line, Strut::new(place.pitch));
                     if used > limit {
                         return None;
                     }
@@ -4422,7 +4422,7 @@ fn lay_out_of_flow(
                     lines = break_lines_styled(items, *align, len, break_style, Some(shared));
                 }
                 if !vertical {
-                    let rows = fit_rows(&lines, |l| line_cross_advance(l, place.pitch));
+                    let rows = fit_rows(&lines, |l| line_advance(l, Strut::new(place.pitch)));
                     used += rows.iter().map(|(_, fit)| fit.extra).sum::<f32>();
                     if used > limit {
                         return None;
@@ -4568,7 +4568,7 @@ fn lay_out_of_flow(
                 at += inner_cs;
                 let len = (content - inner_is - inner_ie - indent).max(0.0);
                 let head = is + inner_is + indent;
-                let rows = fit_rows(&lines, |l| line_cross_advance(l, place.pitch));
+                let rows = fit_rows(&lines, |l| line_advance(l, Strut::new(place.pitch)));
                 for (number, (line, (advance, fit))) in lines.iter().zip(rows).enumerate() {
                     let from = page.items.len();
                     if vertical {
@@ -10971,9 +10971,9 @@ fn item_font(item: &Item) -> f32 {
         Item::VerticalRun(glyphs) => glyph_max(glyphs),
         Item::Warichu { size, .. } => *size,
         // Cross size converted back through the 1.35 factor
-        // in line_cross_advance.
+        // in line_advance.
         Item::Math { cross, .. } => cross / 1.35,
-        // `line_cross_advance` multiplies by 1.35 again; the image takes its own extent.
+        // `line_advance` multiplies by 1.35 again; the image takes its own extent.
         Item::InlineImage { cross, .. } => *cross / 1.35,
         _ => 0.0,
     }
@@ -11002,19 +11002,38 @@ struct KeptMeasure {
     full: f32,
 }
 
-/// Cross-axis advance for one column/row: the normal pitch, widened
-/// when the line carries larger type (headings) so its glyphs do not
-/// overlap the neighbouring body columns.
-fn line_cross_advance(line: &Line, pitch: f32) -> f32 {
-    pitch.max(line_max_font(line) * 1.35)
+/// 行の厚みを決める、ブロックの側の指定。
+#[derive(Debug, Clone, Copy)]
+struct Strut {
+    /// 本の行の送り。
+    pitch: f32,
+    /// 厚みを行の送りの倍数に切り上げる。見出しの後の本文の行がそろうようにする。
+    snaps: bool,
 }
 
-/// 本文の流れで 1 行を送る量。先読みも実際の行もこれで決める。見出しは行の送りの倍数に
-/// 切り上げて、後の本文の行がそろうようにする。
-fn flow_line_advance(line: &Line, pitch: f32, heading: bool) -> f32 {
-    let advance = line_cross_advance(line, pitch);
-    if heading {
-        (advance / pitch).ceil() * pitch
+impl Strut {
+    fn new(pitch: f32) -> Self {
+        Self {
+            pitch,
+            snaps: false,
+        }
+    }
+
+    /// 本文の流れのブロック。見出しは行の送りの倍数に切り上げる。
+    fn flow(pitch: f32, heading: bool) -> Self {
+        Self {
+            pitch,
+            snaps: heading,
+        }
+    }
+}
+
+/// 1 行の厚み（次の行までの送り）。先読みも実際の行もこれで決める。行の送りより大きい字の
+/// ある行は、字が隣の行に重ならないように広げる。
+fn line_advance(line: &Line, strut: Strut) -> f32 {
+    let advance = strut.pitch.max(line_max_font(line) * 1.35);
+    if strut.snaps {
+        (advance / strut.pitch).ceil() * strut.pitch
     } else {
         advance
     }
@@ -13618,7 +13637,7 @@ fn item_cross_size_v(
     );
     let mut cross = lines
         .iter()
-        .map(|l| line_cross_advance(l, pitch))
+        .map(|l| line_advance(l, Strut::new(pitch)))
         .sum::<f32>()
         .max(pitch)
         + cs
@@ -15816,8 +15835,9 @@ fn layout_chapters_inner(
                                 part_break,
                                 Some(run.shared),
                             );
-                            let rows =
-                                fit_rows(&broken, |line| flow_line_advance(line, pitch, *heading));
+                            let rows = fit_rows(&broken, |line| {
+                                line_advance(line, Strut::flow(pitch, *heading))
+                            });
                             let mut lines = Vec::new();
                             for (line, (advance, fit)) in broken.into_iter().zip(rows) {
                                 let fit = match vertical {
@@ -15984,7 +16004,7 @@ fn layout_chapters_inner(
                     let cross_full = if vertical { text_w } else { text_h };
                     let lines =
                         break_lines_styled(items, *align, full_len, break_style, Some(run.shared));
-                    let needed: f32 = fit_rows(&lines, |l| line_cross_advance(l, pitch))
+                    let needed: f32 = fit_rows(&lines, |l| line_advance(l, Strut::new(pitch)))
                         .iter()
                         .map(|(advance, fit)| match vertical {
                             true => *advance,
@@ -16017,7 +16037,7 @@ fn layout_chapters_inner(
                                 .iter()
                                 .take(take)
                                 .map(|l| {
-                                    let a = flow_line_advance(l, pitch, heading);
+                                    let a = line_advance(l, Strut::flow(pitch, heading));
                                     match vertical {
                                         true => a,
                                         false => {
@@ -16154,7 +16174,7 @@ fn layout_chapters_inner(
                         while let Some(line) = breaker.next_line(
                             line_room(&floats, at, vertical, len, (*hanging, *trailing), insets).0,
                         ) {
-                            at += flow_line_advance(&line, pitch, *heading);
+                            at += line_advance(&line, Strut::flow(pitch, *heading));
                             total += 1;
                             fitting += usize::from(at <= cross_full + 0.5);
                         }
@@ -16302,7 +16322,7 @@ fn layout_chapters_inner(
                                     break;
                                 }
                                 let line = &lines[li];
-                                let advance = flow_line_advance(line, pitch, *heading);
+                                let advance = line_advance(line, Strut::flow(pitch, *heading));
                                 // Lines beside an intruding float
                                 // start past it (first column/tier
                                 // only; later columns are clear of
@@ -16319,7 +16339,13 @@ fn layout_chapters_inner(
                                             .get(li + 1)
                                             .filter(|_| row + 1 < per_col && li + 1 < idx + chunk)
                                             .map(|next| {
-                                                (next, flow_line_advance(next, pitch, *heading))
+                                                (
+                                                    next,
+                                                    line_advance(
+                                                        next,
+                                                        Strut::flow(pitch, *heading),
+                                                    ),
+                                                )
                                             });
                                         let fit =
                                             formula_fit(line, advance, room_below(line, next));
@@ -16514,7 +16540,7 @@ fn layout_chapters_inner(
                             probe.shared = Some(run.shared);
                             probe
                                 .next_line(probe_len)
-                                .map_or(0.0, |l| flow_line_advance(&l, pitch, *heading))
+                                .map_or(0.0, |l| line_advance(&l, Strut::flow(pitch, *heading)))
                         };
                         let cross_len = if vertical { text_w } else { text_h };
                         let need = (fpad + active.span as f32 * pitch).max(pad_cs + first_advance);
@@ -16636,7 +16662,7 @@ fn layout_chapters_inner(
                             break;
                         };
                         let line_len: f32 = line.items.iter().map(|i| i.advance()).sum();
-                        let advance = flow_line_advance(&line, pitch, *heading);
+                        let advance = line_advance(&line, Strut::flow(pitch, *heading));
                         // 下に何も使えないときの、行に足す厚み。ページの終わりはこれで決める。
                         let grown = |line: &Line, advance: f32| match vertical {
                             true => advance,
@@ -16660,7 +16686,8 @@ fn layout_chapters_inner(
                                     break;
                                 };
                                 held = next.holds_next;
-                                need += grown(&next, flow_line_advance(&next, pitch, *heading));
+                                need +=
+                                    grown(&next, line_advance(&next, Strut::flow(pitch, *heading)));
                             }
                             if need > cross_len {
                                 need = grown(&line, advance);
@@ -16743,10 +16770,10 @@ fn layout_chapters_inner(
                             false => {
                                 let next =
                                     breaker.clone().next_line(room(&floats, cursor + advance).0);
-                                let next = next
-                                    .as_ref()
-                                    .filter(|next| !next.holds_next)
-                                    .map(|next| (next, flow_line_advance(next, pitch, *heading)));
+                                let next =
+                                    next.as_ref().filter(|next| !next.holds_next).map(|next| {
+                                        (next, line_advance(next, Strut::flow(pitch, *heading)))
+                                    });
                                 let fit = formula_fit(&line, advance, room_below(&line, next));
                                 let fits = next.is_some_and(|(next, after)| {
                                     cursor + advance + fit.extra + grown(next, after)
