@@ -113,3 +113,40 @@ fn a_long_pre_wrap_paragraph_of_inlines_is_laid_out_in_linear_time() {
         start.elapsed()
     });
 }
+
+/// `pre` の中の字 `ch` の、行の始まりからの位置。
+fn x_of(body: &str, css: &str, ch: char) -> f32 {
+    glyphs(body, css)
+        .iter()
+        .find(|g| g.ch == ch)
+        .expect("字がある")
+        .x
+}
+
+#[test]
+fn a_tab_stop_is_counted_from_the_start_of_each_line() {
+    let stop = x_of("<pre>\tx</pre>", "", 'x');
+    for body in [
+        "<pre>あ\tx</pre>",
+        "<pre>abc<br/>\tx</pre>",
+        "<pre>abc\n\tx</pre>",
+        "<pre><ruby>ab<rt>r</rt></ruby>\tx</pre>",
+    ] {
+        assert!((x_of(body, "", 'x') - stop).abs() < 0.5, "{body}");
+    }
+    let none = x_of("<pre>a\tx</pre>", "pre { tab-size: 0 }", 'x');
+    assert!((none - x_of("<pre>ax</pre>", "", 'x')).abs() < 0.5);
+    // 大きすぎる値でも組める。
+    assert!(!glyphs("<pre>a\tx</pre>", "pre { tab-size: 1000000 }").is_empty());
+}
+
+#[test]
+fn a_wrapped_pre_wrap_line_does_not_start_with_the_break_space() {
+    let body = format!("<div>{}</div>", "word ".repeat(40));
+    let css = "div { white-space: pre-wrap }";
+    let shown = glyphs(&body, css);
+    let left = shown[0].x;
+    for g in shown.iter().filter(|g| (g.x - left).abs() < 0.5) {
+        assert_ne!(g.ch, ' ');
+    }
+}

@@ -134,3 +134,101 @@ fn a_picture_in_a_right_to_left_chapter_is_centered() {
     let (start, _) = picture("<p><img src=\"a.png\" alt=\"\"/></p>", "", false);
     assert!(((a - start) - (400.0 - start - b)).abs() < 1.0, "{a} {b}");
 }
+
+#[test]
+fn only_a_paragraph_is_indented_without_text_indent() {
+    for vertical in [false, true] {
+        let first = |body: &str, css: &str| positions(body, css, vertical)[0].1;
+        let edge = first("<div>あ</div>", "div { text-indent: 0 }");
+        for (body, css) in [
+            ("<div>あ</div>", ""),
+            ("<div><div>あ</div></div>", "div div { color: black }"),
+            (
+                "<div class=\"f\"><div>あ</div></div>",
+                ".f { display: flex }",
+            ),
+            (
+                "<div class=\"g\"><div>あ</div></div>",
+                ".g { display: grid }",
+            ),
+        ] {
+            assert_eq!(first(body, css), edge, "{body} {css}");
+        }
+        assert!(first("<p>あ</p>", "p { margin: 0 }") > edge + 5.0);
+        // 寄せた段落には、本が書かなければ字下げを付けない。
+        for align in ["center", "right"] {
+            let css = format!("p {{ text-align: {align} }}");
+            let none = format!("p {{ text-align: {align}; text-indent: 0 }}");
+            let written = format!("p {{ text-align: {align}; text-indent: 2em }}");
+            assert_eq!(
+                first("<p>あ</p>", &css),
+                first("<p>あ</p>", &none),
+                "{align}"
+            );
+            // 末尾寄せの 1 行は、字下げを足しても末尾の位置が変わらない。
+            if align == "center" {
+                assert_ne!(first("<p>あ</p>", &written), first("<p>あ</p>", &none));
+            }
+        }
+        assert!(first("<div>あ</div>", "div { text-indent: 2em }") > edge + 20.0);
+    }
+}
+
+/// この crate が章の XHTML を作る形式でも、段落の 1 行目は 1 字下がる。
+#[cfg(any(feature = "aozora", feature = "markup"))]
+#[test]
+fn a_paragraph_made_from_a_text_file_is_indented() {
+    let long = "本".repeat(60);
+    let mut sources = Vec::new();
+    #[cfg(feature = "aozora")]
+    sources.push((crate::Format::Aozora, format!("題\n著者\n\n{long}\n")));
+    #[cfg(feature = "markup")]
+    sources.push((crate::Format::Markdown, format!("{long}\n")));
+    for (format, source) in sources {
+        let book = crate::open_bytes(source.as_bytes(), format).unwrap();
+        let mut engine = Engine::builder().system_fonts(false).build();
+        let family = engine
+            .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))
+            .unwrap()
+            .families[0]
+            .clone();
+        let settings = LayoutSettings {
+            font_family: family,
+            page_width: 400.0,
+            page_height: 600.0,
+            ..LayoutSettings::default()
+        };
+        let pages = engine
+            .session(book)
+            .unwrap()
+            .layout(&settings)
+            .unwrap()
+            .pages;
+        let body: Vec<(f32, f32)> = pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(g) if g.ch == '本' => Some((g.x, g.y)),
+                _ => None,
+            })
+            .collect();
+        let first = body[0];
+        // 組み方向は本の側が決める。行の向きの位置は、縦なら y、横なら x。
+        let vertical = body[1].0 == first.0;
+        let along = |g: &(f32, f32)| if vertical { g.1 } else { g.0 };
+        let next_line = body
+            .iter()
+            .find(|g| {
+                if vertical {
+                    g.0 != first.0
+                } else {
+                    g.1 != first.1
+                }
+            })
+            .unwrap();
+        assert!(
+            along(&first) > along(next_line) + 5.0,
+            "{format:?} {first:?} {next_line:?}"
+        );
+    }
+}

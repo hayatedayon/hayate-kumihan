@@ -565,6 +565,10 @@ impl PaginationCache {
     /// when Latin words in vertical text stopped being cut between letters,
     /// when hanging punctuation in table cells and columns stopped going past the space
     /// beside them,
+    /// when shorthands began to reset what they leave out, lists began to be numbered one
+    /// by one with a space after the marker, pictures began to follow `text-align`, only
+    /// paragraphs began to take the default first-line indent, and HTML attributes such as
+    /// `align` and the size of an image began to be read,
     /// and when the fonts of a book entered the book key.
     pub const FORMAT: u32 = 13;
 

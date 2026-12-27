@@ -1443,7 +1443,7 @@ pub struct ComputedStyle {
     /// 親から引き継ぎ、字形の地域を決めない言語（`en` など）や空の `lang` は外側の値のままにする。
     /// `all` でも消えない。`None` は、本の言語・設定の既定・OS の順に決める。
     pub(crate) han: Option<crate::font_order::HanForm>,
-    /// 言語と配色の指定の印。
+    /// 言語・配色の指定と、画像の寸法の出どころの印。
     pub(crate) flags: CascadeFlags,
     /// First family from `font-family`, if set (generic names kept).
     pub font_family: Option<String>,
@@ -2011,6 +2011,7 @@ u, ins { text-decoration: underline; }
 s, del, strike { text-decoration: line-through; }
 th { font-weight: bold; }
 small { font-size: 0.8em; }
+center { text-align: center; }
 img { display: inline; }
 big { font-size: larger; }
 font[size=\"0\"], font[size=\"1\"], font[size=\"-2\"], font[size=\"-3\"], font[size=\"-4\"], font[size=\"-5\"], font[size=\"-6\"], font[size=\"-7\"] { font-size: x-small; }
@@ -3255,7 +3256,11 @@ impl StyleSheet {
         }
         if pseudo.is_none() {
             if let Some(elem) = path.last() {
-                presentational_hints(elem, &mut matched);
+                // `inline-size`・`block-size` が幅と高さのどちらを指すかは、本の書いた向きで決まる。
+                let vertical = rotate::declared(&matched, parent)
+                    .0
+                    .map_or(ctx.unmarked_vertical, ElementWritingMode::is_vertical);
+                presentational_hints(elem, vertical, &mut matched);
             }
         }
         if matched.len() > 1 {
@@ -4000,10 +4005,39 @@ type MatchedDecl<'a> = (
     bool,
 );
 
+/// `img` の幅と高さがどちらも属性だけで決まることを伝える、内部の宣言の名前。CSS には
+/// 書けない形にする。
+const ATTRIBUTE_SIZE: &str = "\u{0}attribute-size";
+
 /// HTML の見た目の属性を、CSS より弱い宣言にする（HTML の規格の Rendering の章）。本の宣言の
 /// 一番下に置くので、UA の宣言と利用者の `!important` でない宣言には勝ち、本のスタイルシートと
 /// `style` 属性のどの宣言にも負ける。
-fn presentational_hints<'a>(elem: &ElemRef, matched: &mut Vec<MatchedDecl<'a>>) {
+fn presentational_hints<'a>(elem: &ElemRef, vertical: bool, matched: &mut Vec<MatchedDecl<'a>>) {
+    let tag = elem.tag.as_str();
+    // 本の CSS や `style` 属性が片方の寸法だけを決めたら、属性のもう片方は使わず、比から出す
+    // （HTML が属性の寸法を比の元にもするのと同じ）。`auto` の指定は、決めたうちに入れない。
+    let (mut width_decided, mut height_decided) = (false, false);
+    if tag == "img" {
+        let (logical_width, logical_height) = if vertical {
+            ("block-size", "inline-size")
+        } else {
+            ("inline-size", "block-size")
+        };
+        for decl in matched.iter() {
+            let property = decl.5.as_ref();
+            let width = property == "width" || property == logical_width;
+            let height = property == "height" || property == logical_height;
+            if (width || height)
+                && !matches!(
+                    decl.6.trim().to_ascii_lowercase().as_str(),
+                    "auto" | "initial" | "unset" | "revert" | "revert-layer"
+                )
+            {
+                width_decided |= width;
+                height_decided |= height;
+            }
+        }
+    }
     let mut push = |property: &'static str, value: Cow<'a, str>| {
         matched.push((
             tier::BOOK,
@@ -4016,7 +4050,6 @@ fn presentational_hints<'a>(elem: &ElemRef, matched: &mut Vec<MatchedDecl<'a>>) 
             false,
         ));
     };
-    let tag = elem.tag.as_str();
     if matches!(tag, "ol" | "ul" | "li") {
         if let Some(kind) = elem.attr("type") {
             let value = match kind {
@@ -4033,6 +4066,97 @@ fn presentational_hints<'a>(elem: &ElemRef, matched: &mut Vec<MatchedDecl<'a>>) 
             if !value.is_empty() {
                 push("list-style-type", Cow::Borrowed(value));
             }
+        }
+    }
+    if matches!(
+        tag,
+        "p" | "div"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "td"
+            | "th"
+    ) {
+        if let Some(align) = elem.attr("align") {
+            if let Some(value) = ["left", "center", "right", "justify"]
+                .into_iter()
+                .find(|name| align.eq_ignore_ascii_case(name))
+            {
+                push("text-align", Cow::Borrowed(value));
+            }
+        }
+    }
+    let colour = |name| {
+        let value = elem.attr(name)?.trim();
+        if parse_color(value).is_some() {
+            Some(value.to_string())
+        } else {
+            // 古い書き方では `#` を省ける。
+            let hex = format!("#{value}");
+            parse_color(&hex).map(|_| hex)
+        }
+    };
+    if matches!(tag, "font" | "hr") {
+        if let Some(value) = colour("color") {
+            push("color", Cow::Owned(value));
+        }
+    }
+    if tag == "font" {
+        if let Some(face) = elem.attr("face").filter(|face| !face.trim().is_empty()) {
+            push("font-family", Cow::Owned(face.to_string()));
+        }
+    }
+    if tag == "body" {
+        if let Some(value) = colour("text") {
+            push("color", Cow::Owned(value));
+        }
+    }
+    if matches!(
+        tag,
+        "body" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th"
+    ) {
+        if let Some(value) = colour("bgcolor") {
+            push("background-color", Cow::Owned(value));
+        }
+    }
+    if tag == "img" {
+        let mut sizes = 0;
+        for name in ["width", "height"] {
+            if (name == "width" && height_decided && !width_decided)
+                || (name == "height" && width_decided && !height_decided)
+            {
+                continue;
+            }
+            // HTML の寸法は、px の数か百分率。
+            let Some(value) = elem.attr(name).map(str::trim) else {
+                continue;
+            };
+            let (number, unit) = match value.strip_suffix('%') {
+                Some(number) => (number, "%"),
+                None => (value, "px"),
+            };
+            // 割合の高さは、高さの決まらない本文では `auto` と同じになるので、比から出す。
+            if name == "height" && unit == "%" {
+                continue;
+            }
+            if number
+                .parse::<f32>()
+                .is_ok_and(|n| n.is_finite() && n >= 0.0)
+            {
+                sizes += 1;
+                push(name, Cow::Owned(format!("{number}{unit}")));
+            }
+        }
+        // 両方が属性の寸法なら、ページに収めるときも比を保つ。
+        if sizes == 2 && !width_decided && !height_decided {
+            push(ATTRIBUTE_SIZE, Cow::Borrowed(""));
         }
     }
 }
@@ -4120,7 +4244,7 @@ fn shows_one_background_picture(matched: &[MatchedDecl<'_>]) -> bool {
 fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
     ComputedStyle {
         font_size: parent.font_size,
-        flags: parent.flags.without_box_align(),
+        flags: parent.flags.without_box_align().inherited(),
         han: parent.han,
         font_family: parent.font_family.clone(),
         user_font_family: parent.user_font_family.clone(),
@@ -4339,15 +4463,31 @@ pub(crate) fn resolve_light_dark(value: &str, scheme: crate::ColorScheme) -> Opt
 /// - 要素の言語（`xml:lang`・`lang`）が決めた、語を分ける辞書の選び方。
 ///
 /// 上の 2 つと言語は継ぎ、`all` でも `han_off` は消えない。`vertical-align` は継がないので、子の計算の初めに戻す。
+/// `img` の寸法の印も継がない。
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct CascadeFlags(u8);
+pub(crate) struct CascadeFlags(u16);
 
 impl CascadeFlags {
-    const HAN_OFF: u8 = 1;
+    const HAN_OFF: u16 = 1;
     /// 祖先か自分の `style` 属性に配色の語がある。継いだカスタムプロパティに残るので、子もなめる。
-    const MENTIONS_SCHEME: u8 = 8;
-    const BOX_ALIGN: u8 = 0b11_0000;
-    const WORD_LANG: u8 = 0b1100_0000;
+    const MENTIONS_SCHEME: u16 = 8;
+    /// `img` の寸法の両方が、HTML の属性から来た。継がない。
+    const SIZE_FROM_ATTRIBUTES: u16 = 256;
+
+    fn inherited(self) -> Self {
+        Self(self.0 & !Self::SIZE_FROM_ATTRIBUTES)
+    }
+
+    pub(crate) fn size_from_attributes(self) -> bool {
+        self.0 & Self::SIZE_FROM_ATTRIBUTES != 0
+    }
+
+    fn set_size_from_attributes(&mut self) {
+        self.0 |= Self::SIZE_FROM_ATTRIBUTES;
+    }
+
+    const BOX_ALIGN: u16 = 0b11_0000;
+    const WORD_LANG: u16 = 0b1100_0000;
 
     fn box_align(self) -> BoxAlign {
         match (self.0 & Self::BOX_ALIGN) >> 4 {
@@ -4363,7 +4503,7 @@ impl CascadeFlags {
     }
 
     fn set_box_align(&mut self, align: BoxAlign) {
-        self.0 = (self.0 & !Self::BOX_ALIGN) | ((align as u8) << 4);
+        self.0 = (self.0 & !Self::BOX_ALIGN) | (u16::from(align as u8) << 4);
     }
 
     /// 要素の言語（`xml:lang`・`lang`）が決めた、語を分ける辞書の選び方。継ぐ。`None` は、本の言語と
@@ -4378,7 +4518,7 @@ impl CascadeFlags {
     }
 
     fn set_word_lang(&mut self, lang: Option<WordLang>) {
-        let bits: u8 = match lang {
+        let bits: u16 = match lang {
             None => 0,
             Some(WordLang::English) => 1,
             Some(WordLang::Cjk) => 2,
@@ -4392,7 +4532,7 @@ impl CascadeFlags {
     }
 
     fn set_mentions_scheme(&mut self, mentions: bool) {
-        self.0 = (self.0 & !Self::MENTIONS_SCHEME) | (u8::from(mentions) << 3);
+        self.0 = (self.0 & !Self::MENTIONS_SCHEME) | (u16::from(mentions) << 3);
     }
 
     pub(crate) fn han_off(self) -> bool {
@@ -4400,7 +4540,7 @@ impl CascadeFlags {
     }
 
     fn set_han_off(&mut self, off: bool) {
-        self.0 = (self.0 & !Self::HAN_OFF) | u8::from(off);
+        self.0 = (self.0 & !Self::HAN_OFF) | u16::from(off);
     }
 
     fn scheme(self) -> SchemeProperty {
@@ -4412,7 +4552,7 @@ impl CascadeFlags {
     }
 
     fn set_scheme(&mut self, scheme: SchemeProperty) {
-        self.0 = (self.0 & !0b110) | ((scheme as u8) << 1);
+        self.0 = (self.0 & !0b110) | (u16::from(scheme as u8) << 1);
     }
 }
 
@@ -5256,6 +5396,7 @@ fn apply_box_model_declaration(
         }
         // Percentages on box sizes refer to the page, not
         // the font size (img width: 50%, td width: 30%).
+        ATTRIBUTE_SIZE => style.flags.set_size_from_attributes(),
         "width" => {
             style.width = parse_box_length(v, em, ctx, ctx.page_width);
             style.width_is_percent = v.contains('%');

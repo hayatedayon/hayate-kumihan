@@ -67,6 +67,8 @@ mod generic_families_tests;
 mod han_punctuation_tests;
 #[cfg(test)]
 mod han_weights_tests;
+#[cfg(test)]
+mod html_attr_tests;
 // 型を足す口（`Patterns::from_tex` を呼ぶアプリの API）は、まだ無い。
 #[cfg_attr(not(any(test, fuzzing)), allow(dead_code))]
 pub(crate) mod hyphenate;
@@ -4672,16 +4674,27 @@ fn image_fit(
             (iw * scale, ih * scale)
         }
     };
-    w = w.min(max_w);
-    h = h.min(max_h);
     if let Some(ratio) = style.and_then(|st| st.aspect_ratio) {
         if ratio > 0.0 {
             if width.is_some() && height.is_none() {
-                h = (w / ratio).min(max_h);
+                h = w / ratio;
             } else if height.is_some() && width.is_none() {
-                w = (h * ratio).min(max_w);
+                w = h * ratio;
             }
         }
+    }
+    // 片方を比から出したときと、両方が HTML の属性のときは、ページに収めるのに比を保って縮める。
+    // CSS で両方を決めた箱は、はみ出す辺だけを切り詰める。
+    if width.is_none()
+        || height.is_none()
+        || style.is_some_and(|st| st.flags.size_from_attributes())
+    {
+        let scale = (max_w / w).min(max_h / h).min(1.0);
+        w *= scale;
+        h *= scale;
+    } else {
+        w = w.min(max_w);
+        h = h.min(max_h);
     }
     // object-fit: with a definite box (both CSS
     // dimensions), cover/none crop the source,
@@ -7443,16 +7456,17 @@ fn chapter_segments(
             segments.append(&mut deferred_caption);
         }
         let mut items: Vec<Item> = Vec::new();
-        // Default first-line indent: 1em for body text, none for
-        // headings and preformatted text, unless CSS sets text-indent
-        // (inherited value counts as set when non-zero).
+        // Default first-line indent: 1em for paragraphs that are not
+        // centred or end aligned, unless CSS sets text-indent
+        // (an inherited value counts as set, even when it is zero).
         let indent = if let Some(px) = block_style.text_indent {
             px
-        } else if block.is_heading() || block.tag == "tr" || block.tag == "hr" || block.tag == "pre"
+        } else if block.tag == "p"
+            && !matches!(block_style.text_align, TextAlign::Center | TextAlign::End)
         {
-            0.0
-        } else {
             block_style.font_size
+        } else {
+            0.0
         };
         if indent != 0.0 {
             // Negative text-indent is the hanging-indent form:

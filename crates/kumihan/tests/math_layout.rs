@@ -745,7 +745,7 @@ fn hiding_a_formula_hides_its_colored_glyphs_and_lines() {
     // `opacity` は継がないので、式を直に囲む要素に指定する。
     let faded = lay_with(
         &format!(
-            "<div><span style=\"opacity:0\">{}</span></div><p>次</p>",
+            "<p><span style=\"opacity:0\">{}</span></p><p>次</p>",
             math(inner)
                 .trim_start_matches("<p>")
                 .trim_end_matches("</p>")
