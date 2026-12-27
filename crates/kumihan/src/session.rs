@@ -7,12 +7,14 @@
 
 use crate::anchor_table::AnchorTable;
 use crate::book::{BookParts, ChapterPart};
+use crate::chapter_fonts::FontTable;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::assist::word_in_chapter;
 use crate::book::PageProgressionDirection;
 use crate::cache::{settings_cache_key, KeyWriter};
+use crate::chapter_fonts;
 use crate::control::{CancelToken, LayoutControl};
 use crate::css::StyleSheet;
 use crate::display::{
@@ -196,7 +198,7 @@ pub struct BookSession {
     fonts: Fonts,
     /// The book's CSS family names, and the names its fonts have in the
     /// database. Made when the session is, from this book only.
-    font_aliases: Vec<FontAlias>,
+    font_aliases: FontTable,
     /// The fonts this book borrows from the engine, given to every page laid
     /// out. `None` for a book that brings no font.
     lease: Arc<FontLease>,
@@ -747,7 +749,7 @@ impl BookSession {
             book_key: BookKey::new(book.clone()),
             book,
             fonts,
-            font_aliases,
+            font_aliases: FontTable::new(font_aliases),
             lease,
             max_layout_threads,
             ceilings,
@@ -2433,13 +2435,22 @@ pub(crate) fn register_book_fonts(
     let mut unreadable = std::collections::HashSet::new();
     // The key reads every byte of a font, so it is made once per font file of the book.
     let mut keys: std::collections::HashMap<String, FontKey> = std::collections::HashMap::new();
+    // 同じ面の宣言は 1 つにまとめる。鍵は面の中身で、値は `aliases` の番号。
+    let mut known: HashMap<AliasKey, usize> = HashMap::new();
     for (css_href, css_text) in book.css_files() {
+        if book.font_orders.skipped.contains(css_href.as_str()) {
+            continue;
+        }
         let sheet = StyleSheet::parse(css_text);
         for face in &sheet.font_faces {
-            if face.src.starts_with("data:") || face.src.contains("://") {
+            // 読み込みで名前に置き換えた `data:` の字体は、名前で本の字体を引く。
+            let path = if crate::data_url::is_name(&face.src) {
+                face.src.clone()
+            } else if crate::book::is_data_url(&face.src) || face.src.contains("://") {
                 continue;
-            }
-            let path = book::resolve_href(css_href, &face.src);
+            } else {
+                book::resolve_href(css_href, &face.src)
+            };
             let Some(bytes) = reads.take(book.font_bytes(&path)) else {
                 if let Some(error) = reads.retry.take() {
                     return Err(error);
@@ -2474,13 +2485,36 @@ pub(crate) fn register_book_fonts(
                 italic: face.italic.unwrap_or(font.italic),
                 actual: font.internal,
                 unicode_ranges: face.unicode_ranges.clone(),
+                declared: Vec::new(),
             };
-            if !aliases.contains(&alias) {
+            let declared = chapter_fonts::declaration_key(css_href, face);
+            let at = *known.entry(AliasKey::of(&alias)).or_insert_with(|| {
                 aliases.push(alias);
+                aliases.len() - 1
+            });
+            if !aliases[at].declared.contains(&declared) {
+                aliases[at].declared.push(declared);
             }
         }
     }
     Ok((aliases, reads.broken))
+}
+
+/// [`FontAlias`] の、宣言の控えを除いた中身。
+#[derive(PartialEq, Eq, Hash)]
+struct AliasKey(String, u16, u16, bool, String, Vec<(u32, u32)>);
+
+impl AliasKey {
+    fn of(alias: &FontAlias) -> Self {
+        Self(
+            alias.family.clone(),
+            alias.weight,
+            alias.weight_max,
+            alias.italic,
+            alias.actual.clone(),
+            alias.unicode_ranges.clone(),
+        )
+    }
 }
 
 /// One font of a book in the database: the registration that exists, or a new

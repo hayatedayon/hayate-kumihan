@@ -3,8 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::book::prepare::{self, scan_epub_types, SheetRead};
+use crate::book::prepare::{self, may_declare_fonts, scan_epub_types, SheetRead};
 use crate::book::*;
+use crate::chapter_fonts::DataFonts;
 use crate::WritingMode;
 
 /// One chapter given to [`BookBuilder::chapter`]: its path inside the book and
@@ -260,8 +261,8 @@ impl BookBuilder {
 
     /// Adds a font file at `href`. It is used by the text that asks for the
     /// family of an `@font-face` rule whose `src` names it, in
-    /// [`common_css`](Self::common_css) or in a style sheet that a chapter
-    /// links. A `@font-face` in a `<style>` element is not read.
+    /// [`common_css`](Self::common_css), in a style sheet that a chapter links
+    /// or in a `<style>` element of a chapter.
     pub fn font(mut self, href: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
         self.fonts.push((href.into(), bytes.into()));
         self
@@ -425,7 +426,10 @@ impl BookBuilder {
         if common_css.iter().map(String::len).sum::<usize>() > MAX_TOTAL_CSS_BYTES {
             return Err(Error::limit_exceeded("common CSS bytes"));
         }
-        for css in &common_css {
+        let mut common_css = common_css;
+        let mut common_data_fonts = DataFonts::default();
+        for css in &mut common_css {
+            common_data_fonts.take("", css);
             parts.css.push_str(css);
             parts.css.push('\n');
             parts.css_files.push((String::new(), css.clone()));
@@ -446,7 +450,15 @@ impl BookBuilder {
                 warnings.push(BookWarningKind::StyleSheetSkipped, Some(href));
                 None
             };
-            prepare::expand_css_imports(css, "", 0, &mut Vec::new(), &mut lost, &mut false);
+            prepare::expand_css_imports(
+                css,
+                "",
+                0,
+                &mut Vec::new(),
+                &mut lost,
+                &mut false,
+                &mut |_, _, _| {},
+            );
         }
         let prepared = prepare::chapter_css(
             &parts.chapters,
@@ -458,6 +470,15 @@ impl BookBuilder {
             },
         )?;
         parts.chapter_css = prepared.chapter_css;
+        parts.font_orders = prepared.font_orders;
+        for data_fonts in [common_data_fonts, prepared.data_fonts] {
+            data_fonts.add_to(
+                &mut parts.fonts,
+                &mut total_fonts,
+                MAX_TOTAL_FONT_BYTES,
+                &mut warnings,
+            );
+        }
         parts.warnings = warnings.0;
         let read: HashSet<&str> = parts.css_files.iter().map(|f| f.0.as_str()).collect();
         let mut unread: Vec<String> = sheets
@@ -484,7 +505,8 @@ impl BookBuilder {
             let mut unused: Vec<String> = parts
                 .fonts
                 .keys()
-                .filter(|href| !named.contains(*href))
+                // `data:` の字体は、渡された物ではなく宣言そのもの。
+                .filter(|href| !named.contains(*href) && !crate::data_url::is_name(href))
                 .cloned()
                 .collect();
             unused.sort_unstable();
@@ -574,17 +596,6 @@ fn refused(what: &str, path: &str) -> Error {
 fn too_large(what: &str, path: &str) -> Error {
     let message = format!("limit exceeded: {what}: {path}");
     Error::new(ErrorKind::LimitExceeded, message)
-}
-
-/// `css` に `@font-face` の規則がありうるか。名前は大文字でも、エスケープでも書ける。
-fn may_declare_fonts(css: &str) -> bool {
-    let name = b"@font-face";
-    css.contains('@')
-        && (css.contains('\\')
-            || css
-                .as_bytes()
-                .windows(name.len())
-                .any(|window| window.eq_ignore_ascii_case(name)))
 }
 
 /// 画像 1 枚のページ。

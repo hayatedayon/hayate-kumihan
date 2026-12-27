@@ -2254,7 +2254,7 @@ mod tests {
         let mut style = RunStyle::from_computed(
             &crate::css::ComputedStyle::default(),
             &crate::LayoutSettings::default(),
-            &[],
+            &Default::default(),
         );
         std::rc::Rc::make_mut(&mut style.shape).family = FamilyChoice::Name(family.into());
         std::rc::Rc::make_mut(&mut style.shape).fallback_family = style.shape.family.clone();

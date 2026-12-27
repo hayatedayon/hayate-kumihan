@@ -370,6 +370,8 @@ fn read_declared_font<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) 
 
 /// How much the reading of fonts has expanded, for the tests.
 #[cfg(test)]
+mod style_font_tests;
+#[cfg(test)]
 pub(crate) mod tests_expanded {
     thread_local! {
         static BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -433,7 +435,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
     // Collect CSS text; scan it for writing-mode. manifest に書かれた順に
     // 集める（CSS は後に書いたものが勝つので、順が表示を決める）。
     let ManifestCss {
-        all: css_all,
+        all: mut css_all,
         files: mut css_files,
         vertical: mut css_vertical,
         unread,
@@ -496,6 +498,28 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
             }
         }
     }
+
+    // シートの `data:` の字体。CSS は名前に置き換えた物を持つ。
+    let mut data_fonts = crate::chapter_fonts::DataFonts::default();
+    let mut renamed = false;
+    for (href, css) in &mut css_files {
+        let before = css.len();
+        data_fonts.take(href, css);
+        renamed |= css.len() != before;
+    }
+    if renamed {
+        css_all.clear();
+        for (_, css) in &css_files {
+            css_all.push_str(css);
+            css_all.push('\n');
+        }
+    }
+    data_fonts.add_to(
+        &mut fonts,
+        &mut total_font_bytes,
+        options.font_byte_limit(),
+        &mut warnings,
+    );
 
     // Collect image resources.
     let mut images: HashMap<String, Vec<u8>> = HashMap::new();
@@ -584,7 +608,14 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         read_sheet(&mut zip, href)
     })?;
     css_vertical |= prepared.vertical;
+    prepared.data_fonts.add_to(
+        &mut fonts,
+        &mut total_font_bytes,
+        options.font_byte_limit(),
+        &mut warnings,
+    );
     let chapter_css = prepared.chapter_css;
+    let font_orders = prepared.font_orders;
 
     let cover = manifest.cover_item(cover_id.as_deref()).map(|item| {
         let item = cover_effective_item(&manifest, item);
@@ -711,6 +742,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         crate::direction::is_vertical(css_vertical, rtl_spine, metadata.language.as_deref());
     Ok(BookParts {
         layered_css: false,
+        font_orders,
         title,
         chapters,
         vertical,

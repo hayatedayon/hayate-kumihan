@@ -206,6 +206,7 @@ pub mod cache;
 mod cancel;
 pub mod cfi;
 mod chapter_cache;
+mod chapter_fonts;
 mod color;
 #[cfg(feature = "comic")]
 mod comic;
@@ -2387,6 +2388,8 @@ pub(crate) struct FontAlias {
     pub actual: String,
     /// `unicode-range` of the face; empty = all codepoints.
     pub unicode_ranges: Vec<(u32, u32)>,
+    /// この面を宣言した `@font-face` の控え（[`chapter_fonts::declaration_key`]）。
+    pub declared: Vec<crate::chapter_fonts::Declaration>,
 }
 
 /// The typesetting engine: owns the fonts ([`Fonts`]) that the glyphs of

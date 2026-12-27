@@ -1,8 +1,14 @@
 //! 章ごとの CSS と `epub:type` を、章の本文から準備する。シートの読み方は呼ぶ側が渡す。
 
 use crate::book::*;
+use crate::chapter_fonts::{
+    declaration_key, import_target, DataFonts, Declaration, FontOrders, MAX_CHAPTER_STYLE_REFS,
+    MAX_IMPORT_DEPTH,
+};
+use crate::css::media_may_match;
 use crate::html::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// All `epub:type` values in a document, deduplicated in
 /// document order (capped). A lightweight attribute scan; the
@@ -54,6 +60,11 @@ pub(crate) struct PreparedCss {
     pub(crate) chapter_css: Vec<Option<String>>,
     /// どれかの章の CSS が縦書きを指すか。
     pub(crate) vertical: bool,
+    /// `<style>` と、ここで引いたシートが `data:` で持つ字体。本の字体に足すのは呼ぶ側。
+    pub(crate) data_fonts: DataFonts,
+    /// 章ごとの `@font-face` の宣言の並びと、登録しないシート。本全体の並びは
+    /// [`book_font_order`] で足す。
+    pub(crate) font_orders: FontOrders,
 }
 
 /// 章の `<link>`・`<style>`・`@import` をたどり、章ごとの CSS をつなぐ。
@@ -78,6 +89,12 @@ pub(crate) fn chapter_css(
     // CSS の合計。どちらも上限を超えたら、それ以降の章は本全体の CSS だけで組む。
     let mut linked_css_bytes = 0usize;
     let mut chapter_css_bytes = 0usize;
+    let mut style_faces = StyleFaces::default();
+    let mut data_fonts = DataFonts::default();
+    let mut font_orders = FontOrders::default();
+    let mut sheet_faces = SheetFaces::default();
+    let mut matched: HashSet<String> = HashSet::new();
+    let mut unmatched: HashSet<String> = HashSet::new();
     // 同じ参照の並びを持つ章は、つないだ CSS も同じになる。全部の章が同じ大きな CSS を
     // `<link>` する本で、章ごとに読み直し・つなぎ直し・空白の除去を繰り返さないよう、
     // 1 度つないだ結果を覚えておく。
@@ -122,6 +139,9 @@ pub(crate) fn chapter_css(
                         <= MAX_TOTAL_CHAPTER_CSS_BYTES =>
                 {
                     chapter_css_bytes += known.len;
+                    font_orders
+                        .chapters
+                        .insert(chapter.href.clone(), Arc::clone(&known.order));
                     let copy = chapter_css[source].clone();
                     chapter_css.push(copy);
                 }
@@ -135,10 +155,13 @@ pub(crate) fn chapter_css(
         let refs = &cache_key.1;
         let mut joined = String::new();
         let mut too_deep = false;
+        let mut order: Vec<Declaration> = Vec::new();
         for style_ref in refs {
             let (css_text, base_href, media) = match style_ref {
                 StyleRef::Inline { css, media } => {
-                    (css.clone(), chapter.href.clone(), media.clone())
+                    let mut css = css.clone();
+                    data_fonts.take(&chapter.href, &mut css);
+                    (css, chapter.href.clone(), media.clone())
                 }
                 StyleRef::Link { href, media } => {
                     if is_external_sheet(href) {
@@ -151,6 +174,7 @@ pub(crate) fn chapter_css(
                         &mut raw_cache,
                         css_files,
                         &mut linked_css_bytes,
+                        &mut data_fonts,
                         &full,
                     );
                     match text {
@@ -160,8 +184,25 @@ pub(crate) fn chapter_css(
                 }
             };
             let mut load = |href: &str| -> Option<String> {
-                load_sheet(read, &mut raw_cache, css_files, &mut linked_css_bytes, href)
+                load_sheet(
+                    read,
+                    &mut raw_cache,
+                    css_files,
+                    &mut linked_css_bytes,
+                    &mut data_fonts,
+                    href,
+                )
             };
+            let applies = media.as_deref().is_none_or(media_may_match);
+            let inline = matches!(style_ref, StyleRef::Inline { .. });
+            if !inline {
+                let set = if applies {
+                    &mut matched
+                } else {
+                    &mut unmatched
+                };
+                set.insert(base_href.clone());
+            }
             let mut visited = vec![base_href.clone()];
             let expanded = expand_css_imports(
                 &css_text,
@@ -170,7 +211,28 @@ pub(crate) fn chapter_css(
                 &mut visited,
                 &mut load,
                 &mut too_deep,
+                &mut |href, css, holds| {
+                    let holds = holds && applies;
+                    let set = if holds { &mut matched } else { &mut unmatched };
+                    set.insert(href.to_string());
+                    if holds {
+                        order.extend(sheet_faces.of(href, css).iter().cloned());
+                    }
+                },
             );
+            if applies {
+                match style_ref {
+                    StyleRef::Link { .. } => {
+                        order.extend(sheet_faces.of(&base_href, &css_text).iter().cloned());
+                    }
+                    StyleRef::Inline { .. } => {
+                        match style_faces.add(&chapter.href, &css_text, &mut linked_css_bytes) {
+                            Some(faces) => order.extend(faces.iter().cloned()),
+                            None => warnings.push(past_budget, Some(&chapter.href)),
+                        }
+                    }
+                }
+            }
             match media {
                 Some(media) if !media.trim().is_empty() => {
                     joined.push_str(&format!("@media {} {{\n{}\n}}\n", media.trim(), expanded));
@@ -192,6 +254,7 @@ pub(crate) fn chapter_css(
         let vertical_here = crate::direction::declares_vertical(&joined);
         vertical |= vertical_here;
         let len = joined.len();
+        let order: Arc<[Declaration]> = order.into();
         // 章ごとの写しは章の数だけ持つので、合計が上限を超える章は持たない。
         if chapter_css_bytes.saturating_add(len) > MAX_TOTAL_CHAPTER_CSS_BYTES {
             warnings.push(past_budget, Some(&chapter.href));
@@ -203,12 +266,16 @@ pub(crate) fn chapter_css(
                     vertical: vertical_here,
                     too_deep,
                     source: None,
+                    order,
                 },
             );
             continue;
         }
         chapter_css_bytes += len;
         chapter_css.push(Some(joined));
+        font_orders
+            .chapters
+            .insert(chapter.href.clone(), Arc::clone(&order));
         joined_cache.insert(
             cache_key,
             JoinedChapterCss {
@@ -216,9 +283,13 @@ pub(crate) fn chapter_css(
                 vertical: vertical_here,
                 too_deep,
                 source: Some(chapter_index),
+                order,
             },
         );
     }
+
+    // `<style>` の字体の宣言は、シートの後ろに足す。同じ指定の字体はシートが先、次に前の章。
+    css_files.append(&mut style_faces.files);
 
     // リンクか `@import` が指していて、取れなかったシート。
     let mut skipped: Vec<(String, BookWarningKind)> = raw_cache
@@ -229,9 +300,12 @@ pub(crate) fn chapter_css(
     for (href, kind) in &skipped {
         warnings.push(*kind, Some(href));
     }
+    font_orders.skipped = &unmatched - &matched;
     Ok(PreparedCss {
         chapter_css,
         vertical,
+        data_fonts,
+        font_orders,
     })
 }
 
@@ -242,6 +316,7 @@ fn load_sheet(
     raw_cache: &mut HashMap<String, std::result::Result<String, BookWarningKind>>,
     css_files: &mut Vec<(String, String)>,
     linked_bytes: &mut usize,
+    data_fonts: &mut DataFonts,
     href: &str,
 ) -> Option<String> {
     if let Some(cached) = raw_cache.get(href) {
@@ -252,8 +327,15 @@ fn load_sheet(
         (*linked_bytes as u64).saturating_add(bytes) > MAX_TOTAL_CHAPTER_CSS_BYTES as u64
     };
     let loaded = match read(href) {
-        SheetRead::Found(css) if over(css.len() as u64) => Err(past_budget),
-        SheetRead::Found(css) => Ok(css),
+        SheetRead::Found(mut css) => {
+            // 上限は、埋め込みの字体を抜いた大きさで数える。
+            data_fonts.take(href, &mut css);
+            if over(css.len() as u64) {
+                Err(past_budget)
+            } else {
+                Ok(css)
+            }
+        }
         SheetRead::Unreadable {
             kind: BookWarningKind::ResourceUnreadable,
             size,
@@ -276,8 +358,123 @@ fn load_sheet(
     loaded.ok()
 }
 
-/// 1 つの章から読むスタイルの指定の数の上限。
-const MAX_CHAPTER_STYLE_REFS: usize = 64;
+/// `css` に `@font-face` の規則がありうるか。名前は大文字でも、エスケープでも書ける。
+pub(crate) fn may_declare_fonts(css: &str) -> bool {
+    let name = b"@font-face";
+    css.contains('@')
+        && (css.contains('\\')
+            || css
+                .as_bytes()
+                .windows(name.len())
+                .any(|window| window.eq_ignore_ascii_case(name)))
+}
+
+/// シートの `@font-face` の控え。同じ名前のシートは 1 度だけ解析する。
+#[derive(Default)]
+struct SheetFaces(HashMap<String, Arc<[Declaration]>>);
+
+impl SheetFaces {
+    fn of(&mut self, href: &str, css: &str) -> Arc<[Declaration]> {
+        if let Some(known) = self.0.get(href) {
+            return Arc::clone(known);
+        }
+        let faces = declarations(href, css);
+        self.0.insert(href.to_string(), Arc::clone(&faces));
+        faces
+    }
+}
+
+/// `css` が宣言する字体の控え。
+fn declarations(href: &str, css: &str) -> Arc<[Declaration]> {
+    if !may_declare_fonts(css) {
+        return Arc::default();
+    }
+    let faces = crate::css::StyleSheet::parse(css).font_faces;
+    faces
+        .iter()
+        .map(|face| declaration_key(href, face))
+        .collect()
+}
+
+/// `@font-face` を持つ章の `<style>`。字体の登録に使うので、章のファイル名（`src` を解く基準）と
+/// 中身を持つ。同じフォルダの章が同じ宣言を持つときは、最初の 1 つだけを持つ。
+#[derive(Default)]
+struct StyleFaces {
+    files: Vec<(String, String)>,
+    /// 見た中身（フォルダと中身）と、その宣言。
+    texts: HashMap<(String, String), Arc<[Declaration]>>,
+    /// 持った宣言の並び。
+    faces: HashSet<Arc<[Declaration]>>,
+}
+
+impl StyleFaces {
+    /// `css` が宣言する字体の控えを返し、字体があれば中身を持つ。CSS の合計の上限で持てないときは
+    /// `None`。
+    fn add(&mut self, href: &str, css: &str, css_bytes: &mut usize) -> Option<Arc<[Declaration]>> {
+        if !may_declare_fonts(css) {
+            return Some(Arc::default());
+        }
+        let dir = href.rfind('/').map_or("", |at| &href[..at]);
+        let key = (dir.to_string(), css.to_string());
+        if let Some(known) = self.texts.get(&key) {
+            return Some(Arc::clone(known));
+        }
+        let faces = declarations(href, css);
+        // 章ごとの規則だけが違う本で、宣言の同じ `<style>` を何度も持たない。
+        if !faces.is_empty() && !self.faces.contains(&faces) {
+            if css_bytes.saturating_add(css.len()) > MAX_TOTAL_CHAPTER_CSS_BYTES {
+                return None;
+            }
+            *css_bytes += css.len();
+            self.faces.insert(Arc::clone(&faces));
+            self.files.push((href.to_string(), css.to_string()));
+        }
+        self.texts.insert(key, Arc::clone(&faces));
+        Some(faces)
+    }
+}
+
+/// 本全体の CSS で組む章の `@font-face` の宣言の並び。章の `<style>` の項目（名前が章のファイル名）と、
+/// `skipped` のシートは数えない。
+pub(crate) fn book_font_order(
+    css_files: &[(String, String)],
+    chapters: &[ChapterPart],
+    skipped: &HashSet<String>,
+) -> Arc<[Declaration]> {
+    if !css_files.iter().any(|(_, css)| may_declare_fonts(css)) {
+        return Arc::default();
+    }
+    let chapters: HashSet<&str> = chapters.iter().map(|c| c.href.as_str()).collect();
+    let mut sheets: HashMap<&str, &str> = HashMap::new();
+    for (href, css) in css_files {
+        if !chapters.contains(href.as_str()) {
+            sheets.entry(href.as_str()).or_insert(css.as_str());
+        }
+    }
+    let mut faces = SheetFaces::default();
+    let mut order = Vec::new();
+    // 本全体の CSS は同じ名前で何枚もあるので、名前で引かずに 1 枚ずつ読む。
+    for (href, css) in css_files {
+        if chapters.contains(href.as_str()) || skipped.contains(href) {
+            continue;
+        }
+        expand_css_imports(
+            css,
+            href,
+            0,
+            &mut vec![href.clone()],
+            &mut |href| sheets.get(href).map(|css| (*css).to_string()),
+            &mut false,
+            &mut |imported, css, holds| {
+                if holds {
+                    order.extend(faces.of(imported, css).iter().cloned());
+                }
+            },
+        );
+        order.extend(declarations(href, css).iter().cloned());
+    }
+    order.into()
+}
 
 /// 章の参照の並びをつないだ結果のうち、同じ並びの章が使い回す分。
 struct JoinedChapterCss {
@@ -289,6 +486,34 @@ struct JoinedChapterCss {
     too_deep: bool,
     /// つないだ CSS を持つ章の番号。上限で持てなかったときは `None`。
     source: Option<usize>,
+    /// `@font-face` の宣言の並び。
+    order: Arc<[Declaration]>,
+}
+
+/// コメントと文字列の外の、最初の `@import` の位置。
+fn find_import(css: &str) -> Option<usize> {
+    let bytes = css.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                at = css[at + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |end| at + 4 + end);
+            }
+            quote @ (b'"' | b'\'') => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != quote && bytes[at] != b'\n' {
+                    at += 1 + usize::from(bytes[at] == b'\\');
+                }
+                at += 1;
+            }
+            b'\\' => at += 2,
+            b'@' if bytes[at..].starts_with(b"@import") => return Some(at),
+            _ => at += 1,
+        }
+    }
+    None
 }
 
 /// Whether a style sheet is named by a URL that leads out of the book. Such a
@@ -309,17 +534,18 @@ pub(super) fn expand_css_imports(
     visited: &mut Vec<String>,
     load: &mut dyn FnMut(&str) -> Option<String>,
     too_deep: &mut bool,
+    visit: &mut dyn FnMut(&str, &str, bool),
 ) -> String {
     if !css.contains("@import") {
         return css.to_string();
     }
-    if depth > 8 {
+    if depth > MAX_IMPORT_DEPTH {
         *too_deep = true;
         return css.to_string();
     }
     let mut out = String::with_capacity(css.len());
     let mut rest = css;
-    while let Some(pos) = rest.find("@import") {
+    while let Some(pos) = find_import(rest) {
         out.push_str(&rest[..pos]);
         let stmt = &rest[pos..];
         let Some(semi) = stmt.find(';') else {
@@ -328,14 +554,7 @@ pub(super) fn expand_css_imports(
         };
         let statement = &stmt[..semi];
         rest = &stmt[semi + 1..];
-        // Target: url(...) or a quoted string.
-        let target = extract_css_url(statement).or_else(|| {
-            let q = statement.find(['"', '\''])?;
-            let quote = statement.as_bytes()[q] as char;
-            let tail = &statement[q + 1..];
-            let end = tail.find(quote)?;
-            Some(tail[..end].to_string())
-        });
+        let target = import_target(statement);
         let Some(target) = target else { continue };
         if is_external_sheet(&target) {
             continue;
@@ -345,9 +564,6 @@ pub(super) fn expand_css_imports(
             continue;
         }
         let Some(sheet) = load(&href) else { continue };
-        visited.push(href.clone());
-        let expanded = expand_css_imports(&sheet, &href, depth + 1, visited, load, too_deep);
-        visited.pop();
         // Trailing conditions: drop `layer [name]` and
         // `supports(...)`; what remains is a media query.
         let after = statement
@@ -363,6 +579,20 @@ pub(super) fn expand_css_imports(
                 .map(|(_, m)| m.trim().to_string())
                 .unwrap_or_default();
         }
+        let applies = media_may_match(&media);
+        visited.push(href.clone());
+        // 読み込んだ先の後に、読み込んだシートを知らせる（重なりの順）。
+        let expanded = expand_css_imports(
+            &sheet,
+            &href,
+            depth + 1,
+            visited,
+            load,
+            too_deep,
+            &mut |href, css, holds| visit(href, css, holds && applies),
+        );
+        visit(&href, &sheet, applies);
+        visited.pop();
         if media.is_empty() {
             out.push_str(&expanded);
         } else {
@@ -375,16 +605,4 @@ pub(super) fn expand_css_imports(
     }
     out.push_str(rest);
     out
-}
-
-fn extract_css_url(statement: &str) -> Option<String> {
-    let start = statement.find("url(")? + 4;
-    let rest = &statement[start..];
-    let end = rest.find(')')?;
-    let url = rest[..end].trim().trim_matches(['"', '\'']);
-    if url.is_empty() {
-        None
-    } else {
-        Some(url.to_string())
-    }
 }

@@ -15,6 +15,7 @@
 
 use crate::anchor_table::{AnchorTable, Anchors};
 use crate::book::{Book, ImageProblem, ReadNotes};
+use crate::chapter_fonts::FontTable;
 use crate::color::Color;
 use crate::css::{
     AlignItems, BackgroundRepeat, BackgroundSize, BlendKeyword, BorderImageRepeat, BoxPosition,
@@ -1685,15 +1686,16 @@ fn svg_setting_families<'a>(
 /// 行き先の無い語は `None`。引用符で囲んだ名前は、そのまま名前。
 ///
 /// [`generic_alias`]: crate::css::generic_alias
-fn book_family_name<'a>(entry: &'a str, font_aliases: &[FontAlias]) -> Option<&'a str> {
+fn book_family_name<'a>(entry: &'a str, font_aliases: &FontTable) -> Option<&'a str> {
     if let Some(quoted) = entry.strip_prefix('"').and_then(|e| e.strip_suffix('"')) {
         return Some(quoted);
     }
     match crate::css::generic_alias(entry) {
         Some(generic)
-            if !font_aliases
-                .iter()
-                .any(|alias| alias.family.eq_ignore_ascii_case(entry)) =>
+            if font_aliases
+                .family(&entry.to_ascii_lowercase())
+                .next()
+                .is_none() =>
         {
             generic
         }
@@ -1725,7 +1727,7 @@ impl RunStyle {
     fn from_computed(
         style: &ComputedStyle,
         settings: &LayoutSettings,
-        font_aliases: &[FontAlias],
+        font_aliases: &FontTable,
     ) -> Self {
         // 本の指定を使わない設定でも、利用者のシートの指定は残す。
         let users = style
@@ -1974,15 +1976,13 @@ impl RunStyle {
 /// whose declared range covers the weight counts as exact).
 /// Returns the family name the font file reports.
 fn resolve_font_alias_entry<'a>(
-    aliases: &'a [FontAlias],
+    aliases: &'a FontTable,
     family: &str,
     weight: u16,
     italic: bool,
 ) -> Option<&'a FontAlias> {
-    let family = family.to_ascii_lowercase();
     aliases
-        .iter()
-        .filter(|a| a.family == family)
+        .family(&family.to_ascii_lowercase())
         .min_by_key(|a| {
             let slant_penalty = u32::from(a.italic != italic) * 1_000_000;
             slant_penalty + crate::font_order::css_weight_rank(weight, a.weight, a.weight_max)
@@ -5735,7 +5735,7 @@ struct Generator<'a, 'f, 'c> {
     book: &'a Book,
     css: &'a StyleSheet,
     settings: &'a LayoutSettings,
-    font_aliases: &'a [FontAlias],
+    font_aliases: &'a FontTable,
     vertical: bool,
     line: LineExtent,
     shaper: &'a mut Shaper<'f>,
@@ -8408,7 +8408,7 @@ fn chapter_segments(
     run: LayoutRun,
     css: &StyleSheet,
     resolve_ctx: &ResolveContext,
-    font_aliases: &[FontAlias],
+    font_aliases: &FontTable,
     vertical: bool,
     image_cache: &mut ImageCache,
     svg_fonts: &mut SvgFontCache,
@@ -11163,7 +11163,7 @@ impl BoxTree {
 fn rule_item(
     style: &ComputedStyle,
     settings: &LayoutSettings,
-    font_aliases: &[FontAlias],
+    font_aliases: &FontTable,
     vertical: bool,
 ) -> Option<Item> {
     let text = RunStyle::from_computed(style, settings, font_aliases)
@@ -16551,7 +16551,7 @@ pub(crate) fn layout_chapter(
         book,
         chapter_index,
         settings,
-        font_aliases,
+        &FontTable::new(font_aliases.to_vec()),
         latin,
         &shared,
     )
@@ -16587,7 +16587,7 @@ pub(crate) fn layout_chapter_of(
     book: &Book,
     chapter_index: usize,
     settings: &LayoutSettings,
-    font_aliases: &[FontAlias],
+    font_aliases: &FontTable,
     latin: bool,
     shared: &RunShared,
 ) -> LayoutOutcome {
@@ -16616,7 +16616,8 @@ pub(crate) fn layout_chapter_of(
     if let Some(counter) = &shared.limits.chapter_counter {
         counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    layout_chapters(fs, book, settings, font_aliases, &[text], latin, shared)
+    let font_aliases = crate::chapter_fonts::chapter_aliases(book, text.href, font_aliases);
+    layout_chapters(fs, book, settings, &font_aliases, &[text], latin, shared)
 }
 
 /// 要素そのものの `content` が、中身の代わりになる値か。
@@ -17050,7 +17051,7 @@ fn layout_chapters(
     fs: &mut FontSystem,
     book: &Book,
     settings: &LayoutSettings,
-    font_aliases: &[FontAlias],
+    font_aliases: &FontTable,
     range: &[ChapterText],
     latin: bool,
     shared: &RunShared,
@@ -17134,7 +17135,7 @@ fn layout_chapters_inner(
     fs: &mut FontSystem,
     book: &Book,
     run: LayoutRun,
-    font_aliases: &[FontAlias],
+    font_aliases: &FontTable,
     range: &[ChapterText],
     css: &StyleSheet,
     mut vertical: bool,
@@ -20106,6 +20107,7 @@ mod font_alias_tests {
             italic,
             actual: actual.to_string(),
             unicode_ranges: Vec::new(),
+            declared: Vec::new(),
         }
     }
 
@@ -20134,6 +20136,7 @@ mod font_alias_tests {
                 .iter()
                 .map(|&w| alias(w, w, false, &format!("w{w}")))
                 .collect();
+            let aliases = FontTable::new(aliases);
             resolve_font_alias_entry(&aliases, "samplesans", want, false)
                 .unwrap()
                 .actual
@@ -20157,12 +20160,12 @@ mod font_alias_tests {
 
     #[test]
     fn picks_closest_face_by_weight_and_slant() {
-        let aliases = vec![
+        let aliases = FontTable::new(vec![
             alias(400, 400, false, "Sans Regular"),
             alias(700, 700, false, "Sans Bold"),
             alias(400, 400, true, "Sans Italic"),
             alias(700, 700, true, "Sans Bold Italic"),
-        ];
+        ]);
         let pick = |w, i| {
             resolve_font_alias_entry(&aliases, "SampleSans", w, i)
                 .unwrap()
@@ -20177,7 +20180,7 @@ mod font_alias_tests {
         assert_eq!(pick(900, true), "Sans Bold Italic");
         assert!(resolve_font_alias_entry(&aliases, "Other", 400, false).is_none());
         // A declared range covers weights inside it exactly.
-        let variable = vec![alias(100, 900, false, "Sans Variable")];
+        let variable = FontTable::new(vec![alias(100, 900, false, "Sans Variable")]);
         assert_eq!(
             resolve_font_alias_entry(&variable, "samplesans", 550, false)
                 .map(|a| a.actual.as_str()),
@@ -20258,8 +20261,11 @@ mod table_alloc_tests {
         fs.db_mut()
             .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
         let mut shaper = Shaper::new(&mut fs);
-        let style =
-            RunStyle::from_computed(&ComputedStyle::default(), &LayoutSettings::default(), &[]);
+        let style = RunStyle::from_computed(
+            &ComputedStyle::default(),
+            &LayoutSettings::default(),
+            &Default::default(),
+        );
         let mut items = Vec::new();
         push_horizontal_text(&mut shaper, "あ「い", 20.0, &style, 0, &mut items);
         items.retain(|i| matches!(i, Item::Glyph(_)));
@@ -20287,8 +20293,11 @@ mod table_alloc_tests {
         fs.db_mut()
             .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
         let mut shaper = Shaper::new(&mut fs);
-        let style =
-            RunStyle::from_computed(&ComputedStyle::default(), &LayoutSettings::default(), &[]);
+        let style = RunStyle::from_computed(
+            &ComputedStyle::default(),
+            &LayoutSettings::default(),
+            &Default::default(),
+        );
         let mut items = Vec::new();
         push_horizontal_text(&mut shaper, "「\u{200e}い", 20.0, &style, 0, &mut items);
         items.retain(|i| matches!(i, Item::Glyph(_)));
@@ -20326,7 +20335,7 @@ mod variation_tests {
             ],
             ..ComputedStyle::default()
         };
-        let run = RunStyle::from_computed(&style, &LayoutSettings::default(), &[]);
+        let run = RunStyle::from_computed(&style, &LayoutSettings::default(), &Default::default());
         assert_eq!(run.shape.weight, 650);
         assert_eq!(run.shape.font_stretch, 75.0);
         assert!(run.shape.italic);
@@ -20343,8 +20352,11 @@ mod hyphen_tests {
         fs.db_mut()
             .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
         let mut shaper = Shaper::new(&mut fs);
-        let mut style =
-            RunStyle::from_computed(&ComputedStyle::default(), &LayoutSettings::default(), &[]);
+        let mut style = RunStyle::from_computed(
+            &ComputedStyle::default(),
+            &LayoutSettings::default(),
+            &Default::default(),
+        );
         std::rc::Rc::make_mut(&mut style.shape).word_lang = word_lang;
         let mut items = Vec::new();
         push_horizontal_text(&mut shaper, text, 40.0, &style, 0, &mut items);
@@ -21247,7 +21259,11 @@ mod glyph_tests {
     }
 
     fn plain_style() -> RunStyle {
-        RunStyle::from_computed(&ComputedStyle::default(), &LayoutSettings::default(), &[])
+        RunStyle::from_computed(
+            &ComputedStyle::default(),
+            &LayoutSettings::default(),
+            &Default::default(),
+        )
     }
 
     /// 字体の部分の境で詰める手間は、部分の字形の数だけ。送りの無い字が続いても、前をさかのぼらない。
@@ -21315,7 +21331,7 @@ mod glyph_tests {
                 font_family: "HayateTestSerif".to_string(),
                 ..LayoutSettings::default()
             };
-            let style = RunStyle::from_computed(&computed, &settings, &[]);
+            let style = RunStyle::from_computed(&computed, &settings, &Default::default());
             let glyphs = shaper.shape(text, 20.0, false, &style, 0);
             glyphs.iter().map(|g| g.glyph_id).collect::<Vec<_>>()
         };
@@ -21859,7 +21875,8 @@ mod glyph_tests {
             text_orientation: Some(orientation),
             ..ComputedStyle::default()
         };
-        let style = RunStyle::from_computed(&computed, &LayoutSettings::default(), &[]);
+        let style =
+            RunStyle::from_computed(&computed, &LayoutSettings::default(), &Default::default());
         let mut items = Vec::new();
         push_vertical_text(&mut shaper, text, 40.0, &style, 10, &mut items);
         items
@@ -21991,7 +22008,8 @@ mod glyph_tests {
                 font_family: Some("HayateTestDash".to_string()),
                 ..ComputedStyle::default()
             };
-            let style = RunStyle::from_computed(&computed, &LayoutSettings::default(), &[]);
+            let style =
+                RunStyle::from_computed(&computed, &LayoutSettings::default(), &Default::default());
             let glyphs = shaper.shape(&text, 40.0, false, &style, 0);
             assert_eq!(glyphs.len(), 4);
             assert!(glyphs.iter().all(|g| !g.turned && g.glyph_id != 0));
@@ -22017,7 +22035,8 @@ mod glyph_tests {
                 font_family: Some("HayateTestSerif".to_string()),
                 ..ComputedStyle::default()
             };
-            let style = RunStyle::from_computed(&computed, &LayoutSettings::default(), &[]);
+            let style =
+                RunStyle::from_computed(&computed, &LayoutSettings::default(), &Default::default());
             let mut items = Vec::new();
             push_vertical_text(&mut shaper, text, 40.0, &style, 10, &mut items);
             let mark = items.iter().find_map(|item| match item {
@@ -22110,7 +22129,8 @@ mod glyph_tests {
                 text_orientation: Some(orientation),
                 ..ComputedStyle::default()
             };
-            let mut style = RunStyle::from_computed(&computed, &LayoutSettings::default(), &[]);
+            let mut style =
+                RunStyle::from_computed(&computed, &LayoutSettings::default(), &Default::default());
             std::rc::Rc::make_mut(&mut style.shape).letter_spacing = letter_spacing;
             let mut items = Vec::new();
             let text = "あ\u{2014}\u{2014}あ\u{2015}\u{2015}\u{2026}";
@@ -22142,7 +22162,8 @@ mod glyph_tests {
             ..ComputedStyle::default()
         };
         for orientation in [TextOrientation::Mixed, TextOrientation::Upright] {
-            let mut style = RunStyle::from_computed(&computed, &LayoutSettings::default(), &[]);
+            let mut style =
+                RunStyle::from_computed(&computed, &LayoutSettings::default(), &Default::default());
             std::rc::Rc::make_mut(&mut style.shape).text_orientation = orientation;
             style.paint.link = Some("x".into());
             let mut items = Vec::new();
@@ -22213,7 +22234,8 @@ mod glyph_tests {
             font_family: Some("HayateTestSerif".to_string()),
             ..ComputedStyle::default()
         };
-        let style = RunStyle::from_computed(&computed, &LayoutSettings::default(), &[]);
+        let style =
+            RunStyle::from_computed(&computed, &LayoutSettings::default(), &Default::default());
         let mut both = [false, true].map(|vertical| {
             let mut items = Vec::new();
             let push = if vertical {
@@ -22332,7 +22354,8 @@ mod glyph_tests {
                 font_family: Some(list.to_string()),
                 ..ComputedStyle::default()
             };
-            let run = RunStyle::from_computed(&style, &LayoutSettings::default(), &[]);
+            let run =
+                RunStyle::from_computed(&style, &LayoutSettings::default(), &Default::default());
             match &shaper.usable_family(&run.shape) {
                 FamilyChoice::Name(name) => format!("name:{name}"),
                 FamilyChoice::Book { name, .. } => format!("name:{name}"),

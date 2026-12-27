@@ -379,6 +379,7 @@ fn a_font_that_no_font_face_names_is_reported() {
         .common_css(face)
         .font("fonts/a.ttf", vec![0])
         .font("fonts/b.ttf", vec![0])
+        .font("fonts/c.ttf", vec![0])
         .chapter_html("c.xhtml", style)
         .build()
         .unwrap();
@@ -388,7 +389,24 @@ fn a_font_that_no_font_face_names_is_reported() {
         .filter(|w| w.kind == BookWarningKind::UnusedResource)
         .map(|w| w.href.as_deref())
         .collect();
-    assert_eq!(unused, [Some("fonts/b.ttf")]);
+    assert_eq!(unused, [Some("fonts/c.ttf")]);
+}
+
+#[test]
+fn a_font_face_in_a_style_element_loads_the_book_font() {
+    let style = "<html><head><style>@font-face { font-family: Emb; src: url(../fonts/a.ttf) } \
+        p { font-family: Emb }</style></head><body><p>あい</p></body></html>";
+    let book = BookBuilder::new()
+        .font("fonts/a.ttf", SERIF.to_vec())
+        .chapter_html("text/c.xhtml", style)
+        .chapter_html("text/d.xhtml", style)
+        .build()
+        .unwrap();
+    assert!(book.warnings().is_empty(), "{:?}", book.warnings());
+    let engine = Engine::new();
+    let mut session = engine.session(book).unwrap();
+    session.layout(&LayoutSettings::default()).unwrap();
+    assert_eq!(engine.fonts.lock().book_fonts.len(), 1);
 }
 
 #[test]
@@ -558,4 +576,114 @@ fn image_pages_make_the_book_a_comic_archive_of_them_makes() {
     assert_eq!(built.cover, comic.cover);
     assert_eq!(built.vertical, comic.vertical);
     assert_eq!(built.page_progression, comic.page_progression);
+}
+
+/// タイの字などを持つ字体と、欧文と和文の字を持つ字体。どちらも `A` を持つ。
+const INDIC: &[u8] = include_bytes!("../tests/fonts/HayateTestIndic.ttf");
+const SERIF: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
+
+/// 章の番号と、その章の字を描いた本の字体の PostScript 名。
+fn drawn_fonts(book: Book) -> Vec<(usize, String)> {
+    let engine = Engine::builder().system_fonts(false).build();
+    let mut session = engine.session(book).unwrap();
+    let pages = session.layout(&LayoutSettings::default()).unwrap().pages;
+    let state = engine.fonts.lock();
+    let mut out = Vec::new();
+    for page in &pages {
+        for item in &page.items {
+            let crate::display::DisplayItem::Glyph(glyph) = item else {
+                continue;
+            };
+            let face = state.system.db().face(glyph.font_id.0).unwrap();
+            out.push((page.chapter_index, face.post_script_name.clone()));
+        }
+    }
+    out
+}
+
+fn row(chapter: usize, name: &str) -> (usize, String) {
+    (chapter, name.to_string())
+}
+
+fn declaring(src: &str) -> String {
+    format!("@font-face {{ font-family: Bk; src: url({src}) }}")
+}
+
+fn styled(style: &str) -> String {
+    format!(
+        "<html><head><style>{style} p {{ font-family: Bk }}</style></head>\
+         <body><p>A</p></body></html>"
+    )
+}
+
+#[test]
+fn chapters_of_a_built_book_draw_with_the_font_their_style_element_declares() {
+    let book = BookBuilder::new()
+        .font("i.ttf", INDIC.to_vec())
+        .font("s.ttf", SERIF.to_vec())
+        .chapter_html("c.xhtml", styled(&declaring("i.ttf")))
+        .chapter_html("d.xhtml", styled(&declaring("s.ttf")))
+        .build()
+        .unwrap();
+    assert!(book.warnings().is_empty(), "{:?}", book.warnings());
+    assert_eq!(
+        drawn_fonts(book),
+        [
+            row(0, "HayateTestIndic-Regular"),
+            row(1, "HayateTestSerif-Regular")
+        ]
+    );
+}
+
+#[test]
+fn the_later_of_two_common_declarations_is_used() {
+    let book = BookBuilder::new()
+        .font("i.ttf", INDIC.to_vec())
+        .font("s.ttf", SERIF.to_vec())
+        .common_css(declaring("i.ttf"))
+        .common_css(declaring("s.ttf"))
+        .common_css("p { font-family: Bk } @font-face { font-family: O; src: url(i.ttf) }")
+        .chapter_html("c.xhtml", "<html><body><p>A</p></body></html>")
+        .build()
+        .unwrap();
+    assert_eq!(drawn_fonts(book), [row(0, "HayateTestSerif-Regular")]);
+}
+
+fn data_url(bytes: &[u8]) -> String {
+    const SIGNS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::from("data:font/ttf;base64,");
+    for chunk in bytes.chunks(3) {
+        let mut three = [0u8; 3];
+        three[..chunk.len()].copy_from_slice(chunk);
+        let n = u32::from_be_bytes([0, three[0], three[1], three[2]]);
+        for i in 0..4 {
+            out.push(if i <= chunk.len() {
+                SIGNS[(n >> (18 - 6 * i)) as usize & 63] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+#[test]
+fn a_data_url_font_of_a_built_book_is_registered() {
+    let common = BookBuilder::new()
+        .common_css(format!(
+            "{} p {{ font-family: Bk }}",
+            declaring(&data_url(SERIF))
+        ))
+        .chapter_html("c.xhtml", "<html><body><p>A</p></body></html>")
+        .build()
+        .unwrap();
+    let own = BookBuilder::new()
+        .chapter_html("c.xhtml", styled(&declaring(&data_url(SERIF))))
+        .build()
+        .unwrap();
+    for book in [common, own] {
+        assert!(book.warnings().is_empty(), "{:?}", book.warnings());
+        assert!(book.css_files().iter().all(|f| !f.1.contains("base64")));
+        assert_eq!(drawn_fonts(book), [row(0, "HayateTestSerif-Regular")]);
+    }
 }

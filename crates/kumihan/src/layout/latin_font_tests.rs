@@ -335,6 +335,7 @@ fn override_sets_japanese_in_the_mincho_and_not_in_the_book_font() {
         italic: false,
         actual: "Embedded".into(),
         unicode_ranges: Vec::new(),
+        declared: Vec::new(),
     }];
     let book = book("p { font-family: Emb }", "<p>a漢</p>");
     for (family, latin) in [("Latin Only, serif", None), ("serif", Some("Latin Only"))] {

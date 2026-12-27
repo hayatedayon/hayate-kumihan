@@ -2,7 +2,7 @@
 
 use super::common::*;
 use super::*;
-use crate::book::BookParts;
+use crate::book::{BookParts, Warnings, MAX_TOTAL_FONT_BYTES};
 use crate::html::{
     local_of, prepare, style_refs_prepared, tag_local_name, tag_qname, Gathered, Lexer, Node,
     Nodes, RubyEnds, StyleRef,
@@ -240,6 +240,7 @@ pub(crate) fn html_book(html: &str, title_hint: &str) -> BookParts {
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| title_hint.to_string());
     let mut css = String::new();
+    let mut data_fonts = crate::chapter_fonts::DataFonts::default();
     for style in style_refs_prepared(&cleaned, usize::MAX) {
         // 指す先のファイルは読まないので、`<style>` の中身だけを使う。
         let StyleRef::Inline { css: sheet, media } = style else {
@@ -248,6 +249,8 @@ pub(crate) fn html_book(html: &str, title_hint: &str) -> BookParts {
         if css.len() >= MAX_HTML_CSS_BYTES {
             break;
         }
+        let mut sheet = sheet;
+        data_fonts.take("index.html", &mut sheet);
         match media.as_deref().map(str::trim) {
             Some(media) if !media.is_empty() => {
                 css.push_str(&format!("@media {media} {{\n{sheet}\n}}\n"));
@@ -258,6 +261,15 @@ pub(crate) fn html_book(html: &str, title_hint: &str) -> BookParts {
             }
         }
     }
+    let mut fonts = std::collections::HashMap::new();
+    let mut warnings = Warnings::default();
+    data_fonts.add_to(&mut fonts, &mut 0, MAX_TOTAL_FONT_BYTES, &mut warnings);
+    // 字体の登録は `css_files` の宣言を読む。章の名前とは別の名前にする。
+    let css_files = if fonts.is_empty() {
+        Vec::new()
+    } else {
+        vec![("index.css".to_string(), css.clone())]
+    };
     let body = body_inner(html).unwrap_or(html).to_string();
     let vertical = lower.contains("vertical-rl") || lower.contains("vertical-lr");
     let mut book = BookParts {
@@ -280,6 +292,9 @@ pub(crate) fn html_book(html: &str, title_hint: &str) -> BookParts {
             PageProgressionDirection::Ltr
         },
         css,
+        css_files,
+        fonts,
+        warnings: warnings.0,
         metadata: Metadata {
             titles: vec![title],
             ..Metadata::default()

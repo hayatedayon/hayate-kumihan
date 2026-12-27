@@ -650,6 +650,7 @@ fn faces_with_book_font(
         italic: false,
         actual: "Emb".into(),
         unicode_ranges: Vec::new(),
+        declared: Vec::new(),
     }];
     let outcome = super::layout_chapter(fs, book, 0, settings, &aliases);
     let mut out = std::collections::HashMap::new();

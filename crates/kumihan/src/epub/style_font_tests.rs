@@ -1,0 +1,536 @@
+//! 章の `<style>` の `@font-face`。
+
+use super::*;
+use crate::display::DisplayItem;
+use crate::{Book, Engine, LayoutSettings};
+use std::io::Write;
+
+/// タイの字などを持つ字体。
+const INDIC: &[u8] = include_bytes!("../../tests/fonts/HayateTestIndic.ttf");
+/// 欧文と和文の字を持つ字体。
+const SERIF: &[u8] = include_bytes!("../../tests/fonts/HayateTestSerif.ttf");
+
+const UID: &str = "urn:uuid:12345678-1234-1234-1234-123456789abc";
+
+/// `OEBPS/text/` に章を、`OEBPS/fonts/` に字体を、`OEBPS/styles/` にシートを持つ EPUB。
+struct Epub<'a> {
+    chapters: &'a [String],
+    sheet: Option<&'a str>,
+    fonts: &'a [(&'a str, Vec<u8>)],
+    encryption: Option<&'a str>,
+}
+
+impl Epub<'_> {
+    fn open(&self) -> Book {
+        self.open_with(crate::OpenOptions::default())
+    }
+
+    fn open_with(&self, options: crate::OpenOptions) -> Book {
+        let mut manifest = String::new();
+        let mut spine = String::new();
+        for i in 0..self.chapters.len() {
+            manifest.push_str(&format!(
+                "<item id=\"c{i}\" href=\"text/c{i}.xhtml\" media-type=\"application/xhtml+xml\"/>"
+            ));
+            spine.push_str(&format!("<itemref idref=\"c{i}\"/>"));
+        }
+        if self.sheet.is_some() {
+            manifest.push_str("<item id=\"s\" href=\"styles/s.css\" media-type=\"text/css\"/>");
+        }
+        for (i, (name, _)) in self.fonts.iter().enumerate() {
+            manifest.push_str(&format!(
+                "<item id=\"f{i}\" href=\"fonts/{name}\" media-type=\"font/ttf\"/>"
+            ));
+        }
+        let opf = format!(
+            "<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" \
+             unique-identifier=\"u\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+             <dc:identifier id=\"u\">{UID}</dc:identifier><dc:title>t</dc:title></metadata>\
+             <manifest>{manifest}</manifest><spine>{spine}</spine></package>"
+        );
+        let container = "<?xml version=\"1.0\"?><container version=\"1.0\" \
+             xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles>\
+             <rootfile full-path=\"OEBPS/content.opf\" \
+             media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
+        let mut files: Vec<(String, Vec<u8>)> = vec![
+            ("META-INF/container.xml".into(), container.into()),
+            ("OEBPS/content.opf".into(), opf.into_bytes()),
+        ];
+        if let Some(encryption) = self.encryption {
+            files.push(("META-INF/encryption.xml".into(), encryption.into()));
+        }
+        for (i, chapter) in self.chapters.iter().enumerate() {
+            files.push((
+                format!("OEBPS/text/c{i}.xhtml"),
+                chapter.clone().into_bytes(),
+            ));
+        }
+        if let Some(sheet) = self.sheet {
+            files.push(("OEBPS/styles/s.css".into(), sheet.into()));
+        }
+        for (name, bytes) in self.fonts {
+            files.push((format!("OEBPS/fonts/{name}"), bytes.clone()));
+        }
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let entry = zip::write::SimpleFileOptions::default();
+        for (name, bytes) in files {
+            zip.start_file(name, entry).unwrap();
+            zip.write_all(&bytes).unwrap();
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        options
+            .open_bytes(&bytes, crate::formats::Format::Epub)
+            .unwrap()
+    }
+}
+
+fn face(family: &str, src: &str) -> String {
+    format!("@font-face {{ font-family: {family}; src: url({src}); }}\n")
+}
+
+fn chapter(style: &str, body: &str) -> String {
+    format!("<html><head><style>{style}</style></head><body>{body}</body></html>")
+}
+
+/// 本の字体で描いた字について、章・字・字体の PostScript 名。本の字体でない字は、名前が空。
+fn drawn(engine: &Engine, book: Book) -> Vec<(usize, char, String)> {
+    let mut session = engine.session(book).unwrap();
+    let pages = session.layout(&LayoutSettings::default()).unwrap().pages;
+    let state = engine.fonts.lock();
+    let mut out = Vec::new();
+    for page in &pages {
+        for item in &page.items {
+            let DisplayItem::Glyph(g) = item else {
+                continue;
+            };
+            let face = state.system.db().face(g.font_id.0).unwrap();
+            let name = if crate::fonts::is_book_face(face) {
+                face.post_script_name.clone()
+            } else {
+                String::new()
+            };
+            out.push((page.chapter_index, g.ch, name));
+        }
+    }
+    out
+}
+
+fn engine() -> Engine {
+    Engine::builder().system_fonts(false).build()
+}
+
+#[test]
+fn a_font_declared_in_a_style_element_is_registered() {
+    let style = format!("{}p {{ font-family: Bk }}", face("Bk", "../fonts/i.ttf"));
+    let book = Epub {
+        chapters: &[chapter(&style, "<p>ก</p>"), chapter(&style, "<p>ก</p>")],
+        sheet: None,
+        fonts: &[("i.ttf", INDIC.to_vec())],
+        encryption: None,
+    }
+    .open();
+    // 同じ宣言は 1 つだけ持つ。
+    assert_eq!(book.css_files().len(), 1);
+    let engine = engine();
+    let found = drawn(&engine, book.clone());
+    assert_eq!(found.len(), 2);
+    assert!(
+        found.iter().all(|(_, _, name)| !name.is_empty()),
+        "{found:?}"
+    );
+    let _session = engine.session(book).unwrap();
+    assert_eq!(engine.stats().book_fonts, 1);
+}
+
+/// 章ごとの、字を描いた本の字体の名前。
+fn names(chapters: &[String], sheet: Option<&str>) -> Vec<(usize, char, String)> {
+    let book = Epub {
+        chapters,
+        sheet,
+        fonts: &[("i.ttf", INDIC.to_vec()), ("s.ttf", SERIF.to_vec())],
+        encryption: None,
+    }
+    .open();
+    drawn(&engine(), book)
+}
+
+fn row(chapter: usize, ch: char, name: &str) -> (usize, char, String) {
+    (chapter, ch, name.to_string())
+}
+
+const I: &str = "HayateTestIndic-Regular";
+const S: &str = "HayateTestSerif-Regular";
+const LINK: &str = "<link rel=\"stylesheet\" href=\"../styles/s.css\"/>";
+const BK: &str = "p { font-family: Bk }";
+
+/// 章ごとに持つ字の違う字体を、同じ family 名で宣言する本。どの章も自分の字体で描く。
+#[test]
+fn each_chapter_draws_with_the_face_it_declares() {
+    let found = names(
+        &[
+            chapter(
+                &format!("{}{BK}", face("Bk", "../fonts/i.ttf")),
+                "<p>Aก</p>",
+            ),
+            chapter(
+                &format!("{}{BK}", face("Bk", "../fonts/s.ttf")),
+                "<p>Aあ</p>",
+            ),
+        ],
+        None,
+    );
+    assert_eq!(
+        found,
+        [
+            row(0, 'A', I),
+            row(0, 'ก', I),
+            row(1, 'A', S),
+            row(1, 'あ', S)
+        ]
+    );
+}
+
+#[test]
+fn the_later_of_two_declarations_of_a_chapter_wins() {
+    let both = |first: &str, second: &str| {
+        chapter(
+            &format!("{}{}{BK}", face("Bk", first), face("Bk", second)),
+            "<p>A</p>",
+        )
+    };
+    let found = names(
+        &[
+            both("../fonts/i.ttf", "../fonts/s.ttf"),
+            both("../fonts/s.ttf", "../fonts/i.ttf"),
+        ],
+        None,
+    );
+    assert_eq!(found, [row(0, 'A', S), row(1, 'A', I)]);
+}
+
+#[test]
+fn a_sheet_and_a_style_element_win_by_their_order_in_the_chapter() {
+    let own = format!("<style>{}</style>", face("Bk", "../fonts/i.ttf"));
+    let page = |head: String| {
+        format!("<html><head>{head}<style>{BK}</style></head><body><p>A</p></body></html>")
+    };
+    let sheet = face("Bk", "../fonts/s.ttf");
+    let found = names(
+        &[
+            page(format!("{LINK}{own}")),
+            page(format!("{own}{LINK}")),
+            page(LINK.to_string()),
+        ],
+        Some(&sheet),
+    );
+    assert_eq!(found, [row(0, 'A', I), row(1, 'A', S), row(2, 'A', S)]);
+}
+
+/// `@import` した先は、した側の宣言より前。
+#[test]
+fn an_imported_sheet_comes_before_the_rules_that_import_it() {
+    let importing = format!(
+        "@import url(../styles/s.css);\n{}{BK}",
+        face("Bk", "../fonts/i.ttf")
+    );
+    let linking =
+        format!("<html><head>{LINK}<style>{BK}</style></head><body><p>A</p></body></html>");
+    let sheet = face("Bk", "../fonts/s.ttf");
+    let found = names(&[chapter(&importing, "<p>A</p>"), linking], Some(&sheet));
+    assert_eq!(found, [row(0, 'A', I), row(1, 'A', S)]);
+}
+
+/// 宣言を持たない章は、本のほかの宣言の字体を使う。
+#[test]
+fn a_chapter_without_the_declaration_takes_one_of_the_book() {
+    let found = names(
+        &[
+            chapter(&format!("{}{BK}", face("Bk", "../fonts/s.ttf")), "<p>A</p>"),
+            chapter(BK, "<p>A</p>"),
+        ],
+        None,
+    );
+    assert_eq!(found, [row(0, 'A', S), row(1, 'A', S)]);
+}
+
+#[test]
+fn what_is_not_a_rule_is_not_registered() {
+    let comment = format!("/* {} */", face("Bk", "../fonts/i.ttf"));
+    let hidden = format!(
+        "<html><head><!-- <style>{}</style> --></head><body><p>a</p></body></html>",
+        face("Bk", "../fonts/i.ttf")
+    );
+    let outside = face("Bk", "https://example.com/i.ttf");
+    let book = Epub {
+        chapters: &[
+            chapter(&comment, "<p>a</p>"),
+            hidden,
+            chapter(&outside, "<p>a</p>"),
+        ],
+        sheet: None,
+        fonts: &[("i.ttf", INDIC.to_vec())],
+        encryption: None,
+    }
+    .open();
+    let engine = engine();
+    let _session = engine.session(book).unwrap();
+    assert_eq!(engine.stats().book_fonts, 0);
+}
+
+#[test]
+fn a_rule_under_a_condition_counts_only_where_a_screen_can_meet_it() {
+    let rule = face("Bk", "../fonts/i.ttf");
+    for (before, after, used) in [
+        ("@media print {", "}", false),
+        ("@media speech, print {", "}", false),
+        ("@media not screen {", "}", false),
+        ("@supports (nosuch: thing) {", "}", false),
+        ("@media screen {", "}", true),
+        ("@media (max-width: 1px) {", "}", true),
+        ("@supports (display: block) {", "}", true),
+        ("@layer a {", "}", true),
+    ] {
+        let style = format!("{before} {rule} {after} p {{ font-family: Bk }}");
+        let book = Epub {
+            chapters: &[chapter(&style, "<p>ก</p>")],
+            sheet: None,
+            fonts: &[("i.ttf", INDIC.to_vec())],
+            encryption: None,
+        }
+        .open();
+        let found = drawn(&engine(), book);
+        assert_eq!(!found[0].2.is_empty(), used, "{before} {found:?}");
+    }
+}
+
+/// 合わない `media` で読むシートと `<style>` は、後に書いても先の宣言に勝たない。
+#[test]
+fn a_sheet_for_print_does_not_win_on_the_screen() {
+    let own = face("Bk", "../fonts/i.ttf");
+    let print_link = "<link rel=\"stylesheet\" media=\"print\" href=\"../styles/s.css\"/>";
+    let page = |head: String| {
+        format!("<html><head><style>{own}{BK}</style>{head}</head><body><p>A</p></body></html>")
+    };
+    let sheet = face("Bk", "../fonts/s.ttf");
+    let found = names(
+        &[
+            page(print_link.to_string()),
+            page(format!("<style media=\"print\">{sheet}</style>")),
+            page("<style>@import url(../styles/s.css) print;</style>".to_string()),
+            page("<style>/* @import url(../styles/s.css); */</style>".to_string()),
+        ],
+        Some(&sheet),
+    );
+    assert_eq!(
+        found,
+        [
+            row(0, 'A', I),
+            row(1, 'A', I),
+            row(2, 'A', I),
+            row(3, 'A', I)
+        ]
+    );
+}
+
+/// 章が宣言した family は、ほかの章の太さを使わない。
+#[test]
+fn a_family_declared_by_a_chapter_takes_only_its_faces() {
+    let regular = face("Bk", "../fonts/i.ttf");
+    let bold = "@font-face { font-family: Bk; font-weight: 700; src: url(../fonts/s.ttf) }";
+    let body = "<p><b>A</b></p>";
+    let found = names(
+        &[
+            chapter(&format!("{regular}{BK}"), body),
+            chapter(&format!("{regular}{bold}{BK}"), body),
+            chapter(BK, body),
+        ],
+        None,
+    );
+    assert_eq!(found, [row(0, 'A', I), row(1, 'A', S), row(2, 'A', S)]);
+}
+
+#[test]
+fn a_style_element_has_the_limit_of_a_sheet_on_its_rules() {
+    let mut style = face("Other", "../fonts/none.ttf").repeat(128);
+    style.push_str(&face("Bk", "../fonts/i.ttf"));
+    let book = Epub {
+        chapters: &[chapter(&style, "<p>a</p>")],
+        sheet: None,
+        fonts: &[("i.ttf", INDIC.to_vec())],
+        encryption: None,
+    }
+    .open();
+    let engine = engine();
+    let _session = engine.session(book).unwrap();
+    assert_eq!(engine.stats().book_fonts, 0);
+}
+
+#[test]
+fn an_obfuscated_font_of_a_style_element_is_restored() {
+    let mut obfuscated = INDIC.to_vec();
+    deobfuscate_font(&mut obfuscated, Obfuscation::Idfp, UID);
+    let encryption = "<?xml version=\"1.0\"?><encryption \
+         xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" \
+         xmlns:enc=\"http://www.w3.org/2001/04/xmlenc#\"><enc:EncryptedData>\
+         <enc:EncryptionMethod Algorithm=\"http://www.idpf.org/2008/embedding\"/>\
+         <enc:CipherData><enc:CipherReference URI=\"OEBPS/fonts/i.ttf\"/></enc:CipherData>\
+         </enc:EncryptedData></encryption>";
+    let style = format!("{}p {{ font-family: Bk }}", face("Bk", "../fonts/i.ttf"));
+    let book = Epub {
+        chapters: &[chapter(&style, "<p>ก</p>")],
+        sheet: None,
+        fonts: &[("i.ttf", obfuscated)],
+        encryption: Some(encryption),
+    }
+    .open();
+    let found = drawn(&engine(), book);
+    assert!(!found[0].2.is_empty(), "{found:?}");
+}
+
+fn data_url(bytes: &[u8]) -> String {
+    const SIGNS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::from("data:font/ttf;base64,");
+    for chunk in bytes.chunks(3) {
+        let mut three = [0u8; 3];
+        three[..chunk.len()].copy_from_slice(chunk);
+        let n = u32::from_be_bytes([0, three[0], three[1], three[2]]);
+        for i in 0..4 {
+            out.push(if i <= chunk.len() {
+                SIGNS[(n >> (18 - 6 * i)) as usize & 63] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+/// 章が読む CSS に、base64 の字が残っていない。
+fn carries_no_base64(book: &Book) -> bool {
+    !book.css.contains("base64")
+        && book
+            .css_files()
+            .iter()
+            .all(|(_, css)| !css.contains("base64"))
+        && book
+            .chapter_refs()
+            .all(|c| c.css().unwrap().is_none_or(|css| !css.contains("base64")))
+}
+
+#[test]
+fn a_font_written_in_the_css_as_a_data_url_is_registered() {
+    let sheet = face("Bk", &data_url(INDIC));
+    let style = format!("{}{BK}", face("Own", &data_url(SERIF)));
+    let chapters = [
+        format!("<html><head>{LINK}<style>{BK}</style></head><body><p>A</p></body></html>"),
+        format!("<html><head><style>{style}p {{ font-family: Own }}</style></head><body><p>A</p></body></html>"),
+        format!("<html><head><style>{style}p {{ font-family: Own }}</style></head><body><p>A</p></body></html>"),
+    ];
+    let book = Epub {
+        chapters: &chapters,
+        sheet: Some(&sheet),
+        fonts: &[],
+        encryption: None,
+    }
+    .open();
+    assert!(carries_no_base64(&book));
+    assert_eq!(
+        drawn(&engine(), book),
+        [row(0, 'A', I), row(1, 'A', S), row(2, 'A', S)]
+    );
+}
+
+#[cfg(feature = "web")]
+#[test]
+fn a_font_of_a_single_html_document_written_as_a_data_url_is_registered() {
+    let html = format!(
+        "<html><head><style>{}{BK}</style></head><body><p>A</p></body></html>",
+        face("Bk", &data_url(SERIF))
+    );
+    let book = crate::OpenOptions::default()
+        .open_bytes(html.as_bytes(), crate::formats::Format::Html)
+        .unwrap();
+    assert!(carries_no_base64(&book));
+    assert_eq!(drawn(&engine(), book), [row(0, 'A', S)]);
+}
+
+fn kinds(book: &Book) -> Vec<crate::BookWarningKind> {
+    book.warnings().iter().map(|w| w.kind).collect()
+}
+
+/// 字体の合計の上限を超える字体は、登録せずに知らせる。
+#[test]
+fn a_data_url_font_past_the_limit_of_fonts_is_told_and_left_out() {
+    let style = format!("{}{BK}", face("Bk", &data_url(SERIF)));
+    let epub = Epub {
+        chapters: &[chapter(&style, "<p>A</p>")],
+        sheet: None,
+        fonts: &[],
+        encryption: None,
+    };
+    let options = crate::OpenOptions::default().with_max_total_font_bytes(SERIF.len() as u64 - 1);
+    let book = epub.open_with(options);
+    assert_eq!(book.font_hrefs().count(), 0);
+    assert!(kinds(&book).contains(&crate::BookWarningKind::LimitReached(
+        crate::Limit::FontBytes
+    )));
+}
+
+/// CSS の大きさの上限で切れる字体は、登録せずに知らせる。上限の手前の字体は使う。
+#[test]
+fn the_limit_of_css_is_counted_without_the_fonts_written_in_it() {
+    let filler = "/* f */".repeat((crate::css::MAX_CSS_BYTES - 1000) / 7);
+    let sheet = format!(
+        "{}{filler}{}p {{ font-family: Bk }}",
+        face("Early", &data_url(INDIC)),
+        face("Bk", &data_url(SERIF))
+    );
+    let book = Epub {
+        chapters: &[format!(
+            "<html><head>{LINK}</head><body><p>A</p></body></html>"
+        )],
+        sheet: Some(&sheet),
+        fonts: &[],
+        encryption: None,
+    }
+    .open();
+    assert_eq!(book.font_hrefs().count(), 2);
+    assert_eq!(kinds(&book), []);
+    let found = drawn(&engine(), book);
+    assert_eq!(found, [row(0, 'A', S)]);
+}
+
+#[test]
+fn a_second_layout_does_not_parse_the_css_again() {
+    let style = face("f", "../fonts/a.ttf") + &face("f", "../fonts/b.ttf");
+    let chapters = [chapter(&style, "<p style=\"font-family: f\">a</p>")];
+    let fonts = [("a.ttf", SERIF.to_vec()), ("b.ttf", INDIC.to_vec())];
+    let book = Epub {
+        chapters: &chapters,
+        sheet: None,
+        fonts: &fonts,
+        encryption: None,
+    }
+    .open();
+    let engine = engine();
+    let mut session = engine.session(book).unwrap();
+    let mut settings = LayoutSettings::default();
+    session.layout(&settings).unwrap();
+    crate::css::SHEET_PARSES.with(|count| count.set(0));
+    settings.font_size += 4.0;
+    session.layout(&settings).unwrap();
+    assert_eq!(crate::css::SHEET_PARSES.with(std::cell::Cell::get), 0);
+}
+
+/// 画面の大きさの条件は本を開くときに分からないので、合わない条件の中の宣言も候補に残る。
+/// 合う宣言より前にあれば、後の合う宣言が選ばれる。
+#[test]
+fn a_rule_for_another_size_of_screen_loses_to_a_later_rule() {
+    let narrow = format!(
+        "@media (max-width: 1px) {{ {} }}",
+        face("Bk", "../fonts/i.ttf")
+    );
+    let style = format!("{narrow} {}{BK}", face("Bk", "../fonts/s.ttf"));
+    let found = names(&[chapter(&style, "<p>A</p>")], None);
+    assert_eq!(found, [row(0, 'A', S)]);
+}

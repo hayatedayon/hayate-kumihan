@@ -582,7 +582,10 @@ impl PaginationCache {
     /// when the `line-height` of each element began to set the height of its lines,
     /// when letters sticking out of those lines began to be kept inside the page, and
     /// columns to be filled by the heights of the lines, which moves where pages break,
-    /// and when the fonts of a book entered the book key.
+    /// when the fonts of a book entered the book key,
+    /// and when fonts declared in `<style>` elements or written as `data:` URLs
+    /// began to be used, and a book that declares one family with several fonts to
+    /// take the one of the chapter.
     pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its

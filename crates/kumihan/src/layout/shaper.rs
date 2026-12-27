@@ -7,10 +7,11 @@ use super::{
     rotate_in_vertical, setting_families, tighten_yakumono, yakumono_pair, FamilyChoice, Glyph,
     GlyphDeco, Item, PaintStyle, RunStyle, SettingFamily, ShapeStyle,
 };
+use crate::chapter_fonts::FontTable;
 use crate::css::TextOrientation;
 use crate::display::{DisplayEffects, PaintMarks};
 use crate::fonts::{FontSystem, VerticalForms};
-use crate::{FontAlias, GenericFamily};
+use crate::GenericFamily;
 use fontdb::{Family, Stretch, Style, Weight};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -90,7 +91,7 @@ pub(super) struct Shaper<'a> {
     has_other_fonts: bool,
     /// 組む本の `@font-face` の面（`has_other_fonts` が偽のときの、最後の頼み）。名指しの無い字は、
     /// 最初の面の家族の面から、要求の太さにいちばん近いものを選ぶ。
-    own: Vec<FontAlias>,
+    own: FontTable,
     /// 本の字体の内部の家族名ごとの、字体が持つ太さと、可変の字体の `wght` 軸の範囲。
     book_weights: HashMap<String, Option<BookWeight>>,
     /// 整形の状態。
@@ -210,7 +211,7 @@ impl<'a> Shaper<'a> {
             hyphen_glyphs: Vec::new(),
             setting_mincho: None,
             has_other_fonts,
-            own: Vec::new(),
+            own: FontTable::default(),
             book_weights: HashMap::new(),
             latin_setting: None,
             latin_choice: None,
@@ -416,8 +417,8 @@ impl<'a> Shaper<'a> {
         self
     }
 
-    pub(super) fn with_own_fonts(mut self, aliases: &[FontAlias]) -> Self {
-        self.own = aliases.to_vec();
+    pub(super) fn with_own_fonts(mut self, aliases: &FontTable) -> Self {
+        self.own = aliases.clone();
         self
     }
 

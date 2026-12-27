@@ -292,6 +292,33 @@ enum Condition {
     ContainerStyle(Arc<str>, Arc<str>),
 }
 
+impl Condition {
+    /// 画面の大きさや配色が分からなくても、合わないと決まる条件でないか。
+    fn may_hold(&self) -> bool {
+        match self {
+            Self::Media(query) => media_may_match(&query.text),
+            Self::Supports(holds) => *holds,
+            Self::ContainerStyle(..) => true,
+        }
+    }
+}
+
+/// `query`（`@media` の問い合わせの並び）に合う画面がありうるか。媒体の種類だけで決め、
+/// 大きさや配色の条件は合いうるとする。
+pub(crate) fn media_may_match(query: &str) -> bool {
+    let query = query.trim().to_ascii_lowercase();
+    query.is_empty()
+        || query.split(',').any(|single| {
+            let single = single.trim();
+            if let Some(rest) = single.strip_prefix("not ") {
+                return !matches!(rest.trim(), "screen" | "all");
+            }
+            let rest = single.strip_prefix("only ").unwrap_or(single).trim();
+            let first = rest.split(" and ").next().unwrap_or("").trim();
+            first.is_empty() || first.starts_with('(') || matches!(first, "screen" | "all")
+        })
+}
+
 /// 小文字にした `@media` の問い合わせ。`id` は組版の中で答えを覚える鍵。
 #[derive(Debug)]
 struct MediaQuery {
@@ -2064,7 +2091,7 @@ h6 { font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em; }
 /// declaration counts bound cascade cost, which is paid per
 /// distinct element context. Legitimate book CSS is orders of
 /// magnitude below these.
-const MAX_CSS_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_CSS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RULES: usize = 10_000;
 const MAX_SELECTORS_PER_RULE: usize = 64;
 const MAX_SELECTOR_PARTS: usize = 32;
@@ -2394,6 +2421,8 @@ impl StyleSheet {
     }
 
     fn parse_with_ua(css: &str, paper: bool) -> Self {
+        #[cfg(test)]
+        SHEET_PARSES.with(|count| count.set(count.get() + 1));
         let ua = ua_sheet();
         let mut sheet = StyleSheet {
             relations: ua.relations,
@@ -2719,7 +2748,10 @@ impl StyleSheet {
             }
             match name.as_str() {
                 "font-face" => {
-                    if self.font_faces.len() < MAX_FONT_FACES {
+                    // 画面に合わないと決まる条件の中の宣言は、字体の登録にも順にも入れない。
+                    if self.font_faces.len() < MAX_FONT_FACES
+                        && ctx.conditions.iter().all(Condition::may_hold)
+                    {
                         if let Some(face) = parse_font_face(body) {
                             self.font_faces.push(face);
                         }
@@ -7062,6 +7094,92 @@ fn extract_url(v: &str) -> Option<String> {
     }
 }
 
+/// 引用符の中の `\"` などを、書いた字に戻す。
+fn unescape_url(url: &str) -> Cow<'_, str> {
+    if !url.contains('\\') {
+        return Cow::Borrowed(url);
+    }
+    let mut chars = url.chars();
+    let mut plain = String::with_capacity(url.len());
+    while let Some(c) = chars.next() {
+        let c = if c == '\\' { chars.next() } else { Some(c) };
+        plain.extend(c.filter(|&c| c != '\n'));
+    }
+    Cow::Owned(plain)
+}
+
+/// `@font-face` の中の `url(data:…)` の、URL の字の範囲と中身。1 回の走査で、書いた順に返す。
+/// コメントと文字列の中の字は数えない。
+pub(crate) fn font_face_data_urls(css: &str) -> Vec<(std::ops::Range<usize>, Cow<'_, str>)> {
+    let bytes = css.as_bytes();
+    let starts = |at: usize, word: &[u8]| {
+        bytes
+            .get(at..at + word.len())
+            .is_some_and(|found| found.eq_ignore_ascii_case(word))
+    };
+    // コメントなら、その後ろの位置。
+    let comment = |at: usize| {
+        starts(at, b"/*").then(|| {
+            css[at + 2..]
+                .find("*/")
+                .map_or(bytes.len(), |end| at + 4 + end)
+        })
+    };
+    let mut found = Vec::new();
+    // `@font-face` の波かっこの中か。
+    let mut inside = false;
+    let mut at = 0;
+    while at < bytes.len() {
+        if let Some(after) = comment(at) {
+            at = after;
+            continue;
+        }
+        match bytes[at] {
+            quote @ (b'"' | b'\'') => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != quote && bytes[at] != b'\n' {
+                    at += 1 + usize::from(bytes[at] == b'\\');
+                }
+                at += 1;
+            }
+            b'\\' => at += 2,
+            b'@' if !inside && starts(at + 1, b"font-face") => {
+                at += "@font-face".len();
+                loop {
+                    if let Some(after) = comment(at) {
+                        at = after;
+                    } else if bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+                        at += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if bytes.get(at) == Some(&b'{') {
+                    inside = true;
+                    at += 1;
+                }
+            }
+            b'}' => {
+                inside = false;
+                at += 1;
+            }
+            _ if starts(at, b"url(") => {
+                let start = at + "url(".len();
+                let Some((url, len)) = url_token(&css[start..]) else {
+                    break;
+                };
+                if inside && crate::book::is_data_url(url) && !crate::data_url::is_name(url) {
+                    let from = url.as_ptr() as usize - css.as_ptr() as usize;
+                    found.push((from..from + url.len(), unescape_url(url)));
+                }
+                at = start + len;
+            }
+            _ => at += 1,
+        }
+    }
+    found
+}
+
 /// 値の中の `url(data:…)` を短い名前に置き換える。宣言の値は当たる要素ごとに写すので、
 /// 長いままにしない。置き換えた URL は `found` に控える。`data:` が無ければ `None`。
 fn name_data_urls(value: &str, found: &mut HashMap<String, Arc<str>>) -> Option<String> {
@@ -7077,18 +7195,7 @@ fn name_data_urls(value: &str, found: &mut HashMap<String, Arc<str>>) -> Option<
         if !crate::book::is_data_url(url) || crate::data_url::is_name(url) {
             continue;
         }
-        // 引用符の中の `\"` などは、書いた字に戻す。
-        let url: Cow<str> = if url.contains('\\') {
-            let mut chars = url.chars();
-            let mut plain = String::with_capacity(url.len());
-            while let Some(c) = chars.next() {
-                let c = if c == '\\' { chars.next() } else { Some(c) };
-                plain.extend(c.filter(|&c| c != '\n'));
-            }
-            Cow::Owned(plain)
-        } else {
-            Cow::Borrowed(url)
-        };
+        let url = unescape_url(url);
         let name = crate::data_url::name_of(&url);
         out.push_str(&value[copied..start]);
         out.push_str(&name);
@@ -9031,6 +9138,12 @@ fn parse_tracks(v: &str, em: f32, ctx: &ResolveContext) -> Vec<TrackSize> {
     }
     tracks.truncate(64);
     tracks
+}
+
+#[cfg(test)]
+thread_local! {
+    /// このスレッドで [`StyleSheet::parse`] を呼んだ回数。
+    pub(crate) static SHEET_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Evaluate a media query list against the page box. Supported:

@@ -120,7 +120,15 @@ fn lines_on_paper(body: String, items: usize) -> (usize, usize) {
         .on_paper();
     FLOW_LINES.with(|w| w.set(0));
     OUT_OF_FLOW_LINES.with(|w| w.set(0));
-    crate::layout::layout_chapter_of(&mut fs, &book, 0, &settings, &[], false, &shared);
+    crate::layout::layout_chapter_of(
+        &mut fs,
+        &book,
+        0,
+        &settings,
+        &Default::default(),
+        false,
+        &shared,
+    );
     (
         FLOW_LINES.with(|w| w.get()),
         OUT_OF_FLOW_LINES.with(|w| w.get()),
@@ -314,7 +322,15 @@ fn boxes_past_the_limit_of_a_sheet_stay_in_the_flow() {
         .on_paper();
     FLOW_LINES.with(|w| w.set(0));
     OUT_OF_FLOW_LINES.with(|w| w.set(0));
-    crate::layout::layout_chapter_of(&mut fs, &book, 0, &settings, &[], false, &shared);
+    crate::layout::layout_chapter_of(
+        &mut fs,
+        &book,
+        0,
+        &settings,
+        &Default::default(),
+        false,
+        &shared,
+    );
     assert_eq!(OUT_OF_FLOW_LINES.with(|w| w.get()), 3);
     assert_eq!(FLOW_LINES.with(|w| w.get()), 7);
 }

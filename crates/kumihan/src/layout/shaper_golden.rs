@@ -142,7 +142,7 @@ impl Input {
         let mut style = RunStyle::from_computed(
             &crate::css::ComputedStyle::default(),
             &crate::LayoutSettings::default(),
-            &[],
+            &Default::default(),
         );
         std::rc::Rc::make_mut(&mut style.shape).family = family.clone();
         std::rc::Rc::make_mut(&mut style.shape).fallback_family = family;

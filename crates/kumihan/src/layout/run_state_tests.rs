@@ -14,7 +14,7 @@ fn lay(fs: &mut FontSystem, book: &Book, items: Option<usize>) -> LayoutOutcome 
         shared.limits.items = items;
     }
     let settings = LayoutSettings::default();
-    layout_chapter_of(fs, book, 0, &settings, &[], false, &shared)
+    layout_chapter_of(fs, book, 0, &settings, &Default::default(), false, &shared)
 }
 
 fn assert_cut(outcome: &LayoutOutcome) {
@@ -74,7 +74,7 @@ fn a_cut_is_kept_when_the_page_box_is_adjusted_and_laid_out_again() {
         &book,
         0,
         &settings,
-        &[],
+        &Default::default(),
         false,
         &shared,
     ));
@@ -124,7 +124,15 @@ fn counts_with(work: Option<u64>) -> (usize, usize) {
         shared.limits.match_work = work;
     }
     let settings = LayoutSettings::default();
-    let outcome = layout_chapter_of(&mut fs, &red_book(1), 0, &settings, &[], false, &shared);
+    let outcome = layout_chapter_of(
+        &mut fs,
+        &red_book(1),
+        0,
+        &settings,
+        &Default::default(),
+        false,
+        &shared,
+    );
     glyphs_and_red(&outcome.pages)
 }
 

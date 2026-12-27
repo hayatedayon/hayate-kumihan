@@ -262,6 +262,8 @@ pub struct Inner {
     /// [`BookBuilder`] で組み立てた本。章の CSS（`chapter_css`）は章の分だけで、本全体の CSS の上に
     /// 重ねて解析する。
     pub(crate) layered_css: bool,
+    /// `@font-face` の宣言の並び。
+    pub(crate) font_orders: crate::chapter_fonts::FontOrders,
     /// 章の CSS の本数と大きさの見積もり。全部の章を組むときに、本の表に入りきるかを見る。
     pub(crate) sheet_totals: SheetTotals,
     /// 紙の版面のシート（UA の既定が違う）の控え。
@@ -379,6 +381,8 @@ pub(crate) struct BookParts {
     pub(crate) chapter_css: Vec<Option<String>>,
     /// [`BookBuilder`] で組み立てた本。章の CSS は章の分だけを持ち、本全体の CSS の上に重ねて解析する。
     pub(crate) layered_css: bool,
+    /// 章ごとの `@font-face` の宣言の並び。本全体の並びは [`BookParts::into_book`] が足す。
+    pub(crate) font_orders: crate::chapter_fonts::FontOrders,
     pub(crate) fonts: HashMap<String, Arc<Vec<u8>>>,
     pub(crate) images: HashMap<String, Arc<[u8]>>,
     pub(crate) toc: Vec<TocEntry>,
@@ -426,6 +430,7 @@ impl BookParts {
             css_files,
             chapter_css,
             layered_css,
+            mut font_orders,
             fonts,
             images,
             toc,
@@ -445,6 +450,10 @@ impl BookParts {
             format,
             protection,
         } = self;
+        font_orders.book = prepare::book_font_order(&css_files, &chapters, &font_orders.skipped);
+        if layered_css {
+            font_orders.put_common_first(&css_files);
+        }
         let under = if layered_css { css.as_str() } else { "" };
         let chapter_css = CssText::shared_over(chapter_css, under);
         let sheet_totals = SheetTotals::of(&chapter_css, &css);
@@ -454,6 +463,7 @@ impl BookParts {
             chapter_cache: ChapterCache::default(),
             sheet_totals,
             paper_sheets: Default::default(),
+            font_orders,
             warnings,
             title,
             chapters,
