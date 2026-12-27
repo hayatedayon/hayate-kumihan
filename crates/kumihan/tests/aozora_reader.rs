@@ -163,13 +163,20 @@ fn every_sample_converts_to_what_hayate_reader_wrote() {
         assert_eq!(book.chapters().len(), bodies.len(), "{name}: chapter count");
         let spine = expected["spine"].as_array().unwrap();
         for (index, body) in bodies.iter().enumerate() {
-            let chapter = &book.chapters()[index];
+            let chapter = book.chapter(index).unwrap();
             let full = format!("{head}{body}{tail}");
-            assert!(chapter.xhtml == full, "{name}: chapter {index} differs");
-            assert_eq!(chapter.idref.as_deref(), spine[index][0].as_str(), "{name}");
-            assert_eq!(chapter.href, spine[index][1].as_str().unwrap(), "{name}");
-            assert_eq!(chapter.linear, spine[index][2].as_bool().unwrap(), "{name}");
-            assert_eq!(chapter.spine_index, index, "{name}");
+            assert!(
+                *chapter.xhtml().unwrap() == *full,
+                "{name}: chapter {index} differs"
+            );
+            assert_eq!(chapter.idref(), spine[index][0].as_str(), "{name}");
+            assert_eq!(chapter.href(), spine[index][1].as_str().unwrap(), "{name}");
+            assert_eq!(
+                chapter.linear(),
+                spine[index][2].as_bool().unwrap(),
+                "{name}"
+            );
+            assert_eq!(chapter.spine_index(), index, "{name}");
         }
 
         // 目次

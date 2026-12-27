@@ -10,7 +10,7 @@ use std::error::Error;
 
 use hayate_kumihan::display::{BlendMode, GlyphOrientation, ItemMut};
 use hayate_kumihan::search::{search_book, SearchOptions};
-use hayate_kumihan::speech::{speech_segments, SpeechOptions};
+use hayate_kumihan::speech::SpeechOptions;
 use hayate_kumihan::{
     Color, DisplayItem, Engine, Fonts, GlyphImageKind, Highlight, LayoutSettings, Page, Rect,
     RectPlacement,
@@ -174,7 +174,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // 2. Mark search hits, and the sentence being read aloud, behind the text.
     let book = session.book();
-    let word: String = speech_segments(book, chapter, &SpeechOptions::default())
+    let word: String = book
+        .chapter(chapter)
+        .ok_or("no chapter")?
+        .speech_segments(&SpeechOptions::default())
+        .unwrap()
+        .segments
         .first()
         .map(|sentence| sentence.text.chars().take(2).collect())
         .unwrap_or_default();
@@ -185,7 +190,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map(|h| Highlight::new(h.range, color))
         .collect();
     page.apply_highlights(&marks);
-    if let Some(sentence) = speech_segments(book, chapter, &SpeechOptions::default()).first() {
+    let spoken = book
+        .chapter(chapter)
+        .ok_or("no chapter")?
+        .speech_segments(&SpeechOptions::default())
+        .unwrap();
+    if let Some(sentence) = spoken.segments.first() {
         let marks = page.highlight_rects(sentence.range, Color::rgb(180, 220, 255));
         println!(
             "read aloud: {:?} in {} rectangles",

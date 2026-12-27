@@ -10,7 +10,6 @@
 //! 「指せる位置へ寄り、単調で、寄る幅が 1 字以内（セルの中にブロックがある表と数式は除く）」を調べる。
 use std::path::PathBuf;
 
-use hayate_kumihan::book::chapter_plain_text;
 use hayate_kumihan::{Book, BookBuilder, CharOffset};
 
 include!("html-cases/cases.rs");
@@ -30,7 +29,11 @@ struct Row {
 }
 
 fn rows_for(book: &Book, len: usize) -> Vec<Row> {
-    let chapter = book.chapter_cfi(0).expect("the chapter is there");
+    let chapter = book
+        .chapter(0)
+        .unwrap()
+        .cfi()
+        .expect("the chapter is there");
     (0..=len)
         .map(|position| {
             // The numeric path alone, which is what the table holds to.
@@ -103,7 +106,7 @@ fn table_text(items: &[Item]) -> String {
     out.push_str("# `note` の行は、今の動きが不具合だと分かっている章の、今の値の説明。直したときは、その章の行が変わる。\n");
     for item in items {
         let (c_name, html, book) = (&item.name, &item.html, &item.book);
-        let plain = chapter_plain_text(&book.chapters()[0]);
+        let plain = book.chapter(0).unwrap().plain_text().unwrap();
         let len = plain.chars().count();
         writeln!(out, "\n## {c_name}").unwrap();
         if !item.note.is_empty() {
@@ -219,7 +222,13 @@ fn a_position_moves_to_a_pointable_one_and_never_backwards_past_a_character() {
     for c in cases().iter() {
         let html = chapter_html(&c.body);
         let book = Book::from_html(&html, "c.xhtml").unwrap();
-        let len = chapter_plain_text(&book.chapters()[0]).chars().count();
+        let len = book
+            .chapter(0)
+            .unwrap()
+            .plain_text()
+            .unwrap()
+            .chars()
+            .count();
         let rows = rows_for(&book, len);
         let Some(resolved) = rows
             .iter()

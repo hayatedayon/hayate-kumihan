@@ -264,7 +264,7 @@ pub(crate) fn pml_to_chapters(
     title: &str,
     footnotes: &[(String, String)],
     sidebars: &[(String, String)],
-) -> (Vec<Chapter>, Vec<TocEntry>) {
+) -> (Vec<ChapterPart>, Vec<TocEntry>) {
     // Split into (level, chapter title, body pml) at \x / \Xn.
     let mut sections: Vec<(usize, String, String)> = vec![(0, String::new(), String::new())];
     let chars: Vec<char> = pml.chars().collect();

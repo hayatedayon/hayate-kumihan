@@ -25,7 +25,7 @@ impl AnchorTable {
     pub(crate) fn chapter(&self, book: &Book, href: &str) -> Option<usize> {
         let chapters = self.chapters.get_or_init(|| {
             let mut chapters = HashMap::with_capacity(book.chapter_len());
-            for chapter in book.chapter_refs() {
+            for chapter in book.chapters() {
                 chapters
                     .entry(chapter.href().to_string())
                     .or_insert(chapter.index());

@@ -1,6 +1,6 @@
 //! 画像の寄せ、一覧の印の後の空き、既定の字下げを付ける箱。
 
-use crate::book::Chapter;
+use crate::book::ChapterPart;
 use crate::book::Inner;
 use crate::display::{DisplayItem, Page};
 use crate::{Engine, LayoutSettings};
@@ -8,7 +8,7 @@ use crate::{Engine, LayoutSettings};
 fn page(body: &str, css: &str, vertical: bool) -> Page {
     let mut book = Inner {
         vertical,
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,

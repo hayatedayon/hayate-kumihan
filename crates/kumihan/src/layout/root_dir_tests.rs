@@ -1,6 +1,6 @@
 //! 根の要素（`html`）の `dir`。
 
-use crate::book::{Chapter, Inner};
+use crate::book::{ChapterPart, Inner};
 use crate::display::DisplayItem;
 use crate::{Engine, LayoutSettings};
 
@@ -9,7 +9,7 @@ fn the_dir_of_the_root_element_sets_the_direction() {
     // 本文の行も右に寄る。
     let text = |dir: &str| {
         let book = Inner {
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "c.xhtml".into(),
                 xhtml: format!("<html{dir}><body><p>x</p></body></html>"),
                 linear: true,
@@ -50,7 +50,7 @@ fn a_vertical_book_reads_top_to_bottom_whatever_the_root_dir_is() {
     let items = |dir: &str| {
         let mut book = Inner {
             vertical: true,
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "c.xhtml".into(),
                 xhtml: format!(
                     "<html{dir}><body><p>x<img src='a.png'/></p><img src='a.png'/><p>yz</p></body></html>"

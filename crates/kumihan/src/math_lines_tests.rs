@@ -1,7 +1,7 @@
 //! 式を行に分ける所と、独立した行の式のテスト。分ける候補は試験の印で作る。
 
 use crate::book::Inner;
-use crate::book::{Book, Chapter};
+use crate::book::{Book, ChapterPart};
 use crate::display::{DisplayItem, GlyphPlacement, Page};
 use crate::layout::{FORCE_BREAKS, NO_BREAKS, WHOLE_PAGE};
 use crate::{
@@ -22,7 +22,7 @@ fn book(body: &str) -> Book {
     };
     Inner {
         css,
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,

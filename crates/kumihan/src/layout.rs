@@ -11261,10 +11261,7 @@ fn chapter_segments(
                         }
                         None => (src, outside),
                     };
-                    let chapter_href = book
-                        .chapter_ref(chapter)
-                        .map(|c| c.href())
-                        .unwrap_or_default();
+                    let chapter_href = book.chapter(chapter).map(|c| c.href()).unwrap_or_default();
                     let from_image = !resolve_cached(
                         &mut style_cache,
                         elems,
@@ -17509,11 +17506,11 @@ pub(crate) fn layout_chapter_of(
     latin: bool,
     shared: &RunShared,
 ) -> LayoutOutcome {
-    let Some(chapter) = book.chapter_ref(chapter_index) else {
+    let Some(chapter) = book.chapter(chapter_index) else {
         return LayoutOutcome::default();
     };
     // 章の本文と CSS はここで 1 度だけ読み、内側には読めた値を渡す。読めない章は組まずに、誤りを返す。
-    let text = match chapter.xhtml().and_then(|xhtml| {
+    let text = match chapter.xhtml_str().and_then(|xhtml| {
         Ok(ChapterText {
             index: chapter_index,
             href: chapter.href(),
@@ -17752,10 +17749,10 @@ pub(crate) fn chapter_for_a11y(
     settings: &LayoutSettings,
     shared: &RunShared,
 ) -> Result<A11yChapter> {
-    let chapter = book.chapter_ref(chapter_index).ok_or_else(|| {
+    let chapter = book.chapter(chapter_index).ok_or_else(|| {
         crate::Error::new(crate::ErrorKind::InvalidInput, "chapter index out of range")
     })?;
-    let xhtml = chapter.xhtml()?;
+    let xhtml = chapter.xhtml_str()?;
     let css = match (chapter.css()?, &shared.stylesheet) {
         (None, Some(sheet)) => Arc::clone(sheet),
         (None, None) => shared.book_sheet(book, settings),
@@ -17802,10 +17799,10 @@ pub(crate) fn hidden_ranges_of(
     settings: &LayoutSettings,
     shared: &RunShared,
 ) -> Vec<TextRange> {
-    let Some(chapter) = book.chapter_ref(chapter_index) else {
+    let Some(chapter) = book.chapter(chapter_index) else {
         return Vec::new();
     };
-    let (Ok(xhtml), Ok(chapter_css)) = (chapter.xhtml(), chapter.css()) else {
+    let (Ok(xhtml), Ok(chapter_css)) = (chapter.xhtml_str(), chapter.css()) else {
         return Vec::new();
     };
     let css = match (chapter_css, &shared.stylesheet) {
@@ -20958,7 +20955,7 @@ fn layout_chapters_inner(
     // Resolve in-book link targets to chapter + char offset.
     if pages.iter().any(|p| !p.links.is_empty()) {
         let mut href_to_chapter: HashMap<&str, usize> = HashMap::with_capacity(book.chapter_len());
-        for c in book.chapter_refs() {
+        for c in book.chapters() {
             href_to_chapter.entry(c.href()).or_insert(c.index());
         }
         for page in &mut pages {
@@ -20978,8 +20975,8 @@ fn layout_chapters_inner(
                             .entry(ci)
                             .or_insert_with(|| {
                                 let read = || {
-                                    let chapter = book.chapter_ref(ci)?;
-                                    let xhtml = chapter.xhtml().map(Some);
+                                    let chapter = book.chapter(ci)?;
+                                    let xhtml = chapter.xhtml_str().map(Some);
                                     Some((
                                         run.state.reads.borrow_mut().take(xhtml)?,
                                         chapter.href(),
@@ -23052,7 +23049,7 @@ mod glyph_tests {
             engine
         };
         let book = crate::book::Inner {
-            chapters: vec![crate::book::Chapter {
+            chapters: vec![crate::book::ChapterPart {
                 href: "c.xhtml".into(),
                 xhtml: "<html><body><p><em>then</em>\u{2026} it</p></body></html>".into(),
                 linear: true,

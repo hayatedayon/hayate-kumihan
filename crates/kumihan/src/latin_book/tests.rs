@@ -1,8 +1,8 @@
 use super::is_latin;
 use crate::book::{BookParts, ChapterPart};
-use crate::{Book, Chapter, LayoutSettings};
+use crate::{Book, LayoutSettings};
 
-fn chapter(body: &str, linear: bool) -> Chapter {
+fn chapter(body: &str, linear: bool) -> ChapterPart {
     ChapterPart {
         href: "c.xhtml".into(),
         xhtml: format!("<html><body>{body}</body></html>"),
@@ -15,7 +15,7 @@ fn chapter(body: &str, linear: bool) -> Chapter {
     }
 }
 
-fn book(language: Option<&str>, languages: &[&str], chapters: Vec<Chapter>) -> Book {
+fn book(language: Option<&str>, languages: &[&str], chapters: Vec<ChapterPart>) -> Book {
     let mut book = BookParts {
         chapters,
         ..BookParts::default()
@@ -86,7 +86,7 @@ fn a_book_whose_text_is_mostly_kanji_kana_or_hangul_is_not_latin() {
 fn the_sample_is_the_head_of_the_linear_chapters() {
     let japanese = "<p>日本語の章</p>";
     let latin =
-        |chapters: Vec<Chapter>| is_latin(&book(Some("en"), &[], chapters), &settings(None));
+        |chapters: Vec<ChapterPart>| is_latin(&book(Some("en"), &[], chapters), &settings(None));
     assert!(!latin(vec![chapter(japanese, true)]));
     assert!(latin(vec![
         chapter(japanese, false),
@@ -106,7 +106,7 @@ fn the_sample_is_the_head_of_the_linear_chapters() {
                 };
                 chapter(&format!("<p>{text}</p>"), true)
             })
-            .collect::<Vec<Chapter>>()
+            .collect::<Vec<ChapterPart>>()
     };
     assert!(latin(alternate(full)));
     assert!(!latin(alternate(full - 2)));
@@ -142,7 +142,7 @@ fn the_sample_starts_at_the_body() {
 #[test]
 fn the_sample_reads_within_its_limits() {
     let latin =
-        |chapters: Vec<Chapter>| is_latin(&book(Some("en"), &[], chapters), &settings(None));
+        |chapters: Vec<ChapterPart>| is_latin(&book(Some("en"), &[], chapters), &settings(None));
     // 読む量の上限は、字の途中でも切れる。
     for pad in 0..4 {
         let body = format!(
@@ -190,7 +190,7 @@ fn a_body_tag_inside_a_comment_or_a_script_is_not_the_body() {
     }
 }
 
-fn parts(count: usize, letter: char) -> Vec<Chapter> {
+fn parts(count: usize, letter: char) -> Vec<ChapterPart> {
     let text = letter.to_string().repeat(super::CHAPTER_LETTERS);
     (0..count)
         .map(|_| chapter(&format!("<p>{text}</p>"), true))

@@ -1,7 +1,7 @@
 //! `display: none`・`visibility: hidden`・`hidden` 属性で隠した所の組みのテスト。
 
 use crate::book::Inner;
-use crate::book::{Book, Chapter};
+use crate::book::{Book, ChapterPart};
 use crate::display::{DisplayItem, LinkTarget, Page};
 use crate::location::{BookPosition, CharOffset};
 use crate::{Engine, HitVisibility, LayoutSettings, SearchOptions, SpeechOptions};
@@ -11,7 +11,7 @@ fn book(css: &str, bodies: &[&str]) -> Book {
         chapters: bodies
             .iter()
             .enumerate()
-            .map(|(i, body)| Chapter {
+            .map(|(i, body)| ChapterPart {
                 href: format!("c{i}.xhtml"),
                 xhtml: format!("<html><body>{body}</body></html>"),
                 linear: true,
@@ -450,8 +450,9 @@ fn skipped_contents_are_hidden_from_search_and_speech() {
         ]
     );
     let spoken: String = session
-        .speech_segments(&settings, 0, &SpeechOptions::default())
+        .speech_segments(0, &settings, &SpeechOptions::default())
         .unwrap()
+        .segments
         .iter()
         .map(|s| s.text.as_str())
         .collect();

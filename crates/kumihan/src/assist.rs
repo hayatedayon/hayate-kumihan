@@ -5,9 +5,12 @@
 mod tree;
 pub(crate) use tree::tree_for_screen;
 
+#[cfg(test)]
+pub(crate) use tree::accessibility_tree;
+
 pub use tree::{
-    accessibility_tree, A11yCell, A11yDirection, A11yNode, A11yNodeId, A11yOptions, A11yRole,
-    A11ySetPosition, A11yStyles, A11yTable, A11yText, A11yTextUnit, A11yTree,
+    A11yCell, A11yDirection, A11yNode, A11yNodeId, A11yOptions, A11yRole, A11ySetPosition,
+    A11yStyles, A11yTable, A11yText, A11yTextUnit, A11yTree,
 };
 
 use crate::book::Book;
@@ -20,7 +23,7 @@ use crate::whitespace::PlainMask;
 /// The reading of one ruby annotation in a chapter, with the text it sits
 /// over.
 ///
-/// The plain text of a chapter ([`chapter_plain_text`](crate::chapter_plain_text))
+/// The plain text of a chapter ([`Chapter::plain_text`](crate::book::Chapter::plain_text))
 /// keeps the base and leaves the reading out, so a reading is found by its
 /// position in that text, not in the text itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,44 +37,18 @@ pub struct RubyReading {
     pub reading: String,
 }
 
-/// The ruby readings of one chapter, in reading order.
-///
-/// Positions are those of the chapter's plain text, so `range` can be
-/// compared with the offsets of a search hit, a page or a bookmark. A ruby
-/// without a reading is left out, because there is nothing to read in its
-/// place. An unknown chapter gives an empty list.
-///
-/// A ruby whose base holds only white space or line breaks (`br`) has no
-/// characters to report a reading over and is left out, even though a layout
-/// draws the reading of a base that is only a `br`.
-///
-/// ```
-/// use hayate_kumihan::assist::ruby_readings;
-/// use hayate_kumihan::BookBuilder;
-///
-/// let xhtml = "<html><body><p>本<ruby>気<rt>マジ</rt></ruby>だ。</p></body></html>";
-/// let book = BookBuilder::new().chapter_html("c.xhtml", xhtml).build()?;
-///
-/// let readings = ruby_readings(&book, 0);
-/// assert_eq!(readings.len(), 1);
-/// assert_eq!(readings[0].base, "気");
-/// assert_eq!(readings[0].reading, "マジ");
-/// let range = readings[0].range.range();
-/// assert_eq!((range.start().get(), range.end().get()), (1, 2));
-/// # Ok::<(), hayate_kumihan::Error>(())
-/// ```
-pub fn ruby_readings(book: &Book, chapter_index: usize) -> Vec<RubyReading> {
-    crate::book::guarded_default(|| {
-        let Some(chapter) = book.chapters.get(chapter_index) else {
-            return Vec::new();
+pub(crate) fn ruby_readings(book: &Book, chapter_index: usize) -> crate::Result<Vec<RubyReading>> {
+    crate::book::guard(|| {
+        let Some(chapter) = book.chapter(chapter_index) else {
+            return Ok(Vec::new());
         };
-        let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
-        parsed
+        let parsed = parse_chapter_without_relations(chapter.xhtml_str()?, chapter.href());
+        Ok(parsed
             .blocks
             .iter()
             .flat_map(Block::inline_ranges)
             .filter_map(|(inline, range)| ruby_reading_of(inline, chapter_index, range))
-            .collect()
+            .collect())
     })
 }
 
@@ -476,12 +453,12 @@ impl Book {
     /// The words of a chapter in order, split as for
     /// [`word_range_at`](Self::word_range_at). Spaces and punctuation are in
     /// none of them. Empty when the chapter does not exist.
-    pub fn word_ranges(&self, chapter_index: usize) -> Vec<TextRange> {
+    pub(crate) fn word_ranges(&self, chapter_index: usize) -> Vec<TextRange> {
         let all = text_range(0, usize::MAX);
         self.word_ranges_in(ChapterRange::new(chapter_index, all))
     }
 
-    /// The words of [`word_ranges`](Self::word_ranges) that share a character
+    /// The words of [`Chapter::word_ranges`](crate::book::Chapter::word_ranges) that share a character
     /// with `range`, such as the words of a page. A word that only starts or
     /// ends inside `range` is given whole.
     pub fn word_ranges_in(&self, range: ChapterRange) -> Vec<TextRange> {
@@ -665,6 +642,75 @@ pub fn hit_context(
     })
 }
 
+impl<'a> crate::book::Chapter<'a> {
+    /// Builds the tree of the chapter from the book alone.
+    ///
+    /// Style sheets are not read, so elements hidden by CSS are nodes too. Each
+    /// call parses the chapter again, so build the tree once for a chapter and
+    /// keep it.
+    ///
+    /// # Errors
+    ///
+    /// When the chapter cannot be read.
+    pub fn accessibility_tree(self) -> crate::Result<A11yTree> {
+        crate::book::guard(|| {
+            self.xhtml_str()?;
+            tree::accessibility_tree(self.book, self.index)
+                .ok_or_else(|| crate::Error::corrupt("the chapter cannot be read"))
+        })
+    }
+}
+
+impl<'a> crate::book::Chapter<'a> {
+    /// The ruby readings of one chapter, in reading order.
+    ///
+    /// Positions are those of the chapter's plain text, so `range` can be
+    /// compared with the offsets of a search hit, a page or a bookmark. A ruby
+    /// without a reading is left out, because there is nothing to read in its
+    /// place.
+    ///
+    /// A ruby whose base holds only white space or line breaks (`br`) has no
+    /// characters to report a reading over and is left out, even though a layout
+    /// draws the reading of a base that is only a `br`.
+    ///
+    /// ```
+    /// use hayate_kumihan::BookBuilder;
+    ///
+    /// let xhtml = "<html><body><p>本<ruby>気<rt>マジ</rt></ruby>だ。</p></body></html>";
+    /// let book = BookBuilder::new().chapter_html("c.xhtml", xhtml).build()?;
+    ///
+    /// let readings = book.chapter(0).expect("a chapter").ruby_readings()?;
+    /// assert_eq!(readings.len(), 1);
+    /// assert_eq!(readings[0].base, "気");
+    /// assert_eq!(readings[0].reading, "マジ");
+    /// let range = readings[0].range.range();
+    /// assert_eq!((range.start().get(), range.end().get()), (1, 2));
+    /// # Ok::<(), hayate_kumihan::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// When the chapter cannot be read.
+    pub fn ruby_readings(self) -> crate::Result<Vec<RubyReading>> {
+        ruby_readings(self.book, self.index)
+    }
+}
+
+impl<'a> crate::book::Chapter<'a> {
+    /// The words of the chapter in order, split as for
+    /// [`Book::word_range_at`]. Spaces and punctuation are in none of them.
+    ///
+    /// # Errors
+    ///
+    /// When the chapter cannot be read.
+    pub fn word_ranges(self) -> crate::Result<Vec<TextRange>> {
+        crate::book::guard(|| {
+            self.xhtml_str()?;
+            Ok(self.book.word_ranges(self.index))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,7 +824,7 @@ mod tests {
              <p><ruby>無<rt></rt></ruby>い。</p><p>終わり<ruby>海<rt>うみ</rt></ruby></p></body></html>",
         );
         let plain = crate::book::chapter_plain_text(&book.chapters[0]);
-        let readings = ruby_readings(&book, 0);
+        let readings = ruby_readings(&book, 0).unwrap();
         assert_eq!(readings.len(), 3, "the ruby without a reading is left out");
         for ruby in &readings {
             let found: String = plain
@@ -807,15 +853,15 @@ mod tests {
     #[test]
     fn ruby_readings_of_an_unknown_chapter_or_a_chapter_without_ruby_are_empty() {
         let book = book("<html><body><p>ルビの無い本文。</p></body></html>");
-        assert!(ruby_readings(&book, 0).is_empty());
-        assert!(ruby_readings(&book, 7).is_empty());
+        assert!(ruby_readings(&book, 0).unwrap().is_empty());
+        assert!(ruby_readings(&book, 7).unwrap().is_empty());
     }
 
     #[test]
     fn the_accessibility_tree_and_ruby_readings_agree() {
         let book =
             book("<html><body><p>これは<ruby>漢字<rt>かんじ</rt></ruby>だ。</p></body></html>");
-        let ruby = &ruby_readings(&book, 0)[0];
+        let ruby = &ruby_readings(&book, 0).unwrap()[0];
         let tree = accessibility_tree(&book, 0).expect("chapter 0");
         let node = tree.nodes().find(|n| n.role() == A11yRole::Ruby).unwrap();
         assert_eq!(node.text(), ruby.base);

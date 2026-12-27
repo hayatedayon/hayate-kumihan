@@ -1,6 +1,6 @@
 //! 行内の要素の `vertical-align` のずれは、中の要素にも残る。
 
-use crate::book::{Chapter, Inner};
+use crate::book::{ChapterPart, Inner};
 use crate::display::{DisplayItem, Page};
 use crate::{Engine, LayoutSettings};
 
@@ -8,7 +8,7 @@ use crate::{Engine, LayoutSettings};
 fn page(body: &str, css: &str, vertical: bool) -> Page {
     let book = Inner {
         vertical,
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -186,7 +186,7 @@ fn an_inline_image_is_raised_with_its_parent() {
         let at = |body: &str| {
             let mut book = Inner {
                 vertical,
-                chapters: vec![Chapter {
+                chapters: vec![ChapterPart {
                     href: "c.xhtml".into(),
                     xhtml: format!("<html><body>{body}</body></html>"),
                     linear: true,

@@ -45,7 +45,7 @@ struct Sample {
 /// 本全体へ散らして読み、次にその 1 つ後ろを読む（章が `SPREAD` 以下なら先頭から順）。
 /// 中身が壊れて読めない章は、字の無い章として数える。読み直せば読めるかもしれない失敗は、そのまま返す。
 fn sample(book: &Book) -> Result<Sample> {
-    let linear: Vec<_> = book.chapter_refs().filter(|c| c.linear()).collect();
+    let linear: Vec<_> = book.chapters().filter(|c| c.linear()).collect();
     let step = linear.len().div_ceil(SPREAD).max(1);
     let order = (0..step).flat_map(|from| linear.iter().skip(from).step_by(step));
     let mut out = Sample {
@@ -59,7 +59,7 @@ fn sample(book: &Book) -> Result<Sample> {
             break;
         }
         out.chapters += 1;
-        let whole = match chapter.xhtml() {
+        let whole = match chapter.xhtml_str() {
             Ok(whole) => whole,
             Err(error) if !crate::book::is_retryable_read(&error) => continue,
             Err(error) => return Err(error),

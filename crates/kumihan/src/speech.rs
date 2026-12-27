@@ -7,16 +7,18 @@
 //! `Page::rects_for_range`.
 //!
 //! ```
-//! use hayate_kumihan::speech::{chapter_ssml, speech_segments, SpeechOptions, SsmlOptions};
+//! use hayate_kumihan::speech::{SpeechOptions, SsmlOptions};
 //! use hayate_kumihan::Book;
 //!
 //! let book = Book::from_html("<p><ruby>漢字<rt>かんじ</rt></ruby>を書く。</p>", "c.xhtml").unwrap();
-//! let segments = speech_segments(&book, 0, &SpeechOptions::default());
+//! let chapter = book.chapter(0).expect("a chapter");
+//! let segments = chapter.speech_segments(&SpeechOptions::default())?.segments;
 //! assert_eq!(segments[0].text, "漢字を書く。");
 //! assert_eq!(segments[0].spoken, "かんじを書く。");
-//! let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
+//! let ssml = chapter.ssml(&SsmlOptions::default())?;
 //! assert!(ssml.text.contains("<sub alias=\"かんじ\">漢字</sub>"));
 //! assert_eq!(ssml.marks[0].range, segments[0].range);
+//! # Ok::<(), hayate_kumihan::Error>(())
 //! ```
 
 use std::collections::HashMap;
@@ -30,7 +32,7 @@ use crate::css::own_lang_attr;
 use crate::html::{
     parse_chapter_numbered, parse_chapter_without_relations, Block, ElemId, ParsedChapter,
 };
-use crate::{BookPosition, ChapterRange, CharOffset, TextRange};
+use crate::{BookPosition, ChapterRange, CharOffset, Result, TextRange};
 
 /// How the readings of ruby are used.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -70,7 +72,7 @@ pub struct SpeechOptions {
     /// Which chapters [`book_ssml`] reads. The default,
     /// [`NonLinear::OutOfFlow`], skips chapters outside the reading flow.
     /// Only [`book_ssml`] looks at it: a chapter named by its index to
-    /// [`speech_segments`] or [`chapter_ssml`] is read whatever its flow.
+    /// [`Chapter::speech_segments`](crate::book::Chapter::speech_segments) or [`Chapter::ssml`](crate::book::Chapter::ssml) is read whatever its flow.
     pub non_linear: NonLinear,
     /// Also read the text that a layout does not show (`display: none`, the
     /// `hidden` attribute, `visibility: hidden` or replaced by `content`).
@@ -205,10 +207,24 @@ pub struct Ssml {
     /// One entry per sentence, in reading order.
     pub marks: Vec<SsmlMark>,
     /// Whether the document stops before the end of what was asked for,
-    /// because a call gives at most [`MAX_SENTENCES_PER_CHAPTER`] sentences
+    /// because a call gives at most 200,000 sentences
     /// of a chapter and 1,000,000 of a book. To read on, ask
     /// again with [`SpeechOptions::from`] set to the end of the last sentence
     /// ([`SsmlMark::range`]).
+    pub truncated: bool,
+}
+
+/// The sentences of a chapter, as [`Chapter::speech_segments`](crate::book::Chapter::speech_segments)
+/// gives them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct SpeechSegments {
+    /// The sentences in reading order.
+    pub segments: Vec<SpeechSegment>,
+    /// Whether the list stops before the end of what was asked for, because
+    /// a call gives at most 200,000 sentences. To read on, call again with
+    /// [`SpeechOptions::from`] set to the end of the last sentence
+    /// ([`SpeechSegment::range`]), which starts at the next one.
     pub truncated: bool,
 }
 
@@ -234,11 +250,9 @@ pub struct SsmlMark {
 
 /// 長すぎる文を読点で切る既定の上限。
 const DEFAULT_MAX_SEGMENT_CHARS: usize = 120;
-/// The most sentences one call gives from one chapter. A long novel's
-/// chapter has some thousands, so this holds a chapter of about eight million
-/// characters, far beyond a real one, while a crafted chapter of two-character
-/// sentences cannot make a call hold millions of them.
-pub const MAX_SENTENCES_PER_CHAPTER: usize = 200_000;
+/// 1 回の呼び出しが 1 章から返す文の上限。長い小説の章は数千文なので、約 800 万字の章まで入る。
+/// 2 文字の文を並べた章で、何百万もの文を持たないための上限。
+pub(crate) const MAX_SENTENCES_PER_CHAPTER: usize = 200_000;
 /// The most sentences one [`book_ssml`] call gives from the whole book (about
 /// forty million characters of sentences, more than any real book).
 const MAX_SENTENCES_PER_BOOK: usize = 1_000_000;
@@ -359,43 +373,6 @@ enum PartRef<'a> {
     Ruby { base: &'a [char], reading: &'a str },
 }
 
-/// Split one chapter into sentences to read aloud.
-///
-/// Sentences end at 。！？ and their ASCII forms, and at a paragraph break;
-/// closing quotes and brackets stay with their sentence, a decimal point
-/// and a run of dots do not end one, and a sentence inside 「」『』（） is not
-/// split at a full stop inside it, so 「はい。いいえ。」と彼は言った。 gives
-/// 「はい。いいえ。」 and と彼は言った。. A sentence longer than
-/// [`SpeechOptions::max_segment_chars`] is split at the next comma.
-///
-/// A stretch with no letter or digit in it (a paragraph of only dashes or
-/// asterisks, say, or `「……」`) is not a sentence of its own when a sentence
-/// can take it: it is added to the sentence before it in the same paragraph,
-/// or else to the head of the next sentence of the paragraph. A paragraph
-/// with nothing else gives that stretch alone as one sentence, so that its
-/// range still covers the text and can be highlighted. A stretch of only
-/// spaces and invisible characters (such as U+200B) gives nothing.
-///
-/// `options.from` and `options.to` limit the sentences: a chapter wholly
-/// before `from` or after `to` gives none, and a position in an earlier or
-/// later chapter does not cut this one. Within the chapter the sentences
-/// from the one that holds `from` to the last one that starts before `to`
-/// are read, so `from == to` gives the sentence that holds that position
-/// (nothing when it is the first position of a sentence, which starts at
-/// `to`). A chapter that does not exist gives an empty list.
-///
-/// A call gives at most [`MAX_SENTENCES_PER_CHAPTER`] sentences. When the
-/// chapter has more, the list stops there and nothing says so: to read on,
-/// call again with [`SpeechOptions::from`] set to the end of the last
-/// sentence, which starts at the next one.
-pub fn speech_segments(
-    book: &Book,
-    chapter_index: usize,
-    options: &SpeechOptions,
-) -> Vec<SpeechSegment> {
-    crate::book::guarded_default(|| segments_without(book, chapter_index, options, &[]))
-}
-
 /// The sentence of the chapter at `position`, with the characters of `hidden`
 /// not read. A position past the end of the chapter is its last character.
 pub(crate) fn sentence_in_chapter(
@@ -440,7 +417,7 @@ pub(crate) fn sentence_in_chapter(
 }
 
 impl Book {
-    /// The sentence that holds `position`, split as [`speech_segments`] splits
+    /// The sentence that holds `position`, split as [`Chapter::speech_segments`](crate::book::Chapter::speech_segments) splits
     /// it with the default options. A position past the end of the chapter is
     /// taken as its last character. `None` between sentences and when the
     /// chapter is empty or does not exist. A book alone does not know which
@@ -458,9 +435,9 @@ pub(crate) fn segments_without(
     chapter_index: usize,
     options: &SpeechOptions,
     hidden: &[TextRange],
-) -> Vec<SpeechSegment> {
+) -> Result<SpeechSegments> {
     let mut segments = Vec::new();
-    read_chapter(
+    let truncated = read_chapter(
         book,
         chapter_index,
         options,
@@ -485,22 +462,19 @@ pub(crate) fn segments_without(
                 language,
             });
         },
-    );
-    segments
+    )?;
+    Ok(SpeechSegments {
+        segments,
+        truncated,
+    })
 }
 
-/// SSML 1.1 for one chapter. Each sentence is an `<s>` in the chapter's
-/// `<p>`, with a pause after it and (by default) a `<mark>` before it. With
-/// [`RubyHandling::Reading`] a ruby is written as `<sub alias="reading">base
-/// text</sub>`.
-///
-/// A chapter that does not exist gives an empty document, and a chapter
-/// without a sentence to read gives a document without a `<p>`; either way
-/// [`Ssml::marks`] is empty, which is how to tell that there is nothing to
-/// speak. A call gives at most [`MAX_SENTENCES_PER_CHAPTER`] sentences, and
-/// [`Ssml::truncated`] says when the chapter has more.
-pub fn chapter_ssml(book: &Book, chapter_index: usize, options: &SsmlOptions) -> Ssml {
-    crate::book::guarded_default(|| chapter_ssml_without(book, chapter_index, options, &[]))
+pub(crate) fn chapter_ssml(
+    book: &Book,
+    chapter_index: usize,
+    options: &SsmlOptions,
+) -> Result<Ssml> {
+    crate::book::guard(|| chapter_ssml_without(book, chapter_index, options, &[]))
 }
 
 /// `chapter_ssml` と同じ。`hidden` の字は読まない。
@@ -509,13 +483,13 @@ pub(crate) fn chapter_ssml_without(
     chapter_index: usize,
     options: &SsmlOptions,
     hidden: &[TextRange],
-) -> Ssml {
+) -> Result<Ssml> {
     if chapter_index >= book.chapters.len() {
-        return Ssml::default();
+        return Ok(Ssml::default());
     }
     let mut writer = SsmlWriter::new(book, options);
-    writer.chapter(book, chapter_index, hidden, MAX_SENTENCES_PER_CHAPTER);
-    writer.finish()
+    writer.chapter(book, chapter_index, hidden, MAX_SENTENCES_PER_CHAPTER)?;
+    Ok(writer.finish())
 }
 
 /// SSML for the chapters of the book (the ones in the reading flow, unless
@@ -523,10 +497,12 @@ pub(crate) fn chapter_ssml_without(
 /// A chapter without a sentence to read, such as one before
 /// [`SpeechOptions::from`], has no `<p>`. A call gives at most
 /// 1,000,000 sentences, and at most
-/// [`MAX_SENTENCES_PER_CHAPTER`] of each chapter; it stops at the first
+/// 200,000 of each chapter; it stops at the first
 /// chapter that goes past either limit, and [`Ssml::truncated`] is then true.
 pub fn book_ssml(book: &Book, options: &SsmlOptions) -> Ssml {
-    crate::book::guarded_default(|| book_ssml_without(book, options, &mut |_| Arc::default()))
+    crate::book::guarded_default(|| {
+        book_ssml_without(book, options, &mut |_| Arc::default()).unwrap_or_default()
+    })
 }
 
 /// `book_ssml` と同じ。読む章の番号を `hidden_of` に渡し、返った範囲の字は読まない。
@@ -534,10 +510,10 @@ pub(crate) fn book_ssml_without(
     book: &Book,
     options: &SsmlOptions,
     hidden_of: &mut dyn FnMut(usize) -> Arc<Vec<TextRange>>,
-) -> Ssml {
+) -> Result<Ssml> {
     let mut writer = SsmlWriter::new(book, options);
     for (index, chapter) in book.chapters.iter().enumerate() {
-        if !options.speech.non_linear.includes(chapter) {
+        if !options.speech.non_linear.includes_linear(chapter.linear) {
             continue;
         }
         let room = MAX_SENTENCES_PER_BOOK.saturating_sub(writer.marks.len());
@@ -546,12 +522,12 @@ pub(crate) fn book_ssml_without(
         } else {
             Arc::default()
         };
-        writer.chapter(book, index, &hidden, room.min(MAX_SENTENCES_PER_CHAPTER));
+        writer.chapter(book, index, &hidden, room.min(MAX_SENTENCES_PER_CHAPTER))?;
         if writer.truncated {
             break;
         }
     }
-    writer.finish()
+    Ok(writer.finish())
 }
 
 /// ルビの読みを読み上げる形。傍点の記号だけの読み（「・」「﹅」「ヽ」など）は読み上げられないので
@@ -667,7 +643,13 @@ impl<'a> SsmlWriter<'a> {
     }
 
     /// 章の文を、文ごとの確保をせずに、本文から直に書き出す。
-    fn chapter(&mut self, book: &Book, chapter_index: usize, hidden: &[TextRange], limit: usize) {
+    fn chapter(
+        &mut self,
+        book: &Book,
+        chapter_index: usize,
+        hidden: &[TextRange],
+        limit: usize,
+    ) -> Result<()> {
         let options = self.options;
         let document = self.language.as_str();
         let mut open = false;
@@ -728,12 +710,13 @@ impl<'a> SsmlWriter<'a> {
                     }
                     out.push('\n');
                 },
-            )
+            )?
         };
         if open {
             self.out.push_str("</p>\n");
         }
         self.truncated |= cut;
+        Ok(())
     }
 
     fn finish(mut self) -> Ssml {
@@ -771,20 +754,21 @@ fn read_chapter(
     hidden: &[TextRange],
     limit: usize,
     each: &mut EachOfChapter,
-) -> bool {
-    let Some(chapter) = book.chapters.get(chapter_index) else {
-        return false;
+) -> Result<bool> {
+    let Some(chapter) = book.chapter(chapter_index) else {
+        return Ok(false);
     };
     // 範囲の外の章は解析せずに空にする。
     if !in_window(options, chapter_index) {
-        return false;
+        return Ok(false);
     }
+    let (xhtml, href) = (chapter.xhtml_str()?, chapter.href());
     // `aria-hidden` を読まないときだけ、要素の属性も残る読み方をする。
-    let skips_aria = !options.include_aria_hidden && chapter.xhtml.contains("aria-hidden");
+    let skips_aria = !options.include_aria_hidden && xhtml.contains("aria-hidden");
     let parsed = if skips_aria {
-        parse_chapter_numbered(&chapter.xhtml, &chapter.href)
+        parse_chapter_numbered(xhtml, href)
     } else {
-        parse_chapter_without_relations(&chapter.xhtml, &chapter.href)
+        parse_chapter_without_relations(xhtml, href)
     };
     let merged;
     let hidden = if skips_aria {
@@ -829,7 +813,7 @@ fn read_chapter(
     let languages = Languages::of(&parsed);
     // 解析の結果は、文を切る前に手放す（文字の並びと読みと言語だけを持つ）。
     drop(parsed);
-    each_sentence(
+    Ok(each_sentence(
         &chars,
         hidden,
         readings,
@@ -840,7 +824,7 @@ fn read_chapter(
             let language = languages.at(range.start);
             each(chars, start, end, range, readings, language);
         },
-    )
+    ))
 }
 
 /// 文に切り、`first_end_after` より後に終わる文から、`last_start_before` より前に始まる文までを、
@@ -1219,13 +1203,79 @@ fn push_escaped(out: &mut String, chars: impl Iterator<Item = char>) {
     }
 }
 
+impl<'a> crate::book::Chapter<'a> {
+    /// Splits the chapter into sentences to read aloud.
+    ///
+    /// Sentences end at 。！？ and their ASCII forms, and at a paragraph break;
+    /// closing quotes and brackets stay with their sentence, a decimal point
+    /// and a run of dots do not end one, and a sentence inside 「」『』（） is not
+    /// split at a full stop inside it, so 「はい。いいえ。」と彼は言った。 gives
+    /// 「はい。いいえ。」 and と彼は言った。. A sentence longer than
+    /// [`SpeechOptions::max_segment_chars`] is split at the next comma.
+    ///
+    /// A stretch with no letter or digit in it (a paragraph of only dashes or
+    /// asterisks, say, or `「……」`) is not a sentence of its own when a sentence
+    /// can take it: it is added to the sentence before it in the same paragraph,
+    /// or else to the head of the next sentence of the paragraph. A paragraph
+    /// with nothing else gives that stretch alone as one sentence, so that its
+    /// range still covers the text and can be highlighted. A stretch of only
+    /// spaces and invisible characters (such as U+200B) gives nothing.
+    ///
+    /// `options.from` and `options.to` limit the sentences: a chapter wholly
+    /// before `from` or after `to` gives none, and a position in an earlier or
+    /// later chapter does not cut this one. Within the chapter the sentences
+    /// from the one that holds `from` to the last one that starts before `to`
+    /// are read, so `from == to` gives the sentence that holds that position
+    /// (nothing when it is the first position of a sentence, which starts at
+    /// `to`).
+    ///
+    /// A call gives a limited number of sentences, and
+    /// [`SpeechSegments::truncated`] says when the chapter has more.
+    ///
+    /// # Errors
+    ///
+    /// When the chapter cannot be read.
+    pub fn speech_segments(self, options: &SpeechOptions) -> Result<SpeechSegments> {
+        crate::book::guard(|| segments_without(self.book, self.index, options, &[]))
+    }
+}
+
+impl<'a> crate::book::Chapter<'a> {
+    /// SSML 1.1 for the chapter. Each sentence is an `<s>` in the chapter's
+    /// `<p>`, with a pause after it and (by default) a `<mark>` before it. With
+    /// [`RubyHandling::Reading`] a ruby is written as `<sub alias="reading">base
+    /// text</sub>`.
+    ///
+    /// A chapter without a sentence to read gives a document without a `<p>`, and
+    /// [`Ssml::marks`] is then empty. A call gives a limited number of sentences, and
+    /// [`Ssml::truncated`] says when the chapter has more.
+    ///
+    /// # Errors
+    ///
+    /// When the chapter cannot be read.
+    pub fn ssml(self, options: &SsmlOptions) -> Result<Ssml> {
+        chapter_ssml(self.book, self.index, options)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn speech_segments(
+    book: &Book,
+    chapter_index: usize,
+    options: &SpeechOptions,
+) -> Vec<SpeechSegment> {
+    crate::book::guarded_default(|| {
+        let read = segments_without(book, chapter_index, options, &[]);
+        read.map(|read| read.segments).unwrap_or_default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::book::Chapter;
     use crate::book::{BookParts, ChapterPart};
 
-    fn chapter(href: &str, xhtml: &str, linear: bool) -> Chapter {
+    fn chapter(href: &str, xhtml: &str, linear: bool) -> ChapterPart {
         ChapterPart {
             href: href.to_string(),
             xhtml: xhtml.to_string(),
@@ -1272,7 +1322,7 @@ mod tests {
             None
         );
 
-        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
+        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default()).unwrap();
         assert!(
             ssml.text
                 .contains("<s><lang xml:lang=\"en\">Hello.</lang></s>"),
@@ -1285,7 +1335,7 @@ mod tests {
             language: Some("EN".to_string()),
             ..SsmlOptions::default()
         };
-        let ssml = chapter_ssml(&book, 0, &options);
+        let ssml = chapter_ssml(&book, 0, &options).unwrap();
         assert!(ssml.text.contains("<s>Hello.</s>"), "{}", ssml.text);
         assert!(ssml.text.contains("<s>日本語です。</s>"), "{}", ssml.text);
         assert!(
@@ -1344,7 +1394,7 @@ mod tests {
                 language: Some(language.to_string()),
                 ..SsmlOptions::default()
             };
-            chapter_ssml(&book, 0, &options).text
+            chapter_ssml(&book, 0, &options).unwrap().text
         };
         // A given language corrects the book's: text without its own takes it.
         assert!(ssml("fr").contains("<s>本の言語。</s>"));
@@ -1512,7 +1562,7 @@ mod tests {
         let book = book_of(
             "<html><body><p>朝が来た。鳥が鳴く！</p><p><ruby>漢字<rt>かんじ</rt></ruby>を書く。</p></body></html>",
         );
-        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
+        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default()).unwrap();
         assert!(ssml.text.contains("xml:lang=\"ja\""));
         assert!(ssml.text.contains("<s>朝が来た。</s>"));
         assert!(ssml.text.contains("<s>鳥が鳴く！</s>"));
@@ -1533,10 +1583,10 @@ mod tests {
             },
             ..SsmlOptions::default()
         };
-        let plain = chapter_ssml(&book, 0, &base);
+        let plain = chapter_ssml(&book, 0, &base).unwrap();
         assert!(plain.text.contains("<s>漢字を書く。</s>"), "{}", plain.text);
         assert!(!plain.text.contains("かんじ"));
-        let missing = chapter_ssml(&book, 9, &SsmlOptions::default());
+        let missing = chapter_ssml(&book, 9, &SsmlOptions::default()).unwrap();
         assert_eq!(missing, Ssml::default());
         assert!(missing.text.is_empty() && missing.marks.is_empty());
     }
@@ -1544,7 +1594,7 @@ mod tests {
     #[test]
     fn the_alias_and_the_text_are_escaped_including_quotes() {
         let book = book_of("<p><ruby>甲<rt>a\"b'c&lt;d</rt></ruby>＆&lt;乙&gt;。</p>");
-        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
+        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default()).unwrap();
         assert!(
             ssml.text
                 .contains("<sub alias=\"a&quot;b&apos;c&lt;d\">甲</sub>＆&lt;乙&gt;。"),
@@ -1583,6 +1633,7 @@ mod tests {
         assert!(book_ssml(&book, &options).text.contains("除く章"));
         // A chapter named on its own is read whatever its flow.
         assert!(chapter_ssml(&book, 1, &SsmlOptions::default())
+            .unwrap()
             .text
             .contains("除く章"));
         options.language = Some("en".to_string());
@@ -1675,7 +1726,7 @@ mod tests {
         assert_eq!(ssml.text.matches("<p>").count(), 1);
         assert!(!ssml.text.contains("一つ") && ssml.text.contains("五つ。"));
         assert!(!ssml.text.contains("四つ。"), "{}", ssml.text);
-        assert_eq!(chapter_ssml(&book, 0, &options).marks.len(), 0);
+        assert_eq!(chapter_ssml(&book, 0, &options).unwrap().marks.len(), 0);
     }
 
     #[test]
@@ -1684,7 +1735,7 @@ mod tests {
         assert!(speech_segments(&book, 0, &SpeechOptions::default()).is_empty());
         assert!(speech_segments(&book, 3, &SpeechOptions::default()).is_empty());
         // No sentence means no `<p>`, the same for one chapter and the book.
-        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
+        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default()).unwrap();
         assert!(!ssml.text.contains("<p>") && ssml.marks.is_empty());
         assert_well_formed(&ssml.text);
         assert_eq!(
@@ -1697,7 +1748,11 @@ mod tests {
         for broken in ["<p>あ<ruby>い", "<<>><p", "&&&;;;", "\u{0}\u{1}"] {
             let book = book_of(broken);
             let _ = speech_segments(&book, 0, &SpeechOptions::default());
-            assert_well_formed(&chapter_ssml(&book, 0, &SsmlOptions::default()).text);
+            assert_well_formed(
+                &chapter_ssml(&book, 0, &SsmlOptions::default())
+                    .unwrap()
+                    .text,
+            );
         }
     }
 
@@ -1765,7 +1820,7 @@ mod tests {
         );
         let mut book = book_of(&html);
         book.metadata.language = Some(format!("j\"a<{bad_chars}&"));
-        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
+        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default()).unwrap();
         assert_well_formed(&ssml.text);
         assert!(!ssml.text.contains('\u{FFFE}') && !ssml.text.contains('\u{FFFF}'));
         assert_well_formed(&book_ssml(&book, &SsmlOptions::default()).text);
@@ -1965,7 +2020,8 @@ mod tests {
             )),
             0,
             &SsmlOptions::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(ssml.marks.len(), 2_000);
         assert_eq!(
             ssml.text.matches("<sub alias=\"かん\">漢</sub>").count(),
@@ -2021,7 +2077,7 @@ mod tests {
         assert_eq!(segments[0].spoken, "大事な点。");
         // A digit is a reading; the dots are not.
         assert_eq!(segments[1].spoken, "ほんと９。");
-        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
+        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default()).unwrap();
         assert!(ssml.text.contains("<s>大事な点。</s>"), "{}", ssml.text);
         assert!(!ssml.text.contains("・"));
     }
@@ -2031,7 +2087,7 @@ mod tests {
         let book = book_of("<p><ruby>甲乙<rt> こう \t\t おつ </rt></ruby>だ。</p>");
         let segments = speech_segments(&book, 0, &SpeechOptions::default());
         assert_eq!(segments[0].spoken, "こう おつだ。");
-        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
+        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default()).unwrap();
         assert!(
             ssml.text
                 .contains("<sub alias=\"こう おつ\">甲乙</sub>だ。"),
@@ -2217,7 +2273,7 @@ mod tests {
             &SpeechOptions::default(),
         );
         assert_eq!(texts(&segments), vec!["あ。"]);
-        let ssml = chapter_ssml(&book_of("<p>&#8203;</p>"), 0, &SsmlOptions::default());
+        let ssml = chapter_ssml(&book_of("<p>&#8203;</p>"), 0, &SsmlOptions::default()).unwrap();
         assert!(ssml.marks.is_empty());
         assert!(!ssml.text.contains("<p>"));
         // A mark with an invisible character after it is still a stretch
@@ -2270,6 +2326,7 @@ mod tests {
         let options = SpeechOptions::default();
         let first = speech_segments(&book, 0, &options);
         assert_eq!(first.len(), n);
+        assert!(segments_without(&book, 0, &options, &[]).unwrap().truncated);
         let end = first[n - 1].range.range().end();
         // The last sentence's end, as a start, gives the sentences left.
         let next = SpeechOptions {
@@ -2278,11 +2335,12 @@ mod tests {
         };
         let rest = speech_segments(&book, 0, &next);
         assert_eq!(rest.len(), 5);
+        assert!(!segments_without(&book, 0, &next, &[]).unwrap().truncated);
         assert_eq!(rest[0].range.range().start(), end);
         assert_eq!(rest[4].range.range().end(), CharOffset::new(2 * (n + 5)));
 
         // The SSML says that it stopped, and goes on the same way.
-        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
+        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default()).unwrap();
         assert_eq!(ssml.marks.len(), n);
         assert!(ssml.truncated);
         assert_well_formed(&ssml.text);
@@ -2293,16 +2351,24 @@ mod tests {
             },
             ..SsmlOptions::default()
         };
-        let tail = chapter_ssml(&book, 0, &more);
+        let tail = chapter_ssml(&book, 0, &more).unwrap();
         assert_eq!(tail.marks.len(), 5);
         assert!(!tail.truncated);
 
         // Exactly the limit is not a stop.
         let exact = book_of(&many_sentences(n));
         assert_eq!(speech_segments(&exact, 0, &options).len(), n);
-        assert!(!chapter_ssml(&exact, 0, &SsmlOptions::default()).truncated);
+        assert!(
+            !chapter_ssml(&exact, 0, &SsmlOptions::default())
+                .unwrap()
+                .truncated
+        );
         // A chapter of few sentences is not.
-        assert!(!chapter_ssml(&book_of("<p>あ。い。</p>"), 0, &SsmlOptions::default()).truncated);
+        assert!(
+            !chapter_ssml(&book_of("<p>あ。い。</p>"), 0, &SsmlOptions::default())
+                .unwrap()
+                .truncated
+        );
     }
 
     #[test]
@@ -2381,7 +2447,8 @@ mod tests {
                 },
                 ..SsmlOptions::default()
             },
-        );
+        )
+        .unwrap();
         assert!(ssml.marks.is_empty() && !ssml.text.contains("<p>"));
     }
 
@@ -2424,7 +2491,7 @@ mod tests {
         assert_eq!(texts(&segments), vec!["前。", "あ。", "い後。", "終わり。"]);
         let spoken: Vec<&str> = segments.iter().map(|s| s.spoken.as_str()).collect();
         assert_eq!(spoken, texts(&segments));
-        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
+        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default()).unwrap();
         assert!(!ssml.text.contains("よみ"), "{}", ssml.text);
         assert_well_formed(&ssml.text);
     }
@@ -2432,7 +2499,7 @@ mod tests {
     #[test]
     fn the_ssml_range_cuts_out_one_sentence_by_utf8_bytes() {
         let book = book_of("<p>あ。<ruby>漢<rt>かん</rt></ruby>字。😀終わり。</p>");
-        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
+        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default()).unwrap();
         assert_eq!(ssml.marks.len(), 3);
         assert_eq!(ssml.text[ssml.marks[0].ssml_bytes.clone()], *"<s>あ。</s>");
         assert_eq!(

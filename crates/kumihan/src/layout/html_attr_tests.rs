@@ -1,6 +1,6 @@
 //! HTML の見た目の属性（`align`・`bgcolor`・`<font color face>`・`<center>`・`img` の寸法）。
 
-use crate::book::Chapter;
+use crate::book::ChapterPart;
 use crate::book::Inner;
 use crate::display::{DisplayItem, Page};
 use crate::{Engine, LayoutSettings};
@@ -14,7 +14,7 @@ fn page(body: &str, css: &str, vertical: bool) -> Page {
 fn page_with(body: &str, css: &str, vertical: bool, set: impl Fn(&mut LayoutSettings)) -> Page {
     let mut book = Inner {
         vertical,
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: format!("<html>{body}</html>"),
             linear: true,
@@ -146,7 +146,7 @@ fn the_size_attributes_of_an_image_are_read() {
 fn wide_picture(attributes: &str, css: &str, vertical: bool) -> (f32, f32) {
     let mut book = Inner {
         vertical,
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: format!("<html><body><p><img src=\"w.png\" {attributes}/></p></body></html>"),
             linear: true,

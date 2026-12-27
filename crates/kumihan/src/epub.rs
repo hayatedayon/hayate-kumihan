@@ -1093,7 +1093,7 @@ fn load_media_overlays<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     opf_path: &str,
     manifest: &Manifest,
-    chapters: &[Chapter],
+    chapters: &[ChapterPart],
     durations: &HashMap<String, u64>,
     warnings: &mut Warnings,
 ) -> Vec<MediaOverlay> {

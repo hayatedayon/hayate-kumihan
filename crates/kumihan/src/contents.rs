@@ -574,25 +574,21 @@ pub fn book_images(book: &Book) -> Vec<ChapterImage> {
     })
 }
 
-/// True when a chapter carries no readable text (only images /
-/// SVG / whitespace): illustration pages, cover chapters and
-/// the like. Hosts use this to suppress progress footers and
-/// text-selection affordances on such pages.
-pub fn is_image_only_chapter(book: &Book, chapter_index: usize) -> bool {
-    crate::book::guarded_default(|| {
-        let Some(chapter) = book.chapters.get(chapter_index) else {
-            return false;
+pub(crate) fn is_image_only_chapter(book: &Book, chapter_index: usize) -> crate::Result<bool> {
+    crate::book::guard(|| {
+        let Some(chapter) = book.chapter(chapter_index) else {
+            return Ok(false);
         };
-        let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
+        let parsed = parse_chapter_without_relations(chapter.xhtml_str()?, chapter.href());
         if !parsed.plain_text.trim().is_empty() {
-            return false;
+            return Ok(false);
         }
-        parsed.blocks.iter().any(|block| {
+        Ok(parsed.blocks.iter().any(|block| {
             block
                 .inlines
                 .iter()
                 .any(|i| matches!(i, Inline::Image { .. } | Inline::Svg { .. }))
-        })
+        }))
     })
 }
 
@@ -600,18 +596,30 @@ pub fn is_image_only_chapter(book: &Book, chapter_index: usize) -> bool {
 pub fn image_only_chapters(book: &Book) -> Vec<usize> {
     crate::book::guarded_default(|| {
         (0..book.chapters.len())
-            .filter(|&i| is_image_only_chapter(book, i))
+            .filter(|&i| is_image_only_chapter(book, i).unwrap_or(false))
             .collect()
     })
+}
+
+impl<'a> crate::book::Chapter<'a> {
+    /// True when the chapter carries no readable text (only images, SVG or
+    /// white space): illustration pages, cover chapters and the like. Hosts use
+    /// this to leave out progress footers and text selection on such pages.
+    ///
+    /// # Errors
+    ///
+    /// When the chapter cannot be read.
+    pub fn is_image_only(self) -> crate::Result<bool> {
+        is_image_only_chapter(self.book, self.index)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::book::Chapter;
     use crate::book::{BookParts, ChapterPart};
 
-    fn chapter(href: &str, body: &str) -> Chapter {
+    fn chapter(href: &str, body: &str) -> ChapterPart {
         ChapterPart {
             href: href.to_string(),
             xhtml: format!("<html><body>{body}</body></html>"),
@@ -692,8 +700,8 @@ mod tests {
         assert_eq!(external_links(&book).len(), 1);
         let images = book_images(&book);
         assert_eq!(images[0].alt, "挿絵");
-        assert!(is_image_only_chapter(&book, 2));
-        assert!(!is_image_only_chapter(&book, 0));
+        assert!(is_image_only_chapter(&book, 2).unwrap());
+        assert!(!is_image_only_chapter(&book, 0).unwrap());
         assert_eq!(image_only_chapters(&book), vec![2]);
     }
 

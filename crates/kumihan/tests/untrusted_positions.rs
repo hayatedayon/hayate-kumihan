@@ -20,7 +20,7 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
         open_and_layout("untrusted-pos", "epub", &epub, &small_settings());
     let book = book.unwrap();
     assert!(!pages.is_empty(), "{errors:?}");
-    let chapter_cfi = book.chapter_cfi(0).unwrap();
+    let chapter_cfi = book.chapter(0).unwrap().cfi().unwrap();
     let mut session = Engine::new().session(book.clone()).unwrap();
     let settings = small_settings();
 
@@ -58,7 +58,7 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
             let _ = hayate_kumihan::assist::dictionary_lookup(&book, at, offset);
             let _ = book.word_range_at(at);
             let _ = book.sentence_range_at(at);
-            let _ = book.word_ranges(chapter);
+            let _ = book.chapter(chapter).map(|c| c.word_ranges().unwrap());
             let _ = session.word_range_at(&settings, at);
             let _ = session.sentence_range_at(&settings, at);
             let _ = book.cfi_for_position(at);

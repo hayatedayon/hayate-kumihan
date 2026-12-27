@@ -5,15 +5,18 @@ mod common;
 
 use common::{epub_bytes, xhtml, EpubItem};
 use hayate_kumihan::{
-    assist::ruby_readings, book::chapter_plain_text, display::GlyphRole, formats::Format,
-    search::search_book, Book, DisplayItem, Engine, GlyphPlacement, LayoutSettings, OpenOptions,
-    Page, SearchOptions,
+    display::GlyphRole, formats::Format, search::search_book, Book, DisplayItem, Engine,
+    GlyphPlacement, LayoutSettings, OpenOptions, Page, SearchOptions,
 };
 
 const FONT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fonts/HayateTestSerif.ttf"
 );
+
+fn plain_text(book: &Book) -> String {
+    book.chapter(0).unwrap().plain_text().unwrap().to_string()
+}
 
 fn open(body: &str, vertical: bool) -> Book {
     let mode = if vertical {
@@ -108,27 +111,24 @@ fn a_break_in_the_base_splits_the_line_and_the_reading() {
 #[test]
 fn the_text_of_the_chapter_has_the_break_where_it_is_written() {
     let book = open(BODY, false);
-    assert_eq!(chapter_plain_text(&book.chapters()[0]), "前漢\n字後");
+    assert_eq!(plain_text(&book), "前漢\n字後");
     assert_eq!(
-        chapter_plain_text(&open("<p>前<ruby>漢<br/>字</ruby>後</p>", false).chapters()[0]),
+        plain_text(&open("<p>前<ruby>漢<br/>字</ruby>後</p>", false)),
         "前漢\n字後"
     );
     // ソースの改行と字下げは、今までどおり消える。
     assert_eq!(
-        chapter_plain_text(
-            &open(
-                "<p>前<ruby>\n  漢\n  <br/>\n  字\n  <rt>かんじ</rt></ruby>後</p>",
-                false
-            )
-            .chapters()[0]
-        ),
+        plain_text(&open(
+            "<p>前<ruby>\n  漢\n  <br/>\n  字\n  <rt>かんじ</rt></ruby>後</p>",
+            false
+        )),
         "前漢\n字後"
     );
 
     let hits = search_book(&book, "字後", &SearchOptions::default()).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].range.range().start().get(), 3);
-    let readings = ruby_readings(&book, 0);
+    let readings = book.chapter(0).unwrap().ruby_readings().unwrap();
     assert_eq!(readings.len(), 1);
     assert_eq!(readings[0].reading, "かんじ");
     assert_eq!(readings[0].range.range().start().get(), 1);
@@ -157,11 +157,7 @@ fn breaks_at_the_edges_and_in_a_row_are_kept() {
         ),
         ("<p>前<ruby><br/><rt>かん</rt></ruby>後</p>", "前\n後"),
     ] {
-        assert_eq!(
-            chapter_plain_text(&open(body, false).chapters()[0]),
-            text,
-            "{body}"
-        );
+        assert_eq!(plain_text(&open(body, false)), text, "{body}");
         for vertical in [false, true] {
             let page = lay(body, vertical);
             let base: String = lines(&page, vertical, GlyphRole::Base)
@@ -223,8 +219,8 @@ fn a_hidden_break_counts_a_character_without_breaking() {
 #[test]
 fn the_range_of_a_reading_holds_its_base() {
     let book = open(BODY, false);
-    let text: Vec<char> = chapter_plain_text(&book.chapters()[0]).chars().collect();
-    let reading = &ruby_readings(&book, 0)[0];
+    let text: Vec<char> = plain_text(&book).chars().collect();
+    let reading = &book.chapter(0).unwrap().ruby_readings().unwrap()[0];
     let range = reading.range.range();
     let held: String = text[range.start().get()..range.end().get()]
         .iter()
@@ -242,7 +238,7 @@ fn positions_in_ruby_with_breaks_go_to_cfi_and_back() {
         "<p>前<ruby>漢<br/>字<rt>かん<br/>じ</rt></ruby>後</p>",
     ] {
         let book = open(body, false);
-        let length = chapter_plain_text(&book.chapters()[0]).chars().count();
+        let length = plain_text(&book).chars().count();
         for offset in 0..length {
             let position =
                 hayate_kumihan::BookPosition::new(0, hayate_kumihan::CharOffset::new(offset));

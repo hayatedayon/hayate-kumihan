@@ -1260,7 +1260,7 @@ fn utf8_text_is_not_mistaken_for_another_encoding() {
     for (format, _) in text_formats() {
         let text = a_text_book(format, body);
         let book = crate::open_bytes(text.as_bytes(), format).unwrap();
-        let all: String = book.chapters.iter().map(|c| c.xhtml.as_str()).collect();
+        let all: String = book.chapters.iter().map(|c| &*c.xhtml).collect();
         assert!(all.contains(body), "{format:?}: {all}");
     }
 }

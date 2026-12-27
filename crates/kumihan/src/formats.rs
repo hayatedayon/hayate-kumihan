@@ -18,7 +18,7 @@ pub(crate) use crate::aozora::open_aozora;
 #[cfg(feature = "aozora")]
 pub(crate) use crate::aozora::parse_aozora_text;
 use crate::book::{
-    Book, BookParts, BookWarningKind, Chapter, Error, Metadata, OpenOptions,
+    Book, BookParts, BookWarningKind, ChapterPart, Error, Metadata, OpenOptions,
     PageProgressionDirection, Result, TocEntry, Warnings,
 };
 #[cfg(feature = "comic")]

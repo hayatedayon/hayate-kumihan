@@ -1015,7 +1015,7 @@ pub(crate) fn search_each_hidden(
         }
         // Auxiliary (linear="no") chapters are not part of the
         // main text search unless the caller puts them in flow.
-        if !options.non_linear.includes(chapter) {
+        if !options.non_linear.includes_linear(chapter.linear) {
             continue;
         }
         let (plain, readings) = if options.readings {

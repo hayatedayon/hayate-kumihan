@@ -120,7 +120,7 @@ fn search_and_speech_see_the_space_between_the_words() {
 #[test]
 fn a_reading_covers_the_base_the_page_shows() {
     let book = book("<p><ruby>東\n  京<rt>とう\nきょう</rt></ruby></p>", false);
-    let reading = &crate::assist::ruby_readings(&book, 0)[0];
+    let reading = &crate::assist::ruby_readings(&book, 0).unwrap()[0];
     assert_eq!(reading.base, "東京");
     assert_eq!(reading.range.len(), 2);
 }

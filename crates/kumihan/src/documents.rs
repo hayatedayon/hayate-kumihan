@@ -10,8 +10,8 @@
 //! in this MIT core.
 
 use crate::book::{
-    BookParts, BookWarningKind, Chapter, ChapterPart, Error, Metadata, PageProgressionDirection,
-    Result, TocEntry, Warnings,
+    BookParts, BookWarningKind, ChapterPart, Error, Metadata, PageProgressionDirection, Result,
+    TocEntry, Warnings,
 };
 use crate::formats::{decode_entities, escape_html};
 use crate::Limit;
@@ -34,7 +34,7 @@ fn title_hint(path: &Path) -> String {
         .unwrap_or_else(|| "無題".to_string())
 }
 
-fn chapter(href: &str, title: &str, body: &str, spine_index: usize) -> Chapter {
+fn chapter(href: &str, title: &str, body: &str, spine_index: usize) -> ChapterPart {
     ChapterPart {
         href: href.to_string(),
         xhtml: format!(
@@ -54,7 +54,7 @@ fn chapter(href: &str, title: &str, body: &str, spine_index: usize) -> Chapter {
 fn finish_book(
     title: String,
     creators: Vec<String>,
-    chapters: Vec<Chapter>,
+    chapters: Vec<ChapterPart>,
     images: HashMap<String, Vec<u8>>,
     toc: Vec<TocEntry>,
     warnings: Warnings,

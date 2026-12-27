@@ -16,7 +16,7 @@
 use crate::book::Warnings;
 use crate::book::{BookParts, ChapterPart};
 use crate::book::{
-    BookWarningKind, Chapter, Cover, Error, Metadata, PageProgressionDirection, Result, TocEntry,
+    BookWarningKind, Cover, Error, Metadata, PageProgressionDirection, Result, TocEntry,
 };
 use crate::formats::escape_html;
 use crate::location::CharOffset;
@@ -1130,7 +1130,7 @@ fn wrap_chapter(title: &str, body_html: &str) -> String {
     }
 }
 
-fn make_chapter(index: usize, xhtml: String) -> Chapter {
+fn make_chapter(index: usize, xhtml: String) -> ChapterPart {
     ChapterPart {
         href: format!("chapter{index}.xhtml"),
         xhtml,
@@ -1148,7 +1148,7 @@ fn make_chapter(index: usize, xhtml: String) -> Chapter {
 fn ncx_toc(
     db: &PalmDb,
     primary: usize,
-    chapters: &[Chapter],
+    chapters: &[ChapterPart],
     chapter_for_offset: &dyn Fn(usize) -> Option<usize>,
 ) -> Vec<TocEntry> {
     let Ok((entries, cncx)) = parse_indx(db, primary) else {

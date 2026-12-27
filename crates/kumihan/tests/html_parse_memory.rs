@@ -16,7 +16,6 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use hayate_kumihan::book::chapter_plain_text;
 use hayate_kumihan::{Book, Engine, LayoutSettings};
 
 // No `unsafe` was added to the library itself: the `unsafe impl` below is a
@@ -244,7 +243,7 @@ fn report_the_allocation_peak_of_parsing_crafted_chapters() {
 
         // 章の全部の解析（ブロック・本文・意味の印）。`chapter_plain_text` は解析の全部を通る。
         let started = Instant::now();
-        let (plain, parse_growth) = peak_growth(|| chapter_plain_text(&book.chapters()[0]));
+        let (plain, parse_growth) = peak_growth(|| book.chapter(0).unwrap().plain_text().unwrap());
         let parse_secs = started.elapsed().as_secs_f64();
         let chars = plain.chars().count();
         drop(plain);

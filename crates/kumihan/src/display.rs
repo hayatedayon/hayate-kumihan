@@ -5056,7 +5056,7 @@ mod tests {
     fn a_spread_keeps_the_chapter_of_each_line_and_has_a_caret_in_each() {
         let mut book = crate::Book::default();
         for i in 0..2 {
-            let chapter = crate::Chapter {
+            let chapter = crate::book::ChapterPart {
                 href: format!("c{i}.xhtml"),
                 xhtml: "<html><body><p>あい</p></body></html>".to_string(),
                 linear: true,

@@ -83,7 +83,7 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
         }
         Some(percent_decode(href.trim_start_matches('/')))
     };
-    let mut chapters: Vec<Chapter> = Vec::new();
+    let mut chapters: Vec<ChapterPart> = Vec::new();
     let mut chapter_titles: Vec<String> = Vec::new();
     let mut total_chapter_bytes = 0usize;
     let mut warnings = Warnings::default();
@@ -187,7 +187,7 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
     }
     // TOC from the manifest, else reading-order titles.
     let mut toc: Vec<TocEntry> = Vec::new();
-    fn walk_toc(items: &[Json], chapters: &[Chapter], level: usize, toc: &mut Vec<TocEntry>) {
+    fn walk_toc(items: &[Json], chapters: &[ChapterPart], level: usize, toc: &mut Vec<TocEntry>) {
         for item in items {
             if toc.len() >= 10_000 || level > 32 {
                 return;

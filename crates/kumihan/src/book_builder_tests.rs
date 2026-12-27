@@ -468,11 +468,11 @@ fn copies_of_a_book_share_their_contents() {
         book.with_language("ko"),
         book.without_language(),
     ] {
-        assert!(std::ptr::eq(book.chapters(), copy.chapters()));
+        assert!(std::ptr::eq(&book.chapters, &copy.chapters));
     }
     let engine = Engine::new();
     let session = engine.session(&book).unwrap();
-    assert!(std::ptr::eq(book.chapters(), session.book().chapters()));
+    assert!(std::ptr::eq(&book.chapters, &session.book().chapters));
 }
 
 #[test]
@@ -686,4 +686,64 @@ fn a_data_url_font_of_a_built_book_is_registered() {
         assert!(book.css_files().iter().all(|f| !f.1.contains("base64")));
         assert_eq!(drawn_fonts(book), [row(0, "HayateTestSerif-Regular")]);
     }
+}
+
+#[test]
+fn a_chapter_handle_reads_its_chapter_and_there_is_none_past_the_last() {
+    let book = BookBuilder::new()
+        .chapter_html("a.xhtml", "<html><body><p>朝</p></body></html>")
+        .chapter_html("b.xhtml", "<html><body><p>夕</p></body></html>")
+        .toc_entry(TocItem::new("一", "b.xhtml"))
+        .toc_entry(TocItem::new("二", "b.xhtml"))
+        .build()
+        .unwrap();
+    assert!(book.chapter(2).is_none());
+    assert_eq!(book.chapters().len(), 2);
+    let second = book.chapter(1).unwrap();
+    assert_eq!((second.index(), second.href()), (1, "b.xhtml"));
+    assert_eq!(&*second.plain_text().unwrap(), "夕");
+    assert!(second.xhtml().unwrap().contains("夕"));
+    assert_eq!(second.title(), Some("一"));
+    assert_eq!(book.chapter(0).unwrap().title(), None);
+    assert!(second.in_flow(crate::NonLinear::OutOfFlow));
+    assert!(second.accessibility_tree().is_ok());
+    assert_eq!(
+        format!("{second:?}"),
+        r#"Chapter { index: 1, href: "b.xhtml", .. }"#
+    );
+}
+
+#[test]
+fn every_reader_of_a_chapter_reports_a_chapter_it_cannot_read() {
+    use crate::book::read_fault::{arm, Part};
+    let book = BookBuilder::new()
+        .chapter_html(
+            "fault-handle.xhtml",
+            "<html><body><p>朝だ。</p></body></html>",
+        )
+        .build()
+        .unwrap();
+    let engine = Engine::builder().system_fonts(false).build();
+    let mut session = engine.session(book.clone()).unwrap();
+    let settings = LayoutSettings::default();
+    let _armed = arm("fault-handle.xhtml", Part::Xhtml, crate::ErrorKind::Io);
+    let chapter = book.chapter(0).unwrap();
+    assert!(chapter.xhtml().is_err());
+    assert!(chapter.plain_text().is_err());
+    assert!(chapter.accessibility_tree().is_err());
+    assert!(chapter.cfi().is_err());
+    assert!(chapter.speech_segments(&Default::default()).is_err());
+    assert!(chapter.ssml(&Default::default()).is_err());
+    assert!(chapter.word_ranges().is_err());
+    assert!(chapter.ruby_readings().is_err());
+    assert!(chapter.is_image_only().is_err());
+    assert!(session
+        .speech_segments(0, &settings, &Default::default())
+        .is_err());
+    assert!(session
+        .chapter_ssml(0, &settings, &Default::default())
+        .is_err());
+    assert!(session
+        .accessibility_tree(0, &settings, &Default::default())
+        .is_err());
 }

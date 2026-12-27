@@ -82,12 +82,12 @@ pub(crate) fn root_writing_mode(sheet: &StyleSheet, xhtml: &str) -> Option<Eleme
 )]
 pub(crate) fn book_root_writing_mode(book: &Book) -> Option<ElementWritingMode> {
     let chapter = book
-        .chapter_refs()
+        .chapters()
         .find(|chapter| chapter.linear())
-        .or_else(|| book.chapter_refs().next())?;
+        .or_else(|| book.chapters().next())?;
     let css = chapter.css().ok()?;
     let sheet = StyleSheet::parse(css.map_or_else(|| book.book_css(), |c| c));
-    root_writing_mode(&sheet, chapter.xhtml().ok()?)
+    root_writing_mode(&sheet, chapter.xhtml_str().ok()?)
 }
 
 #[cfg(test)]

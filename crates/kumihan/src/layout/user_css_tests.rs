@@ -1,13 +1,13 @@
 //! 利用者のスタイルシート（`LayoutSettings::user_css`）。
 
 use crate::book::Inner;
-use crate::book::{Book, Chapter, FixedLayoutPage};
+use crate::book::{Book, ChapterPart, FixedLayoutPage};
 use crate::display::{DisplayItem, Page};
 use crate::{cache, css, Engine, LayoutSettings, ScrollMode};
 
 fn book_and_engine(body: &str, css: &str) -> (Book, Engine, LayoutSettings) {
     let book = Inner {
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -94,7 +94,7 @@ fn the_user_sheet_applies_to_pseudo_elements_and_chapter_sheets() {
 fn one_layout_of_a_book_parses_the_user_sheet_once() {
     let (mut book, engine, mut settings) = book_and_engine("<p>あ</p>", "");
     let chapter = |n: usize| {
-        Chapter {
+        ChapterPart {
         href: format!("c{n}.xhtml"),
         xhtml: format!(
             "<html><head><style>p {{ margin-left: {n}px }}</style></head><body><p>あ</p></body></html>"

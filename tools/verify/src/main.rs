@@ -194,7 +194,8 @@ pub(crate) fn layout_pages(
                 ScrollMode::Stacked
             };
             let mut pages = Vec::new();
-            for chapter in 0..session.book().chapters().len() {
+            let count = session.book().chapters().len();
+            for chapter in 0..count {
                 let laid = session
                     .layout_chapter_scroll(chapter, settings, mode)
                     .expect("スクロールで組む");

@@ -131,7 +131,6 @@ Book | struct | {  ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
     .word_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
-    .word_ranges:fn(self: &Self, chapter_index: usize) -> Vec<TextRange>
     .word_ranges_in:fn(self: &Self, range: ChapterRange) -> Vec<TextRange>
     .from_html:fn(html: &str, title_hint: &str) -> Result<Book>
     .from_text:fn(text: &str, title_hint: &str) -> Result<Book>
@@ -145,7 +144,9 @@ Book | struct | {  ..private }
     .cover_bytes:fn(self: &Self) -> Option<Arc<[u8]>>
     .image:fn(self: &Self, href: &str) -> Option<Arc<[u8]>>
     .title:fn(self: &Self) -> &str
-    .chapters:fn(self: &Self) -> &[Chapter]
+    .chapters:fn(self: &Self) -> impl ExactSizeIterator+DoubleEndedIterator+Clone
+    .chapter:fn(self: &Self, index: usize) -> Option<Chapter<'_>>
+    .shares_content_with:fn(self: &Self, other: &Book) -> bool
     .writing_mode:fn(self: &Self) -> WritingMode
     .page_progression:fn(self: &Self) -> PageProgressionDirection
     .toc:fn(self: &Self) -> &[TocEntry]
@@ -172,7 +173,6 @@ Book | struct | {  ..private }
     .resolve_cfi:fn(self: &Self, cfi: &str) -> Result<BookPosition>
     .resolve_cfi_range:fn(self: &Self, cfi: &str) -> Result<BookRange>
     .resolve_cfis:fn<S>(self: &Self, cfis: &[S]) -> Vec<Result<CfiResolution<BookRange>>>
-    .chapter_cfi:fn(self: &Self, chapter_index: usize) -> Result<ChapterCfi<'_>>
     .cover_thumbnail_png:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Option<Vec<u8>>>
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
 BookBuilder | struct | {  ..private }
@@ -255,12 +255,12 @@ BookSession | struct | {  ..private }
     .layout:fn(self: &mut Self, settings: &LayoutSettings) -> Result<Layout>
     .search:fn(self: &mut Self, settings: &LayoutSettings, query: &str, options: &SearchOptions) -> Result<Vec<SearchHit>>
     .search_each:fn(self: &mut Self, settings: &LayoutSettings, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<usize>
-    .speech_segments:fn(self: &mut Self, settings: &LayoutSettings, chapter_index: usize, options: &SpeechOptions) -> Result<Vec<SpeechSegment>>
-    .chapter_ssml:fn(self: &mut Self, settings: &LayoutSettings, chapter_index: usize, options: &SsmlOptions) -> Result<Ssml>
+    .speech_segments:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, options: &SpeechOptions) -> Result<SpeechSegments>
+    .chapter_ssml:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, options: &SsmlOptions) -> Result<Ssml>
     .book_ssml:fn(self: &mut Self, settings: &LayoutSettings, options: &SsmlOptions) -> Result<Ssml>
     .sentence_range_at:fn(self: &mut Self, settings: &LayoutSettings, position: BookPosition) -> Result<Option<ChapterRange>>
     .word_range_at:fn(self: &mut Self, settings: &LayoutSettings, position: BookPosition) -> Result<Option<ChapterRange>>
-    .accessibility_tree:fn(self: &mut Self, settings: &LayoutSettings, chapter_index: usize, options: &A11yOptions) -> Result<A11yTree>
+    .accessibility_tree:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, options: &A11yOptions) -> Result<A11yTree>
     .layout_with:fn(self: &mut Self, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Layout>
     .paginate:fn(self: &mut Self, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Paginated>
     .layout_chapter:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings) -> Result<Layout>
@@ -292,9 +292,28 @@ CfiMatch | enum [non_exhaustive] | { Exact, Snapped, Relocated }
 CfiResolution | struct [non_exhaustive] | { range: T, how: CfiMatch }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-Chapter | struct [non_exhaustive] | { href: String, xhtml: String, linear: bool, spine_index: usize, idref: Option<String>, itemref_id: Option<String>, semantic_types: Vec<String> ..private }
-    traits: Clone, Debug, Default
+Chapter | struct | {  ..private }
+    traits: Clone, Copy, Debug
     auto: Send, Sync, Unpin
+    .accessibility_tree:fn(self: Self) -> Result<A11yTree>
+    .ruby_readings:fn(self: Self) -> Result<Vec<RubyReading>>
+    .word_ranges:fn(self: Self) -> Result<Vec<TextRange>>
+    .index:fn(self: Self) -> usize
+    .href:fn(self: Self) -> &'a str
+    .linear:fn(self: Self) -> bool
+    .in_flow:fn(self: Self, non_linear: NonLinear) -> bool
+    .spine_index:fn(self: Self) -> usize
+    .idref:fn(self: Self) -> Option<&'a str>
+    .itemref_id:fn(self: Self) -> Option<&'a str>
+    .semantic_types:fn(self: Self) -> impl ExactSizeIterator+DoubleEndedIterator+Clone
+    .title:fn(self: Self) -> Option<&'a str>
+    .xhtml:fn(self: Self) -> Result<Arc<str>>
+    .plain_text:fn(self: Self) -> Result<Arc<str>>
+    .cfi:fn(self: Self) -> Result<ChapterCfi<'a>>
+    .is_image_only:fn(self: Self) -> Result<bool>
+    .overlay_position_at:fn(self: Self, time_ms: u64) -> Option<OverlayPosition>
+    .speech_segments:fn(self: Self, options: &SpeechOptions) -> Result<SpeechSegments>
+    .ssml:fn(self: Self, options: &SsmlOptions) -> Result<Ssml>
 ChapterCfi | struct | {  ..private }
     traits: Debug
     auto: Send, Sync, Unpin
@@ -763,7 +782,6 @@ Metadata | struct [non_exhaustive] | { creators: Vec<String>, creator_details: V
 NonLinear | enum | { OutOfFlow, InFlow }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-    .includes:fn(self: Self, chapter: &Chapter) -> bool
 OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<Size>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken>, password: Option<String> ..private }
     traits: Clone, Debug, Default
     auto: Send, Sync, Unpin
@@ -789,6 +807,9 @@ OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer
     .open_reader:fn<R>(self: &Self, reader: R, format: Format) -> Result<Book>
 OptionalText | trait | methods: 
 OverlayClip | struct [non_exhaustive] | { fragment: Option<String>, char_offset: Option<CharOffset>, audio_href: String, clip_begin_ms: u64, clip_end_ms: Option<u64> }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+OverlayPosition | struct [non_exhaustive] | { position: BookPosition, anchored: bool, clip_index: usize, audio_href: String, clip_elapsed_ms: u64 }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 Page | struct | {  ..private }
@@ -933,6 +954,9 @@ Result | type_alias | = std::result::Result<T, E>
 RubyHandling | enum [non_exhaustive] | { Reading, Base }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+RubyReading | struct [non_exhaustive] | { range: ChapterRange, base: String, reading: String }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 ScrollMode | enum [non_exhaustive] | { Flow, Stacked }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -958,6 +982,9 @@ SpeechOptions | struct [non_exhaustive] | { ruby: RubyHandling, max_segment_char
     .with_to:fn<impl Into<Option<BookPosition>>>(self: Self, value: impl Into) -> Self
 SpeechSegment | struct [non_exhaustive] | { range: ChapterRange, text: String, spoken: String, language: Option<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+SpeechSegments | struct [non_exhaustive] | { segments: Vec<SpeechSegment>, truncated: bool }
+    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 SpreadDirection | enum [non_exhaustive] | { RightToLeft, LeftToRight }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
@@ -1146,10 +1173,8 @@ assist::DictionaryLookup | struct [non_exhaustive] | { range: ChapterRange, word
 assist::RubyReading | struct [non_exhaustive] | { range: ChapterRange, base: String, reading: String }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-assist::accessibility_tree | function | fn(book: &Book, chapter_index: usize) -> Option<A11yTree>
 assist::dictionary_lookup | function | fn(book: &Book, position: BookPosition, context_chars: usize) -> Option<DictionaryLookup>
 assist::hit_context | function | fn(book: &Book, hit: &SearchHit, context_chars: usize) -> Option<(String, String, String)>
-assist::ruby_readings | function | fn(book: &Book, chapter_index: usize) -> Vec<RubyReading>
 book | mod | 
 book::AccessibilityMetadata | struct [non_exhaustive] | { access_modes: Vec<String>, access_mode_sufficient: Vec<Vec<String>>, features: Vec<String>, hazards: Vec<String>, summary: Option<String>, conforms_to: Vec<String>, certified_by: Option<String>, certifier_credential: Option<String>, certifier_report: Option<String> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
@@ -1158,7 +1183,6 @@ book::Book | struct | {  ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
     .word_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
-    .word_ranges:fn(self: &Self, chapter_index: usize) -> Vec<TextRange>
     .word_ranges_in:fn(self: &Self, range: ChapterRange) -> Vec<TextRange>
     .from_html:fn(html: &str, title_hint: &str) -> Result<Book>
     .from_text:fn(text: &str, title_hint: &str) -> Result<Book>
@@ -1172,7 +1196,9 @@ book::Book | struct | {  ..private }
     .cover_bytes:fn(self: &Self) -> Option<Arc<[u8]>>
     .image:fn(self: &Self, href: &str) -> Option<Arc<[u8]>>
     .title:fn(self: &Self) -> &str
-    .chapters:fn(self: &Self) -> &[Chapter]
+    .chapters:fn(self: &Self) -> impl ExactSizeIterator+DoubleEndedIterator+Clone
+    .chapter:fn(self: &Self, index: usize) -> Option<Chapter<'_>>
+    .shares_content_with:fn(self: &Self, other: &Book) -> bool
     .writing_mode:fn(self: &Self) -> WritingMode
     .page_progression:fn(self: &Self) -> PageProgressionDirection
     .toc:fn(self: &Self) -> &[TocEntry]
@@ -1199,7 +1225,6 @@ book::Book | struct | {  ..private }
     .resolve_cfi:fn(self: &Self, cfi: &str) -> Result<BookPosition>
     .resolve_cfi_range:fn(self: &Self, cfi: &str) -> Result<BookRange>
     .resolve_cfis:fn<S>(self: &Self, cfis: &[S]) -> Vec<Result<CfiResolution<BookRange>>>
-    .chapter_cfi:fn(self: &Self, chapter_index: usize) -> Result<ChapterCfi<'_>>
     .cover_thumbnail_png:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Option<Vec<u8>>>
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
 book::BookBuilder | struct | {  ..private }
@@ -1229,9 +1254,28 @@ book::BookWarning | struct [non_exhaustive] | { kind: BookWarningKind, href: Opt
 book::BookWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterMissing, ResourceMissing, ResourceUnreadable, ResourceUnsupported, StyleSheetSkipped, TocUnreadable, TocTargetMissing, AnnotationIgnored, UnusedResource, MoreWarnings }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-book::Chapter | struct [non_exhaustive] | { href: String, xhtml: String, linear: bool, spine_index: usize, idref: Option<String>, itemref_id: Option<String>, semantic_types: Vec<String> ..private }
-    traits: Clone, Debug, Default
+book::Chapter | struct | {  ..private }
+    traits: Clone, Copy, Debug
     auto: Send, Sync, Unpin
+    .accessibility_tree:fn(self: Self) -> Result<A11yTree>
+    .ruby_readings:fn(self: Self) -> Result<Vec<RubyReading>>
+    .word_ranges:fn(self: Self) -> Result<Vec<TextRange>>
+    .index:fn(self: Self) -> usize
+    .href:fn(self: Self) -> &'a str
+    .linear:fn(self: Self) -> bool
+    .in_flow:fn(self: Self, non_linear: NonLinear) -> bool
+    .spine_index:fn(self: Self) -> usize
+    .idref:fn(self: Self) -> Option<&'a str>
+    .itemref_id:fn(self: Self) -> Option<&'a str>
+    .semantic_types:fn(self: Self) -> impl ExactSizeIterator+DoubleEndedIterator+Clone
+    .title:fn(self: Self) -> Option<&'a str>
+    .xhtml:fn(self: Self) -> Result<Arc<str>>
+    .plain_text:fn(self: Self) -> Result<Arc<str>>
+    .cfi:fn(self: Self) -> Result<ChapterCfi<'a>>
+    .is_image_only:fn(self: Self) -> Result<bool>
+    .overlay_position_at:fn(self: Self, time_ms: u64) -> Option<OverlayPosition>
+    .speech_segments:fn(self: Self, options: &SpeechOptions) -> Result<SpeechSegments>
+    .ssml:fn(self: Self, options: &SsmlOptions) -> Result<Ssml>
 book::ChapterSpec | struct | {  ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
@@ -1274,7 +1318,6 @@ book::Metadata | struct [non_exhaustive] | { creators: Vec<String>, creator_deta
 book::NonLinear | enum | { OutOfFlow, InFlow }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-    .includes:fn(self: Self, chapter: &Chapter) -> bool
 book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<Size>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken>, password: Option<String> ..private }
     traits: Clone, Debug, Default
     auto: Send, Sync, Unpin
@@ -1326,7 +1369,6 @@ book::TocItem | struct | {  ..private }
     .new:fn<impl Into<String>, impl Into<String>>(label: impl Into, href: impl Into) -> Self
     .with_level:fn(self: Self, level: usize) -> Self
     .with_epub_type:fn<impl Into<String>>(self: Self, epub_type: impl Into) -> Self
-book::chapter_plain_text | function | fn(chapter: &Chapter) -> String
 cache | mod | 
 cache::CacheError | enum [non_exhaustive] | { Invalid(String), UnsupportedVersion(u32), Stale(StaleReason), ChapterOutOfRange(usize), ChapterConflict(usize), Incomplete, TooManyPages }
     traits: Clone, Debug, Display, Eq, Error, From, PartialEq, StructuralPartialEq
@@ -1397,7 +1439,6 @@ contents::book_stats | function | fn(book: &Book) -> BookStats
 contents::effective_page_progression | function | fn(book: &Book, writing_mode: Option<WritingMode>) -> PageProgressionDirection
 contents::external_links | function | fn(book: &Book) -> Vec<BookLink>
 contents::image_only_chapters | function | fn(book: &Book) -> Vec<usize>
-contents::is_image_only_chapter | function | fn(book: &Book, chapter_index: usize) -> bool
 contents::spread_direction_for_book | function | fn(book: &Book, writing_mode: Option<WritingMode>) -> SpreadDirection
 contents::toc_entry_at | function | fn(book: &Book, position: BookPosition) -> Option<&TocEntry>
 contents::toc_entry_index_at | function | fn(book: &Book, position: BookPosition) -> Option<usize>
@@ -1822,7 +1863,6 @@ media_overlay | mod |
 media_overlay::OverlayPosition | struct [non_exhaustive] | { position: BookPosition, anchored: bool, clip_index: usize, audio_href: String, clip_elapsed_ms: u64 }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-media_overlay::overlay_position_at | function | fn(book: &Book, chapter_index: usize, time_ms: u64) -> Option<OverlayPosition>
 media_overlay::overlay_time_for_offset | function | fn(book: &Book, position: BookPosition) -> Option<u64>
 media_overlay::overlay_total_duration_ms | function | fn(book: &Book) -> u64
 notes | mod | 
@@ -1896,7 +1936,6 @@ search::SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normal
 search::search_book | function | fn(book: &Book, query: &str, options: &SearchOptions) -> Result<Vec<SearchHit>>
 search::search_book_each | function | fn(book: &Book, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<usize>
 speech | mod | 
-speech::MAX_SENTENCES_PER_CHAPTER | constant | usize
 speech::RubyHandling | enum [non_exhaustive] | { Reading, Base }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1907,6 +1946,9 @@ speech::SpeechOptions | struct [non_exhaustive] | { ruby: RubyHandling, max_segm
     .with_to:fn<impl Into<Option<BookPosition>>>(self: Self, value: impl Into) -> Self
 speech::SpeechSegment | struct [non_exhaustive] | { range: ChapterRange, text: String, spoken: String, language: Option<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+speech::SpeechSegments | struct [non_exhaustive] | { segments: Vec<SpeechSegment>, truncated: bool }
+    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 speech::Ssml | struct [non_exhaustive] | { text: String, marks: Vec<SsmlMark>, truncated: bool }
     traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
@@ -1919,8 +1961,6 @@ speech::SsmlOptions | struct [non_exhaustive] | { speech: SpeechOptions, marks: 
     auto: Send, Sync, Unpin
     .with_language:fn<impl crate::OptionalText<String>>(self: Self, value: impl OptionalText) -> Self
 speech::book_ssml | function | fn(book: &Book, options: &SsmlOptions) -> Ssml
-speech::chapter_ssml | function | fn(book: &Book, chapter_index: usize, options: &SsmlOptions) -> Ssml
-speech::speech_segments | function | fn(book: &Book, chapter_index: usize, options: &SpeechOptions) -> Vec<SpeechSegment>
 # hayate-kumihan-render-tiny-skia
 ImageFailure | struct | {  ..private }
     traits: Clone, Debug

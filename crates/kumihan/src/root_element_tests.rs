@@ -173,7 +173,7 @@ fn percent_on_html_and_rem_in_a_book_compose() {
 #[test]
 fn text_directly_in_body_takes_the_rules_for_body() {
     let book = crate::book::BookParts {
-        chapters: vec![crate::book::Chapter {
+        chapters: vec![crate::book::ChapterPart {
             href: "c.xhtml".to_string(),
             xhtml: "<html><head></head><body class=\"red\">ab<p>cd</p></body></html>".to_string(),
             linear: true,

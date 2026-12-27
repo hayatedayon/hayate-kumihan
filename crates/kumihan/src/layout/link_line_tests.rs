@@ -1,6 +1,6 @@
 //! リンクの下線と `text-decoration`。
 
-use crate::book::Chapter;
+use crate::book::ChapterPart;
 use crate::display::DisplayItem;
 use crate::{Engine, LayoutSettings};
 
@@ -8,7 +8,7 @@ use crate::{Engine, LayoutSettings};
 fn lines_and_links(body: &str, css: &str, vertical: bool) -> (usize, usize) {
     let book = crate::book::Inner {
         vertical,
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,

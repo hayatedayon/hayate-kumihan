@@ -131,7 +131,7 @@ fn ruby_readings_cover_the_base_without_source_indentation() {
     let text: Vec<char> = crate::book::chapter_plain_text(&book.chapters[0])
         .chars()
         .collect();
-    let readings = crate::assist::ruby_readings(&book, 0);
+    let readings = crate::assist::ruby_readings(&book, 0).unwrap();
     assert_eq!(readings.len(), 1, "{readings:?}");
     let ruby = &readings[0];
     assert_eq!(
@@ -211,7 +211,7 @@ fn a_ruby_with_a_blank_base_is_not_a_reading() {
     for base in [" ", "\n  "] {
         let book = book(&format!("<p>あ<ruby>{base}<rt>x</rt></ruby>い</p>"), false);
         assert_eq!(
-            crate::assist::ruby_readings(&book, 0),
+            crate::assist::ruby_readings(&book, 0).unwrap(),
             Vec::new(),
             "{base:?}"
         );
@@ -234,7 +234,10 @@ fn inline_elements_in_a_reading_keep_its_spaces() {
         "<p><ruby>漢字<rt>か<span>ん</span> じ</rt></ruby></p>",
         false,
     );
-    assert_eq!(crate::assist::ruby_readings(&book, 0)[0].reading, "かん じ");
+    assert_eq!(
+        crate::assist::ruby_readings(&book, 0).unwrap()[0].reading,
+        "かん じ"
+    );
 }
 
 /// 空白だけの要素が続いても、次の字を探して見る行内の数は、行内の数に比例する。

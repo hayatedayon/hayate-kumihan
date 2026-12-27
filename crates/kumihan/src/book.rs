@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::display::Size;
 pub(crate) use crate::error::{Error, Result};
-pub use crate::html::{chapter_plain_text, SemanticEntry};
+pub(crate) use crate::html::chapter_plain_text;
+pub use crate::html::SemanticEntry;
 use crate::image::{guess_image_media_type, image_dimensions, svg_dimensions};
 use crate::location::{BookPosition, BookRange, CharOffset};
 use crate::sheet_cache::{CssText, SheetCache, SheetTotals};
@@ -108,54 +109,28 @@ pub enum NonLinear {
 }
 
 impl NonLinear {
-    /// True when `chapter` belongs to the reading flow under
-    /// this setting.
-    pub fn includes(self, chapter: &Chapter) -> bool {
-        self.includes_linear(chapter.linear)
-    }
-
-    /// [`NonLinear::includes`] と同じ。章の `linear` の値で聞く。
+    /// 章の `linear` の値の章が、この設定で本文の流れに入るか。
     pub(crate) fn includes_linear(self, linear: bool) -> bool {
         linear || self == NonLinear::InFlow
     }
 }
 
-/// One document of the reading order (a spine item): an XHTML page the layout turns into pages.
-///
-/// The text is XHTML whatever the source format was: other formats are
-/// converted into it when the book is opened, so layout, search and CFI
-/// work the same for all of them.
+/// 章の中身。外へは [`Chapter`] を通して見せる。
 #[derive(Debug, Clone, Default)]
-#[non_exhaustive]
-pub struct Chapter {
-    /// Archive path of the document, the key other items refer to.
-    pub href: String,
-    /// The XHTML text of the chapter.
-    pub xhtml: String,
-    /// Spine `linear` attribute. Non-linear chapters (notes,
-    /// answers, ...) are excluded from the main reading flow
-    /// ([`crate::BookSession::layout`]) by default but stay
-    /// addressable by index for links and explicit
-    /// [`crate::BookSession::layout_chapter`]. [`NonLinear::InFlow`]
-    /// in the settings puts them back into the flow.
-    pub linear: bool,
-    /// Zero-based position in the spine once `itemref`s that name no
-    /// manifest item are left out (Hayate Reader numbers the spine the
-    /// same way). For a book with no such `itemref`, this is the position
-    /// in the OPF `<spine>`. It differs from the chapter index when the
-    /// spine also holds items that are not chapters (raster images, ...).
-    /// The spine step of an EPUB CFI is built from this value, not from
-    /// the chapter index.
-    pub spine_index: usize,
-    /// Manifest id referenced by the spine `itemref`.
-    pub idref: Option<String>,
-    /// `id` of the spine `itemref` itself, used as the CFI ID assertion when
-    /// present.
-    pub itemref_id: Option<String>,
-    /// `epub:type` semantic values declared in this chapter
-    /// (deduplicated, document order): `chapter`, `footnote`,
-    /// `cover`, `toc`, ... Empty when none are declared.
-    pub semantic_types: Vec<String>,
+pub(crate) struct ChapterPart {
+    /// 章の文書の、アーカイブの中のパス。
+    pub(crate) href: String,
+    pub(crate) xhtml: String,
+    /// spine の `linear`。
+    pub(crate) linear: bool,
+    /// 項目の無い `itemref` を除いた spine の中の番号（0 から）。CFI の spine の段はこれから作る。
+    pub(crate) spine_index: usize,
+    /// spine の `itemref` が指す manifest の id。
+    pub(crate) idref: Option<String>,
+    /// spine の `itemref` の `id`。
+    pub(crate) itemref_id: Option<String>,
+    /// 章の中で言っている `epub:type` の値（重なりなし、文書の順）。
+    pub(crate) semantic_types: Vec<String>,
     /// このライブラリが 1 つの文書を複数の章に分けたときの、2 つ目より後の章。
     pub(crate) continued: bool,
 }
@@ -196,7 +171,7 @@ pub(crate) struct TextLengths(Mutex<HashMap<usize, (usize, usize, usize)>>);
 fn cached_chars(
     lengths: &HashMap<usize, (usize, usize, usize)>,
     index: usize,
-    chapter: &Chapter,
+    chapter: &ChapterPart,
 ) -> Option<usize> {
     let &(at, len, chars) = lengths.get(&index)?;
     ((at, len) == (chapter.xhtml.as_ptr() as usize, chapter.xhtml.len())).then_some(chars)
@@ -241,7 +216,7 @@ pub struct Inner {
     /// What making the book left out. See [`Book::warnings`].
     pub(crate) warnings: Vec<BookWarning>,
     pub(crate) title: String,
-    pub(crate) chapters: Vec<Chapter>,
+    pub(crate) chapters: Vec<ChapterPart>,
     pub(crate) vertical: bool,
     pub(crate) page_progression: PageProgressionDirection,
     /// Concatenated text of all `text/css` resources in the manifest.
@@ -373,7 +348,7 @@ impl Default for Book {
 pub(crate) struct BookParts {
     pub(crate) warnings: Vec<BookWarning>,
     pub(crate) title: String,
-    pub(crate) chapters: Vec<Chapter>,
+    pub(crate) chapters: Vec<ChapterPart>,
     pub(crate) vertical: bool,
     pub(crate) page_progression: PageProgressionDirection,
     pub(crate) css: String,
@@ -499,9 +474,6 @@ impl BookParts {
         }
     }
 }
-
-/// [`BookParts`] に入れる章。
-pub(crate) type ChapterPart = Chapter;
 
 /// Which side of a spread a fixed-layout page belongs on
 /// (`page-spread-left/right/center`, with or without the
@@ -1434,7 +1406,7 @@ impl Book {
             self.chapters
                 .iter()
                 .enumerate()
-                .filter(|(_, chapter)| non_linear.includes(chapter))
+                .filter(|(_, chapter)| non_linear.includes_linear(chapter.linear))
         };
         // 鍵は 1 度だけ取って読む。まだ数えていない章があるときだけ、外して数える。
         let mut lengths = self.lengths();
@@ -1541,8 +1513,22 @@ impl Book {
     }
 
     /// The chapters in reading order.
-    pub fn chapters(&self) -> &[Chapter] {
-        &self.chapters
+    pub fn chapters(
+        &self,
+    ) -> impl ExactSizeIterator<Item = Chapter<'_>> + DoubleEndedIterator + Clone {
+        (0..self.chapters.len()).map(|index| Chapter { book: self, index })
+    }
+
+    /// The chapter at `index` in the reading order, `None` past the last one.
+    pub fn chapter(&self, index: usize) -> Option<Chapter<'_>> {
+        (index < self.chapters.len()).then_some(Chapter { book: self, index })
+    }
+
+    /// Whether the two books hold the same content in memory, as a book and
+    /// its clones do. A change of language by [`Book::with_language`] does not
+    /// count.
+    pub fn shares_content_with(&self, other: &Book) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// How the book is set. Vertical when CSS declares a vertical
@@ -1943,14 +1929,6 @@ impl Book {
         self.chapters.len()
     }
 
-    pub(crate) fn chapter_ref(&self, index: usize) -> Option<ChapterRef<'_>> {
-        (index < self.chapters.len()).then_some(ChapterRef { book: self, index })
-    }
-
-    pub(crate) fn chapter_refs(&self) -> impl ExactSizeIterator<Item = ChapterRef<'_>> + Clone {
-        (0..self.chapters.len()).map(|index| ChapterRef { book: self, index })
-    }
-
     /// 本全体の CSS。
     pub(crate) fn book_css(&self) -> &str {
         &self.css
@@ -1994,57 +1972,175 @@ impl Book {
     }
 }
 
-/// 本の中の 1 章の読み取り口。
+/// One document of the reading order (a spine item) of a [`Book`]: an XHTML
+/// page the layout turns into pages. Get one with [`Book::chapter`] or
+/// [`Book::chapters`]. It borrows the book and is cheap to copy.
+///
+/// The text is XHTML whatever the source format was: other formats are
+/// converted into it when the book is opened, so layout, search and CFI
+/// work the same for all of them.
+///
+/// A [`BookSession`](crate::BookSession) takes the chapter's
+/// [`index`](Self::index), because the chapter borrows the session's book.
+/// To read a chapter on another thread, send a clone of the [`Book`] and the
+/// index.
+///
+/// ```
+/// use hayate_kumihan::BookBuilder;
+///
+/// let book = BookBuilder::new()
+///     .chapter_html("1.xhtml", "<html><body><p>朝</p></body></html>")
+///     .chapter_html("2.xhtml", "<html><body><p>夕</p></body></html>")
+///     .build()?;
+/// let mut text = String::new();
+/// for chapter in book.chapters() {
+///     text.push_str(&chapter.plain_text()?);
+/// }
+/// assert_eq!(text, "朝夕");
+/// # Ok::<(), hayate_kumihan::Error>(())
+/// ```
 #[derive(Clone, Copy)]
-pub(crate) struct ChapterRef<'a> {
-    book: &'a Book,
-    index: usize,
+pub struct Chapter<'a> {
+    pub(crate) book: &'a Book,
+    pub(crate) index: usize,
 }
 
-impl<'a> ChapterRef<'a> {
-    fn chapter(self) -> &'a Chapter {
-        // `ChapterRef` は本にある番号からだけ作る。
+impl std::fmt::Debug for Chapter<'_> {
+    /// 中身は出さない。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Chapter")
+            .field("index", &self.index)
+            .field("href", &self.href())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> Chapter<'a> {
+    pub(crate) fn part(self) -> &'a ChapterPart {
+        // `Chapter` は本にある番号からだけ作る。
         &self.book.chapters[self.index]
     }
 
-    pub(crate) fn index(self) -> usize {
+    /// The number of the chapter in the reading order, counted from 0.
+    pub fn index(self) -> usize {
         self.index
     }
 
-    pub(crate) fn href(self) -> &'a str {
-        &self.chapter().href
+    /// Archive path of the document, the key other items refer to.
+    pub fn href(self) -> &'a str {
+        &self.part().href
+    }
+
+    /// The `linear` attribute of the spine. Chapters that are not linear
+    /// (notes, answers, ...) are left out of the main reading flow
+    /// ([`crate::BookSession::layout`]) unless [`NonLinear::InFlow`] puts
+    /// them back, and stay reachable by index for links and
+    /// [`crate::BookSession::layout_chapter`].
+    pub fn linear(self) -> bool {
+        self.part().linear
+    }
+
+    /// Whether the chapter is in the reading flow under `non_linear`.
+    pub fn in_flow(self, non_linear: NonLinear) -> bool {
+        non_linear.includes_linear(self.part().linear)
+    }
+
+    /// Zero-based position in the spine once `itemref`s that name no
+    /// manifest item are left out (Hayate Reader numbers the spine the
+    /// same way). For a book with no such `itemref`, this is the position
+    /// in the OPF `<spine>`. It differs from [`Chapter::index`] when the
+    /// spine also holds items that are not chapters (raster images, ...).
+    /// The spine step of an EPUB CFI is built from this value.
+    pub fn spine_index(self) -> usize {
+        self.part().spine_index
+    }
+
+    /// Manifest id referenced by the spine `itemref`.
+    pub fn idref(self) -> Option<&'a str> {
+        self.part().idref.as_deref()
+    }
+
+    /// `id` of the spine `itemref` itself, used as the CFI ID assertion when
+    /// present.
+    pub fn itemref_id(self) -> Option<&'a str> {
+        self.part().itemref_id.as_deref()
+    }
+
+    /// `epub:type` values declared in the chapter (each once, in document
+    /// order): `chapter`, `footnote`, `cover`, `toc`, ... Empty when none
+    /// are declared.
+    pub fn semantic_types(
+        self,
+    ) -> impl ExactSizeIterator<Item = &'a str> + DoubleEndedIterator + Clone {
+        self.part().semantic_types.iter().map(String::as_str)
+    }
+
+    /// The label of the first entry of the table of contents that leads to
+    /// this chapter, `None` when no entry does. Entries that lead into the
+    /// middle of the chapter count too, and nested entries are taken in the
+    /// order of the list.
+    pub fn title(self) -> Option<&'a str> {
+        self.book
+            .toc
+            .iter()
+            .find(|entry| entry.chapter_index == Some(self.index))
+            .map(|entry| entry.label.as_str())
+    }
+
+    /// The XHTML text of the chapter, as a copy that does not borrow the
+    /// book. Each call makes its own copy.
+    ///
+    /// # Errors
+    ///
+    /// When the chapter cannot be read.
+    pub fn xhtml(self) -> Result<Arc<str>> {
+        crate::book::guard(|| Ok(Arc::from(self.xhtml_str()?)))
+    }
+
+    /// The plain text of the chapter, for search and position anchoring.
+    ///
+    /// Character positions everywhere in this crate count the characters of
+    /// this text. Its white space is what `white-space: normal` shows,
+    /// whatever the CSS of the book or of the reader says: a run of spaces,
+    /// tabs and line breaks that shows as a gap is one space, and one that
+    /// shows as nothing (at the start or end of a line, or between two wide
+    /// characters) is not in the text. Blocks and `<br>` are separated by one
+    /// `\n`. Inside `pre`, `listing` and `textarea` elements the text is as
+    /// written, without line breaks and tabs. Text that only CSS makes
+    /// preformatted therefore copies with one space where the source had a
+    /// line break.
+    ///
+    /// The book keeps the text of chapters read lately, up to a limit, so
+    /// another call is often cheap.
+    ///
+    /// # Errors
+    ///
+    /// When the chapter cannot be read.
+    pub fn plain_text(self) -> Result<Arc<str>> {
+        crate::book::guard(|| {
+            self.xhtml_str()?;
+            Ok(self
+                .book
+                .cached_text(self.index, Admit::IfRoom)
+                .unwrap_or_default())
+        })
     }
 
     /// 章が文書の初めから始まるか。
     pub(crate) fn starts_document(self) -> bool {
-        !self.chapter().continued
-    }
-
-    pub(crate) fn linear(self) -> bool {
-        self.chapter().linear
-    }
-
-    pub(crate) fn spine_index(self) -> usize {
-        self.chapter().spine_index
-    }
-
-    pub(crate) fn idref(self) -> Option<&'a str> {
-        self.chapter().idref.as_deref()
-    }
-
-    pub(crate) fn itemref_id(self) -> Option<&'a str> {
-        self.chapter().itemref_id.as_deref()
+        !self.part().continued
     }
 
     /// 本文の大きさ（バイト）の見当。本文を読まずに得るので、仕事の割り振りにだけ使う。
     pub(crate) fn size_hint(self) -> usize {
-        self.chapter().xhtml.len()
+        self.part().xhtml.len()
     }
 
-    pub(crate) fn xhtml(self) -> Result<&'a str> {
+    /// 本文を写さずに読む。
+    pub(crate) fn xhtml_str(self) -> Result<&'a str> {
         #[cfg(test)]
         read_fault::check(self.href(), read_fault::Part::Xhtml)?;
-        Ok(&self.chapter().xhtml)
+        Ok(&self.part().xhtml)
     }
 
     /// 章が自分で読むシートをつないだもの。`None` は本全体の CSS で組む。
@@ -2253,7 +2349,7 @@ pub struct TocEntry {
     /// Index into [`Book::chapters`] when the target is a spine chapter.
     pub chapter_index: Option<usize>,
     /// Character offset of the fragment anchor inside the chapter's
-    /// plain text (see [`chapter_plain_text`]), when resolvable.
+    /// plain text (see [`Chapter::plain_text`]), when resolvable.
     pub char_offset: Option<CharOffset>,
     /// `epub:type` on the nav link, when declared (landmarks
     /// carry values like `bodymatter`, `toc`, `cover`).
@@ -2590,7 +2686,7 @@ pub(crate) fn resolve_toc(
 /// tuples resolved against `chapters` with fragment char offsets.
 pub(crate) fn resolve_toc_entries(
     raw: Vec<(String, String, usize, Option<String>)>,
-    chapters: &[Chapter],
+    chapters: &[ChapterPart],
 ) -> Vec<TocEntry> {
     resolve_entries(raw, "", chapters)
 }
@@ -2600,7 +2696,7 @@ pub(crate) fn resolve_toc_entries(
 pub(crate) fn resolve_entries(
     raw: Vec<RawTocEntry>,
     base_path: &str,
-    chapters: &[Chapter],
+    chapters: &[ChapterPart],
 ) -> Vec<TocEntry> {
     let hrefs: Vec<&str> = chapters.iter().map(|c| c.href.as_str()).collect();
     resolve_toc(raw, base_path, &hrefs, &mut anchor_offsets(chapters))
@@ -2608,7 +2704,7 @@ pub(crate) fn resolve_entries(
 
 /// 章の番号とアンカーの名前から、章の中の文字位置を返す。
 pub(crate) fn anchor_offsets(
-    chapters: &[Chapter],
+    chapters: &[ChapterPart],
 ) -> impl FnMut(usize, &str) -> Option<usize> + '_ {
     // Anchor offsets per chapter, computed lazily only for chapters the
     // entries actually point into with a fragment.

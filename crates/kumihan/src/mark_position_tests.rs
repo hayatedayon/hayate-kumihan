@@ -1,6 +1,6 @@
 //! 前進幅の無い字形（母音記号など）を親の字に重ねて置くことのテスト。
 
-use crate::book::Chapter;
+use crate::book::ChapterPart;
 use crate::book::Inner;
 use crate::display::{DisplayItem, GlyphPlacement};
 use crate::{Engine, LayoutSettings, WritingMode};
@@ -54,7 +54,7 @@ fn drawn(
     engine.load_user_font_bytes(HEBREW).unwrap();
     engine.load_user_font_bytes(ARABIC).unwrap();
     let book = Inner {
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -411,7 +411,7 @@ fn a_decomposed_letter_takes_a_face_that_has_it_precomposed() {
             engine.load_user_font_bytes(font).unwrap();
         }
         let book = Inner {
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "OEBPS/c.xhtml".to_string(),
                 xhtml: "<html><body><p>\u{e9}</p></body></html>".to_string(),
                 linear: true,
@@ -452,7 +452,7 @@ fn letter_spacing_is_added_once_when_bold_letters_are_shaped_again() {
         // 本の字体はヘブライ文字の字体で、太字を持たない。
         let css = "@font-face { font-family: emb; src: url(f.ttf) } p { font-family: emb }";
         let book = Inner {
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "OEBPS/c.xhtml".to_string(),
                 xhtml: format!(
                     "<html><body><p style=\"font-weight: {weight}; letter-spacing: 10px\">abc\u{e01}</p></body></html>"
@@ -559,7 +559,7 @@ fn a_letter_written_decomposed_takes_the_face_that_has_it_precomposed() {
             .remove(0);
         engine.load_user_font_bytes(PRECOMPOSED).unwrap();
         let book = Inner {
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "OEBPS/c.xhtml".to_string(),
                 xhtml: format!("<html><body><p>{text}</p></body></html>"),
                 linear: true,
@@ -681,7 +681,7 @@ fn vertical_features_apply_to_bold_letters_shaped_again() {
             .remove(0);
         let css = "@font-face { font-family: emb; src: url(f.ttf) } p { font-family: emb }";
         let book = Inner {
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "OEBPS/c.xhtml".to_string(),
                 // どの字体にも無いタイ文字があると、区間をまとめて組み直せず、字を 1 つずつ引き直す。
                 xhtml: format!(

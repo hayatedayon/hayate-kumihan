@@ -12,7 +12,9 @@ use sample::{Args, Result};
 pub fn run(args: &Args) -> Result<()> {
     let (engine, settings) = args.engine()?;
     let mut session = engine.session(args.open()?)?;
-    let sentences = session.speech_segments(&settings, 0, &SpeechOptions::default())?;
+    let sentences = session
+        .speech_segments(0, &settings, &SpeechOptions::default())?
+        .segments;
     let pages = session.layout_chapter(0, &settings)?.pages;
     let mut renderer = Renderer::new();
 

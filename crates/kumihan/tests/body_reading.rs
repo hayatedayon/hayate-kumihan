@@ -1,13 +1,12 @@
 //! ブラウザなら出る章の字が、本文から消えないこと。
 
-use hayate_kumihan::book::chapter_plain_text;
 use hayate_kumihan::{Book, BookBuilder};
 
 /// `body` の中身を読んだ本文。
 fn plain(body: &str) -> String {
     let html = format!("<html><head><title>t</title></head><body>{body}</body></html>");
     let book = Book::from_html(&html, "c.xhtml").unwrap();
-    chapter_plain_text(&book.chapters()[0])
+    book.chapter(0).unwrap().plain_text().unwrap().to_string()
 }
 
 fn check(cases: &[(&str, &str)]) {
@@ -122,8 +121,8 @@ fn a_less_than_that_starts_no_tag_is_text() {
             .build()
             .unwrap();
         assert_eq!(
-            chapter_plain_text(&book.chapters()[0]),
-            expected,
+            book.chapter(0).unwrap().plain_text().unwrap(),
+            expected.into(),
             "{xhtml:?}"
         );
     }
@@ -149,8 +148,8 @@ fn text_after_the_last_tag_is_read_while_the_root_is_open() {
             .build()
             .unwrap();
         assert_eq!(
-            chapter_plain_text(&book.chapters()[0]),
-            expected,
+            book.chapter(0).unwrap().plain_text().unwrap(),
+            expected.into(),
             "{xhtml:?}"
         );
     }

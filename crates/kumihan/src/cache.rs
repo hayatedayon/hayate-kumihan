@@ -270,12 +270,12 @@ pub(crate) fn book_cache_key(book: &Book) -> u64 {
     h.str(book.title());
     h.option(book.metadata().identifier.as_deref(), KeyWriter::str);
     h.usize(book.chapter_len());
-    for chapter in book.chapter_refs() {
+    for chapter in book.chapters() {
         h.str(chapter.href());
         // Hash the content itself, not just its length: two
         // different books (or editions) with equal-length
         // chapters must not share cached pages.
-        match chapter.xhtml() {
+        match chapter.xhtml_str() {
             Ok(xhtml) => h.str(xhtml),
             // 読めない章は、本文の長さとしてありえない値だけを書く。空の章とも、読めた回とも、
             // 同じ鍵にしない。
@@ -655,7 +655,7 @@ impl PaginationCache {
     /// let mut builder =
     ///     PaginationCache::builder(&book, &settings, session.layout_environment_key());
     /// for chapter in 0..book.chapters().len() {
-    ///     if settings.non_linear.includes(&book.chapters()[chapter]) {
+    ///     if book.chapter(chapter).is_some_and(|c| c.in_flow(settings.non_linear)) {
     ///         let layout = session.layout_chapter(chapter, &settings)?;
     ///         builder.push(&layout.pagination())?;
     ///     }
@@ -674,7 +674,7 @@ impl PaginationCache {
             settings_key: settings.pagination_key(),
             environment_key: font_key,
             flow: book
-                .chapter_refs()
+                .chapters()
                 .filter(|chapter| settings.non_linear.includes_linear(chapter.linear()))
                 .map(|chapter| chapter.index())
                 .collect(),

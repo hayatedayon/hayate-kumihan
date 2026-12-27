@@ -246,7 +246,7 @@ fn ranges_of(book: &Book) -> String {
             node.text()
         );
     }
-    for ruby in ruby_readings(book, 0) {
+    for ruby in ruby_readings(book, 0).unwrap() {
         assert!(ruby.range.range().end().get() <= len, "{ruby:?}");
         out += &format!("{ruby:?}\n");
     }

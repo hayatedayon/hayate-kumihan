@@ -590,7 +590,7 @@ mod tag_name_tests {
         }
         assert!(upper.contains("<TABLE>") && upper.contains("</RUBY>"));
         let read = |xhtml: &str| {
-            let chapter = crate::Chapter {
+            let chapter = crate::book::ChapterPart {
                 href: "a.xhtml".into(),
                 xhtml: xhtml.into(),
                 ..Default::default()

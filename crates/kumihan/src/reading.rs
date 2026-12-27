@@ -255,7 +255,7 @@ pub fn reading_progress_with(
     let mut chars_before = 0usize;
     let mut total_chars = 0usize;
     for (i, chapter) in book.chapters.iter().enumerate() {
-        if !non_linear.includes(chapter) {
+        if !non_linear.includes_linear(chapter.linear) {
             continue;
         }
         let len = book.chapter_chars(i);
@@ -267,7 +267,7 @@ pub fn reading_progress_with(
     let current_linear = book
         .chapters
         .get(chapter_index)
-        .map(|c| non_linear.includes(c))
+        .map(|c| non_linear.includes_linear(c.linear))
         .unwrap_or(false);
     if current_linear {
         chars_before += char_offset.get();

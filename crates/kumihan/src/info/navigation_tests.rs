@@ -95,8 +95,7 @@ fn assert_navigation_matches(bytes: &[u8], format: Format, what: &str) -> BookIn
     if !matches!(format, Format::Cbz) {
         let opened: Vec<_> = book
             .chapters()
-            .iter()
-            .map(|c| (c.href.as_str(), c.linear, c.spine_index, c.idref.as_deref()))
+            .map(|c| (c.href(), c.linear(), c.spine_index(), c.idref()))
             .collect();
         assert_eq!(chapters, opened, "{what}: chapters");
     }

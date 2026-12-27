@@ -31,7 +31,7 @@ use crate::book::BookParts;
 use std::io::{Read, Seek};
 use std::path::Path;
 
-use crate::book::{Chapter as BookChapter, Creator, Error, Metadata, Result};
+use crate::book::{ChapterPart as BookChapter, Creator, Error, Metadata, Result};
 use markup::Piece;
 pub(crate) use text::{looks_like_aozora, MAX_TEXT_BYTES};
 

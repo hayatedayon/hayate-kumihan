@@ -43,7 +43,7 @@ fn fb2_book(xml: &str, title_hint: &str) -> BookParts {
     let mut language = None;
     let mut binaries: HashMap<String, Vec<u8>> = HashMap::new();
     let mut cover_id: Option<String> = None;
-    let mut chapters: Vec<Chapter> = Vec::new();
+    let mut chapters: Vec<ChapterPart> = Vec::new();
     let mut toc: Vec<TocEntry> = Vec::new();
 
     let mut stack: Vec<String> = Vec::new();
@@ -58,7 +58,7 @@ fn fb2_book(xml: &str, title_hint: &str) -> BookParts {
     let mut paragraph: Option<String> = None;
 
     let capped = std::cell::Cell::new(false);
-    let finish_section = |chapters: &mut Vec<Chapter>,
+    let finish_section = |chapters: &mut Vec<ChapterPart>,
                           toc: &mut Vec<TocEntry>,
                           html: &mut String,
                           sec_title: &mut String| {

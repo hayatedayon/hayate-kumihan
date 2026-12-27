@@ -6,7 +6,7 @@
 use crate::book::Inner;
 use std::sync::Arc;
 
-use crate::book::{Book, Chapter};
+use crate::book::{Book, ChapterPart};
 use crate::display::DisplayItem;
 use crate::font_order::Os;
 use crate::{cache, Engine, FontAlias, LayoutSettings, WritingMode};
@@ -17,7 +17,7 @@ const BOOK: &str = "book";
 
 fn book(css: &str, body: &str) -> Book {
     Inner {
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,

@@ -30,7 +30,7 @@ use crate::reading::SpreadDirection;
 use crate::search::{search_each_hidden, SearchHit, SearchOptions};
 use crate::speech::{
     book_ssml_without, chapter_ssml_without, in_window, segments_without, sentence_in_chapter,
-    SpeechOptions, SpeechSegment, Ssml, SsmlOptions,
+    SpeechOptions, SpeechSegments, Ssml, SsmlOptions,
 };
 use crate::{
     book::{self, ImageProblem},
@@ -138,7 +138,7 @@ pub use chapter_pages::ChapterPages;
 
 #[cfg(test)]
 fn check_chapter_fault(book: &Book, chapter_index: usize) {
-    if let Some(chapter) = book.chapter_ref(chapter_index) {
+    if let Some(chapter) = book.chapter(chapter_index) {
         crate::book::fault::check_chapter(chapter.href());
     }
 }
@@ -264,7 +264,7 @@ fn unavailable_notice(book: &Book) -> Book {
         page_progression: book.page_progression(),
         chapters: vec![ChapterPart {
             href: "unavailable.xhtml".to_string(),
-            xhtml: "<html><body><p>この章は表示できません。</p></body></html>".to_string(),
+            xhtml: "<html><body><p>この章は表示できません。</p></body></html>".into(),
             linear: true,
             ..Default::default()
         }],
@@ -970,44 +970,34 @@ impl BookSession {
         })
     }
 
-    /// Like [`speech_segments`](crate::speech::speech_segments), leaving out the hidden
+    /// Like [`Chapter::speech_segments`](crate::book::Chapter::speech_segments), leaving out the hidden
     /// text of [`BookSession::search`] unless
     /// [`SpeechOptions::include_hidden`] is set.
     pub fn speech_segments(
         &mut self,
-        settings: &LayoutSettings,
         chapter_index: usize,
+        settings: &LayoutSettings,
         options: &SpeechOptions,
-    ) -> Result<Vec<SpeechSegment>> {
+    ) -> Result<SpeechSegments> {
         book::guard(|| {
             let settings = settings.checked()?;
             let hidden = self.unspoken_ranges(chapter_index, &settings, options);
-            Ok(segments_without(
-                &self.book,
-                chapter_index,
-                options,
-                &hidden,
-            ))
+            segments_without(&self.book, chapter_index, options, &hidden)
         })
     }
 
-    /// Like [`chapter_ssml`](crate::speech::chapter_ssml), leaving out hidden text as
+    /// Like [`Chapter::ssml`](crate::book::Chapter::ssml), leaving out hidden text as
     /// [`BookSession::speech_segments`] does.
     pub fn chapter_ssml(
         &mut self,
-        settings: &LayoutSettings,
         chapter_index: usize,
+        settings: &LayoutSettings,
         options: &SsmlOptions,
     ) -> Result<Ssml> {
         book::guard(|| {
             let settings = settings.checked()?;
             let hidden = self.unspoken_ranges(chapter_index, &settings, &options.speech);
-            Ok(chapter_ssml_without(
-                &self.book,
-                chapter_index,
-                options,
-                &hidden,
-            ))
+            chapter_ssml_without(&self.book, chapter_index, options, &hidden)
         })
     }
 
@@ -1017,9 +1007,9 @@ impl BookSession {
         book::guard(|| {
             let settings = settings.checked()?;
             let book = self.book.clone();
-            Ok(book_ssml_without(&book, options, &mut |chapter| {
+            book_ssml_without(&book, options, &mut |chapter| {
                 self.unspoken_ranges(chapter, &settings, &options.speech)
-            }))
+            })
         })
     }
 
@@ -1098,7 +1088,7 @@ impl BookSession {
     /// [`font_size`](LayoutSettings::font_size) (through `em` in `@media`),
     /// [`color_scheme`](LayoutSettings::color_scheme) and
     /// [`user_css`](LayoutSettings::user_css). Unlike
-    /// [`assist::accessibility_tree`](crate::assist::accessibility_tree), this
+    /// [`Chapter::accessibility_tree`](crate::book::Chapter::accessibility_tree), this
     /// reads the style sheets.
     ///
     /// Fails with [`ErrorKind::InvalidInput`] when `chapter_index` is out of
@@ -1106,8 +1096,8 @@ impl BookSession {
     /// cannot be read.
     pub fn accessibility_tree(
         &mut self,
-        settings: &LayoutSettings,
         chapter_index: usize,
+        settings: &LayoutSettings,
         options: &crate::assist::A11yOptions,
     ) -> Result<crate::assist::A11yTree> {
         book::guard(|| {
@@ -1269,7 +1259,7 @@ impl BookSession {
         control.check()?;
         let book = self.book.clone();
         let linear: Vec<usize> = book
-            .chapter_refs()
+            .chapters()
             .filter(|chapter| settings.non_linear.includes_linear(chapter.linear()))
             .map(|chapter| chapter.index())
             .collect();
@@ -1280,7 +1270,7 @@ impl BookSession {
         let threads = layout_thread_count(self.max_layout_threads, linear.len());
         let work_bytes: usize = linear
             .iter()
-            .filter_map(|&i| book.chapter_ref(i))
+            .filter_map(|&i| book.chapter(i))
             .map(|chapter| chapter.size_hint())
             .sum();
         // Automatic mode is conservative: a cold worker pool
@@ -4702,8 +4692,8 @@ mod tests {
         let engine = Engine::new();
         let first = engine.session(Arc::clone(&book)).unwrap();
         let second = engine.session(Arc::clone(&book)).unwrap();
-        assert!(std::ptr::eq(first.book().chapters(), book.chapters()));
-        assert!(std::ptr::eq(second.book().chapters(), book.chapters()));
+        assert!(std::ptr::eq(&first.book().chapters, &book.chapters));
+        assert!(std::ptr::eq(&second.book().chapters, &book.chapters));
     }
 
     /// 字体が 1 つも無い `Engine` でも session は作れ、組むときに `NoFonts` を返す。
@@ -6321,8 +6311,9 @@ mod hidden_text_tests {
 
     fn texts(session: &mut BookSession, options: &SpeechOptions) -> Vec<String> {
         session
-            .speech_segments(&LayoutSettings::default(), 0, options)
+            .speech_segments(0, &LayoutSettings::default(), options)
             .unwrap()
+            .segments
             .into_iter()
             .map(|segment| segment.text)
             .collect()
@@ -6370,8 +6361,9 @@ mod hidden_text_tests {
         );
         let settings = LayoutSettings::default();
         let spoken = session
-            .speech_segments(&settings, 0, &SpeechOptions::default())
-            .unwrap();
+            .speech_segments(0, &settings, &SpeechOptions::default())
+            .unwrap()
+            .segments;
         assert_eq!(spoken.len(), 1);
         for at in [0, 2, 5, 7] {
             let position = BookPosition::new(0, CharOffset::new(at));
@@ -6474,7 +6466,10 @@ mod hidden_text_tests {
         assert_eq!(plain, texts(&mut session, &all));
 
         // 範囲は、最初の見える字から最後の見える字まで。
-        let segments = session.speech_segments(&settings, 0, &options).unwrap();
+        let segments = session
+            .speech_segments(0, &settings, &options)
+            .unwrap()
+            .segments;
         let chapter: Vec<char> = crate::html::chapter_plain_text(&session.book().chapters[0])
             .chars()
             .collect();
@@ -6492,7 +6487,7 @@ mod hidden_text_tests {
 
         let ssml_options = SsmlOptions::default();
         for ssml in [
-            session.chapter_ssml(&settings, 0, &ssml_options).unwrap(),
+            session.chapter_ssml(0, &settings, &ssml_options).unwrap(),
             session.book_ssml(&settings, &ssml_options).unwrap(),
         ] {
             let marks: Vec<_> = ssml.marks.iter().map(|mark| mark.range).collect();
@@ -6686,8 +6681,9 @@ mod hidden_text_tests {
                 assert_eq!(hits.len(), count, "{writing_mode:?} {query}");
             }
             let spoken: Vec<String> = session
-                .speech_segments(&settings, 0, &SpeechOptions::default())
+                .speech_segments(0, &settings, &SpeechOptions::default())
                 .unwrap()
+                .segments
                 .into_iter()
                 .map(|segment| segment.text)
                 .collect();

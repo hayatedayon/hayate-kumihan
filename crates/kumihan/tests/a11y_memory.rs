@@ -3,7 +3,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hayate_kumihan::{assist, BookBuilder};
+use hayate_kumihan::BookBuilder;
 
 /// 確保の回数を数える割り当て器。
 struct Counting;
@@ -39,7 +39,11 @@ fn building_the_tree_allocates_a_few_times_for_each_node() {
         .expect("a book of one chapter");
 
     let before = COUNT.load(Ordering::Relaxed);
-    let tree = assist::accessibility_tree(&book, 0).expect("chapter 0");
+    let tree = book
+        .chapter(0)
+        .unwrap()
+        .accessibility_tree()
+        .expect("chapter 0");
     let allocations = COUNT.load(Ordering::Relaxed) - before;
     let nodes = tree.len();
     assert!(
@@ -73,7 +77,7 @@ fn all_trees(chapters: usize, body: &str) -> (usize, usize) {
     let book = builder.build().expect("a book");
     let before = COUNT.load(Ordering::Relaxed);
     for i in 0..chapters {
-        assert!(assist::accessibility_tree(&book, i).is_some());
+        assert!(book.chapter(i).unwrap().accessibility_tree().is_ok());
     }
     (COUNT.load(Ordering::Relaxed) - before, chapters)
 }

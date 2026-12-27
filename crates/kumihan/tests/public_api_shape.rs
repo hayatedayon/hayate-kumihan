@@ -194,7 +194,10 @@ fn a_session_takes_a_book_or_a_shared_book_and_returns_warnings_next_to_the_page
 
     let mut owned = engine.session(shared.as_ref().clone()).unwrap();
     let mut session = engine.session(Arc::clone(&shared)).unwrap();
-    assert!(std::ptr::eq(session.book().chapters(), shared.chapters()));
+    assert!(std::ptr::eq(
+        session.book().chapter(0).unwrap().href(),
+        shared.chapter(0).unwrap().href()
+    ));
     assert_eq!(owned.book().chapters().len(), 1);
 
     let whole = session.layout(&settings).unwrap();

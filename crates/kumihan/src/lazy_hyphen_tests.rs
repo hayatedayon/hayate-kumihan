@@ -1,7 +1,7 @@
 //! 辞書を行があふれた所で引いても、項目を作るときに引くのと同じ行になることを、乱数の段落で比べる。
 
 use crate::book::Inner;
-use crate::book::{Book, Chapter};
+use crate::book::{Book, ChapterPart};
 use crate::{Engine, LayoutSettings};
 
 /// 再現できる乱数（xorshift）。
@@ -144,7 +144,7 @@ fn book(seed: u64) -> Book {
     }
     let lang = if japanese { "ja" } else { "en" };
     Inner {
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html lang=\"{lang}\"><body>{body}<p id=\"x\">x</p></body></html>"),
             linear: true,
@@ -255,7 +255,7 @@ fn words_are_split_after_their_positions_move() {
         ),
     ] {
         let book = Inner {
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "OEBPS/c.xhtml".to_string(),
                 xhtml: format!("<html lang=\"en\"><body>{body}</body></html>"),
                 linear: true,
@@ -291,7 +291,7 @@ fn words_are_split_after_their_positions_move() {
 /// 章の本文を 1 度組むのにかかる時間。
 fn time(engine: &Engine, body: &str, vertical: bool) -> std::time::Duration {
     let book = Inner {
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html lang=\"en\"><body>{body}</body></html>"),
             linear: true,
@@ -360,7 +360,7 @@ fn hyphenating_uppercased_letters_at_the_overflow_gives_the_same_lines() {
         .repeat(3);
     let book = || {
         Inner {
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "OEBPS/c.xhtml".to_string(),
                 xhtml: format!("<html lang=\"ja\"><body>{body}</body></html>"),
                 linear: true,

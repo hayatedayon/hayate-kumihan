@@ -1,6 +1,6 @@
 //! 一覧の印の番号（`ol`・`li` の属性、`list-style-type`、`list-item` の counter）。
 
-use crate::book::Chapter;
+use crate::book::ChapterPart;
 use crate::book::Inner;
 use crate::display::DisplayItem;
 use crate::{Engine, LayoutSettings};
@@ -10,7 +10,7 @@ fn markers(body: &str, css: &str) -> String {
     let [horizontal, vertical] = [false, true].map(|vertical| {
         let book = Inner {
             vertical,
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "c.xhtml".into(),
                 xhtml: format!("<html><body>{body}</body></html>"),
                 linear: true,
@@ -174,7 +174,7 @@ fn numbers_at_the_ends_of_the_ranges_are_written_in_digits_or_cycled() {
 fn pictures(body: &str, css: &str, vertical: bool, size: (u32, u32)) -> Vec<(f32, f32)> {
     let mut book = Inner {
         vertical,
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -292,7 +292,7 @@ fn justification_does_not_widen_the_space_after_a_marker() {
     let gap = |align: &str, vertical: bool| {
         let book = Inner {
             vertical,
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "c.xhtml".into(),
                 xhtml: format!(
                     "<html><body><ol><li>{}</li></ol></body></html>",
@@ -368,7 +368,7 @@ fn justification_does_not_widen_the_space_after_a_marker_picture() {
             .unwrap();
         let mut book = Inner {
             vertical,
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "c.xhtml".into(),
                 xhtml: format!("<html><body>{body}</body></html>"),
                 linear: true,

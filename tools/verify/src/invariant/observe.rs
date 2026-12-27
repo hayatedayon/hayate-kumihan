@@ -4,10 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-use hayate_kumihan::book::chapter_plain_text;
 use hayate_kumihan::display::{DisplayItem, GlyphRole, Page};
 use hayate_kumihan::search::search_book;
-use hayate_kumihan::speech::speech_segments;
 use hayate_kumihan::{Book, CharOffset, Engine, Format, OpenOptions};
 
 use super::Source;
@@ -217,7 +215,11 @@ fn observe_book(source: &Source, queries: &[String]) -> Result<Observation, Stri
         OpenOptions::default().open_bytes(&stored_zip(&refs), Format::Epub)
     }
     .map_err(|e| format!("本を開けない: {e:?}"))?;
-    let plain: Vec<String> = book.chapters().iter().map(chapter_plain_text).collect();
+    let plain: Vec<String> = book
+        .chapters()
+        .map(|c| c.plain_text().map(|text| text.to_string()))
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("本文: {e:?}"))?;
     let queries = if queries.is_empty() {
         pick_queries(&plain)
     } else {
@@ -243,7 +245,11 @@ fn observe_book(source: &Source, queries: &[String]) -> Result<Observation, Stri
     let mut cfi = Vec::new();
     let mut roundtrip = Vec::new();
     for (chapter, text) in plain.iter().enumerate() {
-        for segment in speech_segments(&book, chapter, &Default::default()) {
+        let handle = book.chapter(chapter).ok_or("章が無い")?;
+        let read = handle
+            .speech_segments(&Default::default())
+            .map_err(|e| e.to_string())?;
+        for segment in read.segments {
             speech_loose.push(format!(
                 "{chapter} {:?} {:?}",
                 fold_space(&segment.text),
@@ -251,9 +257,7 @@ fn observe_book(source: &Source, queries: &[String]) -> Result<Observation, Stri
             ));
             speech.push(format!("{segment:?}"));
         }
-        let chapter_cfi = book
-            .chapter_cfi(chapter)
-            .map_err(|e| format!("CFI: {e:?}"))?;
+        let chapter_cfi = handle.cfi().map_err(|e| format!("CFI: {e:?}"))?;
         let chars: Arc<Vec<char>> = Arc::new(text.chars().collect());
         let miss = |offset, got| Miss {
             chapter,

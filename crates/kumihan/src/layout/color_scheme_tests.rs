@@ -1,7 +1,7 @@
 //! 配色の設定（`LayoutSettings::color_scheme`）。`@media (prefers-color-scheme)` の評価に使う。
 
 use crate::book::Inner;
-use crate::book::{Book, Chapter};
+use crate::book::{Book, ChapterPart};
 use crate::display::{DisplayItem, Page};
 use crate::{cache, ColorScheme, Engine, LayoutSettings};
 
@@ -11,7 +11,7 @@ const BOOK_CSS: &str = "body { background-color: #fff } p { color: #111111 } \
 
 fn first_page(body: &str, settings: impl FnOnce(&mut LayoutSettings)) -> Page {
     let book = Inner {
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -136,7 +136,7 @@ fn picture_width_in(body: &str, scheme: ColorScheme) -> f32 {
         png.into_inner()
     };
     let mut book = Inner {
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -298,7 +298,7 @@ fn the_scheme_of_the_document_is_always_that_of_the_settings() {
             );
             for (scheme, expected) in [(ColorScheme::Light, RED), (ColorScheme::Dark, BLUE)] {
                 let book = Inner {
-                    chapters: vec![Chapter {
+                    chapters: vec![ChapterPart {
                         href: "c.xhtml".into(),
                         xhtml: xhtml.clone(),
                         linear: true,
@@ -410,7 +410,7 @@ fn a_style_element_for_a_dark_screen_is_read_only_in_dark() {
 #[test]
 fn the_image_list_takes_the_img_of_a_picture_with_media() {
     let mut book = Inner {
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: "<html><body><picture><source srcset=\"b.svg\" media=\"screen\"/>\
                 <img src=\"a.svg\" alt=\"\"/></picture></body></html>"
@@ -434,7 +434,7 @@ fn the_image_list_takes_the_img_of_a_picture_with_media() {
 fn a_custom_property_from_a_style_attribute_is_read_without_a_sheet_that_names_it() {
     // 本のシートに配色の語が無くても、`style` 属性から継いだ値は解く。
     let book = Inner {
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: "<html><body><div style=\"--c: light-dark(red, blue)\"><p>あ</p></div></body></html>"
                 .into(),

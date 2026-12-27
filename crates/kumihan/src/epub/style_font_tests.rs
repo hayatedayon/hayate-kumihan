@@ -413,7 +413,7 @@ fn carries_no_base64(book: &Book) -> bool {
             .iter()
             .all(|(_, css)| !css.contains("base64"))
         && book
-            .chapter_refs()
+            .chapters()
             .all(|c| c.css().unwrap().is_none_or(|css| !css.contains("base64")))
 }
 

@@ -37,13 +37,14 @@ fn found(body: &str, query: &str) -> (usize, String, String) {
     options.skip_hidden = true;
     let hits = session.search(&settings, query, &options).unwrap();
     let spoken: String = session
-        .speech_segments(&settings, 0, &SpeechOptions::default())
+        .speech_segments(0, &settings, &SpeechOptions::default())
         .unwrap()
+        .segments
         .into_iter()
         .map(|segment| segment.text)
         .collect();
     let tree = session
-        .accessibility_tree(&settings, 0, &A11yOptions::new())
+        .accessibility_tree(0, &settings, &A11yOptions::new())
         .unwrap();
     let visible = tree.root().visible_text().to_string();
     (hits.len(), spoken, visible)
@@ -75,7 +76,7 @@ fn readings(body: &str, ruby_visible: bool) -> Vec<(Option<String>, bool)> {
     let (mut session, mut settings) = session(body);
     settings.ruby_visible = ruby_visible;
     let tree = session
-        .accessibility_tree(&settings, 0, &A11yOptions::new())
+        .accessibility_tree(0, &settings, &A11yOptions::new())
         .unwrap();
     assert!(tree
         .root()
@@ -108,6 +109,11 @@ fn a_reading_that_is_not_drawn_says_so() {
     assert_eq!(readings(&part, true), kept(false));
     // 本だけの木は画面を知らない。
     let (session, _) = session(&ruby("<rt hidden=\"\">かんじ</rt>"));
-    let tree = hayate_kumihan::assist::accessibility_tree(session.book(), 0).unwrap();
+    let tree = session
+        .book()
+        .chapter(0)
+        .unwrap()
+        .accessibility_tree()
+        .unwrap();
     assert!(tree.nodes().all(|node| !node.is_reading_hidden()));
 }

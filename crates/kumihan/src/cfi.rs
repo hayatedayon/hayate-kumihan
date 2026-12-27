@@ -17,7 +17,7 @@
 //!
 //! [`Book::cfi_for_position`] and [`Book::resolve_cfi`] read the chapter
 //! on every call. To convert many positions of one chapter, make one
-//! [`ChapterCfi`] with [`Book::chapter_cfi`] and reuse it.
+//! [`ChapterCfi`] with [`Chapter::cfi`](crate::book::Chapter::cfi) and reuse it.
 //!
 //! CFIs are untrusted input like the book itself. Resolving one fails
 //! with [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) when
@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::book::Book;
-use crate::book::Chapter;
+use crate::book::ChapterPart;
 use crate::chapter_cache::Source;
 use crate::error::{Error, Result};
 use crate::html::{
@@ -85,7 +85,7 @@ pub struct CfiResolution<T> {
 ///
 /// Holds where every character of the chapter plain text sits in the
 /// chapter's element tree, so that any number of positions can be converted
-/// after reading the chapter once. Make one with [`Book::chapter_cfi`]. It
+/// after reading the chapter once. Make one with [`Chapter::cfi`](crate::book::Chapter::cfi). It
 /// borrows the book, which keeps the chapters it has read, so making one again
 /// is cheap: make it where it is needed rather than keeping it.
 pub struct ChapterCfi<'a> {
@@ -230,7 +230,7 @@ impl ChapterCfi<'_> {
 impl ChapterPaths {
     fn build(book: &Book, chapter_index: usize) -> Result<Self> {
         let chapter = book
-            .chapter_ref(chapter_index)
+            .chapter(chapter_index)
             .ok_or_else(|| Error::invalid_input("the book has no such chapter"))?;
         // 番号の付いた章があれば、本に番号は付いている。ほかの章を見るのは、この章の番号が 0 の
         // ときだけでよい。
@@ -249,7 +249,7 @@ impl ChapterPaths {
             },
         ];
         // 読めない章は、覚えを引く前にエラーにする。
-        if chapter.xhtml()?.len() > max_count_bytes() {
+        if chapter.xhtml_str()?.len() > max_count_bytes() {
             return Err(Error::invalid_input("the chapter is too large for CFIs"));
         }
         let map = book.chapter_cache().map(
@@ -401,7 +401,7 @@ fn spine_step(book: &Book) -> usize {
 /// A book made by hand may leave every `spine_index` at 0; the chapter
 /// index stands in for it then.
 fn is_unnumbered(book: &Book) -> bool {
-    book.chapter_refs().all(|c| {
+    book.chapters().all(|c| {
         #[cfg(test)]
         count_spine_look();
         c.spine_index() == 0
@@ -433,7 +433,7 @@ fn max_count_bytes() -> usize {
 type SpineEntry<'a> = (Option<&'a str>, Option<&'a str>, usize);
 
 fn spine_entries(book: &Book) -> impl ExactSizeIterator<Item = SpineEntry<'_>> + Clone {
-    book.chapter_refs().map(|c| {
+    book.chapters().map(|c| {
         #[cfg(test)]
         count_spine_look();
         (c.itemref_id(), c.idref(), c.spine_index())
@@ -680,7 +680,7 @@ impl Book {
     /// that a stored one can still be resolved after the book changes.
     ///
     /// Each call reads the chapter. For many positions of one chapter, use
-    /// [`chapter_cfi`](Self::chapter_cfi).
+    /// [`Chapter::cfi`](crate::book::Chapter::cfi).
     ///
     /// The string holds up to 16 characters of the book's text on each side
     /// of the position. Where the book's text must not leave the app (a log,
@@ -736,7 +736,7 @@ impl Book {
     /// without it.
     ///
     /// To convert many ranges of one chapter, make one
-    /// [`chapter_cfi`](Self::chapter_cfi) and ask its
+    /// [`Chapter::cfi`](crate::book::Chapter::cfi) and ask its
     /// [`cfi_for_range_with_text`](ChapterCfi::cfi_for_range_with_text) for
     /// each, with 16 characters of context to get the same string: every call
     /// here first compares the chapter with the one it remembers reading.
@@ -808,25 +808,7 @@ impl Book {
         )
     }
 
-    /// Read one chapter for converting many of its positions and CFIs. The
-    /// book keeps the chapters it has read, so this is cheap to call again.
-    ///
-    /// ```
-    /// use hayate_kumihan::{Book, CharOffset};
-    ///
-    /// let book = Book::from_html("<html><body><p>朝の海辺</p></body></html>", "作例")?;
-    /// // Made where it is needed, and not kept.
-    /// let cfi = book.chapter_cfi(0)?.cfi_with_text(CharOffset::new(2), 16);
-    /// let position = book.chapter_cfi(0)?.resolve(&cfi.expect("a CFI"))?;
-    /// assert_eq!(position, CharOffset::new(2));
-    /// # Ok::<(), hayate_kumihan::Error>(())
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) if
-    /// `chapter_index` is not a chapter of the book.
-    pub fn chapter_cfi(&self, chapter_index: usize) -> Result<ChapterCfi<'_>> {
+    pub(crate) fn chapter_cfi(&self, chapter_index: usize) -> Result<ChapterCfi<'_>> {
         crate::book::guard(|| {
             Ok(ChapterCfi {
                 paths: ChapterPaths::build(self, chapter_index)?,
@@ -1189,7 +1171,7 @@ impl Segment {
 
 /// The chapter plain text, with a table to find a character without counting from the start.
 struct Plain {
-    text: Arc<String>,
+    text: Arc<str>,
     /// The byte offset of every [`Plain::STRIDE`]th character.
     marks: Vec<u32>,
     len: usize,
@@ -1198,7 +1180,7 @@ struct Plain {
 impl Plain {
     const STRIDE: usize = 512;
 
-    fn new(text: Arc<String>) -> Self {
+    fn new(text: Arc<str>) -> Self {
         let mut marks = Vec::new();
         let mut len = 0;
         for (byte, _) in text.char_indices() {
@@ -1381,7 +1363,7 @@ struct Located {
 
 impl ChapterMap {
     /// この対応が持つ本文。
-    pub(crate) fn text(&self) -> Arc<String> {
+    pub(crate) fn text(&self) -> Arc<str> {
         Arc::clone(&self.plain.text)
     }
 
@@ -1416,7 +1398,7 @@ impl ChapterMap {
             + heap_of(by_chunk)
             + heap_of(by_order)
             + heap_of(marks)
-            + text.capacity()
+            + text.len()
             + heap_of(dropped)
             + heap_of(added)
     }
@@ -1424,8 +1406,8 @@ impl ChapterMap {
     /// `text` は、この章の本文を覚えていればそれ。同じ本文を 2 本持たないために、そちらを持つ。
     /// 章の写しは `known` があればそれを使い、無ければ木と対応を作った後で取る。作る途中の
     /// 使い捨ての分と重ねないため。
-    fn build(chapter: &Chapter, known: Option<Arc<Source>>, text: Option<Arc<String>>) -> Self {
-        let xhtml = chapter.xhtml.as_str();
+    fn build(chapter: &ChapterPart, known: Option<Arc<Source>>, text: Option<Arc<str>>) -> Self {
+        let xhtml: &str = &chapter.xhtml;
         let (plain, runs) = trace_origins(xhtml, &chapter.href);
         let plain = match text {
             Some(known) => {
@@ -1433,14 +1415,10 @@ impl ChapterMap {
                 if *known == plain {
                     known
                 } else {
-                    Arc::new(plain)
+                    Arc::from(plain)
                 }
             }
-            None => {
-                let mut plain = plain;
-                plain.shrink_to_fit();
-                Arc::new(plain)
-            }
+            None => Arc::from(plain),
         };
         let tree = CountTree::build(xhtml);
         let closed: HashMap<usize, usize> = tree
@@ -2252,6 +2230,30 @@ fn plain_within_text(text: &str, utf16_offset: usize) -> usize {
     counted
 }
 
+impl<'a> crate::book::Chapter<'a> {
+    /// Read one chapter for converting many of its positions and CFIs. The
+    /// book keeps the chapters it has read, so this is cheap to call again.
+    ///
+    /// ```
+    /// use hayate_kumihan::{Book, CharOffset};
+    ///
+    /// let book = Book::from_html("<html><body><p>朝の海辺</p></body></html>", "作例")?;
+    /// let chapter = book.chapter(0).expect("a chapter");
+    /// // Made where it is needed, and not kept.
+    /// let cfi = chapter.cfi()?.cfi_with_text(CharOffset::new(2), 16);
+    /// let position = chapter.cfi()?.resolve(&cfi.expect("a CFI"))?;
+    /// assert_eq!(position, CharOffset::new(2));
+    /// # Ok::<(), hayate_kumihan::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// When the chapter cannot be read, or is too large for CFIs.
+    pub fn cfi(self) -> crate::Result<ChapterCfi<'a>> {
+        self.book.chapter_cfi(self.index)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2316,7 +2318,7 @@ mod tests {
             "<html><head><title>t</title></head><body>{}</body></html>",
             paragraph.repeat(200)
         );
-        let chapter = crate::book::Chapter {
+        let chapter = crate::book::ChapterPart {
             href: "c.xhtml".into(),
             xhtml,
             ..Default::default()
@@ -3268,7 +3270,7 @@ mod tests {
             if assertion.is_empty() {
                 continue;
             }
-            let plain = Plain::new(Arc::new(text.clone()));
+            let plain = Plain::new(Arc::from(text.as_str()));
             let chars: Vec<char> = text.chars().collect();
             let near = next(chars.len() + 1);
             let starts_node = next(2) == 0;
@@ -3324,7 +3326,7 @@ mod tests {
     /// 位置ごとに主張を比べ直しても章の長さには比例するので、大きさの比でなく、短い主張との比で確かめる。
     #[test]
     fn a_long_assertion_against_one_repeated_letter_takes_linear_time() {
-        let plain = Plain::new(Arc::new("a".repeat(200_000)));
+        let plain = Plain::new(Arc::from("a".repeat(200_000)));
         let time = |assertion_letters: usize| {
             let assertion = Assertion::new(&"a".repeat(assertion_letters), "b");
             let stopwatch = crate::test_scaling::Stopwatch::start();
@@ -3630,7 +3632,7 @@ mod tests {
         for numbered in [false, true] {
             let mut book = Book::default();
             for i in 0..6 {
-                book.chapters.push(crate::Chapter {
+                book.chapters.push(crate::book::ChapterPart {
                     href: format!("{i}.xhtml"),
                     xhtml: "<html><head></head><body><p>本文です。</p></body></html>".to_string(),
                     // 同じ番号、同じ id の章と、`itemref` の id と `idref` がぶつかる章を置く。
@@ -3666,7 +3668,7 @@ mod tests {
     fn the_first_of_two_chapters_of_one_id_is_named() {
         let mut book = Book::default();
         for i in 0..3 {
-            let chapter = crate::Chapter {
+            let chapter = crate::book::ChapterPart {
                 href: format!("{i}.xhtml"),
                 xhtml: "<html><head></head><body><p>本文です。</p></body></html>".to_string(),
                 spine_index: i,

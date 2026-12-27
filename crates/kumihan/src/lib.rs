@@ -615,7 +615,7 @@ mod word_join_tests;
 // `contents::book_links`, ...).
 pub use assist::{
     A11yCell, A11yDirection, A11yNode, A11yNodeId, A11yOptions, A11yRole, A11ySetPosition,
-    A11yStyles, A11yTable, A11yText, A11yTextUnit, A11yTree,
+    A11yStyles, A11yTable, A11yText, A11yTextUnit, A11yTree, RubyReading,
 };
 pub use book::{
     Book, BookBuilder, BookWarning, BookWarningKind, Chapter, ChapterSpec, Metadata, NonLinear,
@@ -666,7 +666,9 @@ pub use glyph_paint::{
 #[doc(no_inline)]
 pub use reading::{PageProgress, SpreadDirection};
 #[doc(no_inline)]
-pub use speech::{RubyHandling, SpeechOptions, SpeechSegment, Ssml, SsmlMark, SsmlOptions};
+pub use speech::{
+    RubyHandling, SpeechOptions, SpeechSegment, SpeechSegments, Ssml, SsmlMark, SsmlOptions,
+};
 
 /// Open a book from a file. The format is chosen by the extension of `path`
 /// ([`Format::from_path`]); an extension that is not known is an
@@ -709,6 +711,7 @@ pub fn open_reader<R: std::io::Read + std::io::Seek + Send + 'static>(
 }
 pub use control::{CancelToken, LayoutControl, Progress};
 pub use location::{BookPosition, BookRange, ChapterRange, CharOffset, TextRange, VALUE_FORMAT};
+pub use media_overlay::OverlayPosition;
 pub use pagination::Pagination;
 pub use search::{HitVisibility, SearchHit, SearchOptions};
 pub use session::{BookSession, ChapterPages, Layout, PageLayout, Paginated};
@@ -5703,7 +5706,7 @@ mod layout_tests {
         assert_eq!(page_of[&(ruby.range.range().start().get() + 1)].1, '漢');
         let last = segments.last().unwrap();
         assert_eq!(page_of[&last.range.range().start().get()].1, 'き');
-        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
+        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default()).unwrap();
         assert!(ssml.text.contains("<sub alias=\"かんじ\">漢字</sub>"));
         assert_eq!(ssml.marks.len(), segments.len());
     }
@@ -8017,7 +8020,7 @@ mod linear_tests {
         );
     }
 
-    fn chapter(href: &str, text: &str, linear: bool) -> Chapter {
+    fn chapter(href: &str, text: &str, linear: bool) -> ChapterPart {
         ChapterPart {
             href: href.to_string(),
             xhtml: format!("<html><body><p>{text}</p></body></html>"),
@@ -9263,6 +9266,9 @@ mod coverage_tests {
         let chapter = &book.chapters[0];
         book::fault::arm("content");
         let _ = html::chapter_plain_text(chapter);
+        let handle = book.chapter(0).unwrap();
+        let _ = handle.xhtml();
+        let _ = handle.plain_text();
         let _ = html::parse_blocks(&chapter.xhtml, &chapter.href);
         let _ = html::parse_chapter(&chapter.xhtml, &chapter.href);
         let _ = search_book(&book, "本文", &options);
@@ -9276,7 +9282,7 @@ mod coverage_tests {
         let _ = book_links(&book);
         let _ = external_links(&book);
         let _ = book_images(&book);
-        let _ = is_image_only_chapter(&book, 0);
+        let _ = is_image_only_chapter(&book, 0).unwrap();
         let _ = image_only_chapters(&book);
         {
             let _ = book.cfi_for_position(BookPosition::new(0, CharOffset::new(1)));
@@ -9294,7 +9300,7 @@ mod coverage_tests {
             .chapter_ranges(&book);
         }
         let _ = accessibility_tree(&book, 0);
-        let _ = ruby_readings(&book, 0);
+        let _ = ruby_readings(&book, 0).unwrap();
         let _ = speech_segments(&book, 0, &SpeechOptions::default());
         let _ = bookmark_heading(&book, BookPosition::new(0, CharOffset::new(0)));
         let _ = dictionary_context(
@@ -9304,7 +9310,7 @@ mod coverage_tests {
         );
         let _ = dictionary_lookup(&book, BookPosition::new(0, CharOffset::new(0)), 3);
         let _ = book_ssml(&book, &SsmlOptions::default());
-        let _ = chapter_ssml(&book, 0, &SsmlOptions::default());
+        let _ = chapter_ssml(&book, 0, &SsmlOptions::default()).unwrap();
         let engine = Engine::new();
         let pages = engine
             .session(book.clone())
@@ -9349,6 +9355,8 @@ mod coverage_tests {
         ];
         let guarded: &[(&str, &str)] = &[
             ("html/read.rs", "chapter_plain_text"),
+            ("book.rs", "xhtml"),
+            ("book.rs", "plain_text"),
             ("html/read.rs", "parse_blocks"),
             ("html/read.rs", "parse_chapter"),
             ("book.rs", "image_info"),

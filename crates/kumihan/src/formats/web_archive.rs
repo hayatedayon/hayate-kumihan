@@ -220,7 +220,7 @@ pub(crate) fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Resu
         out
     };
     css = rewrite(&css);
-    let mut chapters: Vec<Chapter> = Vec::new();
+    let mut chapters: Vec<ChapterPart> = Vec::new();
     let mut title: Option<String> = None;
     for part in &parts {
         crate::cancel::check()?;

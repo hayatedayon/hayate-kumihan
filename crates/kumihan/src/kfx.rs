@@ -40,7 +40,7 @@
 use crate::book::Warnings;
 use crate::book::{BookParts, ChapterPart};
 use crate::book::{
-    BookWarningKind, Chapter, Cover, Error, FixedLayoutImage, FixedLayoutPage, Metadata,
+    BookWarningKind, Cover, Error, FixedLayoutImage, FixedLayoutPage, Metadata,
     PageProgressionDirection, PageSpreadSide, PublicationRendition, Rendition, Result, TocEntry,
     MAX_TOC_ENTRIES,
 };
@@ -2615,7 +2615,7 @@ fn read_toc_entries(
     entries: &[Ion],
     level: usize,
     element_chapter: &HashMap<i64, usize>,
-    chapters: &[Chapter],
+    chapters: &[ChapterPart],
     toc: &mut Vec<TocEntry>,
 ) {
     if level >= MAX_TOC_DEPTH {

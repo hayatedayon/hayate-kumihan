@@ -1,6 +1,6 @@
 //! 塊の画像の、行の向きの `margin`。
 
-use crate::book::{Chapter, Inner};
+use crate::book::{ChapterPart, Inner};
 use crate::display::DisplayItem;
 use crate::{Engine, LayoutSettings};
 
@@ -18,7 +18,7 @@ fn at(css: &str, vertical: bool, rtl: bool) -> f32 {
 fn at_body(xhtml: &str, css: &str, vertical: bool) -> f32 {
     let mut book = Inner {
         vertical,
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: xhtml.into(),
             linear: true,

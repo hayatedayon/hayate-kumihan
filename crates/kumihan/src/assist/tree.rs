@@ -739,7 +739,7 @@ impl A11yTree {
     /// The limits of the style sheets that were hit while deciding what is hidden, as a layout
     /// reports them in its warnings: [`Limit::SelectorMatching`] and [`Limit::StyleRules`].
     /// Elements that a sheet hides may then be in the tree. Empty otherwise, and always empty for
-    /// [`assist::accessibility_tree`](crate::assist::accessibility_tree).
+    /// [`Chapter::accessibility_tree`](crate::book::Chapter::accessibility_tree).
     pub fn limits_reached(&self) -> &[Limit] {
         &self.limits
     }
@@ -1406,7 +1406,7 @@ impl Builder<'_> {
             match self.links {
                 Some(links) => links.chapter(self.book, path)?,
                 None => (0..self.book.chapter_len())
-                    .find(|&i| self.book.chapter_ref(i).is_some_and(|c| c.href() == path))?,
+                    .find(|&i| self.book.chapter(i).is_some_and(|c| c.href() == path))?,
             }
         };
         let offset = match fragment {
@@ -1418,8 +1418,8 @@ impl Builder<'_> {
                 let (book, links) = (self.book, self.links);
                 let found = self.anchors.entry(chapter).or_insert_with(|| {
                     let read = || {
-                        let chapter = book.chapter_ref(chapter)?;
-                        Some((chapter.xhtml().ok()?, chapter.href()))
+                        let chapter = book.chapter(chapter)?;
+                        Some((chapter.xhtml_str().ok()?, chapter.href()))
                     };
                     match links {
                         Some(links) => links.anchors(chapter, read),
@@ -2344,14 +2344,10 @@ fn scan_line(
     cut
 }
 
-/// Builds the tree of a chapter from the book alone. `None` when the chapter index is out of range.
-///
-/// Style sheets are not read, so elements hidden by CSS are nodes too. Each call parses the chapter
-/// again, so build the tree once for a chapter and keep it.
-pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Option<A11yTree> {
+pub(crate) fn accessibility_tree(book: &Book, chapter_index: usize) -> Option<A11yTree> {
     crate::book::guarded_default(|| {
-        let chapter = book.chapter_ref(chapter_index)?;
-        let parsed = parse_chapter_numbered(chapter.xhtml().ok()?, chapter.href());
+        let chapter = book.chapter(chapter_index)?;
+        let parsed = parse_chapter_numbered(chapter.xhtml_str().ok()?, chapter.href());
         let chapter = A11yChapter {
             parsed,
             styles: None,
@@ -2396,7 +2392,7 @@ fn build(
     } = chapter;
     let book_language = book.language();
     let href = book
-        .chapter_ref(chapter_index)
+        .chapter(chapter_index)
         .map_or("", |chapter| chapter.href());
     let vertical = book.is_vertical();
     let mut offsets: Vec<u32> = parsed
@@ -2501,18 +2497,19 @@ fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::book::ChapterPart;
     use crate::book::Inner;
-    use crate::{Book, Chapter};
+    use crate::Book;
 
     fn tree(body: &str) -> A11yTree {
         tree_in(false, body)
     }
 
     fn tree_in(vertical: bool, body: &str) -> A11yTree {
-        let chapter = Chapter {
+        let chapter = ChapterPart {
             xhtml: format!("<html><body>{body}</body></html>"),
             href: "c.xhtml".to_string(),
-            ..Chapter::default()
+            ..ChapterPart::default()
         };
         let mut book = Book::default();
         book.metadata.language = Some("ja".to_string());
@@ -2750,9 +2747,9 @@ mod tests {
                 A11yDirection::LeftToRight,
             ]
         );
-        let chapter = Chapter {
+        let chapter = ChapterPart {
             xhtml: format!("<html><body>{body}</body></html>"),
-            ..Chapter::default()
+            ..ChapterPart::default()
         };
         let mut book = Inner {
             vertical: true,
@@ -2894,9 +2891,9 @@ mod tests {
     fn the_language_follows_the_one_given_to_the_book() {
         let mut book = Book::default();
         book.metadata.language = Some("ja".to_string());
-        book.chapters.push(Chapter {
+        book.chapters.push(ChapterPart {
             xhtml: "<html><body><p>字</p></body></html>".to_string(),
-            ..Chapter::default()
+            ..ChapterPart::default()
         });
         let language = |book: &Book| {
             let tree = accessibility_tree(book, 0).expect("chapter 0");
@@ -3110,10 +3107,10 @@ mod tests {
         chapters
             .into_iter()
             .map(|xhtml| {
-                let chapter = Chapter {
+                let chapter = ChapterPart {
                     xhtml: xhtml.clone(),
                     href: "c.xhtml".to_string(),
-                    ..Chapter::default()
+                    ..ChapterPart::default()
                 };
                 let mut book = Book::default();
                 book.chapters.push(chapter);
@@ -3192,11 +3189,11 @@ mod tests {
     type Grids = Vec<Vec<(usize, usize, usize, usize)>>;
 
     fn grids(body: &str) -> (Grids, Grids) {
-        let chapter = Chapter {
+        let chapter = ChapterPart {
             xhtml: format!("<html><body>{body}</body></html>"),
             href: "c.xhtml".to_string(),
             linear: true,
-            ..Chapter::default()
+            ..ChapterPart::default()
         };
         let mut book = Book::default();
         book.chapters.push(chapter);
@@ -3289,11 +3286,11 @@ mod tests {
     fn screen(chapters: &[&str], settings: &LayoutSettings, options: &A11yOptions) -> A11yTree {
         let mut book = Book::default();
         for (i, body) in chapters.iter().enumerate() {
-            book.chapters.push(Chapter {
+            book.chapters.push(crate::book::ChapterPart {
                 xhtml: format!("<html><body>{body}</body></html>"),
                 href: ["c.xhtml", "d.xhtml"][i].to_string(),
                 linear: true,
-                ..Chapter::default()
+                ..crate::book::ChapterPart::default()
             });
         }
         let engine = crate::Engine::builder()
@@ -3302,7 +3299,7 @@ mod tests {
             .build();
         let mut session = engine.session(book).expect("session");
         session
-            .accessibility_tree(settings, 0, options)
+            .accessibility_tree(0, settings, options)
             .expect("chapter 0")
     }
 
@@ -3310,18 +3307,18 @@ mod tests {
     fn faulty(body: &str, css: &str, href: &str) -> crate::Result<A11yTree> {
         let mut book = Book::default();
         book.css = css.to_string();
-        book.chapters.push(Chapter {
+        book.chapters.push(crate::book::ChapterPart {
             xhtml: format!("<html><body>{body}</body></html>"),
             href: href.to_string(),
-            ..Chapter::default()
+            ..crate::book::ChapterPart::default()
         });
         let engine = crate::Engine::builder()
             .system_fonts(false)
             .max_layout_threads(1)
             .build();
         engine.session(book).expect("session").accessibility_tree(
-            &LayoutSettings::default(),
             0,
+            &LayoutSettings::default(),
             &A11yOptions::new(),
         )
     }
@@ -3433,11 +3430,11 @@ mod tests {
             } else {
                 "<p>ab<span id=\"h\">c</span></p>".to_string()
             };
-            book.chapters.push(Chapter {
+            book.chapters.push(crate::book::ChapterPart {
                 xhtml: format!("<html><body>{body}</body></html>"),
                 href: format!("c{i}.xhtml"),
                 linear: true,
-                ..Chapter::default()
+                ..crate::book::ChapterPart::default()
             });
         }
         let engine = crate::Engine::builder()
@@ -3453,11 +3450,11 @@ mod tests {
                 .map(|p| (p.chapter_index, p.char_offset.get()))
                 .collect()
         };
-        let first = session.accessibility_tree(&settings, 0, &options).unwrap();
+        let first = session.accessibility_tree(0, &settings, &options).unwrap();
         assert_eq!(session.anchor_parses(), 5);
         let wanted: Vec<(usize, usize)> = (1..6).flat_map(|i| [(i, 2), (i, 0)]).collect();
         assert_eq!(targets(&first), wanted);
-        let second = session.accessibility_tree(&settings, 0, &options).unwrap();
+        let second = session.accessibility_tree(0, &settings, &options).unwrap();
         assert_eq!(session.anchor_parses(), 5);
         assert_eq!(targets(&second), wanted);
         // 組版も同じ表を使う。
@@ -3517,11 +3514,11 @@ mod tests {
                     <ruby>漢<rt>かん</rt></ruby>丁</p>\
                     <div hidden=\"\"><p> 五 六 </p></div><p>戊</p>";
         let mut book = Book::default();
-        book.chapters.push(Chapter {
+        book.chapters.push(crate::book::ChapterPart {
             xhtml: format!("<html><body>{body}</body></html>"),
             href: "c.xhtml".to_string(),
             linear: true,
-            ..Chapter::default()
+            ..crate::book::ChapterPart::default()
         });
         let engine = crate::Engine::builder()
             .system_fonts(false)
@@ -3530,8 +3527,9 @@ mod tests {
         let mut session = engine.session(book).expect("session");
         let settings = LayoutSettings::default();
         let speech: String = session
-            .speech_segments(&settings, 0, &crate::SpeechOptions::default())
+            .speech_segments(0, &settings, &crate::SpeechOptions::default())
             .expect("speech")
+            .segments
             .iter()
             .map(|s| s.spoken.as_str())
             .collect();
@@ -3541,7 +3539,7 @@ mod tests {
             A11yOptions::new().with_hidden(true).with_aria_hidden(true),
         ] {
             let tree = session
-                .accessibility_tree(&settings, 0, &options)
+                .accessibility_tree(0, &settings, &options)
                 .expect("tree");
             let spoken = tree.root().spoken_text(RubyHandling::Reading);
             assert_eq!(spoken.replace('\n', ""), speech, "{options:?}");
@@ -3708,10 +3706,10 @@ mod tests {
             "漢字を\n書く。東へ京都。"
         );
         let mut book = Book::default();
-        book.chapters.push(Chapter {
+        book.chapters.push(crate::book::ChapterPart {
             xhtml: format!("<html><body>{body}</body></html>"),
             href: "c.xhtml".to_string(),
-            ..Chapter::default()
+            ..crate::book::ChapterPart::default()
         });
         let speech: String =
             crate::speech::speech_segments(&book, 0, &crate::SpeechOptions::default())
@@ -3724,13 +3722,13 @@ mod tests {
     #[test]
     fn speech_can_leave_out_aria_hidden_content() {
         let mut book = Book::default();
-        book.chapters.push(Chapter {
+        book.chapters.push(crate::book::ChapterPart {
             xhtml: "<html><body><p>a<span aria-hidden=\"true\">b</span>c。\
                     <ruby>漢<span aria-hidden=\"true\">字</span><rt>かんじ</rt></ruby>。</p>\
                     </body></html>"
                 .to_string(),
             href: "c.xhtml".to_string(),
-            ..Chapter::default()
+            ..crate::book::ChapterPart::default()
         });
         let spoken = |skip: bool| {
             let options = crate::SpeechOptions {

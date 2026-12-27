@@ -39,7 +39,7 @@ fn escaped(c: char) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn chapter(href: &str, xhtml: String, spine_index: usize) -> Chapter {
+pub(crate) fn chapter(href: &str, xhtml: String, spine_index: usize) -> ChapterPart {
     ChapterPart {
         href: href.to_string(),
         xhtml,
@@ -124,7 +124,7 @@ pub(crate) fn language_attrs(html: &str, tag: &str) -> String {
 
 /// TOC from h1-h3 headings in one chapter. The offset of each heading is the
 /// one the text reading marks at its start tag.
-pub(crate) fn heading_toc(chapters: &[Chapter], href: &str) -> Vec<TocEntry> {
+pub(crate) fn heading_toc(chapters: &[ChapterPart], href: &str) -> Vec<TocEntry> {
     let mut toc = Vec::new();
     let Some(chapter) = chapters.first() else {
         return toc;

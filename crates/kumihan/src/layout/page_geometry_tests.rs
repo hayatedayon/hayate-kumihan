@@ -2,7 +2,7 @@
 
 use super::PageGeometry;
 use crate::book::Inner;
-use crate::book::{Book, Chapter};
+use crate::book::{Book, ChapterPart};
 use crate::display::{ClipPath, DisplayItem, Page, Rect};
 use crate::{Engine, LayoutSettings, ScrollMode, WritingMode};
 
@@ -109,7 +109,7 @@ fn every_item_moves_by_the_difference_of_the_margins() {
         <div class=\"abs\">位置</div><p><math><mi>x</mi><mo>=</mo><mn>1</mn></math></p>\
         <aside epub:type=\"footnote\" id=\"n\"><p>注の本文</p></aside>";
     let book = Inner {
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: format!(
                 "<html xmlns:epub=\"http://www.idpf.org/2007/ops\"><body>{body}</body></html>"
@@ -191,7 +191,7 @@ fn the_same_margin_on_both_sides_gives_the_same_area_as_twice_the_margin() {
 #[test]
 fn viewport_units_read_the_page_whatever_the_margins() {
     let book = Inner {
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: "<html><body><p><span style=\"font-size:5vw\">あ</span><span style=\"font-size:5vh\">い</span></p></body></html>".into(),
             linear: true,
@@ -231,7 +231,7 @@ fn viewport_units_read_the_page_whatever_the_margins() {
 /// テスト用の字体だけで、1 章の本を組むエンジンと設定。
 fn book_and_engine(css: &str) -> (Book, Engine, LayoutSettings) {
     let book = Inner {
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: "<html><body><p>あいうえお</p></body></html>".into(),
             linear: true,

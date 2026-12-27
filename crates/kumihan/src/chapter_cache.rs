@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::book::{Book, Chapter};
+use crate::book::{Book, ChapterPart};
 use crate::cfi::ChapterMap;
 use crate::error::Result;
 
@@ -54,7 +54,7 @@ pub(crate) struct Source {
 }
 
 impl Source {
-    pub(crate) fn of(chapter: &Chapter) -> Self {
+    pub(crate) fn of(chapter: &ChapterPart) -> Self {
         let mut written = String::with_capacity(chapter.xhtml.len() + chapter.href.len());
         written.push_str(&chapter.xhtml);
         written.push_str(&chapter.href);
@@ -69,7 +69,7 @@ impl Source {
     }
 
     /// 章が項目を作ったときのままか。長さと `href` を先に見て、同じなら中身を比べる。
-    fn is_of(&self, chapter: &Chapter) -> bool {
+    fn is_of(&self, chapter: &ChapterPart) -> bool {
         if self.xhtml_len != chapter.xhtml.len() {
             return false;
         }
@@ -78,7 +78,7 @@ impl Source {
     }
 
     /// `chapter` の項目のうち、読みの結果でない分の見積もり。写しを作る前に分かる。
-    fn bytes(chapter: &Chapter) -> usize {
+    fn bytes(chapter: &ChapterPart) -> usize {
         chapter.xhtml.len() + chapter.href.len() + ENTRY_BYTES
     }
 }
@@ -87,7 +87,7 @@ impl Source {
 #[derive(Clone)]
 struct Entry {
     source: Arc<Source>,
-    text: Option<Arc<String>>,
+    text: Option<Arc<str>>,
     map: Option<Arc<ChapterMap>>,
     bytes: usize,
     used: u64,
@@ -185,7 +185,7 @@ impl ChapterCache {
     }
 
     /// `index` の章の、今の章と中身が同じ項目。比べる間は鍵を持たない。
-    fn get(&self, index: usize, chapter: &Chapter) -> Option<Entry> {
+    fn get(&self, index: usize, chapter: &ChapterPart) -> Option<Entry> {
         let entry = {
             let mut entries = self.lock();
             entries.clock += 1;
@@ -201,16 +201,16 @@ impl ChapterCache {
     pub(crate) fn text(
         &self,
         index: usize,
-        chapter: &Chapter,
+        chapter: &ChapterPart,
         admit: Admit,
         read: impl FnOnce() -> String,
-    ) -> Arc<String> {
+    ) -> Arc<str> {
         let known = self.get(index, chapter);
         if let Some(text) = known.as_ref().and_then(|entry| entry.text.clone()) {
             return text;
         }
-        let text = Arc::new(read());
-        let bytes = Source::bytes(chapter) + text.capacity();
+        let text: Arc<str> = Arc::from(read());
+        let bytes = Source::bytes(chapter) + text.len();
         // 持てないと分かれば、章の写しを作らない。
         if bytes > LIMITS.largest
             || (admit == Admit::IfRoom && !self.lock().has_room(index, bytes, LIMITS))
@@ -232,8 +232,8 @@ impl ChapterCache {
     pub(crate) fn map(
         &self,
         index: usize,
-        chapter: &Chapter,
-        build: impl FnOnce(Option<Arc<Source>>, Option<Arc<String>>) -> Result<ChapterMap>,
+        chapter: &ChapterPart,
+        build: impl FnOnce(Option<Arc<Source>>, Option<Arc<str>>) -> Result<ChapterMap>,
     ) -> Result<Arc<ChapterMap>> {
         let known = self.get(index, chapter);
         if let Some(map) = known.as_ref().and_then(|entry| entry.map.clone()) {
@@ -261,7 +261,7 @@ impl ChapterCache {
 
 impl Book {
     /// `chapter_plain_text` と同じ本文を、覚えを通して得る。章が無ければ `None`。
-    pub(crate) fn cached_text(&self, index: usize, admit: Admit) -> Option<Arc<String>> {
+    pub(crate) fn cached_text(&self, index: usize, admit: Admit) -> Option<Arc<str>> {
         let chapter = self.chapters.get(index)?;
         Some(self.chapter_cache().text(index, chapter, admit, || {
             crate::book::chapter_plain_text(chapter)
@@ -336,8 +336,8 @@ mod tests {
         assert_eq!(held(&entries), [2]);
     }
 
-    fn chapter(number: usize, body: &str) -> Chapter {
-        Chapter {
+    fn chapter(number: usize, body: &str) -> ChapterPart {
+        ChapterPart {
             href: format!("{number}.xhtml"),
             xhtml: format!("<html><head></head><body>{body}</body></html>"),
             spine_index: number,
@@ -345,7 +345,7 @@ mod tests {
         }
     }
 
-    fn book_of(chapters: Vec<Chapter>) -> Book {
+    fn book_of(chapters: Vec<ChapterPart>) -> Book {
         Inner {
             chapters,
             ..Default::default()
@@ -412,7 +412,7 @@ mod tests {
             .xhtml
             .replace_range(from..from + "朝".len(), "夜");
         assert_eq!(book.chapters[0].xhtml.as_ptr(), at);
-        assert_eq!(*text(&book), "夜の海辺");
+        assert_eq!(&*text(&book), "夜の海辺");
         assert_reads_as_a_fresh_copy(&book, 0);
         let after = book.cfi_for_position(BookPosition::new(0, CharOffset::new(3)));
         assert_ne!(before, after, "the CFI asserts the new text");

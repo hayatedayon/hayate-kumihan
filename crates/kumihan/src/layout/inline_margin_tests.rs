@@ -1,6 +1,6 @@
 //! 行の方向の `margin` と `padding`（物理の辺と論理の辺、右から左の章、入れ子）。
 
-use crate::book::Chapter;
+use crate::book::ChapterPart;
 use crate::display::DisplayItem;
 use crate::{Engine, LayoutSettings};
 
@@ -8,7 +8,7 @@ use crate::{Engine, LayoutSettings};
 fn lines(body: &str, css: &str, vertical: bool) -> Vec<(f32, f32)> {
     let book = crate::book::Inner {
         vertical,
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -184,7 +184,7 @@ fn picture(css: &str, vertical: bool, rtl: bool) -> (f32, f32, f32, f32) {
     let dir = if rtl { " dir=\"rtl\"" } else { "" };
     let mut book = crate::book::Inner {
         vertical,
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: format!("<html{dir}><body><p><img src=\"a.png\"/></p></body></html>"),
             linear: true,

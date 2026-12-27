@@ -1,6 +1,6 @@
 //! 段組みの段の間の線（`column-rule`）。
 
-use crate::book::Chapter;
+use crate::book::ChapterPart;
 use crate::book::Inner;
 use crate::display::DisplayItem;
 use crate::{Engine, LayoutSettings};
@@ -9,7 +9,7 @@ use crate::{Engine, LayoutSettings};
 fn red_rects(body: &str, css: &str, vertical: bool) -> Vec<(f32, f32)> {
     let book = Inner {
         vertical,
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,

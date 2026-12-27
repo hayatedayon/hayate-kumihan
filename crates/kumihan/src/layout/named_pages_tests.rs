@@ -1,14 +1,14 @@
 //! 名前付きの `@page` と `:first`・`:left`・`:right`。
 
 use crate::book::Inner;
-use crate::book::{Book, Chapter, PageProgressionDirection};
+use crate::book::{Book, ChapterPart, PageProgressionDirection};
 use crate::display::{DisplayItem, Page, Rect};
 use crate::{BookPosition, CharOffset, Engine, LayoutSettings, PageSide, ScrollMode, WritingMode};
 
 /// 600×900 のページ、余白の指定なし（本に `@page` が無ければ 45）、字は 21px。
 fn book_and_engine(css: &str, body: &str) -> (Book, Engine, LayoutSettings) {
     let book = Inner {
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,

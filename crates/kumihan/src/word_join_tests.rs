@@ -1,6 +1,6 @@
 //! 分かち書きする文字の語と、`word-break: keep-all` の字の並びが、行の途中で切れないことのテスト。
 
-use crate::book::Chapter;
+use crate::book::ChapterPart;
 use crate::book::Inner;
 use crate::display::{DisplayItem, GlyphPlacement, Page};
 use crate::{BookSession, Engine, Hyphenation, LayoutSettings};
@@ -22,7 +22,7 @@ fn engine() -> Engine {
 /// 字 21 px、行の長さ `width` px で組んだ、全部のページ。
 fn pages(body: &str, css: &str, vertical: bool, width: f32) -> Vec<Page> {
     let book = Inner {
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -642,7 +642,7 @@ fn keep_all_stays_across_soft_hyphens_when_hyphens_are_none() {
 /// 横書きの本文 1 つ分の組版。幅と設定を変えて何度も組む。
 fn session(body: &str, css: &str) -> BookSession {
     let book = Inner {
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html lang=\"en\"><body>{body}</body></html>"),
             linear: true,

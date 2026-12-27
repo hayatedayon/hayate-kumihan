@@ -108,7 +108,7 @@ pub fn can_choose_fixed_view(book: &Book) -> bool {
     if book.fixed_pages().is_empty() {
         return false;
     }
-    book.chapter_refs().all(|chapter| {
+    book.chapters().all(|chapter| {
         book.fixed_pages()
             .iter()
             .any(|page| page.chapter_index == Some(chapter.index()))
@@ -628,10 +628,10 @@ fn stretches_image(
 ) -> bool {
     #[cfg(test)]
     STRETCH_CHECKS.with(|n| n.set(n.get() + 1));
-    let Some(chapter) = page.chapter_index.and_then(|i| book.chapter_ref(i)) else {
+    let Some(chapter) = page.chapter_index.and_then(|i| book.chapter(i)) else {
         return false;
     };
-    let Ok(xhtml) = chapter.xhtml() else {
+    let Ok(xhtml) = chapter.xhtml_str() else {
         return false;
     };
     match crate::epub::page_image_element(xhtml) {
@@ -671,10 +671,10 @@ fn image_rendering_of(
     scheme: crate::ColorScheme,
     style: &std::cell::OnceCell<Option<ComputedStyle>>,
 ) -> ImageRendering {
-    let Some(chapter) = page.chapter_index.and_then(|i| book.chapter_ref(i)) else {
+    let Some(chapter) = page.chapter_index.and_then(|i| book.chapter(i)) else {
         return ImageRendering::Auto;
     };
-    let Ok(xhtml) = chapter.xhtml() else {
+    let Ok(xhtml) = chapter.xhtml_str() else {
         return ImageRendering::Auto;
     };
     let css = chapter.css().ok().flatten();
@@ -877,11 +877,11 @@ fn fixed_page_image_alt(
     href: &str,
     reads: &mut ReadNotes,
 ) -> String {
-    let Some(chapter) = page.chapter_index.and_then(|index| book.chapter_ref(index)) else {
+    let Some(chapter) = page.chapter_index.and_then(|index| book.chapter(index)) else {
         return String::new();
     };
     // 読めない章は、代わりの文を持たない。
-    let Some(xhtml) = reads.take(chapter.xhtml().map(Some)) else {
+    let Some(xhtml) = reads.take(chapter.xhtml_str().map(Some)) else {
         return String::new();
     };
     let parsed = parse_chapter_without_relations(xhtml, chapter.href());
@@ -907,9 +907,9 @@ thread_local! {
 mod tests {
     use super::*;
     use crate::book::{BookParts, ChapterPart};
-    use crate::book::{Chapter, FixedLayoutImage, PageProgressionDirection, PageSpreadSide};
+    use crate::book::{FixedLayoutImage, PageProgressionDirection, PageSpreadSide};
 
-    fn chapter(href: &str, body: &str) -> Chapter {
+    fn chapter(href: &str, body: &str) -> ChapterPart {
         ChapterPart {
             href: href.to_string(),
             xhtml: format!("<html><body>{body}</body></html>"),

@@ -5,8 +5,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hayate_kumihan::book::chapter_plain_text;
-use hayate_kumihan::Book;
+use hayate_kumihan::BookBuilder;
 
 // No `unsafe` was added to the library itself: the `unsafe impl` below is a
 // test-only allocator that counts allocated bytes, and a test binary is not
@@ -55,10 +54,21 @@ static ALLOCATOR: Counting = Counting;
 /// 章の本文を読む間に確保が増えた最大のバイト数が、章の長さの何倍か。
 fn peak_per_input_byte(tags: &str, count: usize) -> f64 {
     let html = format!("<html><body>{}</body></html>", tags.repeat(count));
-    let book = Book::from_html(&html, "c.xhtml").expect("the chapter opens");
+    // 本は読んだ章の字を、章の写しと一緒に覚える。測るのは読みの間の確保なので、先に別の章で
+    // 覚えをいっぱいにして、測る章が覚えに残らないようにする。
+    let filler = format!(
+        "<html><body><!--{}--></body></html>",
+        "x".repeat((16 << 20) - 1000)
+    );
+    let book = BookBuilder::new()
+        .chapter_html("filler.xhtml", filler)
+        .chapter_html("c.xhtml", html.clone())
+        .build()
+        .expect("the book is built");
+    book.chapter(0).unwrap().plain_text().unwrap();
     let before = CURRENT.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
-    let plain = chapter_plain_text(&book.chapters()[0]);
+    let plain = book.chapter(1).unwrap().plain_text().unwrap();
     let growth = PEAK.load(Ordering::Relaxed).saturating_sub(before);
     drop(plain);
     growth as f64 / html.len() as f64

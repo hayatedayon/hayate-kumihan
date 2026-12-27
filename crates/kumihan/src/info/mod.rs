@@ -132,12 +132,11 @@ impl BookNavigation {
                 .collect()
         } else {
             book.chapters()
-                .iter()
                 .map(|chapter| ChapterInfo {
-                    href: chapter.href.clone(),
-                    linear: chapter.linear,
-                    spine_index: chapter.spine_index,
-                    idref: chapter.idref.clone(),
+                    href: chapter.href().to_string(),
+                    linear: chapter.linear(),
+                    spine_index: chapter.spine_index(),
+                    idref: chapter.idref().map(str::to_string),
                 })
                 .collect()
         };

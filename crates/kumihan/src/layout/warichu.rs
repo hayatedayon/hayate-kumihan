@@ -333,9 +333,10 @@ pub(super) fn rows(content: &[Item], split: usize, outer: Outer) -> [(Line, f32)
 
 #[cfg(test)]
 mod tests {
+    use crate::book::ChapterPart;
     use crate::book::Inner;
     use crate::display::{DisplayItem, GlyphPlacement, Page};
-    use crate::{Chapter, Engine, LayoutSettings, WritingMode};
+    use crate::{Engine, LayoutSettings, WritingMode};
 
     const SERIF: &[u8] = include_bytes!("../../tests/fonts/HayateTestSerif.ttf");
 
@@ -347,7 +348,7 @@ mod tests {
             .build();
         engine.load_user_font_bytes(SERIF).unwrap();
         let book = Inner {
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
                 xhtml: format!("<html><body><p>{body}</p></body></html>"),
                 linear: true,
@@ -707,7 +708,7 @@ mod tests {
         let mut engine = Engine::builder().system_fonts(false).build();
         engine.load_user_font_bytes(SERIF).unwrap();
         let book = Inner {
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
                 xhtml: format!("<html><body><p>{body}</p></body></html>"),
                 linear: true,

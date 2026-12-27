@@ -26,14 +26,7 @@ pub struct OverlayPosition {
     pub clip_elapsed_ms: u64,
 }
 
-/// Where playback is at `time_ms` in the overlay attached to
-/// `chapter_index`: the clip whose [begin, end) contains the
-/// time (a clip without an explicit end runs to the next
-/// clip's begin or the overlay duration). Times before the
-/// first clip resolve to the first clip; times past the end
-/// resolve to the last clip. `None` when the chapter has no
-/// overlay or the overlay has no clips.
-pub fn overlay_position_at(
+pub(crate) fn overlay_position_at(
     book: &Book,
     chapter_index: usize,
     time_ms: u64,
@@ -113,13 +106,25 @@ pub fn overlay_total_duration_ms(book: &Book) -> u64 {
         .sum()
 }
 
+impl<'a> crate::book::Chapter<'a> {
+    /// Where playback is at `time_ms` in the overlay attached to the chapter:
+    /// the clip whose [begin, end) contains the time (a clip without an explicit
+    /// end runs to the next clip's begin or the overlay duration). Times before
+    /// the first clip resolve to the first clip; times past the end resolve to
+    /// the last clip. `None` when the chapter has no overlay or the overlay has
+    /// no clips.
+    pub fn overlay_position_at(self, time_ms: u64) -> Option<OverlayPosition> {
+        overlay_position_at(self.book, self.index, time_ms)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::book::{BookParts, ChapterPart};
-    use crate::book::{Chapter, MediaOverlay, OverlayClip, TocEntry};
+    use crate::book::{MediaOverlay, OverlayClip, TocEntry};
 
-    fn chapter(href: &str, body: &str) -> Chapter {
+    fn chapter(href: &str, body: &str) -> ChapterPart {
         ChapterPart {
             href: href.to_string(),
             xhtml: format!("<html><body>{body}</body></html>"),
