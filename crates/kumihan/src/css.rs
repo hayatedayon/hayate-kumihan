@@ -10501,11 +10501,11 @@ pub fn format_counter(style: &CounterStyle, value: i64) -> String {
     }
 }
 
-/// Parse `counter-reset` / `counter-increment` / `counter-set`
-/// value: `name [integer] ...` or `none`.
 /// 1 つの宣言で当てる counter の数の上限。
 pub(crate) const MAX_COUNTERS_PER_DECLARATION: usize = 64;
 
+/// Parse `counter-reset` / `counter-increment` / `counter-set`
+/// value: `name [integer] ...` or `none`.
 fn parse_counter_list(v: &str, default: i32) -> Vec<(String, i32)> {
     let v = v.trim();
     if v.eq_ignore_ascii_case("none") || v.is_empty() {

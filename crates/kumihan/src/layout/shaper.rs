@@ -846,6 +846,7 @@ impl Shaper<'_> {
                 FamilyChoice::Monospace => {
                     Some(self.generic_name(GenericFamily::Monospace, Family::Monospace))
                 }
+                // 式の外の `math` は入っていない家族と同じなので、ここへは来ない。
                 FamilyChoice::Body
                 | FamilyChoice::Cursive
                 | FamilyChoice::Fantasy
