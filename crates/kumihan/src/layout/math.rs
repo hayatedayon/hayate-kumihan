@@ -1574,8 +1574,11 @@ pub(super) struct MathRect {
     pub(super) color: [u8; 4],
 }
 
-/// 行は式の基線を字の枠の下端の 0.2em 上に置く。その残りの、字の枠の上端からの比。
-const LINE_ASCENT: f32 = 0.8;
+/// 行は式の基線を字の枠の下端の、この比（em）だけ上に置く。
+pub(super) const LINE_DESCENT: f32 = 0.2;
+
+/// 字の枠の上端から式の基線までの比。
+const LINE_ASCENT: f32 = 1.0 - LINE_DESCENT;
 
 /// 縦に伸ばした字形。`glyphs` の 2 つ目は、墨の上端を 0 とした字の枠の上端。
 struct Tall {

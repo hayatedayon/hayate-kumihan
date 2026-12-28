@@ -877,7 +877,9 @@ pub enum GenericFamily {
     /// `fantasy`.
     Fantasy,
     /// `math`: the font of formulas. Text outside formulas treats it as a
-    /// family that is not installed.
+    /// family that is not installed. `math` written in
+    /// [`LayoutSettings::font_family`] is not this generic; it is read as the
+    /// name of a family.
     Math,
 }
 

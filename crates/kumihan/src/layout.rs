@@ -14281,7 +14281,7 @@ fn line_bottom(line: &Line, advance: f32) -> f32 {
 
 /// 式の基準線の、行の上の端からの位置。`bottom` は [`line_bottom`]。
 fn math_baseline(bottom: f32, baseline_size: f32) -> f32 {
-    bottom - baseline_size * 0.2
+    bottom - baseline_size * math::LINE_DESCENT
 }
 
 thread_local! {
@@ -16029,7 +16029,7 @@ fn room_below(line: &Line, next: Option<(&Line, f32)>) -> f32 {
                 baseline_size,
                 ascent,
                 ..
-            } => baseline_size * 0.2 + ascent + extra.lift,
+            } => baseline_size * math::LINE_DESCENT + ascent + extra.lift,
             _ => 0.0,
         })
         .fold(size, f32::max);
