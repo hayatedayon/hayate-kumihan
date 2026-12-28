@@ -562,6 +562,21 @@ fn a_word_longer_than_the_line_starts_beside_its_list_marker() {
     }
 }
 
+/// 生成した字が行をほぼ埋めていて、語の頭の 1 字も入らないときは、語を次の行へ送る。
+#[test]
+fn a_long_word_after_a_full_line_of_generated_text_stays_inside_the_line() {
+    let css = "p::before { content: \"ああああああああああ\" }";
+    let word = "abcdefghijklmnopqrstuvwxyz".repeat(3);
+    for width in [201.0, 203.0, 205.0] {
+        let got = lines(&format!("<p>{word}</p>"), css, false, width);
+        for (at, line) in got.iter().enumerate() {
+            let right = line.iter().map(|g| g.x + g.cell_w).fold(0.0, f32::max);
+            // 版面は左の余白 40 から幅 `width`。
+            assert!(right <= 40.5 + width, "幅 {width} の {at} 行目: {right}");
+        }
+    }
+}
+
 /// 大文字にする指定で字が変わり、字の数が増えた後ろでも、まとまりの途中では折らない。
 #[test]
 fn text_transform_keeps_clusters_together() {

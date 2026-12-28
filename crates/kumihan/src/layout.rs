@@ -13315,6 +13315,14 @@ fn word_fit(glyphs: &[Glyph], room: f32) -> usize {
     fit
 }
 
+/// 語の頭の 1 まとまりの幅。
+fn first_cluster_width(glyphs: &[Glyph]) -> f32 {
+    glyphs[..word_fit(glyphs, 0.0)]
+        .iter()
+        .map(|g| g.advance)
+        .sum()
+}
+
 /// 行に入らない語の、まだ行に置いていない残り。行の長さは行ごとに違う（回り込みの横など）ので、
 /// 行を作るたびに `room` に入る分だけを切り出す。写すのは切り出した分だけで、残りの長さによらない。
 #[derive(Clone)]
@@ -14172,11 +14180,16 @@ impl<'a> LineBreaker<'a> {
             if !self.nowrap && adv > max_len {
                 if let Item::Sideways(glyphs, _) = item {
                     // 行頭の印の後ろは、行の頭と同じに扱う。そうしないと、印だけの行ができる。
+                    // ただし、生成した字などが行をほぼ埋めていて語の頭の 1 まとまりも入らない
+                    // ときは、語を次の行へ送る。欄の中の、本文の最初の字と離さない印は別。
+                    let room = max_len - used;
                     if line
                         .iter()
                         .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)) || is_list_marker(i))
+                        && (!line.iter().any(is_list_marker)
+                            || glyphs.first().is_some_and(|g| g.joined)
+                            || first_cluster_width(glyphs) <= room)
                     {
-                        let room = max_len - used;
                         if word_fit(glyphs, room) < glyphs.len() {
                             let mut word = LongWord {
                                 glyphs: glyphs.as_slice().into(),
