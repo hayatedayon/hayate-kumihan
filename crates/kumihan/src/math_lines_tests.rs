@@ -1907,11 +1907,18 @@ fn a_formula_grows_its_fences_and_operators_with_the_glyphs_of_the_font() {
     let gap = x(&two, '3') - x(&two, '(');
     assert!(gap > x(&small, ')') - x(&small, '('), "{two:?} {small:?}");
 
-    let face = ttf_parser::Face::parse(TABLE, 0).unwrap();
-    let base = face.glyph_index('∑').unwrap().0;
+    let base = test_glyph(TABLE, '∑');
     let sum = laid("<mo>∑</mo>");
     assert_eq!(count(&sum, '∑'), 1);
     assert_ne!(ids(&sum, '∑'), vec![base], "{sum:?}");
+}
+
+/// 字体の cmap が `c` に当てる字形。
+fn test_glyph(data: &[u8], c: char) -> u16 {
+    use read_fonts::TableProvider as _;
+    let font = read_fonts::FontRef::from_index(data, 0).unwrap();
+    let id = font.cmap().unwrap().map_codepoint(c).unwrap();
+    u16::try_from(id.to_u32()).unwrap()
 }
 
 /// 添字は字体の添字向けの字形を使い、斜体の補正と角の寄せで基の右からずらす。
@@ -1953,8 +1960,7 @@ fn a_formula_places_scripts_with_the_corrections_of_the_font() {
     // 補正 0.1em と寄せ -0.05em の分だけ、`a` の上付きは `b` より右。
     let more = step(a, twos[0]) - step(b, twos[1]);
     assert!((more - a.font_size() * 0.05).abs() < 0.05, "{more}");
-    let face = ttf_parser::Face::parse(TABLE, 0).unwrap();
-    let plain = face.glyph_index('2').unwrap().0;
+    let plain = test_glyph(TABLE, '2');
     assert_eq!(twos[2].glyph_id, plain);
     assert_ne!(twos[0].glyph_id, plain);
 }

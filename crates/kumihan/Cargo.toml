@@ -68,10 +68,10 @@ serde = ["dep:serde"]
 zip = { workspace = true, optional = true }
 quick-xml = { workspace = true, optional = true }
 fontdb.workspace = true
-ttf-parser.workspace = true
 sys-locale.workspace = true
 swash.workspace = true
 skrifa.workspace = true
+read-fonts.workspace = true
 unicode-script.workspace = true
 harfrust.workspace = true
 unicode-linebreak.workspace = true
