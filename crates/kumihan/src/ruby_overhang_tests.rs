@@ -151,16 +151,18 @@ fn ruby_overhang_none_keeps_the_reading_off_kana() {
     });
 }
 
+/// 2 つ目の読みは、テスト用の字体で組まれる字にする。前進幅が全角より短い字が別の字体で
+/// 組まれると、等間隔に置いた字の枠が、隣の読みの側へ少し出る。
 #[test]
 fn neighbouring_long_readings_do_not_overlap() {
     both(|v| {
         let gs = glyphs(
-            "<p><ruby>漢<rt>さしすせそ</rt></ruby><ruby>字<rt>なにぬねの</rt></ruby></p>",
+            "<p><ruby>漢<rt>さしすせそ</rt></ruby><ruby>字<rt>なにぬねは</rt></ruby></p>",
             "",
             v,
         );
         let (_, first_end) = reading_extent(&gs, "さしすせそ", v);
-        let (second_start, _) = reading_extent(&gs, "なにぬねの", v);
+        let (second_start, _) = reading_extent(&gs, "なにぬねは", v);
         assert!(
             first_end <= second_start + 0.01,
             "{first_end} > {second_start} (vertical={v})"
