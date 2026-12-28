@@ -38,6 +38,29 @@ pub(crate) fn trace_origins(xhtml: &str, chapter_href: &str) -> (String, Vec<Ori
     (parsed.plain_text, runs)
 }
 
+/// 塊を作らない読み（[`trace_origins`] の設定）。`traced` で出どころも控える。
+#[cfg(test)]
+pub(crate) fn parse_chapter_light(xhtml: &str, chapter_href: &str, traced: bool) -> ParsedChapter {
+    let mut runs = Vec::new();
+    parse_chapter_traced(
+        xhtml,
+        chapter_href,
+        ParseChapterOpts {
+            relations: None,
+            build_plain_text: true,
+            build_semantics: false,
+            build_blocks: false,
+            mark_headings: false,
+            keep_blocks: false,
+            media: None,
+            mark_empty: false,
+            number_elements: false,
+            all_attrs: false,
+        },
+        traced.then_some(&mut runs),
+    )
+}
+
 pub(crate) fn plain_text_of_markup(xhtml: &str, href: &str) -> String {
     plain_text_of_markup_limited(xhtml, href, None)
 }
@@ -250,6 +273,7 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
             anchors: HashMap::new(),
             semantics: Vec::new(),
             headings: Vec::new(),
+            objects: Vec::new(),
         },
         || {
             parse_chapter_inner(
@@ -340,6 +364,7 @@ pub(crate) fn parse_chapter_without_relations(xhtml: &str, chapter_href: &str) -
             anchors: HashMap::new(),
             semantics: Vec::new(),
             headings: Vec::new(),
+            objects: Vec::new(),
         },
         || parse_chapter_to_report(xhtml, chapter_href),
     )

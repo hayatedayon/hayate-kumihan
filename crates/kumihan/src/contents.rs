@@ -108,7 +108,7 @@ pub fn toc_entry_index_at(book: &Book, position: BookPosition) -> Option<usize> 
             continue;
         };
         let entry_offset = entry.char_offset.unwrap_or(CharOffset::new(0));
-        if BookPosition::new(entry_chapter, entry_offset) <= position {
+        if BookPosition::new(entry_chapter, entry_offset) <= position.text() {
             best = Some(i);
         }
     }

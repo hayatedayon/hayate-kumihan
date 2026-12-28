@@ -2,6 +2,7 @@
 
 use crate::book::Book;
 use crate::display::Page;
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::ops::{Add, AddAssign};
@@ -215,6 +216,7 @@ impl ChapterRange {
         BookPosition {
             chapter_index: self.chapter_index,
             char_offset: self.range.start,
+            object_index: None,
         }
     }
 
@@ -223,6 +225,7 @@ impl ChapterRange {
         BookPosition {
             chapter_index: self.chapter_index,
             char_offset: self.range.end,
+            object_index: None,
         }
     }
 
@@ -281,8 +284,11 @@ pub struct BookRange {
 }
 
 impl BookRange {
-    /// The stretch between `a` and `b`, given in either order.
+    /// The stretch between `a` and `b`, given in either order. A range is a
+    /// stretch of text, so the object index of either position is dropped
+    /// ([`BookPosition::text`]).
     pub fn new(a: BookPosition, b: BookPosition) -> Self {
+        let (a, b) = (a.text(), b.text());
         Self {
             start: a.min(b),
             end: a.max(b),
@@ -347,8 +353,9 @@ impl BookRange {
 }
 
 impl From<BookPosition> for BookRange {
-    /// The empty range at `position`.
+    /// The empty range at `position`, without its object index.
     fn from(position: BookPosition) -> Self {
+        let position = position.text();
         Self {
             start: position,
             end: position,
@@ -377,7 +384,10 @@ impl From<ChapterRange> for BookRange {
 /// changes. The shapes may change between versions of the library, and what an
 /// older version saved can still be read by a newer one: where a value cannot
 /// be read as it is, the version that changes the shape also gives a way to
-/// convert it. Settings as a whole have their own number,
+/// convert it. Version 2 added `object_index` to [`BookPosition`]; what
+/// version 1 wrote in a self-describing format such as JSON is read as it is
+/// (see [`BookPosition`] for the other formats). Settings as a whole have
+/// their own number,
 /// [`LayoutSettings::FORMAT`](crate::LayoutSettings::FORMAT).
 ///
 /// These values are small and often many, so an application that saves them by
@@ -397,10 +407,11 @@ impl From<ChapterRange> for BookRange {
 /// # }
 /// # let _ = (position, VALUE_FORMAT);
 /// ```
-pub const VALUE_FORMAT: u32 = 1;
+pub const VALUE_FORMAT: u32 = 2;
 
-/// A position in a book: a chapter and a character offset in that
-/// chapter's plain text.
+/// A position in a book: a chapter, a character offset in that chapter's
+/// plain text, and, for a picture or another object that has no characters,
+/// which object at that offset.
 ///
 /// It does not depend on font size, margin or page size, so it survives a
 /// new layout: capture it from a page with [`BookPosition::at_page`] before
@@ -408,14 +419,23 @@ pub const VALUE_FORMAT: u32 = 1;
 /// layout with [`BookPosition::page_in`]. It is also what an EPUB CFI is
 /// resolved to and made from.
 ///
-/// Positions are ordered by chapter first and by offset second, which is
-/// reading order.
+/// Positions are ordered by chapter first, by offset second and by
+/// [`object_index`](Self::object_index) third, which is reading order: the
+/// objects at an offset come before the text there. So a position with an
+/// object index is not equal to the text position at the same offset; compare
+/// [`text`](Self::text) of both when only the place in the text matters.
 ///
 /// # Saving positions
 ///
 /// With the `serde` feature a position is written as
-/// `{"chapter":3,"offset":123}`, and [`VALUE_FORMAT`](crate::VALUE_FORMAT)
-/// tells the version of that shape. The offset counts characters of the text as
+/// `{"chapter":3,"offset":123}`, with `"object":0` added when there is an
+/// object index, and [`VALUE_FORMAT`](crate::VALUE_FORMAT) tells the version
+/// of that shape. A format that does not write the names of the fields
+/// (`is_human_readable` is false) always holds all three, so a position that
+/// version 0.1 saved in such a format cannot be read: read it with 0.1 and
+/// write it as JSON, or make it again with [`BookPosition::new`] from the
+/// chapter index and the offset. An older version that reads a position with
+/// an object index from JSON drops the index. The offset counts characters of the text as
 /// this library reads it, so the same number may point at another character
 /// after the way of reading a book changes. For a bookmark or a note that is
 /// kept for a long time, save an EPUB CFI
@@ -431,8 +451,8 @@ pub const VALUE_FORMAT: u32 = 1;
 /// - A place that may have no target is an `Option<BookPosition>`.
 /// - The `u32` and `u16` fields of a glyph are sizes, kept small on purpose,
 ///   and are the only exception.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 #[non_exhaustive]
 pub struct BookPosition {
     /// Index of the chapter in the book.
@@ -441,6 +461,51 @@ pub struct BookPosition {
     /// Character offset in the chapter's plain text.
     #[cfg_attr(feature = "serde", serde(rename = "offset"))]
     pub char_offset: CharOffset,
+    /// `None` for the text at [`char_offset`](Self::char_offset).
+    /// `Some(k)` for the k-th object at that offset, counted from 0 in the
+    /// order of the chapter's markup: a picture (`img`, `image`, `svg`), a
+    /// rule (`hr`) or embedded content (`video`, `audio`, `object`, `embed`,
+    /// `iframe`, `canvas`), whether it is shown or not.
+    #[cfg_attr(feature = "serde", serde(rename = "object", default))]
+    pub object_index: Option<u32>,
+}
+
+impl Ord for BookPosition {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let text = |p: &Self| (p.chapter_index, p.char_offset);
+        text(self)
+            .cmp(&text(other))
+            .then_with(|| match (self.object_index, other.object_index) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                // The objects at an offset come before its text.
+                (a, b) => a.is_none().cmp(&b.is_none()),
+            })
+    }
+}
+
+impl PartialOrd for BookPosition {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for BookPosition {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        // A format without field names reads the fields by their order.
+        let write_object = self.object_index.is_some() || !serializer.is_human_readable();
+        let fields = 2 + usize::from(write_object);
+        let mut out = serializer.serialize_struct("BookPosition", fields)?;
+        out.serialize_field("chapter", &self.chapter_index)?;
+        out.serialize_field("offset", &self.char_offset)?;
+        if write_object {
+            out.serialize_field("object", &self.object_index)?;
+        } else {
+            out.skip_field("object")?;
+        }
+        out.end()
+    }
 }
 
 impl BookPosition {
@@ -455,6 +520,24 @@ impl BookPosition {
         Self {
             chapter_index,
             char_offset,
+            object_index: None,
+        }
+    }
+
+    /// The position of the `index`-th object at this offset
+    /// ([`object_index`](Self::object_index)).
+    pub const fn with_object(self, index: u32) -> Self {
+        Self {
+            object_index: Some(index),
+            ..self
+        }
+    }
+
+    /// The same place in the text, without the object index.
+    pub const fn text(self) -> Self {
+        Self {
+            object_index: None,
+            ..self
         }
     }
 
@@ -463,6 +546,7 @@ impl BookPosition {
         pages.get(page_index).map(|page| Self {
             chapter_index: page.chapter_index,
             char_offset: page.char_start,
+            object_index: None,
         })
     }
 

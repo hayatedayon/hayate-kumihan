@@ -2744,7 +2744,8 @@ mod tests {
                 resolve_cfi(&book, expected),
                 Some(BookPosition {
                     chapter_index: chapter,
-                    char_offset: CharOffset::new(offset)
+                    char_offset: CharOffset::new(offset),
+                    object_index: None,
                 }),
                 "{expected}"
             );
@@ -2760,7 +2761,8 @@ mod tests {
             resolve_cfi(&book, "epubcfi(/6/2[a]!/4/6/1:3)"),
             Some(BookPosition {
                 chapter_index: 0,
-                char_offset: CharOffset::new(7)
+                char_offset: CharOffset::new(7),
+                object_index: None,
             })
         );
         for old in [
@@ -2793,7 +2795,8 @@ mod tests {
             resolve_cfi(&book, &cfi),
             Some(BookPosition {
                 chapter_index: 0,
-                char_offset: CharOffset::new(offset)
+                char_offset: CharOffset::new(offset),
+                object_index: None,
             })
         );
         // Drifted numeric offset: the assertion relocates to
@@ -2805,7 +2808,8 @@ mod tests {
             resolve_cfi(&book, &drifted),
             Some(BookPosition {
                 chapter_index: 0,
-                char_offset: CharOffset::new(offset)
+                char_offset: CharOffset::new(offset),
+                object_index: None,
             }),
             "drifted {drifted}"
         );
@@ -2824,7 +2828,8 @@ mod tests {
                     resolved,
                     BookPosition {
                         chapter_index: ci,
-                        char_offset: CharOffset::new(offset)
+                        char_offset: CharOffset::new(offset),
+                        object_index: None,
                     },
                     "offset {offset} cfi {cfi} plain {plain:?}"
                 );
@@ -2877,10 +2882,12 @@ mod tests {
             BookPosition {
                 chapter_index: 0,
                 char_offset: CharOffset::new(sea),
+                object_index: None,
             },
             BookPosition {
                 chapter_index: 0,
                 char_offset: CharOffset::new(sea + 3),
+                object_index: None,
             },
         );
         let cfi = cfi_for_range(&book, range.start(), range.end()).unwrap();
@@ -2890,10 +2897,12 @@ mod tests {
             BookPosition {
                 chapter_index: 0,
                 char_offset: CharOffset::new(sea),
+                object_index: None,
             },
             BookPosition {
                 chapter_index: 1,
                 char_offset: CharOffset::new(3),
+                object_index: None,
             },
         );
         let cfi = cfi_for_range(&book, cross.start(), cross.end()).unwrap();
@@ -2985,6 +2994,7 @@ mod tests {
         BookPosition {
             chapter_index,
             char_offset: CharOffset::new(char_offset),
+            object_index: None,
         }
     }
 

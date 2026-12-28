@@ -687,6 +687,19 @@ pub struct ParsedChapter {
     pub semantics: Vec<SemanticEntry>,
     /// 見出しの開きタグのバイト位置と、最初の見える字の文字位置（求めた読みだけ）。
     pub(crate) headings: Vec<(usize, usize)>,
+    /// 画像・罫線・埋め込みの要素の場所。原文の順で、字の位置は戻らない。塊を作る読みと
+    /// 出どころを控える読みだけが持つ。
+    #[cfg_attr(not(test), allow(dead_code, reason = "今は試験だけが読む"))]
+    pub(crate) objects: Vec<ObjectPlace>,
+}
+
+/// 章の中の 1 つの画像・罫線・埋め込みの場所。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code, reason = "今は試験だけが読む"))]
+pub(crate) struct ObjectPlace {
+    pub char_offset: usize,
+    /// 同じ字の位置にある物の中の番号（0 から）。
+    pub index: u32,
 }
 
 /// One `epub:type`-annotated element in a chapter.

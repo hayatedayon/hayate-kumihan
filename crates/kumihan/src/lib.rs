@@ -589,6 +589,8 @@ mod hidden_tests;
 #[cfg(test)]
 mod html_light_tests;
 #[cfg(test)]
+mod html_object_tests;
+#[cfg(test)]
 mod html_relations_tests;
 #[cfg(test)]
 mod html_structure_tests;
@@ -9447,10 +9449,12 @@ mod coverage_tests {
                 BookPosition {
                     chapter_index: 0,
                     char_offset: CharOffset::new(0),
+                    object_index: None,
                 },
                 BookPosition {
                     chapter_index: 0,
                     char_offset: CharOffset::new(2),
+                    object_index: None,
                 },
             )
             .chapter_ranges(&book);

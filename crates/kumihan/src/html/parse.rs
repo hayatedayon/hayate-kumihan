@@ -639,6 +639,67 @@ pub(crate) fn parse_chapter_inner(
     parse_chapter_traced(xhtml, chapter_href, opts, None)
 }
 
+/// [`BookPosition::object_index`](crate::BookPosition::object_index) が数える要素。
+/// `svg` と `math` の中は読まないので数えない。
+///
+/// 後から要素を足すと、同じ字の位置でその後ろにある物の番号がずれ、保存した位置が別の物を指す。
+fn counts_as_object(name: &str) -> bool {
+    matches!(
+        name,
+        "img"
+            | "image"
+            | "svg"
+            | "hr"
+            | "video"
+            | "audio"
+            | "object"
+            | "embed"
+            | "iframe"
+            | "canvas"
+    )
+}
+
+/// 数える要素の印を、字の位置と、その位置の中の番号にする。`moved[塊]` は、字の無い塊の中の物を
+/// 置く位置（次の字のある塊の始まり。無ければ章の終わり）。字の無い塊を残す読みと残さない読みで、
+/// 同じ位置にするため。
+fn object_places(
+    marks: &[(usize, usize)],
+    pos_at: &[Vec<usize>],
+    moved: &[Option<usize>],
+    end: usize,
+) -> Vec<ObjectPlace> {
+    // 字も項目も持たない塊の位置は前の塊の終わりになり、罫線で次の字へ送った物より手前に戻り
+    // うる。位置は原文の順に戻さない。
+    let mut offset = 0;
+    let mut index = 0u32;
+    let mut places: Vec<ObjectPlace> = Vec::with_capacity(marks.len());
+    for &(block_idx, inline_idx) in marks {
+        let found = moved
+            .get(block_idx)
+            .copied()
+            .flatten()
+            .or_else(|| {
+                let positions = pos_at.get(block_idx)?;
+                positions
+                    .get(inline_idx)
+                    .copied()
+                    .or_else(|| positions.last().copied())
+            })
+            .unwrap_or(end);
+        if places.is_empty() || found > offset {
+            offset = found.max(offset);
+            index = 0;
+        } else {
+            index = index.saturating_add(1);
+        }
+        places.push(ObjectPlace {
+            char_offset: offset,
+            index,
+        });
+    }
+    places
+}
+
 /// [`parse_chapter_inner`] と同じ読み。`trace` があれば、本文の字の出どころを本文の順に入れる。
 pub(crate) fn parse_chapter_traced(
     xhtml: &str,
@@ -725,6 +786,8 @@ pub(super) fn parse_chapter_limited(
     // Anchors as (block index, inline index) at encounter time; resolved
     // to char offsets after offsets are assigned.
     let mut anchor_marks: Vec<(String, usize, usize)> = Vec::new();
+    // 数える要素（[`counts_as_object`]）の開きタグの (塊の番号, 行内の番号)。原文の順。
+    let mut object_marks: Vec<(usize, usize)> = Vec::new();
     // 見出しの (開きタグのバイト位置, 塊の番号)。開きタグから塊が始まる。
     let mut heading_marks: Vec<(usize, usize)> = Vec::new();
     // (types, tag, id, block index, inline index)
@@ -1096,6 +1159,17 @@ pub(super) fn parse_chapter_limited(
                     anchor_marks.push((id, blocks.len(), current.len()));
                 }
             }
+        }
+
+        // 項目を作るかどうかに関係なく控えるので、番号は読み方で変わらない。
+        // 本文だけの読み（塊も出どころも作らない）は使わないので控えない。閉じない `svg` を並べた章の
+        // 読みで、場所を取らないため。
+        if !closing && (opts.build_blocks || origins.is_on()) && counts_as_object(&name) {
+            object_marks.push(if BLOCK_TAGS.contains(&&*name) {
+                (blocks.len() + usize::from(!current.is_empty()), 0)
+            } else {
+                (blocks.len(), current.len())
+            });
         }
 
         // MathML: keep the markup for typesetting, with the
@@ -1674,6 +1748,10 @@ pub(super) fn parse_chapter_limited(
                             *mark = (id, blocks.len(), 0);
                         }
                     }
+                    // 閉じタグ（`</hr>`）は印を足していないので、前の物の印を動かさない。
+                    if let Some(mark) = object_marks.last_mut().filter(|_| !closing) {
+                        *mark = (blocks.len(), 0);
+                    }
                     rule_blocks.push(blocks.len());
                     if origins.is_on() {
                         split_by_rule.push(blocks.len());
@@ -1992,6 +2070,20 @@ pub(super) fn parse_chapter_limited(
         }
     }
 
+    let mut moved = Vec::new();
+    if !object_marks.is_empty() {
+        moved.resize(blocks.len(), None);
+        let mut next_start = pos;
+        for (idx, block) in blocks.iter().enumerate().rev() {
+            if has_content(block) {
+                next_start = pos_at[idx].first().copied().unwrap_or(next_start);
+            } else {
+                moved[idx] = Some(next_start);
+            }
+        }
+    }
+    let objects = object_places(&object_marks, &pos_at, &moved, pos);
+
     let mut anchors = HashMap::new();
     for (id, block_idx, inline_idx) in anchor_marks {
         let offset = pos_at
@@ -2083,6 +2175,7 @@ pub(super) fn parse_chapter_limited(
         blocks.clear();
     }
     ParsedChapter {
+        objects,
         blocks,
         elems,
         plain_text,

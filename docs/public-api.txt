@@ -230,11 +230,13 @@ BookNavigation | struct [non_exhaustive] | {  ..private }
     .page_list:fn(self: &Self) -> &[TocEntry]
     .guide:fn(self: &Self) -> &[GuideEntry]
     .chapters:fn(self: &Self) -> &[ChapterInfo]
-BookPosition | struct [non_exhaustive] | { chapter_index: usize, char_offset: CharOffset }
+BookPosition | struct [non_exhaustive] | { chapter_index: usize, char_offset: CharOffset, object_index: Option<u32> }
     traits: Clone, Copy, Debug, Eq, From, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
     auto: Send, Sync, Unpin
     .is_detached:fn(self: &Self) -> bool
     .new:fn(chapter_index: usize, char_offset: CharOffset) -> Self
+    .with_object:fn(self: Self, index: u32) -> Self
+    .text:fn(self: Self) -> Self
     .at_page:fn(pages: &[Page], page_index: usize) -> Option<Self>
     .page_in:fn(self: &Self, pages: &[Page]) -> Option<usize>
     .page_progress_in:fn(self: &Self, pages: &[Page]) -> Option<PageProgress>
