@@ -18,6 +18,7 @@ use crate::html::{
 };
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 /// What kind of note a body is, from its `epub:type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +67,7 @@ pub struct NoteReference {
     /// Reference label as written (e.g. `※1`, `1`).
     pub label: String,
     /// Resolved link target (`archive/path.xhtml#fragment`).
-    pub href: String,
+    pub href: Arc<str>,
     /// The note body this reference points at, when found.
     pub note: Option<Footnote>,
 }
@@ -163,7 +164,7 @@ fn spot(position: BookPosition) -> (usize, usize) {
 struct RawReference {
     range: ChapterRange,
     label: String,
-    href: String,
+    href: Arc<str>,
     target_chapter: Option<usize>,
     target_offset: Option<CharOffset>,
 }
@@ -881,7 +882,7 @@ fn raw_references(book: &Book, parsed: &[ParsedChapter]) -> Vec<RawReference> {
                 if let Some(last) = refs.last_mut() {
                     // 前の段落の空の範囲は、同じ位置から始まる次の参照とまとめない。
                     if last.range.chapter_index() == ci
-                        && last.href == *href
+                        && *last.href == **href
                         && last.range.range().end() == range.start()
                         && (in_block || !last.range.is_empty())
                     {
@@ -898,7 +899,7 @@ fn raw_references(book: &Book, parsed: &[ParsedChapter]) -> Vec<RawReference> {
                 refs.push(RawReference {
                     range: ChapterRange::new(ci, range),
                     label,
-                    href: href.clone(),
+                    href: Arc::clone(href),
                     target_chapter,
                     target_offset,
                 });
@@ -995,7 +996,7 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
                     refs.push(RawReference {
                         range: ChapterRange::new(ci, range),
                         label,
-                        href: href.clone(),
+                        href: Arc::clone(href),
                         target_chapter,
                         target_offset,
                     });

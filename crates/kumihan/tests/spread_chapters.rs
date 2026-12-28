@@ -354,7 +354,7 @@ fn a_reading_gives_no_link_of_the_other_page() {
     let link_on = |c| {
         let (x, y) = center(glyph(&page, c).cell());
         page.link_at_point(x, y).map(|link| match link.target() {
-            LinkTarget::External { href } => href.as_str(),
+            LinkTarget::External { href } => &**href,
             other => panic!("外への link: {other:?}"),
         })
     };

@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::*;
 use crate::location::{CharOffset, TextRange};
@@ -16,7 +17,9 @@ pub struct InlineContext {
     pub elem: ElemId,
     /// Enclosing `<a href>`, resolved to an archive path (+ `#fragment`)
     /// for in-book targets, raw for external ones.
-    pub link: Option<String>,
+    ///
+    /// Every inline of one link shares the same string.
+    pub link: Option<Arc<str>>,
 }
 
 impl InlineContext {

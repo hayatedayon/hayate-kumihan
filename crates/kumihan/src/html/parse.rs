@@ -28,6 +28,8 @@ struct Open<'a> {
     blocks: usize,
     /// `ruby` の中の要素なら、`ruby` の積み順と、その `marks` の番号。
     ruby_mark: Option<(usize, usize)>,
+    /// `a` の要素なら、解いた行き先。中の字の並びで共有するので、初めて要るときに 1 度だけ解く。
+    link: OnceCell<Option<Arc<str>>>,
 }
 
 /// 表に行を足す。表が上限（`ElemTable::MAX_ROWS`）に届いていたら足さず、親の行をそのまま使う。
@@ -776,6 +778,7 @@ pub(super) fn parse_chapter_limited(
             inlines: 0,
             blocks: 0,
             ruby_mark: None,
+            link: OnceCell::new(),
         },
         Open {
             id: body_row,
@@ -783,6 +786,7 @@ pub(super) fn parse_chapter_limited(
             inlines: 0,
             blocks: 0,
             ruby_mark: None,
+            link: OnceCell::new(),
         },
     ];
     // `<html>` が今の根と違う値を持つたびに、開いている要素の行を作り直す。その作り直しの予算
@@ -843,11 +847,16 @@ pub(super) fn parse_chapter_limited(
         }
         let link = stack.iter().rev().find_map(|open| {
             if open.tag == "a" {
-                elems
-                    .get(open.id)
-                    .href()
-                    .map(|href| resolve_link(chapter_href, href))
-                    .filter(|href| !href.is_empty())
+                open.link
+                    .get_or_init(|| {
+                        elems
+                            .get(open.id)
+                            .href()
+                            .map(|href| resolve_link(chapter_href, href))
+                            .filter(|href| !href.is_empty())
+                            .map(Arc::from)
+                    })
+                    .clone()
             } else {
                 None
             }
@@ -1464,6 +1473,7 @@ pub(super) fn parse_chapter_limited(
                 inlines: current.len(),
                 blocks: blocks.len(),
                 ruby_mark,
+                link: OnceCell::new(),
             });
             if ruby_mark.is_some() {
                 if let Some(open) = ruby.last_mut().filter(|r| !r.in_rt) {

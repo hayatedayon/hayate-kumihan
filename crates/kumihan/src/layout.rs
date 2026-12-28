@@ -6388,7 +6388,7 @@ impl Generator<'_, '_, '_> {
         elem: &ElemRef,
         counters: &HashMap<String, Vec<i64>>,
         quotes: Quotes<'_>,
-        link: Option<&str>,
+        link: Option<&Arc<str>>,
         at: usize,
         items: &mut Vec<Item>,
     ) -> Option<whitespace::Carry> {
@@ -6411,7 +6411,7 @@ impl Generator<'_, '_, '_> {
         );
         let mut run = RunStyle::from_computed(style, self.settings, self.font_aliases);
         std::sync::Arc::make_mut(&mut run.shape).annotation = true;
-        run.paint.link = link.map(Arc::from);
+        run.paint.link = link.cloned();
         if style.visibility_hidden {
             run.paint.color[3] = 0;
             run.paint.background = None;
@@ -6524,7 +6524,7 @@ impl Generator<'_, '_, '_> {
         elem: &ElemRef,
         counters: &HashMap<String, Vec<i64>>,
         quotes_open: &mut usize,
-        link: Option<&str>,
+        link: Option<&Arc<str>>,
         at: usize,
     ) -> Vec<Glyph> {
         let Some(content) = style
@@ -6543,7 +6543,7 @@ impl Generator<'_, '_, '_> {
         };
         let text = generated_content(content, Some(elem), counters, self.css, style, quotes, None);
         let mut run = RunStyle::from_computed(style, self.settings, self.font_aliases);
-        run.paint.link = link.map(Arc::from);
+        run.paint.link = link.cloned();
         if style.visibility_hidden {
             run.paint.color[3] = 0;
             run.paint.background = None;
@@ -6565,7 +6565,7 @@ impl Generator<'_, '_, '_> {
         image: ImageHandle,
         style: &ComputedStyle,
         alt: String,
-        link: Option<&str>,
+        link: Option<&Arc<str>>,
     ) -> Item {
         let (width, height, rise) = small_inline_image(
             &image,
@@ -6600,7 +6600,7 @@ impl Generator<'_, '_, '_> {
                 href: None,
                 alt,
                 crop: None,
-                link: link.map(Arc::from),
+                link: link.cloned(),
                 rendering: style.images.rendering(),
                 chapter: None,
             })),
@@ -6634,7 +6634,7 @@ fn generated_leaf(elems: &ElemTable, inline: &Inline) -> Option<ElemId> {
     Some(ctx.elem)
 }
 
-fn inline_link(inline: &Inline) -> Option<String> {
+fn inline_link(inline: &Inline) -> Option<Arc<str>> {
     match inline {
         Inline::Text { ctx, .. }
         | Inline::Ruby { ctx, .. }
@@ -6652,7 +6652,7 @@ struct OpenInline {
     style: std::sync::Arc<ComputedStyle>,
     /// この要素か外の要素が `display: none`。
     hidden: bool,
-    link: Option<String>,
+    link: Option<Arc<str>>,
     /// この要素の中の要素が `counter-reset` で作った段を下ろすときの、各 counter の段の数。
     counters: CounterDepths,
 }
@@ -6795,7 +6795,7 @@ impl OpenInline {
                 open: around.quotes_open,
                 q,
             },
-            self.link.as_deref(),
+            self.link.as_ref(),
             around.at,
             around.items,
         );
@@ -11244,9 +11244,9 @@ fn chapter_segments(
                     // 見えない字は押せないようにする。
                     run.paint.link = ctx
                         .link
-                        .as_deref()
+                        .as_ref()
                         .filter(|_| !style.visibility_hidden)
-                        .map(Arc::from);
+                        .cloned();
                     // 本に `q::before`・`q::after` の内容があれば、読み取りが置いた「」は重ねない。
                     if (has_before || has_after)
                         && q_mark_is_replaced(css, elems, ctx.elem, text, &style, resolve_ctx)
@@ -11652,9 +11652,9 @@ fn chapter_segments(
                     // 見えない字は押せないようにする。
                     run.paint.link = ctx
                         .link
-                        .as_deref()
+                        .as_ref()
                         .filter(|_| !style.visibility_hidden)
-                        .map(Arc::from);
+                        .cloned();
                     // 読みの大きさは `rt` の指定に、読み手の読みの大きさを掛ける（既定の指定は
                     // 親の半分）。
                     let reading_scale = settings.ruby_scale / 0.5;
@@ -11719,9 +11719,9 @@ fn chapter_segments(
                                 rt_run
                                     .ctx
                                     .link
-                                    .as_deref()
+                                    .as_ref()
                                     .filter(|_| !own.visibility_hidden)
-                                    .map(Arc::from)
+                                    .cloned()
                             };
                             rt_glyphs.append(&mut shaper.shape(
                                 text,
@@ -11811,9 +11811,9 @@ fn chapter_segments(
                             run.paint.link = base_run
                                 .ctx
                                 .link
-                                .as_deref()
+                                .as_ref()
                                 .filter(|_| !style.visibility_hidden)
-                                .map(Arc::from);
+                                .cloned();
                             (style, run)
                         })
                         .collect();
@@ -11976,7 +11976,7 @@ fn chapter_segments(
                                     elems.get(mark.elem),
                                     &counters,
                                     &mut quotes_open,
-                                    link.as_deref(),
+                                    link.as_ref(),
                                     at,
                                 );
                                 let at = u32::try_from(at).unwrap_or(u32::MAX);
@@ -12100,9 +12100,9 @@ fn chapter_segments(
                     // 見えない字は押せないようにする。
                     run.paint.link = ctx
                         .link
-                        .as_deref()
+                        .as_ref()
                         .filter(|_| !style.visibility_hidden)
-                        .map(Arc::from);
+                        .cloned();
                     // 行の長さ。縦組みで横倒しにする式は、この長さに収める。
                     let line = if vertical {
                         geometry.content_height()
@@ -12641,9 +12641,9 @@ fn chapter_segments(
                                     crop: None,
                                     link: ctx
                                         .link
-                                        .as_deref()
+                                        .as_ref()
                                         .filter(|_| !img_style.visibility_hidden)
-                                        .map(Arc::from),
+                                        .cloned(),
                                     rendering: img_style.images.rendering(),
                                     chapter: None,
                                 })),
@@ -12666,9 +12666,9 @@ fn chapter_segments(
                             alt,
                             link: ctx
                                 .link
-                                .as_deref()
+                                .as_ref()
                                 .filter(|_| !img_style.visibility_hidden)
-                                .map(Arc::from),
+                                .cloned(),
                             object_fit: img_style.object_fit,
                             object_position: img_style.object_position,
                             container: container_tag.clone(),
@@ -15936,9 +15936,7 @@ impl LinkTracker {
                 width: x1 - x0,
                 height: y1 - y0,
             },
-            target: LinkTarget::External {
-                href: href.to_string(),
-            },
+            target: LinkTarget::External { href: href.clone() },
         });
     }
 }
@@ -23482,9 +23480,7 @@ fn cover_links(page: &mut Page) {
                 glyphs: 0..0,
                 z_index: item.z_index(),
                 rect: transformed_bounds(image.rect, item.effects().transform),
-                target: LinkTarget::External {
-                    href: href.to_string(),
-                },
+                target: LinkTarget::External { href: href.clone() },
             });
         }
     }
@@ -23499,10 +23495,12 @@ fn resolve_links(
     run: LayoutRun,
 ) -> bool {
     for link in &mut page.links {
-        let href = link.target.href();
+        let href = match &link.target {
+            LinkTarget::Internal { href, .. } | LinkTarget::External { href } => href.clone(),
+        };
         let (path, fragment) = match href.split_once('#') {
             Some((p, f)) => (p, Some(f)),
-            None => (href, None),
+            None => (&*href, None),
         };
         // 錨を解くと相手の章を読むので、リンクごとに確かめる。
         if run.shared.cancelled() {
@@ -23532,7 +23530,7 @@ fn resolve_links(
                 None => Some(CharOffset::new(0)),
             };
             link.target = LinkTarget::Internal {
-                href: href.to_string(),
+                href: href.clone(),
                 chapter_index: ci,
                 char_offset,
             };

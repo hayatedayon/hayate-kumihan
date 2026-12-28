@@ -283,7 +283,7 @@ pub struct BookLink {
     pub text: String,
     /// Resolved archive path (+fragment) for internal links,
     /// raw URL for external ones.
-    pub href: String,
+    pub href: Arc<str>,
     /// Whether the link stays in the book.
     pub kind: LinkKind,
 }
@@ -343,7 +343,7 @@ fn collect_links(book: &Book, resolve: bool) -> Vec<BookLink> {
                 .flat_map(|(inline, range)| inline.pieces(range));
             for piece in pieces {
                 let Some(ctx) = piece.ctx else { continue };
-                let Some(href) = ctx.link.as_deref() else {
+                let Some(href) = ctx.link.as_ref() else {
                     continue;
                 };
                 let offset = piece.char_offset;
@@ -359,7 +359,7 @@ fn collect_links(book: &Book, resolve: bool) -> Vec<BookLink> {
                 let joined = previous.filter(|p| {
                     let last = &out[p.index];
                     last.at.chapter_index == chapter_index
-                        && last.href == href
+                        && *last.href == **href
                         && (p.end == offset || (element.is_some() && p.element == element))
                 });
                 if let Some(previous) = joined {
@@ -388,7 +388,7 @@ fn collect_links(book: &Book, resolve: bool) -> Vec<BookLink> {
                 if resolve && kind == LinkKind::Internal {
                     let (path, fragment) = match href.split_once('#') {
                         Some((p, f)) => (p, Some(f)),
-                        None => (href, None),
+                        None => (&**href, None),
                     };
                     #[cfg(test)]
                     count_work(1);
@@ -411,7 +411,7 @@ fn collect_links(book: &Book, resolve: bool) -> Vec<BookLink> {
                 out.push(BookLink {
                     at: BookPosition::new(chapter_index, CharOffset::new(offset)),
                     text: piece.text.chars().take(1024).collect(),
-                    href: href.to_string(),
+                    href: Arc::clone(href),
                     kind,
                     target,
                 });

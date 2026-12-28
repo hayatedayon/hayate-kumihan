@@ -62,8 +62,8 @@ fn link_targets(body: &str) -> Vec<String> {
         .iter()
         .flat_map(|p| &p.links)
         .map(|l| match &l.target {
-            LinkTarget::Internal { href, .. } => href.clone(),
-            LinkTarget::External { href, .. } => href.clone(),
+            LinkTarget::Internal { href, .. } => href.to_string(),
+            LinkTarget::External { href, .. } => href.to_string(),
         })
         .collect();
     out.dedup();
@@ -307,4 +307,39 @@ fn an_image_without_a_source_of_its_own_is_read_from_data_src() {
         image_sources(r#"<p><image data-src="b.png" xlink:href="a.png"/></p>"#),
         ["OEBPS/a.png"]
     );
+}
+
+#[test]
+fn one_link_shares_one_string_from_the_parse_to_the_page() {
+    // 字の並びが分かれ、行も分かれるリンク。
+    let body = format!(
+        r##"<p><a href="#far">{}</a></p>"##,
+        "<b>あ</b>い".repeat(60)
+    );
+    let parsed = crate::html::parse_chapter(&chapter(&body), "OEBPS/c.xhtml");
+    let parsed_links: Vec<_> = parsed.blocks[0]
+        .inlines
+        .iter()
+        .filter_map(|inline| match inline {
+            crate::html::Inline::Text { ctx, .. } => ctx.link.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(parsed_links.len(), 120);
+    assert!(parsed_links
+        .iter()
+        .all(|link| std::sync::Arc::ptr_eq(link, &parsed_links[0])));
+
+    let pages = layout(&body, "");
+    let areas: Vec<_> = pages
+        .iter()
+        .flat_map(|page| &page.links)
+        .map(|area| match &area.target {
+            LinkTarget::Internal { href, .. } | LinkTarget::External { href } => href,
+        })
+        .collect();
+    assert!(areas.len() > 1, "{}", areas.len());
+    assert!(areas
+        .iter()
+        .all(|href| std::sync::Arc::ptr_eq(href, areas[0])));
 }

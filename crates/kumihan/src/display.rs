@@ -2720,7 +2720,7 @@ pub enum LinkTarget {
     /// A place in the book: the link's `href` names a chapter.
     Internal {
         /// Resolved target: archive path, with `#fragment` when the link has one.
-        href: String,
+        href: Arc<str>,
         /// Index of the target chapter.
         chapter_index: usize,
         /// Char offset of the target inside that chapter's plain text. It is
@@ -2730,7 +2730,7 @@ pub enum LinkTarget {
     /// Anything else: an external URL, or an archive path that is not a chapter.
     External {
         /// The link's target as written, resolved against the chapter's path.
-        href: String,
+        href: Arc<str>,
     },
 }
 
@@ -5306,9 +5306,7 @@ mod tests {
                 width: 20.0,
                 height: 20.0,
             },
-            target: LinkTarget::External {
-                href: href.to_string(),
-            },
+            target: LinkTarget::External { href: href.into() },
         }
     }
 

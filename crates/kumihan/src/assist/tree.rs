@@ -406,6 +406,10 @@ impl A11yNodeId {
     fn new(chapter: usize, kind: u64, key: u64) -> Self {
         A11yNodeId(((chapter as u64 & 0xff_ffff) << 40) | (kind << 36) | (key & 0xf_ffff_ffff))
     }
+
+    fn kind(self) -> u64 {
+        (self.0 >> 36) & 0xf
+    }
 }
 
 const KIND_ROOT: u64 = 0;
@@ -437,14 +441,14 @@ struct Node {
 
 #[derive(Debug, Clone, Default)]
 struct Rare {
-    label: Option<Box<str>>,
-    link: Option<Box<str>>,
+    label: Option<Arc<str>>,
+    link: Option<Arc<str>>,
     /// ルビの節は読み、`GeneratedText` の節は生成した字、項目の節は行頭の印。
     reading: Option<Box<str>>,
     /// 読みが画面に出ていない（`is_reading_hidden`）。
     reading_hidden: bool,
     math_markup: Option<Box<str>>,
-    media_source: Option<Box<str>>,
+    media_source: Option<Arc<str>>,
     elem: Option<ElemId>,
     level: u8,
     /// 項目の（何番目, 全部で）。
@@ -984,7 +988,7 @@ impl<'a> A11yNode<'a> {
     pub fn description(self) -> Option<&'a str> {
         let elem = self.elem()?;
         let title = elem.attr("title")?;
-        (self.label() != Some(&*label_of(title))).then_some(title)
+        (self.label() != Some(label_text(title))).then_some(title)
     }
 
     /// The language in effect.
@@ -1183,9 +1187,14 @@ impl<'a> A11yNode<'a> {
 const MAX_LABEL_CHARS: usize = 4096;
 
 fn label_of(value: &str) -> Box<str> {
+    label_text(value).into()
+}
+
+/// 名前にする長さまでの字。写さずに借りる。
+fn label_text(value: &str) -> &str {
     match value.char_indices().nth(MAX_LABEL_CHARS) {
-        Some((end, _)) => value[..end].into(),
-        None => value.into(),
+        Some((end, _)) => &value[..end],
+        None => value,
     }
 }
 
@@ -1384,8 +1393,8 @@ struct Open {
 struct Builder<'b> {
     tree: A11yTree,
     open: Vec<Open>,
-    /// 要素の番号ごとの、節にした回数。
-    pieces: Vec<u32>,
+    /// 要素の番号ごとの、節にした回数と、名前と行き先を持ち回る要素の節の番号。
+    pieces: Vec<(u32, u32)>,
     /// 要素の表の行ごとに、決まったもの。
     inherited: Vec<Option<Inherited>>,
     /// 直前の行内の要素と、その鎖で節になる要素。
@@ -1690,23 +1699,46 @@ impl Builder<'_> {
     /// `path` の `from` 番目から後の節を開く。
     fn open_nodes(&mut self, path: &[(u32, ElemId, A11yRole)], from: usize, at: u32) {
         for &(number, elem_id, role) in &path[from..] {
-            let elem = self.tree.parsed.elems.get(elem_id);
-            let label = elem
-                .attr("aria-label")
-                .or_else(|| elem.attr("title"))
-                .map(label_of);
-            let media_source = matches!(role, A11yRole::Audio | A11yRole::Video)
-                .then(|| {
-                    elem.attr("src")
-                        .map(|s| resolve_link(self.href, s).into_boxed_str())
-                })
-                .flatten();
-            let link = matches!(role, A11yRole::Link | A11yRole::NoteRef)
-                .then(|| {
-                    elem.href()
-                        .map(|h| resolve_link(self.href, h).into_boxed_str())
-                })
-                .flatten();
+            let at_number = number as usize;
+            if self.pieces.len() <= at_number {
+                self.pieces.resize(at_number + 1, (0, NONE));
+            }
+            let (count, earlier) = self.pieces[at_number];
+            // 中で塊が分かれる要素は、何度も開き直す。名前と行き先は、前の節と同じ文字列を分け持つ。
+            // 前の節が空で消えていたら、解き直す。
+            let shared = (count > 0)
+                .then(|| self.tree.nodes.get(earlier as usize))
+                .flatten()
+                .filter(|node| node.id.kind() == KIND_ELEMENT)
+                .and_then(|node| self.tree.rare.get(node.rare as usize))
+                .filter(|rare| rare.elem == Some(elem_id))
+                .map(|rare| {
+                    (
+                        rare.label.clone(),
+                        rare.media_source.clone(),
+                        rare.link.clone(),
+                    )
+                });
+            let reused = shared.is_some();
+            let (label, media_source, link) = shared.unwrap_or_else(|| {
+                let elem = self.tree.parsed.elems.get(elem_id);
+                let label = elem
+                    .attr("aria-label")
+                    .or_else(|| elem.attr("title"))
+                    .map(|value| Arc::from(label_text(value)));
+                let media_source = matches!(role, A11yRole::Audio | A11yRole::Video)
+                    .then(|| {
+                        elem.attr("src")
+                            .map(|s| Arc::from(resolve_link(self.href, s)))
+                    })
+                    .flatten();
+                let link = matches!(role, A11yRole::Link | A11yRole::NoteRef)
+                    .then(|| elem.href().map(|h| resolve_link(self.href, h)))
+                    .flatten()
+                    .filter(|link| !link.is_empty())
+                    .map(Arc::from);
+                (label, media_source, link)
+            });
             let target = link.as_deref().and_then(|link| self.target(link));
             let elem = self.tree.parsed.elems.get(elem_id);
             let level = match role {
@@ -1733,11 +1765,7 @@ impl Builder<'_> {
                 styles.element(&self.tree.parsed.elems, elem_id) == Shown::Removed
             });
             let hidden = inherited.hidden || inherited.aria_hidden || removed;
-            let at_number = number as usize;
-            if self.pieces.len() <= at_number {
-                self.pieces.resize(at_number + 1, 0);
-            }
-            let piece = &mut self.pieces[at_number];
+            let piece = &mut self.pieces[at_number].0;
             if *piece > 0xffff {
                 self.tree.truncated = true;
                 continue;
@@ -1771,6 +1799,9 @@ impl Builder<'_> {
                 hidden,
             };
             if let Some(node) = self.push(node) {
+                if !reused {
+                    self.pieces[at_number].1 = node;
+                }
                 self.open.push(Open {
                     number,
                     node,
@@ -2319,7 +2350,7 @@ impl Builder<'_> {
                     .attr("aria-label")
                     .or((!alt.is_empty()).then_some(alt.as_str()))
                     .or_else(|| elem.attr("title"))
-                    .map(label_of);
+                    .map(|value| Arc::from(label_text(value)));
                 let rare = Rare {
                     label,
                     elem: Some(id),
@@ -2332,7 +2363,7 @@ impl Builder<'_> {
                 self.open_path(id, from);
                 let elem = self.tree.parsed.elems.get(id);
                 let rare = Rare {
-                    label: svg_name(elem.attr("aria-label"), markup),
+                    label: svg_name(elem.attr("aria-label"), markup).map(Arc::from),
                     elem: Some(id),
                     ..Rare::default()
                 };
@@ -2980,6 +3011,44 @@ mod tests {
             out += &format!("({})", children.join(" "));
         }
         out
+    }
+
+    /// ルビの中でタグが食い違うと、同じ要素が分かれて何度も節になる。名前と行き先は、要素ごとに
+    /// 1 つの文字列を分け持つ。
+    #[test]
+    fn an_element_opened_again_shares_what_its_nodes_hold() {
+        for (open, role) in [
+            ("<a href=x aria-label=n>", A11yRole::Link),
+            ("<audio src=w title=n>", A11yRole::Audio),
+            ("<video src=w aria-label=n>", A11yRole::Video),
+        ] {
+            let tree = tree(&format!("<ruby>t</ul><rb>t{open}t</td>"));
+            let nodes: Vec<&Rare> = tree
+                .nodes()
+                .filter(|n| n.role() == role)
+                .filter_map(|n| n.rare())
+                .collect();
+            assert!(nodes.len() > 1, "{open}: {}", shape(tree.root()));
+            let held = |rare: &Rare| {
+                [
+                    rare.label.as_deref(),
+                    rare.link.as_deref(),
+                    rare.media_source.as_deref(),
+                ]
+                .map(|value| value.map(str::as_ptr))
+            };
+            for node in &nodes[1..] {
+                assert!(nodes[0].label.is_some(), "{open}");
+                assert_eq!(held(nodes[0]), held(node), "{open}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_link_of_a_dangerous_scheme_has_no_target() {
+        let tree = tree("<p><a href=\"javascript:x\">t</a></p>");
+        let link = tree.nodes().find(|n| n.role() == A11yRole::Link).unwrap();
+        assert_eq!(link.link(), None);
     }
 
     #[test]

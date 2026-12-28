@@ -784,7 +784,7 @@ LinkArea | struct | {  ..private }
     auto: Send, Sync, Unpin
     .rect:fn(self: &Self) -> Rect
     .target:fn(self: &Self) -> &LinkTarget
-LinkTarget | enum [non_exhaustive] | { Internal{href: String, chapter_index: usize, char_offset: Option<CharOffset>}, External{href: String} }
+LinkTarget | enum [non_exhaustive] | { Internal{href: Arc<str>, chapter_index: usize, char_offset: Option<CharOffset>}, External{href: Arc<str>} }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .href:fn(self: &Self) -> &str
@@ -1445,7 +1445,7 @@ cfi::ChapterCfi | struct | {  ..private }
     .resolve_range:fn(self: &Self, cfi: &str) -> Result<TextRange>
     .resolve_detailed:fn(self: &Self, cfi: &str) -> Result<CfiResolution<TextRange>>
 contents | mod | 
-contents::BookLink | struct [non_exhaustive] | { at: BookPosition, target: Option<BookPosition>, text: String, href: String, kind: LinkKind }
+contents::BookLink | struct [non_exhaustive] | { at: BookPosition, target: Option<BookPosition>, text: String, href: Arc<str>, kind: LinkKind }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 contents::BookStats | struct [non_exhaustive] | { chapters: Vec<ChapterStats>, total_chars: usize, total_chars_all: usize, total_images: usize, total_links: usize, toc_entries: usize }
@@ -1628,7 +1628,7 @@ display::LinkArea | struct | {  ..private }
     auto: Send, Sync, Unpin
     .rect:fn(self: &Self) -> Rect
     .target:fn(self: &Self) -> &LinkTarget
-display::LinkTarget | enum [non_exhaustive] | { Internal{href: String, chapter_index: usize, char_offset: Option<CharOffset>}, External{href: String} }
+display::LinkTarget | enum [non_exhaustive] | { Internal{href: Arc<str>, chapter_index: usize, char_offset: Option<CharOffset>}, External{href: Arc<str>} }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .href:fn(self: &Self) -> &str
@@ -1906,7 +1906,7 @@ notes::Footnote | struct [non_exhaustive] | { kind: NoteKind, id: Option<String>
 notes::NoteKind | enum [non_exhaustive] | { Footnote, Endnote, Rearnote, Aside }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-notes::NoteReference | struct [non_exhaustive] | { range: ChapterRange, target: Option<BookPosition>, label: String, href: String, note: Option<Footnote> }
+notes::NoteReference | struct [non_exhaustive] | { range: ChapterRange, target: Option<BookPosition>, label: String, href: Arc<str>, note: Option<Footnote> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 notes::footnote_for_href | function | fn(book: &Book, href: &str) -> Option<Footnote>
