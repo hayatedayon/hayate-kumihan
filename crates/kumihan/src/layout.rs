@@ -91,6 +91,8 @@ mod link_line_tests;
 #[cfg(test)]
 mod list_marker_tests;
 mod list_numbers;
+#[cfg(test)]
+mod list_spacing_tests;
 mod math;
 mod math_dict;
 #[cfg(test)]
@@ -1249,7 +1251,7 @@ fn cell_lead(
         .filter(|(_, st)| st.float == Float::None)
         .map(|(_, st)| st.padding_sides[side])
         .sum();
-    (line_margins(chain, vertical, length, None, paper, None, false).0 + padding)
+    (line_margins(chain, vertical, length, None, paper, None, false, false).0 + padding)
         .clamp(0.0, length * 0.75)
 }
 
@@ -4198,7 +4200,8 @@ fn style_has_box(style: &ComputedStyle) -> bool {
         || style.mask_image.is_some()
         || style.outline_width > 0.0
         || !style.box_shadow.is_empty()
-        || style.padding_sides.iter().any(|v| *v > 0.0)
+        // 既定の余白だけの `padding` は箱を作らず、行の字下げにする。箱の木が入ったら外す。
+        || (!style.flags.ua_padding() && style.padding_sides.iter().any(|v| *v > 0.0))
         || !style.transform.is_empty()
         || style.clip_path.is_some()
         || !style.filter.is_empty()
@@ -8731,15 +8734,38 @@ fn even_margin(style: &ComputedStyle) -> Option<f32> {
         .then_some(sides[0])
 }
 
+/// 行の向きの余白で、ページの地として扱う `body` か。2 番目の要素が `body` で、`html` に背景が無いか
+/// （[`page_ground`] が `body` の背景をページに広げる）、紙の版面か利用者の背景色がある（箱を作る所が
+/// `body` の背景を塗らない）。
+fn body_is_ground(body: bool, html: &ComputedStyle, paper_or_user_ground: bool) -> bool {
+    body && (paper_or_user_ground || !has_background(html))
+}
+
+/// 要素の `padding` を、行の頭と終わりの空きに足すか（箱が持たない要素について）。
+///
+/// 段落の箱より外の箱で描くのは背景と枠だけなので、本が `padding` を指定した、その 2 つのどちらかを
+/// 持つ要素は足さない。影・輪郭・変形・`width` だけの外側の箱は描かれないので足す。既定の余白だけの
+/// 要素（`ua_padding`）は、背景や枠があっても足す。章のページの地になる要素（`ground`）の背景は
+/// 箱に塗らないので、背景を見ない。箱の木が入ったら外す。
+fn adds_line_padding(style: &ComputedStyle, ground: bool) -> bool {
+    style.flags.ua_padding() || ((ground || !has_background(style)) && style.border_width <= 0.0)
+}
+
 /// 行の頭と終わりに空ける量。組んでいる要素とその祖先の、行の方向の `margin` の和（負の値は
-/// 外の余白を引く。本文の外へは出ない）と、枠も背景も無い要素の `padding` の和。浮かせた要素と位置を指定した要素の余白は、
+/// 外の余白を引く。本文の外へは出ない）と、[`adds_line_padding`] の要素の `padding` の和。浮かせた要素と位置を指定した要素の余白は、
 /// 箱の置き場が使うので足さず、位置を指定した要素より外の余白も届かない。`%` は行の長さに対する割合。
 ///
 /// 段落の箱は一番内側の 1 つだけなので、`boxed` の位置の要素の `padding` は箱が持ち、ここでは足さない。
-/// 入れ子のすべての要素の箱が余白を持つようになったら、`padding` を足す所は要らなくなる。
+/// 入れ子のすべての要素の箱が余白を持つようになったら、`padding` を足す所は要らなくなる。`boxed` と
+/// `with_padding` の引数も、その時に要らなくなる（箱の木が入ったら外す）。
 ///
-/// 欄の中の字下げ（`cell_lead`）は `padding` を自分で足すので、`with_padding` を外して呼ぶ。
+/// 辺は段落の向きで選ぶので、本と向きの違う箱の中の段落には、外の祖先の積む向きの余白も足される。
+/// 箱の木が入ったら、向きの変わる要素より外は足さないようにする（箱の木が入ったら外す）。
+///
+/// 欄の中の字下げ（`cell_lead`）は `padding` を自分で足すので、`with_padding` を外して呼ぶ
+/// （箱の木が入ったら外す）。
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn line_margins(
     chain: &[(u32, std::rc::Rc<ComputedStyle>)],
     vertical: bool,
@@ -8749,6 +8775,8 @@ fn line_margins(
     paper: bool,
     boxed: Option<usize>,
     with_padding: bool,
+    // `chain` の 2 番目が、ページの地になる `body` か（[`body_is_ground`]）。
+    ground_body: bool,
 ) -> (f32, f32) {
     let sides: [usize; 2] = if vertical { [0, 2] } else { [3, 1] };
     let mut sums = [0.0f32; 2];
@@ -8769,6 +8797,12 @@ fn line_margins(
         // 1 番目と 2 番目は `html` と `body`。
         anchored |= at > 1 && (style.position != Position::Static || !style.transform.is_empty());
         if style.float != Float::None {
+            // 浮かせたリストは箱を作らないので、既定の余白はここで足す。箱の木が入ったら外す。
+            if with_padding && boxed != Some(at) && style.flags.ua_padding() {
+                for (sum, &side) in sums.iter_mut().zip(&sides) {
+                    *sum += style.padding_sides[side];
+                }
+            }
             continue;
         }
         let px = [
@@ -8782,11 +8816,9 @@ fn line_margins(
             if skip != Some(at) && value.is_finite() {
                 *sum += value;
             }
-            if with_padding
-                && boxed != Some(at)
-                && !has_background(style)
-                && style.border_width <= 0.0
-            {
+            // `html` は常に地。
+            let ground = at == 0 || (at == 1 && ground_body);
+            if with_padding && boxed != Some(at) && adds_line_padding(style, ground) {
                 *sum += style.padding_sides[side];
             }
         }
@@ -9530,6 +9562,8 @@ fn chapter_segments(
             container_tag.is_none() || (run_shared.paper && out_of_flow_depth.is_some())
         });
         // 表の行と flex・grid の項目の余白は、入れ物の組み方が決める。
+        // `li` などの中の塊の画像と表は、ここで決める行の空きを読まないので、祖先の余白や `padding`
+        // の分だけ下がらない。箱の木が入ったら外す。
         let line_margins = if in_row || container_tag.is_some() {
             (0.0, 0.0)
         } else {
@@ -9548,6 +9582,13 @@ fn chapter_segments(
                 run_shared.paper,
                 boxed,
                 true,
+                chain.first().is_some_and(|(_, html)| {
+                    body_is_ground(
+                        block_refs.get(1).is_some_and(|e| e.tag == "body"),
+                        html,
+                        run_shared.paper || settings.background_color.is_some(),
+                    )
+                }),
             )
         };
         // 本と向きの違う段落は、中の字をその段落の向きで整形する。行内の切り替えの扱いにすると、

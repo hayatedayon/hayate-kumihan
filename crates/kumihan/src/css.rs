@@ -2033,6 +2033,12 @@ pub struct ResolveContext<'w> {
     pub(crate) turned: bool,
 }
 
+/// 行の始まりの側の余白（引用は行の頭と終わり）は、論理の名前で書いて、縦組みは上と下、右から左の
+/// 横組みは右と左に入れる。
+///
+/// リストの余白は 1em。行頭の印は、項目の行の先頭の字（1em ほど）として置くので、項目の本文は
+/// 行の始まりから 2em の所で始まる。印を余白の中に出すようにするときに 2em にすると、本文の始まりは
+/// 同じ所のままになる。
 const UA_CSS: &str = "
 h1, h2, h3, h4, h5, h6, doctitle, covertitle, bridgehead { break-after: avoid; }
 h1, doctitle, covertitle { font-size: 1.5em; font-weight: bold; }
@@ -2066,7 +2072,9 @@ figcaption, caption { font-size: 0.9em; text-align: center; }
 summary { font-weight: bold; }
 pre { white-space: pre-wrap; font-family: monospace; text-align: start; }
 hr { border-top: 1px solid; }
-blockquote { margin-left: 1em; margin-right: 1em; }
+blockquote { margin-inline: 1em; }
+ul, ol, menu, dir { padding-inline-start: 1em; }
+dd { margin-inline-start: 2em; }
 sub { font-size: 0.7em; vertical-align: sub; }
 sup { font-size: 0.7em; vertical-align: super; }
 [hidden] { display: none; }
@@ -3756,7 +3764,8 @@ impl StyleSheet {
             let user = matches!(d.0, tier::USER | tier::USER_IMPORTANT);
             match flow {
                 Some(flow) => {
-                    let flow = if user {
+                    // UA の指定も、利用者の指定と同じく組む向きの辺を指す。
+                    let flow = if user || d.0 == tier::UA {
                         turn.map_or(flow, |t| t.to)
                     } else {
                         flow
@@ -3774,6 +3783,11 @@ impl StyleSheet {
             .map(move |(p, v)| (&d.0, &d.1, &d.2, &d.3, &d.4, p, v))
         }) {
             let prop: &str = declared.as_ref();
+            // 本か利用者が `padding` を書けば、既定の値だけではなくなる。
+            if prop.starts_with("padding") {
+                // 箱の木が入ったら外す。
+                style.flags.set_ua_padding(*tier == tier::UA);
+            }
             let from_user = matches!(*tier, tier::USER | tier::USER_IMPORTANT)
                 && matches!(prop, "font-family" | "font");
             let mut v: &str = value.as_ref();
@@ -4579,6 +4593,9 @@ impl CascadeFlags {
     const LINK_PLAIN: u16 = 512;
     /// 中の行内の要素へ `vertical-align` のずれを渡す。ブロックや別の行を組む要素は渡さない。継がない。
     const PASSES_SHIFT: u16 = 1024;
+    /// `padding` の指定が既定の値だけ。行の字下げとして足し、箱は作らない。継がない。
+    /// 箱の木が入ったら外す。
+    const UA_PADDING: u16 = 4096;
 
     fn passes_shift(self) -> bool {
         self.0 & Self::PASSES_SHIFT != 0
@@ -4586,6 +4603,14 @@ impl CascadeFlags {
 
     fn set_passes_shift(&mut self, passes: bool) {
         self.0 = (self.0 & !Self::PASSES_SHIFT) | (u16::from(passes) * Self::PASSES_SHIFT);
+    }
+
+    pub(crate) fn ua_padding(self) -> bool {
+        self.0 & Self::UA_PADDING != 0
+    }
+
+    fn set_ua_padding(&mut self, ua: bool) {
+        self.0 = (self.0 & !Self::UA_PADDING) | (u16::from(ua) * Self::UA_PADDING);
     }
 
     pub(crate) fn link_plain(self) -> bool {
@@ -4601,7 +4626,7 @@ impl CascadeFlags {
     }
 
     fn inherited(self) -> Self {
-        Self(self.0 & !(Self::SIZE_FROM_ATTRIBUTES | Self::PASSES_SHIFT))
+        Self(self.0 & !(Self::SIZE_FROM_ATTRIBUTES | Self::PASSES_SHIFT | Self::UA_PADDING))
     }
 
     pub(crate) fn size_from_attributes(self) -> bool {

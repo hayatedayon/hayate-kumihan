@@ -96,3 +96,91 @@ fn a_padded_element_around_a_boxed_one_keeps_its_space() {
     // 枠の太さの分だけ、3 字より少し内側になる。
     assert!((got[0] - 3.0).abs() < 0.1, "{got:?}");
 }
+
+/// `body` の背景はページの地で、箱に塗らないので、`body` の `padding` は自分の箱を持つ段落でも残る。
+#[test]
+fn the_padding_of_a_body_with_a_ground_colour_reaches_a_boxed_paragraph() {
+    let css = "body { background: #fff; padding-left: 2em } .b { border: 1px solid }";
+    let got = indents("<p>x</p><p class='b'>x</p>", css, false, "");
+    assert!((got[0] - got[1]).abs() < 0.1, "{got:?}");
+}
+
+/// 枠か背景を持つ外側のリストでも、既定の余白は残る。
+#[test]
+fn the_default_space_of_a_list_with_a_background_is_kept() {
+    let body = "<ul><li>x<ul><li>x</li></ul></li></ul>";
+    let css = "ul { background: #f5f5f5 } li { padding-left: 2px }";
+    let with = indents(body, css, false, "");
+    let without = indents(body, "li { padding-left: 2px }", false, "");
+    assert!(near(&with, &without), "{with:?} {without:?}");
+    // 入れ子の段は、既定の 1em と項目の 2px。
+    assert!(with[1] - with[0] > 1.0, "{with:?}");
+}
+
+#[test]
+fn a_floated_list_keeps_the_default_space() {
+    for (vertical, side) in [(false, "left"), (true, "top")] {
+        let body = "<ul><li>x</li></ul>";
+        let float = "ul { float: left }";
+        let with = indents(body, float, vertical, "");
+        let without = indents(
+            body,
+            &format!("{float} ul {{ padding-{side}: 0 }}"),
+            vertical,
+            "",
+        );
+        assert!(
+            (with[0] - without[0] - 1.0).abs() < 0.05,
+            "{vertical} {with:?} {without:?}"
+        );
+    }
+}
+
+/// 引用の既定の余白は、組む向きの行の頭に入る。
+#[test]
+fn the_default_space_of_a_quotation_follows_the_writing_direction() {
+    for (vertical, root) in [(false, ""), (true, ""), (false, " dir='rtl'")] {
+        // `indents` の助けの CSS は引用の `margin` を消すので、戻さずに組む。
+        let page = page(
+            "<div>x</div><blockquote>x</blockquote>",
+            "div, blockquote { text-indent: 0 }",
+            vertical,
+            root,
+        );
+        let at: Vec<(f32, f32)> = page
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(g) if g.ch == 'x' => Some(match (vertical, root) {
+                    (true, _) => (g.y, g.font_size),
+                    (false, "") => (g.x, g.font_size),
+                    _ => (-g.x, g.font_size),
+                }),
+                _ => None,
+            })
+            .collect();
+        let ems = (at[1].0 - at[0].0) / at[0].1;
+        assert!((ems - 1.0).abs() < 0.05, "{vertical} {root} {ems}");
+    }
+}
+
+/// 縦組みの本が左右の `margin` を消しても、引用の行の頭（上）の余白は残る。
+#[test]
+fn a_vertical_book_that_clears_the_side_margins_keeps_the_space_of_a_quotation() {
+    let page = page(
+        "<div>x</div><blockquote>x</blockquote>",
+        "div, blockquote { text-indent: 0 } blockquote { margin-left: 0; margin-right: 0 }",
+        true,
+        "",
+    );
+    let at: Vec<(f32, f32)> = page
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Glyph(g) if g.ch == 'x' => Some((g.y, g.font_size)),
+            _ => None,
+        })
+        .collect();
+    let ems = (at[1].0 - at[0].0) / at[0].1;
+    assert!((ems - 1.0).abs() < 0.05, "{ems}");
+}
