@@ -277,6 +277,8 @@ impl GlyphMarks {
     const PAIR_START: u8 = 8;
     /// ルビの親の字で、読みの無い組の始まる字形。
     const UNREAD_PAIR: u8 = 16;
+    /// 描かない親の字。読みだけを次の行へ続けるとき、読みを置く高さのために残す。
+    const NOT_DRAWN: u8 = 32;
 
     fn before_soft_hyphen(self) -> bool {
         self.0 & Self::BEFORE_SOFT_HYPHEN != 0
@@ -296,6 +298,10 @@ impl GlyphMarks {
 
     fn set_unread_pair(&mut self) {
         self.0 |= Self::UNREAD_PAIR;
+    }
+
+    fn not_drawn(self) -> bool {
+        self.0 & Self::NOT_DRAWN != 0
     }
 
     /// 組の頭の印を、前に足した字 `first` へ移す。
@@ -3757,7 +3763,8 @@ fn cut_ruby(
         }
         let upto = split.reading(k);
         while let Some(g) = rt.get(rt_end) {
-            if (rt_count >= upto && ends_reading(g)) || reading > room {
+            // 読みは後ろの字へ掛けられる分だけ長くてよい。そこを超えたら、行には入らない。
+            if (rt_count >= upto && ends_reading(g)) || reading > room + hang_after {
                 break;
             }
             reading += g.advance;
@@ -3894,6 +3901,20 @@ impl RubyGlyphs<'_> {
     }
 }
 
+/// 項目に写す親の字の範囲。親の字を置き終えて読みだけが残るときは、最後の字の大きさを持つ、
+/// 幅の無い描かない字を置く。
+fn rest_of_base(base: &[Glyph], from: usize, to: usize) -> Vec<Glyph> {
+    match base.last() {
+        Some(last) if from == base.len() => {
+            let mut stand = last.clone();
+            (stand.ch, stand.advance) = ('\u{200b}', 0.0);
+            stand.marks.0 |= GlyphMarks::NOT_DRAWN;
+            vec![stand]
+        }
+        _ => base[from..to].to_vec(),
+    }
+}
+
 /// 行より長いルビを、行ごとに前から置くときの残り。行には、その行の分だけを写す。
 #[derive(Clone)]
 struct LongRuby<'a> {
@@ -3910,7 +3931,7 @@ impl LongRuby<'_> {
         let (base, rt) = self.glyphs.get();
         let end = self.at.base_at + len;
         let head = Item::Ruby {
-            base: base[self.at.base_at..end].to_vec(),
+            base: rest_of_base(base, self.at.base_at, end),
             rt: rt[self.at.rt_at..rt_end].to_vec(),
             left: self.left,
             overhang: self.overhang,
@@ -3935,7 +3956,7 @@ impl LongRuby<'_> {
     fn rest(self) -> Item {
         let (base, rt) = self.glyphs.get();
         Item::Ruby {
-            base: base[self.at.base_at..].to_vec(),
+            base: rest_of_base(base, self.at.base_at, base.len()),
             rt: rt[self.at.rt_at..].to_vec(),
             left: self.left,
             overhang: self.overhang,
@@ -16786,7 +16807,7 @@ fn place_column(
                 let outside = ReadingSide::new(rt, *left, base_size, lift);
                 let rt_size = outside.size;
                 let mut by = y;
-                for g in base {
+                for g in base.iter().filter(|g| !g.marks.not_drawn()) {
                     let shift = g.baseline_shift() * g.font_size;
                     let cell_x = x_center - g.font_size / 2.0 + shift;
                     decorate(page, g, cell_x, by, g.font_size, g.advance, true);
@@ -17308,7 +17329,7 @@ fn place_row(
                 let outside = ReadingSide::new(rt, *left, base_size, lift);
                 let rt_size = outside.size;
                 let mut bx = x;
-                for g in base {
+                for g in base.iter().filter(|g| !g.marks.not_drawn()) {
                     let own =
                         y_top + pitch - g.font_size - under - g.baseline_shift() * g.font_size;
                     decorate(page, g, bx, own, g.advance, g.font_size, false);

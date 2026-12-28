@@ -230,9 +230,17 @@ fn a_reading_longer_than_a_line_over_one_character_continues() {
     let yomi = "よ".repeat(100);
     let filler = "あ".repeat(5);
     for vertical in [false, true] {
-        for before in ["", filler.as_str()] {
-            let body = format!("<p>{before}<ruby>字<rt>{yomi}</rt></ruby>後</p><p>次の段落</p>");
-            let label = format!("{vertical} {before}");
+        // 後ろが仮名のときは、読みがその字へ掛かる分も数える。
+        for (before, after, count) in [
+            ("", "後", 100),
+            (filler.as_str(), "後", 100),
+            ("", "の後", 44),
+            (filler.as_str(), "の後", 44),
+        ] {
+            let yomi = &yomi[..count * "よ".len()];
+            let body =
+                format!("<p>{before}<ruby>字<rt>{yomi}</rt></ruby>{after}</p><p>次の段落</p>");
+            let label = format!("{vertical} {before} {after}");
             let pages = lay(&body, vertical, "");
             let (mut text, mut reading, mut cells) = (String::new(), String::new(), Vec::new());
             for (number, page) in pages.iter().enumerate() {
@@ -256,7 +264,7 @@ fn a_reading_longer_than_a_line_over_one_character_continues() {
                     cells.push((number, c.x, c.y, c.width, c.height));
                 }
             }
-            assert_eq!(text, format!("{before}字後次の段落"), "{label}");
+            assert_eq!(text, format!("{before}字{after}次の段落"), "{label}");
             assert_eq!(reading, yomi, "{label}");
             // 読みだけの行も、前後の行と重ならない。
             for (i, a) in cells.iter().enumerate() {
