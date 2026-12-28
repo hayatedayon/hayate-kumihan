@@ -1256,3 +1256,55 @@ fn a_small_shifted_image_alone_on_a_line_keeps_its_shift() {
         }
     }
 }
+
+/// 一覧の印の直後の、行より長い画像は、行の頭と同じく縮めて印の行に置く。
+#[test]
+fn a_long_image_right_after_a_list_marker_stays_on_the_marker_line() {
+    for vertical in [false, true] {
+        let (settings, size) = if vertical {
+            (vertical_images(), "width:400px;height:2000px")
+        } else {
+            (sixteen(), "width:2000px;height:400px")
+        };
+        let body = format!(r#"<ul><li><img src="a.png" style="{size}"/>字</li></ul>"#);
+        let pages = lay_out_images("ul { margin: 0 }", &body, settings);
+        let image = images(&pages[0])[0];
+        let marker = pages[0]
+            .items()
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Glyph(g) if g.source_char() != '字' => Some(g.cell()),
+                _ => None,
+            })
+            .expect("list marker");
+        // 行を重ねる向きの範囲が重なる。
+        let shares = if vertical {
+            image.x < marker.x + marker.width && marker.x < image.x + image.width
+        } else {
+            image.y < marker.y + marker.height && marker.y < image.y + image.height
+        };
+        assert!(shares, "{vertical}: {marker:?} {image:?}");
+    }
+}
+
+/// 縦組みで上げ下げした分も含めると列に入らない画像は、行に入れない。
+#[test]
+fn a_shifted_image_wider_than_a_vertical_column_stays_inside_the_page() {
+    let settings = LayoutSettings {
+        page_width: 500.0,
+        margin: Some(30.0),
+        ..vertical_images()
+    };
+    let body =
+        r#"<p>あ<img src="a.png" style="width:440px;height:30px;vertical-align:1em"/>い</p>"#;
+    let pages = lay_out_images("p { margin: 0 }", body, settings);
+    let image = images(&pages[0])
+        .first()
+        .copied()
+        .or_else(|| pages.get(1).map(|p| images(p)[0]))
+        .expect("an image");
+    assert!(
+        image.x >= 29.5 && image.x + image.width <= 470.5,
+        "{image:?}"
+    );
+}

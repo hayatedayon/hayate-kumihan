@@ -9227,12 +9227,18 @@ fn small_inline_image(
         return None;
     }
     let (along, cross) = if vertical { (h, w) } else { (w, h) };
+    let rise = style.baseline_shift * style.font_size;
+    // 縦組みの列は、上げ下げした分も幅に要る。
+    let need = match vertical {
+        true => column_image_width(cross, rise, style.box_align()),
+        false => cross,
+    };
     if (cross > line.pitch || along > line.length)
-        && (!tall || style.flags.own_block() || cross > line.cross)
+        && (!tall || style.flags.own_block() || need > line.cross)
     {
         return None;
     }
-    Some((w, h, style.baseline_shift * style.font_size))
+    Some((w, h, rise))
 }
 
 /// 表のセルの中の画像の大きさ。行の長さとページの高さに収まるように縮め、行内の画像にする。
@@ -14659,15 +14665,17 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32
     }
 }
 
-/// 行の頭で残りの長さ `room` より長い画像を、収まる大きさに縮めた物。
+/// 行の頭で残りの長さ `room` より長い画像を、収まる大きさに縮めた物。一覧の印の後ろも行の頭で、
+/// 残りが 1 字より狭いときは縮めず次の行へ送る。
 /// 画像は少ないので、行分けの本体には展開しない。
 #[inline(never)]
 fn fitted_image(item: &Item, line: &[Item], room: f32) -> Option<Item> {
     let advance = item.advance();
     let at_head = line
         .iter()
-        .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)));
-    (at_head && advance > room && room > 1.0).then(|| shrink_image(item, room / advance))
+        .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)) || is_list_marker(i));
+    let enough = !line.iter().any(is_list_marker) || room >= item_font(item);
+    (at_head && enough && advance > room && room > 1.0).then(|| shrink_image(item, room / advance))
 }
 
 /// 回り込みで狭い行では縮むが、広い行なら縮まない画像は、下へ送る。
@@ -16097,6 +16105,15 @@ fn place_column(
     let mut ink = LineInk::default();
     let (offset, gaps, space_gap) = align_offsets(line, max_len, line.align);
     let mut links = LinkTracker::new(true);
+    // 列より太い文中の画像がある行は数える画像の行なので、量りを持つ（`flush` を落とさない）。
+    debug_assert!(
+        line.metrics.is_some()
+            || !line.items.iter().any(|item| matches!(
+                item,
+                Item::InlineImage { lift: Some(_), cross, .. } if *cross > thickness + 0.5
+            )),
+        "数える画像のある行が量りを持たない"
+    );
     let flush = line.metrics.is_some_and(|m| m.flush);
     let mut y = top + offset;
     for (idx, item) in line.items.iter().enumerate() {
