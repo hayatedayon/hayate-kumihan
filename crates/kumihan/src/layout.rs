@@ -16618,6 +16618,10 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
             if let Item::Hyphen { glyph, .. } = item {
                 best = best.max(run + glyph.advance);
                 shrunk = shrunk.max(run + glyph.advance);
+                if inset > 0.0 {
+                    inset_best = inset_best.max(run + glyph.advance + inset);
+                    inset_shrunk = inset_shrunk.max(run + glyph.advance + inset);
+                }
             }
             if matches!(item, Item::Break(_)) {
                 (run, count, space, lead) = (0.0, 0, 0.0, 0.0);
@@ -17221,11 +17225,9 @@ fn cap_cell_spaces(items: &mut std::borrow::Cow<'_, [Item]>, len: f32, font_size
     // 右の端の空きを先に切り、字下げは残りに切る。
     let mut end = 0.0;
     let over = items.iter().any(|item| match *item {
-        Item::EndInset(px) => {
-            end = px;
-            px > room
+        Item::Indent(px) | Item::EndInset(px) => {
+            capped_space(item, &mut end, room).is_some_and(|capped| capped < px)
         }
-        Item::Indent(px) => px > room - end,
         _ => false,
     });
     if !over {
@@ -17233,14 +17235,24 @@ fn cap_cell_spaces(items: &mut std::borrow::Cow<'_, [Item]>, len: f32, font_size
     }
     let mut end = 0.0;
     for item in items.to_mut() {
-        match item {
-            Item::EndInset(px) => {
-                *px = px.min(room);
-                end = *px;
+        if let Some(capped) = capped_space(item, &mut end, room) {
+            if let Item::Indent(px) | Item::EndInset(px) = item {
+                *px = capped;
             }
-            Item::Indent(px) => *px = px.min(room - end),
-            _ => {}
         }
+    }
+}
+
+/// 行の頭の字下げと右の端の空きを、`room` に収めた長さ。ほかの項目は `None`。
+/// `end` はここまでで決まった右の端の空きで、空きの項目を見るたびに書き直す。
+fn capped_space(item: &Item, end: &mut f32, room: f32) -> Option<f32> {
+    match *item {
+        Item::EndInset(px) => {
+            *end = px.min(room);
+            Some(*end)
+        }
+        Item::Indent(px) => Some(px.min(room - *end)),
+        _ => None,
     }
 }
 
@@ -23420,6 +23432,46 @@ mod table_alloc_tests {
         items.retain(|i| matches!(i, Item::Glyph(_)));
         items[1].first_glyph_mut().unwrap().joined = true;
         let want: f32 = items.iter().map(Item::advance).sum();
+        let cell = TableCell {
+            items,
+            background: None,
+            border: None,
+            padding: 0.0,
+            colspan: 1,
+            rowspan: 1,
+            width: None,
+            min_width: None,
+            max_width: None,
+            line_style: BreakStyle::default(),
+            height: None,
+        };
+        assert_eq!(cell_min_content_len(&cell).0, want);
+    }
+
+    #[test]
+    fn the_hyphen_of_a_split_word_is_counted_with_the_end_inset() {
+        let mut fs = FontSystem::new();
+        fs.db_mut()
+            .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
+        let mut shaper = Shaper::new(&mut fs);
+        let style = RunStyle::from_computed(
+            &ComputedStyle::default(),
+            &LayoutSettings::default(),
+            &Default::default(),
+        );
+        let mut items = Vec::new();
+        push_horizontal_text(&mut shaper, "あい", 20.0, &style, 0, &mut items);
+        items.retain(|i| matches!(i, Item::Glyph(_)));
+        let hyphen = items[0].first_glyph_mut().unwrap().clone();
+        let want = items[0].advance() + hyphen.advance + 10.0;
+        items.insert(
+            1,
+            Item::Hyphen {
+                glyph: hyphen,
+                active: false,
+            },
+        );
+        items.insert(0, Item::EndInset(10.0));
         let cell = TableCell {
             items,
             background: None,
