@@ -75,7 +75,7 @@ pub struct Page {
     /// 範囲。`char_start` と `char_end` には含めない。無いページは何も確保しない。
     pub(crate) moved: Box<[(CharOffset, CharOffset)]>,
     /// [`Page::resume_position`] の位置が `char_start` と違うページの値（`location::resume_points`）。
-    pub(crate) resume: Option<Option<CharOffset>>,
+    pub(crate) resume: Option<Option<crate::location::ResumePoint>>,
     pub(crate) vertical: bool,
     // 行が、いつもの逆に進む（縦は左から右へ、横は下から上へ）。
     pub(crate) lines_reversed: bool,
@@ -855,8 +855,11 @@ impl Page {
     /// and the second and later pages of images at one position. An app can
     /// keep the position it saved before.
     pub fn resume_position(&self) -> Option<crate::BookPosition> {
-        let offset = self.resume.unwrap_or(Some(self.char_start))?;
-        Some(crate::BookPosition::new(self.chapter_index, offset))
+        let point = self.resume.unwrap_or(Some(crate::location::ResumePoint {
+            offset: self.char_start,
+            object: None,
+        }))?;
+        Some(crate::BookPosition::new(self.chapter_index, point.offset))
     }
 
     /// Which way the lines of the page run. Selection and hit testing follow

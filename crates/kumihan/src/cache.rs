@@ -33,7 +33,8 @@ use crate::display::Page;
 use crate::fonts::LayoutEnvironmentKey;
 use crate::layout::hyphenate::{Tag, WordLang};
 use crate::location::{
-    moved_page, resume_offset, resume_points, BookPosition, CharOffset, MovedText, PageBounds,
+    moved_page, resume_point, resume_points, BookPosition, CharOffset, MovedText, PageBounds,
+    ResumePoint,
 };
 use crate::pagination::{ChapterSpans, PageSpan, Pagination};
 use crate::reading::{self, PageLabel, PageProgress};
@@ -166,7 +167,7 @@ pub struct PaginationCache {
     /// 移して置いた字の範囲（[`MovedText`]）。ページの番号の順。
     moved: Vec<MovedText>,
     /// 始まりの位置で引き直すと戻れないページ（[`resume_points`]）。ページと `moved` から作る。
-    resume: Vec<(usize, Option<CharOffset>)>,
+    resume: Vec<(usize, Option<ResumePoint>)>,
     /// ページが章の順、章の中は位置の順に並んでいる。そのときは二分探索で引く。
     /// 読み込んだテキストは並んでいないことがあり、そのときは頭から引く。
     ordered: bool,
@@ -835,8 +836,8 @@ impl PaginationCache {
     /// pages no position leads back to.
     pub fn position_of_page(&self, page_index: usize) -> Option<BookPosition> {
         let page = self.pages.get(page_index)?;
-        resume_offset(&self.resume, page_index, page.char_start)
-            .map(|offset| BookPosition::new(page.chapter_index, offset))
+        resume_point(&self.resume, page_index, page.char_start)
+            .map(|point| BookPosition::new(page.chapter_index, point.offset))
     }
 
     /// 章 `chapter_index` のページの番号の範囲。`ordered` のときだけ使う。

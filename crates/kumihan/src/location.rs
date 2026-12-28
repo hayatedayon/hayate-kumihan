@@ -736,15 +736,29 @@ thread_local! {
     pub(crate) static MOVED_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// ページに戻る位置。章の中の文字の位置と、同じ文字の位置にある字の無い物の番号。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResumePoint {
+    pub(crate) offset: CharOffset,
+    /// 字の無い物の番号。今の引き当ては物を区別しないので、いつも `None`。
+    pub(crate) object: Option<u32>,
+}
+
 /// ページ `index`（始まりは `start`）の、`resume_points` の一覧から引いた位置。
-pub(crate) fn resume_offset(
-    points: &[(usize, Option<CharOffset>)],
+pub(crate) fn resume_point(
+    points: &[(usize, Option<ResumePoint>)],
     index: usize,
     start: CharOffset,
-) -> Option<CharOffset> {
+) -> Option<ResumePoint> {
     points
         .binary_search_by_key(&index, |&(page, _)| page)
-        .map_or(Some(start), |i| points[i].1)
+        .map_or(
+            Some(ResumePoint {
+                offset: start,
+                object: None,
+            }),
+            |i| points[i].1,
+        )
 }
 
 /// ページの位置を引き直すと同じページに戻る位置が、そのページの始まりと違うページの一覧。ページの
@@ -753,7 +767,7 @@ pub(crate) fn resume_offset(
 pub(crate) fn resume_points(
     pages: &[PageBounds],
     moved: &[MovedText],
-) -> Vec<(usize, Option<CharOffset>)> {
+) -> Vec<(usize, Option<ResumePoint>)> {
     // 移した字のあるページの、最初の字。
     let mut firsts: Vec<(usize, CharOffset)> = moved.iter().map(|m| (m.page, m.start)).collect();
     firsts.sort_unstable();
@@ -803,7 +817,13 @@ pub(crate) fn resume_points(
             };
             let point = found.then_some(offset);
             if point != Some(page.start) {
-                points.push((index, point));
+                points.push((
+                    index,
+                    point.map(|offset| ResumePoint {
+                        offset,
+                        object: None,
+                    }),
+                ));
             }
             if page.has_text {
                 let end = page.end.max(CharOffset::new(page.start.get() + 1));

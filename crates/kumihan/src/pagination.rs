@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use crate::cache::keyed_book;
 use crate::fonts::LayoutEnvironmentKey;
 use crate::location::{
-    moved_page, resume_offset, resume_points, settle_moved, MovedText, PageBounds,
+    moved_page, resume_point, resume_points, settle_moved, MovedText, PageBounds, ResumePoint,
 };
 use crate::{Book, BookPosition, ChapterRange, CharOffset, Page, TextRange};
 
@@ -97,8 +97,8 @@ impl Pagination {
         let chapters = &self.spans.chapters;
         let after = chapters.partition_point(|c| c.first_page <= page_index);
         let chapter = chapters[..after].last()?.chapter_index;
-        resume_offset(&self.spans.resume, page_index, page.start)
-            .map(|offset| BookPosition::new(chapter, offset))
+        resume_point(&self.spans.resume, page_index, page.start)
+            .map(|point| BookPosition::new(chapter, point.offset))
     }
 
     /// The key of the fonts and limits the pages were made with. See
@@ -189,7 +189,7 @@ pub(crate) struct Spans {
     /// 移して置いた字の範囲（[`MovedText`]）。章の順で、章の中は [`settle_moved`] の並び。
     moved: Vec<MovedText>,
     /// 始まりの位置で引き直すと戻れないページ（[`resume_points`]）。
-    resume: Vec<(usize, Option<CharOffset>)>,
+    resume: Vec<(usize, Option<ResumePoint>)>,
 }
 
 /// 1 章分のページの境。`moved` のページの番号は章の中の番号。
