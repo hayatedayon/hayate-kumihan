@@ -8276,6 +8276,8 @@ struct StyleCache {
     last_child: Option<(u32, u32)>,
     /// ルビの中で使う、指定ごとの整形と塗りの指定。鍵は指定の番地。
     looks: HashMap<(usize, bool), (std::sync::Arc<ComputedStyle>, RunStyle)>,
+    /// ルビの区切りの親の要素、`ruby`、その親から `ruby` の下までの不透明度の積。最後の 1 つ。
+    above: Option<(ElemId, ElemId, f32)>,
     /// 要素の完全な比べ（`==`）をした回数。比べる数が要素の数の 2 乗にならないことをテストが数える。
     #[cfg(test)]
     compares: u64,
@@ -8359,6 +8361,7 @@ impl StyleCache {
             copies: HashMap::new(),
             looks: HashMap::new(),
             last_child: None,
+            above: None,
             #[cfg(test)]
             compares: 0,
             #[cfg(test)]
@@ -8914,12 +8917,28 @@ fn resolve_in_ruby(
             style
         }
     };
-    let mut opacity = ruby_opacity * style.opacity;
-    let mut at = leaf;
-    while let Some(parent) = table.parent(at).filter(|&parent| parent != ruby) {
-        opacity *= resolve_cached(cache, table, css, resolve_ctx, root_default, parent).opacity;
-        at = parent;
-    }
+    // 区切りは親を分け合うことが多い。親より上の不透明度の積は 1 つ覚えて、親ごとに 1 回だけ
+    // たどる。
+    let opacity = match table.parent(leaf).filter(|&parent| parent != ruby) {
+        None => ruby_opacity * style.opacity,
+        Some(parent) => {
+            let above = match cache.above {
+                Some((of, under, above)) if (of, under) == (parent, ruby) => above,
+                _ => {
+                    let mut above = 1.0;
+                    let mut at = Some(parent);
+                    while let Some(id) = at.filter(|&id| id != ruby) {
+                        above *= resolve_cached(cache, table, css, resolve_ctx, root_default, id)
+                            .opacity;
+                        at = table.parent(id);
+                    }
+                    cache.above = Some((parent, ruby, above));
+                    above
+                }
+            };
+            ruby_opacity * style.opacity * above
+        }
+    };
     if opacity == style.opacity {
         return style;
     }
