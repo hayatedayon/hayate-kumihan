@@ -367,6 +367,18 @@ fn opening_a_big_kfx_keeps_the_peak_near_the_file_size() {
     let (book, from_bytes) = peak_growth(|| open_bytes(&bytes, Format::Kfx).unwrap());
     assert_all_images(&book);
     drop(book);
+    // 表紙の名前が無い本の書誌は、本を開かず、章が最初に見せる画像 1 枚だけを持つ。
+    let (info, info_peak) = peak_growth(|| {
+        OpenOptions::default()
+            .open_info_reader(std::io::Cursor::new(&bytes), Format::Kfx)
+            .unwrap()
+    });
+    assert_eq!(info.cover().unwrap().href(), "kfx/resource/loc0.png");
+    assert!(
+        info_peak < IMAGE_BYTES + (1 << 20),
+        "open_info peak {info_peak} B"
+    );
+    drop(info);
     drop(bytes);
 
     // ファイルから開くとき。

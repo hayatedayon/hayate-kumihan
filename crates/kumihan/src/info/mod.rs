@@ -97,7 +97,7 @@ pub struct BookInfo {
 /// The chapters of a MOBI6 book end at marks in its text, so it is read whole,
 /// as is a PDF, a KF8 book or a KFX book that cannot be read in part: parts it
 /// needs are over the size limits of a partial reading, compressed where that
-/// is not taken, or not laid out as expected, or a KFX book names no cover.
+/// is not taken, or not laid out as expected.
 ///
 /// A PDF or a KF8 book whose parts would take too much memory once read (for
 /// example very large objects, or more labels than a partial reading takes) is
