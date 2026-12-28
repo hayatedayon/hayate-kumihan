@@ -7566,12 +7566,14 @@ impl RunState {
     }
 
     /// 上限で止まったことを控える（最初の 1 件だけを残す）。ただし、重い控えが軽い控えに
-    /// 置き換わることはなく、軽いほうから `GlyphAllowance`（本文は切らない）、`BlockItems`
+    /// 置き換わることはなく、軽いほうから `GlyphAllowance`・`MathGlyphs`（本文は切らない）、`BlockItems`
     /// （1 つのブロックの本文を切る）、`DisplayItems`・`Pages`（章の残りを組まない）の順に重い。
     fn note_cut(&self, ceiling: LayoutCeiling) {
         fn weight(c: LayoutCeiling) -> u8 {
             match c {
-                LayoutCeiling::GlyphAllowance(_) | LayoutCeiling::PositionedBoxes(_) => 0,
+                LayoutCeiling::GlyphAllowance(_)
+                | LayoutCeiling::MathGlyphs
+                | LayoutCeiling::PositionedBoxes(_) => 0,
                 LayoutCeiling::BlockItems(_) => 1,
                 LayoutCeiling::DisplayItems(_) | LayoutCeiling::Pages(_) => 2,
             }
@@ -8055,6 +8057,8 @@ pub(crate) enum LayoutCeiling {
     /// 字体が字数より増やす字形の、章ごとの余地（値は、その章の余地）。使い切ったあとは、字形を
     /// 増やす字体を次の字体に回すだけで、本文は切らない。
     GlyphAllowance(usize),
+    /// 式の部品か点の上限。式の形を略すだけで、本文は切らない。
+    MathGlyphs,
     /// 紙の版面の 1 枚に流れから外して置く箱の数の上限。超えた箱は流れの中に置く。
     PositionedBoxes(usize),
 }
@@ -23290,6 +23294,9 @@ fn layout_chapters_inner(
     if shaper.take_glyph_limit_hit() {
         run.state
             .note_cut(LayoutCeiling::GlyphAllowance(shaper.glyph_allowance()));
+    }
+    if std::mem::take(&mut shaper.math_spent) {
+        run.state.note_cut(LayoutCeiling::MathGlyphs);
     }
     run.state.missing_chars.replace(shaper.take_missing());
 

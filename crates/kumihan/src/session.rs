@@ -2460,6 +2460,14 @@ fn cut_warning(chapter_index: usize, cut: Option<layout::LayoutCeiling>) -> Opti
              ({n} boxes): the boxes after that stay in the flow of the text"
             ),
         ),
+        layout::LayoutCeiling::MathGlyphs => (
+            Limit::MathGlyphs,
+            format!(
+                "chapter {chapter_index} reached the limit on the glyphs that draw the shapes of \
+             MathML (the parts of stretched operators and the dots of slanted lines): later \
+             formulas are drawn more plainly, and the text is laid out in full"
+            ),
+        ),
         layout::LayoutCeiling::GlyphAllowance(n) => (
             Limit::GlyphAllowance,
             format!(

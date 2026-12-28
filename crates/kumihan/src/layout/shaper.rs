@@ -78,6 +78,8 @@ pub(super) struct Shaper<'a> {
         HashMap<(fontdb::ID, u16, bool), Option<std::sync::Arc<super::math_table::Construction>>>,
     /// この章の数式が、斜めの線と円にまだ使える点の数。
     pub(super) math_dots: usize,
+    /// 部品か点の残りが足りなかった式がある。
+    pub(super) math_spent: bool,
     /// 章の残りの部品の字形の数。[`MAX_CHAPTER_PIECES`] から減る。
     pub(super) math_pieces: usize,
     /// 行内の要素の `line-height` を持つ字を作った。区間を作る所で読んで戻す。
@@ -174,6 +176,7 @@ impl<'a> Shaper<'a> {
             starts: Vec::new(),
             carets: HashMap::new(),
             math_dots: MAX_CHAPTER_DOTS,
+            math_spent: false,
             math_pieces: MAX_CHAPTER_PIECES,
             line_heights_seen: false,
             break_scratch: Default::default(),

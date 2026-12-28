@@ -5,7 +5,8 @@ use crate::book::{Book, ChapterPart};
 use crate::display::{DisplayItem, GlyphPlacement, Page};
 use crate::layout::{FORCE_BREAKS, NO_BREAKS, WHOLE_PAGE};
 use crate::{
-    BookPosition, ChapterRange, CharOffset, Engine, LayoutSettings, TextRange, WritingMode,
+    BookPosition, ChapterRange, CharOffset, Engine, LayoutSettings, LayoutWarningKind, Limit,
+    TextRange, WritingMode,
 };
 
 const BASELINE_RATIO: f32 = crate::display::BASELINE_RATIO;
@@ -2508,6 +2509,47 @@ fn the_parts_of_stretched_fences_are_limited_in_a_chapter() {
     assert!((200_000..=200_000 + 60 * 200).contains(&all), "{all}");
 }
 
+/// 式の字形の知らせの数。
+fn math_limit_notices(body: &str) -> usize {
+    const TABLE: &[u8] = include_bytes!("../tests/fonts/HayateTestMathTable.ttf");
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let family = engine
+        .load_user_font_bytes(SERIF)
+        .unwrap()
+        .families
+        .remove(0);
+    engine.load_user_font_bytes(TABLE).unwrap();
+    let settings = LayoutSettings {
+        font_family: family,
+        ..Default::default()
+    };
+    let body = format!("<style>math {{ font-family: HayateTestMathTable }}</style>{body}");
+    engine
+        .session(book(&body))
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .warnings
+        .iter()
+        .filter(|w| w.kind == LayoutWarningKind::LimitReached(Limit::MathGlyphs))
+        .count()
+}
+
+/// 部品や点の残りが尽きて式の形を略したときは、章に 1 回だけ知らせる。
+#[test]
+fn running_out_of_math_glyphs_is_reported_once_for_a_chapter() {
+    let fences = format!("<p>{}</p>", mathml(&tall_fences(600), true));
+    assert_eq!(math_limit_notices(&fences.repeat(3)), 1);
+    let circles = "<menclose notation=\"circle\"><mi>x</mi></menclose>".repeat(40);
+    let circles = format!("<p>{}</p>", mathml(&circles, true));
+    assert_eq!(math_limit_notices(&circles), 1);
+    let plain = format!("<p>{}</p>", mathml(&tall_fences(3), true));
+    assert_eq!(math_limit_notices(&plain), 0);
+}
+
 /// 表の無い字体の部品も、同じ残りから使う。
 #[test]
 fn the_parts_of_fences_without_a_table_are_limited_too() {
@@ -2687,6 +2729,63 @@ fn a_pair_of_fences_is_stretched_or_left_together() {
         let split: Vec<_> = fences[lone..]
             .chunks(2)
             .filter(|pair| (pair[0] > 1) != (pair[1] > 1))
+            .collect();
+        assert!(split.is_empty(), "{split:?}");
+        assert!(fences.iter().any(|&f| f > 1) && fences.contains(&1));
+    }
+}
+
+/// 残りが尽きる所でも、同じ行に 3 つ並ぶ伸ばす字は 3 つとも伸ばすか、3 つとも部品を使わずに置く。
+#[test]
+fn three_fences_of_one_row_are_stretched_or_left_together() {
+    let three = "<mrow><mo stretchy=\"true\">(</mo><mspace height=\"8em\"/>\
+                 <mo stretchy=\"true\">(</mo><mo stretchy=\"true\">(</mo></mrow>";
+    // 式が分かれず縮まないように、ページを広くする。
+    // 尽きる所が 3 つの境目にも中にも来るように、単独の括弧を前に置く場合も組む。
+    let solo = "<mrow><mo stretchy=\"true\">(</mo><mspace height=\"8em\"/></mrow>";
+    for (head, lone) in [("", 0), (solo, 1)] {
+        let inner = format!("{head}{}", three.repeat(200));
+        let body = format!("<p>{}</p>", mathml(&inner, true));
+        let mut engine = Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        let family = engine
+            .load_user_font_bytes(SERIF)
+            .unwrap()
+            .families
+            .remove(0);
+        engine
+            .load_user_font_bytes(include_bytes!("../tests/fonts/HayateTestMathTable.ttf"))
+            .unwrap();
+        let settings = LayoutSettings {
+            font_family: family,
+            page_width: 20_000.0,
+            page_height: 600.0,
+            ..Default::default()
+        };
+        let body = format!("<style>math {{ font-family: HayateTestMathTable }}</style>{body}");
+        let pages = engine
+            .session(book(&body))
+            .unwrap()
+            .layout(&settings)
+            .unwrap()
+            .pages;
+        // 括弧ごとの字形の数。本文の字を指すのは最初の部品だけで、残りはその続き。
+        let mut fences: Vec<usize> = Vec::new();
+        for g in glyphs(&pages) {
+            if matches!(g.source_char(), 'x' | '+') {
+                continue;
+            }
+            match fences.last_mut() {
+                Some(count) if g.text_range().is_empty() => *count += 1,
+                _ => fences.push(1),
+            }
+        }
+        assert_eq!(fences.len(), 600 + lone);
+        let split: Vec<_> = fences[lone..]
+            .chunks(3)
+            .filter(|row| row.iter().any(|&f| (f > 1) != (row[0] > 1)))
             .collect();
         assert!(split.is_empty(), "{split:?}");
         assert!(fences.iter().any(|&f| f > 1) && fences.contains(&1));

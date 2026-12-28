@@ -1654,7 +1654,7 @@ impl MathBox {
         thick: f32,
         color: [u8; 4],
         budget: &mut usize,
-    ) {
+    ) -> bool {
         let length = (to.0 - from.0).hypot(to.1 - from.1);
         let dots = ((length / thick.max(0.5)).ceil() as usize).clamp(1, consts::MAX_DOTS);
         let Some(left) = budget.checked_sub(dots + 1) else {
@@ -1665,7 +1665,7 @@ impl MathBox {
             } else {
                 self.rule(mid_x - thick / 2.0, from.1.min(to.1), thick, dy, color);
             }
-            return;
+            return false;
         };
         *budget = left;
         for i in 0..=dots {
@@ -1674,6 +1674,7 @@ impl MathBox {
             let y = from.1 + (to.1 - from.1) * t;
             self.rule(x - thick / 2.0, y - thick / 2.0, thick, thick, color);
         }
+        true
     }
     fn scale(&mut self, factor: f32) {
         for (g, x, y) in &mut self.glyphs {
@@ -1795,6 +1796,8 @@ struct Typesetter<'a, 'b> {
     dots: usize,
     /// 残りの、伸ばす演算子の部品の字形の数。
     pieces: usize,
+    /// 部品か点の残りが足りず、式の形を略した所がある。
+    spent: bool,
     /// 上限を超えて、中身の一部を組めなかった。
     truncated: bool,
     /// 書体を移した字をどう組むか（字と書体ごとに 1 度だけ決める）。
@@ -2033,8 +2036,13 @@ impl Typesetter<'_, '_> {
         let variant = built.variants.iter().find(|v| v.1 >= em);
         if variant.is_none() {
             if let Some((parts, length)) =
-                super::math_table::assemble(&built.parts, built.min_overlap, em)
-                    .filter(|(parts, _)| parts.len() <= self.pieces)
+                super::math_table::assemble(&built.parts, built.min_overlap, em).filter(
+                    |(parts, _)| {
+                        let fits = parts.len() <= self.pieces;
+                        self.spent |= !fits;
+                        fits
+                    },
+                )
             {
                 let mut glyphs = Vec::with_capacity(parts.len());
                 let mut advance = 0.0_f32;
@@ -2160,8 +2168,13 @@ impl Typesetter<'_, '_> {
         let variant = built.variants.iter().find(|v| v.1 >= em);
         if variant.is_none() {
             if let Some((parts, length)) =
-                super::math_table::assemble(&built.parts, built.min_overlap, em)
-                    .filter(|(parts, _)| parts.len() <= self.pieces)
+                super::math_table::assemble(&built.parts, built.min_overlap, em).filter(
+                    |(parts, _)| {
+                        let fits = parts.len() <= self.pieces;
+                        self.spent |= !fits;
+                        fits
+                    },
+                )
             {
                 self.pieces -= parts.len();
                 let glyphs = parts
@@ -3146,6 +3159,7 @@ impl Typesetter<'_, '_> {
                 let count = (length / (dash + gap)).ceil().max(1.0) as usize;
                 let Some(left) = self.dots.checked_sub(count) else {
                     piece(0.0, length);
+                    self.spent = true;
                     return;
                 };
                 self.dots = left;
@@ -3207,14 +3221,14 @@ impl Typesetter<'_, '_> {
             bx.rule(w - thick, top, thick, bottom - top, color);
         }
         if has("radical") {
-            bx.line(
+            self.spent |= !bx.line(
                 (0.0, (top + bottom) / 2.0),
                 (pad / 2.0, bottom),
                 thick,
                 color,
                 &mut self.dots,
             );
-            bx.line(
+            self.spent |= !bx.line(
                 (pad / 2.0, bottom),
                 (pad, top),
                 thick,
@@ -3229,13 +3243,13 @@ impl Typesetter<'_, '_> {
             bx.rule((w - thick) / 2.0, top, thick, bottom - top, color);
         }
         if has("updiagonalstrike") {
-            bx.line((0.0, bottom), (w, top), thick, color, &mut self.dots);
+            self.spent |= !bx.line((0.0, bottom), (w, top), thick, color, &mut self.dots);
         }
         if has("downdiagonalstrike") {
-            bx.line((0.0, top), (w, bottom), thick, color, &mut self.dots);
+            self.spent |= !bx.line((0.0, top), (w, bottom), thick, color, &mut self.dots);
         }
         if has("phasorangle") {
-            bx.line((0.0, bottom), (pad, top), thick, color, &mut self.dots);
+            self.spent |= !bx.line((0.0, bottom), (pad, top), thick, color, &mut self.dots);
         }
         if has("circle") {
             // 中身を囲む楕円。
@@ -3247,6 +3261,7 @@ impl Typesetter<'_, '_> {
                 consts::MAX_DOTS
             } else {
                 bx.rule(0.0, bottom - thick, w, thick, color);
+                self.spent = true;
                 0
             };
             for i in 0..dots {
@@ -3309,10 +3324,12 @@ impl Typesetter<'_, '_> {
         let mut shifts: Vec<(f32, f32)> = Vec::new();
         // `fences` は字形の番号の昇順。
         let mut next = fences.iter().peekable();
-        // 何番目の伸ばす字か。括弧は開きと閉じの順に並ぶので、2 つずつを対として扱う。
+        // 何番目の伸ばす字か。括弧は開きと閉じの順に並ぶので、2 つずつを対として扱う。行の伸ばす字が
+        // 4 つまでなら、`|` をはさむ括弧のように全部を 1 組にする。
         let mut fence = 0usize;
-        // 対の片方だけが伸びないように、残りが 2 つ分に満たない対には部品を使わせない。その間、
-        // 残りは `aside` に預かる。
+        let group = if fences.len() <= 4 { fences.len() } else { 2 };
+        // 組の一部だけが伸びないように、残りが組の数の分に満たなければ部品を使わせない。その間、
+        // 残りは `aside` に預かる。1 度預けたら、この行の終わりまで預ける（残りは増えない）。
         let (mut hold, mut aside) = (false, 0usize);
         for (index, (g, x, y)) in bx.glyphs.drain(..).enumerate() {
             self.pieces += std::mem::take(&mut aside);
@@ -3323,8 +3340,8 @@ impl Typesetter<'_, '_> {
                 assembled.push((g, x, y));
                 continue;
             };
-            if fence % 2 == 0 {
-                hold = fence + 1 < fences.len() && self.pieces < 2 * super::math_table::MAX_PARTS;
+            if !hold && group > 1 && fence.is_multiple_of(group) {
+                hold = self.pieces < group * super::math_table::MAX_PARTS;
             }
             fence += 1;
             if hold {
@@ -3371,6 +3388,7 @@ impl Typesetter<'_, '_> {
             let count = ((height / (size * 0.85)).ceil() as usize).clamp(2, 24);
             // 部品の字を持つ字で残りが足りなければ、伸ばさない字を置く。
             if count > self.pieces {
+                self.spent = true;
                 assembled.push((g, x, y));
                 continue;
             }
@@ -3709,6 +3727,7 @@ pub(super) fn math_item(
     let mut typesetter = Typesetter {
         dots,
         pieces,
+        spent: false,
         truncated: false,
         shapes: Default::default(),
         choices: HashMap::new(),
@@ -3775,6 +3794,7 @@ pub(super) fn math_item(
     let used = dots - typesetter.dots;
     typesetter.shaper.math_dots -= used;
     typesetter.shaper.math_pieces -= pieces - typesetter.pieces;
+    typesetter.shaper.math_spent |= typesetter.spent;
     if truncated || bx.width <= 0.0 {
         return None;
     }
