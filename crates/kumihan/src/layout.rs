@@ -23733,25 +23733,39 @@ fn layout_chapters_inner(
 /// ページの字の範囲を、グリフの位置から求める。`previous_end` は章の前のページの終わりで、字の無い
 /// ページは、最初の画像の位置か、前のページの終わり（章の最初のページは 0）の空の範囲にする。
 /// 移した字の範囲を、章と始まりの順の、重ならない範囲にする。移した行の中の表の下の題は、
-/// 行の範囲の内にありながら外に置くので、行の範囲を題の前と後ろに分ける。
+/// 行の範囲の内にありながら外に置くので、行の範囲を題の前と後ろに分ける。重なる所は、後から
+/// 始まる範囲（始まりが同じなら短い方）のものにする。
 fn disjoint_ranges(mut ranges: Vec<(usize, u32, u32)>) -> Vec<(usize, u32, u32)> {
     ranges.sort_unstable_by_key(|&(chapter, lo, hi)| (chapter, lo, std::cmp::Reverse(hi)));
     let mut apart: Vec<(usize, u32, u32)> = Vec::with_capacity(ranges.len());
-    for (chapter, lo, hi) in ranges {
-        match apart.last_mut() {
-            Some(last) if last.0 == chapter && lo < last.2 => {
-                let end = last.2;
-                last.2 = lo;
-                if last.1 == lo {
-                    apart.pop();
-                }
-                apart.push((chapter, lo, hi.min(end)));
-                if hi < end {
-                    apart.push((chapter, hi, end));
-                }
-            }
-            _ => apart.push((chapter, lo, hi)),
+    // 開いている範囲の章と終わり。上ほど後から始まり、終わりが手前。
+    let mut open: Vec<(usize, u32)> = Vec::new();
+    // ここまでは `apart` に出した。
+    let mut at = 0;
+    let mut emit = |chapter: usize, from: u32, to: u32| {
+        if from < to {
+            apart.push((chapter, from, to));
         }
+    };
+    for (chapter, lo, hi) in ranges {
+        while let Some(&(c, end)) = open.last().filter(|&&(c, end)| c != chapter || end <= lo) {
+            emit(c, at, end);
+            at = at.max(end);
+            open.pop();
+        }
+        if let Some(&(c, _)) = open.last() {
+            emit(c, at, lo);
+        }
+        at = lo;
+        // 新しい範囲より先に終わる範囲は、この後に残る所が無い。
+        while open.last().is_some_and(|&(_, end)| end <= hi) {
+            open.pop();
+        }
+        open.push((chapter, hi));
+    }
+    while let Some((c, end)) = open.pop() {
+        emit(c, at, end);
+        at = at.max(end);
     }
     apart
 }
@@ -24216,6 +24230,60 @@ mod flow_advance_tests {
             let laid = lay(&columns, css, false, at);
             assert!(laid.outcome.pages.is_empty(), "cancelled at check {at}");
             assert_eq!(laid.outcome.cut, None, "cancelled at check {at}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod disjoint_ranges_tests {
+    use super::disjoint_ranges;
+
+    /// 出た範囲は章と始まりの順で重ならず、入れた範囲の字をちょうど覆う。
+    fn check(ranges: &[(usize, u32, u32)]) {
+        let apart = disjoint_ranges(ranges.to_vec());
+        assert!(
+            apart.iter().all(|&(_, lo, hi)| lo < hi),
+            "{ranges:?} {apart:?}"
+        );
+        assert!(
+            apart
+                .windows(2)
+                .all(|w| (w[0].0, w[0].2) <= (w[1].0, w[1].1)),
+            "{ranges:?} {apart:?}"
+        );
+        let covered = |list: &[(usize, u32, u32)], chapter, at| {
+            list.iter()
+                .any(|&(c, lo, hi)| c == chapter && lo <= at && at < hi)
+        };
+        for chapter in 0..3 {
+            for at in 0..40 {
+                assert_eq!(
+                    covered(&apart, chapter, at),
+                    covered(ranges, chapter, at),
+                    "{chapter} {at}: {ranges:?} {apart:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ranges_nested_three_deep_or_partly_overlapping_stay_apart() {
+        check(&[(0, 0, 30), (0, 5, 20), (0, 8, 10)]);
+        check(&[(0, 0, 10), (0, 5, 15), (0, 12, 13)]);
+        check(&[(0, 0, 30), (0, 2, 6), (0, 6, 9), (0, 7, 8), (1, 1, 4)]);
+        let mut seed = 1u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        for _ in 0..3000 {
+            let ranges: Vec<(usize, u32, u32)> = (0..1 + next(6))
+                .map(|_| {
+                    let lo = next(30) as u32;
+                    (next(3) as usize, lo, lo + 1 + next(9) as u32)
+                })
+                .collect();
+            check(&ranges);
         }
     }
 }
