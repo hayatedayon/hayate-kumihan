@@ -510,7 +510,7 @@ pub(crate) fn is_weak_heading_label(label: &str) -> bool {
 
 /// Heading for a bookmark list entry: the governing table of
 /// contents label, with its parent prepended when the label
-/// only numbers the section (「上 › 五」), capped like the
+/// only numbers the section (`上 › 五`), capped like the
 /// host's bookmark labels.
 pub fn bookmark_heading(book: &Book, position: BookPosition) -> Option<String> {
     crate::book::guarded_default(|| {

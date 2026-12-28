@@ -162,7 +162,7 @@ const _: fn() = || {
 };
 
 impl std::fmt::Debug for BookBuilder {
-    /// 中身は出さず、数と大きさだけを出す。
+    /// Leaves the contents out and shows only counts and sizes.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         fn bytes<T: AsRef<[u8]>>(items: &[(String, T)]) -> usize {
             items.iter().map(|i| i.1.as_ref().len()).sum()

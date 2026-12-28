@@ -66,7 +66,7 @@ pub struct Progress {
 ///
 /// # fn main() -> hayate_kumihan::Result<()> {
 /// let mut engine = Engine::new();
-/// # // テスト用の字体は公開するクレートに入らないので、無い所では組まずに終える。
+/// # // The test font is not part of the published crate, so end without typesetting where it is missing.
 /// # let font = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fonts/HayateTestSerif.ttf");
 /// # let Ok(font) = std::fs::read(font) else { return Ok(()) };
 /// # engine.load_user_font_bytes(&font)?;

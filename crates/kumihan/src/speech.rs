@@ -37,7 +37,7 @@ use crate::{BookPosition, ChapterRange, CharOffset, Result, TextRange};
 #[non_exhaustive]
 pub enum RubyHandling {
     /// Read the reading (`rt`) in place of the base text, so a ruby such as
-    /// 本気《マジ》 is read as written in the ruby. A ruby without a reading
+    /// `本気《マジ》` is read as written in the ruby. A ruby without a reading
     /// is read as its base text. This is the default.
     #[default]
     Reading,
@@ -1221,11 +1221,11 @@ fn push_escaped(out: &mut String, chars: impl Iterator<Item = char>) {
 impl<'a> crate::book::Chapter<'a> {
     /// Splits the chapter into sentences to read aloud.
     ///
-    /// Sentences end at 。！？ and their ASCII forms, and at a paragraph break;
+    /// Sentences end at `。！？` and their ASCII forms, and at a paragraph break;
     /// closing quotes and brackets stay with their sentence, a decimal point
-    /// and a run of dots do not end one, and a sentence inside 「」『』（） is not
-    /// split at a full stop inside it, so 「はい。いいえ。」と彼は言った。 gives
-    /// 「はい。いいえ。」 and と彼は言った。. A sentence longer than
+    /// and a run of dots do not end one, and a sentence inside `「」『』（）` is not
+    /// split at a full stop inside it, so `「はい。いいえ。」と彼は言った。` gives
+    /// `「はい。いいえ。」` and `と彼は言った。`. A sentence longer than
     /// [`SpeechOptions::max_segment_chars`] is split at the next comma.
     ///
     /// A stretch with no letter or digit in it (a paragraph of only dashes or

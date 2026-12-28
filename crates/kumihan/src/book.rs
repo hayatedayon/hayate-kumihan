@@ -300,7 +300,7 @@ impl std::ops::DerefMut for Book {
 }
 
 impl std::fmt::Debug for Book {
-    /// 中身は出さない。
+    /// Leaves the contents out.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Book")
             .field("title", &self.title)
@@ -2033,7 +2033,7 @@ pub struct Chapter<'a> {
 }
 
 impl std::fmt::Debug for Chapter<'_> {
-    /// 中身は出さない。
+    /// Leaves the contents out.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Chapter")
             .field("index", &self.index)
