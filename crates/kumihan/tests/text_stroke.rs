@@ -2,13 +2,14 @@
 
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::{epub_bytes, xhtml, EpubItem};
 use hayate_kumihan::formats::Format;
 use hayate_kumihan::{
-    Color, DisplayItem, Engine, GlyphPlacement, LayoutSettings, OpenOptions, Page, StrokeOrder,
-    TextStroke, WritingMode,
+    Color, Engine, Glyph, LayoutSettings, OpenOptions, Page, StrokeOrder, TextStroke, WritingMode,
 };
 
 const FONT: &str = concat!(
@@ -70,11 +71,11 @@ fn page(css: &str, body: &str) -> Page {
     page_in(&engine, css, body, &settings(&family))
 }
 
-fn glyphs(page: &Page) -> Vec<&GlyphPlacement> {
-    page.items()
-        .iter()
+fn glyphs(page: &Page) -> Vec<Glyph<'_>> {
+    flat(page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Glyph(glyph) => Some(glyph),
+            Flat::Glyph(glyph) => Some(glyph),
             _ => None,
         })
         .collect()
@@ -148,11 +149,10 @@ fn the_fill_colour_colours_the_glyph_and_not_its_underline() {
         r#"<p style="color:blue;-webkit-text-fill-color:red;text-decoration:underline">あ</p>"#,
     );
     assert_eq!(glyphs(&page)[0].color(), RED);
-    let underline: Vec<Color> = page
-        .items()
-        .iter()
+    let underline: Vec<Color> = flat(&page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Rect(rect) => Some(rect.color()),
+            Flat::Rect(rect) => Some(rect.color()),
             _ => None,
         })
         .collect();
@@ -333,7 +333,7 @@ fn an_emphasis_mark_has_the_text_colour_and_the_line() {
 fn the_paint_bounds_reach_past_the_line() {
     let bounds = |declarations: &str| {
         let page = page("", &format!(r#"<p style="{declarations}">あ</p>"#));
-        page.items()[0].paint_bounds()
+        flat(&page)[0].paint_bounds()
     };
     let (plain, lined) = (bounds(""), bounds("-webkit-text-stroke:8px red"));
     assert!(

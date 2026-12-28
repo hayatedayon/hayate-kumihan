@@ -101,9 +101,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 描画器を自分で書くときは、SVG の画素は `decode_at` に表示の大きさを渡して作り、`cache_key` と大きさを鍵にして使い回してください。
 本のラスター画像の `ImageHandle::decode` も呼ぶたびに画素を作るので、同じように覚えてください。
 返る画素は頼んだ大きさより小さいことがあるので、返った大きさを読んでください。
-字を画素ではなく道形で描く描画器は、`Fonts::glyph_outline` で字形の輪郭を取り、`GlyphPlacement::outline_transform` でページの位置へ移して塗ります。
+字を画素ではなく道形で描く描画器は、`Fonts::glyph_outline` で字形の輪郭を取り、`Glyph::outline_transform` でページの位置へ移して塗ります。
 色の層や画像でできた字形には輪郭が無く `GlyphError::NoOutline` が返るので、`Fonts::glyph_image` の画素で描いてください。
-色の層の字形も道と塗りで描くときは、`Fonts::glyph_paint` が返す切り抜きと塗りの手順を使い、`GlyphPlacement::paint_transform` でページの位置へ移してください。
+色の層の字形も道と塗りで描くときは、`Fonts::glyph_paint` が返す切り抜きと塗りの手順を使い、`Glyph::paint_transform` でページの位置へ移してください。
 参照の描画器は画素を覚えるので、本を閉じるときは `clear_image_cache` で空にできます。
 次のページの画像は、`preload` を呼ぶと描画の前に作れます。
 描画を待たせずに別のスレッドで作るときは、`plan_preload`、`PreloadPlan::decode`、`keep_preloaded` の順に呼びます。
@@ -167,7 +167,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 要素の `line-height` が行の高さに効くようになったので、`line_pitch` を指定しない設定では、指定のある本の行の高さとページの切れ目が変わります。
 今までの詰め方にするには `line_pitch` を指定してください。
-表示リストを自分で描く場合は、字の縁の線 `GlyphPlacement::effects().stroke` も描いてください（描かないと、塗りが透明な字が見えない本があります）。
+表示リストを自分で描く場合は、字の縁の線 `Glyph::effects().stroke` も描いてください（描かないと、塗りが透明な字が見えない本があります）。
 線の画素は `Fonts::glyph_stroke_image` で作れ、道形で描く場合は `Fonts::glyph_outline` の輪郭を太さ `stroke.width` の角の丸い線にして `stroke.color` で描き、塗りとの前後は `stroke.order` に従います。
 読み上げは、既定で `aria-hidden="true"` の下の字を読まなくなりました。
 読むには、足した `SpeechOptions::include_aria_hidden` を真にしてください。

@@ -3,10 +3,11 @@
 //! 字体の整形の回数が、章ごとに上限の内に収まることを確かめる。確保の最大値と大きい確保の回数は、
 //! 割り当てから数えるので、機械の速さによらず毎回同じ値になる。確保の数え方が他のテストに混ざらない
 //! よう、このファイルのテストは 1 つだけにする。
+mod items;
+use items::{flat, Flat};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hayate_kumihan::display::DisplayItem;
 use hayate_kumihan::{
     Book, BookBuilder, Engine, LayoutSettings, LayoutWarningKind, Limit, WritingMode,
 };
@@ -131,8 +132,8 @@ fn measure_book(font: &[u8], book: Book) -> Measured {
     let glyphs = laid
         .pages
         .iter()
-        .flat_map(|page| page.items())
-        .filter(|item| matches!(item, DisplayItem::Glyph(_)))
+        .flat_map(flat)
+        .filter(|item| matches!(item, Flat::Glyph(_)))
         .count();
     let limit_reached = laid.warnings.iter().any(|w| {
         matches!(

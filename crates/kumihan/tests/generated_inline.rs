@@ -2,9 +2,10 @@
 //! 字には数えない。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 use std::io::Write as _;
 
-use hayate_kumihan::display::DisplayItem;
 use hayate_kumihan::formats::Format;
 use hayate_kumihan::{Book, Engine, LayoutSettings, OpenOptions, WritingMode};
 
@@ -73,9 +74,9 @@ fn painted(css: &str, body: &str, mode: WritingMode) -> Vec<Painted> {
     let pages = session.layout(&settings).unwrap().pages;
     pages
         .iter()
-        .flat_map(|p| p.items())
+        .flat_map(flat)
         .filter_map(|item| match item {
-            DisplayItem::Glyph(g) => Some(Painted {
+            Flat::Glyph(g) => Some(Painted {
                 c: g.source_char(),
                 x: g.cell().x,
                 y: g.cell().y,
@@ -278,11 +279,10 @@ fn a_link_stays_on_its_own_element() {
     let mut session = engine.session(book_with("en", css, body)).unwrap();
     let pages = session.layout(&LayoutSettings::default()).unwrap().pages;
     let glyph_x = |c: char| {
-        pages[0]
-            .items()
-            .iter()
+        flat(&pages[0])
+            .into_iter()
             .find_map(|i| match i {
-                DisplayItem::Glyph(g) if g.source_char() == c => Some(g.cell().x),
+                Flat::Glyph(g) if g.source_char() == c => Some(g.cell().x),
                 _ => None,
             })
             .unwrap()
@@ -465,18 +465,18 @@ fn a_line_beside_raised_combined_digits_moves_with_them() {
         let mut settings = LayoutSettings::default();
         settings.writing_mode = Some(WritingMode::Vertical);
         let pages = session.layout(&settings).unwrap().pages;
-        let items = pages[0].items();
+        let items = flat(&pages[0]);
         let line = items
             .iter()
             .find_map(|i| match i {
-                DisplayItem::Rect(r) => Some(r.rect().x),
+                Flat::Rect(r) => Some(r.rect().x),
                 _ => None,
             })
             .unwrap();
         let digit = items
             .iter()
             .find_map(|i| match i {
-                DisplayItem::Glyph(g) if g.source_char() == '1' => Some(g.cell().x),
+                Flat::Glyph(g) if g.source_char() == '1' => Some(g.cell().x),
                 _ => None,
             })
             .unwrap();

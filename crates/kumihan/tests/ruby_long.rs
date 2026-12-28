@@ -2,11 +2,13 @@
 #![cfg(feature = "epub")]
 
 mod common;
+mod items;
 
 use common::{epub_bytes, xhtml, EpubItem};
 use hayate_kumihan::{
-    display::GlyphRole, formats::Format, Book, DisplayItem, Engine, LayoutSettings, OpenOptions,
+    display::GlyphRole, formats::Format, Book, Engine, LayoutSettings, OpenOptions,
 };
+use items::{flat, Flat};
 
 const FONT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -74,8 +76,8 @@ fn rows(body: &str, vertical: bool, css: &str) -> Vec<Row> {
     let before = vertical == css.contains("ruby-position:under");
     for role in [GlyphRole::Base, GlyphRole::Annotation] {
         for (number, page) in pages.iter().enumerate() {
-            for item in page.items() {
-                let DisplayItem::Glyph(g) = item else {
+            for item in flat(page) {
+                let Some(g) = item.glyph() else {
                     continue;
                 };
                 if g.role() != role {
@@ -240,8 +242,8 @@ fn placed(body: &str, vertical: bool, label: &str) -> Vec<Cell> {
     let pages = lay(body, vertical, "");
     let (mut out, mut cells) = (Vec::new(), Vec::new());
     for (number, page) in pages.iter().enumerate() {
-        for item in page.items() {
-            let DisplayItem::Glyph(g) = item else {
+        for item in flat(page) {
+            let Some(g) = item.glyph() else {
                 continue;
             };
             let c = g.cell();
@@ -413,8 +415,8 @@ fn pages_holding_only_a_reading_keep_positions_in_order() {
             .unwrap();
         // 本文の字が無いページがある。
         let only_reading = pages.iter().filter(|p| {
-            p.items().iter().all(|i| match i {
-                DisplayItem::Glyph(g) => g.role() == GlyphRole::Annotation,
+            flat(p).iter().all(|i| match i {
+                Flat::Glyph(g) => g.role() == GlyphRole::Annotation,
                 _ => true,
             })
         });
@@ -466,8 +468,8 @@ fn each_line_of_a_right_to_left_ruby_keeps_the_direction_of_the_text() {
     let lines = |body: &str| {
         let mut placed: Vec<(usize, i32, i32, char)> = Vec::new();
         for (number, page) in lay(body, false, "").iter().enumerate() {
-            for item in page.items() {
-                if let DisplayItem::Glyph(g) = item {
+            for item in flat(page) {
+                if let Some(g) = item.glyph() {
                     if g.role() == GlyphRole::Base {
                         let c = g.cell();
                         placed.push((number, c.y as i32, c.x as i32, g.source_char()));

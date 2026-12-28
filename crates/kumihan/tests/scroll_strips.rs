@@ -1,12 +1,14 @@
 //! スクロール表示で帯をつないだ後、後ろの帯の中身が前の帯の中身に重ならないこと。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::{epub_bytes, png_gray1, xhtml, EpubItem};
 use hayate_kumihan::{
-    formats::Format, CharOffset, DisplayItem, Engine, LayoutSettings, OpenOptions, Page, Rect,
-    ScrollMode, WritingMode,
+    formats::Format, CharOffset, Engine, LayoutSettings, OpenOptions, Page, Rect, ScrollMode,
+    WritingMode,
 };
 
 const SERIF: &str = concat!(
@@ -77,11 +79,11 @@ fn scroll_on(
 
 /// 描く中身の矩形を、本文の字の番号で前後に分ける。
 fn boxes(page: &Page) -> Vec<(Option<CharOffset>, Rect)> {
-    page.items()
-        .iter()
+    flat(page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Glyph(g) => Some((Some(g.text_range().start()), g.cell())),
-            DisplayItem::Image(image) => Some((None, image.rect())),
+            Flat::Glyph(g) => Some((Some(g.text_range().start()), g.cell())),
+            Flat::Image(image) => Some((None, image.rect())),
             _ => None,
         })
         .collect()

@@ -1,10 +1,14 @@
 //! The file behind an image handle, and pixels shrunk to a size.
 
+#[cfg(feature = "svg")]
+mod items;
 use hayate_kumihan::display::{DecodedImage, ImageHandle};
 use hayate_kumihan::ErrorKind;
 #[cfg(feature = "svg")]
-use hayate_kumihan::{BookBuilder, DisplayItem, Engine, LayoutSettings};
+use hayate_kumihan::{BookBuilder, Engine, LayoutSettings};
 use image::{ImageEncoder, Rgb, RgbImage};
+#[cfg(feature = "svg")]
+use items::{flat, Flat};
 
 fn png(width: u32, height: u32) -> Vec<u8> {
     let picture = RgbImage::from_pixel(width, height, Rgb([200, 100, 50]));
@@ -48,9 +52,9 @@ fn placed(files: &[(&str, &[u8])], body: &str) -> Vec<ImageHandle> {
         .pages;
     pages
         .iter()
-        .flat_map(|page| page.items())
+        .flat_map(flat)
         .filter_map(|item| match item {
-            DisplayItem::Image(image) => Some(image.image().clone()),
+            Flat::Image(image) => Some(image.image().clone()),
             _ => None,
         })
         .collect()

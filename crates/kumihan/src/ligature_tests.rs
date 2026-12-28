@@ -127,7 +127,7 @@ fn a_spread_of_typeset_pages_does_not_split_by_the_other_page() {
         .unwrap()
         .page;
     let ligatures: Vec<_> = page
-        .items()
+        .items
         .iter()
         .filter_map(|item| match item {
             DisplayItem::Glyph(g) if g.cell().width > 0.0 => Some(g.cell()),

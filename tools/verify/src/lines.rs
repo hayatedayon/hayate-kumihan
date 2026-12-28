@@ -1,18 +1,18 @@
 //! 合成の本の全部のページで、行の箱と字の欄がずれていないことを確かめる。
 //! 置いた後に項目だけを動かして行を置き去りにすると、ここで見つかる。
 
+use crate::items::{flat, Flat};
 use hayate_kumihan::display::GlyphRole;
-use hayate_kumihan::{
-    CharOffset, DisplayItem, Engine, GlyphPlacement, LineBox, OpenOptions, Page, WritingMode,
-};
+use hayate_kumihan::Glyph;
+use hayate_kumihan::{CharOffset, Engine, LineBox, OpenOptions, Page, WritingMode};
 
 use crate::synth::{cases, TEST_FONT};
 use crate::{base_settings, layout_pages};
 
 /// 本文の字で、欄に大きさがあり、描く所が変形されていないもの。
-fn placed_glyphs(page: &Page) -> impl Iterator<Item = &GlyphPlacement> {
-    page.items().iter().filter_map(|item| match item {
-        DisplayItem::Glyph(g)
+fn placed_glyphs(page: &Page) -> impl Iterator<Item = Glyph<'_>> {
+    flat(page).into_iter().filter_map(|item| match item {
+        Flat::Glyph(g)
             if g.role() == GlyphRole::Base
                 && !g.text_range().is_empty()
                 && g.cell().width > 0.0

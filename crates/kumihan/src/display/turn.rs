@@ -594,7 +594,10 @@ mod tests {
         }
         let lines = LineLookup::new(spread.lines());
         let mut seen = 0;
-        for g in spread.shown_glyphs().filter(|g| spread.chapter_of(g) == 0) {
+        for g in spread
+            .shown_glyphs()
+            .filter(|g| spread.placement_chapter(g) == 0)
+        {
             let line = spread.line_from(&lines, g).unwrap();
             assert_eq!(line.range().chapter_index(), 0, "{:?}", g.source_char());
             seen += 1;

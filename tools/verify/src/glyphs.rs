@@ -4,10 +4,10 @@
 //! 倍率 1 と 2 で描き、字形の画像（種類・位置・大きさ・画素の hash）と、ページを描いた絵の画素の hash を
 //! 表にする。字形を描く部品を入れ替える変更で、画素が 1 つも変わらないことを確かめる。
 
+use crate::items::{flat, Flat};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use hayate_kumihan::display::DisplayItem;
 use hayate_kumihan::{Book, Engine, GlyphImageKind};
 
 use crate::{base_settings, fnv1a_64, font_name, FONT_NAMES, FORCE_FONT_NAMES};
@@ -122,8 +122,8 @@ pub(crate) fn render_glyph_images() -> Result<String, String> {
         FONT_NAMES.with(|f| *f.borrow_mut() = Some((session.fonts().clone(), HashMap::new())));
         let mut seen: BTreeMap<String, String> = BTreeMap::new();
         for page in &laid.pages {
-            for item in page.items() {
-                let DisplayItem::Glyph(g) = item else {
+            for item in flat(page) {
+                let Flat::Glyph(g) = item else {
                     continue;
                 };
                 for scale in [1.0f32, 2.0] {

@@ -196,7 +196,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let page_data = pages
         .get(page - first_index)
         .ok_or_else(|| format!("page {page} out of range ({} pages)", pages.len()))?;
-    println!("page {} items={}", page, page_data.items().len());
+    let items: usize = page_data
+        .items()
+        .map(|item| match item {
+            hayate_kumihan::Item::Glyphs(run) => run.glyphs().len(),
+            _ => 1,
+        })
+        .sum();
+    println!("page {page} items={items}");
     for link in page_data.links() {
         let rect = link.rect();
         let (chapter, offset) = match link.target() {

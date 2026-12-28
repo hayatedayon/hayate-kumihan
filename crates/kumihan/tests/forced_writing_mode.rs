@@ -2,6 +2,8 @@
 //! 書いた本と同じに組まれる。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 use std::io::Write as _;
 
 use hayate_kumihan::book::PageProgressionDirection;
@@ -82,7 +84,7 @@ fn lay(book: Book, modes: &[Option<WritingMode>]) -> Vec<String> {
             assert!(!pages.is_empty());
             pages
                 .iter()
-                .map(|p| format!("{:?} {:?}", p.writing_mode(), p.items()))
+                .map(|p| format!("{:?} {:?}", p.writing_mode(), flat(p)))
                 .collect()
         })
         .collect()
@@ -297,11 +299,10 @@ fn the_sides_of_the_user_stylesheet_are_the_sides_of_the_screen() {
         settings.margin = Some(24.0);
         settings.writing_mode = mode;
         let pages = session.layout(&settings).unwrap().pages;
-        pages[0]
-            .items()
-            .iter()
+        flat(&pages[0])
+            .into_iter()
             .find_map(|item| match item {
-                hayate_kumihan::display::DisplayItem::Glyph(g) => Some((g.cell().x, g.cell().y)),
+                Flat::Glyph(g) => Some((g.cell().x, g.cell().y)),
                 _ => None,
             })
             .unwrap()
@@ -377,7 +378,7 @@ fn set_to(book: Book, mode: Option<WritingMode>, user: Option<&str>) -> (Vec<Str
     settings.margin = Some(24.0);
     settings.font_size = 20.0;
     settings.writing_mode = mode;
-    let read = |p: &hayate_kumihan::Page| format!("{:?} {:?}", p.writing_mode(), p.items());
+    let read = |p: &hayate_kumihan::Page| format!("{:?} {:?}", p.writing_mode(), flat(p));
     let pages = session.layout(&settings).unwrap().pages;
     let pages = pages.iter().map(read).collect();
     let strip = session

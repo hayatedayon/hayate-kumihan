@@ -95,7 +95,7 @@ fn lay_with(book: Book, mode: Option<WritingMode>, pitch: Option<f32>) -> Vec<Pa
 fn glyphs(pages: &[Page]) -> Vec<&GlyphPlacement> {
     pages
         .iter()
-        .flat_map(|p| p.items())
+        .flat_map(|p| p.items.iter())
         .filter_map(|i| match i {
             DisplayItem::Glyph(g) => Some(g),
             _ => None,
@@ -439,7 +439,7 @@ fn css_on_the_math_element_is_limited() {
     let shapes = |pages: &[Page]| {
         pages
             .iter()
-            .flat_map(|p| p.items())
+            .flat_map(|p| p.items.iter())
             .filter(|i| matches!(i, DisplayItem::Rect(_)))
             .count()
     };
@@ -499,7 +499,7 @@ fn a_formula_that_must_stay_on_one_page_is_moved_as_a_whole() {
         pages
             .iter()
             .map(|p| {
-                p.items()
+                p.items
                     .iter()
                     .filter(|i| matches!(i, DisplayItem::Glyph(g) if g.source_char() == '+'))
                     .count()
@@ -1059,7 +1059,7 @@ fn a_split_formula_with_alttext_stays_on_one_page() {
         pages
             .iter()
             .map(|p| {
-                p.items()
+                p.items
                     .iter()
                     .filter(|i| matches!(i, DisplayItem::Glyph(g) if g.source_char() == '+'))
                     .count()
@@ -1847,7 +1847,7 @@ fn rules_and_glyphs_of_a_formula_share_one_baseline() {
     let of = |c| *all.iter().find(|g| g.source_char() == c).unwrap();
     let mut rects: Vec<_> = pages
         .iter()
-        .flat_map(|p| p.items())
+        .flat_map(|p| &p.items)
         .filter_map(|i| match i {
             DisplayItem::Rect(r) => Some(r.rect()),
             _ => None,
@@ -1999,7 +1999,7 @@ fn an_accent_stretches_to_the_width_of_its_base_without_a_math_table() {
     let widest = |pages: &[Page]| {
         pages
             .iter()
-            .flat_map(|p| p.items())
+            .flat_map(|p| &p.items)
             .filter_map(|i| match i {
                 DisplayItem::Rect(r) => Some(r.rect().width),
                 _ => None,
@@ -2614,7 +2614,7 @@ fn every_part_of_a_stretched_fence_stands_for_the_same_character() {
     let pages = laid_in_test_table(&body, "", None);
     let page = &pages[0];
     let parts: Vec<_> = page
-        .items()
+        .items
         .iter()
         .filter_map(|i| match i {
             DisplayItem::Glyph(g) if g.source_char() == '(' => Some(g.clone()),

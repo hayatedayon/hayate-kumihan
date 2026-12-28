@@ -19,8 +19,8 @@ pub use preload::{PreloadPlan, Preloaded};
 pub use report::{ImageFailure, PixelRect, RenderOptions, RenderReport, Rendered, RendererOptions};
 
 use hayate_kumihan::{
-    CancelToken, Color, DisplayItem, Error, ErrorKind, Fonts, GlyphImage, GlyphImageKind,
-    GlyphPlacement, ImagePlacement, ImageRendering, Page, Result,
+    CancelToken, Color, Error, ErrorKind, Fonts, Glyph, GlyphImage, GlyphImageKind, ImagePlacement,
+    ImageRendering, Item, Page, RectPlacement, Result,
 };
 
 use hayate_kumihan::display::{
@@ -525,7 +525,7 @@ impl Renderer {
         let Some(window) = placing.window else {
             target.fill(background);
             // `page.items()` is already in painting order.
-            self.draw_items(page.fonts(), target, page.items(), scale, (0, 0), None);
+            self.draw_items(page.fonts(), target, pieces(page), scale, (0, 0), None);
             return Ok(());
         };
 
@@ -545,7 +545,7 @@ impl Renderer {
         )
         .intersection(page_area);
         if shown.is_empty() {
-            self.report.items_skipped = page.items().len();
+            self.report.items_skipped = pieces(page).count();
             return Ok(());
         }
         let needed = self.backdrop_reach(page, scale, shown, page_area);
@@ -575,7 +575,7 @@ impl Renderer {
         self.draw_items(
             page.fonts(),
             &mut sheet.as_mut(),
-            page.items(),
+            pieces(page),
             scale,
             origin,
             Some(drawn),
@@ -605,8 +605,8 @@ impl Renderer {
     /// has to be drawn too.
     fn backdrop_reach(&mut self, page: &Page, scale: f32, shown: Area, page_area: Area) -> Area {
         let mut needed = shown;
-        for item in page.items().iter().rev() {
-            let DisplayItem::Rect(r) = item else {
+        for item in page.items().rev() {
+            let Item::Rect(r) = item else {
                 continue;
             };
             let filters = &r.effects().backdrop_filter;
@@ -653,7 +653,7 @@ impl Renderer {
     /// Draw a glyph whose image is `image`.
     fn draw_glyph(
         pixmap: &mut tiny_skia::PixmapMut<'_>,
-        g: &GlyphPlacement,
+        g: Glyph<'_>,
         image: &GlyphImage,
         color: Color,
     ) {
@@ -697,7 +697,7 @@ enum Quarter {
 }
 
 impl Quarter {
-    fn of(g: &GlyphPlacement) -> Self {
+    fn of(g: Glyph<'_>) -> Self {
         match g.orientation() {
             GlyphOrientation::Sideways | GlyphOrientation::TurnedRight => Quarter::Clockwise,
             GlyphOrientation::TurnedLeft => Quarter::Counterclockwise,
@@ -981,12 +981,12 @@ fn blit_color(
 
 use hayate_kumihan::display::{ClipPath, FilterFn, Transform};
 
-/// The box of an item in device pixels. A glyph still has its place in page
-/// units (see [`scaled_item`]), so its box is multiplied here.
-fn item_box(item: &DisplayItem, scale: f32) -> (f32, f32, f32, f32) {
-    let b = item.bounds();
-    match item {
-        DisplayItem::Glyph(g) => {
+/// The box of a piece in device pixels. A glyph still has its place in page
+/// units (see [`scaled_piece`]), so its box is multiplied here.
+fn item_box(piece: &Piece<'_>, scale: f32) -> (f32, f32, f32, f32) {
+    match piece {
+        Piece::Glyph(g, _) => {
+            let b = g.cell();
             let em = g.font_size();
             let (width, height) = (b.width.max(em), b.height.max(em));
             // 回した字は、まっすぐな字の箱をマスごと回した箱。マスより広げる側も一緒に回る。
@@ -997,7 +997,14 @@ fn item_box(item: &DisplayItem, scale: f32) -> (f32, f32, f32, f32) {
             };
             (x * scale, y * scale, width * scale, height * scale)
         }
-        _ => (b.x, b.y, b.width, b.height),
+        Piece::Rect(r) => {
+            let b = r.rect();
+            (b.x, b.y, b.width, b.height)
+        }
+        Piece::Image(img) => {
+            let b = img.rect();
+            (b.x, b.y, b.width, b.height)
+        }
     }
 }
 
@@ -1075,23 +1082,56 @@ fn scale_effects(effects: &DisplayEffects, scale: f32) -> DisplayEffects {
     out
 }
 
-/// The item in device pixels, for a scale other than 1.
+/// What the renderer draws at a time: one glyph, a rectangle or an image.
+/// A copy of the decorations or of the item is made only when the scale or the
+/// place of the sheet changes what is in it.
+enum Piece<'a> {
+    Glyph(Glyph<'a>, Option<Box<DisplayEffects>>),
+    Rect(Cow<'a, RectPlacement>),
+    Image(Cow<'a, ImagePlacement>),
+}
+
+impl Piece<'_> {
+    fn effects(&self) -> &DisplayEffects {
+        match self {
+            Piece::Glyph(g, own) => own.as_deref().unwrap_or(g.effects()),
+            Piece::Rect(r) => r.effects(),
+            Piece::Image(img) => img.effects(),
+        }
+    }
+}
+
+/// The pieces of a page, in painting order. Written out as one loop rather
+/// than with `flat_map`, which costs more for every glyph.
+fn pieces(page: &Page) -> impl Iterator<Item = Piece<'_>> + Clone {
+    let mut items = page.items();
+    let mut glyphs = None;
+    std::iter::from_fn(move || loop {
+        if let Some(glyph) = glyphs.as_mut().and_then(Iterator::next) {
+            return Some(Piece::Glyph(glyph, None));
+        }
+        match items.next()? {
+            Item::Glyphs(run) => glyphs = Some(run.glyphs()),
+            Item::Rect(r) => return Some(Piece::Rect(Cow::Borrowed(r))),
+            Item::Image(img) => return Some(Piece::Image(Cow::Borrowed(img))),
+            // A kind of item this renderer does not know is not drawn.
+            _ => {}
+        }
+    })
+}
+
+/// The piece in device pixels, for a scale other than 1.
 ///
 /// A rectangle and an image have their rectangle, corner radii and effects
 /// multiplied by `scale`. A glyph is **not** moved: its place stays in page
 /// units, because the glyph's image and its position come from
-/// `Fonts::glyph_image(glyph, scale)` and `GlyphPlacement::image_position`,
-/// which apply the scale themselves. Only its effects are multiplied.
-fn scaled_item(item: &DisplayItem, scale: f32) -> DisplayItem {
-    let scaled_rect = |r: Rect| Rect {
-        x: r.x * scale,
-        y: r.y * scale,
-        width: r.width * scale,
-        height: r.height * scale,
-    };
-    match item {
-        DisplayItem::Glyph(g) => {
-            let mut g = g.clone();
+/// `Fonts::glyph_image(glyph, scale)` and `Glyph::image_position`, which apply
+/// the scale themselves. Only its effects are multiplied.
+fn scaled_piece(piece: Piece<'_>, scale: f32) -> Piece<'_> {
+    let scaled_rect =
+        |r: Rect| Rect::new(r.x * scale, r.y * scale, r.width * scale, r.height * scale);
+    match piece {
+        Piece::Glyph(g, _) => {
             // 線だけの字は写さない（線の太さは `glyph_stroke_image` が倍率を掛ける）。
             let e = g.effects();
             let has_lengths = !e.shadow.is_empty()
@@ -1099,54 +1139,44 @@ fn scaled_item(item: &DisplayItem, scale: f32) -> DisplayItem {
                 || e.clip.is_some()
                 || !e.filter.is_empty()
                 || !e.backdrop_filter.is_empty();
-            if has_lengths {
-                let effects = scale_effects(g.effects(), scale);
-                *g.effects_mut() = effects;
-            }
-            DisplayItem::Glyph(g)
+            let own = has_lengths.then(|| Box::new(scale_effects(e, scale)));
+            Piece::Glyph(g, own)
         }
-        DisplayItem::Rect(r) => {
+        Piece::Rect(r) => {
             let radii = r.corner_radii().map(|radius| radius * scale);
-            let mut r = r
-                .clone()
-                .with_rect(scaled_rect(r.rect()))
-                .with_corner_radii(radii);
+            let rect = scaled_rect(r.rect());
+            let mut r = r.into_owned().with_rect(rect).with_corner_radii(radii);
             if !r.effects().is_empty() {
                 let effects = scale_effects(r.effects(), scale);
                 *r.effects_mut() = effects;
             }
-            DisplayItem::Rect(r)
+            Piece::Rect(Cow::Owned(r))
         }
-        DisplayItem::Image(img) => {
-            let mut img = img
-                .clone()
-                .with_rect(scaled_rect(img.rect()))
-                .with_corner_radius(img.corner_radius() * scale);
+        Piece::Image(img) => {
+            let rect = scaled_rect(img.rect());
+            let radius = img.corner_radius() * scale;
+            let mut img = img.into_owned().with_rect(rect).with_corner_radius(radius);
             if !img.effects().is_empty() {
                 let effects = scale_effects(img.effects(), scale);
                 *img.effects_mut() = effects;
             }
-            DisplayItem::Image(img)
+            Piece::Image(Cow::Owned(img))
         }
-        other => other.clone(),
     }
 }
 
-/// The item in the pixels of a pixmap whose top-left corner is `origin`, or
-/// the item itself when that changes nothing.
-fn placed_item(item: &DisplayItem, scale: f32, origin: (i64, i64)) -> Cow<'_, DisplayItem> {
-    if scale == 1.0 && origin == (0, 0) {
-        return Cow::Borrowed(item);
-    }
-    let mut moved = if scale == 1.0 {
-        item.clone()
+/// The piece in the pixels of a pixmap whose top-left corner is `origin`.
+fn placed_piece(piece: Piece<'_>, scale: f32, origin: (i64, i64)) -> Piece<'_> {
+    let piece = if scale == 1.0 {
+        piece
     } else {
-        scaled_item(item, scale)
+        scaled_piece(piece, scale)
     };
-    if origin != (0, 0) {
-        moved = move_item(&moved, -(origin.0 as f32), -(origin.1 as f32), scale);
+    if origin == (0, 0) {
+        piece
+    } else {
+        move_piece(piece, -(origin.0 as f32), -(origin.1 as f32), scale)
     }
-    Cow::Owned(moved)
 }
 
 /// 点がすべて箱に対する割合の多角形の切り抜きか。
@@ -1202,11 +1232,11 @@ type ItemEffects = (
 
 /// The stroke of a glyph that has no other effect (so that it can be drawn in
 /// two passes with its neighbours).
-fn line_only(item: &DisplayItem) -> Option<hayate_kumihan::display::TextStroke> {
-    let DisplayItem::Glyph(glyph) = item else {
+fn line_only(piece: &Piece<'_>) -> Option<hayate_kumihan::display::TextStroke> {
+    let Piece::Glyph(..) = piece else {
         return None;
     };
-    let e = glyph.effects();
+    let e = piece.effects();
     let plain = e.shadow.is_empty()
         && e.transform.is_none()
         && e.clip.is_none()
@@ -1216,11 +1246,11 @@ fn line_only(item: &DisplayItem) -> Option<hayate_kumihan::display::TextStroke> 
     e.stroke.filter(|_| plain)
 }
 
-fn item_effects(item: &DisplayItem) -> ItemEffects {
-    let e = item.effects();
+fn item_effects(piece: &Piece<'_>) -> ItemEffects {
+    let e = piece.effects();
     // Only rectangles and images carry a blend mode on the page.
-    let blend = match item {
-        DisplayItem::Glyph(_) => None,
+    let blend = match piece {
+        Piece::Glyph(..) => None,
         _ => e.blend_mode,
     };
     (
@@ -1234,33 +1264,65 @@ fn item_effects(item: &DisplayItem) -> ItemEffects {
     )
 }
 
-/// Move an item by `dx` and `dy` device pixels (a glyph's place is in page
-/// units, so it moves by those divided by `scale`).
-fn shift_item(item: &DisplayItem, dx: f32, dy: f32, scale: f32) -> DisplayItem {
-    let (dx, dy) = match item {
-        DisplayItem::Glyph(_) => (dx / scale, dy / scale),
-        _ => (dx, dy),
-    };
-    let mut item = item.clone();
-    item.translate(dx, dy);
-    item
-}
-
-/// [`shift_item`], for an item that is then drawn with its effects. A clip
-/// shape given in page coordinates has moved with the item, but a glyph moves
-/// in page units while its clip is in device pixels (see `scaled_item`), so
-/// that clip moves by the rest here.
-fn move_item(item: &DisplayItem, dx: f32, dy: f32, scale: f32) -> DisplayItem {
-    let mut moved = shift_item(item, dx, dy, scale);
-    if let DisplayItem::Glyph(g) = &mut moved {
-        if matches!(g.effects().clip, Some(ClipPath::PageRect { .. })) {
-            if let Some(ClipPath::PageRect { x, y, .. }) = &mut g.effects_mut().clip {
-                *x += dx - dx / scale;
-                *y += dy - dy / scale;
-            }
+/// Move a piece by `dx` and `dy` device pixels, to draw it (a glyph's place is
+/// in page units, so it moves by those divided by `scale`). A clip shape given
+/// in page coordinates stays: drawing the piece does not read it.
+fn shift_piece<'a>(piece: &'a Piece<'_>, dx: f32, dy: f32, scale: f32) -> Piece<'a> {
+    let moved = |r: Rect| Rect::new(r.x + dx, r.y + dy, r.width, r.height);
+    match piece {
+        Piece::Glyph(g, own) => Piece::Glyph(g.translated(dx / scale, dy / scale), own.clone()),
+        Piece::Rect(r) => {
+            let rect = moved(r.rect());
+            Piece::Rect(Cow::Owned(r.as_ref().clone().with_rect(rect)))
+        }
+        Piece::Image(img) => {
+            let rect = moved(img.rect());
+            Piece::Image(Cow::Owned(img.as_ref().clone().with_rect(rect)))
         }
     }
-    moved
+}
+
+/// Move the corner of a page-space clip rectangle.
+fn move_clip(clip: &mut Option<ClipPath>, dx: f32, dy: f32) {
+    if let Some(ClipPath::PageRect { x, y, .. }) = clip {
+        *x += dx;
+        *y += dy;
+    }
+}
+
+/// [`shift_piece`], for a piece that is then drawn with its effects: a clip
+/// shape given in page coordinates moves with it. A glyph moves in page units
+/// while its clip is in device pixels (see `scaled_piece`), so the clip takes
+/// the move in two steps.
+fn move_piece(piece: Piece<'_>, dx: f32, dy: f32, scale: f32) -> Piece<'_> {
+    let page_clip = matches!(piece.effects().clip, Some(ClipPath::PageRect { .. }));
+    let moved = |r: Rect| Rect::new(r.x + dx, r.y + dy, r.width, r.height);
+    match piece {
+        Piece::Glyph(g, mut own) => {
+            if page_clip {
+                let effects = own.get_or_insert_with(|| Box::new(g.effects().clone()));
+                move_clip(&mut effects.clip, dx / scale, dy / scale);
+                move_clip(&mut effects.clip, dx - dx / scale, dy - dy / scale);
+            }
+            Piece::Glyph(g.translated(dx / scale, dy / scale), own)
+        }
+        Piece::Rect(r) => {
+            let rect = moved(r.rect());
+            let mut r = r.into_owned().with_rect(rect);
+            if page_clip {
+                move_clip(&mut r.effects_mut().clip, dx, dy);
+            }
+            Piece::Rect(Cow::Owned(r))
+        }
+        Piece::Image(img) => {
+            let rect = moved(img.rect());
+            let mut img = img.into_owned().with_rect(rect);
+            if page_clip {
+                move_clip(&mut img.effects_mut().clip, dx, dy);
+            }
+            Piece::Image(Cow::Owned(img))
+        }
+    }
 }
 
 /// The pixels of `area` of a layer (which holds it), in straight RGBA.
@@ -1527,12 +1589,13 @@ enum Part {
 impl Plain {
     fn new(
         fonts: Option<&Fonts>,
-        item: &DisplayItem,
+        piece: &Piece<'_>,
         scale: f32,
         cancel: Option<&CancelToken>,
     ) -> Self {
-        match item {
-            DisplayItem::Glyph(g) => {
+        match piece {
+            Piece::Glyph(g, _) => {
+                let g = *g;
                 let glyph = match fonts {
                     Some(fonts) => match cancel {
                         Some(cancel) => fonts.glyph_image_with_cancel(g, scale, cancel),
@@ -1574,7 +1637,7 @@ impl Plain {
                     line,
                 }
             }
-            DisplayItem::Rect(r) => {
+            Piece::Rect(r) => {
                 let r = r.rect();
                 Self {
                     area: Area::around(r.x, r.y, r.x + r.width, r.y + r.height),
@@ -1582,7 +1645,7 @@ impl Plain {
                     line: Ok(None),
                 }
             }
-            DisplayItem::Image(img) => {
+            Piece::Image(img) => {
                 let r = img.rect();
                 let (left, top) = (r.x.round(), r.y.round());
                 Self {
@@ -1596,31 +1659,25 @@ impl Plain {
                     line: Ok(None),
                 }
             }
-            _ => Self {
-                area: Area::sized(0, 0, 0, 0),
-                glyph: None,
-                line: Ok(None),
-            },
         }
     }
 
     fn draw(
         &self,
         pixmap: &mut tiny_skia::PixmapMut<'_>,
-        item: &DisplayItem,
+        piece: &Piece<'_>,
         images: &mut ImageCache,
         part: Part,
     ) -> std::result::Result<(), Miss> {
-        match (item, &self.glyph) {
-            (DisplayItem::Glyph(g), Some(Ok(Some(image)))) => {
-                self.draw_parts(pixmap, g, image, part)
+        match (piece, &self.glyph) {
+            (Piece::Glyph(g, _), Some(Ok(Some(image)))) => {
+                self.draw_parts(pixmap, *g, piece.effects().stroke, image, part)
             }
             // A blank glyph has nothing to draw.
-            (DisplayItem::Glyph(_), Some(Ok(None))) => {}
-            (DisplayItem::Glyph(_), _) => return Err(Miss::Glyph),
-            (DisplayItem::Rect(r), _) => draw_rect(pixmap, r, images.cancel.as_ref()),
-            (DisplayItem::Image(img), _) => draw_image(pixmap, img, images).map_err(Miss::Image)?,
-            _ => {}
+            (Piece::Glyph(..), Some(Ok(None))) => {}
+            (Piece::Glyph(..), _) => return Err(Miss::Glyph),
+            (Piece::Rect(r), _) => draw_rect(pixmap, r, images.cancel.as_ref()),
+            (Piece::Image(img), _) => draw_image(pixmap, img, images).map_err(Miss::Image)?,
         }
         Ok(())
     }
@@ -1629,7 +1686,8 @@ impl Plain {
     fn draw_parts(
         &self,
         pixmap: &mut tiny_skia::PixmapMut<'_>,
-        g: &GlyphPlacement,
+        g: Glyph<'_>,
+        stroke: Option<hayate_kumihan::display::TextStroke>,
         fill: &GlyphImage,
         part: Part,
     ) {
@@ -1638,7 +1696,7 @@ impl Plain {
             Part::Shape => Color { a: 255, ..color },
             _ => color,
         };
-        let Some(stroke) = g.effects().stroke else {
+        let Some(stroke) = stroke else {
             Renderer::draw_glyph(pixmap, g, fill, seen(g.color()));
             return;
         };
@@ -1661,12 +1719,12 @@ impl Plain {
 }
 
 /// 塗りか線の色が透けるか。
-fn is_see_through(g: &GlyphPlacement) -> bool {
-    g.color().a < 255 || g.effects().stroke.is_some_and(|line| line.color.a < 255)
+fn is_see_through(g: Glyph<'_>, effects: &DisplayEffects) -> bool {
+    g.color().a < 255 || effects.stroke.is_some_and(|line| line.color.a < 255)
 }
 
 /// 字形の画像を置く画素の範囲。
-fn image_area(g: &GlyphPlacement, image: &GlyphImage) -> Area {
+fn image_area(g: Glyph<'_>, image: &GlyphImage) -> Area {
     let at = g.image_position(image);
     let (width, height) = match Quarter::of(g) {
         Quarter::None => (image.width, image.height),
@@ -1678,12 +1736,12 @@ fn image_area(g: &GlyphPlacement, image: &GlyphImage) -> Area {
 
 impl Renderer {
     /// Count an item that reaches into what is drawn.
-    fn count(&mut self, item: &DisplayItem, outcome: std::result::Result<(), Miss>) {
+    fn count(&mut self, piece: &Piece<'_>, outcome: std::result::Result<(), Miss>) {
         match outcome {
             Ok(()) => self.report.items_drawn += 1,
             Err(Miss::Glyph) => self.report.glyphs_not_drawn += 1,
             Err(Miss::Image(kind)) => {
-                if let DisplayItem::Image(img) = item {
+                if let Piece::Image(img) = piece {
                     self.report.image_failed(img.image().id(), img.href(), kind);
                 }
             }
@@ -1694,65 +1752,55 @@ impl Renderer {
     /// and nothing else are drawn in two passes, all fills and then all lines
     /// (or the other way round), so that no glyph covers the line or the fill
     /// of its neighbour.
-    fn draw_items(
+    fn draw_items<'a>(
         &mut self,
         fonts: Option<&Fonts>,
         pixmap: &mut tiny_skia::PixmapMut<'_>,
-        items: &[DisplayItem],
+        pieces: impl Iterator<Item = Piece<'a>>,
         scale: f32,
         origin: (i64, i64),
         drawn: Option<Area>,
     ) {
-        let mut at = 0;
-        while at < items.len() && !stopped(self.images.cancel.as_ref()) {
-            let Some(order) = line_only(&items[at]).map(|stroke| stroke.order) else {
-                self.draw_item(fonts, pixmap, &items[at], scale, origin, drawn);
-                at += 1;
+        let mut pieces = pieces.peekable();
+        while !stopped(self.images.cancel.as_ref()) {
+            let Some(first) = pieces.next() else {
+                break;
+            };
+            let Some(stroke) = line_only(&first) else {
+                self.draw_item(fonts, pixmap, first, scale, origin, drawn);
                 continue;
             };
-            let stroke = line_only(&items[at]);
-            let run = items[at..]
-                .iter()
-                .take_while(|item| line_only(item) == stroke)
-                .count();
-            let parts = if order == StrokeOrder::BelowFill {
+            let parts = if stroke.order == StrokeOrder::BelowFill {
                 [Part::Line, Part::Fill]
             } else {
                 [Part::Fill, Part::Line]
             };
-            self.draw_lined_run(
-                fonts,
-                pixmap,
-                &items[at..at + run],
-                parts,
-                scale,
-                origin,
-                drawn,
-            );
-            at += run;
+            let rest =
+                std::iter::from_fn(|| pieces.next_if(|piece| line_only(piece) == Some(stroke)));
+            let run = std::iter::once(first).chain(rest);
+            self.draw_lined_run(fonts, pixmap, run, parts, scale, origin, drawn);
         }
     }
 
     /// Draw glyphs that have only a stroke in the two passes of `parts`. Each
     /// glyph is moved and asked of the fonts once, and counted once.
     #[allow(clippy::too_many_arguments)]
-    fn draw_lined_run(
+    fn draw_lined_run<'a>(
         &mut self,
         fonts: Option<&Fonts>,
         pixmap: &mut tiny_skia::PixmapMut<'_>,
-        items: &[DisplayItem],
+        run: impl Iterator<Item = Piece<'a>>,
         parts: [Part; 2],
         scale: f32,
         origin: (i64, i64),
         drawn: Option<Area>,
     ) {
-        let made: Vec<_> = items
-            .iter()
+        let made: Vec<_> = run
             .take_while(|_| !stopped(self.images.cancel.as_ref()))
-            .map(|item| {
-                let item = placed_item(item, scale, origin);
-                let plain = Plain::new(fonts, &item, scale, self.images.cancel.as_ref());
-                (item, plain)
+            .map(|piece| {
+                let piece = placed_piece(piece, scale, origin);
+                let plain = Plain::new(fonts, &piece, scale, self.images.cancel.as_ref());
+                (piece, plain)
             })
             .collect();
         for part in parts {
@@ -1788,13 +1836,13 @@ impl Renderer {
         &mut self,
         fonts: Option<&Fonts>,
         pixmap: &mut tiny_skia::PixmapMut<'_>,
-        item: &DisplayItem,
+        piece: Piece<'_>,
         scale: f32,
         origin: (i64, i64),
         drawn: Option<Area>,
     ) {
-        // From here on the item is in device pixels (a glyph apart: see `scaled_item`).
-        let item = &*placed_item(item, scale, origin);
+        // From here on the item is in device pixels (a glyph apart: see `scaled_piece`).
+        let item = &placed_piece(piece, scale, origin);
         let meets = |area: Area| drawn.is_none_or(|drawn| drawn.meets(area));
         let (shadows, transform, clip, filters, blend, mask_gradient, mask_image) =
             item_effects(item);
@@ -1805,10 +1853,10 @@ impl Renderer {
             || blend.is_some()
             || mask_gradient.is_some()
             || mask_image.is_some()
-            || matches!(item, DisplayItem::Image(img) if img.corner_radius() > 0.5);
+            || matches!(item, Piece::Image(img) if img.corner_radius() > 0.5);
         let mut dropped = false;
         let mut backdrop = false;
-        if let DisplayItem::Rect(r) = item {
+        if let Piece::Rect(r) = item {
             if !r.effects().backdrop_filter.is_empty() {
                 backdrop = meets(Plain::new(fonts, item, scale, self.images.cancel.as_ref()).area);
                 // Counted toward the limit whether or not it is wanted here.
@@ -1855,7 +1903,9 @@ impl Renderer {
         // `drop-shadow()` は描いた絵から作るので、ここに入れない。色が透けた字だけ、形の層を
         // もう 1 枚作る。
         let text_shadows = match item {
-            DisplayItem::Glyph(g) if is_see_through(g) => shadows.len().min(all_shadows.len()),
+            Piece::Glyph(g, _) if is_see_through(*g, item.effects()) => {
+                shadows.len().min(all_shadows.len())
+            }
             _ => 0,
         };
         // Layer margin covers shadow offset/blur/spread and
@@ -1894,7 +1944,7 @@ impl Renderer {
         let page_matrix = transform.map(|m| {
             // 原点は項目の箱の左上。字はマスの左上（回した字の描く箱はマスより先に始まることがある）。
             let (ax, ay) = match item {
-                DisplayItem::Glyph(g) => (g.cell().x * scale, g.cell().y * scale),
+                Piece::Glyph(g, _) => (g.cell().x * scale, g.cell().y * scale),
                 _ => (bx, by),
             };
             Transform::translate(ax, ay)
@@ -1934,7 +1984,7 @@ impl Renderer {
         let Some(mut layer) = layer else {
             // 割合の点の多角形で切り抜く四角（角の丸い枠の角など）は、切り抜けないなら描かない。
             // 外の四角で塗ると、角に線の色の四角が出る。
-            if matches!(item, DisplayItem::Rect(_)) && has_share_polygon(&item.effects().clip) {
+            if matches!(item, Piece::Rect(_)) && has_share_polygon(&item.effects().clip) {
                 self.report.items_skipped += 1;
                 return;
             }
@@ -1948,7 +1998,7 @@ impl Renderer {
             }
             return;
         };
-        let shifted = shift_item(item, -ox, -oy, scale);
+        let shifted = shift_piece(item, -ox, -oy, scale);
         let plain = Plain::new(fonts, &shifted, scale, self.images.cancel.as_ref());
         if plain.line.is_err() {
             self.report.strokes_dropped += 1;
@@ -1987,7 +2037,7 @@ impl Renderer {
         // A turned or scaled layer is sampled between its pixels; a plain one,
         // and pixel art, pixel by pixel.
         let smooth = inverse.is_some_and(|m| m.0[..4] != [1.0, 0.0, 0.0, 1.0])
-            && !matches!(item, DisplayItem::Image(img)
+            && !matches!(item, Piece::Image(img)
                 if img.image_rendering() == ImageRendering::Pixelated);
         // Where in the layer a pixel of the pixmap looks, and the pixel there.
         let place = |px: i32, py: i32| {
@@ -2051,7 +2101,7 @@ impl Renderer {
         let (cw, ch) = ((part.x1 - part.x0) as usize, (part.y1 - part.y0) as usize);
         let mut pixels = layer_pixels(&layer, part);
         // Image border-radius clip.
-        if let DisplayItem::Image(img) = item {
+        if let Piece::Image(img) = item {
             if img.corner_radius() > 0.5 {
                 let r = img.corner_radius().min(bw / 2.0).min(bh / 2.0);
                 for y in 0..ch {
@@ -2251,7 +2301,7 @@ impl Renderer {
             }
         });
         if let Some(mask) = &mask_image {
-            let pixelated = matches!(item, DisplayItem::Image(img)
+            let pixelated = matches!(item, Piece::Image(img)
                 if img.image_rendering() == ImageRendering::Pixelated);
             let at = ((cx as f32 + ox - bx), (cy as f32 + oy - by));
             let stretched = sample::stretched(
@@ -2869,12 +2919,22 @@ mod tests {
         ))
     }
 
-    fn effect_rect(page: &Page) -> DisplayItem {
+    fn effect_rect(page: &Page) -> RectPlacement {
         page.items()
-            .iter()
-            .find(|i| matches!(i, DisplayItem::Rect(r) if !r.effects().shadow.is_empty()))
+            .find_map(|i| match i {
+                Item::Rect(r) if !r.effects().shadow.is_empty() => Some(r.clone()),
+                _ => None,
+            })
             .expect("a rectangle with a shadow")
-            .clone()
+    }
+
+    fn glyphs_of(page: &Page) -> impl Iterator<Item = Glyph<'_>> {
+        page.items()
+            .filter_map(|item| match item {
+                Item::Glyphs(run) => Some(run),
+                _ => None,
+            })
+            .flat_map(|run| run.glyphs())
     }
 
     #[test]
@@ -2905,7 +2965,7 @@ mod tests {
     #[test]
     fn a_page_spends_at_most_its_effect_budget() {
         let (_engine, mut page) = page_with_shadows("6px 6px 4px 0 rgba(0,0,0,0.5)");
-        let item = effect_rect(&page);
+        let shadowed = effect_rect(&page);
         let mut renderer = Renderer::new();
         renderer
             .render(&page, &RenderOptions::new(1.0))
@@ -2918,9 +2978,6 @@ mod tests {
         let options = RenderOptions::new(1.0).with_effect_budget(once * 5 + once / 2);
         let mut renderer = Renderer::new();
         page.retain_items(|_| false);
-        let DisplayItem::Rect(shadowed) = item else {
-            unreachable!("effect_rect returns a rectangle");
-        };
         for _ in 0..20 {
             page.push_rect(shadowed.clone());
         }
@@ -2973,8 +3030,7 @@ mod tests {
         );
         assert!(page
             .items()
-            .iter()
-            .any(|i| matches!(i, DisplayItem::Rect(r) if !r.effects().backdrop_filter.is_empty())));
+            .any(|i| matches!(i, Item::Rect(r) if !r.effects().backdrop_filter.is_empty())));
         let mut renderer = Renderer::new();
         renderer
             .render(&page, &RenderOptions::new(1.0))
@@ -2997,13 +3053,14 @@ mod tests {
     fn ink_columns(
         _engine: &mut hayate_kumihan::Engine,
         page: &Page,
-        item: &DisplayItem,
+        glyph: Glyph<'_>,
     ) -> Option<(u32, u32)> {
         let mut alone = page.clone();
         // 同じ字だけを残す。
         alone.retain_items(|other| {
-            matches!((other, item), (DisplayItem::Glyph(a), DisplayItem::Glyph(b))
-                if a.cell() == b.cell() && a.glyph_id() == b.glyph_id())
+            matches!(other, Item::Glyphs(run) if run
+                .glyphs()
+                .all(|other| other.cell() == glyph.cell() && other.glyph_id() == glyph.glyph_id()))
         });
         let pixmap = Renderer::new()
             .render(&alone, &RenderOptions::new(1.0))
@@ -3032,19 +3089,24 @@ mod tests {
             Rect::new(0.0, 0.0, 10.0, 10.0),
             Color::rgb(0, 0, 0),
         ));
-        let glyph_of = |page: &Page| {
+        fn glyph_of(page: &Page) -> Glyph<'_> {
+            glyphs_of(page).next().expect("a glyph")
+        }
+        fn kinds(page: &Page) -> Vec<(std::mem::Discriminant<Item<'_>>, usize)> {
             page.items()
-                .iter()
-                .find(|item| matches!(item, DisplayItem::Glyph(_)))
-                .expect("a glyph")
-                .clone()
-        };
-        let kinds = |page: &Page| -> Vec<std::mem::Discriminant<DisplayItem>> {
-            page.items().iter().map(std::mem::discriminant).collect()
-        };
-        let before_kinds = kinds(&page);
+                .map(|item| {
+                    let glyphs = match &item {
+                        Item::Glyphs(run) => run.glyphs().len(),
+                        _ => 1,
+                    };
+                    (std::mem::discriminant(&item), glyphs)
+                })
+                .collect()
+        }
+        let before = page.clone();
+        let before_kinds = kinds(&before);
         let (before_left, _) =
-            ink_columns(&mut engine, &page, &glyph_of(&page)).expect("ink before");
+            ink_columns(&mut engine, &page, glyph_of(&page)).expect("ink before");
 
         page.for_each_item_mut(|item| match item {
             ItemMut::Glyph(mut glyph) => {
@@ -3060,7 +3122,7 @@ mod tests {
         });
 
         assert_eq!(kinds(&page), before_kinds);
-        let (after_left, _) = ink_columns(&mut engine, &page, &glyph_of(&page)).expect("ink after");
+        let (after_left, _) = ink_columns(&mut engine, &page, glyph_of(&page)).expect("ink after");
         assert_eq!(before_left - after_left, 40, "the glyph did not move");
         let pixmap = Renderer::new()
             .render(&page, &RenderOptions::new(1.0))
@@ -3081,18 +3143,12 @@ mod tests {
             include_bytes!("../../kumihan/tests/fonts/HayateTestDash.ttf"),
             "\u{3042}\u{2014}\u{2014}\u{3044}",
         );
-        let dash = page
-            .items()
-            .iter()
-            .find_map(|i| match i {
-                DisplayItem::Glyph(g) if g.source_char() == '\u{2014}' => Some(g.clone()),
-                _ => None,
-            })
+        let dash = glyphs_of(&page)
+            .find(|g| g.source_char() == '\u{2014}')
             .expect("a dash");
         assert_eq!(dash.orientation(), GlyphOrientation::Sideways);
         let cell = dash.cell();
-        let (left, right) =
-            ink_columns(&mut engine, &page, &DisplayItem::Glyph(dash)).expect("ink");
+        let (left, right) = ink_columns(&mut engine, &page, dash).expect("ink");
         let ink = (left + right + 1) as f32 / 2.0;
         let column = cell.x + cell.width / 2.0;
         assert!((ink - column).abs() <= 1.5, "ink {ink}, column {column}");
@@ -3101,13 +3157,8 @@ mod tests {
     #[test]
     fn sideways_latin_letters_share_one_baseline() {
         let (mut engine, page) = vertical_page("Hayate Kumihan");
-        let glyphs: Vec<&GlyphPlacement> = page
-            .items()
-            .iter()
-            .filter_map(|i| match i {
-                DisplayItem::Glyph(g) if g.orientation() == GlyphOrientation::Sideways => Some(g),
-                _ => None,
-            })
+        let glyphs: Vec<Glyph<'_>> = glyphs_of(&page)
+            .filter(|g| g.orientation() == GlyphOrientation::Sideways)
             .collect();
         assert_eq!(
             glyphs.iter().map(|g| g.source_char()).collect::<String>(),
@@ -3118,8 +3169,7 @@ mod tests {
         let mut flat = Vec::new();
         for g in &glyphs {
             if "HKimhnu".contains(g.source_char()) {
-                let item = DisplayItem::Glyph((*g).clone());
-                let (left, _) = ink_columns(&mut engine, &page, &item).expect("ink");
+                let (left, _) = ink_columns(&mut engine, &page, *g).expect("ink");
                 flat.push((g.source_char(), left));
             }
         }
@@ -3134,8 +3184,7 @@ mod tests {
         // 丸い字（a t e）は基線をわずかに越えるだけで、基線から 2px 以内に収まる。
         for g in &glyphs {
             if "ate".contains(g.source_char()) {
-                let item = DisplayItem::Glyph((*g).clone());
-                let (left, _) = ink_columns(&mut engine, &page, &item).expect("ink");
+                let (left, _) = ink_columns(&mut engine, &page, *g).expect("ink");
                 assert!(
                     (left as i32 - base).abs() <= 2,
                     "{} の基線側の端 x={left} が基線 x={base} から離れている",
@@ -3261,7 +3310,7 @@ mod tests {
 
     /// 四角と影・角の丸み・ぼかしだけのページ（字は除く）。
     fn boxes_only(page: &mut Page) {
-        page.retain_items(|item| matches!(item, DisplayItem::Rect(_) | DisplayItem::Image(_)));
+        page.retain_items(|item| matches!(item, Item::Rect(_) | Item::Image(_)));
     }
 
     #[test]
@@ -3382,8 +3431,7 @@ mod tests {
             assert!(
                 small
                     .items()
-                    .iter()
-                    .any(|i| matches!(i, DisplayItem::Rect(r) if !r.effects().shadow.is_empty())),
+                    .any(|i| matches!(i, Item::Rect(r) if !r.effects().shadow.is_empty())),
                 "no rectangle with a shadow"
             );
             let drawn_larger = Renderer::new()
@@ -3431,9 +3479,8 @@ mod tests {
         let (_engine2, mut large) = page_scaled_by(&css(2), 2.0);
         boxes_only(&mut small);
         boxes_only(&mut large);
-        let has = |page: &Page, f: &dyn Fn(&DisplayEffects) -> bool| {
-            page.items().iter().any(|i| f(i.effects()))
-        };
+        let has =
+            |page: &Page, f: &dyn Fn(&DisplayEffects) -> bool| page.items().any(|i| f(i.effects()));
         assert!(has(&small, &|e| !e.filter.is_empty()), "no blur filter");
         assert!(has(&small, &|e| e.transform.is_some()), "no transform");
         assert!(has(&small, &|e| e.clip.is_some()), "no clip path");
@@ -3451,15 +3498,9 @@ mod tests {
         );
     }
 
-    fn first_glyph_of(page: &Page) -> hayate_kumihan::GlyphPlacement {
-        page.items()
-            .iter()
-            .find_map(|i| match i {
-                DisplayItem::Glyph(g) if g.role() == hayate_kumihan::display::GlyphRole::Base => {
-                    Some(g.clone())
-                }
-                _ => None,
-            })
+    fn first_glyph_of(page: &Page) -> Glyph<'_> {
+        glyphs_of(page)
+            .find(|g| g.role() == hayate_kumihan::display::GlyphRole::Base)
             .expect("a glyph")
     }
 
@@ -3469,19 +3510,11 @@ mod tests {
     fn a_glyph_is_drawn_at_the_scaled_size() {
         let (engine20, page20) = page_scaled_by("<p>あHい</p>", 0.5);
         let (engine40, page40) = page_scaled_by("<p>あHい</p>", 1.0);
-        let glyphs = |page: &Page| -> Vec<hayate_kumihan::GlyphPlacement> {
-            page.items()
-                .iter()
-                .filter_map(|i| match i {
-                    DisplayItem::Glyph(g) => Some(g.clone()),
-                    _ => None,
-                })
-                .collect()
-        };
-        let (small, large) = (glyphs(&page20), glyphs(&page40));
+        let small: Vec<Glyph<'_>> = glyphs_of(&page20).collect();
+        let large: Vec<Glyph<'_>> = glyphs_of(&page40).collect();
         assert_eq!(small.len(), large.len());
         assert!(small.len() >= 3);
-        for (a, b) in small.iter().zip(&large) {
+        for (&a, &b) in small.iter().zip(&large) {
             let drawn = engine20.fonts().glyph_image(a, 2.0).ok().flatten();
             let direct = engine40.fonts().glyph_image(b, 1.0).ok().flatten();
             assert_eq!(drawn.is_some(), direct.is_some(), "{:?}", a.source_char());
@@ -3517,10 +3550,7 @@ mod tests {
         let (engine, page) = page_scaled_by("<p>あHい</p><p>Hello</p>", 1.0);
         let fonts = engine.fonts();
         let mut checked = 0;
-        for item in page.items() {
-            let DisplayItem::Glyph(g) = item else {
-                continue;
-            };
+        for g in glyphs_of(&page) {
             let Some(one) = fonts.glyph_image(g, 1.0).ok().flatten() else {
                 continue;
             };
@@ -3573,10 +3603,7 @@ mod tests {
         let fonts = engine.fonts();
         for scale in [1.25f32, 1.5, 2.0] {
             let mut checked = 0;
-            for item in page.items() {
-                let DisplayItem::Glyph(g) = item else {
-                    continue;
-                };
+            for g in glyphs_of(&page) {
                 let Some(image) = fonts.glyph_image(g, scale).ok().flatten() else {
                     continue;
                 };
@@ -3636,18 +3663,8 @@ mod tests {
         // The same glyphs are placed at the same places: the first glyph's image
         // is at the doubled position, to a pixel.
         let (g1, g2) = (first_glyph_of(&small), first_glyph_of(&large));
-        let one = engine1
-            .fonts()
-            .glyph_image(&g1, 2.0)
-            .ok()
-            .flatten()
-            .unwrap();
-        let two = engine2
-            .fonts()
-            .glyph_image(&g2, 1.0)
-            .ok()
-            .flatten()
-            .unwrap();
+        let one = engine1.fonts().glyph_image(g1, 2.0).ok().flatten().unwrap();
+        let two = engine2.fonts().glyph_image(g2, 1.0).ok().flatten().unwrap();
         let (p1, p2) = (g1.image_position(&one), g2.image_position(&two));
         assert!(
             (p1.x - p2.x).abs() <= 1.0 && (p1.y - p2.y).abs() <= 1.0,
@@ -3679,9 +3696,8 @@ mod tests {
             .pages
             .remove(0);
         page.items()
-            .iter()
             .find_map(|item| match item {
-                DisplayItem::Image(img) => Some(img.clone()),
+                Item::Image(img) => Some(img.clone()),
                 _ => None,
             })
             .expect("an image")
@@ -3853,7 +3869,7 @@ mod scaled_cache_tests {
         let image = png();
         let size = |width: f32, scale: f32| {
             let page = page_of(&image, width);
-            let DisplayItem::Image(placed) = &page.items()[0] else {
+            let Some(Item::Image(placed)) = page.items().next() else {
                 unreachable!()
             };
             cache_size(placed, scale)

@@ -1,12 +1,13 @@
 //! 約物が隣り合っても、字の形が重ならないこと。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::single_chapter_epub;
 use hayate_kumihan::{
-    formats::Format, DisplayItem, Engine, GlyphImageKind, GlyphPlacement, LayoutSettings,
-    OpenOptions, Page,
+    formats::Format, Engine, Glyph, GlyphImageKind, LayoutSettings, OpenOptions, Page,
 };
 
 const FONT: &str = concat!(
@@ -62,7 +63,7 @@ fn lay(engine: &Engine, settings: &LayoutSettings, body: &str, vertical: bool) -
 }
 
 /// 字の形（塗る画素）が、行の進む向きで占める範囲。
-fn ink(engine: &Engine, g: &GlyphPlacement, vertical: bool) -> (f32, f32) {
+fn ink(engine: &Engine, g: Glyph<'_>, vertical: bool) -> (f32, f32) {
     let image = engine
         .fonts()
         .glyph_image(g, SCALE)
@@ -93,11 +94,10 @@ fn no_pair_of_punctuation_marks_overlaps() {
         for a in MARKS {
             for b in MARKS {
                 let pages = lay(&engine, &settings, &format!("<p>あ{a}{b}あ</p>"), vertical);
-                let glyphs: Vec<&GlyphPlacement> = pages[0]
-                    .items()
-                    .iter()
+                let glyphs: Vec<Glyph<'_>> = flat(&pages[0])
+                    .into_iter()
                     .filter_map(|item| match item {
-                        DisplayItem::Glyph(g) => Some(g),
+                        Flat::Glyph(g) => Some(g),
                         _ => None,
                     })
                     .collect();
@@ -121,11 +121,10 @@ fn only_the_pairs_of_the_spacing_table_are_tightened() {
     let (engine, settings) = engine();
     let advance = |a: char, b: char, vertical: bool| {
         let pages = lay(&engine, &settings, &format!("<p>{a}{b}</p>"), vertical);
-        let cells: Vec<_> = pages[0]
-            .items()
-            .iter()
+        let cells: Vec<_> = flat(&pages[0])
+            .into_iter()
             .filter_map(|item| match item {
-                DisplayItem::Glyph(g) => Some((g.cell(), g.font_size())),
+                Flat::Glyph(g) => Some((g.cell(), g.font_size())),
                 _ => None,
             })
             .collect();
@@ -167,11 +166,10 @@ fn a_centred_full_stop_is_not_tightened() {
     for vertical in [false, true] {
         let advance = |pair: &str| {
             let pages = lay(&engine, &settings, &format!("<p>{pair}</p>"), vertical);
-            let cells: Vec<_> = pages[0]
-                .items()
-                .iter()
+            let cells: Vec<_> = flat(&pages[0])
+                .into_iter()
                 .filter_map(|item| match item {
-                    DisplayItem::Glyph(g) => Some((g.cell(), g.font_size())),
+                    Flat::Glyph(g) => Some((g.cell(), g.font_size())),
                     _ => None,
                 })
                 .collect();
@@ -203,8 +201,8 @@ fn a_run_of_two_closing_marks_does_not_head_a_line() {
                 let body = format!("<p>{}{tail}{}</p>", "あ".repeat(before), "あ".repeat(20));
                 for page in lay(&engine, &settings, &body, vertical) {
                     let mut heads = std::collections::BTreeMap::new();
-                    for item in page.items() {
-                        if let DisplayItem::Glyph(g) = item {
+                    for item in flat(&page) {
+                        if let Flat::Glyph(g) = item {
                             let cell = g.cell();
                             let line = if vertical { cell.x } else { cell.y };
                             heads.entry(line as i32).or_insert(g.source_char());

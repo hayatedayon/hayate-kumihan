@@ -41,7 +41,7 @@ pub fn run(args: &Args) -> Result<()> {
 
     // 指で 2 点をなぞったとする。画面の座標から本の中の範囲を作る。
     let page = pages.first_mut().ok_or("the book has no page")?;
-    let text = page.items().iter().map(|item| item.bounds());
+    let text = page.items().map(|item| item.bounds());
     let ends: Vec<_> = text.filter(|r| r.width > 0.0 && r.height > 0.0).collect();
     let (Some(from), Some(to)) = (ends.get(ends.len() / 4), ends.get(ends.len() / 2)) else {
         return Ok(());

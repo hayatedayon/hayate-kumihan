@@ -1,6 +1,6 @@
 //! The public types around fonts.
 //!
-//! The glyphs of the display list ([`GlyphPlacement`])
+//! The glyphs of the display list ([`Glyph`])
 //! and the fonts a renderer needs ([`Fonts`]) are types of this crate; which
 //! font library works inside is not visible from outside. A renderer gets the
 //! image of a glyph from its placement and the [`Fonts`] with
@@ -42,7 +42,7 @@ pub(crate) use generic::resolve_generic_families;
 pub(crate) use system::{system_locale_and_db, Face, Font, FontSystem};
 
 use crate::cache::KeyWriter;
-use crate::display::GlyphPlacement;
+use crate::display::{Glyph, GlyphPlacement};
 use crate::layout::hyphenate::Dictionaries;
 
 /// Names the fonts a layout was made with, to tell a layout that can be kept
@@ -130,8 +130,8 @@ impl GlyphFlags {
     /// Draw as a bitmap font.
     pub const PIXEL_FONT: Self = Self(4);
     /// まとまりの 2 つ目より後の字形（位置はまとまりの終わりで、長さ 0）。クレートの中だけで使い、
-    /// `GlyphPlacement::flags` は落とす。表示項目の大きさを変えないために、ここに置く。
-    /// 印は 1 バイトに収める（`Glyph` と `GlyphPlacement` の大きさに効く）。
+    /// `Glyph::flags` は落とす。表示項目の大きさを変えないために、ここに置く。
+    /// 印は 1 バイトに収める（`Glyph` と `Glyph` の大きさに効く）。
     const CONTINUES_CLUSTER: Self = Self(1 << 6);
     /// 90 度回して描くとき、墨を列の中央に置く（縦組みのダッシュ・リーダー・罫線）。同じ字でも
     /// 欧文の中のものには付けず、基線でそろえる。`CONTINUES_CLUSTER` と同じく中だけで使う。
@@ -245,6 +245,65 @@ impl fmt::Debug for GlyphFlags {
 #[allow(clippy::exhaustive_structs, reason = "a weight is one number")]
 pub struct FontWeight(pub u16);
 
+/// Where a face that glyphs are drawn from comes from.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
+pub enum FaceSource {
+    /// A font of the operating system.
+    System,
+    /// A font the app added with [`Engine::load_user_font_bytes`] or
+    /// [`Engine::load_user_font_file`].
+    ///
+    /// [`Engine::load_user_font_bytes`]: crate::Engine::load_user_font_bytes
+    /// [`Engine::load_user_font_file`]: crate::Engine::load_user_font_file
+    User,
+    /// A font embedded in a book.
+    Book,
+}
+
+/// What is known about the face behind a [`FontId`], as
+/// [`Fonts::face_info`] gives it. It holds no path of a file.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FaceInfo {
+    family: String,
+    weight: FontWeight,
+    italic: bool,
+    source: FaceSource,
+}
+
+impl FaceInfo {
+    fn of(face: &fontdb::FaceInfo, source: FaceSource) -> Option<Self> {
+        Some(Self {
+            family: face.families.first()?.0.clone(),
+            weight: FontWeight(face.weight.0),
+            italic: face.style != fontdb::Style::Normal,
+            source,
+        })
+    }
+
+    /// The family name the font itself gives (for a font of a book, not the
+    /// name its `@font-face` rule gives).
+    pub fn family(&self) -> &str {
+        &self.family
+    }
+
+    /// The weight the face says it has. A variable font can be drawn with
+    /// another weight, which the glyph tells.
+    pub fn weight(&self) -> FontWeight {
+        self.weight
+    }
+
+    /// Whether the face is italic or oblique.
+    pub fn is_italic(&self) -> bool {
+        self.italic
+    }
+
+    /// Where the face comes from.
+    pub fn source(&self) -> FaceSource {
+        self.source
+    }
+}
+
 /// What the pixels of a [`GlyphImage`] mean.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
@@ -315,7 +374,7 @@ type Drawing = std::result::Result<Option<GlyphImage>, GlyphError>;
 ///
 /// The pixels are in device pixels: the image was drawn at the scale that was
 /// given to [`Fonts::glyph_image`], which [`GlyphImage::scale`] returns, and
-/// [`GlyphPlacement::image_position`](crate::GlyphPlacement::image_position)
+/// [`Glyph::image_position`](crate::Glyph::image_position)
 /// uses the same scale to say where the image goes.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
@@ -494,6 +553,8 @@ pub(crate) struct BookFont {
     pub(crate) italic: bool,
     /// データベースに入れた面（TTC なら複数）。
     pub(crate) ids: Vec<fontdb::ID>,
+    /// `ids` の面それぞれの、字体が名乗る家族名。データベースの面は内部の名前にするので控える。
+    families: Vec<String>,
     /// この字体を借りている [`FontLease`] の数。0 になったら面を外す。
     pub(crate) refs: usize,
 }
@@ -597,16 +658,19 @@ pub(crate) struct UserFontHold {
     /// データベースに入れた面（TTC なら複数）。システムの字体の鍵から外すためにも使う。
     pub(crate) ids: Vec<fontdb::ID>,
     /// 外したあとに描くための面。外すまでは空。
-    removed: OnceLock<Vec<(fontdb::ID, Option<RenderFont>)>>,
+    removed: OnceLock<Vec<RemovedFace>>,
 }
 
+/// 外した利用者の字体の面 1 つの、番号と描く面と素性。
+type RemovedFace = (fontdb::ID, Option<RenderFont>, Option<FaceInfo>);
+
 impl UserFontHold {
+    fn removed_face(&self, id: fontdb::ID) -> Option<&RemovedFace> {
+        self.removed.get()?.iter().find(|face| face.0 == id)
+    }
+
     fn face(&self, id: fontdb::ID) -> Option<&Option<RenderFont>> {
-        let faces = self.removed.get()?;
-        faces
-            .iter()
-            .find(|(face, _)| *face == id)
-            .map(|(_, font)| font)
+        self.removed_face(id).map(|face| &face.1)
     }
 }
 
@@ -2046,7 +2110,11 @@ impl Fonts {
                 let faces = hold
                     .ids
                     .iter()
-                    .map(|&id| (id, RenderFont::new(&mut state.system, id)))
+                    .map(|&id| {
+                        let info = state.system.db().face(id);
+                        let info = info.and_then(|face| FaceInfo::of(face, FaceSource::User));
+                        (id, RenderFont::new(&mut state.system, id), info)
+                    })
                     .collect();
                 let _ = hold.removed.set(faces);
                 // ここで持ち手は `loaded_fonts` にもあるので、ロックの中で最後にはならない。
@@ -2315,6 +2383,14 @@ impl Fonts {
             .collect();
         let first = faces.first()?;
         first.families.first()?;
+        let families = faces
+            .iter()
+            .map(|face| {
+                face.families
+                    .first()
+                    .map_or_else(String::new, |f| f.0.clone())
+            })
+            .collect();
         let (weight, italic) = (first.weight.0, first.style != Style::Normal);
         let internal = internal_family_name(key);
         for face in &mut faces {
@@ -2342,10 +2418,45 @@ impl Fonts {
             weight,
             italic,
             ids,
+            families,
             refs: 1,
         };
         state.book_fonts.insert(key, font.clone());
         Some(font)
+    }
+
+    /// The family, weight, style and origin of the face `id`, or `None` when
+    /// the face is not loaded (a font of a book whose pages are all gone).
+    /// A user font that was removed is still told of while a page laid out
+    /// with it lives.
+    pub fn face_info(&self, id: FontId) -> Option<FaceInfo> {
+        // 持ち手は、ロックより後に落ちるように先に置く（落ちるときに同じロックを取る）。
+        let held;
+        let state = self.lock();
+        held = state.held(id.0);
+        if let Some(hold) = &held {
+            if let Some(face) = hold.removed_face(id.0) {
+                return face.2.clone();
+            }
+        }
+        let face = state.system.db().face(id.0)?;
+        for book in state.book_fonts.values() {
+            if let Some(at) = book.ids.iter().position(|&known| known == id.0) {
+                let mut info = FaceInfo::of(face, FaceSource::Book)?;
+                info.family.clone_from(book.families.get(at)?);
+                return Some(info);
+            }
+        }
+        let user = state
+            .loaded_fonts
+            .values()
+            .any(|font| font.hold.ids.contains(&id.0));
+        let source = if user {
+            FaceSource::User
+        } else {
+            FaceSource::System
+        };
+        FaceInfo::of(face, source)
     }
 
     /// The image of one glyph drawn at `scale` device pixels per page unit
@@ -2356,7 +2467,7 @@ impl Fonts {
     /// at its font size in pixels, `2.0` at twice that. The glyph is drawn at
     /// the scaled size, not drawn at one size and stretched, so a larger scale
     /// gives a sharper image. Put the image on the page at
-    /// [`GlyphPlacement::image_position`](crate::GlyphPlacement::image_position),
+    /// [`Glyph::image_position`](crate::Glyph::image_position),
     /// which uses the scale kept in the image.
     ///
     /// Returns `Ok(None)` when there is nothing to draw (a space), and a
@@ -2376,7 +2487,7 @@ impl Fonts {
     /// A glyph of colour layers (the `COLR` table, versions 0 and 1) is drawn in
     /// colour, in the first palette of the font, from the steps that
     /// [`Fonts::glyph_paint`] gives; a layer in the colour of the text takes
-    /// the [colour](GlyphPlacement::color) of the glyph. When it has too many
+    /// the [colour](Glyph::color) of the glyph. When it has too many
     /// layers or would take too much painting at this size (too many pixels, or
     /// paths with too many edges across the same rows), or when the
     /// `color-glyphs` feature is off, its one-colour outline is drawn as a mask
@@ -2395,9 +2506,10 @@ impl Fonts {
     /// that has an outline is drawn from the outline then.
     pub fn glyph_image(
         &self,
-        glyph: &GlyphPlacement,
+        glyph: Glyph<'_>,
         scale: f32,
     ) -> std::result::Result<Option<GlyphImage>, GlyphError> {
+        let glyph = glyph.placement();
         if !is_valid_scale(scale) {
             return Err(GlyphError::InvalidScale);
         }
@@ -2419,10 +2531,11 @@ impl Fonts {
     /// As [`Fonts::glyph_image`], and [`GlyphError::Cancelled`].
     pub fn glyph_image_with_cancel(
         &self,
-        glyph: &GlyphPlacement,
+        glyph: Glyph<'_>,
         scale: f32,
         cancel: &crate::CancelToken,
     ) -> std::result::Result<Option<GlyphImage>, GlyphError> {
+        let glyph = glyph.placement();
         if !is_valid_scale(scale) {
             return Err(GlyphError::InvalidScale);
         }
@@ -2473,9 +2586,10 @@ impl Fonts {
     /// [`EngineStats::refused_glyphs`]: crate::EngineStats::refused_glyphs
     pub fn glyph_stroke_image(
         &self,
-        glyph: &GlyphPlacement,
+        glyph: Glyph<'_>,
         scale: f32,
     ) -> std::result::Result<Option<GlyphImage>, GlyphError> {
+        let glyph = glyph.placement();
         self.stroke_image(glyph, scale, None)
     }
 
@@ -2492,10 +2606,11 @@ impl Fonts {
     /// As [`Fonts::glyph_stroke_image`], and [`GlyphError::Cancelled`].
     pub fn glyph_stroke_image_with_cancel(
         &self,
-        glyph: &GlyphPlacement,
+        glyph: Glyph<'_>,
         scale: f32,
         cancel: &crate::CancelToken,
     ) -> std::result::Result<Option<GlyphImage>, GlyphError> {
+        let glyph = glyph.placement();
         if cancel.is_cancelled() {
             return Err(GlyphError::Cancelled);
         }
@@ -2952,7 +3067,7 @@ mod tests {
         let mut masks = 0;
         for item in pages.iter().flat_map(|page| &page.items) {
             if let DisplayItem::Glyph(g) = item {
-                if let Some(image) = fonts.glyph_image(g, 1.0).ok().flatten() {
+                if let Some(image) = fonts.glyph_image(crate::Glyph::new(g), 1.0).ok().flatten() {
                     let pixel = if image.kind == GlyphImageKind::Color {
                         4
                     } else {
@@ -2993,7 +3108,7 @@ mod tests {
         let sized = |size: f32| {
             let mut g = glyph.clone();
             g.font_size = size;
-            fonts.glyph_image(&g, 1.0).ok().flatten()
+            fonts.glyph_image(crate::Glyph::new(&g), 1.0).ok().flatten()
         };
         let image = sized(200.0).expect("a glyph of 200 px is drawn");
         assert!(u64::from(image.width) * u64::from(image.height) < MAX_GLYPH_PIXELS);
@@ -3099,7 +3214,7 @@ mod tests {
                 .pages;
             let glyph = pages
                 .iter()
-                .flat_map(|page| page.items())
+                .flat_map(|page| page.items.iter())
                 .find_map(|item| match item {
                     DisplayItem::Glyph(g) => Some(g.clone()),
                     _ => None,
@@ -3107,16 +3222,82 @@ mod tests {
                 .expect("the glyph");
             let before = engine.stats().refused_glyphs;
             assert_eq!(
-                engine.fonts().glyph_stroke_image(&glyph, 1.0),
+                engine
+                    .fonts()
+                    .glyph_stroke_image(crate::Glyph::new(&glyph), 1.0),
                 Err(GlyphError::TooLarge),
                 "{ch}"
             );
             assert_eq!(engine.stats().refused_glyphs, before + 1, "{ch}");
             assert!(
-                matches!(engine.fonts().glyph_image(&glyph, 1.0), Ok(Some(_))),
+                matches!(
+                    engine.fonts().glyph_image(crate::Glyph::new(&glyph), 1.0),
+                    Ok(Some(_))
+                ),
                 "{ch}"
             );
         }
+    }
+
+    /// 字体の素性は、足した字体か本の字体かで分けて返し、本の字体は字体が名乗る家族名を返す。
+    /// 外した字体も、その字体で組んだページがある間は返る。
+    #[test]
+    fn a_face_tells_its_family_and_where_it_comes_from() {
+        use crate::{Book, BookBuilder, Engine, LayoutSettings};
+        const ADDED: &[u8] = include_bytes!("../tests/fonts/HayateTestVariable.ttf");
+        let mut engine = Engine::builder().system_fonts(false).build();
+        let family = engine
+            .load_user_font_bytes(ADDED)
+            .unwrap()
+            .families
+            .remove(0);
+        let mut settings = LayoutSettings::default();
+        settings.font_family.clone_from(&family);
+        let first_face = |pages: &[crate::Page]| {
+            pages[0]
+                .items()
+                .find_map(|item| match item {
+                    crate::Item::Glyphs(run) => Some(run.font()),
+                    _ => None,
+                })
+                .expect("a glyph")
+        };
+        let pages = engine
+            .session(Book::from_html("<p>A</p>", "t").unwrap())
+            .unwrap()
+            .layout(&settings)
+            .unwrap()
+            .pages;
+        let user = first_face(&pages);
+        let info = engine.fonts().face_info(user).expect("loaded");
+        assert_eq!(info.family(), family);
+        assert_eq!(info.source(), FaceSource::User);
+        assert!(!info.is_italic());
+        engine.remove_user_font(&family);
+        assert_eq!(engine.fonts().face_info(user), Some(info.clone()));
+
+        let style = "<html><head><style>@font-face { font-family: Emb; src: url(../fonts/a.ttf) } \
+            p { font-family: Emb }</style></head><body><p>A</p></body></html>";
+        let book = BookBuilder::new()
+            .font("fonts/a.ttf", ADDED.to_vec())
+            .chapter_html("text/c.xhtml", style)
+            .build()
+            .unwrap();
+        let pages = engine
+            .session(book)
+            .unwrap()
+            .layout(&settings)
+            .unwrap()
+            .pages;
+        let embedded = first_face(&pages);
+        let of_book = engine
+            .fonts()
+            .face_info(embedded)
+            .expect("held by the page");
+        assert_eq!(of_book.family(), family);
+        assert_eq!(of_book.source(), FaceSource::Book);
+        drop(pages);
+        assert_eq!(engine.fonts().face_info(embedded), None);
     }
 
     /// 線にしたあと、塗る前にも印を確かめる。入口の確かめを通った後に立った印と同じ。
@@ -3144,7 +3325,7 @@ mod tests {
             .pages;
         let glyph = pages
             .iter()
-            .flat_map(|page| page.items())
+            .flat_map(|page| page.items.iter())
             .find_map(|item| match item {
                 DisplayItem::Glyph(g) => Some(g.clone()),
                 _ => None,
@@ -3158,7 +3339,9 @@ mod tests {
         );
         // 取り消した結果は覚えない。
         assert!(matches!(
-            engine.fonts().glyph_stroke_image(&glyph, 1.0),
+            engine
+                .fonts()
+                .glyph_stroke_image(crate::Glyph::new(&glyph), 1.0),
             Ok(Some(_))
         ));
     }
@@ -3337,7 +3520,10 @@ mod tests {
                         .offset(Vector::new(0.0, 0.0))
                         .transform(flags.contains(GlyphFlags::FAKE_ITALIC).then(fake_italic))
                         .render(&mut scaler, key.glyph_id);
-                    let actual = engine.fonts().glyph_image(&g, 1.0).expect("drawn");
+                    let actual = engine
+                        .fonts()
+                        .glyph_image(crate::Glyph::new(&g), 1.0)
+                        .expect("drawn");
                     let expected =
                         expected.filter(|image| image.placement.width * image.placement.height > 0);
                     assert_eq!(
@@ -3396,35 +3582,47 @@ mod tests {
         let (engine, glyphs) = first_glyph(HINTED);
         let fonts = engine.fonts();
         let a = glyphs.iter().find(|g| g.ch == 'a').expect("the letter");
-        assert!(fonts.glyph_image(a, 1.0).expect("drawn").is_some());
+        assert!(fonts
+            .glyph_image(crate::Glyph::new(a), 1.0)
+            .expect("drawn")
+            .is_some());
         for space in glyphs.iter().filter(|g| g.ch == ' ') {
-            assert_eq!(fonts.glyph_image(space, 1.0), Ok(None));
+            assert_eq!(fonts.glyph_image(crate::Glyph::new(space), 1.0), Ok(None));
         }
         for scale in [f32::NAN, 0.0, 65.0] {
             assert_eq!(
-                fonts.glyph_image(a, scale),
+                fonts.glyph_image(crate::Glyph::new(a), scale),
                 Err(GlyphError::InvalidScale),
                 "{scale}"
             );
         }
         let mut huge = a.clone();
         huge.font_size = 1.0e6;
-        assert_eq!(fonts.glyph_image(&huge, 1.0), Err(GlyphError::TooLarge));
+        assert_eq!(
+            fonts.glyph_image(crate::Glyph::new(&huge), 1.0),
+            Err(GlyphError::TooLarge)
+        );
         let mut unknown = a.clone();
         unknown.font_id = FontId(fontdb::ID::dummy());
         assert_eq!(
-            fonts.glyph_image(&unknown, 1.0),
+            fonts.glyph_image(crate::Glyph::new(&unknown), 1.0),
             Err(GlyphError::UnknownFont)
         );
         let mut past = a.clone();
         past.glyph_id = u16::MAX;
-        assert_eq!(fonts.glyph_image(&past, 1.0), Err(GlyphError::Failed));
+        assert_eq!(
+            fonts.glyph_image(crate::Glyph::new(&past), 1.0),
+            Err(GlyphError::Failed)
+        );
 
         // A font whose outlines cannot be read: the letters are there, and
         // their data is not.
         let (broken, glyphs) = first_glyph(&with_broken_outlines(HINTED));
         let a = glyphs.iter().find(|g| g.ch == 'a').expect("the letter");
-        assert_eq!(broken.fonts().glyph_image(a, 1.0), Err(GlyphError::Failed));
+        assert_eq!(
+            broken.fonts().glyph_image(crate::Glyph::new(a), 1.0),
+            Err(GlyphError::Failed)
+        );
     }
 
     #[test]
@@ -3457,7 +3655,7 @@ mod tests {
                     _ => None,
                 })
                 .expect("the glyph");
-            engine.fonts().glyph_image(glyph, 1.0)
+            engine.fonts().glyph_image(crate::Glyph::new(glyph), 1.0)
         };
         assert_eq!(image('a'), Ok(None));
         assert_eq!(image('\u{1F600}'), Err(GlyphError::Failed));
@@ -3499,7 +3697,7 @@ mod tests {
         let fonts = engine.fonts().clone();
         for item in pages.iter().flat_map(|page| &page.items) {
             if let DisplayItem::Glyph(g) = item {
-                let _ = fonts.glyph_image(g, 1.0);
+                let _ = fonts.glyph_image(crate::Glyph::new(g), 1.0);
             }
         }
         let stats = engine.stats();
@@ -3542,7 +3740,11 @@ mod tests {
             Fonts::MIN_GLYPH_SCALE * 0.99,
         ] {
             assert!(
-                fonts.glyph_image(&glyph, scale).ok().flatten().is_none(),
+                fonts
+                    .glyph_image(crate::Glyph::new(&glyph), scale)
+                    .ok()
+                    .flatten()
+                    .is_none(),
                 "{scale}"
             );
         }
@@ -3558,7 +3760,11 @@ mod tests {
             3.0,
             Fonts::MAX_GLYPH_SCALE,
         ] {
-            if let Some(image) = fonts.glyph_image(&glyph, scale).ok().flatten() {
+            if let Some(image) = fonts
+                .glyph_image(crate::Glyph::new(&glyph), scale)
+                .ok()
+                .flatten()
+            {
                 assert_eq!(image.scale(), scale);
             }
         }
@@ -3591,13 +3797,13 @@ mod tests {
         let mut small = glyph.clone();
         small.font_size = glyph.font_size / 2.0;
         let twice = fonts
-            .glyph_image(&small, 2.0)
+            .glyph_image(crate::Glyph::new(&small), 2.0)
             .ok()
             .flatten()
             .expect("an image");
         let after_one = engine.stats().glyph_cache_images;
         let once = fonts
-            .glyph_image(&glyph, 1.0)
+            .glyph_image(crate::Glyph::new(&glyph), 1.0)
             .ok()
             .flatten()
             .expect("an image");
@@ -3607,7 +3813,7 @@ mod tests {
         // and again, from the cache, the scale is the one asked for
         assert_eq!(
             fonts
-                .glyph_image(&small, 2.0)
+                .glyph_image(crate::Glyph::new(&small), 2.0)
                 .ok()
                 .flatten()
                 .unwrap()
@@ -3616,7 +3822,7 @@ mod tests {
         );
         assert_eq!(
             fonts
-                .glyph_image(&glyph, 1.0)
+                .glyph_image(crate::Glyph::new(&glyph), 1.0)
                 .ok()
                 .flatten()
                 .unwrap()
@@ -3644,7 +3850,7 @@ mod tests {
         let draw_all = |scale: f32| {
             for item in pages.iter().flat_map(|page| &page.items) {
                 if let DisplayItem::Glyph(g) = item {
-                    let _ = fonts.glyph_image(g, scale);
+                    let _ = fonts.glyph_image(crate::Glyph::new(g), scale);
                 }
             }
         };
@@ -3697,12 +3903,19 @@ mod tests {
             .expect("a glyph");
         let fonts = engine.fonts();
         book::fault::arm("glyph");
-        let failed = fonts.glyph_image(&glyph, 1.0).ok().flatten();
+        let failed = fonts
+            .glyph_image(crate::Glyph::new(&glyph), 1.0)
+            .ok()
+            .flatten();
         book::fault::disarm();
         assert!(failed.is_none());
         // the failure was not remembered, and the lock still works
         assert_eq!(engine.stats().glyph_cache_images, 0);
-        assert!(fonts.glyph_image(&glyph, 1.0).ok().flatten().is_some());
+        assert!(fonts
+            .glyph_image(crate::Glyph::new(&glyph), 1.0)
+            .ok()
+            .flatten()
+            .is_some());
     }
 
     #[test]
@@ -3731,7 +3944,11 @@ mod tests {
             .iter()
             .flat_map(|page| &page.items)
             .filter_map(|item| match item {
-                DisplayItem::Glyph(g) => engine.fonts().glyph_image(g, 1.0).ok().flatten(),
+                DisplayItem::Glyph(g) => engine
+                    .fonts()
+                    .glyph_image(crate::Glyph::new(g), 1.0)
+                    .ok()
+                    .flatten(),
                 _ => None,
             })
             .count();
@@ -3766,7 +3983,13 @@ mod tests {
         let drawn = std::thread::spawn(move || {
             glyphs
                 .iter()
-                .filter(|g| early.glyph_image(g, 1.0).ok().flatten().is_some())
+                .filter(|g| {
+                    early
+                        .glyph_image(crate::Glyph::new(g), 1.0)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                })
                 .count()
         })
         .join()
@@ -3827,7 +4050,11 @@ mod tests {
             for &weight in tried {
                 let mut g = glyph.clone();
                 g.weight = FontWeight(weight);
-                fonts.glyph_image(&g, 1.0).ok().flatten().expect("an image");
+                fonts
+                    .glyph_image(crate::Glyph::new(&g), 1.0)
+                    .ok()
+                    .flatten()
+                    .expect("an image");
             }
             engine.stats().glyph_cache_images - before
         };
@@ -3843,7 +4070,7 @@ mod tests {
             g.weight = FontWeight(weight);
             engine
                 .fonts()
-                .glyph_image(&g, 1.0)
+                .glyph_image(crate::Glyph::new(&g), 1.0)
                 .ok()
                 .flatten()
                 .expect("an image")
@@ -3868,7 +4095,10 @@ mod tests {
             let at = |size: f32, scale: f32| {
                 let mut g = big.clone();
                 g.font_size = size;
-                fonts.glyph_image(&g, scale).ok().flatten()
+                fonts
+                    .glyph_image(crate::Glyph::new(&g), scale)
+                    .ok()
+                    .flatten()
             };
             assert!(at(18.0, 1.0).is_none(), "{family}");
             assert!(at(18.0, 2.0).is_none(), "{family}");
@@ -3939,7 +4169,7 @@ mod tests {
             g.font_size = size;
             assert!(engine
                 .fonts()
-                .glyph_image(&g, scale)
+                .glyph_image(crate::Glyph::new(&g), scale)
                 .ok()
                 .flatten()
                 .is_none());
@@ -3949,7 +4179,7 @@ mod tests {
         g.font_size = 1.0;
         let image = engine
             .fonts()
-            .glyph_image(&g, 1.0)
+            .glyph_image(crate::Glyph::new(&g), 1.0)
             .ok()
             .flatten()
             .expect("at its own size");
@@ -3979,7 +4209,7 @@ mod tests {
             g.font_size = size;
             assert!(engine
                 .fonts()
-                .glyph_image(&g, scale)
+                .glyph_image(crate::Glyph::new(&g), scale)
                 .ok()
                 .flatten()
                 .is_none());
@@ -4007,7 +4237,7 @@ mod tests {
                 g.font_size = size;
                 assert!(engine
                     .fonts()
-                    .glyph_image(&g, scale)
+                    .glyph_image(crate::Glyph::new(&g), scale)
                     .ok()
                     .flatten()
                     .is_none());
@@ -4047,7 +4277,7 @@ mod tests {
         let fonts = session.fonts();
         for item in &laid.pages[0].items {
             if let DisplayItem::Glyph(glyph) = item {
-                let _ = fonts.glyph_image(glyph, scale);
+                let _ = fonts.glyph_image(crate::Glyph::new(glyph), scale);
             }
         }
     }
@@ -4085,7 +4315,7 @@ mod tests {
             g.font_size = 18.0;
             let image = engine
                 .fonts()
-                .glyph_image(&g, 1.0)
+                .glyph_image(crate::Glyph::new(&g), 1.0)
                 .ok()
                 .flatten()
                 .expect("drawn");
@@ -4098,7 +4328,7 @@ mod tests {
         g.font_size = 8.0;
         let image = engine
             .fonts()
-            .glyph_image(&g, 1.0)
+            .glyph_image(crate::Glyph::new(&g), 1.0)
             .ok()
             .flatten()
             .expect("drawn");
@@ -4117,7 +4347,7 @@ mod tests {
             g.draw = crate::GlyphPlacement::draw_bits(flags, g.rotate_cw());
             let image = engine
                 .fonts()
-                .glyph_image(&g, 1.0)
+                .glyph_image(crate::Glyph::new(&g), 1.0)
                 .ok()
                 .flatten()
                 .expect("drawn");
@@ -4186,10 +4416,18 @@ mod tests {
         let fonts = engine.fonts();
         let mut g = glyph.clone();
         g.font_id = FontId(fontdb::ID::dummy());
-        assert!(fonts.glyph_image(&g, 1.0).ok().flatten().is_none());
+        assert!(fonts
+            .glyph_image(crate::Glyph::new(&g), 1.0)
+            .ok()
+            .flatten()
+            .is_none());
         assert!(fonts.lock().render_fonts.is_empty());
         // A face that is there is remembered.
-        assert!(fonts.glyph_image(&glyph, 1.0).ok().flatten().is_some());
+        assert!(fonts
+            .glyph_image(crate::Glyph::new(&glyph), 1.0)
+            .ok()
+            .flatten()
+            .is_some());
         assert_eq!(fonts.lock().render_fonts.len(), 1);
     }
 
@@ -4206,7 +4444,11 @@ mod tests {
     ) -> Option<(GlyphImage, Vec<[u8; 4]>)> {
         let mut g = glyph.clone();
         g.font_size = size;
-        let image = engine.fonts().glyph_image(&g, 1.0).ok().flatten()?;
+        let image = engine
+            .fonts()
+            .glyph_image(crate::Glyph::new(&g), 1.0)
+            .ok()
+            .flatten()?;
         let pixels = image.data().as_chunks::<4>().0.to_vec();
         Some((image, pixels))
     }
@@ -4303,7 +4545,7 @@ mod tests {
         let (engine, glyph) = test_font_glyph(CBDT_WIDE_FONT, "HayateTestCbdtWide", 'あ');
         let image = engine
             .fonts()
-            .glyph_image(&glyph, 1.0)
+            .glyph_image(crate::Glyph::new(&glyph), 1.0)
             .ok()
             .flatten()
             .expect("the outline is drawn");
@@ -4414,7 +4656,7 @@ mod tests {
             g.draw = crate::GlyphPlacement::draw_bits(flags, g.rotate_cw());
             let image = engine
                 .fonts()
-                .glyph_image(&g, 1.0)
+                .glyph_image(crate::Glyph::new(&g), 1.0)
                 .ok()
                 .flatten()
                 .expect("drawn");
@@ -4466,7 +4708,7 @@ mod tests {
                 .expect("a glyph");
             let image = engine
                 .fonts()
-                .glyph_image(&glyph, 2.0)
+                .glyph_image(crate::Glyph::new(&glyph), 2.0)
                 .ok()
                 .flatten()
                 .expect("drawn");

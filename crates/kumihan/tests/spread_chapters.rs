@@ -1,13 +1,16 @@
 //! 章の違う 2 ページを合わせた固定レイアウトの見開きで、点や範囲がそれぞれのページの章で答える。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::png_gray1;
+use hayate_kumihan::Item;
 use hayate_kumihan::{
     display::PageTurn, formats::Format, Book, BookPosition, BookRange, ChapterRange, CharOffset,
-    Color, DisplayItem, Engine, GlyphPlacement, Highlight, LayoutSettings, LinkTarget, OpenOptions,
-    Page, Rect, TextRange, WritingMode,
+    Color, Engine, Glyph, Highlight, LayoutSettings, LinkTarget, OpenOptions, Page, Rect,
+    TextRange, WritingMode,
 };
 use std::io::Write;
 
@@ -98,11 +101,11 @@ fn typeset(vertical: bool, bytes: Vec<u8>) -> Page {
         .page
 }
 
-fn glyph(page: &Page, c: char) -> &GlyphPlacement {
-    page.items()
-        .iter()
+fn glyph(page: &Page, c: char) -> Glyph<'_> {
+    flat(page)
+        .into_iter()
         .find_map(|item| match item {
-            DisplayItem::Glyph(g) if g.source_char() == c => Some(g),
+            Flat::Glyph(g) if g.source_char() == c => Some(g),
             _ => None,
         })
         .unwrap_or_else(|| panic!("{c} is drawn"))
@@ -192,11 +195,10 @@ fn a_highlight_goes_to_the_page_of_its_chapter() {
         for (chapter, text) in TEXT {
             let mut page = spread(vertical, rtl);
             page.apply_highlights(&[Highlight::new(chars(chapter, 0, 1), yellow)]);
-            let added: Vec<Rect> = page
-                .items()
-                .iter()
+            let added: Vec<Rect> = flat(&page)
+                .into_iter()
                 .filter_map(|item| match item {
-                    DisplayItem::Rect(r) if r.color() == yellow => Some(r.rect()),
+                    Flat::Rect(r) if r.color() == yellow => Some(r.rect()),
                     _ => None,
                 })
                 .collect();
@@ -229,11 +231,10 @@ fn formulas_of_the_same_offsets_stay_on_their_own_pages() {
         let parts: Vec<(usize, Rect, Rect)> = [0, 1]
             .into_iter()
             .map(|chapter| {
-                let cells: Vec<Rect> = page
-                    .items()
-                    .iter()
+                let cells: Vec<Rect> = flat(&page)
+                    .into_iter()
                     .filter_map(|item| match item {
-                        DisplayItem::Glyph(g) if page.chapter_of(g) == chapter => Some(g.cell()),
+                        Flat::Glyph(g) if page.chapter_of(g) == chapter => Some(g.cell()),
                         _ => None,
                     })
                     .collect();
@@ -282,11 +283,10 @@ fn formulas_of_the_same_offsets_stay_on_their_own_pages() {
         for &(chapter, ..) in &parts {
             page.apply_highlights(&[Highlight::new(chars(chapter, 0, 3), yellow)]);
         }
-        let added: Vec<Rect> = page
-            .items()
-            .iter()
+        let added: Vec<Rect> = flat(&page)
+            .into_iter()
             .filter_map(|item| match item {
-                DisplayItem::Rect(r) if r.color() == yellow => Some(r.rect()),
+                Flat::Rect(r) if r.color() == yellow => Some(r.rect()),
                 _ => None,
             })
             .collect();
@@ -386,16 +386,16 @@ fn rects_and_images_answer_with_the_chapter_of_their_own_page() {
     for (vertical, rtl) in [(true, true), (false, false), (false, true)] {
         let page = spread_of(vertical, rtl, [body, body]);
         let (mut images, mut rects) = ([0; 2], [0; 2]);
-        for item in page.items() {
-            let (rect, count) = match item {
-                DisplayItem::Image(image) => (image.rect(), &mut images),
-                DisplayItem::Rect(rect) => (rect.rect(), &mut rects),
+        for item in flat(&page) {
+            let (rect, count, of) = match item {
+                Flat::Image(image) => (image.rect(), &mut images, Item::Image(image)),
+                Flat::Rect(rect) => (rect.rect(), &mut rects, Item::Rect(rect)),
                 _ => continue,
             };
             // 右開きでは、最初の章が右のページ。
             let chapter = usize::from((rect.x + rect.width / 2.0 < PAGE_W) == rtl);
             assert_eq!(
-                page.chapter_of_item(item),
+                page.chapter_of_item(of),
                 chapter,
                 "{vertical} {rtl} {item:?}"
             );
@@ -411,11 +411,10 @@ const PICTURE: &str = r#"<p><img src="p.png"/></p>"#;
 
 /// 画像ごとの章を、左のページから順に。
 fn image_chapters(page: &Page) -> Vec<usize> {
-    let mut images: Vec<(f32, usize)> = page
-        .items()
-        .iter()
+    let mut images: Vec<(f32, usize)> = flat(page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Image(image) => Some((image.rect().x, page.chapter_of_item(item))),
+            Flat::Image(image) => Some((image.rect().x, page.chapter_of_item(Item::Image(image)))),
             _ => None,
         })
         .collect();
@@ -448,12 +447,11 @@ fn a_picture_page_keeps_its_chapter_beside_a_text_page() {
         let picture = usize::from(bodies[1] == PICTURE);
         assert_eq!(image_chapters(&page), [picture], "{bodies:?}");
         let text = 1 - picture;
-        let glyph = page
-            .items()
-            .iter()
-            .find(|item| matches!(item, DisplayItem::Glyph(_)))
+        let glyph = flat(&page)
+            .into_iter()
+            .find_map(|item| item.glyph())
             .unwrap();
-        assert_eq!(page.chapter_of_item(glyph), text, "{bodies:?}");
+        assert_eq!(page.chapter_of(glyph), text, "{bodies:?}");
         // 章が 1 つの字のページの範囲は、その章の全体のまま。
         assert_eq!(page.range(), chars(text, 0, 3), "{bodies:?}");
         assert_eq!(page.ranges(), [chars(text, 0, 3)], "{bodies:?}");

@@ -1,13 +1,13 @@
 //! MathML の各要素と属性が、描く字と線の位置に出ること。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::scaling::{self, Stopwatch};
 use common::{epub_bytes, single_chapter_epub, xhtml, EpubItem};
-use hayate_kumihan::{
-    formats::Format, DisplayItem, Engine, GlyphPlacement, LayoutSettings, OpenOptions, Page, Rect,
-};
+use hayate_kumihan::{formats::Format, Engine, Glyph, LayoutSettings, OpenOptions, Page, Rect};
 
 const SERIF: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -65,21 +65,21 @@ fn lay(inner: &str) -> Page {
     lay_with(&math(inner), false, false).remove(0)
 }
 
-fn glyphs(page: &Page) -> Vec<&GlyphPlacement> {
-    page.items()
-        .iter()
+fn glyphs(page: &Page) -> Vec<Glyph<'_>> {
+    flat(page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Glyph(g) => Some(g),
+            Flat::Glyph(g) => Some(g),
             _ => None,
         })
         .collect()
 }
 
 fn rects(page: &Page) -> Vec<(Rect, [u8; 4])> {
-    page.items()
-        .iter()
+    flat(page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Rect(r) => {
+            Flat::Rect(r) => {
                 let c = r.color();
                 Some((r.rect(), [c.r, c.g, c.b, c.a]))
             }
@@ -88,7 +88,7 @@ fn rects(page: &Page) -> Vec<(Rect, [u8; 4])> {
         .collect()
 }
 
-fn glyph(page: &Page, c: char) -> &GlyphPlacement {
+fn glyph(page: &Page, c: char) -> Glyph<'_> {
     glyphs(page)
         .into_iter()
         .find(|g| g.source_char() == c)
@@ -339,7 +339,7 @@ fn hostile_values_stay_finite_and_bounded() {
     ];
     for case in &cases {
         let page = lay_with(&math(case), false, false).remove(0);
-        assert!(page.items().len() < 20_000, "{}", page.items().len());
+        assert!(flat(&page).len() < 20_000, "{}", flat(&page).len());
         for g in glyphs(&page) {
             let cell = g.cell();
             assert!(cell.x.is_finite() && cell.y.is_finite());
@@ -482,7 +482,7 @@ fn sum(pairs: usize) -> String {
 fn assert_formula_fits(name: &str, body: &str, pairs: usize, fits: impl Fn(f32, f32) -> bool) {
     let pages = lay_narrow(body);
     let mut ones = Vec::new();
-    for g in pages.iter().flat_map(|p| glyphs(p)) {
+    for g in pages.iter().flat_map(glyphs) {
         let cell = g.cell();
         if matches!(g.source_char(), '1' | '+') {
             assert!(fits(cell.x, cell.x + cell.width), "{name}: {cell:?}");
@@ -635,7 +635,7 @@ fn a_formula_too_long_for_the_line_is_set_as_text() {
         let ones = text.matches('1').count();
         assert!(ones == 30 || ones == 200, "{ones}");
         assert_eq!(text.matches('+').count(), ones);
-        for g in pages.iter().flat_map(|p| glyphs(p)) {
+        for g in pages.iter().flat_map(glyphs) {
             let cell = g.cell();
             assert!(cell.x + cell.width <= 570.5, "{cell:?}");
             assert!(g.font_size() > 12.0, "{}", g.font_size());
@@ -1102,12 +1102,10 @@ fn operator_attributes_win_over_the_dictionary() {
     let tall = "<mfrac><mn>1</mn><mn>2</mn></mfrac>";
     let fence = |attrs: &str| lay(&format!("<mrow><mo {attrs}>(</mo>{tall}<mo>)</mo></mrow>"));
     let height = |page: &Page| {
-        page.items()
-            .iter()
+        flat(page)
+            .into_iter()
             .filter_map(|i| match i {
-                DisplayItem::Glyph(g)
-                    if matches!(g.source_char(), '(' | '\u{239b}'..='\u{239d}') =>
-                {
+                Flat::Glyph(g) if matches!(g.source_char(), '(' | '\u{239b}'..='\u{239d}') => {
                     Some((g.cell().y, g.cell().y + g.cell().height))
                 }
                 _ => None,
@@ -1299,7 +1297,7 @@ fn a_described_formula_stays_in_one_column() {
     let pages = lay_with(&body, false, false);
     let mut formulas = 0;
     for page in &pages {
-        let drawn: Vec<&GlyphPlacement> = glyphs(page)
+        let drawn: Vec<Glyph<'_>> = glyphs(page)
             .into_iter()
             .filter(|g| matches!(g.source_char(), '1' | '+' | '2'))
             .collect();

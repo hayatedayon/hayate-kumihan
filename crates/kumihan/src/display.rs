@@ -25,7 +25,10 @@ use crate::location::{BookPosition, BookRange, ChapterRange, CharOffset, TextRan
 use crate::WritingMode;
 
 mod turn;
+mod view;
+
 pub use turn::PageTurn;
+pub use view::{Glyph, GlyphRun, Item, Items};
 
 /// One laid-out page.
 ///
@@ -38,7 +41,7 @@ pub use turn::PageTurn;
 ///
 /// let mut page = Page::new(600.0, 800.0).with_background(Some(Color::rgb(250, 248, 240)));
 /// page.push_rect(RectPlacement::new(Rect::new(0.0, 0.0, 600.0, 4.0), Color::rgb(0, 0, 0)));
-/// assert_eq!(page.items().len(), 1);
+/// assert_eq!(page.items().count(), 1);
 /// assert_eq!((page.width(), page.height()), (600.0, 800.0));
 /// ```
 ///
@@ -284,7 +287,7 @@ impl LineBox {
     }
 
     /// The smallest rectangle around the cells of the glyphs of the line whose
-    /// [role](GlyphPlacement::role) is [`GlyphRole::Base`], where the alignment
+    /// [role](crate::Glyph::role) is [`GlyphRole::Base`], where the alignment
     /// put them: ruby readings, emphasis marks, list markers and a hyphen added
     /// at the end of the line are not of that role. A line without such glyphs
     /// has a rectangle of no size at the start of its box.
@@ -758,9 +761,9 @@ impl Page {
     /// includes the `z-index` of the book's styles, and draws the boxes that
     /// are out of the flow or moved by their insets after the rest, so there
     /// is nothing for a renderer to sort. It is not the reading order: to read
-    /// the glyphs, order them by [`GlyphPlacement::text_range`].
-    pub fn items(&self) -> &[DisplayItem] {
-        &self.items
+    /// the glyphs, order them by [`Glyph::text_range`].
+    pub fn items(&self) -> Items<'_> {
+        Items::new(&self.items, None)
     }
 
     /// Link hit rectangles on this page (one per line segment of a link; a
@@ -795,13 +798,11 @@ impl Page {
         self.lease.as_deref().map(crate::fonts::FontLease::fonts)
     }
 
-    /// The items whose [`paint_bounds`](DisplayItem::paint_bounds) meet
-    /// `rect`, in painting order. `rect` is in page units; one with no area
-    /// meets nothing.
-    pub fn items_in(&self, rect: Rect) -> impl Iterator<Item = &DisplayItem> {
-        self.items
-            .iter()
-            .filter(move |item| item.paint_bounds().intersects(rect))
+    /// The items whose [`paint_bounds`](Item::paint_bounds) meet `rect`, in
+    /// painting order. `rect` is in page units; one with no area meets
+    /// nothing. A run of glyphs holds only glyphs that meet it.
+    pub fn items_in(&self, rect: Rect) -> Items<'_> {
+        Items::new(&self.items, Some(rect))
     }
 
     /// Page background colour from the theme or CSS, when set. Renderers fill
@@ -891,7 +892,7 @@ impl Page {
     ///
     /// [`PageFlow::VERTICAL_RL`] is the flow of both `vertical-rl` and
     /// `sideways-rl`: whether the characters stand upright or lie on their
-    /// side is told by [`GlyphPlacement::orientation`].
+    /// side is told by [`Glyph::orientation`](crate::Glyph::orientation).
     pub fn flow(&self) -> PageFlow {
         use FlowDirection::{BottomToTop, LeftToRight, RightToLeft, TopToBottom};
         PageFlow {
@@ -1020,34 +1021,8 @@ impl Page {
     /// });
     /// ```
     ///
-    /// A glyph belongs to the fonts of the page it was laid out on, so it
-    /// cannot be replaced, or swapped for a glyph of another page:
-    ///
-    /// ```compile_fail,E0594
-    /// use hayate_kumihan::display::ItemMut;
-    /// use hayate_kumihan::{GlyphPlacement, Page};
-    ///
-    /// fn replace(page: &mut Page, other: &GlyphPlacement) {
-    ///     page.for_each_item_mut(|item| {
-    ///         if let ItemMut::Glyph(mut glyph) = item {
-    ///             *glyph = other.clone();
-    ///         }
-    ///     });
-    /// }
-    /// ```
-    ///
-    /// ```compile_fail,E0596
-    /// use hayate_kumihan::display::ItemMut;
-    /// use hayate_kumihan::{GlyphPlacement, Page};
-    ///
-    /// fn swap(page: &mut Page, other: &mut GlyphPlacement) {
-    ///     page.for_each_item_mut(|item| {
-    ///         if let ItemMut::Glyph(mut glyph) = item {
-    ///             std::mem::swap(&mut *glyph, other);
-    ///         }
-    ///     });
-    /// }
-    /// ```
+    /// A glyph belongs to the fonts of the page it was laid out on, so only
+    /// its decorations can be changed, through [`GlyphMut`].
     pub fn for_each_item_mut(&mut self, mut change: impl FnMut(ItemMut<'_>)) {
         for item in &mut self.items {
             change(match item {
@@ -1060,16 +1035,20 @@ impl Page {
 
     /// Keep only the items for which `keep` returns true, in their order:
     /// for example to leave out ruby, or the backgrounds of the book's styles.
-    /// Links and the text range stay as they are.
-    pub fn retain_items(&mut self, keep: impl FnMut(&DisplayItem) -> bool) {
-        self.items.retain(keep);
+    /// Glyphs are asked one at a time, each as a run of its own. Links and the
+    /// text range stay as they are.
+    pub fn retain_items(&mut self, mut keep: impl FnMut(Item<'_>) -> bool) {
+        self.items.retain(|item| {
+            let only = std::slice::from_ref(item);
+            Items::new(only, None).next().is_some_and(&mut keep)
+        });
     }
 
-    /// The smallest rectangle around the [bounds](DisplayItem::bounds) of the
+    /// The smallest rectangle around the [bounds](crate::Item::bounds) of the
     /// items: the cells of the glyphs, the rectangles and the images. Glyphs
     /// hidden with `visibility: hidden` are not counted. It is `None` for a page
     /// with nothing else on it. Shadows, blurs and `transform`s are
-    /// not counted; [`DisplayItem::paint_bounds`] covers them. A
+    /// not counted; [`Item::paint_bounds`](crate::Item::paint_bounds) covers them. A
     /// [stroke](DisplayEffects::stroke) is not counted either: a page cut to
     /// this rectangle loses the outer half of a line at its edges.
     ///
@@ -1331,7 +1310,7 @@ impl Page {
                 continue;
             }
             let elsewhere = if mixed {
-                self.chapter_of(g) != at.chapter_index
+                self.placement_chapter(g) != at.chapter_index
             } else {
                 end > self.char_end.get() && !self.holds_moved(CharOffset::new(start))
             };
@@ -1896,9 +1875,13 @@ impl Page {
     /// chapter of [`range`](Page::range), except on a spread composed from
     /// fixed-layout pages of different chapters, where it is the chapter of
     /// the page the glyph comes from. The
-    /// [`text_range`](GlyphPlacement::text_range) of the glyph is in the text
+    /// [`text_range`](crate::Glyph::text_range) of the glyph is in the text
     /// of this chapter.
-    pub fn chapter_of(&self, glyph: &GlyphPlacement) -> usize {
+    pub fn chapter_of(&self, glyph: Glyph<'_>) -> usize {
+        self.placement_chapter(glyph.placement())
+    }
+
+    fn placement_chapter(&self, glyph: &GlyphPlacement) -> usize {
         self.spread_page_of(glyph)
             .map_or(self.chapter_index, |part| part.chapter)
     }
@@ -1906,11 +1889,16 @@ impl Page {
     /// The chapter of the page an item of this page comes from: what
     /// [`chapter_of`](Page::chapter_of) says of a glyph, for rectangles and
     /// images as well.
-    pub fn chapter_of_item(&self, item: &DisplayItem) -> usize {
+    pub fn chapter_of_item(&self, item: Item<'_>) -> usize {
         let effects = match item {
-            DisplayItem::Glyph(glyph) => return self.chapter_of(glyph),
-            DisplayItem::Rect(rect) => rect.effects.as_deref(),
-            DisplayItem::Image(image) => {
+            Item::Glyphs(run) => {
+                return run
+                    .glyphs()
+                    .next()
+                    .map_or(self.chapter_index, |glyph| self.chapter_of(glyph));
+            }
+            Item::Rect(rect) => rect.effects.as_deref(),
+            Item::Image(image) => {
                 if let Some(chapter) = image.meta.as_ref().and_then(|meta| meta.chapter) {
                     return chapter;
                 }
@@ -1926,8 +1914,8 @@ impl Page {
     /// The range of text of the page a glyph comes from: that of
     /// [`range`](Page::range), except on a spread composed from typeset pages
     /// of different chapters, where it is the range of the glyph's own page.
-    pub fn range_of(&self, glyph: &GlyphPlacement) -> ChapterRange {
-        self.spread_page_of(glyph)
+    pub fn range_of(&self, glyph: Glyph<'_>) -> ChapterRange {
+        self.spread_page_of(glyph.placement())
             .map_or_else(|| self.range(), |p| ChapterRange::new(p.chapter, p.text))
     }
 
@@ -1964,13 +1952,14 @@ impl Page {
 
     /// `line` に置いた本文の字形か。章の違うページの行は、同じ位置の字を持つことがある。
     fn on_line(&self, line: &LineBox, glyph: &GlyphPlacement) -> bool {
-        (self.spread_pages.is_empty() || line.range().chapter_index() == self.chapter_of(glyph))
+        (self.spread_pages.is_empty()
+            || line.range().chapter_index() == self.placement_chapter(glyph))
             && line.has_glyph(glyph)
     }
 
     /// [`Page::line_holding`] を、行の一覧 `lines` から引く。
     fn line_from<'a>(&self, lines: &LineLookup<'a>, glyph: &GlyphPlacement) -> Option<&'a LineBox> {
-        let chapter = (!self.spread_pages.is_empty()).then(|| self.chapter_of(glyph));
+        let chapter = (!self.spread_pages.is_empty()).then(|| self.placement_chapter(glyph));
         lines.holding(glyph, chapter)
     }
 
@@ -2075,7 +2064,7 @@ impl Page {
         let glyph = nearest_glyph(shown, x, y)?;
         let offset = self.offset_beside(glyph, self.line_holding(glyph), x, y);
         Some(BookPosition::new(
-            self.chapter_of(glyph),
+            self.placement_chapter(glyph),
             CharOffset::new(offset),
         ))
     }
@@ -2237,7 +2226,7 @@ impl Page {
                 }
             }
         }
-        (!range.is_empty()).then(|| ChapterRange::new(self.chapter_of(found), range))
+        (!range.is_empty()).then(|| ChapterRange::new(self.placement_chapter(found), range))
     }
 
     /// 点の下にある、本文の字か、親文字の読みと圏点の字形。
@@ -2300,7 +2289,7 @@ impl Page {
     ///
     /// Ruby readings and emphasis marks are not covered. To cover them too,
     /// take the cells of the annotation glyphs whose
-    /// [`GlyphPlacement::text_range`] meets the range.
+    /// [`Glyph::text_range`](crate::Glyph::text_range) meets the range.
     ///
     /// It takes a [`ChapterRange`] or a [`BookRange`], so that a selection
     /// that crosses chapters can be given to every page as it is: each page
@@ -2557,7 +2546,7 @@ impl Page {
                     let wanted = wanted.is_none_or(|r| {
                         !glyph.annotation()
                             && (self.spread_pages.is_empty()
-                                || self.chapter_of(glyph) == r.chapter_index())
+                                || self.placement_chapter(glyph) == r.chapter_index())
                             && in_range(glyph, r.range().start(), r.range().end())
                     });
                     let layer = paint_layer(glyph.z_index);
@@ -2828,7 +2817,7 @@ impl LinkTarget {
 /// One drawable element on a page.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub enum DisplayItem {
+pub(crate) enum DisplayItem {
     /// A glyph (one character of text, a ruby character, a marker).
     Glyph(GlyphPlacement),
     /// A filled rectangle (a background, a border, a rule).
@@ -2850,8 +2839,8 @@ pub enum ItemMut<'a> {
     Image(&'a mut ImagePlacement),
 }
 
-/// A glyph on a page: read it as a [`GlyphPlacement`], and change its
-/// decorations with [`GlyphMut::effects_mut`].
+/// A glyph on a page to change: read it with [`GlyphMut::glyph`], and change
+/// its decorations with [`GlyphMut::effects_mut`].
 #[derive(Debug)]
 pub struct GlyphMut<'a> {
     // `DerefMut` は作らない。字形はそのページの字体の貸し出しに結び付いているので、
@@ -2859,15 +2848,12 @@ pub struct GlyphMut<'a> {
     glyph: &'a mut GlyphPlacement,
 }
 
-impl std::ops::Deref for GlyphMut<'_> {
-    type Target = GlyphPlacement;
-
-    fn deref(&self) -> &GlyphPlacement {
-        self.glyph
-    }
-}
-
 impl GlyphMut<'_> {
+    /// The glyph, to read.
+    pub fn glyph(&self) -> Glyph<'_> {
+        Glyph::new(self.glyph)
+    }
+
     /// Mutable decorations, allocating (or unsharing) on first use.
     pub fn effects_mut(&mut self) -> &mut DisplayEffects {
         self.glyph.effects_mut()
@@ -2967,8 +2953,8 @@ pub enum GlyphOrientation {
     /// Set as in horizontal text and then turned 90 degrees clockwise with
     /// the whole page: the line runs from top to bottom. It differs from
     /// [`Sideways`](Self::Sideways) in where the baseline is; a renderer that
-    /// places the glyph with [`GlyphPlacement::image_position`] or
-    /// [`GlyphPlacement::outline_transform`] does not need to know.
+    /// places the glyph with [`Glyph::image_position`](crate::Glyph::image_position) or
+    /// [`Glyph::outline_transform`](crate::Glyph::outline_transform) does not need to know.
     TurnedRight,
     /// Set as in horizontal text and then turned 90 degrees counterclockwise
     /// with the whole page: the line runs from bottom to top.
@@ -2991,18 +2977,18 @@ pub enum GlyphRole {
 /// Its fields are not public, so that how a glyph is kept can change without
 /// changing this API (a glyph is the item of which a book has millions, and
 /// this struct is 64 bytes, and the [`DisplayItem`] that holds it takes 72).
-/// Read it with [`GlyphPlacement::cell`], [`GlyphPlacement::font`] and the
+/// Read it with [`Glyph::cell`](crate::Glyph::cell), [`Glyph::font`](crate::Glyph::font) and the
 /// other methods. To draw it, get its image from
 /// [`crate::Fonts::glyph_image`] and put the image at
-/// [`GlyphPlacement::image_position`]: the baseline rule and the way a
+/// [`Glyph::image_position`](crate::Glyph::image_position): the baseline rule and the way a
 /// sideways glyph is centred in its cell are only there, so a renderer does
 /// not repeat them.
 ///
 /// Rare decorations (shadow/transform/clip/filter/mask) live in the
-/// shared [`DisplayEffects`] behind [`GlyphPlacement::effects`], so the common
+/// shared [`DisplayEffects`] behind [`Glyph::effects`](crate::Glyph::effects), so the common
 /// glyph stays small.
 #[derive(Debug, Clone)]
-pub struct GlyphPlacement {
+pub(crate) struct GlyphPlacement {
     /// The font of the glyph.
     pub(crate) font_id: FontId,
     /// Shared decorations; `None` for undecorated glyphs (the
@@ -3057,7 +3043,7 @@ pub(crate) enum GlyphKind {
     Described,
 }
 
-/// Bits of [`GlyphPlacement::draw`] above the [`GlyphFlags`] bits.
+/// Bits of [`Glyph::draw`](crate::Glyph::draw) above the [`GlyphFlags`] bits.
 const SIDEWAYS: u8 = 0x80;
 /// [`GlyphFlags`] の中だけの印のうち、まとまりの続きの位。
 const CONTINUES_CLUSTER: u8 = 0x40;
@@ -3093,13 +3079,13 @@ impl GlyphPlacement {
         self.kind == GlyphKind::Described
     }
 
-    /// The font of the glyph. Its glyph index is [`GlyphPlacement::glyph_id`].
+    /// The font of the glyph. Its glyph index is [`Glyph::glyph_id`](crate::Glyph::glyph_id).
     pub fn font(&self) -> FontId {
         self.font_id
     }
 
     /// Index of the glyph in its font. It means something only together with
-    /// [`GlyphPlacement::font`].
+    /// [`Glyph::font`](crate::Glyph::font).
     pub fn glyph_id(&self) -> u16 {
         self.glyph_id
     }
@@ -3229,40 +3215,26 @@ impl GlyphPlacement {
         self.ch
     }
 
-    /// Where to put the top-left corner of the glyph's image (from
-    /// [`crate::Fonts::glyph_image`]) on the page, in device pixels.
-    ///
-    /// The image remembers the scale it was drawn at, and the point is the
-    /// glyph's place on the page multiplied by that scale, so the image and the
-    /// point always agree and a scale cannot be passed twice or mixed up. The
-    /// other rules below hold in page units and carry over to device pixels
-    /// unchanged. To find the glyph again from a point in device pixels (a
-    /// click), divide the point by the scale first.
-    ///
-    /// An upright glyph's baseline lies `0.88` of the font size below the top
-    /// of its cell, and the image sits `left` right of the cell's left edge.
-    /// A turned glyph ([`GlyphOrientation::TurnedRight`] and
-    /// [`GlyphOrientation::TurnedLeft`]) is placed as an upright one in a cell
-    /// of the swapped size and then turned with the cell, the offset included.
-    ///
-    /// A sideways glyph is turned 90 degrees clockwise about its baseline:
-    /// the em box (a square of the font size) is centred across the cell's
-    /// width, so the baseline lies `0.88` of the font size left of the box's
-    /// right edge and every glyph of a run shares it whatever its image size;
-    /// along the line the image is centred in the cell's height (a full-width
-    /// bracket instead keeps its side bearing, as a mark without an advance
-    /// does). The point
-    /// returned for a sideways or turned glyph is the top-left corner of the
-    /// image after it has been turned.
-    ///
-    /// Some marks of vertical text, such as dashes, leaders and rule lines
-    /// that are turned to run along the column, have their ink centred across
-    /// the column instead of placed by the baseline. [`GlyphPlacement::flags`]
-    /// does not tell these glyphs apart, so a renderer of its own must take
-    /// the position from this method.
-    pub fn image_position(&self, image: &crate::GlyphImage) -> Point {
+    // 公開の口は `Glyph` にある。ここの 3 つは、クレートの中のテストが使う。
+    #[cfg(test)]
+    pub(crate) fn image_position(&self, image: &crate::GlyphImage) -> Point {
+        self.image_position_at(self.x, self.y, image)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn outline_transform(&self, outline: &crate::GlyphOutline) -> Transform {
+        self.em_transform_at(self.x, self.y, outline.bounds())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paint_transform(&self, paint: &crate::GlyphPaint) -> Transform {
+        self.em_transform_at(self.x, self.y, paint.bounds())
+    }
+
+    /// [`crate::Glyph::image_position`] を、字形の場所を (`x`, `y`) にして数える。
+    fn image_position_at(&self, x: f32, y: f32, image: &crate::GlyphImage) -> Point {
         let scale = image.scale();
-        let (x, y) = (self.x * scale, self.y * scale);
+        let (x, y) = (x * scale, y * scale);
         let (cell_w, cell_h) = (self.cell_w * scale, self.cell_h * scale);
         let font_size = self.font_size * scale;
         let [right, down] = self.offset.map(|units| f32::from(units) / 64.0 * scale);
@@ -3312,41 +3284,23 @@ impl GlyphPlacement {
         }
     }
 
-    /// Where the outline of the glyph (from [`crate::Fonts::glyph_outline`])
-    /// goes on the page: the transform from the outline's coordinates (ems) to
-    /// page units. It scales the outline to the font size of the glyph, places
-    /// the baseline and turns a sideways glyph as
-    /// [`GlyphPlacement::image_position`] does for the image. The item's own
-    /// [effects](GlyphPlacement::effects), such as a CSS `transform`, apply on
-    /// top of it.
-    pub fn outline_transform(&self, outline: &crate::GlyphOutline) -> Transform {
-        self.em_transform(outline.bounds())
-    }
-
-    /// Where the steps of the glyph (from [`crate::Fonts::glyph_paint`]) go on
-    /// the page: the transform from their coordinates (ems) to page units. It
-    /// places them as [`GlyphPlacement::outline_transform`] places an outline.
-    pub fn paint_transform(&self, paint: &crate::GlyphPaint) -> Transform {
-        self.em_transform(paint.bounds())
-    }
-
     /// 墨の範囲が `ink`（em 単位）の字形を、ページに置く変換。
-    fn em_transform(&self, ink: Rect) -> Transform {
+    fn em_transform_at(&self, at_x: f32, at_y: f32, ink: Rect) -> Transform {
         let [right, down] = self.offset.map(|units| f32::from(units) / 64.0);
         let size = self.font_size;
         let below_top = size * BASELINE_RATIO + down;
         match self.orientation() {
             GlyphOrientation::Upright => {
-                let baseline = self.y + size * BASELINE_RATIO;
-                return Transform([size, 0.0, 0.0, size, self.x + right, baseline + down]);
+                let baseline = at_y + size * BASELINE_RATIO;
+                return Transform([size, 0.0, 0.0, size, at_x + right, baseline + down]);
             }
             GlyphOrientation::TurnedRight => {
-                let x = self.x + self.cell_w - below_top;
-                return Transform([0.0, size, -size, 0.0, x, self.y + right]);
+                let x = at_x + self.cell_w - below_top;
+                return Transform([0.0, size, -size, 0.0, x, at_y + right]);
             }
             GlyphOrientation::TurnedLeft => {
-                let y = self.y + self.cell_h - right;
-                return Transform([0.0, -size, size, 0.0, self.x + below_top, y]);
+                let y = at_y + self.cell_h - right;
+                return Transform([0.0, -size, size, 0.0, at_x + below_top, y]);
             }
             GlyphOrientation::Sideways => {}
         }
@@ -3354,14 +3308,14 @@ impl GlyphPlacement {
         let (end, bottom) = (left + ink.width * size, top + ink.height * size);
         // `image_position` の横倒しと同じ置き方を、画像の代わりに輪郭の範囲で求める。
         let y = if self.cell_h == 0.0 || is_fullwidth_bracket(self.ch) {
-            self.y
+            at_y
         } else {
-            self.y + (self.cell_h - left - end) / 2.0
+            at_y + (self.cell_h - left - end) / 2.0
         };
         let x = if self.centred_across() {
-            self.x + (self.cell_w + top + bottom) / 2.0
+            at_x + (self.cell_w + top + bottom) / 2.0
         } else {
-            self.x + (self.cell_w + self.font_size) / 2.0 - self.font_size * BASELINE_RATIO
+            at_x + (self.cell_w + self.font_size) / 2.0 - self.font_size * BASELINE_RATIO
         };
         // 右回りの 90 度: (x, y) → (-y, x)。ずれも字と一緒に回る。
         Transform([0.0, size, -size, 0.0, x - down, y + right])
@@ -3404,7 +3358,7 @@ fn is_fullwidth_bracket(c: char) -> bool {
     )
 }
 
-/// What [`GlyphPlacement::effects`] and its siblings return for an item that
+/// What [`Glyph::effects`](crate::Glyph::effects) and its siblings return for an item that
 /// has no decorations.
 static NO_EFFECTS: DisplayEffects = DisplayEffects {
     shadow: Vec::new(),
@@ -3510,7 +3464,7 @@ impl BlendMode {
 /// Decorations that only a minority of display items carry:
 /// shadows, transforms, clipping, filters, masks, gradient fills
 /// and blending. Keeping them behind one shared allocation keeps
-/// [`GlyphPlacement`] / [`RectPlacement`] / [`ImagePlacement`]
+/// glyphs, [`RectPlacement`] / [`ImagePlacement`]
 /// (and therefore every page's item vector) small, while items
 /// from one styled run share a single `Arc`.
 #[derive(Debug, Clone, Default)]
@@ -5215,6 +5169,59 @@ impl FilterFn {
     }
 }
 
+/// [`Item::paint_bounds`](crate::Item::paint_bounds) の中身。`glyph` は字の大きさと向き。
+fn paint_bounds_of(
+    base: Rect,
+    glyph: Option<(f32, GlyphOrientation)>,
+    effects: &DisplayEffects,
+) -> Rect {
+    // 装置の画素への丸めと、輪郭のぼかし。
+    const ROUNDING: f32 = 4.0;
+    let mut ink = base;
+    if let Some((em, orientation)) = glyph {
+        let (width, height) = (base.width.max(em), base.height.max(em));
+        // 回した字は、まっすぐな字の範囲をマスごと回した範囲。
+        let (x, y) = match orientation {
+            GlyphOrientation::TurnedRight => (base.x + base.width - width, base.y),
+            GlyphOrientation::TurnedLeft => (base.x, base.y + base.height - height),
+            _ => (base.x, base.y),
+        };
+        ink = Rect::new(x - em, y - em, width + em * 2.0, height + em * 2.0);
+    }
+    let dropped = effects.filter.iter().filter_map(|filter| match filter {
+        FilterFn::DropShadow(shadow) => Some(shadow),
+        _ => None,
+    });
+    let mut reach = 0.0f32;
+    for shadow in effects.shadow.iter().chain(dropped) {
+        let offset = shadow.dx.abs().max(shadow.dy.abs());
+        reach = reach.max(offset + 2.0 * (shadow.blur.abs() + shadow.spread.abs()));
+    }
+    for filter in &effects.filter {
+        if let FilterFn::Blur(radius) = filter {
+            reach = reach.max(2.0 * radius.abs());
+        }
+    }
+    // 線は輪郭の外へ太さの半分だけ出る。角は丸いので、それより外へは出ない。
+    let line = effects.stroke.map_or(0.0, |s| s.width.abs() / 2.0);
+    let reach = reach + line + ROUNDING;
+    let (left, top) = (ink.x - reach, ink.y - reach);
+    let (right, bottom) = (ink.x + ink.width + reach, ink.y + ink.height + reach);
+    let (mut x0, mut y0, mut x1, mut y1) = (left, top, right, bottom);
+    if let Some(matrix) = effects.transform {
+        // 変形は、要素の箱の左上を原点にした行列。
+        let matrix = Transform::translate(base.x, base.y)
+            .then(matrix)
+            .then(Transform::translate(-base.x, -base.y));
+        for (x, y) in [(left, top), (right, top), (left, bottom), (right, bottom)] {
+            let Point { x, y } = matrix.apply((x, y));
+            (x0, y0) = (x0.min(x - ROUNDING), y0.min(y - ROUNDING));
+            (x1, y1) = (x1.max(x + ROUNDING), y1.max(y + ROUNDING));
+        }
+    }
+    Rect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
 impl DisplayItem {
     /// Move the item by (`dx`, `dy`) page units. [`Page::translate`] moves
     /// every item of a page, and its links, at once.
@@ -5277,54 +5284,11 @@ impl DisplayItem {
     /// farther. A few units are added for the rounding to device pixels at a
     /// drawing scale of 1 or more.
     pub fn paint_bounds(&self) -> Rect {
-        // 装置の画素への丸めと、輪郭のぼかし。
-        const ROUNDING: f32 = 4.0;
-        let base = self.bounds();
-        let mut ink = base;
-        if let DisplayItem::Glyph(g) = self {
-            let em = g.font_size;
-            let (width, height) = (base.width.max(em), base.height.max(em));
-            // 回した字は、まっすぐな字の範囲をマスごと回した範囲。
-            let (x, y) = match g.orientation() {
-                GlyphOrientation::TurnedRight => (base.x + base.width - width, base.y),
-                GlyphOrientation::TurnedLeft => (base.x, base.y + base.height - height),
-                _ => (base.x, base.y),
-            };
-            ink = Rect::new(x - em, y - em, width + em * 2.0, height + em * 2.0);
-        }
-        let effects = self.effects();
-        let dropped = effects.filter.iter().filter_map(|filter| match filter {
-            FilterFn::DropShadow(shadow) => Some(shadow),
+        let glyph = match self {
+            DisplayItem::Glyph(g) => Some((g.font_size, g.orientation())),
             _ => None,
-        });
-        let mut reach = 0.0f32;
-        for shadow in effects.shadow.iter().chain(dropped) {
-            let offset = shadow.dx.abs().max(shadow.dy.abs());
-            reach = reach.max(offset + 2.0 * (shadow.blur.abs() + shadow.spread.abs()));
-        }
-        for filter in &effects.filter {
-            if let FilterFn::Blur(radius) = filter {
-                reach = reach.max(2.0 * radius.abs());
-            }
-        }
-        // 線は輪郭の外へ太さの半分だけ出る。角は丸いので、それより外へは出ない。
-        let line = effects.stroke.map_or(0.0, |s| s.width.abs() / 2.0);
-        let reach = reach + line + ROUNDING;
-        let (left, top) = (ink.x - reach, ink.y - reach);
-        let (right, bottom) = (ink.x + ink.width + reach, ink.y + ink.height + reach);
-        let (mut x0, mut y0, mut x1, mut y1) = (left, top, right, bottom);
-        if let Some(matrix) = effects.transform {
-            // 変形は、要素の箱の左上を原点にした行列。
-            let matrix = Transform::translate(base.x, base.y)
-                .then(matrix)
-                .then(Transform::translate(-base.x, -base.y));
-            for (x, y) in [(left, top), (right, top), (left, bottom), (right, bottom)] {
-                let Point { x, y } = matrix.apply((x, y));
-                (x0, y0) = (x0.min(x - ROUNDING), y0.min(y - ROUNDING));
-                (x1, y1) = (x1.max(x + ROUNDING), y1.max(y + ROUNDING));
-            }
-        }
-        Rect::new(x0, y0, x1 - x0, y1 - y0)
+        };
+        paint_bounds_of(self.bounds(), glyph, self.effects())
     }
 
     /// The decorations of the item (an empty set when it has none).

@@ -1,8 +1,8 @@
 //! ルビの親文字の中の指定が、本文と同じに効くこと。
 
-use hayate_kumihan::{
-    Book, DisplayItem, Engine, GlyphPlacement, LayoutSettings, Page, WritingMode,
-};
+mod items;
+use hayate_kumihan::{Book, Engine, Glyph, LayoutSettings, Page, WritingMode};
+use items::{flat, Flat};
 
 const FONT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -36,17 +36,17 @@ fn lay(body: &str, vertical: bool) -> Page {
     pages.remove(0)
 }
 
-fn glyphs(page: &Page) -> Vec<&GlyphPlacement> {
-    page.items()
-        .iter()
+fn glyphs(page: &Page) -> Vec<Glyph<'_>> {
+    flat(page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Glyph(glyph) => Some(glyph),
+            Flat::Glyph(glyph) => Some(glyph),
             _ => None,
         })
         .collect()
 }
 
-fn find(page: &Page, c: char) -> &GlyphPlacement {
+fn find(page: &Page, c: char) -> Glyph<'_> {
     glyphs(page)
         .into_iter()
         .find(|g| g.source_char() == c)
@@ -54,7 +54,7 @@ fn find(page: &Page, c: char) -> &GlyphPlacement {
 }
 
 /// 字の欄の、行の進む向きの始まりと、行を重ねる向きの上の側（縦組みでは右の端）。
-fn along_and_over(g: &GlyphPlacement, vertical: bool) -> (f32, f32) {
+fn along_and_over(g: Glyph<'_>, vertical: bool) -> (f32, f32) {
     let cell = g.cell();
     if vertical {
         (cell.y, -(cell.x + cell.width))
@@ -64,7 +64,7 @@ fn along_and_over(g: &GlyphPlacement, vertical: bool) -> (f32, f32) {
 }
 
 /// 圏点の字。
-fn marks(page: &Page) -> Vec<&GlyphPlacement> {
+fn marks(page: &Page) -> Vec<Glyph<'_>> {
     glyphs(page)
         .into_iter()
         .filter(|g| matches!(g.source_char(), '•' | '﹅'))
@@ -146,7 +146,7 @@ fn punctuation_is_trimmed_across_elements_in_the_base() {
         let places = |body: &str| -> Vec<(char, f32)> {
             glyphs(&lay(body, vertical))
                 .iter()
-                .map(|g| (g.source_char(), along_and_over(g, vertical).0))
+                .map(|&g| (g.source_char(), along_and_over(g, vertical).0))
                 .collect()
         };
         let one = places("<p>前<ruby>」「<rt>かん</rt></ruby>後</p>");
@@ -169,7 +169,7 @@ fn punctuation_is_trimmed_across_elements_in_the_base() {
 }
 
 /// 行を重ねる向きの、字の欄の始まりと終わり（頭の側が小さい）。
-fn across(g: &GlyphPlacement, vertical: bool) -> (f32, f32) {
+fn across(g: Glyph<'_>, vertical: bool) -> (f32, f32) {
     let cell = g.cell();
     let start = along_and_over(g, vertical).1;
     let size = if vertical { cell.width } else { cell.height };

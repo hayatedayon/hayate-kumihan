@@ -92,7 +92,7 @@ fn a_line_spans_the_stack() {
     );
     let lines: Vec<_> = pages
         .iter()
-        .flat_map(|p| p.items())
+        .flat_map(|p| &p.items)
         .filter_map(|i| match i {
             DisplayItem::Rect(r) => Some(r.rect()),
             _ => None,
@@ -199,7 +199,7 @@ fn a_leading_operator_does_not_widen_its_column() {
     );
     let line = pages
         .iter()
-        .flat_map(|p| p.items())
+        .flat_map(|p| &p.items)
         .find_map(|i| match i {
             DisplayItem::Rect(r) => Some(r.rect()),
             _ => None,

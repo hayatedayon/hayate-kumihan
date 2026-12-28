@@ -12,7 +12,7 @@ use hayate_kumihan::display::{BlendMode, GlyphOrientation, ItemMut};
 use hayate_kumihan::search::{search_book, SearchOptions};
 use hayate_kumihan::speech::SpeechOptions;
 use hayate_kumihan::{
-    Color, DisplayItem, Engine, Fonts, GlyphImageKind, Highlight, LayoutSettings, Page, Rect,
+    Color, Engine, Fonts, GlyphImageKind, Highlight, Item, LayoutSettings, Page, Rect,
     RectPlacement,
 };
 
@@ -53,8 +53,8 @@ impl Canvas {
         // out here.
         for item in page.items() {
             match item {
-                DisplayItem::Rect(rect) => canvas.fill(rect.rect(), rect.color()),
-                DisplayItem::Image(image) => {
+                Item::Rect(rect) => canvas.fill(rect.rect(), rect.color()),
+                Item::Image(image) => {
                     let to = image.rect();
                     let source = image.image().decode()?;
                     // The crop is in pixels of the image, and the pixels decoded
@@ -92,41 +92,46 @@ impl Canvas {
                         }
                     }
                 }
-                DisplayItem::Glyph(glyph) => {
-                    let Ok(Some(bitmap)) = fonts.glyph_image(glyph, 1.0) else {
-                        continue;
-                    };
-                    let at = glyph.image_position(&bitmap);
-                    let orientation = glyph.orientation();
-                    for row in 0..bitmap.height {
-                        for column in 0..bitmap.width {
-                            let index = (row * bitmap.width + column) as usize;
-                            let color = match bitmap.kind {
-                                GlyphImageKind::Color => bitmap
-                                    .data()
-                                    .get(index * 4..index * 4 + 4)
-                                    .and_then(|p| p.try_into().ok()),
-                                _ => bitmap.data().get(index).map(|&coverage| {
-                                    let mut color = glyph.color().to_array();
-                                    color[3] =
-                                        (u32::from(color[3]) * u32::from(coverage) / 255) as u8;
-                                    color
-                                }),
-                            };
-                            // A sideways or turned glyph is turned a quarter.
-                            let (dx, dy) = match orientation {
-                                GlyphOrientation::Sideways | GlyphOrientation::TurnedRight => {
-                                    (bitmap.height - 1 - row, column)
+                // Glyphs that share a look come together as a run.
+                Item::Glyphs(run) => {
+                    for glyph in run.glyphs() {
+                        let Ok(Some(bitmap)) = fonts.glyph_image(glyph, 1.0) else {
+                            continue;
+                        };
+                        let at = glyph.image_position(&bitmap);
+                        let orientation = glyph.orientation();
+                        for row in 0..bitmap.height {
+                            for column in 0..bitmap.width {
+                                let index = (row * bitmap.width + column) as usize;
+                                let color = match bitmap.kind {
+                                    GlyphImageKind::Color => bitmap
+                                        .data()
+                                        .get(index * 4..index * 4 + 4)
+                                        .and_then(|p| p.try_into().ok()),
+                                    _ => bitmap.data().get(index).map(|&coverage| {
+                                        let mut color = glyph.color().to_array();
+                                        color[3] =
+                                            (u32::from(color[3]) * u32::from(coverage) / 255) as u8;
+                                        color
+                                    }),
+                                };
+                                // A sideways or turned glyph is turned a quarter.
+                                let (dx, dy) = match orientation {
+                                    GlyphOrientation::Sideways | GlyphOrientation::TurnedRight => {
+                                        (bitmap.height - 1 - row, column)
+                                    }
+                                    GlyphOrientation::TurnedLeft => {
+                                        (row, bitmap.width - 1 - column)
+                                    }
+                                    _ => (column, row),
+                                };
+                                if let Some(color) = color {
+                                    canvas.blend(
+                                        at.x as i32 + dx as i32,
+                                        at.y as i32 + dy as i32,
+                                        color,
+                                    );
                                 }
-                                GlyphOrientation::TurnedLeft => (row, bitmap.width - 1 - column),
-                                _ => (column, row),
-                            };
-                            if let Some(color) = color {
-                                canvas.blend(
-                                    at.x as i32 + dx as i32,
-                                    at.y as i32 + dy as i32,
-                                    color,
-                                );
                             }
                         }
                     }
@@ -150,6 +155,14 @@ impl Canvas {
     }
 }
 
+/// The glyphs of a run, or 1 for a rectangle or an image.
+fn count(item: Item<'_>) -> usize {
+    match item {
+        Item::Glyphs(run) => run.glyphs().len(),
+        _ => 1,
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
     let (Some(book_path), Some(font_path)) = (args.next(), args.next()) else {
@@ -170,7 +183,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "page at {:?}, {:?}: {} items, {} dark pixels",
         page.range().start(),
         page.writing_mode(),
-        page.items().len(),
+        page.items().map(count).sum::<usize>(),
         canvas.inked()
     );
 
@@ -231,7 +244,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .clone()
                 .with_color(Color::rgba(color.r, color.g, color.b, color.a / 2));
         }
-        ItemMut::Glyph(mut glyph) if glyph.source_char() == '朝' => {
+        ItemMut::Glyph(mut glyph) if glyph.glyph().source_char() == '朝' => {
             glyph.effects_mut().blend_mode = Some(BlendMode::Multiply);
         }
         _ => {}
@@ -243,6 +256,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("link at ({x:.0}, {y:.0}): {}", found.target().href());
         }
     }
-    println!("{} items after marking", page.items().len());
+    println!(
+        "{} items after marking",
+        page.items().map(count).sum::<usize>()
+    );
     Ok(())
 }

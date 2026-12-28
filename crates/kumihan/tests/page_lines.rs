@@ -1,10 +1,12 @@
 //! ページの行と、行から引く口。
 
+mod items;
 use hayate_kumihan::display::GlyphRole;
 use hayate_kumihan::{
-    Book, BookPosition, ChapterRange, CharOffset, DisplayItem, Engine, LayoutSettings, LineBox,
-    Page, ScrollMode, WritingMode,
+    Book, BookPosition, ChapterRange, CharOffset, Engine, LayoutSettings, LineBox, Page,
+    ScrollMode, WritingMode,
 };
+use items::{flat, Flat};
 
 const FONT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -260,11 +262,10 @@ fn a_position_from_a_point_comes_back_from_the_caret() {
     );
     for mode in [WritingMode::Horizontal, WritingMode::Vertical] {
         for p in lay(&body, mode) {
-            let cells: Vec<_> = p
-                .items()
-                .iter()
+            let cells: Vec<_> = flat(&p)
+                .into_iter()
                 .filter_map(|i| match i {
-                    DisplayItem::Glyph(g) if g.role() == GlyphRole::Base => Some(g.cell()),
+                    Flat::Glyph(g) if g.role() == GlyphRole::Base => Some(g.cell()),
                     _ => None,
                 })
                 .collect();
@@ -299,11 +300,10 @@ fn a_page_made_by_hand_has_no_lines() {
 
 /// ページの本文の字形の欄を、本文の位置の順に。
 fn cells_in_order(p: &Page) -> Vec<(usize, hayate_kumihan::Rect)> {
-    let mut cells: Vec<_> = p
-        .items()
-        .iter()
+    let mut cells: Vec<_> = flat(p)
+        .into_iter()
         .filter_map(|i| match i {
-            DisplayItem::Glyph(g) if g.role() == GlyphRole::Base => {
+            Flat::Glyph(g) if g.role() == GlyphRole::Base => {
                 Some((g.text_range().start().get(), g.cell()))
             }
             _ => None,
@@ -432,10 +432,9 @@ fn a_footnote_has_lines() {
          <aside epub:type=\"footnote\" id=\"n\"><p>脚注の文</p></aside>",
         WritingMode::Horizontal,
     );
-    let drawn = p
-        .items()
-        .iter()
-        .filter(|i| matches!(i, DisplayItem::Glyph(g) if g.role() == GlyphRole::Base))
+    let drawn = flat(&p)
+        .into_iter()
+        .filter(|i| matches!(i, Flat::Glyph(g) if g.role() == GlyphRole::Base))
         .count();
     let covered: usize = ranges(p.lines()).iter().map(|r| r.1 - r.0).sum();
     assert!(covered >= drawn, "{covered} {drawn}");
@@ -464,8 +463,8 @@ fn the_lines_of_a_strip_follow_its_glyphs() {
                 .unwrap()
                 .page;
             assert!(p.lines().len() > 2);
-            for item in p.items() {
-                let DisplayItem::Glyph(g) = item else {
+            for item in flat(&p) {
+                let Flat::Glyph(g) = item else {
                     continue;
                 };
                 let c = g.cell();
@@ -535,11 +534,11 @@ fn a_page_cut_at_the_item_limit_keeps_the_lines_of_what_is_left() {
         .unwrap()
         .page;
     assert!(!p.lines().is_empty());
-    assert!(p.items().len() + p.lines().len() <= 100);
+    assert!(flat(&p).len() + p.lines().len() <= 100);
     assert!(
-        p.items().len() + p.lines().len() >= 90,
+        flat(&p).len() + p.lines().len() >= 90,
         "{} {}",
-        p.items().len(),
+        flat(&p).len(),
         p.lines().len()
     );
     let end = p.range().range().end();
@@ -672,7 +671,7 @@ fn a_limit_of_one_item_keeps_the_first_one() {
         .layout_chapter_scroll(0, &settings, ScrollMode::Flow)
         .unwrap()
         .page;
-    assert_eq!((p.items().len(), p.lines().len()), (1, 1));
+    assert_eq!((flat(&p).len(), p.lines().len()), (1, 1));
     assert_eq!(p.range().range().end(), p.lines()[0].range().range().end());
 }
 
@@ -690,11 +689,10 @@ fn a_raised_character_in_a_column_stays_in_its_line_and_carries_the_caret() {
     assert_eq!(p.lines().len(), 1);
     assert_eq!(line.rect().x, plain.lines()[0].rect().x);
     assert_eq!(line.rect().width, plain.lines()[0].rect().width);
-    let raised = p
-        .items()
-        .iter()
+    let raised = flat(&p)
+        .into_iter()
         .find_map(|item| match item {
-            DisplayItem::Glyph(g) if g.source_char() == 'い' => Some(g.cell()),
+            Flat::Glyph(g) if g.source_char() == 'い' => Some(g.cell()),
             _ => None,
         })
         .unwrap();

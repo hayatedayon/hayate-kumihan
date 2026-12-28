@@ -101,9 +101,9 @@ The pixels of an image, SVG included, are made when a page is drawn, not when it
 If you write your own renderer, make the pixels of an SVG by passing the size on screen to `decode_at`, and reuse them under `cache_key` and that size.
 `ImageHandle::decode` of a raster image of a book also makes the pixels on every call, so keep them in the same way.
 The pixels you get may be smaller than the size you asked for, so read their width and height.
-A renderer that draws characters as paths instead of pixels gets the outline of a glyph from `Fonts::glyph_outline` and fills it where `GlyphPlacement::outline_transform` puts it on the page.
+A renderer that draws characters as paths instead of pixels gets the outline of a glyph from `Fonts::glyph_outline` and fills it where `Glyph::outline_transform` puts it on the page.
 A glyph made of colour layers or a bitmap has no outline and gives `GlyphError::NoOutline`, so draw it with the pixels of `Fonts::glyph_image`.
-To draw colour-layer glyphs with paths and fills too, take the clip and fill steps from `Fonts::glyph_paint` and put them on the page with `GlyphPlacement::paint_transform`.
+To draw colour-layer glyphs with paths and fills too, take the clip and fill steps from `Fonts::glyph_paint` and put them on the page with `Glyph::paint_transform`.
 The reference renderer keeps the pixels; empty them with `clear_image_cache` when you close a book.
 Call `preload` to make the images of the next page before it is drawn.
 To make them on another thread without making the drawing wait, call `plan_preload`, `PreloadPlan::decode` and `keep_preloaded` in turn.
@@ -167,7 +167,7 @@ These are for a screen that shows a book: there is nothing for editing text (ins
 
 The `line-height` of each element now sets the height of its lines, so without a `line_pitch` the line heights and page breaks of books that specify it change.
 Set `line_pitch` to keep the earlier spacing.
-If you draw the display list yourself, also draw the line around the characters, `GlyphPlacement::effects().stroke` (without it, some books have characters with a transparent fill that cannot be seen).
+If you draw the display list yourself, also draw the line around the characters, `Glyph::effects().stroke` (without it, some books have characters with a transparent fill that cannot be seen).
 `Fonts::glyph_stroke_image` makes the pixels of the line; a renderer that draws paths traces the outline from `Fonts::glyph_outline` with a line of `stroke.width` with round joins in `stroke.color`, and puts it over or under the fill as `stroke.order` says.
 Speech no longer reads the text under `aria-hidden="true"` by default.
 To read it, set the new `SpeechOptions::include_aria_hidden` to true.

@@ -1,9 +1,11 @@
 //! A photograph with an EXIF orientation shows turned as the orientation says,
 //! unless `image-orientation: none` asks for the pixels as they are stored.
 
+mod items;
 use hayate_kumihan::display::ImageHandle;
-use hayate_kumihan::{BookBuilder, DisplayItem, Engine, LayoutSettings};
+use hayate_kumihan::{BookBuilder, Engine, LayoutSettings};
 use image::{ExtendedColorType, ImageEncoder, Rgb, RgbImage};
+use items::{flat, Flat};
 
 /// An 8 x 4 picture, red on the left and blue on the right, whose EXIF
 /// orientation asks for a quarter turn clockwise: it shows 4 x 8 with red on
@@ -77,9 +79,9 @@ fn placed(name: &str, bytes: &[u8], body: &str) -> Vec<ImageHandle> {
         .pages;
     pages
         .iter()
-        .flat_map(|page| page.items())
+        .flat_map(flat)
         .filter_map(|item| match item {
-            DisplayItem::Image(img) => Some(img.image().clone()),
+            Flat::Image(img) => Some(img.image().clone()),
             _ => None,
         })
         .collect()

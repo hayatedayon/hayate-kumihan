@@ -79,7 +79,11 @@ fn drawn(
         .iter()
         .filter_map(|item| match item {
             DisplayItem::Glyph(g) => {
-                let image = session.fonts().glyph_image(g, 1.0).ok().flatten()?;
+                let image = session
+                    .fonts()
+                    .glyph_image(crate::Glyph::new(g), 1.0)
+                    .ok()
+                    .flatten()?;
                 let at = g.image_position(&image);
                 Some((g.clone(), [at.x, at.y, image.width as f32]))
             }

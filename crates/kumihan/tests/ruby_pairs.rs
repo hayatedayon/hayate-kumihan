@@ -3,11 +3,13 @@
 
 mod common;
 
+mod items;
 use common::{epub_bytes, xhtml, EpubItem};
 use hayate_kumihan::{
-    display::GlyphRole, formats::Format, search::search_book, speech::SpeechOptions, Book,
-    DisplayItem, Engine, LayoutSettings, OpenOptions, SearchOptions,
+    display::GlyphRole, formats::Format, search::search_book, speech::SpeechOptions, Book, Engine,
+    LayoutSettings, OpenOptions, SearchOptions,
 };
+use items::flat;
 
 const FONT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -59,8 +61,8 @@ fn lines(body: &str, vertical: bool) -> Vec<(String, String)> {
         .remove(0);
     let collect = |role| {
         let mut out: Vec<(i32, String)> = Vec::new();
-        for item in page.items() {
-            let DisplayItem::Glyph(g) = item else {
+        for item in flat(&page) {
+            let Some(g) = item.glyph() else {
                 continue;
             };
             if g.role() != role {
@@ -139,14 +141,13 @@ fn a_first_pair_that_does_not_fit_moves_to_the_next_line_whole() {
             .pages
             .remove(0);
         let at = |c: char| {
-            page.items()
+            flat(&page)
                 .iter()
-                .find_map(|item| match item {
-                    DisplayItem::Glyph(g) if g.source_char() == c => {
-                        let cell = g.cell();
-                        Some(if vertical { cell.x } else { cell.y } as i32)
-                    }
-                    _ => None,
+                .filter_map(|item| item.glyph())
+                .find(|g| g.source_char() == c)
+                .map(|g| {
+                    let cell = g.cell();
+                    (if vertical { cell.x } else { cell.y }) as i32
                 })
                 .unwrap()
         };

@@ -1,12 +1,14 @@
 //! 位置指定のある祖先、箱の幅、入れ子の `transform` の確かめ。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::{epub_bytes, png_gray1, xhtml, EpubItem};
 use hayate_kumihan::{
-    display::Transform, formats::Format, ChapterRange, CharOffset, DisplayItem, Engine,
-    LayoutSettings, OpenOptions, Page, Rect, TextRange,
+    display::Transform, formats::Format, ChapterRange, CharOffset, Engine, LayoutSettings,
+    OpenOptions, Page, Rect, TextRange,
 };
 
 const FONT: &str = concat!(
@@ -64,9 +66,9 @@ fn placed(pages: &[Page]) -> Vec<(char, usize, Rect)> {
         .iter()
         .enumerate()
         .flat_map(|(n, p)| {
-            p.items().iter().filter_map(move |item| match item {
-                DisplayItem::Glyph(g) => Some((g.source_char(), n, g.cell())),
-                DisplayItem::Image(i) => Some(('#', n, i.rect())),
+            flat(p).into_iter().filter_map(move |item| match item {
+                Flat::Glyph(g) => Some((g.source_char(), n, g.cell())),
+                Flat::Image(i) => Some(('#', n, i.rect())),
                 _ => None,
             })
         })
@@ -160,11 +162,10 @@ fn an_absolute_box_shrinks_to_its_contents() {
             PAGE_W - MARGIN - right < 15.0,
             "vertical={vertical}: {glyphs:?}"
         );
-        let background = pages[0]
-            .items()
-            .iter()
+        let background = flat(&pages[0])
+            .into_iter()
             .find_map(|i| match i {
-                DisplayItem::Rect(r) => Some(r.rect()),
+                Flat::Rect(r) => Some(r.rect()),
                 _ => None,
             })
             .unwrap();
@@ -188,14 +189,14 @@ fn an_absolute_box_shrinks_to_its_contents() {
         "<div style=\"position:absolute;top:0;left:10px;right:10px;background:#eee\">12</div>",
         false,
     );
-    let DisplayItem::Rect(r) = &pages[0].items()[0] else {
+    let Flat::Rect(r) = flat(&pages[0])[0] else {
         panic!("no background");
     };
     assert!((r.rect().width - (PAGE_W - 2.0 * MARGIN - 20.0)).abs() < 0.5);
 }
 
 /// 項目の 4 隅が描かれる所。
-fn corners(item: &DisplayItem) -> [(f32, f32); 4] {
+fn corners(item: Flat<'_>) -> [(f32, f32); 4] {
     let r = item.bounds();
     let m = item.effects().transform.unwrap_or(Transform::identity());
     [
@@ -244,8 +245,8 @@ fn an_outer_transform_moves_everything_drawn_by_an_inner_one() {
             );
             let label = format!("{shape} vertical={vertical}");
             let (base, moved) = (&base[0], &moved[0]);
-            assert_eq!(base.items().len(), moved.items().len(), "{label}");
-            for (a, b) in base.items().iter().zip(moved.items()) {
+            assert_eq!(flat(base).len(), flat(moved).len(), "{label}");
+            for (a, b) in flat(base).into_iter().zip(flat(moved)) {
                 for (a_at, b_at) in corners(a).into_iter().zip(corners(b)) {
                     assert!(
                         (a_at.0 + 100.0 - b_at.0).abs() < 0.05 && (a_at.1 - b_at.1).abs() < 0.05,
@@ -253,10 +254,9 @@ fn an_outer_transform_moves_everything_drawn_by_an_inner_one() {
                     );
                 }
             }
-            let glyphs = moved
-                .items()
-                .iter()
-                .filter(|i| matches!(i, DisplayItem::Glyph(_)))
+            let glyphs = flat(moved)
+                .into_iter()
+                .filter(|i| matches!(i, Flat::Glyph(_)))
                 .flat_map(corners);
             let glyphs: Vec<_> = glyphs.collect();
             let drawn = around(glyphs.iter().copied());
@@ -283,10 +283,9 @@ fn a_link_underline_in_a_transformed_box_is_one_line() {
             "<p style=\"transform:rotate(10deg)\"><a href=\"#x\">あいうえお</a></p>",
             vertical,
         );
-        let lines = pages[0]
-            .items()
-            .iter()
-            .filter(|i| matches!(i, DisplayItem::Rect(_)))
+        let lines = flat(&pages[0])
+            .into_iter()
+            .filter(|i| matches!(i, Flat::Rect(_)))
             .count();
         assert_eq!(lines, 1, "vertical={vertical}");
     }
@@ -314,7 +313,7 @@ fn an_absolute_box_keeps_its_margin_and_first_line() {
         &format!("<p style=\"{at}\">あ</p>"),
         false,
     );
-    let DisplayItem::Glyph(g) = &pages[0].items()[0] else {
+    let Flat::Glyph(g) = flat(&pages[0])[0] else {
         panic!("no glyph");
     };
     assert_eq!(g.weight().0, 700);
@@ -328,11 +327,10 @@ fn a_vertical_absolute_box_is_placed_from_the_top_or_bottom() {
             &format!("<div style=\"position:absolute;{at}\"><p style=\"padding:4px;background:#eee\">あい</p></div>"),
             true,
         );
-        let background = pages[0]
-            .items()
-            .iter()
+        let background = flat(&pages[0])
+            .into_iter()
             .find_map(|i| match i {
-                DisplayItem::Rect(r) => Some(r.rect()),
+                Flat::Rect(r) => Some(r.rect()),
                 _ => None,
             })
             .unwrap();
@@ -363,10 +361,9 @@ fn a_column_box_gives_its_stacking_and_clip_to_the_characters() {
     );
     for vertical in [false, true] {
         let pages = lay(&body, vertical);
-        let glyphs: Vec<_> = pages[0]
-            .items()
-            .iter()
-            .filter(|i| matches!(i, DisplayItem::Glyph(_)))
+        let glyphs: Vec<_> = flat(&pages[0])
+            .into_iter()
+            .filter(|i| matches!(i, Flat::Glyph(_)))
             .collect();
         assert_eq!(glyphs.len(), 40);
         for g in glyphs {

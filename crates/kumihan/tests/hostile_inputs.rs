@@ -2,6 +2,8 @@
 //! 入力はテストの中で小さく作る。落ちる・止まる・メモリを使い果たす問題が、
 //! 直ったあとに戻らないことを確かめる。
 #![cfg(feature = "epub")]
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::*;
@@ -204,8 +206,8 @@ fn large_raster_images_are_laid_out_without_their_pixels() {
     assert!(errors.is_empty(), "{errors:?}");
     let drawn = pages
         .iter()
-        .flat_map(|p| p.items())
-        .filter(|i| matches!(i, hayate_kumihan::DisplayItem::Image(_)))
+        .flat_map(flat)
+        .filter(|i| matches!(i, Flat::Image(_)))
         .count();
     assert_eq!(drawn, count);
 }
@@ -240,8 +242,8 @@ fn ordinary_images_are_all_drawn() {
     assert!(book.is_ok());
     let drawn = pages
         .iter()
-        .flat_map(|p| p.items())
-        .filter(|i| matches!(i, hayate_kumihan::DisplayItem::Image(_)))
+        .flat_map(flat)
+        .filter(|i| matches!(i, Flat::Image(_)))
         .count();
     assert_eq!(drawn, 12);
 }
@@ -276,8 +278,8 @@ fn drawn_svgs(tag: &str, svg: &str) -> (usize, std::time::Duration) {
     assert!(errors.is_empty(), "{tag}: {errors:?}");
     let drawn = pages
         .iter()
-        .flat_map(|p| p.items())
-        .filter(|i| matches!(i, hayate_kumihan::DisplayItem::Image(_)))
+        .flat_map(flat)
+        .filter(|i| matches!(i, Flat::Image(_)))
         .count();
     (drawn, elapsed)
 }

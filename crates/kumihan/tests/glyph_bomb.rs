@@ -2,10 +2,11 @@
 //! 1 つの段落を組んでも、字形の数と確保が上限の内に収まることを確かめる。確保の最大値は割り当ての
 //! 回数と大きさから数えるので、機械の速さによらず毎回同じ値になる。確保の数え方が他のテストに
 //! 混ざらないよう、このファイルのテストは 1 つだけにする。
+mod items;
+use items::{flat, Flat};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hayate_kumihan::display::DisplayItem;
 use hayate_kumihan::{Book, Engine, LayoutSettings};
 
 // No `unsafe` was added to the library itself: the `unsafe impl` below is a
@@ -85,8 +86,8 @@ fn a_font_that_makes_65536_glyphs_of_one_character_stays_within_the_bounds() {
         let laid = session.layout(&settings).unwrap();
         laid.pages
             .iter()
-            .flat_map(|page| page.items())
-            .filter(|item| matches!(item, DisplayItem::Glyph(_)))
+            .flat_map(flat)
+            .filter(|item| matches!(item, Flat::Glyph(_)))
             .count()
     });
     // 字形の数は文字の数に比例する（細工された字体の字形は使わず、次の面の字で組む）。

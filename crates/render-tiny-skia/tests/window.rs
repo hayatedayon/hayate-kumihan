@@ -1,7 +1,7 @@
 //! A window has the same pixels as that part of the whole page.
 
 use hayate_kumihan::{
-    BookBuilder, Color, Engine, ErrorKind, LayoutSettings, Page, Rect, RectPlacement,
+    BookBuilder, Color, Engine, ErrorKind, Item, Items, LayoutSettings, Page, Rect, RectPlacement,
 };
 use hayate_kumihan_render_tiny_skia::{PixelRect, RenderOptions, Rendered, Renderer};
 
@@ -300,7 +300,6 @@ fn a_window_of_a_decorated_page_is_that_part_of_the_page() {
         for (n, page) in pages.iter().enumerate() {
             backdrops += page
                 .items()
-                .iter()
                 .filter(|item| !item.effects().backdrop_filter.is_empty())
                 .count();
             let scale = [1.0, 1.7, 0.6, 2.0][random.below(4) as usize];
@@ -590,6 +589,20 @@ fn a_page_is_drawn_after_its_engine_is_dropped() {
     assert!(Page::new(10.0, 10.0).fonts().is_none());
 }
 
+/// Every glyph, rectangle and image of `items`, one at a time, as its debug
+/// form and its paint bounds.
+fn one_by_one(items: Items<'_>) -> impl Iterator<Item = (String, Rect)> + '_ {
+    items.flat_map(|item| match item {
+        Item::Glyphs(run) => run
+            .glyphs()
+            .map(|glyph| (format!("{glyph:?}"), glyph.paint_bounds()))
+            .collect(),
+        Item::Rect(rect) => vec![(format!("{rect:?}"), item.paint_bounds())],
+        Item::Image(image) => vec![(format!("{image:?}"), item.paint_bounds())],
+        _ => Vec::new(),
+    })
+}
+
 /// `items_in` gives the items whose paint bounds meet the rectangle.
 #[test]
 fn items_in_is_the_items_whose_paint_bounds_meet() {
@@ -606,12 +619,12 @@ fn items_in_is_the_items_whose_paint_bounds_meet() {
             random.px(1.0, 120.0),
             random.px(1.0, 120.0),
         );
-        let found: Vec<_> = page.items_in(rect).map(std::ptr::from_ref).collect();
-        let expected: Vec<_> = page
-            .items()
-            .iter()
-            .filter(|item| meets(item.paint_bounds(), rect))
-            .map(std::ptr::from_ref)
+        let found: Vec<_> = one_by_one(page.items_in(rect))
+            .map(|(item, _)| item)
+            .collect();
+        let expected: Vec<_> = one_by_one(page.items())
+            .filter(|(_, bounds)| meets(*bounds, rect))
+            .map(|(item, _)| item)
             .collect();
         assert_eq!(found, expected);
     }
@@ -627,7 +640,7 @@ fn paint_bounds_is_not_narrower_than_what_is_drawn() {
     for seed in 0..BOOKS.min(12) {
         let (_engine, pages) = pages(seed);
         let page = &pages[0];
-        let count = page.items().len();
+        let count = one_by_one(page.items()).count();
         for index in (0..count).step_by(1 + count / 60) {
             let mut alone = page.clone();
             let mut at = 0;
@@ -638,7 +651,8 @@ fn paint_bounds_is_not_narrower_than_what_is_drawn() {
             alone.set_background(Some(Color::TRANSPARENT));
             for scale in [1.0f32, 2.0] {
                 let drawn = renderer.render(&alone, &RenderOptions::new(scale)).unwrap();
-                let bounds = alone.items()[0].paint_bounds();
+                let only = alone.items().next().expect("one item");
+                let bounds = only.paint_bounds();
                 let width = drawn.pixmap().width();
                 for (i, pixel) in drawn.pixmap().pixels().iter().enumerate() {
                     if pixel.alpha() == 0 {
@@ -651,7 +665,7 @@ fn paint_bounds_is_not_narrower_than_what_is_drawn() {
                             && (y + 1.0) / scale > bounds.y
                             && y / scale < bounds.y + bounds.height,
                         "seed {seed} item {index} at {scale}: ({x}, {y}) is outside {bounds:?}: {:?}",
-                        alone.items()[0]
+                        only.bounds()
                     );
                 }
                 checked += 1;

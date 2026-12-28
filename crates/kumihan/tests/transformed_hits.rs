@@ -1,6 +1,8 @@
 //! `transform` のある字と画像の、範囲の矩形と当たり判定が、描く所と同じであること。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::{epub_bytes, png_gray1, xhtml, EpubItem};
@@ -101,13 +103,10 @@ fn range_rectangles_are_around_the_drawn_characters() {
                 &format!("<p style=\"transform:{transform}\">あいうえお</p>"),
                 vertical,
             );
-            let glyphs: Vec<Rect> = pages[0]
-                .items()
-                .iter()
+            let glyphs: Vec<Rect> = flat(&pages[0])
+                .into_iter()
                 .filter_map(|item| match item {
-                    hayate_kumihan::DisplayItem::Glyph(g) => {
-                        Some(drawn(g.cell(), g.effects().transform))
-                    }
+                    Flat::Glyph(g) => Some(drawn(g.cell(), g.effects().transform)),
                     _ => None,
                 })
                 .collect();
@@ -164,13 +163,10 @@ fn range_rectangles_take_in_a_transformed_span_in_a_line() {
             "<p>あい<span style=\"transform:translate(10px,50px)\">う</span>えお</p>",
             vertical,
         );
-        let glyphs: Vec<Rect> = pages[0]
-            .items()
-            .iter()
+        let glyphs: Vec<Rect> = flat(&pages[0])
+            .into_iter()
             .filter_map(|item| match item {
-                hayate_kumihan::DisplayItem::Glyph(g) => {
-                    Some(drawn(g.cell(), g.effects().transform))
-                }
+                Flat::Glyph(g) => Some(drawn(g.cell(), g.effects().transform)),
                 _ => None,
             })
             .collect();
@@ -193,8 +189,8 @@ fn a_caret_is_found_where_the_character_is_drawn() {
                 vertical,
             );
             let page = &pages[0];
-            for item in page.items() {
-                let hayate_kumihan::DisplayItem::Glyph(g) = item else {
+            for item in flat(page) {
+                let Flat::Glyph(g) = item else {
                     continue;
                 };
                 if g.text_range().start().get() > 2 {
@@ -240,11 +236,10 @@ fn a_highlight_of_transformed_characters_goes_in_front_of_the_box() {
             hayate_kumihan::Color::rgb(255, 0, 0),
         );
         page.insert_behind_text(rects);
-        let marker = page
-            .items()
-            .iter()
+        let marker = flat(&page)
+            .into_iter()
             .position(|i| {
-                matches!(i, hayate_kumihan::DisplayItem::Rect(r)
+                matches!(i, Flat::Rect(r)
                     if r.color() == hayate_kumihan::Color::rgb(255, 0, 0))
             })
             .unwrap();

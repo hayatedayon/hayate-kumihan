@@ -1,6 +1,8 @@
 //! ずらして置く箱（`position: relative` や余白の指定）で、切り抜きと行列が箱についていくこと。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::flat;
 mod common;
 
 use common::{epub_bytes, png_gray1, xhtml, EpubItem};
@@ -71,8 +73,8 @@ fn bodies(style: &str) -> String {
 fn assert_moved(base: &[Page], moved: &[Page], dx: f32, dy: f32, label: &str) {
     assert_eq!(base.len(), moved.len(), "{label}");
     for (a, b) in base.iter().zip(moved) {
-        assert_eq!(a.items().len(), b.items().len(), "{label}");
-        for (a, b) in a.items().iter().zip(b.items()) {
+        assert_eq!(flat(a).len(), flat(b).len(), "{label}");
+        for (a, b) in flat(a).into_iter().zip(flat(b)) {
             let (ra, rb) = (a.bounds(), b.bounds());
             assert!(
                 (ra.x + dx - rb.x).abs() < 0.01 && (ra.y + dy - rb.y).abs() < 0.01,

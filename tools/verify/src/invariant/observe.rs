@@ -1,10 +1,11 @@
 //! 本を組んで、比べる物（表示リスト・本文・検索・読み上げ・CFI の往復）を取り出す。
 
+use crate::items::{flat, Flat};
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-use hayate_kumihan::display::{DisplayItem, GlyphRole, Page};
+use hayate_kumihan::display::{GlyphRole, Page};
 use hayate_kumihan::search::search_book;
 use hayate_kumihan::{Book, CharOffset, Engine, Format, OpenOptions};
 
@@ -324,8 +325,8 @@ fn observe_book(source: &Source, queries: &[String]) -> Result<Observation, Stri
     let mut misplaced = Vec::new();
     let mut drawn = HashSet::new();
     for page in &pages {
-        for item in page.items() {
-            if let DisplayItem::Glyph(g) = item {
+        for item in flat(page) {
+            if let Flat::Glyph(g) = item {
                 // 章の違うページを合わせた見開きは、字ごとに章が違う。
                 let chapter = page.chapter_of(g);
                 chars.push(g.source_char());

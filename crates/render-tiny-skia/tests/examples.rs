@@ -24,7 +24,7 @@ use std::path::PathBuf;
 
 use hayate_kumihan::display::ImagePlacement;
 use hayate_kumihan::{
-    DecodedImage, DisplayItem, Engine, ImageHandle, LayoutSettings, Page, Rect, WritingMode,
+    DecodedImage, Engine, ImageHandle, Item, LayoutSettings, Page, Rect, WritingMode,
 };
 
 type Run<A> = fn(&A) -> Result<(), Box<dyn std::error::Error>>;
@@ -148,8 +148,8 @@ fn a_text_is_clamped_to_a_number_of_lines() {
 }
 
 fn last_char(page: &Page) -> Option<char> {
-    page.items().iter().rev().find_map(|item| match item {
-        DisplayItem::Glyph(glyph) => Some(glyph.source_char()),
+    page.items().rev().find_map(|item| match item {
+        Item::Glyphs(run) => run.glyphs().next_back().map(|glyph| glyph.source_char()),
         _ => None,
     })
 }

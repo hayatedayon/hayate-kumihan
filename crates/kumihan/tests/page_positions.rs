@@ -1,14 +1,16 @@
 //! ページの上の点と本文の位置が、行き来できること。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::{epub_bytes, xhtml, EpubItem};
 use hayate_kumihan::{
     display::{GlyphRole, Transform},
     formats::Format,
-    BookBuilder, BookPosition, BookRange, ChapterRange, CharOffset, Color, DisplayItem, Engine,
-    GlyphPlacement, LayoutSettings, OpenOptions, Page, TextRange,
+    BookBuilder, BookPosition, BookRange, ChapterRange, CharOffset, Color, Engine, Glyph,
+    LayoutSettings, OpenOptions, Page, TextRange,
 };
 
 const FONT: &str = concat!(
@@ -53,9 +55,9 @@ fn lay(body: &str, vertical: bool) -> Vec<Page> {
         .pages
 }
 
-fn glyphs(page: &Page) -> impl Iterator<Item = &GlyphPlacement> {
-    page.items().iter().filter_map(|item| match item {
-        DisplayItem::Glyph(glyph) => Some(glyph),
+fn glyphs(page: &Page) -> impl Iterator<Item = Glyph<'_>> {
+    flat(page).into_iter().filter_map(|item| match item {
+        Flat::Glyph(glyph) => Some(glyph),
         _ => None,
     })
 }
@@ -66,14 +68,14 @@ fn base_range(pages: &[Page], chars: &str) -> ChapterRange {
         .iter()
         .flat_map(glyphs)
         .filter(|g| g.role() == GlyphRole::Base && chars.contains(g.source_char()))
-        .map(GlyphPlacement::text_range)
+        .map(|g| g.text_range())
         .collect();
     let start = ranges.iter().map(|r| r.start()).min().unwrap();
     let end = ranges.iter().map(|r| r.end()).max().unwrap();
     ChapterRange::new(0, TextRange::new(start, end))
 }
 
-fn center(g: &GlyphPlacement) -> (f32, f32) {
+fn center(g: Glyph<'_>) -> (f32, f32) {
     let cell = g.cell();
     (cell.x + cell.width / 2.0, cell.y + cell.height / 2.0)
 }
@@ -156,7 +158,7 @@ fn a_point_on_an_emphasis_mark_gives_the_character_it_marks() {
         let page = &lay("<p>これは<em>傍点</em>です</p>", vertical)[0];
         let marked: Vec<TextRange> = glyphs(page)
             .filter(|g| g.role() == GlyphRole::Base && "傍点".contains(g.source_char()))
-            .map(GlyphPlacement::text_range)
+            .map(|g| g.text_range())
             .collect();
         let found: Vec<ChapterRange> = glyphs(page)
             .filter(|g| g.role() == GlyphRole::Annotation)
@@ -183,7 +185,7 @@ fn a_reading_split_over_two_lines_gives_the_whole_base() {
     );
     for vertical in [false, true] {
         let pages = lay(&body, vertical);
-        let cross = |g: &GlyphPlacement| {
+        let cross = |g: Glyph<'_>| {
             let cell = g.cell();
             (if vertical { cell.x } else { cell.y }) as i32
         };
@@ -280,7 +282,7 @@ fn a_cluster_drawn_with_two_glyphs_stays_on_one_line_and_is_one_range() {
                 .filter(|(_, g)| "ｶﾞ".contains(g.source_char()))
                 .collect();
             assert_eq!(found.len(), 2, "{before}");
-            let cross = |g: &GlyphPlacement| {
+            let cross = |g: Glyph<'_>| {
                 let cell = g.cell();
                 if vertical {
                     cell.x
@@ -445,12 +447,12 @@ fn a_range_over_two_chapters_covers_each_page_and_gives_the_whole_text() {
         let rects = page.rects_for_range(range);
         glyphs(page)
             .filter(|g| {
-                let (x, y) = center(g);
+                let (x, y) = center(*g);
                 rects
                     .iter()
                     .any(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
             })
-            .map(GlyphPlacement::source_char)
+            .map(|g| g.source_char())
             .collect::<String>()
     };
     assert_eq!(pages.iter().map(chars).collect::<String>(), "えおかき");

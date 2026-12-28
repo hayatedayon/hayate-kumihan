@@ -2,12 +2,13 @@
 //! 描く分ける所か、1 行より長い語の字の間だけ。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::{epub_bytes, xhtml, EpubItem};
 use hayate_kumihan::{
-    formats::Format, ChapterRange, DisplayItem, Engine, GlyphPlacement, LayoutSettings,
-    OpenOptions, Page, TextRange,
+    formats::Format, ChapterRange, Engine, Glyph, LayoutSettings, OpenOptions, Page, TextRange,
 };
 
 const FONT: &str = concat!(
@@ -51,9 +52,9 @@ fn lay(body: &str, lang: &str, height: f32) -> Vec<Page> {
     session.layout(&settings).unwrap().pages
 }
 
-fn glyphs(page: &Page) -> impl Iterator<Item = &GlyphPlacement> {
-    page.items().iter().filter_map(|i| match i {
-        DisplayItem::Glyph(g) => Some(g),
+fn glyphs(page: &Page) -> impl Iterator<Item = Glyph<'_>> {
+    flat(page).into_iter().filter_map(|i| match i {
+        Flat::Glyph(g) => Some(g),
         _ => None,
     })
 }
@@ -215,7 +216,7 @@ fn selection_and_link_rects_follow_a_split_word() {
     for height in (200..520).step_by(9) {
         let pages = lay(body, "ja", height as f32);
         for page in &pages {
-            let word: Vec<&GlyphPlacement> = glyphs(page)
+            let word: Vec<Glyph<'_>> = glyphs(page)
                 .filter(|g| g.source_char().is_ascii_alphabetic())
                 .collect();
             if word.is_empty() {
@@ -264,7 +265,7 @@ fn lines_and_taps_follow_a_split_word() {
                 let c = hyphen.cell();
                 let (x, y) = (c.x + c.width / 2.0, c.y + c.height / 2.0);
                 let line = page.line_at_point(x, y).expect("line");
-                let inside: Vec<&GlyphPlacement> = glyphs(page)
+                let inside: Vec<Glyph<'_>> = glyphs(page)
                     .filter(|g| g.source_char().is_ascii_alphabetic())
                     .filter(|g| (g.cell().x - c.x).abs() < 1.0)
                     .collect();
@@ -358,7 +359,7 @@ fn decoration_and_search_cover_a_split_word() {
     for height in (200..520).step_by(9) {
         let pages = lay(body, "ja", height as f32);
         for page in &pages {
-            let word: Vec<&GlyphPlacement> = glyphs(page)
+            let word: Vec<Glyph<'_>> = glyphs(page)
                 .filter(|g| g.source_char().is_ascii_alphabetic())
                 .collect();
             if word.is_empty() {
@@ -377,7 +378,7 @@ fn decoration_and_search_cover_a_split_word() {
                 let c = g.cell();
                 let y = c.y + c.height / 2.0;
                 assert!(
-                    page.items().iter().any(|i| matches!(i, DisplayItem::Rect(r)
+                    flat(page).into_iter().any(|i| matches!(i, Flat::Rect(r)
                         if r.rect().y <= y && y <= r.rect().y + r.rect().height
                             && r.rect().x > c.x && r.rect().x < c.x + c.width * 2.0)),
                     "height {height}"

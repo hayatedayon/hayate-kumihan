@@ -1,8 +1,10 @@
 //! The CSS `image-rendering` of an element reaches the images it places.
 
+mod items;
 use hayate_kumihan::display::{ImagePlacement, ImageRendering};
-use hayate_kumihan::{BookBuilder, DisplayItem, Engine, LayoutSettings};
+use hayate_kumihan::{BookBuilder, Engine, LayoutSettings};
 use image::{ImageEncoder, RgbImage};
+use items::{flat, Flat};
 
 fn png() -> Vec<u8> {
     let picture = RgbImage::new(8, 8);
@@ -31,9 +33,9 @@ fn placed(body: &str) -> Vec<ImagePlacement> {
         .pages;
     pages
         .iter()
-        .flat_map(|page| page.items())
+        .flat_map(flat)
         .filter_map(|item| match item {
-            DisplayItem::Image(img) => Some(img.clone()),
+            Flat::Image(img) => Some(img.clone()),
             _ => None,
         })
         .collect()

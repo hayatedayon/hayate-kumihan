@@ -5,13 +5,14 @@
 //! (a `Default`, a `new` or another constructor), and a `match` on an enum
 //! must compile with a wildcard arm.
 
+mod items;
 use hayate_kumihan::fixed_layout::FixedSpreadOptions;
 use hayate_kumihan::{
-    Book, BookBuilder, BookPosition, BookSession, ChapterRange, CharOffset, Color, DisplayItem,
-    Engine, EngineBuilder, EngineStats, Error, ErrorKind, FontData, Fonts, Format, Highlight,
-    ImageHandle, Layout, LayoutSettings, LayoutWarning, OpenOptions, Page, PageLayout,
-    SearchOptions, TextRange,
+    Book, BookBuilder, BookPosition, BookSession, ChapterRange, CharOffset, Color, Engine,
+    EngineBuilder, EngineStats, Error, ErrorKind, FontData, Fonts, Format, Highlight, ImageHandle,
+    Layout, LayoutSettings, LayoutWarning, OpenOptions, Page, PageLayout, SearchOptions, TextRange,
 };
+use items::{flat, Flat};
 
 #[test]
 fn input_types_are_built_from_default_and_assignment() {
@@ -42,7 +43,7 @@ fn output_types_a_test_needs_to_build_have_a_way() {
         TextRange::new(CharOffset::new(0), CharOffset::new(3)),
     ));
     assert_eq!(page.range().chapter_index(), 2);
-    assert!(page.items().is_empty());
+    assert!(flat(&page).is_empty());
 
     let book = BookBuilder::new()
         .title("t")
@@ -60,10 +61,10 @@ fn describe_kind(kind: ErrorKind) -> &'static str {
     }
 }
 
-fn describe_item(item: &DisplayItem) -> &'static str {
+fn describe_item(item: Flat<'_>) -> &'static str {
     match item {
-        DisplayItem::Glyph(_) => "glyph",
-        DisplayItem::Rect(_) => "rect",
+        Flat::Glyph(_) => "glyph",
+        Flat::Rect(_) => "rect",
         _ => "something else",
     }
 }
@@ -74,7 +75,7 @@ fn an_enum_match_needs_a_wildcard_arm() {
     assert_eq!(describe_kind(error.kind()), "io");
     assert_eq!(describe_kind(ErrorKind::NoFonts), "something else");
     let page = Page::new(1.0, 1.0);
-    assert!(page.items().iter().map(describe_item).next().is_none());
+    assert!(flat(&page).into_iter().map(describe_item).next().is_none());
 }
 
 #[test]
@@ -88,7 +89,7 @@ fn the_main_types_are_send_and_sync() {
     assert::<PageLayout>();
     assert::<Book>();
     assert::<Page>();
-    assert::<DisplayItem>();
+    assert::<Flat<'_>>();
     assert::<ImageHandle>();
     assert::<LayoutSettings>();
     assert::<LayoutWarning>();
@@ -216,11 +217,10 @@ fn a_session_takes_a_book_or_a_shared_book_and_returns_warnings_next_to_the_page
         .unwrap();
     assert!(missing.is_none());
     // The fonts of the session draw its pages.
-    let glyph = chapter.pages[0]
-        .items()
-        .iter()
+    let glyph = flat(&chapter.pages[0])
+        .into_iter()
         .find_map(|item| match item {
-            DisplayItem::Glyph(g) => Some(g),
+            Flat::Glyph(g) => Some(g),
             _ => None,
         })
         .expect("a glyph");

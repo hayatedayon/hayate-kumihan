@@ -1,13 +1,13 @@
 //! A float takes up room by where it lies, not by how many lines follow it.
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::{epub_bytes, png_gray1, xhtml, EpubItem};
 use hayate_kumihan::formats::Format;
-use hayate_kumihan::{
-    DisplayItem, Engine, LayoutSettings, LineBox, OpenOptions, Page, Rect, WritingMode,
-};
+use hayate_kumihan::{Engine, LayoutSettings, LineBox, OpenOptions, Page, Rect, WritingMode};
 
 const FONT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -75,10 +75,10 @@ fn page(body: &str, mode: WritingMode) -> Page {
 }
 
 fn picture(page: &Page) -> Rect {
-    page.items()
-        .iter()
+    flat(page)
+        .into_iter()
         .find_map(|item| match item {
-            DisplayItem::Image(image) => Some(image.rect()),
+            Flat::Image(image) => Some(image.rect()),
             _ => None,
         })
         .unwrap()
@@ -167,16 +167,15 @@ fn starts_after_the_first_page(pages: &[Page], mode: WritingMode) -> Vec<f32> {
     let mut starts = Vec::new();
     for page in &pages[1..] {
         // A page with the picture on it has lines beside the picture.
-        if page
-            .items()
-            .iter()
-            .any(|item| matches!(item, DisplayItem::Image(_)))
+        if flat(page)
+            .into_iter()
+            .any(|item| matches!(item, Flat::Image(_)))
         {
             continue;
         }
         let mut lines: Vec<(f32, f32)> = Vec::new();
-        for item in page.items() {
-            let DisplayItem::Glyph(glyph) = item else {
+        for item in flat(page) {
+            let Flat::Glyph(glyph) = item else {
                 continue;
             };
             if glyph.source_char() != 'い' {
@@ -273,9 +272,9 @@ fn assert_heading_keeps_its_paragraph(picture: bool) {
                 pages_without_picture(&body, mode)
             };
             let has = |page: &Page, ch| {
-                page.items()
-                    .iter()
-                    .any(|item| matches!(item, DisplayItem::Glyph(g) if g.source_char() == ch))
+                flat(page)
+                    .into_iter()
+                    .any(|item| matches!(item, Flat::Glyph(g) if g.source_char() == ch))
             };
             for (n, page) in pages.iter().enumerate() {
                 assert!(
@@ -302,9 +301,9 @@ fn a_heading_beside_a_float_is_not_left_behind_by_its_paragraph() {
 #[test]
 fn a_paragraph_beside_a_float_is_measured_at_the_width_it_gets() {
     let has = |page: &Page| {
-        page.items()
-            .iter()
-            .any(|item| matches!(item, DisplayItem::Glyph(g) if g.source_char() == 'い'))
+        flat(page)
+            .into_iter()
+            .any(|item| matches!(item, Flat::Glyph(g) if g.source_char() == 'い'))
     };
     for mode in [H, V] {
         for count in 200..400 {

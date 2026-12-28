@@ -470,13 +470,6 @@ DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Opt
     auto: Send, Sync, Unpin
     .is_empty:fn(self: &Self) -> bool
     .into_arc:fn(self: Self) -> Option<Arc<Self>>
-DisplayItem | enum [non_exhaustive] | { Glyph(GlyphPlacement), Rect(RectPlacement), Image(ImagePlacement) }
-    traits: Clone, Debug
-    auto: Send, Sync, Unpin
-    .translate:fn(self: &mut Self, dx: f32, dy: f32)
-    .bounds:fn(self: &Self) -> Rect
-    .paint_bounds:fn(self: &Self) -> Rect
-    .effects:fn(self: &Self) -> &DisplayEffects
 EncodedImage | struct [non_exhaustive] | { bytes: Arc<[u8]>, media_type: &'static str, exif_orientation: u8 }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
@@ -524,6 +517,16 @@ Error | struct | {  ..private }
 ErrorKind | enum [non_exhaustive] | { Io, Corrupt, Unsupported, LimitExceeded, NoFonts, Panicked, InvalidInput, Cancelled, NotFound, PasswordRequired, InvalidRegex }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+FaceInfo | struct | {  ..private }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .family:fn(self: &Self) -> &str
+    .weight:fn(self: &Self) -> FontWeight
+    .is_italic:fn(self: &Self) -> bool
+    .source:fn(self: &Self) -> FaceSource
+FaceSource | enum [non_exhaustive] | { System, User, Book }
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 FilterFn | enum [non_exhaustive] | { Blur(f32), Brightness(f32), Contrast(f32), Grayscale(f32), Sepia(f32), Saturate(f32), HueRotate(f32), Invert(f32), Opacity(f32), DropShadow(Shadow) }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -560,14 +563,15 @@ FontWeight | struct | (pub u16)
 Fonts | struct | {  ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
-    .glyph_outline:fn(self: &Self, glyph: &GlyphPlacement) -> Result<Option<GlyphOutline>, GlyphError>
-    .glyph_paint:fn(self: &Self, glyph: &GlyphPlacement) -> Result<Option<GlyphPaint>, GlyphError>
+    .glyph_outline:fn(self: &Self, glyph: Glyph<'_>) -> Result<Option<GlyphOutline>, GlyphError>
+    .glyph_paint:fn(self: &Self, glyph: Glyph<'_>) -> Result<Option<GlyphPaint>, GlyphError>
     .MIN_GLYPH_SCALE: const f32
     .MAX_GLYPH_SCALE: const f32
-    .glyph_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
-    .glyph_image_with_cancel:fn(self: &Self, glyph: &GlyphPlacement, scale: f32, cancel: &CancelToken) -> std::result::Result<Option<GlyphImage>, GlyphError>
-    .glyph_stroke_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
-    .glyph_stroke_image_with_cancel:fn(self: &Self, glyph: &GlyphPlacement, scale: f32, cancel: &CancelToken) -> std::result::Result<Option<GlyphImage>, GlyphError>
+    .face_info:fn(self: &Self, id: FontId) -> Option<FaceInfo>
+    .glyph_image:fn(self: &Self, glyph: Glyph<'_>, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
+    .glyph_image_with_cancel:fn(self: &Self, glyph: Glyph<'_>, scale: f32, cancel: &CancelToken) -> std::result::Result<Option<GlyphImage>, GlyphError>
+    .glyph_stroke_image:fn(self: &Self, glyph: Glyph<'_>, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
+    .glyph_stroke_image_with_cancel:fn(self: &Self, glyph: Glyph<'_>, scale: f32, cancel: &CancelToken) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .clear_glyph_cache:fn(self: &Self)
     .release_memory:fn(self: &Self)
     .font_data:fn(self: &Self, id: FontId) -> Option<FontData>
@@ -590,6 +594,26 @@ FractionPosition | struct [non_exhaustive] | { position: BookPosition, unread: V
 GenericFamily | enum [non_exhaustive] | { Serif, SansSerif, Monospace, Cursive, Fantasy, Math }
     traits: Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
     auto: Send, Sync, Unpin
+Glyph | struct | {  ..private }
+    traits: Clone, Copy, Debug
+    auto: Send, Sync, Unpin
+    .translated:fn(self: Self, dx: f32, dy: f32) -> Self
+    .font:fn(self: &Self) -> FontId
+    .glyph_id:fn(self: &Self) -> u16
+    .font_size:fn(self: &Self) -> f32
+    .weight:fn(self: &Self) -> FontWeight
+    .flags:fn(self: &Self) -> GlyphFlags
+    .color:fn(self: &Self) -> Color
+    .effects:fn(self: &Self) -> &'a DisplayEffects
+    .cell:fn(self: &Self) -> Rect
+    .orientation:fn(self: &Self) -> GlyphOrientation
+    .role:fn(self: &Self) -> GlyphRole
+    .text_range:fn(self: &Self) -> TextRange
+    .source_char:fn(self: &Self) -> char
+    .image_position:fn(self: &Self, image: &GlyphImage) -> Point
+    .outline_transform:fn(self: &Self, outline: &GlyphOutline) -> Transform
+    .paint_transform:fn(self: &Self, paint: &GlyphPaint) -> Transform
+    .paint_bounds:fn(self: &Self) -> Rect
 GlyphBrush | enum [non_exhaustive] | { Solid(PaintColor), Linear(LinearBrush), Radial(RadialBrush), Sweep(SweepBrush) }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -619,8 +643,9 @@ GlyphImageKind | enum [non_exhaustive] | { Mask, Color }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 GlyphMut | struct | {  ..private }
-    traits: Debug, Deref
+    traits: Debug
     auto: Send, Sync, Unpin
+    .glyph:fn(self: &Self) -> Glyph<'_>
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
 GlyphOrientation | enum [non_exhaustive] | { Upright, Sideways, TurnedRight, TurnedLeft }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
@@ -657,28 +682,21 @@ GlyphPaintFeatures | struct | (_)
 GlyphPaintStep | enum [non_exhaustive] | { PushClip(GlyphOutline), PopClip, Fill{brush: GlyphBrush, transform: Transform}, PushLayer, PopLayer(GlyphComposite) }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-GlyphPlacement | struct | {  ..private }
-    traits: Clone, Debug
+GlyphRole | enum [non_exhaustive] | { Base, Annotation }
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+GlyphRun | struct | {  ..private }
+    traits: Clone, Copy, Debug
     auto: Send, Sync, Unpin
     .font:fn(self: &Self) -> FontId
-    .glyph_id:fn(self: &Self) -> u16
     .font_size:fn(self: &Self) -> f32
     .weight:fn(self: &Self) -> FontWeight
     .flags:fn(self: &Self) -> GlyphFlags
     .color:fn(self: &Self) -> Color
-    .cell:fn(self: &Self) -> Rect
-    .orientation:fn(self: &Self) -> GlyphOrientation
-    .role:fn(self: &Self) -> GlyphRole
-    .text_range:fn(self: &Self) -> TextRange
-    .source_char:fn(self: &Self) -> char
-    .image_position:fn(self: &Self, image: &GlyphImage) -> Point
-    .outline_transform:fn(self: &Self, outline: &GlyphOutline) -> Transform
-    .paint_transform:fn(self: &Self, paint: &GlyphPaint) -> Transform
-    .effects:fn(self: &Self) -> &DisplayEffects
-    .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
-GlyphRole | enum [non_exhaustive] | { Base, Annotation }
-    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
-    auto: Send, Sync, Unpin
+    .effects:fn(self: &Self) -> &'a DisplayEffects
+    .glyphs:fn(self: &Self) -> impl DoubleEndedIterator+ExactSizeIterator+Clone+?
+    .bounds:fn(self: &Self) -> Rect
+    .paint_bounds:fn(self: &Self) -> Rect
 Gradient | struct [non_exhaustive] | { kind: GradientKind, stops: Vec<(f32, Color)>, repeating: bool ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -761,8 +779,17 @@ ImagePlacement | struct | {  ..private }
 ImageRendering | enum [non_exhaustive] | { Auto, Pixelated }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+Item | enum [non_exhaustive] | { Glyphs(GlyphRun<'a>), Rect(&'a RectPlacement), Image(&'a ImagePlacement) }
+    traits: Clone, Copy, Debug
+    auto: Send, Sync, Unpin
+    .bounds:fn(self: &Self) -> Rect
+    .paint_bounds:fn(self: &Self) -> Rect
+    .effects:fn(self: &Self) -> &'a DisplayEffects
 ItemMut | enum [non_exhaustive] | { Glyph(GlyphMut<'a>), Rect(&'a mut RectPlacement), Image(&'a mut ImagePlacement) }
     traits: Debug
+    auto: Send, Sync, Unpin
+Items | struct | {  ..private }
+    traits: Clone, Debug, DoubleEndedIterator, FusedIterator, Iterator
     auto: Send, Sync, Unpin
 Layout | struct [non_exhaustive] | { pages: Vec<Page>, warnings: Vec<LayoutWarning> ..private }
     traits: Clone, Debug
@@ -906,10 +933,10 @@ Page | struct | {  ..private }
     .width:fn(self: &Self) -> f32
     .height:fn(self: &Self) -> f32
     .content_rect:fn(self: &Self) -> Rect
-    .items:fn(self: &Self) -> &[DisplayItem]
+    .items:fn(self: &Self) -> Items<'_>
     .links:fn(self: &Self) -> &[LinkArea]
     .fonts:fn(self: &Self) -> Option<&Fonts>
-    .items_in:fn(self: &Self, rect: Rect) -> impl Iterator
+    .items_in:fn(self: &Self, rect: Rect) -> Items<'_>
     .background:fn(self: &Self) -> Option<Color>
     .range:fn(self: &Self) -> ChapterRange
     .chapter_index:fn(self: &Self) -> usize
@@ -926,7 +953,7 @@ Page | struct | {  ..private }
     .push_image:fn(self: &mut Self, image: ImagePlacement)
     .set_background:fn(self: &mut Self, color: Option<Color>)
     .for_each_item_mut:fn<impl FnMut(ItemMut<'_>)>(self: &mut Self, change: impl FnMut)
-    .retain_items:fn<impl FnMut(&DisplayItem) -> bool>(self: &mut Self, keep: impl FnMut)
+    .retain_items:fn<impl FnMut(Item<'_>) -> bool>(self: &mut Self, keep: impl FnMut)
     .ink_bounds:fn(self: &Self) -> Option<Rect>
     .lines:fn(self: &Self) -> &[LineBox]
     .line_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&LineBox>
@@ -935,9 +962,9 @@ Page | struct | {  ..private }
     .caret_rect:fn(self: &Self, at: BookPosition) -> Option<Rect>
     .caret_rect_on:fn(self: &Self, line: &LineBox, at: BookPosition) -> Option<Rect>
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
-    .chapter_of:fn(self: &Self, glyph: &GlyphPlacement) -> usize
-    .chapter_of_item:fn(self: &Self, item: &DisplayItem) -> usize
-    .range_of:fn(self: &Self, glyph: &GlyphPlacement) -> ChapterRange
+    .chapter_of:fn(self: &Self, glyph: Glyph<'_>) -> usize
+    .chapter_of_item:fn(self: &Self, item: Item<'_>) -> usize
+    .range_of:fn(self: &Self, glyph: Glyph<'_>) -> ChapterRange
     .ranges:fn(self: &Self) -> Vec<ChapterRange>
     .has_text:fn(self: &Self) -> bool
     .position_at_point:fn(self: &Self, x: f32, y: f32) -> Option<BookPosition>
@@ -1626,13 +1653,6 @@ display::DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, trans
     auto: Send, Sync, Unpin
     .is_empty:fn(self: &Self) -> bool
     .into_arc:fn(self: Self) -> Option<Arc<Self>>
-display::DisplayItem | enum [non_exhaustive] | { Glyph(GlyphPlacement), Rect(RectPlacement), Image(ImagePlacement) }
-    traits: Clone, Debug
-    auto: Send, Sync, Unpin
-    .translate:fn(self: &mut Self, dx: f32, dy: f32)
-    .bounds:fn(self: &Self) -> Rect
-    .paint_bounds:fn(self: &Self) -> Rect
-    .effects:fn(self: &Self) -> &DisplayEffects
 display::EncodedImage | struct [non_exhaustive] | { bytes: Arc<[u8]>, media_type: &'static str, exif_orientation: u8 }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
@@ -1643,22 +1663,17 @@ display::FilterFn | enum [non_exhaustive] | { Blur(f32), Brightness(f32), Contra
 display::FlowDirection | enum [non_exhaustive] | { LeftToRight, RightToLeft, TopToBottom, BottomToTop }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-display::GlyphMut | struct | {  ..private }
-    traits: Debug, Deref
+display::Glyph | struct | {  ..private }
+    traits: Clone, Copy, Debug
     auto: Send, Sync, Unpin
-    .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
-display::GlyphOrientation | enum [non_exhaustive] | { Upright, Sideways, TurnedRight, TurnedLeft }
-    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
-    auto: Send, Sync, Unpin
-display::GlyphPlacement | struct | {  ..private }
-    traits: Clone, Debug
-    auto: Send, Sync, Unpin
+    .translated:fn(self: Self, dx: f32, dy: f32) -> Self
     .font:fn(self: &Self) -> FontId
     .glyph_id:fn(self: &Self) -> u16
     .font_size:fn(self: &Self) -> f32
     .weight:fn(self: &Self) -> FontWeight
     .flags:fn(self: &Self) -> GlyphFlags
     .color:fn(self: &Self) -> Color
+    .effects:fn(self: &Self) -> &'a DisplayEffects
     .cell:fn(self: &Self) -> Rect
     .orientation:fn(self: &Self) -> GlyphOrientation
     .role:fn(self: &Self) -> GlyphRole
@@ -1667,11 +1682,30 @@ display::GlyphPlacement | struct | {  ..private }
     .image_position:fn(self: &Self, image: &GlyphImage) -> Point
     .outline_transform:fn(self: &Self, outline: &GlyphOutline) -> Transform
     .paint_transform:fn(self: &Self, paint: &GlyphPaint) -> Transform
-    .effects:fn(self: &Self) -> &DisplayEffects
+    .paint_bounds:fn(self: &Self) -> Rect
+display::GlyphMut | struct | {  ..private }
+    traits: Debug
+    auto: Send, Sync, Unpin
+    .glyph:fn(self: &Self) -> Glyph<'_>
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
+display::GlyphOrientation | enum [non_exhaustive] | { Upright, Sideways, TurnedRight, TurnedLeft }
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 display::GlyphRole | enum [non_exhaustive] | { Base, Annotation }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+display::GlyphRun | struct | {  ..private }
+    traits: Clone, Copy, Debug
+    auto: Send, Sync, Unpin
+    .font:fn(self: &Self) -> FontId
+    .font_size:fn(self: &Self) -> f32
+    .weight:fn(self: &Self) -> FontWeight
+    .flags:fn(self: &Self) -> GlyphFlags
+    .color:fn(self: &Self) -> Color
+    .effects:fn(self: &Self) -> &'a DisplayEffects
+    .glyphs:fn(self: &Self) -> impl DoubleEndedIterator+ExactSizeIterator+Clone+?
+    .bounds:fn(self: &Self) -> Rect
+    .paint_bounds:fn(self: &Self) -> Rect
 display::Gradient | struct [non_exhaustive] | { kind: GradientKind, stops: Vec<(f32, Color)>, repeating: bool ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1727,8 +1761,17 @@ display::ImagePlacement | struct | {  ..private }
 display::ImageRendering | enum [non_exhaustive] | { Auto, Pixelated }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+display::Item | enum [non_exhaustive] | { Glyphs(GlyphRun<'a>), Rect(&'a RectPlacement), Image(&'a ImagePlacement) }
+    traits: Clone, Copy, Debug
+    auto: Send, Sync, Unpin
+    .bounds:fn(self: &Self) -> Rect
+    .paint_bounds:fn(self: &Self) -> Rect
+    .effects:fn(self: &Self) -> &'a DisplayEffects
 display::ItemMut | enum [non_exhaustive] | { Glyph(GlyphMut<'a>), Rect(&'a mut RectPlacement), Image(&'a mut ImagePlacement) }
     traits: Debug
+    auto: Send, Sync, Unpin
+display::Items | struct | {  ..private }
+    traits: Clone, Debug, DoubleEndedIterator, FusedIterator, Iterator
     auto: Send, Sync, Unpin
 display::LeftOutImage | struct [non_exhaustive] | { id: ImageId, href: Option<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
@@ -1758,10 +1801,10 @@ display::Page | struct | {  ..private }
     .width:fn(self: &Self) -> f32
     .height:fn(self: &Self) -> f32
     .content_rect:fn(self: &Self) -> Rect
-    .items:fn(self: &Self) -> &[DisplayItem]
+    .items:fn(self: &Self) -> Items<'_>
     .links:fn(self: &Self) -> &[LinkArea]
     .fonts:fn(self: &Self) -> Option<&Fonts>
-    .items_in:fn(self: &Self, rect: Rect) -> impl Iterator
+    .items_in:fn(self: &Self, rect: Rect) -> Items<'_>
     .background:fn(self: &Self) -> Option<Color>
     .range:fn(self: &Self) -> ChapterRange
     .chapter_index:fn(self: &Self) -> usize
@@ -1778,7 +1821,7 @@ display::Page | struct | {  ..private }
     .push_image:fn(self: &mut Self, image: ImagePlacement)
     .set_background:fn(self: &mut Self, color: Option<Color>)
     .for_each_item_mut:fn<impl FnMut(ItemMut<'_>)>(self: &mut Self, change: impl FnMut)
-    .retain_items:fn<impl FnMut(&DisplayItem) -> bool>(self: &mut Self, keep: impl FnMut)
+    .retain_items:fn<impl FnMut(Item<'_>) -> bool>(self: &mut Self, keep: impl FnMut)
     .ink_bounds:fn(self: &Self) -> Option<Rect>
     .lines:fn(self: &Self) -> &[LineBox]
     .line_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&LineBox>
@@ -1787,9 +1830,9 @@ display::Page | struct | {  ..private }
     .caret_rect:fn(self: &Self, at: BookPosition) -> Option<Rect>
     .caret_rect_on:fn(self: &Self, line: &LineBox, at: BookPosition) -> Option<Rect>
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
-    .chapter_of:fn(self: &Self, glyph: &GlyphPlacement) -> usize
-    .chapter_of_item:fn(self: &Self, item: &DisplayItem) -> usize
-    .range_of:fn(self: &Self, glyph: &GlyphPlacement) -> ChapterRange
+    .chapter_of:fn(self: &Self, glyph: Glyph<'_>) -> usize
+    .chapter_of_item:fn(self: &Self, item: Item<'_>) -> usize
+    .range_of:fn(self: &Self, glyph: Glyph<'_>) -> ChapterRange
     .ranges:fn(self: &Self) -> Vec<ChapterRange>
     .has_text:fn(self: &Self) -> bool
     .position_at_point:fn(self: &Self, x: f32, y: f32) -> Option<BookPosition>
@@ -1896,6 +1939,16 @@ fixed_layout::fixed_layout_width_placement | function | fn(book: &Book, page_ind
 fixed_layout::fixed_page_at_scroll_offset | function | fn(placements: &[PagePlacement], scroll_top: f32, viewport_height: f32) -> Option<usize>
 fixed_layout::should_show_spread | function | fn(book: &Book, user_spread: bool, container_width: f32, landscape: bool, thresholds: &SpreadThresholds) -> bool
 fonts | mod | 
+fonts::FaceInfo | struct | {  ..private }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .family:fn(self: &Self) -> &str
+    .weight:fn(self: &Self) -> FontWeight
+    .is_italic:fn(self: &Self) -> bool
+    .source:fn(self: &Self) -> FaceSource
+fonts::FaceSource | enum [non_exhaustive] | { System, User, Book }
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 fonts::FontData | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
@@ -1910,14 +1963,15 @@ fonts::FontWeight | struct | (pub u16)
 fonts::Fonts | struct | {  ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
-    .glyph_outline:fn(self: &Self, glyph: &GlyphPlacement) -> Result<Option<GlyphOutline>, GlyphError>
-    .glyph_paint:fn(self: &Self, glyph: &GlyphPlacement) -> Result<Option<GlyphPaint>, GlyphError>
+    .glyph_outline:fn(self: &Self, glyph: Glyph<'_>) -> Result<Option<GlyphOutline>, GlyphError>
+    .glyph_paint:fn(self: &Self, glyph: Glyph<'_>) -> Result<Option<GlyphPaint>, GlyphError>
     .MIN_GLYPH_SCALE: const f32
     .MAX_GLYPH_SCALE: const f32
-    .glyph_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
-    .glyph_image_with_cancel:fn(self: &Self, glyph: &GlyphPlacement, scale: f32, cancel: &CancelToken) -> std::result::Result<Option<GlyphImage>, GlyphError>
-    .glyph_stroke_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
-    .glyph_stroke_image_with_cancel:fn(self: &Self, glyph: &GlyphPlacement, scale: f32, cancel: &CancelToken) -> std::result::Result<Option<GlyphImage>, GlyphError>
+    .face_info:fn(self: &Self, id: FontId) -> Option<FaceInfo>
+    .glyph_image:fn(self: &Self, glyph: Glyph<'_>, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
+    .glyph_image_with_cancel:fn(self: &Self, glyph: Glyph<'_>, scale: f32, cancel: &CancelToken) -> std::result::Result<Option<GlyphImage>, GlyphError>
+    .glyph_stroke_image:fn(self: &Self, glyph: Glyph<'_>, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
+    .glyph_stroke_image_with_cancel:fn(self: &Self, glyph: Glyph<'_>, scale: f32, cancel: &CancelToken) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .clear_glyph_cache:fn(self: &Self)
     .release_memory:fn(self: &Self)
     .font_data:fn(self: &Self, id: FontId) -> Option<FontData>

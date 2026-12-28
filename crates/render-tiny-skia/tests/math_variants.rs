@@ -1,7 +1,7 @@
 //! A formula whose fence is larger than the plain glyph of the font, drawn
 //! from the glyph numbers of the display list.
 
-use hayate_kumihan::{Book, DisplayItem, Engine, LayoutSettings};
+use hayate_kumihan::{Book, Engine, Item, LayoutSettings};
 use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
 
 const SERIF: &[u8] = include_bytes!("../../kumihan/tests/fonts/HayateTestSerif.ttf");
@@ -30,11 +30,12 @@ fn a_larger_glyph_of_the_font_is_drawn_for_a_tall_fence() {
     let page = &layout.pages[0];
     let fence = page
         .items()
-        .iter()
-        .find_map(|item| match item {
-            DisplayItem::Glyph(g) if g.source_char() == '(' => Some(g),
+        .filter_map(|item| match item {
+            Item::Glyphs(run) => Some(run),
             _ => None,
         })
+        .flat_map(|run| run.glyphs())
+        .find(|g| g.source_char() == '(')
         .expect("the fence");
     let drawn = Renderer::new()
         .render(page, &RenderOptions::new(1.0))

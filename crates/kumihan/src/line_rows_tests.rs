@@ -123,7 +123,7 @@ fn the_letters_of_a_block_with_a_line_height_keep_room_below() {
     let pages = lay_out("p { line-height: 3 }", "<p>あ</p>", settings());
     let line = pages[0].lines()[0].rect();
     let glyph = pages[0]
-        .items()
+        .items
         .iter()
         .find_map(|item| match item {
             DisplayItem::Glyph(g) => Some(g.clone()),
@@ -136,7 +136,7 @@ fn the_letters_of_a_block_with_a_line_height_keep_room_below() {
     let pages = lay_out("p { line-height: 1 }", "<p>あ</p>", settings());
     let line = pages[0].lines()[0].rect();
     let y = pages[0]
-        .items()
+        .items
         .iter()
         .find_map(|item| match item {
             DisplayItem::Glyph(g) => Some(g.y),
@@ -191,7 +191,7 @@ fn ruby_widens_an_unspecified_block_only_where_the_pitch_stands_in_for_the_body(
 fn assert_letters_inside(pages: &[Page]) {
     for (index, page) in pages.iter().enumerate() {
         let content = page.content_rect();
-        for item in page.items() {
+        for item in page.items.iter() {
             let DisplayItem::Glyph(g) = item else {
                 continue;
             };
@@ -346,7 +346,7 @@ fn the_length_of_a_band_takes_what_sticks_out_below_its_last_line() {
     for page in &pages[..pages.len() - 1] {
         let top = page.content_rect().y;
         let end = page
-            .items()
+            .items
             .iter()
             .filter_map(|item| match item {
                 DisplayItem::Glyph(g) => Some(g.y + g.font_size),
@@ -588,7 +588,7 @@ fn sixteen() -> LayoutSettings {
 
 /// ページの画像の矩形。
 fn images(page: &Page) -> Vec<crate::display::Rect> {
-    page.items()
+    page.items
         .iter()
         .filter_map(|item| match item {
             DisplayItem::Image(i) => Some(i.rect),
@@ -665,7 +665,7 @@ fn a_wide_image_in_a_table_cell_does_not_cover_the_next_row() {
     let page = &pages[0];
     let image = images(page)[0];
     let below = page
-        .items()
+        .items
         .iter()
         .find_map(|item| match item {
             DisplayItem::Glyph(g) if g.source_char() == 'い' => Some(g.y),
@@ -779,7 +779,7 @@ fn a_tall_image_in_a_table_cell_does_not_cover_the_next_row() {
     let pages = lay_out_images("p { margin: 0 }", body, sixteen());
     let image = images(&pages[0])[0];
     let next = pages[0]
-        .items()
+        .items
         .iter()
         .find_map(|item| match item {
             DisplayItem::Glyph(g) if g.source_char() == 'う' => Some(g.cell()),
@@ -919,7 +919,7 @@ fn vertical_boxes_and_items_measure_a_wide_image_by_its_width() {
         let css = "div { margin: 0; padding: 0 } .box { background: #abcdef }";
         let pages = lay_out_images(css, &body, vertical_images());
         let width = pages[0]
-            .items()
+            .items
             .iter()
             .filter_map(|item| match item {
                 DisplayItem::Rect(r) if r.color == crate::Color::rgb(0xab, 0xcd, 0xef) => {
@@ -937,7 +937,7 @@ fn an_image_in_a_box_set_in_the_other_direction_keeps_its_own_block() {
     let body = r#"<div style="writing-mode:vertical-rl">あいう<br/>か<img src="a.png" style="width:60px;height:60px"/>き<br/>くけこ</div>"#;
     let pages = lay_out_images("", body, sixteen());
     let image = images(&pages[0])[0];
-    for item in pages[0].items() {
+    for item in &pages[0].items {
         if let DisplayItem::Glyph(g) = item {
             let cell = g.cell();
             let clear = cell.x + cell.width <= image.x + 0.05
@@ -1057,7 +1057,7 @@ fn an_image_in_a_right_to_left_line_does_not_cover_the_letters() {
     let page = &pages[0];
     assert_eq!(page.lines().len(), 1);
     let image = images(page)[0];
-    for item in page.items() {
+    for item in &page.items {
         if let DisplayItem::Glyph(g) = item {
             let cell = g.cell();
             assert!(
@@ -1074,7 +1074,7 @@ fn a_word_after_an_image_line_in_vertical_text_stays_whole() {
     let body = r#"<p><img src="a.png"/><br/>あ12345い</p>"#;
     let pages = lay_out_images(css, body, vertical_images());
     let xs: Vec<f32> = pages[0]
-        .items()
+        .items
         .iter()
         .filter_map(|item| match item {
             DisplayItem::Glyph(g) if g.source_char().is_ascii_digit() => Some(g.x),
@@ -1121,7 +1121,7 @@ fn a_vertical_column_of_only_images_is_a_multiple_of_the_pitch() {
     let img = |w: u32| format!(r#"<img src="a.png" style="width:{w}px;height:30px"/>"#);
     let x = |pages: &[Page], c: char| {
         pages[0]
-            .items()
+            .items
             .iter()
             .find_map(|item| match item {
                 DisplayItem::Glyph(g) if g.source_char() == c => Some(g.x),
@@ -1179,7 +1179,7 @@ fn a_tall_image_in_a_cell_spanning_rows_keeps_the_table_together() {
         let image = images(&pages[0])[0];
         let cell = |c: char| {
             pages[0]
-                .items()
+                .items
                 .iter()
                 .find_map(|item| match item {
                     DisplayItem::Glyph(g) if g.source_char() == c => Some(g.cell()),
@@ -1271,7 +1271,7 @@ fn a_long_image_right_after_a_list_marker_stays_on_the_marker_line() {
         let pages = lay_out_images("ul { margin: 0 }", &body, settings);
         let image = images(&pages[0])[0];
         let marker = pages[0]
-            .items()
+            .items
             .iter()
             .find_map(|item| match item {
                 DisplayItem::Glyph(g) if g.source_char() != '字' => Some(g.cell()),

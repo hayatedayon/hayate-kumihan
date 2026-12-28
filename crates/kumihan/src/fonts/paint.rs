@@ -13,7 +13,7 @@ use super::{
     color_bitmap, colr_v1, drawn_weight, fake_italic, has_nothing_to_draw, render_font,
     scale_glyph, scaler, FontState, Fonts, GlyphError, GlyphKey, GlyphOutline, RenderFont, Scaled,
 };
-use crate::display::{GlyphPlacement, Rect, Transform};
+use crate::display::{Glyph, GlyphPlacement, Rect, Transform};
 use crate::glyph_paint::{GlyphBrush, GlyphPaint, GlyphPaintFeatures, GlyphPaintStep, PaintColor};
 use crate::{Color, GlyphFlags};
 
@@ -502,7 +502,7 @@ fn one_color(outline: GlyphOutline) -> GlyphPaint {
 impl Fonts {
     /// How a glyph is painted, as clips and fills in ems, for a renderer that
     /// draws vectors. Put it on the page with
-    /// [`GlyphPlacement::paint_transform`]. The [module](crate::glyph_paint)
+    /// [`Glyph::paint_transform`]. The [module](crate::glyph_paint)
     /// says how to draw the steps.
     ///
     /// Every glyph that has an outline or colour layers gives steps: a
@@ -528,7 +528,8 @@ impl Fonts {
     /// [`GlyphError::Failed`] when the font could not give the glyph.
     ///
     /// [`GlyphPaintFeatures::REDUCED`]: crate::glyph_paint::GlyphPaintFeatures::REDUCED
-    pub fn glyph_paint(&self, glyph: &GlyphPlacement) -> Result<Option<GlyphPaint>, GlyphError> {
+    pub fn glyph_paint(&self, glyph: Glyph<'_>) -> Result<Option<GlyphPaint>, GlyphError> {
+        let glyph = glyph.placement();
         // 本が選んだ字形の番号と太さを字体のコードに渡すので、パニックは字形の失敗にする。
         crate::book::guarded(
             || Err(GlyphError::Failed),
@@ -608,7 +609,7 @@ mod tests {
             .pages;
         let glyphs = pages
             .iter()
-            .flat_map(|page| page.items())
+            .flat_map(|page| page.items.iter())
             .filter_map(|item| match item {
                 DisplayItem::Glyph(g) => Some(g.clone()),
                 _ => None,
@@ -666,8 +667,14 @@ mod tests {
     fn a_one_colour_glyph_is_three_steps_around_its_outline() {
         let (engine, glyph) = one(SERIF, '永');
         let fonts = engine.fonts();
-        let paint = fonts.glyph_paint(&glyph).unwrap().unwrap();
-        let outline = fonts.glyph_outline(&glyph).unwrap().unwrap();
+        let paint = fonts
+            .glyph_paint(crate::Glyph::new(&glyph))
+            .unwrap()
+            .unwrap();
+        let outline = fonts
+            .glyph_outline(crate::Glyph::new(&glyph))
+            .unwrap()
+            .unwrap();
         assert_eq!(paint.steps().len(), 3);
         assert_eq!(paint.steps()[0], GlyphPaintStep::PushClip(outline.clone()));
         assert_eq!(colors(&paint), [PaintColor::Foreground { alpha: 1.0 }]);
@@ -685,7 +692,10 @@ mod tests {
     fn colour_layers_are_a_clip_and_a_fill_each_in_the_colours_of_the_font() {
         let (engine, glyph) = one(COLOR, '\u{1F600}');
         let fonts = engine.fonts();
-        let paint = fonts.glyph_paint(&glyph).unwrap().unwrap();
+        let paint = fonts
+            .glyph_paint(crate::Glyph::new(&glyph))
+            .unwrap()
+            .unwrap();
         assert_eq!(paint.steps().len(), 6);
         assert_eq!(
             colors(&paint),
@@ -699,9 +709,21 @@ mod tests {
         // 大きさに依らない。
         let mut large = glyph.clone();
         large.font_size = 4000.0;
-        assert_eq!(fonts.glyph_paint(&large).unwrap().unwrap(), paint);
-        assert_eq!(fonts.glyph_outline(&glyph), Err(GlyphError::NoOutline));
-        let image = fonts.glyph_image(&glyph, 2.0).unwrap().unwrap();
+        assert_eq!(
+            fonts
+                .glyph_paint(crate::Glyph::new(&large))
+                .unwrap()
+                .unwrap(),
+            paint
+        );
+        assert_eq!(
+            fonts.glyph_outline(crate::Glyph::new(&glyph)),
+            Err(GlyphError::NoOutline)
+        );
+        let image = fonts
+            .glyph_image(crate::Glyph::new(&glyph), 2.0)
+            .unwrap()
+            .unwrap();
         assert_eq!(image.kind, GlyphImageKind::Color);
         // 透明度を掛けていない: 星だけの半透明の画素も、星の色のまま。
         assert!(image.data().as_chunks::<4>().0.iter().any(|p| p
@@ -722,9 +744,15 @@ mod tests {
         let mut plain_glyph = glyph.clone();
         plain_glyph.glyph_id = plain.glyph_id;
         let fonts = engine.fonts();
-        let outline = fonts.glyph_outline(&plain_glyph).unwrap().unwrap();
+        let outline = fonts
+            .glyph_outline(crate::Glyph::new(&plain_glyph))
+            .unwrap()
+            .unwrap();
         for scale in [0.2, 0.33, 1.0, 2.5, 10.0] {
-            let image = fonts.glyph_image(&glyph, scale).unwrap().unwrap();
+            let image = fonts
+                .glyph_image(crate::Glyph::new(&glyph), scale)
+                .unwrap()
+                .unwrap();
             let size = 40.0 * scale;
             let at = |p: crate::Point| {
                 Vector::new(
@@ -759,13 +787,19 @@ mod tests {
     fn a_layer_in_the_colour_of_the_text_follows_it_and_others_are_drawn_once() {
         let (engine, glyph) = one(LAYERS, '\u{1F600}');
         let fonts = engine.fonts();
-        let paint = fonts.glyph_paint(&glyph).unwrap().unwrap();
+        let paint = fonts
+            .glyph_paint(crate::Glyph::new(&glyph))
+            .unwrap()
+            .unwrap();
         assert!(paint.uses_foreground());
         assert_eq!(colors(&paint)[0], PaintColor::Foreground { alpha: 1.0 });
         let in_color = |color: Color| {
             let mut glyph = glyph.clone();
             glyph.color = color;
-            fonts.glyph_image(&glyph, 1.0).unwrap().unwrap()
+            fonts
+                .glyph_image(crate::Glyph::new(&glyph), 1.0)
+                .unwrap()
+                .unwrap()
         };
         let green = in_color(Color::rgb(0, 200, 0));
         let black = in_color(Color::BLACK);
@@ -781,7 +815,10 @@ mod tests {
         for red in 0..8 {
             let mut glyph = glyph.clone();
             glyph.color = Color::rgb(red, 0, 0);
-            fonts.glyph_image(&glyph, 1.0).unwrap().unwrap();
+            fonts
+                .glyph_image(crate::Glyph::new(&glyph), 1.0)
+                .unwrap()
+                .unwrap();
         }
         assert_eq!(engine.stats().glyph_cache_images, 1);
     }
@@ -791,28 +828,49 @@ mod tests {
     fn a_glyph_over_a_limit_is_drawn_in_one_colour() {
         // 層の数の上限ちょうどは色の手順。
         let (engine, glyph) = one(LAYERS, '\u{1F605}');
-        let paint = engine.fonts().glyph_paint(&glyph).unwrap().unwrap();
+        let paint = engine
+            .fonts()
+            .glyph_paint(crate::Glyph::new(&glyph))
+            .unwrap()
+            .unwrap();
         assert_eq!(paint.steps().len(), 3 * MAX_COLOR_LAYERS);
         assert!(!paint.features().contains(GlyphPaintFeatures::REDUCED));
         // 1 つ超えると、単色の 3 手順。
         let (engine, glyph) = one(LAYERS, '\u{1F601}');
         let fonts = engine.fonts();
-        let paint = fonts.glyph_paint(&glyph).unwrap().unwrap();
+        let paint = fonts
+            .glyph_paint(crate::Glyph::new(&glyph))
+            .unwrap()
+            .unwrap();
         assert_eq!(paint.steps().len(), 3);
         assert!(paint.features().contains(GlyphPaintFeatures::REDUCED));
-        let image = fonts.glyph_image(&glyph, 1.0).unwrap().unwrap();
+        let image = fonts
+            .glyph_image(crate::Glyph::new(&glyph), 1.0)
+            .unwrap()
+            .unwrap();
         assert_eq!(image.kind, GlyphImageKind::Mask);
         assert_eq!(engine.stats().reduced_color_glyphs, 1);
         // 塗る画素の上限を超える大きさでは、単色の絵。手順は色のまま。小さい字は色で描く。
         let (engine, glyph) = one(LAYERS, '\u{1F604}');
         let fonts = engine.fonts();
         assert_eq!(
-            fonts.glyph_paint(&glyph).unwrap().unwrap().steps().len(),
+            fonts
+                .glyph_paint(crate::Glyph::new(&glyph))
+                .unwrap()
+                .unwrap()
+                .steps()
+                .len(),
             1800
         );
-        let image = fonts.glyph_image(&glyph, 1.0).unwrap().unwrap();
+        let image = fonts
+            .glyph_image(crate::Glyph::new(&glyph), 1.0)
+            .unwrap()
+            .unwrap();
         assert_eq!(image.kind, GlyphImageKind::Color);
-        let image = fonts.glyph_image(&glyph, 20.0).unwrap().unwrap();
+        let image = fonts
+            .glyph_image(crate::Glyph::new(&glyph), 20.0)
+            .unwrap()
+            .unwrap();
         assert_eq!(image.kind, GlyphImageKind::Mask);
         assert_eq!(engine.stats().reduced_color_glyphs, 1);
         assert_eq!(engine.stats().refused_color_glyphs, 0);
@@ -824,10 +882,16 @@ mod tests {
         for ch in ['\u{1F606}', '\u{1F607}'] {
             let (engine, glyph) = one(LAYERS, ch);
             let fonts = engine.fonts();
-            let paint = fonts.glyph_paint(&glyph).unwrap().unwrap();
+            let paint = fonts
+                .glyph_paint(crate::Glyph::new(&glyph))
+                .unwrap()
+                .unwrap();
             assert_eq!(paint.steps().len(), 3, "{ch}");
             assert!(paint.features().contains(GlyphPaintFeatures::REDUCED));
-            let image = fonts.glyph_image(&glyph, 1.0).unwrap().unwrap();
+            let image = fonts
+                .glyph_image(crate::Glyph::new(&glyph), 1.0)
+                .unwrap()
+                .unwrap();
             assert_eq!(image.kind, GlyphImageKind::Mask);
             // 上限ではないので、数えない。
             assert_eq!(engine.stats().reduced_color_glyphs, 0);
@@ -841,7 +905,11 @@ mod tests {
         let drawn = |weight: u32| {
             let html = format!("<p style=\"font-weight:{weight}\">\u{1F600}</p>");
             let (engine, found) = glyphs(VARIED, &html);
-            let image = engine.fonts().glyph_image(&found[0], 1.0).unwrap().unwrap();
+            let image = engine
+                .fonts()
+                .glyph_image(crate::Glyph::new(&found[0]), 1.0)
+                .unwrap()
+                .unwrap();
             assert_eq!(image.kind, GlyphImageKind::Color, "{weight}");
             assert_eq!(engine.stats().reduced_color_glyphs, 0, "{weight}");
             image.data().to_vec()
@@ -860,13 +928,17 @@ mod tests {
         // 色の絵で塗る字形には引かない。
         let (engine, glyph) = lined('\u{1F600}');
         assert_eq!(
-            engine.fonts().glyph_stroke_image(&glyph, 1.0),
+            engine
+                .fonts()
+                .glyph_stroke_image(crate::Glyph::new(&glyph), 1.0),
             Err(GlyphError::NoOutline)
         );
         // 層があっても、単色の絵になる字形には引く。上限を超えて単色になる大きさも同じ。
         for (ch, scale) in [('\u{1F606}', 1.0), ('\u{1F604}', 20.0)] {
             let (engine, glyph) = lined(ch);
-            let line = engine.fonts().glyph_stroke_image(&glyph, scale);
+            let line = engine
+                .fonts()
+                .glyph_stroke_image(crate::Glyph::new(&glyph), scale);
             assert!(matches!(line, Ok(Some(_))), "{ch}: {line:?}");
             // 数は塗りを描くときにだけ増える。
             assert_eq!(engine.stats().reduced_color_glyphs, 0);
@@ -879,13 +951,25 @@ mod tests {
     fn a_glyph_over_a_limit_without_an_outline_and_a_blank_one_fail() {
         let (engine, glyph) = one(LAYERS, '\u{1F602}');
         let fonts = engine.fonts();
-        assert_eq!(fonts.glyph_paint(&glyph), Err(GlyphError::TooLarge));
-        assert_eq!(fonts.glyph_image(&glyph, 1.0), Err(GlyphError::TooLarge));
+        assert_eq!(
+            fonts.glyph_paint(crate::Glyph::new(&glyph)),
+            Err(GlyphError::TooLarge)
+        );
+        assert_eq!(
+            fonts.glyph_image(crate::Glyph::new(&glyph), 1.0),
+            Err(GlyphError::TooLarge)
+        );
         assert_eq!(engine.stats().refused_color_glyphs, 1);
         let (engine, glyph) = one(LAYERS, '\u{1F603}');
         let fonts = engine.fonts();
-        assert_eq!(fonts.glyph_paint(&glyph), Err(GlyphError::Failed));
-        assert_eq!(fonts.glyph_image(&glyph, 1.0), Err(GlyphError::Failed));
+        assert_eq!(
+            fonts.glyph_paint(crate::Glyph::new(&glyph)),
+            Err(GlyphError::Failed)
+        );
+        assert_eq!(
+            fonts.glyph_image(crate::Glyph::new(&glyph), 1.0),
+            Err(GlyphError::Failed)
+        );
     }
 
     fn gradient_stops(paint: &GlyphPaint) -> Vec<&[crate::glyph_paint::ColorStop]> {
@@ -909,7 +993,10 @@ mod tests {
         for (ch, gradients) in ('\u{1F600}'..='\u{1F607}').zip([1, 1, 1, 0, 1, 1, 1, 1]) {
             let (engine, glyph) = one(PAINT, ch);
             let fonts = engine.fonts();
-            let paint = fonts.glyph_paint(&glyph).unwrap().unwrap();
+            let paint = fonts
+                .glyph_paint(crate::Glyph::new(&glyph))
+                .unwrap()
+                .unwrap();
             assert_well_formed(&paint);
             assert!(
                 !paint.features().contains(GlyphPaintFeatures::REDUCED),
@@ -921,7 +1008,13 @@ mod tests {
                 assert_eq!(stops.first().map(|s| s.offset), Some(0.0), "{ch:?}");
                 assert_eq!(stops.last().map(|s| s.offset), Some(1.0), "{ch:?}");
             }
-            assert!(fonts.glyph_image(&glyph, 1.0).unwrap().is_some(), "{ch:?}");
+            assert!(
+                fonts
+                    .glyph_image(crate::Glyph::new(&glyph), 1.0)
+                    .unwrap()
+                    .is_some(),
+                "{ch:?}"
+            );
         }
     }
 
@@ -931,7 +1024,11 @@ mod tests {
         // 線にならない字形を 200 回切り抜きにしてから、丸を 1 回描く。
         let (engine, glyph) = one(PAINT, '\u{1F60E}');
         BUILDS.with(|b| b.set((0, 0)));
-        let paint = engine.fonts().glyph_paint(&glyph).unwrap().unwrap();
+        let paint = engine
+            .fonts()
+            .glyph_paint(crate::Glyph::new(&glyph))
+            .unwrap()
+            .unwrap();
         assert!(!paint.features().contains(GlyphPaintFeatures::REDUCED));
         assert_eq!(paint.steps().len(), 3);
         let (count, spent) = BUILDS.with(std::cell::Cell::get);
@@ -944,7 +1041,11 @@ mod tests {
     fn a_refused_version_1_glyph_is_drawn_from_its_version_0_layers() {
         // 辿る手間で断る字形は、手順も版 0。
         let (engine, glyph) = one(PAINT, '\u{1F60F}');
-        let paint = engine.fonts().glyph_paint(&glyph).unwrap().unwrap();
+        let paint = engine
+            .fonts()
+            .glyph_paint(crate::Glyph::new(&glyph))
+            .unwrap()
+            .unwrap();
         assert!(!paint.features().contains(GlyphPaintFeatures::REDUCED));
         assert_eq!(paint.steps().len(), 3);
     }
@@ -955,7 +1056,11 @@ mod tests {
         // 描く手間で断る字形は、画像を版 0 から作る。
         let (engine, glyph) = one(PAINT, '\u{1F610}');
         for _ in 0..2 {
-            let image = engine.fonts().glyph_image(&glyph, 5.0).unwrap().unwrap();
+            let image = engine
+                .fonts()
+                .glyph_image(crate::Glyph::new(&glyph), 5.0)
+                .unwrap()
+                .unwrap();
             assert_eq!(image.kind, GlyphImageKind::Color);
         }
         assert_eq!(engine.stats().reduced_color_glyphs, 0);
@@ -965,7 +1070,11 @@ mod tests {
     #[test]
     fn a_sweep_of_no_width_does_not_take_the_shape_of_a_later_gradient() {
         let (engine, glyph) = one(PAINT, '\u{1F612}');
-        let paint = engine.fonts().glyph_paint(&glyph).unwrap().unwrap();
+        let paint = engine
+            .fonts()
+            .glyph_paint(crate::Glyph::new(&glyph))
+            .unwrap()
+            .unwrap();
         let sweeps: Vec<(f32, f32, usize)> = paint
             .steps()
             .iter()
@@ -986,7 +1095,11 @@ mod tests {
     #[test]
     fn the_box_of_an_inner_glyph_does_not_bound_the_whole_glyph() {
         let (engine, glyph) = one(PAINT, '\u{1F613}');
-        let paint = engine.fonts().glyph_paint(&glyph).unwrap().unwrap();
+        let paint = engine
+            .fonts()
+            .glyph_paint(crate::Glyph::new(&glyph))
+            .unwrap()
+            .unwrap();
         // 中の箱は 2,048 の em の 100 の幅。後ろの層の星は、その外にも描く。
         assert!(paint.bounds().width > 0.2, "{:?}", paint.bounds());
     }
@@ -996,9 +1109,15 @@ mod tests {
         // 往復する辺が 800 本の字形。
         let (engine, glyph) = one(PAINT, '\u{1F611}');
         let fonts = engine.fonts();
-        assert!(fonts.glyph_image(&glyph, 0.25).unwrap().is_some());
+        assert!(fonts
+            .glyph_image(crate::Glyph::new(&glyph), 0.25)
+            .unwrap()
+            .is_some());
         for _ in 0..2 {
-            assert_eq!(fonts.glyph_image(&glyph, 4.0), Err(GlyphError::TooLarge));
+            assert_eq!(
+                fonts.glyph_image(crate::Glyph::new(&glyph), 4.0),
+                Err(GlyphError::TooLarge)
+            );
         }
         assert_eq!(engine.stats().refused_glyphs, 1);
     }
@@ -1009,7 +1128,11 @@ mod tests {
     fn graphs_that_are_too_much_to_walk_are_drawn_in_one_colour() {
         for ch in '\u{1F608}'..='\u{1F60C}' {
             let (engine, glyph) = one(PAINT, ch);
-            let paint = engine.fonts().glyph_paint(&glyph).unwrap().unwrap();
+            let paint = engine
+                .fonts()
+                .glyph_paint(crate::Glyph::new(&glyph))
+                .unwrap()
+                .unwrap();
             assert!(
                 paint.features().contains(GlyphPaintFeatures::REDUCED),
                 "{ch:?}"
@@ -1019,7 +1142,7 @@ mod tests {
         }
         let (engine, glyph) = one(PAINT, '\u{1F60D}');
         assert_eq!(
-            engine.fonts().glyph_paint(&glyph),
+            engine.fonts().glyph_paint(crate::Glyph::new(&glyph)),
             Err(GlyphError::TooLarge)
         );
         assert_eq!(engine.stats().refused_color_glyphs, 1);
@@ -1030,12 +1153,20 @@ mod tests {
     #[test]
     fn the_clip_box_of_a_font_costs_no_mask_when_the_clips_are_inside_it() {
         let (engine, glyph) = one(PAINT, '\u{1F600}');
-        let paint = engine.fonts().glyph_paint(&glyph).unwrap().unwrap();
+        let paint = engine
+            .fonts()
+            .glyph_paint(crate::Glyph::new(&glyph))
+            .unwrap()
+            .unwrap();
         assert_eq!(paint.steps().len(), 5);
         assert_eq!(crate::fonts::draw::without_box(paint.steps()).len(), 3);
         // 中の形を削る箱は残る。
         let (engine, glyph) = one(PAINT, '\u{1F601}');
-        let paint = engine.fonts().glyph_paint(&glyph).unwrap().unwrap();
+        let paint = engine
+            .fonts()
+            .glyph_paint(crate::Glyph::new(&glyph))
+            .unwrap()
+            .unwrap();
         assert_eq!(paint.steps().len(), 5);
         assert_eq!(crate::fonts::draw::without_box(paint.steps()).len(), 5);
     }
@@ -1044,7 +1175,10 @@ mod tests {
     fn the_paint_cache_forgets_the_oldest_first_and_keeps_one_that_is_over_alone() {
         let key = |glyph| PaintKey::new(fontdb::ID::dummy(), glyph, 400, GlyphFlags::empty());
         let (engine, glyph) = one(COLOR, '\u{1F600}');
-        let paint = engine.fonts().glyph_paint(&glyph).unwrap();
+        let paint = engine
+            .fonts()
+            .glyph_paint(crate::Glyph::new(&glyph))
+            .unwrap();
         let weight = commands_of(&Ok(paint.clone()));
         assert!(weight > 0);
         let mut cache = PaintCache::default();
@@ -1066,14 +1200,20 @@ mod tests {
     fn without_the_feature_a_colour_glyph_is_drawn_from_its_outline() {
         let (engine, glyph) = one(LAYERS, '\u{1F600}');
         let fonts = engine.fonts();
-        let image = fonts.glyph_image(&glyph, 1.0).unwrap().unwrap();
+        let image = fonts
+            .glyph_image(crate::Glyph::new(&glyph), 1.0)
+            .unwrap()
+            .unwrap();
         assert_eq!(image.kind, GlyphImageKind::Mask);
         // 手順は feature に依らない。
-        let paint = fonts.glyph_paint(&glyph).unwrap().unwrap();
+        let paint = fonts
+            .glyph_paint(crate::Glyph::new(&glyph))
+            .unwrap()
+            .unwrap();
         assert_eq!(colors(&paint).len(), 2);
         let (engine, glyph) = one(COLOR, '\u{1F600}');
         assert_eq!(
-            engine.fonts().glyph_image(&glyph, 1.0),
+            engine.fonts().glyph_image(crate::Glyph::new(&glyph), 1.0),
             Err(GlyphError::Failed)
         );
     }
@@ -1100,33 +1240,50 @@ mod tests {
             .unwrap()
             .pages;
         let glyph = pages[0]
-            .items()
+            .items
             .iter()
             .find_map(|item| match item {
                 DisplayItem::Glyph(glyph) => Some(glyph.clone()),
                 _ => None,
             })
             .unwrap();
-        let paint = engine.fonts().glyph_paint(&glyph).unwrap();
-        let image = engine.fonts().glyph_image(&glyph, 1.0).unwrap().unwrap();
+        let paint = engine
+            .fonts()
+            .glyph_paint(crate::Glyph::new(&glyph))
+            .unwrap();
+        let image = engine
+            .fonts()
+            .glyph_image(crate::Glyph::new(&glyph), 1.0)
+            .unwrap()
+            .unwrap();
         assert_eq!(image.kind, GlyphImageKind::Color);
 
         assert!(engine.remove_user_font(&family));
-        assert_eq!(engine.fonts().glyph_paint(&glyph).unwrap(), paint);
-        let after = engine.fonts().glyph_image(&glyph, 1.0).unwrap().unwrap();
+        assert_eq!(
+            engine
+                .fonts()
+                .glyph_paint(crate::Glyph::new(&glyph))
+                .unwrap(),
+            paint
+        );
+        let after = engine
+            .fonts()
+            .glyph_image(crate::Glyph::new(&glyph), 1.0)
+            .unwrap()
+            .unwrap();
         assert_eq!(after.data, image.data);
         assert!(matches!(
-            engine.fonts().glyph_outline(&glyph),
+            engine.fonts().glyph_outline(crate::Glyph::new(&glyph)),
             Err(GlyphError::NoOutline)
         ));
 
         drop(pages);
         assert!(matches!(
-            engine.fonts().glyph_paint(&glyph),
+            engine.fonts().glyph_paint(crate::Glyph::new(&glyph)),
             Err(GlyphError::UnknownFont)
         ));
         assert!(matches!(
-            engine.fonts().glyph_image(&glyph, 1.0),
+            engine.fonts().glyph_image(crate::Glyph::new(&glyph), 1.0),
             Err(GlyphError::UnknownFont)
         ));
     }
@@ -1135,21 +1292,27 @@ mod tests {
     fn a_bitmap_a_space_and_an_unknown_font() {
         let (engine, glyph) = one(BITMAP, '\u{1F600}');
         assert_eq!(
-            engine.fonts().glyph_paint(&glyph),
+            engine.fonts().glyph_paint(crate::Glyph::new(&glyph)),
             Err(GlyphError::NoOutline)
         );
         let (engine, glyphs) = glyphs(SERIF, "<p>a b</p>");
         let fonts = engine.fonts();
         let space = glyphs.iter().find(|g| g.ch == ' ').expect("a space");
-        assert_eq!(fonts.glyph_paint(space), Ok(None));
+        assert_eq!(fonts.glyph_paint(crate::Glyph::new(space)), Ok(None));
         let mut unknown = glyphs[0].clone();
         unknown.font_id = FontId(fontdb::ID::dummy());
-        assert_eq!(fonts.glyph_paint(&unknown), Err(GlyphError::UnknownFont));
+        assert_eq!(
+            fonts.glyph_paint(crate::Glyph::new(&unknown)),
+            Err(GlyphError::UnknownFont)
+        );
         crate::book::fault::arm("glyph_paint");
-        let failed = fonts.glyph_paint(&glyphs[0]);
+        let failed = fonts.glyph_paint(crate::Glyph::new(&glyphs[0]));
         crate::book::fault::disarm();
         assert_eq!(failed, Err(GlyphError::Failed));
-        assert!(fonts.glyph_paint(&glyphs[0]).unwrap().is_some());
+        assert!(fonts
+            .glyph_paint(crate::Glyph::new(&glyphs[0]))
+            .unwrap()
+            .is_some());
     }
 
     /// 途中でやめた字は覚えに入れず、落とした数にも断った数にも入れない。
@@ -1160,7 +1323,7 @@ mod tests {
         token.cancel();
         for (font, ch) in [(PAINT, '\u{1F600}'), (LAYERS, '\u{1F600}')] {
             let (engine, glyph) = one(font, ch);
-            let expected = engine.fonts().glyph_image(&glyph, 2.0);
+            let expected = engine.fonts().glyph_image(crate::Glyph::new(&glyph), 2.0);
             assert!(matches!(expected, Ok(Some(_))), "{ch}");
 
             let (engine, glyph) = one(font, ch);
@@ -1169,12 +1332,16 @@ mod tests {
             let stopped = fonts.glyph_image_unguarded(&glyph, 2.0, 0, Some(&token));
             assert_eq!(stopped, Err(GlyphError::Cancelled), "{ch}");
             assert_eq!(
-                fonts.glyph_image_with_cancel(&glyph, 2.0, &token),
+                fonts.glyph_image_with_cancel(crate::Glyph::new(&glyph), 2.0, &token),
                 Err(GlyphError::Cancelled)
             );
-            assert_eq!(fonts.glyph_image(&glyph, 2.0), expected, "{ch}");
             assert_eq!(
-                fonts.glyph_stroke_image_with_cancel(&glyph, 2.0, &token),
+                fonts.glyph_image(crate::Glyph::new(&glyph), 2.0),
+                expected,
+                "{ch}"
+            );
+            assert_eq!(
+                fonts.glyph_stroke_image_with_cancel(crate::Glyph::new(&glyph), 2.0, &token),
                 Err(GlyphError::Cancelled)
             );
         }

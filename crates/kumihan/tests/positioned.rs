@@ -1,12 +1,12 @@
 //! `position: absolute` の箱が、流れから外れて置いた所にだけ描かれること。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::{epub_bytes, png_gray1, xhtml, EpubItem};
-use hayate_kumihan::{
-    formats::Format, DisplayItem, Engine, LayoutSettings, OpenOptions, Page, Rect,
-};
+use hayate_kumihan::{formats::Format, Engine, LayoutSettings, OpenOptions, Page, Rect};
 
 const FONT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -58,9 +58,9 @@ fn lay(body: &str, vertical: bool) -> Vec<Page> {
 fn glyphs(pages: &[Page]) -> Vec<(char, Rect)> {
     pages
         .iter()
-        .flat_map(|p| p.items())
+        .flat_map(flat)
         .filter_map(|item| match item {
-            DisplayItem::Glyph(g) => Some((g.source_char(), g.cell())),
+            Flat::Glyph(g) => Some((g.source_char(), g.cell())),
             _ => None,
         })
         .collect()
@@ -192,11 +192,10 @@ fn an_absolute_box_keeps_the_text_positions() {
         let without = lay("<div><p>あい</p></div><p>かき</p>", vertical);
         assert_eq!(with[0].range(), without[0].range(), "vertical={vertical}");
         let offsets = |pages: &[Page]| {
-            let mut v: Vec<(char, usize)> = pages[0]
-                .items()
-                .iter()
+            let mut v: Vec<(char, usize)> = flat(&pages[0])
+                .into_iter()
                 .filter_map(|item| match item {
-                    DisplayItem::Glyph(g) => Some((g.source_char(), g.text_range().start().get())),
+                    Flat::Glyph(g) => Some((g.source_char(), g.text_range().start().get())),
                     _ => None,
                 })
                 .collect();

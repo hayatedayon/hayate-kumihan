@@ -3,8 +3,8 @@
 
 use hayate_kumihan::cache::PaginationCache;
 use hayate_kumihan::{
-    BookBuilder, CancelToken, DisplayItem, Engine, ErrorKind, LayoutSettings, LayoutWarningKind,
-    Limit, Page,
+    BookBuilder, CancelToken, Engine, ErrorKind, Item, LayoutSettings, LayoutWarningKind, Limit,
+    Page,
 };
 use hayate_kumihan_render_tiny_skia::{
     PixelRect, RenderOptions, Rendered, Renderer, RendererOptions,
@@ -73,8 +73,7 @@ fn lay_out(
 
 fn images_of(page: &Page) -> usize {
     page.items()
-        .iter()
-        .filter(|item| matches!(item, DisplayItem::Image(_)))
+        .filter(|item| matches!(item, Item::Image(_)))
         .count()
 }
 
@@ -92,9 +91,8 @@ fn pages_hold_the_files_of_raster_images() {
     assert!(warnings.is_empty(), "{warnings:?}");
     let image = pages[0]
         .items()
-        .iter()
         .find_map(|item| match item {
-            DisplayItem::Image(img) => Some(img.image()),
+            Item::Image(img) => Some(img.image()),
             _ => None,
         })
         .unwrap();
@@ -596,7 +594,7 @@ fn lay_out_svg(svg: &str) -> (Option<hayate_kumihan::display::ImageHandle>, usiz
         .iter()
         .flat_map(|page| page.items())
         .find_map(|item| match item {
-            DisplayItem::Image(image) => Some(image.image().clone()),
+            Item::Image(image) => Some(image.image().clone()),
             _ => None,
         });
     (image, warnings.len())
@@ -897,7 +895,6 @@ fn a_mask_of_an_svg_takes_its_cost_from_the_budget() {
     let (pages, _) = lay_out(&images, &body);
     let masks = pages[0]
         .items()
-        .iter()
         .filter(|item| item.effects().mask_image.is_some())
         .count();
     assert_eq!(masks, 3);

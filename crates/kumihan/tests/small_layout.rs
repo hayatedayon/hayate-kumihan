@@ -1,10 +1,13 @@
 //! 本を開かずに、文字列や HTML を 1 枚に組む口。
 
+mod items;
+
 use hayate_kumihan::display::LinkTarget;
 use hayate_kumihan::{
-    Book, BookPosition, CancelToken, ChapterRange, CharOffset, DisplayItem, Engine, ErrorKind,
-    LayoutControl, LayoutSettings, Page, PageLayout, Rect, ScrollMode, TextRange, WritingMode,
+    Book, BookPosition, CancelToken, ChapterRange, CharOffset, Engine, ErrorKind, LayoutControl,
+    LayoutSettings, Page, PageLayout, Rect, ScrollMode, TextRange, WritingMode,
 };
+use items::{flat, Flat};
 
 const FONT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -27,10 +30,10 @@ fn engine_and_settings() -> (Engine, LayoutSettings) {
 
 /// (字, 欄) を置いた順に。
 fn glyphs(page: &Page) -> Vec<(char, Rect)> {
-    page.items()
-        .iter()
+    flat(page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Glyph(g) => Some((g.source_char(), g.cell())),
+            Flat::Glyph(g) => Some((g.source_char(), g.cell())),
             _ => None,
         })
         .collect()
@@ -120,7 +123,7 @@ fn layout_html_gives_the_items_of_the_scroll_layout() {
     let near = engine.layout_html(html, &settings).unwrap().page;
     let far = by_hand(&engine, Book::from_html(html, "").unwrap(), &settings).page;
     assert_eq!(glyphs(&near), glyphs(&far));
-    assert_eq!(near.items().len(), far.items().len());
+    assert_eq!(flat(&near).len(), flat(&far).len());
     assert_eq!((near.width(), near.height()), (far.width(), far.height()));
 }
 
@@ -178,7 +181,7 @@ fn ink_bounds_surrounds_what_is_placed() {
 fn a_page_with_nothing_on_it_has_no_ink_bounds() {
     let (engine, settings) = engine_and_settings();
     let page = engine.layout_text("", &settings).unwrap().page;
-    assert!(page.items().is_empty());
+    assert!(flat(&page).is_empty());
     assert_eq!(page.ink_bounds(), None);
     assert_eq!(Page::new(10.0, 10.0).ink_bounds(), None);
 }
@@ -326,8 +329,7 @@ fn layout_html_runs_no_script_and_reads_no_file() {
     let plain = engine.layout_html("<p>あ</p>", &settings).unwrap().page;
     assert_eq!(drawn(&page), "あ");
     assert_eq!(glyphs(&page)[0].1, glyphs(&plain)[0].1);
-    assert!(!page
-        .items()
-        .iter()
-        .any(|item| matches!(item, DisplayItem::Image(_))));
+    assert!(!flat(&page)
+        .into_iter()
+        .any(|item| matches!(item, Flat::Image(_))));
 }

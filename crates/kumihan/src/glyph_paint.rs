@@ -17,7 +17,7 @@
 //! size), down is positive, the origin is the point of the baseline where the
 //! glyph starts, and angles go clockwise from the positive x axis. Where the
 //! glyph goes on the page is
-//! [`GlyphPlacement::paint_transform`](crate::GlyphPlacement::paint_transform).
+//! [`Glyph::paint_transform`](crate::Glyph::paint_transform).
 //!
 //! # Drawing the steps
 //!

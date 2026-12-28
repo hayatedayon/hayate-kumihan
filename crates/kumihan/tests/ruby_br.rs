@@ -1,12 +1,14 @@
 //! 親文字の中の `br` が、その位置の改行になること。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::{epub_bytes, xhtml, EpubItem};
 use hayate_kumihan::{
-    display::GlyphRole, formats::Format, search::search_book, Book, DisplayItem, Engine,
-    GlyphPlacement, LayoutSettings, OpenOptions, Page, SearchOptions,
+    display::GlyphRole, formats::Format, search::search_book, Book, Engine, Glyph, LayoutSettings,
+    OpenOptions, Page, SearchOptions,
 };
 
 const FONT: &str = concat!(
@@ -57,9 +59,9 @@ fn lay(body: &str, vertical: bool) -> Page {
     pages.remove(0)
 }
 
-fn glyphs(page: &Page) -> impl Iterator<Item = &GlyphPlacement> {
-    page.items().iter().filter_map(|item| match item {
-        DisplayItem::Glyph(glyph) => Some(glyph),
+fn glyphs(page: &Page) -> impl Iterator<Item = Glyph<'_>> {
+    flat(page).into_iter().filter_map(|item| match item {
+        Flat::Glyph(glyph) => Some(glyph),
         _ => None,
     })
 }

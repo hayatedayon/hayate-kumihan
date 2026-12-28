@@ -2936,7 +2936,7 @@ mod tests {
             .filter_map(|item| match item {
                 DisplayItem::Glyph(glyph) => engine
                     .fonts()
-                    .glyph_image(glyph, 1.0)
+                    .glyph_image(crate::Glyph::new(glyph), 1.0)
                     .unwrap()
                     .map(|image| image.data().to_vec()),
                 _ => None,
@@ -3056,7 +3056,7 @@ mod tests {
                 .iter()
                 .filter_map(|item| match item {
                     DisplayItem::Glyph(glyph) => fonts
-                        .glyph_image(glyph, 1.0)
+                        .glyph_image(crate::Glyph::new(glyph), 1.0)
                         .unwrap()
                         .map(|image| image.data().to_vec()),
                     _ => None,
@@ -3450,7 +3450,13 @@ mod tests {
                 DisplayItem::Glyph(glyph) => Some(glyph),
                 _ => None,
             })
-            .filter(|glyph| fonts.glyph_image(glyph, 1.0).ok().flatten().is_some())
+            .filter(|glyph| {
+                fonts
+                    .glyph_image(crate::Glyph::new(glyph), 1.0)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
             .count()
     }
 
@@ -3661,7 +3667,7 @@ mod tests {
         drop(copy);
         assert!(engine.fonts().font_data(id).is_none());
         assert!(matches!(
-            engine.fonts().glyph_image(&glyph, 1.0),
+            engine.fonts().glyph_image(crate::Glyph::new(&glyph), 1.0),
             Err(crate::GlyphError::UnknownFont)
         ));
         assert_eq!(engine.stats().glyph_cache_images, 0);
@@ -3681,14 +3687,23 @@ mod tests {
                 _ => None,
             })
             .expect("a glyph");
-        let before = engine.fonts().glyph_outline(&glyph).unwrap();
+        let before = engine
+            .fonts()
+            .glyph_outline(crate::Glyph::new(&glyph))
+            .unwrap();
         assert!(before.is_some());
 
         assert!(engine.remove_user_font(USER_FAMILY));
-        assert_eq!(engine.fonts().glyph_outline(&glyph).unwrap(), before);
+        assert_eq!(
+            engine
+                .fonts()
+                .glyph_outline(crate::Glyph::new(&glyph))
+                .unwrap(),
+            before
+        );
         drop(pages);
         assert!(matches!(
-            engine.fonts().glyph_outline(&glyph),
+            engine.fonts().glyph_outline(crate::Glyph::new(&glyph)),
             Err(crate::GlyphError::UnknownFont)
         ));
     }
@@ -4202,9 +4217,13 @@ mod tests {
                 .iter()
                 .flat_map(|page| &page.items)
                 .filter_map(|item| match item {
-                    DisplayItem::Glyph(glyph) => {
-                        Some(fonts.glyph_image(glyph, 1.0).ok().flatten().is_some())
-                    }
+                    DisplayItem::Glyph(glyph) => Some(
+                        fonts
+                            .glyph_image(crate::Glyph::new(glyph), 1.0)
+                            .ok()
+                            .flatten()
+                            .is_some(),
+                    ),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -5068,7 +5087,7 @@ mod tests {
             .expect("a glyph");
         assert!(session
             .fonts()
-            .glyph_image(glyph, 1.0)
+            .glyph_image(crate::Glyph::new(glyph), 1.0)
             .ok()
             .flatten()
             .is_some());
@@ -6051,7 +6070,7 @@ mod tests {
             let images: Vec<_> = layout
                 .pages
                 .iter()
-                .flat_map(|page| page.items())
+                .flat_map(|page| page.items.iter())
                 .filter_map(|item| match item {
                     crate::display::DisplayItem::Image(image) => Some(image),
                     _ => None,
@@ -6196,7 +6215,7 @@ mod tests {
             let drawn = layout
                 .pages
                 .iter()
-                .flat_map(|page| page.items())
+                .flat_map(|page| page.items.iter())
                 .any(|item| matches!(item, crate::display::DisplayItem::Image(_)));
             assert!(!drawn, "{name}");
             assert_eq!(layout.warnings.len(), 1, "{name}: {:?}", layout.warnings);

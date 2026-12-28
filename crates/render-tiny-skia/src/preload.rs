@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use hayate_kumihan::display::{DecodedImage, ImageHandle, ImageId};
-use hayate_kumihan::{CancelToken, DisplayItem, ErrorKind, Page, Result};
+use hayate_kumihan::{CancelToken, ErrorKind, Item, Page, Result};
 
 use crate::images::{bytes_of_size, cost, decode, decode_cost, halved_to, take};
 use crate::stopped;
@@ -328,7 +328,7 @@ impl Renderer {
         for item in page.items() {
             let placed = match item {
                 // 切り抜きが空の画像は描かないので、作らない。
-                DisplayItem::Image(img) => svg_size(img, scale)
+                Item::Image(img) => svg_size(img, scale)
                     .is_some()
                     .then(|| (img.image(), img.href(), cache_size(img, scale))),
                 _ => None,

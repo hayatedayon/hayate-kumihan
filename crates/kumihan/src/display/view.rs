@@ -1,0 +1,461 @@
+//! ページの項目を外へ見せる形。中の持ち方（字形 1 つが 1 要素の列）はここで隠し、隣り合う
+//! 同じ見た目の字形はまとめて返す。どれも確保しない。
+
+use super::{paint_bounds_of, GlyphOrientation, ImagePlacement, RectPlacement};
+use super::{union_rect, DisplayEffects, DisplayItem, GlyphPlacement, GlyphRole, Rect};
+use crate::{Color, FontId, FontWeight, GlyphFlags, Point, TextRange, Transform};
+
+/// One drawable element of a page, as [`Page::items`](crate::Page::items)
+/// gives them.
+///
+/// How a page stores its items is not part of the API: there is no type for
+/// one stored item or for a stored glyph to name.
+///
+/// ```compile_fail,E0432
+/// use hayate_kumihan::DisplayItem;
+/// ```
+///
+/// ```compile_fail,E0432
+/// use hayate_kumihan::GlyphPlacement;
+/// ```
+///
+/// ```compile_fail,E0603
+/// use hayate_kumihan::display::DisplayItem;
+/// ```
+///
+/// ```compile_fail,E0603
+/// use hayate_kumihan::display::GlyphPlacement;
+/// ```
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum Item<'a> {
+    /// Glyphs drawn one after another that share the font, size, weight,
+    /// flags, colour and effects.
+    Glyphs(GlyphRun<'a>),
+    /// A filled rectangle (a background, a border, a rule).
+    Rect(&'a RectPlacement),
+    /// A raster image.
+    Image(&'a ImagePlacement),
+}
+
+impl<'a> Item<'a> {
+    /// The rectangle the item occupies: the cells of the glyphs, or the
+    /// rectangle of a rectangle or an image.
+    pub fn bounds(&self) -> Rect {
+        match self {
+            Item::Glyphs(run) => run.bounds(),
+            Item::Rect(rect) => rect.rect(),
+            Item::Image(image) => image.rect(),
+        }
+    }
+
+    /// The rectangle, in page units, that drawing the item can change: its
+    /// box, what a shadow or a blur spreads past it, and where a `transform`
+    /// takes it. See [`Glyph::paint_bounds`] for what is taken for a glyph.
+    pub fn paint_bounds(&self) -> Rect {
+        match self {
+            Item::Glyphs(run) => run.paint_bounds(),
+            Item::Rect(rect) => paint_bounds_of(rect.rect(), None, rect.effects()),
+            Item::Image(image) => paint_bounds_of(image.rect(), None, image.effects()),
+        }
+    }
+
+    /// The decorations of the item (an empty set when it has none).
+    pub fn effects(&self) -> &'a DisplayEffects {
+        match *self {
+            Item::Glyphs(run) => run.effects(),
+            Item::Rect(rect) => rect.effects(),
+            Item::Image(image) => image.effects(),
+        }
+    }
+}
+
+/// Glyphs that follow one another in painting order and share the font, the
+/// size, the weight, the flags, the colour and the effects.
+///
+/// Where one run ends and the next begins is not fixed: glyphs that share all
+/// of these may still come in several runs, so the number of runs does not
+/// count anything.
+#[derive(Clone, Copy)]
+pub struct GlyphRun<'a> {
+    // 空でなく、全部が `DisplayItem::Glyph`。
+    items: &'a [DisplayItem],
+}
+
+impl<'a> GlyphRun<'a> {
+    fn first(&self) -> Glyph<'a> {
+        Glyph::new(glyph_of(&self.items[0]))
+    }
+
+    /// The font of the glyphs. Their glyph indices are [`Glyph::glyph_id`].
+    pub fn font(&self) -> FontId {
+        self.first().font()
+    }
+
+    /// Font size in page units.
+    pub fn font_size(&self) -> f32 {
+        self.first().font_size()
+    }
+
+    /// The weight to draw with (the `wght` axis of a variable font).
+    pub fn weight(&self) -> FontWeight {
+        self.first().weight()
+    }
+
+    /// Flags that change how the glyphs are drawn.
+    pub fn flags(&self) -> GlyphFlags {
+        self.first().flags()
+    }
+
+    /// Text color, RGBA 0..=255 per channel.
+    pub fn color(&self) -> Color {
+        self.first().color()
+    }
+
+    /// The decorations of the glyphs (an empty set when they have none).
+    pub fn effects(&self) -> &'a DisplayEffects {
+        self.first().effects()
+    }
+
+    /// The glyphs, in painting order. There is at least one.
+    pub fn glyphs(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = Glyph<'a>> + ExactSizeIterator + Clone + 'a {
+        self.items.iter().map(|item| Glyph::new(glyph_of(item)))
+    }
+
+    /// The smallest rectangle around the cells of the glyphs.
+    pub fn bounds(&self) -> Rect {
+        self.glyphs()
+            .map(|glyph| glyph.cell())
+            .reduce(union_rect)
+            .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0))
+    }
+
+    /// The smallest rectangle around [`Glyph::paint_bounds`] of the glyphs.
+    pub fn paint_bounds(&self) -> Rect {
+        self.glyphs()
+            .map(|glyph| glyph.paint_bounds())
+            .reduce(union_rect)
+            .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0))
+    }
+}
+
+impl std::fmt::Debug for GlyphRun<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.glyphs()).finish()
+    }
+}
+
+/// 列の `Glyph` を取り出す。並びは字形の項目だけで作るので、ほかの項目は来ない。
+fn glyph_of(item: &DisplayItem) -> &GlyphPlacement {
+    match item {
+        DisplayItem::Glyph(glyph) => glyph,
+        _ => unreachable!("a run holds glyphs only"),
+    }
+}
+
+/// One glyph on a page: one character of text, a ruby character, a marker.
+///
+/// It is a small view into the page, and copying it costs nothing. The values
+/// that a [`GlyphRun`] shares can be read from each glyph too.
+#[derive(Clone, Copy)]
+pub struct Glyph<'a> {
+    glyph: &'a GlyphPlacement,
+    // 置く位置（ページの単位）。描く側がずらしても、ページの中身は変わらない。
+    x: f32,
+    y: f32,
+}
+
+impl<'a> Glyph<'a> {
+    pub(crate) fn new(glyph: &'a GlyphPlacement) -> Self {
+        Self {
+            glyph,
+            x: glyph.x,
+            y: glyph.y,
+        }
+    }
+
+    pub(crate) fn placement(&self) -> &'a GlyphPlacement {
+        self.glyph
+    }
+
+    /// This glyph moved by (`dx`, `dy`) page units, for drawing it somewhere
+    /// else: a renderer that draws a part of a page, or a layer of its own,
+    /// takes the corner of that part off here. [`Glyph::cell`],
+    /// [`Glyph::image_position`], [`Glyph::outline_transform`],
+    /// [`Glyph::paint_transform`] and [`Glyph::paint_bounds`] follow. The page
+    /// is not changed, and neither are the [effects](Glyph::effects): a clip
+    /// given in page coordinates ([`ClipPath::PageRect`](crate::ClipPath)) is
+    /// for the renderer to move.
+    #[must_use]
+    pub fn translated(self, dx: f32, dy: f32) -> Self {
+        Self {
+            x: self.x + dx,
+            y: self.y + dy,
+            ..self
+        }
+    }
+
+    /// The font of the glyph. Its glyph index is [`Glyph::glyph_id`].
+    pub fn font(&self) -> FontId {
+        self.glyph.font()
+    }
+
+    /// Index of the glyph in its font. It means something only together with
+    /// [`Glyph::font`].
+    pub fn glyph_id(&self) -> u16 {
+        self.glyph.glyph_id()
+    }
+
+    /// Font size in page units.
+    pub fn font_size(&self) -> f32 {
+        self.glyph.font_size()
+    }
+
+    /// The weight to draw with (the `wght` axis of a variable font).
+    pub fn weight(&self) -> FontWeight {
+        self.glyph.weight()
+    }
+
+    /// Flags that change how the glyph is drawn (synthetic italic, hinting
+    /// off, and so on).
+    pub fn flags(&self) -> GlyphFlags {
+        self.glyph.flags()
+    }
+
+    /// Text color, RGBA 0..=255 per channel.
+    pub fn color(&self) -> Color {
+        self.glyph.color()
+    }
+
+    /// The decorations of the glyph (an empty set when it has none).
+    pub fn effects(&self) -> &'a DisplayEffects {
+        self.glyph.effects()
+    }
+
+    /// The glyph's cell: the box that selection, hit-testing and underlines
+    /// use. For a glyph taller or wider than its cell, the cell is still the
+    /// box the layout gave it.
+    pub fn cell(&self) -> Rect {
+        let cell = self.glyph.cell();
+        Rect::new(self.x, self.y, cell.width, cell.height)
+    }
+
+    /// How the glyph sits in its cell.
+    pub fn orientation(&self) -> GlyphOrientation {
+        self.glyph.orientation()
+    }
+
+    /// What the glyph is in the text: base text or an annotation.
+    pub fn role(&self) -> GlyphRole {
+        self.glyph.role()
+    }
+
+    /// The chars of the chapter's plain text the glyph covers (a ligature
+    /// covers several). A glyph that stands for no char of the text (a space
+    /// widened from a tab, generated content) has an empty range where it sits.
+    /// Where a cluster is drawn with more than one glyph (`ｶﾞ`), the first
+    /// covers it and the others have an empty range at its end.
+    ///
+    /// The glyphs of a formula set from its `alttext` each carry the range of
+    /// the whole text, so several glyphs can share one range; glyphs that only
+    /// draw a part of the formula, such as a stretched bracket, have an empty
+    /// range.
+    ///
+    /// Annotations lie in the text too: a ruby reading carries the range of its
+    /// base, an emphasis mark that of its character, a list marker and `::before`
+    /// content an empty range at the first char of the block, `::after` content
+    /// one at its end, and the text of a page margin box one at the start of
+    /// the page.
+    pub fn text_range(&self) -> TextRange {
+        self.glyph.text_range()
+    }
+
+    /// The source character, kept for debugging and text extraction.
+    pub fn source_char(&self) -> char {
+        self.glyph.source_char()
+    }
+
+    /// Where to put the top-left corner of the glyph's image (from
+    /// [`crate::Fonts::glyph_image`]) on the page, in device pixels.
+    ///
+    /// The image remembers the scale it was drawn at, and the point is the
+    /// glyph's place on the page multiplied by that scale, so the image and the
+    /// point always agree and a scale cannot be passed twice or mixed up. The
+    /// other rules below hold in page units and carry over to device pixels
+    /// unchanged. To find the glyph again from a point in device pixels (a
+    /// click), divide the point by the scale first.
+    ///
+    /// An upright glyph's baseline lies `0.88` of the font size below the top
+    /// of its cell, and the image sits `left` right of the cell's left edge.
+    /// A turned glyph ([`GlyphOrientation::TurnedRight`] and
+    /// [`GlyphOrientation::TurnedLeft`]) is placed as an upright one in a cell
+    /// of the swapped size and then turned with the cell, the offset included.
+    ///
+    /// A sideways glyph is turned 90 degrees clockwise about its baseline:
+    /// the em box (a square of the font size) is centred across the cell's
+    /// width, so the baseline lies `0.88` of the font size left of the box's
+    /// right edge and every glyph of a run shares it whatever its image size;
+    /// along the line the image is centred in the cell's height (a full-width
+    /// bracket instead keeps its side bearing, as a mark without an advance
+    /// does). The point
+    /// returned for a sideways or turned glyph is the top-left corner of the
+    /// image after it has been turned.
+    ///
+    /// Some marks of vertical text, such as dashes, leaders and rule lines
+    /// that are turned to run along the column, have their ink centred across
+    /// the column instead of placed by the baseline. [`Glyph::flags`]
+    /// does not tell these glyphs apart, so a renderer of its own must take
+    /// the position from this method.
+    pub fn image_position(&self, image: &crate::GlyphImage) -> Point {
+        self.glyph.image_position_at(self.x, self.y, image)
+    }
+
+    /// Where the outline of the glyph (from [`crate::Fonts::glyph_outline`])
+    /// goes on the page: the transform from the outline's coordinates (ems) to
+    /// page units. It scales the outline to the font size of the glyph, places
+    /// the baseline and turns a sideways glyph as
+    /// [`Glyph::image_position`] does for the image. The item's own
+    /// [effects](Glyph::effects), such as a CSS `transform`, apply on
+    /// top of it.
+    pub fn outline_transform(&self, outline: &crate::GlyphOutline) -> Transform {
+        self.glyph.em_transform_at(self.x, self.y, outline.bounds())
+    }
+
+    /// Where the steps of the glyph (from [`crate::Fonts::glyph_paint`]) go on
+    /// the page: the transform from their coordinates (ems) to page units. It
+    /// places them as [`Glyph::outline_transform`] places an outline.
+    pub fn paint_transform(&self, paint: &crate::GlyphPaint) -> Transform {
+        self.glyph.em_transform_at(self.x, self.y, paint.bounds())
+    }
+
+    /// The rectangle, in page units, that drawing the glyph can change: its
+    /// cell, what a shadow or a blur spreads past it, and where a `transform`
+    /// takes it. It is wider than what is drawn, never narrower, with one
+    /// exception: it takes the cell and one em on each side, without reading
+    /// the font, and a font can hold a glyph that reaches farther. A few units
+    /// are added for the rounding to device pixels at a drawing scale of 1 or
+    /// more.
+    pub fn paint_bounds(&self) -> Rect {
+        paint_bounds_of(
+            self.cell(),
+            Some((self.glyph.font_size(), self.glyph.orientation())),
+            self.effects(),
+        )
+    }
+}
+
+impl std::fmt::Debug for Glyph<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.glyph.fmt(f)
+    }
+}
+
+/// 同じ並びに入れる字形か。
+fn same_style(a: &GlyphPlacement, b: &GlyphPlacement) -> bool {
+    let same_effects = match (&a.effects, &b.effects) {
+        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    same_effects
+        && a.font_id == b.font_id
+        && a.font_size.to_bits() == b.font_size.to_bits()
+        && a.weight == b.weight
+        && a.flags() == b.flags()
+        && a.color == b.color
+}
+
+/// The items of a page in painting order; see [`Page::items`](crate::Page::items).
+#[derive(Clone)]
+pub struct Items<'a> {
+    rest: &'a [DisplayItem],
+    // この矩形に掛かる項目だけを返す（`Page::items_in`）。
+    within: Option<Rect>,
+}
+
+impl<'a> Items<'a> {
+    pub(crate) fn new(items: &'a [DisplayItem], within: Option<Rect>) -> Self {
+        Self {
+            rest: items,
+            within,
+        }
+    }
+
+    fn wanted(&self, item: &DisplayItem) -> bool {
+        self.within
+            .is_none_or(|rect| item.paint_bounds().intersects(rect))
+    }
+
+    fn joins(&self, first: &GlyphPlacement, item: &DisplayItem) -> bool {
+        matches!(item, DisplayItem::Glyph(glyph) if same_style(first, glyph)) && self.wanted(item)
+    }
+}
+
+impl<'a> Iterator for Items<'a> {
+    type Item = Item<'a>;
+
+    fn next(&mut self) -> Option<Item<'a>> {
+        let all: &'a [DisplayItem] = self.rest;
+        let start = all.iter().position(|item| self.wanted(item));
+        let Some(start) = start else {
+            self.rest = &[];
+            return None;
+        };
+        let from = &all[start..];
+        let (length, item) = match &from[0] {
+            DisplayItem::Glyph(first) => {
+                let length = 1 + from[1..]
+                    .iter()
+                    .take_while(|item| self.joins(first, item))
+                    .count();
+                let run = GlyphRun {
+                    items: &from[..length],
+                };
+                (length, Item::Glyphs(run))
+            }
+            DisplayItem::Rect(rect) => (1, Item::Rect(rect)),
+            DisplayItem::Image(image) => (1, Item::Image(image)),
+        };
+        self.rest = &from[length..];
+        Some(item)
+    }
+}
+
+impl<'a> DoubleEndedIterator for Items<'a> {
+    fn next_back(&mut self) -> Option<Item<'a>> {
+        let all: &'a [DisplayItem] = self.rest;
+        let end = all.iter().rposition(|item| self.wanted(item));
+        let Some(end) = end else {
+            self.rest = &[];
+            return None;
+        };
+        let (from, item) = match &all[end] {
+            DisplayItem::Glyph(last) => {
+                let before = all[..end]
+                    .iter()
+                    .rev()
+                    .take_while(|item| self.joins(last, item))
+                    .count();
+                let from = end - before;
+                let run = GlyphRun {
+                    items: &all[from..=end],
+                };
+                (from, Item::Glyphs(run))
+            }
+            DisplayItem::Rect(rect) => (end, Item::Rect(rect)),
+            DisplayItem::Image(image) => (end, Item::Image(image)),
+        };
+        self.rest = &all[..from];
+        Some(item)
+    }
+}
+
+impl std::iter::FusedIterator for Items<'_> {}
+
+impl std::fmt::Debug for Items<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}

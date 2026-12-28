@@ -1,10 +1,12 @@
 //! ページを丸ごと回す `Page::turn_for_tests`：戻すと元になり、当たりの判定と矩形が一緒に回る。
 
+mod items;
 use hayate_kumihan::display::FlowDirection;
 use hayate_kumihan::{
-    Book, BookPosition, CharOffset, DisplayItem, Engine, GlyphOrientation, LayoutSettings, Page,
-    PageFlow, PageTurn, Rect, TextRange,
+    Book, BookPosition, CharOffset, Engine, GlyphOrientation, LayoutSettings, Page, PageFlow,
+    PageTurn, Rect, TextRange,
 };
+use items::{flat, Flat};
 
 fn page() -> Page {
     laid_out(
@@ -149,10 +151,9 @@ fn a_page_that_cannot_be_turned_is_left_alone() {
         "<html><body><p>あ<img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAAAAACMmsGiAAAAC0lEQVR4nGNgwAQAABQAAX3+Hu4AAAAASUVORK5CYII=\" \
          alt=\"\"/></p></body></html>",
     );
-    assert!(pictured
-        .items()
-        .iter()
-        .any(|i| matches!(i, DisplayItem::Image(_))));
+    assert!(flat(&pictured)
+        .into_iter()
+        .any(|i| matches!(i, Flat::Image(_))));
     assert!(pictured.turn_for_tests(PageTurn::Right).is_err());
 }
 
@@ -163,11 +164,10 @@ fn turning_keeps_shared_decorations_shared() {
          <body><p>Waving illusions</p></body></html>",
     );
     let distinct = |page: &Page| {
-        let mut seen: Vec<*const _> = page
-            .items()
-            .iter()
+        let mut seen: Vec<*const _> = flat(page)
+            .into_iter()
             .filter_map(|i| match i {
-                DisplayItem::Glyph(g) => Some(std::ptr::from_ref(g.effects())),
+                Flat::Glyph(g) => Some(std::ptr::from_ref(g.effects())),
                 _ => None,
             })
             .collect();
@@ -208,8 +208,8 @@ fn a_turned_page_says_which_way_it_runs() {
         for line in page.lines() {
             assert_eq!(line.inline_direction(), direction);
         }
-        for item in page.items() {
-            if let DisplayItem::Glyph(g) = item {
+        for item in flat(page) {
+            if let Flat::Glyph(g) = item {
                 assert_eq!(g.orientation(), orientation);
             }
         }
@@ -270,13 +270,13 @@ fn pointing_selecting_and_painting_turn_with_the_page() {
 
 fn assert_turns_with_the_page(original: &Page, turn: PageTurn) {
     let turned = turned(original, &[turn]);
-    for (before, after) in original.items().iter().zip(turned.items()) {
+    for (before, after) in flat(original).into_iter().zip(flat(&turned)) {
         assert_rect(
             moved_rect(turn, before.paint_bounds(), original),
             after.paint_bounds(),
             "paint bounds",
         );
-        let DisplayItem::Glyph(g) = before else {
+        let Flat::Glyph(g) = before else {
             continue;
         };
         let cell = g.cell();
@@ -441,8 +441,8 @@ fn the_painting_steps_of_a_glyph_turn_with_the_page() {
     for turn in [PageTurn::Right, PageTurn::Left] {
         let turned = turned(&original, &[turn]);
         let mut seen = 0;
-        for (before, after) in original.items().iter().zip(turned.items()) {
-            let (DisplayItem::Glyph(a), DisplayItem::Glyph(b)) = (before, after) else {
+        for (before, after) in flat(&original).into_iter().zip(flat(&turned)) {
+            let (Flat::Glyph(a), Flat::Glyph(b)) = (before, after) else {
                 continue;
             };
             let Some(paint) = engine.fonts().glyph_paint(a).unwrap() else {

@@ -13,7 +13,7 @@
 //! 2. **Lay it out.** Make a [`BookSession`] of the book with
 //!    [`Engine::session`], then call [`BookSession::layout`] (the whole book)
 //!    or [`BookSession::layout_chapter`] (one chapter, for a lazy reader).
-//!    Both return a [`Layout`] of [`Page`]s, whose [`DisplayItem`]s are glyphs,
+//!    Both return a [`Layout`] of [`Page`]s, whose [`Item`]s are glyphs,
 //!    rectangles and images at positions on the page, and of the
 //!    [`LayoutWarning`]s of that call. The session and every page it returns
 //!    borrow the fonts the book embeds, and the fonts leave the engine when
@@ -659,15 +659,18 @@ pub use book::{
 };
 pub use cfi::{CfiMatch, CfiResolution, ChapterCfi};
 pub use color::Color;
+pub(crate) use display::DisplayItem;
+#[cfg(test)]
+pub(crate) use display::GlyphPlacement;
 pub use display::{
-    DisplayItem, EncodedImage, GlyphPlacement, ImageHandle, ImagePlacement, LineBox, LinkArea,
+    EncodedImage, Glyph, GlyphRun, ImageHandle, ImagePlacement, Item, Items, LineBox, LinkArea,
     Page, Rect, RectPlacement,
 };
 pub use error::{Error, ErrorKind, Result};
 pub use fingerprint::BookFingerprint;
 pub use fonts::{
-    FontData, FontId, FontWeight, Fonts, GlyphError, GlyphFlags, GlyphImage, GlyphImageKind,
-    GlyphOutline, LayoutEnvironmentKey, PathCommand,
+    FaceInfo, FaceSource, FontData, FontId, FontWeight, Fonts, GlyphError, GlyphFlags, GlyphImage,
+    GlyphImageKind, GlyphOutline, LayoutEnvironmentKey, PathCommand,
 };
 pub use formats::Format;
 pub use glyph_paint::{GlyphPaint, GlyphPaintStep};

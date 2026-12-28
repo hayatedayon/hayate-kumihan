@@ -13,7 +13,7 @@
 use std::fmt::Write as _;
 use std::time::Instant;
 
-use hayate_kumihan::display::DisplayItem;
+use hayate_kumihan::Item;
 use hayate_kumihan::{BookBuilder, Engine, Layout, LayoutSettings};
 use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
 
@@ -34,10 +34,7 @@ fn show_at(svg: &str, scale: f32) -> bool {
     let mut clean = layout.warnings.is_empty();
     let start = Instant::now();
     for page in &layout.pages {
-        placed |= page
-            .items()
-            .iter()
-            .any(|item| matches!(item, DisplayItem::Image(_)));
+        placed |= page.items().any(|item| matches!(item, Item::Image(_)));
         let rendered = renderer.render(page, &RenderOptions::new(scale)).unwrap();
         clean &= rendered.report().is_clean();
     }
@@ -93,7 +90,7 @@ fn a_drawing_that_paints_over_itself_is_drawn_smaller_not_refused() {
         .iter()
         .flat_map(|page| page.items())
         .find_map(|item| match item {
-            DisplayItem::Image(image) => Some(image.image()),
+            Item::Image(image) => Some(image.image()),
             _ => None,
         })
         .expect("image");
@@ -120,7 +117,7 @@ fn a_size_of_another_ratio_is_held_to_the_same_least_area() {
         .iter()
         .flat_map(|page| page.items())
         .find_map(|item| match item {
-            DisplayItem::Image(image) => Some(image.image()),
+            Item::Image(image) => Some(image.image()),
             _ => None,
         })
         .expect("image");

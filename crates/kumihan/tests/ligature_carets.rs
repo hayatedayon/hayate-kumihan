@@ -2,10 +2,12 @@
 //!
 //! 字体は `fonts/build_ligatures.py` の自前の矩形だけの字体。"fi" は前進幅 900 で境が 600、"ffi" は 1300 で
 //! 400 と 800、lam-alef は 800 で左から 200。`Plain` は境の表が無いもの。
+mod items;
 use hayate_kumihan::{
-    Book, BookPosition, ChapterRange, CharOffset, Color, DisplayItem, Engine, GlyphPlacement,
-    LayoutControl, LayoutSettings, Page, Rect, ScrollMode, TextRange, WritingMode,
+    Book, BookPosition, ChapterRange, CharOffset, Color, Engine, Glyph, LayoutControl,
+    LayoutSettings, Page, Rect, ScrollMode, TextRange, WritingMode,
 };
+use items::{flat, Flat};
 
 const CARETS: &[u8] = include_bytes!("fonts/HayateTestLigatures.ttf");
 const PLAIN: &[u8] = include_bytes!("fonts/HayateTestLigaturesPlain.ttf");
@@ -42,18 +44,18 @@ fn range(from: usize, to: usize) -> ChapterRange {
     )
 }
 
-fn glyphs(page: &Page) -> Vec<&GlyphPlacement> {
-    page.items()
-        .iter()
+fn glyphs(page: &Page) -> Vec<Glyph<'_>> {
+    flat(page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Glyph(g) => Some(g),
+            Flat::Glyph(g) => Some(g),
             _ => None,
         })
         .collect()
 }
 
 /// `chars` 字を持つ字形。
-fn ligature(page: &Page, chars: usize) -> &GlyphPlacement {
+fn ligature(page: &Page, chars: usize) -> Glyph<'_> {
     glyphs(page)
         .into_iter()
         .find(|g| g.text_range().end().get() - g.text_range().start().get() == chars)
@@ -65,7 +67,7 @@ fn close(a: f32, b: f32) -> bool {
 }
 
 /// 横組みの字のマスで、左から `share` の所の x。
-fn across(glyph: &GlyphPlacement, share: f32) -> f32 {
+fn across(glyph: Glyph<'_>, share: f32) -> f32 {
     glyph.cell().x + glyph.cell().width * share
 }
 
@@ -154,15 +156,14 @@ fn a_highlight_of_one_part_goes_under_the_ligature() {
     let mut page = page(CARETS, "<p>aafi</p>", false);
     let rects = page.highlight_rects(range(3, 4), Color::rgb(255, 0, 0));
     assert_eq!(rects.len(), 1);
-    let before = page.items().len();
+    let before = flat(&page).len();
     page.insert_behind_text(rects);
-    assert_eq!(page.items().len(), before + 1);
-    let rect = page
-        .items()
-        .iter()
-        .position(|item| matches!(item, DisplayItem::Rect(_)))
+    assert_eq!(flat(&page).len(), before + 1);
+    let rect = flat(&page)
+        .into_iter()
+        .position(|item| matches!(item, Flat::Rect(_)))
         .unwrap();
-    let Some(DisplayItem::Glyph(next)) = page.items().get(rect + 1) else {
+    let Some(Flat::Glyph(next)) = flat(&page).get(rect + 1).copied() else {
         panic!("矩形の次が字でない");
     };
     assert_eq!(next.text_range().start().get(), 2);
@@ -369,7 +370,7 @@ fn a_tate_chu_yoko_ligature_is_not_split() {
          <span style=\"text-combine-upright: all\">\u{2014}\u{2014}</span></p>",
         true,
     );
-    let ligatures: Vec<&GlyphPlacement> = glyphs(&page)
+    let ligatures: Vec<Glyph<'_>> = glyphs(&page)
         .into_iter()
         .filter(|g| g.text_range().end().get() - g.text_range().start().get() == 2)
         .collect();

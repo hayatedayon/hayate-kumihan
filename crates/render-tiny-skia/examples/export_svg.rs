@@ -17,8 +17,8 @@ use hayate_kumihan::display::{
     ImageRendering, RectPlacement, Shadow, StrokeOrder,
 };
 use hayate_kumihan::{
-    Color, DisplayItem, FontId, Fonts, GlyphError, GlyphImageKind, GlyphPlacement, ImageHandle,
-    Page, PathCommand, Rect, WritingMode,
+    Color, FontId, Fonts, Glyph, GlyphError, GlyphImageKind, ImageHandle, Item, Page, PathCommand,
+    Rect, WritingMode,
 };
 use sample::{Args, Result};
 
@@ -60,7 +60,15 @@ pub fn svg(page: &Page, fonts: &Fonts) -> Result<String> {
     )?;
     // 項目は描く順に並んでいる。
     for item in page.items() {
-        document.item(item)?;
+        match item {
+            // 同じ書式の字は 1 つの項目にまとまっている。飾りの基準は字ごとの箱なので、1 字ずつ書く。
+            Item::Glyphs(run) => {
+                for glyph in run.glyphs() {
+                    document.item(Part::Glyph(glyph))?;
+                }
+            }
+            item => document.item(Part::Other(item))?,
+        }
     }
     Ok(format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" color-interpolation-filters="sRGB">
@@ -70,6 +78,13 @@ pub fn svg(page: &Page, fonts: &Fonts) -> Result<String> {
 "#,
         document.defs, document.body
     ))
+}
+
+/// 飾りを掛ける単位。
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    Glyph(Glyph<'a>),
+    Other(Item<'a>),
 }
 
 /// 同じ輪郭を使い回すための鍵。
@@ -92,9 +107,11 @@ impl Document<'_> {
     }
 
     /// 項目を、飾りの入れ子で包んで書く。外から、変形と重ね方、マスク、切り抜き、フィルター。
-    fn item(&mut self, item: &DisplayItem) -> Result<()> {
-        let effects = item.effects();
-        let bounds = item.bounds();
+    fn item(&mut self, item: Part<'_>) -> Result<()> {
+        let (effects, bounds) = match item {
+            Part::Glyph(glyph) => (glyph.effects(), glyph.cell()),
+            Part::Other(item) => (item.effects(), item.bounds()),
+        };
         let mut open = 0;
         let mut group = |body: &mut String, attributes: String| {
             let _ = writeln!(body, "<g {attributes}>");
@@ -113,8 +130,7 @@ impl Document<'_> {
                 )?;
             }
             // 字の重ね方は、ページには載らない。
-            if let (Some(mode), false) = (effects.blend_mode, matches!(item, DisplayItem::Glyph(_)))
-            {
+            if let (Some(mode), false) = (effects.blend_mode, matches!(item, Part::Glyph(_))) {
                 write!(
                     attributes,
                     r#"style="mix-blend-mode:{}""#,
@@ -150,9 +166,9 @@ impl Document<'_> {
             );
         }
         match item {
-            DisplayItem::Glyph(glyph) => self.glyph(glyph, glyph.color(), effects)?,
-            DisplayItem::Rect(rect) => self.rect(rect)?,
-            DisplayItem::Image(image) => self.image(image)?,
+            Part::Glyph(glyph) => self.glyph(glyph, glyph.color(), effects)?,
+            Part::Other(Item::Rect(rect)) => self.rect(rect)?,
+            Part::Other(Item::Image(image)) => self.image(image)?,
             _ => {}
         }
         for _ in 0..open {
@@ -161,12 +177,7 @@ impl Document<'_> {
         Ok(())
     }
 
-    fn glyph(
-        &mut self,
-        glyph: &GlyphPlacement,
-        color: Color,
-        effects: &DisplayEffects,
-    ) -> Result<()> {
+    fn glyph(&mut self, glyph: Glyph<'_>, color: Color, effects: &DisplayEffects) -> Result<()> {
         let Some(id) = self.outline(glyph)? else {
             return Ok(());
         };
@@ -202,7 +213,7 @@ impl Document<'_> {
 
     /// 字形の輪郭を定義に 1 度だけ書き、番号を返す。描く物の無い字（空白）は `None`、輪郭の無い字
     /// （絵文字）は `Some(None)`。
-    fn outline(&mut self, glyph: &GlyphPlacement) -> Result<Option<Option<usize>>> {
+    fn outline(&mut self, glyph: Glyph<'_>) -> Result<Option<Option<usize>>> {
         let key = (
             glyph.font(),
             glyph.glyph_id(),
@@ -241,7 +252,7 @@ impl Document<'_> {
     }
 
     /// 絵文字のように輪郭の無い字は、画素の画像にして置く。
-    fn bitmap_glyph(&mut self, glyph: &GlyphPlacement, color: Color) -> Result<()> {
+    fn bitmap_glyph(&mut self, glyph: Glyph<'_>, color: Color) -> Result<()> {
         const SCALE: f32 = 4.0;
         let Some(image) = self.fonts.glyph_image(glyph, SCALE)? else {
             return Ok(());
@@ -538,7 +549,7 @@ impl Document<'_> {
     }
 
     /// `box-shadow` と `text-shadow` の外側の影。
-    fn shadow(&mut self, item: &DisplayItem, shadow: Shadow) -> Result<()> {
+    fn shadow(&mut self, item: Part<'_>, shadow: Shadow) -> Result<()> {
         let blur = self.id();
         writeln!(
             self.defs,
@@ -555,10 +566,10 @@ impl Document<'_> {
             shadow.dx, shadow.dy
         )?;
         match item {
-            DisplayItem::Glyph(glyph) => {
+            Part::Glyph(glyph) => {
                 self.glyph(glyph, shadow.color, &DisplayEffects::default())?;
             }
-            _ => {
+            Part::Other(item) => {
                 let area = item.bounds();
                 let spread = shadow.spread;
                 let grown = Rect::new(
@@ -568,8 +579,8 @@ impl Document<'_> {
                     (area.height + spread * 2.0).max(0.0),
                 );
                 let radii = match item {
-                    DisplayItem::Rect(rect) => rect.corner_radii(),
-                    DisplayItem::Image(image) => [image.corner_radius(); 4],
+                    Item::Rect(rect) => rect.corner_radii(),
+                    Item::Image(image) => [image.corner_radius(); 4],
                     _ => [0.0; 4],
                 };
                 writeln!(

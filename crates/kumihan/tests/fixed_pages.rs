@@ -1,13 +1,15 @@
 //! 固定レイアウトの本の、字を組む口（`fixed_layout_single_page_typeset`）の出方。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::png_gray1;
 use hayate_kumihan::{
     display::{ClipCoord, ClipPath, GradientKind, ImageRendering, Transform},
     formats::Format,
-    BookPosition, BookRange, BookSession, CharOffset, Color, ColorScheme, DisplayItem, Engine,
+    BookPosition, BookRange, BookSession, CharOffset, Color, ColorScheme, Engine, Item,
     LayoutSettings, LinePitchMode, LinkTarget, OpenOptions, PageLayout, Rect, TextRange,
     WritingMode,
 };
@@ -143,11 +145,11 @@ fn the_decoration_of_a_relative_element_is_drawn_under_the_text_in_the_flow() {
         "<style>body,p,div{margin:0}</style>",
         r#"<p>本</p><div style="position:relative;width:600px;height:420px;background:#eef"><div style="position:absolute;top:10px;left:0;width:300px">外</div></div><p>後</p>"#,
     );
-    let items = layout.page.items();
+    let items = flat(&layout.page);
     let at = |c: char| {
         items
             .iter()
-            .position(|i| matches!(i, DisplayItem::Glyph(g) if g.source_char() == c))
+            .position(|i| matches!(i, Flat::Glyph(g) if g.source_char() == c))
             .expect("the glyph")
     };
     let background = items
@@ -158,12 +160,10 @@ fn the_decoration_of_a_relative_element_is_drawn_under_the_text_in_the_flow() {
 }
 
 fn glyph(layout: &PageLayout, c: char) -> Rect {
-    let found: Vec<Rect> = layout
-        .page
-        .items()
-        .iter()
+    let found: Vec<Rect> = flat(&layout.page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Glyph(g) if g.source_char() == c => Some(g.cell()),
+            Flat::Glyph(g) if g.source_char() == c => Some(g.cell()),
             _ => None,
         })
         .collect();
@@ -172,12 +172,10 @@ fn glyph(layout: &PageLayout, c: char) -> Rect {
 }
 
 fn images(layout: &PageLayout) -> Vec<Rect> {
-    layout
-        .page
-        .items()
-        .iter()
+    flat(&layout.page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Image(i) => Some(i.rect()),
+            Flat::Image(i) => Some(i.rect()),
             _ => None,
         })
         .collect()
@@ -228,7 +226,7 @@ fn a_page_that_only_shows_one_image_is_placed_as_that_image() {
     ];
     for (name, body) in cases {
         let layout = typeset("", &body);
-        assert_eq!(layout.page.items().len(), 1, "{name}");
+        assert_eq!(flat(&layout.page).len(), 1, "{name}");
         assert_eq!(images(&layout), [WHOLE], "{name}");
     }
 }
@@ -249,8 +247,8 @@ fn the_text_of_an_svg_page_is_drawn_as_part_of_the_picture() {
     let layout = typeset("", body);
     assert_eq!(images(&layout).len(), 1);
     // resvg が描いた 1 枚になる（元の PNG の参照は残らない）。
-    let Some(image) = layout.page.items().iter().find_map(|item| match item {
-        DisplayItem::Image(image) => Some(image),
+    let Some(image) = flat(&layout.page).into_iter().find_map(|item| match item {
+        Flat::Image(image) => Some(image),
         _ => None,
     }) else {
         panic!("an image");
@@ -318,19 +316,17 @@ fn reading_colors_and_forced_writing_mode_do_not_change_the_page() {
         s.override_css_color = true;
         s.writing_mode = Some(WritingMode::Vertical);
     });
-    let glyphs: Vec<_> = layout
-        .page
-        .items()
-        .iter()
+    let glyphs: Vec<_> = flat(&layout.page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Glyph(g) => Some(g),
+            Flat::Glyph(g) => Some(g),
             _ => None,
         })
         .collect();
     assert_eq!(glyphs[0].color(), Color::rgb(255, 0, 0));
     assert_eq!(glyph(&layout, 'あ').y, glyph(&layout, 'い').y);
     assert_eq!(layout.page.background(), None);
-    assert_eq!(layout.page.items().len(), 3, "white ground and two glyphs");
+    assert_eq!(flat(&layout.page).len(), 3, "white ground and two glyphs");
 }
 
 /// 本の地の色は、ページ全体の背景でなく、紙の大きさの矩形になる。
@@ -352,7 +348,7 @@ fn the_book_background_covers_only_the_paper() {
         .unwrap()
         .unwrap();
     assert_eq!(layout.page.background(), None);
-    let DisplayItem::Rect(ground) = &layout.page.items()[0] else {
+    let Flat::Rect(ground) = flat(&layout.page)[0] else {
         panic!("the ground is painted first");
     };
     assert_eq!(ground.color(), Color::rgb(0, 0, 0));
@@ -365,7 +361,7 @@ fn what_leaves_the_paper_is_clipped() {
     let body = "<p>いろはにほへと</p>".repeat(80);
     let layout = typeset("<style>body,p{margin:0}</style>", &body);
     let mut outside = 0;
-    for item in layout.page.items() {
+    for item in flat(&layout.page) {
         let r = item.bounds();
         let clipped = matches!(
             item.effects().clip,
@@ -418,12 +414,10 @@ fn lines_without_a_line_height_are_not_spread_out() {
 fn an_svg_of_images_keeps_the_original_images() {
     let body = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 800 1200" width="800" height="1200"><image width="800" height="600" xlink:href="q.png"/><g transform="translate(0,600)"><image width="800" height="600" xlink:href="q.png"/></g></svg>"#;
     let layout = typeset("<style>body{margin:0}</style>", body);
-    let placed: Vec<_> = layout
-        .page
-        .items()
-        .iter()
+    let placed: Vec<_> = flat(&layout.page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Image(i) => Some((i.rect(), i.href(), i.image().width())),
+            Flat::Image(i) => Some((i.rect(), i.href(), i.image().width())),
             _ => None,
         })
         .collect();
@@ -451,12 +445,10 @@ fn an_svg_of_images_is_opened_from_the_base_of_the_chapter() {
     // 本文の字があるので、画像だけのページではなく、字を組むページになる。
     let body = format!("{body}<p>あ</p>");
     let layout = typeset(r#"<base href="sub/"/><style>body{margin:0}</style>"#, &body);
-    let placed: Vec<_> = layout
-        .page
-        .items()
-        .iter()
+    let placed: Vec<_> = flat(&layout.page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Image(i) => Some((i.href(), i.image().width())),
+            Flat::Image(i) => Some((i.href(), i.image().width())),
             _ => None,
         })
         .collect();
@@ -513,7 +505,7 @@ fn flow_past_the_paper_is_not_built() {
     );
     let layout = typeset("", &body);
     assert!(images(&layout).len() <= 2, "{}", images(&layout).len());
-    assert!(layout.page.items().len() <= 3);
+    assert!(flat(&layout.page).len() <= 3);
 }
 
 /// flex の寄せは、紙の長さに対して解く。
@@ -537,33 +529,27 @@ fn text_pushed_off_the_paper_leaves_the_image_in_place() {
         r#"<style>body{margin:0}img{display:block}p{position:absolute;left:-9999px}</style>"#;
     let layout = typeset(head, r#"<img src="p.png"/><p>よみ</p>"#);
     assert_eq!(images(&layout), [WHOLE]);
-    assert!(layout
-        .page
-        .items()
-        .iter()
-        .all(|item| !matches!(item, DisplayItem::Glyph(_))));
+    assert!(flat(&layout.page)
+        .into_iter()
+        .all(|item| !matches!(item, Flat::Glyph(_))));
 }
 
 /// 本が地の色を書かないページは、白い紙になる。`html` の色は `body` より先に使う。
 #[test]
 fn the_paper_is_white_unless_the_book_says_otherwise() {
     let ground = |head: &str| {
-        typeset(head, "<p>あ</p>")
-            .page
-            .items()
-            .iter()
+        flat(&typeset(head, "<p>あ</p>").page)
+            .into_iter()
             .find_map(|item| match item {
-                DisplayItem::Rect(r) if r.rect() == WHOLE => Some(r.color()),
+                Flat::Rect(r) if r.rect() == WHOLE => Some(r.color()),
                 _ => None,
             })
     };
     assert_eq!(ground(""), Some(Color::WHITE));
     let only_body = typeset("<style>body{background:#00ff00}</style>", "");
-    assert!(only_body
-        .page
-        .items()
-        .iter()
-        .any(|item| matches!(item, DisplayItem::Rect(r) if r.color() == Color::rgb(0, 255, 0))));
+    assert!(flat(&only_body.page)
+        .into_iter()
+        .any(|item| matches!(item, Flat::Rect(r) if r.color() == Color::rgb(0, 255, 0))));
     let both = "<style>html{background:#ff0000}body{background:#0000ff}</style>";
     assert_eq!(ground(both), Some(Color::rgb(255, 0, 0)));
 }
@@ -617,11 +603,11 @@ fn a_page_with_drawn_shapes_is_typeset() {
         r#"<foreignObject width="10" height="10"/>"#,
     ] {
         let layout = typeset("", &svg(inner));
-        let items = layout.page.items();
+        let items = flat(&layout.page);
         assert!(items.len() > 1, "{inner}: {}", items.len());
     }
     let hidden = r#"<defs><rect width="10" height="10"/></defs>"#;
-    assert_eq!(typeset("", &svg(hidden)).page.items().len(), 1);
+    assert_eq!(flat(&typeset("", &svg(hidden)).page).len(), 1);
 }
 
 /// 紙の版面と流し込みは UA の既定が違うので、片方で解析した CSS をもう片方が使わない。
@@ -650,8 +636,8 @@ fn a_typeset_page_does_not_change_how_the_chapter_flows() {
             .layout_chapter_scroll(0, &settings, hayate_kumihan::ScrollMode::Flow)
             .unwrap()
             .page;
-        page.items()
-            .iter()
+        flat(&page)
+            .into_iter()
             .map(|item| item.bounds())
             .collect::<Vec<_>>()
     };
@@ -806,12 +792,10 @@ fn a_spread_of_two_text_pages_keeps_each_page_on_its_own_paper() {
         .collect();
     assert_eq!(chapters, [(0, false), (1, true)]);
     // 紙の白と、本が塗った箱は、どれも自分の紙の中にある。
-    let rects: Vec<_> = layout
-        .page
-        .items()
-        .iter()
+    let rects: Vec<_> = flat(&layout.page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Rect(r) => Some((r.rect(), r.color())),
+            Flat::Rect(r) => Some((r.rect(), r.color())),
             _ => None,
         })
         .collect();
@@ -855,12 +839,10 @@ fn the_color_scheme_reaches_the_sheet_and_the_reflowable_first_page() {
             .fixed_layout_single_page_typeset(index, PAGE_W, PAGE_H, &settings)
             .unwrap()
             .expect("a page");
-        let colors: Vec<Color> = layout
-            .page
-            .items()
-            .iter()
+        let colors: Vec<Color> = flat(&layout.page)
+            .into_iter()
             .filter_map(|item| match item {
-                DisplayItem::Glyph(run) => Some(run.color()),
+                Flat::Glyph(run) => Some(run.color()),
                 _ => None,
             })
             .collect();
@@ -895,7 +877,7 @@ fn a_reflowable_item_of_a_mixed_book_is_a_chapter() {
         .unwrap()
         .expect("page 1");
     // 1 枚目は出る。項目が流し込みであることはアプリから見分けられ、章は全部組める。
-    assert!(!layout.page.items().is_empty());
+    assert!(!flat(&layout.page).is_empty());
     assert!(!session.book().fixed_layout_pages()[0].is_reflowable());
     let fixed = &session.book().fixed_layout_pages()[1];
     assert!(fixed.is_reflowable());
@@ -916,12 +898,10 @@ fn lines_in_cells_and_flex_items_follow_the_line_height() {
         format!(r#"<div style="display:grid"><div>{text}</div></div>"#),
     ] {
         let layout = typeset(head, &body);
-        let mut tops: Vec<f32> = layout
-            .page
-            .items()
-            .iter()
+        let mut tops: Vec<f32> = flat(&layout.page)
+            .into_iter()
             .filter_map(|item| match item {
-                DisplayItem::Glyph(g) => Some(g.cell().y),
+                Flat::Glyph(g) => Some(g.cell().y),
                 _ => None,
             })
             .collect();
@@ -939,12 +919,10 @@ fn what_a_transform_moves_off_the_paper_is_clipped() {
     let head = "<style>body,div{margin:0;padding:0}</style>";
     let letter = |shift: &str| {
         let body = format!(r#"<div style="transform:translate({shift},0)">あ</div>"#);
-        typeset(head, &body)
-            .page
-            .items()
-            .iter()
+        flat(&typeset(head, &body).page)
+            .into_iter()
             .filter_map(|item| match item {
-                DisplayItem::Glyph(_) => Some(matches!(
+                Flat::Glyph(_) => Some(matches!(
                     item.effects().clip,
                     Some(ClipPath::PageRect { .. })
                 )),
@@ -1106,12 +1084,10 @@ fn a_display_formula_wider_than_the_sheet_is_shrunk_onto_it() {
         "2".repeat(100)
     );
     let layout = typeset("", &format!("<p>あ</p>{formula}<p>い</p>"));
-    let cells: Vec<Rect> = layout
-        .page
-        .items()
-        .iter()
+    let cells: Vec<Rect> = flat(&layout.page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Glyph(g) if g.source_char() == '2' => Some(g.cell()),
+            Flat::Glyph(g) if g.source_char() == '2' => Some(g.cell()),
             _ => None,
         })
         .collect();
@@ -1159,8 +1135,8 @@ fn background_positions_read_lengths_and_edge_offsets() {
 #[test]
 fn gradient_and_clip_centers_read_lengths() {
     let center = |layout: &PageLayout| {
-        layout.page.items().iter().find_map(|item| match item {
-            DisplayItem::Rect(r) => r.effects().gradient.as_ref().map(|g| g.kind),
+        flat(&layout.page).into_iter().find_map(|item| match item {
+            Flat::Rect(r) => r.effects().gradient.as_ref().map(|g| g.kind),
             _ => None,
         })
     };
@@ -1178,12 +1154,10 @@ fn gradient_and_clip_centers_read_lengths() {
     assert_eq!((cx, cy), (0.75, 0.75));
     let clip = |shape: &str| {
         let layout = positioned_box(&format!("background:#000;clip-path:{shape}"));
-        layout
-            .page
-            .items()
-            .iter()
+        flat(&layout.page)
+            .into_iter()
             .find_map(|item| match item {
-                DisplayItem::Rect(r) => r.effects().clip.clone(),
+                Flat::Rect(r) => r.effects().clip.clone(),
                 _ => None,
             })
             .expect("a clip")
@@ -1212,12 +1186,10 @@ fn transform_origins_read_lengths() {
                 r#"<div style="position:absolute;left:0;top:0;width:400px;height:200px;background:#000;transform:scale(0.5);transform-origin:{origin}">口</div>"#
             ),
         );
-        layout
-            .page
-            .items()
-            .iter()
+        flat(&layout.page)
+            .into_iter()
             .find_map(|item| match item {
-                DisplayItem::Rect(r) if r.rect().width == 400.0 => r.effects().transform,
+                Flat::Rect(r) if r.rect().width == 400.0 => r.effects().transform,
                 _ => None,
             })
             .expect("a transform")
@@ -1257,12 +1229,10 @@ fn object_positions_read_lengths() {
 #[test]
 fn a_transform_on_the_body_or_the_root_scales_the_whole_sheet() {
     let corner = |layout: &PageLayout, c: char| -> (f32, f32) {
-        layout
-            .page
-            .items()
-            .iter()
+        flat(&layout.page)
+            .into_iter()
             .find_map(|item| match item {
-                DisplayItem::Glyph(g) if g.source_char() == c => {
+                Flat::Glyph(g) if g.source_char() == c => {
                     let cell = g.cell();
                     let at = g.effects().transform.map_or((0.0, 0.0), |m| {
                         let p = m.apply((0.0, 0.0));
@@ -1334,11 +1304,9 @@ fn an_absolute_box_on_a_vertical_page_keeps_its_own_margin() {
 fn a_box_in_a_scaled_wrapper_is_placed_from_the_wrapper() {
     let body = r#"<div style="position:relative;width:16000px;height:24000px;transform:scale(0.05);transform-origin:0 0"><p style="position:absolute;left:2000px;top:4000px;margin:0;font-size:320px;line-height:320px">あ</p></div>"#;
     let layout = typeset("<style>body{margin:0}</style>", body);
-    let item = layout
-        .page
-        .items()
-        .iter()
-        .find(|item| matches!(item, DisplayItem::Glyph(_)))
+    let item = flat(&layout.page)
+        .into_iter()
+        .find(|item| matches!(item, Flat::Glyph(_)))
         .expect("a glyph");
     let cell = item.bounds();
     let moved = item.effects().transform.expect("scaled").apply((0.0, 0.0));
@@ -1385,8 +1353,8 @@ fn a_box_in_a_centred_wrapper_is_placed_from_the_wrapper() {
 fn a_box_in_a_faded_wrapper_is_faded() {
     let body = r#"<div style="position:absolute;left:0;top:0;width:400px;height:600px;opacity:0"><p style="position:absolute;left:10px;top:20px;margin:0">あ</p></div>"#;
     let layout = typeset("<style>body{margin:0}</style>", body);
-    let alpha = layout.page.items().iter().find_map(|item| match item {
-        DisplayItem::Glyph(g) => Some(g.color().a),
+    let alpha = flat(&layout.page).into_iter().find_map(|item| match item {
+        Flat::Glyph(g) => Some(g.color().a),
         _ => None,
     });
     assert_eq!(alpha, Some(0));
@@ -1394,12 +1362,10 @@ fn a_box_in_a_faded_wrapper_is_faded() {
 
 /// 塗りの矩形と、その色。紙の地の色は除く。
 fn fills(layout: &PageLayout) -> Vec<(Rect, Color)> {
-    layout
-        .page
-        .items()
-        .iter()
+    flat(&layout.page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Rect(r) if r.color() != Color::WHITE => Some((r.rect(), r.color())),
+            Flat::Rect(r) if r.color() != Color::WHITE => Some((r.rect(), r.color())),
             _ => None,
         })
         .collect()
@@ -1570,15 +1536,13 @@ fn a_child_stays_inside_the_stacking_order_of_its_wrapper() {
             r#"<div style="{board};{context};background:red"><p style="{at};z-index:100">あ</p><p style="{at};z-index:50">い</p></div><div style="{board};z-index:2;background:blue"></div>"#
         );
         let layout = typeset("<style>body{margin:0}</style>", &body);
-        let order: Vec<char> = layout
-            .page
-            .items()
-            .iter()
+        let order: Vec<char> = flat(&layout.page)
+            .into_iter()
             .filter_map(|item| match item {
-                DisplayItem::Glyph(g) => Some(g.source_char()),
+                Flat::Glyph(g) => Some(g.source_char()),
                 // 包みの `opacity` は色の不透明度に掛かるので、色味だけを見る。
-                DisplayItem::Rect(r) if (r.color().r, r.color().b) == (255, 0) => Some('R'),
-                DisplayItem::Rect(r) if (r.color().r, r.color().b) == (0, 255) => Some('B'),
+                Flat::Rect(r) if (r.color().r, r.color().b) == (255, 0) => Some('R'),
+                Flat::Rect(r) if (r.color().r, r.color().b) == (0, 255) => Some('B'),
                 _ => None,
             })
             .collect();
@@ -1631,14 +1595,12 @@ fn each_page_of_a_spread_keeps_its_own_direction_for_hit_testing() {
 /// 描く順。字はその字、赤・緑・青の矩形は `R`・`G`・`B`。
 fn painted(body: &str) -> String {
     let layout = typeset("<style>body,p{margin:0}</style>", body);
-    layout
-        .page
-        .items()
-        .iter()
+    flat(&layout.page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Glyph(g) => Some(g.source_char()),
+            Flat::Glyph(g) => Some(g.source_char()),
             // `opacity` は色の不透明度に掛かるので、色味だけを見る。
-            DisplayItem::Rect(r) => match (r.color().r, r.color().g, r.color().b) {
+            Flat::Rect(r) => match (r.color().r, r.color().g, r.color().b) {
                 (255, 0, 0) => Some('R'),
                 (0, 255, 0) => Some('G'),
                 (0, 0, 255) => Some('B'),
@@ -1814,11 +1776,9 @@ fn a_break_at_the_end_of_an_inline_box_stays_in_the_box() {
 fn a_link_between_reordered_boxes_keeps_its_glyph() {
     let body = r##"<p style="position:absolute;left:100px;top:100px;z-index:2;background:#f00">あ</p><p><a href="#x">リ</a></p><p style="position:absolute;left:100px;top:300px;z-index:1;background:#00f;transform:translate(300px,0)">いうえお</p>"##;
     let layout = typeset("<style>body,p{margin:0}</style>", body);
-    let item = layout
-        .page
-        .items()
-        .iter()
-        .find(|item| matches!(item, DisplayItem::Glyph(g) if g.source_char() == 'リ'))
+    let item = flat(&layout.page)
+        .into_iter()
+        .find(|item| matches!(item, Flat::Glyph(g) if g.source_char() == 'リ'))
         .expect("the link text");
     let at = item
         .effects()
@@ -1875,11 +1835,10 @@ fn a_single_typeset_page_has_one_range() {
     let layout = typeset("", "<p>あい</p>");
     let page = &layout.page;
     assert_eq!(page.ranges(), [page.range()]);
-    let g = page
-        .items()
-        .iter()
+    let g = flat(page)
+        .into_iter()
         .find_map(|item| match item {
-            DisplayItem::Glyph(g) => Some(g),
+            Flat::Glyph(g) => Some(g),
             _ => None,
         })
         .expect("a glyph");
@@ -2061,8 +2020,8 @@ fn an_image_in_a_table_cell_keeps_its_declared_size_on_paper() {
             "{image:?}"
         );
         // 次の行の字は、画像の下か、次のページに移る。
-        for item in layout.page.items() {
-            if let DisplayItem::Glyph(g) = item {
+        for item in flat(&layout.page) {
+            if let Flat::Glyph(g) = item {
                 if g.source_char() == 'あ' {
                     assert!(
                         g.cell().y >= image.y + image.height - 2.0,
@@ -2410,9 +2369,11 @@ fn a_reflowable_item_on_its_own_paper_keeps_the_range_of_its_chapter() {
     let drawn = layout
         .page
         .items()
-        .iter()
-        .filter(|item| matches!(item, DisplayItem::Glyph(_)))
-        .count();
+        .map(|item| match item {
+            Item::Glyphs(run) => run.glyphs().len(),
+            _ => 0,
+        })
+        .sum::<usize>();
     assert!(
         drawn > 0 && drawn < 2000,
         "only the first page is set: {drawn}"

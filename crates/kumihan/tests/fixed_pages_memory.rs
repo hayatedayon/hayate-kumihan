@@ -3,11 +3,13 @@
 //! ファイルのテストは 1 つだけにする。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hayate_kumihan::{formats::Format, DisplayItem, Engine, LayoutSettings, OpenOptions};
+use hayate_kumihan::{formats::Format, Engine, LayoutSettings, OpenOptions};
 
 // The library itself gains no `unsafe`: this allocator only counts, and only in this test binary.
 /// 確保の回数と、確保したバイト数の合計を数える割り当て器。
@@ -86,11 +88,9 @@ fn measure(body: &str, chars: usize) -> (usize, usize) {
         CALLS.load(Ordering::Relaxed) - calls,
         BYTES.load(Ordering::Relaxed) - bytes,
     );
-    let glyphs = layout
-        .page
-        .items()
-        .iter()
-        .filter(|item| matches!(item, DisplayItem::Glyph(_)))
+    let glyphs = flat(&layout.page)
+        .into_iter()
+        .filter(|item| matches!(item, Flat::Glyph(_)))
         .count();
     assert_eq!(glyphs, chars, "every character is shown");
     out

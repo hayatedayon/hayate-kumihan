@@ -3,11 +3,11 @@
 #![cfg(feature = "epub")]
 
 mod common;
+mod items;
 
 use common::{epub_bytes, png_gray1, xhtml, EpubItem};
-use hayate_kumihan::{
-    formats::Format, DisplayItem, Engine, GlyphPlacement, LayoutSettings, OpenOptions, Page,
-};
+use hayate_kumihan::{formats::Format, Engine, Glyph, LayoutSettings, OpenOptions, Page};
+use items::flat;
 
 const FONT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -60,11 +60,8 @@ fn lay(body: &str, vertical: bool) -> Vec<Page> {
     session.layout(&settings).unwrap().pages
 }
 
-fn glyphs(page: &Page) -> impl Iterator<Item = &GlyphPlacement> {
-    page.items().iter().filter_map(|i| match i {
-        DisplayItem::Glyph(g) => Some(g),
-        _ => None,
-    })
+fn glyphs(page: &Page) -> impl Iterator<Item = Glyph<'_>> {
+    flat(page).into_iter().filter_map(|item| item.glyph())
 }
 
 /// 行（縦組みは列）ごとの字。空白は落とす。

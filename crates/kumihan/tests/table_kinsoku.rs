@@ -1,11 +1,13 @@
 //! 表の狭い列や段組みの段でも、行頭に置けない約物と行末に置けない括弧は、隣へ重ならない。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::flat;
 mod common;
 
 use common::{epub_bytes, xhtml, EpubItem};
 use hayate_kumihan::{
-    formats::Format, DisplayItem, Engine, GlyphPlacement, LayoutSettings, OpenOptions, WritingMode,
+    formats::Format, Engine, Glyph, LayoutSettings, OpenOptions, Page, WritingMode,
 };
 
 const FONT: &str = concat!(
@@ -13,8 +15,8 @@ const FONT: &str = concat!(
     "/tests/fonts/HayateTestSerif.ttf"
 );
 
-/// 本文を `css` を付けて組み、最初のページの字形を返す。
-fn glyphs_of(body: &str, css: &str, width: f32, vertical: bool) -> Vec<GlyphPlacement> {
+/// 本文を `css` を付けて組み、最初のページを返す。
+fn page_of(body: &str, css: &str, width: f32, vertical: bool) -> Page {
     let head = format!("<style>{css}</style>");
     let item = |id, href, media| EpubItem { id, href, media };
     let bytes = epub_bytes(
@@ -43,25 +45,22 @@ fn glyphs_of(body: &str, css: &str, width: f32, vertical: bool) -> Vec<GlyphPlac
         WritingMode::Horizontal
     });
     let mut session = engine.session(book).unwrap();
-    session.layout(&settings).unwrap().pages[0]
-        .items()
-        .iter()
-        .filter_map(|i| match i {
-            DisplayItem::Glyph(g) => Some(g.clone()),
-            _ => None,
-        })
-        .collect()
+    session.layout(&settings).unwrap().pages.remove(0)
+}
+
+fn glyphs(page: &Page) -> Vec<Glyph<'_>> {
+    flat(page).into_iter().filter_map(|i| i.glyph()).collect()
 }
 
 /// 長い列と短い列を並べた表。
-fn table(width: f32, td: &str, vertical: bool) -> Vec<GlyphPlacement> {
+fn table(width: f32, td: &str, vertical: bool) -> Page {
     let long = "これは長い説明の文章で、幅の多くを取る列になります。".repeat(2);
     let row: String = std::iter::once(long.as_str())
         .chain(["い。", "「ろ」", "は、に。", "ほへと！"])
         .map(|c| format!("<td>{c}</td>"))
         .collect();
     let css = format!("table{{width:100%;border-collapse:collapse}} td{{{td}}}");
-    glyphs_of(
+    page_of(
         &format!("<table><tr>{row}</tr></table>"),
         &css,
         width,
@@ -69,7 +68,7 @@ fn table(width: f32, td: &str, vertical: bool) -> Vec<GlyphPlacement> {
     )
 }
 
-fn assert_no_overlap(glyphs: &[GlyphPlacement], case: &str) {
+fn assert_no_overlap(glyphs: &[Glyph<'_>], case: &str) {
     let overlap = |x: f32, w: f32, y: f32, v: f32| (x + w).min(y + v) - x.max(y);
     for (i, a) in glyphs.iter().enumerate() {
         for b in &glyphs[i + 1..] {
@@ -86,7 +85,7 @@ fn assert_no_overlap(glyphs: &[GlyphPlacement], case: &str) {
 }
 
 /// 約物と括弧が、前後の字と同じ行（横組みは同じ y、縦組みは同じ x）にある。
-fn assert_pairs_together(glyphs: &[GlyphPlacement], vertical: bool, case: &str) {
+fn assert_pairs_together(glyphs: &[Glyph<'_>], vertical: bool, case: &str) {
     for pair in ["い。", "「ろ", "ろ」", "は、", "と！"] {
         let [first, second] = <[char; 2]>::try_from(pair.chars().collect::<Vec<_>>()).unwrap();
         assert!(
@@ -109,7 +108,8 @@ fn assert_pairs_together(glyphs: &[GlyphPlacement], vertical: bool, case: &str) 
 fn punctuation_stays_inside_a_narrow_column() {
     for width in (300..640).step_by(20) {
         for padding in [0, 5] {
-            let glyphs = table(width as f32, &format!("padding:{padding}px"), false);
+            let page = table(width as f32, &format!("padding:{padding}px"), false);
+            let glyphs = glyphs(&page);
             let case = format!("width {width} padding {padding}");
             assert_no_overlap(&glyphs, &case);
             assert_pairs_together(&glyphs, false, &case);
@@ -120,7 +120,8 @@ fn punctuation_stays_inside_a_narrow_column() {
 #[test]
 fn punctuation_stays_inside_a_vertical_table_cell() {
     for width in (300..640).step_by(20) {
-        let glyphs = table(width as f32, "padding:0", true);
+        let page = table(width as f32, "padding:0", true);
+        let glyphs = glyphs(&page);
         let case = format!("width {width}");
         assert_no_overlap(&glyphs, &case);
         assert_pairs_together(&glyphs, true, &case);
@@ -130,11 +131,12 @@ fn punctuation_stays_inside_a_vertical_table_cell() {
 #[test]
 fn a_hanging_cell_keeps_punctuation_with_the_letter() {
     for width in (300..640).step_by(20) {
-        let glyphs = table(
+        let page = table(
             width as f32,
             "padding:0;hanging-punctuation:allow-end",
             false,
         );
+        let glyphs = glyphs(&page);
         assert_pairs_together(&glyphs, false, &format!("width {width}"));
     }
 }
@@ -147,7 +149,8 @@ fn punctuation_does_not_reach_the_next_column_without_a_gap() {
     );
     let css = "div{column-count:3;column-gap:0;margin:0}";
     for width in (300..640).step_by(20) {
-        let glyphs = glyphs_of(&body, css, width as f32, false);
+        let page = page_of(&body, css, width as f32, false);
+        let glyphs = glyphs(&page);
         assert_no_overlap(&glyphs, &format!("width {width}"));
     }
 }

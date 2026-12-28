@@ -10,12 +10,13 @@
 //! verify baseline list      合成の本の名前を書く
 //! ```
 
+use crate::items::{flat, Flat};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use hayate_kumihan::display::{DisplayItem, GlyphOrientation, GlyphRole, Page};
+use hayate_kumihan::display::{GlyphOrientation, GlyphRole, Page};
 use hayate_kumihan::{BookSession, Engine, LayoutSettings, OpenOptions};
 
 use crate::synth::{cases, Case, TEST_FONT};
@@ -37,20 +38,20 @@ fn short_hash(bytes: &[u8]) -> String {
 /// 1 ページの要約。先頭は `P` の行（ページの範囲・項目数・全体の hash）、続いて `I` の行（項目ごと）。
 /// 数は 2 桁までを読める形で書き、末尾の hash が正確さを持つ。
 pub(crate) fn describe_page(index: usize, page: &Page) -> Vec<String> {
-    let mut lines = Vec::with_capacity(page.items().len() + 1);
+    let mut lines = Vec::with_capacity(flat(page).len() + 1);
     lines.push(format!(
         "P\t{index}\tch{}\t{}..{}\titems={}\tlinks={}\t{:016x}",
         page.range().chapter_index(),
         page.range().range().start(),
         page.range().range().end(),
-        page.items().len(),
+        flat(page).len(),
         page.links().len(),
         fnv1a_64(&encode_page(page)),
     ));
-    for (k, item) in page.items().iter().enumerate() {
-        let hash = short_hash(&encode_item(item));
+    for (k, item) in flat(page).into_iter().enumerate() {
+        let hash = short_hash(&encode_item(&item));
         let line = match item {
-            DisplayItem::Glyph(g) => {
+            Flat::Glyph(g) => {
                 let cell = g.cell();
                 let mut flags = String::new();
                 match g.orientation() {
@@ -80,14 +81,14 @@ pub(crate) fn describe_page(index: usize, page: &Page) -> Vec<String> {
                     },
                 )
             }
-            DisplayItem::Rect(r) => {
+            Flat::Rect(r) => {
                 format!(
                 "I\t{index}.{k}\tR\t{:.2} {:.2} {:.2} {:.2}\t#{:02x}{:02x}{:02x}{:02x}\t#{hash}",
                 r.rect().x, r.rect().y, r.rect().width, r.rect().height, r.color().r, r.color().g, r.color().b,
                 r.color().a,
             )
             }
-            DisplayItem::Image(img) => format!(
+            Flat::Image(img) => format!(
                 "I\t{index}.{k}\tM\t{:.2} {:.2} {:.2} {:.2}\t{}x{}\t#{hash}",
                 img.rect().x,
                 img.rect().y,
@@ -96,7 +97,6 @@ pub(crate) fn describe_page(index: usize, page: &Page) -> Vec<String> {
                 img.image().width(),
                 img.image().height(),
             ),
-            _ => format!("I\t{index}.{k}\t?\t#{hash}"),
         };
         lines.push(line);
     }

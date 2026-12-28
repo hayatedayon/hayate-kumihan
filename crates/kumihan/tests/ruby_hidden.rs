@@ -3,14 +3,16 @@
 
 mod common;
 
+mod items;
 use common::{epub_bytes, xhtml, EpubItem};
 use hayate_kumihan::{
     assist::{A11yOptions, A11yRole},
     formats::Format,
     search::SearchOptions,
     speech::{RubyHandling, SpeechOptions},
-    Book, BookSession, DisplayItem, Engine, LayoutSettings, OpenOptions,
+    Book, BookSession, Engine, LayoutSettings, OpenOptions,
 };
+use items::flat;
 
 fn session(body: &str) -> (BookSession, LayoutSettings) {
     let item = |id, href, media| EpubItem { id, href, media };
@@ -175,13 +177,10 @@ fn a_reading_over_a_base_that_is_all_hidden_is_not_drawn() {
         .unwrap()
         .pages
         .remove(0);
-    let drawn: String = page
-        .items()
+    let drawn: String = flat(&page)
         .iter()
-        .filter_map(|item| match item {
-            DisplayItem::Glyph(g) => Some(g.source_char()),
-            _ => None,
-        })
+        .filter_map(|item| item.glyph())
+        .map(|g| g.source_char())
         .collect();
     assert_eq!(drawn, "前後");
 }
@@ -230,12 +229,10 @@ fn drawn(body: &str) -> String {
         .unwrap()
         .pages
         .remove(0);
-    page.items()
+    flat(&page)
         .iter()
-        .filter_map(|item| match item {
-            DisplayItem::Glyph(g) => Some(g.source_char()),
-            _ => None,
-        })
+        .filter_map(|item| item.glyph())
+        .map(|g| g.source_char())
         .collect()
 }
 

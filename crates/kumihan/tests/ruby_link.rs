@@ -1,13 +1,15 @@
 //! `ruby` の中で始まる要素が、親文字の字ごとに効くこと。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::{epub_bytes, xhtml, EpubItem};
 use hayate_kumihan::{
     display::{GlyphRole, LinkTarget},
     formats::Format,
-    Book, DisplayItem, Engine, GlyphPlacement, LayoutSettings, OpenOptions, Page,
+    Book, Engine, Glyph, LayoutSettings, OpenOptions, Page,
 };
 
 const FONT: &str = concat!(
@@ -60,14 +62,14 @@ fn lay(body: &str, vertical: bool) -> Page {
     lay_with(body, vertical, "")
 }
 
-fn glyphs(page: &Page) -> impl Iterator<Item = &GlyphPlacement> {
-    page.items().iter().filter_map(|item| match item {
-        DisplayItem::Glyph(glyph) => Some(glyph),
+fn glyphs(page: &Page) -> impl Iterator<Item = Glyph<'_>> {
+    flat(page).into_iter().filter_map(|item| match item {
+        Flat::Glyph(glyph) => Some(glyph),
         _ => None,
     })
 }
 
-fn base(page: &Page, c: char) -> &GlyphPlacement {
+fn base(page: &Page, c: char) -> Glyph<'_> {
     glyphs(page)
         .find(|g| g.role() == GlyphRole::Base && g.source_char() == c)
         .unwrap_or_else(|| panic!("no glyph {c}"))
@@ -87,9 +89,9 @@ fn link_on(page: &Page, c: char) -> Option<String> {
 /// `a` が `ruby` を囲む形とは違う。
 fn picture(page: &Page) -> String {
     let mut out = String::new();
-    for item in page.items() {
+    for item in flat(page) {
         match item {
-            DisplayItem::Glyph(g) => out.push_str(&format!(
+            Flat::Glyph(g) => out.push_str(&format!(
                 "{} {:?} {} {:?} {:?}\n",
                 g.source_char(),
                 g.cell(),
@@ -97,7 +99,7 @@ fn picture(page: &Page) -> String {
                 (g.role() == GlyphRole::Base).then(|| g.color()),
                 g.text_range(),
             )),
-            DisplayItem::Rect(r) => out.push_str(&format!("{:?} {:?}\n", r.rect(), r.color())),
+            Flat::Rect(r) => out.push_str(&format!("{:?} {:?}\n", r.rect(), r.color())),
             _ => out.push_str("other\n"),
         }
     }

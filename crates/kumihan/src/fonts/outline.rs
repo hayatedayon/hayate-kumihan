@@ -6,7 +6,7 @@ use swash::zeno::Command;
 
 use super::paint::{has_color_layers, plain_outline, PaintKey};
 use super::{drawn_weight, render_font, FontState, Fonts, GlyphError};
-use crate::display::{GlyphPlacement, Point, Rect};
+use crate::display::{Glyph, GlyphPlacement, Point, Rect};
 
 /// 1 つの字形の輪郭の命令の上限。本物の字形は、多くても数千。
 const MAX_OUTLINE_COMMANDS: usize = 65_536;
@@ -35,7 +35,7 @@ pub enum PathCommand {
 /// The outline of a glyph, from [`Fonts::glyph_outline`]: the path to fill
 /// with the nonzero rule, in ems. It does not depend on the font size, so one
 /// outline serves every size of the glyph. Where it goes on the page, and at
-/// what size, is [`GlyphPlacement::outline_transform`].
+/// what size, is [`Glyph::outline_transform`].
 #[derive(Debug, Clone)]
 pub struct GlyphOutline {
     commands: Arc<[PathCommand]>,
@@ -220,7 +220,7 @@ impl Fonts {
     /// The outline of a glyph in ems, for a renderer that draws vectors (a PDF
     /// writer, a GPU, a printer) instead of the pixels of
     /// [`Fonts::glyph_image`]. Put it on the page with
-    /// [`GlyphPlacement::outline_transform`], which also scales it to the font
+    /// [`Glyph::outline_transform`], which also scales it to the font
     /// size.
     ///
     /// The outline is not hinted, and has the weight of the glyph and the slant
@@ -229,11 +229,11 @@ impl Fonts {
     /// or place, so a PDF writer can define it once for all the places with the
     /// same values. It is not remembered inside: every call makes it again.
     ///
-    /// Fill it with the [color](GlyphPlacement::color) of the glyph and the
+    /// Fill it with the [color](Glyph::color) of the glyph and the
     /// nonzero rule. Shadows, underlines and the other
-    /// [effects](GlyphPlacement::effects) are not part of it: draw them
+    /// [effects](Glyph::effects) are not part of it: draw them
     /// yourself. For a [stroke](crate::DisplayEffects::stroke), place the path
-    /// with [`GlyphPlacement::outline_transform`] and then draw a line of
+    /// with [`Glyph::outline_transform`] and then draw a line of
     /// [`TextStroke::width`](crate::TextStroke::width) along it with round
     /// joins (if the line is drawn before the transform is applied, its width
     /// is `width / font_size`), over the fill or under it as
@@ -244,8 +244,7 @@ impl Fonts {
     /// Returns `Ok(None)` when there is nothing to draw (a space).
     ///
     /// ```
-    /// use hayate_kumihan::display::DisplayItem;
-    /// use hayate_kumihan::{Book, Engine, LayoutSettings, PathCommand};
+    /// use hayate_kumihan::{Book, Engine, Item, LayoutSettings, PathCommand};
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let mut engine = Engine::new();
@@ -255,10 +254,11 @@ impl Fonts {
     /// # )))?;
     /// let book = Book::from_html("<p>永い</p>", "title")?;
     /// let pages = engine.session(&book)?.layout(&LayoutSettings::default())?.pages;
-    /// for item in pages[0].items() {
-    ///     let DisplayItem::Glyph(glyph) = item else {
-    ///         continue;
-    ///     };
+    /// let runs = pages[0].items().filter_map(|item| match item {
+    ///     Item::Glyphs(run) => Some(run),
+    ///     _ => None,
+    /// });
+    /// for glyph in runs.flat_map(|run| run.glyphs()) {
     ///     let Some(outline) = engine.fonts().glyph_outline(glyph)? else {
     ///         continue;
     ///     };
@@ -286,10 +286,8 @@ impl Fonts {
     /// [`GlyphError::UnknownFont`] when the font is not in these `Fonts`,
     /// [`GlyphError::TooLarge`] when the path has more than 65,536 steps, and
     /// [`GlyphError::Failed`] when the font could not give the outline.
-    pub fn glyph_outline(
-        &self,
-        glyph: &GlyphPlacement,
-    ) -> Result<Option<GlyphOutline>, GlyphError> {
+    pub fn glyph_outline(&self, glyph: Glyph<'_>) -> Result<Option<GlyphOutline>, GlyphError> {
+        let glyph = glyph.placement();
         // 本が選んだ字形の番号と太さを字体のコードに渡すので、パニックは字形の失敗にする。
         crate::book::guarded(
             || Err(GlyphError::Failed),
@@ -357,7 +355,7 @@ mod tests {
             .pages;
         let glyphs = pages
             .iter()
-            .flat_map(|page| page.items())
+            .flat_map(|page| page.items.iter())
             .filter_map(|item| match item {
                 DisplayItem::Glyph(g) => Some(g.clone()),
                 _ => None,
@@ -402,8 +400,14 @@ mod tests {
 
     /// 画像の墨の箱と、輪郭の箱が 0.3 以内で重なるか。
     fn assert_same_box(fonts: &Fonts, glyph: &GlyphPlacement) {
-        let image = fonts.glyph_image(glyph, 8.0).unwrap().expect("an image");
-        let outline = fonts.glyph_outline(glyph).unwrap().expect("an outline");
+        let image = fonts
+            .glyph_image(crate::Glyph::new(glyph), 8.0)
+            .unwrap()
+            .expect("an image");
+        let outline = fonts
+            .glyph_outline(crate::Glyph::new(glyph))
+            .unwrap()
+            .expect("an outline");
         let (image, outline) = (image_box(glyph, &image), outline_box(glyph, &outline));
         for (a, b) in image.iter().zip(outline) {
             assert!((a - b).abs() < 0.3, "{:?}: {image:?} {outline:?}", glyph.ch);
@@ -443,10 +447,13 @@ mod tests {
             let (engine, glyphs) = glyphs(SERIF, &html);
             let fonts = engine.fonts();
             for glyph in &glyphs {
-                let Some(outline) = fonts.glyph_outline(glyph).unwrap() else {
+                let Some(outline) = fonts.glyph_outline(crate::Glyph::new(glyph)).unwrap() else {
                     continue;
                 };
-                let image = fonts.glyph_image(glyph, 1.0).unwrap().expect("an image");
+                let image = fonts
+                    .glyph_image(crate::Glyph::new(glyph), 1.0)
+                    .unwrap()
+                    .expect("an image");
                 let place = glyph.outline_transform(&outline);
                 for command in outline.commands() {
                     let end = match *command {
@@ -489,8 +496,17 @@ mod tests {
             let (engine, glyphs) = glyphs(SERIF, &html);
             let fonts = engine.fonts();
             for glyph in &glyphs {
-                if fonts.glyph_outline(glyph).unwrap().is_none() {
-                    assert_eq!(fonts.glyph_image(glyph, 8.0), Ok(None), "{:?}", glyph.ch);
+                if fonts
+                    .glyph_outline(crate::Glyph::new(glyph))
+                    .unwrap()
+                    .is_none()
+                {
+                    assert_eq!(
+                        fonts.glyph_image(crate::Glyph::new(glyph), 8.0),
+                        Ok(None),
+                        "{:?}",
+                        glyph.ch
+                    );
                     continue;
                 }
                 sideways += usize::from(glyph.rotate_cw());
@@ -523,11 +539,19 @@ mod tests {
     #[test]
     fn one_outline_serves_every_size() {
         let (engine, glyphs) = glyphs(SERIF, "<p>永</p>");
-        let outline = engine.fonts().glyph_outline(&glyphs[0]).unwrap().unwrap();
+        let outline = engine
+            .fonts()
+            .glyph_outline(crate::Glyph::new(&glyphs[0]))
+            .unwrap()
+            .unwrap();
         for size in [1.0, 1.0e6] {
             let mut other = glyphs[0].clone();
             other.font_size = size;
-            let same = engine.fonts().glyph_outline(&other).unwrap().unwrap();
+            let same = engine
+                .fonts()
+                .glyph_outline(crate::Glyph::new(&other))
+                .unwrap()
+                .unwrap();
             assert_eq!(same, outline);
         }
         let ink = outline.bounds();
@@ -540,7 +564,15 @@ mod tests {
             let (engine, glyphs) = glyphs(font, "<p>\u{1F600}a</p>");
             let results: Vec<_> = glyphs
                 .iter()
-                .map(|g| (g.ch, engine.fonts().glyph_outline(g).map(|o| o.is_some())))
+                .map(|g| {
+                    (
+                        g.ch,
+                        engine
+                            .fonts()
+                            .glyph_outline(crate::Glyph::new(g))
+                            .map(|o| o.is_some()),
+                    )
+                })
                 .collect();
             assert!(
                 results
@@ -557,14 +589,20 @@ mod tests {
         let (engine, glyphs) = glyphs(SERIF, "<p>a b</p>");
         let fonts = engine.fonts();
         let space = glyphs.iter().find(|g| g.ch == ' ').expect("a space");
-        assert_eq!(fonts.glyph_outline(space), Ok(None));
+        assert_eq!(fonts.glyph_outline(crate::Glyph::new(space)), Ok(None));
         let a = glyphs.iter().find(|g| g.ch == 'a').expect("the letter");
         let mut unknown = a.clone();
         unknown.font_id = FontId(fontdb::ID::dummy());
-        assert_eq!(fonts.glyph_outline(&unknown), Err(GlyphError::UnknownFont));
+        assert_eq!(
+            fonts.glyph_outline(crate::Glyph::new(&unknown)),
+            Err(GlyphError::UnknownFont)
+        );
         let mut past = a.clone();
         past.glyph_id = u16::MAX;
-        assert_eq!(fonts.glyph_outline(&past), Err(GlyphError::Failed));
+        assert_eq!(
+            fonts.glyph_outline(crate::Glyph::new(&past)),
+            Err(GlyphError::Failed)
+        );
     }
 
     #[test]
@@ -577,19 +615,29 @@ mod tests {
             .expect("the test font");
         let mut glyph = glyphs[0].clone();
         glyph.font_id = FontId(font.ids[0]);
-        assert!(fonts.glyph_outline(&glyph).unwrap().is_some());
+        assert!(fonts
+            .glyph_outline(crate::Glyph::new(&glyph))
+            .unwrap()
+            .is_some());
         fonts.release_book_fonts(&[key]);
-        assert_eq!(fonts.glyph_outline(&glyph), Err(GlyphError::UnknownFont));
+        assert_eq!(
+            fonts.glyph_outline(crate::Glyph::new(&glyph)),
+            Err(GlyphError::UnknownFont)
+        );
     }
 
     #[test]
     fn a_panic_in_the_font_code_fails_the_glyph() {
         let (engine, glyphs) = glyphs(SERIF, "<p>a</p>");
         crate::book::fault::arm("glyph_outline");
-        let failed = engine.fonts().glyph_outline(&glyphs[0]);
+        let failed = engine.fonts().glyph_outline(crate::Glyph::new(&glyphs[0]));
         crate::book::fault::disarm();
         assert_eq!(failed, Err(GlyphError::Failed));
-        assert!(engine.fonts().glyph_outline(&glyphs[0]).unwrap().is_some());
+        assert!(engine
+            .fonts()
+            .glyph_outline(crate::Glyph::new(&glyphs[0]))
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -599,7 +647,11 @@ mod tests {
         let draw = |weight| {
             let mut glyph = glyphs[0].clone();
             glyph.weight = crate::FontWeight(weight);
-            engine.fonts().glyph_outline(&glyph).unwrap().unwrap()
+            engine
+                .fonts()
+                .glyph_outline(crate::Glyph::new(&glyph))
+                .unwrap()
+                .unwrap()
         };
         assert_ne!(draw(100), draw(900));
     }
@@ -608,7 +660,11 @@ mod tests {
     fn a_cff_font_gives_cubic_curves() {
         const CFF: &[u8] = include_bytes!("../../tests/fonts/HayateTestCff.otf");
         let (engine, glyphs) = glyphs(CFF, "<p>\u{3042}</p>");
-        let outline = engine.fonts().glyph_outline(&glyphs[0]).unwrap().unwrap();
+        let outline = engine
+            .fonts()
+            .glyph_outline(crate::Glyph::new(&glyphs[0]))
+            .unwrap()
+            .unwrap();
         assert!(outline
             .commands()
             .iter()
@@ -626,7 +682,7 @@ mod tests {
         for font in FONTS {
             let (engine, glyphs) = glyphs(font, "<p>A</p>");
             for glyph in &glyphs {
-                let outline = engine.fonts().glyph_outline(glyph);
+                let outline = engine.fonts().glyph_outline(crate::Glyph::new(glyph));
                 if let Ok(Some(outline)) = outline {
                     assert!(outline.commands().len() <= MAX_OUTLINE_COMMANDS);
                 }

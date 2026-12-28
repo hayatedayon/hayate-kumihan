@@ -3,9 +3,9 @@
 //! 見本のどれも、このライブラリの変換の結果が Hayate Reader の変換の出力と 1 バイトずつ同じになること。
 #![cfg(feature = "aozora")]
 
-use hayate_kumihan::{
-    open, Book, DisplayItem, Engine, LayoutSettings, LayoutWarningKind, WritingMode,
-};
+mod items;
+use hayate_kumihan::{open, Book, Engine, LayoutSettings, LayoutWarningKind, WritingMode};
+use items::{flat, Flat};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::Read;
@@ -273,13 +273,13 @@ fn every_sample_can_be_typeset_vertically_and_horizontally() {
                 !pages.is_empty() && pages.len() <= MAX_PAGES,
                 "{name}: {mode:?}"
             );
-            let items: usize = pages.iter().map(|page| page.items().len()).sum();
+            let items: usize = pages.iter().map(|page| flat(page).len()).sum();
             // 注記が指した画像は、本の中の画像として見つかり、組まれる
             if book.image_hrefs().next().is_some() {
                 let images = pages
                     .iter()
-                    .flat_map(|page| page.items())
-                    .filter(|item| matches!(item, DisplayItem::Image(_)))
+                    .flat_map(flat)
+                    .filter(|item| matches!(item, Flat::Image(_)))
                     .count();
                 assert!(images > 0, "{name}: {mode:?}: no illustration was placed");
             }

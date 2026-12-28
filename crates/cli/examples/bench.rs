@@ -19,6 +19,16 @@ fn rss_mib() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// The glyphs, rectangles and images of a page.
+fn drawn(page: &hayate_kumihan::Page) -> usize {
+    page.items()
+        .map(|item| match item {
+            hayate_kumihan::Item::Glyphs(run) => run.glyphs().len(),
+            _ => 1,
+        })
+        .sum()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sample = std::env::args()
         .nth(1)
@@ -95,12 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             pages.len(),
             rss_mib()
         );
-        println!(
-            "items={} glyph_placement_bytes={} display_item_bytes={}",
-            pages.iter().map(|p| p.items().len()).sum::<usize>(),
-            std::mem::size_of::<hayate_kumihan::GlyphPlacement>(),
-            std::mem::size_of::<hayate_kumihan::DisplayItem>()
-        );
+        println!("items={}", pages.iter().map(drawn).sum::<usize>());
     }
 
     // Many chapters: parallel whole-book layout vs serial.

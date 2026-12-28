@@ -1,12 +1,13 @@
 //! 読み（`rt`）とその中の要素の指定が、読みの字に効くこと。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::{epub_bytes, xhtml, EpubItem};
 use hayate_kumihan::{
-    display::GlyphRole, formats::Format, Color, DisplayItem, Engine, GlyphPlacement,
-    LayoutSettings, OpenOptions, Page,
+    display::GlyphRole, formats::Format, Color, Engine, Glyph, LayoutSettings, OpenOptions, Page,
 };
 
 const FONT: &str = concat!(
@@ -62,14 +63,14 @@ fn lay(css: &str, body: &str, vertical: bool) -> Page {
 
 const BODY: &str = "<p>前<ruby>漢字<rt>かんじ</rt></ruby>後</p>";
 
-fn glyphs(page: &Page) -> impl Iterator<Item = &GlyphPlacement> {
-    page.items().iter().filter_map(|item| match item {
-        DisplayItem::Glyph(glyph) => Some(glyph),
+fn glyphs(page: &Page) -> impl Iterator<Item = Glyph<'_>> {
+    flat(page).into_iter().filter_map(|item| match item {
+        Flat::Glyph(glyph) => Some(glyph),
         _ => None,
     })
 }
 
-fn reading(page: &Page) -> Vec<&GlyphPlacement> {
+fn reading(page: &Page) -> Vec<Glyph<'_>> {
     glyphs(page)
         .filter(|g| g.role() == GlyphRole::Annotation)
         .collect()
