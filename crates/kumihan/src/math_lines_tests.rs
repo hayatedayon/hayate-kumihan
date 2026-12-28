@@ -2355,3 +2355,21 @@ fn a_second_level_script_takes_the_second_script_glyph() {
     assert_eq!(twos.len(), 2, "{twos:?}");
     assert_ne!(twos[0], twos[1], "{twos:?}");
 }
+
+/// 部品を組んだ字形でも、本文の字の位置を指す字形が 1 つ残る。
+#[test]
+fn an_assembled_glyph_still_points_at_the_character_it_came_from() {
+    let tall = (0..5).fold(String::from("<mn>1</mn>"), |inner, _| {
+        format!("<mfrac>{inner}<mn>2</mn></mfrac>")
+    });
+    let inner = format!("<mrow><mo>(</mo>{tall}<mn>3</mn></mrow>");
+    let pages = laid_in_test_table(&mathml(&inner, true), "", None);
+    let fences: Vec<(bool, u16)> = glyphs(&pages)
+        .iter()
+        .filter(|g| g.source_char() == '(')
+        .map(|g| (g.annotation(), g.char_len))
+        .collect();
+    assert!(fences.len() >= 3, "{fences:?}");
+    let pointing: Vec<_> = fences.iter().filter(|f| !f.0).collect();
+    assert_eq!(pointing, [&(false, 1)], "{fences:?}");
+}

@@ -2035,8 +2035,11 @@ impl Typesetter<'_, '_> {
                     let mut piece = g.clone();
                     piece.glyph_id = part.glyph;
                     piece.advance = part.advance * size;
-                    piece.annotation = true;
-                    piece.char_len = 0;
+                    // 本文の字を指すのは最初の部品 1 つだけ。
+                    if !glyphs.is_empty() {
+                        piece.annotation = true;
+                        piece.char_len = 0;
+                    }
                     advance = advance.max(piece.advance);
                     // 部品の墨の下端を、下から `at` の所に置く。
                     let y = (length - at + bottom) * size - baseline;
@@ -2156,12 +2159,16 @@ impl Typesetter<'_, '_> {
             {
                 let glyphs = parts
                     .into_iter()
-                    .map(|(part, at)| {
+                    .enumerate()
+                    .map(|(i, (part, at))| {
                         let mut piece = g.clone();
                         piece.glyph_id = part.glyph;
                         piece.advance = part.advance * size;
-                        piece.annotation = true;
-                        piece.char_len = 0;
+                        // 本文の字を指すのは最初の部品 1 つだけ。
+                        if i > 0 {
+                            piece.annotation = true;
+                            piece.char_len = 0;
+                        }
                         (piece, at * size)
                     })
                     .collect();
