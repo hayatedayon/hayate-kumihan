@@ -628,8 +628,8 @@ pub use assist::{
     A11yStyles, A11yTable, A11yText, A11yTextUnit, A11yTree, RubyReading,
 };
 pub use book::{
-    Book, BookBuilder, BookWarning, BookWarningKind, Chapter, ChapterSpec, Metadata, NonLinear,
-    OpenOptions, TocEntry, TocItem,
+    Book, BookBuilder, BookWarning, BookWarningKind, Chapter, ChapterSpec, FractionPosition,
+    Metadata, NonLinear, OpenOptions, TocEntry, TocItem,
 };
 pub use cfi::{CfiMatch, CfiResolution, ChapterCfi};
 pub use color::Color;
@@ -668,7 +668,7 @@ pub use display::{
     Transform,
 };
 #[doc(no_inline)]
-pub use fixed_layout::{FixedPagePlacement, FixedSheet, FixedSpread};
+pub use fixed_layout::{FixedPageLayout, FixedPagePlacement, FixedSpread};
 #[doc(no_inline)]
 pub use glyph_paint::{
     ColorStop, GlyphBrush, GlyphComposite, GlyphPaintFeatures, GradientSpread, LinearBrush,
@@ -721,7 +721,9 @@ pub fn open_reader<R: std::io::Read + std::io::Seek + Send + 'static>(
     OpenOptions::default().open_reader(reader, format)
 }
 pub use control::{CancelToken, LayoutControl, Progress};
-pub use location::{BookPosition, BookRange, ChapterRange, CharOffset, TextRange, VALUE_FORMAT};
+pub use location::{
+    BookPosition, BookRange, ChapterRange, ChapterRanges, CharOffset, TextRange, VALUE_FORMAT,
+};
 pub use media_overlay::OverlayPosition;
 pub use pagination::Pagination;
 pub use search::{
@@ -9460,7 +9462,8 @@ mod coverage_tests {
             assert!(note_references(&book).is_err());
             assert!(footnote_for_href(&book, "c.xhtml#a").is_err());
         }
-        assert!(book_stats(&book).is_err());
+        // 壊れた章は数えず、数えなかった章として返す。
+        assert_eq!(book_stats(&book).unwrap().unread.len(), 1);
         assert!(book_links(&book).is_err());
         assert!(external_links(&book).is_err());
         assert!(book_images(&book).is_err());

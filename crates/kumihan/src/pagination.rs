@@ -2,7 +2,7 @@
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
-use crate::cache::book_cache_key;
+use crate::cache::keyed_book;
 use crate::fonts::LayoutEnvironmentKey;
 use crate::location::PageBounds;
 use crate::{Book, BookPosition, ChapterRange, CharOffset, Page, TextRange};
@@ -192,10 +192,16 @@ impl BookKey {
         }
     }
 
-    // 読み取りに失敗した章は決まった値で混ぜる（`book_cache_key`）。今は本文を全部持つので起きないが、
-    // 章を後から読む形にするなら、失敗した値を覚え続けないようにする。
     pub(crate) fn get(&self) -> u64 {
-        *self.key.get_or_init(|| book_cache_key(&self.book))
+        if let Some(&key) = self.key.get() {
+            return key;
+        }
+        // 読み直せば読めるかもしれない失敗があった回の鍵は覚えない。
+        let (key, retry) = keyed_book(&self.book);
+        if retry.is_none() {
+            let _ = self.key.set(key);
+        }
+        key
     }
 }
 
@@ -289,7 +295,8 @@ mod tests {
         );
         let book = Book::from_html("<p>あ</p>", "t").unwrap();
         let mut builder =
-            PaginationCache::builder(&book, &LayoutSettings::default(), LayoutEnvironmentKey(0));
+            PaginationCache::builder(&book, &LayoutSettings::default(), LayoutEnvironmentKey(0))
+                .unwrap();
         assert_eq!(builder.push(&over), Err(CacheError::TooManyPages));
     }
 
@@ -297,7 +304,8 @@ mod tests {
     fn a_chapter_given_twice_with_other_pages_is_refused() {
         let book = Book::from_html("<p>あ</p>", "t").unwrap();
         let mut builder =
-            PaginationCache::builder(&book, &LayoutSettings::default(), LayoutEnvironmentKey(0));
+            PaginationCache::builder(&book, &LayoutSettings::default(), LayoutEnvironmentKey(0))
+                .unwrap();
         builder.push(&many_pages(2)).unwrap();
         builder.push(&many_pages(2)).unwrap();
         assert_eq!(

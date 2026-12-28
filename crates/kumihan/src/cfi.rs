@@ -88,6 +88,9 @@ pub struct CfiResolution<T> {
 /// after reading the chapter once. Make one with [`Chapter::cfi`](crate::book::Chapter::cfi). It
 /// borrows the book, which keeps the chapters it has read, so making one again
 /// is cheap: make it where it is needed rather than keeping it.
+///
+/// Making one has read the chapter, so asking which chapter it is for reads
+/// nothing and returns no `Result`.
 pub struct ChapterCfi<'a> {
     paths: ChapterPaths,
     book: &'a Book,
@@ -119,8 +122,9 @@ impl ChapterCfi<'_> {
     /// clamp to the end. `None` if no CFI leads back to the position, which
     /// can happen only in markup nested too deeply.
     ///
-    /// The other functions here that write a CFI answer `None` and fail in the
-    /// same way.
+    /// The other functions here that write a CFI answer `None` in that same case
+    /// (a place in a part of the chapter nested too deeply to be named) and fail
+    /// in the same way.
     ///
     /// # Errors
     ///
@@ -243,6 +247,12 @@ impl ChapterCfi<'_> {
 
 impl ChapterPaths {
     fn build(book: &Book, chapter_index: usize) -> Result<Self> {
+        Self::try_build(book, chapter_index)?
+            .ok_or_else(|| Error::limit_exceeded("chapter size for CFIs"))
+    }
+
+    /// [`ChapterPaths::build`] と同じ。CFI には大きすぎる章は `None`。
+    fn try_build(book: &Book, chapter_index: usize) -> Result<Option<Self>> {
         let chapter = book
             .chapter(chapter_index)
             .ok_or_else(|| Error::invalid_input("the book has no such chapter"))?;
@@ -264,7 +274,7 @@ impl ChapterPaths {
         ];
         // 読めない章は、覚えを引く前にエラーにする。
         if chapter.xhtml_str()?.len() > max_count_bytes() {
-            return Err(Error::invalid_input("the chapter is too large for CFIs"));
+            return Ok(None);
         }
         let map = book.chapter_cache().map(
             chapter_index,
@@ -279,11 +289,11 @@ impl ChapterPaths {
                 ))
             },
         )?;
-        Ok(Self {
+        Ok(Some(Self {
             chapter_index,
             head,
             map,
-        })
+        }))
     }
 
     fn cfi_with_text(&self, offset: CharOffset, context_chars: usize) -> Option<String> {
@@ -714,14 +724,21 @@ impl Book {
     /// # Ok::<(), hayate_kumihan::Error>(())
     /// ```
     ///
+    /// `None` means that the position has no CFI: a chapter too large for CFIs, or a
+    /// place that no CFI can name. Keep the position alone then.
+    ///
     /// # Errors
     ///
-    /// When the chapter cannot be read, and
-    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) when the
-    /// book has no such chapter or the chapter is too large for CFIs.
+    /// [`ErrorKind::Io`](crate::ErrorKind::Io): reading a chapter may succeed
+    /// if tried again.
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput): the book has
+    /// no such chapter, so the argument needs fixing.
+    /// Other kinds: the chapter is broken, and only the position can be kept.
     pub fn cfi_for_position(&self, position: BookPosition) -> Result<Option<String>> {
         crate::book::guard(|| {
-            let paths = ChapterPaths::build(self, position.chapter_index)?;
+            let Some(paths) = ChapterPaths::try_build(self, position.chapter_index)? else {
+                return Ok(None);
+            };
             Ok(paths.cfi_with_text(position.char_offset, STORED_CONTEXT_CHARS))
         })
     }
@@ -733,22 +750,32 @@ impl Book {
     /// string holds text of the book; [`ChapterCfi::cfi_for_range`] writes a
     /// range in one chapter without it.
     ///
+    /// `None` means that the range has no CFI: a chapter too large for CFIs, or a
+    /// place that no CFI can name. Keep the position alone then.
+    ///
     /// # Errors
     ///
-    /// When a chapter cannot be read, and
-    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) when the
-    /// book has no such chapter or the chapter is too large for CFIs.
+    /// [`ErrorKind::Io`](crate::ErrorKind::Io): reading a chapter may succeed
+    /// if tried again.
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput): the book has
+    /// no such chapter, so the argument needs fixing.
+    /// Other kinds: the chapter is broken, and only the position can be kept.
     pub fn cfi_for_range(&self, range: BookRange) -> Result<Option<String>> {
         crate::book::guard(|| {
             let (start, end) = (range.start(), range.end());
-            let build =
-                |index| ChapterPaths::build(self, index).map_err(|error| error.in_chapter(index));
-            let first = build(start.chapter_index)?;
+            let build = |index| {
+                ChapterPaths::try_build(self, index).map_err(|error| error.in_chapter(index))
+            };
+            let Some(first) = build(start.chapter_index)? else {
+                return Ok(None);
+            };
             if end.chapter_index == start.chapter_index {
                 let range = TextRange::new(start.char_offset, end.char_offset);
                 return Ok(first.cfi_for_range_with_text(range, STORED_CONTEXT_CHARS));
             }
-            let last = build(end.chapter_index)?;
+            let Some(last) = build(end.chapter_index)? else {
+                return Ok(None);
+            };
             let (Some(mut a), Some(mut b)) = (
                 first.point_at(start.char_offset.get(), true),
                 last.point(end.char_offset.get()),
@@ -772,14 +799,21 @@ impl Book {
     /// each, with 16 characters of context to get the same string: every call
     /// here first compares the chapter with the one it remembers reading.
     ///
+    /// `None` means that the range has no CFI: a chapter too large for CFIs, or a
+    /// place that no CFI can name. Keep the position alone then.
+    ///
     /// # Errors
     ///
-    /// When the chapter cannot be read, and
-    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) when the
-    /// book has no such chapter or the chapter is too large for CFIs.
+    /// [`ErrorKind::Io`](crate::ErrorKind::Io): reading a chapter may succeed
+    /// if tried again.
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput): the book has
+    /// no such chapter, so the argument needs fixing.
+    /// Other kinds: the chapter is broken, and only the position can be kept.
     pub fn cfi_for_chapter_range(&self, range: ChapterRange) -> Result<Option<String>> {
         crate::book::guard(|| {
-            let paths = ChapterPaths::build(self, range.chapter_index())?;
+            let Some(paths) = ChapterPaths::try_build(self, range.chapter_index())? else {
+                return Ok(None);
+            };
             Ok(paths.cfi_for_range_with_text(range.range(), STORED_CONTEXT_CHARS))
         })
     }
@@ -2284,7 +2318,11 @@ impl<'a> crate::book::Chapter<'a> {
     ///
     /// # Errors
     ///
-    /// When the chapter cannot be read, or is too large for CFIs.
+    /// [`ErrorKind::Io`](crate::ErrorKind::Io): reading the chapter may succeed
+    /// if tried again.
+    /// [`ErrorKind::LimitExceeded`](crate::ErrorKind::LimitExceeded): the
+    /// chapter is too large for CFIs, so keep positions alone.
+    /// Other kinds: the chapter is broken.
     pub fn cfi(self) -> crate::Result<ChapterCfi<'a>> {
         self.book.chapter_cfi(self.index)
     }
@@ -2397,14 +2435,20 @@ mod tests {
     }
 
     #[test]
-    fn a_chapter_over_the_size_the_positions_fit_in_is_an_error() {
-        let book = numbered_book(1);
+    fn a_chapter_over_the_size_the_positions_fit_in_has_no_cfi() {
+        let book = numbered_book(2);
+        let at = |chapter| BookPosition::new(chapter, CharOffset::new(0));
+        let part = ChapterRange::new(0, TextRange::new(CharOffset::new(0), CharOffset::new(1)));
         MAX_BYTES.set(8);
         let error = book.chapter_cfi(0).unwrap_err();
-        let cfi = book.cfi_for_position(BookPosition::new(0, CharOffset::new(0)));
+        let position = book.cfi_for_position(at(0));
+        let across = book.cfi_for_range(BookRange::new(at(0), at(1)));
+        let within = book.cfi_for_chapter_range(part);
         MAX_BYTES.set(MAX_COUNT_BYTES);
-        assert_eq!(error.kind(), ErrorKind::InvalidInput);
-        assert_eq!(cfi.unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+        assert_eq!(position.unwrap(), None);
+        assert_eq!(across.unwrap(), None);
+        assert_eq!(within.unwrap(), None);
         assert!(book.chapter_cfi(0).is_ok());
     }
 
@@ -3051,7 +3095,7 @@ mod tests {
         let book = three_chapter_book();
         let spanning = BookRange::new(at(0, 3), at(2, 2));
         assert_eq!(
-            spanning.chapter_ranges(&book).unwrap(),
+            spanning.chapter_ranges(&book).unwrap().ranges,
             vec![
                 ChapterRange::new(0, range(3, 5)),
                 ChapterRange::new(1, range(0, 5)),
@@ -3060,7 +3104,7 @@ mod tests {
         );
         let inside = BookRange::new(at(1, 1), at(1, 4));
         assert_eq!(
-            inside.chapter_ranges(&book).unwrap(),
+            inside.chapter_ranges(&book).unwrap().ranges,
             vec![ChapterRange::new(1, range(1, 4))]
         );
     }
@@ -3071,12 +3115,12 @@ mod tests {
         let backwards = BookRange::new(at(2, 2), at(0, 3));
         let forwards = BookRange::new(at(0, 3), at(2, 2));
         assert_eq!(
-            backwards.chapter_ranges(&book).unwrap(),
-            forwards.chapter_ranges(&book).unwrap()
+            backwards.chapter_ranges(&book).unwrap().ranges,
+            forwards.chapter_ranges(&book).unwrap().ranges
         );
         let same_chapter = BookRange::new(at(1, 4), at(1, 1));
         assert_eq!(
-            same_chapter.chapter_ranges(&book).unwrap(),
+            same_chapter.chapter_ranges(&book).unwrap().ranges,
             vec![ChapterRange::new(1, range(1, 4))]
         );
     }
@@ -3087,27 +3131,27 @@ mod tests {
         // A range inside one chapter is given back as it is.
         let inside = BookRange::new(at(0, 2), at(0, 99));
         assert_eq!(
-            inside.chapter_ranges(&book).unwrap(),
+            inside.chapter_ranges(&book).unwrap().ranges,
             vec![ChapterRange::new(0, range(2, 99))]
         );
         // A start past the chapter's end stops at the end.
         let past_end = BookRange::new(at(0, 99), at(1, 2));
         assert_eq!(
-            past_end.chapter_ranges(&book).unwrap(),
+            past_end.chapter_ranges(&book).unwrap().ranges,
             vec![ChapterRange::new(1, range(0, 2))]
         );
         // A start at the end of its chapter leaves nothing in that chapter.
         let from_end = BookRange::new(at(0, 5), at(1, 2));
         assert_eq!(
-            from_end.chapter_ranges(&book).unwrap(),
+            from_end.chapter_ranges(&book).unwrap().ranges,
             vec![ChapterRange::new(1, range(0, 2))]
         );
         // An empty range, and a range in a chapter the book does not have.
         let empty = BookRange::new(at(1, 2), at(1, 2));
-        assert!(empty.chapter_ranges(&book).unwrap().is_empty());
+        assert!(empty.chapter_ranges(&book).unwrap().ranges.is_empty());
         let missing = BookRange::new(at(1, 3), at(7, 1));
         assert_eq!(
-            missing.chapter_ranges(&book).unwrap(),
+            missing.chapter_ranges(&book).unwrap().ranges,
             vec![
                 ChapterRange::new(1, range(3, 5)),
                 ChapterRange::new(2, range(0, 5))
@@ -3512,7 +3556,7 @@ mod tests {
         let ranges: Vec<ChapterRange> = book
             .resolve_cfis(&cfis)
             .into_iter()
-            .flat_map(|answer| answer.unwrap().range.chapter_ranges(&book).unwrap())
+            .flat_map(|answer| answer.unwrap().range.chapter_ranges(&book).unwrap().ranges)
             .collect();
         assert_eq!(ranges.len(), 1000);
         assert_eq!(

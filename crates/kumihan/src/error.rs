@@ -10,6 +10,7 @@
 //! is not part of the API.
 
 use std::fmt;
+use std::sync::Arc;
 
 /// What went wrong, in terms a caller can act on.
 ///
@@ -65,7 +66,7 @@ pub enum ErrorKind {
 ///
 /// Use [`Error::kind`] to branch; `Display` gives a message that is
 /// meant for logs and for showing to a user as is.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Error {
     kind: ErrorKind,
     detail: Detail,
@@ -75,12 +76,13 @@ pub struct Error {
 /// How the message is held. Messages built from `&'static str`
 /// parts need no allocation, because many call sites build an
 /// error eagerly (`ok_or(Error::missing(..))`) and then succeed.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Detail {
     Static(&'static str),
     Prefixed(&'static str, &'static str),
     Owned(String),
-    Io(std::io::Error),
+    /// Shared so that the error can be copied.
+    Io(Arc<std::io::Error>),
     /// An `Unsupported` failure because the book is protected.
     Protected(crate::info::Protection, &'static str),
     /// A search pattern that did not compile.
@@ -110,25 +112,14 @@ impl Error {
 
     /// The chapter the failure is about, as an index in the reading order.
     ///
-    /// These set it when one chapter cannot be read:
-    /// [`book_stats`](crate::contents::book_stats),
-    /// [`book_links`](crate::contents::book_links),
-    /// [`external_links`](crate::contents::external_links),
-    /// [`book_images`](crate::contents::book_images),
-    /// [`footnotes`](crate::notes::footnotes),
-    /// [`note_references`](crate::notes::note_references),
-    /// [`footnote_for_href`](crate::notes::footnote_for_href),
-    /// [`reading_progress`](crate::reading::reading_progress),
-    /// [`Book::position_at_fraction`](crate::book::Book::position_at_fraction),
-    /// [`BookRange::chapter_ranges`](crate::location::BookRange::chapter_ranges),
-    /// [`Book::cfi_for_range`](crate::book::Book::cfi_for_range),
+    /// A function that goes through the whole book or a range of it sets it when
+    /// one chapter cannot be read, for example
     /// [`Book::text_in`](crate::book::Book::text_in),
-    /// [`speech::book_ssml`](crate::speech::book_ssml),
-    /// [`BookSession::book_ssml`](crate::BookSession::book_ssml), the `_with`
-    /// forms of these, and the [`error`](crate::UnreadChapter::error) of a
-    /// chapter that a search could not read. A function that takes a position
-    /// or one chapter may leave it `None`, as the caller knows the chapter.
-    /// The message does not name it.
+    /// [`book_stats`](crate::contents::book_stats) and
+    /// [`speech::book_ssml`](crate::speech::book_ssml), and so does the
+    /// [`error`](crate::UnreadChapter::error) of a chapter that was left out. A
+    /// function that takes a position or one chapter may leave it `None`, as the
+    /// caller knows the chapter. The message does not name it.
     pub fn chapter_index(&self) -> Option<usize> {
         self.chapter
     }
@@ -167,7 +158,7 @@ impl Error {
     pub(crate) fn io(error: std::io::Error) -> Self {
         Self {
             kind: ErrorKind::Io,
-            detail: Detail::Io(error),
+            detail: Detail::Io(Arc::new(error)),
             chapter: None,
         }
     }
@@ -339,7 +330,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.detail {
-            Detail::Io(error) => Some(error),
+            Detail::Io(error) => Some(error.as_ref()),
             #[cfg(feature = "regex")]
             Detail::Regex(error) => Some(error),
             Detail::Cache(error) => Some(error),

@@ -128,7 +128,7 @@ fn chapters_pushed_in_any_order_make_the_cache_of_the_whole_book() {
     let mut session = engine.session(book.clone()).unwrap();
     let whole = session.layout(&settings).unwrap();
     let env = whole.layout_environment_key();
-    let mut builder = PaginationCache::builder(&book, &settings, env);
+    let mut builder = PaginationCache::builder(&book, &settings, env).unwrap();
     for chapter in [3, 0, 1, 0] {
         let layout = session.layout_chapter(chapter, &settings).unwrap();
         builder.push(&layout.pagination()).unwrap();
@@ -149,7 +149,8 @@ fn a_cache_is_not_made_from_part_of_a_book() {
         PaginationCache::from_pagination(&first.pagination()),
         Err(CacheError::Incomplete)
     );
-    let mut builder = PaginationCache::builder(&book, &settings, first.layout_environment_key());
+    let mut builder =
+        PaginationCache::builder(&book, &settings, first.layout_environment_key()).unwrap();
     builder.push(&first.pagination()).unwrap();
     assert_eq!(builder.finish(), Err(CacheError::Incomplete));
 }
@@ -167,7 +168,8 @@ fn a_layout_of_one_chapter_goes_to_a_builder_even_when_it_is_the_only_chapter() 
         PaginationCache::from_pagination(&layout.pagination()),
         Err(CacheError::Incomplete)
     );
-    let mut builder = PaginationCache::builder(&book, &settings, layout.layout_environment_key());
+    let mut builder =
+        PaginationCache::builder(&book, &settings, layout.layout_environment_key()).unwrap();
     builder.push(&layout.pagination()).unwrap();
     assert_eq!(builder.finish().unwrap().page_count(), layout.pages.len());
 }
@@ -187,7 +189,7 @@ fn the_builder_refuses_pages_of_another_book_other_settings_or_other_fonts() {
         (&other_book, &settings, StaleReason::Book),
         (&book, &larger, StaleReason::Settings),
     ] {
-        let mut builder = PaginationCache::builder(book, settings, env);
+        let mut builder = PaginationCache::builder(book, settings, env).unwrap();
         assert_eq!(
             builder.push(&layout.pagination()),
             Err(CacheError::Stale(reason))
@@ -197,7 +199,8 @@ fn the_builder_refuses_pages_of_another_book_other_settings_or_other_fonts() {
     engine
         .load_user_font_bytes(include_bytes!("fonts/HayateTestDash.ttf"))
         .unwrap();
-    let mut builder = PaginationCache::builder(&book, &settings, engine.layout_environment_key());
+    let mut builder =
+        PaginationCache::builder(&book, &settings, engine.layout_environment_key()).unwrap();
     assert_eq!(
         builder.push(&layout.pagination()),
         Err(CacheError::Stale(StaleReason::Environment))
@@ -205,7 +208,8 @@ fn the_builder_refuses_pages_of_another_book_other_settings_or_other_fonts() {
 
     // 本の流れの外の章は足せない。
     let outside = session.layout_chapter(2, &settings).unwrap();
-    let mut builder = PaginationCache::builder(&book, &settings, outside.layout_environment_key());
+    let mut builder =
+        PaginationCache::builder(&book, &settings, outside.layout_environment_key()).unwrap();
     assert_eq!(
         builder.push(&outside.pagination()),
         Err(CacheError::ChapterOutOfRange(2))

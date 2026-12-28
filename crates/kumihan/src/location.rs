@@ -2,6 +2,7 @@
 
 use crate::book::Book;
 use crate::display::Page;
+use crate::search::UnreadChapter;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -324,13 +325,17 @@ impl BookRange {
     ///
     /// # Errors
     ///
-    /// When a chapter whose length is needed cannot be read;
-    /// [`Error::chapter_index`](crate::Error::chapter_index) says which.
-    pub fn chapter_ranges(&self, book: &Book) -> crate::Result<Vec<ChapterRange>> {
+    /// When reading a chapter whose length is needed fails in a way that may
+    /// succeed if tried again ([`ErrorKind::Io`](crate::ErrorKind::Io));
+    /// [`Error::chapter_index`](crate::Error::chapter_index) says which. A
+    /// chapter that is broken gets no range and is listed in
+    /// [`ChapterRanges::unread`].
+    pub fn chapter_ranges(&self, book: &Book) -> crate::Result<ChapterRanges> {
         crate::book::guard(|| {
             let (start, end) = (self.start, self.end);
             let last = end.chapter_index.min(book.chapters.len().saturating_sub(1));
             let mut out = Vec::new();
+            let mut unread = Vec::new();
             for chapter_index in start.chapter_index..=last {
                 if chapter_index >= book.chapters.len() {
                     continue;
@@ -345,16 +350,31 @@ impl BookRange {
                 } else {
                     #[cfg(test)]
                     count_chapter_read();
-                    let length = CharOffset::new(book.chapter_chars(chapter_index)?);
+                    let length =
+                        CharOffset::new(book.chapter_chars_or_note(chapter_index, &mut unread)?);
                     (from.min(length), length)
                 };
                 if from < to {
                     out.push(ChapterRange::new(chapter_index, TextRange::new(from, to)));
                 }
             }
-            Ok(out)
+            Ok(ChapterRanges {
+                ranges: out,
+                unread,
+            })
         })
     }
+}
+
+/// What [`BookRange::chapter_ranges`] found.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ChapterRanges {
+    /// The part of the range inside each chapter, in chapter order.
+    pub ranges: Vec<ChapterRange>,
+    /// The chapters that could not be read, in reading order. They have no
+    /// range.
+    pub unread: Vec<UnreadChapter>,
 }
 
 impl From<BookPosition> for BookRange {

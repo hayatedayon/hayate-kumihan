@@ -275,6 +275,13 @@ thread_local! {
 /// one computed later. It is made from an opened [`Book`] and only says
 /// whether a saved page layout still fits.
 pub(crate) fn book_cache_key(book: &Book) -> u64 {
+    keyed_book(book).0
+}
+
+/// [`book_cache_key`] と、読み直せば読めるかもしれない章の失敗の最初の 1 件。あれば、その鍵は
+/// 覚えない。
+pub(crate) fn keyed_book(book: &Book) -> (u64, Option<crate::Error>) {
+    let mut retry = None;
     #[cfg(test)]
     FINGERPRINT_CALLS.with(|c| c.set(c.get() + 1));
     let mut h = KeyWriter::new();
@@ -290,7 +297,12 @@ pub(crate) fn book_cache_key(book: &Book) -> u64 {
             Ok(xhtml) => h.str(xhtml),
             // 読めない章は、本文の長さとしてありえない値だけを書く。空の章とも、読めた回とも、
             // 同じ鍵にしない。
-            Err(_) => h.usize(usize::MAX),
+            Err(error) => {
+                if retry.is_none() && crate::book::is_retryable_read(&error) {
+                    retry = Some(error.in_chapter(chapter.index()));
+                }
+                h.usize(usize::MAX);
+            }
         }
         h.bool(chapter.linear());
     }
@@ -348,7 +360,7 @@ pub(crate) fn book_cache_key(book: &Book) -> u64 {
             h.str(&crate::BookFingerprint::of_bytes(&bytes).to_string());
         }
     }
-    h.finish()
+    (h.finish(), retry)
 }
 
 impl LayoutSettings {
@@ -675,7 +687,7 @@ impl PaginationCache {
     /// let settings = LayoutSettings::default();
     /// let mut session = engine.session(&book)?;
     /// let mut builder =
-    ///     PaginationCache::builder(&book, &settings, session.layout_environment_key());
+    ///     PaginationCache::builder(&book, &settings, session.layout_environment_key())?;
     /// for chapter in 0..book.chapters().len() {
     ///     if book.chapter(chapter).is_some_and(|c| c.in_flow(settings.non_linear)) {
     ///         let layout = session.layout_chapter(chapter, &settings)?;
@@ -687,15 +699,23 @@ impl PaginationCache {
     /// # }
     /// ```
     ///
-    /// Not a `Result`: a chapter that cannot be read gets a key of its own, so
-    /// that the cache never matches pages laid out while it could be read.
+    /// # Errors
+    ///
+    /// When reading a chapter fails in a way that may succeed if tried again
+    /// ([`ErrorKind::Io`]): a cache made then would not
+    /// match the book once it can be read. A broken chapter gets a key of its
+    /// own.
     pub fn builder(
         book: &Book,
         settings: &LayoutSettings,
         font_key: LayoutEnvironmentKey,
-    ) -> PaginationCacheBuilder {
-        PaginationCacheBuilder {
-            book_key: book_cache_key(book),
+    ) -> crate::Result<PaginationCacheBuilder> {
+        let (book_key, retry) = keyed_book(book);
+        if let Some(error) = retry {
+            return Err(error);
+        }
+        Ok(PaginationCacheBuilder {
+            book_key,
             settings_key: settings.pagination_key(),
             environment_key: font_key,
             flow: book
@@ -705,7 +725,7 @@ impl PaginationCache {
                 .collect(),
             chapters: BTreeMap::new(),
             pages: 0,
-        }
+        })
     }
 
     fn assemble(

@@ -39,6 +39,11 @@ const WITHOUT_RESULT: &[&str] = &[
     "Book.with_language",
     "Book.without_language",
     "Book.writing_mode",
+    "BookSession.book",
+    "BookSession.fonts",
+    "BookSession.layout_environment_key",
+    "BookSession.page_progression",
+    "BookSession.spread_direction",
     "Chapter.href",
     "Chapter.idref",
     "Chapter.in_flow",
@@ -49,7 +54,7 @@ const WITHOUT_RESULT: &[&str] = &[
     "Chapter.semantic_types",
     "Chapter.spine_index",
     "Chapter.title",
-    "PaginationCache.builder",
+    "ChapterCfi.chapter_index",
     "PaginationCache.page_labels",
     "contents::effective_page_progression",
     "contents::spread_direction_for_book",
@@ -70,17 +75,43 @@ const WITHOUT_RESULT: &[&str] = &[
     "reading::page_labels",
 ];
 
-/// 引数に本を受ける（`Book` と `Chapter` の口は `self` も本とみなす）のに、返り値に
-/// `Result` が無い口の名前。
+/// 本を持つ型。これらの `self` を取る口と、引数に受ける口を見る。
+const HOLDING_A_BOOK: &[&str] = &["Book", "Chapter", "BookSession", "ChapterCfi"];
+
+/// 括弧の深さが 0 の所の `) -> ` で、引数と返り値に分ける。引数の中の閉じ込みの矢印では
+/// 分けない。
+fn split_signature(signature: &str) -> (&str, &str) {
+    let mut depth = 0usize;
+    let mut split = None;
+    for (at, c) in signature.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && signature[at..].starts_with(") -> ") {
+                    split = Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    split.map_or((signature, ""), |at| {
+        (&signature[..=at], &signature[at + 5..])
+    })
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+}
+
+/// 本を受ける（本を持つ型の口は `self` も本とみなす）のに、返り値に `Result` が無い口の名前。
+/// 一覧が古いと見落とすので、一覧は `tools/public-api.sh --check` が今の API と比べる。
 fn without_result(list: &str) -> BTreeSet<String> {
-    let takes_book = |params: &str| {
-        params
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-            .any(|word| word == "Book")
-    };
-    let answers = |signature: &str| match signature.split_once(") -> ") {
-        Some((params, returned)) => (params.to_string(), returned.contains("Result<")),
-        None => (signature.to_string(), false),
+    let takes_book = |params: &str| words(params).any(|word| HOLDING_A_BOOK.contains(&word));
+    let answers = |returned: &str| {
+        returned
+            .match_indices("Result<")
+            .any(|(at, _)| !returned[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
     };
     let mut found = BTreeSet::new();
     let mut type_name = "";
@@ -89,14 +120,14 @@ fn without_result(list: &str) -> BTreeSet<String> {
             let Some((name, signature)) = method.split_once(":fn") else {
                 continue;
             };
-            let (params, result) = answers(signature);
-            let of_book = matches!(type_name, "Book" | "Chapter") && params.contains("self:");
-            if !result && (of_book || takes_book(&params)) {
+            let (params, returned) = split_signature(signature);
+            let of_book = HOLDING_A_BOOK.contains(&type_name) && params.contains("self:");
+            if !answers(returned) && (of_book || takes_book(params)) {
                 found.insert(format!("{type_name}.{name}"));
             }
         } else if let Some((name, signature)) = line.split_once(" | function | ") {
-            let (params, result) = answers(signature);
-            if !result && takes_book(&params) {
+            let (params, returned) = split_signature(signature);
+            if !answers(returned) && takes_book(params) {
                 found.insert(name.to_string());
             }
         } else if !line.starts_with(' ') {

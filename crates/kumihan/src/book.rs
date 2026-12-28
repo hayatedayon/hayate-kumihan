@@ -18,6 +18,7 @@ pub use crate::html::SemanticEntry;
 pub(crate) use crate::html::{chapter_plain_text, try_chapter_plain_text};
 use crate::image::{guess_image_media_type, image_dimensions, svg_dimensions};
 use crate::location::{BookPosition, BookRange, CharOffset};
+use crate::search::UnreadChapter;
 use crate::sheet_cache::{CssText, SheetCache, SheetTotals};
 use crate::ErrorKind;
 
@@ -192,6 +193,17 @@ impl std::fmt::Debug for TextLengths {
 #[cfg(test)]
 thread_local! {
     pub(crate) static CHAPTERS_COUNTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What [`Book::position_at_fraction`] found.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct FractionPosition {
+    /// The position.
+    pub position: BookPosition,
+    /// The chapters that could not be read, in reading order. Their
+    /// characters are not counted.
+    pub unread: Vec<UnreadChapter>,
 }
 
 /// A book that has been opened: its chapters, metadata, table of contents and resources.
@@ -1416,6 +1428,22 @@ impl Book {
         Ok(chars)
     }
 
+    /// [`Book::chapter_chars`] と同じ。ただし、読み直しても読めない章は 0 字とし、`unread` に
+    /// 足す。読み直せば読めるかもしれない失敗はエラー。
+    pub(crate) fn chapter_chars_or_note(
+        &self,
+        chapter_index: usize,
+        unread: &mut Vec<UnreadChapter>,
+    ) -> Result<usize> {
+        match self.chapter_chars(chapter_index) {
+            Err(error) if !is_retryable_read(&error) => {
+                unread.push(UnreadChapter::new(chapter_index, error));
+                Ok(0)
+            }
+            counted => counted,
+        }
+    }
+
     /// The position at a fraction of the book's characters, for a progress
     /// bar that the reader drags: the reverse of
     /// [`ReadingProgress::book_fraction`](crate::reading::ReadingProgress::book_fraction)
@@ -1438,7 +1466,7 @@ impl Book {
     /// # Errors
     ///
     /// As [`Book::position_at_fraction_with`].
-    pub fn position_at_fraction(&self, fraction: f32) -> Result<BookPosition> {
+    pub fn position_at_fraction(&self, fraction: f32) -> Result<FractionPosition> {
         self.position_at_fraction_with(fraction, NonLinear::OutOfFlow)
     }
 
@@ -1450,13 +1478,16 @@ impl Book {
     ///
     /// # Errors
     ///
-    /// When a chapter that has to be counted cannot be read;
-    /// [`Error::chapter_index`](crate::Error::chapter_index) says which.
+    /// When reading a chapter that has to be counted fails in a way that may
+    /// succeed if tried again ([`ErrorKind::Io`]);
+    /// [`Error::chapter_index`](crate::Error::chapter_index) says which. A
+    /// chapter that is broken counts as empty and is listed in
+    /// [`FractionPosition::unread`].
     pub fn position_at_fraction_with(
         &self,
         fraction: f32,
         non_linear: NonLinear,
-    ) -> Result<BookPosition> {
+    ) -> Result<FractionPosition> {
         guard(|| {
             let flow = || {
                 self.chapters
@@ -1465,11 +1496,12 @@ impl Book {
                     .filter(|(_, chapter)| non_linear.includes_linear(chapter.linear))
             };
             // 鍵は 1 度だけ取って読む。まだ数えていない章があるときだけ、外して数える。
+            let mut unread = Vec::new();
             let mut lengths = self.lengths();
             for (i, chapter) in flow() {
                 if cached_chars(&lengths, i, chapter).is_none() {
                     drop(lengths);
-                    self.chapter_chars(i)?;
+                    self.chapter_chars_or_note(i, &mut unread)?;
                     lengths = self.lengths();
                 }
             }
@@ -1477,8 +1509,9 @@ impl Book {
             let total: usize = flow().map(|(i, chapter)| len(i, chapter)).sum();
             let at = |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset));
             let start = at(flow().next().map_or(0, |(i, _)| i), 0);
+            let found = |position| Ok(FractionPosition { position, unread });
             if fraction.is_nan() || fraction <= 0.0 {
-                return Ok(start);
+                return found(start);
             }
             // `f32` の割合を `f64` で掛けて、長い本でも近い字に戻す。
             let mut left = (f64::from(fraction.min(1.0)) * total as f64).round() as usize;
@@ -1486,12 +1519,12 @@ impl Book {
             for (i, chapter) in flow() {
                 let len = len(i, chapter);
                 if left < len {
-                    return Ok(at(i, left));
+                    return found(at(i, left));
                 }
                 left -= len;
                 end = at(i, len);
             }
-            Ok(end)
+            found(end)
         })
     }
 

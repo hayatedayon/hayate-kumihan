@@ -20,7 +20,7 @@ use crate::html::{parse_chapter_to_report, Inline};
 use crate::layout::image_handle;
 use crate::location::CharOffset;
 use crate::reading::SpreadDirection;
-use crate::session::sheet_warnings;
+use crate::session::{image_warnings, resource_warning};
 use crate::LayoutWarning;
 
 // ---------------------------------------------------------------- fixed layout spreads
@@ -439,14 +439,28 @@ pub fn fixed_page_at_scroll_offset(
         .or(Some(last.page_index))
 }
 
-/// A sheet of placed page images built without fonts, and what could not be
+/// 固定レイアウトのページを作るときに読めなかった物。読み直せば読める失敗はエラーに、
+/// ほかは知らせにする。
+pub(crate) fn sheet_warnings(chapter_index: usize, reads: ReadNotes) -> Result<Vec<LayoutWarning>> {
+    if let Some(error) = reads.retry {
+        return Err(error);
+    }
+    let mut warnings = Vec::new();
+    if reads.broken {
+        warnings.push(resource_warning(chapter_index));
+    }
+    warnings.extend(image_warnings(chapter_index, &reads.unreadable_images));
+    Ok(warnings)
+}
+
+/// A page of placed page images built without fonts, and what could not be
 /// drawn on it.
 ///
 /// This is not a [`PageLayout`](crate::PageLayout): no font is used, so there
 /// is no layout environment key to report.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub struct FixedSheet {
+pub struct FixedPageLayout {
     /// The page.
     pub page: Page,
     /// What could not be drawn, of the same kinds as
@@ -490,13 +504,13 @@ pub fn fixed_layout_spread_page(
     spread: &FixedSpread,
     viewport_width: f32,
     viewport_height: f32,
-) -> Result<FixedSheet> {
+) -> Result<FixedPageLayout> {
     crate::book::guard(|| {
         let scheme = crate::ColorScheme::Light;
         let (page, reads) =
             spread_page(book, spread, viewport_width, viewport_height, false, scheme)?;
         let warnings = sheet_warnings(page.chapter_index, reads)?;
-        Ok(FixedSheet { page, warnings })
+        Ok(FixedPageLayout { page, warnings })
     })
 }
 
@@ -570,15 +584,20 @@ pub(crate) fn spread_page(
             let style = std::cell::OnceCell::new();
             // 本が `preserveAspectRatio="none"` で引き伸ばすと決めているページは、そのまま。
             let rect = if rect != whole
-                && *page.stretched.stretched[scheme as usize]
-                    .get_or_init(|| stretches_image(book, page, scheme, &style))
-            {
+                && remembered(
+                    &page.stretched.stretched[scheme as usize],
+                    &mut reads,
+                    || stretches_image(book, page, scheme, &style),
+                ) {
                 whole
             } else {
                 rect
             };
-            let rendering = *page.stretched.rendering[scheme as usize]
-                .get_or_init(|| image_rendering_of(book, page, scheme, &style));
+            let rendering = remembered(
+                &page.stretched.rendering[scheme as usize],
+                &mut reads,
+                || image_rendering_of(book, page, scheme, &style),
+            );
             items.push(DisplayItem::Image(ImagePlacement {
                 rect,
                 intrinsic_width: decoded_image.width(),
@@ -650,6 +669,24 @@ fn contain(whole: Rect, width: u32, height: u32) -> Rect {
     }
 }
 
+/// ページに覚えた答えがあればそれ、無ければ作って覚える。作れなかった回は覚えず、`reads` に
+/// 控えて既定の値にする。
+fn remembered<T: Copy + Default>(
+    memo: &std::sync::OnceLock<T>,
+    reads: &mut ReadNotes,
+    make: impl FnOnce() -> Result<T>,
+) -> T {
+    if let Some(&value) = memo.get() {
+        return value;
+    }
+    let made = make();
+    if let Ok(value) = made {
+        // 別のスレッドが先に覚えていても、同じ答え。
+        let _ = memo.set(value);
+    }
+    reads.take(made)
+}
+
 /// ページの文書が、画像を縦横比を保たずに引き伸ばすと決めているか。SVG の画像は、その `svg` か
 /// `image` の `preserveAspectRatio="none"`、`img` は、幅と高さの両方の指定（属性か CSS）があって
 /// `object-fit` が `fill` のとき（CSS の初期値）。比が違うページだけで呼ぶので、ふつうの漫画は
@@ -660,20 +697,18 @@ fn stretches_image(
     page: &FixedLayoutPage,
     scheme: crate::ColorScheme,
     style: &std::cell::OnceCell<Option<ComputedStyle>>,
-) -> bool {
+) -> Result<bool> {
     #[cfg(test)]
     STRETCH_CHECKS.with(|n| n.set(n.get() + 1));
     let Some(chapter) = page.chapter_index.and_then(|i| book.chapter(i)) else {
-        return false;
+        return Ok(false);
     };
-    let Ok(xhtml) = chapter.xhtml_str() else {
-        return false;
-    };
-    match crate::epub::page_image_element(xhtml) {
+    let xhtml = chapter.xhtml_str()?;
+    Ok(match crate::epub::page_image_element(xhtml) {
         None => false,
         Some(crate::epub::PageImageElement::Svg { stretched }) => stretched,
         Some(crate::epub::PageImageElement::Img { width, height }) => {
-            let css = chapter.css().ok().flatten();
+            let css = chapter.css()?;
             let css: Option<&str> = css.map(|css| -> &str { css });
             let css = css.unwrap_or(book.book_css());
             let style = style.get_or_init(|| image_style(css, xhtml, chapter.href(), page, scheme));
@@ -685,7 +720,7 @@ fn stretches_image(
                 .is_none_or(|fit| fit == ObjectFit::Fill);
             width && height && fill
         }
-    }
+    })
 }
 
 #[cfg(not(feature = "epub"))]
@@ -694,8 +729,8 @@ fn stretches_image(
     _: &FixedLayoutPage,
     _: crate::ColorScheme,
     _: &std::cell::OnceCell<Option<crate::css::ComputedStyle>>,
-) -> bool {
-    false
+) -> Result<bool> {
+    Ok(false)
 }
 
 /// ページの画像に当たる `image-rendering`。書いていない本は、文書もシートも解かない。
@@ -705,23 +740,21 @@ fn image_rendering_of(
     page: &FixedLayoutPage,
     scheme: crate::ColorScheme,
     style: &std::cell::OnceCell<Option<ComputedStyle>>,
-) -> ImageRendering {
+) -> Result<ImageRendering> {
     let Some(chapter) = page.chapter_index.and_then(|i| book.chapter(i)) else {
-        return ImageRendering::Auto;
+        return Ok(ImageRendering::Auto);
     };
-    let Ok(xhtml) = chapter.xhtml_str() else {
-        return ImageRendering::Auto;
-    };
-    let css = chapter.css().ok().flatten();
+    let xhtml = chapter.xhtml_str()?;
+    let css = chapter.css()?;
     let css: Option<&str> = css.map(|css| -> &str { css });
     let css = css.unwrap_or(book.book_css());
     if !names_image_rendering(xhtml) && !names_image_rendering(css) {
-        return ImageRendering::Auto;
+        return Ok(ImageRendering::Auto);
     }
-    style
+    Ok(style
         .get_or_init(|| image_style(css, xhtml, chapter.href(), page, scheme))
         .as_ref()
-        .map_or(ImageRendering::Auto, |s| s.images.rendering())
+        .map_or(ImageRendering::Auto, |s| s.images.rendering()))
 }
 
 #[cfg(not(feature = "epub"))]
@@ -730,8 +763,8 @@ fn image_rendering_of(
     _: &FixedLayoutPage,
     _: crate::ColorScheme,
     _: &std::cell::OnceCell<Option<crate::css::ComputedStyle>>,
-) -> ImageRendering {
-    ImageRendering::Auto
+) -> Result<ImageRendering> {
+    Ok(ImageRendering::Auto)
 }
 
 /// CSS の性質の名前は大文字と小文字を区別しない。
@@ -823,7 +856,7 @@ pub fn fixed_layout_spread_pages(
     viewport_width: f32,
     viewport_height: f32,
     cover_alone: bool,
-) -> Result<Vec<FixedSheet>> {
+) -> Result<Vec<FixedPageLayout>> {
     crate::book::guard(|| {
         let spreads = fixed_layout_spreads(book, viewport_width, viewport_height, cover_alone);
         let mut pages = Vec::with_capacity(spreads.len());
@@ -867,7 +900,7 @@ pub fn fixed_layout_single_page(
     page_index: usize,
     viewport_width: f32,
     viewport_height: f32,
-) -> Result<Option<FixedSheet>> {
+) -> Result<Option<FixedPageLayout>> {
     crate::book::guard(|| {
         let Some(page) = book.fixed_pages().get(page_index) else {
             return Ok(None);
@@ -1137,6 +1170,52 @@ mod tests {
         assert!(fixed_layout_single_page(&book, 0, f32::NAN, 600.0)
             .unwrap()
             .is_none());
+    }
+
+    /// 章かシートを読めなかった回の答えは覚えないので、読めた回は、失敗の無い本と同じになる。
+    #[test]
+    #[cfg(feature = "epub")]
+    fn a_failed_read_is_not_remembered_as_the_style_of_a_page_image() {
+        use crate::book::read_fault::{arm, Part};
+        let style = "width:100%;height:100%;image-rendering:pixelated";
+        let parts = |href: &str| {
+            let mut book = BookParts {
+                title: "固定".to_string(),
+                chapters: vec![chapter(
+                    href,
+                    &format!("<p><img src=\"p.png\" style=\"{style}\"/></p>"),
+                )],
+                fixed_layout: true,
+                fixed_layout_pages: vec![fixed_page(0, Some(0), Some(("p.png", 100, 100)))],
+                ..BookParts::default()
+            }
+            .into_book();
+            book.images.insert(
+                "p.png".to_string(),
+                png_bytes(100, 100, [0, 0, 0, 255]).into(),
+            );
+            book
+        };
+        let drawn = |book: &Book| {
+            let sheet = fixed_layout_single_page(book, 0, 800.0, 600.0)
+                .unwrap()
+                .unwrap();
+            let image = sheet.page.images().next().unwrap();
+            (image.rect, image.image_rendering())
+        };
+        let expected = drawn(&parts("whole.xhtml"));
+        assert_eq!(expected.0.height, 600.0, "the page image is stretched");
+        for (href, part) in [
+            ("fault-style-text.xhtml", Part::Xhtml),
+            ("fault-style-sheet.xhtml", Part::Css),
+        ] {
+            let book = parts(href);
+            let armed = arm(href, part, crate::ErrorKind::Io);
+            let failed = fixed_layout_single_page(&book, 0, 800.0, 600.0);
+            assert_eq!(failed.unwrap_err().kind(), crate::ErrorKind::Io, "{href}");
+            drop(armed);
+            assert_eq!(drawn(&book), expected, "{href}");
+        }
     }
 
     #[test]

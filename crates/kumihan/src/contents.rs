@@ -8,11 +8,12 @@
 //! book out.
 
 use crate::assist::svg_name;
-use crate::book::{Book, PageProgressionDirection, TocEntry};
+use crate::book::{is_retryable_read, Book, PageProgressionDirection, TocEntry};
 use crate::html::{is_blank_line_block, ElemId, Inline};
 use crate::html::{parse_chapter_to_report, ParsedChapter};
 use crate::location::{BookPosition, CharOffset, TextRange};
 use crate::reading::SpreadDirection;
+use crate::search::UnreadChapter;
 use crate::WritingMode;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -213,14 +214,19 @@ pub struct BookStats {
     pub total_links: usize,
     /// Entries in the table of contents.
     pub toc_entries: usize,
+    /// The chapters that could not be read, in reading order. Their entries in
+    /// [`chapters`](BookStats::chapters) count nothing.
+    pub unread: Vec<UnreadChapter>,
 }
 
 /// Statistics of the book.
 ///
 /// # Errors
 ///
-/// When a chapter cannot be read; [`Error::chapter_index`](crate::Error::chapter_index)
-/// says which.
+/// When reading a chapter fails in a way that may succeed if tried again
+/// ([`ErrorKind::Io`](crate::ErrorKind::Io));
+/// [`Error::chapter_index`](crate::Error::chapter_index) says which. A chapter
+/// that is broken counts nothing and is listed in [`BookStats::unread`].
 pub fn book_stats(book: &Book) -> crate::Result<BookStats> {
     crate::book::guard(|| {
         let mut chapters = Vec::with_capacity(book.chapters.len());
@@ -228,8 +234,24 @@ pub fn book_stats(book: &Book) -> crate::Result<BookStats> {
         let mut total_chars_all = 0usize;
         let mut total_images = 0usize;
         let mut total_links = 0usize;
+        let mut unread = Vec::new();
         for (i, chapter) in book.chapters.iter().enumerate() {
-            let parsed = read_chapter(book, i)?;
+            let parsed = match read_chapter(book, i) {
+                Ok(parsed) => parsed,
+                Err(error) if !is_retryable_read(&error) => {
+                    unread.push(UnreadChapter::new(i, error));
+                    chapters.push(ChapterStats {
+                        chapter_index: i,
+                        href: chapter.href.clone(),
+                        linear: chapter.linear,
+                        chars: 0,
+                        images: 0,
+                        links: 0,
+                    });
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let chars = parsed.plain_text.chars().count();
             let mut images = 0usize;
             let mut links = 0usize;
@@ -272,6 +294,7 @@ pub fn book_stats(book: &Book) -> crate::Result<BookStats> {
             total_images,
             total_links,
             toc_entries: book.toc.len(),
+            unread,
         })
     })
 }

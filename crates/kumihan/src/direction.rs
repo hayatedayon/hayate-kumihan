@@ -76,6 +76,7 @@ pub(crate) fn root_writing_mode(sheet: &StyleSheet, xhtml: &str) -> Option<Eleme
 }
 
 /// 本の根の向き。本文の流れの先頭の章（無ければ先頭の章）の根が言う値。章を読めなければ `None`。
+/// 使い始めるときは、読めないことを `None` にせず `Result` で返す。
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "ページの進む向きはまだこの値を読まない")

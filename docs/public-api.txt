@@ -140,8 +140,8 @@ Book | struct | {  ..private }
     .warnings:fn(self: &Self) -> &[BookWarning]
     .info:fn(self: &Self) -> BookInfo
     .text_in:fn<impl Into<BookRange>>(self: &Self, range: impl Into) -> Result<String>
-    .position_at_fraction:fn(self: &Self, fraction: f32) -> Result<BookPosition>
-    .position_at_fraction_with:fn(self: &Self, fraction: f32, non_linear: NonLinear) -> Result<BookPosition>
+    .position_at_fraction:fn(self: &Self, fraction: f32) -> Result<FractionPosition>
+    .position_at_fraction_with:fn(self: &Self, fraction: f32, non_linear: NonLinear) -> Result<FractionPosition>
     .image_info:fn(self: &Self, href: &str) -> Option<ImageInfo>
     .image_infos:fn(self: &Self) -> Vec<ImageInfo>
     .cover_bytes:fn(self: &Self) -> Option<Arc<[u8]>>
@@ -247,7 +247,7 @@ BookRange | struct | {  ..private }
     .start:fn(self: &Self) -> BookPosition
     .end:fn(self: &Self) -> BookPosition
     .is_empty:fn(self: &Self) -> bool
-    .chapter_ranges:fn(self: &Self, book: &Book) -> Result<Vec<ChapterRange>>
+    .chapter_ranges:fn(self: &Self, book: &Book) -> Result<ChapterRanges>
 BookSession | struct | {  ..private }
     traits: Debug
     auto: Send, Sync, Unpin
@@ -359,6 +359,9 @@ ChapterRange | struct | {  ..private }
     .is_empty:fn(self: &Self) -> bool
     .contains:fn(self: &Self, position: BookPosition) -> bool
     .intersects:fn(self: &Self, other: ChapterRange) -> bool
+ChapterRanges | struct [non_exhaustive] | { ranges: Vec<ChapterRange>, unread: Vec<UnreadChapter> }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 ChapterSpec | struct | {  ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
@@ -467,7 +470,7 @@ EngineStats | struct [non_exhaustive] | { user_fonts: usize, book_fonts: usize, 
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 Error | struct | {  ..private }
-    traits: Debug, Display, Error, From
+    traits: Clone, Debug, Display, Error, From
     auto: Send, Sync, Unpin
     .kind:fn(self: &Self) -> ErrorKind
     .io_error_kind:fn(self: &Self) -> Option<std::io::ErrorKind>
@@ -488,11 +491,11 @@ FixedLayoutPage | struct [non_exhaustive] | { spine_index: usize, chapter_index:
     auto: Send, Sync, Unpin
     .has_text_positions:fn(self: &Self) -> bool
     .is_reflowable:fn(self: &Self) -> bool
+FixedPageLayout | struct [non_exhaustive] | { page: Page, warnings: Vec<LayoutWarning> }
+    traits: Clone, Debug
+    auto: Send, Sync, Unpin
 FixedPagePlacement | struct [non_exhaustive] | { page_index: usize, x: f32, y: f32, width: f32, height: f32, scale: f32 }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
-    auto: Send, Sync, Unpin
-FixedSheet | struct [non_exhaustive] | { page: Page, warnings: Vec<LayoutWarning> }
-    traits: Clone, Debug
     auto: Send, Sync, Unpin
 FixedSpread | struct [non_exhaustive] | { placements: Vec<FixedPagePlacement> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
@@ -531,6 +534,9 @@ Format | enum [non_exhaustive] | { Epub, Aozora, Html, Markdown, Fb2, Mobi, Kfx,
     .SNIFF_LEN: const usize
     .sniff:fn(bytes: &[u8]) -> Option<Format>
     .from_extension:fn(extension: &str) -> Result<Format>
+FractionPosition | struct [non_exhaustive] | { position: BookPosition, unread: Vec<UnreadChapter> }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 GenericFamily | enum [non_exhaustive] | { Serif, SansSerif, Monospace, Cursive, Fantasy, Math }
     traits: Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1071,7 +1077,7 @@ Transform | struct | (pub [f32; 6])
     .apply:fn<impl Into<Point>>(self: &Self, point: impl Into) -> Point
     .is_identity:fn(self: &Self) -> bool
 UnreadChapter | struct [non_exhaustive] | { chapter_index: usize, error: Error }
-    traits: Debug
+    traits: Clone, Debug, Eq, PartialEq
     auto: Send, Sync, Unpin
 VALUE_FORMAT | constant | u32
 WritingMode | enum | { Vertical, Horizontal }
@@ -1223,8 +1229,8 @@ book::Book | struct | {  ..private }
     .warnings:fn(self: &Self) -> &[BookWarning]
     .info:fn(self: &Self) -> BookInfo
     .text_in:fn<impl Into<BookRange>>(self: &Self, range: impl Into) -> Result<String>
-    .position_at_fraction:fn(self: &Self, fraction: f32) -> Result<BookPosition>
-    .position_at_fraction_with:fn(self: &Self, fraction: f32, non_linear: NonLinear) -> Result<BookPosition>
+    .position_at_fraction:fn(self: &Self, fraction: f32) -> Result<FractionPosition>
+    .position_at_fraction_with:fn(self: &Self, fraction: f32, non_linear: NonLinear) -> Result<FractionPosition>
     .image_info:fn(self: &Self, href: &str) -> Option<ImageInfo>
     .image_infos:fn(self: &Self) -> Vec<ImageInfo>
     .cover_bytes:fn(self: &Self) -> Option<Arc<[u8]>>
@@ -1337,6 +1343,9 @@ book::FixedLayoutPage | struct [non_exhaustive] | { spine_index: usize, chapter_
     auto: Send, Sync, Unpin
     .has_text_positions:fn(self: &Self) -> bool
     .is_reflowable:fn(self: &Self) -> bool
+book::FractionPosition | struct [non_exhaustive] | { position: BookPosition, unread: Vec<UnreadChapter> }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 book::GuideEntry | struct [non_exhaustive] | { kind: String, title: String, href: String, fragment: Option<String>, chapter_index: Option<usize>, char_offset: Option<CharOffset> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1412,7 +1421,7 @@ cache::PaginationCache | struct | {  ..private }
     auto: Send, Sync, Unpin
     .FORMAT: const u32
     .from_pagination:fn(pagination: &Pagination) -> Result<Self, CacheError>
-    .builder:fn(book: &Book, settings: &LayoutSettings, font_key: LayoutEnvironmentKey) -> PaginationCacheBuilder
+    .builder:fn(book: &Book, settings: &LayoutSettings, font_key: LayoutEnvironmentKey) -> Result<PaginationCacheBuilder>
     .check:fn(self: &Self, book: &Book, settings: &LayoutSettings, font_key: LayoutEnvironmentKey) -> Result<(), CacheError>
     .page_count:fn(self: &Self) -> usize
     .page_range:fn(self: &Self, page_index: usize) -> Option<ChapterRange>
@@ -1451,7 +1460,7 @@ contents | mod |
 contents::BookLink | struct [non_exhaustive] | { at: BookPosition, target: Option<BookPosition>, text: String, href: Arc<str>, kind: LinkKind }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-contents::BookStats | struct [non_exhaustive] | { chapters: Vec<ChapterStats>, total_chars: usize, total_chars_all: usize, total_images: usize, total_links: usize, toc_entries: usize }
+contents::BookStats | struct [non_exhaustive] | { chapters: Vec<ChapterStats>, total_chars: usize, total_chars_all: usize, total_images: usize, total_links: usize, toc_entries: usize, unread: Vec<UnreadChapter> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 contents::ChapterImage | struct [non_exhaustive] | { at: BookPosition, source: ImageSource, alt: String ..private }
@@ -1745,11 +1754,11 @@ display::Transform | struct | (pub [f32; 6])
     .apply:fn<impl Into<Point>>(self: &Self, point: impl Into) -> Point
     .is_identity:fn(self: &Self) -> bool
 fixed_layout | mod | 
+fixed_layout::FixedPageLayout | struct [non_exhaustive] | { page: Page, warnings: Vec<LayoutWarning> }
+    traits: Clone, Debug
+    auto: Send, Sync, Unpin
 fixed_layout::FixedPagePlacement | struct [non_exhaustive] | { page_index: usize, x: f32, y: f32, width: f32, height: f32, scale: f32 }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
-    auto: Send, Sync, Unpin
-fixed_layout::FixedSheet | struct [non_exhaustive] | { page: Page, warnings: Vec<LayoutWarning> }
-    traits: Clone, Debug
     auto: Send, Sync, Unpin
 fixed_layout::FixedSpread | struct [non_exhaustive] | { placements: Vec<FixedPagePlacement> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
@@ -1768,9 +1777,9 @@ fixed_layout::SpreadThresholds | struct [non_exhaustive] | { both: f32, landscap
 fixed_layout::can_choose_fixed_view | function | fn(book: &Book) -> bool
 fixed_layout::can_shift_fixed_spread | function | fn(book: &Book) -> bool
 fixed_layout::fixed_layout_scroll_placements | function | fn(book: &Book, viewport_width: f32, zoom: f32) -> Vec<FixedPagePlacement>
-fixed_layout::fixed_layout_single_page | function | fn(book: &Book, page_index: usize, viewport_width: f32, viewport_height: f32) -> Result<Option<FixedSheet>>
-fixed_layout::fixed_layout_spread_page | function | fn(book: &Book, spread: &FixedSpread, viewport_width: f32, viewport_height: f32) -> Result<FixedSheet>
-fixed_layout::fixed_layout_spread_pages | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, cover_alone: bool) -> Result<Vec<FixedSheet>>
+fixed_layout::fixed_layout_single_page | function | fn(book: &Book, page_index: usize, viewport_width: f32, viewport_height: f32) -> Result<Option<FixedPageLayout>>
+fixed_layout::fixed_layout_spread_page | function | fn(book: &Book, spread: &FixedSpread, viewport_width: f32, viewport_height: f32) -> Result<FixedPageLayout>
+fixed_layout::fixed_layout_spread_pages | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, cover_alone: bool) -> Result<Vec<FixedPageLayout>>
 fixed_layout::fixed_layout_spreads | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, cover_alone: bool) -> Vec<FixedSpread>
 fixed_layout::fixed_layout_spreads_with_options | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, options: &FixedSpreadOptions) -> Vec<FixedSpread>
 fixed_layout::fixed_layout_width_placement | function | fn(book: &Book, page_index: usize, viewport_width: f32, zoom: f32) -> Option<FixedPagePlacement>
@@ -1936,8 +1945,8 @@ reading::PageLabelSource | enum [non_exhaustive] | { Print, Sequential }
 reading::PageProgress | struct [non_exhaustive] | { page_index: usize, total_pages: usize, remaining_pages: usize, chapter_page_index: usize, chapter_total_pages: usize, chapter_remaining_pages: usize }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-reading::ReadingProgress | struct [non_exhaustive] | { position: BookPosition, chapter_fraction: f32, book_fraction: f32, chars_before: usize, total_chars: usize, remaining_chars: usize }
-    traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+reading::ReadingProgress | struct [non_exhaustive] | { position: BookPosition, chapter_fraction: f32, book_fraction: f32, chars_before: usize, total_chars: usize, remaining_chars: usize, unread: Vec<UnreadChapter> }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 reading::Spread | struct [non_exhaustive] | { index: usize, left_page: Option<usize>, right_page: Option<usize>, placements: Vec<SpreadPlacement> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
@@ -1980,7 +1989,7 @@ search::SearchSummary | struct [non_exhaustive] | { hits: usize, unread: Vec<Unr
     traits: Debug, Default
     auto: Send, Sync, Unpin
 search::UnreadChapter | struct [non_exhaustive] | { chapter_index: usize, error: Error }
-    traits: Debug
+    traits: Clone, Debug, Eq, PartialEq
     auto: Send, Sync, Unpin
 search::search_book | function | fn(book: &Book, query: &str, options: &SearchOptions) -> Result<SearchResults>
 search::search_book_each | function | fn(book: &Book, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<SearchSummary>

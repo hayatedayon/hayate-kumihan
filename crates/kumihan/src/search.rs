@@ -94,8 +94,12 @@ pub struct SearchSummary {
     pub stopped: bool,
 }
 
-/// A chapter that a search could not read.
-#[derive(Debug)]
+/// A chapter that could not be read, so that what a function answers leaves it
+/// out.
+///
+/// Two are equal when they name the same chapter and their errors have the same
+/// [`Error::kind`]; the messages and the underlying errors are not compared.
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct UnreadChapter {
     /// The chapter's index in the reading order.
@@ -104,6 +108,26 @@ pub struct UnreadChapter {
     /// A message longer than 512 bytes is cut to fit and ends in `…`.
     pub error: Error,
 }
+
+impl UnreadChapter {
+    /// 章の番号を付け、長い文は切る。
+    pub(crate) fn new(chapter_index: usize, error: Error) -> Self {
+        Self {
+            chapter_index,
+            error: error
+                .in_chapter(chapter_index)
+                .shortened(MAX_UNREAD_MESSAGE_BYTES),
+        }
+    }
+}
+
+impl PartialEq for UnreadChapter {
+    fn eq(&self, other: &Self) -> bool {
+        self.chapter_index == other.chapter_index && self.error.kind() == other.error.kind()
+    }
+}
+
+impl Eq for UnreadChapter {}
 
 /// One search hit, positioned by chapter + char offset.
 #[derive(Debug, Clone, PartialEq)]
@@ -1371,10 +1395,7 @@ fn search_chapters(
                 stopped = true;
                 break;
             }
-            Err(error) => unread.push(UnreadChapter {
-                chapter_index: ci,
-                error: error.in_chapter(ci).shortened(MAX_UNREAD_MESSAGE_BYTES),
-            }),
+            Err(error) => unread.push(UnreadChapter::new(ci, error)),
         }
     }
     Ok(SearchSummary {

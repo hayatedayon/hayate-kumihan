@@ -1157,3 +1157,62 @@ fn every_function_that_reads_chapters_fails_on_one_that_cannot_be_read() {
         assert_eq!(error.kind(), ErrorKind::Io, "{name}");
     }
 }
+
+/// 読み直しても読めない章は 0 字と数え、数えなかった章として返す。読み直せる失敗はエラー。
+#[test]
+fn a_broken_chapter_is_left_out_of_the_counts_and_named() {
+    use crate::book::read_fault::{arm, Part};
+    use crate::location::BookRange;
+    use crate::{contents, reading};
+    let middle = "fault-left-out.xhtml";
+    let page = |body: &str| format!("<html><body><p>{body}</p></body></html>");
+    let book = BookBuilder::new()
+        .chapter_html("a.xhtml", page("朝の鳥"))
+        .chapter_html(middle, page("昼の鳥が鳴く"))
+        .chapter_html("c.xhtml", page("夕の鳥"))
+        .build()
+        .unwrap();
+    let at = |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset));
+    let _armed = arm(middle, Part::Xhtml, ErrorKind::Corrupt);
+    let left_out = |unread: &[crate::UnreadChapter]| {
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].chapter_index, 1);
+        assert_eq!(unread[0].error.kind(), ErrorKind::Corrupt);
+    };
+
+    let progress = reading::reading_progress(&book, at(2, 1)).unwrap();
+    assert_eq!((progress.chars_before, progress.total_chars), (4, 6));
+    left_out(&progress.unread);
+    assert_eq!(progress, progress.clone());
+    let found = book.position_at_fraction(0.5).unwrap();
+    assert_eq!(found.position, at(2, 0));
+    left_out(&found.unread);
+    let stats = contents::book_stats(&book).unwrap();
+    assert_eq!((stats.total_chars, stats.chapters.len()), (6, 3));
+    assert_eq!(stats.chapters[1].chars, 0);
+    left_out(&stats.unread);
+    let ranges = BookRange::new(at(0, 1), at(2, 2))
+        .chapter_ranges(&book)
+        .unwrap();
+    let chapters: Vec<usize> = ranges.ranges.iter().map(|r| r.chapter_index()).collect();
+    assert_eq!(chapters, [0, 2]);
+    left_out(&ranges.unread);
+}
+
+#[test]
+fn a_pagination_cache_is_not_made_while_a_chapter_may_be_read_later() {
+    use crate::book::read_fault::{arm, Part};
+    use crate::cache::PaginationCache;
+    use crate::fonts::LayoutEnvironmentKey;
+    let book = BookBuilder::new()
+        .chapter_html("fault-cache.xhtml", "<html><body><p>朝</p></body></html>")
+        .build()
+        .unwrap();
+    let settings = crate::LayoutSettings::default();
+    let make = || PaginationCache::builder(&book, &settings, LayoutEnvironmentKey(0)).err();
+    let armed = arm("fault-cache.xhtml", Part::Xhtml, ErrorKind::Io);
+    assert_eq!(make().unwrap().kind(), ErrorKind::Io);
+    drop(armed);
+    let _broken = arm("fault-cache.xhtml", Part::Xhtml, ErrorKind::Corrupt);
+    assert!(make().is_none());
+}

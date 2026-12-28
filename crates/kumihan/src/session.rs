@@ -20,6 +20,7 @@ use crate::css::StyleSheet;
 use crate::display::{
     ClipCoord, ClipPath, DisplayItem, FilterFn, Page, Point, RectPlacement, Transform,
 };
+use crate::fixed_layout::sheet_warnings;
 use crate::fixed_layout::{spread_page, FixedPagePlacement, FixedSpread};
 use crate::fonts::{
     font_key, BookFont, FontKey, FontLease, LayoutEnvironmentKey, UserFontHold, WorkerPool,
@@ -187,6 +188,10 @@ type ReadyChapter = (layout::LayoutOutcome, Vec<PageSpan>);
 /// engine's [`Fonts`], not in the session, so a whole-book layout that starts
 /// later (of another book, or in another session of the same engine) starts
 /// warm.
+///
+/// The methods that only return what the session holds, such as
+/// [`BookSession::book`] and [`BookSession::fonts`], or what the book said when
+/// it was opened, read no chapter and so return no `Result`.
 pub struct BookSession {
     /// この session だけの印。`ChapterPages` が、作った session かを比べる。
     identity: Arc<()>,
@@ -2305,25 +2310,8 @@ fn chapter_out_of_range(chapter_index: usize, chapters: usize) -> Error {
     )
 }
 
-/// 固定レイアウトのページを作るときに読めなかった物。読み直せば読める失敗はエラーに、
-/// ほかは知らせにする。
-pub(crate) fn sheet_warnings(
-    chapter_index: usize,
-    reads: book::ReadNotes,
-) -> Result<Vec<LayoutWarning>> {
-    if let Some(error) = reads.retry {
-        return Err(error);
-    }
-    let mut warnings = Vec::new();
-    if reads.broken {
-        warnings.push(resource_warning(chapter_index));
-    }
-    warnings.extend(image_warnings(chapter_index, &reads.unreadable_images));
-    Ok(warnings)
-}
-
 /// 画像にできなかったものの知らせ。
-fn image_warnings(
+pub(crate) fn image_warnings(
     chapter_index: usize,
     names: &std::collections::BTreeSet<(ImageProblem, String)>,
 ) -> impl Iterator<Item = LayoutWarning> + '_ {
@@ -2351,7 +2339,7 @@ fn image_warnings(
 }
 
 /// 章が上限で途中までになったときの知らせ。
-fn resource_warning(chapter_index: usize) -> LayoutWarning {
+pub(crate) fn resource_warning(chapter_index: usize) -> LayoutWarning {
     LayoutWarning {
         kind: LayoutWarningKind::ResourceFailed,
         chapter_index: Some(chapter_index),
