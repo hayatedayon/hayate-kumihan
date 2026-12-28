@@ -13113,6 +13113,13 @@ struct LineBreaker<'a> {
     shared: Option<&'a RunShared>,
 }
 
+/// 行頭の一覧の印の項目か。
+fn is_list_marker(item: &Item) -> bool {
+    matches!(item, Item::Glyph(g) if g.annotation)
+        || matches!(item, Item::InlineImage { lift: None, .. })
+        || matches!(item, Item::Tcy { glyphs, .. } if glyphs.iter().all(|g| g.annotation))
+}
+
 /// `room` に入る、語の頭の字形の数。分けるたびに進むように、少なくとも 1 まとまりは入れる。
 fn word_fit(glyphs: &[Glyph], room: f32) -> usize {
     let mut used = 0.0;
@@ -13957,9 +13964,10 @@ impl<'a> LineBreaker<'a> {
             }
             if !self.nowrap && adv > max_len {
                 if let Item::Sideways(glyphs, _) = item {
+                    // 行頭の印の後ろは、行の頭と同じに扱う。そうしないと、印だけの行ができる。
                     if line
                         .iter()
-                        .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)))
+                        .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)) || is_list_marker(i))
                     {
                         let room = max_len - used;
                         if word_fit(glyphs, room) < glyphs.len() {
@@ -14340,18 +14348,12 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32
                 let mut allowed = ALLOWED.take();
                 allowed.clear();
                 // 行の頭の一覧の印と、その後ろは空けない。印の前には字下げが並ぶことがある。
-                let is_marker = |item: &Item| {
-                    matches!(item, Item::Glyph(g) if g.annotation)
-                        || matches!(item, Item::InlineImage { lift: None, .. })
-                        || matches!(item, Item::Tcy { glyphs, .. }
-                            if glyphs.iter().all(|g| g.annotation))
-                };
                 let head = line
                     .items
                     .iter()
-                    .take_while(|item| is_marker(item) || matches!(item, Item::Indent(_)))
+                    .take_while(|item| is_list_marker(item) || matches!(item, Item::Indent(_)))
                     .count();
-                let marker = if line.items[..head].iter().any(is_marker) {
+                let marker = if line.items[..head].iter().any(is_list_marker) {
                     head
                 } else {
                     0
@@ -16578,6 +16580,8 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
     let mut inset = 0.0f32;
     let mut inset_best = 0.0f32;
     let mut inset_shrunk = 0.0f32;
+    // `anywhere` の字のまとまりの、ここまでの幅。
+    let mut cluster = 0.0f32;
     // 縦組みの語は、分ける位置の印を入れて数える。写すのは、その語の項目だけ。
     let mut next = 0;
     let words = std::iter::from_fn(|| {
@@ -16624,7 +16628,12 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
             }
             // `anywhere` の字は、どこでも折り返せるものとして最小の幅を数える。
             if let Some(width) = anywhere_width(item) {
-                let width = width + std::mem::take(&mut lead);
+                // まとまりの続きの字は `anywhere` でも分けないので、前の字と合わせて数える。
+                cluster = match item {
+                    Item::Glyph(g) if g.flags.held() => cluster + width,
+                    _ => width,
+                };
+                let width = cluster + std::mem::take(&mut lead);
                 best = best.max(width);
                 shrunk = shrunk.max(width);
                 if inset > 0.0 {
@@ -16660,18 +16669,23 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
                 item.joined() || was_after || item.kinsoku_head_char().is_some_and(head_prohibited);
             // 分けられる語は、割らずに断片の幅を順に数える。分ける位置の無い語は `/` の後で割れる。
             let cuts = match item {
-                Item::Sideways(word, split) => split
-                    .as_ref()
-                    .map(|split| (split.points(word).to_vec(), split.hyphen.advance))
-                    .filter(|(points, _)| !points.is_empty())
-                    .or_else(|| Some((slash_points(word), 0.0)).filter(|(p, _)| !p.is_empty()))
-                    .map(|(points, hyphen)| (word, points, hyphen)),
+                Item::Sideways(word, split) => {
+                    // 語を分ける位置と `/` の後の、どちらでも割れる。前者で割ればハイフンが付く。
+                    let mut points: Vec<(usize, f32)> = split.as_ref().map_or_else(Vec::new, |s| {
+                        let hyphen = s.hyphen.advance;
+                        s.points(word).iter().map(|&p| (p, hyphen)).collect()
+                    });
+                    points.extend(slash_points(word).into_iter().map(|p| (p, 0.0)));
+                    points.sort_by_key(|&(p, _)| p);
+                    points.dedup_by_key(|&mut (p, _)| p);
+                    (!points.is_empty()).then_some((word, points))
+                }
                 _ => None,
             };
-            if let Some((word, points, hyphen_advance)) = cuts {
+            if let Some((word, points)) = cuts {
                 let mut start = 0;
                 let mut first = glued && count < MAX_JOINED;
-                for &point in points.iter().chain(std::iter::once(&word.len())) {
+                for &(point, hyphen_advance) in points.iter().chain([(word.len(), 0.0)].iter()) {
                     let width: f32 = word
                         .get(start..point)
                         .into_iter()
@@ -16685,17 +16699,12 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
                         run = width + std::mem::take(&mut lead);
                         count = 1;
                     }
-                    // 最後の断片のほかは、ここで行が終わるとハイフンが付く。
-                    let hyphen = if point < word.len() {
-                        hyphen_advance
-                    } else {
-                        0.0
-                    };
-                    best = best.max(run + hyphen).max(run);
-                    shrunk = shrunk.max(run + hyphen).max(run);
+                    // ハイフンで割る所で行が終わると、その幅も要る。
+                    best = best.max(run + hyphen_advance);
+                    shrunk = shrunk.max(run + hyphen_advance);
                     if inset > 0.0 {
-                        inset_best = inset_best.max(run + hyphen + inset);
-                        inset_shrunk = inset_shrunk.max(run + hyphen + inset);
+                        inset_best = inset_best.max(run + hyphen_advance + inset);
+                        inset_shrunk = inset_shrunk.max(run + hyphen_advance + inset);
                     }
                     start = point;
                 }
@@ -16728,9 +16737,12 @@ fn anywhere_width(item: &Item) -> Option<f32> {
     let anywhere = |g: &Glyph| matches!(g.wrap, WordWrap::Anywhere | WordWrap::LineAnywhere);
     match item {
         Item::Glyph(g) if anywhere(g) => Some(g.advance),
-        Item::Sideways(glyphs, _) if glyphs.first().is_some_and(anywhere) => {
-            Some(glyphs.iter().map(|g| g.advance).fold(0.0, f32::max))
-        }
+        Item::Sideways(glyphs, _) if glyphs.first().is_some_and(anywhere) => Some(
+            glyphs
+                .chunk_by(|_, b| b.flags.held())
+                .map(|c| c.iter().map(|g| g.advance).sum::<f32>())
+                .fold(0.0, f32::max),
+        ),
         _ => None,
     }
 }
@@ -23313,6 +23325,70 @@ mod table_alloc_tests {
             (widths[0] - 420.0).abs() < 0.01 && widths[1] > 60.0 && widths[1] < 80.0,
             "{widths:?}"
         );
+    }
+
+    fn cell_of(items: Vec<Item>) -> TableCell {
+        TableCell {
+            items,
+            background: None,
+            border: None,
+            padding: 0.0,
+            colspan: 1,
+            rowspan: 1,
+            width: None,
+            min_width: None,
+            max_width: None,
+            line_style: BreakStyle::default(),
+            height: None,
+        }
+    }
+
+    /// `text` を、行の頭の 1 つ分として整形する。`anywhere` なら、どこでも折り返せる字にする。
+    fn shaped(text: &str, anywhere: bool, lang: Option<hyphenate::WordLang>) -> Vec<Item> {
+        let mut fs = FontSystem::new();
+        fs.db_mut()
+            .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
+        let mut shaper = Shaper::new(&mut fs);
+        let mut style = RunStyle::from_computed(
+            &ComputedStyle::default(),
+            &LayoutSettings::default(),
+            &Default::default(),
+        );
+        let shape = std::rc::Rc::make_mut(&mut style.shape);
+        shape.word_lang = lang;
+        let mut items = Vec::new();
+        push_horizontal_text(&mut shaper, text, 20.0, &style, 0, &mut items);
+        if anywhere {
+            for item in &mut items {
+                item.for_each_glyph_mut(|g| g.wrap = WordWrap::Anywhere);
+            }
+        }
+        items
+    }
+
+    /// `anywhere` でも分けないまとまりは、欄の最小の幅にまとめて数える。
+    #[test]
+    fn an_unbreakable_cluster_is_counted_whole_in_the_narrowest_column() {
+        let mut items = shaped("ああああ", true, None);
+        for item in items.iter_mut().skip(1).take(2) {
+            item.first_glyph_mut().unwrap().flags.set_held();
+        }
+        let want: f32 = items.iter().take(3).map(Item::advance).sum();
+        assert_eq!(cell_min_content_len(&cell_of(items)).0, want);
+    }
+
+    /// 分ける位置と `/` の両方がある語は、どちらでも割れるものとして最小の幅を数える。
+    #[cfg(feature = "hyphenation-en")]
+    #[test]
+    fn a_word_with_points_and_slashes_is_cut_at_both() {
+        let lang = Some(hyphenate::WordLang::ENGLISH);
+        let word = shaped("and/or-extraordinary", false, lang);
+        let narrowest = cell_min_content_len(&cell_of(word)).0;
+        let head: f32 = shaped("and/or-", false, None)
+            .iter()
+            .map(Item::advance)
+            .sum();
+        assert!(narrowest < head, "{narrowest} {head}");
     }
 
     #[test]
