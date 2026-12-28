@@ -20881,8 +20881,12 @@ fn advance(state: &mut FlowState, book: &Book, run: LayoutRun, bg_cache: &mut Im
             paged
                 .moved_text
                 .extend(table::order_row_groups(&mut rows).map(|(lo, hi)| (chapter, lo, hi)));
-            if table::wrap_columns(&mut rows) {
+            let (over_columns, over_slots) = table::wrap_columns(&mut rows);
+            if over_columns {
                 run.state.table_over_columns.set(true);
+            }
+            if over_slots {
+                run.state.table_over_slots.set(true);
             }
             if paged.page.items.is_empty() {
                 paged.page.chapter_index = chapter;

@@ -1,7 +1,7 @@
 //! 表の升目。セルが結合で覆う升をよけて、行と列の番号を決める。組版と、ほかの読み手が同じ
 //! 数え方を使う。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 /// [`place_in_grid`] の結果。
 pub(crate) struct Grid {
@@ -41,9 +41,50 @@ where
     }
 }
 
+/// 行ごとの、自分を含めて同じ行の集まりに残る行の数。`rows` は行ごとの（表, 集まり）で、別の表の
+/// 行（入れ子の表の行）は、外の表の集まりを分けない。
+pub(crate) fn rows_left<G: PartialEq + Copy>(
+    rows: impl DoubleEndedIterator<Item = (usize, G)> + ExactSizeIterator,
+) -> Vec<usize> {
+    // 表ごとの、今の集まりと、その最後の行。
+    let mut last: HashMap<usize, (G, usize)> = HashMap::new();
+    let mut left = vec![0; rows.len()];
+    for (r, (table, group)) in rows.enumerate().rev() {
+        let end = match last.get(&table) {
+            Some(&(same, end)) if same == group => end,
+            _ => {
+                last.insert(table, (group, r));
+                r
+            }
+        };
+        left[r] = end - r + 1;
+    }
+    left
+}
+
+/// `rowspan` が覆う行の数。行の集まりの終わりで切る（HTML の決まり）。0 は集まりの終わりまで。
+pub(crate) fn clip_rowspan(rowspan: usize, left: usize) -> usize {
+    match rowspan {
+        0 => left,
+        n => n.min(left),
+    }
+    .max(1)
+}
+
 /// 1 行の、覆われた列のビットの並び。
 type Columns = [u64; COLUMN_WORDS];
 const COLUMN_WORDS: usize = super::MAX_COLUMNS.div_ceil(64);
+
+/// 表全体の `rowspan` が下の行で覆う升の数を `left` までにして、認める `rowspan` を返す。超える
+/// 結合は効かせない（1）。行をまたぐセルを行ごとにたどる手間を、升の数の上限で抑える。
+pub(crate) fn within_budget(left: &mut usize, colspan: usize, rowspan: usize) -> usize {
+    let cost = rowspan.saturating_sub(1).saturating_mul(colspan);
+    if cost > *left {
+        return 1;
+    }
+    *left -= cost;
+    rowspan
+}
 
 /// 上の行から続く升の覚え。先頭が今の行。
 pub(crate) struct Slots {
@@ -82,7 +123,9 @@ impl Slots {
     /// 今の行の `column` に置いた升が、後ろの行で覆う列を覚える。表の最後の列は覚えないので、
     /// 列の上限のある表では、覆われない列が行ごとに 1 つは残る。
     pub(crate) fn cover(&mut self, column: usize, colspan: usize, rowspan: usize) {
-        if rowspan <= 1 {
+        // 印を付ける列が無ければ、行の覚えを伸ばさずに戻る。
+        let end = (column + colspan).min(super::MAX_COLUMNS - 1);
+        if rowspan <= 1 || column >= end {
             return;
         }
         if self.live >= self.max_slots {
@@ -92,12 +135,16 @@ impl Slots {
         if self.occupied.len() < rowspan {
             self.occupied.resize(rowspan, [0; COLUMN_WORDS]);
         }
-        let end = (column + colspan).min(super::MAX_COLUMNS - 1);
+        // 語ごとにまとめて印を付ける（行の数だけの手間にする）。
         for covered in self.occupied.iter_mut().take(rowspan).skip(1) {
-            for slot in column..end {
-                let (word, bit) = (&mut covered[slot / 64], 1 << (slot % 64));
-                self.live += usize::from(*word & bit == 0);
-                *word |= bit;
+            let mut from = column;
+            while from < end {
+                let word = from / 64;
+                let to = end.min((word + 1) * 64);
+                let mask = (u64::MAX >> (64 - (to - from))) << (from % 64);
+                self.live += (mask & !covered[word]).count_ones() as usize;
+                covered[word] |= mask;
+                from = to;
             }
         }
     }
@@ -145,6 +192,24 @@ mod tests {
         assert_eq!(slots.free_from(5000), 5000);
         slots.end_row();
         assert_eq!(slots.free_from(0), 0);
+    }
+
+    #[test]
+    fn a_span_in_the_last_column_keeps_no_rows() {
+        let mut slots = Slots::new(usize::MAX);
+        slots.cover(super::super::MAX_COLUMNS - 1, 1, 65_534);
+        assert_eq!(slots.occupied.len(), 0);
+    }
+
+    #[test]
+    fn row_spans_end_at_their_row_group() {
+        // 表 0 は 2 行と 1 行の集まり。間の表 1 の行は、表 0 の集まりを分けない。
+        let rows = [(0, 'a'), (1, 'x'), (0, 'a'), (0, 'b')];
+        assert_eq!(rows_left(rows.into_iter()), [3, 1, 1, 1]);
+        assert_eq!(clip_rowspan(0, 3), 3);
+        assert_eq!(clip_rowspan(9, 2), 2);
+        assert_eq!(clip_rowspan(2, 3), 2);
+        assert_eq!(clip_rowspan(1, 3), 1);
     }
 
     #[test]

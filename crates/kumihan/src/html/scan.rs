@@ -289,20 +289,18 @@ impl<'a> ElemAttrs<'a> {
     }
 
     pub(super) fn colspan(&self) -> usize {
-        span_value(self.colspan)
+        span_value(self.colspan).map_or(1, |n| n.clamp(1, 64))
     }
 
+    /// 0 は行の集まりの終わりまで。上限は HTML の決まりの 65,534。覆う行は、表にある行で切る。
     pub(super) fn rowspan(&self) -> usize {
-        span_value(self.rowspan)
+        span_value(self.rowspan).map_or(1, |n| n.min(65_534))
     }
 }
 
-/// Parse a `colspan`/`rowspan` value (1 when absent/invalid).
-fn span_value(raw: Option<&str>) -> usize {
-    raw.and_then(|v| attr_value(v).trim().parse::<usize>().ok())
-        .filter(|n| *n >= 1)
-        .unwrap_or(1)
-        .min(64)
+/// Parse a `colspan`/`rowspan` value (`None` when absent/invalid).
+fn span_value(raw: Option<&str>) -> Option<usize> {
+    raw.and_then(|v| attr_value(v).trim().parse().ok())
 }
 
 /// タグの中身の先頭の名前（接頭辞を含む。閉じタグの `/` は飛ばす）。大文字・小文字はそのまま。

@@ -20,8 +20,8 @@ pub struct ElemRef {
     pub type_count: u32,
     /// `colspan` attribute (`td`/`th` only, default 1).
     pub colspan: u8,
-    /// `rowspan` attribute (`td`/`th` only, default 1).
-    pub rowspan: u8,
+    /// `rowspan` attribute (`td`/`th` only, default 1; 0 spans to the end of the row group).
+    pub rowspan: u16,
     /// No element children and no text (`:empty`).
     pub is_empty: bool,
     /// 名前空間と属性（木の要素と共有する）。
@@ -266,7 +266,7 @@ impl ElemRef {
             Some(Arc::new(own))
         };
         self.colspan = colspan.min(255) as u8;
-        self.rowspan = rowspan.min(255) as u8;
+        self.rowspan = u16::try_from(rowspan).unwrap_or(u16::MAX);
     }
 
     /// 前の兄弟の一覧（古いほうから）と、その要素を引く木、窓の先頭の位置。

@@ -12,8 +12,8 @@ use crate::anchor_table::{AnchorTable, Anchors};
 use crate::book::{is_retryable_read, Book};
 use crate::css::own_lang_attr;
 use crate::html::{
-    decode_entities, parse_chapter_numbered, place_in_grid, resolve_link, tag_qname, Block, ElemId,
-    ElemRef, Inline, Lexer, ParsedChapter,
+    clip_rowspan, decode_entities, parse_chapter_numbered, place_in_grid, resolve_link, rows_left,
+    tag_qname, within_budget, Block, ElemId, ElemRef, Inline, Lexer, ParsedChapter,
 };
 use crate::layout::{
     chapter_for_a11y, A11yChapter, Collected, Generated, HiddenStyles, Piece, RunShared, Shown,
@@ -2619,16 +2619,24 @@ fn lay_out_tables(tree: &mut A11yTree) {
                 _ => next += 1,
             }
         }
+        // 行の集まりは `tr` の親（`thead`・`tbody`・`tfoot`、直接置いた行は表）。
+        let left = rows_left(row_nodes.iter().map(|&row| {
+            let id = tree.elem_of(tree.nodes[row as usize].rare);
+            (0, id.and_then(|id| tree.parsed.elems.parent(id)))
+        }));
+        let mut budget = crate::layout::MAX_TABLE_SLOTS;
         let spans: Vec<Vec<(usize, usize)>> = rows
             .iter()
-            .map(|cells| {
+            .zip(left)
+            .map(|(cells, left)| {
                 cells
                     .iter()
                     .map(|&c| {
                         let elem = A11yNode { tree, at: c }.elem();
-                        elem.map_or((1, 1), |e| {
-                            (usize::from(e.colspan.max(1)), usize::from(e.rowspan.max(1)))
-                        })
+                        let (colspan, rowspan) = elem.map_or((1, 1), |e| (e.colspan, e.rowspan));
+                        let colspan = usize::from(colspan.max(1));
+                        let rowspan = clip_rowspan(usize::from(rowspan), left);
+                        (colspan, within_budget(&mut budget, colspan, rowspan))
                     })
                     .collect()
             })
@@ -2646,7 +2654,7 @@ fn lay_out_tables(tree: &mut A11yTree) {
             .map(|(&(row, column), (column_span, row_span))| CellData {
                 row: row as u32,
                 column: column as u32,
-                row_span: (row_span as u32).min(row_count - row as u32),
+                row_span: row_span as u32,
                 column_span: column_span as u32,
                 ..CellData::default()
             })
@@ -3873,7 +3881,7 @@ mod tests {
 
     /// 組版の升目が木と合わない形（理由、本文）。木は HTML の表のとおりで、違いは組版の作り。
     /// 組版が直ったら、`table_cells_are_placed_as_the_layout_places_them` へ移す。
-    const LAYOUT_DIFFERS: [(&str, &str); 3] = [
+    const LAYOUT_DIFFERS: [(&str, &str); 2] = [
         (
             "入れ子の表: 組版は中の表で外の表を分ける",
             "<table><tr><td>a<table><tr><td>in</td></tr></table></td><td>b</td></tr>\
@@ -3883,10 +3891,6 @@ mod tests {
             "先に書いた tfoot: 組版は表の終わりに置く",
             "<table><tfoot><tr><td>f</td><td>g</td></tr></tfoot>\
              <tbody><tr><td>b</td></tr></tbody></table>",
-        ),
-        (
-            "行より長い rowspan: 組版は切らない",
-            "<table><tr><td rowspan=\"9\">a</td><td>b</td></tr></table>",
         ),
     ];
 
@@ -3915,6 +3919,14 @@ mod tests {
             "<table><tr><td>a</td></tr><tr><td>b</td><td>c</td></tr></table>",
             "<table><tr><td><p>a</p><p>b</p></td><td>c</td></tr></table>",
             "<table><tr><td>a</td></tr></table><table><tr><td>b</td><td>c</td></tr></table>",
+            // `rowspan` は行の集まりの終わりで切る。
+            "<table><tr><td rowspan=\"9\">a</td><td>b</td></tr></table>",
+            "<table><tbody><tr><td rowspan=\"9\">a</td><td>b</td></tr><tr><td>c</td></tr></tbody>\
+             <tbody><tr><td>d</td><td>e</td></tr></tbody></table>",
+            "<table><thead><tr><th rowspan=\"0\">h</th><th>i</th></tr></thead>\
+             <tbody><tr><td rowspan=\"0\">a</td><td>b</td></tr><tr><td>c</td></tr>\
+             <tr><td>d</td></tr></tbody><tfoot><tr><td>f</td></tr></tfoot></table>",
+            "<table><tr><td rowspan=\"0\">a</td><td>b</td></tr><tr><td>c</td></tr></table>",
         ]
         .map(str::to_string)
         .to_vec();

@@ -491,7 +491,7 @@ pub(super) struct PlacedCell<'a> {
     pub(super) row: usize,
     pub(super) col: usize,
     pub(super) colspan: usize,
-    /// 表の残りの行で切った `rowspan`。
+    /// 行の集まりの残りの行で切った `rowspan`。
     pub(super) rowspan: usize,
     pub(super) cell: &'a TableCell,
 }
@@ -499,40 +499,53 @@ pub(super) struct PlacedCell<'a> {
 /// Assign each cell a grid position, skipping slots already
 /// covered by an earlier cell's colspan/rowspan.
 pub(super) fn place_cells(rows: &[TableRow]) -> (Vec<PlacedCell<'_>>, usize, bool) {
-    let n = rows.len();
-    let span =
-        |r: usize, cell: &TableCell| (cell.spec.colspan.max(1), cell.spec.rowspan.clamp(1, n - r));
+    let spans_rows = rows
+        .iter()
+        .any(|row| row.cells.iter().any(|c| c.spec.rowspan != 1));
+    // 行をまたぐセルの無い表では、行の集まりを調べない。
+    let left = spans_rows.then(|| rows_left_of(rows));
+    let mut budget = table_borders::MAX_TABLE_SLOTS;
+    let mut cut = false;
+    // 行の順のセルの `(colspan, rowspan)`。
+    let mut spans = Vec::with_capacity(rows.iter().map(|row| row.cells.len()).sum());
+    for (r, row) in rows.iter().enumerate() {
+        for cell in &row.cells {
+            let colspan = cell.spec.colspan.max(1);
+            let (rowspan, over_budget) = left.as_ref().map_or((1, false), |left| {
+                covered_rows(&mut budget, colspan, cell.spec.rowspan, left[r])
+            });
+            cut |= over_budget;
+            spans.push((colspan, rowspan));
+        }
+    }
+    let mut next = spans.iter().copied();
     let grid = crate::html::place_in_grid(
         rows.iter()
-            .enumerate()
-            .map(|(r, row)| row.cells.iter().map(move |cell| span(r, cell))),
+            .map(|row| next.by_ref().take(row.cells.len()).collect::<Vec<_>>()),
         table_borders::MAX_TABLE_SLOTS,
     );
     #[cfg(test)]
     PLACED_TABLES.with(|tables| {
-        let spans = rows.iter().flat_map(|row| &row.cells);
         tables.borrow_mut().push(
             grid.cells
                 .iter()
-                .zip(spans)
-                .map(|(&(r, c), cell)| (r, c, cell.spec.colspan.max(1), cell.spec.rowspan.max(1)))
+                .zip(&spans)
+                .map(|(&(r, c), &(colspan, rowspan))| (r, c, colspan, rowspan))
                 .collect(),
         );
     });
     let cells = rows.iter().flat_map(|row| row.cells.iter()).zip(grid.cells);
     let placed = cells
-        .map(|(cell, (row, col))| {
-            let (colspan, rowspan) = span(row, cell);
-            PlacedCell {
-                row,
-                col,
-                colspan,
-                rowspan,
-                cell,
-            }
+        .zip(spans)
+        .map(|((cell, (row, col)), (colspan, rowspan))| PlacedCell {
+            row,
+            col,
+            colspan,
+            rowspan,
+            cell,
         })
         .collect();
-    (placed, grid.columns, grid.dropped)
+    (placed, grid.columns, grid.dropped || cut)
 }
 
 /// 行ごとの、置いたセルの番号（`placed` の並びのまま）と、前の行から続く rowspan に
@@ -686,7 +699,7 @@ pub(super) struct TableRow {
 
 /// 列の数の上限を超える升は、次の行に置く（字は落とさない）。列は、上の行から続く升を飛ばした
 /// 後で数える。超えた行があれば `true`。
-pub(super) fn wrap_columns(rows: &mut Vec<TableRow>) -> bool {
+pub(super) fn wrap_columns(rows: &mut Vec<TableRow>) -> (bool, bool) {
     let max = crate::html::MAX_COLUMNS;
     // 上の行から続く升を全部足しても上限に届かない表は、並びに手を付けない。
     let (mut widest, mut spanning) = (0usize, 0usize);
@@ -695,18 +708,20 @@ pub(super) fn wrap_columns(rows: &mut Vec<TableRow>) -> bool {
         for cell in &row.cells {
             let span = cell.spec.colspan.max(1);
             width = width.saturating_add(span);
-            if cell.spec.rowspan > 1 {
+            if cell.spec.rowspan != 1 {
                 spanning = spanning.saturating_add(span);
             }
         }
         widest = widest.max(width);
     }
     if widest.saturating_add(spanning) <= max {
-        return false;
+        return (false, false);
     }
+    let left = rows_left_of(rows);
+    let mut budget = table_borders::MAX_TABLE_SLOTS;
     let mut slots = crate::html::Slots::new(table_borders::MAX_TABLE_SLOTS);
-    let mut over = false;
-    for row in std::mem::take(rows) {
+    let (mut over, mut cut) = (false, false);
+    for (r, row) in std::mem::take(rows).into_iter().enumerate() {
         let mut cells: Vec<TableCell> = Vec::new();
         let mut column = 0usize;
         for mut cell in row.cells {
@@ -727,7 +742,11 @@ pub(super) fn wrap_columns(rows: &mut Vec<TableRow>) -> bool {
                 span = max - column;
                 Arc::make_mut(&mut cell.spec).colspan = span;
             }
-            slots.cover(column, span, cell.spec.rowspan);
+            // `place_cells` と同じく、行の集まりの終わりで切り、予算を超える結合は効かせない。
+            let (rowspan, over_budget) =
+                covered_rows(&mut budget, span, cell.spec.rowspan, left[r]);
+            cut |= over_budget;
+            slots.cover(column, span, rowspan);
             column += span;
             cells.push(cell);
         }
@@ -737,7 +756,24 @@ pub(super) fn wrap_columns(rows: &mut Vec<TableRow>) -> bool {
         });
         slots.end_row();
     }
-    over
+    (over, cut)
+}
+
+/// 行ごとの、同じ行の集まりに残る行の数（`rows_left`）。
+fn rows_left_of(rows: &[TableRow]) -> Vec<usize> {
+    crate::html::rows_left(rows.iter().map(|row| {
+        (
+            Arc::as_ptr(&row.spec.table) as usize,
+            row.spec.group.as_ref().map(|g| g.id),
+        )
+    }))
+}
+
+/// `rowspan` のうち効かせる行の数と、予算を超えて効かせなかったか。
+fn covered_rows(budget: &mut usize, colspan: usize, rowspan: usize, left: usize) -> (usize, bool) {
+    let wanted = crate::html::clip_rowspan(rowspan, left);
+    let rows = crate::html::within_budget(budget, colspan, wanted);
+    (rows, rows != wanted)
 }
 
 /// Max-content length of a cell: the longest unbroken segment

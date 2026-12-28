@@ -647,7 +647,8 @@ impl PaginationCache {
     /// `-position` began to move underlines,
     /// and when the borders of tables began to take space, with 2px between the cells of a table by
     /// default, which moves the page boundaries of tables, and when the rows of a table written before
-    /// or after the body they are placed around stopped being part of the range of the page they are on.
+    /// or after the body they are placed around stopped being part of the range of the page they are on,
+    /// and when a `rowspan` began to end at its row group and to reach past 64 rows.
     pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its

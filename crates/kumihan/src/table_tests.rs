@@ -232,6 +232,23 @@ fn spans_longer_than_the_table_stop_at_the_last_row() {
     assert!(!rects(&page, RED).is_empty());
 }
 
+/// `rowspan` は行の集まりの終わりで切る。次の集まりの行は、最初の列から置く。
+#[test]
+fn row_spans_end_at_their_row_group() {
+    for vertical in [false, true] {
+        for span in ["0", "9"] {
+            let body = format!(
+                "<table><tbody><tr><td rowspan=\"{span}\">a</td><td>b</td></tr>\
+                 <tr><td>c</td></tr></tbody><tbody><tr><td>d</td></tr></tbody></table>"
+            );
+            let page = page("", &body, vertical);
+            let at = |ch| inline_pos(&page, ch, vertical);
+            assert_eq!(at('c'), at('b'), "{span} {vertical}");
+            assert_eq!(at('d'), at('a'), "{span} {vertical}");
+        }
+    }
+}
+
 #[test]
 fn a_declared_zero_padding_is_kept() {
     let at = |css: &str| inline_pos(&page(css, LONG_CELLS, false), 'a', false);
@@ -669,6 +686,38 @@ fn cells_past_the_column_limit_go_on_in_another_row() {
             crate::Limit::TableColumns
         )]
     );
+}
+
+#[test]
+fn a_row_span_over_the_budget_is_dropped_with_a_warning() {
+    // 1,001 個の結合は列の上限で折り返し、覆う升の予算も超える。
+    for cells in [300, 1_001] {
+        let first: String = (0..cells).map(|_| "<td rowspan=\"0\">a</td>").collect();
+        let rows: String = (0..1_000).map(|_| "<tr><td>b</td></tr>").collect();
+        let body = format!("<table><tr>{first}</tr>{rows}</table>");
+        let book = BookParts {
+            chapters: vec![ChapterPart {
+                href: "c.xhtml".to_string(),
+                xhtml: format!("<html><body>{body}</body></html>"),
+                linear: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .into_book();
+        let laid = Engine::new()
+            .session(book)
+            .unwrap()
+            .layout(&LayoutSettings::default())
+            .unwrap();
+        let kinds: Vec<_> = laid.warnings.iter().map(|w| w.kind).collect();
+        assert!(
+            kinds.contains(&crate::LayoutWarningKind::LimitReached(
+                crate::Limit::TableSlots
+            )),
+            "{cells}: {kinds:?}"
+        );
+    }
 }
 
 #[test]
@@ -1763,5 +1812,37 @@ fn a_position_in_a_moved_row_group_of_a_bottom_caption_table_is_on_its_page() {
             );
         }
         assert!(most >= 2, "{most}");
+    }
+}
+
+/// 64 行を超える `rowspan`（年表の年の欄など）も、最後の行まで列をふさぐ。
+#[test]
+fn a_row_span_longer_than_sixty_four_rows_covers_them_all() {
+    let rows = "<tr><td>b</td></tr>".repeat(98);
+    let body = format!(
+        "<table><tr><td rowspan=\"100\">a</td><td>b</td></tr>{rows}<tr><td>c</td></tr></table>"
+    );
+    for vertical in [false, true] {
+        let laid = Engine::new()
+            .session(
+                BookParts {
+                    chapters: vec![ChapterPart {
+                        href: "c.xhtml".to_string(),
+                        xhtml: format!("<html><body>{body}</body></html>"),
+                        linear: true,
+                        ..Default::default()
+                    }],
+                    vertical,
+                    ..Default::default()
+                }
+                .into_book(),
+            )
+            .unwrap()
+            .layout(&LayoutSettings::default())
+            .unwrap();
+        assert_eq!(laid.warnings, []);
+        let at = |page: &Page, ch| inline_pos(page, ch, vertical);
+        let (first, last) = (&laid.pages[0], laid.pages.last().unwrap());
+        assert!((at(last, 'c') - at(first, 'b')).abs() < 1.0, "{vertical}");
     }
 }

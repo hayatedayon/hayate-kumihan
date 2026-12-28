@@ -2334,7 +2334,7 @@ mod tests {
         assert_eq!(line_breaks_at("", &[0]), [false]);
     }
 
-    /// 大きい `colspan`・`rowspan` は、0 に回り込まず 64 に切る。
+    /// 大きい `colspan`・`rowspan` は、0 に回り込まず、64 と 65,534 に切る。
     #[test]
     fn a_large_span_is_cut_and_does_not_wrap_around() {
         for span in [65, 256, 512, 100_000] {
@@ -2349,7 +2349,8 @@ mod tests {
             );
             let cell = elems.last_with_tag("td").expect("a cell");
             let cell = *elems.chain(cell).refs().last().expect("the cell itself");
-            assert_eq!((cell.colspan, cell.rowspan), (64, 64), "{span}");
+            let rows = u16::try_from(span.min(65_534)).unwrap();
+            assert_eq!((cell.colspan, cell.rowspan), (64, rows), "{span}");
         }
     }
 }
