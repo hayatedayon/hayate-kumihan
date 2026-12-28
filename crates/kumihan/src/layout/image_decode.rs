@@ -210,6 +210,9 @@ pub(crate) fn decode_raster(
     bytes: &[u8],
     orientation: Orientation,
 ) -> crate::Result<Arc<DecodedImage>> {
+    if let Some(opaque) = opaque_decoder(bytes, orientation) {
+        return decode_opaque(opaque);
+    }
     let mut img = raster_reader(bytes)?
         .decode()
         .map_err(|error| raster_error(&error))?;
@@ -217,6 +220,68 @@ pub(crate) fn decode_raster(
     let img = img.into_rgba8();
     let (width, height) = img.dimensions();
     DecodedImage::new(width, height, premultiply(img.into_raw())).map(Arc::new)
+}
+
+/// 向きを掛けない、透明の無い 8 bit の絵（色かグレー）の読み手。ほかの絵と、読めないファイルは
+/// `None` で、呼び出し側は全部を読む道へ回る。失敗はその道が知らせる。
+fn opaque_decoder(bytes: &[u8], orientation: Orientation) -> Option<impl image::ImageDecoder + '_> {
+    use image::ImageDecoder as _;
+    if orientation != Orientation::NoTransforms {
+        return None;
+    }
+    let decoder = raster_reader(bytes).ok()?.into_decoder().ok()?;
+    let fits = matches!(
+        decoder.color_type(),
+        image::ColorType::Rgb8 | image::ColorType::L8
+    ) && decoder.total_bytes() <= MAX_IMAGE_ALLOC;
+    fits.then_some(decoder)
+}
+
+/// RGBA の置き場を 1 つだけ取り、その後ろの端にファイルの画素を読んで、前から RGBA に広げる。
+/// 読んだ画素と RGBA の 2 枚を同時に持たない。
+fn decode_opaque(decoder: impl image::ImageDecoder) -> crate::Result<Arc<DecodedImage>> {
+    let (width, height) = decoder.dimensions();
+    let gray = decoder.color_type() == image::ColorType::L8;
+    let read = decoder.total_bytes() as usize;
+    let pixels = (width as usize) * (height as usize);
+    let mut rgba = vec![0u8; pixels * 4];
+    let from = rgba.len() - read;
+    decoder
+        .read_image(&mut rgba[from..])
+        .map_err(|error| raster_error(&error))?;
+    if gray {
+        widen::<1>(&mut rgba, |[l]| [l, l, l, 255]);
+    } else {
+        widen::<3>(&mut rgba, |[r, g, b]| [r, g, b, 255]);
+    }
+    DecodedImage::new(width, height, rgba).map(Arc::new)
+}
+
+/// `buffer` の後ろの端にある 1 画素 `N` バイトの絵を、前から 1 画素 4 バイトに広げる。
+/// `buffer` の長さは画素の数の 4 倍。
+fn widen<const N: usize>(buffer: &mut [u8], to_rgba: impl Fn([u8; N]) -> [u8; 4]) {
+    let pixels = buffer.len() / 4;
+    let start = pixels * (4 - N);
+    let mut done = 0;
+    loop {
+        // 書く所が、まだ読んでいない所に届かない画素の数。
+        let run = (pixels - done) * (4 - N) / 4;
+        if run == 0 {
+            break;
+        }
+        let (written, unread) = buffer.split_at_mut(start + done * N);
+        let out = written[done * 4..(done + run) * 4].as_chunks_mut::<4>().0;
+        for (out, pixel) in out.iter_mut().zip(unread.as_chunks::<N>().0) {
+            *out = to_rgba(*pixel);
+        }
+        done += run;
+    }
+    // 残り（読む所と書く所が重なる数画素）。
+    for i in done..pixels {
+        let mut pixel = [0; N];
+        pixel.copy_from_slice(&buffer[start + i * N..start + (i + 1) * N]);
+        buffer[i * 4..(i + 1) * 4].copy_from_slice(&to_rgba(pixel));
+    }
 }
 
 /// Decodes a PNG that a font carries (a colour bitmap glyph) to straight (not premultiplied)
@@ -262,6 +327,89 @@ fn premultiply(mut rgba: Vec<u8>) -> Vec<u8> {
 mod tests {
     use super::super::svg::svg_has_text;
     use super::*;
+
+    /// 全部を読んでから RGBA に直す道の画素。
+    fn whole(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+        let image = raster_reader(bytes)
+            .expect("reader")
+            .decode()
+            .expect("decode")
+            .into_rgba8();
+        let (width, height) = image.dimensions();
+        (width, height, premultiply(image.into_raw()))
+    }
+
+    fn file(image: &image::DynamicImage, format: image::ImageFormat) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, format).expect("encode");
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn a_decoded_file_has_the_same_pixels_in_every_colour_form() {
+        use image::{DynamicImage, ImageFormat};
+        for (width, height) in [(1, 1), (2, 1), (1, 3), (5, 3), (17, 16), (64, 33)] {
+            let rgba =
+                DynamicImage::ImageRgba8(image::RgbaImage::from_fn(width, height, |x, y| {
+                    let n = x * 37 + y * 91;
+                    image::Rgba([n as u8, (n / 2) as u8, (n * 3) as u8, (n % 251) as u8])
+                }));
+            let opaque = DynamicImage::ImageRgb8(rgba.to_rgb8());
+            let gray = DynamicImage::ImageLuma8(rgba.to_luma8());
+            let files = [
+                file(&opaque, ImageFormat::Jpeg),
+                file(&gray, ImageFormat::Jpeg),
+                file(&opaque, ImageFormat::Png),
+                file(&gray, ImageFormat::Png),
+                file(&rgba, ImageFormat::Png),
+                file(
+                    &DynamicImage::ImageLumaA8(rgba.to_luma_alpha8()),
+                    ImageFormat::Png,
+                ),
+                file(&DynamicImage::ImageRgb16(rgba.to_rgb16()), ImageFormat::Png),
+                file(
+                    &DynamicImage::ImageLuma16(rgba.to_luma16()),
+                    ImageFormat::Png,
+                ),
+                file(&opaque, ImageFormat::Bmp),
+                file(&opaque, ImageFormat::WebP),
+                file(&rgba, ImageFormat::WebP),
+                file(&rgba, ImageFormat::Gif),
+            ];
+            for (at, bytes) in files.iter().enumerate() {
+                let decoded = decode_raster(bytes, Orientation::NoTransforms).expect("decoded");
+                let (w, h, pixels) = whole(bytes);
+                assert_eq!(
+                    (decoded.width, decoded.height),
+                    (w, h),
+                    "{at} {width}x{height}"
+                );
+                assert_eq!(decoded.rgba, pixels, "{at} {width}x{height}");
+            }
+        }
+    }
+
+    #[test]
+    fn widening_in_place_keeps_every_pixel_for_every_count() {
+        for count in 0..70usize {
+            let narrow: Vec<u8> = (0..count * 3).map(|i| (i * 7 + 1) as u8).collect();
+            let mut buffer = vec![0u8; count * 4];
+            buffer[count..].copy_from_slice(&narrow);
+            widen::<3>(&mut buffer, |[r, g, b]| [r, g, b, 255]);
+            let expected: Vec<u8> = narrow
+                .chunks(3)
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect();
+            assert_eq!(buffer, expected, "3 {count}");
+
+            let narrow: Vec<u8> = (0..count).map(|i| (i * 7 + 1) as u8).collect();
+            let mut buffer = vec![0u8; count * 4];
+            buffer[count * 3..].copy_from_slice(&narrow);
+            widen::<1>(&mut buffer, |[l]| [l, l, l, 255]);
+            let expected: Vec<u8> = narrow.iter().flat_map(|&l| [l, l, l, 255]).collect();
+            assert_eq!(buffer, expected, "1 {count}");
+        }
+    }
 
     #[test]
     fn a_raster_holding_the_words_of_an_svg_is_not_taken_for_one() {
