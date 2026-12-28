@@ -3602,9 +3602,16 @@ fn mark_ruby_pairs(
 
 /// 行と `<br>` で分けるルビの、読みを分ける位置。組の境では読みも組の境で分け、組の中では
 /// 親の字の数の比で分ける。親の字の前から順にたどる。
+#[derive(Clone, Copy)]
 struct RubySplit<'a> {
     base: &'a [Glyph],
     rt: &'a [Glyph],
+    at: PairAt,
+}
+
+/// [`RubySplit`] が今いる組。字形を持たないので、行をまたいで覚えておける。
+#[derive(Clone, Copy, Default)]
+struct PairAt {
     /// 今の組の、親の字の始まりと終わり。
     from: usize,
     to: usize,
@@ -3622,11 +3629,7 @@ impl<'a> RubySplit<'a> {
         let mut split = RubySplit {
             base,
             rt,
-            from: 0,
-            to: 0,
-            read: 0,
-            read_to: 0,
-            rt_next: 0,
+            at: PairAt::default(),
         };
         split.advance(skip);
         split
@@ -3634,35 +3637,276 @@ impl<'a> RubySplit<'a> {
 
     /// 次の組へ進む。`skip` は、読みの先頭で飛ばす組の始まりの数。
     fn advance(&mut self, mut skip: usize) {
-        self.from = self.to;
-        self.read = self.read_to;
-        let after = self.from + 1;
-        self.to = self.base[after.min(self.base.len())..]
+        self.at.from = self.at.to;
+        self.at.read = self.at.read_to;
+        let after = self.at.from + 1;
+        self.at.to = self.base[after.min(self.base.len())..]
             .iter()
             .position(|g| g.marks.pair_start())
             .map_or(self.base.len(), |i| after + i);
-        while let Some(g) = self.rt.get(self.rt_next) {
+        while let Some(g) = self.rt.get(self.at.rt_next) {
             if g.marks.pair_start() {
                 if skip == 0 {
                     break;
                 }
                 skip -= 1;
             }
-            self.read_to += usize::from(g.advance > 0.0);
-            self.rt_next += 1;
+            self.at.read_to += usize::from(g.advance > 0.0);
+            self.at.rt_next += 1;
         }
     }
 
     /// 親の字の `done` 字形までに付ける、読みの前進幅のある字形の数。`done` は減らさない。
     fn reading(&mut self, done: usize) -> usize {
-        while done >= self.to && self.to < self.base.len() {
+        while done >= self.at.to && self.at.to < self.base.len() {
             self.advance(1);
         }
-        let len = self.to - self.from;
-        let part = self.read_to - self.read;
-        (part * done.min(self.to).saturating_sub(self.from) + len / 2)
+        let len = self.at.to - self.at.from;
+        let part = self.at.read_to - self.at.read;
+        (part * done.min(self.at.to).saturating_sub(self.at.from) + len / 2)
             .checked_div(len)
-            .map_or(self.read_to, |n| self.read + n)
+            .map_or(self.at.read_to, |n| self.at.read + n)
+    }
+}
+
+/// 行の頭から分けるルビの、切る所。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RubyCut {
+    /// 残りがそのまま行に入る。分ける所が無いルビも含む。
+    Whole,
+    /// 親の字の `len` 字形と、読みの字形の `rt_end` の手前までを行に置く。`fits` が偽なら、
+    /// 最初のまとまりだけでも行に入らない。
+    At {
+        len: usize,
+        rt_end: usize,
+        rt_count: usize,
+        fits: bool,
+    },
+}
+
+/// ルビの分けていない残り。親の字 `base_at` と読みの字形 `rt_at` から後ろを指す。
+#[derive(Clone, Copy)]
+struct RubyAt {
+    base_at: usize,
+    rt_at: usize,
+    /// `rt_at` より前の、読みの前進幅のある字形の数。
+    rt_count: usize,
+    pairs: PairAt,
+}
+
+/// `at` から後ろを、幅 `room` の行に置くときの切る所。組の境を先に選び、1 組が行より長いとき
+/// だけ組の中で分ける。行頭と行末の禁則は、守れる所があれば守る。まとまりの字形は離さず、
+/// 行が狭くても 1 まとまりは進む。手間は、行に置く字の数に比例する。
+fn cut_ruby(
+    base: &[Glyph],
+    rt: &[Glyph],
+    at: RubyAt,
+    hang_after: f32,
+    room: f32,
+    head_banned: fn(char) -> bool,
+) -> RubyCut {
+    let mut split = RubySplit {
+        base,
+        rt,
+        at: at.pairs,
+    };
+    let (mut rt_end, mut rt_count) = (at.rt_at, at.rt_count);
+    let (mut span, mut reading) = (0.0f32, 0.0f32);
+    // 組の境で禁則も守る所、組の境、組の中で禁則を守る所、組の中の順に覚える。
+    let mut found: [Option<(usize, usize, usize)>; 4] = [None; 4];
+    let mut k = at.base_at;
+    while k < base.len() {
+        span += base[k].advance;
+        k += 1;
+        if span > room {
+            break;
+        }
+        let upto = split.reading(k);
+        while let Some(g) = rt.get(rt_end) {
+            if (g.advance > 0.0 && rt_count >= upto) || reading > room {
+                break;
+            }
+            reading += g.advance;
+            rt_count += usize::from(g.advance > 0.0);
+            rt_end += 1;
+        }
+        let whole = k == base.len();
+        let hang = if whole { hang_after } else { 0.0 };
+        let (before, after) = ruby_padding(span, reading, [0.0, hang]);
+        if before + span + after > room {
+            break;
+        }
+        if whole {
+            return RubyCut::Whole;
+        }
+        let next = &base[k];
+        if next.attaches_to(&base[k - 1]) {
+            continue;
+        }
+        let allowed = !head_banned(next.ch) && !end_prohibited(base[k - 1].ch);
+        let here = Some((k, rt_end, rt_count));
+        if next.marks.pair_start() {
+            found[1] = here;
+            if allowed {
+                found[0] = here;
+            }
+        } else {
+            found[3] = here;
+            if allowed {
+                found[2] = here;
+            }
+        }
+    }
+    if let Some((k, rt_end, rt_count)) = found.into_iter().flatten().next() {
+        return RubyCut::At {
+            len: k - at.base_at,
+            rt_end,
+            rt_count,
+            fits: true,
+        };
+    }
+    // 1 まとまりも入らない。最初のまとまりだけを置いて進む。
+    let Some(k) = (at.base_at + 1..base.len()).find(|&k| !base[k].attaches_to(&base[k - 1])) else {
+        return cut_reading(base, rt, at, room);
+    };
+    let upto = RubySplit {
+        base,
+        rt,
+        at: at.pairs,
+    }
+    .reading(k);
+    let (mut rt_end, mut rt_count) = (at.rt_at, at.rt_count);
+    while let Some(g) = rt.get(rt_end) {
+        if g.advance > 0.0 && rt_count >= upto {
+            break;
+        }
+        rt_count += usize::from(g.advance > 0.0);
+        rt_end += 1;
+    }
+    RubyCut::At {
+        len: k - at.base_at,
+        rt_end,
+        rt_count,
+        fits: false,
+    }
+}
+
+/// 親の字を分けられない残りは、入らない読みを次の行へ続ける。親の字と読みの頭をこの行に置き、
+/// 後ろの行は読みだけになる。行が狭くても、読みは 1 まとまり進む。
+fn cut_reading(base: &[Glyph], rt: &[Glyph], at: RubyAt, room: f32) -> RubyCut {
+    let span: f32 = base[at.base_at..].iter().map(|g| g.advance).sum();
+    let (mut rt_end, mut rt_count) = (at.rt_at, at.rt_count);
+    let (mut width, mut reading) = (0.0f32, false);
+    while let Some(g) = rt.get(rt_end) {
+        let cluster_start = rt_end == at.rt_at || !g.attaches_to(&rt[rt_end - 1]);
+        if cluster_start && reading && width + g.advance > room {
+            return RubyCut::At {
+                len: base.len() - at.base_at,
+                rt_end,
+                rt_count,
+                fits: span <= room,
+            };
+        }
+        width += g.advance;
+        reading |= g.advance > 0.0;
+        rt_count += usize::from(g.advance > 0.0);
+        rt_end += 1;
+    }
+    RubyCut::Whole
+}
+
+/// ルビを親の字のまとまりごとに分けたときの、いちばん広い幅。
+fn ruby_cluster_width(base: &[Glyph], rt: &[Glyph]) -> f32 {
+    let mut split = RubySplit::new(base, rt);
+    let (mut rt_end, mut rt_count) = (0, 0);
+    let (mut widest, mut from) = (0.0f32, 0);
+    let mut span = 0.0f32;
+    for k in 1..=base.len() {
+        span += base[k - 1].advance;
+        if base.get(k).is_some_and(|g| g.attaches_to(&base[k - 1])) {
+            continue;
+        }
+        let upto = split.reading(k);
+        let mut reading = 0.0f32;
+        while let Some(g) = rt.get(rt_end) {
+            if g.advance > 0.0 && rt_count >= upto && k < base.len() {
+                break;
+            }
+            reading += g.advance;
+            rt_count += usize::from(g.advance > 0.0);
+            rt_end += 1;
+        }
+        if k > from {
+            widest = widest.max(span.max(reading));
+        }
+        (from, span) = (k, 0.0);
+    }
+    widest
+}
+
+/// 行より長いルビの字形。段落の項目は借り、分けて作った項目は持ち主を移して、写さない。
+#[derive(Clone)]
+enum RubyGlyphs<'a> {
+    Borrowed(&'a [Glyph], &'a [Glyph]),
+    Owned(std::sync::Arc<(Vec<Glyph>, Vec<Glyph>)>),
+}
+
+impl RubyGlyphs<'_> {
+    fn get(&self) -> (&[Glyph], &[Glyph]) {
+        match self {
+            RubyGlyphs::Borrowed(base, rt) => (base, rt),
+            RubyGlyphs::Owned(both) => (&both.0, &both.1),
+        }
+    }
+}
+
+/// 行より長いルビを、行ごとに前から置くときの残り。行には、その行の分だけを写す。
+#[derive(Clone)]
+struct LongRuby<'a> {
+    glyphs: RubyGlyphs<'a>,
+    at: RubyAt,
+    left: bool,
+    overhang: bool,
+    hang_after: f32,
+}
+
+impl LongRuby<'_> {
+    /// `cut` の分の項目を作り、残りを進める。
+    fn take(&mut self, len: usize, rt_end: usize, rt_count: usize) -> Item {
+        let (base, rt) = self.glyphs.get();
+        let end = self.at.base_at + len;
+        let head = Item::Ruby {
+            base: base[self.at.base_at..end].to_vec(),
+            rt: rt[self.at.rt_at..rt_end].to_vec(),
+            left: self.left,
+            overhang: self.overhang,
+            hang: [0.0, 0.0],
+        };
+        let mut split = RubySplit {
+            base,
+            rt,
+            at: self.at.pairs,
+        };
+        split.reading(end);
+        self.at = RubyAt {
+            base_at: end,
+            rt_at: rt_end,
+            rt_count,
+            pairs: split.at,
+        };
+        head
+    }
+
+    /// 残りをまとめて 1 つの項目にする。
+    fn rest(self) -> Item {
+        let (base, rt) = self.glyphs.get();
+        Item::Ruby {
+            base: base[self.at.base_at..].to_vec(),
+            rt: rt[self.at.rt_at..].to_vec(),
+            left: self.left,
+            overhang: self.overhang,
+            hang: [0.0, self.hang_after],
+        }
     }
 }
 
@@ -13440,6 +13684,8 @@ struct LineBreaker<'a> {
     line_image: bool,
     /// 組んでいる行に、行の高さに数える画像（[`counts_in_height`]）がある。
     line_counted: bool,
+    /// 行より長いルビの残り。`carry` の次で、`pending` より前に並ぶ。
+    long_ruby: Option<LongRuby<'a>>,
     /// 行の高さを決める指定。指定のある横組みのブロックでは、行を返すときに下の余りを入れる。
     strut: Option<Strut>,
     /// `items[pos]` の前に読む項目（分けた式や、置き換えた本文の字）。次に読む項目が末尾に来る
@@ -13589,6 +13835,7 @@ impl<'a> LineBreaker<'a> {
     fn with_align(items: &'a [Item], align: TextAlign) -> Self {
         Self {
             items,
+            long_ruby: None,
             strut: None,
             has_images: false,
             line_image: false,
@@ -13828,6 +14075,7 @@ impl<'a> LineBreaker<'a> {
             items.push(Item::EndInset(self.line_inset));
         }
         let holds_next = self.long_word.is_none()
+            && self.long_ruby.is_none()
             && matches!(
                 self.carry.first().or_else(|| self.rest().next()),
                 Some(Item::Math { extra, .. }) if extra.continues && extra.whole_page
@@ -13846,6 +14094,52 @@ impl<'a> LineBreaker<'a> {
             self.align_every_line = every_line;
         }
         line
+    }
+
+    /// 行の頭に置けない字の決まり。
+    fn head_banned(&self) -> fn(char) -> bool {
+        if self.line_break == LineBreak::Loose {
+            head_prohibited_loose
+        } else {
+            head_prohibited
+        }
+    }
+
+    /// 次の項目のルビを、行ごとに分けるために取り出す。次の項目がルビのときに呼ぶ。
+    fn take_long_ruby(&mut self, at: RubyAt) -> LongRuby<'a> {
+        let items: &'a [Item] = self.items;
+        let owned = self.pending.pop();
+        let item = match &owned {
+            Some(item) => item,
+            None => {
+                self.pos += 1;
+                &items[self.pos - 1]
+            }
+        };
+        self.after_space = false;
+        let (left, overhang, hang_after) = match item {
+            Item::Ruby {
+                left,
+                overhang,
+                hang,
+                ..
+            } => (*left, *overhang, hang[1]),
+            _ => (false, true, 0.0),
+        };
+        let glyphs = match owned {
+            Some(Item::Ruby { base, rt, .. }) => RubyGlyphs::Owned(std::sync::Arc::new((base, rt))),
+            _ => match &items[self.pos - 1] {
+                Item::Ruby { base, rt, .. } => RubyGlyphs::Borrowed(base, rt),
+                _ => RubyGlyphs::Borrowed(&[], &[]),
+            },
+        };
+        LongRuby {
+            glyphs,
+            at,
+            left,
+            overhang,
+            hang_after,
+        }
     }
 
     /// まだ読んでいない項目。
@@ -14062,6 +14356,34 @@ impl<'a> LineBreaker<'a> {
             self.pending.extend(again.into_iter().rev());
         }
         let mut used: f32 = line.iter().map(|i| i.advance()).sum();
+        // 前の行から送ったルビがこの行に入らないときは、その後ろを読み直して、行の中と同じ
+        // ように分ける。
+        if !self.nowrap && used > max_len {
+            let ruby =
+                |i: &Item| matches!(i, Item::Ruby { base, rt, .. } if base.len() + rt.len() >= 2);
+            if let Some(at) = line.iter().position(ruby) {
+                self.pending.extend(line.drain(at..).rev());
+                used = line.iter().map(|i| i.advance()).sum();
+            }
+        }
+        // 行より長いルビの残りを、この行の分だけ置く。残りが入るときは、ふつうの項目に戻す。
+        if let Some(mut long) = self.long_ruby.take() {
+            let (base, rt) = long.glyphs.get();
+            let room = max_len - used;
+            match cut_ruby(base, rt, long.at, long.hang_after, room, self.head_banned()) {
+                RubyCut::Whole => self.pending.push(long.rest()),
+                RubyCut::At {
+                    len,
+                    rt_end,
+                    rt_count,
+                    ..
+                } => {
+                    line.push(long.take(len, rt_end, rt_count));
+                    self.long_ruby = Some(long);
+                    return Some(self.finish(line, false));
+                }
+            }
+        }
         if !self.nowrap && used > max_len {
             split_all_words(&mut line);
             // The rest of a word split on the previous line is still wider than a line.
@@ -14425,6 +14747,36 @@ impl<'a> LineBreaker<'a> {
                     return Some(self.finish(line, false));
                 }
             }
+            // 行の頭でも入らないルビは、行ごとに分けて置く。
+            if !self.nowrap && used + adv > max_len {
+                let first = line
+                    .iter()
+                    .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)));
+                if let Item::Ruby { base, rt, hang, .. } = item {
+                    if first && base.len() + rt.len() >= 2 {
+                        let at = RubyAt {
+                            base_at: 0,
+                            rt_at: 0,
+                            rt_count: 0,
+                            pairs: RubySplit::new(base, rt).at,
+                        };
+                        let room = max_len - used;
+                        let cut = cut_ruby(base, rt, at, hang[1], room, self.head_banned());
+                        if let RubyCut::At {
+                            len,
+                            rt_end,
+                            rt_count,
+                            ..
+                        } = cut
+                        {
+                            let mut long = self.take_long_ruby(at);
+                            line.push(long.take(len, rt_end, rt_count));
+                            self.long_ruby = Some(long);
+                            return Some(self.finish(line, false));
+                        }
+                    }
+                }
+            }
             if !self.nowrap
                 && used + adv > max_len
                 && !line.is_empty()
@@ -14525,10 +14877,48 @@ impl<'a> LineBreaker<'a> {
                                 overhang: *overhang,
                                 hang: [0.0, hang[1]],
                             };
-                            line.push(head);
-                            self.consume();
-                            self.carry = vec![tail];
-                            return Some(self.finish(line, false));
+                            // 読みが親の字より少し長いだけなら、そのまま置く。親の字の 1 字分より
+                            // 外へ出るときは、読みも数えて切り直し、入る所が無ければ次の行へ送る。
+                            let room = max_len - used;
+                            let spare = base.first().map_or(0.0, |g| g.font_size);
+                            if head.advance() <= room + spare {
+                                line.push(head);
+                                self.consume();
+                                self.carry = vec![tail];
+                                return Some(self.finish(line, false));
+                            }
+                            let at = RubyAt {
+                                base_at: 0,
+                                rt_at: 0,
+                                rt_count: 0,
+                                pairs: RubySplit::new(base, rt).at,
+                            };
+                            let cut = cut_ruby(base, rt, at, hang[1], room, self.head_banned());
+                            if let RubyCut::At {
+                                len,
+                                rt_end,
+                                fits: true,
+                                ..
+                            } = cut
+                            {
+                                line.push(Item::Ruby {
+                                    base: base[..len].to_vec(),
+                                    rt: rt[..rt_end].to_vec(),
+                                    left: *left,
+                                    overhang: *overhang,
+                                    hang: [hang[0], 0.0],
+                                });
+                                let tail = Item::Ruby {
+                                    base: base[len..].to_vec(),
+                                    rt: rt[rt_end..].to_vec(),
+                                    left: *left,
+                                    overhang: *overhang,
+                                    hang: [0.0, hang[1]],
+                                };
+                                self.consume();
+                                self.carry = vec![tail];
+                                return Some(self.finish(line, false));
+                            }
                         }
                     }
                 }
@@ -17330,7 +17720,7 @@ fn cell_content_len(cell: &TableCell) -> f32 {
 /// kinsoku keeps on one line). Below this a
 /// column would clip content instead of wrapping it.
 /// 組にして、式を縮めない幅と、下限まで縮めた幅を返す。式の無いセルでは 2 つは同じ。
-fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
+fn cell_min_content_len(cell: &TableCell, available: f32) -> (f32, f32) {
     // 折り返さない印でつながる項目は、合わせて 1 つ。長い並びは途中で切れるので、数える字は限る。
     const MAX_JOINED: usize = 1024;
     let mut best = 0.0f32;
@@ -17481,11 +17871,19 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
                 }
                 continue;
             }
+            let mut width = item.advance();
+            // 表に入る長さのルビは割らずに数える。表より長いルビは行で分けるので、いちばん
+            // 広いまとまりが入ればよい。
+            if let Item::Ruby { base, rt, .. } = item {
+                if width > available {
+                    width = ruby_cluster_width(base, rt).min(available);
+                }
+            }
             if glued && count < MAX_JOINED {
-                run += gap + item.advance() + std::mem::take(&mut lead);
+                run += gap + width + std::mem::take(&mut lead);
                 count += 1;
             } else {
-                run = item.advance() + std::mem::take(&mut lead);
+                run = width + std::mem::take(&mut lead);
                 count = 1;
             }
             best = best.max(run);
@@ -17755,7 +18153,7 @@ fn table_column_sizes(
         let pad = pad_of(pc.cell) * 2.0;
         let spec = &mut specs[pc.col];
         let asked = pc.cell.min_width.unwrap_or(0.0);
-        let (full, shrunk) = cell_min_content_len(pc.cell);
+        let (full, shrunk) = cell_min_content_len(pc.cell, available - pad);
         let content = cell_content_len(pc.cell) + pad;
         spec.min = spec.min.max(full + pad).max(asked);
         spec.floor = spec.floor.max(shrunk + pad).max(asked);
@@ -17787,7 +18185,7 @@ fn table_column_sizes(
             continue;
         }
         let pad = pad_of(pc.cell) * 2.0;
-        let (full, shrunk) = cell_min_content_len(pc.cell);
+        let (full, shrunk) = cell_min_content_len(pc.cell, available - pad);
         let inside = pc.col..pc.col + pc.cell.colspan;
         let outside: Vec<usize> = (0..cols).filter(|c| !inside.contains(c)).collect();
         let per_column = 1.0 / pc.cell.colspan as f32;
@@ -24158,7 +24556,7 @@ mod table_alloc_tests {
             item.first_glyph_mut().unwrap().flags.set_held();
         }
         let want: f32 = items.iter().take(3).map(Item::advance).sum();
-        assert_eq!(cell_min_content_len(&cell_of(items)).0, want);
+        assert_eq!(cell_min_content_len(&cell_of(items), f32::INFINITY).0, want);
     }
 
     /// 分ける位置と `/` の両方がある語は、どちらでも割れるものとして最小の幅を数える。
@@ -24167,7 +24565,7 @@ mod table_alloc_tests {
     fn a_word_with_points_and_slashes_is_cut_at_both() {
         let lang = Some(hyphenate::WordLang::ENGLISH);
         let word = shaped("and/or-extraordinary", false, lang);
-        let narrowest = cell_min_content_len(&cell_of(word)).0;
+        let narrowest = cell_min_content_len(&cell_of(word), f32::INFINITY).0;
         let head: f32 = shaped("and/or-", false, None)
             .iter()
             .map(Item::advance)
@@ -24204,7 +24602,7 @@ mod table_alloc_tests {
             line_style: BreakStyle::default(),
             height: None,
         };
-        assert_eq!(cell_min_content_len(&cell).0, want);
+        assert_eq!(cell_min_content_len(&cell, f32::INFINITY).0, want);
     }
 
     #[test]
@@ -24244,7 +24642,7 @@ mod table_alloc_tests {
             line_style: BreakStyle::default(),
             height: None,
         };
-        assert_eq!(cell_min_content_len(&cell).0, want);
+        assert_eq!(cell_min_content_len(&cell, f32::INFINITY).0, want);
     }
 
     #[test]
@@ -24276,7 +24674,7 @@ mod table_alloc_tests {
             line_style: BreakStyle::default(),
             height: None,
         };
-        assert_eq!(cell_min_content_len(&cell).0, want);
+        assert_eq!(cell_min_content_len(&cell, f32::INFINITY).0, want);
     }
 }
 

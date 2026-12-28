@@ -1,0 +1,322 @@
+//! 1 行より長いルビを、行ごとに分けて版面の中に置くこと。
+#![cfg(feature = "epub")]
+
+mod common;
+
+use common::{epub_bytes, xhtml, EpubItem};
+use hayate_kumihan::{
+    display::GlyphRole, formats::Format, Book, DisplayItem, Engine, LayoutSettings, OpenOptions,
+};
+
+const FONT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fonts/HayateTestSerif.ttf"
+);
+
+/// 版面の端（ページ 500、余白 40）。
+const END: f32 = 460.5;
+
+fn open(body: &str, vertical: bool, css: &str) -> Book {
+    let mode = if vertical {
+        "vertical-rl"
+    } else {
+        "horizontal-tb"
+    };
+    let head =
+        format!("<style>html{{writing-mode:{mode}}} p{{text-indent:0;margin:0}}{css}</style>");
+    let item = |id, href, media| EpubItem { id, href, media };
+    let bytes = epub_bytes(
+        "t",
+        &[item("c", "c.xhtml", "application/xhtml+xml")],
+        &["c"],
+        &[("c.xhtml", xhtml(&head, body).into_bytes())],
+    );
+    OpenOptions::default()
+        .open_bytes(&bytes, Format::Epub)
+        .unwrap()
+}
+
+#[derive(Debug, Default)]
+struct Row {
+    base: String,
+    reading: String,
+    /// 行の向きで、字の枠がいちばん後ろへ出た位置。
+    end: f32,
+    at: i32,
+    page: usize,
+}
+
+/// 組んだページ。
+fn lay(body: &str, vertical: bool, css: &str) -> Vec<hayate_kumihan::Page> {
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let font = engine.load_user_font_file(FONT).unwrap();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = font.families[0].clone();
+    settings.page_width = 500.0;
+    settings.page_height = 500.0;
+    settings.margin = Some(40.0);
+    engine
+        .session(open(body, vertical, css))
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages
+}
+
+/// 行（縦組みは列）ごとの親文字と読み。
+fn rows(body: &str, vertical: bool, css: &str) -> Vec<Row> {
+    let pages = lay(body, vertical, css);
+    let mut out: Vec<Row> = Vec::new();
+    // 読みは、横組みの右ルビと縦組みの左ルビでは、親の字の行より小さい側に置かれる。
+    let before = vertical == css.contains("ruby-position:under");
+    for role in [GlyphRole::Base, GlyphRole::Annotation] {
+        for (number, page) in pages.iter().enumerate() {
+            for item in page.items() {
+                let DisplayItem::Glyph(g) = item else {
+                    continue;
+                };
+                if g.role() != role {
+                    continue;
+                }
+                let cell = g.cell();
+                let (at, end) = if vertical {
+                    (cell.x as i32, cell.y + cell.height)
+                } else {
+                    (cell.y as i32, cell.x + cell.width)
+                };
+                if role == GlyphRole::Base {
+                    if !out.iter().any(|r| (r.page, r.at) == (number, at)) {
+                        out.push(Row {
+                            at,
+                            page: number,
+                            ..Row::default()
+                        });
+                    }
+                    let row = out.iter_mut().find(|r| (r.page, r.at) == (number, at));
+                    let row = row.unwrap();
+                    row.base.push(g.source_char());
+                    row.end = row.end.max(end);
+                } else {
+                    let row = out
+                        .iter_mut()
+                        .filter(|r| r.page == number && (r.at > at) == before)
+                        .min_by_key(|r| (r.at - at).abs())
+                        .unwrap_or_else(|| {
+                            panic!("読みの行が無い {vertical} {at} {cell:?} {body}")
+                        });
+                    row.reading.push(g.source_char());
+                    row.end = row.end.max(end);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn base(rows: &[Row]) -> String {
+    rows.iter().map(|r| r.base.as_str()).collect()
+}
+
+fn reading(rows: &[Row]) -> String {
+    rows.iter().map(|r| r.reading.as_str()).collect()
+}
+
+fn inside(rows: &[Row], label: &str) {
+    for row in rows {
+        assert!(row.end <= END, "{label}: {row:?}");
+    }
+}
+
+/// 親文字は `字`、読みは `よ` を `per` 字ずつ持つ組を `pairs` 個。
+fn pairs(pairs: usize, chars: usize, per: usize) -> String {
+    format!("{}<rt>{}</rt>", "字".repeat(chars), "よ".repeat(per)).repeat(pairs)
+}
+
+#[test]
+fn a_ruby_longer_than_a_line_wraps_wherever_it_starts() {
+    let long = "字".repeat(100);
+    let yomi = "よみ".repeat(60);
+    let filler = "あ".repeat(5);
+    for vertical in [false, true] {
+        for (css, label) in [("", "右"), ("ruby{ruby-position:under}", "左")] {
+            for (before, label2) in [("", "行の頭"), (filler.as_str(), "行の途中")] {
+                let body = format!("<p>{before}<ruby>{long}<rt>{yomi}</rt></ruby>後</p>");
+                let label = format!("{label} {label2} {vertical}");
+                let rows = rows(&body, vertical, css);
+                assert!(rows.len() >= 6, "{label}: {rows:?}");
+                inside(&rows, &label);
+                assert_eq!(base(&rows), format!("{before}{long}後"), "{label}");
+                assert_eq!(reading(&rows), yomi, "{label}");
+                // 読みは親の字の比で分かれる。
+                for row in &rows[1..rows.len() - 1] {
+                    let chars = row.base.chars().count();
+                    let expected = chars * 120 / 100;
+                    assert!(
+                        row.reading.chars().count().abs_diff(expected) <= 1,
+                        "{label}: {row:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_ruby_of_many_pairs_keeps_each_reading_with_its_base() {
+    for (css, label) in [
+        ("", "そのまま"),
+        ("p{text-indent:2em}", "字下げ"),
+        ("p{text-align:justify}", "両端そろえ"),
+    ] {
+        for vertical in [false, true] {
+            // 組は親文字 3 字に読み 2 字で、行は組の境で分かれる。
+            let body = format!("<p><ruby>{}</ruby></p>", pairs(40, 3, 2));
+            let rows = rows(&body, vertical, css);
+            let label = format!("{label} {vertical}");
+            inside(&rows, &label);
+            assert_eq!(base(&rows), "字".repeat(120), "{label}");
+            assert_eq!(reading(&rows), "よ".repeat(80), "{label}");
+            for row in &rows {
+                let chars = row.base.chars().count();
+                assert_eq!(chars % 3, 0, "{label}: {row:?}");
+                assert_eq!(
+                    row.reading.chars().count() * 3,
+                    chars * 2,
+                    "{label}: {row:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_reading_longer_than_its_base_counts_for_the_line() {
+    let body = format!("<p><ruby>{}</ruby></p>", pairs(6, 4, 14));
+    let filler = format!("<p>{}<ruby>{}</ruby></p>", "あ".repeat(16), pairs(1, 8, 24));
+    for vertical in [false, true] {
+        for (body, chars, readings) in [(&body, 24, 84), (&filler, 24, 24)] {
+            let rows = rows(body, vertical, "");
+            inside(&rows, body);
+            assert_eq!(base(&rows).chars().count(), chars, "{vertical}: {rows:?}");
+            assert_eq!(
+                reading(&rows).chars().count(),
+                readings,
+                "{vertical}: {rows:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_long_ruby_keeps_prohibited_characters_off_the_line_edges() {
+    // 組の中で分けるとき、行の頭に小書きの仮名と読点を置かない。
+    let long = "漢字ゃ、".repeat(30);
+    for vertical in [false, true] {
+        let body = format!("<p><ruby>{long}<rt>よみ</rt></ruby></p>");
+        let rows = rows(&body, vertical, "");
+        inside(&rows, "禁則");
+        assert_eq!(base(&rows), long);
+        for row in &rows {
+            assert!(!row.base.starts_with(['ゃ', '、']), "{rows:?}");
+        }
+    }
+}
+
+#[test]
+fn a_reading_longer_than_a_line_over_one_character_continues() {
+    let yomi = "よ".repeat(100);
+    let filler = "あ".repeat(5);
+    for vertical in [false, true] {
+        for before in ["", filler.as_str()] {
+            let body = format!("<p>{before}<ruby>字<rt>{yomi}</rt></ruby>後</p><p>次の段落</p>");
+            let label = format!("{vertical} {before}");
+            let pages = lay(&body, vertical, "");
+            let (mut text, mut reading, mut cells) = (String::new(), String::new(), Vec::new());
+            for (number, page) in pages.iter().enumerate() {
+                for item in page.items() {
+                    let DisplayItem::Glyph(g) = item else {
+                        continue;
+                    };
+                    match g.role() {
+                        GlyphRole::Annotation => reading.push(g.source_char()),
+                        _ => text.push(g.source_char()),
+                    }
+                    let c = g.cell();
+                    // 行の向きでは版面の中、積む向きではページの中。
+                    let (along, across) = if vertical {
+                        (c.y + c.height, c.x + c.width)
+                    } else {
+                        (c.x + c.width, c.y + c.height)
+                    };
+                    assert!(along <= END && across <= 500.0, "{label}: {c:?}");
+                    assert!(c.x >= 0.0 && c.y >= 0.0, "{label}: {c:?}");
+                    cells.push((number, c.x, c.y, c.width, c.height));
+                }
+            }
+            assert_eq!(text, format!("{before}字後次の段落"), "{label}");
+            assert_eq!(reading, yomi, "{label}");
+            // 読みだけの行も、前後の行と重ならない。
+            for (i, a) in cells.iter().enumerate() {
+                for b in &cells[i + 1..] {
+                    let x = (a.1 + a.3).min(b.1 + b.3) - a.1.max(b.1);
+                    let y = (a.2 + a.4).min(b.2 + b.4) - a.2.max(b.2);
+                    assert!(a.0 != b.0 || x <= 0.5 || y <= 0.5, "{label}: {a:?} {b:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_very_narrow_line_still_takes_one_character_at_a_time() {
+    let body = "<p style=\"width:1px\"><ruby>熟<rt>じゅく</rt>語<rt>ご</rt></ruby></p>";
+    for vertical in [false, true] {
+        let css = if vertical { "p{height:1px}" } else { "" };
+        let rows = rows(body, vertical, css);
+        assert_eq!(base(&rows), "熟語", "{vertical}: {rows:?}");
+        assert_eq!(reading(&rows), "じゅくご", "{vertical}: {rows:?}");
+    }
+}
+
+#[test]
+fn a_long_right_to_left_ruby_wraps() {
+    let word = "אבגדה".repeat(20);
+    let body = format!(
+        "<p dir=\"rtl\"><ruby>{word}<rt>{}</rt></ruby></p>",
+        "xy".repeat(20)
+    );
+    let rows = rows(&body, false, "");
+    assert!(rows.len() >= 2, "{rows:?}");
+    inside(&rows, "右から左");
+    assert_eq!(base(&rows).chars().count(), 100);
+    assert_eq!(reading(&rows).chars().count(), 40);
+}
+
+#[test]
+fn a_long_ruby_in_a_table_cell_and_in_columns_stays_inside() {
+    let long = format!("<ruby>{}<rt>よみ</rt></ruby>", "字".repeat(100));
+    let table = format!(
+        "<table><tr><td>{long}</td><td>{}</td></tr></table>",
+        "右".repeat(8)
+    );
+    let columns = format!("<div style=\"column-count:2\"><p>{long}</p></div>");
+    for vertical in [false, true] {
+        for body in [&table, &columns] {
+            let rows = rows(body, vertical, "td{padding:0}");
+            inside(&rows, body);
+            let all = base(&rows);
+            assert_eq!(all.matches('字').count(), 100, "{vertical} {body}");
+            assert_eq!(reading(&rows), "よみ", "{vertical} {body}");
+        }
+        // 欄の幅の分け方は、同じ字数の本文の欄と同じになる。
+        let plain = table.replace(&long, &"字".repeat(100));
+        let text = |body: &str| -> Vec<String> {
+            let rows = rows(body, vertical, "td{padding:0}");
+            rows.into_iter().map(|r| r.base).collect()
+        };
+        assert_eq!(text(&table), text(&plain), "{vertical}");
+    }
+}
