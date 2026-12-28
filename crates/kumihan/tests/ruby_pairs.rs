@@ -197,3 +197,16 @@ fn generated_characters_of_each_reading_go_before_that_reading() {
         );
     }
 }
+
+#[test]
+fn generated_characters_stay_with_their_reading_across_a_break() {
+    let body = "<style>rt::before{content:\"（\"} rt::after{content:\"）\"}</style>\
+                <p><ruby>熟<rt>じゅく</rt><br/>語<rt>ご</rt></ruby></p>";
+    for vertical in [false, true] {
+        assert_eq!(
+            lines(body, vertical),
+            own(&[("熟", "（じゅく）"), ("語", "（ご）")]),
+            "{vertical}"
+        );
+    }
+}

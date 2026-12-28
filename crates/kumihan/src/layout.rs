@@ -288,6 +288,10 @@ impl GlyphMarks {
         self.0 |= Self::PAIR_START;
     }
 
+    fn clear_pair_start(&mut self) {
+        self.0 &= !Self::PAIR_START;
+    }
+
     fn set_before_soft_hyphen(&mut self) {
         self.0 |= Self::BEFORE_SOFT_HYPHEN;
     }
@@ -12153,7 +12157,7 @@ fn chapter_segments(
                                     .last()
                                     .filter(|_| !rt_side)
                                     .map_or(&ctx.link, |r| &r.ctx.link);
-                                let added = generator.ruby_glyphs(
+                                let mut added = generator.ruby_glyphs(
                                     &pseudo,
                                     elems.get(mark.elem),
                                     &counters,
@@ -12166,6 +12170,15 @@ fn chapter_segments(
                                     rest.next_if(|g| g.annotation || g.char_offset < at)
                                 {
                                     glyphs.push(g);
+                                }
+                                // 組の頭の前に足す字は、その組の字にする（印を移す）。
+                                if let (true, Some(next), Some(first)) =
+                                    (entering, rest.peek_mut(), added.first_mut())
+                                {
+                                    if next.marks.pair_start() {
+                                        next.marks.clear_pair_start();
+                                        first.marks.set_pair_start();
+                                    }
                                 }
                                 glyphs.extend(added);
                             }
