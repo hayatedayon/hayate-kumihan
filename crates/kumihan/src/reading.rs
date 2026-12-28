@@ -8,7 +8,8 @@ use crate::assist::char_cuts;
 use crate::book::{Book, NonLinear, PageProgressionDirection, PageSpreadSide};
 use crate::chapter_cache::Admit;
 use crate::display::{Page, Rect};
-use crate::location::{pages_among, PageBounds};
+use crate::location::{moved_page, pages_among, PageBounds};
+use crate::pagination::ChapterSpans;
 use crate::search::UnreadChapter;
 use crate::{BookPosition, ChapterRange, CharOffset, TextRange, WritingMode};
 
@@ -342,8 +343,19 @@ pub struct PageLabel {
 /// Not a `Result`: it labels pages that are already laid out and reads no
 /// chapter.
 pub fn page_labels(book: &Book, pages: &[Page]) -> Vec<PageLabel> {
+    // 移した字は、印の数だけ引くので、並べた範囲から引く。
+    let moved = if pages.iter().any(|page| !page.moved.is_empty()) {
+        ChapterSpans::of(pages).moved
+    } else {
+        Vec::new()
+    };
     labels_of(book, pages.iter().map(PageBounds::of), |chapter, offset| {
-        BookPosition::new(chapter, offset).moved_page_in(pages)
+        if moved.is_empty() {
+            return None;
+        }
+        let from = pages.partition_point(|page| page.chapter_index < chapter);
+        let len = pages[from..].partition_point(|page| page.chapter_index == chapter);
+        moved_page(&moved, from..from + len, offset)
     })
 }
 
@@ -628,6 +640,7 @@ mod tests {
             char_start: CharOffset::new(char_start),
             char_end: CharOffset::new(char_end),
             moved: Box::default(),
+            resume: None,
             vertical: true,
             lines_reversed: false,
             inline_reversed: false,

@@ -11013,6 +11013,12 @@ fn chapter_segments(
                 open_tables.push(Arc::clone(&row.table));
             }
         }
+        // 下の題は表の後ろに置くので、待っている間は、開いた表の後ろに囲む箱の中身がある。
+        if !deferred_caption.is_empty() {
+            for table in &open_tables {
+                table.beside[1].store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         prev_elem = Some(block.elem);
         // 表の指定が替わり、入れ子でもなければ、この行は前の行と別の表の始まり。
         let mut starts_table = row_spec.as_ref().is_some_and(|row| {
@@ -18268,6 +18274,7 @@ fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings:
                 char_start: CharOffset::new(0),
                 char_end: CharOffset::new(0),
                 moved: Box::default(),
+                resume: None,
                 vertical: page.vertical,
                 lines_reversed: page.lines_reversed,
                 inline_reversed: page.inline_reversed,
@@ -22306,6 +22313,7 @@ fn flow_page_break(paged: &mut Pager, flow: &mut Flow, segment: &Segment, cx: Fl
                 char_start: CharOffset::new(0),
                 char_end: CharOffset::new(0),
                 moved: Box::default(),
+                resume: None,
                 vertical: paged.page.vertical,
                 lines_reversed: paged.page.lines_reversed,
                 inline_reversed: paged.page.inline_reversed,
@@ -23453,6 +23461,7 @@ fn layout_chapters_inner(
             char_start: CharOffset::new(0),
             char_end: CharOffset::new(0),
             moved: Box::default(),
+            resume: None,
             vertical,
             lines_reversed: false,
             inline_reversed: false,
@@ -23568,6 +23577,8 @@ fn layout_chapters_inner(
     //
     // 表の先頭と末尾へ移した行の字（`moved_text`）は、ページの範囲に入れない。入れると、先に書いた
     // `tfoot` を置いた後のページが前のページより前に始まる。
+    // 範囲は行の集まりごとで重ならないので、章と始まりの順に並べて、字ごとに二分探索する。
+    paged.moved_text.sort_unstable();
     let mut previous_end: Option<(usize, usize)> = None;
     for (index, page) in paged.pages.iter_mut().enumerate() {
         set_char_range(
@@ -23586,6 +23597,16 @@ fn layout_chapters_inner(
             paged.pages[index].char_end = at;
             paged.pages[index].clamp_line_ranges(run.shared.joins_pages());
         }
+    }
+    // 始まりの位置で引き直すと戻れないページを控える（[`Page::resume_position`]）。
+    let bounds: Vec<_> = paged
+        .pages
+        .iter()
+        .map(crate::location::PageBounds::of)
+        .collect();
+    let settled = crate::pagination::ChapterSpans::of(&paged.pages).moved;
+    for (index, point) in crate::location::resume_points(&bounds, &settled) {
+        paged.pages[index].resume = Some(point);
     }
 
     // ページごとの余白の位置へ、表示項目と本文の区画を動かす。
@@ -23721,14 +23742,24 @@ fn set_char_range(
             }
             let start = g.char_offset as usize;
             let end = start + g.char_len as usize;
-            if let Some(group) = moved_text.iter().position(|&(chapter, lo, hi)| {
-                chapter == page.chapter_index && (lo..hi).contains(&g.char_offset)
-            }) {
-                match moved.iter_mut().find(|m| m.0 == group) {
-                    Some(m) => (m.1, m.2) = (m.1.min(start), m.2.max(end)),
-                    None => moved.push((group, start, end)),
+            if !moved_text.is_empty() {
+                let at = (page.chapter_index, g.char_offset);
+                let after = moved_text.partition_point(|&(chapter, lo, _)| {
+                    crate::location::count_moved_work();
+                    (chapter, lo) <= at
+                });
+                let group = after.checked_sub(1).filter(|&i| {
+                    let (chapter, _, hi) = moved_text[i];
+                    chapter == at.0 && at.1 < hi
+                });
+                if let Some(group) = group {
+                    // 同じ集まりの字はおおかた続くので、直前だけを見て足し、後で寄せる。
+                    match moved.last_mut().filter(|m| m.0 == group) {
+                        Some(m) => (m.1, m.2) = (m.1.min(start), m.2.max(end)),
+                        None => moved.push((group, start, end)),
+                    }
+                    continue;
                 }
-                continue;
             }
             range = Some(match range {
                 None => (start, end),
@@ -23737,6 +23768,14 @@ fn set_char_range(
         }
     }
     if !moved.is_empty() {
+        moved.sort_unstable();
+        moved.dedup_by(|next, kept| {
+            let same = next.0 == kept.0;
+            if same {
+                (kept.1, kept.2) = (kept.1.min(next.1), kept.2.max(next.2));
+            }
+            same
+        });
         page.moved = moved
             .into_iter()
             .map(|(_, lo, hi)| (CharOffset::new(lo), CharOffset::new(hi)))

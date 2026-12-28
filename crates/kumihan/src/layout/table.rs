@@ -322,7 +322,15 @@ pub(super) fn row_spec_of(
     let row = &chain[last].1;
     let table_at = path[..last].iter().rposition(|e| e.tag == "table");
     let id = table_at.map_or(0, |i| chain[i].0);
-    let table = match cache.get(&id).filter(|_| table_at.is_some()) {
+    // `table` の無い行（番号 0）は、行の指定から作るので、値が同じ間だけ使い回す。
+    let table = match cache.get(&id).filter(|spec| {
+        table_at.is_some()
+            || (spec.collapse == row.border_collapse
+                && spec.spacing == row.border_spacing
+                && spec.empty_hide == (row.empty_cells == EmptyCells::Hide)
+                && spec.fixed == (row.table_layout == TableLayout::Fixed)
+                && spec.rtl == row.direction_rtl)
+    }) {
         Some(spec) => Arc::clone(spec),
         None => {
             let st = table_at.map(|i| &chain[i].1);
@@ -400,9 +408,7 @@ pub(super) fn row_spec_of(
                 wrapper_id,
                 beside: Default::default(),
             });
-            if table_at.is_some() {
-                cache.insert(id, Arc::clone(&spec));
-            }
+            cache.insert(id, Arc::clone(&spec));
             spec
         }
     };

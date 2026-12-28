@@ -1639,8 +1639,10 @@ pub enum Limit {
     /// cell by cell as with `border-collapse: separate`, and cells that span
     /// later rows may overlap those rows. No text is left out.
     TableSlots,
-    /// The cap on the columns of a table row: 1,000. The cells past it go on
-    /// in another row. No text is left out.
+    /// The cap on the columns of a table row: 1,000, counting the columns that
+    /// cells of the rows above still cover. The cells past it go on in another
+    /// row; the accessibility tree keeps them in the row they are written in.
+    /// No text is left out.
     TableColumns,
     /// The cap on the characters of the text of one SVG: 20,000, counting what
     /// references repeat. The SVG is drawn without its text, and the chapter
@@ -3199,6 +3201,7 @@ fn merge_scroll_pages(
         char_start: CharOffset::new(0),
         char_end: CharOffset::new(0),
         moved: Box::default(),
+        resume: None,
         vertical,
         lines_reversed: false,
         inline_reversed: false,
@@ -3908,6 +3911,7 @@ mod tests {
             char_start: CharOffset::new(char_start),
             char_end: CharOffset::new(char_end),
             moved: Box::default(),
+            resume: None,
             vertical: true,
             lines_reversed: false,
             inline_reversed: false,

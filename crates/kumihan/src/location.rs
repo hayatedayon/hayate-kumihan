@@ -4,7 +4,7 @@ use crate::book::Book;
 use crate::display::Page;
 use crate::search::UnreadChapter;
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::ops::{Add, AddAssign};
 
@@ -588,6 +588,12 @@ impl BookPosition {
     /// and holds only the offset it sits at. When a page with text starts at
     /// that same offset, the position is found on the page with text, and the
     /// page without text is found only by its index.
+    ///
+    /// The rows of a table that are set at its start or end although they are
+    /// written elsewhere (`thead`, `tfoot`) are outside the ranges of the
+    /// pages; an offset in their text belongs to the page that shows them. To
+    /// save the place being read on a page, use
+    /// [`Page::resume_position`](crate::Page::resume_position).
     pub fn page_in(&self, pages: &[Page]) -> Option<usize> {
         self.moved_page_in(pages)
             .or_else(|| self.page_among(pages.iter().map(PageBounds::of)))
@@ -649,18 +655,165 @@ pub(crate) struct MovedText {
     pub(crate) end: CharOffset,
 }
 
-/// `pages` の番号のページに移して置いた字の中で、`offset` を持つページ。
+/// 移した字を、章ごとに始まりの順の重ならない範囲にする。同じ字を 2 ページ以上が持つときは、
+/// 前のページに付ける。位置からの引き当て（[`moved_page`]）とページ割りの控えは、この並びを使う。
+/// `chapter_of` はページの番号の章。同じ章のページは続いて並ぶ。
+pub(crate) fn settle_moved(
+    mut moved: Vec<MovedText>,
+    chapter_of: impl Fn(usize) -> usize,
+) -> Vec<MovedText> {
+    if moved.is_empty() {
+        return moved;
+    }
+    moved.sort_by_key(|m| m.page);
+    let mut settled = Vec::with_capacity(moved.len());
+    for chapter in moved.chunk_by(|a, b| chapter_of(a.page) == chapter_of(b.page)) {
+        // 始まりから、終わりとページを引く。
+        let mut spans: BTreeMap<CharOffset, (CharOffset, usize)> = BTreeMap::new();
+        for m in chapter {
+            let mut at = spans
+                .range(..=m.start)
+                .next_back()
+                .map_or(m.start, |(_, &(end, _))| m.start.max(end));
+            while at < m.end {
+                let next = spans.range(at..).next().map(|(&s, &(e, _))| (s, e));
+                let Some((start, end)) = next.filter(|&(start, _)| start < m.end) else {
+                    spans.insert(at, (m.end, m.page));
+                    break;
+                };
+                if at < start {
+                    spans.insert(at, (start, m.page));
+                }
+                at = end.max(at);
+            }
+        }
+        settled.extend(spans.into_iter().map(|(start, (end, page))| MovedText {
+            page,
+            start,
+            end,
+        }));
+    }
+    settled
+}
+
+/// `pages`（1 つの章のページの番号）に移して置いた字の中で、`offset` を持つページ。`moved` は
+/// [`settle_moved`] の並び。
 pub(crate) fn moved_page(
     moved: &[MovedText],
     pages: std::ops::Range<usize>,
     offset: CharOffset,
 ) -> Option<usize> {
-    let from = moved.partition_point(|m| m.page < pages.start);
-    moved[from..]
-        .iter()
-        .take_while(|m| m.page < pages.end)
-        .find(|m| m.start <= offset && offset < m.end)
+    if moved.is_empty() {
+        return None;
+    }
+    let from = moved.partition_point(|m| {
+        count_moved_work();
+        m.page < pages.start
+    });
+    let chapter = &moved[from..];
+    let chapter = &chapter[..chapter.partition_point(|m| {
+        count_moved_work();
+        m.page < pages.end
+    })];
+    let after = chapter.partition_point(|m| {
+        count_moved_work();
+        m.start <= offset
+    });
+    chapter[..after]
+        .last()
+        .filter(|m| offset < m.end)
         .map(|m| m.page)
+}
+
+/// 移した字の範囲と比べた回数。手間が範囲の数の 2 乗にならないことを、時間でなく回数で確かめる。
+pub(crate) fn count_moved_work() {
+    #[cfg(test)]
+    MOVED_WORK.with(|work| work.set(work.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MOVED_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// ページ `index`（始まりは `start`）の、`resume_points` の一覧から引いた位置。
+pub(crate) fn resume_offset(
+    points: &[(usize, Option<CharOffset>)],
+    index: usize,
+    start: CharOffset,
+) -> Option<CharOffset> {
+    points
+        .binary_search_by_key(&index, |&(page, _)| page)
+        .map_or(Some(start), |i| points[i].1)
+}
+
+/// ページの位置を引き直すと同じページに戻る位置が、そのページの始まりと違うページの一覧。ページの
+/// 番号の順で、`None` はどの位置でも戻れないページ。引き方は [`moved_page`] と
+/// [`BookPosition::page_among`] に合わせる。`moved` は [`settle_moved`] の並び。
+pub(crate) fn resume_points(
+    pages: &[PageBounds],
+    moved: &[MovedText],
+) -> Vec<(usize, Option<CharOffset>)> {
+    // 移した字のあるページの、最初の字。
+    let mut firsts: Vec<(usize, CharOffset)> = moved.iter().map(|m| (m.page, m.start)).collect();
+    firsts.sort_unstable();
+    firsts.dedup_by_key(|&mut (page, _)| page);
+    let mut points = Vec::new();
+    let mut base = 0;
+    for chapter in pages.chunk_by(|a, b| a.chapter_index == b.chapter_index) {
+        let range = base..base + chapter.len();
+        base = range.end;
+        // 後ろの、字のあるページの始まりのうち、最初のもの。
+        let mut next_text = vec![None; chapter.len()];
+        let mut next = None;
+        for (at, page) in next_text.iter_mut().zip(chapter).rev() {
+            *at = next;
+            if page.has_text {
+                next = Some(page.start);
+            }
+        }
+        // 前の字のあるページが引き受ける位置の終わりと、前の字の無いページの位置。
+        let mut taken = CharOffset::new(0);
+        let mut blank = None;
+        for ((index, page), next) in range.clone().zip(chapter).zip(next_text) {
+            let moved_first = firsts
+                .binary_search_by_key(&index, |&(page, _)| page)
+                .ok()
+                .map(|i| firsts[i].1);
+            let offset = if page.start < page.end {
+                // 前のページと重なる所は避ける。
+                page.start
+                    .max(taken)
+                    .min(CharOffset::new(page.end.get() - 1))
+            } else {
+                moved_first.filter(|_| page.has_text).unwrap_or(page.start)
+            };
+            let found = match moved_page(moved, range.clone(), offset) {
+                Some(found) => found == index,
+                None => {
+                    offset >= taken
+                        && if page.start < page.end {
+                            true
+                        } else {
+                            offset == page.start
+                                && (page.has_text
+                                    || (blank != Some(offset) && next.is_none_or(|s| s > offset)))
+                        }
+                }
+            };
+            let point = found.then_some(offset);
+            if point != Some(page.start) {
+                points.push((index, point));
+            }
+            if page.has_text {
+                let end = page.end.max(CharOffset::new(page.start.get() + 1));
+                taken = taken.max(end);
+            } else {
+                blank = Some(page.start);
+            }
+        }
+    }
+    points
 }
 
 /// What the search for the page of a position needs to know of one page.

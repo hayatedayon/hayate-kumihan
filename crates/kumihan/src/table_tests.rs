@@ -1208,6 +1208,200 @@ fn dashed_and_dotted_collapsed_junctions_are_drawn() {
     }
 }
 
+/// 足を先に書いた小さい表を `n` 個。足はそれぞれ表の終わりへ移る。
+fn footer_first_tables(n: usize) -> String {
+    "<table><tfoot><tr><td>f</td></tr></tfoot><tbody><tr><td>b</td></tr></tbody></table>".repeat(n)
+}
+
+/// 1 ページに移した範囲がページの数の何倍あっても、控えの文字の形は読める。
+#[test]
+fn many_moved_ranges_on_a_page_round_trip() {
+    for vertical in [false, true] {
+        let pages = every_glyph_is_found_on_its_page(&footer_first_tables(5), vertical, 2000.0);
+        assert_eq!(pages.len(), 1);
+        // 表の無い形と、ページをまたぐ形。
+        every_glyph_is_found_on_its_page("<p>abc</p>", vertical, 800.0);
+        every_glyph_is_found_on_its_page(&footer_first_tables(40), vertical, 400.0);
+    }
+}
+
+/// 組むときと、字の位置をページに引くときの、移した範囲と比べる回数。
+#[test]
+fn moved_ranges_cost_in_proportion_to_their_number() {
+    let work = |n: usize| {
+        let book = BookParts {
+            chapters: vec![ChapterPart {
+                href: "c.xhtml".to_string(),
+                xhtml: format!("<html><body>{}</body></html>", footer_first_tables(n)),
+                linear: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .into_book();
+        let mut session = Engine::new().session(book).unwrap();
+        crate::location::MOVED_WORK.with(|work| work.set(0));
+        let layout = session.layout(&LayoutSettings::default()).unwrap();
+        let pagination = layout.pagination();
+        for offset in 0..n * 2 {
+            let at = crate::BookPosition::new(0, crate::CharOffset::new(offset));
+            assert!(pagination.page_for_position(at).is_some());
+        }
+        crate::location::MOVED_WORK.with(std::cell::Cell::get)
+    };
+    let (small, large) = (work(100), work(200));
+    // 二分探索の段が 1 つ増える分まで。2 乗なら 4 倍になる。
+    assert!(small > 0 && large < small * 3, "{small} {large}");
+}
+
+/// 戻る位置があるページは、その位置で引くと同じページになる。字のあるページには必ずある。組んだ
+/// 結果と控えは同じ値を返す。
+fn resume_positions_lead_back(
+    pages: &[Page],
+    pagination: &crate::Pagination,
+    cache: &crate::cache::PaginationCache,
+    body: &str,
+) {
+    for (index, page) in pages.iter().enumerate() {
+        let position = page.resume_position();
+        assert_eq!(
+            pagination.position_of_page(index),
+            position,
+            "{index}: {body}"
+        );
+        assert_eq!(cache.position_of_page(index), position, "{index}: {body}");
+        assert!(position.is_some() || !page.has_text(), "{index}: {body}");
+        if let Some(position) = position {
+            assert_eq!(position.page_in(pages), Some(index), "{index}: {body}");
+            assert_eq!(
+                pagination.page_for_position(position),
+                Some(index),
+                "{body}"
+            );
+            assert_eq!(cache.page_for_position(position), Some(index), "{body}");
+        }
+    }
+    assert_eq!(pagination.position_of_page(pages.len()), None);
+}
+
+/// 空きページと画像だけのページ。戻れないページは `None` になり、ほかは戻る。
+#[test]
+fn pages_without_text_resume_only_where_a_position_leads_back() {
+    use crate::cache::PaginationCache;
+    let image = "<div style=\"page-break-before:always\">\
+                 <img src=\"p.png\" style=\"width:300px;height:500px\"/></div>";
+    let footer = format!(
+        "<table><tfoot>{}</tfoot><tbody><tr><td>b</td></tr></tbody></table>",
+        numbered_rows(40)
+    );
+    let bodies = [
+        format!("<p>a</p>{image}{image}<p style=\"page-break-before:always\">b</p>"),
+        "<p>a</p><p style=\"page-break-before:right\">b</p>".to_string(),
+        "<p>a</p><p style=\"page-break-before:left\">b</p>".to_string(),
+        "<p>a</p><p style=\"page-break-before:right\">b</p>".to_string(),
+        "<p>a</p><p><img src=\"p.png\" style=\"width:300px;height:500px\"/>\
+             <img src=\"p.png\" style=\"width:300px;height:500px\"/></p><p>b</p>"
+            .to_string(),
+        format!("{image}{image}"),
+        format!("<p>a</p>{image}"),
+        format!("{footer}<p>after</p>{image}"),
+    ];
+    let mut kinds = std::collections::HashSet::new();
+    for body in &bodies {
+        // 1 ページ目の側を指定すると、`break-before` の左右で空きページが入る。
+        for (vertical, side) in [
+            (false, None),
+            (true, None),
+            (false, Some(crate::PageSide::Left)),
+            (true, Some(crate::PageSide::Right)),
+        ] {
+            let mut parts = BookParts {
+                chapters: vec![ChapterPart {
+                    href: "c.xhtml".to_string(),
+                    xhtml: format!("<html><body>{body}</body></html>"),
+                    linear: true,
+                    ..Default::default()
+                }],
+                vertical,
+                ..Default::default()
+            };
+            parts.images.insert("p.png".to_string(), white_png().into());
+            let book = parts.into_book();
+            let settings = LayoutSettings {
+                page_width: 600.0,
+                page_height: 800.0,
+                margin: Some(40.0),
+                font_size: 20.0,
+                first_page_side: side,
+                ..LayoutSettings::default()
+            };
+            let mut session = Engine::new().session(book).unwrap();
+            let layout = session.layout(&settings).unwrap();
+            let pagination = layout.pagination();
+            let cache = PaginationCache::from_pagination(&pagination).unwrap();
+            let restored = PaginationCache::from_text(&cache.to_text()).unwrap();
+            resume_positions_lead_back(&layout.pages, &pagination, &restored, body);
+            for page in &layout.pages {
+                kinds.insert((page.has_text(), page.resume_position().is_some()));
+            }
+        }
+    }
+    // 字の無いページで、戻れる形と戻れない形の両方を通る。
+    assert!(
+        kinds.contains(&(false, true)) && kinds.contains(&(false, false)),
+        "{kinds:?}"
+    );
+}
+
+/// 下に題のある表の後ろに、囲む箱の余白は 1 回だけ付く。
+#[test]
+fn a_table_with_a_bottom_caption_takes_the_space_after_its_box_once() {
+    let css = "div { padding: 20px; background: #eee } p { margin: 0 } \
+               table { border-spacing: 0 } td { padding: 0 } caption { caption-side: bottom }";
+    let table =
+        |caption: &str, cell: &str| format!("<table>{caption}<tr><td>{cell}</td></tr></table>");
+    // 表の最後の字 `l` から、箱の後ろの段落 `z` まで。
+    let gap = |inner: String, vertical: bool| {
+        let page = page(css, &format!("<div>{inner}</div><p>z</p>"), vertical);
+        let at = |ch| inline_pos(&page, ch, !vertical);
+        (at('z') - at('l')).abs()
+    };
+    let one = |caption: &str, last: &str| table(caption, last);
+    for vertical in [false, true] {
+        let plain = gap(one("", "l"), vertical);
+        let captioned = [
+            ("1 つ", one("<caption>l</caption>", "a")),
+            ("2 つ並び", one("", "a") + &one("<caption>l</caption>", "b")),
+            (
+                "入れ子の表を持つ表",
+                table("<caption>l</caption>", &one("", "a")),
+            ),
+        ];
+        for (name, inner) in captioned {
+            let found = gap(inner, vertical);
+            // 余白が 2 回付けば 20 増える。行の寸法の違いは見ない。
+            assert!(
+                (found - plain).abs() < 8.0,
+                "{vertical} {name}: {plain} {found}"
+            );
+        }
+    }
+}
+
+/// 足の中の入れ子の表の字も、置いたページに引かれる。
+#[test]
+fn a_table_inside_a_moved_footer_is_found_on_its_page() {
+    let body = format!(
+        "<table><tfoot><tr><td>f<table><tfoot><tr><td>g</td></tr></tfoot>\
+         <tbody><tr><td>h</td></tr></tbody></table>i</td></tr></tfoot><tbody>{}</tbody></table>\
+         <p>after</p>",
+        numbered_rows(40)
+    );
+    for vertical in [false, true] {
+        every_glyph_is_found_on_its_page(&body, vertical, 400.0);
+    }
+}
+
 #[test]
 fn large_tables_cost_in_proportion_to_their_size() {
     let count = |n: usize| {
@@ -1297,6 +1491,7 @@ fn every_glyph_is_found_on_its_page(body: &str, vertical: bool, height: f32) -> 
         .unwrap();
     assert_eq!(built.finish().unwrap(), cache);
     assert!(pages.windows(2).all(|p| p[0].char_start <= p[1].char_start));
+    resume_positions_lead_back(&pages, &pagination, &restored, body);
     let offsets = |page: &Page| -> Vec<CharOffset> {
         page.items
             .iter()
@@ -1420,4 +1615,33 @@ fn cells_past_the_column_limit_after_row_spans_move_to_the_next_row() {
             .and_then(|cells| cells.iter().map(|&(_, c, span, _)| c + span).max())
     });
     assert_eq!(columns, Some(crate::html::MAX_COLUMNS));
+}
+
+/// 白い PNG。
+fn white_png() -> Vec<u8> {
+    let (width, height) = (8u32, 8u32);
+    use std::io::Write;
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        out.extend_from_slice(&crc.sum().to_be_bytes());
+    }
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[1, 0, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    let row = vec![0u8; 1 + (width as usize).div_ceil(8)];
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    for _ in 0..height {
+        enc.write_all(&row).unwrap();
+    }
+    chunk(&mut out, b"IDAT", &enc.finish().unwrap());
+    chunk(&mut out, b"IEND", &[]);
+    out
 }

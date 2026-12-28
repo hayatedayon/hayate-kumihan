@@ -1,7 +1,7 @@
 //! 表の升目。セルが結合で覆う升をよけて、行と列の番号を決める。組版と、ほかの読み手が同じ
 //! 数え方を使う。
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 /// [`place_in_grid`] の結果。
 pub(crate) struct Grid {
@@ -41,9 +41,13 @@ where
     }
 }
 
+/// 1 行の、覆われた列のビットの並び。
+type Columns = [u64; COLUMN_WORDS];
+const COLUMN_WORDS: usize = super::MAX_COLUMNS.div_ceil(64);
+
 /// 上の行から続く升の覚え。先頭が今の行。
 pub(crate) struct Slots {
-    occupied: VecDeque<HashSet<usize>>,
+    occupied: VecDeque<Columns>,
     live: usize,
     max_slots: usize,
     dropped: bool,
@@ -61,12 +65,16 @@ impl Slots {
 
     /// 今の行の `column` から数えて、覆われていない最初の列。
     pub(crate) fn free_from(&self, mut column: usize) -> usize {
-        while self
-            .occupied
-            .front()
-            .is_some_and(|row| row.contains(&column))
-        {
-            column += 1;
+        let Some(row) = self.occupied.front() else {
+            return column;
+        };
+        while column < super::MAX_COLUMNS {
+            // 語の中の、`column` から後ろの最初の 0。
+            let free = !row[column / 64] & (u64::MAX << (column % 64));
+            if free != 0 {
+                return column / 64 * 64 + free.trailing_zeros() as usize;
+            }
+            column = (column / 64 + 1) * 64;
         }
         column
     }
@@ -82,18 +90,23 @@ impl Slots {
             return;
         }
         if self.occupied.len() < rowspan {
-            self.occupied.resize_with(rowspan, HashSet::new);
+            self.occupied.resize(rowspan, [0; COLUMN_WORDS]);
         }
         let end = (column + colspan).min(super::MAX_COLUMNS - 1);
         for covered in self.occupied.iter_mut().take(rowspan).skip(1) {
             for slot in column..end {
-                self.live += usize::from(covered.insert(slot));
+                let (word, bit) = (&mut covered[slot / 64], 1 << (slot % 64));
+                self.live += usize::from(*word & bit == 0);
+                *word |= bit;
             }
         }
     }
 
     pub(crate) fn end_row(&mut self) {
-        self.live -= self.occupied.pop_front().map_or(0, |row| row.len());
+        let done = self.occupied.pop_front();
+        self.live -= done.map_or(0, |row| {
+            row.iter().map(|word| word.count_ones() as usize).sum()
+        });
     }
 }
 
@@ -119,6 +132,19 @@ mod tests {
         let grid = place_in_grid(rows.iter().map(|row| row.iter().copied()), 4);
         assert!(!grid.dropped);
         assert_eq!(grid.columns, 4);
+    }
+
+    #[test]
+    fn free_columns_are_found_across_words() {
+        let mut slots = Slots::new(usize::MAX);
+        slots.cover(0, 130, 2);
+        slots.cover(131, 2, 2);
+        slots.end_row();
+        assert_eq!(slots.free_from(0), 130);
+        assert_eq!(slots.free_from(131), 133);
+        assert_eq!(slots.free_from(5000), 5000);
+        slots.end_row();
+        assert_eq!(slots.free_from(0), 0);
     }
 
     #[test]

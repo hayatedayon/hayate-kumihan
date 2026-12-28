@@ -4,7 +4,9 @@ use std::sync::{Arc, OnceLock};
 
 use crate::cache::keyed_book;
 use crate::fonts::LayoutEnvironmentKey;
-use crate::location::{moved_page, MovedText, PageBounds};
+use crate::location::{
+    moved_page, resume_offset, resume_points, settle_moved, MovedText, PageBounds,
+};
 use crate::{Book, BookPosition, ChapterRange, CharOffset, Page, TextRange};
 
 /// Where the pages of a layout begin and end, and the keys of the book, the
@@ -83,6 +85,20 @@ impl Pagination {
                 has_text: span.has_text,
             }))
             .map(|i| range.start + i)
+    }
+
+    /// A position to save for the page at `page_index`, the answer
+    /// [`Page::resume_position`](crate::Page::resume_position) gives for the
+    /// pages of the same layout: [`page_for_position`](Self::page_for_position)
+    /// returns that page for it. `None` when there is no such page, and for the
+    /// pages no position leads back to.
+    pub fn position_of_page(&self, page_index: usize) -> Option<BookPosition> {
+        let page = self.spans.pages.get(page_index)?;
+        let chapters = &self.spans.chapters;
+        let after = chapters.partition_point(|c| c.first_page <= page_index);
+        let chapter = chapters[..after].last()?.chapter_index;
+        resume_offset(&self.spans.resume, page_index, page.start)
+            .map(|offset| BookPosition::new(chapter, offset))
     }
 
     /// The key of the fonts and limits the pages were made with. See
@@ -170,8 +186,10 @@ pub(crate) struct Spans {
     whole_book: bool,
     chapters: Vec<ChapterStart>,
     pages: Vec<PageSpan>,
-    /// 移して置いた字の範囲（[`MovedText`]）。ページの番号の順。
+    /// 移して置いた字の範囲（[`MovedText`]）。章の順で、章の中は [`settle_moved`] の並び。
     moved: Vec<MovedText>,
+    /// 始まりの位置で引き直すと戻れないページ（[`resume_points`]）。
+    resume: Vec<(usize, Option<CharOffset>)>,
 }
 
 /// 1 章分のページの境。`moved` のページの番号は章の中の番号。
@@ -185,6 +203,7 @@ impl ChapterSpans {
     pub(crate) fn of(pages: &[Page]) -> Self {
         let mut spans = Self::default();
         spans.extend(pages);
+        spans.moved = settle_moved(spans.moved, |page| pages[page].chapter_index);
         spans
     }
 
@@ -210,12 +229,28 @@ impl Spans {
             chapter_index,
             first_page: first,
         });
+        // `extend` で後ろに足した分があるので、並べ直す。
+        let moved = settle_moved(chapter.moved, |_| 0);
+        let bounds: Vec<_> = chapter
+            .pages
+            .iter()
+            .map(|span| PageBounds {
+                chapter_index,
+                start: span.start,
+                end: span.end,
+                has_text: span.has_text,
+            })
+            .collect();
+        self.resume.extend(
+            resume_points(&bounds, &moved)
+                .into_iter()
+                .map(|(page, point)| (page + first, point)),
+        );
         self.pages.extend(chapter.pages);
-        self.moved
-            .extend(chapter.moved.into_iter().map(|moved| MovedText {
-                page: moved.page + first,
-                ..moved
-            }));
+        self.moved.extend(moved.into_iter().map(|moved| MovedText {
+            page: moved.page + first,
+            ..moved
+        }));
     }
 
     /// 本全体を組み終えた印を付ける。
@@ -228,6 +263,7 @@ impl Spans {
         self.chapters.shrink_to_fit();
         self.pages.shrink_to_fit();
         self.moved.shrink_to_fit();
+        self.resume.shrink_to_fit();
     }
 }
 

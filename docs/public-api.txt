@@ -865,6 +865,7 @@ Page | struct | {  ..private }
     .range:fn(self: &Self) -> ChapterRange
     .chapter_index:fn(self: &Self) -> usize
     .start:fn(self: &Self) -> BookPosition
+    .resume_position:fn(self: &Self) -> Option<BookPosition>
     .writing_mode:fn(self: &Self) -> WritingMode
     .flow:fn(self: &Self) -> PageFlow
     .link_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&LinkArea>
@@ -940,6 +941,7 @@ Pagination | struct | {  ..private }
     .chapters:fn(self: &Self) -> impl Iterator+?
     .chapter_page_range:fn(self: &Self, chapter_index: usize) -> Option<Range<usize>>
     .page_for_position:fn(self: &Self, position: BookPosition) -> Option<usize>
+    .position_of_page:fn(self: &Self, page_index: usize) -> Option<BookPosition>
     .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
 PaintColor | enum [non_exhaustive] | { Foreground{alpha: f32}, Color(Color) }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
@@ -1446,6 +1448,7 @@ cache::PaginationCache | struct | {  ..private }
     .check:fn(self: &Self, book: &Book, settings: &LayoutSettings, font_key: LayoutEnvironmentKey) -> Result<(), CacheError>
     .page_count:fn(self: &Self) -> usize
     .page_range:fn(self: &Self, page_index: usize) -> Option<ChapterRange>
+    .position_of_page:fn(self: &Self, page_index: usize) -> Option<BookPosition>
     .page_for_position:fn(self: &Self, position: BookPosition) -> Option<usize>
     .page_progress:fn(self: &Self, position: BookPosition) -> Option<PageProgress>
     .page_labels:fn(self: &Self, book: &Book) -> Vec<PageLabel>
@@ -1684,6 +1687,7 @@ display::Page | struct | {  ..private }
     .range:fn(self: &Self) -> ChapterRange
     .chapter_index:fn(self: &Self) -> usize
     .start:fn(self: &Self) -> BookPosition
+    .resume_position:fn(self: &Self) -> Option<BookPosition>
     .writing_mode:fn(self: &Self) -> WritingMode
     .flow:fn(self: &Self) -> PageFlow
     .link_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&LinkArea>

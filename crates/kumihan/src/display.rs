@@ -74,6 +74,8 @@ pub struct Page {
     /// 書いた順と違う所へ移して置いた字（表の先頭へ移した `thead`、末尾へ移した `tfoot` の行）の
     /// 範囲。`char_start` と `char_end` には含めない。無いページは何も確保しない。
     pub(crate) moved: Box<[(CharOffset, CharOffset)]>,
+    /// [`Page::resume_position`] の位置が `char_start` と違うページの値（`location::resume_points`）。
+    pub(crate) resume: Option<Option<CharOffset>>,
     pub(crate) vertical: bool,
     // 行が、いつもの逆に進む（縦は左から右へ、横は下から上へ）。
     pub(crate) lines_reversed: bool,
@@ -712,6 +714,7 @@ impl Page {
             char_start: CharOffset::new(0),
             char_end: CharOffset::new(0),
             moved: Box::default(),
+            resume: None,
             vertical: false,
             lines_reversed: false,
             inline_reversed: false,
@@ -812,6 +815,14 @@ impl Page {
     /// A spread composed from typeset pages of different chapters has no one
     /// chapter, and its range is empty. Use [`ranges`](Page::ranges) or
     /// [`range_of`](Page::range_of) there.
+    ///
+    /// The rows of a table that are set at its start or end although they are
+    /// written elsewhere (a `thead` or `tfoot`) are not part of the range, so
+    /// that the ranges do not go backwards: the text of the range of the page
+    /// where such rows are written holds it, and the page that shows them does
+    /// not. [`BookPosition::page_in`](crate::BookPosition::page_in) finds the
+    /// page that shows them. Reading aloud follows the order of the source, so
+    /// an app that turns pages with it goes to the end of the table and back.
     pub fn range(&self) -> ChapterRange {
         ChapterRange::new(
             self.chapter_index,
@@ -827,9 +838,25 @@ impl Page {
     }
 
     /// The position of the first character of the page, the start of
-    /// [`Page::range`].
+    /// [`Page::range`]. To save the place being read, use
+    /// [`Page::resume_position`].
     pub fn start(&self) -> BookPosition {
         self.range().start()
+    }
+
+    /// A position to save as the place being read on this page:
+    /// [`BookPosition::page_in`](crate::BookPosition::page_in) returns this
+    /// page for it. It is usually the start of [`range`](Page::range), and on a
+    /// page that holds only the rows of a table moved to its start or end, the
+    /// start of those rows' text.
+    ///
+    /// `None` for a page no position leads back to: a blank page, a page of
+    /// images only when the next page with text starts at the same position,
+    /// and the second and later pages of images at one position. An app can
+    /// keep the position it saved before.
+    pub fn resume_position(&self) -> Option<crate::BookPosition> {
+        let offset = self.resume.unwrap_or(Some(self.char_start))?;
+        Some(crate::BookPosition::new(self.chapter_index, offset))
     }
 
     /// Which way the lines of the page run. Selection and hit testing follow
@@ -903,6 +930,7 @@ impl Page {
         self.char_start = range.range().start();
         self.char_end = range.range().end();
         self.moved = Box::default();
+        self.resume = None;
         self
     }
 

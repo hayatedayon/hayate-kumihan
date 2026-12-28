@@ -32,7 +32,9 @@ use crate::book::Book;
 use crate::display::Page;
 use crate::fonts::LayoutEnvironmentKey;
 use crate::layout::hyphenate::{Tag, WordLang};
-use crate::location::{BookPosition, CharOffset, MovedText, PageBounds};
+use crate::location::{
+    moved_page, resume_offset, resume_points, BookPosition, CharOffset, MovedText, PageBounds,
+};
 use crate::pagination::{ChapterSpans, PageSpan, Pagination};
 use crate::reading::{self, PageLabel, PageProgress};
 use crate::{
@@ -163,6 +165,8 @@ pub struct PaginationCache {
     pages: Vec<CachedPage>,
     /// 移して置いた字の範囲（[`MovedText`]）。ページの番号の順。
     moved: Vec<MovedText>,
+    /// 始まりの位置で引き直すと戻れないページ（[`resume_points`]）。ページと `moved` から作る。
+    resume: Vec<(usize, Option<CharOffset>)>,
     /// ページが章の順、章の中は位置の順に並んでいる。そのときは二分探索で引く。
     /// 読み込んだテキストは並んでいないことがあり、そのときは頭から引く。
     ordered: bool,
@@ -755,10 +759,12 @@ impl PaginationCache {
                     && a.char_start <= b.char_start
                     && (!a.has_text || a.char_end <= b.char_start))
         });
+        let bounds: Vec<_> = pages.iter().map(CachedPage::bounds).collect();
         Self {
             book_key,
             settings_key,
             environment_key,
+            resume: resume_points(&bounds, &moved),
             pages,
             moved,
             ordered,
@@ -822,6 +828,17 @@ impl PaginationCache {
         ))
     }
 
+    /// A position to save for the page at `page_index`, the answer
+    /// [`Page::resume_position`](crate::Page::resume_position) gives for the
+    /// pages of the same layout: [`page_for_position`](Self::page_for_position)
+    /// returns that page for it. `None` when there is no such page, and for the
+    /// pages no position leads back to.
+    pub fn position_of_page(&self, page_index: usize) -> Option<BookPosition> {
+        let page = self.pages.get(page_index)?;
+        resume_offset(&self.resume, page_index, page.char_start)
+            .map(|offset| BookPosition::new(page.chapter_index, offset))
+    }
+
     /// 章 `chapter_index` のページの番号の範囲。`ordered` のときだけ使う。
     fn chapter_pages(&self, chapter_index: usize) -> Range<usize> {
         let start = self
@@ -856,6 +873,9 @@ impl PaginationCache {
 
     /// 章 `chapter_index` の `offset` の字を、書いた順と違う所へ移して置いたページ。
     fn moved_page_of(&self, chapter_index: usize, offset: CharOffset) -> Option<usize> {
+        if self.ordered {
+            return moved_page(&self.moved, self.chapter_pages(chapter_index), offset);
+        }
         self.moved
             .iter()
             .find(|m| {
@@ -1013,9 +1033,8 @@ impl PaginationCache {
                 .trim()
                 .parse()
                 .ok()
-                .filter(|&n| n <= pages.len().saturating_mul(2))
                 .ok_or_else(|| CacheError::Invalid("bad moved line".into()))?;
-            moved.reserve(count);
+            // 数は信じて確保せず、行を読むたびに足す。数だけの行は、足りない行で断る。
             for _ in 0..count {
                 let line = lines
                     .next()
@@ -1030,8 +1049,16 @@ impl PaginationCache {
                 let page = next_usize()?;
                 let start = next_usize()?;
                 let end = next_usize()?;
-                let after_last = moved.last().is_none_or(|m: &MovedText| m.page <= page);
-                if page >= pages.len() || end < start || !after_last {
+                // 章はページの順に並び、章の中の範囲は始まりの順で重ならない。
+                let after_last = page < pages.len()
+                    && moved.last().is_none_or(|m: &MovedText| {
+                        if pages[m.page].chapter_index == pages[page].chapter_index {
+                            m.end.get() <= start
+                        } else {
+                            m.page < page
+                        }
+                    });
+                if end < start || !after_last {
                     return Err(CacheError::Invalid("bad moved line".into()));
                 }
                 moved.push(MovedText {
@@ -1578,6 +1605,7 @@ mod tests {
             char_start: CharOffset::new(0),
             char_end: CharOffset::new(2),
             moved: Box::default(),
+            resume: None,
             vertical: true,
             lines_reversed: false,
             inline_reversed: false,
