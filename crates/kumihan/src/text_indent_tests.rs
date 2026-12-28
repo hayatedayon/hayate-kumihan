@@ -1,0 +1,113 @@
+//! `text-indent` の `hanging`・`each-line` のテスト。
+
+use crate::book::{BookParts, ChapterPart};
+use crate::display::DisplayItem;
+use crate::{Engine, LayoutSettings};
+
+const SIZE: f32 = 20.0;
+const MARGIN: f32 = 50.0;
+
+/// 行ごとの、行の始まりの位置（横書きは左、縦書きは上）を、余白からの字の数で返す。
+fn starts(css: &str, body: &str, vertical: bool) -> Vec<i32> {
+    let book = BookParts {
+        chapters: vec![ChapterPart {
+            href: "OEBPS/c.xhtml".to_string(),
+            xhtml: format!("<html><body>{body}</body></html>"),
+            linear: true,
+            ..Default::default()
+        }],
+        vertical,
+        css: format!("p {{ margin: 0 }} {css}"),
+        ..Default::default()
+    }
+    .into_book();
+    let settings = LayoutSettings {
+        page_width: 300.0,
+        page_height: 300.0,
+        margin: Some(MARGIN),
+        font_size: SIZE,
+        ..LayoutSettings::default()
+    };
+    let page = Engine::new()
+        .session(book)
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages
+        .remove(0);
+    let mut lines: Vec<(i32, f32)> = Vec::new();
+    for item in &page.items {
+        let DisplayItem::Glyph(g) = item else {
+            continue;
+        };
+        let (across, along) = if vertical { (g.x, g.y) } else { (g.y, g.x) };
+        let across = across.round() as i32;
+        match lines.iter_mut().find(|(at, _)| *at == across) {
+            Some((_, start)) => *start = start.min(along),
+            None => lines.push((across, along)),
+        }
+    }
+    lines
+        .iter()
+        .map(|&(_, start)| ((start - MARGIN) / SIZE).round() as i32)
+        .collect()
+}
+
+/// 1 行に 10 字、字下げの行には 8 字入る。27 字は、1 行目だけ下げると 3 行、残りを下げると 4 行。
+fn long() -> String {
+    format!("<p>{}</p>", "あ".repeat(27))
+}
+
+/// 短い行 2 つを強制改行で分けた後に、折り返す長い行。
+fn broken() -> String {
+    format!("<p>ああ<br/>いい<br/>{}</p>", "う".repeat(12))
+}
+
+#[test]
+fn hanging_indents_the_wrapped_lines() {
+    for vertical in [false, true] {
+        assert_eq!(
+            starts("p { text-indent: 2em }", &long(), vertical),
+            [2, 0, 0]
+        );
+        assert_eq!(
+            starts("p { text-indent: 2em hanging }", &long(), vertical),
+            [0, 2, 2, 2]
+        );
+    }
+}
+
+#[test]
+fn each_line_indents_after_forced_breaks_only() {
+    assert_eq!(
+        starts("p { text-indent: 2em }", &broken(), false),
+        [2, 0, 0, 0]
+    );
+    assert_eq!(
+        starts("p { text-indent: each-line 2em }", &broken(), false),
+        [2, 2, 2, 0]
+    );
+    assert_eq!(
+        starts("p { text-indent: 2em hanging each-line }", &broken(), false),
+        [0, 0, 0, 2]
+    );
+}
+
+#[test]
+fn the_words_are_inherited_with_the_length() {
+    let css = "div { text-indent: 2em hanging } p { text-indent: inherit }";
+    let body = format!("<div>{}</div>", long());
+    assert_eq!(starts(css, &body, false), [0, 2, 2, 2]);
+    // 子が長さだけを書けば、語は残らない。
+    let css = "div { text-indent: 2em hanging } p { text-indent: 2em }";
+    assert_eq!(starts(css, &body, false), [2, 0, 0]);
+}
+
+#[test]
+fn an_unreadable_value_is_ignored() {
+    for value in ["2em bogus", "hanging", "2em 1em", "2em hanging hanging"] {
+        let css = format!("p {{ text-indent: {value} }}");
+        // 指定が無いときの段落の字下げは 1 字。
+        assert_eq!(starts(&css, &long(), false), [1, 0, 0], "{value}");
+    }
+}

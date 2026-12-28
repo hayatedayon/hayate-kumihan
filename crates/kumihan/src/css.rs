@@ -1492,6 +1492,33 @@ fn set_given(given: &mut u8, bit: u8, on: bool) {
     }
 }
 
+/// 行の端の指定（`hanging-punctuation`、`text-indent` の `hanging`・`each-line`）を 1 バイトに
+/// まとめる。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EdgeRules(u8);
+
+impl EdgeRules {
+    /// 行末の約物を行の外へ出す。
+    pub(crate) const HANG_END: u8 = 1;
+    /// 字下げする行と、しない行を入れ替える。
+    pub(crate) const INDENT_HANGING: u8 = 4;
+    /// 強制改行の後の行も字下げする。
+    pub(crate) const INDENT_EACH_LINE: u8 = 8;
+
+    pub(crate) fn has(self, rule: u8) -> bool {
+        self.0 & rule != 0
+    }
+
+    pub(crate) fn set(&mut self, rule: u8, on: bool) {
+        self.0 = if on { self.0 | rule } else { self.0 & !rule };
+    }
+
+    /// `rules` のビットだけを `from` から写す。
+    pub(crate) fn copy_from(&mut self, from: Self, rules: u8) {
+        self.0 = (self.0 & !rules) | (from.0 & rules);
+    }
+}
+
 /// Fully resolved style for one element in context.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -1728,7 +1755,7 @@ pub struct ComputedStyle {
     pub line_break: LineBreak,
     pub text_justify: TextJustify,
     pub text_align_last: Option<TextAlign>,
-    pub hanging_punctuation: bool,
+    pub edges: EdgeRules,
     pub overflow_wrap: OverflowWrap,
     pub word_spacing: f32,
     pub font_variant_numeric: Vec<(&'static str, u32)>,
@@ -1961,7 +1988,7 @@ impl Default for ComputedStyle {
             line_break: LineBreak::Auto,
             text_justify: TextJustify::Auto,
             text_align_last: None,
-            hanging_punctuation: false,
+            edges: EdgeRules::default(),
             overflow_wrap: OverflowWrap::Normal,
             word_spacing: 0.0,
             font_variant_numeric: Vec::new(),
@@ -4540,7 +4567,7 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         quotes: parent.quotes.clone(),
         line_break: parent.line_break,
         text_justify: parent.text_justify,
-        hanging_punctuation: parent.hanging_punctuation,
+        edges: parent.edges,
         overflow_wrap: parent.overflow_wrap,
         word_spacing: parent.word_spacing,
         font_variant_numeric: parent.font_variant_numeric.clone(),
@@ -5072,8 +5099,16 @@ fn apply_text_layout_declaration(
     let DeclEnv { ctx, em, .. } = *env;
     match prop {
         "text-indent" => {
-            if let Some(px) = parse_text_length(v, em, ctx) {
+            if let Some((px, rules)) = parse_text_indent(v, em, ctx) {
                 style.text_indent = Some(px);
+                style.edges.set(
+                    EdgeRules::INDENT_HANGING,
+                    rules.has(EdgeRules::INDENT_HANGING),
+                );
+                style.edges.set(
+                    EdgeRules::INDENT_EACH_LINE,
+                    rules.has(EdgeRules::INDENT_EACH_LINE),
+                );
             }
         }
         "line-height" => {
@@ -5215,7 +5250,9 @@ fn apply_text_layout_declaration(
             });
         }
         "hanging-punctuation" => {
-            style.hanging_punctuation = !v.eq_ignore_ascii_case("none");
+            style
+                .edges
+                .set(EdgeRules::HANG_END, !v.eq_ignore_ascii_case("none"));
         }
         "word-spacing" => {
             style.word_spacing = if v.eq_ignore_ascii_case("normal") {
@@ -9159,6 +9196,31 @@ fn parse_text_length(v: &str, em_base: f32, ctx: &ResolveContext) -> Option<f32>
     parse_scaled_length(v, em_base, ctx, em_base)
 }
 
+/// `text-indent` の値。長さ 1 つと、順を問わない `hanging`・`each-line`。ほかの語や、長さが
+/// 0 個か 2 個以上なら読まない。
+fn parse_text_indent(v: &str, em_base: f32, ctx: &ResolveContext) -> Option<(f32, EdgeRules)> {
+    let mut rules = EdgeRules::default();
+    let mut length = None;
+    for token in split_value_tokens(v) {
+        let rule = if token.eq_ignore_ascii_case("hanging") {
+            EdgeRules::INDENT_HANGING
+        } else if token.eq_ignore_ascii_case("each-line") {
+            EdgeRules::INDENT_EACH_LINE
+        } else {
+            if length.is_some() {
+                return None;
+            }
+            length = Some(parse_text_length(&token, em_base, ctx)?);
+            continue;
+        };
+        if rules.has(rule) {
+            return None;
+        }
+        rules.set(rule, true);
+    }
+    Some((length?, rules))
+}
+
 /// `font-size` のキーワード（`font` の一括指定の大きさにも書ける）。
 fn is_font_size_keyword(v: &str) -> bool {
     matches!(
@@ -12702,7 +12764,7 @@ mod tests {
         assert!(style.direction_rtl);
         assert!(style.break_all);
         assert_eq!(style.hyphens, Some(Hyphens::None));
-        assert!(style.hanging_punctuation);
+        assert!(style.edges.has(EdgeRules::HANG_END));
         assert_eq!(style.text_align_last, Some(TextAlign::Center));
         assert_eq!(style.text_wrap, TextWrap::Nowrap);
         assert!(style.italic);

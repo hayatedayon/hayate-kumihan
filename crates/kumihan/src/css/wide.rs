@@ -11,7 +11,9 @@
 
 #![allow(clippy::clone_on_copy)]
 
-use super::{ascii_lower, ComputedStyle, Hyphens, BORDERS_GIVEN, COLUMN_RULE_GIVEN, OUTLINE_GIVEN};
+use super::{
+    ascii_lower, ComputedStyle, EdgeRules, Hyphens, BORDERS_GIVEN, COLUMN_RULE_GIVEN, OUTLINE_GIVEN,
+};
 
 /// `bits` の「幅を書いた」の印を `src` から写す。
 fn cp_given(dst: &mut ComputedStyle, src: &ComputedStyle, bits: u8) {
@@ -82,7 +84,10 @@ table! {
     }
     ["color"] true => |d, s| { cp!(d, s; color, color_set); }
     ["line-height"] true => |d, s| { cp!(d, s; line_height); }
-    ["text-indent"] true => |d, s| { cp!(d, s; text_indent); }
+    ["text-indent"] true => |d, s| {
+        cp!(d, s; text_indent);
+        d.edges.copy_from(s.edges, EdgeRules::INDENT_HANGING | EdgeRules::INDENT_EACH_LINE);
+    }
     ["text-align"] true => |d, s| { cp!(d, s; text_align); }
     ["text-align-last"] true => |d, s| { cp!(d, s; text_align_last); }
     ["text-combine-upright", "-epub-text-combine"] true => |d, s| {
@@ -100,7 +105,7 @@ table! {
     ["overflow-wrap", "word-wrap"] true => |d, s| { cp!(d, s; overflow_wrap); }
     ["line-break"] true => |d, s| { cp!(d, s; line_break); }
     ["text-justify"] true => |d, s| { cp!(d, s; text_justify); }
-    ["hanging-punctuation"] true => |d, s| { cp!(d, s; hanging_punctuation); }
+    ["hanging-punctuation"] true => |d, s| { d.edges.copy_from(s.edges, EdgeRules::HANG_END); }
     ["direction"] true => |d, s| { cp!(d, s; direction_rtl); }
     ["image-orientation"] true => |d, s| { d.images.set_as_stored(s.images.as_stored()); }
     ["image-rendering"] true => |d, s| { d.images.set_rendering(s.images.rendering()); }

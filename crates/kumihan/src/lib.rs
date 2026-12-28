@@ -615,6 +615,8 @@ mod test_vectors;
 mod text_decode;
 #[cfg(test)]
 mod text_float_tests;
+#[cfg(test)]
+mod text_indent_tests;
 #[cfg(all(test, feature = "epub"))]
 mod toc_table_tests;
 mod whitespace;

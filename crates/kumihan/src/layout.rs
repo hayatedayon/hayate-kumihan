@@ -20,7 +20,7 @@ use crate::chapter_fonts::FontTable;
 use crate::color::Color;
 use crate::css::{
     AlignItems, BackgroundRepeat, BackgroundSize, BlendKeyword, BorderImageRepeat, BoxAlign,
-    BoxPosition, BoxSizing, CaptionSide, Clear, ComputedStyle, DecorationStyle, Display,
+    BoxPosition, BoxSizing, CaptionSide, Clear, ComputedStyle, DecorationStyle, Display, EdgeRules,
     ElementWritingMode, EmptyCells, FlexDirection, Float, FontKerning, FontVariantPosition,
     Hyphens, ItemAlignment, JustifyContent, LineBreak, LineHeight, LineStyle, ObjectFit, Overflow,
     PageContext, PageParity, Position, ResolveContext, RubyOverhang, StyleSheet, TableLayout,
@@ -13725,7 +13725,7 @@ struct BreakStyle {
     align_last: Option<TextAlign>,
     /// `text-wrap`。
     wrap: TextWrap,
-    /// 下の 3 つの指定の有無。区間の型を大きくしないように、1 バイトにまとめる。
+    /// 下の指定の有無。区間の型を大きくしないように、1 バイトにまとめる。
     flags: u8,
 }
 
@@ -13736,6 +13736,10 @@ impl BreakStyle {
     const NOWRAP: u8 = 2;
     /// `text-justify: inter-character`。
     const INTER_CHARACTER: u8 = 4;
+    /// `text-indent` の `hanging`。
+    const INDENT_HANGING: u8 = 8;
+    /// `text-indent` の `each-line`。
+    const INDENT_EACH_LINE: u8 = 16;
 
     fn has(&self, flag: u8) -> bool {
         self.flags & flag != 0
@@ -13763,7 +13767,15 @@ impl BreakStyle {
             line_break: style.line_break,
             align_last: style.text_align_last,
             wrap: style.text_wrap,
-            flags: flag(style.hanging_punctuation, Self::HANGING)
+            flags: flag(style.edges.has(EdgeRules::HANG_END), Self::HANGING)
+                | flag(
+                    style.edges.has(EdgeRules::INDENT_HANGING),
+                    Self::INDENT_HANGING,
+                )
+                | flag(
+                    style.edges.has(EdgeRules::INDENT_EACH_LINE),
+                    Self::INDENT_EACH_LINE,
+                )
                 | flag(nowrap, Self::NOWRAP)
                 | flag(
                     style.text_justify == crate::css::TextJustify::InterCharacter,
@@ -13836,6 +13848,17 @@ struct LineBreaker<'a> {
     nowrap: bool,
     /// `text-justify: inter-character`。
     inter_character: bool,
+    /// `text-indent` の `hanging`・`each-line`（[`BreakStyle`] の旗）。0 なら、字下げは段落の頭の
+    /// 項目のまま行に置く。
+    indent_rules: u8,
+    /// `indent_rules` があるときの字下げの長さ。段落の頭の項目から取る。
+    indent_px: f32,
+    /// 今の行に足す字下げ。
+    line_indent: f32,
+    /// 次の行は、段落の頭か、字下げを数え直す強制改行の後。
+    indent_head: bool,
+    /// 今の行は、そういう行。
+    at_indent_head: bool,
     /// 今の行の長さ（`finish` が、行の端のルビを直したあとの長さを確かめるのに使う）。
     max_len: f32,
     /// 呼び出しを止める印。立ったら行を作らない。組版の呼び出しの外で測るときは `None`。
@@ -13968,6 +13991,11 @@ impl<'a> LineBreaker<'a> {
             align_last: None,
             nowrap: false,
             inter_character: false,
+            indent_rules: 0,
+            indent_px: 0.0,
+            line_indent: 0.0,
+            indent_head: true,
+            at_indent_head: true,
             max_len: f32::INFINITY,
             shared: None,
         }
@@ -13981,6 +14009,8 @@ impl<'a> LineBreaker<'a> {
         breaker.align_last = style.align_last;
         breaker.nowrap = style.has(BreakStyle::NOWRAP);
         breaker.inter_character = style.has(BreakStyle::INTER_CHARACTER);
+        breaker.indent_rules =
+            style.flags & (BreakStyle::INDENT_HANGING | BreakStyle::INDENT_EACH_LINE);
         breaker
     }
 
@@ -14176,6 +14206,9 @@ impl<'a> LineBreaker<'a> {
             self.settle_hyphen(&mut items);
         }
         self.settle_line_edges(&mut items);
+        if self.line_indent != 0.0 {
+            items.insert(0, Item::Indent(self.line_indent));
+        }
         // 空けた長さは、行の末尾の印として持つ（[`Line`] を大きくしない）。箱の木が入ったら外す。
         if self.line_inset > 0.0 {
             items.push(Item::EndInset(self.line_inset));
@@ -14497,6 +14530,16 @@ impl<'a> LineBreaker<'a> {
             .or_else(|| (at_head && !breaks.is_empty()).then_some(0))
     }
 
+    /// `indent_rules` があるとき、今の行に足す字下げ。
+    fn indent_of_line(&self) -> f32 {
+        let hanging = self.indent_rules & BreakStyle::INDENT_HANGING != 0;
+        if self.at_indent_head != hanging {
+            self.indent_px
+        } else {
+            0.0
+        }
+    }
+
     fn next_line(&mut self, max_len: f32) -> Option<Line> {
         self.line_image = false;
         self.line_counted = false;
@@ -14523,6 +14566,11 @@ impl<'a> LineBreaker<'a> {
         }
         let full_len = max_len;
         let mut max_len = full_len - self.end_inset;
+        if self.indent_rules != 0 {
+            self.at_indent_head = std::mem::take(&mut self.indent_head);
+            self.line_indent = self.indent_of_line();
+            max_len -= self.line_indent;
+        }
         self.max_len = max_len;
         self.line_inset = self.end_inset;
         if let Some(mut word) = self.long_word.take() {
@@ -14638,7 +14686,7 @@ impl<'a> LineBreaker<'a> {
                         .iter()
                         .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)))
                     {
-                        max_len = full_len - px;
+                        max_len = full_len - px - self.line_indent;
                         self.max_len = max_len;
                         self.line_inset = px;
                     }
@@ -14667,6 +14715,16 @@ impl<'a> LineBreaker<'a> {
                     }
                     continue;
                 }
+                Item::Indent(px) if self.indent_rules != 0 => {
+                    // 段落の頭の字下げ。行には置かず、字下げする行を組むたびに足す。
+                    self.indent_px = *px;
+                    self.consume();
+                    max_len += self.line_indent;
+                    self.line_indent = self.indent_of_line();
+                    max_len -= self.line_indent;
+                    self.max_len = max_len;
+                    continue;
+                }
                 Item::Break(at) => {
                     let at = *at;
                     // A forced break ends the line it is on, also an empty one:
@@ -14677,6 +14735,9 @@ impl<'a> LineBreaker<'a> {
                         // 行に字下げや空きだけがあるものも空行。
                         let blank = !line.iter().any(shows_something);
                         let mut finished = self.finish(line, true);
+                        if self.indent_rules & BreakStyle::INDENT_EACH_LINE != 0 {
+                            self.indent_head = true;
+                        }
                         if blank {
                             finished.break_offset = at;
                         }
