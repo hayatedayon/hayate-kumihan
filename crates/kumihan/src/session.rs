@@ -1120,7 +1120,9 @@ impl BookSession {
     ///
     /// Fails with [`ErrorKind::InvalidInput`] when `chapter_index` is out of
     /// range, and with the error of the read when the chapter or its style sheet
-    /// cannot be read.
+    /// cannot be read. Fails too when a chapter a link leads into fails to be
+    /// read in a way that may succeed if tried again; a broken one is named by
+    /// [`A11yTree::unread`](crate::assist::A11yTree::unread).
     pub fn accessibility_tree(
         &mut self,
         chapter_index: usize,

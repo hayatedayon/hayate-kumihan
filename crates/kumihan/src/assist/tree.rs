@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 
 use super::{break_offsets, ruby_reading_of};
 use crate::anchor_table::{AnchorTable, Anchors};
-use crate::book::Book;
+use crate::book::{is_retryable_read, Book};
 use crate::css::own_lang_attr;
 use crate::html::{
     decode_entities, parse_chapter_numbered, place_in_grid, resolve_link, tag_qname, Block, ElemId,
@@ -20,8 +20,9 @@ use crate::layout::{
     Span,
 };
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
+use crate::search::UnreadChapter;
 use crate::speech::spoken_reading;
-use crate::{LayoutSettings, Limit, Result, RubyHandling};
+use crate::{Error, ErrorKind, LayoutSettings, Limit, Result, RubyHandling};
 
 /// 作り終えた木が読む属性。
 const KEPT_ATTRIBUTES: [&str; 2] = ["title", "role"];
@@ -519,6 +520,8 @@ pub struct A11yTree {
     by_element_id: OnceLock<Vec<u32>>,
     /// 印の代わりの文を持つ項目の節の番号と文。節の順。
     marker_labels: Vec<(u32, Box<str>)>,
+    /// リンクの行き先を引くのに読めなかった、壊れた章。章の順。
+    unread: Vec<UnreadChapter>,
 }
 
 /// The place of an item in its list.
@@ -855,6 +858,14 @@ impl A11yTree {
         self.truncated
     }
 
+    /// The chapters that could not be read while looking up where links lead,
+    /// in reading order. A link into one of them has no
+    /// [`link_position`](A11yNode::link_position). A read that may succeed if
+    /// tried again is not listed here: making the tree fails with it.
+    pub fn unread(&self) -> &[UnreadChapter] {
+        &self.unread
+    }
+
     fn text(&self, start: u32, end: u32) -> &str {
         let (from, to) = (self.offsets[start as usize], self.offsets[end as usize]);
         &self.parsed.plain_text[from as usize..to as usize]
@@ -1069,7 +1080,8 @@ impl<'a> A11yNode<'a> {
 
     /// The place in the book that a link or note reference leads to. `None` for
     /// a link that leaves the book, for one whose target is not found and for
-    /// one whose `#` part is in a chapter that cannot be read. Tell
+    /// one whose `#` part is in a broken chapter, which
+    /// [`A11yTree::unread`] names. Tell
     /// them apart with [`link`](A11yNode::link): a link that leaves the book
     /// keeps a URL with a scheme (such as `https:`), or is empty when the scheme
     /// is not allowed, and any other one names a file of the book whose chapter,
@@ -1469,6 +1481,8 @@ struct Builder<'b> {
     links: Option<&'b AnchorTable>,
     /// この木で引いた章の錨。表の鎖を毎回取らない。
     anchors: HashMap<usize, Option<Anchors>>,
+    /// 行き先の章の読みの失敗のうち、やり直せば読めるかもしれない最初の物。木は作らずに返す。
+    failed: Option<Error>,
     /// 要素の通し番号ごとの、生成した字の節の数。番号の鍵にする。
     generated: Vec<u32>,
     /// 項目の要素ごとの、行頭の印と番号と印の代わりの文。
@@ -1596,10 +1610,12 @@ impl Builder<'_> {
             }
             Some(fragment) => {
                 let (book, links) = (self.book, self.links);
+                let mut error = None;
                 let found = self.anchors.entry(chapter).or_insert_with(|| {
-                    let read = || {
+                    let mut read = || {
                         let chapter = book.chapter(chapter)?;
-                        Some((chapter.xhtml_str().ok()?, chapter.href()))
+                        let xhtml = chapter.xhtml_str().map_err(|e| error = Some(e)).ok()?;
+                        Some((xhtml, chapter.href()))
                     };
                     match links {
                         Some(links) => links.anchors(chapter, read),
@@ -1608,10 +1624,31 @@ impl Builder<'_> {
                         }),
                     }
                 });
-                *found.as_ref()?.get(fragment)?
+                let offset = found
+                    .as_ref()
+                    .and_then(|found| found.get(fragment).copied());
+                if let Some(error) = error {
+                    self.note_unread(chapter, error);
+                }
+                offset?
             }
         };
         Some(BookPosition::new(chapter, CharOffset::new(offset)))
+    }
+
+    /// 行き先の章が読めなかったことを控える。章ごとに 1 度だけ呼ばれる。
+    fn note_unread(&mut self, chapter_index: usize, error: Error) {
+        if is_retryable_read(&error) {
+            self.failed.get_or_insert(error.in_chapter(chapter_index));
+        } else {
+            let at = self
+                .tree
+                .unread
+                .partition_point(|unread| unread.chapter_index < chapter_index);
+            self.tree
+                .unread
+                .insert(at, UnreadChapter::new(chapter_index, error));
+        }
     }
 
     /// `id` の要素の鎖で節になる要素（根の側から）を `path_of` に置く。
@@ -2839,9 +2876,11 @@ fn scan_line(
 }
 
 /// 本だけから作る章の木。守りは呼ぶ側が持つ。
-pub(crate) fn chapter_tree(book: &Book, chapter_index: usize) -> Option<A11yTree> {
-    let chapter = book.chapter(chapter_index)?;
-    let parsed = parse_chapter_numbered(chapter.xhtml_str().ok()?, chapter.href());
+pub(crate) fn chapter_tree(book: &Book, chapter_index: usize) -> Result<A11yTree> {
+    let chapter = book
+        .chapter(chapter_index)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "chapter index out of range"))?;
+    let parsed = parse_chapter_numbered(chapter.xhtml_str()?, chapter.href());
     let chapter = A11yChapter {
         parsed,
         styles: None,
@@ -2850,13 +2889,7 @@ pub(crate) fn chapter_tree(book: &Book, chapter_index: usize) -> Option<A11yTree
         generated: Collected::default(),
         limits: Vec::new(),
     };
-    Some(build(
-        book,
-        chapter,
-        chapter_index,
-        &A11yOptions::default(),
-        None,
-    ))
+    build(book, chapter, chapter_index, &A11yOptions::default(), None)
 }
 
 #[cfg(test)]
@@ -2874,7 +2907,7 @@ pub(crate) fn tree_for_screen(
     links: &AnchorTable,
 ) -> Result<A11yTree> {
     let chapter = chapter_for_a11y(book, chapter_index, settings, shared)?;
-    Ok(build(book, chapter, chapter_index, options, Some(links)))
+    build(book, chapter, chapter_index, options, Some(links))
 }
 
 fn build(
@@ -2883,7 +2916,7 @@ fn build(
     chapter_index: usize,
     options: &A11yOptions,
     links: Option<&AnchorTable>,
-) -> A11yTree {
+) -> Result<A11yTree> {
     let A11yChapter {
         mut parsed,
         styles,
@@ -2938,6 +2971,7 @@ fn build(
         generated_text: generated.text,
         spans: Vec::new(),
         span_labels: Vec::new(),
+        unread: Vec::new(),
         limits: Vec::new(),
         dropped: Vec::new(),
     };
@@ -2959,6 +2993,7 @@ fn build(
         replaced: false,
         links,
         anchors: HashMap::new(),
+        failed: None,
         generated: Vec::new(),
         items: HashMap::new(),
         ruby_pieces: Vec::new(),
@@ -2991,6 +3026,9 @@ fn build(
         }
     }
     builder.close_to(0);
+    if let Some(error) = builder.failed.take() {
+        return Err(error);
+    }
     let limits = builder
         .styles
         .as_ref()
@@ -3017,7 +3055,7 @@ fn build(
     tree.spans.shrink_to_fit();
     tree.span_labels.shrink_to_fit();
     tree.dropped.shrink_to_fit();
-    tree
+    Ok(tree)
 }
 
 #[cfg(test)]
@@ -4745,6 +4783,71 @@ mod tests {
         }
         let tree = faulty("", "", "a11y/fault-none.xhtml").expect("empty chapter");
         assert_eq!(tree.nodes().count(), 1);
+    }
+
+    /// 次の章の錨へのリンクを持つ章と、その相手の章の本。
+    fn linking_book() -> crate::book::Book {
+        let mut book = crate::book::Book::default();
+        for (body, href) in [
+            (
+                "<p><a href=\"fault-linked.xhtml#x\">次</a></p>",
+                "a11y/a.xhtml",
+            ),
+            ("<p>a<span id=\"x\">b</span></p>", "a11y/fault-linked.xhtml"),
+        ] {
+            book.chapters.push(crate::book::ChapterPart {
+                xhtml: format!("<html><body>{body}</body></html>"),
+                href: href.to_string(),
+                ..crate::book::ChapterPart::default()
+            });
+        }
+        book
+    }
+
+    fn link_positions(tree: &A11yTree) -> Vec<Option<BookPosition>> {
+        tree.nodes()
+            .filter(|node| node.link().is_some())
+            .map(|node| node.link_position())
+            .collect()
+    }
+
+    #[test]
+    fn a_link_into_a_chapter_that_cannot_be_read_is_not_taken_for_a_missing_target() {
+        use crate::book::read_fault::{arm, Part};
+        let engine = crate::Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        let mut session = engine.session(linking_book()).expect("session");
+        let mut screen =
+            || session.accessibility_tree(0, &LayoutSettings::default(), &A11yOptions::new());
+        let book = linking_book();
+        let plain = || book.chapter(0).unwrap().accessibility_tree();
+        let armed = arm("a11y/fault-linked.xhtml", Part::Xhtml, crate::ErrorKind::Io);
+        for tree in [screen(), plain()] {
+            let error = tree.expect_err("the target may be read later");
+            assert_eq!(error.kind(), crate::ErrorKind::Io);
+            assert_eq!(error.chapter_index(), Some(1));
+        }
+        drop(armed);
+        let armed = arm(
+            "a11y/fault-linked.xhtml",
+            Part::Xhtml,
+            crate::ErrorKind::Corrupt,
+        );
+        for tree in [screen(), plain()] {
+            let tree = tree.expect("a broken target leaves the tree");
+            assert_eq!(link_positions(&tree), [None]);
+            let unread: Vec<_> = tree.unread().iter().map(|u| u.chapter_index).collect();
+            assert_eq!(unread, [1]);
+        }
+        drop(armed);
+        let there = Some(BookPosition::new(1, CharOffset::new(1)));
+        for tree in [screen(), plain()] {
+            let tree = tree.expect("tree");
+            assert_eq!(link_positions(&tree), [there]);
+            assert!(tree.unread().is_empty());
+        }
     }
 
     #[test]

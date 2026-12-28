@@ -693,13 +693,12 @@ impl<'a> crate::book::Chapter<'a> {
     ///
     /// # Errors
     ///
-    /// When the chapter cannot be read.
+    /// When the chapter cannot be read, and when a chapter a link leads into
+    /// fails to be read in a way that may succeed if tried again
+    /// ([`ErrorKind::Io`](crate::ErrorKind::Io); [`Error::chapter_index`](crate::Error::chapter_index)
+    /// gives which). A broken one is named by [`A11yTree::unread`].
     pub fn accessibility_tree(self) -> crate::Result<A11yTree> {
-        crate::book::guard(|| {
-            self.xhtml_str()?;
-            tree::chapter_tree(self.book, self.index)
-                .ok_or_else(|| crate::Error::corrupt("the chapter cannot be read"))
-        })
+        crate::book::guard(|| tree::chapter_tree(self.book, self.index))
     }
 }
 
