@@ -98,7 +98,7 @@
 //! - `web`: HTML files, MHTML, WARC and WebPub.
 //! - `markup`: Markdown, reStructuredText, Org, AsciiDoc and TeX.
 //! - `complex-scripts`: Thai, Lao, Khmer and Burmese lines break at the word boundaries of a
-//!   dictionary (the `icu_segmenter` crate) instead of between any two characters.
+//!   dictionary (the `icu_segmenter` crate) instead of between any two grapheme clusters.
 //!
 //! `svg` draws SVG images and the SVG in a chapter (the `resvg` crate), and
 //! `regex` searches with regular expressions (the `regex` crate). The modules `cfi`, `notes` and

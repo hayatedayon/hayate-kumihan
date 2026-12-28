@@ -81,14 +81,16 @@ fn word_starts(words: &[&str]) -> Vec<usize> {
         .collect()
 }
 
-/// どの行も語の先頭から始まること。
+/// どの行も語の先頭から始まること。行に入らない長さの語（字は 20 の幅）は、中で切ってよい。
 fn assert_breaks_at_words(body: &str, words: &[&str], css: &str, vertical: bool, width: f32) {
     let lines = lines(body, css, vertical, width);
     assert!(lines.len() > 1, "{body}: 折り返していない");
     let words_at = word_starts(words);
     for at in starts(&lines) {
+        let word = words_at.partition_point(|&start| start <= at) - 1;
+        let longer_than_line = words[word].chars().count() as f32 * 20.0 > width;
         assert!(
-            words_at.contains(&at),
+            words_at.contains(&at) || longer_than_line,
             "{body}: 語の途中の {at} 字目で折り返した（幅 {width}、縦 {vertical}）"
         );
     }
@@ -424,4 +426,150 @@ fn line_break_anywhere_ignores_words_and_kinsoku() {
         70.0,
     ));
     assert!(split.len() > 1, "{split:?}");
+}
+
+/// 字のまとまり（書記素）の先頭の字の番号。
+fn grapheme_starts(text: &str) -> Vec<usize> {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    let mut at = 0;
+    text.graphemes(true)
+        .map(|g| {
+            let start = at;
+            at += g.chars().count();
+            start
+        })
+        .collect()
+}
+
+/// `body` をいろいろな幅で組んだとき、どの行も字のまとまりの先頭から始まること。
+fn assert_breaks_between_graphemes(body: &str, text: &str, css: &str) {
+    let heads = grapheme_starts(text);
+    for width in (20..=200).step_by(6) {
+        for vertical in [false, true] {
+            for at in starts(&lines(body, css, vertical, width as f32)) {
+                assert!(
+                    heads.contains(&at),
+                    "{body}: 字のまとまりの途中の {at} 字目で折り返した（幅 {width}、縦 {vertical}、{css}）"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn lines_never_break_inside_a_grapheme_cluster() {
+    let latin = "e\u{301}a\u{308}o\u{302}u\u{304}e\u{301}a\u{308}o\u{302}u\u{304}";
+    let texts = SENTENCES.iter().map(|words| words.concat());
+    for text in texts.chain([latin.to_string()]) {
+        // どの字の境にも要素の境を置いた形でも確かめる。
+        let spans: String = text.chars().map(|c| format!("<b>{c}</b>")).collect();
+        for body in [format!("<p>{text}</p>"), format!("<p>{spans}</p>")] {
+            for css in [
+                "",
+                "p { word-break: break-all }",
+                "p { line-break: anywhere }",
+                "p { line-break: anywhere; word-break: keep-all }",
+            ] {
+                assert_breaks_between_graphemes(&body, &text, css);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "complex-scripts")]
+#[test]
+fn inter_character_justification_opens_gaps_between_clusters_only() {
+    for words in SENTENCES {
+        let words = &words.repeat(3)[..];
+        let text = words.concat();
+        let words_at = word_starts(words);
+        let heads = grapheme_starts(&text);
+        let css = "p { text-align: justify; text-justify: inter-character }";
+        let lines = lines(&format!("<p>{text}</p>"), css, false, 210.0);
+        assert!(lines.len() > 1);
+        let mut inside_a_word = false;
+        for line in &lines[..lines.len() - 1] {
+            for pair in line.windows(2) {
+                let gap = pair[1].x - (pair[0].x + pair[0].cell_w);
+                let at = pair[1].char_offset as usize;
+                if pair[1].char_len == 0 || !heads.contains(&at) {
+                    assert!(
+                        gap < 0.5,
+                        "{text}: 字のまとまりの中が {gap} 開いた（{at}）{:?}",
+                        line.iter()
+                            .map(|g| (g.char_offset, g.x, g.cell_w))
+                            .collect::<Vec<_>>()
+                    );
+                } else if !words_at.contains(&at) {
+                    inside_a_word |= gap > 0.5;
+                }
+            }
+        }
+        assert!(inside_a_word, "{text}: 語の中の字の間が空かない");
+    }
+}
+
+#[test]
+fn lines_of_clusters_stay_within_the_width() {
+    let marks = "か\u{3099}".repeat(20);
+    let texts = SENTENCES.iter().map(|words| words.repeat(3).concat());
+    for text in texts.chain([marks]) {
+        for body in [format!("<p>{text}</p>"), format!("<p><b>{text}</b></p>")] {
+            for css in ["", "p { line-break: anywhere }"] {
+                let got = lines(&body, css, false, 210.0);
+                for line in &got {
+                    let right = line.iter().map(|g| g.x + g.cell_w).fold(0.0, f32::max);
+                    // 版面は左の余白 40 から幅 210。
+                    assert!(right <= 250.5, "{body}: 行の右端が {right}（{css}）");
+                }
+            }
+        }
+    }
+}
+
+/// 幅のある字が幾らでも続く 1 まとまり（ハングルの初声の字母）でも、行の数え直しは項目の数に比例し、
+/// 1 行の字は上限を超えない。
+#[test]
+fn a_huge_grapheme_cluster_is_cut_and_stays_linear() {
+    for count in [20_000, 40_000] {
+        let text = "\u{1100}".repeat(count);
+        crate::layout::CLUSTER_CHECK_WORK.with(|c| c.set(0));
+        let got = lines(&format!("<p>{text}</p>"), "", false, 210.0);
+        let work = crate::layout::CLUSTER_CHECK_WORK.with(|c| c.get());
+        assert!(work <= count * 2, "{count}: {work}");
+        assert_eq!(got.iter().map(Vec::len).sum::<usize>(), count);
+        let longest = got.iter().map(Vec::len).max().unwrap();
+        assert!(longest <= crate::layout::MAX_CLUSTER_GLYPHS, "{longest}");
+    }
+}
+
+/// 一覧の印のすぐ後ろが行より長い語でも、語の頭は印と同じ行に入る。欄の中でも同じ。
+#[test]
+fn a_word_longer_than_the_line_starts_beside_its_list_marker() {
+    // 途中に分ける所（斜線やハイフン）の無い語にする。
+    let word = "abcdefghijklmnopqrstuvwxyz".repeat(3);
+    let list = format!("<ul><li>{word}</li></ul>");
+    for body in [
+        list.clone(),
+        format!("<table><tr><td>{list}</td></tr></table>"),
+        format!("<div dir=\"rtl\">{list}</div>"),
+    ] {
+        let got = lines(&body, "ul { margin: 0; padding: 0 0 0 20px }", false, 210.0);
+        assert!(got.len() > 2, "{body}");
+        assert!(got[0].len() > 3, "{body}: 印だけの行 {}", got[0].len());
+    }
+}
+
+/// 大文字にする指定で字が変わり、字の数が増えた後ろでも、まとまりの途中では折らない。
+#[test]
+fn text_transform_keeps_clusters_together() {
+    let text = format!("ß{}", "a\u{903}".repeat(12));
+    let css = "p { text-transform: uppercase; overflow-wrap: anywhere }";
+    for width in (20..=120).step_by(4) {
+        let got = lines(&format!("<p>{text}</p>"), css, false, width as f32);
+        for line in got {
+            let at = line[0].char_offset as usize;
+            assert_ne!(text.chars().nth(at), Some('\u{903}'), "幅 {width}");
+        }
+    }
 }

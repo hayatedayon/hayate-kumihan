@@ -71,6 +71,7 @@ mod east_asian_width;
 mod element_language_tests;
 #[cfg(test)]
 mod generic_families_tests;
+mod graphemes;
 #[cfg(test)]
 mod han_punctuation_tests;
 #[cfg(test)]
@@ -804,8 +805,15 @@ impl Item {
     /// 字の項目が、前の項目の末尾の字（語や縦中横、ルビの親文字の最後）に重ねる記号か、前の字から
     /// 離さない見えない字か（`Glyph::attaches_to`）。
     fn attaches_to(&self, previous: &Item) -> bool {
-        let Item::Glyph(g) = self else {
-            return false;
+        let g = match self {
+            Item::Glyph(g) => g,
+            // 要素の境で分かれた語の断片は、頭の字で見る。見えない字で始まる語は、その次の字で
+            // 見る。見えない字で見ると、語がまるごと前の行へ付いていく。
+            Item::Sideways(word, _) => match word.iter().find(|g| !g.is_unseen()) {
+                Some(g) => g,
+                None => return false,
+            },
+            _ => return false,
         };
         previous
             .last_glyph()
@@ -939,6 +947,10 @@ fn split_at_points(item: &Item) -> Option<Vec<Item>> {
         let (Some(head), Some(next)) = (word.get(start..point), word.get(point)) else {
             continue;
         };
+        // 字のまとまりの途中では分けない。
+        if next.flags.held() {
+            continue;
+        }
         pieces.push(Item::Sideways(head.to_vec(), None));
         let mut glyph = Glyph::clone(&split.hyphen);
         glyph.char_offset = next.char_offset;
@@ -3209,6 +3221,7 @@ fn keep_within(items: &mut [Item], start: usize, end: usize) {
 /// ので、ここで圏点に書いておく（装飾は区間で分け合っているので、ほかの字では書き換えない）。
 fn settle_ranges(items: &mut [Item]) {
     let mut cluster: Option<(u32, u16)> = None;
+    let mut run = 0;
     for item in items {
         // 式の代わりに置く本文の字は、式の字形と同じ所に置くもう 1 つの並び。式の手前の
         // まとまりから続けて決め、式の字形とはつなげない。
@@ -3216,16 +3229,40 @@ fn settle_ranges(items: &mut [Item]) {
             let mut before = cluster;
             for item in &mut extra.fallback {
                 item.for_each_glyph_mut(|g| settle_range(&mut before, g));
+                item.for_each_glyph_mut(|g| limit_cluster(&mut run, g));
             }
             // ページを分けない式の字形は、どれも式の全体を指したままにする。
             if !extra.whole_page {
                 for (glyph, ..) in glyphs {
                     settle_range(&mut cluster, glyph);
+                    limit_cluster(&mut run, glyph);
                 }
             }
             continue;
         }
-        item.for_each_glyph_mut(|g| settle_range(&mut cluster, g));
+        item.for_each_glyph_mut(|g| {
+            settle_range(&mut cluster, g);
+            limit_cluster(&mut run, g);
+        });
+    }
+}
+
+/// 折り返さない 1 まとまりの、幅のある字形の数を [`MAX_CLUSTER_GLYPHS`] までにする。超える所の
+/// 字形は、離してよい字にする。`run` は、直前まで続いている数。
+fn limit_cluster(run: &mut usize, g: &mut Glyph) {
+    // 幅の無い記号は行の長さを伸ばさないので、数えない。
+    if g.annotation || g.advance <= 0.0 {
+        return;
+    }
+    if !g.flags.held() {
+        *run = 1;
+        return;
+    }
+    *run += 1;
+    if *run > MAX_CLUSTER_GLYPHS {
+        g.flags.clear_held();
+        g.joined = false;
+        *run = 1;
     }
 }
 
@@ -3682,12 +3719,47 @@ fn keep_widths(widths: Vec<f32>) {
     }
 }
 
+/// 行の字の全部が 1 まとまりの続きかの、調べた所までの覚え。行は足すだけなので、足した項目だけを
+/// 調べる。行から項目を取り除いたら、作り直す。
+#[derive(Default)]
+struct ClusterRun {
+    /// `line[..checked]` まで調べた。0 は、まだ字を見つけていない。
+    checked: usize,
+    /// 調べた所までは、1 まとまり。
+    broken: bool,
+}
+
+impl ClusterRun {
+    /// `item` が、行の字の全部と 1 まとまりの続きか。行より長いまとまりは、途中で分けずに行の外へ
+    /// 出す（まとまりの長さには [`MAX_CLUSTER_GLYPHS`] の上限がある）。
+    fn continues(&mut self, line: &[Item], item: &Item) -> bool {
+        if self.checked == 0 {
+            let Some(start) = line
+                .iter()
+                .position(|i| !matches!(i, Item::Indent(_) | Item::Space(_)))
+            else {
+                return false;
+            };
+            self.checked = start + 1;
+        }
+        while !self.broken && self.checked < line.len() {
+            #[cfg(test)]
+            CLUSTER_CHECK_WORK.with(|c| c.set(c.get() + 1));
+            self.broken = !line[self.checked].attaches_to(&line[self.checked - 1]);
+            self.checked += 1;
+        }
+        !self.broken && line.last().is_some_and(|last| item.attaches_to(last))
+    }
+}
+
 /// 行の末尾と `carry`（空なら `next`）の頭の間が切れないときは、切ってよい所まで行の末尾を `carry` へ
 /// 送る。行に切ってよい所が無い（並びが行より長い）ときは、字の範囲の境まで送る。
 /// 送ったら真。
 fn keep_joined(line: &mut Vec<Item>, carry: &mut Vec<Item>, next: &Item, max_len: f32) -> bool {
     let head = carry.first().unwrap_or(next);
-    if !head.joined() {
+    // 幅のある続きの字は、`joined` が無くても離さない。幅の無い記号は、ここでは見ない。
+    let continues = head.advance() > 0.0 && line.last().is_some_and(|last| head.attaches_to(last));
+    if !head.joined() && !continues {
         return false;
     }
     let blank = |i: &Item| matches!(i, Item::Indent(_) | Item::Space(_));
@@ -3724,12 +3796,17 @@ fn keep_joined(line: &mut Vec<Item>, carry: &mut Vec<Item>, next: &Item, max_len
         }
     }
     let split = split.or_else(|| {
-        let same = line[first + 1..]
-            .iter()
-            .rev()
-            .take_while(|i| i.first_glyph().map(|g| g.char_offset) == offset)
-            .count();
-        (same > 0 && line.len() - same > first).then(|| line.len() - same)
+        let mut k = line.len();
+        let mut after = head;
+        while k > first + 1
+            && (after.first_glyph().map(|g| g.char_offset) == offset
+                && line[k - 1].first_glyph().map(|g| g.char_offset) == offset
+                || continues && after.attaches_to(&line[k - 1]))
+        {
+            k -= 1;
+            after = &line[k];
+        }
+        (k < line.len() && !(continues && after.attaches_to(&line[k - 1]))).then_some(k)
     });
     let Some(split) = split else {
         keep_widths(widths);
@@ -6337,7 +6414,6 @@ impl Generator<'_, '_, '_> {
         if text.is_empty() {
             return;
         }
-        #[cfg(feature = "complex-scripts")]
         let from = items.len();
         if !self.vertical {
             push_horizontal_text(self.shaper, text, style.font_size, run, 0, items);
@@ -6348,6 +6424,7 @@ impl Generator<'_, '_, '_> {
         }
         #[cfg(feature = "complex-scripts")]
         complex::mark_generated(&mut items[from..], text);
+        graphemes::mark_generated(&mut items[from..], text);
     }
 
     /// `ruby` の中の要素の擬似要素の字。親文字と読みは字形の並びなので、画像は代わりの文字にする。
@@ -10336,6 +10413,7 @@ fn chapter_segments(
         // 辞書で語に分ける文字の区切りは、要素の境をまたいで段落の画面の字から引く。
         #[cfg(feature = "complex-scripts")]
         let dictionary_words = complex::DisplayWords::of(&block.inlines);
+        let graphemes = graphemes::DisplayGraphemes::of(&block.inlines);
         // 欄が狭くても、行頭の印は本文の最初の字から離さない。印の項目の数は、最初に書き出す
         // 項目にだけ当てはまる。
         let mut after_marker = (in_cell && marker_items > 0).then_some(marker_items);
@@ -11341,6 +11419,15 @@ fn chapter_segments(
                                 *char_offset,
                             );
                         }
+                        if let Some(graphemes) = &graphemes {
+                            let raws: Vec<usize> = ws_run.raws().collect();
+                            graphemes.mark(
+                                &mut items[items_before..],
+                                inline_index,
+                                &raws,
+                                *char_offset,
+                            );
+                        }
                         // 組んだ文字列の番号で付いた位置を、本文の位置へ直す。
                         shaper.plain = None;
                         if let Some(mut flags) = flags {
@@ -11780,6 +11867,9 @@ fn chapter_segments(
                     #[cfg(feature = "complex-scripts")]
                     if let Some(words) = &dictionary_words {
                         words.mark_base(&mut base_glyphs, inline_index);
+                    }
+                    if let Some(graphemes) = &graphemes {
+                        graphemes.mark_base(&mut base_glyphs, inline_index);
                     }
                     let ruby = Item::Ruby {
                         base: base_glyphs,
@@ -13615,7 +13705,14 @@ impl<'a> LineBreaker<'a> {
                 }
             }
         }
+        let mut cluster = ClusterRun::default();
         loop {
+            // 1 行が長いまとまりや見えない字で伸びる間も、取り消しの印を見る。
+            if line.len() % CANCEL_CHECK_ITEMS == CANCEL_CHECK_ITEMS - 1
+                && self.shared.is_some_and(RunShared::cancelled)
+            {
+                return None;
+            }
             let item: &Item = match self.pending.last() {
                 Some(item) => item,
                 None => match self.items.get(self.pos) {
@@ -13748,6 +13845,7 @@ impl<'a> LineBreaker<'a> {
                 // 字下げが行の長さと同じほど大きいときは、式の行の字下げを取る。
                 if room <= 1.0 && empty && !line.is_empty() {
                     line.clear();
+                    cluster = ClusterRun::default();
                     used = 0.0;
                     room = self.formula_len.unwrap_or(max_len);
                 }
@@ -13815,8 +13913,9 @@ impl<'a> LineBreaker<'a> {
                 }
                 _ => item,
             };
-            // 記号は親の字と同じ行に置く。
-            if line.last().is_some_and(|last| item.attaches_to(last)) {
+            // 幅の無い記号は親の字と同じ行に置く。幅のある続きの字は、下で幅に数え、入らなければ
+            // まとまりごと次の行へ送る。
+            if item.advance() == 0.0 && line.last().is_some_and(|last| item.attaches_to(last)) {
                 line.push(item.clone());
                 self.consume();
                 continue;
@@ -13834,6 +13933,7 @@ impl<'a> LineBreaker<'a> {
                         joined = last.joined();
                         head.push(last);
                     }
+                    cluster = ClusterRun::default();
                     if !head.is_empty() {
                         // 引き算で戻すと、足しただけの行と丸めが食い違い、ちょうど埋まる行の
                         // 判定が変わりうる。
@@ -13889,7 +13989,11 @@ impl<'a> LineBreaker<'a> {
                     return Some(self.finish(line, false));
                 }
             }
-            if !self.nowrap && used + adv > max_len && !line.is_empty() {
+            if !self.nowrap
+                && used + adv > max_len
+                && !line.is_empty()
+                && !cluster.continues(&line, item)
+            {
                 // あふれたのが空き（和欧間の空きなど）なら、切れるかどうかは、その次の項目で決まる。
                 // 空きが長く続いても調べる数は増えない。次の行は頭の空きを読み飛ばすので、
                 // 同じ並びを先まで調べるのは 2 回まで。
@@ -13941,6 +14045,10 @@ impl<'a> LineBreaker<'a> {
                         while fit < base.len() && acc + base[fit].advance <= max_len {
                             acc += base[fit].advance;
                             fit += 1;
+                        }
+                        // 字のまとまりの途中では分けない。
+                        while fit > 0 && base.get(fit).is_some_and(|g| g.flags.held()) {
+                            fit -= 1;
                         }
                         if fit >= 1 && fit < base.len() {
                             // 読みは前進幅のある字形で数え、記号は親の字と同じ側に残す。
@@ -14368,6 +14476,20 @@ fn item_font(item: &Item) -> f32 {
         Item::InlineImage { cross, .. } => *cross / 1.35,
         _ => 0.0,
     }
+}
+
+/// 折り返さずに 1 行に置く、1 まとまりの字形の数の上限。Unicode の Stream-Safe の形（UAX #15）は
+/// 結合する字の続きを 30 までとするので、基の字と合わせて 31 字で、絵文字の並びはもっと短い。それより
+/// 大きい数にすれば、ふつうの文のまとまりは分かれず、行の外へ出る字はこの数を超えない。
+pub(crate) const MAX_CLUSTER_GLYPHS: usize = 32;
+
+/// 行を組む途中で、取り消しの印を見る間隔（項目の数）。
+const CANCEL_CHECK_ITEMS: usize = 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// 行が 1 まとまりかを調べた項目の数。
+    pub(crate) static CLUSTER_CHECK_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -24678,6 +24800,31 @@ mod glyph_tests {
     }
 
     /// 語を送った後に始め括弧が続いても、動かす項目の数は括弧の数に比例する。
+    /// 行が 1 まとまりかは、足した項目だけを調べる。幅の無い続きの字が長くても、行の頭から数え直さない。
+    #[test]
+    fn a_long_cluster_line_is_checked_once_per_item() {
+        let count = 20_000;
+        let held = |ch| {
+            let mut g = glyph(ch, 30.0, false);
+            g.flags.set_held();
+            g
+        };
+        let mut items = vec![Item::Glyph(glyph('a', 30.0, false))];
+        items.extend((0..count).map(|_| {
+            let mut g = held('b');
+            g.advance = 0.0;
+            g.flags.set_continues_cluster();
+            Item::Glyph(g)
+        }));
+        items.extend((0..MAX_CLUSTER_GLYPHS - 1).map(|_| Item::Glyph(held('c'))));
+        CLUSTER_CHECK_WORK.with(|c| c.set(0));
+        let mut breaker = LineBreaker::new(&items);
+        let line = breaker.next_line(40.0).unwrap();
+        assert_eq!(line.items.len(), items.len());
+        let work = CLUSTER_CHECK_WORK.with(|c| c.get());
+        assert!(work <= items.len(), "{work}");
+    }
+
     #[test]
     fn many_opening_brackets_before_a_carried_word_are_moved_once() {
         let n = 1_000;

@@ -166,6 +166,8 @@ impl LazyWord {
             .get(chars, self.lang, &self.dictionaries, self.limits)
             .iter()
             .filter_map(|point| heads.binary_search(point).ok().filter(|&k| k > 0))
+            // 字のまとまりの途中では分けない。
+            .filter(|&k| !word[k].first_glyph().is_some_and(|g| g.flags.held()))
             .collect()
     }
 }
@@ -535,7 +537,12 @@ fn split_word(
         let from = glyphs.iter().map(|g| g.char_offset).min().unwrap_or(0);
         // 合字の中に落ちた切れ目は使わない。
         let at = |g: &Glyph| (g.char_offset - from) as usize + piece.at;
-        match glyphs.iter().position(|g| at(g) == point) {
+        // 字のまとまりの途中では分けない。
+        match glyphs
+            .iter()
+            .position(|g| at(g) == point)
+            .filter(|&j| !glyphs[j].flags.held())
+        {
             Some(0) if k > 0 => heads.push(k),
             Some(j) if j > 0 => own[k].push(j),
             _ => {}

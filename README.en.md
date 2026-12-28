@@ -22,10 +22,10 @@ The public API will change until 0.2.0 is released.
 - It typesets English words inside vertical text sideways (yokodaoshi).
 - Long words in Latin script are split at line ends according to the book's CSS `hyphens`. Automatic hyphenation uses the bundled patterns for American English, for words in English books and ASCII words in Japanese, Chinese and Korean books, and the `hyphenation` field of `LayoutSettings` chooses what happens to books that do not set it.
 - To split words of other languages, pass `HyphenationPatterns`, made from TeX hyphenation patterns and exception words, to `Engine::set_hyphenation` (the bundled English patterns are left out when the `hyphenation-en` feature is off).
-- Thai, Lao, Khmer and Burmese lines break at dictionary word boundaries when you add the `complex-scripts` feature (without it they break between any two characters).
+- Thai, Lao, Khmer and Burmese lines break at dictionary word boundaries when you add the `complex-scripts` feature (without it they break between any two grapheme clusters).
 - Where a book sets the CSS `line-break: anywhere`, a line can break between any two characters as long as no grapheme cluster is split.
 - A word too long for a line, such as a URL or a hash, is kept on the page: it wraps after a `/` or breaks between letters, unless the book forbids wrapping (`white-space: nowrap` and the like).
-- Justified lines (`text-align: justify`) reach the end of the line, except the last line of a paragraph and a line before a forced break, so a line with few words gets wide spaces (a line with no place to add space, such as a single word, is left as it is).
+- Justified lines (`text-align: justify`) reach the end of the line, except the last line of a paragraph and a line before a forced break (unless `text-align-last` or `justify-all` asks for it), so a line with few words gets wide spaces (a line with no place to add space, such as a single word, is left as it is).
 - As the key for saving bookmarks and notes, you can use `BookFingerprint`, which is made from the contents of the file without opening the book (rewriting the file can change the value).
 - It provides the features a reading app relies on, such as full-text search, spread and progress calculations, and the ability to express a position with an EPUB CFI. Turn on `readings` in `SearchOptions` to search a book by its ruby readings too.
 - A layout can be cancelled from another thread, and you can receive its progress chapter by chapter (`layout_with` and the other `_with` methods).

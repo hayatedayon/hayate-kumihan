@@ -7,6 +7,7 @@
 
 use icu_segmenter::LineSegmenter;
 
+use super::graphemes::DisplayChars;
 use super::{Glyph, Item};
 use crate::html::Inline;
 
@@ -161,53 +162,21 @@ pub(super) fn mark_generated(items: &mut [Item], text: &str) {
 
 /// 段落の本文の文字の並びと、その語の区切り。
 pub(super) struct DisplayWords {
-    chars: Vec<char>,
-    /// 行内の要素ごとの、最初の字の番号。
-    starts: Vec<usize>,
+    display: DisplayChars,
     words: WordBreaks,
 }
 
 impl DisplayWords {
     /// 対象の文字の無い段落は `None`。
     pub(super) fn of(inlines: &[Inline]) -> Option<Self> {
-        fn text_of(inline: &Inline) -> Option<&str> {
-            match inline {
-                Inline::Text { text, .. } | Inline::Ruby { base: text, .. } => Some(text),
-                _ => None,
-            }
-        }
-        let has = inlines
-            .iter()
-            .filter_map(text_of)
-            .any(has_dictionary_script);
-        if !has {
-            return None;
-        }
-        let mut chars = Vec::new();
-        let mut starts = Vec::with_capacity(inlines.len());
-        for inline in inlines {
-            starts.push(chars.len());
-            match text_of(inline) {
-                Some(text) => chars.extend(text.chars()),
-                // 画像や改行などは、語を区切る。
-                None => chars.push('\n'),
-            }
-        }
-        let words = WordBreaks::of(&chars);
-        Some(Self {
-            chars,
-            starts,
-            words,
-        })
+        let display = DisplayChars::of(inlines, has_dictionary_script)?;
+        let words = WordBreaks::of(&display.chars);
+        Some(Self { display, words })
     }
 
     /// `inline` 番目の要素の `raw` 字目の、字形 `glyph` の前で折り返さないか。
     fn joined_before(&self, inline: usize, raw: usize, glyph: &Glyph) -> Option<bool> {
-        let at = self.starts.get(inline)? + raw;
-        // 大文字にする指定などで字がずれた所は、そのままにする。
-        if self.chars.get(at) != Some(&glyph.ch) {
-            return None;
-        }
+        let at = self.display.position(inline, raw, glyph)?;
         self.words.joined_at(at)
     }
 

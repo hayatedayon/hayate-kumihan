@@ -143,6 +143,10 @@ impl GlyphFlags {
         self.0 |= Self::HELD.0;
     }
 
+    pub(crate) fn clear_held(&mut self) {
+        self.0 &= !Self::HELD.0;
+    }
+
     pub(crate) const fn held(self) -> bool {
         self.contains(Self::HELD)
     }
@@ -1917,7 +1921,8 @@ fn environment_key_of(
     // 同梱の英語の型が無いビルドは、英語の語の分け方が違う。
     #[cfg(not(feature = "hyphenation-en"))]
     h.str("no-bundled-english");
-    // タイ語などを辞書で語に分ける機能は、行の分け方を変える。
+    // タイ語などを辞書で語に分ける機能は、行の分け方を変える。字のまとまりの表
+    // （`unicode-segmentation`）は、ほかの Unicode の表と同じで鍵に入れない。
     #[cfg(feature = "complex-scripts")]
     {
         h.str("complex-scripts");
