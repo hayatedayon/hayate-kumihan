@@ -34,7 +34,7 @@ pub struct EngineStats {
     /// count. A renderer that asks for glyph images leaves such a glyph out.
     pub refused_glyphs: usize,
     /// Font systems of layout worker threads that are idle and kept for the
-    /// next parallel layout.
+    /// next parallel layout. Those a layout is using now are not counted.
     /// [`Engine::release_memory`](crate::Engine::release_memory) drops them.
     pub layout_workers: usize,
 }

@@ -2891,30 +2891,36 @@ impl Engine {
     /// long as the first ones did, and read the font files again.
     ///
     /// It can be called at any time, from any thread. It waits for a chapter
-    /// that another thread is laying out with the engine's own fonts. The
-    /// workers that a parallel layout is using are not taken from it; they are
-    /// kept again when it ends.
+    /// that another thread is laying out with the engine's own fonts, and for a
+    /// glyph that another thread is drawing (up to about two seconds), so call it
+    /// from another thread than the one that must not stall. The workers that a
+    /// parallel layout is using are not taken from it; they are dropped when it
+    /// ends. The glyphs that were refused are forgotten too, and are counted
+    /// again the next time (see [`EngineStats`]). A font file that was replaced
+    /// in the meantime is read as it is now.
     ///
     /// The memory goes back to the allocator, so the resident size of the
     /// process need not drop at once. Whether it goes back to the operating
     /// system depends on the application and its allocator; with glibc,
     /// `malloc_trim(0)` does that.
     ///
-    /// A renderer keeps caches of its own, which this does not touch. With the
-    /// renderer of `hayate-kumihan-render-tiny-skia`:
+    /// Open books, sessions and renderers keep caches of their own, which this
+    /// does not touch: see [`Book::release_memory`],
+    /// [`BookSession::release_memory`], and, with the renderer of
+    /// `hayate-kumihan-render-tiny-skia`:
     ///
     /// ```text
     /// // A book was closed.
     /// renderer.clear_image_cache();
     ///
     /// // The application went to the background.
-    /// renderer.clear_image_cache();
-    /// renderer.release_buffer();
+    /// renderer.release_memory();
+    /// session.release_memory();
     /// engine.release_memory();
     /// ```
     ///
     /// [`Fonts::clear_glyph_cache`](crate::fonts::Fonts::clear_glyph_cache)
-    /// drops only the glyph images.
+    /// forgets only the glyph images and the outlines of colour glyphs.
     pub fn release_memory(&self) {
         self.fonts.release_memory();
     }

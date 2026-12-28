@@ -178,6 +178,13 @@ impl ChapterCache {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// 覚えた章を全部手放す。
+    pub(crate) fn release(&self) {
+        // 鍵を放してから捨てる。
+        let released = std::mem::take(&mut *self.lock());
+        drop(released);
+    }
+
     fn put(&self, index: usize, entry: Entry, admit: Admit) {
         let removed = self.lock().insert(index, entry, admit, LIMITS);
         // 鍵を放してから捨てる。

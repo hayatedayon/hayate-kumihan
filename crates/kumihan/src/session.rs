@@ -773,6 +773,21 @@ impl BookSession {
             .is_some_and(|pool| !pool.workers.is_empty())
     }
 
+    /// Give back what this session and its book remember to make later work
+    /// faster: what [`Book::release_memory`] releases, the positions of the
+    /// targets of links and the ranges of hidden text. They are made again when
+    /// needed, and results do not change.
+    ///
+    /// What the engine remembers, such as glyph images and loaded faces, stays:
+    /// see [`Engine::release_memory`](crate::Engine::release_memory).
+    pub fn release_memory(&mut self) {
+        self.anchors = Arc::default();
+        self.hidden = HashMap::new();
+        self.hidden_key = None;
+        self.hidden_sheet = None;
+        self.book.release_memory();
+    }
+
     /// The book of this session.
     pub fn book(&self) -> &Book {
         &self.book
@@ -1437,7 +1452,7 @@ impl BookSession {
         // agree even when another thread registers a font meanwhile. A pool
         // that is out of date is dropped after the lock is released.
         let mut stale = Vec::new();
-        let (mut workers, generation, han, font_aliases, db) = {
+        let (mut workers, generation, releases, han, font_aliases, db) = {
             let mut state = self.fonts.lock();
             let generation = state.generation;
             let mut workers = Vec::new();
@@ -1460,6 +1475,7 @@ impl BookSession {
             (
                 workers,
                 generation,
+                state.releases,
                 state.system.han(),
                 self.font_aliases.clone(),
                 db,
@@ -1583,7 +1599,8 @@ impl BookSession {
         let mut spare = Vec::new();
         {
             let mut state = self.fonts.lock();
-            if state.generation == generation {
+            // 借りている間に覚えを手放す呼び出しがあれば、戻さずに捨てる。
+            if state.generation == generation && state.releases == releases {
                 let mut all = returned;
                 match state.layout_workers.take() {
                     Some(pool) if pool.generation == generation => {
@@ -2873,6 +2890,8 @@ mod tests {
                 .unwrap()
                 .pages;
             assert_eq!(released, chapters, "{threads} threads");
+            // 借りている間に手放したので、働き手は戻さない。
+            assert_eq!(engine.stats().layout_workers, 0, "{threads} threads");
             assert_eq!(format!("{pages:?}"), want.0, "{threads} threads");
 
             let done = std::sync::atomic::AtomicBool::new(false);
@@ -2888,6 +2907,44 @@ mod tests {
                 assert!(results.iter().all(|got| *got == want), "{threads} threads");
             });
         }
+    }
+
+    /// 外した利用者の字体で組んだページは、手放した後も同じ字で描ける。
+    #[test]
+    fn a_page_of_a_removed_font_draws_after_releasing_memory() {
+        const SERIF: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
+        let mut engine = release_engine(1);
+        let family = engine
+            .load_user_font_bytes(SERIF)
+            .unwrap()
+            .families
+            .remove(0);
+        let pages = engine
+            .session(many_chapters(1))
+            .unwrap()
+            .layout(&settings())
+            .unwrap()
+            .pages;
+        let fonts = engine.fonts().clone();
+        let draw = || -> Vec<Vec<u8>> {
+            pages[0]
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    DisplayItem::Glyph(glyph) => fonts
+                        .glyph_image(glyph, 1.0)
+                        .unwrap()
+                        .map(|image| image.data().to_vec()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let before = draw();
+        assert!(!before.is_empty());
+        assert!(engine.remove_user_font(&family));
+        fonts.release_memory();
+        assert_eq!(engine.stats().glyph_cache_images, 0);
+        assert_eq!(draw(), before);
     }
 
     /// 章ごとに違う CSS を持つ、`count` 章の本。

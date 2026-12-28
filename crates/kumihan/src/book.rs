@@ -184,6 +184,36 @@ impl Clone for TextLengths {
     }
 }
 
+impl Inner {
+    /// もう一度作れる覚えを手放す。本の中身（章、CSS、画像、字体）と、章の字数のような小さい値は
+    /// 残す。本が持つ覚えを足すときは、ここにも足す。
+    ///
+    /// `data:` の画像の展開した中身は残す。展開すると URL を捨てるので、手放すと同じ名前で画像を
+    /// 引けなくなる。
+    fn release_caches(&self) {
+        self.chapter_cache.release();
+        self.sheets.release();
+        self.paper_sheets.release();
+    }
+}
+
+impl Book {
+    /// Give back what the book remembers to make later work faster: the text of
+    /// chapters that was read for searching and for locations, the maps behind
+    /// EPUB CFIs and the parsed style sheets. They are made again when needed,
+    /// and results do not change. The chapters, style sheets, images and fonts of
+    /// the book stay, so the book is as usable as before.
+    ///
+    /// Copies of a book share what they remember, so this releases it for all of
+    /// them. It can be called at any time, from any thread.
+    ///
+    /// A [`BookSession`](crate::BookSession) remembers more: see
+    /// [`BookSession::release_memory`](crate::BookSession::release_memory).
+    pub fn release_memory(&self) {
+        self.inner.release_caches();
+    }
+}
+
 impl std::fmt::Debug for TextLengths {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("TextLengths")

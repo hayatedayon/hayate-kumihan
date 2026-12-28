@@ -6,8 +6,8 @@
 
 use std::collections::BTreeSet;
 
-/// 本の持っている値、開いたときに決めた表、寸法の計算だけを返す口。章を読む口は、
-/// 読めない章を空と取り違えない形のものだけ。
+/// 本の持っている値、開いたときに決めた表、寸法の計算だけを返す口と、覚えを手放す口。
+/// 章を読む口は、読めない章を空と取り違えない形のものだけ。
 const WITHOUT_RESULT: &[&str] = &[
     "Book.chapter",
     "Book.chapters",
@@ -28,6 +28,7 @@ const WITHOUT_RESULT: &[&str] = &[
     "Book.metadata",
     "Book.page_list",
     "Book.page_progression",
+    "Book.release_memory",
     "Book.rendition",
     "Book.renditions",
     "Book.selected_rendition",
@@ -43,6 +44,7 @@ const WITHOUT_RESULT: &[&str] = &[
     "BookSession.fonts",
     "BookSession.layout_environment_key",
     "BookSession.page_progression",
+    "BookSession.release_memory",
     "BookSession.spread_direction",
     "Chapter.href",
     "Chapter.idref",

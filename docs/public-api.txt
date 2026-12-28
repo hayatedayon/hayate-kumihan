@@ -136,6 +136,7 @@ Book | struct | {  ..private }
     auto: Send, Sync, Unpin
     .word_range_at:fn(self: &Self, position: BookPosition) -> Result<Option<ChapterRange>>
     .word_ranges_in:fn(self: &Self, range: ChapterRange) -> Result<Vec<TextRange>>
+    .release_memory:fn(self: &Self)
     .from_html:fn(html: &str, title_hint: &str) -> Result<Book>
     .from_text:fn(text: &str, title_hint: &str) -> Result<Book>
     .warnings:fn(self: &Self) -> &[BookWarning]
@@ -253,6 +254,7 @@ BookSession | struct | {  ..private }
     traits: Debug
     auto: Send, Sync, Unpin
     .chapter_pages:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings) -> Result<ChapterPages>
+    .release_memory:fn(self: &mut Self)
     .book:fn(self: &Self) -> &Book
     .page_progression:fn(self: &Self, settings: &LayoutSettings) -> PageProgressionDirection
     .spread_direction:fn(self: &Self, settings: &LayoutSettings) -> SpreadDirection
@@ -527,6 +529,7 @@ Fonts | struct | {  ..private }
     .glyph_stroke_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .glyph_stroke_image_with_cancel:fn(self: &Self, glyph: &GlyphPlacement, scale: f32, cancel: &CancelToken) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .clear_glyph_cache:fn(self: &Self)
+    .release_memory:fn(self: &Self)
     .font_data:fn(self: &Self, id: FontId) -> Option<FontData>
 Format | enum [non_exhaustive] | { Epub, Aozora, Html, Markdown, Fb2, Mobi, Kfx, Pdb, Pdf, Cbz, Cb7, Cbt, Mhtml, Warc, Webpub, Fbz, Rst, Org, AsciiDoc, Tex, Rtf, Docx, Odt, Xps, Zip }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
@@ -1226,6 +1229,7 @@ book::Book | struct | {  ..private }
     auto: Send, Sync, Unpin
     .word_range_at:fn(self: &Self, position: BookPosition) -> Result<Option<ChapterRange>>
     .word_ranges_in:fn(self: &Self, range: ChapterRange) -> Result<Vec<TextRange>>
+    .release_memory:fn(self: &Self)
     .from_html:fn(html: &str, title_hint: &str) -> Result<Book>
     .from_text:fn(text: &str, title_hint: &str) -> Result<Book>
     .warnings:fn(self: &Self) -> &[BookWarning]
@@ -1811,6 +1815,7 @@ fonts::Fonts | struct | {  ..private }
     .glyph_stroke_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .glyph_stroke_image_with_cancel:fn(self: &Self, glyph: &GlyphPlacement, scale: f32, cancel: &CancelToken) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .clear_glyph_cache:fn(self: &Self)
+    .release_memory:fn(self: &Self)
     .font_data:fn(self: &Self, id: FontId) -> Option<FontData>
 fonts::GlyphError | enum [non_exhaustive] | { InvalidScale, UnknownFont, TooLarge, Failed, NoOutline, Cancelled }
     traits: Clone, Copy, Debug, Display, Eq, Error, PartialEq, StructuralPartialEq
@@ -2086,6 +2091,7 @@ Renderer | struct | {  ..private }
     .with_options:fn(options: RendererOptions) -> Self
     .clear_image_cache:fn(self: &mut Self)
     .release_buffer:fn(self: &mut Self)
+    .release_memory:fn(self: &mut Self)
     .render:fn(self: &mut Self, page: &Page, options: &RenderOptions) -> Result<Rendered>
     .render_into:fn(self: &mut Self, page: &Page, target: &mut PixmapMut<'_>, options: &RenderOptions) -> Result<RenderReport>
 RendererOptions | struct | {  ..private }

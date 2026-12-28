@@ -640,6 +640,8 @@ pub(crate) struct FontState {
     /// 写しを取ったときの番号と比べて見分ける。面を足さなかった・外さなかった（読めない字体、
     /// 登録済みの字体、参照の数の増減）ときは増やさない。
     pub(crate) generation: u64,
+    /// 覚えを手放した回数。借りた作業者を戻すときに、借りたときの数と比べる。
+    pub(crate) releases: u64,
     /// システムと利用者の字体の環境の鍵。システムの字体と利用者の字体が変わるときだけ作り直す
     /// （本の字体は鍵に入れないので、本の字体の出入りでは変わらない）。
     pub(crate) environment_key: LayoutEnvironmentKey,
@@ -1963,6 +1965,7 @@ impl Fonts {
                 base_generics,
                 book_fonts: HashMap::new(),
                 generation: 0,
+                releases: 0,
                 environment_key,
                 scaling: Scaling::default(),
                 render_fonts: HashMap::new(),
@@ -2625,17 +2628,24 @@ impl Fonts {
     ///
     /// [`EngineStats::glyph_cache_images`]: crate::EngineStats::glyph_cache_images
     /// [`EngineStats::glyph_cache_bytes`]: crate::EngineStats::glyph_cache_bytes
+    ///
+    /// It forgets the glyph images and the outlines of colour glyphs, and keeps
+    /// their storage. [`Fonts::release_memory`] also gives back the storage and
+    /// what else the fonts remember.
     pub fn clear_glyph_cache(&self) {
         let mut state = self.lock();
         state.glyphs.clear();
         state.paints.clear();
     }
 
-    /// [`Engine::release_memory`](crate::Engine::release_memory) の中身。
-    pub(crate) fn release_memory(&self) {
+    /// The same as [`Engine::release_memory`](crate::Engine::release_memory),
+    /// for code that holds the `Fonts` only, such as one that keeps pages after
+    /// the engine is dropped.
+    pub fn release_memory(&self) {
         // 手放す物は、ロックを返してから落とす。
         let released = {
             let mut state = self.lock();
+            state.releases += 1;
             (
                 state.layout_workers.take(),
                 std::mem::take(&mut state.render_fonts),

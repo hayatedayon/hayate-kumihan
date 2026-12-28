@@ -299,6 +299,16 @@ impl SheetCache {
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// 覚えた解析結果を全部手放す。組んでいる最中の組版は、自分の分を持ち続ける。
+    pub(crate) fn release(&self) {
+        // 鍵を放してから捨てる。
+        let released = (
+            std::mem::take(&mut *self.lock()),
+            std::mem::take(&mut *self.users.lock().unwrap_or_else(PoisonError::into_inner)),
+        );
+        drop(released);
+    }
+
     /// 利用者のシート `text` の解析結果。使われている物があれば、それを返す。
     pub(crate) fn user_sheet(&self, text: &Arc<str>) -> Arc<StyleSheet> {
         let mut users = self.users.lock().unwrap_or_else(PoisonError::into_inner);

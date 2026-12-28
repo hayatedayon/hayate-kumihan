@@ -371,6 +371,9 @@ impl Renderer {
     /// it when a book is closed: the images of the book are kept until then or
     /// until others take their place. So are the files of those images and of
     /// the ones that could not be decoded.
+    ///
+    /// The engine and the books keep caches of their own: see
+    /// `Engine::release_memory` of `hayate-kumihan`.
     pub fn clear_image_cache(&mut self) {
         self.images.clear();
     }
@@ -379,6 +382,16 @@ impl Renderer {
     /// allocates it again.
     pub fn release_buffer(&mut self) {
         self.sheet = None;
+    }
+
+    /// Give back what the renderer remembers: the decoded images and the kept
+    /// buffer, as [`Renderer::clear_image_cache`] and
+    /// [`Renderer::release_buffer`] do. Call it with `Engine::release_memory`
+    /// and `BookSession::release_memory` of `hayate-kumihan` when the
+    /// application goes to the background.
+    pub fn release_memory(&mut self) {
+        self.clear_image_cache();
+        self.release_buffer();
     }
 
     /// Render one page onto its background colour (white when unset).
