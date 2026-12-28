@@ -16,7 +16,8 @@ use crate::html::{
     ElemRef, Inline, Lexer, ParsedChapter,
 };
 use crate::layout::{
-    chapter_for_a11y, A11yChapter, Generated, HiddenStyles, Piece, RunShared, Shown,
+    chapter_for_a11y, A11yChapter, Collected, Generated, HiddenStyles, Piece, RunShared, Shown,
+    Span,
 };
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
 use crate::speech::spoken_reading;
@@ -45,6 +46,8 @@ fn max_element_number() -> u32 {
     MAX_ELEMENT_NUMBER
 }
 const NONE: u32 = u32::MAX;
+/// `Node.rare` のこの印の付いた番号は、`rare` でなく `spans`（生成した字の節）を指す。
+const SPAN: u32 = 1 << 31;
 
 /// What to put in the tree of
 /// [`BookSession::accessibility_tree`](crate::BookSession::accessibility_tree).
@@ -489,6 +492,12 @@ pub struct A11yTree {
     offsets: Vec<u32>,
     nodes: Vec<Node>,
     rare: Vec<Rare>,
+    /// 生成した字と代わりの文の置き場。
+    generated_text: String,
+    /// 生成した字の節の、画面の字の `generated_text` の中の範囲。絵の節では空。
+    spans: Vec<Span>,
+    /// 代わりの文を持つ生成した字の節の、`spans` の番号と文の範囲。番号の順。
+    span_labels: Vec<(u32, Span)>,
     langs: Vec<Box<str>>,
     tables: Vec<TableData>,
     truncated: bool,
@@ -814,6 +823,17 @@ impl<'a> A11yNode<'a> {
         self.tree.rare.get(self.node().rare as usize)
     }
 
+    /// 生成した字の節の、`spans` の番号。
+    fn span(self) -> Option<u32> {
+        // 番号の無い節（`NONE`）と `rare` の番号は、並びの外になる。
+        let at = self.node().rare ^ SPAN;
+        ((at as usize) < self.tree.spans.len()).then_some(at)
+    }
+
+    fn generated_str(self, (from, to): Span) -> &'a str {
+        &self.tree.generated_text[from as usize..to as usize]
+    }
+
     fn elem(self) -> Option<&'a ElemRef> {
         self.rare()
             .and_then(|r| r.elem)
@@ -920,7 +940,7 @@ impl<'a> A11yNode<'a> {
         if self.node().role != A11yRole::GeneratedText {
             return None;
         }
-        self.rare()?.reading.as_deref()
+        Some(self.generated_str(self.tree.spans[self.span()? as usize]))
     }
 
     /// The alternative text of the marker of a list item, written after `/` in the `content` of
@@ -951,6 +971,11 @@ impl<'a> A11yNode<'a> {
     /// several nodes (text around a picture), the first of them has the alternative text for the
     /// whole `content` and the others have `Some("")`: they are not decoration on their own.
     pub fn label(self) -> Option<&'a str> {
+        if let Some(span) = self.span() {
+            let labels = &self.tree.span_labels;
+            let found = labels.binary_search_by_key(&span, |l| l.0).ok()?;
+            return Some(self.generated_str(labels[found].1));
+        }
         self.rare().and_then(|r| r.label.as_deref())
     }
 
@@ -1931,9 +1956,7 @@ impl Builder<'_> {
     /// 字の節を分けるので、葉にまとめられない。
     fn ruby_piece_inside(&self, from: u32, to: u32) -> bool {
         self.ruby_pieces.iter().any(|p| match p {
-            Piece::Text { at, .. } | Piece::Picture { at, .. } => {
-                from < *at as u32 && (*at as u32) < to
-            }
+            Piece::Text { at, .. } | Piece::Picture { at, .. } => from < *at && *at < to,
             _ => false,
         })
     }
@@ -1941,7 +1964,7 @@ impl Builder<'_> {
     /// 次に置くルビの中の生成した字の位置。
     fn next_ruby_piece(&self) -> Option<u32> {
         match self.ruby_pieces.first()? {
-            Piece::Text { at, .. } | Piece::Picture { at, .. } => Some(*at as u32),
+            Piece::Text { at, .. } | Piece::Picture { at, .. } => Some(*at),
             _ => None,
         }
     }
@@ -1955,7 +1978,7 @@ impl Builder<'_> {
             .ruby_pieces
             .iter()
             .take_while(|p| match p {
-                Piece::Text { at, .. } | Piece::Picture { at, .. } => *at as u32 <= upto,
+                Piece::Text { at, .. } | Piece::Picture { at, .. } => *at <= upto,
                 _ => true,
             })
             .count();
@@ -2099,7 +2122,7 @@ impl Builder<'_> {
                         None => Shown::Yes,
                     };
                     if !self.left_out(inherited, shown) {
-                        self.open_path(elem, at as u32);
+                        self.open_path(elem, at);
                     }
                 }
                 let item = self.items.entry(elem.index()).or_default();
@@ -2138,12 +2161,11 @@ impl Builder<'_> {
         &mut self,
         role: A11yRole,
         elem: ElemId,
-        at: usize,
-        text: Option<Box<str>>,
-        alt: Option<Box<str>>,
+        at: u32,
+        text: Option<Span>,
+        alt: Option<Span>,
         invisible: bool,
     ) {
-        let at = at as u32;
         let inherited = self.inherited(elem);
         let mut shown = match &mut self.styles {
             Some(styles) => styles.element(&self.tree.parsed.elems, elem),
@@ -2183,13 +2205,18 @@ impl Builder<'_> {
         }
         let key = (u64::from(number) << 16) | u64::from(*piece);
         *piece += 1;
-        let rare = Rare {
-            label: alt.map(|alt| label_of(&alt)),
-            reading: text,
-            ..Rare::default()
-        };
-        let rare_at = self.tree.rare.len() as u32;
-        self.tree.rare.push(rare);
+        let span = self.tree.spans.len() as u32;
+        // 代わりの文は、名前と同じ長さで切る。
+        if let Some((from, to)) = alt {
+            let alt = &self.tree.generated_text[from as usize..to as usize];
+            let end = alt
+                .char_indices()
+                .nth(MAX_LABEL_CHARS)
+                .map_or(to, |(end, _)| from + end as u32);
+            self.tree.span_labels.push((span, (from, end)));
+        }
+        self.tree.spans.push(text.unwrap_or_default());
+        let rare_at = SPAN | span;
         let node = Node {
             id: A11yNodeId::new(self.tree.chapter_index, KIND_GENERATED, key),
             parent: 0,
@@ -2212,7 +2239,7 @@ impl Builder<'_> {
     #[inline(never)]
     fn block_with_pieces(
         &mut self,
-        pieces: &mut std::iter::Peekable<std::vec::IntoIter<Generated>>,
+        pieces: &mut std::iter::Peekable<impl Iterator<Item = Generated>>,
         index: usize,
         inlines: Vec<(&Inline, TextRange)>,
         blank: bool,
@@ -2392,10 +2419,10 @@ fn number_items(tree: &mut A11yTree) {
 /// 項目（`li`）の節に写す、組版が数えた物。
 #[derive(Default)]
 struct ItemMark {
-    marker: Option<Box<str>>,
+    marker: Option<Span>,
     number: Option<i64>,
     /// 印の `content` の代わりの文。
-    alt: Option<Box<str>>,
+    alt: Option<Span>,
 }
 
 /// 組版が数えた印と番号を、項目の節に写す。番号は `ol` の項目の分だけを置き換える。
@@ -2413,12 +2440,16 @@ fn mark_items(tree: &mut A11yTree, mut items: HashMap<usize, ItemMark>) {
         let Some(item) = rare.elem.and_then(|e| items.remove(&e.index())) else {
             continue;
         };
-        rare.reading = item.marker;
+        let text = &tree.generated_text;
+        rare.reading = item
+            .marker
+            .map(|(from, to)| text[from as usize..to as usize].into());
         if let (Some(ordinal), Some(number)) = (rare.ordinal.as_mut(), item.number) {
             *ordinal = i32::try_from(number).unwrap_or(*ordinal);
         }
         if let Some(alt) = item.alt {
-            tree.marker_labels.push((at as u32, label_of(&alt)));
+            let alt = label_of(&tree.generated_text[alt.0 as usize..alt.1 as usize]);
+            tree.marker_labels.push((at as u32, alt));
         }
     }
 }
@@ -2742,7 +2773,7 @@ pub(crate) fn chapter_tree(book: &Book, chapter_index: usize) -> Option<A11yTree
         styles: None,
         rules_left_out: false,
         ruby_visible: true,
-        generated: Vec::new(),
+        generated: Collected::default(),
         limits: Vec::new(),
     };
     Some(build(
@@ -2830,6 +2861,9 @@ fn build(
         by_id: OnceLock::new(),
         by_element_id: OnceLock::new(),
         marker_labels: Vec::new(),
+        generated_text: generated.text,
+        spans: Vec::new(),
+        span_labels: Vec::new(),
         limits: Vec::new(),
         dropped: Vec::new(),
     };
@@ -2860,7 +2894,9 @@ fn build(
         builder.tree.nodes[0].lang = lang_index(&mut builder.tree.langs, language);
     }
     // 生成した字の無い章は、行内を順に足すだけ。
-    let mut pieces = (!generated.is_empty()).then(|| generated.into_iter().peekable());
+    // 塊は使い終わった順に手放す。
+    let chunks = generated.pieces;
+    let mut pieces = (!chunks.is_empty()).then(|| chunks.into_iter().flatten().peekable());
     for (index, block) in blocks.iter().enumerate() {
         builder.replaced = builder
             .styles
@@ -2902,6 +2938,9 @@ fn build(
     tree.parsed.headings = Vec::new();
     tree.nodes.shrink_to_fit();
     tree.rare.shrink_to_fit();
+    tree.generated_text.shrink_to_fit();
+    tree.spans.shrink_to_fit();
+    tree.span_labels.shrink_to_fit();
     tree.dropped.shrink_to_fit();
     tree
 }
@@ -3490,7 +3529,7 @@ mod tests {
     #[test]
     fn dropped_empty_containers_leave_no_data_behind() {
         let tree = tree("<p></p><p> </p><p>a</p><p></p>");
-        let used = tree.nodes.iter().filter(|n| n.rare != NONE).count();
+        let used = tree.nodes.iter().filter(|n| n.rare < SPAN).count();
         assert_eq!(tree.rare.len(), used);
     }
 
@@ -4025,6 +4064,46 @@ mod tests {
         );
         assert_eq!(told("\"\" / \"\""), []);
         assert_eq!(told("\"\""), []);
+    }
+
+    /// 生成した字の並びは区切って持つ。区切りをまたいでも順と中身は変わらず、長い代わりの文は
+    /// 名前の長さで切る。
+    #[test]
+    fn many_generated_nodes_keep_their_order_and_long_alternatives_are_cut() {
+        let body = format!("<p class=\"a\">甲</p>{}", "<p>甲</p>".repeat(4999));
+        let alt = "a".repeat(MAX_LABEL_CHARS + 10);
+        let css = format!(
+            "p::before {{ content: 'x' }} p::after {{ content: 'y' / 'b' }} \
+             .a::after {{ content: 'y' / '{alt}' }}"
+        );
+        let tree = screen(&[&body], &with_css(&css), &A11yOptions::default());
+        let told: Vec<(&str, Option<usize>)> = tree
+            .nodes()
+            .filter_map(|n| Some((n.generated_text()?, n.label().map(str::len))))
+            .collect();
+        assert_eq!(told.len(), 10_000);
+        assert_eq!(told[..2], [("x", None), ("y", Some(MAX_LABEL_CHARS))]);
+        assert!(told[2..]
+            .chunks(2)
+            .all(|pair| pair == [("x", None), ("y", Some(1))]));
+    }
+
+    /// 上限で落とした字は、同じ塊の残りにいくつあっても、木に残らない。
+    #[test]
+    fn text_dropped_at_the_generated_limit_does_not_stay_in_the_tree() {
+        let ruby = format!("<p><ruby>{}<rt>あ</rt></ruby></p>", "<b>甲</b>".repeat(500));
+        let inline = format!("<p>{}</p>", "<b>甲</b>".repeat(500));
+        for body in [ruby, inline] {
+            let css = "b::before { content: 'abcdefghi' / 'jkl' }";
+            let tree = screen_with_item_limit(&body, css, 100);
+            assert!(tree.is_truncated());
+            assert!(!tree.generated_text.is_empty());
+            assert!(
+                tree.generated_text.len() <= 100,
+                "{}",
+                tree.generated_text.len()
+            );
+        }
     }
 
     /// 上限で字を作るのをやめた後も、項目の番号は画面と同じ決まりで、1 つの一覧の中で変わらない。

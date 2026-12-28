@@ -98,7 +98,7 @@ mod latin_font_tests;
 mod link_line_tests;
 #[cfg(test)]
 mod list_marker_tests;
-pub(crate) use generated::{Generated, Piece};
+pub(crate) use generated::{Collected, Generated, Piece, Span};
 mod list_numbers;
 #[cfg(test)]
 mod list_spacing_tests;
@@ -6168,14 +6168,40 @@ fn generated_content(
     counters: &HashMap<String, Vec<i64>>,
     css: &StyleSheet,
     style: &ComputedStyle,
-    mut quotes_open: Quotes<'_>,
-    mut images: Option<&mut Vec<(usize, String, String)>>,
+    quotes_open: Quotes<'_>,
+    images: Option<&mut Vec<(usize, String, String)>>,
 ) -> String {
     let mut out = String::new();
+    generated_content_into(
+        &mut out,
+        content,
+        elem,
+        counters,
+        css,
+        style,
+        quotes_open,
+        images,
+    );
+    out
+}
+
+/// [`generated_content`] の字を `out` の後ろに足す。`images` の位置は、足し始めからのバイト数。
+#[allow(clippy::too_many_arguments)]
+fn generated_content_into(
+    out: &mut String,
+    content: &str,
+    elem: Option<&ElemRef>,
+    counters: &HashMap<String, Vec<i64>>,
+    css: &StyleSheet,
+    style: &ComputedStyle,
+    mut quotes_open: Quotes<'_>,
+    mut images: Option<&mut Vec<(usize, String, String)>>,
+) {
+    let start = out.len();
     let tokens = crate::css::split_value_tokens_pub(content);
     let mut tokens = tokens.into_iter().peekable();
     // `out` の字の数と、数え終わったバイトの位置。語ごとに先頭から数え直さない。
-    let (mut chars, mut counted) = (0, 0);
+    let (mut chars, mut counted) = (0, start);
     while let Some(token) = tokens.next() {
         // `content: ... / "alt text"`: the part after `/` is
         // alternative text for assistive tech, not painted.
@@ -6194,7 +6220,7 @@ fn generated_content(
             match images.as_mut() {
                 Some(images) => {
                     let url = crate::css::unquote_pub(token[4..].trim_end_matches(')').trim());
-                    images.push((out.len(), url, alt));
+                    images.push((out.len() - start, url, alt));
                 }
                 None => out.push_str(&alt),
             }
@@ -6272,7 +6298,6 @@ fn generated_content(
             break;
         }
     }
-    out
 }
 
 /// 引用符の深さ。`open` は章の中で `open-quote` が開いて閉じていない数、`q` は外の `q` の数。
@@ -19609,7 +19634,7 @@ pub(crate) struct A11yChapter {
     /// 読み手の設定がルビの読みを出すか。本だけで作る木では、いつも出す。
     pub(crate) ruby_visible: bool,
     /// 画面に出る、本文でない字。章の順。
-    pub(crate) generated: Vec<Generated>,
+    pub(crate) generated: Collected,
     /// 生成した字を集める間に当たった上限。
     pub(crate) limits: Vec<Limit>,
 }
@@ -19645,7 +19670,7 @@ pub(crate) fn chapter_for_a11y(
                 styles: None,
                 rules_left_out,
                 ruby_visible: settings.ruby_visible,
-                generated: Vec::new(),
+                generated: Collected::default(),
                 limits: Vec::new(),
             });
         }
@@ -19689,7 +19714,7 @@ pub(crate) fn chapter_for_a11y(
     let mut styles = (hides || generates).then(|| HiddenStyles::new(book, &css, settings, shared));
     let (generated, mut limits) = match &mut styles {
         Some(styles) if generates => collect_generated(book, &parsed, styles, settings, shared),
-        _ => (Vec::new(), Vec::new()),
+        _ => (Collected::default(), Vec::new()),
     };
     if !hides {
         styles = None;
@@ -19714,7 +19739,7 @@ fn collect_generated(
     styles: &mut HiddenStyles,
     settings: &LayoutSettings,
     shared: &RunShared,
-) -> (Vec<Generated>, Vec<Limit>) {
+) -> (Collected, Vec<Limit>) {
     let (generated, cut) = generated::generated_of(
         book,
         &parsed.blocks,

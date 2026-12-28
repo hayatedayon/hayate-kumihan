@@ -8,6 +8,20 @@
 
 use super::*;
 
+/// 生成した字の置き場（[`Collected::text`]）の中の範囲。
+pub(crate) type Span = (u32, u32);
+
+/// 章の生成した字。字は 1 本の置き場に入れ、1 つ分は範囲だけを持つ。
+#[derive(Default)]
+pub(crate) struct Collected {
+    /// 章の順の並び。[`CHUNK`] 個ごとに分け、使う側が前から手放せるようにする。
+    pub(crate) pieces: Vec<Vec<Generated>>,
+    pub(crate) text: String,
+}
+
+/// [`Collected::pieces`] の 1 つに入れる数。
+const CHUNK: usize = 4096;
+
 /// 生成した字の 1 つ分。`block` 番目の塊の、`inline` 番目の行内の前に置く（`inline` が塊の行内の
 /// 数なら、塊の終わり）。
 pub(crate) struct Generated {
@@ -23,29 +37,45 @@ pub(crate) enum Piece {
     /// `elem` の生成した字。
     Text {
         elem: ElemId,
-        at: usize,
-        text: Box<str>,
+        at: u32,
+        text: Span,
         /// `content` の `/` の後ろの、読み上げる代わりの文。空は、読まない飾り。
-        alt: Option<Box<str>>,
+        alt: Option<Span>,
         invisible: bool,
     },
     /// 擬似要素の `content` の、画面に絵の出る `url()`。
     Picture {
         elem: ElemId,
-        at: usize,
-        alt: Option<Box<str>>,
+        at: u32,
+        alt: Option<Span>,
         invisible: bool,
     },
     /// 項目（`li`）の印と番号。`alt` は印の `content` の代わりの文。
     Item {
         elem: ElemId,
-        at: usize,
-        marker: Option<Box<str>>,
+        at: u32,
+        marker: Option<Span>,
         number: Option<i64>,
-        alt: Option<Box<str>>,
+        alt: Option<Span>,
     },
     /// 次の行内の字（読み取りが `q` に置いた「」）は、画面では出ない。
     Replaced,
+}
+
+/// 置き場の `from` から終わりまでの範囲。置き場は字の上限の内なので、`u32` に収まる。
+fn span_from(text: &str, from: usize) -> Span {
+    (from as u32, text.len() as u32)
+}
+
+fn span_str(text: &str, (from, to): Span) -> &str {
+    &text[from as usize..to as usize]
+}
+
+/// `value` を置き場に足して、その範囲を返す。
+fn keep(text: &mut String, value: &str) -> Span {
+    let from = text.len();
+    text.push_str(value);
+    span_from(text, from)
 }
 
 /// 章の生成した字を、章の順に返す。`blocks` と `elems` は、同じ章の読み取りの結果。`styles` の
@@ -58,7 +88,7 @@ pub(crate) fn generated_of(
     styles: &mut HiddenStyles,
     settings: &LayoutSettings,
     shared: &RunShared,
-) -> (Vec<Generated>, Vec<Limit>) {
+) -> (Collected, Vec<Limit>) {
     let state = RunState::new(&shared.limits);
     if let Some(first) = blocks.first() {
         styles.ensure_root(elems, first.elem);
@@ -83,11 +113,15 @@ pub(crate) fn generated_of(
         quotes_open: 0,
         counter_applied: std::collections::HashSet::new(),
         out: Vec::new(),
+        text: String::new(),
+        kept: 0,
         budget: shared.limits.items,
         over: false,
         pending_mark: false,
         block: 0,
         in_ruby: false,
+        rows: Vec::new(),
+        refs: Vec::new(),
     };
     // 字も擬似要素も無ければ、項目のある塊だけを見ればよい。
     let every_block = walk.has_before
@@ -119,7 +153,11 @@ pub(crate) fn generated_of(
     if counter_names_left_out(&walk.counters) {
         limits.push(Limit::CounterNames);
     }
-    (walk.out, limits)
+    let collected = Collected {
+        pieces: walk.out,
+        text: walk.text,
+    };
+    (collected, limits)
 }
 
 /// 字を置く場所。塊の `inline` 番目の行内の前で、本文の位置は `at`。
@@ -145,7 +183,11 @@ struct Walk<'a, 'r> {
     counters: HashMap<String, Vec<i64>>,
     quotes_open: usize,
     counter_applied: std::collections::HashSet<u32>,
-    out: Vec<Generated>,
+    out: Vec<Vec<Generated>>,
+    /// 生成した字の置き場。
+    text: String,
+    /// 置き場のうち、置いた 1 つ分が使う所の終わり。
+    kept: usize,
     /// 生成した字の残りの上限（字の数に、字の 1 つ分ごとの 1 を足したもの）。
     budget: usize,
     /// 上限を超える 1 つ分が来て、生成をやめたか。
@@ -154,6 +196,9 @@ struct Walk<'a, 'r> {
     pending_mark: bool,
     block: u32,
     in_ruby: bool,
+    /// 塊の鎖の行と要素。塊ごとに確保し直さない。
+    rows: Vec<ElemId>,
+    refs: Vec<&'a ElemRef>,
 }
 
 /// 塊の中の開いた行内の要素。
@@ -164,7 +209,7 @@ struct Opened {
     counters: CounterDepths,
 }
 
-impl Walk<'_, '_> {
+impl<'a> Walk<'a, '_> {
     fn style(&mut self, id: ElemId) -> std::rc::Rc<ComputedStyle> {
         resolve_cached(
             self.cache,
@@ -177,36 +222,45 @@ impl Walk<'_, '_> {
     }
 
     fn push(&mut self, inline: usize, mut piece: Piece) {
-        let alt_cost = |alt: &Option<Box<str>>| alt.as_deref().map_or(0, |a| 1 + a.chars().count());
-        let cost = match &piece {
-            Piece::Text { text, alt, .. } => 1 + text.chars().count() + alt_cost(alt),
+        let chars = |span: Span| span_str(&self.text, span).chars().count();
+        let alt_cost = |alt: &Option<Span>| alt.map_or(0, |a| 1 + chars(a));
+        // 上限に届いた後の範囲は、消した字を指しうるので数えない。
+        let cost = (!self.over).then(|| match &piece {
+            Piece::Text { text, alt, .. } => 1 + chars(*text) + alt_cost(alt),
             Piece::Picture { alt, .. } => 1 + alt_cost(alt),
             Piece::Item {
                 marker: Some(marker),
                 alt,
                 ..
-            } => 1 + marker.chars().count() + alt_cost(alt),
+            } => 1 + chars(*marker) + alt_cost(alt),
             Piece::Item { marker: None, .. } | Piece::Replaced => 0,
-        };
-        match self.budget.checked_sub(cost) {
-            Some(left) if !self.over => {
+        });
+        match cost.and_then(|cost| Some((cost, self.budget.checked_sub(cost)?))) {
+            Some((cost, left)) => {
                 self.budget = left;
+                self.kept = self.text.len();
                 if cost > 0 {
                     self.pending_mark = false;
                 }
             }
-            _ => {
+            None => {
                 // 代わりの字が入らないかぎは、本の字を残す。
                 if self.pending_mark && !self.over {
-                    if let Some(Generated {
-                        piece: Piece::Replaced,
-                        ..
-                    }) = self.out.last()
-                    {
-                        self.out.pop();
+                    if let Some(last) = self.out.last_mut() {
+                        if matches!(
+                            last.last(),
+                            Some(Generated {
+                                piece: Piece::Replaced,
+                                ..
+                            })
+                        ) {
+                            last.pop();
+                        }
                     }
                 }
                 self.over = true;
+                // 落とした字を置き場に残さない。1 つの塊の残りで際限なく伸びうる。
+                self.text.truncate(self.kept);
                 // 字は落とすが、項目の番号は渡す。
                 let Piece::Item { marker, alt, .. } = &mut piece else {
                     return;
@@ -215,12 +269,17 @@ impl Walk<'_, '_> {
                 *alt = None;
             }
         }
-        self.out.push(Generated {
-            block: self.block,
-            inline: inline as u32,
-            in_ruby: self.in_ruby,
-            piece,
-        });
+        if self.out.last().is_none_or(|last| last.len() >= CHUNK) {
+            self.out.push(Vec::new());
+        }
+        if let Some(last) = self.out.last_mut() {
+            last.push(Generated {
+                block: self.block,
+                inline: inline as u32,
+                in_ruby: self.in_ruby,
+                piece,
+            });
+        }
     }
 
     /// `content` の字を置く。`display: none` の擬似要素と、値の無いものは何も出さない。
@@ -235,15 +294,19 @@ impl Walk<'_, '_> {
         if style.display_none {
             return;
         }
-        let mut alt = AltOnce::new(content_alt(
+        let alt = content_alt(
+            &mut self.text,
             content,
             self.elems.get(elem),
             &self.counters,
             self.css,
             style,
-        ));
+        );
+        let mut alt = AltOnce::new(alt);
         let mut images = Vec::new();
-        let text = generated_content(
+        let from = self.text.len();
+        generated_content_into(
+            &mut self.text,
             content,
             Some(self.elems.get(elem)),
             &self.counters,
@@ -255,6 +318,12 @@ impl Walk<'_, '_> {
             },
             Some(&mut images),
         );
+        if images.is_empty() {
+            let drawn = span_from(&self.text, from);
+            self.piece_of_text(elem, spot, drawn, alt.take(), style.visibility_hidden);
+            return;
+        }
+        let text = self.text.split_off(from);
         // 読める絵は `Image` の節にし、読めない絵は画面と同じく代わりの字を字に混ぜる。
         let mut drawn = String::new();
         let mut done = 0;
@@ -269,18 +338,19 @@ impl Walk<'_, '_> {
             )
             .is_some();
             if readable {
-                let before = std::mem::take(&mut drawn);
-                if !before.is_empty() {
-                    self.text(elem, spot, before, alt.take(), style.visibility_hidden);
+                if !drawn.is_empty() {
+                    self.string(elem, spot, &drawn, alt.take(), style.visibility_hidden);
+                    drawn.clear();
                 }
+                let alt = alt
+                    .take()
+                    .or_else(|| (!image_alt.is_empty()).then(|| keep(&mut self.text, &image_alt)));
                 self.push(
                     spot.inline,
                     Piece::Picture {
                         elem,
-                        at: spot.at,
-                        alt: alt
-                            .take()
-                            .or_else(|| (!image_alt.is_empty()).then(|| image_alt.into())),
+                        at: spot.at as u32,
+                        alt,
                         invisible: style.visibility_hidden,
                     },
                 );
@@ -289,26 +359,32 @@ impl Walk<'_, '_> {
             }
         }
         drawn.push_str(&text[done..]);
-        self.text(elem, spot, drawn, alt.take(), style.visibility_hidden);
+        self.string(elem, spot, &drawn, alt.take(), style.visibility_hidden);
     }
 
-    fn text(
+    fn string(&mut self, elem: ElemId, spot: Spot, text: &str, alt: Option<Span>, invisible: bool) {
+        let text = keep(&mut self.text, text);
+        self.piece_of_text(elem, spot, text, alt, invisible);
+    }
+
+    /// 置き場の `text` の範囲を、字の 1 つ分にする。
+    fn piece_of_text(
         &mut self,
         elem: ElemId,
         spot: Spot,
-        text: String,
-        alt: Option<Box<str>>,
+        text: Span,
+        alt: Option<Span>,
         invisible: bool,
     ) {
         let Spot { inline, at } = spot;
         // 画面に字の無い `content` でも、代わりの文があれば読み上げる物。
-        if !text.is_empty() || alt.as_deref().is_some_and(|alt| !alt.is_empty()) {
+        if text.0 < text.1 || alt.is_some_and(|(from, to)| from < to) {
             self.push(
                 inline,
                 Piece::Text {
                     elem,
-                    at,
-                    text: text.into(),
+                    at: at as u32,
+                    text,
                     alt,
                     invisible,
                 },
@@ -342,22 +418,40 @@ impl Walk<'_, '_> {
     }
 
     fn block(&mut self, block: &Block) {
-        let chain_elems = self.elems.chain(block.elem);
-        let block_len = chain_elems.len();
-        let rows = chain_elems.ids();
-        let refs: Vec<&ElemRef> = rows.iter().map(|&id| self.elems.get(id)).collect();
+        self.with_chain(block, Walk::block_in);
+    }
+
+    /// 塊の鎖の行と要素を並べて `run` に渡す。並びは使い回す。
+    fn with_chain(&mut self, block: &Block, run: fn(&mut Self, &Block, &[ElemId], &[&'a ElemRef])) {
+        let elems = self.elems;
+        let mut rows = std::mem::take(&mut self.rows);
+        let mut refs = std::mem::take(&mut self.refs);
+        rows.clear();
+        rows.extend(std::iter::successors(Some(block.elem), |&id| {
+            elems.parent(id)
+        }));
+        rows.reverse();
+        refs.clear();
+        refs.extend(rows.iter().map(|&id| elems.get(id)));
+        run(self, block, &rows, &refs);
+        self.rows = rows;
+        self.refs = refs;
+    }
+
+    fn block_in(&mut self, block: &Block, rows: &[ElemId], refs: &[&'a ElemRef]) {
+        let block_len = rows.len();
         let chain = resolve_chain(
             self.cache,
             self.elems,
             self.css,
             self.resolve_ctx,
             &self.root_default,
-            &rows,
-            &refs,
+            rows,
+            refs,
         );
         let item_numbers = if refs.iter().any(|e| e.tag == "li") {
             let styles: Vec<&ComputedStyle> = chain.iter().map(|(_, st)| &**st).collect();
-            self.list_numbers.number(&rows, &refs, &styles)
+            self.list_numbers.number(rows, refs, &styles)
         } else {
             Vec::new()
         };
@@ -387,7 +481,7 @@ impl Walk<'_, '_> {
         }
         let start = block_start_of(block);
         if block.tag == "li" && block_style.display != Display::Contents {
-            self.item(block, &refs, &block_style, &item_numbers);
+            self.item(block, refs, &block_style, &item_numbers);
         }
         // 行内の要素が counter を積むのは、擬似要素のある章だけ。無ければ段を控えない。
         let pseudo = self.has_before || self.has_after;
@@ -399,7 +493,7 @@ impl Walk<'_, '_> {
         if self.has_before {
             if let Some(before) =
                 self.css
-                    .resolve_pseudo_with_parent(&refs, &block_style, self.resolve_ctx, "before")
+                    .resolve_pseudo_with_parent(refs, &block_style, self.resolve_ctx, "before")
             {
                 self.content(
                     &before,
@@ -497,7 +591,7 @@ impl Walk<'_, '_> {
                             inline: index,
                             at: inline.char_offset(),
                         };
-                        self.text(ctx.elem, spot, quote, None, style.visibility_hidden);
+                        self.string(ctx.elem, spot, &quote, None, style.visibility_hidden);
                     }
                 }
                 Inline::Ruby {
@@ -521,7 +615,7 @@ impl Walk<'_, '_> {
         if self.has_after {
             if let Some(after) =
                 self.css
-                    .resolve_pseudo_with_parent(&refs, &block_style, self.resolve_ctx, "after")
+                    .resolve_pseudo_with_parent(refs, &block_style, self.resolve_ctx, "after")
             {
                 let end = block.inline_ranges().map(|(_, r)| r.end().get()).max();
                 let spot = Spot {
@@ -536,8 +630,17 @@ impl Walk<'_, '_> {
     /// 要素の `content` の置き換え。画面は、絵を描かず代わりの字を字として組むので、木も字にする。
     fn replacement(&mut self, block: &Block, content: &str, style: &ComputedStyle, at: usize) {
         let elem = self.elems.get(block.elem);
-        let alt = content_alt(content, elem, &self.counters, self.css, style);
-        let text = generated_content(
+        let alt = content_alt(
+            &mut self.text,
+            content,
+            elem,
+            &self.counters,
+            self.css,
+            style,
+        );
+        let from = self.text.len();
+        generated_content_into(
+            &mut self.text,
             content,
             Some(elem),
             &self.counters,
@@ -549,8 +652,9 @@ impl Walk<'_, '_> {
             },
             None,
         );
+        let text = span_from(&self.text, from);
         let spot = Spot { inline: 0, at };
-        self.text(block.elem, spot, text, alt, style.visibility_hidden);
+        self.piece_of_text(block.elem, spot, text, alt, style.visibility_hidden);
     }
 
     /// 親の字の中の要素の擬似要素。読みの側は字を出さず、counter と引用符だけを進める。
@@ -593,7 +697,10 @@ impl Walk<'_, '_> {
                 if pseudo.display_none {
                     continue;
                 }
-                let text = generated_content(
+                // 読みの側は字を出さないが、引用符は進むので作って捨てる。
+                let from = self.text.len();
+                generated_content_into(
+                    &mut self.text,
                     content,
                     Some(self.elems.get(mark.elem)),
                     &self.counters,
@@ -606,8 +713,10 @@ impl Walk<'_, '_> {
                     None,
                 );
                 if rt_side {
+                    self.text.truncate(from);
                     continue;
                 }
+                let text = span_from(&self.text, from);
                 let offset = if entering { mark.start } else { mark.end };
                 let at = range
                     .start()
@@ -616,6 +725,7 @@ impl Walk<'_, '_> {
                     .min(range.end().get());
                 let spot = Spot { inline: index, at };
                 let alt = content_alt(
+                    &mut self.text,
                     content,
                     self.elems.get(mark.elem),
                     &self.counters,
@@ -623,7 +733,7 @@ impl Walk<'_, '_> {
                     &pseudo,
                 );
                 self.in_ruby = true;
-                self.text(mark.elem, spot, text, alt, pseudo.visibility_hidden);
+                self.piece_of_text(mark.elem, spot, text, alt, pseudo.visibility_hidden);
                 self.in_ruby = false;
             }
         }
@@ -631,19 +741,21 @@ impl Walk<'_, '_> {
 
     /// 字の上限に届いた後の塊。項目の番号だけを渡す。
     fn number_only(&mut self, block: &Block) {
-        let rows = self.elems.chain(block.elem).ids();
-        let refs: Vec<&ElemRef> = rows.iter().map(|&id| self.elems.get(id)).collect();
+        self.with_chain(block, Walk::number_only_in);
+    }
+
+    fn number_only_in(&mut self, block: &Block, rows: &[ElemId], refs: &[&'a ElemRef]) {
         let chain = resolve_chain(
             self.cache,
             self.elems,
             self.css,
             self.resolve_ctx,
             &self.root_default,
-            &rows,
-            &refs,
+            rows,
+            refs,
         );
         let styles: Vec<&ComputedStyle> = chain.iter().map(|(_, st)| &**st).collect();
-        let numbers = self.list_numbers.number(&rows, &refs, &styles);
+        let numbers = self.list_numbers.number(rows, refs, &styles);
         let Some(&block_style) = styles.last() else {
             return;
         };
@@ -655,7 +767,7 @@ impl Walk<'_, '_> {
                 0,
                 Piece::Item {
                     elem: block.elem,
-                    at: block_start_of(block),
+                    at: block_start_of(block) as u32,
                     marker: None,
                     number: numbers.last().copied(),
                     alt: None,
@@ -707,14 +819,22 @@ impl Walk<'_, '_> {
         let alt = marker_style.as_ref().filter(|_| shown).and_then(|style| {
             let content = style.content.as_deref()?;
             let elem = self.elems.get(block.elem);
-            content_alt(content, elem, &self.counters, self.css, style)
+            content_alt(
+                &mut self.text,
+                content,
+                elem,
+                &self.counters,
+                self.css,
+                style,
+            )
         });
+        let marker = shown.then(|| keep(&mut self.text, &text));
         self.push(
             0,
             Piece::Item {
                 elem: block.elem,
-                at: block_start_of(block),
-                marker: shown.then(|| text.into()),
+                at: block_start_of(block) as u32,
+                marker,
                 number,
                 alt,
             },
@@ -724,21 +844,21 @@ impl Walk<'_, '_> {
 
 /// 代わりの文は `content` 全体に 1 つなので、最初の節にだけ渡し、残りの節は読まない飾りにする。
 struct AltOnce {
-    first: Option<Box<str>>,
+    first: Option<Span>,
     given: bool,
 }
 
 impl AltOnce {
-    fn new(first: Option<Box<str>>) -> Self {
+    fn new(first: Option<Span>) -> Self {
         Self {
             first,
             given: false,
         }
     }
 
-    fn take(&mut self) -> Option<Box<str>> {
+    fn take(&mut self) -> Option<Span> {
         if self.given {
-            return Some("".into());
+            return Some((0, 0));
         }
         let first = self.first.take();
         self.given = first.is_some();
@@ -746,14 +866,15 @@ impl AltOnce {
     }
 }
 
-/// `content` の `/` の後ろの代わりの文。無ければ `None`。空の字は、読み上げない飾り。
+/// `content` の `/` の後ろの代わりの文を置き場に足す。無ければ `None`。空の字は、読み上げない飾り。
 fn content_alt(
+    into: &mut String,
     content: &str,
     elem: &ElemRef,
     counters: &HashMap<String, Vec<i64>>,
     css: &StyleSheet,
     style: &ComputedStyle,
-) -> Option<Box<str>> {
+) -> Option<Span> {
     if !content.contains('/') {
         return None;
     }
@@ -766,5 +887,7 @@ fn content_alt(
         open: &mut depth,
         q: 0,
     };
-    Some(generated_content(&rest, Some(elem), counters, css, style, quotes, None).into())
+    let from = into.len();
+    generated_content_into(into, &rest, Some(elem), counters, css, style, quotes, None);
+    Some(span_from(into, from))
 }
