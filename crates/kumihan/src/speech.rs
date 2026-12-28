@@ -870,12 +870,17 @@ fn each_sentence(
     });
     let readings = match &shown {
         None => readings,
-        Some((_, origin)) => readings
+        Some((text, origin)) => readings
             .into_iter()
             .filter_map(|(start, end, reading)| {
+                let length = end - start;
                 let start = origin.partition_point(|&at| at < start);
                 let end = origin.partition_point(|&at| at < end);
-                (start < end).then_some((start, end, reading))
+                // 親の字が抜けて空白と改行だけが残ったルビは、読みも読まない。
+                (start < end
+                    && (end - start == length
+                        || text[start..end].iter().any(|c| !c.is_whitespace())))
+                .then_some((start, end, reading))
             })
             .collect(),
     };

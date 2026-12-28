@@ -1109,8 +1109,9 @@ impl<'a> A11yNode<'a> {
 
     /// Whether the reading of a ruby node is not drawn: `ruby_visible` is off,
     /// or every part of the reading is hidden by a style. The reading is kept
-    /// either way, and reading aloud still uses it. A tree built from the book
-    /// alone, without layout settings, always answers false.
+    /// either way, and reading aloud still uses it. A reading of which only some
+    /// parts are hidden counts as drawn. A tree built from the book alone,
+    /// without layout settings, always answers false.
     pub fn is_reading_hidden(self) -> bool {
         self.rare().is_some_and(|r| r.reading_hidden)
     }
@@ -1980,6 +1981,7 @@ impl Builder<'_> {
         let mut parts: Vec<(u32, u32, Path, Inherited, bool, bool)> = Vec::new();
         let breaks = ruby_breaks(inline, from);
         let mut ahead = breaks.iter().copied().peekable();
+        let mut dropped = false;
         for piece in inline.pieces(range) {
             let (start, end) = (
                 piece.range.start().get() as u32,
@@ -1988,11 +1990,11 @@ impl Builder<'_> {
             let Some(ctx) = piece.ctx else { continue };
             let mut at = start;
             while let Some((br, elem)) = ahead.next_if(|b| b.0 < end) {
-                self.ruby_part(&mut parts, (at, br), ctx.elem, ctx.elem);
+                dropped |= self.ruby_part(&mut parts, (at, br), ctx.elem, ctx.elem);
                 self.ruby_part(&mut parts, (br, br + 1), elem, ctx.elem);
                 at = br + 1;
             }
-            self.ruby_part(&mut parts, (at, end), ctx.elem, ctx.elem);
+            dropped |= self.ruby_part(&mut parts, (at, end), ctx.elem, ctx.elem);
         }
         let Some(first) = parts.first() else { return };
         let common = parts.iter().fold(first.2.len(), |n, part| {
@@ -2010,7 +2012,11 @@ impl Builder<'_> {
             .count();
         self.close_to(same);
         self.open_nodes(&outer, same, start);
-        let rare = self.ruby_rare(inline, range);
+        let mut rare = self.ruby_rare(inline, range);
+        // 親の字が全部落ちて `br` だけが残るルビは、画面と読み上げに合わせて読みを持たない。
+        if dropped && parts.iter().all(|part| part.5) {
+            (rare.reading, rare.reading_hidden) = (None, false);
+        }
         if breaks.is_empty()
             && parts.len() == 1
             && parts[0].2.len() == common
@@ -2019,6 +2025,7 @@ impl Builder<'_> {
             let (inherited, hidden) = (parts[0].3, parts[0].4);
             self.place_ruby_pieces(start);
             self.leaf(A11yRole::Ruby, (start, end), inherited, hidden, rare);
+            self.number_ruby(start, from);
             self.place_ruby_pieces(u32::MAX);
             return;
         }
@@ -2032,6 +2039,7 @@ impl Builder<'_> {
         if self.tree.nodes[ruby].role != A11yRole::Ruby {
             return;
         }
+        self.number_ruby(start, from);
         // 中の節を並べる間、どの要素の番号とも重ならない番号で積む。
         let depth = self.open.len();
         self.open.push(Open {
@@ -2107,17 +2115,29 @@ impl Builder<'_> {
         }
     }
 
+    /// いま足したルビの節（`start` 字目から）の番号を、親の字の頭 `from` から作る。頭の区切りが
+    /// CSS で落ちても、本だけの木と番号が同じになる。
+    fn number_ruby(&mut self, start: u32, from: u32) {
+        let chapter = self.tree.chapter_index;
+        if let Some(node) = self.tree.nodes.last_mut() {
+            if start != from && node.role == A11yRole::Ruby && node.start_char == start {
+                node.id = A11yNodeId::new(chapter, KIND_LEAF, u64::from(from));
+            }
+        }
+    }
+
     /// ルビの区切りを 1 つ `parts` に足す。`elem` は隠れと受け継ぐものを決める要素（字なら
-    /// その区切り、改行なら `br`）、`at` は節を置く鎖の要素。落とす区切りは、範囲を控える。
+    /// その区切り、改行なら `br`）、`at` は節を置く鎖の要素。落とす区切りは、範囲を控えて
+    /// `true` を返す。
     fn ruby_part(
         &mut self,
         parts: &mut Vec<(u32, u32, Path, Inherited, bool, bool)>,
         (start, end): (u32, u32),
         elem: ElemId,
         at: ElemId,
-    ) {
+    ) -> bool {
         if start >= end {
-            return;
+            return false;
         }
         let inherited = self.inherited(elem);
         let shown = match &mut self.styles {
@@ -2127,25 +2147,27 @@ impl Builder<'_> {
         };
         if self.left_out(inherited, shown) {
             self.drop_range(start, end);
-            return;
+            return true;
         }
         let hidden = inherited.hidden || inherited.aria_hidden || shown != Shown::Yes;
         let br = elem != at;
         self.path(at);
-        let path = self.path_of.as_ref().expect("set by path").1.clone();
+        let path = &self.path_of.as_ref().expect("set by path").1;
         match parts.last_mut() {
+            // 前の区切りに続くなら、鎖を写さない。
             Some(last)
                 if !br
                     && !last.5
                     && last.1 == start
-                    && last.2 == path
+                    && &last.2 == path
                     && last.3 == inherited
                     && last.4 == hidden =>
             {
                 last.1 = end;
             }
-            _ => parts.push((start, end, path, inherited, hidden, br)),
+            _ => parts.push((start, end, path.clone(), inherited, hidden, br)),
         }
+        false
     }
 
     /// いま開いている節の下に、葉を足す。

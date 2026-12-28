@@ -9,7 +9,7 @@ use hayate_kumihan::{
     formats::Format,
     search::SearchOptions,
     speech::{RubyHandling, SpeechOptions},
-    Book, BookSession, Engine, LayoutSettings, OpenOptions,
+    Book, BookSession, DisplayItem, Engine, LayoutSettings, OpenOptions,
 };
 
 fn session(body: &str) -> (BookSession, LayoutSettings) {
@@ -116,4 +116,95 @@ fn a_reading_that_is_not_drawn_says_so() {
         .accessibility_tree()
         .unwrap();
     assert!(tree.nodes().all(|node| !node.is_reading_hidden()));
+}
+
+/// 読み上げが読む文と、読み上げの木が読む文。
+fn spoken(body: &str) -> (String, String) {
+    let (mut session, settings) = session(body);
+    let speech: String = session
+        .speech_segments(0, &settings, &SpeechOptions::default())
+        .unwrap()
+        .segments
+        .into_iter()
+        .map(|segment| segment.spoken)
+        .collect();
+    let tree = session
+        .accessibility_tree(0, &settings, &A11yOptions::new())
+        .unwrap();
+    let tree = tree.root().spoken_text(RubyHandling::Reading).to_string();
+    (speech, tree)
+}
+
+#[test]
+fn speech_and_the_tree_read_a_partly_hidden_base_the_same() {
+    let hidden = "<span style=\"display:none\">隠</span>";
+    for base in [format!("漢{hidden}字"), format!("{hidden}漢字")] {
+        let body = format!("<p>前<ruby>{base}<rt>かんじ</rt></ruby>後</p>");
+        let (speech, tree) = spoken(&body);
+        assert_eq!(speech, "前かんじ後", "{body}");
+        assert_eq!(tree, "前かんじ後", "{body}");
+    }
+    for base in [hidden.to_string(), format!("{hidden}<br/>")] {
+        let body = format!("<p>前<ruby>{base}<rt>かんじ</rt></ruby>後</p>");
+        let (speech, tree) = spoken(&body);
+        assert!(!speech.contains("かんじ"), "{body}: {speech:?}");
+        assert!(!tree.contains("かんじ"), "{body}: {tree:?}");
+    }
+}
+
+#[test]
+fn a_reading_over_a_base_that_is_all_hidden_is_not_drawn() {
+    let body = "<p>前<ruby><span style=\"display:none\">隠</span><rt>かんじ</rt></ruby>後</p>";
+    let (_, mut settings) = session(body);
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let font = engine
+        .load_user_font_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fonts/HayateTestSerif.ttf"
+        ))
+        .unwrap();
+    settings.font_family = font.families[0].clone();
+    let (opened, _) = session(body);
+    let page = engine
+        .session(opened.book().clone())
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages
+        .remove(0);
+    let drawn: String = page
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Glyph(g) => Some(g.source_char()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(drawn, "前後");
+}
+
+#[test]
+fn a_ruby_keeps_its_number_when_the_start_of_the_base_is_hidden() {
+    let body =
+        "<p>前<ruby><span style=\"display:none\">隠</span>漢<b>字</b><rt>かんじ</rt></ruby></p>";
+    let (mut session, settings) = session(body);
+    let screen = session
+        .accessibility_tree(0, &settings, &A11yOptions::new())
+        .unwrap();
+    let book = session
+        .book()
+        .chapter(0)
+        .unwrap()
+        .accessibility_tree()
+        .unwrap();
+    let ruby = |tree: &hayate_kumihan::assist::A11yTree| {
+        tree.nodes()
+            .find(|node| node.role() == A11yRole::Ruby)
+            .map(|node| node.id())
+            .unwrap()
+    };
+    assert_eq!(ruby(&screen), ruby(&book));
 }

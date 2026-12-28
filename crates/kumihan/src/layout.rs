@@ -11973,6 +11973,7 @@ fn chapter_segments(
                     let mut base_tail = None;
                     let mut done = 0;
                     let mut breaks_ahead = ruby_runs.breaks();
+                    let mut hidden_part = false;
                     for (part, look) in parts {
                         let (style, run) = look.map_or((&style, &run), |i| {
                             let (style, run) = &looks[i];
@@ -11988,6 +11989,7 @@ fn chapter_segments(
                         }
                         done = end;
                         if style.display_none {
+                            hidden_part = true;
                             continue;
                         }
                         let changes_length =
@@ -12043,6 +12045,10 @@ fn chapter_segments(
                                 _ => None,
                             })
                             .collect();
+                    }
+                    // 親の字が全部消えたルビは、読みも組まない（読み上げと木も読まない）。
+                    if hidden_part && base_glyphs.is_empty() {
+                        rt_glyphs.clear();
                     }
                     if !ruby_runs.pairs().is_empty() {
                         mark_ruby_pairs(
