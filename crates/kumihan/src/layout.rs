@@ -164,12 +164,12 @@ pub(crate) use math::{FORCE_BREAKS, NO_BREAKS, WHOLE_PAGE};
 use shaper::Shaper;
 #[cfg(test)]
 pub(crate) use shaper::SHAPE_CALLS;
+#[cfg(feature = "svg")]
+use svg::SvgPicture;
 use svg::{
     build_svg_font_db, svg_font_emphasis, svg_font_families, svg_has_text, SvgBookImages,
     SvgFontCache, SvgPreferred,
 };
-#[cfg(feature = "svg")]
-use svg::{svg_pictures, SvgPicture};
 pub(crate) use svg::{Refused, SvgImage};
 #[cfg(test)]
 use svg::{MAX_SVG_BOOK_IMAGES, MAX_SVG_ELEMENTS};
@@ -12433,6 +12433,8 @@ fn chapter_segments(
                         let mut read_failed = false;
                         // SVG を数えて解析する段の間で、取り消しを見る。
                         let _watch = crate::cancel::watch(image_cache.shared.cancel.as_ref());
+                        // 紙の版面の行内の SVG が画像を置くだけなら、画像ごとの位置と中身。
+                        let mut pictures = None;
                         let decoded = bytes.map(|b| {
                             if cfg!(feature = "svg") && svg_has_text(b) {
                                 let mut families = svg_font_families(b);
@@ -12505,6 +12507,7 @@ fn chapter_segments(
                                         chapter_href,
                                         base: elems.base.as_deref(),
                                     },
+                                    run.shared.paper.then_some(&mut pictures),
                                 );
                                 let reads = reads
                                     .into_inner()
@@ -12526,30 +12529,8 @@ fn chapter_segments(
                             other => other.and_then(std::result::Result::ok),
                         };
                         #[cfg(feature = "svg")]
-                        if run.shared.paper && is_svg_markup {
-                            if let Some(handle) = &decoded {
-                                let reads = std::sync::Mutex::new(ReadNotes::default());
-                                let pictures = svg_pictures(
-                                    written.as_deref().unwrap_or(src.as_bytes()),
-                                    &SvgBookImages {
-                                        images: &|name| {
-                                            reads
-                                                .lock()
-                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                                .take(book.image_bytes(name))
-                                        },
-                                        chapter_href,
-                                        base: elems.base.as_deref(),
-                                    },
-                                );
-                                let reads = reads
-                                    .into_inner()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                run.state.reads.borrow_mut().merge(reads);
-                                if let Some(pictures) = pictures {
-                                    image_cache.opened.push((handle.id(), pictures));
-                                }
-                            }
+                        if let (Some(handle), Some(pictures)) = (&decoded, pictures) {
+                            image_cache.opened.push((handle.id(), pictures));
                         }
                         image_cache.found.insert(cache_key.clone(), decoded);
                     }
@@ -24704,7 +24685,7 @@ mod security_tests {
             chapter_href: "OEBPS/text/c.xhtml",
             base: None,
         };
-        decode_inline_svg(markup.as_bytes(), None, &source)
+        decode_inline_svg(markup.as_bytes(), None, &source, None)
             .ok()
             .map(|h| h.decode().unwrap())
     }
@@ -24739,7 +24720,7 @@ mod security_tests {
         let markup = format!(
             r#"<svg {SVG_NS} width="16" height="16" viewBox="0 0 16 16"><image href="a.png" width="16" height="16"/></svg>"#
         );
-        let handle = decode_inline_svg(markup.as_bytes(), None, &source).unwrap();
+        let handle = decode_inline_svg(markup.as_bytes(), None, &source, None).unwrap();
         assert_eq!(pixel(&handle.decode().unwrap(), 8, 8), [255, 0, 0, 255]);
         // 本の外の `<base>` の下の画像は、本の中の同じ名前の物を引かない。
         let outside =
@@ -24749,7 +24730,7 @@ mod security_tests {
             chapter_href: "OEBPS/text/c.xhtml",
             base: Some(&outside),
         };
-        let handle = decode_inline_svg(markup.as_bytes(), None, &source).unwrap();
+        let handle = decode_inline_svg(markup.as_bytes(), None, &source, None).unwrap();
         assert_eq!(pixel(&handle.decode().unwrap(), 8, 8)[3], 0);
     }
 

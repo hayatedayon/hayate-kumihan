@@ -567,6 +567,7 @@ fn svg_copies_the_one_mincho_of_the_body_on_every_os() {
                     0,
                     Some(&svg),
                     None,
+                    None,
                 )
                 .ok()
                 .and_then(|svg| svg.render(None))

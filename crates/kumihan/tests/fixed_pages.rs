@@ -406,6 +406,27 @@ fn an_svg_of_images_keeps_the_original_images() {
     );
 }
 
+/// 章の `<base href>` があっても、SVG の中の画像は土台から引いて、本の中の名前で置く。
+#[cfg(feature = "svg")]
+#[test]
+fn an_svg_of_images_is_opened_from_the_base_of_the_chapter() {
+    // `../q.png` は章の場所からでは本の外になり、土台の `sub/` からたどると引ける。
+    let body = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 1200" width="800" height="1200"><image width="800" height="600" href="../q.png"/></svg>"#;
+    // 本文の字があるので、画像だけのページではなく、字を組むページになる。
+    let body = format!("{body}<p>あ</p>");
+    let layout = typeset(r#"<base href="sub/"/><style>body{margin:0}</style>"#, &body);
+    let placed: Vec<_> = layout
+        .page
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Image(i) => Some((i.href(), i.image().width())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(placed, [(Some("q.png"), 800)]);
+}
+
 /// 紙のページにも行がある。行の箱は CSS の line-height の高さで隙間なく並び、キャレットは
 /// 字のマスの端に立つ。
 #[test]

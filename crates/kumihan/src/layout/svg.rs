@@ -81,6 +81,7 @@ pub(super) fn open_svg(
     _copied: usize,
     _svg_fonts: Option<&Arc<SvgFontDb>>,
     _book_images: Option<&SvgBookImages<'_>>,
+    _pictures: Option<&mut Option<Vec<SvgPicture>>>,
 ) -> Result<SvgImage, Refused> {
     Err(Refused::Unreadable)
 }
@@ -236,6 +237,8 @@ pub(super) fn open_svg(
     copied: usize,
     svg_fonts: Option<&Arc<SvgFontDb>>,
     book_images: Option<&SvgBookImages<'_>>,
+    // 画像を置くだけの SVG なら、画像ごとの位置と中身を入れる（[`pictures_of`]）。
+    pictures: Option<&mut Option<Vec<SvgPicture>>>,
 ) -> Result<SvgImage, Refused> {
     // SVGZ is gzip-compressed SVG; expand bounded, then treat
     // as SVG. The cap is on the expanded size, so a zip bomb
@@ -251,7 +254,7 @@ pub(super) fn open_svg(
             return Err(Refused::OverLimit);
         }
         let length = expanded.len();
-        return open_svg(&expanded.into(), length, svg_fonts, book_images);
+        return open_svg(&expanded.into(), length, svg_fonts, book_images, pictures);
     }
     // XML の最初の要素が `svg` のものだけを SVG にする（中に `<svg` の字があるだけの
     // ラスタ画像などは、上限より先に外す）。
@@ -299,6 +302,13 @@ pub(super) fn open_svg(
     let (mut tree, resolved, refused_image, refused_names) =
         parse_svg(&document, fonts, recording.as_ref(), true, &turned)
             .ok_or(Refused::Unreadable)?;
+    // 画像を引いて解析した木から拾う。下で画像を引かずに解析し直すと、画像は木に残らない。
+    if let Some(pictures) = pictures.filter(|_| !svg_has_text(bytes)) {
+        let taken = taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *pictures = pictures_of(&tree, &taken, &turned.list());
+    }
     let draw_images =
         resolved == 0 || svg_raster_bytes(&tree).is_some_and(|bytes| bytes <= MAX_IMAGE_ALLOC);
     // 画像を引かない解析では、引けた画像もすべて描かない。
@@ -605,6 +615,14 @@ impl Turned {
         }
     }
 
+    /// ここまでに向けた画像の控え。
+    fn list(&self) -> Vec<(ImageId, Arc<Vec<u8>>)> {
+        self.list
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// `bytes` を向けた PNG。向きが無ければ `None`。
     fn png(&self, bytes: &[u8]) -> Option<Arc<Vec<u8>>> {
         let mut list = self
@@ -635,7 +653,7 @@ impl Turned {
 
 /// SVG の中の画像 1 つ。`frac` は SVG の大きさに対する位置と大きさ（x・y・幅・高さ）。
 #[cfg(feature = "svg")]
-pub(super) struct SvgPicture {
+pub(crate) struct SvgPicture {
     pub(super) frac: [f32; 4],
     /// 本の中の画像の名前。`data:` の画像は `None`。
     pub(super) href: Option<String>,
@@ -643,12 +661,18 @@ pub(super) struct SvgPicture {
     pub(super) bytes: Arc<Vec<u8>>,
 }
 
-/// 画像を置くだけの SVG なら、画像ごとの位置と中身。図形・字・`clip-path`・マスク・フィルタ・
-/// 透明度・回転やゆがみがあれば `None`（絵 1 枚に描く）。
+/// `svg` の機能が無ければ、開く SVG も無い。
+#[cfg(not(feature = "svg"))]
+pub(crate) enum SvgPicture {}
+
+/// 画像を置くだけの SVG の木なら、画像ごとの位置と中身。図形・`clip-path`・マスク・フィルタ・
+/// 透明度・回転やゆがみがあれば `None`（絵 1 枚に描く）。字のある SVG は呼ぶ側が外す。
+/// `taken` は木の解析が引いた本の画像、`turned` は向きを直した画像。
 #[cfg(feature = "svg")]
-pub(super) fn svg_pictures(
-    bytes: &[u8],
-    book_images: &SvgBookImages<'_>,
+fn pictures_of(
+    tree: &resvg::usvg::Tree,
+    taken: &[(String, Arc<[u8]>)],
+    turned: &[(ImageId, Arc<Vec<u8>>)],
 ) -> Option<Vec<SvgPicture>> {
     fn walk(
         group: &resvg::usvg::Group,
@@ -692,36 +716,8 @@ pub(super) fn svg_pictures(
         Some(())
     }
 
-    if bytes.len() > MAX_SVG_BYTES || svg_has_text(bytes) {
-        return None;
-    }
-    // 引いた画像の名前と中身を控え、木の中の画像を中身で照らして名前を付ける。
-    let taken = std::sync::Mutex::new(Vec::<(String, Arc<[u8]>)>::new());
-    let take = |name: &str| {
-        let bytes = (book_images.images)(name)?;
-        let mut taken = taken
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SVG を開く本体と同じく、同じ名前は 1 度、16 個まで控える。
-        if taken.len() < MAX_SVG_BOOK_IMAGES && !taken.iter().any(|(n, _)| n == name) {
-            taken.push((name.to_string(), Arc::clone(&bytes)));
-        }
-        Some(bytes)
-    };
-    let recording = SvgBookImages {
-        images: &take,
-        chapter_href: book_images.chapter_href,
-        base: book_images.base,
-    };
-    let turned = Turned::new(Vec::new(), true);
-    let document = super::svg_expand::read(bytes).ok()?;
-    let (tree, ..) = parse_svg(&document, None, Some(&recording), true, &turned)?;
     let mut found = Vec::new();
     walk(tree.root(), 0, &mut found)?;
-    let taken = taken
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let turned = turned.into_list();
     // 向きを直した画像を照らす指紋は、控えの 1 つにつき 1 度だけ求める。
     let ids: Vec<ImageId> = if turned.is_empty() {
         Vec::new()

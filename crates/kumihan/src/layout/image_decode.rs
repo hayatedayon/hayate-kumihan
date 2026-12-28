@@ -1,6 +1,6 @@
 //! 画像の復号と、復号した画素の合計の上限（章ごと・組版 1 回ごと）。
 
-use super::svg::{open_svg, Refused, SvgBookImages, SvgFontDb};
+use super::svg::{open_svg, Refused, SvgBookImages, SvgFontDb, SvgPicture};
 use crate::display::{DecodedImage, ImageHandle, ImageId};
 use std::sync::Arc;
 
@@ -26,7 +26,7 @@ pub(crate) fn image_handle(
     from_image: bool,
     svg_fonts: Option<&Arc<SvgFontDb>>,
 ) -> Result<ImageHandle, Refused> {
-    match open_svg(&bytes, 0, svg_fonts, None) {
+    match open_svg(&bytes, 0, svg_fonts, None, None) {
         Ok(svg) => Ok(ImageHandle::svg(ImageId::of_bytes(&bytes), svg, href)),
         Err(Refused::OverLimit) => Err(Refused::OverLimit),
         Err(Refused::Unreadable) => {
@@ -52,9 +52,16 @@ pub(crate) fn decode_inline_svg(
     markup: impl Into<Arc<[u8]>>,
     svg_fonts: Option<&Arc<SvgFontDb>>,
     book_images: &SvgBookImages<'_>,
+    pictures: Option<&mut Option<Vec<SvgPicture>>>,
 ) -> Result<ImageHandle, Refused> {
     let markup = markup.into();
-    let svg = open_svg(&markup, markup.len(), svg_fonts, Some(book_images))?;
+    let svg = open_svg(
+        &markup,
+        markup.len(),
+        svg_fonts,
+        Some(book_images),
+        pictures,
+    )?;
     Ok(ImageHandle::svg(ImageId::of_bytes(&markup), svg, None))
 }
 
@@ -63,7 +70,7 @@ pub(crate) fn decode_pixels(
     bytes: &[u8],
     svg_fonts: Option<&Arc<SvgFontDb>>,
 ) -> crate::Result<Arc<DecodedImage>> {
-    match open_svg(&bytes.into(), 0, svg_fonts, None) {
+    match open_svg(&bytes.into(), 0, svg_fonts, None, None) {
         Ok(svg) => svg
             .render(None)
             .ok_or_else(|| crate::Error::new(crate::ErrorKind::Corrupt, "the SVG cannot be drawn")),
