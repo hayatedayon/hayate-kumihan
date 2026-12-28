@@ -589,6 +589,13 @@ impl Patterns {
         }
     }
 
+    /// `word` に切れ目が見つかりうるか。型の字に無い字を含む語は切らないので、型が ASCII だけなら、
+    /// ASCII の英字の無い語は、辞書を引くまでもない。
+    pub(crate) fn may_split(&self, word: &[char]) -> bool {
+        self.alphabet.last().is_some_and(|c| !c.is_ascii())
+            || word.iter().any(char::is_ascii_alphabetic)
+    }
+
     /// 型（空白で区切った `.hy1p2h3` の並び）と、例外の語（`as-so-ciate` の形）から作る。
     /// どちらも `%` から行の終わりまでは注として読み飛ばす。`-` を持つ型は読み飛ばし、
     /// TeX の古い字の書き方（`^^e9` など）は読まずに誤り（[`ErrorKind::InvalidInput`]）にする。
@@ -1152,5 +1159,15 @@ mod tests {
         let patterns = Patterns::from_tex("a1b % c1d\n\te1f", "g-h % i-j").unwrap();
         assert_eq!(split(&patterns, "zzabzz"), "zzabzz");
         assert_eq!(*patterns.alphabet, ['a', 'b', 'e', 'f', 'g', 'h']);
+    }
+
+    #[test]
+    fn a_word_outside_the_pattern_letters_is_not_looked_up() {
+        let chars = |word: &str| word.chars().collect::<Vec<_>>();
+        let latin = Patterns::from_tex(".a1b .c1d", "").unwrap();
+        assert!(latin.may_split(&chars("мир-abc")));
+        assert!(!latin.may_split(&chars("мир")));
+        let cyrillic = Patterns::from_tex(".м1и1р", "").unwrap();
+        assert!(cyrillic.may_split(&chars("мир")));
     }
 }

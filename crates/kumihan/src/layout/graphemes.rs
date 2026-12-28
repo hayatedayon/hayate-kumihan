@@ -52,8 +52,31 @@ impl DisplayChars {
 
 /// 前の字と 1 つのまとまりになり得る字があるか。仮名と漢字と ASCII だけの文は、調べない。
 fn may_combine(text: &str) -> bool {
-    text.chars().any(combines)
+    let bytes = text.as_bytes();
+    // 先頭のバイトだけで、まとまりを作る字が無いと分かる字は、字にほどかずに読み飛ばす。
+    bytes.iter().enumerate().any(|(at, &byte)| {
+        !PLAIN_LEAD[usize::from(byte)] && text[at..].chars().next().is_some_and(combines)
+    })
 }
+
+/// このバイトで始まる UTF-8 の字には、[`combines`] が真になる字が無い（続きのバイトも含む）。
+const PLAIN_LEAD: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut byte = 0;
+    while byte < table.len() {
+        table[byte] = matches!(
+            byte,
+            // ASCII と続きのバイト、U+02FF まで
+            0x00..=0xcb
+            // U+0380〜047F と U+04C0〜057F（ギリシャとキリル）
+            | 0xce..=0xd1 | 0xd3..=0xd5
+            // U+5000〜9FFF（漢字）と U+B000〜CFFF（ハングルの音節）
+            | 0xe5..=0xe9 | 0xeb | 0xec
+        );
+        byte += 1;
+    }
+    table
+};
 
 /// 前の字（絵文字の旗は後の字も）と 1 つのまとまりになり得る字か。`unicode-segmentation` の表の
 /// うち、結合記号（General_Category の M）と、まとまりを作るほかの字を挙げる。キリル文字や
@@ -187,6 +210,19 @@ impl DisplayGraphemes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 読み飛ばす先頭のバイトの字は、どれもまとまりを作らない。
+    #[test]
+    fn a_skipped_lead_byte_has_no_character_that_joins() {
+        for c in (0..=0x10ffff).filter_map(char::from_u32) {
+            let lead = c.encode_utf8(&mut [0; 4]).as_bytes()[0];
+            assert!(
+                !PLAIN_LEAD[usize::from(lead)] || !combines(c),
+                "U+{:04X}",
+                u32::from(c)
+            );
+        }
+    }
 
     /// どの字も、まとまりになる相手と並べると [`may_combine`] が見つける。
     #[test]

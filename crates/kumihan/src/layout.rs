@@ -3242,29 +3242,54 @@ fn keep_within(items: &mut [Item], start: usize, end: usize) {
 /// ので、ここで圏点に書いておく（装飾は区間で分け合っているので、ほかの字では書き換えない）。
 fn settle_ranges(items: &mut [Item]) {
     let mut cluster: Option<(u32, u16)> = None;
-    let mut run = 0;
-    for item in items {
+    // 離さない印の付いた字形があるときだけ、まとまりの長さを数える。
+    let mut held = false;
+    for item in items.iter_mut() {
         // 式の代わりに置く本文の字は、式の字形と同じ所に置くもう 1 つの並び。式の手前の
         // まとまりから続けて決め、式の字形とはつなげない。
         if let Item::Math { glyphs, extra, .. } = item {
             let mut before = cluster;
             for item in &mut extra.fallback {
-                item.for_each_glyph_mut(|g| settle_range(&mut before, g));
-                item.for_each_glyph_mut(|g| limit_cluster(&mut run, g));
+                item.for_each_glyph_mut(|g| {
+                    settle_range(&mut before, g);
+                    held |= g.flags.held();
+                });
             }
             // ページを分けない式の字形は、どれも式の全体を指したままにする。
             if !extra.whole_page {
                 for (glyph, ..) in glyphs {
                     settle_range(&mut cluster, glyph);
-                    limit_cluster(&mut run, glyph);
+                    held |= glyph.flags.held();
                 }
             }
             continue;
         }
         item.for_each_glyph_mut(|g| {
             settle_range(&mut cluster, g);
-            limit_cluster(&mut run, g);
+            held |= g.flags.held();
         });
+    }
+    if held {
+        limit_clusters(items);
+    }
+}
+
+/// [`limit_cluster`] を、[`settle_ranges`] と同じ順に全部の字形へ当てる。
+fn limit_clusters(items: &mut [Item]) {
+    let mut run = 0;
+    for item in items {
+        if let Item::Math { glyphs, extra, .. } = item {
+            for item in &mut extra.fallback {
+                item.for_each_glyph_mut(|g| limit_cluster(&mut run, g));
+            }
+            if !extra.whole_page {
+                for (glyph, ..) in glyphs {
+                    limit_cluster(&mut run, glyph);
+                }
+            }
+            continue;
+        }
+        item.for_each_glyph_mut(|g| limit_cluster(&mut run, g));
     }
 }
 
@@ -4026,7 +4051,7 @@ fn split_candidate(
         return None;
     }
     let lang = style.shape.word_lang.or(shaper.word_lang())?;
-    shaper.dictionaries().of(lang)?;
+    let patterns = shaper.dictionaries().of(lang)?;
     // 短い語は、字形の範囲を調べる前にやめる。
     if word.iter().map(|g| usize::from(g.char_len)).sum::<usize>()
         < style.shape.hyphenate_limit_chars.0
@@ -4042,7 +4067,10 @@ fn split_candidate(
     if (source.soft_before && start == 0) || (source.soft_after && end == source.len) {
         return None;
     }
-    source.chars().get(start..end)?;
+    let chars = source.chars().get(start..end)?;
+    if !patterns.may_split(chars) {
+        return None;
+    }
     Some((lang, start..end))
 }
 
