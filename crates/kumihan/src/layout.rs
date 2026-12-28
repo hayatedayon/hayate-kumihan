@@ -24189,12 +24189,16 @@ mod flow_advance_tests {
     #[test]
     fn advance_stays_stopped_after_the_first_page() {
         let columns = format!("<div>{}</div>", paragraphs(20));
-        // 表は 1 区間で全部のページを作る（呼ぶ側が最初のページだけを使う）。段組みは 1 ページで止まる。
-        for (body, css, one_page) in [(long_table(), "", false), (columns, COLUMNS, true)] {
+        let lined = "td { border: 1px solid }";
+        for (body, css) in [(long_table(), lined), (columns, COLUMNS)] {
             let laid = lay(&body, css, true, usize::MAX);
             check_ends(&laid);
-            assert_eq!(laid.outcome.pages.len() == 1, one_page);
+            assert_eq!(laid.outcome.pages.len(), 1);
             assert_eq!(laid.outcome.cut, None);
+            // 途中で止めても、最初のページは全部を組んだときと同じ。
+            let all = lay(&body, css, false, usize::MAX);
+            let shown = |laid: &Laid| format!("{:?}", laid.outcome.pages[0].items);
+            assert_eq!(shown(&laid), shown(&all), "{css}");
         }
     }
 
