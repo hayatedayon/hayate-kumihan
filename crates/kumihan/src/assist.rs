@@ -3,7 +3,7 @@
 //! planning.
 
 mod tree;
-pub(crate) use tree::tree_for_screen;
+pub(crate) use tree::{svg_name, tree_for_screen};
 
 #[cfg(test)]
 pub(crate) use tree::accessibility_tree;

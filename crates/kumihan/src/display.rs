@@ -3819,7 +3819,9 @@ impl ImagePlacement {
     pub fn href(&self) -> Option<&str> {
         self.meta.as_deref().and_then(|m| m.href.as_deref())
     }
-    /// `alt` text as written (empty when absent).
+    /// The text that stands for the image: the `alt` of an `img` as written, or,
+    /// for SVG written in the chapter, the name it has in the accessibility tree
+    /// (`aria-label`, else its `title`, else its text). Empty when absent.
     pub fn alt(&self) -> &str {
         self.meta.as_deref().map_or("", |m| &m.alt)
     }

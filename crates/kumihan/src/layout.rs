@@ -14,6 +14,7 @@
 //! - `text-align` start/end/center/justify applies per block.
 
 use crate::anchor_table::{AnchorTable, Anchors};
+use crate::assist::svg_name;
 use crate::book::{Book, ImageProblem, ReadNotes};
 use crate::chapter_fonts::FontTable;
 use crate::color::Color;
@@ -34,8 +35,8 @@ use crate::display::{
 };
 use crate::fonts::{FontId, FontSystem, FontWeight, GlyphFlags};
 use crate::html::{
-    is_dropped_from_plain, next_hints, ws_carry_update, Block, ElemId, ElemRef, ElemTable, Inline,
-    Look, RubyMark,
+    attributes, is_dropped_from_plain, next_hints, ws_carry_update, Block, ElemId, ElemRef,
+    ElemTable, Inline, Look, RubyMark,
 };
 use crate::location::{CharOffset, TextRange};
 use crate::sheet_cache::{CssText, SheetCache, Source};
@@ -82,6 +83,8 @@ mod image_decode;
 mod image_margin_tests;
 #[cfg(test)]
 mod inline_margin_tests;
+#[cfg(all(test, feature = "svg"))]
+mod inline_svg_tests;
 #[cfg(test)]
 mod latin_body_tests;
 #[cfg(test)]
@@ -6230,12 +6233,18 @@ impl Generator<'_, '_, '_> {
         alt: String,
         link: Option<&str>,
     ) -> Item {
-        let (width, height, rise) = small_inline_image(&image, style, self.vertical, self.line)
-            .unwrap_or_else(|| {
-                let (w, h) = (image.width().max(1) as f32, image.height().max(1) as f32);
-                let scale = style.font_size / w.max(h);
-                (w * scale, h * scale, style.baseline_shift * style.font_size)
-            });
+        let (width, height, rise) = small_inline_image(
+            &image,
+            style,
+            (style.width, style.height),
+            self.vertical,
+            self.line,
+        )
+        .unwrap_or_else(|| {
+            let (w, h) = (image.width().max(1) as f32, image.height().max(1) as f32);
+            let scale = style.font_size / w.max(h);
+            (w * scale, h * scale, style.baseline_shift * style.font_size)
+        });
         let (advance, cross) = if self.vertical {
             (height, width)
         } else {
@@ -6933,6 +6942,8 @@ struct ImageCache<'a> {
     /// 紙の版面で、画像を置くだけの SVG。組んだ後に、絵 1 枚を元の画像の並びに替える。
     #[cfg(feature = "svg")]
     opened: Vec<(crate::ImageId, Vec<SvgPicture>)>,
+    /// 本文の `svg` の中の字から作った代わりの文。鍵は `found` と同じ。
+    names: HashMap<String, String>,
     reads: &'a std::cell::RefCell<ReadNotes>,
     shared: &'a RunShared,
 }
@@ -6943,6 +6954,7 @@ impl<'a> ImageCache<'a> {
             found: HashMap::new(),
             #[cfg(feature = "svg")]
             opened: Vec::new(),
+            names: HashMap::new(),
             reads,
             shared,
         }
@@ -8303,12 +8315,169 @@ struct LineExtent {
     length: f32,
 }
 
+/// 根の `svg` の始まりのタグ（`>` の手前まで）。引用符の中の `>` は終わりにしない。
+fn svg_root_tag(markup: &str) -> &str {
+    let mut quote = None;
+    let end = markup.char_indices().find(|&(_, c)| match quote {
+        Some(q) => {
+            if c == q {
+                quote = None;
+            }
+            false
+        }
+        None => {
+            if c == '"' || c == '\'' {
+                quote = Some(c);
+            }
+            c == '>'
+        }
+    });
+    &markup[..end.map_or(markup.len(), |(at, _)| at)]
+}
+
+/// 根の `svg` のタグに `viewBox`・`width`・`height` のどれも無いか。名前は、絵を解く側と同じく
+/// 大文字と小文字を区別する。
+fn svg_has_no_size(markup: &str) -> bool {
+    ["viewBox", "width", "height"]
+        .iter()
+        .all(|name| svg_root_attr(svg_root_tag(markup), name).is_none())
+}
+
+/// 根のタグの、値のある最初の `name` の属性。値は、実体参照を戻さない元の字。
+fn svg_root_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    attributes(tag)
+        .find(|a| a.usable && a.name == name)
+        .map(|a| a.value)
+}
+
+/// `svg` の根の `width`・`height` の値の数と単位。
+fn svg_length(value: &str) -> Option<(f32, &str)> {
+    let value = value.trim();
+    let unit = value
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '+' | '-')))
+        .unwrap_or(value.len());
+    let number: f32 = value[..unit].parse().ok()?;
+    (number.is_finite() && number > 0.0).then_some((number, &value[unit..]))
+}
+
+/// 根の `width` が `%` なら、その割合。
+fn svg_percent_width(markup: &str) -> Option<f32> {
+    let width = svg_root_attr(svg_root_tag(markup), "width")?;
+    svg_length(width)
+        .filter(|&(_, unit)| unit == "%")
+        .map(|(number, _)| number / 100.0)
+}
+
+/// 本文に直接書いた `svg` が、本文の要素から継ぐ値。
+#[derive(Clone, Copy)]
+struct SvgContext<'a> {
+    /// 要素の字の大きさ。
+    font: f32,
+    /// 章を解く文脈（`rem` と、大きさの語の基準）。
+    resolve: &'a ResolveContext<'a>,
+}
+
+/// 本文に直接書いた `svg` を、本文の字を継いで解けるように書き直す。
+///
+/// ブラウザでは、本文の `svg` は CSS で字の大きさを要素から継ぐ。絵を解く側（usvg）は本文を
+/// 知らないので、根に指定の無いものを根の属性として足す。字の大きさは、指定が無ければいつも足す。
+/// 根の `font-size` が `em`・`%`・`larger` のように相手のある大きさなら、要素の字を親として CSS と
+/// 同じ決まりで px に直す。`style` に字の大きさがあるときは、CSS が解いた値を後ろに足して勝たせる。usvg は `rem` を読まないので、根の
+/// `width`・`height` の `em`・`ex`・`rem` も px に直す（中の図形の `rem` は直さない）。直すものが
+/// 無ければ借りる。
+fn sized_svg<'a>(markup: &'a str, cx: SvgContext<'_>) -> Cow<'a, str> {
+    let tag = svg_root_tag(markup);
+    let Some(name_end) = tag
+        .strip_prefix('<')
+        .and_then(|t| t.find(|c: char| c.is_ascii_whitespace() || c == '/'))
+        .map(|at| at + 1)
+    else {
+        return Cow::Borrowed(markup);
+    };
+    // 値の場所は、`markup` の中の位置で持つ。
+    let span = |value: &str| {
+        let at = value.as_ptr() as usize - markup.as_ptr() as usize;
+        at..at + value.len()
+    };
+    let style = svg_root_attr(tag, "style");
+    let styled_size = style.is_some_and(|v| v.contains("font-size") || v.contains("font:"));
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    let relative = |value: &str, parent: f32| {
+        let (number, unit) = svg_length(value)?;
+        let px = match unit {
+            "em" => number * parent,
+            "ex" => number * parent * 0.5,
+            "rem" => number * cx.resolve.rem_font_size,
+            "%" => number / 100.0 * parent,
+            _ => return None,
+        };
+        (px.is_finite() && px > 0.0).then_some(px)
+    };
+    // 根の字の大きさ。根の `width`・`height` の `em` はこれで解く。
+    let mut own = cx.font;
+    let mut added = String::new();
+    if let Some(value) = style.filter(|_| styled_size) {
+        let end = span(value).end;
+        edits.push((end..end, format!(";font-size:{}px", cx.font)));
+    } else if let Some(value) = svg_root_attr(tag, "font-size") {
+        match svg_length(value) {
+            // 絶対の長さは絵の側の単位なので、書き直さない（`pt` は usvg と同じ 96 dpi）。
+            Some((number, "" | "px")) => own = number,
+            Some((number, "pt")) => own = number * 4.0 / 3.0,
+            Some((_, "in" | "cm" | "mm" | "pc" | "q" | "Q")) => {}
+            _ => {
+                let px = match value.trim() {
+                    "inherit" | "unset" => Some(cx.font),
+                    other => crate::css::parse_font_size(other, cx.font, cx.resolve),
+                };
+                if let Some(px) = px.filter(|px| px.is_finite() && *px > 0.0) {
+                    own = px;
+                    edits.push((span(value), px.to_string()));
+                }
+            }
+        }
+    } else {
+        added = format!(" font-size=\"{}\"", cx.font);
+    }
+    for name in ["width", "height"] {
+        let Some(value) = svg_root_attr(tag, name) else {
+            continue;
+        };
+        // `%` は、行の中では行の長さに、塊では絵の側の決まりに任せる。
+        if value.trim_end().ends_with('%') {
+            continue;
+        }
+        if let Some(px) = relative(value, own) {
+            edits.push((span(value), px.to_string()));
+        }
+    }
+    if !added.is_empty() {
+        edits.push((name_end..name_end, added));
+    }
+    if edits.is_empty() {
+        return Cow::Borrowed(markup);
+    }
+    edits.sort_by_key(|(range, _)| range.start);
+    let grown: usize = edits.iter().map(|(_, text)| text.len()).sum();
+    let mut out = String::with_capacity(markup.len() + grown);
+    let mut at = 0;
+    for (range, text) in edits {
+        out.push_str(&markup[at..range.start]);
+        out.push_str(&text);
+        at = range.end;
+    }
+    out.push_str(&markup[at..]);
+    Cow::Owned(out)
+}
+
 /// The size an `<img>` takes when it sits in the line of text, or `None` when it keeps its own
 /// block: with an effect that needs its own box (`object-fit`, a transform, a shadow, ...), or too big
 /// for a line. The size is the CSS size, else the intrinsic size scaled to the one CSS length.
 fn small_inline_image(
     image: &ImageHandle,
     style: &ComputedStyle,
+    // 指定された幅と高さ。
+    size: (Option<f32>, Option<f32>),
     vertical: bool,
     line: LineExtent,
 ) -> Option<(f32, f32, f32)> {
@@ -8329,7 +8498,7 @@ fn small_inline_image(
     if iw < 1.0 || ih < 1.0 {
         return None;
     }
-    let (w, h) = match (style.width, style.height) {
+    let (w, h) = match size {
         (Some(w), Some(h)) => (w, h),
         (Some(w), None) => (w, ih * w / iw),
         (None, Some(h)) => (iw * h / ih, h),
@@ -8349,6 +8518,7 @@ fn small_inline_image(
 fn cell_image(
     image: &ImageHandle,
     style: &ComputedStyle,
+    size: (Option<f32>, Option<f32>),
     vertical: bool,
     length: f32,
     across: f32,
@@ -8356,6 +8526,7 @@ fn cell_image(
     let (w, h, rise) = small_inline_image(
         image,
         style,
+        size,
         vertical,
         LineExtent {
             pitch: f32::INFINITY,
@@ -11318,6 +11489,7 @@ fn chapter_segments(
                             ctx,
                             ..
                         } => (src, *outside, deferred.as_deref(), alt.clone(), ctx),
+                        // `svg` の代わりの文は、置くときに作る。
                         Inline::Svg { markup, ctx, .. } => {
                             (markup, false, None, String::new(), ctx)
                         }
@@ -11333,6 +11505,18 @@ fn chapter_segments(
                         None => (src, outside),
                     };
                     let chapter_href = book.chapter(chapter).map(|c| c.href()).unwrap_or_default();
+                    // 本文の `svg` は要素の字を継ぐので、覚えの鍵は元の字と継ぐ値で作る。
+                    let inherited = is_svg_markup.then(|| {
+                        let style = resolve_cached(
+                            &mut style_cache,
+                            elems,
+                            css,
+                            resolve_ctx,
+                            &root_default,
+                            ctx.elem,
+                        );
+                        style.font_size
+                    });
                     let from_image = !resolve_cached(
                         &mut style_cache,
                         elems,
@@ -11349,6 +11533,10 @@ fn chapter_segments(
                         // 中の `<image>` の参照は章の場所が基準なので、章の名前もキーに入れる。
                         chapter_href.hash(&mut hasher);
                         src.hash(&mut hasher);
+                        if let Some(font) = inherited {
+                            font.to_bits().hash(&mut hasher);
+                            resolve_ctx.rem_font_size.to_bits().hash(&mut hasher);
+                        }
                         format!("inline-svg:{:x}", hasher.finish())
                     } else if outside {
                         // 同じ文字列の本の中の名前と、覚えを分ける。
@@ -11359,6 +11547,16 @@ fn chapter_segments(
                         format!("\0{src}")
                     };
                     if !image_cache.found.contains_key(&cache_key) {
+                        let written = inherited.map(|font| {
+                            sized_svg(
+                                src,
+                                SvgContext {
+                                    font,
+                                    resolve: resolve_ctx,
+                                },
+                            )
+                        });
+                        let src: &str = written.as_deref().unwrap_or(src);
                         let stored = if is_svg_markup {
                             None
                         } else {
@@ -11493,9 +11691,50 @@ fn chapter_segments(
                         } else {
                             block_style.float
                         };
-                        let fits = !is_svg_markup && float == Float::None;
+                        let fits = float == Float::None;
+                        // 代わりの文は、読み上げの木の名前と同じ。中の字から作る名前は、同じ絵で
+                        // 1 度だけ作る。
+                        let alt = match inline {
+                            Inline::Svg { markup, .. } => {
+                                match elems.get(ctx.elem).attr("aria-label") {
+                                    Some(label) => svg_name(Some(label), markup)
+                                        .map(String::from)
+                                        .unwrap_or_default(),
+                                    None => image_cache
+                                        .names
+                                        .entry(cache_key)
+                                        .or_insert_with(|| {
+                                            svg_name(None, markup)
+                                                .map(String::from)
+                                                .unwrap_or_default()
+                                        })
+                                        .clone(),
+                                }
+                            }
+                            _ => alt,
+                        };
+                        // 字のある段落の中の、大きさの指定の無い `svg` は、行と欄で同じ大きさにする。
+                        let mut size = (img_style.width, img_style.height);
+                        if is_svg_markup && block_has_text && size == (None, None) {
+                            // 大きさの決まらない絵は、行を分けないように、行の太さの向きを字の大きさに
+                            // する。もう片方は絵の比で決まる。`%` の幅は行の長さに対する割合で、縦組みは
+                            // ページの内容の幅に対する割合。
+                            if svg_has_no_size(src) {
+                                let font = Some(img_style.font_size);
+                                size = match vertical {
+                                    true => (font, None),
+                                    false => (None, font),
+                                };
+                            } else if let Some(part) = svg_percent_width(src) {
+                                let width = match vertical {
+                                    true => geometry.content_width(),
+                                    false => line.length,
+                                };
+                                size.0 = Some(width * part);
+                            }
+                        }
                         let in_line = (block_has_text && fits)
-                            .then(|| small_inline_image(&img, &img_style, vertical, line))
+                            .then(|| small_inline_image(&img, &img_style, size, vertical, line))
                             .flatten()
                             .or_else(|| {
                                 (in_row && fits)
@@ -11504,7 +11743,14 @@ fn chapter_segments(
                                             true => geometry.content_width(),
                                             false => geometry.content_height(),
                                         };
-                                        cell_image(&img, &img_style, vertical, line.length, across)
+                                        cell_image(
+                                            &img,
+                                            &img_style,
+                                            size,
+                                            vertical,
+                                            line.length,
+                                            across,
+                                        )
                                     })
                                     .flatten()
                             });
@@ -11518,7 +11764,7 @@ fn chapter_segments(
                                 hidden: img_style.visibility_hidden,
                                 lift: Some(rise),
                                 meta: Some(Box::new(ImageMeta {
-                                    href: Some(src.clone()),
+                                    href: (!is_svg_markup).then(|| src.clone()),
                                     alt,
                                     crop: None,
                                     link: ctx

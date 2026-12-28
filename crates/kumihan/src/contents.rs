@@ -7,6 +7,7 @@
 //! so hosts can populate sidebars and menus before (or without) laying the
 //! book out.
 
+use crate::assist::svg_name;
 use crate::book::{Book, PageProgressionDirection, TocEntry};
 use crate::html::parse_chapter_without_relations;
 use crate::html::{is_blank_line_block, ElemId, Inline};
@@ -464,8 +465,9 @@ pub struct ChapterImage {
     pub at: BookPosition,
     /// Where the image comes from.
     pub source: ImageSource,
-    /// `alt` text as written (empty when absent — itself an
-    /// accessibility signal hosts may surface).
+    /// The `alt` of an `img` as written, or the name of SVG written in the
+    /// chapter, as [`ImagePlacement::alt`](crate::ImagePlacement::alt) gives it
+    /// (empty when absent — itself an accessibility signal hosts may surface).
     pub alt: String,
     /// この章の画像と `<svg>` の中で何番目か。中身を引くときに使う。
     nth: usize,
@@ -474,7 +476,9 @@ pub struct ChapterImage {
 impl ChapterImage {
     /// The bytes of the image, as `book` has them: the file of
     /// [`ImageSource::Book`], the decoded content of a `data:` URL, or the
-    /// markup of an SVG written in the chapter. `book` must be the one the
+    /// markup of an SVG written in the chapter, as the book has it (without
+    /// what layout adds from the text around it, such as the font size and the
+    /// color). `book` must be the one the
     /// list was made from. `None` for a URL outside the book, which is never
     /// fetched, and when there is nothing to read. The bytes may not be a
     /// usable image.
@@ -553,10 +557,17 @@ pub fn book_images(book: &Book) -> Vec<ChapterImage> {
                             alt: alt.clone(),
                             nth,
                         }),
-                        Inline::Svg { char_offset, .. } => out.push(ChapterImage {
+                        Inline::Svg {
+                            char_offset,
+                            markup,
+                            ctx,
+                        } => out.push(ChapterImage {
                             at: BookPosition::new(chapter_index, CharOffset::new(*char_offset)),
                             source: ImageSource::InlineSvg,
-                            alt: String::new(),
+                            // ページの絵の代わりの文と同じ。
+                            alt: svg_name(parsed.elems.get(ctx.elem).attr("aria-label"), markup)
+                                .map(String::from)
+                                .unwrap_or_default(),
                             nth,
                         }),
                         _ => {}

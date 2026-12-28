@@ -1082,6 +1082,11 @@ fn label_of(value: &str) -> Box<str> {
     }
 }
 
+/// 本文に直接書いた `svg` の名前。`aria-label`、無ければ中の字から作る。
+pub(crate) fn svg_name(aria_label: Option<&str>, markup: &str) -> Option<Box<str>> {
+    aria_label.map(label_of).or_else(|| svg_label(markup))
+}
+
 /// SVG の名前。`title` 要素、無ければ `text` 要素の中の字をつないだもの。
 fn svg_label(markup: &str) -> Option<Box<str>> {
     let (mut title, mut texts) = (String::new(), String::new());
@@ -1947,10 +1952,7 @@ impl Builder<'_> {
                 self.open_path(id, from);
                 let elem = self.tree.parsed.elems.get(id);
                 let rare = Rare {
-                    label: elem
-                        .attr("aria-label")
-                        .map(label_of)
-                        .or_else(|| svg_label(markup)),
+                    label: svg_name(elem.attr("aria-label"), markup),
                     elem: Some(id),
                     ..Rare::default()
                 };

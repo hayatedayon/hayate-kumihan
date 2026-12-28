@@ -8922,7 +8922,7 @@ fn is_font_size_keyword(v: &str) -> bool {
 
 /// `font-size` の値を px にする。`xx-small` から `xxx-large` は設定の字の大きさ（`medium`）に対する
 /// 割合で、親の大きさには掛けない。`larger`・`smaller` は親の 1.2 倍と 1/1.2 倍。
-fn parse_font_size(v: &str, parent_font: f32, ctx: &ResolveContext) -> Option<f32> {
+pub(crate) fn parse_font_size(v: &str, parent_font: f32, ctx: &ResolveContext) -> Option<f32> {
     let medium = ctx.root_font_size;
     match &*ascii_lower(v.trim()) {
         "xx-small" => Some(medium * 3.0 / 5.0),

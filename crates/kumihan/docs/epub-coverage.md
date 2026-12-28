@@ -61,7 +61,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | ルビ（rt/rp、左ルビ） | 対応済み | `rb`/`rtc`も処理（第2注釈は本文・検索を汚さない）。読みの側は `rt` の `ruby-position` で決め（`-webkit-ruby-position` の `before`・`after` も読む）、`inter-character` は `over` として扱う。`rp` は、指定があっても出さない。`ruby-overhang: none`は注釈を親文字幅へ圧縮。親文字より長い読みは隣のかなに掛けて組み、漢字と隣の読みには掛けず、行頭と行末では行の外の字にも掛けない。`rt`・`rp`・`rb`・`rtc` の閉じタグは省けて、`</ruby>` の無いルビは、次の塊が始まる所か、外側の要素を閉じる所で閉じる。ページの上の点から字を調べると、読みの上の点には、`rt` がいくつあっても `rt` ごとに分けず、その `ruby` の親文字の全体を返す |
 | 脚注（noteref/footnote/aside） | 対応済み | ポップアップ用本文取得 |
 | 画像（img/image、picture内img） | 対応済み | alt保持、拡大支援、float回り込み。文字のある段落の中の、floatのない1行に収まる画像は、行の中の字と字の間に置く。`srcset`（w/x記述子）と`picture/source`選択に対応。`data:` の URL で書いた画像も、本のファイルの画像と同じ形式で描く。`<img>` の `src` が `data:` の URL で、`data-src` が本の中の画像を指すときは、`data-src` の画像を描く。 |
-| インラインSVG・SVG内文字 | 対応済み | 入れ子含む。`<svg>` の中の `<image>` は、本の中の JPEG・PNG・GIF・WebP と `data:` の画像を描き、1 つの `<svg>` に 16 枚まで |
+| インラインSVG・SVG内文字 | 対応済み | 入れ子含む。`<svg>` の中の `<image>` は、本の中の JPEG・PNG・GIF・WebP と `data:` の画像を描き、1 つの `<svg>` に 16 枚まで。本文の行の中の小さい `<svg>` は `img` と同じく行に置き、大きさも `viewBox` も無いものは行の太さの向きを字の大きさにして比を保つ。ブラウザと同じく、絵の中の字の大きさは、指定が無ければ `svg` の要素の字の大きさになる（`img` や別のファイルの SVG は本文から継がない）。根の `font-size` の `em`・`%`・語と、根の `width`・`height` の `em`・`ex`・`rem` は本の字の大きさで解き、片方の長さだけなら `viewBox` の比を保つ。中の図形の `rem` は解かない。行の中の `%` の幅は、横組みでは行の長さに、縦組みではページの内容の幅に対する割合。代わりの文は `aria-label`、無ければ中の `title` か字（画像の一覧も同じ） |
 | MathML | 対応済み | 扱いの詳細は下の「MathML の対応」 |
 | figure/figcaption、details/summary | 対応済み | 浮かせていない画像は、継いだ `text-align` の `center`・`right`（`end`）で寄せる。`display: block` の画像は、行の向きの両端の `margin` が `auto` なら中央、始まりの側だけなら終わりの側へ寄せる。画像が占める高さは行の送りの整数倍に切り上げるので、説明との間が空く |
 | header/footer/main/nav/address等 | 対応済み | ブロックとして組版 |

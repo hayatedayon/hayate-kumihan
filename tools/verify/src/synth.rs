@@ -645,6 +645,24 @@ fn hidden_boxes() -> Book {
     )
 }
 
+/// 本文に直接書いた `svg`（行の中・塊）。置き場と代わりの文を見る。
+fn written_svg() -> Book {
+    let svg = |attrs: &str, content: &str| {
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\" width=\"1em\" height=\"1em\"{attrs}>{content}<circle cx=\"5\" cy=\"5\" r=\"4\"/></svg>"
+        )
+    };
+    boxed(
+        "p{margin:0}",
+        &format!(
+            "<p>行の中の{}絵と{}絵。</p><div>{}</div><p>後の文。</p>",
+            svg(" aria-label=\"図\"", ""),
+            svg("", "<title>絵</title>"),
+            svg("", ""),
+        ),
+    )
+}
+
 /// 箱の組の本の一覧。
 fn box_books() -> Vec<(&'static str, Book)> {
     vec![
@@ -682,6 +700,7 @@ fn box_books() -> Vec<(&'static str, Book)> {
         ("display-table-1", display_table()),
         ("avoid-wrap-1", avoid_wrapper()),
         ("hidden-1", hidden_boxes()),
+        ("svg-1", written_svg()),
     ]
 }
 
