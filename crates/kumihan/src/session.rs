@@ -2738,6 +2738,115 @@ mod tests {
         book.into_book()
     }
 
+    /// 組んだページと、その字の画像。
+    fn laid_and_drawn(engine: &Engine, book: &Book) -> (String, Vec<Vec<u8>>) {
+        let pages = engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&settings())
+            .unwrap()
+            .pages;
+        let images = pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(glyph) => engine
+                    .fonts()
+                    .glyph_image(glyph, 1.0)
+                    .unwrap()
+                    .map(|image| image.data().to_vec()),
+                _ => None,
+            })
+            .collect();
+        (format!("{pages:?}"), images)
+    }
+
+    /// リポジトリの字体だけを持つ本。システムの字体を使わないので、どの機械でも同じ結果になる。
+    fn release_book() -> (usize, Book) {
+        const SERIF: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
+        (
+            12,
+            many_chapters_with_font(12, "HayateTestSerif", SERIF.to_vec()),
+        )
+    }
+
+    fn release_engine(threads: usize) -> Engine {
+        Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(threads)
+            .build()
+    }
+
+    #[test]
+    fn releasing_memory_empties_the_caches_and_keeps_the_results() {
+        for threads in [1, 3] {
+            let engine = release_engine(threads);
+            let (_, book) = release_book();
+            // 本の字体は、開いている間は同じ番号で、覚えも残る。
+            let _open = engine.session(book.clone()).unwrap();
+            let before = laid_and_drawn(&engine, &book);
+            assert!(!before.1.is_empty());
+            let held = engine.stats();
+            assert!(held.glyph_cache_images > 0);
+            // 1 スレッドでは主の字体の仕組みが面を読み、並列では働き手が読んで休む。
+            if threads == 1 {
+                assert!(engine.fonts.lock().system.face_count() > 0);
+            } else {
+                assert!(held.layout_workers > 0);
+            }
+
+            engine.release_memory();
+            let held = engine.stats();
+            assert_eq!(
+                (
+                    held.glyph_cache_images,
+                    held.glyph_cache_bytes,
+                    held.layout_workers
+                ),
+                (0, 0, 0)
+            );
+            assert_eq!(engine.fonts.lock().system.face_count(), 0);
+            assert_eq!(laid_and_drawn(&engine, &book), before, "{threads} threads");
+        }
+    }
+
+    /// 組版の進みの知らせの中からも、ほかのスレッドが組んで描いている間も呼べる。
+    #[test]
+    fn releasing_memory_while_laying_out_and_drawing_is_safe() {
+        for threads in [1, 3] {
+            let engine = release_engine(threads);
+            let (chapters, book) = release_book();
+            let _open = engine.session(book.clone()).unwrap();
+            let want = laid_and_drawn(&engine, &book);
+            let mut released = 0;
+            let control = LayoutControl::new().on_progress(|_| {
+                engine.release_memory();
+                released += 1;
+            });
+            let pages = engine
+                .session(book.clone())
+                .unwrap()
+                .layout_with(&settings(), control)
+                .unwrap()
+                .pages;
+            assert_eq!(released, chapters, "{threads} threads");
+            assert_eq!(format!("{pages:?}"), want.0, "{threads} threads");
+
+            let done = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        engine.release_memory();
+                        std::thread::yield_now();
+                    }
+                });
+                let results: Vec<_> = (0..3).map(|_| laid_and_drawn(&engine, &book)).collect();
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+                assert!(results.iter().all(|got| *got == want), "{threads} threads");
+            });
+        }
+    }
+
     /// 章ごとに違う CSS を持つ、`count` 章の本。
     fn distinct_css_book(count: usize) -> Book {
         let mut book = BookParts::default();

@@ -189,6 +189,16 @@ impl FontSystem {
         self
     }
 
+    /// 読み込んだ面と、代わりの字体の並べ方を手放す。どちらも、次に使うときに作り直す。
+    /// 返り値は、手放した物を落とす所を呼び出し側が選ぶためのもの。
+    pub(crate) fn release(&mut self) -> impl Sized {
+        (
+            std::mem::take(&mut self.fonts),
+            std::mem::take(&mut self.faces),
+            std::mem::take(&mut self.matches),
+        )
+    }
+
     pub(crate) fn db(&self) -> &Database {
         &self.db
     }

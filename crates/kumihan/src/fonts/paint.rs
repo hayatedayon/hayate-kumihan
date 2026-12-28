@@ -94,6 +94,16 @@ impl PaintCache {
         self.foreground.clear();
     }
 
+    /// 手順を、覚えの場所ごと手放して、空にする。落とした数は残す。
+    pub(super) fn release(&mut self) -> Self {
+        let kept = Self {
+            reduced: self.reduced,
+            refused: self.refused,
+            ..Self::default()
+        };
+        std::mem::replace(self, kept)
+    }
+
     pub(super) fn forget_fonts(&mut self, gone: &[fontdb::ID]) {
         self.paints.retain(|key, _| !gone.contains(&key.font_id));
         self.foreground.retain(|key| !gone.contains(&key.font_id));

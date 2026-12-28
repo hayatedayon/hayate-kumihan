@@ -2778,7 +2778,9 @@ impl Engine {
             let state = self.fonts.lock();
             (state.loaded_fonts.len(), state.book_fonts.len())
         };
+        let layout_workers = self.fonts.idle_workers();
         EngineStats {
+            layout_workers,
             user_fonts,
             book_fonts,
             glyph_cache_images,
@@ -2786,6 +2788,42 @@ impl Engine {
             reduced_color_glyphs,
             refused_color_glyphs,
         }
+    }
+
+    /// Give back what the engine remembers to make later work faster: glyph
+    /// images and the outlines of colour glyphs, the faces it has loaded from
+    /// the fonts with their shaping plans and fallback choices, and the font
+    /// systems of idle layout workers. Loaded fonts and the fonts of open books
+    /// stay, and results do not change: the next layout and drawing take as
+    /// long as the first ones did, and read the font files again.
+    ///
+    /// It can be called at any time, from any thread. It waits for a chapter
+    /// that another thread is laying out with the engine's own fonts. The
+    /// workers that a parallel layout is using are not taken from it; they are
+    /// kept again when it ends.
+    ///
+    /// The memory goes back to the allocator, so the resident size of the
+    /// process need not drop at once. Whether it goes back to the operating
+    /// system depends on the application and its allocator; with glibc,
+    /// `malloc_trim(0)` does that.
+    ///
+    /// A renderer keeps caches of its own, which this does not touch. With the
+    /// renderer of `hayate-kumihan-render-tiny-skia`:
+    ///
+    /// ```text
+    /// // A book was closed.
+    /// renderer.clear_image_cache();
+    ///
+    /// // The application went to the background.
+    /// renderer.clear_image_cache();
+    /// renderer.release_buffer();
+    /// engine.release_memory();
+    /// ```
+    ///
+    /// [`Fonts::clear_glyph_cache`](crate::fonts::Fonts::clear_glyph_cache)
+    /// drops only the glyph images.
+    pub fn release_memory(&self) {
+        self.fonts.release_memory();
     }
 
     /// The engine's fonts. A renderer can also take the fonts from the page

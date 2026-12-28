@@ -1002,6 +1002,11 @@ impl GlyphCache {
         self.bytes = 0;
         self.png.clear();
     }
+
+    /// 画像を、覚えの場所ごと手放して、空にする。上限は変えない。
+    fn release(&mut self) -> Self {
+        std::mem::replace(self, Self::with_ceiling(self.max_bytes, self.max_entries))
+    }
 }
 
 /// The most pixels the image of one glyph may have. A glyph can only get this
@@ -2188,6 +2193,32 @@ impl Fonts {
         let mut state = self.lock();
         state.glyphs.clear();
         state.paints.clear();
+    }
+
+    /// [`Engine::release_memory`](crate::Engine::release_memory) の中身。
+    pub(crate) fn release_memory(&self) {
+        // 手放す物は、ロックを返してから落とす。
+        let released = {
+            let mut state = self.lock();
+            (
+                state.layout_workers.take(),
+                std::mem::take(&mut state.render_fonts),
+                std::mem::take(&mut state.scaling),
+                state.glyphs.release(),
+                state.paints.release(),
+                state.system.release(),
+            )
+        };
+        drop(released);
+    }
+
+    /// 休んでいて、次の組版のために持っている働き手の数。
+    pub(crate) fn idle_workers(&self) -> usize {
+        let state = self.lock();
+        state
+            .layout_workers
+            .as_ref()
+            .map_or(0, |pool| pool.workers.len())
     }
 
     /// How many glyph images are remembered and how many bytes they take

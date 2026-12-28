@@ -27,4 +27,8 @@ pub struct EngineStats {
     /// How many times such a glyph had no one-colour outline either, and could
     /// not be drawn.
     pub refused_color_glyphs: usize,
+    /// Font systems of layout worker threads that are idle and kept for the
+    /// next parallel layout.
+    /// [`Engine::release_memory`](crate::Engine::release_memory) drops them.
+    pub layout_workers: usize,
 }
