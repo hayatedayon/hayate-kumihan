@@ -501,7 +501,7 @@ pub(crate) fn chapter_ssml_without(
 /// chapter that goes past either limit, and [`Ssml::truncated`] is then true.
 pub fn book_ssml(book: &Book, options: &SsmlOptions) -> Ssml {
     crate::book::guarded_default(|| {
-        book_ssml_without(book, options, &mut |_| Arc::default()).unwrap_or_default()
+        book_ssml_without(book, options, &mut |_| Ok(Arc::default())).unwrap_or_default()
     })
 }
 
@@ -509,7 +509,7 @@ pub fn book_ssml(book: &Book, options: &SsmlOptions) -> Ssml {
 pub(crate) fn book_ssml_without(
     book: &Book,
     options: &SsmlOptions,
-    hidden_of: &mut dyn FnMut(usize) -> Arc<Vec<TextRange>>,
+    hidden_of: &mut dyn FnMut(usize) -> Result<Arc<Vec<TextRange>>>,
 ) -> Result<Ssml> {
     let mut writer = SsmlWriter::new(book, options);
     for (index, chapter) in book.chapters.iter().enumerate() {
@@ -518,7 +518,7 @@ pub(crate) fn book_ssml_without(
         }
         let room = MAX_SENTENCES_PER_BOOK.saturating_sub(writer.marks.len());
         let hidden = if in_window(&options.speech, index) {
-            hidden_of(index)
+            hidden_of(index)?
         } else {
             Arc::default()
         };

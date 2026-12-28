@@ -1026,7 +1026,11 @@ pub(crate) fn search_each_hidden(
             )
         } else {
             // 本の全部の章をなめるので、空きがあるときだけ覚える。
-            let text = book.cached_text(ci, Admit::IfRoom).unwrap_or_default();
+            let text = book
+                .cached_text(ci, Admit::IfRoom)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
             (text.chars().collect::<Vec<char>>(), Vec::new())
         };
         // In regex mode, case folding is the regex engine's job;

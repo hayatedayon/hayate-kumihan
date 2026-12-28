@@ -12,28 +12,30 @@ pub(crate) fn chapter_plain_text(chapter: &ChapterPart) -> String {
 
 /// `chapter_plain_text` と同じ読み。章の一部（頭の何バイトか）も読める。
 /// 本文と、字の出どころ。本文の読みと同じ読み方で、同じ字を数える。
+///
+/// 覚えに入る読みなので、解析が落ちたら空にせず、呼ぶ側の守りまで伝える。
 pub(crate) fn trace_origins(xhtml: &str, chapter_href: &str) -> (String, Vec<OriginRun>) {
-    crate::book::guarded_default(|| {
-        let mut runs = Vec::new();
-        let parsed = parse_chapter_traced(
-            xhtml,
-            chapter_href,
-            ParseChapterOpts {
-                relations: None,
-                build_plain_text: true,
-                build_semantics: false,
-                build_blocks: false,
-                mark_headings: false,
-                keep_blocks: false,
-                media: None,
-                mark_empty: false,
-                number_elements: false,
-                all_attrs: false,
-            },
-            Some(&mut runs),
-        );
-        (parsed.plain_text, runs)
-    })
+    #[cfg(test)]
+    fault::check("origins");
+    let mut runs = Vec::new();
+    let parsed = parse_chapter_traced(
+        xhtml,
+        chapter_href,
+        ParseChapterOpts {
+            relations: None,
+            build_plain_text: true,
+            build_semantics: false,
+            build_blocks: false,
+            mark_headings: false,
+            keep_blocks: false,
+            media: None,
+            mark_empty: false,
+            number_elements: false,
+            all_attrs: false,
+        },
+        Some(&mut runs),
+    );
+    (parsed.plain_text, runs)
 }
 
 pub(crate) fn plain_text_of_markup(xhtml: &str, href: &str) -> String {
@@ -47,29 +49,36 @@ pub(crate) fn plain_text_of_markup_letters(xhtml: &str, href: &str, letters: usi
 }
 
 fn plain_text_of_markup_limited(xhtml: &str, href: &str, letters: Option<usize>) -> String {
-    crate::book::guarded_default(|| {
-        #[cfg(test)]
-        fault::check("content");
-        parse_chapter_limited(
-            xhtml,
-            href,
-            ParseChapterOpts {
-                relations: None,
-                build_plain_text: true,
-                build_semantics: false,
-                build_blocks: false,
-                mark_headings: false,
-                keep_blocks: false,
-                media: None,
-                mark_empty: false,
-                number_elements: false,
-                all_attrs: false,
-            },
-            None,
-            letters,
-        )
-        .plain_text
-    })
+    crate::book::guarded_default(|| parse_plain_text(xhtml, href, letters))
+}
+
+/// 章の本文。解析が落ちたら `Err`。覚えに入れる読みは、空の字にしないようにこちらを使う。
+pub(crate) fn try_chapter_plain_text(chapter: &ChapterPart) -> crate::Result<String> {
+    crate::book::guard(|| Ok(parse_plain_text(&chapter.xhtml, &chapter.href, None)))
+}
+
+fn parse_plain_text(xhtml: &str, href: &str, letters: Option<usize>) -> String {
+    #[cfg(test)]
+    fault::check("content");
+    parse_chapter_limited(
+        xhtml,
+        href,
+        ParseChapterOpts {
+            relations: None,
+            build_plain_text: true,
+            build_semantics: false,
+            build_blocks: false,
+            mark_headings: false,
+            keep_blocks: false,
+            media: None,
+            mark_empty: false,
+            number_elements: false,
+            all_attrs: false,
+        },
+        None,
+        letters,
+    )
+    .plain_text
 }
 
 /// `chapter_plain_text` の本文と、その字の位置が指す行内の並び。要素の表と意味の情報は作らない。

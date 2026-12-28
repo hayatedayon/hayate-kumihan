@@ -17792,19 +17792,17 @@ pub(crate) fn chapter_for_a11y(
 /// 章の本文のうち、組版が出さない字（`display: none`・`hidden` 属性・`visibility: hidden`・
 /// 要素の `content` の置き換え）の範囲。
 /// 前から順に、重なりと隣り合いをつないで返す。隠す指定がどこにも無い章は、スタイルを解かない。
-/// 章が読めないときは空。
+/// 章が無ければ空。章が読めないときは `Err`。
 pub(crate) fn hidden_ranges_of(
     book: &Book,
     chapter_index: usize,
     settings: &LayoutSettings,
     shared: &RunShared,
-) -> Vec<TextRange> {
+) -> Result<Vec<TextRange>> {
     let Some(chapter) = book.chapter(chapter_index) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let (Ok(xhtml), Ok(chapter_css)) = (chapter.xhtml_str(), chapter.css()) else {
-        return Vec::new();
-    };
+    let (xhtml, chapter_css) = (chapter.xhtml_str()?, chapter.css()?);
     let css = match (chapter_css, &shared.stylesheet) {
         (None, Some(sheet)) => Arc::clone(sheet),
         (None, None) => shared.book_sheet(book, settings),
@@ -17812,7 +17810,7 @@ pub(crate) fn hidden_ranges_of(
     };
     let css_may_hide = css.may_hide();
     if !css_may_hide && !markup_may_hide(xhtml) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // `picture` の選びは組版と同じ画面でする。
     let (blocks, elems, _) = crate::html::parse_blocks_for_screen(
@@ -17827,7 +17825,7 @@ pub(crate) fn hidden_ranges_of(
         false,
     );
     if !css_may_hide && !elems.may_hide() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut styles = HiddenStyles::new(book, &css, settings, shared);
     let mut ranges: Vec<TextRange> = Vec::new();
@@ -17859,7 +17857,7 @@ pub(crate) fn hidden_ranges_of(
             }
         }
     }
-    ranges
+    Ok(ranges)
 }
 
 /// 文字のブロックの float の箱の、区間ごとの行（行の送り付き）と背景。

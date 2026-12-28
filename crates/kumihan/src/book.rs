@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::display::Size;
 pub(crate) use crate::error::{Error, Result};
-pub(crate) use crate::html::chapter_plain_text;
 pub use crate::html::SemanticEntry;
+pub(crate) use crate::html::{chapter_plain_text, try_chapter_plain_text};
 use crate::image::{guess_image_media_type, image_dimensions, svg_dimensions};
 use crate::location::{BookPosition, BookRange, CharOffset};
 use crate::sheet_cache::{CssText, SheetCache, SheetTotals};
@@ -277,6 +277,9 @@ pub struct Inner {
     pub(crate) text_lengths: TextLengths,
     /// 章の本文と CFI の対応の覚え。
     pub(crate) chapter_cache: ChapterCache,
+    /// 章ごとの、その章を指す最初の目次の項目の番号（無ければ `u32::MAX`）。[`Chapter::title`] が
+    /// 初めて呼ばれたときに 1 回だけ作る。
+    pub(crate) title_entries: std::sync::OnceLock<Box<[u32]>>,
 }
 
 // クレートの中は欄を `book.欄` で読む。
@@ -436,6 +439,7 @@ impl BookParts {
             text_lengths: TextLengths::default(),
             sheets: Default::default(),
             chapter_cache: ChapterCache::default(),
+            title_entries: Default::default(),
             sheet_totals,
             paper_sheets: Default::default(),
             font_orders,
@@ -1336,13 +1340,27 @@ impl Book {
                     usize::MAX
                 };
                 if from < to {
-                    let Some(text) = self.cached_text(index, Admit::IfRoom) else {
+                    let Ok(Some(text)) = self.cached_text(index, Admit::IfRoom) else {
                         continue;
                     };
                     out.extend(text.chars().skip(from).take(to - from));
                 }
             }
             out
+        })
+    }
+
+    fn title_entries(&self) -> &[u32] {
+        self.title_entries.get_or_init(|| {
+            let mut entries = vec![u32::MAX; self.chapters.len()].into_boxed_slice();
+            for (entry, toc) in (0..u32::MAX).zip(&self.toc) {
+                if let Some(first) = toc.chapter_index.and_then(|index| entries.get_mut(index)) {
+                    if *first == u32::MAX {
+                        *first = entry;
+                    }
+                }
+            }
+            entries
         })
     }
 
@@ -1526,7 +1544,9 @@ impl Book {
 
     /// Whether the two books hold the same content in memory, as a book and
     /// its clones do. A change of language by [`Book::with_language`] does not
-    /// count.
+    /// count. `false` does not mean the contents differ: the same file opened
+    /// twice gives two books that do not share. Use it to check that what was
+    /// taken from one value, such as a chapter number, holds for another.
     pub fn shares_content_with(&self, other: &Book) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
@@ -2080,11 +2100,9 @@ impl<'a> Chapter<'a> {
     /// middle of the chapter count too, and nested entries are taken in the
     /// order of the list.
     pub fn title(self) -> Option<&'a str> {
-        self.book
-            .toc
-            .iter()
-            .find(|entry| entry.chapter_index == Some(self.index))
-            .map(|entry| entry.label.as_str())
+        let entry = *self.book.title_entries().get(self.index)?;
+        let entry = self.book.toc.get(usize::try_from(entry).ok()?)?;
+        Some(entry.label.as_str())
     }
 
     /// The XHTML text of the chapter, as a copy that does not borrow the
@@ -2111,7 +2129,8 @@ impl<'a> Chapter<'a> {
     /// line break.
     ///
     /// The book keeps the text of chapters read lately, up to a limit, so
-    /// another call is often cheap.
+    /// another call is often cheap. When the texts kept already fill that
+    /// limit, each call for another chapter reads it again.
     ///
     /// # Errors
     ///
@@ -2119,10 +2138,9 @@ impl<'a> Chapter<'a> {
     pub fn plain_text(self) -> Result<Arc<str>> {
         crate::book::guard(|| {
             self.xhtml_str()?;
-            Ok(self
-                .book
-                .cached_text(self.index, Admit::IfRoom)
-                .unwrap_or_default())
+            self.book
+                .cached_text(self.index, Admit::IfRoom)?
+                .ok_or_else(|| Error::invalid_input("the chapter does not exist"))
         })
     }
 

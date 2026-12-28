@@ -964,7 +964,8 @@ impl BookSession {
                 &book,
                 query,
                 options,
-                Some(&mut |chapter| self.hidden_ranges(chapter, &settings)),
+                // 隠れた字が分からない章は、何も隠さずに探す。失敗は覚えない。
+                Some(&mut |chapter| self.hidden_ranges(chapter, &settings).unwrap_or_default()),
                 on_hit,
             )
         })
@@ -973,6 +974,11 @@ impl BookSession {
     /// Like [`Chapter::speech_segments`](crate::book::Chapter::speech_segments), leaving out the hidden
     /// text of [`BookSession::search`] unless
     /// [`SpeechOptions::include_hidden`] is set.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`ErrorKind::InvalidInput`] when `chapter_index` is out of
+    /// range, and with the error of the read when the chapter cannot be read.
     pub fn speech_segments(
         &mut self,
         chapter_index: usize,
@@ -981,13 +987,18 @@ impl BookSession {
     ) -> Result<SpeechSegments> {
         book::guard(|| {
             let settings = settings.checked()?;
-            let hidden = self.unspoken_ranges(chapter_index, &settings, options);
+            self.check_chapter_index(chapter_index)?;
+            let hidden = self.unspoken_ranges(chapter_index, &settings, options)?;
             segments_without(&self.book, chapter_index, options, &hidden)
         })
     }
 
     /// Like [`Chapter::ssml`](crate::book::Chapter::ssml), leaving out hidden text as
     /// [`BookSession::speech_segments`] does.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BookSession::speech_segments`].
     pub fn chapter_ssml(
         &mut self,
         chapter_index: usize,
@@ -996,7 +1007,8 @@ impl BookSession {
     ) -> Result<Ssml> {
         book::guard(|| {
             let settings = settings.checked()?;
-            let hidden = self.unspoken_ranges(chapter_index, &settings, &options.speech);
+            self.check_chapter_index(chapter_index)?;
+            let hidden = self.unspoken_ranges(chapter_index, &settings, &options.speech)?;
             chapter_ssml_without(&self.book, chapter_index, options, &hidden)
         })
     }
@@ -1049,7 +1061,7 @@ impl BookSession {
     ) -> Result<Arc<Vec<TextRange>>> {
         let settings = settings.checked()?;
         Ok(if position.chapter_index < self.book.chapter_len() {
-            self.hidden_ranges(position.chapter_index, &settings)
+            self.hidden_ranges(position.chapter_index, &settings)?
         } else {
             Arc::default()
         })
@@ -1061,9 +1073,9 @@ impl BookSession {
         chapter_index: usize,
         settings: &LayoutSettings,
         options: &SpeechOptions,
-    ) -> Arc<Vec<TextRange>> {
+    ) -> Result<Arc<Vec<TextRange>>> {
         if options.include_hidden || !in_window(options, chapter_index) {
-            return Arc::default();
+            return Ok(Arc::default());
         }
         self.hidden_ranges(chapter_index, settings)
     }
@@ -1102,9 +1114,7 @@ impl BookSession {
     ) -> Result<crate::assist::A11yTree> {
         book::guard(|| {
             let settings = settings.checked()?;
-            if chapter_index >= self.book.chapter_len() {
-                return Err(chapter_out_of_range(chapter_index, self.book.chapter_len()));
-            }
+            self.check_chapter_index(chapter_index)?;
             let shared = self.hidden_shared(&settings);
             crate::assist::tree_for_screen(
                 &self.book,
@@ -1160,27 +1170,38 @@ impl BookSession {
         }
     }
 
-    /// 章の隠れた字の範囲。求めた値は、左右する設定が変わるまで持つ。
+    /// 章の隠れた字の範囲。求めた値は、左右する設定が変わるまで持つ。読めなかった章の分は持たない。
     fn hidden_ranges(
         &mut self,
         chapter_index: usize,
         settings: &LayoutSettings,
-    ) -> Arc<Vec<TextRange>> {
+    ) -> Result<Arc<Vec<TextRange>>> {
         self.refresh_hidden_key(settings);
+        if let Some(known) = self.hidden.get(&chapter_index) {
+            return Ok(Arc::clone(known));
+        }
         let ceilings = self.ceilings;
         let book = &self.book;
-        let sheet = &mut self.hidden_sheet;
-        Arc::clone(self.hidden.entry(chapter_index).or_insert_with(|| {
-            let shared = layout::RunShared::for_call(None).with_ceilings(ceilings);
-            let sheet = sheet.get_or_insert_with(|| shared.book_sheet(book, settings));
-            let shared = shared.with_stylesheet(Arc::clone(sheet));
-            Arc::new(layout::hidden_ranges_of(
-                book,
-                chapter_index,
-                settings,
-                &shared,
-            ))
-        }))
+        let shared = layout::RunShared::for_call(None).with_ceilings(ceilings);
+        let sheet = self
+            .hidden_sheet
+            .get_or_insert_with(|| shared.book_sheet(book, settings));
+        let shared = shared.with_stylesheet(Arc::clone(sheet));
+        let ranges = Arc::new(layout::hidden_ranges_of(
+            book,
+            chapter_index,
+            settings,
+            &shared,
+        )?);
+        self.hidden.insert(chapter_index, Arc::clone(&ranges));
+        Ok(ranges)
+    }
+
+    fn check_chapter_index(&self, chapter_index: usize) -> Result<()> {
+        if chapter_index >= self.book.chapter_len() {
+            return Err(chapter_out_of_range(chapter_index, self.book.chapter_len()));
+        }
+        Ok(())
     }
 
     /// [`BookSession::layout`] that can be cancelled and reports progress; see
@@ -6617,7 +6638,7 @@ mod hidden_text_tests {
             let chars: Vec<char> = crate::html::chapter_plain_text(&book.chapters[0])
                 .chars()
                 .collect();
-            let hidden = layout::hidden_ranges_of(&book, 0, &settings, &shared());
+            let hidden = layout::hidden_ranges_of(&book, 0, &settings, &shared()).unwrap();
             let pages = engine
                 .session(book)
                 .unwrap()
@@ -6775,9 +6796,11 @@ mod hidden_text_tests {
             "p { display: block; border: none }",
             "<p style=\"color: red\">猫</p>",
         );
-        assert!(layout::hidden_ranges_of(&plain, 0, &settings, &shared).is_empty());
+        assert!(layout::hidden_ranges_of(&plain, 0, &settings, &shared)
+            .unwrap()
+            .is_empty());
         let template = book("", "<p>猫</p><template><p>犬</p></template>");
-        let ranges = layout::hidden_ranges_of(&template, 0, &settings, &shared);
+        let ranges = layout::hidden_ranges_of(&template, 0, &settings, &shared).unwrap();
         let text = crate::html::chapter_plain_text(&template.chapters[0]);
         assert_eq!(
             ranges.iter().map(|r| r.len()).sum::<usize>(),

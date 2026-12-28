@@ -430,7 +430,7 @@ pub fn dictionary_context(
         let chapter_index = selection.chapter_index();
         let range = selection.range();
         let (char_start, char_end) = (range.start(), range.end());
-        let text = book.cached_text(chapter_index, Admit::Evict)?;
+        let text = book.cached_text(chapter_index, Admit::Evict).ok()??;
         let [(_, lo), (_, hi)] = char_cuts(
             &text,
             [

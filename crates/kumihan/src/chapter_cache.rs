@@ -197,25 +197,25 @@ impl ChapterCache {
         entry.source.is_of(chapter).then_some(entry)
     }
 
-    /// 章の本文。覚えに無ければ `read` で読む。
+    /// 章の本文。覚えに無ければ `read` で読む。読めなければ何も覚えない。
     pub(crate) fn text(
         &self,
         index: usize,
         chapter: &ChapterPart,
         admit: Admit,
-        read: impl FnOnce() -> String,
-    ) -> Arc<str> {
+        read: impl FnOnce() -> Result<String>,
+    ) -> Result<Arc<str>> {
         let known = self.get(index, chapter);
         if let Some(text) = known.as_ref().and_then(|entry| entry.text.clone()) {
-            return text;
+            return Ok(text);
         }
-        let text: Arc<str> = Arc::from(read());
+        let text: Arc<str> = Arc::from(read()?);
         let bytes = Source::bytes(chapter) + text.len();
         // 持てないと分かれば、章の写しを作らない。
         if bytes > LIMITS.largest
             || (admit == Admit::IfRoom && !self.lock().has_room(index, bytes, LIMITS))
         {
-            return text;
+            return Ok(text);
         }
         let entry = Entry {
             source: Arc::new(Source::of(chapter)),
@@ -225,7 +225,7 @@ impl ChapterCache {
             used: 0,
         };
         self.put(index, entry, admit);
-        text
+        Ok(text)
     }
 
     /// 章の CFI の対応。覚えに無ければ `build` で作る。`build` には、覚えている本文を渡す。
@@ -260,12 +260,16 @@ impl ChapterCache {
 }
 
 impl Book {
-    /// `chapter_plain_text` と同じ本文を、覚えを通して得る。章が無ければ `None`。
-    pub(crate) fn cached_text(&self, index: usize, admit: Admit) -> Option<Arc<str>> {
-        let chapter = self.chapters.get(index)?;
-        Some(self.chapter_cache().text(index, chapter, admit, || {
-            crate::book::chapter_plain_text(chapter)
-        }))
+    /// `chapter_plain_text` と同じ本文を、覚えを通して得る。章が無ければ `Ok(None)`。
+    pub(crate) fn cached_text(&self, index: usize, admit: Admit) -> Result<Option<Arc<str>>> {
+        let Some(chapter) = self.chapters.get(index) else {
+            return Ok(None);
+        };
+        self.chapter_cache()
+            .text(index, chapter, admit, || {
+                crate::book::try_chapter_plain_text(chapter)
+            })
+            .map(Some)
     }
 }
 
@@ -357,8 +361,8 @@ mod tests {
     fn assert_reads_as_a_fresh_copy(book: &Book, index: usize) {
         let fresh = book.clone();
         assert_eq!(
-            book.cached_text(index, Admit::Evict),
-            fresh.cached_text(index, Admit::Evict)
+            book.cached_text(index, Admit::Evict).unwrap(),
+            fresh.cached_text(index, Admit::Evict).unwrap()
         );
         let at = BookPosition::new(index, CharOffset::new(3));
         let cfi = fresh.cfi_for_position(at).unwrap();
@@ -380,10 +384,16 @@ mod tests {
             let fresh = book_of(vec![chapter(0, body)]);
             let expected = crate::book::chapter_plain_text(&fresh.chapters[0]);
             let text_first = fresh.clone();
-            assert_eq!(*text_first.cached_text(0, Admit::Evict).unwrap(), expected);
+            assert_eq!(
+                *text_first.cached_text(0, Admit::Evict).unwrap().unwrap(),
+                expected
+            );
             let map_first = fresh.clone();
             map_first.cfi_for_position(BookPosition::new(0, CharOffset::new(0)));
-            assert_eq!(*map_first.cached_text(0, Admit::Evict).unwrap(), expected);
+            assert_eq!(
+                *map_first.cached_text(0, Admit::Evict).unwrap().unwrap(),
+                expected
+            );
             for offset in 0..=expected.chars().count() {
                 let at = BookPosition::new(0, CharOffset::new(offset));
                 let cfi = fresh.clone().cfi_for_position(at);
@@ -400,7 +410,7 @@ mod tests {
     #[test]
     fn a_chapter_changed_in_place_is_read_again() {
         let mut book = book_of(vec![chapter(0, "<p>朝の海辺</p>")]);
-        let text = |book: &Book| book.cached_text(0, Admit::Evict).unwrap();
+        let text = |book: &Book| book.cached_text(0, Admit::Evict).unwrap().unwrap();
         let first = text(&book);
         assert!(Arc::ptr_eq(&first, &text(&book)));
         assert_reads_as_a_fresh_copy(&book, 0);
@@ -424,11 +434,11 @@ mod tests {
             chapter(0, "<p>朝の海辺</p>"),
             chapter(1, "<p>夜の山道</p>"),
         ]);
-        let first = book.cached_text(0, Admit::Evict).unwrap();
+        let first = book.cached_text(0, Admit::Evict).unwrap().unwrap();
         book.chapters[0].href = "a.xhtml".to_string();
         assert!(!Arc::ptr_eq(
             &first,
-            &book.cached_text(0, Admit::Evict).unwrap()
+            &book.cached_text(0, Admit::Evict).unwrap().unwrap()
         ));
         assert_reads_as_a_fresh_copy(&book, 1);
         // 章を前に足すと、番号がずれる。

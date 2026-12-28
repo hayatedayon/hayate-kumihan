@@ -407,7 +407,9 @@ pub(crate) fn word_in_chapter(
     position: BookPosition,
     hidden: &[TextRange],
 ) -> Option<ChapterRange> {
-    let plain = book.cached_text(position.chapter_index, Admit::Evict)?;
+    let plain = book
+        .cached_text(position.chapter_index, Admit::Evict)
+        .ok()??;
     let len = plain.chars().count();
     let at = position.char_offset.get().min(len.checked_sub(1)?);
     let (start, end) = if hidden.is_empty() {
@@ -453,42 +455,44 @@ impl Book {
     /// The words of a chapter in order, split as for
     /// [`word_range_at`](Self::word_range_at). Spaces and punctuation are in
     /// none of them. Empty when the chapter does not exist.
-    pub(crate) fn word_ranges(&self, chapter_index: usize) -> Vec<TextRange> {
+    pub(crate) fn word_ranges(&self, chapter_index: usize) -> crate::Result<Vec<TextRange>> {
         let all = text_range(0, usize::MAX);
-        self.word_ranges_in(ChapterRange::new(chapter_index, all))
+        self.try_word_ranges_in(ChapterRange::new(chapter_index, all))
     }
 
     /// The words of [`Chapter::word_ranges`](crate::book::Chapter::word_ranges) that share a character
     /// with `range`, such as the words of a page. A word that only starts or
     /// ends inside `range` is given whole.
     pub fn word_ranges_in(&self, range: ChapterRange) -> Vec<TextRange> {
-        crate::book::guarded_default(|| {
-            let mut ranges = Vec::new();
-            let (from, to) = (range.range().start().get(), range.range().end().get());
-            if from >= to {
-                return ranges;
+        crate::book::guarded_default(|| self.try_word_ranges_in(range).unwrap_or_default())
+    }
+
+    fn try_word_ranges_in(&self, range: ChapterRange) -> crate::Result<Vec<TextRange>> {
+        let mut ranges = Vec::new();
+        let (from, to) = (range.range().start().get(), range.range().end().get());
+        if from >= to {
+            return Ok(ranges);
+        }
+        let Some(plain) = self.cached_text(range.chapter_index(), Admit::Evict)? else {
+            return Ok(ranges);
+        };
+        for (start, len, line) in lines_of(&plain) {
+            if start >= to {
+                break;
             }
-            let Some(plain) = self.cached_text(range.chapter_index(), Admit::Evict) else {
-                return ranges;
-            };
-            for (start, len, line) in lines_of(&plain) {
-                if start >= to {
-                    break;
-                }
-                if start + len <= from {
-                    continue;
-                }
-                let line: Vec<char> = line.chars().collect();
-                ranges.extend(
-                    words_of(&line)
-                        .map(|(first, after)| (start + first, start + after))
-                        .skip_while(|&(_, after)| after <= from)
-                        .take_while(|&(first, _)| first < to)
-                        .map(|(first, after)| text_range(first, after)),
-                );
+            if start + len <= from {
+                continue;
             }
-            ranges
-        })
+            let line: Vec<char> = line.chars().collect();
+            ranges.extend(
+                words_of(&line)
+                    .map(|(first, after)| (start + first, start + after))
+                    .skip_while(|&(_, after)| after <= from)
+                    .take_while(|&(first, _)| first < to)
+                    .map(|(first, after)| text_range(first, after)),
+            );
+        }
+        Ok(ranges)
     }
 }
 
@@ -501,7 +505,7 @@ pub fn dictionary_lookup(
 ) -> Option<DictionaryLookup> {
     crate::book::guarded_default(|| {
         let (chapter_index, char_offset) = (position.chapter_index, position.char_offset);
-        let plain = book.cached_text(chapter_index, Admit::Evict)?;
+        let plain = book.cached_text(chapter_index, Admit::Evict).ok()??;
         let at = char_offset.get().min(plain.chars().count().checked_sub(1)?);
         let (start, end) = word_at(&plain, at)?;
         let slice =
@@ -617,7 +621,9 @@ pub fn hit_context(
     context_chars: usize,
 ) -> Option<(String, String, String)> {
     crate::book::guarded_default(|| {
-        let text = book.cached_text(hit.range.chapter_index(), Admit::Evict)?;
+        let text = book
+            .cached_text(hit.range.chapter_index(), Admit::Evict)
+            .ok()??;
         let range = hit.range.range();
         let (start, end) = (range.start().get(), range.end().get());
         if start > end {
@@ -706,7 +712,7 @@ impl<'a> crate::book::Chapter<'a> {
     pub fn word_ranges(self) -> crate::Result<Vec<TextRange>> {
         crate::book::guard(|| {
             self.xhtml_str()?;
-            Ok(self.book.word_ranges(self.index))
+            self.book.word_ranges(self.index)
         })
     }
 }
@@ -740,7 +746,12 @@ mod tests {
             "<html><body><p>alpha beta-gamma delta</p><p>漢字を読む。ひらがなカタカナ</p><p>x</p>\
              <p>one<br/>two three</p><p>終わりの語 last</p></body></html>",
         );
-        let plain: Vec<char> = book.cached_text(0, Admit::Evict).unwrap().chars().collect();
+        let plain: Vec<char> = book
+            .cached_text(0, Admit::Evict)
+            .unwrap()
+            .unwrap()
+            .chars()
+            .collect();
         // 決まった種の擬似乱数で、隠す範囲（改行をまたぐ物を含む）を作る。
         let mut seed = 7u64;
         let mut next = |bound: usize| {
@@ -945,7 +956,7 @@ mod tests {
                 .iter()
                 .collect()
         };
-        let ranges = book.word_ranges(0);
+        let ranges = book.word_ranges(0).unwrap();
         let words: Vec<String> = ranges.iter().map(|&range| slice(range)).collect();
         assert_eq!(
             words[..11],
@@ -979,7 +990,7 @@ mod tests {
                 assert!(ranges.contains(&found), "{at}: {}", slice(found));
             }
         }
-        assert!(book.word_ranges(1).is_empty());
+        assert!(book.word_ranges(1).unwrap().is_empty());
         assert_eq!(
             book.word_range_at(BookPosition::new(1, CharOffset::new(0))),
             None
@@ -993,6 +1004,7 @@ mod tests {
             .chars()
             .collect();
         book.word_ranges(0)
+            .unwrap()
             .iter()
             .map(|range| {
                 text[range.start().get()..range.end().get()]
@@ -1056,7 +1068,7 @@ mod tests {
             let found = book.word_range_at(BookPosition::new(0, CharOffset::new(at)));
             assert_eq!(
                 found.map(|found| found.range()),
-                book.word_ranges(0).last().copied()
+                book.word_ranges(0).unwrap().last().copied()
             );
         }
 
@@ -1064,13 +1076,13 @@ mod tests {
         let first = BookPosition::new(0, CharOffset::new(0));
         assert_eq!(empty.word_range_at(first), None);
         assert_eq!(empty.sentence_range_at(first), None);
-        assert!(empty.word_ranges(0).is_empty());
+        assert!(empty.word_ranges(0).unwrap().is_empty());
     }
 
     #[test]
     fn words_in_a_range_are_those_that_share_a_character_with_it() {
         let book = book("<p>one two three</p><p>four five</p>");
-        let all = book.word_ranges(0);
+        let all = book.word_ranges(0).unwrap();
         let length = crate::book::chapter_plain_text(&book.chapters[0])
             .chars()
             .count();
@@ -1103,7 +1115,7 @@ mod tests {
                 let book = chapter(n);
                 repeat_timed(3, || {
                     let begin = Stopwatch::start();
-                    drop(book.word_ranges(0));
+                    drop(book.word_ranges(0).unwrap());
                     begin.elapsed()
                 })
             });

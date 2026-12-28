@@ -746,4 +746,90 @@ fn every_reader_of_a_chapter_reports_a_chapter_it_cannot_read() {
     assert!(session
         .accessibility_tree(0, &settings, &Default::default())
         .is_err());
+    // 本の側の次の口は、まだ失敗を返さない。今の答えをそのまま固定する。
+    use crate::location::{BookPosition, CharOffset};
+    let start = BookPosition::new(0, CharOffset::new(0));
+    assert!(book.word_range_at(start).is_some());
+    assert!(book.sentence_range_at(start).is_some());
+    let whole = crate::speech::book_ssml(&book, &Default::default());
+    assert_eq!(whole, crate::speech::Ssml::default());
+    assert!(crate::contents::image_only_chapters(&book).is_empty());
+}
+
+#[test]
+fn a_chapter_whose_reading_panics_is_not_remembered_as_empty() {
+    use crate::book::fault;
+    let book = BookBuilder::new()
+        .chapter_html("c.xhtml", "<html><body><p>朝の空。</p></body></html>")
+        .build()
+        .unwrap();
+    let chapter = book.chapter(0).unwrap();
+    fault::arm("content");
+    let text = chapter.plain_text();
+    let words = chapter.word_ranges();
+    fault::disarm();
+    assert!(text.is_err(), "{text:?}");
+    assert!(words.is_err(), "{words:?}");
+    let hits = crate::search::search_book(&book, "朝", &Default::default()).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(&*chapter.plain_text().unwrap(), "朝の空。");
+}
+
+#[test]
+fn a_chapter_whose_reading_for_cfi_panics_is_not_remembered_as_empty() {
+    use crate::book::fault;
+    let book = BookBuilder::new()
+        .chapter_html("c.xhtml", "<html><body><p>朝の空。</p></body></html>")
+        .build()
+        .unwrap();
+    let chapter = book.chapter(0).unwrap();
+    fault::arm("origins");
+    let cfi = chapter.cfi();
+    fault::disarm();
+    assert!(cfi.is_err());
+    assert_eq!(&*chapter.plain_text().unwrap(), "朝の空。");
+}
+
+#[test]
+fn hidden_text_of_a_chapter_that_could_not_be_read_once_stays_hidden() {
+    use crate::book::read_fault::{arm, Part};
+    let book = BookBuilder::new()
+        .chapter_html(
+            "fault-hidden.xhtml",
+            "<html><body><p>見える。</p><p style=\"display: none\">隠れる。</p></body></html>",
+        )
+        .build()
+        .unwrap();
+    let engine = Engine::builder().system_fonts(false).build();
+    let mut session = engine.session(book).unwrap();
+    let settings = LayoutSettings::default();
+    let armed = arm("fault-hidden.xhtml", Part::Css, crate::ErrorKind::Io);
+    assert!(session
+        .speech_segments(0, &settings, &Default::default())
+        .is_err());
+    drop(armed);
+    let spoken = session
+        .speech_segments(0, &settings, &Default::default())
+        .unwrap();
+    let texts: Vec<&str> = spoken.segments.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(texts, ["見える。"]);
+}
+
+#[test]
+fn a_session_refuses_a_chapter_index_past_the_end() {
+    let book = BookBuilder::new()
+        .chapter_html("c.xhtml", "<html><body><p>朝。</p></body></html>")
+        .build()
+        .unwrap();
+    let engine = Engine::builder().system_fonts(false).build();
+    let mut session = engine.session(book).unwrap();
+    let settings = LayoutSettings::default();
+    let kind = |error: crate::Error| error.kind();
+    let invalid = Some(crate::ErrorKind::InvalidInput);
+    let speech = session.speech_segments(1, &settings, &Default::default());
+    assert_eq!(speech.err().map(kind), invalid);
+    let ssml = session.chapter_ssml(1, &settings, &Default::default());
+    assert_eq!(ssml.err().map(kind), invalid);
+    let tree = session.accessibility_tree(1, &settings, &Default::default());
+    assert_eq!(tree.err().map(kind), invalid);
 }
