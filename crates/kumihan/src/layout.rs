@@ -23,9 +23,9 @@ use crate::css::{
     BoxPosition, BoxSizing, CaptionSide, Clear, ComputedStyle, DecorationStyle, Display, EdgeRules,
     ElementWritingMode, EmptyCells, FlexDirection, Float, FontKerning, FontVariantPosition,
     Hyphens, ItemAlignment, JustifyContent, LineBreak, LineHeight, LineStyle, ObjectFit, Overflow,
-    PageContext, PageParity, Position, ResolveContext, RubyOverhang, StyleSheet, TableLayout,
-    TextAlign, TextAutospace, TextOrientation, TextOverflow, TextSpacingTrim, TextWrap, TrackSize,
-    TransformFn, AUTO_UNDERLINE_OFFSET,
+    PageContext, PageParity, Position, ResolveContext, RubyOverhang, SizeAdjust, StyleSheet,
+    TableLayout, TextAlign, TextAutospace, TextOrientation, TextOverflow, TextSpacingTrim,
+    TextWrap, TrackSize, TransformFn, AUTO_UNDERLINE_OFFSET,
 };
 use crate::display::BASELINE_RATIO;
 use crate::display::{
@@ -1866,6 +1866,8 @@ struct ShapeStyle {
     face_chosen: bool,
     weight: u16,
     italic: bool,
+    /// `font-size-adjust`。
+    size_adjust: SizeAdjust,
     emphasis: bool,
     emphasis_mark: Option<String>,
     emphasis_color: Option<[u8; 4]>,
@@ -2263,6 +2265,7 @@ impl RunStyle {
                 face_chosen: false,
                 weight,
                 italic,
+                size_adjust: style.font_size_adjust,
                 hidden: !shown,
                 emphasis: shown && style.text_emphasis,
                 emphasis_mark: style.emphasis_mark.clone(),
@@ -24974,6 +24977,50 @@ mod table_alloc_tests {
     }
 
     #[test]
+    fn font_size_adjust_scales_each_glyph_by_its_face() {
+        let data = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
+        let mut db = fontdb::Database::new();
+        db.load_font_data(data.to_vec());
+        let family = db.faces().next().unwrap().families[0].0.clone();
+        let mut fs = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+        let font = swash::FontRef::from_index(data, 0).unwrap();
+        let metrics = font.metrics(&[]);
+        let units = f32::from(metrics.units_per_em);
+        let cap = metrics.cap_height / units;
+        let ch = font
+            .glyph_metrics(&[])
+            .advance_width(font.charmap().map('0'))
+            / units;
+        assert!(cap > 0.0 && ch > 0.0, "{cap} {ch}");
+
+        let mut sizes = |value: &str| -> (f32, f32) {
+            let mut computed = ComputedStyle {
+                font_family: Some(family.clone()),
+                ..ComputedStyle::default()
+            };
+            computed.font_size_adjust = SizeAdjust::parse(value).unwrap();
+            let style =
+                RunStyle::from_computed(&computed, &LayoutSettings::default(), &Default::default());
+            let mut shaper = Shaper::new(&mut fs);
+            let mut items = Vec::new();
+            push_horizontal_text(&mut shaper, "x", 20.0, &style, 0, &mut items);
+            let g = items[0].first_glyph_mut().unwrap();
+            (g.font_size, g.advance)
+        };
+        let (plain, advance) = sizes("none");
+        assert_eq!(plain, 20.0);
+        let (size, wide) = sizes("cap-height 0.5");
+        let factor = 0.5 / cap;
+        assert!((size - 20.0 * factor).abs() < 0.05, "{size} {cap}");
+        assert!((wide - advance * factor).abs() < 0.05);
+        let (size, _) = sizes("ch-width 1");
+        assert!((size - 20.0 / ch).abs() < 0.05, "{size} {ch}");
+        // 字体が 1 つだけなら、`from-font` は大きさを変えない。
+        let (size, _) = sizes("cap-height from-font");
+        assert!((size - 20.0).abs() < 0.05, "{size}");
+    }
+
+    #[test]
     fn a_joined_opening_bracket_keeps_the_next_glyph() {
         let mut fs = FontSystem::new();
         fs.db_mut()
@@ -25522,6 +25569,7 @@ mod hyphen_tests {
                 line_height: 0.0,
                 weight: 400,
                 italic: false,
+                size_adjust: SizeAdjust::NONE,
                 emphasis: false,
                 emphasis_mark: None,
                 emphasis_color: None,

@@ -80,10 +80,11 @@ table! {
     ["font-variation-settings"] true => |d, s| { cp!(d, s; font_variation_settings); }
     ["font"] true => |d, s| {
         cp!(d, s; font_size, font_family, font_weight, italic, small_caps, all_small_caps,
-            font_stretch, line_height);
+            font_stretch, line_height, font_size_adjust);
     }
     ["color"] true => |d, s| { cp!(d, s; color, color_set); }
     ["line-height"] true => |d, s| { cp!(d, s; line_height); }
+    ["font-size-adjust"] true => |d, s| { cp!(d, s; font_size_adjust); }
     ["text-indent"] true => |d, s| {
         cp!(d, s; text_indent);
         d.edges.copy_from(s.edges, EdgeRules::INDENT);

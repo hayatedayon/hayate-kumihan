@@ -8,7 +8,7 @@ use super::{
     GlyphDeco, Item, PaintStyle, RunStyle, SettingFamily, ShapeStyle,
 };
 use crate::chapter_fonts::FontTable;
-use crate::css::TextOrientation;
+use crate::css::{AdjustMetric, SizeAdjust, TextOrientation};
 use crate::display::{DisplayEffects, PaintMarks};
 use crate::fonts::{FontSystem, VerticalForms};
 use crate::GenericFamily;
@@ -73,6 +73,8 @@ pub(super) struct Shaper<'a> {
     /// アプリが `math` に並べた家族のうち、入っている物。式のある章でだけ表の有無を見る。
     math_chosen: Vec<Arc<str>>,
     math_inks: HashMap<(fontdb::ID, u16), Option<(f32, f32)>>,
+    /// `font-size-adjust` で量った、面ごとの量と字の大きさの比。
+    aspects: HashMap<(fontdb::ID, AdjustMetric), Option<f32>>,
     math_glyphs: HashMap<(fontdb::ID, u16), Option<std::sync::Arc<super::math_table::GlyphMath>>>,
     math_constructions:
         HashMap<(fontdb::ID, u16, bool), Option<std::sync::Arc<super::math_table::Construction>>>,
@@ -183,6 +185,7 @@ impl<'a> Shaper<'a> {
             math_fonts: HashMap::new(),
             math_chosen: Vec::new(),
             math_inks: HashMap::new(),
+            aspects: HashMap::new(),
             math_glyphs: HashMap::new(),
             math_constructions: HashMap::new(),
             installed: HashMap::new(),
@@ -927,6 +930,77 @@ impl Shaper<'_> {
             })
     }
 
+    /// `from-font`: 要素の字体の並びで最初に使う面の量を、数にしたもの。量れなければ `none`。
+    fn adjust_from_font(&mut self, style: &ShapeStyle) -> SizeAdjust {
+        let adjust = style.size_adjust;
+        let choice = self.usable_family(style);
+        self.face_of(&choice, style)
+            .and_then(|id| self.aspect(id, adjust.metric))
+            .map_or(SizeAdjust::NONE, |aspect| adjust.with_number(aspect))
+    }
+
+    /// 面の量と字の大きさの比。量れなければ `None`。
+    fn aspect(&mut self, id: fontdb::ID, metric: AdjustMetric) -> Option<f32> {
+        if let Some(&found) = self.aspects.get(&(id, metric)) {
+            return found;
+        }
+        let found = self.measure_aspect(id, metric).filter(|a| *a > 0.0);
+        if self.aspects.len() < 1024 {
+            self.aspects.insert((id, metric), found);
+        }
+        found
+    }
+
+    fn measure_aspect(&mut self, id: fontdb::ID, metric: AdjustMetric) -> Option<f32> {
+        let font = self.fs.get_font(id)?;
+        let font = swash::FontRef::from_index(font.data(), font.index() as usize)?;
+        let metrics = font.metrics(&[]);
+        let units = f32::from(metrics.units_per_em);
+        if units <= 0.0 {
+            return None;
+        }
+        let glyph = |c: char| Some(font.charmap().map(c)).filter(|&g| g != 0);
+        let advances = font.glyph_metrics(&[]);
+        Some(match metric {
+            AdjustMetric::ExHeight if metrics.x_height > 0.0 => metrics.x_height / units,
+            // 計量の表に x の高さが無い面は、「x」の字の囲みから量る。
+            AdjustMetric::ExHeight => {
+                let x = glyph('x')?;
+                self.glyph_ink(id, x)?.0
+            }
+            AdjustMetric::CapHeight => metrics.cap_height / units,
+            AdjustMetric::ChWidth => advances.advance_width(glyph('0')?) / units,
+            AdjustMetric::IcWidth => advances.advance_width(glyph('水')?) / units,
+            AdjustMetric::IcHeight => advances.advance_height(glyph('水')?) / units,
+        })
+    }
+
+    /// `font-size-adjust`: 字ごとに選んだ面の量に合わせて、大きさと送りとずれを掛け直す。
+    /// 量れない面の字はそのままにする。
+    fn adjust_sizes(
+        &mut self,
+        raw: &mut [RawGlyph],
+        deltas: &mut [Option<UprightDelta>],
+        target: f32,
+        metric: AdjustMetric,
+    ) {
+        for (i, g) in raw.iter_mut().enumerate() {
+            let Some(aspect) = self.aspect(g.font_id, metric) else {
+                continue;
+            };
+            let factor = target / aspect;
+            g.font_size *= factor;
+            g.w *= factor;
+            g.x_offset *= factor;
+            g.y_offset *= factor;
+            if let Some(delta) = deltas.get_mut(i).and_then(Option::as_mut) {
+                delta.advance *= factor;
+                delta.x *= factor;
+                delta.y *= factor;
+            }
+        }
+    }
+
     fn face_has(&mut self, id: fontdb::ID, c: char) -> bool {
         use skrifa::MetadataProvider as _;
         let db = self.fs.db();
@@ -1390,6 +1464,12 @@ impl Shaper<'_> {
         style: &ShapeStyle,
         base_offset: usize,
     ) -> Vec<Glyph> {
+        // `from-font` は、分けた区間でも同じ値になるように、要素の字体の量を先に数にする。
+        if style.size_adjust.is_from_font() {
+            let mut fixed = style.clone();
+            fixed.size_adjust = self.adjust_from_font(style);
+            return self.shape_run(text, size, vertical, &fixed, base_offset);
+        }
         #[cfg(test)]
         SHAPE_CALLS.set(SHAPE_CALLS.get() + 1);
         // unicode-range: runs outside the primary face's range
@@ -1590,9 +1670,9 @@ impl Shaper<'_> {
             stop: self.shared,
             top_to_bottom: false,
         };
-        let raw: Vec<RawGlyph> = self
-            .native
-            .shape_line(self.fs, text, &spec, &ShapeLevels::Detect);
+        let mut raw: Vec<RawGlyph> =
+            self.native
+                .shape_line(self.fs, text, &spec, &ShapeLevels::Detect);
         // 整形は途中の語で抜けることがある。途中までの字形は、本文と突き合わせずに捨てる。
         if self.shared.is_some_and(super::RunShared::cancelled) {
             return Vec::new();
@@ -1604,11 +1684,14 @@ impl Shaper<'_> {
             .filter(|(tag, value)| *value != 0 && VERTICAL_FEATURES.contains(&tag.as_str()))
             .filter_map(|(tag, _)| Some((tag.as_bytes().try_into().ok()?, 1)))
             .collect();
-        let deltas = if vertical && !upright_features.is_empty() {
+        let mut deltas = if vertical && !upright_features.is_empty() {
             self.upright_deltas(text, &spec, &upright_features, &raw)
         } else {
             Vec::new()
         };
+        if let Some(target) = style.size_adjust.number() {
+            self.adjust_sizes(&mut raw, &mut deltas, target, style.size_adjust.metric);
+        }
         // 立てる字の差。字の位置と字形で引くので、後で別の字体に引き直した字形には当たらない。
         let mut shifts: HashMap<(u32, fontdb::ID, u16), UprightDelta> = HashMap::new();
         // Byte offset -> char index map, built once: counting
@@ -1669,7 +1752,13 @@ impl Shaper<'_> {
                 font_size: g.font_size,
                 weight: g.font_weight,
                 flags: g.cache_key_flags,
-                advance: if keeps { g.w } else { size },
+                advance: if keeps {
+                    g.w
+                } else if style.size_adjust.is_none() {
+                    size
+                } else {
+                    g.font_size
+                },
                 // 字の大きさを空けた字形は、整形のずれを使わず、空けた場所に置く。
                 offset: if keeps {
                     offset_units(g.x_offset, -g.y_offset)

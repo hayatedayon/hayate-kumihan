@@ -1492,6 +1492,88 @@ fn set_given(given: &mut u8, bit: u8, on: bool) {
     }
 }
 
+/// `font-size-adjust` が使う字体の量。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub(crate) enum AdjustMetric {
+    #[default]
+    ExHeight,
+    CapHeight,
+    ChWidth,
+    IcWidth,
+    IcHeight,
+}
+
+/// `font-size-adjust`: 字の大きさを掛け直して、選んだ字体の量（x の高さなど）を
+/// `値 × 指定の大きさ` にそろえる。値は 1000 分の 1 単位で持つ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SizeAdjust {
+    value: u16,
+    pub(crate) metric: AdjustMetric,
+}
+
+impl SizeAdjust {
+    const OFF: u16 = u16::MAX;
+    const FROM_FONT: u16 = u16::MAX - 1;
+    pub(crate) const NONE: Self = Self {
+        value: Self::OFF,
+        metric: AdjustMetric::ExHeight,
+    };
+
+    pub(crate) fn is_none(self) -> bool {
+        self.value == Self::OFF
+    }
+
+    pub(crate) fn is_from_font(self) -> bool {
+        self.value == Self::FROM_FONT
+    }
+
+    /// 数の値。`none` と `from-font` では `None`。
+    pub(crate) fn number(self) -> Option<f32> {
+        (self.value < Self::FROM_FONT).then(|| f32::from(self.value) * 1e-3)
+    }
+
+    /// 量が同じで、値が `number` のもの。
+    pub(crate) fn with_number(self, number: f32) -> Self {
+        Self {
+            // 65.533 で止まる（残りは印に使う）。
+            value: (number * 1e3).round().min(f32::from(Self::FROM_FONT - 1)) as u16,
+            metric: self.metric,
+        }
+    }
+
+    /// `none | [ex-height | cap-height | ch-width | ic-width | ic-height]? [from-font | <number>]`。
+    pub(crate) fn parse(v: &str) -> Option<Self> {
+        let mut tokens = v.split_ascii_whitespace().map(ascii_lower);
+        let first = tokens.next()?;
+        let metric = match &*first {
+            "none" => return tokens.next().is_none().then_some(Self::NONE),
+            "ex-height" => Some(AdjustMetric::ExHeight),
+            "cap-height" => Some(AdjustMetric::CapHeight),
+            "ch-width" => Some(AdjustMetric::ChWidth),
+            "ic-width" => Some(AdjustMetric::IcWidth),
+            "ic-height" => Some(AdjustMetric::IcHeight),
+            _ => None,
+        };
+        let value = match metric {
+            Some(_) => tokens.next()?,
+            None => first,
+        };
+        if tokens.next().is_some() {
+            return None;
+        }
+        let adjust = Self {
+            value: Self::FROM_FONT,
+            metric: metric.unwrap_or_default(),
+        };
+        if &*value == "from-font" {
+            return Some(adjust);
+        }
+        let number: f32 = value.parse().ok()?;
+        (number.is_finite() && number >= 0.0).then(|| adjust.with_number(number))
+    }
+}
+
 /// 行の端の指定（`hanging-punctuation`、`text-indent` の `hanging`・`each-line`）と下線の置き方
 /// （`text-underline-position`）を 1 バイトにまとめる。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1817,6 +1899,8 @@ pub struct ComputedStyle {
     pub ruby_align: RubyAlign,
     /// `text-underline-offset` の px。`auto` は [`AUTO_UNDERLINE_OFFSET`]。
     pub text_underline_offset: f32,
+    /// `font-size-adjust`。
+    pub font_size_adjust: SizeAdjust,
     pub accent_color: Option<[u8; 4]>,
     pub caret_color: Option<[u8; 4]>,
     /// `text-emphasis-style` mark character (圏点の字形).
@@ -2049,6 +2133,7 @@ impl Default for ComputedStyle {
             list_style_image: None,
             ruby_align: RubyAlign::SpaceAround,
             text_underline_offset: AUTO_UNDERLINE_OFFSET,
+            font_size_adjust: SizeAdjust::NONE,
             accent_color: None,
             caret_color: None,
             emphasis_mark: None,
@@ -4601,6 +4686,7 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         font_feature_settings: parent.font_feature_settings.clone(),
         font_kerning: parent.font_kerning,
         font_stretch: parent.font_stretch,
+        font_size_adjust: parent.font_size_adjust,
         font_variation_settings: parent.font_variation_settings.clone(),
         unicode_bidi: parent.unicode_bidi,
         caption_side: parent.caption_side,
@@ -5077,6 +5163,7 @@ fn apply_font_declaration(
                 style.all_small_caps = false;
                 style.font_weight = weight;
                 style.font_stretch = stretch;
+                style.font_size_adjust = SizeAdjust::NONE;
                 style.line_height = None;
                 style.font_variant_numeric = Vec::new();
                 style.font_variant_ligatures = Vec::new();
@@ -5453,6 +5540,11 @@ fn apply_text_style_declaration(
         "text-underline-position" => {
             if let Some(rules) = parse_underline_position(v) {
                 style.edges.copy_from(rules, EdgeRules::POSITION);
+            }
+        }
+        "font-size-adjust" => {
+            if let Some(adjust) = SizeAdjust::parse(v) {
+                style.font_size_adjust = adjust;
             }
         }
         "ruby-align" => style.ruby_align = RubyAlign::parse(&v.to_ascii_lowercase()),
@@ -10352,6 +10444,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "list-style-image",
     "ruby-align",
     "text-underline-offset",
+    "font-size-adjust",
     "text-underline-position",
     "accent-color",
     "caret-color",
