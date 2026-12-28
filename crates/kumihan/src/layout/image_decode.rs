@@ -233,12 +233,36 @@ fn raster_reader(bytes: &[u8]) -> crate::Result<image::ImageReader<std::io::Curs
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| crate::Error::new(crate::ErrorKind::Corrupt, "the image cannot be read"))?;
+    reader.limits(raster_limits());
+    Ok(reader)
+}
+
+fn raster_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
     limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
     limits.max_alloc = Some(MAX_IMAGE_ALLOC);
-    reader.limits(limits);
-    Ok(reader)
+    limits
+}
+
+/// 画素を読む器。[`image::ImageReader::decode`] と同じく、出来上がりの分を先に上限から引いて、
+/// 読み手の中で使える量を残りにする。
+fn limited_decoder(bytes: &[u8]) -> crate::Result<impl image::ImageDecoder + '_> {
+    use image::ImageDecoder as _;
+    let mut decoder = raster_reader(bytes)?
+        .into_decoder()
+        .map_err(|error| raster_error(&error))?;
+    let mut limits = raster_limits();
+    limits
+        .reserve(decoder.total_bytes())
+        .and_then(|()| decoder.set_limits(limits))
+        .map_err(|error| raster_error(&error))?;
+    Ok(decoder)
+}
+
+/// 透明の無い 8 bit の色かグレーの絵。読んだ形から RGBA を作れる。
+fn is_opaque(color: image::ColorType) -> bool {
+    matches!(color, image::ColorType::Rgb8 | image::ColorType::L8)
 }
 
 fn raster_error(error: &image::ImageError) -> crate::Error {
@@ -363,12 +387,13 @@ pub(crate) fn decode_raster(
     bytes: &[u8],
     orientation: Orientation,
 ) -> crate::Result<Arc<DecodedImage>> {
-    if let Some(opaque) = opaque_decoder(bytes, orientation) {
-        return decode_opaque(opaque);
+    use image::ImageDecoder as _;
+    let decoder = limited_decoder(bytes)?;
+    if orientation == Orientation::NoTransforms && is_opaque(decoder.color_type()) {
+        return decode_opaque(decoder);
     }
-    let mut img = raster_reader(bytes)?
-        .decode()
-        .map_err(|error| raster_error(&error))?;
+    let mut img =
+        image::DynamicImage::from_decoder(decoder).map_err(|error| raster_error(&error))?;
     img.apply_orientation(orientation);
     let img = img.into_rgba8();
     let (width, height) = img.dimensions();
@@ -382,12 +407,8 @@ fn opaque_decoder(bytes: &[u8], orientation: Orientation) -> Option<impl image::
     if orientation != Orientation::NoTransforms {
         return None;
     }
-    let decoder = raster_reader(bytes).ok()?.into_decoder().ok()?;
-    let fits = matches!(
-        decoder.color_type(),
-        image::ColorType::Rgb8 | image::ColorType::L8
-    ) && decoder.total_bytes() <= MAX_IMAGE_ALLOC;
-    fits.then_some(decoder)
+    let decoder = limited_decoder(bytes).ok()?;
+    is_opaque(decoder.color_type()).then_some(decoder)
 }
 
 /// RGBA の置き場を 1 つだけ取り、その後ろの端にファイルの画素を読んで、前から RGBA に広げる。
@@ -540,6 +561,108 @@ mod tests {
                     "{at} {width}x{height}"
                 );
                 assert_eq!(decoded.rgba, pixels, "{at} {width}x{height}");
+            }
+        }
+    }
+
+    /// 書き出しの器を使わずに作った小さい見本（19 × 11）。
+    const SAMPLE_FILES: [(&str, &[u8]); 7] = [
+        (
+            "progressive",
+            include_bytes!("../../tests/images/progressive.jpg"),
+        ),
+        (
+            "progressive gray",
+            include_bytes!("../../tests/images/progressive-gray.jpg"),
+        ),
+        ("cmyk", include_bytes!("../../tests/images/cmyk.jpg")),
+        (
+            "oriented",
+            include_bytes!("../../tests/images/oriented.jpg"),
+        ),
+        (
+            "animated",
+            include_bytes!("../../tests/images/animated.webp"),
+        ),
+        (
+            "trns rgb",
+            include_bytes!("../../tests/images/trns-rgb.png"),
+        ),
+        (
+            "trns gray",
+            include_bytes!("../../tests/images/trns-gray.png"),
+        ),
+    ];
+
+    /// 全部の大きさの RGBA を作る道（`image` の `decode` のあと、向きと乗算済みを掛ける）。
+    fn reference(bytes: &[u8], orientation: Orientation) -> crate::Result<(u32, u32, Vec<u8>)> {
+        let mut image = raster_reader(bytes)?
+            .decode()
+            .map_err(|error| raster_error(&error))?;
+        image.apply_orientation(orientation);
+        let image = image.into_rgba8();
+        let (width, height) = image.dimensions();
+        Ok((width, height, premultiply(image.into_raw())))
+    }
+
+    fn assert_same_as_reference(bytes: &[u8], orientation: Orientation, name: &str) {
+        match (
+            decode_raster(bytes, orientation),
+            reference(bytes, orientation),
+        ) {
+            (Ok(ours), Ok((width, height, pixels))) => {
+                assert_eq!((ours.width, ours.height), (width, height), "{name}");
+                assert!(ours.rgba == pixels, "{name}");
+            }
+            (Err(ours), Err(theirs)) => assert_eq!(ours.kind(), theirs.kind(), "{name}"),
+            (ours, theirs) => panic!("{name}: {} {}", ours.is_ok(), theirs.is_ok()),
+        }
+    }
+
+    #[test]
+    fn sample_files_decode_to_the_pixels_of_the_whole_image() {
+        for (name, bytes) in SAMPLE_FILES {
+            assert_same_as_reference(bytes, Orientation::NoTransforms, name);
+            let (width, height, _) = raster_size(bytes, true).expect(name);
+            let (.., orientation) = raster_size(bytes, true).expect(name);
+            assert_same_as_reference(bytes, orientation, name);
+            let handle = ImageHandle::from_encoded(bytes.to_vec()).expect(name);
+            let whole = handle.decode().expect(name);
+            assert_eq!((whole.width, whole.height), (width, height), "{name}");
+            let copy = DecodedImage::new(whole.width, whole.height, whole.rgba.clone());
+            let held = ImageHandle::from_decoded(copy.expect("pixels"));
+            for max in [(1, 1), (5, 4), (width, height)] {
+                let scaled = handle.decode_scaled(max.0, max.1).expect(name);
+                let expected = held.decode_scaled(max.0, max.1).expect(name);
+                assert!(scaled.rgba == expected.rgba, "scaled {name} {max:?}");
+                let halved = handle.decode_halved(max.0, max.1).expect(name);
+                let expected = held.decode_halved(max.0, max.1).expect(name);
+                assert!(halved.rgba == expected.rgba, "halved {name} {max:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_that_turns_is_not_read_in_its_own_form() {
+        let bytes = include_bytes!("../../tests/images/oriented.jpg");
+        let (.., orientation) = raster_size(bytes, true).expect("size");
+        assert_ne!(orientation, Orientation::NoTransforms);
+        assert!(opaque_decoder(bytes, orientation).is_none());
+    }
+
+    #[test]
+    fn a_file_cut_short_gives_the_same_answer_as_the_whole_image_path() {
+        let cases = SAMPLE_FILES
+            .iter()
+            .map(|(name, bytes)| (*name, bytes.to_vec()))
+            .chain(
+                samples(33, 17)
+                    .into_iter()
+                    .map(|bytes| ("generated", bytes)),
+            );
+        for (name, bytes) in cases {
+            for length in [bytes.len() / 4, bytes.len() / 2, bytes.len() - 3] {
+                assert_same_as_reference(&bytes[..length], Orientation::NoTransforms, name);
             }
         }
     }

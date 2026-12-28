@@ -205,7 +205,8 @@ pub fn image_thumbnail_png(
 }
 
 /// [`crate::layout::decode_narrow`] の道で読める画像。SVG と、向きのある絵と、透明のある絵は
-/// `None`。
+/// `None`。ラスターを SVG より先に試すが、SVG は [`crate::layout::raster_size`] がすぐ断るので、
+/// 結果は変わらない。
 fn narrow_pixels(bytes: &[u8]) -> Option<Result<crate::layout::Narrow>> {
     let (_, _, orientation) = crate::layout::raster_size(bytes, true).ok()?;
     crate::layout::decode_narrow(bytes, orientation)

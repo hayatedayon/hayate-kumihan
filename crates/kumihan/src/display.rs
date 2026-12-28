@@ -3955,12 +3955,14 @@ impl DecodedImage {
 
     /// Half the width and half the height, an odd side rounded up: each pixel
     /// is the average of two by two pixels, the last row or column counted
-    /// twice on an odd side.
+    /// twice on an odd side. An image of 1 × 1 keeps its size. The images left
+    /// out of an SVG ([`images_left_out`](DecodedImage::images_left_out)) are
+    /// carried over.
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for pixels
-    /// that do not fill their size.
+    /// None for pixels made by [`new`](DecodedImage::new), which fill their
+    /// size.
     pub fn halved(&self) -> crate::Result<Self> {
         let (width, height) = (self.width as usize, self.height as usize);
         let rgba = crate::layout::halve::<4>(&self.rgba, width, height, |pixel| pixel);
@@ -4401,7 +4403,19 @@ impl ImageHandle {
 
     /// The pixels halved, again and again, until they fit in `max_width` by
     /// `max_height`: each halving averages two by two pixels, and an odd side
-    /// rounds up. The result is the same as halving the pixels of
+    /// rounds up. The result is the first such step that fits, so it is not
+    /// stretched to the space asked for: a side is at most what was asked for
+    /// and can be much smaller. For an exact fit use
+    /// [`decode_scaled`](ImageHandle::decode_scaled). An image that already
+    /// fits comes as [`decode`](ImageHandle::decode) gives it. There is no
+    /// limit on the number of halvings.
+    ///
+    /// An SVG is drawn at its own size and then halved; to draw one at another
+    /// size use [`decode_at`](ImageHandle::decode_at) (see
+    /// [`is_scalable`](ImageHandle::is_scalable)). A handle made
+    /// [from pixels](ImageHandle::from_decoded) halves the pixels it holds.
+    ///
+    /// The result is the same as halving the pixels of
     /// [`decode`](ImageHandle::decode) with [`DecodedImage::halved`], but a
     /// raster image without transparency and without an orientation to apply
     /// is halved as it comes out of its file, so the pixels of its own size are
@@ -4463,7 +4477,9 @@ impl ImageHandle {
     /// An estimate of the work of [`decode_at`](ImageHandle::decode_at), to
     /// compare with a budget for one drawing. It is counted in bytes, but it is
     /// not the memory that is allocated. For
-    /// [`decode`](ImageHandle::decode), ask with
+    /// [`decode`](ImageHandle::decode),
+    /// [`decode_scaled`](ImageHandle::decode_scaled) and
+    /// [`decode_halved`](ImageHandle::decode_halved), ask with
     /// [`width`](ImageHandle::width) and [`height`](ImageHandle::height).
     ///
     /// 0 for an image that [holds its pixels](ImageHandle::holds_pixels). For
