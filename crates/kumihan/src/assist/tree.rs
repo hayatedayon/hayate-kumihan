@@ -2013,8 +2013,9 @@ impl Builder<'_> {
         self.close_to(same);
         self.open_nodes(&outer, same, start);
         let mut rare = self.ruby_rare(inline, range);
-        // 親の字が全部落ちて `br` だけが残るルビは、画面と読み上げに合わせて読みを持たない。
-        if dropped && parts.iter().all(|part| part.5) {
+        // 親の字が落ちて `br` と空白だけが残るルビは、画面と読み上げに合わせて読みを持たない。
+        let blank = |from, to| self.tree.text(from, to).chars().all(char::is_whitespace);
+        if dropped && parts.iter().all(|part| part.5 || blank(part.0, part.1)) {
             (rare.reading, rare.reading_hidden) = (None, false);
         }
         if breaks.is_empty()

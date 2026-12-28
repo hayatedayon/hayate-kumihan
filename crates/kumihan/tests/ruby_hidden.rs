@@ -208,3 +208,90 @@ fn a_ruby_keeps_its_number_when_the_start_of_the_base_is_hidden() {
     };
     assert_eq!(ruby(&screen), ruby(&book));
 }
+
+/// 組んだ 1 ページ目に出る字。
+fn drawn(body: &str) -> String {
+    let (opened, mut settings) = session(body);
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let font = engine
+        .load_user_font_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fonts/HayateTestSerif.ttf"
+        ))
+        .unwrap();
+    settings.font_family = font.families[0].clone();
+    let page = engine
+        .session(opened.book().clone())
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages
+        .remove(0);
+    page.items()
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Glyph(g) => Some(g.source_char()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_hidden_base_with_only_spaces_left_has_no_reading() {
+    let hidden = "<span style=\"display:none\">隠</span>";
+    for base in [format!("{hidden} "), format!(" {hidden}")] {
+        let body = format!("<p>前<ruby>{base}<rt>かんじ</rt></ruby>後</p>");
+        let (speech, tree) = spoken(&body);
+        assert!(!speech.contains("かんじ"), "{body}: {speech:?}");
+        assert!(!tree.contains("かんじ"), "{body}: {tree:?}");
+        assert!(!drawn(&body).contains('か'), "{body}: {}", drawn(&body));
+    }
+}
+
+#[test]
+fn text_added_around_a_reading_is_not_drawn_when_the_base_is_hidden() {
+    let body = "<style>rt::before{content:\"（\"}rt::after{content:\"）\"}</style>\
+                <p>前<ruby><span style=\"display:none\">隠</span><rt>かんじ</rt></ruby>後</p>";
+    assert_eq!(drawn(body), "前後");
+    let (_, tree) = spoken(body);
+    assert_eq!(tree, "前後");
+}
+
+#[test]
+fn a_numbered_ruby_with_generated_text_inside_keeps_its_number() {
+    // 頭の区切りは CSS で落ち、空白の後と親の字の途中に生成した字が入る。
+    let style = "<style>b::before{content:\"【\"}b::after{content:\"】\"}</style>";
+    let hidden = "<span style=\"display:none\">隠</span>";
+    for base in [
+        format!("{hidden}漢 <b>字</b>"),
+        format!("{hidden}<b>漢</b>字"),
+        format!("{hidden}漢<b>中</b>字"),
+    ] {
+        let body = format!("{style}<p>前<ruby>{base}<rt>かんじ</rt></ruby>後</p>");
+        let (mut session, settings) = session(&body);
+        let screen = session
+            .accessibility_tree(0, &settings, &A11yOptions::new())
+            .unwrap();
+        let book = session
+            .book()
+            .chapter(0)
+            .unwrap()
+            .accessibility_tree()
+            .unwrap();
+        let ruby = |tree: &hayate_kumihan::assist::A11yTree| {
+            tree.nodes()
+                .find(|node| node.role() == A11yRole::Ruby)
+                .map(|node| node.id())
+                .unwrap()
+        };
+        assert_eq!(ruby(&screen), ruby(&book), "{body}");
+        let added: Vec<&str> = screen
+            .nodes()
+            .filter_map(|node| node.generated_text())
+            .collect();
+        assert_eq!(added, ["【", "】"], "{body}");
+    }
+}

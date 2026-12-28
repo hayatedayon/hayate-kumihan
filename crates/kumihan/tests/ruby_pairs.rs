@@ -210,3 +210,98 @@ fn generated_characters_stay_with_their_reading_across_a_break() {
         );
     }
 }
+
+#[test]
+fn a_pair_without_a_reading_keeps_the_next_reading_with_its_own_base() {
+    // 2 組目の読みが空。3 組目の読みは、空の組の親文字へ移らない。
+    let ruby = |first: &str, second: &str| {
+        format!(
+            "<p><ruby><rb>熟</rb>{first}<rb>中</rb>{second}<rb>語</rb>\
+             <rt>じゅく</rt><rt></rt><rt>ご</rt></ruby></p>"
+        )
+    };
+    for vertical in [false, true] {
+        assert_eq!(
+            lines(&ruby("", "<br/>"), vertical),
+            own(&[("熟中", "じゅく"), ("語", "ご")]),
+            "{vertical}"
+        );
+        assert_eq!(
+            lines(&ruby("<br/>", ""), vertical),
+            own(&[("熟", "じゅく"), ("中語", "ご")]),
+            "{vertical}"
+        );
+    }
+}
+
+#[test]
+fn a_reading_that_starts_with_a_zero_width_character_stays_with_its_base() {
+    let body = "<p><ruby>熟<rt>じゅく</rt><br/>中<rt>\u{200b}ちゅう</rt><br/>\
+                語<rt>ご</rt></ruby></p>";
+    let filler = "あ".repeat(19);
+    let wrapped = format!(
+        "<p>{filler}<ruby>熟<rt>じゅく</rt>中<rt>\u{200b}ちゅう</rt>語<rt>ご</rt></ruby></p>"
+    );
+    for vertical in [false, true] {
+        let drawn = |body: &str| -> Vec<(String, String)> {
+            let mut rows = lines(body, vertical);
+            for row in &mut rows {
+                row.1.retain(|c| c != '\u{200b}');
+            }
+            rows
+        };
+        assert_eq!(
+            drawn(body),
+            own(&[("熟", "じゅく"), ("中", "ちゅう"), ("語", "ご")]),
+            "{vertical}"
+        );
+        assert_eq!(
+            drawn(&wrapped),
+            own(&[
+                (format!("{filler}熟").as_str(), "じゅく"),
+                ("中語", "ちゅうご")
+            ]),
+            "{vertical}"
+        );
+    }
+}
+
+#[test]
+fn a_single_reading_stays_with_its_base_when_more_base_follows() {
+    // `rt` の後ろに続く親文字は読みの無い組で、行が分かれても読みは前の字に残る。
+    let body = "<p><ruby>漢<rt>かんじ</rt><br/>字</ruby></p>";
+    for vertical in [false, true] {
+        let rows = lines(body, vertical);
+        assert_eq!(rows.first(), Some(&own(&[("漢", "かんじ")])[0]), "{rows:?}");
+    }
+}
+
+#[test]
+fn a_reading_in_a_second_annotation_does_not_add_a_pair() {
+    let body = "<p><ruby>漢<br/>字<rt>かんじ</rt><rtc><rt>a</rt><rt>b</rt></rtc></ruby></p>";
+    for vertical in [false, true] {
+        assert_eq!(
+            lines(body, vertical),
+            own(&[("漢", "かん"), ("字", "じ")]),
+            "{vertical}"
+        );
+    }
+}
+
+#[test]
+fn a_break_between_pairs_of_a_right_to_left_base_keeps_each_reading() {
+    for (first, second) in [("אב", "גד"), ("اب", "تث")] {
+        let body =
+            format!("<p dir=\"rtl\"><ruby>{first}<rt>x</rt><br/>{second}<rt>yyyyy</rt></ruby></p>");
+        let rows = lines(&body, false);
+        let sorted: Vec<(String, String)> = rows
+            .into_iter()
+            .map(|(base, reading)| {
+                let mut chars: Vec<char> = base.chars().collect();
+                chars.sort_unstable();
+                (chars.into_iter().collect(), reading)
+            })
+            .collect();
+        assert_eq!(sorted, own(&[(first, "x"), (second, "yyyyy")]), "{body}");
+    }
+}

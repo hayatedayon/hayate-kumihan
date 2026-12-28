@@ -56,8 +56,13 @@ impl Pairing {
 
     /// 読みが 1 つ、`end` バイトまで来た。組にする親の字が無ければ、空の親の字と組にする。
     pub(crate) fn reading(&mut self, end: usize) {
-        self.rt_end = position(end);
+        let end = position(end);
         self.read = true;
+        // 親の字も読みも進まない組は作らない（`rtc` の中の `rt` は、読みに字を足さない）。
+        if self.next.is_none() && end == self.rt_end {
+            return;
+        }
+        self.rt_end = end;
         let base_end = match self.next.take() {
             Some(base_end) => {
                 self.next = self.waiting.pop_front();

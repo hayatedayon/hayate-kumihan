@@ -275,6 +275,8 @@ impl GlyphMarks {
     const TAB: u8 = 4;
     /// ルビの親の字と読みで、組の始まる字形。
     const PAIR_START: u8 = 8;
+    /// ルビの親の字で、読みの無い組の始まる字形。
+    const UNREAD_PAIR: u8 = 16;
 
     fn before_soft_hyphen(self) -> bool {
         self.0 & Self::BEFORE_SOFT_HYPHEN != 0
@@ -288,8 +290,19 @@ impl GlyphMarks {
         self.0 |= Self::PAIR_START;
     }
 
-    fn clear_pair_start(&mut self) {
-        self.0 &= !Self::PAIR_START;
+    fn unread_pair(self) -> bool {
+        self.0 & Self::UNREAD_PAIR != 0
+    }
+
+    fn set_unread_pair(&mut self) {
+        self.0 |= Self::UNREAD_PAIR;
+    }
+
+    /// 組の頭の印を、前に足した字 `first` へ移す。
+    fn move_pair_marks(&mut self, first: &mut Self) {
+        let marks = Self::PAIR_START | Self::UNREAD_PAIR;
+        first.0 |= self.0 & marks;
+        self.0 &= !marks;
     }
 
     fn set_before_soft_hyphen(&mut self) {
@@ -3526,7 +3539,7 @@ fn push_broken_ruby(ruby: Item, breaks: &[u32], items: &mut Vec<Item>) {
         // 読みは前進幅のある字形で数える。
         let upto = uptos.next().unwrap_or(usize::MAX);
         let mut reading: Vec<Glyph> = std::iter::from_fn(|| {
-            let g = rt.next_if(|g| g.advance <= 0.0 || done_rt < upto)?;
+            let g = rt.next_if(|g| done_rt < upto || !ends_reading(g))?;
             done_rt += usize::from(g.advance > 0.0);
             Some(g)
         })
@@ -3561,7 +3574,8 @@ fn push_broken_ruby(ruby: Item, breaks: &[u32], items: &mut Vec<Item>) {
 }
 
 /// 組の境の字形に印を付ける。`base_at` は親の字の番号の本文での位置、読みの字形は
-/// `rt_from` からの読みの字の番号を持つ。片側の字が進まない境には付けない。
+/// `rt_from` からの読みの字の番号を持つ。親の字の
+/// 組の境には、読みの有無によらず印を付ける。読みの字形の印は、読みのある組の頭に付ける。
 fn mark_ruby_pairs(
     base: &mut [Glyph],
     rt_glyphs: &mut [Glyph],
@@ -3571,7 +3585,8 @@ fn mark_ruby_pairs(
     base_at: impl Fn(usize) -> usize,
 ) {
     let (mut base_next, mut rt_next, mut byte, mut chars) = (0, 0, 0, rt_from);
-    let (mut base_last, mut rt_last) = (0, 0);
+    // 今の組の、親の字と読みの始まる字形。
+    let (mut from, mut rt_start) = (0, 0);
     for pair in pairs {
         let at = base_at(pair.base_end as usize);
         while base
@@ -3589,14 +3604,20 @@ fn mark_ruby_pairs(
         {
             rt_next += 1;
         }
-        if base_next <= base_last || base_next >= base.len() || rt_next <= rt_last {
-            continue;
+        // 親の字の字形が無い組（`br` だけの組や、余った読み）の読みは、後ろの組へ渡す。
+        if base_next > from && from < base.len() {
+            let unread = rt_next <= rt_start;
+            if from > 0 {
+                base[from].marks.set_pair_start();
+                if let Some(g) = rt_glyphs.get_mut(rt_start).filter(|_| !unread) {
+                    g.marks.set_pair_start();
+                }
+            }
+            if unread {
+                base[from].marks.set_unread_pair();
+            }
+            (from, rt_start) = (base_next, rt_next);
         }
-        base[base_next].marks.set_pair_start();
-        if let Some(g) = rt_glyphs.get_mut(rt_next) {
-            g.marks.set_pair_start();
-        }
-        (base_last, rt_last) = (base_next, rt_next);
     }
 }
 
@@ -3644,6 +3665,13 @@ impl<'a> RubySplit<'a> {
             .iter()
             .position(|g| g.marks.pair_start())
             .map_or(self.base.len(), |i| after + i);
+        if self
+            .base
+            .get(self.at.from)
+            .is_some_and(|g| g.marks.unread_pair())
+        {
+            return;
+        }
         while let Some(g) = self.rt.get(self.at.rt_next) {
             if g.marks.pair_start() {
                 if skip == 0 {
@@ -3667,6 +3695,12 @@ impl<'a> RubySplit<'a> {
             .checked_div(len)
             .map_or(self.at.read_to, |n| self.at.read + n)
     }
+}
+
+/// 前の字の読みを取り終えた後で、読みの字形 `g` から後ろの組のものになるか。前進幅の無い字形は
+/// 前の字の読みに付けるが、組の頭の字形は後ろの組に置く。
+fn ends_reading(g: &Glyph) -> bool {
+    g.advance > 0.0 || g.marks.pair_start()
 }
 
 /// 行の頭から分けるルビの、切る所。
@@ -3723,7 +3757,7 @@ fn cut_ruby(
         }
         let upto = split.reading(k);
         while let Some(g) = rt.get(rt_end) {
-            if (g.advance > 0.0 && rt_count >= upto) || reading > room {
+            if (rt_count >= upto && ends_reading(g)) || reading > room {
                 break;
             }
             reading += g.advance;
@@ -3777,7 +3811,7 @@ fn cut_ruby(
     .reading(k);
     let (mut rt_end, mut rt_count) = (at.rt_at, at.rt_count);
     while let Some(g) = rt.get(rt_end) {
-        if g.advance > 0.0 && rt_count >= upto {
+        if rt_count >= upto && ends_reading(g) {
             break;
         }
         rt_count += usize::from(g.advance > 0.0);
@@ -3829,7 +3863,7 @@ fn ruby_cluster_width(base: &[Glyph], rt: &[Glyph]) -> f32 {
         let upto = split.reading(k);
         let mut reading = 0.0f32;
         while let Some(g) = rt.get(rt_end) {
-            if g.advance > 0.0 && rt_count >= upto && k < base.len() {
+            if rt_count >= upto && ends_reading(g) && k < base.len() {
                 break;
             }
             reading += g.advance;
@@ -12313,8 +12347,11 @@ fn chapter_segments(
                             })
                             .collect();
                     }
-                    // 親の字が全部消えたルビは、読みも組まない（読み上げと木も読まない）。
-                    if hidden_part && base_glyphs.is_empty() {
+                    // 親の字が全部消えたか空白だけが残るルビは、読みも組まない（読み上げと木も
+                    // 読まない）。
+                    let reading_dropped =
+                        hidden_part && base_glyphs.iter().all(|g| g.ch.is_whitespace());
+                    if reading_dropped {
                         rt_glyphs.clear();
                     }
                     if !ruby_runs.pairs().is_empty() {
@@ -12331,7 +12368,7 @@ fn chapter_segments(
                     if (has_before || has_after) && !marks.is_empty() {
                         for (rt_side, glyphs) in [(false, &mut base_glyphs), (true, &mut rt_glyphs)]
                         {
-                            if rt_side && !settings.ruby_visible {
+                            if rt_side && (reading_dropped || !settings.ruby_visible) {
                                 continue;
                             }
                             let mut generator = Generator {
@@ -12419,10 +12456,7 @@ fn chapter_segments(
                                 if let (true, Some(next), Some(first)) =
                                     (entering, rest.peek_mut(), added.first_mut())
                                 {
-                                    if next.marks.pair_start() {
-                                        next.marks.clear_pair_start();
-                                        first.marks.set_pair_start();
-                                    }
+                                    next.marks.move_pair_marks(&mut first.marks);
                                 }
                                 glyphs.extend(added);
                             }
@@ -14835,7 +14869,7 @@ impl<'a> LineBreaker<'a> {
                             fit += 1;
                         }
                         // 組の境があれば、収まる中で最後の境で分ける。無ければ次の行へ送り、
-                        // 行の頭でも収まらない組だけを途中で分ける。
+                        // 行の頭（字下げと空きだけの行も含む）でも収まらない組だけを途中で分ける。
                         if fit < base.len() {
                             let start = base[1..=fit]
                                 .iter()
@@ -14857,12 +14891,15 @@ impl<'a> LineBreaker<'a> {
                         if fit >= 1 && fit < base.len() {
                             // 読みは前進幅のある字形で数え、記号は親の字と同じ側に残す。
                             let rt_fit = RubySplit::new(base, rt).reading(fit);
+                            let mut count = 0;
                             let cut = rt
                                 .iter()
-                                .enumerate()
-                                .filter(|(_, g)| g.advance > 0.0)
-                                .nth(rt_fit)
-                                .map_or(rt.len(), |(i, _)| i);
+                                .position(|g| {
+                                    let end = count >= rt_fit && ends_reading(g);
+                                    count += usize::from(g.advance > 0.0);
+                                    end
+                                })
+                                .unwrap_or(rt.len());
                             let head = Item::Ruby {
                                 base: base[..fit].to_vec(),
                                 rt: rt[..cut].to_vec(),
