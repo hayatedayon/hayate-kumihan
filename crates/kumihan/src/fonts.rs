@@ -1043,9 +1043,9 @@ const MAX_ROW_WORK: u64 = 100_000_000;
 const MIN_ROW_WORK: u64 = 65_536;
 
 /// 字の縁の下限。小さい字の込んだ字形は線が隣の画に重なり、手間が大きさの 2 乗ほどには
-/// 減らないので、単色の塗りより高くする。OS の字体のいちばん込んだ字で測り、10 画素までは
-/// 太さが大きさの 1/4 でも 4 倍の余裕がある。
-const MIN_LINE_ROW_WORK: u64 = 3 << 18;
+/// 減らないので、単色の塗りより高くする。13 画素までがこの下限に当たる。OS の字体のいちばん
+/// 込んだ字で測り、太さが大きさの 1/4 でも、6〜64 画素のどの大きさにも 4 倍以上の余裕がある。
+const MIN_LINE_ROW_WORK: u64 = 1 << 20;
 
 /// 色の層は 1 字形で道を何度も塗り、小さい字でも手間があまり減らないので、下限を高くする。
 const MIN_COLOR_ROW_WORK: u64 = 3 << 22;
@@ -1097,7 +1097,7 @@ fn color_work_limit(width: u32, height: u32, size: f32) -> u64 {
 /// 近く増える。縁は字より太って重なるので、画像の画素でなく字の大きさで決める。手間は
 /// 線にした道で数える。
 fn line_work_limit(size: f32) -> u64 {
-    ((f64::from(size) * f64::from(size) * 4096.0) as u64)
+    ((f64::from(size) * f64::from(size) * 6144.0) as u64)
         .clamp(MIN_LINE_ROW_WORK, MAX_DENSE_ROW_WORK)
 }
 
@@ -2745,7 +2745,7 @@ mod tests {
         assert_eq!(fill_work_limit(3000, 3000, 10.0), 61 * 61 * 256);
         assert_eq!(line_work_limit(2.0), MIN_LINE_ROW_WORK);
         assert_eq!(line_work_limit(10.0), MIN_LINE_ROW_WORK);
-        assert_eq!(line_work_limit(100.0), 100 * 100 * 4096);
+        assert_eq!(line_work_limit(100.0), 100 * 100 * 6144);
         assert_eq!(line_work_limit(1000.0), MAX_DENSE_ROW_WORK);
     }
 
@@ -2818,16 +2818,15 @@ mod tests {
                         );
                         seen += 1;
                         // 縁も同じ字形で確かめる。太さは字の大きさに合わせた 4 通りと、
-                        // 小さい字の 1 画素。4000 画素の太い縁は上限に当たることがあるので除く。
-                        if size > 2048.0 {
-                            continue;
-                        }
+                        // 小さい字の 1 画素。4000 画素の太い縁は上限に当たることがあるので、
+                        // 細い縁だけを確かめる。
+                        let parts: &[f32] = if size > 2048.0 {
+                            &[32.0]
+                        } else {
+                            &[32.0, 16.0, 8.0, 4.0]
+                        };
                         let thin = (size <= 16.0).then_some(1.0);
-                        for width in [32.0, 16.0, 8.0, 4.0]
-                            .map(|part| size / part)
-                            .into_iter()
-                            .chain(thin)
-                        {
+                        for width in parts.iter().map(|part| size / part).chain(thin) {
                             let line = stroked(outline.path(), width).expect(&name);
                             if outline_pixels(&line).is_some_and(|pixels| pixels > MAX_GLYPH_PIXELS)
                             {
