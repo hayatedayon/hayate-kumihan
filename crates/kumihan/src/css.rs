@@ -2092,6 +2092,15 @@ a { color: #0645ad; }
 ruby rt { font-size: 50%; }
 u, ins { text-decoration: underline; }
 s, del, strike { text-decoration: line-through; }
+table { display: table; }
+thead { display: table-header-group; }
+tbody { display: table-row-group; }
+tfoot { display: table-footer-group; }
+tr { display: table-row; }
+td, th { display: table-cell; }
+caption { display: table-caption; }
+col { display: table-column; }
+colgroup { display: table-column-group; }
 th { font-weight: bold; }
 small { font-size: 0.8em; }
 center { text-align: center; }
@@ -4058,6 +4067,13 @@ fn can_skip_contents(tag: &str, display: Display, display_declared: bool) -> boo
     }
     match display {
         Display::Inline | Display::Contents | Display::None => false,
+        // 表の中の行・行の集まり・列の箱は、大きさを切り離せない。
+        Display::TableRowGroup
+        | Display::TableHeaderGroup
+        | Display::TableFooterGroup
+        | Display::TableRow
+        | Display::TableColumnGroup
+        | Display::TableColumn => false,
         d if d.is_block_like() => display_declared || crate::html::is_ruby_boundary(tag),
         _ => true,
     }
@@ -12168,6 +12184,73 @@ mod tests {
                 Some(1.0),
                 "{value}"
             );
+        }
+    }
+
+    #[test]
+    fn table_elements_get_their_display_from_the_default_sheet() {
+        let css = StyleSheet::parse("");
+        for (tag, display) in [
+            ("table", Display::Table),
+            ("thead", Display::TableHeaderGroup),
+            ("tbody", Display::TableRowGroup),
+            ("tfoot", Display::TableFooterGroup),
+            ("tr", Display::TableRow),
+            ("td", Display::TableCell),
+            ("th", Display::TableCell),
+            ("caption", Display::TableCaption),
+            ("col", Display::TableColumn),
+            ("colgroup", Display::TableColumnGroup),
+        ] {
+            let path = vec![elem("body", None), elem(tag, None)];
+            assert_eq!(css.resolve_path(&path, &ctx()).display, display, "{tag}");
+        }
+        let book = StyleSheet::parse("table { display: block }");
+        let path = vec![elem("body", None), elem("table", None)];
+        assert_eq!(book.resolve_path(&path, &ctx()).display, Display::Block);
+    }
+
+    #[test]
+    fn a_shift_outside_a_table_does_not_reach_into_its_cells() {
+        let css = StyleSheet::parse(".up { vertical-align: super }");
+        let mut path = vec![
+            elem("body", None),
+            elem("span", Some("up")),
+            elem("span", None),
+        ];
+        assert!(css.resolve_path(&path, &ctx()).baseline_shift != 0.0);
+        for tag in ["table", "tr", "td", "th", "caption"] {
+            path = vec![
+                elem("body", None),
+                elem("span", Some("up")),
+                elem(tag, None),
+            ];
+            assert_eq!(css.resolve_path(&path, &ctx()).baseline_shift, 0.0, "{tag}");
+        }
+        path = vec![elem("body", None), elem("td", None), elem("sub", None)];
+        let in_cell = css.resolve_path(&path, &ctx()).baseline_shift;
+        path = vec![elem("body", None), elem("p", None), elem("sub", None)];
+        assert_eq!(in_cell, css.resolve_path(&path, &ctx()).baseline_shift);
+    }
+
+    #[test]
+    fn rows_and_columns_are_not_skipped_by_content_visibility() {
+        let css = StyleSheet::parse("* { content-visibility: hidden }");
+        for tag in ["tr", "tbody", "col"] {
+            let path = vec![elem("body", None), elem(tag, None)];
+            assert!(!css.resolve_path(&path, &ctx()).content_hidden, "{tag}");
+        }
+        for value in ["table-row", "table-row-group", "table-column"] {
+            let css = StyleSheet::parse(&format!(
+                "div {{ display: {value}; content-visibility: hidden }}"
+            ));
+            let path = vec![elem("body", None), elem("div", None)];
+            assert!(!css.resolve_path(&path, &ctx()).content_hidden, "{value}");
+        }
+        for tag in ["table", "td", "th", "caption", "div"] {
+            let css = StyleSheet::parse(&format!("{tag} {{ content-visibility: hidden }}"));
+            let path = vec![elem("div", None), elem(tag, None)];
+            assert!(css.resolve_path(&path, &ctx()).content_hidden, "{tag}");
         }
     }
 
