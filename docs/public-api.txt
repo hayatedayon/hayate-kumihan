@@ -981,7 +981,7 @@ SearchHit | struct [non_exhaustive] | { range: ChapterRange, snippet: String, sn
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .position:fn(self: &Self) -> BookPosition
-SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool, fold_diacritics: bool, whole_words: bool, skip_hidden: bool }
+SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, after: Option<ChapterRange>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool, fold_diacritics: bool, whole_words: bool, skip_hidden: bool }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .with_chapter_end:fn<impl Into<Option<usize>>>(self: Self, value: impl Into) -> Self
@@ -1961,7 +1961,7 @@ search::SearchHit | struct [non_exhaustive] | { range: ChapterRange, snippet: St
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .position:fn(self: &Self) -> BookPosition
-search::SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool, fold_diacritics: bool, whole_words: bool, skip_hidden: bool }
+search::SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, after: Option<ChapterRange>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool, fold_diacritics: bool, whole_words: bool, skip_hidden: bool }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .with_chapter_end:fn<impl Into<Option<usize>>>(self: Self, value: impl Into) -> Self

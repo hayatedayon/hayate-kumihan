@@ -71,11 +71,8 @@ pub struct SearchResults {
     /// the most that one search gives. There may or may not be more hits, and
     /// `unread` covers only the chapters searched until then.
     ///
-    /// To go on, search again with [`SearchOptions::chapter_start`] set to the
-    /// chapter of the last hit, and skip the hits you already have. When
-    /// that chapter alone has more hits than this call may hand over, the search
-    /// stops at the same place again; raise [`SearchOptions::max_hits`] then. The
-    /// hits of one chapter beyond 10,000 cannot be reached.
+    /// To go on, search again with [`SearchOptions::after`] set to the range of
+    /// the last hit.
     pub stopped: bool,
 }
 
@@ -92,11 +89,8 @@ pub struct SearchSummary {
     /// `false`. There may or may not be more hits, and `unread` covers only the
     /// chapters searched until then.
     ///
-    /// To go on, search again with [`SearchOptions::chapter_start`] set to the
-    /// chapter of the last hit, and skip the hits you already have. When
-    /// that chapter alone has more hits than this call may hand over, the search
-    /// stops at the same place again; raise [`SearchOptions::max_hits`] then. The
-    /// hits of one chapter beyond 10,000 cannot be reached.
+    /// To go on, search again with [`SearchOptions::after`] set to the range of
+    /// the last hit.
     pub stopped: bool,
 }
 
@@ -190,6 +184,21 @@ pub struct SearchOptions {
     pub chapter_start: usize,
     /// Chapter to stop before; `None` searches to the end.
     pub chapter_end: Option<usize>,
+    /// Give only the hits after this range, to go on from the last hit of an
+    /// earlier search with the same query and options.
+    ///
+    /// Hits are ordered by chapter, then by where they start, then by where
+    /// they end. Only those that come later in this order are given, so a hit
+    /// that overlaps the range but starts later is given too. The range need
+    /// not be that of a hit, and offsets past the end of the chapter leave
+    /// nothing of that chapter. Chapters before the chapter of the range are
+    /// not read, so they are not listed as unread again. With
+    /// [`chapter_start`](SearchOptions::chapter_start) both apply.
+    ///
+    /// Going on within a chapter searches the whole chapter again: with `h`
+    /// hits in one chapter and `m` hits a call, the chapter is searched about
+    /// `h / m` times.
+    pub after: Option<ChapterRange>,
     /// Hit cap for this call; 0 uses the built-in cap
     /// (10,000). Larger values are clamped to the built-in cap.
     pub max_hits: usize,
@@ -278,6 +287,7 @@ impl Default for SearchOptions {
             regex: false,
             chapter_start: 0,
             chapter_end: None,
+            after: None,
             max_hits: 0,
             non_linear: NonLinear::OutOfFlow,
             readings: false,
@@ -987,7 +997,7 @@ pub(crate) fn collect_hits(
 /// Streaming search: each hit is handed to `on_hit` as soon as
 /// it is found, chapter by chapter, so hosts can show results
 /// incrementally or stop early. Return `false` from `on_hit`
-/// to stop. Combine with `chapter_start`/`chapter_end`/`max_hits` in
+/// to stop. Combine with `chapter_start`/`chapter_end`/`after`/`max_hits` in
 /// [`SearchOptions`] to page through a large book.
 ///
 /// A chapter that cannot be read is listed in [`SearchSummary::unread`] and the
@@ -1116,8 +1126,11 @@ fn search_chapters(
         .chapter_end
         .unwrap_or(book.chapters.len())
         .min(book.chapters.len());
+    let first_chapter = options.after.map_or(options.chapter_start, |after| {
+        options.chapter_start.max(after.chapter_index())
+    });
     for (ci, chapter) in book.chapters.iter().enumerate() {
-        if ci < options.chapter_start || ci >= chapter_end {
+        if ci < first_chapter || ci >= chapter_end {
             continue;
         }
         // Auxiliary (linear="no") chapters are not part of the
@@ -1156,7 +1169,15 @@ fn search_chapters(
             let q = &plain_query;
             // 隠れた字の範囲は、当たりのある章だけで求める。
             let mut ranges: Option<Arc<Vec<TextRange>>> = None;
+            // この章の中で、ここより後の当たりだけを渡す。当たりは始まり、終わりの順に来る。
+            let after = options
+                .after
+                .filter(|after| after.chapter_index() == ci)
+                .map(|after| (after.range().start().get(), after.range().end().get()));
             let mut deliver = |start: usize, end: usize, in_reading: bool| {
+                if after.is_some_and(|after| (start, end) <= after) {
+                    return true;
+                }
                 let visibility = match hidden_of.as_mut() {
                     None => HitVisibility::NotChecked,
                     Some(hidden_of) => {
@@ -1400,6 +1421,167 @@ mod tests {
 
     fn in_text(texts: &[&str]) -> Vec<(String, bool)> {
         texts.iter().map(|t| (t.to_string(), false)).collect()
+    }
+
+    /// (章, 始まり, 終わり, 読みの当たりか)。
+    type Place = (usize, usize, usize, bool);
+
+    fn place(hit: &SearchHit) -> Place {
+        let range = hit.range.range();
+        let (start, end) = (range.start().get(), range.end().get());
+        (hit.range.chapter_index(), start, end, hit.in_reading)
+    }
+
+    fn unsplit(book: &Book, query: &str, options: &SearchOptions) -> Vec<Place> {
+        let results = search_book(book, query, options).unwrap();
+        results.hits.iter().map(place).collect()
+    }
+
+    /// `max_hits` 件ずつ、前の最後の当たりの後から探し直して、全部を集める。
+    fn paged(book: &Book, query: &str, options: &SearchOptions, max_hits: usize) -> Vec<Place> {
+        let mut options = SearchOptions {
+            max_hits,
+            ..options.clone()
+        };
+        let mut found = Vec::new();
+        loop {
+            let results = search_book(book, query, &options).unwrap();
+            found.extend(results.hits.iter().map(place));
+            if !results.stopped {
+                return found;
+            }
+            options.after = Some(results.hits.last().unwrap().range);
+        }
+    }
+
+    /// 始まりが同じで終わりの違う当たりは、間で区切っても後の 1 つが抜けない。
+    #[test]
+    #[cfg(feature = "regex")]
+    fn two_hits_that_start_at_one_place_are_both_kept_when_the_search_goes_on() {
+        // 印から始まる当たりは、字の頭まで広がる。
+        let marks = book("<p>a\u{308}\u{308}x</p>");
+        let regex = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let both = vec![(0, 0, 3, false), (0, 0, 4, false)];
+        assert_eq!(unsplit(&marks, "\u{e4}|\u{308}x", &regex), both);
+        assert_eq!(paged(&marks, "\u{e4}|\u{308}x", &regex, 1), both);
+        // 読みの当たりは、親字 1 つの中と、2 つにまたがる所とで、同じ所から始まる。
+        let ruby = book("<p><ruby>鳥<rt>ああ</rt></ruby><ruby>花<rt>あ</rt></ruby></p>");
+        let both = vec![(0, 0, 1, true), (0, 0, 2, true)];
+        assert_eq!(unsplit(&ruby, "ああ", &readings_on()), both);
+        assert_eq!(paged(&ruby, "ああ", &readings_on(), 1), both);
+    }
+
+    /// 本文の当たりと読みの当たりが混じっても、1 件ずつ続けた物は一度に探した物と同じで、
+    /// 順は始まり、終わりの順。
+    #[test]
+    fn going_on_one_hit_at_a_time_gives_the_hits_of_one_search() {
+        let book = book(concat!(
+            "<p>ああ<ruby>鳥<rt>ああ</rt></ruby>あ<ruby>花<rt>あ</rt></ruby>ああ</p>",
+            "<p><ruby>朝<rt>あ</rt></ruby><ruby>日<rt>あ</rt></ruby>あ\u{3099}ああ",
+            "<ruby>ああ<rt>ああああ</rt></ruby>ｶﾞｶﾞ ga GA İİ</p>",
+        ));
+        let mut loose = readings_on();
+        loose.normalize_width = true;
+        loose.case_sensitive = false;
+        loose.fold_diacritics = true;
+        let mut queries = vec![("あ", readings_on()), ("ああ", readings_on())];
+        queries.extend([("ああ", loose.clone()), ("ガ", loose.clone()), ("i", loose)]);
+        #[cfg(feature = "regex")]
+        {
+            let mut regex = readings_on();
+            regex.regex = true;
+            queries.push(("あ+|.あ", regex));
+        }
+        for (query, options) in queries {
+            let all = unsplit(&book, query, &options);
+            let mut ordered = all.clone();
+            ordered.sort_by_key(|&(chapter, start, end, _)| (chapter, start, end));
+            ordered.dedup_by_key(|&mut (chapter, start, end, _)| (chapter, start, end));
+            assert_eq!(all, ordered, "{query}");
+            assert_eq!(paged(&book, query, &options, 1), all, "{query}");
+        }
+    }
+
+    /// 1 章の当たりが 1 回の上限を超えても、続けて全部を取れる。
+    #[test]
+    fn more_hits_of_one_chapter_than_one_search_gives_are_all_reached() {
+        const COUNT: usize = 12_000;
+        let every = |step: usize, start: usize, len: usize, reading: bool| -> Vec<Place> {
+            (0..COUNT)
+                .map(|i| (0, i * step + start, i * step + start + len, reading))
+                .collect()
+        };
+        let check = |body: String, query: &str, options: &SearchOptions, expected: Vec<Place>| {
+            let book = book(&format!("<p>{body}</p>"));
+            for max_hits in [0, 4999] {
+                assert_eq!(paged(&book, query, options, max_hits), expected, "{query}");
+            }
+        };
+        let plain = SearchOptions::default();
+        check("鳥。".repeat(COUNT), "鳥", &plain, every(2, 0, 1, false));
+        let words = SearchOptions {
+            whole_words: true,
+            ..SearchOptions::default()
+        };
+        check(
+            "cat cats ".repeat(COUNT),
+            "cat",
+            &words,
+            every(9, 0, 3, false),
+        );
+        #[cfg(feature = "regex")]
+        {
+            let regex = SearchOptions {
+                regex: true,
+                ..SearchOptions::default()
+            };
+            check("鳥。".repeat(COUNT), "鳥.", &regex, every(2, 0, 2, false));
+        }
+        // 読みの当たりと本文の当たりが交互に来る。
+        let body = "<ruby>鳥<rt>とり</rt></ruby>とり。".repeat(COUNT / 2);
+        let expected = (0..COUNT / 2)
+            .flat_map(|i| {
+                [
+                    (0, 4 * i, 4 * i + 1, true),
+                    (0, 4 * i + 1, 4 * i + 3, false),
+                ]
+            })
+            .collect();
+        check(body, "とり", &readings_on(), expected);
+    }
+
+    /// `after` は章の始まりの指定と合わせて効き、前の章は読まない。
+    #[test]
+    fn going_on_skips_the_earlier_chapters_and_the_ends_of_chapters() {
+        use crate::book::read_fault::{arm, Part};
+        let book = crate::BookBuilder::new()
+            .chapter_html("fault-after.xhtml", "<html><body><p>鳥</p></body></html>")
+            .chapter_html("b.xhtml", "<html><body><p>鳥と鳥</p></body></html>")
+            .chapter_html("c.xhtml", "<html><body><p>鳥</p></body></html>")
+            .build()
+            .unwrap();
+        let _armed = arm("fault-after.xhtml", Part::Xhtml, crate::ErrorKind::Io);
+        let after = |chapter, start, end| SearchOptions {
+            after: Some(ChapterRange::new(
+                chapter,
+                TextRange::new(CharOffset::new(start), CharOffset::new(end)),
+            )),
+            ..SearchOptions::default()
+        };
+        let results = search_book(&book, "鳥", &after(1, 0, 1)).unwrap();
+        assert!(results.unread.is_empty());
+        let places: Vec<Place> = results.hits.iter().map(place).collect();
+        assert_eq!(places, [(1, 2, 3, false), (2, 0, 1, false)]);
+        assert_eq!(unsplit(&book, "鳥", &after(1, 99, 99)), [(2, 0, 1, false)]);
+        assert_eq!(unsplit(&book, "鳥", &after(9, 0, 0)), []);
+        let later = SearchOptions {
+            chapter_start: 2,
+            ..after(1, 0, 0)
+        };
+        assert_eq!(unsplit(&book, "鳥", &later), [(2, 0, 1, false)]);
     }
 
     /// 抜き出しは 1 行で、当たった字の範囲を持つ。
