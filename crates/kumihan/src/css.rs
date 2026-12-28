@@ -3015,25 +3015,33 @@ impl StyleSheet {
             let value = ascii_lower(value);
             words.iter().any(|word| value.contains(word))
         };
-        // `content` は、擬似要素でない要素に書いたときだけ、その中身の代わりになる。
-        let replaces = |&index: &usize| {
-            self.rules.get(index).is_some_and(|rule| {
-                rule.origin != Origin::Ua
-                    && rule.decls.iter().any(|(property, value, _)| {
-                        &**property == "content" && &**value != "normal" && &**value != "none"
-                    })
-            })
-        };
         self.rules
             .iter()
             .any(|rule| rule.origin != Origin::Ua && rule.decls.iter().any(hides))
-            || (self.rules_by_id.values())
-                .chain(self.rules_by_class.values())
-                .chain(self.rules_by_tag.values())
-                .flatten()
-                .chain(&self.rules_universal)
-                .any(replaces)
+            || self.replaces_content()
             || self.user.as_deref().is_some_and(StyleSheet::may_hide)
+    }
+
+    /// 擬似要素でない要素に `content` を書く指定があるか。
+    pub(crate) fn replaces_content(&self) -> bool {
+        // `content` は、擬似要素でない要素に書いたときだけ、その中身の代わりになる。
+        (self.rules_by_id.values())
+            .chain(self.rules_by_class.values())
+            .chain(self.rules_by_tag.values())
+            .flatten()
+            .chain(&self.rules_universal)
+            .any(|&index: &usize| {
+                self.rules.get(index).is_some_and(|rule| {
+                    rule.origin != Origin::Ua
+                        && rule.decls.iter().any(|(property, value, _)| {
+                            &**property == "content" && &**value != "normal" && &**value != "none"
+                        })
+                })
+            })
+            || self
+                .user
+                .as_deref()
+                .is_some_and(StyleSheet::replaces_content)
     }
 
     /// `root` が根の要素（`html`）のとき、その字の大きさを `rem` にした文脈を返す。

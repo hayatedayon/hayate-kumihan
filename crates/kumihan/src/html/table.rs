@@ -68,6 +68,25 @@ struct Numbers {
     current: u32,
     /// 上限で、要素か属性を読み落とした。
     lost: bool,
+    /// `li`、`q`、`style` 属性の `content` を見たか。読み上げの木が、生成した字を集めるかを決める。
+    seen: Seen,
+}
+
+/// 章の要素のうち、生成した字の集め方を決める物。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Seen {
+    pub(crate) li: bool,
+    pub(crate) q: bool,
+    pub(crate) style_content: bool,
+}
+
+/// `style` 属性が `content` を指定しうるか。名前は大文字でもよく、逆斜線で逃がして書ける。
+fn may_name_content(style: &str) -> bool {
+    style.contains('\\')
+        || style
+            .as_bytes()
+            .windows(7)
+            .any(|w| w.eq_ignore_ascii_case(b"content"))
 }
 
 impl ElemTable {
@@ -118,6 +137,12 @@ impl ElemTable {
         let id = ElemId(self.rows.len() as u32);
         if let Some(numbers) = &mut self.numbers {
             numbers.rows.push(numbers.current);
+            match elem.tag.as_str() {
+                "li" => numbers.seen.li = true,
+                "q" => numbers.seen.q = true,
+                _ => {}
+            }
+            numbers.seen.style_content |= elem.style().is_some_and(may_name_content);
         }
         self.rows.push(Row {
             elem,
@@ -140,6 +165,7 @@ impl ElemTable {
             rows: Vec::new(),
             current: NO_NODE,
             lost: false,
+            seen: Seen::default(),
         }));
     }
 
@@ -279,6 +305,11 @@ impl ElemTable {
         self.ruby_marks = Default::default();
         self.numbers = None;
         self.rows.shrink_to_fit();
+    }
+
+    /// [`Seen`]。番号を控えない読みでは、全部偽。
+    pub(crate) fn seen(&self) -> Seen {
+        self.numbers.as_ref().map_or_else(Seen::default, |n| n.seen)
     }
 
     /// タグが `tag` の、最後に作った行。

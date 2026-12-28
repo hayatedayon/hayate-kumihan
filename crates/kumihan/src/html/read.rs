@@ -308,6 +308,7 @@ pub(crate) fn parse_chapter_numbered_for_screen(
     chapter_href: &str,
     relations: crate::css::SelectorRelations,
     media: Option<MediaTarget>,
+    mark_empty: bool,
 ) -> ParsedChapter {
     parse_chapter_inner(
         xhtml,
@@ -320,7 +321,7 @@ pub(crate) fn parse_chapter_numbered_for_screen(
             mark_headings: false,
             keep_blocks: false,
             media,
-            mark_empty: false,
+            mark_empty,
             number_elements: true,
             all_attrs: true,
         },

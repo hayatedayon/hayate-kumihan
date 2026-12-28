@@ -222,7 +222,7 @@ EPUB CSSプロファイルと電子書籍で使われるCSSを棚卸しし、
 | 要素の言語（`xml:lang`・`lang`） | 対応済み | 漢字の代わりの字体の地域（日本・韓国・簡体字・繁体字・香港）を要素ごとに決め、子へ引き継ぐ。本の言語と設定の既定の言語に勝つ。同じ要素では `xml:lang` が先。`en` のように地域を決めない値と空の値は、漢字の地域では外側の要素のままにする。地域を決める言語の中でも、`en` など別の言語だと分かる要素の中では、欧文と共用の約物（`…`・`—`・引用符）だけの語を地域の家族で組まず、欧文の約物のまま組む（空の値、読めない値、`und` などは何も言わない）。言語の付いていない英語の文は、外側が日本語などの本の中では、欧文と共用の約物だけの語（単独の `—` や `…`）が全角の字形になることがあり、これは残る制限である。`all` では消えない。章の根の `<html>` と `<body>` の言語も読む。ルビの中（`rb`・`rt`・その中の要素）に付いた言語は、それぞれの字に効く。KFX・FB2・Markdown は章に要素の言語を出さないので、本の言語で決まる |
 | 兄弟結合子（+、~）、名前空間接頭辞 | 対応済み | 要素・属性とも名前空間URIで一致判定（`*|`・`|`・既定`@namespace`含む） |
 | 疑似要素（::before/::after content、::first-line、::first-letter、::marker） | 対応済み | 生成文字は注釈扱いで文字範囲・検索を汚さない |
-| content（文字列・counter/counters・attr・open/close-quote） | 対応済み | @counter-style含む。`content: url(...) / "alt"`はalt文を表示し、代替テキスト部は描画しない |
+| content（文字列・counter/counters・attr・open/close-quote） | 対応済み | @counter-style含む。`content: url(...) / "alt"`はalt文を表示し、代替テキスト部は描画しない。擬似要素でない要素の`content: url()`は絵にせず、代わりの字を字として組む |
 | 値・関数（calc/min/max/clamp、varとカスタムプロパティ） | 対応済み | var再帰は深さ上限つき |
 | 色関数（rgb/hsl/hwb/lab/lch/oklab/oklch/color/color-mix、名前付き148色） | 対応済み | Lab/LCHはD50→Bradford適応→D65で変換 |
 | 単位（vw/vh/vmin/vmax、sv*/lv*/dv*、ch/ex/cap/ic/lh/rlh） | 対応済み | lh/rlhは行高から解決。ch/ex/cap/icはCSS解決時点で字形計量を持たないため比率近似（0.5/0.5/0.7/1.0em） |

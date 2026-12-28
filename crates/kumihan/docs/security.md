@@ -37,6 +37,8 @@ EPUB は信頼できない入力として扱う。悪意ある本を開いても
 | 検索ヒット洪水 | ヒット 1 万件・検索語 256 文字まで。途中で打ち切ると結果の `stopped` が真になり、読めずに検索できなかった章は `unread` に入る。 | `search.rs` `search_book` | 常に |
 | 読み上げの文の洪水（短い文を 32 MiB 近く並べた章で、文の数に比例してメモリを使う） | 1 回の呼び出しが返す文は、1 つの章で 20 万文、`book_ssml` では本全体で 100 万文までで、超えたところで止める。`Chapter::ssml`・`BookSession::chapter_ssml`・`book_ssml` は止めたことを `Ssml::truncated` で、`speech_segments` は `SpeechSegments::truncated` で知らせるので、続きは `from` に最後の文の終わりを渡して読む。文は 1 つずつ本文から作り、文ごとの一覧は持たない。 | `speech.rs` `MAX_SENTENCES_PER_CHAPTER`・`MAX_SENTENCES_PER_BOOK`・`read_chapter` | 常に |
 | ページ数爆発 | 10 万ページで打ち切り、打ち切った章は 組版の結果の `warnings` に `LimitReached` の知らせとして残る。アプリは `EngineBuilder` の `max_pages`・`max_display_items`（章ごとの表示項目）・`max_user_font_bytes`（利用者の字体 1 つの大きさ）で、上限を下げられる | `layout.rs` | 常に |
+| counter の名前や段を大量に作る CSS | 1 章で作る counter の名前は 64 個まで、名前ごとの段は 64 段までにする。超えた名前は作らずに 0 として読み、組版の警告には `LimitReached(Limit::CounterNames)` を、読み上げの木の `limits_reached()` には `Limit::CounterNames` を出す。64 段を超えた `counter-reset` は古い段から捨て、知らせは出さない。 | `layout.rs` | 常に |
+| 生成した字で読み上げの木が膨らむ（長い `content` を多くの要素に付ける CSS） | 読み上げの木に入れる生成した字は、字の数に節 1 つごとの 1 を足して数え、1 章の合計を表示項目の上限（既定 200 万）までにする。超えた後ろの字は木に入れず `limits_reached()` に `Limit::GeneratedText` を出すが、項目の番号は画面と同じまま数え続ける。 | `layout/generated.rs` | 常に |
 | RTF・DOCX・ODT・XPS/OXPS | ファイル256MiB、zip項目1万、項目64MiB・展開後合計512MiB、章5000、画像1万枚・合計768MiB。マクロは実行せず、外部参照は取得しない。入口は `book::guard` で panic を `ErrorKind::Panicked` にする。CHMは対応せずエラー | `documents.rs` | `documents` |
 | 暗号化 zip | 展開に失敗してエラーになる（復号は試みない） | `epub.rs` | `epub` |
 | CBZ（コミックzip） | EPUBと同じエントリ数・ページ数・画像総量の上限。画像以外は読まない。項目に申告された大きさの合計とページ数は、読み始める前に上限と照らして断り、読んだ実際の量でも合計を数えて、超えた時点でやめる | `comic.rs` `open_cbz` | `comic` |

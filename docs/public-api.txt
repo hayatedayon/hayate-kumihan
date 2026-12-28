@@ -25,6 +25,9 @@ A11yNode | struct | {  ..private }
     .next_sibling:fn(self: Self) -> Option<Self>
     .range:fn(self: Self) -> ChapterRange
     .text:fn(self: Self) -> &'a str
+    .generated_text:fn(self: Self) -> Option<&'a str>
+    .marker_label:fn(self: Self) -> Option<&'a str>
+    .marker:fn(self: Self) -> Option<&'a str>
     .label:fn(self: Self) -> Option<&'a str>
     .description:fn(self: Self) -> Option<&'a str>
     .language:fn(self: Self) -> Option<&'a str>
@@ -60,7 +63,7 @@ A11yOptions | struct [non_exhaustive] | {  ..private }
     .new:fn() -> Self
     .with_hidden:fn(self: Self, value: bool) -> Self
     .with_aria_hidden:fn(self: Self, value: bool) -> Self
-A11yRole | enum [non_exhaustive] | { Document, Section, Heading, Paragraph, BlockQuote, Preformatted, List, ListItem, DescriptionList, Term, Definition, Table, Row, Cell, ColumnHeader, RowHeader, Caption, Figure, FigureCaption, Image, Math, Separator, Note, PageBreak, Group, Audio, Video, Text, Link, NoteRef, Ruby, LineBreak }
+A11yRole | enum [non_exhaustive] | { Document, Section, Heading, Paragraph, BlockQuote, Preformatted, List, ListItem, DescriptionList, Term, Definition, Table, Row, Cell, ColumnHeader, RowHeader, Caption, Figure, FigureCaption, Image, Math, Separator, Note, PageBreak, Group, Audio, Video, Text, GeneratedText, Link, NoteRef, Ruby, LineBreak }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 A11ySetPosition | struct | {  ..private }
@@ -745,7 +748,7 @@ LayoutWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterFailed
 LeftOutImage | struct [non_exhaustive] | { id: ImageId, href: Option<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance, PositionedBoxes, SelectorMatching, StyleRules, Svg, SvgText, CssBytes, FontBytes, TocEntries, ImageBytes, EntryBytes, StyleSheets, MediaOverlays, Chapters, TextPositions }
+Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance, PositionedBoxes, SelectorMatching, StyleRules, Svg, SvgText, CssBytes, FontBytes, TocEntries, ImageBytes, EntryBytes, StyleSheets, MediaOverlays, Chapters, TextPositions, GeneratedText, CounterNames }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 LineBox | struct | {  ..private }
@@ -1085,6 +1088,9 @@ assist::A11yNode | struct | {  ..private }
     .next_sibling:fn(self: Self) -> Option<Self>
     .range:fn(self: Self) -> ChapterRange
     .text:fn(self: Self) -> &'a str
+    .generated_text:fn(self: Self) -> Option<&'a str>
+    .marker_label:fn(self: Self) -> Option<&'a str>
+    .marker:fn(self: Self) -> Option<&'a str>
     .label:fn(self: Self) -> Option<&'a str>
     .description:fn(self: Self) -> Option<&'a str>
     .language:fn(self: Self) -> Option<&'a str>
@@ -1120,7 +1126,7 @@ assist::A11yOptions | struct [non_exhaustive] | {  ..private }
     .new:fn() -> Self
     .with_hidden:fn(self: Self, value: bool) -> Self
     .with_aria_hidden:fn(self: Self, value: bool) -> Self
-assist::A11yRole | enum [non_exhaustive] | { Document, Section, Heading, Paragraph, BlockQuote, Preformatted, List, ListItem, DescriptionList, Term, Definition, Table, Row, Cell, ColumnHeader, RowHeader, Caption, Figure, FigureCaption, Image, Math, Separator, Note, PageBreak, Group, Audio, Video, Text, Link, NoteRef, Ruby, LineBreak }
+assist::A11yRole | enum [non_exhaustive] | { Document, Section, Heading, Paragraph, BlockQuote, Preformatted, List, ListItem, DescriptionList, Term, Definition, Table, Row, Cell, ColumnHeader, RowHeader, Caption, Figure, FigureCaption, Image, Math, Separator, Note, PageBreak, Group, Audio, Video, Text, GeneratedText, Link, NoteRef, Ruby, LineBreak }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 assist::A11ySetPosition | struct | {  ..private }

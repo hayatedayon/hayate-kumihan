@@ -1089,13 +1089,27 @@ impl BookSession {
     /// sheets is reached,
     /// [`limits_reached`](crate::assist::A11yTree::limits_reached) says so.
     ///
+    /// Text that the screen shows but that is not part of the chapter text is in the tree too:
+    /// `::before`, `::after`, CSS quotation marks and the text of `content` are
+    /// [`GeneratedText`](crate::assist::A11yRole::GeneratedText) nodes with an empty range, and a
+    /// list item has its [`marker`](crate::assist::A11yNode::marker). Pseudo-elements inside the
+    /// base of a ruby are placed at their positions inside the ruby node, and those inside its
+    /// reading are not included. The text that the style sheets add is capped at the number of
+    /// items that one chapter may put on its pages (see
+    /// [`EngineBuilder::max_display_items`](crate::EngineBuilder::max_display_items)): each
+    /// character counts, and one more for each piece. At the cap the rest is left out and
+    /// [`limits_reached`](crate::assist::A11yTree::limits_reached) says so; list items after it
+    /// keep the numbers that the screen shows but have no marker. Trees made this way also read
+    /// the pictures of the book that `content` and `list-style-image` name, because what the
+    /// screen draws depends on whether a picture can be read; one that cannot is told as its
+    /// alternative text, and reading pictures takes part of the time of the call.
+    ///
     /// Each call parses the chapter again, so build the tree once for a chapter
-    /// and keep it until one of the settings that can change what is hidden
-    /// changes: [`page_width`](LayoutSettings::page_width),
-    /// [`page_height`](LayoutSettings::page_height),
-    /// [`font_size`](LayoutSettings::font_size) (through `em` in `@media`),
-    /// [`color_scheme`](LayoutSettings::color_scheme) and
-    /// [`user_css`](LayoutSettings::user_css). Unlike
+    /// and make it again when the [`LayoutSettings`] change: they decide what is hidden and what
+    /// the style sheets add, such as through `@media` (the page size, `font_size` for `em`, the
+    /// colour scheme), the reader's own style sheet, whether the book's styles are used, whether
+    /// ruby readings are shown (quotation marks and counters inside them change later text) and
+    /// whether pictures are drawn. Unlike
     /// [`Chapter::accessibility_tree`](crate::book::Chapter::accessibility_tree), this
     /// reads the style sheets.
     ///
@@ -1771,6 +1785,11 @@ impl BookSession {
                         .rules_left_out
                         .then(|| left_out_warning(chapter_index)),
                 )
+                .chain(
+                    outcome
+                        .counter_names_left_out
+                        .then(|| counter_names_warning(chapter_index)),
+                )
                 .chain(resource)
                 .chain(glyphs_warning(chapter_index, &outcome.missing_chars))
                 .chain(image_warnings(chapter_index, &outcome.unreadable_images))
@@ -2367,6 +2386,17 @@ fn left_out_warning(chapter_index: usize) -> LayoutWarning {
         message: format!(
             "chapter {chapter_index} has style rules past a limit of reading CSS: \
              they do not apply"
+        ),
+    }
+}
+
+fn counter_names_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::CounterNames),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index} uses more counter names than are kept: \
+             the ones past the limit are not made and read as 0"
         ),
     }
 }

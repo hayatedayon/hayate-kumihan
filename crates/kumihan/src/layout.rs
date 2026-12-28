@@ -76,6 +76,7 @@ mod han_weights_tests;
 #[cfg(test)]
 mod html_attr_tests;
 // 型を足す口（`Patterns::from_tex` を呼ぶアプリの API）は、まだ無い。
+mod generated;
 #[cfg_attr(not(any(test, fuzzing)), allow(dead_code))]
 pub(crate) mod hyphenate;
 mod image_decode;
@@ -93,6 +94,7 @@ mod latin_font_tests;
 mod link_line_tests;
 #[cfg(test)]
 mod list_marker_tests;
+pub(crate) use generated::{Generated, Piece};
 mod list_numbers;
 #[cfg(test)]
 mod list_spacing_tests;
@@ -5923,6 +5925,53 @@ fn paint_glyphs(
     }
 }
 
+/// `li` の行頭の印の字。`effective` は `::marker` の指定があればそれ、無ければ項目の指定。
+/// `has_image` は `list-style-image` の絵を印にするか（その時、字の印は無い）。
+#[allow(clippy::too_many_arguments)]
+fn marker_text(
+    css: &StyleSheet,
+    block_style: &ComputedStyle,
+    effective: &ComputedStyle,
+    elem: &ElemRef,
+    counters: &HashMap<String, Vec<i64>>,
+    ordered: bool,
+    number: i64,
+    has_image: bool,
+) -> String {
+    if let Some(content) = &effective.content {
+        if content != "normal" && content != "none" {
+            generated_content(
+                content,
+                Some(elem),
+                counters,
+                css,
+                effective,
+                Quotes { open: &mut 0, q: 0 },
+                None,
+            )
+        } else {
+            String::new()
+        }
+    } else if has_image {
+        String::new()
+    } else if let Some(name) = block_style.list_style_type.as_deref() {
+        if css.counter_styles.contains_key(name) {
+            let rendered =
+                crate::css::format_counter_named(number, name, css.counter_styles.get(name));
+            let suffix = css
+                .counter_styles
+                .get(name)
+                .map(|st| st.suffix.clone())
+                .unwrap_or_else(|| ". ".to_string());
+            format!("{rendered}{suffix}")
+        } else {
+            list_marker(Some(name), ordered, number)
+        }
+    } else {
+        list_marker(None, ordered, number)
+    }
+}
+
 /// Generated content (`content` property) as plain text:
 /// strings, counter()/counters(), attr(), open/close quotes.
 /// url() images are reported through `images` as (byte position in the result, URL, alt text);
@@ -5939,6 +5988,8 @@ fn generated_content(
     let mut out = String::new();
     let tokens = crate::css::split_value_tokens_pub(content);
     let mut tokens = tokens.into_iter().peekable();
+    // `out` の字の数と、数え終わったバイトの位置。語ごとに先頭から数え直さない。
+    let (mut chars, mut counted) = (0, 0);
     while let Some(token) = tokens.next() {
         // `content: ... / "alt text"`: the part after `/` is
         // alternative text for assistive tech, not painted.
@@ -6029,7 +6080,9 @@ fn generated_content(
             quotes_open.step(lower == "no-open-quote");
         }
         // url(...) / image-set(...) / element(): skipped.
-        if out.chars().count() > 4096 {
+        chars += out[counted..].chars().count();
+        counted = out.len();
+        if chars > 4096 {
             break;
         }
     }
@@ -6343,6 +6396,91 @@ struct OpenInline {
     counters: CounterDepths,
 }
 
+/// 読み取りが `q` に置いた「」（`elem` の字 `text`）の代わりに、本の `q::before`・`q::after` の
+/// 内容を出すか。
+fn q_mark_is_replaced(
+    css: &StyleSheet,
+    elems: &ElemTable,
+    elem: ElemId,
+    text: &str,
+    style: &ComputedStyle,
+    resolve_ctx: &ResolveContext,
+) -> bool {
+    let opening = text == "\u{300c}";
+    if !(opening || text == "\u{300d}") || elems.get(elem).tag != "q" {
+        return false;
+    }
+    let name = if opening { "before" } else { "after" };
+    if !css.has_pseudo(name) {
+        return false;
+    }
+    let id = if opening {
+        elems.parent(elem).unwrap_or(elem)
+    } else {
+        elem
+    };
+    let refs = elems.chain(id).refs();
+    css.resolve_pseudo_with_parent(&refs, style, resolve_ctx, name)
+        .is_some_and(|pseudo| pseudo.content.is_some_and(|c| c != "normal"))
+}
+
+/// 読み取りが `q` に置いた「」（`elem` の字 `text`）は、本の `quotes` があれば、その深さの
+/// 引用符になる。ならなければ `None`。
+fn q_quote_by_depth(
+    elems: &ElemTable,
+    elem: ElemId,
+    text: &str,
+    style: &ComputedStyle,
+) -> Option<String> {
+    let opening = text == "\u{300c}";
+    if !(opening || text == "\u{300d}")
+        || style.quotes.is_empty()
+        || !elems.chain(elem).any(|e| e.tag == "q")
+    {
+        return None;
+    }
+    // Parser-inserted opening marks carry one extra q on the path.
+    let mut depth = 0usize;
+    elems.chain(elem).any(|e| {
+        depth += usize::from(e.tag == "q");
+        false
+    });
+    let depth = if opening {
+        depth.saturating_sub(1).max(1)
+    } else {
+        depth.max(1)
+    };
+    let pair = &style.quotes[(depth - 1).min(style.quotes.len() - 1)];
+    Some(if opening {
+        pair.0.clone()
+    } else {
+        pair.1.clone()
+    })
+}
+
+/// 開いた行内の要素 `id` の擬似要素 `name` を解き、その counter の指定を当てる。返り値は
+/// スタイルと、引用符の深さに数える外の `q` の数。無ければ `None`。
+fn inline_pseudo(
+    css: &StyleSheet,
+    elems: &ElemTable,
+    id: ElemId,
+    style: &ComputedStyle,
+    resolve_ctx: &ResolveContext,
+    counters: &mut HashMap<String, Vec<i64>>,
+    name: &str,
+) -> Option<(ComputedStyle, usize)> {
+    let chain = elems.chain(id);
+    let refs = chain.refs();
+    let pseudo = css.resolve_pseudo_with_parent(&refs, style, resolve_ctx, name)?;
+    apply_counters(&pseudo, counters);
+    let q = chain
+        .ids()
+        .iter()
+        .filter(|&&outer| outer != id && elems.get(outer).tag == "q")
+        .count();
+    Some((pseudo, q))
+}
+
 /// `::before`・`::after` を出すときの、ブロックの中の状態。
 struct Around<'a> {
     elems: &'a ElemTable,
@@ -6362,7 +6500,7 @@ struct Around<'a> {
 impl OpenInline {
     fn before(&mut self, generator: &mut Generator, around: &mut Around<'_>) {
         self.pseudo("before", generator, around);
-        self.counters = counter_depths(around.counters);
+        self.counters = counter_depths(around.counters, &self.counters);
     }
 
     fn after(self, generator: &mut Generator, around: &mut Around<'_>) {
@@ -6375,21 +6513,17 @@ impl OpenInline {
         if self.hidden || !generator.css.has_pseudo(name) {
             return;
         }
-        let chain = around.elems.chain(self.id);
-        let refs = chain.refs();
-        let Some(style) =
-            generator
-                .css
-                .resolve_pseudo_with_parent(&refs, &self.style, around.resolve_ctx, name)
-        else {
+        let Some((style, q)) = inline_pseudo(
+            generator.css,
+            around.elems,
+            self.id,
+            &self.style,
+            around.resolve_ctx,
+            around.counters,
+            name,
+        ) else {
             return;
         };
-        apply_counters(&style, around.counters);
-        let q = chain
-            .ids()
-            .iter()
-            .filter(|&&id| id != self.id && around.elems.get(id).tag == "q")
-            .count();
         let style = warichu::scaled(around.warichu, std::rc::Rc::new(style));
         let from = around.items.len();
         let carry = generator.push(
@@ -6434,23 +6568,58 @@ fn ruby_events(marks: &[RubyMark], rt: bool) -> Vec<(RubyMark, bool)> {
     events
 }
 
-/// 各 counter の段の数。
-type CounterDepths = HashMap<String, usize>;
+/// 章の中で持つ counter の名前の数の上限。超えた名前は作らない。組版と読み上げの木で同じ。
+const MAX_COUNTER_NAMES: usize = 64;
 
-fn counter_depths(counters: &HashMap<String, Vec<i64>>) -> CounterDepths {
-    counters
-        .iter()
-        .map(|(name, stack)| (name.clone(), stack.len()))
-        .collect()
+/// 各 counter の段の数。`None` は counter が無い。段の数が変わらなければ、同じ控えを分け合う。
+type CounterDepths = Option<std::rc::Rc<HashMap<String, usize>>>;
+
+/// 今の段の数の控え。`known` と同じなら、写さずにそれを分け合う。
+fn counter_depths(counters: &HashMap<String, Vec<i64>>, known: &CounterDepths) -> CounterDepths {
+    if counters.is_empty() {
+        return None;
+    }
+    if let Some(depths) = known {
+        if depths.len() == counters.len()
+            && counters
+                .iter()
+                .all(|(name, stack)| depths.get(name) == Some(&stack.len()))
+        {
+            return known.clone();
+        }
+    }
+    Some(std::rc::Rc::new(
+        counters
+            .iter()
+            .map(|(name, stack)| (name.clone(), stack.len()))
+            .collect(),
+    ))
+}
+
+/// 控えた段の数。控えに無い名前は 0。
+fn depth_of(depths: &CounterDepths, name: &str) -> usize {
+    depths
+        .as_ref()
+        .and_then(|d| d.get(name).copied())
+        .unwrap_or(0)
 }
 
 /// `depths` を控えた後に積まれた段を下ろす。
 fn truncate_counters(counters: &mut HashMap<String, Vec<i64>>, depths: &CounterDepths) {
     counters.retain(|name, stack| {
-        let len = depths.get(name).copied().unwrap_or(0);
+        let len = depth_of(depths, name);
         stack.truncate(len);
-        len > 0
+        len > 0 || name.is_empty()
     });
+}
+
+/// 上限を超える名前があったことは、CSS では書けない空の名前で控える。
+fn leave_out_counter(counters: &mut HashMap<String, Vec<i64>>) {
+    counters.entry(String::new()).or_default();
+}
+
+fn counter_names_left_out(counters: &HashMap<String, Vec<i64>>) -> bool {
+    counters.contains_key("")
 }
 
 /// 行内の要素の `counter-reset` などを当てる。`outer` は外の要素の段の数で、前の兄弟が作った段は
@@ -6462,7 +6631,7 @@ fn apply_inline_counters(
 ) {
     for (name, _) in &style.counter_reset {
         if let Some(stack) = counters.get_mut(name) {
-            let len = outer.get(name).copied().unwrap_or(0);
+            let len = depth_of(outer, name);
             stack.truncate(len);
         }
     }
@@ -6471,7 +6640,16 @@ fn apply_inline_counters(
 
 fn apply_counters(style: &ComputedStyle, counters: &mut HashMap<String, Vec<i64>>) {
     // `list-item` は、一覧ごとに `list_numbers` が数える。
+    let full = |counters: &HashMap<String, Vec<i64>>, name: &str| {
+        counters.len() >= MAX_COUNTER_NAMES
+            && !counters.contains_key(name)
+            && counters.len() - usize::from(counter_names_left_out(counters)) >= MAX_COUNTER_NAMES
+    };
     for (name, value) in style.counter_reset.iter().filter(|(n, _)| n != "list-item") {
+        if full(counters, name) {
+            leave_out_counter(counters);
+            continue;
+        }
         counters
             .entry(name.clone())
             .or_default()
@@ -6483,6 +6661,10 @@ fn apply_counters(style: &ComputedStyle, counters: &mut HashMap<String, Vec<i64>
         }
     }
     for (name, value) in style.counter_set.iter().filter(|(n, _)| n != "list-item") {
+        if full(counters, name) {
+            leave_out_counter(counters);
+            continue;
+        }
         let stack = counters.entry(name.clone()).or_insert_with(|| vec![0]);
         if let Some(last) = stack.last_mut() {
             *last = i64::from(*value);
@@ -6493,6 +6675,10 @@ fn apply_counters(style: &ComputedStyle, counters: &mut HashMap<String, Vec<i64>
         .iter()
         .filter(|(n, _)| n != "list-item")
     {
+        if full(counters, name) {
+            leave_out_counter(counters);
+            continue;
+        }
         let stack = counters.entry(name.clone()).or_insert_with(|| vec![0]);
         if let Some(last) = stack.last_mut() {
             *last += i64::from(*delta);
@@ -7055,6 +7241,8 @@ struct RunState {
     media_answers: crate::css::MediaAnswers,
     /// CSS を読む上限で当たらなくした規則があるシートで組んだ。
     rules_left_out: std::cell::Cell<bool>,
+    /// counter の名前の上限を超えて、作らなかった名前がある。
+    counter_names_left_out: std::cell::Cell<bool>,
     /// 画像・リンク先の読み取りの失敗。
     reads: std::cell::RefCell<ReadNotes>,
     /// どの字体にも字形が無かった字。
@@ -7068,6 +7256,7 @@ impl RunState {
             match_work_left: std::cell::Cell::new(limits.match_work),
             media_answers: Default::default(),
             rules_left_out: Default::default(),
+            counter_names_left_out: Default::default(),
             reads: std::cell::RefCell::default(),
             missing_chars: Default::default(),
         }
@@ -7578,6 +7767,8 @@ pub(crate) struct LayoutOutcome {
     pub(crate) match_work_spent: bool,
     /// CSS を読む上限で、当たらなくした規則がある。
     pub(crate) rules_left_out: bool,
+    /// counter の名前の上限を超えて、作らなかった名前がある。
+    pub(crate) counter_names_left_out: bool,
     /// 章が読めなかったときの誤り。このときページは無い。
     pub(crate) unreadable: Option<crate::Error>,
     /// 画像かリンク先に、中身が原因で読めない物があった。
@@ -9325,6 +9516,7 @@ fn stripped_of_background(st: &std::rc::Rc<ComputedStyle>) -> std::rc::Rc<Comput
     std::rc::Rc::new(own)
 }
 
+// 塊を飛ばす条件や counter の順を変える時は、`generated.rs`（読み上げの木）も同じに変える。
 #[allow(clippy::too_many_arguments)]
 fn chapter_segments(
     shaper: &mut Shaper,
@@ -9709,41 +9901,16 @@ fn chapter_segments(
             let marker_image = block_style.list_style_image.as_deref().and_then(|url| {
                 resolve_image_url(url, !block_style.images.as_stored(), book, image_cache)
             });
-            let marker = if let Some(content) = &effective.content {
-                if content != "normal" && content != "none" {
-                    generated_content(
-                        content,
-                        Some(elems.get(block.elem)),
-                        &counters,
-                        css,
-                        effective,
-                        Quotes { open: &mut 0, q: 0 },
-                        None,
-                    )
-                } else {
-                    String::new()
-                }
-            } else if marker_image.is_some() {
-                String::new()
-            } else if let Some(name) = block_style.list_style_type.as_deref() {
-                if css.counter_styles.contains_key(name) {
-                    let rendered = crate::css::format_counter_named(
-                        number,
-                        name,
-                        css.counter_styles.get(name),
-                    );
-                    let suffix = css
-                        .counter_styles
-                        .get(name)
-                        .map(|st| st.suffix.clone())
-                        .unwrap_or_else(|| ". ".to_string());
-                    format!("{rendered}{suffix}")
-                } else {
-                    list_marker(Some(name), ordered, number)
-                }
-            } else {
-                list_marker(None, ordered, number)
-            };
+            let marker = marker_text(
+                css,
+                &block_style,
+                effective,
+                elems.get(block.elem),
+                &counters,
+                ordered,
+                number,
+                marker_image.is_some(),
+            );
             if let Some(image) = marker_image {
                 // 高さは 0.9em、幅は絵の比から。横に長い絵は 2em に収める。縦書きでも絵は回さない。
                 let ratio = image.width() as f32 / image.height().max(1) as f32;
@@ -10226,7 +10393,7 @@ fn chapter_segments(
         let seam = seams::Seam { vertical, elems };
         let mut tail = None;
         // このブロックの中の行内の要素が作る counter は、ブロックの終わりで下ろす。
-        let block_counters = counter_depths(&counters);
+        let block_counters = counter_depths(&counters, &None);
         let mut before_carry = None;
         // ::before generated content.
         if has_before {
@@ -10659,12 +10826,12 @@ fn chapter_segments(
                         style,
                         hidden,
                         link: linked.then(|| inline_link(inline)).flatten(),
-                        counters: HashMap::new(),
+                        counters: outer.clone(),
                     };
                     if has_before {
                         opened.before(&mut generator!(), &mut around!(inline.char_offset()));
                     } else {
-                        opened.counters = counter_depths(&counters);
+                        opened.counters = counter_depths(&counters, &opened.counters);
                     }
                     open.push(opened);
                 }
@@ -10758,53 +10925,13 @@ fn chapter_segments(
                         .filter(|_| !style.visibility_hidden)
                         .map(Arc::from);
                     // 本に `q::before`・`q::after` の内容があれば、読み取りが置いた「」は重ねない。
-                    if (has_before && text == "\u{300c}" || has_after && text == "\u{300d}")
-                        && elems.get(ctx.elem).tag == "q"
+                    if (has_before || has_after)
+                        && q_mark_is_replaced(css, elems, ctx.elem, text, &style, resolve_ctx)
                     {
-                        let opening = text == "\u{300c}";
-                        let id = if opening {
-                            elems.parent(ctx.elem).unwrap_or(ctx.elem)
-                        } else {
-                            ctx.elem
-                        };
-                        let refs = elems.chain(id).refs();
-                        let name = if opening { "before" } else { "after" };
-                        if css
-                            .resolve_pseudo_with_parent(&refs, &style, resolve_ctx, name)
-                            .is_some_and(|pseudo| pseudo.content.is_some_and(|c| c != "normal"))
-                        {
-                            continue;
-                        }
+                        continue;
                     }
-                    // The EPUB parser inserts 「」 for <q>; when
-                    // CSS `quotes` is set, substitute by depth.
-                    let text_owned;
-                    let text = if (text == "\u{300c}" || text == "\u{300d}")
-                        && !style.quotes.is_empty()
-                        && elems.chain(ctx.elem).any(|e| e.tag == "q")
-                    {
-                        // Parser-inserted opening marks carry
-                        // one extra q on the path.
-                        let mut depth = 0usize;
-                        elems.chain(ctx.elem).any(|e| {
-                            depth += usize::from(e.tag == "q");
-                            false
-                        });
-                        let depth = if text == "\u{300c}" {
-                            depth.saturating_sub(1).max(1)
-                        } else {
-                            depth.max(1)
-                        };
-                        let pair = &style.quotes[(depth - 1).min(style.quotes.len() - 1)];
-                        text_owned = if text == "\u{300c}" {
-                            pair.0.clone()
-                        } else {
-                            pair.1.clone()
-                        };
-                        &text_owned
-                    } else {
-                        text
-                    };
+                    let substituted = q_quote_by_depth(elems, ctx.elem, text, &style);
+                    let text = substituted.as_deref().unwrap_or(text);
                     let pre = matches!(
                         style.white_space,
                         crate::css::WhiteSpace::Pre | crate::css::WhiteSpace::PreWrap
@@ -12437,6 +12564,9 @@ fn chapter_segments(
     segments.append(&mut deferred_caption);
     if run_shared.paper {
         gather_boxes(&mut segments, elems, run_shared);
+    }
+    if counter_names_left_out(&counters) {
+        run.state.counter_names_left_out.set(true);
     }
     segments
 }
@@ -18524,6 +18654,11 @@ pub(crate) struct HiddenStyles {
     font_size_cap: f32,
     line_height: f32,
     color_scheme: crate::ColorScheme,
+    forced_vertical: Option<bool>,
+    setting_vertical: Option<bool>,
+    unmarked_vertical: bool,
+    /// 根の要素で決まる `rem` の大きさと行の高さ。初めの要素を解く時に求める。
+    root: Option<(f32, f32)>,
     /// シートに隠す指定が無いとき。隠しうるのは `hidden`・`style` 属性と、UA の指定の当たる
     /// 要素だけなので、その要素と下だけを解く。
     only_marked: bool,
@@ -18557,6 +18692,12 @@ impl HiddenStyles {
             font_size_cap: shared.font_size_cap(settings),
             line_height: if vertical { 1.9 } else { 1.8 },
             color_scheme: settings.color_scheme,
+            forced_vertical: (vertical != book.is_vertical()).then_some(vertical),
+            setting_vertical: settings.writing_mode.map(|_| vertical),
+            unmarked_vertical: book.is_vertical()
+                && (vertical == book.is_vertical()
+                    || !crate::direction::declares_vertical(book.book_css())),
+            root: None,
             only_marked: !css.may_hide(),
             marked: HashMap::new(),
         }
@@ -18594,26 +18735,41 @@ impl HiddenStyles {
         limits
     }
 
-    fn resolve(&mut self, elems: &ElemTable, elem: ElemId) -> std::rc::Rc<ComputedStyle> {
-        // 表示の有無を左右するのは、ページの大きさと配色（`@media` と `color-scheme`）、指定の重なりだけ。
-        let ctx = ResolveContext {
+    /// 画面の条件で解く文脈。照合の仕事の残りは `state` のもの。
+    fn context<'s>(&self, state: &'s RunState) -> ResolveContext<'s> {
+        let (rem_font_size, root_line_height) =
+            self.root.unwrap_or((self.font_size, self.line_height));
+        ResolveContext {
             root_font_size: self.font_size,
-            rem_font_size: self.font_size,
+            rem_font_size,
             page_width: self.page_width,
             page_height: self.page_height,
             font_size_cap: self.font_size_cap,
             line_height: self.line_height,
-            root_line_height: self.line_height,
+            root_line_height,
             abs_scale: self.font_size / 16.0,
             color_scheme: self.color_scheme,
-            match_work: Some(&self.state.match_work_left),
-            media_answers: Some(&self.state.media_answers),
-            // `writing-mode` は表示の有無を変えないので、向きの読み替えはしない。
-            forced_vertical: None,
-            setting_vertical: None,
-            unmarked_vertical: false,
+            match_work: Some(&state.match_work_left),
+            media_answers: Some(&state.media_answers),
+            forced_vertical: self.forced_vertical,
+            setting_vertical: self.setting_vertical,
+            unmarked_vertical: self.unmarked_vertical,
             turned: false,
-        };
+        }
+    }
+
+    /// `elem` の鎖の根で、`rem` の大きさを決める。
+    fn ensure_root(&mut self, elems: &ElemTable, elem: ElemId) {
+        if self.root.is_none() {
+            let ctx = self.context(&self.state);
+            let rooted = self.css.with_root_rem(elems.chain(elem).root(), &ctx);
+            self.root = Some((rooted.rem_font_size, rooted.root_line_height));
+        }
+    }
+
+    fn resolve(&mut self, elems: &ElemTable, elem: ElemId) -> std::rc::Rc<ComputedStyle> {
+        self.ensure_root(elems, elem);
+        let ctx = self.context(&self.state);
         resolve_cached(
             &mut self.cache,
             elems,
@@ -18679,6 +18835,10 @@ pub(crate) struct A11yChapter {
     pub(crate) rules_left_out: bool,
     /// 読み手の設定がルビの読みを出すか。本だけで作る木では、いつも出す。
     pub(crate) ruby_visible: bool,
+    /// 画面に出る、本文でない字。章の順。
+    pub(crate) generated: Vec<Generated>,
+    /// 生成した字を集める間に当たった上限。
+    pub(crate) limits: Vec<Limit>,
 }
 
 pub(crate) fn chapter_for_a11y(
@@ -18699,32 +18859,100 @@ pub(crate) fn chapter_for_a11y(
     let rules_left_out = css.left_out();
     // `picture` は画面で絵を選ぶので、画面を渡す読み方が要る。
     let markup_hides = markup_may_hide(xhtml) || xhtml.contains("<picture");
-    if !css.may_hide() && !markup_hides {
-        return Ok(A11yChapter {
-            parsed: crate::html::parse_chapter_numbered(xhtml, chapter.href()),
-            styles: None,
-            rules_left_out,
-            ruby_visible: settings.ruby_visible,
-        });
+    // 字を足しうる指定がシートか `style` 属性にあるか。項目と `q` は、読んだ要素で調べる。
+    let pseudo = css.has_pseudo("before") || css.has_pseudo("after");
+    let from_css = pseudo || css.replaces_content();
+    let mut relations = css.selector_relations();
+    if !css.may_hide() && !markup_hides && !from_css {
+        let parsed = crate::html::parse_chapter_numbered(xhtml, chapter.href());
+        let seen = parsed.elems.seen();
+        if !(seen.li || seen.q || seen.style_content) {
+            return Ok(A11yChapter {
+                parsed,
+                styles: None,
+                rules_left_out,
+                ruby_visible: settings.ruby_visible,
+                generated: Vec::new(),
+                limits: Vec::new(),
+            });
+        }
+        // 要素の関係を引かないシートなら、この読みのまま字を集める。
+        if relations == Default::default() && !list_numbers::needs_siblings(xhtml) {
+            let mut matching = HiddenStyles::new(book, &css, settings, shared);
+            let (generated, limits) =
+                collect_generated(book, &parsed, &mut matching, settings, shared);
+            return Ok(A11yChapter {
+                parsed,
+                styles: None,
+                rules_left_out,
+                ruby_visible: settings.ruby_visible,
+                generated,
+                limits,
+            });
+        }
     }
-    let parsed = crate::html::parse_chapter_numbered_for_screen(
-        xhtml,
-        chapter.href(),
-        css.selector_relations(),
-        Some(crate::html::MediaTarget {
-            width: settings.page_width,
-            height: settings.page_height,
-            color_scheme: settings.color_scheme,
-        }),
-    );
-    let styles = (css.may_hide() || parsed.elems.may_hide())
-        .then(|| HiddenStyles::new(book, &css, settings, shared));
+    let parse = |relations| {
+        crate::html::parse_chapter_numbered_for_screen(
+            xhtml,
+            chapter.href(),
+            relations,
+            Some(crate::html::MediaTarget {
+                width: settings.page_width,
+                height: settings.page_height,
+                color_scheme: settings.color_scheme,
+            }),
+            pseudo,
+        )
+    };
+    let mut parsed = parse(relations);
+    // 本文の無い項目の番号には前の兄弟が要る。項目の無い章は字面を調べず、要る章だけ読み直す。
+    if !relations.prev_siblings && parsed.elems.seen().li && list_numbers::needs_siblings(xhtml) {
+        relations.prev_siblings = true;
+        parsed = parse(relations);
+    }
+    let seen = parsed.elems.seen();
+    let generates = from_css || seen.li || seen.q || seen.style_content;
+    let hides = css.may_hide() || parsed.elems.may_hide();
+    let mut styles = (hides || generates).then(|| HiddenStyles::new(book, &css, settings, shared));
+    let (generated, mut limits) = match &mut styles {
+        Some(styles) if generates => collect_generated(book, &parsed, styles, settings, shared),
+        _ => (Vec::new(), Vec::new()),
+    };
+    if !hides {
+        styles = None;
+    } else {
+        // 表示の判定を渡す章の照合の上限は、木を作った後に、その判定が答える。
+        limits.retain(|limit| *limit != Limit::SelectorMatching);
+    }
     Ok(A11yChapter {
         parsed,
         styles,
         rules_left_out,
         ruby_visible: settings.ruby_visible,
+        generated,
+        limits,
     })
+}
+
+/// 生成した字と、その途中で当たった上限。
+fn collect_generated(
+    book: &Book,
+    parsed: &crate::html::ParsedChapter,
+    styles: &mut HiddenStyles,
+    settings: &LayoutSettings,
+    shared: &RunShared,
+) -> (Vec<Generated>, Vec<Limit>) {
+    let (generated, cut) = generated::generated_of(
+        book,
+        &parsed.blocks,
+        &parsed.elems,
+        styles,
+        settings,
+        shared,
+    );
+    let mut limits = styles.limits_reached();
+    limits.extend(cut);
+    (generated, limits)
 }
 
 /// 章の本文のうち、組版が出さない字（`display: none`・`hidden` 属性・`visibility: hidden`・
@@ -18973,6 +19201,7 @@ fn layout_chapters(
         cut,
         match_work_spent,
         rules_left_out: state.rules_left_out.get(),
+        counter_names_left_out: state.counter_names_left_out.get(),
         unreadable: None,
         broken_resource: reads.broken,
         unreadable_images: reads.unreadable_images,

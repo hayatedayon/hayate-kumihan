@@ -15,7 +15,9 @@ use crate::html::{
     decode_entities, parse_chapter_numbered, place_in_grid, resolve_link, tag_qname, Block, ElemId,
     ElemRef, Inline, Lexer, ParsedChapter,
 };
-use crate::layout::{chapter_for_a11y, A11yChapter, HiddenStyles, RunShared, Shown};
+use crate::layout::{
+    chapter_for_a11y, A11yChapter, Generated, HiddenStyles, Piece, RunShared, Shown,
+};
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
 use crate::speech::spoken_reading;
 use crate::{LayoutSettings, Limit, Result, RubyHandling};
@@ -27,6 +29,21 @@ const KEPT_ATTRIBUTES: [&str; 2] = ["title", "role"];
 const MAX_NODES: usize = 1_000_000;
 /// 番号に入る要素の通し番号の上限。
 const MAX_ELEMENT_NUMBER: u32 = (1 << 20) - 1;
+
+#[cfg(test)]
+thread_local! {
+    /// テストは、小さい上限に替えて、上限を超えたあとの動きを小さい入力で確かめる。
+    static TEST_MAX_ELEMENT_NUMBER: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn max_element_number() -> u32 {
+    #[cfg(test)]
+    if let Some(cap) = TEST_MAX_ELEMENT_NUMBER.with(|cap| cap.get()) {
+        return cap;
+    }
+    MAX_ELEMENT_NUMBER
+}
 const NONE: u32 = u32::MAX;
 
 /// What to put in the tree of
@@ -106,7 +123,8 @@ pub enum A11yRole {
     Figure,
     /// The caption of a figure (`figcaption`).
     FigureCaption,
-    /// An image.
+    /// An image. A picture that the `content` of `::before` or `::after` draws is one too, with
+    /// no element (see [`generated_text`](A11yNode::generated_text)).
     Image,
     /// A formula.
     Math,
@@ -124,6 +142,11 @@ pub enum A11yRole {
     Video,
     /// A run of text.
     Text,
+    /// Text that the style sheets add and that is not part of the chapter text: the content of
+    /// `::before` and `::after`, the quotation marks of CSS and the content that replaces an element
+    /// (`content`). Its range is empty and the text is read with
+    /// [`A11yNode::generated_text`]. Only trees made with the layout settings have it.
+    GeneratedText,
     /// A link.
     Link,
     /// A reference to a note.
@@ -387,6 +410,7 @@ const KIND_ELEMENT: u64 = 1;
 const KIND_TEXT: u64 = 2;
 const KIND_BREAK: u64 = 3;
 const KIND_LEAF: u64 = 4;
+const KIND_GENERATED: u64 = 5;
 
 #[derive(Debug, Clone)]
 struct Node {
@@ -412,6 +436,7 @@ struct Node {
 struct Rare {
     label: Option<Box<str>>,
     link: Option<Box<str>>,
+    /// ルビの節は読み、`GeneratedText` の節は生成した字、項目の節は行頭の印。
     reading: Option<Box<str>>,
     /// 読みが画面に出ていない（`is_reading_hidden`）。
     reading_hidden: bool,
@@ -475,6 +500,8 @@ pub struct A11yTree {
     by_id: OnceLock<Vec<u32>>,
     /// `id` 属性の順の、属性を持つ節。最初の `by_element_id` で作る。
     by_element_id: OnceLock<Vec<u32>>,
+    /// 印の代わりの文を持つ項目の節の番号と文。節の順。
+    marker_labels: Vec<(u32, Box<str>)>,
 }
 
 /// The place of an item in its list.
@@ -738,7 +765,10 @@ impl A11yTree {
 
     /// The limits of the style sheets that were hit while deciding what is hidden, as a layout
     /// reports them in its warnings: [`Limit::SelectorMatching`] and [`Limit::StyleRules`].
-    /// Elements that a sheet hides may then be in the tree. Empty otherwise, and always empty for
+    /// Elements that a sheet hides may then be in the tree. Also [`Limit::GeneratedText`], when the
+    /// text that the style sheets add reached its cap and the rest is not in the tree, and
+    /// [`Limit::CounterNames`], when names of CSS counters were left out. Empty
+    /// otherwise, and always empty for
     /// [`Chapter::accessibility_tree`](crate::book::Chapter::accessibility_tree).
     pub fn limits_reached(&self) -> &[Limit] {
         &self.limits
@@ -749,7 +779,11 @@ impl A11yTree {
     /// It becomes true at these limits: 1,000,000 nodes; element number 1,048,575; 65,536 nodes
     /// made from one element; 64 headers for one cell; 200,000 elements in a chapter; 32 attributes
     /// on one tag; and the total size of the strings in the element table (beyond it, the
-    /// attributes of heavy elements are dropped). At the last three, `aria-hidden`, `hidden` and
+    /// attributes of heavy elements are dropped). It also becomes true when the text that the style
+    /// sheets add reaches its cap ([`Limit::GeneratedText`]); the quotation marks of CSS on a `q`
+    /// after that point are not replaced, so the corner brackets of the text stay. At the last
+    /// three of the limits on
+    /// elements and attributes, `aria-hidden`, `hidden` and
     /// `role="presentation"` can be missed, so that text meant to be hidden enters the tree.
     pub fn is_truncated(&self) -> bool {
         self.truncated
@@ -868,7 +902,46 @@ impl<'a> A11yNode<'a> {
         }
     }
 
-    /// The name given by the author (`aria-label`, `alt`, `title`).
+    /// The text of a [`A11yRole::GeneratedText`] node: what the screen shows. `None` for other
+    /// nodes.
+    ///
+    /// The node does not say whether the text is from `::before`, `::after`, a quotation mark or
+    /// `content` on the element. [`spoken_text`](A11yNode::spoken_text),
+    /// [`visible_text`](A11yNode::visible_text) and the speech segments do not include it: a host
+    /// that reads it aloud walks the nodes and adds it. A `visibility: hidden` pseudo-element is a
+    /// node for which [`is_hidden`](A11yNode::is_hidden) is true, when the options ask for hidden
+    /// content. A picture that `content` draws is an [`Image`](A11yRole::Image) node with no element.
+    pub fn generated_text(self) -> Option<&'a str> {
+        if self.node().role != A11yRole::GeneratedText {
+            return None;
+        }
+        self.rare()?.reading.as_deref()
+    }
+
+    /// The alternative text of the marker of a list item, written after `/` in the `content` of
+    /// `::marker`. An empty string (`Some("")`) marks a marker that is not to be read; `None` when
+    /// there is no alternative text, and then the marker itself is what to read.
+    pub fn marker_label(self) -> Option<&'a str> {
+        let labels = &self.tree.marker_labels;
+        let found = labels.binary_search_by_key(&self.at, |l| l.0).ok()?;
+        Some(&labels[found].1)
+    }
+
+    /// The marker of a list item as the screen shows it, such as `"3."`. `None` for other nodes, for
+    /// an item without a marker, for a picture marker and for trees made from the book alone. It is
+    /// also `None` for an item with `visibility: hidden`. It does not include the space that the
+    /// layout leaves after the marker, and, like generated text, it is not in the spoken or visible
+    /// text.
+    pub fn marker(self) -> Option<&'a str> {
+        if self.node().role != A11yRole::ListItem {
+            return None;
+        }
+        self.rare()?.reading.as_deref()
+    }
+
+    /// The name given by the author (`aria-label`, `alt`, `title`). For generated text and for a
+    /// picture drawn by `content` it is the alternative text written after `/` in `content`; an
+    /// empty name (`Some("")`) marks decoration that is not to be read.
     pub fn label(self) -> Option<&'a str> {
         self.rare().and_then(|r| r.label.as_deref())
     }
@@ -1025,7 +1098,8 @@ impl<'a> A11yNode<'a> {
         Some(A11ySetPosition { index, size })
     }
 
-    /// The displayed number of an item of a numbered list (`ol`).
+    /// The displayed number of an item of a numbered list (`ol`). In a tree made with the layout
+    /// settings it is the number that the screen shows, including CSS `list-item` counters.
     pub fn ordinal(self) -> Option<i64> {
         self.rare()?.ordinal.map(i64::from)
     }
@@ -1168,7 +1242,8 @@ fn header_scope(elem: &ElemRef) -> Option<Scope> {
 fn role_of(elem: &ElemRef, plain_table: bool) -> Option<A11yRole> {
     let tag = elem.tag.as_str();
     let role = elem.attr("role").unwrap_or("");
-    let has_role = |want: &str| role.split_whitespace().any(|r| r == want);
+    // 多くの要素は `role` を持たないので、語に分ける前に返す。
+    let has_role = |want: &str| !role.is_empty() && role.split_whitespace().any(|r| r == want);
     if has_role("presentation") || has_role("none") {
         return None;
     }
@@ -1302,6 +1377,14 @@ struct Builder<'b> {
     links: Option<&'b AnchorTable>,
     /// この木で引いた章の錨。表の鎖を毎回取らない。
     anchors: HashMap<usize, Option<Anchors>>,
+    /// 要素の通し番号ごとの、生成した字の節の数。番号の鍵にする。
+    generated: Vec<u32>,
+    /// 項目の要素ごとの、行頭の印と番号と印の代わりの文。
+    items: HashMap<usize, ItemMark>,
+    /// 次のルビの親の字の中に置く、生成した字（前から順）。
+    ruby_pieces: Vec<Piece>,
+    /// ルビの中の節を並べる間の、ルビの `open` の深さと、ルビの外の節の数。節はルビより下だけを開く。
+    within: Option<(usize, usize)>,
 }
 
 impl Builder<'_> {
@@ -1461,7 +1544,7 @@ impl Builder<'_> {
             let Some(role) = role_of(self.tree.parsed.elems.get(i), plain_table) else {
                 continue;
             };
-            if number > MAX_ELEMENT_NUMBER {
+            if number > max_element_number() {
                 self.tree.truncated = true;
                 continue;
             }
@@ -1494,7 +1577,10 @@ impl Builder<'_> {
         while self.open.len() > depth {
             let open = self.open.pop().expect("checked");
             let end = self.tree.nodes.len() as u32;
-            if end == open.node + 1 && drops_when_empty(self.tree.nodes[open.node as usize].role) {
+            if end == open.node + 1
+                && drops_when_empty(self.tree.nodes[open.node as usize].role)
+                && (self.items.is_empty() || !self.has_marker(open.node))
+            {
                 let node = self.tree.nodes.pop().expect("checked");
                 if node.rare != NONE && node.rare as usize + 1 == self.tree.rare.len() {
                     self.tree.rare.pop();
@@ -1513,20 +1599,59 @@ impl Builder<'_> {
         }
     }
 
+    /// 画面に行頭の印の出る項目の節か。
+    #[cold]
+    #[inline(never)]
+    fn has_marker(&self, node: u32) -> bool {
+        let node = &self.tree.nodes[node as usize];
+        node.role == A11yRole::ListItem
+            && self
+                .tree
+                .rare
+                .get(node.rare as usize)
+                .and_then(|rare| rare.elem)
+                .and_then(|elem| self.items.get(&elem.index()))
+                .is_some_and(|item| item.marker.is_some())
+    }
+
     /// `id` の要素の鎖に合わせて、入れ物の節を開き直す。`at` は、新しく開く節の始まる位置。
     fn open_path(&mut self, id: ElemId, at: u32) {
         self.path(id);
         // 節を開く間だけ借り出し、最後に戻す。
         let (of, path) = self.path_of.take().expect("set by path");
-        let same = self
-            .open
+        match self.within {
+            Some((depth, outer)) => self.open_within(&path, depth, outer, at),
+            None => {
+                let same = self
+                    .open
+                    .iter()
+                    .zip(&path)
+                    .take_while(|(o, p)| o.number == p.0)
+                    .count();
+                self.close_to(same);
+                self.open_nodes(&path, same, at);
+            }
+        }
+        self.path_of = Some((of, path));
+    }
+
+    /// ルビの中で、`path` のルビより下の節を開き直す。`depth` はルビの `open` の深さ、`outer` は
+    /// `path` のうちルビの外の節の数。
+    fn open_within(
+        &mut self,
+        path: &[(u32, ElemId, A11yRole)],
+        depth: usize,
+        outer: usize,
+        at: u32,
+    ) {
+        let outer = outer.min(path.len());
+        let same = self.open[depth + 1..]
             .iter()
-            .zip(&path)
+            .zip(&path[outer..])
             .take_while(|(o, p)| o.number == p.0)
             .count();
-        self.close_to(same);
-        self.open_nodes(&path, same, at);
-        self.path_of = Some((of, path));
+        self.close_to(depth + 1 + same);
+        self.open_nodes(path, outer + same, at);
     }
 
     /// `path` の `from` 番目から後の節を開く。
@@ -1675,11 +1800,13 @@ impl Builder<'_> {
             if !self.left_out(inherited, shown) {
                 self.open_path(id, from);
             }
+            self.place_ruby_pieces(u32::MAX);
             return;
         }
         // ほとんどのルビは、親の字の途中で要素も行も変わらない。区切りを集めずに葉にする。
         if matches!(inline, Inline::Ruby { runs, .. }
             if runs.base().is_empty() && runs.breaks().is_empty())
+            && !self.ruby_piece_inside(from, to)
         {
             let id = inline.elem();
             let inherited = self.inherited(id);
@@ -1688,10 +1815,12 @@ impl Builder<'_> {
                 self.drop_range(from, to);
                 return;
             }
+            self.place_ruby_pieces(from);
             self.open_path(id, from);
             let rare = self.ruby_rare(inline, range);
             let hidden = inherited.hidden || inherited.aria_hidden || shown != Shown::Yes;
             self.leaf(A11yRole::Ruby, (from, to), inherited, hidden, rare);
+            self.place_ruby_pieces(u32::MAX);
             return;
         }
         // 区切りごとの（範囲、節になる鎖、受け継ぐもの、隠れ、改行か）。落とす区切りと空の区切りは
@@ -1730,9 +1859,15 @@ impl Builder<'_> {
         self.close_to(same);
         self.open_nodes(&outer, same, start);
         let rare = self.ruby_rare(inline, range);
-        if breaks.is_empty() && parts.len() == 1 && parts[0].2.len() == common {
+        if breaks.is_empty()
+            && parts.len() == 1
+            && parts[0].2.len() == common
+            && !self.ruby_piece_inside(start, end)
+        {
             let (inherited, hidden) = (parts[0].3, parts[0].4);
+            self.place_ruby_pieces(start);
             self.leaf(A11yRole::Ruby, (start, end), inherited, hidden, rare);
+            self.place_ruby_pieces(u32::MAX);
             return;
         }
         // ルビの要素そのものの印と言語。
@@ -1752,14 +1887,10 @@ impl Builder<'_> {
             node: ruby as u32,
             last_child: NONE,
         });
+        self.within = Some((depth, common));
         for (start, end, path, inherited, hidden, br) in &parts {
-            let same = self.open[depth + 1..]
-                .iter()
-                .zip(&path[common..])
-                .take_while(|(o, p)| o.number == p.0)
-                .count();
-            self.close_to(depth + 1 + same);
-            self.open_nodes(path, common + same, *start);
+            self.place_ruby_pieces(*start);
+            self.open_within(path, depth, common, *start);
             if *br {
                 let range = (*start, *end);
                 self.leaf(
@@ -1770,10 +1901,60 @@ impl Builder<'_> {
                     Rare::default(),
                 );
             } else {
-                self.text_leaf(*start, *end, *inherited, *hidden);
+                // 生成した字の位置で、字の節を分ける。
+                let mut from = *start;
+                while let Some(at) = self.next_ruby_piece().filter(|&at| at < *end) {
+                    if at > from {
+                        self.text_leaf(from, at, *inherited, *hidden);
+                        from = at;
+                    }
+                    self.place_ruby_pieces(at);
+                    self.open_within(path, depth, common, from);
+                }
+                self.text_leaf(from, *end, *inherited, *hidden);
             }
         }
+        self.place_ruby_pieces(u32::MAX);
+        self.within = None;
         self.close_to(depth);
+    }
+
+    /// 親の字の中ほど（`from` より後ろで `to` より前）に置く生成した字があるか。あるルビは、
+    /// 字の節を分けるので、葉にまとめられない。
+    fn ruby_piece_inside(&self, from: u32, to: u32) -> bool {
+        self.ruby_pieces.iter().any(|p| match p {
+            Piece::Text { at, .. } | Piece::Picture { at, .. } => {
+                from < *at as u32 && (*at as u32) < to
+            }
+            _ => false,
+        })
+    }
+
+    /// 次に置くルビの中の生成した字の位置。
+    fn next_ruby_piece(&self) -> Option<u32> {
+        match self.ruby_pieces.first()? {
+            Piece::Text { at, .. } | Piece::Picture { at, .. } => Some(*at as u32),
+            _ => None,
+        }
+    }
+
+    /// ルビの中の生成した字のうち、位置が `upto` 以下の物を置く。
+    fn place_ruby_pieces(&mut self, upto: u32) {
+        if self.ruby_pieces.is_empty() {
+            return;
+        }
+        let due = self
+            .ruby_pieces
+            .iter()
+            .take_while(|p| match p {
+                Piece::Text { at, .. } | Piece::Picture { at, .. } => *at as u32 <= upto,
+                _ => true,
+            })
+            .count();
+        let pieces: Vec<Piece> = self.ruby_pieces.drain(..due).collect();
+        for piece in pieces {
+            self.piece(piece);
+        }
     }
 
     /// ルビの区切りを 1 つ `parts` に足す。`elem` は隠れと受け継ぐものを決める要素（字なら
@@ -1889,6 +2070,170 @@ impl Builder<'_> {
             parent.end_char = parent.end_char.max(to);
         }
         joins
+    }
+
+    /// 生成した字の 1 つ分を木に入れる。真なら、次の行内の字は画面に出ない。
+    fn piece(&mut self, piece: Piece) -> bool {
+        match piece {
+            Piece::Replaced => return true,
+            Piece::Item {
+                elem,
+                at,
+                marker,
+                number,
+                alt,
+            } => {
+                // 印は中身が隠れていても画面に出るので、項目の節を開いて残す。
+                if marker.is_some() {
+                    let inherited = self.inherited(elem);
+                    let shown = match &mut self.styles {
+                        Some(styles) => styles.element(&self.tree.parsed.elems, elem),
+                        None => Shown::Yes,
+                    };
+                    if !self.left_out(inherited, shown) {
+                        self.open_path(elem, at as u32);
+                    }
+                }
+                let item = self.items.entry(elem.index()).or_default();
+                if marker.is_some() {
+                    item.marker = marker;
+                    item.alt = alt;
+                }
+                item.number = item.number.or(number);
+            }
+            Piece::Text {
+                elem,
+                at,
+                text,
+                alt,
+                invisible,
+            } => self.generated_leaf(
+                A11yRole::GeneratedText,
+                elem,
+                at,
+                Some(text),
+                alt,
+                invisible,
+            ),
+            Piece::Picture {
+                elem,
+                at,
+                alt,
+                invisible,
+            } => self.generated_leaf(A11yRole::Image, elem, at, None, alt, invisible),
+        }
+        false
+    }
+
+    /// `elem` の節の下に、生成した字か絵の葉を足す。
+    fn generated_leaf(
+        &mut self,
+        role: A11yRole,
+        elem: ElemId,
+        at: usize,
+        text: Option<Box<str>>,
+        alt: Option<Box<str>>,
+        invisible: bool,
+    ) {
+        let at = at as u32;
+        let inherited = self.inherited(elem);
+        let mut shown = match &mut self.styles {
+            Some(styles) => styles.element(&self.tree.parsed.elems, elem),
+            None => Shown::Yes,
+        };
+        if invisible && shown == Shown::Yes {
+            shown = Shown::Invisible;
+        }
+        if self.left_out(inherited, shown) {
+            return;
+        }
+        // 番号は、通し番号を持ついちばん近い行の物（閉じのかぎの行は持たない）。
+        let elems = &self.tree.parsed.elems;
+        let mut row = Some(elem);
+        let number = loop {
+            let Some(at_row) = row else {
+                return;
+            };
+            if let Some(number) = elems.number(at_row) {
+                break number;
+            }
+            row = elems.parent(at_row);
+        };
+        if number > max_element_number() {
+            self.tree.truncated = true;
+            return;
+        }
+        self.open_path(elem, at);
+        let at_number = number as usize;
+        if self.generated.len() <= at_number {
+            self.generated.resize(at_number + 1, 0);
+        }
+        let piece = &mut self.generated[at_number];
+        if *piece > 0xffff {
+            self.tree.truncated = true;
+            return;
+        }
+        let key = (u64::from(number) << 16) | u64::from(*piece);
+        *piece += 1;
+        let rare = Rare {
+            label: alt.map(|alt| label_of(&alt)),
+            reading: text,
+            ..Rare::default()
+        };
+        let rare_at = self.tree.rare.len() as u32;
+        self.tree.rare.push(rare);
+        let node = Node {
+            id: A11yNodeId::new(self.tree.chapter_index, KIND_GENERATED, key),
+            parent: 0,
+            end: 0,
+            prev_sibling: NONE,
+            start_char: at,
+            end_char: at,
+            rare: rare_at,
+            lang: inherited.lang,
+            styles: inherited.styles,
+            role,
+            direction: inherited.direction,
+            hidden: inherited.hidden || inherited.aria_hidden || shown != Shown::Yes,
+        };
+        self.push(node);
+    }
+
+    /// `index` 番目の塊の行内を、生成した字と一緒に順に足す。
+    #[cold]
+    #[inline(never)]
+    fn block_with_pieces(
+        &mut self,
+        pieces: &mut std::iter::Peekable<std::vec::IntoIter<Generated>>,
+        index: usize,
+        inlines: Vec<(&Inline, TextRange)>,
+        blank: bool,
+    ) {
+        let count = inlines.len();
+        for (at, (inline, range)) in inlines.into_iter().enumerate() {
+            let mut replaced = false;
+            while let Some(next) =
+                pieces.next_if(|g| (g.block as usize, g.inline as usize) <= (index, at))
+            {
+                if next.in_ruby {
+                    self.ruby_pieces.push(next.piece);
+                } else {
+                    replaced |= self.piece(next.piece);
+                }
+            }
+            if replaced {
+                self.drop_range(range.start().get() as u32, range.end().get() as u32);
+            } else {
+                self.inline(inline, range, blank);
+            }
+            // ルビが木に入らなくても、中の生成した字は自分の隠れで決める。
+            self.place_ruby_pieces(u32::MAX);
+        }
+        while let Some(next) =
+            pieces.next_if(|g| (g.block as usize, g.inline as usize) <= (index, count))
+        {
+            self.piece(next.piece);
+        }
     }
 
     fn inline(&mut self, inline: &Inline, range: TextRange, is_blank: bool) {
@@ -2032,6 +2377,40 @@ fn number_items(tree: &mut A11yTree) {
                 rare.set = Some((i as u32 + 1, size));
                 rare.ordinal = ordinal;
             }
+        }
+    }
+}
+
+/// 項目（`li`）の節に写す、組版が数えた物。
+#[derive(Default)]
+struct ItemMark {
+    marker: Option<Box<str>>,
+    number: Option<i64>,
+    /// 印の `content` の代わりの文。
+    alt: Option<Box<str>>,
+}
+
+/// 組版が数えた印と番号を、項目の節に写す。番号は `ol` の項目の分だけを置き換える。
+fn mark_items(tree: &mut A11yTree, mut items: HashMap<usize, ItemMark>) {
+    if items.is_empty() {
+        return;
+    }
+    for (at, node) in tree.nodes.iter().enumerate() {
+        if node.role != A11yRole::ListItem {
+            continue;
+        }
+        let Some(rare) = tree.rare.get_mut(node.rare as usize) else {
+            continue;
+        };
+        let Some(item) = rare.elem.and_then(|e| items.remove(&e.index())) else {
+            continue;
+        };
+        rare.reading = item.marker;
+        if let (Some(ordinal), Some(number)) = (rare.ordinal.as_mut(), item.number) {
+            *ordinal = i32::try_from(number).unwrap_or(*ordinal);
+        }
+        if let Some(alt) = item.alt {
+            tree.marker_labels.push((at as u32, label_of(&alt)));
         }
     }
 }
@@ -2355,6 +2734,8 @@ pub(crate) fn chapter_tree(book: &Book, chapter_index: usize) -> Option<A11yTree
         styles: None,
         rules_left_out: false,
         ruby_visible: true,
+        generated: Vec::new(),
+        limits: Vec::new(),
     };
     Some(build(
         book,
@@ -2395,6 +2776,8 @@ fn build(
         styles,
         rules_left_out,
         ruby_visible,
+        generated,
+        limits: generated_limits,
     } = chapter;
     let book_language = book.language();
     let href = book
@@ -2438,6 +2821,7 @@ fn build(
         truncated: lost,
         by_id: OnceLock::new(),
         by_element_id: OnceLock::new(),
+        marker_labels: Vec::new(),
         limits: Vec::new(),
         dropped: Vec::new(),
     };
@@ -2459,11 +2843,17 @@ fn build(
         replaced: false,
         links,
         anchors: HashMap::new(),
+        generated: Vec::new(),
+        items: HashMap::new(),
+        ruby_pieces: Vec::new(),
+        within: None,
     };
     if let Some(language) = book_language {
         builder.tree.nodes[0].lang = lang_index(&mut builder.tree.langs, language);
     }
-    for block in &blocks {
+    // 生成した字の無い章は、行内を順に足すだけ。
+    let mut pieces = (!generated.is_empty()).then(|| generated.into_iter().peekable());
+    for (index, block) in blocks.iter().enumerate() {
         builder.replaced = builder
             .styles
             .as_mut()
@@ -2472,8 +2862,13 @@ fn build(
         let blank = inlines
             .iter()
             .all(|(_, range)| range.start() == range.end());
-        for (inline, range) in inlines {
-            builder.inline(inline, range, blank);
+        match &mut pieces {
+            None => {
+                for (inline, range) in inlines {
+                    builder.inline(inline, range, blank);
+                }
+            }
+            Some(pieces) => builder.block_with_pieces(pieces, index, inlines, blank),
         }
     }
     builder.close_to(0);
@@ -2483,6 +2878,7 @@ fn build(
         .map_or_else(Vec::new, HiddenStyles::limits_reached);
     let mut tree = builder.tree;
     number_items(&mut tree);
+    mark_items(&mut tree, builder.items);
     lay_out_tables(&mut tree);
     tree.nodes[0].end = tree.nodes.len() as u32;
     tree.nodes[0].end_char = chars;
@@ -2490,6 +2886,8 @@ fn build(
     if rules_left_out {
         tree.limits.push(Limit::StyleRules);
     }
+    tree.truncated |= generated_limits.contains(&Limit::GeneratedText);
+    tree.limits.extend(generated_limits);
     // 木を作った後は読まないものを手放す。
     tree.parsed.elems.keep_only(&KEPT_ATTRIBUTES);
     tree.parsed.semantics = Vec::new();
@@ -3309,6 +3707,730 @@ mod tests {
             .expect("chapter 0")
     }
 
+    /// 木の字を画面の順に並べる。項目は印、生成した字はその字。
+    fn drawn_by_tree(node: A11yNode<'_>, out: &mut String) {
+        if let Some(marker) = node.marker() {
+            out.push_str(marker);
+        }
+        if let Some(text) = node.generated_text() {
+            out.push_str(text);
+        }
+        if node.children().next().is_none() {
+            out.push_str(node.text());
+        }
+        for child in node.children() {
+            drawn_by_tree(child, out);
+        }
+    }
+
+    /// 本の CSS `css` の章 `body` を組み、画面の字と木の字を、空白を除いて返す。横と縦で同じことも
+    /// 確かめる。ルビの読みは出さない。
+    fn screen_and_tree(body: &str, css: &str) -> (String, String) {
+        screen_and_tree_with(body, css, false)
+    }
+
+    /// `screen_and_tree` で、`ruby_visible` を選ぶ。ルビの読みは `る` だけにして、画面の字から除く。
+    fn screen_and_tree_with(body: &str, css: &str, ruby_visible: bool) -> (String, String) {
+        // くじで作る章の全部で、木の番号が重ならないことも見る。
+        let [horizontal, vertical] = [false, true].map(|vertical| {
+            let book = crate::book::Inner {
+                vertical,
+                chapters: vec![crate::book::ChapterPart {
+                    href: "c.xhtml".into(),
+                    xhtml: format!("<html><body>{body}</body></html>"),
+                    linear: true,
+                    ..crate::book::ChapterPart::default()
+                }],
+                css: css.to_string(),
+                ..Default::default()
+            }
+            .into_test_book();
+            let mut engine = crate::Engine::builder()
+                .system_fonts(false)
+                .max_layout_threads(1)
+                .build();
+            let family = engine
+                .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))
+                .expect("font")
+                .families[0]
+                .clone();
+            let settings = LayoutSettings {
+                font_family: family,
+                page_width: 3000.0,
+                page_height: 3000.0,
+                ruby_visible,
+                ..LayoutSettings::default()
+            };
+            let mut session = engine.session(book).expect("session");
+            let drawn: String = session
+                .layout_chapter(0, &settings)
+                .expect("layout")
+                .pages
+                .iter()
+                .flat_map(|page| &page.items)
+                .filter_map(|item| match item {
+                    // `visibility: hidden` の字は、透明で組まれる。
+                    crate::display::DisplayItem::Glyph(g) if g.color.to_array()[3] != 0 => {
+                        Some(g.ch)
+                    }
+                    _ => None,
+                })
+                .filter(|c| !c.is_whitespace() && *c != 'る')
+                .collect();
+            let tree = session
+                .accessibility_tree(0, &settings, &A11yOptions::default())
+                .expect("tree");
+            let mut told = String::new();
+            assert_ids_are_unique(&tree);
+            drawn_by_tree(tree.root(), &mut told);
+            told.retain(|c| !c.is_whitespace());
+            (drawn, told)
+        });
+        assert_eq!(horizontal, vertical, "{body} {css}");
+        horizontal
+    }
+
+    #[track_caller]
+    fn assert_drawn(body: &str, css: &str, expected: &str) {
+        let (drawn, told) = screen_and_tree(body, css);
+        assert_eq!(drawn, expected, "画面: {body} {css}");
+        assert_eq!(told, expected, "木: {body} {css}");
+    }
+
+    #[test]
+    fn generated_text_is_what_the_screen_shows() {
+        assert_drawn(
+            "<p class=\"a\">本<span>文</span></p>",
+            ".a::before { content: '【' } .a::after { content: '】' } span::before { content: '〈' }",
+            "【本〈文】",
+        );
+        assert_drawn(
+            "<h2>甲</h2><h2>乙</h2>",
+            "body { counter-reset: c } h2 { counter-increment: c } \
+             h2::before { content: counter(c) '章' }",
+            "1章甲2章乙",
+        );
+        assert_drawn(
+            "<div><p>甲</p><div><p>乙</p></div><p class=\"s\">丙</p></div>",
+            "div { counter-reset: n } p { counter-increment: n } .s { counter-set: n 7 } \
+             p::before { content: counters(n, '.') }",
+            "1甲1.1乙1.8丙",
+        );
+        assert_drawn(
+            "<p><q>外<q>内</q></q></p>",
+            "q { quotes: '《' '》' '〈' '〉' }",
+            "《外〈内〉》",
+        );
+        assert_drawn(
+            "<p><q>引</q></p>",
+            "q::before { content: open-quote } q::after { content: close-quote }",
+            "\u{201c}引\u{201d}",
+        );
+        assert_drawn(
+            "<p>前</p><p class=\"r\">消える</p><p data-n=\"名\" class=\"t\">後</p>",
+            ".r { content: '替わり' } .t::before { content: attr(data-n) }",
+            "前替わり名後",
+        );
+        assert_drawn(
+            "<table><tr><td>甲</td><td>乙</td></tr></table><p>x<span class=\"n\">隠</span></p>",
+            "td::before { content: '*' } .n { display: none } .n::before { content: '!' }",
+            "*甲*乙x",
+        );
+        assert_drawn(
+            "<div class=\"h\"><p>隠</p></div><p><span class=\"c\">中</span>外</p>",
+            "p::before { content: '+' } .h { content-visibility: hidden } \
+             .c { display: contents } .c::after { content: '-' }",
+            "+中-外",
+        );
+        assert_drawn(
+            "<p><ruby><span>漢</span>字<rt>かんじ</rt></ruby>だ</p>",
+            "span::before { content: '（' }",
+            "（漢字だ",
+        );
+    }
+
+    #[test]
+    fn list_markers_and_numbers_are_those_of_the_screen() {
+        assert_drawn(
+            "<ol start=\"3\"><li>甲<ol reversed><li>乙</li><li>丙</li></ol></li>\
+             <li value=\"9\">丁</li></ol><ul><li>戊</li></ul>",
+            "",
+            "3.甲2.乙1.丙9.丁・戊",
+        );
+        // 中身が全部隠れた項目も、印は画面に出る。
+        assert_drawn(
+            "<ol><li>甲</li><li><span class=\"d\">乙</span></li></ol>",
+            ".d { display: none }",
+            "1.甲2.",
+        );
+        assert_drawn(
+            "<ol><li>甲</li><li class=\"s\">乙</li></ol>",
+            "ol { counter-reset: list-item 4 } .s { counter-set: list-item 20 }",
+            "5.甲20.乙",
+        );
+        assert_drawn(
+            "<ul class=\"m\"><li>甲</li></ul><ol class=\"k\"><li>乙</li></ol>\
+             <ul class=\"z\"><li>丙</li></ul>",
+            ".m li::marker { content: '→' } .k { list-style-type: cjk-ideographic } \
+             .z { list-style-type: none }",
+            "→甲一、乙丙",
+        );
+        let tree = screen(
+            &["<ol><li>a</li><li class=\"s\">b</li></ol><ul><li>c</li></ul>"],
+            &with_css(".s { counter-set: list-item 7 }"),
+            &A11yOptions::default(),
+        );
+        let items: Vec<(Option<String>, Option<i64>)> = tree
+            .nodes()
+            .filter(|n| n.role() == A11yRole::ListItem)
+            .map(|n| (n.marker().map(str::to_string), n.ordinal()))
+            .collect();
+        assert_eq!(items[0], (Some("1.".into()), Some(1)));
+        assert_eq!(items[1], (Some("7.".into()), Some(7)));
+        assert_eq!(items[2].1, None);
+        assert!(items[2].0.is_some());
+    }
+
+    /// `::marker` だけがある章でも、項目の外の塊の counter は画面と同じに進む。
+    #[test]
+    fn a_marker_reads_counters_of_blocks_outside_the_list() {
+        assert_drawn(
+            "<h2>甲</h2><ol><li>乙</li></ol><h2>丙</h2><ol><li>丁</li></ol>",
+            "body { counter-reset: s } h2 { counter-increment: s } \
+             li::marker { content: counter(s) '.' counter(list-item) }",
+            "甲1.1乙丙2.1丁",
+        );
+    }
+
+    #[test]
+    fn the_alternative_text_of_content_is_the_label_of_the_node() {
+        let css = with_css(
+            "p::before { content: '★' / '星' } p::after { content: '*' / '' } \
+             .r { content: '替' / attr(data-n) }",
+        );
+        let told = screen(
+            &["<p>甲</p><p class=\"r\" data-n=\"名\">乙</p>"],
+            &css,
+            &A11yOptions::default(),
+        );
+        let generated: Vec<(Option<&str>, Option<&str>)> = told
+            .nodes()
+            .filter(|n| n.role() == A11yRole::GeneratedText)
+            .map(|n| (n.generated_text(), n.label()))
+            .collect();
+        assert_eq!(
+            generated,
+            [
+                (Some("★"), Some("星")),
+                (Some("*"), Some("")),
+                (Some("★"), Some("星")),
+                (Some("替"), Some("名")),
+                (Some("*"), Some("")),
+            ]
+        );
+    }
+
+    /// `limit` 個の項目の上限で、設定に合わせた木を作る。
+    fn screen_with_item_limit(body: &str, css: &str, limit: usize) -> A11yTree {
+        let mut book = Book::default();
+        book.chapters.push(crate::book::ChapterPart {
+            xhtml: format!("<html><body>{body}</body></html>"),
+            href: "c.xhtml".to_string(),
+            linear: true,
+            ..crate::book::ChapterPart::default()
+        });
+        let engine = crate::Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .max_display_items(limit)
+            .build();
+        let mut session = engine.session(book).expect("session");
+        session
+            .accessibility_tree(0, &with_css(css), &A11yOptions::default())
+            .expect("tree")
+    }
+
+    #[test]
+    fn generated_text_stops_at_the_item_limit_of_the_chapter() {
+        // 生成した字 1 つは、字の数 + 1 を使う。`ab` 2 つで 6。
+        let body = "<p>甲</p><p>乙</p>";
+        let css = "p::before { content: 'ab' }";
+        let told = |limit| {
+            let tree = screen_with_item_limit(body, css, limit);
+            let texts: Vec<String> = tree
+                .nodes()
+                .filter_map(|n| n.generated_text().map(str::to_string))
+                .collect();
+            (
+                texts.len(),
+                tree.is_truncated(),
+                tree.limits_reached().to_vec(),
+            )
+        };
+        assert_eq!(told(6), (2, false, vec![]));
+        assert_eq!(told(5), (1, true, vec![crate::Limit::GeneratedText]));
+        // 代わりの字の空の字も、1 と数える。
+        let empty = screen_with_item_limit("<p>甲</p>", "p::before { content: 'a' / '' }", 2);
+        assert!(empty.is_truncated());
+        let whole = screen_with_item_limit("<p>甲</p>", "p::before { content: 'a' / '' }", 3);
+        assert!(!whole.is_truncated());
+    }
+
+    /// 上限で字を作るのをやめた後も、項目の番号は画面と同じ決まりで、1 つの一覧の中で変わらない。
+    #[test]
+    fn items_after_the_generated_limit_keep_the_numbers_of_the_screen() {
+        let told = |limit| {
+            let tree = screen_with_item_limit(
+                "<ol start=\"5\"><li>甲</li><li>乙</li><li>丙</li></ol>",
+                "li { counter-increment: list-item 10 }",
+                limit,
+            );
+            let items: Vec<(Option<String>, Option<i64>)> = tree
+                .nodes()
+                .filter(|n| n.role() == A11yRole::ListItem)
+                .map(|n| (n.marker().map(str::to_string), n.ordinal()))
+                .collect();
+            (items, tree.is_truncated())
+        };
+        let (whole, cut) = told(1000);
+        assert!(!cut);
+        assert!(whole.iter().all(|(marker, _)| marker.is_some()));
+        let (short, cut) = told(4);
+        assert!(cut);
+        assert_eq!(short[1].0, None);
+        let numbers = |items: &[(Option<String>, Option<i64>)]| -> Vec<Option<i64>> {
+            items.iter().map(|i| i.1).collect()
+        };
+        assert_eq!(numbers(&short), numbers(&whole));
+    }
+
+    /// 木の全部の節の番号が重ならないこと。
+    fn assert_ids_are_unique(tree: &A11yTree) {
+        let mut seen = std::collections::HashSet::new();
+        for node in tree.nodes() {
+            assert!(
+                seen.insert(node.id()),
+                "{:?} {:?} has the number of another node",
+                node.role(),
+                node.generated_text()
+            );
+        }
+    }
+
+    /// 読み取りが足した行（`q` のかぎ）は、同じ要素の番号を持つか、番号が無い。生成した字の節の
+    /// 番号は、その形でも重ならない。
+    #[test]
+    fn generated_nodes_on_rows_of_q_marks_have_their_own_numbers() {
+        let quotes = "q { quotes: '«' '»' } ";
+        for (body, css) in [
+            ("<p><q>a</q><q>b</q></p>", quotes.to_string()),
+            (
+                "<p><q>a</q></p>",
+                format!("{quotes}q::after {{ content: 'x' }}"),
+            ),
+            (
+                "<blockquote><p><q>a</q>、<q>b</q></p></blockquote>",
+                "blockquote { quotes: '«' '»' } q::before { content: open-quote }".to_string(),
+            ),
+        ] {
+            let tree = screen(&[body], &with_css(&css), &A11yOptions::default());
+            assert!(
+                tree.nodes()
+                    .filter(|n| n.generated_text().is_some())
+                    .count()
+                    > 1,
+                "{body}"
+            );
+            assert_ids_are_unique(&tree);
+        }
+    }
+
+    /// 通し番号が上限を超える要素の生成した字は、節にしない。
+    #[test]
+    fn generated_text_past_the_element_number_cap_is_not_a_node() {
+        TEST_MAX_ELEMENT_NUMBER.with(|cap| cap.set(Some(1)));
+        let tree = screen(
+            &["<p>甲</p><p>乙</p>"],
+            &with_css("p::before { content: 'x' }"),
+            &A11yOptions::default(),
+        );
+        TEST_MAX_ELEMENT_NUMBER.with(|cap| cap.set(None));
+        let texts = tree
+            .nodes()
+            .filter(|n| n.generated_text().is_some())
+            .count();
+        assert_eq!(texts, 1);
+        assert!(tree.is_truncated());
+        assert_ids_are_unique(&tree);
+    }
+
+    /// 代わりの文は `content` 全体に 1 つなので、最初の節にだけ付け、残りは読まない飾り。
+    #[test]
+    fn the_alternative_text_is_read_once() {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("png");
+        let book = crate::book::Inner {
+            chapters: vec![crate::book::ChapterPart {
+                href: "c.xhtml".into(),
+                xhtml: "<html><body><p class=\"a\">甲</p><p class=\"b\">乙</p></body></html>"
+                    .into(),
+                linear: true,
+                ..crate::book::ChapterPart::default()
+            }],
+            images: [("p.png".to_string(), Arc::from(png))].into(),
+            css: ".a::before { content: '前' url(p.png) '後' / 'まとめ' } \
+                  .b::before { content: '★' url(p.png) / '星' }"
+                .to_string(),
+            ..crate::book::Inner::default()
+        }
+        .into_test_book();
+        let engine = crate::Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        let mut session = engine.session(book).expect("session");
+        let tree = session
+            .accessibility_tree(0, &LayoutSettings::default(), &A11yOptions::default())
+            .expect("tree");
+        let read: Vec<Option<&str>> = tree
+            .nodes()
+            .filter(|n| matches!(n.role(), A11yRole::GeneratedText | A11yRole::Image))
+            .map(|n| n.label())
+            .collect();
+        assert_eq!(
+            read,
+            [Some("まとめ"), Some(""), Some(""), Some("星"), Some("")]
+        );
+    }
+
+    /// 要素の `content: url()` は、画面が絵を描かず代わりの字を組むので、木も字の節にする。画面の
+    /// 側を直す時は、ここと一緒に直す。
+    #[test]
+    fn content_url_on_an_element_is_text_on_the_screen_and_in_the_tree() {
+        let css = ".x { content: url(p.png) / '絵' }";
+        let body = "<p class=\"x\">甲</p>";
+        // 画面の字は「絵」。
+        assert_drawn(body, css, "絵");
+        // 利用者のシートの `url()` は読まないので、本の CSS にして木を作る。
+        let book = crate::book::Inner {
+            chapters: vec![crate::book::ChapterPart {
+                href: "c.xhtml".into(),
+                xhtml: format!("<html><body>{body}</body></html>"),
+                linear: true,
+                ..crate::book::ChapterPart::default()
+            }],
+            css: css.to_string(),
+            ..crate::book::Inner::default()
+        }
+        .into_test_book();
+        let engine = crate::Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        let mut session = engine.session(book).expect("session");
+        let tree = session
+            .accessibility_tree(0, &LayoutSettings::default(), &A11yOptions::default())
+            .expect("tree");
+        let told: Vec<(A11yRole, Option<&str>, Option<&str>)> = tree
+            .nodes()
+            .filter(|n| matches!(n.role(), A11yRole::Image | A11yRole::GeneratedText))
+            .map(|n| (n.role(), n.generated_text(), n.label()))
+            .collect();
+        assert_eq!(told, [(A11yRole::GeneratedText, Some("絵"), Some("絵"))]);
+    }
+
+    /// `::marker` の代わりの文は `marker_label()`。
+    #[test]
+    fn the_alternative_text_of_a_marker_is_its_label() {
+        let tree = screen(
+            &["<ul><li class=\"a\">甲</li><li class=\"b\">乙</li><li>丙</li></ul>"],
+            &with_css(".a::marker { content: '•' / '点' } .b::marker { content: '•' / '' }"),
+            &A11yOptions::default(),
+        );
+        let items: Vec<(Option<&str>, Option<&str>)> = tree
+            .nodes()
+            .filter(|n| n.role() == A11yRole::ListItem)
+            .map(|n| (n.marker(), n.marker_label()))
+            .collect();
+        assert_eq!(items[0], (Some("•"), Some("点")));
+        assert_eq!(items[1], (Some("•"), Some("")));
+        assert!(items[2].0.is_some() && items[2].1.is_none());
+    }
+
+    /// 擬似要素の `content` の絵は、画面に出る時は `Image` の節、読めない時は代わりの字。
+    #[test]
+    fn a_picture_of_content_is_an_image_node_when_the_screen_draws_it() {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("png");
+        let book = crate::book::Inner {
+            chapters: vec![crate::book::ChapterPart {
+                href: "c.xhtml".into(),
+                xhtml: "<html><body><p class=\"a\">甲</p><p class=\"b\">乙</p></body></html>"
+                    .into(),
+                linear: true,
+                ..crate::book::ChapterPart::default()
+            }],
+            images: [("p.png".to_string(), Arc::from(png))].into(),
+            css: ".a::before { content: url(p.png) / 'ある' } \
+                  .b::before { content: url(none.png) / 'ない' }"
+                .to_string(),
+            ..Default::default()
+        }
+        .into_test_book();
+        let engine = crate::Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        let mut session = engine.session(book).expect("session");
+        let tree = session
+            .accessibility_tree(0, &LayoutSettings::default(), &A11yOptions::default())
+            .expect("tree");
+        let told: Vec<(A11yRole, Option<&str>, Option<&str>)> = tree
+            .nodes()
+            .filter(|n| matches!(n.role(), A11yRole::Image | A11yRole::GeneratedText))
+            .map(|n| (n.role(), n.generated_text(), n.label()))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (A11yRole::Image, None, Some("ある")),
+                (A11yRole::GeneratedText, Some("ない"), Some("ない")),
+            ]
+        );
+    }
+
+    /// counter の名前は章で 64 個まで。組版も木も、後の名前は作らない。
+    #[test]
+    fn counter_names_past_the_cap_are_not_made_on_the_screen_or_in_the_tree() {
+        // 1 つの宣言は 64 個までしか読まないので、2 つの要素に分けて書く。
+        let names = |letter: char, count: usize| -> String {
+            (1..=count).map(|i| format!("{letter}{i} {i} ")).collect()
+        };
+        let css = |second: usize| {
+            format!(
+                "body {{ counter-reset: {} }} p {{ counter-reset: {} }} \
+                 p::before {{ content: counter(m24) ',' counter(m25) }}",
+                names('n', 40),
+                names('m', second)
+            )
+        };
+        assert_drawn("<p>甲</p>", &css(30), "24,0甲");
+        let over = |css: &str| {
+            let tree = screen(&["<p>甲</p>"], &with_css(css), &A11yOptions::default());
+            let mut book = Book::default();
+            book.chapters.push(crate::book::ChapterPart {
+                xhtml: "<html><body><p>甲</p></body></html>".into(),
+                href: "c.xhtml".into(),
+                linear: true,
+                ..crate::book::ChapterPart::default()
+            });
+            let engine = crate::Engine::builder()
+                .system_fonts(false)
+                .max_layout_threads(1)
+                .build();
+            let laid = engine
+                .session(book)
+                .expect("session")
+                .layout_chapter(0, &with_css(css))
+                .expect("layout");
+            let limit = crate::LayoutWarningKind::LimitReached(crate::Limit::CounterNames);
+            let warned = laid.warnings.iter().any(|w| w.kind == limit);
+            (tree.limits_reached().to_vec(), warned)
+        };
+        assert_eq!(over(&css(30)), (vec![crate::Limit::CounterNames], true));
+        assert_eq!(over(&css(24)), (vec![], false));
+    }
+
+    /// 親の字の途中の擬似要素は、ルビの中の同じ位置に入り、節はルビの外に開かない。
+    #[test]
+    fn pseudo_text_inside_a_ruby_base_stays_inside_the_ruby() {
+        let css = "span::before { content: '[' } span::after { content: ']' }";
+        assert_drawn(
+            "<p><ruby>甲<span>乙</span>丙<rt>よみ</rt></ruby>丁</p>",
+            css,
+            "甲[乙]丙丁",
+        );
+        assert_drawn(
+            "<p><ruby><a href=\"#x\"><span>甲</span></a><em><span>乙</span></em><rt>よみ</rt></ruby>丁</p>",
+            css,
+            "[甲][乙]丁",
+        );
+        assert_drawn(
+            "<p><ruby><span>甲</span><rt>よみ</rt></ruby>丁</p>",
+            css,
+            "[甲]丁",
+        );
+        let told = screen(
+            &["<p><ruby><a href=\"#x\"><span>甲</span></a>乙<rt>よみ</rt></ruby></p>"],
+            &with_css("a::before { content: '*' }"),
+            &A11yOptions::default(),
+        );
+        assert_eq!(
+            shape(told.root()),
+            "Document(Paragraph(Ruby:甲乙(Link(GeneratedText Text:甲) Text:乙)))"
+        );
+        // 親の字の中の空白を畳む形でも、画面と同じ位置。
+        for body in [
+            "<p><ruby>甲  <span>乙</span><rt>よみ</rt></ruby>丁</p>",
+            "<p><ruby>甲\n  <span>乙</span> 丙<rt>よみ</rt></ruby>丁</p>",
+            "<p><ruby>  <span>乙</span>丙<rt>よみ</rt></ruby>丁</p>",
+        ] {
+            let (screen, tree) = screen_and_tree(body, css);
+            assert_eq!(tree, screen, "{body}");
+        }
+    }
+
+    fn with_css(css: &str) -> LayoutSettings {
+        LayoutSettings {
+            user_css: Some(css.into()),
+            ..LayoutSettings::default()
+        }
+    }
+
+    #[test]
+    fn generated_text_has_an_empty_range_and_the_text_of_the_body_is_kept() {
+        let body = "<p>甲<em>乙</em></p><p class=\"r\">消</p>";
+        let css = with_css(
+            "p::before { content: '前' } em::after { content: '後' } .r { content: '替' }",
+        );
+        let told = screen(&[body], &css, &A11yOptions::default());
+        let generated: Vec<A11yNode<'_>> = told
+            .nodes()
+            .filter(|n| n.role() == A11yRole::GeneratedText)
+            .collect();
+        assert_eq!(
+            generated
+                .iter()
+                .map(|n| n.generated_text().expect("text"))
+                .collect::<Vec<_>>(),
+            ["前", "後", "前", "替"]
+        );
+        for node in &generated {
+            assert_eq!(node.range().start(), node.range().end());
+            assert_eq!(node.text(), "");
+            assert_eq!(node.element_name(), None);
+        }
+        let mut ids: Vec<u64> = told.nodes().map(|n| n.id().get()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), told.nodes().count());
+        let body_text: String = told.nodes().map(A11yNode::text).collect();
+        assert_eq!(body_text, "甲乙");
+
+        // 本だけの木には入らない。
+        let alone = tree("<ol><li><q>甲</q></li></ol>");
+        assert!(alone
+            .nodes()
+            .all(|n| n.marker().is_none() && n.generated_text().is_none()));
+    }
+
+    #[test]
+    fn generated_text_of_hidden_elements_is_not_told() {
+        let body = "<p class=\"v\">甲</p><p aria-hidden=\"true\">乙</p><p>丙</p>";
+        let css = with_css("p::before { content: '*' } .v { visibility: hidden }");
+        let told = screen(&[body], &css, &A11yOptions::default());
+        let count = |tree: &A11yTree| {
+            tree.nodes()
+                .filter(|n| n.role() == A11yRole::GeneratedText)
+                .count()
+        };
+        assert_eq!(count(&told), 1);
+        let all = screen(
+            &[body],
+            &css,
+            &A11yOptions::new().with_hidden(true).with_aria_hidden(true),
+        );
+        assert_eq!(count(&all), 3);
+    }
+
+    #[test]
+    fn generated_text_of_random_chapters_is_what_the_screen_shows() {
+        const CSS: &str = "body { counter-reset: c n } \
+            .b::before { content: '[' } .a::after { content: ']' } \
+            .k { counter-increment: c } .k::before { content: counter(c) } \
+            .o { counter-reset: n } .i { counter-increment: n } \
+            .i::after { content: counters(n, '-') } .s { counter-set: c 5 } \
+            .q::before { content: open-quote } .q::after { content: close-quote } \
+            .d { display: none } .h { content-visibility: hidden } .t { display: contents } \
+            .r { content: '替' } q { quotes: '《' '》' '〈' '〉' } \
+            .u { list-style-type: cjk-ideographic } .m li::marker { content: '→' } \
+            .v { visibility: hidden } .n li::marker { content: counter(c) '.' counter(list-item) } \
+            .p::before { content: url(none.png) / '絵' }";
+        const INLINE: [&str; 18] = [
+            "{}",
+            "<span class=\"b\"></span>",
+            "<span class=\"b\"><span class=\"a\"></span></span>",
+            "<a class=\"a\" href=\"#x\">{}</a>",
+            "<span class=\"b\">{}</span>",
+            "<span class=\"a k\">{}<span class=\"b i\">{}</span></span>",
+            "<span class=\"q\">{}<span class=\"q\">{}</span></span>",
+            "<span class=\"d b\">{}</span>",
+            "<span class=\"h a\">{}</span>",
+            "<span class=\"t o\">{}<span class=\"i\">{}</span></span>",
+            "<q>{}<q>{}</q></q>",
+            "<ruby><span class=\"b\">{}</span><rt>る</rt></ruby>",
+            "<br/>",
+            "<span class=\"v b\">{}<span class=\"a\">{}</span></span>",
+            "<span class=\"p\">{}</span>",
+            "<ruby>{}<span class=\"b\">{}</span><span class=\"a\">{}</span><rt>る</rt></ruby>",
+            "<ruby><a href=\"#x\"><span class=\"b\">{}</span></a>{}<rt>る</rt></ruby>",
+            "<ruby> <span class=\"a\">{} {}</span> <span class=\"b\">{}</span><rt>る</rt></ruby>",
+        ];
+        const BLOCK: [&str; 19] = [
+            "<p>{}</p>",
+            "<p class=\"b\"></p>",
+            "<table><caption class=\"b\">{}</caption><tr class=\"k\"><td>{}</td></tr></table>",
+            "<ol start=\"3\" reversed=\"\"><li>{}</li><li class=\"k\"><p>{}</p></li></ol>",
+            "<blockquote class=\"o a\"><h2 class=\"i b\">{}</h2>{}</blockquote>",
+            "<ul><li class=\"d\">{}</li><li><span class=\"d\">{}</span></li></ul>",
+            "<dl><dt class=\"b\">{}</dt><dd class=\"q\">{}</dd></dl>",
+            "<p class=\"k b\">{}</p>",
+            "<div class=\"o\"><p class=\"i\">{}</p><div class=\"o\"><p class=\"i a\">{}</p></div></div>",
+            "<p class=\"s\">{}</p>",
+            "<p class=\"r\">{}</p>",
+            "<p class=\"d k\">{}</p>",
+            "<div class=\"h\"><p class=\"k\">{}</p></div>",
+            "<table><tr><td class=\"b\">{}</td><td class=\"k a\">{}</td></tr></table>",
+            "<ol><li>{}<ol class=\"u\"><li class=\"a\">{}</li><li class=\"d\">{}</li></ol></li>\
+             <li value=\"4\">{}</li></ol>",
+            "<ul class=\"m\"><li class=\"k\">{}</li><li class=\"t\">{}</li></ul>",
+            "<p class=\"k\">{}</p><ol class=\"n\"><li>{}</li><li class=\"v\">{}</li></ol>",
+            "<p class=\"v b\">{}</p>",
+            "<ol class=\"n\"><li class=\"r\">{}</li><li>{}</li></ol>",
+        ];
+        let mut seed = 11u64;
+        let mut next = |bound: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % bound
+        };
+        for round in 0..200 {
+            let mut body = String::new();
+            for _ in 0..1 + next(4) {
+                let mut block = BLOCK[next(BLOCK.len())].to_string();
+                while block.contains("{}") {
+                    let mut text = String::new();
+                    for _ in 0..1 + next(3) {
+                        let mut inline = INLINE[next(INLINE.len())].to_string();
+                        while inline.contains("{}") {
+                            inline = inline.replacen("{}", ["あ", "い", "う", "え"][next(4)], 1);
+                        }
+                        text += &inline;
+                    }
+                    block = block.replacen("{}", &text, 1);
+                }
+                body += &block;
+            }
+            let (drawn, told) = screen_and_tree_with(&body, CSS, round % 2 == 1);
+            assert_eq!(told, drawn, "{round}: {body}");
+        }
+    }
+
     /// `href` が `fault-` で始まる章 1 つの本の、セッションの木。
     fn faulty(body: &str, css: &str, href: &str) -> crate::Result<A11yTree> {
         let mut book = Book::default();
@@ -3587,7 +4709,10 @@ mod tests {
         let body = "<div style=\"content-visibility:hidden\"><p>a</p><img src=\"i.png\" alt=\"絵\"/></div>\
             <p style=\"content:'x'\">b</p><p>c</p>";
         let tree = screen(&[body], &LayoutSettings::default(), &A11yOptions::new());
-        assert_eq!(shape(tree.root()), "Document(Paragraph(Text:c))");
+        assert_eq!(
+            shape(tree.root()),
+            "Document(Paragraph(GeneratedText) Paragraph(Text:c))"
+        );
     }
 
     #[test]
