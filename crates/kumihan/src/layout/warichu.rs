@@ -40,6 +40,7 @@ pub(super) fn any_in(elems: &ElemTable) -> bool {
 
 /// 割注の外の要素から来るリンクと線。割注の 2 行には引かず、割注のかたまりの外側に 1 本引く。
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub(super) struct Outer {
     pub(super) link: bool,
     pub(super) underline: bool,

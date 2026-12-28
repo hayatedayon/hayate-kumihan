@@ -10,6 +10,7 @@ use crate::css::OverflowWrap;
 
 /// 字の語を、行の途中でどう分けてよいか（`word-break: break-all` と `overflow-wrap`）。
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub(super) enum WordWrap {
     Normal,
     BreakWord,

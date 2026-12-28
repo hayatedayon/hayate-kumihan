@@ -38,6 +38,7 @@ pub(super) struct WordRun {
 
 /// 縦組みの横倒しの語（1 字ずつの項目の並び）を分ける所を引くための材料。並びの欧文の字が
 /// 分け合って持つ。語ごとには何も確保しない。
+#[cfg_attr(test, derive(Debug))]
 pub(super) struct LazyWord {
     lang: WordLang,
     dictionaries: Arc<Dictionaries>,
@@ -52,6 +53,14 @@ pub(super) struct LazyWord {
 /// 辞書で引いた語の切れ目の覚え。同じ語が何度も出る本で、引き直さない。
 #[derive(Default)]
 pub(super) struct PointCache(Mutex<Remembered>);
+
+/// 覚えは項目の欄ではないので、項目の列を比べる出力には中身を出さない（表の順も定まらない）。
+#[cfg(test)]
+impl std::fmt::Debug for PointCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PointCache")
+    }
+}
 
 /// 言語と字数の下限ごとの、語の字から切れ目への表と、覚えた語の数。
 #[derive(Default)]

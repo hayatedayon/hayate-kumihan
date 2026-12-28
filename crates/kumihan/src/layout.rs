@@ -128,6 +128,8 @@ mod run_state_tests;
 mod seams;
 #[cfg(test)]
 mod seams_tests;
+#[cfg(test)]
+mod segment_compare;
 mod shaper;
 #[cfg(test)]
 mod shaper_golden;
@@ -182,6 +184,7 @@ use word_joins::WordWrap;
 /// 共有しているので、作った後に書き換えない。字形ごとに変えたい値
 /// （`annotation`・`z_index`）は `Glyph` に直接置く。
 #[derive(Clone, Default)]
+#[cfg_attr(test, derive(Debug))]
 struct GlyphDeco {
     link: Option<Arc<str>>,
     /// リンクの字で、本がリンクの下線を外した。
@@ -261,6 +264,7 @@ fn keep_spaces(items: &mut [Item], text: &str, tab_size: f32) {
 
 /// 字形の小さな印。`Glyph` を大きくしないように 1 バイトにまとめる。
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug))]
 struct GlyphMarks(u8);
 
 impl GlyphMarks {
@@ -301,6 +305,7 @@ impl GlyphMarks {
 /// 組む間のメモリに直接効く（大きさはテストで固定してある）。
 /// 装飾の欄は、字形ごとに違う値でなければ `GlyphDeco` へ置く。
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
 struct Glyph {
     font_id: fontdb::ID,
     glyph_id: u16,
@@ -458,6 +463,7 @@ impl Glyph {
 }
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
 enum Item {
     Glyph(Glyph),
     Ruby {
@@ -592,6 +598,7 @@ enum Item {
 
 /// 式の項目の、字形と寸法のほかの情報。
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
 struct MathExtra {
     rects: Vec<math::MathRect>,
     /// 組んだ大きさから縮めた倍率。
@@ -896,6 +903,7 @@ fn tail_char(items: &[Item]) -> Option<char> {
 
 /// 欧文の語 1 つを分ける所を引くための材料と、行末に描くハイフン。辞書は、分ける所が
 /// 要るまで引かない。
+#[cfg_attr(test, derive(Debug))]
 struct WordSplit {
     hyphen: Arc<Glyph>,
     /// 並びの組む字と、語が占める範囲。
@@ -1087,6 +1095,7 @@ fn split_each_word(line: &mut Vec<Item>, split: fn(&Item) -> Option<Vec<Item>>) 
 /// Consecutive segments with the same `key` form one container;
 /// `new_item` is false for continuation blocks of a nested item.
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
 struct ContainerTag {
     key: String,
     container: ComputedStyle,
@@ -1118,6 +1127,7 @@ struct TextFloatTag {
 }
 
 /// 文字の区間に付ける印。float と位置指定は CSS では両立しないので、どちらか 1 つを持つ。
+#[cfg_attr(test, derive(Debug))]
 enum SegmentMark {
     TextFloat(TextFloatTag),
     OutOfFlow(OutOfFlow),
@@ -1134,6 +1144,7 @@ impl SegmentMark {
 
 /// `position: absolute`・`fixed` の要素の中の区間に付ける印。同じ要素の区間は、流れから外して
 /// 1 つの箱にまとめて置く。
+#[cfg_attr(test, derive(Debug))]
 struct OutOfFlow {
     /// その位置指定を持つ、いちばん外の要素。
     elem: ElemId,
@@ -1286,6 +1297,7 @@ fn stack_boxes(page: &mut Page, boxes: &[PlacedBox]) {
 
 /// 箱が流れに対してどうあるか。
 #[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
 enum BoxFlow {
     /// 位置指定の箱。紙か祖先の箱を基準に置く。
     Out,
@@ -1297,6 +1309,7 @@ enum BoxFlow {
 
 /// 表の行の中の塊の、根からの経路の上の位置。
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug))]
 struct CellPlace {
     /// 行（`tr`）の要素。
     row: ElemId,
@@ -1468,6 +1481,7 @@ fn join_cell_items(items: &mut Vec<Item>, mut more: Vec<Item>) {
     items.append(&mut more);
 }
 
+#[cfg_attr(test, derive(Debug))]
 enum Segment {
     Text {
         items: Vec<Item>,
@@ -23000,6 +23014,8 @@ fn layout_chapters_inner(
             height_scale,
             &mut flow_marks,
         ));
+        #[cfg(test)]
+        segment_compare::record(&segments[offset..]);
         for mark in &mut flow_marks[first_mark..] {
             mark.0 += offset;
         }
