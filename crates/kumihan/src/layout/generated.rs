@@ -85,6 +85,7 @@ pub(crate) fn generated_of(
         out: Vec::new(),
         budget: shared.limits.items,
         over: false,
+        pending_mark: false,
         block: 0,
         in_ruby: false,
     };
@@ -149,6 +150,8 @@ struct Walk<'a, 'r> {
     budget: usize,
     /// 上限を超える 1 つ分が来て、生成をやめたか。
     over: bool,
+    /// かぎを置き換える `q::before`・`q::after` の字を、まだ置いていない。
+    pending_mark: bool,
     block: u32,
     in_ruby: bool,
 }
@@ -186,8 +189,23 @@ impl Walk<'_, '_> {
             Piece::Item { marker: None, .. } | Piece::Replaced => 0,
         };
         match self.budget.checked_sub(cost) {
-            Some(left) if !self.over => self.budget = left,
+            Some(left) if !self.over => {
+                self.budget = left;
+                if cost > 0 {
+                    self.pending_mark = false;
+                }
+            }
             _ => {
+                // 代わりの字が入らないかぎは、本の字を残す。
+                if self.pending_mark && !self.over {
+                    if let Some(Generated {
+                        piece: Piece::Replaced,
+                        ..
+                    }) = self.out.last()
+                    {
+                        self.out.pop();
+                    }
+                }
                 self.over = true;
                 // 字は落とすが、項目の番号は渡す。
                 let Piece::Item { marker, alt, .. } = &mut piece else {
@@ -271,9 +289,7 @@ impl Walk<'_, '_> {
             }
         }
         drawn.push_str(&text[done..]);
-        if !drawn.is_empty() {
-            self.text(elem, spot, drawn, alt.take(), style.visibility_hidden);
-        }
+        self.text(elem, spot, drawn, alt.take(), style.visibility_hidden);
     }
 
     fn text(
@@ -285,7 +301,8 @@ impl Walk<'_, '_> {
         invisible: bool,
     ) {
         let Spot { inline, at } = spot;
-        if !text.is_empty() {
+        // 画面に字の無い `content` でも、代わりの文があれば読み上げる物。
+        if !text.is_empty() || alt.as_deref().is_some_and(|alt| !alt.is_empty()) {
             self.push(
                 inline,
                 Piece::Text {
@@ -469,9 +486,13 @@ impl Walk<'_, '_> {
                         self.resolve_ctx,
                     ) {
                         self.push(index, Piece::Replaced);
+                        self.pending_mark = true;
                     } else if let Some(quote) = q_quote_by_depth(self.elems, ctx.elem, text, &style)
                     {
-                        self.push(index, Piece::Replaced);
+                        // 引用符の字が入らないなら、本の字を残す。
+                        if quote.chars().count() < self.budget {
+                            self.push(index, Piece::Replaced);
+                        }
                         let spot = Spot {
                             inline: index,
                             at: inline.char_offset(),

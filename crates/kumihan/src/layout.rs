@@ -6568,7 +6568,8 @@ fn ruby_events(marks: &[RubyMark], rt: bool) -> Vec<(RubyMark, bool)> {
     events
 }
 
-/// 章の中で持つ counter の名前の数の上限。超えた名前は作らない。組版と読み上げの木で同じ。
+/// 章の中で持つ counter の名前の数の上限（`list-item` は数えない）。超えた名前は作らない。
+/// 組版と読み上げの木で同じ。
 const MAX_COUNTER_NAMES: usize = 64;
 
 /// 各 counter の段の数。`None` は counter が無い。段の数が変わらなければ、同じ控えを分け合う。
@@ -6629,7 +6630,11 @@ fn apply_inline_counters(
     counters: &mut HashMap<String, Vec<i64>>,
     outer: &CounterDepths,
 ) {
-    for (name, _) in &style.counter_reset {
+    for (name, _) in style
+        .counter_reset
+        .iter()
+        .take(crate::css::MAX_COUNTERS_PER_DECLARATION)
+    {
         if let Some(stack) = counters.get_mut(name) {
             let len = depth_of(outer, name);
             stack.truncate(len);
@@ -6643,9 +6648,28 @@ fn apply_counters(style: &ComputedStyle, counters: &mut HashMap<String, Vec<i64>
     let full = |counters: &HashMap<String, Vec<i64>>, name: &str| {
         counters.len() >= MAX_COUNTER_NAMES
             && !counters.contains_key(name)
-            && counters.len() - usize::from(counter_names_left_out(counters)) >= MAX_COUNTER_NAMES
+            && counters.len()
+                - usize::from(counter_names_left_out(counters))
+                - usize::from(counters.contains_key("list-item"))
+                >= MAX_COUNTER_NAMES
     };
-    for (name, value) in style.counter_reset.iter().filter(|(n, _)| n != "list-item") {
+    let most = crate::css::MAX_COUNTERS_PER_DECLARATION;
+    if [
+        &style.counter_reset,
+        &style.counter_set,
+        &style.counter_increment,
+    ]
+    .iter()
+    .any(|list| list.len() > most)
+    {
+        leave_out_counter(counters);
+    }
+    for (name, value) in style
+        .counter_reset
+        .iter()
+        .take(most)
+        .filter(|(n, _)| n != "list-item")
+    {
         if full(counters, name) {
             leave_out_counter(counters);
             continue;
@@ -6660,7 +6684,12 @@ fn apply_counters(style: &ComputedStyle, counters: &mut HashMap<String, Vec<i64>
             }
         }
     }
-    for (name, value) in style.counter_set.iter().filter(|(n, _)| n != "list-item") {
+    for (name, value) in style
+        .counter_set
+        .iter()
+        .take(most)
+        .filter(|(n, _)| n != "list-item")
+    {
         if full(counters, name) {
             leave_out_counter(counters);
             continue;
@@ -6673,6 +6702,7 @@ fn apply_counters(style: &ComputedStyle, counters: &mut HashMap<String, Vec<i64>
     for (name, delta) in style
         .counter_increment
         .iter()
+        .take(most)
         .filter(|(n, _)| n != "list-item")
     {
         if full(counters, name) {

@@ -1511,7 +1511,7 @@ pub struct LayoutSettings {
 ///
 /// Reaching one is reported as [`LayoutWarningKind::LimitReached`]. Most of
 /// them cut the chapter (or a block) short; [`Limit::GlyphAllowance`],
-/// [`Limit::SelectorMatching`], [`Limit::StyleRules`], [`Limit::Svg`] and
+/// [`Limit::SelectorMatching`], [`Limit::StyleRules`], [`Limit::Svg`],
 /// [`Limit::SvgText`] and [`Limit::CounterNames`] do not
 /// leave any of the chapter's text out. Other limits are not reported; see [`LayoutWarning`]
 /// for the list.
@@ -1617,8 +1617,9 @@ pub enum Limit {
     /// more for each piece. The text after it is not in the tree.
     GeneratedText,
     /// A chapter used more counter names (`counter-reset`, `counter-set`, `counter-increment`)
-    /// than the 64 that are kept. The names after those are not made, so `counter()` reads them
-    /// as 0, on the screen and in the accessibility tree.
+    /// than the 64 that are kept (`list-item` is not counted), or one declaration listed more than
+    /// 64. The names after those are not made, so `counter()` reads them as 0, on the screen and in
+    /// the accessibility tree.
     CounterNames,
 }
 

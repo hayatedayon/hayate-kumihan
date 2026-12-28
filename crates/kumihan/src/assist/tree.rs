@@ -767,7 +767,9 @@ impl A11yTree {
     /// reports them in its warnings: [`Limit::SelectorMatching`] and [`Limit::StyleRules`].
     /// Elements that a sheet hides may then be in the tree. Also [`Limit::GeneratedText`], when the
     /// text that the style sheets add reached its cap and the rest is not in the tree, and
-    /// [`Limit::CounterNames`], when names of CSS counters were left out. Empty
+    /// [`Limit::CounterNames`], when names of CSS counters were left out. Once the text cap is
+    /// reached, counters are no longer advanced, so a name first used after that point is reported
+    /// by the layout warnings only. Empty
     /// otherwise, and always empty for
     /// [`Chapter::accessibility_tree`](crate::book::Chapter::accessibility_tree).
     pub fn limits_reached(&self) -> &[Limit] {
@@ -911,6 +913,9 @@ impl<'a> A11yNode<'a> {
     /// that reads it aloud walks the nodes and adds it. A `visibility: hidden` pseudo-element is a
     /// node for which [`is_hidden`](A11yNode::is_hidden) is true, when the options ask for hidden
     /// content. A picture that `content` draws is an [`Image`](A11yRole::Image) node with no element.
+    ///
+    /// It is an empty string for a `content` without characters that has an alternative text, such
+    /// as `content: "" / "New"`; read [`label`](A11yNode::label).
     pub fn generated_text(self) -> Option<&'a str> {
         if self.node().role != A11yRole::GeneratedText {
             return None;
@@ -931,7 +936,8 @@ impl<'a> A11yNode<'a> {
     /// an item without a marker, for a picture marker and for trees made from the book alone. It is
     /// also `None` for an item with `visibility: hidden`. It does not include the space that the
     /// layout leaves after the marker, and, like generated text, it is not in the spoken or visible
-    /// text.
+    /// text. It is `None` too for the items after the text cap ([`Limit::GeneratedText`]) was
+    /// reached. [`marker_label`](A11yNode::marker_label) has its alternative text.
     pub fn marker(self) -> Option<&'a str> {
         if self.node().role != A11yRole::ListItem {
             return None;
@@ -941,7 +947,9 @@ impl<'a> A11yNode<'a> {
 
     /// The name given by the author (`aria-label`, `alt`, `title`). For generated text and for a
     /// picture drawn by `content` it is the alternative text written after `/` in `content`; an
-    /// empty name (`Some("")`) marks decoration that is not to be read.
+    /// empty name (`Some("")`) marks decoration that is not to be read. When one `content` makes
+    /// several nodes (text around a picture), the first of them has the alternative text for the
+    /// whole `content` and the others have `Some("")`: they are not decoration on their own.
     pub fn label(self) -> Option<&'a str> {
         self.rare().and_then(|r| r.label.as_deref())
     }
@@ -3976,6 +3984,49 @@ mod tests {
         assert!(!whole.is_truncated());
     }
 
+    /// 上限で引用符の字が入らないかぎは、本の字のまま残す。
+    #[test]
+    fn a_quote_mark_that_does_not_fit_keeps_the_mark_of_the_book() {
+        let told = |css: &str, limit| -> String {
+            screen_with_item_limit("<p><q>a</q></p>", css, limit)
+                .nodes()
+                .filter_map(|n| match n.role() {
+                    A11yRole::Text => Some(n.text().to_string()),
+                    _ => n.generated_text().map(str::to_string),
+                })
+                .collect()
+        };
+        let quotes = "q { quotes: '«' '»' }";
+        assert_eq!(told(quotes, 4), "«a»");
+        assert_eq!(told(quotes, 3), "«a」");
+        assert_eq!(told(quotes, 1), "「a」");
+        let pseudo = "q::before { content: '<' } q::after { content: '>' }";
+        assert_eq!(told(pseudo, 4), "<a>");
+        assert_eq!(told(pseudo, 3), "<a」");
+        assert_eq!(told(pseudo, 1), "「a」");
+    }
+
+    /// 画面に字の無い `content` も、代わりの文があれば、空の字の節にして読めるようにする。
+    #[test]
+    fn a_content_without_characters_keeps_its_alternative_text() {
+        let told = |content: &str| -> Vec<(String, Option<String>)> {
+            let css = format!("p::before {{ content: {content} }}");
+            screen(&["<p>甲</p>"], &with_css(&css), &A11yOptions::default())
+                .nodes()
+                .filter_map(|n| {
+                    let label = n.label().map(str::to_string);
+                    Some((n.generated_text()?.to_string(), label))
+                })
+                .collect()
+        };
+        assert_eq!(
+            told("\"\" / \"文\""),
+            [(String::new(), Some("文".to_string()))]
+        );
+        assert_eq!(told("\"\" / \"\""), []);
+        assert_eq!(told("\"\""), []);
+    }
+
     /// 上限で字を作るのをやめた後も、項目の番号は画面と同じ決まりで、1 つの一覧の中で変わらない。
     #[test]
     fn items_after_the_generated_limit_keep_the_numbers_of_the_screen() {
@@ -4048,13 +4099,20 @@ mod tests {
     /// 通し番号が上限を超える要素の生成した字は、節にしない。
     #[test]
     fn generated_text_past_the_element_number_cap_is_not_a_node() {
+        /// 途中で失敗しても、上限を戻す。
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TEST_MAX_ELEMENT_NUMBER.with(|cap| cap.set(None));
+            }
+        }
         TEST_MAX_ELEMENT_NUMBER.with(|cap| cap.set(Some(1)));
+        let _restore = Restore;
         let tree = screen(
             &["<p>甲</p><p>乙</p>"],
             &with_css("p::before { content: 'x' }"),
             &A11yOptions::default(),
         );
-        TEST_MAX_ELEMENT_NUMBER.with(|cap| cap.set(None));
         let texts = tree
             .nodes()
             .filter(|n| n.generated_text().is_some())
@@ -4219,11 +4277,11 @@ mod tests {
             )
         };
         assert_drawn("<p>甲</p>", &css(30), "24,0甲");
-        let over = |css: &str| {
-            let tree = screen(&["<p>甲</p>"], &with_css(css), &A11yOptions::default());
+        let over_in = |body: &str, css: &str| {
+            let tree = screen(&[body], &with_css(css), &A11yOptions::default());
             let mut book = Book::default();
             book.chapters.push(crate::book::ChapterPart {
-                xhtml: "<html><body><p>甲</p></body></html>".into(),
+                xhtml: format!("<html><body>{body}</body></html>"),
                 href: "c.xhtml".into(),
                 linear: true,
                 ..crate::book::ChapterPart::default()
@@ -4241,8 +4299,23 @@ mod tests {
             let warned = laid.warnings.iter().any(|w| w.kind == limit);
             (tree.limits_reached().to_vec(), warned)
         };
+        let over = |css: &str| over_in("<p>甲</p>", css);
         assert_eq!(over(&css(30)), (vec![crate::Limit::CounterNames], true));
         assert_eq!(over(&css(24)), (vec![], false));
+        // 1 つの宣言で切った時も知らせる。
+        let one = format!(
+            "p {{ counter-reset: {} }} p::before {{ content: counter(n1) }}",
+            names('n', 65)
+        );
+        assert_eq!(over(&one), (vec![crate::Limit::CounterNames], true));
+        // `list-item` は数えない。
+        let listed = format!(
+            "body {{ counter-reset: {} }} li {{ counter-reset: {} }} \
+             li::before {{ content: counter(n1) }}",
+            names('n', 40),
+            names('m', 24)
+        );
+        assert_eq!(over_in("<ol><li>甲</li></ol>", &listed), (vec![], false));
     }
 
     /// 親の字の途中の擬似要素は、ルビの中の同じ位置に入り、節はルビの外に開かない。
@@ -4360,8 +4433,9 @@ mod tests {
             .u { list-style-type: cjk-ideographic } .m li::marker { content: '→' } \
             .v { visibility: hidden } .n li::marker { content: counter(c) '.' counter(list-item) } \
             .p::before { content: url(none.png) / '絵' }";
-        const INLINE: [&str; 18] = [
+        const INLINE: [&str; 19] = [
             "{}",
+            "<svg viewBox=\"0 0 1 1\"></svg>",
             "<span class=\"b\"></span>",
             "<span class=\"b\"><span class=\"a\"></span></span>",
             "<a class=\"a\" href=\"#x\">{}</a>",
@@ -4380,8 +4454,9 @@ mod tests {
             "<ruby><a href=\"#x\"><span class=\"b\">{}</span></a>{}<rt>る</rt></ruby>",
             "<ruby> <span class=\"a\">{} {}</span> <span class=\"b\">{}</span><rt>る</rt></ruby>",
         ];
-        const BLOCK: [&str; 19] = [
+        const BLOCK: [&str; 20] = [
             "<p>{}</p>",
+            "<table><tr><td class=\"a\"><ol><li class=\"k\">{}</li><li>{}</li></ol></td></tr></table>",
             "<p class=\"b\"></p>",
             "<table><caption class=\"b\">{}</caption><tr class=\"k\"><td>{}</td></tr></table>",
             "<ol start=\"3\" reversed=\"\"><li>{}</li><li class=\"k\"><p>{}</p></li></ol>",

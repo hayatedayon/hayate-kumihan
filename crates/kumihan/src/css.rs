@@ -10476,6 +10476,9 @@ pub fn format_counter(style: &CounterStyle, value: i64) -> String {
 
 /// Parse `counter-reset` / `counter-increment` / `counter-set`
 /// value: `name [integer] ...` or `none`.
+/// 1 つの宣言で当てる counter の数の上限。
+pub(crate) const MAX_COUNTERS_PER_DECLARATION: usize = 64;
+
 fn parse_counter_list(v: &str, default: i32) -> Vec<(String, i32)> {
     let v = v.trim();
     if v.eq_ignore_ascii_case("none") || v.is_empty() {
@@ -10484,7 +10487,8 @@ fn parse_counter_list(v: &str, default: i32) -> Vec<(String, i32)> {
     let tokens = split_value_tokens(v);
     let mut out = Vec::new();
     let mut i = 0;
-    while i < tokens.len() && out.len() < 64 {
+    // 1 つ多く読んで、切ったことが分かるようにする（`apply_counters` が知らせる）。
+    while i < tokens.len() && out.len() <= MAX_COUNTERS_PER_DECLARATION {
         let name = tokens[i].clone();
         i += 1;
         let value = if i < tokens.len() {
