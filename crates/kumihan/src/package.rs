@@ -16,6 +16,7 @@ use crate::book::*;
 use crate::display::Size;
 use crate::epub::parse_clock_ms;
 use crate::html::*;
+use crate::xml_text::XmlText;
 
 pub(crate) const MAX_RENDITIONS: usize = 64;
 
@@ -94,6 +95,8 @@ pub(crate) fn enrich_renditions<R: Read + Seek>(
 fn enrich_rendition(rendition: &mut PublicationRendition, opf: &str) {
     let mut reader = quick_xml::Reader::from_str(opf);
     let mut capture: Option<String> = None;
+    let mut xml = XmlText::capped(MAX_METADATA_VALUE_BYTES);
+    let mut text = String::new();
     loop {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(e)) => {
@@ -101,11 +104,13 @@ fn enrich_rendition(rendition: &mut PublicationRendition, opf: &str) {
                 match name.as_ref() {
                     "dc:title" | "dc:language" => {
                         capture = Some(name.as_ref().to_string());
+                        text.clear();
                     }
                     "meta" => {
                         if let Some(prop) = attr(&e, "property") {
                             if matches!(prop.as_str(), "rendition:layout" | "schema:accessMode") {
                                 capture = Some(prop);
+                                text.clear();
                             }
                         }
                     }
@@ -114,9 +119,13 @@ fn enrich_rendition(rendition: &mut PublicationRendition, opf: &str) {
                     _ => {}
                 }
             }
-            Ok(quick_xml::events::Event::Text(t)) => {
-                if let Some(name) = &capture {
-                    let value = decode_entities(&t).trim().to_string();
+            Ok(quick_xml::events::Event::End(e)) => {
+                // `property` の値を読んでいる要素の名前は `meta`。
+                let closes = capture
+                    .as_deref()
+                    .is_some_and(|name| name == e.name().as_ref() || e.name().as_ref() == "meta");
+                if let Some(name) = capture.take_if(|_| closes) {
+                    let value = text.trim().to_string();
                     if !value.is_empty() && value.len() <= MAX_METADATA_VALUE_BYTES {
                         match name.as_str() {
                             "dc:title" => {
@@ -139,9 +148,13 @@ fn enrich_rendition(rendition: &mut PublicationRendition, opf: &str) {
                     }
                 }
             }
-            Ok(quick_xml::events::Event::End(_)) => capture = None,
             Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-            _ => {}
+            // 値を読んでいない間の字は写さない。文書型宣言の実体は、いつでも覚える。
+            Ok(event) => {
+                if capture.is_some() || matches!(event, quick_xml::events::Event::DocType(_)) {
+                    xml.push(&mut text, &event);
+                }
+            }
         }
     }
 }
@@ -696,6 +709,8 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
     )> = None;
     // Refining role/file-as metas, applied after the parse.
     let mut refinements: Vec<(String, String, String)> = Vec::new();
+    let mut xml = XmlText::capped(MAX_METADATA_VALUE_BYTES);
+    let mut text = String::new();
     loop {
         let event = reader.read_event().map_err(Error::xml)?;
         let is_empty = matches!(event, quick_xml::events::Event::Empty(_));
@@ -802,29 +817,47 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                     }
                     "meta" => {
                         if attr(&e, "name").as_deref() == Some("cover") {
-                            cover_id = attr(&e, "content");
+                            cover_id = xml.attr(&e, "content");
                         }
-                        if let Some(prop) = attr(&e, "property") {
+                        if let Some(prop) = attr(&e, "property").filter(|_| !is_empty) {
                             let refines =
                                 attr(&e, "refines").map(|r| r.trim_start_matches('#').to_string());
                             capture = Some(("meta".to_string(), Some(prop), refines, None, None));
+                            text.clear();
                         }
                     }
-                    name if name.starts_with("dc:") => {
+                    name if name.starts_with("dc:") && !is_empty => {
                         capture = Some((
                             name.to_string(),
                             None,
                             attr(&e, "id"),
                             attr(&e, "opf:role"),
-                            attr(&e, "opf:file-as"),
+                            xml.attr(&e, "opf:file-as").map(|mut value| {
+                                truncate_to_char_boundary(&mut value, MAX_METADATA_VALUE_BYTES);
+                                value
+                            }),
                         ));
+                        text.clear();
                     }
                     _ => {}
                 }
             }
-            quick_xml::events::Event::Text(t) => {
-                if let Some((name, prop, elem_id, elem_role, elem_file_as)) = &capture {
-                    let mut value = decode_entities(&t).trim().to_string();
+            event @ (quick_xml::events::Event::End(_) | quick_xml::events::Event::Eof) => {
+                let (at_end_of_file, closes) = match &event {
+                    quick_xml::events::Event::End(e) => {
+                        package_depth = package_depth.saturating_sub(1);
+                        let closes = capture
+                            .as_ref()
+                            .is_some_and(|(name, ..)| name == e.name().as_ref());
+                        (false, closes)
+                    }
+                    // 閉じないまま終わる文書でも、読めた値は残す。
+                    _ => (true, true),
+                };
+                if let Some((name, prop, elem_id, elem_role, elem_file_as)) =
+                    &capture.take_if(|_| closes)
+                {
+                    let mut value = text.trim().to_string();
                     truncate_to_char_boundary(&mut value, MAX_METADATA_VALUE_BYTES);
                     if !value.is_empty() {
                         match (name.as_str(), prop.as_deref()) {
@@ -1002,19 +1035,15 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                         }
                     }
                 }
-            }
-            quick_xml::events::Event::End(e) => {
-                package_depth = package_depth.saturating_sub(1);
-                if capture
-                    .as_ref()
-                    .map(|(name, _, _, _, _)| name.as_str() == e.name().as_ref())
-                    .unwrap_or(false)
-                {
-                    capture = None;
+                if at_end_of_file {
+                    break;
                 }
             }
-            quick_xml::events::Event::Eof => break,
-            _ => {}
+            event => {
+                if capture.is_some() || matches!(event, quick_xml::events::Event::DocType(_)) {
+                    xml.push(&mut text, &event);
+                }
+            }
         }
     }
 

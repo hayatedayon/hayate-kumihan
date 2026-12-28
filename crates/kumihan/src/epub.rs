@@ -771,21 +771,38 @@ pub(crate) fn fill_identifier<R: Read + Seek>(
         return;
     };
     let mut reader = quick_xml::Reader::from_str(&xml);
-    let mut in_identifier = false;
+    let mut capture: Option<String> = None;
+    let mut xml_text = crate::xml_text::XmlText::capped(MAX_METADATA_VALUE_BYTES);
+    let mut text = String::new();
     loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e)) => {
-                in_identifier = e.name().as_ref().ends_with("identifier");
-            }
-            Ok(quick_xml::events::Event::Text(t)) if in_identifier => {
-                let value = decode_entities(&t).trim().to_string();
-                if !value.is_empty() && value.len() <= MAX_METADATA_VALUE_BYTES {
-                    metadata.identifier = Some(value);
-                    return;
+        let event = reader.read_event().unwrap_or(quick_xml::events::Event::Eof);
+        let closes = match &event {
+            quick_xml::events::Event::Start(e) => {
+                if e.name().as_ref().ends_with("identifier") {
+                    capture = Some(e.name().as_ref().to_string());
+                    text.clear();
                 }
+                false
             }
-            Ok(quick_xml::events::Event::Eof) | Err(_) => return,
-            _ => {}
+            quick_xml::events::Event::End(e) => capture.as_deref() == Some(e.name().as_ref()),
+            quick_xml::events::Event::Eof => true,
+            // 値を読んでいない間の字は写さない。文書型宣言の実体は、いつでも覚える。
+            other => {
+                if capture.is_some() || matches!(other, quick_xml::events::Event::DocType(_)) {
+                    xml_text.push(&mut text, other);
+                }
+                false
+            }
+        };
+        if capture.take_if(|_| closes).is_some() {
+            let value = text.trim();
+            if !value.is_empty() && value.len() <= MAX_METADATA_VALUE_BYTES {
+                metadata.identifier = Some(value.to_string());
+                return;
+            }
+        }
+        if matches!(event, quick_xml::events::Event::Eof) {
+            return;
         }
     }
 }

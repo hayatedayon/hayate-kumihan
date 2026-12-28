@@ -624,6 +624,19 @@ mod whitespace;
 mod wide_keyword_tests;
 #[cfg(test)]
 mod word_join_tests;
+#[cfg(all(
+    test,
+    any(
+        feature = "epub",
+        feature = "comic",
+        feature = "fb2",
+        feature = "documents"
+    )
+))]
+mod xml_reference_tests;
+cfg_xml! {
+    mod xml_text;
+}
 
 // The names a program needs first, and every type that a field or a method of
 // one of them names (`tools/public-api.sh` fails when one is missing). Everything

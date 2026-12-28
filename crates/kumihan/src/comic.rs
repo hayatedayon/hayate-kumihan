@@ -8,8 +8,8 @@ use std::path::Path;
 
 use crate::book::*;
 use crate::formats::{is_image_name, MAX_IMAGE_BYTES};
-use crate::html::decode_entities;
 use crate::image::{guess_image_media_type, image_dimensions, svg_dimensions};
+use crate::xml_text::XmlText;
 
 /// CB7（7z）の展開器が使うメモリ（辞書・モデル・ヘッダーの buffer）の上限（KiB）。
 /// 7-Zip の既定から最大圧縮までの LZMA2 の辞書は 16〜64 MiB なので、256 MiB に十分収まる。
@@ -87,6 +87,26 @@ pub(crate) struct ComicFacts {
     pub(crate) metadata: Metadata,
 }
 
+/// `ComicInfo.xml` の、値を読む要素。
+const COMIC_INFO_FIELDS: [&str; 16] = [
+    "Title",
+    "Series",
+    "Number",
+    "Manga",
+    "Writer",
+    "Penciller",
+    "Inker",
+    "Colorist",
+    "Letterer",
+    "CoverArtist",
+    "Editor",
+    "LanguageISO",
+    "Publisher",
+    "Summary",
+    "Year",
+    "Genre",
+];
+
 /// The facts of a comic, from its `ComicInfo.xml` when it has one. `path`
 /// names the book when that gives no title.
 pub(crate) fn comic_facts(path: &Path, comic_info: Option<&str>) -> ComicFacts {
@@ -101,20 +121,36 @@ pub(crate) fn comic_facts(path: &Path, comic_info: Option<&str>) -> ComicFacts {
     if let Some(info) = comic_info {
         let mut reader = quick_xml::Reader::from_str(info);
         let mut capture: Option<String> = None;
+        let mut xml = XmlText::default();
+        let mut text = String::new();
         let mut series = String::new();
         let mut number = String::new();
         let mut info_title = String::new();
         loop {
-            match reader.read_event() {
-                Ok(quick_xml::events::Event::Start(e)) => {
-                    capture = Some(e.name().as_ref().to_string());
-                }
-                Ok(quick_xml::events::Event::Text(t)) => {
-                    let value = decode_entities(&t).trim().to_string();
-                    if value.is_empty() {
-                        continue;
+            let event = reader.read_event().unwrap_or(quick_xml::events::Event::Eof);
+            let closes = match &event {
+                quick_xml::events::Event::Start(e) => {
+                    let name = e.name();
+                    if COMIC_INFO_FIELDS.contains(&name.as_ref()) {
+                        capture = Some(name.as_ref().to_string());
+                        text.clear();
                     }
-                    match capture.as_deref() {
+                    false
+                }
+                quick_xml::events::Event::End(e) => capture.as_deref() == Some(e.name().as_ref()),
+                quick_xml::events::Event::Eof => true,
+                // 値を読んでいない間の字は写さない。文書型宣言の実体は、いつでも覚える。
+                other => {
+                    if capture.is_some() || matches!(other, quick_xml::events::Event::DocType(_)) {
+                        xml.push(&mut text, other);
+                    }
+                    false
+                }
+            };
+            if let Some(field) = capture.take_if(|_| closes) {
+                let value = text.trim().to_string();
+                if !value.is_empty() {
+                    match Some(field.as_str()) {
                         Some("Title") if info_title.is_empty() => info_title = value,
                         Some("Series") if series.is_empty() => series = value,
                         Some("Number") if number.is_empty() => number = value,
@@ -156,8 +192,9 @@ pub(crate) fn comic_facts(path: &Path, comic_info: Option<&str>) -> ComicFacts {
                         _ => {}
                     }
                 }
-                Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-                _ => {}
+            }
+            if matches!(event, quick_xml::events::Event::Eof) {
+                break;
             }
         }
         if !info_title.is_empty() {

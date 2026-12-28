@@ -3,6 +3,7 @@
 use super::common::*;
 use super::*;
 use crate::book::BookParts;
+use crate::xml_text::XmlText;
 
 /// Open a FictionBook 2 (`.fb2`) file.
 pub(crate) fn open_fb2(path: &Path) -> Result<BookParts> {
@@ -24,6 +25,34 @@ pub(crate) fn fb2_text(bytes: &[u8]) -> String {
         encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned()
     } else {
         decode_text_bytes(bytes)
+    }
+}
+
+/// `href` の属性。名前空間の接頭辞は問わない。
+fn href_of(xml: &mut XmlText, e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
+    let key = e
+        .attributes()
+        .flatten()
+        .find(|a| a.key.as_ref().ends_with("href"))?
+        .key;
+    xml.attr(e, key.as_ref())
+}
+
+/// `title-info` の要素の字を、書誌に足す。
+fn fb2_field(
+    field: &str,
+    text: &str,
+    title: &mut String,
+    language: &mut Option<String>,
+    author_parts: &mut Vec<String>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    match field {
+        "book-title" => title.push_str(text),
+        "lang" => *language = Some(text.to_string()),
+        _ => author_parts.push(text.to_string()),
     }
 }
 
@@ -56,6 +85,10 @@ fn fb2_book(xml: &str, title_hint: &str) -> BookParts {
     let mut binary_id: Option<String> = None;
     let mut binary_text = String::new();
     let mut paragraph: Option<String> = None;
+    let mut xml_text = XmlText::default();
+    // `capture` の要素の字と、そのほかの 1 回分の字。
+    let mut field_text = String::new();
+    let mut chunk = String::new();
 
     let capped = std::cell::Cell::new(false);
     let finish_section = |chapters: &mut Vec<ChapterPart>,
@@ -108,7 +141,10 @@ fn fb2_book(xml: &str, title_hint: &str) -> BookParts {
                 stack.push(name.clone());
                 match name.as_str() {
                     "book-title" | "lang" | "first-name" | "middle-name" | "last-name"
-                    | "nickname" => capture = Some(name.clone()),
+                    | "nickname" => {
+                        capture = Some(name.clone());
+                        field_text.clear();
+                    }
                     "author" if stack.iter().any(|s| s == "title-info") => author_parts.clear(),
                     "section" => {
                         if section_depth == 0 {
@@ -133,21 +169,12 @@ fn fb2_book(xml: &str, title_hint: &str) -> BookParts {
                     }
                     "a" => {
                         if let Some(p) = &mut paragraph {
-                            let href = e
-                                .attributes()
-                                .flatten()
-                                .find(|a| a.key.as_ref().ends_with("href"))
-                                .map(|a| a.value.clone().into_owned())
-                                .unwrap_or_default();
+                            let href = href_of(&mut xml_text, &e).unwrap_or_default();
                             p.push_str(&format!("<a href=\"{}\">", escape_html(&href)));
                         }
                     }
                     "binary" => {
-                        binary_id = e
-                            .attributes()
-                            .flatten()
-                            .find(|a| a.key.as_ref() == "id")
-                            .map(|a| a.value.clone().into_owned());
+                        binary_id = xml_text.attr(&e, "id");
                         binary_text.clear();
                     }
                     _ => {}
@@ -155,11 +182,7 @@ fn fb2_book(xml: &str, title_hint: &str) -> BookParts {
             }
             Ok(Event::Empty(e)) => {
                 let name = e.name().as_ref().to_string();
-                let href = e
-                    .attributes()
-                    .flatten()
-                    .find(|a| a.key.as_ref().ends_with("href"))
-                    .map(|a| a.value.clone().into_owned());
+                let href = href_of(&mut xml_text, &e);
                 match name.as_str() {
                     "image" => {
                         if stack.iter().any(|s| s == "coverpage") {
@@ -184,33 +207,21 @@ fn fb2_book(xml: &str, title_hint: &str) -> BookParts {
                     _ => {}
                 }
             }
-            Ok(Event::Text(t)) => {
-                let text = decode_entities(&t);
-                if binary_id.is_some() {
-                    if binary_text.len() < MAX_IMAGE_BYTES * 2 {
-                        binary_text.push_str(text.trim());
-                    }
-                } else if let Some(field) = &capture {
-                    match field.as_str() {
-                        "book-title" => title.push_str(text.trim()),
-                        "lang" => language = Some(text.trim().to_string()),
-                        _ => {
-                            if !text.trim().is_empty() {
-                                author_parts.push(text.trim().to_string())
-                            }
-                        }
-                    }
-                } else if in_section_title {
-                    section_title.push_str(&text);
-                } else if let Some(p) = &mut paragraph {
-                    p.push_str(&escape_html(&text));
-                }
-            }
             Ok(Event::End(e)) => {
                 let name = e.name().as_ref().to_string();
                 match name.as_str() {
                     "book-title" | "lang" | "first-name" | "middle-name" | "last-name"
-                    | "nickname" => capture = None,
+                    | "nickname" => {
+                        if let Some(field) = capture.take() {
+                            fb2_field(
+                                &field,
+                                field_text.trim(),
+                                &mut title,
+                                &mut language,
+                                &mut author_parts,
+                            );
+                        }
+                    }
                     "author" if stack.iter().any(|s| s == "title-info") => {
                         if !author_parts.is_empty() && authors.len() < 256 {
                             authors.push(author_parts.join(" "));
@@ -279,8 +290,29 @@ fn fb2_book(xml: &str, title_hint: &str) -> BookParts {
                 stack.pop();
             }
             Ok(Event::Eof) | Err(_) => break,
-            _ => {}
+            Ok(event) => {
+                chunk.clear();
+                if !xml_text.push(&mut chunk, &event) {
+                    continue;
+                }
+                if binary_id.is_some() {
+                    if binary_text.len() < MAX_IMAGE_BYTES * 2 {
+                        binary_text.push_str(chunk.trim());
+                    }
+                } else if capture.is_some() {
+                    field_text.push_str(&chunk);
+                } else if in_section_title {
+                    section_title.push_str(&chunk);
+                } else if let Some(p) = &mut paragraph {
+                    p.push_str(&escape_html(&chunk));
+                }
+            }
         }
+    }
+    // 閉じないまま終わる文書でも、読めた値は残す。
+    if let Some(field) = capture.take() {
+        let text = field_text.trim();
+        fb2_field(&field, text, &mut title, &mut language, &mut author_parts);
     }
     if chapters.is_empty() {
         chapters.push(chapter("section0.xhtml", wrap_xhtml(title_hint, ""), 0));
