@@ -22088,16 +22088,30 @@ mod hyphen_tests {
 
     /// 切れ目に `-` を入れて返す。`parts` は、語を組んだ項目の並び。
     fn split(text: &str, word_lang: Option<hyphenate::WordLang>) -> String {
+        split_in(FamilyChoice::Body, text, word_lang)
+    }
+
+    fn split_in(
+        family: FamilyChoice,
+        text: &str,
+        word_lang: Option<hyphenate::WordLang>,
+    ) -> String {
         let mut fs = FontSystem::new();
-        fs.db_mut()
-            .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
+        for font in [
+            &include_bytes!("../tests/fonts/HayateTestSerif.ttf")[..],
+            include_bytes!("../tests/fonts/HayateTestLigatures.ttf"),
+        ] {
+            fs.db_mut().load_font_data(font.to_vec());
+        }
         let mut shaper = Shaper::new(&mut fs);
         let mut style = RunStyle::from_computed(
             &ComputedStyle::default(),
             &LayoutSettings::default(),
             &Default::default(),
         );
-        std::rc::Rc::make_mut(&mut style.shape).word_lang = word_lang;
+        let shape = std::rc::Rc::make_mut(&mut style.shape);
+        shape.word_lang = word_lang;
+        shape.family = family;
         let mut items = Vec::new();
         push_horizontal_text(&mut shaper, text, 40.0, &style, 0, &mut items);
         split_all_words(&mut items);
@@ -22403,8 +22417,9 @@ mod hyphen_tests {
         use hyphenate::WordLang::{Cjk, English, Other};
         let en = Some(English);
         assert_eq!(split("hyphenation", en), "hy-phen-ation");
-        // `ff` は 1 つの字形になるので、その中の切れ目は使わない（ここでは字形の頭の字だけが並ぶ）。
-        assert_eq!(split("different", en), "difer-ent");
+        // `ffi` は 1 つの字形になるので、その中の切れ目は使わない（ここでは字形の頭の字だけが並ぶ）。
+        let ligatures = FamilyChoice::Name("HayateTestLigatures".into());
+        assert_eq!(split_in(ligatures, "affiliation", en), "afl-i-a-tion");
         assert_eq!(split("algorithm", en), "al-go-rithm");
         // 語の前後の引用符や句読点は、数えない。
         assert_eq!(split("(hyphenation),", en), "(hy-phen-ation),");
@@ -23059,6 +23074,10 @@ mod glyph_tests {
         let mut fs = fonts();
         fs.db_mut()
             .load_font_data(include_bytes!("../tests/fonts/rtl/HayateTestArabic.ttf").to_vec());
+        let before = fs.db().len();
+        fs.db_mut()
+            .load_font_data(include_bytes!("../tests/fonts/HayateTestLigatures.ttf").to_vec());
+        let ligatures = fs.db().faces().nth(before).unwrap().id;
         let mut shaper = Shaper::new(&mut fs);
         let mut ids = |text: &str, css: f32, setting: f32, edit: &dyn Fn(&mut ComputedStyle)| {
             let mut computed = ComputedStyle {
@@ -23068,34 +23087,39 @@ mod glyph_tests {
             edit(&mut computed);
             let settings = LayoutSettings {
                 letter_spacing: setting,
-                font_family: "HayateTestSerif".to_string(),
                 ..LayoutSettings::default()
             };
-            let style = RunStyle::from_computed(&computed, &settings, &Default::default());
+            let mut style = RunStyle::from_computed(&computed, &settings, &Default::default());
+            // 機械に入っている字体の合字で確かめないように、字体を名指しする。
+            std::rc::Rc::make_mut(&mut style.shape).family =
+                FamilyChoice::Name("HayateTestLigatures".into());
             let glyphs = shaper.shape(text, 20.0, false, &style, 0);
+            if text.is_ascii() {
+                assert!(glyphs.iter().all(|g| g.font_id == ligatures));
+            }
             glyphs.iter().map(|g| g.glyph_id).collect::<Vec<_>>()
         };
         let none = |_: &mut ComputedStyle| {};
-        let joined = ids("office", 0.0, 0.0, &none);
+        let joined = ids("affila", 0.0, 0.0, &none);
         assert_eq!(joined.len(), 4);
         for (css, setting) in [(2.0, 0.0), (-1.0, 0.0), (0.0, 2.0)] {
             assert_eq!(
-                ids("office", css, setting, &none).len(),
+                ids("affila", css, setting, &none).len(),
                 6,
                 "{css} {setting}"
             );
         }
         // 本と設定の字間が打ち消し合えば、字間は無い。
-        assert_eq!(ids("office", 2.0, -2.0, &none), joined);
+        assert_eq!(ids("affila", 2.0, -2.0, &none), joined);
         let asked = |c: &mut ComputedStyle| c.font_variant_ligatures = vec![("liga", 1)];
         assert_eq!(
-            ids("office", 2.0, 0.0, &asked).len(),
+            ids("affila", 2.0, 0.0, &asked).len(),
             6,
             "font-variant-ligatures"
         );
         let forced =
             |c: &mut ComputedStyle| c.font_feature_settings = vec![("liga".to_string(), 1)];
-        assert_eq!(ids("office", 2.0, 0.0, &forced), joined);
+        assert_eq!(ids("affila", 2.0, 0.0, &forced), joined);
         let arabic = ids("\u{644}\u{627} \u{628}\u{628}\u{628}", 0.0, 0.0, &none);
         assert_eq!(
             ids("\u{644}\u{627} \u{628}\u{628}\u{628}", 2.0, 0.0, &none),
