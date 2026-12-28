@@ -25,7 +25,7 @@ use crate::css::{
     Hyphens, ItemAlignment, JustifyContent, LineBreak, LineHeight, LineStyle, ObjectFit, Overflow,
     PageContext, PageParity, Position, ResolveContext, RubyOverhang, SizeAdjust, StyleSheet,
     TableLayout, TextAlign, TextAutospace, TextOrientation, TextOverflow, TextSpacingTrim,
-    TextWrap, TrackSize, TransformFn, AUTO_UNDERLINE_OFFSET,
+    TextWrap, TrackSize, TransformFn, AUTO_UNDERLINE_OFFSET, NO_HYPHEN_LIMIT,
 };
 use crate::display::BASELINE_RATIO;
 use crate::display::{
@@ -13808,6 +13808,8 @@ struct BreakStyle {
     flags: u8,
     /// `text-indent` の割合。行の長さの 1 万分のいくつ（`INDENT_PERCENT` のとき）。
     indent_share: i16,
+    /// `hyphenate-limit-lines`。
+    hyphen_lines: u8,
 }
 
 impl BreakStyle {
@@ -13840,6 +13842,7 @@ impl Default for BreakStyle {
             align_last: None,
             wrap: TextWrap::Wrap,
             indent_share: 0,
+            hyphen_lines: NO_HYPHEN_LIMIT,
             flags: 0,
         }
     }
@@ -13858,6 +13861,7 @@ impl BreakStyle {
             };
         Self {
             indent_share: own.indent_share,
+            hyphen_lines: own.hyphen_lines,
             flags: own.flags & head | (head & Self::HANG_FIRST),
             ..Self::default()
         }
@@ -13878,6 +13882,7 @@ impl BreakStyle {
             align_last: style.text_align_last,
             wrap: style.text_wrap,
             indent_share: share,
+            hyphen_lines: style.hyphenate_limit_lines,
             flags: flag(style.edges.has(EdgeRules::HANG_END), Self::HANGING)
                 | flag(
                     style.edges.has(EdgeRules::INDENT_HANGING),
@@ -13974,6 +13979,9 @@ struct LineBreaker<'a> {
     hang_first: bool,
     /// 今の行で行の外へ出す、頭の字の幅。
     line_hang: f32,
+    /// ハイフンで終わる行が続いてよい数と、直前まで続いた数。
+    hyphen_limit: u8,
+    hyphen_run: u8,
     /// 次の行は、段落の頭か、字下げを数え直す強制改行の後。
     indent_head: bool,
     /// 今の行は、そういう行。
@@ -14117,6 +14125,8 @@ impl<'a> LineBreaker<'a> {
             line_indent: 0.0,
             hang_first: false,
             line_hang: 0.0,
+            hyphen_limit: NO_HYPHEN_LIMIT,
+            hyphen_run: 0,
             indent_head: true,
             at_indent_head: true,
             max_len: f32::INFINITY,
@@ -14135,6 +14145,7 @@ impl<'a> LineBreaker<'a> {
         breaker.indent_rules = style.flags & BreakStyle::INDENT_RULES;
         breaker.indent_share = f32::from(style.indent_share) * 1e-4;
         breaker.hang_first = style.has(BreakStyle::HANG_FIRST);
+        breaker.hyphen_limit = style.hyphen_lines;
         breaker
     }
 
@@ -14245,11 +14256,17 @@ impl<'a> LineBreaker<'a> {
         {
             start -= 1;
         }
+        // 続けてよい数に達したら、語を分けずに次の行へ送る。行が 1 語だけなら分ける。
+        let limited = self.hyphen_limit != NO_HYPHEN_LIMIT
+            && self.hyphen_run >= self.hyphen_limit
+            && start > first;
         let mut width: f32 = line.iter().map(Item::advance).sum();
         let mut at = None;
         for k in (start..line.len()).rev() {
             width -= line[k].advance();
-            if matches!(line[k], Item::Hyphen { .. }) && hyphen_fits(&line[k], width, self.max_len)
+            if !limited
+                && matches!(line[k], Item::Hyphen { .. })
+                && hyphen_fits(&line[k], width, self.max_len)
             {
                 at = Some(k);
                 break;
@@ -14330,6 +14347,14 @@ impl<'a> LineBreaker<'a> {
             self.settle_hyphen(&mut items);
         }
         self.settle_line_edges(&mut items);
+        if self.hyphen_limit != NO_HYPHEN_LIMIT {
+            let hyphenated = matches!(items.last(), Some(Item::Hyphen { active: true, .. }));
+            self.hyphen_run = if hyphenated {
+                self.hyphen_run.saturating_add(1)
+            } else {
+                0
+            };
+        }
         if self.line_indent != 0.0 {
             items.insert(0, Item::Indent(self.line_indent));
         }

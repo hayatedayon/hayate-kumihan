@@ -1508,7 +1508,8 @@ pub(crate) enum AdjustMetric {
 /// `値 × 指定の大きさ` にそろえる。値は 1000 分の 1 単位で持つ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SizeAdjust {
-    value: u16,
+    /// `u16` を 2 バイトで持ち、型を 3 バイトに収める（`ComputedStyle` を大きくしない）。
+    value: [u8; 2],
     pub(crate) metric: AdjustMetric,
 }
 
@@ -1516,28 +1517,33 @@ impl SizeAdjust {
     const OFF: u16 = u16::MAX;
     const FROM_FONT: u16 = u16::MAX - 1;
     pub(crate) const NONE: Self = Self {
-        value: Self::OFF,
+        value: Self::OFF.to_ne_bytes(),
         metric: AdjustMetric::ExHeight,
     };
 
+    fn raw(self) -> u16 {
+        u16::from_ne_bytes(self.value)
+    }
+
     pub(crate) fn is_none(self) -> bool {
-        self.value == Self::OFF
+        self.raw() == Self::OFF
     }
 
     pub(crate) fn is_from_font(self) -> bool {
-        self.value == Self::FROM_FONT
+        self.raw() == Self::FROM_FONT
     }
 
     /// 数の値。`none` と `from-font` では `None`。
     pub(crate) fn number(self) -> Option<f32> {
-        (self.value < Self::FROM_FONT).then(|| f32::from(self.value) * 1e-3)
+        (self.raw() < Self::FROM_FONT).then(|| f32::from(self.raw()) * 1e-3)
     }
 
     /// 量が同じで、値が `number` のもの。
     pub(crate) fn with_number(self, number: f32) -> Self {
         Self {
             // 65.533 で止まる（残りは印に使う）。
-            value: (number * 1e3).round().min(f32::from(Self::FROM_FONT - 1)) as u16,
+            value: ((number * 1e3).round().min(f32::from(Self::FROM_FONT - 1)) as u16)
+                .to_ne_bytes(),
             metric: self.metric,
         }
     }
@@ -1563,7 +1569,7 @@ impl SizeAdjust {
             return None;
         }
         let adjust = Self {
-            value: Self::FROM_FONT,
+            value: Self::FROM_FONT.to_ne_bytes(),
             metric: metric.unwrap_or_default(),
         };
         if &*value == "from-font" {
@@ -1939,6 +1945,8 @@ pub struct ComputedStyle {
     pub hyphenate_character: Option<String>,
     /// `hyphenate-limit-chars`: (word, before, after).
     pub hyphenate_limit_chars: (u8, u8, u8),
+    /// `hyphenate-limit-lines`。ハイフンで終わる行が続いてよい数。
+    pub hyphenate_limit_lines: u8,
     /// `text-wrap-mode` / `text-wrap-style` / `text-wrap`
     /// keywords (inherited): nowrap/balance/pretty/stable.
     pub text_wrap: TextWrap,
@@ -2152,6 +2160,7 @@ impl Default for ComputedStyle {
             width_given: 0,
             hyphenate_character: None,
             hyphenate_limit_chars: (5, 2, 2),
+            hyphenate_limit_lines: NO_HYPHEN_LIMIT,
             text_wrap: TextWrap::Wrap,
             break_before_parity: None,
             break_after_parity: None,
@@ -4648,6 +4657,7 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         ruby_overhang: parent.ruby_overhang,
         hyphenate_character: parent.hyphenate_character.clone(),
         hyphenate_limit_chars: parent.hyphenate_limit_chars,
+        hyphenate_limit_lines: parent.hyphenate_limit_lines,
         text_wrap: parent.text_wrap,
         ruby_under: parent.ruby_under,
         hyphens: parent.hyphens,
@@ -5261,6 +5271,15 @@ fn apply_text_layout_declaration(
                     u8::try_from(n).unwrap_or(u8::MAX)
                 };
                 style.hyphenate_limit_chars = (at(0, 100), at(1, 50), at(2, 50));
+            }
+        }
+        "hyphenate-limit-lines" => {
+            let v = v.trim();
+            if v.eq_ignore_ascii_case("no-limit") {
+                style.hyphenate_limit_lines = NO_HYPHEN_LIMIT;
+            } else if let Ok(lines) = v.parse::<u32>() {
+                // 254 行より多い上限は、254 行と同じ。
+                style.hyphenate_limit_lines = lines.min(u32::from(NO_HYPHEN_LIMIT - 1)) as u8;
             }
         }
         "text-wrap" | "text-wrap-mode" | "text-wrap-style" => {
@@ -9368,6 +9387,9 @@ fn parse_hanging_punctuation(v: &str) -> Option<EdgeRules> {
     (first || end || last).then_some(rules)
 }
 
+/// `hyphenate-limit-lines` の `no-limit`。
+pub(crate) const NO_HYPHEN_LIMIT: u8 = u8::MAX;
+
 /// `text-underline-offset` の `auto`。有限でない決まった値なので、`auto` どうしは等しい。
 pub(crate) const AUTO_UNDERLINE_OFFSET: f32 = f32::INFINITY;
 
@@ -10249,6 +10271,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "column-rule-style",
     "hyphenate-character",
     "hyphenate-limit-chars",
+    "hyphenate-limit-lines",
     "text-wrap",
     "inline-size",
     "block-size",

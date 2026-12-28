@@ -96,6 +96,7 @@ table! {
     }
     ["tab-size"] true => |d, s| { cp!(d, s; tab_size); }
     ["hyphenate-limit-chars"] true => |d, s| { cp!(d, s; hyphenate_limit_chars); }
+    ["hyphenate-limit-lines"] true => |d, s| { cp!(d, s; hyphenate_limit_lines); }
     ["hyphenate-character"] true => |d, s| { cp!(d, s; hyphenate_character); }
     ["text-wrap", "text-wrap-mode", "text-wrap-style"] true => |d, s| { cp!(d, s; text_wrap); }
     ["letter-spacing"] true => |d, s| { cp!(d, s; letter_spacing); }

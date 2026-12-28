@@ -209,3 +209,68 @@ fn removed_patterns_stop_splitting_words() {
     assert_eq!(after, before);
     assert!(!engine.remove_hyphenation("de"));
 }
+
+/// 狭い幅をいくつか試して、ハイフンで終わる行が続いた最大の数と、語を分けた行の合計を返す。
+fn hyphen_runs(css: &str) -> (usize, usize) {
+    let engine = engine();
+    let word = "abc\u{ad}def\u{ad}ghi\u{ad}jkl\u{ad}mno ";
+    let html = format!(
+        r#"<html><body><p style="text-indent: 0; text-align: left; {css}">{}</p></body></html>"#,
+        word.repeat(12)
+    );
+    let book = Inner {
+        chapters: vec![ChapterPart {
+            href: "OEBPS/c.xhtml".to_string(),
+            xhtml: html,
+            linear: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+    .into_test_book();
+    let (mut longest, mut total) = (0, 0);
+    // どの幅にも 1 語は入る。
+    for width in (200..=360).step_by(4) {
+        let settings = LayoutSettings {
+            page_width: width as f32,
+            page_height: 4000.0,
+            margin: Some(0.0),
+            font_size: 20.0,
+            ..LayoutSettings::default()
+        };
+        let pages = engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&settings)
+            .unwrap()
+            .pages;
+        let mut lines = std::collections::BTreeMap::new();
+        for item in &pages[0].items {
+            if let DisplayItem::Glyph(g) = item {
+                *lines.entry(g.y.round() as i32).or_insert(false) |= g.annotation() && g.ch == '-';
+            }
+        }
+        let mut run = 0;
+        for hyphenated in lines.into_values() {
+            run = if hyphenated { run + 1 } else { 0 };
+            longest = longest.max(run);
+            total += usize::from(hyphenated);
+        }
+    }
+    (longest, total)
+}
+
+#[test]
+fn hyphenate_limit_lines_stops_successive_hyphens() {
+    let (free, total) = hyphen_runs("");
+    assert!(free > 2, "{free}");
+    let (two, fewer) = hyphen_runs("hyphenate-limit-lines: 2");
+    assert_eq!(two, 2);
+    assert!(fewer < total);
+    assert_eq!(hyphen_runs("hyphenate-limit-lines: 1").0, 1);
+    assert_eq!(hyphen_runs("hyphenate-limit-lines: 0").0, 0);
+    assert_eq!(
+        hyphen_runs("hyphenate-limit-lines: no-limit"),
+        (free, total)
+    );
+}
