@@ -265,29 +265,7 @@ fn page_has_more_than_image(xhtml: &str) -> bool {
                 if !hidden && draws(&name, within) {
                     return true;
                 }
-                let hidden = hidden
-                    || matches!(
-                        name.as_str(),
-                        "head"
-                            | "script"
-                            | "style"
-                            | "title"
-                            | "desc"
-                            | "metadata"
-                            | "noscript"
-                            | "audio"
-                            | "video"
-                            | "object"
-                    )
-                    || attr(&e, "hidden").is_some()
-                    || attr(&e, "style").is_some_and(|style| {
-                        let style: String = style
-                            .chars()
-                            .filter(|c| !c.is_whitespace())
-                            .collect::<String>()
-                            .to_ascii_lowercase();
-                        style.contains("display:none") || style.contains("visibility:hidden")
-                    });
+                let hidden = hidden || crate::fixed_links::hides(&name, &e);
                 let within = Within {
                     hidden,
                     svg: within.svg || name == "svg",

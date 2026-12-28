@@ -166,13 +166,13 @@ use shaper::Shaper;
 pub(crate) use shaper::SHAPE_CALLS;
 #[cfg(feature = "svg")]
 use svg::SvgPicture;
+#[cfg(test)]
+use svg::MAX_SVG_BOOK_IMAGES;
 use svg::{
     build_svg_font_db, svg_font_emphasis, svg_font_families, svg_has_text, SvgBookImages,
     SvgFontCache, SvgPreferred,
 };
-pub(crate) use svg::{Refused, SvgImage};
-#[cfg(test)]
-use svg::{MAX_SVG_BOOK_IMAGES, MAX_SVG_ELEMENTS};
+pub(crate) use svg::{Refused, SvgImage, MAX_SVG_BYTES, MAX_SVG_ELEMENTS};
 use word_joins::WordWrap;
 
 /// 同じ整形の区間で共有する、まれな装飾（リンク・圏点・下線・背景・字形の上下ずれなど）。

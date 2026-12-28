@@ -1,0 +1,836 @@
+//! 画像のページの絵に重ねるリンクを、SVG の `a` から拾う。
+//!
+//! 位置は描く絵に対する割合（左上が 0、右下が 1）で持ち、置いた矩形へ掛けて使う。
+
+use crate::fixed_layout::PictureLink;
+use crate::html::{decode_entities, resolve_link, Base};
+use crate::layout::{MAX_SVG_BYTES, MAX_SVG_ELEMENTS};
+use quick_xml::events::{BytesStart, Event};
+use std::borrow::Cow;
+
+/// 1 ページから拾うリンクの数の上限。
+pub(crate) const MAX_PICTURE_LINKS: usize = 256;
+
+/// 2 次元のアフィン変換 `[a b c d e f]`（SVG の `matrix` の並び）。
+#[derive(Clone, Copy)]
+struct Affine([f32; 6]);
+
+impl Affine {
+    const IDENTITY: Self = Self([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+
+    fn then(self, inner: Self) -> Self {
+        let [a, b, c, d, e, f] = self.0;
+        let [g, h, i, j, k, l] = inner.0;
+        Self([
+            a * g + c * h,
+            b * g + d * h,
+            a * i + c * j,
+            b * i + d * j,
+            a * k + c * l + e,
+            b * k + d * l + f,
+        ])
+    }
+
+    fn apply(self, x: f32, y: f32) -> (f32, f32) {
+        let [a, b, c, d, e, f] = self.0;
+        (a * x + c * y + e, b * x + d * y + f)
+    }
+}
+
+/// 左・上・右・下を囲む箱。
+#[derive(Clone, Copy)]
+struct Bounds([f32; 4]);
+
+impl Bounds {
+    const EMPTY: Self = Self([f32::INFINITY, f32::INFINITY, -f32::INFINITY, -f32::INFINITY]);
+
+    fn add(&mut self, x: f32, y: f32) {
+        if x.is_finite() && y.is_finite() {
+            let [x0, y0, x1, y1] = self.0;
+            self.0 = [x0.min(x), y0.min(y), x1.max(x), y1.max(y)];
+        }
+    }
+}
+
+fn attr(e: &BytesStart<'_>, name: &str) -> Option<String> {
+    e.attributes()
+        .flatten()
+        .find(|a| a.key.as_ref() == name)
+        .map(|a| decode_entities(&a.value))
+}
+
+fn local_name(name: &str) -> &str {
+    name.rsplit_once(':').map_or(name, |(_, local)| local)
+}
+
+fn skip_separators(bytes: &[u8], at: &mut usize) {
+    while bytes
+        .get(*at)
+        .is_some_and(|b| b.is_ascii_whitespace() || *b == b',')
+    {
+        *at += 1;
+    }
+}
+
+/// SVG の数の並びの次の数。区切りは空白とコンマで、符号と 2 つ目の小数点も次の数の始まりになる。
+/// 読めないときは `None` で、`at` は区切りの後ろに残る。
+fn read_number(text: &str, at: &mut usize) -> Option<f32> {
+    let bytes = text.as_bytes();
+    skip_separators(bytes, at);
+    let digits = |mut i: usize| {
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        i
+    };
+    let signed = |i: usize| i + usize::from(matches!(bytes.get(i), Some(b'+' | b'-')));
+    let mut end = digits(signed(*at));
+    if bytes.get(end) == Some(&b'.') {
+        end = digits(end + 1);
+    }
+    // `e` は、後ろに数字が続くときだけ指数（`em` は単位）。
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        let power = signed(end + 1);
+        if bytes.get(power).is_some_and(u8::is_ascii_digit) {
+            end = digits(power);
+        }
+    }
+    let number = text.get(*at..end)?.parse().ok()?;
+    *at = end;
+    Some(number)
+}
+
+/// 数の並び（単位の `px` は落とす）。2 つ目の値は、残らず読めたか。
+fn numbers(value: &str) -> (Vec<f32>, bool) {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(number) = read_number(value, &mut at) {
+        found.push(number);
+        if value[at..].starts_with("px") {
+            at += 2;
+        }
+    }
+    (found, at == value.len())
+}
+
+/// `transform` の値。知らない指定や読めない所があれば `None`。
+fn transform(value: &str) -> Option<Affine> {
+    let mut matrix = Affine::IDENTITY;
+    let mut rest = value;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if rest.is_empty() {
+            return Some(matrix);
+        }
+        let (name, after) = rest.split_once('(')?;
+        let (args, after) = after.split_once(')')?;
+        rest = after;
+        let (v, complete) = numbers(args);
+        if !complete {
+            return None;
+        }
+        let next = match (name.trim(), &v[..]) {
+            ("matrix", &[a, b, c, d, e, f]) => Affine([a, b, c, d, e, f]),
+            ("translate", &[x]) => Affine([1.0, 0.0, 0.0, 1.0, x, 0.0]),
+            ("translate", &[x, y]) => Affine([1.0, 0.0, 0.0, 1.0, x, y]),
+            ("scale", &[s]) => Affine([s, 0.0, 0.0, s, 0.0, 0.0]),
+            ("scale", &[x, y]) => Affine([x, 0.0, 0.0, y, 0.0, 0.0]),
+            ("skewX", &[deg]) => Affine([1.0, 0.0, deg.to_radians().tan(), 1.0, 0.0, 0.0]),
+            ("skewY", &[deg]) => Affine([1.0, deg.to_radians().tan(), 0.0, 1.0, 0.0, 0.0]),
+            ("rotate", &[deg, ref center @ ..]) if matches!(center.len(), 0 | 2) => {
+                let (sin, cos) = deg.to_radians().sin_cos();
+                let (x, y) = match center {
+                    &[x, y] => (x, y),
+                    _ => (0.0, 0.0),
+                };
+                Affine([
+                    cos,
+                    sin,
+                    -sin,
+                    cos,
+                    x - cos * x + sin * y,
+                    y - sin * x - cos * y,
+                ])
+            }
+            _ => return None,
+        };
+        matrix = matrix.then(next);
+    }
+}
+
+/// 要素の中の座標を外の座標に移す変換。移し方が分からない指定（CSS の `transform` など）が
+/// あれば `None`。
+fn placed(e: &BytesStart<'_>, parent: Affine) -> Option<Affine> {
+    let css = attr(e, "style").is_some_and(|v| v.to_ascii_lowercase().contains("transform"));
+    if css || attr(e, "transform-origin").is_some() {
+        return None;
+    }
+    match attr(e, "transform") {
+        Some(value) => Some(parent.then(transform(&value)?)),
+        None => Some(parent),
+    }
+}
+
+/// 要素 `name` とその中が画面に出ないか。
+pub(crate) fn hides(name: &str, e: &BytesStart<'_>) -> bool {
+    matches!(
+        name,
+        "head"
+            | "script"
+            | "style"
+            | "title"
+            | "desc"
+            | "metadata"
+            | "noscript"
+            | "audio"
+            | "video"
+            | "object"
+    ) || attr(e, "hidden").is_some()
+        || attr(e, "style").is_some_and(|style| {
+            let style: String = style
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            style.contains("display:none") || style.contains("visibility:hidden")
+        })
+}
+
+/// 属性の長さ。`%` は `whole` に掛ける。無いか読めなければ `None`。
+fn size_of(e: &BytesStart<'_>, name: &str, whole: f32) -> Option<f32> {
+    length(&attr(e, name)?, whole)
+}
+
+/// `image` の箱（左・上・幅・高さ）。大きさの指定が無ければ `full` の幅と高さ。
+fn image_box(e: &BytesStart<'_>, full: [f32; 2]) -> [f32; 4] {
+    let at = |name: &str, whole: f32| size_of(e, name, whole).unwrap_or(0.0);
+    let size = |name: &str, whole: f32| {
+        size_of(e, name, whole)
+            .filter(|&v| v > 0.0)
+            .unwrap_or(whole)
+    };
+    [
+        at("x", full[0]),
+        at("y", full[1]),
+        size("width", full[0]),
+        size("height", full[1]),
+    ]
+}
+
+/// 弧の囲む箱の、左上と右下。`from` と `to` は弧の両端、`radius` は指定の半径、`turn` は軸の
+/// 傾き（度）。半径が両端に届かないときは、SVG の仕様のとおりに広げる。
+fn arc_box(
+    from: (f32, f32),
+    to: (f32, f32),
+    radius: (f32, f32),
+    turn: f32,
+    large: bool,
+    sweep: bool,
+) -> [(f32, f32); 2] {
+    use std::f32::consts::{PI, TAU};
+    let mut out = [
+        (from.0.min(to.0), from.1.min(to.1)),
+        (from.0.max(to.0), from.1.max(to.1)),
+    ];
+    let (mut rx, mut ry) = (radius.0.abs(), radius.1.abs());
+    // 半径が 0 の弧は直線で、両端が同じ弧は描かない。
+    if rx == 0.0 || ry == 0.0 || from == to {
+        return out;
+    }
+    let (sin, cos) = turn.to_radians().sin_cos();
+    let (dx, dy) = ((from.0 - to.0) / 2.0, (from.1 - to.1) / 2.0);
+    let (x, y) = (cos * dx + sin * dy, -sin * dx + cos * dy);
+    let reach = (x / rx).powi(2) + (y / ry).powi(2);
+    if reach > 1.0 {
+        rx *= reach.sqrt();
+        ry *= reach.sqrt();
+    }
+    let den = (rx * y).powi(2) + (ry * x).powi(2);
+    let mut scale = (((rx * ry).powi(2) - den) / den).max(0.0).sqrt();
+    if large == sweep {
+        scale = -scale;
+    }
+    let (ax, ay) = (scale * rx * y / ry, -scale * ry * x / rx);
+    let cx = cos * ax - sin * ay + (from.0 + to.0) / 2.0;
+    let cy = sin * ax + cos * ay + (from.1 + to.1) / 2.0;
+    let begin = ((y - ay) / ry).atan2((x - ax) / rx);
+    let mut span = ((-y - ay) / ry).atan2((-x - ax) / rx) - begin;
+    if !sweep && span > 0.0 {
+        span -= TAU;
+    } else if sweep && span < 0.0 {
+        span += TAU;
+    }
+    // 左右と上下の端になる角度のうち、弧が通る物を足す。
+    let flat = (-ry * sin).atan2(rx * cos);
+    let upright = (ry * cos).atan2(rx * sin);
+    for angle in [flat, flat + PI, upright, upright + PI] {
+        let ahead = if span >= 0.0 {
+            angle - begin
+        } else {
+            begin - angle
+        };
+        if ahead.rem_euclid(TAU) <= span.abs() {
+            let (s, c) = angle.sin_cos();
+            let px = cx + rx * cos * c - ry * sin * s;
+            let py = cy + rx * sin * c + ry * cos * s;
+            out = [
+                (out[0].0.min(px), out[0].1.min(py)),
+                (out[1].0.max(px), out[1].1.max(py)),
+            ];
+        }
+    }
+    out
+}
+
+/// `d` の通る点と制御点。囲む箱は実際の線より広いことがある。
+fn path_points(d: &str, mut add: impl FnMut(f32, f32)) {
+    let bytes = d.as_bytes();
+    let mut at = 0;
+    let mut command = b' ';
+    let (mut x, mut y, mut start) = (0.0f32, 0.0f32, (0.0f32, 0.0f32));
+    let next = |at: &mut usize| read_number(d, at);
+    while at < bytes.len() {
+        let b = bytes[at];
+        if b.is_ascii_alphabetic() {
+            command = b;
+            at += 1;
+            if command.eq_ignore_ascii_case(&b'z') {
+                (x, y) = start;
+                continue;
+            }
+        } else if b.is_ascii_whitespace() || b == b',' {
+            at += 1;
+            continue;
+        }
+        let relative = command.is_ascii_lowercase();
+        let (ox, oy) = if relative { (x, y) } else { (0.0, 0.0) };
+        match command.to_ascii_uppercase() {
+            b'M' | b'L' | b'T' => {
+                let (Some(a), Some(b)) = (next(&mut at), next(&mut at)) else {
+                    return;
+                };
+                (x, y) = (ox + a, oy + b);
+                add(x, y);
+                if command.eq_ignore_ascii_case(&b'M') {
+                    start = (x, y);
+                    command = if relative { b'l' } else { b'L' };
+                }
+            }
+            b'H' => {
+                let Some(a) = next(&mut at) else { return };
+                x = ox + a;
+                add(x, y);
+            }
+            b'V' => {
+                let Some(a) = next(&mut at) else { return };
+                y = oy + a;
+                add(x, y);
+            }
+            c @ (b'C' | b'S' | b'Q') => {
+                for _ in 0..if c == b'C' { 3 } else { 2 } {
+                    let (Some(a), Some(b)) = (next(&mut at), next(&mut at)) else {
+                        return;
+                    };
+                    (x, y) = (ox + a, oy + b);
+                    add(x, y);
+                }
+            }
+            b'A' => {
+                let (Some(rx), Some(ry), Some(turn)) =
+                    (next(&mut at), next(&mut at), next(&mut at))
+                else {
+                    return;
+                };
+                // 2 つの旗は 1 字ずつで、区切りを書かなくてもよい。
+                let flag = |at: &mut usize| -> Option<bool> {
+                    skip_separators(bytes, at);
+                    let set = match bytes.get(*at)? {
+                        b'0' => false,
+                        b'1' => true,
+                        _ => return None,
+                    };
+                    *at += 1;
+                    Some(set)
+                };
+                let (Some(large), Some(sweep)) = (flag(&mut at), flag(&mut at)) else {
+                    return;
+                };
+                let (Some(a), Some(b)) = (next(&mut at), next(&mut at)) else {
+                    return;
+                };
+                let to = (ox + a, oy + b);
+                let [low, high] = arc_box((x, y), to, (rx, ry), turn, large, sweep);
+                // 軸に沿った箱の四隅を足すので、回す変換があっても箱から出ない。
+                add(low.0, low.1);
+                add(high.0, low.1);
+                add(low.0, high.1);
+                add(high.0, high.1);
+                (x, y) = to;
+            }
+            _ => return,
+        }
+    }
+}
+
+/// 図形の要素の通る点を、`matrix` で移して箱に足す。`full` は `%` の基準の幅と高さ。
+fn add_shape(e: &BytesStart<'_>, name: &str, matrix: Affine, full: [f32; 2], bounds: &mut Bounds) {
+    let mut add = |x: f32, y: f32| {
+        let (x, y) = matrix.apply(x, y);
+        bounds.add(x, y);
+    };
+    let [width, height] = full;
+    let across = |name: &str| size_of(e, name, width).unwrap_or(0.0);
+    let down = |name: &str| size_of(e, name, height).unwrap_or(0.0);
+    let mut corners = |[x, y, w, h]: [f32; 4]| {
+        if w > 0.0 && h > 0.0 {
+            add(x, y);
+            add(x + w, y);
+            add(x, y + h);
+            add(x + w, y + h);
+        }
+    };
+    match name {
+        "rect" => corners([across("x"), down("y"), across("width"), down("height")]),
+        "image" => corners(image_box(e, full)),
+        "circle" => {
+            let r = size_of(e, "r", width.hypot(height) / 2f32.sqrt()).unwrap_or(0.0);
+            corners([across("cx") - r, down("cy") - r, 2.0 * r, 2.0 * r]);
+        }
+        "ellipse" => {
+            let (rx, ry) = (across("rx"), down("ry"));
+            corners([across("cx") - rx, down("cy") - ry, 2.0 * rx, 2.0 * ry]);
+        }
+        "line" => {
+            add(across("x1"), down("y1"));
+            add(across("x2"), down("y2"));
+        }
+        "polygon" | "polyline" => {
+            let (points, _) = numbers(&attr(e, "points").unwrap_or_default());
+            for &[x, y] in points.as_chunks::<2>().0 {
+                add(x, y);
+            }
+        }
+        "path" => path_points(&attr(e, "d").unwrap_or_default(), add),
+        _ => {}
+    }
+}
+
+/// `preserveAspectRatio` のとおりに、`size` を `area`（左・上・幅・高さ）に収めた矩形。
+fn fit(area: [f32; 4], size: (f32, f32), ratio: Option<&str>) -> [f32; 4] {
+    let mut words = ratio.unwrap_or("").split_whitespace().peekable();
+    words.next_if_eq(&"defer");
+    let align = words.next().unwrap_or("xMidYMid");
+    let [x, y, w, h] = area;
+    if align == "none" || !(size.0 > 0.0 && size.1 > 0.0) {
+        return area;
+    }
+    let (across, down) = (w / size.0, h / size.1);
+    let scale = match words.next() {
+        Some("slice") => across.max(down),
+        _ => across.min(down),
+    };
+    let part = |min: &str, max: &str| {
+        if align.contains(min) {
+            0.0
+        } else if align.contains(max) {
+            1.0
+        } else {
+            0.5
+        }
+    };
+    let (inner_w, inner_h) = (size.0 * scale, size.1 * scale);
+    [
+        x + (w - inner_w) * part("xMin", "xMax"),
+        y + (h - inner_h) * part("YMin", "YMax"),
+        inner_w,
+        inner_h,
+    ]
+}
+
+/// 長さを CSS の px にする。`whole` は `%` の基準。読めない単位は `None`。
+fn length(value: &str, whole: f32) -> Option<f32> {
+    let value = value.trim();
+    let split = value
+        .find(|c: char| c.is_ascii_alphabetic() && !matches!(c, 'e' | 'E') || c == '%')
+        .unwrap_or(value.len());
+    let (number, unit) = value.split_at(split);
+    let number: f32 = number.parse().ok()?;
+    let scale = match unit {
+        "" | "px" => 1.0,
+        "%" => whole / 100.0,
+        "pt" => 4.0 / 3.0,
+        "pc" => 16.0,
+        "in" => 96.0,
+        "cm" => 96.0 / 2.54,
+        "mm" => 96.0 / 25.4,
+        _ => return None,
+    };
+    Some(number * scale)
+}
+
+/// SVG そのものを絵にしたとき、絵の全体が `viewBox` の座標のどこに当たるか。
+fn whole_frame(root: &BytesStart<'_>, view_box: [f32; 4]) -> Option<[f32; 4]> {
+    let [vx, vy, vw, vh] = view_box;
+    let size = |name: &str, whole: f32| match attr(root, name) {
+        Some(value) => length(&value, whole),
+        None => Some(whole),
+    };
+    let (width, height) = (size("width", vw)?, size("height", vh)?);
+    if !(vw > 0.0 && vh > 0.0 && width > 0.0 && height > 0.0) {
+        return None;
+    }
+    // 絵の中で `viewBox` が描かれる矩形（絵の座標）。
+    let ratio = attr(root, "preserveAspectRatio");
+    let [x, y, w, h] = fit([0.0, 0.0, width, height], (vw, vh), ratio.as_deref());
+    let (across, down) = (vw / w, vh / h);
+    Some([
+        vx - x * across,
+        vy - y * down,
+        width * across,
+        height * down,
+    ])
+}
+
+/// SVG の中で、絵がどこに描かれるか（`viewBox` の座標の左・上・幅・高さ）。
+pub(crate) enum Picture<'a> {
+    /// SVG そのものが絵。
+    Whole,
+    /// `href` を指す `image` が絵。大きさは絵の画素数。
+    Image {
+        href: &'a str,
+        width: u32,
+        height: u32,
+    },
+}
+
+/// `markup` の中の SVG の `a` を、絵に対する割合の矩形にする。`from` は `href` を解く元の場所で、
+/// `base` はその章の `<base href>`。位置の決まらない所（入れ子の `svg`、描かない要素、知らない
+/// 変換）にある `a` は拾わない。終わりの札が合わないなど、読み切れない SVG のリンクは 1 つも
+/// 返さない。
+///
+/// 絵を指定したときに、その `image` が `markup` に無ければ `None`。`image` があっても位置が
+/// 決まらない（描かない要素の中だけにある、回して置く）ときは、空の列。描く側が開かない大きさの
+/// SVG と、取り消した後も `None`。
+pub(crate) fn svg_links(
+    markup: &str,
+    from: &str,
+    base: Option<&Base>,
+    picture: Picture<'_>,
+) -> Option<Vec<PictureLink>> {
+    if markup.len() > MAX_SVG_BYTES
+        || markup.bytes().filter(|&b| b == b'<').count() > MAX_SVG_ELEMENTS
+    {
+        return None;
+    }
+    let based = |value: String, link: bool| match base {
+        Some(base) => match base.attribute("href", &value, link) {
+            Cow::Owned(changed) => changed,
+            Cow::Borrowed(_) => value,
+        },
+        None => value,
+    };
+    let href_of = |e: &BytesStart<'_>| attr(e, "href").or_else(|| attr(e, "xlink:href"));
+    let mut reader = quick_xml::Reader::from_str(markup);
+    reader.config_mut().check_end_names = false;
+    let mut view_box = None;
+    let mut root: Option<BytesStart<'static>> = None;
+    // 絵の箱（左・上・幅・高さ）。
+    let mut frame: Option<[f32; 4]> = None;
+    // 絵の `image` はあるが、位置が決まらない。
+    let mut unplaced = false;
+    let mut broken = false;
+    // 開いている要素の名前と、中の座標を移す変換。
+    let mut open: Vec<(String, Affine)> = Vec::new();
+    // 中の物を拾わない要素の、開いた深さ。
+    let mut skipped: Vec<usize> = Vec::new();
+    // 開いている `a` の、`found` の中の番号と開いた深さ。
+    let mut anchors: Vec<(usize, usize)> = Vec::new();
+    // `a` の行き先と図形を囲む箱。開いた順なので、重なる所は後ろが上。
+    let mut found: Vec<(String, Bounds)> = Vec::new();
+    loop {
+        if crate::cancel::is_cancelled() {
+            return None;
+        }
+        let (e, empty) = match reader.read_event() {
+            Ok(Event::Start(e)) => (e, false),
+            Ok(Event::Empty(e)) => (e, true),
+            Ok(Event::End(e)) => {
+                match open.pop() {
+                    Some((name, _)) if name == e.name().as_ref() => {}
+                    _ => {
+                        broken = true;
+                        break;
+                    }
+                }
+                let depth = open.len();
+                if skipped.last() == Some(&depth) {
+                    skipped.pop();
+                }
+                if anchors.last().is_some_and(|a| a.1 == depth) {
+                    anchors.pop();
+                }
+                continue;
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => {
+                broken = true;
+                break;
+            }
+            _ => continue,
+        };
+        let full_name = e.name().as_ref().to_owned();
+        let name = local_name(&full_name);
+        let parent = open.last().map_or(Affine::IDENTITY, |o| o.1);
+        let own = placed(&e, parent);
+        // 入れ子の `svg` は座標を変える。
+        let inner = name == "svg" && root.is_some();
+        if name == "svg" && root.is_none() {
+            view_box = attr(&e, "viewBox")
+                .map(|v| numbers(&v).0)
+                .and_then(|v| <[f32; 4]>::try_from(v).ok())
+                .or_else(|| {
+                    let side = |name: &str| length(&attr(&e, name)?, 0.0);
+                    Some([0.0, 0.0, side("width")?, side("height")?])
+                });
+            root = Some(e.to_owned());
+        }
+        let skip = inner
+            || own.is_none()
+            || hides(name, &e)
+            || matches!(
+                name,
+                "defs" | "clipPath" | "mask" | "pattern" | "marker" | "symbol"
+            );
+        let skipping = skip || !skipped.is_empty();
+        let own = own.unwrap_or(parent);
+        let size = match picture {
+            Picture::Image { width, height, .. } => [width as f32, height as f32],
+            Picture::Whole => [0.0, 0.0],
+        };
+        let full = view_box.map_or(size, |v: [f32; 4]| [v[2], v[3]]);
+        if let Picture::Image { href, .. } = picture {
+            let target = (name == "image").then(|| href_of(&e)).flatten();
+            if frame.is_none()
+                && target.is_some_and(|t| resolve_link(from, &based(t, false)) == href)
+            {
+                let ratio = attr(&e, "preserveAspectRatio");
+                let [left, top, w, h] =
+                    fit(image_box(&e, full), (size[0], size[1]), ratio.as_deref());
+                let Affine([a, b, c, d, x, y]) = own;
+                if !skipping && b == 0.0 && c == 0.0 && a > 0.0 && d > 0.0 {
+                    frame = Some([a * left + x, d * top + y, a * w, d * h]);
+                } else {
+                    unplaced = true;
+                }
+            }
+        }
+        if !skipping {
+            if let Some(&(at, _)) = anchors.last() {
+                add_shape(&e, name, own, full, &mut found[at].1);
+            }
+        }
+        if empty {
+            continue;
+        }
+        let depth = open.len();
+        if skip {
+            skipped.push(depth);
+        }
+        if name == "a" && !skipping && found.len() < MAX_PICTURE_LINKS {
+            let href = href_of(&e)
+                .map(|h| resolve_link(from, &based(h, true)))
+                .filter(|h| !h.is_empty());
+            if let Some(href) = href {
+                anchors.push((found.len(), depth));
+                found.push((href, Bounds::EMPTY));
+            }
+        }
+        open.push((full_name, own));
+    }
+    if broken {
+        found.clear();
+    }
+    let frame = match picture {
+        Picture::Whole => whole_frame(root.as_ref()?, view_box?)?,
+        Picture::Image { .. } => match frame {
+            Some(frame) => frame,
+            None => return unplaced.then(Vec::new),
+        },
+    };
+    let [left, top, width, height] = frame;
+    if !(width > 0.0 && height > 0.0) {
+        return Some(Vec::new());
+    }
+    Some(
+        found
+            .into_iter()
+            .filter_map(|(href, Bounds([x0, y0, x1, y1]))| {
+                let area = [
+                    ((x0 - left) / width).clamp(0.0, 1.0),
+                    ((y0 - top) / height).clamp(0.0, 1.0),
+                    ((x1 - left) / width).clamp(0.0, 1.0),
+                    ((y1 - top) / height).clamp(0.0, 1.0),
+                ];
+                (area[2] > area[0] && area[3] > area[1]).then_some(PictureLink { area, href })
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn areas(markup: &str) -> Vec<[f32; 4]> {
+        svg_links(markup, "a.svg", None, Picture::Whole)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|link| link.area)
+            .collect()
+    }
+
+    fn near(found: &[[f32; 4]], wanted: [f32; 4]) {
+        assert_eq!(found.len(), 1, "{found:?}");
+        let gap = found[0].iter().zip(wanted).map(|(a, b)| (a - b).abs());
+        assert!(gap.fold(0.0, f32::max) < 1e-4, "{found:?} {wanted:?}");
+    }
+
+    #[test]
+    fn the_box_of_an_arc_holds_only_the_drawn_part() {
+        let quarter = r#"<svg viewBox="0 0 400 400"><a href="b"><path d="M100 100A100 100 0 0 1 200 200"/></a></svg>"#;
+        near(&areas(quarter), [0.25, 0.25, 0.5, 0.5]);
+    }
+
+    #[test]
+    fn a_picture_with_its_own_size_places_the_view_box_as_the_ratio_says() {
+        let svg = |attrs: &str| {
+            format!(
+                r#"<svg viewBox="0 0 400 800" {attrs}><a href="b"><rect width="400" height="800"/></a></svg>"#
+            )
+        };
+        near(
+            &areas(&svg(r#"width="800" height="800""#)),
+            [0.25, 0.0, 0.75, 1.0],
+        );
+        near(
+            &areas(&svg(
+                r#"width="800" height="800" preserveAspectRatio="xMaxYMid""#,
+            )),
+            [0.5, 0.0, 1.0, 1.0],
+        );
+        near(
+            &areas(&svg(
+                r#"width="800" height="800" preserveAspectRatio="none""#,
+            )),
+            [0.0, 0.0, 1.0, 1.0],
+        );
+        near(
+            &areas(&svg(r#"width="100%" height="100%""#)),
+            [0.0, 0.0, 1.0, 1.0],
+        );
+        assert!(areas(&svg(r#"width="50em" height="50em""#)).is_empty());
+    }
+
+    fn square(inner: &str) -> Vec<[f32; 4]> {
+        areas(&format!(r#"<svg viewBox="0 0 100 100">{inner}</svg>"#))
+    }
+
+    #[test]
+    fn an_image_in_a_link_fills_the_box_it_is_drawn_in() {
+        near(
+            &square(r#"<a href="b"><image width="100%" height="100%"/></a>"#),
+            [0.0, 0.0, 1.0, 1.0],
+        );
+        near(&square(r#"<a href="b"><image/></a>"#), [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn numbers_may_follow_each_other_without_a_separator() {
+        near(
+            &square(
+                r#"<a href="b" transform="translate(60+10)"><rect width="10" height="10"/></a>"#,
+            ),
+            [0.6, 0.1, 0.7, 0.2],
+        );
+        near(
+            &square(
+                r#"<a href="b" transform="matrix(1 0 0-1 0+50)"><rect width="10" height="10"/></a>"#,
+            ),
+            [0.0, 0.4, 0.1, 0.5],
+        );
+        near(
+            &square(r#"<a href="b"><polygon points="10+10 30+10 30+40"/></a>"#),
+            [0.1, 0.1, 0.3, 0.4],
+        );
+        near(
+            &square(r#"<a href="b"><path d="M.1.1L3e1+40"/></a>"#),
+            [0.001, 0.001, 0.3, 0.4],
+        );
+    }
+
+    #[test]
+    fn a_skewed_link_moves_with_its_shapes() {
+        near(
+            &square(r#"<a href="b" transform="skewX(45)"><rect width="10" height="10"/></a>"#),
+            [0.0, 0.0, 0.2, 0.1],
+        );
+        near(
+            &square(r#"<a href="b" transform="skewY(45)"><rect width="10" height="10"/></a>"#),
+            [0.0, 0.0, 0.1, 0.2],
+        );
+    }
+
+    #[test]
+    fn a_link_that_is_not_drawn_where_it_can_be_told_is_left_out() {
+        for attribute in [
+            r#"transform="perspective(1)""#,
+            r#"transform="translate(1,2,3)""#,
+            r#"transform="scale(2) junk""#,
+            r#"style="transform: rotate(3deg)""#,
+            r#"style="display: none""#,
+            r#"visibility="x" style="visibility:hidden""#,
+            r#"hidden="hidden""#,
+        ] {
+            let link = format!(r#"<a href="b" {attribute}><rect width="10" height="10"/></a>"#);
+            assert!(square(&link).is_empty(), "{attribute}");
+            let group =
+                format!(r#"<g {attribute}><a href="b"><rect width="10" height="10"/></a></g>"#);
+            assert!(square(&group).is_empty(), "{attribute}");
+        }
+    }
+
+    #[test]
+    fn a_broken_svg_has_no_links() {
+        let link = r#"<a href="b"><rect width="10" height="10"/></a>"#;
+        for broken in [
+            format!("<g></g></g>{link}"),
+            format!("{link}</g>"),
+            format!("{link}<g></rect>"),
+            format!("{link}<!-- "),
+        ] {
+            assert!(square(&broken).is_empty(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn a_link_inside_a_link_wins_over_it() {
+        let found = svg_links(
+            r#"<svg viewBox="0 0 100 100"><a href="outer"><rect width="50" height="50"/><a href="inner"><rect width="10" height="10"/></a></a></svg>"#,
+            "a.svg",
+            None,
+            Picture::Whole,
+        )
+        .unwrap_or_default();
+        let order: Vec<&str> = found.iter().map(|link| link.href.as_str()).collect();
+        assert_eq!(order, ["outer", "inner"]);
+    }
+
+    #[test]
+    fn an_svg_too_large_to_draw_is_not_read() {
+        let many = "<g/>".repeat(crate::layout::MAX_SVG_ELEMENTS);
+        assert!(square(&format!(
+            r#"<a href="b"><rect width="10" height="10"/></a>{many}"#
+        ))
+        .is_empty());
+    }
+}

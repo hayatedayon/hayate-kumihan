@@ -112,8 +112,8 @@ pub(crate) enum Refused {
 
 /// SVG documents above this size, or with more elements than
 /// this, are not rendered (parser CPU/memory guard).
-const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
-pub(super) const MAX_SVG_ELEMENTS: usize = 100_000;
+pub(crate) const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_SVG_ELEMENTS: usize = 100_000;
 /// `clip-path`・`mask` が別の `clip-path`・`mask` を指す鎖の深さの上限。
 /// 1 段ごとに、描く画像と同じ大きさのマスクが 1 枚（約 10 MB）要る。
 const MAX_SVG_REFERENCE_DEPTH: usize = 8;

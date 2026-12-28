@@ -21,7 +21,7 @@ use crate::display::{
     ClipCoord, ClipPath, DisplayItem, FilterFn, Page, Point, RectPlacement, Transform,
 };
 use crate::fixed_layout::sheet_warnings;
-use crate::fixed_layout::{spread_page, FixedSpread};
+use crate::fixed_layout::{spread_page, FixedSpread, LinkIds};
 use crate::fonts::{
     font_key, BookFont, FontKey, FontLease, LayoutEnvironmentKey, UserFontHold, WorkerPool,
 };
@@ -1951,10 +1951,10 @@ impl BookSession {
         let (mut page, reads) = spread_page(
             &book,
             spread,
-            viewport_width,
-            viewport_height,
+            (viewport_width, viewport_height),
             true,
             settings.color_scheme,
+            &mut LinkIds::new(&self.anchors),
         )?;
         let mut warnings = sheet_warnings(page.chapter_index, reads)?;
         let texts: Vec<_> = spread

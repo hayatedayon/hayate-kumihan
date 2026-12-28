@@ -233,6 +233,8 @@ mod epub;
 mod error;
 mod fingerprint;
 pub mod fixed_layout;
+#[cfg(feature = "epub")]
+mod fixed_links;
 mod font_order;
 #[cfg(test)]
 mod font_size_tests;

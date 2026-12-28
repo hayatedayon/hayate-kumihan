@@ -8,7 +8,7 @@ use hayate_kumihan::{
     display::{ClipCoord, ClipPath, GradientKind, ImageRendering, Transform},
     formats::Format,
     BookPosition, BookSession, CharOffset, Color, ColorScheme, DisplayItem, Engine, LayoutSettings,
-    LinePitchMode, OpenOptions, PageLayout, Rect, TextRange, WritingMode,
+    LinePitchMode, LinkTarget, OpenOptions, PageLayout, Rect, TextRange, WritingMode,
 };
 use std::io::Write;
 
@@ -2145,4 +2145,198 @@ fn picture_pages_are_told_apart_from_text_pages() {
         .map(|page| page.is_image_only().unwrap())
         .collect();
     assert_eq!(only, [true, false]);
+}
+
+fn links(head: &str, body: &str) -> Vec<(Rect, LinkTarget)> {
+    let (mut session, settings) = session_of(head, &[(body, ""), ("<p>次</p>", "")]);
+    let layout = session
+        .fixed_layout_page_typeset(0, &settings)
+        .unwrap()
+        .expect("the page");
+    layout
+        .page
+        .links()
+        .iter()
+        .map(|link| (link.rect(), link.target().clone()))
+        .collect()
+}
+
+fn next_page() -> LinkTarget {
+    let (mut session, settings) = session_of(
+        "",
+        &[
+            ("<p><a href=\"c1.xhtml\">字</a></p>", ""),
+            ("<p>次</p>", ""),
+        ],
+    );
+    let layout = session
+        .fixed_layout_page_typeset(0, &settings)
+        .unwrap()
+        .expect("the page");
+    layout.page.links()[0].target().clone()
+}
+
+fn assert_near(found: Rect, wanted: Rect) {
+    let gaps = [
+        found.x - wanted.x,
+        found.y - wanted.y,
+        found.width - wanted.width,
+        found.height - wanted.height,
+    ];
+    assert!(
+        gaps.iter().all(|gap| gap.abs() < 0.001),
+        "{found:?} {wanted:?}"
+    );
+}
+
+/// リンクは次のページへの 1 つだけで、矩形は `wanted`。
+#[cfg(feature = "svg")]
+fn assert_only(found: &[(Rect, LinkTarget)], wanted: Rect) {
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1, next_page());
+    assert_near(found[0].0, wanted);
+}
+
+#[test]
+fn a_picture_in_a_link_is_a_link() {
+    assert_eq!(
+        links(
+            "<style>body{margin:0}</style>",
+            r#"<a href="c1.xhtml"><img src="p.png" alt=""/></a>"#
+        ),
+        [(WHOLE, next_page())]
+    );
+}
+
+#[test]
+fn the_links_of_an_svg_page_lie_on_the_picture() {
+    let body = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 800 1200"><image width="800" height="1200" xlink:href="p.png"/><a xlink:href="c1.xhtml"><rect x="80" y="120" width="160" height="240" fill-opacity="0"/></a><g transform="translate(400,600)"><a href="https://example.com/"><path d="M0 0h80v40h-80z" fill="none"/></a></g><a href="javascript:x()"><rect width="9" height="9"/></a></svg>"##;
+    let found = links("", body);
+    let expected = [
+        (Rect::new(80.0, 120.0, 160.0, 240.0), next_page()),
+        (
+            Rect::new(400.0, 600.0, 80.0, 40.0),
+            LinkTarget::External {
+                href: "https://example.com/".into(),
+            },
+        ),
+    ];
+    assert_eq!(found.len(), expected.len(), "{found:?}");
+    for ((rect, target), (wanted, to)) in found.iter().zip(&expected) {
+        assert_eq!(target, to);
+        assert_near(*rect, *wanted);
+    }
+
+    // 紙より小さい表示域に置いた絵では、リンクも一緒に縮む。
+    let (mut session, settings) = session_of("", &[(body, ""), ("<p>次</p>", "")]);
+    let layout = session
+        .fixed_layout_single_page_typeset(0, PAGE_W / 2.0, PAGE_H / 2.0, &settings)
+        .unwrap()
+        .expect("the page");
+    assert_near(
+        layout.page.links()[0].rect(),
+        Rect::new(40.0, 60.0, 80.0, 120.0),
+    );
+}
+
+#[test]
+fn a_link_around_an_svg_picture_covers_it() {
+    let body = r#"<a href="c1.xhtml"><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 800 1200"><image width="800" height="1200" xlink:href="p.png"/></svg></a>"#;
+    assert_eq!(links("", body), [(WHOLE, next_page())]);
+}
+
+const SVG_LINKS_OPEN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 1200">"#;
+const PAGE_IMAGE: &str = r#"<image width="800" height="1200" href="p.png"/>"#;
+
+#[cfg(feature = "svg")]
+#[test]
+fn the_links_of_a_picture_start_from_the_base_of_the_chapter() {
+    // 相対の行き先は、章の場所ではなく土台の `sub/` からたどる。
+    let head = r#"<base href="sub/"/>"#;
+    let inside = format!(
+        r#"{SVG_LINKS_OPEN}<image width="800" height="1200" href="../p.png"/><a href="../c1.xhtml"><rect width="80" height="40"/></a></svg>"#
+    );
+    assert_only(&links(head, &inside), Rect::new(0.0, 0.0, 80.0, 40.0));
+    let under = inside.replace("../c1.xhtml", "c1.xhtml");
+    let missing = LinkTarget::External {
+        href: "sub/c1.xhtml".into(),
+    };
+    assert_eq!(links(head, &under)[0].1, missing);
+    let around = r#"<a href="../c1.xhtml"><img src="../p.png"/></a>"#;
+    assert_eq!(links(head, around), [(WHOLE, next_page())]);
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn a_circle_drawn_with_two_arcs_is_a_link() {
+    for d in [
+        "M100 200a50 50 0 1 0 100 0a50 50 0 1 0 -100 0z",
+        "M100 200a50,50 0 10100,0a50 50 0 10-100 0z",
+        "M100 200A50 50 0 1 0 200 200A50 50 0 1 0 100 200Z",
+        // 両端に届かない半径は、届くまで広げる。
+        "M100 200a1 1 0 1 0 100 0a1 1 0 1 0 -100 0z",
+    ] {
+        let body =
+            format!(r#"{SVG_LINKS_OPEN}{PAGE_IMAGE}<a href="c1.xhtml"><path d="{d}"/></a></svg>"#);
+        let found = links("", &body);
+        assert_eq!(found.len(), 1, "{d}");
+        assert_near(found[0].0, Rect::new(100.0, 150.0, 100.0, 100.0));
+    }
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn a_link_that_cannot_be_placed_is_left_out() {
+    let link = r#"<a href="c1.xhtml"><rect width="80" height="40"/></a>"#;
+    let nested =
+        format!(r#"{SVG_LINKS_OPEN}{PAGE_IMAGE}<svg x="400" y="600">{link}</svg>{link}</svg>"#);
+    assert_only(&links("", &nested), Rect::new(0.0, 0.0, 80.0, 40.0));
+    // 絵が入れ子の `svg` か `defs` にしか無いと、絵の位置が決まらない。外の `a` は残る。
+    for image in [
+        format!(r#"<svg x="400">{PAGE_IMAGE}</svg>"#),
+        format!(r##"<defs><g id="g">{PAGE_IMAGE}</g></defs><use href="#g"/>"##),
+        format!(r#"<g transform="rotate(10)">{PAGE_IMAGE}</g>"#),
+    ] {
+        let body = format!(r#"<a href="c1.xhtml">{SVG_LINKS_OPEN}{image}{link}</svg></a>"#);
+        for (rect, _) in links("", &body) {
+            assert_eq!(rect, WHOLE, "{image}");
+        }
+    }
+}
+
+/// 絵の置き方の指定と `transform` に合わせて、リンクは絵に対する位置を保つ。
+#[cfg(feature = "svg")]
+#[test]
+fn the_links_follow_where_the_picture_sits_in_the_svg() {
+    // 画素が 800x1200 の絵を、幅 400 の倍の箱に左へ寄せて置く。
+    let body = format!(
+        r#"{SVG_LINKS_OPEN}<g transform="translate(0,600) scale(0.5)"><image width="1600" height="1200" preserveAspectRatio="xMinYMid meet" href="p.png"/></g><a href="c1.xhtml"><rect x="200" y="900" width="200" height="300"/></a></svg>"#
+    );
+    let found = links("", &body);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_near(found[0].0, Rect::new(400.0, 600.0, 400.0, 600.0));
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn the_link_drawn_later_wins_where_two_overlap() {
+    let body = format!(
+        r#"{SVG_LINKS_OPEN}{PAGE_IMAGE}<a href="c1.xhtml"><rect width="200" height="200"/></a><a href="https://example.com/"><rect x="100" y="100" width="200" height="200"/></a></svg>"#
+    );
+    let (mut session, settings) = session_of("", &[(&body, ""), ("<p>次</p>", "")]);
+    let layout = session
+        .fixed_layout_page_typeset(0, &settings)
+        .unwrap()
+        .expect("the page");
+    let at = |x, y| {
+        layout
+            .page
+            .link_at_point(x, y)
+            .map(|link| link.target().clone())
+    };
+    let outside = LinkTarget::External {
+        href: "https://example.com/".into(),
+    };
+    assert_eq!(at(150.0, 150.0), Some(outside));
+    assert_eq!(at(50.0, 50.0), Some(next_page()));
 }
