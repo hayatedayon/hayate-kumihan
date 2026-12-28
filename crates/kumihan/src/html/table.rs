@@ -196,6 +196,12 @@ impl ElemTable {
         }
     }
 
+    /// 行の番号 `index` の ID。`index` は、この表の `ElemId` から取った番号。
+    pub(crate) fn id_at(&self, index: u32) -> ElemId {
+        debug_assert!((index as usize) < self.len());
+        ElemId(index)
+    }
+
     /// 行の要素の番号。同じ要素から足した行（`img` の 2 行目など）は同じ番号を持つ。要素を開く
     /// タグから作っていない行と、番号を控えない読みの行は `None`。
     #[cfg_attr(not(test), allow(dead_code, reason = "読み上げの木が使う"))]

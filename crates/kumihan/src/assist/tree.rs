@@ -48,6 +48,10 @@ fn max_element_number() -> u32 {
 const NONE: u32 = u32::MAX;
 /// `Node.rare` のこの印の付いた番号は、`rare` でなく `spans`（生成した字の節）を指す。
 const SPAN: u32 = 1 << 31;
+/// `Node.rare` のこの印だけの付いた番号は、`rare` を持たない節の、要素の行の番号。段落のように
+/// 要素しか控えない節は多いので、`Rare` を作らない。
+const BARE: u32 = 1 << 30;
+const _: () = assert!(crate::html::ElemTable::MAX_ROWS < BARE as usize);
 
 /// What to put in the tree of
 /// [`BookSession::accessibility_tree`](crate::BookSession::accessibility_tree).
@@ -644,6 +648,53 @@ pub struct A11yNode<'a> {
 }
 
 impl A11yTree {
+    /// `Node.rare` の番号が指す要素の行。
+    fn elem_of(&self, at: u32) -> Option<ElemId> {
+        if at & (SPAN | BARE) == BARE {
+            return Some(self.parsed.elems.id_at(at ^ BARE));
+        }
+        self.rare.get(at as usize).and_then(|rare| rare.elem)
+    }
+
+    /// `rare` を控えて、`Node.rare` の番号を返す。要素の行しか無ければ、番号の中に入れる。
+    fn keep_rare(&mut self, rare: Rare) -> u32 {
+        if let Rare {
+            label: None,
+            link: None,
+            reading: None,
+            reading_hidden: false,
+            math_markup: None,
+            media_source: None,
+            elem,
+            level: 0,
+            set: None,
+            ordinal: None,
+            table: None,
+            cell: None,
+            target: None,
+            row_index: None,
+        } = rare
+        {
+            return elem.map_or(NONE, |id| BARE | id.index() as u32);
+        }
+        self.rare.push(rare);
+        (self.rare.len() - 1) as u32
+    }
+
+    /// 木を作った後の走査が書き足す先。番号の中に要素だけを持つ節は、ここで `rare` を作る。
+    fn rare_mut(&mut self, node: u32) -> Option<&mut Rare> {
+        let at = self.nodes[node as usize].rare;
+        if at & (SPAN | BARE) == BARE {
+            let elem = self.elem_of(at);
+            self.nodes[node as usize].rare = self.rare.len() as u32;
+            self.rare.push(Rare {
+                elem,
+                ..Rare::default()
+            });
+        }
+        self.rare.get_mut(self.nodes[node as usize].rare as usize)
+    }
+
     /// The index of the chapter of this tree.
     pub fn chapter_index(&self) -> usize {
         self.chapter_index
@@ -839,8 +890,8 @@ impl<'a> A11yNode<'a> {
     }
 
     fn elem(self) -> Option<&'a ElemRef> {
-        self.rare()
-            .and_then(|r| r.elem)
+        self.tree
+            .elem_of(self.node().rare)
             .map(|id| self.tree.parsed.elems.get(id))
     }
 
@@ -1008,8 +1059,7 @@ impl<'a> A11yNode<'a> {
     /// same value.
     pub fn list_depth(self) -> Option<u8> {
         matches!(self.role(), A11yRole::List | A11yRole::ListItem)
-            .then(|| self.rare().map(|r| r.level))
-            .flatten()
+            .then(|| self.rare().map_or(0, |r| r.level))
     }
 
     /// The row of a table row node, counted from 0.
@@ -1624,7 +1674,7 @@ impl Builder<'_> {
                 && (self.items.is_empty() || !self.has_marker(open.node))
             {
                 let node = self.tree.nodes.pop().expect("checked");
-                if node.rare != NONE && node.rare as usize + 1 == self.tree.rare.len() {
+                if node.rare < BARE && node.rare as usize + 1 == self.tree.rare.len() {
                     self.tree.rare.pop();
                 }
                 match self.open.last_mut() {
@@ -1649,9 +1699,7 @@ impl Builder<'_> {
         node.role == A11yRole::ListItem
             && self
                 .tree
-                .rare
-                .get(node.rare as usize)
-                .and_then(|rare| rare.elem)
+                .elem_of(node.rare)
                 .and_then(|elem| self.items.get(&elem.index()))
                 .is_some_and(|item| item.marker.is_some())
     }
@@ -1778,12 +1826,9 @@ impl Builder<'_> {
             }
             let key = (u64::from(number) << 16) | u64::from(*piece);
             *piece += 1;
-            let rare = self.tree.rare.len() as u32;
-            self.tree.rare.push(Rare {
+            let rare = self.tree.keep_rare(Rare {
                 label,
                 link,
-                reading: None,
-                math_markup: None,
                 media_source,
                 elem: Some(elem_id),
                 level,
@@ -2086,17 +2131,7 @@ impl Builder<'_> {
             (KIND_LEAF, Some(n)) if from == to => (1 << 35) | u64::from(n),
             _ => u64::from(from),
         };
-        let rare_at = if rare.elem.is_some()
-            || rare.label.is_some()
-            || rare.link.is_some()
-            || rare.reading.is_some()
-            || rare.math_markup.is_some()
-        {
-            self.tree.rare.push(rare);
-            (self.tree.rare.len() - 1) as u32
-        } else {
-            NONE
-        };
+        let rare_at = self.tree.keep_rare(rare);
         let node = Node {
             id: A11yNodeId::new(self.tree.chapter_index, kind, key),
             parent: 0,
@@ -2444,8 +2479,7 @@ fn number_items(tree: &mut A11yTree) {
             })
             .collect();
         for (i, (&item, ordinal)) in items.iter().zip(numbers).enumerate() {
-            let rare = tree.nodes[item as usize].rare as usize;
-            if let Some(rare) = tree.rare.get_mut(rare) {
+            if let Some(rare) = tree.rare_mut(item) {
                 rare.set = Some((i as u32 + 1, size));
                 rare.ordinal = ordinal;
             }
@@ -2467,26 +2501,31 @@ fn mark_items(tree: &mut A11yTree, mut items: HashMap<usize, ItemMark>) {
     if items.is_empty() {
         return;
     }
-    for (at, node) in tree.nodes.iter().enumerate() {
+    for at in 0..tree.nodes.len() as u32 {
+        let node = &tree.nodes[at as usize];
         if node.role != A11yRole::ListItem {
             continue;
         }
-        let Some(rare) = tree.rare.get_mut(node.rare as usize) else {
+        let elem = tree.elem_of(node.rare);
+        let Some(item) = elem.and_then(|e| items.remove(&e.index())) else {
             continue;
         };
-        let Some(item) = rare.elem.and_then(|e| items.remove(&e.index())) else {
+        let text = std::mem::take(&mut tree.generated_text);
+        let alt = item.alt;
+        let Some(rare) = tree.rare_mut(at) else {
+            tree.generated_text = text;
             continue;
         };
-        let text = &tree.generated_text;
         rare.reading = item
             .marker
             .map(|(from, to)| text[from as usize..to as usize].into());
         if let (Some(ordinal), Some(number)) = (rare.ordinal.as_mut(), item.number) {
             *ordinal = i32::try_from(number).unwrap_or(*ordinal);
         }
-        if let Some(alt) = item.alt {
+        tree.generated_text = text;
+        if let Some(alt) = alt {
             let alt = label_of(&tree.generated_text[alt.0 as usize..alt.1 as usize]);
-            tree.marker_labels.push((at as u32, alt));
+            tree.marker_labels.push((at, alt));
         }
     }
 }
@@ -2558,20 +2597,18 @@ fn lay_out_tables(tree: &mut A11yTree) {
             .map(|line| line.iter().map(|&i| cells[i]).collect())
             .collect();
         for (&cell, data) in cells.iter().zip(placed) {
-            let rare = tree.nodes[cell as usize].rare as usize;
-            if let Some(rare) = tree.rare.get_mut(rare) {
+            if let Some(rare) = tree.rare_mut(cell) {
                 rare.cell = Some(Box::new(data));
             }
         }
         for (row, &node) in row_nodes.iter().enumerate() {
-            let rare = tree.nodes[node as usize].rare as usize;
-            if let Some(rare) = tree.rare.get_mut(rare) {
+            if let Some(rare) = tree.rare_mut(node) {
                 rare.row_index = Some(row as u32);
             }
         }
-        let rare = tree.nodes[table as usize].rare as usize;
-        if let Some(rare) = tree.rare.get_mut(rare) {
-            rare.table = Some(tree.tables.len() as u32);
+        let index = tree.tables.len() as u32;
+        if let Some(rare) = tree.rare_mut(table) {
+            rare.table = Some(index);
             tree.tables.push(TableData {
                 rows: row_count,
                 columns: columns as u32,
@@ -2934,7 +2971,8 @@ fn build(
     // 塊は使い終わった順に手放す。
     let chunks = generated.pieces;
     let mut pieces = (!chunks.is_empty()).then(|| chunks.into_iter().flatten().peekable());
-    for (index, block) in blocks.iter().enumerate() {
+    // 塊は値で受けて、行内の並びを節にし終えたら手放す。
+    for (index, block) in blocks.into_iter().enumerate() {
         builder.replaced = builder
             .styles
             .as_mut()
@@ -3604,8 +3642,22 @@ mod tests {
     #[test]
     fn dropped_empty_containers_leave_no_data_behind() {
         let tree = tree("<p></p><p> </p><p>a</p><p></p>");
-        let used = tree.nodes.iter().filter(|n| n.rare < SPAN).count();
+        let used = tree.nodes.iter().filter(|n| n.rare < BARE).count();
         assert_eq!(tree.rare.len(), used);
+    }
+
+    #[test]
+    fn nodes_that_only_name_their_element_keep_no_extra_data() {
+        let tree = tree("<p id=\"a\">x<br/>y</p><p>z</p><hr/><div><p>w</p></div>");
+        assert_eq!(tree.rare.len(), 0);
+        let p = tree.by_element_id("a").unwrap();
+        assert_eq!((p.element_name(), p.element_id()), (Some("p"), Some("a")));
+        let item = self::tree("<div><li>x</li></div>");
+        let item = item
+            .nodes()
+            .find(|n| n.role() == A11yRole::ListItem)
+            .unwrap();
+        assert_eq!(item.list_depth(), Some(0));
     }
 
     #[allow(dead_code)]
