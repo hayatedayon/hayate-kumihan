@@ -9577,13 +9577,13 @@ fn chapter_segments(
             .filter(|_| in_cell)
             .map_or(block_refs.len(), |c| c.row_depth);
         // A deferred bottom caption flushes when the table ends.
-        // 続けて並ぶ次の表の行が来たときも、表は終わっている。
+        // 続けて並ぶ次の表の行や題が来たときも、表は終わっている。
         if !deferred_caption.is_empty()
-            && block.tag != "caption"
-            && ((block.tag != "tr" && cell.is_none())
-                || deferred_table.is_some_and(|table| !block_rows.contains(&table)))
+            && (deferred_table.is_some_and(|table| !block_rows.contains(&table))
+                || (block.tag != "caption" && block.tag != "tr" && cell.is_none()))
         {
             segments.append(&mut deferred_caption);
+            deferred_table = None;
         }
         let block_segments_start = segments.len();
         let name = if named {
@@ -10047,7 +10047,10 @@ fn chapter_segments(
             if let Some(after) = after_marker.filter(|_| !items.is_empty()) {
                 after_marker = None;
                 let after = after.min(items.len());
-                if let Some(glyph) = items[after..].iter_mut().find_map(Item::first_glyph_mut) {
+                let next = items[after..]
+                    .iter_mut()
+                    .find(|item| !matches!(item, Item::Indent(_) | Item::Space(_)));
+                if let Some(glyph) = next.and_then(Item::first_glyph_mut) {
                     glyph.joined = true;
                 }
             }
@@ -13980,7 +13983,9 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32
                             || splits_spaced_script(line, i)
                             || is_em_dash_pair(&line.items[i - 1], &line.items[i]));
                     let mark = line.items[i].attaches_to(&line.items[i - 1]);
-                    if !prev_open && !this_head && !indent && !joined && !hyphen && !mark {
+                    // 行の末尾で右の端を空ける印の前には、空きを置かない。
+                    let end = matches!(line.items[i], Item::EndInset(_));
+                    if !prev_open && !this_head && !indent && !joined && !hyphen && !mark && !end {
                         allowed.push(i);
                     }
                 }
@@ -16139,6 +16144,7 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
     // 右の端の側を空ける長さと、それを足した幅。
     let mut inset = 0.0f32;
     let mut inset_best = 0.0f32;
+    let mut inset_shrunk = 0.0f32;
     // 縦組みの語は、分ける位置の印を入れて数える。写すのは、その語の項目だけ。
     let mut next = 0;
     let words = std::iter::from_fn(|| {
@@ -16188,6 +16194,10 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
                 let width = width + std::mem::take(&mut lead);
                 best = best.max(width);
                 shrunk = shrunk.max(width);
+                if inset > 0.0 {
+                    inset_best = inset_best.max(width + inset);
+                    inset_shrunk = inset_shrunk.max(width + inset);
+                }
                 (run, count) = (0.0, 0);
                 after_opening = false;
                 continue;
@@ -16196,9 +16206,13 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
                 // 式の幅は、分けられる区間の幅。
                 let width = item.min_width();
                 let lead = std::mem::take(&mut lead);
+                let small = width * (math::MIN_FORMULA_SCALE / extra.scale).min(1.0);
                 best = best.max(width + lead);
-                shrunk =
-                    shrunk.max(width * (math::MIN_FORMULA_SCALE / extra.scale).min(1.0) + lead);
+                shrunk = shrunk.max(small + lead);
+                if inset > 0.0 {
+                    inset_best = inset_best.max(width + lead + inset);
+                    inset_shrunk = inset_shrunk.max(small + lead + inset);
+                }
                 (run, count, space) = (0.0, 0, 0.0);
                 continue;
             }
@@ -16241,6 +16255,10 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
                     };
                     best = best.max(run + hyphen).max(run);
                     shrunk = shrunk.max(run + hyphen).max(run);
+                    if inset > 0.0 {
+                        inset_best = inset_best.max(run + hyphen + inset);
+                        inset_shrunk = inset_shrunk.max(run + hyphen + inset);
+                    }
                     start = point;
                 }
                 continue;
@@ -16256,10 +16274,11 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
             shrunk = shrunk.max(run);
             if inset > 0.0 {
                 inset_best = inset_best.max(run + inset);
+                inset_shrunk = inset_shrunk.max(run + inset);
             }
         }
     }
-    (best.max(inset_best), shrunk.max(inset_best))
+    (best.max(inset_best), shrunk.max(inset_shrunk))
 }
 
 /// `overflow-wrap: anywhere` の本文の項目なら、その中の一番広い字の送り。
@@ -16718,6 +16737,50 @@ fn cell_rows(lines: &[Line], advance_of: impl Fn(&Line) -> f32) -> Vec<(f32, Row
     rows
 }
 
+/// 欄の長さに合わせて、行の頭の字下げと右の端の空きを切る。合わせて欄の 4 分の 3 までで、
+/// いちばん大きい字 1 つ分は残す。
+fn cap_cell_spaces(items: &mut std::borrow::Cow<'_, [Item]>, len: f32, font_size: f32) {
+    let spaces = |item: &Item| matches!(item, Item::Indent(px) | Item::EndInset(px) if *px > 0.0);
+    if !items.iter().any(spaces) {
+        return;
+    }
+    let character = items
+        .iter()
+        .filter(|item| !matches!(item, Item::Math { .. } | Item::InlineImage { .. }))
+        .map(item_font)
+        .fold(0.0, f32::max);
+    let character = if character > 0.0 {
+        character
+    } else {
+        font_size
+    };
+    let room = (len * 0.75).min(len - character).max(0.0);
+    // 右の端の空きを先に切り、字下げは残りに切る。
+    let mut end = 0.0;
+    let over = items.iter().any(|item| match *item {
+        Item::EndInset(px) => {
+            end = px;
+            px > room
+        }
+        Item::Indent(px) => px > room - end,
+        _ => false,
+    });
+    if !over {
+        return;
+    }
+    let mut end = 0.0;
+    for item in items.to_mut() {
+        match item {
+            Item::EndInset(px) => {
+                *px = px.min(room);
+                end = *px;
+            }
+            Item::Indent(px) => *px = px.min(room - end),
+            _ => {}
+        }
+    }
+}
+
 /// 行が右の端の側を空ける長さ（行の末尾の [`Item::EndInset`]）。箱の木が入ったら外す。
 fn end_inset(line: &Line) -> f32 {
     match line.items.last() {
@@ -16774,26 +16837,19 @@ fn emit_table(
     };
     // Wrap a cell's items at `len` (flow-direction length).
     let wrap = |cell: &TableCell, len: f32| -> Vec<Line> {
-        // 画像のある行が 1 ページに入るように、余白と線の分を引く。表の間隔は、横組みは行の前後に、
-        // 縦組みは行の後ろだけに置く。
-        let gaps = if vertical { spacing.0 } else { spacing.1 * 2.0 };
-        let border = cell.border.map_or(0.0, |b| b.0);
-        let across = cross_limit - gaps - (pad_of(cell) + border) * 2.0;
         // 紙の版面のセルの画像は、段落や箱と同じく、宣言した大きさのまま置く。
         let mut items = match shared.paper {
             true => std::borrow::Cow::Borrowed(cell.items.as_slice()),
-            false => images_within(&cell.items, len.max(10.0), across.max(10.0)),
-        };
-        let room = (len * 0.75).min(len - settings.font_size).max(0.0);
-        let wide =
-            |item: &Item| matches!(item, Item::Indent(px) | Item::EndInset(px) if *px > room);
-        if items.iter().any(wide) {
-            for item in items.to_mut() {
-                if let Item::Indent(px) | Item::EndInset(px) = item {
-                    *px = px.min(room);
-                }
+            false => {
+                // 画像のある行が 1 ページに入るように、余白と線の分を引く。表の間隔は、横組みは
+                // 行の前後に、縦組みは行の後ろだけに置く。
+                let gaps = if vertical { spacing.0 } else { spacing.1 * 2.0 };
+                let border = cell.border.map_or(0.0, |b| b.0);
+                let across = cross_limit - gaps - (pad_of(cell) + border) * 2.0;
+                images_within(&cell.items, len.max(10.0), across.max(10.0))
             }
-        }
+        };
+        cap_cell_spaces(&mut items, len, settings.font_size);
         let mut breaker = LineBreaker::with_style(
             &items,
             TextAlign::Start,

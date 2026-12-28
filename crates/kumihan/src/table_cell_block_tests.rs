@@ -815,3 +815,184 @@ fn an_image_in_a_cell_keeps_its_size_in_a_scrolled_layout() {
         .expect("絵がある");
     assert!((rect.width - 200.0).abs() < 0.5, "{rect:?}");
 }
+
+fn caption_tables(css: &str, a_top: bool, vertical: bool) -> Vec<Placed> {
+    let first = if a_top {
+        "caption-side:top"
+    } else {
+        "caption-side:bottom"
+    };
+    let body = format!(
+        "<table><caption style=\"caption-side:bottom\">甲</caption><tr><td>a</td></tr></table>\
+         <table><caption style=\"{first}\">乙</caption><tr><td>p</td></tr></table>"
+    );
+    lay(&body, css, vertical)
+}
+
+#[test]
+fn a_bottom_caption_stays_with_its_table_when_the_next_table_starts_with_a_caption() {
+    for vertical in [false, true] {
+        let glyphs = caption_tables("", true, vertical);
+        below(&glyphs, 'a', '甲');
+        below(&glyphs, '甲', '乙');
+        below(&glyphs, '乙', 'p');
+    }
+}
+
+#[test]
+fn bottom_captions_of_tables_in_a_row_stay_with_their_own_table() {
+    for vertical in [false, true] {
+        let glyphs = caption_tables("", false, vertical);
+        below(&glyphs, 'a', '甲');
+        below(&glyphs, '甲', 'p');
+        below(&glyphs, 'p', '乙');
+    }
+}
+
+#[test]
+fn a_second_caption_of_the_outer_table_does_not_end_it() {
+    let body = "<table><tr><td><table><caption style=\"caption-side:bottom\">内</caption>\
+                <tr><td>い</td></tr></table></td></tr>\
+                <caption style=\"caption-side:bottom\">外</caption>\
+                <tr><td>え</td></tr></table>";
+    let glyphs = lay(body, "", false);
+    below(&glyphs, 'え', '内');
+    below(&glyphs, '内', '外');
+}
+
+/// 幅を決めた欄 `n` と、その右の欄 `か`。
+fn fixed_cell(cell: &str, css: &str) -> Vec<Placed> {
+    let body = table(&format!("<tr><td class=\"n\">{cell}</td><td>か</td></tr>"));
+    let css = format!("table{{table-layout:fixed;background:#eee}} {css}");
+    lay(&body, &css, false)
+}
+
+#[test]
+fn an_indent_and_a_margin_in_a_right_to_left_cell_do_not_leave_an_empty_line() {
+    let css = "html{direction:rtl} td.n{width:40px} ul{margin:0 400px;padding:0;list-style:none} \
+               li{text-indent:400px}";
+    let glyphs = fixed_cell("<ul><li>あい</li></ul>", css);
+    let (first, other) = (find(&glyphs, 'あ').1, find(&glyphs, 'か').1);
+    assert!((first - other).abs() < 8.0, "{first} {other}");
+}
+
+#[test]
+fn a_large_character_keeps_room_in_a_cell_narrowed_by_an_indent() {
+    let row = "<td><ul><li>あ</li></ul></td>".repeat(10);
+    let css = "td{font-size:32px;padding:1px} ul{margin:0;padding:0;list-style:none} \
+               li{text-indent:400px}";
+    let glyphs = lay(&table(&format!("<tr>{row}</tr>")), css, false);
+    // 空きが広すぎると、字下げだけの行ができ、字は字下げの無い次の行へ移る。
+    let first = find(&glyphs, 'あ').0;
+    assert!(first > 40.0 + 5.0, "{first}");
+    let last = glyphs.iter().map(|g| g.2).fold(0.0, f32::max);
+    assert!(last + 32.0 <= 560.5, "{last}");
+}
+
+#[test]
+fn a_justified_line_with_a_margin_in_a_right_to_left_cell_reaches_its_end() {
+    let body =
+        table("<tr><td class=\"n\"><ul><li>かきくけこさしすせそたちつてと</li></ul></td></tr>");
+    let end = |right: u32| {
+        let css = format!(
+            "html{{direction:rtl}} table{{table-layout:fixed}} td.n{{width:{}px;padding:0}} \
+             ul{{margin:0 {right}px 0 0;padding:0;list-style:none}} li{{text-align:justify}}",
+            216 + right
+        );
+        let glyphs = lay(&body, &css, false);
+        let first = find(&glyphs, 'か');
+        glyphs
+            .iter()
+            .filter(|g| (g.3 - first.1).abs() < 8.0)
+            .map(|g| g.2 - first.0)
+            .fold(0.0, f32::max)
+    };
+    let (flush, indented) = (end(0), end(40));
+    assert!(flush > 11.0 * 16.0 + 4.0, "{flush} {indented}");
+    assert!((flush - indented).abs() < 0.5, "{flush} {indented}");
+}
+
+#[test]
+fn a_default_list_margin_in_a_right_to_left_cell_is_on_the_right() {
+    let body =
+        table("<tr><td><ul><li>あ</li></ul></td></tr><tr><td>かきくけこさしすせそ</td></tr>");
+    let at = |css: &str| {
+        let css = format!("html{{direction:rtl}} ul{{list-style:none}} {css}");
+        find(&lay(&body, &css, false), 'あ').0
+    };
+    let (plain, default) = (at("ul{margin:0;padding:0}"), at(""));
+    assert!(plain - default > 8.0, "{plain} {default}");
+}
+
+#[test]
+fn a_warichu_and_a_formula_on_its_own_line_keep_the_margin_of_a_right_to_left_cell() {
+    let formula = "<math display=\"block\" xmlns=\"http://www.w3.org/1998/Math/MathML\">\
+                   <mn>1</mn><mo>+</mo><mn>2</mn></math>";
+    let body = table(&format!(
+        "<tr><td><ul><li><span class=\"warichu\">上下</span>{formula}</li></ul></td></tr>\
+         <tr><td>かきくけこさしすせそ</td></tr>"
+    ));
+    let at = |right: u32| {
+        let css =
+            format!("html{{direction:rtl}} ul{{margin:0 {right}px 0 0;padding:0;list-style:none}}");
+        let glyphs = lay(&body, &css, false);
+        (find(&glyphs, '上').0, find(&glyphs, '2').0)
+    };
+    let (flush, indented) = (at(0), at(40));
+    assert!(
+        (flush.0 - indented.0 - 40.0).abs() < 1.0,
+        "{flush:?} {indented:?}"
+    );
+    // 中央に置く式は、空けた長さの半分だけ動く。
+    assert!(
+        (flush.1 - indented.1 - 20.0).abs() < 1.0,
+        "{flush:?} {indented:?}"
+    );
+}
+
+#[test]
+fn a_formula_in_a_right_to_left_cell_widens_its_column_by_the_margin() {
+    let formula = "<math xmlns=\"http://www.w3.org/1998/Math/MathML\">\
+                   <msqrt><mn>123456</mn></msqrt></math>";
+    let long = "<td>かきくけこさしすせそたちつてと</td>".repeat(12);
+    let body = table(&format!(
+        "<tr><td><ul><li>{formula}</li></ul></td>{long}</tr>"
+    ));
+    let size = |right: u32| {
+        let css =
+            format!("html{{direction:rtl}} ul{{margin:0 {right}px 0 0;padding:0;list-style:none}}");
+        let book = book(&body, &css, false);
+        let settings = LayoutSettings {
+            page_width: 600.0,
+            page_height: 600.0,
+            margin: Some(40.0),
+            ..LayoutSettings::default()
+        };
+        let pages = Engine::new()
+            .session(book)
+            .unwrap()
+            .layout(&settings)
+            .unwrap()
+            .pages;
+        pages[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Glyph(g) if g.ch == '1' => Some(g.font_size),
+                _ => None,
+            })
+            .expect("字がある")
+    };
+    assert_eq!(size(0), size(40));
+}
+
+#[test]
+fn a_marker_before_an_image_does_not_glue_the_text_after_the_image() {
+    let body =
+        table("<tr><td class=\"n\"><ul><li><img src=\"a.png\"/>あ</li></ul></td><td>か</td></tr>");
+    let css = "table{table-layout:fixed;background:#eee} td.n{width:48px} ul{margin:0;padding:0}";
+    let found = pages(&body, css, false, (16, 16));
+    let (image, across) = image_and_glyphs(&found[0], false);
+    assert!(image.0 < across('・') + 8.0, "{image:?} {}", across('・'));
+    assert!(across('あ') > across('・') + 8.0);
+}
