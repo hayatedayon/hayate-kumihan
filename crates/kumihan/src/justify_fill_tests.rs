@@ -27,7 +27,10 @@ fn page(body: &str, css: &str, vertical: bool) -> crate::Page {
         font_size: 20.0,
         ..LayoutSettings::default()
     };
-    Engine::new()
+    // 幅がシステムの字体で変わらないように、同梱の字体だけで組む。
+    Engine::builder()
+        .system_fonts(false)
+        .build()
         .session(book)
         .unwrap()
         .layout(&settings)

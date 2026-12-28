@@ -4894,14 +4894,15 @@ mod layout_tests {
     /// 行の長さを変えながら組み、行が切れるのは空白のところだけであることを確かめる。
     /// 字の幅（システムのフォントの有無）に頼らず、行の先頭の 1 つ前の字が空白かだけを見る。
     fn assert_breaks_only_at_spaces(text: &str) {
-        // 行より長い語は字の間で分けるので、どの語も入る長さから調べる。
+        // 行より長い語は字の間で分けるので、どの語も入る長さから調べる。字の幅はシステムの字体で
+        // 変わるので、1 字を 24 px の字の大きさより広く見る。
         let longest = text
             .split(' ')
             .map(|word| word.chars().count())
             .max()
             .unwrap_or(0);
         let mut broke = 0;
-        for len in (120.max(longest * 16)..=640).step_by(8) {
+        for len in (120.max(longest * 28)..=640).step_by(8) {
             let lines = paragraph_lines(text, len as f32, false);
             for line in lines.iter().skip(1) {
                 let before = char_before_line(text, line);
@@ -4915,7 +4916,7 @@ mod layout_tests {
             }
         }
         assert!(
-            broke > 20,
+            broke > 10,
             "the widths must make lines break ({broke} breaks)"
         );
     }
@@ -6535,7 +6536,7 @@ mod layout_tests {
         // Fraction stacks numerator above denominator with a
         // rule; superscript shrinks and rises. Plain text keeps
         // the flattened form.
-        let engine = Engine::new();
+        let engine = Engine::builder().system_fonts(false).build();
         let book = book(
             vec![
                 r#"<html><body><p>式 <math><mfrac><mi>a</mi><mi>b</mi></mfrac><mo>+</mo><msup><mi>x</mi><mn>2</mn></msup><mo>+</mo><msqrt><mi>y</mi></msqrt></math> 終</p></body></html>"#,
@@ -9637,7 +9638,10 @@ mod coverage_tests {
             .unwrap()
             .layout(&LayoutSettings::default())
             .unwrap();
-        assert!(laid.warnings.is_empty(), "{:?}", laid.warnings);
+        // 引用符の字形がシステムの字体に無い知らせは、ここでは見ない。
+        let other = |w: &&LayoutWarning| w.kind != LayoutWarningKind::GlyphsMissing;
+        let warnings: Vec<_> = laid.warnings.iter().filter(other).collect();
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert!(!laid.pages.is_empty());
     }
 
