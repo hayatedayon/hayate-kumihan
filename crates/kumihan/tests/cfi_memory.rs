@@ -47,7 +47,7 @@ fn book(chapters: usize) -> Book {
 fn allocations(book: &Book) -> usize {
     let position = BookPosition::new(book.chapters().len() - 1, CharOffset::new(2));
     let before = ALLOCATIONS.load(Ordering::Relaxed);
-    let cfi = book.cfi_for_position(position).expect("a CFI");
+    let cfi = book.cfi_for_position(position).unwrap().expect("a CFI");
     assert_eq!(book.resolve_cfi(&cfi).expect("the position"), position);
     ALLOCATIONS.load(Ordering::Relaxed) - before
 }

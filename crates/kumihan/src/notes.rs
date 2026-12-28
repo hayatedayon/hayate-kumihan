@@ -13,8 +13,8 @@ use crate::contents::chapter_indexes;
 #[cfg(test)]
 use crate::contents::count_work;
 use crate::html::{
-    is_blank_line_block, is_rule_mark, parse_chapter_without_relations, Block, ElemId, ElemTable,
-    Inline, InlineContext, ParsedChapter, Piece,
+    is_blank_line_block, is_rule_mark, Block, ElemId, ElemTable, Inline, InlineContext,
+    ParsedChapter, Piece,
 };
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -714,15 +714,23 @@ impl ChapterBlocks {
 /// All note bodies in the book, in document order. Includes
 /// notes in non-linear chapters (the usual home of endnotes)
 /// and `noteref` targets that carry no note `epub:type`.
-pub fn footnotes(book: &Book) -> Vec<Footnote> {
-    crate::book::guarded_default(|| {
-        let parsed: Vec<ParsedChapter> = book
-            .chapters
-            .iter()
-            .map(|c| parse_chapter_without_relations(&c.xhtml, &c.href))
-            .collect();
-        collect_footnotes(book, &parsed).0
+///
+/// # Errors
+///
+/// When a chapter cannot be read; [`Error::chapter_index`](crate::Error::chapter_index)
+/// says which.
+pub fn footnotes(book: &Book) -> crate::Result<Vec<Footnote>> {
+    crate::book::guard(|| {
+        let parsed = read_chapters(book)?;
+        Ok(collect_footnotes(book, &parsed).0)
     })
+}
+
+/// 全部の章を解析する。
+fn read_chapters(book: &Book) -> crate::Result<Vec<ParsedChapter>> {
+    (0..book.chapters.len())
+        .map(|index| crate::contents::read_chapter(book, index))
+        .collect()
 }
 
 /// 本の注の一覧と、字の無い注の要素の (章, id)。
@@ -944,13 +952,14 @@ fn resolve_target(
 /// attached, in document order. A reference is an inline with
 /// `epub:type="noteref"`; plain links to a note body are also
 /// reported (books that omit the type on the reference).
-pub fn note_references(book: &Book) -> Vec<NoteReference> {
-    crate::book::guarded_default(|| {
-        let parsed: Vec<ParsedChapter> = book
-            .chapters
-            .iter()
-            .map(|c| parse_chapter_without_relations(&c.xhtml, &c.href))
-            .collect();
+///
+/// # Errors
+///
+/// When a chapter cannot be read; [`Error::chapter_index`](crate::Error::chapter_index)
+/// says which.
+pub fn note_references(book: &Book) -> crate::Result<Vec<NoteReference>> {
+    crate::book::guard(|| {
+        let parsed = read_chapters(book)?;
         let (notes, textless) = collect_footnotes(book, &parsed);
         let mut refs = raw_references(book, &parsed);
         let chapters = chapter_indexes(book);
@@ -1004,7 +1013,8 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
             }
         }
         refs.sort_by_key(|r| (r.range.chapter_index(), r.range.range().start()));
-        refs.into_iter()
+        Ok(refs
+            .into_iter()
             .map(|reference| {
                 let note = match (reference.target_chapter, reference.target_offset) {
                     (Some(tc), Some(to)) => lookup
@@ -1014,26 +1024,29 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
                 };
                 reference.into_reference(note)
             })
-            .collect()
+            .collect())
     })
 }
 
 /// The note body a link points at, for popup display when the
 /// host activates a [`crate::LinkArea`]. `href` is the resolved
-/// target as carried on the link rectangle.
-pub fn footnote_for_href(book: &Book, href: &str) -> Option<Footnote> {
-    crate::book::guarded_default(|| {
-        let parsed: Vec<ParsedChapter> = book
-            .chapters
-            .iter()
-            .map(|c| parse_chapter_without_relations(&c.xhtml, &c.href))
-            .collect();
+/// target as carried on the link rectangle. `None` when no note is there.
+///
+/// # Errors
+///
+/// When a chapter cannot be read; [`Error::chapter_index`](crate::Error::chapter_index)
+/// says which.
+pub fn footnote_for_href(book: &Book, href: &str) -> crate::Result<Option<Footnote>> {
+    crate::book::guard(|| {
+        let parsed = read_chapters(book)?;
         let chapters = chapter_indexes(book);
         let (target_chapter, target_offset) = resolve_target(&chapters, &parsed, href);
-        let (tc, to) = (target_chapter?, target_offset?);
+        let (Some(tc), Some(to)) = (target_chapter, target_offset) else {
+            return Ok(None);
+        };
         let (notes, textless) = collect_footnotes(book, &parsed);
-        let index = NoteLookup::new(&parsed, &notes, &textless).find(tc, to.get(), href)?;
-        notes.get(index).cloned()
+        let index = NoteLookup::new(&parsed, &notes, &textless).find(tc, to.get(), href);
+        Ok(index.and_then(|index| notes.get(index).cloned()))
     })
 }
 
@@ -1114,15 +1127,17 @@ mod tests {
             <aside epub:type="footnote" id="fn1"><p>※1　競りの声は独特の節回しだ。</p></aside>
             </body></html>"##,
         ]);
-        let refs = note_references(&book);
+        let refs = note_references(&book).unwrap();
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].label, "※1");
         let note = refs[0].note.as_ref().expect("note attached");
         assert_eq!(note.kind, NoteKind::Footnote);
         assert_eq!(note.id.as_deref(), Some("fn1"));
         assert_eq!(note.text, "※1　競りの声は独特の節回しだ。");
-        assert_eq!(footnotes(&book).len(), 1);
-        let by_href = footnote_for_href(&book, "OEBPS/chap1.xhtml#fn1").expect("popup");
+        assert_eq!(footnotes(&book).unwrap().len(), 1);
+        let by_href = footnote_for_href(&book, "OEBPS/chap1.xhtml#fn1")
+            .unwrap()
+            .expect("popup");
         assert_eq!(by_href.text, note.text);
     }
 
@@ -1136,7 +1151,7 @@ mod tests {
             <p>次の段落。</p>
             </body></html>"##,
         ]);
-        let refs = note_references(&book);
+        let refs = note_references(&book).unwrap();
         assert_eq!(refs.len(), 1);
         let note = refs[0].note.as_ref().expect("note attached");
         assert_eq!(note.text, "※1　競りの声は独特だ。");
@@ -1154,7 +1169,7 @@ mod tests {
             <h2 id="sec1">節</h2>
             </body></html>"##,
         ]);
-        let refs = note_references(&book);
+        let refs = note_references(&book).unwrap();
         assert_eq!(refs.len(), 1, "{refs:?}");
         assert_eq!(refs[0].label, "*1");
         let note = refs[0].note.as_ref().expect("note attached");
@@ -1171,7 +1186,7 @@ mod tests {
             <section epub:type="endnotes"><aside epub:type="endnote" id="en1"><p>1　巻末注の本文。</p><p>二段落目。</p></aside></section>
             </body></html>"##,
         ]);
-        let refs = note_references(&book);
+        let refs = note_references(&book).unwrap();
         assert_eq!(refs.len(), 2, "noteref plus plain link: {refs:?}");
         for reference in &refs {
             let note = reference.note.as_ref().expect("note attached");
@@ -1185,9 +1200,11 @@ mod tests {
     #[test]
     fn no_notes_no_references() {
         let book = book(vec!["<html><body><p>注のない本文。</p></body></html>"]);
-        assert!(footnotes(&book).is_empty());
-        assert!(note_references(&book).is_empty());
-        assert!(footnote_for_href(&book, "OEBPS/chap1.xhtml#x").is_none());
+        assert!(footnotes(&book).unwrap().is_empty());
+        assert!(note_references(&book).unwrap().is_empty());
+        assert!(footnote_for_href(&book, "OEBPS/chap1.xhtml#x")
+            .unwrap()
+            .is_none());
     }
     /// 空白だけの段落のリンクは、次の段落の頭の注の参照と始まりが同じでも残る。
     #[test]
@@ -1198,7 +1215,7 @@ mod tests {
 <aside epub:type="footnote" id="n1"><p>注の本文。</p></aside>
 </body></html>"##,
         ]);
-        let refs = note_references(&book);
+        let refs = note_references(&book).unwrap();
         let ranges: Vec<_> = refs
             .iter()
             .map(|r| (r.range.range().start().get(), r.range.range().end().get()))

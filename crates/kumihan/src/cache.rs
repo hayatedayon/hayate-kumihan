@@ -686,6 +686,9 @@ impl PaginationCache {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// Not a `Result`: a chapter that cannot be read gets a key of its own, so
+    /// that the cache never matches pages laid out while it could be read.
     pub fn builder(
         book: &Book,
         settings: &LayoutSettings,
@@ -845,10 +848,11 @@ impl PaginationCache {
     /// Labels for the pages, the same as
     /// [`reading::page_labels`] gives for the pages
     /// these boundaries were made from. `book` is the book of the cache.
+    ///
+    /// Not a `Result`: it labels pages that are already laid out and reads no
+    /// chapter.
     pub fn page_labels(&self, book: &Book) -> Vec<PageLabel> {
-        crate::book::guarded_default(|| {
-            reading::labels_of(book, self.pages.iter().map(CachedPage::bounds))
-        })
+        reading::labels_of(book, self.pages.iter().map(CachedPage::bounds))
     }
 
     /// Serialise to the line-based cache format.

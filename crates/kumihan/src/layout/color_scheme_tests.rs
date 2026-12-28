@@ -422,7 +422,7 @@ fn the_image_list_takes_the_img_of_a_picture_with_media() {
     }
     .into_test_book();
     book.insert_image("a.svg", Vec::new());
-    let images = crate::contents::book_images(&book);
+    let images = crate::contents::book_images(&book).unwrap();
     assert_eq!(images.len(), 1);
     assert_eq!(
         images[0].source,

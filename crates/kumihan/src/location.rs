@@ -321,8 +321,13 @@ impl BookRange {
     /// chapter. A range that crosses chapters reads every chapter but the
     /// last to learn its length; a start past the end of its chapter stops at
     /// that end, while the last end offset is kept as written.
-    pub fn chapter_ranges(&self, book: &Book) -> Vec<ChapterRange> {
-        crate::book::guarded_default(|| {
+    ///
+    /// # Errors
+    ///
+    /// When a chapter whose length is needed cannot be read;
+    /// [`Error::chapter_index`](crate::Error::chapter_index) says which.
+    pub fn chapter_ranges(&self, book: &Book) -> crate::Result<Vec<ChapterRange>> {
+        crate::book::guard(|| {
             let (start, end) = (self.start, self.end);
             let last = end.chapter_index.min(book.chapters.len().saturating_sub(1));
             let mut out = Vec::new();
@@ -340,14 +345,14 @@ impl BookRange {
                 } else {
                     #[cfg(test)]
                     count_chapter_read();
-                    let length = CharOffset::new(book.chapter_chars(chapter_index));
+                    let length = CharOffset::new(book.chapter_chars(chapter_index)?);
                     (from.min(length), length)
                 };
                 if from < to {
                     out.push(ChapterRange::new(chapter_index, TextRange::new(from, to)));
                 }
             }
-            out
+            Ok(out)
         })
     }
 }

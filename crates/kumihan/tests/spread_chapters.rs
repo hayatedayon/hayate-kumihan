@@ -434,7 +434,9 @@ fn images_of_picture_pages_answer_with_the_chapter_of_their_own_page() {
         &spreads[0],
         2.0 * PAGE_W,
         PAGE_H,
-    );
+    )
+    .unwrap()
+    .page;
     assert_eq!(image_chapters(&page), [0, 1]);
     assert_eq!(image_chapters(&typeset(false, bytes)), [0, 1]);
 }

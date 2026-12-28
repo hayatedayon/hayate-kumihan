@@ -233,7 +233,11 @@ impl BookPosition {
 /// chapters do not count toward the book total; use
 /// [`reading_progress_with`] with [`NonLinear::InFlow`] to count
 /// them.
-pub fn reading_progress(book: &Book, position: BookPosition) -> ReadingProgress {
+///
+/// # Errors
+///
+/// As [`reading_progress_with`].
+pub fn reading_progress(book: &Book, position: BookPosition) -> crate::Result<ReadingProgress> {
     reading_progress_with(book, position, NonLinear::OutOfFlow)
 }
 
@@ -244,50 +248,57 @@ pub fn reading_progress(book: &Book, position: BookPosition) -> ReadingProgress 
 /// same chapters. With [`NonLinear::InFlow`] every chapter counts
 /// toward the totals, and a position inside a non-linear chapter
 /// adds its offset to `chars_before` like any other.
+///
+/// # Errors
+///
+/// When a chapter that has to be counted cannot be read;
+/// [`Error::chapter_index`](crate::Error::chapter_index) says which.
 pub fn reading_progress_with(
     book: &Book,
     position: BookPosition,
     non_linear: NonLinear,
-) -> ReadingProgress {
-    let (chapter_index, char_offset) = (position.chapter_index, position.char_offset);
-    let chapter_len = book.chapter_chars(chapter_index);
-    let char_offset = char_offset.min(CharOffset::new(chapter_len));
-    let mut chars_before = 0usize;
-    let mut total_chars = 0usize;
-    for (i, chapter) in book.chapters.iter().enumerate() {
-        if !non_linear.includes_linear(chapter.linear) {
-            continue;
+) -> crate::Result<ReadingProgress> {
+    crate::book::guard(|| {
+        let (chapter_index, char_offset) = (position.chapter_index, position.char_offset);
+        let chapter_len = book.chapter_chars(chapter_index)?;
+        let char_offset = char_offset.min(CharOffset::new(chapter_len));
+        let mut chars_before = 0usize;
+        let mut total_chars = 0usize;
+        for (i, chapter) in book.chapters.iter().enumerate() {
+            if !non_linear.includes_linear(chapter.linear) {
+                continue;
+            }
+            let len = book.chapter_chars(i)?;
+            total_chars += len;
+            if i < chapter_index {
+                chars_before += len;
+            }
         }
-        let len = book.chapter_chars(i);
-        total_chars += len;
-        if i < chapter_index {
-            chars_before += len;
+        let current_linear = book
+            .chapters
+            .get(chapter_index)
+            .map(|c| non_linear.includes_linear(c.linear))
+            .unwrap_or(false);
+        if current_linear {
+            chars_before += char_offset.get();
         }
-    }
-    let current_linear = book
-        .chapters
-        .get(chapter_index)
-        .map(|c| non_linear.includes_linear(c.linear))
-        .unwrap_or(false);
-    if current_linear {
-        chars_before += char_offset.get();
-    }
-    ReadingProgress {
-        position: BookPosition::new(chapter_index, char_offset),
-        chapter_fraction: if chapter_len > 0 {
-            char_offset.get() as f32 / chapter_len as f32
-        } else {
-            0.0
-        },
-        book_fraction: if total_chars > 0 {
-            chars_before as f32 / total_chars as f32
-        } else {
-            0.0
-        },
-        chars_before,
-        total_chars,
-        remaining_chars: total_chars.saturating_sub(chars_before),
-    }
+        Ok(ReadingProgress {
+            position: BookPosition::new(chapter_index, char_offset),
+            chapter_fraction: if chapter_len > 0 {
+                char_offset.get() as f32 / chapter_len as f32
+            } else {
+                0.0
+            },
+            book_fraction: if total_chars > 0 {
+                chars_before as f32 / total_chars as f32
+            } else {
+                0.0
+            },
+            chars_before,
+            total_chars,
+            remaining_chars: total_chars.saturating_sub(chars_before),
+        })
+    })
 }
 
 // ---------------------------------------------------------------- page labels
@@ -321,8 +332,11 @@ pub struct PageLabel {
 /// Labels for `pages`: print page numbers from the book's
 /// page-list where declared (numeric labels increment across
 /// unlisted pages), sequential numbers elsewhere.
+///
+/// Not a `Result`: it labels pages that are already laid out and reads no
+/// chapter.
 pub fn page_labels(book: &Book, pages: &[Page]) -> Vec<PageLabel> {
-    crate::book::guarded_default(|| labels_of(book, pages.iter().map(PageBounds::of)))
+    labels_of(book, pages.iter().map(PageBounds::of))
 }
 
 /// [`page_labels`] の中身。ページは境の並びで受け取る。ページ割りの記録からも引く。
@@ -420,17 +434,23 @@ pub struct DictionaryContext {
 /// Context around a selection in one chapter,
 /// `context_chars` on each side, clamped to the
 /// chapter. A caret (empty selection) returns the surrounding
-/// text with an empty `selected`.
+/// text with an empty `selected`. `None` when the book has no such chapter.
+///
+/// # Errors
+///
+/// When the chapter cannot be read.
 pub fn dictionary_context(
     book: &Book,
     selection: ChapterRange,
     context_chars: usize,
-) -> Option<DictionaryContext> {
-    crate::book::guarded_default(|| {
+) -> crate::Result<Option<DictionaryContext>> {
+    crate::book::guard(|| {
         let chapter_index = selection.chapter_index();
         let range = selection.range();
         let (char_start, char_end) = (range.start(), range.end());
-        let text = book.cached_text(chapter_index, Admit::Evict).ok()??;
+        let Some(text) = book.cached_text(chapter_index, Admit::Evict)? else {
+            return Ok(None);
+        };
         let [(_, lo), (_, hi)] = char_cuts(
             &text,
             [
@@ -451,7 +471,7 @@ pub fn dictionary_context(
         let selected = text[selection_start.0..selection_end.0].to_string();
         let before = text[from.0..selection_start.0].to_string();
         let after = text[selection_end.0..to.0].to_string();
-        Some(DictionaryContext {
+        Ok(Some(DictionaryContext {
             selection: ChapterRange::new(
                 chapter_index,
                 TextRange::new(CharOffset::new(lo), CharOffset::new(hi)),
@@ -461,7 +481,7 @@ pub fn dictionary_context(
             selected,
             before,
             after,
-        })
+        }))
     })
 }
 
@@ -512,25 +532,26 @@ pub(crate) fn is_weak_heading_label(label: &str) -> bool {
 /// contents label, with its parent prepended when the label
 /// only numbers the section (`上 › 五`), capped like the
 /// host's bookmark labels.
+///
+/// Not a `Result`: it only looks up the table of contents positions resolved
+/// when the book was opened.
 pub fn bookmark_heading(book: &Book, position: BookPosition) -> Option<String> {
-    crate::book::guarded_default(|| {
-        let path = crate::contents::toc_path_at(book, position);
-        let label = path.last()?.label.trim().to_string();
-        if label.is_empty() {
-            return None;
-        }
-        let heading = if is_weak_heading_label(&label) && path.len() >= 2 {
-            let parent = path[path.len() - 2].label.trim();
-            if parent.is_empty() {
-                label
-            } else {
-                format!("{parent} › {label}")
-            }
-        } else {
+    let path = crate::contents::toc_path_at(book, position);
+    let label = path.last()?.label.trim().to_string();
+    if label.is_empty() {
+        return None;
+    }
+    let heading = if is_weak_heading_label(&label) && path.len() >= 2 {
+        let parent = path[path.len() - 2].label.trim();
+        if parent.is_empty() {
             label
-        };
-        Some(heading.chars().take(48).collect())
-    })
+        } else {
+            format!("{parent} › {label}")
+        }
+    } else {
+        label
+    };
+    Some(heading.chars().take(48).collect())
 }
 
 // ---------------------------------------------------------------- pane geometry
@@ -664,7 +685,7 @@ mod tests {
         let book = book_with_chapters(&["あいうえお", "かきくけこさしすせそ"]);
         let pages = vec![page(0, 0, 5), page(1, 0, 5), page(1, 5, 10)];
         let at = BookPosition::new(1, CharOffset::new(5));
-        let progress = reading_progress(&book, at);
+        let progress = reading_progress(&book, at).unwrap();
         assert_eq!(progress.total_chars, 15);
         assert_eq!(progress.chars_before, 10);
         assert_eq!(progress.remaining_chars, 5);
@@ -698,16 +719,16 @@ mod tests {
         book.chapters[1].linear = false;
         let at = |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset));
         for position in (0..5).map(|i| at(0, i)).chain((0..=10).map(|i| at(2, i))) {
-            let fraction = reading_progress(&book, position).book_fraction;
-            assert_eq!(book.position_at_fraction(fraction), position);
+            let fraction = reading_progress(&book, position).unwrap().book_fraction;
+            assert_eq!(book.position_at_fraction(fraction).unwrap(), position);
         }
         for low in [0.0, -1.0, f32::NAN, f32::NEG_INFINITY] {
-            assert_eq!(book.position_at_fraction(low), at(0, 0));
+            assert_eq!(book.position_at_fraction(low).unwrap(), at(0, 0));
         }
         for high in [1.0, 2.0, f32::INFINITY] {
-            assert_eq!(book.position_at_fraction(high), at(2, 10));
+            assert_eq!(book.position_at_fraction(high).unwrap(), at(2, 10));
         }
-        assert_eq!(Book::default().position_at_fraction(0.5), at(0, 0));
+        assert_eq!(Book::default().position_at_fraction(0.5).unwrap(), at(0, 0));
     }
 
     /// The labels as they were worked out one page at a time: the list of
@@ -845,6 +866,7 @@ mod tests {
             ChapterRange::new(0, TextRange::new(CharOffset::new(4), CharOffset::new(6))),
             3,
         )
+        .unwrap()
         .expect("context");
         assert_eq!(ctx.selected, "窓辺");
         assert_eq!(ctx.before, "の光が");
@@ -855,6 +877,7 @@ mod tests {
             ChapterRange::new(0, TextRange::new(CharOffset::new(0), CharOffset::new(0))),
             2,
         )
+        .unwrap()
         .expect("caret");
         assert_eq!(caret.selected, "");
         assert_eq!(caret.after, "朝の");
@@ -863,6 +886,7 @@ mod tests {
             ChapterRange::new(9, TextRange::new(CharOffset::new(0), CharOffset::new(1))),
             2
         )
+        .unwrap()
         .is_none());
     }
 
@@ -874,6 +898,7 @@ mod tests {
             ChapterRange::new(0, TextRange::new(CharOffset::new(1), CharOffset::new(2))),
             usize::MAX,
         )
+        .unwrap()
         .expect("context");
         assert_eq!(ctx.context_text, "朝の光");
         assert_eq!(ctx.context.start(), CharOffset::new(0));
@@ -886,6 +911,7 @@ mod tests {
             ),
             5,
         )
+        .unwrap()
         .expect("context");
         assert_eq!(far.selected, "");
         assert_eq!(far.context_text, "朝の光");
@@ -951,19 +977,21 @@ mod tests {
         let counted = || crate::book::CHAPTERS_COUNTED.with(std::cell::Cell::get);
         let before = counted();
         for step in 0..=10 {
-            let at = book.position_at_fraction(step as f32 / 10.0);
-            reading_progress(&book, at);
+            let at = book.position_at_fraction(step as f32 / 10.0).unwrap();
+            reading_progress(&book, at).unwrap();
         }
         assert_eq!(counted() - before, 3);
         // 本文を差し替えた章は数え直す。
         book.chapters[1].xhtml = book.chapters[0].xhtml.clone();
         assert_eq!(
-            book.position_at_fraction(0.5),
+            book.position_at_fraction(0.5).unwrap(),
             BookPosition::new(1, CharOffset::new(0))
         );
         assert_eq!(counted() - before, 4);
         assert_eq!(
-            reading_progress(&book, BookPosition::new(0, CharOffset::new(0))).total_chars,
+            reading_progress(&book, BookPosition::new(0, CharOffset::new(0)))
+                .unwrap()
+                .total_chars,
             10
         );
     }
@@ -974,12 +1002,20 @@ mod tests {
         book.chapters[3].linear = false;
         let at = |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset));
         for end in [at(0, 5), at(1, 0), at(2, 0)] {
-            let fraction = reading_progress(&book, end).book_fraction;
-            assert_eq!(book.position_at_fraction(fraction), at(2, 0), "{end:?}");
+            let fraction = reading_progress(&book, end).unwrap().book_fraction;
+            assert_eq!(
+                book.position_at_fraction(fraction).unwrap(),
+                at(2, 0),
+                "{end:?}"
+            );
         }
         for position in [at(2, 3), at(3, 0), at(3, 1)] {
-            let fraction = reading_progress_with(&book, position, NonLinear::InFlow).book_fraction;
-            let found = book.position_at_fraction_with(fraction, NonLinear::InFlow);
+            let fraction = reading_progress_with(&book, position, NonLinear::InFlow)
+                .unwrap()
+                .book_fraction;
+            let found = book
+                .position_at_fraction_with(fraction, NonLinear::InFlow)
+                .unwrap();
             // 章の終わりは、後に章があれば次の章の頭になる。
             assert_eq!(found, position, "{position:?}");
         }

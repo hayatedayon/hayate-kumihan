@@ -1938,15 +1938,8 @@ impl BookSession {
             viewport_height,
             true,
             settings.color_scheme,
-        );
-        if let Some(error) = reads.retry {
-            return Err(error);
-        }
-        let mut warnings = Vec::new();
-        if reads.broken {
-            warnings.push(resource_warning(page.chapter_index));
-        }
-        warnings.extend(image_warnings(page.chapter_index, &reads.unreadable_images));
+        )?;
+        let mut warnings = sheet_warnings(page.chapter_index, reads)?;
         let texts: Vec<_> = spread
             .placements
             .iter()
@@ -1969,12 +1962,18 @@ impl BookSession {
         if let Some(&(_, _, first)) = texts.first() {
             if texts.iter().all(|&(_, _, chapter)| chapter == first) {
                 // 字数は本が章ごとに 1 度だけ数えて覚える。ページを出すたびに章を解析しない。
-                let chars = book.chapter_chars(first);
-                let range = ChapterRange::new(
-                    first,
-                    TextRange::new(CharOffset::new(0), CharOffset::new(chars)),
-                );
-                page = page.with_range(range);
+                match book.chapter_chars(first) {
+                    Ok(chars) => {
+                        let range = ChapterRange::new(
+                            first,
+                            TextRange::new(CharOffset::new(0), CharOffset::new(chars)),
+                        );
+                        page = page.with_range(range);
+                    }
+                    Err(error) if crate::book::is_retryable_read(&error) => return Err(error),
+                    // 中身の壊れた章は、範囲を空のままにして知らせる。
+                    Err(_) => warnings.push(resource_warning(first)),
+                }
             }
         }
         // 章の違うページを合わせるときは、字ごとにどのページのものかを控える。
@@ -2304,6 +2303,23 @@ fn chapter_out_of_range(chapter_index: usize, chapters: usize) -> Error {
         ErrorKind::InvalidInput,
         format!("chapter index {chapter_index} is out of range (the book has {chapters} chapters)"),
     )
+}
+
+/// 固定レイアウトのページを作るときに読めなかった物。読み直せば読める失敗はエラーに、
+/// ほかは知らせにする。
+pub(crate) fn sheet_warnings(
+    chapter_index: usize,
+    reads: book::ReadNotes,
+) -> Result<Vec<LayoutWarning>> {
+    if let Some(error) = reads.retry {
+        return Err(error);
+    }
+    let mut warnings = Vec::new();
+    if reads.broken {
+        warnings.push(resource_warning(chapter_index));
+    }
+    warnings.extend(image_warnings(chapter_index, &reads.unreadable_images));
+    Ok(warnings)
 }
 
 /// 画像にできなかったものの知らせ。
@@ -5869,6 +5885,7 @@ mod tests {
         ] {
             let book = book_with_resources(name, html, "");
             let sources: Vec<_> = crate::contents::book_images(&book)
+                .unwrap()
                 .into_iter()
                 .map(|image| image.source)
                 .collect();
@@ -5901,8 +5918,9 @@ mod tests {
             "",
         );
         let found: Vec<_> = crate::contents::book_images(&book)
+            .unwrap()
             .iter()
-            .map(|image| image.bytes(&book).map(|bytes| bytes.to_vec()))
+            .map(|image| image.bytes(&book).unwrap().map(|bytes| bytes.to_vec()))
             .collect();
         assert_eq!(found.len(), 4, "{found:?}");
         assert_eq!(found[0].as_deref(), Some(&b"GIF89a\0"[..]));
@@ -5963,6 +5981,7 @@ mod tests {
             book.images.insert(file.to_string(), png);
             book.chapters[0].href = chapter.to_string();
             let sources: Vec<_> = crate::contents::book_images(&book)
+                .unwrap()
                 .into_iter()
                 .map(|image| image.source)
                 .collect();

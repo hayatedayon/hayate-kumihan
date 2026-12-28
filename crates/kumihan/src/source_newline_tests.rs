@@ -212,7 +212,7 @@ fn every_position_comes_back_from_its_cfi() {
     let length = chapter_plain_text(&book.chapters[0]).chars().count();
     for offset in 0..length {
         let position = BookPosition::new(0, CharOffset::new(offset));
-        let cfi = book.cfi_for_position(position).unwrap();
+        let cfi = book.cfi_for_position(position).unwrap().unwrap();
         assert_eq!(book.resolve_cfi(&cfi).unwrap(), position, "{cfi}");
     }
 }
@@ -233,10 +233,10 @@ fn every_cfi_writer_comes_back_to_the_same_positions() {
     let offset_of = |cfi: &str| book.resolve_cfi(cfi).unwrap().char_offset.get();
     for offset in 0..=length {
         for cfi in [
-            chapter.cfi_for(at(offset)),
-            chapter.cfi_with_text(at(offset), 16),
-            chapter.cfi_with_text(at(offset), 0),
-            book.cfi_for_position(here(offset)),
+            chapter.cfi_for(at(offset)).unwrap(),
+            chapter.cfi_with_text(at(offset), 16).unwrap(),
+            chapter.cfi_with_text(at(offset), 0).unwrap(),
+            book.cfi_for_position(here(offset)).unwrap(),
         ] {
             let cfi = cfi.unwrap();
             assert_eq!(offset_of(&cfi), offset, "{cfi}");
@@ -248,11 +248,11 @@ fn every_cfi_writer_comes_back_to_the_same_positions() {
             let in_book = BookRange::new(here(start), here(end));
             let in_chapter = ChapterRange::new(0, range);
             for cfi in [
-                chapter.cfi_for_range(range),
-                chapter.cfi_for_range_with_text(range, 16),
-                chapter.cfi_for_range_with_text(range, 0),
-                book.cfi_for_range(in_book),
-                book.cfi_for_chapter_range(in_chapter),
+                chapter.cfi_for_range(range).unwrap(),
+                chapter.cfi_for_range_with_text(range, 16).unwrap(),
+                chapter.cfi_for_range_with_text(range, 0).unwrap(),
+                book.cfi_for_range(in_book).unwrap(),
+                book.cfi_for_chapter_range(in_chapter).unwrap(),
             ] {
                 let cfi = cfi.unwrap();
                 let got = book.resolve_cfi_range(&cfi).unwrap();
@@ -270,7 +270,7 @@ fn only_a_counted_break_carries_the_parameter() {
     let book = book("<p>hello\nworld</p>", false);
     let chapter = book.chapter_cfi(0).unwrap();
     let written: Vec<String> = [4, 5, 6]
-        .map(|o| chapter.cfi_for(CharOffset::new(o)).unwrap())
+        .map(|o| chapter.cfi_for(CharOffset::new(o)).unwrap().unwrap())
         .into();
     assert_eq!(
         written,
@@ -282,7 +282,7 @@ fn only_a_counted_break_carries_the_parameter() {
     );
     let range = TextRange::new(CharOffset::new(5), CharOffset::new(8));
     assert_eq!(
-        chapter.cfi_for_range(range).unwrap(),
+        chapter.cfi_for_range(range).unwrap().unwrap(),
         "epubcfi(/6/2!/2/2/1,:5[;vnd.hayate.ws=1],:8)"
     );
     for (inside, at) in [

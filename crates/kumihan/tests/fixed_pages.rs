@@ -950,7 +950,7 @@ fn a_position_on_a_text_page_goes_round_trip() {
             }),
             "{rects:?} {cell:?}"
         );
-        let cfi = session.book().cfi_for_position(at).expect("a CFI");
+        let cfi = session.book().cfi_for_position(at).unwrap().expect("a CFI");
         assert_eq!(session.book().resolve_cfi(&cfi).unwrap(), at);
         let hits = search_book(session.book(), word, &SearchOptions::default())
             .unwrap()

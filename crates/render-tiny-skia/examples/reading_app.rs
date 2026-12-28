@@ -53,7 +53,7 @@ pub fn run(args: &Args) -> Result<()> {
     let position = BookPosition::at_page(&pages, index).ok_or("no page")?;
     let saved = session
         .book()
-        .cfi_for_position(position)
+        .cfi_for_position(position)?
         .ok_or("the position has no CFI")?;
     println!("saved {saved}");
 

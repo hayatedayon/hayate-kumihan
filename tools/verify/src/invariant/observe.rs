@@ -268,7 +268,10 @@ fn observe_book(source: &Source, queries: &[String]) -> Result<Observation, Stri
         };
         let mut offsets = Vec::new();
         for offset in 0..=chars.len() {
-            match chapter_cfi.cfi_for(CharOffset::new(offset)) {
+            match chapter_cfi
+                .cfi_for(CharOffset::new(offset))
+                .map_err(|e| format!("CFI: {e:?}"))?
+            {
                 Some(s) => {
                     offsets.push(offset);
                     cfi.push(s);

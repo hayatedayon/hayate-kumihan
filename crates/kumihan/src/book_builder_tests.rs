@@ -339,7 +339,7 @@ fn positions_search_and_speech_work_on_a_built_book() {
         "言葉"
     );
     for position in [BookPosition::new(0, CharOffset::new(2)), at] {
-        let cfi = book.cfi_for_position(position).unwrap();
+        let cfi = book.cfi_for_position(position).unwrap().unwrap();
         assert_eq!(book.resolve_cfi(&cfi).unwrap(), position, "{cfi}");
     }
     let spoken = book
@@ -1062,6 +1062,98 @@ fn a_long_message_of_an_unread_chapter_is_cut_between_characters() {
         "{}",
         message.len()
     );
+    assert!(message.ends_with("鳥…"), "{message}");
     let other = crate::Error::new(crate::ErrorKind::Corrupt, "short").in_chapter(3);
     assert_eq!(other.to_string(), "short");
+}
+
+#[test]
+fn a_chapter_that_panics_is_not_remembered_as_having_no_characters() {
+    use crate::book::fault;
+    let book = BookBuilder::new()
+        .chapter_html("c.xhtml", "<html><body><p>朝の空。</p></body></html>")
+        .build()
+        .unwrap();
+    fault::arm("content");
+    let during = book.chapter_chars(0);
+    fault::disarm();
+    assert_eq!(during.unwrap_err().chapter_index(), Some(0));
+    assert_eq!(book.chapter_chars(0).unwrap(), 4);
+}
+
+#[test]
+fn every_function_that_reads_chapters_fails_on_one_that_cannot_be_read() {
+    use crate::book::read_fault::{arm, Part};
+    use crate::location::{BookRange, ChapterRange, TextRange};
+    use crate::{contents, notes, reading};
+    let page = |body: &str| format!("<html><body>{body}</body></html>");
+    let middle = "fault-every-reader.xhtml";
+    let book = BookBuilder::new()
+        .chapter_html(
+            "a.xhtml",
+            page("<p>朝の鳥。<a href=\"fault-every-reader.xhtml#n\">※1</a></p>"),
+        )
+        .chapter_html(
+            middle,
+            page("<p id=\"n\">昼の鳥。<img src=\"data:image/png;base64,AAAA\"/></p>"),
+        )
+        .chapter_html("c.xhtml", page("<p>夕の鳥。</p>"))
+        .build()
+        .unwrap();
+    // 絵の一覧は、読めるうちに作る。
+    let images = contents::book_images(&book).unwrap();
+    let at = |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset));
+    let range = |from, to| TextRange::new(CharOffset::new(from), CharOffset::new(to));
+    let _armed = arm(middle, Part::Xhtml, ErrorKind::Io);
+
+    let of_the_book = [
+        ("book_stats", contents::book_stats(&book).err()),
+        ("book_links", contents::book_links(&book).err()),
+        ("external_links", contents::external_links(&book).err()),
+        ("book_images", contents::book_images(&book).err()),
+        ("footnotes", notes::footnotes(&book).err()),
+        ("note_references", notes::note_references(&book).err()),
+        (
+            "footnote_for_href",
+            notes::footnote_for_href(&book, "a.xhtml").err(),
+        ),
+        (
+            "reading_progress",
+            reading::reading_progress(&book, at(2, 0)).err(),
+        ),
+        ("position_at_fraction", book.position_at_fraction(0.9).err()),
+        (
+            "chapter_ranges",
+            BookRange::new(at(0, 0), at(2, 1))
+                .chapter_ranges(&book)
+                .err(),
+        ),
+        (
+            "cfi_for_range",
+            book.cfi_for_range(BookRange::new(at(0, 0), at(1, 1))).err(),
+        ),
+    ];
+    for (name, error) in of_the_book {
+        let error = error.unwrap_or_else(|| panic!("{name} answered"));
+        assert_eq!(error.kind(), ErrorKind::Io, "{name}");
+        assert_eq!(error.chapter_index(), Some(1), "{name}");
+    }
+
+    let of_one_chapter = [
+        (
+            "dictionary_context",
+            reading::dictionary_context(&book, ChapterRange::new(1, range(0, 1)), 3).err(),
+        ),
+        ("cfi_for_position", book.cfi_for_position(at(1, 0)).err()),
+        (
+            "cfi_for_chapter_range",
+            book.cfi_for_chapter_range(ChapterRange::new(1, range(0, 1)))
+                .err(),
+        ),
+        ("ChapterImage::bytes", images[0].bytes(&book).err()),
+    ];
+    for (name, error) in of_one_chapter {
+        let error = error.unwrap_or_else(|| panic!("{name} answered"));
+        assert_eq!(error.kind(), ErrorKind::Io, "{name}");
+    }
 }

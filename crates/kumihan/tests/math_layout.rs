@@ -1041,7 +1041,7 @@ fn a_position_after_an_maction_comes_back_from_its_cfi() {
     let plain = book.chapter(0).unwrap().plain_text().unwrap();
     let at = plain.chars().position(|c| c == '後').unwrap();
     let position = hayate_kumihan::BookPosition::new(0, hayate_kumihan::CharOffset::new(at));
-    let cfi = book.cfi_for_position(position).unwrap();
+    let cfi = book.cfi_for_position(position).unwrap().unwrap();
     assert_eq!(book.resolve_cfi(&cfi).unwrap(), position, "{cfi}");
 }
 

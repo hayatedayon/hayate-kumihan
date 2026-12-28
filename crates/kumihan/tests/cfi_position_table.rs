@@ -37,7 +37,7 @@ fn rows_for(book: &Book, len: usize) -> Vec<Row> {
     (0..=len)
         .map(|position| {
             // The numeric path alone, which is what the table holds to.
-            let cfi = chapter.cfi_for(CharOffset::new(position));
+            let cfi = chapter.cfi_for(CharOffset::new(position)).unwrap();
             let resolved = cfi
                 .as_deref()
                 .and_then(|c| book.resolve_cfi(c).ok())

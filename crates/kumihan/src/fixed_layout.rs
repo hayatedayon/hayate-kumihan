@@ -16,10 +16,12 @@ use crate::display::{
     DisplayItem, ImageHandle, ImageMeta, ImagePlacement, ImageRendering, Page, Rect,
 };
 use crate::error::Result;
-use crate::html::{parse_chapter_without_relations, Inline};
+use crate::html::{parse_chapter_to_report, Inline};
 use crate::layout::image_handle;
 use crate::location::CharOffset;
 use crate::reading::SpreadDirection;
+use crate::session::sheet_warnings;
+use crate::LayoutWarning;
 
 // ---------------------------------------------------------------- fixed layout spreads
 
@@ -92,6 +94,9 @@ impl Default for FixedSpreadOptions {
 /// shifted by one page: no page declares its own spread side
 /// (the book's own pairing wins then) and at least one pair
 /// exists to re-pair.
+///
+/// Not a `Result`: it only reads the page list and declarations of the book,
+/// never a chapter or an image.
 pub fn can_shift_fixed_spread(book: &Book) -> bool {
     book.fixed_pages().len() >= 2
         && book
@@ -104,6 +109,9 @@ pub fn can_shift_fixed_spread(book: &Book) -> bool {
 /// vertical scroll) may be offered for this book: every
 /// chapter is a fixed-layout page, so the display does not
 /// change shape mid-book. Comics (no text chapters) qualify.
+///
+/// Not a `Result`: it only reads the page list and declarations of the book,
+/// never a chapter or an image.
 pub fn can_choose_fixed_view(book: &Book) -> bool {
     if book.fixed_pages().is_empty() {
         return false;
@@ -154,6 +162,9 @@ impl Default for SpreadThresholds {
 /// 600, `landscape` (and a book that declares nothing) a
 /// landscape container wider than 900, `portrait` a portrait
 /// container wider than 600, and `none` never spreads.
+///
+/// Not a `Result`: it only reads the page list and declarations of the book,
+/// never a chapter or an image.
 pub fn should_show_spread(
     book: &Book,
     user_spread: bool,
@@ -183,6 +194,9 @@ pub fn should_show_spread(
 /// `cover_alone` puts the first page on its own spread, the
 /// usual book shape. Pages without declared dimensions are
 /// treated as viewport-sized.
+///
+/// Not a `Result`: it only computes rectangles from the sizes the book
+/// declares; no chapter or image is read.
 pub fn fixed_layout_spreads(
     book: &Book,
     viewport_width: f32,
@@ -206,6 +220,9 @@ pub fn fixed_layout_spreads(
 /// undeclared pages pair only with undeclared neighbours
 /// (cover alone, then (1,2), (3,4), ...; shifted pairs
 /// (0,1), (2,3), ...).
+///
+/// Not a `Result`: it only computes rectangles from the sizes the book
+/// declares; no chapter or image is read.
 pub fn fixed_layout_spreads_with_options(
     book: &Book,
     viewport_width: f32,
@@ -342,6 +359,9 @@ pub enum FixedViewMode {
 /// display; the page is centred horizontally, so a zoomed
 /// page starts at a negative `x` for the host to pan.
 /// `y` is 0; scroll stacking adds its own offsets.
+///
+/// Not a `Result`: it only computes rectangles from the sizes the book
+/// declares; no chapter or image is read.
 pub fn fixed_layout_width_placement(
     book: &Book,
     page_index: usize,
@@ -375,6 +395,9 @@ pub fn fixed_layout_width_placement(
 /// width, `y` accumulating down the strip, for the scroll
 /// display mode. Hosts mount only the pages near the scroll
 /// offset; see [`fixed_page_at_scroll_offset`].
+///
+/// Not a `Result`: it only computes rectangles from the sizes the book
+/// declares; no chapter or image is read.
 pub fn fixed_layout_scroll_placements(
     book: &Book,
     viewport_width: f32,
@@ -416,6 +439,22 @@ pub fn fixed_page_at_scroll_offset(
         .or(Some(last.page_index))
 }
 
+/// A sheet of placed page images built without fonts, and what could not be
+/// drawn on it.
+///
+/// This is not a [`PageLayout`](crate::PageLayout): no font is used, so there
+/// is no layout environment key to report.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct FixedSheet {
+    /// The page.
+    pub page: Page,
+    /// What could not be drawn, of the same kinds as
+    /// [`BookSession::fixed_layout_spread_page_typeset`](crate::BookSession::fixed_layout_spread_page_typeset)
+    /// reports. Empty when the page is whole.
+    pub warnings: Vec<LayoutWarning>,
+}
+
 /// Build the display list for one fixed-layout spread: the
 /// same [`Page`] shape reflowable layout produces, with one
 /// [`ImagePlacement`] per placed page image, so hosts render
@@ -451,14 +490,14 @@ pub fn fixed_layout_spread_page(
     spread: &FixedSpread,
     viewport_width: f32,
     viewport_height: f32,
-) -> Page {
-    crate::book::guarded(
-        || Page::new(viewport_width, viewport_height),
-        || {
-            let scheme = crate::ColorScheme::Light;
-            spread_page(book, spread, viewport_width, viewport_height, false, scheme).0
-        },
-    )
+) -> Result<FixedSheet> {
+    crate::book::guard(|| {
+        let scheme = crate::ColorScheme::Light;
+        let (page, reads) =
+            spread_page(book, spread, viewport_width, viewport_height, false, scheme)?;
+        let warnings = sheet_warnings(page.chapter_index, reads)?;
+        Ok(FixedSheet { page, warnings })
+    })
 }
 
 /// [`fixed_layout_spread_page`] と、そのとき読めなかった物の控え。
@@ -469,131 +508,127 @@ pub(crate) fn spread_page(
     viewport_height: f32,
     typeset_text: bool,
     scheme: crate::ColorScheme,
-) -> (Page, ReadNotes) {
-    crate::book::guarded(
-        || {
-            (
-                Page::new(viewport_width, viewport_height),
-                ReadNotes::default(),
-            )
-        },
-        || {
-            let mut reads = ReadNotes::default();
-            let mut items = Vec::with_capacity(spread.placements.len());
-            // The same image can back both sides of a spread (or be
-            // repeated by a hand-built placement list); decode once.
-            let mut decoded: HashMap<&str, Option<ImageHandle>> = HashMap::new();
-            // 置くページの章が違えば、画像にもそのページの章を付ける。
-            let mut chapters = spread
-                .placements
-                .iter()
-                .filter(|p| p.width > 0.0 && p.height > 0.0)
-                .filter_map(|p| book.fixed_pages().get(p.page_index)?.chapter_index);
-            let first = chapters.next();
-            let mixed = chapters.any(|chapter| Some(chapter) != first);
-            for (order, placement) in spread.placements.iter().enumerate() {
-                if !placement.x.is_finite()
-                    || !placement.y.is_finite()
-                    || !placement.width.is_finite()
-                    || !placement.height.is_finite()
-                    || placement.width <= 0.0
-                    || placement.height <= 0.0
-                {
-                    continue;
-                }
-                let Some(page) = book.fixed_pages().get(placement.page_index) else {
-                    continue;
-                };
-                let Some(image) = &page.image else {
-                    continue;
-                };
-                // 組むページの画像は、本文の中の位置に置くので、ここでは置かない。
-                if typeset_text && page.is_typeset() {
-                    continue;
-                }
-                let decoded_image = decoded
-                    .entry(image.href.as_str())
-                    .or_insert_with(|| {
-                        let bytes = reads.take(book.image_bytes(&image.href))?;
-                        let handle = image_handle(bytes, Some(&image.href), true, None);
-                        reads.image(&handle, &image.href);
-                        handle.ok()
-                    })
-                    .clone();
-                let Some(decoded_image) = decoded_image else {
-                    continue;
-                };
-                let whole = Rect {
-                    x: placement.x,
-                    y: placement.y,
-                    width: placement.width,
-                    height: placement.height,
-                };
-                let rect = contain(whole, decoded_image.width(), decoded_image.height());
-                // 引き伸ばしと `image-rendering` の判定は、画像のスタイルを分け合う。
-                let style = std::cell::OnceCell::new();
-                // 本が `preserveAspectRatio="none"` で引き伸ばすと決めているページは、そのまま。
-                let rect = if rect != whole
-                    && *page.stretched.stretched[scheme as usize]
-                        .get_or_init(|| stretches_image(book, page, scheme, &style))
-                {
-                    whole
-                } else {
-                    rect
-                };
-                let rendering = *page.stretched.rendering[scheme as usize]
-                    .get_or_init(|| image_rendering_of(book, page, scheme, &style));
-                items.push(DisplayItem::Image(ImagePlacement {
-                    rect,
-                    intrinsic_width: decoded_image.width(),
-                    intrinsic_height: decoded_image.height(),
-                    image: decoded_image,
-                    meta: Some(Box::new(ImageMeta {
-                        href: Some(image.href.clone()),
-                        alt: fixed_page_image_alt(book, page, &image.href, &mut reads),
-                        crop: None,
-                        link: None,
-                        rendering,
-                        chapter: page.chapter_index.filter(|_| mixed),
-                    })),
-                    corner_radius: 0.0,
-                    effects: None,
-                    z_index: order as i32,
-                }));
+) -> Result<(Page, ReadNotes)> {
+    crate::book::guard(|| {
+        let mut reads = ReadNotes::default();
+        let mut items = Vec::with_capacity(spread.placements.len());
+        // The same image can back both sides of a spread (or be
+        // repeated by a hand-built placement list); decode once.
+        let mut decoded: HashMap<&str, Option<ImageHandle>> = HashMap::new();
+        // 置くページの章が違えば、画像にもそのページの章を付ける。
+        let mut chapters = spread
+            .placements
+            .iter()
+            .filter(|p| p.width > 0.0 && p.height > 0.0)
+            .filter_map(|p| book.fixed_pages().get(p.page_index)?.chapter_index);
+        let first = chapters.next();
+        let mixed = chapters.any(|chapter| Some(chapter) != first);
+        for (order, placement) in spread.placements.iter().enumerate() {
+            if !placement.x.is_finite()
+                || !placement.y.is_finite()
+                || !placement.width.is_finite()
+                || !placement.height.is_finite()
+                || placement.width <= 0.0
+                || placement.height <= 0.0
+            {
+                continue;
             }
-            let chapter_index = spread
-                .placements
-                .iter()
-                .filter_map(|p| book.fixed_pages().get(p.page_index))
-                .find_map(|page| page.chapter_index)
-                .unwrap_or(0);
-            let (width, height) = (
-                sane_viewport(viewport_width),
-                sane_viewport(viewport_height),
-            );
-            let page = Page {
-                width,
-                height,
-                content: crate::Rect::new(0.0, 0.0, width, height),
-                items,
-                links: Vec::new(),
-                lines: Vec::new(),
-                ligatures: None,
-                spread_pages: Vec::new(),
-                chapter_index,
-                char_start: CharOffset::new(0),
-                char_end: CharOffset::new(0),
-                vertical: book.is_vertical(),
-                lines_reversed: false,
-                inline_reversed: false,
-                background: None,
-                lease: None,
-                user_fonts: None,
-                flow_used: 0.0,
+            let Some(page) = book.fixed_pages().get(placement.page_index) else {
+                continue;
             };
-            (page, reads)
-        },
-    )
+            let Some(image) = &page.image else {
+                continue;
+            };
+            // 組むページの画像は、本文の中の位置に置くので、ここでは置かない。
+            if typeset_text && page.is_typeset() {
+                continue;
+            }
+            let decoded_image = decoded
+                .entry(image.href.as_str())
+                .or_insert_with(|| {
+                    let read = book.image_bytes(&image.href);
+                    if matches!(read, Ok(None)) {
+                        reads.unreadable_image(&image.href);
+                    }
+                    let bytes = reads.take(read)?;
+                    let handle = image_handle(bytes, Some(&image.href), true, None);
+                    reads.image(&handle, &image.href);
+                    handle.ok()
+                })
+                .clone();
+            let Some(decoded_image) = decoded_image else {
+                continue;
+            };
+            let whole = Rect {
+                x: placement.x,
+                y: placement.y,
+                width: placement.width,
+                height: placement.height,
+            };
+            let rect = contain(whole, decoded_image.width(), decoded_image.height());
+            // 引き伸ばしと `image-rendering` の判定は、画像のスタイルを分け合う。
+            let style = std::cell::OnceCell::new();
+            // 本が `preserveAspectRatio="none"` で引き伸ばすと決めているページは、そのまま。
+            let rect = if rect != whole
+                && *page.stretched.stretched[scheme as usize]
+                    .get_or_init(|| stretches_image(book, page, scheme, &style))
+            {
+                whole
+            } else {
+                rect
+            };
+            let rendering = *page.stretched.rendering[scheme as usize]
+                .get_or_init(|| image_rendering_of(book, page, scheme, &style));
+            items.push(DisplayItem::Image(ImagePlacement {
+                rect,
+                intrinsic_width: decoded_image.width(),
+                intrinsic_height: decoded_image.height(),
+                image: decoded_image,
+                meta: Some(Box::new(ImageMeta {
+                    href: Some(image.href.clone()),
+                    alt: fixed_page_image_alt(book, page, &image.href, &mut reads),
+                    crop: None,
+                    link: None,
+                    rendering,
+                    chapter: page.chapter_index.filter(|_| mixed),
+                })),
+                corner_radius: 0.0,
+                effects: None,
+                z_index: order as i32,
+            }));
+        }
+        let chapter_index = spread
+            .placements
+            .iter()
+            .filter_map(|p| book.fixed_pages().get(p.page_index))
+            .find_map(|page| page.chapter_index)
+            .unwrap_or(0);
+        let (width, height) = (
+            sane_viewport(viewport_width),
+            sane_viewport(viewport_height),
+        );
+        let page = Page {
+            width,
+            height,
+            content: crate::Rect::new(0.0, 0.0, width, height),
+            items,
+            links: Vec::new(),
+            lines: Vec::new(),
+            ligatures: None,
+            spread_pages: Vec::new(),
+            chapter_index,
+            char_start: CharOffset::new(0),
+            char_end: CharOffset::new(0),
+            vertical: book.is_vertical(),
+            lines_reversed: false,
+            inline_reversed: false,
+            background: None,
+            lease: None,
+            user_fonts: None,
+            flow_used: 0.0,
+        };
+        Ok((page, reads))
+    })
 }
 
 /// 画像の縦横比を保って `whole` に収め、中央に置く（CSS の `contain` と SVG の `meet`）。
@@ -788,16 +823,16 @@ pub fn fixed_layout_spread_pages(
     viewport_width: f32,
     viewport_height: f32,
     cover_alone: bool,
-) -> Result<Vec<Page>> {
+) -> Result<Vec<FixedSheet>> {
     crate::book::guard(|| {
         let spreads = fixed_layout_spreads(book, viewport_width, viewport_height, cover_alone);
         let mut pages = Vec::with_capacity(spreads.len());
         let mut copied = 0usize;
         for spread in &spreads {
-            let page = fixed_layout_spread_page(book, spread, viewport_width, viewport_height);
+            let sheet = fixed_layout_spread_page(book, spread, viewport_width, viewport_height)?;
             // 同じ見開きの中の同じ画像は 1 つの写しを分け合う。
             let mut seen = Vec::new();
-            for item in &page.items {
+            for item in &sheet.page.items {
                 if let DisplayItem::Image(placed) = item {
                     // 写しを持たない画像は、番号を作らずに済ませる。
                     let bytes = placed.image.copied_bytes();
@@ -813,7 +848,7 @@ pub fn fixed_layout_spread_pages(
                     "the SVG images of the book are too large to keep all at once",
                 ));
             }
-            pages.push(page);
+            pages.push(sheet);
         }
         Ok(pages)
     })
@@ -822,19 +857,23 @@ pub fn fixed_layout_spread_pages(
 /// One fixed-layout page alone in the viewport (single-page
 /// mode), fitted preserving aspect ratio and centred, as a
 /// display-list [`Page`]. `None` when `page_index` is out of
-/// range or the viewport is not positive. A page with no
-/// decodable image yields an empty page, not `None`; see
-/// [`fixed_layout_spread_page`].
+/// range or the viewport is not positive.
+///
+/// # Errors
+///
+/// As [`fixed_layout_spread_page`].
 pub fn fixed_layout_single_page(
     book: &Book,
     page_index: usize,
     viewport_width: f32,
     viewport_height: f32,
-) -> Option<Page> {
-    crate::book::guarded_default(|| {
-        let page = book.fixed_pages().get(page_index)?;
+) -> Result<Option<FixedSheet>> {
+    crate::book::guard(|| {
+        let Some(page) = book.fixed_pages().get(page_index) else {
+            return Ok(None);
+        };
         if sane_viewport(viewport_width) <= 0.0 || sane_viewport(viewport_height) <= 0.0 {
-            return None;
+            return Ok(None);
         }
         // Same declared-size fallbacks as `fixed_layout_spreads`.
         let pw = page.width.filter(|&w| w > 0).unwrap_or(1000) as f32;
@@ -851,12 +890,7 @@ pub fn fixed_layout_single_page(
                 scale,
             }],
         };
-        Some(fixed_layout_spread_page(
-            book,
-            &spread,
-            viewport_width,
-            viewport_height,
-        ))
+        fixed_layout_spread_page(book, &spread, viewport_width, viewport_height).map(Some)
     })
 }
 
@@ -884,8 +918,10 @@ fn fixed_page_image_alt(
     let Some(xhtml) = reads.take(chapter.xhtml_str().map(Some)) else {
         return String::new();
     };
-    let parsed = parse_chapter_without_relations(xhtml, chapter.href());
-    for block in &parsed.blocks {
+    let parsed = reads.take(crate::book::guard(|| {
+        Ok(Some(parse_chapter_to_report(xhtml, chapter.href())))
+    }));
+    for block in parsed.iter().flat_map(|parsed| &parsed.blocks) {
         for inline in &block.inlines {
             if let Inline::Image { src, alt, .. } = inline {
                 if src == href {
@@ -1008,7 +1044,9 @@ mod tests {
         let book = fixed_book();
         let spreads = fixed_layout_spreads(&book, 800.0, 600.0, false);
         assert_eq!(spreads.len(), 2);
-        let page = fixed_layout_spread_page(&book, &spreads[0], 800.0, 600.0);
+        let page = fixed_layout_spread_page(&book, &spreads[0], 800.0, 600.0)
+            .unwrap()
+            .page;
         assert_eq!((page.width, page.height), (800.0, 600.0));
         assert_eq!(page.chapter_index, 0);
         assert_eq!(
@@ -1054,7 +1092,9 @@ mod tests {
             (100, 140)
         );
         // The text-only third page is an empty page, not an error.
-        let last = fixed_layout_spread_page(&book, &spreads[1], 800.0, 600.0);
+        let last = fixed_layout_spread_page(&book, &spreads[1], 800.0, 600.0)
+            .unwrap()
+            .page;
         assert!(last.items.is_empty());
         assert_eq!((last.width, last.height), (800.0, 600.0));
     }
@@ -1067,8 +1107,8 @@ mod tests {
         // SVG and leaves the imageless side empty.
         let pages = fixed_layout_spread_pages(&book, 800.0, 600.0, true).unwrap();
         assert_eq!(pages.len(), 2);
-        assert_eq!(pages[0].images().count(), 1);
-        assert_eq!(pages[1].images().count(), 1);
+        assert_eq!(pages[0].page.images().count(), 1);
+        assert_eq!(pages[1].page.images().count(), 1);
         assert!(fixed_layout_spread_pages(&book, 0.0, 600.0, true)
             .unwrap()
             .is_empty());
@@ -1078,17 +1118,25 @@ mod tests {
                 .is_empty()
         );
 
-        let single = fixed_layout_single_page(&book, 1, 800.0, 600.0).unwrap();
-        let image = single.images().next().unwrap();
+        let single = fixed_layout_single_page(&book, 1, 800.0, 600.0)
+            .unwrap()
+            .unwrap();
+        let image = single.page.images().next().unwrap();
         // 100x140 fitted into 800x600 and centred.
         assert!((image.rect.height - 600.0).abs() < 0.01);
         assert!((image.rect.x - (800.0 - image.rect.width) / 2.0).abs() < 0.01);
         assert_eq!(image.rect.y, 0.0);
         // Imageless page: empty page, still `Some`.
-        let empty = fixed_layout_single_page(&book, 2, 800.0, 600.0).unwrap();
-        assert!(empty.items.is_empty());
-        assert!(fixed_layout_single_page(&book, 3, 800.0, 600.0).is_none());
-        assert!(fixed_layout_single_page(&book, 0, f32::NAN, 600.0).is_none());
+        let empty = fixed_layout_single_page(&book, 2, 800.0, 600.0)
+            .unwrap()
+            .unwrap();
+        assert!(empty.page.items.is_empty());
+        assert!(fixed_layout_single_page(&book, 3, 800.0, 600.0)
+            .unwrap()
+            .is_none());
+        assert!(fixed_layout_single_page(&book, 0, f32::NAN, 600.0)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -1108,7 +1156,9 @@ mod tests {
         );
         STRETCH_CHECKS.with(|n| n.set(0));
         for _ in 0..3 {
-            fixed_layout_single_page(&book, 0, 800.0, 600.0).unwrap();
+            fixed_layout_single_page(&book, 0, 800.0, 600.0)
+                .unwrap()
+                .unwrap();
         }
         assert_eq!(STRETCH_CHECKS.with(std::cell::Cell::get), 1);
     }
@@ -1132,7 +1182,9 @@ mod tests {
             png_bytes(100, 100, [0, 0, 0, 255]).into(),
         );
         STYLE_READS.with(|n| n.set(0));
-        fixed_layout_single_page(&book, 0, 800.0, 600.0).unwrap();
+        fixed_layout_single_page(&book, 0, 800.0, 600.0)
+            .unwrap()
+            .unwrap();
         assert_eq!(STYLE_READS.with(std::cell::Cell::get), 1);
     }
 
@@ -1151,15 +1203,17 @@ mod tests {
         });
         let pages = fixed_layout_spread_pages(&book, 800.0, 600.0, false).unwrap();
         assert_eq!(pages.len(), 2);
-        let hrefs: Vec<Option<&str>> = pages[0].images().map(|i| i.href()).collect();
+        let hrefs: Vec<Option<&str>> = pages[0].page.images().map(|i| i.href()).collect();
         assert_eq!(hrefs, vec![Some("img/p1.svg")]);
-        assert!(pages[1].items.is_empty());
+        assert!(pages[1].page.items.is_empty());
+        // Each side that could not be drawn is reported.
+        assert!(pages.iter().all(|sheet| !sheet.warnings.is_empty()));
 
         // A centre page stands alone and still renders.
         book.fixed_layout_pages[1].page_spread = Some(PageSpreadSide::Center);
         let pages = fixed_layout_spread_pages(&book, 800.0, 600.0, false).unwrap();
         assert_eq!(pages.len(), 3);
-        assert_eq!(pages[1].images().count(), 1);
+        assert_eq!(pages[1].page.images().count(), 1);
     }
 
     #[test]

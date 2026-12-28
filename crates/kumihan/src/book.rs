@@ -200,6 +200,10 @@ thread_local! {
 /// same methods of [`OpenOptions`]. The resources (images, fonts, style
 /// sheets) are private; read them through the accessors such as
 /// [`Book::image`] and [`Book::cover_bytes`].
+///
+/// The methods that only return what the book holds since it was opened (the
+/// title, the table of contents, the warnings and the like), and the ones that
+/// copy the book with another language, do not return a [`Result`].
 #[derive(Clone)]
 pub struct Book {
     /// 本の中身。写しは分け合う。
@@ -278,7 +282,8 @@ pub struct Inner {
     /// 章の本文と CFI の対応の覚え。
     pub(crate) chapter_cache: ChapterCache,
     /// 章ごとの、その章を指す最初の目次の項目の番号（無ければ `u32::MAX`）。[`Chapter::title`] が
-    /// 初めて呼ばれたときに 1 回だけ作る。
+    /// 初めて呼ばれたときに 1 回だけ作る。作った後に目次や章を書き換えると（テストだけができる）、
+    /// 古いままになる。
     pub(crate) title_entries: std::sync::OnceLock<Box<[u32]>>,
 }
 
@@ -1385,21 +1390,30 @@ impl Book {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The number of characters of a chapter's plain text, counted once.
-    pub(crate) fn chapter_chars(&self, chapter_index: usize) -> usize {
+    /// The number of characters of a chapter's plain text, counted once. 0 for
+    /// a chapter the book does not have.
+    pub(crate) fn chapter_chars(&self, chapter_index: usize) -> Result<usize> {
         let Some(chapter) = self.chapters.get(chapter_index) else {
-            return 0;
+            return Ok(0);
         };
         let key = (chapter.xhtml.as_ptr() as usize, chapter.xhtml.len());
         if let Some(chars) = cached_chars(&self.lengths(), chapter_index, chapter) {
-            return chars;
+            return Ok(chars);
         }
         // 数える間は鍵を持たない（パニックで毒にしない）。
         #[cfg(test)]
         CHAPTERS_COUNTED.with(|c| c.set(c.get() + 1));
-        let chars = chapter_plain_text(chapter).chars().count();
+        // 読めなかった章は 0 字にせず、覚えもしない。
+        let text = guard(|| {
+            if let Some(handle) = self.chapter(chapter_index) {
+                handle.xhtml_str()?;
+            }
+            try_chapter_plain_text(chapter)
+        })
+        .map_err(|error| error.in_chapter(chapter_index))?;
+        let chars = text.chars().count();
         self.lengths().insert(chapter_index, (key.0, key.1, chars));
-        chars
+        Ok(chars)
     }
 
     /// The position at a fraction of the book's characters, for a progress
@@ -1420,7 +1434,11 @@ impl Book {
     /// chapter to count its characters; the counts are then remembered. When
     /// the text of a chapter is edited, make the book again: an edit that
     /// keeps the length in place is not noticed.
-    pub fn position_at_fraction(&self, fraction: f32) -> BookPosition {
+    ///
+    /// # Errors
+    ///
+    /// As [`Book::position_at_fraction_with`].
+    pub fn position_at_fraction(&self, fraction: f32) -> Result<BookPosition> {
         self.position_at_fraction_with(fraction, NonLinear::OutOfFlow)
     }
 
@@ -1429,45 +1447,59 @@ impl Book {
     /// [`reading_progress_with`](crate::reading::reading_progress_with) with
     /// the same `non_linear`. A position in a chapter that is not counted
     /// comes back as the start of the next one that is.
-    pub fn position_at_fraction_with(&self, fraction: f32, non_linear: NonLinear) -> BookPosition {
-        let flow = || {
-            self.chapters
-                .iter()
-                .enumerate()
-                .filter(|(_, chapter)| non_linear.includes_linear(chapter.linear))
-        };
-        // 鍵は 1 度だけ取って読む。まだ数えていない章があるときだけ、外して数える。
-        let mut lengths = self.lengths();
-        for (i, chapter) in flow() {
-            if cached_chars(&lengths, i, chapter).is_none() {
-                drop(lengths);
-                self.chapter_chars(i);
-                lengths = self.lengths();
+    ///
+    /// # Errors
+    ///
+    /// When a chapter that has to be counted cannot be read;
+    /// [`Error::chapter_index`](crate::Error::chapter_index) says which.
+    pub fn position_at_fraction_with(
+        &self,
+        fraction: f32,
+        non_linear: NonLinear,
+    ) -> Result<BookPosition> {
+        guard(|| {
+            let flow = || {
+                self.chapters
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, chapter)| non_linear.includes_linear(chapter.linear))
+            };
+            // 鍵は 1 度だけ取って読む。まだ数えていない章があるときだけ、外して数える。
+            let mut lengths = self.lengths();
+            for (i, chapter) in flow() {
+                if cached_chars(&lengths, i, chapter).is_none() {
+                    drop(lengths);
+                    self.chapter_chars(i)?;
+                    lengths = self.lengths();
+                }
             }
-        }
-        let len = |i, chapter| cached_chars(&lengths, i, chapter).unwrap_or(0);
-        let total: usize = flow().map(|(i, chapter)| len(i, chapter)).sum();
-        let at = |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset));
-        let start = at(flow().next().map_or(0, |(i, _)| i), 0);
-        if fraction.is_nan() || fraction <= 0.0 {
-            return start;
-        }
-        // `f32` の割合を `f64` で掛けて、長い本でも近い字に戻す。
-        let mut left = (f64::from(fraction.min(1.0)) * total as f64).round() as usize;
-        let mut end = start;
-        for (i, chapter) in flow() {
-            let len = len(i, chapter);
-            if left < len {
-                return at(i, left);
+            let len = |i, chapter| cached_chars(&lengths, i, chapter).unwrap_or(0);
+            let total: usize = flow().map(|(i, chapter)| len(i, chapter)).sum();
+            let at = |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset));
+            let start = at(flow().next().map_or(0, |(i, _)| i), 0);
+            if fraction.is_nan() || fraction <= 0.0 {
+                return Ok(start);
             }
-            left -= len;
-            end = at(i, len);
-        }
-        end
+            // `f32` の割合を `f64` で掛けて、長い本でも近い字に戻す。
+            let mut left = (f64::from(fraction.min(1.0)) * total as f64).round() as usize;
+            let mut end = start;
+            for (i, chapter) in flow() {
+                let len = len(i, chapter);
+                if left < len {
+                    return Ok(at(i, left));
+                }
+                left -= len;
+                end = at(i, len);
+            }
+            Ok(end)
+        })
     }
 
     /// Facts about one source image, for zoom display from the
     /// original bytes (see [`Book::image`]).
+    ///
+    /// Not a `Result`: it only looks up a picture the book already holds; a
+    /// size that cannot be read is `None`.
     pub fn image_info(&self, href: &str) -> Option<ImageInfo> {
         crate::book::guarded_default(|| {
             let bytes = self.images.get(href)?;
@@ -1489,6 +1521,8 @@ impl Book {
     }
 
     /// Facts about every image in the book, sorted by path.
+    ///
+    /// Not a `Result`: it only looks up a picture the book already holds.
     pub fn image_infos(&self) -> Vec<ImageInfo> {
         crate::book::guarded_default(|| {
             let mut hrefs: Vec<&String> = self.images.keys().collect();
@@ -1502,6 +1536,8 @@ impl Book {
 
     /// Cover image bytes (encoded, as stored in the book), when a cover is
     /// declared and present.
+    ///
+    /// Not a `Result`: it only looks up a picture the book already holds.
     pub fn cover_bytes(&self) -> Option<Arc<[u8]>> {
         self.cover
             .as_ref()
@@ -1512,6 +1548,8 @@ impl Book {
     /// The encoded bytes of the image stored under `href` (an archive
     /// path such as `OEBPS/img/a.png`). Cloning is cheap: the bytes are
     /// shared with the book.
+    ///
+    /// Not a `Result`: it only looks up a picture the book already holds.
     pub fn image(&self, href: &str) -> Option<Arc<[u8]>> {
         if crate::data_url::is_name(href) {
             if let Some(bytes) = self.data_images.get(href) {
@@ -1780,6 +1818,8 @@ impl Book {
     }
 
     /// The archive paths of the book's images, sorted.
+    ///
+    /// Not a `Result`: it only looks up a picture the book already holds.
     pub fn image_hrefs(&self) -> impl Iterator<Item = &str> {
         let mut hrefs: Vec<&str> = self.images.keys().map(String::as_str).collect();
         hrefs.sort_unstable();
@@ -2029,6 +2069,10 @@ impl Book {
 /// assert_eq!(text, "朝夕");
 /// # Ok::<(), hayate_kumihan::Error>(())
 /// ```
+///
+/// The methods that only return what the book declares about the chapter (its
+/// address, place in the reading order and title) do not return a [`Result`];
+/// those that read its content do.
 #[derive(Clone, Copy)]
 pub struct Chapter<'a> {
     pub(crate) book: &'a Book,

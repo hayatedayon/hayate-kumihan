@@ -140,8 +140,8 @@ Book | struct | {  ..private }
     .warnings:fn(self: &Self) -> &[BookWarning]
     .info:fn(self: &Self) -> BookInfo
     .text_in:fn<impl Into<BookRange>>(self: &Self, range: impl Into) -> Result<String>
-    .position_at_fraction:fn(self: &Self, fraction: f32) -> BookPosition
-    .position_at_fraction_with:fn(self: &Self, fraction: f32, non_linear: NonLinear) -> BookPosition
+    .position_at_fraction:fn(self: &Self, fraction: f32) -> Result<BookPosition>
+    .position_at_fraction_with:fn(self: &Self, fraction: f32, non_linear: NonLinear) -> Result<BookPosition>
     .image_info:fn(self: &Self, href: &str) -> Option<ImageInfo>
     .image_infos:fn(self: &Self) -> Vec<ImageInfo>
     .cover_bytes:fn(self: &Self) -> Option<Arc<[u8]>>
@@ -170,9 +170,9 @@ Book | struct | {  ..private }
     .with_language:fn<impl Into<String>>(self: &Self, language: impl Into) -> Book
     .without_language:fn(self: &Self) -> Book
     .image_hrefs:fn(self: &Self) -> impl Iterator
-    .cfi_for_position:fn(self: &Self, position: BookPosition) -> Option<String>
-    .cfi_for_range:fn(self: &Self, range: BookRange) -> Option<String>
-    .cfi_for_chapter_range:fn(self: &Self, range: ChapterRange) -> Option<String>
+    .cfi_for_position:fn(self: &Self, position: BookPosition) -> Result<Option<String>>
+    .cfi_for_range:fn(self: &Self, range: BookRange) -> Result<Option<String>>
+    .cfi_for_chapter_range:fn(self: &Self, range: ChapterRange) -> Result<Option<String>>
     .resolve_cfi:fn(self: &Self, cfi: &str) -> Result<BookPosition>
     .resolve_cfi_range:fn(self: &Self, cfi: &str) -> Result<BookRange>
     .resolve_cfis:fn<S>(self: &Self, cfis: &[S]) -> Vec<Result<CfiResolution<BookRange>>>
@@ -247,7 +247,7 @@ BookRange | struct | {  ..private }
     .start:fn(self: &Self) -> BookPosition
     .end:fn(self: &Self) -> BookPosition
     .is_empty:fn(self: &Self) -> bool
-    .chapter_ranges:fn(self: &Self, book: &Book) -> Vec<ChapterRange>
+    .chapter_ranges:fn(self: &Self, book: &Book) -> Result<Vec<ChapterRange>>
 BookSession | struct | {  ..private }
     traits: Debug
     auto: Send, Sync, Unpin
@@ -323,10 +323,10 @@ ChapterCfi | struct | {  ..private }
     traits: Debug
     auto: Send, Sync, Unpin
     .chapter_index:fn(self: &Self) -> usize
-    .cfi_for:fn(self: &Self, offset: CharOffset) -> Option<String>
-    .cfi_with_text:fn(self: &Self, offset: CharOffset, context_chars: usize) -> Option<String>
-    .cfi_for_range:fn(self: &Self, range: TextRange) -> Option<String>
-    .cfi_for_range_with_text:fn(self: &Self, range: TextRange, context_chars: usize) -> Option<String>
+    .cfi_for:fn(self: &Self, offset: CharOffset) -> Result<Option<String>>
+    .cfi_with_text:fn(self: &Self, offset: CharOffset, context_chars: usize) -> Result<Option<String>>
+    .cfi_for_range:fn(self: &Self, range: TextRange) -> Result<Option<String>>
+    .cfi_for_range_with_text:fn(self: &Self, range: TextRange, context_chars: usize) -> Result<Option<String>>
     .resolve:fn(self: &Self, cfi: &str) -> Result<CharOffset>
     .resolve_range:fn(self: &Self, cfi: &str) -> Result<TextRange>
     .resolve_detailed:fn(self: &Self, cfi: &str) -> Result<CfiResolution<TextRange>>
@@ -490,6 +490,9 @@ FixedLayoutPage | struct [non_exhaustive] | { spine_index: usize, chapter_index:
     .is_reflowable:fn(self: &Self) -> bool
 FixedPagePlacement | struct [non_exhaustive] | { page_index: usize, x: f32, y: f32, width: f32, height: f32, scale: f32 }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+FixedSheet | struct [non_exhaustive] | { page: Page, warnings: Vec<LayoutWarning> }
+    traits: Clone, Debug
     auto: Send, Sync, Unpin
 FixedSpread | struct [non_exhaustive] | { placements: Vec<FixedPagePlacement> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
@@ -1220,8 +1223,8 @@ book::Book | struct | {  ..private }
     .warnings:fn(self: &Self) -> &[BookWarning]
     .info:fn(self: &Self) -> BookInfo
     .text_in:fn<impl Into<BookRange>>(self: &Self, range: impl Into) -> Result<String>
-    .position_at_fraction:fn(self: &Self, fraction: f32) -> BookPosition
-    .position_at_fraction_with:fn(self: &Self, fraction: f32, non_linear: NonLinear) -> BookPosition
+    .position_at_fraction:fn(self: &Self, fraction: f32) -> Result<BookPosition>
+    .position_at_fraction_with:fn(self: &Self, fraction: f32, non_linear: NonLinear) -> Result<BookPosition>
     .image_info:fn(self: &Self, href: &str) -> Option<ImageInfo>
     .image_infos:fn(self: &Self) -> Vec<ImageInfo>
     .cover_bytes:fn(self: &Self) -> Option<Arc<[u8]>>
@@ -1250,9 +1253,9 @@ book::Book | struct | {  ..private }
     .with_language:fn<impl Into<String>>(self: &Self, language: impl Into) -> Book
     .without_language:fn(self: &Self) -> Book
     .image_hrefs:fn(self: &Self) -> impl Iterator
-    .cfi_for_position:fn(self: &Self, position: BookPosition) -> Option<String>
-    .cfi_for_range:fn(self: &Self, range: BookRange) -> Option<String>
-    .cfi_for_chapter_range:fn(self: &Self, range: ChapterRange) -> Option<String>
+    .cfi_for_position:fn(self: &Self, position: BookPosition) -> Result<Option<String>>
+    .cfi_for_range:fn(self: &Self, range: BookRange) -> Result<Option<String>>
+    .cfi_for_chapter_range:fn(self: &Self, range: ChapterRange) -> Result<Option<String>>
     .resolve_cfi:fn(self: &Self, cfi: &str) -> Result<BookPosition>
     .resolve_cfi_range:fn(self: &Self, cfi: &str) -> Result<BookRange>
     .resolve_cfis:fn<S>(self: &Self, cfis: &[S]) -> Vec<Result<CfiResolution<BookRange>>>
@@ -1437,10 +1440,10 @@ cfi::ChapterCfi | struct | {  ..private }
     traits: Debug
     auto: Send, Sync, Unpin
     .chapter_index:fn(self: &Self) -> usize
-    .cfi_for:fn(self: &Self, offset: CharOffset) -> Option<String>
-    .cfi_with_text:fn(self: &Self, offset: CharOffset, context_chars: usize) -> Option<String>
-    .cfi_for_range:fn(self: &Self, range: TextRange) -> Option<String>
-    .cfi_for_range_with_text:fn(self: &Self, range: TextRange, context_chars: usize) -> Option<String>
+    .cfi_for:fn(self: &Self, offset: CharOffset) -> Result<Option<String>>
+    .cfi_with_text:fn(self: &Self, offset: CharOffset, context_chars: usize) -> Result<Option<String>>
+    .cfi_for_range:fn(self: &Self, range: TextRange) -> Result<Option<String>>
+    .cfi_for_range_with_text:fn(self: &Self, range: TextRange, context_chars: usize) -> Result<Option<String>>
     .resolve:fn(self: &Self, cfi: &str) -> Result<CharOffset>
     .resolve_range:fn(self: &Self, cfi: &str) -> Result<TextRange>
     .resolve_detailed:fn(self: &Self, cfi: &str) -> Result<CfiResolution<TextRange>>
@@ -1454,7 +1457,7 @@ contents::BookStats | struct [non_exhaustive] | { chapters: Vec<ChapterStats>, t
 contents::ChapterImage | struct [non_exhaustive] | { at: BookPosition, source: ImageSource, alt: String ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-    .bytes:fn(self: &Self, book: &Book) -> Option<Arc<[u8]>>
+    .bytes:fn(self: &Self, book: &Book) -> Result<Option<Arc<[u8]>>>
 contents::ChapterStats | struct [non_exhaustive] | { chapter_index: usize, href: String, linear: bool, chars: usize, images: usize, links: usize }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1464,11 +1467,11 @@ contents::ImageSource | enum [non_exhaustive] | { Book(String), External(String)
 contents::LinkKind | enum [non_exhaustive] | { Internal, External }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-contents::book_images | function | fn(book: &Book) -> Vec<ChapterImage>
-contents::book_links | function | fn(book: &Book) -> Vec<BookLink>
-contents::book_stats | function | fn(book: &Book) -> BookStats
+contents::book_images | function | fn(book: &Book) -> Result<Vec<ChapterImage>>
+contents::book_links | function | fn(book: &Book) -> Result<Vec<BookLink>>
+contents::book_stats | function | fn(book: &Book) -> Result<BookStats>
 contents::effective_page_progression | function | fn(book: &Book, writing_mode: Option<WritingMode>) -> PageProgressionDirection
-contents::external_links | function | fn(book: &Book) -> Vec<BookLink>
+contents::external_links | function | fn(book: &Book) -> Result<Vec<BookLink>>
 contents::spread_direction_for_book | function | fn(book: &Book, writing_mode: Option<WritingMode>) -> SpreadDirection
 contents::toc_entry_at | function | fn(book: &Book, position: BookPosition) -> Option<&TocEntry>
 contents::toc_entry_index_at | function | fn(book: &Book, position: BookPosition) -> Option<usize>
@@ -1745,6 +1748,9 @@ fixed_layout | mod |
 fixed_layout::FixedPagePlacement | struct [non_exhaustive] | { page_index: usize, x: f32, y: f32, width: f32, height: f32, scale: f32 }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+fixed_layout::FixedSheet | struct [non_exhaustive] | { page: Page, warnings: Vec<LayoutWarning> }
+    traits: Clone, Debug
+    auto: Send, Sync, Unpin
 fixed_layout::FixedSpread | struct [non_exhaustive] | { placements: Vec<FixedPagePlacement> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1762,9 +1768,9 @@ fixed_layout::SpreadThresholds | struct [non_exhaustive] | { both: f32, landscap
 fixed_layout::can_choose_fixed_view | function | fn(book: &Book) -> bool
 fixed_layout::can_shift_fixed_spread | function | fn(book: &Book) -> bool
 fixed_layout::fixed_layout_scroll_placements | function | fn(book: &Book, viewport_width: f32, zoom: f32) -> Vec<FixedPagePlacement>
-fixed_layout::fixed_layout_single_page | function | fn(book: &Book, page_index: usize, viewport_width: f32, viewport_height: f32) -> Option<Page>
-fixed_layout::fixed_layout_spread_page | function | fn(book: &Book, spread: &FixedSpread, viewport_width: f32, viewport_height: f32) -> Page
-fixed_layout::fixed_layout_spread_pages | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, cover_alone: bool) -> Result<Vec<Page>>
+fixed_layout::fixed_layout_single_page | function | fn(book: &Book, page_index: usize, viewport_width: f32, viewport_height: f32) -> Result<Option<FixedSheet>>
+fixed_layout::fixed_layout_spread_page | function | fn(book: &Book, spread: &FixedSpread, viewport_width: f32, viewport_height: f32) -> Result<FixedSheet>
+fixed_layout::fixed_layout_spread_pages | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, cover_alone: bool) -> Result<Vec<FixedSheet>>
 fixed_layout::fixed_layout_spreads | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, cover_alone: bool) -> Vec<FixedSpread>
 fixed_layout::fixed_layout_spreads_with_options | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, options: &FixedSpreadOptions) -> Vec<FixedSpread>
 fixed_layout::fixed_layout_width_placement | function | fn(book: &Book, page_index: usize, viewport_width: f32, zoom: f32) -> Option<FixedPagePlacement>
@@ -1909,9 +1915,9 @@ notes::NoteKind | enum [non_exhaustive] | { Footnote, Endnote, Rearnote, Aside }
 notes::NoteReference | struct [non_exhaustive] | { range: ChapterRange, target: Option<BookPosition>, label: String, href: Arc<str>, note: Option<Footnote> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-notes::footnote_for_href | function | fn(book: &Book, href: &str) -> Option<Footnote>
-notes::footnotes | function | fn(book: &Book) -> Vec<Footnote>
-notes::note_references | function | fn(book: &Book) -> Vec<NoteReference>
+notes::footnote_for_href | function | fn(book: &Book, href: &str) -> Result<Option<Footnote>>
+notes::footnotes | function | fn(book: &Book) -> Result<Vec<Footnote>>
+notes::note_references | function | fn(book: &Book) -> Result<Vec<NoteReference>>
 open | function | fn<impl AsRef<Path>>(path: impl AsRef) -> Result<Book>
 open_bytes | function | fn(bytes: &[u8], format: Format) -> Result<Book>
 open_info | function | fn<impl AsRef<Path>>(path: impl AsRef) -> Result<BookInfo>
@@ -1947,11 +1953,11 @@ reading::SpreadPlacement | struct [non_exhaustive] | { page_index: usize, left: 
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 reading::bookmark_heading | function | fn(book: &Book, position: BookPosition) -> Option<String>
-reading::dictionary_context | function | fn(book: &Book, selection: ChapterRange, context_chars: usize) -> Option<DictionaryContext>
+reading::dictionary_context | function | fn(book: &Book, selection: ChapterRange, context_chars: usize) -> Result<Option<DictionaryContext>>
 reading::joins_spread | function | fn(mode: WritingMode, gutter: f32) -> bool
 reading::page_labels | function | fn(book: &Book, pages: &[Page]) -> Vec<PageLabel>
-reading::reading_progress | function | fn(book: &Book, position: BookPosition) -> ReadingProgress
-reading::reading_progress_with | function | fn(book: &Book, position: BookPosition, non_linear: NonLinear) -> ReadingProgress
+reading::reading_progress | function | fn(book: &Book, position: BookPosition) -> Result<ReadingProgress>
+reading::reading_progress_with | function | fn(book: &Book, position: BookPosition, non_linear: NonLinear) -> Result<ReadingProgress>
 reading::spread_for_page | function | fn(spreads: &[Spread], page_index: usize) -> Option<usize>
 reading::spread_gutter | function | fn(mode: WritingMode, gutter: f32, font_size: f32) -> f32
 reading::spread_layout | function | fn(page_count: usize, options: &SpreadOptions) -> Vec<Spread>

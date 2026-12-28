@@ -74,8 +74,8 @@ fn a_position_on_an_object_answers_as_the_text_position_does() {
     );
     assert_eq!(contents::toc_path_at(&book, object).len(), 2);
     assert_eq!(
-        reading::reading_progress(&book, object),
-        reading::reading_progress(&book, text)
+        reading::reading_progress(&book, object).unwrap(),
+        reading::reading_progress(&book, text).unwrap()
     );
     assert_eq!(
         reading::bookmark_heading(&book, object),
@@ -145,8 +145,8 @@ fn a_position_on_an_object_answers_as_the_text_position_does() {
     );
     assert_eq!(object.page_progress_in(pages), text.page_progress_in(pages));
     assert_eq!(
-        reading::reading_progress_with(&book, object, NonLinear::InFlow),
-        reading::reading_progress_with(&book, text, NonLinear::InFlow)
+        reading::reading_progress_with(&book, object, NonLinear::InFlow).unwrap(),
+        reading::reading_progress_with(&book, text, NonLinear::InFlow).unwrap()
     );
     assert_eq!(
         book.cfi_for_position(object).unwrap(),

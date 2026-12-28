@@ -10,7 +10,7 @@
 use crate::assist::svg_name;
 use crate::book::{Book, PageProgressionDirection, TocEntry};
 use crate::html::{is_blank_line_block, ElemId, Inline};
-use crate::html::{parse_chapter_to_report, parse_chapter_without_relations};
+use crate::html::{parse_chapter_to_report, ParsedChapter};
 use crate::location::{BookPosition, CharOffset, TextRange};
 use crate::reading::SpreadDirection;
 use crate::WritingMode;
@@ -42,12 +42,35 @@ pub(crate) fn chapter_indexes(book: &Book) -> HashMap<&str, usize> {
     indexes
 }
 
+/// 章を読んで解析する。読めないか解析が落ちたら、空の章にせずエラーにする。
+pub(crate) fn parse_book_chapter(
+    book: &Book,
+    chapter_index: usize,
+) -> crate::Result<ParsedChapter> {
+    crate::book::guard(|| {
+        let chapter = book
+            .chapter(chapter_index)
+            .ok_or_else(|| crate::Error::invalid_input("the book has no such chapter"))?;
+        Ok(parse_chapter_to_report(
+            chapter.xhtml_str()?,
+            chapter.href(),
+        ))
+    })
+}
+
+/// [`parse_book_chapter`] と同じ。本の章をめぐる関数が使い、エラーに章の番号を付ける。
+pub(crate) fn read_chapter(book: &Book, chapter_index: usize) -> crate::Result<ParsedChapter> {
+    parse_book_chapter(book, chapter_index).map_err(|error| error.in_chapter(chapter_index))
+}
+
 // ---------------------------------------------------------------- progression
 
 /// Spread direction for a book laid out with
 /// [`LayoutSettings::writing_mode`](crate::LayoutSettings::writing_mode)
 /// set to `writing_mode`: the direction
 /// [`effective_page_progression`] turns the pages in.
+///
+/// Not a `Result`: it only reads what the book declares.
 pub fn spread_direction_for_book(
     book: &Book,
     writing_mode: Option<WritingMode>,
@@ -69,6 +92,8 @@ pub fn spread_direction_for_book(
 /// direction, pages turn the way the laid-out text reads: right to left for
 /// vertical text, and for horizontal text left to right unless the book's
 /// language is written right to left. Fixed-layout books ignore the setting.
+///
+/// Not a `Result`: it only reads what the book declares.
 pub fn effective_page_progression(
     book: &Book,
     writing_mode: Option<WritingMode>,
@@ -101,6 +126,9 @@ pub fn effective_page_progression(
 /// position: the last entry at or before `position` in reading order. `None` before the first
 /// entry or when the book has no table of contents. This is the
 /// "highlight the current chapter in the sidebar" lookup.
+///
+/// Not a `Result`: it only looks up the table of contents positions resolved
+/// when the book was opened.
 pub fn toc_entry_index_at(book: &Book, position: BookPosition) -> Option<usize> {
     let mut best: Option<usize> = None;
     for (i, entry) in book.toc.iter().enumerate() {
@@ -116,6 +144,9 @@ pub fn toc_entry_index_at(book: &Book, position: BookPosition) -> Option<usize> 
 }
 
 /// The governing TOC entry itself; see [`toc_entry_index_at`].
+///
+/// Not a `Result`: it only looks up the table of contents positions resolved
+/// when the book was opened.
 pub fn toc_entry_at(book: &Book, position: BookPosition) -> Option<&TocEntry> {
     toc_entry_index_at(book, position).map(|i| &book.toc[i])
 }
@@ -123,6 +154,9 @@ pub fn toc_entry_at(book: &Book, position: BookPosition) -> Option<&TocEntry> {
 /// Breadcrumb of TOC entries from the top level down to the
 /// governing entry (e.g. part > chapter > section), for headers
 /// that show where the reader currently is.
+///
+/// Not a `Result`: it only looks up the table of contents positions resolved
+/// when the book was opened.
 pub fn toc_path_at(book: &Book, position: BookPosition) -> Vec<&TocEntry> {
     let Some(mut index) = toc_entry_index_at(book, position) else {
         return Vec::new();
@@ -182,69 +216,64 @@ pub struct BookStats {
 }
 
 /// Statistics of the book.
-pub fn book_stats(book: &Book) -> BookStats {
-    crate::book::guarded(
-        || BookStats {
-            chapters: Vec::new(),
-            total_chars: 0,
-            total_chars_all: 0,
-            total_images: 0,
-            total_links: 0,
-            toc_entries: 0,
-        },
-        || {
-            let mut chapters = Vec::with_capacity(book.chapters.len());
-            let mut total_chars = 0usize;
-            let mut total_chars_all = 0usize;
-            let mut total_images = 0usize;
-            let mut total_links = 0usize;
-            for (i, chapter) in book.chapters.iter().enumerate() {
-                let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
-                let chars = parsed.plain_text.chars().count();
-                let mut images = 0usize;
-                let mut links = 0usize;
-                let mut prev_link: Option<&str> = None;
-                for block in &parsed.blocks {
-                    for inline in &block.inlines {
-                        match inline {
-                            Inline::Image { .. } | Inline::Svg { .. } => images += 1,
-                            _ => {}
+///
+/// # Errors
+///
+/// When a chapter cannot be read; [`Error::chapter_index`](crate::Error::chapter_index)
+/// says which.
+pub fn book_stats(book: &Book) -> crate::Result<BookStats> {
+    crate::book::guard(|| {
+        let mut chapters = Vec::with_capacity(book.chapters.len());
+        let mut total_chars = 0usize;
+        let mut total_chars_all = 0usize;
+        let mut total_images = 0usize;
+        let mut total_links = 0usize;
+        for (i, chapter) in book.chapters.iter().enumerate() {
+            let parsed = read_chapter(book, i)?;
+            let chars = parsed.plain_text.chars().count();
+            let mut images = 0usize;
+            let mut links = 0usize;
+            let mut prev_link: Option<&str> = None;
+            for block in &parsed.blocks {
+                for inline in &block.inlines {
+                    match inline {
+                        Inline::Image { .. } | Inline::Svg { .. } => images += 1,
+                        _ => {}
+                    }
+                    let at = CharOffset::new(inline.char_offset());
+                    for piece in inline.pieces(TextRange::new(at, at)) {
+                        let link = piece.ctx.and_then(|ctx| ctx.link.as_deref());
+                        if link.is_some() && link != prev_link {
+                            links += 1;
                         }
-                        let at = CharOffset::new(inline.char_offset());
-                        for piece in inline.pieces(TextRange::new(at, at)) {
-                            let link = piece.ctx.and_then(|ctx| ctx.link.as_deref());
-                            if link.is_some() && link != prev_link {
-                                links += 1;
-                            }
-                            prev_link = link;
-                        }
+                        prev_link = link;
                     }
                 }
-                total_chars_all += chars;
-                if chapter.linear {
-                    total_chars += chars;
-                }
-                total_images += images;
-                total_links += links;
-                chapters.push(ChapterStats {
-                    chapter_index: i,
-                    href: chapter.href.clone(),
-                    linear: chapter.linear,
-                    chars,
-                    images,
-                    links,
-                });
             }
-            BookStats {
-                chapters,
-                total_chars,
-                total_chars_all,
-                total_images,
-                total_links,
-                toc_entries: book.toc.len(),
+            total_chars_all += chars;
+            if chapter.linear {
+                total_chars += chars;
             }
-        },
-    )
+            total_images += images;
+            total_links += links;
+            chapters.push(ChapterStats {
+                chapter_index: i,
+                href: chapter.href.clone(),
+                linear: chapter.linear,
+                chars,
+                images,
+                links,
+            });
+        }
+        Ok(BookStats {
+            chapters,
+            total_chars,
+            total_chars_all,
+            total_images,
+            total_links,
+            toc_entries: book.toc.len(),
+        })
+    })
 }
 
 /// 一覧の項目の、いちばん後の行内。
@@ -306,23 +335,33 @@ fn link_kind(href: &str) -> LinkKind {
 
 /// Every link in the book, in reading order, with consecutive
 /// inlines of one anchor merged into a single entry.
-pub fn book_links(book: &Book) -> Vec<BookLink> {
-    crate::book::guarded_default(|| collect_links(book, true))
+///
+/// # Errors
+///
+/// When a chapter cannot be read; [`Error::chapter_index`](crate::Error::chapter_index)
+/// says which.
+pub fn book_links(book: &Book) -> crate::Result<Vec<BookLink>> {
+    crate::book::guard(|| collect_links(book, true))
 }
 
 /// Only the external links (for a "links in this book" list or
 /// a privacy check that the book points outside).
-pub fn external_links(book: &Book) -> Vec<BookLink> {
-    crate::book::guarded_default(|| {
-        collect_links(book, false)
-            .into_iter()
-            .filter(|l| l.kind == LinkKind::External)
-            .collect()
+///
+/// # Errors
+///
+/// When a chapter cannot be read, so that an empty list means the book has no
+/// external link; [`Error::chapter_index`](crate::Error::chapter_index) says
+/// which.
+pub fn external_links(book: &Book) -> crate::Result<Vec<BookLink>> {
+    crate::book::guard(|| {
+        let mut links = collect_links(book, false)?;
+        links.retain(|link| link.kind == LinkKind::External);
+        Ok(links)
     })
 }
 
 /// 本のリンクを読む順に集める。`resolve` なら、本の中のリンクの行き先も埋める。
-fn collect_links(book: &Book, resolve: bool) -> Vec<BookLink> {
+fn collect_links(book: &Book, resolve: bool) -> crate::Result<Vec<BookLink>> {
     let chapters = chapter_indexes(book);
     let mut out: Vec<BookLink> = Vec::new();
     // ほかの章の断片を指す項目の番号を、行き先の章ごとに分ける。
@@ -330,10 +369,10 @@ fn collect_links(book: &Book, resolve: bool) -> Vec<BookLink> {
     // 次のリンクをつなげるかを決める、直前の項目。字のある段落のものと、空白だけの段落のもの。
     let mut last_text: Option<LinkEnd> = None;
     let mut last_blank: Option<LinkEnd> = None;
-    'chapters: for (chapter_index, chapter) in book.chapters.iter().enumerate() {
+    'chapters: for chapter_index in 0..book.chapters.len() {
         #[cfg(test)]
-        count_work(chapter.xhtml.len());
-        let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
+        count_work(book.chapters[chapter_index].xhtml.len());
+        let parsed = read_chapter(book, chapter_index)?;
         for block in &parsed.blocks {
             // 空白だけの段落は本文に字を出さず、位置は次の字を指す。そのリンクは一覧に残すが、
             // 字のあるリンクとはつなげない（つなげると、位置と字がずれる）。
@@ -430,10 +469,9 @@ fn collect_links(book: &Book, resolve: bool) -> Vec<BookLink> {
     }
     // 行き先の章は 1 つずつ解析し、要る位置を写したら手放す。
     for (target, links) in pending {
-        let chapter = &book.chapters[target];
         #[cfg(test)]
-        count_work(chapter.xhtml.len());
-        let anchors = parse_chapter_without_relations(&chapter.xhtml, &chapter.href).anchors;
+        count_work(book.chapters[target].xhtml.len());
+        let anchors = read_chapter(book, target)?.anchors;
         for link in links {
             let link = &mut out[link];
             let found = link
@@ -445,7 +483,7 @@ fn collect_links(book: &Book, resolve: bool) -> Vec<BookLink> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn anchor_offset(anchors: &HashMap<String, usize>, fragment: &str) -> Option<CharOffset> {
@@ -482,24 +520,30 @@ impl ChapterImage {
     /// list was made from. `None` for a URL outside the book, which is never
     /// fetched, and when there is nothing to read. The bytes may not be a
     /// usable image.
-    pub fn bytes(&self, book: &Book) -> Option<Arc<[u8]>> {
-        crate::book::guarded_default(|| match &self.source {
-            ImageSource::Book(name) => book.image(name),
-            ImageSource::External(_) => None,
+    ///
+    /// # Errors
+    ///
+    /// When the chapter that holds a `data:` URL or an SVG cannot be read.
+    pub fn bytes(&self, book: &Book) -> crate::Result<Option<Arc<[u8]>>> {
+        crate::book::guard(|| match &self.source {
+            ImageSource::Book(name) => Ok(book.image(name)),
+            ImageSource::External(_) => Ok(None),
             ImageSource::Data | ImageSource::InlineSvg => {
-                let chapter = book.chapters.get(self.at.chapter_index)?;
-                let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
-                let inline = parsed
+                if book.chapter(self.at.chapter_index).is_none() {
+                    return Ok(None);
+                }
+                let parsed = parse_book_chapter(book, self.at.chapter_index)?;
+                let found = parsed
                     .blocks
                     .iter()
                     .flat_map(|block| &block.inlines)
                     .filter(|inline| matches!(inline, Inline::Image { .. } | Inline::Svg { .. }))
-                    .nth(self.nth)?;
-                match inline {
-                    Inline::Image { src, .. } => crate::data_url::decode(src).map(Arc::from),
-                    Inline::Svg { markup, .. } => Some(Arc::from(markup.as_bytes())),
+                    .nth(self.nth);
+                Ok(match found {
+                    Some(Inline::Image { src, .. }) => crate::data_url::decode(src).map(Arc::from),
+                    Some(Inline::Svg { markup, .. }) => Some(Arc::from(markup.as_bytes())),
                     _ => None,
-                }
+                })
             }
         })
     }
@@ -524,11 +568,16 @@ pub enum ImageSource {
 /// The `media` attribute of a `source` in a `picture` is not evaluated here, so
 /// a source that has one is not listed. The images a page shows are in the
 /// items of its [`Page`](crate::Page).
-pub fn book_images(book: &Book) -> Vec<ChapterImage> {
-    crate::book::guarded_default(|| {
+///
+/// # Errors
+///
+/// When a chapter cannot be read; [`Error::chapter_index`](crate::Error::chapter_index)
+/// says which.
+pub fn book_images(book: &Book) -> crate::Result<Vec<ChapterImage>> {
+    crate::book::guard(|| {
         let mut out = Vec::new();
-        for (chapter_index, chapter) in book.chapters.iter().enumerate() {
-            let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
+        for chapter_index in 0..book.chapters.len() {
+            let parsed = read_chapter(book, chapter_index)?;
             let mut nth = 0;
             for block in &parsed.blocks {
                 for inline in &block.inlines {
@@ -576,12 +625,12 @@ pub fn book_images(book: &Book) -> Vec<ChapterImage> {
                         nth += 1;
                     }
                     if out.len() >= MAX_CATALOG_ITEMS {
-                        return out;
+                        return Ok(out);
                     }
                 }
             }
         }
-        out
+        Ok(out)
     })
 }
 
@@ -691,16 +740,16 @@ mod tests {
     #[test]
     fn stats_links_images() {
         let book = sample_book();
-        let stats = book_stats(&book);
+        let stats = book_stats(&book).unwrap();
         assert_eq!(stats.chapters.len(), 3);
         assert!(stats.total_chars > 0);
         assert_eq!(stats.total_images, 2);
-        let links = book_links(&book);
+        let links = book_links(&book).unwrap();
         assert_eq!(links.len(), 2);
         assert_eq!(links[0].kind, LinkKind::Internal);
         assert_eq!(links[0].target.map(|t| t.chapter_index), Some(1));
-        assert_eq!(external_links(&book).len(), 1);
-        let images = book_images(&book);
+        assert_eq!(external_links(&book).unwrap().len(), 1);
+        let images = book_images(&book).unwrap();
         assert_eq!(images[0].alt, "挿絵");
         assert!(is_image_only_chapter(&book, 2).unwrap());
         assert!(!is_image_only_chapter(&book, 0).unwrap());
@@ -721,7 +770,11 @@ mod tests {
             <img src=\"file:/a.png\"/><img src=\" DATA:image/png;base64,//8=\"/>\
             <svg width=\"1\" height=\"1\"></svg></p></body></html>"
             .to_string();
-        let sources: Vec<_> = book_images(&book).into_iter().map(|i| i.source).collect();
+        let sources: Vec<_> = book_images(&book)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.source)
+            .collect();
         let external = |url: &str| ImageSource::External(url.to_string());
         assert_eq!(
             sources,
@@ -745,7 +798,11 @@ mod tests {
         book.chapters[0].xhtml =
             "<html><body><p><img src=\"./data:1.png\"/></p></body></html>".to_string();
         book.insert_image("data:1.png", vec![0u8; 4]);
-        let sources: Vec<_> = book_images(&book).into_iter().map(|i| i.source).collect();
+        let sources: Vec<_> = book_images(&book)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.source)
+            .collect();
         assert_eq!(sources, [ImageSource::Book("data:1.png".to_string())]);
     }
 

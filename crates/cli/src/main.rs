@@ -132,10 +132,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let spread = spreads
             .get(page)
             .ok_or_else(|| format!("page {page} out of range ({} spreads)", spreads.len()))?;
-        (
-            vec![fixed_layout_spread_page(&book, spread, width, height)],
-            page,
-        )
+        let sheet = fixed_layout_spread_page(&book, spread, width, height)?;
+        for warning in &sheet.warnings {
+            eprintln!("{}", warning.message);
+        }
+        (vec![sheet.page], page)
     } else {
         let laid = engine
             .session(book.clone())

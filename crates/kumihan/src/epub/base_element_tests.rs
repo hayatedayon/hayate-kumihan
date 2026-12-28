@@ -178,9 +178,9 @@ fn the_base_does_not_move_positions() {
     );
     let (plain, based) = (plain.chapter_cfi(0).unwrap(), based.chapter_cfi(0).unwrap());
     for at in 0..7 {
-        let cfi = plain.cfi_for(CharOffset::new(at));
+        let cfi = plain.cfi_for(CharOffset::new(at)).unwrap();
         assert!(cfi.is_some());
-        assert_eq!(cfi, based.cfi_for(CharOffset::new(at)));
+        assert_eq!(cfi, based.cfi_for(CharOffset::new(at)).unwrap());
     }
 }
 

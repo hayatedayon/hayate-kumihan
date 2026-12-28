@@ -668,7 +668,7 @@ pub use display::{
     Transform,
 };
 #[doc(no_inline)]
-pub use fixed_layout::{FixedPagePlacement, FixedSpread};
+pub use fixed_layout::{FixedPagePlacement, FixedSheet, FixedSpread};
 #[doc(no_inline)]
 pub use glyph_paint::{
     ColorStop, GlyphBrush, GlyphComposite, GlyphPaintFeatures, GradientSpread, LinearBrush,
@@ -3594,8 +3594,10 @@ mod tests {
             has_more_than_image: false,
         }];
         // Image-only path leaves it empty; typeset path fills it.
-        let empty = fixed_layout_single_page(&book, 0, 1200.0, 1600.0).unwrap();
-        assert!(empty.items.is_empty());
+        let empty = fixed_layout_single_page(&book, 0, 1200.0, 1600.0)
+            .unwrap()
+            .unwrap();
+        assert!(empty.page.items.is_empty());
         let page = engine
             .session(book.clone())
             .unwrap()
@@ -5778,7 +5780,7 @@ mod layout_tests {
             .collect();
         assert_eq!(String::from_iter(&plain[offset..offset + 2]), "終章");
         let at = BookPosition::new(0, CharOffset::new(offset));
-        let cfi = book.cfi_for_position(at).unwrap();
+        let cfi = book.cfi_for_position(at).unwrap().unwrap();
         assert_eq!(book.resolve_cfi(&cfi).unwrap(), at);
         let hits = crate::search::search_book(&book, "終章", &Default::default())
             .unwrap()
@@ -8368,7 +8370,8 @@ mod linear_tests {
                 &book,
                 BookPosition::new(page.chapter_index, page.char_start),
                 NonLinear::InFlow,
-            );
+            )
+            .unwrap();
             let numbers = progress.position.page_progress_in(&pages).unwrap();
             assert_eq!(numbers.page_index, page_index);
             assert_eq!(numbers.total_pages, total);
@@ -8381,22 +8384,25 @@ mod linear_tests {
             &book,
             BookPosition::new(1, CharOffset::new(10)),
             NonLinear::InFlow,
-        );
+        )
+        .unwrap();
         assert_eq!(at_notes.total_chars, all);
         assert_eq!(at_notes.chars_before, chars(0) + 10);
         let last = reading::reading_progress_with(
             &book,
             BookPosition::new(3, CharOffset::new(0)),
             NonLinear::InFlow,
-        );
+        )
+        .unwrap();
         assert_eq!(last.chars_before, chars(0) + chars(1) + chars(2));
         // The default counts the main flow only, and
         // `reading_progress` keeps doing so.
-        let default = reading::reading_progress(&book, BookPosition::new(3, CharOffset::new(0)));
+        let default =
+            reading::reading_progress(&book, BookPosition::new(3, CharOffset::new(0))).unwrap();
         assert_eq!(default.total_chars, all - chars(1));
         assert_eq!(default.chars_before, chars(0) + chars(2));
         let notes_default =
-            reading::reading_progress(&book, BookPosition::new(1, CharOffset::new(10)));
+            reading::reading_progress(&book, BookPosition::new(1, CharOffset::new(10))).unwrap();
         assert_eq!(notes_default.chars_before, chars(0));
     }
 
@@ -9424,7 +9430,7 @@ mod coverage_tests {
     /// 空の結果（または `Err`）を返す。解析の入口で落ちるように仕掛けて、全部を通す。
     #[test]
     fn public_functions_that_read_a_book_return_instead_of_panicking() {
-        use crate::assist::{accessibility_tree, dictionary_lookup, ruby_readings};
+        use crate::assist::{dictionary_lookup, ruby_readings};
         use crate::contents::{
             book_images, book_links, book_stats, external_links, is_image_only_chapter,
         };
@@ -9450,14 +9456,14 @@ mod coverage_tests {
         let _ = search_book(&book, "本文", &options);
         let _ = search_book(&book, "本.", &regex);
         {
-            let _ = footnotes(&book);
-            let _ = note_references(&book);
-            let _ = footnote_for_href(&book, "c.xhtml#a");
+            assert!(footnotes(&book).is_err());
+            assert!(note_references(&book).is_err());
+            assert!(footnote_for_href(&book, "c.xhtml#a").is_err());
         }
-        let _ = book_stats(&book);
-        let _ = book_links(&book);
-        let _ = external_links(&book);
-        let _ = book_images(&book);
+        assert!(book_stats(&book).is_err());
+        assert!(book_links(&book).is_err());
+        assert!(external_links(&book).is_err());
+        assert!(book_images(&book).is_err());
         assert!(is_image_only_chapter(&book, 0).is_err());
         {
             let _ = book.cfi_for_position(BookPosition::new(0, CharOffset::new(1)));
@@ -9476,7 +9482,7 @@ mod coverage_tests {
             )
             .chapter_ranges(&book);
         }
-        let _ = accessibility_tree(&book, 0);
+        assert!(book.chapter(0).unwrap().accessibility_tree().is_err());
         assert!(ruby_readings(&book, 0).is_err());
         assert!(book
             .chapter(0)
@@ -9573,9 +9579,7 @@ mod coverage_tests {
             ("assist.rs", "dictionary_lookup"),
             ("assist.rs", "hit_context"),
             ("speech.rs", "speech_segments"),
-            ("reading.rs", "bookmark_heading"),
             ("reading.rs", "dictionary_context"),
-            ("reading.rs", "page_labels"),
             ("speech.rs", "chapter_ssml"),
             ("speech.rs", "book_ssml"),
             ("cover.rs", "cover_image"),

@@ -101,7 +101,7 @@ pub struct UnreadChapter {
     /// The chapter's index in the reading order.
     pub chapter_index: usize,
     /// Why it was not read. [`Error::chapter_index`] gives the chapter too.
-    /// A message longer than 512 bytes is cut there.
+    /// A message longer than 512 bytes is cut to fit and ends in `…`.
     pub error: Error,
 }
 

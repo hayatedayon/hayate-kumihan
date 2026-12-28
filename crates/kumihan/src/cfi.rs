@@ -119,6 +119,14 @@ impl ChapterCfi<'_> {
     /// clamp to the end. `None` if no CFI leads back to the position, which
     /// can happen only in markup nested too deeply.
     ///
+    /// The other functions here that write a CFI answer `None` and fail in the
+    /// same way.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Panicked`](crate::ErrorKind::Panicked) if the library
+    /// panics on the chapter.
+    ///
     /// The CFI is the numeric path alone. At a line break or a tab that counts
     /// as a space of the plain text, it ends in the parameter
     /// `[;vnd.hayate.ws=1]`, and so does the start of a range CFI there:
@@ -128,10 +136,12 @@ impl ChapterCfi<'_> {
     /// Other reading systems can ignore it: the number is the offset in front of
     /// the character in the document. For a position that is stored, use
     /// [`cfi_with_text`](Self::cfi_with_text).
-    pub fn cfi_for(&self, offset: CharOffset) -> Option<String> {
-        crate::book::guarded_default(|| {
-            let point = self.paths.point(offset.get())?;
-            Some(format!("epubcfi({})", format_components(&point)))
+    pub fn cfi_for(&self, offset: CharOffset) -> Result<Option<String>> {
+        crate::book::guard(|| {
+            Ok(self
+                .paths
+                .point(offset.get())
+                .map(|point| format!("epubcfi({})", format_components(&point))))
         })
     }
 
@@ -144,17 +154,21 @@ impl ChapterCfi<'_> {
     /// space. Characters that the chapter plain text does not have, such as the reading in
     /// an `rt`, are left out, which differs from the specification; a reading system that
     /// does not find the asserted text in its document should ignore it.
-    pub fn cfi_with_text(&self, offset: CharOffset, context_chars: usize) -> Option<String> {
-        crate::book::guarded_default(|| self.paths.cfi_with_text(offset, context_chars))
+    pub fn cfi_with_text(
+        &self,
+        offset: CharOffset,
+        context_chars: usize,
+    ) -> Result<Option<String>> {
+        crate::book::guard(|| Ok(self.paths.cfi_with_text(offset, context_chars)))
     }
 
     /// The range CFI of a range in this chapter. A range that starts inside a
     /// formula starts at the formula. For a range that is stored, use
     /// [`cfi_for_range_with_text`](Self::cfi_for_range_with_text).
-    pub fn cfi_for_range(&self, range: TextRange) -> Option<String> {
-        crate::book::guarded_default(|| {
-            let (start, end) = self.paths.ends(range.start().get(), range.end().get())?;
-            Some(format_range(&start, &end))
+    pub fn cfi_for_range(&self, range: TextRange) -> Result<Option<String>> {
+        crate::book::guard(|| {
+            let ends = self.paths.ends(range.start().get(), range.end().get());
+            Ok(ends.map(|(start, end)| format_range(&start, &end)))
         })
     }
 
@@ -164,8 +178,8 @@ impl ChapterCfi<'_> {
         &self,
         range: TextRange,
         context_chars: usize,
-    ) -> Option<String> {
-        crate::book::guarded_default(|| self.paths.cfi_for_range_with_text(range, context_chars))
+    ) -> Result<Option<String>> {
+        crate::book::guard(|| Ok(self.paths.cfi_for_range_with_text(range, context_chars)))
     }
 
     /// The position a CFI names in this chapter. A range CFI gives its start.
@@ -694,16 +708,21 @@ impl Book {
     /// let book = BookBuilder::new().chapter_html("c.xhtml", xhtml).build()?;
     ///
     /// let position = BookPosition::new(0, CharOffset::new(2));
-    /// let cfi = book.cfi_for_position(position).unwrap();
+    /// let cfi = book.cfi_for_position(position)?.unwrap();
     /// assert_eq!(cfi, "epubcfi(/6/2!/4/2/1:2[本文,です。])");
     /// assert_eq!(book.resolve_cfi(&cfi).unwrap(), position);
     /// # Ok::<(), hayate_kumihan::Error>(())
     /// ```
-    pub fn cfi_for_position(&self, position: BookPosition) -> Option<String> {
-        crate::book::guarded_default(|| {
-            ChapterPaths::build(self, position.chapter_index)
-                .ok()?
-                .cfi_with_text(position.char_offset, STORED_CONTEXT_CHARS)
+    ///
+    /// # Errors
+    ///
+    /// When the chapter cannot be read, and
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) when the
+    /// book has no such chapter or the chapter is too large for CFIs.
+    pub fn cfi_for_position(&self, position: BookPosition) -> Result<Option<String>> {
+        crate::book::guard(|| {
+            let paths = ChapterPaths::build(self, position.chapter_index)?;
+            Ok(paths.cfi_with_text(position.char_offset, STORED_CONTEXT_CHARS))
         })
     }
 
@@ -713,20 +732,32 @@ impl Book {
     /// them, as [`cfi_for_position`](Self::cfi_for_position) does, so the
     /// string holds text of the book; [`ChapterCfi::cfi_for_range`] writes a
     /// range in one chapter without it.
-    pub fn cfi_for_range(&self, range: BookRange) -> Option<String> {
-        crate::book::guarded_default(|| {
+    ///
+    /// # Errors
+    ///
+    /// When a chapter cannot be read, and
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) when the
+    /// book has no such chapter or the chapter is too large for CFIs.
+    pub fn cfi_for_range(&self, range: BookRange) -> Result<Option<String>> {
+        crate::book::guard(|| {
             let (start, end) = (range.start(), range.end());
-            let first = ChapterPaths::build(self, start.chapter_index).ok()?;
+            let build =
+                |index| ChapterPaths::build(self, index).map_err(|error| error.in_chapter(index));
+            let first = build(start.chapter_index)?;
             if end.chapter_index == start.chapter_index {
                 let range = TextRange::new(start.char_offset, end.char_offset);
-                return first.cfi_for_range_with_text(range, STORED_CONTEXT_CHARS);
+                return Ok(first.cfi_for_range_with_text(range, STORED_CONTEXT_CHARS));
             }
-            let last = ChapterPaths::build(self, end.chapter_index).ok()?;
-            let mut a = first.point_at(start.char_offset.get(), true)?;
+            let last = build(end.chapter_index)?;
+            let (Some(mut a), Some(mut b)) = (
+                first.point_at(start.char_offset.get(), true),
+                last.point(end.char_offset.get()),
+            ) else {
+                return Ok(None);
+            };
             first.assert_text(&mut a, start.char_offset.get(), STORED_CONTEXT_CHARS);
-            let mut b = last.point(end.char_offset.get())?;
             last.assert_text(&mut b, end.char_offset.get(), STORED_CONTEXT_CHARS);
-            Some(format_range(&a, &b))
+            Ok(Some(format_range(&a, &b)))
         })
     }
 
@@ -740,11 +771,16 @@ impl Book {
     /// [`cfi_for_range_with_text`](ChapterCfi::cfi_for_range_with_text) for
     /// each, with 16 characters of context to get the same string: every call
     /// here first compares the chapter with the one it remembers reading.
-    pub fn cfi_for_chapter_range(&self, range: ChapterRange) -> Option<String> {
-        crate::book::guarded_default(|| {
-            ChapterPaths::build(self, range.chapter_index())
-                .ok()?
-                .cfi_for_range_with_text(range.range(), STORED_CONTEXT_CHARS)
+    ///
+    /// # Errors
+    ///
+    /// When the chapter cannot be read, and
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) when the
+    /// book has no such chapter or the chapter is too large for CFIs.
+    pub fn cfi_for_chapter_range(&self, range: ChapterRange) -> Result<Option<String>> {
+        crate::book::guard(|| {
+            let paths = ChapterPaths::build(self, range.chapter_index())?;
+            Ok(paths.cfi_for_range_with_text(range.range(), STORED_CONTEXT_CHARS))
         })
     }
 
@@ -2240,7 +2276,7 @@ impl<'a> crate::book::Chapter<'a> {
     /// let book = Book::from_html("<html><body><p>朝の海辺</p></body></html>", "作例")?;
     /// let chapter = book.chapter(0).expect("a chapter");
     /// // Made where it is needed, and not kept.
-    /// let cfi = chapter.cfi()?.cfi_with_text(CharOffset::new(2), 16);
+    /// let cfi = chapter.cfi()?.cfi_with_text(CharOffset::new(2), 16)?;
     /// let position = chapter.cfi()?.resolve(&cfi.expect("a CFI"))?;
     /// assert_eq!(position, CharOffset::new(2));
     /// # Ok::<(), hayate_kumihan::Error>(())
@@ -2285,7 +2321,7 @@ mod tests {
     }
 
     fn cfi_for_position(book: &Book, position: BookPosition) -> Option<String> {
-        book.cfi_for_position(position).map(path_only)
+        book.cfi_for_position(position).unwrap().map(path_only)
     }
 
     fn resolve_cfi(book: &Book, cfi: &str) -> Option<BookPosition> {
@@ -2294,6 +2330,7 @@ mod tests {
 
     fn cfi_for_range(book: &Book, start: BookPosition, end: BookPosition) -> Option<String> {
         book.cfi_for_range(BookRange::new(start, end))
+            .unwrap()
             .map(path_only)
     }
 
@@ -2309,6 +2346,7 @@ mod tests {
         book.chapter_cfi(position.chapter_index)
             .ok()?
             .cfi_with_text(position.char_offset, context_chars)
+            .unwrap()
     }
 
     #[test]
@@ -2366,7 +2404,7 @@ mod tests {
         let cfi = book.cfi_for_position(BookPosition::new(0, CharOffset::new(0)));
         MAX_BYTES.set(MAX_COUNT_BYTES);
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
-        assert_eq!(cfi, None);
+        assert_eq!(cfi.unwrap_err().kind(), ErrorKind::InvalidInput);
         assert!(book.chapter_cfi(0).is_ok());
     }
 
@@ -2418,7 +2456,7 @@ mod tests {
         let mut book = book();
         book.chapters[0].xhtml = "<meta/><link/><div>あ</div><p>い</p>".to_string();
         let at = BookPosition::new(0, CharOffset::new(2));
-        let cfi = book.cfi_for_position(at).unwrap();
+        let cfi = book.cfi_for_position(at).unwrap().unwrap();
         assert_eq!(cfi, "epubcfi(/6/4[chap01ref]!/4/1:0[あ,い])");
         assert_eq!(book.resolve_cfi(&cfi).unwrap(), at);
     }
@@ -2606,17 +2644,23 @@ mod tests {
                 let len = chapter_plain_text(chapter).chars().count();
                 for offset in (0..=len + 1).map(CharOffset::new) {
                     let at = BookPosition::new(index, offset);
-                    let cfi = book.cfi_for_position(at);
-                    assert_eq!(cfis.cfi_with_text(offset, STORED_CONTEXT_CHARS), cfi);
+                    let cfi = book.cfi_for_position(at).unwrap();
+                    assert_eq!(
+                        cfis.cfi_with_text(offset, STORED_CONTEXT_CHARS).unwrap(),
+                        cfi
+                    );
                     let cfi = cfi.unwrap();
                     assert_eq!(
                         cfis.resolve(&cfi).unwrap(),
                         book.resolve_cfi(&cfi).unwrap().char_offset
                     );
                     let range = TextRange::new(offset, CharOffset::new(len));
-                    let ranged = book.cfi_for_chapter_range(ChapterRange::new(index, range));
+                    let ranged = book
+                        .cfi_for_chapter_range(ChapterRange::new(index, range))
+                        .unwrap();
                     assert_eq!(
-                        cfis.cfi_for_range_with_text(range, STORED_CONTEXT_CHARS),
+                        cfis.cfi_for_range_with_text(range, STORED_CONTEXT_CHARS)
+                            .unwrap(),
                         ranged
                     );
                     let ranged = ranged.unwrap();
@@ -2631,6 +2675,7 @@ mod tests {
         let first = book.chapter_cfi(0).unwrap();
         let other = book
             .cfi_for_position(BookPosition::new(1, CharOffset::new(1)))
+            .unwrap()
             .unwrap();
         assert_eq!(
             first.resolve(&other).unwrap_err().kind(),
@@ -2928,10 +2973,8 @@ mod tests {
         ] {
             assert_eq!(resolve_cfi(&book, bad), None, "{bad:.60}");
         }
-        assert_eq!(
-            cfi_for_position(&book, BookPosition::new(99, CharOffset::new(0))),
-            None
-        );
+        let missing = book.cfi_for_position(BookPosition::new(99, CharOffset::new(0)));
+        assert_eq!(missing.unwrap_err().kind(), ErrorKind::InvalidInput);
     }
 
     /// 隠す指定があっても、CFI の段は元の XHTML の木で数える。
@@ -2964,6 +3007,7 @@ mod tests {
                 .chapter_cfi(0)
                 .unwrap()
                 .cfi_for(position.char_offset)
+                .unwrap()
                 .unwrap();
             assert_eq!(cfi, "epubcfi(/6/2!/4/4/1:1)", "{hidden}");
             assert_eq!(book.resolve_cfi(&cfi).unwrap(), position, "{hidden}");
@@ -3007,7 +3051,7 @@ mod tests {
         let book = three_chapter_book();
         let spanning = BookRange::new(at(0, 3), at(2, 2));
         assert_eq!(
-            spanning.chapter_ranges(&book),
+            spanning.chapter_ranges(&book).unwrap(),
             vec![
                 ChapterRange::new(0, range(3, 5)),
                 ChapterRange::new(1, range(0, 5)),
@@ -3016,7 +3060,7 @@ mod tests {
         );
         let inside = BookRange::new(at(1, 1), at(1, 4));
         assert_eq!(
-            inside.chapter_ranges(&book),
+            inside.chapter_ranges(&book).unwrap(),
             vec![ChapterRange::new(1, range(1, 4))]
         );
     }
@@ -3027,12 +3071,12 @@ mod tests {
         let backwards = BookRange::new(at(2, 2), at(0, 3));
         let forwards = BookRange::new(at(0, 3), at(2, 2));
         assert_eq!(
-            backwards.chapter_ranges(&book),
-            forwards.chapter_ranges(&book)
+            backwards.chapter_ranges(&book).unwrap(),
+            forwards.chapter_ranges(&book).unwrap()
         );
         let same_chapter = BookRange::new(at(1, 4), at(1, 1));
         assert_eq!(
-            same_chapter.chapter_ranges(&book),
+            same_chapter.chapter_ranges(&book).unwrap(),
             vec![ChapterRange::new(1, range(1, 4))]
         );
     }
@@ -3043,27 +3087,27 @@ mod tests {
         // A range inside one chapter is given back as it is.
         let inside = BookRange::new(at(0, 2), at(0, 99));
         assert_eq!(
-            inside.chapter_ranges(&book),
+            inside.chapter_ranges(&book).unwrap(),
             vec![ChapterRange::new(0, range(2, 99))]
         );
         // A start past the chapter's end stops at the end.
         let past_end = BookRange::new(at(0, 99), at(1, 2));
         assert_eq!(
-            past_end.chapter_ranges(&book),
+            past_end.chapter_ranges(&book).unwrap(),
             vec![ChapterRange::new(1, range(0, 2))]
         );
         // A start at the end of its chapter leaves nothing in that chapter.
         let from_end = BookRange::new(at(0, 5), at(1, 2));
         assert_eq!(
-            from_end.chapter_ranges(&book),
+            from_end.chapter_ranges(&book).unwrap(),
             vec![ChapterRange::new(1, range(0, 2))]
         );
         // An empty range, and a range in a chapter the book does not have.
         let empty = BookRange::new(at(1, 2), at(1, 2));
-        assert!(empty.chapter_ranges(&book).is_empty());
+        assert!(empty.chapter_ranges(&book).unwrap().is_empty());
         let missing = BookRange::new(at(1, 3), at(7, 1));
         assert_eq!(
-            missing.chapter_ranges(&book),
+            missing.chapter_ranges(&book).unwrap(),
             vec![
                 ChapterRange::new(1, range(3, 5)),
                 ChapterRange::new(2, range(0, 5))
@@ -3358,11 +3402,11 @@ mod tests {
         for offset in [0, 3, 7] {
             for chapter in [1, 0] {
                 let at = BookPosition::new(chapter, CharOffset::new(offset));
-                cfis.push(book.cfi_for_position(at).unwrap());
+                cfis.push(book.cfi_for_position(at).unwrap().unwrap());
             }
         }
         let across = BookRange::new(at(0, 2), BookPosition::new(1, CharOffset::new(3)));
-        cfis.push(book.cfi_for_range(across).unwrap());
+        cfis.push(book.cfi_for_range(across).unwrap().unwrap());
         cfis.push("epubcfi(/6/100!/4/2/1:0)".to_string());
         cfis.push("nonsense".to_string());
         let answers = book.resolve_cfis(&cfis);
@@ -3384,6 +3428,7 @@ mod tests {
             .chapter_cfi(0)
             .unwrap()
             .cfi_for_range_with_text(TextRange::new(CharOffset::new(2), CharOffset::new(6)), 4)
+            .unwrap()
             .unwrap();
         // 両端に、章の字の主張が付く。
         assert!(
@@ -3410,8 +3455,11 @@ mod tests {
             let chapter = book.chapter_cfi(0).unwrap();
             for offset in 0..=chapter_plain_text(&book.chapters[0]).chars().count() {
                 for cfi in [
-                    chapter.cfi_for(CharOffset::new(offset)).unwrap(),
-                    chapter.cfi_with_text(CharOffset::new(offset), 6).unwrap(),
+                    chapter.cfi_for(CharOffset::new(offset)).unwrap().unwrap(),
+                    chapter
+                        .cfi_with_text(CharOffset::new(offset), 6)
+                        .unwrap()
+                        .unwrap(),
                 ] {
                     let answer = chapter.resolve_detailed(&cfi).unwrap();
                     assert_eq!(answer.how, CfiMatch::Exact, "{body} {offset} {cfi}");
@@ -3428,7 +3476,7 @@ mod tests {
             (0..3)
                 .map(|offset| {
                     let position = BookPosition::new(0, CharOffset::new(offset));
-                    let cfi = book.cfi_for_position(position).unwrap();
+                    let cfi = book.cfi_for_position(position).unwrap().unwrap();
                     assert_eq!(book.resolve_cfi(&cfi).unwrap(), position);
                     cfi
                 })
@@ -3455,6 +3503,7 @@ mod tests {
                 let range = TextRange::new(CharOffset::new(i % 3), CharOffset::new(i % 3 + 2));
                 book.cfi_for_chapter_range(ChapterRange::new(i % chapters, range))
                     .unwrap()
+                    .unwrap()
             })
             .collect();
         // 写しは章の読みの覚えを共有するので、作り直した本で読みを数える。
@@ -3463,7 +3512,7 @@ mod tests {
         let ranges: Vec<ChapterRange> = book
             .resolve_cfis(&cfis)
             .into_iter()
-            .flat_map(|answer| answer.unwrap().range.chapter_ranges(&book))
+            .flat_map(|answer| answer.unwrap().range.chapter_ranges(&book).unwrap())
             .collect();
         assert_eq!(ranges.len(), 1000);
         assert_eq!(
@@ -3508,7 +3557,10 @@ mod tests {
         let chapter = book.chapter_cfi(0).unwrap();
         let len = chapter_plain_text(&book.chapters[0]).chars().count();
         for offset in 0..=len {
-            let cfi = chapter.cfi_with_text(CharOffset::new(offset), 16).unwrap();
+            let cfi = chapter
+                .cfi_with_text(CharOffset::new(offset), 16)
+                .unwrap()
+                .unwrap();
             let (_, how) = resolved(&book, &cfi);
             assert_eq!(how, CfiMatch::Exact, "{offset}: {cfi}");
         }
@@ -3613,7 +3665,7 @@ mod tests {
             };
             for offset in 0..=plain.len() {
                 let at = CharOffset::new(offset);
-                for written in [cfi.cfi_for(at), cfi.cfi_with_text(at, 16)] {
+                for written in [cfi.cfi_for(at).unwrap(), cfi.cfi_with_text(at, 16).unwrap()] {
                     let written = written.unwrap();
                     let back = cfi.resolve(&written).unwrap().get();
                     if !same(offset, back) {
@@ -3624,7 +3676,7 @@ mod tests {
             for start in 0..=plain.len() {
                 for end in start..=plain.len() {
                     let range = TextRange::new(CharOffset::new(start), CharOffset::new(end));
-                    let written = cfi.cfi_for_range(range).unwrap();
+                    let written = cfi.cfi_for_range(range).unwrap().unwrap();
                     let back = cfi.resolve_range(&written).unwrap();
                     let (a, b) = (back.start().get(), back.end().get());
                     let start_ok = same(start, a) || (formula(start) && a < start);

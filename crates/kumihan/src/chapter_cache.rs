@@ -368,8 +368,8 @@ mod tests {
             fresh.cached_text(index, Admit::Evict).unwrap()
         );
         let at = BookPosition::new(index, CharOffset::new(3));
-        let cfi = fresh.cfi_for_position(at).unwrap();
-        assert_eq!(book.cfi_for_position(at).as_ref(), Some(&cfi));
+        let cfi = fresh.cfi_for_position(at).unwrap().unwrap();
+        assert_eq!(book.cfi_for_position(at).unwrap().as_ref(), Some(&cfi));
         assert_eq!(book.resolve_cfi(&cfi).unwrap(), at);
     }
 
@@ -392,16 +392,26 @@ mod tests {
                 expected
             );
             let map_first = fresh.clone();
-            map_first.cfi_for_position(BookPosition::new(0, CharOffset::new(0)));
+            map_first
+                .cfi_for_position(BookPosition::new(0, CharOffset::new(0)))
+                .unwrap();
             assert_eq!(
                 *map_first.cached_text(0, Admit::Evict).unwrap().unwrap(),
                 expected
             );
             for offset in 0..=expected.chars().count() {
                 let at = BookPosition::new(0, CharOffset::new(offset));
-                let cfi = fresh.clone().cfi_for_position(at);
-                assert_eq!(text_first.cfi_for_position(at), cfi, "{body:?} {offset}");
-                assert_eq!(map_first.cfi_for_position(at), cfi, "{body:?} {offset}");
+                let cfi = fresh.clone().cfi_for_position(at).unwrap();
+                assert_eq!(
+                    text_first.cfi_for_position(at).unwrap(),
+                    cfi,
+                    "{body:?} {offset}"
+                );
+                assert_eq!(
+                    map_first.cfi_for_position(at).unwrap(),
+                    cfi,
+                    "{body:?} {offset}"
+                );
                 let Some(cfi) = cfi else { continue };
                 let resolved = fresh.clone().resolve_cfi(&cfi).ok();
                 assert_eq!(text_first.resolve_cfi(&cfi).ok(), resolved, "{cfi}");
@@ -417,7 +427,9 @@ mod tests {
         let first = text(&book);
         assert!(Arc::ptr_eq(&first, &text(&book)));
         assert_reads_as_a_fresh_copy(&book, 0);
-        let before = book.cfi_for_position(BookPosition::new(0, CharOffset::new(3)));
+        let before = book
+            .cfi_for_position(BookPosition::new(0, CharOffset::new(3)))
+            .unwrap();
         // 同じ場所の、同じ長さの書き換え。
         let at = book.chapters[0].xhtml.as_ptr();
         let from = book.chapters[0].xhtml.find('朝').unwrap();
@@ -427,7 +439,9 @@ mod tests {
         assert_eq!(book.chapters[0].xhtml.as_ptr(), at);
         assert_eq!(&*text(&book), "夜の海辺");
         assert_reads_as_a_fresh_copy(&book, 0);
-        let after = book.cfi_for_position(BookPosition::new(0, CharOffset::new(3)));
+        let after = book
+            .cfi_for_position(BookPosition::new(0, CharOffset::new(3)))
+            .unwrap();
         assert_ne!(before, after, "the CFI asserts the new text");
     }
 

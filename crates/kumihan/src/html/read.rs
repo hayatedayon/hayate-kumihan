@@ -355,6 +355,7 @@ pub(crate) fn parse_chapter_numbered_for_screen(
 /// 兄弟・子孫の一覧を作らない `parse_chapter`。
 /// 本文・ブロック・意味の印・アンカーは `parse_chapter` と同じで、要素の関係
 /// （前・次の兄弟、子、子孫、後ろの兄弟）だけが引けなくなる。CSS を照合しない呼び手が使う。
+#[cfg(test)]
 pub(crate) fn parse_chapter_without_relations(xhtml: &str, chapter_href: &str) -> ParsedChapter {
     crate::book::guarded(
         || ParsedChapter {

@@ -143,7 +143,7 @@ fn positions_around_the_break_go_to_cfi_and_back() {
     for offset in 0..5 {
         let position =
             hayate_kumihan::BookPosition::new(0, hayate_kumihan::CharOffset::new(offset));
-        let cfi = book.cfi_for_position(position).expect("cfi");
+        let cfi = book.cfi_for_position(position).unwrap().expect("cfi");
         assert_eq!(book.resolve_cfi(&cfi).unwrap(), position, "{offset} {cfi}");
     }
 }
@@ -244,7 +244,7 @@ fn positions_in_ruby_with_breaks_go_to_cfi_and_back() {
         for offset in 0..length {
             let position =
                 hayate_kumihan::BookPosition::new(0, hayate_kumihan::CharOffset::new(offset));
-            let cfi = book.cfi_for_position(position).expect("cfi");
+            let cfi = book.cfi_for_position(position).unwrap().expect("cfi");
             assert_eq!(
                 book.resolve_cfi(&cfi).unwrap(),
                 position,

@@ -110,23 +110,37 @@ impl Error {
 
     /// The chapter the failure is about, as an index in the reading order.
     ///
-    /// A function that takes a range of the book, or goes through its
-    /// chapters, sets it when one chapter cannot be read:
+    /// These set it when one chapter cannot be read:
+    /// [`book_stats`](crate::contents::book_stats),
+    /// [`book_links`](crate::contents::book_links),
+    /// [`external_links`](crate::contents::external_links),
+    /// [`book_images`](crate::contents::book_images),
+    /// [`footnotes`](crate::notes::footnotes),
+    /// [`note_references`](crate::notes::note_references),
+    /// [`footnote_for_href`](crate::notes::footnote_for_href),
+    /// [`reading_progress`](crate::reading::reading_progress),
+    /// [`Book::position_at_fraction`](crate::book::Book::position_at_fraction),
+    /// [`BookRange::chapter_ranges`](crate::location::BookRange::chapter_ranges),
+    /// [`Book::cfi_for_range`](crate::book::Book::cfi_for_range),
     /// [`Book::text_in`](crate::book::Book::text_in),
     /// [`speech::book_ssml`](crate::speech::book_ssml),
-    /// [`BookSession::book_ssml`](crate::BookSession::book_ssml), and the
-    /// [`error`](crate::UnreadChapter::error) of a chapter that a search could
-    /// not read. A function that takes a position or one chapter leaves it
-    /// `None`, as the caller knows the chapter. The message does not name it.
+    /// [`BookSession::book_ssml`](crate::BookSession::book_ssml), the `_with`
+    /// forms of these, and the [`error`](crate::UnreadChapter::error) of a
+    /// chapter that a search could not read. A function that takes a position
+    /// or one chapter may leave it `None`, as the caller knows the chapter.
+    /// The message does not name it.
     pub fn chapter_index(&self) -> Option<usize> {
         self.chapter
     }
 
-    /// 文を `max` バイトまでに、字の切れ目で切る。
+    /// 文を `max` バイトまでに、字の切れ目で切る。切った文の終わりには `…` を付ける。
     pub(crate) fn shortened(mut self, max: usize) -> Self {
+        const MARK: char = '…';
         if let Detail::Owned(text) = &mut self.detail {
             if text.len() > max {
-                text.truncate(text.floor_char_boundary(max));
+                let room = max.saturating_sub(MARK.len_utf8());
+                text.truncate(text.floor_char_boundary(room));
+                text.push(MARK);
                 text.shrink_to_fit();
             }
         }

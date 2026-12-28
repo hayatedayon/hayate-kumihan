@@ -71,6 +71,9 @@ pub(crate) fn overlay_position_at(
 /// the text at `position` starts being
 /// spoken. The last clip anchored at or before the offset
 /// wins; `None` when no clip covers it.
+///
+/// Not a `Result`: it only reads the media overlay tables built when the book
+/// was opened.
 pub fn overlay_time_for_offset(book: &Book, position: BookPosition) -> Option<u64> {
     let (chapter_index, char_offset) = (position.chapter_index, position.char_offset);
     let overlay = book
@@ -91,6 +94,9 @@ pub fn overlay_time_for_offset(book: &Book, position: BookPosition) -> Option<u6
 /// Total overlay duration across the book, milliseconds
 /// (sum of declared `media:duration`, falling back to the
 /// last clip end per overlay).
+///
+/// Not a `Result`: it only reads the media overlay tables built when the book
+/// was opened.
 pub fn overlay_total_duration_ms(book: &Book) -> u64 {
     book.media_overlays
         .iter()
@@ -113,6 +119,9 @@ impl<'a> crate::book::Chapter<'a> {
     /// the first clip resolve to the first clip; times past the end resolve to
     /// the last clip. `None` when the chapter has no overlay or the overlay has
     /// no clips.
+    ///
+    /// Not a `Result`: it only reads the media overlay tables built when the
+    /// book was opened.
     pub fn overlay_position_at(self, time_ms: u64) -> Option<OverlayPosition> {
         overlay_position_at(self.book, self.index, time_ms)
     }

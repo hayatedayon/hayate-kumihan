@@ -26,6 +26,8 @@ pub struct CoverImage {
 /// `None` when the book declares no cover or its bytes are
 /// absent; hosts can fall back to the first fixed-layout page
 /// via [`page_thumbnail_png`].
+///
+/// Not a `Result`: it only looks up a picture the book already holds.
 pub fn cover_image(book: &Book) -> Option<CoverImage> {
     crate::book::guarded_default(|| {
         let cover = book.cover.as_ref()?;
