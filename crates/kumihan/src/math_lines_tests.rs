@@ -2373,3 +2373,80 @@ fn an_assembled_glyph_still_points_at_the_character_it_came_from() {
     let pointing: Vec<_> = fences.iter().filter(|f| !f.0).collect();
     assert_eq!(pointing, [&(false, 1)], "{fences:?}");
 }
+
+/// 部品を組む括弧を `count` 個並べ、10 個ごとに式を分けられる演算子を置いた行。
+fn tall_fences(count: usize) -> String {
+    let fences: String = (0..count)
+        .map(|i| {
+            if i % 10 == 9 {
+                "<mo stretchy=\"true\">(</mo><mi>x</mi><mo>+</mo>"
+            } else {
+                "<mo stretchy=\"true\">(</mo>"
+            }
+        })
+        .collect();
+    format!("<mspace height=\"8em\"/>{fences}")
+}
+
+/// 括弧の字形の数と、本文の字を指す括弧の数。
+fn fence_glyphs(pages: &[Page]) -> (usize, usize) {
+    let all = glyphs(pages);
+    let fences: Vec<_> = all
+        .iter()
+        .filter(|g| !matches!(g.source_char(), 'x' | '+'))
+        .collect();
+    let pointed = fences.iter().filter(|g| !g.text_range().is_empty()).count();
+    (fences.len(), pointed)
+}
+
+/// 伸ばす演算子の部品は式ごとに数を限り、尽きた後の括弧は部品を使わずに置く。
+#[test]
+fn the_parts_of_stretched_fences_are_limited_in_one_formula() {
+    let body = format!("<p>{}</p>", mathml(&tall_fences(600), true));
+    let pages = laid_in_test_table(&body, "", None);
+    let (all, pointed) = fence_glyphs(&pages);
+    assert_eq!(pointed, 600);
+    assert!((4096..=4096 + 600).contains(&all), "{all}");
+}
+
+/// 部品の残りは章の全部の式で分け合う。
+#[test]
+fn the_parts_of_stretched_fences_are_limited_in_a_chapter() {
+    let formula = format!("<p>{}</p>", mathml(&tall_fences(200), true));
+    let pages = laid_in_test_table(&formula.repeat(60), "", None);
+    let (all, pointed) = fence_glyphs(&pages);
+    assert_eq!(pointed, 60 * 200);
+    assert!((200_000..=200_000 + 60 * 200).contains(&all), "{all}");
+}
+
+/// 表の無い字体の部品も、同じ残りから使う。
+#[test]
+fn the_parts_of_fences_without_a_table_are_limited_too() {
+    const PIECES: &[u8] = include_bytes!("../tests/fonts/HayateTestMathPieces.ttf");
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let family = engine
+        .load_user_font_bytes(SERIF)
+        .unwrap()
+        .families
+        .remove(0);
+    engine.load_user_font_bytes(PIECES).unwrap();
+    let settings = LayoutSettings {
+        font_family: family,
+        ..Default::default()
+    };
+    let inner = mathml(&tall_fences(600), true).replace(
+        "<math ",
+        "<math style=\"font-family:HayateTestMathPieces\" ",
+    );
+    let pages = engine
+        .session(book(&format!("<p>{inner}</p>")))
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages;
+    let (all, _) = fence_glyphs(&pages);
+    assert!((4096..=4096 + 600).contains(&all), "{all}");
+}

@@ -164,3 +164,25 @@ fn each_chapter_starts_with_the_whole_match_work() {
     }
     TEST_MATCH_WORK.set(None);
 }
+
+/// 式の字形は、式が 1 つの項目でも、1 ブロックの項目の数に入れる。上限を超えた後の本文は組まない
+/// ので、そこにしか無い字は、字形の無い字の控えに入らない。
+#[test]
+fn the_glyphs_of_a_formula_count_towards_the_items_of_a_block() {
+    let mut fs = font_system(Os::Unix, "ja");
+    let mut book = plain_book(None, 1);
+    let formula = "<mi>x</mi>".repeat(40);
+    book.chapters[0].xhtml = format!(
+        "<html><body><p><math xmlns=\"http://www.w3.org/1998/Math/MathML\">{formula}</math>\
+         <span>\u{10fffe}</span></p></body></html>"
+    );
+    let whole = lay(&mut fs, &book, None);
+    assert!(
+        whole.missing_chars.contains(&'\u{10fffe}'),
+        "{:?}",
+        whole.missing_chars
+    );
+    let cut = lay(&mut fs, &book, Some(30));
+    assert!(cut.cut.is_some());
+    assert!(cut.missing_chars.is_empty(), "{:?}", cut.missing_chars);
+}

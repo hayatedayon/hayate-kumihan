@@ -1,12 +1,14 @@
 """Build the fonts with an OpenType MATH table that the MathML tests use.
 
 Usage:
-  python3 -I build_math_table.py OUTFILE good|bad
+  python3 -I build_math_table.py OUTFILE good|bad|pieces
 
 The outlines are plain boxes drawn here. "good" sets every constant the tests
 read to a value that differs from the fixed ratios of the typesetter, and has
 larger versions and assemblies for "(", the radical and the sum sign; "bad"
-sets the constants outside the accepted ranges and has none of them. An
+sets the constants outside the accepted ranges and has none of them; "pieces"
+has no MATH table and maps the three parts of a tall "(" to their code points,
+for fences built without a table. An
 existing file is never overwritten.
 """
 import os
@@ -18,7 +20,7 @@ from fontTools.otlLib.builder import buildMathTable
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 
 dst, variant = sys.argv[1], sys.argv[2]
-if variant not in ("good", "bad"):
+if variant not in ("good", "bad", "pieces"):
     sys.exit(f"unknown variant {variant}")
 if os.path.exists(dst):
     sys.exit(f"{dst} already exists")
@@ -33,6 +35,9 @@ CHARS[0x2192] = "arrow"
 # Boxes centred on the axis (name: bottom, top).
 CHARS[0x5E] = "hat"
 CENTRED = {"minus": (280, 360), "arrow": (250, 390), "hat": (500, 650)}
+if variant == "pieces":
+    for code in (0x239B, 0x239C, 0x239D):
+        CHARS[code] = f"u{code:x}"
 
 # Larger versions (name: top of the box) and assembly pieces, without code points.
 TALL = {"paren.1": 1200, "paren.2": 3000, "radical.1": 1500, "sum.1": 1400}
@@ -62,7 +67,11 @@ for name, (bottom, top) in CENTRED.items():
 fb.setupGlyf(glyphs)
 fb.setupHorizontalMetrics({name: (WIDE.get(name, 600), 50) for name in order})
 fb.setupHorizontalHeader(ascent=880, descent=-120)
-family = "HayateTestMathTable" if variant == "good" else "HayateTestMathTableBad"
+family = {
+    "good": "HayateTestMathTable",
+    "bad": "HayateTestMathTableBad",
+    "pieces": "HayateTestMathPieces",
+}[variant]
 fb.setupNameTable({"familyName": family, "styleName": "Regular", "psName": f"{family}-Regular"})
 fb.setupOS2(sTypoAscender=880, sTypoDescender=-120, usWinAscent=880, usWinDescent=120)
 fb.setupPost()
@@ -137,6 +146,6 @@ if variant == "good":
     addOpenTypeFeaturesFromString(
         fb.font, "feature ssty { sub c32 from [c32.script c32.script2]; } ssty;"
     )
-else:
+elif variant == "bad":
     buildMathTable(fb.font, constants=BAD)
 fb.save(dst)

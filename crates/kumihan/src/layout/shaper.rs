@@ -29,6 +29,9 @@ type BookWeight = (u16, Option<(u16, u16)>);
 /// 1 章の数式が、斜めの線と円に使う点の数の上限。
 pub(super) const MAX_CHAPTER_DOTS: usize = 200_000;
 
+/// 章の式の、伸ばす演算子の部品に使える字形の数の上限。
+pub(super) const MAX_CHAPTER_PIECES: usize = 200_000;
+
 /// 整形で見た、何文字かを受け持つ字形。
 struct SeenLigature {
     /// 最初に見た字の並び。同じ並びなら分け方を作り直さない。
@@ -74,6 +77,8 @@ pub(super) struct Shaper<'a> {
         HashMap<(fontdb::ID, u16, bool), Option<std::rc::Rc<super::math_table::Construction>>>,
     /// この章の数式が、斜めの線と円にまだ使える点の数。
     pub(super) math_dots: usize,
+    /// 章の残りの部品の字形の数。[`MAX_CHAPTER_PIECES`] から減る。
+    pub(super) math_pieces: usize,
     /// 行内の要素の `line-height` を持つ字を作った。区間を作る所で読んで戻す。
     pub(super) line_heights_seen: bool,
     /// 数式を分ける所を探すのに使い回す入れ物。
@@ -168,6 +173,7 @@ impl<'a> Shaper<'a> {
             starts: Vec::new(),
             carets: HashMap::new(),
             math_dots: MAX_CHAPTER_DOTS,
+            math_pieces: MAX_CHAPTER_PIECES,
             line_heights_seen: false,
             break_scratch: Default::default(),
             math_fonts: HashMap::new(),

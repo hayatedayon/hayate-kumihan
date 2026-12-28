@@ -9754,8 +9754,9 @@ fn chapter_segments(
     flow_marks: &mut Vec<(usize, ElemId)>,
 ) -> Vec<Segment> {
     let settings = run.settings;
-    // 式の点の上限は章ごと。まとめて組んでも、章ごとに組んでも、同じ結果にする。
+    // 式の点と部品の上限は章ごと。まとめて組んでも、章ごとに組んでも、同じ結果にする。
     shaper.math_dots = shaper::MAX_CHAPTER_DOTS;
+    shaper.math_pieces = shaper::MAX_CHAPTER_PIECES;
     shaper.line_heights_seen = false;
     // 中で `run` は行内の組み方の名前に使うので、止める印は別の名前で持つ。
     let run_shared = run.shared;
@@ -10755,7 +10756,7 @@ fn chapter_segments(
         });
         // 開いている割注（要素と、その中身の始まりの項目の番号）。
         let mut open_warichu: Option<warichu::Open> = None;
-        // 割注にまとめて減った項目の数。1 ブロックの項目の上限には、中身の数で数える。
+        // 1 つの項目にまとめた分（割注と式の字形）の数。1 ブロックの項目の上限には、中身の数で数える。
         let mut folded = 0;
         let mut inline_boxes: Vec<InlineBox> = Vec::new();
         let mut in_box: Option<usize> = None;
@@ -12097,6 +12098,9 @@ fn chapter_segments(
                                     extra.whole_page = true;
                                     extra.described = true;
                                 }
+                            }
+                            if let Item::Math { glyphs, .. } = &item {
+                                folded += glyphs.len().saturating_sub(1);
                             }
                             items.push(item);
                         }

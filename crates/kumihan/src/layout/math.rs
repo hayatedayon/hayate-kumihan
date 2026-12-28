@@ -29,6 +29,8 @@ mod consts {
     pub(super) const MAX_INDENT: f32 = 8.0;
     /// 1 つの式が斜めの線と円に使う点の数の上限。超える線は矩形 1 つで描く。
     pub(super) const MAX_FORMULA_DOTS: usize = 4096;
+    /// 1 つの式の、伸ばす演算子の部品に使える字形の数の上限。行列や場合分けの括弧は数百で足りる。
+    pub(super) const MAX_FORMULA_PIECES: usize = 4096;
 }
 
 // ---------- MathML typesetting ----------
@@ -1788,6 +1790,8 @@ struct Typesetter<'a, 'b> {
     missing: Option<(fontdb::ID, u16)>,
     /// 斜めの線と円に残る点の数。
     dots: usize,
+    /// 残りの、伸ばす演算子の部品の字形の数。
+    pieces: usize,
     /// 上限を超えて、中身の一部を組めなかった。
     truncated: bool,
     /// 書体を移した字をどう組むか（字と書体ごとに 1 度だけ決める）。
@@ -2027,7 +2031,9 @@ impl Typesetter<'_, '_> {
         if variant.is_none() {
             if let Some((parts, length)) =
                 super::math_table::assemble(&built.parts, built.min_overlap, em)
+                    .filter(|(parts, _)| parts.len() <= self.pieces)
             {
+                self.pieces -= parts.len();
                 let mut glyphs = Vec::with_capacity(parts.len());
                 let mut advance = 0.0_f32;
                 for (part, at) in parts {
@@ -2156,7 +2162,9 @@ impl Typesetter<'_, '_> {
         if variant.is_none() {
             if let Some((parts, length)) =
                 super::math_table::assemble(&built.parts, built.min_overlap, em)
+                    .filter(|(parts, _)| parts.len() <= self.pieces)
             {
+                self.pieces -= parts.len();
                 let glyphs = parts
                     .into_iter()
                     .enumerate()
@@ -3355,6 +3363,11 @@ impl Typesetter<'_, '_> {
                 continue;
             };
             let count = ((height / (size * 0.85)).ceil() as usize).clamp(2, 24);
+            // 部品の残りが足りなければ、伸ばさない字を置く。
+            if count > self.pieces {
+                assembled.push((g, x, y));
+                continue;
+            }
             let step = height / count as f32;
             // 部品は 4 種類なので、括弧 1 つにつき 1 度ずつ整形する。
             let mut piece_style = self.style.clone();
@@ -3396,6 +3409,7 @@ impl Typesetter<'_, '_> {
                 pg.char_offset = g.char_offset;
                 pg.char_len = 0;
                 assembled.push((pg, x, -ascent + step * i as f32));
+                self.pieces -= 1;
             }
         }
         if track {
@@ -3404,14 +3418,8 @@ impl Typesetter<'_, '_> {
         }
         bx.glyphs = assembled;
         if !shifts.is_empty() {
-            let moved_x = |x: f32| {
-                let wider: f32 = shifts
-                    .iter()
-                    .filter(|(from, _)| x >= from - 0.01)
-                    .map(|(_, by)| by)
-                    .sum();
-                x + wider
-            };
+            let shifts = Shifts::new(shifts);
+            let moved_x = |x: f32| x + shifts.at(x);
             for (_, x, _) in &mut bx.glyphs {
                 *x = moved_x(*x);
             }
@@ -3430,6 +3438,31 @@ impl Typesetter<'_, '_> {
             bx.width = moved_x(bx.width).max(0.0);
         }
         track
+    }
+}
+
+/// 版で幅が変わった所と、その右を動かす量。どの位置の量も、括弧の数に比例しない手間で引く。
+struct Shifts(
+    // (位置, そこまでの量の和)。位置の順。
+    Vec<(f32, f32)>,
+);
+
+impl Shifts {
+    fn new(mut shifts: Vec<(f32, f32)>) -> Self {
+        shifts.retain(|(from, _)| !from.is_nan());
+        shifts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut sum = 0.0;
+        for (_, by) in &mut shifts {
+            sum += *by;
+            *by = sum;
+        }
+        Self(shifts)
+    }
+
+    /// `x` にある字形を動かす量。`x` 以下（誤差を含む）の位置の量の和。
+    fn at(&self, x: f32) -> f32 {
+        let below = self.0.partition_point(|(from, _)| x >= from - 0.01);
+        below.checked_sub(1).map_or(0.0, |i| self.0[i].1)
     }
 }
 
@@ -3660,12 +3693,14 @@ pub(super) fn math_item(
     let mut node = math_node(&root);
     assign_forms(&mut node);
     let dots = shaper.math_dots.min(consts::MAX_FORMULA_DOTS);
+    let pieces = shaper.math_pieces.min(consts::MAX_FORMULA_PIECES);
     shaper.break_scratch.slots.clear();
     shaper.break_scratch.found.clear();
     let font = shaper.math_font(&style.shape);
     let metrics = font.as_ref().map_or(MathMetrics::FIXED, |f| f.1);
     let mut typesetter = Typesetter {
         dots,
+        pieces,
         truncated: false,
         shapes: Default::default(),
         choices: HashMap::new(),
@@ -3720,6 +3755,7 @@ pub(super) fn math_item(
     let truncated = typesetter.truncated;
     let used = dots - typesetter.dots;
     typesetter.shaper.math_dots -= used;
+    typesetter.shaper.math_pieces -= pieces - typesetter.pieces;
     if truncated || bx.width <= 0.0 {
         return None;
     }
@@ -4103,5 +4139,26 @@ mod reading_tests {
             Some(Length::Em(-3.0 / 18.0))
         );
         assert_eq!(Length::parse("wide"), None);
+    }
+
+    /// 位置の順の累積の和は、位置を 1 つずつ比べて足した量と同じ。
+    #[test]
+    fn shifts_add_up_the_same_amount_as_adding_them_one_by_one() {
+        let shifts = vec![
+            (40.0, 2.0),
+            (10.0, 1.5),
+            (40.0, -0.5),
+            (25.0, 0.25),
+            (5.0, 3.0),
+        ];
+        let sorted = Shifts::new(shifts.clone());
+        for x in [-1.0, 0.0, 4.98, 4.995, 5.0, 10.0, 24.99, 25.0, 40.0, 41.0] {
+            let one_by_one: f32 = shifts
+                .iter()
+                .filter(|(from, _)| x >= from - 0.01)
+                .map(|(_, by)| by)
+                .sum();
+            assert!((sorted.at(x) - one_by_one).abs() < 1e-4, "{x}");
+        }
     }
 }
