@@ -24,6 +24,8 @@ pub(super) fn chapter_segments(
     // 紙の版面の流れの中の要素と、その始まりの区間の番号。区間の順。
     flow_marks: &mut Vec<(usize, ElemId)>,
 ) -> Vec<Segment> {
+    #[cfg(test)]
+    box_trees::record(&blocks, elems, css, resolve_ctx);
     let settings = run.settings;
     // 式の点と部品の上限は章ごと。まとめて組んでも、章ごとに組んでも、同じ結果にする。
     shaper.math_dots = shaper::MAX_CHAPTER_DOTS;
@@ -3743,5 +3745,62 @@ impl BlockFlush<'_> {
             *flushed += 1;
             *own_flushed += usize::from(!detached);
         }
+    }
+}
+
+/// 区間を作るのと同じ入力から作った箱の木を、テストが受け取る口。箱の木を区間の列に直した物と、
+/// 今の区間の列を突き合わせるために使う。
+#[cfg(test)]
+pub(super) mod box_trees {
+    use super::super::boxtree::{build_box_tree, BoxTree};
+    use super::{Block, ElemTable, ResolveContext, StyleCache, StyleSheet};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static TREES: RefCell<Option<Vec<BoxTree>>> = const { RefCell::new(None) };
+    }
+
+    /// `layout` がこのスレッドで区間を作った章の箱の木を、作った順に返す。区間のほうと同じ
+    /// ブロックと指定から作るが、スタイルは別に解く。
+    pub(in crate::layout) fn collect(layout: impl FnOnce()) -> Vec<BoxTree> {
+        TREES.set(Some(Vec::new()));
+        layout();
+        TREES.take().unwrap_or_default()
+    }
+
+    pub(super) fn record(
+        blocks: &[Block],
+        elems: &ElemTable,
+        css: &StyleSheet,
+        resolve_ctx: &ResolveContext,
+    ) {
+        TREES.with_borrow_mut(|trees| {
+            if let Some(trees) = trees {
+                let mut cache = StyleCache::new();
+                trees.push(build_box_tree(&mut cache, blocks, elems, css, resolve_ctx));
+            }
+        });
+    }
+
+    #[test]
+    fn a_laid_out_chapter_gives_its_box_tree() {
+        use super::super::book_language_tests::{font_system, plain_book};
+        use crate::font_order::Os;
+
+        let mut fs = font_system(Os::Unix, "ja");
+        let book = plain_book(None, 1);
+        let trees = collect(|| {
+            super::super::layout_chapter_of(
+                &mut fs,
+                &book,
+                0,
+                &crate::LayoutSettings::default(),
+                &Default::default(),
+                false,
+                &super::super::RunShared::for_call(None, Default::default()),
+            );
+        });
+        assert_eq!(trees.len(), 1);
+        assert!(!trees[0].runs.is_empty());
     }
 }
