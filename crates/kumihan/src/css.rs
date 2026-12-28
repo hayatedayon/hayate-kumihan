@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+mod read;
 mod rotate;
 mod valid;
 mod wide;
@@ -122,6 +123,8 @@ pub struct StyleSheet {
     ua: Option<std::sync::Arc<StyleSheet>>,
     /// 利用者のスタイルシート。本の CSS と別に 1 回だけ解析し、照合で両方を引く。
     user: Option<std::sync::Arc<StyleSheet>>,
+    /// 読みの覚え。`interned` と同じく、解析の間だけ持つ。
+    read_memo: read::Memo,
     /// 解析の間だけ使う、宣言の文字列の控え。
     interned: std::collections::HashSet<std::sync::Arc<str>>,
     /// 解析の間だけ使う、入れ子の規則が使える残りの枠（バイト）。入れ子は親のセレクタを 1 つだけ
@@ -270,8 +273,8 @@ struct Rule {
     scope: Option<Arc<ScopeCond>>,
 }
 
-/// 規則の宣言（プロパティ、値、`!important`）。同じ文字列は、シートの中で 1 つを分け合う。
-type Declaration = (std::sync::Arc<str>, std::sync::Arc<str>, bool);
+/// 規則の宣言（プロパティ、値、`!important`、値を読んだ結果）。同じ文字列は、シートの中で 1 つを分け合う。
+type Declaration = (std::sync::Arc<str>, std::sync::Arc<str>, bool, read::Read);
 
 /// One `@scope` condition: a scoping-root selector list and an
 /// optional scope-limit selector list.
@@ -2476,10 +2479,10 @@ impl StyleSheet {
             if rule
                 .decls
                 .iter()
-                .any(|(property, _, _)| property.eq_ignore_ascii_case("page"))
+                .any(|(property, ..)| property.eq_ignore_ascii_case("page"))
             {
                 let mut decls = std::mem::take(&mut rule.decls).into_vec();
-                decls.retain(|(property, _, _)| !property.eq_ignore_ascii_case("page"));
+                decls.retain(|(property, ..)| !property.eq_ignore_ascii_case("page"));
                 rule.decls = decls.into_boxed_slice();
             }
         }
@@ -2506,6 +2509,7 @@ impl StyleSheet {
     /// 解析が済んだあとに、控えと余った容量を手放す。
     fn release_spare_room(&mut self) {
         self.interned = Default::default();
+        self.read_memo = Default::default();
         self.rules.shrink_to_fit();
         for index in [
             &mut self.rules_by_id,
@@ -2645,7 +2649,9 @@ impl StyleSheet {
         let light_dark = decls.iter().any(|(_, value, _)| has_light_dark(value));
         let mut interned = Vec::with_capacity(decls.len());
         interned.extend(decls.into_iter().map(|(property, value, important)| {
-            (self.intern(property), self.intern(value), important)
+            let (property, value) = (self.intern(property), self.intern(value));
+            let read = self.read_memo.read(&property, &value);
+            (property, value, important, read)
         }));
         let decls = interned.into_boxed_slice();
         self.rules.push(Rule {
@@ -3015,7 +3021,7 @@ impl StyleSheet {
     /// 本か利用者の指定に、要素を見えなくできる宣言があるか。`false` なら、本文を隠すのは
     /// 要素の属性だけ（[`ElemTable::may_hide`](crate::html::ElemTable)）。
     pub(crate) fn may_hide(&self) -> bool {
-        let hides = |(property, value, _): &Declaration| {
+        let hides = |(property, value, ..): &Declaration| {
             let words: &[&str] = match &**property {
                 "display" => &["none", "var(", "\\"],
                 "visibility" => &["hidden", "collapse", "var(", "\\"],
@@ -3043,7 +3049,7 @@ impl StyleSheet {
             .any(|&index: &usize| {
                 self.rules.get(index).is_some_and(|rule| {
                     rule.origin != Origin::Ua
-                        && rule.decls.iter().any(|(property, value, _)| {
+                        && rule.decls.iter().any(|(property, value, ..)| {
                             &**property == "content" && &**value != "normal" && &**value != "none"
                         })
                 })
@@ -3343,6 +3349,7 @@ impl StyleSheet {
                         Cow::Owned(prop),
                         Cow::Owned(value),
                         light_dark,
+                        read::Read::Later,
                     ));
                 }
             }
@@ -3488,7 +3495,7 @@ impl StyleSheet {
                 .map(|sel| sel.specificity)
                 .max();
             let Some(spec) = spec else { continue };
-            for (prop, value, important) in &rule.decls {
+            for (prop, value, important, read) in &rule.decls {
                 let tier = match (rule.origin, important) {
                     (Origin::Ua, _) => tier::UA,
                     (Origin::User, false) => tier::USER,
@@ -3512,6 +3519,7 @@ impl StyleSheet {
                     Cow::Borrowed(&**prop),
                     Cow::Borrowed(&**value),
                     rule.light_dark && has_light_dark(value),
+                    *read,
                 ));
             }
         }
@@ -3534,7 +3542,7 @@ impl StyleSheet {
                 }
             }
         }
-        for (_, _, _, _, _, prop, value, _) in matched.iter() {
+        for (_, _, _, _, _, prop, value, ..) in matched.iter() {
             if let Some(name) = prop.strip_prefix("--") {
                 let key = format!("--{name}");
                 if let Some(slot) = custom.iter_mut().find(|(k, _)| *k == key) {
@@ -3668,7 +3676,7 @@ impl StyleSheet {
             parent.font_size
         };
         // font-size first: other em lengths resolve against it.
-        for &(tier, _, _, _, _, ref prop, ref value, _) in &matched {
+        for &(tier, _, _, _, _, ref prop, ref value, ..) in &matched {
             if prop == "font-size" {
                 if let Some(kw) = wide::parse(value) {
                     // `revert` は UA の `font-size` を引く。UA に無ければ `unset`。
@@ -3719,7 +3727,7 @@ impl StyleSheet {
                 sheet: self,
                 flow: turn.map(|t| t.from),
             };
-            for (_, _, _, _, _, prop, value, _) in &matched {
+            for (_, _, _, _, _, prop, value, ..) in &matched {
                 if matches!(prop.as_ref(), "line-height" | "font") {
                     match wide::parse(value) {
                         Some(wide::Wide::Initial) => scratch.line_height = None,
@@ -3804,7 +3812,7 @@ impl StyleSheet {
         let mut author_started = false;
         // `!important` の利用者の指定は本の指定より後なので、本の指定を回し終えてから当てる。
         let mut author_turned = false;
-        for (tier, _, _, _, _, declared, value) in matched.iter().flat_map(|d| {
+        for (tier, _, _, _, _, declared, value, read) in matched.iter().flat_map(|d| {
             let value = d.6.trim();
             let user = matches!(d.0, tier::USER | tier::USER_IMPORTANT);
             match flow {
@@ -3825,7 +3833,16 @@ impl StyleSheet {
             }
             .into_iter()
             .flatten()
-            .map(move |(p, v)| (&d.0, &d.1, &d.2, &d.3, &d.4, p, v))
+            .map(move |(p, v)| {
+                // 向きを読み替えた宣言は、読み替えた後の値を読む。
+                let read =
+                    if std::ptr::eq(p.as_ref(), d.5.as_ref()) && std::ptr::eq(v.as_ref(), value) {
+                        d.8
+                    } else {
+                        read::Read::Later
+                    };
+                (&d.0, &d.1, &d.2, &d.3, &d.4, p, v, read)
+            })
         }) {
             let prop: &str = declared.as_ref();
             // 本か利用者が `padding` を書けば、既定の値だけではなくなる。
@@ -3898,7 +3915,7 @@ impl StyleSheet {
             if prop == "margin" || prop.starts_with("margin-") {
                 note_margin_spec(&mut style, prop, v, em, ctx);
             }
-            apply_declaration(&mut style, prop, v, env);
+            apply_read(&mut style, prop, v, env, read);
             // UA が要素に字体を指定したら（`code`・`pre` の等幅）、継いだ利用者の指定より先にする。
             // 同じ要素への利用者の宣言は段が後なので、この後で控え直す。
             if *tier == tier::UA && matches!(prop, "font-family" | "font") {
@@ -4154,7 +4171,8 @@ fn drop_clear_text_of_a_text_clip(
     }
 }
 
-/// カスケードで勝つ順の鍵（層・詳細度など）と、プロパティ名・値、値に `light-dark(` があるかの印。
+/// カスケードで勝つ順の鍵（層・詳細度など）と、プロパティ名・値、値に `light-dark(` があるかの印、
+/// 値を解析の時に読んだ結果。
 type MatchedDecl<'a> = (
     u8,
     i64,
@@ -4164,6 +4182,7 @@ type MatchedDecl<'a> = (
     Cow<'a, str>,
     Cow<'a, str>,
     bool,
+    read::Read,
 );
 
 /// `img` の幅と高さがどちらも属性だけで決まることを伝える、内部の宣言の名前。CSS には
@@ -4209,6 +4228,7 @@ fn presentational_hints<'a>(elem: &ElemRef, vertical: bool, matched: &mut Vec<Ma
             Cow::Borrowed(property),
             value,
             false,
+            read::Read::Later,
         ));
     };
     if matches!(tag, "ol" | "ul" | "li") {
@@ -4353,6 +4373,27 @@ fn apply_declaration(style: &mut ComputedStyle, prop: &str, v: &str, env: &DeclE
     if !valid::is_valid(prop, v, env.em, env.ctx) {
         return;
     }
+    apply_valid(style, prop, v, env);
+}
+
+/// [`apply_declaration`] と同じ結果を、解析の時に読んだ `read` を使って出す。
+fn apply_read(style: &mut ComputedStyle, prop: &str, v: &str, env: &DeclEnv<'_>, read: read::Read) {
+    match read {
+        read::Read::Later => apply_declaration(style, prop, v, env),
+        read::Read::Valid if read::bases_are_small(env.em, env.ctx) => {
+            apply_valid(style, prop, v, env);
+        }
+        read::Read::Valid => apply_declaration(style, prop, v, env),
+        read::Read::Color(c) if prop == "color" => {
+            style.color = c;
+            style.color_set = true;
+        }
+        read::Read::Color(c) => style.background_color = Some(c),
+    }
+}
+
+/// 文法を確かめた宣言を `style` へ反映する。
+fn apply_valid(style: &mut ComputedStyle, prop: &str, v: &str, env: &DeclEnv<'_>) {
     let _ = apply_font_declaration(style, prop, v, env)
         || apply_text_layout_declaration(style, prop, v, env)
         || apply_text_style_declaration(style, prop, v, env)
