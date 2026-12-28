@@ -145,6 +145,8 @@ fn cases() -> Vec<(&'static str, String, usize)> {
             format!("<p>{A}<img src=\"p.png\" style=\"float:left\"/></a>あいうえお</p>"),
             1,
         ),
+        // SVG を描かないビルドでは、章の中の `<svg>` は画像にならない。
+        #[cfg(feature = "svg")]
         case(
             "inline svg",
             format!("<div>{A}<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"60\" height=\"40\"><rect width=\"60\" height=\"40\"/></svg></a></div>"),

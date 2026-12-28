@@ -350,6 +350,7 @@ fn svg_with_filters_costing_too_much_is_not_drawn() {
     assert_eq!(drawn_svgs("svg-morph", &morph).0, 0);
 }
 
+#[cfg(feature = "svg")]
 #[test]
 fn svg_with_a_huge_text_is_placed_without_the_text() {
     let svg = format!(

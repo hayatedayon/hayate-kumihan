@@ -206,6 +206,7 @@ fn text_over_an_image_is_drawn() {
     assert_eq!(glyph(&layout, 'あ').x, 100.0);
 }
 
+#[cfg(feature = "svg")]
 #[test]
 fn the_text_of_an_svg_page_is_drawn_as_part_of_the_picture() {
     let body = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 800 1200" width="800" height="1200"><image width="800" height="1200" xlink:href="p.png"/><text x="100" y="200">あ</text></svg>"#;
@@ -376,6 +377,7 @@ fn lines_without_a_line_height_are_not_spread_out() {
 }
 
 /// 画像を並べるだけの SVG は、絵 1 枚に描かずに、元の画像をそれぞれの位置に置く。
+#[cfg(feature = "svg")]
 #[test]
 fn an_svg_of_images_keeps_the_original_images() {
     let body = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 800 1200" width="800" height="1200"><image width="800" height="600" xlink:href="q.png"/><g transform="translate(0,600)"><image width="800" height="600" xlink:href="q.png"/></g></svg>"#;
@@ -544,6 +546,7 @@ fn small_text_does_not_lower_the_line_of_its_block() {
 }
 
 /// SVG の図形か `foreignObject` があるページは、画像だけの道にしない。
+#[cfg(feature = "svg")]
 #[test]
 fn a_page_with_drawn_shapes_is_typeset() {
     let svg = |inner: &str| {
