@@ -983,7 +983,9 @@ fn a_formula_in_a_right_to_left_cell_widens_its_column_by_the_margin() {
             })
             .expect("字がある")
     };
-    assert_eq!(size(0), size(40));
+    // 列の幅と字の大きさの計算の丸めの差は許す。
+    let (flush, indented) = (size(0), size(40));
+    assert!((flush - indented).abs() < 0.01, "{flush} {indented}");
 }
 
 #[test]
