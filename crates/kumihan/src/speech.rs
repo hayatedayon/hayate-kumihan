@@ -1274,18 +1274,6 @@ impl<'a> crate::book::Chapter<'a> {
 }
 
 #[cfg(test)]
-pub(crate) fn speech_segments(
-    book: &Book,
-    chapter_index: usize,
-    options: &SpeechOptions,
-) -> Vec<SpeechSegment> {
-    crate::book::guarded_default(|| {
-        let read = segments_without(book, chapter_index, options, &[]);
-        read.map(|read| read.segments).unwrap_or_default()
-    })
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::book::{BookParts, ChapterPart};
@@ -1315,7 +1303,12 @@ mod tests {
              <p xml:lang=\"fr\">Bonjour.</p></body></html>",
         );
         book.metadata.language = Some("ja".to_string());
-        let segments = speech_segments(&book, 0, &SpeechOptions::default());
+        let segments = book
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&SpeechOptions::default())
+            .unwrap()
+            .segments;
         let languages: Vec<_> = segments.iter().map(|s| s.language.as_deref()).collect();
         assert_eq!(
             languages,
@@ -1397,7 +1390,12 @@ mod tests {
             ssml.contains("<lang xml:lang=\"de\">Hallo.</lang>"),
             "{ssml}"
         );
-        let german = speech_segments(&book, 1, &SpeechOptions::default());
+        let german = book
+            .chapter(1)
+            .unwrap()
+            .speech_segments(&SpeechOptions::default())
+            .unwrap()
+            .segments;
         assert_eq!(german[0].language.as_deref(), Some("de"));
     }
 
@@ -1423,7 +1421,12 @@ mod tests {
         assert!(ssml("ja").contains("<lang xml:lang=\"a&quot;&lt;&amp;\">Odd.</lang>"));
 
         book.metadata.language = Some(String::new());
-        let segments = speech_segments(&book, 0, &SpeechOptions::default());
+        let segments = book
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&SpeechOptions::default())
+            .unwrap()
+            .segments;
         assert_eq!(segments[0].language, None);
         assert_eq!(segments[1].language.as_deref(), Some("en"));
     }
@@ -1492,11 +1495,12 @@ mod tests {
                 "新しい段落です",
             ]
         );
-        let segments = speech_segments(
-            &book_of("<p>海が見えた。「行こう！」と彼は言った。</p>"),
-            0,
-            &SpeechOptions::default(),
-        );
+        let segments = book_of("<p>海が見えた。「行こう！」と彼は言った。</p>")
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&SpeechOptions::default())
+            .unwrap()
+            .segments;
         // Offsets map back to the plain text.
         assert_eq!(segments[1].range.range().start(), CharOffset::new(6));
         assert_eq!(segments[1].range.chapter_index(), 0);
@@ -1541,7 +1545,12 @@ mod tests {
             max_segment_chars: 3,
             ..SpeechOptions::default()
         };
-        let segments = speech_segments(&book_of("<p>あいうえ、おかき、くけこ。</p>"), 0, &options);
+        let segments = book_of("<p>あいうえ、おかき、くけこ。</p>")
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&options)
+            .unwrap()
+            .segments;
         assert_eq!(texts(&segments), vec!["あいうえ、", "おかき、", "くけこ。"]);
     }
 
@@ -1550,7 +1559,12 @@ mod tests {
         let book = book_of(
             "<html><body><p>朝が来た。鳥が鳴く！</p><p><ruby>漢字<rt>かんじ</rt></ruby>を書く。本<ruby>気<rt>マジ</rt></ruby>だ。</p></body></html>",
         );
-        let segments = speech_segments(&book, 0, &SpeechOptions::default());
+        let segments = book
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&SpeechOptions::default())
+            .unwrap()
+            .segments;
         assert_eq!(
             texts(&segments),
             vec!["朝が来た。", "鳥が鳴く！", "漢字を書く。", "本気だ。"]
@@ -1564,7 +1578,13 @@ mod tests {
             ruby: RubyHandling::Base,
             ..SpeechOptions::default()
         };
-        for segment in speech_segments(&book, 0, &base) {
+        for segment in book
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&base)
+            .unwrap()
+            .segments
+        {
             assert_eq!(segment.spoken, segment.text);
         }
     }
@@ -1572,7 +1592,12 @@ mod tests {
     #[test]
     fn a_ruby_without_a_reading_is_read_as_its_base() {
         let book = book_of("<p><ruby>漢字<rt></rt></ruby>を<ruby>書<rt> </rt></ruby>く。</p>");
-        let segments = speech_segments(&book, 0, &SpeechOptions::default());
+        let segments = book
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&SpeechOptions::default())
+            .unwrap()
+            .segments;
         assert_eq!(segments[0].spoken, "漢字を書く。");
     }
 
@@ -1687,7 +1712,13 @@ mod tests {
         assert_eq!(ssml.marks[2].range.range().start(), CharOffset::new(7));
         // The marks are the same sentences as the segments.
         let segments: Vec<_> = (0..2)
-            .flat_map(|i| speech_segments(&book, i, &SpeechOptions::default()))
+            .flat_map(|i| {
+                book.chapter(i)
+                    .unwrap()
+                    .speech_segments(&SpeechOptions::default())
+                    .unwrap()
+                    .segments
+            })
             .collect();
         let ranges: Vec<_> = ssml.marks.iter().map(|m| m.range).collect();
         assert_eq!(ranges, segments.iter().map(|s| s.range).collect::<Vec<_>>());
@@ -1716,7 +1747,11 @@ mod tests {
                 to,
                 ..SpeechOptions::default()
             };
-            speech_segments(&book, chapter, &options)
+            book.chapter(chapter)
+                .unwrap()
+                .speech_segments(&options)
+                .unwrap()
+                .segments
                 .iter()
                 .map(|s| s.text.clone())
                 .collect::<Vec<_>>()
@@ -1754,8 +1789,14 @@ mod tests {
     #[test]
     fn an_empty_or_broken_chapter_gives_no_sentences() {
         let book = book_of("");
-        assert!(speech_segments(&book, 0, &SpeechOptions::default()).is_empty());
-        assert!(speech_segments(&book, 3, &SpeechOptions::default()).is_empty());
+        assert!(book
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&SpeechOptions::default())
+            .unwrap()
+            .segments
+            .is_empty());
+        assert!(book.chapter(3).is_none());
         // No sentence means no `<p>`, the same for one chapter and the book.
         let ssml = chapter_ssml(&book, 0, &SsmlOptions::default()).unwrap();
         assert!(!ssml.text.contains("<p>") && ssml.marks.is_empty());
@@ -1769,7 +1810,12 @@ mod tests {
         // Markup that is not a document at all does not panic either.
         for broken in ["<p>あ<ruby>い", "<<>><p", "&&&;;;", "\u{0}\u{1}"] {
             let book = book_of(broken);
-            let _ = speech_segments(&book, 0, &SpeechOptions::default());
+            let _ = book
+                .chapter(0)
+                .unwrap()
+                .speech_segments(&SpeechOptions::default())
+                .unwrap()
+                .segments;
             assert_well_formed(
                 &chapter_ssml(&book, 0, &SsmlOptions::default())
                     .unwrap()
@@ -1975,7 +2021,12 @@ mod tests {
                 ))
             },
             |book, n| {
-                let segments = speech_segments(book, 0, &SpeechOptions::default());
+                let segments = book
+                    .chapter(0)
+                    .unwrap()
+                    .speech_segments(&SpeechOptions::default())
+                    .unwrap()
+                    .segments;
                 assert_eq!(segments.len(), n + 1);
             },
         );
@@ -2030,7 +2081,12 @@ mod tests {
                 ))
             },
             |book, n| {
-                let segments = speech_segments(book, 0, &SpeechOptions::default());
+                let segments = book
+                    .chapter(0)
+                    .unwrap()
+                    .speech_segments(&SpeechOptions::default())
+                    .unwrap()
+                    .segments;
                 assert_eq!(segments.len(), n);
                 assert!(segments.iter().all(|s| s.spoken == "かん字。"));
             },
@@ -2094,7 +2150,12 @@ mod tests {
         let book = book_of(
             "<p><ruby>大事<rt>・・</rt></ruby>な<ruby>点<rt>　</rt></ruby>。<ruby>本<rt>ほん</rt></ruby>と<ruby>九<rt>９</rt></ruby>。</p>",
         );
-        let segments = speech_segments(&book, 0, &SpeechOptions::default());
+        let segments = book
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&SpeechOptions::default())
+            .unwrap()
+            .segments;
         assert_eq!(texts(&segments), vec!["大事な点。", "本と九。"]);
         assert_eq!(segments[0].spoken, "大事な点。");
         // A digit is a reading; the dots are not.
@@ -2107,7 +2168,12 @@ mod tests {
     #[test]
     fn a_reading_is_spoken_and_written_with_its_spaces_tidied() {
         let book = book_of("<p><ruby>甲乙<rt> こう \t\t おつ </rt></ruby>だ。</p>");
-        let segments = speech_segments(&book, 0, &SpeechOptions::default());
+        let segments = book
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&SpeechOptions::default())
+            .unwrap()
+            .segments;
         assert_eq!(segments[0].spoken, "こう おつだ。");
         let ssml = chapter_ssml(&book, 0, &SsmlOptions::default()).unwrap();
         assert!(
@@ -2209,7 +2275,12 @@ mod tests {
         );
         assert_eq!(split("……"), vec!["……"]);
         let book = book_of("<p>あ。</p><p>――</p><p>「……」</p><p>い。 ＊ </p>");
-        let segments = speech_segments(&book, 0, &SpeechOptions::default());
+        let segments = book
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&SpeechOptions::default())
+            .unwrap()
+            .segments;
         assert_eq!(texts(&segments), vec!["あ。", "――", "「……」", "い。 ＊"]);
         for segment in &segments {
             assert_eq!(segment.range.len(), segment.text.chars().count());
@@ -2231,7 +2302,12 @@ mod tests {
         let book = book_of(
             "<p><ruby>大<rt>ヽ</rt></ruby><ruby>事<rt>丶</rt></ruby><ruby>な<rt>ヾ</rt></ruby><ruby>点<rt>﹅</rt></ruby><ruby>だ<rt>●○◎</rt></ruby>。<ruby>本<rt>ヽほん</rt></ruby>。</p>",
         );
-        let segments = speech_segments(&book, 0, &SpeechOptions::default());
+        let segments = book
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&SpeechOptions::default())
+            .unwrap()
+            .segments;
         assert_eq!(texts(&segments), vec!["大事な点だ。", "本。"]);
         assert_eq!(segments[0].spoken, "大事な点だ。");
         // A reading that has a letter besides the mark is a reading.
@@ -2289,11 +2365,13 @@ mod tests {
 
     #[test]
     fn a_stretch_of_only_spaces_and_invisible_characters_gives_no_sentence() {
-        let segments = speech_segments(
-            &book_of("<p>&#8203;</p><p>\u{FEFF}\u{2060} </p><p>あ。\u{200B}</p><p>&#173;</p>"),
-            0,
-            &SpeechOptions::default(),
-        );
+        let segments =
+            book_of("<p>&#8203;</p><p>\u{FEFF}\u{2060} </p><p>あ。\u{200B}</p><p>&#173;</p>")
+                .chapter(0)
+                .unwrap()
+                .speech_segments(&SpeechOptions::default())
+                .unwrap()
+                .segments;
         assert_eq!(texts(&segments), vec!["あ。"]);
         let ssml = chapter_ssml(&book_of("<p>&#8203;</p>"), 0, &SsmlOptions::default()).unwrap();
         assert!(ssml.marks.is_empty());
@@ -2326,7 +2404,12 @@ mod tests {
         ] {
             assert!(is_blank(c), "U+{:04X}", c as u32);
             let html = format!("<p>{c}</p><p>あ。{c}</p>");
-            let segments = speech_segments(&book_of(&html), 0, &SpeechOptions::default());
+            let segments = book_of(&html)
+                .chapter(0)
+                .unwrap()
+                .speech_segments(&SpeechOptions::default())
+                .unwrap()
+                .segments;
             assert_eq!(texts(&segments), vec!["あ。"], "U+{:04X}", c as u32);
         }
         // 字の隣にある場合は、文の前後からだけ除く。
@@ -2346,7 +2429,12 @@ mod tests {
         let n = MAX_SENTENCES_PER_CHAPTER;
         let book = book_of(&many_sentences(n + 5));
         let options = SpeechOptions::default();
-        let first = speech_segments(&book, 0, &options);
+        let first = book
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&options)
+            .unwrap()
+            .segments;
         assert_eq!(first.len(), n);
         assert!(segments_without(&book, 0, &options, &[]).unwrap().truncated);
         let end = first[n - 1].range.range().end();
@@ -2355,7 +2443,12 @@ mod tests {
             from: Some(BookPosition::new(0, end)),
             ..SpeechOptions::default()
         };
-        let rest = speech_segments(&book, 0, &next);
+        let rest = book
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&next)
+            .unwrap()
+            .segments;
         assert_eq!(rest.len(), 5);
         assert!(!segments_without(&book, 0, &next, &[]).unwrap().truncated);
         assert_eq!(rest[0].range.range().start(), end);
@@ -2379,7 +2472,16 @@ mod tests {
 
         // Exactly the limit is not a stop.
         let exact = book_of(&many_sentences(n));
-        assert_eq!(speech_segments(&exact, 0, &options).len(), n);
+        assert_eq!(
+            exact
+                .chapter(0)
+                .unwrap()
+                .speech_segments(&options)
+                .unwrap()
+                .segments
+                .len(),
+            n
+        );
         assert!(
             !chapter_ssml(&exact, 0, &SsmlOptions::default())
                 .unwrap()
@@ -2441,10 +2543,17 @@ mod tests {
                 to,
                 ..SpeechOptions::default()
             };
-            texts(&speech_segments(&book, 0, &options))
-                .into_iter()
-                .map(String::from)
-                .collect::<Vec<_>>()
+            texts(
+                &book
+                    .chapter(0)
+                    .unwrap()
+                    .speech_segments(&options)
+                    .unwrap()
+                    .segments,
+            )
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
         };
         // The chapter has 9 characters.
         assert!(read(at(9), None).is_empty());
@@ -2482,7 +2591,12 @@ mod tests {
         let parsed =
             parse_chapter_without_relations(&book.chapters[0].xhtml, &book.chapters[0].href);
         let chars: Vec<char> = parsed.plain_text.chars().collect();
-        let segments = speech_segments(&book, 0, &SpeechOptions::default());
+        let segments = book
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&SpeechOptions::default())
+            .unwrap()
+            .segments;
         assert!(segments.len() >= 5, "{:?}", texts(&segments));
         for segment in &segments {
             let range = segment.range.range();
@@ -2509,7 +2623,12 @@ mod tests {
     fn a_ruby_across_a_sentence_boundary_is_read_as_its_base() {
         // The ruby covers 。 (a reading for a stretch that holds a sentence end).
         let book = book_of("<p>前。<ruby>あ。い<rt>よみ</rt></ruby>後。終わり。</p>");
-        let segments = speech_segments(&book, 0, &SpeechOptions::default());
+        let segments = book
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&SpeechOptions::default())
+            .unwrap()
+            .segments;
         assert_eq!(texts(&segments), vec!["前。", "あ。", "い後。", "終わり。"]);
         let spoken: Vec<&str> = segments.iter().map(|s| s.spoken.as_str()).collect();
         assert_eq!(spoken, texts(&segments));

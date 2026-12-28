@@ -209,11 +209,16 @@ fn text_after_omitted_ruby_end_tags_is_kept() {
 /// 読み上げ・検索・目次の字も、本文と同じになる。
 #[test]
 fn speech_search_and_headings_see_the_same_text() {
-    use crate::speech::{speech_segments, SpeechOptions};
+    use crate::speech::SpeechOptions;
     for (name, body, plain, _) in CASES {
         let book =
             Book::from_html(&format!("<html><body>{body}</body></html>"), "c.xhtml").unwrap();
-        let spoken: String = speech_segments(&book, 0, &SpeechOptions::default())
+        let spoken: String = book
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&SpeechOptions::default())
+            .unwrap()
+            .segments
             .iter()
             .map(|s| s.text.as_str())
             .collect();

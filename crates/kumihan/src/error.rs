@@ -108,10 +108,29 @@ impl Error {
         }
     }
 
-    /// The chapter the failure is about, for a function that reads the whole
-    /// book and fails on one chapter. `None` otherwise.
+    /// The chapter the failure is about, as an index in the reading order.
+    ///
+    /// A function that takes a range of the book, or goes through its
+    /// chapters, sets it when one chapter cannot be read:
+    /// [`Book::text_in`](crate::book::Book::text_in),
+    /// [`speech::book_ssml`](crate::speech::book_ssml),
+    /// [`BookSession::book_ssml`](crate::BookSession::book_ssml), and the
+    /// [`error`](crate::UnreadChapter::error) of a chapter that a search could
+    /// not read. A function that takes a position or one chapter leaves it
+    /// `None`, as the caller knows the chapter. The message does not name it.
     pub fn chapter_index(&self) -> Option<usize> {
         self.chapter
+    }
+
+    /// 文を `max` バイトまでに、字の切れ目で切る。
+    pub(crate) fn shortened(mut self, max: usize) -> Self {
+        if let Detail::Owned(text) = &mut self.detail {
+            if text.len() > max {
+                text.truncate(text.floor_char_boundary(max));
+                text.shrink_to_fit();
+            }
+        }
+        self
     }
 
     pub(crate) fn in_chapter(mut self, chapter_index: usize) -> Self {
@@ -287,9 +306,6 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(chapter) = self.chapter {
-            write!(f, "chapter {chapter}: ")?;
-        }
         match &self.detail {
             Detail::Static(text) => f.write_str(text),
             Detail::Prefixed(prefix, what) => write!(f, "{prefix}: {what}"),

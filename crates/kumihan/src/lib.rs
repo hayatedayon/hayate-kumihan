@@ -5666,7 +5666,7 @@ mod layout_tests {
 
     #[test]
     fn speech_ranges_are_counted_like_the_page_and_give_rects() {
-        use crate::speech::{chapter_ssml, speech_segments, SpeechOptions, SsmlOptions};
+        use crate::speech::{chapter_ssml, SpeechOptions, SsmlOptions};
         let engine = Engine::new();
         let first = "あ<ruby>漢字<rt>かんじ</rt></ruby>いう。えおか。".repeat(60);
         let book = book(
@@ -5684,7 +5684,12 @@ mod layout_tests {
         // The text is long enough to run over several pages, so a sentence
         // can sit on a later page and one can cross a page break.
         assert!(pages.len() >= 3, "{} pages", pages.len());
-        let segments = speech_segments(&book, 0, &SpeechOptions::default());
+        let segments = book
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&SpeechOptions::default())
+            .unwrap()
+            .segments;
         assert_eq!(segments.len(), 60 * 2 + 1);
         // The page each drawn character is on, by its place in the chapter text.
         let mut page_of = std::collections::BTreeMap::new();
@@ -9289,7 +9294,7 @@ mod coverage_tests {
         use crate::location::BookRange;
         use crate::notes::{footnote_for_href, footnotes, note_references};
         use crate::reading::{bookmark_heading, dictionary_context, page_labels};
-        use crate::speech::{book_ssml, chapter_ssml, speech_segments, SpeechOptions, SsmlOptions};
+        use crate::speech::{book_ssml, chapter_ssml, SpeechOptions, SsmlOptions};
         let book = book_with("<p>本文です。</p><p><a href=\"#a\">注</a></p>", "");
         let settings = LayoutSettings::default();
         let options = SearchOptions::default();
@@ -9334,7 +9339,11 @@ mod coverage_tests {
         }
         let _ = accessibility_tree(&book, 0);
         assert!(ruby_readings(&book, 0).is_err());
-        let _ = speech_segments(&book, 0, &SpeechOptions::default());
+        assert!(book
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&SpeechOptions::default())
+            .is_err());
         let _ = bookmark_heading(&book, BookPosition::new(0, CharOffset::new(0)));
         let _ = dictionary_context(
             &book,
@@ -9420,7 +9429,7 @@ mod coverage_tests {
             ("cfi.rs", "resolve_cfi_range"),
             ("cfi.rs", "chapter_cfi"),
             ("location.rs", "chapter_ranges"),
-            ("assist/tree.rs", "accessibility_tree"),
+            ("assist.rs", "accessibility_tree"),
             ("assist.rs", "ruby_readings"),
             ("assist.rs", "dictionary_lookup"),
             ("assist.rs", "hit_context"),

@@ -601,7 +601,12 @@ fn search_hits_and_speech_reach_both_lines_of_a_split_formula() {
         );
     }
     assert!(rects.len() >= 2, "{rects:?}");
-    let spoken = crate::speech::speech_segments(&book(&body), 0, &Default::default());
+    let spoken = book(&body)
+        .chapter(0)
+        .unwrap()
+        .speech_segments(&Default::default())
+        .unwrap()
+        .segments;
     assert_eq!(spoken.len(), 1);
     let covered = pages[0].rects_for_range(spoken[0].range);
     for g in &all {
@@ -911,7 +916,12 @@ fn a_formula_with_alttext_can_label_a_note_reference() {
 #[test]
 fn a_formula_is_spoken_in_the_language_of_its_element() {
     let body = "<p>式。</p><p><math xml:lang=\"en\"><mi>x</mi></math></p>";
-    let spoken = crate::speech::speech_segments(&book(body), 0, &Default::default());
+    let spoken = book(body)
+        .chapter(0)
+        .unwrap()
+        .speech_segments(&Default::default())
+        .unwrap()
+        .segments;
     let languages: Vec<_> = spoken.iter().map(|s| s.language.as_deref()).collect();
     assert_eq!(languages.last(), Some(&Some("en")), "{spoken:?}");
     assert_ne!(languages[0], Some("en"));

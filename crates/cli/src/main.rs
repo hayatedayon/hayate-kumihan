@@ -89,7 +89,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut highlights: Vec<Highlight> = Vec::new();
     if let Some(pos) = args.iter().position(|a| a == "--highlight") {
         if let Some(query) = args.get(pos + 1) {
-            let found = search_book(&book, query, &SearchOptions::default()).unwrap_or_default();
+            let found = match search_book(&book, query, &SearchOptions::default()) {
+                Ok(found) => found,
+                Err(error) => {
+                    eprintln!("search failed: {error}");
+                    Default::default()
+                }
+            };
             report_unread(&found.unread);
             let hits = found.hits;
             let color = Color::rgba(255, 235, 120, 255);

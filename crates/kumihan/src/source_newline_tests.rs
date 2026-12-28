@@ -112,7 +112,12 @@ fn search_and_speech_see_the_space_between_the_words() {
         .unwrap()
         .hits;
     assert_eq!(hits.len(), 1);
-    let spoken: String = crate::speech::speech_segments(&book, 0, &Default::default())
+    let spoken: String = book
+        .chapter(0)
+        .unwrap()
+        .speech_segments(&Default::default())
+        .unwrap()
+        .segments
         .into_iter()
         .map(|s| s.spoken)
         .collect();

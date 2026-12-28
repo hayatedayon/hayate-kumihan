@@ -697,7 +697,7 @@ impl<'a> crate::book::Chapter<'a> {
     pub fn accessibility_tree(self) -> crate::Result<A11yTree> {
         crate::book::guard(|| {
             self.xhtml_str()?;
-            tree::accessibility_tree(self.book, self.index)
+            tree::chapter_tree(self.book, self.index)
                 .ok_or_else(|| crate::Error::corrupt("the chapter cannot be read"))
         })
     }

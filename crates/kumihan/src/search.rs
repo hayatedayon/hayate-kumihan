@@ -67,9 +67,15 @@ pub struct SearchResults {
     /// hits, so an empty [`hits`](Self::hits) does not mean the book has no
     /// match unless this is empty too.
     pub unread: Vec<UnreadChapter>,
-    /// The search stopped at [`SearchOptions::max_hits`] or at its own limit.
-    /// There may or may not be more hits, and `unread` covers only the
-    /// chapters searched until then.
+    /// The search stopped at [`SearchOptions::max_hits`], or at 10,000 hits,
+    /// the most that one search gives. There may or may not be more hits, and
+    /// `unread` covers only the chapters searched until then.
+    ///
+    /// To go on, search again with [`SearchOptions::chapter_start`] set to the
+    /// chapter of the last hit, and skip the hits you already have. When
+    /// that chapter alone has more hits than this call may hand over, the search
+    /// stops at the same place again; raise [`SearchOptions::max_hits`] then. The
+    /// hits of one chapter beyond 10,000 cannot be reached.
     pub stopped: bool,
 }
 
@@ -81,9 +87,16 @@ pub struct SearchSummary {
     pub hits: usize,
     /// The chapters that could not be searched, in reading order.
     pub unread: Vec<UnreadChapter>,
-    /// The search stopped at [`SearchOptions::max_hits`], at its own limit, or
-    /// because the function returned `false`. There may or may not be more
-    /// hits, and `unread` covers only the chapters searched until then.
+    /// The search stopped at [`SearchOptions::max_hits`], at 10,000 hits (the
+    /// most that one search hands over), or because the function returned
+    /// `false`. There may or may not be more hits, and `unread` covers only the
+    /// chapters searched until then.
+    ///
+    /// To go on, search again with [`SearchOptions::chapter_start`] set to the
+    /// chapter of the last hit, and skip the hits you already have. When
+    /// that chapter alone has more hits than this call may hand over, the search
+    /// stops at the same place again; raise [`SearchOptions::max_hits`] then. The
+    /// hits of one chapter beyond 10,000 cannot be reached.
     pub stopped: bool,
 }
 
@@ -93,7 +106,8 @@ pub struct SearchSummary {
 pub struct UnreadChapter {
     /// The chapter's index in the reading order.
     pub chapter_index: usize,
-    /// Why it was not read.
+    /// Why it was not read. [`Error::chapter_index`] gives the chapter too.
+    /// A message longer than 512 bytes is cut there.
     pub error: Error,
 }
 
@@ -303,6 +317,8 @@ impl NoRegex {
 }
 
 const MAX_SEARCH_HITS: usize = 10_000;
+/// 読めなかった章の知らせに残す文の上限。章の数だけ持つので切る。
+const MAX_UNREAD_MESSAGE_BYTES: usize = 512;
 const MAX_PLAIN_QUERY_CHARS: usize = 256;
 const MAX_REGEX_QUERY_CHARS: usize = 1024;
 
@@ -977,8 +993,8 @@ pub(crate) fn collect_hits(
 /// A chapter that cannot be read is listed in [`SearchSummary::unread`] and the
 /// other chapters are searched. A chapter may fail after some of its hits were
 /// handed over: those hits are good, are counted in [`SearchSummary::hits`],
-/// and the chapter is listed as unread all the same. A panic of `on_hit` is not
-/// caught.
+/// and the chapter is listed as unread all the same. A panic of `on_hit`
+/// reaches the caller as it is.
 pub fn search_book_each(
     book: &Book,
     query: &str,
@@ -999,9 +1015,36 @@ pub(crate) fn search_each_hidden(
     book: &Book,
     query: &str,
     options: &SearchOptions,
+    hidden_of: Option<&mut dyn FnMut(usize) -> Result<Arc<Vec<TextRange>>>>,
+    on_hit: &mut dyn FnMut(SearchHit) -> bool,
+) -> Result<SearchSummary> {
+    // ライブラリの側の panic は `Err` にし、`on_hit` の panic はそのまま呼ぶ側へ返す。
+    let mut host_panic = None;
+    let result = crate::book::guard(|| {
+        search_chapters(book, query, options, hidden_of, &mut |hit| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_hit(hit))).unwrap_or_else(
+                |payload| {
+                    host_panic = Some(payload);
+                    false
+                },
+            )
+        })
+    });
+    if let Some(payload) = host_panic {
+        std::panic::resume_unwind(payload);
+    }
+    result
+}
+
+fn search_chapters(
+    book: &Book,
+    query: &str,
+    options: &SearchOptions,
     mut hidden_of: Option<&mut dyn FnMut(usize) -> Result<Arc<Vec<TextRange>>>>,
     on_hit: &mut dyn FnMut(SearchHit) -> bool,
 ) -> Result<SearchSummary> {
+    #[cfg(test)]
+    crate::book::fault::check("query");
     let query_chars = query.chars().count();
     if options.regex {
         if query_chars > MAX_REGEX_QUERY_CHARS {
@@ -1069,8 +1112,6 @@ pub(crate) fn search_each_hidden(
     let mut delivered = 0usize;
     let mut unread = Vec::new();
     let mut stopped = false;
-    // `on_hit` の panic は、章が読めないことにせず、そのまま呼ぶ側へ返す。
-    let mut host_panic = None;
     let chapter_end = options
         .chapter_end
         .unwrap_or(book.chapters.len())
@@ -1141,14 +1182,12 @@ pub(crate) fn search_each_hidden(
                 if visibility == HitVisibility::Hidden && options.skip_hidden {
                     return true;
                 }
-                delivered += 1;
+                #[cfg(test)]
+                crate::book::fault::check("hit");
                 let mut hit = make_hit(ci, &plain, start, end, in_reading);
                 hit.visibility = visibility;
-                let more = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_hit(hit)));
-                let more = more.unwrap_or_else(|payload| {
-                    host_panic = Some(payload);
-                    false
-                });
+                let more = on_hit(hit);
+                delivered += 1;
                 more && delivered < cap
             };
 
@@ -1301,9 +1340,6 @@ pub(crate) fn search_each_hidden(
             }
             Ok(true)
         });
-        if let Some(payload) = host_panic.take() {
-            std::panic::resume_unwind(payload);
-        }
         let more = match hidden_failed {
             Some(error) => Err(error),
             None => more,
@@ -1316,7 +1352,7 @@ pub(crate) fn search_each_hidden(
             }
             Err(error) => unread.push(UnreadChapter {
                 chapter_index: ci,
-                error,
+                error: error.in_chapter(ci).shortened(MAX_UNREAD_MESSAGE_BYTES),
             }),
         }
     }

@@ -955,17 +955,16 @@ impl BookSession {
         options: &SearchOptions,
         on_hit: &mut dyn FnMut(SearchHit) -> bool,
     ) -> Result<crate::search::SearchSummary> {
-        book::guard(|| {
-            let settings = settings.checked()?;
-            let book = self.book.clone();
-            search_each_hidden(
-                &book,
-                query,
-                options,
-                Some(&mut |chapter| self.hidden_ranges(chapter, &settings)),
-                on_hit,
-            )
-        })
+        // 中で守る。ここで守ると `on_hit` の panic まで `Err` になる。
+        let settings = book::guard(|| settings.checked())?;
+        let book = self.book.clone();
+        search_each_hidden(
+            &book,
+            query,
+            options,
+            Some(&mut |chapter| self.hidden_ranges(chapter, &settings)),
+            on_hit,
+        )
     }
 
     /// Like [`Chapter::speech_segments`](crate::book::Chapter::speech_segments), leaving out the hidden
@@ -6297,7 +6296,7 @@ mod tests {
 mod hidden_text_tests {
     use super::*;
     use crate::search::{search_book, HitVisibility};
-    use crate::speech::{book_ssml, speech_segments};
+    use crate::speech::book_ssml;
     use crate::{CharOffset, WritingMode};
 
     fn book(style: &str, body: &str) -> Book {
@@ -6479,7 +6478,13 @@ mod hidden_text_tests {
                 "尻"
             ]
         );
-        let plain: Vec<String> = speech_segments(session.book(), 0, &options)
+        let plain: Vec<String> = session
+            .book()
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&options)
+            .unwrap()
+            .segments
             .into_iter()
             .map(|segment| segment.text)
             .collect();

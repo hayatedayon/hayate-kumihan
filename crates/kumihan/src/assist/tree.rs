@@ -2346,24 +2346,28 @@ fn scan_line(
     cut
 }
 
+/// 本だけから作る章の木。守りは呼ぶ側が持つ。
+pub(crate) fn chapter_tree(book: &Book, chapter_index: usize) -> Option<A11yTree> {
+    let chapter = book.chapter(chapter_index)?;
+    let parsed = parse_chapter_numbered(chapter.xhtml_str().ok()?, chapter.href());
+    let chapter = A11yChapter {
+        parsed,
+        styles: None,
+        rules_left_out: false,
+        ruby_visible: true,
+    };
+    Some(build(
+        book,
+        chapter,
+        chapter_index,
+        &A11yOptions::default(),
+        None,
+    ))
+}
+
+#[cfg(test)]
 pub(crate) fn accessibility_tree(book: &Book, chapter_index: usize) -> Option<A11yTree> {
-    crate::book::guarded_default(|| {
-        let chapter = book.chapter(chapter_index)?;
-        let parsed = parse_chapter_numbered(chapter.xhtml_str().ok()?, chapter.href());
-        let chapter = A11yChapter {
-            parsed,
-            styles: None,
-            rules_left_out: false,
-            ruby_visible: true,
-        };
-        Some(build(
-            book,
-            chapter,
-            chapter_index,
-            &A11yOptions::default(),
-            None,
-        ))
-    })
+    book.chapter(chapter_index)?.accessibility_tree().ok()
 }
 
 /// 設定で隠れるものを組版と同じ判定で落とした、章の木。
@@ -3713,11 +3717,15 @@ mod tests {
             href: "c.xhtml".to_string(),
             ..crate::book::ChapterPart::default()
         });
-        let speech: String =
-            crate::speech::speech_segments(&book, 0, &crate::SpeechOptions::default())
-                .iter()
-                .map(|s| s.spoken.as_str())
-                .collect();
+        let speech: String = book
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&crate::SpeechOptions::default())
+            .unwrap()
+            .segments
+            .iter()
+            .map(|s| s.spoken.as_str())
+            .collect();
         assert_eq!(speech, spoken.replace('\n', ""));
     }
 
@@ -3737,7 +3745,11 @@ mod tests {
                 include_aria_hidden: !skip,
                 ..Default::default()
             };
-            crate::speech::speech_segments(&book, 0, &options)
+            book.chapter(0)
+                .unwrap()
+                .speech_segments(&options)
+                .unwrap()
+                .segments
                 .iter()
                 .map(|s| s.text.as_str())
                 .collect::<String>()

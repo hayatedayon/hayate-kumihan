@@ -254,7 +254,13 @@ fn ranges_of(book: &Book) -> String {
         .unwrap()
         .hits;
     out += &format!("{hits:?}\n");
-    for segment in crate::speech::speech_segments(book, 0, &Default::default()) {
+    for segment in book
+        .chapter(0)
+        .unwrap()
+        .speech_segments(&Default::default())
+        .unwrap()
+        .segments
+    {
         assert!(segment.range.range().end().get() <= len, "{segment:?}");
         out += &format!("{segment:?}\n");
     }

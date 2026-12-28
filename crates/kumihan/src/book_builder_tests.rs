@@ -342,7 +342,12 @@ fn positions_search_and_speech_work_on_a_built_book() {
         let cfi = book.cfi_for_position(position).unwrap();
         assert_eq!(book.resolve_cfi(&cfi).unwrap(), position, "{cfi}");
     }
-    let spoken = crate::speech::speech_segments(&book, 1, &Default::default());
+    let spoken = book
+        .chapter(1)
+        .unwrap()
+        .speech_segments(&Default::default())
+        .unwrap()
+        .segments;
     assert_eq!(spoken.len(), 2);
     assert_eq!(spoken[1].language.as_deref(), Some("ja"));
 }
@@ -439,7 +444,11 @@ fn another_language_is_used_as_if_the_book_said_it() {
             "{language:?}"
         );
         let spoken = |book: &Book| {
-            crate::speech::speech_segments(book, 0, &Default::default())
+            book.chapter(0)
+                .unwrap()
+                .speech_segments(&Default::default())
+                .unwrap()
+                .segments
                 .iter()
                 .map(|segment| segment.language.clone())
                 .collect::<Vec<_>>()
@@ -902,6 +911,7 @@ fn a_search_lists_the_chapters_it_cannot_read() {
         let unread: Vec<usize> = found.unread.iter().map(|u| u.chapter_index).collect();
         assert_eq!(unread, [1]);
         assert_eq!(found.unread[0].error.kind(), crate::ErrorKind::Io);
+        assert_eq!(found.unread[0].error.chapter_index(), Some(1));
         assert!(!found.stopped);
     }
     let summary = crate::search::search_book_each(&book, "鳥", &options, &mut |_| true).unwrap();
@@ -949,7 +959,7 @@ fn a_search_says_when_it_stopped_early() {
 }
 
 #[test]
-fn a_panic_of_the_hit_function_is_not_a_chapter_that_cannot_be_read() {
+fn a_panic_of_the_hit_function_reaches_the_caller() {
     let book = three_chapters("b.xhtml");
     let options = crate::search::SearchOptions::default();
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -959,8 +969,18 @@ fn a_panic_of_the_hit_function_is_not_a_chapter_that_cannot_be_read() {
     let engine = Engine::builder().system_fonts(false).build();
     let mut session = engine.session(book).unwrap();
     let settings = LayoutSettings::default();
-    let failed = session.search_each(&settings, "鳥", &options, &mut |_| panic!("from the host"));
-    assert_eq!(failed.unwrap_err().kind(), crate::ErrorKind::Panicked);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        session.search_each(&settings, "鳥", &options, &mut |_| panic!("from the host"))
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(
+        session
+            .search(&settings, "鳥", &options)
+            .unwrap()
+            .hits
+            .len(),
+        3
+    );
 }
 
 #[test]
@@ -986,4 +1006,62 @@ fn a_search_of_a_book_that_cannot_be_read_stays_small() {
     for unread in &found.unread {
         assert!(unread.error.to_string().len() < 200, "{}", unread.error);
     }
+}
+
+#[test]
+fn a_chapter_that_fails_after_a_hit_keeps_that_hit_and_is_listed() {
+    use crate::book::fault;
+    let book = BookBuilder::new()
+        .chapter_html("c.xhtml", "<html><body><p>鳥と鳥と鳥。</p></body></html>")
+        .build()
+        .unwrap();
+    let options = crate::search::SearchOptions::default();
+    let mut seen = 0;
+    let summary = crate::search::search_book_each(&book, "鳥", &options, &mut |_| {
+        seen += 1;
+        fault::arm("hit");
+        true
+    })
+    .unwrap();
+    fault::disarm();
+    assert_eq!((seen, summary.hits), (1, 1));
+    assert_eq!(summary.unread[0].chapter_index, 0);
+    assert_eq!(summary.unread[0].error.chapter_index(), Some(0));
+}
+
+#[test]
+fn a_search_that_panics_before_the_chapters_is_an_error() {
+    use crate::book::fault;
+    let book = three_chapters("b.xhtml");
+    let options = crate::search::SearchOptions::default();
+    fault::arm("query");
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::search::search_book_each(&book, "鳥", &options, &mut |_| true)
+    }));
+    fault::disarm();
+    let kind = failed.unwrap().unwrap_err().kind();
+    assert_eq!(kind, crate::ErrorKind::Panicked);
+}
+
+#[test]
+fn a_chapter_tree_that_panics_is_reported_as_a_panic() {
+    use crate::book::fault;
+    let book = three_chapters("b.xhtml");
+    fault::arm("content");
+    let tree = book.chapter(0).unwrap().accessibility_tree();
+    fault::disarm();
+    assert_eq!(tree.unwrap_err().kind(), crate::ErrorKind::Panicked);
+}
+
+#[test]
+fn a_long_message_of_an_unread_chapter_is_cut_between_characters() {
+    let long = crate::Error::panicked("鳥".repeat(1000));
+    let message = long.shortened(512).to_string();
+    assert!(
+        message.len() <= 512 && message.len() > 500,
+        "{}",
+        message.len()
+    );
+    let other = crate::Error::new(crate::ErrorKind::Corrupt, "short").in_chapter(3);
+    assert_eq!(other.to_string(), "short");
 }
