@@ -558,3 +558,260 @@ fn a_row_with_many_blocks_is_not_quadratic() {
         )))
     });
 }
+
+#[test]
+fn a_bottom_caption_stays_with_its_table_when_another_table_follows() {
+    for vertical in [false, true] {
+        let glyphs = lay(
+            "<table><caption>z</caption><tr><td>a</td></tr></table>\
+             <table><tr><td>p</td></tr></table>",
+            "caption{caption-side:bottom}",
+            vertical,
+        );
+        below(&glyphs, 'a', 'z');
+        below(&glyphs, 'z', 'p');
+    }
+}
+
+/// 行を重ねる向きの、画像の始まりと終わりと、字の位置。
+fn image_and_glyphs(
+    page: &crate::display::Page,
+    vertical: bool,
+) -> ((f32, f32), impl Fn(char) -> f32 + '_) {
+    let rect = page
+        .items
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::Image(i) => Some(i.rect),
+            _ => None,
+        })
+        .expect("絵がある");
+    let image = if vertical {
+        (-(rect.x + rect.width), -rect.x)
+    } else {
+        (rect.y, rect.y + rect.height)
+    };
+    let across = move |c: char| {
+        page.items
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Glyph(g) if g.ch == c => Some(if vertical { -g.x } else { g.y }),
+                _ => None,
+            })
+            .expect("字がある")
+    };
+    (image, across)
+}
+
+#[test]
+fn an_image_in_a_spanning_cell_does_not_cover_the_next_row() {
+    for vertical in [false, true] {
+        let body = "<table><tr><td rowspan=\"2\"><p><img src=\"a.png\"/></p></td><td>b</td></tr>\
+                    <tr><td>c</td></tr><tr><td>d</td><td>e</td></tr></table>";
+        let size = if vertical { (200, 60) } else { (60, 200) };
+        let found = pages(body, "", vertical, size);
+        let (image, across) = image_and_glyphs(&found[0], vertical);
+        assert!(
+            image.1 < across('d') + 1.0,
+            "{vertical} {image:?} {}",
+            across('d')
+        );
+    }
+}
+
+#[test]
+fn an_image_as_tall_as_the_page_fits_with_the_padding_of_its_cell() {
+    for vertical in [false, true] {
+        let size = if vertical { (3000, 100) } else { (100, 3000) };
+        let body = "<table><tr><td><p><img src=\"a.png\"/></p></td></tr></table>";
+        let found = pages(body, "td{padding:30px;border:4px solid}", vertical, size);
+        assert_eq!(found.len(), 1, "{vertical}");
+        let rect = found[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Image(i) => Some(i.rect),
+                _ => None,
+            })
+            .expect("絵がある");
+        // 紙の 600 から余白の 40 を引いた中に、セルの余白の分を残して収まる。
+        if vertical {
+            assert!(rect.x >= 70.0 - 1.0, "{rect:?}");
+        } else {
+            assert!(rect.y + rect.height <= 530.0 + 1.0, "{rect:?}");
+        }
+    }
+}
+
+#[test]
+fn an_inline_block_in_a_paragraph_stays_in_its_cell() {
+    for vertical in [false, true] {
+        let glyphs = lay(
+            "<table><tr><td><p>a<span style=\"display:inline-block\">b</span>c</p></td>\
+             <td>d</td></tr></table>",
+            "",
+            vertical,
+        );
+        same_row(&glyphs, 'a', 'b');
+        same_row(&glyphs, 'b', 'c');
+        same_row(&glyphs, 'c', 'd');
+    }
+}
+
+#[test]
+fn a_list_marker_stays_with_its_text_in_a_narrow_column() {
+    let long = "<td>かきくけこさしすせそたちつてと</td>".repeat(12);
+    for vertical in [false, true] {
+        let body = table(&format!("<tr><td><ul><li>あ</li></ul></td>{long}</tr>"));
+        let glyphs = lay(&body, "ul{margin:0;padding:0}", vertical);
+        same_row(&glyphs, '・', 'あ');
+    }
+}
+
+#[test]
+fn a_list_margin_in_a_right_to_left_cell_moves_the_text_away_from_the_right() {
+    // 2 行目の長いセルが欄の幅を決めるので、右の端は動かない。
+    let body =
+        table("<tr><td><ul><li>あ</li></ul></td></tr><tr><td>かきくけこさしすせそ</td></tr>");
+    let at = |right: u32| {
+        let css = format!("html{{direction:rtl}} ul{{margin:0 {right}px 0 0;padding:0}}");
+        find(&lay(&body, &css, false), 'あ').0
+    };
+    let (flush, indented) = (at(0), at(40));
+    assert!((flush - indented - 40.0).abs() < 1.0, "{flush} {indented}");
+}
+
+/// 長いセルが並び、一覧の欄が行頭の印と 1 字の幅まで狭くなる表。
+fn crowded(first: &str) -> String {
+    let long = "<td>かきくけこさしすせそたちつてと</td>".repeat(12);
+    table(&format!("<tr><td>{first}</td>{long}</tr>"))
+}
+
+#[test]
+fn a_list_marker_stays_with_its_text_in_an_indented_list() {
+    for css in ["", "ul{margin:0;padding:0} li{text-indent:16px}"] {
+        let glyphs = lay(&crowded("<ul><li>あいう</li></ul>"), css, false);
+        same_row(&glyphs, '・', 'あ');
+    }
+}
+
+#[test]
+fn a_list_item_split_by_a_rule_is_not_glued_after_the_marker() {
+    let body = crowded("<ul><li>あ<hr/>うえおか</li></ul>");
+    let glyphs = lay(&body, "ul{margin:0;padding:0} li{text-indent:1px}", false);
+    below(&glyphs, 'あ', 'う');
+    let (u, e) = (find(&glyphs, 'う'), find(&glyphs, 'え'));
+    assert!((u.1 - e.1).abs() < 1.0, "{u:?} {e:?}");
+}
+
+#[test]
+fn an_indent_wider_than_its_cell_leaves_room_for_a_character() {
+    let body = table("<tr><td class=\"n\"><ul><li>あい</li></ul></td><td>か</td></tr>");
+    for dir in ["ltr", "rtl"] {
+        let css = format!(
+            "html{{direction:{dir}}} table{{table-layout:fixed;background:#eee}} td.n{{width:40px}} \
+             ul{{margin:0 400px;padding:0;list-style:none}}"
+        );
+        let glyphs = lay(&body, &css, false);
+        for c in ['あ', 'い'] {
+            let x = find(&glyphs, c).0;
+            assert!((40.0..=64.5).contains(&x), "{dir} {c} {x}");
+        }
+    }
+}
+
+#[test]
+fn a_bottom_caption_of_a_nested_table_does_not_split_the_outer_table() {
+    let body = "<table><tr><td><table><caption style=\"caption-side:bottom\">題</caption>\
+                <tr><td>い</td></tr></table></td><td>う</td></tr><tr><td>え</td><td>お</td></tr></table>";
+    let glyphs = lay(body, "", false);
+    below(&glyphs, 'お', '題');
+    let (inner, after) = (find(&glyphs, 'う'), find(&glyphs, 'お'));
+    assert!((inner.0 - after.0).abs() < 1.0, "{inner:?} {after:?}");
+}
+
+#[test]
+fn a_bottom_caption_comes_before_the_page_break_of_the_next_table() {
+    let body =
+        "<table><caption style=\"caption-side:bottom\">題</caption><tr><td>あ</td></tr></table>\
+                <table><tr class=\"b\"><td>い</td></tr></table>";
+    let found = pages(body, "tr.b{page-break-before:always}", false, (8, 8));
+    let on = |page: &crate::display::Page, c: char| {
+        page.items
+            .iter()
+            .any(|i| matches!(i, DisplayItem::Glyph(g) if g.ch == c))
+    };
+    assert!(found.len() == 2 && on(&found[0], '題') && on(&found[1], 'い'));
+}
+
+#[test]
+fn a_tall_spanning_cell_of_text_in_vertical_text_does_not_cover_the_next_row() {
+    let body = table(
+        "<tr><td rowspan=\"2\">一<br/>二<br/>三<br/>四<br/>五<br/>六</td><td>b</td></tr>\
+         <tr><td>c</td></tr><tr><td>d</td><td>e</td></tr>",
+    );
+    let glyphs = lay(&body, "", true);
+    below(&glyphs, '六', 'd');
+}
+
+#[test]
+fn a_rule_in_a_right_to_left_cell_splits_the_lines_of_a_list_item() {
+    let body = table("<tr><td><ul><li>ああ<hr/>いい</li></ul></td></tr>");
+    let css = "html{direction:rtl} ul{margin:0 40px 0 0;padding:0;list-style:none}";
+    let glyphs = lay(&body, css, false);
+    below(&glyphs, 'あ', 'い');
+    assert!((find(&glyphs, 'あ').0 - find(&glyphs, 'い').0).abs() < 1.0);
+}
+
+#[test]
+fn a_break_and_a_ruby_in_a_right_to_left_cell_keep_the_margin() {
+    let body = table(
+        "<tr><td><ul><li><ruby>漢<rt>か</rt></ruby><br/>いう</li></ul></td></tr>\
+         <tr><td>かきくけこさしすせそ</td></tr>",
+    );
+    let at = |right: u32| {
+        let css =
+            format!("html{{direction:rtl}} ul{{margin:0 {right}px 0 0;padding:0;list-style:none}}");
+        let glyphs = lay(&body, &css, false);
+        below(&glyphs, '漢', 'い');
+        (find(&glyphs, '漢').0, find(&glyphs, 'う').0)
+    };
+    let (flush, indented) = (at(0), at(40));
+    assert!((flush.0 - indented.0 - 40.0).abs() < 1.0);
+    assert!((flush.1 - indented.1 - 40.0).abs() < 1.0);
+}
+
+#[test]
+fn an_image_in_a_cell_keeps_its_size_in_a_scrolled_layout() {
+    let mut book = book(
+        "<table><tr><td><p><img src=\"a.png\"/></p></td></tr></table>",
+        "",
+        false,
+    );
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(200, 100)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    book.insert_image("OEBPS/a.png", png.into_inner());
+    let settings = LayoutSettings {
+        page_width: 600.0,
+        page_height: 600.0,
+        margin: Some(40.0),
+        ..LayoutSettings::default()
+    };
+    let page = Engine::new()
+        .session(book)
+        .unwrap()
+        .layout_chapter_scroll(0, &settings, crate::ScrollMode::Flow)
+        .unwrap()
+        .page;
+    let rect = page
+        .items
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::Image(i) => Some(i.rect),
+            _ => None,
+        })
+        .expect("絵がある");
+    assert!((rect.width - 200.0).abs() < 0.5, "{rect:?}");
+}

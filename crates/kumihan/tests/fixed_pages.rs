@@ -1908,3 +1908,103 @@ fn an_absolute_box_at_its_static_place_keeps_the_margins_of_its_ancestors() {
         x("<div style='margin-left:100px'><p style='position:absolute;left:0'>字</p></div>");
     assert!(inset.abs() < 0.01, "{inset}");
 }
+
+/// 紙の版面でも、セルの中の段落・一覧・画像は、行を分けずにその欄の中に縦に並ぶ。
+#[test]
+fn blocks_in_a_table_cell_stay_in_their_row_on_paper() {
+    for vertical in [false, true] {
+        let mode = if vertical {
+            "html{writing-mode:vertical-rl}"
+        } else {
+            ""
+        };
+        let head = format!("<style>{mode}body,p,ul,table{{margin:0}}ul{{padding:0}}</style>");
+        let body = r#"<table><tr><td><p>あ</p><p>い</p></td><td><ul><li>う</li></ul></td><td><p><img src="q.png" style="width:40px"/></p></td></tr><tr><td>え</td></tr></table>"#;
+        let layout = typeset(&head, body);
+        // `(行の向きの始まりと終わり, 行を重ねる向きの始まりと終わり)`。
+        let turn = |r: Rect| {
+            if vertical {
+                (r.y, r.y + r.height, -(r.x + r.width), -r.x)
+            } else {
+                (r.x, r.x + r.width, r.y, r.y + r.height)
+            }
+        };
+        let [a, b, c, d] = ['あ', 'い', 'う', 'え'].map(|ch| turn(glyph(&layout, ch)));
+        let found = images(&layout);
+        assert_eq!(found.len(), 1, "{vertical} {found:?}");
+        let image = turn(found[0]);
+        let what = format!("{vertical} {a:?} {b:?} {c:?} {d:?} {image:?}");
+        let line_end = if vertical { PAGE_H } else { PAGE_W };
+        // 行は分かれず、セルは行の向きに並ぶ。
+        assert!((a.2 - c.2).abs() < 8.0 && a.1 <= c.0, "{what}");
+        assert!((image.2 - a.2).abs() < 16.0, "{what}");
+        // 1 つのセルの段落は、縦に並ぶ。
+        assert!(b.2 >= a.3 - 2.0, "{what}");
+        // 画像は自分の欄の中で、紙からはみ出さない。
+        assert!(c.1 <= image.0 && image.1 <= line_end, "{what}");
+        assert!(image.1 > image.0 && image.3 > image.2, "{what}");
+        // 行の厚みは中身を含むので、次の行は画像と段落の後から始まる。
+        assert!(d.2 >= image.3 - 2.0 && d.2 >= b.3 - 2.0, "{what}");
+    }
+}
+
+/// 紙の版面では行の高さをブロックが持つ。セルより高い `line-height` の段落も、その高さで積む。
+#[test]
+fn a_paragraph_in_a_table_cell_keeps_its_line_height_on_paper() {
+    let head = "<style>body,p,table{margin:0}.tall{line-height:3}</style>";
+    let body = r#"<table><tr><td><p>あ</p><p class="tall">い</p><p class="tall">う</p></td><td>え</td></tr></table>"#;
+    let layout = typeset(head, body);
+    let [a, b, c, d] = ['あ', 'い', 'う', 'え'].map(|ch| glyph(&layout, ch));
+    assert!((a.y - d.y).abs() < 8.0 && a.x < d.x, "{a:?} {d:?}");
+    assert!((c.y - b.y - 48.0).abs() < 2.0, "{b:?} {c:?}");
+}
+
+/// セルの中の相対配置の段落は、行の位置を動かさない。
+#[test]
+fn a_relative_paragraph_in_a_table_cell_does_not_move_the_row_on_paper() {
+    let head = "<style>body,p,table{margin:0}</style>";
+    let at = |style: &str| {
+        let body = format!(
+            r#"<table><tr><td><p style="{style}">あ</p></td><td>い</td></tr><tr><td>う</td></tr></table>"#
+        );
+        let layout = typeset(head, &body);
+        ['あ', 'い', 'う'].map(|ch| glyph(&layout, ch))
+    };
+    assert_eq!(at("position:relative"), at(""));
+}
+
+/// 紙の版面のセルの画像は、段落や箱と同じく縮めず、宣言した大きさで置く。次の行は、その下か
+/// 次のページから始まる。
+#[test]
+fn an_image_in_a_table_cell_keeps_its_declared_size_on_paper() {
+    // 欄を画像より狭く決めた表でも、縮めない。
+    let head = "<style>body,p,table{margin:0}table{table-layout:fixed;background:#eee}\
+                td.n{width:40px}</style>";
+    for (style, width, height) in [
+        ("width:40px", 40.0, 30.0),
+        ("width:100px;height:1199px", 100.0, 1199.0),
+    ] {
+        let body = format!(
+            r#"<table><tr><td class="n"><p><img src="q.png" style="{style}"/></p></td><td>い</td></tr><tr><td>あ</td></tr></table>"#
+        );
+        let layout = typeset(head, &body);
+        let found = images(&layout);
+        assert_eq!(found.len(), 1, "{style} {found:?}");
+        let image = found[0];
+        assert!(
+            (image.width - width).abs() < 0.5 && (image.height - height).abs() < 0.5,
+            "{image:?}"
+        );
+        // 次の行の字は、画像の下か、次のページに移る。
+        for item in layout.page.items() {
+            if let DisplayItem::Glyph(g) = item {
+                if g.source_char() == 'あ' {
+                    assert!(
+                        g.cell().y >= image.y + image.height - 2.0,
+                        "{image:?} {g:?}"
+                    );
+                }
+            }
+        }
+    }
+}

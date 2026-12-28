@@ -550,6 +550,9 @@ enum Item {
     AlignChange(TextAlign, bool),
     /// First-line indent (kept at column/row start).
     Indent(f32),
+    /// これより後の行の、右の端の側を空ける長さ（右から左の欄の中の塊の余白）。0 で戻す。
+    /// 行の分け手が読み、行には残らない。箱の木が入ったら外す。
+    EndInset(f32),
     /// Margin space (dropped at column/row start).
     Space(f32),
     /// 強制の改行。本文の位置に数える改行はその位置、ほかは `NO_BREAK_OFFSET`。
@@ -660,6 +663,7 @@ impl Item {
             | Item::Break(_)
             | Item::CellEnd { .. }
             | Item::AlignChange(..)
+            | Item::EndInset(_)
             | Item::Rule { .. }
             | Item::InlineImage { .. } => {}
         }
@@ -773,9 +777,11 @@ impl Item {
                     0.0
                 }
             }
-            Item::Break(_) | Item::CellEnd { .. } | Item::AlignChange(..) | Item::Rule { .. } => {
-                0.0
-            }
+            Item::Break(_)
+            | Item::CellEnd { .. }
+            | Item::AlignChange(..)
+            | Item::EndInset(_)
+            | Item::Rule { .. } => 0.0,
         }
     }
     fn first_char(&self) -> Option<char> {
@@ -1248,14 +1254,21 @@ fn cell_lead(
     length: f32,
     paper: bool,
 ) -> f32 {
-    let side = if vertical { 0 } else { 3 };
+    // 右から左の横組みの欄は、行の始まりが右。箱の木が入ったら外す。
+    let rtl = !vertical && chain.last().is_some_and(|(_, st)| st.direction_rtl);
+    let side = match (vertical, rtl) {
+        (true, _) => 0,
+        (false, true) => 1,
+        (false, false) => 3,
+    };
     let padding: f32 = chain
         .iter()
         .filter(|(_, st)| st.float == Float::None)
         .map(|(_, st)| st.padding_sides[side])
         .sum();
-    (line_margins(chain, vertical, length, None, paper, None, false, false).0 + padding)
-        .clamp(0.0, length * 0.75)
+    let margins = line_margins(chain, vertical, length, None, paper, None, false, false);
+    let margin = if rtl { margins.1 } else { margins.0 };
+    (margin + padding).clamp(0.0, length * 0.75)
 }
 
 /// 塊の区間に表の行があり、前の行と別の表なら、その行に印を付ける。内側の表と外側の表は、
@@ -1342,14 +1355,21 @@ fn join_cell_items(items: &mut Vec<Item>, mut more: Vec<Item>) {
     let closing = |item: Option<&Item>| matches!(item, Some(Item::Break(NO_BREAK_OFFSET)));
     // セルの区切りだけの塊の字下げは、前の欄に行を足さない。
     if let Some(end) = more.iter().position(is_end) {
-        if more[..end]
-            .iter()
-            .all(|item| matches!(item, Item::Indent(_) | Item::AlignChange(..)))
-        {
+        if more[..end].iter().all(|item| {
+            matches!(
+                item,
+                Item::Indent(_) | Item::AlignChange(..) | Item::EndInset(_)
+            )
+        }) {
             more.drain(..end);
         }
     }
-    let mark = |item: &&Item| matches!(item, Item::Indent(_) | Item::AlignChange(..));
+    let mark = |item: &&Item| {
+        matches!(
+            item,
+            Item::Indent(_) | Item::AlignChange(..) | Item::EndInset(_)
+        )
+    };
     let next_ends = more.iter().find(|i| !mark(i)).is_some_and(is_end);
     let closed = closing(items.last());
     let mut before = items
@@ -3077,7 +3097,7 @@ fn plain_placer(base: usize, flags: &[CharPos]) -> Option<impl FnMut(&mut Glyph)
 /// 行に何か見えるものを置く項目か（字下げ・空き・揃えの指定と、空白の字でない）。
 fn shows_something(item: &Item) -> bool {
     match item {
-        Item::Indent(_) | Item::Space(_) | Item::AlignChange(..) => false,
+        Item::Indent(_) | Item::Space(_) | Item::AlignChange(..) | Item::EndInset(_) => false,
         // 分ける位置の印は、分けなければ何も描かない。
         Item::Hyphen { active: false, .. } => false,
         Item::Glyph(g) => g.ch != ' ',
@@ -9137,6 +9157,7 @@ fn adds_line_padding(style: &ComputedStyle, ground: bool) -> bool {
 ///
 /// 欄の中の字下げ（`cell_lead`）は `padding` を自分で足すので、`with_padding` を外して呼ぶ
 /// （箱の木が入ったら外す）。
+// 呼び元が 2 つ。埋め込まれないと、表の無い章の命令の数が増える。
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn line_margins(
@@ -9394,6 +9415,8 @@ fn chapter_segments(
     let mut counter_applied: std::collections::HashSet<u32> = std::collections::HashSet::new();
     // Caption deferred for `caption-side: bottom`.
     let mut deferred_caption: Vec<Segment> = Vec::new();
+    // 下の題を持つ表。
+    let mut deferred_table: Option<ElemId> = None;
     // 直前の表の行と、その区間の番号。
     let mut open_row: Option<(ElemId, usize)> = None;
     // 直前の行を囲む `table` の要素（外から順）。
@@ -9553,6 +9576,15 @@ fn chapter_segments(
         let named_depth = cell
             .filter(|_| in_cell)
             .map_or(block_refs.len(), |c| c.row_depth);
+        // A deferred bottom caption flushes when the table ends.
+        // 続けて並ぶ次の表の行が来たときも、表は終わっている。
+        if !deferred_caption.is_empty()
+            && block.tag != "caption"
+            && ((block.tag != "tr" && cell.is_none())
+                || deferred_table.is_some_and(|table| !block_rows.contains(&table)))
+        {
+            segments.append(&mut deferred_caption);
+        }
         let block_segments_start = segments.len();
         let name = if named {
             let used = block_page_name(
@@ -9607,10 +9639,6 @@ fn chapter_segments(
         let in_row = block.tag == "tr" || cell.is_some();
         // 行の箱の飾りは、行の要素までから取る。
         let box_len = cell.map_or(block_len, |c| c.row_depth);
-        // A deferred bottom caption flushes when the table ends.
-        if !in_row && block.tag != "caption" && !deferred_caption.is_empty() {
-            segments.append(&mut deferred_caption);
-        }
         let mut items: Vec<Item> = Vec::new();
         // Default first-line indent: 1em for paragraphs that are not
         // centred or end aligned, unless CSS sets text-indent
@@ -9628,14 +9656,23 @@ fn chapter_segments(
         };
         // セルの中の一覧などの入れ子の余白と `padding` は、行の頭の空きにする。ぶら下げは、
         // その空きより外へ出さない。
+        // 右から左の横組みの欄は、行の始まりが右なので、空きは行の終わりの側の指定にする。
+        let mut end_inset = 0.0;
         let indent = match cell {
-            Some(cell) if in_cell => (cell_lead(
-                &chain[cell.cell_depth.min(chain.len())..],
-                vertical,
-                line.length,
-                run_shared.paper,
-            ) + indent)
-                .max(0.0),
+            Some(cell) if in_cell => {
+                let lead = cell_lead(
+                    &chain[cell.cell_depth.min(chain.len())..],
+                    vertical,
+                    line.length,
+                    run_shared.paper,
+                );
+                if block_style.direction_rtl && !vertical {
+                    end_inset = lead;
+                    indent.max(0.0)
+                } else {
+                    (lead + indent).max(0.0)
+                }
+            }
             _ => indent,
         };
         if indent != 0.0 {
@@ -9771,7 +9808,13 @@ fn chapter_segments(
         let mut block_radius = 0.0f32;
         let mut box_style_rc: Option<std::rc::Rc<ComputedStyle>> = None;
         let mut box_depth = None;
-        let out_of_flow_depth = out_of_flow_at(&chain, &block_refs, &block_rows, run_shared.paper);
+        // セルの中の塊の区間は行にまとめるので、流れから外す印も行の要素までで決める。
+        let out_of_flow_depth = out_of_flow_at(
+            &chain[..box_len],
+            &block_refs[..box_len],
+            &block_rows[..box_len],
+            run_shared.paper,
+        );
         for depth in 1..=box_len {
             // A rule draws its own border and background as the line.
             if block.tag == "hr" && depth == block_len {
@@ -9993,11 +10036,29 @@ fn chapter_segments(
         let cell_align = Some(flow_align(&block_style, vertical)).filter(|&align| {
             align != TextAlign::Start && cell.is_some_and(|c| block_refs.len() > c.cell_depth)
         });
+        // 欄が狭くても、行頭の印は本文の最初の字から離さない。印の項目の数は、最初に書き出す
+        // 項目にだけ当てはまる。
+        let mut after_marker = (in_cell && marker_items > 0).then_some(marker_items);
         let mut flush_text = |segments: &mut Vec<Segment>,
                               items: &mut Vec<Item>,
                               shaper: &mut Shaper,
                               runs: &mut Vec<word_runs::WordRun>,
                               vertical: bool| {
+            if let Some(after) = after_marker.filter(|_| !items.is_empty()) {
+                after_marker = None;
+                let after = after.min(items.len());
+                if let Some(glyph) = items[after..].iter_mut().find_map(Item::first_glyph_mut) {
+                    glyph.joined = true;
+                }
+            }
+            if end_inset > 0.0 && items.iter().any(shows_something) {
+                items.insert(0, Item::EndInset(end_inset));
+                let end = match items.last() {
+                    Some(Item::Break(NO_BREAK_OFFSET)) => items.len() - 1,
+                    _ => items.len(),
+                };
+                items.insert(end, Item::EndInset(0.0));
+            }
             if let Some(align) = cell_align.filter(|_| items.iter().any(shows_something)) {
                 items.insert(0, Item::AlignChange(align, false));
                 let end = match items.last() {
@@ -10065,6 +10126,22 @@ fn chapter_segments(
                 } else {
                     0.0
                 };
+                // セルの中の塊の区間は行にまとめるので、区間の欄は行の要素の物にする。箱の木が入ったら外す。
+                let segment_style = match cell {
+                    Some(c) if in_cell => &chain[c.row_depth - 1].1,
+                    _ => &block_style,
+                };
+                // 紙の版面の行の高さはブロックが持つので、まとめる前に字へ持たせる。
+                // 行の要素と同じ指定の塊は、行の区間の高さで足りる。
+                // 箱の木が入ったら外す。
+                if in_cell
+                    && run_shared.paper
+                    && (block_style.line_height != segment_style.line_height
+                        || block_style.font_size != segment_style.font_size)
+                {
+                    keep_line_height(items, Some(BlockHeight::paper(&block_style)));
+                    shaper.line_heights_seen = true;
+                }
                 segments.push(Segment::Text {
                     inline_heights: {
                         let seen = std::mem::take(&mut shaper.line_heights_seen);
@@ -10078,7 +10155,7 @@ fn chapter_segments(
                     border: block_border,
                     table_row: in_row,
                     table_start: false,
-                    clear: block_style.clear,
+                    clear: segment_style.clear,
                     columns: if block_style.column_span_all {
                         None
                     } else {
@@ -10092,24 +10169,24 @@ fn chapter_segments(
                         0.0
                     },
                     block_after: margin_after.clamp(0.0, 10_000.0),
-                    heading: block.is_heading(),
+                    heading: block.is_heading() && !in_cell,
                     notes,
                     height: if run_shared.paper {
-                        Some(BlockHeight::paper(&block_style))
+                        Some(BlockHeight::paper(segment_style))
                     } else {
-                        block_style
+                        segment_style
                             .line_height
                             .filter(|_| height_scale > 0.0)
                             .map(|lh| {
-                                let font = block_style.font_size;
+                                let font = segment_style.font_size;
                                 BlockHeight::new(lh, font, height_scale, notes)
                             })
                     },
                     radius: block_radius,
-                    break_inside_avoid: block_style.break_inside_avoid,
-                    break_after_avoid: block_style.break_after_avoid,
-                    orphans: u8::try_from(block_style.orphans).unwrap_or(u8::MAX),
-                    widows: u8::try_from(block_style.widows).unwrap_or(u8::MAX),
+                    break_inside_avoid: segment_style.break_inside_avoid,
+                    break_after_avoid: segment_style.break_after_avoid,
+                    orphans: u8::try_from(segment_style.orphans).unwrap_or(u8::MAX),
+                    widows: u8::try_from(segment_style.widows).unwrap_or(u8::MAX),
                     container: container_tag.clone().map(|mut tag| {
                         if flushed > 0 {
                             tag.new_item = false;
@@ -10133,7 +10210,7 @@ fn chapter_segments(
                         }
                         style
                     },
-                    first_line: first_line_style.clone(),
+                    first_line: first_line_style.clone().filter(|_| !in_cell),
                     mark: out_of_flow().map(|o| Box::new(SegmentMark::OutOfFlow(*o))),
                 });
                 flushed += 1;
@@ -12275,6 +12352,13 @@ fn chapter_segments(
         }
         items.push(Item::Break(NO_BREAK_OFFSET));
         if block.tag == "caption" && block_style.caption_side == CaptionSide::Bottom {
+            // いちばん外の表が終わるまで持つ。入れ子の表のすぐ下に置くのは、箱の木で直す。
+            // 箱の木が入ったら外す。
+            deferred_table = block_refs
+                .iter()
+                .zip(&block_rows)
+                .find(|(elem, _)| elem.tag == "table")
+                .map(|(_, &id)| id);
             flush_text(
                 &mut deferred_caption,
                 &mut items,
@@ -12661,6 +12745,10 @@ struct LineBreaker<'a> {
     carry: Vec<Item>,
     align: TextAlign,
     pending_align: Option<(TextAlign, bool)>,
+    /// [`Item::EndInset`] の今の値。
+    end_inset: f32,
+    /// 今の行が空けた長さ。箱の木が入ったら外す。
+    line_inset: f32,
     /// 段落の最後の行も `align` で揃える。
     align_every_line: bool,
     /// `line-break`: strict / loose / anywhere.
@@ -12759,6 +12847,8 @@ impl<'a> LineBreaker<'a> {
             carry: Vec::new(),
             align,
             pending_align: None,
+            end_inset: 0.0,
+            line_inset: 0.0,
             line_break: LineBreak::Normal,
             hanging: false,
             overflow_room: f32::INFINITY,
@@ -12969,6 +13059,10 @@ impl<'a> LineBreaker<'a> {
             self.settle_hyphen(&mut items);
         }
         self.settle_line_edges(&mut items);
+        // 空けた長さは、行の末尾の印として持つ（[`Line`] を大きくしない）。箱の木が入ったら外す。
+        if self.line_inset > 0.0 {
+            items.push(Item::EndInset(self.line_inset));
+        }
         let holds_next = matches!(
             self.carry.first().or_else(|| self.rest().next()),
             Some(Item::Math { extra, .. }) if extra.continues && extra.whole_page
@@ -13155,7 +13249,10 @@ impl<'a> LineBreaker<'a> {
         if self.shared.is_some_and(RunShared::cancelled) {
             return None;
         }
+        let full_len = max_len;
+        let mut max_len = full_len - self.end_inset;
         self.max_len = max_len;
+        self.line_inset = self.end_inset;
         let mut line: Vec<Item> = std::mem::take(&mut self.carry);
         // 行より 1 つ多く読んでから戻すので、少し余分に取る。はじめの行は、残りの項目の数まで。
         let expected = match self.last_len {
@@ -13236,6 +13333,21 @@ impl<'a> LineBreaker<'a> {
                 },
             };
             match item {
+                Item::EndInset(px) => {
+                    let px = *px;
+                    self.consume();
+                    self.end_inset = px;
+                    // 行の途中の切り替えは、次の行から効く。
+                    if line
+                        .iter()
+                        .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)))
+                    {
+                        max_len = full_len - px;
+                        self.max_len = max_len;
+                        self.line_inset = px;
+                    }
+                    continue;
+                }
                 Item::AlignChange(next, every_line) => {
                     let (next, every_line) = (*next, *every_line);
                     // 独立した行の式の前後では、行を改める。
@@ -14699,6 +14811,8 @@ fn emit_emphasis_vertical(page: &mut Page, g: &Glyph, x_center: f32, y: f32, cle
 }
 
 /// Place a 圏点 mark above the base glyph (horizontal).
+// 呼び元の組み込みから外れると、圏点の無い行も呼び出しの命令が増える。
+#[inline(always)]
 fn emit_emphasis_horizontal(page: &mut Page, g: &Glyph, x: f32, gy: f32, clear: f32) {
     if let Some(mark) = g.emphasis() {
         let mx = x + (g.advance - mark.advance) / 2.0;
@@ -15339,7 +15453,7 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
                     y += glyph.advance;
                 }
             }
-            Item::AlignChange(..) | Item::Break(_) | Item::CellEnd { .. } => {}
+            Item::AlignChange(..) | Item::EndInset(_) | Item::Break(_) | Item::CellEnd { .. } => {}
         }
     }
     links.flush(page);
@@ -15758,7 +15872,7 @@ fn place_row(
                 )));
             }
             Item::Indent(px) | Item::Space(px) => x += px,
-            Item::AlignChange(..) | Item::Break(_) | Item::CellEnd { .. } => {}
+            Item::AlignChange(..) | Item::EndInset(_) | Item::Break(_) | Item::CellEnd { .. } => {}
         }
     }
     links.flush(page);
@@ -15957,16 +16071,23 @@ fn cell_content_len(cell: &TableCell) -> f32 {
     let mut own_line = false;
     // 区間に項目がある。行の頭の空きは、行を組むときに消える。
     let mut started = false;
+    // 右の端の側を空ける長さ。
+    let mut inset = 0.0f32;
     for item in &cell.items {
         match item {
+            Item::EndInset(px) => {
+                best = best.max(segment - spaces + inset);
+                (segment, spaces, started) = (0.0, 0.0, false);
+                inset = *px;
+            }
             Item::Break(_) => {
-                best = best.max(segment - spaces);
+                best = best.max(segment - spaces + inset);
                 (segment, spaces, started) = (0.0, 0.0, false);
             }
             // 独立した行の式の前後は、行が分かれる。ほかの揃えの指定は分けない。
             Item::AlignChange(_, every_line) => {
                 if *every_line || own_line {
-                    best = best.max(segment - spaces);
+                    best = best.max(segment - spaces + inset);
                     (segment, spaces, started) = (0.0, 0.0, false);
                 }
                 own_line = *every_line;
@@ -15994,7 +16115,7 @@ fn cell_content_len(cell: &TableCell) -> f32 {
             }
         }
     }
-    best.max(segment - spaces)
+    best.max(segment - spaces + inset)
 }
 
 /// Min-content length of a cell: the longest unbreakable unit
@@ -16015,6 +16136,9 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
     let mut lead = 0.0f32;
     // 直前の字の項目の末尾が、行末に置けない字（始め括弧など）か。
     let mut after_opening = false;
+    // 右の端の側を空ける長さと、それを足した幅。
+    let mut inset = 0.0f32;
+    let mut inset_best = 0.0f32;
     // 縦組みの語は、分ける位置の印を入れて数える。写すのは、その語の項目だけ。
     let mut next = 0;
     let words = std::iter::from_fn(|| {
@@ -16044,6 +16168,12 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
             }
             if let Item::Indent(px) = item {
                 lead += px.max(0.0);
+            }
+            if let Item::EndInset(px) = item {
+                // 空ける前後の並びは、行が分かれている。
+                inset = *px;
+                (run, count, space, lead) = (0.0, 0, 0.0, 0.0);
+                continue;
             }
             if matches!(item, Item::Indent(_) | Item::Space(_) | Item::Break(_)) {
                 after_opening &= !matches!(item, Item::Break(_));
@@ -16124,9 +16254,12 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
             }
             best = best.max(run);
             shrunk = shrunk.max(run);
+            if inset > 0.0 {
+                inset_best = inset_best.max(run + inset);
+            }
         }
     }
-    (best, shrunk)
+    (best.max(inset_best), shrunk.max(inset_best))
 }
 
 /// `overflow-wrap: anywhere` の本文の項目なら、その中の一番広い字の送り。
@@ -16528,19 +16661,14 @@ fn border_rects(page: &mut Page, x: f32, y: f32, w: f32, h: f32, border: LineBor
     page.items.extend(border_items(x, y, w, h, border));
 }
 
-/// Lay out a table (consecutive `<tr>` rows), honouring
-/// `colspan`/`rowspan` via grid placement. Horizontal: rows stack
-/// top to bottom, column widths follow the longest cell content,
-/// scaled to fit. Vertical: transposed — each row is a column
-/// (right to left) and cells stack top to bottom, so `colspan`
-/// spans down the column and `rowspan` spans across row-columns.
-/// Cell text wraps inside its cell. A row-span that would cross a
-/// page break moves whole to the next page when it starts there;
-/// page breaks never split an already-started span.
-/// 行の長さより長い画像を、比を保って縮めた項目の列。長い画像が無ければ、そのまま。
-fn images_within(items: &[Item], len: f32) -> std::borrow::Cow<'_, [Item]> {
-    let wide = |item: &Item| matches!(item, Item::InlineImage { advance, .. } if *advance > len);
-    if !items.iter().any(wide) {
+/// 行の長さか、行を重ねる向きの上限より大きい画像を、比を保って縮めた項目の列。大きい画像が
+/// 無ければ、そのまま。
+fn images_within(items: &[Item], len: f32, across: f32) -> std::borrow::Cow<'_, [Item]> {
+    let large = |item: &Item| {
+        matches!(item, Item::InlineImage { advance, cross, .. }
+            if *advance > len || *cross > across)
+    };
+    if !items.iter().any(large) {
         return std::borrow::Cow::Borrowed(items);
     }
     let mut items = items.to_vec();
@@ -16553,8 +16681,8 @@ fn images_within(items: &[Item], len: f32) -> std::borrow::Cow<'_, [Item]> {
             ..
         } = item
         {
-            if *advance > len {
-                let scale = len / *advance;
+            let scale = (len / *advance).min(across / *cross);
+            if scale < 1.0 {
                 *width *= scale;
                 *height *= scale;
                 *advance *= scale;
@@ -16590,6 +16718,23 @@ fn cell_rows(lines: &[Line], advance_of: impl Fn(&Line) -> f32) -> Vec<(f32, Row
     rows
 }
 
+/// 行が右の端の側を空ける長さ（行の末尾の [`Item::EndInset`]）。箱の木が入ったら外す。
+fn end_inset(line: &Line) -> f32 {
+    match line.items.last() {
+        Some(&Item::EndInset(px)) => px,
+        _ => 0.0,
+    }
+}
+
+/// Lay out a table (consecutive `<tr>` rows), honouring
+/// `colspan`/`rowspan` via grid placement. Horizontal: rows stack
+/// top to bottom, column widths follow the longest cell content,
+/// scaled to fit. Vertical: transposed — each row is a column
+/// (right to left) and cells stack top to bottom, so `colspan`
+/// spans down the column and `rowspan` spans across row-columns.
+/// Cell text wraps inside its cell. A row-span that would cross a
+/// page break moves whole to the next page when it starts there;
+/// page breaks never split an already-started span.
 #[allow(clippy::too_many_arguments)]
 fn emit_table(
     pages: &mut Vec<Page>,
@@ -16629,7 +16774,26 @@ fn emit_table(
     };
     // Wrap a cell's items at `len` (flow-direction length).
     let wrap = |cell: &TableCell, len: f32| -> Vec<Line> {
-        let items = images_within(&cell.items, len.max(10.0));
+        // 画像のある行が 1 ページに入るように、余白と線の分を引く。表の間隔は、横組みは行の前後に、
+        // 縦組みは行の後ろだけに置く。
+        let gaps = if vertical { spacing.0 } else { spacing.1 * 2.0 };
+        let border = cell.border.map_or(0.0, |b| b.0);
+        let across = cross_limit - gaps - (pad_of(cell) + border) * 2.0;
+        // 紙の版面のセルの画像は、段落や箱と同じく、宣言した大きさのまま置く。
+        let mut items = match shared.paper {
+            true => std::borrow::Cow::Borrowed(cell.items.as_slice()),
+            false => images_within(&cell.items, len.max(10.0), across.max(10.0)),
+        };
+        let room = (len * 0.75).min(len - settings.font_size).max(0.0);
+        let wide =
+            |item: &Item| matches!(item, Item::Indent(px) | Item::EndInset(px) if *px > room);
+        if items.iter().any(wide) {
+            for item in items.to_mut() {
+                if let Item::Indent(px) | Item::EndInset(px) = item {
+                    *px = px.min(room);
+                }
+            }
+        }
         let mut breaker = LineBreaker::with_style(
             &items,
             TextAlign::Start,
@@ -16793,7 +16957,7 @@ fn emit_table(
                         x + pad,
                         step,
                         fit,
-                        (w - pad * 2.0).max(10.0),
+                        (w - pad * 2.0 - end_inset(line)).max(10.0),
                     );
                     added += fit.extra;
                 }
@@ -16838,6 +17002,22 @@ fn emit_table(
                         .map(|(&(_, step), line)| image_grow(line, step))
                         .sum::<f32>();
                 row_w[pc.row] = row_w[pc.row].max(grown.max(pitch));
+            }
+        }
+        // 行をまたぐセルは、画像が出る分だけ最後の行を広げる。
+        for (pc, lines) in placed.iter().zip(&wrapped) {
+            if pc.cell.rowspan > 1 {
+                let grown: f32 = line_slots(lines, 1.0)
+                    .iter()
+                    .zip(lines)
+                    .map(|(&(_, step), line)| image_grow(line, step))
+                    .sum();
+                let last = (pc.row + pc.cell.rowspan - 1).min(rows.len() - 1);
+                let need = lines_extent(lines, 1.0) + grown;
+                let have: f32 = row_w[pc.row..=last].iter().sum();
+                if need > have {
+                    row_w[last] += need - have;
+                }
             }
         }
         let row_index = index_rows(&placed, rows.len());
