@@ -3544,12 +3544,15 @@ fn push_broken_ruby(ruby: Item, breaks: &[u32], items: &mut Vec<Item>) {
                 .collect();
         // 読みは前進幅のある字形で数える。
         let upto = uptos.next().unwrap_or(usize::MAX);
-        let mut reading: Vec<Glyph> = std::iter::from_fn(|| {
-            let g = rt.next_if(|g| done_rt < upto || !ends_reading(g))?;
+        let mut reading: Vec<Glyph> = Vec::new();
+        while let Some(g) = rt.next_if(|g| {
+            done_rt < upto
+                || !ends_reading(g)
+                || reading.last().is_some_and(|last| g.attaches_to(last))
+        }) {
             done_rt += usize::from(g.advance > 0.0);
-            Some(g)
-        })
-        .collect();
+            reading.push(g);
+        }
         if let Some(first) = line.first() {
             let from = first.char_offset;
             let len = line
@@ -3709,6 +3712,11 @@ fn ends_reading(g: &Glyph) -> bool {
     g.advance > 0.0 || g.marks.pair_start()
 }
 
+/// 読みの字形 `i` が、直前の字形と 1 まとまりか。まとまりの途中では読みを分けない。
+fn in_cluster(rt: &[Glyph], i: usize) -> bool {
+    i > 0 && rt.get(i).is_some_and(|g| g.attaches_to(&rt[i - 1]))
+}
+
 /// 行の頭から分けるルビの、切る所。
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum RubyCut {
@@ -3721,6 +3729,8 @@ enum RubyCut {
         rt_end: usize,
         rt_count: usize,
         fits: bool,
+        /// 置き終えた親の字の読みが残るときの、その読みの字形の終わり。
+        owed: usize,
     },
 }
 
@@ -3732,6 +3742,8 @@ struct RubyAt {
     /// `rt_at` より前の、読みの前進幅のある字形の数。
     rt_count: usize,
     pairs: PairAt,
+    /// `base_at` より前の親の字の読みが残るときの、その読みの字形の終わり。残らなければ 0。
+    owed: usize,
 }
 
 /// `at` から後ろを、幅 `room` の行に置くときの切る所。組の境を先に選び、1 組が行より長いとき
@@ -3746,6 +3758,10 @@ fn cut_ruby(
     room: f32,
     head_banned: fn(char) -> bool,
 ) -> RubyCut {
+    // 置き終えた親の字の読みの残りは、読みだけの行に置く。
+    if at.owed > at.rt_at {
+        return cut_reading(base, rt, at, 0, at.owed, room);
+    }
     let mut split = RubySplit {
         base,
         rt,
@@ -3759,13 +3775,17 @@ fn cut_ruby(
     while k < base.len() {
         span += base[k].advance;
         k += 1;
+        #[cfg(test)]
+        RUBY_SPLIT_WORK.with(|c| c.set(c.get() + 1));
         if span > room {
             break;
         }
         let upto = split.reading(k);
         while let Some(g) = rt.get(rt_end) {
             // 読みは後ろの字へ掛けられる分だけ長くてよい。そこを超えたら、行には入らない。
-            if (rt_count >= upto && ends_reading(g)) || reading > room + hang_after {
+            if (rt_count >= upto && ends_reading(g) && !in_cluster(rt, rt_end))
+                || reading > room + hang_after
+            {
                 break;
             }
             reading += g.advance;
@@ -3805,11 +3825,12 @@ fn cut_ruby(
             rt_end,
             rt_count,
             fits: true,
+            owed: 0,
         };
     }
     // 1 まとまりも入らない。最初のまとまりだけを置いて進む。
     let Some(k) = (at.base_at + 1..base.len()).find(|&k| !base[k].attaches_to(&base[k - 1])) else {
-        return cut_reading(base, rt, at, room);
+        return cut_reading(base, rt, at, base.len() - at.base_at, rt.len(), room);
     };
     let upto = RubySplit {
         base,
@@ -3817,36 +3838,45 @@ fn cut_ruby(
         at: at.pairs,
     }
     .reading(k);
-    let (mut rt_end, mut rt_count) = (at.rt_at, at.rt_count);
-    while let Some(g) = rt.get(rt_end) {
-        if rt_count >= upto && ends_reading(g) {
+    let (mut end, mut count) = (at.rt_at, at.rt_count);
+    while let Some(g) = rt.get(end) {
+        if count >= upto && ends_reading(g) && !in_cluster(rt, end) {
             break;
         }
-        rt_count += usize::from(g.advance > 0.0);
-        rt_end += 1;
+        count += usize::from(g.advance > 0.0);
+        end += 1;
     }
-    RubyCut::At {
-        len: k - at.base_at,
-        rt_end,
-        rt_count,
-        fits: false,
-    }
+    cut_reading(base, rt, at, k - at.base_at, end, room)
 }
 
-/// 親の字を分けられない残りは、入らない読みを次の行へ続ける。親の字と読みの頭をこの行に置き、
-/// 後ろの行は読みだけになる。行が狭くても、読みは 1 まとまり進む。
-fn cut_reading(base: &[Glyph], rt: &[Glyph], at: RubyAt, room: f32) -> RubyCut {
-    let span: f32 = base[at.base_at..].iter().map(|g| g.advance).sum();
+/// 親の字の `len` 字形を行に置き、その読み（`end` の手前まで）のうち行に入る分を置く。残りの
+/// 読みは次の行へ続ける。行が狭くても、読みは 1 まとまり進む。最後の親の字で読みも全部入るなら
+/// [`RubyCut::Whole`]。
+fn cut_reading(
+    base: &[Glyph],
+    rt: &[Glyph],
+    at: RubyAt,
+    len: usize,
+    end: usize,
+    room: f32,
+) -> RubyCut {
+    let span: f32 = base[at.base_at..at.base_at + len]
+        .iter()
+        .map(|g| g.advance)
+        .sum();
     let (mut rt_end, mut rt_count) = (at.rt_at, at.rt_count);
     let (mut width, mut reading) = (0.0f32, false);
-    while let Some(g) = rt.get(rt_end) {
+    while let Some(g) = rt[..end].get(rt_end) {
+        #[cfg(test)]
+        RUBY_SPLIT_WORK.with(|c| c.set(c.get() + 1));
         let cluster_start = rt_end == at.rt_at || !g.attaches_to(&rt[rt_end - 1]);
         if cluster_start && reading && width + g.advance > room {
             return RubyCut::At {
-                len: base.len() - at.base_at,
+                len,
                 rt_end,
                 rt_count,
                 fits: span <= room,
+                owed: end,
             };
         }
         width += g.advance;
@@ -3854,7 +3884,16 @@ fn cut_reading(base: &[Glyph], rt: &[Glyph], at: RubyAt, room: f32) -> RubyCut {
         rt_count += usize::from(g.advance > 0.0);
         rt_end += 1;
     }
-    RubyCut::Whole
+    if at.base_at + len == base.len() {
+        return RubyCut::Whole;
+    }
+    RubyCut::At {
+        len,
+        rt_end,
+        rt_count,
+        fits: span <= room && width <= room,
+        owed: 0,
+    }
 }
 
 /// ルビを親の字のまとまりごとに分けたときの、いちばん広い幅。
@@ -3871,7 +3910,7 @@ fn ruby_cluster_width(base: &[Glyph], rt: &[Glyph]) -> f32 {
         let upto = split.reading(k);
         let mut reading = 0.0f32;
         while let Some(g) = rt.get(rt_end) {
-            if rt_count >= upto && ends_reading(g) && k < base.len() {
+            if rt_count >= upto && ends_reading(g) && !in_cluster(rt, rt_end) && k < base.len() {
                 break;
             }
             reading += g.advance;
@@ -3902,18 +3941,21 @@ impl RubyGlyphs<'_> {
     }
 }
 
-/// 項目に写す親の字の範囲。親の字を置き終えて読みだけが残るときは、最後の字の大きさを持つ、
-/// 幅の無い描かない字を置く。
+/// 項目に写す親の字の範囲。範囲が空で読みだけが残るときは、直前の字の大きさだけを持つ、
+/// 幅の無い描かない字を置く。飾りや前と切れない印は持たせない。
 fn rest_of_base(base: &[Glyph], from: usize, to: usize) -> Vec<Glyph> {
-    match base.last() {
-        Some(last) if from == base.len() => {
-            let mut stand = last.clone();
-            (stand.ch, stand.advance) = ('\u{200b}', 0.0);
-            stand.marks.0 |= GlyphMarks::NOT_DRAWN;
-            vec![stand]
-        }
-        _ => base[from..to].to_vec(),
+    if from < to {
+        return base[from..to].to_vec();
     }
+    let Some(last) = from.checked_sub(1).and_then(|i| base.get(i)) else {
+        return Vec::new();
+    };
+    let mut stand = last.clone();
+    (stand.ch, stand.advance, stand.joined) = ('\u{200b}', 0.0, false);
+    (stand.deco, stand.effects) = (None, None);
+    stand.flags = GlyphFlags::default();
+    stand.marks = GlyphMarks(GlyphMarks::NOT_DRAWN);
+    vec![stand]
 }
 
 /// 行より長いルビを、行ごとに前から置くときの残り。行には、その行の分だけを写す。
@@ -3928,7 +3970,7 @@ struct LongRuby<'a> {
 
 impl LongRuby<'_> {
     /// `cut` の分の項目を作り、残りを進める。
-    fn take(&mut self, len: usize, rt_end: usize, rt_count: usize) -> Item {
+    fn take(&mut self, len: usize, rt_end: usize, rt_count: usize, owed: usize) -> Item {
         let (base, rt) = self.glyphs.get();
         let end = self.at.base_at + len;
         let head = Item::Ruby {
@@ -3949,6 +3991,7 @@ impl LongRuby<'_> {
             rt_at: rt_end,
             rt_count,
             pairs: split.at,
+            owed,
         };
         head
     }
@@ -12376,6 +12419,13 @@ fn chapter_segments(
                     if reading_dropped {
                         rt_glyphs.clear();
                     }
+                    // 整形で 1 まとまりになった読みの字形は、分けない。読みの字の番号はこの後で
+                    // ルビの範囲に置き換わるので、ここで印を付ける。
+                    for i in 1..rt_glyphs.len() {
+                        if rt_glyphs[i].char_offset == rt_glyphs[i - 1].char_offset {
+                            rt_glyphs[i].flags.set_held();
+                        }
+                    }
                     if !ruby_runs.pairs().is_empty() {
                         mark_ruby_pairs(
                             &mut base_glyphs,
@@ -14231,9 +14281,10 @@ impl<'a> LineBreaker<'a> {
                 len,
                 rt_end,
                 rt_count,
+                owed,
                 ..
             } => {
-                line.push(long.take(len, rt_end, rt_count));
+                line.push(long.take(len, rt_end, rt_count, owed));
                 self.long_ruby = Some(long);
                 true
             }
@@ -14248,7 +14299,7 @@ impl<'a> LineBreaker<'a> {
         item: &Item,
         line: &[Item],
         room: f32,
-    ) -> Option<(RubyAt, usize, usize, usize)> {
+    ) -> Option<(RubyAt, usize, usize, usize, usize)> {
         let first = line
             .iter()
             .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)));
@@ -14263,14 +14314,16 @@ impl<'a> LineBreaker<'a> {
             rt_at: 0,
             rt_count: 0,
             pairs: RubySplit::new(base, rt).at,
+            owed: 0,
         };
         match cut_ruby(base, rt, at, hang[1], room, self.head_banned()) {
             RubyCut::At {
                 len,
                 rt_end,
                 rt_count,
+                owed,
                 ..
-            } => Some((at, len, rt_end, rt_count)),
+            } => Some((at, len, rt_end, rt_count, owed)),
             RubyCut::Whole => None,
         }
     }
@@ -14281,10 +14334,10 @@ impl<'a> LineBreaker<'a> {
     fn start_long_ruby(
         &mut self,
         line: &mut Vec<Item>,
-        (at, len, rt_end, rt_count): (RubyAt, usize, usize, usize),
+        (at, len, rt_end, rt_count, owed): (RubyAt, usize, usize, usize, usize),
     ) {
         let mut long = self.take_long_ruby(at);
-        line.push(long.take(len, rt_end, rt_count));
+        line.push(long.take(len, rt_end, rt_count, owed));
         self.long_ruby = Some(long);
     }
 
@@ -14970,8 +15023,10 @@ impl<'a> LineBreaker<'a> {
                             let mut count = 0;
                             let cut = rt
                                 .iter()
-                                .position(|g| {
-                                    let end = count >= rt_fit && ends_reading(g);
+                                .enumerate()
+                                .position(|(i, g)| {
+                                    let end =
+                                        count >= rt_fit && ends_reading(g) && !in_cluster(rt, i);
                                     count += usize::from(g.advance > 0.0);
                                     end
                                 })
@@ -15005,12 +15060,15 @@ impl<'a> LineBreaker<'a> {
                                 rt_at: 0,
                                 rt_count: 0,
                                 pairs: RubySplit::new(base, rt).at,
+                                owed: 0,
                             };
                             let cut = cut_ruby(base, rt, at, hang[1], room, self.head_banned());
+                            // 後ろに親の字が残るまとまりの読みは、途中で分けずに次の行で分ける。
                             if let RubyCut::At {
                                 len,
                                 rt_end,
                                 fits: true,
+                                owed: 0,
                                 ..
                             } = cut
                             {
@@ -15022,7 +15080,7 @@ impl<'a> LineBreaker<'a> {
                                     hang: [hang[0], 0.0],
                                 });
                                 let tail = Item::Ruby {
-                                    base: base[len..].to_vec(),
+                                    base: rest_of_base(base, len, base.len()),
                                     rt: rt[rt_end..].to_vec(),
                                     left: *left,
                                     overhang: *overhang,
@@ -15478,6 +15536,12 @@ const CANCEL_CHECK_ITEMS: usize = 1024;
 thread_local! {
     /// 行が 1 まとまりかを調べた項目の数。
     pub(crate) static CLUSTER_CHECK_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 行より長いルビを分けるときに調べた、親の字と読みの字の数。
+    pub(crate) static RUBY_SPLIT_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
