@@ -3737,6 +3737,7 @@ struct RubyAt {
 /// `at` から後ろを、幅 `room` の行に置くときの切る所。組の境を先に選び、1 組が行より長いとき
 /// だけ組の中で分ける。行頭と行末の禁則は、守れる所があれば守る。まとまりの字形は離さず、
 /// 行が狭くても 1 まとまりは進む。手間は、行に置く字の数に比例する。
+#[inline(never)]
 fn cut_ruby(
     base: &[Glyph],
     rt: &[Glyph],
@@ -14197,6 +14198,96 @@ impl<'a> LineBreaker<'a> {
         }
     }
 
+    /// 前の行から送ったルビがこの行に入らないときは、その後ろを読み直して、行の中と同じ
+    /// ように分ける。行に残る分の長さを返す。
+    #[cold]
+    #[inline(never)]
+    fn read_again_from_ruby(&mut self, line: &mut Vec<Item>, used: f32) -> f32 {
+        let ruby =
+            |i: &Item| matches!(i, Item::Ruby { base, rt, .. } if base.len() + rt.len() >= 2);
+        let Some(at) = line.iter().position(ruby) else {
+            return used;
+        };
+        self.pending.extend(line.drain(at..).rev());
+        line.iter().map(|i| i.advance()).sum()
+    }
+
+    /// 行より長いルビの残りを、この行の分だけ置く。行が埋まれば true。残りが入るときは、
+    /// ふつうの項目に戻して false を返す。
+    #[cold]
+    #[inline(never)]
+    fn continue_long_ruby(&mut self, line: &mut Vec<Item>, used: f32, max_len: f32) -> bool {
+        let Some(mut long) = self.long_ruby.take() else {
+            return false;
+        };
+        let (base, rt) = long.glyphs.get();
+        let room = max_len - used;
+        match cut_ruby(base, rt, long.at, long.hang_after, room, self.head_banned()) {
+            RubyCut::Whole => {
+                self.pending.push(long.rest());
+                false
+            }
+            RubyCut::At {
+                len,
+                rt_end,
+                rt_count,
+                ..
+            } => {
+                line.push(long.take(len, rt_end, rt_count));
+                self.long_ruby = Some(long);
+                true
+            }
+        }
+    }
+
+    /// 次の項目のルビが行の頭でも入らないときに、この行の分の切り方を返す。
+    #[cold]
+    #[inline(never)]
+    fn long_ruby_start(
+        &self,
+        item: &Item,
+        line: &[Item],
+        room: f32,
+    ) -> Option<(RubyAt, usize, usize, usize)> {
+        let first = line
+            .iter()
+            .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)));
+        let Item::Ruby { base, rt, hang, .. } = item else {
+            return None;
+        };
+        if !first || base.len() + rt.len() < 2 {
+            return None;
+        }
+        let at = RubyAt {
+            base_at: 0,
+            rt_at: 0,
+            rt_count: 0,
+            pairs: RubySplit::new(base, rt).at,
+        };
+        match cut_ruby(base, rt, at, hang[1], room, self.head_banned()) {
+            RubyCut::At {
+                len,
+                rt_end,
+                rt_count,
+                ..
+            } => Some((at, len, rt_end, rt_count)),
+            RubyCut::Whole => None,
+        }
+    }
+
+    /// 次の項目のルビを取り出し、この行の分だけ置く。
+    #[cold]
+    #[inline(never)]
+    fn start_long_ruby(
+        &mut self,
+        line: &mut Vec<Item>,
+        (at, len, rt_end, rt_count): (RubyAt, usize, usize, usize),
+    ) {
+        let mut long = self.take_long_ruby(at);
+        line.push(long.take(len, rt_end, rt_count));
+        self.long_ruby = Some(long);
+    }
+
     /// まだ読んでいない項目。
     fn rest(&self) -> impl Iterator<Item = &Item> {
         self.pending.iter().rev().chain(&self.items[self.pos..])
@@ -14411,33 +14502,11 @@ impl<'a> LineBreaker<'a> {
             self.pending.extend(again.into_iter().rev());
         }
         let mut used: f32 = line.iter().map(|i| i.advance()).sum();
-        // 前の行から送ったルビがこの行に入らないときは、その後ろを読み直して、行の中と同じ
-        // ように分ける。
         if !self.nowrap && used > max_len {
-            let ruby =
-                |i: &Item| matches!(i, Item::Ruby { base, rt, .. } if base.len() + rt.len() >= 2);
-            if let Some(at) = line.iter().position(ruby) {
-                self.pending.extend(line.drain(at..).rev());
-                used = line.iter().map(|i| i.advance()).sum();
-            }
+            used = self.read_again_from_ruby(&mut line, used);
         }
-        // 行より長いルビの残りを、この行の分だけ置く。残りが入るときは、ふつうの項目に戻す。
-        if let Some(mut long) = self.long_ruby.take() {
-            let (base, rt) = long.glyphs.get();
-            let room = max_len - used;
-            match cut_ruby(base, rt, long.at, long.hang_after, room, self.head_banned()) {
-                RubyCut::Whole => self.pending.push(long.rest()),
-                RubyCut::At {
-                    len,
-                    rt_end,
-                    rt_count,
-                    ..
-                } => {
-                    line.push(long.take(len, rt_end, rt_count));
-                    self.long_ruby = Some(long);
-                    return Some(self.finish(line, false));
-                }
-            }
+        if self.long_ruby.is_some() && self.continue_long_ruby(&mut line, used, max_len) {
+            return Some(self.finish(line, false));
         }
         if !self.nowrap && used > max_len {
             split_all_words(&mut line);
@@ -14591,6 +14660,16 @@ impl<'a> LineBreaker<'a> {
                 {
                     self.consume();
                     continue;
+                }
+                // 行の頭でも入らないルビは、行ごとに分けて置く。字下げや空きの後ろに来たルビは、
+                // あふれた所で同じことをする。ここでは行が空のときだけ長さを測る。
+                Item::Ruby { .. }
+                    if !self.nowrap && line.is_empty() && used + item.advance() > max_len =>
+                {
+                    if let Some(cut) = self.long_ruby_start(item, &line, max_len - used) {
+                        self.start_long_ruby(&mut line, cut);
+                        return Some(self.finish(line, false));
+                    }
                 }
                 _ => {}
             }
@@ -14802,41 +14881,17 @@ impl<'a> LineBreaker<'a> {
                     return Some(self.finish(line, false));
                 }
             }
-            // 行の頭でも入らないルビは、行ごとに分けて置く。
-            if !self.nowrap && used + adv > max_len {
-                let first = line
-                    .iter()
-                    .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)));
-                if let Item::Ruby { base, rt, hang, .. } = item {
-                    if first && base.len() + rt.len() >= 2 {
-                        let at = RubyAt {
-                            base_at: 0,
-                            rt_at: 0,
-                            rt_count: 0,
-                            pairs: RubySplit::new(base, rt).at,
-                        };
-                        let room = max_len - used;
-                        let cut = cut_ruby(base, rt, at, hang[1], room, self.head_banned());
-                        if let RubyCut::At {
-                            len,
-                            rt_end,
-                            rt_count,
-                            ..
-                        } = cut
-                        {
-                            let mut long = self.take_long_ruby(at);
-                            line.push(long.take(len, rt_end, rt_count));
-                            self.long_ruby = Some(long);
-                            return Some(self.finish(line, false));
-                        }
-                    }
-                }
-            }
             if !self.nowrap
                 && used + adv > max_len
                 && !line.is_empty()
                 && !cluster.continues(&line, item)
             {
+                if matches!(item, Item::Ruby { .. }) {
+                    if let Some(cut) = self.long_ruby_start(item, &line, max_len - used) {
+                        self.start_long_ruby(&mut line, cut);
+                        return Some(self.finish(line, false));
+                    }
+                }
                 // あふれたのが空き（和欧間の空きなど）なら、切れるかどうかは、その次の項目で決まる。
                 // 空きが長く続いても調べる数は増えない。次の行は頭の空きを読み飛ばすので、
                 // 同じ並びを先まで調べるのは 2 回まで。
