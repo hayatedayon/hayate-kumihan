@@ -1980,7 +1980,10 @@ fn blocks_in_a_table_cell_stay_in_their_row_on_paper() {
         } else {
             ""
         };
-        let head = format!("<style>{mode}body,p,ul,table{{margin:0}}ul{{padding:0}}</style>");
+        // 行の位置を比べるので、セルの中身は上に寄せる（既定は中央）。
+        let head = format!(
+            "<style>{mode}body,p,ul,table{{margin:0}}ul{{padding:0}}td{{vertical-align:top}}</style>"
+        );
         let body = r#"<table><tr><td><p>あ</p><p>い</p></td><td><ul><li>う</li></ul></td><td><p><img src="q.png" style="width:40px"/></p></td></tr><tr><td>え</td></tr></table>"#;
         let layout = typeset(&head, body);
         // `(行の向きの始まりと終わり, 行を重ねる向きの始まりと終わり)`。
@@ -2013,7 +2016,7 @@ fn blocks_in_a_table_cell_stay_in_their_row_on_paper() {
 /// 紙の版面では行の高さをブロックが持つ。セルより高い `line-height` の段落も、その高さで積む。
 #[test]
 fn a_paragraph_in_a_table_cell_keeps_its_line_height_on_paper() {
-    let head = "<style>body,p,table{margin:0}.tall{line-height:3}</style>";
+    let head = "<style>body,p,table{margin:0}.tall{line-height:3}td{vertical-align:top}</style>";
     let body = r#"<table><tr><td><p>あ</p><p class="tall">い</p><p class="tall">う</p></td><td>え</td></tr></table>"#;
     let layout = typeset(head, body);
     let [a, b, c, d] = ['あ', 'い', 'う', 'え'].map(|ch| glyph(&layout, ch));

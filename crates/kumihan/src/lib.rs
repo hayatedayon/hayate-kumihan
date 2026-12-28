@@ -324,6 +324,8 @@ mod stats;
 #[cfg(feature = "serde")]
 mod stored;
 #[cfg(test)]
+mod table_tests;
+#[cfg(test)]
 mod test_chapters;
 #[cfg(test)]
 mod test_faces;
@@ -1559,8 +1561,9 @@ pub struct LayoutSettings {
 /// Reaching one is reported as [`LayoutWarningKind::LimitReached`]. Most of
 /// them cut the chapter (or a block) short; [`Limit::GlyphAllowance`],
 /// [`Limit::MathGlyphs`], [`Limit::SelectorMatching`], [`Limit::StyleRules`],
-/// [`Limit::Svg`], [`Limit::SvgText`] and [`Limit::CounterNames`] do not leave
-/// any of the chapter's text out. Other limits are not reported; see [`LayoutWarning`]
+/// [`Limit::TableSlots`], [`Limit::TableColumns`], [`Limit::Svg`], [`Limit::SvgText`] and
+/// [`Limit::CounterNames`] do not leave any of the chapter's text out. Other limits are not
+/// reported; see [`LayoutWarning`]
 /// for the list.
 ///
 /// New limits may be added in a minor release, so a `match` needs a
@@ -1631,6 +1634,14 @@ pub enum Limit {
     /// lines. An SVG over a limit is not drawn. The chapter is laid out in
     /// full.
     Svg,
+    /// The cap on the grid of one table: rows times columns, 262,144. A table
+    /// over it has no lines of its own where cells meet: the borders are drawn
+    /// cell by cell as with `border-collapse: separate`, and cells that span
+    /// later rows may overlap those rows. No text is left out.
+    TableSlots,
+    /// The cap on the columns of a table row: 1,000. The cells past it go on
+    /// in another row. No text is left out.
+    TableColumns,
     /// The cap on the characters of the text of one SVG: 20,000, counting what
     /// references repeat. The SVG is drawn without its text, and the chapter
     /// is laid out in full.
@@ -6362,7 +6373,9 @@ mod layout_tests {
                     island.x > evening.x,
                     "rowspan cell right of third row-column"
                 );
-                assert!((island.x - seven.x).abs() < 40.0, "same row-column");
+                // セルの既定は行の向きの中央寄せ（`vertical-align: middle`）なので、行をまたぐ
+                // セルは、またぐ 2 行の間にある。
+                assert!(island.x <= seven.x + 1.0, "rowspan cell between its rows");
                 assert!(
                     (evening.y - note.y).abs() < 1.0,
                     "third row aligns under 備考 slot: evening.y={} note.y={}",
@@ -6559,7 +6572,9 @@ mod layout_tests {
     fn table_css_width_and_min_content() {
         // A long unbreakable word sets its column floor; a CSS
         // width on another cell is honoured. Horizontal layout,
-        // 500px text width.
+        // 500px text width. The CSS width stays small enough that
+        // the word fits beside it even without hyphenation; a
+        // wider one yields to the word's min-content.
         let engine = Engine::new();
         let mut book = book(
             vec!["<html><body><table><tr><td class=\"w\">短い</td><td>international</td><td>説明の文章が長く続くセルです。折り返して表示されます。</td></tr></table></body></html>"],
@@ -6567,7 +6582,7 @@ mod layout_tests {
         );
         book.metadata.language = Some("en".to_string());
         book.css =
-            "td { border: 1px solid #999999; padding: 4px; } .w { width: 160px; }".to_string();
+            "td { border: 1px solid #999999; padding: 4px; } .w { width: 100px; }".to_string();
         let pages = engine
             .session(book.clone())
             .unwrap()
@@ -6578,9 +6593,9 @@ mod layout_tests {
         let short = gs.iter().find(|g| g.ch == '短').unwrap();
         let word = gs.iter().find(|g| g.ch == 'i').unwrap();
         let desc = gs.iter().find(|g| g.ch == '説').unwrap();
-        // First column is the CSS width (160 + padding inside).
+        // First column is the CSS width (100 + padding and border).
         assert!(
-            word.x - short.x > 140.0,
+            (105.0..125.0).contains(&(word.x - short.x)),
             "css width column: short.x={} word.x={}",
             short.x,
             word.x

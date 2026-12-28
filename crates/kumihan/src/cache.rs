@@ -635,9 +635,11 @@ impl PaginationCache {
     /// `br`, between its pairs of base and reading,
     /// when a ruby longer than a line began to be split wherever it starts,
     /// when a reading longer than a line began to go on in lines of its own,
-    /// and when `text-indent` percentages began to follow the line length, `first` alone
+    /// when `text-indent` percentages began to follow the line length, `first` alone
     /// stopped hanging punctuation at the line end, and `text-underline-offset` and
-    /// `-position` began to move underlines.
+    /// `-position` began to move underlines,
+    /// and when the borders of tables began to take space, with 2px between the cells of a table by
+    /// default, which moves the page boundaries of tables.
     pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its

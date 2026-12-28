@@ -61,6 +61,7 @@ impl ElemRef {
             && self.namespace() == other.namespace()
             && self.attrs() == other.attrs()
             && self.attr_namespaces() == other.attr_namespaces()
+            && self.columns() == other.columns()
             && self.rel.eq_rel(&other.rel)
     }
 }
@@ -84,6 +85,7 @@ impl ElemRef {
         self.tag.hash(state);
         self.namespace().hash(state);
         self.attr_namespaces().hash(state);
+        self.columns().len().hash(state);
         self.depth.hash(state);
         self.class.hash(state);
         self.id.hash(state);
@@ -335,6 +337,11 @@ impl ElemRef {
             + opt(self.epub_type())
             + pairs(self.attr_namespaces())
             + tag_pairs(self.attrs())
+            + self
+                .columns()
+                .iter()
+                .map(|c| std::mem::size_of::<ElemRef>() + c.heap_bytes())
+                .sum::<usize>()
     }
 
     /// 属性とスタイルを落とし、クラスと `id` を短くした要素。リンク先（`href`）は残す。
@@ -365,6 +372,11 @@ impl ElemRef {
             out.set_href(Some(href.to_string()));
         }
         out
+    }
+
+    /// 表の列の要素（`table` と `colgroup` だけが持つ）。
+    pub(crate) fn columns(&self) -> &[ElemRef] {
+        self.attr_data.as_deref().map_or(&[], |d| &d.columns)
     }
 
     pub fn attr(&self, name: &str) -> Option<&str> {

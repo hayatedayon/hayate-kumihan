@@ -32,7 +32,12 @@ fn lay(body: &str, css: &str, vertical: bool) -> Vec<Placed> {
         ..LayoutSettings::default()
     };
     let pages = Engine::new()
-        .session(book(body, css, vertical))
+        .session(book(
+            body,
+            // セルの中の行の位置を比べるので、縦の位置は上に寄せる（既定は中央）。
+            &format!("td{{vertical-align:top}}{css}"),
+            vertical,
+        ))
         .unwrap()
         .layout(&settings)
         .unwrap()
@@ -281,14 +286,14 @@ fn a_paragraph_in_a_right_to_left_cell_starts_at_the_right() {
     assert!(z > a + 30.0, "右に寄らない: {a} {z}");
 }
 
-/// 段落の無いセルは、セルの寄せの指定を今までどおり使わない。
+/// 段落の無いセルも、セルの寄せの指定に従う。
 #[test]
-fn a_cell_without_blocks_is_not_realigned() {
+fn a_cell_without_blocks_follows_its_alignment() {
     for vertical in [false, true] {
         let body =
             "<table><tr><td>abcdefgh</td></tr><tr><td style=\"text-align:end\">z</td></tr></table>";
         let glyphs = lay(body, "", vertical);
-        assert!((find(&glyphs, 'z').0 - find(&glyphs, 'a').0).abs() < 1.0);
+        assert!(find(&glyphs, 'z').0 > find(&glyphs, 'a').0 + 30.0);
     }
 }
 
@@ -718,13 +723,18 @@ fn an_indent_wider_than_its_cell_leaves_room_for_a_character() {
     let body = table("<tr><td class=\"n\"><ul><li>あい</li></ul></td><td>か</td></tr>");
     for dir in ["ltr", "rtl"] {
         let css = format!(
-            "html{{direction:{dir}}} table{{table-layout:fixed;background:#eee}} td.n{{width:40px}} \
-             ul{{margin:0 400px;padding:0;list-style:none}}"
+            "html{{direction:{dir}}} table{{table-layout:fixed;width:400px;background:#eee}} \
+             td.n{{width:40px}} ul{{margin:0 400px;padding:0;list-style:none}}"
         );
         let glyphs = lay(&body, &css, false);
         for c in ['あ', 'い'] {
             let x = find(&glyphs, c).0;
-            assert!((40.0..=64.5).contains(&x), "{dir} {c} {x}");
+            // 右から左の表は、列が右から並ぶ。
+            let range = match dir {
+                "rtl" => 511.0..=560.0,
+                _ => 40.0..=68.0,
+            };
+            assert!(range.contains(&x), "{dir} {c} {x}");
         }
     }
 }
@@ -780,7 +790,7 @@ fn a_break_and_a_ruby_in_a_right_to_left_cell_keep_the_margin() {
     );
     let at = |right: u32| {
         let css =
-            format!("html{{direction:rtl}} ul{{margin:0 {right}px 0 0;padding:0;list-style:none}}");
+            format!("table{{border-spacing:0}} html{{direction:rtl}} ul{{margin:0 {right}px 0 0;padding:0;list-style:none}}");
         let glyphs = lay(&body, &css, false);
         below(&glyphs, '漢', 'い');
         (find(&glyphs, '漢').0, find(&glyphs, 'う').0)
@@ -943,7 +953,7 @@ fn a_warichu_and_a_formula_on_its_own_line_keep_the_margin_of_a_right_to_left_ce
     ));
     let at = |right: u32| {
         let css =
-            format!("html{{direction:rtl}} ul{{margin:0 {right}px 0 0;padding:0;list-style:none}}");
+            format!("table{{border-spacing:0}} html{{direction:rtl}} ul{{margin:0 {right}px 0 0;padding:0;list-style:none}}");
         let glyphs = lay(&body, &css, false);
         (find(&glyphs, '上').0, find(&glyphs, '2').0)
     };
@@ -969,7 +979,7 @@ fn a_formula_in_a_right_to_left_cell_widens_its_column_by_the_margin() {
     ));
     let size = |right: u32| {
         let css =
-            format!("html{{direction:rtl}} ul{{margin:0 {right}px 0 0;padding:0;list-style:none}}");
+            format!("table{{border-spacing:0}} html{{direction:rtl}} ul{{margin:0 {right}px 0 0;padding:0;list-style:none}}");
         let book = book(&body, &css, false);
         let settings = LayoutSettings {
             page_width: 600.0,

@@ -1,0 +1,2059 @@
+//! 表の組み方。行の指定を作り、升目に置き、枠と背景を描く。
+
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+/// 表の枠の線（幅、色、種類）。四辺をまとめて 1 つの線で引くので、種類は線のある最初の辺のもの。
+/// セルの指定。
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct CellSpec {
+    pub(super) background: Option<[u8; 4]>,
+    pub(super) edges: table_borders::Edges,
+    /// 上・右・下・左。書いていない辺は `None`（既定の余白にする）。
+    pub(super) padding: [Option<f32>; 4],
+    pub(super) align: TextAlign,
+    pub(super) colspan: usize,
+    pub(super) rowspan: usize,
+    /// CSS の幅と高さの指定。
+    pub(super) sizes: table_widths::Sizes,
+    /// `white-space: nowrap`（折り返さない長さが列の最小）。
+    pub(super) nowrap: bool,
+    pub(super) valign: crate::css::CellVAlign,
+    /// `border-radius`（左上・右上・右下・左下）。`separate` の表だけで使う。
+    pub(super) radius: [f32; 4],
+    /// 紙の版面の、セルの行の高さ。
+    pub(super) height: Option<BlockHeight>,
+    /// セルの行分けの指定。
+    pub(super) line_style: BreakStyle,
+}
+
+impl CellSpec {
+    pub(super) fn plain() -> Self {
+        CellSpec {
+            background: None,
+            edges: [None; 4],
+            padding: [None; 4],
+            align: TextAlign::Start,
+            colspan: 1,
+            rowspan: 1,
+            sizes: table_widths::Sizes::default(),
+            nowrap: false,
+            radius: [0.0; 4],
+            valign: crate::css::CellVAlign::Top,
+            height: None,
+            line_style: BreakStyle::default(),
+        }
+    }
+}
+
+/// 直前と同じ指定のセルは、指定を共に持つ。
+pub(super) fn shared_cell_spec(last: &mut Option<Arc<CellSpec>>, spec: CellSpec) -> Arc<CellSpec> {
+    match last {
+        Some(shared) if **shared == spec => Arc::clone(shared),
+        _ => Arc::clone(last.insert(Arc::new(spec))),
+    }
+}
+
+/// 枠や背景の無い、直前と同じ指定の行は、指定を共に持つ。
+pub(super) fn shared_row_spec(last: &mut Option<Arc<RowSpec>>, spec: RowSpec) -> Arc<RowSpec> {
+    match last {
+        Some(shared)
+            if spec.decor.is_none()
+                && shared.decor.is_none()
+                && shared.valign == spec.valign
+                && Arc::ptr_eq(&shared.table, &spec.table)
+                && shared.group.as_ref().map(Arc::as_ptr)
+                    == spec.group.as_ref().map(Arc::as_ptr) =>
+        {
+            Arc::clone(shared)
+        }
+        _ => Arc::clone(last.insert(Arc::new(spec))),
+    }
+}
+
+/// 表の指定。表の要素ごとに 1 回作り、行の区間が共に持つ。
+#[derive(Debug)]
+pub(super) struct TableSpec {
+    /// 表の要素の番号（`table` の要素の無い行の並びは 0）。続く行の番号が違えば、別の表。
+    pub(super) id: u32,
+    pub(super) edges: table_borders::Edges,
+    pub(super) background: Option<[u8; 4]>,
+    pub(super) collapse: bool,
+    pub(super) spacing: (f32, f32),
+    pub(super) empty_hide: bool,
+    pub(super) fixed: bool,
+    pub(super) sizes: table_widths::Sizes,
+    /// 列の指定。`span` の分を並べたもの（指定の無い表は空）。
+    pub(super) columns: Vec<TableColumn>,
+    /// 表を囲む、枠か背景のある要素のうち、いちばん内側のもの。
+    pub(super) wrapper: Option<std::sync::Arc<ComputedStyle>>,
+    /// `margin` が `auto` の辺（物理の辺の順）。
+    pub(super) auto_margins: [bool; 4],
+    /// `direction: rtl`。横組みの表は、列を右から左へ並べる。
+    pub(super) rtl: bool,
+    /// `border-radius`。`separate` の描き方だけで使う。
+    pub(super) radius: [f32; 4],
+    /// 表の外の要素の `margin` の和（行の始め・終わり。物理の辺は `line_margins` と同じ）。
+    pub(super) around: (f32, f32),
+    /// 表の要素の `margin`（`around` と同じ並び）。`%` の幅の基準は狭めない。
+    pub(super) own: (f32, f32),
+    /// `wrapper` の要素の番号。
+    pub(super) wrapper_id: u32,
+    /// 表の前と後に、`wrapper` の中の別のブロックがある。その側の余白は、そのブロックが取る。
+    pub(super) beside: [AtomicBool; 2],
+}
+
+/// 1 列の指定。
+#[derive(Debug, Clone, Default)]
+pub(super) struct TableColumn {
+    pub(super) sizes: table_widths::Sizes,
+    pub(super) edges: table_borders::Edges,
+    pub(super) background: Option<[u8; 4]>,
+    /// 列の属する `colgroup`（番号は表の中の 1 からの順）。
+    pub(super) group: Option<ColumnGroupSpec>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ColumnGroupSpec {
+    pub(super) id: u32,
+    pub(super) edges: table_borders::Edges,
+    pub(super) background: Option<[u8; 4]>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static COLUMN_SPEC_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 表の要素の列の要素を読み、列ごとの指定にする。
+pub(super) fn column_specs(
+    path: &[&ElemRef],
+    table_style: &ComputedStyle,
+    css: &StyleSheet,
+    resolve_ctx: &ResolveContext,
+) -> Vec<TableColumn> {
+    #[cfg(test)]
+    COLUMN_SPEC_CALLS.set(COLUMN_SPEC_CALLS.get() + 1);
+    let Some(table) = path.last() else {
+        return Vec::new();
+    };
+    let span = |e: &ElemRef| {
+        e.attr("span")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, crate::html::MAX_COLUMNS)
+    };
+    let spec = |style: &ComputedStyle| {
+        (
+            table_widths::Sizes::of(style),
+            table_borders::edges_of(style),
+            faded(style.background_color, style.opacity),
+        )
+    };
+    let mut out: Vec<TableColumn> = Vec::new();
+    let mut groups = 0u32;
+    for child in table.columns() {
+        if out.len() >= crate::html::MAX_COLUMNS {
+            break;
+        }
+        let mut full = path.to_vec();
+        full.push(child);
+        let style = css.resolve_step(&full, table_style, resolve_ctx, false);
+        let grouped = child.tag == "colgroup";
+        let group = grouped.then(|| {
+            groups += 1;
+            let (_, edges, background) = spec(&style);
+            ColumnGroupSpec {
+                id: groups,
+                edges,
+                background,
+            }
+        });
+        let push = |out: &mut Vec<TableColumn>, column: TableColumn, times: usize| {
+            let room = crate::html::MAX_COLUMNS - out.len();
+            out.extend(std::iter::repeat_n(column, times.min(room)));
+        };
+        if !grouped {
+            let (sizes, edges, background) = spec(&style);
+            push(
+                &mut out,
+                TableColumn {
+                    sizes,
+                    edges,
+                    background,
+                    group: None,
+                },
+                span(child),
+            );
+        } else if child.columns().is_empty() {
+            push(
+                &mut out,
+                TableColumn {
+                    sizes: table_widths::Sizes::of(&style),
+                    group,
+                    ..TableColumn::default()
+                },
+                span(child),
+            );
+        } else {
+            for col in child.columns() {
+                if out.len() >= crate::html::MAX_COLUMNS {
+                    break;
+                }
+                let mut full = full.clone();
+                full.push(col);
+                let col_style = css.resolve_step(&full, &style, resolve_ctx, false);
+                let (sizes, edges, background) = spec(&col_style);
+                push(
+                    &mut out,
+                    TableColumn {
+                        sizes,
+                        edges,
+                        background,
+                        group: group.clone(),
+                    },
+                    span(col),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// 行の集まり（`thead`・`tbody`・`tfoot`）。
+#[derive(Debug)]
+pub(super) struct RowGroup {
+    pub(super) id: u32,
+    pub(super) header: bool,
+    pub(super) edges: table_borders::Edges,
+    pub(super) background: Option<[u8; 4]>,
+    pub(super) valign: crate::css::CellVAlign,
+}
+
+/// 1 行の指定。行の数だけ持つので、ふつうの行が使わない指定は [`RowDecor`] に分ける。
+#[derive(Debug)]
+pub(super) struct RowSpec {
+    pub(super) table: Arc<TableSpec>,
+    pub(super) group: Option<Arc<RowGroup>>,
+    pub(super) decor: Option<Box<RowDecor>>,
+    pub(super) valign: crate::css::CellVAlign,
+}
+
+/// 行に書いた枠・背景・`height`。
+#[derive(Debug)]
+pub(super) struct RowDecor {
+    edges: table_borders::Edges,
+    background: Option<[u8; 4]>,
+    sizes: table_widths::Sizes,
+}
+
+impl RowSpec {
+    /// この行のセルが指定を持たないときの寄せ。行、行の集まりの順に見て、無ければ中央。
+    fn cell_valign(&self) -> crate::css::CellVAlign {
+        use crate::css::CellVAlign::{Middle, Unset};
+        let group = self.group.as_ref().map_or(Unset, |g| g.valign);
+        [self.valign, group]
+            .into_iter()
+            .find(|v| *v != Unset)
+            .unwrap_or(Middle)
+    }
+
+    pub(super) fn edges(&self) -> table_borders::Edges {
+        self.decor.as_ref().map_or([None; 4], |d| d.edges)
+    }
+
+    pub(super) fn background(&self) -> Option<[u8; 4]> {
+        self.decor.as_ref().and_then(|d| d.background)
+    }
+
+    /// 行の `height`（行を積む向きの長さ）。
+    fn height(&self, vertical: bool) -> Option<f32> {
+        self.decor.as_ref().and_then(|d| d.sizes.block(vertical))
+    }
+
+    pub(super) fn plain() -> Self {
+        RowSpec {
+            table: Arc::new(TableSpec {
+                id: 0,
+                edges: [None; 4],
+                background: None,
+                columns: Vec::new(),
+                sizes: Default::default(),
+                collapse: false,
+                spacing: (0.0, 0.0),
+                empty_hide: false,
+                fixed: false,
+                wrapper: None,
+                auto_margins: [false; 4],
+                rtl: false,
+                radius: [0.0; 4],
+                around: (0.0, 0.0),
+                own: (0.0, 0.0),
+                wrapper_id: 0,
+                beside: Default::default(),
+            }),
+            group: None,
+            decor: None,
+            valign: crate::css::CellVAlign::Unset,
+        }
+    }
+
+    pub(super) fn is_header(&self) -> bool {
+        self.group.as_ref().is_some_and(|g| g.header)
+    }
+}
+
+/// 表の行（`tr`）の指定を、祖先の要素の鎖から作る。表の指定は、同じ表の要素の行で共に持つ。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn row_spec_of(
+    chain: &[(u32, std::sync::Arc<ComputedStyle>)],
+    path: &[&ElemRef],
+    settings: &LayoutSettings,
+    css: &StyleSheet,
+    resolve_ctx: &ResolveContext,
+    cache: &mut std::collections::HashMap<u32, Arc<TableSpec>>,
+    // 直前の行の集まり。同じ集まりの行は、指定を共に持つ。
+    last_group: &mut Option<Arc<RowGroup>>,
+    // 余白の向きと `%` の基準になる行の長さ。
+    (vertical, length, paper): (bool, f32, bool),
+) -> RowSpec {
+    let last = chain.len() - 1;
+    let row = &chain[last].1;
+    let table_at = path[..last].iter().rposition(|e| e.tag == "table");
+    let id = table_at.map_or(0, |i| chain[i].0);
+    let table = match cache.get(&id).filter(|_| table_at.is_some()) {
+        Some(spec) => Arc::clone(spec),
+        None => {
+            let st = table_at.map(|i| &chain[i].1);
+            let inherited = st.unwrap_or(row);
+            // 根の要素の背景はページの地。`body` の背景も地になるときがある。
+            let ground_body = chain.first().is_some_and(|(_, html)| {
+                body_is_ground(
+                    path.get(1).is_some_and(|e| e.tag == "body"),
+                    html,
+                    paper || settings.background_color.is_some(),
+                )
+            });
+            let wrapper = table_at.and_then(|i| {
+                chain[..i]
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(depth, (_, st))| {
+                        let ground = *depth == 0 || (*depth == 1 && ground_body);
+                        st.border_width > 0.0
+                            || (!ground && st.background_color.is_some())
+                            || st.padding_sides.iter().any(|v| *v > 0.0)
+                    })
+                    .map(|(depth, (id, st))| (depth, *id, std::sync::Arc::clone(st)))
+            });
+            // 囲む箱の余白は箱が持つので、行の空きには足さない。
+            let boxed = wrapper.as_ref().map(|(depth, ..)| *depth);
+            let (wrapper_id, wrapper) = wrapper.map_or((0, None), |(_, id, st)| (id, Some(st)));
+            // 表の分の余白は、段落と同じく祖先との和に範囲を当ててから、祖先の分を引く。
+            let around = table_at.map_or((0.0, 0.0), |i| {
+                line_margins(
+                    &chain[..i],
+                    vertical,
+                    length,
+                    None,
+                    paper,
+                    boxed,
+                    true,
+                    ground_body,
+                )
+            });
+            let own = table_at.map_or((0.0, 0.0), |i| {
+                let total = line_margins(
+                    &chain[..=i],
+                    vertical,
+                    length,
+                    None,
+                    paper,
+                    boxed,
+                    true,
+                    ground_body,
+                );
+                (total.0 - around.0, total.1 - around.1)
+            });
+            let spec = Arc::new(TableSpec {
+                id,
+                edges: st.map_or([None; 4], |st| table_borders::edges_of(st)),
+                auto_margins: st.map_or([false; 4], |st| {
+                    std::array::from_fn(|side| st.margin_auto & (1 << side) != 0)
+                }),
+                background: st.and_then(|st| faded(st.background_color, st.opacity)),
+                collapse: inherited.border_collapse,
+                spacing: inherited.border_spacing,
+                empty_hide: inherited.empty_cells == EmptyCells::Hide,
+                fixed: inherited.table_layout == TableLayout::Fixed,
+                sizes: st.map_or_else(Default::default, |st| table_widths::Sizes::of(st)),
+                columns: table_at.map_or_else(Vec::new, |i| {
+                    column_specs(&path[..=i], &chain[i].1, css, resolve_ctx)
+                }),
+                wrapper,
+                rtl: inherited.direction_rtl,
+                radius: st.map_or([0.0; 4], |st| radii_of(st)),
+                around,
+                own,
+                wrapper_id,
+                beside: Default::default(),
+            });
+            if table_at.is_some() {
+                cache.insert(id, Arc::clone(&spec));
+            }
+            spec
+        }
+    };
+    let group = path[table_at.map_or(0, |i| i + 1)..last]
+        .iter()
+        .rposition(|e| matches!(e.tag.as_str(), "thead" | "tbody" | "tfoot"))
+        .map(|i| {
+            let i = i + table_at.map_or(0, |i| i + 1);
+            let st = &chain[i].1;
+            match last_group {
+                Some(group) if group.id == chain[i].0 => Arc::clone(group),
+                _ => {
+                    let group = Arc::new(RowGroup {
+                        id: chain[i].0,
+                        header: path[i].tag == "thead",
+                        edges: table_borders::edges_of(st),
+                        background: faded(st.background_color, st.opacity),
+                        valign: st.cell_valign,
+                    });
+                    *last_group = Some(Arc::clone(&group));
+                    group
+                }
+            }
+        });
+    let decor = RowDecor {
+        edges: table_borders::edges_of(row),
+        background: faded(row.background_color, row.opacity),
+        sizes: table_widths::Sizes::of(row),
+    };
+    let written = decor.edges != [None; 4]
+        || decor.background.is_some()
+        || decor.sizes != table_widths::Sizes::default();
+    RowSpec {
+        table,
+        group,
+        decor: written.then(|| Box::new(decor)),
+        valign: row.cell_valign,
+    }
+}
+
+/// 角の丸い背景か枠。`edges` の色は、濃さを掛けた後の色。
+pub(super) fn rounded_box(
+    (x, y, w, h): (f32, f32, f32, f32),
+    radius: [f32; 4],
+    background: Option<[u8; 4]>,
+    edges: Option<table_borders::Edges>,
+) -> Vec<DisplayItem> {
+    // 指定を丸ごと作るのは重いので、1 つを使い回し、枠に使う欄だけを毎回書き直す。
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<ComputedStyle> = Default::default();
+    }
+    SCRATCH.with_borrow_mut(|style| {
+        style.border_radii = radius;
+        style.background_color = background;
+        style.border_width = 0.0;
+        style.border_widths = [0.0; 4];
+        style.border_colors = [None; 4];
+        style.border_styles = [None; 4];
+        for (side, edge) in edges.into_iter().flatten().enumerate() {
+            let Some(edge) = edge else { continue };
+            style.border_widths[side] = edge.width;
+            style.border_colors[side] = Some(edge.color);
+            style.border_styles[side] = Some(edge.style);
+            style.border_width = style.border_width.max(edge.width);
+        }
+        paint_box(style, x, y, w, h, None, None, None)
+    })
+}
+
+pub(super) struct TableCell {
+    pub(super) items: Vec<Item>,
+    pub(super) spec: Arc<CellSpec>,
+}
+
+/// A cell placed on the table grid (after colspan/rowspan
+/// occupancy resolution).
+pub(super) struct PlacedCell<'a> {
+    pub(super) row: usize,
+    pub(super) col: usize,
+    pub(super) colspan: usize,
+    /// 表の残りの行で切った `rowspan`。
+    pub(super) rowspan: usize,
+    pub(super) cell: &'a TableCell,
+}
+
+/// Assign each cell a grid position, skipping slots already
+/// covered by an earlier cell's colspan/rowspan.
+pub(super) fn place_cells(rows: &[TableRow]) -> (Vec<PlacedCell<'_>>, usize, bool) {
+    let n = rows.len();
+    let span =
+        |r: usize, cell: &TableCell| (cell.spec.colspan.max(1), cell.spec.rowspan.clamp(1, n - r));
+    let grid = crate::html::place_in_grid(
+        rows.iter()
+            .enumerate()
+            .map(|(r, row)| row.cells.iter().map(move |cell| span(r, cell))),
+        table_borders::MAX_TABLE_SLOTS,
+    );
+    #[cfg(test)]
+    PLACED_TABLES.with(|tables| {
+        let spans = rows.iter().flat_map(|row| &row.cells);
+        tables.borrow_mut().push(
+            grid.cells
+                .iter()
+                .zip(spans)
+                .map(|(&(r, c), cell)| (r, c, cell.spec.colspan.max(1), cell.spec.rowspan.max(1)))
+                .collect(),
+        );
+    });
+    let cells = rows.iter().flat_map(|row| row.cells.iter()).zip(grid.cells);
+    let placed = cells
+        .map(|(cell, (row, col))| {
+            let (colspan, rowspan) = span(row, cell);
+            PlacedCell {
+                row,
+                col,
+                colspan,
+                rowspan,
+                cell,
+            }
+        })
+        .collect();
+    (placed, grid.columns, grid.dropped)
+}
+
+/// 行ごとの、置いたセルの番号（`placed` の並びのまま）と、前の行から続く rowspan に
+/// 覆われている行。行ごとに全部のセルを調べ直すと、行の数の 2 乗の時間になる。
+pub(super) struct RowIndex {
+    pub(super) cells: Vec<Vec<usize>>,
+    pub(super) covered: Vec<bool>,
+}
+
+pub(super) fn index_rows(placed: &[PlacedCell], rows: usize) -> RowIndex {
+    let mut cells = vec![Vec::new(); rows];
+    // `covered[r]`: 自分より前の行で始まった rowspan が、行 r にもかかっている。
+    let mut starts = vec![0i64; rows + 1];
+    for (i, pc) in placed.iter().enumerate() {
+        cells[pc.row].push(i);
+        if pc.rowspan > 1 {
+            let first = pc.row + 1;
+            let last = (pc.row + pc.rowspan - 1).min(rows - 1);
+            if first <= last {
+                starts[first] += 1;
+                starts[last + 1] -= 1;
+            }
+        }
+    }
+    let mut running = 0i64;
+    let covered = starts[..rows]
+        .iter()
+        .map(|d| {
+            running += d;
+            running > 0
+        })
+        .collect();
+    RowIndex { cells, covered }
+}
+
+pub(super) struct TableRow {
+    pub(super) cells: Vec<TableCell>,
+    pub(super) spec: Arc<RowSpec>,
+}
+
+/// 列の数の上限を超える升は、次の行に置く（字は落とさない）。列は、上の行から続く升を飛ばした
+/// 後で数える。超えた行があれば `true`。
+pub(super) fn wrap_columns(rows: &mut Vec<TableRow>) -> bool {
+    let max = crate::html::MAX_COLUMNS;
+    // 上の行から続く升を全部足しても上限に届かない表は、並びに手を付けない。
+    let (mut widest, mut spanning) = (0usize, 0usize);
+    for row in rows.iter() {
+        let mut width = 0usize;
+        for cell in &row.cells {
+            let span = cell.spec.colspan.max(1);
+            width = width.saturating_add(span);
+            if cell.spec.rowspan > 1 {
+                spanning = spanning.saturating_add(span);
+            }
+        }
+        widest = widest.max(width);
+    }
+    if widest.saturating_add(spanning) <= max {
+        return false;
+    }
+    let mut slots = crate::html::Slots::new(table_borders::MAX_TABLE_SLOTS);
+    let mut over = false;
+    for row in std::mem::take(rows) {
+        let mut cells: Vec<TableCell> = Vec::new();
+        let mut column = 0usize;
+        for mut cell in row.cells {
+            let mut span = cell.spec.colspan.max(1);
+            column = slots.free_from(column);
+            if column + span > max && !cells.is_empty() {
+                over = true;
+                rows.push(TableRow {
+                    cells: std::mem::take(&mut cells),
+                    spec: Arc::clone(&row.spec),
+                });
+                slots.end_row();
+                column = slots.free_from(0);
+            }
+            // 行の先頭でも入りきらない升は、空いた分の幅にする。
+            if column + span > max {
+                over = true;
+                span = max - column;
+                Arc::make_mut(&mut cell.spec).colspan = span;
+            }
+            slots.cover(column, span, cell.spec.rowspan);
+            column += span;
+            cells.push(cell);
+        }
+        rows.push(TableRow {
+            cells,
+            spec: row.spec,
+        });
+        slots.end_row();
+    }
+    over
+}
+
+/// Max-content length of a cell: the longest unbroken segment
+/// (between `<br>`s) at full width.
+pub(super) fn cell_content_len(cell: &TableCell) -> f32 {
+    let mut best = 0.0f32;
+    let mut segment = 0.0f32;
+    // 区間の終わりの空白の幅。行の終わりでは消える（CSS Text 3 §4.1.2）。
+    let mut spaces = 0.0f32;
+    // 独立した行の式の中。
+    let mut own_line = false;
+    // 区間に項目がある。行の頭の空きは、行を組むときに消える。
+    let mut started = false;
+    // 右の端の側を空ける長さ。
+    let mut inset = 0.0f32;
+    for item in &cell.items {
+        match item {
+            Item::EndInset(px) => {
+                best = best.max(segment - spaces + inset);
+                (segment, spaces, started) = (0.0, 0.0, false);
+                inset = *px;
+            }
+            Item::Break(_) => {
+                best = best.max(segment - spaces + inset);
+                (segment, spaces, started) = (0.0, 0.0, false);
+            }
+            // 独立した行の式の前後は、行が分かれる。ほかの揃えの指定は分けない。
+            Item::AlignChange(_, every_line) => {
+                if *every_line || own_line {
+                    best = best.max(segment - spaces + inset);
+                    (segment, spaces, started) = (0.0, 0.0, false);
+                }
+                own_line = *every_line;
+            }
+            // ぶら下げ（負の字下げ）は、列を狭めない。
+            Item::Indent(px) => {
+                segment += px.max(0.0);
+                spaces = 0.0;
+                started = true;
+            }
+            Item::Space(px) => {
+                if started {
+                    segment += px;
+                    spaces += px;
+                }
+            }
+            other => {
+                started = true;
+                let advance = other.advance();
+                segment += advance;
+                spaces = match other {
+                    Item::Glyph(g) if g.ch == ' ' => spaces + advance,
+                    _ => 0.0,
+                };
+            }
+        }
+    }
+    best.max(segment - spaces + inset)
+}
+
+/// Min-content length of a cell: the longest unbreakable unit
+/// (one glyph, one sideways word, one ruby base, or the glyphs that
+/// kinsoku keeps on one line). Below this a
+/// column would clip content instead of wrapping it.
+/// 組にして、式を縮めない幅と、下限まで縮めた幅を返す。式の無いセルでは 2 つは同じ。
+pub(super) fn cell_min_content_len(cell: &TableCell, available: f32) -> (f32, f32) {
+    // 折り返さない印でつながる項目は、合わせて 1 つ。長い並びは途中で切れるので、数える字は限る。
+    const MAX_JOINED: usize = 1024;
+    let mut best = 0.0f32;
+    let mut shrunk = 0.0f32;
+    let mut run = 0.0f32;
+    let mut count = 0usize;
+    // 直前の字の項目との間の空き。つながる並びの中なら、並びの幅に含める。
+    let mut space = 0.0f32;
+    // 行の頭の字下げ。最初の並びの幅に含める。
+    let mut lead = 0.0f32;
+    // 直前の字の項目の末尾が、行末に置けない字（始め括弧など）か。
+    let mut after_opening = false;
+    // 右の端の側を空ける長さと、それを足した幅。
+    let mut inset = 0.0f32;
+    let mut inset_best = 0.0f32;
+    let mut inset_shrunk = 0.0f32;
+    // `anywhere` の字のまとまりの、ここまでの幅。
+    let mut cluster = 0.0f32;
+    // 縦組みの語は、分ける位置の印を入れて数える。写すのは、その語の項目だけ。
+    let mut next = 0;
+    let words = std::iter::from_fn(|| {
+        let item = cell.items.get(next)?;
+        let Some(word) = word_runs::lazy_word(item) else {
+            next += 1;
+            return Some(std::borrow::Cow::Borrowed(std::slice::from_ref(item)));
+        };
+        let end = next + word_runs::word_len(&cell.items, next);
+        let mut pieces = cell.items[next..end].to_vec();
+        word.expand(&mut pieces);
+        next = end;
+        Some(std::borrow::Cow::Owned(pieces))
+    });
+    for chunk in words {
+        for item in chunk.iter() {
+            if let Item::Space(width) = item {
+                space += width;
+            }
+            // 語を分ける所で折り返す行には、ハイフンの幅も要る。
+            if let Item::Hyphen { glyph, .. } = item {
+                best = best.max(run + glyph.advance);
+                shrunk = shrunk.max(run + glyph.advance);
+                if inset > 0.0 {
+                    inset_best = inset_best.max(run + glyph.advance + inset);
+                    inset_shrunk = inset_shrunk.max(run + glyph.advance + inset);
+                }
+            }
+            if matches!(item, Item::Break(_)) {
+                (run, count, space, lead) = (0.0, 0, 0.0, 0.0);
+            }
+            if let Item::Indent(px) = item {
+                lead += px.max(0.0);
+            }
+            if let Item::EndInset(px) = item {
+                // 空ける前後の並びは、行が分かれている。
+                inset = *px;
+                (run, count, space, lead) = (0.0, 0, 0.0, 0.0);
+                continue;
+            }
+            if matches!(item, Item::Indent(_) | Item::Space(_) | Item::Break(_)) {
+                after_opening &= !matches!(item, Item::Break(_));
+                continue;
+            }
+            // 場所を取らない字（方向の制御や重ねる記号）は、前後の字のつながりを変えない。
+            if matches!(item, Item::Glyph(_)) && item.advance() == 0.0 {
+                continue;
+            }
+            // `anywhere` の字は、どこでも折り返せるものとして最小の幅を数える。
+            if let Some(width) = anywhere_width(item) {
+                // まとまりの続きの字は `anywhere` でも分けないので、前の字と合わせて数える。
+                cluster = match item {
+                    Item::Glyph(g) if g.flags.held() => cluster + width,
+                    _ => width,
+                };
+                let width = cluster + std::mem::take(&mut lead);
+                best = best.max(width);
+                shrunk = shrunk.max(width);
+                if inset > 0.0 {
+                    inset_best = inset_best.max(width + inset);
+                    inset_shrunk = inset_shrunk.max(width + inset);
+                }
+                (run, count) = (0.0, 0);
+                after_opening = false;
+                continue;
+            }
+            if let Item::Math { extra, .. } = item {
+                // 式の幅は、分けられる区間の幅。
+                let width = item.min_width();
+                let lead = std::mem::take(&mut lead);
+                let small = width * (math::MIN_FORMULA_SCALE / extra.scale).min(1.0);
+                best = best.max(width + lead);
+                shrunk = shrunk.max(small + lead);
+                if inset > 0.0 {
+                    inset_best = inset_best.max(width + lead + inset);
+                    inset_shrunk = inset_shrunk.max(small + lead + inset);
+                }
+                (run, count, space) = (0.0, 0, 0.0);
+                continue;
+            }
+            let gap = std::mem::take(&mut space);
+            // 行頭に置けない約物は前の字と、行末に置けない括弧は次の字と、行を分けられない。分けて
+            // 数えると列がその分狭くなり、行が列の外へ出る。
+            let was_after = std::mem::replace(
+                &mut after_opening,
+                item.kinsoku_tail_char().is_some_and(end_prohibited),
+            );
+            let glued =
+                item.joined() || was_after || item.kinsoku_head_char().is_some_and(head_prohibited);
+            // 分けられる語は、割らずに断片の幅を順に数える。分ける位置の無い語は `/` の後で割れる。
+            let cuts = match item {
+                Item::Sideways(word, split) => {
+                    // 語を分ける位置と `/` の後の、どちらでも割れる。前者で割ればハイフンが付く。
+                    let mut points: Vec<(usize, f32)> = split.as_ref().map_or_else(Vec::new, |s| {
+                        let hyphen = s.hyphen.advance;
+                        s.points(word).iter().map(|&p| (p, hyphen)).collect()
+                    });
+                    points.extend(slash_points(word).into_iter().map(|p| (p, 0.0)));
+                    points.sort_by_key(|&(p, _)| p);
+                    points.dedup_by_key(|&mut (p, _)| p);
+                    (!points.is_empty()).then_some((word, points))
+                }
+                _ => None,
+            };
+            if let Some((word, points)) = cuts {
+                let mut start = 0;
+                let mut first = glued && count < MAX_JOINED;
+                for &(point, hyphen_advance) in points.iter().chain([(word.len(), 0.0)].iter()) {
+                    let width: f32 = word
+                        .get(start..point)
+                        .into_iter()
+                        .flatten()
+                        .map(|g| g.advance)
+                        .sum();
+                    if std::mem::take(&mut first) {
+                        run += gap + width + std::mem::take(&mut lead);
+                        count += 1;
+                    } else {
+                        run = width + std::mem::take(&mut lead);
+                        count = 1;
+                    }
+                    // ハイフンで割る所で行が終わると、その幅も要る。
+                    best = best.max(run + hyphen_advance);
+                    shrunk = shrunk.max(run + hyphen_advance);
+                    if inset > 0.0 {
+                        inset_best = inset_best.max(run + hyphen_advance + inset);
+                        inset_shrunk = inset_shrunk.max(run + hyphen_advance + inset);
+                    }
+                    start = point;
+                }
+                continue;
+            }
+            let mut width = item.advance();
+            // 表に入る長さのルビは割らずに数える。表より長いルビは行で分けるので、いちばん
+            // 広いまとまりが入ればよい。
+            if let Item::Ruby { base, rt, .. } = item {
+                if width > available {
+                    width = ruby_cluster_width(base, rt).min(available);
+                }
+            }
+            if glued && count < MAX_JOINED {
+                run += gap + width + std::mem::take(&mut lead);
+                count += 1;
+            } else {
+                run = width + std::mem::take(&mut lead);
+                count = 1;
+            }
+            best = best.max(run);
+            shrunk = shrunk.max(run);
+            if inset > 0.0 {
+                inset_best = inset_best.max(run + inset);
+                inset_shrunk = inset_shrunk.max(run + inset);
+            }
+        }
+    }
+    (best.max(inset_best), shrunk.max(inset_shrunk))
+}
+
+/// `overflow-wrap: anywhere` の本文の項目なら、その中の一番広い字の送り。
+pub(super) fn anywhere_width(item: &Item) -> Option<f32> {
+    // 割注は行をまたげるので、いちばん長い 1 字が入ればよい。
+    if let Item::Warichu { content, .. } = item {
+        return Some(content.iter().map(Item::advance).fold(0.0, f32::max));
+    }
+    let anywhere = |g: &Glyph| matches!(g.wrap, WordWrap::Anywhere | WordWrap::LineAnywhere);
+    match item {
+        Item::Glyph(g) if anywhere(g) => Some(g.advance),
+        Item::Sideways(glyphs, _) if glyphs.first().is_some_and(anywhere) => Some(
+            glyphs
+                .chunk_by(|_, b| b.flags.held())
+                .map(|c| c.iter().map(|g| g.advance).sum::<f32>())
+                .fold(0.0, f32::max),
+        ),
+        _ => None,
+    }
+}
+
+/// Lay out a table (consecutive `<tr>` rows of one `<table>`), honouring
+/// `colspan`/`rowspan` via grid placement. 列の並ぶ向き（inline）と行を積む向き（block）で
+/// 組み、描く直前に紙の上の向きへ写す: 横組みは行を上から下へ積み、縦組みは右から左へ積んで
+/// セルを上から下へ並べる。A row-span that would cross a page break moves whole to the
+/// next page when it starts there; page breaks never split an already-started span.
+/// `false` は、取り消しや上限で、残りを組まないこと。
+pub(super) fn emit_table(
+    paged: &mut Pager,
+    flow: &mut Flow,
+    run: LayoutRun,
+    rows: &[TableRow],
+) -> bool {
+    let vertical = flow.open[0].vertical;
+    let pitch = flow.pitch;
+    let settings = run.settings;
+    let shared = run.shared;
+    let over_slots = &run.state.table_over_slots;
+    let geo = paged.geo;
+    let geo = &geo;
+    let (text_w, text_h) = (paged.text_w, paged.text_h);
+    // 行を積む向きの 1 ページの長さ。紙の版面は大きい値で、表の中では改ページしない。
+    let cross_limit = paged.flow_cross(vertical);
+    let (placed, cell_cols, dropped) = place_cells(rows);
+    if cell_cols == 0 {
+        return true;
+    }
+    let spec = std::sync::Arc::clone(&rows[0].spec.table);
+    let cols = spec
+        .columns
+        .iter()
+        .rposition(|c| c.sizes.inline(vertical).0.is_some())
+        .map_or(cell_cols, |last| cell_cols.max(last + 1));
+    let n = rows.len();
+    let over = n.saturating_mul(cols) > MAX_TABLE_SLOTS;
+    let collapse = spec.collapse && !over;
+    if dropped || (spec.collapse && over) {
+        over_slots.set(true);
+    }
+    // 列の向きと行の向きのすき間。`border-spacing` は横と縦で書く。
+    let (space_i, space_b) = if collapse {
+        (0.0, 0.0)
+    } else if vertical {
+        (spec.spacing.1, spec.spacing.0)
+    } else {
+        spec.spacing
+    };
+    let rtl = spec.rtl && !vertical;
+    let logical = |edges: &table_borders::Edges| {
+        table_borders::logical(&table_borders::mirrored(edges, rtl), vertical)
+    };
+    let inline_len = if vertical { text_h } else { text_w };
+    let mut block_len = cross_limit;
+    let table_edges = logical(&spec.edges);
+    // `separate` の表の枠の幅（行の前・後、列の始め・終わり）。
+    let frame: [f32; 4] = std::array::from_fn(|side| {
+        if collapse {
+            0.0
+        } else {
+            table_edges[side].map_or(0.0, |e| e.width)
+        }
+    });
+    // 表を囲む箱の余白と枠（列の始め・終わり、行の前・後）。
+    let wrap_insets = spec
+        .wrapper
+        .as_deref()
+        .map_or((0.0, 0.0, 0.0, 0.0), |st| box_insets(st, vertical));
+    // 表の前後に同じ箱のブロックがある側は、そのブロックが取る余白を重ねない（枠は残す）。
+    let mut wrap_insets = wrap_insets;
+    if let Some(st) = spec.wrapper.as_deref() {
+        let p = st.padding_sides;
+        let (before, after) = if vertical { (p[1], p[3]) } else { (p[0], p[2]) };
+        let [has_before, has_after] = spec.beside.each_ref().map(|b| b.load(Relaxed));
+        if has_before {
+            wrap_insets.2 -= before;
+        }
+        if has_after {
+            wrap_insets.3 -= after;
+        }
+    }
+    // `box_insets` は横組みで左・右の順なので、右から左では入れ替える。
+    let wrap_insets = if rtl {
+        (wrap_insets.1, wrap_insets.0, wrap_insets.2, wrap_insets.3)
+    } else {
+        wrap_insets
+    };
+    let grid = collapse.then(|| table_borders::Grid::resolve(rows, &placed, cols, vertical, rtl));
+    // 格子の線の帯の幅。`separate` では 0。
+    let vband = grid
+        .as_ref()
+        .map_or_else(|| vec![0.0; cols + 1], |g| g.column_bands());
+    let hband = grid
+        .as_ref()
+        .map_or_else(|| vec![0.0; n + 1], |g| g.row_bands());
+    let edge_width = |i: usize, side: usize| {
+        if collapse {
+            0.0
+        } else {
+            logical(&placed[i].cell.spec.edges)[side].map_or(0.0, |e| e.width)
+        }
+    };
+    // セルの中身のまわりの幅（枠と余白）。列の始め・終わり、行の前・後の順。
+    let insets_of = |i: usize| -> (f32, f32, f32, f32) {
+        // 書いていない辺は、字の大きさの 0.22 倍。
+        let padding = placed[i]
+            .cell
+            .spec
+            .padding
+            .map(|p| p.unwrap_or(settings.font_size * 0.22));
+        let padding =
+            table_borders::logical_padding(&table_borders::mirrored(&padding, rtl), vertical);
+        // 並びを持たず、使うたびに作る（セルごとに 4 辺を覚えると、表の分だけ記憶が増える）。
+        let edges = if collapse {
+            [None; 4]
+        } else {
+            logical(&placed[i].cell.spec.edges)
+        };
+        let edge = |side: usize| edges[side].map_or(0.0, |e| e.width);
+        use table_borders::{AFTER, BEFORE, END, START};
+        (
+            padding[START] + edge(START),
+            padding[END] + edge(END),
+            padding[BEFORE] + edge(BEFORE),
+            padding[AFTER] + edge(AFTER),
+        )
+    };
+    // 同じ指定のセルは指定を共に持つので、指定ごとに 1 回求めれば足りる。
+    let last_insets = std::cell::Cell::new(None);
+    let insets = |i: usize| -> (f32, f32, f32, f32) {
+        let spec = Arc::as_ptr(&placed[i].cell.spec);
+        match last_insets.get() {
+            Some((from, value)) if from == spec => value,
+            _ => {
+                let value = insets_of(i);
+                last_insets.set(Some((spec, value)));
+                value
+            }
+        }
+    };
+    // 表の外の要素と表の `margin`。右から左では左右を入れ替える。
+    let swap = |(start, end): (f32, f32)| if rtl { (end, start) } else { (start, end) };
+    let (around, own) = (swap(spec.around), swap(spec.own));
+    // 表を入れる行の長さ（表の幅の `%` の基準）。
+    let line = (inline_len - around.0 - around.1 - wrap_insets.0 - wrap_insets.1).max(10.0);
+    // 表の `margin` を引いた、表が使える長さ。
+    let room = (line - own.0 - own.1).max(10.0);
+    // すき間の和が行の長さの半分を超える表は、半分に収まるまですき間を縮める。
+    let space_i = space_i.min(line * 0.5 / (cols + 1) as f32);
+    // 列の外に使う長さ（すき間・線の帯と、`separate` の表の枠）。
+    let inner = space_i * (cols + 1) as f32 + vband.iter().sum::<f32>();
+    let outer = inner + frame[table_borders::START] + frame[table_borders::END];
+    let avail = (room - outer).max(10.0);
+    let gaps: Vec<f32> = vband.iter().map(|band| space_i + band).collect();
+    let extra: Vec<f32> = (0..placed.len())
+        .map(|i| {
+            let (start, end, _, _) = insets(i);
+            start + end
+        })
+        .collect();
+    // 中身の (折り返せる最小, 式を下限まで縮めた最小, 折り返さない長さ)。
+    let measured: Vec<(f32, f32, f32)> = placed
+        .iter()
+        .zip(&extra)
+        .map(|(pc, pad)| {
+            let (full, shrunk) = cell_min_content_len(pc.cell, avail - pad);
+            (full, shrunk, cell_content_len(pc.cell))
+        })
+        .collect();
+    let columns = table_widths::measure(
+        &placed,
+        cols,
+        &spec.columns,
+        vertical,
+        settings.font_size,
+        &extra,
+        &gaps,
+        |i| {
+            let (full, shrunk, content) = measured[i];
+            if placed[i].cell.spec.nowrap {
+                (content, content, content)
+            } else {
+                (full, shrunk, content)
+            }
+        },
+    );
+    // 指定の長さを、列の幅の和にする。`border-box` の表の幅は枠を含む。
+    let (width, min_width, max_width) = spec.sizes.inline(vertical);
+    let frames = if spec.sizes.border_box { outer } else { inner };
+    let floor = table_widths::min_total(&columns);
+    let of_columns = |len: f32| (len - frames).max(floor);
+    let mut total = match width {
+        Some(len) => of_columns(len.resolve(line)),
+        None => table_widths::auto_total(&columns, avail),
+    };
+    if let Some(len) = max_width {
+        total = total.min(of_columns(len.resolve(line)));
+    }
+    if let Some(len) = min_width {
+        total = total.max(of_columns(len.resolve(line)));
+    }
+    let total = total.min(avail);
+    // `fixed` は表の幅があるときだけ。
+    let widths = if spec.fixed && width.is_some() {
+        table_widths::fixed(
+            &placed,
+            cols,
+            &spec.columns,
+            vertical,
+            &extra,
+            (total, avail),
+            settings.font_size,
+        )
+    } else {
+        table_widths::distribute(&columns, total)
+    };
+    // `collapse` の線は画素の並びに寄せる（線と交点の継ぎ目が薄くならない）。
+    let snap = |v: f32| if collapse { v.round() } else { v };
+    let mut widths = widths;
+    if collapse {
+        let fits = widths.iter().map(|w| w.ceil()).sum::<f32>() <= avail;
+        for w in &mut widths {
+            *w = if fits { w.ceil() } else { w.floor() };
+        }
+    }
+    // `margin: auto` の表は、行の余りを始めの側か両側に分ける。
+    let (auto_start, auto_end) = if vertical {
+        (spec.auto_margins[0], spec.auto_margins[2])
+    } else {
+        (spec.auto_margins[3], spec.auto_margins[1])
+    };
+    let (auto_start, auto_end) = if rtl {
+        (auto_end, auto_start)
+    } else {
+        (auto_start, auto_end)
+    };
+    let spare = (room - outer - widths.iter().sum::<f32>()).max(0.0);
+    let auto_offset = match (auto_start, auto_end) {
+        (true, true) => spare / 2.0,
+        (true, false) => spare,
+        _ => 0.0,
+    };
+    let inline0 = snap(
+        (if vertical { geo.top } else { geo.left })
+            + around.0
+            + own.0
+            + auto_offset
+            + wrap_insets.0
+            + frame[table_borders::START]
+            + space_i,
+    );
+    let col_pos: Vec<f32> = {
+        let mut positions = Vec::with_capacity(cols);
+        let mut at = inline0 + vband[0];
+        for (c, w) in widths.iter().enumerate() {
+            positions.push(at);
+            at += w + space_i + vband[c + 1];
+        }
+        positions
+    };
+    // 位置の差でなく幅の和で数える（丸めの誤差で字が折り返さないように）。
+    let span_w = |pc: &PlacedCell| -> f32 {
+        // `cols` はどのセルの終わりより大きいか同じ。
+        let end = pc.col + pc.colspan;
+        widths[pc.col..end].iter().sum::<f32>()
+            + (pc.col + 1..end).map(|c| space_i + vband[c]).sum::<f32>()
+    };
+    let advance = if vertical { pitch } else { pitch * 0.9 };
+    // 1 行の厚み。紙の版面の行は本の行の高さで積む。
+    let step_of = |line: &Line| {
+        if shared.paper {
+            line_cross_advance(line, pitch, vertical)
+        } else {
+            // 位置と同じ行の厚みにする（画像の行は送りより厚い。`line_slots`）。
+            tall_image_step(line, pitch, vertical).map_or(advance, |step| step.max(advance))
+        }
+    };
+    // Wrap every cell once; row sizes from single-rowspan cells, then grow the last
+    // spanned row for rowspan cells.
+    let mut wrapped: Vec<Vec<Line>> = Vec::with_capacity(placed.len());
+    for (i, pc) in placed.iter().enumerate() {
+        // 取り消されたら、表は置かない。
+        if shared.cancelled() {
+            return true;
+        }
+        let (start, end, _, _) = insets(i);
+        let len = span_w(pc) - (start + end);
+        // 紙の版面のセルの画像は、段落や箱と同じく、宣言した大きさのまま置く。
+        let mut items = match shared.paper {
+            true => std::borrow::Cow::Borrowed(pc.cell.items.as_slice()),
+            false => {
+                // 画像のある行が 1 ページに入るように、表の間隔と余白と枠の分を引く。表の間隔は、
+                // 横組みは行の前後に、縦組みは行の後ろだけに置く。
+                let (_, _, before, after) = insets(i);
+                let gaps = if vertical { space_b } else { 2.0 * space_b };
+                let across = cross_limit - gaps - before - after;
+                images_within(&pc.cell.items, len.max(10.0), across.max(10.0))
+            }
+        };
+        cap_cell_spaces(&mut items, len, settings.font_size);
+        let mut breaker = LineBreaker::with_style(
+            &items,
+            pc.cell.spec.align,
+            &pc.cell.spec.line_style,
+            Strut::boxed(pitch, pc.cell.spec.height, vertical),
+        );
+        // 列が紙の幅に収まらないときは、`nowrap` でも折り返す（字を紙の外に出さない）。
+        breaker.nowrap = pc.cell.spec.nowrap && measured[i].2 <= len + 0.5;
+        breaker.shared = Some(shared);
+        // ぶら下げは、行末の側の内側の余白まで（枠は足さない）。
+        breaker.overflow_room = end - edge_width(i, table_borders::END);
+        let mut lines = Vec::new();
+        while let Some(line) = breaker.next_line(len.max(10.0)) {
+            lines.push(line);
+        }
+        wrapped.push(lines);
+    }
+    // 行の厚みが行ごとに違うセル（紙の版面、背の高い画像の行のあるセル）。
+    let slotted: Vec<bool> = wrapped
+        .iter()
+        .map(|lines| has_image_line(lines) || shared.paper)
+        .collect();
+    // 中身の行の、行を積む向きの長さ。
+    let content_of = |i: usize| {
+        let lines = &wrapped[i];
+        let extent: f32 = if slotted[i] {
+            lines.iter().map(step_of).sum()
+        } else {
+            lines.len() as f32 * advance
+        };
+        // 横組みは、背の高い式の分を足す。
+        if vertical {
+            extent.max(pitch)
+        } else {
+            let added: f32 = fit_rows(lines, step_of)
+                .iter()
+                .map(|(_, fit)| fit.extra)
+                .sum();
+            extent + added
+        }
+    };
+    let contents: Vec<f32> = (0..placed.len()).map(content_of).collect();
+    let need = |i: usize| {
+        let (_, _, before, after) = insets(i);
+        let content = contents[i] + before + after;
+        // セルの `height`。`border-box` の指定は枠と余白を含む。
+        let sizes = &placed[i].cell.spec.sizes;
+        let height = sizes.block(vertical).map_or(0.0, |h| {
+            if sizes.border_box {
+                h
+            } else {
+                h + before + after
+            }
+        });
+        content.max(height)
+    };
+    let mut row_size: Vec<f32> = rows
+        .iter()
+        .map(|row| pitch.max(row.spec.height(vertical).unwrap_or(0.0)))
+        .collect();
+    for (i, pc) in placed.iter().enumerate() {
+        if pc.rowspan == 1 {
+            row_size[pc.row] = row_size[pc.row].max(need(i));
+        }
+    }
+    // 行の間のすき間（`separate` は `border-spacing`、`collapse` は線の帯）。
+    let gap = |j: usize| space_b + hband[j];
+    for (i, pc) in placed.iter().enumerate() {
+        if pc.rowspan > 1 {
+            let last = pc.row + pc.rowspan - 1;
+            let have: f32 = row_size[pc.row..=last].iter().sum::<f32>()
+                + (pc.row + 1..=last).map(gap).sum::<f32>();
+            let need = need(i);
+            if need > have {
+                row_size[last] += need - have;
+            }
+        }
+    }
+    if collapse {
+        for size in &mut row_size {
+            *size = size.ceil();
+        }
+    }
+    // 表の `height` が行の和より大きいときは、足りない分を行の大きさの比で配る。
+    if let Some(asked) = spec.sizes.block(vertical) {
+        let spacing: f32 = (0..=n).map(gap).sum();
+        let outside = frame[table_borders::BEFORE] + frame[table_borders::AFTER];
+        let asked = if spec.sizes.border_box {
+            asked - outside
+        } else {
+            asked
+        };
+        let have: f32 = row_size.iter().sum();
+        let extra = asked - spacing - have;
+        if extra > 0.0 && have > 0.0 {
+            for size in &mut row_size {
+                *size += extra * *size / have;
+            }
+            if collapse {
+                for size in &mut row_size {
+                    *size = size.ceil();
+                }
+            }
+        }
+    }
+    let row_index = index_rows(&placed, n);
+    let mut fragment = TableFragment::default();
+    let paint = TablePaint {
+        spec: &spec,
+        collapse,
+        rows,
+        placed: &placed,
+        grid: grid.as_ref(),
+        widths: &widths,
+        col_pos: &col_pos,
+        vband: &vband,
+        hband: &hband,
+        frame,
+        wrap_insets,
+        space_i,
+        space_b,
+        geo,
+        vertical,
+        mirror: rtl.then_some(2.0 * geo.left + text_w),
+    };
+    // セルに塗る物（背景か枠）が 1 つも無い表は、セルごとの描画を飛ばす。
+    let paints = placed
+        .iter()
+        .any(|pc| pc.cell.spec.background.is_some() || pc.cell.spec.edges != [None; 4])
+        || rows.iter().any(|row| {
+            row.spec.background().is_some()
+                || row
+                    .spec
+                    .group
+                    .as_ref()
+                    .is_some_and(|g| g.background.is_some())
+        })
+        || spec.columns.iter().any(|c| {
+            c.background.is_some() || c.group.as_ref().is_some_and(|g| g.background.is_some())
+        });
+    for r in 0..n {
+        if shared.cancelled() {
+            break;
+        }
+        // Page break before this row unless a span started on an earlier row covers it
+        // (never split a span), or a span starting here needs the whole span to fit.
+        let covered = row_index.covered[r];
+        let mut last_needed = r;
+        for &i in &row_index.cells[r] {
+            last_needed = last_needed.max(placed[i].row + placed[i].rowspan - 1);
+        }
+        // 見出しの行だけがページの末尾に残らないように、見出しの始めでは次の本体の行まで見る。
+        if r == 0 && rows[0].spec.is_header() {
+            let head = rows[0].spec.group.as_ref().map(|g| g.id);
+            let is_head = |k: usize| rows[k].spec.group.as_ref().map(|g| g.id) == head;
+            while last_needed + 1 < n && is_head(last_needed) {
+                last_needed += 1;
+            }
+        }
+        let span: f32 = row_size[r..=last_needed].iter().sum::<f32>()
+            + (r + 1..=last_needed).map(gap).sum::<f32>();
+        let lead = |first: bool, r: usize| {
+            if first {
+                wrap_insets.2 + frame[table_borders::BEFORE] + gap(r)
+            } else {
+                gap(r)
+            }
+        };
+        // 表の枠と囲む箱の余白は、表の終わりの行の後ろにだけ付く。
+        let table_end = if last_needed + 1 == n {
+            frame[table_borders::AFTER] + wrap_insets.3
+        } else {
+            0.0
+        };
+        let trail = space_b + hband[last_needed + 1] + table_end;
+        if flow.cursor > 0.0
+            && !covered
+            && flow.cursor + lead(fragment.rows.is_empty(), r) + span + trail > block_len + 0.5
+        {
+            paint.finish(&mut paged.page, &mut flow.cursor, &mut fragment, false);
+            let next = paged.next_page(
+                &mut flow.cursor,
+                &mut flow.floats,
+                &mut flow.lines_per_page,
+                vertical,
+                pitch,
+                run,
+            );
+            match next {
+                Some(len) => block_len = len,
+                None => return false,
+            }
+        }
+        let first = fragment.rows.is_empty();
+        if first {
+            fragment.item_start = paged.page.items.len();
+        }
+        // 見開きの先頭の欠片の上だけに、囲む箱の余白と表の枠を置く。
+        let lead = if first && r > 0 {
+            gap(r)
+        } else {
+            lead(first, r)
+        };
+        // 行を積む向きの紙の上の位置を整数にする。
+        let origin = if vertical {
+            geo.width - geo.right
+        } else {
+            geo.top
+        };
+        let start = if collapse {
+            let at = if vertical {
+                origin - (flow.cursor + lead)
+            } else {
+                origin + (flow.cursor + lead)
+            };
+            (at.round() - origin).abs()
+        } else {
+            flow.cursor + lead
+        };
+        fragment.rows.push((r, start, start + row_size[r]));
+        for &i in &row_index.cells[r] {
+            let (pc, lines) = (&placed[i], &wrapped[i]);
+            let w = span_w(pc);
+            let last = pc.row + pc.rowspan - 1;
+            let h: f32 = row_size[pc.row..=last].iter().sum::<f32>()
+                + (pc.row + 1..=last).map(gap).sum::<f32>();
+            let inline = col_pos[pc.col];
+            let (pad_start, pad_end, pad_before, pad_after) = insets(i);
+            let spare = (h - pad_before - pad_after - contents[i]).max(0.0);
+            let valign = match pc.cell.spec.valign {
+                crate::css::CellVAlign::Unset => rows[pc.row].spec.cell_valign(),
+                valign => valign,
+            };
+            let shift = match valign {
+                crate::css::CellVAlign::Middle => spare / 2.0,
+                crate::css::CellVAlign::Bottom => spare,
+                // 行の基準の線でそろえる `baseline` は、今は上に寄せる。
+                crate::css::CellVAlign::Top
+                | crate::css::CellVAlign::Baseline
+                | crate::css::CellVAlign::Unset => 0.0,
+            };
+            let hidden = !paints || paint.hidden_cell(i);
+            if !hidden {
+                paint.cell_background(&mut paged.page, i, inline, start, w, h);
+            }
+            let length = (w - (pad_start + pad_end)).max(10.0);
+            // 横組みは、背の高い式と画像の行の下を空ける。
+            let fits = fit_rows(lines, step_of);
+            // ここまでの行の厚みと、足した分。
+            let (mut before, mut added) = (0.0, 0.0);
+            // 送りより厚い画像の行が、多く取った分の合計。
+            let mut taller = 0.0;
+            for (k, (line, (_, fit))) in lines.iter().zip(fits).enumerate() {
+                let step = step_of(line);
+                // 流し込みの行の位置は番号から掛けて出す（足し込むと端数が変わる）。
+                let at = if shared.paper {
+                    before
+                } else {
+                    k as f32 * advance + taller
+                };
+                before += step;
+                taller += step - advance;
+                let at = start + pad_before + shift + at + added;
+                if vertical {
+                    let x_center = geo.width - geo.right - at - step * 0.5;
+                    emit_column(
+                        &mut paged.page,
+                        line,
+                        x_center,
+                        inline + pad_start,
+                        step,
+                        length,
+                    );
+                } else {
+                    emit_row(
+                        &mut paged.page,
+                        line,
+                        geo.top + at,
+                        paint.across(inline + pad_start, length),
+                        step,
+                        fit,
+                        (length - end_inset(line)).max(10.0),
+                    );
+                    added += fit.extra;
+                }
+            }
+            if !hidden {
+                paint.cell_border(&mut paged.page, i, inline, start, w, h);
+            }
+        }
+        flow.cursor = start + row_size[r];
+    }
+    let last = fragment.rows.last().map_or(0, |&(r, _, _)| r + 1);
+    paint.finish(&mut paged.page, &mut flow.cursor, &mut fragment, last == n);
+    true
+}
+
+/// 辺ごとの枠。上と下の辺が角の四角を持つ。点線は両端が点で終わるので、左右の辺も端まで引く。
+pub(super) fn edges_items(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    edges: table_borders::Edges,
+) -> Vec<DisplayItem> {
+    let width = |side: usize| edges[side].map_or(0.0, |e| e.width);
+    let (top, bottom) = (width(0), width(2));
+    let mut items = Vec::new();
+    // 点線は両端が点で終わるので、同じ位置の角の点を 1 つにする。
+    let mut dots: std::collections::HashSet<(i32, i32)> = Default::default();
+    for side in [0, 2, 3, 1] {
+        let Some(edge) = edges[side].filter(|e| e.width > 0.0) else {
+            continue;
+        };
+        let t = edge.width;
+        let (from, tall) = if edge.style == LineStyle::Dotted {
+            (y, h)
+        } else {
+            (y + top, h - top - bottom)
+        };
+        let rect = match side {
+            0 => (x, y, w, t),
+            2 => (x, y + h - t, w, t),
+            3 => (x, from, t, tall),
+            _ => (x + w - t, from, t, tall),
+        };
+        if rect.2 <= 0.0 || rect.3 <= 0.0 {
+            continue;
+        }
+        items.extend(
+            line_parts(
+                rect,
+                side % 2 == 0,
+                t,
+                edge.style,
+                round_border::shades(edge.style, side, edge.color),
+                side == 1 || side == 2,
+            )
+            .into_iter()
+            .filter(|(piece, _)| {
+                edge.style != LineStyle::Dotted
+                    || match *piece {
+                        round_border::Piece::Rect((x, y, ..))
+                        | round_border::Piece::Dot((x, y, _)) => {
+                            dots.insert(((x * 2.0).round() as i32, (y * 2.0).round() as i32))
+                        }
+                        _ => true,
+                    }
+            })
+            .filter_map(line_item),
+        );
+    }
+    items
+}
+
+pub(super) fn color_rect(rect: (f32, f32, f32, f32), color: [u8; 4]) -> DisplayItem {
+    let (x, y, w, h) = rect;
+    DisplayItem::Rect(RectPlacement::new(Rect::new(x, y, w, h), color.into()))
+}
+
+/// ページに置いた表の一部。行は置いた順で、(行の番号, 始め, 終わり)（行を積む向き）。
+#[derive(Default)]
+pub(super) struct TableFragment {
+    pub(super) rows: Vec<(usize, f32, f32)>,
+    pub(super) item_start: usize,
+}
+
+/// 表の欠片の背景と枠を描くのに要るもの。
+pub(super) struct TablePaint<'a> {
+    pub(super) spec: &'a TableSpec,
+    /// `collapse` の描き方をするか（上限を超える表は `separate` で描く）。
+    pub(super) collapse: bool,
+    pub(super) rows: &'a [TableRow],
+    pub(super) placed: &'a [PlacedCell<'a>],
+    pub(super) grid: Option<&'a table_borders::Grid>,
+    pub(super) widths: &'a [f32],
+    pub(super) col_pos: &'a [f32],
+    pub(super) vband: &'a [f32],
+    pub(super) hband: &'a [f32],
+    /// `separate` の表の枠の幅（論理の辺の順）。
+    pub(super) frame: [f32; 4],
+    pub(super) wrap_insets: (f32, f32, f32, f32),
+    pub(super) space_i: f32,
+    pub(super) space_b: f32,
+    pub(super) geo: &'a PageGeometry,
+    pub(super) vertical: bool,
+    /// 右から左の横組みの表の、左右を写す軸（`x' = mirror - x - 幅`）。
+    pub(super) mirror: Option<f32>,
+}
+
+impl TablePaint<'_> {
+    /// 列の向き・行の向きの四角を、紙の上の (x, y, 幅, 高さ) にする。
+    fn rect(&self, inline: f32, block: f32, ilen: f32, blen: f32) -> (f32, f32, f32, f32) {
+        let geo = self.geo;
+        if self.vertical {
+            (geo.width - geo.right - block - blen, inline, blen, ilen)
+        } else {
+            (self.across(inline, ilen), geo.top + block, ilen, blen)
+        }
+    }
+
+    /// 横組みの、列の始めから測った位置を、紙の x にする。
+    fn across(&self, inline: f32, len: f32) -> f32 {
+        self.mirror.map_or(inline, |m| m - inline - len)
+    }
+
+    fn hidden_cell(&self, i: usize) -> bool {
+        self.spec.empty_hide
+            && self.placed[i]
+                .cell
+                .items
+                .iter()
+                .all(|item| matches!(item, Item::Break(_) | Item::Space(_)))
+    }
+
+    fn cell_background(&self, page: &mut Page, i: usize, inline: f32, block: f32, w: f32, h: f32) {
+        let pc = &self.placed[i];
+        // `collapse` は、となりの線の帯の半分まで塗る。
+        let half = |band: f32| band / 2.0;
+        let (a, b) = (
+            half(self.vband[pc.col]),
+            half(self.vband[pc.col + pc.colspan]),
+        );
+        let (c, d) = (
+            half(self.hband[pc.row]),
+            half(self.hband[pc.row + pc.rowspan]),
+        );
+        let rect = self.rect(inline - a, block - c, w + a + b, h + c + d);
+        let radius = pc.cell.spec.radius;
+        let rounded = !self.collapse && radius.iter().any(|r| *r > 0.0);
+        // `separate` では、列の集まり・列・行の集まり・行の背景も、セルの中だけに重ねて塗る
+        // （すき間には表の背景が見える）。`collapse` の列と行の背景は `finish` が塗る。
+        let row = &self.rows[pc.row].spec;
+        let column = self.spec.columns.get(pc.col).filter(|_| !self.collapse);
+        let layers = [
+            column.and_then(|c| c.group.as_ref()?.background),
+            column.and_then(|c| c.background),
+            row.group
+                .as_ref()
+                .and_then(|g| g.background)
+                .filter(|_| !self.collapse),
+            row.background().filter(|_| !self.collapse),
+            pc.cell.spec.background,
+        ];
+        for color in layers.into_iter().flatten() {
+            if rounded {
+                page.items
+                    .extend(rounded_box(rect, radius, Some(color), None));
+            } else {
+                page.items.push(color_rect(rect, color));
+            }
+        }
+    }
+
+    fn cell_border(&self, page: &mut Page, i: usize, inline: f32, block: f32, w: f32, h: f32) {
+        if self.collapse {
+            return;
+        }
+        let (x, y, w, h) = self.rect(inline, block, w, h);
+        let spec = &self.placed[i].cell.spec;
+        if spec.radius.iter().any(|r| *r > 0.0) {
+            page.items.extend(rounded_box(
+                (x, y, w, h),
+                spec.radius,
+                None,
+                Some(spec.edges),
+            ));
+        } else {
+            page.items.extend(edges_items(x, y, w, h, spec.edges));
+        }
+    }
+
+    /// 欠片の背景を後ろに差し、枠を上に描いて、行を積む位置を表の終わりの分だけ進める。
+    /// `end` は表の最後の欠片。
+    fn finish(&self, page: &mut Page, cursor: &mut f32, fragment: &mut TableFragment, end: bool) {
+        use table_borders::{AFTER, BEFORE, END, START};
+        let rows = std::mem::take(&mut fragment.rows);
+        let (Some(&(first, start, _)), Some(&(last, _, stop))) = (rows.first(), rows.last()) else {
+            return;
+        };
+        let cols = self.widths.len();
+        let after_gap = self.space_b + self.hband[last + 1];
+        *cursor = stop + after_gap;
+        if end {
+            *cursor += self.frame[AFTER];
+        }
+        // 表の箱。切れ目の側には枠を置かない。
+        let inline0 = self.col_pos[0] - self.vband[0] - self.space_i - self.frame[START];
+        let inline1 = self.col_pos[cols - 1]
+            + self.widths[cols - 1]
+            + self.vband[cols]
+            + self.space_i
+            + self.frame[END];
+        let top_frame = if first == 0 { self.frame[BEFORE] } else { 0.0 };
+        let block0 = start - self.space_b - self.hband[first] - top_frame;
+        let block1 = *cursor;
+        let table_box = self.rect(inline0, block0, inline1 - inline0, block1 - block0);
+        let (mut behind, below) = self.wrapper_box(
+            (inline0, block0, inline1 - inline0, block1 - block0),
+            first == 0,
+            end,
+        );
+        *cursor += below;
+        let rounded = !self.collapse && self.spec.radius.iter().any(|r| *r > 0.0);
+        self.backgrounds(&mut behind, table_box, rounded, &rows, (start, stop));
+        if !behind.is_empty() {
+            page.items
+                .splice(fragment.item_start..fragment.item_start, behind);
+        }
+        match self.grid {
+            Some(grid) => self.collapsed_lines(page, grid, &rows),
+            None => self.frame_lines(page, table_box, rounded, first == 0, end),
+        }
+    }
+
+    /// 表を囲む箱の欠片と、表の後ろに足す余白。`table` は表の箱（列の始め、行の前、幅、高さ）。
+    fn wrapper_box(
+        &self,
+        (inline, block, ilen, blen): (f32, f32, f32, f32),
+        starts: bool,
+        end: bool,
+    ) -> (Vec<DisplayItem>, f32) {
+        let Some(st) = self.spec.wrapper.as_deref() else {
+            return (Vec::new(), 0.0);
+        };
+        let (is, ie, before, after) = self.wrap_insets;
+        let before = if starts { before } else { 0.0 };
+        let after = if end { after } else { 0.0 };
+        let (x, y, w, h) = self.rect(
+            inline - is,
+            block - before,
+            ilen + is + ie,
+            blen + before + after,
+        );
+        (paint_box(st, x, y, w, h, None, None, None), after)
+    }
+
+    /// 表の背景と、`collapse` の列と行の背景（`separate` の分はセルごとに塗ってある）。
+    /// `from`・`to` は欠片の行の始めと終わり。
+    fn backgrounds(
+        &self,
+        behind: &mut Vec<DisplayItem>,
+        table_box: (f32, f32, f32, f32),
+        rounded: bool,
+        rows: &[(usize, f32, f32)],
+        (from, to): (f32, f32),
+    ) {
+        if let Some(color) = self.spec.background {
+            if rounded {
+                behind.extend(rounded_box(table_box, self.spec.radius, Some(color), None));
+            } else {
+                behind.push(color_rect(table_box, color));
+            }
+        }
+        if !self.collapse {
+            return;
+        }
+        let cols = self.widths.len();
+        // 列の集まり・列の背景は、欠片の行の始めから終わりまでの長方形にする。
+        let columns = &self.spec.columns[..self.spec.columns.len().min(cols)];
+        let column_rect = |a: usize, b: usize| {
+            let x = self.col_pos[a];
+            self.rect(x, from, self.col_pos[b] + self.widths[b] - x, to - from)
+        };
+        let mut c = 0;
+        while c < columns.len() {
+            let group = columns[c].group.as_ref();
+            let mut d = c;
+            while d + 1 < columns.len()
+                && columns[d + 1].group.as_ref().map(|g| g.id) == group.map(|g| g.id)
+            {
+                d += 1;
+            }
+            if let Some(color) = group.and_then(|g| g.background) {
+                behind.push(color_rect(column_rect(c, d), color));
+            }
+            c = d + 1;
+        }
+        for (c, column) in columns.iter().enumerate() {
+            if let Some(color) = column.background {
+                behind.push(color_rect(column_rect(c, c), color));
+            }
+        }
+        // 行の集まりと行の背景。列の始めから終わりまでの長方形にする。
+        let span_i = self.col_pos[0];
+        let span_len = self.col_pos[cols - 1] + self.widths[cols - 1] - span_i;
+        let mut k = 0;
+        while k < rows.len() {
+            let group = self.rows[rows[k].0].spec.group.as_ref();
+            let mut j = k;
+            while j + 1 < rows.len()
+                && self.rows[rows[j + 1].0].spec.group.as_ref().map(|g| g.id) == group.map(|g| g.id)
+            {
+                j += 1;
+            }
+            if let Some(color) = group.and_then(|g| g.background) {
+                let rect = self.rect(span_i, rows[k].1, span_len, rows[j].2 - rows[k].1);
+                behind.push(color_rect(rect, color));
+            }
+            k = j + 1;
+        }
+        for &(r, from, to) in rows {
+            if let Some(color) = self.rows[r].spec.background() {
+                behind.push(color_rect(
+                    self.rect(span_i, from, span_len, to - from),
+                    color,
+                ));
+            }
+        }
+    }
+
+    /// `separate` の表の枠。切れ目の側の辺は引かない。`collapse` の指定のまま升の上限を超えた表も
+    /// ここを通る。
+    fn frame_lines(
+        &self,
+        page: &mut Page,
+        table_box: (f32, f32, f32, f32),
+        rounded: bool,
+        starts: bool,
+        end: bool,
+    ) {
+        use table_borders::{AFTER, BEFORE};
+        if self.collapse {
+            return;
+        }
+        let mut edges = self.spec.edges;
+        if !starts {
+            edges[table_borders::physical_side(BEFORE, self.vertical)] = None;
+        }
+        if !end {
+            edges[table_borders::physical_side(AFTER, self.vertical)] = None;
+        }
+        if rounded {
+            page.items
+                .extend(rounded_box(table_box, self.spec.radius, None, Some(edges)));
+        } else {
+            let (x, y, w, h) = table_box;
+            page.items.extend(edges_items(x, y, w, h, edges));
+        }
+    }
+
+    /// `collapse` の線。帯の中央に線を置き、交点の四角は集まる線のうち勝つ 1 本で 1 回だけ
+    /// 塗る。同じ指定で続く区間は 1 本につなぐ（点線・破線の目がそろう）。
+    fn collapsed_lines(
+        &self,
+        page: &mut Page,
+        grid: &table_borders::Grid,
+        rows: &[(usize, f32, f32)],
+    ) {
+        use table_borders::{Contest, Edge, Origin};
+        let cols = self.widths.len();
+        let count = rows.len();
+        let first = rows[0].0;
+        // 欠片の中の k 本目の横の帯（0..=count）の、行を積む向きの始め。
+        let band_at = |k: usize| {
+            if k == 0 {
+                rows[0].1 - self.hband[first]
+            } else {
+                rows[k - 1].2
+            }
+        };
+        let column_band_at = |i: usize| {
+            if i < cols {
+                self.col_pos[i] - self.vband[i]
+            } else {
+                self.col_pos[cols - 1] + self.widths[cols - 1]
+            }
+        };
+        let junction = |i: usize, k: usize| -> Option<Edge> {
+            let j = first + k;
+            let mut contest = Contest::default();
+            if i > 0 {
+                contest.add(grid.horizontal(j, i - 1), Origin::Cell);
+            }
+            if i < cols {
+                contest.add(grid.horizontal(j, i), Origin::Cell);
+            }
+            if k > 0 {
+                contest.add(grid.vertical_line(i, j - 1), Origin::Cell);
+            }
+            if k < count {
+                contest.add(grid.vertical_line(i, j), Origin::Cell);
+            }
+            contest.winner_as_drawn()
+        };
+        // 二重線が曲がるか分かれる交点は、線を通さず、外側と内側の線をつないで描く。
+        // 向きは、列の始め・終わりと行の前・後。
+        let arms = |i: usize, k: usize| {
+            let j = first + k;
+            let has = |e: Option<Edge>| e.is_some_and(|e| e.width > 0.0);
+            [
+                i > 0 && has(grid.horizontal(j, i - 1)),
+                i < cols && has(grid.horizontal(j, i)),
+                k > 0 && has(grid.vertical_line(i, j - 1)),
+                k < count && has(grid.vertical_line(i, j)),
+            ]
+        };
+        let special = |i: usize, k: usize| -> bool {
+            let [start, end, before, after] = arms(i, k);
+            let straight =
+                (start && end && !before && !after) || (before && after && !start && !end);
+            let count = [start, end, before, after]
+                .into_iter()
+                .filter(|a| *a)
+                .count();
+            count >= 2
+                && !straight
+                && junction(i, k).is_some_and(|e| e.style == LineStyle::Double && e.width >= 3.0)
+        };
+        let mut painted = vec![false; (cols + 1) * (count + 1)];
+        let mut draw =
+            |inline: f32, block: f32, ilen: f32, blen: f32, edge: Edge, along_i: bool| {
+                let (x, y, w, h) = self.rect(inline, block, ilen, blen);
+                // 紙の上で横の線は上の辺、縦の線は左の辺の明暗にする。
+                let horizontal = along_i != self.vertical;
+                let side = if horizontal { 0 } else { 3 };
+                let style = edge.style;
+                page.items.extend(
+                    line_parts(
+                        (x, y, w, h),
+                        horizontal,
+                        edge.width,
+                        style,
+                        round_border::shades(style, side, edge.color),
+                        false,
+                    )
+                    .into_iter()
+                    .filter_map(line_item),
+                );
+            };
+        let offset = |band: f32, width: f32| ((band - width) / 2.0).max(0.0).floor();
+        // 列の並ぶ向きの線（行の境）。
+        for k in 0..=count {
+            let j = first + k;
+            let (block, band) = (band_at(k), self.hband[j]);
+            if band <= 0.0 {
+                continue;
+            }
+            // 交点 `c` の四角を、幅 `w` の線が通るときの、列の向きの (始め, 終わり)。
+            let through = |c: usize, w: f32| {
+                let ilen = self.vband[c];
+                let from = column_band_at(c) + offset(ilen, w.min(ilen));
+                (from, from + w.min(ilen))
+            };
+            walk_boundary(
+                cols,
+                |c| grid.horizontal(j, c),
+                |c| (self.col_pos[c], self.col_pos[c] + self.widths[c]),
+                |c, at_end, e| {
+                    let i = c + usize::from(at_end);
+                    let at = k * (cols + 1) + i;
+                    // 次の区間の線が違えば、交点は次の区間に譲る。
+                    let yields = at_end && i < cols && grid.horizontal(j, i) != Some(e);
+                    if yields || painted[at] || special(i, k) || junction(i, k) != Some(e) {
+                        return None;
+                    }
+                    painted[at] = true;
+                    let (from, to) = through(i, e.width);
+                    Some(if at_end { to } else { from })
+                },
+                |from, to, e| {
+                    let at = block + offset(band, e.width);
+                    draw(from, at, to - from, e.width, e, true);
+                },
+            );
+        }
+        // 行を積む向きの線（列の境）。
+        for i in 0..=cols {
+            let (inline, band) = (column_band_at(i), self.vband[i]);
+            if band <= 0.0 {
+                continue;
+            }
+            walk_boundary(
+                count,
+                |k| grid.vertical_line(i, rows[k].0),
+                |k| (rows[k].1, rows[k].2),
+                |k, at_end, e| {
+                    let row = k + usize::from(at_end);
+                    let at = row * (cols + 1) + i;
+                    if painted[at] || special(i, row) || junction(i, row) != Some(e) {
+                        return None;
+                    }
+                    painted[at] = true;
+                    let blen = self.hband[first + row];
+                    let width = e.width.min(blen);
+                    let near = band_at(row) + offset(blen, width);
+                    Some(if at_end { near + width } else { near })
+                },
+                |from, to, e| {
+                    let at = inline + offset(band, e.width);
+                    draw(at, from, e.width, to - from, e, false);
+                },
+            );
+        }
+        // 残りの交点。
+        for k in 0..=count {
+            let j = first + k;
+            for i in 0..=cols {
+                let (ilen, blen) = (self.vband[i], self.hband[j]);
+                if painted[k * (cols + 1) + i] || ilen <= 0.0 || blen <= 0.0 {
+                    continue;
+                }
+                let Some(e) = junction(i, k).filter(|e| e.width > 0.0) else {
+                    continue;
+                };
+                let inline = column_band_at(i) + offset(ilen, e.width.min(ilen));
+                let block = band_at(k) + offset(blen, e.width.min(blen));
+                let (across, down) = (e.width.min(ilen), e.width.min(blen));
+                if !special(i, k) {
+                    let rect = self.rect(inline, block, across, down);
+                    page.items.push(color_rect(rect, e.color));
+                    continue;
+                }
+                // 二重線の交点は 3×3 の升。四隅はいつも塗り、辺の中ほどは、その向きに線が
+                // 出ていないときに塗る（線の通り道を開ける）。
+                let line = (e.width / 3.0).max(1.0);
+                let cut = |len: f32| [(0.0, line), (line, len - line * 2.0), (len - line, line)];
+                let [start, end, before, after] = arms(i, k);
+                for (col, (x, w)) in cut(across).into_iter().enumerate() {
+                    for (row, (y, h)) in cut(down).into_iter().enumerate() {
+                        let paint = match (col, row) {
+                            (1, 1) => false,
+                            (1, 0) => !before,
+                            (1, _) => !after,
+                            (0, 1) => !start,
+                            (_, 1) => !end,
+                            _ => true,
+                        };
+                        if paint && w > 0.0 && h > 0.0 {
+                            let rect = self.rect(inline + x, block + y, w, h);
+                            page.items.push(color_rect(rect, e.color));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 1 本の境を区間の順にたどり、同じ指定で交点まで続く区間を 1 本の線にまとめる。`claim` は
+/// 区間の端（`at_end` は終わりの側）の交点をこの線が塗るときに、交点まで伸ばした端を返す。
+pub(super) fn walk_boundary(
+    len: usize,
+    edge_at: impl Fn(usize) -> Option<table_borders::Edge>,
+    extent: impl Fn(usize) -> (f32, f32),
+    mut claim: impl FnMut(usize, bool, table_borders::Edge) -> Option<f32>,
+    mut line: impl FnMut(f32, f32, table_borders::Edge),
+) {
+    let mut run: Option<(f32, f32, table_borders::Edge)> = None;
+    // 前の区間が、この区間との交点まで線を伸ばした。
+    let mut reached = false;
+    for s in 0..len {
+        let Some(e) = edge_at(s).filter(|e| e.width > 0.0) else {
+            if let Some((from, to, e)) = run.take() {
+                line(from, to, e);
+            }
+            reached = false;
+            continue;
+        };
+        let joined = reached && run.is_some_and(|r| r.2 == e);
+        let (mut from, mut to) = extent(s);
+        if let Some(near) = claim(s, false, e) {
+            from = near;
+        }
+        let far = claim(s, true, e);
+        reached = far.is_some();
+        to = far.unwrap_or(to);
+        match run.as_mut() {
+            Some(r) if joined => r.1 = to,
+            _ => {
+                if let Some((from, to, e)) = run.replace((from, to, e)) {
+                    line(from, to, e);
+                }
+            }
+        }
+    }
+    if let Some((from, to, e)) = run {
+        line(from, to, e);
+    }
+}

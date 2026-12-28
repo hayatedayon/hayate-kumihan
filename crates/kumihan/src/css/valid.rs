@@ -478,6 +478,9 @@ const TEXT_ALIGN: &[&str] = &[
     "justify",
     "justify-all",
     "match-parent",
+    // `th` の既定に使う内の値。
+    // UA のシートだけで使う内の値（th の中央寄せ）。本の CSS に書いても通る。
+    "-internal-center",
 ];
 
 const TEXT_ALIGN_LAST: &[&str] = &[

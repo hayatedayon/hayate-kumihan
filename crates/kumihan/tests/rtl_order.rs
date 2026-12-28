@@ -194,7 +194,7 @@ const ORDERS: &[Order] = &[
     Order {
         book: "rtl-table",
         right: &["ξκκϝϛ|δθα", "abc|123"],
-        now: Some(&["αθδ|ϛϝκκξ", "123|abc"]),
+        now: Some(&["ϛϝκκξ|αθδ", "abc|123"]),
         waits_for: TABLES,
     },
     Order {

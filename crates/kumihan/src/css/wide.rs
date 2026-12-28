@@ -12,7 +12,8 @@
 #![allow(clippy::clone_on_copy)]
 
 use super::{
-    ascii_lower, ComputedStyle, EdgeRules, Hyphens, BORDERS_GIVEN, COLUMN_RULE_GIVEN, OUTLINE_GIVEN,
+    ascii_lower, CellVAlign, ComputedStyle, EdgeRules, Hyphens, BORDERS_GIVEN, COLUMN_RULE_GIVEN,
+    OUTLINE_GIVEN,
 };
 
 /// `bits` の「幅を書いた」の印を `src` から写す。
@@ -89,7 +90,7 @@ table! {
         cp!(d, s; text_indent);
         d.edges.copy_from(s.edges, EdgeRules::INDENT);
     }
-    ["text-align"] true => |d, s| { cp!(d, s; text_align); }
+    ["text-align"] true => |d, s| { cp!(d, s; text_align, text_align_set); }
     ["text-align-last"] true => |d, s| { cp!(d, s; text_align_last); }
     ["text-combine-upright", "-epub-text-combine"] true => |d, s| {
         cp!(d, s; text_combine_upright, text_combine_max_digits);
@@ -151,7 +152,7 @@ table! {
     ["text-decoration-style"] false => |d, s| { cp!(d, s; decoration_style); }
     ["unicode-bidi"] false => |d, s| { cp!(d, s; unicode_bidi); }
     ["text-overflow"] false => |d, s| { cp!(d, s; text_overflow); }
-    ["vertical-align"] false => |d, s| { d.baseline_shift = s.own_shift; d.own_shift = s.own_shift; d.flags.set_box_align(s.box_align()); }
+    ["vertical-align"] false => |d, s| { cp!(d, s; cell_valign); d.baseline_shift = s.own_shift; d.own_shift = s.own_shift; d.flags.set_box_align(s.box_align()); }
     ["initial-letter"] false => |d, s| { cp!(d, s; initial_letter); }
     ["content"] false => |d, s| { cp!(d, s; content); }
     ["counter-reset"] false => |d, s| { cp!(d, s; counter_reset); }
@@ -163,17 +164,17 @@ table! {
     ["margin-right"] false => |d, s| { d.margin_right = s.margin_right; d.margin_pct[1] = s.margin_pct[1]; d.margin_set[1] = s.margin_set[1]; d.margin_auto = (d.margin_auto & !2) | (s.margin_auto & 2); }
     ["margin-bottom"] false => |d, s| { d.margin_bottom = s.margin_bottom; d.margin_pct[2] = s.margin_pct[2]; d.margin_set[2] = s.margin_set[2]; d.margin_auto = (d.margin_auto & !4) | (s.margin_auto & 4); }
     ["margin-left"] false => |d, s| { d.margin_left = s.margin_left; d.margin_pct[3] = s.margin_pct[3]; d.margin_set[3] = s.margin_set[3]; d.margin_auto = (d.margin_auto & !8) | (s.margin_auto & 8); }
-    ["padding"] false => |d, s| { cp!(d, s; padding, padding_sides); }
-    ["padding-top"] false => |d, s| { d.padding_sides[0] = s.padding_sides[0]; }
-    ["padding-right"] false => |d, s| { d.padding_sides[1] = s.padding_sides[1]; }
-    ["padding-bottom"] false => |d, s| { d.padding_sides[2] = s.padding_sides[2]; }
-    ["padding-left"] false => |d, s| { d.padding_sides[3] = s.padding_sides[3]; }
-    ["width"] false => |d, s| { cp!(d, s; width, width_is_percent); }
-    ["height"] false => |d, s| { cp!(d, s; height, height_is_percent); }
-    ["min-width"] false => |d, s| { cp!(d, s; min_width); }
-    ["max-width"] false => |d, s| { cp!(d, s; max_width); }
-    ["min-height"] false => |d, s| { cp!(d, s; min_height); }
-    ["max-height"] false => |d, s| { cp!(d, s; max_height); }
+    ["padding"] false => |d, s| { cp!(d, s; padding, padding_sides); d.padding_set = 0xf; }
+    ["padding-top"] false => |d, s| { d.padding_sides[0] = s.padding_sides[0]; d.padding_set |= 1; }
+    ["padding-right"] false => |d, s| { d.padding_sides[1] = s.padding_sides[1]; d.padding_set |= 2; }
+    ["padding-bottom"] false => |d, s| { d.padding_sides[2] = s.padding_sides[2]; d.padding_set |= 4; }
+    ["padding-left"] false => |d, s| { d.padding_sides[3] = s.padding_sides[3]; d.padding_set |= 8; }
+    ["width"] false => |d, s| { cp!(d, s; width, width_is_percent); d.size_pct[0] = s.size_pct[0]; }
+    ["height"] false => |d, s| { cp!(d, s; height, height_is_percent); d.size_pct[1] = s.size_pct[1]; }
+    ["min-width"] false => |d, s| { cp!(d, s; min_width); d.size_pct[4] = s.size_pct[4]; }
+    ["max-width"] false => |d, s| { cp!(d, s; max_width); d.size_pct[2] = s.size_pct[2]; }
+    ["min-height"] false => |d, s| { cp!(d, s; min_height); d.size_pct[5] = s.size_pct[5]; }
+    ["max-height"] false => |d, s| { cp!(d, s; max_height); d.size_pct[3] = s.size_pct[3]; }
     ["box-sizing"] false => |d, s| { cp!(d, s; box_sizing); }
     ["overflow"] false => |d, s| { cp!(d, s; overflow_x, overflow_y); }
     ["overflow-x"] false => |d, s| { cp!(d, s; overflow_x); }
@@ -302,6 +303,10 @@ pub(super) fn apply(
     // `initial` と書いた本は `manual` と言っている。
     if kw == Wide::Initial && matches!(prop, "hyphens" | "-epub-hyphens" | "-webkit-hyphens") {
         style.hyphens = Some(Hyphens::Manual);
+    }
+    // `vertical-align` の表の欄の「指定なし」も CSS の初期値ではない（行と行の集まりに従う）。
+    if matches!(kw, Wide::Initial | Wide::Unset) && prop == "vertical-align" {
+        style.cell_valign = CellVAlign::Baseline;
     }
     true
 }

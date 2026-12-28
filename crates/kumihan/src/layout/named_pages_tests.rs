@@ -436,3 +436,47 @@ fn a_blank_page_at_the_start_is_skipped_by_position_and_blank_pages_do_not_pile_
     assert!(pages.len() <= 3, "{}", pages.len());
     assert_eq!(glyph_count(pages.last().unwrap()), 1);
 }
+
+/// 100 行の表。1 行は 1 字の行。
+fn long_table() -> String {
+    format!("<table>{}</table>", "<tr><td>あ</td></tr>".repeat(100))
+}
+
+#[test]
+fn a_table_that_goes_over_pages_fits_each_page() {
+    let pages = laid(
+        "@page :left { margin-bottom: 500px }",
+        &long_table(),
+        Some(PageSide::Right),
+    );
+    assert!(pages.len() > 2, "{}", pages.len());
+    assert_ne!(rects(&pages)[0], rects(&pages)[1]);
+    assert_inside(&pages);
+}
+
+#[test]
+fn a_table_stops_at_the_page_and_item_limits() {
+    let body = format!("{}<p>ん</p>", long_table());
+    let lay = |builder: crate::EngineBuilder| {
+        let (book, _, mut settings) = book_and_engine("", &body);
+        let mut engine = builder.build();
+        settings.font_family = engine
+            .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))
+            .unwrap()
+            .families[0]
+            .clone();
+        pages(book, &engine, &settings)
+    };
+    let full = lay(Engine::builder().system_fonts(false)).len();
+    for builder in [
+        Engine::builder().system_fonts(false).max_pages(2),
+        Engine::builder().system_fonts(false).max_display_items(30),
+    ] {
+        let cut = lay(builder);
+        assert!(cut.len() <= 2 && cut.len() < full, "{} {full}", cut.len());
+        assert!(!cut
+            .iter()
+            .flat_map(|p| &p.items)
+            .any(|i| matches!(i, DisplayItem::Glyph(g) if g.ch == 'ん')));
+    }
+}

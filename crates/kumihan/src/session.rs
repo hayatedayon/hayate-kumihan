@@ -1814,6 +1814,16 @@ impl BookSession {
                         .base_left_out
                         .then(|| base_left_out_warning(chapter_index)),
                 )
+                .chain(
+                    outcome
+                        .table_over_slots
+                        .then(|| table_slots_warning(chapter_index)),
+                )
+                .chain(
+                    outcome
+                        .table_over_columns
+                        .then(|| table_columns_warning(chapter_index)),
+                )
                 .chain(resource)
                 .chain(glyphs_warning(chapter_index, &outcome.missing_chars))
                 .chain(image_warnings(chapter_index, &outcome.unreadable_images))
@@ -2490,6 +2500,30 @@ fn counter_names_warning(chapter_index: usize) -> LayoutWarning {
         message: format!(
             "chapter {chapter_index} uses more counter names than are kept: \
              the ones past the limit are not made and read as 0"
+        ),
+    }
+}
+
+fn table_slots_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::TableSlots),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index}: a table has more than {} grid slots: its borders are \
+             drawn cell by cell and cells may overlap",
+            layout::MAX_TABLE_SLOTS
+        ),
+    }
+}
+
+fn table_columns_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::TableColumns),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index}: a table row has more than {} columns: the cells past \
+             them go on in another row",
+            crate::html::MAX_COLUMNS
         ),
     }
 }

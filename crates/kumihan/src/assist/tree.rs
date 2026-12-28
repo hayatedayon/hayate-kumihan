@@ -2633,7 +2633,10 @@ fn lay_out_tables(tree: &mut A11yTree) {
                     .collect()
             })
             .collect();
-        let grid = place_in_grid(spans.iter().map(|row| row.iter().copied()));
+        let grid = place_in_grid(
+            spans.iter().map(|row| row.iter().copied()),
+            crate::layout::MAX_TABLE_SLOTS,
+        );
         let row_count = rows.len() as u32;
         let cells: Vec<u32> = rows.into_iter().flatten().collect();
         let mut placed: Vec<CellData> = grid
@@ -3899,6 +3902,7 @@ mod tests {
             "<table><thead><tr><th>h</th></tr></thead><tfoot><tr><td>f</td></tr></tfoot>\
              <tbody><tr><td>b</td></tr></tbody></table>",
             "<table><tr>x<td>a</td></tr></table>",
+            "<table><tr><td>a</td></tr></table><table><tr><td>b</td><td>c</td></tr></table>",
             "<table><tr></tr><tr><td>a</td></tr><tr/><tr><td>b</td></tr></table>",
             "<table><tr><td/><td>a</td></tr><tr><td></td><td></td></tr></table>",
             "<table><caption>c</caption><tr><td>a</td></tr></table>",

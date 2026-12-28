@@ -13,6 +13,8 @@ pub(crate) struct AttrData {
     pub(super) attr_namespaces: Vec<(String, String)>,
     /// 属性の名前と値。同じ名前（と短い値）は、章の中で 1 つの確保を共有する。
     pub(super) attrs: Box<[(Tag, Tag)]>,
+    /// 表の列の要素（`table` の子の `colgroup`・`col`、`colgroup` の子の `col`）。組みが読む。
+    pub(super) columns: Vec<ElemRef>,
 }
 
 /// 要素の開きタグ自身から取る、まれな欄（`style`・`epub:type`・リンク先）。
@@ -104,7 +106,36 @@ pub(super) struct TreeNode {
     is_empty: bool,
 }
 
+/// 1 つの表、1 つの `colgroup` から読む列の要素の数の上限。
+pub(crate) const MAX_COLUMNS: usize = 1000;
+
 impl ElemTree {
+    /// 列の要素 1 つ。スタイルを解くのに要る欄（`class`・`id`・`style`・属性）を持つ。
+    fn column_elem(&self, n: u32) -> ElemRef {
+        let node = &self.nodes[n as usize];
+        let mut out = ElemRef {
+            tag: node.tag.clone(),
+            depth: node.depth,
+            sibling_index: node.pos + 1,
+            sibling_count: node.sib_count,
+            type_index: node.type_index,
+            type_count: node.type_count,
+            is_empty: node.is_empty,
+            attr_data: node.attr_data.clone(),
+            colspan: 1,
+            rowspan: 1,
+            ..ElemRef::default()
+        };
+        let class = out.attr("class").map(Tag::from);
+        let id = out.attr("id").map(Tag::from);
+        let own = OwnData {
+            style: out.attr("style").map(str::to_string),
+            ..OwnData::default()
+        };
+        out.set_own(class, id, own, 1, 1);
+        out
+    }
+
     fn siblings(&self, n: u32) -> &[u32] {
         let (start, len) = match self.nodes[n as usize].parent {
             NO_NODE => self.roots,
@@ -702,6 +733,7 @@ pub(super) fn element_tree(
                     .iter()
                     .map(|(k, v)| (interner.tag(k), interner.tag(v)))
                     .collect(),
+                columns: Vec::new(),
             });
             if attrs.is_empty() && data.attr_namespaces.is_empty() {
                 bare = Some(Arc::clone(&data));
@@ -826,6 +858,27 @@ pub(super) fn element_tree(
             tree.following_into(i as u32, &mut scratch);
             tree.nodes[i].desc_len = desc;
             tree.nodes[i].fol_len = scratch.len() as u8;
+        }
+    }
+    // 列の要素は子のほうから作る（`colgroup` の中の `col` を先に）。
+    for i in (0..n).rev() {
+        let tag = tree.nodes[i].tag.as_str();
+        if !matches!(tag, "table" | "colgroup") {
+            continue;
+        }
+        let columns: Vec<ElemRef> = tree
+            .kids_of(i as u32)
+            .iter()
+            .filter(|&&k| {
+                let child = tree.nodes[k as usize].tag.as_str();
+                child == "col" || (tag == "table" && child == "colgroup")
+            })
+            .take(MAX_COLUMNS)
+            .map(|&k| tree.column_elem(k))
+            .collect();
+        if !columns.is_empty() {
+            let data = tree.nodes[i].attr_data.get_or_insert_with(Default::default);
+            Arc::make_mut(data).columns = columns;
         }
     }
     Arc::new(tree)

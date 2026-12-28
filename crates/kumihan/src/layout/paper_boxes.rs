@@ -71,7 +71,7 @@ fn is_decorated(st: &ComputedStyle) -> bool {
     st.background_color.is_some_and(|c| c[3] > 0)
         || st.background_gradient.is_some()
         || st.background_image.is_some()
-        || line_border(st).is_some()
+        || (st.border_width > 0.0 && st.border_widths.iter().any(|width| *width > 0.0))
         || st.border_image_gradient.is_some()
         || st.border_image_source.is_some()
         || st.outline_width > 0.0
@@ -169,6 +169,7 @@ pub(super) fn paper_box(
         ancestors,
         flow,
         stack: super::stack_of(chain, rows, refs, depth),
+        row: None,
     })
 }
 
@@ -180,7 +181,6 @@ pub(super) fn box_segment(chapter: usize, mark: OutOfFlow) -> Segment {
         align: TextAlign::Start,
         chapter,
         background: None,
-        border: None,
         table_row: false,
         table_start: false,
         clear: Clear::None,

@@ -510,13 +510,13 @@ page vertical=false 1652388218c97065
 1. ϛνζϛ
 2. αϙβτ
 == rtl-table 360
-page vertical=false aa7a563d4c704a99
-αθδ|ϛϝκκξ
-123|abc
+page vertical=false 7d0d50ee0313c1b4
+ϛϝκκξ|αθδ
+abc|123
 == rtl-table 180
-page vertical=false aa7a563d4c704a99
-αθδ|ϛϝκκξ
-123|abc
+page vertical=false df087036537d062c
+ϛϝκκξ|αθδ
+abc|123
 == rtl-breaks 360
 page vertical=false dbce8453beb4006a
 ϛνζξ cba

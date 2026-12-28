@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 mod read;
 mod rotate;
+mod table_hints;
 mod valid;
 mod wide;
 
@@ -1632,6 +1633,18 @@ impl EdgeRules {
     }
 }
 
+/// 表のセルの中身の、行を積む向きの寄せ。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CellVAlign {
+    /// 指定が無い。表を組むときに、行、行の集まりの順で決め、どれにも無ければ中央。
+    #[default]
+    Unset,
+    Baseline,
+    Top,
+    Middle,
+    Bottom,
+}
+
 /// Fully resolved style for one element in context.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -1677,19 +1690,26 @@ pub struct ComputedStyle {
     pub margin_left: f32,
     pub margin_right: f32,
     /// 辺ごと（上・右・下・左）の、`margin` が `%` で書かれていたときの値（`1.5%` なら 1.5）。
+    /// `%` でない値は `NOT_PERCENT`（負の無限大）、`auto` は `AUTO_MARGIN`（正の無限大）の印。
     /// `margin_*` の px は `%` を字の大きさに対して解くので、行の長さに対する割合が要る
     /// 文字のブロックの float の余白は、ここから決める。公開しない。
-    pub(crate) margin_pct: [Option<f32>; 4],
+    pub(crate) margin_pct: [f32; 4],
     /// 辺ごとに、`margin` が書かれていたか（`0` と書かれたのと、書かれていないのを分ける）。公開しない。
     pub(crate) margin_set: [bool; 4],
     /// 辺ごとに `margin` が `auto` か（1・2・4・8 が上・右・下・左）。塊の画像の寄せに使う。公開しない。
     pub(crate) margin_auto: u8,
+    /// 余白（`padding`）を書いた辺のビット（上・右・下・左の順）。表のセルの、書いていない辺の余白は
+    /// 字の大きさから決める。
+    pub(crate) padding_set: u8,
     /// `ruby-position: under`: reading on the left in vertical
     /// writing, below the base in horizontal (Aozora left ruby).
     pub ruby_under: bool,
     /// `line-height`. `None` is `normal` or unset.
     pub line_height: Option<LineHeight>,
     pub text_align: TextAlign,
+    /// `text-align` が初期値でない（`start` でない値を書いた所がある）。`th` の既定の中央寄せは、
+    /// 親が初期値のときだけ（HTML の決まり）。
+    pub(crate) text_align_set: bool,
     pub text_combine_upright: bool,
     /// `text-combine-upright: digits N` の N（2〜4）。`Some` のときは、半角の数字だけで
     /// N 桁以下の文字列だけを縦中横にする。`all`・`horizontal` では `None`（全部を組む）。
@@ -1703,6 +1723,12 @@ pub struct ComputedStyle {
     /// `width`・`height` が割合の指定か。紙のページの `auto`・`scroll` の箱は、割合の大きさを使わない。
     pub(crate) width_is_percent: bool,
     pub(crate) height_is_percent: bool,
+    /// `width`・`height`・`max-width`・`max-height`・`min-width`・`min-height` を `%` で書いた値の
+    /// 100 倍（書いていなければ 0）。上の px は `%` をページに対して解くので、表は使う所で解ける
+    /// ようにこちらを読む。型を小さく保つための詰め方で、655.35% で切る。
+    /// 論理の名前（`inline-size` など）は、px と同じく、宣言を読んだ時点の `writing-mode` で
+    /// 向きを決める。
+    pub(crate) size_pct: [u16; 6],
     /// `min-width` / `max-width` in px (table cell sizing).
     pub min_width: Option<f32>,
     pub max_width: Option<f32>,
@@ -1746,6 +1772,8 @@ pub struct ComputedStyle {
     /// この要素の `vertical-align` だけが決めたずれ（字の大きさに対する比）。継がない。`baseline_shift` は、
     /// 行内の祖先のずれを足した後の値になる。
     pub(crate) own_shift: f32,
+    /// 表のセルと行の `vertical-align`（`super`・`sub` は `baseline_shift`）。
+    pub(crate) cell_valign: CellVAlign,
     /// `list-style-type` value as written, lowercased.
     pub list_style_type: Option<String>,
     /// `page-break-before/after: always` / `break-*: page`.
@@ -1989,12 +2017,15 @@ impl Default for ComputedStyle {
             margin_bottom: 0.0,
             margin_left: 0.0,
             margin_right: 0.0,
-            margin_pct: [None; 4],
+            margin_pct: [NOT_PERCENT; 4],
+            size_pct: [0; 6],
             margin_set: [false; 4],
             margin_auto: 0,
+            padding_set: 0,
             ruby_under: false,
             line_height: None,
             text_align: TextAlign::Justify,
+            text_align_set: false,
             text_combine_upright: false,
             text_combine_max_digits: None,
             text_emphasis: false,
@@ -2025,6 +2056,7 @@ impl Default for ComputedStyle {
             keep_all: false,
             baseline_shift: 0.0,
             own_shift: 0.0,
+            cell_valign: CellVAlign::Unset,
             list_style_type: None,
             page_break_before: false,
             page_break_after: false,
@@ -2095,6 +2127,7 @@ impl Default for ComputedStyle {
             clip_path: None,
             mask_image: None,
             mask_gradient: None,
+            // 宣言の無い辺は負の 0（値は 0 と同じ）。表のセルは、この辺に既定の余白を取る。
             padding_sides: [0.0; 4],
             border_widths: [0.0; 4],
             border_colors: [None; 4],
@@ -2238,6 +2271,7 @@ b, strong { font-weight: bold; }
 i, em { font-style: italic; }
 a { color: #0645ad; }
 ruby rt { font-size: 50%; }
+table { border-spacing: 2px; box-sizing: border-box; }
 u, ins { text-decoration: underline; }
 s, del, strike { text-decoration: line-through; }
 table { display: table; }
@@ -2249,7 +2283,7 @@ td, th { display: table-cell; }
 caption { display: table-caption; }
 col { display: table-column; }
 colgroup { display: table-column-group; }
-th { font-weight: bold; }
+th { font-weight: bold; text-align: -internal-center; }
 small { font-size: 0.8em; }
 center { text-align: center; }
 img { display: inline; }
@@ -3580,6 +3614,21 @@ impl StyleSheet {
             user.collect_rules(path, parent, ctx, pseudo, &user.namespaces, &mut matched);
         }
         if pseudo.is_none() {
+            // HTML の表の属性は、本の規則より弱い作者の宣言。
+            for (i, (prop, value)) in table_hints::table_hints(path).into_iter().enumerate() {
+                let light_dark = has_light_dark(&value);
+                matched.push((
+                    tier::BOOK,
+                    i64::MIN,
+                    (0, 0, 0),
+                    0,
+                    i,
+                    Cow::Borrowed(prop),
+                    Cow::Owned(value),
+                    light_dark,
+                    read::Read::Later,
+                ));
+            }
             if let Some(inline) = path.last().and_then(|e| e.style()) {
                 for (i, (prop, value, important)) in parse_decls(inline).into_iter().enumerate() {
                     let tier = if important {
@@ -4163,6 +4212,7 @@ impl StyleSheet {
             if prop == "margin" || prop.starts_with("margin-") {
                 note_margin_spec(&mut style, prop, v, em, ctx);
             }
+            note_size_spec(&mut style, prop, v);
             apply_read(&mut style, prop, v, env, read);
             // UA が要素に字体を指定したら（`code`・`pre` の等幅）、継いだ利用者の指定より先にする。
             // 同じ要素への利用者の宣言は段が後なので、この後で控え直す。
@@ -4713,6 +4763,7 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         text_indent: parent.text_indent,
         line_height: parent.line_height,
         text_align: parent.text_align,
+        text_align_set: parent.text_align_set,
         text_emphasis: parent.text_emphasis,
         emphasis_mark: parent.emphasis_mark.clone(),
         emphasis_color: parent.emphasis_color,
@@ -5303,10 +5354,19 @@ fn apply_text_layout_declaration(
             // `justify-all` は、最後の行も両端揃えにする。
             style.text_align_last =
                 (v.eq_ignore_ascii_case("justify-all")).then_some(TextAlign::Justify);
+            let inherited_set = style.text_align_set;
+            style.text_align_set = match &*ascii_lower(v) {
+                "start" => false,
+                "-internal-center" => true,
+                _ => true,
+            };
             style.text_align = match &*ascii_lower(v) {
                 "center" => TextAlign::Center,
                 "right" | "end" => TextAlign::End,
                 "justify" | "justify-all" => TextAlign::Justify,
+                // `th` の既定（`UA_CSS`）。親の値が初期値でなければ、親の値のままにする。
+                "-internal-center" if inherited_set => style.text_align,
+                "-internal-center" => TextAlign::Center,
                 _ => TextAlign::Start,
             };
         }
@@ -5393,6 +5453,12 @@ fn apply_text_layout_declaration(
                 "bottom" => BoxAlign::Bottom,
                 _ => BoxAlign::Baseline,
             });
+            style.cell_valign = match &*v {
+                "top" => CellVAlign::Top,
+                "middle" => CellVAlign::Middle,
+                "bottom" => CellVAlign::Bottom,
+                _ => CellVAlign::Baseline,
+            };
             style.baseline_shift = match &*v {
                 "super" => 0.35,
                 "sub" => -0.2,
@@ -6006,6 +6072,9 @@ fn apply_box_model_declaration(
                 4.. => [vals[0], vals[1], vals[2], vals[3]],
                 _ => style.padding_sides,
             };
+            if !vals.is_empty() {
+                style.padding_set = 0xf;
+            }
             style.padding = style.padding_sides[0];
         }
         "min-height" => style.min_height = parse_box_length(v, em, ctx, ctx.page_height),
@@ -6013,22 +6082,26 @@ fn apply_box_model_declaration(
         "padding-top" => {
             if let Some(px) = parse_length(v, em, ctx) {
                 style.padding_sides[0] = px.max(0.0);
+                style.padding_set |= 1;
                 style.padding = style.padding_sides[0];
             }
         }
         "padding-right" => {
             if let Some(px) = parse_length(v, em, ctx) {
                 style.padding_sides[1] = px.max(0.0);
+                style.padding_set |= 2;
             }
         }
         "padding-bottom" => {
             if let Some(px) = parse_length(v, em, ctx) {
                 style.padding_sides[2] = px.max(0.0);
+                style.padding_set |= 4;
             }
         }
         "padding-left" => {
             if let Some(px) = parse_length(v, em, ctx) {
                 style.padding_sides[3] = px.max(0.0);
+                style.padding_set |= 8;
             }
         }
         "box-sizing" => style.box_sizing = BoxSizing::parse(&v.to_ascii_lowercase()),
@@ -10839,10 +10912,36 @@ fn parse_length_or_auto(v: &str, em: f32, ctx: &ResolveContext) -> Option<f32> {
     }
 }
 
+/// `%` で書いていない辺の `margin_pct`（値の型を小さくするための印）。
+pub(crate) const NOT_PERCENT: f32 = f32::NEG_INFINITY;
+
 /// `10%` のように、`%` だけの長さの値（単位が `%` の 1 つの数）。
 fn pure_percent(v: &str) -> Option<f32> {
     let n: f32 = v.trim().strip_suffix('%')?.trim().parse().ok()?;
     n.is_finite().then_some(n)
+}
+
+/// 大きさの宣言の `%` を控える。
+fn note_size_spec(style: &mut ComputedStyle, prop: &str, v: &str) {
+    let vertical = is_vertical_mode(style.writing_mode);
+    let at = |inline: bool| usize::from(inline == vertical);
+    let slot = match prop {
+        "width" => 0,
+        "height" => 1,
+        "max-width" => 2,
+        "max-height" => 3,
+        "inline-size" => at(true),
+        "block-size" => at(false),
+        "max-inline-size" => 2 + at(true),
+        "max-block-size" => 2 + at(false),
+        "min-width" => 4,
+        "min-height" => 5,
+        "min-inline-size" => 4 + at(true),
+        "min-block-size" => 4 + at(false),
+        _ => return,
+    };
+    // 655.35% より大きい値は、そこで切る（`as` は範囲に収める）。
+    style.size_pct[slot] = pure_percent(v).map_or(0, |p| (p * 100.0).round() as u16);
 }
 
 /// `margin` の宣言を、辺ごとの「書かれたか」と「`%` の値」に控える。`margin_*` の px は、`%` を
@@ -10856,7 +10955,7 @@ fn note_margin_spec(style: &mut ComputedStyle, prop: &str, v: &str, em: f32, ctx
         for &i in sides {
             style.margin_auto = (style.margin_auto & !(1 << i)) | (u8::from(auto(token)) << i);
             style.margin_set[i] = true;
-            style.margin_pct[i] = pure_percent(token);
+            style.margin_pct[i] = pure_percent(token).unwrap_or(NOT_PERCENT);
         }
     };
     match prop {

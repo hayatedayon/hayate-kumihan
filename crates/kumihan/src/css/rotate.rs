@@ -276,6 +276,11 @@ pub(super) fn rotate(style: &mut ComputedStyle, from: Flow, to: Flow, keep_size:
     ] = margin;
     turn(&mut style.margin_pct, source);
     turn(&mut style.margin_set, source);
+    let set = style.padding_set;
+    style.padding_set = source
+        .into_iter()
+        .enumerate()
+        .fold(0, |bits, (side, from)| bits | (((set >> from) & 1) << side));
     let mut auto = [0, 1, 2, 3].map(|i| style.margin_auto & (1 << i) != 0);
     turn(&mut auto, source);
     style.margin_auto = (0..4).fold(0, |bits, i| bits | (u8::from(auto[i]) << i));

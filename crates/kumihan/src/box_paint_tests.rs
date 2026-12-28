@@ -521,19 +521,24 @@ fn table_cell_borders_keep_the_line_style() {
     // 枠を重ねる指定でも、同じ種類で引く。
     let collapse = "table { border-collapse: collapse }";
     assert!(count(&format!("{collapse} td {{ border: 1px dashed }}")) > solid);
-    assert_eq!(count(&format!("{collapse} td {{ border: 3px double }}")), 8);
+    // 重ねる枠の角は、外側と内側の線がつながるように 6 つの升で塗る。
+    assert_eq!(
+        count(&format!("{collapse} td {{ border: 3px double }}")),
+        8 + 4 * 6
+    );
 }
 
-/// 表のセルの枠の色は、線のある最初の辺のもの。
+/// 表のセルの枠の色は、辺ごと。色を書かない辺は文字の色。
 #[test]
-fn table_cell_borders_take_the_first_drawn_sides_color() {
+fn table_cell_borders_take_each_sides_color() {
     let body = "<table><tr><td>ab</td></tr></table>";
     let css = "td { border: 1px solid #999; border-bottom: 2px solid }";
     let drawn = rects(css, body);
     assert_eq!(drawn.len(), 4);
-    assert!(drawn
+    let grey = drawn
         .iter()
-        .all(|r| <[u8; 4]>::from(r.color) == [0x99, 0x99, 0x99, 255]));
+        .filter(|r| <[u8; 4]>::from(r.color) == [0x99, 0x99, 0x99, 255]);
+    assert_eq!(grey.count(), 3);
 }
 
 /// `outline` も角の丸みに沿う。

@@ -1,0 +1,1271 @@
+//! 表の組み方（セルの揃え）のテスト。
+
+use crate::book::{BookParts, ChapterPart};
+use crate::display::{DisplayItem, Page};
+use crate::{Engine, LayoutSettings};
+
+fn page(css: &str, body: &str, vertical: bool) -> Page {
+    let book = BookParts {
+        chapters: vec![ChapterPart {
+            href: "c.xhtml".to_string(),
+            xhtml: format!("<html><body>{body}</body></html>"),
+            linear: true,
+            ..Default::default()
+        }],
+        css: css.to_string(),
+        vertical,
+        ..Default::default()
+    }
+    .into_book();
+    let settings = LayoutSettings {
+        page_width: 600.0,
+        page_height: 800.0,
+        margin: Some(40.0),
+        font_size: 20.0,
+        ..LayoutSettings::default()
+    };
+    let mut session = Engine::new().session(book).unwrap();
+    session.layout(&settings).unwrap().pages.remove(0)
+}
+
+/// 行の向きに測った字の位置。
+fn inline_pos(page: &Page, ch: char, vertical: bool) -> f32 {
+    let g = page
+        .items
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::Glyph(g) if g.ch == ch => Some(g),
+            _ => None,
+        })
+        .unwrap();
+    if vertical {
+        g.y
+    } else {
+        g.x
+    }
+}
+
+/// 1 行目が列の幅を決め、2 行目の `x` の位置を返す。
+fn second_row_x(css: &str, second: &str, vertical: bool) -> f32 {
+    let body = format!("<table><tr><td>あいうえおかきくけこ</td></tr>{second}</table>");
+    inline_pos(&page(css, &body, vertical), 'x', vertical)
+}
+
+#[test]
+fn cells_follow_text_align() {
+    for vertical in [false, true] {
+        let x = |css: &str, row: &str| second_row_x(css, row, vertical);
+        let start = x("", "<tr><td>x</td></tr>");
+        let center = x("td { text-align: center }", "<tr><td>x</td></tr>");
+        let end = x("td { text-align: right }", "<tr><td>x</td></tr>");
+        assert!(center > start + 50.0, "{vertical}: {start} {center}");
+        assert!(end > center + 50.0, "{vertical}: {center} {end}");
+        // 表や行の指定は継ぐ。
+        let inherited = x("tr { text-align: center }", "<tr><td>x</td></tr>");
+        assert_eq!(inherited, center, "{vertical}");
+    }
+}
+
+#[test]
+fn header_cells_are_centered_unless_an_alignment_is_inherited_or_declared() {
+    for vertical in [false, true] {
+        let x = |css: &str, row: &str| second_row_x(css, row, vertical);
+        let th = "<tr><th>x</th></tr>";
+        let center = x("th, td { text-align: center; font-weight: bold }", th);
+        assert_eq!(x("", th), center, "{vertical}");
+        let start = x("th { text-align: start }", th);
+        assert!(start < center - 50.0, "{vertical}: {start} {center}");
+        let end = x("tr { text-align: right }", th);
+        assert!(end > center + 50.0, "{vertical}: {center} {end}");
+    }
+}
+
+const RED: [u8; 4] = [255, 0, 0, 255];
+const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+/// `color` で塗った四角の (x, y, 幅, 高さ)。
+fn rects(page: &Page, color: [u8; 4]) -> Vec<(f32, f32, f32, f32)> {
+    page.items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Rect(r) if <[u8; 4]>::from(r.color) == color => {
+                Some((r.rect.x, r.rect.y, r.rect.width, r.rect.height))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// 塗った四角が、横に長い線か縦に長い線か。
+fn lines(page: &Page, color: [u8; 4]) -> (usize, usize) {
+    let all = rects(page, color);
+    let across = all.iter().filter(|r| r.2 > r.3).count();
+    (across, all.len() - across)
+}
+
+const TWO_BY_TWO: &str =
+    "<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>";
+/// 列の幅が中身で決まる（字の 2 個分の下限より長い）表。
+const LONG_CELLS: &str = "<table><tr><td>aあああ</td><td>bいいい</td></tr></table>";
+
+#[test]
+fn a_bottom_border_draws_only_the_bottom() {
+    for css in [
+        "td { border-bottom: 2px solid #f00 }",
+        "table { border-collapse: collapse } td { border-bottom: 2px solid #f00 }",
+    ] {
+        let page = page(css, TWO_BY_TWO, false);
+        let (across, down) = lines(&page, RED);
+        assert!(across >= 2 && down == 0, "{css}: {across} {down}");
+    }
+}
+
+#[test]
+fn row_borders_apply_only_when_collapsed() {
+    let css = "tr { border-bottom: 2px solid #f00 }";
+    assert_eq!(rects(&page(css, TWO_BY_TWO, false), RED), []);
+    let collapsed = format!("table {{ border-collapse: collapse }} {css}");
+    let (across, down) = lines(&page(&collapsed, TWO_BY_TWO, false), RED);
+    assert!(across >= 1 && down == 0, "{across} {down}");
+}
+
+#[test]
+fn table_borders_surround_the_table_not_the_cells() {
+    let page = page("table { border-top: 2px solid #f00 }", TWO_BY_TWO, false);
+    assert_eq!(lines(&page, RED), (1, 0));
+}
+
+#[test]
+fn collapsed_neighbours_share_one_line() {
+    let page = page(
+        "table { border-collapse: collapse } td { border: 2px solid #f00 }",
+        TWO_BY_TWO,
+        false,
+    );
+    // 横の 3 本は端から端まで 1 本。縦の 3 本は、行ごとに 1 本。
+    assert_eq!(lines(&page, RED), (3, 6));
+}
+
+#[test]
+fn the_wider_border_wins_the_shared_line() {
+    let page = page(
+        "table { border-collapse: collapse } td { border: 1px solid #f00 } .w { border: 4px solid #00f }",
+        "<table><tr><td>a</td><td class=\"w\">b</td></tr></table>",
+        false,
+    );
+    let shared: Vec<_> = rects(&page, BLUE)
+        .into_iter()
+        .filter(|r| r.3 > r.2)
+        .collect();
+    assert_eq!(shared.len(), 2, "{shared:?}");
+    assert_eq!(lines(&page, RED).1, 1);
+}
+
+#[test]
+fn borders_take_room_around_the_text() {
+    for vertical in [false, true] {
+        for collapse in ["separate", "collapse"] {
+            let at = |width: u32| {
+                let css = format!(
+                    "table {{ border-collapse: {collapse} }} td {{ border: {width}px solid #f00 }}"
+                );
+                let p = page(&css, LONG_CELLS, vertical);
+                (inline_pos(&p, 'a', vertical), inline_pos(&p, 'b', vertical))
+            };
+            let (a1, b1) = at(1);
+            let (a9, b9) = at(9);
+            assert!(
+                (a9 - a1 - 8.0).abs() < 0.5,
+                "{vertical} {collapse}: {a1} {a9}"
+            );
+            let grown = if collapse == "collapse" { 16.0 } else { 24.0 };
+            assert!(
+                (b9 - b1 - grown).abs() < 0.5,
+                "{vertical} {collapse}: {b1} {b9}"
+            );
+        }
+    }
+}
+
+#[test]
+fn adjacent_tables_are_two_tables() {
+    let css = "table { border: 2px solid #f00 }";
+    let body =
+        "<table><tr><td>a</td></tr></table><table><tr><td>bbbbbbbbbbbbbbbbbbbb</td></tr></table>";
+    let tops: Vec<_> = rects(&page(css, body, false), RED)
+        .into_iter()
+        .filter(|r| r.2 > r.3)
+        .collect();
+    assert_eq!(tops.len(), 4, "{tops:?}");
+    assert!(tops[0].2 < tops[2].2, "{tops:?}");
+}
+
+/// 行の指定は、行がセルの中の段落で始まっても、その行に付く。隣の表の行には付かない。
+#[test]
+fn a_row_that_begins_with_a_paragraph_keeps_its_own_style() {
+    for vertical in [false, true] {
+        let page = page(
+            "p{margin:0}",
+            "<table><tr style=\"background:#ff0000\"><td><p>a</p></td></tr></table>\
+             <table><tr style=\"background:#0000ff\"><td><p>b</p></td></tr></table>",
+            vertical,
+        );
+        assert_eq!(rects(&page, [255, 0, 0, 255]).len(), 1);
+        assert_eq!(rects(&page, [0, 0, 255, 255]).len(), 1);
+    }
+}
+
+#[test]
+fn a_wrapper_border_surrounds_the_table_once() {
+    let css = "div { border: 2px solid #f00 }";
+    let body = format!("<div>{TWO_BY_TWO}</div>");
+    assert_eq!(lines(&page(css, &body, false), RED), (2, 2));
+}
+
+#[test]
+fn spans_longer_than_the_table_stop_at_the_last_row() {
+    let page = page(
+        "table { border-collapse: collapse } td { border: 1px solid #f00 }",
+        "<table><tr><td rowspan=\"9\">a</td><td>b</td></tr><tr><td colspan=\"9\">c</td></tr></table>",
+        false,
+    );
+    assert!(!rects(&page, RED).is_empty());
+}
+
+#[test]
+fn a_declared_zero_padding_is_kept() {
+    let at = |css: &str| inline_pos(&page(css, LONG_CELLS, false), 'a', false);
+    let default = at("");
+    assert!(default - at("td { padding: 0 }") > 3.0);
+    assert!(default - at("td { padding-left: 0 }") > 3.0);
+    assert_eq!(at("td { padding-top: 0 }"), default);
+}
+
+/// 3 列の表。列の指定は `cols` に書く。
+fn with_columns(cols: &str) -> String {
+    format!("<table>{cols}<tr><td>a</td><td>b</td><td>c</td></tr></table>")
+}
+
+#[test]
+fn column_borders_apply_only_when_collapsed() {
+    let body = with_columns("<col/><col class=\"k\"/><col/>");
+    let css = ".k { border-left: 2px solid #f00; border-bottom: 2px solid #f00 }";
+    assert_eq!(rects(&page(css, &body, false), RED), []);
+    let collapsed = format!("table {{ border-collapse: collapse }} {css}");
+    assert_eq!(lines(&page(&collapsed, &body, false), RED), (1, 1));
+}
+
+#[test]
+fn a_column_span_covers_that_many_columns() {
+    let css = "table { border-collapse: collapse } .k { border-left: 2px solid #f00 }";
+    let line = |cols: &str| rects(&page(css, &with_columns(cols), false), RED)[0].0;
+    let second = line("<col/><col class=\"k\"/>");
+    let third = line("<col span=\"2\"/><col class=\"k\"/>");
+    assert!(third > second, "{second} {third}");
+    let grouped = line("<colgroup span=\"2\"></colgroup><colgroup class=\"k\"></colgroup>");
+    assert_eq!(grouped, third);
+    let nested = line("<colgroup><col/><col/></colgroup><colgroup class=\"k\"><col/></colgroup>");
+    assert_eq!(nested, third);
+}
+
+#[test]
+fn column_backgrounds_fill_the_column() {
+    for css in ["", "table { border-collapse: collapse }"] {
+        let css = format!("{css} col.k {{ background-color: #f00 }}");
+        let body = with_columns("<col/><col class=\"k\"/>");
+        let found = rects(&page(&css, &body, false), RED);
+        assert_eq!(found.len(), 1, "{found:?}");
+    }
+}
+
+/// 表の上の枠の (始め, 長さ)。
+fn table_line(css: &str, body: &str, vertical: bool) -> (f32, f32) {
+    // 横組みは上の辺、縦組みは右の辺が、行の向きに伸びる。
+    let side = if vertical { "right" } else { "top" };
+    let css = format!("table {{ border-{side}: 1px solid #f00 }} {css}");
+    let page = page(&css, body, vertical);
+    let along = rects(&page, RED)
+        .into_iter()
+        .find(|r| if vertical { r.3 > r.2 } else { r.2 > r.3 })
+        .unwrap();
+    if vertical {
+        (along.1, along.3)
+    } else {
+        (along.0, along.2)
+    }
+}
+
+const SHORT_CELLS: &str = "<table><tr><td>a</td><td class=\"k\">x</td></tr></table>";
+
+#[test]
+fn a_table_width_is_kept_and_a_percentage_is_of_the_line() {
+    // ページは 600x800、余白は 40。横の行は 520、縦の行は 720。
+    for (vertical, line, side) in [(false, 520.0, "width"), (true, 720.0, "height")] {
+        let len = |css: &str| table_line(css, SHORT_CELLS, vertical).1;
+        assert!(len("") < 100.0, "{vertical}");
+        assert_eq!(
+            len(&format!("table {{ {side}: 100% }}")),
+            line,
+            "{vertical}"
+        );
+        assert_eq!(
+            len(&format!("table {{ {side}: 50% }}")),
+            line / 2.0,
+            "{vertical}"
+        );
+        assert_eq!(
+            len(&format!("table {{ {side}: 300px }}")),
+            300.0,
+            "{vertical}"
+        );
+        assert_eq!(
+            len(&format!("table {{ {side}: 2000px }}")),
+            line,
+            "{vertical}"
+        );
+    }
+}
+
+#[test]
+fn margins_around_a_table_move_it_in_and_narrow_it() {
+    for (vertical, side, margin) in [(false, "width", "0 40px"), (true, "height", "40px 0")] {
+        let full = |css: &str, body: &str| table_line(css, body, vertical);
+        let (start, len) = full(&format!("table {{ {side}: 100% }}"), SHORT_CELLS);
+        let body = format!("<div>{SHORT_CELLS}</div>");
+        let css = format!("div {{ margin: {margin} }} table {{ {side}: 100% }}");
+        assert_eq!(full(&css, &body), (start + 40.0, len - 80.0), "{vertical}");
+        // `%` は、表の外の要素の余白を引いた長さに当たる。
+        let css = format!("div {{ margin: {margin} }} table {{ {side}: 50% }}");
+        assert_eq!(full(&css, &body).1, (len - 80.0) / 2.0, "{vertical}");
+        let body = format!("<section><div>{SHORT_CELLS}</div></section>");
+        let css = format!("section, div {{ margin: {margin} }} table {{ {side}: 100% }}");
+        assert_eq!(full(&css, &body), (start + 80.0, len - 160.0), "{vertical}");
+    }
+}
+
+#[test]
+fn a_table_margin_moves_it_and_leaves_the_percentage_base() {
+    let (start, len) = table_line("table { width: 100% }", SHORT_CELLS, false);
+    for direction in ["ltr", "rtl"] {
+        let css = |width: &str| {
+            format!("table {{ margin-left: 40px; width: {width}; direction: {direction} }}")
+        };
+        assert_eq!(
+            table_line(&css("100%"), SHORT_CELLS, false),
+            (start + 40.0, len - 40.0),
+            "{direction}"
+        );
+        assert_eq!(
+            table_line(&css("50%"), SHORT_CELLS, false).1,
+            len / 2.0,
+            "{direction}"
+        );
+    }
+}
+
+#[test]
+fn a_padded_box_adds_its_padding_only_at_its_first_and_last_block() {
+    let css =
+        "div { padding: 30px 0 } p { margin: 0 } table { border-spacing: 0 } td { padding: 0 }";
+    let table = "<table><tr><td>x</td></tr></table>";
+    let at = |body: String, ch: char| inline_pos(&page(css, &body, false), ch, true);
+    // 段落に挟まれた表は、箱の余白を段落が取る分だけにする。
+    let inside = format!("<div><p>a</p>{table}<p>b</p></div>");
+    let outside = format!("<div><p>a</p></div><div>{table}</div><div><p>b</p></div>");
+    assert!(at(inside.clone(), 'x') < at(outside.clone(), 'x'));
+    assert!(at(inside, 'b') < at(outside, 'b'));
+    // 表だけの箱は、余白をそのまま取る。
+    let alone = at(format!("<div>{table}</div>"), 'x');
+    assert_eq!(alone, at(table.to_string(), 'x') + 30.0);
+}
+
+/// 余白のある箱の中の表は、入れ子の後で外の表に戻っても前の余白を保ち、隣り合う表の間に余白を足さない。
+#[test]
+fn a_padded_box_is_padded_once_around_nested_and_adjacent_tables() {
+    let css =
+        "div { padding: 30px 0 } p { margin: 0 } table { border-spacing: 0 } td { padding: 0 }";
+    let at = |body: &str, ch: char| inline_pos(&page(css, body, false), ch, true);
+    let row = |ch: char| format!("<tr><td>{ch}</td></tr>");
+    let table = |rows: &str| format!("<table>{rows}</table>");
+    let pitch = at(&table(&format!("{}{}", row('a'), row('b'))), 'b') - at(&table(&row('a')), 'a');
+    // 外の表の行に戻っても、外の表の前の余白は残る。中の表で分かれた所の余白は、前の版と同じ。
+    let inner = format!("<tr><td>{}</td></tr>", table(&row('b')));
+    let nested = format!(
+        "<div>{}</div>",
+        table(&format!("{}{inner}{}", row('a'), row('c')))
+    );
+    assert_eq!(
+        at(&nested, 'a'),
+        at(&format!("<div>{}</div>", table(&row('a'))), 'a')
+    );
+    // 隣り合う表の間に、箱の余白は入らない。後ろの余白は後の表の後ろにだけ入る。
+    let two = format!(
+        "<div>{}{}</div><p>z</p>",
+        table(&row('a')),
+        table(&row('b'))
+    );
+    assert!((at(&two, 'b') - at(&two, 'a') - pitch).abs() < 0.1);
+    let one = format!("<div>{}</div><p>z</p>", table(&row('a')));
+    assert!((at(&two, 'z') - at(&two, 'b') - (at(&one, 'z') - at(&one, 'a'))).abs() < 0.1);
+}
+
+/// 表は、段落と同じく内側の箱の余白の分だけ右へ寄る。
+#[test]
+fn nested_padding_and_quotes_move_a_table_like_a_paragraph() {
+    let css =
+        "div { padding: 0 20px } p { margin: 0 } table { border-spacing: 0 } td { padding: 0 }";
+    let shift = |open: &str, close: &str, inner: &str| {
+        let at = |body: String| inline_pos(&page(css, &body, false), 'x', false);
+        at(format!("{open}{inner}{close}")) - at(inner.to_string())
+    };
+    for (open, close) in [
+        ("<div><div>", "</div></div>"),
+        ("<blockquote>", "</blockquote>"),
+    ] {
+        let table = shift(open, close, "<table><tr><td>x</td></tr></table>");
+        let para = shift(open, close, "<p>x</p>");
+        assert!(table > 0.0, "{open}");
+        assert_eq!(table, para, "{open}");
+    }
+}
+
+#[test]
+fn a_table_max_width_caps_its_width() {
+    let len = |css: &str| table_line(css, SHORT_CELLS, false).1;
+    assert_eq!(len("table { width: 100%; max-width: 200px }"), 200.0);
+    assert_eq!(len("table { width: 100%; max-width: 50% }"), 260.0);
+}
+
+/// 2 列目の字の位置から、表の行の始めを引いた値。
+fn second_column(css: &str, body: &str) -> f32 {
+    let css = format!("table {{ border-spacing: 0 }} td {{ padding: 0 }} {css}");
+    let page = page(&css, body, false);
+    inline_pos(&page, 'x', false) - 40.0
+}
+
+#[test]
+fn column_percentages_are_of_the_table_width() {
+    let css = "table { width: 400px } .k { width: 25% }";
+    assert_eq!(second_column(css, SHORT_CELLS), 300.0);
+    let cols = "<table><colgroup><col style=\"width: 25%\"/><col/></colgroup><tr><td>a</td><td>x</td></tr></table>";
+    assert_eq!(second_column("table { width: 400px }", cols), 100.0);
+}
+
+#[test]
+fn pixel_columns_keep_their_width_and_the_rest_fill_the_table() {
+    let cols = "<table><col style=\"width: 100px\"/><col/><tr><td>a</td><td>x</td></tr></table>";
+    assert_eq!(second_column("table { width: 400px }", cols), 100.0);
+    // 指定の列だけでは届かないときは、指定の比で足す。
+    let both = "<table><col style=\"width: 100px\"/><col style=\"width: 300px\"/><tr><td>a</td><td>x</td></tr></table>";
+    assert_eq!(
+        second_column("table { width: 600px; border-spacing: 0 }", both),
+        130.0
+    );
+}
+
+#[test]
+fn box_sizing_decides_whether_a_cell_width_includes_its_padding() {
+    let body = "<table><tr><td class=\"w\">a</td><td>x</td></tr></table>";
+    let css = ".w { width: 100px; padding: 0 10px }";
+    assert_eq!(second_column(css, body), 120.0);
+    let border_box = ".w { width: 100px; padding: 0 10px; box-sizing: border-box }";
+    assert_eq!(second_column(border_box, body), 100.0);
+}
+
+#[test]
+fn a_cell_that_spans_columns_widens_the_unsized_ones() {
+    let body = "<table><tr><td colspan=\"2\" class=\"w\">a</td></tr><tr><td class=\"n\">b</td><td>c</td></tr><tr><td>d</td><td>x</td></tr></table>";
+    assert_eq!(
+        second_column(".n { width: 50px } .w { width: 200px }", body),
+        50.0
+    );
+}
+
+#[test]
+fn a_fixed_table_takes_the_widths_of_the_first_row() {
+    let body = "<table><tr><td class=\"w\">a</td><td>b</td></tr><tr><td>あいうえおかきくけこさしすせそ</td><td>x</td></tr></table>";
+    let css = "table { width: 400px; table-layout: fixed } .w { width: 60px }";
+    assert_eq!(second_column(css, body), 60.0);
+}
+
+#[test]
+fn a_table_narrower_than_its_words_keeps_every_glyph_on_the_page() {
+    let word = "abcdefghijklmnopqrstuvwxyz".repeat(2);
+    let body = format!("<table><tr><td>{word}</td><td>{word}</td><td>{word}</td></tr></table>");
+    let page = page("", &body, false);
+    for item in &page.items {
+        if let DisplayItem::Glyph(g) = item {
+            assert!(g.x < 560.0, "{}", g.x);
+        }
+    }
+}
+
+#[test]
+fn the_width_attribute_sets_table_column_and_cell_widths() {
+    let body =
+        "<table width=\"50%\" style=\"border-top: 1px solid #f00\"><tr><td>a</td></tr></table>";
+    let found = rects(&page("", body, false), RED);
+    assert_eq!(found[0].2, 260.0, "{found:?}");
+    let cells = "<table width=\"400\"><tr><td width=\"25%\">a</td><td>x</td></tr></table>";
+    assert_eq!(second_column("", cells), 100.0);
+    let cols =
+        "<table width=\"400\"><col width=\"60\"/><col/><tr><td>a</td><td>x</td></tr></table>";
+    assert_eq!(second_column("", cols), 60.0);
+}
+
+#[test]
+fn a_book_rule_beats_the_attribute() {
+    let body =
+        "<table width=\"100\" style=\"border-top: 1px solid #f00\"><tr><td>a</td></tr></table>";
+    let found = rects(&page("table { width: 300px }", body, false), RED);
+    assert_eq!(found[0].2, 300.0, "{found:?}");
+}
+
+#[test]
+fn cellpadding_and_cellspacing_move_the_cells() {
+    let body = |attrs: &str| format!("<table {attrs}><tr><td>aあああ</td><td>x</td></tr></table>");
+    let x = |attrs: &str| inline_pos(&page("", &body(attrs), false), 'x', false);
+    let none = x("cellpadding=\"0\" cellspacing=\"0\"");
+    assert_eq!(x("cellpadding=\"10\" cellspacing=\"0\""), none + 30.0);
+    assert_eq!(x("cellpadding=\"0\" cellspacing=\"5\""), none + 10.0);
+}
+
+#[test]
+fn the_border_attribute_draws_around_the_table_and_the_cells() {
+    let body = "<table border=\"1\"><tr><td>a</td><td>b</td></tr></table>";
+    let grey = |page: &Page| {
+        page.items
+            .iter()
+            .filter(|item| matches!(item, DisplayItem::Rect(r) if r.color.r == r.color.g))
+            .count()
+    };
+    assert!(grey(&page("", body, false)) >= 12);
+    assert_eq!(
+        grey(&page(
+            "",
+            "<table border=\"0\"><tr><td>a</td></tr></table>",
+            false
+        )),
+        0
+    );
+}
+
+#[test]
+fn rules_rows_draws_only_between_rows() {
+    let body =
+        "<table rules=\"rows\"><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>";
+    let black = |page: &Page| {
+        page.items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Rect(r) => Some((r.rect.width, r.rect.height)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let found = black(&page("", body, false));
+    assert!(
+        !found.is_empty() && found.iter().all(|(w, h)| w > h),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn align_bgcolor_and_nowrap_are_read() {
+    let x = |row: &str| second_row_x("", row, false);
+    let start = x("<tr><td>x</td></tr>");
+    assert!(x("<tr><td align=\"right\">x</td></tr>") > start + 100.0);
+    assert!(x("<tr align=\"center\"><td>x</td></tr>") > start + 50.0);
+    let body = "<table><tr><td bgcolor=\"ff0000\">a</td></tr></table>";
+    // セルの背景は 1 回だけ塗る。
+    assert_eq!(rects(&page("", body, false), RED).len(), 1);
+    let long = "あ".repeat(20);
+    let other = "い".repeat(40);
+    let wrapped = format!("<table><tr><td>{long}</td><td>{other}</td></tr></table>");
+    let kept = format!("<table><tr><td nowrap=\"nowrap\">{long}</td><td>{other}</td></tr></table>");
+    let y = |body: &str| {
+        let page = page("", body, false);
+        let ys: std::collections::BTreeSet<i32> = page
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Glyph(g) if g.ch == 'あ' => Some(g.y as i32),
+                _ => None,
+            })
+            .collect();
+        ys.len()
+    };
+    assert!(y(&wrapped) > 1);
+    assert_eq!(y(&kept), 1);
+}
+
+/// 升の数（行 × 列）が上限を超える表は、線を別々に描いて知らせる。
+#[test]
+fn a_table_over_the_slot_limit_keeps_its_borders_and_warns() {
+    let css = "table { border-collapse: collapse } td { border: 1px solid #f00 }";
+    let rows = "<tr><td>a</td></tr>".repeat(4100);
+    let body = format!("<table><tr><td colspan=\"64\">b</td></tr>{rows}</table>");
+    let book = BookParts {
+        chapters: vec![ChapterPart {
+            href: "c.xhtml".to_string(),
+            xhtml: format!("<html><body>{body}</body></html>"),
+            linear: true,
+            ..Default::default()
+        }],
+        css: css.to_string(),
+        ..Default::default()
+    }
+    .into_book();
+    let laid = Engine::new()
+        .session(book)
+        .unwrap()
+        .layout(&LayoutSettings::default())
+        .unwrap();
+    assert!(!rects(&laid.pages[0], RED).is_empty());
+    let kinds: Vec<_> = laid.warnings.iter().map(|w| w.kind).collect();
+    assert_eq!(
+        kinds,
+        [crate::LayoutWarningKind::LimitReached(
+            crate::Limit::TableSlots
+        )]
+    );
+}
+
+#[test]
+fn cells_past_the_column_limit_go_on_in_another_row() {
+    let cells = "<td>a</td>".repeat(1003);
+    let book = BookParts {
+        chapters: vec![ChapterPart {
+            href: "c.xhtml".to_string(),
+            xhtml: format!("<html><body><table><tr>{cells}</tr></table></body></html>"),
+            linear: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+    .into_book();
+    let laid = Engine::new()
+        .session(book)
+        .unwrap()
+        .layout(&LayoutSettings::default())
+        .unwrap();
+    let placed: usize = laid
+        .pages
+        .iter()
+        .flat_map(|p| &p.items)
+        .filter(|item| matches!(item, DisplayItem::Glyph(g) if g.ch == 'a'))
+        .count();
+    assert_eq!(placed, 1003);
+    let kinds: Vec<_> = laid.warnings.iter().map(|w| w.kind).collect();
+    assert_eq!(
+        kinds,
+        [crate::LayoutWarningKind::LimitReached(
+            crate::Limit::TableColumns
+        )]
+    );
+}
+
+#[test]
+fn header_cells_follow_a_non_initial_alignment_of_the_parent() {
+    let x = |css: &str, row: &str| second_row_x(css, row, false);
+    let th = "<tr><th>x</th></tr>";
+    let start = x("th { text-align: start }", th);
+    let center = x("", th);
+    assert!(center > start + 50.0, "{start} {center}");
+    for css in [
+        "tr { text-align: left }",
+        "table { text-align: left }",
+        "tr { text-align: justify }",
+    ] {
+        assert_eq!(x(css, th), start, "{css}");
+    }
+    assert_eq!(x("", "<tr align=\"left\"><th>x</th></tr>"), start);
+    assert_eq!(x("tr { text-align: start }", th), center);
+}
+
+/// 1 行に、3 行になるセルと `x` のセルを並べて、`x` の行を積む向きの位置を返す。
+fn x_block(css: &str, cell: &str, vertical: bool) -> f32 {
+    let body = format!("<table><tr><td>a<br/>b<br/>c</td>{cell}</tr></table>");
+    let page = page(css, &body, vertical);
+    let glyph = page
+        .items
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::Glyph(g) if g.ch == 'x' => Some((g.x, g.y)),
+            _ => None,
+        })
+        .unwrap();
+    if vertical {
+        -glyph.0
+    } else {
+        glyph.1
+    }
+}
+
+#[test]
+fn cells_are_middle_aligned_unless_valign_says_otherwise() {
+    for vertical in [false, true] {
+        let at = |css: &str, cell: &str| x_block(css, cell, vertical);
+        let middle = at("", "<td>x</td>");
+        let top = at("", "<td valign=\"top\">x</td>");
+        let bottom = at("td { vertical-align: bottom }", "<td>x</td>");
+        assert!(middle > top + 10.0, "{vertical}: {top} {middle}");
+        assert!(bottom > middle + 10.0, "{vertical}: {middle} {bottom}");
+        assert_eq!(at("", "<td valign=\"middle\">x</td>"), middle);
+        assert_eq!(at("tr { vertical-align: top }", "<td>x</td>"), top);
+        // `inherit` は行に従い、`initial` は `baseline`（今は上に寄せる）。
+        assert_eq!(at("td { vertical-align: inherit }", "<td>x</td>"), middle);
+        assert_eq!(at("td { vertical-align: initial }", "<td>x</td>"), top);
+    }
+}
+
+#[test]
+fn cell_row_and_table_heights_make_room() {
+    let below = |body: &str| {
+        let page = page("p { margin: 0 }", &format!("{body}<p>z</p>"), false);
+        page.items
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Glyph(g) if g.ch == 'z' => Some(g.y),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let plain = below("<table><tr><td>a</td></tr></table>");
+    for body in [
+        "<table><tr><td height=\"200\">a</td></tr></table>",
+        "<table><tr height=\"200\"><td>a</td></tr></table>",
+        "<table height=\"200\"><tr><td>a</td></tr></table>",
+    ] {
+        assert!(below(body) > plain + 150.0, "{body}: {plain}");
+    }
+}
+
+#[test]
+fn a_centred_table_is_centred_in_the_line() {
+    let at = |body: &str, css: &str| inline_pos(&page(css, body, false), 'a', false);
+    let table = "<table><tr><td>a</td></tr></table>";
+    let start = at(table, "");
+    let centred = at("<table align=\"center\"><tr><td>a</td></tr></table>", "");
+    let margin = at(table, "table { margin: 0 auto }");
+    let end = at("<table align=\"right\"><tr><td>a</td></tr></table>", "");
+    assert!(centred > start + 100.0, "{start} {centred}");
+    assert_eq!(margin, centred);
+    assert!(end > centred + 100.0, "{centred} {end}");
+}
+
+#[test]
+fn a_straight_vertical_line_is_one_piece() {
+    let css = "table { border-collapse: collapse } td { border-left: 2px solid #f00 }";
+    let body = "<table><tr><td>a</td></tr><tr><td>b</td></tr><tr><td>c</td></tr></table>";
+    let page = page(css, body, false);
+    assert_eq!(lines(&page, RED), (0, 1), "{:?}", rects(&page, RED));
+}
+
+#[test]
+fn br_breaks_a_line_inside_a_cell() {
+    let y = |body: &str| {
+        let page = page("", body, false);
+        page.items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(g) => Some((g.ch, g.y)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let glyphs = y("<table><tr><td>a<br/>b<br/></td><td>c</td></tr></table>");
+    let at = |ch| glyphs.iter().find(|g| g.0 == ch).unwrap().1;
+    assert!(at('b') > at('a') + 10.0, "{glyphs:?}");
+}
+
+#[test]
+fn nested_tables_read_the_outer_columns_once() {
+    let inner = "<table><tr><td>i</td></tr></table>";
+    let rows = format!("<tr><td>{inner}</td></tr>").repeat(20);
+    let body = format!("<table><col/><col/>{rows}</table>");
+    let calls = crate::layout::COLUMN_SPEC_CALLS.get();
+    page("", &body, false);
+    // 外の表と、20 個の内の表。
+    let made = crate::layout::COLUMN_SPEC_CALLS.get() - calls;
+    assert!(made <= 21, "{made}");
+}
+
+#[test]
+fn a_right_to_left_table_runs_from_the_right() {
+    let body = "<table><tr><td class=\"k\">a</td><td>b</td></tr></table>";
+    let css =
+        "table { direction: rtl; border-collapse: collapse } .k { border-left: 4px solid #f00 }";
+    let page = page(css, body, false);
+    let a = inline_pos(&page, 'a', false);
+    let b = inline_pos(&page, 'b', false);
+    assert!(a > b, "{a} {b}");
+    let lines = rects(&page, RED);
+    assert!(
+        lines.iter().all(|r| r.0 < a && r.0 > b),
+        "{lines:?} {a} {b}"
+    );
+}
+
+#[test]
+fn a_table_in_a_padded_block_is_indented_and_sized_like_a_paragraph() {
+    let at = |body: &str, css: &str| inline_pos(&page(css, body, false), 'x', false);
+    let table = "<div style=\"padding-left:60px\"><table><tr><td>x</td></tr></table></div>";
+    let plain = at("<table><tr><td>x</td></tr></table>", "");
+    assert!((at(table, "") - plain - 60.0).abs() < 1.0, "{plain}");
+    let half = "<div style=\"padding-left:200px\"><table width=\"50%\"><tr><td>a</td><td>x</td></tr></table></div>";
+    let full = "<table width=\"50%\"><tr><td>a</td><td>x</td></tr></table>";
+    let second = |body: &str| at(body, "") - inline_pos(&page("", body, false), 'a', false);
+    assert!(second(half) < second(full) - 30.0);
+}
+
+#[test]
+fn a_cell_over_two_columns_gives_them_its_percentage() {
+    let css = "table { width: 400px; border-collapse: collapse } td { padding: 0 }";
+    let body = "<table><tr><td colspan=\"2\" style=\"width:80%\">h</td><td>z</td></tr><tr><td>a</td><td>b</td><td>c</td></tr></table>";
+    let page = page(css, body, false);
+    let z = inline_pos(&page, 'z', false) - inline_pos(&page, 'a', false);
+    assert!((z - 320.0).abs() < 3.0, "{z}");
+}
+
+#[test]
+fn a_column_with_a_width_and_no_cells_takes_room() {
+    let width = |cols: &str| {
+        let body = format!("<table>{cols}<tr><td>a</td></tr></table>");
+        rects(&page("table { background: #00f }", &body, false), BLUE)[0].2
+    };
+    let plain = width("");
+    assert!(
+        width("<col/><col width=\"100\"/>") > plain + 90.0,
+        "{plain}"
+    );
+    assert_eq!(width("<col/><col/>"), plain);
+}
+
+#[test]
+fn a_cell_background_is_painted_once_but_an_inline_one_over_it() {
+    let css = "td { background-color: rgba(255,0,0,0.5) } span { background-color: #00f }";
+    let body = "<table><tr><td>a<span>b</span></td></tr></table>";
+    let page = page(css, body, false);
+    let reds = page
+        .items
+        .iter()
+        .filter(|item| match item {
+            DisplayItem::Rect(r) => {
+                let [r, g, b, a] = <[u8; 4]>::from(r.color);
+                r == 255 && g == 0 && b == 0 && a < 255
+            }
+            _ => false,
+        })
+        .count();
+    assert_eq!(reds, 1);
+    assert_eq!(rects(&page, BLUE).len(), 1);
+}
+
+#[test]
+fn collapsed_double_lines_join_at_crossings_and_corners() {
+    let css = "table { border-collapse: collapse } td { border: 6px double #f00; padding: 0 }";
+    let body = "<table><tr><td>a</td><td>a</td></tr><tr><td>a</td><td>a</td></tr></table>";
+    let page = page(css, body, false);
+    let all = rects(&page, RED);
+    let x0 = all.iter().map(|r| r.0).fold(f32::MAX, f32::min);
+    let y0 = all.iter().map(|r| r.1).fold(f32::MAX, f32::min);
+    let x1 = all.iter().map(|r| r.0 + r.2).fold(0.0, f32::max);
+    let y1 = all.iter().map(|r| r.1 + r.3).fold(0.0, f32::max);
+    let covered = |x: f32, y: f32| {
+        all.iter()
+            .any(|r| x > r.0 && x < r.0 + r.2 && y > r.1 && y < r.1 + r.3)
+    };
+    // 左上の角（╔）。
+    for (dx, dy, want) in [
+        (1.0, 1.0, true),
+        (3.0, 1.0, true),
+        (1.0, 3.0, true),
+        (3.0, 3.0, false),
+        (5.0, 3.0, false),
+        (3.0, 5.0, false),
+        (5.0, 5.0, true),
+    ] {
+        assert_eq!(covered(x0 + dx, y0 + dy), want, "corner {dx} {dy}: {all:?}");
+    }
+    // 中央の十字（╬）。四隅だけを塗る。
+    let (cx, cy) = ((x0 + x1) / 2.0 - 3.0, (y0 + y1) / 2.0 - 3.0);
+    for (dx, dy, want) in [
+        (1.0, 1.0, true),
+        (5.0, 5.0, true),
+        (3.0, 1.0, false),
+        (1.0, 3.0, false),
+        (3.0, 3.0, false),
+        (5.0, 3.0, false),
+        (3.0, 5.0, false),
+    ] {
+        assert_eq!(covered(cx + dx, cy + dy), want, "cross {dx} {dy}: {all:?}");
+    }
+    // 上の辺の T 字（╦）。上の線は切れず、下は開く。
+    for (dx, dy, want) in [
+        (1.0, 1.0, true),
+        (3.0, 1.0, true),
+        (3.0, 3.0, false),
+        (3.0, 5.0, false),
+        (1.0, 5.0, true),
+    ] {
+        assert_eq!(covered(cx + dx, y0 + dy), want, "tee {dx} {dy}: {all:?}");
+    }
+}
+
+#[test]
+fn separated_tables_and_cells_round_their_corners_but_collapsed_ones_do_not() {
+    let css = "table { border: 1px solid #00f; border-radius: 8px; background: #0f0 } \
+               td { border: 1px solid #f00; border-radius: 6px; background: #ff0 }";
+    let body = "<table><tr><td>a</td></tr></table>";
+    let rounded = |css: &str| {
+        page(css, body, false)
+            .items
+            .iter()
+            .filter(|item| match item {
+                DisplayItem::Rect(r) => {
+                    r.effects().clip.is_some() || r.corner_radii.iter().any(|v| *v > 0.0)
+                }
+                _ => false,
+            })
+            .count()
+    };
+    // 表と 1 つのセルで、背景と 4 隅。
+    assert!(rounded(css) >= 10, "{}", rounded(css));
+    let collapsed = format!("table {{ border-collapse: collapse }} {css}");
+    assert_eq!(rounded(&collapsed), 0);
+}
+
+fn pages(css: &str, body: &str, vertical: bool, height: f32) -> Vec<Page> {
+    let book = BookParts {
+        chapters: vec![ChapterPart {
+            href: "c.xhtml".to_string(),
+            xhtml: format!("<html><body>{body}</body></html>"),
+            linear: true,
+            ..Default::default()
+        }],
+        css: css.to_string(),
+        vertical,
+        ..Default::default()
+    }
+    .into_book();
+    let settings = LayoutSettings {
+        page_width: 600.0,
+        page_height: height,
+        margin: Some(40.0),
+        font_size: 20.0,
+        ..LayoutSettings::default()
+    };
+    let mut session = Engine::new().session(book).unwrap();
+    session.layout(&settings).unwrap().pages
+}
+
+fn glyph(page: &Page, ch: char) -> Option<(f32, f32)> {
+    page.items.iter().find_map(|item| match item {
+        DisplayItem::Glyph(g) if g.ch == ch => Some((g.x, g.y)),
+        _ => None,
+    })
+}
+
+/// 行の向きに長い線（横の線）の上端と、縦の線の左端。
+fn flat(page: &Page, color: [u8; 4]) -> Vec<f32> {
+    rects(page, color)
+        .into_iter()
+        .filter(|r| r.2 > r.3)
+        .map(|r| r.1)
+        .collect()
+}
+
+fn upright(page: &Page, color: [u8; 4]) -> Vec<f32> {
+    rects(page, color)
+        .into_iter()
+        .filter(|r| r.3 > r.2)
+        .map(|r| r.0)
+        .collect()
+}
+
+const GREEN: [u8; 4] = [0, 255, 0, 255];
+
+fn numbered_rows(n: usize) -> String {
+    (0..n)
+        .map(|i| format!("<tr><td>{}</td></tr>", char::from(b'A' + (i % 26) as u8)))
+        .collect()
+}
+
+#[test]
+fn a_cut_collapsed_table_draws_lines_on_both_sides_of_the_cut() {
+    let css = "table { border-collapse: collapse } td { border: 2px solid #f00 }";
+    let body = format!("<table>{}</table>", numbered_rows(20));
+    let pages = pages(css, &body, false, 300.0);
+    assert!(pages.len() > 1);
+    for page in &pages {
+        let lines = flat(page, RED);
+        let glyphs: Vec<f32> = page
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Glyph(g) => Some(g.y),
+                _ => None,
+            })
+            .collect();
+        let top = glyphs.iter().copied().fold(f32::MAX, f32::min);
+        let bottom = glyphs.iter().copied().fold(0.0, f32::max);
+        assert!(lines.iter().any(|y| *y < top), "{top} {lines:?}");
+        assert!(lines.iter().any(|y| *y > bottom), "{bottom} {lines:?}");
+    }
+}
+
+#[test]
+fn a_cut_separated_table_has_no_frame_on_the_cut_side() {
+    let css = "table { border: 2px solid #00f }";
+    let body = format!("<table>{}</table>", numbered_rows(20));
+    let pages = pages(css, &body, false, 300.0);
+    assert!(pages.len() > 2);
+    let count = |p: &Page| flat(p, BLUE).len();
+    assert_eq!(count(&pages[0]), 1);
+    assert_eq!(count(&pages[1]), 0);
+    assert_eq!(count(pages.last().unwrap()), 1);
+}
+
+#[test]
+fn a_header_group_is_not_left_at_the_bottom_and_a_spanning_cell_is_not_cut() {
+    let body = "<table><thead><tr><td>H</td></tr></thead><tbody><tr><td>I</td></tr>\
+                <tr><td rowspan=\"2\">S</td><td>x</td></tr><tr><td>T</td></tr></tbody></table>";
+    for filler in 0..12 {
+        let body = format!("{}{body}", "<p>あ</p>".repeat(filler));
+        let pages = pages("", &body, false, 300.0);
+        let page_of = |ch| pages.iter().position(|p| glyph(p, ch).is_some());
+        assert_eq!(page_of('H'), page_of('I'), "{filler}");
+        assert_eq!(page_of('S'), page_of('x'), "{filler}");
+        assert_eq!(page_of('S'), page_of('T'), "{filler}");
+    }
+}
+
+#[test]
+fn a_wrapper_border_follows_the_cut_table() {
+    let css = "div { border: 2px solid #f00 }";
+    let body = format!("<div><table>{}</table></div>", numbered_rows(20));
+    let pages = pages(css, &body, false, 300.0);
+    assert!(pages.len() > 2);
+    for page in &pages {
+        assert_eq!(upright(page, RED).len(), 2);
+    }
+    // 欠片ごとに、今の段落の箱と同じく四辺を引く。
+    for page in &pages {
+        assert_eq!(flat(page, RED).len(), 2);
+    }
+}
+
+#[test]
+fn a_spanning_cell_has_no_lines_inside_and_wins_the_outer_edge() {
+    let css = "table { border-collapse: collapse; border: 2px solid #00f } \
+               td { border: 1px solid #0f0 } .wide { border: 6px solid #f00 }";
+    let body = "<table><tr><td class=\"wide\" colspan=\"2\" rowspan=\"2\">a</td><td>b</td></tr>\
+                <tr><td>c</td></tr></table>";
+    let page = page(css, body, false);
+    let all = rects(&page, RED);
+    let x0 = all.iter().map(|r| r.0).fold(f32::MAX, f32::min);
+    let x1 = all.iter().map(|r| r.0 + r.2).fold(0.0, f32::max);
+    let y0 = all.iter().map(|r| r.1).fold(f32::MAX, f32::min);
+    let y1 = all.iter().map(|r| r.1 + r.3).fold(0.0, f32::max);
+    // 外周の 2px の表の枠より、6px のセルの枠が勝つ。
+    assert!(rects(&page, BLUE)
+        .iter()
+        .all(|r| r.0 > x1 - 6.0 || r.0 + r.2 > x1));
+    // またぐセルの中には線が無い。
+    let inside = |r: &(f32, f32, f32, f32)| {
+        r.0 > x0 + 7.0 && r.0 + r.2 < x1 - 7.0 && r.1 > y0 + 7.0 && r.1 + r.3 < y1 - 7.0
+    };
+    for color in [RED, GREEN, BLUE] {
+        assert!(!rects(&page, color).iter().any(inside), "{color:?}");
+    }
+}
+
+#[test]
+fn every_box_of_a_table_can_win_a_shared_line() {
+    let base = "table { border-collapse: collapse } td { border: 1px solid #00f }";
+    let body = "<table><colgroup><col/></colgroup><tbody><tr><td>a</td></tr></tbody></table>";
+    for who in ["tr", "tbody", "col", "colgroup", "table"] {
+        let css = format!("{base} {who} {{ border: 3px solid #f00 }}");
+        let page = page(&css, body, false);
+        assert!(!rects(&page, RED).is_empty(), "{who}");
+    }
+    let css = format!("{base} table {{ border-style: hidden }}");
+    let hidden = page(&css, body, false);
+    assert!(rects(&hidden, BLUE).is_empty());
+    let two = "<table><tr><td>a</td><td>b</td></tr></table>";
+    assert_eq!(upright(&page(&css, two, false), BLUE).len(), 1);
+}
+
+#[test]
+fn vertical_tables_keep_physical_edges_and_swap_spacing() {
+    let top = page(
+        "td { border-top: 2px solid #f00 }",
+        "<table><tr><td>a</td></tr></table>",
+        true,
+    );
+    let line = rects(&top, RED);
+    assert_eq!(line.len(), 1);
+    assert!(line[0].2 > line[0].3, "{line:?}");
+    assert!(line[0].1 < glyph(&top, 'a').unwrap().1);
+    let body = "<table><tr><td>a</td></tr><tr><td>b</td></tr></table>";
+    let gap = |css: &str| {
+        let page = page(css, body, true);
+        glyph(&page, 'a').unwrap().0 - glyph(&page, 'b').unwrap().0
+    };
+    let plain = gap("table { border-spacing: 0 }");
+    // 縦組みの行の間は、横の向きの 1 つ目の値。
+    assert!((gap("table { border-spacing: 30px 0 }") - plain - 30.0).abs() < 0.5);
+    let collapsed = gap("table { border-collapse: collapse } td { border: 6px solid }");
+    assert!(collapsed > plain + 5.0, "{plain} {collapsed}");
+}
+
+#[test]
+fn column_widths_from_percentages_minimums_and_fixed_layout() {
+    let widths = |css: &str, body: &str| -> Vec<f32> {
+        let page = page(&format!("table {{ border-spacing: 0 }} {css}"), body, false);
+        rects(&page, BLUE).iter().map(|r| r.2).collect()
+    };
+    let two = |a: &str, b: &str| {
+        format!("<table><tr><td style=\"{a}\">a</td><td style=\"{b}\">b</td></tr></table>")
+    };
+    let css = "td { background: #00f; padding: 0 }";
+    let auto = widths(css, &two("width: 25%", ""));
+    assert!((auto[1] / auto[0] - 3.0).abs() < 0.1, "{auto:?}");
+    let over = widths(css, &two("width: 80%", "width: 80%"));
+    assert!(over.iter().sum::<f32>() <= 520.5, "{over:?}");
+    let filled = widths(
+        &format!("{css} table {{ width: 480px }}"),
+        &two("width: 80px", "width: 240px"),
+    );
+    assert!(
+        (filled[0] - 120.0).abs() < 0.5 && (filled[1] - 360.0).abs() < 0.5,
+        "{filled:?}"
+    );
+    let min = widths(&format!("{css} table {{ min-width: 300px }}"), &two("", ""));
+    assert!((min.iter().sum::<f32>() - 300.0).abs() < 0.5, "{min:?}");
+    let fixed = format!("{css} table {{ table-layout: fixed; width: 200px }}");
+    let wide = widths(&fixed, &two("width: 200px", "width: 200px"));
+    assert!((wide[0] - wide[1]).abs() < 0.5, "{wide:?}");
+    let spanned = "<table><tr><td colspan=\"2\">a</td></tr><tr><td>b</td><td>c</td></tr></table>";
+    let even = widths(&fixed, spanned);
+    assert!((even[1] - even[2]).abs() < 0.5, "{even:?}");
+    let word = "abcdefghijklmnopqrstuvwxyzabcdefghij";
+    let body = format!(
+        "<table><tr>{}</tr></table>",
+        format!("<td>{word}</td>").repeat(6)
+    );
+    let page = page(
+        "table { border-collapse: collapse } td { border: 4px solid }",
+        &body,
+        false,
+    );
+    for item in &page.items {
+        if let DisplayItem::Glyph(g) = item {
+            assert!(g.x >= 0.0 && g.x < 600.0, "{}", g.x);
+        }
+    }
+}
+
+#[test]
+fn empty_cells_hide_and_the_caption_is_outside_the_table_box() {
+    let css = "table { empty-cells: hide; border: 2px solid #00f } td { border: 1px solid #f00 }";
+    let body = "<table><caption>c</caption><tr><td>a</td><td></td></tr></table>";
+    let page = page(css, body, false);
+    assert_eq!(rects(&page, RED).len(), 4);
+    let frame_top = flat(&page, BLUE).into_iter().fold(f32::MAX, f32::min);
+    assert!(
+        glyph(&page, 'c').unwrap().1 < frame_top,
+        "{:?} {frame_top} {:?}",
+        glyph(&page, 'c'),
+        rects(&page, BLUE)
+    );
+}
+
+#[test]
+fn dashed_and_dotted_collapsed_junctions_are_drawn() {
+    for style in ["dashed", "dotted", "double"] {
+        let css =
+            format!("table {{ border-collapse: collapse }} td {{ border: 4px {style} #f00 }}");
+        let body = "<table><tr><td>a</td><td>a</td></tr><tr><td>a</td><td>a</td></tr></table>";
+        let page = page(&css, body, false);
+        assert!(rects(&page, RED).len() > 8, "{style}");
+    }
+}
+
+#[test]
+fn large_tables_cost_in_proportion_to_their_size() {
+    let count = |n: usize| {
+        let body = format!("<table>{}</table>", numbered_rows(n));
+        pages("td { border: 1px solid }", &body, false, 800.0)
+            .iter()
+            .map(|p| p.items.len())
+            .sum::<usize>()
+    };
+    let (small, large) = (count(100), count(200));
+    assert!(large < small * 5 / 2, "{small} {large}");
+    let spans = "<table><tr><td rowspan=\"255\" colspan=\"255\">a</td></tr>\
+                 <tr><td rowspan=\"255\" colspan=\"255\">b</td></tr></table>";
+    assert!(!pages("", spans, false, 800.0).is_empty());
+    let columns = "<table><colgroup span=\"1000\"></colgroup><col span=\"1000\"/>\
+                   <tr><td>a</td></tr></table>";
+    assert!(!pages("", columns, false, 800.0).is_empty());
+}
+
+#[test]
+fn separated_row_and_column_backgrounds_stay_inside_the_cells() {
+    let css = "table { border-spacing: 10px; background: #f00 } tr { background: #00f } \
+               col { background: #0f0 }";
+    let body = "<table><colgroup><col/><col/></colgroup><tr><td>a</td><td>b</td></tr></table>";
+    let page = page(css, body, false);
+    let blue = rects(&page, BLUE);
+    let green = rects(&page, GREEN);
+    assert_eq!(blue.len(), 2, "{blue:?}");
+    assert_eq!(green, blue);
+    let table = rects(&page, RED);
+    assert!(
+        blue.iter().all(|r| r.0 >= table[0].0 + 9.9),
+        "{blue:?} {table:?}"
+    );
+    let gap = blue[1].0 - (blue[0].0 + blue[0].2);
+    assert!((gap - 10.0).abs() < 0.1, "{gap}");
+}
+
+#[test]
+fn a_cell_narrower_than_a_word_grows_to_hold_it() {
+    for vertical in [false, true] {
+        let side = if vertical { "height" } else { "width" };
+        let css = format!("td {{ {side}: 2em }}");
+        let p = page(&css, "<table><tr><td>middle</td></tr></table>", vertical);
+        let line = |ch| {
+            let across = !vertical;
+            inline_pos(&p, ch, across)
+        };
+        assert_eq!(line('m'), line('e'), "{vertical}");
+    }
+}
+
+/// 上の行から続く升を飛ばした後の列が上限を超える升も、次の行に置く。
+#[test]
+fn cells_past_the_column_limit_after_row_spans_move_to_the_next_row() {
+    let cells = |n: usize, attrs: &str| format!("<td{attrs}>a</td>").repeat(n);
+    let body = format!(
+        "<table><tr>{}</tr><tr>{}</tr></table>",
+        cells(600, " rowspan=\"3\""),
+        cells(600, "")
+    );
+    let laid = pages("", &body, false, 100_000.0);
+    let drawn: usize = laid
+        .iter()
+        .flat_map(|p| &p.items)
+        .filter(|item| matches!(item, DisplayItem::Glyph(g) if g.ch == 'a'))
+        .count();
+    assert_eq!(drawn, 1200);
+    let columns = crate::layout::PLACED_TABLES.with(|tables| {
+        tables
+            .borrow()
+            .last()
+            .and_then(|cells| cells.iter().map(|&(_, c, span, _)| c + span).max())
+    });
+    assert_eq!(columns, Some(crate::html::MAX_COLUMNS));
+}
