@@ -1956,6 +1956,7 @@ open_bytes | function | fn(bytes: &[u8], format: Format) -> Result<Book>
 open_info | function | fn<impl AsRef<Path>>(path: impl AsRef) -> Result<BookInfo>
 open_info_reader | function | fn<R>(reader: R, format: Format) -> Result<BookInfo>
 open_reader | function | fn<R>(reader: R, format: Format) -> Result<Book>
+opf_info | function | fn(bytes: &[u8]) -> Result<BookInfo>
 reading | mod | 
 reading::DictionaryContext | struct [non_exhaustive] | { selection: ChapterRange, context: TextRange, context_text: String, selected: String, before: String, after: String }
     traits: Clone, Debug, PartialEq, StructuralPartialEq

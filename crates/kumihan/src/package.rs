@@ -84,7 +84,7 @@ pub(crate) fn enrich_renditions<R: Read + Seek>(
     renditions: &mut [PublicationRendition],
 ) {
     for rendition in renditions.iter_mut() {
-        let Ok(opf) = read_entry(zip, &rendition.package_href) else {
+        let Ok(opf) = read_xml_entry(zip, &rendition.package_href) else {
             continue;
         };
         enrich_rendition(rendition, &opf);
@@ -1150,7 +1150,7 @@ pub(crate) fn locate_package<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     options: &OpenOptions,
 ) -> Result<LocatedPackage> {
-    let container = read_entry(zip, "META-INF/container.xml")?;
+    let container = read_xml_entry(zip, "META-INF/container.xml")?;
     let mut renditions = parse_container(&container);
     if renditions.is_empty() {
         return Err(Error::missing("rootfile"));
@@ -1158,7 +1158,7 @@ pub(crate) fn locate_package<R: Read + Seek>(
     // A book with one rendition, the usual one, has its package read once.
     let only = match renditions.as_mut_slice() {
         [rendition] => {
-            let opf = read_entry(zip, &rendition.package_href)?;
+            let opf = read_xml_entry(zip, &rendition.package_href)?;
             enrich_rendition(rendition, &opf);
             Some(opf)
         }
@@ -1172,7 +1172,7 @@ pub(crate) fn locate_package<R: Read + Seek>(
     let opf_path = renditions[selected].package_href.clone();
     let opf = match only {
         Some(opf) => opf,
-        None => read_entry(zip, &opf_path)?,
+        None => read_xml_entry(zip, &opf_path)?,
     };
     Ok(LocatedPackage {
         renditions,
@@ -1276,7 +1276,7 @@ pub(crate) fn read_toc_source<R: Read + Seek>(
         let item = effective_item(manifest, item);
         source.toc_base = resolve(opf_path, &item.href);
         source.nav_base = source.toc_base.clone();
-        if let Ok(nav) = read_entry(zip, &source.toc_base) {
+        if let Ok(nav) = read_xml_entry(zip, &source.toc_base) {
             let lists = parse_nav_document(&nav);
             source.toc = lists.toc;
             source.landmarks = lists.landmarks;
@@ -1311,7 +1311,7 @@ pub(crate) fn read_toc_source<R: Read + Seek>(
         if let Some(item) = ncx_item {
             let item = effective_item(manifest, item);
             source.toc_base = resolve(opf_path, &item.href);
-            if let Ok(ncx) = read_entry(zip, &source.toc_base) {
+            if let Ok(ncx) = read_xml_entry(zip, &source.toc_base) {
                 source.toc = parse_ncx(&ncx);
             } else {
                 failed.get_or_insert_with(|| source.toc_base.clone());

@@ -42,7 +42,7 @@ fn list_epub_renditions_unguarded(path: &Path) -> Result<Vec<PublicationRenditio
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(Error::limit_exceeded("zip entry count"));
     }
-    let container = read_entry(&mut zip, "META-INF/container.xml")?;
+    let container = read_xml_entry(&mut zip, "META-INF/container.xml")?;
     let mut renditions = parse_container(&container);
     enrich_renditions(&mut zip, &mut renditions);
     Ok(renditions)

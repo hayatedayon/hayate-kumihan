@@ -19,6 +19,8 @@ mod kfx;
 mod mobi;
 #[cfg(test)]
 mod navigation_tests;
+#[cfg(feature = "epub")]
+mod opf;
 #[cfg(all(test, feature = "epub"))]
 mod package_tests;
 #[cfg(feature = "pdf")]
@@ -514,6 +516,37 @@ pub fn open_info(path: impl AsRef<Path>) -> Result<BookInfo> {
 /// book that has none is that of [`crate::open_bytes`].
 pub fn open_info_reader<R: Read + Seek>(reader: R, format: Format) -> Result<BookInfo> {
     OpenOptions::default().open_info_reader(reader, format)
+}
+
+/// The facts of a package document (OPF) that stands on its own, such as the
+/// `metadata.opf` calibre writes beside a book. Only `bytes` are read: no file
+/// the document names is opened.
+///
+/// The title and the metadata are read as for an EPUB. The cover is the
+/// manifest item an EPUB would take, or else the `reference` of type `cover`
+/// in the guide. Its [`href`](crate::Cover::href) is a path from the folder of
+/// the document, with `/` between the names, and it has no bytes and no size.
+/// A cover that points outside that folder, or is not a path, is left out with
+/// a warning. [`BookInfo::format`] is `None`, and so is everything only the
+/// book itself can say, such as the number of chapters.
+/// [`BookInfo::protection`] is [`Protection::Unprotected`], because a package
+/// document alone cannot say whether the book is encrypted.
+///
+/// The errors are those of a package document inside an EPUB, and
+/// [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported) without the
+/// `epub` feature.
+pub fn opf_info(bytes: &[u8]) -> Result<BookInfo> {
+    #[cfg(feature = "epub")]
+    {
+        crate::book::guard(|| opf::read(bytes))
+    }
+    #[cfg(not(feature = "epub"))]
+    {
+        let _ = bytes;
+        Err(crate::book::Error::unsupported(
+            "OPF without the epub feature",
+        ))
+    }
 }
 
 #[allow(unused_variables)] // どの feature も無効だと、ファイルを開く枝が無い

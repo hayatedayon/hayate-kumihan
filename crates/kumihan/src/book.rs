@@ -2511,7 +2511,8 @@ impl Cover {
         }
     }
 
-    /// Archive path of the image, the key for [`Book::image`].
+    /// Archive path of the image, the key for [`Book::image`]. From
+    /// [`opf_info`](crate::opf_info), a path from the folder of the document.
     pub fn href(&self) -> &str {
         &self.href
     }
@@ -2592,6 +2593,32 @@ pub(crate) fn read_entry<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     name: &str,
 ) -> Result<String> {
+    let buf = read_entry_vec(zip, name)?;
+    String::from_utf8(buf).map_err(|_| not_text())
+}
+
+/// [`read_entry`] for an XML document of a package, in whichever encoding it
+/// is written (see [`crate::text_decode::decode_xml_bytes`]).
+pub(crate) fn read_xml_entry<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+) -> Result<String> {
+    let buf = read_entry_vec(zip, name)?;
+    crate::text_decode::decode_xml_bytes(buf).ok_or_else(not_text)
+}
+
+fn not_text() -> Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "stream did not contain valid UTF-8",
+    )
+    .into()
+}
+
+fn read_entry_vec<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+) -> Result<Vec<u8>> {
     let file = zip.by_name(name).map_err(Error::zip)?;
     // Reject on the declared size before spending decompression
     // CPU; the take() cap below still guards a lying header.
@@ -2600,10 +2627,10 @@ pub(crate) fn read_entry<R: Read + Seek>(
     }
     // 小さい項目に大きいバッファを取らず、大きい項目を伸ばし直さないように、
     // 書かれた大きさを先に取る。大きさは偽れるので、先に取る量は抑える。
-    let mut buf = String::with_capacity(file.size().min(1 << 20) as usize);
+    let mut buf = Vec::with_capacity(file.size().min(1 << 20) as usize);
     crate::cancel::Stoppable(file)
         .take(MAX_ENTRY_BYTES + 1)
-        .read_to_string(&mut buf)?;
+        .read_to_end(&mut buf)?;
     if buf.len() as u64 > MAX_ENTRY_BYTES {
         return Err(Error::limit_exceeded("entry size"));
     }

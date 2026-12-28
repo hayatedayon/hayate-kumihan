@@ -666,7 +666,9 @@ pub use fonts::{
 };
 pub use formats::Format;
 pub use glyph_paint::{GlyphPaint, GlyphPaintStep};
-pub use info::{open_info, open_info_reader, BookInfo, BookNavigation, ChapterInfo, Protection};
+pub use info::{
+    open_info, open_info_reader, opf_info, BookInfo, BookNavigation, ChapterInfo, Protection,
+};
 pub use layout::hyphenate::HyphenationPatterns;
 
 // Named by the types above. They can be written from the root, but the front

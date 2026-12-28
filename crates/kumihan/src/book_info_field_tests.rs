@@ -94,3 +94,123 @@ fn a_comic_info_date_is_given_as_far_as_it_is_known() {
         assert_eq!(metadata.date, None);
     }
 }
+
+#[cfg(feature = "epub")]
+#[test]
+fn an_opf_that_stands_on_its_own_gives_its_facts() {
+    let opf = |reference: &str, manifest: &str| {
+        format!(
+            "<?xml version=\"1.0\"?><package version=\"2.0\"><metadata>\
+             <dc:title>題 &amp; 副題</dc:title><dc:creator>甲</dc:creator>\
+             <meta name=\"calibre:series\" content=\"連作\"/></metadata>{manifest}\
+             <guide><reference type=\"cover\" href=\"{reference}\"/></guide></package>"
+        )
+    };
+    // calibre の OPF は manifest を持たず、表紙を guide だけに書く。
+    let info = crate::opf_info(opf("cover%20image.jpg", "").as_bytes()).unwrap();
+    assert_eq!(info.title(), "題 & 副題");
+    assert_eq!(info.metadata().creators, ["甲"]);
+    assert_eq!(info.metadata().series.as_deref(), Some("連作"));
+    assert_eq!(info.format(), None);
+    assert_eq!(info.chapter_count(), None);
+    let cover = info.cover().unwrap();
+    assert_eq!(cover.href(), "cover image.jpg");
+    assert_eq!(cover.media_type(), "image/jpeg");
+    assert!(cover.bytes().is_none() && info.is_cover_known() && info.warnings().is_empty());
+
+    // manifest の表紙は guide より先。
+    let manifest = "<manifest><item id=\"v\" href=\"./img/a.png\" media-type=\"image/png\" \
+        properties=\"cover-image\"/></manifest>";
+    let info = crate::opf_info(opf("b.jpg", manifest).as_bytes()).unwrap();
+    assert_eq!(info.cover().unwrap().href(), "img/a.png");
+
+    for outside in [
+        "../a.jpg",
+        "a/../../b.jpg",
+        "%2e%2e/a.jpg",
+        "/etc/a.jpg",
+        "%2fetc/a.jpg",
+        "..\\a.jpg",
+        "http://example.com/a.jpg",
+        "file:///a.jpg",
+        "data:image/png;base64,AAAA",
+        "C:\\a.jpg",
+        "C%3A/a.jpg",
+        "file%3a/a.jpg",
+        ".",
+        "",
+    ] {
+        let info = crate::opf_info(opf(outside, "").as_bytes()).unwrap();
+        assert!(info.cover().is_none(), "{outside}");
+        assert_eq!(info.warnings().len(), 1, "{outside}");
+    }
+
+    // BOM つきの UTF-16。
+    let mut utf16 = vec![0xFF, 0xFE];
+    utf16.extend(opf("a.jpg", "").encode_utf16().flat_map(u16::to_le_bytes));
+    assert_eq!(crate::opf_info(&utf16).unwrap().title(), "題 & 副題");
+    // BOM の無い UTF-16。
+    for bytes in [u16::to_le_bytes, u16::to_be_bytes] {
+        let no_bom: Vec<u8> = opf("a.jpg", "").encode_utf16().flat_map(bytes).collect();
+        assert_eq!(crate::opf_info(&no_bom).unwrap().title(), "題 & 副題");
+    }
+    // XML 宣言が言う符号。
+    let declared = |label: &str, title: &[u8]| {
+        let mut bytes =
+            format!("<?xml version='1.0' encoding='{label}'?><package><metadata><dc:title>")
+                .into_bytes();
+        bytes.extend_from_slice(title);
+        bytes.extend_from_slice(b"</dc:title></metadata></package>");
+        crate::opf_info(&bytes).unwrap().title().to_string()
+    };
+    assert_eq!(declared("windows-1252", b"caf\xe9"), "café");
+    assert_eq!(declared("gbk", b"\xd6\xd0"), "中");
+    assert_eq!(declared("shift_jis", "題".as_bytes()), "題");
+    assert!(!info_of_fixed(&opf("a.jpg", "")));
+
+    assert!(crate::opf_info(b"<package><metadata></package>").is_err());
+}
+
+#[cfg(feature = "epub")]
+fn info_of_fixed(opf: &str) -> bool {
+    crate::opf_info(opf.as_bytes())
+        .unwrap()
+        .is_fixed_layout()
+        .unwrap()
+}
+
+#[cfg(feature = "epub")]
+#[test]
+fn an_epub_whose_documents_are_utf_16_is_read() {
+    let utf16 = |text: &str| -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        bytes
+    };
+    let container = "<container><rootfiles><rootfile full-path=\"p.opf\" \
+        media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
+    let opf = "<?xml version=\"1.0\" encoding=\"UTF-16\"?><package version=\"3.0\">\
+        <metadata><dc:title>題</dc:title></metadata><manifest>\
+        <item id=\"c\" href=\"c.xhtml\" media-type=\"application/xhtml+xml\"/>\
+        <item id=\"n\" href=\"n.ncx\" media-type=\"application/x-dtbncx+xml\"/>\
+        </manifest><spine toc=\"n\"><itemref idref=\"c\"/></spine></package>";
+    let ncx = "<ncx><navMap><navPoint><navLabel><text>章</text></navLabel>\
+        <content src=\"c.xhtml\"/></navPoint></navMap></ncx>";
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, bytes) in [
+        ("META-INF/container.xml", utf16(container)),
+        ("p.opf", utf16(opf)),
+        ("n.ncx", utf16(ncx)),
+        ("c.xhtml", b"<html><body><p>text</p></body></html>".to_vec()),
+    ] {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(&bytes).unwrap();
+    }
+    let bytes = zip.finish().unwrap().into_inner();
+    let book = open_bytes(&bytes, Format::Epub).unwrap();
+    assert_eq!(book.title(), "題");
+    assert_eq!(book.toc[0].label, "章");
+    let info = open_info_reader(Cursor::new(&bytes), Format::Epub).unwrap();
+    assert_eq!(info.title(), "題");
+}

@@ -22,6 +22,57 @@ pub fn decode_text_bytes(bytes: &[u8]) -> String {
     })
 }
 
+/// XML の文書の字。BOM、BOM の無い UTF-16 の `<?`、XML 宣言の `encoding=` の順に見て、
+/// どれも無ければ UTF-8。どれでも読めない時は `None`。
+///
+/// UTF-8 として正しく ASCII でない字がある文書は、宣言が別の符号を言っても UTF-8 と読む
+/// (ほかの符号の字の並びは、UTF-8 として正しくならない)。
+pub(crate) fn decode_xml_bytes(mut bytes: Vec<u8>) -> Option<String> {
+    let utf16 = match bytes.get(..4) {
+        _ if bytes.starts_with(&[0xFF, 0xFE]) => Some(encoding_rs::UTF_16LE),
+        _ if bytes.starts_with(&[0xFE, 0xFF]) => Some(encoding_rs::UTF_16BE),
+        Some([b'<', 0, b'?', 0]) => Some(encoding_rs::UTF_16LE),
+        Some([0, b'<', 0, b'?']) => Some(encoding_rs::UTF_16BE),
+        _ => None,
+    };
+    if let Some(encoding) = utf16 {
+        return Some(encoding.decode(&bytes).0.into_owned());
+    }
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        bytes.drain(..3);
+        return String::from_utf8(bytes).ok();
+    }
+    if let Some(encoding) = declared_encoding(&bytes) {
+        if bytes.is_ascii() || std::str::from_utf8(&bytes).is_err() {
+            return Some(encoding.decode(&bytes).0.into_owned());
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// XML 宣言が言う、UTF-8 と UTF-16 のほかの符号。
+fn declared_encoding(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    if !bytes.starts_with(b"<?xml") {
+        return None;
+    }
+    let head = &bytes[..bytes.len().min(256)];
+    let head = &head[..head.windows(2).position(|w| w == b"?>")?];
+    let after = &head[head.windows(8).position(|w| w == b"encoding")? + 8..];
+    let after = after
+        .trim_ascii_start()
+        .strip_prefix(b"=")?
+        .trim_ascii_start();
+    let (&quote, value) = after.split_first()?;
+    let label = &value[..value.iter().position(|&b| b == quote)?];
+    let encoding = encoding_rs::Encoding::for_label(label)?;
+    let unicode = [
+        encoding_rs::UTF_8,
+        encoding_rs::UTF_16LE,
+        encoding_rs::UTF_16BE,
+    ];
+    (!unicode.contains(&encoding)).then_some(encoding)
+}
+
 /// UTF-8 でも UTF-16 でもないバイト列を、ISO-2022-JP のエスケープがあればそれで、
 /// 無ければ Shift_JIS と EUC-JP のうち文字化けの少ないほうで読む。
 pub(crate) fn detect_japanese(bytes: &[u8]) -> String {
