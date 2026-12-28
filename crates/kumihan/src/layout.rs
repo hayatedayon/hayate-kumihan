@@ -13433,6 +13433,37 @@ fn math_baseline(bottom: f32, baseline_size: f32) -> f32 {
     bottom - baseline_size * 0.2
 }
 
+thread_local! {
+    /// [`align_offsets`] が使い回す、項目ごとの空きと、空けてよい項目の番号の入れ物。
+    static GAPS: std::cell::Cell<Vec<f32>> = const { std::cell::Cell::new(Vec::new()) };
+    static ALLOWED: std::cell::Cell<Vec<usize>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// 行の項目ごとの、前に入れる空き。両端を揃えない行では空で、入れ物は行ごとに使い回す。
+struct Gaps(Vec<f32>);
+
+impl std::ops::Deref for Gaps {
+    type Target = Vec<f32>;
+
+    fn deref(&self) -> &Vec<f32> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Gaps {
+    fn deref_mut(&mut self) -> &mut Vec<f32> {
+        &mut self.0
+    }
+}
+
+impl Drop for Gaps {
+    fn drop(&mut self) {
+        if self.0.capacity() <= word_runs::MAX_KEPT_CAPACITY {
+            GAPS.set(std::mem::take(&mut self.0));
+        }
+    }
+}
+
 /// Start offset, per-item extra gaps (indexed by item, applied
 /// before it) and per-space extra gap for a line under `align`.
 /// Justification prefers widening word spaces (Latin text);
@@ -13441,7 +13472,7 @@ fn math_baseline(bottom: f32, baseline_size: f32) -> f32 {
 /// punctuation, and never more than half an em per gap, so
 /// justified CJK lines stay even instead of opening holes
 /// around brackets.
-fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Vec<f32>, f32) {
+fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32) {
     // 分けた独立した行の式は、行ごとに中央へ寄せず、同じ幅の枠の頭にそろえる。
     let measure = line.items.iter().find_map(|i| match i {
         Item::Math { extra, .. } => Some(extra.measure),
@@ -13455,7 +13486,7 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Vec<f32>,
         .max(measure.unwrap_or(0.0))
         .min(max_len);
     let slack = (max_len - len).max(0.0);
-    let zero = vec![0.0; line.items.len()];
+    let zero = Gaps(Vec::new());
     match align {
         TextAlign::Start => (0.0, zero, 0.0),
         TextAlign::End => (slack, zero, 0.0),
@@ -13480,8 +13511,11 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Vec<f32>,
                 // previous item ends with an opening bracket or
                 // this item starts with head-prohibited
                 // punctuation.
-                let mut gaps = vec![0.0; line.items.len()];
-                let mut allowed: Vec<usize> = Vec::new();
+                let mut gaps = Gaps(GAPS.take());
+                gaps.clear();
+                gaps.resize(line.items.len(), 0.0);
+                let mut allowed = ALLOWED.take();
+                allowed.clear();
                 // 行の頭の一覧の印と、その後ろは空けない。印の前には字下げが並ぶことがある。
                 let is_marker = |item: &Item| {
                     matches!(item, Item::Glyph(g) if g.annotation)
@@ -13527,9 +13561,12 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Vec<f32>,
                 }
                 if !allowed.is_empty() && rest > 0.0 {
                     let each = (rest / allowed.len() as f32).min(cap * 0.5);
-                    for i in allowed {
+                    for &i in &allowed {
                         gaps[i] = each;
                     }
+                }
+                if allowed.capacity() <= word_runs::MAX_KEPT_CAPACITY {
+                    ALLOWED.set(allowed);
                 }
                 (0.0, gaps, space_gap)
             }
