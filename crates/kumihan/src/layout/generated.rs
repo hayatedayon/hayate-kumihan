@@ -95,7 +95,7 @@ pub(crate) fn generated_of(
     }
     let resolve_ctx = styles.context(&styles.state);
     let css = &*styles.css;
-    let root_default = std::rc::Rc::clone(&styles.root_default);
+    let root_default = std::sync::Arc::clone(&styles.root_default);
     let mut walk = Walk {
         book,
         elems,
@@ -172,7 +172,7 @@ struct Walk<'a, 'r> {
     elems: &'a ElemTable,
     css: &'a StyleSheet,
     resolve_ctx: &'a ResolveContext<'r>,
-    root_default: std::rc::Rc<ComputedStyle>,
+    root_default: std::sync::Arc<ComputedStyle>,
     cache: &'a mut StyleCache,
     image_cache: ImageCache<'a>,
     has_before: bool,
@@ -204,13 +204,13 @@ struct Walk<'a, 'r> {
 /// 塊の中の開いた行内の要素。
 struct Opened {
     id: ElemId,
-    style: std::rc::Rc<ComputedStyle>,
+    style: std::sync::Arc<ComputedStyle>,
     hidden: bool,
     counters: CounterDepths,
 }
 
 impl<'a> Walk<'a, '_> {
-    fn style(&mut self, id: ElemId) -> std::rc::Rc<ComputedStyle> {
+    fn style(&mut self, id: ElemId) -> std::sync::Arc<ComputedStyle> {
         resolve_cached(
             self.cache,
             self.elems,
@@ -456,8 +456,8 @@ impl<'a> Walk<'a, '_> {
             Vec::new()
         };
         let block_style = match chain.last() {
-            Some((_, st)) => std::rc::Rc::clone(st),
-            None => std::rc::Rc::clone(&self.root_default),
+            Some((_, st)) => std::sync::Arc::clone(st),
+            None => std::sync::Arc::clone(&self.root_default),
         };
         if takes_no_room(&block_style) {
             return;

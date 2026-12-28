@@ -3,11 +3,11 @@
 //! 組版はまだこの木を読まない。今の流し込みは平らな区間の列を読むので、木は作り方と性質だけを
 //! テストで確かめている。つなぐときに、行の葉（[`LineRun`]）へ組んだ項目を足す。
 //!
-//! 木は `u32` の番号でたどる 1 本の配列で、親は必ず子より前にある（前順）。スタイルを `Rc` で
+//! 木は `u32` の番号でたどる 1 本の配列で、親は必ず子より前にある（前順）。スタイルを `Arc` で
 //! 持つので組版の中で使い捨て、`Send + Sync` の型（組んだページやキャッシュ）には持たせない。
 
 use std::ops::Range;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::StyleCache;
 use crate::css::{ComputedStyle, Display, PageParity, ResolveContext, StyleSheet};
@@ -51,7 +51,7 @@ pub(super) struct BoxNode {
     pub(super) anonymous: bool,
     /// この箱の要素の計算済みスタイル。葉はブロックの要素のもので、箱を作らない要素
     /// （`display: contents`）の直下の字の葉だけは親の箱と違う。葉からは箱の指定を読まない。
-    pub(super) style: Rc<ComputedStyle>,
+    pub(super) style: Arc<ComputedStyle>,
 }
 
 /// 箱の種類。
@@ -99,7 +99,7 @@ struct Open {
     /// この要素の箱。字を持つ子が現れるまで作らない（`display: none` や空の要素の箱を残さない）。
     node: Option<BoxId>,
     style_node: u32,
-    style: Rc<ComputedStyle>,
+    style: Arc<ComputedStyle>,
 }
 
 /// ブロックの列から箱の木を作る。
@@ -117,7 +117,7 @@ pub(super) fn build_box_tree(
         .first()
         .map(|b| css.with_root_rem(elems.chain(b.elem).root(), resolve_ctx));
     let resolve_ctx = rooted.as_ref().unwrap_or(resolve_ctx);
-    let root_default = Rc::new(ComputedStyle {
+    let root_default = Arc::new(ComputedStyle {
         font_size: resolve_ctx.root_font_size,
         ..ComputedStyle::default()
     });
@@ -130,7 +130,7 @@ pub(super) fn build_box_tree(
             span: (0, 0),
             elem: ElemId::default(),
             anonymous: false,
-            style: Rc::clone(&root_default),
+            style: Arc::clone(&root_default),
         }],
         last_child: vec![NO_BOX],
         runs: Vec::new(),
@@ -174,15 +174,15 @@ pub(super) fn build_box_tree(
         for &row in pending.iter().rev() {
             refs.push(elems.get(row));
             let (parent_node, parent_style) = match open.last() {
-                Some(o) => (o.style_node, Rc::clone(&o.style)),
-                None => (u32::MAX, Rc::clone(&root_default)),
+                Some(o) => (o.style_node, Arc::clone(&o.style)),
+                None => (u32::MAX, Arc::clone(&root_default)),
             };
             let is_root = refs.len() == 1;
             let position_free = css.selector_relations().position_free();
             let style_node = cache.child(elems, parent_node, row, position_free, || {
                 css.resolve_step(&refs, &parent_style, resolve_ctx, is_root)
             });
-            let style = Rc::clone(&cache.nodes[style_node as usize].2);
+            let style = Arc::clone(&cache.nodes[style_node as usize].2);
             // `html` は根の箱そのもの。隠した本文だけの章でも、根は `html` の指定を持つ。
             let node = (is_root && &*refs[0].tag == "html").then(|| {
                 let kind = kind_of("html", &style);
@@ -197,7 +197,7 @@ pub(super) fn build_box_tree(
             });
         }
         let Some(own) = open.last() else { continue };
-        let style = Rc::clone(&own.style);
+        let style = Arc::clone(&own.style);
         // 中身を飛ばす要素は、区間を作る側と同じく、その要素の行を木に入れない（子孫は
         // `display_none` になる）。
         if style.display_none
@@ -283,9 +283,9 @@ struct Builder {
 }
 
 impl Builder {
-    fn set_root(&mut self, kind: BoxKind, elem: ElemId, style: &Rc<ComputedStyle>) {
+    fn set_root(&mut self, kind: BoxKind, elem: ElemId, style: &Arc<ComputedStyle>) {
         let root = &mut self.nodes[ROOT as usize];
-        (root.kind, root.elem, root.style) = (kind, elem, Rc::clone(style));
+        (root.kind, root.elem, root.style) = (kind, elem, Arc::clone(style));
     }
 
     fn push(
@@ -294,7 +294,7 @@ impl Builder {
         kind: BoxKind,
         span: (u32, u32),
         elem: ElemId,
-        style: &Rc<ComputedStyle>,
+        style: &Arc<ComputedStyle>,
     ) -> BoxId {
         let id = self.nodes.len() as BoxId;
         self.work += 1;
@@ -306,7 +306,7 @@ impl Builder {
             span,
             elem,
             anonymous: false,
-            style: Rc::clone(style),
+            style: Arc::clone(style),
         });
         self.last_child.push(NO_BOX);
         let previous = std::mem::replace(&mut self.last_child[parent as usize], id);

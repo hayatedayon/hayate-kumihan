@@ -8,7 +8,7 @@ use super::word_runs::{self, WordRun};
 use super::{end_prohibited, head_prohibited, ComputedStyle, Glyph, Item, Line};
 use crate::css::TextAlign;
 use crate::html::{ElemId, ElemTable, Inline};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// 割注の要素。EPUB は慣習の `class="warichu"`、青空文庫の変換は `aozora-warichu` を付ける。
 /// 標準の CSS には割注を書く方法がないので、クラスで見分ける。
@@ -89,7 +89,7 @@ impl Open {
         elems: &ElemTable,
         element: ElemId,
         from: usize,
-        style_of: &mut dyn FnMut(ElemId) -> Rc<ComputedStyle>,
+        style_of: &mut dyn FnMut(ElemId) -> Arc<ComputedStyle>,
     ) -> Self {
         let own = style_of(element).font_size;
         let ids = elems.chain(element).ids();
@@ -167,12 +167,12 @@ impl Open {
 }
 
 /// 割注の中の字の大きさを、行の大きさにする。
-pub(super) fn scaled(open: &Option<Open>, style: Rc<ComputedStyle>) -> Rc<ComputedStyle> {
+pub(super) fn scaled(open: &Option<Open>, style: Arc<ComputedStyle>) -> Arc<ComputedStyle> {
     match open {
         Some(open) if open.scale != 1.0 => {
             let mut style = (*style).clone();
             style.font_size *= open.scale;
-            Rc::new(style)
+            Arc::new(style)
         }
         _ => style,
     }

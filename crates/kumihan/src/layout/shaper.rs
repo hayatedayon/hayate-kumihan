@@ -14,7 +14,6 @@ use crate::fonts::{FontSystem, VerticalForms};
 use crate::GenericFamily;
 use fontdb::{Family, Stretch, Style, Weight};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::Arc;
 
 /// 式の字体を引いた家族の名前を覚える数の上限。
@@ -58,7 +57,7 @@ pub(super) struct Shaper<'a> {
     /// タブ位置まで送るので）。ほかは幅だけの項目にする。
     pub(super) keep_blanks: bool,
     /// 面ごとの `vert` の置き換えの覚え。
-    vertical_forms: HashMap<fontdb::ID, Rc<VerticalForms>>,
+    vertical_forms: HashMap<fontdb::ID, Arc<VerticalForms>>,
     /// 字の引き直しで、区間の中の 1 まとまりを整形している間は真。
     nested: bool,
     /// 引き直しの中の整形が取った、立てる字の差。外側の区間が引き直した字形に移して使う。
@@ -74,9 +73,9 @@ pub(super) struct Shaper<'a> {
     /// アプリが `math` に並べた家族のうち、入っている物。式のある章でだけ表の有無を見る。
     math_chosen: Vec<Arc<str>>,
     math_inks: HashMap<(fontdb::ID, u16), Option<(f32, f32)>>,
-    math_glyphs: HashMap<(fontdb::ID, u16), Option<std::rc::Rc<super::math_table::GlyphMath>>>,
+    math_glyphs: HashMap<(fontdb::ID, u16), Option<std::sync::Arc<super::math_table::GlyphMath>>>,
     math_constructions:
-        HashMap<(fontdb::ID, u16, bool), Option<std::rc::Rc<super::math_table::Construction>>>,
+        HashMap<(fontdb::ID, u16, bool), Option<std::sync::Arc<super::math_table::Construction>>>,
     /// この章の数式が、斜めの線と円にまだ使える点の数。
     pub(super) math_dots: usize,
     /// 章の残りの部品の字形の数。[`MAX_CHAPTER_PIECES`] から減る。
@@ -689,12 +688,12 @@ impl<'a> Shaper<'a> {
         &mut self,
         id: fontdb::ID,
         glyph: u16,
-    ) -> Option<std::rc::Rc<super::math_table::GlyphMath>> {
+    ) -> Option<std::sync::Arc<super::math_table::GlyphMath>> {
         if let Some(found) = self.math_glyphs.get(&(id, glyph)) {
             return found.clone();
         }
         let found = self.fs.get_font(id).and_then(|font| {
-            super::math_table::glyph_math(font.data(), font.index(), glyph).map(std::rc::Rc::new)
+            super::math_table::glyph_math(font.data(), font.index(), glyph).map(std::sync::Arc::new)
         });
         if self.math_glyphs.len() < 1024 {
             self.math_glyphs.insert((id, glyph), found.clone());
@@ -708,13 +707,13 @@ impl<'a> Shaper<'a> {
         id: fontdb::ID,
         glyph: u16,
         vertical: bool,
-    ) -> Option<std::rc::Rc<super::math_table::Construction>> {
+    ) -> Option<std::sync::Arc<super::math_table::Construction>> {
         if let Some(found) = self.math_constructions.get(&(id, glyph, vertical)) {
             return found.clone();
         }
         let found = self.fs.get_font(id).and_then(|font| {
             super::math_table::construction(font.data(), font.index(), glyph, vertical)
-                .map(std::rc::Rc::new)
+                .map(std::sync::Arc::new)
         });
         if self.math_constructions.len() < 1024 {
             self.math_constructions
@@ -976,7 +975,7 @@ impl Shaper<'_> {
         &mut self,
         text: &str,
         style: &ShapeStyle,
-    ) -> Option<Vec<(Rc<ShapeStyle>, String)>> {
+    ) -> Option<Vec<(Arc<ShapeStyle>, String)>> {
         if style.face_chosen {
             return None;
         }
@@ -1060,12 +1059,12 @@ impl Shaper<'_> {
                     sub.family_rest = Vec::new();
                 }
             }
-            Rc::new(sub)
+            Arc::new(sub)
         };
         // 様式は行き先ごとに 1 度だけ作る。
-        let mut styles: Vec<Option<Rc<ShapeStyle>>> = vec![None; style.book_faces.len() + 2];
+        let mut styles: Vec<Option<Arc<ShapeStyle>>> = vec![None; style.book_faces.len() + 2];
         let mut styled =
-            |choice: usize| Rc::clone(styles[choice].get_or_insert_with(|| sub_style(choice)));
+            |choice: usize| Arc::clone(styles[choice].get_or_insert_with(|| sub_style(choice)));
         let mut parts = Vec::new();
         let mut run = String::new();
         for (c, choice) in text.chars().zip(&choices) {
@@ -2119,11 +2118,11 @@ impl Shaper<'_> {
     }
 
     /// 面の `vert`・`vrt2` の置き換え。面ごとに 1 度だけ読む。
-    fn vertical_forms(&mut self, id: fontdb::ID) -> Rc<VerticalForms> {
+    fn vertical_forms(&mut self, id: fontdb::ID) -> Arc<VerticalForms> {
         let fs = &mut *self.fs;
         self.vertical_forms
             .entry(id)
-            .or_insert_with(|| Rc::new(crate::fonts::vertical_forms_of(fs, id)))
+            .or_insert_with(|| Arc::new(crate::fonts::vertical_forms_of(fs, id)))
             .clone()
     }
 

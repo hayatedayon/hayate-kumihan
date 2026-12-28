@@ -1148,7 +1148,7 @@ impl SegmentMark {
 struct OutOfFlow {
     /// その位置指定を持つ、いちばん外の要素。
     elem: ElemId,
-    style: std::rc::Rc<ComputedStyle>,
+    style: std::sync::Arc<ComputedStyle>,
     /// 区間の箱の飾り（`box_style`）が、その要素の中の要素のものか。
     inner_box: bool,
     /// 画像そのものが位置指定を持つ。画像の飾りは画像の表示項目が持つので、箱は描かない。
@@ -1157,7 +1157,7 @@ struct OutOfFlow {
     ancestors: Ancestors,
     flow: BoxFlow,
     /// 紙の版面の重なりの順の鍵。[`stack_of`] を参照。
-    stack: std::rc::Rc<[StackLevel]>,
+    stack: std::sync::Arc<[StackLevel]>,
 }
 
 /// 重なりの文脈か位置指定の箱 1 段の順位。`z-index` と、文書の中の順。
@@ -1168,17 +1168,17 @@ type StackLevel = (i32, usize);
 type FlowStarts = std::collections::HashMap<usize, f32>;
 
 /// 紙の版面の位置指定の箱が、区間ごとに写さずに分け合う祖先の並び。
-type Ancestors = std::rc::Rc<[(ElemId, std::rc::Rc<ComputedStyle>)]>;
+type Ancestors = std::sync::Arc<[(ElemId, std::sync::Arc<ComputedStyle>)]>;
 
 /// `chain[..=k]` の箱の重なりの順の鍵。外から順に、重なりの文脈を作る要素（`z-index` が `auto` で
 /// ない位置指定、`fixed`・`sticky`、`transform`、1 未満の `opacity`、`filter`、`clip-path`、`mask`、
 /// `mix-blend-mode`、`isolation: isolate`）と、その箱自身（位置指定のとき）を並べる。
 fn stack_of(
-    chain: &[(u32, std::rc::Rc<ComputedStyle>)],
+    chain: &[(u32, std::sync::Arc<ComputedStyle>)],
     rows: &[ElemId],
     refs: &[&ElemRef],
     k: usize,
-) -> std::rc::Rc<[StackLevel]> {
+) -> std::sync::Arc<[StackLevel]> {
     chain
         .iter()
         .zip(rows)
@@ -1212,7 +1212,7 @@ struct PlacedBox {
     links: std::ops::Range<usize>,
     /// `items` の先頭のうち、箱の背景と枠の数。
     decor: usize,
-    stack: std::rc::Rc<[StackLevel]>,
+    stack: std::sync::Arc<[StackLevel]>,
 }
 
 /// 重なりの文脈の中の箱があるページは、箱のまとまりを CSS の順に並べ直し、文脈の中身を
@@ -1337,7 +1337,7 @@ fn cell_place(rows: &[ElemId], path: &[&ElemRef]) -> Option<CellPlace> {
 
 /// セルより内側の塊の、行の始まりの側の余白と `padding` の和。
 fn cell_lead(
-    chain: &[(u32, std::rc::Rc<ComputedStyle>)],
+    chain: &[(u32, std::sync::Arc<ComputedStyle>)],
     vertical: bool,
     length: f32,
     paper: bool,
@@ -1744,10 +1744,10 @@ fn rotate_in_vertical(c: char) -> bool {
 }
 
 /// How a text run is shaped and painted. 字形を決める指定（`shape`）と、字形ごとに後から付ける指定
-/// （`paint`）に分ける。`shape` は `Rc` で持ち、指定を写しても中身は写さない。
+/// （`paint`）に分ける。`shape` は `Arc` で持ち、指定を写しても中身は写さない。
 #[derive(Clone, PartialEq)]
 struct RunStyle {
-    shape: std::rc::Rc<ShapeStyle>,
+    shape: std::sync::Arc<ShapeStyle>,
     paint: PaintStyle,
 }
 
@@ -2007,7 +2007,7 @@ impl RunStyle {
     /// 使うので、字の装飾を確保せずに済む。
     fn share_line_height(&mut self, own: &ComputedStyle, block: &ComputedStyle) {
         if self.shape.line_height != 0.0 && own.line_height == block.line_height {
-            std::rc::Rc::make_mut(&mut self.shape).line_height = 0.0;
+            std::sync::Arc::make_mut(&mut self.shape).line_height = 0.0;
         }
     }
 
@@ -2163,7 +2163,7 @@ impl RunStyle {
             }
         }
         Self {
-            shape: std::rc::Rc::new(ShapeStyle {
+            shape: std::sync::Arc::new(ShapeStyle {
                 family,
                 mincho,
                 unicode_ranges,
@@ -5357,7 +5357,7 @@ fn lay_out_of_flow(
         let from = PlacedFrom::now(page);
         let own = OutOfFlow {
             elem: oof.elem,
-            style: std::rc::Rc::clone(&oof.style),
+            style: std::sync::Arc::clone(&oof.style),
             inner_box: oof.inner_box,
             image: oof.image,
             ancestors: Default::default(),
@@ -6410,7 +6410,7 @@ impl Generator<'_, '_, '_> {
             Some(&mut images),
         );
         let mut run = RunStyle::from_computed(style, self.settings, self.font_aliases);
-        std::rc::Rc::make_mut(&mut run.shape).annotation = true;
+        std::sync::Arc::make_mut(&mut run.shape).annotation = true;
         run.paint.link = link.map(Arc::from);
         if style.visibility_hidden {
             run.paint.color[3] = 0;
@@ -6649,7 +6649,7 @@ fn inline_link(inline: &Inline) -> Option<String> {
 /// 開いている行内の要素。
 struct OpenInline {
     id: ElemId,
-    style: std::rc::Rc<ComputedStyle>,
+    style: std::sync::Arc<ComputedStyle>,
     /// この要素か外の要素が `display: none`。
     hidden: bool,
     link: Option<String>,
@@ -6785,7 +6785,7 @@ impl OpenInline {
         ) else {
             return;
         };
-        let style = warichu::scaled(around.warichu, std::rc::Rc::new(style));
+        let style = warichu::scaled(around.warichu, std::sync::Arc::new(style));
         let from = around.items.len();
         let carry = generator.push(
             &style,
@@ -6834,7 +6834,7 @@ fn ruby_events(marks: &[RubyMark], rt: bool) -> Vec<(RubyMark, bool)> {
 const MAX_COUNTER_NAMES: usize = 64;
 
 /// 各 counter の段の数。`None` は counter が無い。段の数が変わらなければ、同じ控えを分け合う。
-type CounterDepths = Option<std::rc::Rc<HashMap<String, usize>>>;
+type CounterDepths = Option<std::sync::Arc<HashMap<String, usize>>>;
 
 /// 今の段の数の控え。`known` と同じなら、写さずにそれを分け合う。
 fn counter_depths(counters: &HashMap<String, Vec<i64>>, known: &CounterDepths) -> CounterDepths {
@@ -6850,7 +6850,7 @@ fn counter_depths(counters: &HashMap<String, Vec<i64>>, known: &CounterDepths) -
             return known.clone();
         }
     }
-    Some(std::rc::Rc::new(
+    Some(std::sync::Arc::new(
         counters
             .iter()
             .map(|(name, stack)| (name.clone(), stack.len()))
@@ -8115,7 +8115,7 @@ fn container_key_for(chapter: impl std::fmt::Display, path: &[&ElemRef]) -> Stri
 /// そこで、節は代表の行の番号を持ち、行ごとに、引いた節を覚える（同じ行を 2 度引くときは hash を作らない）。
 struct StyleCache {
     /// 節ごとの（親の節の番号、代表の行、計算済みスタイル）。根の下の節の親は `u32::MAX`。
-    nodes: Vec<(u32, ElemId, std::rc::Rc<ComputedStyle>)>,
+    nodes: Vec<(u32, ElemId, std::sync::Arc<ComputedStyle>)>,
     /// （親の節の番号、要素）のハッシュ -> 節の番号。ハッシュが重なった節は全部持ち、
     /// 親の番号と要素の完全な比較で確かめる。
     /// ハッシュごとに、先頭の節の番号と、重なった残り（ふつうは空で、確保しない）。
@@ -8131,11 +8131,12 @@ struct StyleCache {
     state: std::hash::RandomState,
     /// ルビの中の要素のために値を変えて作った指定。鍵は、写す前の指定の番地と、変えた値。
     /// 写す前の指定を一緒に持つので、番地が別の指定に使われることは無い。
-    copies: HashMap<(usize, Changed), (std::rc::Rc<ComputedStyle>, std::rc::Rc<ComputedStyle>)>,
+    copies:
+        HashMap<(usize, Changed), (std::sync::Arc<ComputedStyle>, std::sync::Arc<ComputedStyle>)>,
     /// 直前に引いた、`ruby` の直下の要素。（`ruby` の節の代表、要素の節の代表）。
     last_child: Option<(u32, u32)>,
     /// ルビの中で使う、指定ごとの整形と塗りの指定。鍵は指定の番地。
-    looks: HashMap<(usize, bool), (std::rc::Rc<ComputedStyle>, RunStyle)>,
+    looks: HashMap<(usize, bool), (std::sync::Arc<ComputedStyle>, RunStyle)>,
     /// 要素の完全な比べ（`==`）をした回数。比べる数が要素の数の 2 乗にならないことをテストが数える。
     #[cfg(test)]
     compares: u64,
@@ -8160,27 +8161,27 @@ impl StyleCache {
     /// `from` の値を 1 つ変えた指定。同じ指定と値なら、同じものを返す。
     fn copy(
         &mut self,
-        from: &std::rc::Rc<ComputedStyle>,
+        from: &std::sync::Arc<ComputedStyle>,
         changed: Changed,
-    ) -> std::rc::Rc<ComputedStyle> {
-        let key = (std::rc::Rc::as_ptr(from) as usize, changed);
+    ) -> std::sync::Arc<ComputedStyle> {
+        let key = (std::sync::Arc::as_ptr(from) as usize, changed);
         let entry = self.copies.entry(key).or_insert_with(|| {
             let mut own = (**from).clone();
             match changed {
                 Changed::Opacity(bits) => own.opacity = f32::from_bits(bits),
                 Changed::FontScale(bits) => own.font_size *= f32::from_bits(bits),
             }
-            (std::rc::Rc::clone(from), std::rc::Rc::new(own))
+            (std::sync::Arc::clone(from), std::sync::Arc::new(own))
         });
-        std::rc::Rc::clone(&entry.1)
+        std::sync::Arc::clone(&entry.1)
     }
 
     /// 割注の中なら、字を小さくした指定。
     fn in_warichu(
         &mut self,
         open: &Option<warichu::Open>,
-        style: std::rc::Rc<ComputedStyle>,
-    ) -> std::rc::Rc<ComputedStyle> {
+        style: std::sync::Arc<ComputedStyle>,
+    ) -> std::sync::Arc<ComputedStyle> {
         match open {
             Some(open) if open.scale != 1.0 => {
                 self.copy(&style, Changed::FontScale(open.scale.to_bits()))
@@ -8193,17 +8194,17 @@ impl StyleCache {
     /// 同じなら、字は値を持たない（[`RunStyle::share_line_height`]）。
     fn look(
         &mut self,
-        style: &std::rc::Rc<ComputedStyle>,
+        style: &std::sync::Arc<ComputedStyle>,
         block: &ComputedStyle,
         settings: &LayoutSettings,
         font_aliases: &FontTable,
     ) -> RunStyle {
         let shared = style.line_height == block.line_height;
-        let key = (std::rc::Rc::as_ptr(style) as usize, shared);
+        let key = (std::sync::Arc::as_ptr(style) as usize, shared);
         let entry = self.looks.entry(key).or_insert_with(|| {
             let mut run = RunStyle::from_computed(style, settings, font_aliases);
             run.share_line_height(style, block);
-            (std::rc::Rc::clone(style), run)
+            (std::sync::Arc::clone(style), run)
         });
         entry.1.clone()
     }
@@ -8239,7 +8240,7 @@ impl StyleCache {
         table: &ElemTable,
         ruby: ElemId,
         row: ElemId,
-    ) -> Option<std::rc::Rc<ComputedStyle>> {
+    ) -> Option<std::sync::Arc<ComputedStyle>> {
         let (class, same) = self.last_child?;
         let parent = self.node_of(ruby);
         if parent == u32::MAX || self.node_of(row) != u32::MAX || self.class_of(parent) != class {
@@ -8249,10 +8250,11 @@ impl StyleCache {
         if !table.get(node.1).eq_apart_from_position(table.get(row)) {
             return None;
         }
-        let style = std::rc::Rc::clone(&node.2);
+        let style = std::sync::Arc::clone(&node.2);
         let id = self.nodes.len() as u32;
         self.class.push(same);
-        self.nodes.push((parent, row, std::rc::Rc::clone(&style)));
+        self.nodes
+            .push((parent, row, std::sync::Arc::clone(&style)));
         if self.row_node.len() <= row.index() {
             self.row_node
                 .resize(table.len().max(row.index() + 1), u32::MAX);
@@ -8347,12 +8349,12 @@ impl StyleCache {
                     });
                 self.class.push(same.unwrap_or(id));
                 let style = match same {
-                    Some(same) => std::rc::Rc::clone(&self.nodes[same as usize].2),
+                    Some(same) => std::sync::Arc::clone(&self.nodes[same as usize].2),
                     None => {
                         if let Some(key) = alike {
                             self.alike.insert(key, id);
                         }
-                        std::rc::Rc::new(make())
+                        std::sync::Arc::new(make())
                     }
                 };
                 self.nodes.push((parent, row, style));
@@ -8378,7 +8380,7 @@ impl StyleCache {
 /// 位置指定か `transform` のある祖先、`fixed` の基準になるのは `transform` のある祖先。`html` と
 /// `body` の箱はほぼページなので数えない。
 fn placed_from_an_ancestor(
-    chain: &[(u32, std::rc::Rc<ComputedStyle>)],
+    chain: &[(u32, std::sync::Arc<ComputedStyle>)],
     refs: &[&ElemRef],
     k: usize,
 ) -> bool {
@@ -8393,7 +8395,7 @@ fn placed_from_an_ancestor(
 /// （流れの中に置く）。流し込みの本は、基準が祖先にある箱を流れに残す。紙の版面では、`html` と
 /// `body` を除く祖先をすべて返し、位置と大きさが CSS だけで決まるかは [`containing_base`] が見る。
 fn containing_ancestors(
-    chain: &[(u32, std::rc::Rc<ComputedStyle>)],
+    chain: &[(u32, std::sync::Arc<ComputedStyle>)],
     refs: &[&ElemRef],
     rows: &[ElemId],
     k: usize,
@@ -8412,7 +8414,7 @@ fn containing_ancestors(
             .zip(rows)
             .take(k)
             .filter(|((_, elem), _)| !matches!(&*elem.tag, "html" | "body"))
-            .map(|(((_, st), _), &row)| (row, std::rc::Rc::clone(st)))
+            .map(|(((_, st), _), &row)| (row, std::sync::Arc::clone(st)))
             .collect(),
     )
 }
@@ -8421,12 +8423,12 @@ fn containing_ancestors(
 /// 要素の中をまとめて置く。紙の版面は、位置指定の入れ子をそれぞれの指定どおりに置くので、
 /// いちばん内の要素を取る。
 fn out_of_flow_at(
-    chain: &[(u32, std::rc::Rc<ComputedStyle>)],
+    chain: &[(u32, std::sync::Arc<ComputedStyle>)],
     refs: &[&ElemRef],
     rows: &[ElemId],
     paper: bool,
 ) -> Option<(usize, Ancestors)> {
-    let positioned = |(_, st): &(u32, std::rc::Rc<ComputedStyle>)| {
+    let positioned = |(_, st): &(u32, std::sync::Arc<ComputedStyle>)| {
         matches!(st.position, Position::Absolute | Position::Fixed)
     };
     let k = if paper {
@@ -8441,9 +8443,9 @@ fn out_of_flow_at(
 /// この箱の区間にする。
 struct InlineBox {
     row: ElemId,
-    style: std::rc::Rc<ComputedStyle>,
+    style: std::sync::Arc<ComputedStyle>,
     ancestors: Ancestors,
-    stack: std::rc::Rc<[StackLevel]>,
+    stack: std::sync::Arc<[StackLevel]>,
     /// 箱の書字方向。縦なら `true`。
     vertical: bool,
     /// ページの向きと違うときの、箱の向き。
@@ -8470,7 +8472,7 @@ impl InlineBox {
     fn out_of_flow(&self) -> OutOfFlow {
         OutOfFlow {
             elem: self.row,
-            style: std::rc::Rc::clone(&self.style),
+            style: std::sync::Arc::clone(&self.style),
             inner_box: false,
             image: false,
             ancestors: self.ancestors.clone(),
@@ -8569,7 +8571,7 @@ type BoxTransform<'a> = (&'a ComputedStyle, (f32, f32, f32, f32));
 
 /// 祖先の位置と大きさを外から順に解く。CSS だけで決まらない辺を使う祖先があれば `None`。
 fn containing_base<'a>(
-    ancestors: &'a [(ElemId, std::rc::Rc<ComputedStyle>)],
+    ancestors: &'a [(ElemId, std::sync::Arc<ComputedStyle>)],
     place: &PageBox,
     starts: &FlowStarts,
 ) -> Option<Base<'a>> {
@@ -8721,22 +8723,22 @@ fn resolve_chain(
     table: &ElemTable,
     css: &StyleSheet,
     resolve_ctx: &ResolveContext,
-    root_default: &std::rc::Rc<ComputedStyle>,
+    root_default: &std::sync::Arc<ComputedStyle>,
     rows: &[ElemId],
     refs: &[&ElemRef],
-) -> Vec<(u32, std::rc::Rc<ComputedStyle>)> {
+) -> Vec<(u32, std::sync::Arc<ComputedStyle>)> {
     let position_free = css.selector_relations().position_free();
-    let mut out: Vec<(u32, std::rc::Rc<ComputedStyle>)> = Vec::with_capacity(rows.len());
+    let mut out: Vec<(u32, std::sync::Arc<ComputedStyle>)> = Vec::with_capacity(rows.len());
     let mut parent_id = u32::MAX;
     for depth in 1..=rows.len() {
         let parent_style = match out.last() {
-            Some((_, st)) => std::rc::Rc::clone(st),
-            None => std::rc::Rc::clone(root_default),
+            Some((_, st)) => std::sync::Arc::clone(st),
+            None => std::sync::Arc::clone(root_default),
         };
         let id = cache.child(table, parent_id, rows[depth - 1], position_free, || {
             css.resolve_step(&refs[..depth], &parent_style, resolve_ctx, depth == 1)
         });
-        out.push((id, std::rc::Rc::clone(&cache.nodes[id as usize].2)));
+        out.push((id, std::sync::Arc::clone(&cache.nodes[id as usize].2)));
         parent_id = id;
     }
     out
@@ -8750,11 +8752,11 @@ fn resolve_in_ruby(
     table: &ElemTable,
     css: &StyleSheet,
     resolve_ctx: &ResolveContext,
-    root_default: &std::rc::Rc<ComputedStyle>,
+    root_default: &std::sync::Arc<ComputedStyle>,
     leaf: ElemId,
     ruby: ElemId,
     ruby_opacity: f32,
-) -> std::rc::Rc<ComputedStyle> {
+) -> std::sync::Arc<ComputedStyle> {
     if leaf == ruby {
         return resolve_cached(cache, table, css, resolve_ctx, root_default, leaf);
     }
@@ -8790,36 +8792,36 @@ fn resolve_cached(
     table: &ElemTable,
     css: &StyleSheet,
     resolve_ctx: &ResolveContext,
-    root_default: &std::rc::Rc<ComputedStyle>,
+    root_default: &std::sync::Arc<ComputedStyle>,
     leaf: ElemId,
-) -> std::rc::Rc<ComputedStyle> {
+) -> std::sync::Arc<ComputedStyle> {
     // 同じ行を引いたことがあれば、節からそのまま返す。
     if let Some(&node) = cache.row_node.get(leaf.index()) {
         if node != u32::MAX {
-            return std::rc::Rc::clone(&cache.nodes[node as usize].2);
+            return std::sync::Arc::clone(&cache.nodes[node as usize].2);
         }
     }
     let position_free = css.selector_relations().position_free();
     // 親の行を引いてあれば、親の節から 1 段だけ引く。鎖は、スタイルを解くときにだけ作る。
     let parent_node = table.parent(leaf).map(|row| cache.node_of(row));
     if let Some(parent_node) = parent_node.filter(|&node| node != u32::MAX) {
-        let parent_style = std::rc::Rc::clone(&cache.nodes[parent_node as usize].2);
+        let parent_style = std::sync::Arc::clone(&cache.nodes[parent_node as usize].2);
         let node = cache.child(table, parent_node, leaf, position_free, || {
             css.resolve_step(&table.chain(leaf).refs(), &parent_style, resolve_ctx, false)
         });
-        return std::rc::Rc::clone(&cache.nodes[node as usize].2);
+        return std::sync::Arc::clone(&cache.nodes[node as usize].2);
     }
     let chain = table.chain(leaf);
     let rows = chain.ids();
     let refs = chain.refs();
     let mut parent_id = u32::MAX;
-    let mut style = std::rc::Rc::clone(root_default);
+    let mut style = std::sync::Arc::clone(root_default);
     for depth in 1..=rows.len() {
         let parent_style = style;
         parent_id = cache.child(table, parent_id, rows[depth - 1], position_free, || {
             css.resolve_step(&refs[..depth], &parent_style, resolve_ctx, depth == 1)
         });
-        style = std::rc::Rc::clone(&cache.nodes[parent_id as usize].2);
+        style = std::sync::Arc::clone(&cache.nodes[parent_id as usize].2);
     }
     style
 }
@@ -9351,7 +9353,7 @@ impl TextFloatPlanner {
     /// このブロックの区間が、float の組に入れてよい形か。表・flex・grid・段組み・位置を指定した
     /// 箱・ほかの書字方向の箱・画像や改ページを含むものは入れない。
     fn block_fits(
-        chain: &[(u32, std::rc::Rc<ComputedStyle>)],
+        chain: &[(u32, std::sync::Arc<ComputedStyle>)],
         path: &[&ElemRef],
         from: usize,
         segs: &[Segment],
@@ -9393,7 +9395,7 @@ impl TextFloatPlanner {
     }
 
     /// 後ろの箱になる要素の添字。`from` から葉までで、いちばん外の `overflow` が `visible` 以外の要素。
-    fn beside_depth(chain: &[(u32, std::rc::Rc<ComputedStyle>)], from: usize) -> Option<usize> {
+    fn beside_depth(chain: &[(u32, std::sync::Arc<ComputedStyle>)], from: usize) -> Option<usize> {
         (from..chain.len()).find(|&k| {
             let st = &chain[k].1;
             st.overflow_x != Overflow::Visible || st.overflow_y != Overflow::Visible
@@ -9401,7 +9403,11 @@ impl TextFloatPlanner {
     }
 
     /// `from` 以降の要素（float の要素とその中）に、`padding` か枠があるか。
-    fn has_inset(chain: &[(u32, std::rc::Rc<ComputedStyle>)], from: usize, vertical: bool) -> bool {
+    fn has_inset(
+        chain: &[(u32, std::sync::Arc<ComputedStyle>)],
+        from: usize,
+        vertical: bool,
+    ) -> bool {
         chain[from..].iter().any(|(_, st)| {
             let (is, ie, cs, ce) = box_insets(st, vertical);
             is + ie + cs + ce > 0.0
@@ -9410,7 +9416,7 @@ impl TextFloatPlanner {
 
     fn observe(
         &mut self,
-        chain: &[(u32, std::rc::Rc<ComputedStyle>)],
+        chain: &[(u32, std::sync::Arc<ComputedStyle>)],
         path: &[&ElemRef],
         range: std::ops::Range<usize>,
         segments: &mut [Segment],
@@ -9673,7 +9679,7 @@ fn adds_line_padding(style: &ComputedStyle, ground: bool) -> bool {
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn line_margins(
-    chain: &[(u32, std::rc::Rc<ComputedStyle>)],
+    chain: &[(u32, std::sync::Arc<ComputedStyle>)],
     vertical: bool,
     length: f32,
     // 余白を別の所で当てる要素の、`chain` の中の番号。
@@ -9783,7 +9789,7 @@ fn flow_align(style: &ComputedStyle, vertical: bool) -> TextAlign {
 /// ブロックは 0 にする。
 fn least_block_extent(
     block: &Block,
-    chain: &[(u32, std::rc::Rc<ComputedStyle>)],
+    chain: &[(u32, std::sync::Arc<ComputedStyle>)],
     refs: &[&ElemRef],
     line_len: f32,
 ) -> f32 {
@@ -9822,18 +9828,18 @@ fn least_block_extent(
 
 /// 背景を除いたスタイル。紙の版面の `html` と `body` の背景は紙の地に描くので、段落の後ろには
 /// 敷かない。
-fn stripped_of_background(st: &std::rc::Rc<ComputedStyle>) -> std::rc::Rc<ComputedStyle> {
+fn stripped_of_background(st: &std::sync::Arc<ComputedStyle>) -> std::sync::Arc<ComputedStyle> {
     if st.background_color.is_none()
         && st.background_gradient.is_none()
         && st.background_image.is_none()
     {
-        return std::rc::Rc::clone(st);
+        return std::sync::Arc::clone(st);
     }
     let mut own = (**st).clone();
     own.background_color = None;
     own.background_gradient = None;
     own.background_image = None;
-    std::rc::Rc::new(own)
+    std::sync::Arc::new(own)
 }
 
 // 塊を飛ばす条件や counter の順を変える時は、`generated.rs`（読み上げの木）も同じに変える。
@@ -9889,9 +9895,9 @@ fn chapter_segments(
         .first()
         .map(|b| css.with_root_rem(elems.chain(b.elem).root(), resolve_ctx));
     let resolve_ctx = rooted_ctx.as_ref().unwrap_or(resolve_ctx);
-    // 計算済みスタイルは Rc で共有し、ヒット時のパス複製と構造体複製を避ける。
+    // 計算済みスタイルは Arc で共有し、ヒット時のパス複製と構造体複製を避ける。
     let mut style_cache = StyleCache::new();
-    let root_default = std::rc::Rc::new(ComputedStyle {
+    let root_default = std::sync::Arc::new(ComputedStyle {
         font_size: resolve_ctx.root_font_size,
         text_align: if run_shared.paper {
             TextAlign::Start
@@ -9909,9 +9915,10 @@ fn chapter_segments(
     let has_before = css.has_pseudo("before");
     let has_after = css.has_pseudo("after");
     // 経路の値が等しいものは、スタイルの木の同じ節に集まるので、節の番号で引く。
-    let mut marker_cache: HashMap<u32, Option<std::rc::Rc<ComputedStyle>>> = HashMap::new();
-    let mut first_line_cache: HashMap<u32, Option<std::rc::Rc<ComputedStyle>>> = HashMap::new();
-    let mut first_letter_cache: HashMap<u32, Option<std::rc::Rc<ComputedStyle>>> = HashMap::new();
+    let mut marker_cache: HashMap<u32, Option<std::sync::Arc<ComputedStyle>>> = HashMap::new();
+    let mut first_line_cache: HashMap<u32, Option<std::sync::Arc<ComputedStyle>>> = HashMap::new();
+    let mut first_letter_cache: HashMap<u32, Option<std::sync::Arc<ComputedStyle>>> =
+        HashMap::new();
 
     let mut float_cx = TextFloatCx {
         #[cfg(test)]
@@ -9922,8 +9929,10 @@ fn chapter_segments(
     };
     let mut float_planner = TextFloatPlanner::new();
     // 背景を外した `html` と `body` のスタイル（元のスタイルと組）。ブロックごとに写さない。
-    let mut without_background: [Option<(std::rc::Rc<ComputedStyle>, std::rc::Rc<ComputedStyle>)>;
-        2] = [None, None];
+    let mut without_background: [Option<(
+        std::sync::Arc<ComputedStyle>,
+        std::sync::Arc<ComputedStyle>,
+    )>; 2] = [None, None];
     let mut list_numbers = list_numbers::ListNumbers::default();
     let mut prev_container_key: Option<String> = None;
     // CSS counters: name -> stack of values (nested scopes).
@@ -9997,7 +10006,7 @@ fn chapter_segments(
         if run.shared.paper {
             for ((_, st), elem) in chain.iter_mut().zip(&block_refs).take(2) {
                 if matches!(&*elem.tag, "html" | "body") && !st.transform.is_empty() {
-                    std::rc::Rc::make_mut(st).transform.clear();
+                    std::sync::Arc::make_mut(st).transform.clear();
                 }
             }
         }
@@ -10011,8 +10020,8 @@ fn chapter_segments(
         // 経路の値が決まる節の番号（スタイルの木の節は、経路の値が等しければ同じ）。
         let block_node = chain.last().map_or(u32::MAX, |(id, _)| *id);
         let block_style = match chain.last() {
-            Some((_, st)) => std::rc::Rc::clone(st),
-            None => std::rc::Rc::clone(&root_default),
+            Some((_, st)) => std::sync::Arc::clone(st),
+            None => std::sync::Arc::clone(&root_default),
         };
         // 中身を飛ばす要素の塊は、中身の無い要素と同じで何も出さない。
         if block_style.display_none
@@ -10212,7 +10221,7 @@ fn chapter_segments(
             } else {
                 let resolved = css
                     .resolve_pseudo_with_parent(&block_refs, &block_style, resolve_ctx, "marker")
-                    .map(std::rc::Rc::new);
+                    .map(std::sync::Arc::new);
                 marker_cache.insert(block_node, resolved.clone());
                 resolved
             };
@@ -10305,7 +10314,7 @@ fn chapter_segments(
         let mut block_border = None;
         let mut block_columns = None;
         let mut block_radius = 0.0f32;
-        let mut box_style_rc: Option<std::rc::Rc<ComputedStyle>> = None;
+        let mut box_style_rc: Option<std::sync::Arc<ComputedStyle>> = None;
         let mut box_depth = None;
         // セルの中の塊の区間は行にまとめるので、流れから外す印も行の要素までで決める。
         let out_of_flow_depth = out_of_flow_at(
@@ -10319,7 +10328,7 @@ fn chapter_segments(
             if block.tag == "hr" && depth == block_len {
                 break;
             }
-            let mut st = std::rc::Rc::clone(&chain[depth - 1].1);
+            let mut st = std::sync::Arc::clone(&chain[depth - 1].1);
             // 根の要素の背景はページの地なので、箱には塗らない。利用者が背景色を選んでいるときは、
             // ページの地と同じに扱う `body` の背景も塗らない。
             let ground = depth == 1
@@ -10329,16 +10338,16 @@ fn chapter_segments(
             if ground && has_background(&st) {
                 let kept = &mut without_background[depth - 1];
                 st = match kept {
-                    Some((from, bare)) if std::rc::Rc::ptr_eq(from, &st) => {
-                        std::rc::Rc::clone(bare)
+                    Some((from, bare)) if std::sync::Arc::ptr_eq(from, &st) => {
+                        std::sync::Arc::clone(bare)
                     }
                     _ => {
                         let mut bare = (*st).clone();
                         bare.background_color = None;
                         bare.background_gradient = None;
                         bare.background_image = None;
-                        let bare = std::rc::Rc::new(bare);
-                        *kept = Some((std::rc::Rc::clone(&st), std::rc::Rc::clone(&bare)));
+                        let bare = std::sync::Arc::new(bare);
+                        *kept = Some((std::sync::Arc::clone(&st), std::sync::Arc::clone(&bare)));
                         bare
                     }
                 };
@@ -10365,7 +10374,7 @@ fn chapter_segments(
                 let own = if run_shared.paper && block.tag == "body" {
                     stripped_of_background(&block_style)
                 } else {
-                    std::rc::Rc::clone(match cell {
+                    std::sync::Arc::clone(match cell {
                         Some(c) => &chain[c.row_depth - 1].1,
                         None => &block_style,
                     })
@@ -10379,7 +10388,7 @@ fn chapter_segments(
             out_of_flow_depth.as_ref().map(|(k, ancestors)| {
                 Box::new(OutOfFlow {
                     elem: block_rows[*k],
-                    style: std::rc::Rc::clone(&chain[*k].1),
+                    style: std::sync::Arc::clone(&chain[*k].1),
                     inner_box: box_depth.is_some_and(|d| d > *k),
                     image: false,
                     ancestors: ancestors.clone(),
@@ -10400,7 +10409,7 @@ fn chapter_segments(
             let resolved = css
                 .resolve_pseudo_with_parent(&block_refs, &block_style, resolve_ctx, "first-line")
                 .map(|style| declared_first_line(style, &block_style, settings))
-                .map(std::rc::Rc::new);
+                .map(std::sync::Arc::new);
             first_line_cache.insert(block_node, resolved.clone());
             resolved.as_deref().cloned().map(Box::new)
         };
@@ -10411,7 +10420,7 @@ fn chapter_segments(
         } else {
             let resolved = css
                 .resolve_pseudo_with_parent(&block_refs, &block_style, resolve_ctx, "first-letter")
-                .map(std::rc::Rc::new);
+                .map(std::sync::Arc::new);
             first_letter_cache.insert(block_node, resolved.clone());
             resolved
         };
@@ -10442,7 +10451,7 @@ fn chapter_segments(
         let container_tag: Option<Box<ContainerTag>> = {
             let mut found = None;
             for depth in 1..=block_len {
-                let st = std::rc::Rc::clone(&chain[depth - 1].1);
+                let st = std::sync::Arc::clone(&chain[depth - 1].1);
                 if matches!(
                     st.display,
                     Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
@@ -10947,7 +10956,7 @@ fn chapter_segments(
                             };
                             inline_boxes.push(InlineBox {
                                 row: rows[k],
-                                style: std::rc::Rc::clone(&styles[k].1),
+                                style: std::sync::Arc::clone(&styles[k].1),
                                 ancestors,
                                 stack: stack_of(&styles, &rows, &refs, k),
                                 vertical: own,
@@ -11930,7 +11939,7 @@ fn chapter_segments(
                                 let own = if rt_side {
                                     let mut own = (*own).clone();
                                     own.font_size *= reading_scale;
-                                    std::rc::Rc::new(own)
+                                    std::sync::Arc::new(own)
                                 } else {
                                     own
                                 };
@@ -11942,7 +11951,7 @@ fn chapter_segments(
                                 };
                                 apply_counters(&pseudo, &mut counters);
                                 let pseudo =
-                                    warichu::scaled(&open_warichu, std::rc::Rc::new(pseudo));
+                                    warichu::scaled(&open_warichu, std::sync::Arc::new(pseudo));
                                 // 親の字は本文の位置、読みの字は読みの中の番号で持つ。
                                 let inside = if entering { mark.start } else { mark.end };
                                 let at = *char_offset
@@ -12143,7 +12152,7 @@ fn chapter_segments(
                     // 本文が `alttext` の式は、著者の書いた文なので、本文と同じに折り返す。
                     let described = replaced || crate::html::math_alttext(markup).is_some();
                     if !described {
-                        std::rc::Rc::make_mut(&mut wrapping.shape).overflow_wrap =
+                        std::sync::Arc::make_mut(&mut wrapping.shape).overflow_wrap =
                             crate::css::OverflowWrap::Anywhere;
                     }
                     // `alttext` の改行とタブは、空白として置く。本文の位置は元の字で数える。
@@ -19517,7 +19526,7 @@ pub(crate) struct HiddenStyles {
     css: Arc<StyleSheet>,
     state: RunState,
     cache: StyleCache,
-    root_default: std::rc::Rc<ComputedStyle>,
+    root_default: std::sync::Arc<ComputedStyle>,
     font_size: f32,
     page_width: f32,
     page_height: f32,
@@ -19552,7 +19561,7 @@ impl HiddenStyles {
             css: Arc::clone(css),
             state: RunState::new(&shared.limits),
             cache: StyleCache::new(),
-            root_default: std::rc::Rc::new(ComputedStyle {
+            root_default: std::sync::Arc::new(ComputedStyle {
                 font_size: settings.font_size,
                 ..ComputedStyle::default()
             }),
@@ -19637,7 +19646,7 @@ impl HiddenStyles {
         }
     }
 
-    fn resolve(&mut self, elems: &ElemTable, elem: ElemId) -> std::rc::Rc<ComputedStyle> {
+    fn resolve(&mut self, elems: &ElemTable, elem: ElemId) -> std::sync::Arc<ComputedStyle> {
         self.ensure_root(elems, elem);
         let ctx = self.context(&self.state);
         resolve_cached(
@@ -23930,7 +23939,7 @@ mod table_alloc_tests {
             &LayoutSettings::default(),
             &Default::default(),
         );
-        let shape = std::rc::Rc::make_mut(&mut style.shape);
+        let shape = std::sync::Arc::make_mut(&mut style.shape);
         shape.word_lang = lang;
         let mut items = Vec::new();
         push_horizontal_text(&mut shaper, text, 20.0, &style, 0, &mut items);
@@ -24121,7 +24130,7 @@ mod hyphen_tests {
             &LayoutSettings::default(),
             &Default::default(),
         );
-        let shape = std::rc::Rc::make_mut(&mut style.shape);
+        let shape = std::sync::Arc::make_mut(&mut style.shape);
         shape.word_lang = word_lang;
         shape.family = family;
         let mut items = Vec::new();
@@ -24504,7 +24513,7 @@ mod hyphen_tests {
             .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
         let mut shaper = Shaper::new(&mut fs);
         let style = RunStyle {
-            shape: std::rc::Rc::new(ShapeStyle {
+            shape: std::sync::Arc::new(ShapeStyle {
                 hidden: false,
                 mincho: None,
                 family: FamilyChoice::Serif,
@@ -24587,7 +24596,7 @@ mod hyphen_tests {
         assert_eq!(chars, "hyphenation");
         // hyphens: none suppresses the break point entirely.
         let mut style = style.clone();
-        std::rc::Rc::make_mut(&mut style.shape).hyphens = Hyphens::None;
+        std::sync::Arc::make_mut(&mut style.shape).hyphens = Hyphens::None;
         let mut items = Vec::new();
         push_horizontal_text(
             &mut shaper,
@@ -25066,7 +25075,7 @@ mod glyph_tests {
         let mut shaper = Shaper::new(&mut fs);
         let mut style = plain_style();
         // U+200B だけが範囲の中なので、U+200B と U+2060 は 1 字ずつ別の部分になる。
-        std::rc::Rc::make_mut(&mut style.shape).unicode_ranges = vec![(0x200b, 0x200b)];
+        std::sync::Arc::make_mut(&mut style.shape).unicode_ranges = vec![(0x200b, 0x200b)];
         let mut visited = |pairs: usize| {
             let text = format!("。{}「", "\u{200b}\u{2060}".repeat(pairs));
             super::shaper::TIGHTEN_VISITED.with(|v| v.set(0));
@@ -25089,14 +25098,14 @@ mod glyph_tests {
         let serif = FamilyChoice::Name("HayateTestSerif".into());
         // 「。」だけが範囲の中なので、「「」は次の家族で整形する。
         let mut ranged = plain_style();
-        std::rc::Rc::make_mut(&mut ranged.shape).family = serif.clone();
-        std::rc::Rc::make_mut(&mut ranged.shape).fallback_family = serif.clone();
-        std::rc::Rc::make_mut(&mut ranged.shape).unicode_ranges = vec![(0x3002, 0x3002)];
+        std::sync::Arc::make_mut(&mut ranged.shape).family = serif.clone();
+        std::sync::Arc::make_mut(&mut ranged.shape).fallback_family = serif.clone();
+        std::sync::Arc::make_mut(&mut ranged.shape).unicode_ranges = vec![(0x3002, 0x3002)];
         // 頭の字体は「。」を持たないので、「。」だけを本の字体の面で整形する。
         let mut assigned = plain_style();
-        std::rc::Rc::make_mut(&mut assigned.shape).family =
+        std::sync::Arc::make_mut(&mut assigned.shape).family =
             FamilyChoice::Name("HayateTestOffsets".into());
-        std::rc::Rc::make_mut(&mut assigned.shape).book_faces = vec![(serif, Vec::new())];
+        std::sync::Arc::make_mut(&mut assigned.shape).book_faces = vec![(serif, Vec::new())];
         for (style, two_faces) in [(ranged, false), (assigned, true)] {
             let glyphs = shaper.shape("。「", 20.0, false, &style, 0);
             assert_eq!(glyphs.len(), 2);
@@ -25129,7 +25138,7 @@ mod glyph_tests {
             };
             let mut style = RunStyle::from_computed(&computed, &settings, &Default::default());
             // 機械に入っている字体の合字で確かめないように、字体を名指しする。
-            std::rc::Rc::make_mut(&mut style.shape).family =
+            std::sync::Arc::make_mut(&mut style.shape).family =
                 FamilyChoice::Name("HayateTestLigatures".into());
             let glyphs = shaper.shape(text, 20.0, false, &style, 0);
             if text.is_ascii() {
@@ -25626,7 +25635,7 @@ mod glyph_tests {
         style.paint.decoration_style = Some(DecorationStyle::Wavy);
         style.paint.decoration_color = Some([5, 6, 7, 8]);
         style.paint.decoration_thickness = Some(2.5);
-        std::rc::Rc::make_mut(&mut style.shape).baseline_shift = 0.25;
+        std::sync::Arc::make_mut(&mut style.shape).baseline_shift = 0.25;
         let glyphs = shaper.shape("abc", 20.0, false, &style, 0);
         assert_eq!(glyphs.len(), 3);
         let first = glyphs[0].deco.as_ref().expect("装飾がある");
@@ -25650,8 +25659,8 @@ mod glyph_tests {
         let mut fs = fonts();
         let mut shaper = Shaper::new(&mut fs);
         let mut style = plain_style();
-        std::rc::Rc::make_mut(&mut style.shape).emphasis = true;
-        std::rc::Rc::make_mut(&mut style.shape).emphasis_under = true;
+        std::sync::Arc::make_mut(&mut style.shape).emphasis = true;
+        std::sync::Arc::make_mut(&mut style.shape).emphasis_under = true;
         style.paint.underline = true;
         let glyphs = shaper.shape("a b", 20.0, false, &style, 0);
         assert_eq!(glyphs.len(), 3);
@@ -25696,7 +25705,7 @@ mod glyph_tests {
         let mut fs = fonts();
         let mut shaper = Shaper::new(&mut fs);
         let mut style = plain_style();
-        std::rc::Rc::make_mut(&mut style.shape).emphasis = true;
+        std::sync::Arc::make_mut(&mut style.shape).emphasis = true;
         let glyphs = shaper.shape("ab", 20.0, false, &style, 0);
         for g in &glyphs {
             assert!(g.emphasis().is_some());
@@ -25711,7 +25720,7 @@ mod glyph_tests {
         let mut fs = fonts();
         let mut shaper = Shaper::new(&mut fs);
         let mut style = plain_style();
-        std::rc::Rc::make_mut(&mut style.shape).emphasis = true;
+        std::sync::Arc::make_mut(&mut style.shape).emphasis = true;
         let mut items: Vec<Item> = shaper
             .shape("abc", 20.0, false, &style, 0)
             .into_iter()
@@ -26047,7 +26056,7 @@ mod glyph_tests {
             };
             let mut style =
                 RunStyle::from_computed(&computed, &LayoutSettings::default(), &Default::default());
-            std::rc::Rc::make_mut(&mut style.shape).letter_spacing = letter_spacing;
+            std::sync::Arc::make_mut(&mut style.shape).letter_spacing = letter_spacing;
             let mut items = Vec::new();
             let text = "あ\u{2014}\u{2014}あ\u{2015}\u{2015}\u{2026}";
             push_vertical_text(&mut shaper, text, 40.0, &style, 0, &mut items);
@@ -26080,7 +26089,7 @@ mod glyph_tests {
         for orientation in [TextOrientation::Mixed, TextOrientation::Upright] {
             let mut style =
                 RunStyle::from_computed(&computed, &LayoutSettings::default(), &Default::default());
-            std::rc::Rc::make_mut(&mut style.shape).text_orientation = orientation;
+            std::sync::Arc::make_mut(&mut style.shape).text_orientation = orientation;
             style.paint.link = Some("x".into());
             let mut items = Vec::new();
             let text = "\u{2014}\u{2014}\u{2015}";
@@ -26580,8 +26589,8 @@ mod glyph_tests {
                 .collect();
             assert!(nodes[0] != nodes[1] && nodes[1] != nodes[2]);
             let style = |i: usize| &cache.nodes[nodes[i] as usize].2;
-            assert_eq!(std::rc::Rc::ptr_eq(style(0), style(1)), shared);
-            assert!(!std::rc::Rc::ptr_eq(style(0), style(2)));
+            assert_eq!(std::sync::Arc::ptr_eq(style(0), style(1)), shared);
+            assert!(!std::sync::Arc::ptr_eq(style(0), style(2)));
         }
     }
 
@@ -26612,8 +26621,8 @@ mod glyph_tests {
                 .map(|(row, &parent)| node(row, parent))
                 .collect();
             let style = |i: usize| &cache.nodes[children[i] as usize].2;
-            assert_eq!(std::rc::Rc::ptr_eq(style(0), style(1)), shared);
-            assert!(!std::rc::Rc::ptr_eq(style(0), style(2)));
+            assert_eq!(std::sync::Arc::ptr_eq(style(0), style(1)), shared);
+            assert!(!std::sync::Arc::ptr_eq(style(0), style(2)));
         }
     }
 

@@ -1788,6 +1788,12 @@ pub struct ComputedStyle {
     pub page_name: Option<String>,
 }
 
+/// 流し込みの途中の状態をスレッドの間で渡せるように、指定した値は `Send + Sync` に保つ。
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<ComputedStyle>();
+};
+
 impl Default for ComputedStyle {
     fn default() -> Self {
         Self {

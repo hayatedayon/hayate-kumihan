@@ -1788,7 +1788,7 @@ struct Typesetter<'a, 'b> {
     /// 組んでいる token が本文の字体のもの（`mtext`）。
     text_font: bool,
     /// 添字の深さごとの、式の字体の整形の指定。
-    shapes: [Option<std::rc::Rc<ShapeStyle>>; 3],
+    shapes: [Option<std::sync::Arc<ShapeStyle>>; 3],
     /// 字体に無い字の代わりの字形（U+FFFD）。
     missing: Option<(fontdb::ID, u16)>,
     /// 斜めの線と円に残る点の数。
@@ -1840,9 +1840,9 @@ impl Typesetter<'_, '_> {
                     .font_features
                     .push(("ssty".to_string(), u32::from(level.unsigned_abs())));
             }
-            std::rc::Rc::new(shape)
+            std::sync::Arc::new(shape)
         });
-        style.shape = std::rc::Rc::clone(shape);
+        style.shape = std::sync::Arc::clone(shape);
         style
     }
 
@@ -1929,9 +1929,9 @@ impl Typesetter<'_, '_> {
     fn shape_face(&mut self, text: &str, variant: Variant, cx: &Context) -> Vec<Glyph> {
         let (italic, bold) = faces_of(variant);
         let mut style = self.formula_style(cx);
-        std::rc::Rc::make_mut(&mut style.shape).italic |= italic;
+        std::sync::Arc::make_mut(&mut style.shape).italic |= italic;
         if bold {
-            std::rc::Rc::make_mut(&mut style.shape).weight = 700;
+            std::sync::Arc::make_mut(&mut style.shape).weight = 700;
         }
         self.shaper.shape(text, cx.size, false, &style, self.offset)
     }
@@ -2321,7 +2321,7 @@ impl Typesetter<'_, '_> {
     fn decoration(&mut self, ch: char, size: f32, cx: &Context) -> Option<Glyph> {
         self.text_font = false;
         let mut style = self.formula_style(cx);
-        std::rc::Rc::make_mut(&mut style.shape).emphasis = false;
+        std::sync::Arc::make_mut(&mut style.shape).emphasis = false;
         let mut glyph = self
             .shaper
             .shape(&ch.to_string(), size, false, &style, 0)
@@ -3377,7 +3377,7 @@ impl Typesetter<'_, '_> {
             let step = height / count as f32;
             // 部品は 4 種類なので、括弧 1 つにつき 1 度ずつ整形する。
             let mut piece_style = self.style.clone();
-            std::rc::Rc::make_mut(&mut piece_style.shape).emphasis = false;
+            std::sync::Arc::make_mut(&mut piece_style.shape).emphasis = false;
             piece_style.paint.color = g.color;
             let shaped: Vec<Option<Glyph>> = [Some(top), Some(ext), mid, Some(bottom)]
                 .iter()

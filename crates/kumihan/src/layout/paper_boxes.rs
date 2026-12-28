@@ -81,7 +81,7 @@ fn is_decorated(st: &ComputedStyle) -> bool {
 /// `refs[depth]` の要素の箱を置く印。飾りが無いか、大きさが CSS で決まらなければ `None`。
 /// 中身の無い静的な要素は、飾りが無くても `height` があれば、流れに場所を取る。
 pub(super) fn paper_box(
-    chain: &[(u32, std::rc::Rc<ComputedStyle>)],
+    chain: &[(u32, std::sync::Arc<ComputedStyle>)],
     refs: &[&ElemRef],
     rows: &[ElemId],
     depth: usize,
@@ -140,7 +140,7 @@ pub(super) fn paper_box(
     }
     let (style, ancestors, flow) = if absolute {
         let ancestors = containing_ancestors(&chain[..=depth], &refs[..=depth], rows, depth, true)?;
-        (std::rc::Rc::clone(st), ancestors, BoxFlow::Out)
+        (std::sync::Arc::clone(st), ancestors, BoxFlow::Out)
     } else {
         // 流れの中の箱は、流れの今の位置に置く。`relative` のずらしは余白に足す。
         let mut own = (**st).clone();
@@ -159,7 +159,7 @@ pub(super) fn paper_box(
         } else {
             BoxFlow::Over
         };
-        (std::rc::Rc::new(own), Default::default(), flow)
+        (std::sync::Arc::new(own), Default::default(), flow)
     };
     Some(OutOfFlow {
         elem: rows[depth],

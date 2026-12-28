@@ -144,12 +144,12 @@ impl Input {
             &crate::LayoutSettings::default(),
             &Default::default(),
         );
-        std::rc::Rc::make_mut(&mut style.shape).family = family.clone();
-        std::rc::Rc::make_mut(&mut style.shape).fallback_family = family;
-        std::rc::Rc::make_mut(&mut style.shape).weight = self.weight;
-        std::rc::Rc::make_mut(&mut style.shape).italic = self.italic;
-        std::rc::Rc::make_mut(&mut style.shape).font_stretch = self.stretch;
-        std::rc::Rc::make_mut(&mut style.shape).font_features = self.features.clone();
+        std::sync::Arc::make_mut(&mut style.shape).family = family.clone();
+        std::sync::Arc::make_mut(&mut style.shape).fallback_family = family;
+        std::sync::Arc::make_mut(&mut style.shape).weight = self.weight;
+        std::sync::Arc::make_mut(&mut style.shape).italic = self.italic;
+        std::sync::Arc::make_mut(&mut style.shape).font_stretch = self.stretch;
+        std::sync::Arc::make_mut(&mut style.shape).font_features = self.features.clone();
         style
     }
 
