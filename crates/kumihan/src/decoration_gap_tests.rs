@@ -4,7 +4,9 @@ use crate::book::{BookParts, ChapterPart};
 use crate::display::{DisplayItem, GlyphPlacement, Page, RectPlacement};
 use crate::{Engine, LayoutSettings};
 
-const CSS: &str = ".u{text-decoration:underline} .o{text-decoration:overline}";
+const CSS: &str = ".u{text-decoration:underline} .o{text-decoration:overline}\
+    .px{text-underline-offset:3px} .pc{text-underline-offset:10%} .low{text-underline-position:under}\
+    .left{text-underline-position:under left} .au{text-underline-offset:auto}";
 
 fn lay(body: &str, vertical: bool, font_size: f32) -> Page {
     let book = BookParts {
@@ -152,4 +154,39 @@ fn a_link_underline_follows_the_largest_glyph_of_the_link() {
         "{}",
         r.y - (big.y + big.cell_h)
     );
+}
+
+/// 下線の四角と、下線の付いた最初の字。
+fn underlined(class: &str, vertical: bool) -> (RectPlacement, GlyphPlacement) {
+    let body = format!("<p><span class=\"u {class}\">下線</span></p>");
+    let page = lay(&body, vertical, 20.0);
+    (rects(&page)[0].clone(), glyphs(&page)[0].clone())
+}
+
+#[test]
+fn an_underline_offset_is_measured_from_the_baseline_or_the_box_edge() {
+    let below = |class: &str| {
+        let (r, g) = underlined(class, false);
+        r.rect.y - g.y
+    };
+    let size = 20.0;
+    let baseline = size * crate::display::BASELINE_RATIO;
+    assert!(close(below(""), size * 1.1));
+    assert!(close(below("au"), size * 1.1));
+    assert!(close(below("px"), baseline + 3.0));
+    // 割合は要素の字の大きさに対する値。
+    assert!(close(below("pc"), baseline + 2.0));
+    assert!(close(below("px low"), size + 3.0));
+    // `auto` の位置は `under` でも変わらない。
+    assert!(close(below("low"), size * 1.1));
+}
+
+#[test]
+fn a_vertical_sideline_follows_the_offset_and_side() {
+    let (r, g) = underlined("px", true);
+    assert!(close(r.rect.x - (g.x + g.cell_w), 3.0));
+    let (r, g) = underlined("left px", true);
+    assert!(close(g.x - (r.rect.x + r.rect.width), 3.0));
+    let (r, g) = underlined("left", true);
+    assert!(close(g.x - (r.rect.x + r.rect.width), 2.0));
 }

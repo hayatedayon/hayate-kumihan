@@ -250,7 +250,7 @@ EPUB CSSプロファイルと電子書籍で使われるCSSを棚卸しし、
 | flex/grid細部（align-content、place-items、grid-area、grid-template-areas、auto-flow dense/column、明示配置） | 対応済み | |
 | 表（table-layout、border-collapse/spacing、caption-side、empty-cells） | 対応済み | |
 | @page（margin・マージンボックス）、@namespace、@property、@layer、@container、@scope | 対応済み | @page四辺marginを辺別に適用し、設定の余白があればそちらを使う（名前付き@page・`page:`指定・:firstに対応し、:left・:rightは`first_page_side`を指定したときだけ当てる。:blankは未適用）。@layerは宣言順・無名層・入れ子・!important反転まで、@scopeはルート/リミット/近接度まで、CSSネスト（&・暗黙子孫・入れ子at規則）に対応。@containerサイズはページ箱で評価（要素箱ではない）、style()クエリは継承カスタムプロパティで評価 |
-| list-style（position・image）、accent/caret-color、text-underline-offset | 対応済み | list-style-imageはインライン画像マーカー（読めなければ記号）で、`ul`・`ol` の指定を項目が継ぐ。文字列マーカー・symbols()にも対応 |
+| list-style（position・image）、accent/caret-color、text-underline-offset、text-underline-position | 対応済み | `text-underline-offset` の長さは、横書きでは字のベースラインから、`text-underline-position: under` と縦書きでは字の箱の端から下線まで。`auto` は今までどおり字の大きさの 0.1 の隙間。割合は要素の字の大きさに対して解いた長さで子に継ぐ。`left` は縦書きの側線を左に置き、`from-font` は `auto` と同じ。リンクの下線には効かない。list-style-imageはインライン画像マーカー（読めなければ記号）で、`ul`・`ol` の指定を項目が継ぐ。文字列マーカー・symbols()にも対応 |
 | EPUB CSSプロファイル別名・論理プロパティ | 対応済み | `-epub-`等の接頭辞を正規化（-epub-text-orientation等）。inline-size/block-size・border-inline/block・float/clear: inline-start/endを書き方向で解決。text-emphasis詳細（記号・色・位置）・full-width変換・column-span/rule・hyphenate-character/limit-chars・break recto/verso（白ページ挿入）に対応。break: columnの段内適用は未対応 |
 | @keyframes / アニメーション | 対象外 | 対応しない方針。静止状態で表示 |
 | 外部接続を要する値（外部url取得） | 対象外 | ネットワーク通信をしない設計。内部参照のみ解決 |

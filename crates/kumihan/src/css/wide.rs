@@ -125,6 +125,7 @@ table! {
     ["text-stroke"] true => |d, s| { let from = s.text_paint(); d.change_text_paint(|p| (p.width, p.color) = (from.width, from.color)); }
     ["paint-order"] true => |d, s| { let from = s.text_paint(); d.change_text_paint(|p| p.stroke_first = from.stroke_first); }
     ["text-underline-offset"] true => |d, s| { cp!(d, s; text_underline_offset); }
+    ["text-underline-position"] true => |d, s| { d.edges.copy_from(s.edges, EdgeRules::POSITION); }
     ["text-emphasis"] true => |d, s| { cp!(d, s; text_emphasis, emphasis_mark, emphasis_color, emphasis_under); }
     ["text-emphasis-style"] true => |d, s| { cp!(d, s; text_emphasis, emphasis_mark); }
     ["text-emphasis-color"] true => |d, s| { cp!(d, s; emphasis_color); }

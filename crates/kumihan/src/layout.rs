@@ -25,8 +25,9 @@ use crate::css::{
     Hyphens, ItemAlignment, JustifyContent, LineBreak, LineHeight, LineStyle, ObjectFit, Overflow,
     PageContext, PageParity, Position, ResolveContext, RubyOverhang, StyleSheet, TableLayout,
     TextAlign, TextAutospace, TextOrientation, TextOverflow, TextSpacingTrim, TextWrap, TrackSize,
-    TransformFn,
+    TransformFn, AUTO_UNDERLINE_OFFSET,
 };
+use crate::display::BASELINE_RATIO;
 use crate::display::{
     mark_positioned, restack, transformed_bounds, union_rect, ClipCoord, ClipPath, DisplayEffects,
     DisplayItem, FilterFn, GlyphKind, GlyphPlacement, Gradient, GradientKind, ImageHandle,
@@ -204,6 +205,10 @@ struct GlyphDeco {
     /// CSS の `color`。塗りの色と違う字の、下線の色を決める。
     text_color: Option<[u8; 4]>,
     decoration_thickness: Option<f32>,
+    /// `text-underline-offset` の px。`None` は `auto`。下線のある字だけが持つ。
+    underline_offset: Option<f32>,
+    /// 下線の置き方（[`EdgeRules::POSITION`] のビット）。
+    underline_position: u8,
     /// `vertical-align` baseline shift, ratio of font size.
     baseline_shift: f32,
     /// 字の要素の `line-height` の px（掛け直す前）。指定が無いか、読まないときは 0。
@@ -227,6 +232,8 @@ impl GlyphDeco {
             && self.decoration_color.is_none()
             && self.text_color.is_none()
             && self.decoration_thickness.is_none()
+            && self.underline_offset.is_none()
+            && self.underline_position == 0
             && self.baseline_shift == 0.0
             && self.line_height == 0.0
     }
@@ -490,6 +497,12 @@ impl Glyph {
     }
     fn decoration_thickness(&self) -> Option<f32> {
         self.deco.as_deref().and_then(|d| d.decoration_thickness)
+    }
+    fn underline_offset(&self) -> Option<f32> {
+        self.deco.as_deref().and_then(|d| d.underline_offset)
+    }
+    fn underline_position(&self) -> u8 {
+        self.deco.as_deref().map_or(0, |d| d.underline_position)
     }
     fn baseline_shift(&self) -> f32 {
         self.deco.as_deref().map_or(0.0, |d| d.baseline_shift)
@@ -1920,6 +1933,8 @@ struct PaintStyle {
     decoration_style: Option<DecorationStyle>,
     decoration_color: Option<[u8; 4]>,
     decoration_thickness: Option<f32>,
+    underline_offset: Option<f32>,
+    underline_position: u8,
     z_index: i32,
 }
 
@@ -2329,6 +2344,14 @@ impl RunStyle {
                 decoration_style: style.decoration_style,
                 decoration_color: style.decoration_color,
                 decoration_thickness: style.decoration_thickness,
+                underline_offset: (style.underline
+                    && style.text_underline_offset != AUTO_UNDERLINE_OFFSET)
+                    .then_some(style.text_underline_offset),
+                underline_position: if style.underline {
+                    style.edges.position()
+                } else {
+                    0
+                },
                 z_index: style.z_index,
             },
         }
@@ -17001,7 +17024,15 @@ fn push_decorations(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, 
     };
     if vertical {
         if g.underline() && !g.link_draws_underline() {
-            line(page, w + decoration_gap(g.font_size));
+            // 側線は字から離れる向きが正。`auto` は字の大きさに比例した隙間。
+            let gap = g
+                .underline_offset()
+                .unwrap_or_else(|| decoration_gap(g.font_size));
+            if g.underline_position() & EdgeRules::UNDER_LEFT != 0 {
+                line(page, -gap - t);
+            } else {
+                line(page, w + gap);
+            }
         }
         if g.overline() {
             line(page, -decoration_gap(g.font_size) - t);
@@ -17011,7 +17042,13 @@ fn push_decorations(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, 
         }
     } else {
         if g.underline() && !g.link_draws_underline() {
-            line(page, h + decoration_gap(g.font_size));
+            // 長さは、`under` なら箱の下の端、そうでなければ字のベースラインから測る。
+            let cross = match g.underline_offset() {
+                None => h + decoration_gap(g.font_size),
+                Some(offset) if g.underline_position() & EdgeRules::UNDER != 0 => h + offset,
+                Some(offset) => g.font_size * BASELINE_RATIO + offset,
+            };
+            line(page, cross);
         }
         if g.overline() {
             line(page, -decoration_gap(g.font_size) - t);
@@ -25530,6 +25567,8 @@ mod hyphen_tests {
                 decoration_style: None,
                 decoration_color: None,
                 decoration_thickness: None,
+                underline_offset: None,
+                underline_position: 0,
                 z_index: 0,
             },
         };

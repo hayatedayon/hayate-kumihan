@@ -1492,8 +1492,8 @@ fn set_given(given: &mut u8, bit: u8, on: bool) {
     }
 }
 
-/// 行の端の指定（`hanging-punctuation`、`text-indent` の `hanging`・`each-line`）を 1 バイトに
-/// まとめる。
+/// 行の端の指定（`hanging-punctuation`、`text-indent` の `hanging`・`each-line`）と下線の置き方
+/// （`text-underline-position`）を 1 バイトにまとめる。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct EdgeRules(u8);
 
@@ -1510,6 +1510,12 @@ impl EdgeRules {
     pub(crate) const INDENT_EACH_LINE: u8 = 8;
     /// `text_indent` が行の長さの割合。行を組むときに解く。
     pub(crate) const INDENT_PERCENT: u8 = 16;
+    /// `text-underline-position: under`。長さを字のベースラインでなく箱の下の端から測る。
+    pub(crate) const UNDER: u8 = 32;
+    /// 縦書きの側線を字の左に置く（`text-underline-position: left`）。
+    pub(crate) const UNDER_LEFT: u8 = 64;
+    /// `text-underline-position` が決めるビット。
+    pub(crate) const POSITION: u8 = Self::UNDER | Self::UNDER_LEFT;
 
     /// `text-indent` が決めるビット。
     pub(crate) const INDENT: u8 =
@@ -1521,6 +1527,11 @@ impl EdgeRules {
 
     pub(crate) fn set(&mut self, rule: u8, on: bool) {
         self.0 = if on { self.0 | rule } else { self.0 & !rule };
+    }
+
+    /// 下線の置き方のビット。
+    pub(crate) fn position(self) -> u8 {
+        self.0 & Self::POSITION
     }
 
     /// `rules` のビットだけを `from` から写す。
@@ -1804,7 +1815,8 @@ pub struct ComputedStyle {
     pub list_style_position: ListStylePosition,
     pub list_style_image: Option<String>,
     pub ruby_align: RubyAlign,
-    pub text_underline_offset: Option<f32>,
+    /// `text-underline-offset` の px。`auto` は [`AUTO_UNDERLINE_OFFSET`]。
+    pub text_underline_offset: f32,
     pub accent_color: Option<[u8; 4]>,
     pub caret_color: Option<[u8; 4]>,
     /// `text-emphasis-style` mark character (圏点の字形).
@@ -2036,7 +2048,7 @@ impl Default for ComputedStyle {
             list_style_position: ListStylePosition::Outside,
             list_style_image: None,
             ruby_align: RubyAlign::SpaceAround,
-            text_underline_offset: None,
+            text_underline_offset: AUTO_UNDERLINE_OFFSET,
             accent_color: None,
             caret_color: None,
             emphasis_mark: None,
@@ -5438,9 +5450,18 @@ fn apply_text_style_declaration(
         "counter-reset" => style.counter_reset = parse_counter_list(v, 0),
         "counter-increment" => style.counter_increment = parse_counter_list(v, 1),
         "counter-set" => style.counter_set = parse_counter_list(v, 0),
+        "text-underline-position" => {
+            if let Some(rules) = parse_underline_position(v) {
+                style.edges.copy_from(rules, EdgeRules::POSITION);
+            }
+        }
         "ruby-align" => style.ruby_align = RubyAlign::parse(&v.to_ascii_lowercase()),
         "text-underline-offset" => {
-            style.text_underline_offset = parse_length(v, em, ctx);
+            if v.trim().eq_ignore_ascii_case("auto") {
+                style.text_underline_offset = AUTO_UNDERLINE_OFFSET;
+            } else if let Some(px) = parse_length(v, em, ctx).filter(|px| px.is_finite()) {
+                style.text_underline_offset = px;
+            }
         }
         "text-decoration-skip-ink" => {}
         _ => return false,
@@ -9255,6 +9276,33 @@ fn parse_hanging_punctuation(v: &str) -> Option<EdgeRules> {
     (first || end || last).then_some(rules)
 }
 
+/// `text-underline-offset` の `auto`。有限でない決まった値なので、`auto` どうしは等しい。
+pub(crate) const AUTO_UNDERLINE_OFFSET: f32 = f32::INFINITY;
+
+/// `text-underline-position` の値: `auto | [ from-font | under ] || [ left | right ]`。
+/// `from-font` は字体の線の位置を読まないので、`auto` と同じに扱う。読めない語があれば読まない。
+fn parse_underline_position(v: &str) -> Option<EdgeRules> {
+    let mut rules = EdgeRules::default();
+    if v.trim().eq_ignore_ascii_case("auto") {
+        return Some(rules);
+    }
+    let (mut line, mut side) = (false, false);
+    for token in v.split_ascii_whitespace() {
+        let (seen, rule) = match &*ascii_lower(token) {
+            "from-font" => (&mut line, 0),
+            "under" => (&mut line, EdgeRules::UNDER),
+            "left" => (&mut side, EdgeRules::UNDER_LEFT),
+            "right" => (&mut side, 0),
+            _ => return None,
+        };
+        if std::mem::replace(seen, true) {
+            return None;
+        }
+        rules.set(rule, true);
+    }
+    (line || side).then_some(rules)
+}
+
 /// `font-size` のキーワード（`font` の一括指定の大きさにも書ける）。
 fn is_font_size_keyword(v: &str) -> bool {
     matches!(
@@ -10304,6 +10352,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "list-style-image",
     "ruby-align",
     "text-underline-offset",
+    "text-underline-position",
     "accent-color",
     "caret-color",
     "font",
@@ -12857,6 +12906,20 @@ mod tests {
         let unknown = style_with("writing-mode: vertical-rl; writing-mode: vertical-foo;");
         assert_eq!(unknown.writing_mode, Some(ElementWritingMode::VerticalRl));
         assert_eq!(style_with("writing-mode: vertical-foo;").writing_mode, None);
+    }
+
+    #[test]
+    fn the_underline_offset_auto_is_equal_to_itself_and_bad_values_are_ignored() {
+        let written = style_with("text-underline-offset: auto;").text_underline_offset;
+        assert_eq!(written, style_with("").text_underline_offset);
+        let kept = style_with("text-underline-offset: 3px; text-underline-offset: bogus;");
+        assert_eq!(kept.text_underline_offset, 3.0);
+        for value in ["under under", "left right", "under bogus"] {
+            let style = style_with(&format!("text-underline-position: {value};"));
+            assert_eq!(style.edges.position(), 0, "{value}");
+        }
+        let style = style_with("text-underline-position: left under;");
+        assert_eq!(style.edges.position(), EdgeRules::POSITION);
     }
 
     #[test]

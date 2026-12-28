@@ -2308,6 +2308,8 @@ fn painted_deco(shaped: Option<&GlyphDeco>, style: &RunStyle) -> Option<Arc<Glyp
     deco.decoration_style = paint.decoration_style;
     deco.decoration_color = paint.decoration_color;
     deco.decoration_thickness = paint.decoration_thickness;
+    deco.underline_offset = paint.underline_offset;
+    deco.underline_position = paint.underline_position;
     let lined = paint.underline || paint.overline || paint.line_through || paint.link.is_some();
     deco.text_color = (lined && paint.color != paint.text_color).then_some(paint.text_color);
     if let Some(mark) = &mut deco.emphasis {
