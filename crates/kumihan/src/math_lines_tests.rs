@@ -2091,25 +2091,116 @@ fn a_formula_in_a_font_with_a_math_table_takes_its_metrics() {
     assert_ne!(of(&table, '2').0, of(&fixed, '2').0);
 }
 
+/// MATH 表を持つ試験の字体を足し、`style` を付けた別行立ての式を組んだ字。
+fn with_test_table(
+    inner: &str,
+    style: &str,
+    generics: &[crate::GenericFamily],
+) -> Vec<GlyphPlacement> {
+    const TABLE: &[u8] = include_bytes!("../tests/fonts/HayateTestMathTable.ttf");
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let body = engine
+        .load_user_font_bytes(SERIF)
+        .unwrap()
+        .families
+        .remove(0);
+    engine.load_user_font_bytes(TABLE).unwrap();
+    let xhtml = mathml(inner, true).replace("<math ", &format!("<math {style} "));
+    let settings = LayoutSettings {
+        font_family: body,
+        generic_families: generics
+            .iter()
+            .map(|&g| (g, vec!["HayateTestMathTable".to_string()]))
+            .collect(),
+        ..Default::default()
+    };
+    let pages = engine
+        .session(book(&xhtml))
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages;
+    glyphs(&pages).into_iter().cloned().collect()
+}
+
+const TABLE_STYLE: &str = "style=\"font-family:HayateTestMathTable\"";
+
 fn first(all: &[GlyphPlacement], c: char) -> GlyphPlacement {
     all.iter().find(|g| g.source_char() == c).unwrap().clone()
 }
 
-/// 添字の添字は、字体の 2 つ目の添字向けの字形にする。
+/// 1 字の基に載せるアクセントは、表の取り付け位置をそろえ、基が `AccentBaseHeight` より高い分だけ
+/// 上げる。取り付け位置の無い字形は送り幅の中央を使う。
 #[test]
-fn a_second_level_script_takes_the_second_script_glyph() {
-    let inner = mathml(
-        "<msup><mn>1</mn><msup><mn>2</mn><mn>2</mn></msup></msup>",
-        true,
-    );
-    let pages = laid_in_test_table(&inner, "", None);
-    let twos: Vec<u16> = glyphs(&pages)
-        .iter()
-        .filter(|g| g.source_char() == '2')
-        .map(|g| g.glyph_id)
-        .collect();
-    assert_eq!(twos.len(), 2, "{twos:?}");
-    assert_ne!(twos[0], twos[1], "{twos:?}");
+fn an_accent_on_one_glyph_is_attached_where_the_font_says() {
+    let laid = |base: char| {
+        let inner =
+            format!("<mover accent=\"true\"><mn>{base}</mn><mo stretchy=\"false\">^</mo></mover>");
+        let all = with_test_table(&inner, TABLE_STYLE, &[]);
+        let (base, hat) = (first(&all, base), first(&all, '^'));
+        let size = base.font_size();
+        (
+            (hat.cell().x - base.cell().x) / size,
+            (base.cell().y - hat.cell().y) / size,
+        )
+    };
+    // 取り付け位置は `x` が 0.4em、`^` が 0.2em。`a` には無いので送り幅の中央の 0.3em。
+    // 箱の上端は `x` と `a` が 0.7em、「−」が 0.36em。
+    for (base, shift, raise) in [('x', 0.2, 0.25), ('a', 0.1, 0.25), ('\u{2212}', 0.1, 0.0)] {
+        let got = laid(base);
+        assert!(
+            (got.0 - shift).abs() < 0.01 && (got.1 - raise).abs() < 0.01,
+            "{base} {got:?}"
+        );
+    }
+}
+
+/// 大きな演算子の斜体の補正は、上下の添え物を左右に分け、横の添え物では上付きを右へ寄せる。
+#[test]
+fn scripts_of_a_large_operator_follow_its_italic_correction() {
+    for element in ["munderover", "msubsup"] {
+        let inner = format!("<{element}><mo>∑</mo><mn>1</mn><mn>3</mn></{element}>");
+        let all = with_test_table(&inner, TABLE_STYLE, &[]);
+        let apart = first(&all, '3').cell().x - first(&all, '1').cell().x;
+        let size = first(&all, '∑').font_size();
+        assert!(
+            (apart - size * 0.2).abs() < 0.05,
+            "{element} {apart} {size}"
+        );
+    }
+}
+
+/// 総称の `math` は、アプリが選んだ家族。CSS に書いた `math` が解けなければ次の家族を見る。
+/// 式の外の字は、`math` を無い家族として扱う。
+#[test]
+fn the_math_generic_stands_for_the_font_of_formulas() {
+    use crate::GenericFamily::Math;
+    let scale = |style: &str, generics: &[crate::GenericFamily]| {
+        let all = with_test_table("<msup><mn>2</mn><mn>3</mn></msup>", style, generics);
+        first(&all, '3').font_size() / first(&all, '2').font_size()
+    };
+    for (style, generics, expected) in [
+        ("", &[][..], 0.7),
+        ("", &[Math][..], 0.6),
+        ("style=\"font-family:math\"", &[Math][..], 0.6),
+        ("style=\"font-family:math\"", &[][..], 0.7),
+        (
+            "style=\"font-family:math,HayateTestMathTable\"",
+            &[][..],
+            0.6,
+        ),
+    ] {
+        let got = scale(style, generics);
+        assert!((got - expected).abs() < 0.01, "{style} {generics:?} {got}");
+    }
+    let outside = |style: &str| {
+        let inner = format!("<mtext {style}>ab</mtext>");
+        first(&with_test_table(&inner, "", &[Math]), 'a').font_id
+    };
+    assert_eq!(outside("style=\"font-family:math\""), outside(""));
 }
 
 /// 試験の字体を足し、式をその字体にする CSS を付けて組む。
@@ -2246,4 +2337,21 @@ fn a_font_of_the_book_with_a_math_table_is_used_for_formulas() {
     let scales = script_scale(&pages);
     assert_eq!(scales.len(), 1, "{scales:?}");
     assert!((scales[0] - 0.6).abs() < 0.01, "{scales:?}");
+}
+
+/// 添字の添字は、字体の 2 つ目の添字向けの字形にする。
+#[test]
+fn a_second_level_script_takes_the_second_script_glyph() {
+    let inner = mathml(
+        "<msup><mn>1</mn><msup><mn>2</mn><mn>2</mn></msup></msup>",
+        true,
+    );
+    let pages = laid_in_test_table(&inner, "", None);
+    let twos: Vec<u16> = glyphs(&pages)
+        .iter()
+        .filter(|g| g.source_char() == '2')
+        .map(|g| g.glyph_id)
+        .collect();
+    assert_eq!(twos.len(), 2, "{twos:?}");
+    assert_ne!(twos[0], twos[1], "{twos:?}");
 }

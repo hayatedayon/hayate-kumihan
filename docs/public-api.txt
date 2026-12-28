@@ -526,7 +526,7 @@ Format | enum [non_exhaustive] | { Epub, Aozora, Html, Markdown, Fb2, Mobi, Kfx,
     .SNIFF_LEN: const usize
     .sniff:fn(bytes: &[u8]) -> Option<Format>
     .from_extension:fn(extension: &str) -> Result<Format>
-GenericFamily | enum [non_exhaustive] | { Serif, SansSerif, Monospace, Cursive, Fantasy }
+GenericFamily | enum [non_exhaustive] | { Serif, SansSerif, Monospace, Cursive, Fantasy, Math }
     traits: Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
     auto: Send, Sync, Unpin
 GlyphBrush | enum [non_exhaustive] | { Solid(PaintColor), Linear(LinearBrush), Radial(RadialBrush), Sweep(SweepBrush) }

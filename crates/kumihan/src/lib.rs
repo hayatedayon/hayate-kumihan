@@ -876,6 +876,9 @@ pub enum GenericFamily {
     Cursive,
     /// `fantasy`.
     Fantasy,
+    /// `math`: the font of formulas. Text outside formulas treats it as a
+    /// family that is not installed.
+    Math,
 }
 
 // `generics[generic as usize]` は `ALL` の並びが列挙の並びと同じことに頼る。
@@ -904,12 +907,13 @@ const _: () = {
 
 impl GenericFamily {
     /// All of them, in the order of the variants.
-    pub(crate) const ALL: [GenericFamily; 5] = [
+    pub(crate) const ALL: [GenericFamily; 6] = [
         GenericFamily::Serif,
         GenericFamily::SansSerif,
         GenericFamily::Monospace,
         GenericFamily::Cursive,
         GenericFamily::Fantasy,
+        GenericFamily::Math,
     ];
 }
 

@@ -1849,6 +1849,8 @@ enum FamilyChoice {
     /// `cursive` と `fantasy`。アプリが家族を選んでいなければ、総称の serif の家族。
     Cursive,
     Fantasy,
+    /// 総称の `math`。式の字体を選ぶときだけ使い、式の外の字では入っていない家族と同じに扱う。
+    Math,
 }
 
 /// 設定の `font_family` に書いた並びの 1 つ。
@@ -1952,11 +1954,15 @@ fn book_family_name<'a>(entry: &'a str, font_aliases: &FontTable) -> Option<&'a 
                 .next()
                 .is_none() =>
         {
-            generic
+            generic.or_else(|| entry.eq_ignore_ascii_case("math").then_some(MATH_GENERIC))
         }
         _ => Some(entry),
     }
 }
+
+/// [`book_family_name`] が総称の `math` を表す値。名前は引用符を外してあるので、どの家族の名前とも
+/// 重ならない。
+const MATH_GENERIC: &str = "\"math";
 
 /// CSS の `hyphens`（`None` は指定なし）とアプリの設定から、実際に使う値を決める。
 fn effective_hyphens(css: Option<Hyphens>, setting: Hyphenation) -> Hyphens {
@@ -2003,6 +2009,7 @@ impl RunStyle {
         let pick = |name: Option<&str>| -> (FamilyChoice, Vec<(u32, u32)>) {
             match name {
                 None => (FamilyChoice::Body, Vec::new()),
+                Some(MATH_GENERIC) => (FamilyChoice::Math, Vec::new()),
                 Some(name) => match name.to_ascii_lowercase().as_str() {
                     "serif" => (FamilyChoice::Body, Vec::new()),
                     "sans-serif" | "sans" => (FamilyChoice::SansSerif, Vec::new()),
@@ -25667,6 +25674,7 @@ mod glyph_tests {
                 FamilyChoice::Monospace => "monospace".to_string(),
                 FamilyChoice::Cursive => "cursive".to_string(),
                 FamilyChoice::Fantasy => "fantasy".to_string(),
+                FamilyChoice::Math => "math".to_string(),
             }
         };
         // 先頭が無く、2 番目も無いときは、3 番目の総称を使う。
@@ -25693,6 +25701,19 @@ mod glyph_tests {
         );
         // 総称だけのときも、そのまま。
         assert_eq!(pick(&mut shaper, "monospace"), "monospace");
+        // `math` は式の字体の総称で、式の外の字では飛ばす。引用符で囲めば名前。
+        assert_eq!(pick(&mut shaper, "math, monospace"), "monospace");
+        let listed = |list: &str| {
+            let style = ComputedStyle {
+                font_family: Some(list.to_string()),
+                ..ComputedStyle::default()
+            };
+            let settings = LayoutSettings::default();
+            let run = RunStyle::from_computed(&style, &settings, &Default::default());
+            matches!(run.shape.family, FamilyChoice::Math)
+        };
+        assert!(listed("math, monospace"));
+        assert!(!listed("\"math\", monospace"));
         // どれも無いときは、本文の家族。ここでは明朝も無いので、本文の設定（`serif`）に名前が無い空の
         // 名前のまま（あとは代わりの字体の探し方に任せる）。
         assert_eq!(pick(&mut shaper, "A, B"), "name:");

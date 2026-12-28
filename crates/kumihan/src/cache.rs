@@ -432,6 +432,7 @@ pub(crate) fn settings_cache_key(settings: &LayoutSettings) -> u64 {
             GenericFamily::Monospace => 2,
             GenericFamily::Cursive => 3,
             GenericFamily::Fantasy => 4,
+            GenericFamily::Math => 5,
         });
         h.u64(names.len() as u64);
         for name in names {

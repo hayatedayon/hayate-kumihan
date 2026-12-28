@@ -195,6 +195,8 @@ fn svg_generics_stand_for_the_app_families() {
             GenericFamily::Monospace => SvgFamily::Monospace,
             GenericFamily::Cursive => SvgFamily::Cursive,
             GenericFamily::Fantasy => SvgFamily::Fantasy,
+            // SVG の中の文字は、式の字体の総称を使わない。
+            GenericFamily::Math => continue,
         };
         assert_eq!(svg.family_name(&family), APP, "{generic:?}");
         assert!(

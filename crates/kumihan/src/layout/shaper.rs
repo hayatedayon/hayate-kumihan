@@ -620,6 +620,8 @@ impl<'a> Shaper<'a> {
         let listed = std::iter::once(&style.family).chain(&style.family_rest);
         for family in listed {
             let found = match family {
+                // 解けない `math` は、次の家族を見る。
+                FamilyChoice::Math => self.generic_math(),
                 FamilyChoice::Name(name) => {
                     let name = self
                         .installed_name(name)
@@ -634,6 +636,16 @@ impl<'a> Shaper<'a> {
             };
             if found.is_some() {
                 return found;
+            }
+        }
+        self.generic_math()
+    }
+
+    /// 総称の `math` の家族。アプリが選んだ家族、OS によくある数学用の字体の順。
+    fn generic_math(&mut self) -> Option<(FamilyChoice, super::math_table::MathMetrics)> {
+        if let Some(name) = self.generics[GenericFamily::Math as usize].clone() {
+            if let Some(metrics) = self.math_metrics(&name) {
+                return Some((FamilyChoice::Name(name.into()), metrics));
             }
         }
         // OS の字体は字体を足し引きするまで変わらないので、答えは字体の一覧に覚える。
@@ -766,15 +778,16 @@ impl<'a> Shaper<'a> {
     }
 
     fn usable_family_of<'s>(&mut self, style: &'s ShapeStyle) -> &'s FamilyChoice {
-        let FamilyChoice::Name(first) = &style.family else {
-            return &style.family;
-        };
-        if self.is_installed(first) {
-            return &style.family;
+        // 式の外の字では、総称の `math` は入っていない家族と同じ。
+        match &style.family {
+            FamilyChoice::Name(first) if self.is_installed(first) => return &style.family,
+            FamilyChoice::Name(_) | FamilyChoice::Math => {}
+            _ => return &style.family,
         }
         for candidate in &style.family_rest {
             match candidate {
                 FamilyChoice::Name(name) if !self.is_installed(name) => continue,
+                FamilyChoice::Math => continue,
                 other => return other,
             }
         }
@@ -814,7 +827,10 @@ impl Shaper<'_> {
                 FamilyChoice::Monospace => {
                     Some(self.generic_name(GenericFamily::Monospace, Family::Monospace))
                 }
-                FamilyChoice::Body | FamilyChoice::Cursive | FamilyChoice::Fantasy => None,
+                FamilyChoice::Body
+                | FamilyChoice::Cursive
+                | FamilyChoice::Fantasy
+                | FamilyChoice::Math => None,
             };
             // 本の字体の面の名前は、一覧の本の字体を除いた探し方では見つからない。
             let name = name.filter(|name| {
@@ -866,7 +882,10 @@ impl Shaper<'_> {
             FamilyChoice::Monospace => {
                 self.generic_name(GenericFamily::Monospace, Family::Monospace)
             }
-            FamilyChoice::Body | FamilyChoice::Cursive | FamilyChoice::Fantasy => return None,
+            FamilyChoice::Body
+            | FamilyChoice::Cursive
+            | FamilyChoice::Fantasy
+            | FamilyChoice::Math => return None,
         };
         let db = self.fs.db();
         *self
@@ -1473,7 +1492,8 @@ impl Shaper<'_> {
                 | FamilyChoice::Book { .. }
                 | FamilyChoice::Body
                 | FamilyChoice::Cursive
-                | FamilyChoice::Fantasy,
+                | FamilyChoice::Fantasy
+                | FamilyChoice::Math,
             ) => {
                 debug_assert!(false, "解いていない家族");
                 Family::Serif

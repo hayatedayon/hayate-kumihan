@@ -65,6 +65,8 @@ pub(crate) struct TableMetrics {
     pub(super) lower_drop: f32,
     /// 独立した行の式の大きな演算子の、墨の高さの最小。
     pub(super) display_op_height: f32,
+    /// アクセントの字形が、基の高さがこれまでなら基線に置いてよい高さ。
+    pub(super) accent_base: f32,
 }
 
 /// MATH 表の定数の表の決まった長さ（バイト）。
@@ -172,6 +174,7 @@ impl MathMetrics {
             upper_rise: length(constants.upper_limit_baseline_rise_min().value, 0.0),
             lower_gap: length(constants.lower_limit_gap_min().value, 0.08),
             lower_drop: length(constants.lower_limit_baseline_drop_min().value, 0.0),
+            accent_base: length(constants.accent_base_height().value, 0.45),
             display_op_height: {
                 let ratio = f32::from(constants.display_operator_min_height()) / units;
                 if ratio <= 4.0 {
@@ -261,6 +264,8 @@ pub(super) struct Construction {
     pub(super) variants: Vec<(u16, f32, f32)>,
     pub(super) parts: Vec<Part>,
     pub(super) min_overlap: f32,
+    /// 組み立てた字形の斜体の補正。
+    pub(super) italics: f32,
 }
 
 /// 組み立ての部品。
@@ -334,6 +339,7 @@ pub(super) fn construction(
         }
     }
     if let Some(assembly) = found.assembly {
+        built.italics = ratio_within_2em(assembly.italics_correction.value, units);
         if usize::from(assembly.parts.len()) <= MAX_PARTS {
             for part in assembly.parts {
                 let full = (f32::from(part.full_advance) / units).min(MAX_PIECE_EM);
@@ -423,6 +429,8 @@ pub(super) fn assemble(
 pub(super) struct GlyphMath {
     /// 斜体の字の上付きを右へ寄せる量。
     pub(super) italics: f32,
+    /// アクセントを載せる位置（左端から、字の大きさに対する比）。指定が無ければ `None`。
+    pub(super) top_accent: Option<f32>,
     pub(super) top_right: Corner,
     pub(super) top_left: Corner,
     pub(super) bottom_right: Corner,
@@ -475,7 +483,11 @@ pub(super) fn glyph_math(data: &[u8], index: u32, glyph: u16) -> Option<GlyphMat
         .and_then(|t| t.get(id))
         .map_or(0.0, |v| ratio(v.value));
     let kerns = info.kern_infos.and_then(|t| t.get(id));
-    if italics == 0.0 && kerns.is_none() {
+    let top_accent = info
+        .top_accent_attachments
+        .and_then(|t| t.get(id))
+        .map(|v| ratio(v.value));
+    if italics == 0.0 && kerns.is_none() && top_accent.is_none() {
         return None;
     }
     let (top_right, top_left, bottom_right, bottom_left) = kerns
@@ -484,6 +496,7 @@ pub(super) fn glyph_math(data: &[u8], index: u32, glyph: u16) -> Option<GlyphMat
         });
     Some(GlyphMath {
         italics,
+        top_accent,
         top_right: corner(top_right),
         top_left: corner(top_left),
         bottom_right: corner(bottom_right),

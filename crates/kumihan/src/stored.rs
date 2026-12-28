@@ -132,7 +132,7 @@ names!(
 names!(
     GenericFamily, generic_family_name, parse_generic_family, check_generic_family, "generic family",
     Serif => "serif", SansSerif => "sans-serif", Monospace => "monospace",
-    Cursive => "cursive", Fantasy => "fantasy"
+    Cursive => "cursive", Fantasy => "fantasy", Math => "math"
 );
 
 impl Default for Stored {
