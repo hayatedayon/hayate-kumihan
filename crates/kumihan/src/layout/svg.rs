@@ -1413,6 +1413,12 @@ pub(super) struct SvgPreferred<'a> {
     pub(super) covers_cjk: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// このスレッドで SVG の字体の一覧を作った回数。
+    pub(super) static BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// 字体の家族の名前の、`svg` の字面に書く形。本の字体の内部の名前は、先頭の制御文字を除く。
 pub(super) fn written_family(name: &str) -> &str {
     name.strip_prefix('\u{1}').unwrap_or(name)
@@ -1448,6 +1454,8 @@ pub(super) fn build_svg_font_db(
 ) -> Arc<SvgFontDb> {
     use fontdb::Source as Src;
     use resvg::usvg::fontdb::Source as Dst;
+    #[cfg(test)]
+    BUILDS.with(|builds| builds.set(builds.get() + 1));
     let mut db = resvg::usvg::fontdb::Database::new();
     // Resolve generic keywords to their target family; named
     // families pass through.
@@ -1608,6 +1616,8 @@ pub(super) fn build_svg_font_db(
     // 本の字体の面は、字体の中の名前で読まれる。本文の字が引く内部の名前は先頭の制御文字を XML に
     // 書けないので、それを除いた名前の面を足して、`svg` の字から引けるようにする。
     let mut aliases = Vec::new();
+    // 本の字体のバイトと、その内部の名前（中身の値と長さ）。`font_print` はバイトを読まずに済む。
+    let mut book_data = Vec::new();
     for face in &infos {
         let (Src::Binary(data), Some((name, _))) = (&face.source, face.families.first()) else {
             continue;
@@ -1631,6 +1641,10 @@ pub(super) fn build_svg_font_db(
                 fontdb::Style::Italic => resvg::usvg::fontdb::Style::Italic,
                 fontdb::Style::Oblique => resvg::usvg::fontdb::Style::Oblique,
             };
+            book_data.push((
+                Arc::as_ptr(data).cast::<u8>(),
+                written_family(name).to_string(),
+            ));
             aliases.push(info);
         }
     }
@@ -1681,7 +1695,7 @@ pub(super) fn build_svg_font_db(
             }
         }
     }
-    let print = font_print(&db);
+    let print = font_print(&db, &book_data);
     Arc::new(SvgFontDb {
         db: Arc::new(db),
         print,
@@ -1690,18 +1704,27 @@ pub(super) fn build_svg_font_db(
 
 /// 字体の表を見分ける値。名前が同じでも中身の違う字体（本ごとの部分の字体）は別の値にする。
 #[cfg(feature = "svg")]
-fn font_print(db: &resvg::usvg::fontdb::Database) -> u64 {
+fn font_print(db: &resvg::usvg::fontdb::Database, book_data: &[(*const u8, String)]) -> u64 {
     use resvg::usvg::fontdb::{Family, Source};
     let mut key = Vec::new();
     for face in db.faces() {
         key.extend_from_slice(face.post_script_name.as_bytes());
         key.extend_from_slice(&face.index.to_le_bytes());
         match &face.source {
-            Source::Binary(data) => key.extend_from_slice(
-                &ImageId::of_bytes(data.as_ref().as_ref())
-                    .get()
-                    .to_le_bytes(),
-            ),
+            Source::Binary(data) => {
+                let data_ptr = Arc::as_ptr(data).cast::<u8>();
+                match book_data
+                    .iter()
+                    .find(|(ptr, _)| std::ptr::eq(*ptr, data_ptr))
+                {
+                    Some((_, name)) => key.extend_from_slice(name.as_bytes()),
+                    None => key.extend_from_slice(
+                        &ImageId::of_bytes(data.as_ref().as_ref())
+                            .get()
+                            .to_le_bytes(),
+                    ),
+                }
+            }
             Source::File(path) | Source::SharedFile(path, _) => {
                 key.extend_from_slice(path.as_os_str().as_encoded_bytes());
             }

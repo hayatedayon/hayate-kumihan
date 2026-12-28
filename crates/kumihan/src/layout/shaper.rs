@@ -475,7 +475,7 @@ impl<'a> Shaper<'a> {
     }
 
     /// 字体の名前の字体が、字体の一覧にあるか。
-    fn is_installed(&mut self, name: &str) -> bool {
+    pub(super) fn is_installed(&mut self, name: &str) -> bool {
         self.installed_name(name).is_some()
     }
 

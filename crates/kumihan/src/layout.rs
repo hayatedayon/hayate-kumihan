@@ -8453,6 +8453,14 @@ fn contains_ignore_case(bytes: &[u8], needle: &[u8]) -> bool {
         })
 }
 
+/// SVG の字体の一覧が家族の名前に直す総称の語（小文字）。
+fn is_generic_word(name: &str) -> bool {
+    matches!(
+        name,
+        "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy"
+    )
+}
+
 /// 字体の名前を、引用符で囲んだ並びにする。引用符の中に書けない名前と、XML で使えない字を持つ名前、
 /// 長すぎる名前は落とす。`quote` は、属性の中の引用符の書き方。
 fn svg_family_list(families: &[String], quote: &str) -> String {
@@ -8462,10 +8470,9 @@ fn svg_family_list(families: &[String], quote: &str) -> String {
         .iter()
         .filter(|name| {
             name.len() <= MAX_NAME_BYTES
-                && !name.chars().any(|c| {
-                    matches!(c, '\'' | '\\' | '\u{fffe}' | '\u{ffff}')
-                        || (c < ' ' && !matches!(c, '\t' | '\n' | '\r'))
-                })
+                && !name
+                    .chars()
+                    .any(|c| matches!(c, '\'' | '"' | '\\' | '\u{fffe}' | '\u{ffff}') || c < ' ')
         })
         .take(MAX_FAMILY_CANDIDATES + 1)
     {
@@ -8473,12 +8480,11 @@ fn svg_family_list(families: &[String], quote: &str) -> String {
             list.push_str(", ");
         }
         list.push_str(quote);
-        // 属性の値の中の `&`・`<`・`"` は、実体参照にする。
+        // 属性の値の中の `&`・`<` は、実体参照にする。
         for c in name.chars() {
             match c {
                 '&' => list.push_str("&amp;"),
                 '<' => list.push_str("&lt;"),
-                '"' => list.push_str("&quot;"),
                 c => list.push(c),
             }
         }
@@ -8533,7 +8539,9 @@ fn sized_svg(markup: &str, uses: SvgUses, cx: SvgContext<'_>) -> Option<Arc<[u8]
     let mut css = String::new();
     let declared = |property: u8| uses.root & cx.declared & property != 0;
     let missing = |property: u8| uses.root & property == 0;
-    if styled_size || declared(SVG_FONT_SIZE) {
+    // 数でない大きさは書かない。
+    if !cx.font.is_finite() {
+    } else if styled_size || declared(SVG_FONT_SIZE) {
         css.push_str(&format!(";font-size:{}px", cx.font));
     } else if let Some(value) = svg_root_attr(tag, "font-size") {
         match svg_length(value) {
@@ -8615,11 +8623,16 @@ fn sized_svg(markup: &str, uses: SvgUses, cx: SvgContext<'_>) -> Option<Arc<[u8]
             unless(!cx.italic, slant),
             slant.into(),
         );
-        let spacing = cx.letter_spacing.to_string();
+        let letter_spacing = if cx.letter_spacing.is_finite() {
+            cx.letter_spacing
+        } else {
+            0.0
+        };
+        let spacing = letter_spacing.to_string();
         inherit(
             SVG_SPACING,
             "letter-spacing",
-            unless(cx.letter_spacing == 0.0, &spacing),
+            unless(letter_spacing == 0.0, &spacing),
             format!("{spacing}px"),
         );
     }
@@ -11803,7 +11816,16 @@ fn chapter_segments(
                                         .map_or((400, false, 0.0), |shape| {
                                             (shape.weight, shape.italic, shape.letter_spacing)
                                         });
-                                    emphasis = (weight >= 600, italic);
+                                    // 太さと斜体を実際に足すときだけ、その面を写す。
+                                    let adds = |property: u8| {
+                                        uses.text
+                                            && (uses.root & property == 0
+                                                || declared & property != 0)
+                                    };
+                                    emphasis = (
+                                        weight >= 600 && adds(SVG_WEIGHT),
+                                        italic && adds(SVG_STYLE),
+                                    );
                                     let written = sized_svg(
                                         src,
                                         *uses,
@@ -11848,6 +11870,12 @@ fn chapter_segments(
                                     shaper.svg_serif(),
                                     shaper.chose_generic(crate::GenericFamily::Fantasy),
                                 ));
+                                // 作り直しても一覧が変わらない名前（入っていない名前と本の字体の
+                                // 名前。本の字体はいつも写す）は数えない。作り直しは、総称の語と入って
+                                // いる家族が初めて名指しされたときと、太字・斜体が初めて要るときだけ。
+                                families.retain(|name| {
+                                    is_generic_word(name) || shaper.is_installed(name)
+                                });
                                 let (bold, italic) = svg_font_emphasis(b);
                                 let (bold, italic) = (bold || emphasis.0, italic || emphasis.1);
                                 let known = svg_fonts

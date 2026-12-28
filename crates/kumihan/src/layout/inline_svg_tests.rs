@@ -564,9 +564,14 @@ fn a_name_that_cannot_be_written_is_left_out_of_the_list() {
         "a\\b".to_string(),
         "a\u{1}b".to_string(),
         "x".repeat(257),
-        "ok\"<".to_string(),
+        "a\"b".to_string(),
+        "a\tb".to_string(),
+        "ok<".to_string(),
     ];
-    assert_eq!(super::svg_family_list(&names, "'"), "'ok&quot;&lt;'");
+    assert_eq!(
+        super::svg_family_list(&names, "'"),
+        "'ok<'".replace('<', "&lt;")
+    );
     let many: Vec<String> = (0..20).map(|i| format!("f{i}")).collect();
     let list = super::svg_family_list(&many, "'");
     assert_eq!(list.split(", ").count(), super::MAX_FAMILY_CANDIDATES + 1);
@@ -778,4 +783,67 @@ fn the_text_of_a_written_svg_is_drawn_with_the_font_of_the_book() {
     let body = drawn("");
     let book = drawn(css);
     assert!(book != body);
+}
+
+/// 入っていない名前や本の字体の名前を絵ごとに変えても、字体の一覧は作り直さない。
+#[test]
+fn a_name_that_is_not_installed_does_not_rebuild_the_font_list() {
+    let builds = |names: usize| {
+        let body: String = (0..names)
+            .map(|i| {
+                let markup = drawing(
+                    "viewBox='0 0 40 20' width='40' height='20'",
+                    &format!("<text x='2' y='16' font-family='Nosuch{i}'>A</text>"),
+                );
+                format!("<p>x{markup}y</p>")
+            })
+            .collect();
+        let before = super::svg::BUILDS.with(std::cell::Cell::get);
+        pixels(&body, "", &LayoutSettings::default());
+        super::svg::BUILDS.with(std::cell::Cell::get) - before
+    };
+    assert_eq!(builds(1), 1);
+    assert_eq!(builds(20), 1);
+}
+
+/// システムの字体があっても、本の字体を指定した字の中の絵は本の字体で描く。
+#[test]
+fn the_font_of_the_book_is_used_with_system_fonts_too() {
+    let css = "@font-face { font-family: Emb; src: url(f.ttf) } .p { font-family: Emb }";
+    let markup = drawing(
+        "viewBox='0 0 40 20' width='40' height='20'",
+        "<text x='2' y='16'>AB</text>",
+    );
+    let drawn = |css: &str| {
+        let mut book = Inner {
+            chapters: vec![ChapterPart {
+                href: "c.xhtml".into(),
+                xhtml: format!("<html><body><p class='p'>x{markup}y</p></body></html>"),
+                linear: true,
+                ..Default::default()
+            }],
+            css_files: vec![("style.css".to_string(), css.to_string())],
+            css: css.to_string(),
+            ..Default::default()
+        }
+        .into_test_book();
+        book.fonts
+            .insert("f.ttf".to_string(), std::sync::Arc::new(CFF.to_vec()));
+        let mut engine = Engine::builder().build();
+        engine.load_user_font_bytes(SERIF).unwrap();
+        let mut session = engine.session(book).unwrap();
+        let page = session
+            .layout_chapter(0, &serif_body())
+            .unwrap()
+            .pages
+            .remove(0);
+        page.items
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Image(i) => Some(i.image().decode().unwrap().rgba().to_vec()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(drawn(css) != drawn(""));
 }
