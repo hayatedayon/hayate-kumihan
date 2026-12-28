@@ -545,6 +545,7 @@ dependencies = [
  "skrifa 0.44.0",
  "swash",
  "sys-locale",
+ "tiny-skia",
  "unicode-bidi",
  "unicode-linebreak",
  "unicode-normalization",
