@@ -14,7 +14,6 @@ use std::sync::Arc;
 use crate::assist::word_in_chapter;
 use crate::book::{PageProgressionDirection, PageSpreadSide};
 use crate::cache::{settings_cache_key, KeyWriter};
-use crate::chapter_fonts;
 use crate::control::{CancelToken, LayoutControl};
 use crate::css::StyleSheet;
 use crate::display::{
@@ -2580,8 +2579,7 @@ pub(crate) fn register_book_fonts(
         if book.font_orders.skipped.contains(css_href.as_str()) {
             continue;
         }
-        let sheet = StyleSheet::parse(css_text);
-        for face in &sheet.font_faces {
+        for face in &StyleSheet::font_faces_of(css_text) {
             // `src` は書かれた順に試し、読めない物と無い物は次へ進む。
             let mut registered = None;
             for src in std::iter::once(&face.src).chain(&face.other_srcs) {
@@ -2638,13 +2636,16 @@ pub(crate) fn register_book_fonts(
                 unicode_ranges: face.unicode_ranges.clone(),
                 declared: Vec::new(),
             };
-            let declared = chapter_fonts::declaration_key(css_href, face);
+            // 番号の無い宣言は、どの順にも無い。
+            let declared = book.font_orders.declarations.get(css_href, face);
             let at = *known.entry(AliasKey::of(&alias)).or_insert_with(|| {
                 aliases.push(alias);
                 aliases.len() - 1
             });
-            if !aliases[at].declared.contains(&declared) {
-                aliases[at].declared.push(declared);
+            if let Some(declared) = declared {
+                if !aliases[at].declared.contains(&declared) {
+                    aliases[at].declared.push(declared);
+                }
             }
         }
     }
@@ -4523,6 +4524,8 @@ mod tests {
         }
         css.push_str("p.e { font-family: Emb; }");
         book.css_files[0].1 = css;
+        // 本を開いた後にシートを差し替えたので、開いたときの宣言の順は使わない。
+        book.font_orders = Default::default();
         book.chapters[0].xhtml = format!("<html><body>{body}</body></html>");
         book
     }
@@ -4730,6 +4733,8 @@ mod tests {
             let mut book = book_with_font("Emb", font(), "x");
             if let Some(css) = css {
                 book.css_files[0].1 = css.to_string();
+                // 本を開いた後にシートを差し替えたので、開いたときの宣言の順は使わない。
+                book.font_orders = Default::default();
             }
             book.chapters[0].xhtml = format!("<html><body>{body}</body></html>");
             let laid = engine

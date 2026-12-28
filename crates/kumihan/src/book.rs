@@ -486,7 +486,18 @@ impl BookParts {
             format,
             protection,
         } = self;
-        font_orders.book = prepare::book_font_order(&css_files, &chapters, &font_orders.skipped);
+        // 本全体の順は、自分の CSS を持たない章だけが使う。
+        if chapters
+            .iter()
+            .any(|chapter| !font_orders.chapters.contains_key(&chapter.href))
+        {
+            font_orders.book = prepare::book_font_order(
+                &css_files,
+                &chapters,
+                &font_orders.skipped,
+                &mut font_orders.declarations,
+            );
+        }
         if layered_css {
             font_orders.put_common_first(&css_files);
         }
@@ -767,6 +778,9 @@ impl std::fmt::Display for BookWarning {
             }
             BookWarningKind::LimitReached(Limit::BaseReferences) => {
                 "references left unresolved against a base past the limit"
+            }
+            BookWarningKind::LimitReached(Limit::DataFonts) => {
+                "font left out at the limit on the number of fonts written as data: URLs"
             }
             BookWarningKind::LimitReached(Limit::CssBytes) => {
                 "style sheets left out at the size limit of style sheets"

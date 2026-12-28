@@ -2152,6 +2152,11 @@ impl RunStyle {
                     "monospace" | "mono" => (FamilyChoice::Monospace, Vec::new()),
                     "cursive" => (FamilyChoice::Cursive, Vec::new()),
                     "fantasy" => (FamilyChoice::Fantasy, Vec::new()),
+                    // 章が宣言して読めない family は、無い family。利用者が選んだ字体の名前は
+                    // 本の宣言に縛られない。
+                    _ if users.is_none() && font_aliases.is_absent(name) => {
+                        (FamilyChoice::Name("".into()), Vec::new())
+                    }
                     _ => match resolve_font_alias_entry(
                         font_aliases,
                         name,

@@ -131,6 +131,10 @@ pub struct StyleSheet {
     /// 持って分け合うが、照合は子の規則ごとに親をたどるので、親を子に書き写したときの字の長さを
     /// 元の CSS の長さに比例する量までにする。
     nesting_left: usize,
+    /// `@font-face` だけを読んでいる（[`StyleSheet::font_faces_of`]）。
+    faces_only: bool,
+    /// 字体を読むときに、拾った `@font-face` の規則の文を控える先。
+    face_rules: Option<String>,
     /// CSS を読む上限（規則の数、入れ子の枠、問い合わせの長さ）で、当たらなくした規則がある。
     left_out: bool,
     /// 本か利用者の CSS に `light-dark(` か `color-scheme` がある。無ければ、カスケードは
@@ -190,7 +194,7 @@ pub enum TransformFn {
     Matrix([f32; 6]),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct FontFace {
     pub family: String,
@@ -2400,7 +2404,7 @@ fn split_nested_body(body: &str) -> (String, Vec<(String, String)>) {
                 match take_balanced(&rest[i + 1..]) {
                     Some((inner, after)) => {
                         if !prelude.is_empty() && chunks.len() < MAX_RULES {
-                            chunks.push((prelude, inner));
+                            chunks.push((prelude, inner.to_string()));
                         }
                         rest = after;
                     }
@@ -2595,6 +2599,15 @@ fn matching_paren(s: &str) -> Option<usize> {
 pub(crate) static PARSED_USER_SHEETS: std::sync::Mutex<Vec<String>> =
     std::sync::Mutex::new(Vec::new());
 
+/// `@font-face` の字があるか（大文字でもよい）。規則の名前に読むのはこの字だけ。
+fn names_font_face(text: &str) -> bool {
+    text.match_indices('@').any(|(at, _)| {
+        text.as_bytes()
+            .get(at + 1..at + "@font-face".len())
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"font-face"))
+    })
+}
+
 /// `css` の初めの [`MAX_CSS_BYTES`] まで（字の境目で切る）。
 fn within_css_limit(css: &str) -> &str {
     let mut end = css.len().min(MAX_CSS_BYTES);
@@ -2673,6 +2686,52 @@ impl StyleSheet {
     pub(crate) fn with_user(mut self, user: Option<std::sync::Arc<StyleSheet>>) -> Self {
         self.user = user;
         self
+    }
+
+    /// 本の CSS の `@font-face` だけを読む。返すのは [`StyleSheet::parse`] の
+    /// `font_faces` と同じ物で、ほかの規則は解析しない。
+    ///
+    /// 規則の本数と入れ子の書き写しの上限に当たる CSS では、`parse` が読むのをやめた後ろの
+    /// `@font-face` も返る。
+    pub(crate) fn font_faces_of(css: &str) -> Vec<FontFace> {
+        Self::read_faces(css, false).font_faces
+    }
+
+    /// [`StyleSheet::font_faces_of`] と同じ物と、拾った規則だけをつないだ CSS。その CSS を
+    /// 読み直すと、同じ `font_faces` になる。
+    ///
+    /// 条件の中の規則は、囲みを外した形で控える。登録のときに条件を見直す作りにするなら、この
+    /// 控え方も変える。
+    ///
+    /// 閉じない引用符のある CSS では、規則だけを抜くとコメントや規則の区切りの読み方が変わることが
+    /// ある。そのときは CSS の全文を返す。
+    pub(crate) fn font_face_rules(css: &str) -> (Vec<FontFace>, String) {
+        let sheet = Self::read_faces(css, true);
+        let mut rules = sheet.face_rules.unwrap_or_default();
+        if Self::font_faces_of(&rules) != sheet.font_faces {
+            rules = css.to_string();
+        }
+        (sheet.font_faces, rules)
+    }
+
+    fn read_faces(css: &str, keep_rules: bool) -> Self {
+        let css = within_css_limit(css);
+        let cleaned = if css.contains("/*") {
+            Cow::Owned(strip_comments(css))
+        } else {
+            Cow::Borrowed(css)
+        };
+        let mut sheet = StyleSheet {
+            faces_only: true,
+            face_rules: keep_rules.then(String::new),
+            nesting_left: cleaned
+                .len()
+                .saturating_mul(NESTING_PER_SOURCE_BYTE)
+                .saturating_add(NESTING_FLOOR),
+            ..StyleSheet::default()
+        };
+        sheet.parse_block(&cleaned, Origin::Book, 0, &ParseCtx::default());
+        sheet
     }
 
     fn parse_into(&mut self, css: &str, origin: Origin) {
@@ -2765,7 +2824,7 @@ impl StyleSheet {
         origin: Origin,
         ctx: &ParseCtx,
     ) {
-        if selectors.is_empty() {
+        if selectors.is_empty() || self.faces_only {
             return;
         }
         if self.rule_count() >= MAX_RULES {
@@ -2887,8 +2946,10 @@ impl StyleSheet {
                     .find([';', '{'])
                     .filter(|&at| rest.as_bytes()[at] == b';')
                 {
-                    let stmt = rest[..semi].trim().to_string();
-                    if let Some(ns) = stmt.strip_prefix("@namespace") {
+                    let stmt = rest[..semi].trim();
+                    if self.faces_only {
+                        // 字体の宣言は、波かっこの無い文には書けない。
+                    } else if let Some(ns) = stmt.strip_prefix("@namespace") {
                         let ns = ns.trim();
                         let (prefix, uri) = match ns.split_once(char::is_whitespace) {
                             Some((pre, uri)) => (pre.trim().to_string(), uri.trim()),
@@ -2914,12 +2975,12 @@ impl StyleSheet {
                 }
             }
             let Some(open) = rest.find('{') else { break };
-            let prelude = rest[..open].trim().to_string();
+            let prelude = rest[..open].trim();
             let Some((body, after)) = take_balanced(&rest[open + 1..]) else {
                 break;
             };
             rest = after;
-            self.parse_rule_chunk(&prelude, &body, origin, depth, ctx);
+            self.parse_rule_chunk(prelude, body, origin, depth, ctx);
             if self.rule_count() >= MAX_RULES {
                 self.left_out |= rest.contains('{');
                 break;
@@ -2936,6 +2997,10 @@ impl StyleSheet {
         ctx: &ParseCtx,
     ) {
         if depth > 16 {
+            return;
+        }
+        // 字体だけを読むときは、`@font-face` を中にも前にも持たない規則を読み飛ばす。
+        if self.faces_only && !names_font_face(prelude) && !names_font_face(body) {
             return;
         }
         if let Some(at) = prelude.strip_prefix('@') {
@@ -2961,6 +3026,9 @@ impl StyleSheet {
                     {
                         if let Some(face) = parse_font_face(body) {
                             self.font_faces.push(face);
+                            if let Some(rules) = &mut self.face_rules {
+                                rules.extend(["@font-face {", body, "}\n"]);
+                            }
                         }
                     }
                 }
@@ -3092,7 +3160,7 @@ impl StyleSheet {
                             "historical-forms" => "hist",
                             _ => continue,
                         };
-                        for (decl_name, value, _) in parse_decls(&inner) {
+                        for (decl_name, value, _) in parse_decls(inner) {
                             if let Ok(n) = value.trim().parse::<u32>() {
                                 let tag = if feature == "ss" || feature == "cv" {
                                     format!("{feature}{n:02}")
@@ -7195,7 +7263,7 @@ fn strip_comments(css: &str) -> String {
 
 /// Given the text after an opening `{`, return (body, rest after `}`).
 /// String-aware so `content: "}"` does not end the block.
-fn take_balanced(s: &str) -> Option<(String, &str)> {
+fn take_balanced(s: &str) -> Option<(&str, &str)> {
     let mut depth = 1usize;
     let mut quote: Option<char> = None;
     let mut prev = '\0';
@@ -7211,7 +7279,7 @@ fn take_balanced(s: &str) -> Option<(String, &str)> {
         } else if c == '}' {
             depth -= 1;
             if depth == 0 {
-                return Some((s[..i].to_string(), &s[i + 1..]));
+                return Some((&s[..i], &s[i + 1..]));
             }
         }
         prev = c;
@@ -10714,7 +10782,7 @@ fn parse_page_rule(selector: Option<String>, body: &str) -> PageRule {
         };
         decl_text.push_str(decls_part);
         if let Some(name) = box_name.strip_prefix('@') {
-            for (k, v, _) in parse_decls(&inner) {
+            for (k, v, _) in parse_decls(inner) {
                 if k == "content" && rule.margin_boxes.len() < 16 {
                     rule.margin_boxes.push((name.to_string(), v));
                 }
@@ -13266,6 +13334,125 @@ mod tests {
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    /// 規則の本数の上限の後ろの `@font-face` は、全部の解析は読まず、字体だけの読みは読む。
+    #[test]
+    fn a_font_face_past_the_limit_of_rules_is_read_for_the_fonts() {
+        let face = "@font-face { font-family: A; src: url(a.ttf) }";
+        let rules = "p { color: red }".repeat(MAX_RULES + 1);
+        assert_eq!(
+            StyleSheet::font_faces_of(&format!("{rules}{face}")).len(),
+            1
+        );
+        assert!(StyleSheet::parse(&format!("{rules}{face}"))
+            .font_faces
+            .is_empty());
+        assert_eq!(
+            StyleSheet::parse(&format!("{face}{rules}"))
+                .font_faces
+                .len(),
+            1
+        );
+    }
+
+    /// CSS の大きさの上限にかかる `@font-face` は、どちらの読みでも同じになる。
+    #[test]
+    fn a_font_face_across_the_css_limit_reads_the_same_either_way() {
+        let face = "@font-face { font-family: A; src: url(a.ttf); font-weight: 700 }";
+        for short in [
+            0,
+            1,
+            2,
+            10,
+            face.len() / 2,
+            face.len() - 1,
+            face.len(),
+            face.len() + 1,
+        ] {
+            let css = format!("{}{face}", " ".repeat(MAX_CSS_BYTES - short));
+            let whole = format!("{:?}", StyleSheet::parse(&css).font_faces);
+            let faces = format!("{:?}", StyleSheet::font_faces_of(&css));
+            assert_eq!(faces, whole, "{short}");
+        }
+    }
+
+    /// くじで並べた CSS で、`@font-face` だけを読んだ結果が、全部を解析した結果と同じになる。
+    #[test]
+    fn reading_only_the_font_faces_finds_what_the_whole_parser_finds() {
+        // 開く字と閉じる字の片方だけの物も混ぜて、閉じない括弧、引用符、コメントを作る。
+        const PIECES: &[&str] = &[
+            "@font-face {",
+            "@font-face{",
+            "@FONT-FACE /* { */ {",
+            "@font-face-x {",
+            "@media screen {",
+            "@media print {",
+            "@supports (display: block) {",
+            "@supports (display: nope) {",
+            "@supports not (display: block) {",
+            "@layer a {",
+            "@layer a, b;",
+            "@scope (.a) {",
+            "@container (min-width: 1px) {",
+            "@page {",
+            "@import \"x.css\";",
+            "@namespace svg url(x);",
+            "p {",
+            "& q {",
+            "{",
+            "}",
+            "}",
+            "}",
+            "font-family: A;",
+            "font-family: B;",
+            "src: url(a.ttf);",
+            "src: url(\"b}.ttf\"), url(c.ttf);",
+            "font-weight: 700;",
+            "unicode-range: U+41;",
+            "content: \"}@font-face{\";",
+            "content: '{';",
+            "/* } */",
+            "/*",
+            "*/",
+            "\"",
+            "'",
+            "\\{",
+            "\\\"",
+            "\\",
+            "(",
+            ")",
+            ";",
+            " ",
+            "\n",
+            "あ",
+        ];
+        const HEAD: &str = "@font-face { font-family: A; src: url(a.ttf); ";
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut draw = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut found = 0;
+        for _ in 0..20_000 {
+            let css: String = (0..draw(40))
+                .map(|_| match draw(8) {
+                    0 => HEAD,
+                    _ => PIECES[draw(PIECES.len())],
+                })
+                .collect();
+            let whole = format!("{:?}", StyleSheet::parse(&css).font_faces);
+            let faces = StyleSheet::font_faces_of(&css);
+            assert_eq!(format!("{faces:?}"), whole, "{css:?}");
+            let (kept, rules) = StyleSheet::font_face_rules(&css);
+            assert_eq!(format!("{kept:?}"), whole, "{css:?}");
+            let again = StyleSheet::font_faces_of(&rules);
+            assert_eq!(format!("{again:?}"), whole, "{css:?} {rules:?}");
+            found += faces.len();
+        }
+        assert!(found > 300, "{found}");
+    }
     use crate::html::ElemRef;
 
     fn elem(tag: &str, class: Option<&str>) -> ElemRef {

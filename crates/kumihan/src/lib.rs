@@ -1640,6 +1640,10 @@ pub enum Limit {
     /// The cap on the bytes of the embedded fonts. Fonts past it are not
     /// used.
     FontBytes,
+    /// The cap on the number of fonts that style sheets carry as `data:` URLs,
+    /// counted over the whole book. Fonts past it are not read, and the book
+    /// opens without them.
+    DataFonts,
     /// The cap on the entries of the table of contents and of the other lists
     /// of links. The entries past it are left out.
     TocEntries,
@@ -2465,7 +2469,7 @@ pub(crate) struct FontAlias {
     pub actual: String,
     /// `unicode-range` of the face; empty = all codepoints.
     pub unicode_ranges: Vec<(u32, u32)>,
-    /// この面を宣言した `@font-face` の控え（[`chapter_fonts::declaration_key`]）。
+    /// この面を宣言した `@font-face` の番号（[`chapter_fonts::Declaration`]）。
     pub declared: Vec<crate::chapter_fonts::Declaration>,
 }
 

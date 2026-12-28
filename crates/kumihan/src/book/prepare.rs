@@ -2,7 +2,7 @@
 
 use crate::book::*;
 use crate::chapter_fonts::{
-    declaration_key, import_target, DataFonts, Declaration, FontOrders, MAX_CHAPTER_STYLE_REFS,
+    import_target, DataFonts, Declaration, Declarations, FontOrders, MAX_CHAPTER_STYLE_REFS,
     MAX_IMPORT_DEPTH,
 };
 use crate::css::media_may_match;
@@ -61,8 +61,6 @@ pub(crate) struct PreparedCss {
     pub(crate) chapter_css: Vec<Option<String>>,
     /// どれかの章の CSS が縦書きを指すか。
     pub(crate) vertical: bool,
-    /// `<style>` と、ここで引いたシートが `data:` で持つ字体。本の字体に足すのは呼ぶ側。
-    pub(crate) data_fonts: DataFonts,
     /// 章ごとの `@font-face` の宣言の並びと、登録しないシート。本全体の並びは
     /// [`book_font_order`] で足す。
     pub(crate) font_orders: FontOrders,
@@ -72,10 +70,13 @@ pub(crate) struct PreparedCss {
 ///
 /// `read` は本の中のパスのシートを引くだけで、同じパスには 1 度しか呼ばない。読んだシートは
 /// `css_files` に足す（`@font-face` の解決で使う）。`css_files` にもうあるシートは引かない。
+/// `<style>` と、ここで引いたシートが `data:` で持つ字体は `data_fonts` に控える。本の字体に足すのは
+/// 呼ぶ側。
 /// 合計の上限と、読めなかったシートの知らせはここで扱う。
 pub(crate) fn chapter_css(
     chapters: &[ChapterPart],
     css_files: &mut Vec<(String, String)>,
+    data_fonts: &mut DataFonts,
     warnings: &mut Warnings,
     read: &mut dyn FnMut(&str) -> SheetRead,
 ) -> Result<PreparedCss> {
@@ -91,7 +92,6 @@ pub(crate) fn chapter_css(
     let mut linked_css_bytes = 0usize;
     let mut chapter_css_bytes = 0usize;
     let mut style_faces = StyleFaces::default();
-    let mut data_fonts = DataFonts::default();
     let mut font_orders = FontOrders::default();
     let mut sheet_faces = SheetFaces::default();
     let mut matched: HashSet<String> = HashSet::new();
@@ -165,7 +165,7 @@ pub(crate) fn chapter_css(
             let (css_text, base_href, media) = match style_ref {
                 StyleRef::Inline { css, media } => {
                     let mut css = css.clone();
-                    data_fonts.take(&chapter.href, &mut css);
+                    data_fonts.take_style(&chapter.href, &mut css);
                     (css, chapter.href.clone(), media.clone())
                 }
                 StyleRef::Link { href, media } => {
@@ -179,7 +179,7 @@ pub(crate) fn chapter_css(
                         &mut raw_cache,
                         css_files,
                         &mut linked_css_bytes,
-                        &mut data_fonts,
+                        data_fonts,
                         &full,
                     );
                     match text {
@@ -194,7 +194,7 @@ pub(crate) fn chapter_css(
                     &mut raw_cache,
                     css_files,
                     &mut linked_css_bytes,
-                    &mut data_fonts,
+                    data_fonts,
                     href,
                 )
             };
@@ -221,18 +221,23 @@ pub(crate) fn chapter_css(
                     let set = if holds { &mut matched } else { &mut unmatched };
                     set.insert(href.to_string());
                     if holds {
-                        order.extend(sheet_faces.of(href, css).iter().cloned());
+                        let faces = sheet_faces.of(href, css, &mut font_orders.declarations);
+                        order.extend_from_slice(&faces);
                     }
                 },
             );
             if applies {
                 match style_ref {
                     StyleRef::Link { .. } => {
-                        order.extend(sheet_faces.of(&base_href, &css_text).iter().cloned());
+                        let known_as = &mut font_orders.declarations;
+                        let faces = sheet_faces.of(&base_href, &css_text, known_as);
+                        order.extend_from_slice(&faces);
                     }
                     StyleRef::Inline { .. } => {
-                        match style_faces.add(&chapter.href, &css_text, &mut linked_css_bytes) {
-                            Some(faces) => order.extend(faces.iter().cloned()),
+                        let known_as = &mut font_orders.declarations;
+                        let bytes = &mut linked_css_bytes;
+                        match style_faces.add(&chapter.href, &css_text, bytes, known_as) {
+                            Some(faces) => order.extend_from_slice(&faces),
                             None => warnings.push(past_budget, Some(&chapter.href)),
                         }
                     }
@@ -309,7 +314,6 @@ pub(crate) fn chapter_css(
     Ok(PreparedCss {
         chapter_css,
         vertical,
-        data_fonts,
         font_orders,
     })
 }
@@ -374,35 +378,34 @@ pub(crate) fn may_declare_fonts(css: &str) -> bool {
                 .any(|window| window.eq_ignore_ascii_case(name)))
 }
 
-/// シートの `@font-face` の控え。同じ名前のシートは 1 度だけ解析する。
+/// シートの `@font-face` の控え。同じ名前のシートは 1 度だけ読む。
 #[derive(Default)]
 struct SheetFaces(HashMap<String, Arc<[Declaration]>>);
 
 impl SheetFaces {
-    fn of(&mut self, href: &str, css: &str) -> Arc<[Declaration]> {
+    fn of(&mut self, href: &str, css: &str, known_as: &mut Declarations) -> Arc<[Declaration]> {
         if let Some(known) = self.0.get(href) {
             return Arc::clone(known);
         }
-        let faces = declarations(href, css);
+        let faces = declarations(href, css, known_as);
         self.0.insert(href.to_string(), Arc::clone(&faces));
         faces
     }
 }
 
 /// `css` が宣言する字体の控え。
-fn declarations(href: &str, css: &str) -> Arc<[Declaration]> {
+fn declarations(href: &str, css: &str, known_as: &mut Declarations) -> Arc<[Declaration]> {
     if !may_declare_fonts(css) {
         return Arc::default();
     }
-    let faces = crate::css::StyleSheet::parse(css).font_faces;
-    faces
+    crate::css::StyleSheet::font_faces_of(css)
         .iter()
-        .map(|face| declaration_key(href, face))
+        .map(|face| known_as.number(href, face))
         .collect()
 }
 
 /// `@font-face` を持つ章の `<style>`。字体の登録に使うので、章のファイル名（`src` を解く基準）と
-/// 中身を持つ。同じフォルダの章が同じ宣言を持つときは、最初の 1 つだけを持つ。
+/// `@font-face` の規則の文を持つ。同じフォルダの章が同じ宣言を持つときは、最初の 1 つだけを持つ。
 #[derive(Default)]
 struct StyleFaces {
     files: Vec<(String, String)>,
@@ -413,9 +416,15 @@ struct StyleFaces {
 }
 
 impl StyleFaces {
-    /// `css` が宣言する字体の控えを返し、字体があれば中身を持つ。CSS の合計の上限で持てないときは
-    /// `None`。
-    fn add(&mut self, href: &str, css: &str, css_bytes: &mut usize) -> Option<Arc<[Declaration]>> {
+    /// `css` が宣言する字体の控えを返し、字体があれば規則の文を持つ。CSS の合計の上限で持てない
+    /// ときは `None`。
+    fn add(
+        &mut self,
+        href: &str,
+        css: &str,
+        css_bytes: &mut usize,
+        known_as: &mut Declarations,
+    ) -> Option<Arc<[Declaration]>> {
         if !may_declare_fonts(css) {
             return Some(Arc::default());
         }
@@ -424,15 +433,19 @@ impl StyleFaces {
         if let Some(known) = self.texts.get(&key) {
             return Some(Arc::clone(known));
         }
-        let faces = declarations(href, css);
+        let (found, rules) = crate::css::StyleSheet::font_face_rules(css);
+        let faces: Arc<[Declaration]> = found
+            .iter()
+            .map(|face| known_as.number(href, face))
+            .collect();
         // 章ごとの規則だけが違う本で、宣言の同じ `<style>` を何度も持たない。
         if !faces.is_empty() && !self.faces.contains(&faces) {
-            if css_bytes.saturating_add(css.len()) > MAX_TOTAL_CHAPTER_CSS_BYTES {
+            if css_bytes.saturating_add(rules.len()) > MAX_TOTAL_CHAPTER_CSS_BYTES {
                 return None;
             }
-            *css_bytes += css.len();
+            *css_bytes += rules.len();
             self.faces.insert(Arc::clone(&faces));
-            self.files.push((href.to_string(), css.to_string()));
+            self.files.push((href.to_string(), rules));
         }
         self.texts.insert(key, Arc::clone(&faces));
         Some(faces)
@@ -445,6 +458,7 @@ pub(crate) fn book_font_order(
     css_files: &[(String, String)],
     chapters: &[ChapterPart],
     skipped: &HashSet<String>,
+    known_as: &mut Declarations,
 ) -> Arc<[Declaration]> {
     if !css_files.iter().any(|(_, css)| may_declare_fonts(css)) {
         return Arc::default();
@@ -472,11 +486,11 @@ pub(crate) fn book_font_order(
             &mut false,
             &mut |imported, css, holds| {
                 if holds {
-                    order.extend(faces.of(imported, css).iter().cloned());
+                    order.extend_from_slice(&faces.of(imported, css, known_as));
                 }
             },
         );
-        order.extend(declarations(href, css).iter().cloned());
+        order.extend_from_slice(&declarations(href, css, known_as));
     }
     order.into()
 }

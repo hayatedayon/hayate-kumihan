@@ -18,18 +18,50 @@ pub(crate) const MAX_CHAPTER_STYLE_REFS: usize = 64;
 /// `@import` をたどる深さの上限。
 pub(crate) const MAX_IMPORT_DEPTH: usize = 8;
 
-/// 1 つの `@font-face` の宣言の控え。宣言を持つシート（`<style>` なら章）のフォルダと、宣言の中身。
-pub(crate) type Declaration = Arc<str>;
+/// 1 つの `@font-face` の宣言の番号。[`Declarations`] が振る。
+pub(crate) type Declaration = u32;
 
-/// `href` のシートが持つ `face` の控え。同じフォルダの同じ宣言は同じ値になる。
-pub(crate) fn declaration_key(href: &str, face: &FontFace) -> Declaration {
-    let dir = href.rfind('/').map_or("", |at| &href[..at]);
-    format!("{dir}\0{face:?}").into()
+/// 本を開くときに見つけた `@font-face` の宣言。宣言を持つシート（`<style>` なら章）のフォルダと
+/// 宣言の中身が同じ物は、同じ番号になる。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Declarations {
+    ids: HashMap<String, Declaration>,
+    /// 番号ごとの family（小文字）。
+    families: Vec<String>,
+}
+
+impl Declarations {
+    fn key(href: &str, face: &FontFace) -> String {
+        let dir = href.rfind('/').map_or("", |at| &href[..at]);
+        format!("{dir}\0{face:?}")
+    }
+
+    /// `href` のシートが持つ `face` の番号。初めての宣言には、次の番号を振る。
+    pub(crate) fn number(&mut self, href: &str, face: &FontFace) -> Declaration {
+        // `ids` と `families` の長さはいつも同じで、番号は `families` の位置。
+        let next = self.families.len() as Declaration;
+        let id = *self.ids.entry(Self::key(href, face)).or_insert(next);
+        if id == next {
+            self.families.push(face.family.to_ascii_lowercase());
+        }
+        id
+    }
+
+    /// 番号を振った宣言なら、その番号。
+    pub(crate) fn get(&self, href: &str, face: &FontFace) -> Option<Declaration> {
+        self.ids.get(&Self::key(href, face)).copied()
+    }
+
+    fn family(&self, id: Declaration) -> &str {
+        &self.families[id as usize]
+    }
 }
 
 /// 本の `@font-face` の宣言の並び。本を開くときに 1 度だけ求める。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FontOrders {
+    /// 並びの番号が指す宣言。
+    pub(crate) declarations: Declarations,
     /// 本全体の CSS で組む章の並び。
     pub(crate) book: Arc<[Declaration]>,
     /// 自分の CSS で組む章の並び。鍵は章のファイル名。同じ参照の並びの章は分け合う。
@@ -42,16 +74,14 @@ impl FontOrders {
     /// 章の CSS が本全体の CSS の上に重なる本（`BookBuilder`）で、全部の章に掛かるシート（名前が
     /// 空の項目）の宣言を、章の宣言の前に置く。
     pub(crate) fn put_common_first(&mut self, css_files: &[(String, String)]) {
-        let common: Vec<Declaration> = css_files
-            .iter()
-            .filter(|(href, css)| href.is_empty() && may_declare_fonts(css))
-            .flat_map(|(href, css)| {
-                let faces = StyleSheet::parse(css).font_faces;
-                faces
-                    .into_iter()
-                    .map(move |face| declaration_key(href, &face))
-            })
-            .collect();
+        let mut common: Vec<Declaration> = Vec::new();
+        for (href, css) in css_files {
+            if href.is_empty() && may_declare_fonts(css) {
+                for face in StyleSheet::font_faces_of(css) {
+                    common.push(self.declarations.number(href, &face));
+                }
+            }
+        }
         if common.is_empty() {
             return;
         }
@@ -80,6 +110,8 @@ pub(crate) struct FontTable {
     families: HashMap<String, Vec<usize>>,
     /// [`contested`] の答え。1 度だけ求める。
     contested: OnceLock<bool>,
+    /// 章が `@font-face` で宣言するのに、面が 1 つも無い family（小文字）。
+    absent: HashSet<String>,
 }
 
 impl FontTable {
@@ -92,7 +124,14 @@ impl FontTable {
             list,
             families,
             contested: OnceLock::new(),
+            absent: HashSet::new(),
         }
+    }
+
+    /// `name`（大文字でもよい）が、章の宣言した family で、面が無いか。CSS では、そういう名前は
+    /// 同じ名前のほかの字体にも当たらない。
+    pub(crate) fn is_absent(&self, name: &str) -> bool {
+        !self.absent.is_empty() && self.absent.contains(&name.to_ascii_lowercase())
     }
 
     /// family が `name`（小文字）の面。一覧の順。
@@ -120,39 +159,71 @@ impl std::ops::Deref for FontTable {
 /// 1 冊が持てる `data:` の字体の数の上限。
 pub(crate) const MAX_DATA_FONTS: usize = 1024;
 
-/// CSS の `@font-face` が `data:` で持つ字体。
-#[derive(Default)]
+/// CSS の `@font-face` が `data:` で持つ字体。1 冊で 1 つを使い、数の上限は本の全体で数える。
+/// 字体は見つけたときにほどくので、元の CSS は控えない。
 pub(crate) struct DataFonts {
-    /// 名前、URL、宣言を持つファイル名。見つけた順。
-    found: Vec<(String, Box<str>, String)>,
+    /// ほどいた字体と名前。[`DataFonts::add_to`] が取り出す。
+    decoded: Vec<(String, Arc<Vec<u8>>)>,
     names: HashSet<String>,
-    /// 数の上限を超える字体を持っていた最初のファイル名。
-    over: Option<String>,
+    /// 本の字体の合計と、その上限。
+    total: usize,
+    limit: usize,
+    /// 数の上限を超える字体を持っていた最初のファイル名。知らせたら `Some(None)`。
+    over: Option<Option<String>>,
+    /// 使わなかった字体の知らせと、宣言を持つファイル名。
+    refused: Vec<(BookWarningKind, String)>,
     /// 同じ `<style>` を章の数だけ読み直さないための控え。鍵は中身で、値は置き換えた後の中身。
     seen: HashMap<String, Option<String>>,
 }
 
 impl DataFonts {
+    /// `total` は本の字体の合計で、`limit` を超える字体はほどく前に長さで断る。
+    pub(crate) fn new(total: usize, limit: usize) -> Self {
+        Self {
+            decoded: Vec::new(),
+            names: HashSet::new(),
+            total,
+            limit,
+            over: None,
+            refused: Vec::new(),
+            seen: HashMap::new(),
+        }
+    }
+
     /// `css` の `@font-face` の `data:` の URL を、短い名前に置き換えて控える。CSS は章の数だけ
     /// 写すことがあるので、base64 の字を残さない。CSS の解析の上限は置き換えた後の中身に掛かる。
     pub(crate) fn take(&mut self, href: &str, css: &mut String) {
+        if has(css.as_bytes(), b"data:") && may_declare_fonts(css) {
+            self.replace(href, css);
+        }
+    }
+
+    /// 章の `<style>` の [`DataFonts::take`]。同じ中身は 1 度だけ走査する。
+    pub(crate) fn take_style(&mut self, href: &str, css: &mut String) {
         if !has(css.as_bytes(), b"data:") || !may_declare_fonts(css) {
             return;
         }
-        if let Some(known) = self.seen.get(css.as_str()) {
+        if let Some(known) = self.seen.get(css) {
             if let Some(known) = known {
                 css.clone_from(known);
             }
             return;
         }
+        match self.replace(href, css) {
+            Some(original) => self.seen.insert(original, Some(css.clone())),
+            None => self.seen.insert(css.clone(), None),
+        };
+    }
+
+    /// `css` の字体の `data:` を名前に置き換えて、字体をほどく。置き換えたら元の中身を返す。
+    fn replace(&mut self, href: &str, css: &mut String) -> Option<String> {
         let mut end = css.len().min(MAX_RESOURCE_BYTES as usize);
         while !css.is_char_boundary(end) {
             end -= 1;
         }
         let urls = font_face_data_urls(&css[..end]);
         if urls.is_empty() {
-            self.seen.insert(css.clone(), None);
-            return;
+            return None;
         }
         let mut rewritten = String::new();
         let mut copied = 0;
@@ -165,53 +236,54 @@ impl DataFonts {
                 continue;
             }
             if self.names.len() >= MAX_DATA_FONTS {
-                self.over.get_or_insert_with(|| href.to_string());
+                self.over.get_or_insert_with(|| Some(href.to_string()));
                 continue;
             }
             self.names.insert(name.clone());
-            self.found.push((name, url.into(), href.to_string()));
+            match self.decode(&url) {
+                Ok(bytes) => self.decoded.push((name, Arc::new(bytes))),
+                Err(kind) => self.refused.push((kind, href.to_string())),
+            }
         }
         rewritten.push_str(&css[copied..]);
-        let original = std::mem::replace(css, rewritten);
-        self.seen.insert(original, Some(css.clone()));
+        Some(std::mem::replace(css, rewritten))
     }
 
-    /// 控えた字体をほどいて、本の字体に名前で足す。`total` は本の字体の合計で、`limit` を超える字体は
-    /// ほどく前に長さで断る。
+    /// 字体を 1 つほどいて、合計に数える。
+    fn decode(&mut self, url: &str) -> Result<Vec<u8>, BookWarningKind> {
+        let past_limit = BookWarningKind::LimitReached(Limit::FontBytes);
+        // base64 の 4 字が 3 バイト。末尾の詰め物の分は大きく見積もらない。
+        let payload = url.split_once(',').map_or("", |(_, payload)| payload);
+        let least = (payload.len() / 4 * 3).saturating_sub(2);
+        let over = |len: usize| {
+            len as u64 > MAX_RESOURCE_BYTES || self.total.saturating_add(len) > self.limit
+        };
+        if over(least) {
+            return Err(past_limit);
+        }
+        match crate::data_url::decode(url) {
+            Some(bytes) if over(bytes.len()) => Err(past_limit),
+            Some(bytes) => {
+                self.total += bytes.len();
+                Ok(bytes)
+            }
+            None => Err(BookWarningKind::ResourceUnreadable),
+        }
+    }
+
+    /// ほどいた字体を本の字体に名前で足し、使わなかった字体を知らせる。
     pub(crate) fn add_to(
-        self,
+        &mut self,
         fonts: &mut HashMap<String, Arc<Vec<u8>>>,
-        total: &mut usize,
-        limit: usize,
         warnings: &mut Warnings,
     ) {
-        if let Some(href) = &self.over {
-            warnings.push(BookWarningKind::LimitReached(Limit::FontBytes), Some(href));
+        if let Some(href) = self.over.as_mut().and_then(Option::take) {
+            warnings.push(BookWarningKind::LimitReached(Limit::DataFonts), Some(&href));
         }
-        for (name, url, href) in self.found {
-            if fonts.contains_key(&name) {
-                continue;
-            }
-            // base64 の 4 字が 3 バイト。末尾の詰め物の分は大きく見積もらない。
-            let payload = url.split_once(',').map_or("", |(_, payload)| payload);
-            let least = (payload.len() / 4 * 3).saturating_sub(2);
-            let over =
-                |len: usize| len as u64 > MAX_RESOURCE_BYTES || total.saturating_add(len) > limit;
-            if over(least) {
-                warnings.push(BookWarningKind::LimitReached(Limit::FontBytes), Some(&href));
-                continue;
-            }
-            match crate::data_url::decode(&url) {
-                Some(bytes) if over(bytes.len()) => {
-                    warnings.push(BookWarningKind::LimitReached(Limit::FontBytes), Some(&href));
-                }
-                Some(bytes) => {
-                    *total += bytes.len();
-                    fonts.insert(name, Arc::new(bytes));
-                }
-                None => warnings.push(BookWarningKind::ResourceUnreadable, Some(&href)),
-            }
+        for (kind, href) in self.refused.drain(..) {
+            warnings.push(kind, Some(&href));
         }
+        fonts.extend(self.decoded.drain(..));
     }
 }
 
@@ -239,30 +311,28 @@ pub(crate) fn import_target(statement: &str) -> Option<String> {
 /// 章を組むときの字体の一覧。
 ///
 /// 章の CSS が宣言する family は、その章の宣言の面だけを持ち、後に書かれた宣言を先にする。章が
-/// 宣言しない family は、本の一覧の順のまま後ろに残る。章で一覧が変わらない本では、本の一覧を
-/// そのまま返す。
+/// 宣言しない family は、本の一覧の順のまま後ろに残る。章が宣言した family の面の字体が 1 つも
+/// 読めないときは、ほかの章の同じ family の面も残さず、[`FontTable::is_absent`] の名前にする。
+/// 章で一覧が変わらない本では、本の一覧をそのまま返す。
 pub(crate) fn chapter_aliases<'a>(
     book: &Book,
     href: &str,
     aliases: &'a FontTable,
 ) -> Cow<'a, FontTable> {
     let order = book.font_orders.of(href);
-    if order.is_empty() || aliases.is_empty() {
+    if order.is_empty() {
         return Cow::Borrowed(aliases);
     }
     // 宣言の控えから、章の中で最後に現れる位置。
-    let last: HashMap<&str, usize> = order.iter().map(|key| &**key).zip(0..).collect();
+    let last: HashMap<Declaration, usize> = order.iter().copied().zip(0..).collect();
     let mut own: Vec<(usize, &FontAlias)> = Vec::new();
     let mut rest: Vec<&FontAlias> = Vec::new();
     for alias in aliases.iter() {
-        let at = alias.declared.iter().filter_map(|key| last.get(&**key));
+        let at = alias.declared.iter().filter_map(|key| last.get(key));
         match at.max() {
             Some(&at) => own.push((at, alias)),
             None => rest.push(alias),
         }
-    }
-    if own.is_empty() {
-        return Cow::Borrowed(aliases);
     }
     // 字体を持たない字を組む面は一覧の先頭の family から引くので、family の順は章で最初に
     // 宣言した順にし、同じ family の中だけを後の宣言から並べる。
@@ -272,18 +342,30 @@ pub(crate) fn chapter_aliases<'a>(
         *entry = (*entry).min(at);
     }
     let before = rest.len();
-    rest.retain(|alias| !first.contains_key(alias.family.as_str()));
-    if rest.len() == before && !aliases.contested() {
+    let declared: HashSet<&str> = order
+        .iter()
+        .map(|&id| book.font_orders.declarations.family(id))
+        .collect();
+    rest.retain(|alias| !declared.contains(alias.family.as_str()));
+    let absent: HashSet<String> = declared
+        .iter()
+        .filter(|&&family| !first.contains_key(family))
+        .map(|&family| family.to_string())
+        .collect();
+    // 章の面が 1 つも無く、外す family も無い章は、本の一覧のまま。
+    if absent.is_empty() && rest.len() == before && (own.is_empty() || !aliases.contested()) {
         return Cow::Borrowed(aliases);
     }
     own.sort_by_key(|&(at, alias)| (first[alias.family.as_str()], std::cmp::Reverse(at)));
-    Cow::Owned(FontTable::new(
+    let mut table = FontTable::new(
         own.into_iter()
             .map(|(_, alias)| alias)
             .chain(rest)
             .cloned()
             .collect(),
-    ))
+    );
+    table.absent = absent;
+    Cow::Owned(table)
 }
 
 /// 同じ family、傾きで太さの重なる、違う字体の候補があるか。
@@ -359,11 +441,11 @@ mod tests {
             )
         };
         let mut css = format!("{keep}{}{keep}", rules(one, two));
-        let mut fonts = DataFonts::default();
+        let mut fonts = DataFonts::new(0, usize::MAX);
         fonts.take("s.css", &mut css);
         let [a, b] = [one, two].map(crate::data_url::name_of);
         assert_eq!(css, format!("{keep}{}{keep}", rules(&a, &b)));
-        assert_eq!(fonts.found.len(), 2);
+        assert_eq!(fonts.names.len(), 2);
     }
 
     #[test]
@@ -371,14 +453,14 @@ mod tests {
         let mut css: String = (0..=MAX_DATA_FONTS)
             .map(|i| format!("@font-face {{ src: url(data:,{i}) }}"))
             .collect();
-        let mut fonts = DataFonts::default();
+        let mut fonts = DataFonts::new(0, usize::MAX);
         fonts.take("s.css", &mut css);
-        assert_eq!(fonts.found.len(), MAX_DATA_FONTS);
+        assert_eq!(fonts.names.len(), MAX_DATA_FONTS);
         assert!(!css.contains("data:,"));
         let mut warnings = Warnings::default();
-        fonts.add_to(&mut HashMap::new(), &mut 0, usize::MAX, &mut warnings);
+        fonts.add_to(&mut HashMap::new(), &mut warnings);
         assert!(warnings.0.iter().any(|w| w.kind
-            == BookWarningKind::LimitReached(Limit::FontBytes)
+            == BookWarningKind::LimitReached(Limit::DataFonts)
             && w.href.as_deref() == Some("s.css")));
     }
 }

@@ -427,9 +427,9 @@ impl BookBuilder {
             return Err(Error::limit_exceeded("common CSS bytes"));
         }
         let mut common_css = common_css;
-        let mut common_data_fonts = DataFonts::default();
+        let mut data_fonts = DataFonts::new(total_fonts, MAX_TOTAL_FONT_BYTES);
         for css in &mut common_css {
-            common_data_fonts.take("", css);
+            data_fonts.take("", css);
             parts.css.push_str(css);
             parts.css.push('\n');
             parts.css_files.push((String::new(), css.clone()));
@@ -463,6 +463,7 @@ impl BookBuilder {
         let prepared = prepare::chapter_css(
             &parts.chapters,
             &mut parts.css_files,
+            &mut data_fonts,
             &mut warnings,
             &mut |path| match sheets.get(path) {
                 Some(css) => SheetRead::Found(css.clone()),
@@ -471,14 +472,7 @@ impl BookBuilder {
         )?;
         parts.chapter_css = prepared.chapter_css;
         parts.font_orders = prepared.font_orders;
-        for data_fonts in [common_data_fonts, prepared.data_fonts] {
-            data_fonts.add_to(
-                &mut parts.fonts,
-                &mut total_fonts,
-                MAX_TOTAL_FONT_BYTES,
-                &mut warnings,
-            );
-        }
+        data_fonts.add_to(&mut parts.fonts, &mut warnings);
         parts.warnings = warnings.0;
         let read: HashSet<&str> = parts.css_files.iter().map(|f| f.0.as_str()).collect();
         let mut unread: Vec<String> = sheets
@@ -498,7 +492,7 @@ impl BookBuilder {
                 if !may_declare_fonts(css) {
                     continue;
                 }
-                for face in &crate::css::StyleSheet::parse(css).font_faces {
+                for face in &crate::css::StyleSheet::font_faces_of(css) {
                     for src in std::iter::once(&face.src).chain(&face.other_srcs) {
                         named.insert(resolve(css_href, src));
                     }

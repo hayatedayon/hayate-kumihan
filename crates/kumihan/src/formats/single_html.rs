@@ -295,7 +295,7 @@ pub(crate) fn html_book(html: &str, title_hint: &str) -> BookParts {
         base => (None, base),
     };
     let mut css = String::new();
-    let mut data_fonts = crate::chapter_fonts::DataFonts::default();
+    let mut data_fonts = crate::chapter_fonts::DataFonts::new(0, MAX_TOTAL_FONT_BYTES);
     for style in styles {
         // 指す先のファイルは読まないので、`<style>` の中身だけを使う。
         let StyleRef::Inline { css: sheet, media } = style else {
@@ -321,9 +321,10 @@ pub(crate) fn html_book(html: &str, title_hint: &str) -> BookParts {
     }
     let mut fonts = std::collections::HashMap::new();
     let mut warnings = Warnings::default();
-    data_fonts.add_to(&mut fonts, &mut 0, MAX_TOTAL_FONT_BYTES, &mut warnings);
+    data_fonts.add_to(&mut fonts, &mut warnings);
     // 字体の登録は `css_files` の宣言を読む。章の名前とは別の名前にする。
-    let css_files = if fonts.is_empty() {
+    // 読めない字体の宣言も、その family を無い family にするので残す。
+    let css_files = if fonts.is_empty() && !crate::book::prepare::may_declare_fonts(&css) {
         Vec::new()
     } else {
         vec![("index.css".to_string(), css.clone())]

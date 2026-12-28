@@ -578,3 +578,141 @@ fn a_rule_for_another_size_of_screen_loses_to_a_later_rule() {
     let found = names(&[chapter(&style, "<p>A</p>")], None);
     assert_eq!(found, [row(0, 'A', S)]);
 }
+
+/// 章が宣言した family の字体が読めないときは、ほかの章の同じ family の面でなく、次の family で組む。
+#[test]
+fn a_family_whose_font_cannot_be_read_falls_to_the_next_family() {
+    let rule = "p { font-family: Bk, Se }";
+    let next = face("Se", "../fonts/s.ttf");
+    let found = names(
+        &[
+            chapter(
+                &format!("{}{next}{rule}", face("Bk", "../fonts/missing.ttf")),
+                "<p>A</p>",
+            ),
+            chapter(
+                &format!("{}{rule}", face("Bk", "../fonts/i.ttf")),
+                "<p>A</p>",
+            ),
+        ],
+        None,
+    );
+    assert_eq!(found, [row(0, 'A', S), row(1, 'A', I)]);
+}
+
+/// `data:` の字体の数の上限は、シートと章の `<style>` を合わせた 1 冊で数える。
+#[test]
+fn data_fonts_of_sheets_and_style_elements_share_one_limit() {
+    let faces = |from: usize| -> String {
+        (from..from + 600)
+            .map(|i| face("Bk", &format!("'data:,{i}'")))
+            .collect()
+    };
+    let book = Epub {
+        chapters: &[chapter(&faces(600), "<p>A</p>")],
+        sheet: Some(&faces(0)),
+        fonts: &[],
+        encryption: None,
+    }
+    .open();
+    let over = BookWarningKind::LimitReached(crate::Limit::DataFonts);
+    let told = book.warnings().iter().filter(|w| w.kind == over).count();
+    assert_eq!(told, 1);
+}
+
+/// 章が宣言した family の字体が読めないときは、同じ名前の利用者の字体にも進まない。
+#[test]
+fn a_family_whose_font_cannot_be_read_does_not_take_a_font_of_the_same_name() {
+    let style = format!(
+        "{}{}p {{ font-family: HayateTestSerif, Ind }}",
+        face("HayateTestSerif", "../fonts/missing.ttf"),
+        face("Ind", "../fonts/i.ttf"),
+    );
+    let book = Epub {
+        chapters: &[chapter(&style, "<p>A</p>")],
+        sheet: None,
+        fonts: &[("i.ttf", INDIC.to_vec())],
+        encryption: None,
+    }
+    .open();
+    let mut engine = engine();
+    engine.load_user_font_bytes(SERIF).unwrap();
+    assert_eq!(drawn(&engine, book), [row(0, 'A', I)]);
+}
+
+/// 章が宣言していない family の名前は、ほかの章が宣言していても、利用者の字体を引く。
+#[test]
+fn a_family_declared_only_by_another_chapter_keeps_the_fallback_to_other_fonts() {
+    let style = "p { font-family: HayateTestSerif, Ind }";
+    let first = format!(
+        "{}{}{style}",
+        face("HayateTestSerif", "../fonts/missing.ttf"),
+        face("Ind", "../fonts/i.ttf")
+    );
+    let second = format!("{}{style}", face("Ind", "../fonts/i.ttf"));
+    let book = Epub {
+        chapters: &[chapter(&first, "<p>A</p>"), chapter(&second, "<p>A</p>")],
+        sheet: None,
+        fonts: &[("i.ttf", INDIC.to_vec())],
+        encryption: None,
+    }
+    .open();
+    let mut engine = engine();
+    engine.load_user_font_bytes(SERIF).unwrap();
+    assert_eq!(drawn(&engine, book), [row(0, 'A', I), row(1, 'A', "")]);
+}
+
+/// `<base>` の違う 2 つの章が同じ宣言を持つと、それぞれの土台の字体を使う。
+#[test]
+fn the_same_declaration_under_two_bases_draws_two_fonts() {
+    let style = format!("{}{BK}", face("Bk", "f.ttf"));
+    let based = |base: &str| {
+        format!(
+            "<html><head><base href=\"{base}\"/><style>{style}</style></head>\
+             <body><p>A</p></body></html>"
+        )
+    };
+    let book = Epub {
+        chapters: &[based("../fonts/a/"), based("../fonts/b/")],
+        sheet: None,
+        fonts: &[("a/f.ttf", INDIC.to_vec()), ("b/f.ttf", SERIF.to_vec())],
+        encryption: None,
+    }
+    .open();
+    assert_eq!(drawn(&engine(), book), [row(0, 'A', I), row(1, 'A', S)]);
+}
+
+/// 1 つの HTML の本で字体が 1 つも読めなくても、宣言した family は無い family になる。
+#[test]
+fn a_single_html_document_does_not_take_a_font_of_the_same_name_either() {
+    let html = format!(
+        "<html><head><style>{}p {{ font-family: HayateTestSerif, HayateTestIndic }}</style></head>\
+         <body><p>A</p></body></html>",
+        face("HayateTestSerif", "'data:font/ttf;base64,!'")
+    );
+    let book = Book::from_html(&html, "").unwrap();
+    let mut engine = engine();
+    engine.load_user_font_bytes(SERIF).unwrap();
+    engine.load_user_font_bytes(INDIC).unwrap();
+    let mut session = engine.session(book).unwrap();
+    let pages = session.layout(&LayoutSettings::default()).unwrap().pages;
+    let state = engine.fonts.lock();
+    let drawn_by: Vec<&str> = pages[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Glyph(g) => Some(g.font_id.0),
+            _ => None,
+        })
+        .map(|id| {
+            state
+                .system
+                .db()
+                .face(id)
+                .unwrap()
+                .post_script_name
+                .as_str()
+        })
+        .collect();
+    assert_eq!(drawn_by, [I]);
+}

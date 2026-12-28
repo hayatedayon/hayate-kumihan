@@ -487,7 +487,8 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
     }
 
     // シートの `data:` の字体。CSS は名前に置き換えた物を持つ。
-    let mut data_fonts = crate::chapter_fonts::DataFonts::default();
+    let mut data_fonts =
+        crate::chapter_fonts::DataFonts::new(total_font_bytes, options.font_byte_limit());
     let mut renamed = false;
     for (href, css) in &mut css_files {
         let before = css.len();
@@ -501,12 +502,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
             css_all.push('\n');
         }
     }
-    data_fonts.add_to(
-        &mut fonts,
-        &mut total_font_bytes,
-        options.font_byte_limit(),
-        &mut warnings,
-    );
+    data_fonts.add_to(&mut fonts, &mut warnings);
 
     // Collect image resources.
     let mut images: HashMap<String, Vec<u8>> = HashMap::new();
@@ -591,16 +587,15 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
     // A chapter that declares none falls back to the book-wide
     // CSS (None). Sheets pulled in here join css_files so
     // @font-face resolution sees them too.
-    let prepared = prepare::chapter_css(&chapters, &mut css_files, &mut warnings, &mut |href| {
-        read_sheet(&mut zip, href)
-    })?;
-    css_vertical |= prepared.vertical;
-    prepared.data_fonts.add_to(
-        &mut fonts,
-        &mut total_font_bytes,
-        options.font_byte_limit(),
+    let prepared = prepare::chapter_css(
+        &chapters,
+        &mut css_files,
+        &mut data_fonts,
         &mut warnings,
-    );
+        &mut |href| read_sheet(&mut zip, href),
+    )?;
+    css_vertical |= prepared.vertical;
+    data_fonts.add_to(&mut fonts, &mut warnings);
     let chapter_css = prepared.chapter_css;
     let font_orders = prepared.font_orders;
 
