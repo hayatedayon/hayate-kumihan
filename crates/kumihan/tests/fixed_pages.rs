@@ -7,8 +7,9 @@ use common::png_gray1;
 use hayate_kumihan::{
     display::{ClipCoord, ClipPath, GradientKind, ImageRendering, Transform},
     formats::Format,
-    BookPosition, BookSession, CharOffset, Color, ColorScheme, DisplayItem, Engine, LayoutSettings,
-    LinePitchMode, LinkTarget, OpenOptions, PageLayout, Rect, TextRange, WritingMode,
+    BookPosition, BookRange, BookSession, CharOffset, Color, ColorScheme, DisplayItem, Engine,
+    LayoutSettings, LinePitchMode, LinkTarget, OpenOptions, PageLayout, Rect, TextRange,
+    WritingMode,
 };
 use std::io::Write;
 
@@ -32,6 +33,11 @@ fn book(head: &str, body: &str) -> Vec<u8> {
 
 /// ページごとの本文と itemref の `properties` から作る固定レイアウトの EPUB。
 fn pages_book(head: &str, pages: &[(&str, &str)]) -> Vec<u8> {
+    overlaid_book(head, pages, None)
+}
+
+/// [`pages_book`] の 1 ページ目に、`smil` の音声の重ね合わせを付けた本。
+fn overlaid_book(head: &str, pages: &[(&str, &str)], smil: Option<&str>) -> Vec<u8> {
     let xhtml = |body: &str| {
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>t</title><meta name="viewport" content="width=800, height=1200"/>{head}</head><body>{body}</body></html>"#
@@ -39,8 +45,17 @@ fn pages_book(head: &str, pages: &[(&str, &str)]) -> Vec<u8> {
     };
     let items: String = (0..pages.len())
         .map(|i| {
-            format!(r#"<item id="c{i}" href="c{i}.xhtml" media-type="application/xhtml+xml"/>"#)
+            let overlay = match smil {
+                Some(_) if i == 0 => r#" media-overlay="s""#,
+                _ => "",
+            };
+            format!(
+                r#"<item id="c{i}" href="c{i}.xhtml" media-type="application/xhtml+xml"{overlay}/>"#
+            )
         })
+        .chain(smil.map(|_| {
+            r#"<item id="s" href="s.smil" media-type="application/smil+xml"/>"#.to_string()
+        }))
         .collect();
     let refs: String = pages
         .iter()
@@ -68,7 +83,9 @@ fn pages_book(head: &str, pages: &[(&str, &str)]) -> Vec<u8> {
             .iter()
             .enumerate()
             .map(|(i, (body, _))| (format!("c{i}.xhtml"), xhtml(body).into_bytes())),
-    ) {
+    )
+    .chain(smil.map(|smil| ("s.smil".to_string(), smil.as_bytes().to_vec())))
+    {
         zip.start_file(name.as_str(), zip::write::SimpleFileOptions::default())
             .unwrap();
         zip.write_all(&data).unwrap();
@@ -98,6 +115,10 @@ fn typeset_with(head: &str, body: &str, change: impl FnOnce(&mut LayoutSettings)
 
 /// テスト用の字体で組むセッションと設定。
 fn session_of(head: &str, pages: &[(&str, &str)]) -> (BookSession, LayoutSettings) {
+    session_on(&pages_book(head, pages))
+}
+
+fn session_on(epub: &[u8]) -> (BookSession, LayoutSettings) {
     let mut engine = Engine::builder()
         .system_fonts(false)
         .max_layout_threads(1)
@@ -106,7 +127,7 @@ fn session_of(head: &str, pages: &[(&str, &str)]) -> (BookSession, LayoutSetting
     let mut settings = LayoutSettings::default();
     settings.font_family = font.families[0].clone();
     let book = OpenOptions::default()
-        .open_bytes(&pages_book(head, pages), Format::Epub)
+        .open_bytes(epub, Format::Epub)
         .unwrap();
     (engine.session(book).unwrap(), settings)
 }
@@ -2339,4 +2360,32 @@ fn the_link_drawn_later_wins_where_two_overlap() {
     };
     assert_eq!(at(150.0, 150.0), Some(outside));
     assert_eq!(at(50.0, 50.0), Some(next_page()));
+}
+
+/// 音声の重ね合わせの区切りが指す字は、字のページの上の矩形になる。
+#[test]
+fn the_clips_of_a_media_overlay_are_found_on_a_text_page() {
+    let smil = r#"<?xml version="1.0"?><smil xmlns="http://www.w3.org/ns/SMIL" version="3.0"><body><par><text src="c0.xhtml#a"/><audio src="a.mp3" clipBegin="0s" clipEnd="1s"/></par><par><text src="c0.xhtml#b"/><audio src="a.mp3" clipBegin="1s" clipEnd="2s"/></par></body></smil>"#;
+    let body = r#"<p><span id="a">前の文</span><span id="b">後の文</span></p>"#;
+    let (mut session, settings) = session_on(&overlaid_book("", &[(body, "")], Some(smil)));
+    let layout = session
+        .fixed_layout_page_typeset(0, &settings)
+        .unwrap()
+        .expect("the page");
+    let chapter = session.book().chapter(0).expect("the chapter");
+    let first = chapter.overlay_position_at(0).expect("the first clip");
+    let second = chapter.overlay_position_at(1_000).expect("the second clip");
+    assert!(first.anchored && second.anchored);
+    let rects = layout
+        .page
+        .rects_for_range(BookRange::new(first.position, second.position));
+    assert!(!rects.is_empty());
+    let holds = |c: char| {
+        let cell = glyph(&layout, c);
+        let (x, y) = (cell.x + cell.width / 2.0, cell.y + cell.height / 2.0);
+        rects
+            .iter()
+            .any(|r| x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height)
+    };
+    assert!(holds('前') && !holds('後'), "{rects:?}");
 }

@@ -1886,8 +1886,8 @@ impl BookSession {
     /// Errors are the same as [`BookSession::layout`].
     ///
     /// The page [`range`](Page::range) is the whole text of the chapter
-    /// of its first page. Positions on the other page of a spread are
-    /// read from [`BookSession::fixed_layout_single_page_typeset`].
+    /// of its first page. To select or highlight text, take each page on
+    /// its own paper with [`BookSession::fixed_layout_page_typeset`].
     ///
     /// An item the book declares reflowable
     /// ([`FixedLayoutPage::is_reflowable`](crate::FixedLayoutPage::is_reflowable))

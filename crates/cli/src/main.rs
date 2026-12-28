@@ -2,7 +2,8 @@
 //! Usage: `hayate-kumihan-cli <epub> <out.png> [page] [--horizontal|--vertical] [--threads N] [--scale S]`
 //! With `--fixed`, `page` selects a fixed-layout spread
 //! (cover alone, then pairs) rendered from the display list
-//! `fixed_layout_spread_page` builds for that one spread, at twice the page width.
+//! `BookSession::fixed_layout_spread_page_typeset` builds for that one spread, at
+//! twice the page width.
 //!
 //! The layout is in CSS pixels: the page, the font size and the margin are the
 //! library's defaults (or the sizes of `--preset`), whatever `--scale` is.
@@ -10,7 +11,7 @@
 //! that the PNG is drawn at, so `--scale 2` writes a PNG twice as wide and as
 //! high as the default, with the same page breaks.
 
-use hayate_kumihan::fixed_layout::{fixed_layout_spread_page, fixed_layout_spreads};
+use hayate_kumihan::fixed_layout::fixed_layout_spreads;
 use hayate_kumihan::search::search_book;
 use hayate_kumihan::{
     Color, Engine, Highlight, LayoutSettings, SearchOptions, UnreadChapter, WritingMode,
@@ -132,7 +133,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let spread = spreads
             .get(page)
             .ok_or_else(|| format!("page {page} out of range ({} spreads)", spreads.len()))?;
-        let sheet = fixed_layout_spread_page(&book, spread, width, height)?;
+        // 字のページも組むので、`settings` の字体で session から作る。
+        let sheet = engine
+            .session(book.clone())
+            .and_then(|mut session| {
+                session.fixed_layout_spread_page_typeset(spread, width, height, &settings)
+            })
+            .unwrap_or_else(|e| {
+                eprintln!("layout failed: {e}");
+                std::process::exit(1);
+            });
         for warning in &sheet.warnings {
             eprintln!("{}", warning.message);
         }
