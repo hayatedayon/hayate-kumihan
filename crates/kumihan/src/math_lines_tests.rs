@@ -2495,3 +2495,44 @@ fn every_part_of_a_stretched_fence_stands_for_the_same_character() {
         1
     );
 }
+
+/// 本に入った CFF の字体の字形は量らないので、伸ばす括弧は表の無い字体と同じ道で、部品の字から
+/// 組む。版面からはみ出さず、1 つの字のままにする。
+#[test]
+fn a_cff_font_of_the_book_stretches_fences_without_measuring_its_glyphs() {
+    const CFF: &[u8] = include_bytes!("../tests/fonts/HayateTestMathCff.otf");
+    let css = "@font-face { font-family: emb; src: url(f.otf) } math { font-family: emb }";
+    let inner = mathml(
+        "<mspace height=\"8em\"/><mo stretchy=\"true\">(</mo><mn>1</mn>",
+        false,
+    );
+    let book = Inner {
+        css: css.to_string(),
+        css_files: vec![("OEBPS/c.css".to_string(), css.to_string())],
+        chapters: vec![crate::book::ChapterPart {
+            href: "OEBPS/c.xhtml".to_string(),
+            xhtml: format!("<html><body><p>a{inner}b</p></body></html>"),
+            linear: true,
+            ..Default::default()
+        }],
+        fonts: [("OEBPS/f.otf".to_string(), std::sync::Arc::new(CFF.to_vec()))]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    }
+    .into_test_book();
+    let pages = lay_as_published(book, None);
+    let parts: Vec<_> = glyphs(&pages)
+        .into_iter()
+        .filter(|g| matches!(g.source_char(), '(' | '\u{239b}'..='\u{239d}'))
+        .collect();
+    assert!(parts.len() > 3, "{}", parts.len());
+    assert_eq!(
+        parts.iter().filter(|g| !g.text_range().is_empty()).count(),
+        1
+    );
+    assert!(
+        parts.iter().all(|g| g.cell().x + g.cell().width <= 570.5),
+        "{parts:?}"
+    );
+}

@@ -1,14 +1,15 @@
 """Build the fonts with an OpenType MATH table that the MathML tests use.
 
 Usage:
-  python3 -I build_math_table.py OUTFILE good|bad|pieces
+  python3 -I build_math_table.py OUTFILE good|bad|pieces|cff
 
 The outlines are plain boxes drawn here. "good" sets every constant the tests
 read to a value that differs from the fixed ratios of the typesetter, and has
 larger versions and assemblies for "(", the radical and the sum sign; "bad"
 sets the constants outside the accepted ranges and has none of them; "pieces"
 has no MATH table and maps the three parts of a tall "(" to their code points,
-for fences built without a table. An
+for fences built without a table; "cff" is "good" with CFF outlines and also the
+three parts of "(". An
 existing file is never overwritten.
 """
 import os
@@ -17,10 +18,11 @@ import sys
 from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
 from fontTools.fontBuilder import FontBuilder
 from fontTools.otlLib.builder import buildMathTable
+from fontTools.pens.t2CharStringPen import T2CharStringPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 
 dst, variant = sys.argv[1], sys.argv[2]
-if variant not in ("good", "bad", "pieces"):
+if variant not in ("good", "bad", "pieces", "cff"):
     sys.exit(f"unknown variant {variant}")
 if os.path.exists(dst):
     sys.exit(f"{dst} already exists")
@@ -35,7 +37,7 @@ CHARS[0x2192] = "arrow"
 # Boxes centred on the axis (name: bottom, top).
 CHARS[0x5E] = "hat"
 CENTRED = {"minus": (280, 360), "arrow": (250, 390), "hat": (500, 650)}
-if variant == "pieces":
+if variant in ("pieces", "cff"):
     for code in (0x239B, 0x239C, 0x239D):
         CHARS[code] = f"u{code:x}"
 
@@ -47,34 +49,38 @@ SCRIPT = {"c32.script": 700, "c32.script2": 700}
 
 
 def box(width, top, bottom=0):
-    pen = TTGlyphPen(None)
+    pen = T2CharStringPen(width, None) if variant == "cff" else TTGlyphPen(None)
     pen.moveTo((50, bottom))
     pen.lineTo((50, top))
     pen.lineTo((width - 50, top))
     pen.lineTo((width - 50, bottom))
     pen.closePath()
-    return pen.glyph()
+    return pen.getCharString() if variant == "cff" else pen.glyph()
 
 
 order = [".notdef", *CHARS.values(), *TALL, *PIECES, *SCRIPT]
-fb = FontBuilder(1000, isTTF=True)
+fb = FontBuilder(1000, isTTF=variant != "cff")
 fb.setupGlyphOrder(order)
 fb.setupCharacterMap(CHARS)
 WIDE = {name: 800 for name in TALL}
 glyphs = {name: box(WIDE.get(name, 600), TALL.get(name, PIECES.get(name, 700))) for name in order}
 for name, (bottom, top) in CENTRED.items():
     glyphs[name] = box(600, top, bottom)
-fb.setupGlyf(glyphs)
+if variant != "cff":
+    fb.setupGlyf(glyphs)
 fb.setupHorizontalMetrics({name: (WIDE.get(name, 600), 50) for name in order})
 fb.setupHorizontalHeader(ascent=880, descent=-120)
 family = {
     "good": "HayateTestMathTable",
     "bad": "HayateTestMathTableBad",
     "pieces": "HayateTestMathPieces",
+    "cff": "HayateTestMathCff",
 }[variant]
 fb.setupNameTable({"familyName": family, "styleName": "Regular", "psName": f"{family}-Regular"})
 fb.setupOS2(sTypoAscender=880, sTypoDescender=-120, usWinAscent=880, usWinDescent=120)
 fb.setupPost()
+if variant == "cff":
+    fb.setupCFF(f"{family}-Regular", {}, glyphs, {})
 
 GOOD = {
     "ScriptPercentScaleDown": 60,
@@ -118,7 +124,7 @@ BAD = {
     "SuperscriptShiftUp": -5,
     "SubscriptShiftDown": 3000,
 }
-if variant == "good":
+if variant in ("good", "cff"):
     paren = CHARS[ord("(")]
     buildMathTable(
         fb.font,
