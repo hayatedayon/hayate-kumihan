@@ -10681,7 +10681,12 @@ fn chapter_segments(
         // centred or end aligned, unless CSS sets text-indent
         // (an inherited value counts as set, even when it is zero).
         let indent = if let Some(px) = block_style.text_indent {
-            px
+            // 割合は行分けが解く。ここで足すのは、長さの分だけ。
+            if block_style.edges.has(EdgeRules::INDENT_PERCENT) {
+                0.0
+            } else {
+                px
+            }
         } else if !run_shared.paper
             && block.tag == "p"
             && !in_row
@@ -13727,6 +13732,8 @@ struct BreakStyle {
     wrap: TextWrap,
     /// 下の指定の有無。区間の型を大きくしないように、1 バイトにまとめる。
     flags: u8,
+    /// `text-indent` の割合。行の長さの 1 万分のいくつ（`INDENT_PERCENT` のとき）。
+    indent_share: i16,
 }
 
 impl BreakStyle {
@@ -13740,6 +13747,10 @@ impl BreakStyle {
     const INDENT_HANGING: u8 = 8;
     /// `text-indent` の `each-line`。
     const INDENT_EACH_LINE: u8 = 16;
+    /// `text-indent` の割合。
+    const INDENT_PERCENT: u8 = 32;
+    /// 行分けが字下げを足す指定。
+    const INDENT_RULES: u8 = Self::INDENT_HANGING | Self::INDENT_EACH_LINE | Self::INDENT_PERCENT;
 
     fn has(&self, flag: u8) -> bool {
         self.flags & flag != 0
@@ -13752,6 +13763,7 @@ impl Default for BreakStyle {
             line_break: LineBreak::Normal,
             align_last: None,
             wrap: TextWrap::Wrap,
+            indent_share: 0,
             flags: 0,
         }
     }
@@ -13761,12 +13773,18 @@ impl BreakStyle {
     fn of(style: &ComputedStyle) -> Self {
         use crate::css::WhiteSpace;
         let flag = |on: bool, flag: u8| if on { flag } else { 0 };
+        // 割合は 1 万分の 1 の細かさで持つ。±327% で止まる（`as` が端に寄せる）。
+        let share = style
+            .text_indent
+            .filter(|_| style.edges.has(EdgeRules::INDENT_PERCENT))
+            .map_or(0, |fraction| (fraction * 1e4).round() as i16);
         let nowrap = matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre)
             || style.text_wrap == TextWrap::Nowrap;
         Self {
             line_break: style.line_break,
             align_last: style.text_align_last,
             wrap: style.text_wrap,
+            indent_share: share,
             flags: flag(style.edges.has(EdgeRules::HANG_END), Self::HANGING)
                 | flag(
                     style.edges.has(EdgeRules::INDENT_HANGING),
@@ -13776,6 +13794,7 @@ impl BreakStyle {
                     style.edges.has(EdgeRules::INDENT_EACH_LINE),
                     Self::INDENT_EACH_LINE,
                 )
+                | flag(share != 0, Self::INDENT_PERCENT)
                 | flag(nowrap, Self::NOWRAP)
                 | flag(
                     style.text_justify == crate::css::TextJustify::InterCharacter,
@@ -13853,6 +13872,9 @@ struct LineBreaker<'a> {
     indent_rules: u8,
     /// `indent_rules` があるときの字下げの長さ。段落の頭の項目から取る。
     indent_px: f32,
+    /// 割合の字下げ（行の長さの何倍か）と、それを掛ける長さ。
+    indent_share: f32,
+    indent_base: f32,
     /// 今の行に足す字下げ。
     line_indent: f32,
     /// 次の行は、段落の頭か、字下げを数え直す強制改行の後。
@@ -13993,6 +14015,8 @@ impl<'a> LineBreaker<'a> {
             inter_character: false,
             indent_rules: 0,
             indent_px: 0.0,
+            indent_share: 0.0,
+            indent_base: 0.0,
             line_indent: 0.0,
             indent_head: true,
             at_indent_head: true,
@@ -14009,8 +14033,8 @@ impl<'a> LineBreaker<'a> {
         breaker.align_last = style.align_last;
         breaker.nowrap = style.has(BreakStyle::NOWRAP);
         breaker.inter_character = style.has(BreakStyle::INTER_CHARACTER);
-        breaker.indent_rules =
-            style.flags & (BreakStyle::INDENT_HANGING | BreakStyle::INDENT_EACH_LINE);
+        breaker.indent_rules = style.flags & BreakStyle::INDENT_RULES;
+        breaker.indent_share = f32::from(style.indent_share) * 1e-4;
         breaker
     }
 
@@ -14534,7 +14558,7 @@ impl<'a> LineBreaker<'a> {
     fn indent_of_line(&self) -> f32 {
         let hanging = self.indent_rules & BreakStyle::INDENT_HANGING != 0;
         if self.at_indent_head != hanging {
-            self.indent_px
+            self.indent_px + self.indent_share * self.indent_base
         } else {
             0.0
         }
@@ -14567,6 +14591,8 @@ impl<'a> LineBreaker<'a> {
         let full_len = max_len;
         let mut max_len = full_len - self.end_inset;
         if self.indent_rules != 0 {
+            // 回り込みや `text-wrap` の試しで行が狭いときも、割合は元の行の長さに掛ける。
+            self.indent_base = self.formula_len.or(self.full_len).unwrap_or(full_len);
             self.at_indent_head = std::mem::take(&mut self.indent_head);
             self.line_indent = self.indent_of_line();
             max_len -= self.line_indent;

@@ -1504,6 +1504,12 @@ impl EdgeRules {
     pub(crate) const INDENT_HANGING: u8 = 4;
     /// 強制改行の後の行も字下げする。
     pub(crate) const INDENT_EACH_LINE: u8 = 8;
+    /// `text_indent` が行の長さの割合。行を組むときに解く。
+    pub(crate) const INDENT_PERCENT: u8 = 16;
+
+    /// `text-indent` が決めるビット。
+    pub(crate) const INDENT: u8 =
+        Self::INDENT_HANGING | Self::INDENT_EACH_LINE | Self::INDENT_PERCENT;
 
     pub(crate) fn has(self, rule: u8) -> bool {
         self.0 & rule != 0
@@ -1549,7 +1555,8 @@ pub struct ComputedStyle {
     pub color_set: bool,
     /// `background-color`, when set (not inherited).
     pub background_color: Option<[u8; 4]>,
-    /// First-line indent in px.
+    /// First-line indent in px, or as a fraction of the line length when
+    /// [`EdgeRules::INDENT_PERCENT`] is set.
     /// `None` when no rule sets it (layout applies its default);
     /// explicit `text-indent: 0` is `Some(0.0)`.
     pub text_indent: Option<f32>,
@@ -5101,14 +5108,7 @@ fn apply_text_layout_declaration(
         "text-indent" => {
             if let Some((px, rules)) = parse_text_indent(v, em, ctx) {
                 style.text_indent = Some(px);
-                style.edges.set(
-                    EdgeRules::INDENT_HANGING,
-                    rules.has(EdgeRules::INDENT_HANGING),
-                );
-                style.edges.set(
-                    EdgeRules::INDENT_EACH_LINE,
-                    rules.has(EdgeRules::INDENT_EACH_LINE),
-                );
+                style.edges.copy_from(rules, EdgeRules::INDENT);
             }
         }
         "line-height" => {
@@ -9210,7 +9210,13 @@ fn parse_text_indent(v: &str, em_base: f32, ctx: &ResolveContext) -> Option<(f32
             if length.is_some() {
                 return None;
             }
-            length = Some(parse_text_length(&token, em_base, ctx)?);
+            length = Some(match pure_percent(&token) {
+                Some(percent) => {
+                    rules.set(EdgeRules::INDENT_PERCENT, true);
+                    percent / 100.0
+                }
+                None => parse_text_length(&token, em_base, ctx)?,
+            });
             continue;
         };
         if rules.has(rule) {

@@ -86,7 +86,7 @@ table! {
     ["line-height"] true => |d, s| { cp!(d, s; line_height); }
     ["text-indent"] true => |d, s| {
         cp!(d, s; text_indent);
-        d.edges.copy_from(s.edges, EdgeRules::INDENT_HANGING | EdgeRules::INDENT_EACH_LINE);
+        d.edges.copy_from(s.edges, EdgeRules::INDENT);
     }
     ["text-align"] true => |d, s| { cp!(d, s; text_align); }
     ["text-align-last"] true => |d, s| { cp!(d, s; text_align_last); }

@@ -111,3 +111,26 @@ fn an_unreadable_value_is_ignored() {
         assert_eq!(starts(&css, &long(), false), [1, 0, 0], "{value}");
     }
 }
+
+#[test]
+fn a_percentage_is_taken_from_the_line_length() {
+    for vertical in [false, true] {
+        // 行の長さは 10 字。2 割は 2 字。
+        assert_eq!(
+            starts("p { text-indent: 20% }", &long(), vertical),
+            [2, 0, 0]
+        );
+        assert_eq!(
+            starts("p { text-indent: 20% hanging }", &long(), vertical),
+            [0, 2, 2, 2]
+        );
+    }
+}
+
+#[test]
+fn a_percentage_is_inherited_as_a_percentage() {
+    // 子の行は半分の 5 字なので、2 割は 1 字になる。
+    let css = "div { text-indent: 20% } p { margin-left: 100px }";
+    let body = "<div><p>ああああああ</p></div>";
+    assert_eq!(starts(css, body, false), [6, 5]);
+}
