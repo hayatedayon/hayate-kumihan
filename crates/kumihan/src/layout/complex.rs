@@ -7,7 +7,7 @@
 
 use icu_segmenter::LineSegmenter;
 
-use super::{Glyph, Item, WordWrap};
+use super::{Glyph, Item};
 use crate::html::Inline;
 
 /// 語の区切りを決める crate と辞書の版。依存を上げると行の分け方が変わりうるので、組みの鍵に入れる。
@@ -123,7 +123,7 @@ fn mark_glyphs(items: &mut [Item], joined: impl Fn(&Glyph) -> Option<bool>) {
     let mut previous = None;
     let mut mark = |glyph: &mut Glyph| {
         let same = previous.replace(glyph.char_offset) == Some(glyph.char_offset);
-        if glyph.wrap == WordWrap::BreakAll
+        if glyph.wrap.breaks_in_words()
             || !(is_dictionary_script(glyph.ch) || is_invisible_joiner(glyph.ch))
         {
             return;
@@ -225,7 +225,7 @@ impl DisplayWords {
         let Some(first) = base.first_mut() else {
             return;
         };
-        if first.wrap != WordWrap::BreakAll && self.joined_before(inline, 0, first) == Some(true) {
+        if !first.wrap.breaks_in_words() && self.joined_before(inline, 0, first) == Some(true) {
             first.joined = true;
         }
     }

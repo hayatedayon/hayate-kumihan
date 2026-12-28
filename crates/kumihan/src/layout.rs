@@ -821,7 +821,7 @@ impl Item {
     /// 付いているので調べない（ドイツ語の `„Hallo“` は、閉じに `“` を使う）。表が働くのは、
     /// 和文の字の間の、1 字だけの引用符である。
     fn kinsoku_head_char(&self) -> Option<char> {
-        if matches!(self, Item::Math { extra, .. } if extra.continues) {
+        if matches!(self, Item::Math { extra, .. } if extra.continues) || self.ignores_kinsoku() {
             return None;
         }
         self.first_visible_char()
@@ -829,8 +829,16 @@ impl Item {
     }
     /// 行末禁則の表で調べる、項目の末尾の字（`kinsoku_head_char` と同じ扱い）。
     fn kinsoku_tail_char(&self) -> Option<char> {
+        if self.ignores_kinsoku() {
+            return None;
+        }
         self.last_visible_char()
             .filter(|&c| !(matches!(self, Item::Sideways(..)) && is_word_joiner(c)))
+    }
+    /// `line-break: anywhere` の字は、行頭・行末の禁則を掛けない。
+    fn ignores_kinsoku(&self) -> bool {
+        self.first_glyph()
+            .is_some_and(|g| g.wrap == WordWrap::LineAnywhere)
     }
     /// `first_char` と同じで、語の頭の見えない字は飛ばす。
     fn first_visible_char(&self) -> Option<char> {
@@ -1749,6 +1757,8 @@ struct ShapeStyle {
     line_height: f32,
     break_all: bool,
     keep_all: bool,
+    /// `line-break: anywhere`。`break_all` と合わせて立て、`keep_all` より優先する。
+    line_anywhere: bool,
     overflow_wrap: crate::css::OverflowWrap,
     text_shadow: Vec<Shadow>,
     transform_fns: Vec<TransformFn>,
@@ -2143,8 +2153,9 @@ impl RunStyle {
                     }
                     _ => 0.0,
                 },
-                break_all: style.break_all,
-                keep_all: style.keep_all,
+                break_all: style.break_all || style.line_break == LineBreak::Anywhere,
+                keep_all: style.keep_all && style.line_break != LineBreak::Anywhere,
+                line_anywhere: style.line_break == LineBreak::Anywhere,
                 overflow_wrap: style.overflow_wrap,
                 // 描き手は影を字の形から作るので、`opacity` は影の色にも掛けておく。
                 text_shadow: if shown && style.opacity > 0.0 {
@@ -3606,7 +3617,10 @@ fn push_horizontal_text(
 fn join_em_dash_pairs(items: &mut [Item], from: usize) {
     for i in from.max(1)..items.len() {
         if is_em_dash_pair(&items[i - 1], &items[i]) {
-            if let Some(g) = items[i].first_glyph_mut() {
+            if let Some(g) = items[i]
+                .first_glyph_mut()
+                .filter(|g| g.wrap != WordWrap::LineAnywhere)
+            {
                 g.joined = true;
             }
         }
@@ -16589,7 +16603,7 @@ fn anywhere_width(item: &Item) -> Option<f32> {
     if let Item::Warichu { content, .. } = item {
         return Some(content.iter().map(Item::advance).fold(0.0, f32::max));
     }
-    let anywhere = |g: &Glyph| g.wrap == WordWrap::Anywhere;
+    let anywhere = |g: &Glyph| matches!(g.wrap, WordWrap::Anywhere | WordWrap::LineAnywhere);
     match item {
         Item::Glyph(g) if anywhere(g) => Some(g.advance),
         Item::Sideways(glyphs, _) if glyphs.first().is_some_and(anywhere) => {
@@ -23701,6 +23715,7 @@ mod hyphen_tests {
                 baseline_shift: 0.0,
                 break_all: false,
                 keep_all: false,
+                line_anywhere: false,
                 overflow_wrap: crate::css::OverflowWrap::Normal,
                 text_shadow: Vec::new(),
                 transform_fns: Vec::new(),

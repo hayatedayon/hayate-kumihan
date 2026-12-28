@@ -15,16 +15,26 @@ pub(super) enum WordWrap {
     BreakWord,
     Anywhere,
     BreakAll,
+    /// `line-break: anywhere`。`break-all` と違い、禁則もどの字の並びの決まりも掛けない。
+    LineAnywhere,
 }
 
 impl WordWrap {
-    pub(super) fn of(break_all: bool, overflow_wrap: OverflowWrap) -> Self {
+    pub(super) fn of(line_anywhere: bool, break_all: bool, overflow_wrap: OverflowWrap) -> Self {
         match overflow_wrap {
+            _ if line_anywhere => Self::LineAnywhere,
             _ if break_all => Self::BreakAll,
             OverflowWrap::BreakWord => Self::BreakWord,
             OverflowWrap::Anywhere => Self::Anywhere,
             _ => Self::Normal,
         }
+    }
+}
+
+impl WordWrap {
+    /// 語の区切りを見ずに、どの字の間でも折り返すか。
+    pub(super) fn breaks_in_words(self) -> bool {
+        matches!(self, Self::BreakAll | Self::LineAnywhere)
     }
 }
 
@@ -150,7 +160,7 @@ fn join_chain(chain: &mut [Item], vertical: bool) {
         ) else {
             continue;
         };
-        if b.joined || a.wrap == WordWrap::BreakAll || b.wrap == WordWrap::BreakAll {
+        if b.joined || a.wrap.breaks_in_words() || b.wrap.breaks_in_words() {
             continue;
         }
         // 欧文の語。縦書きでは、横倒しにする字の並びを語にする（立てる字は 1 字ずつ折れる）。

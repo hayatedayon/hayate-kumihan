@@ -399,3 +399,29 @@ fn the_dictionary_versions_in_the_key_are_the_ones_in_the_lock_file() {
         );
     }
 }
+
+#[test]
+fn line_break_anywhere_ignores_words_and_kinsoku() {
+    let css = "p { line-break: anywhere }";
+    let text = "internationalization";
+    let split = starts(&lines(&format!("<p>{text}</p>"), css, false, 70.0));
+    assert!(split.len() > 2, "欧文の語が分かれない: {split:?}");
+
+    // 行頭に置けない字の前と、行末に置けない字の後でも折り返せる。
+    let text = "ああああ。「ああ";
+    let heads: std::collections::BTreeSet<usize> = (20..=200)
+        .step_by(2)
+        .flat_map(|w| starts(&lines(&format!("<p>{text}</p>"), css, false, w as f32)))
+        .collect();
+    assert!(heads.contains(&4), "句点の前: {heads:?}");
+    assert!(heads.contains(&6), "始め括弧の後: {heads:?}");
+
+    // keep-all より優先する。
+    let split = starts(&lines(
+        "<p>한국어한국어한국어</p>",
+        "p { line-break: anywhere; word-break: keep-all }",
+        false,
+        70.0,
+    ));
+    assert!(split.len() > 1, "{split:?}");
+}

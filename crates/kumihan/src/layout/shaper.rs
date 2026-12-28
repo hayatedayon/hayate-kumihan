@@ -1541,7 +1541,11 @@ impl Shaper<'_> {
                 turned: false,
                 joined: false,
                 marks: Default::default(),
-                wrap: crate::layout::word_joins::WordWrap::of(style.break_all, style.overflow_wrap),
+                wrap: crate::layout::word_joins::WordWrap::of(
+                    style.line_anywhere,
+                    style.break_all,
+                    style.overflow_wrap,
+                ),
                 effects: effects.clone(),
                 z_index: 0,
             };
