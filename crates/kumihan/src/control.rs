@@ -24,6 +24,16 @@ pub struct CancelToken {
     cancelled: Arc<AtomicBool>,
 }
 
+/// Two tokens are equal when they are the same token: one is a clone of the
+/// other, and cancelling either cancels both. Two new tokens are not equal.
+impl PartialEq for CancelToken {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cancelled, &other.cancelled)
+    }
+}
+
+impl Eq for CancelToken {}
+
 impl CancelToken {
     /// A token that is not cancelled.
     pub fn new() -> Self {

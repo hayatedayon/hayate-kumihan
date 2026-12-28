@@ -22,6 +22,8 @@ tiny-skia.workspace = true
 # tests/images.rs draws SVG images.
 # tests/rtl_fixtures.rs opens the EPUBs that `kumihan/tests/rtl_books` builds (a ZIP, embedded fonts).
 hayate-kumihan = { workspace = true, features = ["epub", "svg"] }
+# 透明の無い絵を作る（tests/image_memory.rs と取り消しのテスト）。
+image.workspace = true
 zip.workspace = true
 
 # `wasm32-unknown-unknown` で実際に組んで描く確かめ（tools/wasm-smoke.mjs が読み込む）。

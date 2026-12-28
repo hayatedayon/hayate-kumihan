@@ -284,7 +284,7 @@ CacheError | enum [non_exhaustive] | { Invalid(String), UnsupportedVersion(u32),
     traits: Clone, Debug, Display, Eq, Error, From, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 CancelToken | struct | {  ..private }
-    traits: Clone, Debug, Default
+    traits: Clone, Debug, Default, Eq, PartialEq
     auto: Send, Sync, Unpin
     .new:fn() -> Self
     .cancel:fn(self: &Self)
@@ -511,7 +511,9 @@ Fonts | struct | {  ..private }
     .MIN_GLYPH_SCALE: const f32
     .MAX_GLYPH_SCALE: const f32
     .glyph_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
+    .glyph_image_with_cancel:fn(self: &Self, glyph: &GlyphPlacement, scale: f32, cancel: &CancelToken) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .glyph_stroke_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
+    .glyph_stroke_image_with_cancel:fn(self: &Self, glyph: &GlyphPlacement, scale: f32, cancel: &CancelToken) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .clear_glyph_cache:fn(self: &Self)
     .font_data:fn(self: &Self, id: FontId) -> Option<FontData>
 Format | enum [non_exhaustive] | { Epub, Aozora, Html, Markdown, Fb2, Mobi, Kfx, Pdb, Pdf, Cbz, Cb7, Cbt, Mhtml, Warc, Webpub, Fbz, Rst, Org, AsciiDoc, Tex, Rtf, Docx, Odt, Xps, Zip }
@@ -530,7 +532,7 @@ GlyphBrush | enum [non_exhaustive] | { Solid(PaintColor), Linear(LinearBrush), R
 GlyphComposite | enum [non_exhaustive] | { Over, Blend(BlendMode), PorterDuff(PorterDuff) }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-GlyphError | enum [non_exhaustive] | { InvalidScale, UnknownFont, TooLarge, Failed, NoOutline }
+GlyphError | enum [non_exhaustive] | { InvalidScale, UnknownFont, TooLarge, Failed, NoOutline, Cancelled }
     traits: Clone, Copy, Debug, Display, Eq, Error, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 GlyphFlags | struct | (_)
@@ -1778,10 +1780,12 @@ fonts::Fonts | struct | {  ..private }
     .MIN_GLYPH_SCALE: const f32
     .MAX_GLYPH_SCALE: const f32
     .glyph_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
+    .glyph_image_with_cancel:fn(self: &Self, glyph: &GlyphPlacement, scale: f32, cancel: &CancelToken) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .glyph_stroke_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
+    .glyph_stroke_image_with_cancel:fn(self: &Self, glyph: &GlyphPlacement, scale: f32, cancel: &CancelToken) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .clear_glyph_cache:fn(self: &Self)
     .font_data:fn(self: &Self, id: FontId) -> Option<FontData>
-fonts::GlyphError | enum [non_exhaustive] | { InvalidScale, UnknownFont, TooLarge, Failed, NoOutline }
+fonts::GlyphError | enum [non_exhaustive] | { InvalidScale, UnknownFont, TooLarge, Failed, NoOutline, Cancelled }
     traits: Clone, Copy, Debug, Display, Eq, Error, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 fonts::GlyphFlags | struct | (_)
@@ -2014,6 +2018,8 @@ RenderOptions | struct | {  ..private }
     auto: Send, Sync, Unpin
     .MAX_EFFECT_BUDGET: const u64
     .new:fn(scale: f32) -> Self
+    .with_cancel_token:fn<impl Into<Option<CancelToken>>>(self: Self, token: impl Into) -> Self
+    .cancel_token:fn(self: &Self) -> Option<&CancelToken>
     .with_effect_budget:fn(self: Self, pixels: u64) -> Self
     .with_window:fn<impl Into<Option<PixelRect>>>(self: Self, window: impl Into) -> Self
     .scale:fn(self: &Self) -> f32

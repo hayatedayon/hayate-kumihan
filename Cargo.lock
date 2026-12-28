@@ -546,6 +546,7 @@ name = "hayate-kumihan-render-tiny-skia"
 version = "0.1.0"
 dependencies = [
  "hayate-kumihan",
+ "image",
  "tiny-skia",
  "zip",
 ]

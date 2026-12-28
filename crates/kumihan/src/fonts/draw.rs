@@ -3,6 +3,7 @@
 //! 止まりの色は sRGB の値のまま、透明度を掛けずに混ぜる。混ぜ方を決めるのは [`stops_of`] と
 //! tiny-skia の勾配だけ。
 
+use crate::CancelToken;
 use swash::zeno::{Command, Mask as ZenoMask, Scratch, Vector};
 use tiny_skia::{
     BlendMode as Mode, GradientStop, LinearGradient, Mask, Paint, Pixmap, PixmapPaint,
@@ -44,6 +45,7 @@ pub(super) fn render(
     paint: &GlyphPaint,
     size: f32,
     foreground: Color,
+    cancel: Option<&CancelToken>,
 ) -> Result<Option<Drawn>, OverLimit> {
     let bounds = paint.bounds();
     let edges = [
@@ -74,7 +76,7 @@ pub(super) fn render(
         size,
         color_work_limit(width, height, size),
     )?;
-    let Some(mut canvas) = draw(steps, device, width, height, foreground)? else {
+    let Some(mut canvas) = draw(steps, device, width, height, foreground, cancel)? else {
         return Ok(None);
     };
     // 掛けた値を、面の中でその場で戻す。写しを作らない。
@@ -272,6 +274,7 @@ fn draw(
     width: u32,
     height: u32,
     foreground: Color,
+    cancel: Option<&CancelToken>,
 ) -> Result<Option<Pixmap>, OverLimit> {
     let Some(base) = Pixmap::new(width, height) else {
         return Err(OverLimit);
@@ -285,6 +288,10 @@ fn draw(
     let mut clips: Vec<Option<Mask>> = Vec::new();
     let mut at = 0;
     while let Some(step) = steps.get(at) {
+        // やめるときも `OverLimit` で戻り、呼ぶ側が印を見て区別する。
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(OverLimit);
+        }
         let mask = match clips.last() {
             None => None,
             Some(Some(mask)) => Some(mask),
@@ -869,7 +876,9 @@ mod tests {
     }
 
     fn draw(steps: Vec<GlyphPaintStep>) -> Drawn {
-        render(&square(steps), SIZE, Color::BLACK).unwrap().unwrap()
+        render(&square(steps), SIZE, Color::BLACK, None)
+            .unwrap()
+            .unwrap()
     }
 
     fn near(a: [u8; 4], b: [u8; 4], by: u8) -> bool {
@@ -905,7 +914,7 @@ mod tests {
             fill(GlyphBrush::Solid(PaintColor::Foreground { alpha: 0.5 })),
             GlyphPaintStep::PopClip,
         ]);
-        let drawn = render(&paint, SIZE, Color::rgba(10, 200, 30, 200))
+        let drawn = render(&paint, SIZE, Color::rgba(10, 200, 30, 200), None)
             .unwrap()
             .unwrap();
         assert!(near(pixel(&drawn, 0.5, 0.5), [10, 200, 30, 100], 2));
@@ -1001,7 +1010,7 @@ mod tests {
             stops: vec![stop(0.0, RED), stop(1.0, BLUE)],
             spread: GradientSpread::Repeat,
         }))]);
-        assert!(render(&paint, SIZE, Color::BLACK).is_err());
+        assert!(render(&paint, SIZE, Color::BLACK, None).is_err());
     }
 
     #[test]
@@ -1251,10 +1260,10 @@ mod tests {
     fn a_box_that_is_empty_or_too_large_is_not_drawn() {
         let paint = |bounds| GlyphPaint::new(Vec::new(), bounds, GlyphPaintFeatures::empty());
         let empty = paint(Rect::new(0.0, 0.0, 0.0, 1.0));
-        assert!(matches!(render(&empty, SIZE, Color::BLACK), Ok(None)));
+        assert!(matches!(render(&empty, SIZE, Color::BLACK, None), Ok(None)));
         let large = paint(Rect::new(0.0, 0.0, 100.0, 100.0));
-        assert!(render(&large, SIZE, Color::BLACK).is_err());
+        assert!(render(&large, SIZE, Color::BLACK, None).is_err());
         let endless = paint(Rect::new(0.0, 0.0, f32::INFINITY, 1.0));
-        assert!(render(&endless, SIZE, Color::BLACK).is_err());
+        assert!(render(&endless, SIZE, Color::BLACK, None).is_err());
     }
 }

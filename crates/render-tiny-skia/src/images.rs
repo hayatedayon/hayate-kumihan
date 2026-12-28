@@ -1,5 +1,8 @@
 //! 画像の画素の覚え。組んだページは画像のファイルを持つだけなので、描くときに画素にする。
 
+use hayate_kumihan::CancelToken;
+
+use crate::stopped;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -45,6 +48,8 @@ struct Entry {
 }
 
 pub(crate) struct ImageCache {
+    /// 描いている間の、止める印。
+    pub(crate) cancel: Option<CancelToken>,
     /// 覚えておく画素の量の上限（バイト）。
     limit: u64,
     held: u64,
@@ -97,6 +102,7 @@ pub(crate) struct ImageCache {
 impl ImageCache {
     pub(crate) fn new(limit: u64, budget: u64) -> Self {
         Self {
+            cancel: None,
             limit,
             held: 0,
             entries: HashMap::new(),
@@ -354,6 +360,9 @@ impl ImageCache {
             self.keep(key, image, &pixels);
             return Ok(pixels);
         }
+        if stopped(self.cancel.as_ref()) {
+            return Err(ErrorKind::Cancelled);
+        }
         let bytes = decode_cost(image, size);
         let left = take(self.left, self.budget, bytes)?;
         // 失敗が分かるまでに展開の仕事を全部することがあるので、失敗の残りが足りなければ
@@ -363,12 +372,14 @@ impl ImageCache {
             // 2 枚の大きい画像を同時に持たないように、先に手放す。
             self.large = None;
         }
-        match decode(image, size) {
+        match decode(image, size, self.cancel.as_ref()) {
             Ok(pixels) => {
                 self.left = left;
                 self.keep(key, image, &pixels);
                 Ok(pixels)
             }
+            // 途中でやめたのは画像の失敗ではないので、覚えない。
+            Err(ErrorKind::Cancelled) => Err(ErrorKind::Cancelled),
             // 展開できなかった画像は、成功の残りでなく失敗の残りから引く。
             Err(kind) => {
                 self.failed_left = failed_left;
@@ -411,7 +422,7 @@ impl ImageCache {
         size: Option<(u32, u32)>,
     ) -> Option<Arc<DecodedImage>> {
         let from = self.larger(image, size)?;
-        halved_to(&from, size?).ok()
+        halved_to(&from, size?, self.cancel.as_ref()).ok()
     }
 
     /// 覚えにある画素か失敗。画素は使ったことにする。失敗には、覚えたときの画像の番号を付ける。
@@ -611,9 +622,13 @@ pub(crate) fn step_of(image: &ImageHandle, pixels: &DecodedImage) -> Option<f32>
 pub(crate) fn halved_to(
     from: &Arc<DecodedImage>,
     size: (u32, u32),
+    cancel: Option<&CancelToken>,
 ) -> Result<Arc<DecodedImage>, ErrorKind> {
     let mut pixels = Arc::clone(from);
     while pixels.width() > size.0 || pixels.height() > size.1 {
+        if stopped(cancel) {
+            return Err(ErrorKind::Cancelled);
+        }
         pixels = Arc::new(pixels.halved().map_err(|error| error.kind())?);
     }
     Ok(pixels)
@@ -679,10 +694,28 @@ pub(crate) fn take(left: u64, budget: u64, bytes: u64) -> Result<u64, ErrorKind>
 pub(crate) fn decode(
     image: &ImageHandle,
     size: Option<(u32, u32)>,
+    cancel: Option<&CancelToken>,
 ) -> Result<Arc<DecodedImage>, ErrorKind> {
     match size {
         Some((width, height)) if image.is_scalable() => image.decode_at(width, height),
-        Some((width, height)) => image.decode_halved(width, height),
+        // 最初の半分だけは、ファイルから読む所で作る（全部の大きさの RGBA を作らない）。残りの
+        // 段は、取り消しを見ながら描画器で作る。復号は途中で止まらないので、前後で見る。
+        Some(size) => {
+            if stopped(cancel) {
+                return Err(ErrorKind::Cancelled);
+            }
+            let first = (
+                image.width().div_ceil(2).max(size.0),
+                image.height().div_ceil(2).max(size.1),
+            );
+            let pixels = image
+                .decode_halved(first.0, first.1)
+                .map_err(|error| error.kind())?;
+            if stopped(cancel) {
+                return Err(ErrorKind::Cancelled);
+            }
+            return halved_to(&pixels, size, cancel);
+        }
         None => image.decode(),
     }
     .map_err(|error| error.kind())
@@ -824,7 +857,7 @@ mod tests {
         let image = ImageHandle::from_encoded(pixmap.encode_png().unwrap()).unwrap();
         let size = |step| (step > 0).then(|| step_size(&image, step));
         for step in 1..=SMALLEST_STEP {
-            let from_file = decode(&image, size(step)).unwrap();
+            let from_file = decode(&image, size(step), None).unwrap();
             // 元の画素と、途中の段の、どれを覚えていても。
             for larger in 0..step {
                 let mut cache = ImageCache::new(1 << 20, 1 << 20);

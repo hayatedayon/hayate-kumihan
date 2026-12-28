@@ -270,6 +270,11 @@ pub enum GlyphError {
     /// to give. [`Fonts::glyph_outline`] and [`Fonts::glyph_stroke_image`]
     /// return it.
     NoOutline,
+    /// The [`CancelToken`](crate::CancelToken) given to
+    /// [`Fonts::glyph_image_with_cancel`] or
+    /// [`Fonts::glyph_stroke_image_with_cancel`] was cancelled before the image
+    /// was made.
+    Cancelled,
 }
 
 impl fmt::Display for GlyphError {
@@ -280,6 +285,7 @@ impl fmt::Display for GlyphError {
             Self::TooLarge => "the glyph is too large to draw",
             Self::Failed => "the font could not draw the glyph",
             Self::NoOutline => "the glyph has no outline",
+            Self::Cancelled => "drawing was cancelled",
         })
     }
 }
@@ -1313,6 +1319,7 @@ fn fake_italic() -> Transform {
 /// 色の層の字形を、手順から描く。上限を超える字形は、単色の輪郭の絵にする。字の色を使う字形は、
 /// `key` に色を入れる。
 #[cfg(feature = "color-glyphs")]
+#[allow(clippy::too_many_arguments)]
 fn draw_layers(
     scaling: &mut Scaling,
     png_cache: &mut color_bitmap::PngCache,
@@ -1321,6 +1328,7 @@ fn draw_layers(
     key: &mut GlyphKey,
     color: crate::Color,
     scale: f32,
+    cancel: Option<&crate::CancelToken>,
 ) -> Drawing {
     use crate::glyph_paint::GlyphPaintFeatures;
 
@@ -1339,6 +1347,7 @@ fn draw_layers(
         return draw_glyph(scaling, png_cache, font, key, scale);
     }
     if painted.uses_foreground() {
+        // 字体だけで決まるので、この後で取り消されて覚えが残っても結果は変わらない。
         paints.foreground.insert(paint_key);
         key.foreground = Some(color.to_array());
     }
@@ -1354,20 +1363,28 @@ fn draw_layers(
             scale_bits: scale.to_bits(),
         })
     };
-    match draw::render(&painted, size, color) {
+    let stopped = || cancel.is_some_and(crate::CancelToken::is_cancelled);
+    match draw::render(&painted, size, color, cancel) {
         Ok(drawn) => Ok(image(drawn)),
         Err(draw::OverLimit) => {
+            // 途中でやめたときも `OverLimit` で戻る。版 0 や単色に落とさない。
+            if stopped() {
+                return Err(GlyphError::Cancelled);
+            }
             // 版 1 が描けなくても、同じ字形に版 0 の色の層があれば、それを描く。
             let older =
                 paint::older_layers(&mut scaling.context, &mut scaling.outline, font, paint_key);
             if let Some(older) = older {
-                if let Ok(drawn) = draw::render(&older, size, color) {
+                if let Ok(drawn) = draw::render(&older, size, color, cancel) {
                     if older.uses_foreground() {
                         paints.foreground.insert(paint_key);
                         key.foreground = Some(color.to_array());
                     }
                     return Ok(image(drawn));
                 }
+            }
+            if stopped() {
+                return Err(GlyphError::Cancelled);
             }
             // 単色の絵は字の色に依らないので、色なしの鍵で覚える。
             key.foreground = None;
@@ -1491,6 +1508,7 @@ fn stroked(path: impl swash::zeno::PathData, width: f32) -> Option<Vec<Command>>
 }
 
 /// 字形の輪郭に沿った線の画像。塗りと同じ縮尺・ヒンティング・斜体の輪郭に引く。
+#[allow(clippy::too_many_arguments)]
 fn draw_stroke(
     scaling: &mut Scaling,
     png_cache: &mut color_bitmap::PngCache,
@@ -1498,6 +1516,7 @@ fn draw_stroke(
     font: &RenderFont,
     key: &GlyphKey,
     scale: f32,
+    cancel: Option<&crate::CancelToken>,
 ) -> Drawing {
     // 塗りが色の絵になる字形には、線を引かない。色の層や絵があっても、塗りが単色の画像に
     // なる字形には引く。
@@ -1513,7 +1532,9 @@ fn draw_stroke(
             // 断った数と落とした数は、塗りを描くときに数える。ここでは変えない。
             let counted = (paints.reduced, paints.refused);
             let color = crate::Color::from([0, 0, 0, 255]);
-            let image = draw_layers(scaling, png_cache, paints, font, &mut fill, color, scale);
+            let image = draw_layers(
+                scaling, png_cache, paints, font, &mut fill, color, scale, cancel,
+            );
             (paints.reduced, paints.refused) = counted;
             image
         } else {
@@ -1523,6 +1544,7 @@ fn draw_stroke(
         let image = draw_glyph(scaling, png_cache, font, &fill, scale);
         match image {
             Ok(Some(image)) if image.kind == GlyphImageKind::Mask => {}
+            Err(GlyphError::Cancelled) => return Err(GlyphError::Cancelled),
             _ => return Err(GlyphError::NoOutline),
         }
     }
@@ -1541,6 +1563,10 @@ fn draw_stroke(
     let Some(line) = stroked(path, key.stroke as f32 / 8.0) else {
         return Err(GlyphError::TooLarge);
     };
+    // 線にするのに時間がかかったあとは、塗る前にもう一度だけ確かめる。
+    if cancel.is_some_and(crate::CancelToken::is_cancelled) {
+        return Err(GlyphError::Cancelled);
+    }
     // 画像は丸ごと確保するので、先に大きさを確かめる。
     match outline_pixels(&line) {
         None => return Ok(None),
@@ -2311,7 +2337,33 @@ impl Fonts {
         // panic in it is a failed glyph, not a crashed renderer.
         crate::book::guarded(
             || Err(GlyphError::Failed),
-            || self.glyph_image_unguarded(glyph, scale, 0),
+            || self.glyph_image_unguarded(glyph, scale, 0, None),
+        )
+    }
+
+    /// [`Fonts::glyph_image`], given up when `cancel` is cancelled. A colour
+    /// glyph made of layers can take long, and is looked at between its
+    /// layers. A glyph that was given up is not remembered and not counted as
+    /// refused, so the next call draws it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fonts::glyph_image`], and [`GlyphError::Cancelled`].
+    pub fn glyph_image_with_cancel(
+        &self,
+        glyph: &GlyphPlacement,
+        scale: f32,
+        cancel: &crate::CancelToken,
+    ) -> std::result::Result<Option<GlyphImage>, GlyphError> {
+        if !is_valid_scale(scale) {
+            return Err(GlyphError::InvalidScale);
+        }
+        if cancel.is_cancelled() {
+            return Err(GlyphError::Cancelled);
+        }
+        crate::book::guarded(
+            || Err(GlyphError::Failed),
+            || self.glyph_image_unguarded(glyph, scale, 0, Some(cancel)),
         )
     }
 
@@ -2356,6 +2408,38 @@ impl Fonts {
         glyph: &GlyphPlacement,
         scale: f32,
     ) -> std::result::Result<Option<GlyphImage>, GlyphError> {
+        self.stroke_image(glyph, scale, None)
+    }
+
+    /// [`Fonts::glyph_stroke_image`], given up when `cancel` is cancelled. For
+    /// a glyph that has colour layers, finding out whether it takes a line
+    /// draws those layers, which can take long.
+    ///
+    /// The token is looked at between glyphs, between the steps of colour
+    /// layers and before a line is painted. A glyph of one colour, and one line
+    /// being painted, are not stopped partway.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fonts::glyph_stroke_image`], and [`GlyphError::Cancelled`].
+    pub fn glyph_stroke_image_with_cancel(
+        &self,
+        glyph: &GlyphPlacement,
+        scale: f32,
+        cancel: &crate::CancelToken,
+    ) -> std::result::Result<Option<GlyphImage>, GlyphError> {
+        if cancel.is_cancelled() {
+            return Err(GlyphError::Cancelled);
+        }
+        self.stroke_image(glyph, scale, Some(cancel))
+    }
+
+    fn stroke_image(
+        &self,
+        glyph: &GlyphPlacement,
+        scale: f32,
+        cancel: Option<&crate::CancelToken>,
+    ) -> std::result::Result<Option<GlyphImage>, GlyphError> {
         if !is_valid_scale(scale) {
             return Err(GlyphError::InvalidScale);
         }
@@ -2372,11 +2456,19 @@ impl Fonts {
         }
         crate::book::guarded(
             || Err(GlyphError::Failed),
-            || self.glyph_image_unguarded(glyph, scale, units as u32),
+            || self.glyph_image_unguarded(glyph, scale, units as u32, cancel),
         )
     }
 
-    fn glyph_image_unguarded(&self, glyph: &GlyphPlacement, scale: f32, stroke: u32) -> Drawing {
+    fn glyph_image_unguarded(
+        &self,
+        glyph: &GlyphPlacement,
+        scale: f32,
+        stroke: u32,
+        #[cfg_attr(not(feature = "color-glyphs"), allow(unused_variables))] cancel: Option<
+            &crate::CancelToken,
+        >,
+    ) -> Drawing {
         let device_size = glyph.font_size * scale;
         if !device_size.is_finite() || device_size > MAX_GLYPH_DEVICE_SIZE {
             return Err(GlyphError::TooLarge);
@@ -2438,6 +2530,7 @@ impl Fonts {
                 font,
                 &key,
                 scale,
+                cancel,
             ),
             #[cfg(feature = "color-glyphs")]
             Some(font) if paint::has_color_layers(font, key.glyph_id) => draw_layers(
@@ -2448,9 +2541,14 @@ impl Fonts {
                 &mut key,
                 glyph.color(),
                 scale,
+                cancel,
             ),
             Some(font) => draw_glyph(scaling, &mut glyphs.png, font, &key, scale),
         };
+        // 途中でやめた字形は、覚えも数えもしない。
+        if drawing == Err(GlyphError::Cancelled) {
+            return drawing;
+        }
         // 色の層の字形を単色でも出せなかった分は、描く所で数えてある。
         if drawing == Err(GlyphError::TooLarge) && paints.refused == refused_color {
             *refused += 1;
@@ -2945,6 +3043,50 @@ mod tests {
                 "{ch}"
             );
         }
+    }
+
+    /// 線にしたあと、塗る前にも印を確かめる。入口の確かめを通った後に立った印と同じ。
+    #[test]
+    fn a_cancelled_line_is_not_painted() {
+        use crate::display::DisplayItem;
+        use crate::{Book, CancelToken, Engine, LayoutSettings};
+        const STROKE: &[u8] = include_bytes!("../tests/fonts/HayateTestStroke.ttf");
+        let mut engine = Engine::builder().system_fonts(false).build();
+        let family = engine
+            .load_user_font_bytes(STROKE)
+            .unwrap()
+            .families
+            .remove(0);
+        let settings = LayoutSettings {
+            font_family: family,
+            ..LayoutSettings::default()
+        };
+        let html = "<p style=\"-webkit-text-stroke:2px red\">\u{25CB}</p>";
+        let pages = engine
+            .session(Book::from_html(html, "t").unwrap())
+            .unwrap()
+            .layout(&settings)
+            .unwrap()
+            .pages;
+        let glyph = pages
+            .iter()
+            .flat_map(|page| page.items())
+            .find_map(|item| match item {
+                DisplayItem::Glyph(g) => Some(g.clone()),
+                _ => None,
+            })
+            .expect("the glyph");
+        let token = CancelToken::new();
+        token.cancel();
+        assert_eq!(
+            engine.fonts().stroke_image(&glyph, 1.0, Some(&token)),
+            Err(GlyphError::Cancelled)
+        );
+        // 取り消した結果は覚えない。
+        assert!(matches!(
+            engine.fonts().glyph_stroke_image(&glyph, 1.0),
+            Ok(Some(_))
+        ));
     }
 
     /// 線にした道の手順は、上限まで受け取って、超えた分を捨てる。

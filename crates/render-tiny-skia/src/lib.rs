@@ -19,8 +19,8 @@ pub use preload::{PreloadPlan, Preloaded};
 pub use report::{ImageFailure, PixelRect, RenderOptions, RenderReport, Rendered, RendererOptions};
 
 use hayate_kumihan::{
-    Color, DisplayItem, Error, ErrorKind, Fonts, GlyphImage, GlyphImageKind, GlyphPlacement,
-    ImagePlacement, ImageRendering, Page, Result,
+    CancelToken, Color, DisplayItem, Error, ErrorKind, Fonts, GlyphImage, GlyphImageKind,
+    GlyphPlacement, ImagePlacement, ImageRendering, Page, Result,
 };
 
 use hayate_kumihan::display::{
@@ -185,6 +185,19 @@ impl Area {
 /// (whose glyph cache is only a cache, and whose lock ignores
 /// poisoning), and a half-drawn pixmap is either dropped with the unwind or
 /// handed back to the caller as "partly drawn" (`render_into`).
+/// 止める印が立っているか。
+fn stopped(cancel: Option<&CancelToken>) -> bool {
+    #[cfg(test)]
+    if let Some(token) = cancel {
+        cancel_tests::count_down(token);
+    }
+    cancel.is_some_and(CancelToken::is_cancelled)
+}
+
+fn cancelled() -> Error {
+    Error::new(ErrorKind::Cancelled, "the drawing was cancelled")
+}
+
 fn catch_render<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(result) => result,
@@ -410,6 +423,9 @@ impl Renderer {
     pub fn render(&mut self, page: &Page, options: &RenderOptions) -> Result<Rendered> {
         let placing = Placing::new(page, options)?;
         let (width, height) = placing.output();
+        if stopped(options.cancel_token()) {
+            return Err(cancelled());
+        }
         if !fits_in_pixmap(width, height) {
             return Err(too_large(width, height));
         }
@@ -451,6 +467,9 @@ impl Renderer {
                 ),
             ));
         }
+        if stopped(options.cancel_token()) {
+            return Err(cancelled());
+        }
         catch_render(|| self.draw(page, options, &placing, target))?;
         Ok(std::mem::take(&mut self.report))
     }
@@ -465,9 +484,17 @@ impl Renderer {
         self.effect_pixels = 0;
         self.effect_limit = options.effect_budget();
         self.report = RenderReport::default();
+        self.images.cancel = options.cancel_token().cloned();
         self.images.begin();
         let drawn = self.draw_page(page, options.scale(), placing, target);
         self.images.end();
+        let cancel = self.images.cancel.take();
+        if stopped(cancel.as_ref()) {
+            // 途中の数は返さない。
+            self.take_image_notes();
+            self.report = RenderReport::default();
+            return Err(cancelled());
+        }
         self.report.effect_budget_used = self.effect_pixels;
         self.take_image_notes();
         drawn
@@ -543,6 +570,10 @@ impl Renderer {
             Some(drawn),
         );
 
+        // 途中でやめた紙は、覚えに残さない。
+        if stopped(self.images.cancel.as_ref()) {
+            return Ok(());
+        }
         let stride = sheet_width as usize;
         let (left, top) = (i64::from(window.x), i64::from(window.y));
         let out_stride = window.width as usize;
@@ -816,6 +847,7 @@ fn draw_image(
         (left, top, width, height),
         (span(cx, cw, fx), span(cy, ch, fy)),
         img.image_rendering() == ImageRendering::Pixelated,
+        images.cancel.as_ref(),
     );
     Ok(())
 }
@@ -1258,7 +1290,14 @@ fn effect_reach(shadows: &[Shadow], filters: &[FilterFn]) -> (i64, i64) {
 /// with one pixel added and one taken away, and the sums are integers, so the
 /// result is the same as adding up each window afresh. A radius of `max(w, h)`
 /// or more already averages whole lines, so it is not read any larger.
-fn box_blur(pixels: &mut [[u8; 4]], w: usize, h: usize, radius: usize) {
+/// 止める印が立ったら、途中でやめる（中身は使わない）。
+fn box_blur(
+    pixels: &mut [[u8; 4]],
+    w: usize,
+    h: usize,
+    radius: usize,
+    cancel: Option<&CancelToken>,
+) {
     if radius == 0 || w == 0 || h == 0 || pixels.len() < w * h {
         return;
     }
@@ -1266,12 +1305,18 @@ fn box_blur(pixels: &mut [[u8; 4]], w: usize, h: usize, radius: usize) {
     let mut out = vec![[0u8; 4]; w.max(h)];
     // Two separable passes.
     for _ in 0..2 {
-        for row in pixels.chunks_exact_mut(w).take(h) {
+        for (y, row) in pixels.chunks_exact_mut(w).take(h).enumerate() {
+            if y % 64 == 0 && stopped(cancel) {
+                return;
+            }
             src[..w].copy_from_slice(row);
             blur_line(&src[..w], &mut out[..w], radius);
             row.copy_from_slice(&out[..w]);
         }
         for x in 0..w {
+            if x % 64 == 0 && stopped(cancel) {
+                return;
+            }
             for y in 0..h {
                 src[y] = pixels[y * w + x];
             }
@@ -1402,11 +1447,20 @@ enum Part {
 }
 
 impl Plain {
-    fn new(fonts: Option<&Fonts>, item: &DisplayItem, scale: f32) -> Self {
+    fn new(
+        fonts: Option<&Fonts>,
+        item: &DisplayItem,
+        scale: f32,
+        cancel: Option<&CancelToken>,
+    ) -> Self {
         match item {
             DisplayItem::Glyph(g) => {
                 let glyph = match fonts {
-                    Some(fonts) => fonts.glyph_image(g, scale).map_err(|_| ()),
+                    Some(fonts) => match cancel {
+                        Some(cancel) => fonts.glyph_image_with_cancel(g, scale, cancel),
+                        None => fonts.glyph_image(g, scale),
+                    }
+                    .map_err(|_| ()),
                     None => Err(()),
                 };
                 let area = match &glyph {
@@ -1425,7 +1479,11 @@ impl Plain {
                     }
                 };
                 let line = match fonts {
-                    Some(fonts) => fonts.glyph_stroke_image(g, scale).map_err(|_| ()),
+                    Some(fonts) => match cancel {
+                        Some(cancel) => fonts.glyph_stroke_image_with_cancel(g, scale, cancel),
+                        None => fonts.glyph_stroke_image(g, scale),
+                    }
+                    .map_err(|_| ()),
                     None => Ok(None),
                 };
                 let area = match &line {
@@ -1482,7 +1540,7 @@ impl Plain {
             // A blank glyph has nothing to draw.
             (DisplayItem::Glyph(_), Some(Ok(None))) => {}
             (DisplayItem::Glyph(_), _) => return Err(Miss::Glyph),
-            (DisplayItem::Rect(r), _) => draw_rect(pixmap, r),
+            (DisplayItem::Rect(r), _) => draw_rect(pixmap, r, images.cancel.as_ref()),
             (DisplayItem::Image(img), _) => draw_image(pixmap, img, images).map_err(Miss::Image)?,
             _ => {}
         }
@@ -1568,7 +1626,7 @@ impl Renderer {
         drawn: Option<Area>,
     ) {
         let mut at = 0;
-        while at < items.len() {
+        while at < items.len() && !stopped(self.images.cancel.as_ref()) {
             let Some(order) = line_only(&items[at]).map(|stroke| stroke.order) else {
                 self.draw_item(fonts, pixmap, &items[at], scale, origin, drawn);
                 at += 1;
@@ -1612,14 +1670,18 @@ impl Renderer {
     ) {
         let made: Vec<_> = items
             .iter()
+            .take_while(|_| !stopped(self.images.cancel.as_ref()))
             .map(|item| {
                 let item = placed_item(item, scale, origin);
-                let plain = Plain::new(fonts, &item, scale);
+                let plain = Plain::new(fonts, &item, scale, self.images.cancel.as_ref());
                 (item, plain)
             })
             .collect();
         for part in parts {
             for (item, plain) in &made {
+                if stopped(self.images.cancel.as_ref()) {
+                    return;
+                }
                 let wanted = drawn.is_none_or(|drawn| drawn.meets(plain.area));
                 if !wanted {
                     if part == Part::Fill {
@@ -1670,7 +1732,7 @@ impl Renderer {
         let mut backdrop = false;
         if let DisplayItem::Rect(r) = item {
             if !r.effects().backdrop_filter.is_empty() {
-                backdrop = meets(Plain::new(fonts, item, scale).area);
+                backdrop = meets(Plain::new(fonts, item, scale, self.images.cancel.as_ref()).area);
                 // Counted toward the limit whether or not it is wanted here.
                 let applied = apply_backdrop_filter(
                     pixmap,
@@ -1679,12 +1741,13 @@ impl Renderer {
                     drawn,
                     &mut self.effect_pixels,
                     self.effect_limit,
+                    self.images.cancel.as_ref(),
                 );
                 dropped = backdrop && !applied;
             }
         }
         if !has_effects {
-            let plain = Plain::new(fonts, item, scale);
+            let plain = Plain::new(fonts, item, scale, self.images.cancel.as_ref());
             if meets(plain.area) || backdrop {
                 let outcome = plain.draw(pixmap, item, &mut self.images, Part::Both);
                 if plain.line.is_err() {
@@ -1797,7 +1860,7 @@ impl Renderer {
                 self.report.items_skipped += 1;
                 return;
             }
-            let plain = Plain::new(fonts, item, scale);
+            let plain = Plain::new(fonts, item, scale, self.images.cancel.as_ref());
             if meets(plain.area) || backdrop || (visible && !fits) {
                 let outcome = plain.draw(pixmap, item, &mut self.images, Part::Both);
                 self.count(item, outcome);
@@ -1808,7 +1871,7 @@ impl Renderer {
             return;
         };
         let shifted = shift_item(item, -ox, -oy, scale);
-        let plain = Plain::new(fonts, &shifted, scale);
+        let plain = Plain::new(fonts, &shifted, scale, self.images.cancel.as_ref());
         if plain.line.is_err() {
             self.report.strokes_dropped += 1;
         }
@@ -1935,6 +1998,9 @@ impl Renderer {
         let shape = shape_layer.map(|layer| layer_pixels(&layer, part));
         let mut shadow_layer = vec![[0u8; 4]; cw * ch];
         for (index, shadow) in all_shadows.iter().enumerate().rev() {
+            if stopped(self.images.cancel.as_ref()) {
+                return;
+            }
             let mut silhouette = vec![[0u8; 4]; cw * ch];
             for y in 0..ch {
                 for x in 0..cw {
@@ -1961,7 +2027,13 @@ impl Renderer {
                 // Spread dilates the silhouette (box blur of the
                 // alpha, thresholded back up).
                 let mut spread_layer = silhouette.clone();
-                box_blur(&mut spread_layer, cw, ch, spread_radius(shadow));
+                box_blur(
+                    &mut spread_layer,
+                    cw,
+                    ch,
+                    spread_radius(shadow),
+                    self.images.cancel.as_ref(),
+                );
                 for (dst, src) in silhouette.iter_mut().zip(spread_layer.iter()) {
                     if src[3] > dst[3] {
                         *dst = *src;
@@ -1969,7 +2041,13 @@ impl Renderer {
                 }
             }
             if shadow_blur_radius(shadow) > 0 {
-                box_blur(&mut silhouette, cw, ch, shadow_blur_radius(shadow));
+                box_blur(
+                    &mut silhouette,
+                    cw,
+                    ch,
+                    shadow_blur_radius(shadow),
+                    self.images.cancel.as_ref(),
+                );
             }
             if shadow.inset {
                 // Inset: shadow falls inside the box, strongest
@@ -2004,9 +2082,18 @@ impl Renderer {
         }
         // Colour filters + blur on the item itself.
         for filter in &filters {
+            if stopped(self.images.cancel.as_ref()) {
+                return;
+            }
             match filter {
                 FilterFn::Blur(r) => {
-                    box_blur(&mut pixels, cw, ch, filter_blur_radius(*r));
+                    box_blur(
+                        &mut pixels,
+                        cw,
+                        ch,
+                        filter_blur_radius(*r),
+                        self.images.cancel.as_ref(),
+                    );
                 }
                 FilterFn::DropShadow(_) => {}
                 other => {
@@ -2017,6 +2104,9 @@ impl Renderer {
                     }
                 }
             }
+        }
+        if stopped(self.images.cancel.as_ref()) {
+            return;
         }
         // Clip-path.
         if let Some(clip) = &clip {
@@ -2085,9 +2175,14 @@ impl Renderer {
             let pixelated = matches!(item, DisplayItem::Image(img)
                 if img.image_rendering() == ImageRendering::Pixelated);
             let at = ((cx as f32 + ox - bx), (cy as f32 + oy - by));
-            if let Some((mask, (left, top))) =
-                sample::stretched(mask, (bw, bh), at, (cw, ch), pixelated)
-            {
+            if let Some((mask, (left, top))) = sample::stretched(
+                mask,
+                (bw, bh),
+                at,
+                (cw, ch),
+                pixelated,
+                self.images.cancel.as_ref(),
+            ) {
                 // 箱の外の画素は、箱の端の値を使う。
                 let inside = |v: f32, from: u32, length: u32| {
                     let v = (v + 1e-3).floor().max(0.0) as u32;
@@ -2125,6 +2220,9 @@ impl Renderer {
         let dest = pixmap.pixels_mut();
         // Ranges without their end: an inclusive one is checked on every step.
         for py in top..bottom + 1 {
+            if stopped(self.images.cancel.as_ref()) {
+                return;
+            }
             for px in left..right + 1 {
                 // Outside the layer: outside the part that was worked out.
                 let src = if smooth {
@@ -2168,7 +2266,11 @@ impl Renderer {
     }
 }
 
-fn draw_rect(pixmap: &mut tiny_skia::PixmapMut<'_>, r: &hayate_kumihan::RectPlacement) {
+fn draw_rect(
+    pixmap: &mut tiny_skia::PixmapMut<'_>,
+    r: &hayate_kumihan::RectPlacement,
+    cancel: Option<&CancelToken>,
+) {
     if r.rect().width <= 0.0 || r.rect().height <= 0.0 {
         return;
     }
@@ -2183,6 +2285,9 @@ fn draw_rect(pixmap: &mut tiny_skia::PixmapMut<'_>, r: &hayate_kumihan::RectPlac
         let x1 = (r.rect().x + r.rect().width).ceil() as i32;
         let y1 = (r.rect().y + r.rect().height).ceil() as i32;
         for py in y0.max(0)..y1.min(ph) {
+            if stopped(cancel) {
+                return;
+            }
             for px in x0.max(0)..x1.min(pw) {
                 if !inside_rounded(
                     r.rect().x,
@@ -2334,6 +2439,7 @@ fn apply_backdrop_filter(
     drawn: Option<Area>,
     effect_pixels: &mut u64,
     effect_limit: u64,
+    cancel: Option<&CancelToken>,
 ) -> bool {
     let pw = pixmap.width() as usize;
     let ph = pixmap.height() as usize;
@@ -2384,9 +2490,12 @@ fn apply_backdrop_filter(
         }
     }
     for filter in &r.effects().backdrop_filter {
+        if stopped(cancel) {
+            return true;
+        }
         match filter {
             FilterFn::Blur(radius) => {
-                box_blur(&mut region, w, h, filter_blur_radius(*radius));
+                box_blur(&mut region, w, h, filter_blur_radius(*radius), cancel);
             }
             FilterFn::DropShadow(_) => {}
             other => {
@@ -2532,7 +2641,7 @@ mod tests {
             let mut expected = image.clone();
             box_blur_reference(&mut expected, w, h, radius);
             let mut got = image.clone();
-            box_blur(&mut got, w, h, radius);
+            box_blur(&mut got, w, h, radius, None);
             assert_eq!(got, expected, "{w}x{h} radius {radius}");
         }
     }
@@ -2546,7 +2655,7 @@ mod tests {
             let mut image = vec![[0u8, 0, 0, 255]; w * h];
             image[w * h / 2] = [255, 255, 255, 255];
             let start = crate::test_scaling::Stopwatch::start();
-            box_blur(&mut image, w, h, radius);
+            box_blur(&mut image, w, h, radius, None);
             let took = start.elapsed();
             // the picture is opaque, and stays so
             assert!(image.iter().all(|p| p[3] == 255));
@@ -3650,5 +3759,159 @@ mod scaled_cache_tests {
             assert_eq!(rendered.report().images_not_drawn(), 1);
         }
         assert_eq!(renderer.images.failures(), 1);
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+
+    thread_local! {
+        /// あと何回 [`stopped`] を通ったら印を立てるか。テストが、止まる場所を 1 つずつ選ぶ。
+        static UNTIL_CANCEL: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) fn count_down(token: &CancelToken) {
+        UNTIL_CANCEL.with(|left| match left.get() {
+            Some(0) => token.cancel(),
+            Some(n) => left.set(Some(n - 1)),
+            None => {}
+        });
+    }
+
+    /// 8 bit で透明の無い絵は、最初の半分をファイルから読む所で作る。その道でも、どの段の
+    /// 間でも止まれて、止めたことは画像の失敗として覚えない。
+    #[test]
+    fn an_opaque_file_is_given_up_between_the_steps_of_shrinking_it() {
+        use hayate_kumihan::display::ImageHandle;
+
+        let rgb = image::RgbImage::from_fn(64, 64, |x, y| image::Rgb([x as u8, y as u8, 0]));
+        let mut file = std::io::Cursor::new(Vec::new());
+        rgb.write_to(&mut file, image::ImageFormat::Jpeg).unwrap();
+        let file = ImageHandle::from_encoded(file.into_inner()).unwrap();
+        // 64 の絵を 8 にする。最初の段は読む所で、残りの 2 段は描画器で作る。
+        let mut places = 0;
+        loop {
+            let token = CancelToken::new();
+            let mut cache = images::ImageCache::new(1 << 20, 1 << 20);
+            cache.begin();
+            cache.cancel = Some(token);
+            UNTIL_CANCEL.with(|left| left.set(Some(places)));
+            let stopped = cache.get(&file, Some((8, 8)));
+            UNTIL_CANCEL.with(|left| left.set(None));
+            match stopped {
+                Err(kind) => assert_eq!(kind, ErrorKind::Cancelled, "{places}"),
+                Ok(pixels) => {
+                    assert_eq!((pixels.width(), pixels.height()), (8, 8));
+                    break;
+                }
+            }
+            cache.cancel = None;
+            assert!(cache.get(&file, Some((8, 8))).is_ok(), "{places}");
+            places += 1;
+        }
+        // 覚えを引く前後、読む前と後、描画器の 2 段。
+        assert!(places >= 5, "{places}");
+    }
+
+    /// 色の字・縁・影・ぼかし・重ねのまとまり・縮める画像を 1 ページに持つ。
+    fn everything_page() -> (hayate_kumihan::Engine, Page) {
+        use hayate_kumihan::{BookBuilder, Engine, LayoutSettings, WritingMode};
+        let mut engine = Engine::builder().max_layout_threads(1).build();
+        let mut load = |bytes: &[u8]| {
+            engine
+                .load_user_font_bytes(bytes)
+                .expect("test font")
+                .families
+                .remove(0)
+        };
+        let serif = load(include_bytes!(
+            "../../kumihan/tests/fonts/HayateTestSerif.ttf"
+        ));
+        let color = load(include_bytes!(
+            "../../kumihan/tests/fonts/HayateTestColorPaint.ttf"
+        ));
+        let mut picture = tiny_skia::Pixmap::new(300, 300).unwrap();
+        for (i, p) in picture
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            *p = [(i % 251) as u8, (i % 241) as u8, (i % 239) as u8, 255];
+        }
+        let faces = "\u{1F600}\u{1F601}\u{1F602}";
+        let body = format!(
+            "<p><span style=\"font-family:'{color}'\">{faces}</span>\
+             <span style=\"-webkit-text-stroke:2px #c00\">縁のある字</span></p>\
+             <div style=\"opacity:0.6;filter:blur(2px);box-shadow:4px 4px 6px #000;width:120px\">\
+             <p style=\"text-shadow:2px 2px 3px #00f\">影の字</p></div>\
+             <p><img src=\"a.png\" style=\"width:60px;height:60px\"/></p>"
+        );
+        let book = BookBuilder::new()
+            .writing_mode(WritingMode::Vertical)
+            .image("OEBPS/a.png", picture.encode_png().unwrap())
+            .chapter_html(
+                "OEBPS/chap1.xhtml",
+                format!("<html><body>{body}</body></html>"),
+            )
+            .build()
+            .unwrap();
+        let mut settings = LayoutSettings::default();
+        settings.page_width = 400.0;
+        settings.page_height = 600.0;
+        settings.margin = Some(20.0);
+        settings.font_size = 32.0;
+        settings.font_family = serif;
+        let page = engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&settings)
+            .expect("layout")
+            .pages
+            .remove(0);
+        (engine, page)
+    }
+
+    #[test]
+    fn a_cancelled_drawing_leaves_nothing_behind() {
+        let plain = |renderer: &mut Renderer, page: &Page| {
+            let options = RenderOptions::new(1.0);
+            renderer.render(page, &options).unwrap().into_pixmap()
+        };
+        let (_engine, page) = everything_page();
+        let expected = plain(&mut Renderer::new(), &page);
+
+        // 止めない札を渡しても同じ絵になる。その間に、止まれる場所の数を数える。
+        let token = CancelToken::new();
+        let (_engine, page) = everything_page();
+        UNTIL_CANCEL.with(|left| left.set(Some(u32::MAX)));
+        let options = RenderOptions::new(1.0).with_cancel_token(token);
+        let got = Renderer::new()
+            .render(&page, &options)
+            .unwrap()
+            .into_pixmap();
+        let places = u32::MAX - UNTIL_CANCEL.with(|left| left.take()).unwrap();
+        assert_eq!(got.data(), expected.data());
+        assert!(places > 20, "{places}");
+
+        // 止める場所は、最初と最後を含めて 40 ほどを選ぶ（全部試すと長い）。
+        let stride = (places / 40).max(1) as usize;
+        for after in (0..places).step_by(stride).chain([places - 1]) {
+            // 覚えが空の状態から、`after` 番目の場所で止める。
+            let (_engine, page) = everything_page();
+            let mut renderer = Renderer::new();
+            let options = RenderOptions::new(1.0).with_cancel_token(CancelToken::new());
+            UNTIL_CANCEL.with(|left| left.set(Some(after)));
+            let drawn = renderer.render(&page, &options);
+            UNTIL_CANCEL.with(|left| left.set(None));
+            let error = drawn
+                .err()
+                .unwrap_or_else(|| panic!("not stopped at {after}"));
+            assert_eq!(error.kind(), ErrorKind::Cancelled, "{after}");
+            let again = plain(&mut renderer, &page);
+            assert!(again.data() == expected.data(), "stopped at {after}");
+        }
     }
 }

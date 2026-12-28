@@ -4,6 +4,7 @@
 //! code that uses them.
 
 use hayate_kumihan::display::ImageId;
+use hayate_kumihan::CancelToken;
 use hayate_kumihan::ErrorKind;
 
 /// The most image failures a report lists.
@@ -57,6 +58,7 @@ pub struct RenderOptions {
     scale: f32,
     window: Option<PixelRect>,
     effect_budget: u64,
+    cancel: Option<CancelToken>,
 }
 
 impl RenderOptions {
@@ -74,7 +76,44 @@ impl RenderOptions {
             scale,
             window: None,
             effect_budget: Self::MAX_EFFECT_BUDGET,
+            cancel: None,
         }
+    }
+
+    /// Give up the drawing when `token` is cancelled, from another thread for
+    /// example: [`Renderer::render`](crate::Renderer::render),
+    /// [`Renderer::render_into`](crate::Renderer::render_into) and
+    /// [`Renderer::preload`](crate::Renderer::preload) then return
+    /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled). A token cannot be
+    /// reset, so make a new one for the next drawing. The renderer stays
+    /// usable, and what it keeps (glyph images, image pixels) is only what was
+    /// made whole: the next drawing gives the same pixels as if nothing had
+    /// been cancelled.
+    ///
+    /// The token is looked at between items, between the glyphs, between the
+    /// layers of a colour glyph, between the steps of an effect and between
+    /// bands of rows of the longer loops. Two things are finished first: the
+    /// image file being decoded, and the one outline or line being painted.
+    /// These can take a while: decoding a PNG of 4000 by 4000 pixels took
+    /// about 0.13 s in a measurement, and one line close to the limit of what
+    /// is painted, the longest case measured, took about 2.3 s. While a glyph
+    /// is being drawn, the fonts are locked, so other threads that use the
+    /// same [`Fonts`](hayate_kumihan::Fonts) wait for it.
+    ///
+    /// What [`render_into`](crate::Renderer::render_into) leaves in the buffer
+    /// after `Cancelled` is not something to rely on, with a window or
+    /// without: it can be untouched, transparent, or a part of the page.
+    ///
+    /// Options that hold different tokens compare unequal.
+    pub fn with_cancel_token(mut self, token: impl Into<Option<CancelToken>>) -> Self {
+        self.cancel = token.into();
+        self
+    }
+
+    /// The token set with
+    /// [`with_cancel_token`](RenderOptions::with_cancel_token).
+    pub fn cancel_token(&self) -> Option<&CancelToken> {
+        self.cancel.as_ref()
     }
 
     /// Spend at most this much on the effects of one drawing, to bound the

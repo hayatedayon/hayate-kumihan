@@ -3,6 +3,10 @@
 //!
 //! 画素は乗算済みなので、そのまま重みを付けて混ぜても透明な縁は黒ずまない。
 
+use hayate_kumihan::CancelToken;
+
+use crate::stopped;
+
 /// 1 つの軸で、描く画素 1 つに混ぜる画素の数の上限。これより大きく縮めるときは間を空けて
 /// 読むので、描く手間は描く画素の数で抑えられる。
 const MAX_TAPS: usize = 8;
@@ -119,6 +123,7 @@ pub(crate) fn draw(
     (left, top, width, height): (f32, f32, f32, f32),
     (crop_x, crop_y): (Span, Span),
     pixelated: bool,
+    cancel: Option<&CancelToken>,
 ) {
     if ![left, top, width, height].iter().all(|v| v.is_finite()) {
         return;
@@ -175,6 +180,9 @@ pub(crate) fn draw(
         .step_by(BAND as usize)
         .zip(rows.chunks(BAND as usize))
     {
+        if stopped(cancel) {
+            return;
+        }
         band.clear();
         for taps in rows {
             sum.fill(ONE >> 1 << 8);
@@ -263,6 +271,7 @@ pub(crate) fn stretched(
     at: (f32, f32),
     size: (usize, usize),
     pixelated: bool,
+    cancel: Option<&CancelToken>,
 ) -> Option<(tiny_skia::Pixmap, (u32, u32))> {
     let source = tiny_skia::PixmapRef::from_bytes(mask.rgba(), mask.width(), mask.height())?;
     let whole = |length: f32| length.round().max(1.0).min(i32::MAX as f32) as u32;
@@ -286,6 +295,7 @@ pub(crate) fn stretched(
         (-(left as f32), -(top as f32), width as f32, height as f32),
         (span(mask.width()), span(mask.height())),
         pixelated,
+        cancel,
     );
     Some((pixmap, (left, top)))
 }
@@ -347,6 +357,7 @@ pub(crate) fn between(
 
 #[cfg(test)]
 mod tests {
+
     use crate::{RenderOptions, Renderer};
     use hayate_kumihan::display::{
         DecodedImage, ImageHandle, ImagePlacement, ImageRendering, Rect,
@@ -447,6 +458,7 @@ mod tests {
                     (at.0, at.1, width, height),
                     (span(90.0), span(140.0)),
                     false,
+                    None,
                 );
                 pixmap
             };
@@ -489,6 +501,7 @@ mod tests {
                         },
                     ),
                     pixelated,
+                    None,
                 );
             }
             for x in 0..half * 2 {

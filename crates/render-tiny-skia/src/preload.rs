@@ -8,6 +8,7 @@ use hayate_kumihan::display::{DecodedImage, ImageHandle, ImageId};
 use hayate_kumihan::{CancelToken, DisplayItem, ErrorKind, Page, Result};
 
 use crate::images::{bytes_of_size, decode, decode_cost, halved_to, take};
+use crate::stopped;
 use crate::{
     cache_size, catch_render, check_scale, svg_size, RenderOptions, RenderReport, Renderer,
 };
@@ -91,12 +92,15 @@ struct Spend {
 impl Spend {
     /// 覚えに残せない画像は、展開しても描画の前に消えるので `None`。後ろの小さい画像は、
     /// 入ることがある。
-    fn run(&mut self, job: &Job) -> Option<Outcome> {
+    ///
+    /// 縮めている途中で取り消したときも `None`。失敗としては覚えず、予算も引かない。
+    fn run(&mut self, job: &Job, cancel: Option<&CancelToken>) -> Option<Outcome> {
         if bytes_of_size(&job.image, job.size) > self.room {
             return None;
         }
         if let (Some(larger), Some(size)) = (&job.larger, job.size) {
-            return Some(match halved_to(larger, size) {
+            return Some(match halved_to(larger, size, cancel) {
+                Err(ErrorKind::Cancelled) => return None,
                 Ok(pixels) => {
                     self.room = self.room.saturating_sub(pixels.rgba().len() as u64);
                     Outcome::Made(pixels)
@@ -111,7 +115,8 @@ impl Spend {
             (Ok(left), Ok(failed_left)) => (left, failed_left),
             (Err(kind), _) | (_, Err(kind)) => return Some(Outcome::Refused(kind)),
         };
-        Some(match decode(&job.image, job.size) {
+        Some(match decode(&job.image, job.size, cancel) {
+            Err(ErrorKind::Cancelled) => return None,
             Ok(pixels) => {
                 self.left = left;
                 self.room = self.room.saturating_sub(pixels.rgba().len() as u64);
@@ -136,7 +141,8 @@ impl PreloadPlan {
 
     /// Decode the images of the plan. The renderer is not needed, so it can
     /// go on drawing meanwhile. When `cancel` is cancelled, the images not yet
-    /// started are left for the drawing; the one being decoded is finished.
+    /// started are left for the drawing. The one being made is finished, unless
+    /// it is being shrunk, in which case it is given up and left too.
     ///
     /// Until [`Renderer::keep_preloaded`] takes them, the pixels made here are
     /// held beside the renderer's image cache. For one plan they are about as
@@ -157,9 +163,10 @@ impl PreloadPlan {
                 before();
             }
             let spend = &mut self.spend;
-            let outcome =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| spend.run(&job)))
-                    .unwrap_or(Some(Outcome::Refused(ErrorKind::Panicked)));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                spend.run(&job, Some(cancel))
+            }))
+            .unwrap_or(Some(Outcome::Refused(ErrorKind::Panicked)));
             if let Some(outcome) = outcome {
                 // 失敗の報告に使う番号はファイルを全部読むので、錠の外で作っておく。
                 if !matches!(outcome, Outcome::Made(_)) {
@@ -229,13 +236,20 @@ impl Renderer {
             self.resume(&mut batch);
             // 1 枚ずつ入れて、覚えの外に持つ画素を増やさない。
             for job in jobs {
-                if let Some(outcome) = spend.run(&job) {
+                if stopped(options.cancel_token()) {
+                    break;
+                }
+                if let Some(outcome) = spend.run(&job, None) {
                     self.settle(&job, outcome, batch.boundary);
                 }
             }
             Ok(())
         })?;
-        Ok(self.finish())
+        let report = self.finish();
+        if stopped(options.cancel_token()) {
+            return Err(crate::cancelled());
+        }
+        Ok(report)
     }
 
     /// The first of the three steps of a preload that decodes outside the
@@ -607,6 +621,36 @@ mod tests {
         four.preload(&[1, 3]);
         four.draw(&[1]);
         assert_eq!(four.free(), 1);
+    }
+
+    #[test]
+    fn an_image_given_up_partway_is_left_for_the_drawing() {
+        use hayate_kumihan::display::{ImagePlacement, Rect};
+
+        let file = tiny_skia::Pixmap::new(64, 64)
+            .unwrap()
+            .encode_png()
+            .unwrap();
+        let mut page = Page::new(10.0, 10.0);
+        page.push_image(ImagePlacement::new(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            ImageHandle::from_encoded(file).unwrap(),
+        ));
+        let options = RenderOptions::new(1.0);
+        let mut renderer = Renderer::new();
+        let mut plan = renderer.plan_preload(&page, &options).unwrap();
+        let token = CancelToken::new();
+        let cancel = token.clone();
+        // 展開に入ってから印を立てる。
+        plan.before_each = Some(Hook(Box::new(move || cancel.cancel())));
+        let made = plan.decode(&token);
+        assert!(made.made.is_empty());
+        assert!(renderer.keep_preloaded(made).unwrap().is_clean());
+        assert!(renderer
+            .render(&page, &options)
+            .unwrap()
+            .report()
+            .is_clean());
     }
 
     #[test]

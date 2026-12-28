@@ -1151,4 +1151,34 @@ mod tests {
         assert_eq!(failed, Err(GlyphError::Failed));
         assert!(fonts.glyph_paint(&glyphs[0]).unwrap().is_some());
     }
+
+    /// 途中でやめた字は覚えに入れず、落とした数にも断った数にも入れない。
+    #[cfg(feature = "color-glyphs")]
+    #[test]
+    fn a_cancelled_colour_glyph_is_not_remembered() {
+        let token = crate::CancelToken::new();
+        token.cancel();
+        for (font, ch) in [(PAINT, '\u{1F600}'), (LAYERS, '\u{1F600}')] {
+            let (engine, glyph) = one(font, ch);
+            let expected = engine.fonts().glyph_image(&glyph, 2.0);
+            assert!(matches!(expected, Ok(Some(_))), "{ch}");
+
+            let (engine, glyph) = one(font, ch);
+            let fonts = engine.fonts();
+            // 入口の確かめを通り越して、描いている途中でやめた形。
+            let stopped = fonts.glyph_image_unguarded(&glyph, 2.0, 0, Some(&token));
+            assert_eq!(stopped, Err(GlyphError::Cancelled), "{ch}");
+            assert_eq!(
+                fonts.glyph_image_with_cancel(&glyph, 2.0, &token),
+                Err(GlyphError::Cancelled)
+            );
+            assert_eq!(fonts.glyph_image(&glyph, 2.0), expected, "{ch}");
+            assert_eq!(
+                fonts.glyph_stroke_image_with_cancel(&glyph, 2.0, &token),
+                Err(GlyphError::Cancelled)
+            );
+        }
+        assert_eq!(token, token.clone());
+        assert_ne!(token, crate::CancelToken::new());
+    }
 }
