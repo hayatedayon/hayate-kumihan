@@ -724,6 +724,33 @@ pub enum Display {
     /// `display: contents`: 箱を作らず、中身だけを残す。
     Contents,
     None,
+    InlineTable,
+    TableRowGroup,
+    TableHeaderGroup,
+    TableFooterGroup,
+    TableRow,
+    TableCell,
+    TableColumnGroup,
+    TableColumn,
+    TableCaption,
+}
+
+impl Display {
+    /// 箱の作り方が塊と同じ値。表の中の値は、組版がまだ読み分けず、塊として組む。
+    pub(crate) fn is_block_like(self) -> bool {
+        matches!(
+            self,
+            Display::Block
+                | Display::TableRowGroup
+                | Display::TableHeaderGroup
+                | Display::TableFooterGroup
+                | Display::TableRow
+                | Display::TableCell
+                | Display::TableColumnGroup
+                | Display::TableColumn
+                | Display::TableCaption
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -4031,7 +4058,7 @@ fn can_skip_contents(tag: &str, display: Display, display_declared: bool) -> boo
     }
     match display {
         Display::Inline | Display::Contents | Display::None => false,
-        Display::Block => display_declared || crate::html::is_ruby_boundary(tag),
+        d if d.is_block_like() => display_declared || crate::html::is_ruby_boundary(tag),
         _ => true,
     }
 }
@@ -5940,7 +5967,16 @@ fn apply_positioning_declaration(
                 "inline-grid" => Display::InlineGrid,
                 "inline" | "math" | "inline math" | "math inline" => Display::Inline,
                 "inline-block" => Display::InlineBlock,
-                "table" | "inline-table" => Display::Table,
+                "table" => Display::Table,
+                "inline-table" => Display::InlineTable,
+                "table-row-group" => Display::TableRowGroup,
+                "table-header-group" => Display::TableHeaderGroup,
+                "table-footer-group" => Display::TableFooterGroup,
+                "table-row" => Display::TableRow,
+                "table-cell" => Display::TableCell,
+                "table-column-group" => Display::TableColumnGroup,
+                "table-column" => Display::TableColumn,
+                "table-caption" => Display::TableCaption,
                 "list-item" => Display::ListItem,
                 _ => Display::Block,
             };
@@ -9902,6 +9938,15 @@ fn eval_supports(query: &str) -> bool {
                     | "inline-grid"
                     | "none"
                     | "table"
+                    | "inline-table"
+                    | "table-row-group"
+                    | "table-header-group"
+                    | "table-footer-group"
+                    | "table-row"
+                    | "table-cell"
+                    | "table-column-group"
+                    | "table-column"
+                    | "table-caption"
                     | "list-item"
             ),
             "writing-mode" => matches!(
@@ -12097,6 +12142,33 @@ mod tests {
         let css = StyleSheet::parse(&format!("p {{ {decls} }}"));
         let path = vec![elem("body", None), elem("p", None)];
         css.resolve_path(&path, &ctx())
+    }
+
+    #[test]
+    fn each_table_value_of_display_is_told_apart() {
+        for (value, display) in [
+            ("table", Display::Table),
+            ("inline-table", Display::InlineTable),
+            ("table-row-group", Display::TableRowGroup),
+            ("table-header-group", Display::TableHeaderGroup),
+            ("table-footer-group", Display::TableFooterGroup),
+            ("table-row", Display::TableRow),
+            ("table-cell", Display::TableCell),
+            ("table-column-group", Display::TableColumnGroup),
+            ("table-column", Display::TableColumn),
+            ("table-caption", Display::TableCaption),
+        ] {
+            assert_eq!(style_with(&format!("display: {value}")).display, display);
+            let css = StyleSheet::parse(&format!(
+                "@supports (display: {value}) {{ p {{ text-indent: 1px }} }}"
+            ));
+            let path = vec![elem("body", None), elem("p", None)];
+            assert_eq!(
+                css.resolve_path(&path, &ctx()).text_indent,
+                Some(1.0),
+                "{value}"
+            );
+        }
     }
 
     #[test]

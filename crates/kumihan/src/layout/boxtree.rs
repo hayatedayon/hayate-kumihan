@@ -261,7 +261,7 @@ fn kind_of(tag: &str, style: &ComputedStyle) -> BoxKind {
         "tr" => BoxKind::TableRow,
         "td" | "th" => BoxKind::TableCell,
         _ => match style.display {
-            Display::Table => BoxKind::Table,
+            Display::Table | Display::InlineTable => BoxKind::Table,
             Display::Flex | Display::InlineFlex => BoxKind::Flex,
             Display::Grid | Display::InlineGrid => BoxKind::Grid,
             _ if style.column_count.is_some() || style.column_width.is_some() => BoxKind::MultiCol,

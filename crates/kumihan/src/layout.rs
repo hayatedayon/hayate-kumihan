@@ -7823,6 +7823,7 @@ fn block_page_name<'a>(
             || matches!(
                 style.display,
                 Display::Table
+                    | Display::InlineTable
                     | Display::Flex
                     | Display::InlineFlex
                     | Display::Grid
@@ -9379,6 +9380,7 @@ impl TextFloatPlanner {
                         | Display::Grid
                         | Display::InlineGrid
                         | Display::Table
+                        | Display::InlineTable
                 )
             {
                 return false;
@@ -9810,6 +9812,7 @@ fn least_block_extent(
                 | Display::Grid
                 | Display::InlineGrid
                 | Display::Table
+                | Display::InlineTable
         ) || st.column_count.is_some()
             || st.column_width.is_some()
             || st.float != Float::None
@@ -12094,7 +12097,7 @@ fn chapter_segments(
                         if formula_is_removed(&own) {
                             continue;
                         }
-                        block_set = own.display == crate::css::Display::Block;
+                        block_set = own.display.is_block_like();
                         let mut merged = (*style).clone();
                         merged.font_size = own.font_size;
                         merged.font_family = own.font_family.clone();
@@ -20650,7 +20653,7 @@ fn flow_image(paged: &mut Pager, flow: &mut Flow, segment: &Segment, cx: FlowCx)
                 paged.text_w - w - 2.0 * fit_dx
             }
             .max(0.0);
-            if s.display == Display::Block {
+            if s.display.is_block_like() {
                 let length = if vertical { paged.text_h } else { paged.text_w };
                 block_image_shift(s, vertical, length, spare)
             } else {
