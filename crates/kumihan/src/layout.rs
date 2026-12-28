@@ -46,7 +46,7 @@ use crate::{
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::ops::{ControlFlow, Range};
+use std::ops::Range;
 use std::sync::Arc;
 
 mod bidi;
@@ -19461,8 +19461,10 @@ fn advance(state: &mut FlowState, book: &Book, run: LayoutRun, bg_cache: &mut Im
         flow.seg_idx += 1;
         if flow.seg_idx > flow.flowing_until {
             if let Some(oof) = out_of_flow_of(segment) {
-                if flow_out_of_flow(paged, flow, segments, cx, bg_cache, oof) {
-                    continue;
+                match flow_out_of_flow(paged, flow, segments, cx, bg_cache, oof) {
+                    Arm::Stop => return false,
+                    Arm::Done => continue,
+                    Arm::Pass => {}
                 }
             }
         }
@@ -19485,7 +19487,7 @@ fn advance(state: &mut FlowState, book: &Book, run: LayoutRun, bg_cache: &mut Im
             _ => None,
         };
         if let Some(key) = container_key {
-            if flow_container(paged, flow, segments, cx, bg_cache, key).is_break() {
+            if flow_container(paged, flow, segments, cx, bg_cache, key) == Arm::Stop {
                 return false;
             }
             continue;
@@ -19496,7 +19498,7 @@ fn advance(state: &mut FlowState, book: &Book, run: LayoutRun, bg_cache: &mut Im
             ..
         } = segment
         {
-            if flow_writing_box(paged, flow, segment, cx, bg_cache).is_break() {
+            if flow_writing_box(paged, flow, segment, cx, bg_cache) == Arm::Stop {
                 return false;
             }
             continue;
@@ -19624,24 +19626,24 @@ fn advance(state: &mut FlowState, book: &Book, run: LayoutRun, bg_cache: &mut Im
             _ => None,
         } {
             match flow_text_float(paged, flow, segments, cx, tag) {
-                ControlFlow::Break(()) => return false,
-                ControlFlow::Continue(true) => continue,
-                ControlFlow::Continue(false) => {}
+                Arm::Stop => return false,
+                Arm::Done => continue,
+                Arm::Pass => {}
             }
         }
         match segment {
             Segment::PageBreak(..) => {
-                if flow_page_break(paged, flow, segment, cx).is_break() {
+                if flow_page_break(paged, flow, segment, cx) == Arm::Stop {
                     return false;
                 }
             }
             Segment::Text { .. } => {
-                if flow_text(paged, flow, segments, segment, cx, bg_cache).is_break() {
+                if flow_text(paged, flow, segments, segment, cx, bg_cache) == Arm::Stop {
                     return false;
                 }
             }
             Segment::Image { .. } => {
-                if flow_image(paged, flow, segment, cx).is_break() {
+                if flow_image(paged, flow, segment, cx) == Arm::Stop {
                     return false;
                 }
             }
@@ -19650,7 +19652,20 @@ fn advance(state: &mut FlowState, book: &Book, run: LayoutRun, bg_cache: &mut Im
     paged.pages.len() > finished
 }
 
-/// 区間の腕が共通で読む値。
+/// 区間の腕の結果。
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[must_use]
+enum Arm {
+    /// 上限に届いて、残りは組まない。`advance` は `false` で戻る。
+    Stop,
+    /// この区間は済んだ。次の区間へ進む。
+    Done,
+    /// この腕は当たらなかった。後ろの腕が読む。
+    Pass,
+}
+
+/// 区間の腕が共通で読む値。`advance` の 1 回の間は変わらない。`vertical` と `pitch` は根の箱の物で、
+/// 開いている箱の値ではない。
 #[derive(Clone, Copy)]
 struct FlowCx<'a> {
     book: &'a Book,
@@ -19662,7 +19677,7 @@ struct FlowCx<'a> {
     rtl: bool,
 }
 
-/// 次のページへ送る。上限に届いて残りを組まないときは、腕の関数から `Break` で戻る。流れの欄を
+/// 次のページへ送る。上限に届いて残りを組まないときは、腕の関数から `Arm::Stop` で戻る。流れの欄を
 /// 別々に借りるので、ほかの欄を借りたまま呼べる。
 macro_rules! break_page {
     ($paged:ident, $flow:ident, $cx:ident) => {
@@ -19677,18 +19692,17 @@ macro_rules! break_page {
             )
             .is_none()
         {
-            return ControlFlow::Break(());
+            return Arm::Stop;
         }
     };
 }
 
 /// 画像の区間を置く。
-fn flow_image(
-    paged: &mut Pager,
-    flow: &mut Flow,
-    segment: &Segment,
-    cx: FlowCx,
-) -> ControlFlow<()> {
+fn flow_image(paged: &mut Pager, flow: &mut Flow, segment: &Segment, cx: FlowCx) -> Arm {
+    debug_assert!(
+        matches!(segment, Segment::Image { .. }),
+        "flow_image: another kind of segment"
+    );
     let vertical = cx.vertical;
     let pitch = cx.pitch;
     let settings = cx.run.settings;
@@ -19708,7 +19722,7 @@ fn flow_image(
         ..
     } = segment
     else {
-        return ControlFlow::Continue(());
+        return Arm::Done;
     };
     if paged.page.items.is_empty() {
         paged.page.chapter_index = *chapter;
@@ -19852,7 +19866,7 @@ fn flow_image(
             flow.cursor += if paged.sheet { h } else { extent };
         }
     }
-    ControlFlow::Continue(())
+    Arm::Done
 }
 
 /// 文字の区間の行を置く。
@@ -19863,7 +19877,11 @@ fn flow_text(
     segment: &Segment,
     cx: FlowCx,
     bg_cache: &mut ImageCache,
-) -> ControlFlow<()> {
+) -> Arm {
+    debug_assert!(
+        matches!(segment, Segment::Text { .. }),
+        "flow_text: another kind of segment"
+    );
     let book = cx.book;
     let run = cx.run;
     let vertical = cx.vertical;
@@ -19900,7 +19918,7 @@ fn flow_text(
         ..
     } = segment
     else {
-        return ControlFlow::Continue(());
+        return Arm::Done;
     };
     let (orphans, widows) = (usize::from(*orphans), usize::from(*widows));
     let strut = Strut::flow(
@@ -20959,22 +20977,21 @@ fn flow_text(
             }
         }
     }
-    ControlFlow::Continue(())
+    Arm::Done
 }
 
 /// 改ページと、ページの名前の切り替え。
-fn flow_page_break(
-    paged: &mut Pager,
-    flow: &mut Flow,
-    segment: &Segment,
-    cx: FlowCx,
-) -> ControlFlow<()> {
+fn flow_page_break(paged: &mut Pager, flow: &mut Flow, segment: &Segment, cx: FlowCx) -> Arm {
+    debug_assert!(
+        matches!(segment, Segment::PageBreak(..)),
+        "flow_page_break: another kind of segment"
+    );
     let run = cx.run;
     let vertical = cx.vertical;
     let pitch = cx.pitch;
     let rtl = cx.rtl;
     let Segment::PageBreak(parity, renamed) = segment else {
-        return ControlFlow::Continue(());
+        return Arm::Done;
     };
     break_page!(paged, flow, cx);
     if let Some(name) = *renamed {
@@ -21027,17 +21044,17 @@ fn flow_page_break(
             paged.fit_page(run.state, &mut flow.lines_per_page, vertical, pitch);
         }
     }
-    ControlFlow::Continue(())
+    Arm::Done
 }
 
-/// 文字のブロックの float の行を組んで預ける。区間を使ったときは `Continue(true)`。
+/// 文字のブロックの float の行を組んで預ける。区間を使ったときは `Arm::Done`。
 fn flow_text_float(
     paged: &mut Pager,
     flow: &mut Flow,
     segments: &[Segment],
     cx: FlowCx,
     tag: &TextFloatTag,
-) -> ControlFlow<(), bool> {
+) -> Arm {
     let run = cx.run;
     let vertical = cx.vertical;
     let pitch = cx.pitch;
@@ -21153,11 +21170,11 @@ fn flow_text_float(
                 bottom: 0.0,
             });
             flow.seg_idx = end;
-            return ControlFlow::Continue(true);
+            return Arm::Done;
         }
         flow.rejected_text_float = Some(group);
     }
-    ControlFlow::Continue(false)
+    Arm::Pass
 }
 
 /// 本と書字方向の違う要素の箱を置く。
@@ -21167,7 +21184,11 @@ fn flow_writing_box(
     segment: &Segment,
     cx: FlowCx,
     bg_cache: &mut ImageCache,
-) -> ControlFlow<()> {
+) -> Arm {
+    debug_assert!(
+        matches!(segment, Segment::Text { .. }),
+        "flow_writing_box: another kind of segment"
+    );
     let book = cx.book;
     let run = cx.run;
     let vertical = cx.vertical;
@@ -21183,7 +21204,7 @@ fn flow_writing_box(
         ..
     } = segment
     else {
-        return ControlFlow::Continue(());
+        return Arm::Done;
     };
     if paged.page.items.is_empty() {
         paged.page.chapter_index = *chapter;
@@ -21412,10 +21433,11 @@ fn flow_writing_box(
             flow.cursor += box_w + pitch * 0.5;
         }
     }
-    ControlFlow::Continue(())
+    Arm::Done
 }
 
 /// 同じ flex・grid の入れ物の区間をまとめて、1 つの箱として置く。
+/// `advance` が `seg_idx` を 1 つ進めた直後に呼ぶ。読む区間は `segments[flow.seg_idx - 1]`。
 fn flow_container(
     paged: &mut Pager,
     flow: &mut Flow,
@@ -21423,7 +21445,7 @@ fn flow_container(
     cx: FlowCx,
     bg_cache: &mut ImageCache,
     key: String,
-) -> ControlFlow<()> {
+) -> Arm {
     let segment = &segments[flow.seg_idx - 1];
     let book = cx.book;
     let run = cx.run;
@@ -21571,7 +21593,7 @@ fn flow_container(
                 }
             }
             flow.seg_idx = start;
-            return ControlFlow::Continue(());
+            return Arm::Done;
         }
         // Paginate by cross bands: whole box to the next
         // page when it fits there, otherwise split at
@@ -21789,10 +21811,11 @@ fn flow_container(
         }
         let _ = total_cross;
     }
-    ControlFlow::Continue(())
+    Arm::Done
 }
 
-/// 流れから外す箱を置く。置けたら `true`。置けないときは、その区間を流れの中に置く。
+/// 流れから外す箱を置く。置けたら `Arm::Done`。置けないときは `Arm::Pass` で、その区間を流れの中に置く。
+/// `advance` が `seg_idx` を 1 つ進めた直後に呼ぶ。読む区間は `segments[flow.seg_idx - 1]`。
 fn flow_out_of_flow(
     paged: &mut Pager,
     flow: &mut Flow,
@@ -21800,7 +21823,7 @@ fn flow_out_of_flow(
     cx: FlowCx,
     bg_cache: &mut ImageCache,
     oof: &OutOfFlow,
-) -> bool {
+) -> Arm {
     let book = cx.book;
     let run = cx.run;
     let vertical = cx.vertical;
@@ -21878,11 +21901,11 @@ fn flow_out_of_flow(
             }
         }
         flow.seg_idx = end;
-        return true;
+        return Arm::Done;
     }
     // ページに収まらないか、外せない区間があるので、流れの中に置く。
     flow.flowing_until = end;
-    false
+    Arm::Pass
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -22768,16 +22791,31 @@ mod flow_advance_tests {
         assert!(first.pages.1 - first.pages.0 >= 2, "{:?}", laid.steps);
     }
 
+    /// 落とすとページの上限の指定を外す。
+    struct PageCeiling;
+
+    impl PageCeiling {
+        fn set(pages: usize) -> Self {
+            TEST_PAGE_CEILING.set(Some(pages));
+            Self
+        }
+    }
+
+    impl Drop for PageCeiling {
+        fn drop(&mut self) {
+            TEST_PAGE_CEILING.set(None);
+        }
+    }
+
     #[test]
     fn advance_stays_stopped_at_the_page_ceiling() {
-        TEST_PAGE_CEILING.set(Some(2));
+        let _ceiling = PageCeiling::set(2);
         for body in [paragraphs(20), long_table()] {
             let laid = lay(&body, "", false, usize::MAX);
             check_ends(&laid);
             assert_eq!(laid.outcome.pages.len(), 2);
             assert_eq!(laid.outcome.cut, Some(LayoutCeiling::Pages(2)));
         }
-        TEST_PAGE_CEILING.set(None);
     }
 
     #[test]
