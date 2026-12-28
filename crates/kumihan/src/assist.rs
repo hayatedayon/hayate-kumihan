@@ -15,7 +15,7 @@ pub use tree::{
 
 use crate::book::Book;
 use crate::chapter_cache::Admit;
-use crate::html::{parse_chapter_without_relations, Block, ElemId, Inline, RubyRuns};
+use crate::html::{parse_chapter_to_report, Block, ElemId, Inline, RubyRuns};
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
 use crate::search::{words, SearchHit};
 use crate::whitespace::PlainMask;
@@ -42,7 +42,7 @@ pub(crate) fn ruby_readings(book: &Book, chapter_index: usize) -> crate::Result<
         let Some(chapter) = book.chapter(chapter_index) else {
             return Ok(Vec::new());
         };
-        let parsed = parse_chapter_without_relations(chapter.xhtml_str()?, chapter.href());
+        let parsed = parse_chapter_to_report(chapter.xhtml_str()?, chapter.href());
         Ok(parsed
             .blocks
             .iter()
@@ -406,16 +406,20 @@ pub(crate) fn word_in_chapter(
     book: &Book,
     position: BookPosition,
     hidden: &[TextRange],
-) -> Option<ChapterRange> {
-    let plain = book
-        .cached_text(position.chapter_index, Admit::Evict)
-        .ok()??;
+) -> crate::Result<Option<ChapterRange>> {
+    let Some(plain) = book.cached_text(position.chapter_index, Admit::Evict)? else {
+        return Ok(None);
+    };
+    Ok(word_in_text(&plain, position, hidden))
+}
+
+fn word_in_text(plain: &str, position: BookPosition, hidden: &[TextRange]) -> Option<ChapterRange> {
     let len = plain.chars().count();
     let at = position.char_offset.get().min(len.checked_sub(1)?);
     let (start, end) = if hidden.is_empty() {
-        word_at(&plain, at)?
+        word_at(plain, at)?
     } else {
-        let line = shown_line(&plain, hidden, at);
+        let line = shown_line(plain, hidden, at);
         let (start, end) = word_in_line(&line.chars, line.at)
             .or_else(|| word_in_line(&line.chars, line.at.checked_sub(1)?))?;
         (line.origin[start], line.origin[end - 1] + 1)
@@ -448,8 +452,12 @@ impl Book {
     /// at the word boundaries of UAX #29, with hyphenated words kept whole. No
     /// morphological analysis is done. Thai and other writing without spaces
     /// between words is split into groups of characters.
-    pub fn word_range_at(&self, position: BookPosition) -> Option<ChapterRange> {
-        crate::book::guarded_default(|| word_in_chapter(self, position, &[]))
+    ///
+    /// # Errors
+    ///
+    /// When the chapter cannot be read.
+    pub fn word_range_at(&self, position: BookPosition) -> crate::Result<Option<ChapterRange>> {
+        crate::book::guard(|| word_in_chapter(self, position, &[]))
     }
 
     /// The words of a chapter in order, split as for
@@ -457,17 +465,21 @@ impl Book {
     /// none of them. Empty when the chapter does not exist.
     pub(crate) fn word_ranges(&self, chapter_index: usize) -> crate::Result<Vec<TextRange>> {
         let all = text_range(0, usize::MAX);
-        self.try_word_ranges_in(ChapterRange::new(chapter_index, all))
+        self.words_in(ChapterRange::new(chapter_index, all))
     }
 
     /// The words of [`Chapter::word_ranges`](crate::book::Chapter::word_ranges) that share a character
     /// with `range`, such as the words of a page. A word that only starts or
     /// ends inside `range` is given whole.
-    pub fn word_ranges_in(&self, range: ChapterRange) -> Vec<TextRange> {
-        crate::book::guarded_default(|| self.try_word_ranges_in(range).unwrap_or_default())
+    ///
+    /// # Errors
+    ///
+    /// When the chapter cannot be read.
+    pub fn word_ranges_in(&self, range: ChapterRange) -> crate::Result<Vec<TextRange>> {
+        crate::book::guard(|| self.words_in(range))
     }
 
-    fn try_word_ranges_in(&self, range: ChapterRange) -> crate::Result<Vec<TextRange>> {
+    fn words_in(&self, range: ChapterRange) -> crate::Result<Vec<TextRange>> {
         let mut ranges = Vec::new();
         let (from, to) = (range.range().start().get(), range.range().end().get());
         if from >= to {
@@ -502,26 +514,42 @@ pub fn dictionary_lookup(
     book: &Book,
     position: BookPosition,
     context_chars: usize,
-) -> Option<DictionaryLookup> {
-    crate::book::guarded_default(|| {
+) -> crate::Result<Option<DictionaryLookup>> {
+    crate::book::guard(|| {
         let (chapter_index, char_offset) = (position.chapter_index, position.char_offset);
-        let plain = book.cached_text(chapter_index, Admit::Evict).ok()??;
-        let at = char_offset.get().min(plain.chars().count().checked_sub(1)?);
-        let (start, end) = word_at(&plain, at)?;
-        let slice =
-            |from: usize, len: usize| -> String { plain.chars().skip(from).take(len).collect() };
-        let word = slice(start, end - start);
-        let before_start = start.saturating_sub(context_chars);
-        Some(DictionaryLookup {
-            range: ChapterRange::new(
-                chapter_index,
-                TextRange::new(CharOffset::new(start), CharOffset::new(end)),
-            ),
-            lemma_candidates: lemma_candidates(&word),
-            word,
-            before: slice(before_start, start - before_start),
-            after: slice(end, context_chars),
-        })
+        let Some(plain) = book.cached_text(chapter_index, Admit::Evict)? else {
+            return Ok(None);
+        };
+        Ok(lookup_in_text(
+            &plain,
+            chapter_index,
+            char_offset,
+            context_chars,
+        ))
+    })
+}
+
+fn lookup_in_text(
+    plain: &str,
+    chapter_index: usize,
+    char_offset: CharOffset,
+    context_chars: usize,
+) -> Option<DictionaryLookup> {
+    let at = char_offset.get().min(plain.chars().count().checked_sub(1)?);
+    let (start, end) = word_at(plain, at)?;
+    let slice =
+        |from: usize, len: usize| -> String { plain.chars().skip(from).take(len).collect() };
+    let word = slice(start, end - start);
+    let before_start = start.saturating_sub(context_chars);
+    Some(DictionaryLookup {
+        range: ChapterRange::new(
+            chapter_index,
+            TextRange::new(CharOffset::new(start), CharOffset::new(end)),
+        ),
+        lemma_candidates: lemma_candidates(&word),
+        word,
+        before: slice(before_start, start - before_start),
+        after: slice(end, context_chars),
     })
 }
 
@@ -619,33 +647,41 @@ pub fn hit_context(
     book: &Book,
     hit: &SearchHit,
     context_chars: usize,
-) -> Option<(String, String, String)> {
-    crate::book::guarded_default(|| {
-        let text = book
-            .cached_text(hit.range.chapter_index(), Admit::Evict)
-            .ok()??;
-        let range = hit.range.range();
-        let (start, end) = (range.start().get(), range.end().get());
-        if start > end {
-            return None;
-        }
-        let [(_, start), (_, end)] = char_cuts(&text, [start, end]);
-        let [before, matched, after, rest] = char_cuts(
-            &text,
-            [
-                start.saturating_sub(context_chars),
-                start,
-                end,
-                end.saturating_add(context_chars),
-            ],
-        )
-        .map(|(byte, _)| byte);
-        Some((
-            text[before..matched].to_string(),
-            text[matched..after].to_string(),
-            text[after..rest].to_string(),
-        ))
+) -> crate::Result<Option<(String, String, String)>> {
+    crate::book::guard(|| {
+        let Some(text) = book.cached_text(hit.range.chapter_index(), Admit::Evict)? else {
+            return Ok(None);
+        };
+        Ok(context_in_text(&text, hit, context_chars))
     })
+}
+
+fn context_in_text(
+    text: &str,
+    hit: &SearchHit,
+    context_chars: usize,
+) -> Option<(String, String, String)> {
+    let range = hit.range.range();
+    let (start, end) = (range.start().get(), range.end().get());
+    if start > end {
+        return None;
+    }
+    let [(_, start), (_, end)] = char_cuts(text, [start, end]);
+    let [before, matched, after, rest] = char_cuts(
+        text,
+        [
+            start.saturating_sub(context_chars),
+            start,
+            end,
+            end.saturating_add(context_chars),
+        ],
+    )
+    .map(|(byte, _)| byte);
+    Some((
+        text[before..matched].to_string(),
+        text[matched..after].to_string(),
+        text[after..rest].to_string(),
+    ))
 }
 
 impl<'a> crate::book::Chapter<'a> {
@@ -710,10 +746,7 @@ impl<'a> crate::book::Chapter<'a> {
     ///
     /// When the chapter cannot be read.
     pub fn word_ranges(self) -> crate::Result<Vec<TextRange>> {
-        crate::book::guard(|| {
-            self.xhtml_str()?;
-            self.book.word_ranges(self.index)
-        })
+        crate::book::guard(|| self.book.word_ranges(self.index))
     }
 }
 
@@ -780,7 +813,9 @@ mod tests {
                 let expected = word_at(&shown, near)
                     .map(|(start, end)| text_range(origin[start], origin[end - 1] + 1));
                 let position = BookPosition::new(0, CharOffset::new(at));
-                let found = word_in_chapter(&book, position, &hidden).map(|r| r.range());
+                let found = word_in_chapter(&book, position, &hidden)
+                    .unwrap()
+                    .map(|r| r.range());
                 assert_eq!(found, expected, "{at} {hidden:?}");
             }
         }
@@ -885,13 +920,15 @@ mod tests {
         let book = book("<html><body><p>彼は本を読んだ。Running quickly.</p></body></html>");
         let plain = crate::book::chapter_plain_text(&book.chapters[0]);
         let at = plain.chars().position(|c| c == '読').unwrap();
-        let lookup =
-            dictionary_lookup(&book, BookPosition::new(0, CharOffset::new(at)), 4).unwrap();
+        let lookup = dictionary_lookup(&book, BookPosition::new(0, CharOffset::new(at)), 4)
+            .unwrap()
+            .unwrap();
         assert_eq!(lookup.word, "読んだ");
         assert!(lookup.lemma_candidates.contains(&"読む".to_string()));
         let at = plain.chars().position(|c| c == 'R').unwrap();
-        let lookup =
-            dictionary_lookup(&book, BookPosition::new(0, CharOffset::new(at)), 4).unwrap();
+        let lookup = dictionary_lookup(&book, BookPosition::new(0, CharOffset::new(at)), 4)
+            .unwrap()
+            .unwrap();
         assert_eq!(lookup.word, "Running");
         assert!(lookup.lemma_candidates.contains(&"run".to_string()));
     }
@@ -930,16 +967,20 @@ mod tests {
             visibility: crate::HitVisibility::NotChecked,
         };
         let plain = (String::new(), "いう".to_string(), "えお".to_string());
-        let found = hit_context(&book, &hit(1, 2), 2).unwrap();
+        let found = hit_context(&book, &hit(1, 2), 2).unwrap().unwrap();
         assert_eq!(found, ("あ".to_string(), plain.1.clone(), plain.2.clone()));
         // 足し算があふれる長さでも、パニックせず、章の終わりで切る。
-        let found = hit_context(&book, &hit(1, usize::MAX), usize::MAX).unwrap();
+        let found = hit_context(&book, &hit(1, usize::MAX), usize::MAX)
+            .unwrap()
+            .unwrap();
         assert_eq!(found.1, "いうえお");
         assert_eq!(found.2, "");
-        let found = hit_context(&book, &hit(usize::MAX, usize::MAX), usize::MAX).unwrap();
+        let found = hit_context(&book, &hit(usize::MAX, usize::MAX), usize::MAX)
+            .unwrap()
+            .unwrap();
         assert_eq!(found.1, "");
         assert_eq!(found.0, "あいうえお");
-        assert!(hit_context(&book, &hit(0, 1), 1).is_some());
+        assert!(hit_context(&book, &hit(0, 1), 1).unwrap().is_some());
     }
 
     #[test]
@@ -977,14 +1018,18 @@ mod tests {
         for range in &ranges {
             let found = book
                 .word_range_at(BookPosition::new(0, range.start()))
+                .unwrap()
                 .unwrap();
             assert_eq!(found.range(), *range);
         }
         // Every position answers the same word as the lookup, one of the list.
         for at in 0..=text.len() {
             let position = BookPosition::new(0, CharOffset::new(at));
-            let found = book.word_range_at(position).map(|found| found.range());
-            let looked = dictionary_lookup(&book, position, 0);
+            let found = book
+                .word_range_at(position)
+                .unwrap()
+                .map(|found| found.range());
+            let looked = dictionary_lookup(&book, position, 0).unwrap();
             assert_eq!(found, looked.map(|looked| looked.range.range()), "{at}");
             if let Some(found) = found {
                 assert!(ranges.contains(&found), "{at}: {}", slice(found));
@@ -992,7 +1037,8 @@ mod tests {
         }
         assert!(book.word_ranges(1).unwrap().is_empty());
         assert_eq!(
-            book.word_range_at(BookPosition::new(1, CharOffset::new(0))),
+            book.word_range_at(BookPosition::new(1, CharOffset::new(0)))
+                .unwrap(),
             None
         );
     }
@@ -1065,7 +1111,9 @@ mod tests {
         // A position at a line end takes the word before it, and one past the
         // end of the chapter takes the last word.
         for at in [length, length + 100] {
-            let found = book.word_range_at(BookPosition::new(0, CharOffset::new(at)));
+            let found = book
+                .word_range_at(BookPosition::new(0, CharOffset::new(at)))
+                .unwrap();
             assert_eq!(
                 found.map(|found| found.range()),
                 book.word_ranges(0).unwrap().last().copied()
@@ -1074,8 +1122,8 @@ mod tests {
 
         let empty = self::book("<p></p>");
         let first = BookPosition::new(0, CharOffset::new(0));
-        assert_eq!(empty.word_range_at(first), None);
-        assert_eq!(empty.sentence_range_at(first), None);
+        assert_eq!(empty.word_range_at(first).unwrap(), None);
+        assert_eq!(empty.sentence_range_at(first).unwrap(), None);
         assert!(empty.word_ranges(0).unwrap().is_empty());
     }
 
@@ -1094,11 +1142,11 @@ mod tests {
                     .copied()
                     .filter(|word| from < to && word.start().get() < to && word.end().get() > from)
                     .collect();
-                assert_eq!(book.word_ranges_in(range), shared, "{from}..{to}");
+                assert_eq!(book.word_ranges_in(range).unwrap(), shared, "{from}..{to}");
             }
         }
         let other = ChapterRange::new(1, text_range(0, 1));
-        assert!(book.word_ranges_in(other).is_empty());
+        assert!(book.word_ranges_in(other).unwrap().is_empty());
     }
 
     #[test]
@@ -1124,7 +1172,7 @@ mod tests {
                 let middle = BookPosition::new(0, CharOffset::new(n / 2));
                 repeat_timed(3, || {
                     let begin = Stopwatch::start();
-                    std::hint::black_box(book.word_range_at(middle));
+                    std::hint::black_box(book.word_range_at(middle).unwrap());
                     begin.elapsed()
                 })
             });

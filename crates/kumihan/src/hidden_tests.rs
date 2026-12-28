@@ -438,7 +438,7 @@ fn skipped_contents_are_hidden_from_search_and_speech() {
         ))
         .unwrap();
     let options = SearchOptions::default();
-    let all = session.search(&settings, "ねこ", &options).unwrap();
+    let all = session.search(&settings, "ねこ", &options).unwrap().hits;
     let seen: Vec<_> = all.iter().map(|hit| hit.visibility).collect();
     assert_eq!(
         seen,

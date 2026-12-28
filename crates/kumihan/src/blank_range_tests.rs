@@ -250,7 +250,9 @@ fn ranges_of(book: &Book) -> String {
         assert!(ruby.range.range().end().get() <= len, "{ruby:?}");
         out += &format!("{ruby:?}\n");
     }
-    let hits = crate::search::search_book(book, "かな", &Default::default()).unwrap();
+    let hits = crate::search::search_book(book, "かな", &Default::default())
+        .unwrap()
+        .hits;
     out += &format!("{hits:?}\n");
     for segment in crate::speech::speech_segments(book, 0, &Default::default()) {
         assert!(segment.range.range().end().get() <= len, "{segment:?}");
@@ -264,7 +266,7 @@ fn ranges_of(book: &Book) -> String {
         }
     }
     for at in (0..len).step_by(5) {
-        let found = dictionary_lookup(book, BookPosition::new(0, CharOffset::new(at)), 4);
+        let found = dictionary_lookup(book, BookPosition::new(0, CharOffset::new(at)), 4).unwrap();
         out += &format!("{found:?}\n");
     }
     out

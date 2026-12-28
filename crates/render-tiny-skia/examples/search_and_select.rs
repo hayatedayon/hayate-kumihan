@@ -15,7 +15,9 @@ const QUERY: &str = "鳥";
 pub fn run(args: &Args) -> Result<()> {
     let (engine, settings) = args.engine()?;
     let mut session = engine.session(args.open()?)?;
-    let hits = session.search(&settings, QUERY, &SearchOptions::default())?;
+    let hits = session
+        .search(&settings, QUERY, &SearchOptions::default())?
+        .hits;
     println!("{} hits", hits.len());
     for hit in hits.iter().take(3) {
         // 当たった字は `snippet_match` で切り分ける。一覧ではここを太字にする。
@@ -52,7 +54,7 @@ pub fn run(args: &Args) -> Result<()> {
         return Ok(());
     };
     let range = BookRange::new(a, b);
-    println!("selected: {}", session.book().text_in(range));
+    println!("selected: {}", session.book().text_in(range)?);
     for rect in page.rects_for_range(range) {
         println!("  {rect:?}");
     }

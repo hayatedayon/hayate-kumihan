@@ -29,7 +29,10 @@ pub struct Line {
 /// 章の本文を、字（Unicode のスカラー値）の列で返す。
 pub fn chapter_chars(book: &Book) -> Vec<char> {
     let all = TextRange::new(CharOffset::new(0), CharOffset::new(1 << 24));
-    book.text_in(ChapterRange::new(0, all)).chars().collect()
+    book.text_in(ChapterRange::new(0, all))
+        .unwrap()
+        .chars()
+        .collect()
 }
 
 /// 原文の字を、期待値に書く字へ置き換える。

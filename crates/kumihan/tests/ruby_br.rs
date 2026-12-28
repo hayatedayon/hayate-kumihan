@@ -125,7 +125,9 @@ fn the_text_of_the_chapter_has_the_break_where_it_is_written() {
         "前漢\n字後"
     );
 
-    let hits = search_book(&book, "字後", &SearchOptions::default()).unwrap();
+    let hits = search_book(&book, "字後", &SearchOptions::default())
+        .unwrap()
+        .hits;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].range.range().start().get(), 3);
     let readings = book.chapter(0).unwrap().ruby_readings().unwrap();

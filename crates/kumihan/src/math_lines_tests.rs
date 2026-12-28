@@ -582,7 +582,9 @@ fn display(source: &str) -> String {
 #[test]
 fn search_hits_and_speech_reach_both_lines_of_a_split_formula() {
     let body = narrow(&format!("前{}後。", formula("1+2+3+4+5=6+7+8+9")));
-    let hits = crate::search::search_book(&book(&body), "5=6", &Default::default()).unwrap();
+    let hits = crate::search::search_book(&book(&body), "5=6", &Default::default())
+        .unwrap()
+        .hits;
     assert_eq!(hits.len(), 1);
     let range = hits[0].range;
     let pages = lay(&body, true, None);
@@ -989,7 +991,9 @@ fn a_formula_with_alttext_is_typeset_and_points_at_the_whole_text() {
         let range = g.text_range();
         assert_eq!((range.start().get(), range.end().get()), (1, 4), "{g:?}");
     }
-    let hits = crate::search::search_book(&book(body), "乙", &Default::default()).unwrap();
+    let hits = crate::search::search_book(&book(body), "乙", &Default::default())
+        .unwrap()
+        .hits;
     let range = hits[0].range;
     let rects = pages[0].rects_for_range(range);
     for g in &all[1..4] {

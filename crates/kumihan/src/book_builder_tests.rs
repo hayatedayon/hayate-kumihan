@@ -327,7 +327,9 @@ fn positions_search_and_speech_work_on_a_built_book() {
         .toc_entry(TocItem::new("言葉", "b.xhtml#t"))
         .build()
         .unwrap();
-    let hits = crate::search_book(&book, "言葉", &Default::default()).unwrap();
+    let hits = crate::search_book(&book, "言葉", &Default::default())
+        .unwrap()
+        .hits;
     assert_eq!(hits.len(), 1);
     let found = hits[0].range;
     assert_eq!(found.chapter_index(), 1);
@@ -746,14 +748,19 @@ fn every_reader_of_a_chapter_reports_a_chapter_it_cannot_read() {
     assert!(session
         .accessibility_tree(0, &settings, &Default::default())
         .is_err());
-    // 本の側の次の口は、まだ失敗を返さない。今の答えをそのまま固定する。
-    use crate::location::{BookPosition, CharOffset};
+    use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
     let start = BookPosition::new(0, CharOffset::new(0));
-    assert!(book.word_range_at(start).is_some());
-    assert!(book.sentence_range_at(start).is_some());
-    let whole = crate::speech::book_ssml(&book, &Default::default());
-    assert_eq!(whole, crate::speech::Ssml::default());
-    assert!(crate::contents::image_only_chapters(&book).is_empty());
+    let all = ChapterRange::new(0, TextRange::new(CharOffset::new(0), CharOffset::new(2)));
+    assert!(book.word_range_at(start).is_err());
+    assert!(book.word_ranges_in(all).is_err());
+    assert!(book.sentence_range_at(start).is_err());
+    assert!(crate::assist::dictionary_lookup(&book, start, 2).is_err());
+    assert_eq!(book.text_in(all).unwrap_err().chapter_index(), Some(0));
+    let whole = crate::speech::book_ssml(&book, &Default::default()).unwrap_err();
+    assert_eq!(whole.chapter_index(), Some(0));
+    assert_eq!(whole.kind(), crate::ErrorKind::Io);
+    assert!(session.sentence_range_at(&settings, start).is_err());
+    assert!(session.word_range_at(&settings, start).is_err());
 }
 
 #[test]
@@ -770,7 +777,9 @@ fn a_chapter_whose_reading_panics_is_not_remembered_as_empty() {
     fault::disarm();
     assert!(text.is_err(), "{text:?}");
     assert!(words.is_err(), "{words:?}");
-    let hits = crate::search::search_book(&book, "朝", &Default::default()).unwrap();
+    let hits = crate::search::search_book(&book, "朝", &Default::default())
+        .unwrap()
+        .hits;
     assert_eq!(hits.len(), 1);
     assert_eq!(&*chapter.plain_text().unwrap(), "朝の空。");
 }
@@ -832,4 +841,149 @@ fn a_session_refuses_a_chapter_index_past_the_end() {
     assert_eq!(ssml.err().map(kind), invalid);
     let tree = session.accessibility_tree(1, &settings, &Default::default());
     assert_eq!(tree.err().map(kind), invalid);
+}
+
+#[test]
+fn a_reading_that_panics_is_an_error_and_not_an_empty_answer() {
+    use crate::book::fault;
+    use crate::location::{BookPosition, CharOffset};
+    let book = BookBuilder::new()
+        .chapter_html("c.xhtml", "<html><body><p>朝の空。</p></body></html>")
+        .build()
+        .unwrap();
+    let chapter = book.chapter(0).unwrap();
+    let start = BookPosition::new(0, CharOffset::new(0));
+    fault::arm("content");
+    let spoken = chapter.speech_segments(&Default::default());
+    let rubies = chapter.ruby_readings();
+    let images = chapter.is_image_only();
+    let sentence = book.sentence_range_at(start);
+    fault::disarm();
+    assert!(spoken.is_err());
+    assert!(rubies.is_err());
+    assert!(images.is_err());
+    assert!(sentence.is_err());
+}
+
+fn three_chapters(middle: &str) -> crate::Book {
+    let page = |text: &str| format!("<html><body><p>{text}</p></body></html>");
+    BookBuilder::new()
+        .chapter_html("a.xhtml", page("朝の鳥。"))
+        .chapter_html(middle, page("昼の鳥。"))
+        .chapter_html("c.xhtml", page("夕の鳥。"))
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn a_search_lists_the_chapters_it_cannot_read() {
+    use crate::book::read_fault::{arm, Part};
+    let book = three_chapters("fault-search.xhtml");
+    let engine = Engine::builder().system_fonts(false).build();
+    let mut session = engine.session(book.clone()).unwrap();
+    let settings = LayoutSettings::default();
+    let options = crate::search::SearchOptions::default();
+    let readings = crate::search::SearchOptions {
+        readings: true,
+        ..Default::default()
+    };
+    let _armed = arm("fault-search.xhtml", Part::Xhtml, crate::ErrorKind::Io);
+    for found in [
+        crate::search::search_book(&book, "鳥", &options).unwrap(),
+        crate::search::search_book(&book, "鳥", &readings).unwrap(),
+        session.search(&settings, "鳥", &options).unwrap(),
+    ] {
+        let hits: Vec<usize> = found
+            .hits
+            .iter()
+            .map(|hit| hit.range.chapter_index())
+            .collect();
+        assert_eq!(hits, [0, 2]);
+        let unread: Vec<usize> = found.unread.iter().map(|u| u.chapter_index).collect();
+        assert_eq!(unread, [1]);
+        assert_eq!(found.unread[0].error.kind(), crate::ErrorKind::Io);
+        assert!(!found.stopped);
+    }
+    let summary = crate::search::search_book_each(&book, "鳥", &options, &mut |_| true).unwrap();
+    assert_eq!(
+        (summary.hits, summary.unread.len(), summary.stopped),
+        (2, 1, false)
+    );
+}
+
+#[test]
+fn a_search_does_not_show_hidden_text_it_cannot_tell() {
+    use crate::book::read_fault::{arm, Part};
+    let book = three_chapters("fault-style.xhtml");
+    let engine = Engine::builder().system_fonts(false).build();
+    let mut session = engine.session(book).unwrap();
+    let settings = LayoutSettings::default();
+    let options = crate::search::SearchOptions {
+        skip_hidden: true,
+        ..Default::default()
+    };
+    let armed = arm("fault-style.xhtml", Part::Css, crate::ErrorKind::Io);
+    let found = session.search(&settings, "鳥", &options).unwrap();
+    assert_eq!(found.hits.len(), 2);
+    assert_eq!(found.unread[0].chapter_index, 1);
+    drop(armed);
+    let found = session.search(&settings, "鳥", &options).unwrap();
+    assert_eq!((found.hits.len(), found.unread.len()), (3, 0));
+}
+
+#[test]
+fn a_search_says_when_it_stopped_early() {
+    let book = three_chapters("b.xhtml");
+    let mut options = crate::search::SearchOptions::default();
+    assert!(
+        !crate::search::search_book(&book, "鳥", &options)
+            .unwrap()
+            .stopped
+    );
+    options.max_hits = 2;
+    let found = crate::search::search_book(&book, "鳥", &options).unwrap();
+    assert_eq!((found.hits.len(), found.stopped), (2, true));
+    options.max_hits = 0;
+    let summary = crate::search::search_book_each(&book, "鳥", &options, &mut |_| false).unwrap();
+    assert_eq!((summary.hits, summary.stopped), (1, true));
+}
+
+#[test]
+fn a_panic_of_the_hit_function_is_not_a_chapter_that_cannot_be_read() {
+    let book = three_chapters("b.xhtml");
+    let options = crate::search::SearchOptions::default();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::search::search_book_each(&book, "鳥", &options, &mut |_| panic!("from the host"))
+    }));
+    assert!(unwound.is_err());
+    let engine = Engine::builder().system_fonts(false).build();
+    let mut session = engine.session(book).unwrap();
+    let settings = LayoutSettings::default();
+    let failed = session.search_each(&settings, "鳥", &options, &mut |_| panic!("from the host"));
+    assert_eq!(failed.unwrap_err().kind(), crate::ErrorKind::Panicked);
+}
+
+#[test]
+fn a_search_of_a_book_that_cannot_be_read_stays_small() {
+    use crate::book::read_fault::{arm, Part};
+    let mut builder = BookBuilder::new();
+    let body = format!("<html><body><p>{}</p></body></html>", "鳥".repeat(10_000));
+    for index in 0..50 {
+        builder = builder.chapter_html(format!("fault-all-{index}.xhtml"), body.clone());
+    }
+    let book = builder.build().unwrap();
+    let _armed: Vec<_> = (0..50)
+        .map(|index| {
+            let href = format!("fault-all-{index}.xhtml");
+            arm(&href, Part::Xhtml, crate::ErrorKind::Io)
+        })
+        .collect();
+    let found = crate::search::search_book(&book, "鳥", &Default::default()).unwrap();
+    assert!(found.hits.is_empty());
+    assert_eq!(found.unread.len(), 50);
+    let chapters: Vec<usize> = found.unread.iter().map(|u| u.chapter_index).collect();
+    assert!(chapters.is_sorted());
+    for unread in &found.unread {
+        assert!(unread.error.to_string().len() < 200, "{}", unread.error);
+    }
 }

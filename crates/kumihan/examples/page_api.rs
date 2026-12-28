@@ -183,7 +183,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .first()
         .map(|sentence| sentence.text.chars().take(2).collect())
         .unwrap_or_default();
-    let hits = search_book(book, &word, &SearchOptions::default())?;
+    let hits = search_book(book, &word, &SearchOptions::default())?.hits;
     let color = Color::rgb(255, 230, 0);
     let marks: Vec<_> = hits
         .iter()

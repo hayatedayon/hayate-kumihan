@@ -429,7 +429,7 @@ fn a_range_over_two_chapters_covers_each_page_and_gives_the_whole_text() {
         .unwrap();
     let at = |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset));
     let range = BookRange::new(at(0, 3), at(1, 2));
-    assert_eq!(book.text_in(range), "えおかき");
+    assert_eq!(book.text_in(range).unwrap(), "えおかき");
     let engine = Engine::builder().system_fonts(false).build();
     let mut engine = engine;
     let font = engine.load_user_font_file(FONT).unwrap();

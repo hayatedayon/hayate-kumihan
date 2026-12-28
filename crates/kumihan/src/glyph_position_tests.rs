@@ -349,13 +349,15 @@ fn hits_points_selections_and_page_text_agree_with_the_page_after_preformatted_t
                 })
                 .unwrap();
             let start = page.char_start;
-            let text = book.text_in(crate::location::ChapterRange::new(
-                0,
-                crate::location::TextRange::new(
-                    start,
-                    crate::location::CharOffset::new(usize::MAX),
-                ),
-            ));
+            let text = book
+                .text_in(crate::location::ChapterRange::new(
+                    0,
+                    crate::location::TextRange::new(
+                        start,
+                        crate::location::CharOffset::new(usize::MAX),
+                    ),
+                ))
+                .unwrap();
             let text = text.trim_start();
             assert!(text.starts_with(first.ch), "{text:?} {:?}", first.ch);
         }
@@ -368,7 +370,7 @@ fn hits_points_selections_and_page_text_agree_with_the_page_after_preformatted_t
         assert_eq!(hits.len(), 2);
         for at in hits {
             let range = TextRange::new(CharOffset::new(at), CharOffset::new(at + needle.len()));
-            assert_eq!(book.text_in(ChapterRange::new(0, range)), "needle");
+            assert_eq!(book.text_in(ChapterRange::new(0, range)).unwrap(), "needle");
             let page = pages
                 .iter()
                 .find(|p| p.char_start.get() <= at && at < p.char_end.get())
@@ -404,7 +406,7 @@ fn hits_points_selections_and_page_text_agree_with_the_page_after_preformatted_t
                     Some(BookPosition::new(0, CharOffset::new(start)))
                 );
                 let range = TextRange::new(CharOffset::new(start), CharOffset::new(start + 1));
-                let text = book.text_in(ChapterRange::new(0, range));
+                let text = book.text_in(ChapterRange::new(0, range)).unwrap();
                 // タブは空白の字形で描く。
                 let drawn = if text == "\t" { " " } else { &text };
                 assert_eq!(drawn, g.ch.to_string());

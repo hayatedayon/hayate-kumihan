@@ -37,7 +37,7 @@ fn glyphs(page: &Page) -> Vec<(char, Rect)> {
 
 fn whole_text(book: &Book) -> String {
     let all = TextRange::new(CharOffset::new(0), CharOffset::new(usize::MAX));
-    book.text_in(ChapterRange::new(0, all))
+    book.text_in(ChapterRange::new(0, all)).unwrap()
 }
 
 #[test]

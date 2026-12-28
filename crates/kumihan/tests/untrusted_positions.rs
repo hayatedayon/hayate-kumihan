@@ -55,9 +55,9 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
             let _ = overlay_time_for_offset(&book, at);
             let _ = bookmark_heading(&book, at);
             let _ = reading_progress(&book, at);
-            let _ = hayate_kumihan::assist::dictionary_lookup(&book, at, offset);
-            let _ = book.word_range_at(at);
-            let _ = book.sentence_range_at(at);
+            let _ = hayate_kumihan::assist::dictionary_lookup(&book, at, offset).unwrap();
+            let _ = book.word_range_at(at).unwrap();
+            let _ = book.sentence_range_at(at).unwrap();
             let _ = book.chapter(chapter).map(|c| c.word_ranges().unwrap());
             let _ = session.word_range_at(&settings, at);
             let _ = session.sentence_range_at(&settings, at);
@@ -78,15 +78,15 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
                 let _ = in_chapter.contains(at);
                 let _ = in_chapter.intersects(in_chapter);
                 let _ = in_chapter.len();
-                let _ = book.text_in(in_chapter);
-                let _ = book.word_ranges_in(in_chapter);
+                let _ = book.text_in(in_chapter).unwrap();
+                let _ = book.word_ranges_in(in_chapter).unwrap();
                 let _ = book.cfi_for_chapter_range(in_chapter);
                 let _ = chapter_cfi.cfi_for_range(range);
                 let _ = dictionary_context(&book, in_chapter, other);
 
                 let across = BookRange::new(at, BookPosition::new(other, CharOffset::new(offset)));
                 let _ = across.chapter_ranges(&book);
-                let _ = book.text_in(across);
+                let _ = book.text_in(across).unwrap();
                 let _ = book.cfi_for_range(across);
 
                 for page in &mut pages {

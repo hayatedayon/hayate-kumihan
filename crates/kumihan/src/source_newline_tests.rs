@@ -108,7 +108,9 @@ fn every_glyph_points_at_its_character() {
 #[test]
 fn search_and_speech_see_the_space_between_the_words() {
     let book = book("<p>hello\nworld</p>", false);
-    let hits = crate::search::search_book(&book, "hello world", &Default::default()).unwrap();
+    let hits = crate::search::search_book(&book, "hello world", &Default::default())
+        .unwrap()
+        .hits;
     assert_eq!(hits.len(), 1);
     let spoken: String = crate::speech::speech_segments(&book, 0, &Default::default())
         .into_iter()
@@ -132,7 +134,9 @@ fn a_reading_with_a_newline_is_found_with_a_space() {
         readings: true,
         ..Default::default()
     };
-    let hits = crate::search::search_book(&book, "New York", &options).unwrap();
+    let hits = crate::search::search_book(&book, "New York", &options)
+        .unwrap()
+        .hits;
     assert_eq!(hits.len(), 1);
 }
 

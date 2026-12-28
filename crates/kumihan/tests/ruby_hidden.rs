@@ -35,7 +35,7 @@ fn found(body: &str, query: &str) -> (usize, String, String) {
     let (mut session, settings) = session(body);
     let mut options = SearchOptions::default();
     options.skip_hidden = true;
-    let hits = session.search(&settings, query, &options).unwrap();
+    let hits = session.search(&settings, query, &options).unwrap().hits;
     let spoken: String = session
         .speech_segments(0, &settings, &SpeechOptions::default())
         .unwrap()

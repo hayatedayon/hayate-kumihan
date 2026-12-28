@@ -340,23 +340,27 @@ pub(crate) fn parse_chapter_without_relations(xhtml: &str, chapter_href: &str) -
             semantics: Vec::new(),
             headings: Vec::new(),
         },
-        || {
-            parse_chapter_inner(
-                xhtml,
-                chapter_href,
-                ParseChapterOpts {
-                    relations: Some(crate::css::SelectorRelations::default()),
-                    build_plain_text: true,
-                    build_semantics: true,
-                    build_blocks: true,
-                    mark_headings: false,
-                    keep_blocks: false,
-                    media: None,
-                    mark_empty: false,
-                    number_elements: false,
-                    all_attrs: false,
-                },
-            )
+        || parse_chapter_to_report(xhtml, chapter_href),
+    )
+}
+
+/// [`parse_chapter_without_relations`] と同じ読み。解析が落ちたら空にせず、呼ぶ側の守りまで伝える。
+/// `Result` を返す口が使う。
+pub(crate) fn parse_chapter_to_report(xhtml: &str, chapter_href: &str) -> ParsedChapter {
+    parse_chapter_inner(
+        xhtml,
+        chapter_href,
+        ParseChapterOpts {
+            relations: Some(crate::css::SelectorRelations::default()),
+            build_plain_text: true,
+            build_semantics: true,
+            build_blocks: true,
+            mark_headings: false,
+            keep_blocks: false,
+            media: None,
+            mark_empty: false,
+            number_elements: false,
+            all_attrs: false,
         },
     )
 }

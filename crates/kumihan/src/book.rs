@@ -1322,9 +1322,14 @@ impl Book {
     /// between. The two ends of a range are put in order when the range is
     /// made. Ends past the end of a chapter are clamped, and chapters the
     /// book does not have give no text.
-    pub fn text_in(&self, range: impl Into<BookRange>) -> String {
+    ///
+    /// # Errors
+    ///
+    /// When a chapter of the range cannot be read.
+    /// [`Error::chapter_index`](crate::Error::chapter_index) says which one.
+    pub fn text_in(&self, range: impl Into<BookRange>) -> Result<String> {
         let range = range.into();
-        guarded_default(|| {
+        crate::book::guard(|| {
             let (start, end) = (range.start(), range.end());
             let mut out = String::new();
             let last = end.chapter_index.min(self.chapters.len().saturating_sub(1));
@@ -1340,13 +1345,15 @@ impl Book {
                     usize::MAX
                 };
                 if from < to {
-                    let Ok(Some(text)) = self.cached_text(index, Admit::IfRoom) else {
+                    let text = crate::book::guard(|| self.cached_text(index, Admit::IfRoom))
+                        .map_err(|error| error.in_chapter(index))?;
+                    let Some(text) = text else {
                         continue;
                     };
                     out.extend(text.chars().skip(from).take(to - from));
                 }
             }
-            out
+            Ok(out)
         })
     }
 
@@ -2137,7 +2144,6 @@ impl<'a> Chapter<'a> {
     /// When the chapter cannot be read.
     pub fn plain_text(self) -> Result<Arc<str>> {
         crate::book::guard(|| {
-            self.xhtml_str()?;
             self.book
                 .cached_text(self.index, Admit::IfRoom)?
                 .ok_or_else(|| Error::invalid_input("the chapter does not exist"))

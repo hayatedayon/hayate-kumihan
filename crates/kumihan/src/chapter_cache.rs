@@ -265,6 +265,9 @@ impl Book {
         let Some(chapter) = self.chapters.get(index) else {
             return Ok(None);
         };
+        if let Some(handle) = self.chapter(index) {
+            handle.xhtml_str()?;
+        }
         self.chapter_cache()
             .text(index, chapter, admit, || {
                 crate::book::try_chapter_plain_text(chapter)

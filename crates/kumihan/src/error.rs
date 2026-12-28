@@ -69,6 +69,7 @@ pub enum ErrorKind {
 pub struct Error {
     kind: ErrorKind,
     detail: Detail,
+    chapter: Option<usize>,
 }
 
 /// How the message is held. Messages built from `&'static str`
@@ -107,6 +108,17 @@ impl Error {
         }
     }
 
+    /// The chapter the failure is about, for a function that reads the whole
+    /// book and fails on one chapter. `None` otherwise.
+    pub fn chapter_index(&self) -> Option<usize> {
+        self.chapter
+    }
+
+    pub(crate) fn in_chapter(mut self, chapter_index: usize) -> Self {
+        self.chapter = Some(chapter_index);
+        self
+    }
+
     /// Build an error of `kind` with a human-readable message.
     ///
     /// For code that builds on this crate (for example a renderer) and
@@ -115,6 +127,7 @@ impl Error {
         Self {
             kind,
             detail: Detail::Owned(message.into()),
+            chapter: None,
         }
     }
 
@@ -122,6 +135,7 @@ impl Error {
         Self {
             kind: ErrorKind::Io,
             detail: Detail::Io(error),
+            chapter: None,
         }
     }
 
@@ -141,6 +155,7 @@ impl Error {
         Self {
             kind: ErrorKind::Cancelled,
             detail: Detail::Static("the opening was cancelled"),
+            chapter: None,
         }
     }
 
@@ -148,6 +163,7 @@ impl Error {
         Self {
             kind: ErrorKind::Cancelled,
             detail: Detail::Static("the layout was cancelled"),
+            chapter: None,
         }
     }
 
@@ -156,6 +172,7 @@ impl Error {
         Self {
             kind: ErrorKind::InvalidRegex,
             detail: Detail::Regex(error),
+            chapter: None,
         }
     }
 
@@ -166,6 +183,7 @@ impl Error {
             detail: Detail::Static(
                 "invalid regular expression: regular expressions (feature `regex` is disabled)",
             ),
+            chapter: None,
         }
     }
 
@@ -173,6 +191,7 @@ impl Error {
         Self {
             kind: ErrorKind::InvalidInput,
             detail: Detail::Static(message),
+            chapter: None,
         }
     }
 
@@ -180,6 +199,7 @@ impl Error {
         Self {
             kind: ErrorKind::NotFound,
             detail: Detail::Static(message),
+            chapter: None,
         }
     }
 
@@ -191,6 +211,7 @@ impl Error {
         Self {
             kind: ErrorKind::Corrupt,
             detail: Detail::Prefixed("missing", what),
+            chapter: None,
         }
     }
 
@@ -198,6 +219,7 @@ impl Error {
         Self {
             kind: ErrorKind::LimitExceeded,
             detail: Detail::Prefixed("limit exceeded", what),
+            chapter: None,
         }
     }
 
@@ -205,6 +227,7 @@ impl Error {
         Self {
             kind: ErrorKind::Unsupported,
             detail: Detail::Prefixed("unsupported", what),
+            chapter: None,
         }
     }
 
@@ -214,6 +237,7 @@ impl Error {
         Self {
             kind: ErrorKind::Unsupported,
             detail: Detail::Protected(protection, what),
+            chapter: None,
         }
     }
 
@@ -223,6 +247,7 @@ impl Error {
         Self {
             kind: ErrorKind::PasswordRequired,
             detail: Detail::Protected(crate::info::Protection::PasswordRequired, what),
+            chapter: None,
         }
     }
 
@@ -238,6 +263,7 @@ impl Error {
         Self {
             kind,
             detail: Detail::Cache(error),
+            chapter: None,
         }
     }
 
@@ -247,6 +273,7 @@ impl Error {
             detail: Detail::Static(
                 "no fonts available: install a system font or load one with load_user_font_bytes",
             ),
+            chapter: None,
         }
     }
 
@@ -260,6 +287,9 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(chapter) = self.chapter {
+            write!(f, "chapter {chapter}: ")?;
+        }
         match &self.detail {
             Detail::Static(text) => f.write_str(text),
             Detail::Prefixed(prefix, what) => write!(f, "{prefix}: {what}"),

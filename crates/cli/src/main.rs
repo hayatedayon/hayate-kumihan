@@ -12,9 +12,20 @@
 
 use hayate_kumihan::fixed_layout::{fixed_layout_spread_page, fixed_layout_spreads};
 use hayate_kumihan::search::search_book;
-use hayate_kumihan::{Color, Engine, Highlight, LayoutSettings, SearchOptions, WritingMode};
+use hayate_kumihan::{
+    Color, Engine, Highlight, LayoutSettings, SearchOptions, UnreadChapter, WritingMode,
+};
 use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
 use std::path::PathBuf;
+
+fn report_unread(unread: &[UnreadChapter]) {
+    for chapter in unread {
+        eprintln!(
+            "chapter {} was not searched: {}",
+            chapter.chapter_index, chapter.error
+        );
+    }
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
@@ -78,7 +89,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut highlights: Vec<Highlight> = Vec::new();
     if let Some(pos) = args.iter().position(|a| a == "--highlight") {
         if let Some(query) = args.get(pos + 1) {
-            let hits = search_book(&book, query, &SearchOptions::default()).unwrap_or_default();
+            let found = search_book(&book, query, &SearchOptions::default()).unwrap_or_default();
+            report_unread(&found.unread);
+            let hits = found.hits;
             let color = Color::rgba(255, 235, 120, 255);
             highlights = hits
                 .iter()
@@ -147,8 +160,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             options.normalize_width = args.iter().any(|a| a == "--search-normalize-width");
             options.regex = args.iter().any(|a| a == "--search-regex");
             match search_book(&book, query, &options) {
-                Ok(hits) => {
-                    for hit in hits {
+                Ok(found) => {
+                    report_unread(&found.unread);
+                    for hit in found.hits {
                         println!(
                             "hit chapter={} offset={} len={} {:?}",
                             hit.position().chapter_index,

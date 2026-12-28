@@ -220,8 +220,9 @@ fn speech_search_and_headings_see_the_same_text() {
         let visible = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
         assert_eq!(visible(&spoken), visible(plain), "{name}");
         if let Some(last) = visible(plain).chars().last() {
-            let hits =
-                crate::search::search_book(&book, &last.to_string(), &Default::default()).unwrap();
+            let hits = crate::search::search_book(&book, &last.to_string(), &Default::default())
+                .unwrap()
+                .hits;
             assert!(!hits.is_empty(), "{name}");
         }
     }
