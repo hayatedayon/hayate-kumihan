@@ -8,6 +8,7 @@ use crate::{
     BookPosition, ChapterRange, CharOffset, Engine, LayoutSettings, TextRange, WritingMode,
 };
 
+const BASELINE_RATIO: f32 = crate::display::BASELINE_RATIO;
 const SERIF: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
 
 /// `body` だけの章を 1 つ持つ本。
@@ -1785,9 +1786,68 @@ fn a_formula_takes_its_positions_and_glyph_heights_from_the_math_table() {
     let apart = den.cell().y - num.cell().y;
     assert!((apart - size * 1.7).abs() < 0.05, "{apart} {size}");
     let (base, over) = (of('5'), of('='));
-    let baseline = |g: &GlyphPlacement| g.cell().y + g.font_size() * 0.8;
+    let baseline = |g: &GlyphPlacement| g.cell().y + g.font_size() * BASELINE_RATIO;
     let rise = baseline(base) - baseline(over);
     assert!((rise - size * 0.8).abs() < 0.05, "{rise} {size}");
+}
+
+/// 罫線と字形は同じ基線で組む。伸ばした矢印の軸と矢じりの墨の中央、分数の横線と「−」の墨の
+/// 中央がそれぞれ同じ高さで、分子の墨と横線の間は表の値になる。
+#[test]
+fn rules_and_glyphs_of_a_formula_share_one_baseline() {
+    const TABLE: &[u8] = include_bytes!("../tests/fonts/HayateTestMathTable.ttf");
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let body = engine
+        .load_user_font_bytes(SERIF)
+        .unwrap()
+        .families
+        .remove(0);
+    engine.load_user_font_bytes(TABLE).unwrap();
+    let inner = "<mfrac><mn>1</mn><mn>2</mn></mfrac><mo>\u{2212}</mo><mn>3</mn>\
+                 <mover><mn>456789</mn><mo>\u{2192}</mo></mover>";
+    let style = "<math style=\"font-family:HayateTestMathTable\" ";
+    let xhtml = mathml(inner, true).replace("<math ", style);
+    let settings = LayoutSettings {
+        font_family: body,
+        ..Default::default()
+    };
+    let pages = engine
+        .session(book(&xhtml))
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages;
+    let all = glyphs(&pages);
+    let of = |c| *all.iter().find(|g| g.source_char() == c).unwrap();
+    let mut rects: Vec<_> = pages
+        .iter()
+        .flat_map(|p| p.items())
+        .filter_map(|i| match i {
+            DisplayItem::Rect(r) => Some(r.rect()),
+            _ => None,
+        })
+        .collect();
+    rects.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let [bar, shaft] = rects.as_slice() else {
+        panic!("{rects:?}");
+    };
+    let centre = |r: &crate::Rect| r.y + r.height / 2.0;
+    // 試験の字体の「−」と矢印の墨は、基線の 0.32em 上が中央。
+    let ink_centre = |g: &GlyphPlacement| g.cell().y + g.font_size() * (BASELINE_RATIO - 0.32);
+    let (minus, arrow) = (of('\u{2212}'), of('\u{2192}'));
+    assert!((centre(bar) - ink_centre(minus)).abs() < 0.05, "{bar:?}");
+    assert!(
+        (centre(shaft) - ink_centre(arrow)).abs() < 0.05,
+        "{shaft:?}"
+    );
+    // 分子の字の墨の下端は基線。横線との間は、分子の上げから軸と線の太さの半分を引いた量。
+    let numerator = of('1');
+    let size = of('3').font_size();
+    let gap = bar.y - (numerator.cell().y + numerator.font_size() * BASELINE_RATIO);
+    assert!((gap - size * 0.54).abs() < 0.05, "{gap} {size}");
 }
 
 /// 中身が高い括弧は版の字形を、版より高ければ部品をつないだ字形を使う。版で幅が変わった分は
@@ -2029,4 +2089,161 @@ fn a_formula_in_a_font_with_a_math_table_takes_its_metrics() {
     assert_eq!(of(&table, '1').0, of(&fixed, '1').0);
     assert_eq!(of(&table, 'a').0, of(&fixed, 'a').0);
     assert_ne!(of(&table, '2').0, of(&fixed, '2').0);
+}
+
+fn first(all: &[GlyphPlacement], c: char) -> GlyphPlacement {
+    all.iter().find(|g| g.source_char() == c).unwrap().clone()
+}
+
+/// 添字の添字は、字体の 2 つ目の添字向けの字形にする。
+#[test]
+fn a_second_level_script_takes_the_second_script_glyph() {
+    let inner = mathml(
+        "<msup><mn>1</mn><msup><mn>2</mn><mn>2</mn></msup></msup>",
+        true,
+    );
+    let pages = laid_in_test_table(&inner, "", None);
+    let twos: Vec<u16> = glyphs(&pages)
+        .iter()
+        .filter(|g| g.source_char() == '2')
+        .map(|g| g.glyph_id)
+        .collect();
+    assert_eq!(twos.len(), 2, "{twos:?}");
+    assert_ne!(twos[0], twos[1], "{twos:?}");
+}
+
+/// 試験の字体を足し、式をその字体にする CSS を付けて組む。
+fn laid_in_test_table(body: &str, css: &str, mode: Option<WritingMode>) -> Vec<Page> {
+    const TABLE: &[u8] = include_bytes!("../tests/fonts/HayateTestMathTable.ttf");
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let family = engine
+        .load_user_font_bytes(SERIF)
+        .unwrap()
+        .families
+        .remove(0);
+    engine.load_user_font_bytes(TABLE).unwrap();
+    let settings = LayoutSettings {
+        font_family: family,
+        page_width: 600.0,
+        page_height: 600.0,
+        margin: Some(30.0),
+        writing_mode: mode,
+        ..Default::default()
+    };
+    let body = format!("<style>math {{ font-family: HayateTestMathTable }} {css}</style>{body}");
+    engine
+        .session(book(&body))
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages
+}
+
+/// 添字の大きさの比。表の値は 0.6、固定の比は 0.7。
+fn script_scale(pages: &[Page]) -> Vec<f32> {
+    let all = glyphs(pages);
+    let sizes = |c| {
+        all.iter()
+            .filter(move |g| g.source_char() == c)
+            .map(|g| g.font_size())
+    };
+    sizes('3')
+        .zip(sizes('2'))
+        .map(|(script, base)| script / base)
+        .collect()
+}
+
+/// 縦組みでも、立てて置く短い式と横倒しの長い式の両方が表の値で組まれる。
+#[test]
+fn formulas_in_vertical_text_take_the_metrics_of_the_table() {
+    let short = mathml("<msup><mn>2</mn><mn>3</mn></msup>", false);
+    let long = mathml(
+        &format!(
+            "<msup><mn>2</mn><mn>3</mn></msup><mo>+</mo>{}",
+            sum(6).replace('3', "4").replace('2', "5")
+        ),
+        false,
+    );
+    let body = format!("<p>a{short}b</p><p>{long}</p>");
+    let pages = laid_in_test_table(&body, "", Some(WritingMode::Vertical));
+    let scales = script_scale(&pages);
+    assert_eq!(scales.len(), 2, "{scales:?}");
+    assert!(scales.iter().all(|s| (s - 0.6).abs() < 0.01), "{scales:?}");
+}
+
+/// 版で幅が変わった括弧のある式も、行に分けた後の字が版面からはみ出さず、行の中で重ならない。
+#[test]
+fn a_formula_with_stretched_fences_from_the_font_is_split_in_place() {
+    let tall = "<mfrac><mfrac><mn>1</mn><mn>2</mn></mfrac><mn>1</mn></mfrac>";
+    let inner = format!("<mo>(</mo>{tall}<mo>)</mo><mo>+</mo>{}", sum(14));
+    let body = narrow(&mathml(&inner, true));
+    let pages = laid_in_test_table(&body, "", None);
+    assert!(lines_with(&pages, '+', false) >= 2, "{:?}", rows(&pages));
+    let mut on_line: Vec<(f32, f32, f32)> = glyphs(&pages)
+        .iter()
+        .filter(|g| g.source_char() == '+')
+        .map(|g| (g.cell().y, g.cell().x, g.cell().width))
+        .collect();
+    on_line.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    for pair in on_line.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            assert!(pair[0].1 + pair[0].2 <= pair[1].1 + 0.5, "{pair:?}");
+        }
+    }
+    assert!(
+        on_line.iter().all(|&(_, x, w)| x + w <= 570.5),
+        "{on_line:?}"
+    );
+}
+
+/// 表のセルの列の幅は、組んだ後の式の幅を使う。隣の列の字は式の右端より右にある。
+#[test]
+fn a_table_cell_is_as_wide_as_its_formula() {
+    let fence = mathml(
+        "<mo>(</mo><mfrac><mn>1</mn><mn>2</mn></mfrac><mn>4</mn><mo>)</mo>",
+        false,
+    );
+    let body = format!("<table><tr><td>{fence}</td><td>Z</td></tr></table>");
+    let pages = laid_in_test_table(&body, "td { padding: 0 }", None);
+    let all = glyphs(&pages);
+    let right = all
+        .iter()
+        .filter(|g| g.source_char() != 'Z')
+        .map(|g| g.cell().x + g.cell().width)
+        .fold(0.0, f32::max);
+    let next = first(&all.iter().map(|g| (*g).clone()).collect::<Vec<_>>(), 'Z');
+    assert!(next.cell().x >= right - 0.5, "{right} {}", next.cell().x);
+}
+
+/// 章の `@font-face` で読み込んだ字体の MATH 表も使う。
+#[test]
+fn a_font_of_the_book_with_a_math_table_is_used_for_formulas() {
+    const TABLE: &[u8] = include_bytes!("../tests/fonts/HayateTestMathTable.ttf");
+    let css = "@font-face { font-family: emb; src: url(f.ttf) } math { font-family: emb }";
+    let inner = mathml("<msup><mn>2</mn><mn>3</mn></msup>", true);
+    let book = Inner {
+        css: css.to_string(),
+        css_files: vec![("OEBPS/c.css".to_string(), css.to_string())],
+        chapters: vec![crate::book::ChapterPart {
+            href: "OEBPS/c.xhtml".to_string(),
+            xhtml: format!("<html><body>{inner}</body></html>"),
+            linear: true,
+            ..Default::default()
+        }],
+        fonts: [(
+            "OEBPS/f.ttf".to_string(),
+            std::sync::Arc::new(TABLE.to_vec()),
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    }
+    .into_test_book();
+    let pages = lay_as_published(book, None);
+    let scales = script_scale(&pages);
+    assert_eq!(scales.len(), 1, "{scales:?}");
+    assert!((scales[0] - 0.6).abs() < 0.01, "{scales:?}");
 }

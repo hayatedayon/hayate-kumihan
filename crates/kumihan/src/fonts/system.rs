@@ -151,6 +151,8 @@ pub(crate) struct FontSystem {
     db: Database,
     fonts: IdMap<ID, Option<Arc<Font>>>,
     faces: IdMap<(ID, u16), Option<Arc<Face>>>,
+    /// OS の数学用の字体の引きの答え（`layout/shaper.rs`）。字体を足し引きしたら捨てる。
+    pub(crate) math_system: Option<Option<(Arc<str>, crate::layout::MathMetrics)>>,
     /// 代わりの字体の探し方で、指定ごとに覚える面の並べ方。
     pub(crate) matches: crate::font_order::MatchCache,
 }
@@ -170,6 +172,7 @@ impl FontSystem {
             db,
             fonts: IdMap::default(),
             faces: IdMap::default(),
+            math_system: None,
             matches: crate::font_order::MatchCache::default(),
         }
     }
@@ -206,6 +209,7 @@ impl FontSystem {
     pub(crate) fn db_mut(&mut self) -> &mut Database {
         // 面が増えたり減ったりすると、覚えた並べ方は古くなる。
         self.matches.clear();
+        self.math_system = None;
         &mut self.db
     }
 

@@ -3006,7 +3006,7 @@ const _: () = assert!(GlyphFlags::from_bits_truncate(u32::MAX).bits() < 0x08);
 
 /// Baseline of an upright glyph, as a fraction of the font size below the
 /// top of its cell (the ascent ratio of the fonts we target).
-const BASELINE_RATIO: f32 = 0.88;
+pub(crate) const BASELINE_RATIO: f32 = 0.88;
 
 impl GlyphPlacement {
     /// Annotation glyph (ruby reading, emphasis mark, list marker).

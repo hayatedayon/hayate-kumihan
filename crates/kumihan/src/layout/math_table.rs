@@ -1,8 +1,10 @@
 //! 式を組む寸法。数学用の字体が持つ OpenType MATH 表から取り、表の無い字体では固定の比を使う。
 
+use ttf_parser::{RawFace, Tag};
+
 /// 式を組む寸法の比（字の大きさに対する）。
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(super) struct MathMetrics {
+pub(crate) struct MathMetrics {
     /// 上下の添字の字の大きさ。
     pub(super) script_scale: f32,
     /// 分数の分子と分母の字の大きさ。
@@ -26,7 +28,7 @@ pub(super) struct MathMetrics {
 
 /// MATH 表の位置と間の定数（字の大きさに対する比）。範囲を外れた定数は、固定の比と同じ形になる値にする。
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(super) struct TableMetrics {
+pub(crate) struct TableMetrics {
     /// 分子と分母の基線を軸の上下に置く量。`display` は独立した行の式。
     pub(super) num_shift: f32,
     pub(super) num_shift_display: f32,
@@ -65,6 +67,9 @@ pub(super) struct TableMetrics {
     pub(super) display_op_height: f32,
 }
 
+/// MATH 表の定数の表の決まった長さ（バイト）。
+const CONSTANTS_LEN: usize = 214;
+
 impl MathMetrics {
     /// 字体の表を読まないときの組。
     pub(super) const FIXED: MathMetrics = MathMetrics {
@@ -72,8 +77,9 @@ impl MathMetrics {
         fraction_scale: 0.72,
         index_scale: 0.55,
         large_op_scale: 1.35,
-        ascent: 0.8,
-        descent: 0.2,
+        // 字の枠の上端は、基線の 0.88em 上（描く側と同じ）。式の中の座標は基線にそろえる。
+        ascent: crate::display::BASELINE_RATIO,
+        descent: 1.0 - crate::display::BASELINE_RATIO,
         axis: 0.28,
         rule: 0.045,
         sup_raise: 0.45,
@@ -84,6 +90,15 @@ impl MathMetrics {
     /// 字体の MATH 表の寸法。表が無いか読めなければ `None`。範囲を外れた値は、固定の比のままにする。
     pub(super) fn read(data: &[u8], index: u32) -> Option<MathMetrics> {
         let face = ttf_parser::Face::parse(data, index).ok()?;
+        // 定数の表が決まった長さに足りなければ、表なしとして扱う。足りない所は 0 に読めて、
+        // 間の無い式になる。
+        let table = face
+            .raw_face()
+            .table(ttf_parser::Tag::from_bytes(b"MATH"))?;
+        let start = usize::from(u16::from_be_bytes([*table.get(4)?, *table.get(5)?]));
+        if table.len() < start.checked_add(CONSTANTS_LEN)? {
+            return None;
+        }
         let constants = face.tables().math?.constants?;
         let units = f32::from(face.units_per_em());
         let percent = |value: i16, fixed: f32| {
@@ -197,18 +212,46 @@ impl MathMetrics {
     }
 }
 
-/// 字形の墨の上端と下端（字の大きさに対する比、基線から上が正）。読めなければ `None`。
-pub(super) fn ink(data: &[u8], index: u32, glyph: u16) -> Option<(f32, f32)> {
+/// 字形の囲み。単位は字体の単位で、`units` が 1em。
+pub(super) struct GlyphBox {
+    pub(super) units: f32,
+    pub(super) x_max: f32,
+    pub(super) y_min: f32,
+    pub(super) y_max: f32,
+}
+
+/// 字形の囲みを読む。TrueType の字形は、字形の頭に書いてある囲みを読み、輪郭はたどらない。
+/// CFF の字形は輪郭をたどらないと分からないので、`walk_cff` が偽（本に入った字体）なら読まない。
+pub(super) fn glyph_box(data: &[u8], index: u32, glyph: u16, walk_cff: bool) -> Option<GlyphBox> {
     let face = ttf_parser::Face::parse(data, index).ok()?;
     let units = f32::from(face.units_per_em());
-    let bounds = face.glyph_bounding_box(ttf_parser::GlyphId(glyph))?;
-    let (top, bottom) = (f32::from(bounds.y_max), f32::from(bounds.y_min));
-    (units > 0.0).then(|| {
-        (
-            (top / units).clamp(-2.0, 4.0),
-            (bottom / units).clamp(-4.0, 2.0),
-        )
+    let id = ttf_parser::GlyphId(glyph);
+    let bounds = match face.tables().glyf {
+        Some(glyf) => glyf.bbox(id)?,
+        None if walk_cff => face.glyph_bounding_box(id)?,
+        None => return None,
+    };
+    (units > 0.0).then(|| GlyphBox {
+        units,
+        x_max: f32::from(bounds.x_max),
+        y_min: f32::from(bounds.y_min),
+        y_max: f32::from(bounds.y_max),
     })
+}
+
+/// CFF の輪郭しか持たず、囲みをたどらずには読めない字体。
+pub(super) fn needs_outline_for_box(data: &[u8], index: u32) -> bool {
+    ttf_parser::Face::parse(data, index)
+        .is_ok_and(|face| face.tables().glyf.is_none() && face.tables().cff.is_some())
+}
+
+/// 字形の墨の上端と下端（字の大きさに対する比、基線から上が正）。読めなければ `None`。
+pub(super) fn ink(data: &[u8], index: u32, glyph: u16, walk_cff: bool) -> Option<(f32, f32)> {
+    let b = glyph_box(data, index, glyph, walk_cff)?;
+    Some((
+        (b.y_max / b.units).clamp(-2.0, 4.0),
+        (b.y_min / b.units).clamp(-4.0, 2.0),
+    ))
 }
 
 /// 1 つの字形を縦か横に伸ばすための版と部品。寸法は字の大きさに対する比。
@@ -235,6 +278,17 @@ pub(super) struct Part {
 /// 版と部品の上限。
 const MAX_VARIANTS: u16 = 64;
 const MAX_PARTS: usize = 64;
+/// 版と部品の寸法の上限（字の大きさに対する比）。
+const MAX_PIECE_EM: f32 = 16.0;
+
+/// MATH 表だけを読む。返すのは、`units_per_em` と表。
+fn math_table(data: &[u8], index: u32) -> Option<(f32, ttf_parser::math::Table<'_>, RawFace<'_>)> {
+    let raw = RawFace::parse(data, index).ok()?;
+    let head = raw.table(Tag::from_bytes(b"head"))?;
+    let units = f32::from(u16::from_be_bytes([*head.get(18)?, *head.get(19)?]));
+    let table = ttf_parser::math::Table::parse(raw.table(Tag::from_bytes(b"MATH"))?)?;
+    (units > 0.0).then_some((units, table, raw))
+}
 
 /// `glyph` を縦（`vertical`）か横に伸ばす版と部品。無ければ `None`。字形の番号が字形の数を超えるもの、
 /// 送りが 0 の部品、つなぎが送りを超える部品は捨てる。
@@ -244,21 +298,25 @@ pub(super) fn construction(
     glyph: u16,
     vertical: bool,
 ) -> Option<Construction> {
-    let face = ttf_parser::Face::parse(data, index).ok()?;
-    let units = f32::from(face.units_per_em());
-    if units <= 0.0 {
-        return None;
-    }
-    let glyphs = face.number_of_glyphs();
-    let table = face.tables().math?.variants?;
+    let (units, math, raw) = math_table(data, index)?;
+    let maxp = raw.table(Tag::from_bytes(b"maxp"))?;
+    let glyphs = u16::from_be_bytes([*maxp.get(4)?, *maxp.get(5)?]);
+    let hhea = raw.table(Tag::from_bytes(b"hhea"))?;
+    let metrics_count = u16::from_be_bytes([*hhea.get(34)?, *hhea.get(35)?]);
+    let hmtx = std::num::NonZeroU16::new(glyphs).and_then(|glyphs| {
+        ttf_parser::hmtx::Table::parse(metrics_count, glyphs, raw.table(Tag::from_bytes(b"hmtx"))?)
+    });
+    let table = math.variants?;
     let found = if vertical {
         table.vertical_constructions
     } else {
         table.horizontal_constructions
     }
     .get(ttf_parser::GlyphId(glyph))?;
-    let advance =
-        |id: ttf_parser::GlyphId| f32::from(face.glyph_hor_advance(id).unwrap_or_default()) / units;
+    let advance = |id: ttf_parser::GlyphId| {
+        let advance = hmtx.and_then(|t| t.advance(id)).unwrap_or_default();
+        (f32::from(advance) / units).min(MAX_PIECE_EM)
+    };
     let mut built = Construction {
         min_overlap: f32::from(table.min_connector_overlap) / units,
         ..Construction::default()
@@ -270,7 +328,7 @@ pub(super) fn construction(
         if v.variant_glyph.0 < glyphs {
             built.variants.push((
                 v.variant_glyph.0,
-                f32::from(v.advance_measurement) / units,
+                (f32::from(v.advance_measurement) / units).min(MAX_PIECE_EM),
                 advance(v.variant_glyph),
             ));
         }
@@ -278,7 +336,7 @@ pub(super) fn construction(
     if let Some(assembly) = found.assembly {
         if usize::from(assembly.parts.len()) <= MAX_PARTS {
             for part in assembly.parts {
-                let full = f32::from(part.full_advance) / units;
+                let full = (f32::from(part.full_advance) / units).min(MAX_PIECE_EM);
                 let start = f32::from(part.start_connector_length) / units;
                 let end = f32::from(part.end_connector_length) / units;
                 if part.glyph_id.0 >= glyphs || full <= 0.0 || start > full || end > full {
@@ -340,6 +398,10 @@ pub(super) fn assemble(
             before = longest;
             continue;
         }
+        // 伸びない部品が長く、目標の 2 倍を超える組み立ては使わない（版を使う）。
+        if target > 0.0 && longest - joints.iter().map(|j| j.1 - j.0).sum::<f32>() > target * 2.0 {
+            return None;
+        }
         let spread = (longest - target) / joints.len().max(1) as f32;
         let mut at = 0.0;
         let mut placed = Vec::with_capacity(sequence.len());
@@ -391,21 +453,10 @@ const MAX_KERN_STEPS: u16 = 64;
 
 /// `glyph` の斜体の補正と角の寄せ。どちらも無ければ `None`。±2em を超える値は 0 にする。
 pub(super) fn glyph_math(data: &[u8], index: u32, glyph: u16) -> Option<GlyphMath> {
-    let face = ttf_parser::Face::parse(data, index).ok()?;
-    let units = f32::from(face.units_per_em());
-    if units <= 0.0 {
-        return None;
-    }
-    let info = face.tables().math?.glyph_info?;
+    let (units, math, _) = math_table(data, index)?;
+    let info = math.glyph_info?;
     let id = ttf_parser::GlyphId(glyph);
-    let ratio = |value: i16| {
-        let ratio = f32::from(value) / units;
-        if ratio.abs() <= 2.0 {
-            ratio
-        } else {
-            0.0
-        }
-    };
+    let ratio = |value: i16| ratio_within_2em(value, units);
     let corner = |kern: Option<ttf_parser::math::Kern>| {
         let Some(kern) = kern.filter(|k| k.count() <= MAX_KERN_STEPS) else {
             return Corner::default();
@@ -440,6 +491,16 @@ pub(super) fn glyph_math(data: &[u8], index: u32, glyph: u16) -> Option<GlyphMat
     })
 }
 
+/// 寸法の比。±2em を超える値は 0 にする。
+fn ratio_within_2em(value: i16, units: f32) -> f32 {
+    let ratio = f32::from(value) / units;
+    if ratio.abs() <= 2.0 {
+        ratio
+    } else {
+        0.0
+    }
+}
+
 /// OS によくある数学用の字体。CSS の指定に MATH 表を持つ字体が無いときに、この順で引く。
 pub(super) const SYSTEM_MATH_FONTS: [&str; 10] = [
     "Latin Modern Math",
@@ -461,6 +522,75 @@ mod tests {
     const GOOD: &[u8] = include_bytes!("../../tests/fonts/HayateTestMathTable.ttf");
     const BAD: &[u8] = include_bytes!("../../tests/fonts/HayateTestMathTableBad.ttf");
     const PLAIN: &[u8] = include_bytes!("../../tests/fonts/HayateTestSerif.ttf");
+
+    #[test]
+    fn a_constants_table_that_is_too_short_is_ignored() {
+        let records = u16::from_be_bytes([GOOD[4], GOOD[5]]);
+        let record = (0..usize::from(records))
+            .map(|i| 12 + i * 16)
+            .find(|&at| &GOOD[at..at + 4] == b"MATH")
+            .unwrap();
+        let offset = u32::from_be_bytes(GOOD[record + 8..record + 12].try_into().unwrap()) as usize;
+        let start = usize::from(u16::from_be_bytes([GOOD[offset + 4], GOOD[offset + 5]]));
+        let cut = |length: usize| {
+            let mut font = GOOD.to_vec();
+            font[record + 12..record + 16].copy_from_slice(&(length as u32).to_be_bytes());
+            MathMetrics::read(&font, 0)
+        };
+        assert!(cut(start + CONSTANTS_LEN).is_some());
+        assert!(cut(start + CONSTANTS_LEN - 2).is_none());
+    }
+
+    /// TrueType の字形の墨は、字形の頭の囲みをそのまま読む（輪郭はたどらない）。CFF は、
+    /// たどってよい字体だけ量る。
+    #[test]
+    fn glyph_ink_does_not_walk_the_outline() {
+        const CFF: &[u8] = include_bytes!("../../tests/fonts/HayateTestCff.otf");
+        let face = ttf_parser::Face::parse(GOOD, 0).unwrap();
+        let glyph = face.glyph_index('1').unwrap();
+        let raw = face.raw_face();
+        let table = |tag: &[u8; 4]| raw.table(ttf_parser::Tag::from_bytes(tag)).unwrap();
+        let long = table(b"head")[51] == 1;
+        let loca = table(b"loca");
+        let at = usize::from(glyph.0);
+        let offset = if long {
+            u32::from_be_bytes(loca[at * 4..at * 4 + 4].try_into().unwrap()) as usize
+        } else {
+            usize::from(u16::from_be_bytes([loca[at * 2], loca[at * 2 + 1]])) * 2
+        };
+        // 字形の頭は、輪郭の数、xMin、yMin、xMax、yMax。
+        let start = table(b"glyf").as_ptr() as usize - GOOD.as_ptr() as usize + offset;
+        let mut patched = GOOD.to_vec();
+        patched[start + 8..start + 10].copy_from_slice(&1234i16.to_be_bytes());
+        let units = f32::from(face.units_per_em());
+        let (top, _) = ink(&patched, 0, glyph.0, false).unwrap();
+        assert!((top - 1234.0 / units).abs() < 1e-6, "{top}");
+        let cff_glyph = ttf_parser::Face::parse(CFF, 0)
+            .unwrap()
+            .glyph_index('A')
+            .unwrap();
+        assert!(ink(CFF, 0, cff_glyph.0, false).is_none());
+        assert!(ink(CFF, 0, cff_glyph.0, true).is_some());
+        assert!(needs_outline_for_box(CFF, 0));
+        assert!(!needs_outline_for_box(GOOD, 0));
+    }
+
+    /// 大きな演算子の最小の高さは、2em を超えても捨てない。
+    #[test]
+    fn a_display_operator_height_over_two_em_is_kept() {
+        let records = u16::from_be_bytes([GOOD[4], GOOD[5]]);
+        let offset = (0..usize::from(records))
+            .map(|i| 12 + i * 16)
+            .find(|&at| &GOOD[at..at + 4] == b"MATH")
+            .map(|at| u32::from_be_bytes(GOOD[at + 8..at + 12].try_into().unwrap()) as usize)
+            .unwrap();
+        // 定数の表は、百分率 2 つと高さ 2 つで始まる。4 つ目が大きな演算子の最小の高さ。
+        let start = offset + usize::from(u16::from_be_bytes([GOOD[offset + 4], GOOD[offset + 5]]));
+        let mut font = GOOD.to_vec();
+        font[start + 6..start + 8].copy_from_slice(&2500i16.to_be_bytes());
+        let table = MathMetrics::read(&font, 0).unwrap().table.unwrap();
+        assert!((table.display_op_height - 2.5).abs() < 1e-6);
+    }
 
     #[test]
     fn metrics_come_from_the_math_table() {

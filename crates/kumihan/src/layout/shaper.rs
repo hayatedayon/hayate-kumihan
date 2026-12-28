@@ -17,6 +17,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// 式の字体を引いた家族の名前を覚える数の上限。
+const MAX_MATH_NAMES: usize = 256;
+
 /// アプリが選んで入っていた総称の家族の名前（`GenericFamily` の順）。選んでいなければ `None`。
 pub(super) type ChosenGenerics = [Option<String>; GenericFamily::ALL.len()];
 
@@ -66,7 +69,6 @@ pub(super) struct Shaper<'a> {
     /// 数式の字体を家族の名前ごとに調べた結果。MATH 表が無ければ `None`。
     math_fonts: HashMap<std::sync::Arc<str>, Option<super::math_table::MathMetrics>>,
     math_inks: HashMap<(fontdb::ID, u16), Option<(f32, f32)>>,
-    math_system: Option<Option<(FamilyChoice, super::math_table::MathMetrics)>>,
     math_glyphs: HashMap<(fontdb::ID, u16), Option<std::rc::Rc<super::math_table::GlyphMath>>>,
     math_constructions:
         HashMap<(fontdb::ID, u16, bool), Option<std::rc::Rc<super::math_table::Construction>>>,
@@ -119,7 +121,7 @@ pub(super) struct Shaper<'a> {
     /// 組版の呼び出しの止める印。長い本文の整形は、語の切れ目ごとに確かめて抜ける。
     shared: Option<&'a super::RunShared>,
     /// 約物の字形が字の前半分に収まるか（`ink_in_front_half`）。鍵は (字体, 字形, 縦で立てるか)。
-    front_ink: HashMap<(fontdb::ID, u16, bool), bool>,
+    front_ink: HashMap<(fontdb::ID, u16, bool), Option<bool>>,
     /// どの字体にも字形が無かった字（[`LayoutWarningKind::GlyphsMissing`](crate::LayoutWarningKind) にする）。
     missing: std::collections::BTreeSet<char>,
     /// 無い字の代わりに描いた U+FFFD の字形（字体と番号）。
@@ -128,66 +130,24 @@ pub(super) struct Shaper<'a> {
 
 /// 字形の描く形が、送る向きの前半分に収まるか。横は字の左半分、縦で立てる字は上半分（和文の字体の
 /// 字の枠の上端は、基線の 0.88em 上）。外形を読めない字形（ビットマップの字体など）は、収まるとみる。
+/// 本に入った CFF の字体は、輪郭をたどらないので分からず、`None`。
 /// 描画の基線の位置（枠の上端から 0.88em）を変えるときは、この判定も一緒に変える。
-fn ink_in_front_half(fs: &FontSystem, font: fontdb::ID, glyph: u16, upright: bool) -> bool {
-    use skrifa::instance::{LocationRef, Size};
-    use skrifa::outline::{DrawSettings, OutlinePen};
-    use skrifa::{FontRef, GlyphId, MetadataProvider as _};
-    struct Extent {
-        right: f32,
-        bottom: f32,
-    }
-    impl Extent {
-        fn add(&mut self, x: f32, y: f32) {
-            self.right = self.right.max(x);
-            self.bottom = self.bottom.min(y);
-        }
-    }
-    impl OutlinePen for Extent {
-        fn move_to(&mut self, x: f32, y: f32) {
-            self.add(x, y);
-        }
-        fn line_to(&mut self, x: f32, y: f32) {
-            self.add(x, y);
-        }
-        fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
-            self.add(cx, cy);
-            self.add(x, y);
-        }
-        fn curve_to(&mut self, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
-            self.add(ax, ay);
-            self.add(bx, by);
-            self.add(x, y);
-        }
-        fn close(&mut self) {}
-    }
+fn ink_in_front_half(fs: &FontSystem, font: fontdb::ID, glyph: u16, upright: bool) -> Option<bool> {
+    let book = fs.db().face(font).is_some_and(crate::fonts::is_book_face);
     fs.db()
         .with_face_data(font, |data, index| {
-            let font = FontRef::from_index(data, index).ok()?;
-            let em = f32::from(
-                font.metrics(Size::unscaled(), LocationRef::default())
-                    .units_per_em,
-            );
-            let outline = font.outline_glyphs().get(GlyphId::new(glyph.into()))?;
-            let mut extent = Extent {
-                right: f32::MIN,
-                bottom: f32::MAX,
+            let Some(b) = super::math_table::glyph_box(data, index, glyph, !book) else {
+                return (!book || !super::math_table::needs_outline_for_box(data, index))
+                    .then_some(true);
             };
-            outline
-                .draw(
-                    DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
-                    &mut extent,
-                )
-                .ok()?;
             // 曲線の制御点まで含むので、少しの余りを持たせる。
             Some(if upright {
-                extent.bottom >= 0.36 * em
+                b.y_min >= 0.36 * b.units
             } else {
-                extent.right <= 0.52 * em
+                b.x_max <= 0.52 * b.units
             })
         })
-        .flatten()
-        .unwrap_or(true)
+        .unwrap_or(Some(true))
 }
 
 impl<'a> Shaper<'a> {
@@ -213,7 +173,6 @@ impl<'a> Shaper<'a> {
             math_fonts: HashMap::new(),
             math_inks: HashMap::new(),
             math_glyphs: HashMap::new(),
-            math_system: None,
             math_constructions: HashMap::new(),
             installed: HashMap::new(),
             lowercase: String::new(),
@@ -660,25 +619,38 @@ impl<'a> Shaper<'a> {
     ) -> Option<(FamilyChoice, super::math_table::MathMetrics)> {
         let listed = std::iter::once(&style.family).chain(&style.family_rest);
         for family in listed {
-            let name = match family {
-                FamilyChoice::Name(name) | FamilyChoice::Book { name, .. } => name,
+            let found = match family {
+                FamilyChoice::Name(name) => {
+                    let name = self
+                        .installed_name(name)
+                        .map_or_else(|| Arc::clone(name), Arc::clone);
+                    self.math_metrics(&name)
+                        .map(|metrics| (FamilyChoice::Name(name), metrics))
+                }
+                FamilyChoice::Book { name, .. } => self
+                    .math_metrics(name)
+                    .map(|metrics| (family.clone(), metrics)),
                 _ => continue,
             };
-            if let Some(metrics) = self.math_metrics(name) {
-                return Some((family.clone(), metrics));
+            if found.is_some() {
+                return found;
             }
         }
-        // 実行環境の字体は式の指定に依らないので、1 度だけ引く。
-        if self.math_system.is_none() {
+        // OS の字体は字体を足し引きするまで変わらないので、答えは字体の一覧に覚える。
+        if self.fs.math_system.is_none() {
             let found = super::math_table::SYSTEM_MATH_FONTS
                 .into_iter()
                 .find_map(|name| {
                     let metrics = self.math_metrics(name)?;
-                    Some((FamilyChoice::Name(name.into()), metrics))
+                    Some((Arc::<str>::from(name), metrics))
                 });
-            self.math_system = Some(found);
+            self.fs.math_system = Some(found);
         }
-        self.math_system.clone().flatten()
+        self.fs
+            .math_system
+            .clone()
+            .flatten()
+            .map(|(name, metrics)| (FamilyChoice::Name(name), metrics))
     }
 
     /// 字形の斜体の補正と角の寄せ。引いた結果は 1024 字形まで覚える。
@@ -725,10 +697,15 @@ impl<'a> Shaper<'a> {
         if let Some(found) = self.math_inks.get(&(id, glyph)) {
             return *found;
         }
+        let book = self
+            .fs
+            .db()
+            .face(id)
+            .is_some_and(crate::fonts::is_book_face);
         let found = self
             .fs
             .get_font(id)
-            .and_then(|font| super::math_table::ink(font.data(), font.index(), glyph));
+            .and_then(|font| super::math_table::ink(font.data(), font.index(), glyph, !book));
         if self.math_inks.len() < 4096 {
             self.math_inks.insert((id, glyph), found);
         }
@@ -739,16 +716,18 @@ impl<'a> Shaper<'a> {
         if let Some(found) = self.math_fonts.get(name) {
             return *found;
         }
-        let found = self
-            .fs
-            .db()
+        // 表の有無を見るだけなので、字体は読み込まない。
+        let db = self.fs.db();
+        let found = db
             .query(&fontdb::Query {
                 families: &[Family::Name(name)],
                 ..Default::default()
             })
-            .and_then(|id| self.fs.get_font(id))
-            .and_then(|font| super::math_table::MathMetrics::read(font.data(), font.index()));
-        self.math_fonts.insert(name.into(), found);
+            .and_then(|id| db.with_face_data(id, super::math_table::MathMetrics::read))
+            .flatten();
+        if self.math_fonts.len() < MAX_MATH_NAMES {
+            self.math_fonts.insert(name.into(), found);
+        }
         found
     }
 
@@ -1065,10 +1044,13 @@ impl Shaper<'_> {
     /// 字形の描く形が、送る向きの前半分に収まるか。字ごとに 1 度だけ調べる。
     pub(super) fn ink_in_front(&mut self, g: &Glyph, upright: bool) -> bool {
         let fs = &*self.fs;
-        *self
+        let measured = *self
             .front_ink
             .entry((g.font_id, g.glyph_id, upright))
-            .or_insert_with(|| ink_in_front_half(fs, g.font_id, g.glyph_id, upright))
+            .or_insert_with(|| ink_in_front_half(fs, g.font_id, g.glyph_id, upright));
+        // 量れない本の字体は、約物を字の中央に置く繁体の地域では詰めず、ほかは詰める。
+        use crate::font_order::HanForm;
+        measured.unwrap_or(!matches!(self.han, Some(HanForm::Tc | HanForm::Hk)))
     }
 
     /// 分けて整形した `glyphs[from..]` を前とつないだ所の約物を詰める。`last` は前の部分までの、送りの
@@ -1519,7 +1501,13 @@ impl Shaper<'_> {
             if tag.len() == 4 && !skipped {
                 let mut bytes = [0u8; 4];
                 bytes.copy_from_slice(tag.as_bytes());
-                features.push((bytes, u32::from(*value != 0)));
+                // `ssty` の値は代わりの字形の番号なので、そのまま渡す。ほかは入れるか切るか。
+                let value = if tag == "ssty" {
+                    *value
+                } else {
+                    u32::from(*value != 0)
+                };
+                features.push((bytes, value));
             }
         }
         let stretch = if (style.font_stretch - 100.0).abs() > 0.5 {

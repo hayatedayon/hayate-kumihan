@@ -104,6 +104,7 @@ mod list_spacing_tests;
 mod math;
 mod math_dict;
 mod math_table;
+pub(crate) use math_table::MathMetrics;
 #[cfg(test)]
 mod mincho_tests;
 #[cfg(test)]

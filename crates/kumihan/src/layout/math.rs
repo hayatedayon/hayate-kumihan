@@ -2,7 +2,8 @@
 
 use super::math_dict::{self, Form, Properties};
 use super::math_table::MathMetrics;
-use super::{FamilyChoice, Glyph, Item, MathExtra, PlainBefore, RunStyle, Shaper};
+use super::{FamilyChoice, Glyph, Item, MathExtra, PlainBefore, RunStyle, ShapeStyle, Shaper};
+use crate::display::BASELINE_RATIO;
 use crate::html::{mathml_to_text_traced, MathPart};
 use std::collections::HashMap;
 
@@ -41,7 +42,7 @@ mod consts {
 // but it reads as mathematics instead of flattened text. Plain
 // text / offsets still come from the flattened approximation.
 //
-// OpenType の MATH 表は読まない。寸法は `consts` の比だけで決める。
+// 数学用の字体の OpenType MATH 表があれば寸法と伸びる字形をそこから取り、無ければ `consts` の比を使う。
 
 #[derive(Debug)]
 enum MathNode {
@@ -1571,6 +1572,9 @@ pub(super) struct MathRect {
     pub(super) color: [u8; 4],
 }
 
+/// 行は式の基線を字の枠の下端の 0.2em 上に置く。その残りの、字の枠の上端からの比。
+const LINE_ASCENT: f32 = 0.8;
+
 /// 縦に伸ばした字形。`glyphs` の 2 つ目は、墨の上端を 0 とした字の枠の上端。
 struct Tall {
     glyphs: Vec<(Glyph, f32)>,
@@ -1590,6 +1594,18 @@ struct MathBox {
 }
 
 impl MathBox {
+    /// 中身を全部 `by` だけ下げ、箱の上下も同じだけ直す。
+    fn shift_down(&mut self, by: f32) {
+        for (_, _, y) in &mut self.glyphs {
+            *y += by;
+        }
+        for rect in &mut self.rects {
+            rect.y += by;
+        }
+        self.ascent -= by;
+        self.descent += by;
+    }
+
     fn empty() -> Self {
         MathBox {
             glyphs: Vec::new(),
@@ -1761,6 +1777,8 @@ struct Typesetter<'a, 'b> {
     math_family: Option<FamilyChoice>,
     /// 組んでいる token が本文の字体のもの（`mtext`）。
     text_font: bool,
+    /// 添字の深さごとの、式の字体の整形の指定。
+    shapes: [Option<std::rc::Rc<ShapeStyle>>; 3],
     /// 字体に無い字の代わりの字形（U+FFFD）。
     missing: Option<(fontdb::ID, u16)>,
     /// 斜めの線と円に残る点の数。
@@ -1768,7 +1786,7 @@ struct Typesetter<'a, 'b> {
     /// 上限を超えて、中身の一部を組めなかった。
     truncated: bool,
     /// 書体を移した字をどう組むか（字と書体ごとに 1 度だけ決める）。
-    choices: HashMap<(String, Variant), Choice>,
+    choices: HashMap<(String, Variant, bool), Choice>,
     /// 次に組む行が、分ける行になりうるか。
     collect: bool,
     /// 分ける行の入れ子の深さ。
@@ -1791,20 +1809,28 @@ enum Choice {
 
 impl Typesetter<'_, '_> {
     /// 式の字を組む指定。
-    fn formula_style(&self, cx: &Context) -> RunStyle {
+    fn formula_style(&mut self, cx: &Context) -> RunStyle {
         let mut style = self.style.clone();
         style.paint.color = cx.color;
-        if let Some(family) = self.math_family.as_ref().filter(|_| !self.text_font) {
-            let shape = std::rc::Rc::make_mut(&mut style.shape);
+        let Some(family) = self.math_family.as_ref().filter(|_| !self.text_font) else {
+            return style;
+        };
+        // 添字は、字体が持つ添字向けの字形にする。
+        let level = match self.metrics.table {
+            Some(_) => cx.script_level.clamp(0, 2),
+            None => 0,
+        };
+        let shape = self.shapes[usize::from(level.unsigned_abs())].get_or_insert_with(|| {
+            let mut shape = (*self.style.shape).clone();
             shape.family = family.clone();
-            // 添字は、字体が持つ添字向けの字形にする。
-            if self.metrics.table.is_some() && cx.script_level > 0 {
-                let level = cx.script_level.min(2).unsigned_abs();
+            if level > 0 {
                 shape
                     .font_features
-                    .push(("ssty".to_string(), u32::from(level)));
+                    .push(("ssty".to_string(), u32::from(level.unsigned_abs())));
             }
-        }
+            std::rc::Rc::new(shape)
+        });
+        style.shape = std::rc::Rc::clone(shape);
         style
     }
 
@@ -1820,7 +1846,7 @@ impl Typesetter<'_, '_> {
         if mapped == text {
             return self.shape(text, cx);
         }
-        let key = (text.to_string(), variant);
+        let key = (text.to_string(), variant, self.text_font);
         let choice = match self.choices.get(&key) {
             Some(&choice) => choice,
             None => {
@@ -2070,7 +2096,7 @@ impl Typesetter<'_, '_> {
         let ink = self.shaper.glyph_ink(g.font_id, g.glyph_id);
         if let (true, Some((top, bottom))) = (matches!(g.ch, '\u{2192}' | '\u{2190}'), ink) {
             // 矢じりの字を端に置き、残りを軸の高さの矩形でつなぐ。
-            let baseline = y + size * self.metrics.ascent;
+            let baseline = y + size * BASELINE_RATIO;
             let middle = baseline - (top + bottom) / 2.0 * size;
             let head = g.advance;
             let (glyph_x, from) = if g.ch == '\u{2192}' {
@@ -2619,6 +2645,8 @@ impl Typesetter<'_, '_> {
                 let sup_box = self.layout(sup, &cx.script(self.metrics.script_scale));
                 let (raise, _) = self.script_shifts(size, &base_box, None, Some(&sup_box));
                 let (kern, _) = self.script_offsets(&base_box, None, Some((&sup_box, raise)));
+                // 寄せが基の幅より大きく左へ戻らないようにする。
+                let kern = kern.max(-base_box.width);
                 let mut bx = MathBox {
                     width: base_box.width + sup_box.width + kern + self.after_script(size),
                     ascent: base_box.ascent.max(raise + sup_box.ascent),
@@ -2635,6 +2663,7 @@ impl Typesetter<'_, '_> {
                 let sub_box = self.layout(sub, &cx.script(self.metrics.script_scale));
                 let (_, lower) = self.script_shifts(size, &base_box, Some(&sub_box), None);
                 let (_, kern) = self.script_offsets(&base_box, Some((&sub_box, lower)), None);
+                let kern = kern.max(-base_box.width);
                 let mut bx = MathBox {
                     width: base_box.width + sub_box.width + kern + self.after_script(size),
                     ascent: base_box.ascent,
@@ -3566,6 +3595,7 @@ pub(super) fn math_item(
     let mut typesetter = Typesetter {
         dots,
         truncated: false,
+        shapes: Default::default(),
         choices: HashMap::new(),
         shaper,
         style,
@@ -3611,6 +3641,9 @@ pub(super) fn math_item(
     for rect in &mut bx.rects {
         rect.x = rect.x.max(-size);
     }
+    // 式の中の座標は字の基線にそろえて組んである。行は式の基線を字の枠の下端の 0.2em 上に置き、
+    // 本文の字の基線はその 0.08em 下にあるので、式の全体をその分だけ下げる。
+    bx.shift_down(size * (BASELINE_RATIO - LINE_ASCENT));
     let resized = typesetter.resized;
     let truncated = typesetter.truncated;
     let used = dots - typesetter.dots;

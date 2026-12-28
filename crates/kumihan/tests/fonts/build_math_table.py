@@ -28,20 +28,25 @@ CHARS = {ord(c): f"c{ord(c):x}" for c in "0123456789abxy+=()"}
 CHARS[0x1D465] = "xitalic"
 CHARS[0x2211] = "sum"
 CHARS[0x221A] = "radical"
+CHARS[0x2212] = "minus"
+CHARS[0x2192] = "arrow"
+# Boxes centred on the axis (name: bottom, top).
+CHARS[0x5E] = "hat"
+CENTRED = {"minus": (280, 360), "arrow": (250, 390), "hat": (500, 650)}
 
 # Larger versions (name: top of the box) and assembly pieces, without code points.
 TALL = {"paren.1": 1200, "paren.2": 3000, "radical.1": 1500, "sum.1": 1400}
 PIECES = {"paren.bottom": 600, "paren.ext": 600, "paren.top": 600}
 # The script form of "2" (the "ssty" feature).
-SCRIPT = {"c32.script": 700}
+SCRIPT = {"c32.script": 700, "c32.script2": 700}
 
 
-def box(width, top):
+def box(width, top, bottom=0):
     pen = TTGlyphPen(None)
-    pen.moveTo((50, 0))
+    pen.moveTo((50, bottom))
     pen.lineTo((50, top))
     pen.lineTo((width - 50, top))
-    pen.lineTo((width - 50, 0))
+    pen.lineTo((width - 50, bottom))
     pen.closePath()
     return pen.glyph()
 
@@ -52,6 +57,8 @@ fb.setupGlyphOrder(order)
 fb.setupCharacterMap(CHARS)
 WIDE = {name: 800 for name in TALL}
 glyphs = {name: box(WIDE.get(name, 600), TALL.get(name, PIECES.get(name, 700))) for name in order}
+for name, (bottom, top) in CENTRED.items():
+    glyphs[name] = box(600, top, bottom)
 fb.setupGlyf(glyphs)
 fb.setupHorizontalMetrics({name: (WIDE.get(name, 600), 50) for name in order})
 fb.setupHorizontalHeader(ascent=880, descent=-120)
@@ -92,6 +99,7 @@ GOOD = {
     "UpperLimitGapMin": 100,
     "LowerLimitGapMin": 120,
     "DisplayOperatorMinHeight": 1300,
+    "AccentBaseHeight": 450,
 }
 BAD = {
     "ScriptPercentScaleDown": 10,
@@ -112,7 +120,8 @@ if variant == "good":
             "radical": [("radical.1", 1500)],
             "sum": [("sum.1", 1400)],
         },
-        italicsCorrections={CHARS[ord("a")]: 100},
+        italicsCorrections={CHARS[ord("a")]: 100, "sum.1": 200},
+        topAccentAttachments={CHARS[ord("x")]: 400, "hat": 200},
         mathKerns={CHARS[ord("a")]: {"TopRight": ([], [-50])}},
         vertGlyphAssembly={
             paren: (
@@ -126,7 +135,7 @@ if variant == "good":
         },
     )
     addOpenTypeFeaturesFromString(
-        fb.font, "feature ssty { sub c32 from [c32.script]; } ssty;"
+        fb.font, "feature ssty { sub c32 from [c32.script c32.script2]; } ssty;"
     )
 else:
     buildMathTable(fb.font, constants=BAD)
