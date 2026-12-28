@@ -491,22 +491,6 @@ pub(super) fn chapter_segments(
             marker_items = items.len();
         }
 
-        // Background/border do not inherit in CSS, but a blockquote
-        // or note div paints behind its child paragraphs; take the
-        // nearest ancestor (including the block itself) that sets
-        // each one.
-        let mut block_background = None;
-        let mut block_columns = None;
-        let mut block_radius = 0.0f32;
-        let mut box_style_rc: Option<std::sync::Arc<ComputedStyle>> = None;
-        let mut box_depth = None;
-        // セルの中の塊の区間は行にまとめるので、流れから外す印も行の要素までで決める。
-        let out_of_flow_depth = out_of_flow_at(
-            &chain[..box_len],
-            &block_refs[..box_len],
-            &block_rows[..box_len],
-            run_shared.paper,
-        );
         // 表の行の枠と背景は、行の指定として持ち、区間の箱にはしない。
         let known_tables = table_specs.len();
         // 位置指定や直交の中の行はセルの中の塊をまとめないが、行の指定は持つ。
@@ -544,7 +528,7 @@ pub(super) fn chapter_segments(
             prev_elem = Some(block.elem);
         }
         // 表の指定が替わり、入れ子でもなければ、この行は前の行と別の表の始まり。
-        let mut starts_table = row_spec.as_ref().is_some_and(|row| {
+        let starts_table = row_spec.as_ref().is_some_and(|row| {
             let Some((last, last_elem)) = &last_table else {
                 return false;
             };
@@ -566,73 +550,29 @@ pub(super) fn chapter_segments(
             row_table = Some(row.table.id);
             stripped = stripped.filter(|caption| caption.table != row.table.id);
         }
-        for depth in 1..=box_len {
-            if row_spec.is_some() {
-                break;
-            }
-            // A rule draws its own border and background as the line.
-            if block.tag == "hr" && depth == block_len {
-                break;
-            }
-            // 表の題は表の箱の外なので、表の枠と背景を題の後ろには塗らない。
-            if tag_role(&block_refs[depth - 1].tag) == Some(TableRole::Table)
-                && block_refs[depth..block_len]
-                    .iter()
-                    .any(|e| tag_role(&e.tag) == Some(TableRole::Caption))
-            {
-                continue;
-            }
-            let mut st = std::sync::Arc::clone(&chain[depth - 1].1);
-            // 根の要素の背景はページの地なので、箱には塗らない。利用者が背景色を選んでいるときは、
-            // ページの地と同じに扱う `body` の背景も塗らない。
-            let ground = depth == 1
-                || (depth == 2
-                    && (run_shared.paper || settings.background_color.is_some())
-                    && block_refs[1].tag == "body");
-            if ground && has_background(&st) {
-                let kept = &mut without_background[depth - 1];
-                st = match kept {
-                    Some((from, bare)) if std::sync::Arc::ptr_eq(from, &st) => {
-                        std::sync::Arc::clone(bare)
-                    }
-                    _ => {
-                        let mut bare = (*st).clone();
-                        bare.background_color = None;
-                        bare.background_gradient = None;
-                        bare.background_image = None;
-                        let bare = std::sync::Arc::new(bare);
-                        *kept = Some((std::sync::Arc::clone(&st), std::sync::Arc::clone(&bare)));
-                        bare
-                    }
-                };
-            }
-            if st.background_color.is_some() {
-                block_background = st.background_color;
-            }
-            if st.column_count.is_some() || st.column_width.is_some() {
-                block_columns = Some(Box::new(MultiColumn::of(&st)));
-            }
-            if st.border_radius > 0.0 {
-                block_radius = st.border_radius;
-            }
-            if style_has_box(&st) {
-                box_style_rc = Some(st);
-                box_depth = Some(depth - 1);
-            }
-        }
-        let box_style: Option<Box<ComputedStyle>> =
-            box_style_rc.map(|st| Box::new((*st).clone())).or_else(|| {
-                let own = if run_shared.paper && block.tag == "body" {
-                    stripped_of_background(&block_style)
-                } else {
-                    std::sync::Arc::clone(match cell {
-                        Some(c) => &chain[c.row_depth - 1].1,
-                        None => &block_style,
-                    })
-                };
-                (block.tag != "hr" && row_spec.is_none() && style_has_box(&own))
-                    .then(|| Box::new((*own).clone()))
-            });
+        let BlockBox {
+            background: block_background,
+            columns: block_columns,
+            radius: block_radius,
+            style: box_style,
+            boxed,
+            depth: box_depth,
+            out_of_flow_depth,
+        } = block_box(
+            &BlockPath {
+                block: &block,
+                chain: &chain,
+                block_refs: &block_refs,
+                block_rows: &block_rows,
+                block_style: &block_style,
+                cell,
+                box_len,
+            },
+            run_shared.paper,
+            settings,
+            &mut without_background,
+            row_spec.is_some(),
+        );
         // 表を囲む箱の下の題は、箱の中で表の後ろに続くので、始めの側の余白と線を持たない。
         let bottom_caption = tag_role(&block.tag) == Some(TableRole::Caption)
             && block_style.caption_side == CaptionSide::Bottom;
@@ -641,7 +581,7 @@ pub(super) fn chapter_segments(
                 let table = block_refs
                     .iter()
                     .rposition(|e| tag_role(&e.tag) == Some(TableRole::Table));
-                if let Some(table) = table.filter(|&at| box_depth.is_some_and(|depth| at > depth)) {
+                if let Some(table) = table.filter(|&at| boxed.is_some_and(|depth| at > depth)) {
                     let side = usize::from(vertical);
                     let id = chain[table].0;
                     if row_table != Some(id) {
@@ -660,9 +600,6 @@ pub(super) fn chapter_segments(
             }
             other => other,
         };
-        // 箱の余白を持つ要素。`hr` の線の余白は、線の置き方が持つ。
-        let boxed = box_depth.or((block.tag == "hr").then(|| box_len.saturating_sub(1)));
-        let box_depth = box_depth.or((block.tag != "hr").then(|| box_len.saturating_sub(1)));
         let out_of_flow = || {
             out_of_flow_depth.as_ref().map(|(k, ancestors)| {
                 Box::new(OutOfFlow {
@@ -726,38 +663,13 @@ pub(super) fn chapter_segments(
         } else {
             (block_style.margin_top, block_style.margin_bottom)
         };
-        // Flex/grid membership: deepest ancestor (or the block
-        // itself, for anonymous text) with display:flex/grid.
-        let container_tag: Option<Box<ContainerTag>> = {
-            let mut found = None;
-            for depth in 1..=block_len {
-                let st = std::sync::Arc::clone(&chain[depth - 1].1);
-                if matches!(
-                    st.display,
-                    Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
-                ) {
-                    let key = container_key_for(chapter, &block_refs[..depth]);
-                    // `display: contents` の包みは項目にならず、その中の要素が項目になる。
-                    let item_depth = (depth..block_len)
-                        .find(|&k| chain[k].1.display != Display::Contents)
-                        .unwrap_or(block_len);
-                    let item = if item_depth < block_len {
-                        (*chain[item_depth].1).clone()
-                    } else {
-                        (*block_style).clone()
-                    };
-                    let new_item = block_len <= item_depth + 1
-                        || prev_container_key.as_deref() != Some(key.as_str());
-                    found = Some(Box::new(ContainerTag {
-                        key,
-                        container: (*st).clone(),
-                        item,
-                        new_item,
-                    }));
-                }
-            }
-            found
-        };
+        let container_tag = container_tag_of(
+            chapter,
+            &chain,
+            &block_refs,
+            &block_style,
+            prev_container_key.as_deref(),
+        );
         prev_container_key = container_tag.as_ref().map(|t| t.key.clone());
         // Element-level writing-mode differing from the book flow.
         // flex・grid の中の段落は入れ物が組むので、向きの違う箱にせず、行内の切り替えにする。
@@ -771,39 +683,20 @@ pub(super) fn chapter_segments(
         let line_margins = if in_row || container_tag.is_some() {
             (0.0, 0.0)
         } else {
-            // 紙の版面は、4 辺のそろった `body` の余白をページの余白にするので、足さない。
-            let page_margin = (run_shared.paper
-                && block_refs.get(1).is_some_and(|e| e.tag == "body")
-                && chain
-                    .get(1)
-                    .is_some_and(|(_, st)| even_margin(st).is_some()))
-            .then_some(1);
-            line_margins(
+            block_line_margins(
                 &chain,
+                &block_refs,
                 writing_override.unwrap_or(vertical),
                 line.length,
-                page_margin,
-                run_shared.paper,
                 boxed,
-                true,
-                chain.first().is_some_and(|(_, html)| {
-                    body_is_ground(
-                        block_refs.get(1).is_some_and(|e| e.tag == "body"),
-                        html,
-                        run_shared.paper || settings.background_color.is_some(),
-                    )
-                }),
+                run_shared.paper,
+                settings,
             )
         };
         // 本と向きの違う段落は、中の字をその段落の向きで整形する。行内の切り替えの扱いにすると、
         // 段落の字が 1 つのかたまりになって、折り返せない。
         let page_vertical = vertical;
         let vertical = writing_override.unwrap_or(vertical);
-        let mut flushed = 0usize;
-        // 段落の後ろに回す行内の箱の区間を除いた、この段落の区間の数。
-        let mut own_flushed = 0usize;
-        // 行内の箱の中身を組んでいる間は立てる。箱は別のブロックで、段落の字下げを持たない。
-        let detached = std::cell::Cell::new(false);
         // 区間の行を分けるときに使う指定の要素。セルの中はセルの要素、flex・grid の中は項目の
         // 要素、ほかは段落の要素。
         let breaker_style: &ComputedStyle = match (cell, container_tag.as_ref()) {
@@ -843,214 +736,46 @@ pub(super) fn chapter_segments(
         #[cfg(feature = "complex-scripts")]
         let dictionary_words = complex::DisplayWords::of(&block.inlines);
         let graphemes = graphemes::DisplayGraphemes::of(&block.inlines);
-        // 欄が狭くても、行頭の印は本文の最初の字から離さない。印の項目の数は、最初に書き出す
-        // 項目にだけ当てはまる。
-        let mut after_marker = (in_cell && marker_items > 0).then_some(marker_items);
-        let mut flush_text = |segments: &mut Vec<Segment>,
-                              items: &mut Vec<Item>,
-                              shaper: &mut Shaper,
-                              runs: &mut Vec<word_runs::WordRun>,
-                              vertical: bool| {
-            if let Some(after) = after_marker.filter(|_| !items.is_empty()) {
-                after_marker = None;
-                let after = after.min(items.len());
-                let next = items[after..]
-                    .iter_mut()
-                    .find(|item| !matches!(item, Item::Indent(_) | Item::Space(..)));
-                if let Some(glyph) = next.and_then(Item::first_glyph_mut) {
-                    glyph.joined = true;
-                }
-            }
-            if end_inset > 0.0 && items.iter().any(shows_something) {
-                items.insert(0, Item::EndInset(end_inset));
-                let end = match items.last() {
-                    Some(Item::Break(NO_BREAK_OFFSET)) => items.len() - 1,
-                    _ => items.len(),
-                };
-                items.insert(end, Item::EndInset(0.0));
-            }
-            if let Some(align) = cell_align.filter(|_| items.iter().any(shows_something)) {
-                items.insert(0, Item::AlignChange(align, false));
-                let end = match items.last() {
-                    Some(Item::Break(NO_BREAK_OFFSET)) => items.len() - 1,
-                    _ => items.len(),
-                };
-                items.insert(end, Item::AlignChange(TextAlign::Start, false));
-            }
-            if let Some(at) = blank_at {
-                for item in items.iter_mut() {
-                    item.for_each_glyph_mut(|glyph| {
-                        if !glyph.annotation {
-                            glyph.char_offset = at;
-                            glyph.char_len = 0;
-                        }
-                    });
-                }
-            }
-            word_joins::join_across_items(items, vertical);
-            word_runs::split_joined_words(shaper, items, runs, vertical);
-            // 先に引く形と比べるテストでは、語も先にすべて断片に割っておく。
-            #[cfg(test)]
-            if word_runs::eager_for_test() {
-                split_each_word(items, split_at_points);
-            }
-            runs.clear();
-            settle_ranges(items);
-            settle_ruby_hang(items);
-            // Indent/margin alone (e.g. before a floated image)
-            // must not consume a column.
-            let has_text = items.iter().any(|i| {
-                matches!(
-                    i,
-                    Item::Glyph(_)
-                        | Item::Ruby { .. }
-                        | Item::Tcy { .. }
-                        | Item::Sideways(..)
-                        | Item::VerticalRun(_)
-                        | Item::Warichu { .. }
-                        | Item::Math { .. }
-                        | Item::InlineImage { .. }
-                        | Item::CellEnd { .. }
-                        | Item::Rule { .. }
-                )
-            });
-            // In vertical text a no-break or ideographic space is an `Item::Space`, which has no
-            // glyph to make the line count: a block of only those gets a forced break instead.
-            if !has_text && blank_text_block && items.iter().any(|i| matches!(i, Item::Space(..))) {
-                if let Some(last) = items.len().checked_sub(1) {
-                    items.insert(last, Item::Break(NO_BREAK_OFFSET));
-                }
-            }
-            // A forced break (`<br/>`) before the block's closing break is a blank line of its own.
-            let meaningful = has_text
-                || items
-                    .split_last()
-                    .is_some_and(|(_, rest)| rest.iter().any(|i| matches!(i, Item::Break(_))));
-            if meaningful {
-                // 注記の下限は、指定のあるブロックと `Base` でしか使わない。
-                let wants_notes = (height_scale > 0.0 && block_style.line_height.is_some())
-                    || (settings.line_pitch.is_some()
-                        && settings.line_pitch_mode == LinePitchMode::Base);
-                let notes = if wants_notes {
-                    note_floor(items, vertical)
-                } else {
-                    0.0
-                };
-                // セルの中の塊の区間は行にまとめるので、区間の欄は行の要素の物にする。箱の木が入ったら外す。
-                let segment_style = match cell {
-                    Some(c) if in_cell => &chain[c.row_depth - 1].1,
-                    _ => &block_style,
-                };
-                // 紙の版面の行の高さはブロックが持つので、まとめる前に字へ持たせる。
-                // 行の要素と同じ指定の塊は、行の区間の高さで足りる。
-                // 箱の木が入ったら外す。
-                if in_cell
-                    && run_shared.paper
-                    && (block_style.line_height != segment_style.line_height
-                        || block_style.font_size != segment_style.font_size)
-                {
-                    keep_line_height(items, Some(BlockHeight::paper(&block_style)));
-                    shaper.line_heights_seen = true;
-                }
-                // 行分けが字下げを足すブロックの続きの区間にも、字下げの長さを渡す。
-                let detached = detached.get();
-                if !detached && own_flushed > 0 && continued && indent != 0.0 {
-                    items.insert(0, Item::Indent(indent));
-                }
-                // セルの中は、区間が欄の項目にまとまり、区切りの改行の後は段落の頭になる。
-                if !detached && own_flushed > 0 && in_cell {
-                    items.insert(0, Item::Continued);
-                }
-                segments.push(Segment::Text {
-                    inline_heights: {
-                        let seen = std::mem::take(&mut shaper.line_heights_seen);
-                        debug_assert!(seen || items.iter().all(no_line_height), "印の無い指定");
-                        seen
-                    },
-                    tall_images: tall_images.take(),
-                    items: std::mem::take(items),
-                    align: flow_align(&block_style, vertical),
-                    chapter,
-                    background: block_background,
-                    table_row: in_row,
-                    table_start: std::mem::take(&mut starts_table),
-                    clear: segment_style.clear,
-                    columns: if block_style.column_span_all {
-                        None
-                    } else {
-                        block_columns.clone()
-                    },
-                    hanging: line_margins.0,
-                    trailing: line_margins.1,
-                    block_before: if flushed == 0 {
-                        margin_before.clamp(0.0, 10_000.0)
-                    } else {
-                        0.0
-                    },
-                    block_after: margin_after.clamp(0.0, 10_000.0),
-                    heading: block.is_heading() && !in_cell,
-                    notes,
-                    height: if run_shared.paper {
-                        Some(BlockHeight::paper(segment_style))
-                    } else {
-                        segment_style
-                            .line_height
-                            .filter(|_| height_scale > 0.0)
-                            .map(|lh| {
-                                let font = segment_style.font_size;
-                                BlockHeight::new(lh, font, height_scale, notes)
-                            })
-                    },
-                    radius: block_radius,
-                    break_inside_avoid: segment_style.break_inside_avoid,
-                    break_after_avoid: segment_style.break_after_avoid,
-                    orphans: u8::try_from(segment_style.orphans).unwrap_or(u8::MAX),
-                    widows: u8::try_from(segment_style.widows).unwrap_or(u8::MAX),
-                    container: container_tag.clone().map(|mut tag| {
-                        if flushed > 0 {
-                            tag.new_item = false;
-                        }
-                        tag
-                    }),
-                    writing_override,
-                    box_style: box_style.clone(),
-                    break_style: {
-                        // `auto`・`scroll` の箱の中の折り返さない行は、紙の版面で折り返す。
-                        // 表の幅の決め方は変えない。
-                        let mut style = BreakStyle::of(&block_style);
-                        // 最初の整形行だけ。`::first-letter` と `initial-letter` の字は出さない。
-                        if block_style.edges.has(EdgeRules::HANG_FIRST)
-                            && !detached
-                            && own_flushed == 0
-                            && first_letter_style.is_none()
-                        {
-                            style.flags |= BreakStyle::HANG_FIRST;
-                        }
-                        if !detached && own_flushed > 0 && continued {
-                            style.flags |= BreakStyle::CONTINUED;
-                        }
-                        if !book.fixed_layout
-                            && !in_row
-                            && chain.iter().zip(&block_refs).any(|((_, st), elem)| {
-                                !matches!(elem.tag.as_str(), "html" | "body") && scrolls(st)
-                            })
-                        {
-                            style.flags &= !BreakStyle::NOWRAP;
-                        }
-                        style
-                    },
-                    first_line: first_line_style.clone().filter(|_| !in_cell),
-                    mark: out_of_flow()
-                        .map(|o| Box::new(SegmentMark::OutOfFlow(*o)))
-                        .or_else(|| {
-                            row_spec
-                                .clone()
-                                .map(|spec| Box::new(SegmentMark::TableRow(spec)))
-                        }),
-                });
-                flushed += 1;
-                own_flushed += usize::from(!detached);
-            }
+        let mut flush = BlockFlush {
+            at: FlushAt {
+                block: &block,
+                book,
+                chapter,
+                settings,
+                paper: run_shared.paper,
+                height_scale,
+                chain: &chain,
+                block_refs: &block_refs,
+                block_style: &block_style,
+                cell,
+                in_cell,
+                in_row,
+                end_inset,
+                cell_align,
+                blank_at,
+                blank_text_block,
+                block_background,
+                block_columns: &block_columns,
+                block_radius,
+                line_margins,
+                margin_before,
+                margin_after,
+                container_tag: &container_tag,
+                writing_override,
+                box_style: &box_style,
+                first_line_style: &first_line_style,
+                out_of_flow: &out_of_flow,
+                indent,
+                continued,
+                no_first_letter: first_letter_style.is_none(),
+                tall_images: &tall_images,
+                row_spec: &row_spec,
+            },
+            after_marker: (in_cell && marker_items > 0).then_some(marker_items),
+            flushed: 0,
+            own_flushed: 0,
+            detached: false,
+            starts_table,
         };
 
         // 前の段落の字を、この段落の生成した内容の前後の字にしない。
@@ -1312,7 +1037,7 @@ pub(super) fn chapter_segments(
                         }
                         parked = parked.saturating_sub(items.len());
                         in_box = box_target;
-                        detached.set(in_box.is_some());
+                        flush.detached = in_box.is_some();
                         tail = None;
                         vertical = in_box.map_or(block_vertical, |at| inline_boxes[at].vertical);
                     }
@@ -1331,10 +1056,10 @@ pub(super) fn chapter_segments(
                         ctx.elem,
                     );
                     if !(rule_style.display_none || rule_style.visibility_hidden) {
-                        flush_text(&mut segments, &mut items, shaper, &mut word_runs, vertical);
+                        flush.flush(&mut segments, &mut items, shaper, &mut word_runs, vertical);
                         items.extend(rule_item(&rule_style, settings, font_aliases, vertical));
                         items.push(Item::Break(NO_BREAK_OFFSET));
-                        flush_text(&mut segments, &mut items, shaper, &mut word_runs, vertical);
+                        flush.flush(&mut segments, &mut items, shaper, &mut word_runs, vertical);
                     }
                 }
                 continue;
@@ -3065,7 +2790,7 @@ pub(super) fn chapter_segments(
                             });
                             continue;
                         }
-                        flush_text(&mut segments, &mut items, shaper, &mut word_runs, vertical);
+                        flush.flush(&mut segments, &mut items, shaper, &mut word_runs, vertical);
                         segments.push(Segment::Image {
                             image: img,
                             chapter,
@@ -3237,7 +2962,7 @@ pub(super) fn chapter_segments(
         if let Some(at) = in_box {
             inline_boxes[at].swap(&mut items, &mut segments, &mut ws_carry);
         }
-        detached.set(false);
+        flush.detached = false;
         // ::after generated content.
         if has_after {
             if let Some(after) =
@@ -3299,7 +3024,7 @@ pub(super) fn chapter_segments(
                     .borrow_mut()
                     .push((chapter, lo, hi));
             }
-            flush_text(
+            flush.flush(
                 &mut deferred_caption,
                 &mut items,
                 shaper,
@@ -3307,7 +3032,7 @@ pub(super) fn chapter_segments(
                 vertical,
             );
         } else {
-            flush_text(&mut segments, &mut items, shaper, &mut word_runs, vertical);
+            flush.flush(&mut segments, &mut items, shaper, &mut word_runs, vertical);
         }
         if !inline_boxes.is_empty() {
             let mut boxed = Vec::new();
@@ -3315,8 +3040,8 @@ pub(super) fn chapter_segments(
                 let mut carry = whitespace::Carry::LINE_START;
                 inline_box.swap(&mut items, &mut segments, &mut carry);
                 items.push(Item::Break(NO_BREAK_OFFSET));
-                detached.set(true);
-                flush_text(
+                flush.detached = true;
+                flush.flush(
                     &mut segments,
                     &mut items,
                     shaper,
@@ -3372,4 +3097,526 @@ pub(super) fn chapter_segments(
         run.state.counter_names_left_out.set(true);
     }
     segments
+}
+
+/// 1 つのブロックの、根からの経路と、箱を決めるのに読む値。
+struct BlockPath<'a> {
+    block: &'a Block,
+    chain: &'a [(u32, Arc<ComputedStyle>)],
+    block_refs: &'a [&'a ElemRef],
+    block_rows: &'a [ElemId],
+    block_style: &'a Arc<ComputedStyle>,
+    cell: Option<CellPlace>,
+    /// 箱の飾りを取る深さ。セルの中の塊は行の要素まで。
+    box_len: usize,
+}
+
+/// ブロックの区間が持つ箱の指定。
+struct BlockBox {
+    background: Option<[u8; 4]>,
+    columns: Option<Box<MultiColumn>>,
+    radius: f32,
+    style: Option<Box<ComputedStyle>>,
+    /// 箱の余白を持つ要素の、経路の中の番号。
+    boxed: Option<usize>,
+    /// 箱の飾りを持つ要素の、経路の中の番号。
+    depth: Option<usize>,
+    /// 流れから外す要素の、経路の中の番号と祖先。
+    out_of_flow_depth: Option<(usize, Ancestors)>,
+}
+
+/// 経路から、ブロックの背景・枠・段組み・角の丸みと、箱を持つ要素を決める。
+fn block_box(
+    path: &BlockPath<'_>,
+    paper: bool,
+    settings: &LayoutSettings,
+    // 背景を外した `html` と `body` のスタイル（元のスタイルと組）。
+    without_background: &mut [Option<(Arc<ComputedStyle>, Arc<ComputedStyle>)>; 2],
+    // 表の行は、枠と背景を行の指定として持ち、区間の箱にはしない。
+    row: bool,
+) -> BlockBox {
+    let &BlockPath {
+        block,
+        chain,
+        block_refs,
+        block_rows,
+        block_style,
+        cell,
+        box_len,
+    } = path;
+    let block_len = block_refs.len();
+    // Background/border do not inherit in CSS, but a blockquote
+    // or note div paints behind its child paragraphs; take the
+    // nearest ancestor (including the block itself) that sets
+    // each one.
+    let mut block_background = None;
+    let mut block_columns = None;
+    let mut block_radius = 0.0f32;
+    let mut box_style_rc: Option<Arc<ComputedStyle>> = None;
+    let mut box_depth = None;
+    // セルの中の塊の区間は行にまとめるので、流れから外す印も行の要素までで決める。
+    let out_of_flow_depth = out_of_flow_at(
+        &chain[..box_len],
+        &block_refs[..box_len],
+        &block_rows[..box_len],
+        paper,
+    );
+    for depth in 1..=box_len {
+        if row {
+            break;
+        }
+        // A rule draws its own border and background as the line.
+        if block.tag == "hr" && depth == block_len {
+            break;
+        }
+        // 表の題は表の箱の外なので、表の枠と背景を題の後ろには塗らない。
+        if tag_role(&block_refs[depth - 1].tag) == Some(TableRole::Table)
+            && block_refs[depth..block_len]
+                .iter()
+                .any(|e| tag_role(&e.tag) == Some(TableRole::Caption))
+        {
+            continue;
+        }
+        let mut st = Arc::clone(&chain[depth - 1].1);
+        // 根の要素の背景はページの地なので、箱には塗らない。利用者が背景色を選んでいるときは、
+        // ページの地と同じに扱う `body` の背景も塗らない。
+        let ground = depth == 1
+            || (depth == 2
+                && (paper || settings.background_color.is_some())
+                && block_refs[1].tag == "body");
+        if ground && has_background(&st) {
+            let kept = &mut without_background[depth - 1];
+            st = match kept {
+                Some((from, bare)) if Arc::ptr_eq(from, &st) => Arc::clone(bare),
+                _ => {
+                    let mut bare = (*st).clone();
+                    bare.background_color = None;
+                    bare.background_gradient = None;
+                    bare.background_image = None;
+                    let bare = Arc::new(bare);
+                    *kept = Some((Arc::clone(&st), Arc::clone(&bare)));
+                    bare
+                }
+            };
+        }
+        if st.background_color.is_some() {
+            block_background = st.background_color;
+        }
+        if st.column_count.is_some() || st.column_width.is_some() {
+            block_columns = Some(Box::new(MultiColumn::of(&st)));
+        }
+        if st.border_radius > 0.0 {
+            block_radius = st.border_radius;
+        }
+        if style_has_box(&st) {
+            box_style_rc = Some(st);
+            box_depth = Some(depth - 1);
+        }
+    }
+    let box_style: Option<Box<ComputedStyle>> =
+        box_style_rc.map(|st| Box::new((*st).clone())).or_else(|| {
+            let own = if paper && block.tag == "body" {
+                stripped_of_background(block_style)
+            } else {
+                Arc::clone(match cell {
+                    Some(c) => &chain[c.row_depth - 1].1,
+                    None => block_style,
+                })
+            };
+            (block.tag != "hr" && !row && style_has_box(&own)).then(|| Box::new((*own).clone()))
+        });
+    // 箱の余白を持つ要素。`hr` の線の余白は、線の置き方が持つ。
+    let boxed = box_depth.or((block.tag == "hr").then(|| box_len.saturating_sub(1)));
+    let box_depth = box_depth.or((block.tag != "hr").then(|| box_len.saturating_sub(1)));
+    BlockBox {
+        background: block_background,
+        columns: block_columns,
+        radius: block_radius,
+        style: box_style,
+        boxed,
+        depth: box_depth,
+        out_of_flow_depth,
+    }
+}
+
+/// ブロックを項目に持つ flex・grid の入れ物。経路のいちばん深い物（名前の無い文字はブロック自身も）。
+fn container_tag_of(
+    chapter: usize,
+    chain: &[(u32, Arc<ComputedStyle>)],
+    block_refs: &[&ElemRef],
+    block_style: &Arc<ComputedStyle>,
+    prev_container_key: Option<&str>,
+) -> Option<Box<ContainerTag>> {
+    let block_len = block_refs.len();
+    let mut found = None;
+    for depth in 1..=block_len {
+        let st = Arc::clone(&chain[depth - 1].1);
+        if matches!(
+            st.display,
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+        ) {
+            let key = container_key_for(chapter, &block_refs[..depth]);
+            // `display: contents` の包みは項目にならず、その中の要素が項目になる。
+            let item_depth = (depth..block_len)
+                .find(|&k| chain[k].1.display != Display::Contents)
+                .unwrap_or(block_len);
+            let item = if item_depth < block_len {
+                (*chain[item_depth].1).clone()
+            } else {
+                (**block_style).clone()
+            };
+            let new_item = block_len <= item_depth + 1 || prev_container_key != Some(key.as_str());
+            found = Some(Box::new(ContainerTag {
+                key,
+                container: (*st).clone(),
+                item,
+                new_item,
+            }));
+        }
+    }
+    found
+}
+
+/// ブロックの行の前後に足す、祖先の余白と `padding`。
+fn block_line_margins(
+    chain: &[(u32, Arc<ComputedStyle>)],
+    block_refs: &[&ElemRef],
+    vertical: bool,
+    length: f32,
+    boxed: Option<usize>,
+    paper: bool,
+    settings: &LayoutSettings,
+) -> (f32, f32) {
+    // 紙の版面は、4 辺のそろった `body` の余白をページの余白にするので、足さない。
+    let page_margin = (paper
+        && block_refs.get(1).is_some_and(|e| e.tag == "body")
+        && chain
+            .get(1)
+            .is_some_and(|(_, st)| even_margin(st).is_some()))
+    .then_some(1);
+    line_margins(
+        chain,
+        vertical,
+        length,
+        page_margin,
+        paper,
+        boxed,
+        true,
+        chain.first().is_some_and(|(_, html)| {
+            body_is_ground(
+                block_refs.get(1).is_some_and(|e| e.tag == "body"),
+                html,
+                paper || settings.background_color.is_some(),
+            )
+        }),
+    )
+}
+
+/// 1 つのブロックの区間を閉じるときに読む値。
+#[derive(Clone, Copy)]
+struct FlushAt<'a> {
+    block: &'a Block,
+    book: &'a Book,
+    chapter: usize,
+    settings: &'a LayoutSettings,
+    paper: bool,
+    height_scale: f32,
+    chain: &'a [(u32, Arc<ComputedStyle>)],
+    block_refs: &'a [&'a ElemRef],
+    block_style: &'a Arc<ComputedStyle>,
+    cell: Option<CellPlace>,
+    in_cell: bool,
+    in_row: bool,
+    end_inset: f32,
+    cell_align: Option<TextAlign>,
+    blank_at: Option<u32>,
+    blank_text_block: bool,
+    block_background: Option<[u8; 4]>,
+    block_columns: &'a Option<Box<MultiColumn>>,
+    block_radius: f32,
+    line_margins: (f32, f32),
+    margin_before: f32,
+    margin_after: f32,
+    container_tag: &'a Option<Box<ContainerTag>>,
+    writing_override: Option<bool>,
+    box_style: &'a Option<Box<ComputedStyle>>,
+    first_line_style: &'a Option<Box<ComputedStyle>>,
+    out_of_flow: &'a dyn Fn() -> Option<Box<OutOfFlow>>,
+    indent: f32,
+    /// 行分けが字下げを足すブロックの、続きの区間にも字下げの長さを渡すか。
+    continued: bool,
+    no_first_letter: bool,
+    tall_images: &'a std::cell::Cell<bool>,
+    row_spec: &'a Option<Arc<RowSpec>>,
+}
+
+/// 1 つのブロックの項目を、区間にして書き出す。
+struct BlockFlush<'a> {
+    at: FlushAt<'a>,
+    /// 欄の中の行頭の印の項目の数。欄が狭くても、印は本文の最初の字から離さない。最初に書き出す
+    /// 項目にだけ当てはまる。
+    after_marker: Option<usize>,
+    /// このブロックから書き出した区間の数。
+    flushed: usize,
+    /// 段落の後ろに回す行内の箱の区間を除いた、この段落の区間の数。
+    own_flushed: usize,
+    /// 行内の箱の中身を組んでいる間は立てる。箱は別のブロックで、段落の字下げを持たない。
+    detached: bool,
+    /// 次に書き出す区間が、別の表の始まりか。
+    starts_table: bool,
+}
+
+impl BlockFlush<'_> {
+    /// `items` が中身を持てば、区間にして `segments` に足す。`items` と `runs` は空にする。
+    fn flush(
+        &mut self,
+        segments: &mut Vec<Segment>,
+        items: &mut Vec<Item>,
+        shaper: &mut Shaper,
+        runs: &mut Vec<word_runs::WordRun>,
+        vertical: bool,
+    ) {
+        let FlushAt {
+            block,
+            book,
+            chapter,
+            settings,
+            paper,
+            height_scale,
+            chain,
+            block_refs,
+            block_style,
+            cell,
+            in_cell,
+            in_row,
+            end_inset,
+            cell_align,
+            blank_at,
+            blank_text_block,
+            block_background,
+            block_columns,
+            block_radius,
+            line_margins,
+            margin_before,
+            margin_after,
+            container_tag,
+            writing_override,
+            box_style,
+            first_line_style,
+            out_of_flow,
+            indent,
+            continued,
+            no_first_letter,
+            tall_images,
+            row_spec,
+        } = self.at;
+        let Self {
+            after_marker,
+            flushed,
+            own_flushed,
+            detached,
+            starts_table,
+            ..
+        } = self;
+        let detached = *detached;
+        if let Some(after) = after_marker.filter(|_| !items.is_empty()) {
+            *after_marker = None;
+            let after = after.min(items.len());
+            let next = items[after..]
+                .iter_mut()
+                .find(|item| !matches!(item, Item::Indent(_) | Item::Space(..)));
+            if let Some(glyph) = next.and_then(Item::first_glyph_mut) {
+                glyph.joined = true;
+            }
+        }
+        if end_inset > 0.0 && items.iter().any(shows_something) {
+            items.insert(0, Item::EndInset(end_inset));
+            let end = match items.last() {
+                Some(Item::Break(NO_BREAK_OFFSET)) => items.len() - 1,
+                _ => items.len(),
+            };
+            items.insert(end, Item::EndInset(0.0));
+        }
+        if let Some(align) = cell_align.filter(|_| items.iter().any(shows_something)) {
+            items.insert(0, Item::AlignChange(align, false));
+            let end = match items.last() {
+                Some(Item::Break(NO_BREAK_OFFSET)) => items.len() - 1,
+                _ => items.len(),
+            };
+            items.insert(end, Item::AlignChange(TextAlign::Start, false));
+        }
+        if let Some(at) = blank_at {
+            for item in items.iter_mut() {
+                item.for_each_glyph_mut(|glyph| {
+                    if !glyph.annotation {
+                        glyph.char_offset = at;
+                        glyph.char_len = 0;
+                    }
+                });
+            }
+        }
+        word_joins::join_across_items(items, vertical);
+        word_runs::split_joined_words(shaper, items, runs, vertical);
+        // 先に引く形と比べるテストでは、語も先にすべて断片に割っておく。
+        #[cfg(test)]
+        if word_runs::eager_for_test() {
+            split_each_word(items, split_at_points);
+        }
+        runs.clear();
+        settle_ranges(items);
+        settle_ruby_hang(items);
+        // Indent/margin alone (e.g. before a floated image)
+        // must not consume a column.
+        let has_text = items.iter().any(|i| {
+            matches!(
+                i,
+                Item::Glyph(_)
+                    | Item::Ruby { .. }
+                    | Item::Tcy { .. }
+                    | Item::Sideways(..)
+                    | Item::VerticalRun(_)
+                    | Item::Warichu { .. }
+                    | Item::Math { .. }
+                    | Item::InlineImage { .. }
+                    | Item::CellEnd { .. }
+                    | Item::Rule { .. }
+            )
+        });
+        // In vertical text a no-break or ideographic space is an `Item::Space`, which has no
+        // glyph to make the line count: a block of only those gets a forced break instead.
+        if !has_text && blank_text_block && items.iter().any(|i| matches!(i, Item::Space(..))) {
+            if let Some(last) = items.len().checked_sub(1) {
+                items.insert(last, Item::Break(NO_BREAK_OFFSET));
+            }
+        }
+        // A forced break (`<br/>`) before the block's closing break is a blank line of its own.
+        let meaningful = has_text
+            || items
+                .split_last()
+                .is_some_and(|(_, rest)| rest.iter().any(|i| matches!(i, Item::Break(_))));
+        if meaningful {
+            // 注記の下限は、指定のあるブロックと `Base` でしか使わない。
+            let wants_notes = (height_scale > 0.0 && block_style.line_height.is_some())
+                || (settings.line_pitch.is_some()
+                    && settings.line_pitch_mode == LinePitchMode::Base);
+            let notes = if wants_notes {
+                note_floor(items, vertical)
+            } else {
+                0.0
+            };
+            // セルの中の塊の区間は行にまとめるので、区間の欄は行の要素の物にする。箱の木が入ったら外す。
+            let segment_style = match cell {
+                Some(c) if in_cell => &chain[c.row_depth - 1].1,
+                _ => block_style,
+            };
+            // 紙の版面の行の高さはブロックが持つので、まとめる前に字へ持たせる。
+            // 行の要素と同じ指定の塊は、行の区間の高さで足りる。
+            // 箱の木が入ったら外す。
+            if in_cell
+                && paper
+                && (block_style.line_height != segment_style.line_height
+                    || block_style.font_size != segment_style.font_size)
+            {
+                keep_line_height(items, Some(BlockHeight::paper(block_style)));
+                shaper.line_heights_seen = true;
+            }
+            // 行分けが字下げを足すブロックの続きの区間にも、字下げの長さを渡す。
+            if !detached && *own_flushed > 0 && continued && indent != 0.0 {
+                items.insert(0, Item::Indent(indent));
+            }
+            // セルの中は、区間が欄の項目にまとまり、区切りの改行の後は段落の頭になる。
+            if !detached && *own_flushed > 0 && in_cell {
+                items.insert(0, Item::Continued);
+            }
+            segments.push(Segment::Text {
+                inline_heights: {
+                    let seen = std::mem::take(&mut shaper.line_heights_seen);
+                    debug_assert!(seen || items.iter().all(no_line_height), "印の無い指定");
+                    seen
+                },
+                tall_images: tall_images.take(),
+                items: std::mem::take(items),
+                align: flow_align(block_style, vertical),
+                chapter,
+                background: block_background,
+                table_row: in_row,
+                table_start: std::mem::take(starts_table),
+                clear: segment_style.clear,
+                columns: if block_style.column_span_all {
+                    None
+                } else {
+                    block_columns.clone()
+                },
+                hanging: line_margins.0,
+                trailing: line_margins.1,
+                block_before: if *flushed == 0 {
+                    margin_before.clamp(0.0, 10_000.0)
+                } else {
+                    0.0
+                },
+                block_after: margin_after.clamp(0.0, 10_000.0),
+                heading: block.is_heading() && !in_cell,
+                notes,
+                height: if paper {
+                    Some(BlockHeight::paper(segment_style))
+                } else {
+                    segment_style
+                        .line_height
+                        .filter(|_| height_scale > 0.0)
+                        .map(|lh| {
+                            let font = segment_style.font_size;
+                            BlockHeight::new(lh, font, height_scale, notes)
+                        })
+                },
+                radius: block_radius,
+                break_inside_avoid: segment_style.break_inside_avoid,
+                break_after_avoid: segment_style.break_after_avoid,
+                orphans: u8::try_from(segment_style.orphans).unwrap_or(u8::MAX),
+                widows: u8::try_from(segment_style.widows).unwrap_or(u8::MAX),
+                container: container_tag.clone().map(|mut tag| {
+                    if *flushed > 0 {
+                        tag.new_item = false;
+                    }
+                    tag
+                }),
+                writing_override,
+                box_style: box_style.clone(),
+                break_style: {
+                    // `auto`・`scroll` の箱の中の折り返さない行は、紙の版面で折り返す。
+                    // 表の幅の決め方は変えない。
+                    let mut style = BreakStyle::of(block_style);
+                    // 最初の整形行だけ。`::first-letter` と `initial-letter` の字は出さない。
+                    if block_style.edges.has(EdgeRules::HANG_FIRST)
+                        && !detached
+                        && *own_flushed == 0
+                        && no_first_letter
+                    {
+                        style.flags |= BreakStyle::HANG_FIRST;
+                    }
+                    if !detached && *own_flushed > 0 && continued {
+                        style.flags |= BreakStyle::CONTINUED;
+                    }
+                    if !book.fixed_layout
+                        && !in_row
+                        && chain.iter().zip(block_refs).any(|((_, st), elem)| {
+                            !matches!(elem.tag.as_str(), "html" | "body") && scrolls(st)
+                        })
+                    {
+                        style.flags &= !BreakStyle::NOWRAP;
+                    }
+                    style
+                },
+                first_line: first_line_style.clone().filter(|_| !in_cell),
+                mark: out_of_flow()
+                    .map(|o| Box::new(SegmentMark::OutOfFlow(*o)))
+                    .or_else(|| {
+                        row_spec
+                            .clone()
+                            .map(|spec| Box::new(SegmentMark::TableRow(spec)))
+                    }),
+            });
+            *flushed += 1;
+            *own_flushed += usize::from(!detached);
+        }
+    }
 }
