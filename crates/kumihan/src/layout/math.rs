@@ -29,7 +29,7 @@ mod consts {
     pub(super) const MAX_INDENT: f32 = 8.0;
     /// 1 つの式が斜めの線と円に使う点の数の上限。超える線は矩形 1 つで描く。
     pub(super) const MAX_FORMULA_DOTS: usize = 4096;
-    /// 1 つの式の、伸ばす演算子の部品に使える字形の数の上限。行列や場合分けの括弧は数百で足りる。
+    /// 1 つの式の、伸ばす演算子の部品に使える字形の数の上限。試験の式で使うのは多くて 31 個。
     pub(super) const MAX_FORMULA_PIECES: usize = 4096;
 }
 
@@ -2036,7 +2036,6 @@ impl Typesetter<'_, '_> {
                 super::math_table::assemble(&built.parts, built.min_overlap, em)
                     .filter(|(parts, _)| parts.len() <= self.pieces)
             {
-                self.pieces -= parts.len();
                 let mut glyphs = Vec::with_capacity(parts.len());
                 let mut advance = 0.0_f32;
                 for (part, at) in parts {
@@ -2049,6 +2048,8 @@ impl Typesetter<'_, '_> {
                     let y = (length - at + bottom) * size - baseline;
                     glyphs.push((piece, y));
                 }
+                // 墨の取れない字体はここまで来ないので、置く部品だけを残りから引く。
+                self.pieces -= glyphs.len();
                 return Some(Tall {
                     glyphs,
                     advance,
@@ -3308,7 +3309,13 @@ impl Typesetter<'_, '_> {
         let mut shifts: Vec<(f32, f32)> = Vec::new();
         // `fences` は字形の番号の昇順。
         let mut next = fences.iter().peekable();
+        // 何番目の伸ばす字か。括弧は開きと閉じの順に並ぶので、2 つずつを対として扱う。
+        let mut fence = 0usize;
+        // 対の片方だけが伸びないように、残りが 2 つ分に満たない対には部品を使わせない。その間、
+        // 残りは `aside` に預かる。
+        let (mut hold, mut aside) = (false, 0usize);
         for (index, (g, x, y)) in bx.glyphs.drain(..).enumerate() {
+            self.pieces += std::mem::take(&mut aside);
             if track {
                 moved.push(assembled.len());
             }
@@ -3316,6 +3323,13 @@ impl Typesetter<'_, '_> {
                 assembled.push((g, x, y));
                 continue;
             };
+            if fence % 2 == 0 {
+                hold = fence + 1 < fences.len() && self.pieces < 2 * super::math_table::MAX_PARTS;
+            }
+            fence += 1;
+            if hold {
+                aside = std::mem::take(&mut self.pieces);
+            }
             let (mut ascent, mut descent) = (content_ascent, content_descent);
             if stretch.symmetric {
                 let half = (ascent - axis).max(descent + axis);
@@ -3355,7 +3369,7 @@ impl Typesetter<'_, '_> {
                 continue;
             };
             let count = ((height / (size * 0.85)).ceil() as usize).clamp(2, 24);
-            // 部品の残りが足りなければ、伸ばさない字を置く。
+            // 部品の字を持つ字で残りが足りなければ、伸ばさない字を置く。
             if count > self.pieces {
                 assembled.push((g, x, y));
                 continue;
@@ -3405,6 +3419,7 @@ impl Typesetter<'_, '_> {
                 self.pieces -= 1;
             }
         }
+        self.pieces += aside;
         if track {
             moved.push(assembled.len());
             self.shaper.break_scratch.moved = moved;
@@ -3734,9 +3749,20 @@ pub(super) fn math_item(
             bx.width = (bx.width + lspace + rspace).max(0.0);
         }
     }
+    // 組んだ部品は同じ位置の字形が続くので、本文をなめるのは最初の 1 つだけにする。
+    let mut covered: Option<((u32, u16), u16)> = None;
     for (glyph, x, _) in &mut bx.glyphs {
         *x = x.max(-size);
-        typesetter.body.cover(glyph);
+        let key = (glyph.char_offset, glyph.char_len);
+        match covered {
+            Some((last, len)) if last == key && !glyph.annotation => glyph.char_len = len,
+            _ => {
+                typesetter.body.cover(glyph);
+                if !glyph.annotation {
+                    covered = Some((key, glyph.char_len));
+                }
+            }
+        }
     }
     for rect in &mut bx.rects {
         rect.x = rect.x.max(-size);

@@ -2496,6 +2496,114 @@ fn every_part_of_a_stretched_fence_stands_for_the_same_character() {
     );
 }
 
+/// 試験の CFF の字体を本の `@font-face` として持つ本。
+fn book_with_cff_math(body: &str) -> Book {
+    const CFF: &[u8] = include_bytes!("../tests/fonts/HayateTestMathCff.otf");
+    let css = "@font-face { font-family: emb; src: url(f.otf) } math { font-family: emb }";
+    Inner {
+        css: css.to_string(),
+        css_files: vec![("OEBPS/c.css".to_string(), css.to_string())],
+        chapters: vec![crate::book::ChapterPart {
+            href: "OEBPS/c.xhtml".to_string(),
+            xhtml: format!("<html><body>{body}</body></html>"),
+            linear: true,
+            ..Default::default()
+        }],
+        fonts: [("OEBPS/f.otf".to_string(), std::sync::Arc::new(CFF.to_vec()))]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    }
+    .into_test_book()
+}
+
+/// 本の CFF の字体では表の組み立てを使わないので、使わない部品の数は残りから引かない。
+#[test]
+fn a_cff_font_of_the_book_does_not_spend_parts_it_does_not_place() {
+    let body = format!("<p>{}</p>", mathml(&tall_fences(200), true));
+    let pages = lay_as_published(book_with_cff_math(&body), None);
+    let (all, pointed) = fence_glyphs(&pages);
+    assert_eq!(pointed, 200);
+    assert!(all >= 200 * 10, "{all}");
+}
+
+/// 横に伸びる字は本の CFF の字体でも表の組み立てを使い、部品は同じ高さに並ぶ。
+#[test]
+fn a_cff_font_of_the_book_assembles_a_wide_arrow_on_one_line() {
+    let inner = mathml(
+        "<mover><mrow><mn>1</mn><mn>2</mn><mn>3</mn><mn>4</mn><mn>5</mn><mn>6</mn></mrow>\
+         <mo stretchy=\"true\">\u{2192}</mo></mover>",
+        false,
+    );
+    let pages = lay_as_published(book_with_cff_math(&format!("<p>{inner}</p>")), None);
+    let arrows: Vec<_> = glyphs(&pages)
+        .into_iter()
+        .filter(|g| g.source_char() == '\u{2192}')
+        .collect();
+    assert!(arrows.len() > 1, "{}", arrows.len());
+    assert!(
+        arrows.iter().all(|g| g.cell().y == arrows[0].cell().y),
+        "{arrows:?}"
+    );
+}
+
+/// 残りが尽きる所でも、括弧の対は 2 つとも伸ばすか、2 つとも部品を使わずに置く。
+#[test]
+fn a_pair_of_fences_is_stretched_or_left_together() {
+    let pair = "<mrow><mo stretchy=\"true\">(</mo><mspace height=\"8em\"/>\
+                <mo stretchy=\"true\">(</mo></mrow>";
+    // 式が分かれず縮まないように、ページを広くする。
+    // 尽きる所が対の境目にも中にも来るように、単独の括弧を前に置く場合も組む。
+    let solo = "<mrow><mo stretchy=\"true\">(</mo><mspace height=\"8em\"/></mrow>";
+    for (head, lone) in [("", 0), (solo, 1)] {
+        let inner = format!("{head}{}", pair.repeat(200));
+        let body = format!("<p>{}</p>", mathml(&inner, true));
+        let mut engine = Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        let family = engine
+            .load_user_font_bytes(SERIF)
+            .unwrap()
+            .families
+            .remove(0);
+        engine
+            .load_user_font_bytes(include_bytes!("../tests/fonts/HayateTestMathTable.ttf"))
+            .unwrap();
+        let settings = LayoutSettings {
+            font_family: family,
+            page_width: 20_000.0,
+            page_height: 600.0,
+            ..Default::default()
+        };
+        let body = format!("<style>math {{ font-family: HayateTestMathTable }}</style>{body}");
+        let pages = engine
+            .session(book(&body))
+            .unwrap()
+            .layout(&settings)
+            .unwrap()
+            .pages;
+        // 括弧ごとの字形の数。本文の字を指すのは最初の部品だけで、残りはその続き。
+        let mut fences: Vec<usize> = Vec::new();
+        for g in glyphs(&pages) {
+            if matches!(g.source_char(), 'x' | '+') {
+                continue;
+            }
+            match fences.last_mut() {
+                Some(count) if g.text_range().is_empty() => *count += 1,
+                _ => fences.push(1),
+            }
+        }
+        assert_eq!(fences.len(), 400 + lone);
+        let split: Vec<_> = fences[lone..]
+            .chunks(2)
+            .filter(|pair| (pair[0] > 1) != (pair[1] > 1))
+            .collect();
+        assert!(split.is_empty(), "{split:?}");
+        assert!(fences.iter().any(|&f| f > 1) && fences.contains(&1));
+    }
+}
+
 /// 本に入った CFF の字体の字形は量らないので、伸ばす括弧は表の無い字体と同じ道で、部品の字から
 /// 組む。版面からはみ出さず、1 つの字のままにする。
 #[test]

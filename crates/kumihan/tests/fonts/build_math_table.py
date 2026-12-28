@@ -9,7 +9,8 @@ larger versions and assemblies for "(", the radical and the sum sign; "bad"
 sets the constants outside the accepted ranges and has none of them; "pieces"
 has no MATH table and maps the three parts of a tall "(" to their code points,
 for fences built without a table; "cff" is "good" with CFF outlines and also the
-three parts of "(". An
+three parts of "(" and a horizontal assembly of
+the arrow. An
 existing file is never overwritten.
 """
 import os
@@ -138,6 +139,20 @@ if variant in ("good", "cff"):
         italicsCorrections={CHARS[ord("a")]: 100, "sum.1": 200},
         topAccentAttachments={CHARS[ord("x")]: 400, "hat": 200},
         mathKerns={CHARS[ord("a")]: {"TopRight": ([], [-50])}},
+        horizGlyphAssembly=(
+            {
+                "arrow": (
+                    [
+                        ("arrow", 0, 0, 200, 600),
+                        ("arrow", 1, 200, 200, 600),
+                        ("arrow", 0, 200, 0, 600),
+                    ],
+                    0,
+                )
+            }
+            if variant == "cff"
+            else {}
+        ),
         vertGlyphAssembly={
             paren: (
                 [

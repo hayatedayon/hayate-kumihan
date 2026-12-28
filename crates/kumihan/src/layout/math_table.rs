@@ -282,7 +282,7 @@ pub(super) struct Part {
 
 /// 版と部品の上限。
 const MAX_VARIANTS: u16 = 64;
-const MAX_PARTS: usize = 64;
+pub(super) const MAX_PARTS: usize = 64;
 /// 版と部品の寸法の上限（字の大きさに対する比）。
 const MAX_PIECE_EM: f32 = 16.0;
 
