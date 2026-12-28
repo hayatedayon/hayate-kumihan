@@ -8116,6 +8116,9 @@ struct RunState {
     table_over_slots: std::cell::Cell<bool>,
     /// 列の数の上限を超える行があった。
     table_over_columns: std::cell::Cell<bool>,
+    /// 表の下に置いた題の字の範囲（章と、章の中の字の位置）。書いた所より後ろに置くので、
+    /// ページの範囲に入れない。
+    bottom_captions: std::cell::RefCell<Vec<(usize, u32, u32)>>,
     /// 画像・リンク先の読み取りの失敗。
     reads: std::cell::RefCell<ReadNotes>,
     /// どの字体にも字形が無かった字。
@@ -8133,6 +8136,7 @@ impl RunState {
             base_left_out: Default::default(),
             table_over_slots: std::cell::Cell::new(false),
             table_over_columns: std::cell::Cell::new(false),
+            bottom_captions: std::cell::RefCell::default(),
             reads: std::cell::RefCell::default(),
             missing_chars: Default::default(),
         }
@@ -10466,6 +10470,23 @@ fn stripped_of_background(st: &std::sync::Arc<ComputedStyle>) -> std::sync::Arc<
     own.background_gradient = None;
     own.background_image = None;
     std::sync::Arc::new(own)
+}
+
+/// `items` の字の、章の中の位置の範囲。注釈の字は数えない。字が無ければ `None`。
+fn text_extent(items: &mut [Item]) -> Option<(u32, u32)> {
+    let mut extent: Option<(u32, u32)> = None;
+    for item in items {
+        item.for_each_glyph_mut(|glyph| {
+            if glyph.annotation {
+                return;
+            }
+            let start = glyph.char_offset;
+            let end = start + u32::from(glyph.char_len);
+            let (lo, hi) = extent.unwrap_or((start, end));
+            extent = Some((lo.min(start), hi.max(end)));
+        });
+    }
+    extent
 }
 
 // 塊を飛ばす条件や counter の順を変える時は、`generated.rs`（読み上げの木）も同じに変える。
@@ -13678,6 +13699,12 @@ fn chapter_segments(
                 .zip(&block_rows)
                 .find(|(elem, _)| elem.tag == "table")
                 .map(|(_, &id)| id);
+            if let Some((lo, hi)) = text_extent(&mut items) {
+                run.state
+                    .bottom_captions
+                    .borrow_mut()
+                    .push((chapter, lo, hi));
+            }
             flush_text(
                 &mut deferred_caption,
                 &mut items,
@@ -23578,7 +23605,11 @@ fn layout_chapters_inner(
     // 表の先頭と末尾へ移した行の字（`moved_text`）は、ページの範囲に入れない。入れると、先に書いた
     // `tfoot` を置いた後のページが前のページより前に始まる。
     // 範囲は行の集まりごとで重ならないので、章と始まりの順に並べて、字ごとに二分探索する。
-    paged.moved_text.sort_unstable();
+    // 下の題も同じく移した字。
+    paged
+        .moved_text
+        .append(&mut run.state.bottom_captions.borrow_mut());
+    paged.moved_text = disjoint_ranges(std::mem::take(&mut paged.moved_text));
     let mut previous_end: Option<(usize, usize)> = None;
     for (index, page) in paged.pages.iter_mut().enumerate() {
         set_char_range(
@@ -23725,6 +23756,30 @@ fn layout_chapters_inner(
 
 /// ページの字の範囲を、グリフの位置から求める。`previous_end` は章の前のページの終わりで、字の無い
 /// ページは、最初の画像の位置か、前のページの終わり（章の最初のページは 0）の空の範囲にする。
+/// 移した字の範囲を、章と始まりの順の、重ならない範囲にする。移した行の中の表の下の題は、
+/// 行の範囲の内にありながら外に置くので、行の範囲を題の前と後ろに分ける。
+fn disjoint_ranges(mut ranges: Vec<(usize, u32, u32)>) -> Vec<(usize, u32, u32)> {
+    ranges.sort_unstable_by_key(|&(chapter, lo, hi)| (chapter, lo, std::cmp::Reverse(hi)));
+    let mut apart: Vec<(usize, u32, u32)> = Vec::with_capacity(ranges.len());
+    for (chapter, lo, hi) in ranges {
+        match apart.last_mut() {
+            Some(last) if last.0 == chapter && lo < last.2 => {
+                let end = last.2;
+                last.2 = lo;
+                if last.1 == lo {
+                    apart.pop();
+                }
+                apart.push((chapter, lo, hi.min(end)));
+                if hi < end {
+                    apart.push((chapter, hi, end));
+                }
+            }
+            _ => apart.push((chapter, lo, hi)),
+        }
+    }
+    apart
+}
+
 fn set_char_range(
     page: &mut Page,
     index: usize,

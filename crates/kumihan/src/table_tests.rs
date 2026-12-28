@@ -1645,3 +1645,123 @@ fn white_png() -> Vec<u8> {
     chunk(&mut out, b"IEND", &[]);
     out
 }
+
+/// 余白や背景のある箱の中の表は、同じ箱の段落と同じ位置から始まる。
+#[test]
+fn a_table_in_a_list_quote_or_background_box_starts_where_a_paragraph_does() {
+    let css = "p { margin: 0; text-indent: 0 } table { border-spacing: 0 } td { padding: 0 } \
+               .b { background: #eee; padding: 20px } ul { list-style: none }";
+    for (open, close) in [
+        ("<ul><li>", "</li></ul>"),
+        ("<blockquote>", "</blockquote>"),
+        ("<div class=\"b\">", "</div>"),
+    ] {
+        for (dir, vertical) in [("ltr", false), ("rtl", false), ("ltr", true)] {
+            let css = format!("html {{ direction: {dir} }} {css}");
+            let at = |inner: &str| {
+                let body = format!("{open}{inner}{close}");
+                inline_pos(&page(&css, &body, vertical), 'x', vertical)
+            };
+            let para = at("<p>x</p>");
+            let table = at("<table><tr><td>x</td></tr></table>");
+            assert!(
+                (table - para).abs() < 0.5,
+                "{open} {dir} {vertical}: {table} {para}"
+            );
+        }
+    }
+}
+
+/// 右から左の欄の中の一覧は、既定の余白の分だけ、行の始まりの右から内側へ寄る。
+#[test]
+fn a_default_list_in_a_right_to_left_cell_is_indented_from_the_right() {
+    let at = |dir: &str, cell: &str| {
+        let css = format!("html {{ direction: {dir} }} p {{ margin: 0 }}");
+        let body = format!("<table style=\"width:100%\"><tr><td>{cell}</td></tr></table>");
+        inline_pos(&page(&css, &body, false), 'x', false)
+    };
+    let list = "<ul style=\"list-style:none\"><li>x</li></ul>";
+    assert!(at("ltr", list) > at("ltr", "<p>x</p>") + 5.0);
+    assert!(at("rtl", list) < at("rtl", "<p>x</p>") - 5.0);
+}
+
+/// 紙の版面のセルの画像は、段落の画像と同じく、宣言した大きさのまま置く。
+#[test]
+fn a_paper_cell_picture_is_not_shrunk() {
+    let size = |body: &str| {
+        let mut parts = BookParts {
+            chapters: vec![ChapterPart {
+                href: "OEBPS/c.xhtml".to_string(),
+                xhtml: format!("<html><body>{body}</body></html>"),
+                linear: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        parts
+            .images
+            .insert("OEBPS/p.png".to_string(), white_png().into());
+        let book = parts.into_book();
+        let settings = LayoutSettings {
+            page_width: 400.0,
+            page_height: 400.0,
+            margin: Some(0.0),
+            ..LayoutSettings::default()
+        };
+        let mut fs = crate::fonts::FontSystem::new();
+        let shared = crate::layout::RunShared::for_call(None, Default::default()).on_paper();
+        let pages = crate::layout::layout_chapter_of(
+            &mut fs,
+            &book,
+            0,
+            &settings,
+            &Default::default(),
+            false,
+            &shared,
+        )
+        .pages;
+        pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .find_map(|item| match item {
+                DisplayItem::Image(image) => Some((image.rect.width, image.rect.height)),
+                _ => None,
+            })
+            .expect("画像がある")
+    };
+    let img = "<img src=\"p.png\" style=\"width:100px;height:384px\"/>";
+    let plain = size(&format!("<p>{img}</p>"));
+    let cell = size(&format!("<table><tr><td>{img}</td></tr></table>"));
+    assert_eq!(cell, plain);
+}
+
+/// 題を下に置く表でも、移した足の行の字の位置は、その字のあるページを指す。
+#[test]
+fn a_position_in_a_moved_row_group_of_a_bottom_caption_table_is_on_its_page() {
+    for vertical in [false, true] {
+        let height = if vertical { 600.0 } else { 300.0 };
+        let caption = "<caption style=\"caption-side:bottom\">下の題</caption>";
+        let foot = row_group("tfoot", 3, "足の行");
+        let mut most = 0;
+        for rows in 1..24 {
+            let body = row_group("tbody", rows, "本体の行");
+            let pages = every_glyph_is_found_on_its_page(
+                &format!("<table>{caption}{foot}{body}</table><p>表の後の段落</p>"),
+                vertical,
+                height,
+            );
+            most = most.max(pages.len());
+            // 移した足の行の中の表にも下の題がある形。
+            let inner = "<table><caption style=\"caption-side:bottom\">内の題</caption>\
+                <tr><td>内の升</td></tr></table>";
+            every_glyph_is_found_on_its_page(
+                &format!(
+                    "<table>{caption}<tfoot><tr><td>前{inner}後</td></tr></tfoot>{body}</table>"
+                ),
+                vertical,
+                height,
+            );
+        }
+        assert!(most >= 2, "{most}");
+    }
+}

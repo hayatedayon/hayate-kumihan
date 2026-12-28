@@ -617,23 +617,9 @@ pub(super) fn order_row_groups(rows: &mut [TableRow]) -> impl Iterator<Item = (u
 
 /// `rows` の升の字の、章の中の位置の範囲。注釈の字は数えない。字が無ければ `None`。
 fn glyph_extent<'a>(rows: impl Iterator<Item = &'a mut TableRow>) -> Option<(u32, u32)> {
-    let mut extent: Option<(u32, u32)> = None;
-    for row in rows {
-        for cell in &mut row.cells {
-            for item in &mut cell.items {
-                item.for_each_glyph_mut(|glyph| {
-                    if glyph.annotation {
-                        return;
-                    }
-                    let start = glyph.char_offset;
-                    let end = start + u32::from(glyph.char_len);
-                    let (lo, hi) = extent.unwrap_or((start, end));
-                    extent = Some((lo.min(start), hi.max(end)));
-                });
-            }
-        }
-    }
-    extent
+    rows.flat_map(|row| &mut row.cells)
+        .filter_map(|cell| text_extent(&mut cell.items))
+        .reduce(|(lo, hi), (next_lo, next_hi)| (lo.min(next_lo), hi.max(next_hi)))
 }
 
 pub(super) struct TableRow {
