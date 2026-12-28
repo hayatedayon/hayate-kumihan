@@ -394,6 +394,8 @@ fn the_dictionary_versions_in_the_key_are_the_ones_in_the_lock_file() {
     let Ok(lock) = std::fs::read_to_string(lock) else {
         return;
     };
+    // 改行を CRLF に変えて取り出した作業ツリーでも読む。
+    let lock = lock.replace("\r\n", "\n");
     for (name, version) in crate::layout::complex::DICTIONARY_VERSIONS {
         assert!(
             lock.contains(&format!("name = \"{name}\"\nversion = \"{version}\"\n")),
