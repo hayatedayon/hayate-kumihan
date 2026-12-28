@@ -49,12 +49,13 @@ pub(crate) fn decode_image(
 /// 章の本文に書かれた `<svg>` を画像にする。[`image_handle`] の SVG と同じだが、`<svg>` の中の
 /// `<image>` は、`book_images` に載っている本の中のラスタ画像だけを引ける。
 pub(crate) fn decode_inline_svg(
-    markup: &[u8],
+    markup: impl Into<Arc<[u8]>>,
     svg_fonts: Option<&Arc<SvgFontDb>>,
     book_images: &SvgBookImages<'_>,
 ) -> Result<ImageHandle, Refused> {
-    let svg = open_svg(&markup.into(), markup.len(), svg_fonts, Some(book_images))?;
-    Ok(ImageHandle::svg(ImageId::of_bytes(markup), svg, None))
+    let markup = markup.into();
+    let svg = open_svg(&markup, markup.len(), svg_fonts, Some(book_images))?;
+    Ok(ImageHandle::svg(ImageId::of_bytes(&markup), svg, None))
 }
 
 /// 画像の画素（表紙のように、画素そのものを返す呼び出しのためのもの）。

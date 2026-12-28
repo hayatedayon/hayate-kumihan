@@ -3344,6 +3344,33 @@ impl StyleSheet {
         matched
     }
 
+    /// この要素そのものに当たる宣言が指定する性質。`properties`（8 個まで）の順のビットで返す。`font` の
+    /// まとめ書きは、字の大きさ・字体・太さ・斜体の指定に数える。
+    pub(crate) fn declared(
+        &self,
+        path: &[&ElemRef],
+        parent: &ComputedStyle,
+        ctx: &ResolveContext,
+        properties: &[&str],
+    ) -> u8 {
+        let matched = self.matching_declarations(path, parent, ctx, None);
+        properties
+            .iter()
+            .enumerate()
+            .filter(|(_, property)| {
+                matched.iter().any(|decl| {
+                    let name: &str = &decl.5;
+                    name == **property
+                        || (name == "font"
+                            && matches!(
+                                **property,
+                                "font-size" | "font-family" | "font-weight" | "font-style"
+                            ))
+                })
+            })
+            .fold(0, |bits, (i, _)| bits | (1 << i))
+    }
+
     /// この要素の宣言の値に `lh` が現れうるか。宣言の出どころは、既定と本と利用者のシートと、
     /// この要素と祖先の `style` 属性（変数を継ぐ）。
     fn may_use_lh(&self, path: &[&ElemRef]) -> bool {

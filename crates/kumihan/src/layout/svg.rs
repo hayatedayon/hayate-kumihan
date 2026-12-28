@@ -1363,32 +1363,44 @@ pub(super) fn svg_font_families(bytes: &[u8]) -> std::collections::HashSet<Strin
 /// Only then are the heavy bold/italic CJK collections loaded
 /// into the SVG font database.
 pub(super) fn svg_font_emphasis(bytes: &[u8]) -> (bool, bool) {
-    let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
-    let bold = [
-        "font-weight=\"bold\"",
-        "font-weight='bold'",
-        "font-weight:bold",
-        "font-weight: bold",
-        "font-weight=\"700\"",
-        "font-weight:700",
-        "font-weight: 700",
-        "font-weight=\"800\"",
-        "font-weight:800",
-        "font-weight=\"900\"",
-        "font-weight:900",
-    ]
-    .iter()
-    .any(|m| text.contains(m));
-    let italic = [
-        "font-style=\"italic\"",
-        "font-style='italic'",
-        "font-style:italic",
-        "font-style: italic",
-        "font-style=\"oblique\"",
-        "font-style:oblique",
-    ]
-    .iter()
-    .any(|m| text.contains(m));
+    const BOLD: [&[u8]; 11] = [
+        b"font-weight=\"bold\"",
+        b"font-weight='bold'",
+        b"font-weight:bold",
+        b"font-weight: bold",
+        b"font-weight=\"700\"",
+        b"font-weight:700",
+        b"font-weight: 700",
+        b"font-weight=\"800\"",
+        b"font-weight:800",
+        b"font-weight=\"900\"",
+        b"font-weight:900",
+    ];
+    const ITALIC: [&[u8]; 6] = [
+        b"font-style=\"italic\"",
+        b"font-style='italic'",
+        b"font-style:italic",
+        b"font-style: italic",
+        b"font-style=\"oblique\"",
+        b"font-style:oblique",
+    ];
+    // 字面の写しを作らず、1 度の走査で、`font-` の所だけを大文字と小文字を区別せずに比べる。
+    let (mut bold, mut italic) = (false, false);
+    for (at, _) in bytes
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| matches!(b, b'f' | b'F'))
+    {
+        let rest = &bytes[at..];
+        let starts = |needle: &&[u8]| {
+            rest.get(..needle.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(needle))
+        };
+        if starts(&&b"font-"[..]) {
+            bold = bold || BOLD.iter().any(starts);
+            italic = italic || ITALIC.iter().any(starts);
+        }
+    }
     (bold, italic)
 }
 
@@ -1399,6 +1411,11 @@ pub(super) struct SvgPreferred<'a> {
     pub(super) name: &'a str,
     /// 漢字を持つ家族か（持つなら、漢字の代わりの面を別に足さない）。
     pub(super) covers_cjk: bool,
+}
+
+/// 字体の家族の名前の、`svg` の字面に書く形。本の字体の内部の名前は、先頭の制御文字を除く。
+pub(super) fn written_family(name: &str) -> &str {
+    name.strip_prefix('\u{1}').unwrap_or(name)
 }
 
 /// Copy only the faces SVG `<text>` can actually select into a
@@ -1587,6 +1604,38 @@ pub(super) fn build_svg_font_db(
             Src::SharedFile(path, arc) => Dst::SharedFile(path.clone(), arc.clone()),
         };
         db.load_font_source(source);
+    }
+    // 本の字体の面は、字体の中の名前で読まれる。本文の字が引く内部の名前は先頭の制御文字を XML に
+    // 書けないので、それを除いた名前の面を足して、`svg` の字から引けるようにする。
+    let mut aliases = Vec::new();
+    for face in &infos {
+        let (Src::Binary(data), Some((name, _))) = (&face.source, face.families.first()) else {
+            continue;
+        };
+        if !crate::fonts::is_book_face(face) || !own.iter().any(|alias| alias.actual == *name) {
+            continue;
+        }
+        let loaded = db.faces().find(|loaded| {
+            loaded.index == face.index
+                && matches!(&loaded.source, Dst::Binary(other)
+                    if std::ptr::addr_eq(Arc::as_ptr(other), Arc::as_ptr(data)))
+        });
+        if let Some(loaded) = loaded {
+            let mut info = loaded.clone();
+            let language = info.families.first().map(|(_, language)| *language);
+            let Some(language) = language else { continue };
+            info.families = vec![(written_family(name).to_string(), language)];
+            info.weight = resvg::usvg::fontdb::Weight(face.weight.0);
+            info.style = match face.style {
+                fontdb::Style::Normal => resvg::usvg::fontdb::Style::Normal,
+                fontdb::Style::Italic => resvg::usvg::fontdb::Style::Italic,
+                fontdb::Style::Oblique => resvg::usvg::fontdb::Style::Oblique,
+            };
+            aliases.push(info);
+        }
+    }
+    for info in aliases {
+        db.push_face_info(info);
     }
     type Setter = fn(&mut resvg::usvg::fontdb::Database, String);
     let setters: [Setter; 5] = [

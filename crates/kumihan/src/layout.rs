@@ -6947,6 +6947,8 @@ struct ImageCache<'a> {
     opened: Vec<(crate::ImageId, Vec<SvgPicture>)>,
     /// 本文の `svg` の中の字から作った代わりの文。鍵は `found` と同じ。
     names: HashMap<String, String>,
+    /// 本文の `svg` の字面が使うもの。鍵は字面の値。
+    svg_uses: HashMap<u64, SvgUses>,
     reads: &'a std::cell::RefCell<ReadNotes>,
     shared: &'a RunShared,
 }
@@ -6958,6 +6960,7 @@ impl<'a> ImageCache<'a> {
             #[cfg(feature = "svg")]
             opened: Vec::new(),
             names: HashMap::new(),
+            svg_uses: HashMap::new(),
             reads,
             shared,
         }
@@ -8341,9 +8344,10 @@ fn svg_root_tag(markup: &str) -> &str {
 /// 根の `svg` のタグに `viewBox`・`width`・`height` のどれも無いか。名前は、絵を解く側と同じく
 /// 大文字と小文字を区別する。
 fn svg_has_no_size(markup: &str) -> bool {
+    let tag = svg_root_tag(markup);
     ["viewBox", "width", "height"]
         .iter()
-        .all(|name| svg_root_attr(svg_root_tag(markup), name).is_none())
+        .all(|name| svg_root_attr(tag, name).is_none())
 }
 
 /// 根のタグの、値のある最初の `name` の属性。値は、実体参照を戻さない元の字。
@@ -8371,6 +8375,50 @@ fn svg_percent_width(markup: &str) -> Option<f32> {
         .map(|(number, _)| number / 100.0)
 }
 
+/// 本文に直接書いた `svg` の根の属性のうち、CSS の同じ名前の性質があるもの。順に、色・字の大きさ・
+/// 字体・太さ・斜体・字間。
+const SVG_ROOT_PROPERTIES: [&str; 6] = [
+    "color",
+    "font-size",
+    "font-family",
+    "font-weight",
+    "font-style",
+    "letter-spacing",
+];
+const SVG_COLOR: u8 = 1;
+const SVG_FONT_SIZE: u8 = 2;
+const SVG_FAMILY: u8 = 4;
+const SVG_WEIGHT: u8 = 8;
+const SVG_STYLE: u8 = 16;
+const SVG_SPACING: u8 = 32;
+
+/// 本文の `svg` の字面が使うもの。同じ字面は 1 度だけ調べる。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SvgUses {
+    /// `currentColor` を使う。
+    color: bool,
+    /// 字（`<text`）を持つ。
+    text: bool,
+    /// 根のタグに属性のある [`SVG_ROOT_PROPERTIES`]。
+    root: u8,
+}
+
+impl SvgUses {
+    fn of(markup: &str) -> Self {
+        let tag = svg_root_tag(markup);
+        let root = SVG_ROOT_PROPERTIES
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| svg_root_attr(tag, name).is_some())
+            .fold(0, |bits, (i, _)| bits | (1 << i));
+        SvgUses {
+            color: contains_ignore_case(markup.as_bytes(), b"currentcolor"),
+            text: markup.contains("<text"),
+            root,
+        }
+    }
+}
+
 /// 本文に直接書いた `svg` が、本文の要素から継ぐ値。
 #[derive(Clone, Copy)]
 struct SvgContext<'a> {
@@ -8378,25 +8426,82 @@ struct SvgContext<'a> {
     font: f32,
     /// 章を解く文脈（`rem` と、大きさの語の基準）。
     resolve: &'a ResolveContext<'a>,
+    /// 要素の字の色（`currentColor` の元）。
+    color: [u8; 4],
+    /// 本文の字が選ぶ家族の名前。欧文の字体があれば先。
+    families: &'a [String],
+    /// 要素の字の太さ・斜体・字間。
+    weight: u16,
+    italic: bool,
+    letter_spacing: f32,
+    /// CSS が `svg` の要素そのものに指定した性質。根の属性より勝たせる。
+    declared: u8,
 }
 
-/// 本文に直接書いた `svg` を、本文の字を継いで解けるように書き直す。
+/// `bytes` に `needle`（小文字の ASCII）があるか（大文字と小文字を区別しない）。
+fn contains_ignore_case(bytes: &[u8], needle: &[u8]) -> bool {
+    // 先頭の字だけを先に探す。
+    let (first, upper) = (needle[0], needle[0].to_ascii_uppercase());
+    bytes
+        .iter()
+        .enumerate()
+        .filter(|&(_, &b)| b == first || b == upper)
+        .any(|(at, _)| {
+            bytes[at..]
+                .get(..needle.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(needle))
+        })
+}
+
+/// 字体の名前を、引用符で囲んだ並びにする。引用符の中に書けない名前と、XML で使えない字を持つ名前、
+/// 長すぎる名前は落とす。`quote` は、属性の中の引用符の書き方。
+fn svg_family_list(families: &[String], quote: &str) -> String {
+    const MAX_NAME_BYTES: usize = 256;
+    let mut list = String::new();
+    for name in families
+        .iter()
+        .filter(|name| {
+            name.len() <= MAX_NAME_BYTES
+                && !name.chars().any(|c| {
+                    matches!(c, '\'' | '\\' | '\u{fffe}' | '\u{ffff}')
+                        || (c < ' ' && !matches!(c, '\t' | '\n' | '\r'))
+                })
+        })
+        .take(MAX_FAMILY_CANDIDATES + 1)
+    {
+        if !list.is_empty() {
+            list.push_str(", ");
+        }
+        list.push_str(quote);
+        // 属性の値の中の `&`・`<`・`"` は、実体参照にする。
+        for c in name.chars() {
+            match c {
+                '&' => list.push_str("&amp;"),
+                '<' => list.push_str("&lt;"),
+                '"' => list.push_str("&quot;"),
+                c => list.push(c),
+            }
+        }
+        list.push_str(quote);
+    }
+    list
+}
+
+/// 本文に直接書いた `svg` を、本文の字を継いで解けるように書き直す。直すものが無ければ `None`。
 ///
-/// ブラウザでは、本文の `svg` は CSS で字の大きさを要素から継ぐ。絵を解く側（usvg）は本文を
+/// ブラウザでは、本文の `svg` は CSS で字の大きさ・色・字体を要素から継ぐ。絵を解く側（usvg）は本文を
 /// 知らないので、根に指定の無いものを根の属性として足す。字の大きさは、指定が無ければいつも足す。
 /// 根の `font-size` が `em`・`%`・`larger` のように相手のある大きさなら、要素の字を親として CSS と
-/// 同じ決まりで px に直す。`style` に字の大きさがあるときは、CSS が解いた値を後ろに足して勝たせる。usvg は `rem` を読まないので、根の
-/// `width`・`height` の `em`・`ex`・`rem` も px に直す（中の図形の `rem` は直さない）。直すものが
-/// 無ければ借りる。
-fn sized_svg<'a>(markup: &'a str, cx: SvgContext<'_>) -> Cow<'a, str> {
+/// 同じ決まりで px に直す。usvg は `rem` を読まないので、根の `width`・`height` の `em`・`ex`・`rem` も
+/// px に直す（中の図形の `rem` は直さない）。色は `currentColor` を使う絵に、字体・太さ・斜体・字間は
+/// 字を持つ絵に足す。根の属性がある性質を CSS が `svg` に指定しているときと、`style` に字の大きさが
+/// あるときは、CSS が解いた値を `style` の後ろに足して勝たせる。
+fn sized_svg(markup: &str, uses: SvgUses, cx: SvgContext<'_>) -> Option<Arc<[u8]>> {
     let tag = svg_root_tag(markup);
-    let Some(name_end) = tag
+    let name_end = tag
         .strip_prefix('<')
         .and_then(|t| t.find(|c: char| c.is_ascii_whitespace() || c == '/'))
-        .map(|at| at + 1)
-    else {
-        return Cow::Borrowed(markup);
-    };
+        .map(|at| at + 1)?;
     // 値の場所は、`markup` の中の位置で持つ。
     let span = |value: &str| {
         let at = value.as_ptr() as usize - markup.as_ptr() as usize;
@@ -8404,6 +8509,11 @@ fn sized_svg<'a>(markup: &'a str, cx: SvgContext<'_>) -> Cow<'a, str> {
     };
     let style = svg_root_attr(tag, "style");
     let styled_size = style.is_some_and(|v| v.contains("font-size") || v.contains("font:"));
+    // `style` の値を囲む引用符が `'` なら、中の名前の引用符は実体参照にする。
+    let quote = match style {
+        Some(v) if markup.as_bytes()[span(v).start - 1] == b'\'' => "&quot;",
+        _ => "'",
+    };
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     let relative = |value: &str, parent: f32| {
         let (number, unit) = svg_length(value)?;
@@ -8419,9 +8529,12 @@ fn sized_svg<'a>(markup: &'a str, cx: SvgContext<'_>) -> Cow<'a, str> {
     // 根の字の大きさ。根の `width`・`height` の `em` はこれで解く。
     let mut own = cx.font;
     let mut added = String::new();
-    if let Some(value) = style.filter(|_| styled_size) {
-        let end = span(value).end;
-        edits.push((end..end, format!(";font-size:{}px", cx.font)));
+    // `style` の後ろに足す宣言。
+    let mut css = String::new();
+    let declared = |property: u8| uses.root & cx.declared & property != 0;
+    let missing = |property: u8| uses.root & property == 0;
+    if styled_size || declared(SVG_FONT_SIZE) {
+        css.push_str(&format!(";font-size:{}px", cx.font));
     } else if let Some(value) = svg_root_attr(tag, "font-size") {
         match svg_length(value) {
             // 絶対の長さは絵の側の単位なので、書き直さない（`pt` は usvg と同じ 96 dpi）。
@@ -8454,23 +8567,96 @@ fn sized_svg<'a>(markup: &'a str, cx: SvgContext<'_>) -> Cow<'a, str> {
             edits.push((span(value), px.to_string()));
         }
     }
+    // 根に属性が無ければ属性として、あって CSS の指定があれば `style` の宣言として足す。
+    let mut inherit = |property: u8, name: &str, attr: String, value: String| {
+        if missing(property) {
+            if !attr.is_empty() {
+                added.push_str(&format!(" {name}=\"{attr}\""));
+            }
+        } else if declared(property) {
+            css.push_str(&format!(";{name}:{value}"));
+        }
+    };
+    if uses.color {
+        let [r, g, b, a] = cx.color;
+        let color = if a == 0xff {
+            format!("#{r:02x}{g:02x}{b:02x}")
+        } else {
+            format!("rgba({r},{g},{b},{})", f32::from(a) / 255.0)
+        };
+        inherit(SVG_COLOR, "color", color.clone(), color);
+    }
+    if uses.text {
+        let list = svg_family_list(cx.families, "'");
+        if !list.is_empty() {
+            inherit(
+                SVG_FAMILY,
+                "font-family",
+                list,
+                svg_family_list(cx.families, quote),
+            );
+        }
+        // 初めの値は、属性としては足さない。
+        let unless = |initial: bool, value: &str| match initial {
+            true => String::new(),
+            false => value.to_string(),
+        };
+        let weight = cx.weight.to_string();
+        inherit(
+            SVG_WEIGHT,
+            "font-weight",
+            unless(cx.weight == 400, &weight),
+            weight,
+        );
+        let slant = if cx.italic { "italic" } else { "normal" };
+        inherit(
+            SVG_STYLE,
+            "font-style",
+            unless(!cx.italic, slant),
+            slant.into(),
+        );
+        let spacing = cx.letter_spacing.to_string();
+        inherit(
+            SVG_SPACING,
+            "letter-spacing",
+            unless(cx.letter_spacing == 0.0, &spacing),
+            format!("{spacing}px"),
+        );
+    }
+    if !css.is_empty() {
+        match style {
+            Some(value) => {
+                let end = span(value).end;
+                edits.push((end..end, css));
+            }
+            None => added.push_str(&format!(" style=\"{}\"", &css[1..])),
+        }
+    }
     if !added.is_empty() {
         edits.push((name_end..name_end, added));
     }
     if edits.is_empty() {
-        return Cow::Borrowed(markup);
+        return None;
     }
     edits.sort_by_key(|(range, _)| range.start);
-    let grown: usize = edits.iter().map(|(_, text)| text.len()).sum();
-    let mut out = String::with_capacity(markup.len() + grown);
+    let length = markup.len() + edits.iter().map(|(_, text)| text.len()).sum::<usize>()
+        - edits.iter().map(|(range, _)| range.len()).sum::<usize>();
+    // 長さの分かる反復から 1 度で確保して、そこへ写す。
+    let mut out: Arc<[u8]> = std::iter::repeat_n(0, length).collect();
+    let mut to = Arc::get_mut(&mut out)?;
     let mut at = 0;
-    for (range, text) in edits {
-        out.push_str(&markup[at..range.start]);
-        out.push_str(&text);
+    let mut copy = |part: &str| {
+        let (head, tail) = std::mem::take(&mut to).split_at_mut(part.len());
+        head.copy_from_slice(part.as_bytes());
+        to = tail;
+    };
+    for (range, text) in &edits {
+        copy(&markup[at..range.start]);
+        copy(text);
         at = range.end;
     }
-    out.push_str(&markup[at..]);
-    Cow::Owned(out)
+    copy(&markup[at..]);
+    Some(out)
 }
 
 /// The size an `<img>` takes when it sits in the line of text, or `None` when it keeps its own
@@ -8909,7 +9095,7 @@ fn even_margin(style: &ComputedStyle) -> Option<f32> {
 }
 
 /// 行の向きの余白で、ページの地として扱う `body` か。2 番目の要素が `body` で、`html` に背景が無いか
-/// （[`page_ground`] が `body` の背景をページに広げる）、紙の版面か利用者の背景色がある（箱を作る所が
+/// （[`page_ground`] が `body` の背景色をページに広げる）、紙の版面か利用者の背景色がある（箱を作る所が
 /// `body` の背景を塗らない）。
 fn body_is_ground(body: bool, html: &ComputedStyle, paper_or_user_ground: bool) -> bool {
     body && (paper_or_user_ground || !has_background(html))
@@ -11508,8 +11694,16 @@ fn chapter_segments(
                         None => (src, outside),
                     };
                     let chapter_href = book.chapter(chapter).map(|c| c.href()).unwrap_or_default();
-                    // 本文の `svg` は要素の字を継ぐので、覚えの鍵は元の字と継ぐ値で作る。
+                    // 本文の `svg` は要素の字を継ぐので、覚えの鍵は元の字と、そのうち絵が使う値で作る。
                     let inherited = is_svg_markup.then(|| {
+                        use std::hash::{Hash, Hasher};
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        src.hash(&mut hasher);
+                        let source = hasher.finish();
+                        let uses = *image_cache
+                            .svg_uses
+                            .entry(source)
+                            .or_insert_with(|| SvgUses::of(src));
                         let style = resolve_cached(
                             &mut style_cache,
                             elems,
@@ -11518,7 +11712,57 @@ fn chapter_segments(
                             &root_default,
                             ctx.elem,
                         );
-                        style.font_size
+                        // 根に属性のある性質だけ、CSS が `svg` の要素に指定したかを調べる。
+                        let declared = match elems.parent(ctx.elem) {
+                            Some(parent) if uses.root != 0 => {
+                                let parent = resolve_cached(
+                                    &mut style_cache,
+                                    elems,
+                                    css,
+                                    resolve_ctx,
+                                    &root_default,
+                                    parent,
+                                );
+                                css.declared(
+                                    &elems.chain(ctx.elem).refs(),
+                                    &parent,
+                                    resolve_ctx,
+                                    &SVG_ROOT_PROPERTIES,
+                                )
+                            }
+                            _ => 0,
+                        };
+                        // 字の色は、字と同じ決まり（利用者の色が勝つ条件も）。
+                        let color = match settings.text_color {
+                            Some(theme) if settings.override_css_color || !style.color_set => {
+                                theme.to_array()
+                            }
+                            _ => style.color,
+                        };
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        // 中の `<image>` の参照は章の場所が基準なので、章の名前もキーに入れる。
+                        chapter_href.hash(&mut hasher);
+                        source.hash(&mut hasher);
+                        style.font_size.to_bits().hash(&mut hasher);
+                        resolve_ctx.rem_font_size.to_bits().hash(&mut hasher);
+                        declared.hash(&mut hasher);
+                        if uses.color {
+                            color.hash(&mut hasher);
+                        }
+                        if uses.text {
+                            // 字の家族と太さを決めるもの。
+                            style.font_family.hash(&mut hasher);
+                            style.user_font_family.hash(&mut hasher);
+                            style.font_weight.hash(&mut hasher);
+                            style.italic.hash(&mut hasher);
+                            style.letter_spacing.to_bits().hash(&mut hasher);
+                            for (axis, value) in &style.font_variation_settings {
+                                axis.hash(&mut hasher);
+                                value.to_bits().hash(&mut hasher);
+                            }
+                        }
+                        let key = format!("inline-svg:{:x}", hasher.finish());
+                        (key, style, color, uses, declared)
                     });
                     let from_image = !resolve_cached(
                         &mut style_cache,
@@ -11530,17 +11774,8 @@ fn chapter_segments(
                     )
                     .images
                     .as_stored();
-                    let cache_key = if is_svg_markup {
-                        use std::hash::{Hash, Hasher};
-                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                        // 中の `<image>` の参照は章の場所が基準なので、章の名前もキーに入れる。
-                        chapter_href.hash(&mut hasher);
-                        src.hash(&mut hasher);
-                        if let Some(font) = inherited {
-                            font.to_bits().hash(&mut hasher);
-                            resolve_ctx.rem_font_size.to_bits().hash(&mut hasher);
-                        }
-                        format!("inline-svg:{:x}", hasher.finish())
+                    let cache_key = if let Some((key, ..)) = &inherited {
+                        key.clone()
                     } else if outside {
                         // 同じ文字列の本の中の名前と、覚えを分ける。
                         format!("\u{1}{from_image}{src}")
@@ -11550,23 +11785,51 @@ fn chapter_segments(
                         format!("\0{src}")
                     };
                     if !image_cache.found.contains_key(&cache_key) {
-                        let written = inherited.map(|font| {
-                            sized_svg(
-                                src,
-                                SvgContext {
-                                    font,
-                                    resolve: resolve_ctx,
-                                },
-                            )
-                        });
-                        let src: &str = written.as_deref().unwrap_or(src);
+                        // 字を持つ絵に足した家族の名前と、太さ・斜体。面を写すのに使う。
+                        let mut svg_families = Vec::new();
+                        let mut emphasis = (false, false);
+                        let written =
+                            inherited
+                                .as_ref()
+                                .and_then(|(_, style, color, uses, declared)| {
+                                    let run_style = uses.text.then(|| {
+                                        RunStyle::from_computed(style, settings, font_aliases)
+                                    });
+                                    let shape = run_style.as_ref().map(|run| &run.shape);
+                                    let families = shape
+                                        .map(|shape| shaper.svg_family_names(shape))
+                                        .unwrap_or_default();
+                                    let (weight, italic, letter_spacing) = shape
+                                        .map_or((400, false, 0.0), |shape| {
+                                            (shape.weight, shape.italic, shape.letter_spacing)
+                                        });
+                                    emphasis = (weight >= 600, italic);
+                                    let written = sized_svg(
+                                        src,
+                                        *uses,
+                                        SvgContext {
+                                            font: style.font_size,
+                                            resolve: resolve_ctx,
+                                            color: *color,
+                                            families: &families,
+                                            weight,
+                                            italic,
+                                            letter_spacing,
+                                            declared: *declared,
+                                        },
+                                    );
+                                    if written.is_some() {
+                                        svg_families = families;
+                                    }
+                                    written
+                                });
                         let stored = if is_svg_markup {
                             None
                         } else {
                             image_cache.bytes_or_note(book, src, outside)
                         };
                         let bytes: Option<&[u8]> = if is_svg_markup {
-                            Some(src.as_bytes())
+                            Some(written.as_deref().unwrap_or(src.as_bytes()))
                         } else {
                             stored.as_deref()
                         };
@@ -11576,12 +11839,17 @@ fn chapter_segments(
                         let decoded = bytes.map(|b| {
                             if cfg!(feature = "svg") && svg_has_text(b) {
                                 let mut families = svg_font_families(b);
+                                // 足した名前は、実体参照を戻さない字面からは読まない。
+                                families.extend(
+                                    svg_families.iter().map(|name| name.to_ascii_lowercase()),
+                                );
                                 families.extend(svg_setting_families(
                                     &settings.font_family,
                                     shaper.svg_serif(),
                                     shaper.chose_generic(crate::GenericFamily::Fantasy),
                                 ));
                                 let (bold, italic) = svg_font_emphasis(b);
+                                let (bold, italic) = (bold || emphasis.0, italic || emphasis.1);
                                 let known = svg_fonts
                                     .as_ref()
                                     .map(|(_, known, kb, ki)| {
@@ -11620,8 +11888,9 @@ fn chapter_segments(
                             if is_svg_markup {
                                 // SVG の中の画像を引く関数は `Send` と `Sync` が要るので、控えは Mutex に取る。
                                 let reads = std::sync::Mutex::new(ReadNotes::default());
+                                let markup: Arc<[u8]> = written.clone().unwrap_or_else(|| b.into());
                                 let handle = decode_inline_svg(
-                                    b,
+                                    markup,
                                     fonts,
                                     &SvgBookImages {
                                         images: &|name| {
@@ -11657,7 +11926,7 @@ fn chapter_segments(
                             if let Some(handle) = &decoded {
                                 let reads = std::sync::Mutex::new(ReadNotes::default());
                                 let pictures = svg_pictures(
-                                    src.as_bytes(),
+                                    written.as_deref().unwrap_or(src.as_bytes()),
                                     &SvgBookImages {
                                         images: &|name| {
                                             reads

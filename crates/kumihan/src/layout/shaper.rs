@@ -695,6 +695,41 @@ impl Shaper<'_> {
         self.native.allowance()
     }
 
+    /// 本文の `svg` の字に書く、この字が選ぶ家族の名前。欧文の字体で組む字なら、その家族が先。
+    /// 入っていない家族は含めない。
+    pub(super) fn svg_family_names(&mut self, style: &ShapeStyle) -> Vec<String> {
+        let latin = if matches!(self.usable_family_of(style), FamilyChoice::Body) {
+            self.latin_family()
+        } else {
+            None
+        };
+        let head = self.usable_family(style);
+        let mut names: Vec<String> = Vec::new();
+        for choice in latin.into_iter().chain([head]) {
+            let name = match choice {
+                FamilyChoice::Book { name, .. } => Some(name.to_string()),
+                FamilyChoice::Name(name) => Some(name.to_string()),
+                FamilyChoice::Serif => Some(self.generic_name(GenericFamily::Serif, Family::Serif)),
+                FamilyChoice::SansSerif => {
+                    Some(self.generic_name(GenericFamily::SansSerif, Family::SansSerif))
+                }
+                FamilyChoice::Monospace => {
+                    Some(self.generic_name(GenericFamily::Monospace, Family::Monospace))
+                }
+                FamilyChoice::Body | FamilyChoice::Cursive | FamilyChoice::Fantasy => None,
+            };
+            // 本の字体の面の名前は、一覧の本の字体を除いた探し方では見つからない。
+            let name = name.filter(|name| {
+                name.starts_with(crate::fonts::BOOK_FAMILY_PREFIX) || self.is_installed(name)
+            });
+            let name = name.map(|name| super::svg::written_family(&name).to_string());
+            if let Some(name) = name.filter(|name| !names.contains(name)) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
     /// `latin_font_family` の並びの、入っている最初の家族か総称。どれも無ければ `None`。
     fn latin_family(&mut self) -> Option<FamilyChoice> {
         if let Some(choice) = &self.latin_choice {

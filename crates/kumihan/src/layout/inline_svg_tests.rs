@@ -368,15 +368,29 @@ const CONTEXT: ResolveContext<'static> = ResolveContext {
     turned: false,
 };
 
-fn context() -> super::SvgContext<'static> {
+fn context(families: &[String]) -> super::SvgContext<'_> {
     super::SvgContext {
         font: 18.0,
         resolve: &CONTEXT,
+        color: [0x12, 0x34, 0x56, 0xff],
+        families,
+        weight: 400,
+        italic: false,
+        letter_spacing: 0.0,
+        declared: 0,
+    }
+}
+
+/// 書き直した字面。直すものが無ければ元のまま。
+fn rewritten(markup: &str, cx: super::SvgContext<'_>) -> String {
+    match super::sized_svg(markup, super::SvgUses::of(markup), cx) {
+        Some(out) => String::from_utf8(out.to_vec()).unwrap(),
+        None => markup.to_string(),
     }
 }
 
 fn sized(markup: &str) -> String {
-    super::sized_svg(markup, context()).into_owned()
+    rewritten(markup, context(&[]))
 }
 
 #[test]
@@ -446,4 +460,322 @@ fn the_root_tag_of_a_written_svg_is_rewritten_where_it_stands() {
     // 引用符の閉じていないタグでも、落ちない。
     let _ = sized("<svg width='1em></svg>");
     let _ = sized("<svg");
+}
+
+#[test]
+fn a_written_svg_is_given_the_color_and_the_family_it_uses() {
+    let markup = drawing(
+        "viewBox='0 0 10 10'",
+        "<rect fill='CurrentColor' width='1' height='1'/><text>a</text>",
+    );
+    // 組版が渡すのは、引用符の無い名前の並び。
+    let names = ["A & B 2.0".to_string(), "Serif (JP)".to_string()];
+    let out = rewritten(&markup, context(&names));
+    assert!(
+        out.contains("color=\"#123456\"")
+            && out.contains("font-family=\"'A &amp; B 2.0', 'Serif (JP)'\""),
+        "{out}"
+    );
+    assert!(
+        !out.contains("font-weight") && !out.contains("letter-spacing"),
+        "{out}"
+    );
+    // 使わない絵と、根に自分の指定がある絵には足さない。
+    let plain = drawing("viewBox='0 0 10 10'", RECT);
+    let out = rewritten(&plain, context(&names));
+    assert!(
+        !out.contains("color=") && !out.contains("font-family="),
+        "{out}"
+    );
+    let own = drawing(
+        "color='red' font-family='sans-serif' font-weight='100'",
+        "<rect fill='currentColor'/><text>a</text>",
+    );
+    let out = rewritten(
+        &own,
+        super::SvgContext {
+            weight: 700,
+            ..context(&names)
+        },
+    );
+    assert!(
+        !out.contains("#123456") && !out.contains("Serif (JP)") && !out.contains("700"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_written_svg_is_given_the_weight_the_slant_and_the_spacing_of_the_text() {
+    let markup = drawing("viewBox='0 0 10 10'", "<text>a</text>");
+    let cx = super::SvgContext {
+        weight: 700,
+        italic: true,
+        letter_spacing: 1.5,
+        ..context(&[])
+    };
+    let out = rewritten(&markup, cx);
+    assert!(
+        out.contains("font-weight=\"700\" font-style=\"italic\" letter-spacing=\"1.5\""),
+        "{out}"
+    );
+    // 字の無い絵には書かない。
+    let out = rewritten(&drawing("viewBox='0 0 10 10'", RECT), cx);
+    assert!(
+        !out.contains("font-weight") && !out.contains("letter-spacing"),
+        "{out}"
+    );
+}
+
+/// CSS が `svg` の要素に指定した性質は、根の属性より勝つ。
+#[test]
+fn a_style_sheet_rule_on_a_written_svg_wins_over_its_root_attribute() {
+    let markup = drawing(
+        "color='red' font-size='9' style='opacity:1'",
+        "<rect fill='currentColor'/><text>a</text>",
+    );
+    let names = ["A".to_string()];
+    let cx = super::SvgContext {
+        declared: super::SVG_COLOR | super::SVG_FONT_SIZE | super::SVG_FAMILY,
+        ..context(&names)
+    };
+    let out = rewritten(&markup, cx);
+    assert!(
+        out.contains("style='opacity:1;font-size:18px;color:#123456'")
+            && out.contains("font-family=\"'A'\""),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_translucent_colour_of_a_written_svg_keeps_its_alpha() {
+    let markup = drawing("viewBox='0 0 10 10'", "<rect fill='currentColor'/>");
+    let cx = super::SvgContext {
+        color: [255, 0, 0, 0],
+        ..context(&[])
+    };
+    let out = rewritten(&markup, cx);
+    assert!(out.contains("color=\"rgba(255,0,0,0)\""), "{out}");
+}
+
+#[test]
+fn a_name_that_cannot_be_written_is_left_out_of_the_list() {
+    let names = [
+        "a'b".to_string(),
+        "a\\b".to_string(),
+        "a\u{1}b".to_string(),
+        "x".repeat(257),
+        "ok\"<".to_string(),
+    ];
+    assert_eq!(super::svg_family_list(&names, "'"), "'ok&quot;&lt;'");
+    let many: Vec<String> = (0..20).map(|i| format!("f{i}")).collect();
+    let list = super::svg_family_list(&many, "'");
+    assert_eq!(list.split(", ").count(), super::MAX_FAMILY_CANDIDATES + 1);
+}
+
+/// `style` の値が閉じていない文字列で終わるときは、後ろに足した宣言は値の中に入る（絵の側の読み方に
+/// 任せる）。
+#[test]
+fn an_unclosed_string_in_the_root_style_is_left_as_it_stands() {
+    let markup = drawing("style='font-size:10px;font-family:\"a'", RECT);
+    assert!(
+        sized(&markup).contains("style='font-size:10px;font-family:\"a;font-size:18px'"),
+        "{}",
+        sized(&markup)
+    );
+}
+
+/// 章を組んだ 1 ページ目の、絵の左上の画素。
+fn pixels(body: &str, css: &str, settings: &LayoutSettings) -> Vec<[u8; 4]> {
+    let book = Inner {
+        chapters: vec![ChapterPart {
+            href: "c.xhtml".into(),
+            xhtml: format!("<html><body>{body}</body></html>"),
+            linear: true,
+            ..Default::default()
+        }],
+        css: css.to_string(),
+        ..Default::default()
+    }
+    .into_test_book();
+    let engine = Engine::builder().system_fonts(false).build();
+    let mut session = engine.session(book).unwrap();
+    let page = session.layout_chapter(0, settings).unwrap().pages.remove(0);
+    page.items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Image(i) => {
+                let decoded = i.image().decode().unwrap();
+                Some(decoded.rgba()[..4].try_into().unwrap())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// `currentColor` は、要素の字の色になる。背景と字の色を利用者が選んだときも同じで、色が違えば
+/// 覚えた絵を使い回さない。
+#[test]
+fn current_color_of_a_written_svg_is_the_color_of_the_text() {
+    let markup = drawing(
+        "viewBox='0 0 1 1' width='10' height='10'",
+        "<rect width='1' height='1' fill='currentColor'/>",
+    );
+    let body = format!("<p>x<span class='r'>{markup}</span>y</p>");
+    let red = pixels(&body, ".r { color: #ff0000 }", &LayoutSettings::default());
+    assert_eq!(red, [[255, 0, 0, 255]]);
+    // 透けた色の中の `currentColor` は見えない。
+    let none = pixels(
+        &body,
+        ".r { color: transparent }",
+        &LayoutSettings::default(),
+    );
+    assert_eq!(none[0][3], 0);
+    let dark = LayoutSettings {
+        text_color: Some(crate::Color::rgba(0, 255, 0, 255)),
+        background_color: Some(crate::Color::rgba(0, 0, 0, 255)),
+        ..LayoutSettings::default()
+    };
+    assert_eq!(pixels(&body, "", &dark), [[0, 255, 0, 255]]);
+    // 同じ章の同じ絵でも、色が違えば別の絵になる。
+    let both = format!("<p><span class='r'>{markup}</span></p><p>{markup}</p>");
+    assert_eq!(
+        pixels(&both, ".r { color: #ff0000 }", &dark),
+        [[255, 0, 0, 255], [0, 255, 0, 255]]
+    );
+}
+
+const SERIF: &[u8] = include_bytes!("../../tests/fonts/HayateTestSerif.ttf");
+/// `HayateTestSerif` と字の形の違う字体。
+const CFF: &[u8] = include_bytes!("../../tests/fonts/HayateTestCff.otf");
+
+/// 字体を入れて章を組み、最初の絵の画素を返す。総称の `serif` と `sans-serif` は、アプリが
+/// `HayateTestCff` を選んでいる。
+fn drawn(svg_attrs: &str, css: &str, settings: LayoutSettings) -> Vec<u8> {
+    let markup = drawing(
+        &format!("viewBox='0 0 40 20' width='40' height='20' {svg_attrs}"),
+        "<text x='2' y='16'>AB</text>",
+    );
+    let book = Inner {
+        chapters: vec![ChapterPart {
+            href: "c.xhtml".into(),
+            xhtml: format!("<html><body><p class='p'>x{markup}y</p></body></html>"),
+            linear: true,
+            ..Default::default()
+        }],
+        css: css.to_string(),
+        ..Default::default()
+    }
+    .into_test_book();
+    let mut engine = Engine::builder().system_fonts(false).build();
+    engine.load_user_font_bytes(SERIF).unwrap();
+    engine.load_user_font_bytes(CFF).unwrap();
+    let chosen = vec!["HayateTestCff".to_string()];
+    let settings = LayoutSettings {
+        generic_families: [
+            (crate::GenericFamily::Serif, chosen.clone()),
+            (crate::GenericFamily::SansSerif, chosen),
+        ]
+        .into(),
+        ..settings
+    };
+    let mut session = engine.session(book).unwrap();
+    let page = session
+        .layout_chapter(0, &settings)
+        .unwrap()
+        .pages
+        .remove(0);
+    page.items
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::Image(i) => Some(i.image().decode().unwrap().rgba().to_vec()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn serif_body() -> LayoutSettings {
+    LayoutSettings {
+        font_family: "HayateTestSerif".into(),
+        ..LayoutSettings::default()
+    }
+}
+
+/// 要素の `serif` は、和文の本では本文の家族になる。絵の字も同じ家族で描き、アプリが選んだ総称の
+/// `serif` には移らない。
+#[test]
+fn the_text_of_a_written_svg_is_drawn_with_the_family_of_the_text_around_it() {
+    let written = |family: &str| drawn(&format!("font-family='{family}'"), "", serif_body());
+    let (body, app) = (written("HayateTestSerif"), written("HayateTestCff"));
+    assert!(body != app);
+    for css in [
+        ".p { font-family: serif }",
+        ".p { font-family: Nosuch, serif }",
+        "",
+    ] {
+        assert!(drawn("", css, serif_body()) == body, "{css}");
+    }
+    assert!(drawn("", ".p { font-family: sans-serif }", serif_body()) == app);
+    // 欧文の字体を選んでいれば、本文の欧文と同じく、その字体。
+    let latin = LayoutSettings {
+        latin_font_family: Some("HayateTestCff".into()),
+        ..serif_body()
+    };
+    assert!(drawn("", ".p { font-family: serif }", latin) == app);
+}
+
+/// 字間も、周りの字と同じ。
+#[test]
+fn the_text_of_a_written_svg_takes_the_spacing_of_the_text_around_it() {
+    // CSS の `px` は、本の字と同じく字の大きさの設定に合わせて伸びる（この設定では 4px が 5.25）。
+    let spaced = drawn("", ".p { letter-spacing: 4px }", serif_body());
+    assert!(spaced == drawn("letter-spacing='5.25'", "", serif_body()));
+    assert!(spaced != drawn("", "", serif_body()));
+    // 根の属性より、`svg` に指定した CSS が勝つ。
+    let css = "svg { letter-spacing: 4px }";
+    assert!(spaced == drawn("letter-spacing='9'", css, serif_body()));
+}
+
+/// 本の字体を指定した字の中の絵は、本の字体で描く。
+#[test]
+fn the_text_of_a_written_svg_is_drawn_with_the_font_of_the_book() {
+    let css = "@font-face { font-family: Emb; src: url(f.ttf) } .p { font-family: Emb }";
+    let markup = drawing(
+        "viewBox='0 0 40 20' width='40' height='20'",
+        "<text x='2' y='16'>AB</text>",
+    );
+    let drawn = |css: &str| {
+        let mut book = Inner {
+            chapters: vec![ChapterPart {
+                href: "c.xhtml".into(),
+                xhtml: format!("<html><body><p class='p'>x{markup}y</p></body></html>"),
+                linear: true,
+                ..Default::default()
+            }],
+            css_files: vec![("style.css".to_string(), css.to_string())],
+            css: css.to_string(),
+            ..Default::default()
+        }
+        .into_test_book();
+        book.fonts
+            .insert("f.ttf".to_string(), std::sync::Arc::new(CFF.to_vec()));
+        let mut engine = Engine::builder().system_fonts(false).build();
+        engine.load_user_font_bytes(SERIF).unwrap();
+        let mut session = engine.session(book).unwrap();
+        let page = session
+            .layout_chapter(0, &serif_body())
+            .unwrap()
+            .pages
+            .remove(0);
+        page.items
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Image(i) => Some(i.image().decode().unwrap().rgba().to_vec()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    // 本文と同じく、本の字体で描く。
+    let body = drawn("");
+    let book = drawn(css);
+    assert!(book != body);
 }
