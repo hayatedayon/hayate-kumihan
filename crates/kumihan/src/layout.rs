@@ -136,6 +136,8 @@ mod shaper_golden;
 mod svg;
 #[cfg(feature = "svg")]
 mod svg_expand;
+#[cfg(feature = "svg")]
+mod svg_resolver;
 mod table;
 mod table_roles;
 #[cfg(test)]
@@ -9560,6 +9562,13 @@ struct SvgUses {
     color: bool,
     /// 字（`<text`）を持つ。
     text: bool,
+    /// ASCII でない字（数値の文字参照を含む）がある。
+    wide: bool,
+    /// 描く字に、和文・中文・韓文の字か約物がある。
+    cjk: bool,
+    /// 描く字にある、漢字と欧文のほかの書記体系と絵文字・記号の、決まった字（[`svg_probes`]）。
+    /// 空きは `\0`。
+    probes: [char; MAX_SVG_SCRIPTS],
     /// 根のタグに属性のある [`SVG_ROOT_PROPERTIES`]。
     root: u8,
 }
@@ -9572,12 +9581,195 @@ impl SvgUses {
             .enumerate()
             .filter(|(_, name)| svg_root_attr(tag, name).is_some())
             .fold(0, |bits, (i, _)| bits | (1 << i));
+        // 名前の参照は、`amp` などの 5 つのほかは絵を解く側が読めないので、数値の参照だけを戻す。
+        let wide = !markup.is_ascii() || markup.contains("&#");
+        let drawn = if wide {
+            let drawn = svg_drawn_text(markup);
+            match drawn.contains("&#") {
+                true => crate::html::decode_entities(&drawn),
+                false => drawn,
+            }
+        } else {
+            String::new()
+        };
         SvgUses {
             color: contains_ignore_case(markup.as_bytes(), b"currentcolor"),
             text: markup.contains("<text"),
+            wide,
+            cjk: drawn.chars().any(is_cjk_text),
+            probes: svg_probes(&drawn),
             root,
         }
     }
+}
+
+/// 1 つの絵の字面から拾う書記体系の数の上限。
+/// 字に書く家族の名前の上限（`MAX_FAMILY_CANDIDATES + 1`）は、欧文、要素、漢字とこの数の和。
+const MAX_SVG_SCRIPTS: usize = MAX_FAMILY_CANDIDATES - 2;
+
+#[cfg(test)]
+thread_local! {
+    /// [`svg_drawn_text`] が調べた字の数。
+    pub(crate) static SVG_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `markup` の `text` 要素の中の字（タグ・注釈・`style` などは除く）。
+fn svg_drawn_text(markup: &str) -> String {
+    let mut out = String::new();
+    // 開いている `text` の数と、中の字を描かない要素の数。
+    let (mut inside, mut hidden) = (0usize, 0usize);
+    let mut rest = markup;
+    while let Some(at) = rest.find('<') {
+        if inside > 0 && hidden == 0 {
+            out.push_str(&rest[..at]);
+        }
+        rest = &rest[at..];
+        #[cfg(test)]
+        SVG_SCANNED.set(SVG_SCANNED.get() + at);
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            rest = comment.find("-->").map_or("", |end| &comment[end + 3..]);
+            continue;
+        }
+        if let Some(data) = rest.strip_prefix("<![CDATA[") {
+            let (data, after) = data.split_once("]]>").unwrap_or((data, ""));
+            if inside > 0 && hidden == 0 {
+                out.push_str(data);
+            }
+            rest = after;
+            continue;
+        }
+        let mut quote = None;
+        let end = rest.find(|c| match (quote, c) {
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                false
+            }
+            (Some(open), _) => {
+                if c == open {
+                    quote = None;
+                }
+                false
+            }
+            (None, c) => c == '>',
+        });
+        let Some(end) = end else {
+            break;
+        };
+        let tag = &rest[1..end];
+        let closing = tag.starts_with('/');
+        let name = tag
+            .trim_start_matches('/')
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or_default();
+        let name = name.rsplit(':').next().unwrap_or_default();
+        #[cfg(test)]
+        SVG_SCANNED.set(SVG_SCANNED.get() + end + 1);
+        rest = &rest[end + 1..];
+        match name {
+            "text" if closing => inside = inside.saturating_sub(1),
+            "text" if !tag.ends_with('/') => inside += 1,
+            // 中の字を描かない要素。先を探さず、開きと閉じを数えて、1 回の走査で済ませる。
+            "style" | "script" | "title" | "desc" | "metadata" if closing => {
+                hidden = hidden.saturating_sub(1);
+            }
+            "style" | "script" | "title" | "desc" | "metadata" if !tag.ends_with('/') => {
+                hidden += 1
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 漢字の家族を足す字（漢字・かな・注音と、和文の約物と全角の形）。ハングルは自分の字で家族を引く。
+fn is_cjk_text(c: char) -> bool {
+    use unicode_script::{Script, UnicodeScript as _};
+    matches!(
+        c.script(),
+        Script::Han | Script::Hiragana | Script::Katakana | Script::Bopomofo
+    ) || matches!(c, '\u{3000}'..='\u{303f}' | '\u{ff00}'..='\u{ffef}')
+}
+
+/// 書記体系ごとに家族を問う字。絵の中の字ではなくこの字で問うので、同じ書記体系の絵は同じ家族に
+/// なる。ここに無い書記体系の字は、家族を足さずに、面の代わりを探す並びで描く。
+const SVG_SCRIPT_PROBES: &[(unicode_script::Script, char)] = {
+    use unicode_script::Script as S;
+    &[
+        (S::Greek, 'α'),
+        (S::Cyrillic, 'б'),
+        (S::Armenian, 'ա'),
+        (S::Hebrew, 'א'),
+        (S::Arabic, 'ا'),
+        (S::Syriac, 'ܐ'),
+        (S::Thaana, 'ހ'),
+        (S::Devanagari, 'क'),
+        (S::Bengali, 'ক'),
+        (S::Gurmukhi, 'ਕ'),
+        (S::Gujarati, 'ક'),
+        (S::Oriya, 'କ'),
+        (S::Tamil, 'க'),
+        (S::Telugu, 'క'),
+        (S::Kannada, 'ಕ'),
+        (S::Malayalam, 'ക'),
+        (S::Sinhala, 'ක'),
+        (S::Thai, 'ก'),
+        (S::Lao, 'ກ'),
+        (S::Tibetan, 'ཀ'),
+        (S::Myanmar, 'က'),
+        (S::Georgian, 'ა'),
+        (S::Hangul, '한'),
+        (S::Ethiopic, 'ሀ'),
+        (S::Cherokee, 'Ꭰ'),
+        (S::Canadian_Aboriginal, 'ᐁ'),
+        (S::Khmer, 'ក'),
+        (S::Mongolian, 'ᠠ'),
+        (S::Hiragana, 'あ'),
+        (S::Bopomofo, 'ㄅ'),
+        (S::Tifinagh, 'ⴰ'),
+        (S::Braille, '⠁'),
+    ]
+};
+
+/// `text` の字の書記体系と絵文字・記号を、出る順に [`SVG_SCRIPT_PROBES`] などの決まった字にする。
+/// かなはまとめて 1 つに数える。
+fn svg_probes(text: &str) -> [char; MAX_SVG_SCRIPTS] {
+    use unicode_script::{Script, UnicodeScript as _};
+    let probe = |c: char| {
+        let script = match c.script() {
+            Script::Common => {
+                return match c {
+                    '\u{1f000}'..='\u{1faff}' => Some('\u{1f600}'),
+                    '\u{2600}'..='\u{27bf}' => Some('\u{2605}'),
+                    _ => None,
+                }
+            }
+            Script::Katakana => Script::Hiragana,
+            script => script,
+        };
+        SVG_SCRIPT_PROBES
+            .iter()
+            .find(|(found, _)| *found == script)
+            .map(|&(_, c)| c)
+    };
+    let mut probes = ['\0'; MAX_SVG_SCRIPTS];
+    let mut count = 0;
+    for c in text.chars().filter(|c| !c.is_ascii()) {
+        let Some(found) = probe(c).filter(|found| !probes[..count].contains(found)) else {
+            continue;
+        };
+        probes[count] = found;
+        count += 1;
+        if count == MAX_SVG_SCRIPTS {
+            break;
+        }
+    }
+    probes
+}
+
+/// 漢字の家族の面にあれば、別に家族を探さない字（かなと記号）。
+fn comes_with_kanji(c: char) -> bool {
+    matches!(c, '\u{2600}'..='\u{27bf}' | '\u{3040}'..='\u{30ff}')
 }
 
 /// 本文に直接書いた `svg` が、本文の要素から継ぐ値。
@@ -13202,6 +13394,10 @@ fn chapter_segments(
                         if uses.text {
                             // 字の家族と太さを決めるもの。
                             style.font_family.hash(&mut hasher);
+                            // 漢字などの家族は、要素の言語の地域でも変わる。欧文だけの絵には要らない。
+                            if uses.wide {
+                                style.han.hash(&mut hasher);
+                            }
                             style.user_font_family.hash(&mut hasher);
                             style.font_weight.hash(&mut hasher);
                             style.italic.hash(&mut hasher);
@@ -13246,9 +13442,57 @@ fn chapter_segments(
                                         RunStyle::from_computed(style, settings, font_aliases)
                                     });
                                     let shape = run_style.as_ref().map(|run| &run.shape);
-                                    let families = shape
+                                    let mut families = shape
                                         .map(|shape| shaper.svg_family_names(shape))
                                         .unwrap_or_default();
+                                    // ASCII でない字があれば、描く字の書記体系ごとに本文の字が引く家族も
+                                    // 並びの後ろに書く。漢字の家族は、和文・中文・韓文の字がある絵だけ。
+                                    if let Some(shape) = shape.filter(|_| uses.wide) {
+                                        let mut add = |name: String| {
+                                            if !families.contains(&name) {
+                                                families.push(name);
+                                            }
+                                        };
+                                        // 漢字の字体より、本文がその書記体系に選ぶ家族を先にする。
+                                        // ただし「漢」を持つ家族は、漢字の形が本文と違わないよう、後ろにする。
+                                        let scripts =
+                                            uses.probes.iter().copied().filter(|&c| c != '\0');
+                                        let mut after = Vec::new();
+                                        for probe in
+                                            scripts.clone().filter(|&c| !comes_with_kanji(c))
+                                        {
+                                            if let Some((id, name)) =
+                                                shaper.svg_script_family(shape, probe)
+                                            {
+                                                if uses.cjk && shaper.probe_has(id, '漢') {
+                                                    after.push(name);
+                                                } else {
+                                                    add(name);
+                                                }
+                                            }
+                                        }
+                                        let kanji = uses
+                                            .cjk
+                                            .then(|| shaper.svg_script_family(shape, '漢'))
+                                            .flatten();
+                                        let kanji_face = kanji.as_ref().map(|(id, _)| *id);
+                                        if let Some((_, name)) = kanji {
+                                            add(name);
+                                        }
+                                        after.into_iter().for_each(&mut add);
+                                        for probe in scripts.filter(|&c| comes_with_kanji(c)) {
+                                            let covered = kanji_face
+                                                .is_some_and(|id| shaper.probe_has(id, probe));
+                                            if covered {
+                                                continue;
+                                            }
+                                            if let Some((_, name)) =
+                                                shaper.svg_script_family(shape, probe)
+                                            {
+                                                add(name);
+                                            }
+                                        }
+                                    }
                                     let (weight, italic, letter_spacing) = shape
                                         .map_or((400, false, 0.0), |shape| {
                                             (shape.weight, shape.italic, shape.letter_spacing)

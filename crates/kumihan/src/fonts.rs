@@ -26,6 +26,15 @@ mod outline;
 mod paint;
 mod system;
 
+/// 面 `id` が字 `c` の字形を持つか。面を読めなければ、持たないとする。
+pub(crate) fn face_has_char(db: &fontdb::Database, id: fontdb::ID, c: char) -> bool {
+    use skrifa::MetadataProvider as _;
+    db.with_face_data(id, |data, index| {
+        skrifa::FontRef::from_index(data, index).is_ok_and(|font| font.charmap().map(c).is_some())
+    })
+    .unwrap_or(false)
+}
+
 pub use outline::{GlyphOutline, PathCommand};
 
 pub(crate) use generic::resolve_generic_families;

@@ -848,3 +848,178 @@ fn the_font_of_the_book_is_used_with_system_fonts_too() {
     };
     assert!(drawn(css) != drawn(""));
 }
+
+/// 欧文の字体を選んだ明朝の本で、欧文の字体に無い字は、一覧の先の面でなく本文の家族で描く。
+#[test]
+fn a_letter_missing_from_the_latin_family_is_drawn_with_the_family_of_the_body() {
+    let drawn = |attrs: &str| {
+        let markup = drawing(
+            &format!("viewBox='0 0 60 20' width='60' height='20' {attrs}"),
+            "<text x='2' y='16'>AB吾</text>",
+        );
+        let book = Inner {
+            chapters: vec![ChapterPart {
+                href: "c.xhtml".into(),
+                xhtml: format!("<html><body><p>x{markup}y</p></body></html>").into(),
+                linear: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .into_test_book();
+        let mut engine = Engine::builder().system_fonts(false).build();
+        engine.load_user_font_bytes(CFF).unwrap();
+        engine.load_user_font_bytes(SERIF).unwrap();
+        engine
+            .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestLigatures.ttf"))
+            .unwrap();
+        let settings = LayoutSettings {
+            latin_font_family: Some("HayateTestLigatures".into()),
+            ..serif_body()
+        };
+        let mut session = engine.session(book).unwrap();
+        let page = session
+            .layout_chapter(0, &settings)
+            .unwrap()
+            .pages
+            .remove(0);
+        page.items
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Image(i) => Some(i.image().decode().unwrap().to_rgba().to_vec()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let written = |family: &str| drawn(&format!("font-family='HayateTestLigatures, {family}'"));
+    let (body, other) = (written("HayateTestSerif"), written("HayateTestCff"));
+    assert!(body != other);
+    assert!(drawn("") == body);
+}
+
+/// 合成の字体の一覧で章を組み、絵ごとの見分ける値と字面を返す。
+#[cfg(feature = "svg")]
+fn drawn_with_faces(body: &str, font_family: &str) -> Vec<(crate::display::ImageId, String)> {
+    let book = Inner {
+        chapters: vec![ChapterPart {
+            href: "c.xhtml".into(),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
+            linear: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+    .into_test_book();
+    let mut fs = super::book_language_tests::font_system(crate::font_order::Os::Unix, "ja");
+    let settings = LayoutSettings {
+        font_family: font_family.to_string(),
+        ..LayoutSettings::default()
+    };
+    let outcome = super::layout_chapter(&mut fs, &book, 0, &settings, &[]);
+    outcome
+        .pages
+        .iter()
+        .flat_map(|page| &page.items)
+        .filter_map(|item| match item {
+            DisplayItem::Image(i) => {
+                let source = i.image().svg_source().unwrap();
+                Some((
+                    i.image().id(),
+                    String::from_utf8_lossy(&source).into_owned(),
+                ))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(feature = "svg")]
+fn lettered(text: &str) -> String {
+    drawing(
+        "viewBox='0 0 40 20' width='40' height='20'",
+        &format!("<text x='2' y='16' font-size='16'>{text}</text>"),
+    )
+}
+
+/// 漢字の家族は要素の言語で変わるので、字面の同じ絵でも、言語が違えば覚えた絵を使い回さない。
+#[cfg(feature = "svg")]
+#[test]
+fn a_drawing_in_another_language_is_not_taken_from_the_first_one() {
+    let markup = lettered("漢");
+    let body = format!("<p>{markup}</p><p lang='zh-CN'>{markup}</p><p>{markup}</p>");
+    // 本文の家族が漢字を持たないので、漢字の家族は地域で決まる。
+    let drawn = drawn_with_faces(&body, "Noto Sans Arabic");
+    assert_eq!(drawn.len(), 3);
+    assert!(drawn[0].0 != drawn[1].0);
+    assert!(drawn[0].0 == drawn[2].0);
+}
+
+/// 漢字のほかの字も、本文がその字を引く家族を字面に書く。
+#[cfg(feature = "svg")]
+#[test]
+fn a_drawing_names_the_families_of_the_scripts_it_has() {
+    for (text, family) in [
+        ("\u{627}", "Noto Sans Arabic"),
+        ("&#x5d0;", "Noto Sans Hebrew"),
+        ("\u{1f600}", "Emoji"),
+    ] {
+        let body = format!("<p>{}</p>", lettered(text));
+        let drawn = drawn_with_faces(&body, "");
+        assert_eq!(drawn.len(), 1, "{text}");
+        assert!(drawn[0].1.contains(family), "{}", drawn[0].1);
+    }
+    // 漢字の家族にあるかなは、別の家族を足さない。
+    let families = |text: &str| {
+        let body = format!("<p>{}</p>", lettered(text));
+        let source = drawn_with_faces(&body, "").remove(0).1;
+        source.split('>').next().unwrap().to_string()
+    };
+    assert_eq!(families("漢"), families("漢あ"));
+    // 欧文の字と引用符だけの絵は、漢字の家族を足さず、写す面も増えない。
+    assert_eq!(families("A"), families("é “x” — ©"));
+}
+
+#[test]
+fn one_letter_of_each_script_is_picked_from_a_drawing() {
+    let picked = |text: &str| -> String {
+        super::svg_probes(text)
+            .iter()
+            .filter(|&&c| c != '\0')
+            .collect()
+    };
+    // 欧文と漢字は拾わない。かなはまとめて 1 つ、絵文字と記号は別々。
+    assert_eq!(picked("abc é 漢字 あア"), "あ");
+    // 拡張の区画の字も、書記体系の決まった字で家族を引く。
+    assert_eq!(picked("ἀ Ѣ"), "αб");
+    assert_eq!(picked("БВ αβ ไท 한글 😀😁 ★☆ «»"), "бαก한😀★");
+    // 数には上限がある。
+    assert_eq!(picked("БαไהاހԱაअআ").chars().count(), super::MAX_SVG_SCRIPTS);
+    // 数値の参照の字も拾う。名前の参照は、5 つのほかは絵を解く側が読めないので、数に入れない。
+    let uses = super::SvgUses::of("<svg><text>&#1041;</text></svg>");
+    assert!(uses.wide && !uses.cjk && uses.probes[0] == 'б');
+    assert!(!super::SvgUses::of("<svg><text>&eacute;</text></svg>").wide);
+    // 拾うのは描く字だけ。
+    let uses = super::SvgUses::of(
+        "<svg id='Б' aria-label='א'><style>/* α */</style><!-- ก -->\
+         <title>ا</title><text x='>'>ア<tspan>.</tspan></text><text/>한</svg>",
+    );
+    assert!(uses.cjk);
+    assert_eq!(uses.probes[..2], ['あ', '\0']);
+}
+
+#[test]
+fn elements_that_are_not_drawn_are_passed_over_once() {
+    for markup in [
+        format!("<svg>{}</svg>", "<desc>".repeat(2_000)),
+        format!(
+            "<svg>{}{}</svg>",
+            "<title><g>".repeat(2_000),
+            "</g></title>".repeat(2_000)
+        ),
+    ] {
+        super::SVG_SCANNED.set(0);
+        super::svg_drawn_text(&markup);
+        let scanned = super::SVG_SCANNED.get();
+        assert!(scanned <= markup.len(), "{scanned} > {}", markup.len());
+    }
+}

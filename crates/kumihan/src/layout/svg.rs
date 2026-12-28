@@ -14,6 +14,7 @@ pub(crate) struct SvgFontDb {
     db: Arc<resvg::usvg::fontdb::Database>,
     /// 表の中の字体と総称の割り当てを見分ける値。表を作るときに 1 回だけ計算する。
     print: u64,
+    fallback: super::svg_resolver::Fallback,
 }
 
 #[cfg(feature = "svg")]
@@ -816,7 +817,8 @@ fn parse_svg(
     };
     let empty_db = Arc::new(resvg::usvg::fontdb::Database::new());
     let db = svg_fonts.map_or(empty_db, |fonts| Arc::clone(&fonts.db));
-    let font_resolver = resvg::usvg::FontdbResolver::new(move || db);
+    let fallback = svg_fonts.map(|fonts| &fonts.fallback);
+    let font_resolver = super::svg_resolver::SvgResolver::new(db, fallback);
     let resolvers = resvg::usvg::Resolvers {
         image_href,
         font: &font_resolver,
@@ -1729,16 +1731,36 @@ pub(super) fn build_svg_font_db(
             }
         }
     }
-    let print = font_print(&db, &book_data);
+    let book = db
+        .faces()
+        .filter(|face| {
+            matches!(&face.source, Dst::Binary(data)
+                if book_data
+                    .iter()
+                    .any(|(ptr, _)| std::ptr::eq(*ptr, Arc::as_ptr(data).cast::<u8>())))
+        })
+        .map(|face| face.id)
+        .collect();
+    let mut order: Vec<String> = Vec::new();
+    order.extend(regional.as_ref().map(|(family, _)| family.to_string()));
+    order.extend(preferred.map(|body| body.name.to_string()));
+    order.dedup();
+    // 代わりを探す順が違えば、一覧が同じでも絵が違う。
+    let print = font_print(&db, &book_data, &order);
     Arc::new(SvgFontDb {
         db: Arc::new(db),
         print,
+        fallback: super::svg_resolver::Fallback::new(order, book),
     })
 }
 
 /// 字体の表を見分ける値。名前が同じでも中身の違う字体（本ごとの部分の字体）は別の値にする。
 #[cfg(feature = "svg")]
-fn font_print(db: &resvg::usvg::fontdb::Database, book_data: &[(*const u8, String)]) -> u64 {
+fn font_print(
+    db: &resvg::usvg::fontdb::Database,
+    book_data: &[(*const u8, String)],
+    order: &[String],
+) -> u64 {
     use resvg::usvg::fontdb::{Family, Source};
     let mut key = Vec::new();
     for face in db.faces() {
@@ -1773,6 +1795,10 @@ fn font_print(db: &resvg::usvg::fontdb::Database, book_data: &[(*const u8, Strin
         Family::Fantasy,
     ] {
         key.extend_from_slice(db.family_name(&generic).as_bytes());
+        key.push(0);
+    }
+    for name in order {
+        key.extend_from_slice(name.as_bytes());
         key.push(0);
     }
     ImageId::of_bytes(&key).get()

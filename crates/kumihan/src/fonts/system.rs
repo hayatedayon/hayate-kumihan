@@ -155,6 +155,8 @@ pub(crate) struct FontSystem {
     pub(crate) math_system: Option<Option<(Arc<str>, crate::layout::MathMetrics)>>,
     /// 代わりの字体の探し方で、指定ごとに覚える面の並べ方。
     pub(crate) matches: crate::font_order::MatchCache,
+    /// 面が決まった字を持つか（`svg` の字の家族を引く問い）。字は数十通りなので、面の数の数十倍まで。
+    probes: std::collections::HashMap<(ID, char), bool>,
 }
 
 impl FontSystem {
@@ -174,6 +176,7 @@ impl FontSystem {
             faces: IdMap::default(),
             math_system: None,
             matches: crate::font_order::MatchCache::default(),
+            probes: std::collections::HashMap::new(),
         }
     }
 
@@ -199,6 +202,7 @@ impl FontSystem {
             std::mem::take(&mut self.fonts),
             std::mem::take(&mut self.faces),
             std::mem::take(&mut self.matches),
+            std::mem::take(&mut self.probes),
         )
     }
 
@@ -210,6 +214,7 @@ impl FontSystem {
         // 面が増えたり減ったりすると、覚えた並べ方は古くなる。
         self.matches.clear();
         self.math_system = None;
+        self.probes.clear();
         &mut self.db
     }
 
@@ -232,6 +237,20 @@ impl FontSystem {
             scripts,
             word,
         )
+    }
+
+    /// 面が決まった字 `c` を持つか。同じ問いは、字体の一覧が変わるまで 1 度だけ読む。
+    pub(crate) fn probe_has(&mut self, id: ID, c: char) -> bool {
+        let db = &self.db;
+        *self
+            .probes
+            .entry((id, c))
+            .or_insert_with(|| crate::fonts::face_has_char(db, id, c))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe_count(&self) -> usize {
+        self.probes.len()
     }
 
     /// 代わりの字体と明朝の表を引く OS。

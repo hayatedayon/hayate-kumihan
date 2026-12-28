@@ -49,6 +49,22 @@ const MAX_MISSING_CHARS: usize = 4096;
 /// `font-size-adjust` で量る量の、字の大きさに対する比の下限。
 const MIN_ASPECT: f32 = 0.05;
 
+/// `svg_script_family` の答えを覚える数の上限。超えた問いは解かずに `None` にする。書記体系は
+/// [`SVG_SCRIPT_PROBES`](super::SVG_SCRIPT_PROBES) の数までなので、超えるのは字の指定が何百通りもある本。
+/// 超えた後の絵は、面の代わりを探す並びだけで描く。
+const MAX_SVG_FAMILIES: usize = 1_024;
+
+/// `svg_script_family` の問い。
+type SvgAsked = (
+    String,
+    u16,
+    bool,
+    bool,
+    bool,
+    crate::font_order::HanForm,
+    char,
+);
+
 pub(super) struct Shaper<'a> {
     pub(super) fs: &'a mut FontSystem,
     /// 組んでいる段落の本文の字（位置の順）。縦組みで欧文の中の省略記号とダッシュを見分けるのに
@@ -95,6 +111,8 @@ pub(super) struct Shaper<'a> {
     pub(super) break_scratch: super::math::BreakScratch,
     /// 字体の名前（小文字）に当たる、字体の一覧の家族名。無ければ `None`。
     installed: HashMap<String, Option<Arc<str>>, foldhash::fast::RandomState>,
+    /// `svg_script_family` の答え（家族、太さ、斜体、明朝、等幅、地域、代表の字ごと）。
+    svg_families: HashMap<SvgAsked, Option<(fontdb::ID, String)>>,
     /// `installed` を引く小文字の名前を作るのに使い回す入れ物。
     lowercase: String,
     /// 設定の `font_family`。
@@ -196,6 +214,7 @@ impl<'a> Shaper<'a> {
             math_constructions: HashMap::new(),
             installed: HashMap::default(),
             lowercase: String::new(),
+            svg_families: HashMap::new(),
             body_setting: String::new(),
             generics: ChosenGenerics::default(),
             body: None,
@@ -884,6 +903,91 @@ impl Shaper<'_> {
         names
     }
 
+    /// この字の家族と太さ・斜体で本文の字が `probe` を引く面と、その家族の名前。本の字体は含めない。
+    /// 同じ問いは章の中で 1 度だけ解く。
+    pub(super) fn svg_script_family(
+        &mut self,
+        style: &ShapeStyle,
+        probe: char,
+    ) -> Option<(fontdb::ID, String)> {
+        use unicode_script::UnicodeScript as _;
+        let from_body = matches!(self.usable_family_of(style), FamilyChoice::Body);
+        let choice = match self.usable_family(style) {
+            FamilyChoice::Body => self.body_family(),
+            other => self.generic_choice(other),
+        };
+        let monospace = matches!(choice, FamilyChoice::Monospace);
+        let name = match choice {
+            FamilyChoice::Name(name) | FamilyChoice::Book { name, .. } => name.to_string(),
+            FamilyChoice::Serif => self.generic_name(GenericFamily::Serif, Family::Serif),
+            FamilyChoice::SansSerif => {
+                self.generic_name(GenericFamily::SansSerif, Family::SansSerif)
+            }
+            FamilyChoice::Monospace => {
+                self.generic_name(GenericFamily::Monospace, Family::Monospace)
+            }
+            // 式の外の `math` は `usable_family` が解かないので、ここへは来ない。
+            FamilyChoice::Body
+            | FamilyChoice::Cursive
+            | FamilyChoice::Fantasy
+            | FamilyChoice::Math => return None,
+        };
+        let mincho = !monospace
+            && match style.mincho {
+                Some(mincho) if !from_body => mincho,
+                _ => self.setting_wants_mincho(),
+            };
+        let han = style.han.or(self.han).unwrap_or_else(|| self.fs.han());
+        let asked = (
+            name,
+            style.weight,
+            style.italic,
+            mincho,
+            monospace,
+            han,
+            probe,
+        );
+        if let Some(found) = self.svg_families.get(&asked) {
+            return found.clone();
+        }
+        if self.svg_families.len() >= MAX_SVG_FAMILIES {
+            return None;
+        }
+        let mut word = [0; 4];
+        let order = self.fs.candidates(
+            &[crate::fonts::BOOK_FAMILY_MARKER],
+            han,
+            &crate::font_order::Request {
+                family: Family::Name(&asked.0),
+                weight: Weight(style.weight),
+                stretch: Stretch::Normal,
+                style: if style.italic {
+                    Style::Italic
+                } else {
+                    Style::Normal
+                },
+                monospace,
+                mincho,
+            },
+            &[probe.script()],
+            probe.encode_utf8(&mut word),
+        );
+        let ids: Vec<fontdb::ID> = order.groups().flatten().copied().collect();
+        let found = ids.into_iter().find(|&id| {
+            self.fs
+                .db()
+                .face(id)
+                .is_some_and(|face| !crate::fonts::is_book_face(face))
+                && self.probe_has(id, probe)
+        });
+        let found = found.and_then(|id| {
+            let (name, _) = self.fs.db().face(id)?.families.first()?;
+            Some((id, name.clone()))
+        });
+        self.svg_families.insert(asked, found.clone());
+        found
+    }
+
     /// `latin_font_family` の並びの、入っている最初の家族か総称。どれも無ければ `None`。
     fn latin_family(&mut self) -> Option<FamilyChoice> {
         if let Some(choice) = &self.latin_choice {
@@ -1028,16 +1132,24 @@ impl Shaper<'_> {
         }
     }
 
-    fn face_has(&mut self, id: fontdb::ID, c: char) -> bool {
-        use skrifa::MetadataProvider as _;
+    /// 面の字の表を読んだ数と、覚えた家族の問いの数。
+    #[cfg(test)]
+    pub(super) fn svg_reads(&self) -> (usize, usize) {
+        (self.fs.probe_count(), self.svg_families.len())
+    }
+
+    pub(super) fn face_has(&mut self, id: fontdb::ID, c: char) -> bool {
         let db = self.fs.db();
-        *self.coverage.entry((id, c)).or_insert_with(|| {
-            db.with_face_data(id, |data, index| {
-                skrifa::FontRef::from_index(data, index)
-                    .is_ok_and(|font| font.charmap().map(c).is_some())
-            })
-            .unwrap_or(false)
-        })
+        *self
+            .coverage
+            .entry((id, c))
+            .or_insert_with(|| crate::fonts::face_has_char(db, id, c))
+    }
+
+    /// [`face_has`](Self::face_has) を、答えを字体の一覧と同じ間だけ持って。`c` は決まった字
+    /// （[`SVG_SCRIPT_PROBES`](super::SVG_SCRIPT_PROBES) の字と「漢」など）だけを渡す。
+    pub(super) fn probe_has(&mut self, id: fontdb::ID, c: char) -> bool {
+        self.fs.probe_has(id, c)
     }
 
     /// 設定の字体で組むときに引きうる面の全部。区間の家族に加えて、本文の家族を使う区間は、設定の

@@ -4349,6 +4349,15 @@ fn check_size(width: u32, height: u32) -> crate::Result<()> {
 }
 
 impl ImageHandle {
+    /// 絵が `svg` なら、解く字面。
+    #[cfg(all(test, feature = "svg"))]
+    pub(crate) fn svg_source(&self) -> Option<Arc<[u8]>> {
+        match &self.inner.data {
+            ImageData::Svg(svg, _) => Some(svg.source()),
+            _ => None,
+        }
+    }
+
     /// A handle for an image file in one of the raster formats that can be
     /// decoded (PNG, JPEG, GIF, WebP, BMP). Only the header is read here;
     /// [`ImageHandle::decode`] makes the pixels. SVG is not accepted.
