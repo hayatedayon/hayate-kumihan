@@ -2370,7 +2370,7 @@ fn an_assembled_glyph_still_points_at_the_character_it_came_from() {
         .map(|g| (g.annotation(), g.char_len))
         .collect();
     assert!(fences.len() >= 3, "{fences:?}");
-    let pointing: Vec<_> = fences.iter().filter(|f| !f.0).collect();
+    let pointing: Vec<_> = fences.iter().filter(|f| f.1 > 0).collect();
     assert_eq!(pointing, [&(false, 1)], "{fences:?}");
 }
 
@@ -2447,6 +2447,51 @@ fn the_parts_of_fences_without_a_table_are_limited_too() {
         .layout(&settings)
         .unwrap()
         .pages;
-    let (all, _) = fence_glyphs(&pages);
+    let (all, pointed) = fence_glyphs(&pages);
+    assert_eq!(pointed, 600);
     assert!((4096..=4096 + 600).contains(&all), "{all}");
+}
+
+/// 部品を組んだ括弧は、部品が全部で 1 つの字。どの部品を押しても同じ字が返り、その字の矩形は
+/// 部品の全部を囲む。コピーする字は 1 つのまま。
+#[test]
+fn every_part_of_a_stretched_fence_stands_for_the_same_character() {
+    let inner = "<mspace height=\"8em\"/><mo stretchy=\"true\">(</mo><mn>1</mn>";
+    let body = format!("<p>a{}b</p>", mathml(inner, false));
+    let pages = laid_in_test_table(&body, "", None);
+    let page = &pages[0];
+    let parts: Vec<_> = page
+        .items()
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::Glyph(g) if g.source_char() == '(' => Some(g.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(parts.len() > 3, "{}", parts.len());
+    let cell = parts[0].cell();
+    let range = page
+        .char_at_point(cell.x + cell.width / 2.0, cell.y + cell.height / 2.0)
+        .unwrap();
+    let rects = page.rects_for_range(range);
+    for part in &parts {
+        let cell = part.cell();
+        let (x, y) = (cell.x + cell.width / 2.0, cell.y + cell.height / 2.0);
+        assert_eq!(page.char_at_point(x, y), Some(range), "{cell:?}");
+        assert!(
+            rects
+                .iter()
+                .any(|r| r.x <= x && x <= r.x + r.width && r.y <= y && y <= r.y + r.height),
+            "{cell:?} {rects:?}"
+        );
+    }
+    assert_eq!(
+        range.end().char_offset.get() - range.start().char_offset.get(),
+        1,
+        "{range:?}"
+    );
+    assert_eq!(
+        parts.iter().filter(|g| !g.text_range().is_empty()).count(),
+        1
+    );
 }

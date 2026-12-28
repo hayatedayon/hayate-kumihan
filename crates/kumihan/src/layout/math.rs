@@ -2041,11 +2041,6 @@ impl Typesetter<'_, '_> {
                     let mut piece = g.clone();
                     piece.glyph_id = part.glyph;
                     piece.advance = part.advance * size;
-                    // 本文の字を指すのは最初の部品 1 つだけ。
-                    if !glyphs.is_empty() {
-                        piece.annotation = true;
-                        piece.char_len = 0;
-                    }
                     advance = advance.max(piece.advance);
                     // 部品の墨の下端を、下から `at` の所に置く。
                     let y = (length - at + bottom) * size - baseline;
@@ -2167,16 +2162,10 @@ impl Typesetter<'_, '_> {
                 self.pieces -= parts.len();
                 let glyphs = parts
                     .into_iter()
-                    .enumerate()
-                    .map(|(i, (part, at))| {
+                    .map(|(part, at)| {
                         let mut piece = g.clone();
                         piece.glyph_id = part.glyph;
                         piece.advance = part.advance * size;
-                        // 本文の字を指すのは最初の部品 1 つだけ。
-                        if i > 0 {
-                            piece.annotation = true;
-                            piece.char_len = 0;
-                        }
                         (piece, at * size)
                     })
                     .collect();
@@ -3405,9 +3394,10 @@ impl Typesetter<'_, '_> {
                     break;
                 };
                 let mut pg = piece.clone();
-                pg.annotation = true;
+                // 部品は括弧 1 字の続き。位置は後でまとまりにそろえる。
+                pg.annotation = g.annotation;
                 pg.char_offset = g.char_offset;
-                pg.char_len = 0;
+                pg.char_len = g.char_len;
                 assembled.push((pg, x, -ascent + step * i as f32));
                 self.pieces -= 1;
             }
