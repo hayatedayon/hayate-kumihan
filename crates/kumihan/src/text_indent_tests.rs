@@ -1,4 +1,4 @@
-//! `text-indent` の `hanging`・`each-line` のテスト。
+//! `text-indent` と `hanging-punctuation: first` の、行の頭の位置のテスト。
 
 use crate::book::{BookParts, ChapterPart};
 use crate::display::DisplayItem;
@@ -9,6 +9,14 @@ const MARGIN: f32 = 50.0;
 
 /// 行ごとの、行の始まりの位置（横書きは左、縦書きは上）を、余白からの字の数で返す。
 fn starts(css: &str, body: &str, vertical: bool) -> Vec<i32> {
+    lines(css, body, vertical)
+        .iter()
+        .map(|start| (start / SIZE).round() as i32)
+        .collect()
+}
+
+/// 行ごとの、いちばん手前の字の位置（横書きは左、縦書きは上）を、余白からの px で返す。
+fn lines(css: &str, body: &str, vertical: bool) -> Vec<f32> {
     let book = BookParts {
         chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
@@ -47,10 +55,7 @@ fn starts(css: &str, body: &str, vertical: bool) -> Vec<i32> {
             None => lines.push((across, along)),
         }
     }
-    lines
-        .iter()
-        .map(|&(_, start)| ((start - MARGIN) / SIZE).round() as i32)
-        .collect()
+    lines.iter().map(|&(_, start)| start - MARGIN).collect()
 }
 
 /// 1 行に 10 字、字下げの行には 8 字入る。27 字は、1 行目だけ下げると 3 行、残りを下げると 4 行。
@@ -133,4 +138,77 @@ fn a_percentage_is_inherited_as_a_percentage() {
     let css = "div { text-indent: 20% } p { margin-left: 100px }";
     let body = "<div><p>ああああああ</p></div>";
     assert_eq!(starts(css, body, false), [6, 5]);
+}
+
+const FIRST: &str = "p { text-indent: 0; hanging-punctuation: first }";
+
+#[test]
+fn an_opening_bracket_hangs_out_of_the_first_line() {
+    let body = format!("<p>「{}</p><p>「ああ</p>", "あ".repeat(12));
+    for vertical in [false, true] {
+        assert_eq!(starts("p { text-indent: 0 }", &body, vertical), [0, 0, 0]);
+        // 折り返した行は出さない。次の段落の最初の行は出す。
+        assert_eq!(starts(FIRST, &body, vertical), [-1, 0, -1]);
+    }
+    // 出した分、最初の行に入る字が 1 つ増える。
+    let body = format!("<p>「{}</p>", "あ".repeat(10));
+    assert_eq!(starts(FIRST, &body, false), [-1]);
+}
+
+#[test]
+fn the_bracket_hangs_from_the_indented_position() {
+    let body = "<p>「ああ</p>";
+    let css = "p { text-indent: 2em; hanging-punctuation: first }";
+    assert_eq!(starts(css, body, false), [1]);
+    let css = "p { text-indent: 2em hanging; hanging-punctuation: first }";
+    assert_eq!(starts(css, body, false), [-1]);
+}
+
+#[test]
+fn a_narrowed_bracket_hangs_by_its_narrowed_width() {
+    // 始め括弧どうしは、前の括弧の送りが半分になる。
+    assert_eq!(lines(FIRST, "<p>「「ああ</p>", false)[0], -SIZE / 2.0);
+}
+
+#[test]
+fn a_bracket_with_ruby_hangs_and_a_first_letter_does_not() {
+    let ruby = "<p><ruby>「<rt>あ</rt></ruby>ああ</p>";
+    assert_eq!(starts(FIRST, ruby, false).last(), Some(&-1));
+    let css = "p { text-indent: 0; hanging-punctuation: first } p::first-letter { color: red }";
+    assert_eq!(starts(css, "<p>「ああ</p>", false), [0]);
+    let css = "p { text-indent: 0; hanging-punctuation: first; initial-letter: 2 }";
+    assert!(starts(css, "<p>「ああ</p>", false)
+        .iter()
+        .all(|&at| at >= 0));
+}
+
+#[test]
+fn a_bracket_in_a_table_cell_hangs() {
+    let body = "<table><tr><td><p>「ああ</p></td></tr></table>";
+    let without = starts("p { text-indent: 0 }", body, false);
+    // セルの中は、セルの要素の値（親から継いだ値）に従う。
+    let with = starts(
+        "table { hanging-punctuation: first } p { text-indent: 0 }",
+        body,
+        false,
+    );
+    assert_eq!(with, [without[0] - 1]);
+}
+
+#[test]
+fn the_end_keywords_do_not_hang_the_start() {
+    let body = "<p>「ああ</p>";
+    for value in [
+        "last",
+        "allow-end",
+        "force-end",
+        "none",
+        "first bogus",
+        "first first",
+    ] {
+        let css = format!("p {{ text-indent: 0; hanging-punctuation: {value} }}");
+        assert_eq!(starts(&css, body, false), [0], "{value}");
+    }
+    let css = "p { text-indent: 0; hanging-punctuation: first allow-end last }";
+    assert_eq!(starts(css, body, false), [-1]);
 }

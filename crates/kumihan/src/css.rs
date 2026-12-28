@@ -1500,6 +1500,10 @@ pub(crate) struct EdgeRules(u8);
 impl EdgeRules {
     /// 行末の約物を行の外へ出す。
     pub(crate) const HANG_END: u8 = 1;
+    /// 最初の行の頭の始め括弧・引用符を行の外へ出す。
+    pub(crate) const HANG_FIRST: u8 = 2;
+    /// `hanging-punctuation` が決めるビット。
+    pub(crate) const HANG: u8 = Self::HANG_END | Self::HANG_FIRST;
     /// 字下げする行と、しない行を入れ替える。
     pub(crate) const INDENT_HANGING: u8 = 4;
     /// 強制改行の後の行も字下げする。
@@ -5250,9 +5254,9 @@ fn apply_text_layout_declaration(
             });
         }
         "hanging-punctuation" => {
-            style
-                .edges
-                .set(EdgeRules::HANG_END, !v.eq_ignore_ascii_case("none"));
+            if let Some(rules) = parse_hanging_punctuation(v) {
+                style.edges.copy_from(rules, EdgeRules::HANG);
+            }
         }
         "word-spacing" => {
             style.word_spacing = if v.eq_ignore_ascii_case("normal") {
@@ -9227,6 +9231,30 @@ fn parse_text_indent(v: &str, em_base: f32, ctx: &ResolveContext) -> Option<(f32
     Some((length?, rules))
 }
 
+/// `hanging-punctuation` の値: `none | [ first || [ force-end | allow-end ] || last ]`。
+/// 行末の 3 つの語は、どれも同じ行末のぶら下げにする。読めない語があれば読まない。
+fn parse_hanging_punctuation(v: &str) -> Option<EdgeRules> {
+    let mut rules = EdgeRules::default();
+    if v.trim().eq_ignore_ascii_case("none") {
+        return Some(rules);
+    }
+    let (mut first, mut end, mut last) = (false, false, false);
+    for token in v.split_ascii_whitespace() {
+        let seen = match &*ascii_lower(token) {
+            "first" => &mut first,
+            "force-end" | "allow-end" => &mut end,
+            "last" => &mut last,
+            _ => return None,
+        };
+        if std::mem::replace(seen, true) {
+            return None;
+        }
+    }
+    rules.set(EdgeRules::HANG_FIRST, first);
+    rules.set(EdgeRules::HANG_END, end || last);
+    (first || end || last).then_some(rules)
+}
+
 /// `font-size` のキーワード（`font` の一括指定の大きさにも書ける）。
 fn is_font_size_keyword(v: &str) -> bool {
     matches!(
@@ -12770,7 +12798,8 @@ mod tests {
         assert!(style.direction_rtl);
         assert!(style.break_all);
         assert_eq!(style.hyphens, Some(Hyphens::None));
-        assert!(style.edges.has(EdgeRules::HANG_END));
+        assert!(style.edges.has(EdgeRules::HANG_FIRST));
+        assert!(!style.edges.has(EdgeRules::HANG_END));
         assert_eq!(style.text_align_last, Some(TextAlign::Center));
         assert_eq!(style.text_wrap, TextWrap::Nowrap);
         assert!(style.italic);

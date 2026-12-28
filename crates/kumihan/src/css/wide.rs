@@ -105,7 +105,7 @@ table! {
     ["overflow-wrap", "word-wrap"] true => |d, s| { cp!(d, s; overflow_wrap); }
     ["line-break"] true => |d, s| { cp!(d, s; line_break); }
     ["text-justify"] true => |d, s| { cp!(d, s; text_justify); }
-    ["hanging-punctuation"] true => |d, s| { d.edges.copy_from(s.edges, EdgeRules::HANG_END); }
+    ["hanging-punctuation"] true => |d, s| { d.edges.copy_from(s.edges, EdgeRules::HANG); }
     ["direction"] true => |d, s| { cp!(d, s; direction_rtl); }
     ["image-orientation"] true => |d, s| { d.images.set_as_stored(s.images.as_stored()); }
     ["image-rendering"] true => |d, s| { d.images.set_rendering(s.images.rendering()); }

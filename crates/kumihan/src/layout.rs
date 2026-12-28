@@ -1706,6 +1706,47 @@ fn head_prohibited_loose(c: char) -> bool {
     )
 }
 
+/// `hanging-punctuation: first` が行の外へ出す字: 始め括弧（Ps）、引用符（Pi・Pf と `'`・`"`）、
+/// 全角の空白。
+fn hangs_at_start(c: char) -> bool {
+    matches!(
+        c,
+        '(' | '['
+            | '{'
+            | '（'
+            | '［'
+            | '｛'
+            | '｟'
+            | '｢'
+            | '「'
+            | '『'
+            | '【'
+            | '〔'
+            | '〖'
+            | '〘'
+            | '〚'
+            | '〈'
+            | '《'
+            | '〝'
+            | '⦅'
+            | '"'
+            | '\''
+            | '\u{ab}'
+            | '\u{bb}'
+            | '\u{2018}'
+            | '\u{2019}'
+            | '\u{201a}'
+            | '\u{201b}'
+            | '\u{201c}'
+            | '\u{201d}'
+            | '\u{201e}'
+            | '\u{201f}'
+            | '\u{2039}'
+            | '\u{203a}'
+            | '\u{3000}'
+    )
+}
+
 fn hanging_punctuation(c: char) -> bool {
     matches!(c, '、' | '。' | '，' | '．' | ',' | '.')
 }
@@ -11227,6 +11268,13 @@ fn chapter_segments(
                         // `auto`・`scroll` の箱の中の折り返さない行は、紙の版面で折り返す。
                         // 表の幅の決め方は変えない。
                         let mut style = BreakStyle::of(&block_style);
+                        // 最初の整形行だけ。`::first-letter` と `initial-letter` の字は出さない。
+                        if block_style.edges.has(EdgeRules::HANG_FIRST)
+                            && flushed == 0
+                            && first_letter_style.is_none()
+                        {
+                            style.flags |= BreakStyle::HANG_FIRST;
+                        }
                         if !book.fixed_layout
                             && !in_row
                             && chain.iter().zip(&block_refs).any(|((_, st), elem)| {
@@ -13274,7 +13322,7 @@ fn chapter_segments(
                         }),
                         border: line_border(&style),
                         padding: style.padding,
-                        line_style: BreakStyle::default(),
+                        line_style: BreakStyle::of_cell(&style),
                         height: run
                             .shared
                             .paper
@@ -13749,6 +13797,8 @@ impl BreakStyle {
     const INDENT_EACH_LINE: u8 = 16;
     /// `text-indent` の割合。
     const INDENT_PERCENT: u8 = 32;
+    /// `hanging-punctuation: first`。ブロックの最初の区間にだけ立てる。
+    const HANG_FIRST: u8 = 64;
     /// 行分けが字下げを足す指定。
     const INDENT_RULES: u8 = Self::INDENT_HANGING | Self::INDENT_EACH_LINE | Self::INDENT_PERCENT;
 
@@ -13770,6 +13820,23 @@ impl Default for BreakStyle {
 }
 
 impl BreakStyle {
+    /// 表のセルの行分けの指定。行の高さのほかは、流し込みの本の行の切れ目を変えないように
+    /// 継がない。行の頭の位置を決める指定（字下げの語と割合、`first`）だけは、セルの要素の値を使う。
+    fn of_cell(style: &ComputedStyle) -> Self {
+        let own = Self::of(style);
+        let head = Self::INDENT_RULES
+            | if style.edges.has(EdgeRules::HANG_FIRST) {
+                Self::HANG_FIRST
+            } else {
+                0
+            };
+        Self {
+            indent_share: own.indent_share,
+            flags: own.flags & head | (head & Self::HANG_FIRST),
+            ..Self::default()
+        }
+    }
+
     fn of(style: &ComputedStyle) -> Self {
         use crate::css::WhiteSpace;
         let flag = |on: bool, flag: u8| if on { flag } else { 0 };
@@ -13875,8 +13942,12 @@ struct LineBreaker<'a> {
     /// 割合の字下げ（行の長さの何倍か）と、それを掛ける長さ。
     indent_share: f32,
     indent_base: f32,
-    /// 今の行に足す字下げ。
+    /// 今の行に足す字下げ。行の外へ出す字の分は、引いてある。
     line_indent: f32,
+    /// 最初の行の頭の始め括弧を行の外へ出すかを、まだ見ていない。
+    hang_first: bool,
+    /// 今の行で行の外へ出す、頭の字の幅。
+    line_hang: f32,
     /// 次の行は、段落の頭か、字下げを数え直す強制改行の後。
     indent_head: bool,
     /// 今の行は、そういう行。
@@ -14018,6 +14089,8 @@ impl<'a> LineBreaker<'a> {
             indent_share: 0.0,
             indent_base: 0.0,
             line_indent: 0.0,
+            hang_first: false,
+            line_hang: 0.0,
             indent_head: true,
             at_indent_head: true,
             max_len: f32::INFINITY,
@@ -14035,6 +14108,7 @@ impl<'a> LineBreaker<'a> {
         breaker.inter_character = style.has(BreakStyle::INTER_CHARACTER);
         breaker.indent_rules = style.flags & BreakStyle::INDENT_RULES;
         breaker.indent_share = f32::from(style.indent_share) * 1e-4;
+        breaker.hang_first = style.has(BreakStyle::HANG_FIRST);
         breaker
     }
 
@@ -14554,6 +14628,25 @@ impl<'a> LineBreaker<'a> {
             .or_else(|| (at_head && !breaks.is_empty()).then_some(0))
     }
 
+    /// 次に読む字が行の外へ出す始め括弧なら、その送りの幅。詰めた後の送りを使う。
+    fn start_hang(&self) -> f32 {
+        let head = self.rest().find(|item| {
+            !matches!(
+                item,
+                Item::Indent(_) | Item::Space(_) | Item::EndInset(_) | Item::AlignChange(..)
+            )
+        });
+        let glyph = match head {
+            Some(Item::Glyph(g)) => Some(g),
+            Some(Item::Ruby { base, .. }) => base.first(),
+            Some(Item::Sideways(glyphs, _)) => glyphs.first(),
+            _ => None,
+        };
+        glyph
+            .filter(|g| !g.annotation && hangs_at_start(g.ch))
+            .map_or(0.0, |g| g.advance)
+    }
+
     /// `indent_rules` があるとき、今の行に足す字下げ。
     fn indent_of_line(&self) -> f32 {
         let hanging = self.indent_rules & BreakStyle::INDENT_HANGING != 0;
@@ -14590,13 +14683,19 @@ impl<'a> LineBreaker<'a> {
         }
         let full_len = max_len;
         let mut max_len = full_len - self.end_inset;
+        self.line_hang = if std::mem::take(&mut self.hang_first) {
+            self.start_hang()
+        } else {
+            0.0
+        };
+        self.line_indent = -self.line_hang;
         if self.indent_rules != 0 {
             // 回り込みや `text-wrap` の試しで行が狭いときも、割合は元の行の長さに掛ける。
             self.indent_base = self.formula_len.or(self.full_len).unwrap_or(full_len);
             self.at_indent_head = std::mem::take(&mut self.indent_head);
-            self.line_indent = self.indent_of_line();
-            max_len -= self.line_indent;
+            self.line_indent += self.indent_of_line();
         }
+        max_len -= self.line_indent;
         self.max_len = max_len;
         self.line_inset = self.end_inset;
         if let Some(mut word) = self.long_word.take() {
@@ -14746,7 +14845,7 @@ impl<'a> LineBreaker<'a> {
                     self.indent_px = *px;
                     self.consume();
                     max_len += self.line_indent;
-                    self.line_indent = self.indent_of_line();
+                    self.line_indent = self.indent_of_line() - self.line_hang;
                     max_len -= self.line_indent;
                     self.max_len = max_len;
                     continue;
