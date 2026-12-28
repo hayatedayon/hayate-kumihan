@@ -1,6 +1,7 @@
 //! 表の組み方。行の指定を作り、升目に置き、枠と背景を描く。
 
 use super::*;
+use crate::html::ElemChain;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// 表の枠の線（幅、色、種類）。四辺をまとめて 1 つの線で引くので、種類は線のある最初の辺のもの。
@@ -565,6 +566,62 @@ pub(super) fn index_rows(placed: &[PlacedCell], rows: usize) -> RowIndex {
         })
         .collect();
     RowIndex { cells, covered }
+}
+
+/// 表を包む箱から見た、いま読んでいるブロックの場所。
+pub(super) struct BlockPlace<'a> {
+    /// ブロックが表の行なら、その指定。
+    pub(super) row: Option<&'a RowSpec>,
+    /// ブロックと祖先の、節の番号とスタイル。
+    pub(super) chain: &'a [(u32, Arc<ComputedStyle>)],
+    /// 祖先の深さごとの要素。
+    pub(super) block_rows: &'a [ElemId],
+    /// 直前のブロックの祖先。
+    pub(super) previous: Option<ElemChain<'a>>,
+    /// このブロックで表の指定を作った（表の最初の行）。
+    pub(super) new_table: bool,
+    /// 下の題を、表の後ろに置くまで持っている。
+    pub(super) caption_waiting: bool,
+}
+
+/// 包む箱の前後の余白を表の前後に足すか（[`TableSpec::beside`]）を、ブロックの来る順から立てる。
+/// `open` は、まだ閉じていない、包む箱を持つ表。
+pub(super) fn mark_box_sides(open: &mut Vec<Arc<TableSpec>>, place: BlockPlace<'_>) {
+    // このブロックが表の外なら、表は閉じた。包む箱の中にまだ中身があれば、後ろの余白は
+    // 表の後ろに足さない。
+    let inside = |id: u32| place.chain.iter().any(|(node, _)| *node == id);
+    while let Some(t) = open.pop_if(|t| !inside(t.id)) {
+        if inside(t.wrapper_id) {
+            t.beside[1].store(true, Relaxed);
+        }
+    }
+    let entered = place.row.filter(|row| {
+        row.table.wrapper.is_some() && open.last().is_none_or(|t| !Arc::ptr_eq(t, &row.table))
+    });
+    if let Some(row) = entered {
+        // 表の指定を作った行で、前のブロックが同じ箱にあれば、前の余白は表の前に足さない。
+        // 入れ子の表の後で外の表に戻る行は、指定を作らない。
+        let wrapper_row = place
+            .chain
+            .iter()
+            .position(|(node, _)| *node == row.table.wrapper_id)
+            .map(|depth| place.block_rows[depth]);
+        let filled_before = place.new_table
+            && place
+                .previous
+                .zip(wrapper_row)
+                .is_some_and(|(previous, wrapper)| previous.ids().contains(&wrapper));
+        if filled_before {
+            row.table.beside[0].store(true, Relaxed);
+        }
+        open.push(Arc::clone(&row.table));
+    }
+    // 下の題は表の後ろに置くので、待っている間は、開いた表の後ろに囲む箱の中身がある。
+    if place.caption_waiting {
+        for table in open.iter() {
+            table.beside[1].store(true, Relaxed);
+        }
+    }
 }
 
 /// 最初の `thead` の行を表の先頭へ、最初の `tfoot` の行を末尾へ移す。ほかの行の順は変えない。

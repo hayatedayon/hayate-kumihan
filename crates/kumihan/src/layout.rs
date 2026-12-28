@@ -11005,41 +11005,17 @@ fn chapter_segments(
             );
             shared_row_spec(&mut last_row_spec, spec)
         });
-        // このブロックが表の外なら、表は閉じた。包む箱の中にまだ中身があれば、後ろの余白は
-        // 表の後ろに足さない。
-        let inside = |id: u32| chain.iter().any(|(node, _)| *node == id);
-        while let Some(t) = open_tables.pop_if(|t| !inside(t.id)) {
-            if inside(t.wrapper_id) {
-                t.beside[1].store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        if let Some(row) = row_spec.as_ref().filter(|row| row.table.wrapper.is_some()) {
-            if open_tables
-                .last()
-                .is_none_or(|t| !Arc::ptr_eq(t, &row.table))
-            {
-                // 表の指定を作った行（表の最初の行）で、前のブロックが同じ箱にあれば、前の余白は
-                // 表の前に足さない。入れ子の表の後で外の表に戻る行は、指定を作らない。
-                let wrapper_row = chain
-                    .iter()
-                    .position(|(node, _)| *node == row.table.wrapper_id)
-                    .map(|depth| block_rows[depth]);
-                let filled_before = table_specs.len() > known_tables
-                    && prev_elem
-                        .zip(wrapper_row)
-                        .is_some_and(|(prev, wrapper)| elems.chain(prev).ids().contains(&wrapper));
-                if filled_before {
-                    row.table.beside[0].store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                open_tables.push(Arc::clone(&row.table));
-            }
-        }
-        // 下の題は表の後ろに置くので、待っている間は、開いた表の後ろに囲む箱の中身がある。
-        if !deferred_caption.is_empty() {
-            for table in &open_tables {
-                table.beside[1].store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
+        table::mark_box_sides(
+            &mut open_tables,
+            table::BlockPlace {
+                row: row_spec.as_deref(),
+                chain: &chain,
+                block_rows: &block_rows,
+                previous: prev_elem.map(|prev| elems.chain(prev)),
+                new_table: table_specs.len() > known_tables,
+                caption_waiting: !deferred_caption.is_empty(),
+            },
+        );
         prev_elem = Some(block.elem);
         // 表の指定が替わり、入れ子でもなければ、この行は前の行と別の表の始まり。
         let mut starts_table = row_spec.as_ref().is_some_and(|row| {
