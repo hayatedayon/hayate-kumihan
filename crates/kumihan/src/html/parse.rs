@@ -305,6 +305,8 @@ struct OpenRuby {
     runs: Vec<(usize, InlineContext)>,
     /// 親の字の中の `<br>`。`base` の字の番号と、`<br>` の要素の行。
     breaks: Vec<(usize, ElemId)>,
+    /// 親の字と読みの組。
+    pairs: Pairing,
 }
 
 /// 1 つの `ruby` で範囲を控える要素の上限。超えた要素の `::before`・`::after` は出さない。
@@ -328,6 +330,8 @@ impl OpenRuby {
     fn push_base(&mut self, current: &mut Vec<Inline>, mark_empty: bool) {
         let base = std::mem::take(&mut self.base);
         self.base_chars = 0;
+        // 行内にした親の字は、もう組にならない。
+        self.pairs = Pairing::default();
         // `<br>` は、区切りの中でも改行の行内にする。字の番号は増える順なので、親の字は 1 回だけたどる。
         let mut chars = base.char_indices();
         let mut passed = 0;
@@ -434,6 +438,30 @@ impl OpenRuby {
     fn line_break(&mut self) {
         self.rt.line_break();
         self.rt_chars += 1;
+    }
+
+    /// `rt`・`rb`・`rtc`・`rp` のタグの所で、そこまでの読みか親の字を組の片方にする。呼ぶ前に
+    /// 読みの区間を閉じる。
+    fn end_part(&mut self) {
+        if self.in_rt {
+            self.pairs.reading(self.rt.done.len());
+        } else {
+            self.pairs.base(self.base_chars);
+        }
+    }
+
+    /// 組を閉じて取り出す。組が 1 つまでのルビは空。
+    #[inline]
+    fn take_pairs(&mut self) -> Vec<RubyPair> {
+        // ほとんどのルビは読みが 1 つで、組は 1 つしかできない。
+        if self.pairs.is_single(self.base_chars, self.in_rt) {
+            return Vec::new();
+        }
+        self.rt.flush();
+        if self.in_rt {
+            self.end_part();
+        }
+        std::mem::take(&mut self.pairs).finish(self.base_chars, self.rt.done.len())
     }
 
     /// 要素の範囲を控える。`element.end` が `usize::MAX` なら、開いたままの要素として、その番号を返す。
@@ -597,6 +625,7 @@ fn close_ruby(
     for mut open in ruby.drain(from..) {
         open.close_marks();
         origins.append(block, current.len(), &mut open.sources);
+        let pairs = open.take_pairs();
         let (rt, rt_runs) = std::mem::take(&mut open.rt).finish();
         if rt.is_empty() {
             open.push_base(current, mark_empty);
@@ -606,6 +635,7 @@ fn close_ruby(
             base: open.take_base_runs(),
             rt: rt_runs,
             breaks: std::mem::take(&mut open.breaks),
+            pairs,
         };
         let runs = RubyRuns::new(divisions, open.ctx.link.as_deref());
         let OpenRuby {
@@ -1588,6 +1618,7 @@ fn parse_with_base(
                     if let Some(mut open) = ruby.pop() {
                         open.close_marks();
                         origins.append(blocks.len(), current.len(), &mut open.sources);
+                        let pairs = open.take_pairs();
                         let (rt, rt_runs) = std::mem::take(&mut open.rt).finish();
                         if rt.is_empty() {
                             let from = current.len();
@@ -1605,6 +1636,7 @@ fn parse_with_base(
                                 base: open.take_base_runs(),
                                 rt: rt_runs,
                                 breaks: std::mem::take(&mut open.breaks),
+                                pairs,
                             };
                             let runs = RubyRuns::new(divisions, open.ctx.link.as_deref());
                             let OpenRuby {
@@ -1659,6 +1691,7 @@ fn parse_with_base(
                         open: Vec::new(),
                         runs: Vec::new(),
                         breaks: Vec::new(),
+                        pairs: Pairing::default(),
                     });
                     // ルビの印は、中の画像や改行より前に置く。親の字は、後で `ruby` の行内に付く。
                     origins.push(blocks.len(), current.len(), Part::anchor(lexeme.start));
@@ -1675,6 +1708,7 @@ fn parse_with_base(
                 if let Some(open) = ruby.last_mut() {
                     // 読みの区間はタグで区切れる（`<rt>` ごとの前後の空白を落とす）。
                     open.rt.flush();
+                    open.end_part();
                     open.in_rt = parts.rt;
                 }
             }

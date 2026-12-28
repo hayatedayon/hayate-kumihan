@@ -1,0 +1,199 @@
+//! `rt` が 2 つ以上あるルビを、行と `br` で親文字と読みの組の境に合わせて分けること。
+#![cfg(feature = "epub")]
+
+mod common;
+
+use common::{epub_bytes, xhtml, EpubItem};
+use hayate_kumihan::{
+    display::GlyphRole, formats::Format, search::search_book, speech::SpeechOptions, Book,
+    DisplayItem, Engine, LayoutSettings, OpenOptions, SearchOptions,
+};
+
+const FONT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fonts/HayateTestSerif.ttf"
+);
+
+fn open(body: &str, vertical: bool) -> Book {
+    let mode = if vertical {
+        "vertical-rl"
+    } else {
+        "horizontal-tb"
+    };
+    let head = format!("<style>html{{writing-mode:{mode}}} p{{text-indent:0}}</style>");
+    let item = |id, href, media| EpubItem { id, href, media };
+    let bytes = epub_bytes(
+        "t",
+        &[item("c", "c.xhtml", "application/xhtml+xml")],
+        &["c"],
+        &[("c.xhtml", xhtml(&head, body).into_bytes())],
+    );
+    OpenOptions::default()
+        .open_bytes(&bytes, Format::Epub)
+        .unwrap()
+}
+
+fn engine() -> (Engine, LayoutSettings) {
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let font = engine.load_user_font_file(FONT).unwrap();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = font.families[0].clone();
+    settings.page_width = 500.0;
+    settings.page_height = 500.0;
+    settings.margin = Some(40.0);
+    (engine, settings)
+}
+
+/// 行（縦組みは列）ごとの親文字と読み。
+fn lines(body: &str, vertical: bool) -> Vec<(String, String)> {
+    let (engine, settings) = engine();
+    let page = engine
+        .session(open(body, vertical))
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages
+        .remove(0);
+    let collect = |role| {
+        let mut out: Vec<(i32, String)> = Vec::new();
+        for item in page.items() {
+            let DisplayItem::Glyph(g) = item else {
+                continue;
+            };
+            if g.role() != role {
+                continue;
+            }
+            let cell = g.cell();
+            let at = if vertical { cell.x } else { cell.y } as i32;
+            match out.iter_mut().find(|line| line.0 == at) {
+                Some(line) => line.1.push(g.source_char()),
+                None => out.push((at, g.source_char().to_string())),
+            }
+        }
+        out.into_iter().map(|line| line.1)
+    };
+    collect(GlyphRole::Base)
+        .zip(collect(GlyphRole::Annotation))
+        .collect()
+}
+
+fn own(lines: &[(&str, &str)]) -> Vec<(String, String)> {
+    lines
+        .iter()
+        .map(|&(base, reading)| (base.to_owned(), reading.to_owned()))
+        .collect()
+}
+
+#[test]
+fn a_break_between_pairs_keeps_each_reading_with_its_base() {
+    // 読みの字数は親文字の数の比にならない（3 と 1）。
+    for body in [
+        "<p><ruby>熟<rt>じゅく</rt><br/>語<rt>ご</rt></ruby></p>",
+        "<p><ruby>熟<rt>じゅく</rt>語<br/><rt>ご</rt></ruby></p>",
+        "<p><ruby><rb>熟</rb><br/><rb>語</rb><rt>じゅく</rt><rt>ご</rt></ruby></p>",
+    ] {
+        for vertical in [false, true] {
+            let expected = if body.contains("語<br/>") {
+                // `br` が組の中（2 組目の終わり）にある形は、組の境で分かれる。
+                own(&[("熟語", "じゅくご")])
+            } else {
+                own(&[("熟", "じゅく"), ("語", "ご")])
+            };
+            assert_eq!(lines(body, vertical), expected, "{body} {vertical}");
+        }
+    }
+}
+
+#[test]
+fn a_line_break_between_pairs_keeps_each_reading_with_its_base() {
+    // 1 行は 20 字。19 字の後ろには、熟語の 1 字だけが入る。
+    let filler = "あ".repeat(19);
+    let body = format!("<p>{filler}<ruby>熟<rt>じゅく</rt>語<rt>ご</rt></ruby></p>");
+    for vertical in [false, true] {
+        assert_eq!(
+            lines(&body, vertical),
+            own(&[(format!("{filler}熟").as_str(), "じゅく"), ("語", "ご")]),
+            "{vertical}"
+        );
+    }
+}
+
+#[test]
+fn a_first_pair_that_does_not_fit_moves_to_the_next_line_whole() {
+    // 1 組目が 2 字で、行には 1 字分しか残らない。
+    let filler = "あ".repeat(19);
+    let body = format!("<p>{filler}<ruby>一昨<rt>おととい</rt>日<rt>ひ</rt></ruby></p>");
+    for vertical in [false, true] {
+        let found = lines(&body, vertical);
+        assert_eq!(found.len(), 1, "{found:?} {vertical}");
+        assert_eq!(found[0].1, "おとといひ", "{vertical}");
+        let (engine, settings) = engine();
+        let page = engine
+            .session(open(&body, vertical))
+            .unwrap()
+            .layout(&settings)
+            .unwrap()
+            .pages
+            .remove(0);
+        let at = |c: char| {
+            page.items()
+                .iter()
+                .find_map(|item| match item {
+                    DisplayItem::Glyph(g) if g.source_char() == c => {
+                        let cell = g.cell();
+                        Some(if vertical { cell.x } else { cell.y } as i32)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_ne!(at('あ'), at('一'), "{vertical}");
+        assert_eq!(at('一'), at('日'), "{vertical}");
+    }
+}
+
+#[test]
+fn two_readings_in_a_row_keep_their_order() {
+    let body = "<p><ruby>漢字<rt>かん</rt><rt>じ</rt></ruby></p>";
+    let book = open(body, false);
+    assert_eq!(
+        book.chapter(0).unwrap().plain_text().unwrap().to_string(),
+        "漢字"
+    );
+    assert_eq!(
+        search_book(&book, "漢字", &SearchOptions::default())
+            .unwrap()
+            .hits
+            .len(),
+        1
+    );
+    let readings = book.chapter(0).unwrap().ruby_readings().unwrap();
+    assert_eq!(readings.len(), 1);
+    assert_eq!(readings[0].reading, "かんじ");
+    let (engine, settings) = engine();
+    let mut session = engine.session(open(body, false)).unwrap();
+    let spoken: String = session
+        .speech_segments(0, &settings, &SpeechOptions::default())
+        .unwrap()
+        .segments
+        .iter()
+        .map(|segment| segment.spoken.as_str())
+        .collect();
+    assert_eq!(spoken, "かんじ");
+}
+
+#[test]
+fn generated_characters_of_each_reading_go_before_that_reading() {
+    let body = "<style>rt::before{content:\"（\"}</style>\
+                <p><ruby>熟<rt>じゅく</rt>語<rt>ご</rt></ruby></p>";
+    for vertical in [false, true] {
+        assert_eq!(
+            lines(body, vertical),
+            own(&[("熟語", "（じゅく（ご")]),
+            "{vertical}"
+        );
+    }
+}

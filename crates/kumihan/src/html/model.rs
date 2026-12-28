@@ -146,6 +146,8 @@ pub(crate) struct RubyDivisions {
     pub rt: Vec<BaseRun>,
     /// 親の字の中の `<br>`。`base` の字の番号（そこには `\n` がある）と、`<br>` の要素の行。
     pub breaks: Vec<(usize, ElemId)>,
+    /// 親の字と読みの組。組が 2 つ以上のときだけ持つ。
+    pub pairs: Vec<RubyPair>,
 }
 
 impl RubyRuns {
@@ -154,7 +156,7 @@ impl RubyRuns {
         if divisions == RubyDivisions::default() {
             return RubyRuns(Divisions::None);
         }
-        if divisions.base.is_empty() && divisions.breaks.is_empty() {
+        if divisions.base.is_empty() && divisions.breaks.is_empty() && divisions.pairs.is_empty() {
             if let [only] = divisions.rt.as_slice() {
                 if only.start == 0 && only.ctx.link.as_deref() == link {
                     return RubyRuns(Divisions::Reading(only.ctx.elem));
@@ -191,6 +193,10 @@ impl RubyRuns {
 
     pub(crate) fn breaks(&self) -> &[(usize, ElemId)] {
         self.many().map_or(&[], |d| &d.breaks)
+    }
+
+    pub(crate) fn pairs(&self) -> &[RubyPair] {
+        self.many().map_or(&[], |d| &d.pairs)
     }
 }
 

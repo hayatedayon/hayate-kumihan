@@ -273,9 +273,19 @@ impl GlyphMarks {
     const BEFORE_SOFT_HYPHEN: u8 = 1;
     const KEPT_SPACE: u8 = 2;
     const TAB: u8 = 4;
+    /// ルビの親の字と読みで、組の始まる字形。
+    const PAIR_START: u8 = 8;
 
     fn before_soft_hyphen(self) -> bool {
         self.0 & Self::BEFORE_SOFT_HYPHEN != 0
+    }
+
+    fn pair_start(self) -> bool {
+        self.0 & Self::PAIR_START != 0
+    }
+
+    fn set_pair_start(&mut self) {
+        self.0 |= Self::PAIR_START;
     }
 
     fn set_before_soft_hyphen(&mut self) {
@@ -3484,9 +3494,24 @@ fn push_broken_ruby(ruby: Item, breaks: &[u32], items: &mut Vec<Item>) {
         });
         return;
     }
-    let total = base.len();
-    let count = ruby_count(&rt);
-    let (mut done, mut done_rt) = (0, 0);
+    // 字形を行へ移す前に、行ごとの読みの終わりを数える。
+    let uptos: Vec<usize> = {
+        let mut split = RubySplit::new(&base, &rt);
+        let mut done = 0;
+        breaks
+            .iter()
+            .map(|&end| {
+                done += base[done..]
+                    .iter()
+                    .take_while(|g| g.char_offset < end)
+                    .count();
+                split.reading(done)
+            })
+            .chain([ruby_count(&rt)])
+            .collect()
+    };
+    let mut uptos = uptos.into_iter();
+    let mut done_rt = 0;
     // 行ごとに残りを作り直さないよう、親の字と読みの字を前から 1 回だけ取り出す。
     let mut base = base.into_iter().peekable();
     let mut rt = rt.into_iter().peekable();
@@ -3494,11 +3519,8 @@ fn push_broken_ruby(ruby: Item, breaks: &[u32], items: &mut Vec<Item>) {
         let line: Vec<Glyph> =
             std::iter::from_fn(|| base.next_if(|g| end.is_none_or(|end| g.char_offset < end)))
                 .collect();
-        done += line.len();
         // 読みは前進幅のある字形で数える。
-        let upto = (count * done + total / 2)
-            .checked_div(total)
-            .unwrap_or(count);
+        let upto = uptos.next().unwrap_or(usize::MAX);
         let mut reading: Vec<Glyph> = std::iter::from_fn(|| {
             let g = rt.next_if(|g| g.advance <= 0.0 || done_rt < upto)?;
             done_rt += usize::from(g.advance > 0.0);
@@ -3531,6 +3553,112 @@ fn push_broken_ruby(ruby: Item, breaks: &[u32], items: &mut Vec<Item>) {
         if let Some(end) = end {
             items.push(Item::Break(end));
         }
+    }
+}
+
+/// 組の境の字形に印を付ける。`base_at` は親の字の番号の本文での位置、読みの字形は
+/// `rt_from` からの読みの字の番号を持つ。片側の字が進まない境には付けない。
+fn mark_ruby_pairs(
+    base: &mut [Glyph],
+    rt_glyphs: &mut [Glyph],
+    pairs: &[crate::html::RubyPair],
+    rt: &str,
+    rt_from: usize,
+    base_at: impl Fn(usize) -> usize,
+) {
+    let (mut base_next, mut rt_next, mut byte, mut chars) = (0, 0, 0, rt_from);
+    let (mut base_last, mut rt_last) = (0, 0);
+    for pair in pairs {
+        let at = base_at(pair.base_end as usize);
+        while base
+            .get(base_next)
+            .is_some_and(|g| (g.char_offset as usize) < at)
+        {
+            base_next += 1;
+        }
+        let end = rt.floor_char_boundary(pair.rt_end as usize).max(byte);
+        chars += rt[byte..end].chars().count();
+        byte = end;
+        while rt_glyphs
+            .get(rt_next)
+            .is_some_and(|g| (g.char_offset as usize) < chars)
+        {
+            rt_next += 1;
+        }
+        if base_next <= base_last || base_next >= base.len() || rt_next <= rt_last {
+            continue;
+        }
+        base[base_next].marks.set_pair_start();
+        if let Some(g) = rt_glyphs.get_mut(rt_next) {
+            g.marks.set_pair_start();
+        }
+        (base_last, rt_last) = (base_next, rt_next);
+    }
+}
+
+/// 行と `<br>` で分けるルビの、読みを分ける位置。組の境では読みも組の境で分け、組の中では
+/// 親の字の数の比で分ける。親の字の前から順にたどる。
+struct RubySplit<'a> {
+    base: &'a [Glyph],
+    rt: &'a [Glyph],
+    /// 今の組の、親の字の始まりと終わり。
+    from: usize,
+    to: usize,
+    /// その組の前までと、組の終わりまでの、読みの前進幅のある字形の数。
+    read: usize,
+    read_to: usize,
+    /// 次に見る読みの字形。
+    rt_next: usize,
+}
+
+impl<'a> RubySplit<'a> {
+    fn new(base: &'a [Glyph], rt: &'a [Glyph]) -> Self {
+        // 分けた後ろ側は、先頭の字形が組の始まりのことがある。
+        let skip = usize::from(base.first().is_some_and(|g| g.marks.pair_start()));
+        let mut split = RubySplit {
+            base,
+            rt,
+            from: 0,
+            to: 0,
+            read: 0,
+            read_to: 0,
+            rt_next: 0,
+        };
+        split.advance(skip);
+        split
+    }
+
+    /// 次の組へ進む。`skip` は、読みの先頭で飛ばす組の始まりの数。
+    fn advance(&mut self, mut skip: usize) {
+        self.from = self.to;
+        self.read = self.read_to;
+        let after = self.from + 1;
+        self.to = self.base[after.min(self.base.len())..]
+            .iter()
+            .position(|g| g.marks.pair_start())
+            .map_or(self.base.len(), |i| after + i);
+        while let Some(g) = self.rt.get(self.rt_next) {
+            if g.marks.pair_start() {
+                if skip == 0 {
+                    break;
+                }
+                skip -= 1;
+            }
+            self.read_to += usize::from(g.advance > 0.0);
+            self.rt_next += 1;
+        }
+    }
+
+    /// 親の字の `done` 字形までに付ける、読みの前進幅のある字形の数。`done` は減らさない。
+    fn reading(&mut self, done: usize) -> usize {
+        while done >= self.to && self.to < self.base.len() {
+            self.advance(1);
+        }
+        let len = self.to - self.from;
+        let part = self.read_to - self.read;
+        (part * done.min(self.to).saturating_sub(self.from) + len / 2)
+            .checked_div(len)
+            .map_or(self.read_to, |n| self.read + n)
     }
 }
 
@@ -11701,6 +11829,7 @@ fn chapter_segments(
                         // 区切りの始まりは増える順なので、読みの字は 1 回だけたどる。
                         let mut chars = rt.char_indices();
                         let mut passed = 0;
+                        let mut read = 0;
                         for (i, rt_run) in rt_runs.iter().enumerate() {
                             let to = rt_runs.get(i + 1).map_or(rt.len(), |next| {
                                 let byte = chars.nth(next.start - passed).map(|c| c.0);
@@ -11709,6 +11838,11 @@ fn chapter_segments(
                             });
                             let text = &rt[from..to];
                             from = to;
+                            // 字形は読みの中の字の番号を持つ（組の境と、要素の足す字を置く所に使う）。
+                            let at = *char_offset + read;
+                            if rt_runs.len() > 1 {
+                                read += text.chars().count();
+                            }
                             let own = resolve_in_ruby(
                                 &mut style_cache,
                                 elems,
@@ -11741,7 +11875,7 @@ fn chapter_segments(
                                 own.font_size * reading_scale,
                                 vertical,
                                 &look,
-                                *char_offset,
+                                at,
                             ));
                         }
                     }
@@ -11909,6 +12043,16 @@ fn chapter_segments(
                                 _ => None,
                             })
                             .collect();
+                    }
+                    if !ruby_runs.pairs().is_empty() {
+                        mark_ruby_pairs(
+                            &mut base_glyphs,
+                            &mut rt_glyphs,
+                            ruby_runs.pairs(),
+                            rt,
+                            *char_offset,
+                            |at| *char_offset + before.at(at) as usize,
+                        );
                     }
                     let marks = elems.ruby_marks(ctx.elem);
                     if (has_before || has_after) && !marks.is_empty() {
@@ -14300,14 +14444,29 @@ impl<'a> LineBreaker<'a> {
                             acc += base[fit].advance;
                             fit += 1;
                         }
+                        // 組の境があれば、収まる中で最後の境で分ける。無ければ次の行へ送り、
+                        // 行の頭でも収まらない組だけを途中で分ける。
+                        if fit < base.len() {
+                            let start = base[1..=fit]
+                                .iter()
+                                .rposition(|g| g.marks.pair_start() && !g.flags.held());
+                            if let Some(start) = start {
+                                fit = start + 1;
+                            } else if base[fit..].iter().any(|g| g.marks.pair_start())
+                                && line
+                                    .iter()
+                                    .any(|i| !matches!(i, Item::Indent(_) | Item::Space(_)))
+                            {
+                                fit = 0;
+                            }
+                        }
                         // 字のまとまりの途中では分けない。
                         while fit > 0 && base.get(fit).is_some_and(|g| g.flags.held()) {
                             fit -= 1;
                         }
                         if fit >= 1 && fit < base.len() {
                             // 読みは前進幅のある字形で数え、記号は親の字と同じ側に残す。
-                            let count = ruby_count(rt);
-                            let rt_fit = (count * fit + base.len() / 2) / base.len();
+                            let rt_fit = RubySplit::new(base, rt).reading(fit);
                             let cut = rt
                                 .iter()
                                 .enumerate()

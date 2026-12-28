@@ -628,9 +628,11 @@ impl PaginationCache {
     /// their sizes from it, and the accents above and below to stretch to the width of
     /// their base, which moves where pages break,
     /// when the fonts of a book entered the book key,
-    /// and when fonts declared in `<style>` elements or written as `data:` URLs
+    /// when fonts declared in `<style>` elements or written as `data:` URLs
     /// began to be used, and a book that declares one family with several fonts to
-    /// take the one of the chapter.
+    /// take the one of the chapter,
+    /// and when a ruby with more than one `rt` began to be split, at a line end or a
+    /// `br`, between its pairs of base and reading.
     pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its

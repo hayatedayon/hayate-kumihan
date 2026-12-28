@@ -13,6 +13,7 @@ mod origins;
 mod origins_tests;
 mod parse;
 mod read;
+mod ruby_pairs;
 mod scan;
 mod spans;
 mod styles;
@@ -36,6 +37,7 @@ pub(crate) use nodes::*;
 pub(crate) use origins::*;
 pub(crate) use parse::*;
 pub use read::*;
+pub(crate) use ruby_pairs::*;
 pub(crate) use scan::*;
 #[cfg(test)]
 pub(crate) use spans::take_ruby_scans;
