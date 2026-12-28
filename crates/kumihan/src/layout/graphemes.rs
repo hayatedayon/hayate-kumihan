@@ -55,7 +55,10 @@ fn may_combine(text: &str) -> bool {
     let bytes = text.as_bytes();
     // 先頭のバイトだけで、まとまりを作る字が無いと分かる字は、字にほどかずに読み飛ばす。
     bytes.iter().enumerate().any(|(at, &byte)| {
-        !PLAIN_LEAD[usize::from(byte)] && text[at..].chars().next().is_some_and(combines)
+        !PLAIN_LEAD[usize::from(byte)]
+            // U+3040〜307F と U+30C0〜30FF（仮名の大半）
+            && !(byte == 0xe3 && matches!(bytes.get(at + 1), Some(0x81 | 0x83)))
+            && text[at..].chars().next().is_some_and(combines)
     })
 }
 
@@ -70,8 +73,8 @@ const PLAIN_LEAD: [bool; 256] = {
             0x00..=0xcb
             // U+0380〜047F と U+04C0〜057F（ギリシャとキリル）
             | 0xce..=0xd1 | 0xd3..=0xd5
-            // U+5000〜9FFF（漢字）と U+B000〜CFFF（ハングルの音節）
-            | 0xe5..=0xe9 | 0xeb | 0xec
+            // U+4000〜9FFF（漢字）と U+B000〜CFFF（ハングルの音節）
+            | 0xe4..=0xe9 | 0xeb | 0xec
         );
         byte += 1;
     }
@@ -89,6 +92,8 @@ fn combines(c: char) -> bool {
             c,
             // ギリシャとキリルとアルメニアの字（間の結合記号は外に出る）
             '\u{370}'..='\u{482}' | '\u{48a}'..='\u{590}'
+            // ヘブライとアラビアの字母（母音の記号は外に出る）
+            | '\u{5d0}'..='\u{5ea}' | '\u{621}'..='\u{64a}' | '\u{671}'..='\u{6d3}'
             // 仮名（濁点などの結合記号は外に出る）と漢字とハングルの音節と全角の英数字
             | '\u{3000}'..='\u{3029}' | '\u{3030}'..='\u{3098}' | '\u{309b}'..='\u{30ff}'
             | '\u{4e00}'..='\u{9fff}' | '\u{ac00}'..='\u{d7a3}' | '\u{ff00}'..='\u{ff9d}'

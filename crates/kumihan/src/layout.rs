@@ -14137,12 +14137,12 @@ impl<'a> LineBreaker<'a> {
             };
             // 幅の無い記号は親の字と同じ行に置く。幅のある続きの字は、下で幅に数え、入らなければ
             // まとまりごと次の行へ送る。
-            if item.advance() == 0.0 && line.last().is_some_and(|last| item.attaches_to(last)) {
+            let adv = item.advance();
+            if adv == 0.0 && line.last().is_some_and(|last| item.attaches_to(last)) {
                 line.push(item.clone());
                 self.consume();
                 continue;
             }
-            let adv = item.advance();
             // 縦組みの語が入りきらないときだけ辞書を引き、語の頭から読み直す。
             if !self.nowrap && used + adv > max_len {
                 if let Some(word) = word_runs::lazy_word(item).cloned() {
