@@ -1,5 +1,6 @@
 //! Chapter markup: XHTML into blocks and inlines.
 
+mod base;
 mod count_tree;
 mod elem;
 mod inert;
@@ -22,6 +23,7 @@ mod tag;
 mod time_tests;
 mod tree;
 
+pub(crate) use base::*;
 pub(crate) use count_tree::*;
 pub(crate) use elem::*;
 pub(crate) use inert::*;
@@ -152,16 +154,25 @@ pub(crate) fn warn_pictures_not_in_book(book: &mut crate::book::BookParts) {
             continue;
         }
         let cleaned = prepare(&chapter.xhtml);
+        // `href` を持つ最初の `<base>` は画像より後ろにも書けるので、本文の読みと同じ決まりで先に選ぶ。
+        let base = Base::find(&chapter.href, &cleaned).map(|base| base.for_text(&cleaned));
+        let mut sources = Vec::new();
         let mut lexer = Lexer::new(&cleaned);
         while let Some(lexeme) = lexer.next_lexeme() {
             let Some(tag) = lexer.body(&lexeme) else {
                 continue;
             };
-            if tag.starts_with('/') || tag_local_name(tag) != "img" {
+            if tag.starts_with('/') {
                 continue;
             }
-            let Some(src) = tag_attr(tag, "src") else {
-                continue;
+            if tag_local_name(tag) == "img" {
+                sources.extend(tag_attr(tag, "src"));
+            }
+        }
+        for src in sources {
+            let src = match &base {
+                Some(base) => base.attribute("src", &src, false).into_owned(),
+                None => src.into_owned(),
             };
             if src.starts_with("//") || crate::book::url_scheme(&src).is_some() {
                 continue;

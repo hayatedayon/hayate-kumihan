@@ -32,12 +32,50 @@ struct Open<'a> {
     link: OnceCell<Option<Arc<str>>>,
 }
 
-/// 表に行を足す。表が上限（`ElemTable::MAX_ROWS`）に届いていたら足さず、親の行をそのまま使う。
-/// そのあとの要素は、親の要素の行を持つ（親のスタイルで組まれる）。`<html>` の作り直しの予算が
-/// 小さいので、ふつうの章や、タグを並べただけの章（1 タグにつき行は高々 2 つ）では届かない。
+/// `<base>` のある章では、画像と CSS の参照に当てる。`name` は読んだ属性の名前。土台を知らない
+/// 間は、使った参照を `used` に控える。
+fn resource<'a>(
+    base: Option<&Base>,
+    used: &UsedWithoutBase,
+    name: &str,
+    url: &'a str,
+) -> Cow<'a, str> {
+    match base {
+        Some(base) => base.attribute(name, url, false),
+        None => {
+            used.note(name, url, false);
+            Cow::Borrowed(url)
+        }
+    }
+}
+
+/// 要素の行の `style`。`<base>` のある章では、`url()` に土台を当てる。
+#[inline]
+fn based_style(
+    base: Option<&Base>,
+    used: &UsedWithoutBase,
+    style: Option<String>,
+) -> Option<String> {
+    match (base, style) {
+        (Some(base), Some(style)) => Some(base.attribute("style", &style, false).into_owned()),
+        (None, Some(style)) => {
+            used.note("style", &style, false);
+            Some(style)
+        }
+        (_, None) => None,
+    }
+}
+
 /// 画像の参照を本の中の名前にする。本の外を指す URL と `data:` は、知らせる名前が
 /// 崩れないように、書かれたまま残して印を付ける（読みには行かない）。
-fn image_source(chapter_href: &str, src: &str) -> (String, bool) {
+fn image_source(
+    chapter_href: &str,
+    base: Option<&Base>,
+    used: &UsedWithoutBase,
+    name: &str,
+    src: &str,
+) -> (String, bool) {
+    let src = &*resource(base, used, name, src);
     if is_outside_url(src) {
         (src.trim().to_string(), true)
     } else {
@@ -53,6 +91,9 @@ pub(crate) fn names_an_image<S: AsRef<str>>(src: &S) -> bool {
     path.split('/').any(|part| !matches!(part, "" | "." | ".."))
 }
 
+/// 表に行を足す。表が上限（`ElemTable::MAX_ROWS`）に届いていたら足さず、親の行をそのまま使う。
+/// そのあとの要素は、親の要素の行を持つ（親のスタイルで組まれる）。`<html>` の作り直しの予算が
+/// 小さいので、ふつうの章や、タグを並べただけの章（1 タグにつき行は高々 2 つ）では届かない。
 fn add_row(elems: &mut ElemTable, elem: ElemRef, parent: ElemId) -> ElemId {
     if elems.is_full() {
         elems.mark_lost();
@@ -725,9 +766,30 @@ pub(super) fn parse_chapter_limited(
     xhtml: &str,
     chapter_href: &str,
     opts: ParseChapterOpts,
+    mut trace: Option<&mut Vec<OriginRun>>,
+    letters: Option<usize>,
+) -> ParsedChapter {
+    let trace_again = trace.as_deref_mut();
+    match parse_with_base(xhtml, chapter_href, opts, trace_again, letters, None) {
+        Ok(parsed) => parsed,
+        // `<base>` より前に参照があった章は、土台を持って頭から読み直す。
+        Err(base) => match parse_with_base(xhtml, chapter_href, opts, trace, letters, Some(base)) {
+            Ok(parsed) => parsed,
+            Err(_) => unreachable!("a parse that knows its base is not restarted"),
+        },
+    }
+}
+
+/// [`parse_chapter_limited`] の 1 回の読み。`known` は、分かっている章の土台（無いと分かっているときは
+/// `Some(None)`）。分かっていなくて、参照より後ろで `<base>` を見つけたら、土台を `Err` で返す。
+fn parse_with_base(
+    xhtml: &str,
+    chapter_href: &str,
+    opts: ParseChapterOpts,
     trace: Option<&mut Vec<OriginRun>>,
     mut letters: Option<usize>,
-) -> ParsedChapter {
+    known: Option<Option<Base>>,
+) -> Result<ParsedChapter, Option<Base>> {
     #[cfg(test)]
     fault::check("content");
     // epub:switch branch selection, epub:trigger and
@@ -741,9 +803,10 @@ pub(super) fn parse_chapter_limited(
     let mut origins = Origins::new(trace.is_some());
     let mut blocks: Vec<Block> = Vec::new();
     // <picture><source srcset> candidate for the next <img>.
-    let mut picture_source: Option<String> = None;
+    // 値と、それを読んだ属性の名前。
+    let mut picture_source: Option<(&str, String)> = None;
     // `media` の無い最初の `source`。画像があるかは、どの画面の読みでもこちらで決める。
-    let mut picture_plain: Option<String> = None;
+    let mut picture_plain: Option<(&str, String)> = None;
     let mut cur_tag = Cow::Borrowed("body");
     let mut cur_class: Option<String> = None;
     // 経路の要素は章の表（`elems`）の行で持つ。`html` と `body` はいつも先頭の 2 行。
@@ -762,6 +825,8 @@ pub(super) fn parse_chapter_limited(
     let mut cur_elem: ElemId = body_row;
     let mut current: Vec<Inline> = Vec::new();
     let mut skip_depth = 0usize;
+    // ここより前の `base` は、`svg`・`math` の中なので土台にしない。
+    let mut foreign_until = 0usize;
     // Open `<ruby>` elements, innermost last. The converter for Aozora Bunko emits nested `<ruby>` when
     // readings follow one another, so this is a stack.
     let mut ruby: Vec<OpenRuby> = Vec::new();
@@ -841,6 +906,7 @@ pub(super) fn parse_chapter_limited(
         }
     };
 
+    let used = UsedWithoutBase::default();
     let context = |elems: &ElemTable, stack: &[Open], chapter_href: &str| -> InlineContext {
         if !opts.build_blocks {
             return InlineContext::default();
@@ -852,7 +918,15 @@ pub(super) fn parse_chapter_limited(
                         elems
                             .get(open.id)
                             .href()
-                            .map(|href| resolve_link(chapter_href, href))
+                            .map(|href| match &elems.base {
+                                Some(base) => {
+                                    resolve_link(chapter_href, &base.attribute("href", href, true))
+                                }
+                                None => {
+                                    used.note("href", href, true);
+                                    resolve_link(chapter_href, href)
+                                }
+                            })
                             .filter(|href| !href.is_empty())
                             .map(Arc::from)
                     })
@@ -899,6 +973,8 @@ pub(super) fn parse_chapter_limited(
     // 1 行ごとに `<br>` で改行する章で、要素の表が `<br>` の数だけ大きくならないようにする。
     let mut bare_br_rows: std::collections::HashMap<ElemId, ElemId> = Default::default();
     let mut root = RootElement::default();
+    let mut base_known = known.is_some();
+    elems.base = known.flatten().map(Box::new);
     let mut lexer = Lexer::new(xhtml);
     let mut node_count = 0usize;
     let mut truncated = false;
@@ -1017,6 +1093,19 @@ pub(super) fn parse_chapter_limited(
         if name.is_empty() {
             continue;
         }
+        if name == "base" && !base_known && lexeme.start >= foreign_until {
+            if let Some(found) = Base::of_tag(chapter_href, tag) {
+                base_known = true;
+                let found = found.map(|base| base.for_text(xhtml));
+                if found.as_ref().is_some_and(|base| used.changed_by(base)) {
+                    return Err(found);
+                }
+                elems.base = found.map(Box::new);
+            }
+        }
+        // 行内の `svg`・`math` の中は HTML の要素ではない。飛ばす範囲は、`Base::find` と同じ
+        // `foreign_end` だけが決める。
+        let foreign_to = foreign_end(&foreign, xhtml, tag, &name, lexeme.start);
         root.see(&name, closing, self_closing);
         let attrs = ElemAttrs::read(tag);
         if name == "html" {
@@ -1028,7 +1117,7 @@ pub(super) fn parse_chapter_limited(
                     interner.opt(attrs.class()),
                     attrs.id().map(|v| Tag::from(v.as_ref())),
                     OwnData {
-                        style: attrs.style(),
+                        style: based_style(elems.base.as_deref(), &used, attrs.style()),
                         epub_type: attrs.epub_type().map(Cow::into_owned),
                         href: None,
                     },
@@ -1082,6 +1171,11 @@ pub(super) fn parse_chapter_limited(
             continue;
         }
         if skip_depth > 0 {
+            // `head` や `title` の中では読み飛ばさず（閉じ忘れた `svg` が本文の閉じタグと組になって、
+            // 本文が消える）、`Base::find` が飛ばす範囲だけを控える。
+            if let Some(end) = foreign_to.filter(|_| lexeme.start >= foreign_until) {
+                foreign_until = end;
+            }
             continue;
         }
         after_pre_start = !closing && !self_closing && starts_preformatted(&name);
@@ -1191,9 +1285,8 @@ pub(super) fn parse_chapter_limited(
         // MathML: keep the markup for typesetting, with the
         // flattened text approximation as the plain-text form.
         // Author-supplied alttext is that plain-text form.
-        if name == "math" && !closing && !self_closing {
-            let spans = foreign.get_or_init(|| foreign_close_tags(xhtml));
-            if let Some(end) = spans.end_at(CloseTags::MATH, lexeme.start) {
+        if name == "math" {
+            if let Some(end) = foreign_to {
                 let markup = &xhtml[lexeme.start..end];
                 lexer.seek(end);
                 let text = mathml_to_text(markup);
@@ -1236,7 +1329,7 @@ pub(super) fn parse_chapter_limited(
                                 interner.opt(attrs.class()),
                                 attrs.id().map(|v| Tag::from(v.as_ref())),
                                 OwnData {
-                                    style: attrs.style(),
+                                    style: based_style(elems.base.as_deref(), &used, attrs.style()),
                                     epub_type: attrs.epub_type().map(Cow::into_owned),
                                     href: None,
                                 },
@@ -1266,9 +1359,8 @@ pub(super) fn parse_chapter_limited(
 
         // Inline SVG: capture the raw markup as one inline and
         // skip its children (their text is SVG text, not body text).
-        if name == "svg" && !closing && !self_closing {
-            let spans = foreign.get_or_init(|| foreign_close_tags(xhtml));
-            if let Some(end) = spans.end_at(CloseTags::SVG, lexeme.start) {
+        if name == "svg" {
+            if let Some(end) = foreign_to {
                 lexer.seek(end);
                 origins.push(blocks.len(), current.len(), Part::anchor(lexeme.start));
                 if end - lexeme.start > 8 * 1024 * 1024 {
@@ -1289,7 +1381,7 @@ pub(super) fn parse_chapter_limited(
                         interner.opt(attrs.class()),
                         attrs.id().map(|v| Tag::from(v.as_ref())),
                         OwnData {
-                            style: attrs.style(),
+                            style: based_style(elems.base.as_deref(), &used, attrs.style()),
                             epub_type: attrs.epub_type().map(Cow::into_owned),
                             href: None,
                         },
@@ -1314,7 +1406,12 @@ pub(super) fn parse_chapter_limited(
                 interner.opt(attrs.class()),
                 attrs.id().map(|v| Tag::from(v.as_ref())),
                 OwnData {
-                    style: attrs.style(),
+                    // 閉じタグの属性は使わないので、書き換えない。
+                    style: based_style(
+                        elems.base.as_deref().filter(|_| !closing),
+                        &used,
+                        attrs.style(),
+                    ),
                     epub_type: attrs.epub_type().map(Cow::into_owned),
                     href: if name == "a" { attrs.href() } else { None },
                 },
@@ -1611,10 +1708,11 @@ pub(super) fn parse_chapter_limited(
                         let candidate = tag_attr(tag, "srcset")
                             .and_then(|set| srcset_pick(&set))
                             .filter(names_an_image)
+                            .map(|url| ("srcset", url))
                             .or_else(|| {
                                 tag_attr(tag, "src")
                                     .filter(names_an_image)
-                                    .map(Cow::into_owned)
+                                    .map(|url| ("src", url.into_owned()))
                             });
                         if media_ok && picture_source.is_none() {
                             picture_source.clone_from(&candidate);
@@ -1638,19 +1736,20 @@ pub(super) fn parse_chapter_limited(
                     // 閉じない `picture` で選んだものを、その外の `img` に持ち越さない。
                     let in_picture = stack.iter().any(|o| o.tag == "picture");
                     let chosen = picture_source.take().filter(|_| in_picture);
-                    if let Some(src) = picture_plain
+                    if let Some((attribute, src)) = picture_plain
                         .take()
                         .filter(|_| in_picture)
                         .or_else(|| {
                             tag_attr(tag, "srcset")
                                 .and_then(|set| srcset_pick(&set))
                                 .filter(names_an_image)
+                                .map(|url| ("srcset", url))
                         })
-                        .or_else(|| attr("src"))
-                        .or_else(|| attr("xlink:href"))
-                        .or_else(|| attr("href"))
+                        .or_else(|| attr("src").map(|url| ("src", url)))
+                        .or_else(|| attr("xlink:href").map(|url| ("href", url)))
+                        .or_else(|| attr("href").map(|url| ("href", url)))
                         // 読み込みを遅らせる書き方の画像。ほかの行き先が無いときだけ引く。
-                        .or_else(|| attr("data-src"))
+                        .or_else(|| attr("data-src").map(|url| ("data-src", url)))
                         .map(|plain| chosen.unwrap_or(plain))
                     {
                         let mut ctx = context(&elems, &stack, chapter_href);
@@ -1658,13 +1757,23 @@ pub(super) fn parse_chapter_limited(
                             ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
                         }
                         let (src, outside) = if opts.build_blocks {
-                            image_source(chapter_href, &src)
+                            image_source(
+                                chapter_href,
+                                elems.base.as_deref(),
+                                &used,
+                                attribute,
+                                &src,
+                            )
                         } else {
                             (String::new(), false)
                         };
                         let deferred = (outside && is_data_url(&src))
                             .then(|| attr("data-src"))
                             .flatten()
+                            .map(|value| {
+                                resource(elems.base.as_deref(), &used, "data-src", &value)
+                                    .into_owned()
+                            })
                             .filter(|value| !is_outside_url(value))
                             .map(|value| resolve(chapter_href, &value).into_boxed_str());
                         current.push(Inline::Image {
@@ -1825,7 +1934,13 @@ pub(super) fn parse_chapter_limited(
                         ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
                     }
                     let (src, outside) = if opts.build_blocks {
-                        image_source(chapter_href, &poster)
+                        image_source(
+                            chapter_href,
+                            elems.base.as_deref(),
+                            &used,
+                            "poster",
+                            &poster,
+                        )
                     } else {
                         (String::new(), false)
                     };
@@ -2191,7 +2306,7 @@ pub(super) fn parse_chapter_limited(
     } else if !opts.keep_blocks {
         blocks.clear();
     }
-    ParsedChapter {
+    Ok(ParsedChapter {
         objects,
         blocks,
         elems,
@@ -2199,7 +2314,7 @@ pub(super) fn parse_chapter_limited(
         anchors,
         semantics,
         headings,
-    }
+    })
 }
 
 /// 見出しの印を、そこから後ろの最初の見える字の文字位置にする。見える字が無ければ章の終わり。
@@ -2284,5 +2399,40 @@ mod tests {
             let cell = *elems.chain(cell).refs().last().expect("the cell itself");
             assert_eq!((cell.colspan, cell.rowspan), (64, 64), "{span}");
         }
+    }
+}
+
+#[cfg(test)]
+mod base_restart_tests {
+    use super::*;
+
+    /// 土台を知らずに頭から読んで、読み直しが要るか。
+    fn restarts(body: &str) -> bool {
+        let xhtml = format!("<html><body>{body}</body></html>");
+        let opts = ParseChapterOpts {
+            relations: None,
+            build_plain_text: true,
+            build_semantics: false,
+            build_blocks: true,
+            mark_headings: false,
+            keep_blocks: false,
+            mark_empty: false,
+            media: None,
+            number_elements: false,
+            all_attrs: false,
+        };
+        parse_with_base(&xhtml, "OEBPS/c.xhtml", opts, None, None, None).is_err()
+    }
+
+    /// `<base>` より前の参照が土台で変わらなければ、章は 1 回で読み終わる。
+    #[test]
+    fn a_chapter_is_read_again_only_when_a_reference_before_its_base_would_change() {
+        assert!(!restarts(
+            "<p><a href=\"#a\">t</a><a href=\"http://h/\">u</a></p><base href=\"d/\"/>"
+        ));
+        assert!(restarts("<p><img src=\"a.png\"/></p><base href=\"d/\"/>"));
+        assert!(restarts(
+            "<p><a href=\"a.xhtml\">t</a></p><base href=\"d/\"/>"
+        ));
     }
 }

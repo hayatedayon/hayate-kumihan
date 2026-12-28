@@ -7254,6 +7254,101 @@ fn unescape_url(url: &str) -> Cow<'_, str> {
     Cow::Owned(plain)
 }
 
+/// コメントと文字列の外の `url()` と、`@import` の後ろの文字列を、`map` が返す参照に書き換える。
+/// `imports` が偽なら、`url()` だけを読む。
+pub(crate) fn map_urls(
+    css: &str,
+    imports: bool,
+    map: impl Fn(&str) -> Option<String>,
+) -> Cow<'_, str> {
+    let bytes = css.as_bytes();
+    let starts = |at: usize, word: &[u8]| {
+        bytes
+            .get(at..at + word.len())
+            .is_some_and(|found| found.eq_ignore_ascii_case(word))
+    };
+    // 文字列の閉じ引用符の位置。改行までに閉じなければ、そこで終わる。
+    let string_end = |mut at: usize, quote: u8| {
+        while at < bytes.len() && bytes[at] != quote && bytes[at] != b'\n' {
+            at += 1 + usize::from(bytes[at] == b'\\');
+        }
+        at.min(bytes.len())
+    };
+    let quoted = |url: &str| url.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut out = String::new();
+    let mut written = 0;
+    let mut at = 0;
+    let mut import = false;
+    // `@namespace` の文の中。名前空間の URL は参照ではないので、書き換えない。
+    let mut namespace = false;
+    let word_goes_on = |at: usize| {
+        bytes
+            .get(at)
+            .is_some_and(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    };
+    while at < bytes.len() {
+        match bytes[at] {
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                at = css[at + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |end| at + 4 + end);
+            }
+            quote @ (b'"' | b'\'') => {
+                let end = string_end(at + 1, quote);
+                if import {
+                    if let Some(new) = map(&unescape_url(&css[at + 1..end])) {
+                        out.push_str(&css[written..at + 1]);
+                        out.push_str(&quoted(&new).replace('\'', "\\'"));
+                        written = end;
+                    }
+                    import = false;
+                }
+                at = end + 1;
+            }
+            b'\\' => at += 2,
+            b'@' if starts(at, b"@import") && !word_goes_on(at + "@import".len()) => {
+                import = imports;
+                at += "@import".len();
+            }
+            b'@' if starts(at, b"@namespace") && !word_goes_on(at + "@namespace".len()) => {
+                namespace = true;
+                at += "@namespace".len();
+            }
+            b';' | b'{' | b'}' => {
+                namespace = false;
+                import = false;
+                at += 1;
+            }
+            _ if starts(at, b"url(")
+                && !(at > 0
+                    && (bytes[at - 1].is_ascii_alphanumeric()
+                        || matches!(bytes[at - 1], b'-' | b'_'))) =>
+            {
+                let start = at + "url(".len();
+                let Some((url, len)) = url_token(&css[start..]) else {
+                    break;
+                };
+                let new = (!namespace).then(|| map(&unescape_url(url))).flatten();
+                if let Some(new) = new {
+                    out.push_str(&css[written..start]);
+                    out.push('"');
+                    out.push_str(&quoted(&new));
+                    out.push_str("\")");
+                    written = start + len;
+                }
+                import = false;
+                at = start + len;
+            }
+            _ => at += 1,
+        }
+    }
+    if written == 0 && out.is_empty() {
+        return Cow::Borrowed(css);
+    }
+    out.push_str(&css[written..]);
+    Cow::Owned(out)
+}
+
 /// `@font-face` の中の `url(data:…)` の、URL の字の範囲と中身。1 回の走査で、書いた順に返す。
 /// コメントと文字列の中の字は数えない。
 pub(crate) fn font_face_data_urls(css: &str) -> Vec<(std::ops::Range<usize>, Cow<'_, str>)> {
@@ -11698,6 +11793,19 @@ mod tests {
             p
         }];
         assert_eq!(css.resolve_path(&path, &ctx()).color, [0, 128, 0, 255]);
+    }
+
+    #[test]
+    fn only_references_are_mapped() {
+        let map = |css: &str| map_urls(css, true, |url| Some(format!("/d/{url}"))).into_owned();
+        assert_eq!(map("@import \"a\";"), "@import \"/d/a\";");
+        assert_eq!(map("@importx \"a\";"), "@importx \"a\";");
+        let namespace = "@namespace svg url(http://www.w3.org/2000/svg);";
+        assert_eq!(map(namespace), namespace);
+        assert_eq!(
+            map(&format!("{namespace} p {{ a: url(b) }}")),
+            format!("{namespace} p {{ a: url(\"/d/b\") }}")
+        );
     }
 
     #[test]

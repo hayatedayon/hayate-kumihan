@@ -46,6 +46,8 @@ pub struct ElemTable {
     ruby_marks: std::collections::HashMap<u32, Vec<RubyMark>>,
     /// 要素の通し番号を控える読みだけが使う。それ以外は空で、確保しない。
     numbers: Option<Box<Numbers>>,
+    /// 章の `<base href>`。
+    pub(crate) base: Option<Box<super::Base>>,
 }
 
 /// `ruby` の中の要素 1 つが、親文字か読みの何字目から何字目かを占めるか。

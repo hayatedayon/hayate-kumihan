@@ -1604,6 +1604,23 @@ pub enum Limit {
     /// and the ones below are reported in a [`BookWarning`], by the making of
     /// a book.
     CssBytes,
+    /// The cap on what a `<base href>` may add to the relative references of
+    /// one chapter, table of contents or HTML document: the base itself may be
+    /// 1,024 bytes long after the folder of the chapter is added, and the
+    /// rewritten references may grow by the length of the source plus 1 MiB in
+    /// all. A base that is longer is ignored.
+    ///
+    /// A chapter whose text references would grow past the cap is read without
+    /// its base, its `<link>` and `<style>` elements included. Everything else
+    /// (the `<link>` and `<style>` elements of the other chapters, tables of
+    /// contents and HTML documents) is rewritten until the cap is used up.
+    ///
+    /// A chapter that stops at the cap on its nodes does not reach a `<base>`
+    /// written after that point, though its style sheets still use it.
+    ///
+    /// The cap is reported both by the making of a book and by the layout of a
+    /// chapter.
+    BaseReferences,
     /// The cap on the bytes of the embedded fonts. Fonts past it are not
     /// used.
     FontBytes,

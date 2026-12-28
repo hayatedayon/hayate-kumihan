@@ -1,11 +1,13 @@
 //! A single HTML file as a book.
 
+use std::borrow::Cow;
+
 use super::common::*;
 use super::*;
 use crate::book::{BookParts, Warnings, MAX_TOTAL_FONT_BYTES};
 use crate::html::{
-    local_of, prepare, style_refs_prepared, tag_local_name, tag_qname, Gathered, Lexer, Node,
-    Nodes, RubyEnds, StyleRef,
+    attr_value, attributes, local_of, prepare, style_refs_prepared, tag_local_name, tag_qname,
+    Allowance, Base, Gathered, Lexer, Node, Nodes, RubyEnds, StyleRef,
 };
 
 /// Open a single HTML/XHTML file. `<style>` content becomes the
@@ -205,6 +207,50 @@ fn body_inner(html: &str) -> Option<&str> {
     Some(&html[start?..swallowed.or(root_end).unwrap_or(html.len())])
 }
 
+/// 本の外を指す `<base>` をリンクにだけ当てる。`<a>` の行き先を書き換え、本文に書いた `<base>` は
+/// 除く（章を読むときに、画像などに当たらないように）。
+fn based_links(body: &str, base: &Base, left: &mut Allowance) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut written = 0;
+    let mut lexer = Lexer::new(body);
+    while let Some(lexeme) = lexer.next_lexeme() {
+        let Some(tag) = lexer.body(&lexeme) else {
+            continue;
+        };
+        if tag.starts_with('/') {
+            continue;
+        }
+        match tag_local_name(tag).as_ref() {
+            "base" => {
+                out.push_str(&body[written..lexeme.start]);
+                written = lexeme.end;
+            }
+            "a" => {
+                for attr in attributes(tag).filter(|a| a.usable) {
+                    if !attr.name.eq_ignore_ascii_case("href")
+                        && !attr.name.eq_ignore_ascii_case("xlink:href")
+                    {
+                        continue;
+                    }
+                    let value = attr_value(attr.value);
+                    let Cow::Owned(changed) = base.attr_link_within(&value, left) else {
+                        continue;
+                    };
+                    let from = attr.value.as_ptr() as usize - body.as_ptr() as usize;
+                    let quoted = matches!(body.as_bytes()[from - 1], b'"' | b'\'');
+                    let quote = if quoted { "" } else { "\"" };
+                    out.push_str(&body[written..from]);
+                    out.extend([quote, &escape_html(&changed), quote]);
+                    written = from + attr.value.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push_str(&body[written..]);
+    out
+}
+
 /// 下ごしらえが除く `template` の開きタグか。
 fn is_template(tag: &str) -> bool {
     let (prefix, local) = tag_qname(tag);
@@ -239,9 +285,18 @@ pub(crate) fn html_book(html: &str, title_hint: &str) -> BookParts {
     let title = document_title(&cleaned)
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| title_hint.to_string());
+    // 本文だけを取り出して章を作るので、`<base>` はここで読む。保存した頁の本の外を指す `<base>` は、
+    // 横に保存した画像や字体には使わず、リンクにだけ当てる。
+    let (styles, base) = style_refs_prepared("index.html", &cleaned, usize::MAX);
+    let mut left = Allowance::new(html.len());
+    let mut base_left_out = base == Some(Base::LeftOut);
+    let (inside, outside) = match base {
+        Some(base @ Base::Inside(_)) => (Some(base), None),
+        base => (None, base),
+    };
     let mut css = String::new();
     let mut data_fonts = crate::chapter_fonts::DataFonts::default();
-    for style in style_refs_prepared(&cleaned, usize::MAX) {
+    for style in styles {
         // 指す先のファイルは読まないので、`<style>` の中身だけを使う。
         let StyleRef::Inline { css: sheet, media } = style else {
             continue;
@@ -251,6 +306,9 @@ pub(crate) fn html_book(html: &str, title_hint: &str) -> BookParts {
         }
         let mut sheet = sheet;
         data_fonts.take("index.html", &mut sheet);
+        if let Some(base) = &inside {
+            sheet = base.css_within(&sheet, &mut left).into_owned();
+        }
         match media.as_deref().map(str::trim) {
             Some(media) if !media.is_empty() => {
                 css.push_str(&format!("@media {media} {{\n{sheet}\n}}\n"));
@@ -270,19 +328,34 @@ pub(crate) fn html_book(html: &str, title_hint: &str) -> BookParts {
     } else {
         vec![("index.css".to_string(), css.clone())]
     };
-    let body = body_inner(html).unwrap_or(html).to_string();
+    let mut body = body_inner(html).unwrap_or(html).to_string();
+    if let Some(base) = &outside {
+        body = based_links(&body, base, &mut left);
+    }
+    base_left_out |= left.used_up;
+    if base_left_out {
+        warnings.push(
+            BookWarningKind::LimitReached(crate::Limit::BaseReferences),
+            None,
+        );
+    }
     let vertical = lower.contains("vertical-rl") || lower.contains("vertical-lr");
+    let mut xhtml = wrap_xhtml_with_language(
+        &title,
+        &body,
+        &language_attrs(&cleaned, "html"),
+        &language_attrs(&cleaned, "body"),
+    );
+    if let Some(Base::Inside(dir)) = &inside {
+        let tag = format!("<head><base href=\"{}\"/>", escape_html(dir));
+        xhtml = xhtml.replacen("<head>", &tag, 1);
+    }
     let mut book = BookParts {
         title: title.clone(),
         chapters: vec![chapter(
             "index.html",
             // 本文だけを取り出して包み直すので、`<html>`・`<body>` の言語は付け直す。
-            wrap_xhtml_with_language(
-                &title,
-                &body,
-                &language_attrs(&cleaned, "html"),
-                &language_attrs(&cleaned, "body"),
-            ),
+            xhtml,
             0,
         )],
         vertical,

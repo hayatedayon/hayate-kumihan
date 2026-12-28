@@ -1722,18 +1722,24 @@ impl Builder<'_> {
             let reused = shared.is_some();
             let (label, media_source, link) = shared.unwrap_or_else(|| {
                 let elem = self.tree.parsed.elems.get(elem_id);
+                // `<base>` のある章では、行き先に当ててから解く。
+                let base = self.tree.parsed.elems.base.as_deref();
+                let target = |url: &str, link: bool| match base {
+                    Some(base) => {
+                        let name = if link { "href" } else { "src" };
+                        resolve_link(self.href, &base.attribute(name, url, link))
+                    }
+                    None => resolve_link(self.href, url),
+                };
                 let label = elem
                     .attr("aria-label")
                     .or_else(|| elem.attr("title"))
                     .map(|value| Arc::from(label_text(value)));
                 let media_source = matches!(role, A11yRole::Audio | A11yRole::Video)
-                    .then(|| {
-                        elem.attr("src")
-                            .map(|s| Arc::from(resolve_link(self.href, s)))
-                    })
+                    .then(|| elem.attr("src").map(|s| Arc::from(target(s, false))))
                     .flatten();
                 let link = matches!(role, A11yRole::Link | A11yRole::NoteRef)
-                    .then(|| elem.href().map(|h| resolve_link(self.href, h)))
+                    .then(|| elem.href().map(|h| target(h, true)))
                     .flatten()
                     .filter(|link| !link.is_empty())
                     .map(Arc::from);

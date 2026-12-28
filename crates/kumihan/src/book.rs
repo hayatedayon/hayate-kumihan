@@ -681,6 +681,9 @@ impl std::fmt::Display for BookWarning {
             BookWarningKind::LimitReached(Limit::FontBytes) => {
                 "font left out at the size limit of fonts"
             }
+            BookWarningKind::LimitReached(Limit::BaseReferences) => {
+                "references left unresolved against a base past the limit"
+            }
             BookWarningKind::LimitReached(Limit::CssBytes) => {
                 "style sheets left out at the size limit of style sheets"
             }

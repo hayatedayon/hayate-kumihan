@@ -1195,6 +1195,8 @@ pub(crate) struct TocSource {
     /// The path of a declared nav or NCX that could not be read, when nothing
     /// gave a table of contents.
     pub(crate) unreadable: Option<String>,
+    /// The `<base>` of the nav was past a limit, and some entries do not use it.
+    pub(crate) base_left_out: bool,
 }
 
 /// Read the table of contents: the EPUB 3 nav first, the NCX when the nav
@@ -1213,6 +1215,7 @@ pub(crate) fn read_toc_source<R: Read + Seek>(
         toc_base: String::new(),
         nav_base: String::new(),
         unreadable: None,
+        base_left_out: false,
     };
     let mut failed: Option<String> = None;
     if let Some(item) = manifest.nav_item() {
@@ -1224,6 +1227,23 @@ pub(crate) fn read_toc_source<R: Read + Seek>(
             source.toc = lists.toc;
             source.landmarks = lists.landmarks;
             source.page_list = lists.page_list;
+            // 目次の文書の `<base>` は、その文書のリンクに効く（NCX には無い）。
+            if let Some(base) = crate::html::Base::of_document(&source.toc_base, &nav) {
+                let mut left = crate::html::Allowance::new(nav.len());
+                for list in [
+                    &mut source.toc,
+                    &mut source.landmarks,
+                    &mut source.page_list,
+                ] {
+                    for (_, href, ..) in list {
+                        if let std::borrow::Cow::Owned(changed) = base.link_within(href, &mut left)
+                        {
+                            *href = changed;
+                        }
+                    }
+                }
+                source.base_left_out = left.used_up || base == crate::html::Base::LeftOut;
+            }
         } else {
             failed = Some(source.toc_base.clone());
         }

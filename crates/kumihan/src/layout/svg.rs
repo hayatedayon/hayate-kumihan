@@ -165,6 +165,8 @@ pub(crate) struct SvgBookImages<'a> {
     pub(crate) images: &'a (dyn Fn(&str) -> Option<Arc<[u8]>> + Send + Sync),
     /// `<svg>` を含む章の、アーカイブの中の名前（相対の参照の基準）。
     pub(crate) chapter_href: &'a str,
+    /// その章の `<base href>`。
+    pub(crate) base: Option<&'a crate::html::Base>,
 }
 
 /// Cached SVG font database: (db, families covered, bold covered,
@@ -194,6 +196,7 @@ pub(crate) struct SvgImage {
     paint_area: f64,
     filter_area: f64,
     chapter_href: String,
+    base: Option<Box<crate::html::Base>>,
     /// 組むときに引けた本の画像（アーカイブの中の名前と中身）。
     book_images: Vec<(String, Arc<[u8]>)>,
     /// `<text>` があるときの字体の表。
@@ -287,6 +290,7 @@ pub(super) fn open_svg(
     let recording = book_images.map(|source| SvgBookImages {
         images: &take,
         chapter_href: source.chapter_href,
+        base: source.base,
     });
     // ラスタ画像を引く解析を先に試す。引いた画像の復号の費用（下の `svg_raster_bytes`）が
     // 上限を超えるときは、画像を引かずに解析し直す（SVG の図形は描くが、ラスタ画像は描かない）。
@@ -321,6 +325,7 @@ pub(super) fn open_svg(
     };
     drop(tree);
     let chapter_href = book_images.map_or("", |source| source.chapter_href);
+    let base = book_images.and_then(|source| source.base.cloned().map(Box::new));
     let book_images = if draw_images {
         std::mem::take(
             &mut *taken
@@ -351,6 +356,7 @@ pub(super) fn open_svg(
         paint_area,
         filter_area,
         chapter_href: chapter_href.to_string(),
+        base,
         book_images,
         fonts,
         draw_images,
@@ -468,6 +474,7 @@ impl SvgImage {
         let book_images = SvgBookImages {
             images: &lookup,
             chapter_href: &self.chapter_href,
+            base: self.base.as_deref(),
         };
         let turned = Turned::new(self.turned.clone(), false);
         let document = super::svg_expand::read(&self.data).ok()?;
@@ -704,6 +711,7 @@ pub(super) fn svg_pictures(
     let recording = SvgBookImages {
         images: &take,
         chapter_href: book_images.chapter_href,
+        base: book_images.base,
     };
     let turned = Turned::new(Vec::new(), true);
     let document = super::svg_expand::read(bytes).ok()?;
@@ -791,7 +799,11 @@ fn parse_svg(
             }
             // 本の外を指すもの、本に無いもの、単独の SVG ファイルから指すものは引かない。
             let found = book_images.and_then(|source| {
-                let name = crate::book::resolve_inside_book(source.chapter_href, href)?;
+                let href = match source.base {
+                    Some(base) => base.attribute("href", href, false),
+                    None => std::borrow::Cow::Borrowed(href),
+                };
+                let name = crate::book::resolve_inside_book(source.chapter_href, &href)?;
                 (source.images)(&name)
             });
             let Some(found) = found else {

@@ -387,7 +387,7 @@ fn an_obfuscated_font_of_a_style_element_is_restored() {
     assert!(!found[0].2.is_empty(), "{found:?}");
 }
 
-fn data_url(bytes: &[u8]) -> String {
+pub(super) fn data_url(bytes: &[u8]) -> String {
     const SIGNS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::from("data:font/ttf;base64,");
     for chunk in bytes.chunks(3) {

@@ -7543,6 +7543,8 @@ struct RunState {
     rules_left_out: std::cell::Cell<bool>,
     /// counter の名前の上限を超えて、作らなかった名前がある。
     counter_names_left_out: std::cell::Cell<bool>,
+    /// 上限を超える `<base>` を使わずに読んだ章がある。
+    base_left_out: std::cell::Cell<bool>,
     /// 画像・リンク先の読み取りの失敗。
     reads: std::cell::RefCell<ReadNotes>,
     /// どの字体にも字形が無かった字。
@@ -7557,6 +7559,7 @@ impl RunState {
             media_answers: Default::default(),
             rules_left_out: Default::default(),
             counter_names_left_out: Default::default(),
+            base_left_out: Default::default(),
             reads: std::cell::RefCell::default(),
             missing_chars: Default::default(),
         }
@@ -8069,6 +8072,8 @@ pub(crate) struct LayoutOutcome {
     pub(crate) rules_left_out: bool,
     /// counter の名前の上限を超えて、作らなかった名前がある。
     pub(crate) counter_names_left_out: bool,
+    /// 上限を超える `<base>` を使わずに読んだ。
+    pub(crate) base_left_out: bool,
     /// 章が読めなかったときの誤り。このときページは無い。
     pub(crate) unreadable: Option<crate::Error>,
     /// 画像かリンク先に、中身が原因で読めない物があった。
@@ -12316,6 +12321,7 @@ fn chapter_segments(
                         let mut hasher = std::collections::hash_map::DefaultHasher::new();
                         // 中の `<image>` の参照は章の場所が基準なので、章の名前もキーに入れる。
                         chapter_href.hash(&mut hasher);
+                        elems.base.hash(&mut hasher);
                         source.hash(&mut hasher);
                         style.font_size.to_bits().hash(&mut hasher);
                         resolve_ctx.rem_font_size.to_bits().hash(&mut hasher);
@@ -12489,6 +12495,7 @@ fn chapter_segments(
                                             reads.take(book.image_bytes(name))
                                         },
                                         chapter_href,
+                                        base: elems.base.as_deref(),
                                     },
                                 );
                                 let reads = reads
@@ -12524,6 +12531,7 @@ fn chapter_segments(
                                                 .take(book.image_bytes(name))
                                         },
                                         chapter_href,
+                                        base: elems.base.as_deref(),
                                     },
                                 );
                                 let reads = reads
@@ -20079,6 +20087,7 @@ fn layout_chapters(
         match_work_spent,
         rules_left_out: state.rules_left_out.get(),
         counter_names_left_out: state.counter_names_left_out.get(),
+        base_left_out: state.base_left_out.get(),
         unreadable: None,
         broken_resource: reads.broken,
         unreadable_images: reads.unreadable_images,
@@ -22972,6 +22981,9 @@ fn layout_chapters_inner(
         );
         anchors_cache.insert(i, Arc::new(chapter_anchors));
         debug_rss("blocks parsed");
+        if elems.base.as_deref() == Some(&crate::html::Base::LeftOut) {
+            run.state.base_left_out.set(true);
+        }
         // 紙の版面の `body` の余白は、章が読むシートと、章の実際の `html`・`body` で決める。
         if on_sheet {
             // 段落が 1 つも無いページでも、`html` と `body` の行はある。
@@ -24679,6 +24691,7 @@ mod security_tests {
         let source = SvgBookImages {
             images: &lookup,
             chapter_href: "OEBPS/text/c.xhtml",
+            base: None,
         };
         decode_inline_svg(markup.as_bytes(), None, &source)
             .ok()
@@ -24697,6 +24710,37 @@ mod security_tests {
 
     const SVG_NS: &str =
         r#"xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink""#;
+
+    #[test]
+    #[cfg(feature = "svg")]
+    fn svg_image_starts_from_the_base_of_the_chapter() {
+        let images = book_images(&[(
+            "OEBPS/img/a.png",
+            solid(image::ImageFormat::Png, 8, 8, [255, 0, 0, 255]),
+        )]);
+        let lookup = |name: &str| images.get(name).cloned();
+        let base = crate::html::Base::new("OEBPS/text/c.xhtml", "../img/").unwrap();
+        let source = SvgBookImages {
+            images: &lookup,
+            chapter_href: "OEBPS/text/c.xhtml",
+            base: Some(&base),
+        };
+        let markup = format!(
+            r#"<svg {SVG_NS} width="16" height="16" viewBox="0 0 16 16"><image href="a.png" width="16" height="16"/></svg>"#
+        );
+        let handle = decode_inline_svg(markup.as_bytes(), None, &source).unwrap();
+        assert_eq!(pixel(&handle.decode().unwrap(), 8, 8), [255, 0, 0, 255]);
+        // 本の外の `<base>` の下の画像は、本の中の同じ名前の物を引かない。
+        let outside =
+            crate::html::Base::new("OEBPS/text/c.xhtml", "https://example.com/img/").unwrap();
+        let source = SvgBookImages {
+            images: &lookup,
+            chapter_href: "OEBPS/text/c.xhtml",
+            base: Some(&outside),
+        };
+        let handle = decode_inline_svg(markup.as_bytes(), None, &source).unwrap();
+        assert_eq!(pixel(&handle.decode().unwrap(), 8, 8)[3], 0);
+    }
 
     #[test]
     #[cfg(feature = "svg")]

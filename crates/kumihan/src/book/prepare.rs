@@ -7,6 +7,7 @@ use crate::chapter_fonts::{
 };
 use crate::css::media_may_match;
 use crate::html::*;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -103,7 +104,11 @@ pub(crate) fn chapter_css(
     for (chapter_index, chapter) in chapters.iter().enumerate() {
         crate::cancel::check()?;
         // 1 つ多く読んで、上限で切ったかを知る。
-        let mut refs = style_refs(&chapter.xhtml, MAX_CHAPTER_STYLE_REFS + 1);
+        let (mut refs, base_left_out) = based_style_refs(chapter, MAX_CHAPTER_STYLE_REFS + 1);
+        if base_left_out {
+            let kind = BookWarningKind::LimitReached(crate::Limit::BaseReferences);
+            warnings.push(kind, Some(&chapter.href));
+        }
         let too_many = BookWarningKind::LimitReached(crate::Limit::StyleSheets);
         if refs.len() > MAX_CHAPTER_STYLE_REFS {
             refs.truncate(MAX_CHAPTER_STYLE_REFS);
@@ -488,6 +493,37 @@ struct JoinedChapterCss {
     source: Option<usize>,
     /// `@font-face` の宣言の並び。
     order: Arc<[Declaration]>,
+}
+
+/// 章の `<link>` と `<style>`。章に `<base>` があれば、参照に当てる。真は、`<base>` が上限を超えて、
+/// 当てなかった参照がある。本文の参照が上限より多く増える章も真になる。
+fn based_style_refs(chapter: &ChapterPart, max: usize) -> (Vec<StyleRef>, bool) {
+    let cleaned = prepare(&chapter.xhtml);
+    let (mut refs, base) = style_refs_prepared(&chapter.href, &cleaned, max);
+    let Some(base) = base else {
+        return (refs, false);
+    };
+    // 本文が土台を使わない章では、`<link>` と `<style>` にも当てない。
+    let base = base.for_text(&cleaned);
+    if base == Base::LeftOut {
+        return (refs, true);
+    }
+    let mut left = Allowance::new(chapter.xhtml.len());
+    for style_ref in &mut refs {
+        match style_ref {
+            StyleRef::Link { href, .. } => {
+                if let Cow::Owned(changed) = base.resource_within(href, &mut left) {
+                    *href = changed;
+                }
+            }
+            StyleRef::Inline { css, .. } => {
+                if let Cow::Owned(changed) = base.css_within(css, &mut left) {
+                    *css = changed;
+                }
+            }
+        }
+    }
+    (refs, left.used_up || base == Base::LeftOut)
 }
 
 /// コメントと文字列の外の、最初の `@import` の位置。

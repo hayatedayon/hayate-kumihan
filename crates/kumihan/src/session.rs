@@ -1793,6 +1793,11 @@ impl BookSession {
                         .counter_names_left_out
                         .then(|| counter_names_warning(chapter_index)),
                 )
+                .chain(
+                    outcome
+                        .base_left_out
+                        .then(|| base_left_out_warning(chapter_index)),
+                )
                 .chain(resource)
                 .chain(glyphs_warning(chapter_index, &outcome.missing_chars))
                 .chain(image_warnings(chapter_index, &outcome.unreadable_images))
@@ -2391,6 +2396,17 @@ fn left_out_warning(chapter_index: usize) -> LayoutWarning {
         message: format!(
             "chapter {chapter_index} has style rules past a limit of reading CSS: \
              they do not apply"
+        ),
+    }
+}
+
+fn base_left_out_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::BaseReferences),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index} has a <base> past a limit: its references are \
+             resolved from the chapter itself"
         ),
     }
 }

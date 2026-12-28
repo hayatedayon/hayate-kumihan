@@ -128,17 +128,17 @@ fn xhtml_page_size(xhtml: &str) -> Option<(u32, u32)> {
 }
 
 /// `<img src>` か SVG の `<image href>` の、本の中を指す参照。
-fn local_image_reference(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
-    let reference = match e.name().as_ref() {
-        "img" => attr(e, "src"),
-        "image" => attr(e, "href").or_else(|| attr(e, "xlink:href")),
-        _ => None,
-    }?;
+fn local_image_reference(e: &quick_xml::events::BytesStart<'_>) -> Option<(&'static str, String)> {
+    let (name, reference) = match e.name().as_ref() {
+        "img" => ("src", attr(e, "src")?),
+        "image" => ("href", attr(e, "href").or_else(|| attr(e, "xlink:href"))?),
+        _ => return None,
+    };
     let reference = decode_entities(&reference);
     let lower = reference.to_ascii_lowercase();
     let local =
         !lower.starts_with("data:") && !lower.contains("://") && !reference.trim().is_empty();
-    local.then_some(reference)
+    local.then_some((name, reference))
 }
 
 /// ページの最初の画像の要素と、大きさの決め方。
@@ -195,12 +195,19 @@ pub(crate) fn page_image_element(xhtml: &str) -> Option<PageImageElement> {
 /// page document, resolved against the page href. External and
 /// data: references are skipped.
 fn first_page_image_href(xhtml: &str, page_href: &str) -> Option<String> {
+    let base = crate::html::Base::of_chapter(page_href, xhtml);
     let mut reader = quick_xml::Reader::from_str(xhtml);
     loop {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e)) => {
-                if let Some(reference) = local_image_reference(&e) {
-                    return Some(resolve(page_href, &reference));
+                if let Some((name, mut reference)) = local_image_reference(&e) {
+                    if let Some(base) = &base {
+                        reference = base.attribute(name, &reference, false).into_owned();
+                    }
+                    // 本の外の `<base>` の下の参照は、本の画像ではない。
+                    if !crate::book::is_outside_url(&reference) {
+                        return Some(resolve(page_href, &reference));
+                    }
                 }
             }
             Ok(quick_xml::events::Event::Eof) | Err(_) => return None,
@@ -368,6 +375,8 @@ fn read_declared_font<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) 
     (buf.len() as u64 <= declared).then_some(buf)
 }
 
+#[cfg(test)]
+mod base_element_tests;
 /// How much the reading of fonts has expanded, for the tests.
 #[cfg(test)]
 mod style_font_tests;
@@ -969,6 +978,12 @@ pub(crate) fn load_toc<R: Read + Seek>(
     let source = read_toc_source(zip, opf_path, manifest, spine_toc);
     if let Some(href) = &source.unreadable {
         warnings.push(BookWarningKind::TocUnreadable, Some(href));
+    }
+    if source.base_left_out {
+        warnings.push(
+            BookWarningKind::LimitReached(crate::Limit::BaseReferences),
+            Some(&source.nav_base),
+        );
     }
     if [&source.toc, &source.landmarks, &source.page_list]
         .iter()

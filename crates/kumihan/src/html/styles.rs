@@ -16,13 +16,15 @@ pub(crate) enum StyleRef {
 /// is skipped, and so is anything in a part that the text reader
 /// drops (comments, `template`, unchosen `epub:switch` branches).
 /// At most `max` references are returned.
-pub(crate) fn style_refs(xhtml: &str, max: usize) -> Vec<StyleRef> {
-    // 本文を読むのと同じ下ごしらえをして、同じ区切り方で読む。
-    style_refs_prepared(&prepare(xhtml), max)
-}
-
-/// [`style_refs`] の、下ごしらえを通した字を読む口。
-pub(crate) fn style_refs_prepared(cleaned: &str, max: usize) -> Vec<StyleRef> {
+///
+/// `cleaned` は本文を読むのと同じ下ごしらえを通した字で、同じ区切り方で読む。
+///
+/// 返す土台は、同じ読みで見つけた章の `<base>`（[`Base::find`] と同じ物）。参照には当てていない。
+pub(crate) fn style_refs_prepared(
+    chapter_href: &str,
+    cleaned: &str,
+    max: usize,
+) -> (Vec<StyleRef>, Option<Base>) {
     let mut refs = Vec::new();
     let mut lexer = Lexer::new(cleaned);
     // 読んでいる途中の `<style>` の、中身と `media`。
@@ -86,7 +88,7 @@ pub(crate) fn style_refs_prepared(cleaned: &str, max: usize) -> Vec<StyleRef> {
             }
         }
     }
-    refs
+    (refs, Base::find(chapter_href, cleaned))
 }
 
 /// `link`・`style` の `type` が CSS を指すか。指定が無いか空なら CSS。
