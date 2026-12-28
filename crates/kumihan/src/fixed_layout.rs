@@ -670,6 +670,7 @@ pub(crate) fn spread_page(
             chapter_index,
             char_start: CharOffset::new(0),
             char_end: CharOffset::new(0),
+            moved: Box::default(),
             vertical: book.is_vertical(),
             lines_reversed: false,
             inline_reversed: false,

@@ -10921,6 +10921,9 @@ fn pure_percent(v: &str) -> Option<f32> {
     n.is_finite().then_some(n)
 }
 
+/// [`ComputedStyle::size_pct`] の `0%`。
+pub(crate) const ZERO_PERCENT: u16 = u16::MAX;
+
 /// 大きさの宣言の `%` を控える。
 fn note_size_spec(style: &mut ComputedStyle, prop: &str, v: &str) {
     let vertical = is_vertical_mode(style.writing_mode);
@@ -10941,7 +10944,12 @@ fn note_size_spec(style: &mut ComputedStyle, prop: &str, v: &str) {
         _ => return,
     };
     // 655.35% より大きい値は、そこで切る（`as` は範囲に収める）。
-    style.size_pct[slot] = pure_percent(v).map_or(0, |p| (p * 100.0).round() as u16);
+    style.size_pct[slot] = match pure_percent(v) {
+        // 0 は指定なしの印なので、`0%` は別の値で控える。
+        Some(0.0) => ZERO_PERCENT,
+        Some(p) => ((p * 100.0).round() as u16).min(ZERO_PERCENT - 1),
+        None => 0,
+    };
 }
 
 /// `margin` の宣言を、辺ごとの「書かれたか」と「`%` の値」に控える。`margin_*` の px は、`%` を

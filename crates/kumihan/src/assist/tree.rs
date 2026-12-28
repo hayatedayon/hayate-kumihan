@@ -3873,11 +3873,16 @@ mod tests {
 
     /// 組版の升目が木と合わない形（理由、本文）。木は HTML の表のとおりで、違いは組版の作り。
     /// 組版が直ったら、`table_cells_are_placed_as_the_layout_places_them` へ移す。
-    const LAYOUT_DIFFERS: [(&str, &str); 2] = [
+    const LAYOUT_DIFFERS: [(&str, &str); 3] = [
         (
             "入れ子の表: 組版は中の表で外の表を分ける",
             "<table><tr><td>a<table><tr><td>in</td></tr></table></td><td>b</td></tr>\
              <tr><td>c</td><td>d</td></tr></table>",
+        ),
+        (
+            "先に書いた tfoot: 組版は表の終わりに置く",
+            "<table><tfoot><tr><td>f</td><td>g</td></tr></tfoot>\
+             <tbody><tr><td>b</td></tr></tbody></table>",
         ),
         (
             "行より長い rowspan: 組版は切らない",

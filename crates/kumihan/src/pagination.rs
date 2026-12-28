@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::cache::keyed_book;
 use crate::fonts::LayoutEnvironmentKey;
-use crate::location::PageBounds;
+use crate::location::{moved_page, MovedText, PageBounds};
 use crate::{Book, BookPosition, ChapterRange, CharOffset, Page, TextRange};
 
 /// Where the pages of a layout begin and end, and the keys of the book, the
@@ -72,6 +72,9 @@ impl Pagination {
     pub fn page_for_position(&self, position: BookPosition) -> Option<usize> {
         let range = self.chapter_page_range(position.chapter_index)?;
         let pages = self.spans.pages.get(range.clone())?;
+        if let Some(page) = moved_page(&self.spans.moved, range.clone(), position.char_offset) {
+            return Some(page);
+        }
         position
             .page_among(pages.iter().map(|span| PageBounds {
                 chapter_index: position.chapter_index,
@@ -88,16 +91,34 @@ impl Pagination {
         self.environment_key
     }
 
-    /// 章ごとの番号とページ。ページ割りの記録を作る側が読む。
-    pub(crate) fn chapter_spans(&self) -> impl Iterator<Item = (usize, &[PageSpan])> {
+    /// 章ごとの番号とページと、章の中の番号で表した移して置いた字。ページ割りの記録を作る側が読む。
+    pub(crate) fn chapter_spans(
+        &self,
+    ) -> impl Iterator<Item = (usize, &[PageSpan], Vec<MovedText>)> {
         let pages = &self.spans.pages;
+        let moved = &self.spans.moved;
         let chapters = &self.spans.chapters;
         chapters.iter().enumerate().map(move |(i, chapter)| {
             let end = chapters
                 .get(i + 1)
                 .map_or(pages.len(), |next| next.first_page);
-            (chapter.chapter_index, &pages[chapter.first_page..end])
+            let first = chapter.first_page;
+            let from = moved.partition_point(|m| m.page < first);
+            let to = moved.partition_point(|m| m.page < end);
+            let local = moved[from..to]
+                .iter()
+                .map(|m| MovedText {
+                    page: m.page - first,
+                    ..*m
+                })
+                .collect();
+            (chapter.chapter_index, &pages[first..end], local)
         })
+    }
+
+    /// 移して置いた字（本の中のページの番号）。
+    pub(crate) fn moved_text(&self) -> &[MovedText] {
+        &self.spans.moved
     }
 
     /// 本全体を組んだものか。`false` は章 1 つだけを組んだもの。
@@ -149,19 +170,52 @@ pub(crate) struct Spans {
     whole_book: bool,
     chapters: Vec<ChapterStart>,
     pages: Vec<PageSpan>,
+    /// 移して置いた字の範囲（[`MovedText`]）。ページの番号の順。
+    moved: Vec<MovedText>,
+}
+
+/// 1 章分のページの境。`moved` のページの番号は章の中の番号。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ChapterSpans {
+    pub(crate) pages: Vec<PageSpan>,
+    pub(crate) moved: Vec<MovedText>,
+}
+
+impl ChapterSpans {
+    pub(crate) fn of(pages: &[Page]) -> Self {
+        let mut spans = Self::default();
+        spans.extend(pages);
+        spans
+    }
+
+    /// 後ろに `pages` の境を足す。
+    pub(crate) fn extend(&mut self, pages: &[Page]) {
+        for page in pages {
+            let index = self.pages.len();
+            self.moved
+                .extend(page.moved.iter().map(|&(start, end)| MovedText {
+                    page: index,
+                    start,
+                    end,
+                }));
+            self.pages.push(PageSpan::of(page));
+        }
+    }
 }
 
 impl Spans {
-    pub(crate) fn push_chapter(
-        &mut self,
-        chapter_index: usize,
-        pages: impl IntoIterator<Item = PageSpan>,
-    ) {
+    pub(crate) fn push_chapter(&mut self, chapter_index: usize, chapter: ChapterSpans) {
+        let first = self.pages.len();
         self.chapters.push(ChapterStart {
             chapter_index,
-            first_page: self.pages.len(),
+            first_page: first,
         });
-        self.pages.extend(pages);
+        self.pages.extend(chapter.pages);
+        self.moved
+            .extend(chapter.moved.into_iter().map(|moved| MovedText {
+                page: moved.page + first,
+                ..moved
+            }));
     }
 
     /// 本全体を組み終えた印を付ける。
@@ -173,6 +227,7 @@ impl Spans {
     pub(crate) fn shrink_to_fit(&mut self) {
         self.chapters.shrink_to_fit();
         self.pages.shrink_to_fit();
+        self.moved.shrink_to_fit();
     }
 }
 
@@ -274,7 +329,13 @@ mod tests {
             vertical: false,
         };
         let mut spans = Spans::default();
-        spans.push_chapter(0, std::iter::repeat_n(span, count));
+        spans.push_chapter(
+            0,
+            ChapterSpans {
+                pages: std::iter::repeat_n(span, count).collect(),
+                moved: Vec::new(),
+            },
+        );
         spans.mark_whole_book();
         Pagination {
             book_key: crate::cache::book_cache_key(&Book::from_html("<p>あ</p>", "t").unwrap()),

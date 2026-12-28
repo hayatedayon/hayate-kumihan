@@ -18267,6 +18267,7 @@ fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings:
                 chapter_index: page.chapter_index,
                 char_start: CharOffset::new(0),
                 char_end: CharOffset::new(0),
+                moved: Box::default(),
                 vertical: page.vertical,
                 lines_reversed: page.lines_reversed,
                 inline_reversed: page.inline_reversed,
@@ -20537,6 +20538,8 @@ struct Pager {
     /// Block images as (index of the page they land on, offset in the chapter's
     /// text), to give a page that holds no text the position of its image.
     image_marks: Vec<(usize, usize)>,
+    /// 表の行の並べ替えで、書いた順と違う所へ置く字の範囲（章、始め、終わり）。
+    moved_text: Vec<(usize, u32, u32)>,
     frames: PageFrames,
     /// `page_name` の区間の余白と本文の大きさ。
     geo: PageGeometry,
@@ -20864,6 +20867,10 @@ fn advance(state: &mut FlowState, book: &Book, run: LayoutRun, bg_cache: &mut Im
                 collect(&segments[flow.seg_idx]);
                 flow.seg_idx += 1;
             }
+            let chapter = paged.page.chapter_index;
+            paged
+                .moved_text
+                .extend(table::order_row_groups(&mut rows).map(|(lo, hi)| (chapter, lo, hi)));
             if table::wrap_columns(&mut rows) {
                 run.state.table_over_columns.set(true);
             }
@@ -22298,6 +22305,7 @@ fn flow_page_break(paged: &mut Pager, flow: &mut Flow, segment: &Segment, cx: Fl
                 chapter_index: paged.page.chapter_index,
                 char_start: CharOffset::new(0),
                 char_end: CharOffset::new(0),
+                moved: Box::default(),
                 vertical: paged.page.vertical,
                 lines_reversed: paged.page.lines_reversed,
                 inline_reversed: paged.page.inline_reversed,
@@ -23444,6 +23452,7 @@ fn layout_chapters_inner(
             chapter_index: range.first().map_or(0, |chapter| chapter.index),
             char_start: CharOffset::new(0),
             char_end: CharOffset::new(0),
+            moved: Box::default(),
             vertical,
             lines_reversed: false,
             inline_reversed: false,
@@ -23457,6 +23466,7 @@ fn layout_chapters_inner(
         page_names: Vec::new(),
         blank_pages: Vec::new(),
         image_marks: Vec::new(),
+        moved_text: Vec::new(),
         frames,
         geo,
         text_w: geo.content_width(),
@@ -23555,6 +23565,9 @@ fn layout_chapters_inner(
     // Page char ranges from glyph offsets. A page with no text gets an empty
     // range: at its first block image when it has one, else where the
     // previous page of the chapter ended (0 for the chapter's first page).
+    //
+    // 表の先頭と末尾へ移した行の字（`moved_text`）は、ページの範囲に入れない。入れると、先に書いた
+    // `tfoot` を置いた後のページが前のページより前に始まる。
     let mut previous_end: Option<(usize, usize)> = None;
     for (index, page) in paged.pages.iter_mut().enumerate() {
         set_char_range(
@@ -23562,6 +23575,7 @@ fn layout_chapters_inner(
             index,
             &mut previous_end,
             &paged.image_marks,
+            &paged.moved_text,
             run.shared.joins_pages(),
         );
     }
@@ -23695,20 +23709,38 @@ fn set_char_range(
     index: usize,
     previous_end: &mut Option<(usize, usize)>,
     image_marks: &[(usize, usize)],
+    moved_text: &[(usize, u32, u32)],
     joins_pages: bool,
 ) {
     let mut range: Option<(usize, usize)> = None;
+    let mut moved: Vec<(usize, usize, usize)> = Vec::new();
     for item in &page.items {
         if let DisplayItem::Glyph(g) = item {
             if g.annotation() {
                 continue;
             }
-            let end = g.char_offset as usize + g.char_len as usize;
+            let start = g.char_offset as usize;
+            let end = start + g.char_len as usize;
+            if let Some(group) = moved_text.iter().position(|&(chapter, lo, hi)| {
+                chapter == page.chapter_index && (lo..hi).contains(&g.char_offset)
+            }) {
+                match moved.iter_mut().find(|m| m.0 == group) {
+                    Some(m) => (m.1, m.2) = (m.1.min(start), m.2.max(end)),
+                    None => moved.push((group, start, end)),
+                }
+                continue;
+            }
             range = Some(match range {
-                None => (g.char_offset as usize, end),
-                Some((lo, hi)) => (lo.min(g.char_offset as usize), hi.max(end)),
+                None => (start, end),
+                Some((lo, hi)) => (lo.min(start), hi.max(end)),
             });
         }
+    }
+    if !moved.is_empty() {
+        page.moved = moved
+            .into_iter()
+            .map(|(_, lo, hi)| (CharOffset::new(lo), CharOffset::new(hi)))
+            .collect();
     }
     let after = match *previous_end {
         Some((chapter, end)) if chapter == page.chapter_index => end,

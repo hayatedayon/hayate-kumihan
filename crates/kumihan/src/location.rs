@@ -589,7 +589,15 @@ impl BookPosition {
     /// that same offset, the position is found on the page with text, and the
     /// page without text is found only by its index.
     pub fn page_in(&self, pages: &[Page]) -> Option<usize> {
-        self.page_among(pages.iter().map(PageBounds::of))
+        self.moved_page_in(pages)
+            .or_else(|| self.page_among(pages.iter().map(PageBounds::of)))
+    }
+
+    /// 位置の字を、書いた順と違う所へ移して置いたページ（[`MovedText`]）。
+    pub(crate) fn moved_page_in(&self, pages: &[Page]) -> Option<usize> {
+        pages.iter().position(|page| {
+            page.chapter_index == self.chapter_index && page.holds_moved(self.char_offset)
+        })
     }
 
     /// The index of the page that holds this position, given each page's
@@ -629,6 +637,30 @@ impl BookPosition {
         }
         sitting_here.or(last_with_text).or(last).or(first)
     }
+}
+
+/// 書いた順と違う所へ移して置いた字（表の先頭へ移した `thead`、末尾へ移した `tfoot` の行）の
+/// 範囲と、その字を置いたページ。ページの字の範囲には含めないので、位置からページを引くときは
+/// ページの境より先に見る。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MovedText {
+    pub(crate) page: usize,
+    pub(crate) start: CharOffset,
+    pub(crate) end: CharOffset,
+}
+
+/// `pages` の番号のページに移して置いた字の中で、`offset` を持つページ。
+pub(crate) fn moved_page(
+    moved: &[MovedText],
+    pages: std::ops::Range<usize>,
+    offset: CharOffset,
+) -> Option<usize> {
+    let from = moved.partition_point(|m| m.page < pages.start);
+    moved[from..]
+        .iter()
+        .take_while(|m| m.page < pages.end)
+        .find(|m| m.start <= offset && offset < m.end)
+        .map(|m| m.page)
 }
 
 /// What the search for the page of a position needs to know of one page.

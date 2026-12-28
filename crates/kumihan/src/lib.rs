@@ -3198,6 +3198,7 @@ fn merge_scroll_pages(
         chapter_index,
         char_start: CharOffset::new(0),
         char_end: CharOffset::new(0),
+        moved: Box::default(),
         vertical,
         lines_reversed: false,
         inline_reversed: false,
@@ -3219,6 +3220,7 @@ fn merge_scroll_pages(
         .last()
         .map(|p| p.char_end)
         .unwrap_or(CharOffset::new(0));
+    merged.moved = pages.iter().flat_map(|p| p.moved.iter().copied()).collect();
     // 縦の流しの帯は右から左へ、それ以外は上から下へ、読む順に置く。
     let turned = vertical && !stacked;
     // 流れの方向に測った、今の帯の置き場所と、置いた中身の終わり。縦の流しは右の辺から測る。
@@ -3905,6 +3907,7 @@ mod tests {
             chapter_index,
             char_start: CharOffset::new(char_start),
             char_end: CharOffset::new(char_end),
+            moved: Box::default(),
             vertical: true,
             lines_reversed: false,
             inline_reversed: false,

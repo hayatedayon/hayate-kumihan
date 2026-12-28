@@ -225,6 +225,7 @@ pub(super) fn column_specs(
 pub(super) struct RowGroup {
     pub(super) id: u32,
     pub(super) header: bool,
+    pub(super) footer: bool,
     pub(super) edges: table_borders::Edges,
     pub(super) background: Option<[u8; 4]>,
     pub(super) valign: crate::css::CellVAlign,
@@ -417,6 +418,7 @@ pub(super) fn row_spec_of(
                     let group = Arc::new(RowGroup {
                         id: chain[i].0,
                         header: path[i].tag == "thead",
+                        footer: path[i].tag == "tfoot",
                         edges: table_borders::edges_of(st),
                         background: faded(st.background_color, st.opacity),
                         valign: st.cell_valign,
@@ -557,6 +559,75 @@ pub(super) fn index_rows(placed: &[PlacedCell], rows: usize) -> RowIndex {
         })
         .collect();
     RowIndex { cells, covered }
+}
+
+/// 最初の `thead` の行を表の先頭へ、最初の `tfoot` の行を末尾へ移す。ほかの行の順は変えない。
+/// 2 つ目以降の `thead`・`tfoot` は本体の行として書いた所に置く。
+/// 移した行の字の範囲（章の中の字の位置）を返す。書いた所が移した先と同じ行は、移していない。
+pub(super) fn order_row_groups(rows: &mut [TableRow]) -> impl Iterator<Item = (u32, u32)> {
+    let first = |footer: bool| {
+        rows.iter()
+            .filter(|row| Arc::ptr_eq(&row.spec.table, &rows[0].spec.table))
+            .filter_map(|row| row.spec.group.as_ref())
+            .find(|g| if footer { g.footer } else { g.header })
+            .map(|g| g.id)
+    };
+    let (head, foot) = (first(false), first(true));
+    let none = [None, None];
+    if head.is_none() && foot.is_none() {
+        return none.into_iter().flatten();
+    }
+    let place = |row: &TableRow| {
+        let id = row.spec.group.as_ref().map(|g| g.id);
+        match id {
+            Some(_) if id == head => 0u8,
+            Some(_) if id == foot => 2,
+            _ => 1,
+        }
+    };
+    // 書いた順のままの表は、移した行が無い。
+    if rows.is_sorted_by_key(place) {
+        return none.into_iter().flatten();
+    }
+    // `thead` は前に本体の行があるとき、`tfoot` は後ろに本体や `thead` の行があるときに移る。
+    let head_moves = rows
+        .iter()
+        .skip_while(|row| place(row) == 0)
+        .any(|row| place(row) == 0);
+    let foot_moves = rows
+        .iter()
+        .skip_while(|row| place(row) != 2)
+        .any(|row| place(row) != 2);
+    let mut moved = none;
+    for (kind, moves) in [(0u8, head_moves), (2, foot_moves)] {
+        if moves {
+            moved[usize::from(kind / 2)] =
+                glyph_extent(rows.iter_mut().filter(|r| place(r) == kind));
+        }
+    }
+    rows.sort_by_key(place);
+    moved.into_iter().flatten()
+}
+
+/// `rows` の升の字の、章の中の位置の範囲。注釈の字は数えない。字が無ければ `None`。
+fn glyph_extent<'a>(rows: impl Iterator<Item = &'a mut TableRow>) -> Option<(u32, u32)> {
+    let mut extent: Option<(u32, u32)> = None;
+    for row in rows {
+        for cell in &mut row.cells {
+            for item in &mut cell.items {
+                item.for_each_glyph_mut(|glyph| {
+                    if glyph.annotation {
+                        return;
+                    }
+                    let start = glyph.char_offset;
+                    let end = start + u32::from(glyph.char_len);
+                    let (lo, hi) = extent.unwrap_or((start, end));
+                    extent = Some((lo.min(start), hi.max(end)));
+                });
+            }
+        }
+    }
+    extent
 }
 
 pub(super) struct TableRow {

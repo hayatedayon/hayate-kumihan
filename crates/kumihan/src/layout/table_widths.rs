@@ -37,7 +37,9 @@ pub(super) type InlineSizes = (Option<Len>, Option<Len>, Option<Len>);
 impl Sizes {
     pub(super) fn of(style: &ComputedStyle) -> Sizes {
         let len = |px: Option<f32>, pct: u16| {
-            if pct > 0 {
+            if pct == crate::css::ZERO_PERCENT {
+                Some(Len::Pct(0.0))
+            } else if pct > 0 {
                 Some(Len::Pct(f32::from(pct) / 10_000.0))
             } else {
                 px.filter(|v| *v >= 0.0).map(Len::Px)

@@ -32,8 +32,8 @@ use crate::book::Book;
 use crate::display::Page;
 use crate::fonts::LayoutEnvironmentKey;
 use crate::layout::hyphenate::{Tag, WordLang};
-use crate::location::{BookPosition, CharOffset, PageBounds};
-use crate::pagination::{PageSpan, Pagination};
+use crate::location::{BookPosition, CharOffset, MovedText, PageBounds};
+use crate::pagination::{ChapterSpans, PageSpan, Pagination};
 use crate::reading::{self, PageLabel, PageProgress};
 use crate::{
     ChapterRange, Color, Error, ErrorKind, GenericFamily, Hyphenation, LayoutSettings,
@@ -161,6 +161,8 @@ pub struct PaginationCache {
     settings_key: u64,
     environment_key: LayoutEnvironmentKey,
     pages: Vec<CachedPage>,
+    /// 移して置いた字の範囲（[`MovedText`]）。ページの番号の順。
+    moved: Vec<MovedText>,
     /// ページが章の順、章の中は位置の順に並んでいる。そのときは二分探索で引く。
     /// 読み込んだテキストは並んでいないことがあり、そのときは頭から引く。
     ordered: bool,
@@ -176,7 +178,7 @@ pub struct PaginationCacheBuilder {
     environment_key: LayoutEnvironmentKey,
     /// 本の流れの章の番号。
     flow: Vec<usize>,
-    chapters: BTreeMap<usize, Vec<PageSpan>>,
+    chapters: BTreeMap<usize, ChapterSpans>,
     pages: usize,
 }
 
@@ -639,7 +641,8 @@ impl PaginationCache {
     /// stopped hanging punctuation at the line end, and `text-underline-offset` and
     /// `-position` began to move underlines,
     /// and when the borders of tables began to take space, with 2px between the cells of a table by
-    /// default, which moves the page boundaries of tables.
+    /// default, which moves the page boundaries of tables, and when the rows of a table written before
+    /// or after the body they are placed around stopped being part of the range of the page they are on.
     pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its
@@ -672,7 +675,7 @@ impl PaginationCache {
         }
         let pages = pagination
             .chapter_spans()
-            .flat_map(|(chapter, spans)| {
+            .flat_map(|(chapter, spans, _)| {
                 spans
                     .iter()
                     .map(move |span| CachedPage::new(chapter, *span))
@@ -683,6 +686,7 @@ impl PaginationCache {
             pagination.settings_key(),
             pagination.layout_environment_key(),
             pages,
+            pagination.moved_text().to_vec(),
         ))
     }
 
@@ -742,6 +746,7 @@ impl PaginationCache {
         settings_key: u64,
         environment_key: LayoutEnvironmentKey,
         pages: Vec<CachedPage>,
+        moved: Vec<MovedText>,
     ) -> Self {
         let ordered = pages.windows(2).all(|pair| {
             let (a, b) = (&pair[0], &pair[1]);
@@ -755,6 +760,7 @@ impl PaginationCache {
             settings_key,
             environment_key,
             pages,
+            moved,
             ordered,
         }
     }
@@ -767,6 +773,7 @@ impl PaginationCache {
         font_key: LayoutEnvironmentKey,
         pages: &[Page],
     ) -> Self {
+        let moved = ChapterSpans::of(pages).moved;
         let pages = pages
             .iter()
             .map(|page| CachedPage::new(page.chapter_index, PageSpan::of(page)))
@@ -776,6 +783,7 @@ impl PaginationCache {
             settings.pagination_key(),
             font_key,
             pages,
+            moved,
         )
     }
 
@@ -827,6 +835,9 @@ impl PaginationCache {
     /// answer as [`BookPosition::page_in`] does for the pages these boundaries
     /// were made from.
     pub fn page_for_position(&self, position: BookPosition) -> Option<usize> {
+        if let Some(page) = self.moved_page_of(position.chapter_index, position.char_offset) {
+            return Some(page);
+        }
         if !self.ordered {
             return position.page_among(self.pages.iter().map(CachedPage::bounds));
         }
@@ -841,6 +852,18 @@ impl PaginationCache {
         position
             .page_among(pages[from..].iter().map(CachedPage::bounds))
             .map(|i| chapter.start + from + i)
+    }
+
+    /// 章 `chapter_index` の `offset` の字を、書いた順と違う所へ移して置いたページ。
+    fn moved_page_of(&self, chapter_index: usize, offset: CharOffset) -> Option<usize> {
+        self.moved
+            .iter()
+            .find(|m| {
+                self.pages[m.page].chapter_index == chapter_index
+                    && m.start <= offset
+                    && offset < m.end
+            })
+            .map(|m| m.page)
     }
 
     /// The page numbers of `position`, the same as
@@ -881,7 +904,11 @@ impl PaginationCache {
     /// Not a `Result`: it labels pages that are already laid out and reads no
     /// chapter.
     pub fn page_labels(&self, book: &Book) -> Vec<PageLabel> {
-        reading::labels_of(book, self.pages.iter().map(CachedPage::bounds))
+        reading::labels_of(
+            book,
+            self.pages.iter().map(CachedPage::bounds),
+            |chapter, offset| self.moved_page_of(chapter, offset),
+        )
     }
 
     /// Serialise to the line-based cache format.
@@ -904,6 +931,13 @@ impl PaginationCache {
                 u8::from(p.has_text),
                 u8::from(p.vertical)
             ));
+        }
+        // 表の行を移した本だけに付く。無い本の記録は、この節を持たない。
+        if !self.moved.is_empty() {
+            out.push_str(&format!("moved {}\n", self.moved.len()));
+            for m in &self.moved {
+                out.push_str(&format!("{} {} {}\n", m.page, m.start, m.end));
+            }
         }
         out
     }
@@ -973,11 +1007,46 @@ impl PaginationCache {
                 vertical,
             });
         }
+        let mut moved = Vec::new();
+        if let Some(count) = lines.next().and_then(|l| l.strip_prefix("moved ")) {
+            let count: usize = count
+                .trim()
+                .parse()
+                .ok()
+                .filter(|&n| n <= pages.len().saturating_mul(2))
+                .ok_or_else(|| CacheError::Invalid("bad moved line".into()))?;
+            moved.reserve(count);
+            for _ in 0..count {
+                let line = lines
+                    .next()
+                    .ok_or_else(|| CacheError::Invalid("truncated".into()))?;
+                let mut parts = line.split_whitespace();
+                let mut next_usize = || -> Result<usize, CacheError> {
+                    parts
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .ok_or_else(|| CacheError::Invalid("bad moved line".into()))
+                };
+                let page = next_usize()?;
+                let start = next_usize()?;
+                let end = next_usize()?;
+                let after_last = moved.last().is_none_or(|m: &MovedText| m.page <= page);
+                if page >= pages.len() || end < start || !after_last {
+                    return Err(CacheError::Invalid("bad moved line".into()));
+                }
+                moved.push(MovedText {
+                    page,
+                    start: CharOffset::new(start),
+                    end: CharOffset::new(end),
+                });
+            }
+        }
         Ok(Self::assemble(
             book_key,
             settings_key,
             environment_key,
             pages,
+            moved,
         ))
     }
 }
@@ -1021,12 +1090,12 @@ impl PaginationCacheBuilder {
             (self.book_key, self.settings_key, self.environment_key),
         )?;
         let mut pages = self.pages;
-        for (chapter, spans) in pagination.chapter_spans() {
+        for (chapter, spans, moved) in pagination.chapter_spans() {
             if self.flow.binary_search(&chapter).is_err() {
                 return Err(CacheError::ChapterOutOfRange(chapter));
             }
             match self.chapters.get(&chapter) {
-                Some(added) if added[..] != *spans => {
+                Some(added) if added.pages[..] != *spans || added.moved != moved => {
                     return Err(CacheError::ChapterConflict(chapter));
                 }
                 Some(_) => {}
@@ -1036,10 +1105,13 @@ impl PaginationCacheBuilder {
         if pages > MAX_CACHED_PAGES {
             return Err(CacheError::TooManyPages);
         }
-        for (chapter, spans) in pagination.chapter_spans() {
+        for (chapter, spans, moved) in pagination.chapter_spans() {
             self.chapters
                 .entry(chapter)
-                .or_insert_with(|| spans.to_vec());
+                .or_insert_with(|| ChapterSpans {
+                    pages: spans.to_vec(),
+                    moved,
+                });
         }
         self.pages = pages;
         Ok(())
@@ -1059,20 +1131,27 @@ impl PaginationCacheBuilder {
         {
             return Err(CacheError::Incomplete);
         }
-        let pages = self
-            .chapters
-            .iter()
-            .flat_map(|(chapter, spans)| {
+        let mut pages = Vec::with_capacity(self.pages);
+        let mut moved = Vec::new();
+        for (chapter, spans) in &self.chapters {
+            let first = pages.len();
+            moved.extend(spans.moved.iter().map(|m| MovedText {
+                page: m.page + first,
+                ..*m
+            }));
+            pages.extend(
                 spans
+                    .pages
                     .iter()
-                    .map(move |span| CachedPage::new(*chapter, *span))
-            })
-            .collect();
+                    .map(|span| CachedPage::new(*chapter, *span)),
+            );
+        }
         Ok(PaginationCache::assemble(
             self.book_key,
             self.settings_key,
             self.environment_key,
             pages,
+            moved,
         ))
     }
 }
@@ -1498,6 +1577,7 @@ mod tests {
             chapter_index: 0,
             char_start: CharOffset::new(0),
             char_end: CharOffset::new(2),
+            moved: Box::default(),
             vertical: true,
             lines_reversed: false,
             inline_reversed: false,

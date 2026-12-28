@@ -430,6 +430,12 @@ fn nested_padding_and_quotes_move_a_table_like_a_paragraph() {
 }
 
 #[test]
+fn a_zero_percent_width_is_read_as_zero() {
+    let len = |css: &str| table_line(css, SHORT_CELLS, false).1;
+    assert!(len("table { width: 0% }") < len(""));
+}
+
+#[test]
 fn a_table_max_width_caps_its_width() {
     let len = |css: &str| table_line(css, SHORT_CELLS, false).1;
     assert_eq!(len("table { width: 100%; max-width: 200px }"), 200.0);
@@ -1042,6 +1048,15 @@ fn a_header_group_is_not_left_at_the_bottom_and_a_spanning_cell_is_not_cut() {
 }
 
 #[test]
+fn a_foot_written_first_is_placed_after_the_body() {
+    let body = "<table><tfoot><tr><td>F</td></tr></tfoot><thead><tr><td>H</td></tr></thead>\
+                <tbody><tr><td>B</td></tr></tbody><thead><tr><td>C</td></tr></thead></table>";
+    let page = &pages("", body, false, 600.0)[0];
+    let y = |ch| glyph(page, ch).unwrap().1;
+    assert!(y('H') < y('B') && y('B') < y('C') && y('C') < y('F'));
+}
+
+#[test]
 fn a_wrapper_border_follows_the_cut_table() {
     let css = "div { border: 2px solid #f00 }";
     let body = format!("<div><table>{}</table></div>", numbered_rows(20));
@@ -1242,6 +1257,143 @@ fn a_cell_narrower_than_a_word_grows_to_hold_it() {
             inline_pos(&p, ch, across)
         };
         assert_eq!(line('m'), line('e'), "{vertical}");
+    }
+}
+
+/// 字のある位置はどれも、その字を置いたページに引かれる。ページの境からも、控えからも同じ。
+/// ページの始まりは前のページより前に戻らない。
+fn every_glyph_is_found_on_its_page(body: &str, vertical: bool, height: f32) -> Vec<Page> {
+    use crate::cache::PaginationCache;
+    use crate::{BookPosition, CharOffset, LayoutControl};
+    let book = BookParts {
+        chapters: vec![ChapterPart {
+            href: "c.xhtml".to_string(),
+            xhtml: format!("<html><body>{body}</body></html>"),
+            linear: true,
+            ..Default::default()
+        }],
+        vertical,
+        ..Default::default()
+    }
+    .into_book();
+    let settings = LayoutSettings {
+        page_width: 600.0,
+        page_height: height,
+        margin: Some(40.0),
+        font_size: 20.0,
+        ..LayoutSettings::default()
+    };
+    let mut session = Engine::new().session(book.clone()).unwrap();
+    let layout = session.layout(&settings).unwrap();
+    let pagination = layout.pagination();
+    let pages = layout.pages;
+    let cache = PaginationCache::from_pagination(&pagination).unwrap();
+    let restored = PaginationCache::from_text(&cache.to_text()).unwrap();
+    assert_eq!(cache, restored);
+    let mut built =
+        PaginationCache::builder(&book, &settings, session.layout_environment_key()).unwrap();
+    built
+        .push(&session.layout_chapter(0, &settings).unwrap().pagination())
+        .unwrap();
+    assert_eq!(built.finish().unwrap(), cache);
+    assert!(pages.windows(2).all(|p| p[0].char_start <= p[1].char_start));
+    let offsets = |page: &Page| -> Vec<CharOffset> {
+        page.items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(g) if !g.annotation() => Some(g.text_range().start()),
+                _ => None,
+            })
+            .collect()
+    };
+    for (index, page) in pages.iter().enumerate() {
+        for offset in offsets(page) {
+            let at = BookPosition::new(0, offset);
+            let found = at.page_in(&pages).unwrap();
+            assert!(
+                offsets(&pages[found]).contains(&offset),
+                "{offset} on page {index}, found {found}: {body}"
+            );
+            assert_eq!(pagination.page_for_position(at), Some(found), "{body}");
+            assert_eq!(restored.page_for_position(at), Some(found), "{body}");
+        }
+        if let Some(&offset) = offsets(page).last() {
+            let mut chapter = session.chapter_pages(0, &settings).unwrap();
+            chapter
+                .skip_to(&mut session, offset, LayoutControl::new())
+                .unwrap();
+            let found = BookPosition::new(0, offset).page_in(&pages);
+            assert_eq!(Some(chapter.next_page_index()), found, "{body}");
+        }
+    }
+    pages
+}
+
+fn row_group(tag: &str, rows: usize, text: &str) -> String {
+    let rows: String = (0..rows)
+        .map(|_| format!("<tr><td>{text}</td></tr>"))
+        .collect();
+    format!("<{tag}>{rows}</{tag}>")
+}
+
+#[test]
+fn a_position_in_a_moved_row_group_is_on_the_page_that_shows_it() {
+    for vertical in [false, true] {
+        let height = if vertical { 600.0 } else { 300.0 };
+        let foot = row_group("tfoot", 1, "足の行");
+        let head = row_group("thead", 1, "頭の行");
+        let after = "<p>表の後の段落</p>";
+        // 足だけのページや、足の途中でページが替わる所を、本体の行の数を変えて通る。
+        for rows in 1..24 {
+            let body = row_group("tbody", rows, "本体の行");
+            let pages = every_glyph_is_found_on_its_page(
+                &format!("<table>{foot}{body}</table>{after}"),
+                vertical,
+                height,
+            );
+            let long_foot = row_group("tfoot", 9, "長い足");
+            every_glyph_is_found_on_its_page(
+                &format!("<table>{long_foot}{body}</table>{after}"),
+                vertical,
+                height,
+            );
+            every_glyph_is_found_on_its_page(
+                &format!("<table>{body}{head}</table>{after}"),
+                vertical,
+                height,
+            );
+            assert!(!pages.is_empty());
+        }
+    }
+}
+
+#[test]
+fn random_row_group_orders_keep_every_position_on_its_page() {
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = move |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % below as u64) as usize
+    };
+    for _ in 0..60 {
+        let mut table = String::new();
+        for _ in 0..1 + next(4) {
+            let tag = ["thead", "tbody", "tfoot"][next(3)];
+            let text = [
+                "あ",
+                "かなの行を長めに書いて折り返させる行にする",
+                "字<br/>字",
+            ][next(3)];
+            table.push_str(&row_group(tag, 1 + next(8), text));
+        }
+        let lead = "<p>前</p>".repeat(next(8));
+        let height = 160.0 + 20.0 * next(20) as f32;
+        every_glyph_is_found_on_its_page(
+            &format!("{lead}<table>{table}</table><p>後</p>"),
+            next(2) == 1,
+            height,
+        );
     }
 }
 

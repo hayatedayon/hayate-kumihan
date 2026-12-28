@@ -71,6 +71,9 @@ pub struct Page {
     pub(crate) chapter_index: usize,
     pub(crate) char_start: CharOffset,
     pub(crate) char_end: CharOffset,
+    /// 書いた順と違う所へ移して置いた字（表の先頭へ移した `thead`、末尾へ移した `tfoot` の行）の
+    /// 範囲。`char_start` と `char_end` には含めない。無いページは何も確保しない。
+    pub(crate) moved: Box<[(CharOffset, CharOffset)]>,
     pub(crate) vertical: bool,
     // 行が、いつもの逆に進む（縦は左から右へ、横は下から上へ）。
     pub(crate) lines_reversed: bool,
@@ -708,6 +711,7 @@ impl Page {
             chapter_index: 0,
             char_start: CharOffset::new(0),
             char_end: CharOffset::new(0),
+            moved: Box::default(),
             vertical: false,
             lines_reversed: false,
             inline_reversed: false,
@@ -898,6 +902,7 @@ impl Page {
         self.chapter_index = range.chapter_index();
         self.char_start = range.range().start();
         self.char_end = range.range().end();
+        self.moved = Box::default();
         self
     }
 
@@ -1242,9 +1247,7 @@ impl Page {
                 .iter()
                 .all(|p| p.chapter != at.chapter_index)
         } else {
-            at.chapter_index != self.chapter_index
-                || offset < self.char_start.get()
-                || offset > self.char_end.get()
+            at.chapter_index != self.chapter_index || !self.may_hold(at.char_offset)
         };
         if outside {
             return None;
@@ -1286,7 +1289,7 @@ impl Page {
             let elsewhere = if mixed {
                 self.chapter_of(g) != at.chapter_index
             } else {
-                end > self.char_end.get()
+                end > self.char_end.get() && !self.holds_moved(CharOffset::new(start))
             };
             if elsewhere {
                 continue;
@@ -1632,8 +1635,16 @@ impl Page {
     pub(crate) fn clamp_line_ranges(&mut self, keep_blanks: bool) {
         let low = u32::try_from(self.char_start.get()).unwrap_or(u32::MAX);
         let high = u32::try_from(self.char_end.get()).unwrap_or(u32::MAX);
+        let moved = &self.moved;
         for line in &mut self.lines {
             if keep_blanks && line.flags & (LINE_BLANK | LINE_UNCOUNTED_BLANK) != 0 {
+                continue;
+            }
+            let start = line.start as usize;
+            if moved
+                .iter()
+                .any(|(lo, hi)| (lo.get()..hi.get()).contains(&start))
+            {
                 continue;
             }
             if !(low..high).contains(&line.start) {
@@ -1645,6 +1656,22 @@ impl Page {
             line.start = line.start.clamp(low, high);
             line.end = line.end.clamp(low, high);
         }
+    }
+
+    /// `offset` の字を、書いた順と違う所へ移してこのページに置いたか。
+    pub(crate) fn holds_moved(&self, offset: CharOffset) -> bool {
+        self.moved
+            .iter()
+            .any(|&(start, end)| start <= offset && offset < end)
+    }
+
+    /// このページに `offset` の位置がありうるか。
+    fn may_hold(&self, offset: CharOffset) -> bool {
+        (self.char_start <= offset && offset <= self.char_end)
+            || self
+                .moved
+                .iter()
+                .any(|&(start, end)| start <= offset && offset <= end)
     }
 
     /// `other` の項目・リンク・行を、後ろに足す。`other` は、同じ組版の結果のページ。

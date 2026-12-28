@@ -342,13 +342,17 @@ pub struct PageLabel {
 /// Not a `Result`: it labels pages that are already laid out and reads no
 /// chapter.
 pub fn page_labels(book: &Book, pages: &[Page]) -> Vec<PageLabel> {
-    labels_of(book, pages.iter().map(PageBounds::of))
+    labels_of(book, pages.iter().map(PageBounds::of), |chapter, offset| {
+        BookPosition::new(chapter, offset).moved_page_in(pages)
+    })
 }
 
 /// [`page_labels`] の中身。ページは境の並びで受け取る。ページ割りの記録からも引く。
+/// `moved` は、その字を移して置いたページ（[`crate::location::MovedText`]）。
 pub(crate) fn labels_of(
     book: &Book,
     pages: impl Iterator<Item = PageBounds> + Clone,
+    moved: impl Fn(usize, CharOffset) -> Option<usize>,
 ) -> Vec<PageLabel> {
     // (chapter, offset, label) in document order.
     let mut breaks: Vec<(usize, CharOffset, String)> = book
@@ -367,7 +371,10 @@ pub(crate) fn labels_of(
         .iter()
         .map(|(chapter, offset, _)| (*chapter, *offset))
         .collect();
-    let break_pages = pages_among(&places, pages.clone());
+    let mut break_pages = pages_among(&places, pages.clone());
+    for (found, &(chapter, offset)) in break_pages.iter_mut().zip(&places) {
+        *found = moved(chapter, offset).or(*found);
+    }
 
     pages
         .enumerate()
@@ -620,6 +627,7 @@ mod tests {
             chapter_index,
             char_start: CharOffset::new(char_start),
             char_end: CharOffset::new(char_end),
+            moved: Box::default(),
             vertical: true,
             lines_reversed: false,
             inline_reversed: false,

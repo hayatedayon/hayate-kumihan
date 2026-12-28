@@ -25,7 +25,7 @@ use crate::fonts::{
     font_key, BookFont, FontKey, FontLease, LayoutEnvironmentKey, UserFontHold, WorkerPool,
 };
 use crate::location::{CharOffset, TextRange};
-use crate::pagination::{BookKey, PageSpan, Pagination, PaginationSource, Spans};
+use crate::pagination::{BookKey, ChapterSpans, Pagination, PaginationSource, Spans};
 use crate::reading::PagePlacement;
 use crate::search::{search_each_hidden, SearchHit, SearchOptions};
 use crate::speech::{
@@ -173,7 +173,7 @@ impl LaidPage {
 }
 
 /// worker が組んだ章の結果と、ページを捨てたときの境。
-type ReadyChapter = (layout::LayoutOutcome, Vec<PageSpan>);
+type ReadyChapter = (layout::LayoutOutcome, ChapterSpans);
 
 /// An open book that can be laid out: a [`Book`] and the state a layout of it
 /// needs. Make one with [`Engine::session`].
@@ -1367,22 +1367,18 @@ impl BookSession {
             // worker がページを捨てた章は、境を先に受け取っている。
             let (ready, counted) = match ready {
                 Some((outcome, counted)) => (Some(outcome), counted),
-                None => (None, Vec::new()),
+                None => (None, ChapterSpans::default()),
             };
             // 読めない章の結果はページを持たず、代わりのページに置き換わる。worker の境は使わない。
             let mut counted = counted;
             if ready.as_ref().is_some_and(|o| o.unreadable.is_some()) {
-                debug_assert!(counted.is_empty());
-                counted.clear();
+                debug_assert!(counted.pages.is_empty());
+                counted = ChapterSpans::default();
             }
             let chapter = self.typeset_chapter(chapter_index, settings, shared, ready)?;
             control.check()?;
-            spans.push_chapter(
-                chapter_index,
-                counted
-                    .into_iter()
-                    .chain(chapter.pages.iter().map(PageSpan::of)),
-            );
+            counted.extend(&chapter.pages);
+            spans.push_chapter(chapter_index, counted);
             if keep_pages {
                 result.pages.extend(chapter.pages);
             }
@@ -1541,12 +1537,9 @@ impl BookSession {
                                         shared.stop();
                                     }
                                     let counted = if keep_pages {
-                                        Vec::new()
+                                        ChapterSpans::default()
                                     } else {
-                                        std::mem::take(&mut outcome.pages)
-                                            .iter()
-                                            .map(PageSpan::of)
-                                            .collect()
+                                        ChapterSpans::of(&std::mem::take(&mut outcome.pages))
                                     };
                                     if let Ok(mut cell) = results[slot].lock() {
                                         *cell = Some((outcome, counted));
@@ -1673,7 +1666,7 @@ impl BookSession {
         })
         .map(|(key, (laid_out, settings_key))| {
             let mut spans = Spans::default();
-            spans.push_chapter(chapter_index, laid_out.pages.iter().map(PageSpan::of));
+            spans.push_chapter(chapter_index, ChapterSpans::of(&laid_out.pages));
             self.lent(laid_out, spans, settings_key, key)
         })
     }
