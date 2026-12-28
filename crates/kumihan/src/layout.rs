@@ -18995,8 +18995,8 @@ fn text_chars(xhtml: &str) -> usize {
     n
 }
 
-/// ページを送れる紙の側の、組んでいる間の値。
-struct Paper {
+/// ページを送る側の、組んでいる間の値。
+struct Pager {
     /// 固定レイアウトの紙 1 枚の版面。改ページせず、紙の外の分は紙で切る。
     sheet: bool,
     pages: Vec<Page>,
@@ -19031,9 +19031,9 @@ struct Paper {
     margin: f32,
 }
 
-impl Paper {
-    /// 行の積む向きの紙の長さ。
-    fn paper_len(&self, vertical: bool) -> f32 {
+impl Pager {
+    /// 行の積む向きの、ページの本文の長さ。
+    fn page_len(&self, vertical: bool) -> f32 {
         if vertical {
             self.text_w
         } else {
@@ -19047,7 +19047,7 @@ impl Paper {
         if self.sheet {
             PAPER_FLOW
         } else {
-            self.paper_len(vertical)
+            self.page_len(vertical)
         }
     }
 
@@ -19155,59 +19155,9 @@ struct OpenBox {
     vertical: bool,
 }
 
-/// 流し込みの行き先。
-enum Sink {
-    /// ページを送れる紙。
-    Paper(Box<Paper>),
-    /// ページを送れない 1 枚の箱。まだテストだけが作る。
-    #[cfg(test)]
-    Lone(LoneBox),
-}
-
-#[cfg(test)]
-struct LoneBox {
-    page: Page,
-    /// 流し込んだ中身の、行を積む向きの長さ。
-    height: f32,
-}
-
-impl Sink {
-    fn paper_mut(&mut self) -> Option<&mut Paper> {
-        match self {
-            Sink::Paper(paper) => Some(paper),
-            #[cfg(test)]
-            Sink::Lone(_) => None,
-        }
-    }
-
-    fn into_paper(self) -> Option<Paper> {
-        match self {
-            Sink::Paper(paper) => Some(*paper),
-            #[cfg(test)]
-            Sink::Lone(_) => None,
-        }
-    }
-
-    /// [`Paper::next_page`] と同じ。1 枚の箱はページを送らず、紙と同じ長さで積み続ける。
-    #[cfg(test)]
-    fn next_page(&mut self, flow: &mut Flow, run: LayoutRun) -> Option<f32> {
-        match self {
-            Sink::Paper(paper) => paper.next_page(
-                &mut flow.cursor,
-                &mut flow.floats,
-                &mut flow.lines_per_page,
-                flow.open[0].vertical,
-                flow.pitch,
-                run,
-            ),
-            Sink::Lone(_) => Some(PAPER_FLOW),
-        }
-    }
-}
-
 /// 流し込みの、区間の間で持ち続ける値。借りを持たないので、ページができた所で止めて後で進められる。
 struct FlowState {
-    sink: Sink,
+    pager: Pager,
     flow: Flow,
     segments: Vec<Segment>,
     height_scale: f32,
@@ -19220,7 +19170,7 @@ struct FlowState {
 /// 区間を読み終えたときと、取り消しや上限で止めるときは `false`。
 fn advance(state: &mut FlowState, book: &Book, run: LayoutRun, bg_cache: &mut ImageCache) -> bool {
     let FlowState {
-        sink,
+        pager: paged,
         flow,
         segments,
         height_scale,
@@ -19228,10 +19178,6 @@ fn advance(state: &mut FlowState, book: &Book, run: LayoutRun, bg_cache: &mut Im
         rtl,
         first_only,
     } = state;
-    // 1 枚の箱へ流し込む呼び手は、まだ無い。
-    let Some(paged) = sink.paper_mut() else {
-        return false;
-    };
     // 開いている箱は、根の 1 つだけ。
     let (vertical, pitch, height_scale) = (flow.open[0].vertical, flow.pitch, *height_scale);
     let (notes_scale, rtl, first_only) = (*notes_scale, *rtl, *first_only);
@@ -19375,7 +19321,7 @@ fn advance(state: &mut FlowState, book: &Book, run: LayoutRun, bg_cache: &mut Im
         }
         // 紙の版面で紙の長さを超えた流れは、もう見えないので作らない。位置指定の箱は上で
         // 置くので、後ろの区間は読み続ける。
-        if paged.sheet && flow.cursor >= paged.paper_len(vertical) + paged.margin {
+        if paged.sheet && flow.cursor >= paged.page_len(vertical) + paged.margin {
             continue;
         }
         // Flex/grid container: consecutive segments tagged with
@@ -19500,7 +19446,7 @@ fn advance(state: &mut FlowState, book: &Book, run: LayoutRun, bg_cache: &mut Im
                 let inline_avail = if vertical { paged.text_h } else { paged.text_w };
                 // 寄せ（`justify-content`・`bottom` など）は紙の長さに対して解く。
                 let cross_full = if paged.sheet {
-                    paged.paper_len(vertical)
+                    paged.page_len(vertical)
                 } else {
                     paged
                         .frames
@@ -21168,7 +21114,7 @@ fn advance(state: &mut FlowState, book: &Book, run: LayoutRun, bg_cache: &mut Im
                             (full_len - hanging - trailing - inset_start - inset_end).max(10.0),
                         );
                         // 紙の版面は 1 枚なので、紙の長さを超えた後の行は作らない。
-                        if paged.sheet && flow.cursor >= paged.paper_len(vertical) + paged.margin {
+                        if paged.sheet && flow.cursor >= paged.page_len(vertical) + paged.margin {
                             break;
                         }
                         // float の横で分けた行が次のページに回るときは、そのページの長さで
@@ -21874,7 +21820,7 @@ fn layout_chapters_inner(
     debug_rss("segments merged");
 
     let geo = frames.section(run.state, 0);
-    let mut paged = Paper {
+    let mut paged = Pager {
         sheet: on_sheet,
         pages: Vec::new(),
         page: Page {
@@ -21949,7 +21895,7 @@ fn layout_chapters_inner(
     paged.fit_page(run.state, &mut flow.lines_per_page, vertical, pitch);
 
     let mut state = FlowState {
-        sink: Sink::Paper(Box::new(paged)),
+        pager: paged,
         flow,
         segments,
         height_scale,
@@ -21957,23 +21903,23 @@ fn layout_chapters_inner(
         rtl,
         first_only,
     };
+    #[cfg(not(test))]
     while advance(&mut state, book, run, &mut bg_cache) {}
+    #[cfg(test)]
+    flow_advance_tests::drive(&mut state, book, run, &mut bg_cache);
     let FlowState {
-        sink,
+        pager: mut paged,
         flow,
         segments,
         ..
     } = state;
-    let Some(mut paged) = sink.into_paper() else {
-        return Vec::new();
-    };
     // 紙の版面は 1 ページだけ。
     if paged.pages.is_empty() {
         stack_boxes(&mut paged.page, &paged.placed_boxes);
     }
-    // 項目の上限で止まったときは上で控えてある。ここで残りの区間が余っているのは、
-    // ページ数の上限でループを抜けたとき。
-    if flow.seg_idx < segments.len() && !first_only {
+    // 項目の上限で止まったときは上で控えてある。区間が余る理由には取り消しもあるので、
+    // ページが上限に届いているときだけ、ページ数の上限を控える。
+    if flow.seg_idx < segments.len() && paged.pages.len() >= paged.page_ceiling && !first_only {
         run.state.note_cut(LayoutCeiling::Pages(paged.page_ceiling));
     }
     if !paged.page.items.is_empty() || paged.pages.is_empty() {
@@ -22356,68 +22302,189 @@ fn shrink_page(page: &mut Page) {
 }
 
 #[cfg(test)]
-mod flow_sink_tests {
+mod flow_advance_tests {
     use super::*;
+    use std::cell::RefCell;
+
+    /// [`advance`] の 1 回ぶんの前後。
+    #[derive(Clone, Copy, Debug)]
+    struct Step {
+        more: bool,
+        pages: (usize, usize),
+        segments: (usize, usize),
+    }
+
+    thread_local! {
+        static STEPS: RefCell<Option<Vec<Step>>> = const { RefCell::new(None) };
+    }
+
+    fn step(state: &mut FlowState, book: &Book, run: LayoutRun, bg_cache: &mut ImageCache) -> Step {
+        let before = (state.pager.pages.len(), state.flow.seg_idx);
+        let more = advance(state, book, run, bg_cache);
+        Step {
+            more,
+            pages: (before.0, state.pager.pages.len()),
+            segments: (before.1, state.flow.seg_idx),
+        }
+    }
+
+    /// 組版と同じように `false` まで進める。控えているときは、その後にもう 1 回呼んで控える。
+    pub(super) fn drive(
+        state: &mut FlowState,
+        book: &Book,
+        run: LayoutRun,
+        bg_cache: &mut ImageCache,
+    ) {
+        loop {
+            let done = step(state, book, run, bg_cache);
+            STEPS.with_borrow_mut(|steps| {
+                if let Some(steps) = steps {
+                    steps.push(done);
+                }
+            });
+            if !done.more {
+                break;
+            }
+        }
+        if STEPS.with_borrow(Option::is_some) {
+            let again = step(state, book, run, bg_cache);
+            STEPS.with_borrow_mut(|steps| steps.as_mut().expect("recording").push(again));
+        }
+    }
+
+    struct Laid {
+        outcome: LayoutOutcome,
+        /// `false` を返すまでの呼び出し。
+        steps: Vec<Step>,
+        /// `false` の後にもう 1 回呼んだ分。組む前に取り消されたときは無い。
+        again: Option<Step>,
+        checks: usize,
+    }
+
+    fn lay(body: &str, css: &str, first_page_only: bool, cancel_at: usize) -> Laid {
+        let mut book = super::element_language_tests::book_of(body);
+        book.css = css.to_string();
+        let mut fs = FontSystem::new();
+        fs.db_mut()
+            .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
+        let settings = LayoutSettings {
+            page_width: 200.0,
+            page_height: 200.0,
+            margin: Some(0.0),
+            font_size: 20.0,
+            default_language: Some("en".to_string()),
+            ..LayoutSettings::default()
+        };
+        let trip = Arc::new(CancelTrip {
+            at: cancel_at,
+            checks: Default::default(),
+        });
+        set_test_cancel_trip(Some(trip.clone()));
+        let token = crate::CancelToken::new();
+        let mut shared = RunShared::for_call(Some(&token));
+        set_test_cancel_trip(None);
+        shared.first_page_only = first_page_only;
+        STEPS.set(Some(Vec::new()));
+        let latin = crate::latin_book::is_latin(&book, &settings);
+        let outcome = layout_chapter_of(
+            &mut fs,
+            &book,
+            0,
+            &settings,
+            &FontTable::new(Vec::new()),
+            latin,
+            &shared,
+        );
+        let mut steps = STEPS.take().expect("recording");
+        let again = steps.pop();
+        Laid {
+            outcome,
+            steps,
+            again,
+            checks: trip.checks.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    fn paragraphs(n: usize) -> String {
+        "<p>one two three four five six seven</p>".repeat(n)
+    }
+
+    fn long_table() -> String {
+        format!("<table>{}</table>", "<tr><td>one</td></tr>".repeat(60))
+    }
+
+    const COLUMNS: &str = "div { column-count: 2 }";
+
+    /// 最後の 1 回だけが `false` で、その後は何も進まない。
+    fn check_ends(laid: &Laid) {
+        let (last, earlier) = laid.steps.split_last().expect("at least one call");
+        assert!(!last.more, "{:?}", laid.steps);
+        for step in earlier {
+            assert!(step.more, "{:?}", laid.steps);
+            assert!(step.pages.1 > step.pages.0, "{:?}", laid.steps);
+            assert!(step.segments.1 > step.segments.0, "{:?}", laid.steps);
+        }
+        let again = laid.again.expect("one more call");
+        assert!(!again.more, "{again:?}");
+        assert_eq!(again.pages.0, again.pages.1, "{again:?}");
+        assert_eq!(again.segments.0, again.segments.1, "{again:?}");
+    }
 
     #[test]
-    fn a_lone_box_does_not_break_pages() {
-        let settings = LayoutSettings::default();
-        let shared = RunShared::for_call(None);
-        let state = RunState::new(&shared.limits);
-        let run = LayoutRun {
-            settings: &settings,
-            shared: &shared,
-            state: &state,
-            geometry: PageGeometry::compose(&settings, false, [None; 4]),
-            font_size_cap: shared.font_size_cap(&settings),
-        };
-        let mut sink = Sink::Lone(LoneBox {
-            page: Page {
-                width: 100.0,
-                height: 100.0,
-                content: run.geometry.content_rect(),
-                items: Vec::new(),
-                links: Vec::new(),
-                lines: Vec::new(),
-                ligatures: None,
-                spread_pages: Vec::new(),
-                chapter_index: 0,
-                char_start: CharOffset::new(0),
-                char_end: CharOffset::new(0),
-                vertical: false,
-                lines_reversed: false,
-                inline_reversed: false,
-                background: None,
-                lease: None,
-                user_fonts: None,
-                flow_used: 0.0,
-            },
-            height: 0.0,
-        });
-        let mut flow = Flow {
-            cursor: 30.0,
-            lines_per_page: 1,
-            collapsing: (0.0, 0.0),
-            floats: Vec::new(),
-            text_float: None,
-            rejected_text_float: None,
-            seg_idx: 0,
-            released_segments: 0,
-            flowing_until: 0,
-            kept_measures: HashMap::new(),
-            flow_marks: Vec::new(),
-            next_mark: 0,
-            starts: FlowStarts::new(),
-            open: [OpenBox { vertical: false }],
-            pitch: 20.0,
-        };
-        assert_eq!(sink.next_page(&mut flow, run), Some(PAPER_FLOW));
-        assert_eq!(flow.cursor, 30.0);
-        let Sink::Lone(lone) = sink else {
-            panic!("the sink changed");
-        };
-        assert!(lone.page.items.is_empty());
-        assert_eq!(lone.height, 0.0);
+    fn each_advance_that_returns_true_has_finished_a_page() {
+        let laid = lay(&paragraphs(20), "", false, usize::MAX);
+        check_ends(&laid);
+        assert!(laid.steps.len() > 3, "{:?}", laid.steps);
+    }
+
+    #[test]
+    fn advance_does_not_return_in_the_middle_of_a_segment() {
+        let long = format!("<p>{}</p><p>end</p>", "word ".repeat(200));
+        let laid = lay(&long, "", false, usize::MAX);
+        check_ends(&laid);
+        let first = laid.steps[0];
+        assert!(first.pages.1 - first.pages.0 >= 2, "{:?}", laid.steps);
+    }
+
+    #[test]
+    fn advance_stays_stopped_at_the_page_ceiling() {
+        TEST_PAGE_CEILING.set(Some(2));
+        for body in [paragraphs(20), long_table()] {
+            let laid = lay(&body, "", false, usize::MAX);
+            check_ends(&laid);
+            assert_eq!(laid.outcome.pages.len(), 2);
+            assert_eq!(laid.outcome.cut, Some(LayoutCeiling::Pages(2)));
+        }
+        TEST_PAGE_CEILING.set(None);
+    }
+
+    #[test]
+    fn advance_stays_stopped_after_the_first_page() {
+        let columns = format!("<div>{}</div>", paragraphs(20));
+        // 表は 1 区間で全部のページを作る（呼ぶ側が最初のページだけを使う）。段組みは 1 ページで止まる。
+        for (body, css, one_page) in [(long_table(), "", false), (columns, COLUMNS, true)] {
+            let laid = lay(&body, css, true, usize::MAX);
+            check_ends(&laid);
+            assert_eq!(laid.outcome.pages.len() == 1, one_page);
+            assert_eq!(laid.outcome.cut, None);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_layout_does_not_report_the_page_ceiling() {
+        let columns = format!(
+            "<div style=\"writing-mode: vertical-rl\">{}</div>{}",
+            paragraphs(10),
+            paragraphs(20)
+        );
+        let css = "body { writing-mode: vertical-rl } div { column-count: 2 }";
+        let all = lay(&columns, css, false, usize::MAX);
+        assert!(!all.outcome.pages.is_empty());
+        for at in 1..=all.checks {
+            let laid = lay(&columns, css, false, at);
+            assert!(laid.outcome.pages.is_empty(), "cancelled at check {at}");
+            assert_eq!(laid.outcome.cut, None, "cancelled at check {at}");
+        }
     }
 }
 
