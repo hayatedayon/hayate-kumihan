@@ -603,6 +603,23 @@ fn media_bytes<'s>(source: &'s dyn Source, media: &'s Payload<'_>) -> Result<Cow
     }
 }
 
+/// 画像を、本が持つ形で読む。ファイルにあるものは置き場へ直に読み、写しを作らない。
+fn media_shared(source: &dyn Source, media: &Payload<'_>) -> Result<Arc<[u8]>> {
+    match media {
+        Payload::Bytes(bytes) => Ok(Arc::from(&bytes[..])),
+        Payload::Range { start, end } => read_shared(source, *start, end - start),
+    }
+}
+
+/// `start` から `len` バイトを、1 回の確保で読む。
+fn read_shared(source: &dyn Source, start: usize, len: usize) -> Result<Arc<[u8]>> {
+    let mut bytes: Arc<[u8]> = std::iter::repeat_n(0, len).collect();
+    if let Some(buffer) = Arc::get_mut(&mut bytes) {
+        source.read_into(start, buffer)?;
+    }
+    Ok(bytes)
+}
+
 /// One parsed `CONT` container: its entities, its document
 /// symbol names (local symbol ID -> name), and the largest
 /// shared (YJ) symbol ID its symbol table declares. IDs at
@@ -2023,12 +2040,7 @@ fn cover_of_resource(
     }
     let path = image_path(location, name, image_extension(mime, &head));
     let bytes = if max_cover_bytes > 0 && size as u64 <= max_cover_bytes {
-        // 画像と同じ大きさの確保は 1 回で、写しを作らない。
-        let mut bytes: Arc<[u8]> = std::iter::repeat_n(0, size).collect();
-        if let Some(buffer) = Arc::get_mut(&mut bytes) {
-            source.read_into(at, buffer)?;
-        }
-        Some(bytes)
+        Some(read_shared(source, at, size)?)
     } else {
         None
     };
@@ -2598,10 +2610,10 @@ fn build_book(
             return Err(Error::limit_exceeded("kfx image size"));
         }
         // 画像は、ここで 1 枚ずつ読み、本に写したら手放す。
-        let payload = media_bytes(source, media)?;
+        let payload = media_shared(source, media)?;
         let ext = image_extension(mime.as_deref(), &payload);
         let path = image_path(location, *name, ext);
-        book.insert_image(path.clone(), &payload[..]);
+        book.insert_image(path.clone(), payload);
         resource_paths.insert(*name, path);
     }
     // Print Replica with no usable storyline: hand the
