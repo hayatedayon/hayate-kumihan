@@ -82,8 +82,9 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 添字と根号の指数の字の大きさ、分数の横線、分数・根号・添字・上下の添え物の位置と間、字の高さは、OpenType MATH 表を持つ字体があればその表と字形から取る。
 ほかの寸法と、表の無い場合や値が範囲を外れた場合は、字の大きさに決まった比を掛けて出す。
 字体は、`math` 要素の `font-family` の並びにある、MATH 表を持つ最初の字体を使う。
-総称の `math` は、アプリが `LayoutSettings::generic_families` で指定した家族で、指定が無いか表が無ければ、Latin Modern Math や STIX Two Math などの数学用の字体を順に探す。
+総称の `math` は、アプリが `LayoutSettings::generic_families` に並べた家族のうち MATH 表を持つ最初の物で、そういう家族が無ければ、Latin Modern Math や STIX Two Math などの数学用の字体を順に探す。
 指定の並びから字体が決まらない式も総称の `math` で組み、式の外の本文では `math` を無い家族として扱う。
+`override_css_font_family` を指定すると、`math` 要素の `font-family` は見ず、式の字体は総称の `math` で決める。
 式の字はその字体で組み、`mtext` だけは `math` 要素の字体の指定のまま組む。
 括弧と根号と大きな演算子は、表のある字体なら大きい版の字形か部品をつないだ字形で伸ばす。
 `mover` と `munder` の横に伸びる字は基の幅に合わせ、表の無い字体では、線は矩形で描き、`→` と `←` は矩形と矢じりの字にし、ほかは字を 3.5 倍まで大きくする。

@@ -71,6 +71,8 @@ pub(super) struct Shaper<'a> {
     carets: HashMap<(crate::ligature::Key, usize), Option<Box<[f32]>>>,
     /// 数式の字体を家族の名前ごとに調べた結果。MATH 表が無ければ `None`。
     math_fonts: HashMap<std::sync::Arc<str>, Option<super::math_table::MathMetrics>>,
+    /// アプリが `math` に並べた家族のうち、入っている物。式のある章でだけ表の有無を見る。
+    math_chosen: Vec<Arc<str>>,
     math_inks: HashMap<(fontdb::ID, u16), Option<(f32, f32)>>,
     math_glyphs: HashMap<(fontdb::ID, u16), Option<std::rc::Rc<super::math_table::GlyphMath>>>,
     math_constructions:
@@ -177,6 +179,7 @@ impl<'a> Shaper<'a> {
             line_heights_seen: false,
             break_scratch: Default::default(),
             math_fonts: HashMap::new(),
+            math_chosen: Vec::new(),
             math_inks: HashMap::new(),
             math_glyphs: HashMap::new(),
             math_constructions: HashMap::new(),
@@ -309,6 +312,15 @@ impl<'a> Shaper<'a> {
                 .find_map(|name| self.installed_name(name).map(|found| found.to_string()));
             self.generics[slot] = found;
         }
+        let math: Vec<_> = chosen
+            .get(&GenericFamily::Math)
+            .into_iter()
+            .flatten()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+            .filter_map(|name| self.installed_name(name).cloned())
+            .collect();
+        self.math_chosen = math;
         self.body = None;
         self.setting_mincho = None;
         self
@@ -647,11 +659,12 @@ impl<'a> Shaper<'a> {
         self.generic_math()
     }
 
-    /// 総称の `math` の家族。アプリが選んだ家族、OS によくある数学用の字体の順。
+    /// 総称の `math` の家族。アプリが並べた家族、OS によくある数学用の字体の順で、表を持つ最初の家族。
     fn generic_math(&mut self) -> Option<(FamilyChoice, super::math_table::MathMetrics)> {
-        if let Some(name) = self.generics[GenericFamily::Math as usize].clone() {
+        for i in 0..self.math_chosen.len() {
+            let name = Arc::clone(&self.math_chosen[i]);
             if let Some(metrics) = self.math_metrics(&name) {
-                return Some((FamilyChoice::Name(name.into()), metrics));
+                return Some((FamilyChoice::Name(name), metrics));
             }
         }
         // OS の字体は字体を足し引きするまで変わらないので、答えは字体の一覧に覚える。

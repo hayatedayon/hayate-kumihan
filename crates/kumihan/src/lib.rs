@@ -1288,7 +1288,10 @@ pub struct LayoutSettings {
     ///
     /// For each generic family, the first name of its list that is installed
     /// (system fonts and fonts loaded into the engine; letter case is ignored;
-    /// fonts embedded in a book do not count) is used. A generic family that is
+    /// fonts embedded in a book do not count) is used. For
+    /// [`GenericFamily::Math`] it is the first installed name whose font has a
+    /// `MATH` table; when no listed font has one, formulas use a math font of
+    /// the operating system, as without this setting. A generic family that is
     /// not in the map, an empty list, and a list with no installed name stay as
     /// without this setting: `serif`, `sans-serif` and `monospace` are the
     /// default of the operating system, `cursive` and `fantasy` in the text of

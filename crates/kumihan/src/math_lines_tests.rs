@@ -2136,9 +2136,11 @@ fn first(all: &[GlyphPlacement], c: char) -> GlyphPlacement {
 /// 上げる。取り付け位置の無い字形は送り幅の中央を使う。
 #[test]
 fn an_accent_on_one_glyph_is_attached_where_the_font_says() {
-    let laid = |base: char| {
-        let inner =
-            format!("<mover accent=\"true\"><mn>{base}</mn><mo stretchy=\"false\">^</mo></mover>");
+    // 基が `mrow` に包んだ 1 字でも、同じ位置に載せる。
+    let laid = |base: char, open: &str, close: &str| {
+        let inner = format!(
+            "<mover accent=\"true\">{open}<mn>{base}</mn>{close}<mo stretchy=\"false\">^</mo></mover>"
+        );
         let all = with_test_table(&inner, TABLE_STYLE, &[]);
         let (base, hat) = (first(&all, base), first(&all, '^'));
         let size = base.font_size();
@@ -2150,11 +2152,13 @@ fn an_accent_on_one_glyph_is_attached_where_the_font_says() {
     // 取り付け位置は `x` が 0.4em、`^` が 0.2em。`a` には無いので送り幅の中央の 0.3em。
     // 箱の上端は `x` と `a` が 0.7em、「−」が 0.36em。
     for (base, shift, raise) in [('x', 0.2, 0.25), ('a', 0.1, 0.25), ('\u{2212}', 0.1, 0.0)] {
-        let got = laid(base);
-        assert!(
-            (got.0 - shift).abs() < 0.01 && (got.1 - raise).abs() < 0.01,
-            "{base} {got:?}"
-        );
+        for (open, close) in [("", ""), ("<mrow>", "</mrow>")] {
+            let got = laid(base, open, close);
+            assert!(
+                (got.0 - shift).abs() < 0.01 && (got.1 - raise).abs() < 0.01,
+                "{base} {open} {got:?}"
+            );
+        }
     }
 }
 
@@ -2201,6 +2205,85 @@ fn the_math_generic_stands_for_the_font_of_formulas() {
         first(&with_test_table(&inner, "", &[Math]), 'a').font_id
     };
     assert_eq!(outside("style=\"font-family:math\""), outside(""));
+}
+
+/// アプリが `math` に複数の家族を並べたときは、MATH 表を持つ最初の家族にする。
+#[test]
+fn the_math_generic_skips_a_chosen_family_without_a_math_table() {
+    const TABLE: &[u8] = include_bytes!("../tests/fonts/HayateTestMathTable.ttf");
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let body = engine
+        .load_user_font_bytes(SERIF)
+        .unwrap()
+        .families
+        .remove(0);
+    engine.load_user_font_bytes(TABLE).unwrap();
+    let settings = LayoutSettings {
+        font_family: body.clone(),
+        generic_families: [(
+            crate::GenericFamily::Math,
+            vec![body, "HayateTestMathTable".to_string()],
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let xhtml = mathml("<msup><mn>2</mn><mn>3</mn></msup>", true);
+    let pages = engine
+        .session(book(&xhtml))
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages;
+    let all = glyphs(&pages);
+    let size = |c| {
+        all.iter()
+            .find(|g| g.source_char() == c)
+            .unwrap()
+            .font_size()
+    };
+    let got = size('3') / size('2');
+    assert!((got - 0.6).abs() < 0.01, "{got}");
+}
+
+/// 本の字体の指定を使わない設定では、式の `font-family` も見ず、総称の `math` で組む。
+#[test]
+fn overriding_the_book_fonts_leaves_the_math_generic_for_formulas() {
+    const TABLE: &[u8] = include_bytes!("../tests/fonts/HayateTestMathTable.ttf");
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let family = engine
+        .load_user_font_bytes(SERIF)
+        .unwrap()
+        .families
+        .remove(0);
+    engine.load_user_font_bytes(TABLE).unwrap();
+    let xhtml = mathml("<msup><mn>2</mn><mn>3</mn></msup>", true)
+        .replace("<math ", &format!("<math {TABLE_STYLE} "));
+    let settings = LayoutSettings {
+        font_family: family,
+        override_css_font_family: true,
+        ..Default::default()
+    };
+    let pages = engine
+        .session(book(&xhtml))
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages;
+    let all = glyphs(&pages);
+    let size = |c| {
+        all.iter()
+            .find(|g| g.source_char() == c)
+            .unwrap()
+            .font_size()
+    };
+    let got = size('3') / size('2');
+    assert!((got - 0.7).abs() < 0.01, "{got}");
 }
 
 /// 試験の字体を足し、式をその字体にする CSS を付けて組む。
