@@ -7324,9 +7324,10 @@ fn parity_side(parity: PageParity, rtl: bool) -> PageSide {
 ///
 /// 行の長さは区間（同じ名前のページの続き）で 1 つにする。`:first`・`:left`・`:right` は、行を
 /// 積む向きの余白をそのまま、行に沿う向きは始まりの位置だけを変える。
-struct PageFrames<'a> {
+struct PageFrames {
     /// `None` は、名前と擬似クラスを読まない組版（スクロールと固定レイアウト）。
-    rules: Option<(MarginBase, &'a StyleSheet, ResolveContext<'a>)>,
+    /// 仕事量と `@media` の控えは組版 1 回のものなので、持たずに呼ぶ所で渡す。
+    rules: Option<(MarginBase, Arc<StyleSheet>, ResolveContext<'static>)>,
     fallback: PageGeometry,
     vertical: bool,
     first_side: Option<PageSide>,
@@ -7336,8 +7337,14 @@ struct PageFrames<'a> {
     cache: HashMap<(u16, bool, Option<PageSide>), PageGeometry>,
 }
 
-impl PageFrames<'_> {
-    fn composed(&mut self, name: u16, first: bool, side: Option<PageSide>) -> PageGeometry {
+impl PageFrames {
+    fn composed(
+        &mut self,
+        state: &RunState,
+        name: u16,
+        first: bool,
+        side: Option<PageSide>,
+    ) -> PageGeometry {
         let Some((base, css, ctx)) = &self.rules else {
             return self.fallback;
         };
@@ -7348,7 +7355,12 @@ impl PageFrames<'_> {
                 first,
                 side,
             };
-            base.apply(css.page_margins_for(ctx, &page))
+            let ctx = ResolveContext {
+                match_work: Some(&state.match_work_left),
+                media_answers: Some(&state.media_answers),
+                ..*ctx
+            };
+            base.apply(css.page_margins_for(&ctx, &page))
         })
     }
 
@@ -7356,8 +7368,8 @@ impl PageFrames<'_> {
     ///
     /// ページの左右が分かるときは、行の長さを左右の規則も含めていちばん狭いページに合わせる。
     /// 狭くする分は、行の終わりの辺に足す。
-    fn section(&mut self, name: u16) -> PageGeometry {
-        let mut section = self.composed(name, false, None);
+    fn section(&mut self, state: &RunState, name: u16) -> PageGeometry {
+        let mut section = self.composed(state, name, false, None);
         if self.first_side.is_none() {
             return section;
         }
@@ -7370,7 +7382,7 @@ impl PageFrames<'_> {
             }
         };
         let widest = [PageSide::Left, PageSide::Right]
-            .map(|side| along(&self.composed(name, false, Some(side))))
+            .map(|side| along(&self.composed(state, name, false, Some(side))))
             .into_iter()
             .fold(along(&section), f32::max);
         let extra = widest - along(&section);
@@ -7384,9 +7396,9 @@ impl PageFrames<'_> {
 
     /// `index` 番目のページの本文の区画を、区間の余白で置く座標で表したもの。表示項目は組み終えて
     /// からページの余白の位置へ動かすので、終わりの辺（下・左）から置く箱はこれを基準にする。
-    fn placing(&mut self, name: u16, index: usize) -> PageGeometry {
-        let section = self.section(name);
-        let own = self.page(name, index);
+    fn placing(&mut self, state: &RunState, name: u16, index: usize) -> PageGeometry {
+        let section = self.section(state, name);
+        let own = self.page(state, name, index);
         let dx = if self.vertical {
             section.right - own.right
         } else {
@@ -7404,11 +7416,11 @@ impl PageFrames<'_> {
 
     /// `index` 番目から続く同じ名前のページで、行を積む向きの長さがいちばん短いもの。段組などの
     /// ページをまたぐ箱は、入ったときに長さを 1 つ決めるので、これで分ける。
-    fn shortest_cross(&mut self, name: u16, index: usize) -> f32 {
+    fn shortest_cross(&mut self, state: &RunState, name: u16, index: usize) -> f32 {
         // 1 と 2 は、`:first` でない左右の 1 ページずつ。
         [index, 1, 2]
             .map(|index| {
-                let page = self.page(name, index);
+                let page = self.page(state, name, index);
                 if self.vertical {
                     page.content_width()
                 } else {
@@ -7420,13 +7432,13 @@ impl PageFrames<'_> {
     }
 
     /// 章の `index` 番目のページの余白。行の長さは区間のものと同じになる。
-    fn page(&mut self, name: u16, index: usize) -> PageGeometry {
+    fn page(&mut self, state: &RunState, name: u16, index: usize) -> PageGeometry {
         if self.rules.is_none() {
             return self.fallback;
         }
-        let section = self.section(name);
+        let section = self.section(state, name);
         let side = self.first_side.map(|first| page_side(index, first));
-        let own = self.composed(name, index == 0 && self.starts_document, side);
+        let own = self.composed(state, name, index == 0 && self.starts_document, side);
         if own == section {
             return section;
         }
@@ -8902,7 +8914,7 @@ fn chapter_segments(
     let named = run.shared.reads_page_selectors();
     // 行の長さは、ブロックのページの名前で変わる。
     let mut page_name = 0u16;
-    let mut geometry = frames.section(page_name);
+    let mut geometry = frames.section(run.state, page_name);
     let extent = |geometry: PageGeometry| LineExtent {
         pitch,
         length: if vertical {
@@ -9137,7 +9149,7 @@ fn chapter_segments(
         let renamed = (name != page_name).then_some(name);
         if renamed.is_some() {
             page_name = name;
-            geometry = frames.section(name);
+            geometry = frames.section(run.state, name);
             line = extent(geometry);
             float_cx.line_len = line.length;
         }
@@ -18092,515 +18104,387 @@ fn text_chars(xhtml: &str) -> usize {
     n
 }
 
-#[allow(clippy::too_many_arguments)]
-fn layout_chapters_inner(
-    fs: &mut FontSystem,
-    book: &Book,
-    run: LayoutRun,
-    font_aliases: &FontTable,
-    range: &[ChapterText],
-    css: &StyleSheet,
-    mut vertical: bool,
-    latin: bool,
-) -> Vec<Page> {
+/// ページを送れる紙の側の、組んでいる間の値。
+struct Paper {
+    /// 固定レイアウトの紙 1 枚の版面。改ページせず、紙の外の分は紙で切る。
+    sheet: bool,
+    pages: Vec<Page>,
+    /// 組んでいるページ。
+    page: Page,
+    page_name: u16,
+    /// ページの名前と、それがそのページから始まる番号。
+    page_names: Vec<(usize, u16)>,
+    /// `break-before`・`break-after` の左右のために足した空きページの番号。
+    blank_pages: Vec<usize>,
+    /// Block images as (index of the page they land on, offset in the chapter's
+    /// text), to give a page that holds no text the position of its image.
+    image_marks: Vec<(usize, usize)>,
+    frames: PageFrames,
+    /// `page_name` の区間の余白と本文の大きさ。
+    geo: PageGeometry,
+    text_w: f32,
+    text_h: f32,
+    counted_pages: usize,
+    finished_items: usize,
+    /// ページ数の上限。細工された本（終わらない改ページや画像）がページを
+    /// 際限なく作らないようにする。
+    page_ceiling: usize,
+    /// 表示項目の上限は 1 回の組版ぶん。ページ数の上限だけではメモリを抑えられない
+    /// （1 ページに多くの項目が入る）ので、出力が増え続ける本はここで打ち切る。
+    /// 残りは捨て、ここまでに組めたページを返す。どちらで止まったかは `note_cut` で控える。
+    item_ceiling: usize,
+    placed_boxes: Vec<PlacedBox>,
+    /// 紙に流れから外して置いた箱の数。
+    sheet_boxes: usize,
+    /// 紙の版面の `body` の余白。
+    margin: f32,
+}
+
+impl Paper {
+    /// 行の積む向きの紙の長さ。
+    fn paper_len(&self, vertical: bool) -> f32 {
+        if vertical {
+            self.text_w
+        } else {
+            self.text_h
+        }
+    }
+
+    /// 行の積む向きに使える長さ。ページごとに変わるので、使う所で読む。
+    /// 固定の紙の版面は改ページしないので、紙を超えても積み続ける。
+    fn flow_cross(&self, vertical: bool) -> f32 {
+        if self.sheet {
+            PAPER_FLOW
+        } else {
+            self.paper_len(vertical)
+        }
+    }
+
+    /// 組んでいるページの番号に合わせて、行の積む向きの長さを決め直す。
+    fn fit_page(
+        &mut self,
+        state: &RunState,
+        lines_per_page: &mut usize,
+        vertical: bool,
+        pitch: f32,
+    ) {
+        let own = self.frames.page(state, self.page_name, self.pages.len());
+        if vertical {
+            self.text_w = own.content_width();
+        } else {
+            self.text_h = own.content_height();
+        }
+        *lines_per_page = (self.flow_cross(vertical) / pitch).floor().max(1.0) as usize;
+    }
+
+    /// 次のページへ進み、そのページの行を積む向きの長さを返す。固定の紙の版面はページを
+    /// 送らない。上限に届いたときと、最初のページだけを組むときは `None` で、呼んだ側は
+    /// 残りを組まない（上限は控える）。1 つの区間が何ページにもなるので、区間の間だけでなく
+    /// ここでも上限を見る。流れの側は要る欄だけを借りるので、流れのほかの欄を借りたまま、
+    /// 表などの輪の外からも呼べる。
+    #[allow(clippy::too_many_arguments)]
+    fn next_page(
+        &mut self,
+        cursor: &mut f32,
+        floats: &mut Vec<FloatState>,
+        lines_per_page: &mut usize,
+        vertical: bool,
+        pitch: f32,
+        run: LayoutRun,
+    ) -> Option<f32> {
+        if self.sheet {
+            return Some(PAPER_FLOW);
+        }
+        push_page(&mut self.pages, &mut self.page, cursor, run.settings);
+        // float は置いたページにだけある。位置は次のページで 0 から数え直す。
+        floats.clear();
+        self.count_finished_pages();
+        if run.shared.first_page_only {
+            return None;
+        }
+        if self.pages.len() >= self.page_ceiling {
+            run.state.note_cut(LayoutCeiling::Pages(self.page_ceiling));
+            return None;
+        }
+        if self.finished_items >= self.item_ceiling {
+            run.state
+                .note_cut(LayoutCeiling::DisplayItems(self.item_ceiling));
+            return None;
+        }
+        self.fit_page(run.state, lines_per_page, vertical, pitch);
+        Some(self.flow_cross(vertical))
+    }
+
+    /// 数えていないページの表示項目と行を、`finished_items` に足す。
+    fn count_finished_pages(&mut self) {
+        while self.counted_pages < self.pages.len() {
+            let done = &self.pages[self.counted_pages];
+            self.finished_items += done.items.len() + done.lines.len();
+            self.counted_pages += 1;
+        }
+    }
+}
+
+/// 流れの側の、組んでいる間の値。
+struct Flow {
+    /// Cross-axis position in px from the start edge (right edge for vertical,
+    /// top for horizontal). Columns/rows advance by their own width, so heading
+    /// lines get more room.
+    cursor: f32,
+    lines_per_page: usize,
+    /// 紙の版面で直前に足したブロックの後の余白（足した後の位置と量）。次のブロックの前の余白と
+    /// 重ねる。初めは `body` の余白で、最初のブロックの余白と重なる。
+    collapsing: (f32, f32),
+    /// Active floats: each covers a range of positions along the line stacking
+    /// axis of the current page, and shortens/offsets the lines whose top is in
+    /// it. A new float queues after existing ones, except a horizontal float on
+    /// the opposite side, which shares the range.
+    floats: Vec<FloatState>,
+    /// 文字のブロックの float: 並べている組と、並べるのをやめた組。
+    text_float: Option<ActiveTextFloat>,
+    rejected_text_float: Option<u32>,
+    seg_idx: usize,
+    /// 表示項目を手放した区間の数。`seg_idx` より前の区間は読み終えている。
+    released_segments: usize,
+    /// この添字より前の区間は、位置指定があっても流れの中に置く。
+    flowing_until: usize,
+    /// `break-after: avoid` の先読みで測った区間。区間は改ページの間に変わらない。
+    kept_measures: HashMap<usize, KeptMeasure>,
+    flow_marks: Vec<(usize, ElemId)>,
+    next_mark: usize,
+    starts: FlowStarts,
+    /// 開いている箱。今は根の 1 つだけで、確保を増やさないように配列で持つ。
+    open: [OpenBox; 1],
+    /// 行の送り。
+    pitch: f32,
+}
+
+/// 流れの側が開いている箱 1 つ。
+struct OpenBox {
+    vertical: bool,
+}
+
+/// 流し込みの行き先。
+enum Sink {
+    /// ページを送れる紙。
+    Paper(Box<Paper>),
+    /// ページを送れない 1 枚の箱。まだテストだけが作る。
+    #[cfg(test)]
+    Lone(LoneBox),
+}
+
+#[cfg(test)]
+struct LoneBox {
+    page: Page,
+    /// 流し込んだ中身の、行を積む向きの長さ。
+    height: f32,
+}
+
+impl Sink {
+    fn paper_mut(&mut self) -> Option<&mut Paper> {
+        match self {
+            Sink::Paper(paper) => Some(paper),
+            #[cfg(test)]
+            Sink::Lone(_) => None,
+        }
+    }
+
+    fn into_paper(self) -> Option<Paper> {
+        match self {
+            Sink::Paper(paper) => Some(*paper),
+            #[cfg(test)]
+            Sink::Lone(_) => None,
+        }
+    }
+
+    /// [`Paper::next_page`] と同じ。1 枚の箱はページを送らず、紙と同じ長さで積み続ける。
+    #[cfg(test)]
+    fn next_page(&mut self, flow: &mut Flow, run: LayoutRun) -> Option<f32> {
+        match self {
+            Sink::Paper(paper) => paper.next_page(
+                &mut flow.cursor,
+                &mut flow.floats,
+                &mut flow.lines_per_page,
+                flow.open[0].vertical,
+                flow.pitch,
+                run,
+            ),
+            Sink::Lone(_) => Some(PAPER_FLOW),
+        }
+    }
+}
+
+/// 流し込みの、区間の間で持ち続ける値。借りを持たないので、ページができた所で止めて後で進められる。
+struct FlowState {
+    sink: Sink,
+    flow: Flow,
+    segments: Vec<Segment>,
+    height_scale: f32,
+    notes_scale: f32,
+    rtl: bool,
+    first_only: bool,
+}
+
+/// 区間を読み進め、ページが 1 つ以上終わった区間の後で `true` を返す。区間の途中では止まらない。
+/// 区間を読み終えたときと、取り消しや上限で止めるときは `false`。
+fn advance(state: &mut FlowState, book: &Book, run: LayoutRun, bg_cache: &mut ImageCache) -> bool {
+    let FlowState {
+        sink,
+        flow,
+        segments,
+        height_scale,
+        notes_scale,
+        rtl,
+        first_only,
+    } = state;
+    // 1 枚の箱へ流し込む呼び手は、まだ無い。
+    let Some(paged) = sink.paper_mut() else {
+        return false;
+    };
+    // 開いている箱は、根の 1 つだけ。
+    let (vertical, pitch, height_scale) = (flow.open[0].vertical, flow.pitch, *height_scale);
+    let (notes_scale, rtl, first_only) = (*notes_scale, *rtl, *first_only);
     let settings = run.settings;
-    let mut geo = run.geometry;
-    let (screen_width, screen_height) = run.shared.viewport.unwrap_or((geo.width, geo.height));
-    // 紙の版面の `body` の余白。章を読んでから決める。
-    let mut margin = 0.0f32;
-    let resolve_ctx = ResolveContext {
-        root_font_size: settings.font_size,
-        rem_font_size: settings.font_size,
-        page_width: screen_width,
-        page_height: screen_height,
-        font_size_cap: run.font_size_cap,
-        line_height: if vertical { 1.9 } else { 1.8 },
-        root_line_height: if vertical { 1.9 } else { 1.8 },
-        abs_scale: settings.font_size / 16.0,
-        color_scheme: settings.color_scheme,
-        match_work: Some(&run.state.match_work_left),
-        media_answers: Some(&run.state.media_answers),
-        forced_vertical: (vertical != book.is_vertical()).then_some(vertical),
-        setting_vertical: settings.writing_mode.map(|_| vertical),
-        unmarked_vertical: book.is_vertical()
-            && (vertical == book.is_vertical()
-                || !crate::direction::declares_vertical(book.book_css())),
-        turned: false,
-    };
-    let body_path = [ElemRef::new("html"), ElemRef::bare("body")];
-    let body_style = css.resolve_path_refs(&[&body_path[0], &body_path[1]], &resolve_ctx);
-    let pitch = settings
-        .line_pitch
-        .unwrap_or_else(|| {
-            let normal = match (run.shared.paper, vertical) {
-                (true, _) => NORMAL_LINE_HEIGHT,
-                (false, true) => 1.9,
-                (false, false) => 1.8,
-            };
-            let ratio = body_style
-                .line_height
-                .map_or(normal, |lh| lh.used_ratio(body_style.font_size));
-            body_style.font_size * ratio
-        })
-        .clamp(1.0, run.font_size_cap);
-    // 要素の `line-height` に掛ける比。0 は読まない。
-    let height_scale = match (settings.line_pitch, settings.line_pitch_mode) {
-        (None, _) => 1.0,
-        (Some(_), LinePitchMode::Override) => 0.0,
-        (Some(_), LinePitchMode::Base) => {
-            // `body { font-size: 0 }` は空きを消すための指定で、下限の 1px になる。行の高さの
-            // 基準にすると指定のある行が何十倍にもなるので、本文の字の大きさを基準にする。
-            let font = if body_style.font_size > 1.0 {
-                body_style.font_size
-            } else {
-                settings.font_size
-            };
-            let base = body_style
-                .line_height
-                .map_or(if vertical { 1.9 } else { 1.8 }, |lh| lh.used_ratio(font));
-            pitch / (font * base)
-        }
-    };
-    let notes_scale =
-        f32::from(settings.line_pitch.is_some() && settings.line_pitch_mode == LinePitchMode::Base);
-    let mut frames = PageFrames {
-        rules: run.shared.reads_page_selectors().then(|| {
-            (
-                MarginBase::new(settings, vertical),
-                css,
-                page_rule_context(settings, run.shared, run.state),
-            )
-        }),
-        fallback: run.geometry,
-        vertical,
-        first_side: settings
-            .first_page_side
-            .filter(|_| run.shared.reads_page_selectors()),
-        starts_document: range.first().is_some_and(|chapter| chapter.starts_document),
-        names: PageNames::default(),
-        cache: HashMap::new(),
-    };
-    let rtl = crate::contents::effective_page_progression(book, settings.writing_mode).is_rtl();
-
-    // 字形を増やす余地は、組む章の大きさに比例させる。章の結果は、章の中身と設定と字体だけで決まる。
-    let chapter_chars: usize = range
-        .iter()
-        .map(|c| text_chars(c.xhtml))
-        .fold(0, usize::saturating_add);
-    // 漢字の代わりの字体は、本の言語、設定の既定の言語、OS の言語の順で決める。
-    let han = book.han_form().or_else(|| settings.default_han());
-    let mut shaper = Shaper::new(fs)
-        .with_item_limit(run.shared.limits.items)
-        .with_run_shared(run.shared)
-        .with_own_fonts(font_aliases)
-        .with_han(han)
-        .with_word_lang(book.word_lang().or_else(|| settings.default_word_lang()))
-        .with_generic_families(&settings.generic_families)
-        .with_body_family(&settings.font_family)
-        .with_latin_family(settings.latin_font_family.as_deref())
-        .with_latin(latin)
-        .with_chapter_chars(chapter_chars);
-    let mut image_cache = ImageCache::new(&run.state.reads, run.shared);
-    let mut bg_cache = ImageCache::new(&run.state.reads, run.shared);
-    let mut svg_fonts: SvgFontCache = None;
-    let mut segments: Vec<Segment> = Vec::new();
-    let mut flow_marks = Vec::new();
-    // 組版する章のアンカーはブロック解析と同時に得ておき、章内リンクの解決で再利用する。
-    let mut anchors_cache: HashMap<usize, Anchors> = HashMap::new();
-    // 章ごとのページの地の色。
-    let mut roots = None;
-    let mut grounds: HashMap<usize, Option<Color>> = HashMap::new();
-    // `html`・`body` の背景の画像とグラデーション。紙いっぱいに描く。
-    let mut paper_picture: Option<ComputedStyle> = None;
-    for (n, chapter) in range.iter().enumerate() {
-        if run.shared.cancelled() {
-            break;
-        }
-        let i = chapter.index;
-        if n > 0 {
-            segments.push(Segment::PageBreak(None, Some(0)));
-        }
-        let chapter_sheet = chapter
-            .css
-            .map(|own| run.shared.sheet(book, Source::Chapter(own), settings));
-        let active_sheet = chapter_sheet.as_deref().unwrap_or(css);
-        if active_sheet.left_out() {
-            run.state.rules_left_out.set(true);
-        }
-        for (name, url) in &active_sheet.data_urls {
-            book.data_images.add_named(name, url);
-        }
-        if run.shared.cancelled() {
-            break;
-        }
-        debug_rss("before parse_blocks");
-        let mut relations = active_sheet.selector_relations();
-        relations.prev_siblings |= list_numbers::needs_siblings(chapter.xhtml);
-        let (blocks, elems, chapter_anchors) = crate::html::parse_blocks_for_screen(
-            chapter.xhtml,
-            chapter.href,
-            relations,
-            Some(crate::html::MediaTarget {
-                width: resolve_ctx.page_width,
-                height: resolve_ctx.page_height,
-                color_scheme: resolve_ctx.color_scheme,
-            }),
-            active_sheet.has_pseudo("before") || active_sheet.has_pseudo("after"),
-        );
-        anchors_cache.insert(i, Arc::new(chapter_anchors));
-        debug_rss("blocks parsed");
-        // 紙の版面の `body` の余白は、章が読むシートと、章の実際の `html`・`body` で決める。
-        if run.shared.paper {
-            // 段落が 1 つも無いページでも、`html` と `body` の行はある。
-            if let Some(body) = elems.last_with_tag("body") {
-                let chain = elems.chain(body).refs();
-                paper_picture = (1..=chain.len().min(2)).find_map(|depth| {
-                    let st = active_sheet.resolve_path_refs(&chain[..depth], &resolve_ctx);
-                    (st.background_image.is_some() || st.background_gradient.is_some()).then(|| {
-                        ComputedStyle {
-                            background_image: st.background_image.clone(),
-                            background_gradient: st.background_gradient.clone(),
-                            background_size: st.background_size,
-                            background_position: st.background_position,
-                            background_repeat: st.background_repeat,
-                            ..ComputedStyle::default()
-                        }
-                    })
-                });
-                // `body` の余白は、流れの版面だけを内へ寄せる。位置指定の箱は紙を基準に置く。
-                // 4 辺がそろわない余白は扱わない。
-                let body =
-                    active_sheet.resolve_path_refs(&chain[..chain.len().min(2)], &resolve_ctx);
-                // ページの向きも、ブラウザと同じく本の綴じ方向でなく `html`・`body` の指定で決める。
-                vertical = body
-                    .writing_mode
-                    .is_some_and(ElementWritingMode::is_vertical);
-                frames.vertical = vertical;
-                margin = even_margin(&body).map_or(0.0, |side| {
-                    side.clamp(0.0, settings.page_width.min(settings.page_height) / 4.0)
-                });
-                frames.fallback = PageGeometry {
-                    width: settings.page_width,
-                    height: settings.page_height,
-                    top: margin,
-                    right: margin,
-                    bottom: margin,
-                    left: margin,
-                };
-            }
-        }
-        if run.shared.cancelled() {
-            break;
-        }
-        grounds.insert(i, page_ground(&blocks, &elems, active_sheet, &resolve_ctx));
-        if run.shared.paper {
-            roots = sheet_roots(&blocks, &elems, active_sheet, &resolve_ctx);
-        }
-        let (first_mark, offset) = (flow_marks.len(), segments.len());
-        segments.extend(chapter_segments(
-            &mut shaper,
-            i,
-            blocks,
-            &elems,
-            book,
-            run,
-            active_sheet,
-            &resolve_ctx,
-            font_aliases,
-            vertical,
-            &mut image_cache,
-            &mut svg_fonts,
-            &mut frames,
-            pitch,
-            height_scale,
-            &mut flow_marks,
-        ));
-        for mark in &mut flow_marks[first_mark..] {
-            mark.0 += offset;
-        }
-    }
-
-    // 取り消されたら、後始末をせずに返す（途中の結果は呼んだ側が捨てる）。
-    if run.shared.cancelled() {
-        return Vec::new();
-    }
-    debug_rss("segments built");
-    // 段組みの区間が 1 つも無ければ、まとめ直さない（区間の列をもう 1 つ作らない）。
-    let mut segments = if segments.iter().any(|segment| {
-        matches!(
-            segment,
-            Segment::Text {
-                columns: Some(_),
-                ..
-            }
-        )
-    }) {
-        merge_multicol_segments(segments, &mut flow_marks)
-    } else {
-        segments
-    };
-    debug_rss("segments merged");
-
-    let mut pages: Vec<Page> = Vec::new();
-    // Block images as (index of the page they land on, offset in the chapter's
-    // text), to give a page that holds no text the position of its image.
-    let mut image_marks: Vec<(usize, usize)> = Vec::new();
-    // ページの名前と、それがそのページから始まる番号。
-    let mut page_names: Vec<(usize, u16)> = Vec::new();
-    let mut page_name = 0u16;
-    // `break-before`・`break-after` の左右のために足した空きページの番号。
-    let mut blank_pages: Vec<usize> = Vec::new();
-    geo = frames.section(page_name);
-    let mut page = Page {
-        width: settings.page_width,
-        height: settings.page_height,
-        content: geo.content_rect(),
-        items: Vec::new(),
-        links: Vec::new(),
-        lines: Vec::new(),
-        ligatures: None,
-        spread_pages: Vec::new(),
-        chapter_index: range.first().map_or(0, |chapter| chapter.index),
-        char_start: CharOffset::new(0),
-        char_end: CharOffset::new(0),
-        vertical,
-        lines_reversed: false,
-        inline_reversed: false,
-        // 章ごとの地の色は、組み終わりに入れる。
-        background: settings.background_color,
-        lease: None,
-        user_fonts: None,
-        flow_used: 0.0,
-    };
-    if let Some(style) = &paper_picture {
-        let rect = (0.0, 0.0, settings.page_width, settings.page_height);
-        page.items.extend(block_box_items(
-            Some(style),
-            None,
-            None,
-            rect,
-            book,
-            &mut bg_cache,
-        ));
-        for item in &mut page.items {
-            *item.z_index_mut() = i32::MIN / 2 + 1;
-        }
-    }
-    // Cursor: cross-axis position in px from the start edge
-    // (right edge for vertical, top for horizontal). Columns/rows
-    // advance by their own width, so heading lines get more room.
-    let mut cursor = 0.0f32;
-    let mut text_w = geo.content_width();
-    let mut text_h = geo.content_height();
-    let mut lines_per_page;
-    // 行を積む向きの長さは、ページごとに変わる。表示項目は区間の余白を基準に置き、組み終えてから
-    // ページの余白の位置へ動かす。
-    // 紙の版面は 1 枚に閉じるので、紙を超えても改ページせずに積み続ける（紙の外の分は、置いた側が
-    // 紙で切る）。
-    let paper = run.shared.paper;
-    // 行の積む向きの紙の長さ。
-    macro_rules! paper_len {
-        () => {
-            if vertical {
-                text_w
-            } else {
-                text_h
-            }
-        };
-    }
-    // 行の積む向きに使える長さ。ページごとに変わるので、使う所で読む。
-    macro_rules! flow_cross {
-        () => {
-            if paper {
-                PAPER_FLOW
-            } else {
-                paper_len!()
-            }
-        };
-    }
-    macro_rules! fit_page {
-        () => {{
-            let own = frames.page(page_name, pages.len());
-            if vertical {
-                text_w = own.content_width();
-            } else {
-                text_h = own.content_height();
-            }
-            lines_per_page = (flow_cross!() / pitch).floor().max(1.0) as usize;
-        }};
-    }
-    fit_page!();
-    // 紙の版面で直前に足したブロックの後の余白（足した後の位置と量）。次のブロックの前の余白と
-    // 重ねる。初めは `body` の余白で、最初のブロックの余白と重なる。
-    let mut collapsing = (0.0f32, margin);
-
-    // Active floats: each covers a range of positions along the line
-    // stacking axis of the current page, and shortens/offsets the lines
-    // whose top is in it. A new float queues after existing ones, except
-    // a horizontal float on the opposite side, which shares the range.
-    let mut floats: Vec<FloatState> = Vec::new();
-    // 文字のブロックの float: 並べている組と、並べるのをやめた組。
-    let mut text_float: Option<ActiveTextFloat> = None;
-    let mut rejected_text_float: Option<u32> = None;
-
-    // ページ数の上限。細工された本（終わらない改ページや画像）がページを
-    // 際限なく作らないようにする。
-    // 表示項目の上限は 1 回の組版ぶん。ページ数の上限だけではメモリを抑えられない
-    // （1 ページに多くの項目が入る）ので、出力が増え続ける本はここで打ち切る。
-    // 残りは捨て、ここまでに組めたページを返す。
-    // どちらで止まったかは `note_cut` で控え、呼び出し元が知らせにする。
-    let page_ceiling = run.shared.limits.pages;
-    let item_ceiling = run.shared.limits.items;
-    let mut counted_pages = 0usize;
-    let mut finished_items = 0usize;
-    let mut seg_idx = 0usize;
-    // `break-after: avoid` の先読みで測った区間。区間は改ページの間に変わらない。
-    let mut kept_measures: HashMap<usize, KeptMeasure> = HashMap::new();
-    // 表示項目を手放した区間の数。`seg_idx` より前の区間は読み終えている。
-    let mut released_segments = 0usize;
-    // この添字より前の区間は、位置指定があっても流れの中に置く。
-    let mut flowing_until = 0usize;
-    let first_only = run.shared.first_page_only;
-    let mut placed_boxes: Vec<PlacedBox> = Vec::new();
-    let mut starts = FlowStarts::new();
-    let mut next_mark = 0;
-    // 紙に流れから外して置いた箱の数。
-    let mut sheet_boxes = 0usize;
-    'segments: while seg_idx < segments.len()
-        && pages.len() < page_ceiling
-        && !(first_only && !pages.is_empty())
+    let finished = paged.pages.len();
+    while flow.seg_idx < segments.len()
+        && paged.pages.len() < paged.page_ceiling
+        && !(first_only && !paged.pages.is_empty())
+        && paged.pages.len() == finished
     {
-        // 改ページ。1 つの区間が何ページにもなるので、上限はここでも見て、届いたら残りを組まない。
+        // 改ページ。止まるときは輪を抜ける。
         macro_rules! new_page {
-            () => {{
-                if !paper {
-                    push_page(&mut pages, &mut page, &mut cursor, settings);
-                    // float は置いたページにだけある。位置は次のページで 0 から数え直す。
-                    floats.clear();
-                    while counted_pages < pages.len() {
-                        let done = &pages[counted_pages];
-                        finished_items += done.items.len() + done.lines.len();
-                        counted_pages += 1;
-                    }
-                    if first_only {
-                        break 'segments;
-                    }
-                    if pages.len() >= page_ceiling {
-                        run.state.note_cut(LayoutCeiling::Pages(page_ceiling));
-                        break 'segments;
-                    }
-                    if finished_items >= item_ceiling {
-                        run.state
-                            .note_cut(LayoutCeiling::DisplayItems(item_ceiling));
-                        break 'segments;
-                    }
-                    fit_page!();
+            () => {
+                if paged
+                    .next_page(
+                        &mut flow.cursor,
+                        &mut flow.floats,
+                        &mut flow.lines_per_page,
+                        vertical,
+                        pitch,
+                        run,
+                    )
+                    .is_none()
+                {
+                    return false;
                 }
-            }};
+            };
         }
         if run.shared.cancelled() {
-            break;
+            return false;
         }
         // 改ページは `seg_idx` より前の区間を読み返さない（先読みもすべて
         // `seg_idx` を進めて消費する）。読み終えた区間の表示項目はここで
         // 手放し、章全体の中間データが組み終わるまで残らないようにする。
         // 改ページが前の区間を読み返すようになったら、この解放を外すこと。
-        while released_segments < seg_idx {
-            if let Segment::Text { items, .. } = &mut segments[released_segments] {
+        while flow.released_segments < flow.seg_idx {
+            if let Segment::Text { items, .. } = &mut segments[flow.released_segments] {
                 *items = Vec::new();
             }
-            kept_measures.remove(&released_segments);
-            released_segments += 1;
+            flow.kept_measures.remove(&flow.released_segments);
+            flow.released_segments += 1;
         }
-        while counted_pages < pages.len() {
-            let done = &pages[counted_pages];
-            finished_items += done.items.len() + done.lines.len();
-            counted_pages += 1;
-        }
+        paged.count_finished_pages();
         // 行も項目に数える（`keep_within_ceilings` と同じ）。
-        if finished_items + page.items.len() + page.lines.len() >= item_ceiling {
+        if paged.finished_items + paged.page.items.len() + paged.page.lines.len()
+            >= paged.item_ceiling
+        {
             run.state
-                .note_cut(LayoutCeiling::DisplayItems(item_ceiling));
-            break;
+                .note_cut(LayoutCeiling::DisplayItems(paged.item_ceiling));
+            return false;
         }
-        while let Some(&(at, row)) = flow_marks.get(next_mark) {
-            if at > seg_idx {
+        while let Some(&(at, row)) = flow.flow_marks.get(flow.next_mark) {
+            if at > flow.seg_idx {
                 break;
             }
-            starts.insert(row.index(), cursor + margin);
-            next_mark += 1;
+            flow.starts.insert(row.index(), flow.cursor + paged.margin);
+            flow.next_mark += 1;
         }
-        let segment = &segments[seg_idx];
-        seg_idx += 1;
-        if seg_idx > flowing_until {
+        let segment = &segments[flow.seg_idx];
+        flow.seg_idx += 1;
+        if flow.seg_idx > flow.flowing_until {
             if let Some(oof) = out_of_flow_of(segment) {
-                let (end, movable) = out_of_flow_run(&segments, seg_idx - 1, oof.elem, paper);
+                let (end, movable) =
+                    out_of_flow_run(segments, flow.seg_idx - 1, oof.elem, paged.sheet);
                 // 紙の版面の位置指定の箱は、`body` の余白でなく紙を基準にする。
                 let place = PageBox {
-                    geo: if paper {
+                    geo: if paged.sheet {
                         PageGeometry::compose(settings, vertical, [None; 4])
                     } else {
-                        frames.placing(page_name, pages.len())
+                        paged
+                            .frames
+                            .placing(run.state, paged.page_name, paged.pages.len())
                     },
-                    text_w: if paper { settings.page_width } else { text_w },
-                    text_h: if paper { settings.page_height } else { text_h },
-                    cursor: if paper { cursor + margin } else { cursor },
-                    body: if paper { margin } else { 0.0 },
+                    text_w: if paged.sheet {
+                        settings.page_width
+                    } else {
+                        paged.text_w
+                    },
+                    text_h: if paged.sheet {
+                        settings.page_height
+                    } else {
+                        paged.text_h
+                    },
+                    cursor: if paged.sheet {
+                        flow.cursor + paged.margin
+                    } else {
+                        flow.cursor
+                    },
+                    body: if paged.sheet { paged.margin } else { 0.0 },
                     vertical,
                     pitch,
                     sheet: (settings.page_width, settings.page_height),
                 };
-                let group = &segments[seg_idx - 1..end];
-                let first_on_page = page.items.is_empty();
-                let before = PlacedFrom::now(&page);
+                let group = &segments[flow.seg_idx - 1..end];
+                let first_on_page = paged.page.items.is_empty();
+                let before = PlacedFrom::now(&paged.page);
                 let box_ceiling = run.shared.limits.boxes;
-                if paper && movable && sheet_boxes >= box_ceiling {
+                if paged.sheet && movable && paged.sheet_boxes >= box_ceiling {
                     run.state
                         .note_cut(LayoutCeiling::PositionedBoxes(box_ceiling));
                 }
-                let placed = (movable && (!paper || sheet_boxes < box_ceiling))
+                let placed = (movable && (!paged.sheet || paged.sheet_boxes < box_ceiling))
                     .then(|| {
                         lay_out_of_flow(
-                            &mut page,
+                            &mut paged.page,
                             group,
                             oof,
                             &place,
                             book,
-                            &mut bg_cache,
+                            bg_cache,
                             run.shared,
-                            &starts,
+                            &flow.starts,
                         )
                     })
                     .flatten();
                 if let Some((chapter, advance, decor)) = placed {
-                    sheet_boxes += usize::from(paper);
-                    if paper && pages.is_empty() && !oof.stack.is_empty() {
-                        placed_boxes.push(PlacedBox {
-                            items: before.items..page.items.len(),
-                            links: before.links..page.links.len(),
+                    paged.sheet_boxes += usize::from(paged.sheet);
+                    if paged.sheet && paged.pages.is_empty() && !oof.stack.is_empty() {
+                        paged.placed_boxes.push(PlacedBox {
+                            items: before.items..paged.page.items.len(),
+                            links: before.links..paged.page.links.len(),
                             decor,
                             stack: oof.stack.clone(),
                         });
                     }
-                    cursor += advance;
+                    flow.cursor += advance;
                     if first_on_page {
-                        page.chapter_index = chapter;
+                        paged.page.chapter_index = chapter;
                     }
                     for segment in group {
                         if let Segment::Image { char_offset, .. } = segment {
-                            image_marks.push((pages.len(), *char_offset));
+                            paged.image_marks.push((paged.pages.len(), *char_offset));
                         }
                     }
-                    seg_idx = end;
+                    flow.seg_idx = end;
                     continue;
                 }
                 // ページに収まらないか、外せない区間があるので、流れの中に置く。
-                flowing_until = end;
+                flow.flowing_until = end;
             }
         }
         // 紙の版面で紙の長さを超えた流れは、もう見えないので作らない。位置指定の箱は上で
         // 置くので、後ろの区間は読み続ける。
-        if paper && cursor >= paper_len!() + margin {
+        if paged.sheet && flow.cursor >= paged.paper_len(vertical) + paged.margin {
             continue;
         }
         // Flex/grid container: consecutive segments tagged with
@@ -18618,8 +18502,8 @@ fn layout_chapters_inner(
         };
         if let Some(key) = container_key {
             let mut group: Vec<&Segment> = vec![segment];
-            while seg_idx < segments.len() {
-                let next_key = match &segments[seg_idx] {
+            while flow.seg_idx < segments.len() {
+                let next_key = match &segments[flow.seg_idx] {
                     Segment::Text {
                         container: Some(tag),
                         ..
@@ -18631,8 +18515,8 @@ fn layout_chapters_inner(
                     _ => None,
                 };
                 if next_key == Some(&key) {
-                    group.push(&segments[seg_idx]);
-                    seg_idx += 1;
+                    group.push(&segments[flow.seg_idx]);
+                    flow.seg_idx += 1;
                 } else {
                     break;
                 }
@@ -18718,16 +18602,18 @@ fn layout_chapters_inner(
                 }
             }
             if let Some(container_style) = container_style {
-                if page.items.is_empty() {
-                    page.chapter_index = chapter;
+                if paged.page.items.is_empty() {
+                    paged.page.chapter_index = chapter;
                 }
-                floats.clear();
-                let inline_avail = if vertical { text_h } else { text_w };
+                flow.floats.clear();
+                let inline_avail = if vertical { paged.text_h } else { paged.text_w };
                 // 寄せ（`justify-content`・`bottom` など）は紙の長さに対して解く。
-                let cross_full = if paper {
-                    paper_len!()
+                let cross_full = if paged.sheet {
+                    paged.paper_len(vertical)
                 } else {
-                    frames.shortest_cross(page_name, pages.len())
+                    paged
+                        .frames
+                        .shortest_cross(run.state, paged.page_name, paged.pages.len())
                 };
                 if !book.fixed_layout {
                     for content in &mut contents {
@@ -18748,16 +18634,16 @@ fn layout_chapters_inner(
                     .iter()
                     .any(|p| contents[p.idx].grows && p.cross_size > cross_full + 0.5)
                 {
-                    let start = seg_idx - group.len();
+                    let start = flow.seg_idx - group.len();
                     drop(group);
-                    for segment in &mut segments[start..seg_idx] {
+                    for segment in &mut segments[start..flow.seg_idx] {
                         if let Segment::Text { container, .. } | Segment::Image { container, .. } =
                             segment
                         {
                             *container = None;
                         }
                     }
-                    seg_idx = start;
+                    flow.seg_idx = start;
                     continue;
                 }
                 // Paginate by cross bands: whole box to the next
@@ -18767,17 +18653,17 @@ fn layout_chapters_inner(
                 let mut cross_shift = 0.0f32;
                 loop {
                     // 紙の版面は 1 枚に全部置く。
-                    let avail = if paper {
+                    let avail = if paged.sheet {
                         PAPER_FLOW
                     } else {
-                        cross_full - cursor
+                        cross_full - flow.cursor
                     };
                     let band_end = remaining
                         .iter()
                         .map(|p| p.cross_pos + p.cross_size)
                         .fold(0.0, f32::max);
-                    if !paper
-                        && cursor > 0.0
+                    if !paged.sheet
+                        && flow.cursor > 0.0
                         && band_end - cross_shift > avail + 0.5
                         && band_end - cross_shift <= cross_full + 0.5
                     {
@@ -18806,28 +18692,32 @@ fn layout_chapters_inner(
                         let (is, ie, cs, ce) = box_insets(&content.style, vertical);
                         let (bx, by, bw, bh) = if vertical {
                             (
-                                geo.width - geo.right - cursor - cross_rel - placement.cross_size,
-                                geo.top + placement.inline_pos,
+                                paged.geo.width
+                                    - paged.geo.right
+                                    - flow.cursor
+                                    - cross_rel
+                                    - placement.cross_size,
+                                paged.geo.top + placement.inline_pos,
                                 placement.cross_size,
                                 placement.inline_size,
                             )
                         } else {
                             (
-                                geo.left + placement.inline_pos,
-                                geo.top + cursor + cross_rel,
+                                paged.geo.left + placement.inline_pos,
+                                paged.geo.top + flow.cursor + cross_rel,
                                 placement.inline_size,
                                 placement.cross_size,
                             )
                         };
-                        let placed_from = PlacedFrom::now(&page);
+                        let placed_from = PlacedFrom::now(&paged.page);
                         let item_start = placed_from.items;
                         if style_has_box(&content.style)
                             || content.background.is_some()
                             || content.border.is_some()
                         {
                             let (bg, border_img, mask_img) =
-                                box_images(&content.style, book, &mut bg_cache);
-                            page.items.extend(paint_box(
+                                box_images(&content.style, book, bg_cache);
+                            paged.page.items.extend(paint_box(
                                 &content.style,
                                 bx,
                                 by,
@@ -18845,24 +18735,24 @@ fn layout_chapters_inner(
                         {
                             let (ix, iy, iw2, ih2) = if vertical {
                                 (
-                                    geo.width
-                                        - geo.right
-                                        - cursor
+                                    paged.geo.width
+                                        - paged.geo.right
+                                        - flow.cursor
                                         - cross_rel
                                         - placement.cross_size,
-                                    geo.top + placement.inline_pos,
+                                    paged.geo.top + placement.inline_pos,
                                     placement.cross_size,
                                     placement.inline_size,
                                 )
                             } else {
                                 (
-                                    geo.left + placement.inline_pos,
-                                    geo.top + cursor + cross_rel,
+                                    paged.geo.left + placement.inline_pos,
+                                    paged.geo.top + flow.cursor + cross_rel,
                                     placement.inline_size,
                                     placement.cross_size,
                                 )
                             };
-                            page.items.push(DisplayItem::Image(
+                            paged.page.items.push(DisplayItem::Image(
                                 ImagePlacement {
                                     rect: Rect {
                                         x: ix + if vertical { ce } else { is },
@@ -18905,8 +18795,8 @@ fn layout_chapters_inner(
                                 .with_image_rendering(content.style.images.rendering()),
                             ));
                         }
-                        let slots = line_slots(&placement.lines, paper, pitch, 1.0);
-                        let rows = fit_rows(&placement.lines, |line| match paper {
+                        let slots = line_slots(&placement.lines, paged.sheet, pitch, 1.0);
+                        let rows = fit_rows(&placement.lines, |line| match paged.sheet {
                             true => line_cross_advance(line, pitch),
                             false => pitch,
                         });
@@ -18914,27 +18804,27 @@ fn layout_chapters_inner(
                         let rows = slots.into_iter().zip(rows);
                         for (line, ((at, step), (_, fit))) in placement.lines.iter().zip(rows) {
                             if vertical {
-                                let x_center = geo.width
-                                    - geo.right
-                                    - cursor
+                                let x_center = paged.geo.width
+                                    - paged.geo.right
+                                    - flow.cursor
                                     - cross_rel
                                     - cs
                                     - at
                                     - step / 2.0;
                                 emit_column(
-                                    &mut page,
+                                    &mut paged.page,
                                     line,
                                     x_center,
-                                    geo.top + placement.inline_pos + is,
+                                    paged.geo.top + placement.inline_pos + is,
                                     step,
                                     (placement.inline_size - is - ie).max(10.0),
                                 );
                             } else {
                                 emit_row(
-                                    &mut page,
+                                    &mut paged.page,
                                     line,
-                                    geo.top + cursor + cross_rel + cs + at + added,
-                                    geo.left + placement.inline_pos + is,
+                                    paged.geo.top + flow.cursor + cross_rel + cs + at + added,
+                                    paged.geo.left + placement.inline_pos + is,
                                     step,
                                     fit,
                                     (placement.inline_size - is - ie).max(10.0),
@@ -18945,14 +18835,17 @@ fn layout_chapters_inner(
                         // Block paint (transform/clip/filter/z)
                         // and relative/sticky offset.
                         apply_block_paint(
-                            &mut page.items[item_start..],
+                            &mut paged.page.items[item_start..],
                             &content.style,
                             bx,
                             by,
                             bw,
                             bh,
                         );
-                        stack_links(&mut page.links[placed_from.links..], content.style.z_index);
+                        stack_links(
+                            &mut paged.page.links[placed_from.links..],
+                            content.style.z_index,
+                        );
                         if matches!(
                             content.style.position,
                             Position::Relative | Position::Sticky
@@ -18961,10 +18854,16 @@ fn layout_chapters_inner(
                                 .unwrap_or_else(|| -content.style.inset[1].unwrap_or(0.0));
                             let dy = content.style.inset[0]
                                 .unwrap_or_else(|| -content.style.inset[2].unwrap_or(0.0));
-                            shift_placed(&mut page, placed_from, dx, dy, content.style.z_index);
+                            shift_placed(
+                                &mut paged.page,
+                                placed_from,
+                                dx,
+                                dy,
+                                content.style.z_index,
+                            );
                         }
                     }
-                    cursor += here_end - cross_shift;
+                    flow.cursor += here_end - cross_shift;
                     if rest.is_empty() {
                         break;
                     }
@@ -18988,18 +18887,18 @@ fn layout_chapters_inner(
             ..
         } = segment
         {
-            if page.items.is_empty() {
-                page.chapter_index = *chapter;
+            if paged.page.items.is_empty() {
+                paged.page.chapter_index = *chapter;
             }
-            floats.clear();
+            flow.floats.clear();
             if *want_vertical {
                 // Vertical box in a horizontal book: columns
                 // right-to-left, column length = remaining page
                 // height (or full height on a fresh page).
-                let avail_h = text_h - cursor;
-                let col_len = if !paper && avail_h < pitch * 4.0 && cursor > 0.0 {
+                let avail_h = paged.text_h - flow.cursor;
+                let col_len = if !paged.sheet && avail_h < pitch * 4.0 && flow.cursor > 0.0 {
                     new_page!();
-                    text_h
+                    paged.text_h
                 } else {
                     avail_h.max(pitch)
                 };
@@ -19016,10 +18915,10 @@ fn layout_chapters_inner(
                     Strut::boxed(pitch, *height),
                 );
                 // 紙の版面は改ページしないので、箱を割らない。
-                let per_page = if paper {
+                let per_page = if paged.sheet {
                     usize::MAX
                 } else {
-                    (((text_w - cs - ce) / pitch) as usize).max(1)
+                    (((paged.text_w - cs - ce) / pitch) as usize).max(1)
                 };
                 for (n, part) in lines.chunks(per_page).enumerate() {
                     if n > 0 {
@@ -19028,13 +18927,13 @@ fn layout_chapters_inner(
                     // 紙の版面の列の間隔は、本の行の高さにする。指定の幅があれば、箱はその幅で、
                     // 列は右の端から並べる。
                     let advance = |line: &Line| {
-                        if paper {
+                        if paged.sheet {
                             line_cross_advance(line, pitch)
                         } else {
                             pitch
                         }
                     };
-                    let given = style.filter(|_| paper).and_then(|st| {
+                    let given = style.filter(|_| paged.sheet).and_then(|st| {
                         st.width.map(|width| {
                             if st.box_sizing == BoxSizing::BorderBox {
                                 width
@@ -19044,12 +18943,12 @@ fn layout_chapters_inner(
                         })
                     });
                     let box_w = given.unwrap_or_else(|| {
-                        let columns = if paper {
+                        let columns = if paged.sheet {
                             part.iter().map(advance).sum::<f32>()
                         } else {
                             part.len() as f32 * pitch
                         };
-                        (columns + cs + ce).min(text_w)
+                        (columns + cs + ce).min(paged.text_w)
                     });
                     let box_h = (part
                         .iter()
@@ -19058,14 +18957,14 @@ fn layout_chapters_inner(
                         + is
                         + ie)
                         .min(col_len);
-                    let placed_from = PlacedFrom::now(&page);
+                    let placed_from = PlacedFrom::now(&paged.page);
                     let item_start = placed_from.items;
                     if let Some(st) = style {
-                        let (bg, border_img, mask_img) = box_images(st, book, &mut bg_cache);
-                        page.items.extend(paint_box(
+                        let (bg, border_img, mask_img) = box_images(st, book, bg_cache);
+                        paged.page.items.extend(paint_box(
                             st,
-                            geo.left,
-                            geo.top + cursor,
+                            paged.geo.left,
+                            paged.geo.top + flow.cursor,
                             box_w,
                             box_h,
                             bg.as_ref(),
@@ -19076,38 +18975,38 @@ fn layout_chapters_inner(
                     let mut taken = 0.0;
                     for (li, line) in part.iter().enumerate() {
                         let step = advance(line);
-                        let x_center = if paper {
+                        let x_center = if paged.sheet {
                             taken += step;
-                            geo.left + box_w - cs - taken + step / 2.0
+                            paged.geo.left + box_w - cs - taken + step / 2.0
                         } else {
-                            geo.left + box_w - cs - li as f32 * pitch - pitch / 2.0
+                            paged.geo.left + box_w - cs - li as f32 * pitch - pitch / 2.0
                         };
                         emit_column(
-                            &mut page,
+                            &mut paged.page,
                             line,
                             x_center,
-                            geo.top + cursor + is,
+                            paged.geo.top + flow.cursor + is,
                             step,
                             (col_len - is - ie).max(10.0),
                         );
                     }
                     if let Some(st) = style {
                         apply_block_paint(
-                            &mut page.items[item_start..],
+                            &mut paged.page.items[item_start..],
                             st,
-                            geo.left,
-                            geo.top + cursor,
+                            paged.geo.left,
+                            paged.geo.top + flow.cursor,
                             box_w,
                             box_h,
                         );
-                        stack_links(&mut page.links[placed_from.links..], st.z_index);
+                        stack_links(&mut paged.page.links[placed_from.links..], st.z_index);
                         if matches!(st.position, Position::Relative) {
                             let dx = st.inset[3].unwrap_or_else(|| -st.inset[1].unwrap_or(0.0));
                             let dy = st.inset[0].unwrap_or_else(|| -st.inset[2].unwrap_or(0.0));
-                            shift_placed(&mut page, placed_from, dx, dy, st.z_index);
+                            shift_placed(&mut paged.page, placed_from, dx, dy, st.z_index);
                         }
                     }
-                    cursor += box_h + pitch * 0.5;
+                    flow.cursor += box_h + pitch * 0.5;
                 }
             } else {
                 // Horizontal box in a vertical book: rows
@@ -19120,12 +19019,12 @@ fn layout_chapters_inner(
                 let lines = break_lines_styled(
                     items,
                     *align,
-                    (text_w * 0.85 - is - ie).max(10.0),
+                    (paged.text_w * 0.85 - is - ie).max(10.0),
                     break_style,
                     Some(run.shared),
                     Strut::boxed(pitch, *height),
                 );
-                let avail = text_h - cs - ce;
+                let avail = paged.text_h - cs - ce;
                 // 段に入る高さは、式のために足す厚みも数える。次の行との間で決まる量と、段の
                 // 最後の行になるときの量の、大きい方で数える。
                 let heights: Vec<f32> = fit_rows(&lines, |_| pitch)
@@ -19139,7 +19038,7 @@ fn layout_chapters_inner(
                 while rest < lines.len() {
                     let mut used = 0.0;
                     // 紙の版面は改ページしないので、箱を割らない。
-                    let count = if paper {
+                    let count = if paged.sheet {
                         lines.len() - rest
                     } else {
                         heights[rest..]
@@ -19159,22 +19058,25 @@ fn layout_chapters_inner(
                         .fold(0.0, f32::max)
                         + is
                         + ie)
-                        .clamp(pitch, text_w);
+                        .clamp(pitch, paged.text_w);
                     let rows = fit_rows(part, |_| pitch);
                     let added: f32 = rows.iter().map(|(_, fit)| fit.extra).sum();
                     let box_h = part.len() as f32 * pitch + added + cs + ce;
-                    if cursor > 0.0 && cursor + box_w > flow_cross!() + 0.5 && box_w <= text_w {
+                    if flow.cursor > 0.0
+                        && flow.cursor + box_w > paged.flow_cross(vertical) + 0.5
+                        && box_w <= paged.text_w
+                    {
                         new_page!();
                     }
-                    let x0 = geo.width - geo.right - cursor - box_w;
-                    let placed_from = PlacedFrom::now(&page);
+                    let x0 = paged.geo.width - paged.geo.right - flow.cursor - box_w;
+                    let placed_from = PlacedFrom::now(&paged.page);
                     let item_start = placed_from.items;
                     if let Some(st) = style {
-                        let (bg, border_img, mask_img) = box_images(st, book, &mut bg_cache);
-                        page.items.extend(paint_box(
+                        let (bg, border_img, mask_img) = box_images(st, book, bg_cache);
+                        paged.page.items.extend(paint_box(
                             st,
                             x0,
-                            geo.top,
+                            paged.geo.top,
                             box_w,
                             box_h,
                             bg.as_ref(),
@@ -19185,9 +19087,9 @@ fn layout_chapters_inner(
                     let mut added = 0.0;
                     for (li, (line, (_, fit))) in part.iter().zip(rows).enumerate() {
                         emit_row(
-                            &mut page,
+                            &mut paged.page,
                             line,
-                            geo.top + cs + li as f32 * pitch + added,
+                            paged.geo.top + cs + li as f32 * pitch + added,
                             x0 + is,
                             pitch,
                             fit,
@@ -19197,21 +19099,21 @@ fn layout_chapters_inner(
                     }
                     if let Some(st) = style {
                         apply_block_paint(
-                            &mut page.items[item_start..],
+                            &mut paged.page.items[item_start..],
                             st,
                             x0,
-                            geo.top,
+                            paged.geo.top,
                             box_w,
                             box_h,
                         );
-                        stack_links(&mut page.links[placed_from.links..], st.z_index);
+                        stack_links(&mut paged.page.links[placed_from.links..], st.z_index);
                         if matches!(st.position, Position::Relative) {
                             let dx = st.inset[3].unwrap_or_else(|| -st.inset[1].unwrap_or(0.0));
                             let dy = st.inset[0].unwrap_or_else(|| -st.inset[2].unwrap_or(0.0));
-                            shift_placed(&mut page, placed_from, dx, dy, st.z_index);
+                            shift_placed(&mut paged.page, placed_from, dx, dy, st.z_index);
                         }
                     }
-                    cursor += box_w + pitch * 0.5;
+                    flow.cursor += box_w + pitch * 0.5;
                 }
             }
             continue;
@@ -19297,9 +19199,9 @@ fn layout_chapters_inner(
                 }
             };
             collect(segment);
-            while seg_idx < segments.len()
+            while flow.seg_idx < segments.len()
                 && matches!(
-                    &segments[seg_idx],
+                    &segments[flow.seg_idx],
                     Segment::Text {
                         table_row: true,
                         table_start: false,
@@ -19307,24 +19209,25 @@ fn layout_chapters_inner(
                     }
                 )
             {
-                collect(&segments[seg_idx]);
-                seg_idx += 1;
+                collect(&segments[flow.seg_idx]);
+                flow.seg_idx += 1;
             }
-            if page.items.is_empty() {
-                page.chapter_index = chapter;
+            if paged.page.items.is_empty() {
+                paged.page.chapter_index = chapter;
             }
-            floats.clear();
+            flow.floats.clear();
+            let cross = paged.flow_cross(vertical);
             emit_table(
-                &mut pages,
-                &mut page,
-                &mut cursor,
+                &mut paged.pages,
+                &mut paged.page,
+                &mut flow.cursor,
                 &rows,
                 settings,
-                &geo,
+                &paged.geo,
                 pitch,
-                text_w,
-                text_h,
-                flow_cross!(),
+                paged.text_w,
+                paged.text_h,
+                cross,
                 vertical,
                 table_style.as_deref(),
                 run.shared,
@@ -19337,29 +19240,29 @@ fn layout_chapters_inner(
             Segment::Text { mark, .. } => SegmentMark::text_float(mark),
             _ => None,
         } {
-            if tag.role == TextFloatRole::Float && rejected_text_float != Some(tag.group) {
+            if tag.role == TextFloatRole::Float && flow.rejected_text_float != Some(tag.group) {
                 let (group, side, width, gap) = (tag.group, tag.side, tag.width, tag.gap);
-                let first = seg_idx - 1;
+                let first = flow.seg_idx - 1;
                 let in_group = |seg: &Segment, role: TextFloatRole| {
                     matches!(seg, Segment::Text { mark, .. }
                         if SegmentMark::text_float(mark)
                             .is_some_and(|t| t.group == group && t.role == role))
                 };
-                let mut end = seg_idx;
+                let mut end = flow.seg_idx;
                 while end < segments.len() && in_group(&segments[end], TextFloatRole::Float) {
                     end += 1;
                 }
                 let has_beside = segments
                     .get(end)
                     .is_some_and(|seg| in_group(seg, TextFloatRole::Beside));
-                floats.retain(|f| f.end > cursor + FLOAT_EPS);
-                let inline_full = if vertical { text_h } else { text_w };
-                let cross_full = flow_cross!();
+                flow.floats.retain(|f| f.end > flow.cursor + FLOAT_EPS);
+                let inline_full = if vertical { paged.text_h } else { paged.text_w };
+                let cross_full = paged.flow_cross(vertical);
                 let mut parts: Vec<TextFloatPart> = Vec::new();
                 let mut height = 0.0f32;
                 let usable = has_beside
-                    && floats.is_empty()
-                    && text_float.is_none()
+                    && flow.floats.is_empty()
+                    && flow.text_float.is_none()
                     && inline_full - (width + gap) >= 2.0 * settings.font_size;
                 if usable {
                     for seg in &segments[first..end] {
@@ -19436,7 +19339,7 @@ fn layout_chapters_inner(
                     } else {
                         (width + gap, 0.0)
                     };
-                    text_float = Some(ActiveTextFloat {
+                    flow.text_float = Some(ActiveTextFloat {
                         group,
                         side,
                         width,
@@ -19447,63 +19350,63 @@ fn layout_chapters_inner(
                         page_idx: 0,
                         bottom: 0.0,
                     });
-                    seg_idx = end;
+                    flow.seg_idx = end;
                     continue;
                 }
-                rejected_text_float = Some(group);
+                flow.rejected_text_float = Some(group);
             }
         }
         match segment {
             Segment::PageBreak(parity, renamed) => {
                 new_page!();
                 if let Some(name) = *renamed {
-                    page_name = name;
-                    page_names.push((pages.len(), name));
-                    geo = frames.section(name);
-                    text_w = geo.content_width();
-                    text_h = geo.content_height();
-                    page.content = geo.content_rect();
-                    fit_page!();
+                    paged.page_name = name;
+                    paged.page_names.push((paged.pages.len(), name));
+                    paged.geo = paged.frames.section(run.state, name);
+                    paged.text_w = paged.geo.content_width();
+                    paged.text_h = paged.geo.content_height();
+                    paged.page.content = paged.geo.content_rect();
+                    paged.fit_page(run.state, &mut flow.lines_per_page, vertical, pitch);
                 }
                 // 次のページの左右が合わないときは、空きページを足す。左右が分からなければ足さない。
-                if let (Some(want), Some(first)) = (parity, frames.first_side) {
-                    if page_side(pages.len(), first) == parity_side(*want, rtl) {
+                if let (Some(want), Some(first)) = (parity, paged.frames.first_side) {
+                    if page_side(paged.pages.len(), first) == parity_side(*want, rtl) {
                         // 合っている。
-                    } else if pages.len().checked_sub(1) == blank_pages.last().copied()
-                        && !pages.is_empty()
+                    } else if paged.pages.len().checked_sub(1) == paged.blank_pages.last().copied()
+                        && !paged.pages.is_empty()
                     {
                         // 直前も空きページなら、足さずに取り除く（左右の改ページが交互に並んでも
                         // 空きページが続かない）。
-                        pages.pop();
-                        blank_pages.pop();
-                        for (at, _) in &mut page_names {
-                            *at = (*at).min(pages.len());
+                        paged.pages.pop();
+                        paged.blank_pages.pop();
+                        for (at, _) in &mut paged.page_names {
+                            *at = (*at).min(paged.pages.len());
                         }
-                        fit_page!();
+                        paged.fit_page(run.state, &mut flow.lines_per_page, vertical, pitch);
                     } else {
-                        blank_pages.push(pages.len());
+                        paged.blank_pages.push(paged.pages.len());
                         let next = Page {
-                            width: page.width,
-                            height: page.height,
-                            content: page.content,
+                            width: paged.page.width,
+                            height: paged.page.height,
+                            content: paged.page.content,
                             items: Vec::new(),
                             links: Vec::new(),
                             lines: Vec::new(),
                             ligatures: None,
                             spread_pages: Vec::new(),
-                            chapter_index: page.chapter_index,
+                            chapter_index: paged.page.chapter_index,
                             char_start: CharOffset::new(0),
                             char_end: CharOffset::new(0),
-                            vertical: page.vertical,
-                            lines_reversed: page.lines_reversed,
-                            inline_reversed: page.inline_reversed,
-                            background: page.background,
+                            vertical: paged.page.vertical,
+                            lines_reversed: paged.page.lines_reversed,
+                            inline_reversed: paged.page.inline_reversed,
+                            background: paged.page.background,
                             lease: None,
                             user_fonts: None,
                             flow_used: 0.0,
                         };
-                        pages.push(std::mem::replace(&mut page, next));
-                        fit_page!();
+                        paged.pages.push(std::mem::replace(&mut paged.page, next));
+                        paged.fit_page(run.state, &mut flow.lines_per_page, vertical, pitch);
                     }
                 }
             }
@@ -19545,15 +19448,16 @@ fn layout_chapters_inner(
                     *notes * notes_scale,
                     vertical,
                 );
-                if page.items.is_empty() {
-                    page.chapter_index = *chapter;
+                if paged.page.items.is_empty() {
+                    paged.page.chapter_index = *chapter;
                 }
                 // 後ろの箱の区間は、float の幅と余白だけ縮める（`hanging` に足す）。
                 let seg_text_float = SegmentMark::text_float(mark);
                 let beside_group = seg_text_float
                     .filter(|t| t.role == TextFloatRole::Beside)
                     .map(|t| t.group);
-                let (inset_start, inset_end, beside_active) = match (&text_float, beside_group) {
+                let (inset_start, inset_end, beside_active) = match (&flow.text_float, beside_group)
+                {
                     (Some(a), Some(g)) if a.group == g => (a.inset_start, a.inset_end, true),
                     _ => (0.0, 0.0, false),
                 };
@@ -19568,35 +19472,36 @@ fn layout_chapters_inner(
                             || (*clear == Clear::Left && side == Float::Left)
                             || (*clear == Clear::Right && side == Float::Right)
                     };
-                    let target = floats
+                    let target = flow
+                        .floats
                         .iter()
                         .filter(|f| matches_side(f.side))
                         .map(|f| f.end)
-                        .fold(cursor, f32::max);
-                    cursor = target;
-                    floats.retain(|f| !matches_side(f.side));
+                        .fold(flow.cursor, f32::max);
+                    flow.cursor = target;
+                    flow.floats.retain(|f| !matches_side(f.side));
                 }
-                if page.items.is_empty() {
-                    page.chapter_index = *chapter;
+                if paged.page.items.is_empty() {
+                    paged.page.chapter_index = *chapter;
                 }
                 // Block-direction margin: cross-axis space
                 // before the block (collapsed at page start).
-                if paper {
+                if paged.sheet {
                     // CSS のとおり、紙の頭でも余白を取り、隣り合う余白は大きいほうだけにする。
-                    let used = if cursor == collapsing.0 {
-                        collapsing.1
+                    let used = if flow.cursor == flow.collapsing.0 {
+                        flow.collapsing.1
                     } else {
                         0.0
                     };
-                    cursor += (*block_before - used).max(0.0);
-                } else if *block_before > 0.0 && cursor > 0.0 {
-                    cursor += block_before;
+                    flow.cursor += (*block_before - used).max(0.0);
+                } else if *block_before > 0.0 && flow.cursor > 0.0 {
+                    flow.cursor += block_before;
                 }
                 // break-inside: avoid — move the whole block to
                 // the next page when it fits there but not here.
-                if *break_inside_avoid && cursor > 0.0 && columns.is_none() {
-                    let full_len = if vertical { text_h } else { text_w };
-                    let cross_full = flow_cross!();
+                if *break_inside_avoid && flow.cursor > 0.0 && columns.is_none() {
+                    let full_len = if vertical { paged.text_h } else { paged.text_w };
+                    let cross_full = paged.flow_cross(vertical);
                     let lines = break_lines_styled(
                         items,
                         *align,
@@ -19623,16 +19528,16 @@ fn layout_chapters_inner(
                     })
                     .sum();
                     let needed = needed + tail;
-                    if needed + lower <= cross_full && cursor + needed > cross_full + 0.5 {
+                    if needed + lower <= cross_full && flow.cursor + needed > cross_full + 0.5 {
                         new_page!();
                     }
                 }
                 // break-after: avoid（見出しなど）: 次のブロックの先頭の行（orphans 行）が
                 // 同じページに入らないなら、このブロックごと次のページへ送る。
                 // 次が文字のブロックでないとき（画像・表・改ページ）は、確かめない。
-                if *break_after_avoid && cursor > 0.0 && columns.is_none() {
-                    let full_len = if vertical { text_h } else { text_w };
-                    let cross_full = flow_cross!();
+                if *break_after_avoid && flow.cursor > 0.0 && columns.is_none() {
+                    let full_len = if vertical { paged.text_h } else { paged.text_w };
+                    let cross_full = paged.flow_cross(vertical);
                     // 区間を行に分けて、先頭の 1 行・先頭の `orphans` 行・全部の長さを返す。
                     let measure = |items: &[Item],
                                    align: TextAlign,
@@ -19682,18 +19587,22 @@ fn layout_chapters_inner(
                     let pad_first = box_style
                         .as_deref()
                         .map_or(0.0, |st| box_insets(st, vertical).2);
-                    let this = kept_measures.remove(&(seg_idx - 1)).unwrap_or_else(|| {
-                        measure(items, *align, break_style, strut, orphans, widows)
-                    });
-                    let first_fits = this.first + pad_first + cursor <= cross_full + 0.5;
+                    let this = flow
+                        .kept_measures
+                        .remove(&(flow.seg_idx - 1))
+                        .unwrap_or_else(|| {
+                            measure(items, *align, break_style, strut, orphans, widows)
+                        });
+                    let first_fits = this.first + pad_first + flow.cursor <= cross_full + 0.5;
                     if first_fits {
                         let mut needed = this.full + *block_after;
-                        let mut j = seg_idx;
+                        let mut j = flow.seg_idx;
                         // 次が同じ指定の見出しなら、さらに次まで続けて見る。足す量はどれも 0 以上
                         // なので、1 ページを超えたら答えは変わらず、そこでやめる。
                         while needed <= cross_full {
                             while segments.get(j).is_some_and(|seg| {
-                                out_of_flow_of(seg).is_some() && can_leave_the_flow(seg, paper)
+                                out_of_flow_of(seg).is_some()
+                                    && can_leave_the_flow(seg, paged.sheet)
                             }) {
                                 #[cfg(test)]
                                 AVOID_LOOKAHEAD_WORK.with(|w| w.set(w.get() + 1));
@@ -19722,7 +19631,7 @@ fn layout_chapters_inner(
                             };
                             #[cfg(test)]
                             AVOID_LOOKAHEAD_WORK.with(|w| w.set(w.get() + 1));
-                            let next = kept_measures.entry(j).or_insert_with(|| {
+                            let next = flow.kept_measures.entry(j).or_insert_with(|| {
                                 measure(
                                     next_items,
                                     *next_align,
@@ -19750,7 +19659,7 @@ fn layout_chapters_inner(
                             break;
                         }
                         if needed + this.lowering <= cross_full
-                            && cursor + needed > cross_full + 0.5
+                            && flow.cursor + needed > cross_full + 0.5
                         {
                             new_page!();
                         }
@@ -19765,13 +19674,13 @@ fn layout_chapters_inner(
                 // strand too few lines here (or leave a widow
                 // and the whole block fits one page) it moves
                 // to the next page whole.
-                if cursor > 0.0 && columns.is_none() && (orphans > 1 || widows > 1) {
-                    let full_len = if vertical { text_h } else { text_w };
-                    let cross_full = flow_cross!();
+                if flow.cursor > 0.0 && columns.is_none() && (orphans > 1 || widows > 1) {
+                    let full_len = if vertical { paged.text_h } else { paged.text_w };
+                    let cross_full = paged.flow_cross(vertical);
                     // 直前が、後ろと離さないブロック（見出しなど）か。
-                    let after_kept = seg_idx >= 2
+                    let after_kept = flow.seg_idx >= 2
                         && matches!(
-                            segments.get(seg_idx - 2),
+                            segments.get(flow.seg_idx - 2),
                             Some(Segment::Text {
                                 break_after_avoid: true,
                                 ..
@@ -19779,49 +19688,63 @@ fn layout_chapters_inner(
                         );
                     // float の横の短い行と、見出しの後の切り所は、実際に流すのと同じ長さで
                     // 行を分けて数える。
-                    let (total, fitting) = if floats.is_empty() && !after_kept && strut.even(pitch)
-                    {
-                        let lines = break_lines_styled(
-                            items,
-                            *align,
-                            full_len,
-                            break_style,
-                            Some(run.shared),
-                            strut,
-                        );
-                        let fitting = ((cross_full - cursor) / pitch).floor() as usize;
-                        (lines.len(), fitting)
-                    } else {
-                        let (pad_is, pad_ie, pad_cs, _) = box_style
-                            .as_deref()
-                            .map_or((0.0, 0.0, 0.0, 0.0), |st| box_insets(st, vertical));
-                        let len = full_len - pad_is - pad_ie;
-                        let mut breaker =
-                            LineBreaker::with_style(items, *align, break_style, strut);
-                        breaker.shared = Some(run.shared);
-                        breaker.full_len =
-                            Some((len - hanging - trailing - inset_start - inset_end).max(10.0));
-                        let mut at = cursor + pad_cs;
-                        let (mut total, mut fitting) = (0, 0);
-                        let insets = (inset_start, inset_end);
-                        while let Some(line) = breaker.next_line(
-                            line_room(&floats, at, vertical, len, (*hanging, *trailing), insets).0,
-                        ) {
-                            let metrics = line_metrics(&line, strut);
-                            let (head, tail) = metrics.overflow();
-                            // ページの頭の行は下げるので、その分も数える。
-                            if total == 0 && page.items.is_empty() && page.lines.is_empty() {
-                                at += head;
+                    let (total, fitting) =
+                        if flow.floats.is_empty() && !after_kept && strut.even(pitch) {
+                            let lines = break_lines_styled(
+                                items,
+                                *align,
+                                full_len,
+                                break_style,
+                                Some(run.shared),
+                                strut,
+                            );
+                            let fitting = ((cross_full - flow.cursor) / pitch).floor() as usize;
+                            (lines.len(), fitting)
+                        } else {
+                            let (pad_is, pad_ie, pad_cs, _) = box_style
+                                .as_deref()
+                                .map_or((0.0, 0.0, 0.0, 0.0), |st| box_insets(st, vertical));
+                            let len = full_len - pad_is - pad_ie;
+                            let mut breaker =
+                                LineBreaker::with_style(items, *align, break_style, strut);
+                            breaker.shared = Some(run.shared);
+                            breaker.full_len = Some(
+                                (len - hanging - trailing - inset_start - inset_end).max(10.0),
+                            );
+                            let mut at = flow.cursor + pad_cs;
+                            let (mut total, mut fitting) = (0, 0);
+                            let insets = (inset_start, inset_end);
+                            while let Some(line) = breaker.next_line(
+                                line_room(
+                                    &flow.floats,
+                                    at,
+                                    vertical,
+                                    len,
+                                    (*hanging, *trailing),
+                                    insets,
+                                )
+                                .0,
+                            ) {
+                                let metrics = line_metrics(&line, strut);
+                                let (head, tail) = metrics.overflow();
+                                // ページの頭の行は下げるので、その分も数える。
+                                if total == 0
+                                    && paged.page.items.is_empty()
+                                    && paged.page.lines.is_empty()
+                                {
+                                    at += head;
+                                }
+                                at += metrics.advance.min(cross_full);
+                                total += 1;
+                                fitting += usize::from(at + tail <= cross_full + 0.5);
                             }
-                            at += metrics.advance.min(cross_full);
-                            total += 1;
-                            fitting += usize::from(at + tail <= cross_full + 0.5);
-                        }
-                        (total, fitting)
-                    };
+                            (total, fitting)
+                        };
                     let orphan_violation = total > fitting && fitting < orphans;
                     // まとめて移る先は次のページなので、そのページの行数で見る。
-                    let next = frames.page(page_name, pages.len() + 1);
+                    let next = paged
+                        .frames
+                        .page(run.state, paged.page_name, paged.pages.len() + 1);
                     let next_cross = if vertical {
                         next.content_width()
                     } else {
@@ -19854,12 +19777,14 @@ fn layout_chapters_inner(
                 // shift); a float wider than a column, or a
                 // right float in horizontal writing, clears
                 // instead.
-                let flow_len = if vertical { text_h } else { text_w };
+                let flow_len = if vertical { paged.text_h } else { paged.text_w };
                 // 段組はページをまたぐので、続くページのどれにも収まる長さで分ける。
-                let cross_len = if columns.is_some() && !paper {
-                    frames.shortest_cross(page_name, pages.len())
+                let cross_len = if columns.is_some() && !paged.sheet {
+                    paged
+                        .frames
+                        .shortest_cross(run.state, paged.page_name, paged.pages.len())
                 } else {
-                    flow_cross!()
+                    paged.flow_cross(vertical)
                 };
                 let style_ref = box_style.as_deref();
                 let (pad_is, pad_ie, pad_cs, pad_ce) = style_ref
@@ -19892,10 +19817,11 @@ fn layout_chapters_inner(
                     // widest active float shortens the lines that
                     // sit beside it. Anything that cannot fit
                     // beside a column clears below the float.
-                    floats.retain(|f| f.end > cursor + FLOAT_EPS);
-                    let intrusion = floats
+                    flow.floats.retain(|f| f.end > flow.cursor + FLOAT_EPS);
+                    let intrusion = flow
+                        .floats
                         .iter()
-                        .filter(|f| f.start <= cursor + FLOAT_EPS)
+                        .filter(|f| f.start <= flow.cursor + FLOAT_EPS)
                         .map(|f| (f.offset, f.end, f.side))
                         .fold(None::<(f32, f32, Float)>, |acc, cur| match acc {
                             Some(prev) if prev.0 >= cur.0 => Some(prev),
@@ -19906,15 +19832,15 @@ fn layout_chapters_inner(
                             if offset < col_len && (vertical || side == Float::Left) =>
                         {
                             // float の横に来る行の数。
-                            let rows = ((end - cursor - FLOAT_EPS) / pitch).ceil();
+                            let rows = ((end - flow.cursor - FLOAT_EPS) / pitch).ceil();
                             Some((offset, (rows as usize).max(1)))
                         }
                         Some((_, end, _)) => {
                             // Clear: start the columns past the
                             // float instead of overlapping it.
-                            cursor = end;
-                            floats.clear();
-                            if cursor >= cross_len {
+                            flow.cursor = end;
+                            flow.floats.clear();
+                            if flow.cursor >= cross_len {
                                 new_page!();
                             }
                             None
@@ -19965,11 +19891,11 @@ fn layout_chapters_inner(
                     while idx < lines.len() {
                         let ends: Vec<usize> = if uneven {
                             let rest = &heights[idx..];
-                            let avail = cross_len - cursor;
+                            let avail = cross_len - flow.cursor;
                             let first = rest[0].0 + rest[0].1 + rest[0].2;
                             let second = rest.get(1).map_or(0.0, |r| r.1);
-                            if !paper
-                                && cursor > 0.0
+                            if !paged.sheet
+                                && flow.cursor > 0.0
                                 && (first > avail + 0.5
                                     || (rest.len() > n && first + second > avail + 0.5))
                             {
@@ -19981,8 +19907,13 @@ fn layout_chapters_inner(
                                 .map(|end| idx + end)
                                 .collect()
                         } else {
-                            let rows_cap = (((cross_len - cursor) / pitch).floor() as usize).max(1);
-                            if !paper && cursor > 0.0 && rows_cap < 2 && lines.len() - idx > n {
+                            let rows_cap =
+                                (((cross_len - flow.cursor) / pitch).floor() as usize).max(1);
+                            if !paged.sheet
+                                && flow.cursor > 0.0
+                                && rows_cap < 2
+                                && lines.len() - idx > n
+                            {
                                 new_page!();
                                 continue;
                             }
@@ -19991,12 +19922,12 @@ fn layout_chapters_inner(
                             (1..=n).map(|col| idx + chunk.min(col * per_col)).collect()
                         };
                         let next_idx = ends.last().copied().unwrap_or(lines.len());
-                        let placed_from = PlacedFrom::now(&page);
-                        let start_cursor = cursor;
+                        let placed_from = PlacedFrom::now(&paged.page);
+                        let start_cursor = flow.cursor;
                         let mut col_height = 0.0f32;
                         let mut from = idx;
                         for (col, &until) in ends.iter().enumerate() {
-                            let mut cross = cursor;
+                            let mut cross = flow.cursor;
                             if from < until {
                                 cross += heights.get(from).map_or(0.0, |h| h.0);
                             }
@@ -20027,13 +19958,14 @@ fn layout_chapters_inner(
                                 if vertical {
                                     // Tier `col` from the top; columns
                                     // inside it run right to left.
-                                    let x_center = geo.width - geo.right - cross - advance / 2.0;
-                                    let tier_top = geo.top
+                                    let x_center =
+                                        paged.geo.width - paged.geo.right - cross - advance / 2.0;
+                                    let tier_top = paged.geo.top
                                         + hanging
                                         + float_off
                                         + col as f32 * (col_len + gap + hanging + trailing);
                                     emit_column(
-                                        &mut page,
+                                        &mut paged.page,
                                         line,
                                         x_center,
                                         tier_top,
@@ -20042,10 +19974,10 @@ fn layout_chapters_inner(
                                     );
                                 } else {
                                     emit_row(
-                                        &mut page,
+                                        &mut paged.page,
                                         line,
-                                        geo.top + cross,
-                                        geo.left
+                                        paged.geo.top + cross,
+                                        paged.geo.left
                                             + hanging
                                             + float_off
                                             + col as f32 * (col_len + gap + hanging + trailing),
@@ -20061,7 +19993,7 @@ fn layout_chapters_inner(
                                 Some(last) if from < until => measured[last].overflow().1,
                                 _ => 0.0,
                             };
-                            col_height = col_height.max(cross - cursor + tail);
+                            col_height = col_height.max(cross - flow.cursor + tail);
                             from = until;
                         }
                         // `column-rule`: a line in each gutter.
@@ -20070,8 +20002,11 @@ fn layout_chapters_inner(
                             for col in 1..n {
                                 let (x, y, w, h) = if vertical {
                                     (
-                                        geo.width - geo.right - cursor - col_height,
-                                        geo.top + col as f32 * (col_len + gap)
+                                        paged.geo.width
+                                            - paged.geo.right
+                                            - flow.cursor
+                                            - col_height,
+                                        paged.geo.top + col as f32 * (col_len + gap)
                                             - gap / 2.0
                                             - rule_w / 2.0,
                                         col_height,
@@ -20079,11 +20014,11 @@ fn layout_chapters_inner(
                                     )
                                 } else {
                                     (
-                                        geo.left
+                                        paged.geo.left
                                             + col as f32 * (col_len + gap + hanging + trailing)
                                             - gap / 2.0
                                             - rule_w / 2.0,
-                                        geo.top + start_cursor,
+                                        paged.geo.top + start_cursor,
                                         rule_w,
                                         col_height,
                                     )
@@ -20105,11 +20040,11 @@ fn layout_chapters_inner(
                                     if let DisplayItem::Rect(rect) = &mut rule {
                                         rect.mark = RectMark::Glyph([0.0; 3]);
                                     }
-                                    page.items.push(rule);
+                                    paged.page.items.push(rule);
                                 }
                             }
                         }
-                        cursor += col_height;
+                        flow.cursor += col_height;
                         idx = next_idx;
                         // Block box behind this page's column group.
                         if background.is_some()
@@ -20118,23 +20053,22 @@ fn layout_chapters_inner(
                         {
                             let (x0, y0, x1, y1) = if vertical {
                                 (
-                                    geo.width - geo.right - cursor,
-                                    geo.top,
-                                    geo.width - geo.right - start_cursor,
-                                    geo.top + text_h,
+                                    paged.geo.width - paged.geo.right - flow.cursor,
+                                    paged.geo.top,
+                                    paged.geo.width - paged.geo.right - start_cursor,
+                                    paged.geo.top + paged.text_h,
                                 )
                             } else {
                                 (
-                                    geo.left,
-                                    geo.top + start_cursor,
-                                    geo.left + text_w,
-                                    geo.top + cursor,
+                                    paged.geo.left,
+                                    paged.geo.top + start_cursor,
+                                    paged.geo.left + paged.text_w,
+                                    paged.geo.top + flow.cursor,
                                 )
                             };
                             let mut rects: Vec<DisplayItem> = Vec::new();
                             if let Some(st) = style_ref {
-                                let (bg, border_img, mask_img) =
-                                    box_images(st, book, &mut bg_cache);
+                                let (bg, border_img, mask_img) = box_images(st, book, bg_cache);
                                 rects = paint_box(
                                     st,
                                     x0,
@@ -20157,17 +20091,17 @@ fn layout_chapters_inner(
                                 }
                             }
                             let count = rects.len();
-                            insert_behind(&mut page, placed_from, rects);
+                            insert_behind(&mut paged.page, placed_from, rects);
                             if let Some(st) = style_ref {
                                 apply_block_paint(
-                                    &mut page.items[placed_from.items + count..],
+                                    &mut paged.page.items[placed_from.items + count..],
                                     st,
                                     x0,
                                     y0,
                                     x1 - x0,
                                     y1 - y0,
                                 );
-                                stack_links(&mut page.links[placed_from.links..], st.z_index);
+                                stack_links(&mut paged.page.links[placed_from.links..], st.z_index);
                             }
                         }
                         if idx < lines.len() {
@@ -20194,13 +20128,15 @@ fn layout_chapters_inner(
                         || style_ref.is_some_and(style_has_box);
                     let mut frags: Vec<Frag> = Vec::new();
                     let mut frag: Option<Frag> = None;
-                    let full_len = (if vertical { text_h } else { text_w }) - pad_is - pad_ie;
+                    let full_len =
+                        (if vertical { paged.text_h } else { paged.text_w }) - pad_is - pad_ie;
                     let mut breaker = LineBreaker::with_style(items, *align, break_style, strut);
                     breaker.shared = Some(run.shared);
                     let mut first_line_pending = first_line.is_some();
                     // float の箱を置く。後ろの箱の 1 行目と同じページに置くので、入らなければ、
                     // 両方を次のページの頭へ送る。
-                    if let Some(active) = text_float
+                    if let Some(active) = flow
+                        .text_float
                         .as_mut()
                         .filter(|a| beside_active && a.pending.is_some())
                     {
@@ -20221,38 +20157,41 @@ fn layout_chapters_inner(
                                 .next_line(probe_len)
                                 .map_or(0.0, |l| line_advance(&l, strut))
                         };
-                        let cross_len = flow_cross!();
+                        let cross_len = paged.flow_cross(vertical);
                         let need = (fpad + active.span as f32 * pitch).max(pad_cs + first_advance);
-                        if cursor > 0.0 && cursor + need > cross_len + 0.5 {
+                        if flow.cursor > 0.0 && flow.cursor + need > cross_len + 0.5 {
                             new_page!();
                         }
-                        let fcur = cursor + fpad;
+                        let fcur = flow.cursor + fpad;
                         let x = if !vertical && active.side == Float::Right {
-                            geo.width - geo.right - active.width
+                            paged.geo.width - paged.geo.right - active.width
                         } else {
-                            geo.left
+                            paged.geo.left
                         };
                         let mut acc = 0.0f32;
                         for part in &parts {
-                            let placed_from = PlacedFrom::now(&page);
+                            let placed_from = PlacedFrom::now(&paged.page);
                             let part_start = acc;
                             for (line, advance, fit) in &part.lines {
                                 if vertical {
-                                    let x_center =
-                                        geo.width - geo.right - fcur - acc - advance / 2.0;
+                                    let x_center = paged.geo.width
+                                        - paged.geo.right
+                                        - fcur
+                                        - acc
+                                        - advance / 2.0;
                                     emit_column(
-                                        &mut page,
+                                        &mut paged.page,
                                         line,
                                         x_center,
-                                        geo.top,
+                                        paged.geo.top,
                                         *advance,
                                         active.width,
                                     );
                                 } else {
                                     emit_row(
-                                        &mut page,
+                                        &mut paged.page,
                                         line,
-                                        geo.top + fcur + acc,
+                                        paged.geo.top + fcur + acc,
                                         x,
                                         *advance,
                                         *fit,
@@ -20269,17 +20208,17 @@ fn layout_chapters_inner(
                             {
                                 let (x0, y0, x1, y1) = if vertical {
                                     (
-                                        geo.width - geo.right - fcur - acc,
-                                        geo.top,
-                                        geo.width - geo.right - fcur - part_start,
-                                        geo.top + active.width,
+                                        paged.geo.width - paged.geo.right - fcur - acc,
+                                        paged.geo.top,
+                                        paged.geo.width - paged.geo.right - fcur - part_start,
+                                        paged.geo.top + active.width,
                                     )
                                 } else {
                                     (
                                         x,
-                                        geo.top + fcur + part_start,
+                                        paged.geo.top + fcur + part_start,
                                         x + active.width,
-                                        geo.top + fcur + acc,
+                                        paged.geo.top + fcur + acc,
                                     )
                                 };
                                 let rects = block_box_items(
@@ -20288,35 +20227,38 @@ fn layout_chapters_inner(
                                     part.border,
                                     (x0, y0, x1, y1),
                                     book,
-                                    &mut bg_cache,
+                                    bg_cache,
                                 );
                                 let count = rects.len();
-                                insert_behind(&mut page, placed_from, rects);
+                                insert_behind(&mut paged.page, placed_from, rects);
                                 if let Some(st) = style {
                                     apply_block_paint(
-                                        &mut page.items[placed_from.items + count..],
+                                        &mut paged.page.items[placed_from.items + count..],
                                         st,
                                         x0,
                                         y0,
                                         x1 - x0,
                                         y1 - y0,
                                     );
-                                    stack_links(&mut page.links[placed_from.links..], st.z_index);
+                                    stack_links(
+                                        &mut paged.page.links[placed_from.links..],
+                                        st.z_index,
+                                    );
                                 }
                             }
                         }
-                        active.page_idx = pages.len();
+                        active.page_idx = paged.pages.len();
                         active.bottom = fcur + active.span as f32 * pitch;
-                        cursor += fpad;
+                        flow.cursor += fpad;
                     }
                     // Cross-start padding inside the box.
-                    let frag_start_cursor = cursor;
-                    cursor += pad_cs;
+                    let frag_start_cursor = flow.cursor;
+                    flow.cursor += pad_cs;
                     // ページを分けない式の組の途中の行。
                     let mut held_group = false;
                     let mut placed = 0usize;
                     loop {
-                        floats.retain(|f| f.end > cursor + FLOAT_EPS);
+                        flow.floats.retain(|f| f.end > flow.cursor + FLOAT_EPS);
                         // 上端が `at` にある行の、長さと行頭の位置。
                         let room = |floats: &[FloatState], at: f32| {
                             let insets = (inset_start, inset_end);
@@ -20330,24 +20272,24 @@ fn layout_chapters_inner(
                             );
                             (len, off + pad_is)
                         };
-                        let (max_len, offset) = room(&floats, cursor);
+                        let (max_len, offset) = room(&flow.floats, flow.cursor);
                         breaker.full_len = Some(
                             (full_len - hanging - trailing - inset_start - inset_end).max(10.0),
                         );
                         // 紙の版面は 1 枚なので、紙の長さを超えた後の行は作らない。
-                        if paper && cursor >= paper_len!() + margin {
+                        if paged.sheet && flow.cursor >= paged.paper_len(vertical) + paged.margin {
                             break;
                         }
                         // float の横で分けた行が次のページに回るときは、そのページの長さで
                         // 分け直す。
-                        let before_line = (!floats.is_empty()).then(|| breaker.clone());
+                        let before_line = (!flow.floats.is_empty()).then(|| breaker.clone());
                         let Some(mut line) = breaker.next_line(max_len) else {
                             break;
                         };
                         #[cfg(test)]
                         FLOW_LINES.with(|w| w.set(w.get() + 1));
                         let line_len: f32 = line.items.iter().map(|i| i.advance()).sum();
-                        let cross_len = if vertical { text_w } else { text_h };
+                        let cross_len = if vertical { paged.text_w } else { paged.text_h };
                         let mut metrics = line_metrics(&line, strut);
                         metrics.fit(&mut line, cross_len);
                         let advance = metrics.advance;
@@ -20363,21 +20305,21 @@ fn layout_chapters_inner(
                                         .extra
                             }
                         };
-                        let cross_len = flow_cross!();
+                        let cross_len = paged.flow_cross(vertical);
                         // ページを分けない式は、続きの行まで入らなければ、ここから次のページへ
                         // 送る。1 ページより高いときは分ける。先を読むのは、組の最初の行で 1 回だけ。
                         // 紙の版面は 1 枚で送り先が無いので、先を読まない。
                         let alone = grown(&line, advance)
                             + over_tail
-                            + if at_head(&page) { over_head } else { 0.0 };
+                            + if at_head(&paged.page) { over_head } else { 0.0 };
                         let mut need = alone;
-                        if !paper && line.holds_next && !held_group && cursor > 0.0 {
+                        if !paged.sheet && line.holds_next && !held_group && flow.cursor > 0.0 {
                             let mut probe = breaker.clone();
                             let mut held = true;
                             // `need` は、ここまでの行の高さの和。次の行の上端はその下。
                             while held && need <= cross_len {
-                                let at = cursor + need;
-                                let Some(next) = probe.next_line(room(&floats, at).0) else {
+                                let at = flow.cursor + need;
+                                let Some(next) = probe.next_line(room(&flow.floats, at).0) else {
                                     break;
                                 };
                                 held = next.holds_next;
@@ -20388,18 +20330,19 @@ fn layout_chapters_inner(
                             }
                         }
                         held_group = line.holds_next;
-                        if !paper
-                            && cursor > 0.0
-                            && (cursor + need > cross_len + 0.5 || split_after == Some(placed))
+                        if !paged.sheet
+                            && flow.cursor > 0.0
+                            && (flow.cursor + need > cross_len + 0.5 || split_after == Some(placed))
                         {
                             if let Some(mut f) = frag.take() {
-                                f.end_cursor = cursor;
+                                f.end_cursor = flow.cursor;
                                 // The page being closed lands at the end
                                 // of `pages` after new_page pushes it. An
                                 // empty page is not pushed (it stays the
                                 // current page), so there is no index to
                                 // point at.
-                                f.page_idx = (!page.items.is_empty()).then_some(pages.len());
+                                f.page_idx =
+                                    (!paged.page.items.is_empty()).then_some(paged.pages.len());
                                 frags.push(f);
                             }
                             new_page!();
@@ -20412,21 +20355,21 @@ fn layout_chapters_inner(
                         if boxed && frag.is_none() {
                             frag = Some(Frag {
                                 page_idx: None,
-                                placed_from: PlacedFrom::now(&page),
+                                placed_from: PlacedFrom::now(&paged.page),
                                 start_cursor: if frags.is_empty() {
                                     frag_start_cursor
                                 } else {
-                                    cursor
+                                    flow.cursor
                                 },
-                                end_cursor: cursor,
+                                end_cursor: flow.cursor,
                                 max_len: 0.0,
                             });
                         }
                         if let Some(f) = &mut frag {
                             f.max_len = f.max_len.max(line_len);
                         }
-                        if at_head(&page) {
-                            cursor += over_head;
+                        if at_head(&paged.page) {
+                            flow.cursor += over_head;
                         }
                         let line = if style_ref
                             .is_some_and(|st| st.text_overflow == TextOverflow::Ellipsis)
@@ -20467,15 +20410,16 @@ fn layout_chapters_inner(
                         {
                             true => RowFit::default(),
                             false => {
-                                let next =
-                                    breaker.clone().next_line(room(&floats, cursor + advance).0);
+                                let next = breaker
+                                    .clone()
+                                    .next_line(room(&flow.floats, flow.cursor + advance).0);
                                 let next = next
                                     .as_ref()
                                     .filter(|next| !next.holds_next)
                                     .map(|next| (next, line_advance(next, strut)));
                                 let fit = formula_fit(&line, advance, room_below(&line, next));
                                 let fits = next.is_some_and(|(next, after)| {
-                                    cursor + advance + fit.extra + grown(next, after)
+                                    flow.cursor + advance + fit.extra + grown(next, after)
                                         <= cross_len + 0.5
                                 });
                                 let fit = match fits {
@@ -20485,36 +20429,37 @@ fn layout_chapters_inner(
                                 on_grid(fit, strut.snaps, pitch)
                             }
                         };
-                        let emit_start = page.items.len();
+                        let emit_start = paged.page.items.len();
                         if vertical {
-                            let x_center = geo.width - geo.right - cursor - advance / 2.0;
+                            let x_center =
+                                paged.geo.width - paged.geo.right - flow.cursor - advance / 2.0;
                             emit_column(
-                                &mut page,
+                                &mut paged.page,
                                 &line,
                                 x_center,
-                                geo.top + offset,
+                                paged.geo.top + offset,
                                 advance,
                                 max_len,
                             );
                         } else {
-                            let y_top = geo.top + cursor;
-                            let left = geo.left + offset;
-                            emit_row(&mut page, &line, y_top, left, advance, fit, max_len);
+                            let y_top = paged.geo.top + flow.cursor;
+                            let left = paged.geo.left + offset;
+                            emit_row(&mut paged.page, &line, y_top, left, advance, fit, max_len);
                         }
                         if first_line_pending && !std::mem::take(&mut breaker.skipped) {
                             first_line_pending = false;
                             if let Some(fl) = first_line.as_deref() {
-                                apply_first_line(&mut page.items[emit_start..], fl);
+                                apply_first_line(&mut paged.page.items[emit_start..], fl);
                             }
                         }
-                        cursor += advance + fit.extra;
+                        flow.cursor += advance + fit.extra;
                         // 最後の行の下へのはみ出し。`push_page` が帯の長さに数える。
-                        page.flow_used = page.flow_used.max(cursor + over_tail);
+                        paged.page.flow_used = paged.page.flow_used.max(flow.cursor + over_tail);
                         placed += 1;
                     }
-                    cursor += pad_ce;
+                    flow.cursor += pad_ce;
                     if let Some(mut f) = frag.take() {
-                        f.end_cursor = cursor;
+                        f.end_cursor = flow.cursor;
                         frags.push(f);
                     }
                     // Insert each fragment's background/border behind
@@ -20527,22 +20472,22 @@ fn layout_chapters_inner(
                         let _ = f.max_len;
                         let (x0, y0, x1, y1) = if vertical {
                             (
-                                geo.width - geo.right - f.end_cursor,
-                                geo.top + inset_start,
-                                geo.width - geo.right - f.start_cursor,
-                                geo.top + text_h - inset_end,
+                                paged.geo.width - paged.geo.right - f.end_cursor,
+                                paged.geo.top + inset_start,
+                                paged.geo.width - paged.geo.right - f.start_cursor,
+                                paged.geo.top + paged.text_h - inset_end,
                             )
                         } else {
                             (
-                                geo.left + inset_start,
-                                geo.top + f.start_cursor,
-                                geo.left + text_w - inset_end,
-                                geo.top + f.end_cursor,
+                                paged.geo.left + inset_start,
+                                paged.geo.top + f.start_cursor,
+                                paged.geo.left + paged.text_w - inset_end,
+                                paged.geo.top + f.end_cursor,
                             )
                         };
                         let mut rects: Vec<DisplayItem> = Vec::new();
                         if let Some(st) = style_ref {
-                            let (bg, border_img, mask_img) = box_images(st, book, &mut bg_cache);
+                            let (bg, border_img, mask_img) = box_images(st, book, bg_cache);
                             rects = paint_box(
                                 st,
                                 x0,
@@ -20564,9 +20509,9 @@ fn layout_chapters_inner(
                                 rects.extend(border_items(x0, y0, x1 - x0, y1 - y0, border));
                             }
                         }
-                        let target = match f.page_idx.and_then(|i| pages.get_mut(i)) {
+                        let target = match f.page_idx.and_then(|i| paged.pages.get_mut(i)) {
                             Some(p) => p,
-                            None => &mut page,
+                            None => &mut paged.page,
                         };
                         let from = PlacedFrom {
                             items: f.placed_from.items.min(target.items.len()),
@@ -20595,22 +20540,24 @@ fn layout_chapters_inner(
                     }
                 }
                 if *block_after > 0.0 {
-                    cursor += block_after;
-                    collapsing = (cursor, *block_after);
+                    flow.cursor += block_after;
+                    flow.collapsing = (flow.cursor, *block_after);
                 }
                 // 後ろの箱が float より短いとき、後の流れは float の下から始まる。
                 if beside_active {
-                    let last = !segments.get(seg_idx).is_some_and(|seg| {
+                    let last = !segments.get(flow.seg_idx).is_some_and(|seg| {
                         matches!(seg, Segment::Text { mark, .. }
                         if SegmentMark::text_float(mark).is_some_and(|t| {
                             Some(t.group) == beside_group && t.role == TextFloatRole::Beside
                         }))
                     });
                     if last {
-                        if let Some(a) = text_float.take() {
-                            if a.pending.is_none() && pages.len() == a.page_idx && cursor < a.bottom
+                        if let Some(a) = flow.text_float.take() {
+                            if a.pending.is_none()
+                                && paged.pages.len() == a.page_idx
+                                && flow.cursor < a.bottom
                             {
-                                cursor = a.bottom;
+                                flow.cursor = a.bottom;
                             }
                         }
                     }
@@ -20631,8 +20578,8 @@ fn layout_chapters_inner(
                 style: img_style,
                 ..
             } => {
-                if page.items.is_empty() {
-                    page.chapter_index = *chapter;
+                if paged.page.items.is_empty() {
+                    paged.page.chapter_index = *chapter;
                 }
                 let ImageFit {
                     w,
@@ -20647,28 +20594,28 @@ fn layout_chapters_inner(
                     img_style.as_deref(),
                     *object_fit,
                     *object_position,
-                    text_w,
-                    text_h,
+                    paged.text_w,
+                    paged.text_h,
                 );
                 let gap = settings.font_size * 0.5;
                 let floated = *float != Float::None
                     && if vertical {
-                        h < text_h * 0.8
+                        h < paged.text_h * 0.8
                     } else {
-                        w < text_w * 0.8
+                        w < paged.text_w * 0.8
                     };
                 // 浮かせていない画像は、行内なら継いだ `text-align` で、塊なら `margin` の `auto` で
                 // 寄せる。
                 let shift = match img_style.as_deref() {
                     Some(s) if !floated => {
                         let spare = if vertical {
-                            text_h - h - 2.0 * fit_dy
+                            paged.text_h - h - 2.0 * fit_dy
                         } else {
-                            text_w - w - 2.0 * fit_dx
+                            paged.text_w - w - 2.0 * fit_dx
                         }
                         .max(0.0);
                         if s.display == Display::Block {
-                            let length = if vertical { text_h } else { text_w };
+                            let length = if vertical { paged.text_h } else { paged.text_w };
                             block_image_shift(s, vertical, length, spare)
                         } else {
                             match s.text_align {
@@ -20681,27 +20628,27 @@ fn layout_chapters_inner(
                     _ => 0.0,
                 };
                 if vertical {
-                    let span = ((w / pitch).ceil() as usize).clamp(1, lines_per_page);
+                    let span = ((w / pitch).ceil() as usize).clamp(1, flow.lines_per_page);
                     // Queue after floats already covering future
                     // columns so images do not overlap each other.
-                    let mut start = cursor;
+                    let mut start = flow.cursor;
                     if floated {
-                        for f in &floats {
+                        for f in &flow.floats {
                             start = start.max(f.end);
                         }
                     }
                     let extent = span as f32 * pitch;
-                    if cursor > 0.0 && start + extent > flow_cross!() + 0.5 {
+                    if flow.cursor > 0.0 && start + extent > paged.flow_cross(vertical) + 0.5 {
                         new_page!();
-                        start = cursor;
+                        start = flow.cursor;
                     }
-                    let x_right = geo.width - geo.right - start;
-                    image_marks.push((pages.len(), *char_offset));
-                    page.items.extend(image_item(
+                    let x_right = paged.geo.width - paged.geo.right - start;
+                    paged.image_marks.push((paged.pages.len(), *char_offset));
+                    paged.page.items.extend(image_item(
                         img,
                         Rect {
                             x: x_right - w + fit_dx,
-                            y: geo.top + fit_dy + shift,
+                            y: paged.geo.top + fit_dy + shift,
                             width: w,
                             height: h,
                         },
@@ -20714,44 +20661,44 @@ fn layout_chapters_inner(
                     if floated {
                         // Text flows below the image in the columns
                         // the image overlaps.
-                        floats.push(FloatState {
+                        flow.floats.push(FloatState {
                             start,
                             end: start + extent,
                             offset: h + gap,
                             side: *float,
                         });
                     } else {
-                        floats.clear();
-                        cursor += if paper { w } else { extent };
+                        flow.floats.clear();
+                        flow.cursor += if paged.sheet { w } else { extent };
                     }
                 } else {
-                    let span = ((h / pitch).ceil() as usize).clamp(1, lines_per_page);
+                    let span = ((h / pitch).ceil() as usize).clamp(1, flow.lines_per_page);
                     // Same-side floats queue below earlier ones; an
                     // opposite-side float shares the current rows.
-                    let mut start = cursor;
+                    let mut start = flow.cursor;
                     if floated {
-                        for f in &floats {
+                        for f in &flow.floats {
                             if f.side == *float {
                                 start = start.max(f.end);
                             }
                         }
                     }
                     let extent = span as f32 * pitch;
-                    if cursor > 0.0 && start + extent > flow_cross!() + 0.5 {
+                    if flow.cursor > 0.0 && start + extent > paged.flow_cross(vertical) + 0.5 {
                         new_page!();
-                        start = cursor;
+                        start = flow.cursor;
                     }
                     let x = if *float == Float::Right {
-                        geo.width - geo.right - w
+                        paged.geo.width - paged.geo.right - w
                     } else {
-                        geo.left + shift
+                        paged.geo.left + shift
                     };
-                    image_marks.push((pages.len(), *char_offset));
-                    page.items.extend(image_item(
+                    paged.image_marks.push((paged.pages.len(), *char_offset));
+                    paged.page.items.extend(image_item(
                         img,
                         Rect {
                             x: x + fit_dx,
-                            y: geo.top + start + fit_dy,
+                            y: paged.geo.top + start + fit_dy,
                             width: w,
                             height: h,
                         },
@@ -20762,111 +20709,441 @@ fn layout_chapters_inner(
                         img_style.as_deref(),
                     ));
                     if floated {
-                        floats.push(FloatState {
+                        flow.floats.push(FloatState {
                             start,
                             end: start + extent,
                             offset: w + gap,
                             side: *float,
                         });
                     } else {
-                        floats.clear();
-                        cursor += if paper { h } else { extent };
+                        flow.floats.clear();
+                        flow.cursor += if paged.sheet { h } else { extent };
                     }
                 }
             }
         }
     }
+    paged.pages.len() > finished
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_chapters_inner(
+    fs: &mut FontSystem,
+    book: &Book,
+    run: LayoutRun,
+    font_aliases: &FontTable,
+    range: &[ChapterText],
+    css: &Arc<StyleSheet>,
+    mut vertical: bool,
+    latin: bool,
+) -> Vec<Page> {
+    let settings = run.settings;
+    let on_sheet = run.shared.paper;
+    let (screen_width, screen_height) = run
+        .shared
+        .viewport
+        .unwrap_or((run.geometry.width, run.geometry.height));
+    // 紙の版面の `body` の余白。章を読んでから決める。
+    let mut margin = 0.0f32;
+    let resolve_ctx = ResolveContext {
+        root_font_size: settings.font_size,
+        rem_font_size: settings.font_size,
+        page_width: screen_width,
+        page_height: screen_height,
+        font_size_cap: run.font_size_cap,
+        line_height: if vertical { 1.9 } else { 1.8 },
+        root_line_height: if vertical { 1.9 } else { 1.8 },
+        abs_scale: settings.font_size / 16.0,
+        color_scheme: settings.color_scheme,
+        match_work: Some(&run.state.match_work_left),
+        media_answers: Some(&run.state.media_answers),
+        forced_vertical: (vertical != book.is_vertical()).then_some(vertical),
+        setting_vertical: settings.writing_mode.map(|_| vertical),
+        unmarked_vertical: book.is_vertical()
+            && (vertical == book.is_vertical()
+                || !crate::direction::declares_vertical(book.book_css())),
+        turned: false,
+    };
+    let body_path = [ElemRef::new("html"), ElemRef::bare("body")];
+    let body_style = css.resolve_path_refs(&[&body_path[0], &body_path[1]], &resolve_ctx);
+    let pitch = settings
+        .line_pitch
+        .unwrap_or_else(|| {
+            let normal = match (on_sheet, vertical) {
+                (true, _) => NORMAL_LINE_HEIGHT,
+                (false, true) => 1.9,
+                (false, false) => 1.8,
+            };
+            let ratio = body_style
+                .line_height
+                .map_or(normal, |lh| lh.used_ratio(body_style.font_size));
+            body_style.font_size * ratio
+        })
+        .clamp(1.0, run.font_size_cap);
+    // 要素の `line-height` に掛ける比。0 は読まない。
+    let height_scale = match (settings.line_pitch, settings.line_pitch_mode) {
+        (None, _) => 1.0,
+        (Some(_), LinePitchMode::Override) => 0.0,
+        (Some(_), LinePitchMode::Base) => {
+            // `body { font-size: 0 }` は空きを消すための指定で、下限の 1px になる。行の高さの
+            // 基準にすると指定のある行が何十倍にもなるので、本文の字の大きさを基準にする。
+            let font = if body_style.font_size > 1.0 {
+                body_style.font_size
+            } else {
+                settings.font_size
+            };
+            let base = body_style
+                .line_height
+                .map_or(if vertical { 1.9 } else { 1.8 }, |lh| lh.used_ratio(font));
+            pitch / (font * base)
+        }
+    };
+    let notes_scale =
+        f32::from(settings.line_pitch.is_some() && settings.line_pitch_mode == LinePitchMode::Base);
+    let mut frames = PageFrames {
+        rules: run.shared.reads_page_selectors().then(|| {
+            (
+                MarginBase::new(settings, vertical),
+                Arc::clone(css),
+                ResolveContext {
+                    match_work: None,
+                    media_answers: None,
+                    ..page_rule_context(settings, run.shared, run.state)
+                },
+            )
+        }),
+        fallback: run.geometry,
+        vertical,
+        first_side: settings
+            .first_page_side
+            .filter(|_| run.shared.reads_page_selectors()),
+        starts_document: range.first().is_some_and(|chapter| chapter.starts_document),
+        names: PageNames::default(),
+        cache: HashMap::new(),
+    };
+    let rtl = crate::contents::effective_page_progression(book, settings.writing_mode).is_rtl();
+
+    // 字形を増やす余地は、組む章の大きさに比例させる。章の結果は、章の中身と設定と字体だけで決まる。
+    let chapter_chars: usize = range
+        .iter()
+        .map(|c| text_chars(c.xhtml))
+        .fold(0, usize::saturating_add);
+    // 漢字の代わりの字体は、本の言語、設定の既定の言語、OS の言語の順で決める。
+    let han = book.han_form().or_else(|| settings.default_han());
+    let mut shaper = Shaper::new(fs)
+        .with_item_limit(run.shared.limits.items)
+        .with_run_shared(run.shared)
+        .with_own_fonts(font_aliases)
+        .with_han(han)
+        .with_word_lang(book.word_lang().or_else(|| settings.default_word_lang()))
+        .with_generic_families(&settings.generic_families)
+        .with_body_family(&settings.font_family)
+        .with_latin_family(settings.latin_font_family.as_deref())
+        .with_latin(latin)
+        .with_chapter_chars(chapter_chars);
+    let mut image_cache = ImageCache::new(&run.state.reads, run.shared);
+    let mut bg_cache = ImageCache::new(&run.state.reads, run.shared);
+    let mut svg_fonts: SvgFontCache = None;
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut flow_marks = Vec::new();
+    // 組版する章のアンカーはブロック解析と同時に得ておき、章内リンクの解決で再利用する。
+    let mut anchors_cache: HashMap<usize, Anchors> = HashMap::new();
+    // 章ごとのページの地の色。
+    let mut roots = None;
+    let mut grounds: HashMap<usize, Option<Color>> = HashMap::new();
+    // `html`・`body` の背景の画像とグラデーション。紙いっぱいに描く。
+    let mut paper_picture: Option<ComputedStyle> = None;
+    for (n, chapter) in range.iter().enumerate() {
+        if run.shared.cancelled() {
+            break;
+        }
+        let i = chapter.index;
+        if n > 0 {
+            segments.push(Segment::PageBreak(None, Some(0)));
+        }
+        let chapter_sheet = chapter
+            .css
+            .map(|own| run.shared.sheet(book, Source::Chapter(own), settings));
+        let active_sheet = chapter_sheet.as_deref().unwrap_or(css);
+        if active_sheet.left_out() {
+            run.state.rules_left_out.set(true);
+        }
+        for (name, url) in &active_sheet.data_urls {
+            book.data_images.add_named(name, url);
+        }
+        if run.shared.cancelled() {
+            break;
+        }
+        debug_rss("before parse_blocks");
+        let mut relations = active_sheet.selector_relations();
+        relations.prev_siblings |= list_numbers::needs_siblings(chapter.xhtml);
+        let (blocks, elems, chapter_anchors) = crate::html::parse_blocks_for_screen(
+            chapter.xhtml,
+            chapter.href,
+            relations,
+            Some(crate::html::MediaTarget {
+                width: resolve_ctx.page_width,
+                height: resolve_ctx.page_height,
+                color_scheme: resolve_ctx.color_scheme,
+            }),
+            active_sheet.has_pseudo("before") || active_sheet.has_pseudo("after"),
+        );
+        anchors_cache.insert(i, Arc::new(chapter_anchors));
+        debug_rss("blocks parsed");
+        // 紙の版面の `body` の余白は、章が読むシートと、章の実際の `html`・`body` で決める。
+        if on_sheet {
+            // 段落が 1 つも無いページでも、`html` と `body` の行はある。
+            if let Some(body) = elems.last_with_tag("body") {
+                let chain = elems.chain(body).refs();
+                paper_picture = (1..=chain.len().min(2)).find_map(|depth| {
+                    let st = active_sheet.resolve_path_refs(&chain[..depth], &resolve_ctx);
+                    (st.background_image.is_some() || st.background_gradient.is_some()).then(|| {
+                        ComputedStyle {
+                            background_image: st.background_image.clone(),
+                            background_gradient: st.background_gradient.clone(),
+                            background_size: st.background_size,
+                            background_position: st.background_position,
+                            background_repeat: st.background_repeat,
+                            ..ComputedStyle::default()
+                        }
+                    })
+                });
+                // `body` の余白は、流れの版面だけを内へ寄せる。位置指定の箱は紙を基準に置く。
+                // 4 辺がそろわない余白は扱わない。
+                let body =
+                    active_sheet.resolve_path_refs(&chain[..chain.len().min(2)], &resolve_ctx);
+                // ページの向きも、ブラウザと同じく本の綴じ方向でなく `html`・`body` の指定で決める。
+                vertical = body
+                    .writing_mode
+                    .is_some_and(ElementWritingMode::is_vertical);
+                frames.vertical = vertical;
+                margin = even_margin(&body).map_or(0.0, |side| {
+                    side.clamp(0.0, settings.page_width.min(settings.page_height) / 4.0)
+                });
+                frames.fallback = PageGeometry {
+                    width: settings.page_width,
+                    height: settings.page_height,
+                    top: margin,
+                    right: margin,
+                    bottom: margin,
+                    left: margin,
+                };
+            }
+        }
+        if run.shared.cancelled() {
+            break;
+        }
+        grounds.insert(i, page_ground(&blocks, &elems, active_sheet, &resolve_ctx));
+        if on_sheet {
+            roots = sheet_roots(&blocks, &elems, active_sheet, &resolve_ctx);
+        }
+        let (first_mark, offset) = (flow_marks.len(), segments.len());
+        segments.extend(chapter_segments(
+            &mut shaper,
+            i,
+            blocks,
+            &elems,
+            book,
+            run,
+            active_sheet,
+            &resolve_ctx,
+            font_aliases,
+            vertical,
+            &mut image_cache,
+            &mut svg_fonts,
+            &mut frames,
+            pitch,
+            height_scale,
+            &mut flow_marks,
+        ));
+        for mark in &mut flow_marks[first_mark..] {
+            mark.0 += offset;
+        }
+    }
+
+    // 取り消されたら、後始末をせずに返す（途中の結果は呼んだ側が捨てる）。
+    if run.shared.cancelled() {
+        return Vec::new();
+    }
+    debug_rss("segments built");
+    // 段組みの区間が 1 つも無ければ、まとめ直さない（区間の列をもう 1 つ作らない）。
+    let segments = if segments.iter().any(|segment| {
+        matches!(
+            segment,
+            Segment::Text {
+                columns: Some(_),
+                ..
+            }
+        )
+    }) {
+        merge_multicol_segments(segments, &mut flow_marks)
+    } else {
+        segments
+    };
+    debug_rss("segments merged");
+
+    let geo = frames.section(run.state, 0);
+    let mut paged = Paper {
+        sheet: on_sheet,
+        pages: Vec::new(),
+        page: Page {
+            width: settings.page_width,
+            height: settings.page_height,
+            content: geo.content_rect(),
+            items: Vec::new(),
+            links: Vec::new(),
+            lines: Vec::new(),
+            ligatures: None,
+            spread_pages: Vec::new(),
+            chapter_index: range.first().map_or(0, |chapter| chapter.index),
+            char_start: CharOffset::new(0),
+            char_end: CharOffset::new(0),
+            vertical,
+            lines_reversed: false,
+            inline_reversed: false,
+            // 章ごとの地の色は、組み終わりに入れる。
+            background: settings.background_color,
+            lease: None,
+            user_fonts: None,
+            flow_used: 0.0,
+        },
+        page_name: 0,
+        page_names: Vec::new(),
+        blank_pages: Vec::new(),
+        image_marks: Vec::new(),
+        frames,
+        geo,
+        text_w: geo.content_width(),
+        text_h: geo.content_height(),
+        counted_pages: 0,
+        finished_items: 0,
+        page_ceiling: run.shared.limits.pages,
+        item_ceiling: run.shared.limits.items,
+        placed_boxes: Vec::new(),
+        sheet_boxes: 0,
+        margin,
+    };
+    if let Some(style) = &paper_picture {
+        let rect = (0.0, 0.0, settings.page_width, settings.page_height);
+        paged.page.items.extend(block_box_items(
+            Some(style),
+            None,
+            None,
+            rect,
+            book,
+            &mut bg_cache,
+        ));
+        for item in &mut paged.page.items {
+            *item.z_index_mut() = i32::MIN / 2 + 1;
+        }
+    }
+    let mut flow = Flow {
+        cursor: 0.0,
+        lines_per_page: 0,
+        collapsing: (0.0, margin),
+        floats: Vec::new(),
+        text_float: None,
+        rejected_text_float: None,
+        seg_idx: 0,
+        released_segments: 0,
+        flowing_until: 0,
+        kept_measures: HashMap::new(),
+        flow_marks,
+        next_mark: 0,
+        starts: FlowStarts::new(),
+        open: [OpenBox { vertical }],
+        pitch,
+    };
+    let first_only = run.shared.first_page_only;
+    paged.fit_page(run.state, &mut flow.lines_per_page, vertical, pitch);
+
+    let mut state = FlowState {
+        sink: Sink::Paper(Box::new(paged)),
+        flow,
+        segments,
+        height_scale,
+        notes_scale,
+        rtl,
+        first_only,
+    };
+    while advance(&mut state, book, run, &mut bg_cache) {}
+    let FlowState {
+        sink,
+        flow,
+        segments,
+        ..
+    } = state;
+    let Some(mut paged) = sink.into_paper() else {
+        return Vec::new();
+    };
     // 紙の版面は 1 ページだけ。
-    if pages.is_empty() {
-        stack_boxes(&mut page, &placed_boxes);
+    if paged.pages.is_empty() {
+        stack_boxes(&mut paged.page, &paged.placed_boxes);
     }
     // 項目の上限で止まったときは上で控えてある。ここで残りの区間が余っているのは、
     // ページ数の上限でループを抜けたとき。
-    if seg_idx < segments.len() && !first_only {
-        run.state.note_cut(LayoutCeiling::Pages(page_ceiling));
+    if flow.seg_idx < segments.len() && !first_only {
+        run.state.note_cut(LayoutCeiling::Pages(paged.page_ceiling));
     }
-    if !page.items.is_empty() || pages.is_empty() {
+    if !paged.page.items.is_empty() || paged.pages.is_empty() {
         // 章の最後のページの帯の長さは、読む側が決める。
-        page.flow_used = 0.0;
-        pages.push(page);
+        paged.page.flow_used = 0.0;
+        paged.pages.push(paged.page);
     }
-    drop_paint_marks(&mut pages);
+    drop_paint_marks(&mut paged.pages);
     // 章の終わりの空きページは、後に続くものが無いので残さない。
-    while pages.len() > 1 && blank_pages.last() == Some(&(pages.len() - 1)) {
-        pages.pop();
-        blank_pages.pop();
+    while paged.pages.len() > 1 && paged.blank_pages.last() == Some(&(paged.pages.len() - 1)) {
+        paged.pages.pop();
+        paged.blank_pages.pop();
     }
     // 表や位置指定の中の改ページと、最後のページの分も、上限を超えないようにする。
-    keep_within_ceilings(&mut pages, page_ceiling, item_ceiling, run.state);
-    for (at, _) in &mut page_names {
-        *at = (*at).min(pages.len());
+    keep_within_ceilings(
+        &mut paged.pages,
+        paged.page_ceiling,
+        paged.item_ceiling,
+        run.state,
+    );
+    for (at, _) in &mut paged.page_names {
+        *at = (*at).min(paged.pages.len());
     }
 
     // Page char ranges from glyph offsets. A page with no text gets an empty
     // range: at its first block image when it has one, else where the
     // previous page of the chapter ended (0 for the chapter's first page).
     let mut previous_end: Option<(usize, usize)> = None;
-    for (index, page) in pages.iter_mut().enumerate() {
-        let mut range: Option<(usize, usize)> = None;
-        for item in &page.items {
-            if let DisplayItem::Glyph(g) = item {
-                if g.annotation() {
-                    continue;
-                }
-                let end = g.char_offset as usize + g.char_len as usize;
-                range = Some(match range {
-                    None => (g.char_offset as usize, end),
-                    Some((lo, hi)) => (lo.min(g.char_offset as usize), hi.max(end)),
-                });
-            }
-        }
-        let after = match previous_end {
-            Some((chapter, end)) if chapter == page.chapter_index => end,
-            _ => 0,
-        };
-        let (lo, hi) = range.unwrap_or_else(|| {
-            let at = image_marks
-                .iter()
-                .filter(|(page_index, _)| *page_index == index)
-                .map(|(_, offset)| *offset)
-                .min()
-                .map_or(after, |offset| offset.max(after));
-            (at, at)
-        });
-        page.char_start = CharOffset::new(lo);
-        page.char_end = CharOffset::new(hi);
-        page.clamp_line_ranges(run.shared.joins_pages());
-        previous_end = Some((page.chapter_index, hi));
+    for (index, page) in paged.pages.iter_mut().enumerate() {
+        set_char_range(
+            page,
+            index,
+            &mut previous_end,
+            &paged.image_marks,
+            run.shared.joins_pages(),
+        );
     }
     // 空きページは位置から引くページにしないので、次のページの始まりの位置を持たせる。
-    for &index in blank_pages.iter().rev() {
-        if let Some(at) = pages.get(index + 1).map(|next| next.char_start) {
-            pages[index].char_start = at;
-            pages[index].char_end = at;
-            pages[index].clamp_line_ranges(run.shared.joins_pages());
+    for &index in paged.blank_pages.iter().rev() {
+        if let Some(at) = paged.pages.get(index + 1).map(|next| next.char_start) {
+            paged.pages[index].char_start = at;
+            paged.pages[index].char_end = at;
+            paged.pages[index].clamp_line_ranges(run.shared.joins_pages());
         }
     }
 
     // ページごとの余白の位置へ、表示項目と本文の区画を動かす。
-    let mut own_frames = Vec::with_capacity(pages.len());
-    let (mut name, mut changes) = (0u16, page_names.iter().peekable());
-    for (index, page) in pages.iter_mut().enumerate() {
+    let mut own_frames = Vec::with_capacity(paged.pages.len());
+    let (mut name, mut changes) = (0u16, paged.page_names.iter().peekable());
+    for (index, page) in paged.pages.iter_mut().enumerate() {
         while let Some(&(_, next)) = changes.next_if(|(at, _)| *at <= index) {
             name = next;
         }
-        let section = frames.section(name);
-        let own = frames.page(name, index);
-        let dx = if vertical {
-            section.right - own.right
-        } else {
-            own.left - section.left
-        };
-        let dy = own.top - section.top;
-        if dx != 0.0 || dy != 0.0 {
-            page.translate(dx, dy);
-        }
-        page.content = own.content_rect();
-        own_frames.push(own);
+        own_frames.push(move_to_own_margins(
+            page,
+            index,
+            name,
+            &mut paged.frames,
+            run.state,
+            vertical,
+        ));
     }
 
     // `@page` margin boxes (running heads / page numbers).
@@ -20878,64 +21155,34 @@ fn layout_chapters_inner(
             .flat_map(|r| r.margin_boxes.clone())
             .collect();
         if !boxes.is_empty() {
-            let pages_len_hint = pages.len() as i64;
+            let pages_len_hint = paged.pages.len() as i64;
             let body_run = RunStyle::from_computed(&body_style, settings, font_aliases);
             // 欄外の字も表示項目の上限に入る。入りきらない欄は、丸ごと置かない。
-            let mut room = item_ceiling
-                .saturating_sub(pages.iter().map(|page| page.items.len()).sum::<usize>());
-            for (page_no, page) in pages.iter_mut().enumerate() {
-                for (name, content) in &boxes {
-                    let mut counters: HashMap<String, Vec<i64>> = HashMap::new();
-                    counters.insert("page".to_string(), vec![page_no as i64 + 1]);
-                    counters.insert("pages".to_string(), vec![pages_len_hint]);
-                    let text = generated_content(
-                        content,
-                        None,
-                        &counters,
+            let mut room = paged.item_ceiling.saturating_sub(
+                paged
+                    .pages
+                    .iter()
+                    .map(|page| page.items.len())
+                    .sum::<usize>(),
+            );
+            for (page_no, page) in paged.pages.iter_mut().enumerate() {
+                add_margin_boxes(
+                    page,
+                    MarginBoxes {
+                        boxes: &boxes,
+                        page_no,
+                        pages: pages_len_hint,
+                        geo: own_frames[page_no],
                         css,
-                        &body_style,
-                        Quotes { open: &mut 0, q: 0 },
-                        None,
-                    );
-                    if text.trim().is_empty() {
-                        continue;
-                    }
-                    let size = settings.font_size * 0.7;
-                    let glyphs = shaper.shape(&text, size, false, &body_run, 0);
-                    let Some(rest) = room.checked_sub(glyphs.len()) else {
-                        run.state
-                            .note_cut(LayoutCeiling::DisplayItems(item_ceiling));
-                        continue;
-                    };
-                    room = rest;
-                    let width: f32 = glyphs.iter().map(|g| g.advance).sum();
-                    let geo = own_frames[page_no];
-                    let x = if name.contains("left") {
-                        geo.left
-                    } else if name.contains("right") {
-                        geo.width - geo.right - width
-                    } else {
-                        (geo.width + (geo.left - geo.right) - width) / 2.0
-                    };
-                    let y = if name.starts_with("bottom") {
-                        geo.height - geo.bottom * 0.7
-                    } else {
-                        geo.top * 0.3
-                    };
-                    let mut gx = x;
-                    for g in &glyphs {
-                        let mut item = placement(g, gx, y, g.advance, size, false);
-                        if let DisplayItem::Glyph(gp) = &mut item {
-                            gp.kind = crate::display::GlyphKind::Annotation;
-                            // ページの欄外の字は、ページの本文の初めにあって字を持たない。
-                            gp.char_offset =
-                                u32::try_from(page.char_start.get()).unwrap_or(u32::MAX);
-                            gp.char_len = 0;
-                        }
-                        page.items.push(item);
-                        gx += g.advance;
-                    }
-                }
+                        body_style: &body_style,
+                        body_run: &body_run,
+                        font_size: settings.font_size,
+                        item_ceiling: paged.item_ceiling,
+                    },
+                    &mut room,
+                    &mut shaper,
+                    run.state,
+                );
             }
         }
     }
@@ -20951,7 +21198,7 @@ fn layout_chapters_inner(
     run.state.missing_chars.replace(shaper.take_missing());
 
     // 章の本文は、合字の分け方が位置で違うときだけ読む。
-    shaper.keep_ligatures(&mut pages, &mut |chapter| {
+    shaper.keep_ligatures(&mut paged.pages, &mut |chapter| {
         range
             .iter()
             .find(|c| c.index == chapter)
@@ -20960,102 +21207,327 @@ fn layout_chapters_inner(
 
     // 位置の調整がすべて済んでから、`transform` のある字と画像のリンクの矩形を、
     // 変形した 4 隅を囲む矩形にする。
-    for page in &mut pages {
-        cover_transformed_glyphs(page);
-        // リンクの中の画像には、描く矩形の `LinkArea` を作る。文字のリンクより後に
-        // 足して、重なる所は画像のリンクを先に当てる。
-        for item in &page.items {
-            let DisplayItem::Image(image) = item else {
-                continue;
-            };
-            let Some(href) = image.meta.as_ref().and_then(|m| m.link.as_ref()) else {
-                continue;
-            };
-            if image.rect.width > 0.0 && image.rect.height > 0.0 {
-                page.links.push(LinkArea {
-                    glyphs: 0..0,
-                    z_index: item.z_index(),
-                    rect: transformed_bounds(image.rect, item.effects().transform),
-                    target: LinkTarget::External {
-                        href: href.to_string(),
-                    },
-                });
-            }
-        }
+    for page in &mut paged.pages {
+        cover_links(page);
     }
 
     // Resolve in-book link targets to chapter + char offset.
-    if pages.iter().any(|p| !p.links.is_empty()) {
+    if paged.pages.iter().any(|p| !p.links.is_empty()) {
         let mut href_to_chapter: HashMap<&str, usize> = HashMap::with_capacity(book.chapter_len());
         for c in book.chapters() {
             href_to_chapter.entry(c.href()).or_insert(c.index());
         }
-        for page in &mut pages {
-            for link in &mut page.links {
-                let href = link.target.href();
-                let (path, fragment) = match href.split_once('#') {
-                    Some((p, f)) => (p, Some(f)),
-                    None => (href, None),
-                };
-                // 錨を解くと相手の章を読むので、リンクごとに確かめる。
-                if run.shared.cancelled() {
-                    return Vec::new();
-                }
-                if let Some(&ci) = href_to_chapter.get(path) {
-                    let char_offset = match fragment {
-                        Some(frag) => anchors_cache
-                            .entry(ci)
-                            .or_insert_with(|| {
-                                let read = || {
-                                    let chapter = book.chapter(ci)?;
-                                    let xhtml = chapter.xhtml_str().map(Some);
-                                    Some((
-                                        run.state.reads.borrow_mut().take(xhtml)?,
-                                        chapter.href(),
-                                    ))
-                                };
-                                match &run.shared.anchors {
-                                    Some(table) => table.anchors(ci, read),
-                                    None => read().map(|(xhtml, href)| {
-                                        Arc::new(crate::html::parse_chapter_anchors(xhtml, href))
-                                    }),
-                                }
-                                .unwrap_or_default()
-                            })
-                            .get(frag)
-                            .copied()
-                            .map(CharOffset::new),
-                        None => Some(CharOffset::new(0)),
-                    };
-                    link.target = LinkTarget::Internal {
-                        href: href.to_string(),
-                        chapter_index: ci,
-                        char_offset,
-                    };
-                }
+        for page in &mut paged.pages {
+            if !resolve_links(page, book, &href_to_chapter, &mut anchors_cache, run) {
+                return Vec::new();
             }
         }
     }
-    // 返すページの余った容量は、すべての加工が終わったこの 1 回で詰める。
-    // `push_page` の中で詰めると、後から前のページへ背景の四角を差し込む
-    // ときに、詰めた直後の配列が倍の容量に伸びて、かえって余りが増える。
-    for page in &mut pages {
+    for page in &mut paged.pages {
         // 利用者が背景色を選んでいれば、本の色より先。
         page.background = settings
             .background_color
             .or_else(|| grounds.get(&page.chapter_index).copied().flatten());
-        page.items.shrink_to_fit();
-        page.links.shrink_to_fit();
-        page.lines.shrink_to_fit();
+        shrink_page(page);
     }
-    pages.shrink_to_fit();
+    paged.pages.shrink_to_fit();
     #[cfg(feature = "svg")]
-    open_svg_pictures(&mut pages, &image_cache.opened);
-    settle_centers(&mut pages);
+    open_svg_pictures(&mut paged.pages, &image_cache.opened);
+    settle_centers(&mut paged.pages);
     if let Some(roots) = &roots {
-        transform_sheet(&mut pages, settings, roots);
+        transform_sheet(&mut paged.pages, settings, roots);
     }
-    pages
+    paged.pages
+}
+
+/// ページの字の範囲を、グリフの位置から求める。`previous_end` は章の前のページの終わりで、字の無い
+/// ページは、最初の画像の位置か、前のページの終わり（章の最初のページは 0）の空の範囲にする。
+fn set_char_range(
+    page: &mut Page,
+    index: usize,
+    previous_end: &mut Option<(usize, usize)>,
+    image_marks: &[(usize, usize)],
+    joins_pages: bool,
+) {
+    let mut range: Option<(usize, usize)> = None;
+    for item in &page.items {
+        if let DisplayItem::Glyph(g) = item {
+            if g.annotation() {
+                continue;
+            }
+            let end = g.char_offset as usize + g.char_len as usize;
+            range = Some(match range {
+                None => (g.char_offset as usize, end),
+                Some((lo, hi)) => (lo.min(g.char_offset as usize), hi.max(end)),
+            });
+        }
+    }
+    let after = match *previous_end {
+        Some((chapter, end)) if chapter == page.chapter_index => end,
+        _ => 0,
+    };
+    let (lo, hi) = range.unwrap_or_else(|| {
+        let at = image_marks
+            .iter()
+            .filter(|(page_index, _)| *page_index == index)
+            .map(|(_, offset)| *offset)
+            .min()
+            .map_or(after, |offset| offset.max(after));
+        (at, at)
+    });
+    page.char_start = CharOffset::new(lo);
+    page.char_end = CharOffset::new(hi);
+    page.clamp_line_ranges(joins_pages);
+    *previous_end = Some((page.chapter_index, hi));
+}
+
+/// 区間の余白で置いた表示項目と本文の区画を、ページの余白の位置へ動かす。そのページの余白を返す。
+fn move_to_own_margins(
+    page: &mut Page,
+    index: usize,
+    name: u16,
+    frames: &mut PageFrames,
+    state: &RunState,
+    vertical: bool,
+) -> PageGeometry {
+    let section = frames.section(state, name);
+    let own = frames.page(state, name, index);
+    let dx = if vertical {
+        section.right - own.right
+    } else {
+        own.left - section.left
+    };
+    let dy = own.top - section.top;
+    if dx != 0.0 || dy != 0.0 {
+        page.translate(dx, dy);
+    }
+    page.content = own.content_rect();
+    own
+}
+
+/// 1 ページの欄外の字を組むのに使う値。
+struct MarginBoxes<'a> {
+    boxes: &'a [(String, String)],
+    page_no: usize,
+    /// `counter(pages)` の値。
+    pages: i64,
+    geo: PageGeometry,
+    css: &'a StyleSheet,
+    body_style: &'a ComputedStyle,
+    body_run: &'a RunStyle,
+    font_size: f32,
+    item_ceiling: usize,
+}
+
+/// `@page` の欄外の字をページに足す。`room` は章に残る表示項目の数。
+fn add_margin_boxes(
+    page: &mut Page,
+    margin: MarginBoxes,
+    room: &mut usize,
+    shaper: &mut Shaper,
+    state: &RunState,
+) {
+    for (name, content) in margin.boxes {
+        let mut counters: HashMap<String, Vec<i64>> = HashMap::new();
+        counters.insert("page".to_string(), vec![margin.page_no as i64 + 1]);
+        counters.insert("pages".to_string(), vec![margin.pages]);
+        let text = generated_content(
+            content,
+            None,
+            &counters,
+            margin.css,
+            margin.body_style,
+            Quotes { open: &mut 0, q: 0 },
+            None,
+        );
+        if text.trim().is_empty() {
+            continue;
+        }
+        let size = margin.font_size * 0.7;
+        let glyphs = shaper.shape(&text, size, false, margin.body_run, 0);
+        let Some(rest) = room.checked_sub(glyphs.len()) else {
+            state.note_cut(LayoutCeiling::DisplayItems(margin.item_ceiling));
+            continue;
+        };
+        *room = rest;
+        let width: f32 = glyphs.iter().map(|g| g.advance).sum();
+        let geo = margin.geo;
+        let x = if name.contains("left") {
+            geo.left
+        } else if name.contains("right") {
+            geo.width - geo.right - width
+        } else {
+            (geo.width + (geo.left - geo.right) - width) / 2.0
+        };
+        let y = if name.starts_with("bottom") {
+            geo.height - geo.bottom * 0.7
+        } else {
+            geo.top * 0.3
+        };
+        let mut gx = x;
+        for g in &glyphs {
+            let mut item = placement(g, gx, y, g.advance, size, false);
+            if let DisplayItem::Glyph(gp) = &mut item {
+                gp.kind = crate::display::GlyphKind::Annotation;
+                // ページの欄外の字は、ページの本文の初めにあって字を持たない。
+                gp.char_offset = u32::try_from(page.char_start.get()).unwrap_or(u32::MAX);
+                gp.char_len = 0;
+            }
+            page.items.push(item);
+            gx += g.advance;
+        }
+    }
+}
+
+/// `transform` のある字と画像のリンクの矩形を、変形した 4 隅を囲む矩形にする。
+fn cover_links(page: &mut Page) {
+    cover_transformed_glyphs(page);
+    // リンクの中の画像には、描く矩形の `LinkArea` を作る。文字のリンクより後に
+    // 足して、重なる所は画像のリンクを先に当てる。
+    for item in &page.items {
+        let DisplayItem::Image(image) = item else {
+            continue;
+        };
+        let Some(href) = image.meta.as_ref().and_then(|m| m.link.as_ref()) else {
+            continue;
+        };
+        if image.rect.width > 0.0 && image.rect.height > 0.0 {
+            page.links.push(LinkArea {
+                glyphs: 0..0,
+                z_index: item.z_index(),
+                rect: transformed_bounds(image.rect, item.effects().transform),
+                target: LinkTarget::External {
+                    href: href.to_string(),
+                },
+            });
+        }
+    }
+}
+
+/// 本の中を指すリンクを、章と字の位置にする。取り消されたときは `false`。
+fn resolve_links(
+    page: &mut Page,
+    book: &Book,
+    href_to_chapter: &HashMap<&str, usize>,
+    anchors_cache: &mut HashMap<usize, Anchors>,
+    run: LayoutRun,
+) -> bool {
+    for link in &mut page.links {
+        let href = link.target.href();
+        let (path, fragment) = match href.split_once('#') {
+            Some((p, f)) => (p, Some(f)),
+            None => (href, None),
+        };
+        // 錨を解くと相手の章を読むので、リンクごとに確かめる。
+        if run.shared.cancelled() {
+            return false;
+        }
+        if let Some(&ci) = href_to_chapter.get(path) {
+            let char_offset = match fragment {
+                Some(frag) => anchors_cache
+                    .entry(ci)
+                    .or_insert_with(|| {
+                        let read = || {
+                            let chapter = book.chapter(ci)?;
+                            let xhtml = chapter.xhtml_str().map(Some);
+                            Some((run.state.reads.borrow_mut().take(xhtml)?, chapter.href()))
+                        };
+                        match &run.shared.anchors {
+                            Some(table) => table.anchors(ci, read),
+                            None => read().map(|(xhtml, href)| {
+                                Arc::new(crate::html::parse_chapter_anchors(xhtml, href))
+                            }),
+                        }
+                        .unwrap_or_default()
+                    })
+                    .get(frag)
+                    .copied()
+                    .map(CharOffset::new),
+                None => Some(CharOffset::new(0)),
+            };
+            link.target = LinkTarget::Internal {
+                href: href.to_string(),
+                chapter_index: ci,
+                char_offset,
+            };
+        }
+    }
+    true
+}
+
+/// 返すページの余った容量は、すべての加工が終わったこの 1 回で詰める。
+/// `push_page` の中で詰めると、後から前のページへ背景の四角を差し込む
+/// ときに、詰めた直後の配列が倍の容量に伸びて、かえって余りが増える。
+fn shrink_page(page: &mut Page) {
+    page.items.shrink_to_fit();
+    page.links.shrink_to_fit();
+    page.lines.shrink_to_fit();
+}
+
+#[cfg(test)]
+mod flow_sink_tests {
+    use super::*;
+
+    #[test]
+    fn a_lone_box_does_not_break_pages() {
+        let settings = LayoutSettings::default();
+        let shared = RunShared::for_call(None);
+        let state = RunState::new(&shared.limits);
+        let run = LayoutRun {
+            settings: &settings,
+            shared: &shared,
+            state: &state,
+            geometry: PageGeometry::compose(&settings, false, [None; 4]),
+            font_size_cap: shared.font_size_cap(&settings),
+        };
+        let mut sink = Sink::Lone(LoneBox {
+            page: Page {
+                width: 100.0,
+                height: 100.0,
+                content: run.geometry.content_rect(),
+                items: Vec::new(),
+                links: Vec::new(),
+                lines: Vec::new(),
+                ligatures: None,
+                spread_pages: Vec::new(),
+                chapter_index: 0,
+                char_start: CharOffset::new(0),
+                char_end: CharOffset::new(0),
+                vertical: false,
+                lines_reversed: false,
+                inline_reversed: false,
+                background: None,
+                lease: None,
+                user_fonts: None,
+                flow_used: 0.0,
+            },
+            height: 0.0,
+        });
+        let mut flow = Flow {
+            cursor: 30.0,
+            lines_per_page: 1,
+            collapsing: (0.0, 0.0),
+            floats: Vec::new(),
+            text_float: None,
+            rejected_text_float: None,
+            seg_idx: 0,
+            released_segments: 0,
+            flowing_until: 0,
+            kept_measures: HashMap::new(),
+            flow_marks: Vec::new(),
+            next_mark: 0,
+            starts: FlowStarts::new(),
+            open: [OpenBox { vertical: false }],
+            pitch: 20.0,
+        };
+        assert_eq!(sink.next_page(&mut flow, run), Some(PAPER_FLOW));
+        assert_eq!(flow.cursor, 30.0);
+        let Sink::Lone(lone) = sink else {
+            panic!("the sink changed");
+        };
+        assert!(lone.page.items.is_empty());
+        assert_eq!(lone.height, 0.0);
+    }
 }
 
 #[cfg(test)]
