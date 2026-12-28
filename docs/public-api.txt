@@ -165,6 +165,7 @@ Book | struct | {  ..private }
     .media_overlays:fn(self: &Self) -> &[MediaOverlay]
     .spine_cfi_step:fn(self: &Self) -> usize
     .fixed_layout_pages:fn(self: &Self) -> &[FixedLayoutPage]
+    .fixed_layout_page_at:fn(self: &Self, position: BookPosition) -> Option<usize>
     .renditions:fn(self: &Self) -> &[PublicationRendition]
     .selected_rendition:fn(self: &Self) -> usize
     .content_features:fn(self: &Self) -> &[String]
@@ -276,6 +277,8 @@ BookSession | struct | {  ..private }
     .layout_chapter_with:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Layout>
     .fixed_layout_spread_page_typeset:fn(self: &mut Self, spread: &FixedSpread, viewport_width: f32, viewport_height: f32, settings: &LayoutSettings) -> Result<PageLayout>
     .fixed_layout_spread_page_typeset_with:fn(self: &mut Self, spread: &FixedSpread, viewport_width: f32, viewport_height: f32, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<PageLayout>
+    .fixed_layout_page_typeset:fn(self: &mut Self, page_index: usize, settings: &LayoutSettings) -> Result<Option<PageLayout>>
+    .fixed_layout_page_typeset_with:fn(self: &mut Self, page_index: usize, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Option<PageLayout>>
     .fixed_layout_single_page_typeset:fn(self: &mut Self, page_index: usize, viewport_width: f32, viewport_height: f32, settings: &LayoutSettings) -> Result<Option<PageLayout>>
     .fixed_layout_single_page_typeset_with:fn(self: &mut Self, page_index: usize, viewport_width: f32, viewport_height: f32, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Option<PageLayout>>
     .layout_chapter_scroll:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, mode: ScrollMode) -> Result<PageLayout>
@@ -495,6 +498,7 @@ FixedLayoutPage | struct [non_exhaustive] | { spine_index: usize, chapter_index:
     auto: Send, Sync, Unpin
     .has_text_positions:fn(self: &Self) -> bool
     .is_reflowable:fn(self: &Self) -> bool
+    .is_image_only:fn(self: &Self) -> Result<bool>
 FixedPageLayout | struct [non_exhaustive] | { page: Page, warnings: Vec<LayoutWarning> }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
@@ -1256,6 +1260,7 @@ book::Book | struct | {  ..private }
     .media_overlays:fn(self: &Self) -> &[MediaOverlay]
     .spine_cfi_step:fn(self: &Self) -> usize
     .fixed_layout_pages:fn(self: &Self) -> &[FixedLayoutPage]
+    .fixed_layout_page_at:fn(self: &Self, position: BookPosition) -> Option<usize>
     .renditions:fn(self: &Self) -> &[PublicationRendition]
     .selected_rendition:fn(self: &Self) -> usize
     .content_features:fn(self: &Self) -> &[String]
@@ -1347,6 +1352,7 @@ book::FixedLayoutPage | struct [non_exhaustive] | { spine_index: usize, chapter_
     auto: Send, Sync, Unpin
     .has_text_positions:fn(self: &Self) -> bool
     .is_reflowable:fn(self: &Self) -> bool
+    .is_image_only:fn(self: &Self) -> Result<bool>
 book::FractionPosition | struct [non_exhaustive] | { position: BookPosition, unread: Vec<UnreadChapter> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin

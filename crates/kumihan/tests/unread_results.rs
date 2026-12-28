@@ -14,6 +14,7 @@ const WITHOUT_RESULT: &[&str] = &[
     "Book.content_features",
     "Book.cover",
     "Book.cover_bytes",
+    "Book.fixed_layout_page_at",
     "Book.fixed_layout_pages",
     "Book.guide",
     "Book.image",

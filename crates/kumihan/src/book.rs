@@ -624,6 +624,32 @@ impl FixedLayoutPage {
         self.reflowable
     }
 
+    /// Whether the page only shows its picture: the typeset fixed-layout calls
+    /// place the image and set no text. A page with text, with more than one
+    /// image or without a page image answers `false`.
+    ///
+    /// # Errors
+    ///
+    /// When the document of the page could not be read, so what it shows is
+    /// not known.
+    pub fn is_image_only(&self) -> crate::Result<bool> {
+        if self.chapter_index.is_none() && self.image.is_none() {
+            return Err(crate::Error::new(
+                crate::ErrorKind::Corrupt,
+                "the document of the fixed-layout page could not be read",
+            ));
+        }
+        Ok(!self.is_typeset())
+    }
+
+    /// 紙の大きさ。宣言が無い辺は決まった大きさにする。
+    pub(crate) fn sheet_size(&self) -> (f32, f32) {
+        let side = |declared: Option<u32>, fallback: u32| {
+            declared.filter(|&v| v > 0).unwrap_or(fallback) as f32
+        };
+        (side(self.width, 1000), side(self.height, 1400))
+    }
+
     /// 字を組む口（[`crate::BookSession::fixed_layout_spread_page_typeset`]）が、画像を置くだけでなく
     /// 本文を組むページか。
     pub(crate) fn is_typeset(&self) -> bool {
@@ -1772,6 +1798,15 @@ impl Book {
     /// decodable image become empty pages there).
     pub fn fixed_layout_pages(&self) -> &[FixedLayoutPage] {
         &self.fixed_layout_pages
+    }
+
+    /// Index into [`Book::fixed_layout_pages`] of the page that shows the
+    /// chapter of `position`. `None` when no page does, as for a book without
+    /// fixed-layout pages.
+    pub fn fixed_layout_page_at(&self, position: crate::BookPosition) -> Option<usize> {
+        self.fixed_pages()
+            .iter()
+            .position(|page| page.chapter_index == Some(position.chapter_index))
     }
 
     /// All renditions declared in container.xml (multiple
@@ -2969,5 +3004,31 @@ mod toc_resolution_tests {
             assert_eq!(entry.href, path, "{href}");
             assert_eq!(entry.fragment.as_deref(), fragment, "{href}");
         }
+    }
+}
+
+#[cfg(test)]
+mod fixed_page_tests {
+    use super::*;
+
+    /// 本文が読めず画像も無いページは、画像だけかどうかが分からないのでエラーにする。
+    #[test]
+    fn a_page_whose_document_was_not_read_cannot_tell_what_it_shows() {
+        let page = FixedLayoutPage {
+            spine_index: 0,
+            chapter_index: None,
+            href: "c0.xhtml".to_string(),
+            idref: None,
+            linear: true,
+            width: None,
+            height: None,
+            image: None,
+            page_spread: None,
+            text_map: None,
+            has_more_than_image: false,
+            reflowable: false,
+            stretched: Default::default(),
+        };
+        assert_eq!(page.is_image_only().unwrap_err().kind(), ErrorKind::Corrupt);
     }
 }

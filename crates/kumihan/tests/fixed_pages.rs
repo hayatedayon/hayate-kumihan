@@ -7,8 +7,8 @@ use common::png_gray1;
 use hayate_kumihan::{
     display::{ClipCoord, ClipPath, GradientKind, ImageRendering, Transform},
     formats::Format,
-    CharOffset, Color, ColorScheme, DisplayItem, Engine, LayoutSettings, LinePitchMode,
-    OpenOptions, PageLayout, Rect, TextRange, WritingMode,
+    BookPosition, BookSession, CharOffset, Color, ColorScheme, DisplayItem, Engine, LayoutSettings,
+    LinePitchMode, OpenOptions, PageLayout, Rect, TextRange, WritingMode,
 };
 use std::io::Write;
 
@@ -94,6 +94,21 @@ fn typeset_with(head: &str, body: &str, change: impl FnOnce(&mut LayoutSettings)
         .fixed_layout_single_page_typeset(0, PAGE_W, PAGE_H, &settings)
         .unwrap()
         .expect("page 0")
+}
+
+/// テスト用の字体で組むセッションと設定。
+fn session_of(head: &str, pages: &[(&str, &str)]) -> (BookSession, LayoutSettings) {
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let font = engine.load_user_font_file(FONT).unwrap();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = font.families[0].clone();
+    let book = OpenOptions::default()
+        .open_bytes(&pages_book(head, pages), Format::Epub)
+        .unwrap();
+    (engine.session(book).unwrap(), settings)
 }
 
 fn typeset(head: &str, body: &str) -> PageLayout {
@@ -2064,4 +2079,70 @@ fn a_picture_in_a_table_cell_on_a_fixed_page_is_not_shrunk() {
     let layout = typeset("<style>body{margin:0}td{padding:0}</style>", body);
     let picture = images(&layout)[0];
     assert_eq!((picture.width, picture.height), (1000.0, 40.0));
+}
+
+/// 紙の座標で組んだ 1 ページは、宣言の大きさで、章の本文の全体を範囲にする。画面に収めた
+/// 1 ページは、それを縮めて置いたものになる。
+#[test]
+fn a_page_on_its_own_paper_is_what_the_fitted_page_scales_down() {
+    let body = r#"<p style="position:absolute;left:100px;top:200px;margin:0">あい</p>"#;
+    let (mut session, settings) = session_of("", &[(body, "")]);
+    let paper = session
+        .fixed_layout_page_typeset(0, &settings)
+        .unwrap()
+        .expect("page 0");
+    assert_eq!((paper.page.width(), paper.page.height()), (PAGE_W, PAGE_H));
+    assert_eq!(
+        paper.page.range().range(),
+        TextRange::new(CharOffset::new(0), CharOffset::new(2))
+    );
+    let fitted = session
+        .fixed_layout_single_page_typeset(0, PAGE_W / 2.0, PAGE_H / 2.0, &settings)
+        .unwrap()
+        .expect("page 0");
+    for c in ['あ', 'い'] {
+        let (a, b) = (glyph(&paper, c), glyph(&fitted, c));
+        assert_eq!(
+            (a.x * 0.5, a.y * 0.5, a.width * 0.5),
+            (b.x, b.y, b.width),
+            "{c}"
+        );
+    }
+    assert!(session
+        .fixed_layout_page_typeset(1, &settings)
+        .unwrap()
+        .is_none());
+}
+
+/// 画像だけのページも、同じ形で紙の座標に置く。
+#[test]
+fn a_picture_page_on_its_own_paper_fills_it() {
+    let (mut session, settings) = session_of("", &[(r#"<img src="p.png"/>"#, "")]);
+    let paper = session
+        .fixed_layout_page_typeset(0, &settings)
+        .unwrap()
+        .expect("page 0");
+    assert_eq!(images(&paper), [WHOLE]);
+}
+
+/// 位置の章が載るページの番号を答える。無い章は `None`。
+#[test]
+fn a_position_finds_the_page_that_shows_its_chapter() {
+    let (session, _) = session_of("", &[(r#"<img src="p.png"/>"#, ""), ("<p>あ</p>", "")]);
+    let book = session.book();
+    let at = |chapter| book.fixed_layout_page_at(BookPosition::new(chapter, CharOffset::new(0)));
+    assert_eq!((at(0), at(1), at(2)), (Some(0), Some(1), None));
+}
+
+/// 画像を置くだけのページは `true`、字を組むページは `false`。
+#[test]
+fn picture_pages_are_told_apart_from_text_pages() {
+    let (session, _) = session_of("", &[(r#"<img src="p.png"/>"#, ""), ("<p>あ</p>", "")]);
+    let only: Vec<bool> = session
+        .book()
+        .fixed_layout_pages()
+        .iter()
+        .map(|page| page.is_image_only().unwrap())
+        .collect();
+    assert_eq!(only, [true, false]);
 }

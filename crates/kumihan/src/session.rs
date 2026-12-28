@@ -2115,6 +2115,60 @@ impl BookSession {
         Ok(LaidPage { page, warnings })
     }
 
+    /// One fixed-layout page on its own paper: the page has the declared size of
+    /// the sheet, positions are measured from its top left corner, and
+    /// [`range`](Page::range) is the whole text of its chapter. A page that
+    /// only shows its picture comes in the same shape. `Ok(None)` when the page
+    /// does not exist.
+    ///
+    /// Use it to select and highlight text, two pages of a spread each on its
+    /// own, and lay the result over the drawn spread with the
+    /// [`PagePlacement`] of the page: scale by its `scale` and move to its
+    /// `rect`. The fitted calls,
+    /// [`BookSession::fixed_layout_single_page_typeset`] and
+    /// [`BookSession::fixed_layout_spread_page_typeset`], draw the same sheet
+    /// scaled into the viewport. The same settings are used as there, and
+    /// errors are the same as [`BookSession::layout`].
+    pub fn fixed_layout_page_typeset(
+        &mut self,
+        page_index: usize,
+        settings: &LayoutSettings,
+    ) -> Result<Option<PageLayout>> {
+        self.fixed_layout_page_typeset_with(page_index, settings, LayoutControl::new())
+    }
+
+    /// [`BookSession::fixed_layout_page_typeset`] that can be cancelled and
+    /// reports progress; see [`LayoutControl`].
+    pub fn fixed_layout_page_typeset_with(
+        &mut self,
+        page_index: usize,
+        settings: &LayoutSettings,
+        mut control: LayoutControl<'_>,
+    ) -> Result<Option<PageLayout>> {
+        self.catch_panic(stringify!(fixed_layout_page_typeset), |session| {
+            let settings = settings.checked()?;
+            let held = session.fonts.user_font_holds();
+            let Some((width, height)) = session
+                .book
+                .fixed_pages()
+                .get(page_index)
+                .map(crate::book::FixedLayoutPage::sheet_size)
+            else {
+                return Ok(None);
+            };
+            // 画面を紙の大きさにすると、倍率は 1 で左上が原点になる。
+            let laid_out = session.fixed_layout_single_page_typeset_unguarded(
+                page_index,
+                width,
+                height,
+                &settings,
+                &mut control,
+            )?;
+            Ok(laid_out.map(|laid_out| laid_out.keeping(&held)))
+        })
+        .map(|(key, laid_out)| laid_out.map(|laid_out| self.lent_page(laid_out, key)))
+    }
+
     /// Single fixed-layout page, typesetting text-only pages;
     /// see [`BookSession::fixed_layout_spread_page_typeset`]. `Ok(None)`
     /// when the page does not exist or the viewport is empty.
@@ -2177,8 +2231,7 @@ impl BookSession {
         {
             return Ok(None);
         }
-        let pw = fixed.width.filter(|&w| w > 0).unwrap_or(1000) as f32;
-        let ph = fixed.height.filter(|&h| h > 0).unwrap_or(1400) as f32;
+        let (pw, ph) = fixed.sheet_size();
         let scale = (viewport_width / pw).min(viewport_height / ph);
         let (w, h) = (pw * scale, ph * scale);
         let spread = FixedSpread {
