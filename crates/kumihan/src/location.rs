@@ -430,12 +430,15 @@ pub const VALUE_FORMAT: u32 = 2;
 /// With the `serde` feature a position is written as
 /// `{"chapter":3,"offset":123}`, with `"object":0` added when there is an
 /// object index, and [`VALUE_FORMAT`](crate::VALUE_FORMAT) tells the version
-/// of that shape. A format that does not write the names of the fields
-/// (`is_human_readable` is false) always holds all three, so a position that
-/// version 0.1 saved in such a format cannot be read: read it with 0.1 and
-/// write it as JSON, or make it again with [`BookPosition::new`] from the
-/// chapter index and the offset. An older version that reads a position with
-/// an object index from JSON drops the index. The offset counts characters of the text as
+/// of that shape. A format that is not human readable (`is_human_readable`
+/// is false) always holds all three, so that it can be read by the order of
+/// the fields; a human readable one leaves `object` out when there is no
+/// object index, so a table such as CSV needs a column of its own for the
+/// text position and one for the index. A position that version 0.1 saved in
+/// a format that is not human readable cannot be read as a `BookPosition`:
+/// read it into a struct of your own that holds the two numbers, and make the
+/// position with [`BookPosition::new`]. An older version that reads a position
+/// with an object index from JSON drops the index. The offset counts characters of the text as
 /// this library reads it, so the same number may point at another character
 /// after the way of reading a book changes. For a bookmark or a note that is
 /// kept for a long time, save an EPUB CFI
@@ -493,7 +496,7 @@ impl PartialOrd for BookPosition {
 impl serde::Serialize for BookPosition {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        // A format without field names reads the fields by their order.
+        // A format that is not human readable may read the fields by their order.
         let write_object = self.object_index.is_some() || !serializer.is_human_readable();
         let fields = 2 + usize::from(write_object);
         let mut out = serializer.serialize_struct("BookPosition", fields)?;

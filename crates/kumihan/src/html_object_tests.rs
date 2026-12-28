@@ -15,7 +15,7 @@ fn places(parsed: &ParsedChapter) -> Vec<(usize, u32)> {
     parsed
         .objects
         .iter()
-        .map(|&ObjectPlace { char_offset, index }| (char_offset, index))
+        .map(|&ObjectPlace { char_offset, index }| (char_offset as usize, index))
         .collect()
 }
 

@@ -659,11 +659,16 @@ fn counts_as_object(name: &str) -> bool {
     )
 }
 
+/// 章の中の数を `u32` にする。章の原文は 32 MiB までなので、収まる。
+fn narrow(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
 /// 数える要素の印を、字の位置と、その位置の中の番号にする。`moved[塊]` は、字の無い塊の中の物を
 /// 置く位置（次の字のある塊の始まり。無ければ章の終わり）。字の無い塊を残す読みと残さない読みで、
 /// 同じ位置にするため。
 fn object_places(
-    marks: &[(usize, usize)],
+    marks: &[(u32, u32)],
     pos_at: &[Vec<usize>],
     moved: &[Option<usize>],
     end: usize,
@@ -674,6 +679,7 @@ fn object_places(
     let mut index = 0u32;
     let mut places: Vec<ObjectPlace> = Vec::with_capacity(marks.len());
     for &(block_idx, inline_idx) in marks {
+        let (block_idx, inline_idx) = (block_idx as usize, inline_idx as usize);
         let found = moved
             .get(block_idx)
             .copied()
@@ -693,7 +699,7 @@ fn object_places(
             index = index.saturating_add(1);
         }
         places.push(ObjectPlace {
-            char_offset: offset,
+            char_offset: narrow(offset),
             index,
         });
     }
@@ -787,7 +793,7 @@ pub(super) fn parse_chapter_limited(
     // to char offsets after offsets are assigned.
     let mut anchor_marks: Vec<(String, usize, usize)> = Vec::new();
     // 数える要素（[`counts_as_object`]）の開きタグの (塊の番号, 行内の番号)。原文の順。
-    let mut object_marks: Vec<(usize, usize)> = Vec::new();
+    let mut object_marks: Vec<(u32, u32)> = Vec::new();
     // 見出しの (開きタグのバイト位置, 塊の番号)。開きタグから塊が始まる。
     let mut heading_marks: Vec<(usize, usize)> = Vec::new();
     // (types, tag, id, block index, inline index)
@@ -1165,11 +1171,12 @@ pub(super) fn parse_chapter_limited(
         // 本文だけの読み（塊も出どころも作らない）は使わないので控えない。閉じない `svg` を並べた章の
         // 読みで、場所を取らないため。
         if !closing && (opts.build_blocks || origins.is_on()) && counts_as_object(&name) {
-            object_marks.push(if BLOCK_TAGS.contains(&&*name) {
+            let (block, inline) = if BLOCK_TAGS.contains(&&*name) {
                 (blocks.len() + usize::from(!current.is_empty()), 0)
             } else {
                 (blocks.len(), current.len())
-            });
+            };
+            object_marks.push((narrow(block), narrow(inline)));
         }
 
         // MathML: keep the markup for typesetting, with the
@@ -1750,7 +1757,7 @@ pub(super) fn parse_chapter_limited(
                     }
                     // 閉じタグ（`</hr>`）は印を足していないので、前の物の印を動かさない。
                     if let Some(mark) = object_marks.last_mut().filter(|_| !closing) {
-                        *mark = (blocks.len(), 0);
+                        *mark = (narrow(blocks.len()), 0);
                     }
                     rule_blocks.push(blocks.len());
                     if origins.is_on() {

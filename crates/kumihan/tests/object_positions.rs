@@ -1,9 +1,10 @@
 //! 画像などを指す位置（`BookPosition::object_index`）の比べ方と、字だけを見る口。
 
+use hayate_kumihan::cache::PaginationCache;
 use hayate_kumihan::{
     contents, media_overlay, reading, A11yTextUnit, BookBuilder, BookPosition, BookRange,
-    ChapterRange, ChapterSpec, CharOffset, Engine, LayoutSettings, SpeechOptions, TextRange,
-    TocItem,
+    ChapterRange, ChapterSpec, CharOffset, Engine, LayoutSettings, NonLinear, SpeechOptions,
+    TextRange, TocItem,
 };
 
 const FONT: &str = concat!(
@@ -32,6 +33,13 @@ fn an_object_comes_before_the_text_at_its_offset() {
         }
     }
     assert_eq!(at(4).with_object(1).text(), at(4));
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn the_object_index_costs_one_word() {
+    assert_eq!(std::mem::size_of::<BookPosition>(), 24);
+    assert_eq!(std::mem::size_of::<Option<BookPosition>>(), 24);
 }
 
 #[test]
@@ -118,13 +126,33 @@ fn a_position_on_an_object_answers_as_the_text_position_does() {
     let font = engine.load_user_font_file(FONT).unwrap();
     let mut settings = LayoutSettings::default();
     settings.font_family = font.families[0].clone();
-    let pages = engine
-        .session(book)
+    let layout = engine
+        .session(book.clone())
         .unwrap()
         .layout(&settings)
-        .unwrap()
-        .pages;
-    let page = &pages[text.page_in(&pages).unwrap()];
+        .unwrap();
+    let pages = &layout.pages;
+    assert_eq!(object.page_in(pages), text.page_in(pages));
+    let pagination = layout.pagination();
+    assert_eq!(
+        pagination.page_for_position(object),
+        pagination.page_for_position(text)
+    );
+    let cache = PaginationCache::from_pagination(&pagination).unwrap();
+    assert_eq!(
+        cache.page_for_position(object),
+        cache.page_for_position(text)
+    );
+    assert_eq!(object.page_progress_in(pages), text.page_progress_in(pages));
+    assert_eq!(
+        reading::reading_progress_with(&book, object, NonLinear::InFlow),
+        reading::reading_progress_with(&book, text, NonLinear::InFlow)
+    );
+    assert_eq!(
+        book.cfi_for_position(object).unwrap(),
+        book.cfi_for_position(text).unwrap()
+    );
+    let page = &pages[text.page_in(pages).unwrap()];
     let line = page.line_of(text).unwrap();
     assert_eq!(page.line_index_of(object), page.line_index_of(text));
     assert_eq!(page.caret_rect(object), page.caret_rect(text));
@@ -137,7 +165,7 @@ fn a_position_on_an_object_answers_as_the_text_position_does() {
 #[cfg(feature = "serde")]
 mod saved {
     use super::at;
-    use hayate_kumihan::BookPosition;
+    use hayate_kumihan::{BookPosition, CharOffset};
 
     #[test]
     fn json_names_the_object_only_when_there_is_one() {
@@ -152,17 +180,28 @@ mod saved {
         }
     }
 
-    /// 欄の名前を持たない形式は欄を順に読むので、`None` でも欄の数が変わらない。
+    /// 欄の名前を持たない形式は欄を順に読む。2 つ続けて書いて読み戻せれば、`None` でも欄の数が
+    /// 変わらないことになる。
     #[test]
-    fn a_format_without_field_names_always_holds_the_object() {
-        for position in [at(4), at(4).with_object(2)] {
-            let fields = serde::Serialize::serialize(&position, compact::Fields).unwrap();
-            assert_eq!(fields, ["chapter", "offset", "object"], "{position:?}");
+    fn a_format_read_by_the_order_of_the_fields_reads_back() {
+        for first in [at(4), at(4).with_object(2)] {
+            let pair = [first, BookPosition::new(1, CharOffset::new(7))];
+            let mut bytes = Vec::new();
+            for position in &pair {
+                serde::Serialize::serialize(position, positional::Writer(&mut bytes)).unwrap();
+            }
+            let mut reader = positional::Reader(&bytes);
+            for position in pair {
+                let read: BookPosition = serde::Deserialize::deserialize(&mut reader).unwrap();
+                assert_eq!(read, position);
+            }
+            assert!(reader.0.is_empty(), "{first:?}");
         }
     }
 
-    /// 人が読める形でない書き出し先。書かれた欄の名前を集める。
-    mod compact {
+    /// 欄の名前を書かない 2 進の形。数は 8 byte、`Option` は 1 byte の印と中身。
+    mod positional {
+        use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
         use serde::ser::{self, Impossible, Serialize, SerializeStruct};
 
         #[derive(Debug)]
@@ -170,7 +209,7 @@ mod saved {
 
         impl std::fmt::Display for Error {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("only a struct is written")
+                f.write_str("not a part of this format")
             }
         }
 
@@ -182,25 +221,37 @@ mod saved {
             }
         }
 
-        pub struct Fields;
+        impl de::Error for Error {
+            fn custom<T: std::fmt::Display>(_: T) -> Self {
+                Self
+            }
+        }
 
-        pub struct Named(Vec<&'static str>);
+        pub struct Writer<'a>(pub &'a mut Vec<u8>);
 
-        impl SerializeStruct for Named {
-            type Ok = Vec<&'static str>;
+        impl Writer<'_> {
+            fn number(self, n: u64) -> Result<(), Error> {
+                self.0.extend_from_slice(&n.to_le_bytes());
+                Ok(())
+            }
+        }
+
+        pub struct Fields<'a>(&'a mut Vec<u8>);
+
+        impl SerializeStruct for Fields<'_> {
+            type Ok = ();
             type Error = Error;
 
             fn serialize_field<T: Serialize + ?Sized>(
                 &mut self,
-                key: &'static str,
-                _: &T,
+                _: &'static str,
+                value: &T,
             ) -> Result<(), Error> {
-                self.0.push(key);
-                Ok(())
+                value.serialize(Writer(self.0))
             }
 
-            fn end(self) -> Result<Self::Ok, Error> {
-                Ok(self.0)
+            fn end(self) -> Result<(), Error> {
+                Ok(())
             }
         }
 
@@ -212,44 +263,67 @@ mod saved {
             };
         }
 
-        impl ser::Serializer for Fields {
-            type Ok = Vec<&'static str>;
+        impl<'a> ser::Serializer for Writer<'a> {
+            type Ok = ();
             type Error = Error;
-            type SerializeSeq = Impossible<Self::Ok, Error>;
-            type SerializeTuple = Impossible<Self::Ok, Error>;
-            type SerializeTupleStruct = Impossible<Self::Ok, Error>;
-            type SerializeTupleVariant = Impossible<Self::Ok, Error>;
-            type SerializeMap = Impossible<Self::Ok, Error>;
-            type SerializeStruct = Named;
-            type SerializeStructVariant = Impossible<Self::Ok, Error>;
+            type SerializeSeq = Impossible<(), Error>;
+            type SerializeTuple = Impossible<(), Error>;
+            type SerializeTupleStruct = Impossible<(), Error>;
+            type SerializeTupleVariant = Impossible<(), Error>;
+            type SerializeMap = Impossible<(), Error>;
+            type SerializeStruct = Fields<'a>;
+            type SerializeStructVariant = Impossible<(), Error>;
 
             fn is_human_readable(&self) -> bool {
                 false
             }
 
-            fn serialize_struct(self, _: &'static str, _: usize) -> Result<Named, Error> {
-                Ok(Named(Vec::new()))
+            fn serialize_struct(self, _: &'static str, _: usize) -> Result<Fields<'a>, Error> {
+                Ok(Fields(self.0))
+            }
+
+            fn serialize_u32(self, v: u32) -> Result<(), Error> {
+                self.number(v.into())
+            }
+
+            fn serialize_u64(self, v: u64) -> Result<(), Error> {
+                self.number(v)
+            }
+
+            fn serialize_none(self) -> Result<(), Error> {
+                self.0.push(0);
+                Ok(())
+            }
+
+            fn serialize_some<T: Serialize + ?Sized>(self, v: &T) -> Result<(), Error> {
+                self.0.push(1);
+                v.serialize(self)
+            }
+
+            fn serialize_newtype_struct<T: Serialize + ?Sized>(
+                self,
+                _: &'static str,
+                v: &T,
+            ) -> Result<(), Error> {
+                v.serialize(self)
             }
 
             refuse! {
-                serialize_bool(bool) -> Self::Ok;
-                serialize_i8(i8) -> Self::Ok;
-                serialize_i16(i16) -> Self::Ok;
-                serialize_i32(i32) -> Self::Ok;
-                serialize_i64(i64) -> Self::Ok;
-                serialize_u8(u8) -> Self::Ok;
-                serialize_u16(u16) -> Self::Ok;
-                serialize_u32(u32) -> Self::Ok;
-                serialize_u64(u64) -> Self::Ok;
-                serialize_f32(f32) -> Self::Ok;
-                serialize_f64(f64) -> Self::Ok;
-                serialize_char(char) -> Self::Ok;
-                serialize_str(&str) -> Self::Ok;
-                serialize_bytes(&[u8]) -> Self::Ok;
-                serialize_none() -> Self::Ok;
-                serialize_unit() -> Self::Ok;
-                serialize_unit_struct(&'static str) -> Self::Ok;
-                serialize_unit_variant(&'static str, u32, &'static str) -> Self::Ok;
+                serialize_bool(bool) -> ();
+                serialize_i8(i8) -> ();
+                serialize_i16(i16) -> ();
+                serialize_i32(i32) -> ();
+                serialize_i64(i64) -> ();
+                serialize_u8(u8) -> ();
+                serialize_u16(u16) -> ();
+                serialize_f32(f32) -> ();
+                serialize_f64(f64) -> ();
+                serialize_char(char) -> ();
+                serialize_str(&str) -> ();
+                serialize_bytes(&[u8]) -> ();
+                serialize_unit() -> ();
+                serialize_unit_struct(&'static str) -> ();
+                serialize_unit_variant(&'static str, u32, &'static str) -> ();
                 serialize_seq(Option<usize>) -> Self::SerializeSeq;
                 serialize_tuple(usize) -> Self::SerializeTuple;
                 serialize_tuple_struct(&'static str, usize) -> Self::SerializeTupleStruct;
@@ -260,26 +334,98 @@ mod saved {
                     -> Self::SerializeStructVariant;
             }
 
-            fn serialize_some<T: Serialize + ?Sized>(self, _: &T) -> Result<Self::Ok, Error> {
-                Err(Error)
-            }
-
-            fn serialize_newtype_struct<T: Serialize + ?Sized>(
-                self,
-                _: &'static str,
-                _: &T,
-            ) -> Result<Self::Ok, Error> {
-                Err(Error)
-            }
-
             fn serialize_newtype_variant<T: Serialize + ?Sized>(
                 self,
                 _: &'static str,
                 _: u32,
                 _: &'static str,
                 _: &T,
-            ) -> Result<Self::Ok, Error> {
+            ) -> Result<(), Error> {
                 Err(Error)
+            }
+        }
+
+        pub struct Reader<'a>(pub &'a [u8]);
+
+        impl Reader<'_> {
+            fn take<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+                let (head, rest) = self.0.split_first_chunk::<N>().ok_or(Error)?;
+                self.0 = rest;
+                Ok(*head)
+            }
+        }
+
+        impl<'de> de::Deserializer<'de> for &mut Reader<'_> {
+            type Error = Error;
+
+            fn is_human_readable(&self) -> bool {
+                false
+            }
+
+            fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Error> {
+                Err(Error)
+            }
+
+            fn deserialize_struct<V: Visitor<'de>>(
+                self,
+                _: &'static str,
+                fields: &'static [&'static str],
+                visitor: V,
+            ) -> Result<V::Value, Error> {
+                visitor.visit_seq(Sequence {
+                    reader: self,
+                    left: fields.len(),
+                })
+            }
+
+            fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+                let n = u64::from_le_bytes(self.take()?);
+                visitor.visit_u32(u32::try_from(n).map_err(|_| Error)?)
+            }
+
+            fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+                visitor.visit_u64(u64::from_le_bytes(self.take()?))
+            }
+
+            fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+                match self.take::<1>()? {
+                    [0] => visitor.visit_none(),
+                    [1] => visitor.visit_some(self),
+                    _ => Err(Error),
+                }
+            }
+
+            fn deserialize_newtype_struct<V: Visitor<'de>>(
+                self,
+                _: &'static str,
+                visitor: V,
+            ) -> Result<V::Value, Error> {
+                visitor.visit_newtype_struct(self)
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 u8 u16 f32 f64 char str string bytes byte_buf unit
+                unit_struct seq tuple tuple_struct map enum identifier ignored_any
+            }
+        }
+
+        struct Sequence<'r, 'a> {
+            reader: &'r mut Reader<'a>,
+            left: usize,
+        }
+
+        impl<'de> SeqAccess<'de> for Sequence<'_, '_> {
+            type Error = Error;
+
+            fn next_element_seed<T: DeserializeSeed<'de>>(
+                &mut self,
+                seed: T,
+            ) -> Result<Option<T::Value>, Error> {
+                if self.left == 0 {
+                    return Ok(None);
+                }
+                self.left -= 1;
+                seed.deserialize(&mut *self.reader).map(Some)
             }
         }
     }

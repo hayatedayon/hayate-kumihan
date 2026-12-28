@@ -697,7 +697,8 @@ pub struct ParsedChapter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code, reason = "今は試験だけが読む"))]
 pub(crate) struct ObjectPlace {
-    pub char_offset: usize,
+    /// 章の字の位置。章の原文は 32 MiB までなので、`u32` で足りる。
+    pub char_offset: u32,
     /// 同じ字の位置にある物の中の番号（0 から）。
     pub index: u32,
 }
