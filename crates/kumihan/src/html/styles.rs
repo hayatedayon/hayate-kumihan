@@ -29,6 +29,8 @@ pub(crate) fn style_refs_prepared(
     let mut lexer = Lexer::new(cleaned);
     // 読んでいる途中の `<style>` の、中身と `media`。
     let mut style: Option<(String, Option<String>)> = None;
+    // `base` のタグがある章だけ、土台を読む。
+    let mut based = false;
     while let Some(lexeme) = lexer.next_lexeme() {
         let tag = lexer.body(&lexeme);
         if let Some((mut css, media)) = style.take() {
@@ -62,6 +64,7 @@ pub(crate) fn style_refs_prepared(
             continue;
         }
         let name = tag_local_name(tag);
+        based |= name == "base";
         if !(name == "link" || name == "style") || !is_css_type(tag) {
             continue;
         }
@@ -88,7 +91,8 @@ pub(crate) fn style_refs_prepared(
             }
         }
     }
-    (refs, Base::find(chapter_href, cleaned))
+    let base = based.then(|| Base::find(chapter_href, cleaned)).flatten();
+    (refs, base)
 }
 
 /// `link`・`style` の `type` が CSS を指すか。指定が無いか空なら CSS。

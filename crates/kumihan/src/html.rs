@@ -157,7 +157,7 @@ pub(crate) fn warn_pictures_not_in_book(book: &mut crate::book::BookParts) {
         }
         let cleaned = prepare(&chapter.xhtml);
         // `href` を持つ最初の `<base>` は画像より後ろにも書けるので、本文の読みと同じ決まりで先に選ぶ。
-        let base = Base::find(&chapter.href, &cleaned).map(|base| base.for_text(&cleaned));
+        let base = Base::of_cleaned(&chapter.href, &cleaned);
         let mut sources = Vec::new();
         let mut lexer = Lexer::new(&cleaned);
         while let Some(lexeme) = lexer.next_lexeme() {

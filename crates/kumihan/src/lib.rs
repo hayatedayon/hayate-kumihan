@@ -1630,9 +1630,6 @@ pub enum Limit {
     /// (the `<link>` and `<style>` elements of the other chapters, tables of
     /// contents and HTML documents) is rewritten until the cap is used up.
     ///
-    /// A chapter that stops at the cap on its nodes does not reach a `<base>`
-    /// written after that point, though its style sheets still use it.
-    ///
     /// The cap is reported both by the making of a book and by the layout of a
     /// chapter.
     BaseReferences,

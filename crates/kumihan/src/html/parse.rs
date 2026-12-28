@@ -32,50 +32,27 @@ struct Open<'a> {
     link: OnceCell<Option<Arc<str>>>,
 }
 
-/// `<base>` のある章では、画像と CSS の参照に当てる。`name` は読んだ属性の名前。土台を知らない
-/// 間は、使った参照を `used` に控える。
-fn resource<'a>(
-    base: Option<&Base>,
-    used: &UsedWithoutBase,
-    name: &str,
-    url: &'a str,
-) -> Cow<'a, str> {
+/// `<base>` のある章では、画像と CSS の参照に当てる。`name` は読んだ属性の名前。
+fn resource<'a>(base: Option<&Base>, name: &str, url: &'a str) -> Cow<'a, str> {
     match base {
         Some(base) => base.attribute(name, url, false),
-        None => {
-            used.note(name, url, false);
-            Cow::Borrowed(url)
-        }
+        None => Cow::Borrowed(url),
     }
 }
 
 /// 要素の行の `style`。`<base>` のある章では、`url()` に土台を当てる。
 #[inline]
-fn based_style(
-    base: Option<&Base>,
-    used: &UsedWithoutBase,
-    style: Option<String>,
-) -> Option<String> {
+fn based_style(base: Option<&Base>, style: Option<String>) -> Option<String> {
     match (base, style) {
         (Some(base), Some(style)) => Some(base.attribute("style", &style, false).into_owned()),
-        (None, Some(style)) => {
-            used.note("style", &style, false);
-            Some(style)
-        }
-        (_, None) => None,
+        (_, style) => style,
     }
 }
 
 /// 画像の参照を本の中の名前にする。本の外を指す URL と `data:` は、知らせる名前が
 /// 崩れないように、書かれたまま残して印を付ける（読みには行かない）。
-fn image_source(
-    chapter_href: &str,
-    base: Option<&Base>,
-    used: &UsedWithoutBase,
-    name: &str,
-    src: &str,
-) -> (String, bool) {
-    let src = &*resource(base, used, name, src);
+fn image_source(chapter_href: &str, base: Option<&Base>, name: &str, src: &str) -> (String, bool) {
+    let src = &*resource(base, name, src);
     if is_outside_url(src) {
         (src.trim().to_string(), true)
     } else {
@@ -796,30 +773,9 @@ pub(super) fn parse_chapter_limited(
     xhtml: &str,
     chapter_href: &str,
     opts: ParseChapterOpts,
-    mut trace: Option<&mut Vec<OriginRun>>,
-    letters: Option<usize>,
-) -> ParsedChapter {
-    let trace_again = trace.as_deref_mut();
-    match parse_with_base(xhtml, chapter_href, opts, trace_again, letters, None) {
-        Ok(parsed) => parsed,
-        // `<base>` より前に参照があった章は、土台を持って頭から読み直す。
-        Err(base) => match parse_with_base(xhtml, chapter_href, opts, trace, letters, Some(base)) {
-            Ok(parsed) => parsed,
-            Err(_) => unreachable!("a parse that knows its base is not restarted"),
-        },
-    }
-}
-
-/// [`parse_chapter_limited`] の 1 回の読み。`known` は、分かっている章の土台（無いと分かっているときは
-/// `Some(None)`）。分かっていなくて、参照より後ろで `<base>` を見つけたら、土台を `Err` で返す。
-fn parse_with_base(
-    xhtml: &str,
-    chapter_href: &str,
-    opts: ParseChapterOpts,
     trace: Option<&mut Vec<OriginRun>>,
     mut letters: Option<usize>,
-    known: Option<Option<Base>>,
-) -> Result<ParsedChapter, Option<Base>> {
+) -> ParsedChapter {
     #[cfg(test)]
     fault::check("content");
     // epub:switch branch selection, epub:trigger and
@@ -855,8 +811,6 @@ fn parse_with_base(
     let mut cur_elem: ElemId = body_row;
     let mut current: Vec<Inline> = Vec::new();
     let mut skip_depth = 0usize;
-    // ここより前の `base` は、`svg`・`math` の中なので土台にしない。
-    let mut foreign_until = 0usize;
     // Open `<ruby>` elements, innermost last. The converter for Aozora Bunko emits nested `<ruby>` when
     // readings follow one another, so this is a stack.
     let mut ruby: Vec<OpenRuby> = Vec::new();
@@ -936,7 +890,6 @@ fn parse_with_base(
         }
     };
 
-    let used = UsedWithoutBase::default();
     let context = |elems: &ElemTable, stack: &[Open], chapter_href: &str| -> InlineContext {
         if !opts.build_blocks {
             return InlineContext::default();
@@ -952,10 +905,7 @@ fn parse_with_base(
                                 Some(base) => {
                                     resolve_link(chapter_href, &base.attribute("href", href, true))
                                 }
-                                None => {
-                                    used.note("href", href, true);
-                                    resolve_link(chapter_href, href)
-                                }
+                                None => resolve_link(chapter_href, href),
                             })
                             .filter(|href| !href.is_empty())
                             .map(Arc::from)
@@ -1003,8 +953,9 @@ fn parse_with_base(
     // 1 行ごとに `<br>` で改行する章で、要素の表が `<br>` の数だけ大きくならないようにする。
     let mut bare_br_rows: std::collections::HashMap<ElemId, ElemId> = Default::default();
     let mut root = RootElement::default();
-    let mut base_known = known.is_some();
-    elems.base = known.flatten().map(Box::new);
+    // `<base>` は、後ろに書いた物も章の全部の参照に効くので、読む前に決める。決め方は、本を開くときに
+    // 読む所と同じ 1 つ。
+    elems.base = Base::of_cleaned(chapter_href, xhtml).map(Box::new);
     let mut lexer = Lexer::new(xhtml);
     let mut node_count = 0usize;
     let mut truncated = false;
@@ -1123,19 +1074,6 @@ fn parse_with_base(
         if name.is_empty() {
             continue;
         }
-        if name == "base" && !base_known && lexeme.start >= foreign_until {
-            if let Some(found) = Base::of_tag(chapter_href, tag) {
-                base_known = true;
-                let found = found.map(|base| base.for_text(xhtml));
-                if found.as_ref().is_some_and(|base| used.changed_by(base)) {
-                    return Err(found);
-                }
-                elems.base = found.map(Box::new);
-            }
-        }
-        // 行内の `svg`・`math` の中は HTML の要素ではない。飛ばす範囲は、`Base::find` と同じ
-        // `foreign_end` だけが決める。
-        let foreign_to = foreign_end(&foreign, xhtml, tag, &name, lexeme.start);
         root.see(&name, closing, self_closing);
         let attrs = ElemAttrs::read(tag);
         if name == "html" {
@@ -1147,7 +1085,7 @@ fn parse_with_base(
                     interner.opt(attrs.class()),
                     attrs.id().map(|v| Tag::from(v.as_ref())),
                     OwnData {
-                        style: based_style(elems.base.as_deref(), &used, attrs.style()),
+                        style: based_style(elems.base.as_deref(), attrs.style()),
                         epub_type: attrs.epub_type().map(Cow::into_owned),
                         href: None,
                     },
@@ -1201,11 +1139,6 @@ fn parse_with_base(
             continue;
         }
         if skip_depth > 0 {
-            // `head` や `title` の中では読み飛ばさず（閉じ忘れた `svg` が本文の閉じタグと組になって、
-            // 本文が消える）、`Base::find` が飛ばす範囲だけを控える。
-            if let Some(end) = foreign_to.filter(|_| lexeme.start >= foreign_until) {
-                foreign_until = end;
-            }
             continue;
         }
         after_pre_start = !closing && !self_closing && starts_preformatted(&name);
@@ -1315,8 +1248,9 @@ fn parse_with_base(
         // MathML: keep the markup for typesetting, with the
         // flattened text approximation as the plain-text form.
         // Author-supplied alttext is that plain-text form.
-        if name == "math" {
-            if let Some(end) = foreign_to {
+        if name == "math" && !closing && !self_closing {
+            let spans = foreign.get_or_init(|| foreign_close_tags(xhtml));
+            if let Some(end) = spans.end_at(CloseTags::MATH, lexeme.start) {
                 let markup = &xhtml[lexeme.start..end];
                 lexer.seek(end);
                 let text = mathml_to_text(markup);
@@ -1359,7 +1293,7 @@ fn parse_with_base(
                                 interner.opt(attrs.class()),
                                 attrs.id().map(|v| Tag::from(v.as_ref())),
                                 OwnData {
-                                    style: based_style(elems.base.as_deref(), &used, attrs.style()),
+                                    style: based_style(elems.base.as_deref(), attrs.style()),
                                     epub_type: attrs.epub_type().map(Cow::into_owned),
                                     href: None,
                                 },
@@ -1389,8 +1323,9 @@ fn parse_with_base(
 
         // Inline SVG: capture the raw markup as one inline and
         // skip its children (their text is SVG text, not body text).
-        if name == "svg" {
-            if let Some(end) = foreign_to {
+        if name == "svg" && !closing && !self_closing {
+            let spans = foreign.get_or_init(|| foreign_close_tags(xhtml));
+            if let Some(end) = spans.end_at(CloseTags::SVG, lexeme.start) {
                 lexer.seek(end);
                 origins.push(blocks.len(), current.len(), Part::anchor(lexeme.start));
                 if end - lexeme.start > 8 * 1024 * 1024 {
@@ -1411,7 +1346,7 @@ fn parse_with_base(
                         interner.opt(attrs.class()),
                         attrs.id().map(|v| Tag::from(v.as_ref())),
                         OwnData {
-                            style: based_style(elems.base.as_deref(), &used, attrs.style()),
+                            style: based_style(elems.base.as_deref(), attrs.style()),
                             epub_type: attrs.epub_type().map(Cow::into_owned),
                             href: None,
                         },
@@ -1437,11 +1372,7 @@ fn parse_with_base(
                 attrs.id().map(|v| Tag::from(v.as_ref())),
                 OwnData {
                     // 閉じタグの属性は使わないので、書き換えない。
-                    style: based_style(
-                        elems.base.as_deref().filter(|_| !closing),
-                        &used,
-                        attrs.style(),
-                    ),
+                    style: based_style(elems.base.as_deref().filter(|_| !closing), attrs.style()),
                     epub_type: attrs.epub_type().map(Cow::into_owned),
                     href: if name == "a" { attrs.href() } else { None },
                 },
@@ -1791,13 +1722,7 @@ fn parse_with_base(
                             ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
                         }
                         let (src, outside) = if opts.build_blocks {
-                            image_source(
-                                chapter_href,
-                                elems.base.as_deref(),
-                                &used,
-                                attribute,
-                                &src,
-                            )
+                            image_source(chapter_href, elems.base.as_deref(), attribute, &src)
                         } else {
                             (String::new(), false)
                         };
@@ -1805,8 +1730,7 @@ fn parse_with_base(
                             .then(|| attr("data-src"))
                             .flatten()
                             .map(|value| {
-                                resource(elems.base.as_deref(), &used, "data-src", &value)
-                                    .into_owned()
+                                resource(elems.base.as_deref(), "data-src", &value).into_owned()
                             })
                             .filter(|value| !is_outside_url(value))
                             .map(|value| resolve(chapter_href, &value).into_boxed_str());
@@ -1968,13 +1892,7 @@ fn parse_with_base(
                         ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
                     }
                     let (src, outside) = if opts.build_blocks {
-                        image_source(
-                            chapter_href,
-                            elems.base.as_deref(),
-                            &used,
-                            "poster",
-                            &poster,
-                        )
+                        image_source(chapter_href, elems.base.as_deref(), "poster", &poster)
                     } else {
                         (String::new(), false)
                     };
@@ -2340,7 +2258,7 @@ fn parse_with_base(
     } else if !opts.keep_blocks {
         blocks.clear();
     }
-    Ok(ParsedChapter {
+    ParsedChapter {
         objects,
         blocks,
         elems,
@@ -2348,7 +2266,7 @@ fn parse_with_base(
         anchors,
         semantics,
         headings,
-    })
+    }
 }
 
 /// 見出しの印を、そこから後ろの最初の見える字の文字位置にする。見える字が無ければ章の終わり。
@@ -2433,40 +2351,5 @@ mod tests {
             let cell = *elems.chain(cell).refs().last().expect("the cell itself");
             assert_eq!((cell.colspan, cell.rowspan), (64, 64), "{span}");
         }
-    }
-}
-
-#[cfg(test)]
-mod base_restart_tests {
-    use super::*;
-
-    /// 土台を知らずに頭から読んで、読み直しが要るか。
-    fn restarts(body: &str) -> bool {
-        let xhtml = format!("<html><body>{body}</body></html>");
-        let opts = ParseChapterOpts {
-            relations: None,
-            build_plain_text: true,
-            build_semantics: false,
-            build_blocks: true,
-            mark_headings: false,
-            keep_blocks: false,
-            mark_empty: false,
-            media: None,
-            number_elements: false,
-            all_attrs: false,
-        };
-        parse_with_base(&xhtml, "OEBPS/c.xhtml", opts, None, None, None).is_err()
-    }
-
-    /// `<base>` より前の参照が土台で変わらなければ、章は 1 回で読み終わる。
-    #[test]
-    fn a_chapter_is_read_again_only_when_a_reference_before_its_base_would_change() {
-        assert!(!restarts(
-            "<p><a href=\"#a\">t</a><a href=\"http://h/\">u</a></p><base href=\"d/\"/>"
-        ));
-        assert!(restarts("<p><img src=\"a.png\"/></p><base href=\"d/\"/>"));
-        assert!(restarts(
-            "<p><a href=\"a.xhtml\">t</a></p><base href=\"d/\"/>"
-        ));
     }
 }

@@ -1,7 +1,7 @@
 //! 章の `<base href>`。
 
 use crate::display::DisplayItem;
-use crate::html::{parse_chapter, Base, Inline, ParsedChapter};
+use crate::html::{parse_chapter, prepare, style_refs_prepared, Base, Inline, ParsedChapter};
 use crate::{Book, CharOffset, Engine, LayoutSettings};
 use std::io::Write;
 
@@ -763,4 +763,83 @@ fn an_unclosed_svg_in_the_head_keeps_the_body_and_hides_the_base() {
     assert_eq!(Base::of_chapter(CHAPTER, &chapter), None);
     let parsed = parse_chapter(&chapter, CHAPTER);
     assert_eq!(pictures(&parsed).last().unwrap().0, "OEBPS/text/a.png");
+}
+
+/// くじで並べたタグの章でも、本文の読みの土台は [`Base::of_chapter`] の答えと同じ。
+#[test]
+fn the_parse_takes_the_base_that_base_find_takes() {
+    const PIECES: [&str; 20] = [
+        "<head>",
+        "</head>",
+        "<title>",
+        "</title>",
+        "<svg>",
+        "</svg>",
+        "<math>",
+        "</math>",
+        "<base href=\"x/\"/>",
+        "<base href=\"y/\"/>",
+        "<p>",
+        "</p>",
+        "<!--",
+        "-->",
+        "<![CDATA[",
+        "]]>",
+        "<script>",
+        "</script>",
+        "<style>",
+        "</style>",
+    ];
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut draw = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let mut found = 0;
+    for round in 0..200_000 {
+        // 半分の回は、始めの 9 つ（`head`・`title`・`svg`・`math`・`base`）だけを長めに並べる。
+        let pieces = if round % 2 == 0 {
+            &PIECES[..9]
+        } else {
+            &PIECES[..]
+        };
+        let body: String = (0..1 + draw(14))
+            .map(|_| pieces[draw(pieces.len())])
+            .collect();
+        let chapter = format!("<html><body>{body}</body></html>");
+        let parsed = parse_chapter(&chapter, CHAPTER);
+        let base = Base::of_chapter(CHAPTER, &chapter);
+        assert_eq!(parsed.elems.base.as_deref(), base.as_ref(), "{chapter}");
+        // 本を開くときの読みも、同じ土台を返す。
+        let cleaned = prepare(&chapter);
+        let opened = style_refs_prepared(CHAPTER, &cleaned, 8).1;
+        assert_eq!(opened, Base::find(CHAPTER, &cleaned), "{chapter}");
+        found += usize::from(base.is_some());
+    }
+    assert!(found > 1000, "{found}");
+}
+
+/// `<base>` より前に書いた参照にも土台が当たり、`#` だけのリンクは章の中を指したまま。
+#[test]
+fn a_base_applies_to_the_references_written_before_it() {
+    let chapter = page(
+        "",
+        "<p><a href=\"#a\">s</a><a href=\"http://h/\">t</a><a href=\"b.xhtml\">u</a>\
+         <img src=\"a.png\"/></p><base href=\"d/\"/>",
+    );
+    let parsed = parse_chapter(&chapter, CHAPTER);
+    assert_eq!(pictures(&parsed).last().unwrap().0, "OEBPS/text/d/a.png");
+    let links: Vec<String> = parsed
+        .blocks
+        .iter()
+        .flat_map(|block| block.inline_ranges())
+        .filter_map(|(inline, range)| inline.pieces(range).next()?.ctx?.link.clone())
+        .map(|link| link.to_string())
+        .collect();
+    assert_eq!(
+        links,
+        ["OEBPS/text/c.xhtml#a", "http://h/", "OEBPS/text/d/b.xhtml"]
+    );
 }

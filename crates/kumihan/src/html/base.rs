@@ -5,7 +5,7 @@
 //! （[`crate::book::resolve`] など）が行う。
 
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell};
+use std::cell::OnceCell;
 
 use super::{
     attr_value, attributes, foreign_close_tags, local_of, prepare, tag_attr, tag_local_name,
@@ -82,74 +82,9 @@ fn count_urls(value: &str) -> usize {
         .count()
 }
 
-/// 土台を知らないまま本文の読みが使った参照が、土台で変わりうるか。章の途中の `<base>` を見つけた
-/// ときに、変わりうる参照があった章だけを頭から読み直す。
-#[derive(Default)]
-pub(crate) struct UsedWithoutBase {
-    /// 本の中を指す土台で変わる参照を使った。本の外を指す土台でも変わる。
-    inside: Cell<bool>,
-    /// 本の外を指す土台で変わる参照を使った。
-    outside: Cell<bool>,
-}
-
-impl UsedWithoutBase {
-    /// 属性 `name` の値を使った。`link` は、`href` がリンクの行き先のとき。
-    pub(crate) fn note(&self, name: &str, value: &str, link: bool) {
-        if self.inside.get() {
-            return;
-        }
-        match Rewritable::of(name) {
-            Some(Rewritable::Url) => {
-                let complete = if link {
-                    url_scheme(value.trim()).is_some()
-                } else {
-                    is_outside_url(value)
-                };
-                if Base::Inside(String::new()).changes(value, complete) {
-                    self.inside.set(true);
-                    self.outside.set(true);
-                } else if Base::Outside(String::new()).changes(value, complete) {
-                    self.outside.set(true);
-                }
-            }
-            Some(Rewritable::Style) if count_urls(value) > 0 => {
-                crate::css::map_urls(value, false, |url| {
-                    self.note("src", url, false);
-                    None
-                });
-            }
-            Some(Rewritable::Style) | None => {}
-        }
-    }
-
-    /// 使った参照が、`base` を当てると変わりうる。
-    pub(crate) fn changed_by(&self, base: &Base) -> bool {
-        match base {
-            Base::Inside(_) => self.inside.get(),
-            Base::Outside(_) => self.outside.get(),
-            Base::LeftOut => false,
-        }
-    }
-}
-
-/// `before` の終わりで、タグの名前が始まるか。`<` の直後と、`<` で始まる接頭辞の `:` の直後。
-fn opens_tag(before: &[u8]) -> bool {
-    match before {
-        [.., b'<'] => true,
-        [prefix @ .., b':'] => {
-            prefix
-                .iter()
-                .rev()
-                .find(|&&c| c.is_ascii_whitespace() || matches!(c, b'<' | b'>' | b'/'))
-                == Some(&b'<')
-        }
-        _ => false,
-    }
-}
-
 /// `start` の開きタグが行内の `svg`・`math` なら、閉じタグの後ろの位置。中は HTML の要素では
-/// ないので、そこに書いた `base` は土台にしない。本文の読みと [`Base::find`] が同じ決まりで飛ばす。
-pub(super) fn foreign_end(
+/// ないので、[`Base::find`] はそこを飛ばし、中に書いた `base` を土台にしない。
+fn foreign_end(
     foreign: &OnceCell<CloseTags>,
     xhtml: &str,
     tag: &str,
@@ -259,17 +194,23 @@ impl Base {
         Some(Base::new(chapter_href, &href))
     }
 
-    /// `<base>` のタグがありうるか。名前は大文字でも、接頭辞つきでも書ける。
+    /// `<base>` のタグがありうるか。名前は大文字でも、接頭辞つきでも書ける。本文を読むたびに呼ぶので、
+    /// タグの始まりの `<` だけを探して、名前を見る。
     fn may_be_in(text: &str) -> bool {
-        let bytes = text.as_bytes();
-        text.match_indices(['b', 'B']).any(|(at, _)| {
-            let named = bytes
-                .get(at..at + 4)
-                .is_some_and(|name| name.eq_ignore_ascii_case(b"base"));
-            let ended = bytes
-                .get(at + 4)
-                .is_some_and(|c| c.is_ascii_whitespace() || matches!(c, b'/' | b'>'));
-            named && ended && opens_tag(&bytes[..at])
+        text.match_indices('<').any(|(at, _)| {
+            let rest = &text.as_bytes()[at + 1..];
+            let Some(end) = rest
+                .iter()
+                .position(|&c| c.is_ascii_whitespace() || matches!(c, b'/' | b'<' | b'>'))
+            else {
+                return false;
+            };
+            let Some((prefix, name)) = rest[..end].split_last_chunk::<4>() else {
+                return false;
+            };
+            rest[end] != b'<'
+                && name.eq_ignore_ascii_case(b"base")
+                && matches!(prefix.last(), None | Some(b':'))
         })
     }
 
@@ -303,13 +244,18 @@ impl Base {
         Base::find(href, &prepare(xhtml))
     }
 
+    /// 章の本文の参照に当てる土台。`cleaned` は下ごしらえを通した字。本文の読みも、本文の外で同じ
+    /// 章の参照を読む所も、これで決める。
+    pub(crate) fn of_cleaned(chapter_href: &str, cleaned: &str) -> Option<Base> {
+        Base::find(chapter_href, cleaned).map(|base| base.for_text(cleaned))
+    }
+
     /// 章の本文の参照に当てる土台。本文の読み（[`Base::for_text`]）と同じ判定をする。
     pub(crate) fn of_chapter(chapter_href: &str, xhtml: &str) -> Option<Base> {
         if !Base::may_be_in(xhtml) {
             return None;
         }
-        let cleaned = prepare(xhtml);
-        Base::find(chapter_href, &cleaned).map(|base| base.for_text(&cleaned))
+        Base::of_cleaned(chapter_href, &prepare(xhtml))
     }
 
     /// 章の本文の参照を全部書き換えても、増える量が上限に収まるときはこの土台、収まらないときは
@@ -558,31 +504,5 @@ mod tests {
             assert_eq!(join_url("http://a/b/c/d;p?q", reference), joined);
         }
         assert_eq!(join_url("http://a", "g"), "http://a/g");
-    }
-
-    #[test]
-    fn only_a_reference_a_base_would_change_asks_for_a_second_reading() {
-        let inside = Base::Inside("/d/".into());
-        let outside = Base::Outside("http://a/".into());
-        let changed = |name: &str, value: &str, link: bool| {
-            let used = UsedWithoutBase::default();
-            used.note(name, value, link);
-            (
-                used.changed_by(&inside),
-                used.changed_by(&outside),
-                used.changed_by(&Base::LeftOut),
-            )
-        };
-        assert_eq!(changed("href", "#a", true), (false, false, false));
-        assert_eq!(changed("href", "http://b/", true), (false, false, false));
-        assert_eq!(
-            changed("src", "data:image/png,x", false),
-            (false, false, false)
-        );
-        assert_eq!(changed("src", "/a.png", false), (false, true, false));
-        assert_eq!(changed("src", "a.png", false), (true, true, false));
-        assert_eq!(changed("style", "color: red", false), (false, false, false));
-        assert_eq!(changed("style", "a: URL(b)", false), (true, true, false));
-        assert_eq!(changed("alt", "a.png", false), (false, false, false));
     }
 }
