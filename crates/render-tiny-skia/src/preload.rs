@@ -239,7 +239,7 @@ impl Renderer {
                 if stopped(options.cancel_token()) {
                     break;
                 }
-                if let Some(outcome) = spend.run(&job, None) {
+                if let Some(outcome) = spend.run(&job, options.cancel_token()) {
                     self.settle(&job, outcome, batch.boundary);
                 }
             }

@@ -3827,6 +3827,28 @@ mod cancel_tests {
         assert!(places >= 5, "{places}");
     }
 
+    /// 先読みは、1 枚の画像を縮めている途中でも止まる。
+    #[test]
+    fn a_preload_is_given_up_while_it_shrinks_an_image() {
+        let (_engine, page) = everything_page();
+        let mut places = 0;
+        loop {
+            let token = CancelToken::new();
+            let options = RenderOptions::new(1.0).with_cancel_token(token);
+            let mut renderer = Renderer::new();
+            UNTIL_CANCEL.with(|left| left.set(Some(places)));
+            let outcome = renderer.preload(&page, &options);
+            UNTIL_CANCEL.with(|left| left.set(None));
+            match outcome {
+                Err(error) => assert_eq!(error.kind(), ErrorKind::Cancelled, "{places}"),
+                Ok(_) => break,
+            }
+            places += 1;
+        }
+        // 画像 1 枚の前後の 2 か所だけでなく、読む前後と、縮める段の間でも止まる。
+        assert!(places >= 5, "{places}");
+    }
+
     /// 色の字・縁・影・ぼかし・重ねのまとまり・縮める画像を 1 ページに持つ。
     fn everything_page() -> (hayate_kumihan::Engine, Page) {
         use hayate_kumihan::{BookBuilder, Engine, LayoutSettings, WritingMode};
