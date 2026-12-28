@@ -76,6 +76,7 @@ fn placed(pages: &[Page]) -> Vec<(char, usize, Rect)> {
 const AT: &str = "position:absolute;top:10px;left:10px";
 
 /// 位置指定か `transform` のある祖先を持つ absolute は、流れに 1 回だけ置く。
+/// absolute の箱はブロックになるので、流れに置いた形は `display: block` の静的な箱と同じ。
 #[test]
 fn an_absolute_box_inside_a_positioned_ancestor_stays_in_the_flow() {
     let ancestors = [
@@ -94,7 +95,7 @@ fn an_absolute_box_inside_a_positioned_ancestor_stays_in_the_flow() {
             for shape in shapes {
                 let body = shape.replace("{A}", ancestor);
                 let got = placed(&lay(&body.replace("{X}", AT), vertical));
-                let flow = placed(&lay(&body.replace("{X}", "position:static"), vertical));
+                let flow = placed(&lay(&body.replace("{X}", "display:block"), vertical));
                 assert_eq!(got, flow, "{body} vertical={vertical}");
             }
         }

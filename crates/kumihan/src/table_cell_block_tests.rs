@@ -460,6 +460,15 @@ fn an_image_in_a_paragraph_stays_in_its_cell() {
                 "{inner}: 上の行に重なる"
             );
             assert!(end < across(d.x, d.y) + 1.0, "{inner}: 下の行に重なる");
+            // 画像の分だけ行が伸びる。同じ分を二度足さないので、画像の行は、画像の長さと
+            // 画像の無い行 1 つ分の高さより高くならない。
+            let plain = across(c.x, c.y) - across(glyph('a').x, glyph('a').y);
+            let pictured = across(d.x, d.y) - across(c.x, c.y);
+            assert!(
+                pictured < (end - start) + plain,
+                "{inner}: 絵の下が空きすぎる {pictured} {plain} {}",
+                end - start
+            );
             assert!(across(c.x, c.y) < across(e.x, e.y));
             let (along, limit) = if vertical {
                 (rect.y + rect.height, glyph('c').y)

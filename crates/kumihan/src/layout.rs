@@ -19,12 +19,13 @@ use crate::book::{Book, ImageProblem, ReadNotes};
 use crate::chapter_fonts::FontTable;
 use crate::color::Color;
 use crate::css::{
-    AlignItems, BackgroundRepeat, BackgroundSize, BlendKeyword, BorderImageRepeat, BoxPosition,
-    BoxSizing, CaptionSide, Clear, ComputedStyle, DecorationStyle, Display, ElementWritingMode,
-    EmptyCells, FlexDirection, Float, FontKerning, FontVariantPosition, Hyphens, ItemAlignment,
-    JustifyContent, LineBreak, LineHeight, LineStyle, ObjectFit, Overflow, PageContext, PageParity,
-    Position, ResolveContext, RubyOverhang, StyleSheet, TableLayout, TextAlign, TextAutospace,
-    TextOrientation, TextOverflow, TextSpacingTrim, TextWrap, TrackSize, TransformFn,
+    AlignItems, BackgroundRepeat, BackgroundSize, BlendKeyword, BorderImageRepeat, BoxAlign,
+    BoxPosition, BoxSizing, CaptionSide, Clear, ComputedStyle, DecorationStyle, Display,
+    ElementWritingMode, EmptyCells, FlexDirection, Float, FontKerning, FontVariantPosition,
+    Hyphens, ItemAlignment, JustifyContent, LineBreak, LineHeight, LineStyle, ObjectFit, Overflow,
+    PageContext, PageParity, Position, ResolveContext, RubyOverhang, StyleSheet, TableLayout,
+    TextAlign, TextAutospace, TextOrientation, TextOverflow, TextSpacingTrim, TextWrap, TrackSize,
+    TransformFn,
 };
 use crate::display::{
     mark_positioned, restack, transformed_bounds, union_rect, ClipCoord, ClipPath, DisplayEffects,
@@ -539,6 +540,12 @@ enum Item {
         /// `Some(rise)`: the bottom edge sits `rise` above the baseline
         /// (`vertical-align`). `None`: centred on the line (a marker).
         lift: Option<f32>,
+        /// `vertical-align` of an image with `lift`: `middle`, `top` and `bottom` replace the baseline.
+        valign: BoxAlign,
+        /// Font size around the image, which `middle` measures from.
+        font: f32,
+        /// Position in the chapter's text, for a page that holds no letters. `u32::MAX`: none.
+        at: u32,
         /// Source and `alt` for the placed image; `None` for a marker.
         meta: Option<Box<ImageMeta>>,
         /// `visibility: hidden`: the image keeps its place and is not painted.
@@ -1393,18 +1400,21 @@ fn join_row(
                     items: more,
                     notes: more_notes,
                     inline_heights: more_heights,
+                    tall_images: more_tall,
                     ..
                 },
                 Some(Segment::Text {
                     items,
                     notes,
                     inline_heights,
+                    tall_images,
                     ..
                 }),
             ) if joins => {
                 join_cell_items(items, more);
                 *notes = notes.max(more_notes);
                 *inline_heights |= more_heights;
+                *tall_images |= more_tall;
             }
             (segment, _) => {
                 if is_row {
@@ -1497,6 +1507,8 @@ enum Segment {
         height: Option<BlockHeight>,
         /// 行内の要素の `line-height` を持つ字がある。
         inline_heights: bool,
+        /// 行の送りより背の高い文中の画像がある。項目を作るときに立てる。
+        tall_images: bool,
         /// `border-radius` for the block background box.
         radius: f32,
         /// `break-inside: avoid`.
@@ -5447,14 +5459,14 @@ fn lay_out_of_flow(
                     items,
                     *align,
                     break_style,
-                    Strut::boxed(place.pitch, *height),
+                    Strut::boxed(place.pitch, *height, vertical),
                 );
                 breaker.shared = Some(shared);
                 let mut lines = Vec::new();
                 while let Some(line) = breaker.next_line(len) {
                     #[cfg(test)]
                     OUT_OF_FLOW_LINES.with(|w| w.set(w.get() + 1));
-                    used += line_advance(&line, Strut::boxed(place.pitch, *height));
+                    used += line_advance(&line, Strut::boxed(place.pitch, *height, vertical));
                     if used > limit {
                         if shared.paper {
                             break;
@@ -5465,13 +5477,13 @@ fn lay_out_of_flow(
                 }
                 // `text-wrap: balance` などは、行の数がページに収まる長さのときだけ組み直す。
                 if break_style.wrap != TextWrap::Wrap {
-                    let strut = Strut::boxed(place.pitch, *height);
+                    let strut = Strut::boxed(place.pitch, *height, vertical);
                     lines =
                         break_lines_styled(items, *align, len, break_style, Some(shared), strut);
                 }
                 if !vertical {
                     let rows = fit_rows(&lines, |l| {
-                        line_advance(l, Strut::boxed(place.pitch, *height))
+                        line_advance(l, Strut::boxed(place.pitch, *height, vertical))
                     });
                     used += rows.iter().map(|(_, fit)| fit.extra).sum::<f32>();
                     if used > limit {
@@ -5658,7 +5670,9 @@ fn lay_out_of_flow(
                 at += inner_cs;
                 let len = (content - inner_is - inner_ie - indent).max(0.0);
                 let head = is + inner_is + indent;
-                let rows = fit_rows(&lines, |l| line_advance(l, Strut::new(place.pitch)));
+                let rows = fit_rows(&lines, |l| {
+                    line_advance(l, Strut::new(place.pitch, vertical))
+                });
                 for (number, (line, (advance, fit))) in lines.iter().zip(rows).enumerate() {
                     let from = page.items.len();
                     if vertical {
@@ -6492,6 +6506,7 @@ impl Generator<'_, '_, '_> {
             (style.width, style.height),
             self.vertical,
             self.line,
+            false,
         )
         .unwrap_or_else(|| {
             let (w, h) = (image.width().max(1) as f32, image.height().max(1) as f32);
@@ -6510,6 +6525,9 @@ impl Generator<'_, '_, '_> {
             advance,
             cross,
             lift: Some(rise),
+            valign: BoxAlign::Baseline,
+            font: style.font_size,
+            at: u32::MAX,
             hidden: style.visibility_hidden,
             meta: Some(Box::new(ImageMeta {
                 href: None,
@@ -8746,6 +8764,8 @@ struct LineExtent {
     pitch: f32,
     /// The length of a line (along the line).
     length: f32,
+    /// The size of the page across the lines: a taller image keeps its own block.
+    cross: f32,
 }
 
 /// 根の `svg` の始まりのタグ（`>` の手前まで）。引用符の中の `>` は終わりにしない。
@@ -9102,6 +9122,8 @@ fn sized_svg(markup: &str, uses: SvgUses, cx: SvgContext<'_>) -> Option<Arc<[u8]
 /// The size an `<img>` takes when it sits in the line of text, or `None` when it keeps its own
 /// block: with an effect that needs its own box (`object-fit`, a transform, a shadow, ...), or too big
 /// for a line. The size is the CSS size, else the intrinsic size scaled to the one CSS length.
+/// With `tall`, an image bigger than a line still sits in the text while it fits across the page and
+/// its `display` is inline; the line breaker makes it no wider than the line.
 fn small_inline_image(
     image: &ImageHandle,
     style: &ComputedStyle,
@@ -9109,6 +9131,7 @@ fn small_inline_image(
     size: (Option<f32>, Option<f32>),
     vertical: bool,
     line: LineExtent,
+    tall: bool,
 ) -> Option<(f32, f32, f32)> {
     if style.object_fit.is_some()
         || style.aspect_ratio.is_some()
@@ -9137,13 +9160,16 @@ fn small_inline_image(
         return None;
     }
     let (along, cross) = if vertical { (h, w) } else { (w, h) };
-    if cross > line.pitch || along > line.length {
+    if (cross > line.pitch || along > line.length)
+        && (!tall || style.flags.own_block() || cross > line.cross)
+    {
         return None;
     }
     Some((w, h, style.baseline_shift * style.font_size))
 }
 
 /// 表のセルの中の画像の大きさ。行の長さとページの高さに収まるように縮め、行内の画像にする。
+/// 紙の版面では縮めず、宣言した大きさで置く。
 fn cell_image(
     image: &ImageHandle,
     style: &ComputedStyle,
@@ -9151,6 +9177,7 @@ fn cell_image(
     vertical: bool,
     length: f32,
     across: f32,
+    paper: bool,
 ) -> Option<(f32, f32, f32)> {
     let (w, h, rise) = small_inline_image(
         image,
@@ -9160,10 +9187,15 @@ fn cell_image(
         LineExtent {
             pitch: f32::INFINITY,
             length: f32::INFINITY,
+            cross: f32::INFINITY,
         },
+        false,
     )?;
     let (along, cross) = if vertical { (h, w) } else { (w, h) };
-    let scale = (length / along).min(across / cross).min(1.0);
+    let scale = match paper {
+        true => 1.0,
+        false => (length / along).min(across / cross).min(1.0),
+    };
     Some((w * scale, h * scale, rise))
 }
 
@@ -9489,7 +9521,7 @@ impl TextFloatPlanner {
                 .filter(|it| !matches!(it, Item::Indent(_)))
                 .cloned()
                 .collect();
-            for line in break_lines(&measured, TextAlign::Start, 1.0e6) {
+            for line in break_lines(&measured, TextAlign::Start, 1.0e6, cx.vertical) {
                 let len: f32 = line.items.iter().map(|it| it.advance()).sum();
                 max_content = max_content.max(len);
             }
@@ -9771,6 +9803,11 @@ fn chapter_segments(
         } else {
             geometry.content_width()
         },
+        cross: if vertical {
+            geometry.content_width()
+        } else {
+            geometry.content_height()
+        },
     };
     let mut line = extent(geometry);
     let mut segments = Vec::new();
@@ -10049,6 +10086,8 @@ fn chapter_segments(
         // 行の箱の飾りは、行の要素までから取る。
         let box_len = cell.map_or(block_len, |c| c.row_depth);
         let mut items: Vec<Item> = Vec::new();
+        // `items` に送りより背の高い画像を入れたら立てる。区間へ移すときに取る。
+        let tall_images = std::cell::Cell::new(false);
         // Default first-line indent: 1em for paragraphs that are not
         // centred or end aligned, unless CSS sets text-indent
         // (an inherited value counts as set, even when it is zero).
@@ -10153,6 +10192,9 @@ fn chapter_segments(
                     cross,
                     hidden: block_style.visibility_hidden,
                     lift: None,
+                    valign: BoxAlign::Baseline,
+                    font: 0.0,
+                    at: u32::MAX,
                     meta,
                 });
             } else if vertical && marker.len() > 1 {
@@ -10539,6 +10581,7 @@ fn chapter_segments(
                         debug_assert!(seen || items.iter().all(no_line_height), "印の無い指定");
                         seen
                     },
+                    tall_images: tall_images.take(),
                     items: std::mem::take(items),
                     align: flow_align(&block_style, vertical),
                     chapter,
@@ -12469,8 +12512,13 @@ fn chapter_segments(
                                 size.0 = Some(width * part);
                             }
                         }
-                        let in_line = (block_has_text && fits)
-                            .then(|| small_inline_image(&img, &img_style, size, vertical, line))
+                        // 表の行の中では、字の無いブロックの画像も行の中に置く。
+                        let in_line = (fits && (block_has_text || in_row))
+                            .then(|| {
+                                // 向きを変えた箱は行を送りで積むので、背の高い画像は入れない。
+                                let tall = writing_override.is_none();
+                                small_inline_image(&img, &img_style, size, vertical, line, tall)
+                            })
                             .flatten()
                             .or_else(|| {
                                 (in_row && fits)
@@ -12486,19 +12534,25 @@ fn chapter_segments(
                                             vertical,
                                             line.length,
                                             across,
+                                            run_shared.paper,
                                         )
                                     })
                                     .flatten()
                             });
                         if let Some((width, height, rise)) = in_line {
+                            let cross = if vertical { width } else { height };
+                            tall_images.set(tall_images.get() || cross > line.pitch);
                             items.push(Item::InlineImage {
                                 image: img,
                                 width,
                                 height,
                                 advance: if vertical { height } else { width },
-                                cross: if vertical { width } else { height },
+                                cross,
                                 hidden: img_style.visibility_hidden,
                                 lift: Some(rise),
+                                valign: img_style.box_align(),
+                                font: img_style.font_size,
+                                at: u32::try_from(inline.char_offset()).unwrap_or(u32::MAX),
                                 meta: Some(Box::new(ImageMeta {
                                     href: (!is_svg_markup).then(|| src.clone()),
                                     alt,
@@ -12708,6 +12762,9 @@ fn chapter_segments(
                     &mut |_| false,
                 );
             }
+        }
+        if block_style.text_indent.is_none() && indent != 0.0 {
+            drop_default_indent(&mut items);
         }
         items.push(Item::Break(NO_BREAK_OFFSET));
         if block.tag == "caption" && block_style.caption_side == CaptionSide::Bottom {
@@ -12924,6 +12981,28 @@ impl BoxTree {
     }
 }
 
+/// 画像だけの行（`<br>` で区切った形）には、本に指定の無い字下げを掛けない。
+fn drop_default_indent(items: &mut [Item]) {
+    if !matches!(items.first(), Some(Item::Indent(_))) {
+        return;
+    }
+    let first_line = items[1..]
+        .iter()
+        .take_while(|i| !matches!(i, Item::Break(_)));
+    let mut images = false;
+    for item in first_line {
+        match item {
+            Item::InlineImage { lift: Some(_), .. } => images = true,
+            item if !shows_something(item) => {}
+            _ => return,
+        }
+    }
+    if images {
+        // 欧文の並びが項目の番号を控えているので、番号は動かさずに空きにする。
+        items[0] = Item::Indent(0.0);
+    }
+}
+
 /// The rule an `<hr>` draws, from its computed style: the widest border
 /// side, else a background of the element's own thickness (`border: 0;
 /// height: 2px; background: …`). `None` when the style draws nothing
@@ -12989,19 +13068,37 @@ struct Line {
     /// True for the last line of a block (justify does not stretch it).
     ends_paragraph: bool,
     align: TextAlign,
-    /// `text-justify: inter-character`: 両端揃えで、keep-all の語の中も空ける。
-    inter_character: bool,
+    /// 下の 2 つの旗。行の型を大きくしないように、1 バイトにまとめる。
+    flags: u8,
     /// 次の行と同じページに置く（ページを分けない式の途中）。
     holds_next: bool,
     /// 強制の改行が作る空行なら、その改行の本文の位置。ほかは `NO_BREAK_OFFSET`。
     break_offset: u32,
-    /// 指定のあるブロックの行は、組んだときに量った物を持つ。持つ行を支柱に指定があるときに
-    /// 読むのは、作ったときと同じ支柱だけ（[`line_metrics`] は持った物を返し、支柱を見直さない）。
-    /// 指定の無い支柱（[`Strut::new`]）で読むのは、紙の版面の行を置く側が持った物を使うため。
+    /// 指定のあるブロックの行と、数える画像のある行は、組んだときに量った物を持つ。持つ行を
+    /// 支柱に指定があるときに読むのは、作ったときと同じ支柱だけ（[`line_metrics`] は持った物を
+    /// 返し、支柱を見直さない）。指定の無い支柱（[`Strut::new`]）で読むのは、紙の版面の行を置く側が
+    /// 持った物を使うため。
     metrics: Option<LineMetrics>,
 }
 
 impl Line {
+    /// `text-justify: inter-character`: 両端揃えで、keep-all の語の中も空ける。
+    const INTER_CHARACTER: u8 = 1;
+    /// 文中の画像がある。無い行は、画像のための走査を省く。
+    const IMAGES: u8 = 2;
+
+    fn flags(inter_character: bool, images: bool) -> u8 {
+        u8::from(inter_character) * Self::INTER_CHARACTER + u8::from(images) * Self::IMAGES
+    }
+
+    fn inter_character(&self) -> bool {
+        self.flags & Self::INTER_CHARACTER != 0
+    }
+
+    fn images(&self) -> bool {
+        self.flags & Self::IMAGES != 0
+    }
+
     /// 字の下の端より下に残す長さ。`None` は [`under_text`]。
     fn under(&self) -> Option<f32> {
         self.metrics.map(|m| m.under).filter(|u| !u.is_nan())
@@ -13076,6 +13173,12 @@ const FIRST_LINE_ITEMS: usize = 48;
 #[derive(Clone)]
 struct LineBreaker<'a> {
     items: &'a [Item],
+    /// 文中の画像を 1 度でも読んだ。それより後の行だけ、画像があるかを調べる。
+    has_images: bool,
+    /// 組んでいる行に画像がある。持ち越しと読んだ項目で立てる。多めに立っても害は無い。
+    line_image: bool,
+    /// 組んでいる行に、行の高さに数える画像（[`counts_in_height`]）がある。
+    line_counted: bool,
     /// 行の高さを決める指定。指定のある横組みのブロックでは、行を返すときに下の余りを入れる。
     strut: Option<Strut>,
     /// `items[pos]` の前に読む項目（分けた式や、置き換えた本文の字）。次に読む項目が末尾に来る
@@ -13218,6 +13321,9 @@ impl<'a> LineBreaker<'a> {
         Self {
             items,
             strut: None,
+            has_images: false,
+            line_image: false,
+            line_counted: false,
             pending: Vec::new(),
             word_buffer: Vec::new(),
             after_space: false,
@@ -13461,7 +13567,7 @@ impl<'a> LineBreaker<'a> {
             items,
             ends_paragraph,
             align,
-            inter_character: self.inter_character,
+            flags: Line::flags(self.inter_character, false),
             holds_next,
             break_offset: NO_BREAK_OFFSET,
             metrics: None,
@@ -13519,8 +13625,12 @@ impl<'a> LineBreaker<'a> {
     /// 回り込みで狭くなった行の残りに入らないが、回り込みの無い行には丸ごと入る、
     /// 分けられる式か。行に何も無ければ、空の行を置いて回り込みの下へ進む。
     fn moves_past_float(&self, item: &Item, line: &[Item], max_len: f32) -> bool {
-        let Item::Math { advance, extra, .. } = item else {
-            return false;
+        let (advance, extra) = match item {
+            Item::Math { advance, extra, .. } => (advance, extra),
+            Item::InlineImage { lift: Some(_), .. } => {
+                return image_moves_past_float(item, self.full_len, max_len);
+            }
+            _ => return false,
         };
         let Some(full) = self.full_len.filter(|&full| full > max_len + 0.5) else {
             return false;
@@ -13626,9 +13736,19 @@ impl<'a> LineBreaker<'a> {
     }
 
     fn next_line(&mut self, max_len: f32) -> Option<Line> {
+        self.line_image = false;
+        self.line_counted = false;
+        if self.has_images {
+            for item in &self.carry {
+                self.line_image |= is_aligned_image(item);
+                self.line_counted |= self.strut.is_some_and(|s| counts_in_height(item, s));
+            }
+        }
         let mut line = self.break_line(max_len)?;
         self.last_len = line.items.len();
-        if let Some(strut) = self.strut.filter(|s| s.block.is_some()) {
+        line.flags = Line::flags(line.inter_character(), self.line_image);
+        let counted = self.line_counted;
+        if let Some(strut) = self.strut.filter(|s| s.block.is_some() || counted) {
             line.metrics = Some(line_metrics(&line, strut));
         }
         Some(line)
@@ -13896,6 +14016,27 @@ impl<'a> LineBreaker<'a> {
             // 行頭のルビは、前の行の字へ掛けない（その側は親文字の外に空ける）。
             let unhung;
             let item = match item {
+                Item::InlineImage { lift: Some(_), .. } => {
+                    self.has_images = true;
+                    // 紙の版面の画像は、本の宣言した大きさで置く。
+                    let shrunk = if self.shared.is_some_and(|shared| shared.paper) {
+                        None
+                    } else {
+                        fitted_image(item, &line, max_len - used)
+                    };
+                    let placed = match shrunk {
+                        Some(shrunk) => {
+                            unhung = shrunk;
+                            &unhung
+                        }
+                        None => item,
+                    };
+                    self.line_image = true;
+                    if let Some(strut) = self.strut {
+                        self.line_counted |= counts_in_height(placed, strut);
+                    }
+                    placed
+                }
                 Item::Ruby {
                     base,
                     rt,
@@ -14387,14 +14528,14 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32
                     // 分ける位置の印と行末のハイフンは、前の字に付ける。印の後ろの語の続きにも
                     // 空けない（印で区切れるので、そこの字には `joined` が付いていない）。
                     let hyphen = matches!(line.items[i], Item::Hyphen { .. })
-                        || (!line.inter_character && continues_hyphenated_word(&line.items, i));
+                        || (!line.inter_character() && continues_hyphenated_word(&line.items, i));
                     let joined = line.items[i].joined()
-                        && (!line.inter_character
+                        && (!line.inter_character()
                             || splits_spaced_script(line, i)
                             || is_em_dash_pair(&line.items[i - 1], &line.items[i]));
                     let mark = line.items[i].attaches_to(&line.items[i - 1]);
                     // URL などを `/` の後で分けた所は、折り返せるだけで、字の間は空けない。
-                    let slash = !line.inter_character
+                    let slash = !line.inter_character()
                         && line.items[i - 1].last_glyph().is_some_and(|g| g.ch == '/')
                         && line.items[i]
                             .first_glyph()
@@ -14436,6 +14577,44 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32
             }
         }
     }
+}
+
+/// 行の頭で残りの長さ `room` より長い画像を、収まる大きさに縮めた物。
+/// 画像は少ないので、行分けの本体には展開しない。
+#[inline(never)]
+fn fitted_image(item: &Item, line: &[Item], room: f32) -> Option<Item> {
+    let advance = item.advance();
+    let at_head = line
+        .iter()
+        .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)));
+    (at_head && advance > room && room > 1.0).then(|| shrink_image(item, room / advance))
+}
+
+/// 回り込みで狭い行では縮むが、広い行なら縮まない画像は、下へ送る。
+#[inline(never)]
+fn image_moves_past_float(item: &Item, full_len: Option<f32>, max_len: f32) -> bool {
+    let advance = item.advance();
+    full_len.is_some_and(|full| full > max_len + 0.5 && advance > max_len && advance <= full)
+}
+
+/// 行より長い行内の画像を、縦横の比を保って縮めた写し。
+fn shrink_image(item: &Item, factor: f32) -> Item {
+    let mut shrunk = item.clone();
+    if let Item::InlineImage {
+        width,
+        height,
+        advance,
+        cross,
+        ..
+    } = &mut shrunk
+    {
+        // 丸めの誤差で次の行へ送らないように、わずかに小さくする。
+        let factor = factor * 0.99999;
+        for size in [width, height, advance, cross] {
+            *size *= factor;
+        }
+    }
+    shrunk
 }
 
 /// 分ける位置の後ろに来ると、語の途中になる字。
@@ -14519,6 +14698,8 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
+    /// 表の欄で、画像の行を探して調べた行の数。
+    pub(crate) static CELL_IMAGE_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// 流れから外す箱を組もうとして、行に分けた数。
     pub(crate) static OUT_OF_FLOW_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// 1 ページ目だけを組むときに、長さを見積もったブロックの数。
@@ -14538,24 +14719,36 @@ struct KeptMeasure {
 
 /// px を 1/4 px 単位の整数にする。行の高さに使う。型を大きくしないように整数で持つ。
 /// 箱の中の行と、位置を先に読む所の、1 行の厚み。紙の版面の行は本の行の高さで積む。
-fn line_cross_advance(line: &Line, pitch: f32) -> f32 {
-    line_advance(line, Strut::new(pitch))
+fn line_cross_advance(line: &Line, pitch: f32, vertical: bool) -> f32 {
+    line_advance(line, Strut::new(pitch, vertical))
 }
 
 /// 箱（表のセル、flex・grid の項目）の中の行ごとの、積む向きの位置と高さ。紙の版面は本の行の高さで
 /// 積み、ほかは `pitch * factor` ずつ。位置は行の番号から掛けて出し、足し込まない（端数が変わらない）。
-fn line_slots(lines: &[Line], paper: bool, pitch: f32, factor: f32) -> Vec<(f32, f32)> {
+fn line_slots(
+    lines: &[Line],
+    paper: bool,
+    pitch: f32,
+    factor: f32,
+    vertical: bool,
+) -> Vec<(f32, f32)> {
     let mut at = 0.0;
+    // 背の高い画像の行が、決まった送りより多く取った分の合計。
+    let mut taller = 0.0;
     lines
         .iter()
         .enumerate()
         .map(|(i, line)| {
             if paper {
-                let step = line_cross_advance(line, pitch);
+                let step = line_cross_advance(line, pitch, vertical);
                 at += step;
                 (at - step, step)
             } else {
-                (i as f32 * pitch * factor, pitch * factor)
+                let fixed = pitch * factor;
+                let step = tall_image_step(line, pitch, vertical).map_or(fixed, |s| s.max(fixed));
+                let start = i as f32 * pitch * factor + taller;
+                taller += step - fixed;
+                (start, step)
             }
         })
         .collect()
@@ -14671,30 +14864,31 @@ struct Strut {
 
 impl Strut {
     /// 要素の `line-height` を読まない所（表、箱、流れから外した箱）。
-    fn new(pitch: f32) -> Self {
+    fn new(pitch: f32, vertical: bool) -> Self {
         Self {
             pitch,
             snaps: false,
             block: None,
             scale: 0.0,
             notes: 0.0,
-            vertical: false,
+            vertical,
         }
     }
 
     /// 段落の流れの外で行を組む所。紙の版面の指定だけを読む。
-    fn boxed(pitch: f32, height: Option<BlockHeight>) -> Self {
+    fn boxed(pitch: f32, height: Option<BlockHeight>, vertical: bool) -> Self {
         let block = height.filter(|h| h.paper);
         Self {
             block,
             scale: if block.is_some() { 1.0 } else { 0.0 },
-            ..Self::new(pitch)
+            ..Self::new(pitch, vertical)
         }
     }
 
-    /// どの行も `pitch` の行の送りか。行の数だけで入る量を数えられる。
-    fn even(&self, pitch: f32) -> bool {
-        self.scale == 0.0 && self.notes <= pitch
+    /// どの行も `pitch` の行の送りか。行の数だけで入る量を数えられる。`images` は文中の画像がある
+    /// こと（画像の行は送りより高くなりうる）。
+    fn even(&self, pitch: f32, images: bool) -> bool {
+        self.scale == 0.0 && self.notes <= pitch && !images
     }
 
     /// 本文の流れのブロック。指定の無い見出しは行の送りの倍数に切り上げる。
@@ -14827,6 +15021,8 @@ struct LineMetrics {
     vertical: bool,
     /// 紙の版面の行。行の中の字は、置く側の送りでなく、この行の送りから位置を決める。
     paper: bool,
+    /// 縦組みの、送りを整数倍にした画像だけの列。画像は列の右の端（頭の側）にそろえる。
+    flush: bool,
 }
 
 impl LineMetrics {
@@ -14886,6 +15082,214 @@ impl LineMetrics {
     }
 }
 
+/// 文中の画像のある行があるか。行の数だけ調べるので、欄ごとに 1 度だけ呼ぶ。
+fn has_image_line(lines: &[Line]) -> bool {
+    lines.iter().any(|line| {
+        #[cfg(test)]
+        CELL_IMAGE_LOOKS.with(|looks| looks.set(looks.get() + 1));
+        line.images()
+    })
+}
+
+/// 行の高さに数える画像。指定のあるブロックは全部、指定の無いブロックは行の送りの箱に収まらないもの。
+fn counts_in_height(item: &Item, strut: Strut) -> bool {
+    match item {
+        Item::InlineImage {
+            height,
+            cross,
+            lift: Some(rise),
+            valign,
+            font,
+            ..
+        } => {
+            strut.block.is_some() || !fits_pitch_box(*height, *cross, *rise, *valign, *font, strut)
+        }
+        _ => false,
+    }
+}
+
+/// 指定の無いブロックの画像が、行の送りの箱（基準線の上が送りの 0.88、下が 0.12）に収まるか。
+/// 収まる画像は行の高さを変えない。縦組みは字も画像も行の中央にそろえるので、幅だけを見る。
+fn fits_pitch_box(
+    height: f32,
+    cross: f32,
+    rise: f32,
+    valign: BoxAlign,
+    font: f32,
+    strut: Strut,
+) -> bool {
+    let pitch = strut.pitch;
+    if strut.vertical {
+        return cross <= pitch;
+    }
+    let under = under_text(pitch);
+    let head = pitch - under;
+    match valign {
+        BoxAlign::Top | BoxAlign::Bottom => height <= pitch,
+        BoxAlign::Middle => {
+            height / 2.0 + font * 0.25 <= head && height / 2.0 - font * 0.25 <= under
+        }
+        BoxAlign::Baseline => height + rise <= head && -rise <= under,
+    }
+}
+
+/// 文中の画像（一覧の印でないもの）。
+fn is_aligned_image(item: &Item) -> bool {
+    matches!(item, Item::InlineImage { lift: Some(_), .. })
+}
+
+/// 縦組みの文中の画像が行に要る幅。行の中央に置いて `rise` だけ右（上げ）か左（下げ）へ
+/// 寄せるので、両側にその分を取る。`top` と `bottom` の画像は行の端に置き、寄せない。
+fn column_image_width(cross: f32, rise: f32, valign: BoxAlign) -> f32 {
+    match valign {
+        BoxAlign::Top | BoxAlign::Bottom => cross,
+        BoxAlign::Middle | BoxAlign::Baseline => cross + 2.0 * rise.abs(),
+    }
+}
+
+/// 行が `pitch` の送りのままで、送りの外へはみ出さないか。
+fn keeps_pitch(line: &Line, strut: Strut, pitch: f32) -> bool {
+    let metrics = line_metrics(line, strut);
+    metrics.advance <= pitch && metrics.overflow() == (0.0, 0.0)
+}
+
+/// 行の送りより大きい文中の画像がある行が、行の積む向きに取る長さ。行を決まった送りで
+/// 積む箱（表の欄）が使う。無ければ `None`。
+fn tall_image_step(line: &Line, pitch: f32, vertical: bool) -> Option<f32> {
+    if !line.images() {
+        return None;
+    }
+    let tallest = line
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::InlineImage {
+                cross,
+                lift: Some(rise),
+                valign,
+                ..
+            } if *cross > pitch => Some(match vertical {
+                true => column_image_width(*cross, *rise, *valign),
+                false => *cross,
+            }),
+            _ => None,
+        })
+        .fold(0.0, f32::max);
+    (tallest > pitch).then(|| line_advance(line, Strut::new(pitch, vertical)))
+}
+
+/// ページに置いた行の、文中の画像の本文の位置を控える。字の無いページの範囲を決める。
+fn note_image_places(line: &Line, page: usize, marks: &mut Vec<(usize, usize)>) {
+    if !line.images() {
+        return;
+    }
+    // 使うのは字の無いページのいちばん小さい位置だけなので、同じページは 1 つにまとめる。
+    for item in &line.items {
+        if let Item::InlineImage { at, .. } = item {
+            if *at != u32::MAX {
+                match marks.last_mut() {
+                    Some(last) if last.0 == page => last.1 = last.1.min(*at as usize),
+                    _ => marks.push((page, *at as usize)),
+                }
+            }
+        }
+    }
+}
+
+/// 文中の画像を行の高さに入れる。字の分の高さは `metrics` に入っている。
+///
+/// 基準線は字の下の端。指定の無いブロックで、行の送りに収まるずらしの無い画像は、数えない
+/// （行の送りの中に置く）。
+fn add_images(metrics: &mut LineMetrics, line: &Line, strut: Strut) {
+    let specified = strut.block.is_some();
+    // 基準線の上と下の長さ、`top` と `bottom` の画像の高さ。
+    let (mut above, mut below, mut top, mut bottom, mut cross_max) =
+        (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut counted = false;
+    for item in &line.items {
+        if let Item::InlineImage {
+            height,
+            cross,
+            lift: Some(rise),
+            valign,
+            font,
+            ..
+        } = item
+        {
+            if !specified && fits_pitch_box(*height, *cross, *rise, *valign, *font, strut) {
+                continue;
+            }
+            counted = true;
+            // 指定の無いブロックの行の送りに収まる画像は、字と同じく寄せた分で行を広げない。
+            cross_max = cross_max.max(match specified || *cross > strut.pitch {
+                true => column_image_width(*cross, *rise, *valign),
+                false => *cross,
+            });
+            match valign {
+                BoxAlign::Top => top = top.max(*height),
+                BoxAlign::Bottom => bottom = bottom.max(*height),
+                BoxAlign::Middle => {
+                    above = above.max(height / 2.0 + font * 0.25);
+                    below = below.max(height / 2.0 - font * 0.25);
+                }
+                BoxAlign::Baseline => {
+                    above = above.max(height + rise);
+                    below = below.max(-rise);
+                }
+            }
+        }
+    }
+    if !counted {
+        return;
+    }
+    let only_images = !line
+        .items
+        .iter()
+        .any(|item| !is_aligned_image(item) && shows_something(item));
+    let snap = |advance: f32| match strut.snaps {
+        true => (advance / strut.pitch).ceil() * strut.pitch,
+        false => advance,
+    };
+    if strut.vertical {
+        // 縦組みは字も画像も行の中央にそろえる。
+        let need = metrics.advance.max(cross_max);
+        metrics.advance = snap(need);
+        // 指定の無いブロックの画像だけの列は、画像の段と同じく行の送りの整数倍にし、
+        // 画像を列の右の端（頭の側）に置く。
+        if only_images && strut.block.is_none() && cross_max > strut.pitch {
+            metrics.advance = (need / strut.pitch).ceil() * strut.pitch;
+            metrics.flush = true;
+        }
+        return;
+    }
+    if only_images {
+        let need = (above + below).max(top).max(bottom);
+        match strut.block {
+            Some(block) => {
+                metrics.advance = block.line.max(need);
+                metrics.under = below;
+            }
+            None => {
+                metrics.advance = (need / strut.pitch).ceil() * strut.pitch;
+                // 画像は行の頭の端に置く。
+                metrics.under = metrics.advance - (need - below);
+            }
+        }
+        return;
+    }
+    let under = metrics.under_or(metrics.advance);
+    let head = metrics.advance - under;
+    let mut new_under = under.max(below);
+    let mut advance = new_under + head.max(above);
+    if top > advance {
+        new_under += top - advance;
+        advance = top;
+    }
+    advance = advance.max(bottom);
+    metrics.advance = snap(advance);
+    metrics.under = new_under;
+}
+
 /// 1 行の高さの量を、行の項目を 1 回なめて求める。先読みも実際の行もこれで決める。
 ///
 /// 指定の無いブロックは行の送りで、行の送りより大きい字の行と、行内で高い指定を持つ行は広げる。
@@ -14904,6 +15308,15 @@ fn line_metrics(line: &Line, strut: Strut) -> LineMetrics {
 
 /// [`line_metrics`] の、持った値を見ずに量る形。
 fn measure_line(line: &Line, strut: Strut) -> LineMetrics {
+    let mut metrics = text_metrics(line, strut);
+    if line.images() {
+        add_images(&mut metrics, line, strut);
+    }
+    metrics
+}
+
+/// [`line_metrics`] の、文中の画像を除いた分。
+fn text_metrics(line: &Line, strut: Strut) -> LineMetrics {
     let mut metrics = LineMetrics {
         advance: 0.0,
         under: f32::NAN,
@@ -14912,10 +15325,15 @@ fn measure_line(line: &Line, strut: Strut) -> LineMetrics {
         font: 0.0,
         vertical: strut.vertical,
         paper: strut.block.is_some_and(|b| b.paper),
+        flush: false,
     };
     let Some(block) = strut.block else {
         let mut own_height = 0.0f32;
-        for item in &line.items {
+        for item in line
+            .items
+            .iter()
+            .filter(|i| !(line.images() && is_aligned_image(i)))
+        {
             metrics.font = metrics.font.max(item_font(item));
             if strut.scale > 0.0 {
                 item_heights(item, &mut |_, own| {
@@ -14958,7 +15376,11 @@ fn measure_line(line: &Line, strut: Strut) -> LineMetrics {
     };
     // ずらしも圏点も無い字は、大きさと指定が同じなら高さも範囲も同じなので、続く分は数えない。
     let mut counted = (f32::NAN, f32::NAN);
-    for item in &line.items {
+    for item in line
+        .items
+        .iter()
+        .filter(|i| !(line.images() && is_aligned_image(i)))
+    {
         if let Item::Glyph(g) = item {
             if g.baseline_shift() == 0.0 && g.emphasis().is_none() {
                 let own = g.deco.as_deref().map_or(0.0, |d| d.line_height);
@@ -15570,7 +15992,7 @@ fn decoration_gap(font_size: f32) -> f32 {
 /// Emit one vertical column into the page at column centre `x_center`.
 fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, advance: f32, max_len: f32) {
     let from = page.items.len();
-    let ink = place_column(page, line, x_center, top, max_len);
+    let ink = place_column(page, line, x_center, top, advance, max_len);
     let rect = Rect::new(x_center - advance / 2.0, top, advance, max_len);
     page.push_line(
         from,
@@ -15583,10 +16005,19 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, advance: f
 }
 
 /// 列の中身をページに置く。行は控えず、本文の字形の囲みと範囲を返す。
-fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: f32) -> LineInk {
+fn place_column(
+    page: &mut Page,
+    line: &Line,
+    x_center: f32,
+    top: f32,
+    // 列の厚み。画像の `top`・`bottom` を寄せる。
+    thickness: f32,
+    max_len: f32,
+) -> LineInk {
     let mut ink = LineInk::default();
     let (offset, gaps, space_gap) = align_offsets(line, max_len, line.align);
     let mut links = LinkTracker::new(true);
+    let flush = line.metrics.is_some_and(|m| m.flush);
     let mut y = top + offset;
     for (idx, item) in line.items.iter().enumerate() {
         y += gaps.get(idx).copied().unwrap_or(0.0);
@@ -15733,6 +16164,7 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
                         &row,
                         x_center + side * size / 4.0,
                         y,
+                        0.0,
                         max_len,
                     ));
                 }
@@ -15849,15 +16281,30 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
                 height,
                 advance,
                 lift,
+                valign,
                 meta,
                 hidden,
                 ..
             } => {
                 if !*hidden {
+                    // `top` は行の右の端、`bottom` は左の端。
+                    let left = match valign {
+                        BoxAlign::Top => x_center + thickness / 2.0 - width,
+                        BoxAlign::Bottom => x_center - thickness / 2.0,
+                        // 上げ下げは字と同じで、右へ送る。
+                        // 整数倍に広げた画像だけの列は、画像ごとに、寄せの分を含む幅を右の端にそろえる。
+                        _ => {
+                            let rise = lift.unwrap_or(0.0);
+                            let spare = match flush {
+                                true => thickness - column_image_width(*width, rise, *valign),
+                                false => 0.0,
+                            };
+                            x_center - width / 2.0 + rise + spare / 2.0
+                        }
+                    };
                     page.items.push(DisplayItem::Image(ImagePlacement {
                         rect: Rect {
-                            // 上げ下げは字と同じで、右へ送る。
-                            x: x_center - width / 2.0 + lift.unwrap_or(0.0),
+                            x: left,
                             y,
                             width: *width,
                             height: *height,
@@ -16279,11 +16726,20 @@ fn place_row(
                 height,
                 advance,
                 lift,
+                valign,
+                font,
                 meta,
                 hidden,
                 ..
             } => {
                 let top = match lift {
+                    Some(_) if *valign == BoxAlign::Top => line_top,
+                    Some(_) if *valign == BoxAlign::Bottom => {
+                        (y_top + pitch - height).max(line_top)
+                    }
+                    Some(_) if *valign == BoxAlign::Middle => {
+                        (y_top + pitch - under - height / 2.0 - font * 0.25).max(line_top)
+                    }
                     // The bottom edge on the baseline (the same line as the glyphs'),
                     // kept inside the row.
                     Some(rise) => (y_top + pitch - under - rise - height).max(line_top),
@@ -17179,31 +17635,6 @@ fn images_within(items: &[Item], len: f32, across: f32) -> std::borrow::Cow<'_, 
     std::borrow::Cow::Owned(items)
 }
 
-/// 行の中の画像の、行を重ねる向きの長さの最大。画像が無ければ 0。
-fn image_thickness(line: &Line) -> f32 {
-    line.items
-        .iter()
-        .map(|item| match item {
-            Item::InlineImage { cross, .. } => *cross,
-            _ => 0.0,
-        })
-        .fold(0.0, f32::max)
-}
-
-/// 画像が行の厚み `step` からはみ出す長さ。
-fn image_grow(line: &Line, step: f32) -> f32 {
-    (image_thickness(line) - step).max(0.0)
-}
-
-/// 表のセルの行の厚みと、足す分。画像は行の下へ伸びるので、その分も足す。
-fn cell_rows(lines: &[Line], advance_of: impl Fn(&Line) -> f32) -> Vec<(f32, RowFit)> {
-    let mut rows = fit_rows(lines, advance_of);
-    for (line, (advance, fit)) in lines.iter().zip(&mut rows) {
-        fit.extra = fit.extra.max(image_thickness(line) - *advance);
-    }
-    rows
-}
-
 /// 欄の長さに合わせて、行の頭の字下げと右の端の空きを切る。合わせて欄の 4 分の 3 までで、
 /// いちばん大きい字 1 つ分は残す。
 fn cap_cell_spaces(items: &mut std::borrow::Cow<'_, [Item]>, len: f32, font_size: f32) {
@@ -17329,7 +17760,7 @@ fn emit_table(
             &items,
             TextAlign::Start,
             &cell.line_style,
-            Strut::boxed(pitch, cell.height),
+            Strut::boxed(pitch, cell.height, vertical),
         );
         breaker.shared = Some(shared);
         breaker.overflow_room = pad_of(cell);
@@ -17341,14 +17772,18 @@ fn emit_table(
     };
     // 式のために足す厚みは、行の位置とは別に数えて足す。
     let rows_of = |lines: &[Line], factor: f32| {
-        cell_rows(lines, |line| match shared.paper {
-            true => line_cross_advance(line, pitch),
-            false => pitch * factor,
+        fit_rows(lines, |line| match shared.paper {
+            true => line_cross_advance(line, pitch, vertical),
+            // 位置と同じ行の厚みにする（画像の行は送りより厚い。`line_slots`）。
+            false => tall_image_step(line, pitch, vertical)
+                .map_or(pitch * factor, |step| step.max(pitch * factor)),
         })
     };
-    let line_slots = |lines: &[Line], factor| line_slots(lines, shared.paper, pitch, factor);
-    let lines_extent = |lines: &[Line], factor: f32| {
-        if shared.paper {
+    let line_slots =
+        |lines: &[Line], factor| line_slots(lines, shared.paper, pitch, factor, vertical);
+    // `images` は行に画像があること（`has_image_line`）。セルごとに 1 回だけ調べて渡す。
+    let lines_extent = |lines: &[Line], images: bool, factor: f32| {
+        if shared.paper || images {
             line_slots(lines, factor)
                 .last()
                 .map_or(0.0, |(at, step)| at + step)
@@ -17400,18 +17835,19 @@ fn emit_table(
             }
             wrapped.push(wrap(pc.cell, span_w(pc) - pad_of(pc.cell) * 2.0));
         }
+        let imaged: Vec<bool> = wrapped.iter().map(|lines| has_image_line(lines)).collect();
         let mut row_h = vec![pitch; rows.len()];
-        for (pc, lines) in placed.iter().zip(&wrapped) {
+        for ((pc, lines), &images) in placed.iter().zip(&wrapped).zip(&imaged) {
             if pc.cell.rowspan == 1 {
                 let added: f32 = rows_of(lines, 0.9).iter().map(|(_, fit)| fit.extra).sum();
-                row_h[pc.row] =
-                    row_h[pc.row].max(lines_extent(lines, 0.9) + added + pad_of(pc.cell) * 2.0);
+                row_h[pc.row] = row_h[pc.row]
+                    .max(lines_extent(lines, images, 0.9) + added + pad_of(pc.cell) * 2.0);
             }
         }
-        for (pc, lines) in placed.iter().zip(&wrapped) {
+        for ((pc, lines), &images) in placed.iter().zip(&wrapped).zip(&imaged) {
             if pc.cell.rowspan > 1 {
                 let added: f32 = rows_of(lines, 0.9).iter().map(|(_, fit)| fit.extra).sum();
-                let need = lines_extent(lines, 0.9) + added + pad_of(pc.cell) * 2.0;
+                let need = lines_extent(lines, images, 0.9) + added + pad_of(pc.cell) * 2.0;
                 let last = (pc.row + pc.cell.rowspan - 1).min(rows.len() - 1);
                 let have: f32 = row_h[pc.row..=last].iter().sum();
                 if need > have {
@@ -17523,28 +17959,18 @@ fn emit_table(
             }
             wrapped.push(wrap(pc.cell, span_h(pc) - pad_of(pc.cell) * 2.0));
         }
+        let imaged: Vec<bool> = wrapped.iter().map(|lines| has_image_line(lines)).collect();
         let mut row_w = vec![pitch; rows.len()];
-        for (pc, lines) in placed.iter().zip(&wrapped) {
+        for ((pc, lines), &images) in placed.iter().zip(&wrapped).zip(&imaged) {
             if pc.cell.rowspan == 1 {
-                let grown: f32 = lines_extent(lines, 1.0)
-                    + line_slots(lines, 1.0)
-                        .iter()
-                        .zip(lines)
-                        .map(|(&(_, step), line)| image_grow(line, step))
-                        .sum::<f32>();
-                row_w[pc.row] = row_w[pc.row].max(grown.max(pitch));
+                row_w[pc.row] = row_w[pc.row].max(lines_extent(lines, images, 1.0).max(pitch));
             }
         }
-        // 行をまたぐセルは、画像が出る分だけ最後の行を広げる。
-        for (pc, lines) in placed.iter().zip(&wrapped) {
+        // 行をまたぐセルは、行の厚み（画像を含む）が出る分だけ最後の行を広げる。
+        for ((pc, lines), &images) in placed.iter().zip(&wrapped).zip(&imaged) {
             if pc.cell.rowspan > 1 {
-                let grown: f32 = line_slots(lines, 1.0)
-                    .iter()
-                    .zip(lines)
-                    .map(|(&(_, step), line)| image_grow(line, step))
-                    .sum();
                 let last = (pc.row + pc.cell.rowspan - 1).min(rows.len() - 1);
-                let need = lines_extent(lines, 1.0) + grown;
+                let need = lines_extent(lines, images, 1.0);
                 let have: f32 = row_w[pc.row..=last].iter().sum();
                 if need > have {
                     row_w[last] += need - have;
@@ -17597,25 +18023,23 @@ fn emit_table(
                         mark: RectMark::Plain,
                     }));
                 }
-                let mut added = 0.0;
+                // 画像の行があれば、行の送りを足して積む。
+                let slotted = shared.paper || imaged[i];
                 for (i, (line, (at, step))) in lines.iter().zip(line_slots(lines, 1.0)).enumerate()
                 {
-                    let grow = image_grow(line, step);
-                    let x_center = if shared.paper {
+                    let x_center = if slotted {
                         x_right - at - step / 2.0
                     } else {
                         x_right - pitch * (i as f32 + 0.5)
-                    } - added
-                        - grow / 2.0;
+                    };
                     emit_column(
                         page,
                         line,
                         x_center,
                         y + pad,
-                        step + grow,
+                        step,
                         (h - pad * 2.0).max(10.0),
                     );
-                    added += grow;
                 }
                 if let Some(border) = pc.border.filter(|_| !(empty_hide && cell_empty)) {
                     border_rects(page, x_right - w, y, w, h, border);
@@ -17743,17 +18167,20 @@ fn merge_multicol_segments(
                     align,
                     height,
                     inline_heights,
+                    tall_images,
                     ..
                 },
                 Some(Segment::Text {
                     items: prev_items,
                     height: prev_height,
                     inline_heights: prev_inline,
+                    tall_images: prev_tall,
                     ..
                 }),
             ) = (segment, out.last_mut())
             {
                 *prev_inline |= inline_heights;
+                *prev_tall |= tall_images;
                 // 数の指定の比が同じなら、字が自分の値を持たなくても同じ高さになる。
                 let same_ratio = matches!(
                     (height, *prev_height),
@@ -17860,14 +18287,14 @@ struct Placement {
     lines: Vec<Line>,
 }
 
-fn break_lines(items: &[Item], align: TextAlign, len: f32) -> Vec<Line> {
+fn break_lines(items: &[Item], align: TextAlign, len: f32, vertical: bool) -> Vec<Line> {
     break_lines_styled(
         items,
         align,
         len,
         &BreakStyle::default(),
         None,
-        Strut::new(len),
+        Strut::new(len, vertical),
     )
 }
 
@@ -18121,11 +18548,12 @@ fn item_cross_size_v(
         Strut::boxed(
             pitch,
             shared.paper.then(|| BlockHeight::paper(&content.style)),
+            vertical,
         ),
     );
     let mut cross = lines
         .iter()
-        .map(|l| line_advance(l, Strut::new(pitch)))
+        .map(|l| line_advance(l, Strut::new(pitch, vertical)))
         .sum::<f32>()
         .max(pitch)
         + cs
@@ -18846,6 +19274,7 @@ fn layout_grid(
                     Strut::boxed(
                         pitch,
                         shared.paper.then(|| BlockHeight::paper(&contents[i].style)),
+                        vertical,
                     ),
                 )
             },
@@ -20249,6 +20678,7 @@ fn flow_text(
         heading,
         height: block_height,
         inline_heights,
+        tall_images,
         notes,
         radius: _,
         break_inside_avoid,
@@ -20504,15 +20934,28 @@ fn flow_text(
             );
         // float の横の短い行と、見出しの後の切り所は、実際に流すのと同じ長さで
         // 行を分けて数える。
-        let (total, fitting) = if flow.floats.is_empty() && !after_kept && strut.even(pitch) {
-            let lines = break_lines_styled(
-                items,
-                *align,
-                full_len,
-                break_style,
-                Some(run.shared),
-                strut,
-            );
+        // 画像の行は送りより高くなりうるので、行を分けた後でも確かめる。
+        // 送りより背の高い画像がある段落は、数え直しになるので近道を通らない。
+        let quick =
+            (flow.floats.is_empty() && !after_kept && !*tall_images && strut.even(pitch, false))
+                .then(|| {
+                    break_lines_styled(
+                        items,
+                        *align,
+                        full_len,
+                        break_style,
+                        Some(run.shared),
+                        strut,
+                    )
+                });
+        // 外字のような小さい画像の行は送りのままなので、行の数で数えてよい。量った物を持たない
+        // 画像の行は、数える画像が無いので量らない。
+        let quick = quick.filter(|lines| {
+            lines.iter().all(|line| {
+                !line.images() || line.metrics.is_none() || keeps_pitch(line, strut, pitch)
+            })
+        });
+        let (total, fitting) = if let Some(lines) = quick {
             let fitting = ((cross_full - flow.cursor) / pitch).floor() as usize;
             (lines.len(), fitting)
         } else {
@@ -20674,7 +21117,13 @@ fn flow_text(
                 metrics
             })
             .collect();
-        let uneven = !strut.even(pitch);
+        // 外字のような小さい画像の行は送りのままなので、高さの違う行がある時だけ
+        // 行ごとの高さを持つ。
+        let uneven = !strut.even(pitch, false)
+            || (breaker.has_images
+                && measured
+                    .iter()
+                    .any(|m| m.advance > pitch || m.overflow() != (0.0, 0.0)));
         let heights: Vec<(f32, f32, f32)> = if uneven {
             measured
                 .iter()
@@ -20747,6 +21196,7 @@ fn flow_text(
                             on_grid(fit, strut.snaps, pitch)
                         }
                     };
+                    note_image_places(line, paged.pages.len(), &mut paged.image_marks);
                     if vertical {
                         // Tier `col` from the top; columns
                         // inside it run right to left.
@@ -20951,6 +21401,7 @@ fn flow_text(
                 let placed_from = PlacedFrom::now(&paged.page);
                 let part_start = acc;
                 for (line, advance, fit) in &part.lines {
+                    note_image_places(line, paged.pages.len(), &mut paged.image_marks);
                     if vertical {
                         let x_center =
                             paged.geo.width - paged.geo.right - fcur - acc - advance / 2.0;
@@ -21161,7 +21612,7 @@ fn flow_text(
                     ends_paragraph: line.ends_paragraph,
                     break_offset: line.break_offset,
                     align: line.align,
-                    inter_character: line.inter_character,
+                    flags: line.flags,
                     holds_next: line.holds_next,
                     metrics: line.metrics,
                 }
@@ -21191,6 +21642,7 @@ fn flow_text(
                     on_grid(fit, strut.snaps, pitch)
                 }
             };
+            note_image_places(&line, paged.pages.len(), &mut paged.image_marks);
             let emit_start = paged.page.items.len();
             if vertical {
                 let x_center = paged.geo.width - paged.geo.right - flow.cursor - advance / 2.0;
@@ -21575,7 +22027,7 @@ fn flow_writing_box(
             (col_len - is - ie).max(10.0),
             break_style,
             Some(run.shared),
-            Strut::boxed(pitch, *height),
+            Strut::boxed(pitch, *height, true),
         );
         // 紙の版面は改ページしないので、箱を割らない。
         let per_page = if paged.sheet {
@@ -21591,7 +22043,7 @@ fn flow_writing_box(
             // 列は右の端から並べる。
             let advance = |line: &Line| {
                 if paged.sheet {
-                    line_cross_advance(line, pitch)
+                    line_cross_advance(line, pitch, true)
                 } else {
                     pitch
                 }
@@ -21685,7 +22137,7 @@ fn flow_writing_box(
             (paged.text_w * 0.85 - is - ie).max(10.0),
             break_style,
             Some(run.shared),
-            Strut::boxed(pitch, *height),
+            Strut::boxed(pitch, *height, false),
         );
         let avail = paged.text_h - cs - ce;
         // 段に入る高さは、式のために足す厚みも数える。次の行との間で決まる量と、段の
@@ -22083,9 +22535,9 @@ fn flow_container(
                         .with_image_rendering(content.style.images.rendering()),
                     ));
                 }
-                let slots = line_slots(&placement.lines, paged.sheet, pitch, 1.0);
+                let slots = line_slots(&placement.lines, paged.sheet, pitch, 1.0, vertical);
                 let rows = fit_rows(&placement.lines, |line| match paged.sheet {
-                    true => line_cross_advance(line, pitch),
+                    true => line_cross_advance(line, pitch, vertical),
                     false => pitch,
                 });
                 let mut added = 0.0;
@@ -25041,7 +25493,7 @@ mod glyph_tests {
             items: Vec::new(),
             ends_paragraph: true,
             align: TextAlign::Start,
-            inter_character: false,
+            flags: 0,
             holds_next: false,
             break_offset: NO_BREAK_OFFSET,
             metrics: None,
@@ -25609,7 +26061,7 @@ mod glyph_tests {
                 push_horizontal_text
             };
             push(&mut shaper, text, 40.0, &style, 0, &mut items);
-            break_lines(&items, TextAlign::Start, 40.0 * cells as f32 + 0.5)
+            break_lines(&items, TextAlign::Start, 40.0 * cells as f32 + 0.5, false)
                 .iter()
                 .map(|line| {
                     line.items

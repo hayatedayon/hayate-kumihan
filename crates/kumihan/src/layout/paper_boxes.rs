@@ -176,6 +176,7 @@ pub(super) fn paper_box(
 pub(super) fn box_segment(chapter: usize, mark: OutOfFlow) -> Segment {
     Segment::Text {
         items: Vec::new(),
+        tall_images: false,
         align: TextAlign::Start,
         chapter,
         background: None,

@@ -323,7 +323,7 @@ pub(super) fn rows(content: &[Item], split: usize, outer: Outer) -> [(Line, f32)
         items,
         ends_paragraph: true,
         align: TextAlign::Start,
-        inter_character: false,
+        flags: 0,
         holds_next: false,
         break_offset: crate::display::NO_BREAK_OFFSET,
         metrics: None,

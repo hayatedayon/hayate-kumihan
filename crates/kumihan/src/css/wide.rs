@@ -173,7 +173,7 @@ table! {
     ["aspect-ratio"] false => |d, s| { cp!(d, s; aspect_ratio); }
     ["float"] false => |d, s| { cp!(d, s; float); }
     ["clear"] false => |d, s| { cp!(d, s; clear); }
-    ["display"] false => |d, s| { cp!(d, s; display, display_none); }
+    ["display"] false => |d, s| { cp!(d, s; display, display_none); d.flags.set_own_block(s.flags.own_block()); }
     ["position"] false => |d, s| { cp!(d, s; position); }
     ["top"] false => |d, s| { d.inset[0] = s.inset[0]; }
     ["right"] false => |d, s| { d.inset[1] = s.inset[1]; }

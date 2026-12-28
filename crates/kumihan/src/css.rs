@@ -1387,7 +1387,7 @@ impl ImageStyle {
 }
 
 /// The `vertical-align` keywords that place a box against its line rather than shift the
-/// text off the baseline. They are read here and not used by the layout yet.
+/// text off the baseline. The layout uses them for the images that sit in a line.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BoxAlign {
@@ -4665,8 +4665,25 @@ impl CascadeFlags {
         };
     }
 
+    /// `display` に行内でない値を書いた。指定の無い `display` と `block` を見分ける。継がない。
+    const OWN_BLOCK: u16 = 2048;
+
     fn inherited(self) -> Self {
-        Self(self.0 & !(Self::SIZE_FROM_ATTRIBUTES | Self::PASSES_SHIFT | Self::UA_PADDING))
+        Self(
+            self.0
+                & !(Self::SIZE_FROM_ATTRIBUTES
+                    | Self::PASSES_SHIFT
+                    | Self::UA_PADDING
+                    | Self::OWN_BLOCK),
+        )
+    }
+
+    pub(crate) fn own_block(self) -> bool {
+        self.0 & Self::OWN_BLOCK != 0
+    }
+
+    pub(crate) fn set_own_block(&mut self, block: bool) {
+        self.0 = (self.0 & !Self::OWN_BLOCK) | if block { Self::OWN_BLOCK } else { 0 };
     }
 
     pub(crate) fn size_from_attributes(self) -> bool {
@@ -4724,6 +4741,26 @@ impl CascadeFlags {
         self.0 = (self.0 & !0b110) | (u16::from(scheme as u8) << 1);
     }
 }
+
+/// 旗のビットがどれも重ならないことを、定数の並びから確かめる。旗を足したら、ここにも足す。
+const _: () = {
+    let bits = [
+        CascadeFlags::HAN_OFF,
+        CascadeFlags::MENTIONS_SCHEME,
+        CascadeFlags::BOX_ALIGN,
+        CascadeFlags::SIZE_FROM_ATTRIBUTES,
+        CascadeFlags::LINK_PLAIN,
+        CascadeFlags::PASSES_SHIFT,
+        CascadeFlags::OWN_BLOCK,
+        CascadeFlags::UA_PADDING,
+    ];
+    let (mut seen, mut i) = (0u16, 0);
+    while i < bits.len() {
+        assert!(seen & bits[i] == 0, "CascadeFlags のビットが重なっている");
+        seen |= bits[i];
+        i += 1;
+    }
+};
 
 /// 要素の CSS `color-scheme`。継ぐ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -5861,6 +5898,10 @@ fn apply_positioning_declaration(
                 _ => Display::Block,
             };
             style.display_none = style.display == Display::None;
+            style.flags.set_own_block(!matches!(
+                style.display,
+                Display::Inline | Display::InlineBlock
+            ));
         }
         "visibility" => {
             let v = ascii_lower(v);

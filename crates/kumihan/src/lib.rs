@@ -4657,10 +4657,10 @@ mod layout_tests {
 
     #[test]
     fn an_image_that_does_not_fit_a_line_or_has_no_text_keeps_its_own_block() {
-        // 行より高い画像は、段落の中でも別の行に置く。
+        // 行より高い画像も、`display: block` なら段落の中で別の行に置く。
         let tall = laid_out_with_image(
             "<p>前<img class=\"i\" src=\"img/a.png\"/>後</p>",
-            ".i{width:300px;height:300px}",
+            ".i{width:300px;height:300px;display:block}",
             false,
         );
         let gs = glyphs(&tall[0]);

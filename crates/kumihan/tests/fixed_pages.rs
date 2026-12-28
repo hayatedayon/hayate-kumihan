@@ -1451,7 +1451,9 @@ fn a_positioned_span_without_a_position_starts_at_the_head_of_its_paragraph() {
         (picture.x, picture.y, picture.width, picture.height),
         (0.0, 0.0, 30.0, 40.0)
     );
-    assert_eq!(glyph(&layout, 'え').y, a.y + 40.0);
+    // 箱の中の行より高い画像は、後の字と同じ行に並ぶ。
+    let e = glyph(&layout, 'え');
+    assert_eq!((e.x, e.y), (30.0, a.y + 20.0));
 }
 
 #[test]
@@ -2007,4 +2009,35 @@ fn an_image_in_a_table_cell_keeps_its_declared_size_on_paper() {
             }
         }
     }
+}
+
+/// 紙の版面の画像は、行の頭に来ても本の宣言した大きさで置き、箱より広ければはみ出す。
+#[test]
+fn a_picture_on_a_fixed_page_is_not_shrunk_to_its_box() {
+    let body = r#"<div style="position:absolute;left:0;top:0;width:20px;margin:0"><p style="margin:0;font-size:20px"><img src="q.png" style="width:30px;height:40px"/>え</p></div>"#;
+    let layout = typeset("<style>body{margin:0}</style>", body);
+    let picture = images(&layout)[0];
+    assert_eq!((picture.width, picture.height), (30.0, 40.0));
+}
+
+/// 縦組みの固定レイアウトの箱の中の画像は、次の列の位置を画像の幅で決める。
+#[test]
+fn a_column_beside_a_wide_picture_in_a_box_on_a_vertical_page_is_close_to_it() {
+    let body = r#"<div style="position:absolute;top:0;right:0;width:200px;height:600px"><p style="margin:0;font-size:20px;line-height:24px">あ<img src="q.png" style="width:30px;height:100px"/><br/>い</p></div>"#;
+    let layout = typeset(
+        "<style>html{writing-mode:vertical-rl}body{margin:0}</style>",
+        body,
+    );
+    let (a, i) = (glyph(&layout, 'あ'), glyph(&layout, 'い'));
+    assert!(a.x - i.x <= 34.0, "{a:?} {i:?}");
+}
+
+/// 表のセルの画像も、固定レイアウトの本では宣言した大きさで置く。
+#[test]
+fn a_picture_in_a_table_cell_on_a_fixed_page_is_not_shrunk() {
+    let body =
+        r#"<table><tr><td><img src="q.png" style="width:1000px;height:40px"/>え</td></tr></table>"#;
+    let layout = typeset("<style>body{margin:0}td{padding:0}</style>", body);
+    let picture = images(&layout)[0];
+    assert_eq!((picture.width, picture.height), (1000.0, 40.0));
 }
