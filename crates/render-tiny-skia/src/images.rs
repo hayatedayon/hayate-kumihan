@@ -606,28 +606,6 @@ pub(crate) fn step_of(image: &ImageHandle, pixels: &DecodedImage) -> Option<f32>
         .map(|step| 1.0 / (1 << step) as f32)
 }
 
-/// 縦横を半分にする（端の数が奇数なら切り上げ）。2 × 2 の画素の平均。
-fn halved(from: &DecodedImage) -> Result<DecodedImage, ErrorKind> {
-    let (width, height) = (from.width() as usize, from.height() as usize);
-    let mut rgba = Vec::with_capacity(width.div_ceil(2) * height.div_ceil(2) * 4);
-    for y in (0..height).step_by(2) {
-        let row = |y: usize| &from.rgba()[y * width * 4..(y + 1) * width * 4];
-        let (upper, lower) = (row(y), row((y + 1).min(height - 1)));
-        for x in (0..width).step_by(2) {
-            let (a, b) = (x * 4, (x + 1).min(width - 1) * 4);
-            for c in 0..4 {
-                let sum = u16::from(upper[a + c])
-                    + u16::from(upper[b + c])
-                    + u16::from(lower[a + c])
-                    + u16::from(lower[b + c]);
-                rgba.push(((sum + 2) / 4) as u8);
-            }
-        }
-    }
-    DecodedImage::new(width.div_ceil(2) as u32, height.div_ceil(2) as u32, rgba)
-        .map_err(|error| error.kind())
-}
-
 /// `from`（元の画素か段の画素）を `size` の段まで半分にする。半分を重ねるので、どの段から
 /// 作っても同じ画素になる。
 pub(crate) fn halved_to(
@@ -636,7 +614,7 @@ pub(crate) fn halved_to(
 ) -> Result<Arc<DecodedImage>, ErrorKind> {
     let mut pixels = Arc::clone(from);
     while pixels.width() > size.0 || pixels.height() > size.1 {
-        pixels = Arc::new(halved(&pixels)?);
+        pixels = Arc::new(pixels.halved().map_err(|error| error.kind())?);
     }
     Ok(pixels)
 }
@@ -704,7 +682,7 @@ pub(crate) fn decode(
 ) -> Result<Arc<DecodedImage>, ErrorKind> {
     match size {
         Some((width, height)) if image.is_scalable() => image.decode_at(width, height),
-        Some(size) => return halved_to(&image.decode().map_err(|error| error.kind())?, size),
+        Some((width, height)) => image.decode_halved(width, height),
         None => image.decode(),
     }
     .map_err(|error| error.kind())

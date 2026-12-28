@@ -407,6 +407,7 @@ DecodedImage | struct | {  ..private }
     traits: Debug
     auto: Send, Sync, Unpin
     .new:fn(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self>
+    .halved:fn(self: &Self) -> Result<Self>
     .images_left_out:fn(self: &Self) -> &[LeftOutImage]
     .width:fn(self: &Self) -> u32
     .height:fn(self: &Self) -> u32
@@ -646,6 +647,7 @@ ImageHandle | struct | {  ..private }
     .cache_key:fn(self: &Self) -> ImageId
     .decode_at:fn(self: &Self, width: u32, height: u32) -> Result<Arc<DecodedImage>>
     .decode_scaled:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Arc<DecodedImage>>
+    .decode_halved:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Arc<DecodedImage>>
     .encoded:fn(self: &Self) -> Result<Option<EncodedImage>>
     .decode_cost:fn(self: &Self, width: u32, height: u32) -> u64
     .decode:fn(self: &Self) -> Result<Arc<DecodedImage>>
@@ -1477,6 +1479,7 @@ display::DecodedImage | struct | {  ..private }
     traits: Debug
     auto: Send, Sync, Unpin
     .new:fn(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self>
+    .halved:fn(self: &Self) -> Result<Self>
     .images_left_out:fn(self: &Self) -> &[LeftOutImage]
     .width:fn(self: &Self) -> u32
     .height:fn(self: &Self) -> u32
@@ -1554,6 +1557,7 @@ display::ImageHandle | struct | {  ..private }
     .cache_key:fn(self: &Self) -> ImageId
     .decode_at:fn(self: &Self, width: u32, height: u32) -> Result<Arc<DecodedImage>>
     .decode_scaled:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Arc<DecodedImage>>
+    .decode_halved:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Arc<DecodedImage>>
     .encoded:fn(self: &Self) -> Result<Option<EncodedImage>>
     .decode_cost:fn(self: &Self, width: u32, height: u32) -> u64
     .decode:fn(self: &Self) -> Result<Arc<DecodedImage>>

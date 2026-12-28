@@ -139,8 +139,17 @@ pub fn image_thumbnail_png(
         if max_width == 0 || max_height == 0 {
             return Ok(None);
         }
-        let decoded = crate::layout::decode_pixels(bytes, None)?;
-        let (w, h) = (decoded.width, decoded.height);
+        // 透明の無い絵は読んだ形のまま縮める。全部の大きさの RGBA を作らない。
+        let narrow = narrow_pixels(bytes).transpose()?;
+        let whole = match narrow {
+            Some(_) => None,
+            None => Some(crate::layout::decode_pixels(bytes, None)?),
+        };
+        let (w, h, channels, data): (u32, u32, usize, &[u8]) = match (&narrow, &whole) {
+            (Some(n), _) => (n.width, n.height, n.channels, &n.data),
+            (None, Some(d)) => (d.width, d.height, 4, &d.rgba),
+            (None, None) => return Ok(None),
+        };
         if w == 0 || h == 0 {
             return Ok(None);
         }
@@ -164,11 +173,17 @@ pub fn image_thumbnail_png(
                 let mut count = 0u64;
                 for y in y0..y1 {
                     for x in x0..x1 {
-                        let at = ((y as usize) * (w as usize) + x as usize) * 4;
-                        let px = &decoded.rgba[at..at + 4];
-                        let a = u64::from(px[3]);
-                        for (i, c) in px[..3].iter().enumerate() {
-                            sum[i] += u64::from(*c) + 255 - a;
+                        let at = ((y as usize) * (w as usize) + x as usize) * channels;
+                        let px = &data[at..at + channels];
+                        // 透明は白の上に重ねる。
+                        let (colour, a) = match *px {
+                            [l] => ([l, l, l], 255),
+                            [r, g, b] => ([r, g, b], 255),
+                            [r, g, b, a] => ([r, g, b], a),
+                            _ => continue,
+                        };
+                        for (i, c) in colour.iter().enumerate() {
+                            sum[i] += u64::from(*c) + 255 - u64::from(a);
                         }
                         count += 1;
                     }
@@ -187,6 +202,13 @@ pub fn image_thumbnail_png(
             .map_err(|_| unwritable())?;
         Ok(Some(png))
     })
+}
+
+/// [`crate::layout::decode_narrow`] の道で読める画像。SVG と、向きのある絵と、透明のある絵は
+/// `None`。
+fn narrow_pixels(bytes: &[u8]) -> Option<Result<crate::layout::Narrow>> {
+    let (_, _, orientation) = crate::layout::raster_size(bytes, true).ok()?;
+    crate::layout::decode_narrow(bytes, orientation)
 }
 
 #[cfg(test)]

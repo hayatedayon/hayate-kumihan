@@ -144,7 +144,8 @@ use crate::display::DecodedImage;
 use image_decode::decode_image;
 pub(crate) use image_decode::{decode_font_png, MAX_IMAGE_ALLOC, MAX_IMAGE_DIMENSION};
 pub(crate) use image_decode::{
-    decode_inline_svg, decode_pixels, decode_raster, exif_orientation, image_handle, raster_size,
+    decode_halved, decode_inline_svg, decode_narrow, decode_pixels, decode_raster, decode_shrunk,
+    exif_orientation, halve, image_handle, raster_size, Narrow,
 };
 use math::math_item;
 #[cfg(test)]

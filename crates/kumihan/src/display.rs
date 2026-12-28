@@ -3953,6 +3953,22 @@ impl DecodedImage {
         })
     }
 
+    /// Half the width and half the height, an odd side rounded up: each pixel
+    /// is the average of two by two pixels, the last row or column counted
+    /// twice on an odd side.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for pixels
+    /// that do not fill their size.
+    pub fn halved(&self) -> crate::Result<Self> {
+        let (width, height) = (self.width as usize, self.height as usize);
+        let rgba = crate::layout::halve::<4>(&self.rgba, width, height, |pixel| pixel);
+        let mut half = Self::new(width.div_ceil(2) as u32, height.div_ceil(2) as u32, rgba)?;
+        half.left_out = self.left_out.clone();
+        Ok(half)
+    }
+
     /// The images inside an SVG that could not be decoded, so these pixels
     /// lack them, each once. Empty for every other image.
     pub fn images_left_out(&self) -> &[LeftOutImage] {
@@ -4114,6 +4130,29 @@ fn caught(make: &dyn Fn() -> crate::Result<Arc<DecodedImage>>) -> crate::Result<
             "the image decoder panicked",
         ))
     })
+}
+
+/// [`caught`] と同じ。`make` が `None`（その道で扱わない絵）なら `None`。
+fn caught_optional(
+    make: &dyn Fn() -> Option<crate::Result<Arc<DecodedImage>>>,
+) -> Option<crate::Result<Arc<DecodedImage>>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| {
+        Some(Err(crate::Error::new(
+            crate::ErrorKind::Panicked,
+            "the image decoder panicked",
+        )))
+    })
+}
+
+/// `pixels` を `max` に収まるまで半分にする。
+pub(crate) fn halved_until(
+    mut pixels: Arc<DecodedImage>,
+    (width, height): (u32, u32),
+) -> crate::Result<Arc<DecodedImage>> {
+    while pixels.width > width || pixels.height > height {
+        pixels = Arc::new(pixels.halved()?);
+    }
+    Ok(pixels)
 }
 
 /// 0 の大きさは描けない。
@@ -4325,8 +4364,11 @@ impl ImageHandle {
     /// or both directions.
     ///
     /// A raster image is decoded whole and then shrunk, so this takes the time
-    /// and, while it runs, the memory of [`decode`](ImageHandle::decode); what
-    /// is smaller is the result you keep. An SVG is drawn at the smaller size.
+    /// of [`decode`](ImageHandle::decode). While it runs it holds the pixels of
+    /// the image at its own size: four bytes each, but only as many as the file
+    /// has (three for colour, one for gray) when it has 8 bits a channel, no
+    /// transparency and no orientation to apply. An SVG is drawn at the smaller
+    /// size.
     ///
     /// # Errors
     ///
@@ -4341,6 +4383,13 @@ impl ImageHandle {
         check_size(max_width, max_height)?;
         let own = (self.inner.width, self.inner.height);
         let size = fitted(own, (max_width, max_height));
+        if let (ImageData::Encoded(bytes, orientation), true) = (&self.inner.data, size != own) {
+            let made =
+                caught_optional(&|| crate::layout::decode_shrunk(bytes, *orientation, own, size));
+            if let Some(made) = made {
+                return made;
+            }
+        }
         let scalable = self.is_scalable() && size != own;
         let pixels = self.pixels(scalable.then_some(size))?;
         let made = (pixels.width, pixels.height);
@@ -4348,6 +4397,38 @@ impl ImageHandle {
             return Ok(pixels);
         }
         caught(&|| shrunk(&pixels, fitted(made, (max_width, max_height))))
+    }
+
+    /// The pixels halved, again and again, until they fit in `max_width` by
+    /// `max_height`: each halving averages two by two pixels, and an odd side
+    /// rounds up. The result is the same as halving the pixels of
+    /// [`decode`](ImageHandle::decode) with [`DecodedImage::halved`], but a
+    /// raster image without transparency and without an orientation to apply
+    /// is halved as it comes out of its file, so the pixels of its own size are
+    /// never held as RGBA.
+    ///
+    /// # Errors
+    ///
+    /// As [`decode_scaled`](ImageHandle::decode_scaled).
+    pub fn decode_halved(
+        &self,
+        max_width: u32,
+        max_height: u32,
+    ) -> crate::Result<Arc<DecodedImage>> {
+        check_size(max_width, max_height)?;
+        let (width, height) = (self.inner.width, self.inner.height);
+        if let ImageData::Encoded(bytes, orientation) = &self.inner.data {
+            if width > max_width || height > max_height {
+                let made = caught_optional(&|| {
+                    let max = (max_width, max_height);
+                    crate::layout::decode_halved(bytes, *orientation, (width, height), max)
+                });
+                if let Some(made) = made {
+                    return made;
+                }
+            }
+        }
+        halved_until(self.decode()?, (max_width, max_height))
     }
 
     /// The file the image is made from, to hand it to a decoder or a drawing
