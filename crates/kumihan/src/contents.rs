@@ -12,7 +12,6 @@ use crate::book::{is_retryable_read, Book, PageProgressionDirection, TocEntry};
 use crate::html::{is_blank_line_block, ElemId, Inline};
 use crate::html::{parse_chapter_to_report, ParsedChapter};
 use crate::location::{BookPosition, CharOffset, TextRange};
-use crate::reading::SpreadDirection;
 use crate::search::UnreadChapter;
 use crate::WritingMode;
 use std::collections::{BTreeMap, HashMap};
@@ -65,23 +64,6 @@ pub(crate) fn read_chapter(book: &Book, chapter_index: usize) -> crate::Result<P
 }
 
 // ---------------------------------------------------------------- progression
-
-/// Spread direction for a book laid out with
-/// [`LayoutSettings::writing_mode`](crate::LayoutSettings::writing_mode)
-/// set to `writing_mode`: the direction
-/// [`effective_page_progression`] turns the pages in.
-///
-/// Not a `Result`: it only reads what the book declares.
-pub fn spread_direction_for_book(
-    book: &Book,
-    writing_mode: Option<WritingMode>,
-) -> SpreadDirection {
-    if effective_page_progression(book, writing_mode).is_rtl() {
-        SpreadDirection::RightToLeft
-    } else {
-        SpreadDirection::LeftToRight
-    }
-}
 
 /// Effective progression for page-turn keys, for a book laid out with
 /// [`LayoutSettings::writing_mode`](crate::LayoutSettings::writing_mode) set
@@ -840,10 +822,6 @@ mod tests {
         assert_eq!(
             effective_page_progression(&book, None),
             PageProgressionDirection::Rtl
-        );
-        assert_eq!(
-            spread_direction_for_book(&book, None),
-            SpreadDirection::RightToLeft
         );
     }
 }

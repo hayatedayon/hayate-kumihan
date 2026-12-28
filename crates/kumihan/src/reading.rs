@@ -5,36 +5,14 @@
 //! layout engine.
 
 use crate::assist::char_cuts;
-use crate::book::{Book, NonLinear};
+use crate::book::{Book, NonLinear, PageProgressionDirection, PageSpreadSide};
 use crate::chapter_cache::Admit;
-use crate::display::Page;
+use crate::display::{Page, Rect};
 use crate::location::{pages_among, PageBounds};
 use crate::search::UnreadChapter;
 use crate::{BookPosition, ChapterRange, CharOffset, TextRange, WritingMode};
 
 // ---------------------------------------------------------------- spread
-
-/// Which way spreads open. Vertical Japanese books open
-/// right-to-left (first page on the right); horizontal books
-/// open left-to-right.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SpreadDirection {
-    /// The first page is on the right.
-    RightToLeft,
-    /// The first page is on the left.
-    LeftToRight,
-}
-
-impl SpreadDirection {
-    /// Direction implied by a writing mode.
-    pub fn for_writing_mode(mode: WritingMode) -> Self {
-        match mode {
-            WritingMode::Vertical => SpreadDirection::RightToLeft,
-            WritingMode::Horizontal => SpreadDirection::LeftToRight,
-        }
-    }
-}
 
 /// Parameters for [`spread_layout`].
 #[derive(Debug, Clone, PartialEq)]
@@ -48,8 +26,9 @@ pub struct SpreadOptions {
     pub gutter: f32,
     /// Show the first page (cover) alone before pairing starts.
     pub cover_alone: bool,
-    /// Which side the first page is on.
-    pub direction: SpreadDirection,
+    /// Which way the pages turn. With `Rtl` the first page of a pair is on
+    /// the right.
+    pub direction: PageProgressionDirection,
 }
 
 impl Default for SpreadOptions {
@@ -59,28 +38,30 @@ impl Default for SpreadOptions {
             page_height: 1600.0,
             gutter: 0.0,
             cover_alone: true,
-            direction: SpreadDirection::RightToLeft,
+            direction: PageProgressionDirection::Rtl,
         }
     }
 }
 
-/// One page placed inside a spread (spread-space coordinates,
-/// origin top-left, total width `2 * page_width + gutter`).
+/// One page placed in a spread, a scrolled strip or a viewport. The calls of
+/// this module and of [`fixed_layout`](crate::fixed_layout) both answer with
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
-pub struct SpreadPlacement {
-    /// Index of the page in the laid-out page list.
+pub struct PagePlacement {
+    /// Index of the page: into the laid-out page list for
+    /// [`spread_layout`], into
+    /// [`Book::fixed_layout_pages`](crate::Book::fixed_layout_pages) for the
+    /// fixed-layout calls.
     pub page_index: usize,
-    /// True when the page sits on the left half.
-    pub left: bool,
-    /// Left edge in spread coordinates.
-    pub x: f32,
-    /// Top edge in spread coordinates.
-    pub y: f32,
-    /// Width.
-    pub w: f32,
-    /// Height.
-    pub h: f32,
+    /// Where the page goes, in the coordinates of the spread or viewport.
+    pub rect: Rect,
+    /// The half the page is put on, or [`PageSpreadSide::Center`] for a page
+    /// that is alone in the middle or in a strip.
+    pub side: PageSpreadSide,
+    /// Factor from the page's own size to [`rect`](PagePlacement::rect).
+    /// [`spread_layout`] places pages at their size, so it answers 1.
+    pub scale: f32,
 }
 
 /// One spread: up to two facing pages.
@@ -94,7 +75,7 @@ pub struct Spread {
     /// Page shown on the right, if any.
     pub right_page: Option<usize>,
     /// The pages of the spread with their positions.
-    pub placements: Vec<SpreadPlacement>,
+    pub placements: Vec<PagePlacement>,
 }
 
 /// Pair `page_count` pages into spreads. With `cover_alone`,
@@ -102,18 +83,25 @@ pub struct Spread {
 /// right-to-left books, left otherwise) and pairing starts at
 /// page 1; the final spread may hold a single page.
 pub fn spread_layout(page_count: usize, options: &SpreadOptions) -> Vec<Spread> {
-    let rtl = options.direction == SpreadDirection::RightToLeft;
-    let placement = |page_index: usize, left: bool| SpreadPlacement {
+    let rtl = options.direction.is_rtl();
+    let placement = |page_index: usize, left: bool| PagePlacement {
         page_index,
-        left,
-        x: if left {
-            0.0
+        rect: Rect::new(
+            if left {
+                0.0
+            } else {
+                options.page_width + options.gutter
+            },
+            0.0,
+            options.page_width,
+            options.page_height,
+        ),
+        side: if left {
+            PageSpreadSide::Left
         } else {
-            options.page_width + options.gutter
+            PageSpreadSide::Right
         },
-        y: 0.0,
-        w: options.page_width,
-        h: options.page_height,
+        scale: 1.0,
     };
     let mut spreads = Vec::new();
     let mut next = 0usize;
@@ -647,7 +635,7 @@ mod tests {
             page_height: 150.0,
             gutter: 10.0,
             cover_alone: true,
-            direction: SpreadDirection::RightToLeft,
+            direction: PageProgressionDirection::Rtl,
         };
         let spreads = spread_layout(6, &options);
         assert_eq!(spreads.len(), 4);
@@ -672,7 +660,7 @@ mod tests {
             .iter()
             .find(|p| p.page_index == 1)
             .unwrap();
-        assert_eq!(placement.x, 110.0);
+        assert_eq!(placement.rect.x, 110.0);
         assert_eq!(spread_for_page(&spreads, 4), Some(2));
     }
 
@@ -680,7 +668,7 @@ mod tests {
     fn spread_left_to_right_without_cover() {
         let options = SpreadOptions {
             cover_alone: false,
-            direction: SpreadDirection::LeftToRight,
+            direction: PageProgressionDirection::Ltr,
             ..Default::default()
         };
         let spreads = spread_layout(3, &options);

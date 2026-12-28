@@ -670,14 +670,14 @@ pub use display::{
     Transform,
 };
 #[doc(no_inline)]
-pub use fixed_layout::{FixedPageLayout, FixedPagePlacement, FixedSpread};
+pub use fixed_layout::{FixedPageLayout, FixedSpread};
 #[doc(no_inline)]
 pub use glyph_paint::{
     ColorStop, GlyphBrush, GlyphComposite, GlyphPaintFeatures, GradientSpread, LinearBrush,
     PaintColor, PorterDuff, RadialBrush, SweepBrush,
 };
 #[doc(no_inline)]
-pub use reading::{PageProgress, SpreadDirection};
+pub use reading::{PagePlacement, PageProgress};
 #[doc(no_inline)]
 pub use speech::{
     RubyHandling, SpeechOptions, SpeechSegment, SpeechSegments, Ssml, SsmlMark, SsmlOptions,

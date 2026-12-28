@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 
 use crate::book::ReadNotes;
-use crate::book::{Book, FixedLayoutPage};
-use crate::contents::spread_direction_for_book;
+use crate::book::{Book, FixedLayoutPage, PageProgressionDirection, PageSpreadSide};
+use crate::contents::effective_page_progression;
 #[cfg(feature = "epub")]
 use crate::css::{ComputedStyle, ObjectFit, ResolveContext, StyleSheet};
 use crate::display::{
@@ -19,36 +19,18 @@ use crate::error::Result;
 use crate::html::{parse_chapter_to_report, Inline};
 use crate::layout::image_handle;
 use crate::location::CharOffset;
-use crate::reading::SpreadDirection;
+use crate::reading::PagePlacement;
 use crate::session::{image_warnings, resource_warning};
 use crate::LayoutWarning;
 
 // ---------------------------------------------------------------- fixed layout spreads
-
-/// One fixed-layout page placed inside a spread viewport.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub struct FixedPagePlacement {
-    /// Index into `Book::fixed_layout_pages`.
-    pub page_index: usize,
-    /// Top-left corner in viewport coordinates.
-    pub x: f32,
-    /// Top edge.
-    pub y: f32,
-    /// Width.
-    pub width: f32,
-    /// Height.
-    pub height: f32,
-    /// Scale from the page's declared size to the placement.
-    pub scale: f32,
-}
 
 /// A spread of fixed-layout pages fitted into a viewport.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct FixedSpread {
     /// The pages of the spread.
-    pub placements: Vec<FixedPagePlacement>,
+    pub placements: Vec<PagePlacement>,
 }
 
 /// Options for [`fixed_layout_spreads_with_options`]: the
@@ -68,13 +50,13 @@ pub struct FixedSpreadOptions {
     /// Page-turn direction override (`None` follows the book).
     /// Declared `page-spread-left/right` sides flip with it,
     /// matching the host's reversed-direction behaviour.
-    pub direction: Option<SpreadDirection>,
+    pub direction: Option<PageProgressionDirection>,
 }
 
 impl FixedSpreadOptions {
     /// These options with [`direction`](FixedSpreadOptions::direction) set.
     #[must_use]
-    pub fn with_direction(mut self, value: impl Into<Option<SpreadDirection>>) -> Self {
+    pub fn with_direction(mut self, value: impl Into<Option<PageProgressionDirection>>) -> Self {
         self.direction = value.into();
         self
     }
@@ -229,7 +211,6 @@ pub fn fixed_layout_spreads_with_options(
     viewport_height: f32,
     options: &FixedSpreadOptions,
 ) -> Vec<FixedSpread> {
-    use crate::book::PageSpreadSide;
     let pages = book.fixed_pages();
     if pages.is_empty()
         || !viewport_width.is_finite()
@@ -239,9 +220,9 @@ pub fn fixed_layout_spreads_with_options(
     {
         return Vec::new();
     }
-    let book_direction = spread_direction_for_book(book, None);
+    let book_direction = effective_page_progression(book, None);
     let direction = options.direction.unwrap_or(book_direction);
-    let rtl = direction == SpreadDirection::RightToLeft;
+    let rtl = direction.is_rtl();
     // Reversing the page-turn direction flips declared sides.
     let flip = direction != book_direction;
     let side_of = |index: usize| -> Option<PageSpreadSide> {
@@ -323,12 +304,16 @@ pub fn fixed_layout_spreads_with_options(
                     } else {
                         half - w
                     };
-                    FixedPagePlacement {
+                    PagePlacement {
                         page_index,
-                        x: slot_x,
-                        y: (viewport_height - h) / 2.0,
-                        width: w,
-                        height: h,
+                        rect: Rect::new(slot_x, (viewport_height - h) / 2.0, w, h),
+                        side: if alone {
+                            PageSpreadSide::Center
+                        } else if (slot == 0) == rtl {
+                            PageSpreadSide::Right
+                        } else {
+                            PageSpreadSide::Left
+                        },
                         scale,
                     }
                 })
@@ -367,7 +352,7 @@ pub fn fixed_layout_width_placement(
     page_index: usize,
     viewport_width: f32,
     zoom: f32,
-) -> Option<FixedPagePlacement> {
+) -> Option<PagePlacement> {
     let page = book.fixed_pages().get(page_index)?;
     if !viewport_width.is_finite() || viewport_width <= 0.0 {
         return None;
@@ -381,12 +366,10 @@ pub fn fixed_layout_width_placement(
     let ph = page.height.filter(|&h| h > 0).unwrap_or(1400) as f32;
     let width = viewport_width * zoom;
     let scale = width / pw;
-    Some(FixedPagePlacement {
+    Some(PagePlacement {
         page_index,
-        x: (viewport_width - width) / 2.0,
-        y: 0.0,
-        width,
-        height: ph * scale,
+        rect: Rect::new((viewport_width - width) / 2.0, 0.0, width, ph * scale),
+        side: PageSpreadSide::Center,
         scale,
     })
 }
@@ -402,13 +385,13 @@ pub fn fixed_layout_scroll_placements(
     book: &Book,
     viewport_width: f32,
     zoom: f32,
-) -> Vec<FixedPagePlacement> {
+) -> Vec<PagePlacement> {
     let mut y = 0.0f32;
     (0..book.fixed_pages().len())
         .filter_map(|index| {
             let mut placement = fixed_layout_width_placement(book, index, viewport_width, zoom)?;
-            placement.y = y;
-            y += placement.height;
+            placement.rect.y = y;
+            y += placement.rect.height;
             Some(placement)
         })
         .collect()
@@ -418,7 +401,7 @@ pub fn fixed_layout_scroll_placements(
 /// the viewport's centre line, except at the very top (first
 /// page) and bottom (last page) of the strip.
 pub fn fixed_page_at_scroll_offset(
-    placements: &[FixedPagePlacement],
+    placements: &[PagePlacement],
     scroll_top: f32,
     viewport_height: f32,
 ) -> Option<usize> {
@@ -427,14 +410,14 @@ pub fn fixed_page_at_scroll_offset(
         return Some(first.page_index);
     }
     let last = placements.last()?;
-    let total = last.y + last.height;
+    let total = last.rect.y + last.rect.height;
     if viewport_height.is_finite() && scroll_top + viewport_height >= total {
         return Some(last.page_index);
     }
     let centre = scroll_top + viewport_height.max(0.0) / 2.0;
     placements
         .iter()
-        .find(|placement| centre < placement.y + placement.height)
+        .find(|placement| centre < placement.rect.y + placement.rect.height)
         .map(|placement| placement.page_index)
         .or(Some(last.page_index))
 }
@@ -533,17 +516,17 @@ pub(crate) fn spread_page(
         let mut chapters = spread
             .placements
             .iter()
-            .filter(|p| p.width > 0.0 && p.height > 0.0)
+            .filter(|p| p.rect.width > 0.0 && p.rect.height > 0.0)
             .filter_map(|p| book.fixed_pages().get(p.page_index)?.chapter_index);
         let first = chapters.next();
         let mixed = chapters.any(|chapter| Some(chapter) != first);
         for (order, placement) in spread.placements.iter().enumerate() {
-            if !placement.x.is_finite()
-                || !placement.y.is_finite()
-                || !placement.width.is_finite()
-                || !placement.height.is_finite()
-                || placement.width <= 0.0
-                || placement.height <= 0.0
+            if !placement.rect.x.is_finite()
+                || !placement.rect.y.is_finite()
+                || !placement.rect.width.is_finite()
+                || !placement.rect.height.is_finite()
+                || placement.rect.width <= 0.0
+                || placement.rect.height <= 0.0
             {
                 continue;
             }
@@ -574,10 +557,10 @@ pub(crate) fn spread_page(
                 continue;
             };
             let whole = Rect {
-                x: placement.x,
-                y: placement.y,
-                width: placement.width,
-                height: placement.height,
+                x: placement.rect.x,
+                y: placement.rect.y,
+                width: placement.rect.width,
+                height: placement.rect.height,
             };
             let rect = contain(whole, decoded_image.width(), decoded_image.height());
             // 引き伸ばしと `image-rendering` の判定は、画像のスタイルを分け合う。
@@ -914,12 +897,15 @@ pub fn fixed_layout_single_page(
         let scale = (viewport_width / pw).min(viewport_height / ph);
         let (w, h) = (pw * scale, ph * scale);
         let spread = FixedSpread {
-            placements: vec![FixedPagePlacement {
+            placements: vec![PagePlacement {
                 page_index,
-                x: (viewport_width - w) / 2.0,
-                y: (viewport_height - h) / 2.0,
-                width: w,
-                height: h,
+                rect: Rect::new(
+                    (viewport_width - w) / 2.0,
+                    (viewport_height - h) / 2.0,
+                    w,
+                    h,
+                ),
+                side: PageSpreadSide::Center,
                 scale,
             }],
         };
@@ -1100,7 +1086,12 @@ mod tests {
                     image.rect.width,
                     image.rect.height
                 ),
-                (placement.x, placement.y, placement.width, placement.height)
+                (
+                    placement.rect.x,
+                    placement.rect.y,
+                    placement.rect.width,
+                    placement.rect.height
+                )
             );
         }
         assert!(images[0].rect.x >= 400.0);
@@ -1333,13 +1324,13 @@ mod tests {
             800.0,
             600.0,
             &FixedSpreadOptions {
-                direction: Some(SpreadDirection::LeftToRight),
+                direction: Some(PageProgressionDirection::Ltr),
                 ..FixedSpreadOptions::default()
             },
         );
         let first_of_pair = &ltr[1].placements[0];
         assert_eq!(first_of_pair.page_index, 1);
-        assert!(first_of_pair.x < 400.0);
+        assert!(first_of_pair.rect.x < 400.0);
         // Declared sides win over parity and block shifting.
         book.fixed_layout_pages[0].page_spread = Some(PageSpreadSide::Right);
         book.fixed_layout_pages[1].page_spread = Some(PageSpreadSide::Left);
@@ -1356,12 +1347,12 @@ mod tests {
             800.0,
             600.0,
             &FixedSpreadOptions {
-                direction: Some(SpreadDirection::LeftToRight),
+                direction: Some(PageProgressionDirection::Ltr),
                 ..FixedSpreadOptions::default()
             },
         );
         assert_eq!(reversed[0].placements.len(), 2);
-        assert!(reversed[0].placements[0].x < 400.0);
+        assert!(reversed[0].placements[0].rect.x < 400.0);
     }
 
     #[test]
@@ -1372,14 +1363,17 @@ mod tests {
         assert!(can_choose_fixed_view(&book));
         // 100x140 pages at viewport width 800: height 1120.
         let placement = fixed_layout_width_placement(&book, 1, 800.0, 1.0).unwrap();
-        assert_eq!((placement.width, placement.height), (800.0, 1120.0));
+        assert_eq!(
+            (placement.rect.width, placement.rect.height),
+            (800.0, 1120.0)
+        );
         // Zoom clamps to 4 and centres (negative x to pan).
         let zoomed = fixed_layout_width_placement(&book, 1, 800.0, 9.0).unwrap();
-        assert_eq!(zoomed.width, 3200.0);
-        assert_eq!(zoomed.x, -1200.0);
+        assert_eq!(zoomed.rect.width, 3200.0);
+        assert_eq!(zoomed.rect.x, -1200.0);
         assert!(fixed_layout_width_placement(&book, 9, 800.0, 1.0).is_none());
         let strip = fixed_layout_scroll_placements(&book, 800.0, 1.0);
-        assert_eq!(strip[2].y, 2240.0);
+        assert_eq!(strip[2].rect.y, 2240.0);
         assert_eq!(fixed_page_at_scroll_offset(&strip, 0.0, 600.0), Some(0));
         // Centre line inside page 1.
         assert_eq!(fixed_page_at_scroll_offset(&strip, 900.0, 600.0), Some(1));

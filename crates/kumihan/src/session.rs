@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::assist::word_in_chapter;
-use crate::book::PageProgressionDirection;
+use crate::book::{PageProgressionDirection, PageSpreadSide};
 use crate::cache::{settings_cache_key, KeyWriter};
 use crate::chapter_fonts;
 use crate::control::{CancelToken, LayoutControl};
@@ -21,13 +21,13 @@ use crate::display::{
     ClipCoord, ClipPath, DisplayItem, FilterFn, Page, Point, RectPlacement, Transform,
 };
 use crate::fixed_layout::sheet_warnings;
-use crate::fixed_layout::{spread_page, FixedPagePlacement, FixedSpread};
+use crate::fixed_layout::{spread_page, FixedSpread};
 use crate::fonts::{
     font_key, BookFont, FontKey, FontLease, LayoutEnvironmentKey, UserFontHold, WorkerPool,
 };
 use crate::location::{CharOffset, TextRange};
 use crate::pagination::{BookKey, PageSpan, Pagination, PaginationSource, Spans};
-use crate::reading::SpreadDirection;
+use crate::reading::PagePlacement;
 use crate::search::{search_each_hidden, SearchHit, SearchOptions};
 use crate::speech::{
     book_ssml_without, chapter_ssml_without, in_window, segments_without, sentence_in_chapter,
@@ -797,13 +797,6 @@ impl BookSession {
     /// [`effective_page_progression`](crate::contents::effective_page_progression).
     pub fn page_progression(&self, settings: &LayoutSettings) -> PageProgressionDirection {
         crate::contents::effective_page_progression(&self.book, settings.writing_mode)
-    }
-
-    /// Which side of a two-page spread comes first for pages laid out with
-    /// `settings`. See
-    /// [`spread_direction_for_book`](crate::contents::spread_direction_for_book).
-    pub fn spread_direction(&self, settings: &LayoutSettings) -> SpreadDirection {
-        crate::contents::spread_direction_for_book(&self.book, settings.writing_mode)
     }
 
     /// The key of the fonts and limits this book is laid out with now: the fonts of the
@@ -1973,10 +1966,10 @@ impl BookSession {
                     return None;
                 }
                 let chapter_index = fixed.chapter_index?;
-                let visible = placement.width.is_finite()
-                    && placement.height.is_finite()
-                    && placement.width > 0.0
-                    && placement.height > 0.0;
+                let visible = placement.rect.width.is_finite()
+                    && placement.rect.height.is_finite()
+                    && placement.rect.width > 0.0
+                    && placement.rect.height > 0.0;
                 visible.then_some((placement, fixed, chapter_index))
             })
             .collect();
@@ -2043,8 +2036,9 @@ impl BookSession {
                 warnings.extend(chapter.warnings);
                 control.report(done + 1, total, chapter_index);
                 if let Some(mut first) = chapter.pages.into_iter().next() {
-                    let scale = (placement.width / declared_w).min(placement.height / declared_h);
-                    first.scale_translate(scale, placement.x, placement.y);
+                    let scale =
+                        (placement.rect.width / declared_w).min(placement.rect.height / declared_h);
+                    first.scale_translate(scale, placement.rect.x, placement.rect.y);
                     if page.background.is_none() {
                         page.background = first.background;
                     }
@@ -2086,13 +2080,13 @@ impl BookSession {
             let Some(mut first) = chapter.pages.into_iter().next() else {
                 continue;
             };
-            let scale = (placement.width / declared_w).min(placement.height / declared_h);
-            first.scale_translate(scale, placement.x, placement.y);
+            let scale = (placement.rect.width / declared_w).min(placement.rect.height / declared_h);
+            first.scale_translate(scale, placement.rect.x, placement.rect.y);
             // 左右は別々の章の別々の組版なので、合字の分け方の表を混ぜない。見開きの字は分けない。
             first.ligatures = None;
             let paper = Rect::new(
-                placement.x,
-                placement.y,
+                placement.rect.x,
+                placement.rect.y,
                 declared_w * scale,
                 declared_h * scale,
             );
@@ -2188,12 +2182,15 @@ impl BookSession {
         let scale = (viewport_width / pw).min(viewport_height / ph);
         let (w, h) = (pw * scale, ph * scale);
         let spread = FixedSpread {
-            placements: vec![FixedPagePlacement {
+            placements: vec![PagePlacement {
                 page_index,
-                x: (viewport_width - w) / 2.0,
-                y: (viewport_height - h) / 2.0,
-                width: w,
-                height: h,
+                rect: Rect::new(
+                    (viewport_width - w) / 2.0,
+                    (viewport_height - h) / 2.0,
+                    w,
+                    h,
+                ),
+                side: PageSpreadSide::Center,
                 scale,
             }],
         };
@@ -6218,12 +6215,10 @@ mod tests {
         let path = rename_book_font(&mut book, "fault-spread.ttf");
         let spread = crate::fixed_layout::FixedSpread {
             placements: (0..2)
-                .map(|page_index| crate::fixed_layout::FixedPagePlacement {
+                .map(|page_index| crate::reading::PagePlacement {
                     page_index,
-                    x: 600.0 * page_index as f32,
-                    y: 0.0,
-                    width: 600.0,
-                    height: 800.0,
+                    rect: crate::display::Rect::new(600.0 * page_index as f32, 0.0, 600.0, 800.0),
+                    side: crate::book::PageSpreadSide::Center,
                     scale: 1.0,
                 })
                 .collect(),

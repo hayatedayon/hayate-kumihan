@@ -32,7 +32,7 @@ fn book_path() -> std::path::PathBuf {
 /// spreads from the right, and its pages still follow the text.
 #[test]
 fn a_horizontal_right_to_left_book_is_spread_from_the_right() {
-    use crate::reading::{spread_layout, SpreadDirection, SpreadOptions};
+    use crate::reading::{spread_layout, SpreadOptions};
 
     let path = book_path();
     let mut book = crate::open(&path).unwrap();
@@ -43,11 +43,11 @@ fn a_horizontal_right_to_left_book_is_spread_from_the_right() {
     );
     assert!(!book.vertical);
     assert_eq!(
-        crate::contents::spread_direction_for_book(&book, None),
-        SpreadDirection::RightToLeft
+        crate::contents::effective_page_progression(&book, None),
+        crate::book::PageProgressionDirection::Rtl
     );
     assert!(crate::contents::effective_page_progression(&book, None).is_rtl());
-    let direction = crate::contents::spread_direction_for_book(&book, None);
+    let direction = crate::contents::effective_page_progression(&book, None);
     let pages = crate::Engine::new()
         .session(book)
         .unwrap()

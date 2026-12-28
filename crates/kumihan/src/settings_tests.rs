@@ -309,8 +309,8 @@ fn text_setters_take_the_same_types_for_string_and_shared_fields() {
 
 #[test]
 fn option_fields_of_the_other_options_have_setters() {
+    use crate::book::PageProgressionDirection;
     use crate::fixed_layout::FixedSpreadOptions;
-    use crate::reading::SpreadDirection;
     let position = crate::BookPosition::new(0, crate::CharOffset::new(1));
     let speech = crate::speech::SpeechOptions::default()
         .with_from(position)
@@ -330,7 +330,7 @@ fn option_fields_of_the_other_options_have_setters() {
         search.with_chapter_end(None),
         crate::SearchOptions::default()
     );
-    let spread = FixedSpreadOptions::default().with_direction(SpreadDirection::RightToLeft);
-    assert_eq!(spread.direction, Some(SpreadDirection::RightToLeft));
+    let spread = FixedSpreadOptions::default().with_direction(PageProgressionDirection::Rtl);
+    assert_eq!(spread.direction, Some(PageProgressionDirection::Rtl));
     assert_eq!(spread.with_direction(None), FixedSpreadOptions::default());
 }

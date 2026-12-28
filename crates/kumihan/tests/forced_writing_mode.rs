@@ -5,9 +5,8 @@
 use std::io::Write as _;
 
 use hayate_kumihan::book::PageProgressionDirection;
-use hayate_kumihan::contents::{effective_page_progression, spread_direction_for_book};
+use hayate_kumihan::contents::effective_page_progression;
 use hayate_kumihan::formats::Format;
-use hayate_kumihan::reading::SpreadDirection;
 use hayate_kumihan::{Book, Engine, LayoutSettings, OpenOptions, ScrollMode, WritingMode};
 
 const FONT: &[u8] = include_bytes!("fonts/HayateTestSerif.ttf");
@@ -187,17 +186,11 @@ fn pages_and_spreads_turn_the_way_the_laid_text_reads() {
     ] {
         let book = book(language, css);
         assert_eq!(effective_page_progression(&book, mode), expected);
-        let spread = match expected {
-            Rtl => SpreadDirection::RightToLeft,
-            _ => SpreadDirection::LeftToRight,
-        };
-        assert_eq!(spread_direction_for_book(&book, mode), spread);
         let engine = Engine::builder().system_fonts(false).build();
         let session = engine.session(book).unwrap();
         let mut settings = LayoutSettings::default();
         settings.writing_mode = mode;
         assert_eq!(session.page_progression(&settings), expected);
-        assert_eq!(session.spread_direction(&settings), spread);
     }
 }
 

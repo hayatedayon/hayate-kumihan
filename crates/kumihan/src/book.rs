@@ -158,6 +158,15 @@ impl PageProgressionDirection {
     pub fn is_rtl(self) -> bool {
         self == Self::Rtl
     }
+
+    /// The direction implied by a writing mode: vertical text reads right to
+    /// left, horizontal text left to right.
+    pub fn for_writing_mode(mode: WritingMode) -> Self {
+        match mode {
+            WritingMode::Vertical => Self::Rtl,
+            WritingMode::Horizontal => Self::Ltr,
+        }
+    }
 }
 
 /// 章ごとの本文の字数。数えるには章の解析が要るので、1 度数えたら覚える。

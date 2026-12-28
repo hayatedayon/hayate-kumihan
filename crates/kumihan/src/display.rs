@@ -5180,12 +5180,10 @@ mod tests {
         }
         let spread = crate::fixed_layout::FixedSpread {
             placements: (0..2)
-                .map(|page_index| crate::fixed_layout::FixedPagePlacement {
+                .map(|page_index| crate::reading::PagePlacement {
                     page_index,
-                    x: 600.0 * page_index as f32,
-                    y: 0.0,
-                    width: 600.0,
-                    height: 800.0,
+                    rect: Rect::new(600.0 * page_index as f32, 0.0, 600.0, 800.0),
+                    side: crate::book::PageSpreadSide::Center,
                     scale: 1.0,
                 })
                 .collect(),
