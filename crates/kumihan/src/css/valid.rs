@@ -34,6 +34,9 @@ pub(super) fn is_valid(prop: &str, v: &str, em: f32, ctx: &ResolveContext) -> bo
         "word-break" => one_of(l, &["normal", "break-all", "keep-all", "break-word"]),
         "overflow-wrap" | "word-wrap" => one_of(l, &["normal", "break-word", "anywhere"]),
         "hyphens" | "-epub-hyphens" | "-webkit-hyphens" => one_of(l, &["none", "manual", "auto"]),
+        "text-underline-position" => all_in(l, &["auto", "from-font", "under", "left", "right"], 2),
+        "hyphenate-limit-lines" => one_of(l, &["no-limit"]) || l.parse::<u32>().is_ok(),
+        "font-size-adjust" => crate::css::SizeAdjust::parse(l).is_some(),
         "hanging-punctuation" => {
             one_of(l, &["none"]) || all_in(l, &["first", "last", "force-end", "allow-end"], 3)
         }

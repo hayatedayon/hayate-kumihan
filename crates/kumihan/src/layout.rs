@@ -22245,6 +22245,8 @@ fn flow_text(
         // 隣の段の字に重ならないように、ぶら下げは段の間まで。
         // 行を分けるときは段に配る前で、最後の段かどうかは分からないので、どの段も同じにする。
         breaker.overflow_room = gap;
+        // 回り込みの横で狭い行にも、割合の字下げは段の幅で掛ける。
+        breaker.full_len = Some(col_len);
         let mut lines: Vec<Line> = Vec::new();
         loop {
             let max_len = match intrusion {
