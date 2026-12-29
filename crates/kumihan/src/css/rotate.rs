@@ -285,7 +285,7 @@ pub(super) fn rotate(style: &mut ComputedStyle, from: Flow, to: Flow, keep_size:
     turn(&mut auto, source);
     style.margin_auto = (0..4).fold(0, |bits, i| bits | (u8::from(auto[i]) << i));
     turn(&mut style.padding_sides, source);
-    style.padding = style.padding_sides[0];
+    turn(&mut style.padding_pct, source);
     // `border_width` と `border_color` は辺によらない値（辺の最大と、色の無い辺の色）なので回さない。
     turn(&mut style.border_widths, source);
     let given = style.width_given;

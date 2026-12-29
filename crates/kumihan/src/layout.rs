@@ -8925,6 +8925,11 @@ impl StyleCache {
         }
     }
 
+    /// 節 `id` の計算済みスタイル。
+    fn style(&self, id: u32) -> &std::sync::Arc<ComputedStyle> {
+        &self.nodes[id as usize].2
+    }
+
     /// `parent` の下の、行 `row` の要素の節を返す。無ければ `make` で作る。
     fn child(
         &mut self,
@@ -10678,6 +10683,201 @@ fn line_margins(
     }
     let [start, end] = sums.map(|sum| sum.clamp(0.0, length * 0.75));
     (start, end)
+}
+
+/// 入れ物の行の間と列の間。列の間の割合は、入れ物の行の方向の長さ `inline_avail` に掛ける。
+fn gaps(container: &ComputedStyle, inline_avail: f32) -> (f32, f32) {
+    let (row, column) = container.gap;
+    match container.gap_pct {
+        0 => (row, column),
+        pct => (row, inline_avail * f32::from(pct) / 10_000.0),
+    }
+}
+
+/// 横組みの幅の指定。`pct`（[`ComputedStyle::size_pct`] の値）が `%` なら、包む箱の内容の幅
+/// `base` に掛け、ほかは px の指定 `px` のままにする。縦組みの幅は積む向きで、包む箱の幅が
+/// 決まらないので、`px` のままにする。
+fn width_px(px: Option<f32>, pct: u16, base: f32, vertical: bool) -> Option<f32> {
+    match pct {
+        0 => px,
+        _ if vertical => px,
+        crate::css::ZERO_PERCENT => Some(0.0),
+        _ => Some(base * f32::from(pct) / 10_000.0),
+    }
+}
+
+/// 流し込みの本で、`padding` の割合で場所を空けて中身を重ねる箱を見分ける。高さ 0 の箱と、
+/// 子の要素がすべて流れの外（位置指定・高さ 0・`display: none`）の箱が当たる。流し込みは中身を
+/// 流れの中に置くので、割合のとおりに空けると大きな空きが残る。子は章につき 1 回だけ引く。
+#[derive(Default)]
+struct OverlayBoxes {
+    /// 行の番号 -> 子の行。初めて要るときに、表を 1 回なめて作る。
+    children: Option<HashMap<u32, Vec<ElemId>>>,
+    /// 行の番号 -> 当たるか。
+    known: HashMap<u32, bool>,
+}
+
+impl OverlayBoxes {
+    fn holds(
+        &mut self,
+        row: ElemId,
+        style: &ComputedStyle,
+        elems: &ElemTable,
+        mut child_style: impl FnMut(ElemId) -> std::sync::Arc<ComputedStyle>,
+    ) -> bool {
+        if style.height == Some(0.0) {
+            return true;
+        }
+        let key = row.index() as u32;
+        if let Some(&known) = self.known.get(&key) {
+            return known;
+        }
+        let children = self.children.get_or_insert_with(|| {
+            let mut all: HashMap<u32, Vec<ElemId>> = HashMap::new();
+            for id in elems.rows_in_order() {
+                if let Some(parent) = elems.parent(id) {
+                    all.entry(parent.index() as u32).or_default().push(id);
+                }
+            }
+            all
+        });
+        let mut outside = false;
+        let held = children.get(&key).is_some_and(|children| {
+            children.iter().all(|&child| {
+                let style = child_style(child);
+                let out = matches!(style.position, Position::Absolute | Position::Fixed)
+                    || style.height == Some(0.0);
+                outside |= out;
+                out || style.display == Display::None
+            })
+        }) && outside;
+        self.known.insert(key, held);
+        held
+    }
+}
+
+/// [`resolve_percent_boxes`] が経路の深さごとに控える、直前に解いた指定。章の中で祖先はほとんど
+/// 変わらないので、同じ指定を同じ条件で解く塊は、写さずに共に持つ。
+struct PercentMemo {
+    from: std::sync::Arc<ComputedStyle>,
+    /// （基準の長さのビット, `margin` を解くか, 重ねる箱か）。
+    given: (u32, bool, bool),
+    to: std::sync::Arc<ComputedStyle>,
+}
+
+/// `margin` と `padding` の割合を、包む箱の行の方向の内容の長さに掛けた px に置き換える。
+/// 長さは、版面の行の長さから、外の祖先の行の方向の余白と `padding` と枠を引いた物。積む向きの辺も
+/// 同じ長さを基準にする。表の中、flex・grid の項目より内側、浮かせた要素と紙の版面の位置指定の
+/// 要素より内側は、包む箱の長さが分からないので、字の大きさに対して解いた値のままにする。
+/// flex・grid の項目の `margin` は入れ物の組み方が決めるので、項目の分は置き換えない。
+///
+/// 絵や動画の場所を `padding` で空けて中身を重ねる箱（[`OverlayBoxes`]）は、積む向きの割合を
+/// 置き換えない。`overlay` は、経路の深さと節の番号とスタイルから、その箱かを答える。
+///
+/// 経路の末尾の塊の内容の長さを返す。分からないときは `None`。
+fn resolve_percent_boxes(
+    chain: &mut [(u32, std::sync::Arc<ComputedStyle>)],
+    vertical: bool,
+    length: f32,
+    paper: bool,
+    memo: &mut Vec<Option<PercentMemo>>,
+    mut overlay: impl FnMut(usize, u32, &ComputedStyle) -> bool,
+) -> Option<f32> {
+    // 行の方向の両端の辺。上 0・右 1・下 2・左 3。
+    let [start, end] = if vertical { [0, 2] } else { [3, 1] };
+    let mut base = length;
+    let mut in_items = false;
+    for (depth, (node, style)) in chain.iter_mut().enumerate() {
+        match style.display {
+            Display::Table
+            | Display::InlineTable
+            | Display::TableRowGroup
+            | Display::TableHeaderGroup
+            | Display::TableFooterGroup
+            | Display::TableRow
+            | Display::TableCell
+            | Display::TableColumnGroup
+            | Display::TableColumn
+            | Display::TableCaption => return None,
+            // 箱を作らない要素は、親の flex・grid の項目を子に渡す。
+            Display::Contents => continue,
+            _ => {}
+        }
+        let item = in_items;
+        // flex・grid の入れ物には外の余白も自分の余白も組版が当てず、項目は版面の行の長さに
+        // 並ぶので、項目の割合も同じ長さを基準にする。
+        if item {
+            base = length;
+        }
+        let margins = !item && style.margin_pct.iter().any(|pct| pct.is_finite());
+        if margins || style.padding_pct != [0; 4] {
+            // 紙の版面は中身を重ねて置けるので、重ねる箱も割合のとおりに空ける。
+            let stacked = !paper
+                && (0..4).any(|side| side != start && side != end && style.padding_pct[side] != 0)
+                && overlay(depth, *node, style);
+            let given = (base.to_bits(), margins, stacked);
+            if memo.len() <= depth {
+                memo.resize_with(depth + 1, || None);
+            }
+            match &memo[depth] {
+                Some(m) if m.given == given && std::sync::Arc::ptr_eq(&m.from, style) => {
+                    *style = std::sync::Arc::clone(&m.to);
+                }
+                _ => {
+                    let from = std::sync::Arc::clone(style);
+                    let solved = std::sync::Arc::make_mut(style);
+                    for (side, pct) in solved.padding_pct.into_iter().enumerate() {
+                        if pct != 0 && !(stacked && side != start && side != end) {
+                            solved.padding_sides[side] = base * f32::from(pct) / 10_000.0;
+                        }
+                    }
+                    if margins {
+                        let px = [
+                            &mut solved.margin_top,
+                            &mut solved.margin_right,
+                            &mut solved.margin_bottom,
+                            &mut solved.margin_left,
+                        ];
+                        for (px, pct) in px.into_iter().zip(&mut solved.margin_pct) {
+                            if pct.is_finite() {
+                                let max = crate::css::MAX_LENGTH_PX;
+                                *px = (base * *pct / 100.0).clamp(-max, max);
+                                *pct = crate::css::NOT_PERCENT;
+                            }
+                        }
+                    }
+                    memo[depth] = Some(PercentMemo {
+                        from,
+                        given,
+                        to: std::sync::Arc::clone(style),
+                    });
+                }
+            }
+        }
+        let positioned = matches!(style.position, Position::Absolute | Position::Fixed);
+        if item || style.float != Float::None || (paper && positioned) {
+            return None;
+        }
+        let margin = [
+            style.margin_top,
+            style.margin_right,
+            style.margin_bottom,
+            style.margin_left,
+        ];
+        // 子の割合の基準は、余白と `padding` と枠の内側の内容の長さ。
+        let taken = [start, end]
+            .into_iter()
+            .map(|side| margin[side] + style.padding_sides[side] + style.border_widths[side])
+            .sum::<f32>();
+        if taken.is_finite() {
+            base = (base - taken).clamp(0.0, length);
+        }
+        in_items = matches!(
+            style.display,
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+        );
+    }
+    Some(base)
 }
 
 /// 塊の画像を、行の始まりの端から送る長さ。`margin` の `auto` は余りを受け、長さと `%`（行の長さに
@@ -16474,7 +16674,7 @@ fn layout_container(
         container.flex_direction,
         FlexDirection::RowReverse | FlexDirection::ColumnReverse
     );
-    let (row_gap, col_gap) = container.gap;
+    let (row_gap, col_gap) = gaps(container, inline_avail);
     // In abstract axes: main gap is between items along the main
     // axis, cross gap between flex lines.
     let (main_gap, cross_gap) = if row {
@@ -16490,11 +16690,16 @@ fn layout_container(
         .iter()
         .map(|&i| {
             let style = &contents[i].style;
-            let specified = style.flex_basis.or(if row {
+            // 縦に積む入れ物の主軸の長さは決まらないので、行に並べるときだけ割合を解く。
+            let basis = match style.basis_pct {
+                pct if pct != 0 && row => Some(main_avail * f32::from(pct) / 10_000.0),
+                _ => style.flex_basis,
+            };
+            let specified = basis.or(if row {
                 if vertical {
                     style.height
                 } else {
-                    style.width
+                    width_px(style.width, style.size_pct[0], main_avail, vertical)
                 }
             } else if vertical {
                 style.width
@@ -16522,14 +16727,14 @@ fn layout_container(
             let base = if grows { base.max(content) } else { base };
             let mut base = base.clamp(1.0, main_avail.max(1.0));
             if let Some(min) = if row {
-                style.min_width
+                width_px(style.min_width, style.size_pct[4], main_avail, vertical)
             } else {
                 style.min_height
             } {
                 base = base.max(min);
             }
             if let Some(max) = if row {
-                style.max_width
+                width_px(style.max_width, style.size_pct[2], main_avail, vertical)
             } else {
                 style.max_height
             } {
@@ -16720,7 +16925,11 @@ fn specified_cross(
     vertical: bool,
 ) -> f32 {
     let style = &contents[i].style;
-    let specified = if vertical { style.height } else { style.width };
+    let specified = if vertical {
+        style.height
+    } else {
+        width_px(style.width, style.size_pct[0], inline_avail, vertical)
+    };
     if let Some(w) = specified {
         let w = if style.box_sizing != BoxSizing::BorderBox {
             let (is, ie, _, _) = box_insets(style, vertical);
@@ -16746,7 +16955,7 @@ fn layout_grid(
     vertical: bool,
     shared: &RunShared,
 ) -> (Vec<Placement>, f32) {
-    let (row_gap, col_gap) = container.gap;
+    let (row_gap, col_gap) = gaps(container, inline_avail);
     let mut tracks = container.grid_template_columns.clone();
     if tracks.is_empty() {
         if let Some(first) = container.grid_template_areas.first() {
@@ -22968,6 +23177,26 @@ mod glyph_tests {
         fs.db_mut()
             .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
         fs
+    }
+
+    #[test]
+    fn a_resolved_margin_percentage_is_cut_at_the_longest_length() {
+        let style = ComputedStyle {
+            margin_pct: [1e38, -1e38, 0.0, 0.0],
+            ..ComputedStyle::default()
+        };
+        let mut chain = [(0, std::sync::Arc::new(style))];
+        resolve_percent_boxes(
+            &mut chain,
+            false,
+            600.0,
+            false,
+            &mut Vec::new(),
+            |_, _, _| false,
+        );
+        let max = crate::css::MAX_LENGTH_PX;
+        assert_eq!(chain[0].1.margin_top, max);
+        assert_eq!(chain[0].1.margin_right, -max);
     }
 
     fn plain_style() -> RunStyle {

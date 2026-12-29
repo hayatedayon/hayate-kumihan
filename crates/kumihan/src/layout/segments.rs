@@ -156,6 +156,8 @@ pub(super) fn chapter_segments(
     let mut cell_spec: Option<Arc<CellSpec>> = None;
     // 直前のセルを作ったスタイルと結合の数。同じなら指定を作り直さない。
     let mut cell_style: Option<(Arc<ComputedStyle>, (usize, usize))> = None;
+    let mut overlay_boxes = OverlayBoxes::default();
+    let mut percent_memo: Vec<Option<PercentMemo>> = Vec::new();
     for mut block in blocks {
         if run.shared.cancelled() {
             break;
@@ -188,6 +190,26 @@ pub(super) fn chapter_segments(
                 }
             }
         }
+        let content_length = resolve_percent_boxes(
+            &mut chain,
+            vertical,
+            line.length,
+            run_shared.paper,
+            &mut percent_memo,
+            |depth, node, style| {
+                let row = block_rows[depth];
+                overlay_boxes.holds(row, style, elems, |child| {
+                    let mut refs = block_refs[..=depth].to_vec();
+                    refs.push(elems.get(child));
+                    let parent = std::sync::Arc::clone(style_cache.style(node));
+                    let position_free = css.selector_relations().position_free();
+                    let id = style_cache.child(elems, node, child, position_free, || {
+                        css.resolve_step(&refs, &parent, resolve_ctx, false)
+                    });
+                    std::sync::Arc::clone(style_cache.style(id))
+                })
+            },
+        );
         // 一覧の項目の番号。隠れた項目も、位置を数えるためにここで見る。
         let item_numbers = if block_refs.iter().any(|e| e.tag == "li") {
             let styles: Vec<&ComputedStyle> = chain.iter().map(|(_, st)| &**st).collect();
@@ -807,6 +829,7 @@ pub(super) fn chapter_segments(
             run,
             run_shared,
             line,
+            content_length,
             geometry,
             shaper,
             image_cache,
@@ -947,6 +970,8 @@ struct BlockItems<'a, 's, 'c, 'f> {
     run: LayoutRun<'a>,
     run_shared: &'a RunShared,
     line: LineExtent,
+    /// `%` の大きさの基準になる、包む箱の内容の行方向の長さ。
+    content_length: Option<f32>,
     geometry: PageGeometry,
     shaper: &'a mut Shaper<'s>,
     image_cache: &'a mut ImageCache<'c>,
@@ -999,6 +1024,7 @@ fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
         run,
         run_shared,
         line,
+        content_length,
         geometry,
         shaper,
         image_cache,
@@ -2928,7 +2954,12 @@ fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
                         _ => alt,
                     };
                     // 字のある段落の中の、大きさの指定の無い `svg` は、行と欄で同じ大きさにする。
+                    // `%` の幅は包む箱の内容の幅が基準。縦組みの幅は積む向きで、包む箱の
+                    // 幅が決まらないので、紙の幅に対して解いた値のままにする。
                     let mut size = (img_style.width, img_style.height);
+                    if let Some(base) = content_length {
+                        size.0 = width_px(size.0, img_style.size_pct[0], base, vertical);
+                    }
                     if is_svg_markup && block_has_text && size == (None, None) {
                         // 大きさの決まらない絵は、行を分けないように、行の太さの向きを字の大きさに
                         // する。もう片方は絵の比で決まる。`%` の幅は行の長さに対する割合で、縦組みは
@@ -3015,7 +3046,7 @@ fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
                         chapter,
                         char_offset: inline.char_offset(),
                         float,
-                        width: img_style.width,
+                        width: size.0,
                         height: img_style.height,
                         href: if is_svg_markup {
                             None
@@ -3698,8 +3729,8 @@ impl BlockFlush<'_> {
                 radius: block_radius,
                 break_inside_avoid: segment_style.break_inside_avoid,
                 break_after_avoid: segment_style.break_after_avoid,
-                orphans: u8::try_from(segment_style.orphans).unwrap_or(u8::MAX),
-                widows: u8::try_from(segment_style.widows).unwrap_or(u8::MAX),
+                orphans: segment_style.orphans,
+                widows: segment_style.widows,
                 container: container_tag.clone().map(|mut tag| {
                     if *flushed > 0 {
                         tag.new_item = false;

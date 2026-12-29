@@ -1704,6 +1704,15 @@ pub struct ComputedStyle {
     /// 余白（`padding`）を書いた辺のビット（上・右・下・左の順）。表のセルの、書いていない辺の余白は
     /// 字の大きさから決める。
     pub(crate) padding_set: u8,
+    /// 辺ごとの、`padding` が `%` で書かれていたときの値の 100 倍（`%` でなければ 0）。`padding_sides`
+    /// の px は `%` を字の大きさに対して解くので、組版が包む箱の長さに対する割合に置き換える。
+    /// 655.35% で切る。公開しない。
+    pub(crate) padding_pct: [u16; 4],
+    /// `flex-basis` と列の間の `gap` が `%` だけで書かれていたときの値の 100 倍（ほかは 0）。
+    /// px の値は `%` を紙の幅か字の大きさに対して解いているので、組版が入れ物の長さに対する
+    /// 割合に置き換える。公開しない。
+    pub(crate) basis_pct: u16,
+    pub(crate) gap_pct: u16,
     /// `ruby-position: under`: reading on the left in vertical
     /// writing, below the base in horizontal (Aozora left ruby).
     pub ruby_under: bool,
@@ -1742,9 +1751,6 @@ pub struct ComputedStyle {
     pub line_through: bool,
     /// Border width in px (0 = none) and colour (None = text colour).
     pub border_width: f32,
-    /// First `padding` value in px (table cells; other blocks
-    /// ignore it for now).
-    pub padding: f32,
     /// `column-count` (multi-column layout).
     pub column_count: Option<usize>,
     /// `column-width` in px.
@@ -1953,8 +1959,8 @@ pub struct ComputedStyle {
     pub emphasis_under: bool,
     /// `orphans` / `widows` minimum lines kept with the
     /// previous/next page (inherited, default 2).
-    pub orphans: usize,
-    pub widows: usize,
+    pub orphans: u8,
+    pub widows: u8,
     /// `tab-size` in spaces (inherited, default 8).
     pub tab_size: f32,
     /// `text-spacing-trim`: normal/trim-start/space-all/
@@ -2025,6 +2031,9 @@ impl Default for ComputedStyle {
             margin_set: [false; 4],
             margin_auto: 0,
             padding_set: 0,
+            padding_pct: [0; 4],
+            basis_pct: 0,
+            gap_pct: 0,
             ruby_under: false,
             line_height: None,
             text_align: TextAlign::Justify,
@@ -2044,7 +2053,6 @@ impl Default for ComputedStyle {
             overline: false,
             line_through: false,
             border_width: 0.0,
-            padding: 0.0,
             column_count: None,
             column_width: None,
             column_gap: None,
@@ -6074,47 +6082,51 @@ fn apply_box_model_declaration(
             }
         }
         "padding" => {
-            let vals: Vec<f32> = split_value_tokens(v)
+            let vals: Vec<(f32, u16)> = split_value_tokens(v)
                 .iter()
-                .filter_map(|t| parse_length(t, em, ctx))
-                .map(|px| px.max(0.0))
+                .filter_map(|t| Some((parse_length(t, em, ctx)?.max(0.0), percent_100(t))))
                 .collect();
-            style.padding_sides = match vals.len() {
-                1 => [vals[0]; 4],
-                2 => [vals[0], vals[1], vals[0], vals[1]],
-                3 => [vals[0], vals[1], vals[2], vals[1]],
-                4.. => [vals[0], vals[1], vals[2], vals[3]],
-                _ => style.padding_sides,
+            // 上・右・下・左の辺が読む、書いた値の番号。
+            let sides = match vals.len() {
+                1 => Some([0, 0, 0, 0]),
+                2 => Some([0, 1, 0, 1]),
+                3 => Some([0, 1, 2, 1]),
+                4.. => Some([0, 1, 2, 3]),
+                _ => None,
             };
-            if !vals.is_empty() {
+            if let Some(sides) = sides {
+                style.padding_sides = sides.map(|i| vals[i].0);
+                style.padding_pct = sides.map(|i| vals[i].1);
                 style.padding_set = 0xf;
             }
-            style.padding = style.padding_sides[0];
         }
         "min-height" => style.min_height = parse_box_length(v, em, ctx, ctx.page_height),
         "max-height" => style.max_height = parse_box_length(v, em, ctx, ctx.page_height),
         "padding-top" => {
             if let Some(px) = parse_length(v, em, ctx) {
                 style.padding_sides[0] = px.max(0.0);
+                style.padding_pct[0] = percent_100(v);
                 style.padding_set |= 1;
-                style.padding = style.padding_sides[0];
             }
         }
         "padding-right" => {
             if let Some(px) = parse_length(v, em, ctx) {
                 style.padding_sides[1] = px.max(0.0);
+                style.padding_pct[1] = percent_100(v);
                 style.padding_set |= 2;
             }
         }
         "padding-bottom" => {
             if let Some(px) = parse_length(v, em, ctx) {
                 style.padding_sides[2] = px.max(0.0);
+                style.padding_pct[2] = percent_100(v);
                 style.padding_set |= 4;
             }
         }
         "padding-left" => {
             if let Some(px) = parse_length(v, em, ctx) {
                 style.padding_sides[3] = px.max(0.0);
+                style.padding_pct[3] = percent_100(v);
                 style.padding_set |= 8;
             }
         }
@@ -6169,12 +6181,12 @@ fn apply_positioning_declaration(
     match prop {
         "orphans" => {
             if let Ok(n) = v.trim().parse::<usize>() {
-                style.orphans = n.clamp(1, 100);
+                style.orphans = n.clamp(1, 100) as u8;
             }
         }
         "widows" => {
             if let Ok(n) = v.trim().parse::<usize>() {
-                style.widows = n.clamp(1, 100);
+                style.widows = n.clamp(1, 100) as u8;
             }
         }
         "column-span" => {
@@ -6283,6 +6295,7 @@ fn apply_positioning_declaration(
             style.column_gap = parse_length(v, em, ctx).filter(|w| *w >= 0.0);
             if let Some(px) = style.column_gap {
                 style.gap.1 = px;
+                style.gap_pct = percent_100(v);
             }
         }
         "columns" => {
@@ -6985,7 +6998,8 @@ fn apply_flex_grid_declaration(
             style.align_content = Some(parse_justify(v));
         }
         "gap" | "grid-gap" => {
-            let vals: Vec<Option<f32>> = split_value_tokens(v)
+            let tokens = split_value_tokens(v);
+            let vals: Vec<Option<f32>> = tokens
                 .iter()
                 .map(|x| parse_length(x, em, ctx).map(|px| px.max(0.0)))
                 .collect();
@@ -6993,6 +7007,10 @@ fn apply_flex_grid_declaration(
                 let column = vals.get(1).copied().unwrap_or(row);
                 style.gap = (row.unwrap_or(0.0), column.unwrap_or(0.0));
                 style.column_gap = column;
+                style.gap_pct = tokens
+                    .get(1)
+                    .or(tokens.first())
+                    .map_or(0, |t| percent_100(t));
             }
         }
         "row-gap" | "grid-row-gap" => {
@@ -7016,10 +7034,12 @@ fn apply_flex_grid_declaration(
         }
         "flex-basis" => {
             style.flex_basis = parse_box_length(v, em, ctx, ctx.page_width).filter(|w| *w >= 0.0);
+            style.basis_pct = percent_100(v);
         }
         "flex" => {
             // Shorthand: none | auto | <grow> [<shrink>] [<basis>].
             let lower = ascii_lower(v);
+            style.basis_pct = 0;
             let (grow, shrink, basis) = match lower.trim() {
                 "none" => (0.0, 0.0, None),
                 "auto" => (1.0, 1.0, None),
@@ -7034,6 +7054,7 @@ fn apply_flex_grid_declaration(
                                 nums.push(n.clamp(0.0, 1000.0));
                             }
                             _ => {
+                                style.basis_pct = percent_100(&token);
                                 basis = parse_box_length(&token, em, ctx, ctx.page_width)
                                     .map(|px| px.max(0.0));
                             }
@@ -9670,12 +9691,15 @@ pub(crate) fn parse_font_size(v: &str, parent_font: f32, ctx: &ResolveContext) -
     }
 }
 
+/// 読める長さの大きさの上限（px）。割合を後から解いた長さも、ここで切る。
+pub(crate) const MAX_LENGTH_PX: f32 = 100_000.0;
+
 fn parse_scaled_length(v: &str, em_base: f32, ctx: &ResolveContext, pct_base: f32) -> Option<f32> {
     let v = ascii_lower(v.trim());
     let px = eval_length_expr(&v, em_base, ctx, pct_base, 0)?;
     // Reject inf/NaN and absurd magnitudes: layout arithmetic
     // must stay finite and page-bounded.
-    if px.is_finite() && px.abs() <= 100_000.0 {
+    if px.is_finite() && px.abs() <= MAX_LENGTH_PX {
         Some(px)
     } else {
         None
@@ -10960,6 +10984,12 @@ pub(crate) const NOT_PERCENT: f32 = f32::NEG_INFINITY;
 fn pure_percent(v: &str) -> Option<f32> {
     let n: f32 = v.trim().strip_suffix('%')?.trim().parse().ok()?;
     n.is_finite().then_some(n)
+}
+
+/// `%` だけの値の 100 倍。ほかは 0。655.35% で切る。
+fn percent_100(v: &str) -> u16 {
+    // `as` は範囲に収める。
+    pure_percent(v).map_or(0, |p| (p * 100.0).round() as u16)
 }
 
 /// [`ComputedStyle::size_pct`] の `0%`。

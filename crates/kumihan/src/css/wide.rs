@@ -164,11 +164,11 @@ table! {
     ["margin-right"] false => |d, s| { d.margin_right = s.margin_right; d.margin_pct[1] = s.margin_pct[1]; d.margin_set[1] = s.margin_set[1]; d.margin_auto = (d.margin_auto & !2) | (s.margin_auto & 2); }
     ["margin-bottom"] false => |d, s| { d.margin_bottom = s.margin_bottom; d.margin_pct[2] = s.margin_pct[2]; d.margin_set[2] = s.margin_set[2]; d.margin_auto = (d.margin_auto & !4) | (s.margin_auto & 4); }
     ["margin-left"] false => |d, s| { d.margin_left = s.margin_left; d.margin_pct[3] = s.margin_pct[3]; d.margin_set[3] = s.margin_set[3]; d.margin_auto = (d.margin_auto & !8) | (s.margin_auto & 8); }
-    ["padding"] false => |d, s| { cp!(d, s; padding, padding_sides); d.padding_set = 0xf; }
-    ["padding-top"] false => |d, s| { d.padding_sides[0] = s.padding_sides[0]; d.padding_set |= 1; }
-    ["padding-right"] false => |d, s| { d.padding_sides[1] = s.padding_sides[1]; d.padding_set |= 2; }
-    ["padding-bottom"] false => |d, s| { d.padding_sides[2] = s.padding_sides[2]; d.padding_set |= 4; }
-    ["padding-left"] false => |d, s| { d.padding_sides[3] = s.padding_sides[3]; d.padding_set |= 8; }
+    ["padding"] false => |d, s| { cp!(d, s; padding_sides, padding_pct); d.padding_set = 0xf; }
+    ["padding-top"] false => |d, s| { d.padding_sides[0] = s.padding_sides[0]; d.padding_pct[0] = s.padding_pct[0]; d.padding_set |= 1; }
+    ["padding-right"] false => |d, s| { d.padding_sides[1] = s.padding_sides[1]; d.padding_pct[1] = s.padding_pct[1]; d.padding_set |= 2; }
+    ["padding-bottom"] false => |d, s| { d.padding_sides[2] = s.padding_sides[2]; d.padding_pct[2] = s.padding_pct[2]; d.padding_set |= 4; }
+    ["padding-left"] false => |d, s| { d.padding_sides[3] = s.padding_sides[3]; d.padding_pct[3] = s.padding_pct[3]; d.padding_set |= 8; }
     ["width"] false => |d, s| { cp!(d, s; width, width_is_percent); d.size_pct[0] = s.size_pct[0]; }
     ["height"] false => |d, s| { cp!(d, s; height, height_is_percent); d.size_pct[1] = s.size_pct[1]; }
     ["min-width"] false => |d, s| { cp!(d, s; min_width); d.size_pct[4] = s.size_pct[4]; }
@@ -193,7 +193,7 @@ table! {
     ["opacity"] false => |d, s| { cp!(d, s; opacity); }
     ["column-count"] false => |d, s| { cp!(d, s; column_count); }
     ["column-width"] false => |d, s| { cp!(d, s; column_width); }
-    ["column-gap"] false => |d, s| { cp!(d, s; column_gap); }
+    ["column-gap"] false => |d, s| { cp!(d, s; column_gap, gap_pct); }
     ["columns"] false => |d, s| { cp!(d, s; column_count, column_width); }
     ["column-span"] false => |d, s| { cp!(d, s; column_span_all); }
     ["column-rule"] false => |d, s| { cp!(d, s; column_rule, column_rule_style); cp_given(d, s, COLUMN_RULE_GIVEN); }
@@ -265,12 +265,12 @@ table! {
     ["align-content"] false => |d, s| { cp!(d, s; align_content); }
     ["justify-items"] false => |d, s| { cp!(d, s; justify_items); }
     ["justify-self"] false => |d, s| { cp!(d, s; justify_self); }
-    ["gap", "grid-gap"] false => |d, s| { cp!(d, s; gap); }
+    ["gap", "grid-gap"] false => |d, s| { cp!(d, s; gap, gap_pct); }
     ["row-gap", "grid-row-gap"] false => |d, s| { d.gap.0 = s.gap.0; }
     ["flex-grow"] false => |d, s| { cp!(d, s; flex_grow); }
     ["flex-shrink"] false => |d, s| { cp!(d, s; flex_shrink); }
-    ["flex-basis"] false => |d, s| { cp!(d, s; flex_basis); }
-    ["flex"] false => |d, s| { cp!(d, s; flex_grow, flex_shrink, flex_basis); }
+    ["flex-basis"] false => |d, s| { cp!(d, s; flex_basis, basis_pct); }
+    ["flex"] false => |d, s| { cp!(d, s; flex_grow, flex_shrink, flex_basis, basis_pct); }
     ["order"] false => |d, s| { cp!(d, s; order); }
     ["grid-template-columns"] false => |d, s| { cp!(d, s; grid_template_columns); }
     ["grid-template-rows"] false => |d, s| { cp!(d, s; grid_template_rows); }

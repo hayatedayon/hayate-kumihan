@@ -167,12 +167,13 @@ CFF の字体の字形は、本の字体も含め、読む字節の上限の中�
 | list-style-type | 対応済み | 十進・英字・ローマ・漢数字・かな等。番号は `ol` ごとに数え、`start`・`reversed`・`type`・`li value`・`li type` に従う。横組みでは番号と黒丸の印の後ろに空白を 1 つ置く（縦組みは空けない） |
 | page-break / break-before/after/inside | 対応済み | inside avoidは可能な範囲 |
 | direction: rtl | 対応済み | text-alignのstart/endを反転して配置 |
-| min/max-width/height、width/height | 対応済み | 表・画像。セルと列の `width: 0%` は指定なしと同じ |
+| margin・padding の割合 | 対応済み | 4 辺とも（論理の書き方を含む）、包む箱の行の方向の内容の長さが基準で、縦組みでも同じ。表の中、flex・grid の項目より内側、浮かせた要素と固定の紙面の位置指定の要素より内側、行内の要素と画像の `padding` は、字の大きさに対して解く。`calc()` の中で割合と長さを混ぜた値も字の大きさに対して解く。flex・grid の項目の `margin` の割合は置き換えない |
+| min/max-width/height、width/height | 対応済み | 表・画像。セルと列の `width: 0%` は指定なしと同じ。横組みの画像の `width` と、flex の項目の `width`・`min-width`・`max-width` の割合は、包む箱の内容の幅（flex の項目は版面の行の長さ）が基準。縦組みの幅の割合は紙の幅に対して解く。高さの割合は紙の高さに対して解く。表は、表の行の説明のとおり |
 | border-radius、text-decoration-style、object-fit | 対応済み | 角丸描画、波線・破線・点線・二重線と装飾色・太さ、object-fit/positionの切り抜き・レターボックス。`text-decoration` の一括指定は、線の有無・種類・色・太さを読み、書かなかった欄を初期値に戻す（ほかの一括指定も同じ） |
 | @media / @supports | 対応済み | ページ寸法・向き・縦横比・解像度等で評価。`prefers-color-scheme` は `LayoutSettings::color_scheme`（既定は light）で答える。色の `light-dark()` と画像の `picture/source`（`media`）も、この配色に従う。`light-dark()` は配色の設定の側を取る。`html` より内側の要素に `color-scheme: light`・`dark` を書くと、その要素と中身はその側になる。紙の地はアプリが塗るので、`html` 要素の `color-scheme` と `<meta name="color-scheme">` は読まない。CSS の仕様では指定の無い要素は明るい側になるが、ここでは設定に合わせる。色を書けない性質の `light-dark()` は、宣言ごと捨てる。`picture` の `source` の `media` は組版だけが評価し（`book_images`・検索・読み上げは `media` の無い候補を使う）、SVG の中の色と `<style>` には配色の置き換えをしない。supportsは実装済みプロパティで判定 |
 | @import・外部url() | 対象外 | 外部取得をしない設計。内部参照のみ |
 | アニメーション/トランジション | 対象外 | 方針としてデータ公開はしない。静的組版では最終状態で表示 |
-| flex/gridレイアウト | 対応済み | flex方向・折り返し・justify/align・grow/shrink・order・gap、gridのfr/%/auto/repeat/minmax・span。縦書き本では軸を転置 |
+| flex/gridレイアウト | 対応済み | flex方向・折り返し・justify/align・grow/shrink・order・gap、gridのfr/%/auto/repeat/minmax・span。縦書き本では軸を転置。行に並べる flex の `flex-basis` と、`column-gap`・`gap` の列の間の割合は、入れ物の行の方向の長さが基準。入れ物は自分と外の箱の余白を当てないので、その長さは版面の行の長さ |
 
 ## 固定レイアウト・コミック
 
