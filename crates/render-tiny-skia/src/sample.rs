@@ -30,7 +30,21 @@ pub(crate) struct Span {
 struct Taps {
     count: usize,
     at: [u32; MAX_TAPS],
-    weight: [u32; MAX_TAPS],
+    weight: [u16; MAX_TAPS],
+}
+
+/// 隣り合う 2 画素を混ぜる列の組。
+#[derive(Clone, Copy)]
+struct Tap2 {
+    start: u32,
+    w: [u16; 2],
+}
+
+/// 隣り合う 3 画素を混ぜる列の組。
+#[derive(Clone, Copy)]
+struct Tap3 {
+    start: u32,
+    w: [u16; 3],
 }
 
 /// 箱の長さ `boxed` のうち `from..to` の画素の [`Taps`]。`size` は元の画素の数。
@@ -51,7 +65,7 @@ fn taps(span: Span, size: u32, boxed: f64, from: u32, to: u32, pixelated: bool) 
             let mut add = |at: u32, weight: u32| {
                 if weight > 0 {
                     taps.at[taps.count] = at;
-                    taps.weight[taps.count] = weight;
+                    taps.weight[taps.count] = weight as u16;
                     taps.count += 1;
                 }
             };
@@ -139,6 +153,293 @@ impl<'a> Source<'a> {
     }
 }
 
+enum ColTaps {
+    Half { start: usize, len: usize },
+    N2(Vec<Tap2>),
+    N3(Vec<Tap3>),
+    Many(Vec<Taps>),
+}
+
+fn try_pack_n2(columns: &[Taps], size: u32) -> Option<Vec<Tap2>> {
+    if size < 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(columns.len());
+    for t in columns {
+        if t.count == 0 {
+            out.push(Tap2 {
+                start: 0,
+                w: [0; 2],
+            });
+            continue;
+        }
+        let (mut lo, mut hi) = (u32::MAX, 0u32);
+        for &a in &t.at[..t.count] {
+            lo = lo.min(a);
+            hi = hi.max(a);
+        }
+        if hi - lo > 1 {
+            return None;
+        }
+        let start = lo.min(size - 2);
+        let mut w = [0u16; 2];
+        for (&a, &wt) in t.at[..t.count].iter().zip(&t.weight[..t.count]) {
+            w[(a - start) as usize] += wt;
+        }
+        out.push(Tap2 { start, w });
+    }
+    Some(out)
+}
+
+fn try_pack_n3(columns: &[Taps], size: u32) -> Option<Vec<Tap3>> {
+    if size < 3 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(columns.len());
+    for t in columns {
+        if t.count == 0 {
+            out.push(Tap3 {
+                start: 0,
+                w: [0; 3],
+            });
+            continue;
+        }
+        let (mut lo, mut hi) = (u32::MAX, 0u32);
+        for &a in &t.at[..t.count] {
+            lo = lo.min(a);
+            hi = hi.max(a);
+        }
+        if hi - lo > 2 {
+            return None;
+        }
+        let start = lo.min(size - 3);
+        let mut w = [0u16; 3];
+        for (&a, &wt) in t.at[..t.count].iter().zip(&t.weight[..t.count]) {
+            w[(a - start) as usize] += wt;
+        }
+        out.push(Tap3 { start, w });
+    }
+    Some(out)
+}
+
+impl ColTaps {
+    fn from_taps(columns: Vec<Taps>, size: u32) -> Self {
+        if let Some(v) = try_pack_n2(&columns, size) {
+            let half = (ONE / 2) as u16;
+            if let Some(first) = v.first() {
+                let s0 = first.start as usize;
+                let ok = v
+                    .iter()
+                    .enumerate()
+                    .all(|(i, t)| t.start as usize == s0 + i * 2 && t.w == [half, half]);
+                let end = v.len().checked_mul(2).and_then(|n| s0.checked_add(n));
+                if ok && end.is_some_and(|e| e <= size as usize) {
+                    return ColTaps::Half {
+                        start: s0,
+                        len: v.len(),
+                    };
+                }
+            }
+            return ColTaps::N2(v);
+        }
+        if let Some(v) = try_pack_n3(&columns, size) {
+            return ColTaps::N3(v);
+        }
+        ColTaps::Many(columns)
+    }
+    fn len(&self) -> usize {
+        match self {
+            ColTaps::Half { len, .. } => *len,
+            ColTaps::N2(v) => v.len(),
+            ColTaps::N3(v) => v.len(),
+            ColTaps::Many(v) => v.len(),
+        }
+    }
+}
+
+#[inline]
+fn mix2_x8(a0: [i16; 8], a1: [i16; 8], w0: [i16; 8], w1: [i16; 8], dst: &mut [u16]) {
+    for i in 0..8 {
+        let s = (ONE as i32 >> 7)
+            + i32::from(a0[i]) * i32::from(w0[i])
+            + i32::from(a1[i]) * i32::from(w1[i]);
+        dst[i] = (s >> 6) as u16;
+    }
+}
+
+#[inline]
+fn mix3_x8(
+    a0: [i16; 8],
+    a1: [i16; 8],
+    a2: [i16; 8],
+    w0: [i16; 8],
+    w1: [i16; 8],
+    w2: [i16; 8],
+    dst: &mut [u16],
+) {
+    for i in 0..8 {
+        let s = (ONE as i32 >> 7)
+            + i32::from(a0[i]) * i32::from(w0[i])
+            + i32::from(a1[i]) * i32::from(w1[i])
+            + i32::from(a2[i]) * i32::from(w2[i]);
+        dst[i] = (s >> 6) as u16;
+    }
+}
+
+/// 隣り合う 2 画素を 1:1 で混ぜる（2 分の 1 縮小）。
+/// `((ONE >> 7) + p0 * (ONE / 2) + p1 * (ONE / 2)) >> 6 == ((p0 + p1) << 7) + 2`。
+// `as_chunks_mut::<8>()` は自動ベクトル化を妨げて命令数が増えるため `chunks_exact_mut` を使う。
+#[allow(clippy::chunks_exact_to_as_chunks)]
+fn across_half<const C: usize>(row: &[u8], start: usize, len: usize, out: &mut [u16]) {
+    let pixels = row.as_chunks::<C>().0;
+    let Some(slice) = len
+        .checked_mul(2)
+        .and_then(|n| start.checked_add(n))
+        .and_then(|e| pixels.get(start..e))
+    else {
+        for (i, dst) in out.as_chunks_mut::<C>().0.iter_mut().take(len).enumerate() {
+            let p0 = pixels.get(start + i * 2).copied().unwrap_or([0; C]);
+            let p1 = pixels.get(start + i * 2 + 1).copied().unwrap_or([0; C]);
+            for c in 0..C {
+                dst[c] = ((u16::from(p0[c]) + u16::from(p1[c])) << 7) + 2;
+            }
+        }
+        return;
+    };
+    let pairs = slice.as_chunks::<2>().0;
+    let mut p_it = pairs.chunks_exact(8 / C);
+    let mut o_it = out.chunks_exact_mut(8);
+    for (pc, dst8) in p_it.by_ref().zip(o_it.by_ref()) {
+        let (mut a0, mut a1) = ([0u16; 8], [0u16; 8]);
+        for (k, pair) in pc.iter().enumerate() {
+            for c in 0..C {
+                a0[k * C + c] = u16::from(pair[0][c]);
+                a1[k * C + c] = u16::from(pair[1][c]);
+            }
+        }
+        for i in 0..8 {
+            dst8[i] = ((a0[i] + a1[i]) << 7) + 2;
+        }
+    }
+    for (pair, dst) in p_it
+        .remainder()
+        .iter()
+        .zip(o_it.into_remainder().chunks_exact_mut(C))
+    {
+        for c in 0..C {
+            dst[c] = ((u16::from(pair[0][c]) + u16::from(pair[1][c])) << 7) + 2;
+        }
+    }
+}
+
+#[allow(clippy::chunks_exact_to_as_chunks)]
+fn across_n2<const C: usize>(row: &[u8], cols: &[Tap2], size: usize, out: &mut [u16]) {
+    let pixels = row.as_chunks::<C>().0;
+    if pixels.len() < size {
+        for (t, dst) in cols.iter().zip(out.as_chunks_mut::<C>().0) {
+            let p0 = pixels.get(t.start as usize).copied().unwrap_or([0; C]);
+            let p1 = pixels.get(t.start as usize + 1).copied().unwrap_or([0; C]);
+            for c in 0..C {
+                let s = (ONE >> 7)
+                    + u32::from(p0[c]) * u32::from(t.w[0])
+                    + u32::from(p1[c]) * u32::from(t.w[1]);
+                dst[c] = (s >> 6) as u16;
+            }
+        }
+        return;
+    }
+    let mut col_it = cols.chunks_exact(8 / C);
+    let mut o_it = out.chunks_exact_mut(8);
+    for (tc, dst8) in col_it.by_ref().zip(o_it.by_ref()) {
+        let (mut a0, mut a1, mut w0, mut w1) = ([0i16; 8], [0i16; 8], [0i16; 8], [0i16; 8]);
+        for (k, t) in tc.iter().enumerate() {
+            let pair = &pixels[t.start as usize..t.start as usize + 2];
+            for c in 0..C {
+                a0[k * C + c] = i16::from(pair[0][c]);
+                a1[k * C + c] = i16::from(pair[1][c]);
+                w0[k * C + c] = t.w[0] as i16;
+                w1[k * C + c] = t.w[1] as i16;
+            }
+        }
+        mix2_x8(a0, a1, w0, w1, dst8);
+    }
+    for (t, dst) in col_it
+        .remainder()
+        .iter()
+        .zip(o_it.into_remainder().chunks_exact_mut(C))
+    {
+        let pair = &pixels[t.start as usize..t.start as usize + 2];
+        for c in 0..C {
+            let v = (ONE >> 7)
+                + u32::from(pair[0][c]) * u32::from(t.w[0])
+                + u32::from(pair[1][c]) * u32::from(t.w[1]);
+            dst[c] = (v >> 6) as u16;
+        }
+    }
+}
+
+#[allow(clippy::chunks_exact_to_as_chunks)]
+fn across_n3<const C: usize>(row: &[u8], cols: &[Tap3], size: usize, out: &mut [u16]) {
+    let pixels = row.as_chunks::<C>().0;
+    if pixels.len() < size {
+        for (t, dst) in cols.iter().zip(out.as_chunks_mut::<C>().0) {
+            let mut s = [ONE >> 7; C];
+            for k in 0..3 {
+                if let Some(p) = pixels.get(t.start as usize + k) {
+                    for c in 0..C {
+                        s[c] += u32::from(p[c]) * u32::from(t.w[k]);
+                    }
+                }
+            }
+            for c in 0..C {
+                dst[c] = (s[c] >> 6) as u16;
+            }
+        }
+        return;
+    }
+    let mut col_it = cols.chunks_exact(8 / C);
+    let mut o_it = out.chunks_exact_mut(8);
+    for (tc, dst8) in col_it.by_ref().zip(o_it.by_ref()) {
+        let (mut a0, mut a1, mut a2) = ([0i16; 8], [0i16; 8], [0i16; 8]);
+        let (mut w0, mut w1, mut w2) = ([0i16; 8], [0i16; 8], [0i16; 8]);
+        for (k, t) in tc.iter().enumerate() {
+            let tri = &pixels[t.start as usize..t.start as usize + 3];
+            for c in 0..C {
+                a0[k * C + c] = i16::from(tri[0][c]);
+                a1[k * C + c] = i16::from(tri[1][c]);
+                a2[k * C + c] = i16::from(tri[2][c]);
+                w0[k * C + c] = t.w[0] as i16;
+                w1[k * C + c] = t.w[1] as i16;
+                w2[k * C + c] = t.w[2] as i16;
+            }
+        }
+        mix3_x8(a0, a1, a2, w0, w1, w2, dst8);
+    }
+    for (t, dst) in col_it
+        .remainder()
+        .iter()
+        .zip(o_it.into_remainder().chunks_exact_mut(C))
+    {
+        let tri = &pixels[t.start as usize..t.start as usize + 3];
+        for c in 0..C {
+            let v = (ONE >> 7)
+                + u32::from(tri[0][c]) * u32::from(t.w[0])
+                + u32::from(tri[1][c]) * u32::from(t.w[1])
+                + u32::from(tri[2][c]) * u32::from(t.w[2]);
+            dst[c] = (v >> 6) as u16;
+        }
+    }
+}
+
+fn across_col<const C: usize>(row: &[u8], cols: &ColTaps, size: usize, out: &mut [u16]) {
+    match cols {
+        ColTaps::Half { start, len } => across_half::<C>(row, *start, *len, out),
+        ColTaps::N2(c) => across_n2::<C>(row, c, size, out),
+        ColTaps::N3(c) => across_n3::<C>(row, c, size, out),
+        ColTaps::Many(c) => across::<C, MAX_TAPS>(row, c, out),
+    }
+}
+
 /// 元の 1 行を横に混ぜる（8 ビットの小数を付けた値）。`C` は 1 画素のバイト数。`N` はどの列の画素の
 /// 数よりも小さくない数で、余る分は重みが 0。回る数を型で決めると、列ごとの分岐が無くなる。
 fn across<const C: usize, const N: usize>(row: &[u8], columns: &[Taps], out: &mut [u16]) {
@@ -151,7 +452,7 @@ fn across<const C: usize, const N: usize>(row: &[u8], columns: &[Taps], out: &mu
             if let Some(pixel) = pixel {
                 for (sum, &value) in sum.iter_mut().zip(pixel) {
                     // 重みは 16 ビットに収まる。16 ビット同士の掛け算にすると、まとめて計算できる。
-                    *sum += u32::from(u16::from(value)) * u32::from(weight as u16);
+                    *sum += u32::from(u16::from(value)) * u32::from(weight);
                 }
             }
         }
@@ -171,7 +472,10 @@ pub(crate) fn draw(
     pixelated: bool,
     cancel: Option<&CancelToken>,
 ) {
-    if ![left, top, width, height].iter().all(|v| v.is_finite()) {
+    if ![left, top, width, height].iter().all(|v| v.is_finite())
+        || source.width() == 0
+        || source.height() == 0
+    {
         return;
     }
     // 切り抜きの無い元の大きさの画像は、混ぜずにそのまま置く。
@@ -180,14 +484,10 @@ pub(crate) fn draw(
     };
     if whole(crop_x, source.width(), width) && whole(crop_y, source.height(), height) {
         match source {
-            Source::Rgba(source) => pixmap.draw_pixmap(
-                left as i32,
-                top as i32,
-                source,
-                &tiny_skia::PixmapPaint::default(),
-                tiny_skia::Transform::identity(),
-                None,
-            ),
+            Source::Rgba(source) => {
+                let at = (i64::from(left as i32), i64::from(top as i32));
+                put_rgba(pixmap, source.data(), source.width() as usize, at);
+            }
             // 不透明な画素を重ねた結果は、その画素そのもの。
             Source::Gray { data, width, .. } => {
                 let at = (i64::from(left as i32), i64::from(top as i32));
@@ -216,108 +516,184 @@ pub(crate) fn draw(
         y1,
         pixelated,
     );
-    let at = (left as i64 + i64::from(x0), top as i64 + i64::from(y0));
-    let most = columns.iter().map(|taps| taps.count).max().unwrap_or(0);
+    let at = (
+        (left as i64).saturating_add(i64::from(x0)),
+        (top as i64).saturating_add(i64::from(y0)),
+    );
+    let col_len = columns.len();
+    let columns = ColTaps::from_taps(columns, source.width());
     match source {
         Source::Rgba(pixels) => {
-            let across = across_of::<4>(most);
             mix::<4>(
                 pixels.data(),
                 source.width(),
                 &columns,
                 &rows,
-                across,
                 cancel,
                 |band, first| {
-                    put_rgba(pixmap, band, columns.len(), (at.0, at.1 + first));
+                    put_rgba(pixmap, band, col_len, (at.0, at.1.saturating_add(first)));
                 },
             );
         }
         Source::Gray { data, .. } => {
-            let across = across_of::<1>(most);
             mix::<1>(
                 data,
                 source.width(),
                 &columns,
                 &rows,
-                across,
                 cancel,
                 |band, first| {
-                    copy_gray_rows(pixmap, band, columns.len(), (at.0, at.1 + first));
+                    copy_gray_rows(pixmap, band, col_len, (at.0, at.1.saturating_add(first)));
                 },
             );
         }
     }
 }
-
-/// [`across`] の、列が混ぜる画素の数の上限 `most` に合う版。
-fn across_of<const C: usize>(most: usize) -> Across {
-    match most {
-        0..=2 => across::<C, 2>,
-        3 => across::<C, 3>,
-        _ => across::<C, MAX_TAPS>,
-    }
-}
-
-type Across = fn(&[u8], &[Taps], &mut [u16]);
 
 /// 元の画素 `data`（幅 `source_width`、1 画素 `C` バイト）を、`columns` と `rows` のとおりに混ぜる。
 /// できた行は [`BAND`] 行ずつ、始めの行の番号と一緒に `put` に渡す。
 fn mix<const C: usize>(
     data: &[u8],
     source_width: u32,
-    columns: &[Taps],
+    columns: &ColTaps,
     rows: &[Taps],
-    across: Across,
     cancel: Option<&CancelToken>,
     mut put: impl FnMut(&[u8], i64),
 ) {
     let across_width = columns.len() * C;
-    let stride = source_width as usize * C;
-    // 横に混ぜた行。隣の行は同じ元の行を使うので、少しだけ覚える。
+    if across_width == 0 {
+        return;
+    }
+    let stride = (source_width as usize).saturating_mul(C);
     let mut kept: Vec<(u32, Vec<u16>)> = Vec::new();
     let mut next = 0;
-    let mut sum = vec![0_u32; across_width];
-    let mut band = Vec::new();
+    let mut sum = Vec::new();
+    let mut band = vec![0u8; rows.len().min(BAND as usize) * across_width];
     for (start, rows) in (0..).step_by(BAND as usize).zip(rows.chunks(BAND as usize)) {
         if stopped(cancel) {
             return;
         }
-        band.clear();
-        for taps in rows {
-            sum.fill(ONE >> 1 << 8);
-            for n in 0..taps.count {
-                let at = taps.at[n];
-                let found = kept.iter().position(|(row, _)| *row == at);
-                let found = found.unwrap_or_else(|| {
-                    let slot = if kept.len() <= MAX_TAPS {
-                        kept.push((at, vec![0; across_width]));
-                        kept.len() - 1
-                    } else {
-                        next = (next + 1) % kept.len();
-                        kept[next].0 = at;
-                        next
-                    };
-                    let from = at as usize * stride;
-                    let row = data.get(from..from + stride).unwrap_or_default();
-                    across(row, columns, &mut kept[slot].1);
-                    slot
-                });
-                let weight = u32::from(taps.weight[n] as u16);
-                for (sum, &value) in sum.iter_mut().zip(&kept[found].1) {
-                    *sum += u32::from(value) * weight;
+        let band_slice = &mut band[..rows.len() * across_width];
+        for (taps, out_row) in rows.iter().zip(band_slice.chunks_exact_mut(across_width)) {
+            let mut slots = [0usize; MAX_TAPS];
+            let needed = &taps.at[..taps.count];
+            for (slot_out, &at) in slots.iter_mut().zip(needed) {
+                let (s, fresh) = slot_for(&mut kept, &mut next, needed, at, across_width);
+                if fresh {
+                    let row = (at as usize)
+                        .checked_mul(stride)
+                        .and_then(|f| data.get(f..f.checked_add(stride)?))
+                        .unwrap_or_default();
+                    across_col::<C>(row, columns, source_width as usize, &mut kept[s].1);
                 }
+                *slot_out = s;
             }
-            band.extend(sum.iter().map(|&v| (v >> 22) as u8));
+            blend_row(
+                &kept,
+                &slots[..taps.count],
+                &taps.weight[..taps.count],
+                &mut sum,
+                out_row,
+            );
         }
-        put(&band, start);
+        put(&band[..rows.len() * across_width], start);
+    }
+}
+
+/// 横に混ぜた行の控えから `at` を探し、無ければ `needed` に含まれない枠を空けて返す。
+fn slot_for(
+    kept: &mut Vec<(u32, Vec<u16>)>,
+    next: &mut usize,
+    needed: &[u32],
+    at: u32,
+    width: usize,
+) -> (usize, bool) {
+    if let Some(pos) = kept.iter().position(|(r, _)| *r == at) {
+        return (pos, false);
+    }
+    if kept.len() <= MAX_TAPS {
+        kept.push((at, vec![0; width]));
+        return (kept.len() - 1, true);
+    }
+    loop {
+        *next = (*next + 1) % kept.len();
+        if !needed.contains(&kept[*next].0) {
+            kept[*next].0 = at;
+            return (*next, true);
+        }
+    }
+}
+
+fn blend_row(
+    kept: &[(u32, Vec<u16>)],
+    slots: &[usize],
+    weights: &[u16],
+    sum: &mut Vec<u32>,
+    out: &mut [u8],
+) {
+    let base = ONE >> 1 << 8;
+    if slots.len() == 2 {
+        let (w0, w1) = (u32::from(weights[0]), u32::from(weights[1]));
+        let (r0, r1) = (&kept[slots[0]].1, &kept[slots[1]].1);
+        if w0 == ONE / 2 && w1 == ONE / 2 {
+            for ((d, &v0), &v1) in out.iter_mut().zip(r0).zip(r1) {
+                *d = ((u32::from(v0) + u32::from(v1) + 256) >> 9) as u8;
+            }
+        } else {
+            for ((d, &v0), &v1) in out.iter_mut().zip(r0).zip(r1) {
+                *d = ((base + u32::from(v0) * w0 + u32::from(v1) * w1) >> 22) as u8;
+            }
+        }
+        return;
+    }
+    blend_row_more(kept, slots, weights, sum, out);
+}
+
+fn blend_row_more(
+    kept: &[(u32, Vec<u16>)],
+    slots: &[usize],
+    weights: &[u16],
+    sum: &mut Vec<u32>,
+    out: &mut [u8],
+) {
+    let base = ONE >> 1 << 8;
+    if slots.len() == 3 {
+        let (w0, w1, w2) = (
+            u32::from(weights[0]),
+            u32::from(weights[1]),
+            u32::from(weights[2]),
+        );
+        let (r0, r1, r2) = (&kept[slots[0]].1, &kept[slots[1]].1, &kept[slots[2]].1);
+        for (((d, &v0), &v1), &v2) in out.iter_mut().zip(r0).zip(r1).zip(r2) {
+            *d =
+                ((base + u32::from(v0) * w0 + u32::from(v1) * w1 + u32::from(v2) * w2) >> 22) as u8;
+        }
+        return;
+    }
+    sum.resize(out.len(), 0);
+    sum.fill(base);
+    for (&s, &w) in slots.iter().zip(weights) {
+        let w = u32::from(w);
+        for (acc, &v) in sum.iter_mut().zip(&kept[s].1) {
+            *acc += u32::from(v) * w;
+        }
+    }
+    for (d, &v) in out.iter_mut().zip(sum.iter()) {
+        *d = (v >> 22) as u8;
     }
 }
 
 /// 混ぜた RGBA の行の並びを、左上を `at` にして置く。
 fn put_rgba(pixmap: &mut tiny_skia::PixmapMut<'_>, band: &[u8], columns: usize, at: (i64, i64)) {
     // 不透明な画素を重ねた結果は、その画素そのもの。行ごとに写す。
-    if band.iter().skip(3).step_by(4).fold(u8::MAX, |a, &b| a & b) == u8::MAX {
+    let opaque = band.as_chunks::<4>().0.chunks(64).all(|chunk| {
+        let mut and_all = u32::MAX;
+        for &p in chunk {
+            and_all &= u32::from_ne_bytes(p);
+        }
+        and_all.to_ne_bytes()[3] == u8::MAX
+    });
+    if opaque {
         copy_rows(pixmap, band, columns, at);
         return;
     }
@@ -343,8 +719,17 @@ fn copy_rows(
     columns: usize,
     (x, y): (i64, i64),
 ) {
+    if columns == 0 {
+        return;
+    }
     let (width, height) = (pixmap.width() as usize, pixmap.height() as usize);
-    let skipped = |at: i64| usize::try_from(-at).unwrap_or(0);
+    let skipped = |at: i64| {
+        if at < 0 {
+            usize::try_from(at.unsigned_abs()).unwrap_or(usize::MAX)
+        } else {
+            0
+        }
+    };
     let kept = |at: i64| usize::try_from(at).unwrap_or(0);
     let length = columns
         .saturating_sub(skipped(x))
@@ -375,7 +760,13 @@ fn copy_gray_rows(
     (x, y): (i64, i64),
 ) {
     let (width, height) = (pixmap.width() as usize, pixmap.height() as usize);
-    let skipped = |at: i64| usize::try_from(-at).unwrap_or(0);
+    let skipped = |at: i64| {
+        if at < 0 {
+            usize::try_from(at.unsigned_abs()).unwrap_or(usize::MAX)
+        } else {
+            0
+        }
+    };
     let kept = |at: i64| usize::try_from(at).unwrap_or(0);
     let length = columns
         .saturating_sub(skipped(x))
@@ -392,8 +783,16 @@ fn copy_gray_rows(
             row.get(from..from + length),
             data.get_mut(to..to + length * 4),
         ) {
-            for (to, &l) in to.as_chunks_mut::<4>().0.iter_mut().zip(from) {
-                *to = [l, l, l, 255];
+            let (dst4, dst_rem) = to.as_chunks_mut::<4>().0.as_chunks_mut::<4>();
+            let (src4, src_rem) = from.as_chunks::<4>();
+            for (d, &s) in dst4.iter_mut().zip(src4) {
+                d[0] = [s[0], s[0], s[0], 255];
+                d[1] = [s[1], s[1], s[1], 255];
+                d[2] = [s[2], s[2], s[2], 255];
+                d[3] = [s[3], s[3], s[3], 255];
+            }
+            for (d, &l) in dst_rem.iter_mut().zip(src_rem) {
+                *d = [l, l, l, 255];
             }
         }
     }
@@ -759,5 +1158,317 @@ mod tests {
             );
             assert!(pixmap.data().iter().all(|&byte| byte == 0));
         }
+    }
+
+    fn across_reference<const C: usize>(row: &[u8], columns: &[super::Taps], out: &mut [u16]) {
+        for (taps, out) in columns.iter().zip(out.as_chunks_mut::<C>().0) {
+            let mut sum = [super::ONE >> 7; C];
+            for (&at, &w) in taps.at.iter().zip(&taps.weight).take(taps.count) {
+                if let Some(px) = row
+                    .get(at as usize * C..)
+                    .and_then(<[u8]>::first_chunk::<C>)
+                {
+                    for (s, &v) in sum.iter_mut().zip(px) {
+                        *s += u32::from(v) * u32::from(w);
+                    }
+                }
+            }
+            for (o, s) in out.iter_mut().zip(sum) {
+                *o = (s >> 6) as u16;
+            }
+        }
+    }
+
+    fn mix_reference<const C: usize>(
+        data: &[u8],
+        sw: u32,
+        cols: &[super::Taps],
+        rows: &[super::Taps],
+    ) -> Vec<u8> {
+        let (aw, stride) = (cols.len() * C, sw as usize * C);
+        let (mut out, mut tmp, mut sum) = (
+            Vec::with_capacity(rows.len() * aw),
+            vec![0u16; aw],
+            vec![0u32; aw],
+        );
+        for taps in rows {
+            sum.fill(super::ONE >> 1 << 8);
+            for n in 0..taps.count {
+                let from = taps.at[n] as usize * stride;
+                let row = data.get(from..from + stride).unwrap_or_default();
+                across_reference::<C>(row, cols, &mut tmp);
+                let w = u32::from(taps.weight[n]);
+                for (s, &v) in sum.iter_mut().zip(&tmp) {
+                    *s += u32::from(v) * w;
+                }
+            }
+            out.extend(sum.iter().map(|&v| (v >> 22) as u8));
+        }
+        out
+    }
+
+    fn draw_reference(
+        pixmap: &mut tiny_skia::PixmapMut<'_>,
+        source: super::Source<'_>,
+        (left, top, width, height): (f32, f32, f32, f32),
+        (crop_x, crop_y): (super::Span, super::Span),
+        pixelated: bool,
+    ) {
+        let whole = |s: super::Span, sz: u32, b: f32| {
+            s.start == 0.0 && s.length == sz as f32 && b == sz as f32
+        };
+        if whole(crop_x, source.width(), width) && whole(crop_y, source.height(), height) {
+            match source {
+                super::Source::Rgba(s) => pixmap.draw_pixmap(
+                    left as i32,
+                    top as i32,
+                    s,
+                    &tiny_skia::PixmapPaint::default(),
+                    tiny_skia::Transform::identity(),
+                    None,
+                ),
+                super::Source::Gray { data, width, .. } => {
+                    super::copy_gray_rows(
+                        pixmap,
+                        data,
+                        width as usize,
+                        (i64::from(left as i32), i64::from(top as i32)),
+                    );
+                }
+            }
+            return;
+        }
+        let vis = |s: f32, l: f32, lim: u32| {
+            (
+                ((-s).max(0.0).min(l)) as u32,
+                ((lim as f32 - s).max(0.0).min(l)) as u32,
+            )
+        };
+        let ((x0, x1), (y0, y1)) = (
+            vis(left, width, pixmap.width()),
+            vis(top, height, pixmap.height()),
+        );
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let cols = super::taps(crop_x, source.width(), f64::from(width), x0, x1, pixelated);
+        let rows = super::taps(
+            crop_y,
+            source.height(),
+            f64::from(height),
+            y0,
+            y1,
+            pixelated,
+        );
+        let (ax, ay) = (left as i32 + x0 as i32, top as i32 + y0 as i32);
+        match source {
+            super::Source::Rgba(p) => {
+                let made = mix_reference::<4>(p.data(), source.width(), &cols, &rows);
+                if let Some(m) =
+                    tiny_skia::PixmapRef::from_bytes(&made, cols.len() as u32, rows.len() as u32)
+                {
+                    pixmap.draw_pixmap(
+                        ax,
+                        ay,
+                        m,
+                        &tiny_skia::PixmapPaint::default(),
+                        tiny_skia::Transform::identity(),
+                        None,
+                    );
+                }
+            }
+            super::Source::Gray { data, .. } => {
+                let made = mix_reference::<1>(data, source.width(), &cols, &rows);
+                let (pw, ph) = (pixmap.width() as i32, pixmap.height() as i32);
+                for (ry, row) in made.chunks_exact(cols.len()).enumerate() {
+                    let dy = ay + ry as i32;
+                    if dy < 0 || dy >= ph {
+                        continue;
+                    }
+                    for (rx, &l) in row.iter().enumerate() {
+                        let dx = ax + rx as i32;
+                        if dx >= 0 && dx < pw {
+                            let i = (dy as usize * pw as usize + dx as usize) * 4;
+                            pixmap.data_mut()[i..i + 4].copy_from_slice(&[l, l, l, 255]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn random_sources(
+        w: u32,
+        h: u32,
+        seed: &mut u64,
+    ) -> (tiny_skia::Pixmap, tiny_skia::Pixmap, Vec<u8>) {
+        let mut next = || {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        };
+        let mut op = tiny_skia::Pixmap::new(w, h).unwrap();
+        let mut al = tiny_skia::Pixmap::new(w, h).unwrap();
+        for (o, a) in op
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(al.data_mut().as_chunks_mut::<4>().0)
+        {
+            let v = next();
+            o.copy_from_slice(&[(v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8, 255]);
+            let alpha = match v % 5 {
+                0 => 0u8,
+                1 => 255u8,
+                _ => ((v >> 32) as u8).clamp(1, 254),
+            };
+            let a32 = u32::from(alpha);
+            a.copy_from_slice(&[
+                (u32::from(o[0]) * a32 / 255) as u8,
+                (u32::from(o[1]) * a32 / 255) as u8,
+                (u32::from(o[2]) * a32 / 255) as u8,
+                alpha,
+            ]);
+        }
+        let gray = (0..w as usize * h as usize)
+            .map(|_| (next() >> 8) as u8)
+            .collect();
+        (op, al, gray)
+    }
+
+    #[test]
+    fn draw_matches_reference_across_formats_and_shapes() {
+        let mut seed = 0x5A17_BEEF_9E37_79B9u64;
+        let check = |label: &str,
+                     src: super::Source<'_>,
+                     dst_wh: (u32, u32),
+                     rect: (f32, f32, f32, f32),
+                     crop: (super::Span, super::Span),
+                     pix: bool| {
+            let mut got = tiny_skia::Pixmap::new(dst_wh.0, dst_wh.1).unwrap();
+            got.fill(tiny_skia::Color::from_rgba8(240, 230, 210, 255));
+            let mut exp = got.clone();
+            super::draw(&mut got.as_mut(), src, rect, crop, pix, None);
+            draw_reference(&mut exp.as_mut(), src, rect, crop, pix);
+            assert_eq!(got.data(), exp.data(), "{label}");
+        };
+        let span = |s, l| super::Span {
+            start: s,
+            length: l,
+        };
+        let (op, al, gray) = random_sources(36, 28, &mut seed);
+        let full = (span(0.0, 36.0), span(0.0, 28.0));
+        let cases = [
+            ("half", (40, 40), (0.0, 0.0, 18.0, 14.0), full, false),
+            ("0.7", (40, 40), (2.0, 3.0, 25.0, 20.0), full, false),
+            ("1.5", (64, 50), (0.0, 0.0, 54.0, 42.0), full, false),
+            ("same", (40, 40), (1.0, 2.0, 36.0, 28.0), full, false),
+            ("aniso", (60, 40), (0.0, 0.0, 51.0, 11.0), full, false),
+            ("heavy", (20, 20), (0.0, 0.0, 3.0, 3.0), full, false),
+            ("pixel", (64, 50), (0.0, 0.0, 55.0, 43.0), full, true),
+            (
+                "crop",
+                (40, 40),
+                (3.0, 2.0, 27.0, 19.0),
+                (span(5.0, 21.0), span(4.0, 15.0)),
+                false,
+            ),
+            ("over_tl", (30, 30), (-9.0, -7.0, 25.0, 21.0), full, false),
+            ("over_br", (30, 30), (15.0, 13.0, 25.0, 21.0), full, false),
+            ("window", (12, 10), (-11.0, -9.0, 36.0, 28.0), full, false),
+        ];
+        let sources = [
+            ("op", super::Source::Rgba(op.as_ref())),
+            ("al", super::Source::Rgba(al.as_ref())),
+            (
+                "gr",
+                super::Source::Gray {
+                    data: &gray,
+                    width: 36,
+                    height: 28,
+                },
+            ),
+        ];
+        for (tag, src) in sources {
+            for &(name, dwh, rect, crop, pix) in &cases {
+                check(&format!("{tag}/{name}"), src, dwh, rect, crop, pix);
+            }
+            check(
+                &format!("{tag}/box1"),
+                src,
+                (5, 5),
+                (2.0, 2.0, 1.0, 1.0),
+                full,
+                false,
+            );
+        }
+        let (o1, a1, g1) = random_sources(1, 1, &mut seed);
+        let one = (span(0.0, 1.0), span(0.0, 1.0));
+        for (tag, src) in [
+            ("op1", super::Source::Rgba(o1.as_ref())),
+            ("al1", super::Source::Rgba(a1.as_ref())),
+            (
+                "gr1",
+                super::Source::Gray {
+                    data: &g1,
+                    width: 1,
+                    height: 1,
+                },
+            ),
+        ] {
+            check(tag, src, (9, 7), (1.0, 1.0, 5.0, 4.0), one, false);
+            check(
+                &format!("{tag}/same"),
+                src,
+                (4, 4),
+                (1.0, 1.0, 1.0, 1.0),
+                one,
+                false,
+            );
+        }
+    }
+
+    #[test]
+    fn extreme_positions_and_sizes_do_not_overflow() {
+        let mut seed = 1u64;
+        let (op, _, gray) = random_sources(4, 4, &mut seed);
+        let span = |s, l| super::Span {
+            start: s,
+            length: l,
+        };
+        let mut dst = tiny_skia::Pixmap::new(8, 8).unwrap();
+        for src in [
+            super::Source::Rgba(op.as_ref()),
+            super::Source::Gray {
+                data: &gray,
+                width: 4,
+                height: 4,
+            },
+            super::Source::Gray {
+                data: &gray[..2],
+                width: 4,
+                height: 4,
+            },
+        ] {
+            for rect in [
+                (f32::MIN, f32::MIN, f32::MAX, f32::MAX),
+                (f32::MAX, f32::MAX, 10.0, 10.0),
+                (-1e30, -1e30, 2e30, 2e30),
+                (0.0, 0.0, 0.0, 0.0),
+                (f32::NAN, 0.0, 4.0, 4.0),
+            ] {
+                for crop in [
+                    (span(0.0, 4.0), span(0.0, 4.0)),
+                    (span(-1e20, 1e30), span(1e20, -5.0)),
+                ] {
+                    super::draw(&mut dst.as_mut(), src, rect, crop, false, None);
+                }
+            }
+        }
+        super::copy_rows(&mut dst.as_mut(), op.data(), 4, (i64::MIN, i64::MIN));
+        super::copy_gray_rows(&mut dst.as_mut(), &gray, 4, (i64::MIN, i64::MIN));
+        super::copy_rows(&mut dst.as_mut(), &[], 0, (0, 0));
     }
 }
