@@ -25,6 +25,7 @@ mod draw;
 mod generic;
 mod lazy;
 mod outline;
+mod outline_cost;
 mod paint;
 mod system;
 
@@ -344,7 +345,8 @@ pub enum GlyphError {
     /// another engine, or to a book font that has been released.
     UnknownFont,
     /// The glyph is larger than is drawn: the size on the device is over
-    /// 16,384 px, or the image would have more than 16 Mpx.
+    /// 16,384 px, the image would have more than 16 Mpx, or reading its
+    /// outline from the font would take more work than is allowed.
     TooLarge,
     /// The font could not draw the glyph: its data cannot be read, or the
     /// font code failed on it.
@@ -774,6 +776,8 @@ struct Scaling {
     raster: Scratch,
     /// 塗る手間を見積もる作業域。
     rows: RowWork,
+    /// 字形の輪郭をたどる手間の覚え。
+    costs: outline_cost::Costs,
 }
 
 /// What a glyph image is looked up by: the face, the glyph, the size in device pixels (as bits),
@@ -1472,18 +1476,20 @@ fn draw_layers(
     use crate::glyph_paint::GlyphPaintFeatures;
 
     let paint_key = paint::PaintKey::of(key);
+    let stopped = || cancel.is_some_and(crate::CancelToken::is_cancelled);
     let painted = paint::color_paint(
         &mut scaling.context,
         &mut scaling.outline,
         paints,
         font,
         paint_key,
+        &mut outline_cost::Gate::new(&mut scaling.costs, font, key.font_id, key.weight, &stopped),
     )?;
     let Some(painted) = painted else {
         return Ok(None);
     };
     if painted.features().contains(GlyphPaintFeatures::REDUCED) {
-        return draw_glyph(scaling, png_cache, font, key, scale);
+        return draw_glyph(scaling, png_cache, font, key, scale, cancel);
     }
     if painted.uses_foreground() {
         // 字体だけで決まるので、この後で取り消されて覚えが残っても結果は変わらない。
@@ -1502,7 +1508,6 @@ fn draw_layers(
             scale_bits: scale.to_bits(),
         })
     };
-    let stopped = || cancel.is_some_and(crate::CancelToken::is_cancelled);
     match draw::render(&painted, size, color, cancel) {
         Ok(drawn) => Ok(image(drawn)),
         Err(draw::OverLimit) => {
@@ -1511,8 +1516,19 @@ fn draw_layers(
                 return Err(GlyphError::Cancelled);
             }
             // 版 1 が描けなくても、同じ字形に版 0 の色の層があれば、それを描く。
-            let older =
-                paint::older_layers(&mut scaling.context, &mut scaling.outline, font, paint_key);
+            let older = paint::older_layers(
+                &mut scaling.context,
+                &mut scaling.outline,
+                font,
+                paint_key,
+                &mut outline_cost::Gate::new(
+                    &mut scaling.costs,
+                    font,
+                    key.font_id,
+                    key.weight,
+                    &stopped,
+                ),
+            );
             if let Some(older) = older {
                 if let Ok(drawn) = draw::render(&older, size, color, cancel) {
                     if older.uses_foreground() {
@@ -1527,7 +1543,10 @@ fn draw_layers(
             }
             // 単色の絵は字の色に依らないので、色なしの鍵で覚える。
             key.foreground = None;
-            let plain = draw_glyph(scaling, png_cache, font, key, scale);
+            let plain = draw_glyph(scaling, png_cache, font, key, scale, cancel);
+            if plain == Err(GlyphError::Cancelled) {
+                return plain;
+            }
             if matches!(plain, Ok(Some(_))) {
                 paints.reduced += 1;
                 plain
@@ -1677,17 +1696,26 @@ fn draw_stroke(
             (paints.reduced, paints.refused) = counted;
             image
         } else {
-            draw_glyph(scaling, png_cache, font, &fill, scale)
+            draw_glyph(scaling, png_cache, font, &fill, scale, cancel)
         };
         #[cfg(not(feature = "color-glyphs"))]
-        let image = draw_glyph(scaling, png_cache, font, &fill, scale);
+        let image = draw_glyph(scaling, png_cache, font, &fill, scale, cancel);
         match image {
             Ok(Some(image)) if image.kind == GlyphImageKind::Mask => {}
             Err(GlyphError::Cancelled) => return Err(GlyphError::Cancelled),
             _ => return Err(GlyphError::NoOutline),
         }
     }
-    match scale_glyph(&mut scaling.context, &mut scaling.outline, font, key) {
+    let stopped = || cancel.is_some_and(crate::CancelToken::is_cancelled);
+    let mut gate =
+        outline_cost::Gate::new(&mut scaling.costs, font, key.font_id, key.weight, &stopped);
+    match scale_glyph(
+        &mut scaling.context,
+        &mut scaling.outline,
+        font,
+        key,
+        &mut gate,
+    )? {
         Some(Scaled::Plain) => {}
         Some(Scaled::Layers) => return Err(GlyphError::NoOutline),
         None if has_nothing_to_draw(font, key) => return Ok(None),
@@ -1746,11 +1774,27 @@ fn draw_glyph(
     font: &RenderFont,
     key: &GlyphKey,
     scale: f32,
+    cancel: Option<&crate::CancelToken>,
 ) -> Drawing {
     // Size the glyph before drawing it: the image is allocated whole, and an allocation
     // that fails ends the process, which no guard can stop. An outline is sized from its
     // points; a colour bitmap sizes itself before it is decoded.
-    let scaled = scale_glyph(&mut scaling.context, &mut scaling.outline, font, key);
+    let stopped = || cancel.is_some_and(crate::CancelToken::is_cancelled);
+    let mut gate =
+        outline_cost::Gate::new(&mut scaling.costs, font, key.font_id, key.weight, &stopped);
+    let scaled = scale_glyph(
+        &mut scaling.context,
+        &mut scaling.outline,
+        font,
+        key,
+        &mut gate,
+    );
+    // 輪郭をたどれない字形も、色のビットマップがあればそれを描く。
+    let (scaled, refused) = match scaled {
+        Ok(scaled) => (scaled, None),
+        Err(GlyphError::Cancelled) => return Err(GlyphError::Cancelled),
+        Err(refused) => (None, Some(refused)),
+    };
     if scaled.is_some() {
         let commands = scaling.outline.path().commands();
         if outline_pixels(commands.clone()).is_some_and(|pixels| pixels > MAX_GLYPH_PIXELS) {
@@ -1765,6 +1809,9 @@ fn draw_glyph(
         Rendering::Image(image) => image,
         Rendering::Refused => return Err(GlyphError::TooLarge),
         Rendering::Nothing => {
+            if let Some(refused) = refused {
+                return Err(refused);
+            }
             return if has_nothing_to_draw(font, key) {
                 Ok(None)
             } else {
@@ -1894,19 +1941,22 @@ fn scale_glyph(
     outline: &mut Outline,
     font: &RenderFont,
     key: &GlyphKey,
-) -> Option<Scaled> {
+    gate: &mut outline_cost::Gate<'_>,
+) -> std::result::Result<Option<Scaled>, GlyphError> {
+    gate.glyph(key.glyph_id)?;
     let mut scaler = scaler(context, font.font_ref(), key);
     let scaled = if scaler.scale_outline_into(key.glyph_id, outline) {
         Scaled::Plain
-    } else if scaler.scale_color_outline_into(key.glyph_id, outline) {
+    } else if scaler.has_color_outlines() && paint::has_layers_v0(font, key.glyph_id) {
+        // 層の輪郭は色の手順が作る。ここでは、層があることだけを見る。
         Scaled::Layers
     } else {
-        return None;
+        return Ok(None);
     };
     if key.flags.contains(GlyphFlags::FAKE_ITALIC) {
         outline.transform(&fake_italic());
     }
-    Some(scaled)
+    Ok(Some(scaled))
 }
 
 /// 字形を描く。最も合う大きさの色のビットマップ、輪郭の順に試す（色の層の字形は、先に
@@ -2651,6 +2701,12 @@ impl Fonts {
     /// the limit. [`EngineStats::refused_glyphs`](crate::EngineStats::refused_glyphs)
     /// counts the glyphs that are refused as [`GlyphError::TooLarge`].
     ///
+    /// Reading an outline is limited too, whatever the size: the steps of a
+    /// CFF or CFF2 glyph may be at most 65,536 bytes, counting a subroutine
+    /// each time it is called, and a composite TrueType or `VARC` glyph may
+    /// have at most 65,536 points and call at most 2,048 parts. A glyph of
+    /// colour layers is held to these limits with all of its layers together.
+    ///
     /// A glyph of colour layers (the `COLR` table, versions 0 and 1) is drawn in
     /// colour, in the first palette of the font, from the steps that
     /// [`Fonts::glyph_paint`] gives; a layer in the colour of the text takes
@@ -2815,9 +2871,7 @@ impl Fonts {
         glyph: &GlyphPlacement,
         scale: f32,
         stroke: u32,
-        #[cfg_attr(not(feature = "color-glyphs"), allow(unused_variables))] cancel: Option<
-            &crate::CancelToken,
-        >,
+        cancel: Option<&crate::CancelToken>,
     ) -> Drawing {
         let device_size = glyph.font_size * scale;
         if !device_size.is_finite() || device_size > MAX_GLYPH_DEVICE_SIZE {
@@ -2893,7 +2947,7 @@ impl Fonts {
                 scale,
                 cancel,
             ),
-            Some(font) => draw_glyph(scaling, &mut glyphs.png, font, &key, scale),
+            Some(font) => draw_glyph(scaling, &mut glyphs.png, font, &key, scale, cancel),
         };
         // 途中でやめた字形は、覚えも数えもしない。
         if drawing == Err(GlyphError::Cancelled) {

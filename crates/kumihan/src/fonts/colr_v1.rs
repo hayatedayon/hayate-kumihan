@@ -14,6 +14,7 @@ use swash::scale::outline::Outline;
 use swash::scale::Scaler;
 use swash::zeno::{Command, PathData as _, Vector};
 
+use super::outline_cost::{Cost, Gate};
 use super::paint::{
     MAX_PAINT_COMMANDS, MAX_PAINT_STEPS, MAX_PAINT_STOPS, MAX_PAINT_STOPS_PER_GRADIENT,
     MAX_PAINT_VISITS,
@@ -510,8 +511,11 @@ fn collect_stacked<'a>(colr: &Colr<'a>, paint: &Paint<'a>, found: &mut VecDeque<
 
 // ---- 手順作り ----
 
-struct Builder<'a, 'b> {
+struct Builder<'a, 'b, 'g> {
     scaler: Scaler<'a>,
+    gate: &'b mut Gate<'g>,
+    /// 組み立てる字形をたどる手間の合計。
+    total: Cost,
     buffer: &'a mut Outline,
     em: f32,
     /// 合成の斜体。字体の単位（上が正）。
@@ -556,7 +560,7 @@ fn union(all: Option<[f32; 4]>, r: Rect) -> Option<[f32; 4]> {
     }))
 }
 
-impl Builder<'_, '_> {
+impl Builder<'_, '_, '_> {
     fn current(&self) -> Transform {
         self.stack
             .last()
@@ -621,7 +625,19 @@ impl Builder<'_, '_> {
         if self.built.contains_key(&glyph) {
             return;
         }
-        let commands: Vec<Command> = if self.scaler.scale_outline_into(glyph, self.buffer) {
+        // たどる手間は、足して 1 字形の上限に収める。
+        let within = match self.gate.glyph(glyph).map(|cost| self.total.add(cost)) {
+            Ok(Some(total)) => {
+                self.total = total;
+                true
+            }
+            _ => {
+                self.refused = true;
+                false
+            }
+        };
+        let commands: Vec<Command> = if within && self.scaler.scale_outline_into(glyph, self.buffer)
+        {
             self.buffer.path().commands().collect()
         } else {
             Vec::new()
@@ -994,7 +1010,7 @@ fn color_at(stops: &[ColorStop], t: f32) -> Option<PaintColor> {
     })
 }
 
-impl ColorPainter for Builder<'_, '_> {
+impl ColorPainter for Builder<'_, '_, '_> {
     fn push_transform(&mut self, t: skrifa::color::Transform) {
         let next = self
             .current()
@@ -1207,6 +1223,7 @@ fn has_clip_box(colr: &Colr<'_>, id: GlyphId) -> Result<bool, Refused> {
 /// 版 1 の塗りの木を手順にする。`Ok(None)` は、何も描かない木。
 ///
 /// `scaler` は 1 em が `em` の大きさで、ヒンティング無し。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     face: &FontRef<'_>,
     glyph_id: u16,
@@ -1215,6 +1232,7 @@ pub(super) fn paint(
     em: f32,
     scaler: Scaler<'_>,
     buffer: &mut Outline,
+    gate: &mut Gate<'_>,
 ) -> Result<Option<GlyphPaint>, Refused> {
     let id = GlyphId::new(u32::from(glyph_id));
     let colr = face.colr().map_err(|_| Refused)?;
@@ -1243,6 +1261,8 @@ pub(super) fn paint(
     };
     let mut builder = Builder {
         scaler,
+        gate,
+        total: Cost::default(),
         buffer,
         em,
         lean,

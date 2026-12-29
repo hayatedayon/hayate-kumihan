@@ -9,6 +9,7 @@ use swash::scale::outline::Outline;
 use swash::scale::ScaleContext;
 use swash::zeno::PathData as _;
 
+use super::outline_cost::{Cost, Gate};
 use super::{
     color_bitmap, colr_v1, drawn_weight, fake_italic, has_nothing_to_draw, render_font,
     scale_glyph, scaler, FontState, Fonts, GlyphError, GlyphKey, GlyphOutline, RenderFont, Scaled,
@@ -196,6 +197,11 @@ pub(super) fn has_color_layers(font: &RenderFont, glyph_id: u16) -> bool {
             || color_layers(font, glyph_id).is_some())
 }
 
+/// この字形に版 0 の色の層があるか。
+pub(super) fn has_layers_v0(font: &RenderFont, glyph_id: u16) -> bool {
+    color_layers(font, glyph_id).is_some()
+}
+
 /// 色の層の字形の手順。覚えてあれば、それを返す。
 pub(super) fn color_paint(
     context: &mut ScaleContext,
@@ -203,30 +209,31 @@ pub(super) fn color_paint(
     cache: &mut PaintCache,
     font: &RenderFont,
     key: PaintKey,
+    gate: &mut Gate<'_>,
 ) -> Painted {
     if let Some(painted) = cache.paints.get(&key) {
         return painted.clone();
     }
     // 版 1 があれば、版 0 より先に使う。
-    let built = match painted_v1(context, outline, font, key) {
+    let built = match painted_v1(context, outline, font, key, gate) {
         // 版 1 を断ったら、版 0 の色の層があるか見る。
-        Some(Layered::OverLimit) => match layered(context, outline, font, key) {
+        Some(Layered::OverLimit) => match layered(context, outline, font, key, gate) {
             older @ Layered::Paint(_) => older,
             _ => Layered::OverLimit,
         },
         Some(built) => built,
-        None => layered(context, outline, font, key),
+        None => layered(context, outline, font, key, gate),
     };
     let painted = match built {
         Layered::Paint(paint) => Ok(paint),
         // 層が読めない・何も描かない字形は、自分の輪郭があれば単色にする。上限ではないので数えない。
-        Layered::Failed => match plain(context, outline, font, key) {
+        Layered::Failed => match plain(context, outline, font, key, gate) {
             Ok(Some(paint)) => Ok(Some(reduced(&paint))),
             // 輪郭が上限を超える字形は、理由を分けて返す。
             Err(GlyphError::TooLarge) => Err(GlyphError::TooLarge),
             _ => Err(GlyphError::Failed),
         },
-        Layered::OverLimit => match plain(context, outline, font, key) {
+        Layered::OverLimit => match plain(context, outline, font, key, gate) {
             Ok(Some(paint)) => {
                 cache.reduced += 1;
                 Ok(Some(reduced(&paint)))
@@ -237,6 +244,10 @@ pub(super) fn color_paint(
             }
         },
     };
+    // 途中でやめた字形は、覚えない。
+    if gate.stopped() {
+        return Err(GlyphError::Cancelled);
+    }
     cache.insert(key, painted.clone());
     painted
 }
@@ -248,12 +259,13 @@ pub(super) fn older_layers(
     outline: &mut Outline,
     font: &RenderFont,
     key: PaintKey,
+    gate: &mut Gate<'_>,
 ) -> Option<GlyphPaint> {
     let face = FontRef::from_index(font.font.data(), font.index).ok()?;
     if !colr_v1::has_paint(&face, key.glyph_id) {
         return None;
     }
-    match layered(context, outline, font, key) {
+    match layered(context, outline, font, key, gate) {
         Layered::Paint(paint) => paint,
         _ => None,
     }
@@ -313,6 +325,7 @@ fn painted_v1(
     buffer: &mut Outline,
     font: &RenderFont,
     key: PaintKey,
+    gate: &mut Gate<'_>,
 ) -> Option<Layered> {
     let face = FontRef::from_index(font.font.data(), font.index).ok()?;
     if !colr_v1::has_paint(&face, key.glyph_id) {
@@ -323,7 +336,16 @@ fn painted_v1(
     let scaler = scaler(context, font.font_ref(), &glyph_key);
     let italic = key.flags.contains(GlyphFlags::FAKE_ITALIC);
     Some(
-        match colr_v1::paint(&face, key.glyph_id, key.weight, italic, em, scaler, buffer) {
+        match colr_v1::paint(
+            &face,
+            key.glyph_id,
+            key.weight,
+            italic,
+            em,
+            scaler,
+            buffer,
+            gate,
+        ) {
             Ok(Some(paint)) => Layered::Paint(Some(paint)),
             // 塗りがあるのに何も描かない字形は、空白ではなく失敗。
             Ok(None) => Layered::Failed,
@@ -338,6 +360,7 @@ fn layered(
     buffer: &mut Outline,
     font: &RenderFont,
     key: PaintKey,
+    gate: &mut Gate<'_>,
 ) -> Layered {
     let Some((face, color)) = color_layers(font, key.glyph_id) else {
         return Layered::Failed;
@@ -363,7 +386,14 @@ fn layered(
     let mut commands = 0;
     let glyph_key = em_key(key, em);
     let mut scaler = scaler(context, font.font_ref(), &glyph_key);
+    // 層の字形をたどる手間は、足して 1 字形の上限に収める。
+    let mut total = Cost::default();
     for (glyph, palette_index) in layers.found {
+        total = match gate.glyph(glyph).map(|cost| total.add(cost)) {
+            Ok(Some(total)) => total,
+            Ok(None) | Err(GlyphError::TooLarge) => return Layered::OverLimit,
+            Err(_) => return Layered::Failed,
+        };
         if !scaler.scale_outline_into(glyph, buffer) {
             continue;
         }
@@ -444,6 +474,7 @@ pub(super) fn plain_outline(
     buffer: &mut Outline,
     font: &RenderFont,
     key: PaintKey,
+    gate: &mut Gate<'_>,
 ) -> Result<Option<GlyphOutline>, GlyphError> {
     let Some(em) = em_of(font) else {
         return Err(GlyphError::Failed);
@@ -452,7 +483,7 @@ pub(super) fn plain_outline(
     if color_bitmap::has_bitmap(font.font.data(), font.index, key.glyph_id) {
         return Err(GlyphError::NoOutline);
     }
-    match scale_glyph(context, buffer, font, &key) {
+    match scale_glyph(context, buffer, font, &key, gate)? {
         // 描く命令が無いだけなら、空白のような字形。
         Some(Scaled::Plain) => GlyphOutline::from_commands(buffer.path().commands(), em),
         Some(Scaled::Layers) => Err(GlyphError::NoOutline),
@@ -467,12 +498,13 @@ fn plain(
     buffer: &mut Outline,
     font: &RenderFont,
     key: PaintKey,
+    gate: &mut Gate<'_>,
 ) -> Painted {
     let Some(em) = em_of(font) else {
         return Err(GlyphError::Failed);
     };
     let glyph_key = em_key(key, em);
-    let outline = match scale_glyph(context, buffer, font, &glyph_key) {
+    let outline = match scale_glyph(context, buffer, font, &glyph_key, gate)? {
         Some(Scaled::Plain) => GlyphOutline::from_commands(buffer.path().commands(), em)?,
         Some(Scaled::Layers) => return Err(GlyphError::NoOutline),
         None if has_nothing_to_draw(font, &glyph_key) => None,
@@ -561,6 +593,8 @@ impl Fonts {
         // 手順は、字形の画像と同じ太さで覚える。
         let weight = drawn_weight(Some(font), glyph);
         let key = PaintKey::new(glyph.font_id.0, glyph.glyph_id, weight, glyph.flags());
+        let never = || false;
+        let mut gate = Gate::new(&mut scaling.costs, font, key.font_id, weight, &never);
         if has_color_layers(font, key.glyph_id) {
             return color_paint(
                 &mut scaling.context,
@@ -568,9 +602,17 @@ impl Fonts {
                 paints,
                 font,
                 key,
+                &mut gate,
             );
         }
-        Ok(plain_outline(&mut scaling.context, &mut scaling.outline, font, key)?.map(one_color))
+        let outline = plain_outline(
+            &mut scaling.context,
+            &mut scaling.outline,
+            font,
+            key,
+            &mut gate,
+        )?;
+        Ok(outline.map(one_color))
     }
 }
 

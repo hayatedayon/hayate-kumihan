@@ -320,7 +320,21 @@ impl Fonts {
         }
         let weight = drawn_weight(Some(font), glyph);
         let key = PaintKey::new(glyph.font_id.0, glyph.glyph_id, weight, glyph.flags());
-        plain_outline(&mut scaling.context, &mut scaling.outline, font, key)
+        let never = || false;
+        let mut gate = super::outline_cost::Gate::new(
+            &mut scaling.costs,
+            font,
+            glyph.font_id.0,
+            weight,
+            &never,
+        );
+        plain_outline(
+            &mut scaling.context,
+            &mut scaling.outline,
+            font,
+            key,
+            &mut gate,
+        )
     }
 }
 
