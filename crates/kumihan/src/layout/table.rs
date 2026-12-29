@@ -1477,9 +1477,100 @@ pub(super) fn emit_table(
         || spec.columns.iter().any(|c| {
             c.background.is_some() || c.group.as_ref().is_some_and(|g| g.background.is_some())
         });
+    // セル `i` の中の行（字の並び）の置き方を、始めから順に作る。
+    let rows_of = |i: usize| {
+        let mut at_line = 0usize;
+        // ここまでの行の厚みと、足した分。
+        let (mut before, mut added) = (0.0, 0.0);
+        // 送りより厚い画像の行が、多く取った分の合計。
+        let mut taller = 0.0;
+        fit_rows(&wrapped[i], step_of)
+            .into_iter()
+            .zip(&wrapped[i])
+            .map(move |((_, fit), line)| {
+                #[cfg(test)]
+                LINE_WORK.set(LINE_WORK.get() + 1);
+                let step = step_of(line);
+                // 流し込みの行の位置は番号から掛けて出す（足し込むと端数が変わる）。
+                let at = if shared.paper {
+                    before
+                } else {
+                    at_line as f32 * advance + taller
+                };
+                let row = RowAt {
+                    step,
+                    at,
+                    added,
+                    fit,
+                };
+                at_line += 1;
+                before += step;
+                taller += step - advance;
+                // 横組みは、背の高い式と画像の行の下を空ける。
+                if !vertical {
+                    added += fit.extra;
+                }
+                row
+            })
+    };
+    // セル `i` の行 `lines` を置く。`top` は先頭の行の始めで、`skip` はその行より前の長さ。
+    let place_lines = |page: &mut Page,
+                       i: usize,
+                       lines: &mut dyn Iterator<Item = (&Line, RowAt)>,
+                       top: f32,
+                       skip: f32| {
+        let pc = &placed[i];
+        let (pad_start, pad_end, _, _) = insets(i);
+        let inline = col_pos[pc.col];
+        let length = (span_w(pc) - (pad_start + pad_end)).max(10.0);
+        for (line, row) in lines {
+            #[cfg(test)]
+            LINE_WORK.set(LINE_WORK.get() + 1);
+            let at = top + row.at + row.added - skip;
+            let step = row.step;
+            if vertical {
+                let x_center = geo.width - geo.right - at - step * 0.5;
+                emit_column(page, line, x_center, inline + pad_start, step, length);
+            } else {
+                emit_row(
+                    page,
+                    line,
+                    geo.top + at,
+                    paint.across(inline + pad_start, length),
+                    step,
+                    row.fit,
+                    (length - end_inset(line)).max(10.0),
+                );
+            }
+        }
+    };
+    // 欠片の先頭の行の始め。`lead` は行を積む向きの今の位置から空ける長さ。
+    let start_of = |cursor: f32, lead: f32| {
+        // 行を積む向きの紙の上の位置を整数にする。
+        let origin = if vertical {
+            geo.width - geo.right
+        } else {
+            geo.top
+        };
+        if collapse {
+            let at = if vertical {
+                origin - (cursor + lead)
+            } else {
+                origin + (cursor + lead)
+            };
+            (at.round() - origin).abs()
+        } else {
+            cursor + lead
+        }
+    };
+    // ページを分けた行の、ここより前は置き終えた。
+    let mut next_row = 0;
     for r in 0..n {
         if shared.cancelled() {
             break;
+        }
+        if r < next_row {
+            continue;
         }
         // Page break before this row unless a span started on an earlier row covers it
         // (never split a span), or a span starting here needs the whole span to fit.
@@ -1488,16 +1579,9 @@ pub(super) fn emit_table(
         for &i in &row_index.cells[r] {
             last_needed = last_needed.max(placed[i].row + placed[i].rowspan - 1);
         }
-        // 見出しの行だけがページの末尾に残らないように、見出しの始めでは次の本体の行まで見る。
-        if r == 0 && rows[0].spec.is_header() {
-            let head = rows[0].spec.group.as_ref().map(|g| g.id);
-            let is_head = |k: usize| rows[k].spec.group.as_ref().map(|g| g.id) == head;
-            while last_needed + 1 < n && is_head(last_needed) {
-                last_needed += 1;
-            }
-        }
-        let span: f32 = row_size[r..=last_needed].iter().sum::<f32>()
-            + (r + 1..=last_needed).map(gap).sum::<f32>();
+        let span_to = |to: usize| -> f32 {
+            row_size[r..=to].iter().sum::<f32>() + (r + 1..=to).map(gap).sum::<f32>()
+        };
         let lead = |first: bool, r: usize| {
             if first {
                 wrap_insets.2 + frame[table_borders::BEFORE] + gap(r)
@@ -1506,13 +1590,41 @@ pub(super) fn emit_table(
             }
         };
         // 表の枠と囲む箱の余白は、表の終わりの行の後ろにだけ付く。
-        let table_end = if last_needed + 1 == n {
-            frame[table_borders::AFTER] + wrap_insets.3
-        } else {
-            0.0
+        let trail_of = |to: usize| {
+            let table_end = if to + 1 == n {
+                frame[table_borders::AFTER] + wrap_insets.3
+            } else {
+                0.0
+            };
+            space_b + hband[to + 1] + table_end
         };
-        let trail = space_b + hband[last_needed + 1] + table_end;
-        if flow.cursor > 0.0
+        // 空のページでの行の始めまで。
+        let fresh = if r == 0 { lead(true, r) } else { gap(r) };
+        let unfit = |to: usize| fresh + span_to(to) + trail_of(to) > block_len + 0.5;
+        // 見出しの行だけがページの末尾に残らないように、見出しの始めでは次の本体の行まで見る。
+        // まとめると空のページにも収まらないときは、まとめない。
+        if r == 0 && rows[0].spec.is_header() {
+            let head = rows[0].spec.group.as_ref().map(|g| g.id);
+            let is_head = |k: usize| rows[k].spec.group.as_ref().map(|g| g.id) == head;
+            let mut with_body = last_needed;
+            while with_body + 1 < n && is_head(with_body) {
+                with_body += 1;
+            }
+            if !unfit(with_body) {
+                last_needed = with_body;
+            }
+        }
+        // 空のページにも収まらない行は、セルの行の境で分ける。分けるのは、中身のあるセルが
+        // この行だけで始まる、1 列の表の行。
+        let split = cols == 1
+            && !shared.paper
+            && !row_index.cells[r].is_empty()
+            && (r + 1..=last_needed).all(|k| row_index.cells[k].is_empty())
+            && unfit(last_needed);
+        let span = span_to(last_needed);
+        let trail = trail_of(last_needed);
+        if !split
+            && flow.cursor > 0.0
             && !covered
             && flow.cursor + lead(fragment.rows.is_empty(), r) + span + trail > block_len + 0.5
         {
@@ -1530,6 +1642,173 @@ pub(super) fn emit_table(
                 None => return false,
             }
         }
+        // このページに置くセルの行の始め（セルごと）と、分けた行の 2 つ目より後の欠片か。
+        let cells = &row_index.cells[r];
+        // 分けるセルの行の置き方は、欠片をまたいで使うので 1 度だけ作る。
+        let cell_rows: Vec<Vec<RowAt>> = match split {
+            true => cells.iter().map(|&i| rows_of(i).collect()).collect(),
+            false => Vec::new(),
+        };
+        // 行の始めの、中身の始めからの長さ。末尾は中身の長さ。
+        let offsets: Vec<Vec<f32>> = cell_rows
+            .iter()
+            .zip(cells)
+            .map(|(lines, &i)| {
+                let mut offsets: Vec<f32> = lines.iter().map(|r| r.at + r.added).collect();
+                offsets.push(lines.last().map_or(0.0, |r| {
+                    let own = if slotted[i] { r.step } else { advance };
+                    r.at + r.added + own + if vertical { 0.0 } else { r.fit.extra }
+                }));
+                offsets
+            })
+            .collect();
+        let mut from = vec![0usize; offsets.len()];
+        let mut continued = false;
+        if split {
+            loop {
+                if shared.cancelled() {
+                    return true;
+                }
+                let first = fragment.rows.is_empty();
+                let lead = if continued {
+                    space_b
+                } else if first && r > 0 {
+                    gap(r)
+                } else {
+                    lead(first, r)
+                };
+                let start = start_of(flow.cursor, lead);
+                // 切れた側には余白が無いので、続きの先頭の行のルビと傍点が出る分を空ける。
+                let heads: Vec<f32> = (0..cells.len())
+                    .map(|k| match continued {
+                        true => wrapped[cells[k]].get(from[k]).map_or(0.0, |line| {
+                            head_room(line, cell_rows[k][from[k]].step, vertical)
+                        }),
+                        false => 0.0,
+                    })
+                    .collect();
+                let pad = |k: usize| {
+                    let (_, _, before, after) = insets(cells[k]);
+                    (if continued { heads[k] } else { before }, after)
+                };
+                // ここに残りがすべて入るか。
+                let rest = (0..cells.len())
+                    .map(|k| {
+                        let (before, after) = pad(k);
+                        before + offsets[k].last().unwrap() - offsets[k][from[k]] + after
+                    })
+                    .fold(0.0, f32::max);
+                let mut done = start + rest + trail <= block_len + 0.5;
+                // 入らなければ、セルごとに入る行まで置く。
+                let mut to = from.clone();
+                for k in 0..cells.len() {
+                    let room = block_len + 0.5 - start - space_b - pad(k).0;
+                    let count = offsets[k].len() - 1;
+                    while to[k] < count && offsets[k][to[k] + 1] - offsets[k][from[k]] <= room {
+                        to[k] += 1;
+                    }
+                }
+                let all_placed = |to: &[usize]| {
+                    to.iter()
+                        .zip(&offsets)
+                        .all(|(&end, at)| end + 1 == at.len())
+                };
+                if !done && all_placed(&to) {
+                    // 末尾の行だけは、下の余白と一緒に次の欠片へ送る。
+                    for (k, end) in to.iter_mut().enumerate() {
+                        if *end > from[k] {
+                            *end -= 1;
+                        }
+                    }
+                }
+                if !done && to == from {
+                    if flow.cursor > 0.0 {
+                        paint.finish(&mut paged.page, &mut flow.cursor, &mut fragment, false);
+                        let next = paged.next_page(
+                            &mut flow.cursor,
+                            &mut flow.floats,
+                            &mut flow.lines_per_page,
+                            vertical,
+                            pitch,
+                            run,
+                        );
+                        match next {
+                            Some(len) => block_len = len,
+                            None => return false,
+                        }
+                        continue;
+                    }
+                    // 1 行がページより長いときは、はみ出しても 1 行は置く。
+                    for (k, end) in to.iter_mut().enumerate() {
+                        *end = (from[k] + 1).min(offsets[k].len() - 1);
+                    }
+                    done = all_placed(&to);
+                }
+                if done {
+                    for (k, end) in to.iter_mut().enumerate() {
+                        *end = offsets[k].len() - 1;
+                    }
+                }
+                let h = if done {
+                    rest
+                } else {
+                    (0..cells.len())
+                        .map(|k| pad(k).0 + offsets[k][to[k]] - offsets[k][from[k]])
+                        .fold(0.0, f32::max)
+                };
+                if first {
+                    fragment.item_start = paged.page.items.len();
+                    fragment.cut_before = continued;
+                }
+                fragment
+                    .rows
+                    .push((if done { last_needed } else { r }, start, start + h));
+                for (k, &i) in cells.iter().enumerate() {
+                    let pc = &placed[i];
+                    let (w, inline) = (span_w(pc), col_pos[pc.col]);
+                    let cut = (continued, !done);
+                    let hidden = !paints || paint.hidden_cell(i);
+                    if !hidden {
+                        paint.cell_background(&mut paged.page, i, (inline, start, w, h), cut);
+                    }
+                    place_lines(
+                        &mut paged.page,
+                        i,
+                        &mut wrapped[i][from[k]..to[k]]
+                            .iter()
+                            .zip(cell_rows[k][from[k]..to[k]].iter().copied()),
+                        start + pad(k).0,
+                        offsets[k][from[k]],
+                    );
+                    if !hidden {
+                        paint.cell_border(&mut paged.page, i, (inline, start, w, h), cut);
+                    }
+                }
+                from = to;
+                if done {
+                    flow.cursor = start + h;
+                    break;
+                }
+                fragment.cut_after = true;
+                flow.cursor = start + h;
+                paint.finish(&mut paged.page, &mut flow.cursor, &mut fragment, false);
+                continued = true;
+                let next = paged.next_page(
+                    &mut flow.cursor,
+                    &mut flow.floats,
+                    &mut flow.lines_per_page,
+                    vertical,
+                    pitch,
+                    run,
+                );
+                match next {
+                    Some(len) => block_len = len,
+                    None => return false,
+                }
+            }
+            next_row = last_needed + 1;
+            continue;
+        }
         let first = fragment.rows.is_empty();
         if first {
             fragment.item_start = paged.page.items.len();
@@ -1540,31 +1819,16 @@ pub(super) fn emit_table(
         } else {
             lead(first, r)
         };
-        // 行を積む向きの紙の上の位置を整数にする。
-        let origin = if vertical {
-            geo.width - geo.right
-        } else {
-            geo.top
-        };
-        let start = if collapse {
-            let at = if vertical {
-                origin - (flow.cursor + lead)
-            } else {
-                origin + (flow.cursor + lead)
-            };
-            (at.round() - origin).abs()
-        } else {
-            flow.cursor + lead
-        };
+        let start = start_of(flow.cursor, lead);
         fragment.rows.push((r, start, start + row_size[r]));
         for &i in &row_index.cells[r] {
-            let (pc, lines) = (&placed[i], &wrapped[i]);
+            let pc = &placed[i];
             let w = span_w(pc);
             let last = pc.row + pc.rowspan - 1;
             let h: f32 = row_size[pc.row..=last].iter().sum::<f32>()
                 + (pc.row + 1..=last).map(gap).sum::<f32>();
             let inline = col_pos[pc.col];
-            let (pad_start, pad_end, pad_before, pad_after) = insets(i);
+            let (_, _, pad_before, pad_after) = insets(i);
             let spare = (h - pad_before - pad_after - contents[i]).max(0.0);
             let valign = match pc.cell.spec.valign {
                 crate::css::CellVAlign::Unset => rows[pc.row].spec.cell_valign(),
@@ -1580,51 +1844,17 @@ pub(super) fn emit_table(
             };
             let hidden = !paints || paint.hidden_cell(i);
             if !hidden {
-                paint.cell_background(&mut paged.page, i, inline, start, w, h);
+                paint.cell_background(&mut paged.page, i, (inline, start, w, h), (false, false));
             }
-            let length = (w - (pad_start + pad_end)).max(10.0);
-            // 横組みは、背の高い式と画像の行の下を空ける。
-            let fits = fit_rows(lines, step_of);
-            // ここまでの行の厚みと、足した分。
-            let (mut before, mut added) = (0.0, 0.0);
-            // 送りより厚い画像の行が、多く取った分の合計。
-            let mut taller = 0.0;
-            for (k, (line, (_, fit))) in lines.iter().zip(fits).enumerate() {
-                let step = step_of(line);
-                // 流し込みの行の位置は番号から掛けて出す（足し込むと端数が変わる）。
-                let at = if shared.paper {
-                    before
-                } else {
-                    k as f32 * advance + taller
-                };
-                before += step;
-                taller += step - advance;
-                let at = start + pad_before + shift + at + added;
-                if vertical {
-                    let x_center = geo.width - geo.right - at - step * 0.5;
-                    emit_column(
-                        &mut paged.page,
-                        line,
-                        x_center,
-                        inline + pad_start,
-                        step,
-                        length,
-                    );
-                } else {
-                    emit_row(
-                        &mut paged.page,
-                        line,
-                        geo.top + at,
-                        paint.across(inline + pad_start, length),
-                        step,
-                        fit,
-                        (length - end_inset(line)).max(10.0),
-                    );
-                    added += fit.extra;
-                }
-            }
+            place_lines(
+                &mut paged.page,
+                i,
+                &mut wrapped[i].iter().zip(rows_of(i)),
+                start + pad_before + shift,
+                0.0,
+            );
             if !hidden {
-                paint.cell_border(&mut paged.page, i, inline, start, w, h);
+                paint.cell_border(&mut paged.page, i, (inline, start, w, h), (false, false));
             }
         }
         flow.cursor = start + row_size[r];
@@ -1697,11 +1927,56 @@ pub(super) fn color_rect(rect: (f32, f32, f32, f32), color: [u8; 4]) -> DisplayI
     DisplayItem::Rect(RectPlacement::new(Rect::new(x, y, w, h), color.into()))
 }
 
+/// 切れ目で引かない辺と丸めない角を除いた、枠と角の丸み。
+fn cut_edges(
+    mut edges: table_borders::Edges,
+    radius: [f32; 4],
+    cut: (bool, bool),
+    vertical: bool,
+) -> (table_borders::Edges, [f32; 4]) {
+    let sides = round_border::cut_sides(cut, vertical);
+    for (edge, cut) in edges.iter_mut().zip(sides) {
+        if cut {
+            *edge = None;
+        }
+    }
+    (edges, round_border::cut_radius(radius, sides))
+}
+
+/// 行の中の字とルビと傍点が、厚み `step` の行の箱より頭の側（横組みの上、縦組みの右）へ出る長さ。
+fn head_room(line: &Line, step: f32, vertical: bool) -> f32 {
+    let top = line.items.iter().map(item_top).fold(0.0, f32::max);
+    let room = if vertical {
+        (step + text_size(line)) / 2.0
+    } else {
+        line_bottom(line, step)
+    };
+    (top - room).max(0.0)
+}
+
+/// セルの中の行の置き方。
+#[derive(Clone, Copy)]
+struct RowAt {
+    step: f32,
+    /// セルの中身の始めから、行の始めまで（式の空けた分を除く）。
+    at: f32,
+    /// 前の行の式が空けた分の合計。
+    added: f32,
+    fit: RowFit,
+}
+
+#[cfg(test)]
+thread_local!(pub(crate) static LINE_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 /// ページに置いた表の一部。行は置いた順で、(行の番号, 始め, 終わり)（行を積む向き）。
 #[derive(Default)]
 pub(super) struct TableFragment {
     pub(super) rows: Vec<(usize, f32, f32)>,
     pub(super) item_start: usize,
+    /// 先頭の行が、前のページから続く。
+    cut_before: bool,
+    /// 末尾の行が、次のページへ続く。
+    cut_after: bool,
 }
 
 /// 表の欠片の背景と枠を描くのに要るもの。
@@ -1752,7 +2027,13 @@ impl TablePaint<'_> {
                 .all(|item| matches!(item, Item::Break(_) | Item::Space(..)))
     }
 
-    fn cell_background(&self, page: &mut Page, i: usize, inline: f32, block: f32, w: f32, h: f32) {
+    fn cell_background(
+        &self,
+        page: &mut Page,
+        i: usize,
+        (inline, block, w, h): (f32, f32, f32, f32),
+        cut: (bool, bool),
+    ) {
         let pc = &self.placed[i];
         // `collapse` は、となりの線の帯の半分まで塗る。
         let half = |band: f32| band / 2.0;
@@ -1761,11 +2042,18 @@ impl TablePaint<'_> {
             half(self.vband[pc.col + pc.colspan]),
         );
         let (c, d) = (
-            half(self.hband[pc.row]),
-            half(self.hband[pc.row + pc.rowspan]),
+            if cut.0 { 0.0 } else { half(self.hband[pc.row]) },
+            if cut.1 {
+                0.0
+            } else {
+                half(self.hband[pc.row + pc.rowspan])
+            },
         );
         let rect = self.rect(inline - a, block - c, w + a + b, h + c + d);
-        let radius = pc.cell.spec.radius;
+        let radius = round_border::cut_radius(
+            pc.cell.spec.radius,
+            round_border::cut_sides(cut, self.vertical),
+        );
         let rounded = !self.collapse && radius.iter().any(|r| *r > 0.0);
         // `separate` では、列の集まり・列・行の集まり・行の背景も、セルの中だけに重ねて塗る
         // （すき間には表の背景が見える）。`collapse` の列と行の背景は `finish` が塗る。
@@ -1791,21 +2079,24 @@ impl TablePaint<'_> {
         }
     }
 
-    fn cell_border(&self, page: &mut Page, i: usize, inline: f32, block: f32, w: f32, h: f32) {
+    fn cell_border(
+        &self,
+        page: &mut Page,
+        i: usize,
+        (inline, block, w, h): (f32, f32, f32, f32),
+        cut: (bool, bool),
+    ) {
         if self.collapse {
             return;
         }
         let (x, y, w, h) = self.rect(inline, block, w, h);
         let spec = &self.placed[i].cell.spec;
-        if spec.radius.iter().any(|r| *r > 0.0) {
-            page.items.extend(rounded_box(
-                (x, y, w, h),
-                spec.radius,
-                None,
-                Some(spec.edges),
-            ));
+        let (edges, radius) = cut_edges(spec.edges, spec.radius, cut, self.vertical);
+        if radius.iter().any(|r| *r > 0.0) {
+            page.items
+                .extend(rounded_box((x, y, w, h), radius, None, Some(edges)));
         } else {
-            page.items.extend(edges_items(x, y, w, h, spec.edges));
+            page.items.extend(edges_items(x, y, w, h, edges));
         }
     }
 
@@ -1814,11 +2105,17 @@ impl TablePaint<'_> {
     fn finish(&self, page: &mut Page, cursor: &mut f32, fragment: &mut TableFragment, end: bool) {
         use table_borders::{AFTER, BEFORE, END, START};
         let rows = std::mem::take(&mut fragment.rows);
+        let cut = (
+            std::mem::take(&mut fragment.cut_before),
+            std::mem::take(&mut fragment.cut_after),
+        );
         let (Some(&(first, start, _)), Some(&(last, _, stop))) = (rows.first(), rows.last()) else {
             return;
         };
         let cols = self.widths.len();
-        let after_gap = self.space_b + self.hband[last + 1];
+        let after_band = if cut.1 { 0.0 } else { self.hband[last + 1] };
+        let after_gap = self.space_b + after_band;
+        let starts = first == 0 && !cut.0;
         *cursor = stop + after_gap;
         if end {
             *cursor += self.frame[AFTER];
@@ -1830,25 +2127,36 @@ impl TablePaint<'_> {
             + self.vband[cols]
             + self.space_i
             + self.frame[END];
-        let top_frame = if first == 0 { self.frame[BEFORE] } else { 0.0 };
-        let block0 = start - self.space_b - self.hband[first] - top_frame;
+        let top_frame = if starts { self.frame[BEFORE] } else { 0.0 };
+        let before_band = if cut.0 { 0.0 } else { self.hband[first] };
+        let block0 = start - self.space_b - before_band - top_frame;
         let block1 = *cursor;
         let table_box = self.rect(inline0, block0, inline1 - inline0, block1 - block0);
         let (mut behind, below) = self.wrapper_box(
             (inline0, block0, inline1 - inline0, block1 - block0),
-            first == 0,
+            starts,
             end,
         );
         *cursor += below;
-        let rounded = !self.collapse && self.spec.radius.iter().any(|r| *r > 0.0);
-        self.backgrounds(&mut behind, table_box, rounded, &rows, (start, stop));
+        let radius = round_border::cut_radius(
+            self.spec.radius,
+            round_border::cut_sides((!starts, !end), self.vertical),
+        );
+        let rounded = !self.collapse && radius.iter().any(|r| *r > 0.0);
+        self.backgrounds(
+            &mut behind,
+            table_box,
+            rounded.then_some(radius),
+            &rows,
+            (start, stop),
+        );
         if !behind.is_empty() {
             page.items
                 .splice(fragment.item_start..fragment.item_start, behind);
         }
         match self.grid {
-            Some(grid) => self.collapsed_lines(page, grid, &rows),
-            None => self.frame_lines(page, table_box, rounded, first == 0, end),
+            Some(grid) => self.collapsed_lines(page, grid, &rows, cut),
+            None => self.frame_lines(page, table_box, starts, end),
         }
     }
 
@@ -1880,13 +2188,13 @@ impl TablePaint<'_> {
         &self,
         behind: &mut Vec<DisplayItem>,
         table_box: (f32, f32, f32, f32),
-        rounded: bool,
+        radius: Option<[f32; 4]>,
         rows: &[(usize, f32, f32)],
         (from, to): (f32, f32),
     ) {
         if let Some(color) = self.spec.background {
-            if rounded {
-                behind.extend(rounded_box(table_box, self.spec.radius, Some(color), None));
+            if let Some(radius) = radius {
+                behind.extend(rounded_box(table_box, radius, Some(color), None));
             } else {
                 behind.push(color_rect(table_box, color));
             }
@@ -1954,24 +2262,21 @@ impl TablePaint<'_> {
         &self,
         page: &mut Page,
         table_box: (f32, f32, f32, f32),
-        rounded: bool,
         starts: bool,
         end: bool,
     ) {
-        use table_borders::{AFTER, BEFORE};
         if self.collapse {
             return;
         }
-        let mut edges = self.spec.edges;
-        if !starts {
-            edges[table_borders::physical_side(BEFORE, self.vertical)] = None;
-        }
-        if !end {
-            edges[table_borders::physical_side(AFTER, self.vertical)] = None;
-        }
-        if rounded {
+        let (edges, radius) = cut_edges(
+            self.spec.edges,
+            self.spec.radius,
+            (!starts, !end),
+            self.vertical,
+        );
+        if radius.iter().any(|r| *r > 0.0) {
             page.items
-                .extend(rounded_box(table_box, self.spec.radius, None, Some(edges)));
+                .extend(rounded_box(table_box, radius, None, Some(edges)));
         } else {
             let (x, y, w, h) = table_box;
             page.items.extend(edges_items(x, y, w, h, edges));
@@ -1985,15 +2290,24 @@ impl TablePaint<'_> {
         page: &mut Page,
         grid: &table_borders::Grid,
         rows: &[(usize, f32, f32)],
+        cut: (bool, bool),
     ) {
         use table_borders::{Contest, Edge, Origin};
         let cols = self.widths.len();
         let count = rows.len();
         let first = rows[0].0;
+        // k 本目の横の帯の厚み。行を分けた切れ目には線を引かない。
+        let band_of = |k: usize| {
+            if (k == 0 && cut.0) || (k == count && cut.1) {
+                0.0
+            } else {
+                self.hband[first + k]
+            }
+        };
         // 欠片の中の k 本目の横の帯（0..=count）の、行を積む向きの始め。
         let band_at = |k: usize| {
             if k == 0 {
-                rows[0].1 - self.hband[first]
+                rows[0].1 - band_of(0)
             } else {
                 rows[k - 1].2
             }
@@ -2071,7 +2385,7 @@ impl TablePaint<'_> {
         // 列の並ぶ向きの線（行の境）。
         for k in 0..=count {
             let j = first + k;
-            let (block, band) = (band_at(k), self.hband[j]);
+            let (block, band) = (band_at(k), band_of(k));
             if band <= 0.0 {
                 continue;
             }
@@ -2104,8 +2418,8 @@ impl TablePaint<'_> {
             );
         }
         // 行を積む向きの線（列の境）。
-        for i in 0..=cols {
-            let (inline, band) = (column_band_at(i), self.vband[i]);
+        for (i, &band) in self.vband.iter().enumerate() {
+            let inline = column_band_at(i);
             if band <= 0.0 {
                 continue;
             }
@@ -2120,7 +2434,7 @@ impl TablePaint<'_> {
                         return None;
                     }
                     painted[at] = true;
-                    let blen = self.hband[first + row];
+                    let blen = band_of(row);
                     let width = e.width.min(blen);
                     let near = band_at(row) + offset(blen, width);
                     Some(if at_end { near + width } else { near })
@@ -2133,9 +2447,8 @@ impl TablePaint<'_> {
         }
         // 残りの交点。
         for k in 0..=count {
-            let j = first + k;
-            for i in 0..=cols {
-                let (ilen, blen) = (self.vband[i], self.hband[j]);
+            for (i, &ilen) in self.vband.iter().enumerate() {
+                let blen = band_of(k);
                 if painted[k * (cols + 1) + i] || ilen <= 0.0 || blen <= 0.0 {
                     continue;
                 }

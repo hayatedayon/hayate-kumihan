@@ -2162,3 +2162,149 @@ fn a_centered_picture_cell_keeps_the_table_layout() {
     assert_eq!(at(""), at("table { height: 1px }"));
     assert_eq!(layout(""), layout("table { height: 1px }"));
 }
+
+/// 全部の字がページの中にあり、ページをまたいで順に並ぶことを確かめ、ページを返す。
+fn split_pages(css: &str, body: &str, vertical: bool, text: &str) -> Vec<Page> {
+    let out = pages(css, body, vertical, 400.0);
+    assert!(out.len() > 2, "{}", out.len());
+    let glyphs = glyphs_of(&out);
+    let seen: String = glyphs.iter().flatten().map(|g| g.0).collect();
+    assert_eq!(seen, text);
+    for &(c, x, y) in glyphs.iter().flatten() {
+        assert!(
+            (0..600).contains(&x) && (0..400).contains(&y),
+            "{c} {x} {y}"
+        );
+    }
+    for page in &glyphs {
+        let places: std::collections::HashSet<_> = page.iter().map(|g| (g.1, g.2)).collect();
+        assert_eq!(places.len(), page.len());
+    }
+    out
+}
+
+/// 同じ字が並ばないように、番号を混ぜた長い文。
+fn long_text(prefix: &str) -> String {
+    (0..150)
+        .map(|i| format!("{prefix}{i}番目の文を読む。"))
+        .collect()
+}
+
+#[test]
+fn a_row_taller_than_a_page_is_split_between_its_lines() {
+    let text = long_text("");
+    for vertical in [false, true] {
+        for css in [
+            "td { border: 1px solid }",
+            "table { border: 2px solid; background: #eee }",
+            "table { border-collapse: collapse } td { border: 1px solid; background: #eee }",
+            "td { border: 1px solid; height: 3000px; vertical-align: middle }",
+        ] {
+            let body = format!("<table><tr><td>{text}</td></tr></table>");
+            split_pages(css, &body, vertical, &text);
+        }
+    }
+}
+
+#[test]
+fn a_split_row_keeps_the_text_around_it() {
+    let text = long_text("");
+    let css = "td { border: 1px solid }";
+    let inner = format!("<table><tr><td>{text}</td></tr></table>");
+    for (body, all) in [
+        (
+            format!("<table><caption>題</caption><tr><td>{text}</td></tr></table>"),
+            format!("題{text}"),
+        ),
+        (
+            format!("<table><thead><tr><th>頭</th></tr></thead><tr><td>{text}</td></tr><tr><td>後</td></tr></table>"),
+            format!("頭{text}後"),
+        ),
+        (
+            format!("<table><tr><td rowspan=2>{text}</td></tr></table>"),
+            text.clone(),
+        ),
+        (format!("<table><tr><td>{inner}</td></tr></table>"), text.clone()),
+        (
+            format!("<p>前</p><table><tr><td>{text}</td></tr></table><p>後</p>"),
+            format!("前{text}後"),
+        ),
+    ] {
+        for vertical in [false, true] {
+            split_pages(css, &body, vertical, &all);
+        }
+    }
+}
+
+#[test]
+fn a_split_cell_has_no_edge_at_the_cuts() {
+    let body = format!("<table><tr><td>{}</td></tr></table>", long_text(""));
+    for css in [
+        "td { border: 1px solid #f00 }",
+        "table { border: 1px solid #f00 }",
+        "table { border-collapse: collapse } td { border: 1px solid #f00 }",
+    ] {
+        let out = pages(css, &body, false, 400.0);
+        assert!(out.len() > 2);
+        let across: Vec<usize> = out.iter().map(|page| lines(page, RED).0).collect();
+        let mut expected = vec![0; out.len()];
+        expected[0] = 1;
+        *expected.last_mut().unwrap() = 1;
+        assert_eq!(across, expected, "{css}");
+        assert!(out.iter().all(|page| lines(page, RED).1 == 2), "{css}");
+    }
+}
+
+#[test]
+fn a_row_that_fits_an_empty_page_moves_to_the_next_page_whole() {
+    let css = "p { margin: 0 } td { border: 1px solid }";
+    let body = format!(
+        "{}<table><tr><td>{}</td></tr></table>",
+        "<p>前</p>".repeat(6),
+        "あ".repeat(150)
+    );
+    let out = pages(css, &body, false, 400.0);
+    assert_eq!(out.len(), 2);
+    let glyphs = glyphs_of(&out);
+    assert!(glyphs[0].iter().all(|g| g.0 == '前'));
+}
+
+#[test]
+fn splitting_a_long_cell_takes_time_in_proportion_to_its_text() {
+    let work = |n: usize| {
+        let text: String = (0..n).map(|i| format!("{i}番目の文を読む。")).collect();
+        crate::layout::LINE_WORK.set(0);
+        let body = format!("<table><tr><td>{text}</td></tr></table>");
+        let out = pages("td { border: 1px solid }", &body, false, 400.0);
+        (out.len(), crate::layout::LINE_WORK.get())
+    };
+    let (pages_small, small) = work(200);
+    let (pages_large, large) = work(400);
+    assert!(pages_large > pages_small + 2, "{pages_small} {pages_large}");
+    assert!(small > 0 && large < small * 5 / 2, "{small} {large}");
+}
+
+#[test]
+fn a_continued_piece_keeps_its_ruby_on_the_page() {
+    let text: String = (0..200)
+        .map(|i| format!("<ruby>漢<rt>かん</rt></ruby><span style=\"text-emphasis: filled dot\">強{i}</span>の文を読む。"))
+        .collect();
+    for vertical in [false, true] {
+        let body = format!("<table><tr><td>{text}</td></tr></table>");
+        let out = pages("td { border: 1px solid }", &body, vertical, 400.0);
+        assert!(out.len() > 2);
+        for page in &out {
+            for item in &page.items {
+                let DisplayItem::Glyph(g) = item else {
+                    continue;
+                };
+                // 版面は幅 600、余白 40。
+                if vertical {
+                    assert!(g.x + g.cell_w <= 560.5, "right {}", g.x + g.cell_w);
+                } else {
+                    assert!(g.y >= 39.5, "top {}", g.y);
+                }
+            }
+        }
+    }
+}

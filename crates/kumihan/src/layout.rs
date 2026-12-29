@@ -149,6 +149,8 @@ mod table_roles;
 use table::min_content_len;
 #[cfg(test)]
 pub(crate) use table::COLUMN_SPEC_CALLS;
+#[cfg(test)]
+pub(crate) use table::LINE_WORK;
 use table::{
     column_specs, emit_table, row_spec_of, shared_cell_spec, shared_row_spec, CellSpec, PlacedCell,
     RowGroup, RowSpec, TableCell, TableColumn, TableRow, TableSpec,
