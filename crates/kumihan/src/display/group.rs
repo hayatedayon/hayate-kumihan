@@ -264,13 +264,21 @@ pub(super) fn listed<'a>(
 ) -> Vec<Item<'a>> {
     let mut out = Vec::new();
     let mut next = 0;
-    walk(items, groups, &mut next, 0..items.len(), within, &mut out);
+    let covered = covered(items, groups);
+    walk(
+        items,
+        (groups, &covered),
+        &mut next,
+        0..items.len(),
+        within,
+        &mut out,
+    );
     out
 }
 
 fn walk<'a>(
     items: &'a [DisplayItem],
-    groups: &'a [EffectGroup],
+    (groups, covers): (&'a [EffectGroup], &[Rect]),
     next: &mut usize,
     range: Range<usize>,
     within: Option<Rect>,
@@ -284,12 +292,12 @@ fn walk<'a>(
                 *next += 1;
                 let end = (group.items.end as usize).min(range.end);
                 let reach = group.effects.reach();
-                let bounds = grown(covered(items, groups, *next, at..end), reach);
+                let bounds = grown(covers[*next - 1], reach);
                 // このまとまりのフィルターは、中の項目を矩形の中まで広げうる。
                 let within = within.map(|rect| grown(rect, reach));
                 let opened = out.len();
                 out.push(Item::PushLayer(Layer { bounds, group }));
-                walk(items, groups, next, at..end, within, out);
+                walk(items, (groups, covers), next, at..end, within, out);
                 if out.len() == opened + 1 {
                     out.pop();
                 } else {
@@ -306,35 +314,52 @@ fn walk<'a>(
     }
 }
 
-/// `range` の項目の描きうる範囲。中のまとまりのフィルターの広がりも足す。
-fn covered(
+/// まとまりごとの、中の項目の描きうる範囲（そのまとまり自身のフィルターの広がりは足さない）。
+/// 内側のまとまりの広がりは段ごとに重ねる。どの項目も 1 回だけ読む。
+fn covered(items: &[DisplayItem], groups: &[EffectGroup]) -> Vec<Rect> {
+    let mut covers = vec![Rect::new(0.0, 0.0, 0.0, 0.0); groups.len()];
+    let mut next = 0;
+    while next < groups.len() {
+        (_, next) = cover(items, groups, next, &mut covers);
+    }
+    covers
+}
+
+/// `at` 番目のまとまりの範囲を `covers` に入れ、その範囲と、次のまとまりの番号を返す。
+/// 深さは [`MAX_GROUP_DEPTH`] までなので、呼び合いも同じ深さで止まる。
+fn cover(
     items: &[DisplayItem],
     groups: &[EffectGroup],
-    first: usize,
-    range: Range<usize>,
-) -> Rect {
-    let mut bounds = items[range.clone()]
-        .iter()
-        .map(DisplayItem::paint_bounds)
-        .reduce(union_rect)
-        .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
-    for group in &groups[first.min(groups.len())..] {
-        if group.items.start as usize >= range.end {
-            break;
-        }
-        let reach = group.effects.reach();
-        if reach > 0.0 {
-            let inner = group.items.start as usize..(group.items.end as usize).min(range.end);
-            if let Some(inner) = items[inner]
-                .iter()
-                .map(DisplayItem::paint_bounds)
-                .reduce(union_rect)
-            {
-                bounds = union_rect(bounds, grown(inner, reach));
-            }
-        }
+    at: usize,
+    covers: &mut [Rect],
+) -> (Option<Rect>, usize) {
+    let own = |from: u32, to: u32| {
+        items
+            .get(from as usize..to as usize)
+            .unwrap_or(&[])
+            .iter()
+            .map(DisplayItem::paint_bounds)
+            .reduce(union_rect)
+    };
+    let join = |a: Option<Rect>, b: Option<Rect>| match (a, b) {
+        (Some(a), Some(b)) => Some(union_rect(a, b)),
+        (a, b) => a.or(b),
+    };
+    let range = groups[at].items.clone();
+    let mut bounds = None;
+    let mut from = range.start;
+    let mut next = at + 1;
+    while let Some(child) = groups.get(next).filter(|g| g.items.start < range.end) {
+        bounds = join(bounds, own(from, child.items.start));
+        from = child.items.end;
+        let reach = child.effects.reach();
+        let inner;
+        (inner, next) = cover(items, groups, next, covers);
+        bounds = join(bounds, inner.map(|rect| grown(rect, reach)));
     }
-    bounds
+    bounds = join(bounds, own(from, range.end));
+    covers[at] = bounds.unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
+    (bounds, next)
 }
 
 fn grown(rect: Rect, by: f32) -> Rect {

@@ -1,6 +1,6 @@
 //! A layer is drawn by itself and put on the page with its effects.
 
-use hayate_kumihan::{CancelToken, ClipPath};
+use hayate_kumihan::{BlendMode, BookBuilder, CancelToken, ClipPath, Engine, LayoutSettings};
 use hayate_kumihan::{Color, ErrorKind, FilterFn, GroupEffects, Page, Rect, RectPlacement};
 use hayate_kumihan_render_tiny_skia::{PixelRect, RenderOptions, Rendered, Renderer};
 
@@ -143,4 +143,77 @@ fn a_cancelled_drawing_with_layers_gives_no_picture() {
     token.cancel();
     let result = Renderer::new().render(&page, &RenderOptions::new(1.0).with_cancel_token(token));
     assert_eq!(result.unwrap_err().kind(), ErrorKind::Cancelled);
+}
+
+/// A blend mode in a layer mixes with what that layer holds: over nothing the
+/// colour stays.
+#[test]
+fn a_blend_mode_over_nothing_in_a_layer_keeps_its_colour() {
+    let mut page = Page::new(100.0, 100.0);
+    rect(&mut page, 10.0, 10.0, 40.0, 40.0, BLUE);
+    let mut multiply = GroupEffects::default();
+    multiply.blend_mode = Some(BlendMode::Multiply);
+    for effects in [faded(0.5), multiply] {
+        page.layer_for_tests(0..1, Rect::new(0.0, 0.0, 100.0, 100.0), None, effects)
+            .unwrap();
+    }
+    let drawn = draw(&page, RenderOptions::new(1.0));
+    near(at(&drawn, 20, 20), [127, 127, 255, 255]);
+}
+
+/// Items with effects of their own, in a layer that changes nothing, are drawn
+/// as they are without the layer: the layer keeps what is see-through in them.
+#[test]
+fn items_with_effects_in_a_plain_layer_look_as_without_it() {
+    let mut engine = Engine::new();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = engine
+        .load_user_font_bytes(include_bytes!(
+            "../../kumihan/tests/fonts/HayateTestSerif.ttf"
+        ))
+        .expect("test font")
+        .families
+        .remove(0);
+    settings.page_width = 300.0;
+    settings.page_height = 300.0;
+    let boxes: String = [
+        "box-shadow:8px 8px 12px #000",
+        "filter:blur(3px)",
+        "transform:rotate(12deg)",
+        "clip-path:circle(45%)",
+        "mix-blend-mode:multiply",
+    ]
+    .iter()
+    .map(|css| {
+        format!(
+            "<div style=\"margin:12px 30px;padding:6px;background:rgba(200,120,40,0.6);{css}\">\
+             <p style=\"margin:0\">本の字</p></div>"
+        )
+    })
+    .collect();
+    let book = BookBuilder::new()
+        .chapter_html("chap1.xhtml", format!("<html><body>{boxes}</body></html>"))
+        .build()
+        .unwrap();
+    let mut session = engine.session(book).unwrap();
+    let mut page = session.layout(&settings).unwrap().pages.remove(0);
+    let plain = draw(&page, RenderOptions::new(1.0));
+
+    let mut isolated = GroupEffects::default();
+    isolated.isolate = true;
+    let count = page.items().count();
+    let outside = Rect::new(0.0, 0.0, 300.0, 300.0);
+    page.layer_for_tests(0..count, outside, None, isolated)
+        .unwrap();
+    let layered = draw(&page, RenderOptions::new(1.0));
+    assert_eq!(layered.report().effects_dropped(), 0);
+    for y in 0..plain.pixmap().height() {
+        for x in 0..plain.pixmap().width() {
+            let (a, b) = (at(&layered, x, y), at(&plain, x, y));
+            assert!(
+                a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 3),
+                "{x} {y}: {a:?} {b:?}"
+            );
+        }
+    }
 }

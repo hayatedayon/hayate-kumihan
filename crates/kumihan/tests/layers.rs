@@ -2,7 +2,7 @@
 //! them in step with the items when the page changes.
 
 use hayate_kumihan::Color;
-use hayate_kumihan::{GroupEffects, Item, Page, Rect, RectPlacement};
+use hayate_kumihan::{FilterFn, GroupEffects, Item, Page, Rect, RectPlacement};
 
 fn page(count: u32) -> Page {
     let mut page = Page::new(400.0, 400.0);
@@ -90,4 +90,37 @@ fn a_moved_page_moves_the_layer_with_its_items() {
     };
     assert_eq!(layer.frame(), Rect::new(5.0, 7.0, 400.0, 400.0));
     assert!(layer.bounds().contains((6.0, 8.0)), "{:?}", layer.bounds());
+}
+
+#[test]
+fn the_bounds_of_a_layer_add_up_the_reach_of_the_layers_inside() {
+    let mut page = page(1);
+    let outside = Rect::new(0.0, 0.0, 400.0, 400.0);
+    for radius in [1.0, 2.0, 4.0] {
+        let mut effects = GroupEffects::default();
+        effects.filter.push(FilterFn::Blur(radius));
+        page.layer_for_tests(0..1, outside, None, effects).unwrap();
+    }
+    let bounds: Vec<Rect> = page
+        .items()
+        .filter_map(|item| match item {
+            Item::PushLayer(layer) => Some(layer.bounds()),
+            _ => None,
+        })
+        .collect();
+    // A blur reaches twice its radius to every side.
+    let item = page
+        .items()
+        .find(|item| matches!(item, Item::Rect(_)))
+        .expect("a rect")
+        .paint_bounds();
+    let grown = |by: f32| {
+        Rect::new(
+            item.x - by,
+            item.y - by,
+            item.width + 2.0 * by,
+            item.height + 2.0 * by,
+        )
+    };
+    assert_eq!(bounds, [grown(14.0), grown(12.0), grown(8.0)]);
 }

@@ -1744,6 +1744,37 @@ fn blur_line(src: &[[u8; 4]], out: &mut [[u8; 4]], radius: usize) {
     }
 }
 
+/// The pixel `dst` with the straight colour `src` put over it, covering `a`
+/// of 255. A blend mode mixes `src` with the colour that is there only as far
+/// as `dst` covers: over nothing, `src` keeps its colour.
+#[inline]
+fn put_over(
+    dst: tiny_skia::PremultipliedColorU8,
+    src: [u8; 4],
+    a: u32,
+    blend: Option<BlendMode>,
+) -> tiny_skia::PremultipliedColorU8 {
+    let under_alpha = u32::from(dst.alpha());
+    let alpha = (a + under_alpha * (255 - a) / 255).min(255);
+    let mut out = [0u8; 3];
+    for (c, under) in [dst.red(), dst.green(), dst.blue()].into_iter().enumerate() {
+        let top = match blend {
+            Some(mode) if under_alpha > 0 => {
+                // `dst` is premultiplied: the colour there is it over its alpha.
+                let there = (f32::from(under) * 255.0 / under_alpha as f32).min(255.0);
+                let mixed = (blend_channel(mode, there / 255.0, f32::from(src[c]) / 255.0) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u32;
+                (u32::from(src[c]) * (255 - under_alpha) + mixed * under_alpha + 127) / 255
+            }
+            _ => u32::from(src[c]),
+        };
+        out[c] = ((u32::from(under) * (255 - a) + top * a) / 255).min(alpha) as u8;
+    }
+    tiny_skia::PremultipliedColorU8::from_rgba(out[0], out[1], out[2], alpha as u8)
+        .unwrap_or(tiny_skia::PremultipliedColorU8::TRANSPARENT)
+}
+
 fn blend_channel(mode: BlendMode, dst: f32, src: f32) -> f32 {
     match mode {
         BlendMode::Multiply => dst * src,
@@ -2755,25 +2786,7 @@ impl Renderer {
                     continue;
                 }
                 let idx = (py * pw + px) as usize;
-                let dst = dest[idx];
-                let mut out = [0u8; 4];
-                for c in 0..3 {
-                    let dst_c = [dst.red(), dst.green(), dst.blue()][c];
-                    let blended = match &blend {
-                        Some(mode) => (blend_channel(
-                            *mode,
-                            f32::from(dst_c) / 255.0,
-                            f32::from(src[c]) / 255.0,
-                        ) * 255.0)
-                            .round()
-                            .clamp(0.0, 255.0) as u8,
-                        None => src[c],
-                    };
-                    out[c] = ((u32::from(dst_c) * (255 - a) + u32::from(blended) * a) / 255) as u8;
-                }
-                out[3] = 255;
-                dest[idx] = tiny_skia::PremultipliedColorU8::from_rgba(out[0], out[1], out[2], 255)
-                    .unwrap_or(tiny_skia::PremultipliedColorU8::TRANSPARENT);
+                dest[idx] = put_over(dest[idx], src, a, blend);
             }
         }
     }

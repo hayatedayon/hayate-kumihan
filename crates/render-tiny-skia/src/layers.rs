@@ -5,9 +5,8 @@
 //! a window drops the same effects as the whole page.
 
 use super::{
-    blend_channel, blur_reach, box_blur, filter_blur_radius, layer_pixels, over_straight,
-    polygon_coverage, sample, scale_effects, stopped, Area, Piece, Renderer, Step,
-    MAX_LAYER_PIXELS,
+    blur_reach, box_blur, filter_blur_radius, layer_pixels, over_straight, polygon_coverage,
+    put_over, sample, scale_effects, stopped, Area, Piece, Renderer, Step, MAX_LAYER_PIXELS,
 };
 use hayate_kumihan::{ClipPath, DisplayEffects, FilterFn, Fonts, Item, Layer, Transform};
 use std::iter::Peekable;
@@ -400,31 +399,7 @@ impl Renderer {
                     continue;
                 }
                 let index = py as usize * stride + px as usize;
-                let dst = dest[index];
-                let mut out = [0u8; 4];
-                for c in 0..3 {
-                    let under = [dst.red(), dst.green(), dst.blue()][c];
-                    let top = match blend {
-                        Some(mode) => (blend_channel(
-                            mode,
-                            f32::from(under) / 255.0,
-                            f32::from(src[c]) / 255.0,
-                        ) * 255.0)
-                            .round()
-                            .clamp(0.0, 255.0) as u8,
-                        None => src[c],
-                    };
-                    out[c] = ((u32::from(under) * (255 - a) + u32::from(top) * a) / 255) as u8;
-                }
-                out[3] = (a + u32::from(dst.alpha()) * (255 - a) / 255).min(255) as u8;
-                if let Some(pixel) = tiny_skia::PremultipliedColorU8::from_rgba(
-                    out[0].min(out[3]),
-                    out[1].min(out[3]),
-                    out[2].min(out[3]),
-                    out[3],
-                ) {
-                    dest[index] = pixel;
-                }
+                dest[index] = put_over(dest[index], src, a, blend);
             }
         }
     }
