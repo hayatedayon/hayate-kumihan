@@ -10,6 +10,7 @@ use super::{
 use crate::chapter_fonts::FontTable;
 use crate::css::{AdjustMetric, SizeAdjust, TextOrientation};
 use crate::display::{DisplayEffects, PaintMarks};
+use crate::fonts::cff_bound::CffMeter;
 use crate::fonts::{FontSystem, VerticalForms};
 use crate::GenericFamily;
 use fontdb::{Family, Stretch, Style, Weight};
@@ -155,6 +156,8 @@ pub(super) struct Shaper<'a> {
     shared: Option<&'a super::RunShared>,
     /// 約物の字形が字の前半分に収まるか（`ink_in_front_half`）。鍵は (字体, 字形, 縦で立てるか)。
     front_ink: HashMap<(fontdb::ID, u16, bool), Option<bool>>,
+    /// CFF の字形を量る手間と、量った結果。章ごと。
+    cff_meter: CffMeter,
     /// どの字体にも字形が無かった字（[`LayoutWarningKind::GlyphsMissing`](crate::LayoutWarningKind) にする）。
     missing: std::collections::BTreeSet<char>,
     /// 無い字の代わりに描いた U+FFFD の字形（字体と番号）。
@@ -165,11 +168,20 @@ pub(super) struct Shaper<'a> {
 /// 字の枠の上端は、基線の 0.88em 上）。外形を読めない字形（ビットマップの字体など）は、収まるとみる。
 /// 本に入った CFF の字体は、輪郭をたどらないので分からず、`None`。
 /// 描画の基線の位置（枠の上端から 0.88em）を変えるときは、この判定も一緒に変える。
-fn ink_in_front_half(fs: &FontSystem, font: fontdb::ID, glyph: u16, upright: bool) -> Option<bool> {
+fn ink_in_front_half(
+    fs: &FontSystem,
+    font: fontdb::ID,
+    glyph: u16,
+    upright: bool,
+    meter: &mut CffMeter,
+    stopped: &dyn Fn() -> bool,
+) -> Option<bool> {
     let book = fs.db().face(font).is_some_and(crate::fonts::is_book_face);
     fs.db()
         .with_face_data(font, |data, index| {
-            let Some(b) = super::math_table::glyph_box(data, index, glyph, !book) else {
+            let mut walk = |units| meter.right_bottom_top(font, data, index, units, glyph, stopped);
+            let cff: Option<&mut super::math_table::CffBoxes> = (!book).then_some(&mut walk as _);
+            let Some(b) = super::math_table::glyph_box(data, index, glyph, cff) else {
                 return (!book || !super::math_table::needs_outline_for_box(data, index))
                     .then_some(true);
             };
@@ -220,6 +232,7 @@ impl<'a> Shaper<'a> {
             body: None,
             latin: false,
             front_ink: HashMap::new(),
+            cff_meter: CffMeter::default(),
             word_lang: None,
             dictionaries: Default::default(),
             point_cache: Default::default(),
@@ -777,10 +790,15 @@ impl<'a> Shaper<'a> {
             .db()
             .face(id)
             .is_some_and(crate::fonts::is_book_face);
-        let found = self
-            .fs
-            .get_font(id)
-            .and_then(|font| super::math_table::ink(font.data(), font.index(), glyph, !book));
+        let shared = self.shared;
+        let stopped = || shared.is_some_and(super::RunShared::cancelled);
+        let meter = &mut self.cff_meter;
+        let found = self.fs.get_font(id).and_then(|font| {
+            let (data, index) = (font.data(), font.index());
+            let mut walk = |units| meter.right_bottom_top(id, data, index, units, glyph, &stopped);
+            let cff: Option<&mut super::math_table::CffBoxes> = (!book).then_some(&mut walk as _);
+            super::math_table::ink(data, index, glyph, cff)
+        });
         if self.math_inks.len() < 4096 {
             self.math_inks.insert((id, glyph), found);
         }
@@ -1300,13 +1318,25 @@ impl Shaper<'_> {
         Some(parts)
     }
 
+    /// 章の始まりに、量りの上限と、量った結果の覚えを戻す。章の結果が、前に組んだ章に左右されない。
+    pub(super) fn forget_measures(&mut self) {
+        self.cff_meter = CffMeter::default();
+        self.math_inks.clear();
+        self.front_ink.clear();
+    }
+
     /// 字形の描く形が、送る向きの前半分に収まるか。字ごとに 1 度だけ調べる。
     pub(super) fn ink_in_front(&mut self, g: &Glyph, upright: bool) -> bool {
         let fs = &*self.fs;
+        let shared = self.shared;
+        let stopped = || shared.is_some_and(super::RunShared::cancelled);
+        let meter = &mut self.cff_meter;
         let measured = *self
             .front_ink
             .entry((g.font_id, g.glyph_id, upright))
-            .or_insert_with(|| ink_in_front_half(fs, g.font_id, g.glyph_id, upright));
+            .or_insert_with(|| {
+                ink_in_front_half(fs, g.font_id, g.glyph_id, upright, meter, &stopped)
+            });
         // 量れない本の字体は、約物を字の中央に置く繁体の地域では詰めず、ほかは詰める。
         use crate::font_order::HanForm;
         measured.unwrap_or(!matches!(self.han, Some(HanForm::Tc | HanForm::Hk)))
@@ -2964,5 +2994,32 @@ mod char_position_tests {
             let before = text.char_indices().filter(|&(at, _)| at < byte).count();
             assert_eq!(number as usize, before, "{byte}");
         }
+    }
+}
+
+#[cfg(test)]
+mod chapter_measure_tests {
+    use super::*;
+
+    /// 前の章が量りの上限を使い切っても、次の章の答えは変わらない。
+    #[test]
+    fn a_new_chapter_starts_with_the_whole_measure_budget() {
+        let mut fs = FontSystem::new();
+        fs.db_mut()
+            .load_font_data(include_bytes!("../../tests/fonts/HayateTestCff.otf").to_vec());
+        let id = fs.db().faces().last().unwrap().id;
+        let data = include_bytes!("../../tests/fonts/HayateTestCff.otf");
+        let glyph = swash::FontRef::from_index(data, 0)
+            .unwrap()
+            .charmap()
+            .map('A');
+        let mut shaper = Shaper::new(&mut fs);
+        let first = shaper.glyph_ink(id, glyph);
+        assert!(first.is_some());
+        shaper.forget_measures();
+        shaper.cff_meter.spend_all();
+        assert_eq!(shaper.glyph_ink(id, glyph), None);
+        shaper.forget_measures();
+        assert_eq!(shaper.glyph_ink(id, glyph), first);
     }
 }

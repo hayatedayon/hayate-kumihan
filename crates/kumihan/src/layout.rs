@@ -10776,6 +10776,7 @@ fn chapter_segments(
     // 式の点と部品の上限は章ごと。まとめて組んでも、章ごとに組んでも、同じ結果にする。
     shaper.math_dots = shaper::MAX_CHAPTER_DOTS;
     shaper.math_pieces = shaper::MAX_CHAPTER_PIECES;
+    shaper.forget_measures();
     shaper.line_heights_seen = false;
     // 中で `run` は行内の組み方の名前に使うので、止める印は別の名前で持つ。
     let run_shared = run.shared;

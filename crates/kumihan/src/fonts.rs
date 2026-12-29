@@ -17,6 +17,7 @@ use swash::scale::{ScaleContext, Source, StrikeWith};
 use swash::zeno::{Command, Format, Mask, Origin, PathData, Scratch, Transform};
 
 mod cblc;
+pub(crate) mod cff_bound;
 mod color_bitmap;
 mod colr_v1;
 #[cfg(feature = "color-glyphs")]

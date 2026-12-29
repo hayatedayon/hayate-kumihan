@@ -278,9 +278,17 @@ pub(super) struct GlyphBox {
     pub(super) y_max: f32,
 }
 
+/// CFF の字形の囲みを量る口。1em の単位を受け取り、右端・下端・上端を返す。
+pub(super) type CffBoxes<'a> = dyn FnMut(u16) -> Option<[i16; 3]> + 'a;
+
 /// 字形の囲みを読む。TrueType の字形は、字形の頭に書いてある囲みを読み、輪郭はたどらない。
-/// CFF の字形は輪郭をたどらないと分からないので、`walk_cff` が偽（本に入った字体）なら読まない。
-pub(super) fn glyph_box(data: &[u8], index: u32, glyph: u16, walk_cff: bool) -> Option<GlyphBox> {
+/// CFF の字形は命令を解かないと分からないので、`cff` が無ければ（本に入った字体）読まない。
+pub(super) fn glyph_box(
+    data: &[u8],
+    index: u32,
+    glyph: u16,
+    cff: Option<&mut CffBoxes<'_>>,
+) -> Option<GlyphBox> {
     let face = face(data, index)?;
     let [x_max, y_min, y_max] = match face.truetype() {
         Some((loca, glyf)) => {
@@ -289,8 +297,7 @@ pub(super) fn glyph_box(data: &[u8], index: u32, glyph: u16, walk_cff: bool) -> 
             let at = |i: usize| i16::from_be_bytes([head[i], head[i + 1]]);
             [at(6), at(4), at(8)]
         }
-        None if walk_cff && face.font.cff().is_ok() => outline_box(data, index, glyph)?,
-        None => return None,
+        None => cff?(face.units)?,
     };
     Some(GlyphBox {
         units: f32::from(face.units),
@@ -298,61 +305,6 @@ pub(super) fn glyph_box(data: &[u8], index: u32, glyph: u16, walk_cff: bool) -> 
         y_min: f32::from(y_min),
         y_max: f32::from(y_max),
     })
-}
-
-/// CFF の字形の輪郭をたどって、制御点を含む囲みの右端と下端と上端を返す。点が無いか、整数の幅を
-/// 超えるときは `None`。
-fn outline_box(data: &[u8], index: u32, glyph: u16) -> Option<[i16; 3]> {
-    use skrifa::instance::{LocationRef, Size};
-    use skrifa::outline::{DrawSettings, OutlinePen};
-    use skrifa::MetadataProvider as _;
-
-    struct Bounds {
-        min: (f32, f32),
-        max: (f32, f32),
-    }
-    impl Bounds {
-        fn add(&mut self, x: f32, y: f32) {
-            self.min = (self.min.0.min(x), self.min.1.min(y));
-            self.max = (self.max.0.max(x), self.max.1.max(y));
-        }
-    }
-    impl OutlinePen for Bounds {
-        fn move_to(&mut self, x: f32, y: f32) {
-            self.add(x, y);
-        }
-        fn line_to(&mut self, x: f32, y: f32) {
-            self.add(x, y);
-        }
-        fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
-            self.add(cx, cy);
-            self.add(x, y);
-        }
-        fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
-            self.add(cx0, cy0);
-            self.add(cx1, cy1);
-            self.add(x, y);
-        }
-        fn close(&mut self) {}
-    }
-
-    let font = skrifa::FontRef::from_index(data, index).ok()?;
-    let outline = font
-        .outline_glyphs()
-        .get(skrifa::GlyphId::new(u32::from(glyph)))?;
-    let mut bounds = Bounds {
-        min: (f32::MAX, f32::MAX),
-        max: (f32::MIN, f32::MIN),
-    };
-    let settings = DrawSettings::unhinted(Size::unscaled(), LocationRef::default());
-    outline.draw(settings, &mut bounds).ok()?;
-    let whole = |v: f32| (v >= f32::from(i16::MIN) && v <= f32::from(i16::MAX)).then_some(v as i16);
-    whole(bounds.min.0)?;
-    Some([
-        whole(bounds.max.0)?,
-        whole(bounds.min.1)?,
-        whole(bounds.max.1)?,
-    ])
 }
 
 /// CFF の輪郭しか持たず、囲みをたどらずには読めない字体。
@@ -447,8 +399,13 @@ fn math<'a>(font: &FontRef<'a>) -> Option<read_fonts::tables::math::Math<'a>> {
 }
 
 /// 字形の墨の上端と下端（字の大きさに対する比、基線から上が正）。読めなければ `None`。
-pub(super) fn ink(data: &[u8], index: u32, glyph: u16, walk_cff: bool) -> Option<(f32, f32)> {
-    let b = glyph_box(data, index, glyph, walk_cff)?;
+pub(super) fn ink(
+    data: &[u8],
+    index: u32,
+    glyph: u16,
+    cff: Option<&mut CffBoxes<'_>>,
+) -> Option<(f32, f32)> {
+    let b = glyph_box(data, index, glyph, cff)?;
     Some((
         (b.y_max / b.units).clamp(-2.0, 4.0),
         (b.y_min / b.units).clamp(-4.0, 2.0),
@@ -820,11 +777,12 @@ mod tests {
         let mut patched = GOOD.to_vec();
         patched[start + 8..start + 10].copy_from_slice(&1234i16.to_be_bytes());
         let units = f32::from(font.head().unwrap().units_per_em());
-        let (top, _) = ink(&patched, 0, glyph, false).unwrap();
+        let (top, _) = ink(&patched, 0, glyph, None).unwrap();
         assert!((top - 1234.0 / units).abs() < 1e-6, "{top}");
         let cff_glyph = glyph_of(CFF, 'A');
-        assert!(ink(CFF, 0, cff_glyph, false).is_none());
-        assert!(ink(CFF, 0, cff_glyph, true).is_some());
+        assert!(ink(CFF, 0, cff_glyph, None).is_none());
+        let mut walk = |_| Some([500, 0, 700]);
+        assert!(ink(CFF, 0, cff_glyph, Some(&mut walk)).is_some());
         assert!(needs_outline_for_box(CFF, 0));
         assert!(!needs_outline_for_box(GOOD, 0));
     }
@@ -851,10 +809,10 @@ mod tests {
         ] {
             let data = patched(tag, at, value);
             assert!(MathMetrics::read(&data, 0).is_none(), "{tag:?} {at}");
-            assert!(ink(&data, 0, glyph, false).is_none(), "{tag:?} {at}");
+            assert!(ink(&data, 0, glyph, None).is_none(), "{tag:?} {at}");
         }
         // 字形の数より短い `loca` は、入る項目だけを読む。
-        assert!(ink(&patched(b"maxp", 4, u16::MAX), 0, glyph, false).is_some());
+        assert!(ink(&patched(b"maxp", 4, u16::MAX), 0, glyph, None).is_some());
         // MathVariants の横に伸ばす字の数。
         let math = font.table_data(Tag::new(b"MATH")).unwrap().as_bytes();
         let variants = usize::from(u16::from_be_bytes([math[8], math[9]]));
