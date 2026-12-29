@@ -2884,3 +2884,49 @@ fn a_cff_font_of_the_book_is_measured_like_the_same_user_font() {
 
 #[path = "math_stack_tests.rs"]
 mod stacks;
+
+/// 欄外の字は、本文の量りが上限を使い切った章でも、同じに詰める。上限で量れない数式は知らせる。
+#[test]
+fn margin_boxes_are_measured_with_a_budget_of_their_own() {
+    let css = "@font-face { font-family: emb; src: url(f.otf) } body, math { font-family: emb } \
+               @page { margin: 40px; @top-center { content: \"\\3002\\3002\" } }";
+    let lay = |body: &str| {
+        let mut book = book_with_cff_math_styled(body, css);
+        book.metadata.language = Some("zh-Hant".to_string());
+        let mut engine = Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        engine.load_user_font_bytes(SERIF).unwrap();
+        engine
+            .session(book)
+            .unwrap()
+            .layout(&LayoutSettings::default())
+            .unwrap()
+    };
+    let margin = |layout: &crate::Layout| -> Vec<i32> {
+        glyphs(&layout.pages)
+            .iter()
+            .filter(|g| g.source_char() == '\u{3002}')
+            .map(|g| (g.cell().width * 16.0).round() as i32)
+            .collect()
+    };
+    let formula = format!(
+        "<p>{}</p>",
+        mathml(
+            "<msqrt><mfrac><mn>1</mn><mn>2</mn></mfrac></msqrt><mo>\u{2211}</mo>",
+            true
+        )
+    );
+    crate::fonts::cff_bound::CHAPTER_LIMIT.with(|l| l.set(400));
+    let plain = lay("<p> </p><p>\u{3042}</p>");
+    let spent = lay(&formula);
+    crate::fonts::cff_bound::CHAPTER_LIMIT
+        .with(|l| l.set(crate::fonts::cff_bound::MAX_CHAPTER_BYTES));
+    assert_eq!(margin(&plain).len(), 2);
+    assert_eq!(margin(&spent), margin(&plain));
+    assert!(spent
+        .warnings
+        .iter()
+        .any(|w| w.kind == LayoutWarningKind::LimitReached(Limit::MathGlyphs)));
+}

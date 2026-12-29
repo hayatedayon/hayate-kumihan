@@ -215,3 +215,20 @@ fn a_long_quotient_of_several_rows_keeps_the_divisor_beside_the_dividend() {
     );
     assert_eq!(lines(&at), ["11", "22", "3)99"]);
 }
+
+/// 合字になって幾つもの桁にまたがる左端の記号は、その桁に収まれば式を右へ寄せない。
+#[test]
+fn a_wide_leading_operator_is_measured_against_all_its_columns() {
+    let pages = lay_as_published(
+        book(&format!(
+            "<p>x{}</p>",
+            math("<mstack><mn>1</mn><msrow><mo>ffi</mo><mn>2</mn></msrow></mstack>")
+        )),
+        None,
+    );
+    let at = glyphs(&pages);
+    let cell = |c: char| at.iter().find(|g| g.source_char() == c).unwrap().cell();
+    // 記号の 3 字ぶんの桁（半角ずつ）の右に、右端の桁が来る。
+    let columns = cell('2').x - (cell('x').x + cell('x').width);
+    assert!((columns - 3.0 * 10.5).abs() < 0.01, "{columns}");
+}

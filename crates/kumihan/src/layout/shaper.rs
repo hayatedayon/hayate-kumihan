@@ -787,11 +787,14 @@ impl<'a> Shaper<'a> {
         let shared = self.shared;
         let stopped = || shared.is_some_and(super::RunShared::cancelled);
         let meter = &mut self.cff_meter;
+        meter.take_over();
         let found = self.fs.get_font(id).and_then(|font| {
             let (data, index) = (font.data(), font.index());
             let mut walk = |units| meter.right_bottom_top(id, data, index, units, glyph, &stopped);
             super::math_table::ink(data, index, glyph, &mut walk)
         });
+        // 上限で量れなかった数式の字は、式の形を略したのと同じく知らせる。
+        self.math_spent |= meter.take_over();
         if self.math_inks.len() < 4096 {
             self.math_inks.insert((id, glyph), found);
         }
@@ -3011,7 +3014,10 @@ mod chapter_measure_tests {
         assert!(first.is_some());
         shaper.forget_measures();
         shaper.cff_meter.spend_all();
+        assert!(!shaper.math_spent);
         assert_eq!(shaper.glyph_ink(id, glyph), None);
+        // 上限で量れなかった数式の字は、知らせる。
+        assert!(shaper.math_spent);
         shaper.forget_measures();
         assert_eq!(shaper.glyph_ink(id, glyph), first);
     }

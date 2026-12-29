@@ -455,9 +455,9 @@ impl Typesetter<'_, '_> {
         // 記号が式の左端を超える分だけ、全体を右へ寄せる。
         let mut over = 0.0f32;
         for row in &set {
-            for (cell, column, _) in &row.cells {
+            for (cell, column, chars) in &row.cells {
                 if row.symbol == Some(*column) {
-                    over = over.max(cell.width - lefts[at(*column) + 1]);
+                    over = over.max(cell.width - lefts[at(column + 1 - chars) + 1]);
                 }
             }
         }

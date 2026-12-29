@@ -1610,7 +1610,10 @@ pub enum Limit {
     /// used up, later operators are placed without parts and later lines are
     /// drawn plainly; no text is left out and the chapter is laid out in full.
     /// The same warning is given when an `mstack` or `mlongdiv` has more than
-    /// 64 rows or 64 columns and the formula is set as text.
+    /// 64 rows or 64 columns and the formula is set as text. It is given too
+    /// when the glyphs of a formula are not measured because reading the
+    /// outlines of a CFF font passed the limit on that work; the formula is
+    /// then set as with a font that has no math table.
     /// The warning is given once for a chapter, and only when nothing heavier
     /// was left out ([`Limit::DisplayItems`], [`Limit::Pages`],
     /// [`Limit::BlockItems`] come first).

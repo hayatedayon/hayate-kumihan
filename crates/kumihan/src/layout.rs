@@ -24150,7 +24150,12 @@ fn layout_chapters_inner(
                     .map(|page| page.items.len())
                     .sum::<usize>(),
             );
+            // 欄外の字の量りは章ごとに上限を戻し、本文が使った残りに左右されない。
+            let mut measured = None;
             for (page_no, page) in paged.pages.iter_mut().enumerate() {
+                if measured.replace(page.chapter_index) != Some(page.chapter_index) {
+                    shaper.forget_measures();
+                }
                 add_margin_boxes(
                     page,
                     MarginBoxes {

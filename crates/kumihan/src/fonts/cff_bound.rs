@@ -2,13 +2,14 @@
 //!
 //! 字形の命令は部分手続きを何度も呼べるので、解く手間は字体の大きさに比例しない。命令を解くのは
 //! `read-fonts` で、ここは部分手続きを引く口で、読む字節を呼ばれた回数ぶん数え、上限を超えたら止める。
+//! 辞書の長さと字形ごとの準備も数え、長い辞書の字体は量らない。
 
 use std::cell::Cell;
 use std::collections::HashMap;
 
 use read_fonts::model::Error;
 use read_fonts::ps::cff::index::Index;
-use read_fonts::ps::cff::{CffFontRef, Subfont};
+use read_fonts::ps::cff::{dict, CffFontRef, Subfont};
 use read_fonts::ps::charstring::{
     self, CharstringContext, CharstringKind, ControlBoundsSink, NopFilterSink, TransformSink,
 };
@@ -18,9 +19,14 @@ use read_fonts::{FontRead as _, FontRef};
 /// 1 つの字形を量るときに読む字節の上限。部分手続きは、呼ぶたびに数える。
 const MAX_GLYPH_BYTES: u32 = 65_536;
 /// 1 章で量るときに読む字節の上限。超えた後は、その章の残りの字形を量らない。
-const MAX_CHAPTER_BYTES: u32 = 4_194_304;
-/// Top DICT の大きさの上限。字形を量るたびに読む。本物は数百字節。
-const MAX_TOP_DICT: usize = 4_096;
+pub(crate) const MAX_CHAPTER_BYTES: u32 = 4_194_304;
+#[cfg(test)]
+thread_local!(pub(crate) static CHAPTER_LIMIT: Cell<u32> = const { Cell::new(MAX_CHAPTER_BYTES) });
+/// 字形ごとの決まった準備（表の見出しと索引の読み）の分。
+const PREPARE: u32 = 64;
+/// 辞書（Top・Font・Private）1 つの大きさの上限。`read-fonts` は長さを問わず端から端まで読む。
+/// 本物は数百字節。
+const MAX_DICT: usize = 4_096;
 
 /// 量った結果。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,8 +47,18 @@ pub(crate) enum Measured {
 #[derive(Default)]
 pub(crate) struct CffMeter {
     used: u32,
-    subfonts: HashMap<(fontdb::ID, u16), Subfont>,
+    subfonts: HashMap<(fontdb::ID, u16), Option<Subfont>>,
+    /// 覚える数は、字形ごとの準備を数えるので章の上限で止まる。
     measured: HashMap<(fontdb::ID, u16), Measured>,
+    /// 上限で量れない答えを返した。
+    over: bool,
+}
+
+fn chapter_limit() -> u32 {
+    #[cfg(test)]
+    return CHAPTER_LIMIT.with(Cell::get);
+    #[cfg(not(test))]
+    MAX_CHAPTER_BYTES
 }
 
 impl CffMeter {
@@ -57,13 +73,15 @@ impl CffMeter {
         stopped: &dyn Fn() -> bool,
     ) -> Measured {
         if let Some(&found) = self.measured.get(&(id, glyph)) {
+            self.over |= found == Measured::TooMuch;
             return found;
         }
         if stopped() {
             return Measured::Stopped;
         }
-        let left = MAX_CHAPTER_BYTES - self.used;
+        let left = chapter_limit().saturating_sub(self.used);
         if left == 0 {
+            self.over = true;
             return Measured::TooMuch;
         }
         let limit = MAX_GLYPH_BYTES.min(left);
@@ -73,27 +91,40 @@ impl CffMeter {
         let (found, used) = match table {
             Some(table) => {
                 let subfonts = &mut self.subfonts;
-                measure_table(table.as_bytes(), units, glyph, limit, stopped, |fd, cff| {
-                    match subfonts.entry((id, fd)) {
-                        std::collections::hash_map::Entry::Occupied(entry) => Some(*entry.get()),
+                let table = table.as_bytes();
+                measure_table(
+                    table,
+                    units,
+                    glyph,
+                    limit,
+                    stopped,
+                    |fd, top, cff| match subfonts.entry((id, fd)) {
+                        std::collections::hash_map::Entry::Occupied(entry) => (*entry.get(), 0),
                         std::collections::hash_map::Entry::Vacant(entry) => {
-                            Some(*entry.insert(cff.subfont(fd, &[]).ok()?))
+                            let (subfont, read) = read_subfont(table, top, fd, cff);
+                            (*entry.insert(subfont), read)
                         }
-                    }
-                })
+                    },
+                )
             }
-            None => (Measured::Unreadable, 0),
+            None => (Measured::Unreadable, PREPARE),
         };
         // 章の残りで足りなかった字形の後は、何も量らない。
         self.used = if found == Measured::TooMuch && limit < MAX_GLYPH_BYTES {
-            MAX_CHAPTER_BYTES
+            chapter_limit()
         } else {
-            self.used + used
+            self.used.saturating_add(used)
         };
+        self.over |= found == Measured::TooMuch;
         if found != Measured::Stopped {
             self.measured.insert((id, glyph), found);
         }
         found
+    }
+
+    /// 前に聞いた後で、上限で量れない答えがあったか。
+    pub(crate) fn take_over(&mut self) -> bool {
+        std::mem::take(&mut self.over)
     }
 
     /// [`CffMeter::measure`] の右端・下端・上端。箱が無いか、整数の幅を超えるときは `None`。
@@ -128,6 +159,7 @@ impl CffMeter {
 /// 部分手続きを引くたびに、その長さを数える。
 struct Counting<'a> {
     inner: (&'a [u8], &'a Index<'a>, &'a Index<'a>, &'a Index<'a>),
+    glyphs: usize,
     used: Cell<u32>,
     limit: u32,
     over: Cell<bool>,
@@ -159,6 +191,8 @@ impl CharstringContext for Counting<'_> {
     }
 
     fn seac_components(&self, base_code: i32, accent_code: i32) -> Result<[&[u8]; 2], Error> {
+        // 部品は文字集合の表を頭から探して引く。
+        self.charge(self.glyphs)?;
         let parts = self.inner.seac_components(base_code, accent_code)?;
         self.charge(parts[0].len())?;
         self.charge(parts[1].len())?;
@@ -178,28 +212,68 @@ impl CharstringContext for Counting<'_> {
     }
 }
 
-/// `CFF ` の表の字形を量り、結果と読んだ字節を返す。
+/// 面の `fd` 番の辞書を読む。2 つ目は読む辞書の字節。長すぎる辞書は読まない。
+fn read_subfont(table: &[u8], top: &[u8], fd: u16, cff: &CffFontRef<'_>) -> (Option<Subfont>, u32) {
+    let private = |data: &[u8]| {
+        dict::entries(data, None)
+            .filter_map(|entry| match entry {
+                Ok(dict::Entry::PrivateDictRange(range)) => Some(range.len()),
+                _ => None,
+            })
+            .last()
+            .unwrap_or(0)
+    };
+    let fonts = dict::entries(top, None)
+        .filter_map(|entry| match entry {
+            Ok(dict::Entry::FdArrayOffset(at)) => table
+                .get(at..)
+                .and_then(|data| Index::new(data, false).ok()),
+            _ => None,
+        })
+        .last();
+    let font = match &fonts {
+        Some(fonts) => match fonts.get(fd.into()) {
+            Some(font) if font.len() <= MAX_DICT => Some(font),
+            _ => return (None, 0),
+        },
+        None => None,
+    };
+    let read = font.map_or(0, <[u8]>::len);
+    let private = private(font.unwrap_or(top));
+    if private > MAX_DICT {
+        return (None, read as u32);
+    }
+    (cff.subfont(fd, &[]).ok(), (read + private) as u32)
+}
+
+/// `CFF ` の表の字形を量り、結果と読んだ字節を返す。字節には辞書の長さと準備の分も入る。
 fn measure_table(
     table: &[u8],
     units: u16,
     glyph: u16,
     limit: u32,
     stopped: &dyn Fn() -> bool,
-    subfont: impl FnOnce(u16, &CffFontRef<'_>) -> Option<Subfont>,
+    subfont: impl FnOnce(u16, &[u8], &CffFontRef<'_>) -> (Option<Subfont>, u32),
 ) -> (Measured, u32) {
-    let unreadable = (Measured::Unreadable, 0);
-    let small_top_dict = read_fonts::tables::cff::Cff::read(table.into())
+    let top = read_fonts::tables::cff::Cff::read(table.into())
         .ok()
-        .and_then(|cff| cff.top_dicts().get(0).map(|d| d.len() <= MAX_TOP_DICT));
-    if small_top_dict != Some(true) {
-        return unreadable;
-    }
+        .and_then(|cff| cff.top_dicts().get(0))
+        .filter(|top| top.len() <= MAX_DICT);
+    let Some(top) = top else {
+        return (Measured::Unreadable, PREPARE);
+    };
+    let mut prepared = PREPARE + top.len() as u32;
     let gid = GlyphId::new(u32::from(glyph));
     let Ok(cff) = CffFontRef::new_cff(table, 0, Some(i32::from(units))) else {
-        return unreadable;
+        return (Measured::Unreadable, prepared);
     };
-    let Some(subfont) = cff.subfont_index(gid).and_then(|fd| subfont(fd, &cff)) else {
-        return unreadable;
+    let Some(fd) = cff.subfont_index(gid) else {
+        return (Measured::Unreadable, prepared);
+    };
+    let (subfont, read) = subfont(fd, top, &cff);
+    prepared += read;
+    let Some(subfont) = subfont else {
+        return (Measured::Unreadable, prepared);
     };
     let local = match subfont.subrs_offset() as usize {
         0 => Some(Index::Empty),
@@ -209,17 +283,18 @@ fn measure_table(
     };
     let charstrings = cff.charstrings().clone();
     let (Some(local), Some(charstring)) = (local, charstrings.get(glyph.into())) else {
-        return unreadable;
+        return (Measured::Unreadable, prepared);
     };
     let context = Counting {
         inner: (table, &charstrings, cff.global_subrs(), &local),
-        used: Cell::new(0),
+        glyphs: charstrings.count() as usize,
+        used: Cell::new(prepared.min(limit)),
         limit,
-        over: Cell::new(false),
+        over: Cell::new(prepared > limit),
         halted: Cell::new(false),
         stopped,
     };
-    if context.charge(charstring.len()).is_err() {
+    if context.over.get() || context.charge(charstring.len()).is_err() {
         let found = if context.halted.get() {
             Measured::Stopped
         } else {
@@ -311,8 +386,8 @@ mod tests {
     }
 
     fn measure(table: &[u8], glyph: u16, limit: u32) -> (Measured, u32) {
-        measure_table(table, 1000, glyph, limit, &never, |fd, cff| {
-            cff.subfont(fd, &[]).ok()
+        measure_table(table, 1000, glyph, limit, &never, |fd, top, cff| {
+            read_subfont(table, top, fd, cff)
         })
     }
 
@@ -399,11 +474,13 @@ mod tests {
         // 数だけを並べて stack を空ける部分手続き（hstem）を、何度も呼ぶ。
         let subr = [vec![139; 40], vec![1, 11]].concat();
         let glyph = [call(0).repeat(2000), vec![14]].concat();
-        let table = table(&[glyph], &[subr]);
+        let table = table(&[glyph], std::slice::from_ref(&subr));
         assert_eq!(measure(&table, 0, MAX_GLYPH_BYTES).0, Measured::TooMuch);
         let (found, used) = measure(&table, 0, 200_000);
         assert_eq!(found, Measured::Empty);
-        assert_eq!(used, 2000 * 42 + 4001);
+        // 準備と辞書の分は、`endchar` だけの同じ形の表で量る（本体の 1 字節を引く）。
+        let other = measure(&self::table(&[vec![14]], &[subr]), 0, 200_000).1 - 1;
+        assert_eq!(used, other + 2000 * 42 + 4001);
     }
 
     /// `CFF ` の表だけを持つ sfnt。
@@ -446,8 +523,8 @@ mod tests {
     fn stopping_and_broken_tables_are_answered() {
         let table = table(&[[call(0).to_vec(), vec![14]].concat()], &[vec![11]]);
         let stop = || true;
-        let got = measure_table(&table, 1000, 0, MAX_GLYPH_BYTES, &stop, |fd, cff| {
-            cff.subfont(fd, &[]).ok()
+        let got = measure_table(&table, 1000, 0, MAX_GLYPH_BYTES, &stop, |fd, top, cff| {
+            read_subfont(&table, top, fd, cff)
         });
         assert_eq!(got.0, Measured::Stopped);
         assert_eq!(measure(&table, 1, MAX_GLYPH_BYTES).0, Measured::Unreadable);
@@ -457,5 +534,88 @@ mod tests {
             meter.measure(id(0), b"xx", 0, 1000, 0, &never),
             Measured::Unreadable
         );
+    }
+
+    /// Private DICT が `private` 字節の表。`fds` が 0 でなければ CID の形にし、どの FD も同じ範囲を指す。
+    fn table_with(glyphs: &[Vec<u8>], private: usize, fds: usize) -> Vec<u8> {
+        let header = [1, 0, 4, 4];
+        let name = index(&[b"t".to_vec()]);
+        let empty = index(&[]);
+        let count = glyphs.len();
+        let glyphs = index(glyphs);
+        let dict = [0x8b, 20].repeat(private / 2);
+        let range = |at: usize| [number(dict.len()), number(at), vec![18]].concat();
+        let top = |charstrings: usize, select: usize, array: usize, at: usize| {
+            let mut top = [number(charstrings), vec![17]].concat();
+            if fds == 0 {
+                top.extend(range(at));
+            } else {
+                let ros = [number(0), number(0), number(0), vec![12, 30]].concat();
+                let rest = [number(array), vec![12, 36], number(select), vec![12, 37]].concat();
+                top = [ros, top, rest].concat();
+            }
+            index(&[top])
+        };
+        let charstrings = header.len() + name.len() + top(0, 0, 0, 0).len() + 2 * empty.len();
+        let select = charstrings + glyphs.len();
+        let selected: Vec<u8> = (0..count).map(|g| (g % fds.max(1)) as u8).collect();
+        let selected = [vec![0], selected].concat();
+        let array = select + selected.len();
+        let font_dicts = |at: usize| index(&vec![range(at); fds]);
+        let at = array + if fds == 0 { 0 } else { font_dicts(0).len() };
+        let mut table = [
+            header.to_vec(),
+            name,
+            top(charstrings, select, array, at),
+            empty.clone(),
+            empty,
+            glyphs,
+        ]
+        .concat();
+        if fds > 0 {
+            table.extend(selected);
+            table.extend(font_dicts(at));
+        } else {
+            table.resize(at, 0);
+        }
+        table.extend(dict);
+        table
+    }
+
+    #[test]
+    fn a_long_private_dict_is_not_read() {
+        for fds in [0, 3] {
+            let glyphs = vec![vec![14]; 4];
+            let found = |private| measure(&table_with(&glyphs, private, fds), 1, 65_536).0;
+            assert_eq!(found(4_096), Measured::Empty, "{fds}");
+            assert_eq!(found(4_098), Measured::Unreadable, "{fds}");
+        }
+    }
+
+    /// 辞書の長さと字形ごとの準備は、量れない字形でも章の合計に入る。
+    #[test]
+    fn dictionaries_and_preparation_count_toward_the_chapter() {
+        let glyphs = vec![vec![14]; 4];
+        for fds in [0, 3] {
+            let font = sfnt(&table_with(&glyphs, 4_000, fds));
+            let mut meter = CffMeter::default();
+            meter.measure(id(0), &font, 0, 1000, 1, &never);
+            assert!(meter.used >= 4_000 + PREPARE, "{fds} {}", meter.used);
+        }
+        let mut meter = CffMeter::default();
+        meter.measure(id(0), &sfnt(&[1, 0, 4, 4]), 0, 1000, 1, &never);
+        assert!(meter.used >= PREPARE, "{}", meter.used);
+    }
+
+    /// seac は文字集合の表を引くので、字形の数も数える。
+    #[test]
+    fn a_seac_glyph_counts_the_glyphs_of_the_font() {
+        let code = 139 + 65;
+        let mut glyphs = vec![vec![139, 139, code, code, 14]; 300];
+        // 部品の字形（'A'）は描く物が無い。
+        glyphs[34] = vec![14];
+        let table = table_with(&glyphs, 0, 0);
+        assert_eq!(measure(&table, 1, 65_536).0, Measured::Empty);
+        assert_eq!(measure(&table, 1, 250).0, Measured::TooMuch);
     }
 }
