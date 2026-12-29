@@ -41,7 +41,6 @@ pub(super) struct WordRun {
 #[cfg_attr(test, derive(Debug))]
 pub(super) struct LazyWord {
     lang: WordLang,
-    dictionaries: Arc<Dictionaries>,
     limits: (usize, usize, usize),
     hyphen: Arc<Glyph>,
     /// 並びの本文の字と、その頭の章の本文の中の番号。
@@ -52,7 +51,11 @@ pub(super) struct LazyWord {
 
 /// 辞書で引いた語の切れ目の覚え。同じ語が何度も出る本で、引き直さない。
 #[derive(Default)]
-pub(super) struct PointCache(Mutex<Remembered>);
+pub(super) struct PointCache {
+    /// 語を引く辞書。呼び出しの間は変わらない。
+    dictionaries: Arc<Dictionaries>,
+    remembered: Mutex<Remembered>,
+}
 
 /// 覚えは項目の欄ではないので、項目の列を比べる出力には中身を出さない（表の順も定まらない）。
 #[cfg(test)]
@@ -77,24 +80,34 @@ const MAX_REMEMBERED_WORDS: usize = 4096;
 const MAX_REMEMBERED_CHARS: usize = 64;
 
 impl PointCache {
+    /// `dictionaries` を引く覚え。
+    pub(super) fn new(dictionaries: Arc<Dictionaries>) -> Self {
+        Self {
+            dictionaries,
+            remembered: Mutex::default(),
+        }
+    }
+
     /// [`word_points`] の結果。
     pub(super) fn get(
         &self,
         chars: &[char],
         lang: WordLang,
-        dictionaries: &Dictionaries,
         limits: (usize, usize, usize),
     ) -> Arc<[usize]> {
         if chars.len() > MAX_REMEMBERED_CHARS {
-            return word_points(chars, Some(lang), dictionaries, limits).into();
+            return word_points(chars, Some(lang), &self.dictionaries, limits).into();
         }
-        // 覚えは 1 回の呼び出しの中だけなので、辞書は言語で決まる。
         let key = (lang, limits);
-        let mut remembered = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut remembered = self
+            .remembered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(points) = remembered.words.get(&key).and_then(|w| w.get(chars)) {
             return Arc::clone(points);
         }
-        let points: Arc<[usize]> = word_points(chars, Some(lang), dictionaries, limits).into();
+        let points: Arc<[usize]> =
+            word_points(chars, Some(lang), &self.dictionaries, limits).into();
         if remembered.count < MAX_REMEMBERED_WORDS {
             remembered.count += 1;
             remembered
@@ -172,7 +185,7 @@ impl LazyWord {
             chars.extend_from_slice(text);
         }
         self.cache
-            .get(chars, self.lang, &self.dictionaries, self.limits)
+            .get(chars, self.lang, self.limits)
             .iter()
             .filter_map(|point| heads.binary_search(point).ok().filter(|&k| k > 0))
             // 字のまとまりの途中では分けない。
@@ -257,7 +270,6 @@ pub(super) fn mark(
     let hyphen = shaper.hyphen(&run.style, size, true)?;
     let word = Arc::new(LazyWord {
         lang,
-        dictionaries: Arc::clone(shaper.dictionaries()),
         limits: run.style.shape.hyphenate_limit_chars,
         hyphen,
         chars: run.chars.clone(),
@@ -570,7 +582,6 @@ fn split_word(
                     lead: 0,
                     range: 0..0,
                     lang: WordLang::UNKNOWN,
-                    dictionaries: Arc::default(),
                     limits: (0, 0, 0),
                     points: std::sync::OnceLock::from(points),
                     cache: Arc::clone(cx.shaper.point_cache()),

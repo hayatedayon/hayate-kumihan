@@ -54,12 +54,52 @@ impl DisplayChars {
 fn may_combine(text: &str) -> bool {
     let bytes = text.as_bytes();
     // 先頭のバイトだけで、まとまりを作る字が無いと分かる字は、字にほどかずに読み飛ばす。
-    bytes.iter().enumerate().any(|(at, &byte)| {
-        !PLAIN_LEAD[usize::from(byte)]
-            // U+3040〜307F と U+30C0〜30FF（仮名の大半）
-            && !(byte == 0xe3 && matches!(bytes.get(at + 1), Some(0x81 | 0x83)))
+    let mut at = 0;
+    while let Some(&lead) = bytes.get(at) {
+        if !PLAIN_LEAD[usize::from(lead)]
+            && !plain_by_more_bytes(lead, &bytes[at + 1..])
             && text[at..].chars().next().is_some_and(combines)
-    })
+        {
+            return true;
+        }
+        // 次の字の頭へ進む。
+        at += match lead {
+            0x00..=0xbf => 1,
+            0xc0..=0xdf => 2,
+            0xe0..=0xef => 3,
+            _ => 4,
+        };
+    }
+    false
+}
+
+/// 先頭のバイト `lead` と続きのバイト `rest` だけで、[`combines`] が偽と分かる字か。本文によく
+/// 出る字を、字にほどかずに読み飛ばす。
+fn plain_by_more_bytes(lead: u8, rest: &[u8]) -> bool {
+    let (Some(&second), third) = (rest.first(), rest.get(1).copied()) else {
+        return false;
+    };
+    match lead {
+        // ヘブライの字母 U+05D0〜05EA
+        0xd7 => (0x90..=0xaa).contains(&second),
+        // アラビアの字母 U+0621〜064A と U+0671〜06D3
+        0xd8 => second >= 0xa1,
+        0xd9 => second <= 0x8a || second >= 0xb1,
+        0xda => true,
+        0xdb => second <= 0x93,
+        0xe3 => match second {
+            // U+3040〜307F と U+30C0〜30FF（仮名の大半）
+            0x81 | 0x83 => true,
+            // U+3000〜303F の句読点と括弧（声調の記号 U+302A〜302F は外に出る）
+            0x80 => third.is_some_and(|b| !(0xaa..=0xaf).contains(&b)),
+            // U+3080〜30BF（濁点などの結合記号 U+3099・309A は外に出る）
+            0x82 => third.is_some_and(|b| !matches!(b, 0x99 | 0x9a)),
+            _ => false,
+        },
+        // 全角の英数字と記号 U+FF00〜FF7F
+        0xef => matches!(second, 0xbc | 0xbd),
+        _ => false,
+    }
 }
 
 /// このバイトで始まる UTF-8 の字には、[`combines`] が真になる字が無い（続きのバイトも含む）。
@@ -241,6 +281,20 @@ mod tests {
             let lead = c.encode_utf8(&mut [0; 4]).as_bytes()[0];
             assert!(
                 !PLAIN_LEAD[usize::from(lead)] || !combines(c),
+                "U+{:04X}",
+                u32::from(c)
+            );
+        }
+    }
+
+    /// 後ろのバイトで読み飛ばす字も、どれもまとまりを作らない。
+    #[test]
+    fn a_character_skipped_by_later_bytes_does_not_join() {
+        for c in (0x80..=0x10ffff).filter_map(char::from_u32) {
+            let mut bytes = [0; 4];
+            let bytes = c.encode_utf8(&mut bytes).as_bytes();
+            assert!(
+                !plain_by_more_bytes(bytes[0], &bytes[1..]) || !combines(c),
                 "U+{:04X}",
                 u32::from(c)
             );

@@ -235,6 +235,9 @@ impl<'a> Shaper<'a> {
     pub(super) fn with_run_shared(mut self, shared: &'a super::RunShared) -> Self {
         self.shared = Some(shared);
         self.dictionaries = std::sync::Arc::clone(&shared.dictionaries);
+        self.point_cache = std::sync::Arc::new(super::word_runs::PointCache::new(
+            std::sync::Arc::clone(&shared.dictionaries),
+        ));
         self
     }
 

@@ -938,6 +938,7 @@ impl Item {
     /// 行頭禁則の表で調べる、項目の先頭の字。語（`Sideways`）の両端の引用符や空白は、語の字に
     /// 付いているので調べない（ドイツ語の `„Hallo“` は、閉じに `“` を使う）。表が働くのは、
     /// 和文の字の間の、1 字だけの引用符である。
+    #[inline]
     fn kinsoku_head_char(&self) -> Option<char> {
         if matches!(self, Item::Math { extra, .. } if extra.continues) || self.ignores_kinsoku() {
             return None;
@@ -946,6 +947,7 @@ impl Item {
             .filter(|&c| !(matches!(self, Item::Sideways(..)) && is_word_joiner(c)))
     }
     /// 行末禁則の表で調べる、項目の末尾の字（`kinsoku_head_char` と同じ扱い）。
+    #[inline]
     fn kinsoku_tail_char(&self) -> Option<char> {
         if self.ignores_kinsoku() {
             return None;
@@ -1007,7 +1009,6 @@ struct WordSplit {
     /// 字形の位置は整形の後で本文の位置に直るので、切れ目は頭の字形からの数で当てる。
     lead: u32,
     lang: hyphenate::WordLang,
-    dictionaries: Arc<hyphenate::Dictionaries>,
     limits: (usize, usize, usize),
     points: std::sync::OnceLock<Vec<usize>>,
     cache: Arc<word_runs::PointCache>,
@@ -1026,7 +1027,7 @@ impl WordSplit {
             };
             let mut next = 1;
             self.cache
-                .get(chars, self.lang, &self.dictionaries, self.limits)
+                .get(chars, self.lang, self.limits)
                 .iter()
                 .copied()
                 .filter_map(|p| {
@@ -4604,7 +4605,6 @@ fn push_word(
             lead: u32::try_from(lead).ok()?,
             range,
             lang,
-            dictionaries: Arc::clone(shaper.dictionaries()),
             limits: style.shape.hyphenate_limit_chars,
             points: std::sync::OnceLock::new(),
             cache: Arc::clone(shaper.point_cache()),
@@ -15706,19 +15706,26 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32
                 } else {
                     0
                 };
+                // この項目より前で、最後の見える項目。
+                let mut seen = line.items[..line.items.len().min(marker + 1)]
+                    .iter()
+                    .rev()
+                    .find(|item| !item.is_unseen());
                 for i in marker + 1..line.items.len() {
-                    let prev_open = tail_char(&line.items[..i]).is_some_and(end_prohibited);
+                    let previous = seen;
+                    if !line.items[i].is_unseen() {
+                        seen = Some(&line.items[i]);
+                    }
+                    let prev_open = previous
+                        .and_then(Item::kinsoku_tail_char)
+                        .is_some_and(end_prohibited);
                     let this_head = line.items[i]
                         .kinsoku_head_char()
                         .map(head_prohibited)
                         .unwrap_or(false);
                     // 行の頭の見えない字の後ろは、行の頭と同じで空けない。
                     let indent = matches!(line.items[i], Item::Indent(_))
-                        || line.items[..i]
-                            .iter()
-                            .rev()
-                            .find(|item| !item.is_unseen())
-                            .is_none_or(|item| matches!(item, Item::Indent(_)));
+                        || previous.is_none_or(|item| matches!(item, Item::Indent(_)));
                     // 分ける位置の印と行末のハイフンは、前の字に付ける。印の後ろの語の続きにも
                     // 空けない（印で区切れるので、そこの字には `joined` が付いていない）。
                     let hyphen = matches!(line.items[i], Item::Hyphen { .. })
@@ -26658,7 +26665,6 @@ mod glyph_tests {
                 lead: 0,
                 range: 0..11,
                 lang: hyphenate::WordLang::ENGLISH,
-                dictionaries: Default::default(),
                 limits: (5, 2, 3),
                 points: std::sync::OnceLock::new(),
                 cache: Default::default(),

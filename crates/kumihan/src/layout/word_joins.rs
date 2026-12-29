@@ -135,16 +135,20 @@ pub(super) fn join_across_items(items: &mut [Item], vertical: bool) {
 
 /// 縦中横の数字と `/` の間では折り返さない（日付や分数）。
 fn join_slash_digits(items: &mut [Item]) {
-    for i in 1..items.len() {
-        let joins = match (&items[i - 1], &items[i]) {
-            (Item::Tcy { .. }, Item::Glyph(g)) => g.ch == '/',
-            (Item::Glyph(g), Item::Tcy { glyphs, .. }) => {
-                g.ch == '/' && glyphs.first().is_some_and(|d| d.ch.is_numeric())
-            }
-            _ => false,
+    // 縦中横はまれなので、その項目の前後だけを調べる。
+    for i in 0..items.len() {
+        let Item::Tcy { glyphs, .. } = &items[i] else {
+            continue;
         };
-        if joins {
-            if let Some(g) = items[i].first_glyph_mut() {
+        let slash = |item: Option<&Item>| matches!(item, Some(Item::Glyph(g)) if g.ch == '/');
+        let before =
+            i > 0 && glyphs.first().is_some_and(|d| d.ch.is_numeric()) && slash(items.get(i - 1));
+        let after = slash(items.get(i + 1));
+        for at in [before.then_some(i), after.then_some(i + 1)]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(g) = items[at].first_glyph_mut() {
                 g.joined = true;
             }
         }
@@ -167,16 +171,15 @@ fn join_chain(chain: &mut [Item], vertical: bool) {
         // 欧文の語。縦書きでは、横倒しにする字の並びを語にする（立てる字は 1 字ずつ折れる）。
         let word = |c: char| is_word_letter(c) || is_word_joiner(c);
         // URL などは `/` の後の字の前で折り返せる。
-        let after_slash = super::breaks_after_slash(a.ch, b.ch);
-        let latin = !after_slash
-            && (!vertical || (a.rotated_in_vertical() && b.rotated_in_vertical()))
+        let latin = (!vertical || (a.rotated_in_vertical() && b.rotated_in_vertical()))
             && word(a.ch)
             && word(b.ch)
             // 引用符どうしは字ごと。改行できない空白の前後では、要素が無くても折れない。
             && !(is_word_joiner(a.ch)
                 && is_word_joiner(b.ch)
                 && !a.ch.is_whitespace()
-                && !b.ch.is_whitespace());
+                && !b.ch.is_whitespace())
+            && !super::breaks_after_slash(a.ch, b.ch);
         // 分かち書きする文字。2 つの字の範囲の間に、UAX #14 の切れ目が無いこと。
         let spaced = !a.annotation
             && !b.annotation
