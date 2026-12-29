@@ -1,7 +1,7 @@
 //! 画像の復号と、復号した画素の合計の上限（章ごと・組版 1 回ごと）。
 
 use super::svg::{open_svg, Refused, SvgBookImages, SvgFontDb, SvgPicture};
-use crate::display::{DecodedImage, ImageHandle, ImageId};
+use crate::display::{DecodedImage, ImageHandle, ImageId, PixelFormat};
 use std::sync::Arc;
 
 use image::metadata::Orientation;
@@ -133,8 +133,8 @@ fn narrow_of(
     }))
 }
 
-/// [`decode_narrow`] の絵を読んだ形のまま `width` × `height` へ縮めてから RGBA にする。
-/// 全部の大きさの RGBA を作らない。画素は、全部を RGBA にしてから縮めた物と同じ。
+/// [`decode_narrow`] の絵を読んだ形のまま `width` × `height` へ縮める。灰は灰のまま、色は
+/// RGBA にする。全部の大きさの RGBA を作らない。画素は、全部を RGBA にしてから縮めた物と同じ。
 pub(crate) fn decode_shrunk(
     bytes: &[u8],
     orientation: Orientation,
@@ -145,18 +145,16 @@ pub(crate) fn decode_shrunk(
         Ok(narrow) => narrow,
         Err(error) => return Some(Err(error)),
     };
+    if narrow.channels == 1 {
+        let small = shrink_gray(&narrow.data, (narrow.width, narrow.height), (width, height));
+        return Some(
+            small.and_then(|small| DecodedImage::new_gray(width, height, small).map(Arc::new)),
+        );
+    }
     // 縮める計算は RGBA の絵と同じにする（画素も手間も変えない）ので、読んだ形を RGBA に
     // 見せて渡す。
-    let small = if narrow.channels == 1 {
-        shrink(
-            &Widened(&narrow, |[l]: [u8; 1]| [l, l, l, 255]),
-            width,
-            height,
-        )
-    } else {
-        let rgba = |[r, g, b]: [u8; 3]| [r, g, b, 255];
-        shrink(&Widened(&narrow, rgba), width, height)
-    };
+    let rgba = |[r, g, b]: [u8; 3]| [r, g, b, 255];
+    let small = shrink(&Widened(&narrow, rgba), width, height);
     Some(DecodedImage::new(width, height, small).map(Arc::new))
 }
 
@@ -178,6 +176,18 @@ impl<const N: usize, F: Fn([u8; N]) -> [u8; 4]> image::GenericImageView for Wide
     }
 }
 
+/// 灰の画素を縮める。色ごとの平均は色ごとに独立なので、RGBA で縮めた物の 1 色と同じになる。
+pub(crate) fn shrink_gray(
+    from: &[u8],
+    (from_width, from_height): (u32, u32),
+    (width, height): (u32, u32),
+) -> crate::Result<Vec<u8>> {
+    let view =
+        image::ImageBuffer::<image::Luma<u8>, &[u8]>::from_raw(from_width, from_height, from)
+            .ok_or_else(|| crate::Error::new(crate::ErrorKind::Corrupt, "the pixels do not fit"))?;
+    Ok(image::imageops::thumbnail(&view, width, height).into_raw())
+}
+
 fn shrink<I>(view: &I, width: u32, height: u32) -> Vec<u8>
 where
     I: image::GenericImageView<Pixel = image::Rgba<u8>>,
@@ -186,7 +196,7 @@ where
 }
 
 /// [`decode_narrow`] の絵を、`max` に収まるまで半分にする（少なくとも 1 回）。1 回目を読んだ形
-/// から作るので、全部の大きさの RGBA を作らない。画素は [`DecodedImage::halved`] を重ねた物と同じ。
+/// から作るので、全部の大きさの画素を広げない。画素は [`DecodedImage::halved`] を重ねた物と同じ。
 pub(crate) fn decode_halved(
     bytes: &[u8],
     orientation: Orientation,
@@ -198,25 +208,29 @@ pub(crate) fn decode_halved(
         Err(error) => return Some(Err(error)),
     };
     let (w, h) = (narrow.width as usize, narrow.height as usize);
-    let rgba = if narrow.channels == 1 {
-        halve::<1>(&narrow.data, w, h, |[l]| [l, l, l, 255])
+    let (width, height) = (w.div_ceil(2) as u32, h.div_ceil(2) as u32);
+    let made = if narrow.channels == 1 {
+        let gray = halve(&narrow.data, w, h, |pixel: [u8; 1]| pixel);
+        drop(narrow);
+        DecodedImage::new_gray(width, height, gray)
     } else {
-        halve::<3>(&narrow.data, w, h, |[r, g, b]| [r, g, b, 255])
-    };
-    drop(narrow);
-    let made = DecodedImage::new(w.div_ceil(2) as u32, h.div_ceil(2) as u32, rgba).map(Arc::new);
+        let rgba = halve(&narrow.data, w, h, |[r, g, b]: [u8; 3]| [r, g, b, 255]);
+        drop(narrow);
+        DecodedImage::new(width, height, rgba)
+    }
+    .map(Arc::new);
     Some(made.and_then(|pixels| crate::display::halved_until(pixels, max)))
 }
 
 /// 2 × 2 の画素の平均で縦横を半分にする（端の数が奇数なら切り上げ）。1 画素 `N` バイトの
-/// `width` × `height` の絵を読み、RGBA を作る。
-pub(crate) fn halve<const N: usize>(
+/// `width` × `height` の絵を読み、1 画素 `M` バイトの絵を作る。
+pub(crate) fn halve<const N: usize, const M: usize>(
     from: &[u8],
     width: usize,
     height: usize,
-    to_rgba: impl Fn([u8; N]) -> [u8; 4],
+    convert: impl Fn([u8; N]) -> [u8; M],
 ) -> Vec<u8> {
-    let mut rgba = Vec::with_capacity(width.div_ceil(2) * height.div_ceil(2) * 4);
+    let mut made = Vec::with_capacity(width.div_ceil(2) * height.div_ceil(2) * M);
     let row = |y: usize| &from[y * width * N..(y + 1) * width * N];
     for y in (0..height).step_by(2) {
         let (upper, lower) = (row(y), row((y + 1).min(height - 1)));
@@ -229,10 +243,10 @@ pub(crate) fn halve<const N: usize>(
                     + u16::from(lower[b + c]);
                 ((sum + 2) / 4) as u8
             });
-            rgba.extend_from_slice(&to_rgba(pixel));
+            made.extend_from_slice(&convert(pixel));
         }
     }
-    rgba
+    made
 }
 
 /// ラスター画像を読む器に、1 枚の上限（辺と、復号が確保する量）を付ける。
@@ -288,6 +302,15 @@ pub(crate) fn raster_size(
     bytes: &[u8],
     from_image: bool,
 ) -> crate::Result<(u32, u32, Orientation)> {
+    let (width, height, orientation, _) = raster_header(bytes, from_image)?;
+    Ok((width, height, orientation))
+}
+
+/// [`raster_size`] と、[`decode_raster`] が作る画素の形。
+pub(crate) fn raster_header(
+    bytes: &[u8],
+    from_image: bool,
+) -> crate::Result<(u32, u32, Orientation, PixelFormat)> {
     use image::metadata::Orientation;
     use image::ImageDecoder as _;
     let decoder = raster_reader(bytes)?
@@ -316,7 +339,17 @@ pub(crate) fn raster_size(
     } else {
         (width, height)
     };
-    Ok((width, height, orientation))
+    let format = if is_gray(decoder.color_type()) {
+        PixelFormat::Gray8
+    } else {
+        PixelFormat::Rgba8Premultiplied
+    };
+    Ok((width, height, orientation, format))
+}
+
+/// 透明の無い灰の絵。1 画素 1 バイトで持つ。
+fn is_gray(color: image::ColorType) -> bool {
+    matches!(color, image::ColorType::L8 | image::ColorType::L16)
 }
 
 /// ファイルの向きの情報（EXIF）。大きさを読む道と画素にする道は、どちらもこれで読む。
@@ -389,7 +422,7 @@ fn may_hold_orientation(bytes: &[u8]) -> bool {
     false
 }
 
-/// ラスター画像を、描画器が描く形（乗算済みの RGBA）の画素にする。
+/// ラスター画像を、描画器が描く形（透明の無い灰は灰、ほかは乗算済みの RGBA）の画素にする。
 pub(crate) fn decode_raster(
     bytes: &[u8],
     orientation: Orientation,
@@ -399,9 +432,15 @@ pub(crate) fn decode_raster(
     if orientation == Orientation::NoTransforms && is_opaque(decoder.color_type()) {
         return decode_opaque(decoder);
     }
+    let gray = is_gray(decoder.color_type());
     let mut img =
         image::DynamicImage::from_decoder(decoder).map_err(|error| raster_error(&error))?;
     img.apply_orientation(orientation);
+    if gray {
+        let img = img.into_luma8();
+        let (width, height) = img.dimensions();
+        return DecodedImage::new_gray(width, height, img.into_raw()).map(Arc::new);
+    }
     let img = img.into_rgba8();
     let (width, height) = img.dimensions();
     DecodedImage::new(width, height, premultiply(img.into_raw())).map(Arc::new)
@@ -418,23 +457,25 @@ fn opaque_decoder(bytes: &[u8], orientation: Orientation) -> Option<impl image::
     is_opaque(decoder.color_type()).then_some(decoder)
 }
 
-/// RGBA の置き場を 1 つだけ取り、その後ろの端にファイルの画素を読んで、前から RGBA に広げる。
-/// 読んだ画素と RGBA の 2 枚を同時に持たない。
+/// 灰は置き場にそのまま読む。色は RGBA の置き場を 1 つだけ取り、その後ろの端にファイルの画素を
+/// 読んで、前から RGBA に広げる。読んだ画素と RGBA の 2 枚を同時に持たない。
 fn decode_opaque(decoder: impl image::ImageDecoder) -> crate::Result<Arc<DecodedImage>> {
     let (width, height) = decoder.dimensions();
-    let gray = decoder.color_type() == image::ColorType::L8;
     let read = decoder.total_bytes() as usize;
+    if decoder.color_type() == image::ColorType::L8 {
+        let mut gray = vec![0u8; read];
+        decoder
+            .read_image(&mut gray)
+            .map_err(|error| raster_error(&error))?;
+        return DecodedImage::new_gray(width, height, gray).map(Arc::new);
+    }
     let pixels = (width as usize) * (height as usize);
     let mut rgba = vec![0u8; pixels * 4];
     let from = rgba.len() - read;
     decoder
         .read_image(&mut rgba[from..])
         .map_err(|error| raster_error(&error))?;
-    if gray {
-        widen::<1>(&mut rgba, |[l]| [l, l, l, 255]);
-    } else {
-        widen::<3>(&mut rgba, |[r, g, b]| [r, g, b, 255]);
-    }
+    widen::<3>(&mut rgba, |[r, g, b]| [r, g, b, 255]);
     DecodedImage::new(width, height, rgba).map(Arc::new)
 }
 
@@ -508,6 +549,7 @@ fn premultiply(mut rgba: Vec<u8>) -> Vec<u8> {
 mod tests {
     use super::super::svg::svg_has_text;
     use super::*;
+    use crate::display::PixelFormat;
 
     /// 全部を読んでから RGBA に直す道の画素。
     fn whole(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
@@ -567,7 +609,7 @@ mod tests {
                     (w, h),
                     "{at} {width}x{height}"
                 );
-                assert_eq!(decoded.data, pixels, "{at} {width}x{height}");
+                assert_eq!(decoded.to_rgba(), pixels, "{at} {width}x{height}");
             }
         }
     }
@@ -619,7 +661,7 @@ mod tests {
         ) {
             (Ok(ours), Ok((width, height, pixels))) => {
                 assert_eq!((ours.width, ours.height), (width, height), "{name}");
-                assert!(ours.data == pixels, "{name}");
+                assert!(*ours.to_rgba() == *pixels, "{name}");
             }
             (Err(ours), Err(theirs)) => assert_eq!(ours.kind(), theirs.kind(), "{name}"),
             (ours, theirs) => panic!("{name}: {} {}", ours.is_ok(), theirs.is_ok()),
@@ -636,8 +678,7 @@ mod tests {
             let handle = ImageHandle::from_encoded(bytes.to_vec()).expect(name);
             let whole = handle.decode().expect(name);
             assert_eq!((whole.width, whole.height), (width, height), "{name}");
-            let copy = DecodedImage::new(whole.width, whole.height, whole.data.clone());
-            let held = ImageHandle::from_decoded(copy.expect("pixels"));
+            let held = ImageHandle::from_decoded(copy_of(&whole));
             for max in [(1, 1), (5, 4), (width, height)] {
                 let scaled = handle.decode_scaled(max.0, max.1).expect(name);
                 let expected = held.decode_scaled(max.0, max.1).expect(name);
@@ -736,8 +777,7 @@ mod tests {
             for (at, bytes) in samples(width, height).into_iter().enumerate() {
                 let handle = ImageHandle::from_encoded(bytes).expect("handle");
                 let whole = handle.decode().expect("decoded");
-                let copy = DecodedImage::new(whole.width, whole.height, whole.data.clone());
-                let held = ImageHandle::from_decoded(copy.expect("pixels"));
+                let held = ImageHandle::from_decoded(copy_of(&whole));
                 for max in [(1, 1), (2, 3), (4, 4), (8, 9), (16, 100), (width, height)] {
                     assert_eq!(
                         handle.decode_scaled(max.0, max.1).expect("scaled").data,
@@ -776,6 +816,229 @@ mod tests {
                     .expect("made")
             };
             assert_eq!(thumb(narrow), thumb(&wide));
+        }
+    }
+
+    fn copy_of(pixels: &DecodedImage) -> DecodedImage {
+        let data = pixels.data.clone();
+        match pixels.format {
+            PixelFormat::Gray8 => DecodedImage::new_gray(pixels.width, pixels.height, data),
+            PixelFormat::Rgba8Premultiplied => DecodedImage::new(pixels.width, pixels.height, data),
+        }
+        .expect("pixels")
+    }
+
+    fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&crc.sum().to_be_bytes());
+    }
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        zlib.write_all(data).expect("rows");
+        zlib.finish().expect("zlib")
+    }
+
+    /// 灰の PNG。`depth` は 1 画素のビット数（8 まで）、`extra` は画素の前に置く区切り。
+    fn gray_png(
+        (width, height): (u32, u32),
+        depth: u8,
+        interlaced: bool,
+        extra: &[(&[u8; 4], Vec<u8>)],
+    ) -> Vec<u8> {
+        // Adam7 の各回の、始まりと間隔（x, y, dx, dy）。
+        const PASSES: [(u32, u32, u32, u32); 7] = [
+            (0, 0, 8, 8),
+            (4, 0, 8, 8),
+            (0, 4, 4, 8),
+            (2, 0, 4, 4),
+            (0, 2, 2, 4),
+            (1, 0, 2, 2),
+            (0, 1, 1, 2),
+        ];
+        let passes: &[_] = if interlaced { &PASSES } else { &[(0, 0, 1, 1)] };
+        let mut rows = Vec::new();
+        for &(left, top, dx, dy) in passes {
+            if left >= width {
+                continue;
+            }
+            for y in (top..height).step_by(dy as usize) {
+                rows.push(0);
+                let (mut byte, mut filled) = (0u8, 0u8);
+                for x in (left..width).step_by(dx as usize) {
+                    let value = (x * 37 + y * 91) as u8 >> (8 - depth);
+                    byte |= value << (8 - depth - filled);
+                    filled += depth;
+                    if filled == 8 {
+                        rows.push(byte);
+                        (byte, filled) = (0, 0);
+                    }
+                }
+                if filled > 0 {
+                    rows.push(byte);
+                }
+            }
+        }
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut header = [width.to_be_bytes(), height.to_be_bytes()].concat();
+        header.extend_from_slice(&[depth, 0, 0, 0, u8::from(interlaced)]);
+        png_chunk(&mut out, b"IHDR", &header);
+        for (kind, data) in extra {
+            png_chunk(&mut out, kind, data);
+        }
+        png_chunk(&mut out, b"IDAT", &zlib(&rows));
+        png_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    /// 灰の絵の見本。名前と、ファイルと、向き。
+    fn gray_files() -> Vec<(String, Vec<u8>, Orientation)> {
+        use image::{DynamicImage, ImageEncoder as _, ImageFormat};
+        let small = DynamicImage::ImageLuma8(image::GrayImage::from_fn(19, 11, |x, y| {
+            image::Luma([(x * 13 + y * 7) as u8])
+        }));
+        // 16 bit と 8 bit の、全部の値。
+        let deep = DynamicImage::ImageLuma16(image::ImageBuffer::from_fn(256, 256, |x, y| {
+            image::Luma([(y * 256 + x) as u16])
+        }));
+        let every: Vec<u8> = (0..=255).collect();
+        let mut jpeg_with_profile = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut jpeg_with_profile);
+        encoder.set_icc_profile(vec![7; 128]).expect("profile");
+        encoder
+            .write_image(small.as_bytes(), 19, 11, image::ExtendedColorType::L8)
+            .expect("jpeg");
+        let as_is = Orientation::NoTransforms;
+        let mut files = vec![
+            ("png".into(), file(&small, ImageFormat::Png), as_is),
+            ("jpeg".into(), file(&small, ImageFormat::Jpeg), as_is),
+            ("jpeg with a profile".into(), jpeg_with_profile, as_is),
+            (
+                "progressive jpeg".into(),
+                include_bytes!("../../tests/images/progressive-gray.jpg").to_vec(),
+                as_is,
+            ),
+            ("16 bits".into(), file(&deep, ImageFormat::Png), as_is),
+            ("interlaced".into(), gray_png((19, 11), 8, true, &[]), as_is),
+            (
+                "gamma".into(),
+                gray_png(
+                    (19, 11),
+                    8,
+                    false,
+                    &[(b"gAMA", 100_000u32.to_be_bytes().to_vec())],
+                ),
+                as_is,
+            ),
+            (
+                "srgb".into(),
+                gray_png((19, 11), 8, false, &[(b"sRGB", vec![0])]),
+                as_is,
+            ),
+            (
+                "profile".into(),
+                gray_png(
+                    (19, 11),
+                    8,
+                    false,
+                    &[(b"iCCP", [b"p\0\0".as_slice(), &zlib(&[7; 128])].concat())],
+                ),
+                as_is,
+            ),
+        ];
+        for depth in [1, 2, 4] {
+            files.push((
+                format!("{depth} bits"),
+                gray_png((19, 11), depth, false, &[]),
+                as_is,
+            ));
+        }
+        for turn in 1..=8u8 {
+            // TIFF の見出しと 1 つの項目（向き 0x0112、short）。
+            let exif = vec![
+                b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, turn, 0, 0, 0, 0,
+                0, 0, 0,
+            ];
+            let mut bytes = Vec::new();
+            let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+            encoder.set_exif_metadata(exif).expect("exif");
+            encoder
+                .write_image(&every, 32, 8, image::ExtendedColorType::L8)
+                .expect("png");
+            let orientation = Orientation::from_exif(turn).expect("orientation");
+            files.push((format!("turned {turn}"), bytes, orientation));
+        }
+        files
+    }
+
+    #[test]
+    fn a_gray_image_is_held_as_one_byte_a_pixel_with_the_same_picture() {
+        for (name, bytes, orientation) in gray_files() {
+            assert_eq!(
+                raster_size(&bytes, true).expect(&name).2,
+                orientation,
+                "{name}"
+            );
+            assert_same_as_reference(&bytes, orientation, &name);
+            let handle = ImageHandle::from_encoded(bytes).expect(&name);
+            let whole = handle.decode().expect(&name);
+            assert_eq!(handle.pixel_format(), PixelFormat::Gray8, "{name}");
+            assert_eq!(whole.format(), PixelFormat::Gray8, "{name}");
+            let count = whole.width as usize * whole.height as usize;
+            assert_eq!(whole.data.len(), count, "{name}");
+            // 画素から作った RGBA の絵を縮めた物と、同じ見え方。
+            let rgba = DecodedImage::new(whole.width, whole.height, whole.to_rgba().into_owned());
+            let held = ImageHandle::from_decoded(rgba.expect("pixels"));
+            for max in [(1, 1), (5, 4), (16, 9), (100, 100)] {
+                let scaled = handle.decode_scaled(max.0, max.1).expect(&name);
+                let expected = held.decode_scaled(max.0, max.1).expect(&name);
+                assert!(scaled.format == PixelFormat::Gray8, "scaled {name} {max:?}");
+                assert!(*scaled.to_rgba() == expected.data, "scaled {name} {max:?}");
+                let halved = handle.decode_halved(max.0, max.1).expect(&name);
+                let expected = held.decode_halved(max.0, max.1).expect(&name);
+                assert!(halved.format == PixelFormat::Gray8, "halved {name} {max:?}");
+                assert!(*halved.to_rgba() == expected.data, "halved {name} {max:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_header_tells_the_form_the_pixels_come_in() {
+        let files = SAMPLE_FILES
+            .iter()
+            .map(|(_, bytes)| bytes.to_vec())
+            .chain(samples(5, 3))
+            .chain(gray_files().into_iter().map(|(_, bytes, _)| bytes));
+        for (at, bytes) in files.enumerate() {
+            let handle = ImageHandle::from_encoded(bytes).expect("handle");
+            let pixels = handle.decode().expect("decoded");
+            assert_eq!(handle.pixel_format(), pixels.format(), "{at}");
+        }
+    }
+
+    #[test]
+    fn gray_files_with_a_transparent_colour_or_a_colour_table_stay_rgba() {
+        // BMP の灰は色の表を持つ形で、復号器は色の絵として読む。
+        let gray = image::DynamicImage::ImageLuma8(image::GrayImage::from_fn(19, 11, |x, y| {
+            image::Luma([(x * 13 + y * 7) as u8])
+        }));
+        for (name, bytes) in [
+            (
+                "trns",
+                include_bytes!("../../tests/images/trns-gray.png").to_vec(),
+            ),
+            ("bmp", file(&gray, image::ImageFormat::Bmp)),
+        ] {
+            let handle = ImageHandle::from_encoded(bytes).expect(name);
+            let form = PixelFormat::Rgba8Premultiplied;
+            assert_eq!(handle.pixel_format(), form, "{name}");
+            assert_eq!(handle.decode().expect(name).format(), form, "{name}");
         }
     }
 

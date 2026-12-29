@@ -3979,6 +3979,41 @@ impl DecodedImage {
         })
     }
 
+    /// Opaque gray pixels, one byte each, from 0 (black) to 255 (white). The
+    /// buffer is kept as it is, without a copy. As a mask, the value is taken
+    /// as the luminance.
+    ///
+    /// Fails with [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput)
+    /// when the buffer is not `width * height` bytes long, which includes a
+    /// size too large to count.
+    ///
+    /// ```
+    /// use hayate_kumihan::display::{DecodedImage, PixelFormat};
+    ///
+    /// let image = DecodedImage::new_gray(2, 1, vec![0, 255])?;
+    /// assert_eq!(image.format(), PixelFormat::Gray8);
+    /// assert_eq!(*image.to_rgba(), [0, 0, 0, 255, 255, 255, 255, 255]);
+    /// # Ok::<(), hayate_kumihan::Error>(())
+    /// ```
+    pub fn new_gray(width: u32, height: u32, gray: Vec<u8>) -> crate::Result<Self> {
+        if (width as usize).checked_mul(height as usize) != Some(gray.len()) {
+            return Err(crate::Error::new(
+                crate::ErrorKind::InvalidInput,
+                format!(
+                    "{width}x{height} pixels of gray do not fit {} bytes",
+                    gray.len()
+                ),
+            ));
+        }
+        Ok(Self {
+            width,
+            height,
+            format: PixelFormat::Gray8,
+            data: gray,
+            left_out: Vec::new(),
+        })
+    }
+
     /// Half the width and half the height, an odd side rounded up: each pixel
     /// is the average of two by two pixels, the last row or column counted
     /// twice on an odd side. An image of 1 × 1 keeps its size. The images left
@@ -3991,8 +4026,17 @@ impl DecodedImage {
     /// size.
     pub fn halved(&self) -> crate::Result<Self> {
         let (width, height) = (self.width as usize, self.height as usize);
-        let rgba = crate::layout::halve::<4>(&self.data, width, height, |pixel| pixel);
-        let mut half = Self::new(width.div_ceil(2) as u32, height.div_ceil(2) as u32, rgba)?;
+        let (half_width, half_height) = (width.div_ceil(2) as u32, height.div_ceil(2) as u32);
+        let mut half = match self.format {
+            PixelFormat::Rgba8Premultiplied => {
+                let rgba = crate::layout::halve(&self.data, width, height, |pixel: [u8; 4]| pixel);
+                Self::new(half_width, half_height, rgba)?
+            }
+            PixelFormat::Gray8 => {
+                let gray = crate::layout::halve(&self.data, width, height, |pixel: [u8; 1]| pixel);
+                Self::new_gray(half_width, half_height, gray)?
+            }
+        };
         half.left_out = self.left_out.clone();
         Ok(half)
     }
@@ -4053,6 +4097,19 @@ impl ImageId {
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
         Self(hash)
+    }
+
+    /// The id of pixels made by the caller, from the size and the pixels.
+    fn of_pixels(image: &DecodedImage) -> Self {
+        let mut key = Vec::with_capacity(image.data.len() + 9);
+        // 灰の絵には形の印を付ける。RGBA の番号は、印の無い今までの作り方。
+        if image.format == PixelFormat::Gray8 {
+            key.push(b'g');
+        }
+        key.extend_from_slice(&image.width.to_le_bytes());
+        key.extend_from_slice(&image.height.to_le_bytes());
+        key.extend_from_slice(&image.data);
+        Self::of_bytes(&key)
     }
 
     /// The id of an image file placed as `orientation` turns it.
@@ -4138,8 +4195,15 @@ fn fitted((width, height): (u32, u32), (max_width, max_height): (u32, u32)) -> (
     }
 }
 
-/// 乗算済みの画素を縮める。縮める前の画素の平均を取る。
+/// 画素を縮める（灰は灰のまま）。縮める前の画素の平均を取る。
 fn shrunk(pixels: &DecodedImage, (width, height): (u32, u32)) -> crate::Result<Arc<DecodedImage>> {
+    if pixels.format == PixelFormat::Gray8 {
+        let own = (pixels.width, pixels.height);
+        let gray = crate::layout::shrink_gray(&pixels.data, own, (width, height))?;
+        let mut small = DecodedImage::new_gray(width, height, gray)?;
+        small.left_out = pixels.left_out.clone();
+        return Ok(Arc::new(small));
+    }
     let view = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
         pixels.width,
         pixels.height,
@@ -4159,9 +4223,9 @@ fn shrunk(pixels: &DecodedImage, (width, height): (u32, u32)) -> crate::Result<A
 
 /// 画素の持ち方。
 enum ImageData {
-    /// ラスター画像のファイルの中身と、掛ける向き。画素は [`ImageHandle::decode`] の
-    /// たびに作る。
-    Encoded(Arc<[u8]>, image::metadata::Orientation),
+    /// ラスター画像のファイルの中身と、掛ける向きと、ヘッダーから分かる画素の形。画素は
+    /// [`ImageHandle::decode`] のたびに作る。
+    Encoded(Arc<[u8]>, image::metadata::Orientation, PixelFormat),
     /// 作り終えた画素。
     Decoded(Arc<DecodedImage>),
     /// 検査を通った SVG と、その絵を見分ける値。画素は描くたびに作る。
@@ -4238,11 +4302,7 @@ impl ImageHandle {
     /// A handle for pixels you made yourself. Its [`ImageId`] is taken from
     /// the pixels and the size, so handles with the same picture share it.
     pub fn from_decoded(image: DecodedImage) -> Self {
-        let mut key = Vec::with_capacity(image.data.len() + 8);
-        key.extend_from_slice(&image.width.to_le_bytes());
-        key.extend_from_slice(&image.height.to_le_bytes());
-        key.extend_from_slice(&image.data);
-        Self::rasterized(ImageId::of_bytes(&key), Arc::new(image), None)
+        Self::rasterized(ImageId::of_pixels(&image), Arc::new(image), None)
     }
 
     pub(crate) fn from_file(
@@ -4250,14 +4310,15 @@ impl ImageHandle {
         href: Option<&str>,
         from_image: bool,
     ) -> crate::Result<Self> {
-        let (width, height, orientation) = crate::layout::raster_size(&bytes, from_image)?;
+        let (width, height, orientation, format) =
+            crate::layout::raster_header(&bytes, from_image)?;
         Ok(Self {
             inner: Arc::new(ImageSource {
                 id: std::sync::OnceLock::new(),
                 width,
                 height,
                 href: href.map(Arc::from),
-                data: ImageData::Encoded(bytes, orientation),
+                data: ImageData::Encoded(bytes, orientation, format),
             }),
         })
     }
@@ -4319,12 +4380,22 @@ impl ImageHandle {
         self.inner.height
     }
 
+    /// The layout of the pixels [`decode`](ImageHandle::decode) gives, known
+    /// without decoding.
+    pub fn pixel_format(&self) -> PixelFormat {
+        match &self.inner.data {
+            ImageData::Encoded(_, _, format) => *format,
+            ImageData::Decoded(pixels) => pixels.format,
+            ImageData::Svg(..) => PixelFormat::Rgba8Premultiplied,
+        }
+    }
+
     /// Identifies the source image; see [`ImageId`].
     pub fn id(&self) -> ImageId {
         *self.inner.id.get_or_init(|| match &self.inner.data {
-            ImageData::Encoded(bytes, orientation) => ImageId::of_file(bytes, *orientation),
+            ImageData::Encoded(bytes, orientation, _) => ImageId::of_file(bytes, *orientation),
             // 作るときに入れてあるので、ここへは来ない。
-            ImageData::Decoded(image) => ImageId::of_bytes(&image.data),
+            ImageData::Decoded(image) => ImageId::of_pixels(image),
             ImageData::Svg(_, picture) => *picture,
         })
     }
@@ -4348,11 +4419,13 @@ impl ImageHandle {
         }
         match (&self.inner.data, &other.inner.data) {
             // Comparing the pointers first: `==` of two `Arc<[u8]>` reads them.
-            (ImageData::Encoded(a, turn), ImageData::Encoded(b, other)) => {
+            (ImageData::Encoded(a, turn, _), ImageData::Encoded(b, other, _)) => {
                 turn == other && (Arc::ptr_eq(a, b) || a == b)
             }
             (ImageData::Decoded(a), ImageData::Decoded(b)) => {
-                Arc::ptr_eq(a, b) || (a.width, a.height) == (b.width, b.height) && a.data == b.data
+                Arc::ptr_eq(a, b)
+                    || (a.width, a.height, a.format) == (b.width, b.height, b.format)
+                        && a.data == b.data
             }
             (ImageData::Svg(a, _), ImageData::Svg(b, _)) => a.same_picture(b),
             _ => false,
@@ -4429,7 +4502,7 @@ impl ImageHandle {
         check_size(max_width, max_height)?;
         let own = (self.inner.width, self.inner.height);
         let size = fitted(own, (max_width, max_height));
-        if let (ImageData::Encoded(bytes, orientation), true) = (&self.inner.data, size != own) {
+        if let (ImageData::Encoded(bytes, orientation, _), true) = (&self.inner.data, size != own) {
             let made =
                 caught_optional(&|| crate::layout::decode_shrunk(bytes, *orientation, own, size));
             if let Some(made) = made {
@@ -4475,7 +4548,7 @@ impl ImageHandle {
     ) -> crate::Result<Arc<DecodedImage>> {
         check_size(max_width, max_height)?;
         let (width, height) = (self.inner.width, self.inner.height);
-        if let ImageData::Encoded(bytes, orientation) = &self.inner.data {
+        if let ImageData::Encoded(bytes, orientation, _) = &self.inner.data {
             if width > max_width || height > max_height {
                 let made = caught_optional(&|| {
                     let max = (max_width, max_height);
@@ -4503,7 +4576,7 @@ impl ImageHandle {
     /// read them when they are asked for, and report a failure to read.
     pub fn encoded(&self) -> crate::Result<Option<EncodedImage>> {
         Ok(match &self.inner.data {
-            ImageData::Encoded(bytes, orientation) => Some(EncodedImage {
+            ImageData::Encoded(bytes, orientation, _) => Some(EncodedImage {
                 bytes: Arc::clone(bytes),
                 media_type: image::guess_format(bytes)
                     .map_or("application/octet-stream", |format| format.to_mime_type()),
@@ -4573,7 +4646,7 @@ impl ImageHandle {
     fn pixels(&self, size: Option<(u32, u32)>) -> crate::Result<Arc<DecodedImage>> {
         match &self.inner.data {
             ImageData::Decoded(pixels) => Ok(Arc::clone(pixels)),
-            ImageData::Encoded(bytes, orientation) => {
+            ImageData::Encoded(bytes, orientation, _) => {
                 let pixels = caught(&|| crate::layout::decode_raster(bytes, *orientation))?;
                 // The page was laid out with the size in the header.
                 if (pixels.width, pixels.height) != (self.inner.width, self.inner.height) {

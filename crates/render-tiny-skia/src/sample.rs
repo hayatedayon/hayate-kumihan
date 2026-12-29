@@ -3,6 +3,7 @@
 //!
 //! 画素は乗算済みなので、そのまま重みを付けて混ぜても透明な縁は黒ずまない。
 
+use hayate_kumihan::display::{DecodedImage, PixelFormat};
 use hayate_kumihan::CancelToken;
 
 use crate::stopped;
@@ -93,15 +94,60 @@ fn taps(span: Span, size: u32, boxed: f64, from: u32, to: u32, pixelated: bool) 
         .collect()
 }
 
-/// 元の 1 行を横に混ぜる（8 ビットの小数を付けた値）。`N` はどの列の画素の数よりも小さくない数で、
-/// 余る分は重みが 0。回る数を型で決めると、列ごとの分岐が無くなる。
-fn across<const N: usize>(row: &[u8], columns: &[Taps], out: &mut [u16]) {
-    for (taps, out) in columns.iter().zip(out.as_chunks_mut::<4>().0) {
-        let mut sum = [ONE >> 7; 4];
+/// 描く元の画素。
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'a> {
+    /// 乗算済みの RGBA。
+    Rgba(tiny_skia::PixmapRef<'a>),
+    /// 不透明の灰。1 画素 1 バイト。
+    Gray {
+        data: &'a [u8],
+        width: u32,
+        height: u32,
+    },
+}
+
+impl<'a> Source<'a> {
+    /// `image` の画素。大きさと画素の量が合わないときと、知らない形は `None`。
+    pub(crate) fn of(image: &'a DecodedImage) -> Option<Self> {
+        let (width, height) = (image.width(), image.height());
+        match image.format() {
+            PixelFormat::Rgba8Premultiplied => {
+                tiny_skia::PixmapRef::from_bytes(image.pixels(), width, height).map(Source::Rgba)
+            }
+            PixelFormat::Gray8 => Some(Source::Gray {
+                data: image.pixels(),
+                width,
+                height,
+            }),
+            _ => None,
+        }
+    }
+
+    fn width(&self) -> u32 {
+        match self {
+            Source::Rgba(pixels) => pixels.width(),
+            Source::Gray { width, .. } => *width,
+        }
+    }
+
+    fn height(&self) -> u32 {
+        match self {
+            Source::Rgba(pixels) => pixels.height(),
+            Source::Gray { height, .. } => *height,
+        }
+    }
+}
+
+/// 元の 1 行を横に混ぜる（8 ビットの小数を付けた値）。`C` は 1 画素のバイト数。`N` はどの列の画素の
+/// 数よりも小さくない数で、余る分は重みが 0。回る数を型で決めると、列ごとの分岐が無くなる。
+fn across<const C: usize, const N: usize>(row: &[u8], columns: &[Taps], out: &mut [u16]) {
+    for (taps, out) in columns.iter().zip(out.as_chunks_mut::<C>().0) {
+        let mut sum = [ONE >> 7; C];
         for (&at, &weight) in taps.at.iter().zip(&taps.weight).take(N) {
             let pixel = row
-                .get(at as usize * 4..)
-                .and_then(<[u8]>::first_chunk::<4>);
+                .get(at as usize * C..)
+                .and_then(<[u8]>::first_chunk::<C>);
             if let Some(pixel) = pixel {
                 for (sum, &value) in sum.iter_mut().zip(pixel) {
                     // 重みは 16 ビットに収まる。16 ビット同士の掛け算にすると、まとめて計算できる。
@@ -119,7 +165,7 @@ fn across<const N: usize>(row: &[u8], columns: &[Taps], out: &mut [u16]) {
 /// 合わせた物）に描く。
 pub(crate) fn draw(
     pixmap: &mut tiny_skia::PixmapMut<'_>,
-    source: tiny_skia::PixmapRef<'_>,
+    source: Source<'_>,
     (left, top, width, height): (f32, f32, f32, f32),
     (crop_x, crop_y): (Span, Span),
     pixelated: bool,
@@ -133,14 +179,21 @@ pub(crate) fn draw(
         span.start == 0.0 && span.length == size as f32 && boxed == size as f32
     };
     if whole(crop_x, source.width(), width) && whole(crop_y, source.height(), height) {
-        pixmap.draw_pixmap(
-            left as i32,
-            top as i32,
-            source,
-            &tiny_skia::PixmapPaint::default(),
-            tiny_skia::Transform::identity(),
-            None,
-        );
+        match source {
+            Source::Rgba(source) => pixmap.draw_pixmap(
+                left as i32,
+                top as i32,
+                source,
+                &tiny_skia::PixmapPaint::default(),
+                tiny_skia::Transform::identity(),
+                None,
+            ),
+            // 不透明な画素を重ねた結果は、その画素そのもの。
+            Source::Gray { data, width, .. } => {
+                let at = (i64::from(left as i32), i64::from(top as i32));
+                copy_gray_rows(pixmap, data, width as usize, at);
+            }
+        }
         return;
     }
     // 箱のうち、描く先に入る所（箱の中の位置）。
@@ -163,23 +216,70 @@ pub(crate) fn draw(
         y1,
         pixelated,
     );
-    let across_width = columns.len() * 4;
-    let stride = source.width() as usize * 4;
-    let across: fn(&[u8], &[Taps], &mut [u16]) =
-        match columns.iter().map(|taps| taps.count).max().unwrap_or(0) {
-            0..=2 => across::<2>,
-            3 => across::<3>,
-            _ => across::<MAX_TAPS>,
-        };
+    let at = (left as i64 + i64::from(x0), top as i64 + i64::from(y0));
+    let most = columns.iter().map(|taps| taps.count).max().unwrap_or(0);
+    match source {
+        Source::Rgba(pixels) => {
+            let across = across_of::<4>(most);
+            mix::<4>(
+                pixels.data(),
+                source.width(),
+                &columns,
+                &rows,
+                across,
+                cancel,
+                |band, first| {
+                    put_rgba(pixmap, band, columns.len(), (at.0, at.1 + first));
+                },
+            );
+        }
+        Source::Gray { data, .. } => {
+            let across = across_of::<1>(most);
+            mix::<1>(
+                data,
+                source.width(),
+                &columns,
+                &rows,
+                across,
+                cancel,
+                |band, first| {
+                    copy_gray_rows(pixmap, band, columns.len(), (at.0, at.1 + first));
+                },
+            );
+        }
+    }
+}
+
+/// [`across`] の、列が混ぜる画素の数の上限 `most` に合う版。
+fn across_of<const C: usize>(most: usize) -> Across {
+    match most {
+        0..=2 => across::<C, 2>,
+        3 => across::<C, 3>,
+        _ => across::<C, MAX_TAPS>,
+    }
+}
+
+type Across = fn(&[u8], &[Taps], &mut [u16]);
+
+/// 元の画素 `data`（幅 `source_width`、1 画素 `C` バイト）を、`columns` と `rows` のとおりに混ぜる。
+/// できた行は [`BAND`] 行ずつ、始めの行の番号と一緒に `put` に渡す。
+fn mix<const C: usize>(
+    data: &[u8],
+    source_width: u32,
+    columns: &[Taps],
+    rows: &[Taps],
+    across: Across,
+    cancel: Option<&CancelToken>,
+    mut put: impl FnMut(&[u8], i64),
+) {
+    let across_width = columns.len() * C;
+    let stride = source_width as usize * C;
     // 横に混ぜた行。隣の行は同じ元の行を使うので、少しだけ覚える。
     let mut kept: Vec<(u32, Vec<u16>)> = Vec::new();
     let mut next = 0;
     let mut sum = vec![0_u32; across_width];
     let mut band = Vec::new();
-    for (start, rows) in (y0..)
-        .step_by(BAND as usize)
-        .zip(rows.chunks(BAND as usize))
-    {
+    for (start, rows) in (0..).step_by(BAND as usize).zip(rows.chunks(BAND as usize)) {
         if stopped(cancel) {
             return;
         }
@@ -199,8 +299,8 @@ pub(crate) fn draw(
                         next
                     };
                     let from = at as usize * stride;
-                    let row = source.data().get(from..from + stride).unwrap_or_default();
-                    across(row, &columns, &mut kept[slot].1);
+                    let row = data.get(from..from + stride).unwrap_or_default();
+                    across(row, columns, &mut kept[slot].1);
                     slot
                 });
                 let weight = u32::from(taps.weight[n] as u16);
@@ -210,26 +310,29 @@ pub(crate) fn draw(
             }
             band.extend(sum.iter().map(|&v| (v >> 22) as u8));
         }
-        let at = (left as i64 + i64::from(x0), top as i64 + i64::from(start));
-        // 不透明な画素を重ねた結果は、その画素そのもの。行ごとに写す。
-        if band.iter().skip(3).step_by(4).fold(u8::MAX, |a, &b| a & b) == u8::MAX {
-            copy_rows(pixmap, &band, columns.len(), at);
-            continue;
-        }
-        let Some(made) =
-            tiny_skia::PixmapRef::from_bytes(&band, columns.len() as u32, rows.len() as u32)
-        else {
-            continue;
-        };
-        pixmap.draw_pixmap(
-            at.0 as i32,
-            at.1 as i32,
-            made,
-            &tiny_skia::PixmapPaint::default(),
-            tiny_skia::Transform::identity(),
-            None,
-        );
+        put(&band, start);
     }
+}
+
+/// 混ぜた RGBA の行の並びを、左上を `at` にして置く。
+fn put_rgba(pixmap: &mut tiny_skia::PixmapMut<'_>, band: &[u8], columns: usize, at: (i64, i64)) {
+    // 不透明な画素を重ねた結果は、その画素そのもの。行ごとに写す。
+    if band.iter().skip(3).step_by(4).fold(u8::MAX, |a, &b| a & b) == u8::MAX {
+        copy_rows(pixmap, band, columns, at);
+        return;
+    }
+    let rows = band.len() / (columns * 4);
+    let Some(made) = tiny_skia::PixmapRef::from_bytes(band, columns as u32, rows as u32) else {
+        return;
+    };
+    pixmap.draw_pixmap(
+        at.0 as i32,
+        at.1 as i32,
+        made,
+        &tiny_skia::PixmapPaint::default(),
+        tiny_skia::Transform::identity(),
+        None,
+    );
 }
 
 /// 幅 `columns` の画素の行の並び `made` を、左上を `(x, y)` にして `pixmap` に写す。はみ出る所は
@@ -263,17 +366,50 @@ fn copy_rows(
     }
 }
 
+/// 幅 `columns` の灰の行の並び `made` を、左上を `(x, y)` にして、不透明の画素にして `pixmap` に
+/// 書く。はみ出る所は書かない。
+fn copy_gray_rows(
+    pixmap: &mut tiny_skia::PixmapMut<'_>,
+    made: &[u8],
+    columns: usize,
+    (x, y): (i64, i64),
+) {
+    let (width, height) = (pixmap.width() as usize, pixmap.height() as usize);
+    let skipped = |at: i64| usize::try_from(-at).unwrap_or(0);
+    let kept = |at: i64| usize::try_from(at).unwrap_or(0);
+    let length = columns
+        .saturating_sub(skipped(x))
+        .min(width.saturating_sub(kept(x)));
+    let data = pixmap.data_mut();
+    for (row, to) in made
+        .chunks_exact(columns.max(1))
+        .skip(skipped(y))
+        .zip(kept(y)..height)
+    {
+        let from = skipped(x);
+        let to = (to * width + kept(x)) * 4;
+        if let (Some(from), Some(to)) = (
+            row.get(from..from + length),
+            data.get_mut(to..to + length * 4),
+        ) {
+            for (to, &l) in to.as_chunks_mut::<4>().0.iter_mut().zip(from) {
+                *to = [l, l, l, 255];
+            }
+        }
+    }
+}
+
 /// `mask` を `boxed` の大きさに引き伸ばした絵のうち、層の範囲 `size`（左上は箱の中の `at`）に
 /// 掛かる所。画像と同じ混ぜ方で作る。返すのは絵と、箱の中の左上。
 pub(crate) fn stretched(
-    mask: &hayate_kumihan::display::DecodedImage,
+    mask: &DecodedImage,
     boxed: (f32, f32),
     at: (f32, f32),
     size: (usize, usize),
     pixelated: bool,
     cancel: Option<&CancelToken>,
 ) -> Option<(tiny_skia::Pixmap, (u32, u32))> {
-    let source = tiny_skia::PixmapRef::from_bytes(mask.pixels(), mask.width(), mask.height())?;
+    let source = Source::of(mask)?;
     let whole = |length: f32| length.round().max(1.0).min(i32::MAX as f32) as u32;
     let (width, height) = (whole(boxed.0), whole(boxed.1));
     // 範囲が箱の外だけなら、箱の端の 1 画素を作る。
@@ -454,7 +590,7 @@ mod tests {
                 let mut pixmap = tiny_skia::Pixmap::new(size.0, size.1).unwrap();
                 super::draw(
                     &mut pixmap.as_mut(),
-                    source,
+                    super::Source::Rgba(source),
                     (at.0, at.1, width, height),
                     (span(90.0), span(140.0)),
                     false,
@@ -488,7 +624,7 @@ mod tests {
             for (left, start) in [(0, 0.0), (half, 45.0)] {
                 super::draw(
                     &mut pixmap.as_mut(),
-                    source,
+                    super::Source::Rgba(source),
                     (left as f32, 0.0, half as f32, 15.0),
                     (
                         super::Span {

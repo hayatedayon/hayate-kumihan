@@ -422,6 +422,7 @@ DecodedImage | struct | {  ..private }
     traits: Debug
     auto: Send, Sync, Unpin
     .new:fn(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self>
+    .new_gray:fn(width: u32, height: u32, gray: Vec<u8>) -> Result<Self>
     .halved:fn(self: &Self) -> Result<Self>
     .images_left_out:fn(self: &Self) -> &[LeftOutImage]
     .width:fn(self: &Self) -> u32
@@ -672,6 +673,7 @@ ImageHandle | struct | {  ..private }
     .from_decoded:fn(image: DecodedImage) -> Self
     .width:fn(self: &Self) -> u32
     .height:fn(self: &Self) -> u32
+    .pixel_format:fn(self: &Self) -> PixelFormat
     .id:fn(self: &Self) -> ImageId
     .href:fn(self: &Self) -> Option<&str>
     .same_image:fn(self: &Self, other: &ImageHandle) -> bool
@@ -1526,6 +1528,7 @@ display::DecodedImage | struct | {  ..private }
     traits: Debug
     auto: Send, Sync, Unpin
     .new:fn(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self>
+    .new_gray:fn(width: u32, height: u32, gray: Vec<u8>) -> Result<Self>
     .halved:fn(self: &Self) -> Result<Self>
     .images_left_out:fn(self: &Self) -> &[LeftOutImage]
     .width:fn(self: &Self) -> u32
@@ -1598,6 +1601,7 @@ display::ImageHandle | struct | {  ..private }
     .from_decoded:fn(image: DecodedImage) -> Self
     .width:fn(self: &Self) -> u32
     .height:fn(self: &Self) -> u32
+    .pixel_format:fn(self: &Self) -> PixelFormat
     .id:fn(self: &Self) -> ImageId
     .href:fn(self: &Self) -> Option<&str>
     .same_image:fn(self: &Self, other: &ImageHandle) -> bool

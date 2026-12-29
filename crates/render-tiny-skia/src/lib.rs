@@ -919,9 +919,7 @@ fn draw_image(
     if asked.is_some_and(|(w, h)| src.width() < w || src.height() < h) {
         images.shrunk += 1;
     }
-    let Some(src_pixmap) =
-        tiny_skia::PixmapRef::from_bytes(src.pixels(), src.width(), src.height())
-    else {
+    let Some(source) = sample::Source::of(&src) else {
         return Err(ErrorKind::InvalidInput);
     };
     // The crop is in pixels of the image at its own size. A step of a raster
@@ -937,7 +935,7 @@ fn draw_image(
     };
     sample::draw(
         pixmap,
-        src_pixmap,
+        source,
         (left, top, width, height),
         (span(cx, cw, fx), span(cy, ch, fy)),
         img.image_rendering() == ImageRendering::Pixelated,

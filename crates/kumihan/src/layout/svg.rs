@@ -942,6 +942,20 @@ fn turned_png(bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let pixels = super::decode_raster(bytes, orientation).ok()?;
+    if pixels.format() == crate::display::PixelFormat::Gray8 {
+        // 灰は灰のまま書く。RGBA の写しを作らない。
+        use image::ImageEncoder as _;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(
+                pixels.pixels(),
+                pixels.width(),
+                pixels.height(),
+                image::ExtendedColorType::L8,
+            )
+            .ok()?;
+        return Some(png);
+    }
     resvg::tiny_skia::PixmapRef::from_bytes(pixels.pixels(), pixels.width(), pixels.height())?
         .encode_png()
         .ok()
