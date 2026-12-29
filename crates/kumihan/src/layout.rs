@@ -11201,6 +11201,9 @@ struct LineBreaker<'a> {
     wrapped: bool,
     /// 次の行の頭が、行の長さで折り返してできる。
     after_wrap: bool,
+    /// 行の外へ出さないと決めた全角の空白の並びの終わり（`items` の番号）。並びは何行にも
+    /// 分かれうるので、行ごとに終わりまで読み直さないように控える。
+    unhung_end: usize,
     /// 式を収める長さ。`None` は今の行の長さ（`text-wrap` で行を狭めて試すときに指定する）。
     formula_len: Option<f32>,
     /// 回り込みの無い行の長さ。回り込みで狭い行にいるときだけ指定する。
@@ -11341,6 +11344,7 @@ fn pop_cluster(line: &mut Vec<Item>, moved: &mut Vec<Item>) {
 
 /// Drop trailing space items from a finished line (they would
 /// otherwise eat into the justification slack).
+/// 全角の空白の字形は、下線や背景を描くので残し、揃える幅にだけ数えない（[`hung_tail`]）。
 fn trim_trailing_spaces(line: &mut Vec<Item>) {
     while match line.last() {
         Some(Item::Space(..)) => true,
@@ -11349,6 +11353,40 @@ fn trim_trailing_spaces(line: &mut Vec<Item>) {
     } {
         line.pop();
     }
+}
+
+/// 折り返した行の末にぶら下がる、全角の空白の字形とその間の半角の空白を除いた項目の数。
+/// 段落の終わりと改行の前の行は除かない。空白だけの行も除かない。
+fn hung_tail(line: &Line) -> usize {
+    let all = line.items.len();
+    if line.ends_paragraph || !line.items.last().is_some_and(is_ideographic_space) {
+        return all;
+    }
+    line.items
+        .iter()
+        .rposition(|i| !is_ideographic_space(i) && !matches!(i, Item::Glyph(g) if g.ch == ' '))
+        .map_or(all, |last| last + 1)
+}
+
+/// 畳まない空白のうち、行の末に来たら行の外へ出る全角の空白。`pre` の空白は含まない。
+/// 縦書きでは空きの項目、横書きでは字形。
+fn is_ideographic_space(item: &Item) -> bool {
+    match item {
+        Item::Space(_, full) => *full,
+        Item::Glyph(g) => g.ch == '\u{3000}' && g.marks.kept() == Kept::No,
+        _ => false,
+    }
+}
+
+/// 全角の空白を、行の幅に数えない形にする。
+fn hung_space(item: &Item) -> Item {
+    let mut hung = item.clone();
+    match &mut hung {
+        Item::Space(advance, _) => *advance = 0.0,
+        Item::Glyph(g) => g.advance = 0.0,
+        _ => {}
+    }
+    hung
 }
 
 impl<'a> LineBreaker<'a> {
@@ -11371,6 +11409,7 @@ impl<'a> LineBreaker<'a> {
             last_len: 0,
             wrapped: false,
             after_wrap: false,
+            unhung_end: 0,
             align_every_line: false,
             formula_len: None,
             full_len: None,
@@ -12507,6 +12546,46 @@ impl<'a> LineBreaker<'a> {
                     }
                 }
             }
+            // 行に入らない全角の空白は、CSS の行末の空白と同じく行の外へ出し、次の行の頭に
+            // 置かない。幅 0 で行に置くので、続く改行や段落の終わりはこの行を閉じる。空白の後ろが
+            // 行の頭に置けない字なら、今までどおり前の字ごと送る。
+            if !self.nowrap
+                && used + adv > max_len
+                && !line.is_empty()
+                && is_ideographic_space(item)
+            {
+                // 続く空白を先まで読むのは、並びにつき 1 回だけ。
+                let after_hung = line
+                    .last()
+                    .is_some_and(|last| is_ideographic_space(last) && last.advance() == 0.0);
+                let hangs = after_hung
+                    || (self.pos >= self.unhung_end && {
+                        let mut spaces = 0usize;
+                        let banned = self
+                            .rest()
+                            .inspect(|_| {
+                                #[cfg(test)]
+                                SPACE_LOOKAHEAD_WORK.with(|c| c.set(c.get() + 1));
+                            })
+                            .find(|i| {
+                                let space = is_ideographic_space(i);
+                                spaces += usize::from(space);
+                                !space
+                            })
+                            .and_then(Item::kinsoku_head_char)
+                            .is_some_and(head_prohibited);
+                        if banned {
+                            self.unhung_end = self.pos + spaces.saturating_sub(self.pending.len());
+                        }
+                        !banned
+                    });
+                if hangs {
+                    let hung = hung_space(item);
+                    line.push(hung);
+                    self.consume();
+                    continue;
+                }
+            }
             if !self.nowrap {
                 let at_start = line
                     .iter()
@@ -12904,8 +12983,10 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32
         Item::Math { extra, .. } => Some(extra.measure),
         _ => None,
     });
-    let len: f32 = line
-        .items
+    // 揃える幅に数える項目の数。
+    let count = hung_tail(line);
+    let items = &line.items[..count];
+    let len: f32 = items
         .iter()
         // 字はその場で読む。
         .map(|i| match i {
@@ -12922,11 +13003,10 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32
         TextAlign::End => (slack, zero, 0.0),
         TextAlign::Center => (slack / 2.0, zero, 0.0),
         TextAlign::Justify | TextAlign::JustifyLastEnd => {
-            if line.items.len() < 2 {
+            if count < 2 {
                 (0.0, zero, 0.0)
             } else {
-                let spaces = line
-                    .items
+                let spaces = items
                     .iter()
                     .filter(|i| matches!(i, Item::Glyph(g) if g.ch == ' ' && !g.annotation))
                     .count();
@@ -12936,7 +13016,7 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32
                 // punctuation.
                 let mut gaps = Gaps(GAPS.take());
                 gaps.clear();
-                gaps.resize(line.items.len(), 0.0);
+                gaps.resize(count, 0.0);
                 let mut allowed = ALLOWED.take();
                 allowed.clear();
                 // 行の頭の一覧の印と、その後ろは空けない。印の前には字下げが並ぶことがある。
@@ -12955,7 +13035,7 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32
                     .iter()
                     .rev()
                     .find(|item| !item.is_unseen());
-                for i in marker + 1..line.items.len() {
+                for i in marker + 1..count {
                     // 幅のある字が続く所（本文のほとんど）は、2 字だけで決まる。
                     if let (Item::Glyph(before), Item::Glyph(g)) =
                         (&line.items[i - 1], &line.items[i])
