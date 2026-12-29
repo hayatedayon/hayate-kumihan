@@ -291,6 +291,8 @@ mod zips {
             ("OEBPS/c1.xhtml", page),
             ("OEBPS/c2.xhtml", page),
         ];
+        // `extra` の同じ名前の項目は、元の中身の代わりになる。
+        entries.retain(|(name, _)| extra.iter().all(|(other, _)| other != name));
         entries.extend_from_slice(extra);
         zip_bytes(&entries)
     }
@@ -535,7 +537,13 @@ mod zips {
             ),
         ] {
             let xml = encryption(uri, algorithm);
-            let bytes = epub("", &[("META-INF/encryption.xml", xml.as_bytes())]);
+            let bytes = epub(
+                "",
+                &[
+                    ("META-INF/encryption.xml", xml.as_bytes()),
+                    (uri, b"\x13\x37sealed"),
+                ],
+            );
             let info = info_of(&bytes, Format::Epub);
             assert_eq!(info.protection(), expected, "{uri}");
             let opened = open_bytes(&bytes, Format::Epub).unwrap().info();
@@ -588,7 +596,13 @@ mod zips {
             "OEBPS/cover.png",
             "http://www.w3.org/2001/04/xmlenc#aes128-cbc",
         );
-        let bytes = epub("", &[("META-INF/encryption.xml", xml.as_bytes())]);
+        let bytes = epub(
+            "",
+            &[
+                ("META-INF/encryption.xml", xml.as_bytes()),
+                ("OEBPS/cover.png", b"\x13\x37sealed"),
+            ],
+        );
         let book = open_bytes(&bytes, Format::Epub).unwrap();
         for info in [info_of(&bytes, Format::Epub), book.info()] {
             let cover = info.cover().unwrap();

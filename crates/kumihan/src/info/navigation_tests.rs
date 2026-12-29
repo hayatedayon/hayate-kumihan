@@ -181,6 +181,8 @@ mod epub {
             ("OEBPS/extra.xhtml", PAGE.as_bytes()),
             ("OEBPS/p.png", &image),
         ];
+        // `extra` の同じ名前の項目は、元の中身の代わりになる。
+        entries.retain(|(name, _)| extra.iter().all(|(other, _)| other != name));
         entries.extend_from_slice(extra);
         zip_bytes(&entries)
     }
@@ -358,6 +360,7 @@ mod epub {
             &[
                 ("OEBPS/nav.xhtml", full_nav().as_bytes()),
                 ("META-INF/encryption.xml", encryption.as_bytes()),
+                ("OEBPS/c1.xhtml", b"\x13\x37sealed"),
             ],
         );
         let info = info_of(&bytes, Format::Epub);

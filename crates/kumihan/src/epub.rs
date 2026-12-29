@@ -8,6 +8,7 @@ use crate::book::prepare::{self, scan_epub_types, SheetRead};
 use crate::book::{resolve_toc, BookParts, ChapterMarks, ChapterPart, PICTURE_CHAPTERS_SINCE};
 use crate::data_url::sha1;
 use crate::formats::{is_picture_media, picture_xhtml};
+use crate::resource::{plain_head, Held};
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::path::Path;
@@ -646,7 +647,8 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
             warnings.push(BookWarningKind::ResourceMissing, Some(&cover.href));
             return None;
         }
-        cover.encrypted = encrypted.contains(&cover.href);
+        // 一覧に載っていても、画像を持った物は暗号でない。
+        cover.encrypted = encrypted.contains(&cover.href) && !images.contains_key(&cover.href);
         Some(cover)
     });
 
@@ -763,6 +765,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         &manifest,
         spine.iter().map(|(idref, ..)| idref.as_str()),
         fixed_layout,
+        |name, kind| plain_head(&mut zip, name, kind) != Some(true),
     );
 
     let mut content_features: Vec<String> = manifest
@@ -855,29 +858,40 @@ pub(crate) fn fill_identifier<R: Read + Seek>(
     }
 }
 
-/// `Drm` when a document of the spine is among the `encrypted` paths, or, in a
-/// fixed-layout book, whose pages are pictures, an image of the manifest is.
+/// `Drm` when a document of the spine is among the `encrypted` paths and is
+/// `sealed`, that is, does not start like a plain one, or, in a fixed-layout
+/// book, whose pages are pictures, an image of the manifest is. `sealed` is only
+/// asked about listed paths.
 pub(crate) fn protection_of<'a>(
     encrypted: &std::collections::HashSet<String>,
     opf_path: &str,
     manifest: &Manifest,
     spine: impl Iterator<Item = &'a str>,
     fixed_layout: bool,
+    mut sealed: impl FnMut(&str, Held) -> bool,
 ) -> Protection {
     if encrypted.is_empty() {
         return Protection::Unprotected;
     }
-    let is_encrypted = |item: &ManifestItem| encrypted.contains(&resolve(opf_path, &item.href));
+    let mut is_encrypted = |item: &ManifestItem| {
+        let path = resolve(opf_path, &item.href);
+        let kind = if item.media.starts_with("image/") {
+            Held::Image
+        } else {
+            Held::Document
+        };
+        encrypted.contains(&path) && sealed(&path, kind)
+    };
     let mut pages = spine
         .filter_map(|idref| manifest.get(idref))
         .map(|item| effective_item(manifest, item));
-    let pictures = || {
-        manifest
-            .values()
-            .map(|item| effective_item(manifest, item))
-            .any(|item| item.media.starts_with("image/") && is_encrypted(item))
-    };
-    if pages.any(is_encrypted) || (fixed_layout && pictures()) {
+    let drm = pages.any(&mut is_encrypted)
+        || (fixed_layout
+            && manifest
+                .values()
+                .map(|item| effective_item(manifest, item))
+                .any(|item| item.media.starts_with("image/") && is_encrypted(item)));
+    if drm {
         Protection::Drm
     } else {
         Protection::Unprotected
@@ -915,64 +929,6 @@ pub(crate) fn encrypted_paths(xml: &str, opf_path: &str) -> std::collections::Ha
         }
     }
     paths
-}
-
-/// 本が持つ資源の種類。
-#[derive(Clone, Copy)]
-enum Held {
-    Image,
-    Font,
-}
-
-/// 頭を見るために読むバイト数。
-const HEAD_BYTES: u64 = 512;
-
-/// SVG の根の要素を、注釈や宣言を飛ばして探すバイト数。
-const SVG_HEAD_BYTES: u64 = 64 * 1024;
-
-/// 項目 `name` の頭が、暗号化していない `kind` の印で始まるか。読めなければ `None`。
-fn plain_head<R: Read + Seek>(
-    zip: &mut zip::ZipArchive<R>,
-    name: &str,
-    kind: Held,
-) -> Option<bool> {
-    let mut entry = zip.by_name(name).ok()?;
-    let mut head = Vec::new();
-    (&mut entry).take(HEAD_BYTES).read_to_end(&mut head).ok()?;
-    Some(match kind {
-        Held::Font => [
-            &[0x00, 0x01, 0x00, 0x00][..],
-            b"OTTO",
-            b"true",
-            b"ttcf",
-            b"wOFF",
-            b"wOF2",
-        ]
-        .iter()
-        .any(|magic| head.starts_with(magic)),
-        Held::Image => {
-            let raster = head.starts_with(b"\x89PNG")
-                || head.starts_with(&[0xFF, 0xD8])
-                || head.starts_with(b"GIF8")
-                || head.starts_with(&[0x1F, 0x8B])
-                || head.starts_with(b"BM")
-                || head.get(4..8) == Some(b"ftyp")
-                || (head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP"));
-            let markup = head
-                .strip_prefix(b"\xef\xbb\xbf")
-                .unwrap_or(&head)
-                .trim_ascii_start()
-                .starts_with(b"<");
-            raster
-                || (markup && {
-                    (&mut entry)
-                        .take(SVG_HEAD_BYTES - HEAD_BYTES)
-                        .read_to_end(&mut head)
-                        .ok()?;
-                    crate::image::root_is_svg(&head)
-                })
-        }
-    })
 }
 
 /// SMIL の `audio` の行き先。本の外の URL は、書かれたまま残す。

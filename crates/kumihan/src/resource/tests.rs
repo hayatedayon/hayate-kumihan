@@ -538,3 +538,72 @@ fn a_sealed_picture_in_the_spine_keeps_its_chapter() {
     assert!(book.image("p.png").is_some());
     assert!(book.chapter(0).unwrap().xhtml().unwrap().contains("x.png"));
 }
+
+#[test]
+fn a_reader_that_panicked_is_not_read_again() {
+    let book = open_bytes(&epub(true, None, &[]), Format::Epub).unwrap();
+    let mut reader = book.open_resource("i.png").unwrap();
+    let panicked = reader.guard::<()>(|_| panic!("in the middle of a read"));
+    let kind = |error: std::io::Error| crate::Error::in_io(&error).map(crate::Error::kind);
+    assert_eq!(panicked.map_err(kind), Err(Some(ErrorKind::Panicked)));
+    assert!(reader.read(&mut [0; 4]).is_err());
+    assert!(reader.seek(SeekFrom::Start(0)).is_err());
+}
+
+/// 一覧に載る章の文書と表紙は、中身が読める物なら、暗号とは言わない。
+#[test]
+fn a_listed_but_plain_chapter_and_cover_are_not_protected() {
+    let opf = r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>t</dc:title></metadata><manifest><item id="p" href="p.png" media-type="image/png" properties="cover-image"/><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#;
+    let encryption = listed(&["c.xhtml", "p.png"]);
+    let plain: &[u8] = b"<?xml version=\"1.0\"?><html><body><p>text</p></body></html>";
+    for (chapter, picture, protection, shown) in [
+        (
+            plain,
+            &b"\x89PNG\r\n\x1a\nrest"[..],
+            crate::Protection::Unprotected,
+            true,
+        ),
+        (
+            &b"<\x13sealed"[..],
+            &b"\x13\x37sealed"[..],
+            crate::Protection::Drm,
+            false,
+        ),
+    ] {
+        let bytes = zip_of(&[
+            ("META-INF/container.xml", CONTAINER.as_bytes(), true),
+            ("META-INF/encryption.xml", encryption.as_bytes(), true),
+            ("p.opf", opf.as_bytes(), true),
+            ("c.xhtml", chapter, true),
+            ("p.png", picture, true),
+        ]);
+        let book = open_bytes(&bytes, Format::Epub).unwrap();
+        let read = crate::open_info_reader(Cursor::new(&bytes), Format::Epub).unwrap();
+        for info in [book.info(), read] {
+            assert_eq!(info.protection(), protection);
+            let cover = info.cover().unwrap();
+            assert_eq!(cover.encrypted, !shown);
+            assert_eq!(cover.bytes().is_some(), shown);
+        }
+    }
+}
+
+#[cfg(feature = "web")]
+#[test]
+fn a_web_publication_does_not_give_an_encrypted_picture() {
+    let manifest = br#"{"metadata":{"title":"t"},"readingOrder":[{"href":"c.html","type":"text/html"},{"href":"s.png","type":"image/png","properties":{"encrypted":{}}}],"resources":[{"href":"p.png","type":"image/png","properties":{"encrypted":{}}},{"href":"q.png","type":"image/png","rel":"cover","properties":{"encrypted":{}}}]}"#;
+    let bytes = zip_of(&[
+        ("manifest.json", manifest, true),
+        ("c.html", b"<html><body><p>text</p></body></html>", true),
+        ("s.png", b"\x13\x37sealed", true),
+        ("p.png", b"\x89PNG\r\n\x1a\nrest", true),
+        ("q.png", b"\x13\x37sealed", true),
+    ]);
+    let book = open_reader(Cursor::new(bytes), Format::Webpub).unwrap();
+    assert_eq!(book.chapters().count(), 2);
+    assert!(book.image("p.png").is_some());
+    for name in ["s.png", "q.png"] {
+        assert_eq!(book.image(name), None, "{name}");
+    }
+    assert!(book.info().cover().unwrap().encrypted);
+}

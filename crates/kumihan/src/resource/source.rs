@@ -13,6 +13,8 @@ use zip::CompressionMethod;
 
 use crate::book::{Book, MAX_ZIP_ENTRIES};
 use crate::formats::Format;
+#[cfg(feature = "epub")]
+use crate::resource::{after_blank, looks_plain, Held};
 use crate::{Error, ErrorKind, Result};
 
 /// 1 度に読む大きさ。
@@ -105,6 +107,33 @@ pub(crate) fn keep_reader<R: Read + Seek + Send + 'static>(
     if keeps(book) && (media || !book.media_overlays.is_empty()) {
         attach(book, Origin::Reader(Arc::new(Mutex::new(Box::new(reader)))));
     }
+}
+
+#[cfg(feature = "epub")]
+/// 頭を見るために読むバイト数。
+const HEAD_BYTES: u64 = 512;
+
+#[cfg(feature = "epub")]
+/// SVG の根の要素を、注釈や宣言を飛ばして探すバイト数。
+const SVG_HEAD_BYTES: u64 = 64 * 1024;
+
+#[cfg(feature = "epub")]
+/// 項目 `name` の頭が [`looks_plain`] か。読めなければ `None`。
+pub(crate) fn plain_head<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+    kind: Held,
+) -> Option<bool> {
+    let mut entry = zip.by_name(name).ok()?;
+    let mut head = Vec::new();
+    (&mut entry).take(HEAD_BYTES).read_to_end(&mut head).ok()?;
+    if matches!(kind, Held::Image) && after_blank(&head).starts_with(b"<") {
+        (&mut entry)
+            .take(SVG_HEAD_BYTES - HEAD_BYTES)
+            .read_to_end(&mut head)
+            .ok()?;
+    }
+    Some(looks_plain(&head, kind))
 }
 
 /// 元の上の読み手。位置は読み手ごとに持つ。

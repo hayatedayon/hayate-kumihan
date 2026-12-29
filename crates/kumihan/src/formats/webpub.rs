@@ -5,6 +5,7 @@ use super::*;
 #[cfg(feature = "web")]
 use crate::book::unread_kind;
 use crate::book::BookParts;
+use crate::resource::{looks_plain, Held};
 
 /// Open a `.webpub` package: a zip with a Readium Web
 /// Publication Manifest (`manifest.json`) whose `readingOrder`
@@ -37,6 +38,18 @@ fn links(manifest: &Json) -> impl Iterator<Item = &Json> {
         .flat_map(|items| items.as_arr())
 }
 
+/// `properties.encrypted` を持つリンクの名前。
+fn encrypted_hrefs(manifest: &Json) -> std::collections::HashSet<String> {
+    links(manifest)
+        .filter(|link| {
+            link.get("properties")
+                .and_then(|properties| properties.get("encrypted"))
+                .is_some()
+        })
+        .filter_map(href_of)
+        .collect()
+}
+
 /// 資源を後から読むときに要る、項目の種類と、暗号化された項目の名前。
 pub(crate) fn resource_facts<R: Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
@@ -51,16 +64,9 @@ pub(crate) fn resource_facts<R: Read + std::io::Seek>(
     }
     let manifest = parse_json(&bytes).map_err(|_| Error::unsupported("webpub manifest json"))?;
     let mut types = HashMap::new();
-    let mut sealed = std::collections::HashSet::new();
+    let sealed = encrypted_hrefs(&manifest);
     for link in links(&manifest) {
         let Some(href) = href_of(link) else { continue };
-        if link
-            .get("properties")
-            .and_then(|properties| properties.get("encrypted"))
-            .is_some()
-        {
-            sealed.insert(href.clone());
-        }
         if let Some(media) = link.get("type").and_then(|v| v.as_str()) {
             types.insert(href, media.to_string());
         }
@@ -127,6 +133,10 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
     let media = links(&manifest)
         .filter_map(|link| link.get("type").and_then(|v| v.as_str()))
         .any(crate::resource::is_media);
+    // 暗号のままの画像は持たない。一覧表がそう言っていても、中身が画像なら持つ。
+    let encrypted = encrypted_hrefs(&manifest);
+    let is_sealed =
+        |href: &str, bytes: &[u8]| encrypted.contains(href) && !looks_plain(bytes, Held::Image);
     let mut chapters: Vec<ChapterPart> = Vec::new();
     let mut chapter_titles: Vec<String> = Vec::new();
     let mut total_chapter_bytes = 0usize;
@@ -198,7 +208,11 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
         chapters.push(chapter(&href, xhtml, index));
         if picture {
             chapters[index].marks.picture = true;
-            picture_bytes.push((href, bytes));
+            if is_sealed(&href, &bytes) {
+                warnings.push(BookWarningKind::ResourceUnsupported, Some(&href));
+            } else {
+                picture_bytes.push((href, bytes));
+            }
         }
     }
     if chapters.is_empty() {
@@ -231,6 +245,16 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
         let media = link.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if is_image_name(&href) || media.starts_with("image/") {
             if let Some(bytes) = read_named(&mut zip, &href, MAX_IMAGE_BYTES as u64) {
+                if is_sealed(&href, &bytes) {
+                    warnings.push(BookWarningKind::ResourceUnsupported, Some(&href));
+                    if rels.iter().any(|r| r == "cover") && cover.is_none() {
+                        let media_type = if media.is_empty() { "image/png" } else { media };
+                        let mut sealed = crate::book::Cover::new(href.clone(), media_type);
+                        sealed.encrypted = true;
+                        cover = Some(sealed);
+                    }
+                    continue;
+                }
                 // 読む順に載っていた絵は、もう数えてある。
                 if !images.contains_key(&href) {
                     total_image_bytes = total_image_bytes.saturating_add(bytes.len());

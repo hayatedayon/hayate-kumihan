@@ -12,6 +12,7 @@ use crate::package::{
     cover_effective_item, effective_item, locate_package, parse_package, spine_chapter_entries,
     LocatedPackage, Package,
 };
+use crate::resource::{plain_head, Held};
 use crate::Protection;
 use crate::WritingMode;
 
@@ -72,6 +73,7 @@ pub(super) fn read<R: Read + Seek>(
         &manifest,
         spine.iter().map(|(idref, ..)| idref.as_str()),
         fixed_layout,
+        |name, kind| plain_head(&mut zip, name, kind) != Some(true),
     );
     drop(spine);
 
@@ -88,15 +90,18 @@ pub(super) fn read<R: Read + Seek>(
             warnings.push(BookWarningKind::ResourceMissing, Some(&cover.href));
             return None;
         }
-        cover.encrypted = encrypted.contains(&cover.href);
-        // 中身を読まないなら、manifest が画像として載せているかは要らない。
-        let is_image = limits.max_cover_bytes > 0
+        let listed = encrypted.contains(&cover.href);
+        // 中身を読まず、暗号の一覧にも無いなら、manifest が画像として載せているかは要らない。
+        let is_image = (limits.max_cover_bytes > 0 || listed)
             && manifest
                 .values()
                 .map(|other| effective_item(&manifest, other))
                 .filter(|other| other.media.starts_with("image/"))
                 .any(|other| crate::book::resolve_href(&opf_path, &other.href) == cover.href);
-        if is_image && !cover.encrypted {
+        // 開く道が持つ画像は、暗号でない。
+        cover.encrypted =
+            listed && !(is_image && plain_head(&mut zip, &cover.href, Held::Image) == Some(true));
+        if limits.max_cover_bytes > 0 && is_image && !cover.encrypted {
             if let Some(bytes) = read_cover(&mut zip, &cover.href, limits) {
                 attach(&mut cover, bytes);
             }

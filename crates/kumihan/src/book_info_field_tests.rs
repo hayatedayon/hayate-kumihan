@@ -306,7 +306,7 @@ fn references_in_ids_and_an_encrypted_table_in_utf_16_are_read() {
         ("META-INF/container.xml", container.as_bytes()),
         ("p.opf", opf.as_bytes()),
         ("META-INF/encryption.xml", &utf16),
-        ("c.xhtml", b"<html><body><p>text</p></body></html>"),
+        ("c.xhtml", b"\x13\x37sealed"),
     ] {
         zip.start_file(name, options).unwrap();
         zip.write_all(bytes).unwrap();

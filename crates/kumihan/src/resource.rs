@@ -15,6 +15,8 @@ use crate::{Error, ErrorKind, Result};
 
 #[cfg(any(feature = "epub", feature = "web"))]
 mod source;
+#[cfg(feature = "epub")]
+pub(crate) use source::plain_head;
 #[cfg(any(feature = "epub", feature = "web"))]
 pub(crate) use source::{keep_path, keep_reader, Source, Stamp};
 
@@ -37,6 +39,64 @@ mod no_source {
 }
 #[cfg(not(any(feature = "epub", feature = "web")))]
 pub(crate) use no_source::{keep_path, keep_reader, Source, Stamp};
+
+/// 暗号の一覧に載る項目の、中身の種類。
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "epub"), allow(dead_code))]
+pub(crate) enum Held {
+    Image,
+    Font,
+    /// spine の章の文書。
+    Document,
+}
+
+/// BOM と空白の後の字。
+#[cfg_attr(not(any(feature = "epub", feature = "web")), allow(dead_code))]
+fn after_blank(head: &[u8]) -> &[u8] {
+    head.strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(head)
+        .trim_ascii_start()
+}
+
+/// `head` が、暗号化していない `kind` の印で始まるか。SVG は根の要素が入る所まで要る。
+#[cfg_attr(not(any(feature = "epub", feature = "web")), allow(dead_code))]
+pub(crate) fn looks_plain(head: &[u8], kind: Held) -> bool {
+    let utf16 = head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]);
+    match kind {
+        Held::Font => [
+            &[0x00, 0x01, 0x00, 0x00][..],
+            b"OTTO",
+            b"true",
+            b"ttcf",
+            b"wOFF",
+            b"wOF2",
+        ]
+        .iter()
+        .any(|magic| head.starts_with(magic)),
+        Held::Image => {
+            utf16
+                || head.starts_with(b"\x89PNG")
+                || head.starts_with(&[0xFF, 0xD8])
+                || head.starts_with(b"GIF8")
+                || head.starts_with(&[0x1F, 0x8B])
+                || head.starts_with(b"BM")
+                || head.get(4..8) == Some(b"ftyp")
+                || (head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP"))
+                || crate::image::root_is_svg(head)
+        }
+        Held::Document => {
+            let text = after_blank(head);
+            let starts = |mark: &[u8]| {
+                text.get(..mark.len())
+                    .is_some_and(|found| found.eq_ignore_ascii_case(mark))
+            };
+            utf16
+                || [&b"<?xml"[..], b"<!doctype", b"<!--", b"<html", b"<svg"]
+                    .iter()
+                    .any(|mark| starts(mark))
+        }
+    }
+}
 
 /// 本の一覧表の項目の種類が、音声か動画か。
 #[cfg_attr(not(any(feature = "epub", feature = "web")), allow(dead_code))]
@@ -63,6 +123,8 @@ pub struct ResourceReader {
     pos: u64,
     media_type: Option<String>,
     cancel: Option<CancelToken>,
+    /// 読みか移動の途中で落ちた。中の位置と展開の進みが分からないので、もう読まない。
+    broken: bool,
 }
 
 enum Body {
@@ -118,6 +180,21 @@ impl fmt::Debug for ResourceReader {
 }
 
 impl ResourceReader {
+    fn guard<T>(&mut self, run: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
+        if self.broken {
+            return Err(io::Error::other(Error::corrupt(
+                "resource: the reader failed before",
+            )));
+        }
+        match crate::book::guard(|| Ok(run(self))) {
+            Ok(result) => result,
+            Err(panicked) => {
+                self.broken = true;
+                Err(io::Error::other(panicked))
+            }
+        }
+    }
+
     fn read_now(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // 取り消しを持たない読み手は、呼ぶ側の印を消さない。
         let _watch = self
@@ -142,15 +219,13 @@ impl ResourceReader {
 
 impl Read for ResourceReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        crate::book::guard(|| Ok(self.read_now(buf)))
-            .unwrap_or_else(|error| Err(io::Error::other(error)))
+        self.guard(|reader| reader.read_now(buf))
     }
 }
 
 impl Seek for ResourceReader {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        crate::book::guard(|| Ok(self.seek_now(to)))
-            .unwrap_or_else(|error| Err(io::Error::other(error)))
+        self.guard(|reader| reader.seek_now(to))
     }
 }
 
@@ -258,6 +333,7 @@ impl Book {
                     pos: 0,
                     media_type: None,
                     cancel: None,
+                    broken: false,
                 });
             }
             let (name, source) = self.source_of(href)?;
@@ -269,6 +345,7 @@ impl Book {
                     pos: 0,
                     media_type,
                     cancel: None,
+                    broken: false,
                 })
             }
             #[cfg(not(any(feature = "epub", feature = "web")))]
