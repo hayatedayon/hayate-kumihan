@@ -46,6 +46,9 @@ struct SeenLigature {
 /// 1 回の組版で控える、字形の無い字の種類の上限。
 const MAX_MISSING_CHARS: usize = 4096;
 
+/// `font-size-adjust` で量る量の、字の大きさに対する比の下限。
+const MIN_ASPECT: f32 = 0.05;
+
 pub(super) struct Shaper<'a> {
     pub(super) fs: &'a mut FontSystem,
     /// 組んでいる段落の本文の字（位置の順）。縦組みで欧文の中の省略記号とダッシュを見分けるのに
@@ -73,6 +76,8 @@ pub(super) struct Shaper<'a> {
     /// アプリが `math` に並べた家族のうち、入っている物。式のある章でだけ表の有無を見る。
     math_chosen: Vec<Arc<str>>,
     math_inks: HashMap<(fontdb::ID, u16), Option<(f32, f32)>>,
+    /// `font-size-adjust` で掛け直した字の大きさの上限（`font-size` の上限と同じ）。
+    size_cap: f32,
     /// `font-size-adjust` で量った、面ごとの量と字の大きさの比。
     aspects: HashMap<(fontdb::ID, AdjustMetric), Option<f32>>,
     math_glyphs: HashMap<(fontdb::ID, u16), Option<std::sync::Arc<super::math_table::GlyphMath>>>,
@@ -186,6 +191,7 @@ impl<'a> Shaper<'a> {
             math_chosen: Vec::new(),
             math_inks: HashMap::new(),
             aspects: HashMap::new(),
+            size_cap: f32::MAX,
             math_glyphs: HashMap::new(),
             math_constructions: HashMap::new(),
             installed: HashMap::new(),
@@ -213,6 +219,12 @@ impl<'a> Shaper<'a> {
             han: None,
             shared: None,
         }
+    }
+
+    /// `font-size-adjust` で掛け直した字の大きさも、`font-size` と同じ上限で止める。
+    pub(super) fn with_size_cap(mut self, cap: f32) -> Self {
+        self.size_cap = cap.max(1.0);
+        self
     }
 
     /// これまでに整形して、どの字体にも字形が無かった字を取り出す。
@@ -944,7 +956,8 @@ impl Shaper<'_> {
         if let Some(&found) = self.aspects.get(&(id, metric)) {
             return found;
         }
-        let found = self.measure_aspect(id, metric).filter(|a| *a > 0.0);
+        // 比がごく小さい面は、大きさを何十倍にもするので、量れない面として扱う。
+        let found = self.measure_aspect(id, metric).filter(|a| *a >= MIN_ASPECT);
         if self.aspects.len() < 1024 {
             self.aspects.insert((id, metric), found);
         }
@@ -976,7 +989,7 @@ impl Shaper<'_> {
     }
 
     /// `font-size-adjust`: 字ごとに選んだ面の量に合わせて、大きさと送りとずれを掛け直す。
-    /// 量れない面の字はそのままにする。
+    /// 量れない面の字はそのままにする。掛けた後の大きさは 1px から `size_cap` に収める。
     fn adjust_sizes(
         &mut self,
         raw: &mut [RawGlyph],
@@ -989,7 +1002,13 @@ impl Shaper<'_> {
                 continue;
             };
             let factor = target / aspect;
-            g.font_size *= factor;
+            // 値の丸め（1000 分の 1）の分のずれは掛けない。`from-font` の元の面の大きさが変わらない。
+            if (factor - 1.0).abs() < 2e-3 {
+                continue;
+            }
+            let size = (g.font_size * factor).clamp(1.0, self.size_cap);
+            let factor = size / g.font_size;
+            g.font_size = size;
             g.w *= factor;
             g.x_offset *= factor;
             g.y_offset *= factor;

@@ -23935,6 +23935,7 @@ fn layout_chapters_inner(
     // 漢字の代わりの字体は、本の言語、設定の既定の言語、OS の言語の順で決める。
     let han = book.han_form().or_else(|| settings.default_han());
     let mut shaper = Shaper::new(fs)
+        .with_size_cap(run.shared.font_size_cap(settings))
         .with_item_limit(run.shared.limits.items)
         .with_run_shared(run.shared)
         .with_own_fonts(font_aliases)
@@ -25000,6 +25001,60 @@ mod table_alloc_tests {
             .map(Item::advance)
             .sum();
         assert!(narrowest < head, "{narrowest} {head}");
+    }
+
+    /// 試験用の字体の x の高さを、表の単位で書き換えた物。
+    fn serif_with_x_height(height: i16) -> Vec<u8> {
+        let mut data = include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec();
+        let word = |d: &[u8], at: usize| u32::from_be_bytes(d[at..at + 4].try_into().unwrap());
+        let tables = usize::from(u16::from_be_bytes([data[4], data[5]]));
+        let os2 = (0..tables)
+            .map(|i| 12 + 16 * i)
+            .find(|&at| &data[at..at + 4] == b"OS/2")
+            .map(|at| word(&data, at + 8) as usize)
+            .unwrap();
+        data[os2 + 86..os2 + 88].copy_from_slice(&height.to_be_bytes());
+        data
+    }
+
+    /// `font-size-adjust` を指定した 20px の「x」の、字の大きさ。
+    fn adjusted_size(font: &[u8], value: &str, cap: f32) -> f32 {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(font.to_vec());
+        let family = db.faces().next().unwrap().families[0].0.clone();
+        let mut fs = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+        let mut computed = ComputedStyle {
+            font_family: Some(family),
+            ..ComputedStyle::default()
+        };
+        computed.font_size_adjust = SizeAdjust::parse(value).unwrap();
+        let style =
+            RunStyle::from_computed(&computed, &LayoutSettings::default(), &Default::default());
+        let mut shaper = Shaper::new(&mut fs).with_size_cap(cap);
+        let mut items = Vec::new();
+        push_horizontal_text(&mut shaper, "x", 20.0, &style, 0, &mut items);
+        items[0].first_glyph_mut().unwrap().font_size
+    }
+
+    #[test]
+    fn font_size_adjust_stays_within_the_font_size_range() {
+        let serif = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
+        assert_eq!(adjusted_size(serif, "60", 100.0), 100.0);
+        assert_eq!(adjusted_size(serif, "0", 100.0), 1.0);
+        // x の高さが 1 単位の字体は、量れない面としてそのままにする。
+        assert_eq!(adjusted_size(&serif_with_x_height(1), "0.5", 100.0), 20.0);
+    }
+
+    #[test]
+    fn a_font_without_an_x_height_is_measured_by_the_box_of_x() {
+        let font = serif_with_x_height(0);
+        let size = adjusted_size(&font, "0.5", 100.0);
+        // 「x」の囲みは表の x の高さ（2048 単位の 1108）に近い。
+        let expected = 20.0 * 0.5 / (1108.0 / 2048.0);
+        assert!(
+            (size - expected).abs() < 1.5 && size != 20.0,
+            "{size} {expected}"
+        );
     }
 
     #[test]
