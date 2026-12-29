@@ -1,5 +1,7 @@
 //! MathML の数式を、箱の寸法を持つ `Item::Math` に組む。
 
+mod stack;
+
 use super::math_dict::{self, Form, Properties};
 use super::math_table::MathMetrics;
 use super::{FamilyChoice, Glyph, Item, MathExtra, PlainBefore, RunStyle, ShapeStyle, Shaper};
@@ -48,6 +50,7 @@ mod consts {
 
 #[derive(Debug)]
 enum MathNode {
+    Stack(Box<stack::Stack>),
     /// 記号・数・文字の並び。`mi` が 1 字なら斜体。
     Token {
         text: String,
@@ -1299,6 +1302,7 @@ fn math_element(elem: &MathElem) -> MathNode {
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
     };
     match elem.tag.as_str() {
+        "mstack" | "mlongdiv" => stack::read(elem),
         "mi" | "mn" | "mo" | "mtext" | "ms" | "mchar" => {
             // `ms` の引用符は、指定があるときだけ出す（MathML Core は既定で出さない）。
             let quote = |name: &str| {
@@ -2774,6 +2778,7 @@ impl Typesetter<'_, '_> {
                 accent_under,
             } => self.under_over(base, under, over, (*accent, *accent_under), cx),
             MathNode::Table { rows, attrs } => self.table(rows, attrs, cx),
+            MathNode::Stack(stack) => self.stack(stack, cx),
         }
     }
 
@@ -3678,6 +3683,7 @@ fn assign_forms(node: &mut MathNode) {
             .iter_mut()
             .flat_map(|row| &mut row.cells)
             .for_each(|cell| assign_forms(&mut cell.node)),
+        MathNode::Stack(stack) => stack.nodes_mut().for_each(assign_forms),
         MathNode::Token { .. } | MathNode::Space { .. } | MathNode::Empty => {}
     }
 }
@@ -3716,6 +3722,11 @@ pub(super) fn math_item(
     (base_offset, before): (usize, &PlainBefore),
 ) -> Option<Item> {
     let root = parse_math_elems(markup)?;
+    if stack::too_large(&root) {
+        // 全体を本文の字にする。
+        shaper.math_spent = true;
+        return None;
+    }
     let mut node = math_node(&root);
     assign_forms(&mut node);
     let dots = shaper.math_dots.min(consts::MAX_FORMULA_DOTS);

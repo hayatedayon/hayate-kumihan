@@ -2832,3 +2832,6 @@ fn a_cff_font_of_the_book_stretches_fences_without_measuring_its_glyphs() {
         "{parts:?}"
     );
 }
+
+#[path = "math_stack_tests.rs"]
+mod stacks;

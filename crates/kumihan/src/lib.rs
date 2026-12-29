@@ -1583,6 +1583,8 @@ pub enum Limit {
     /// one chapter) and the dots of slanted lines and curves. Once a limit is
     /// used up, later operators are placed without parts and later lines are
     /// drawn plainly; no text is left out and the chapter is laid out in full.
+    /// The same warning is given when an `mstack` or `mlongdiv` has more than
+    /// 64 rows or 64 columns and the formula is set as text.
     /// The warning is given once for a chapter, and only when nothing heavier
     /// was left out ([`Limit::DisplayItems`], [`Limit::Pages`],
     /// [`Limit::BlockItems`] come first).

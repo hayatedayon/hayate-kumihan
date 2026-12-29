@@ -128,6 +128,8 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | `mmultiscripts` | `mprescripts` 以降を左の添字にし、`none` は空にする。左右それぞれ 64 組が上限 |
 | `munder`、`mover`、`munderover` | 上下の添え物。`accent`・`accentunder` が真なら添え物の字を小さくしない。`displaystyle` が偽で演算子が `movablelimits` なら、添え物は右の添字になる |
 | `mtable`、`mtr`、`mtd` | `columnalign`、`rowalign`、`columnspan`、`rowspan`、`columnlines`、`rowlines`、`frame`、`columnspacing`、`rowspacing`、`framespacing`、`equalrows`、`equalcolumns`、`displaystyle` が効く。欄の字は元の大きさのまま、行はベースラインでそろえる。背の高い式が次の行の字に掛かるときは、同じ行の字と式を一緒に上げ、上げ切れない分は行を広げる |
+| `mstack` | 行を桁の列にそろえて積む。`mn`、`mo`、`msrow`、`msgroup`（`position`、`shift`）、`msline`（`position`、`length`、`mslinethickness`）、`mscarries`（`position`）が効く。`stackalign` の既定は `decimalpoint` で、`decimalpoint` の属性で小数点の字を変えられる。桁の中の字は右にそろえる（`charalign`、`charspacing` は読まない）。繰り上がりは小さい字で上の行に置き、`location`、`crossout` は読まない。行は 64 まで、桁は 64 まで。超える式は全体を本文の字にする |
+| `mlongdiv` | `longdivstyle` は `lefttop`（既定）と `stackedrightright`。ほかの値は `lefttop`。行と桁の扱いは `mstack` と同じ |
 | `mfenced` | `open`、`close`、`separators` に対応 |
 | `mspace` | `width`、`height`、`depth` の分を空け、指定が無ければ 0。`width` を負にすると後ろが前に寄るが、式の頭から左へ 1em より先には出ない |
 | `mphantom` | 寸法だけを持ち、字は描かない |
