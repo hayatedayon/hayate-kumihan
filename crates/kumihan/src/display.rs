@@ -3479,9 +3479,10 @@ impl BlendMode {
 pub struct DisplayEffects {
     /// `box-shadow` / `text-shadow` layers (first painted on top).
     pub shadow: Vec<Shadow>,
-    /// Affine `transform` about the item centre, when set. The matrix takes
-    /// coordinates from the item's top-left corner, so it holds the move to the
-    /// centre and back.
+    /// Affine `transform` about the element's `transform-origin` (its centre by
+    /// default), when set. The matrix takes coordinates from the item's
+    /// top-left corner (a glyph's cell), so it holds the move to that origin and
+    /// back.
     pub transform: Option<Transform>,
     /// `clip-path`, resolved against the item box.
     pub clip: Option<ClipPath>,
@@ -4749,9 +4750,11 @@ impl std::fmt::Debug for ImageHandle {
 }
 
 /// Affine transform matrix `[a, b, c, d, e, f]` mapping
-/// `(x, y)` to `(a*x + c*y + e, b*x + d*y + f)`, in page
-/// coordinates. Layout resolves `transform` about the element
-/// box centre (or `transform-origin`) into this form.
+/// `(x, y)` to `(a*x + c*y + e, b*x + d*y + f)`.
+///
+/// Where `(0, 0)` is depends on what holds the matrix: in
+/// [`DisplayEffects::transform`] it is the top-left corner of the item, not of
+/// the page.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[allow(
     clippy::exhaustive_structs,
@@ -4989,7 +4992,8 @@ pub enum ClipPath {
     },
     /// `circle()`.
     Circle {
-        /// Radius.
+        /// Radius. A percentage is of `sqrt(w² + h²) / √2`, with `w` and `h`
+        /// the width and height of the element box.
         radius: ClipCoord,
         /// Horizontal centre.
         cx: ClipCoord,
