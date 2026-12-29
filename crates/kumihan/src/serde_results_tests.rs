@@ -3,6 +3,7 @@
 //! 結果の型は外から作れないので、クレートの中で作る。欄を足すとコンパイルが通らなくなり、
 //! 書き出しを足すと見本と合わなくなる。
 
+use serde_json::json;
 use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
@@ -553,5 +554,107 @@ fn samples_of_every_published_version_are_read() {
         parse::<SearchOptions>(version, "search-options-every-field");
         parse::<BookInfo>(version, "book-info");
         parse::<Cover>(version, "cover");
+    }
+}
+
+/// 書誌を JSON の値にして、警告の欄を置き換える。
+fn info_with_warnings(warnings: serde_json::Value) -> serde_json::Result<BookInfo> {
+    let mut value = serde_json::to_value(BookInfo {
+        all_warnings: true,
+        ..book_info()
+    })
+    .unwrap();
+    value["warnings"] = warnings;
+    serde_json::from_value(value)
+}
+
+#[test]
+fn every_kind_of_warning_is_read_back() {
+    let limits = [Limit::DisplayItems, Limit::TocEntries, Limit::InfoBytes];
+    let kinds = [
+        BookWarningKind::ChapterMissing,
+        BookWarningKind::ResourceMissing,
+        BookWarningKind::ResourceUnreadable,
+        BookWarningKind::ResourceUnsupported,
+        BookWarningKind::StyleSheetSkipped,
+        BookWarningKind::TocUnreadable,
+        BookWarningKind::TocTargetMissing,
+        BookWarningKind::AnnotationIgnored,
+        BookWarningKind::UnusedResource,
+        BookWarningKind::MoreWarnings,
+    ]
+    .into_iter()
+    .chain(limits.map(BookWarningKind::LimitReached));
+    for kind in kinds {
+        // 種類が増えたら、上の並びに足す。
+        match kind {
+            BookWarningKind::LimitReached(_)
+            | BookWarningKind::ChapterMissing
+            | BookWarningKind::ResourceMissing
+            | BookWarningKind::ResourceUnreadable
+            | BookWarningKind::ResourceUnsupported
+            | BookWarningKind::StyleSheetSkipped
+            | BookWarningKind::TocUnreadable
+            | BookWarningKind::TocTargetMissing
+            | BookWarningKind::AnnotationIgnored
+            | BookWarningKind::UnusedResource
+            | BookWarningKind::MoreWarnings => {}
+        }
+        let info = BookInfo {
+            warnings: vec![BookWarning { kind, href: None }],
+            all_warnings: true,
+            ..book_info()
+        };
+        let text = serde_json::to_string(&info).unwrap();
+        assert_eq!(serde_json::from_str::<BookInfo>(&text).unwrap(), info);
+    }
+}
+
+#[test]
+fn a_warning_of_an_unknown_kind_is_left_out() {
+    for unknown in [
+        json!("kind-of-a-later-version"),
+        json!({ "kind-of-a-later-version": [1, 2] }),
+        json!({ "limit-reached": "limit-of-a-later-version" }),
+        json!({ "limit-reached": { "limit-of-a-later-version": 3 } }),
+    ] {
+        let info = info_with_warnings(json!([
+            { "kind": "chapter-missing", "href": "a" },
+            { "kind": unknown, "href": null },
+        ]))
+        .unwrap_or_else(|error| panic!("{unknown}: {error}"));
+        assert_eq!(info.warnings().len(), 1, "{unknown}");
+        assert!(!info.has_all_warnings(), "{unknown}");
+    }
+    let known = info_with_warnings(json!([{ "kind": "chapter-missing", "href": null }])).unwrap();
+    assert!(known.has_all_warnings());
+}
+
+#[test]
+fn a_broken_warning_is_an_error() {
+    for broken in [
+        json!({ "kind": 5, "href": null }),
+        json!({ "href": null }),
+        json!({ "kind": "limit-reached", "href": null }),
+        json!({ "kind": {}, "href": null }),
+        json!({ "kind": { "limit-reached": 5 }, "href": null }),
+        json!({ "kind": { "chapter-missing": 5 }, "href": null }),
+        json!({ "kind": { "new-kind": 1, "other-kind": 2 }, "href": null }),
+        json!({ "kind": "new-kind", "href": 5 }),
+        json!("chapter-missing"),
+    ] {
+        assert!(info_with_warnings(json!([broken])).is_err(), "{broken}");
+    }
+}
+
+#[test]
+fn an_unknown_name_outside_the_warnings_is_an_error() {
+    for field in ["format", "protection", "writing_mode", "page_progression"] {
+        let mut value = serde_json::to_value(book_info()).unwrap();
+        value[field] = json!("name-of-a-later-version");
+        assert!(
+            serde_json::from_value::<BookInfo>(value).is_err(),
+            "{field}"
+        );
     }
 }

@@ -435,11 +435,12 @@ impl From<ChapterRange> for BookRange {
 /// [`LayoutSettings::FORMAT`](crate::LayoutSettings::FORMAT).
 ///
 /// The same number covers [`TextRange`], [`ChapterRange`], [`BookRange`],
-/// [`Highlight`](crate::Highlight), [`SearchOptions`](crate::SearchOptions),
-/// [`BookInfo`](crate::BookInfo) and [`Cover`](crate::book::Cover), which
-/// are written and read back. The results that calls give (search hits, the
-/// contents, notes, progress, the accessibility tree and the like) are only
-/// written, under the names of their fields or of the methods that read
+/// [`Highlight`](crate::Highlight) and
+/// [`SearchOptions`](crate::SearchOptions), which are written and read back.
+/// The facts of a book ([`BookInfo`](crate::BookInfo)) have their own number,
+/// [`BOOK_INFO_FORMAT`](crate::BOOK_INFO_FORMAT). The results that calls give
+/// (search hits, notes, progress, the accessibility tree and the like) are
+/// only written, under the names of their fields or of the methods that read
 /// them; fields may be added to them.
 ///
 /// These values are small and often many, so an application that saves them by

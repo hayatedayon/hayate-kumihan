@@ -100,6 +100,10 @@ pub struct SearchSummary {
 ///
 /// Two are equal when they name the same chapter and their errors have the same
 /// [`Error::kind`]; the messages and the underlying errors are not compared.
+///
+/// With the `serde` feature the error is written as its `kind` and its
+/// `message`. Act on `kind`; `message` is for people to read, and its words
+/// change between versions.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]

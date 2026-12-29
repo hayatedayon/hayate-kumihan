@@ -132,7 +132,8 @@ CSS の `image-rendering` で `pixelated` か `crisp-edges` を指定した画�
 MOBI の `mobi`・KFX の `kfx`・FB2 の `fb2`・PDF の `pdf`・CB7 の `cb7`・DOCX などの `documents`・HTML のファイルなどの `web`・Markdown などの `markup` は、`Cargo.toml` の `features` に足すと開けるようになり、`full` を足すと全部の形式を開けます。
 feature を足していない形式を開こうとすると、feature の名前が入った、対応していない形式のエラー（`ErrorKind::Unsupported`）になります。
 組版の設定や本の中の位置は、`serde` の feature を有効にすると、JSON などで保存して読み込めます。
-書誌（`BookInfo`）や強調（`Highlight`）も同じように保存して読み込め、検索の結果や目次などは書き出しだけができます。
+書誌（`BookInfo`）や強調（`Highlight`）も同じように保存して読み込め、検索の結果や注、読み進みなどは書き出しだけができます。
+見本の `library_scan` を `--features serde` を付けて実行すると、調べた書誌を JSON に書き出して読み戻します。
 保存する形はライブラリの版が上がると変わる場合がありますが、前の版で保存した内容は引き続き読み込めます。
 ライブラリが本の中の文字を数える方法が変わると、位置の番号が指す場所はずれることがあるので、長く残すしおりには `Book::cfi_for_position` で作る EPUB CFI が向いています。
 `cfi`・`notes`・`media_overlay` は `epub` を有効にしなくても使えるので、`aozora` だけを有効にしたビルドでも EPUB CFI があります。

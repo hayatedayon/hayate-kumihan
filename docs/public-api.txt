@@ -142,6 +142,7 @@ AnchorMatch | enum [non_exhaustive] | { Matched, MissingId, UnreadableChapter }
 AnchoredPosition | struct [non_exhaustive] | { position: BookPosition, anchor: AnchorMatch }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+BOOK_INFO_FORMAT | constant | u32
 BlendMode | enum [non_exhaustive] | { Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin

@@ -687,6 +687,7 @@ pub use formats::Format;
 pub use glyph_paint::{GlyphPaint, GlyphPaintStep};
 pub use info::{
     open_info, open_info_reader, opf_info, BookInfo, BookNavigation, ChapterInfo, Protection,
+    BOOK_INFO_FORMAT,
 };
 pub use layout::hyphenate::HyphenationPatterns;
 

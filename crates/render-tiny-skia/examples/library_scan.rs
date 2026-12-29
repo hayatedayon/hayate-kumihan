@@ -2,12 +2,15 @@
 //!
 //! `cargo run -p hayate-kumihan-render-tiny-skia --example library_scan -- [フォルダ] [--out 書き出し先]`
 //!
-//! `--features serde` を付けると、調べた書誌を書き出し先の `books.json` にも書く。
+//! `--features serde` を付けると、調べた書誌を書き出し先の `books.json` にも書き、読み戻して題を
+//! 表示する。
 
 pub mod sample;
 
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "serde")]
+use hayate_kumihan::BOOK_INFO_FORMAT;
 use hayate_kumihan::{BookInfo, CancelToken, OpenOptions, Protection};
 use sample::{Args, Result};
 
@@ -35,7 +38,7 @@ pub fn run(args: &Args) -> Result<()> {
     let cancel = CancelToken::new();
     let options = OpenOptions::default()
         .with_max_cover_bytes(8 * 1024 * 1024)
-        .with_cancel_token(cancel);
+        .with_cancel_token(cancel.clone());
     std::fs::create_dir_all(&args.out)?;
     // 本棚に保存する形。表紙のバイト列は入らない。
     #[cfg(feature = "serde")]
@@ -78,10 +81,34 @@ pub fn run(args: &Args) -> Result<()> {
         }
     }
     #[cfg(feature = "serde")]
-    std::fs::write(
-        args.out.join("books.json"),
-        serde_json::to_string_pretty(&shelf)?,
-    )?;
+    save_and_load(&args.out.join("books.json"), shelf, &folder, &options)?;
+    Ok(())
+}
+
+/// 書誌を番号と一緒に保存し、読み戻す。次に起動した時は、本を開かずに本棚を並べられる。
+#[cfg(feature = "serde")]
+fn save_and_load(
+    file: &Path,
+    books: Vec<serde_json::Value>,
+    folder: &Path,
+    options: &OpenOptions,
+) -> Result<()> {
+    let shelf = serde_json::json!({ "format": BOOK_INFO_FORMAT, "books": books });
+    std::fs::write(file, serde_json::to_string_pretty(&shelf)?)?;
+
+    let shelf: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file)?)?;
+    // 番号が違えば、保存した書誌の欄の意味が違う。
+    let same_format = shelf["format"] == BOOK_INFO_FORMAT;
+    for book in shelf["books"].as_array().into_iter().flatten() {
+        let name = book["file"].as_str().unwrap_or_default();
+        let saved = serde_json::from_value::<BookInfo>(book["info"].clone());
+        let info = match saved {
+            Ok(info) if same_format => info,
+            // 読めない記録は、本のファイルから読み直す。
+            _ => options.open_info(folder.join(name))?,
+        };
+        println!("saved: {}", info.title());
+    }
     Ok(())
 }
 

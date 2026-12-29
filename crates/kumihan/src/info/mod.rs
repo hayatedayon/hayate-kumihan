@@ -40,6 +40,26 @@ use crate::image::{image_dimensions, svg_dimensions};
 use crate::ErrorKind;
 use crate::WritingMode;
 
+/// The version of the shape of [`BookInfo`] and of the types that are only
+/// used inside it (such as [`Cover`](crate::book::Cover) and
+/// [`BookNavigation`]), when they are written with the `serde` feature. It is
+/// raised when the meaning or the shape of a field that is already there
+/// changes, not when a field is added. Those types can be read back on their
+/// own too, under the same number.
+///
+/// ```
+/// use hayate_kumihan::{BookInfo, BOOK_INFO_FORMAT};
+/// # fn keep(info: &BookInfo) {
+/// # #[cfg(feature = "serde")] {
+/// let saved = serde_json::json!({ "format": BOOK_INFO_FORMAT, "info": info });
+/// let read: BookInfo = serde_json::from_value(saved["info"].clone()).unwrap();
+/// # let _ = read;
+/// # }
+/// # let _ = (info, BOOK_INFO_FORMAT);
+/// # }
+/// ```
+pub const BOOK_INFO_FORMAT: u32 = 1;
+
 /// What keeps parts of a book from being read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -68,14 +88,28 @@ pub enum Protection {
 /// some things unknown (see [`BookInfo::writing_mode`]).
 ///
 /// With the `serde` feature the facts can be written and read back, to keep
-/// them for a list of books (see
-/// [`VALUE_FORMAT`](crate::VALUE_FORMAT) for the number to keep next to
-/// them). The bytes of the cover are not written: what is read back has the
-/// place, kind and size of the cover and no picture, so keep the thumbnail
-/// you made beside it.
+/// them for a list of books. Keep [`BOOK_INFO_FORMAT`] next to them, in a
+/// self-describing format such as JSON. The bytes of the cover are not
+/// written: what is read back has the place, kind and size of the cover and no
+/// picture, so keep the thumbnail you made beside it. The key `encrypted` of
+/// the cover says that the image is encrypted, so that there is no picture to
+/// read.
+///
+/// What an older version wrote is read by a newer one. A field that a later
+/// version adds is read as its default when it is missing, and the fields of
+/// 0.2.0 stay. In the other direction, a warning of a kind that the reading
+/// version does not know is left out, and
+/// [`has_all_warnings`](BookInfo::has_all_warnings) then says false; another
+/// name it does not know, such as a new [`Format`](crate::Format) or
+/// [`Protection`], is an error. When the facts cannot be read, read them again
+/// from the file with [`open_info`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(from = "crate::serde_shapes::BookInfoShape")
+)]
 pub struct BookInfo {
     pub(crate) format: Option<Format>,
     pub(crate) title: String,

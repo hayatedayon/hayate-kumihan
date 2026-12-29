@@ -75,6 +75,8 @@ fn examples_run_with_the_test_font() {
     example!(extract_text, [] as [&str; 0]);
     example!(html_card, ["card.png", "caption.png", "clamped.png"]);
     example!(library_scan, ["sample.epub.cover.png"]);
+    #[cfg(feature = "serde")]
+    assert!(out.join("books.json").is_file());
     std::fs::remove_dir_all(&out).unwrap();
 }
 

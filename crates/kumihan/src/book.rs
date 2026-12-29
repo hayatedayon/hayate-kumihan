@@ -2909,6 +2909,9 @@ impl Cover {
 }
 
 /// One table-of-contents entry, in document order.
+///
+/// With the `serde` feature, the position that [`TocItem::at`] points at is
+/// not written: an entry read back has the chapter and the fragment only.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
