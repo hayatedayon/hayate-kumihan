@@ -6855,8 +6855,11 @@ fn generated_content_into(
         if token == "/" {
             break;
         }
-        // `content: url(...)`: an image, or its alternative text when images are not wanted.
-        if token.to_ascii_lowercase().starts_with("url(") {
+        // `content: url(...)`, `image-set(...)`: an image, or its alternative text when images are
+        // not wanted.
+        let head = token.to_ascii_lowercase();
+        let single = head.starts_with("url(");
+        if single || head.starts_with("image-set(") || head.starts_with("-webkit-image-set(") {
             let mut alt = String::new();
             if tokens.peek().is_some_and(|t| t == "/") {
                 tokens.next();
@@ -6866,8 +6869,17 @@ fn generated_content_into(
             }
             match images.as_mut() {
                 Some(images) => {
-                    let url = crate::css::unquote_pub(token[4..].trim_end_matches(')').trim());
-                    images.push((out.len() - start, url, alt));
+                    let url = if single {
+                        Some(crate::css::unquote_pub(
+                            token[4..].trim_end_matches(')').trim(),
+                        ))
+                    } else {
+                        crate::css::image_url(&token)
+                    };
+                    match url {
+                        Some(url) => images.push((out.len() - start, url, alt)),
+                        None => out.push_str(&alt),
+                    }
                 }
                 None => out.push_str(&alt),
             }

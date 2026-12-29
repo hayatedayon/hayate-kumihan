@@ -1657,18 +1657,8 @@ pub(super) fn parse_chapter_limited(
                     let media_ok = media
                         .as_deref()
                         .is_none_or(|query| opts.media.is_some_and(|screen| screen.matches(query)));
-                    let type_ok = tag_attr(tag, "type").is_none_or(|t| {
-                        matches!(
-                            t.trim().to_ascii_lowercase().as_str(),
-                            "image/png"
-                                | "image/jpeg"
-                                | "image/gif"
-                                | "image/webp"
-                                | "image/svg+xml"
-                                | "image/avif"
-                                | "image/bmp"
-                        )
-                    });
+                    let type_ok =
+                        tag_attr(tag, "type").is_none_or(|t| crate::css::supported_image_type(&t));
                     if type_ok {
                         let candidate = tag_attr(tag, "srcset")
                             .and_then(|set| srcset_pick(&set))

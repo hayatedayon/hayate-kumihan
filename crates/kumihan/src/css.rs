@@ -25,11 +25,14 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+mod image_set;
 mod read;
 mod rotate;
 mod table_hints;
 mod valid;
 mod wide;
+
+pub(crate) use image_set::{image_url, supported_image_type};
 
 /// スタイルシートのセレクタが要求する要素間の関係（兄弟・子孫）。
 /// 組版前の XHTML 解析で不要な関係リスト構築を省くために使う。
@@ -2874,7 +2877,10 @@ impl StyleSheet {
             }
         }
         if origin == Origin::User {
-            decls.retain(|(_, value, _)| !value.to_ascii_lowercase().contains("url("));
+            decls.retain(|(_, value, _)| {
+                let value = value.to_ascii_lowercase();
+                !value.contains("url(") && !value.contains("image-set(")
+            });
         }
         if decls.is_empty() {
             return;
@@ -4738,14 +4744,15 @@ fn shows_one_background_picture(matched: &[MatchedDecl<'_>]) -> bool {
             .iter()
             .any(|d| props.contains(&d.5.as_ref()) && f(&d.6.to_ascii_lowercase()))
     };
-    has(&["background", "background-image"], &|v| v.contains("url("))
-        && (has(
-            &["background", "background-repeat", "background-size"],
-            &|v| {
-                v.split_whitespace()
-                    .any(|t| matches!(t, "no-repeat" | "cover" | "contain"))
-            },
-        ) || has(&["background-size"], &|v| v.trim() != "auto"))
+    has(&["background", "background-image"], &|v| {
+        v.contains("url(") || (v.contains("image-set(") && extract_url(v).is_some())
+    }) && (has(
+        &["background", "background-repeat", "background-size"],
+        &|v| {
+            v.split_whitespace()
+                .any(|t| matches!(t, "no-repeat" | "cover" | "contain"))
+        },
+    ) || has(&["background-size"], &|v| v.trim() != "auto"))
 }
 
 /// 継承するプロパティだけを親から受け取り、残りは初期値にした計算済みのスタイル。
@@ -7225,7 +7232,10 @@ fn apply_list_table_declaration(
                     style.list_style_position = ListStylePosition::parse(&t);
                 } else if t == "none" {
                     none = true;
-                } else if t.starts_with("url(") {
+                } else if t.starts_with("url(")
+                    || t.starts_with("image-set(")
+                    || t.starts_with("-webkit-image-set(")
+                {
                     style.list_style_image = extract_url(&token);
                 } else if t.starts_with(['"', '\'']) || t.starts_with("symbols(") {
                     kind = Some(token);
@@ -7639,13 +7649,7 @@ fn src_urls(value: &str) -> Vec<String> {
 }
 
 fn extract_url(v: &str) -> Option<String> {
-    let start = v.find("url(")? + 4;
-    let (url, _) = url_token(&v[start..])?;
-    if url.is_empty() {
-        None
-    } else {
-        Some(url.to_string())
-    }
+    image_set::image_url(v)
 }
 
 /// 引用符の中の `\"` などを、書いた字に戻す。
@@ -7662,8 +7666,8 @@ fn unescape_url(url: &str) -> Cow<'_, str> {
     Cow::Owned(plain)
 }
 
-/// コメントと文字列の外の `url()` と、`@import` の後ろの文字列を、`map` が返す参照に書き換える。
-/// `imports` が偽なら、`url()` だけを読む。
+/// コメントと文字列の外の `url()`、`image-set()` の直下の文字列と、`@import` の後ろの文字列を、
+/// `map` が返す参照に書き換える。`imports` が偽なら、`@import` の文字列は読まない。
 pub(crate) fn map_urls(
     css: &str,
     imports: bool,
@@ -7687,6 +7691,8 @@ pub(crate) fn map_urls(
     let mut written = 0;
     let mut at = 0;
     let mut import = false;
+    // 丸かっこの深さと、`image-set(` を開いた深さ。
+    let (mut depth, mut set) = (0usize, None);
     // `@namespace` の文の中。名前空間の URL は参照ではないので、書き換えない。
     let mut namespace = false;
     let word_goes_on = |at: usize| {
@@ -7703,7 +7709,7 @@ pub(crate) fn map_urls(
             }
             quote @ (b'"' | b'\'') => {
                 let end = string_end(at + 1, quote);
-                if import {
+                if import || set == Some(depth) {
                     if let Some(new) = map(&unescape_url(&css[at + 1..end])) {
                         out.push_str(&css[written..at + 1]);
                         out.push_str(&quoted(&new).replace('\'', "\\'"));
@@ -7725,6 +7731,21 @@ pub(crate) fn map_urls(
             b';' | b'{' | b'}' => {
                 namespace = false;
                 import = false;
+                (depth, set) = (0, None);
+                at += 1;
+            }
+            b'(' => {
+                depth += 1;
+                if set.is_none() && image_set::opens_image_set(&bytes[..at]) {
+                    set = Some(depth);
+                }
+                at += 1;
+            }
+            b')' => {
+                if set == Some(depth) {
+                    set = None;
+                }
+                depth = depth.saturating_sub(1);
                 at += 1;
             }
             _ if starts(at, b"url(")
@@ -7832,6 +7853,13 @@ pub(crate) fn font_face_data_urls(css: &str) -> Vec<(std::ops::Range<usize>, Cow
 /// 値の中の `url(data:…)` を短い名前に置き換える。宣言の値は当たる要素ごとに写すので、
 /// 長いままにしない。置き換えた URL は `found` に控える。`data:` が無ければ `None`。
 fn name_data_urls(value: &str, found: &mut HashMap<String, Arc<str>>) -> Option<String> {
+    let as_urls = if value.contains('(') {
+        image_set::data_strings_as_urls(value)
+    } else {
+        None
+    };
+    let changed = as_urls.is_some();
+    let value = as_urls.as_deref().unwrap_or(value);
     let mut out = String::new();
     let mut copied = 0;
     let mut at = 0;
@@ -7853,7 +7881,7 @@ fn name_data_urls(value: &str, found: &mut HashMap<String, Arc<str>>) -> Option<
         found.entry(name).or_insert_with(|| Arc::from(&*url));
     }
     if copied == 0 {
-        return None;
+        return changed.then(|| value.to_string());
     }
     out.push_str(&value[copied..]);
     Some(out)

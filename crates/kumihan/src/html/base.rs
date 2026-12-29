@@ -75,11 +75,19 @@ impl Rewritable {
 
 /// 値の中の `url(` の数。
 fn count_urls(value: &str) -> usize {
-    value
-        .as_bytes()
-        .windows(4)
-        .filter(|at| at.eq_ignore_ascii_case(b"url("))
-        .count()
+    let has = |word: &[u8]| {
+        value
+            .as_bytes()
+            .windows(word.len())
+            .filter(|at| at.eq_ignore_ascii_case(word))
+            .count()
+    };
+    // `image-set()` の候補は文字列でも書ける。
+    let strings = match has(b"image-set(") {
+        0 => 0,
+        _ => value.matches(['"', '\'']).count() / 2,
+    };
+    has(b"url(") + strings
 }
 
 /// `start` の開きタグが行内の `svg`・`math` なら、閉じタグの後ろの位置。中は HTML の要素では

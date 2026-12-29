@@ -5989,6 +5989,16 @@ mod tests {
                 format!(".b {{ {box_}; --a: url({raster}); background-image: var(--a) }}"),
             ),
             (
+                "image-set",
+                "<div class=\"b\">背景</div>".to_string(),
+                format!(".b {{ {box_}; background-image: image-set(\"{raster}\" 1x) }}"),
+            ),
+            (
+                "content",
+                "<div class=\"b\">項目</div>".to_string(),
+                format!(".b::before {{ content: -webkit-image-set(url({raster}) 2x) }}"),
+            ),
+            (
                 "border",
                 "<div class=\"b\">線</div>".to_string(),
                 format!(".b {{ border: 8px solid; border-image: url({raster}) 2 }}"),
