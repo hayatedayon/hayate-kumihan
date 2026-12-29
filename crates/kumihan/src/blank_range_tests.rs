@@ -153,7 +153,8 @@ fn line_feeds_inside_a_paragraph_do_not_lengthen_its_accessibility_node() {
 #[test]
 fn a_link_in_a_blank_paragraph_does_not_take_in_the_link_after_it() {
     let links = |body: &str| {
-        crate::contents::book_links(&book(body, false, ""))
+        book(body, false, "")
+            .links()
             .unwrap()
             .into_iter()
             .map(|l| (l.at.char_offset.get(), l.text))
@@ -263,7 +264,7 @@ fn ranges_of(book: &Book) -> String {
         assert!(segment.range.range().end().get() <= len, "{segment:?}");
         out += &format!("{segment:?}\n");
     }
-    for link in crate::contents::book_links(book).unwrap() {
+    for link in book.links().unwrap() {
         // 空白だけのリンクは、抜いたほうに無い。
         if !link.text.trim().is_empty() {
             assert!(link.at.char_offset.get() < len, "{link:?}");
@@ -347,8 +348,8 @@ fn a_long_blank_paragraph_is_checked_once_for_accessibility() {
 
 #[test]
 fn a_long_blank_paragraph_is_checked_a_few_times_when_listed_and_laid_out() {
-    assert_blank_check_is_not_repeated("book_links", |book| {
-        crate::contents::book_links(&book).unwrap();
+    assert_blank_check_is_not_repeated("links", |book| {
+        book.links().unwrap();
     });
     assert_blank_check_is_not_repeated("layout", |book| {
         Engine::new()
@@ -360,7 +361,8 @@ fn a_long_blank_paragraph_is_checked_a_few_times_when_listed_and_laid_out() {
 }
 
 fn link_list(body: &str) -> Vec<(usize, String)> {
-    crate::contents::book_links(&book(body, false, ""))
+    book(body, false, "")
+        .links()
         .unwrap()
         .into_iter()
         .map(|l| (l.at.char_offset.get(), l.text))

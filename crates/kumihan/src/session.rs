@@ -842,9 +842,9 @@ impl BookSession {
     }
 
     /// Which way page-turn keys move for pages laid out with `settings`. See
-    /// [`effective_page_progression`](crate::contents::effective_page_progression).
+    /// [`Book::effective_page_progression`].
     pub fn page_progression(&self, settings: &LayoutSettings) -> PageProgressionDirection {
-        crate::contents::effective_page_progression(&self.book, settings.writing_mode)
+        self.book.effective_page_progression(settings.writing_mode)
     }
 
     /// The key of the fonts and limits this book is laid out with now: the fonts of the
@@ -6278,7 +6278,8 @@ mod tests {
             ),
         ] {
             let book = book_with_resources(name, html, "");
-            let sources: Vec<_> = crate::contents::book_images(&book)
+            let sources: Vec<_> = book
+                .chapter_images()
                 .unwrap()
                 .into_iter()
                 .map(|image| image.source)
@@ -6311,7 +6312,8 @@ mod tests {
              <svg width=\"1\" height=\"1\"></svg><img src=\"DATA:;base64,aGVsbG8=\"></p>",
             "",
         );
-        let found: Vec<_> = crate::contents::book_images(&book)
+        let found: Vec<_> = book
+            .chapter_images()
             .unwrap()
             .iter()
             .map(|image| image.bytes(&book).unwrap().map(|bytes| bytes.to_vec()))
@@ -6374,7 +6376,8 @@ mod tests {
             let png = book.images.values().next().unwrap().clone();
             book.images.insert(file.to_string(), png);
             book.chapters[0].href = chapter.to_string();
-            let sources: Vec<_> = crate::contents::book_images(&book)
+            let sources: Vec<_> = book
+                .chapter_images()
                 .unwrap()
                 .into_iter()
                 .map(|image| image.source)

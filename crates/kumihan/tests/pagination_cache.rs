@@ -1,7 +1,6 @@
 //! `PaginationCache` の検査: 組んだ境から作る、章ごとに足して作る、引く、保存して読み戻す、
 //! 使えるかを調べる。
 use hayate_kumihan::cache::{CacheError, PaginationCache, StaleReason};
-use hayate_kumihan::reading::page_labels;
 use hayate_kumihan::{
     Book, BookBuilder, BookPosition, ChapterSpec, CharOffset, Color, Engine, Error, ErrorKind,
     LayoutControl, LayoutSettings, NonLinear, TocItem,
@@ -120,7 +119,7 @@ fn a_cache_gives_the_page_labels_of_the_pages() {
     let cache = PaginationCache::from_pagination(&layout.pagination()).unwrap();
     assert_eq!(
         cache.page_labels(&book).unwrap(),
-        page_labels(&book, &layout.pages).unwrap()
+        book.page_labels(&layout.pages).unwrap()
     );
 }
 

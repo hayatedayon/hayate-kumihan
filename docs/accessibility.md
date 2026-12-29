@@ -57,7 +57,7 @@ Android と iOS の役割は未確認のため表に入れておらず、Android
 ## 本の中の場所から節を引く
 
 ページの一覧の項目や読み上げ音声の区間は、その `fragment`（要素の id）を `A11yTree::range_of_element_id` に渡して字の範囲を引き、`node_for_range` でその範囲を持つ節を引きます。
-注の参照からは、`notes::footnote_for_href` が返す `range` を同じ `node_for_range` に渡すと、注の本体の節を引けます。
+注の参照からは、`Book::footnote_for_href` が返す `range` を同じ `node_for_range` に渡すと、注の本体の節を引けます。
 範囲が二つの節にまたがるときは両方を含むいちばん近い節が返り、空の範囲では、その位置に空の節があればその節が返ります。
 
 ## 隠れた要素と上限

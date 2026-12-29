@@ -925,9 +925,7 @@ fn a_formula_with_alttext_can_label_a_note_reference() {
     let body = "<p>本文<a epub:type=\"noteref\" href=\"#n\">\
                 <math display=\"block\" alttext=\"*\"><mo>*</mo></math></a></p>\
                 <aside epub:type=\"footnote\" id=\"n\"><p>注の中身</p></aside>";
-    let references = crate::notes::note_references(&book(body))
-        .unwrap()
-        .references;
+    let references = book(body).note_references().unwrap().references;
     assert_eq!(references.len(), 1, "{references:?}");
     assert_eq!(references[0].label, "*");
 }
@@ -987,9 +985,7 @@ fn a_typeset_formula_can_label_a_note_reference() {
          <aside epub:type=\"footnote\" id=\"n\"><p>注の中身</p></aside>",
         math("<mn>1</mn>")
     );
-    let references = crate::notes::note_references(&book(&body))
-        .unwrap()
-        .references;
+    let references = book(&body).note_references().unwrap().references;
     assert_eq!(references.len(), 1, "{references:?}");
     assert_eq!(references[0].label, "1");
 }

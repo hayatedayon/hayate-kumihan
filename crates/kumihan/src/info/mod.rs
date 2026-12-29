@@ -303,7 +303,7 @@ impl BookInfo {
     /// Which way the pages are turned, when it is known: what
     /// `Book::page_progression` holds once the book is open. A vertical book
     /// that declares no direction may say left to right here;
-    /// [`crate::effective_page_progression`] gives the way its pages are turned.
+    /// [`Book::effective_page_progression`] gives the way its pages are turned.
     ///
     /// [`Book::info`] always knows it. [`open_info`] says `None` where what it
     /// reads does not give the direction: an EPUB whose package document has no

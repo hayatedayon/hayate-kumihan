@@ -4,8 +4,7 @@
 mod common;
 
 use common::*;
-use hayate_kumihan::contents::{toc_entry_at, toc_entry_index_at, toc_path_at};
-use hayate_kumihan::reading::{bookmark_heading, reading_progress};
+use hayate_kumihan::NonLinear;
 use hayate_kumihan::{
     BookPosition, BookRange, ChapterRange, CharOffset, Color, Engine, Highlight, TextRange,
 };
@@ -48,12 +47,12 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
         for offset in EXTREMES {
             let at = BookPosition::new(chapter, CharOffset::new(offset));
             let _ = at.page_in(&pages);
-            let _ = toc_entry_index_at(&book, at);
-            let _ = toc_entry_at(&book, at);
-            let _ = toc_path_at(&book, at);
+            let _ = book.toc_entry_index_at(at);
+            let _ = book.toc_entry_at(at);
+            let _ = book.toc_path_at(at);
             let _ = book.overlay_time_for_offset(at);
-            let _ = bookmark_heading(&book, at);
-            let _ = reading_progress(&book, at);
+            let _ = book.heading_at(at);
+            let _ = book.reading_progress(at, NonLinear::OutOfFlow);
             let _ = book.dictionary_lookup(at, offset).unwrap();
             let _ = book.word_range_at(at).unwrap();
             let _ = book.sentence_range_at(at).unwrap();

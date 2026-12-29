@@ -4,7 +4,7 @@
 
 pub mod sample;
 
-use hayate_kumihan::{notes, LinkAction};
+use hayate_kumihan::LinkAction;
 use hayate_kumihan_render_tiny_skia::Renderer;
 use sample::{Args, Result};
 
@@ -41,7 +41,7 @@ pub fn run(args: &Args) -> Result<()> {
     }
 
     // 注。呼んでいる字と、注の本文。
-    for reference in notes::note_references(session.book())?.references {
+    for reference in session.book().note_references()?.references {
         if let Some(note) = reference.note {
             println!("note {} {}", reference.label, note.text);
         }

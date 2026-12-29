@@ -6,8 +6,8 @@ mod common;
 use common::scaling::{self, Stopwatch};
 use common::{epub_bytes, png_gray1, xhtml, EpubItem};
 use hayate_kumihan::{
-    formats::Format, notes::footnote_for_href, AnchorMatch, Engine, LayoutSettings,
-    LayoutWarningKind, LinkArea, OpenOptions, Page, Rect,
+    formats::Format, AnchorMatch, Engine, LayoutSettings, LayoutWarningKind, LinkArea, OpenOptions,
+    Page, Rect,
 };
 
 const FONT: &str = concat!(
@@ -264,7 +264,8 @@ fn a_note_reference_image_leads_to_the_same_note_as_a_text_reference() {
             .open_bytes(&book(&body, vertical), Format::Epub)
             .unwrap();
         for link in links {
-            assert!(footnote_for_href(&book, link.target().href())
+            assert!(book
+                .footnote_for_href(link.target().href())
                 .unwrap()
                 .is_some());
         }

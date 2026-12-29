@@ -20660,7 +20660,9 @@ fn layout_chapters_inner(
         names: PageNames::default(),
         cache: HashMap::default(),
     };
-    let rtl = crate::contents::effective_page_progression(book, settings.writing_mode).is_rtl();
+    let rtl = book
+        .effective_page_progression(settings.writing_mode)
+        .is_rtl();
 
     // 字形を増やす余地は、組む章の大きさに比例させる。章の結果は、章の中身と設定と字体だけで決まる。
     let chapter_chars: usize = range

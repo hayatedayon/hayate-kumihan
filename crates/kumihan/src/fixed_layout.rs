@@ -9,7 +9,6 @@ use std::collections::HashMap;
 
 use crate::book::ReadNotes;
 use crate::book::{Book, FixedLayoutPage, PageProgressionDirection, PageSpreadSide};
-use crate::contents::effective_page_progression;
 #[cfg(feature = "epub")]
 use crate::css::{ComputedStyle, ObjectFit, ResolveContext, StyleSheet};
 use crate::display::{
@@ -235,7 +234,7 @@ pub fn fixed_layout_spreads_with_options(
     {
         return Vec::new();
     }
-    let book_direction = effective_page_progression(book, None);
+    let book_direction = book.effective_page_progression(None);
     let direction = options.direction.unwrap_or(book_direction);
     let rtl = direction.is_rtl();
     // Reversing the page-turn direction flips declared sides.

@@ -44,11 +44,11 @@ fn a_horizontal_right_to_left_book_is_spread_from_the_right() {
     .into();
     assert!(!book.vertical);
     assert_eq!(
-        crate::contents::effective_page_progression(&book, None),
+        book.effective_page_progression(None),
         crate::book::PageProgressionDirection::Rtl
     );
-    assert!(crate::contents::effective_page_progression(&book, None).is_rtl());
-    let direction = crate::contents::effective_page_progression(&book, None);
+    assert!(book.effective_page_progression(None).is_rtl());
+    let direction = book.effective_page_progression(None);
     let pages = crate::Engine::new()
         .session(book)
         .unwrap()

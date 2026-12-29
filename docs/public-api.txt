@@ -202,10 +202,24 @@ Book | struct | {  ..private }
     .resolve_cfi:fn(self: &Self, cfi: &str) -> Result<BookPosition>
     .resolve_cfi_range:fn(self: &Self, cfi: &str) -> Result<BookRange>
     .resolve_cfis:fn<S>(self: &Self, cfis: &[S]) -> Vec<Result<CfiResolution<BookRange>>>
+    .effective_page_progression:fn(self: &Self, writing_mode: Option<WritingMode>) -> PageProgressionDirection
+    .toc_entry_index_at:fn(self: &Self, position: BookPosition) -> Result<Option<usize>>
+    .toc_entry_at:fn(self: &Self, position: BookPosition) -> Result<Option<&TocEntry>>
+    .toc_path_at:fn(self: &Self, position: BookPosition) -> Result<Vec<&TocEntry>>
+    .stats:fn(self: &Self) -> Result<BookStats>
+    .links:fn(self: &Self) -> Result<Vec<BookLink>>
+    .external_links:fn(self: &Self) -> Result<Vec<BookLink>>
+    .chapter_images:fn(self: &Self) -> Result<Vec<ChapterImage>>
     .cover_thumbnail_png:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Option<Vec<u8>>>
     .overlay_time_for_offset:fn(self: &Self, position: BookPosition) -> Result<Option<u64>>
     .overlay_total_duration_ms:fn(self: &Self) -> u64
+    .footnotes:fn(self: &Self) -> Result<FootnoteList>
+    .note_references:fn(self: &Self) -> Result<NoteReferenceList>
+    .footnote_for_href:fn(self: &Self, href: &str) -> Result<Option<Footnote>>
+    .reading_progress:fn(self: &Self, position: BookPosition, non_linear: NonLinear) -> Result<ReadingProgress>
+    .page_labels:fn(self: &Self, pages: &[Page]) -> Result<Vec<PageLabel>>
     .dictionary_context:fn(self: &Self, selection: ChapterRange, context_chars: usize) -> Result<Option<DictionaryContext>>
+    .heading_at:fn(self: &Self, position: BookPosition) -> Result<Option<String>>
     .search:fn(self: &Self, query: &str, options: &SearchOptions) -> Result<SearchResults>
     .search_each:fn(self: &Self, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<SearchSummary>
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Result<Option<ChapterRange>>
@@ -257,6 +271,9 @@ BookInfo | struct [non_exhaustive] | {  ..private }
     .renditions:fn(self: &Self) -> &[PublicationRendition]
     .warnings:fn(self: &Self) -> &[BookWarning]
     .navigation:fn(self: &Self) -> Option<&BookNavigation>
+BookLink | struct [non_exhaustive] | { at: BookPosition, target: Option<BookPosition>, text: String, href: Arc<str>, kind: LinkKind }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 BookNavigation | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -314,6 +331,9 @@ BookSession | struct | {  ..private }
     .fixed_layout_single_page_typeset_with:fn(self: &mut Self, page_index: usize, viewport_width: f32, viewport_height: f32, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Option<PageLayout>>
     .layout_chapter_scroll:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, mode: ScrollMode) -> Result<PageLayout>
     .layout_chapter_scroll_with:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, mode: ScrollMode, control: LayoutControl<'_>) -> Result<PageLayout>
+BookStats | struct [non_exhaustive] | { chapters: Vec<ChapterStats>, total_chars: usize, total_chars_all: usize, total_images: usize, total_links: usize, toc_entries: usize, unread: Vec<UnreadChapter> }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 BookWarning | struct [non_exhaustive] | { kind: BookWarningKind, href: Option<String> }
     traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -368,6 +388,10 @@ ChapterCfi | struct | {  ..private }
     .resolve:fn(self: &Self, cfi: &str) -> Result<CharOffset>
     .resolve_range:fn(self: &Self, cfi: &str) -> Result<TextRange>
     .resolve_detailed:fn(self: &Self, cfi: &str) -> Result<CfiResolution<TextRange>>
+ChapterImage | struct [non_exhaustive] | { at: BookPosition, source: ImageSource, alt: String ..private }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .bytes:fn(self: &Self, book: &Book) -> Result<Option<Arc<[u8]>>>
 ChapterInfo | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -407,6 +431,9 @@ ChapterSpec | struct | {  ..private }
     .from_text:fn<impl Into<String>>(href: impl Into, text: &str) -> Self
     .with_linear:fn(self: Self, linear: bool) -> Self
     .with_idref:fn<impl Into<String>>(self: Self, idref: impl Into) -> Self
+ChapterStats | struct [non_exhaustive] | { chapter_index: usize, href: String, linear: bool, chars: usize, images: usize, links: usize }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 CharOffset | struct | (_)
     traits: Add, AddAssign, Clone, Copy, Debug, Default, Display, Eq, From, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -790,6 +817,9 @@ ImagePlacement | struct | {  ..private }
 ImageRendering | enum [non_exhaustive] | { Auto, Pixelated }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+ImageSource | enum [non_exhaustive] | { Book(String), External(String), Data, InlineSvg }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 Item | enum [non_exhaustive] | { Glyphs(GlyphRun<'a>), Rect(RectView<'a>), Image(&'a ImagePlacement), PushLayer(Layer<'a>), PopLayer }
     traits: Clone, Copy, Debug
     auto: Send, Sync, Unpin
@@ -895,6 +925,9 @@ LinkArea | struct | {  ..private }
     auto: Send, Sync, Unpin
     .rect:fn(self: &Self) -> Rect
     .target:fn(self: &Self) -> &LinkTarget
+LinkKind | enum [non_exhaustive] | { Internal, External }
+    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 LinkTarget | enum [non_exhaustive] | { Internal{href: Arc<str>, chapter_index: usize}, External{href: Arc<str>} }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -913,6 +946,12 @@ NonLinear | enum | { OutOfFlow, InFlow }
     auto: Send, Sync, Unpin
 NoteKind | enum [non_exhaustive] | { Footnote, Endnote, Rearnote, Aside }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+NoteReference | struct [non_exhaustive] | { range: ChapterRange, target: Option<BookPosition>, label: String, href: Arc<str>, note: Option<Footnote> }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+NoteReferenceList | struct [non_exhaustive] | { references: Vec<NoteReference>, truncated: bool }
+    traits: Clone, Debug, Default
     auto: Send, Sync, Unpin
 OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<Size>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken>, password: Option<String> ..private }
     traits: Clone, Debug, Default
@@ -1005,6 +1044,12 @@ PageFlow | struct | {  ..private }
     .SIDEWAYS_LR: const Self
     .lines:fn(self: &Self) -> FlowDirection
     .inline:fn(self: &Self) -> FlowDirection
+PageLabel | struct [non_exhaustive] | { page_index: usize, label: String, print_label: Option<String>, source: PageLabelSource }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+PageLabelSource | enum [non_exhaustive] | { Print, Sequential }
+    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 PageLayout | struct [non_exhaustive] | { page: Page, warnings: Vec<LayoutWarning> ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
@@ -1069,6 +1114,9 @@ PublicationRendition | struct [non_exhaustive] | { index: usize, package_href: S
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 RadialBrush | struct [non_exhaustive] | { c0: Point, r0: f32, c1: Point, r1: f32, stops: Vec<ColorStop>, spread: GradientSpread }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+ReadingProgress | struct [non_exhaustive] | { position: BookPosition, chapter_fraction: f32, book_fraction: f32, chars_before: usize, total_chars: usize, remaining_chars: usize, unread: Vec<UnreadChapter> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 Rect | struct | { x: f32, y: f32, width: f32, height: f32 }
@@ -1417,10 +1465,24 @@ book::Book | struct | {  ..private }
     .resolve_cfi:fn(self: &Self, cfi: &str) -> Result<BookPosition>
     .resolve_cfi_range:fn(self: &Self, cfi: &str) -> Result<BookRange>
     .resolve_cfis:fn<S>(self: &Self, cfis: &[S]) -> Vec<Result<CfiResolution<BookRange>>>
+    .effective_page_progression:fn(self: &Self, writing_mode: Option<WritingMode>) -> PageProgressionDirection
+    .toc_entry_index_at:fn(self: &Self, position: BookPosition) -> Result<Option<usize>>
+    .toc_entry_at:fn(self: &Self, position: BookPosition) -> Result<Option<&TocEntry>>
+    .toc_path_at:fn(self: &Self, position: BookPosition) -> Result<Vec<&TocEntry>>
+    .stats:fn(self: &Self) -> Result<BookStats>
+    .links:fn(self: &Self) -> Result<Vec<BookLink>>
+    .external_links:fn(self: &Self) -> Result<Vec<BookLink>>
+    .chapter_images:fn(self: &Self) -> Result<Vec<ChapterImage>>
     .cover_thumbnail_png:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Option<Vec<u8>>>
     .overlay_time_for_offset:fn(self: &Self, position: BookPosition) -> Result<Option<u64>>
     .overlay_total_duration_ms:fn(self: &Self) -> u64
+    .footnotes:fn(self: &Self) -> Result<FootnoteList>
+    .note_references:fn(self: &Self) -> Result<NoteReferenceList>
+    .footnote_for_href:fn(self: &Self, href: &str) -> Result<Option<Footnote>>
+    .reading_progress:fn(self: &Self, position: BookPosition, non_linear: NonLinear) -> Result<ReadingProgress>
+    .page_labels:fn(self: &Self, pages: &[Page]) -> Result<Vec<PageLabel>>
     .dictionary_context:fn(self: &Self, selection: ChapterRange, context_chars: usize) -> Result<Option<DictionaryContext>>
+    .heading_at:fn(self: &Self, position: BookPosition) -> Result<Option<String>>
     .search:fn(self: &Self, query: &str, options: &SearchOptions) -> Result<SearchResults>
     .search_each:fn(self: &Self, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<SearchSummary>
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Result<Option<ChapterRange>>
@@ -1642,14 +1704,6 @@ contents::ImageSource | enum [non_exhaustive] | { Book(String), External(String)
 contents::LinkKind | enum [non_exhaustive] | { Internal, External }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-contents::book_images | function | fn(book: &Book) -> Result<Vec<ChapterImage>>
-contents::book_links | function | fn(book: &Book) -> Result<Vec<BookLink>>
-contents::book_stats | function | fn(book: &Book) -> Result<BookStats>
-contents::effective_page_progression | function | fn(book: &Book, writing_mode: Option<WritingMode>) -> PageProgressionDirection
-contents::external_links | function | fn(book: &Book) -> Result<Vec<BookLink>>
-contents::toc_entry_at | function | fn(book: &Book, position: BookPosition) -> Result<Option<&TocEntry>>
-contents::toc_entry_index_at | function | fn(book: &Book, position: BookPosition) -> Result<Option<usize>>
-contents::toc_path_at | function | fn(book: &Book, position: BookPosition) -> Result<Vec<&TocEntry>>
 cover | mod | 
 cover::CoverImage | struct [non_exhaustive] | { href: String, media_type: String, width: Option<u32>, height: Option<u32>, bytes: Arc<[u8]> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
@@ -2164,9 +2218,6 @@ notes::NoteReferenceList | struct [non_exhaustive] | { references: Vec<NoteRefer
 notes::PreparedLinks | struct [non_exhaustive] | { unread: Vec<UnreadChapter>, truncated: bool }
     traits: Clone, Debug, Default
     auto: Send, Sync, Unpin
-notes::footnote_for_href | function | fn(book: &Book, href: &str) -> Result<Option<Footnote>>
-notes::footnotes | function | fn(book: &Book) -> Result<FootnoteList>
-notes::note_references | function | fn(book: &Book) -> Result<NoteReferenceList>
 open | function | fn<impl AsRef<Path>>(path: impl AsRef) -> Result<Book>
 open_bytes | function | fn(bytes: &[u8], format: Format) -> Result<Book>
 open_info | function | fn<impl AsRef<Path>>(path: impl AsRef) -> Result<BookInfo>
@@ -2198,11 +2249,7 @@ reading::Spread | struct [non_exhaustive] | { index: usize, left_page: Option<us
 reading::SpreadOptions | struct [non_exhaustive] | { page_width: f32, page_height: f32, gutter: f32, cover_alone: bool, direction: PageProgressionDirection }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-reading::bookmark_heading | function | fn(book: &Book, position: BookPosition) -> Result<Option<String>>
 reading::joins_spread | function | fn(mode: WritingMode, gutter: f32) -> bool
-reading::page_labels | function | fn(book: &Book, pages: &[Page]) -> Result<Vec<PageLabel>>
-reading::reading_progress | function | fn(book: &Book, position: BookPosition) -> Result<ReadingProgress>
-reading::reading_progress_with | function | fn(book: &Book, position: BookPosition, non_linear: NonLinear) -> Result<ReadingProgress>
 reading::spread_for_page | function | fn(spreads: &[Spread], page_index: usize) -> Option<usize>
 reading::spread_gutter | function | fn(mode: WritingMode, gutter: f32, font_size: f32) -> f32
 reading::spread_layout | function | fn(page_count: usize, options: &SpreadOptions) -> Vec<Spread>

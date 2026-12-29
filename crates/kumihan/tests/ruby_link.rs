@@ -212,12 +212,10 @@ fn the_lists_of_links_and_notes_see_a_link_opened_inside_ruby() {
         "<p>本<ruby><a role=\"doc-noteref\" href=\"#n\">注</a>文<rt>ちゅうぶん</rt></ruby></p>\
                 <aside id=\"n\"><p>説明。</p></aside>";
     let book = open(body, false, "");
-    let links = hayate_kumihan::contents::book_links(&book).unwrap();
+    let links = book.links().unwrap();
     assert_eq!(links.len(), 1, "{links:?}");
     assert_eq!(links[0].text, "注");
-    let notes = hayate_kumihan::notes::note_references(&book)
-        .unwrap()
-        .references;
+    let notes = book.note_references().unwrap().references;
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert_eq!(notes[0].label, "注");
 }

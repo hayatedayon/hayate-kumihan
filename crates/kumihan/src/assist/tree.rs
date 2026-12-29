@@ -1023,7 +1023,7 @@ impl A11yTree {
     }
 
     /// The deepest node whose range holds the whole of `range`: the text of a footnote, say, from
-    /// the range that [`footnote_for_href`](crate::notes::footnote_for_href) gives. A range
+    /// the range that [`Book::footnote_for_href`] gives. A range
     /// that starts in one node and ends in another gives the nearest node that holds both, which
     /// may be a section or the root. An empty range gives the node that is empty at that position,
     /// if there is one, and otherwise what [`node_at`](Self::node_at) gives. `None` for another
@@ -4647,7 +4647,8 @@ mod tests {
         let mut book = Book::default();
         book.chapters.push(chapter);
         let tree = accessibility_tree(&book, 0).expect("chapter 0");
-        let note = crate::notes::footnote_for_href(&book, "c.xhtml#n1")
+        let note = book
+            .footnote_for_href("c.xhtml#n1")
             .expect("read")
             .expect("note");
         let node = tree.node_for_range(note.range).expect("node");

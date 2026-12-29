@@ -223,7 +223,7 @@ fn a_prefixed_name_is_another_attribute() {
             ..Default::default()
         }
         .into_book();
-        crate::notes::footnotes(&book).unwrap().notes.len()
+        book.footnotes().unwrap().notes.len()
     };
     assert_eq!(
         footnotes(r#"<aside data-epub:type="footnote" id="n">注</aside>"#),

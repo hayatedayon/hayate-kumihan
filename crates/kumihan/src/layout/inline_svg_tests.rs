@@ -310,7 +310,7 @@ fn a_written_svg_is_named_as_in_the_accessibility_tree() {
         }
         .into_test_book();
         assert_eq!(
-            crate::contents::book_images(&book).unwrap()[0].alt,
+            book.chapter_images().unwrap()[0].alt,
             name,
             "{attrs} {content}"
         );

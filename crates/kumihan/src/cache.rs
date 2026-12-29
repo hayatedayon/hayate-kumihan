@@ -923,12 +923,12 @@ impl PaginationCache {
     }
 
     /// Labels for the pages, the same as
-    /// [`reading::page_labels`] gives for the pages
+    /// [`Book::page_labels`] gives for the pages
     /// these boundaries were made from. `book` is the book of the cache.
     ///
     /// # Errors
     ///
-    /// As [`reading::page_labels`].
+    /// As [`Book::page_labels`].
     pub fn page_labels(&self, book: &Book) -> crate::Result<Vec<PageLabel>> {
         reading::labels_of(
             book,

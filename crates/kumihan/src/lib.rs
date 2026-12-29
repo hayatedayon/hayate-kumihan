@@ -654,8 +654,7 @@ cfg_xml! {
 
 // The names a program needs first, and every type that a field or a method of
 // one of them names (`tools/public-api.sh` fails when one is missing). Everything
-// else is reached through its module (`hayate_kumihan::reading::spread_layout`,
-// `contents::book_links`, ...).
+// else is reached through its module (`hayate_kumihan::reading::spread_layout`, ...).
 pub use assist::{
     A11yCell, A11yDirection, A11yMediaSource, A11yNode, A11yNodeId, A11yOptions, A11yRole,
     A11ySetPosition, A11yStyles, A11yTable, A11yText, A11yTextUnit, A11yTree, DictionaryLookup,
@@ -667,6 +666,7 @@ pub use book::{
 };
 pub use cfi::{CfiMatch, CfiResolution, ChapterCfi};
 pub use color::Color;
+pub use contents::{BookLink, BookStats, ChapterImage, ChapterStats, ImageSource, LinkKind};
 pub(crate) use display::DisplayItem;
 #[cfg(test)]
 pub(crate) use display::GlyphPlacement;
@@ -714,7 +714,9 @@ pub use glyph_paint::{
     PaintColor, PorterDuff, RadialBrush, SweepBrush,
 };
 #[doc(no_inline)]
-pub use reading::{DictionaryContext, PagePlacement, PageProgress};
+pub use reading::{
+    DictionaryContext, PageLabel, PageLabelSource, PagePlacement, PageProgress, ReadingProgress,
+};
 #[doc(no_inline)]
 pub use speech::{
     RubyHandling, SpeechOptions, SpeechSegment, SpeechSegments, Ssml, SsmlMark, SsmlOptions,
@@ -765,7 +767,9 @@ pub use location::{
     CharOffset, TextRange, VALUE_FORMAT,
 };
 pub use media_overlay::OverlayPosition;
-pub use notes::{Footnote, FootnoteList, NoteKind, PreparedLinks};
+pub use notes::{
+    Footnote, FootnoteList, NoteKind, NoteReference, NoteReferenceList, PreparedLinks,
+};
 pub use pagination::Pagination;
 pub use search::{
     HitVisibility, SearchHit, SearchOptions, SearchResults, SearchSummary, UnreadChapter,
@@ -781,10 +785,7 @@ pub fn fuzz_hyphenation(data: &[u8]) {
 
 // Names the crate's own modules reach as `crate::Name`.
 #[allow(unused_imports)]
-use notes::NoteReference;
-#[allow(unused_imports)]
 use {
-    contents::effective_page_progression,
     css::{
         AlignItems, Clear, ComputedStyle, Display, FlexDirection, Float, FontFace, JustifyContent,
         LineHeight, ResolveContext, StyleSheet, TextAlign, TrackSize,
@@ -1434,7 +1435,7 @@ pub struct LayoutSettings {
     /// The answer to the `prefers-color-scheme` media feature, in the style
     /// sheets of the book, in [`user_css`](LayoutSettings::user_css) and in the
     /// `media` attribute of the `source` elements of a `picture`. Only layout
-    /// evaluates that attribute: [`book_images`](crate::contents::book_images), search and speech text pass
+    /// evaluates that attribute: [`Book::chapter_images`], search and speech text pass
     /// over a `source` that has one.
     ///
     /// It also is the side that the CSS function `light-dark()` takes. CSS
@@ -8495,12 +8496,12 @@ mod linear_tests {
             .pages;
         let total = pages.len();
         for (page_index, page) in pages.iter().enumerate() {
-            let progress = reading::reading_progress_with(
-                &book,
-                BookPosition::new(page.chapter_index, page.char_start),
-                NonLinear::InFlow,
-            )
-            .unwrap();
+            let progress = book
+                .reading_progress(
+                    BookPosition::new(page.chapter_index, page.char_start),
+                    NonLinear::InFlow,
+                )
+                .unwrap();
             let numbers = progress.position.page_progress_in(&pages).unwrap();
             assert_eq!(numbers.page_index, page_index);
             assert_eq!(numbers.total_pages, total);
@@ -8509,29 +8510,31 @@ mod linear_tests {
         // Character totals count the non-linear chapter too.
         let chars = |i: usize| html::chapter_plain_text(&book.chapters[i]).chars().count();
         let all: usize = (0..4).map(chars).sum();
-        let at_notes = reading::reading_progress_with(
-            &book,
-            BookPosition::new(1, CharOffset::new(10)),
-            NonLinear::InFlow,
-        )
-        .unwrap();
+        let at_notes = book
+            .reading_progress(BookPosition::new(1, CharOffset::new(10)), NonLinear::InFlow)
+            .unwrap();
         assert_eq!(at_notes.total_chars, all);
         assert_eq!(at_notes.chars_before, chars(0) + 10);
-        let last = reading::reading_progress_with(
-            &book,
-            BookPosition::new(3, CharOffset::new(0)),
-            NonLinear::InFlow,
-        )
-        .unwrap();
+        let last = book
+            .reading_progress(BookPosition::new(3, CharOffset::new(0)), NonLinear::InFlow)
+            .unwrap();
         assert_eq!(last.chars_before, chars(0) + chars(1) + chars(2));
         // The default counts the main flow only, and
         // `reading_progress` keeps doing so.
-        let default =
-            reading::reading_progress(&book, BookPosition::new(3, CharOffset::new(0))).unwrap();
+        let default = book
+            .reading_progress(
+                BookPosition::new(3, CharOffset::new(0)),
+                NonLinear::OutOfFlow,
+            )
+            .unwrap();
         assert_eq!(default.total_chars, all - chars(1));
         assert_eq!(default.chars_before, chars(0) + chars(2));
-        let notes_default =
-            reading::reading_progress(&book, BookPosition::new(1, CharOffset::new(10))).unwrap();
+        let notes_default = book
+            .reading_progress(
+                BookPosition::new(1, CharOffset::new(10)),
+                NonLinear::OutOfFlow,
+            )
+            .unwrap();
         assert_eq!(notes_default.chars_before, chars(0));
     }
 
@@ -8545,7 +8548,7 @@ mod linear_tests {
             .layout(&in_flow(small()))
             .unwrap()
             .pages;
-        let labels = reading::page_labels(&book, &pages).unwrap();
+        let labels = book.page_labels(&pages).unwrap();
         let numbers: Vec<String> = labels.iter().map(|l| l.label.clone()).collect();
         let expected: Vec<String> = (1..=pages.len()).map(|n| n.to_string()).collect();
         assert_eq!(numbers, expected);
@@ -9561,12 +9564,8 @@ mod coverage_tests {
     #[test]
     fn public_functions_that_read_a_book_return_instead_of_panicking() {
         use crate::assist::ruby_readings;
-        use crate::contents::{
-            book_images, book_links, book_stats, external_links, is_image_only_chapter,
-        };
+        use crate::contents::is_image_only_chapter;
         use crate::location::BookRange;
-        use crate::notes::{footnote_for_href, footnotes, note_references};
-        use crate::reading::{bookmark_heading, page_labels};
         use crate::speech::{chapter_ssml, SpeechOptions, SsmlOptions};
         let book = book_with("<p>本文です。</p><p><a href=\"#a\">注</a></p>", "");
         let settings = LayoutSettings::default();
@@ -9586,15 +9585,15 @@ mod coverage_tests {
         let _ = book.search("本文", &options);
         let _ = book.search("本.", &regex);
         {
-            assert!(footnotes(&book).is_err());
-            assert!(note_references(&book).is_err());
-            assert!(footnote_for_href(&book, "c.xhtml#a").is_err());
+            assert!(book.footnotes().is_err());
+            assert!(book.note_references().is_err());
+            assert!(book.footnote_for_href("c.xhtml#a").is_err());
         }
         // 壊れた章は数えず、数えなかった章として返す。
-        assert_eq!(book_stats(&book).unwrap().unread.len(), 1);
-        assert!(book_links(&book).is_err());
-        assert!(external_links(&book).is_err());
-        assert!(book_images(&book).is_err());
+        assert_eq!(book.stats().unwrap().unread.len(), 1);
+        assert!(book.links().is_err());
+        assert!(book.external_links().is_err());
+        assert!(book.chapter_images().is_err());
         assert!(is_image_only_chapter(&book, 0).is_err());
         {
             let _ = book.cfi_for_position(BookPosition::new(0, CharOffset::new(1)));
@@ -9620,7 +9619,7 @@ mod coverage_tests {
             .unwrap()
             .speech_segments(&SpeechOptions::default())
             .is_err());
-        let _ = bookmark_heading(&book, BookPosition::new(0, CharOffset::new(0)));
+        let _ = book.heading_at(BookPosition::new(0, CharOffset::new(0)));
         let _ = book.dictionary_context(
             ChapterRange::new(0, TextRange::new(CharOffset::new(0), CharOffset::new(2))),
             3,
@@ -9635,7 +9634,7 @@ mod coverage_tests {
             .layout(&settings)
             .unwrap()
             .pages;
-        let _ = page_labels(&book, &pages).unwrap();
+        let _ = book.page_labels(&pages).unwrap();
         book::fault::disarm();
     }
 
@@ -9682,10 +9681,10 @@ mod coverage_tests {
             ("notes.rs", "footnotes"),
             ("notes.rs", "note_references"),
             ("notes.rs", "footnote_for_href"),
-            ("contents.rs", "book_stats"),
-            ("contents.rs", "book_links"),
+            ("contents.rs", "stats"),
+            ("contents.rs", "links"),
             ("contents.rs", "external_links"),
-            ("contents.rs", "book_images"),
+            ("contents.rs", "chapter_images"),
             ("contents.rs", "is_image_only_chapter"),
             ("fixed_layout.rs", "fixed_layout_spread_page"),
             ("fixed_layout.rs", "fixed_layout_spread_pages"),

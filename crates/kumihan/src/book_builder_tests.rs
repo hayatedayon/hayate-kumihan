@@ -333,13 +333,7 @@ fn positions_search_and_speech_work_on_a_built_book() {
     let found = hits[0].range;
     assert_eq!(found.chapter_index(), 1);
     let at = BookPosition::new(1, found.range().start());
-    assert_eq!(
-        crate::contents::toc_entry_at(&book, at)
-            .unwrap()
-            .unwrap()
-            .label,
-        "言葉"
-    );
+    assert_eq!(book.toc_entry_at(at).unwrap().unwrap().label, "言葉");
     for position in [BookPosition::new(0, CharOffset::new(2)), at] {
         let cfi = book.cfi_for_position(position).unwrap().unwrap();
         assert_eq!(book.resolve_cfi(&cfi).unwrap(), position, "{cfi}");
@@ -1089,7 +1083,7 @@ fn a_chapter_that_panics_is_not_remembered_as_having_no_characters() {
 fn every_function_that_reads_chapters_fails_on_one_that_cannot_be_read() {
     use crate::book::read_fault::{arm, Part};
     use crate::location::{BookRange, ChapterRange, TextRange};
-    use crate::{contents, notes, reading};
+    use crate::NonLinear;
     let page = |body: &str| format!("<html><body>{body}</body></html>");
     let middle = "fault-every-reader.xhtml";
     let book = BookBuilder::new()
@@ -1105,25 +1099,22 @@ fn every_function_that_reads_chapters_fails_on_one_that_cannot_be_read() {
         .build()
         .unwrap();
     // 絵の一覧は、読めるうちに作る。
-    let images = contents::book_images(&book).unwrap();
+    let images = book.chapter_images().unwrap();
     let at = |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset));
     let range = |from, to| TextRange::new(CharOffset::new(from), CharOffset::new(to));
     let _armed = arm(middle, Part::Xhtml, ErrorKind::Io);
 
     let of_the_book = [
-        ("book_stats", contents::book_stats(&book).err()),
-        ("book_links", contents::book_links(&book).err()),
-        ("external_links", contents::external_links(&book).err()),
-        ("book_images", contents::book_images(&book).err()),
-        ("footnotes", notes::footnotes(&book).err()),
-        ("note_references", notes::note_references(&book).err()),
-        (
-            "footnote_for_href",
-            notes::footnote_for_href(&book, "a.xhtml").err(),
-        ),
+        ("stats", book.stats().err()),
+        ("links", book.links().err()),
+        ("external_links", book.external_links().err()),
+        ("chapter_images", book.chapter_images().err()),
+        ("footnotes", book.footnotes().err()),
+        ("note_references", book.note_references().err()),
+        ("footnote_for_href", book.footnote_for_href("a.xhtml").err()),
         (
             "reading_progress",
-            reading::reading_progress(&book, at(2, 0)).err(),
+            book.reading_progress(at(2, 0), NonLinear::OutOfFlow).err(),
         ),
         ("position_at_fraction", book.position_at_fraction(0.9).err()),
         (
@@ -1168,7 +1159,7 @@ fn every_function_that_reads_chapters_fails_on_one_that_cannot_be_read() {
 fn a_broken_chapter_is_left_out_of_the_counts_and_named() {
     use crate::book::read_fault::{arm, Part};
     use crate::location::BookRange;
-    use crate::{contents, reading};
+    use crate::NonLinear;
     let middle = "fault-left-out.xhtml";
     let page = |body: &str| format!("<html><body><p>{body}</p></body></html>");
     let book = BookBuilder::new()
@@ -1185,14 +1176,16 @@ fn a_broken_chapter_is_left_out_of_the_counts_and_named() {
         assert_eq!(unread[0].error.kind(), ErrorKind::Corrupt);
     };
 
-    let progress = reading::reading_progress(&book, at(2, 1)).unwrap();
+    let progress = book
+        .reading_progress(at(2, 1), NonLinear::OutOfFlow)
+        .unwrap();
     assert_eq!((progress.chars_before, progress.total_chars), (4, 6));
     left_out(&progress.unread);
     assert_eq!(progress, progress.clone());
     let found = book.position_at_fraction(0.5).unwrap();
     assert_eq!(found.position, at(2, 0));
     left_out(&found.unread);
-    let stats = contents::book_stats(&book).unwrap();
+    let stats = book.stats().unwrap();
     assert_eq!((stats.total_chars, stats.chapters.len()), (6, 3));
     assert_eq!(stats.chapters[1].chars, 0);
     left_out(&stats.unread);
@@ -1251,7 +1244,7 @@ fn a_lookup_tells_a_chapter_to_be_read_again_from_a_broken_one() {
         book.position_for_href("fault-lookup.xhtml", Some("a"))
             .unwrap_err(),
         book.toc_position(&book.toc()[0]).unwrap_err(),
-        crate::contents::toc_entry_index_at(&book, end).unwrap_err(),
+        book.toc_entry_index_at(end).unwrap_err(),
     ] {
         assert_eq!(error.kind(), crate::ErrorKind::Io);
         assert_eq!(error.chapter_index(), Some(1));
@@ -1346,7 +1339,7 @@ fn following_a_link_shows_the_note_that_footnote_for_href_finds() {
         };
         // `#` の無いリンクは、注を調べずに章の初めへ進む。
         let note = match href.contains('#') {
-            true => crate::notes::footnote_for_href(&book, href).unwrap(),
+            true => book.footnote_for_href(href).unwrap(),
             false => None,
         };
         match note {
@@ -1407,7 +1400,7 @@ fn a_broken_chapter_leaves_the_notes_of_the_other_chapters() {
         assert_eq!(book.link_action(target).unwrap(), LinkAction::Jump(at));
     }
     // 章が欠けた一覧から、全部の注の一覧は返さない。
-    let error = crate::notes::footnotes(&book).unwrap_err();
+    let error = book.footnotes().unwrap_err();
     assert_eq!(error.chapter_index(), Some(2));
 }
 
@@ -1444,15 +1437,15 @@ fn preparing_the_links_can_be_stopped_and_spares_the_later_calls_the_reading() {
 
 #[test]
 fn the_kept_list_of_notes_gives_the_same_notes() {
-    let fresh = crate::notes::footnotes(&linked_notes("fault-note-kept.xhtml")).unwrap();
+    let fresh = linked_notes("fault-note-kept.xhtml").footnotes().unwrap();
     assert!(!fresh.truncated);
     assert!(fresh.notes.len() > 1 && fresh.notes.iter().all(|note| !note.text.is_empty()));
     let book = linked_notes("fault-note-kept.xhtml");
     book.prepare_links(&CancelToken::new()).unwrap();
-    assert_eq!(crate::notes::footnotes(&book).unwrap(), fresh);
+    assert_eq!(book.footnotes().unwrap(), fresh);
     let book = linked_notes("fault-note-kept.xhtml");
-    assert_eq!(crate::notes::footnotes(&book).unwrap(), fresh);
-    assert_eq!(crate::notes::footnotes(&book).unwrap(), fresh);
+    assert_eq!(book.footnotes().unwrap(), fresh);
+    assert_eq!(book.footnotes().unwrap(), fresh);
 }
 
 #[test]
@@ -1563,10 +1556,10 @@ fn a_list_of_notes_cut_at_the_limit_says_so() {
             builder = builder.chapter_html(format!("c{i}.xhtml"), typed(count));
         }
         let book = builder.build().unwrap();
-        let fresh = crate::notes::footnotes(&book).unwrap();
+        let fresh = book.footnotes().unwrap();
         assert_eq!((fresh.notes.len(), fresh.truncated), (10_000, truncated));
         // 覚えた一覧も同じことを返す。
-        assert_eq!(crate::notes::footnotes(&book).unwrap(), fresh);
+        assert_eq!(book.footnotes().unwrap(), fresh);
         let ready = book.prepare_links(&CancelToken::new()).unwrap();
         assert_eq!(ready.truncated, truncated);
     }
@@ -1588,7 +1581,7 @@ fn a_list_of_note_references_cut_at_the_limit_says_so() {
             )
             .build()
             .unwrap();
-        let found = crate::notes::note_references(&book).unwrap();
+        let found = book.note_references().unwrap();
         assert_eq!(
             (found.references.len(), found.truncated),
             (10_000, truncated)
@@ -1634,7 +1627,7 @@ fn a_cut_list_of_notes_still_reads_the_later_chapters() {
         (2, AnchorMatch::Matched)
     );
     assert_eq!(parses(), before);
-    let error = crate::notes::footnotes(&book).unwrap_err();
+    let error = book.footnotes().unwrap_err();
     assert_eq!(error.chapter_index(), Some(1));
 }
 

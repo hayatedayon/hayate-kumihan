@@ -7,7 +7,6 @@ use items::{flat, Flat};
 use std::io::Write as _;
 
 use hayate_kumihan::book::PageProgressionDirection;
-use hayate_kumihan::contents::effective_page_progression;
 use hayate_kumihan::formats::Format;
 use hayate_kumihan::{Book, Engine, LayoutSettings, OpenOptions, ScrollMode, WritingMode};
 
@@ -187,7 +186,7 @@ fn pages_and_spreads_turn_the_way_the_laid_text_reads() {
         ("ja", "", VERTICAL, Rtl),
     ] {
         let book = book(language, css);
-        assert_eq!(effective_page_progression(&book, mode), expected);
+        assert_eq!(book.effective_page_progression(mode), expected);
         let engine = Engine::builder().system_fonts(false).build();
         let session = engine.session(book).unwrap();
         let mut settings = LayoutSettings::default();

@@ -2,8 +2,8 @@
 
 use hayate_kumihan::cache::PaginationCache;
 use hayate_kumihan::{
-    contents, reading, A11yTextUnit, BookBuilder, BookPosition, BookRange, ChapterRange,
-    ChapterSpec, CharOffset, Engine, LayoutSettings, NonLinear, SpeechOptions, TextRange, TocItem,
+    A11yTextUnit, BookBuilder, BookPosition, BookRange, ChapterRange, ChapterSpec, CharOffset,
+    Engine, LayoutSettings, NonLinear, SpeechOptions, TextRange, TocItem,
 };
 
 const FONT: &str = concat!(
@@ -71,23 +71,19 @@ fn a_position_on_an_object_answers_as_the_text_position_does() {
         .get();
     let (text, object) = (at(offset), at(offset).with_object(0));
 
-    let index_at = |at| contents::toc_entry_index_at(&book, at).unwrap();
+    let index_at = |at| book.toc_entry_index_at(at).unwrap();
     assert_eq!(index_at(object), Some(1));
     assert_eq!(index_at(text), Some(1));
-    let label_at = |at| {
-        contents::toc_entry_at(&book, at)
-            .unwrap()
-            .map(|e| e.label.clone())
-    };
+    let label_at = |at| book.toc_entry_at(at).unwrap().map(|e| e.label.clone());
     assert_eq!(label_at(object), label_at(text));
-    assert_eq!(contents::toc_path_at(&book, object).unwrap().len(), 2);
+    assert_eq!(book.toc_path_at(object).unwrap().len(), 2);
     assert_eq!(
-        reading::reading_progress(&book, object).unwrap(),
-        reading::reading_progress(&book, text).unwrap()
+        book.reading_progress(object, NonLinear::OutOfFlow).unwrap(),
+        book.reading_progress(text, NonLinear::OutOfFlow).unwrap()
     );
     assert_eq!(
-        reading::bookmark_heading(&book, object).unwrap(),
-        reading::bookmark_heading(&book, text).unwrap()
+        book.heading_at(object).unwrap(),
+        book.heading_at(text).unwrap()
     );
     assert_eq!(
         book.overlay_time_for_offset(object).unwrap(),
@@ -153,8 +149,8 @@ fn a_position_on_an_object_answers_as_the_text_position_does() {
     );
     assert_eq!(object.page_progress_in(pages), text.page_progress_in(pages));
     assert_eq!(
-        reading::reading_progress_with(&book, object, NonLinear::InFlow).unwrap(),
-        reading::reading_progress_with(&book, text, NonLinear::InFlow).unwrap()
+        book.reading_progress(object, NonLinear::InFlow).unwrap(),
+        book.reading_progress(text, NonLinear::InFlow).unwrap()
     );
     assert_eq!(
         book.cfi_for_position(object).unwrap(),

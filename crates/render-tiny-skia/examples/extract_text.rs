@@ -4,7 +4,6 @@
 
 pub mod sample;
 
-use hayate_kumihan::contents::book_stats;
 use sample::{Args, Result};
 
 pub fn run(args: &Args) -> Result<()> {
@@ -13,7 +12,7 @@ pub fn run(args: &Args) -> Result<()> {
     let book = session.book();
 
     // 全部の章の字数。組まずに読める。
-    let stats = book_stats(book)?;
+    let stats = book.stats()?;
     println!("{} characters", stats.total_chars);
 
     let chapter = book.chapter(0).ok_or("the book has no chapter")?;

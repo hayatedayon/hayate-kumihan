@@ -65,106 +65,114 @@ pub(crate) fn read_chapter(book: &Book, chapter_index: usize) -> crate::Result<P
 
 // ---------------------------------------------------------------- progression
 
-/// Effective progression for page-turn keys, for a book laid out with
-/// [`LayoutSettings::writing_mode`](crate::LayoutSettings::writing_mode) set
-/// to `writing_mode`.
-///
-/// With the book's own direction, this is the declared direction, with
-/// vertical books treated as right-to-left even when the attribute is absent
-/// (the common Japanese EPUB shape). When the setting overrides the book's
-/// direction, pages turn the way the laid-out text reads: right to left for
-/// vertical text, and for horizontal text left to right unless the book's
-/// language is written right to left. Fixed-layout books ignore the setting.
-///
-/// Not a `Result`: it only reads what the book declares.
-pub fn effective_page_progression(
-    book: &Book,
-    writing_mode: Option<WritingMode>,
-) -> PageProgressionDirection {
-    let vertical = match writing_mode {
-        Some(WritingMode::Vertical) => true,
-        Some(WritingMode::Horizontal) => false,
-        None => book.vertical,
-    };
-    let rtl = if vertical == book.vertical || !book.fixed_layout_pages.is_empty() {
-        book.page_progression.is_rtl() || book.vertical
-    } else {
-        vertical
-            || book
-                .metadata
-                .language
-                .as_deref()
-                .is_some_and(crate::direction::is_rtl_language)
-    };
-    if rtl {
-        PageProgressionDirection::Rtl
-    } else {
-        PageProgressionDirection::Ltr
+impl Book {
+    /// Effective progression for page-turn keys, for a book laid out with
+    /// [`LayoutSettings::writing_mode`](crate::LayoutSettings::writing_mode) set
+    /// to `writing_mode`.
+    ///
+    /// With the book's own direction, this is the declared direction, with
+    /// vertical books treated as right-to-left even when the attribute is absent
+    /// (the common Japanese EPUB shape). When the setting overrides the book's
+    /// direction, pages turn the way the laid-out text reads: right to left for
+    /// vertical text, and for horizontal text left to right unless the book's
+    /// language is written right to left. Fixed-layout books ignore the setting.
+    ///
+    /// Not a `Result`: it only reads what the book declares.
+    pub fn effective_page_progression(
+        &self,
+        writing_mode: Option<WritingMode>,
+    ) -> PageProgressionDirection {
+        let vertical = match writing_mode {
+            Some(WritingMode::Vertical) => true,
+            Some(WritingMode::Horizontal) => false,
+            None => self.vertical,
+        };
+        let rtl = if vertical == self.vertical || !self.fixed_layout_pages.is_empty() {
+            self.page_progression.is_rtl() || self.vertical
+        } else {
+            vertical
+                || self
+                    .metadata
+                    .language
+                    .as_deref()
+                    .is_some_and(crate::direction::is_rtl_language)
+        };
+        if rtl {
+            PageProgressionDirection::Rtl
+        } else {
+            PageProgressionDirection::Ltr
+        }
     }
 }
 
 // ---------------------------------------------------------------- toc position
 
-/// Index into [`Book::toc`] of the entry governing a reading
-/// position: the last entry at or before `position` in reading order. `None` before the first
-/// entry or when the book has no table of contents. This is the
-/// "highlight the current chapter in the sidebar" lookup.
-///
-/// # Errors
-///
-/// When reading the chapter of `position` fails in a way that may succeed if
-/// tried again. A broken chapter is taken at its start.
-pub fn toc_entry_index_at(book: &Book, position: BookPosition) -> crate::Result<Option<usize>> {
-    let mut best: Option<usize> = None;
-    for (i, entry) in book.toc.iter().enumerate() {
-        let Some(entry_chapter) = entry.chapter_index else {
-            continue;
-        };
-        // ほかの章の項目は章の番号で比べ、その位置の章の `id` だけを引く。
-        let reached = if entry_chapter == position.chapter_index {
-            book.toc_position(entry)?
-                .is_some_and(|at| at.position <= position.text())
-        } else {
-            entry_chapter < position.chapter_index
-        };
-        if reached {
-            best = Some(i);
+impl Book {
+    /// Index into [`Book::toc`] of the entry governing a reading
+    /// position: the last entry at or before `position` in reading order. `None` before the first
+    /// entry or when the book has no table of contents. This is the
+    /// "highlight the current chapter in the sidebar" lookup.
+    ///
+    /// # Errors
+    ///
+    /// When reading the chapter of `position` fails in a way that may succeed if
+    /// tried again. A broken chapter is taken at its start.
+    pub fn toc_entry_index_at(&self, position: BookPosition) -> crate::Result<Option<usize>> {
+        let mut best: Option<usize> = None;
+        for (i, entry) in self.toc.iter().enumerate() {
+            let Some(entry_chapter) = entry.chapter_index else {
+                continue;
+            };
+            // ほかの章の項目は章の番号で比べ、その位置の章の `id` だけを引く。
+            let reached = if entry_chapter == position.chapter_index {
+                self.toc_position(entry)?
+                    .is_some_and(|at| at.position <= position.text())
+            } else {
+                entry_chapter < position.chapter_index
+            };
+            if reached {
+                best = Some(i);
+            }
         }
+        Ok(best)
     }
-    Ok(best)
 }
 
-/// The governing TOC entry itself; see [`toc_entry_index_at`].
-///
-/// # Errors
-///
-/// As [`toc_entry_index_at`].
-pub fn toc_entry_at(book: &Book, position: BookPosition) -> crate::Result<Option<&TocEntry>> {
-    Ok(toc_entry_index_at(book, position)?.map(|i| &book.toc[i]))
+impl Book {
+    /// The governing TOC entry itself; see [`Book::toc_entry_index_at`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Book::toc_entry_index_at`].
+    pub fn toc_entry_at(&self, position: BookPosition) -> crate::Result<Option<&TocEntry>> {
+        Ok(self.toc_entry_index_at(position)?.map(|i| &self.toc[i]))
+    }
 }
 
-/// Breadcrumb of TOC entries from the top level down to the
-/// governing entry (e.g. part > chapter > section), for headers
-/// that show where the reader currently is.
-///
-/// # Errors
-///
-/// As [`toc_entry_index_at`].
-pub fn toc_path_at(book: &Book, position: BookPosition) -> crate::Result<Vec<&TocEntry>> {
-    let Some(mut index) = toc_entry_index_at(book, position)? else {
-        return Ok(Vec::new());
-    };
-    let mut path = vec![&book.toc[index]];
-    let mut level = book.toc[index].level;
-    while level > 0 && index > 0 {
-        index -= 1;
-        if book.toc[index].level < level {
-            level = book.toc[index].level;
-            path.push(&book.toc[index]);
+impl Book {
+    /// Breadcrumb of TOC entries from the top level down to the
+    /// governing entry (e.g. part > chapter > section), for headers
+    /// that show where the reader currently is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Book::toc_entry_index_at`].
+    pub fn toc_path_at(&self, position: BookPosition) -> crate::Result<Vec<&TocEntry>> {
+        let Some(mut index) = self.toc_entry_index_at(position)? else {
+            return Ok(Vec::new());
+        };
+        let mut path = vec![&self.toc[index]];
+        let mut level = self.toc[index].level;
+        while level > 0 && index > 0 {
+            index -= 1;
+            if self.toc[index].level < level {
+                level = self.toc[index].level;
+                path.push(&self.toc[index]);
+            }
         }
+        path.reverse();
+        Ok(path)
     }
-    path.reverse();
-    Ok(path)
 }
 
 // ---------------------------------------------------------------- statistics
@@ -213,84 +221,86 @@ pub struct BookStats {
     pub unread: Vec<UnreadChapter>,
 }
 
-/// Statistics of the book.
-///
-/// # Errors
-///
-/// When reading a chapter fails in a way that may succeed if tried again
-/// ([`ErrorKind::Io`](crate::ErrorKind::Io));
-/// [`Error::chapter_index`](crate::Error::chapter_index) says which. A chapter
-/// that is broken counts nothing and is listed in [`BookStats::unread`].
-pub fn book_stats(book: &Book) -> crate::Result<BookStats> {
-    crate::book::guard(|| {
-        let mut chapters = Vec::with_capacity(book.chapters.len());
-        let mut total_chars = 0usize;
-        let mut total_chars_all = 0usize;
-        let mut total_images = 0usize;
-        let mut total_links = 0usize;
-        let mut unread = Vec::new();
-        for (i, chapter) in book.chapters.iter().enumerate() {
-            let parsed = match read_chapter(book, i) {
-                Ok(parsed) => parsed,
-                Err(error) if !is_retryable_read(&error) => {
-                    unread.push(UnreadChapter::new(i, error));
-                    chapters.push(ChapterStats {
-                        chapter_index: i,
-                        href: chapter.href.clone(),
-                        linear: chapter.linear,
-                        chars: 0,
-                        images: 0,
-                        links: 0,
-                    });
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            let chars = parsed.plain_text.chars().count();
-            let mut images = 0usize;
-            let mut links = 0usize;
-            let mut prev_link: Option<&str> = None;
-            for block in &parsed.blocks {
-                for inline in &block.inlines {
-                    match inline {
-                        Inline::Image { .. } | Inline::Svg { .. } => images += 1,
-                        _ => {}
+impl Book {
+    /// Statistics of the book.
+    ///
+    /// # Errors
+    ///
+    /// When reading a chapter fails in a way that may succeed if tried again
+    /// ([`ErrorKind::Io`](crate::ErrorKind::Io));
+    /// [`Error::chapter_index`](crate::Error::chapter_index) says which. A chapter
+    /// that is broken counts nothing and is listed in [`BookStats::unread`].
+    pub fn stats(&self) -> crate::Result<BookStats> {
+        crate::book::guard(|| {
+            let mut chapters = Vec::with_capacity(self.chapters.len());
+            let mut total_chars = 0usize;
+            let mut total_chars_all = 0usize;
+            let mut total_images = 0usize;
+            let mut total_links = 0usize;
+            let mut unread = Vec::new();
+            for (i, chapter) in self.chapters.iter().enumerate() {
+                let parsed = match read_chapter(self, i) {
+                    Ok(parsed) => parsed,
+                    Err(error) if !is_retryable_read(&error) => {
+                        unread.push(UnreadChapter::new(i, error));
+                        chapters.push(ChapterStats {
+                            chapter_index: i,
+                            href: chapter.href.clone(),
+                            linear: chapter.linear,
+                            chars: 0,
+                            images: 0,
+                            links: 0,
+                        });
+                        continue;
                     }
-                    let at = CharOffset::new(inline.char_offset());
-                    for piece in inline.pieces(TextRange::new(at, at)) {
-                        let link = piece.ctx.and_then(|ctx| ctx.link.as_deref());
-                        if link.is_some() && link != prev_link {
-                            links += 1;
+                    Err(error) => return Err(error),
+                };
+                let chars = parsed.plain_text.chars().count();
+                let mut images = 0usize;
+                let mut links = 0usize;
+                let mut prev_link: Option<&str> = None;
+                for block in &parsed.blocks {
+                    for inline in &block.inlines {
+                        match inline {
+                            Inline::Image { .. } | Inline::Svg { .. } => images += 1,
+                            _ => {}
                         }
-                        prev_link = link;
+                        let at = CharOffset::new(inline.char_offset());
+                        for piece in inline.pieces(TextRange::new(at, at)) {
+                            let link = piece.ctx.and_then(|ctx| ctx.link.as_deref());
+                            if link.is_some() && link != prev_link {
+                                links += 1;
+                            }
+                            prev_link = link;
+                        }
                     }
                 }
+                total_chars_all += chars;
+                if chapter.linear {
+                    total_chars += chars;
+                }
+                total_images += images;
+                total_links += links;
+                chapters.push(ChapterStats {
+                    chapter_index: i,
+                    href: chapter.href.clone(),
+                    linear: chapter.linear,
+                    chars,
+                    images,
+                    links,
+                });
             }
-            total_chars_all += chars;
-            if chapter.linear {
-                total_chars += chars;
-            }
-            total_images += images;
-            total_links += links;
-            chapters.push(ChapterStats {
-                chapter_index: i,
-                href: chapter.href.clone(),
-                linear: chapter.linear,
-                chars,
-                images,
-                links,
-            });
-        }
-        Ok(BookStats {
-            chapters,
-            total_chars,
-            total_chars_all,
-            total_images,
-            total_links,
-            toc_entries: book.toc.len(),
-            unread,
+            Ok(BookStats {
+                chapters,
+                total_chars,
+                total_chars_all,
+                total_images,
+                total_links,
+                toc_entries: self.toc.len(),
+                unread,
+            })
         })
-    })
+    }
 }
 
 /// 一覧の項目の、いちばん後の行内。
@@ -360,31 +370,35 @@ fn link_kind(href: &str) -> LinkKind {
     }
 }
 
-/// Every link in the book, in reading order, with consecutive
-/// inlines of one anchor merged into a single entry.
-///
-/// # Errors
-///
-/// When a chapter cannot be read; [`Error::chapter_index`](crate::Error::chapter_index)
-/// says which.
-pub fn book_links(book: &Book) -> crate::Result<Vec<BookLink>> {
-    crate::book::guard(|| collect_links(book, true))
+impl Book {
+    /// Every link in the book, in reading order, with consecutive
+    /// inlines of one anchor merged into a single entry.
+    ///
+    /// # Errors
+    ///
+    /// When a chapter cannot be read; [`Error::chapter_index`](crate::Error::chapter_index)
+    /// says which.
+    pub fn links(&self) -> crate::Result<Vec<BookLink>> {
+        crate::book::guard(|| collect_links(self, true))
+    }
 }
 
-/// Only the external links (for a "links in this book" list or
-/// a privacy check that the book points outside).
-///
-/// # Errors
-///
-/// When a chapter cannot be read, so that an empty list means the book has no
-/// external link; [`Error::chapter_index`](crate::Error::chapter_index) says
-/// which.
-pub fn external_links(book: &Book) -> crate::Result<Vec<BookLink>> {
-    crate::book::guard(|| {
-        let mut links = collect_links(book, false)?;
-        links.retain(|link| link.kind == LinkKind::External);
-        Ok(links)
-    })
+impl Book {
+    /// Only the external links (for a "links in this book" list or
+    /// a privacy check that the book points outside).
+    ///
+    /// # Errors
+    ///
+    /// When a chapter cannot be read, so that an empty list means the book has no
+    /// external link; [`Error::chapter_index`](crate::Error::chapter_index) says
+    /// which.
+    pub fn external_links(&self) -> crate::Result<Vec<BookLink>> {
+        crate::book::guard(|| {
+            let mut links = collect_links(self, false)?;
+            links.retain(|link| link.kind == LinkKind::External);
+            Ok(links)
+        })
+    }
 }
 
 /// 本のリンクを読む順に集める。`resolve` なら、本の中のリンクの行き先も埋める。
@@ -597,75 +611,80 @@ pub enum ImageSource {
     InlineSvg,
 }
 
-/// Every image in reading order, with alt text.
-///
-/// The `media` attribute of a `source` in a `picture` is not evaluated here, so
-/// a source that has one is not listed. The images a page shows are in the
-/// items of its [`Page`](crate::Page).
-///
-/// # Errors
-///
-/// When a chapter cannot be read; [`Error::chapter_index`](crate::Error::chapter_index)
-/// says which.
-pub fn book_images(book: &Book) -> crate::Result<Vec<ChapterImage>> {
-    crate::book::guard(|| {
-        let mut out = Vec::new();
-        for chapter_index in 0..book.chapters.len() {
-            let parsed = read_chapter(book, chapter_index)?;
-            let mut nth = 0;
-            for block in &parsed.blocks {
-                for inline in &block.inlines {
-                    match inline {
-                        Inline::Image {
-                            src,
-                            outside,
-                            deferred,
-                            alt,
-                            char_offset,
-                            ..
-                        } => out.push(ChapterImage {
-                            at: BookPosition::new(chapter_index, CharOffset::new(*char_offset)),
-                            source: if let Some(name) = deferred
-                                .as_deref()
-                                .filter(|name| book.images.contains_key(*name))
-                            {
-                                ImageSource::Book(name.to_string())
-                            } else if !*outside {
-                                ImageSource::Book(src.clone())
-                            } else if crate::book::is_data_url(src) {
-                                ImageSource::Data
-                            } else {
-                                ImageSource::External(src.clone())
-                            },
-                            alt: alt.clone(),
-                            nth,
-                        }),
-                        Inline::Svg {
-                            char_offset,
-                            markup,
-                            ctx,
-                        } => out.push(ChapterImage {
-                            at: BookPosition::new(chapter_index, CharOffset::new(*char_offset)),
-                            source: ImageSource::InlineSvg,
-                            // ページの絵の代わりの文と同じ。
-                            alt: svg_name(parsed.elems.get(ctx.elem).attr("aria-label"), markup)
+impl Book {
+    /// Every image in reading order, with alt text.
+    ///
+    /// The `media` attribute of a `source` in a `picture` is not evaluated here, so
+    /// a source that has one is not listed. The images a page shows are in the
+    /// items of its [`Page`](crate::Page).
+    ///
+    /// # Errors
+    ///
+    /// When a chapter cannot be read; [`Error::chapter_index`](crate::Error::chapter_index)
+    /// says which.
+    pub fn chapter_images(&self) -> crate::Result<Vec<ChapterImage>> {
+        crate::book::guard(|| {
+            let mut out = Vec::new();
+            for chapter_index in 0..self.chapters.len() {
+                let parsed = read_chapter(self, chapter_index)?;
+                let mut nth = 0;
+                for block in &parsed.blocks {
+                    for inline in &block.inlines {
+                        match inline {
+                            Inline::Image {
+                                src,
+                                outside,
+                                deferred,
+                                alt,
+                                char_offset,
+                                ..
+                            } => out.push(ChapterImage {
+                                at: BookPosition::new(chapter_index, CharOffset::new(*char_offset)),
+                                source: if let Some(name) = deferred
+                                    .as_deref()
+                                    .filter(|name| self.images.contains_key(*name))
+                                {
+                                    ImageSource::Book(name.to_string())
+                                } else if !*outside {
+                                    ImageSource::Book(src.clone())
+                                } else if crate::book::is_data_url(src) {
+                                    ImageSource::Data
+                                } else {
+                                    ImageSource::External(src.clone())
+                                },
+                                alt: alt.clone(),
+                                nth,
+                            }),
+                            Inline::Svg {
+                                char_offset,
+                                markup,
+                                ctx,
+                            } => out.push(ChapterImage {
+                                at: BookPosition::new(chapter_index, CharOffset::new(*char_offset)),
+                                source: ImageSource::InlineSvg,
+                                // ページの絵の代わりの文と同じ。
+                                alt: svg_name(
+                                    parsed.elems.get(ctx.elem).attr("aria-label"),
+                                    markup,
+                                )
                                 .map(String::from)
                                 .unwrap_or_default(),
-                            nth,
-                        }),
-                        _ => {}
-                    }
-                    if matches!(inline, Inline::Image { .. } | Inline::Svg { .. }) {
-                        nth += 1;
-                    }
-                    if out.len() >= MAX_CATALOG_ITEMS {
-                        return Ok(out);
+                                nth,
+                            }),
+                            _ => {}
+                        }
+                        if matches!(inline, Inline::Image { .. } | Inline::Svg { .. }) {
+                            nth += 1;
+                        }
+                        if out.len() >= MAX_CATALOG_ITEMS {
+                            return Ok(out);
+                        }
                     }
                 }
             }
-        }
-        Ok(out)
-    })
+            Ok(out)
+        })
+    }
 }
 
 pub(crate) fn is_image_only_chapter(book: &Book, chapter_index: usize) -> crate::Result<bool> {
@@ -753,22 +772,24 @@ mod tests {
     fn toc_position_and_path() {
         let book = sample_book();
         assert_eq!(
-            toc_entry_index_at(&book, BookPosition::new(0, CharOffset::new(0))).unwrap(),
+            book.toc_entry_index_at(BookPosition::new(0, CharOffset::new(0)))
+                .unwrap(),
             Some(0)
         );
         assert_eq!(
-            toc_entry_index_at(&book, BookPosition::new(1, CharOffset::new(5))).unwrap(),
+            book.toc_entry_index_at(BookPosition::new(1, CharOffset::new(5)))
+                .unwrap(),
             Some(1)
         );
         assert_eq!(
-            toc_entry_at(&book, BookPosition::new(2, CharOffset::new(0)))
+            book.toc_entry_at(BookPosition::new(2, CharOffset::new(0)))
                 .unwrap()
                 .unwrap()
                 .label,
             "二章"
         );
         assert_eq!(
-            toc_path_at(&book, BookPosition::new(1, CharOffset::new(0)))
+            book.toc_path_at(BookPosition::new(1, CharOffset::new(0)))
                 .unwrap()
                 .len(),
             1
@@ -778,16 +799,16 @@ mod tests {
     #[test]
     fn stats_links_images() {
         let book = sample_book();
-        let stats = book_stats(&book).unwrap();
+        let stats = book.stats().unwrap();
         assert_eq!(stats.chapters.len(), 3);
         assert!(stats.total_chars > 0);
         assert_eq!(stats.total_images, 2);
-        let links = book_links(&book).unwrap();
+        let links = book.links().unwrap();
         assert_eq!(links.len(), 2);
         assert_eq!(links[0].kind, LinkKind::Internal);
         assert_eq!(links[0].target.map(|t| t.chapter_index), Some(1));
-        assert_eq!(external_links(&book).unwrap().len(), 1);
-        let images = book_images(&book).unwrap();
+        assert_eq!(book.external_links().unwrap().len(), 1);
+        let images = book.chapter_images().unwrap();
         assert_eq!(images[0].alt, "挿絵");
         assert!(is_image_only_chapter(&book, 2).unwrap());
         assert!(!is_image_only_chapter(&book, 0).unwrap());
@@ -809,7 +830,8 @@ mod tests {
             <svg width=\"1\" height=\"1\"></svg></p></body></html>"
             .to_string()
             .into();
-        let sources: Vec<_> = book_images(&book)
+        let sources: Vec<_> = book
+            .chapter_images()
             .unwrap()
             .into_iter()
             .map(|i| i.source)
@@ -838,7 +860,8 @@ mod tests {
             .to_string()
             .into();
         book.insert_image("data:1.png", vec![0u8; 4]);
-        let sources: Vec<_> = book_images(&book)
+        let sources: Vec<_> = book
+            .chapter_images()
             .unwrap()
             .into_iter()
             .map(|i| i.source)
@@ -850,12 +873,12 @@ mod tests {
     fn progression_defaults() {
         let mut book = sample_book();
         assert_eq!(
-            effective_page_progression(&book, None),
+            book.effective_page_progression(None),
             PageProgressionDirection::Ltr
         );
         book.vertical = true;
         assert_eq!(
-            effective_page_progression(&book, None),
+            book.effective_page_progression(None),
             PageProgressionDirection::Rtl
         );
     }

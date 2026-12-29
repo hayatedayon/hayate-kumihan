@@ -87,7 +87,7 @@ pub use builder::{BookBuilder, ChapterSpec, TocItem};
 /// spine order, so it picks [`NonLinear::InFlow`]. The same value
 /// is accepted by [`crate::LayoutSettings`] (pages),
 /// [`crate::SearchOptions`] (search) and
-/// [`crate::reading::reading_progress_with`] (progress), and must
+/// [`Book::reading_progress`] (progress), and must
 /// be the same in all three for a book to be counted one way.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(
@@ -186,7 +186,7 @@ impl PageProgressionDirection {
     /// The direction implied by a writing mode: vertical text reads right to
     /// left, horizontal text left to right. This does not look at the language
     /// of a book; for a book, use
-    /// [`effective_page_progression`](crate::contents::effective_page_progression).
+    /// [`Book::effective_page_progression`].
     pub fn for_writing_mode(mode: WritingMode) -> Self {
         match mode {
             WritingMode::Vertical => Self::Rtl,
@@ -1604,7 +1604,7 @@ impl Book {
     /// The position at a fraction of the book's characters, for a progress
     /// bar that the reader drags: the reverse of
     /// [`ReadingProgress::book_fraction`](crate::reading::ReadingProgress::book_fraction)
-    /// from [`reading_progress`](crate::reading::reading_progress). The
+    /// from [`Book::reading_progress`]. The
     /// chapters outside the reading flow (`linear="no"`) are not counted; see
     /// [`Book::position_at_fraction_with`].
     ///
@@ -1615,7 +1615,7 @@ impl Book {
     /// Chapters without text are passed over.
     ///
     /// The first call, like the first call of
-    /// [`reading_progress`](crate::reading::reading_progress), reads every
+    /// [`Book::reading_progress`], reads every
     /// chapter to count its characters; the counts are then remembered. When
     /// the text of a chapter is edited, make the book again: an edit that
     /// keeps the length in place is not noticed.
@@ -1629,7 +1629,7 @@ impl Book {
 
     /// [`Book::position_at_fraction`] with a choice of how `linear="no"`
     /// chapters are counted: the reverse of
-    /// [`reading_progress_with`](crate::reading::reading_progress_with) with
+    /// [`Book::reading_progress`] with
     /// the same `non_linear`. A position in a chapter that is not counted
     /// comes back as the start of the next one that is.
     ///
@@ -1906,7 +1906,7 @@ impl Book {
     ///
     /// Only a link with a `#` part is told apart as a note; a link to a whole
     /// chapter jumps. The notes are those that
-    /// [`footnote_for_href`](crate::notes::footnote_for_href) finds, except
+    /// [`Book::footnote_for_href`] finds, except
     /// that a broken chapter counts as one without notes, so that the notes of
     /// the other chapters are still shown.
     ///
