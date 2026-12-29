@@ -2407,9 +2407,11 @@ pub struct Metadata {
     pub identifiers: Vec<String>,
     /// `dcterms:modified` (EPUB 3 last-modified timestamp).
     pub modified: Option<String>,
-    /// `belongs-to-collection` name (series), when declared.
+    /// The series: the `belongs-to-collection` name, or else calibre's
+    /// `calibre:series` (of a comic, ComicInfo's `Series`).
     pub series: Option<String>,
-    /// `group-position` within the series, as written.
+    /// The place in the series, as written: `group-position`, or
+    /// `calibre:series_index` with a `calibre:series`.
     pub series_index: Option<String>,
     /// Every other OPF `meta property` as (property, value)
     /// pairs, so nothing the package declares is silently

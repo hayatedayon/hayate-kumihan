@@ -711,6 +711,9 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
     let mut refinements: Vec<(String, String, String)> = Vec::new();
     let mut xml = XmlText::capped(MAX_METADATA_VALUE_BYTES);
     let mut text = String::new();
+    // calibre の `<meta name="calibre:series">` と、その番号。
+    let mut calibre_series: Option<String> = None;
+    let mut calibre_index: Option<String> = None;
     loop {
         let event = reader.read_event().map_err(Error::xml)?;
         let is_empty = matches!(event, quick_xml::events::Event::Empty(_));
@@ -816,8 +819,24 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                         spine_toc = attr(&e, "toc");
                     }
                     "meta" => {
-                        if attr(&e, "name").as_deref() == Some("cover") {
-                            cover_id = xml.attr(&e, "content");
+                        match attr(&e, "name").as_deref() {
+                            Some("cover") => cover_id = xml.attr(&e, "content"),
+                            Some(name @ ("calibre:series" | "calibre:series_index")) => {
+                                let slot = if name == "calibre:series" {
+                                    &mut calibre_series
+                                } else {
+                                    &mut calibre_index
+                                };
+                                let mut value = xml
+                                    .attr(&e, "content")
+                                    .map(|value| value.trim().to_string())
+                                    .filter(|value| !value.is_empty());
+                                if let Some(value) = &mut value {
+                                    truncate_to_char_boundary(value, MAX_METADATA_VALUE_BYTES);
+                                }
+                                *slot = slot.take().or(value);
+                            }
+                            _ => {}
                         }
                         if let Some(prop) = attr(&e, "property").filter(|_| !is_empty) {
                             let refines =
@@ -1045,6 +1064,12 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                 }
             }
         }
+    }
+
+    // `belongs-to-collection` があればそちらを使う。番号は、名前を取った側の物だけ。
+    if metadata.series.is_none() && calibre_series.is_some() {
+        metadata.series = calibre_series;
+        metadata.series_index = calibre_index;
     }
 
     // An itemref whose idref names no manifest item is not part of the
