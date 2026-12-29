@@ -66,6 +66,14 @@ impl RenderOptions {
     /// the one [`RenderOptions::new`] gives: 64 Mpx.
     pub const MAX_EFFECT_BUDGET: u64 = 64 * 1024 * 1024;
 
+    /// The smallest scale a page is drawn at, 1/64. A drawing at a smaller one
+    /// is refused with [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
+    pub const MIN_SCALE: f32 = hayate_kumihan::Fonts::MIN_GLYPH_SCALE;
+
+    /// The largest scale a page is drawn at, 64. A page can be too large to
+    /// draw whole well below it.
+    pub const MAX_SCALE: f32 = hayate_kumihan::Fonts::MAX_GLYPH_SCALE;
+
     /// The whole page at `scale` device pixels for one page unit (one CSS
     /// pixel): `1.0` makes a pixmap as many pixels wide as the page is wide,
     /// `2.0` one twice as wide, and a screen with a device pixel ratio of 1.5

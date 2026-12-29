@@ -2067,6 +2067,8 @@ RenderOptions | struct | {  ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .MAX_EFFECT_BUDGET: const u64
+    .MIN_SCALE: const f32
+    .MAX_SCALE: const f32
     .new:fn(scale: f32) -> Self
     .with_cancel_token:fn<impl Into<Option<CancelToken>>>(self: Self, token: impl Into) -> Self
     .cancel_token:fn(self: &Self) -> Option<&CancelToken>

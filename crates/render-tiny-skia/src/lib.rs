@@ -43,17 +43,15 @@ const MAX_SHADOWS_PER_ITEM: usize = 8;
 
 /// The scale must be a number a glyph can be drawn at (see `Fonts::MIN_GLYPH_SCALE`).
 fn check_scale(scale: f32) -> Result<()> {
-    if (hayate_kumihan::Fonts::MIN_GLYPH_SCALE..=hayate_kumihan::Fonts::MAX_GLYPH_SCALE)
-        .contains(&scale)
-    {
+    if (RenderOptions::MIN_SCALE..=RenderOptions::MAX_SCALE).contains(&scale) {
         Ok(())
     } else {
         Err(Error::new(
             ErrorKind::InvalidInput,
             format!(
                 "drawing scale {scale} is not a number from {} to {}",
-                hayate_kumihan::Fonts::MIN_GLYPH_SCALE,
-                hayate_kumihan::Fonts::MAX_GLYPH_SCALE
+                RenderOptions::MIN_SCALE,
+                RenderOptions::MAX_SCALE
             ),
         ))
     }
@@ -4082,6 +4080,26 @@ mod cancel_tests {
             assert_eq!(error.kind(), ErrorKind::Cancelled, "{after}");
             let again = plain(&mut renderer, &page);
             assert!(again.data() == expected.data(), "stopped at {after}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod scale_range_tests {
+    use super::{check_scale, RenderOptions};
+
+    #[test]
+    fn the_scale_range_is_what_the_constants_say() {
+        for inside in [RenderOptions::MIN_SCALE, 1.0, RenderOptions::MAX_SCALE] {
+            assert!(check_scale(inside).is_ok(), "{inside}");
+        }
+        for outside in [
+            RenderOptions::MIN_SCALE * 0.99,
+            RenderOptions::MAX_SCALE * 1.01,
+            0.0,
+            f32::NAN,
+        ] {
+            assert!(check_scale(outside).is_err(), "{outside}");
         }
     }
 }
