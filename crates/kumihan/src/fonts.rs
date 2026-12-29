@@ -1746,9 +1746,10 @@ fn stroked(path: impl swash::zeno::PathData, width: f32) -> Option<Vec<Command>>
         .then_some(line)
 }
 
-/// 字形の輪郭に沿った線の画像。塗りと同じ縮尺・ヒンティング・斜体の輪郭に引く。
+/// 線を引く字形の輪郭を作る。塗りと同じ縮尺・ヒンティング・斜体の輪郭。線を引くまでもなく
+/// 答えが決まる字形は `Err` でその答え。字体と覚えを使うので、ロックの中で呼ぶ。
 #[allow(clippy::too_many_arguments)]
-fn draw_stroke(
+fn stroke_outline(
     scaling: &mut Scaling,
     png_cache: &mut color_bitmap::PngCache,
     #[cfg(feature = "color-glyphs")] paints: &mut paint::PaintCache,
@@ -1756,7 +1757,7 @@ fn draw_stroke(
     key: &GlyphKey,
     scale: f32,
     cancel: Option<&crate::CancelToken>,
-) -> Drawing {
+) -> std::result::Result<Vec<Command>, Drawing> {
     // 塗りが色の絵になる字形には、線を引かない。色の層や絵があっても、塗りが単色の画像に
     // なる字形には引く。
     #[cfg_attr(not(feature = "color-glyphs"), allow(unused_mut))]
@@ -1783,8 +1784,8 @@ fn draw_stroke(
         let image = draw_glyph(scaling, png_cache, font, &fill, scale, cancel);
         match image {
             Ok(Some(image)) if image.kind == GlyphImageKind::Mask => {}
-            Err(GlyphError::Cancelled) => return Err(GlyphError::Cancelled),
-            _ => return Err(GlyphError::NoOutline),
+            Err(GlyphError::Cancelled) => return Err(Err(GlyphError::Cancelled)),
+            _ => return Err(Err(GlyphError::NoOutline)),
         }
     }
     let stopped = || cancel.is_some_and(crate::CancelToken::is_cancelled);
@@ -1796,19 +1797,33 @@ fn draw_stroke(
         font,
         key,
         &mut gate,
-    )? {
+    )
+    .map_err(Err)?
+    {
         Some(Scaled::Plain) => {}
-        Some(Scaled::Layers) => return Err(GlyphError::NoOutline),
-        None if has_nothing_to_draw(font, key) => return Ok(None),
-        None => return Err(GlyphError::Failed),
+        Some(Scaled::Layers) => return Err(Err(GlyphError::NoOutline)),
+        None if has_nothing_to_draw(font, key) => return Err(Ok(None)),
+        None => return Err(Err(GlyphError::Failed)),
     }
-    let path = scaling.outline.path();
-    if path.commands().count() > MAX_STROKE_COMMANDS {
-        return Err(GlyphError::TooLarge);
+    let commands = scaling.outline.path().commands();
+    if commands.clone().count() > MAX_STROKE_COMMANDS {
+        return Err(Err(GlyphError::TooLarge));
     }
+    Ok(commands.collect())
+}
+
+/// 輪郭に沿った線の画像。時間がかかるので、字体のロックの外で呼ぶ。
+fn paint_stroke(
+    outline: &[Command],
+    raster: &mut Scratch,
+    rows: &mut RowWork,
+    key: &GlyphKey,
+    scale: f32,
+    cancel: Option<&crate::CancelToken>,
+) -> Drawing {
     // zeno は、折り返す曲線の制御点を輪郭から太さの何千倍も離れた所へ置くことがある。手間も
     // 画像の大きさも、輪郭と太さから見積もらずに、線にした道で確かめる。
-    let Some(line) = stroked(path, key.stroke as f32 / 8.0) else {
+    let Some(line) = stroked(outline, key.stroke as f32 / 8.0) else {
         return Err(GlyphError::TooLarge);
     };
     // 線にするのに時間がかかったあとは、塗る前にもう一度だけ確かめる。
@@ -1821,14 +1836,13 @@ fn draw_stroke(
         Some(pixels) if pixels > MAX_GLYPH_PIXELS => return Err(GlyphError::TooLarge),
         Some(_) => {}
     }
-    if path_cost(&mut scaling.rows, line.iter()).0 > line_work_limit(f32::from_bits(key.size_bits))
-    {
+    if path_cost(rows, line.iter()).0 > line_work_limit(f32::from_bits(key.size_bits)) {
         return Err(GlyphError::TooLarge);
     }
     // `render` は大きさを決める前に上端を計算するので、swash の塗りと同じく、大きさを受け取って
     // から `render_into` で描く。
     let mut data = Vec::new();
-    let placement = swash::zeno::Mask::with_scratch(&line, &mut scaling.raster)
+    let placement = swash::zeno::Mask::with_scratch(&line, raster)
         .format(Format::Alpha)
         .origin(swash::zeno::Origin::BottomLeft)
         .inspect(|format, width, height| data.resize(format.buffer_size(width, height), 0))
@@ -3011,16 +3025,31 @@ impl Fonts {
         let refused_color = paints.refused;
         let drawing = match font {
             None => Err(GlyphError::Failed),
-            Some(font) if key.stroke > 0 => draw_stroke(
-                scaling,
-                &mut glyphs.png,
-                #[cfg(feature = "color-glyphs")]
-                paints,
-                font,
-                &key,
-                scale,
-                cancel,
-            ),
+            Some(font) if key.stroke > 0 => {
+                match stroke_outline(
+                    scaling,
+                    &mut glyphs.png,
+                    #[cfg(feature = "color-glyphs")]
+                    paints,
+                    font,
+                    &key,
+                    scale,
+                    cancel,
+                ) {
+                    Ok(outline) => {
+                        // 塗る道具と字体の版は、輪郭を作ったロックの中で取る。放してから取ると、その
+                        // 間の入れ替わりを見落とし、古い字体の線を覚える。
+                        let painting = Painting {
+                            raster: std::mem::take(&mut scaling.raster),
+                            rows: std::mem::take(&mut scaling.rows),
+                            fonts_at: (state.generation, state.releases),
+                        };
+                        drop(state);
+                        return self.paint_stroke_unlocked(&outline, painting, key, scale, cancel);
+                    }
+                    Err(drawing) => drawing,
+                }
+            }
             #[cfg(feature = "color-glyphs")]
             Some(font) if paint::has_color_layers(font, key.glyph_id) => draw_layers(
                 scaling,
@@ -3043,6 +3072,45 @@ impl Fonts {
             *refused += 1;
         }
         glyphs.insert(key, drawing.clone());
+        drawing
+    }
+
+    /// 線の画像を、字体のロックを持たずに描いて覚える。待っている組版や字形の取得は、その間も
+    /// 進める。
+    fn paint_stroke_unlocked(
+        &self,
+        outline: &[Command],
+        painting: Painting,
+        key: GlyphKey,
+        scale: f32,
+        cancel: Option<&crate::CancelToken>,
+    ) -> Drawing {
+        let Painting {
+            mut raster,
+            mut rows,
+            fonts_at,
+        } = painting;
+        #[cfg(test)]
+        tests::while_painting_a_stroke(self);
+        let drawing = paint_stroke(outline, &mut raster, &mut rows, &key, scale, cancel);
+        let mut state = self.lock();
+        // 描いている間に字体の出入りか手放しがあれば、何も覚えない。
+        let unchanged = fonts_at == (state.generation, state.releases);
+        if unchanged {
+            state.scaling.raster = raster;
+            state.scaling.rows = rows;
+        }
+        // 途中でやめた字形は、覚えも数えもしない。
+        if drawing == Err(GlyphError::Cancelled) {
+            return drawing;
+        }
+        if drawing == Err(GlyphError::TooLarge) {
+            state.refused += 1;
+        }
+        // ほかのスレッドが先に同じ線を覚えていれば、そのままにする。
+        if unchanged && !state.glyphs.images.contains_key(&key) {
+            state.glyphs.insert(key, drawing.clone());
+        }
         drawing
     }
 
@@ -3155,9 +3223,94 @@ impl fmt::Debug for Fonts {
     }
 }
 
+/// 線をロックの外で塗るために、輪郭を作ったロックの中で取る物。
+struct Painting {
+    raster: Scratch,
+    rows: RowWork,
+    /// 輪郭を作ったときの、字体の世代と手放しの回数。
+    fonts_at: (u64, u64),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type Hook = fn(&Fonts);
+    thread_local! {
+        static WHILE_PAINTING: std::cell::Cell<Option<Hook>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// 線を塗っている間（ロックの外）に呼ぶ。
+    pub(super) fn while_painting_a_stroke(fonts: &Fonts) {
+        if let Some(hook) = WHILE_PAINTING.take() {
+            hook(fonts);
+        }
+    }
+
+    #[test]
+    fn a_line_is_painted_without_the_font_lock() {
+        use crate::display::DisplayItem;
+        use crate::{Book, LayoutSettings};
+        let mut engine = crate::Engine::builder().system_fonts(false).build();
+        let family = engine
+            .load_user_font_bytes(include_bytes!("../tests/fonts/HayateTestSerif.ttf"))
+            .unwrap()
+            .families
+            .remove(0);
+        let settings = LayoutSettings {
+            font_family: family,
+            ..LayoutSettings::default()
+        };
+        let html = "<p style=\"-webkit-text-stroke:2px red\">\u{25CB}</p>";
+        let pages = engine
+            .session(Book::from_html(html, "t").unwrap())
+            .unwrap()
+            .layout(&settings)
+            .unwrap()
+            .pages;
+        let glyph = pages
+            .iter()
+            .flat_map(|page| page.items.iter())
+            .find_map(|item| match item {
+                DisplayItem::Glyph(g) => Some(g.clone()),
+                _ => None,
+            })
+            .expect("the glyph");
+        let fonts = engine.fonts();
+        let paint = || {
+            fonts
+                .glyph_stroke_image(crate::Glyph::new(&glyph), 1.0)
+                .unwrap()
+                .unwrap()
+        };
+        // 輪郭を作ったロックを放した直後に手放すか字体を足すと、描いた物は覚えない。
+        let changes: [Hook; 2] = [
+            |fonts| {
+                assert!(fonts.shared.try_lock().is_ok());
+                fonts.release_memory();
+            },
+            |fonts| {
+                let font = include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec();
+                fonts
+                    .add_book_font((1, font.len()), std::sync::Arc::new(font))
+                    .expect("the book font");
+            },
+        ];
+        let mut first = None;
+        for change in changes {
+            WHILE_PAINTING.set(Some(change));
+            first = Some(paint());
+            assert!(WHILE_PAINTING.take().is_none(), "the line was painted");
+            assert!(fonts.lock().glyphs.images.is_empty());
+        }
+        let first = first.expect("painted");
+        let again = fonts
+            .glyph_stroke_image(crate::Glyph::new(&glyph), 1.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.data, again.data);
+        assert_eq!(fonts.lock().glyphs.images.len(), 1);
+    }
 
     fn path_work<C: Borrow<Command>>(
         rows: &mut RowWork,
