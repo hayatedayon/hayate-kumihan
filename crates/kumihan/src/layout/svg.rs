@@ -1710,6 +1710,29 @@ pub(super) fn build_svg_font_db(
         if !seen.insert(face_key(face)) {
             continue;
         }
+        // `load_font_source` は面の中身を読む。初めて読むときにほどく本の面は、面の情報だけを写す
+        // （字体の中の名前は分からないので、`@font-face` の family で引く）。
+        let lazy = face
+            .families
+            .first()
+            .is_some_and(|(name, _)| own.iter().any(|a| a.lazy && a.actual == *name));
+        if let (true, Src::Binary(data), Some((name, _))) =
+            (lazy, &face.source, face.families.first())
+        {
+            use resvg::usvg::fontdb;
+            db.push_face_info(fontdb::FaceInfo {
+                id: fontdb::ID::dummy(),
+                source: Dst::Binary(Arc::clone(data)),
+                index: face.index,
+                families: vec![(name.clone(), fontdb::Language::English_UnitedStates)],
+                post_script_name: face.post_script_name.clone(),
+                style: fontdb::Style::Normal,
+                weight: fontdb::Weight(face.weight.0),
+                stretch: fontdb::Stretch::Normal,
+                monospaced: false,
+            });
+            continue;
+        }
         let source = match &face.source {
             Src::Binary(arc) => Dst::Binary(arc.clone()),
             // SharedFile (mmap) instead of File: usvg's resolver

@@ -170,6 +170,8 @@ pub(crate) struct FontTable {
     contested: OnceLock<bool>,
     /// 章が `@font-face` で宣言するのに、面が 1 つも無い family（小文字）。
     absent: Arc<HashSet<String>>,
+    /// 初めて読むときにほどく面があるか。
+    lazy: bool,
     /// 本の一覧が控える、章の順ごとの一覧。章の一覧は使わない。
     by_order: Arc<ByOrder>,
 }
@@ -192,12 +194,22 @@ impl FontTable {
             families.entry(alias.family.clone()).or_default().push(at);
         }
         Self {
+            lazy: list.iter().any(|alias| alias.lazy),
             list: list.into(),
             families: Arc::new(families),
             contested: OnceLock::new(),
             absent: Arc::default(),
             by_order: Arc::default(),
         }
+    }
+
+    /// 内部の名前が `actual` の面が、初めて読むときにほどく面か。
+    pub(crate) fn is_lazy(&self, actual: &str) -> bool {
+        self.lazy && self.list.iter().any(|a| a.lazy && a.actual == actual)
+    }
+
+    pub(crate) fn has_lazy(&self) -> bool {
+        self.lazy
     }
 
     /// 章の順ごとに控えた一覧を捨てる。
@@ -560,6 +572,7 @@ mod tests {
             italic: false,
             actual: actual.into(),
             unicode_ranges: Arc::default(),
+            lazy: false,
             declared: Vec::new(),
         }
     }

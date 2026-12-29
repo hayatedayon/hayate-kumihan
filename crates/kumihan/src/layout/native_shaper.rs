@@ -238,6 +238,8 @@ pub(super) struct NativeShaper {
     allowance: usize,
     /// 章の余地に当たって、字形を増やす字体の結果を捨てたか。本文は切らない。
     limit_hit: bool,
+    /// 引いた本の字体の面を読めなかった（[`NativeShaper::take_broken_face`]）。
+    broken_face: bool,
     /// 字体（面の ID。太さは数えない）ごとの、字形が多すぎた整形の回数。
     blowups: HashMap<ID, u8>,
     /// 整形して、全部の字が無いと確かめた組（`Blank`）。多くて `BLANK_LIMIT` 個。
@@ -403,6 +405,7 @@ impl NativeShaper {
             remaining: limit,
             allowance: limit,
             limit_hit: false,
+            broken_face: false,
             blowups: HashMap::new(),
             blanks: HashSet::new(),
             recent_blanks: RecentBlanks::default(),
@@ -561,6 +564,15 @@ impl NativeShaper {
     }
 
     /// 字形の数の上限に当たって字形を切ったかを返し、控えを下ろす。
+    pub(super) fn note_broken_face(&mut self) {
+        self.broken_face = true;
+    }
+
+    /// 前に取り出してから、本の字体の面を読めなかったか。
+    pub(super) fn take_broken_face(&mut self) -> bool {
+        std::mem::take(&mut self.broken_face)
+    }
+
     pub(super) fn take_limit_hit(&mut self) -> bool {
         std::mem::take(&mut self.limit_hit)
     }
@@ -1103,10 +1115,15 @@ impl NativeShaper {
         let mut features = std::mem::take(&mut self.features);
         features.clear();
         features.extend(spec.features.iter().map(feature));
+        let broken = std::cell::Cell::new(false);
         let mut faces = candidates.groups().filter_map(|group| {
-            let (id, face) = group
-                .iter()
-                .find_map(|&id| fs.face(id, spec.weight.0).map(|face| (id, face)))?;
+            let (id, face) = group.iter().find_map(|&id| {
+                let face = fs.face(id, spec.weight.0);
+                if face.is_none() && fs.db().face(id).is_some_and(crate::fonts::is_book_face) {
+                    broken.set(true);
+                }
+                face.map(|face| (id, face))
+            })?;
             if tried.contains(&id) {
                 return None;
             }
@@ -1290,6 +1307,7 @@ impl NativeShaper {
             }
         }
         drop(faces);
+        self.broken_face |= broken.get();
         self.tried = tried;
         self.features = features;
         if let Some(c) = single.filter(|_| simple && missing.is_empty()) {

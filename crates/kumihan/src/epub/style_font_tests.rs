@@ -831,3 +831,220 @@ fn font_faces_past_the_limits_are_left_out_and_told() {
     assert_eq!(told(ranges(4096)), 0);
     assert_eq!(told(ranges(4097)), 1);
 }
+
+/// `sfnt` の表を並べた WOFF。`zeros` が 0 でなければ、その長さの 0 の表を足して、どの表も
+/// 圧縮する（小さいファイルが大きくほどける字体になる）。
+fn woff(sfnt: &[u8], zeros: usize) -> Vec<u8> {
+    use std::io::Write as _;
+    let be16 = |at: usize| u16::from_be_bytes([sfnt[at], sfnt[at + 1]]) as usize;
+    let be32 = |at: usize| u32::from_be_bytes(sfnt[at..at + 4].try_into().unwrap()) as usize;
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = (0..be16(4))
+        .map(|i| {
+            let at = 12 + i * 16;
+            let (offset, length) = (be32(at + 8), be32(at + 12));
+            let tag = sfnt[at..at + 4].try_into().unwrap();
+            (tag, sfnt[offset..offset + length].to_vec())
+        })
+        .collect();
+    if zeros > 0 {
+        tables.push((*b"zzzz", vec![0; zeros]));
+    }
+    let packed: Vec<Vec<u8>> = tables
+        .iter()
+        .map(|(_, data)| {
+            let level = flate2::Compression::best();
+            let mut to = flate2::write::ZlibEncoder::new(Vec::new(), level);
+            to.write_all(data).unwrap();
+            let packed = to.finish().unwrap();
+            if zeros > 0 && packed.len() < data.len() {
+                packed
+            } else {
+                data.clone()
+            }
+        })
+        .collect();
+    let mut out = b"wOFF".to_vec();
+    out.extend_from_slice(&sfnt[..4]);
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+    out.resize(44, 0);
+    let mut at = 44 + tables.len() * 20;
+    for ((tag, data), packed) in tables.iter().zip(&packed) {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&(at as u32).to_be_bytes());
+        out.extend_from_slice(&(packed.len() as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(&[0; 4]);
+        at += packed.len().next_multiple_of(4);
+    }
+    for packed in &packed {
+        out.extend_from_slice(packed);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    out
+}
+
+/// 目録は読めるのに、ほどくと失敗する WOFF。
+fn broken_woff() -> Vec<u8> {
+    let mut font = woff(SERIF, 0);
+    let length = u32::from_be_bytes(font[56..60].try_into().unwrap()) + 4;
+    font[56..60].copy_from_slice(&length.to_be_bytes());
+    font
+}
+
+/// 範囲、太さ、傾きを書いた面。
+fn part(family: &str, file: &str, range: &str) -> String {
+    format!(
+        "@font-face {{ font-family: {family}; src: url(../fonts/{file}); \
+         font-weight: 400; font-style: normal; unicode-range: {range}; }}\n"
+    )
+}
+
+#[test]
+fn a_face_with_a_range_is_expanded_only_when_it_is_used() {
+    let fonts = [("s.woff", woff(SERIF, 0)), ("i.woff", woff(INDIC, 0))];
+    let used = part("Bk", "s.woff", "U+0-FF");
+    let unused = part("Other", "i.woff", "U+0E00-0E7F");
+    let style = format!("{used}{unused}{BK}");
+    let chapters = [chapter(&style, "<p>A</p>")];
+    let book = || {
+        Epub {
+            chapters: &chapters,
+            sheet: None,
+            fonts: &fonts,
+            encryption: None,
+        }
+        .open()
+    };
+    let engine = engine();
+    let mut session = engine.session(book()).unwrap();
+    assert_eq!(engine.fonts.lazy_fonts(), (0, 2));
+    session.layout(&LayoutSettings::default()).unwrap();
+    assert_eq!(engine.fonts.lazy_fonts(), (1, 2));
+    // 開くときに読まない面の PostScript 名は、内部の名前。
+    let found = drawn(&engine, book());
+    assert!(found[0].2.contains("kumihan-book-"), "{found:?}");
+
+    // 範囲の無い面と、太さや傾きを書かない面は、開くときにほどく。
+    let whole = face("Bk", "../fonts/s.woff");
+    let ranged = "@font-face { font-family: Other; src: url(../fonts/i.woff); \
+                  unicode-range: U+0E00-0E7F; }\n";
+    let style = format!("{whole}{ranged}{BK}");
+    let engine = self::engine();
+    let _session = engine
+        .session(
+            Epub {
+                chapters: &[chapter(&style, "<p>A</p>")],
+                sheet: None,
+                fonts: &fonts,
+                encryption: None,
+            }
+            .open(),
+        )
+        .unwrap();
+    assert_eq!(engine.fonts.lazy_fonts(), (0, 0));
+}
+
+#[test]
+fn a_face_that_cannot_be_expanded_is_skipped_and_told_in_every_chapter_that_uses_it() {
+    let fonts = [("bad.woff", broken_woff()), ("s.ttf", SERIF.to_vec())];
+    let style = format!(
+        "{}{}p {{ font-family: Bad, Ok }}",
+        part("Bad", "bad.woff", "U+0-FF"),
+        face("Ok", "../fonts/s.ttf")
+    );
+    let chapters = [
+        chapter(&style, "<p>A</p>"),
+        chapter(&style, "<p>A</p>"),
+        chapter(&style, "<p>漢</p>"),
+    ];
+    let book = || {
+        Epub {
+            chapters: &chapters,
+            sheet: None,
+            fonts: &fonts,
+            encryption: None,
+        }
+        .open()
+    };
+    let told = |warnings: &[crate::LayoutWarning]| {
+        warnings
+            .iter()
+            .filter(|w| w.kind == crate::LayoutWarningKind::ResourceFailed)
+            .map(|w| w.chapter_index)
+            .collect::<Vec<_>>()
+    };
+    let engine = engine();
+    let mut session = engine.session(book()).unwrap();
+    let settings = LayoutSettings::default();
+    let all = session.layout(&settings).unwrap();
+    // 範囲の外の字の章は、面を引かない。
+    assert_eq!(told(&all.warnings), [Some(0), Some(1)]);
+    // 後ろの章から 1 章ずつ組んでも同じ。
+    let mut session = engine.session(book()).unwrap();
+    for (chapter, expected) in [(2, vec![]), (1, vec![Some(1)]), (0, vec![Some(0)])] {
+        let laid = session.layout_chapter(chapter, &settings).unwrap();
+        assert_eq!(told(&laid.warnings), expected, "chapter {chapter}");
+    }
+    let found = drawn(&engine, book());
+    assert_eq!(found[..2], [row(0, 'A', S), row(1, 'A', S)]);
+}
+
+#[test]
+fn fonts_past_the_limit_on_expanded_size_are_left_out_and_told() {
+    let big = |font: &[u8]| woff(font, 400_000);
+    let fonts = [("a.woff", big(SERIF)), ("b.woff", big(INDIC))];
+    let style = format!(
+        "{}{}p {{ font-family: A }}",
+        face("A", "../fonts/a.woff"),
+        face("B", "../fonts/b.woff")
+    );
+    let chapters = [chapter(&style, "<p>A</p>")];
+    let warned = |limit: Option<u64>| {
+        let book = Epub {
+            chapters: &chapters,
+            sheet: None,
+            fonts: &fonts,
+            encryption: None,
+        }
+        .open_with(crate::OpenOptions::default().with_max_total_font_bytes(limit));
+        let engine = engine();
+        let mut session = engine.session(book).unwrap();
+        let layout = session.layout(&LayoutSettings::default()).unwrap();
+        let kind = crate::LayoutWarningKind::LimitReached(crate::Limit::FontBytes);
+        let told = layout.warnings.iter().filter(|w| w.kind == kind).count();
+        (engine.stats().book_fonts, told)
+    };
+    assert_eq!(warned(None), (2, 0));
+    // ファイルの合計は上限の中でも、ほどいた後の合計が上限の 2 倍を超える。
+    assert_eq!(warned(Some(300_000)), (1, 1));
+}
+
+/// `svg` の字のための字体の一覧を作っても、使わない面はほどかない。
+#[cfg(feature = "svg")]
+#[test]
+fn faces_an_svg_does_not_use_stay_packed() {
+    let fonts = [("s.woff", woff(SERIF, 0)), ("i.woff", woff(INDIC, 0))];
+    let style = format!(
+        "{}{}{BK}",
+        part("Bk", "s.woff", "U+0-FF"),
+        part("Other", "i.woff", "U+0E00-0E7F")
+    );
+    let body = "<p>A</p><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"40\">\
+                <text x=\"0\" y=\"30\" font-family=\"Bk\" font-size=\"20\">A</text></svg>";
+    let book = Epub {
+        chapters: &[chapter(&style, body)],
+        sheet: None,
+        fonts: &fonts,
+        encryption: None,
+    }
+    .open();
+    let engine = engine();
+    let mut session = engine.session(book).unwrap();
+    let layout = session.layout(&LayoutSettings::default()).unwrap();
+    assert!(layout.pages.iter().any(|page| page
+        .items
+        .iter()
+        .any(|item| matches!(item, crate::DisplayItem::Image(_)))));
+    assert_eq!(engine.fonts.lazy_fonts(), (1, 2));
+}

@@ -291,6 +291,8 @@ pub struct Book {
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct Inner {
+    /// 開くときに指定した、本の字体のファイルの合計の上限。
+    pub(crate) font_byte_limit: Option<usize>,
     /// What making the book left out. See [`Book::warnings`].
     pub(crate) warnings: Vec<BookWarning>,
     pub(crate) title: String,
@@ -536,6 +538,7 @@ impl BookParts {
         let chapter_css = CssText::shared_over(chapter_css, under);
         let sheet_totals = SheetTotals::of(&chapter_css, &css);
         let inner = Inner {
+            font_byte_limit: None,
             text_lengths: TextLengths::default(),
             sheets: Default::default(),
             chapter_cache: ChapterCache::default(),
@@ -910,6 +913,14 @@ pub(crate) struct Warnings(pub(crate) Vec<BookWarning>);
 impl Book {
     /// 作った本の中身を書き換える。写しがあれば、そちらは変えない。
     #[allow(dead_code)] // 形式の feature がどれも無いと、呼ぶ所が無い
+    /// ほどいた後の本の字体の合計の上限。ファイルの合計の上限の 2 倍。
+    pub(crate) fn expanded_font_limit(&self) -> usize {
+        self.inner
+            .font_byte_limit
+            .unwrap_or(MAX_TOTAL_FONT_BYTES)
+            .saturating_mul(2)
+    }
+
     pub(crate) fn inner_mut(&mut self) -> &mut Inner {
         Arc::make_mut(&mut self.inner)
     }

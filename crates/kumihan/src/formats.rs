@@ -450,6 +450,10 @@ pub(crate) fn open_path(path: &Path, format: Format, options: &OpenOptions) -> R
 /// fixed limits, and some stop early at the asked ones; this holds every format
 /// to what was asked.
 fn within_limits(mut book: Book, options: &OpenOptions) -> Result<Book> {
+    let font_limit = options.font_byte_limit();
+    if font_limit != crate::book::MAX_TOTAL_FONT_BYTES {
+        book.inner_mut().font_byte_limit = Some(font_limit);
+    }
     let comic = matches!(book.format, Some(Format::Cbz | Format::Cb7 | Format::Cbt));
     let chapters = if comic {
         book.fixed_layout_pages.len()

@@ -23,7 +23,8 @@ use crate::display::{
 use crate::fixed_layout::sheet_warnings;
 use crate::fixed_layout::{spread_page, FixedSpread};
 use crate::fonts::{
-    font_key, BookFont, FontKey, FontLease, LayoutEnvironmentKey, UserFontHold, WorkerPool,
+    can_wait, expand, expanded_limit, font_key, BookFont, FontKey, FontLease, LayoutEnvironmentKey,
+    UserFontHold, WorkerPool,
 };
 use crate::location::{AnchoredPosition, CharOffset, TextRange};
 use crate::pagination::{BookKey, ChapterSpans, Pagination, PaginationSource, Spans};
@@ -35,9 +36,9 @@ use crate::speech::{
 };
 use crate::{
     book::{self, ImageProblem},
-    decode_woff, decode_woff2, layout, merge_scroll_pages, Book, BookPosition, ChapterRange,
-    Engine, Error, ErrorKind, FontAlias, Fonts, LayoutSettings, LayoutWarning, LayoutWarningKind,
-    Limit, Rect, Result, ScrollMode, WritingMode,
+    layout, merge_scroll_pages, Book, BookPosition, ChapterRange, Engine, Error, ErrorKind,
+    FontAlias, Fonts, LayoutSettings, LayoutWarning, LayoutWarningKind, Limit, Rect, Result,
+    ScrollMode, WritingMode,
 };
 
 /// The pages of a whole book or of one chapter, with the warnings of the call
@@ -240,6 +241,8 @@ pub struct BookSession {
     broken_font: bool,
     /// `@font-face` の宣言か範囲を、数の上限で落とした。
     faces_cut: Option<String>,
+    /// ほどいた後の合計の上限で字体を落とした。
+    fonts_over: Option<String>,
     /// 本全体の CSS の解析結果。`hidden_key` の利用者の CSS を重ねてある。
     hidden_sheet: Option<Arc<StyleSheet>>,
     /// 章ごとの隠れた字の範囲。`hidden_key` の設定で求めた値。
@@ -360,6 +363,7 @@ impl Engine {
                 aliases,
                 broken,
                 cut,
+                over,
             } = register_book_fonts(&self.fonts, book, &mut lease)?;
             Ok(BookSession::new(
                 book.clone(),
@@ -368,7 +372,7 @@ impl Engine {
                 Arc::new(lease),
                 self.max_layout_threads,
                 self.ceilings,
-                (broken, cut),
+                (broken, cut, over),
             ))
         })
     }
@@ -779,12 +783,13 @@ impl BookSession {
         lease: Arc<FontLease>,
         max_layout_threads: usize,
         ceilings: layout::Ceilings,
-        (broken_font, faces_cut): (bool, Option<String>),
+        (broken_font, faces_cut, fonts_over): (bool, Option<String>, Option<String>),
     ) -> Self {
         Self {
             identity: Arc::default(),
             broken_font,
             faces_cut,
+            fonts_over,
             hidden: HashMap::new(),
             hidden_key: None,
             hidden_sheet: None,
@@ -920,7 +925,13 @@ impl BookSession {
                 ),
             )
         });
-        broken.into_iter().chain(cut)
+        let over = self.fonts_over.as_ref().map(|sheet| {
+            warning(
+                LayoutWarningKind::LimitReached(Limit::FontBytes),
+                format!("some fonts of {sheet} were left out at the limit on their expanded size"),
+            )
+        });
+        broken.into_iter().chain(cut).chain(over)
     }
 
     /// Run a layout entry point and turn a panic inside it into
@@ -1905,6 +1916,11 @@ impl BookSession {
                         .then(|| glyph_bounds_warning(chapter_index)),
                 )
                 .chain(resource)
+                .chain(
+                    outcome
+                        .broken_font_face
+                        .then(|| broken_face_warning(chapter_index)),
+                )
                 .chain(glyphs_warning(chapter_index, &outcome.missing_chars))
                 .chain(image_warnings(chapter_index, &outcome.unreadable_images))
                 .collect(),
@@ -2631,6 +2647,15 @@ fn glyph_bounds_warning(chapter_index: usize) -> LayoutWarning {
     }
 }
 
+/// 章が引いた本の字体の面を、読めなかった。
+fn broken_face_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::ResourceFailed,
+        chapter_index: Some(chapter_index),
+        message: format!("a font of the book could not be read in chapter {chapter_index}"),
+    }
+}
+
 fn cut_warning(chapter_index: usize, cut: Option<layout::LayoutCeiling>) -> Option<LayoutWarning> {
     let cut = cut?;
     let (limit, message) = match cut {
@@ -2701,6 +2726,8 @@ pub(crate) struct BookAliases {
     pub(crate) broken: bool,
     /// `@font-face` の宣言か範囲を数の上限で落とした、最初のシートの名前。
     pub(crate) cut: Option<String>,
+    /// ほどいた後の合計の上限で字体を落とした、最初のシートの名前。
+    pub(crate) over: Option<String>,
 }
 
 pub(crate) fn register_book_fonts(
@@ -2711,12 +2738,18 @@ pub(crate) fn register_book_fonts(
     let mut aliases: Vec<FontAlias> = Vec::new();
     let mut cut: Option<String> = None;
     let mut ranges = 0usize;
+    let mut over: Option<String> = None;
+    // ほどいた後の合計は、登録の順に頭の値を足して数える。組む順で結果が変わらない。
+    let limit = book.expanded_font_limit();
+    let mut expanded = 0usize;
+    let mut fits: HashMap<FontKey, bool> = HashMap::new();
     let mut reads = book::ReadNotes::default();
     if book.font_hrefs().next().is_none() {
         return Ok(BookAliases {
             aliases,
             broken: false,
             cut,
+            over: None,
         });
     }
     // Fonts that could not be read: tried once for this book.
@@ -2755,7 +2788,30 @@ pub(crate) fn register_book_fonts(
                 if unreadable.contains(&key) {
                     continue;
                 }
-                match register_book_font(fonts, key, &bytes, lease) {
+                let fit = *fits.entry(key).or_insert_with(|| {
+                    let total = expanded.saturating_add(expanded_limit(&bytes));
+                    let fit = total <= limit;
+                    if fit {
+                        expanded = total;
+                    }
+                    fit
+                });
+                if !fit {
+                    over.get_or_insert_with(|| css_href.clone());
+                    continue;
+                }
+                // 範囲を持ち、太さと傾きも書いた面は、読む前に選び分けられる。
+                let declared = match (face.weight, face.italic) {
+                    (Some(weight), Some(italic))
+                        if !face.weight_auto
+                            && !face.unicode_ranges.is_empty()
+                            && face.other_srcs.is_empty() =>
+                    {
+                        Some((weight, italic))
+                    }
+                    _ => None,
+                };
+                match register_book_font(fonts, key, &bytes, lease, declared) {
                     Some(font) => {
                         registered = Some(font);
                         break;
@@ -2787,6 +2843,7 @@ pub(crate) fn register_book_fonts(
                 weight_max,
                 italic: face.italic.unwrap_or(font.italic),
                 actual: font.internal,
+                lazy: font.lazy.is_some(),
                 unicode_ranges: face.unicode_ranges.as_slice().into(),
                 declared: Vec::new(),
             };
@@ -2819,6 +2876,7 @@ pub(crate) fn register_book_fonts(
         aliases,
         broken: reads.broken,
         cut,
+        over,
     })
 }
 
@@ -2848,28 +2906,36 @@ fn register_book_font(
     key: FontKey,
     bytes: &Arc<Vec<u8>>,
     lease: &mut FontLease,
+    declared: Option<(u16, bool)>,
 ) -> Option<BookFont> {
-    if lease.holds(&key) {
-        return fonts.book_font(key);
-    }
-    let font = match fonts.acquire_book_font(key) {
-        Some(known) => known,
-        None => {
-            // A plain font is shared with the book, not copied; a WOFF file is
-            // kept compressed in the book and expanded here.
-            let sfnt = if bytes.starts_with(b"wOFF") {
-                Arc::new(decode_woff(bytes)?)
-            } else if bytes.starts_with(b"wOF2") {
-                Arc::new(decode_woff2(bytes)?)
-            } else {
-                Arc::clone(bytes)
-            };
-            fonts.add_book_font(key, sfnt)?
-        }
+    let mut font = if lease.holds(&key) {
+        fonts.book_font(key)?
+    } else {
+        let font = match (fonts.acquire_book_font(key), declared) {
+            (Some(known), _) => known,
+            (None, Some((weight, italic))) if can_wait(bytes) => {
+                fonts.add_lazy_book_font(key, Arc::clone(bytes), weight, italic)
+            }
+            (None, _) => {
+                // A plain font is shared with the book, not copied; a WOFF file is
+                // kept compressed in the book and expanded here.
+                let sfnt = if bytes.starts_with(b"wOFF") || bytes.starts_with(b"wOF2") {
+                    Arc::new(expand(bytes)?)
+                } else {
+                    Arc::clone(bytes)
+                };
+                fonts.add_book_font(key, sfnt)?
+            }
+        };
+        lease.add(key);
+        #[cfg(test)]
+        crate::book::fault::check("font_registered");
+        font
     };
-    lease.add(key);
-    #[cfg(test)]
-    crate::book::fault::check("font_registered");
+    // 宣言に無い指定は字体から読むので、遅らせた字体はここでほどく。
+    if let (None, Some(lazy)) = (declared, &font.lazy) {
+        (font.weight, font.italic) = lazy.metadata()?;
+    }
     Some(font)
 }
 

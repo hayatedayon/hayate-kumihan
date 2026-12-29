@@ -8190,6 +8190,8 @@ struct RunState {
     reads: std::cell::RefCell<ReadNotes>,
     /// どの字体にも字形が無かった字。
     missing_chars: std::cell::RefCell<std::collections::BTreeSet<char>>,
+    /// 引いた本の字体の面を読めなかった。
+    broken_font_face: std::cell::Cell<bool>,
 }
 
 impl RunState {
@@ -8208,6 +8210,7 @@ impl RunState {
             bottom_captions: std::cell::RefCell::default(),
             reads: std::cell::RefCell::default(),
             missing_chars: Default::default(),
+            broken_font_face: Default::default(),
         }
     }
 
@@ -8736,6 +8739,8 @@ pub(crate) struct LayoutOutcome {
     pub(crate) unreadable_images: std::collections::BTreeSet<(ImageProblem, String)>,
     /// どの字体にも字形が無かった字。
     pub(crate) missing_chars: std::collections::BTreeSet<char>,
+    /// 引いた本の字体の面を読めなかった。
+    pub(crate) broken_font_face: bool,
 }
 
 /// Identity key of a flex/grid container: the chapter plus the
@@ -17953,6 +17958,7 @@ fn layout_chapters(
         broken_resource: reads.broken,
         unreadable_images: reads.unreadable_images,
         missing_chars: state.missing_chars.take(),
+        broken_font_face: state.broken_font_face.take(),
     }
 }
 
@@ -21141,6 +21147,9 @@ fn layout_chapters_inner(
         run.state.glyph_bounds_left_out.set(true);
     }
     run.state.missing_chars.replace(shaper.take_missing());
+    if shaper.take_broken_face() {
+        run.state.broken_font_face.set(true);
+    }
 
     // 章の本文は、合字の分け方が位置で違うときだけ読む。
     shaper.keep_ligatures(&mut paged.pages, &mut |chapter| {
@@ -21803,6 +21812,7 @@ mod font_alias_tests {
             italic,
             actual: actual.to_string(),
             unicode_ranges: Default::default(),
+            lazy: false,
             declared: Vec::new(),
         }
     }

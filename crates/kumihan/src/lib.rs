@@ -2529,6 +2529,8 @@ pub(crate) struct FontAlias {
     pub actual: String,
     /// `unicode-range` of the face; empty = all codepoints.
     pub unicode_ranges: std::sync::Arc<[(u32, u32)]>,
+    /// 面の字体を、初めて読むときにほどく。
+    pub lazy: bool,
     /// この面を宣言した `@font-face` の番号（[`chapter_fonts::Declaration`]）。
     pub declared: Vec<crate::chapter_fonts::Declaration>,
 }

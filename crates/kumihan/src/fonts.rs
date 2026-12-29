@@ -23,6 +23,7 @@ mod colr_v1;
 #[cfg(feature = "color-glyphs")]
 mod draw;
 mod generic;
+mod lazy;
 mod outline;
 mod paint;
 mod system;
@@ -39,6 +40,7 @@ pub(crate) fn face_has_char(db: &fontdb::Database, id: fontdb::ID, c: char) -> b
 pub use outline::{GlyphOutline, PathCommand};
 
 pub(crate) use generic::resolve_generic_families;
+pub(crate) use lazy::{can_wait, expand, expanded_limit, LazyFont};
 pub(crate) use system::{system_locale_and_db, Face, Font, FontSystem};
 
 use crate::cache::KeyWriter;
@@ -561,7 +563,10 @@ pub(crate) struct BookFont {
     /// データベースに入れた面（TTC なら複数）。
     pub(crate) ids: Vec<fontdb::ID>,
     /// `ids` の面それぞれの、字体が名乗る家族名。データベースの面は内部の名前にするので控える。
+    /// 初めて読むときにほどく字体では空で、[`LazyFont::family`] が答える。
     families: Vec<String>,
+    /// 初めて読むときにほどく字体。このとき `weight` と `italic` は字体の値でなく、宣言の値。
+    pub(crate) lazy: Option<Arc<LazyFont>>,
     /// この字体を借りている [`FontLease`] の数。0 になったら面を外す。
     pub(crate) refs: usize,
 }
@@ -2459,6 +2464,7 @@ impl Fonts {
             italic,
             ids,
             families,
+            lazy: None,
             refs: 1,
         };
         state.book_fonts.insert(key, font.clone());
@@ -2483,7 +2489,10 @@ impl Fonts {
         for book in state.book_fonts.values() {
             if let Some(at) = book.ids.iter().position(|&known| known == id.0) {
                 let mut info = FaceInfo::of(face, FaceSource::Book)?;
-                info.family.clone_from(book.families.get(at)?);
+                match &book.lazy {
+                    Some(lazy) => info.family = lazy.family()?.to_string(),
+                    None => info.family.clone_from(book.families.get(at)?),
+                }
                 return Some(info);
             }
         }
@@ -2538,6 +2547,65 @@ impl Fonts {
                     .and_then(|font| font.bounds)
             },
         )
+    }
+
+    /// [`Fonts::add_book_font`] と同じく登録して参照を 1 つ借りるが、中身は読まず、初めて
+    /// 読むときにほどく。面は 1 つで、太さと斜体は宣言の値を使う。
+    pub(crate) fn add_lazy_book_font(
+        &self,
+        key: FontKey,
+        packed: Arc<Vec<u8>>,
+        weight: u16,
+        italic: bool,
+    ) -> BookFont {
+        let mut state = self.lock();
+        if let Some(known) = state.book_fonts.get_mut(&key) {
+            known.refs += 1;
+            return known.clone();
+        }
+        let lazy = Arc::new(LazyFont::new(packed));
+        let internal = internal_family_name(key);
+        let english = fontdb::Language::English_UnitedStates;
+        let id = state.system.db_mut().push_face_info(fontdb::FaceInfo {
+            id: fontdb::ID::dummy(),
+            source: fontdb::Source::Binary(Arc::clone(&lazy) as _),
+            index: 0,
+            families: vec![
+                (internal.clone(), english),
+                (BOOK_FAMILY_MARKER.to_string(), english),
+            ],
+            post_script_name: internal.clone(),
+            style: if italic {
+                fontdb::Style::Italic
+            } else {
+                fontdb::Style::Normal
+            },
+            weight: fontdb::Weight(weight),
+            stretch: fontdb::Stretch::Normal,
+            monospaced: false,
+        });
+        state.generation += 1;
+        let font = BookFont {
+            internal,
+            weight,
+            italic,
+            ids: vec![id],
+            families: Vec::new(),
+            lazy: Some(lazy),
+            refs: 1,
+        };
+        state.book_fonts.insert(key, font.clone());
+        font
+    }
+
+    /// ほどいた、遅らせた本の字体の数と、遅らせた本の字体の数。
+    #[cfg(test)]
+    pub(crate) fn lazy_fonts(&self) -> (usize, usize) {
+        let state = self.lock();
+        let lazy = state.book_fonts.values().filter_map(|f| f.lazy.as_ref());
+        lazy.fold((0, 0), |(expanded, all), font| {
+            (expanded + usize::from(font.was_expanded()), all + 1)
+        })
     }
 
     /// The image of one glyph drawn at `scale` device pixels per page unit

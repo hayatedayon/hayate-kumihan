@@ -324,6 +324,7 @@ fn bold_left_to_the_system_by_a_book_font_is_drawn_by_the_table() {
         italic: false,
         actual: BOOK_FACE.to_string(),
         unicode_ranges: Default::default(),
+        lazy: false,
         declared: Vec::new(),
     };
     let book =

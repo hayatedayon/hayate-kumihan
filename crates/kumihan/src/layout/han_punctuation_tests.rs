@@ -642,6 +642,7 @@ fn book_alias() -> crate::FontAlias {
         italic: false,
         actual: BOOK_FACE.to_string(),
         unicode_ranges: Default::default(),
+        lazy: false,
         declared: Vec::new(),
     }
 }

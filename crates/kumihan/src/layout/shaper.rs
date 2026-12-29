@@ -140,6 +140,8 @@ pub(super) struct Shaper<'a> {
     /// 組む本の `@font-face` の面（`has_other_fonts` が偽のときの、最後の頼み）。名指しの無い字は、
     /// 最初の面の家族の面から、要求の太さにいちばん近いものを選ぶ。
     own: FontTable,
+    /// 引いた、初めて読むときにほどく面と、ほどけなかったか。
+    lazy_faces: Vec<(Arc<str>, bool)>,
     /// 本の字体の内部の家族名ごとの、字体が持つ太さと、可変の字体の `wght` 軸の範囲。
     book_weights: HashMap<String, Option<BookWeight>>,
     /// 整形の状態。
@@ -242,6 +244,7 @@ impl<'a> Shaper<'a> {
             setting_mincho: None,
             has_other_fonts,
             own: FontTable::default(),
+            lazy_faces: Vec::new(),
             book_weights: HashMap::new(),
             latin_setting: None,
             latin_choice: None,
@@ -876,6 +879,11 @@ impl<'a> Shaper<'a> {
 
 impl Shaper<'_> {
     /// 1 回の整形が字形の数の上限（表示項目の上限と同じ値）に当たって字形を切ったか。知らせたあとは下ろす。
+    /// 前に取り出してから、本の字体の面を読めなかったか。
+    pub(super) fn take_broken_face(&mut self) -> bool {
+        self.native.take_broken_face()
+    }
+
     pub(super) fn take_glyph_limit_hit(&mut self) -> bool {
         self.native.take_limit_hit()
     }
@@ -1645,6 +1653,50 @@ impl Shaper<'_> {
         self.shape_run(text, size, vertical, &fixed, base_offset)
     }
 
+    /// 指定の本の面がほどけないとき、その面を無い家族にした指定。CSS の次の名前で組む。
+    /// ほどくのは、その家族で組むときだけ。
+    fn without_unreadable(&mut self, style: &ShapeStyle) -> Option<ShapeStyle> {
+        if !self.is_unreadable(&style.family) {
+            return None;
+        }
+        self.native.note_broken_face();
+        let absent = || FamilyChoice::Name("".into());
+        let mut sub = style.clone();
+        sub.family = absent();
+        sub.unicode_ranges = Vec::new();
+        if self.is_unreadable(&sub.fallback_family) {
+            sub.fallback_family = absent();
+        }
+        for family in &mut sub.family_rest {
+            if self.is_unreadable(family) {
+                *family = absent();
+            }
+        }
+        Some(sub)
+    }
+
+    /// 初めて読むときにほどく本の面で、ほどけないか。
+    fn is_unreadable(&mut self, family: &FamilyChoice) -> bool {
+        let FamilyChoice::Book { name, .. } = family else {
+            return false;
+        };
+        if !self.own.is_lazy(name) {
+            return false;
+        }
+        if let Some((_, broken)) = self.lazy_faces.iter().find(|(known, _)| known == name) {
+            return *broken;
+        }
+        let id = self.fs.db().faces().find_map(|face| {
+            face.families
+                .iter()
+                .any(|(family, _)| family.as_str() == &**name)
+                .then_some(face.id)
+        });
+        let broken = id.is_some_and(|id| self.fs.get_font(id).is_none());
+        self.lazy_faces.push((Arc::clone(name), broken));
+        broken
+    }
+
     fn shape_run(
         &mut self,
         text: &str,
@@ -1656,6 +1708,22 @@ impl Shaper<'_> {
         // `from-font` は、分けた区間でも同じ値になるように、要素の字体の量を先に数にする。
         if style.size_adjust.is_from_font() {
             return self.shape_run_from_font(text, size, vertical, style, base_offset);
+        }
+        // 範囲の字が 1 つも無ければ、面を引かないのでほどかない。
+        let draws_with_family = || {
+            style.unicode_ranges.is_empty()
+                || text.chars().any(|c| {
+                    let code = u32::from(c);
+                    style
+                        .unicode_ranges
+                        .iter()
+                        .any(|&(lo, hi)| (lo..=hi).contains(&code))
+                })
+        };
+        if self.own.has_lazy() && draws_with_family() {
+            if let Some(sub) = self.without_unreadable(style) {
+                return self.shape_run(text, size, vertical, &sub, base_offset);
+            }
         }
         #[cfg(test)]
         SHAPE_CALLS.set(SHAPE_CALLS.get() + 1);
