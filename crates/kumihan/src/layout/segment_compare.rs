@@ -246,6 +246,32 @@ fn skipped_elements_give_the_same_segments_by_the_box_tree() {
     }
 }
 
+/// 改ページと一覧の番号を木から取っても同じ。中の箱で分かれるブロックは、同じ要素の改ページが
+/// 続けて並ぶ。
+#[test]
+fn page_breaks_and_list_numbers_give_the_same_segments_by_the_box_tree() {
+    let body = "<style>.a{page-break-after:left}.b{page-break-before:right}\
+        .c{page-break-before:always;page-break-after:always}</style>\
+        <div class=\"a\">一<p>二</p>三</div><div class=\"b\">四<p>五</p>六</div>\
+        <p class=\"c\">七</p><p class=\"c\">八</p>\
+        <ol start=\"3\"><li>九</li><li style=\"content-visibility: hidden\">十</li>\
+        <li style=\"display: none\">十一</li><li>十二<ol reversed=\"\"><li>甲</li>\
+        <li style=\"visibility: collapse\">乙</li><li>丙</li></ol></li><li value=\"20\">丁</li>\
+        <li style=\"counter-increment: list-item 5\">戊</li></ol>\
+        <table><tr><td><p class=\"c\">己</p></td><td><ul><li>庚</li></ul></td></tr></table>";
+    let book = crate::BookBuilder::new()
+        .chapter(ChapterSpec::new(
+            "c.xhtml",
+            format!("<html><body>{body}</body></html>"),
+        ))
+        .build()
+        .unwrap();
+    let (mut engine, settings) = engine_and_settings();
+    for settings in &settings {
+        assert!(assert_same_by_tree("breaks", &book, settings, &mut engine) > 0);
+    }
+}
+
 /// `verify synth <dir>` が書いた合成の本でも同じ。
 #[cfg(all(feature = "epub", feature = "aozora"))]
 #[test]

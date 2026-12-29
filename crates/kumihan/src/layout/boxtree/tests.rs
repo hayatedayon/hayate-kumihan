@@ -77,7 +77,7 @@ fn shape(parsed: &Parsed, id: BoxId) -> String {
     let node = &parsed.tree.nodes[id as usize];
     let name = match node.kind {
         BoxKind::Lines(run) => return format!("L{}", block_of(&parsed.tree, run)),
-        BoxKind::PageBreak(_) => return "BR".into(),
+        BoxKind::PageBreak { .. } => return "BR".into(),
         _ if id == ROOT => "root".to_string(),
         kind => format!("{}:{:?}", parsed.elems.get(node.elem).tag, kind),
     };
@@ -120,7 +120,7 @@ fn check(parsed: &Parsed) {
                 );
             }
         }
-        if matches!(node.kind, BoxKind::Lines(_) | BoxKind::PageBreak(_)) {
+        if matches!(node.kind, BoxKind::Lines(_) | BoxKind::PageBreak { .. }) {
             assert_eq!(node.first_child, NO_BOX);
         }
     }

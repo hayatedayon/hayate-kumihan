@@ -107,6 +107,12 @@ fn pass_skipped_items(state: &mut List, item: &ElemRef, skipped: u32) {
 }
 
 impl ListNumbers {
+    /// 番号を付け終えた項目の番号。
+    #[cfg(test)]
+    pub(super) fn of(&self, id: ElemId) -> Option<i64> {
+        self.items.get(&id).copied().flatten()
+    }
+
     /// `chain`（根から要素まで）の中の、まだ番号の無い `li` に番号を付ける。
     /// 返り値は、外側から内側の順の `li` の番号（`counters(list-item)` の値）。
     pub(super) fn number(

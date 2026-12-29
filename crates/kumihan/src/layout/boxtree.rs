@@ -9,6 +9,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use super::list_numbers::ListNumbers;
 use super::table_roles::{tag_role, TableRole};
 use super::StyleCache;
 use crate::css::{ComputedStyle, Display, PageParity, ResolveContext, StyleSheet};
@@ -30,6 +31,9 @@ pub(super) struct BoxTree {
     pub(super) runs: Vec<LineRun>,
     /// 行の葉が並べる区間。[`LineRun::segs`] がこの中の範囲を指す。
     pub(super) segs: Vec<Seg>,
+    /// 一覧の項目の番号。中身を飛ばす項目も数えて決めるので、木に入らないブロックの分も持つ。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) list_numbers: ListNumbers,
     /// 作るのに回った回数（開いた行と、祖先をたどった段の数）。章の長さと深さの積にならないことを
     /// テストが数える。
     #[cfg(test)]
@@ -62,8 +66,11 @@ pub(super) enum BoxKind {
     Block,
     /// 行の葉。番号は [`BoxTree::runs`] の添字。
     Lines(u32),
-    /// 改ページの葉。
-    PageBreak(Option<PageParity>),
+    /// 改ページの葉。`after` は、直前の行の葉の後ろの改ページ。
+    PageBreak {
+        parity: Option<PageParity>,
+        after: bool,
+    },
     Table,
     TableRow,
     TableCell,
@@ -136,6 +143,7 @@ pub(super) fn build_box_tree(
         last_child: vec![NO_BOX],
         runs: Vec::new(),
         segs: Vec::new(),
+        list_numbers: ListNumbers::default(),
         work: 0,
     };
     let mut open: Vec<Open> = Vec::new();
@@ -199,6 +207,11 @@ pub(super) fn build_box_tree(
         }
         let Some(own) = open.last() else { continue };
         let style = Arc::clone(&own.style);
+        if refs.iter().any(|e| e.tag == "li") {
+            let rows: Vec<ElemId> = open.iter().map(|o| o.row).collect();
+            let styles: Vec<&ComputedStyle> = open.iter().map(|o| &*o.style).collect();
+            tree.list_numbers.number(&rows, &refs, &styles);
+        }
         // 中身を飛ばす要素は、区間を作る側と同じく、その要素の行を木に入れない（子孫は
         // `display_none` になる）。
         if style.display_none
@@ -235,7 +248,10 @@ pub(super) fn build_box_tree(
         let span = span.unwrap_or((end, end));
         if style.page_break_before {
             let at = (span.0, span.0);
-            let kind = BoxKind::PageBreak(style.break_before_parity);
+            let kind = BoxKind::PageBreak {
+                parity: style.break_before_parity,
+                after: false,
+            };
             tree.push(parent, kind, at, elem, &style);
         }
         let run = tree.runs.len() as u32;
@@ -248,7 +264,10 @@ pub(super) fn build_box_tree(
         tree.push(parent, BoxKind::Lines(run), span, elem, &style);
         end = span.1;
         if style.page_break_after {
-            let kind = BoxKind::PageBreak(style.break_after_parity);
+            let kind = BoxKind::PageBreak {
+                parity: style.break_after_parity,
+                after: true,
+            };
             tree.push(parent, kind, (end, end), elem, &style);
         }
     }
@@ -279,6 +298,7 @@ struct Builder {
     last_child: Vec<BoxId>,
     runs: Vec<LineRun>,
     segs: Vec<Seg>,
+    list_numbers: ListNumbers,
     #[cfg_attr(not(test), allow(dead_code))]
     work: u64,
 }
@@ -336,6 +356,7 @@ impl Builder {
             nodes: self.nodes,
             runs: self.runs,
             segs: self.segs,
+            list_numbers: self.list_numbers,
             #[cfg(test)]
             work: self.work,
         }

@@ -143,7 +143,7 @@ pub(super) fn chapter_segments(
         if walk.stops() {
             break;
         }
-        walk.block(block, blocks.as_slice());
+        walk.block(block, blocks.as_slice(), Source::Style);
     }
     walk.finish()
 }
@@ -249,7 +249,7 @@ type PseudoCache = HashMap<u32, Option<Arc<ComputedStyle>>>;
 
 impl ChapterWalk<'_, '_, '_> {
     /// ブロック 1 つを区間にして書き足す。`rest` はこの後のブロック。
-    fn block(&mut self, mut block: Block, rest: &[Block]) {
+    fn block(&mut self, mut block: Block, rest: &[Block], source: Source) {
         let Self {
             shaper,
             chapter,
@@ -489,6 +489,7 @@ impl ChapterWalk<'_, '_, '_> {
         } else {
             Vec::new()
         };
+        let item_numbers = source.item_numbers(item_numbers);
         // 経路の値が決まる節の番号（スタイルの木の節は、経路の値が等しければ同じ）。
         let block_node = chain.last().map_or(u32::MAX, |(id, _)| *id);
         let block_style = match chain.last() {
@@ -496,10 +497,10 @@ impl ChapterWalk<'_, '_, '_> {
             None => std::sync::Arc::clone(root_default),
         };
         // 中身を飛ばす要素の塊は、中身の無い要素と同じで何も出さない。
-        if block_style.display_none
+        let skipped = block_style.display_none
             || block_style.content_hidden
-            || (block_style.visibility_hidden && block_style.visibility_collapse)
-        {
+            || (block_style.visibility_hidden && block_style.visibility_collapse);
+        if source.skips(skipped) {
             return;
         }
         if first_page.is_some() {
@@ -635,16 +636,17 @@ impl ChapterWalk<'_, '_, '_> {
         }
         // 前のブロックの後の改ページと名前の変わり目は、1 つの区間にまとめる（空きページより先に
         // 名前を切り替える）。
-        let break_before = block_style.page_break_before && !in_cell;
+        let (before, after) = source.breaks(&block_style);
+        let break_before = before.is_some() && !in_cell;
         match segments.last_mut() {
             Some(Segment::PageBreak(parity, last)) if renamed.is_some() => {
                 *last = renamed;
                 if break_before {
-                    *parity = block_style.break_before_parity.or(*parity);
+                    *parity = before.flatten().or(*parity);
                 }
             }
             _ if break_before || renamed.is_some() => {
-                let parity = block_style.break_before_parity.filter(|_| break_before);
+                let parity = before.flatten().filter(|_| break_before);
                 segments.push(Segment::PageBreak(parity, renamed));
             }
             _ => {}
@@ -1199,8 +1201,8 @@ impl ChapterWalk<'_, '_, '_> {
             };
             segments.splice(at..at, boxed);
         }
-        if block_style.page_break_after && !in_cell {
-            segments.push(Segment::PageBreak(block_style.break_after_parity, None));
+        if let Some(parity) = after.filter(|_| !in_cell) {
+            segments.push(Segment::PageBreak(parity, None));
         }
         float_planner.observe(
             &chain,
@@ -1228,8 +1230,9 @@ impl ChapterWalk<'_, '_, '_> {
         self.run.shared.cancelled() || self.first_page.is_some_and(|room| self.filled > room)
     }
 
-    /// 箱の木の行の葉の順にブロックを区間にする。木に入らないブロック（中身を飛ばす要素の行）は、
-    /// 一覧の番号を数えるために番号の順で渡し、何も書き出さないことを確かめる。
+    /// 箱の木の行の葉の順にブロックを区間にする。飛ばすかどうか、改ページ、一覧の番号は木から取り、
+    /// スタイルから決めた値と比べる。木に入らないブロックも、流す表を決めるために番号の順で渡し、
+    /// 何も書き出さないことを確かめる。
     #[cfg(test)]
     fn in_tree_order(&mut self, tree: &BoxTree, blocks: Vec<Block>) {
         let mut leaves = leaf_blocks(tree).into_iter().peekable();
@@ -1239,11 +1242,20 @@ impl ChapterWalk<'_, '_, '_> {
             if self.stops() {
                 return;
             }
-            let leaf = leaves.next_if_eq(&index).is_some();
+            let leaf = leaves
+                .next_if(|(at, _)| *at == index)
+                .map(|(_, breaks)| breaks);
+            let numbers = self
+                .elems
+                .chain(block.elem)
+                .ids()
+                .into_iter()
+                .filter_map(|id| tree.list_numbers.of(id))
+                .collect();
             let written = self.segments.len() + self.deferred_caption.len();
-            self.block(block, blocks.as_slice());
+            self.block(block, blocks.as_slice(), Source::Tree(leaf, numbers));
             assert!(
-                leaf || written == self.segments.len() + self.deferred_caption.len(),
+                leaf.is_some() || written == self.segments.len() + self.deferred_caption.len(),
                 "block {index} is not in the tree but made segments"
             );
             index += 1;
@@ -1314,20 +1326,89 @@ impl ChapterWalk<'_, '_, '_> {
     }
 }
 
-/// 箱の木の行の葉が指すブロックの番号を、木を前から歩いた順に返す。
+/// ブロックの前後の改ページ。`None` は改ページ無し、中の値はページの左右の指定。
+type Breaks = (Option<Option<PageParity>>, Option<Option<PageParity>>);
+
+/// ブロックを飛ばすか、その前後の改ページ、一覧の番号を、どこから取るか。
+enum Source {
+    /// ブロックのスタイルと、数えている一覧の番号。
+    Style,
+    /// 箱の木。行の葉の前後の改ページ（木に無いブロックは `None`）と、一覧の番号。
+    /// スタイルから決めた値と違えば止まる。
+    #[cfg(test)]
+    Tree(Option<Breaks>, Vec<i64>),
+}
+
+impl Source {
+    fn item_numbers(&self, counted: Vec<i64>) -> Vec<i64> {
+        match self {
+            Self::Style => counted,
+            #[cfg(test)]
+            Self::Tree(_, numbers) => {
+                assert_eq!(numbers, &counted, "list numbers in the tree");
+                numbers.clone()
+            }
+        }
+    }
+
+    fn skips(&self, by_style: bool) -> bool {
+        match self {
+            Self::Style => by_style,
+            #[cfg(test)]
+            Self::Tree(leaf, _) => {
+                assert_eq!(leaf.is_none(), by_style, "skipped blocks in the tree");
+                leaf.is_none()
+            }
+        }
+    }
+
+    /// 飛ばさないブロックの前後の改ページ。
+    fn breaks(&self, style: &ComputedStyle) -> Breaks {
+        let by_style = (
+            style.page_break_before.then_some(style.break_before_parity),
+            style.page_break_after.then_some(style.break_after_parity),
+        );
+        match self {
+            Self::Style => by_style,
+            #[cfg(test)]
+            Self::Tree(leaf, _) => {
+                assert_eq!(*leaf, Some(by_style), "page breaks in the tree");
+                leaf.unwrap_or_default()
+            }
+        }
+    }
+}
+
+/// 箱の木の行の葉が指すブロックの番号と、その前後の改ページを、木を前から歩いた順に返す。
 #[cfg(test)]
-fn leaf_blocks(tree: &BoxTree) -> Vec<u32> {
-    let mut found = Vec::new();
+fn leaf_blocks(tree: &BoxTree) -> Vec<(u32, Breaks)> {
+    let mut found: Vec<(u32, Breaks)> = Vec::new();
+    let mut before = None;
     let mut at = ROOT;
     loop {
         let node = &tree.nodes[at as usize];
-        if let BoxKind::Lines(run) = node.kind {
-            let segs = tree.runs[run as usize].segs.clone();
-            for seg in &tree.segs[segs.start as usize..segs.end as usize] {
-                if let Seg::Text { block, .. } = seg {
-                    found.push(*block);
+        match node.kind {
+            BoxKind::Lines(run) => {
+                let segs = tree.runs[run as usize].segs.clone();
+                for seg in &tree.segs[segs.start as usize..segs.end as usize] {
+                    if let Seg::Text { block, .. } = seg {
+                        found.push((*block, (before.take(), None)));
+                    }
                 }
             }
+            BoxKind::PageBreak {
+                parity,
+                after: false,
+            } => before = Some(parity),
+            BoxKind::PageBreak {
+                parity,
+                after: true,
+            } => {
+                if let Some((_, breaks)) = found.last_mut() {
+                    breaks.1 = Some(parity);
+                }
+            }
+            _ => {}
         }
         if node.first_child != NO_BOX {
             at = node.first_child;
