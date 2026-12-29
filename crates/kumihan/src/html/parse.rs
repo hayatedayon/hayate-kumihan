@@ -285,6 +285,9 @@ struct OpenRuby {
     /// `base` と `rt` の字の数。要素を開くたびに数え直さないために、足すときに数える。
     base_chars: usize,
     rt_chars: usize,
+    /// 組にまだ控えていない親の字に、空白でない字があるか。空白だけ（`br` も含む）の部分は、
+    /// 組の親の字の 1 つに数えず、次の親の字に含める。
+    base_ink: bool,
     in_rt: bool,
     /// `<ruby>` の所の文脈。
     ctx: InlineContext,
@@ -327,6 +330,7 @@ impl OpenRuby {
     fn push_base(&mut self, current: &mut Vec<Inline>, mark_empty: bool) {
         let base = std::mem::take(&mut self.base);
         self.base_chars = 0;
+        self.base_ink = false;
         // 行内にした親の字は、もう組にならない。
         self.pairs = Pairing::default();
         // `<br>` は、区切りの中でも改行の行内にする。字の番号は増える順なので、親の字は 1 回だけたどる。
@@ -421,6 +425,9 @@ impl OpenRuby {
         } else {
             self.base.push_str(text);
             self.base_chars += chars;
+            if !self.base_ink {
+                self.base_ink = text.bytes().any(|b| !b.is_ascii_whitespace());
+            }
         }
     }
 
@@ -442,7 +449,7 @@ impl OpenRuby {
     fn end_part(&mut self) {
         if self.in_rt {
             self.pairs.reading(self.rt.done.len());
-        } else {
+        } else if std::mem::take(&mut self.base_ink) {
             self.pairs.base(self.base_chars);
         }
     }
@@ -451,14 +458,16 @@ impl OpenRuby {
     #[inline]
     fn take_pairs(&mut self) -> Vec<RubyPair> {
         // ほとんどのルビは読みが 1 つで、組は 1 つしかできない。
-        if self.pairs.is_single(self.base_chars, self.in_rt) {
+        // 末尾の空白だけの部分は、組の親の字にしない。
+        let base = if self.base_ink { self.base_chars } else { 0 };
+        if self.pairs.is_single(base, self.in_rt) {
             return Vec::new();
         }
         self.rt.flush();
         if self.in_rt {
             self.end_part();
         }
-        std::mem::take(&mut self.pairs).finish(self.base_chars, self.rt.done.len())
+        std::mem::take(&mut self.pairs).finish(base, self.rt.done.len())
     }
 
     /// 要素の範囲を控える。`element.end` が `usize::MAX` なら、開いたままの要素として、その番号を返す。
@@ -1654,6 +1663,7 @@ pub(super) fn parse_chapter_limited(
                         plain: pre_mask(&stack),
                         rt: Reading::default(),
                         base_chars: 0,
+                        base_ink: false,
                         rt_chars: 0,
                         in_rt: false,
                         ctx: context(&elems, &stack, chapter_href),

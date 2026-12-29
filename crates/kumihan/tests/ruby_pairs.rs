@@ -111,8 +111,8 @@ fn a_break_between_pairs_keeps_each_reading_with_its_base() {
 
 #[test]
 fn a_line_break_between_pairs_keeps_each_reading_with_its_base() {
-    // 1 行は 20 字。19 字の後ろには、熟語の 1 字だけが入る。
-    let filler = "あ".repeat(19);
+    // 1 行は 20 字。18 字の後ろには、熟語の 1 字目とその読み（1 字半の幅）だけが入る。
+    let filler = "あ".repeat(18);
     let body = format!("<p>{filler}<ruby>熟<rt>じゅく</rt>語<rt>ご</rt></ruby></p>");
     for vertical in [false, true] {
         assert_eq!(
@@ -239,7 +239,7 @@ fn a_pair_without_a_reading_keeps_the_next_reading_with_its_own_base() {
 fn a_reading_that_starts_with_a_zero_width_character_stays_with_its_base() {
     let body = "<p><ruby>熟<rt>じゅく</rt><br/>中<rt>\u{200b}ちゅう</rt><br/>\
                 語<rt>ご</rt></ruby></p>";
-    let filler = "あ".repeat(19);
+    let filler = "あ".repeat(18);
     let wrapped = format!(
         "<p>{filler}<ruby>熟<rt>じゅく</rt>中<rt>\u{200b}ちゅう</rt>語<rt>ご</rt></ruby></p>"
     );
@@ -304,5 +304,20 @@ fn a_break_between_pairs_of_a_right_to_left_base_keeps_each_reading() {
             })
             .collect();
         assert_eq!(sorted, own(&[(first, "x"), (second, "yyyyy")]), "{body}");
+    }
+}
+
+/// 字下げや改行で整えたソースの空白は、組の親文字に数えない。
+#[test]
+fn white_space_in_the_source_does_not_shift_the_pairs() {
+    let formatted =
+        "<ruby>\n  <rb>熟</rb>\n  <rt>じゅく</rt>\n  <rb>語</rb>\n  <rt>ご</rt>\n</ruby>";
+    let compact = "<ruby><rb>熟</rb><rt>じゅく</rt><rb>語</rb><rt>ご</rt></ruby>";
+    for filler in [17, 18, 19] {
+        let filler = "あ".repeat(filler);
+        for vertical in [false, true] {
+            let of = |ruby: &str| lines(&format!("<p>{filler}{ruby}</p>"), vertical);
+            assert_eq!(of(formatted), of(compact), "{vertical} {}", filler.len());
+        }
     }
 }

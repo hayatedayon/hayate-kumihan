@@ -998,6 +998,15 @@ css_keywords! {
 }
 
 css_keywords! {
+    /// `ruby-merge`。
+    RubyMerge {
+        Separate => "separate",
+        Merge => "merge",
+        Auto => "auto",
+    }
+}
+
+css_keywords! {
     /// `ruby-overhang`。
     RubyOverhang {
         Auto => "auto",
@@ -1979,6 +1988,9 @@ pub struct ComputedStyle {
     /// `text-autospace`: normal/no-autospace/ideograph-alpha/
     /// ideograph-numeric (inherited).
     pub text_autospace: TextAutospace,
+    /// `ruby-merge`: whether the readings of one `ruby` are set pair by
+    /// pair or as one (inherited).
+    pub ruby_merge: RubyMerge,
     /// `ruby-overhang`: auto/none (inherited).
     pub ruby_overhang: RubyOverhang,
     /// `initial-letter` size in lines, when set.
@@ -2211,6 +2223,7 @@ impl Default for ComputedStyle {
             tab_size: 8.0,
             text_spacing_trim: TextSpacingTrim::Normal,
             text_autospace: TextAutospace::Normal,
+            ruby_merge: RubyMerge::Separate,
             ruby_overhang: RubyOverhang::Auto,
             initial_letter: None,
             column_span_all: false,
@@ -4816,6 +4829,7 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         tab_size: parent.tab_size,
         text_spacing_trim: parent.text_spacing_trim,
         text_autospace: parent.text_autospace,
+        ruby_merge: parent.ruby_merge,
         ruby_overhang: parent.ruby_overhang,
         hyphenate_character: parent.hyphenate_character.clone(),
         hyphenate_limit_chars: parent.hyphenate_limit_chars,
@@ -5650,6 +5664,9 @@ fn apply_text_style_declaration(
         }
         "text-autospace" => {
             style.text_autospace = TextAutospace::parse(&v.trim().to_ascii_lowercase());
+        }
+        "ruby-merge" => {
+            style.ruby_merge = RubyMerge::parse(&v.trim().to_ascii_lowercase());
         }
         "ruby-overhang" => {
             style.ruby_overhang = RubyOverhang::parse(&v.trim().to_ascii_lowercase());
@@ -10577,6 +10594,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "tab-size",
     "text-spacing-trim",
     "text-autospace",
+    "ruby-merge",
     "ruby-overhang",
     "initial-letter",
     "column-span",

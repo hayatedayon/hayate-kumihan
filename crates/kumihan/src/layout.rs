@@ -22,9 +22,10 @@ use crate::css::{
     BoxAlign, BoxPosition, BoxSizing, CaptionSide, Clear, ComputedStyle, DecorationStyle, Display,
     EdgeRules, ElementWritingMode, EmptyCells, FlexDirection, Float, FontKerning,
     FontVariantPosition, Hyphens, ItemAlignment, JustifyContent, LineBreak, LineHeight, LineStyle,
-    ObjectFit, Overflow, PageContext, PageParity, Position, ResolveContext, RubyOverhang,
-    SizeAdjust, StyleSheet, TableLayout, TextAlign, TextAutospace, TextOrientation, TextOverflow,
-    TextSpacingTrim, TextWrap, TrackSize, TransformFn, AUTO_UNDERLINE_OFFSET, NO_HYPHEN_LIMIT,
+    ObjectFit, Overflow, PageContext, PageParity, Position, ResolveContext, RubyMerge,
+    RubyOverhang, SizeAdjust, StyleSheet, TableLayout, TextAlign, TextAutospace, TextOrientation,
+    TextOverflow, TextSpacingTrim, TextWrap, TrackSize, TransformFn, AUTO_UNDERLINE_OFFSET,
+    NO_HYPHEN_LIMIT,
 };
 use crate::display::BASELINE_RATIO;
 use crate::display::{
@@ -3626,6 +3627,266 @@ fn push_broken_ruby(ruby: Item, breaks: &[u32], items: &mut Vec<Item>) {
     }
 }
 
+/// 組の終わりの字形の位置を、前から順にたどる。
+struct PairEnds {
+    base: usize,
+    rt: usize,
+    byte: usize,
+    chars: usize,
+}
+
+impl PairEnds {
+    fn new(rt_from: usize) -> Self {
+        PairEnds {
+            base: 0,
+            rt: 0,
+            byte: 0,
+            chars: rt_from,
+        }
+    }
+
+    /// `pair` の後の、親の字と読みの最初の字形。
+    fn next(
+        &mut self,
+        base: &[Glyph],
+        rt_glyphs: &[Glyph],
+        pair: &crate::html::RubyPair,
+        rt: &str,
+        base_at: &impl Fn(usize) -> usize,
+    ) -> (usize, usize) {
+        let at = base_at(pair.base_end as usize);
+        while base
+            .get(self.base)
+            .is_some_and(|g| (g.char_offset as usize) < at)
+        {
+            self.base += 1;
+        }
+        let end = rt.floor_char_boundary(pair.rt_end as usize).max(self.byte);
+        self.chars += rt[self.byte..end].chars().count();
+        self.byte = end;
+        while rt_glyphs
+            .get(self.rt)
+            .is_some_and(|g| (g.char_offset as usize) < self.chars)
+        {
+            self.rt += 1;
+        }
+        (self.base, self.rt)
+    }
+}
+
+/// 組 1 つを受け取る側。引数は親の字、読み、`[親の字の頭, 終わり, 読みの頭, 終わり]`。
+type PairPiece<'a> = dyn FnMut(&mut [Glyph], &mut [Glyph], [usize; 4]) + 'a;
+
+/// `ruby-merge` に従って、組の印を付ける。組ごとに分けて置くときは、組ごとに親の字と読みが
+/// あるかを返し、字形のある側の組の頭すべてに印を付ける。1 つにまとめるときは空を返す。
+/// `auto` は、どの組も読みが親の字より長くなければ組ごとに分ける。
+fn plan_ruby_pairs(
+    base: &mut [Glyph],
+    rt_glyphs: &mut [Glyph],
+    pairs: &[crate::html::RubyPair],
+    rt: &str,
+    rt_from: usize,
+    base_at: impl Fn(usize) -> usize,
+    merge: RubyMerge,
+) -> Vec<[bool; 2]> {
+    let width = |glyphs: &[Glyph]| glyphs.iter().map(|g| g.advance).sum::<f32>();
+    // 組ごとの親の字と読みの字形の範囲を、前から順に渡す。親の字の字形が無い組（`br` だけや
+    // 隠れた親の字）の読みは、後ろの組に含める。親の字を持たない余りの読みは、1 つの組のまま。
+    let pieces = |base: &mut [Glyph], rt_glyphs: &mut [Glyph], piece: &mut PairPiece| {
+        let mut ends = PairEnds::new(rt_from);
+        let (mut from, mut rt_start, mut base_end) = (0, 0, 0);
+        for pair in pairs {
+            let (to, rt_end) = ends.next(base, rt_glyphs, pair, rt, &base_at);
+            let drawn_base = to > from || pair.base_end == base_end;
+            base_end = pair.base_end;
+            if !drawn_base || (to == from && rt_end == rt_start) {
+                continue;
+            }
+            piece(base, rt_glyphs, [from, to, rt_start, rt_end]);
+            (from, rt_start) = (to, rt_end);
+        }
+    };
+    let mut fits = true;
+    if merge == RubyMerge::Auto {
+        pieces(base, rt_glyphs, &mut |base, rt, [from, to, start, end]| {
+            fits &= width(&rt[start..end]) <= width(&base[from..to]) + 0.01;
+        });
+    }
+    if merge == RubyMerge::Merge || !fits {
+        mark_ruby_pairs(base, rt_glyphs, pairs, rt, rt_from, base_at);
+        return Vec::new();
+    }
+    let mut shapes = Vec::with_capacity(pairs.len());
+    pieces(base, rt_glyphs, &mut |base, rt, [from, to, start, end]| {
+        if to > from && from > 0 {
+            base[from].marks.set_pair_start();
+        }
+        if end > start && start > 0 {
+            rt[start].marks.set_pair_start();
+        }
+        shapes.push([to > from, end > start]);
+    });
+    shapes
+}
+
+/// 次の組の頭の手前までの字形を取り出す。
+fn take_pair(glyphs: &mut std::vec::IntoIter<Glyph>) -> Vec<Glyph> {
+    let rest = glyphs.as_slice();
+    let len = rest
+        .iter()
+        .skip(1)
+        .position(|g| g.marks.pair_start())
+        .map_or(rest.len(), |at| at + 1);
+    glyphs.by_ref().take(len).collect()
+}
+
+/// ルビを組ごとの項目にする。読みの無い組はふつうの字の項目に、親の字の無い組は親の字の無い
+/// ルビにする。`room` は足せる項目の数で、超える分の組は最後の 1 項目にまとめる。
+fn push_separate_ruby(
+    ruby: Item,
+    shapes: &[[bool; 2]],
+    mut breaks: &[u32],
+    vertical: bool,
+    room: usize,
+    items: &mut Vec<Item>,
+) {
+    let Item::Ruby {
+        mut base,
+        rt,
+        left,
+        overhang,
+        hang,
+    } = ruby
+    else {
+        items.push(ruby);
+        return;
+    };
+    // 欧文の語の途中の組の境では、行を分けない。
+    for i in 1..base.len() {
+        let (head, tail) = base.split_at_mut(i);
+        if tail[0].marks.pair_start()
+            && word_joins::continues_latin_word(&head[i - 1], &tail[0], vertical)
+        {
+            tail[0].marks.set_joined(true);
+        }
+    }
+    // 親の字の無い組の読みの大きさと位置は、隣の親の字から取る。
+    let mut near = shapes
+        .iter()
+        .any(|shape| !shape[0])
+        .then(|| base.first().cloned())
+        .flatten();
+    let start = items.len();
+    let (mut base, mut rt) = (base.into_iter(), rt.into_iter());
+    for (at, &[has_base, has_read]) in shapes.iter().enumerate() {
+        if at + 1 == shapes.len() || items.len() - start + 1 >= room {
+            break;
+        }
+        let mut line = if has_base {
+            take_pair(&mut base)
+        } else {
+            Vec::new()
+        };
+        let mut reading = if has_read {
+            take_pair(&mut rt)
+        } else {
+            Vec::new()
+        };
+        let first = line.first().map(|g| g.char_offset);
+        while let Some((&end, after)) = breaks.split_first() {
+            if first.is_none_or(|first| end > first) {
+                break;
+            }
+            items.push(Item::Break(end));
+            breaks = after;
+        }
+        let last = line.last().map_or(0, |g| g.char_offset);
+        let inside = breaks.partition_point(|&end| end < last);
+        let (inner, after) = breaks.split_at(inside);
+        breaks = after;
+        if let (Some(_), Some(g)) = (&near, line.last()) {
+            near = Some(g.clone());
+        }
+        if reading.is_empty() {
+            let mut inner = inner.iter().peekable();
+            for mut g in line {
+                g.marks.clear_pair();
+                while let Some(&end) = inner.next_if(|&&end| end < g.char_offset) {
+                    items.push(Item::Break(end));
+                }
+                items.push(Item::Glyph(g));
+            }
+            continue;
+        }
+        mark_pair_piece(&mut line, &mut reading);
+        if line.is_empty() {
+            if let Some(near) = &near {
+                line = rest_of_base(std::slice::from_ref(near), 1, 1);
+            }
+        }
+        let piece = Item::Ruby {
+            base: line,
+            rt: reading,
+            left,
+            overhang,
+            hang,
+        };
+        push_broken_ruby(piece, inner, items);
+    }
+    // 残りは 1 つの項目にする。
+    let line: Vec<Glyph> = base.collect();
+    let mut reading: Vec<Glyph> = rt.collect();
+    if line.is_empty() && reading.is_empty() {
+        items.extend(breaks.iter().map(|&end| Item::Break(end)));
+        return;
+    }
+    let first = line.first().map(|g| g.char_offset);
+    while let Some((&end, after)) = breaks.split_first() {
+        if first.is_none_or(|first| end > first) {
+            break;
+        }
+        items.push(Item::Break(end));
+        breaks = after;
+    }
+    let mut line = line;
+    if reading.is_empty() {
+        let mut inner = breaks.iter().peekable();
+        for mut g in line {
+            g.marks.clear_pair();
+            while let Some(&end) = inner.next_if(|&&end| end < g.char_offset) {
+                items.push(Item::Break(end));
+            }
+            items.push(Item::Glyph(g));
+        }
+        items.extend(inner.map(|&end| Item::Break(end)));
+        return;
+    }
+    mark_pair_piece(&mut line, &mut reading);
+    if line.is_empty() {
+        if let Some(near) = &near {
+            line = rest_of_base(std::slice::from_ref(near), 1, 1);
+        }
+    }
+    let piece = Item::Ruby {
+        base: line,
+        rt: reading,
+        left,
+        overhang,
+        hang,
+    };
+    push_broken_ruby(piece, breaks, items);
+}
+
+/// 組ごとの項目の頭に印を残す。行の残りに入らない組は、途中で分けずに次の行へ送る。
+fn mark_pair_piece(base: &mut [Glyph], reading: &mut [Glyph]) {
+    for g in [base.first_mut(), reading.first_mut()]
+        .into_iter()
+        .flatten()
+    {
+        g.marks.set_pair_start();
+    }
+}
+
 /// 組の境の字形に印を付ける。`base_at` は親の字の番号の本文での位置、読みの字形は
 /// `rt_from` からの読みの字の番号を持つ。親の字の
 /// 組の境には、読みの有無によらず印を付ける。読みの字形の印は、読みのある組の頭に付ける。
@@ -3637,26 +3898,11 @@ fn mark_ruby_pairs(
     rt_from: usize,
     base_at: impl Fn(usize) -> usize,
 ) {
-    let (mut base_next, mut rt_next, mut byte, mut chars) = (0, 0, 0, rt_from);
+    let mut ends = PairEnds::new(rt_from);
     // 今の組の、親の字と読みの始まる字形。
     let (mut from, mut rt_start) = (0, 0);
     for pair in pairs {
-        let at = base_at(pair.base_end as usize);
-        while base
-            .get(base_next)
-            .is_some_and(|g| (g.char_offset as usize) < at)
-        {
-            base_next += 1;
-        }
-        let end = rt.floor_char_boundary(pair.rt_end as usize).max(byte);
-        chars += rt[byte..end].chars().count();
-        byte = end;
-        while rt_glyphs
-            .get(rt_next)
-            .is_some_and(|g| (g.char_offset as usize) < chars)
-        {
-            rt_next += 1;
-        }
+        let (base_next, rt_next) = ends.next(base, rt_glyphs, pair, rt, &base_at);
         // 親の字の字形が無い組（`br` だけの組や、余った読み）の読みは、後ろの組へ渡す。
         if base_next > from && from < base.len() {
             let unread = rt_next <= rt_start;
@@ -12812,7 +13058,8 @@ impl<'a> LineBreaker<'a> {
                                 .rposition(|g| g.marks.pair_start() && !g.flags.held());
                             if let Some(start) = start {
                                 fit = start + 1;
-                            } else if base[fit..].iter().any(|g| g.marks.pair_start())
+                            } else if (base[0].marks.pair_start()
+                                || base[fit..].iter().any(|g| g.marks.pair_start()))
                                 && line
                                     .iter()
                                     .any(|i| !matches!(i, Item::Indent(_) | Item::Space(..)))
@@ -23716,6 +23963,36 @@ mod glyph_tests {
             ReadingSide::new(&[], false, 21.0, 0.0).reach(&base, true, 1.0),
             [0.0, 0.0]
         );
+    }
+
+    /// 組ごとに置くルビは、足せる項目の数を超えず、超える分の組は最後の項目にまとめる。
+    #[test]
+    fn separate_ruby_pairs_stay_within_the_room_for_items() {
+        let pairs = |ch| {
+            let mut glyphs = vec![glyph(ch, 10.0, false); 20];
+            glyphs.iter_mut().for_each(|g| g.marks.set_pair_start());
+            glyphs
+        };
+        for (room, expected) in [(0, 1), (1, 1), (5, 5), (20, 20), (100, 20)] {
+            let ruby = Item::Ruby {
+                base: pairs('字'),
+                rt: pairs('じ'),
+                left: false,
+                overhang: true,
+                hang: [0.0; 2],
+            };
+            let mut items = vec![Item::Indent(1.0)];
+            push_separate_ruby(ruby, &[[true; 2]; 20], &[], false, room, &mut items);
+            assert_eq!(items.len() - 1, expected, "{room}");
+            let (mut base_len, mut rt_len) = (0, 0);
+            for item in &items {
+                if let Item::Ruby { base, rt, .. } = item {
+                    base_len += base.len();
+                    rt_len += rt.len();
+                }
+            }
+            assert_eq!((base_len, rt_len), (20, 20), "{room}");
+        }
     }
 
     fn glyph(ch: char, advance: f32, joined: bool) -> Glyph {

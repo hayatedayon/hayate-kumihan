@@ -106,6 +106,11 @@ impl GlyphMarks {
         self.0 & Self::NOT_DRAWN != 0
     }
 
+    /// 組の始まりと、読みの無い組の印を消す。
+    pub(super) fn clear_pair(&mut self) {
+        self.0 &= !(Self::PAIR_START | Self::UNREAD_PAIR);
+    }
+
     /// 組の頭の印を、前に足した字 `first` へ移す。
     pub(super) fn move_pair_marks(&mut self, first: &mut Self) {
         let marks = Self::PAIR_START | Self::UNREAD_PAIR;

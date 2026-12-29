@@ -2083,6 +2083,7 @@ fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
                 let mut rt_glyphs = Vec::new();
                 // 読みを置く側は、読みの指定で決める（継承するので、`ruby` に書いた指定も届く）。
                 let mut under = None;
+                let mut merge = None;
                 if settings.ruby_visible {
                     // 読みの全部が 1 つの要素の中にある形は、区切りを持たず要素だけを持つ。
                     let only;
@@ -2138,6 +2139,7 @@ fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
                             continue;
                         }
                         under.get_or_insert(own.ruby_under);
+                        merge.get_or_insert(own.ruby_merge);
                         let own = style_cache.in_warichu(&open_warichu, own);
                         let mut look = style_cache.look(&own, &own, settings, font_aliases);
                         // 読みの中だけのリンクは、読みの字に付ける。ほかはルビのリンク。
@@ -2339,16 +2341,25 @@ fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
                         rt_glyphs[i].flags.set_held();
                     }
                 }
-                if !ruby_runs.pairs().is_empty() {
-                    mark_ruby_pairs(
+                let shapes = if ruby_runs.pairs().is_empty() {
+                    Vec::new()
+                } else {
+                    // 読みを出さないルビは、分けない。
+                    let merge = if rt_glyphs.is_empty() {
+                        RubyMerge::Merge
+                    } else {
+                        merge.unwrap_or(style.ruby_merge)
+                    };
+                    plan_ruby_pairs(
                         &mut base_glyphs,
                         &mut rt_glyphs,
                         ruby_runs.pairs(),
                         rt,
                         *char_offset,
                         |at| *char_offset + before.at(at) as usize,
-                    );
-                }
+                        merge,
+                    )
+                };
                 let marks = elems.ruby_marks(ctx.elem);
                 if (has_before || has_after) && !marks.is_empty() {
                     for (rt_side, glyphs) in [(false, &mut base_glyphs), (true, &mut rt_glyphs)] {
@@ -2477,7 +2488,12 @@ fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
                         u32::try_from(at).unwrap_or(u32::MAX)
                     })
                     .collect();
-                push_broken_ruby(ruby, &breaks, &mut *items);
+                if shapes.is_empty() {
+                    push_broken_ruby(ruby, &breaks, &mut *items);
+                } else {
+                    let room = block_item_limit.saturating_sub(items.len() + folded + parked);
+                    push_separate_ruby(ruby, &shapes, &breaks, vertical, room, &mut *items);
+                }
                 for part in tail {
                     let at = *char_offset + before.at(part.offset) as usize;
                     let spaces = if style.white_space == crate::css::WhiteSpace::Nowrap {

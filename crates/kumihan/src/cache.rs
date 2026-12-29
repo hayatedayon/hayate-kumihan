@@ -604,6 +604,9 @@ impl PaginationCache {
     /// when `display: none`, `vertical-align` and `text-emphasis` began to apply
     /// to the base of a ruby with a reading, and punctuation there began to be
     /// trimmed across elements,
+    /// when the readings of a `ruby` with several `rt` began to be set pair by pair
+    /// (`ruby-merge`), and white space between the parts of a `ruby` stopped
+    /// counting as one of its bases,
     /// when the side of a reading began to come from the style of the reading, and a
     /// reading over nothing but a `br` began to be shown,
     /// when the height of a line began to count how far the base of a ruby is raised
