@@ -573,7 +573,7 @@ fn svg_copies_the_one_mincho_of_the_body_on_every_os() {
                 .and_then(|svg| svg.render(None))
                 .expect("描ける");
                 assert!(
-                    !has_mincho || drawn.rgba.chunks(4).any(|pixel| pixel[3] != 0),
+                    !has_mincho || drawn.data.chunks(4).any(|pixel| pixel[3] != 0),
                     "{os:?} {han:?} {setting:?}"
                 );
                 (copied, serif)

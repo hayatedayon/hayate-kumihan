@@ -942,7 +942,7 @@ fn turned_png(bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let pixels = super::decode_raster(bytes, orientation).ok()?;
-    resvg::tiny_skia::PixmapRef::from_bytes(pixels.rgba(), pixels.width(), pixels.height())?
+    resvg::tiny_skia::PixmapRef::from_bytes(pixels.pixels(), pixels.width(), pixels.height())?
         .encode_png()
         .ok()
 }

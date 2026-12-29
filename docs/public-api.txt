@@ -426,7 +426,9 @@ DecodedImage | struct | {  ..private }
     .images_left_out:fn(self: &Self) -> &[LeftOutImage]
     .width:fn(self: &Self) -> u32
     .height:fn(self: &Self) -> u32
-    .rgba:fn(self: &Self) -> &[u8]
+    .format:fn(self: &Self) -> PixelFormat
+    .pixels:fn(self: &Self) -> &[u8]
+    .to_rgba:fn(self: &Self) -> Cow<'_, [u8]>
 DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, gradient: Option<Gradient>, blend_mode: Option<BlendMode>, backdrop_filter: Vec<FilterFn>, stroke: Option<TextStroke> ..private }
     traits: Clone, Debug, Default
     auto: Send, Sync, Unpin
@@ -941,6 +943,10 @@ PaintColor | enum [non_exhaustive] | { Foreground{alpha: f32}, Color(Color) }
 PathCommand | enum [non_exhaustive] | { MoveTo(Point), LineTo(Point), QuadTo(Point, Point), CurveTo(Point, Point, Point), Close }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+PixelFormat | enum [non_exhaustive] | { Rgba8Premultiplied, Gray8 }
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .bytes_per_pixel:fn(self: Self) -> usize
 Point | struct | { x: f32, y: f32 }
     traits: Clone, Copy, Debug, From, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1524,7 +1530,9 @@ display::DecodedImage | struct | {  ..private }
     .images_left_out:fn(self: &Self) -> &[LeftOutImage]
     .width:fn(self: &Self) -> u32
     .height:fn(self: &Self) -> u32
-    .rgba:fn(self: &Self) -> &[u8]
+    .format:fn(self: &Self) -> PixelFormat
+    .pixels:fn(self: &Self) -> &[u8]
+    .to_rgba:fn(self: &Self) -> Cow<'_, [u8]>
 display::DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, gradient: Option<Gradient>, blend_mode: Option<BlendMode>, backdrop_filter: Vec<FilterFn>, stroke: Option<TextStroke> ..private }
     traits: Clone, Debug, Default
     auto: Send, Sync, Unpin
@@ -1711,6 +1719,10 @@ display::PageFlow | struct | {  ..private }
     .SIDEWAYS_LR: const Self
     .lines:fn(self: &Self) -> FlowDirection
     .inline:fn(self: &Self) -> FlowDirection
+display::PixelFormat | enum [non_exhaustive] | { Rgba8Premultiplied, Gray8 }
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .bytes_per_pixel:fn(self: Self) -> usize
 display::Point | struct | { x: f32, y: f32 }
     traits: Clone, Copy, Debug, From, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin

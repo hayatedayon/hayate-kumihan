@@ -919,7 +919,8 @@ fn draw_image(
     if asked.is_some_and(|(w, h)| src.width() < w || src.height() < h) {
         images.shrunk += 1;
     }
-    let Some(src_pixmap) = tiny_skia::PixmapRef::from_bytes(src.rgba(), src.width(), src.height())
+    let Some(src_pixmap) =
+        tiny_skia::PixmapRef::from_bytes(src.pixels(), src.width(), src.height())
     else {
         return Err(ErrorKind::InvalidInput);
     };

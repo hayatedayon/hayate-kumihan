@@ -149,7 +149,7 @@ pub fn image_thumbnail_png(
         };
         let (w, h, channels, data): (u32, u32, usize, &[u8]) = match (&narrow, &whole) {
             (Some(n), _) => (n.width, n.height, n.channels, &n.data),
-            (None, Some(d)) => (d.width, d.height, 4, &d.rgba),
+            (None, Some(d)) => (d.width, d.height, d.format.bytes_per_pixel(), &d.data),
             (None, None) => return Ok(None),
         };
         if w == 0 || h == 0 {

@@ -670,8 +670,8 @@ pub use display::PageTurn;
 pub use display::{
     BlendMode, ClipCoord, ClipPath, DecodedImage, DisplayEffects, FilterFn, FlowDirection,
     GlyphMut, GlyphOrientation, GlyphRole, Gradient, GradientKind, ImageId, ImageRendering,
-    ItemMut, LeftOutImage, LinkTarget, PageFlow, Point, Shadow, Size, StrokeOrder, TextStroke,
-    Transform,
+    ItemMut, LeftOutImage, LinkTarget, PageFlow, PixelFormat, Point, Shadow, Size, StrokeOrder,
+    TextStroke, Transform,
 };
 #[doc(no_inline)]
 pub use fixed_layout::{FixedPageLayout, FixedSpread};

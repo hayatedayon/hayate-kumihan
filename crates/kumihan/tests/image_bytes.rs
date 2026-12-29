@@ -71,7 +71,7 @@ fn a_raster_image_gives_its_file_and_shrinks_with_its_ratio() {
 
     let small = image.decode_scaled(10, 10).unwrap();
     assert_eq!(size(&small), (10, 5));
-    assert_eq!(&small.rgba()[..4], [200, 100, 50, 255]);
+    assert_eq!(&small.to_rgba()[..4], [200, 100, 50, 255]);
     assert_eq!(size(&image.decode_scaled(100, 4).unwrap()), (8, 4));
     // An image that fits is not enlarged, and a side never goes to 0.
     assert_eq!(size(&image.decode_scaled(100, 100).unwrap()), (40, 20));
@@ -102,7 +102,7 @@ fn a_handle_made_from_pixels_has_no_file_but_shrinks() {
     assert!(image.encoded().unwrap().is_none());
     let small = image.decode_scaled(2, 2).unwrap();
     assert_eq!(size(&small), (2, 2));
-    assert_eq!(&small.rgba()[..4], [60, 40, 20, 128]);
+    assert_eq!(&small.to_rgba()[..4], [60, 40, 20, 128]);
 }
 
 #[cfg(feature = "svg")]
@@ -121,7 +121,7 @@ fn an_svg_gives_its_text_and_is_drawn_at_the_smaller_size() {
     assert_eq!(encoded.media_type, "image/svg+xml");
     let small = images[0].decode_scaled(20, 20).unwrap();
     assert_eq!(size(&small), (20, 10));
-    assert_eq!(&small.rgba()[..4], [255, 0, 0, 255]);
+    assert_eq!(&small.to_rgba()[..4], [255, 0, 0, 255]);
 
     let cut = images[1].encoded().unwrap().unwrap();
     assert_eq!(cut.media_type, "image/svg+xml");

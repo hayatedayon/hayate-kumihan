@@ -1361,8 +1361,9 @@ mod tests {
                 panic!("the picture");
             };
             let drawn = placed.image.decode().unwrap();
+            let pixels = drawn.to_rgba();
             let red: Vec<(u32, u32)> = (0..drawn.width * drawn.height)
-                .filter(|&i| drawn.rgba[i as usize * 4..][..4] == [255, 0, 0, 255])
+                .filter(|&i| pixels[i as usize * 4..][..4] == [255, 0, 0, 255])
                 .map(|i| (i % drawn.width, i / drawn.width))
                 .collect();
             let left = red.iter().map(|p| p.0).min().unwrap() as f32;
@@ -1428,7 +1429,7 @@ mod tests {
             (50, 70)
         );
         assert_eq!(
-            images[0].image.decode().unwrap().rgba[..4],
+            images[0].image.decode().unwrap().data[..4],
             [200, 40, 40, 255]
         );
         // SVG page images rasterise through the same path.

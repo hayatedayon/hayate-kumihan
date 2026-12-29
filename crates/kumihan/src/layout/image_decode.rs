@@ -567,7 +567,7 @@ mod tests {
                     (w, h),
                     "{at} {width}x{height}"
                 );
-                assert_eq!(decoded.rgba, pixels, "{at} {width}x{height}");
+                assert_eq!(decoded.data, pixels, "{at} {width}x{height}");
             }
         }
     }
@@ -619,7 +619,7 @@ mod tests {
         ) {
             (Ok(ours), Ok((width, height, pixels))) => {
                 assert_eq!((ours.width, ours.height), (width, height), "{name}");
-                assert!(ours.rgba == pixels, "{name}");
+                assert!(ours.data == pixels, "{name}");
             }
             (Err(ours), Err(theirs)) => assert_eq!(ours.kind(), theirs.kind(), "{name}"),
             (ours, theirs) => panic!("{name}: {} {}", ours.is_ok(), theirs.is_ok()),
@@ -636,15 +636,15 @@ mod tests {
             let handle = ImageHandle::from_encoded(bytes.to_vec()).expect(name);
             let whole = handle.decode().expect(name);
             assert_eq!((whole.width, whole.height), (width, height), "{name}");
-            let copy = DecodedImage::new(whole.width, whole.height, whole.rgba.clone());
+            let copy = DecodedImage::new(whole.width, whole.height, whole.data.clone());
             let held = ImageHandle::from_decoded(copy.expect("pixels"));
             for max in [(1, 1), (5, 4), (width, height)] {
                 let scaled = handle.decode_scaled(max.0, max.1).expect(name);
                 let expected = held.decode_scaled(max.0, max.1).expect(name);
-                assert!(scaled.rgba == expected.rgba, "scaled {name} {max:?}");
+                assert!(scaled.data == expected.data, "scaled {name} {max:?}");
                 let halved = handle.decode_halved(max.0, max.1).expect(name);
                 let expected = held.decode_halved(max.0, max.1).expect(name);
-                assert!(halved.rgba == expected.rgba, "halved {name} {max:?}");
+                assert!(halved.data == expected.data, "halved {name} {max:?}");
             }
         }
     }
@@ -736,12 +736,12 @@ mod tests {
             for (at, bytes) in samples(width, height).into_iter().enumerate() {
                 let handle = ImageHandle::from_encoded(bytes).expect("handle");
                 let whole = handle.decode().expect("decoded");
-                let copy = DecodedImage::new(whole.width, whole.height, whole.rgba.clone());
+                let copy = DecodedImage::new(whole.width, whole.height, whole.data.clone());
                 let held = ImageHandle::from_decoded(copy.expect("pixels"));
                 for max in [(1, 1), (2, 3), (4, 4), (8, 9), (16, 100), (width, height)] {
                     assert_eq!(
-                        handle.decode_scaled(max.0, max.1).expect("scaled").rgba,
-                        held.decode_scaled(max.0, max.1).expect("scaled").rgba,
+                        handle.decode_scaled(max.0, max.1).expect("scaled").data,
+                        held.decode_scaled(max.0, max.1).expect("scaled").data,
                         "scaled {at} {width}x{height} {max:?}"
                     );
                     let halved = handle.decode_halved(max.0, max.1).expect("halved");
@@ -750,8 +750,8 @@ mod tests {
                         expected = Arc::new(expected.halved().expect("half"));
                     }
                     assert_eq!(
-                        (halved.width, halved.height, &halved.rgba),
-                        (expected.width, expected.height, &expected.rgba),
+                        (halved.width, halved.height, &halved.data),
+                        (expected.width, expected.height, &expected.data),
                         "halved {at} {width}x{height} {max:?}"
                     );
                 }

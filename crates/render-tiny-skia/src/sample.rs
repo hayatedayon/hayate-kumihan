@@ -273,7 +273,7 @@ pub(crate) fn stretched(
     pixelated: bool,
     cancel: Option<&CancelToken>,
 ) -> Option<(tiny_skia::Pixmap, (u32, u32))> {
-    let source = tiny_skia::PixmapRef::from_bytes(mask.rgba(), mask.width(), mask.height())?;
+    let source = tiny_skia::PixmapRef::from_bytes(mask.pixels(), mask.width(), mask.height())?;
     let whole = |length: f32| length.round().max(1.0).min(i32::MAX as f32) as u32;
     let (width, height) = (whole(boxed.0), whole(boxed.1));
     // 範囲が箱の外だけなら、箱の端の 1 画素を作る。
@@ -447,7 +447,7 @@ mod tests {
         let source = tiny_skia::PixmapRef::from_bytes;
         let picture = image(90, 140, noise);
         let pixels = picture.decode().unwrap();
-        let source = source(pixels.rgba(), 90, 140).unwrap();
+        let source = source(pixels.pixels(), 90, 140).unwrap();
         let span = |length| super::Span { start: 0.0, length };
         for (width, height) in [(61.0, 97.0), (233.0, 301.0)] {
             let draw = |size: (u32, u32), at: (f32, f32)| {
@@ -480,7 +480,7 @@ mod tests {
             [v, v, v, 255]
         });
         let pixels = picture.decode().unwrap();
-        let source = tiny_skia::PixmapRef::from_bytes(pixels.rgba(), 90, 20).unwrap();
+        let source = tiny_skia::PixmapRef::from_bytes(pixels.pixels(), 90, 20).unwrap();
         // 面積の平均、双線形、最近傍のそれぞれ。
         for (half, pixelated) in [(31_u32, false), (58, false), (58, true)] {
             let mut pixmap = tiny_skia::Pixmap::new(half * 2, 15).unwrap();

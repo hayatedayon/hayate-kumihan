@@ -90,7 +90,7 @@ fn shape(image: &ImageHandle) -> (u32, u32, bool, bool) {
     let pixels = image.decode().unwrap();
     let red = |row: u32| {
         let at = (row * pixels.width() * 4) as usize;
-        pixels.rgba()[at] > 200 && pixels.rgba()[at + 2] < 80
+        pixels.to_rgba()[at] > 200 && pixels.to_rgba()[at + 2] < 80
     };
     assert_eq!(
         (image.width(), image.height()),

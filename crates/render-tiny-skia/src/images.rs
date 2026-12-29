@@ -206,7 +206,7 @@ impl ImageCache {
             return;
         };
         if let Some(at) = slots.iter().position(|entry| entry.used_at == used_at) {
-            self.held -= slots.remove(at).pixels.rgba().len() as u64;
+            self.held -= slots.remove(at).pixels.pixels().len() as u64;
         }
         if slots.is_empty() {
             self.entries.remove(&key);
@@ -234,7 +234,7 @@ impl ImageCache {
             let bytes = self
                 .entry_at(used_at, key)
                 .filter(|entry| !entry.pending)
-                .map_or(0, |entry| entry.pixels.rgba().len() as u64);
+                .map_or(0, |entry| entry.pixels.pixels().len() as u64);
             held = held.saturating_add(bytes);
             if held > self.limit / 2 {
                 return used_at;
@@ -259,7 +259,7 @@ impl ImageCache {
                 #[cfg(test)]
                 self.visited.set(self.visited.get() + 1);
             })
-            .map(|entry| entry.pixels.rgba().len() as u64)
+            .map(|entry| entry.pixels.pixels().len() as u64)
             .sum();
         self.limit.saturating_sub(kept)
     }
@@ -539,7 +539,7 @@ impl ImageCache {
     }
 
     fn keep(&mut self, key: Key, image: &ImageHandle, pixels: &Arc<DecodedImage>) {
-        let bytes = pixels.rgba().len() as u64;
+        let bytes = pixels.pixels().len() as u64;
         if bytes > self.limit {
             // 見積もりより大きく出来た画素で、見せているページの大きい画像を手放さない。
             if self.keep_after.is_some() {
@@ -763,7 +763,7 @@ mod tests {
             cache.begin();
             for (image, shade) in [(&dark, 10), (&light, 200), (&dark, 10)] {
                 assert_eq!(
-                    cache.get(image, None).unwrap().rgba()[0],
+                    cache.get(image, None).unwrap().pixels()[0],
                     shade,
                     "limit {limit}"
                 );
@@ -868,7 +868,7 @@ mod tests {
                 cache.failed_left = 0;
                 let made = cache.get(&image, size(step)).unwrap();
                 cache.end();
-                assert_eq!(made.rgba(), from_file.rgba(), "{step} from {larger}");
+                assert_eq!(made.pixels(), from_file.pixels(), "{step} from {larger}");
                 assert_eq!(
                     (made.width(), made.height()),
                     step_size(&image, step),

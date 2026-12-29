@@ -3210,7 +3210,7 @@ mod tests {
                 .iter()
                 .flat_map(|page| &page.items)
                 .find_map(|item| match item {
-                    DisplayItem::Image(image) => Some(image.image.decode().unwrap().rgba.clone()),
+                    DisplayItem::Image(image) => Some(image.image.decode().unwrap().data.clone()),
                     _ => None,
                 })
                 .expect("the SVG is an image")
@@ -4839,7 +4839,7 @@ mod tests {
                 .iter()
                 .flat_map(|page| &page.items)
                 .filter_map(|item| match item {
-                    DisplayItem::Image(image) => Some(image.image.decode().unwrap().rgba.clone()),
+                    DisplayItem::Image(image) => Some(image.image.decode().unwrap().data.clone()),
                     _ => None,
                 })
                 .collect()

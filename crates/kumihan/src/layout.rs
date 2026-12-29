@@ -25893,7 +25893,7 @@ mod security_tests {
     use crate::book::BookParts;
 
     fn is_blank(img: &ImageHandle) -> bool {
-        img.decode().unwrap().rgba.chunks(4).all(|px| px[3] == 0)
+        img.decode().unwrap().data.chunks(4).all(|px| px[3] == 0)
     }
 
     #[test]
@@ -25968,10 +25968,10 @@ mod security_tests {
     fn pixel(img: &DecodedImage, x: u32, y: u32) -> [u8; 4] {
         let i = ((y * img.width + x) * 4) as usize;
         [
-            img.rgba[i],
-            img.rgba[i + 1],
-            img.rgba[i + 2],
-            img.rgba[i + 3],
+            img.data[i],
+            img.data[i + 1],
+            img.data[i + 2],
+            img.data[i + 3],
         ]
     }
 
@@ -26095,7 +26095,7 @@ mod security_tests {
             );
             let img = render_in_book(&markup, &images).expect("svg renders");
             assert!(
-                img.rgba.chunks(4).all(|px| px[3] == 0),
+                img.data.chunks(4).all(|px| px[3] == 0),
                 "href {href:?} was drawn"
             );
         }
@@ -26144,7 +26144,7 @@ mod security_tests {
         );
         let start = std::time::Instant::now();
         let img = render_in_book(&markup, &images).expect("svg renders");
-        assert!(img.rgba.chunks(4).all(|px| px[3] == 0));
+        assert!(img.data.chunks(4).all(|px| px[3] == 0));
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
         // 少ない回数なら描かれる。
         let few = markup.replace(&uses, &r##"<use xlink:href="#i"/>"##.repeat(3));
@@ -26190,7 +26190,7 @@ mod security_tests {
             b64(&huge)
         );
         let img = decode_image(markup.as_bytes(), None).expect("svg renders");
-        assert!(img.decode().unwrap().rgba.chunks(4).all(|px| px[3] == 0));
+        assert!(img.decode().unwrap().data.chunks(4).all(|px| px[3] == 0));
     }
 
     #[test]
@@ -26211,7 +26211,7 @@ mod security_tests {
             r#"<svg {SVG_NS} width="16" height="16"><image xlink:href="../img/big.png" width="16" height="16"/></svg>"#
         );
         let img = render_in_book(&markup, &images).expect("svg renders");
-        assert!(img.rgba.chunks(4).all(|px| px[3] == 0));
+        assert!(img.data.chunks(4).all(|px| px[3] == 0));
     }
 
     /// 1 本で 100 万の刻みになる破線を `lines` 本持つ SVG。

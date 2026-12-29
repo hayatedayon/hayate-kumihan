@@ -102,7 +102,7 @@ impl Spend {
             return Some(match halved_to(larger, size, cancel) {
                 Err(ErrorKind::Cancelled) => return None,
                 Ok(pixels) => {
-                    self.room = self.room.saturating_sub(pixels.rgba().len() as u64);
+                    self.room = self.room.saturating_sub(pixels.pixels().len() as u64);
                     Outcome::Made(pixels)
                 }
                 Err(kind) => Outcome::Refused(kind),
@@ -119,7 +119,7 @@ impl Spend {
             Err(ErrorKind::Cancelled) => return None,
             Ok(pixels) => {
                 self.left = left;
-                self.room = self.room.saturating_sub(pixels.rgba().len() as u64);
+                self.room = self.room.saturating_sub(pixels.pixels().len() as u64);
                 Outcome::Made(pixels)
             }
             Err(kind) => {

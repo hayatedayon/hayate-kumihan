@@ -36,10 +36,10 @@ fn drawn_centres(tag: &str, bytes: &[u8]) -> Vec<[u8; 4]> {
                 let d = img.image().decode().unwrap();
                 let at = (((d.height() / 2) * d.width() + d.width() / 2) * 4) as usize;
                 Some([
-                    d.rgba()[at],
-                    d.rgba()[at + 1],
-                    d.rgba()[at + 2],
-                    d.rgba()[at + 3],
+                    d.to_rgba()[at],
+                    d.to_rgba()[at + 1],
+                    d.to_rgba()[at + 2],
+                    d.to_rgba()[at + 3],
                 ])
             }
             _ => None,

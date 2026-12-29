@@ -80,7 +80,7 @@ impl Canvas {
                             let u = from.x + (x as f32 - to.x) / to.width * from.width;
                             let v = from.y + (y as f32 - to.y) / to.height * from.height;
                             let at = (v as usize * source.width() as usize + u as usize) * 4;
-                            if let Some(&[r, g, b, a]) = source.rgba().get(at..at + 4) {
+                            if let Some(&[r, g, b, a]) = source.to_rgba().get(at..at + 4) {
                                 // The pixels are premultiplied by their alpha.
                                 let plain = |c: u8| {
                                     (u32::from(c) * 255 / u32::from(a.max(1))).min(255) as u8

@@ -610,7 +610,7 @@ fn pixels(body: &str, css: &str, settings: &LayoutSettings) -> Vec<[u8; 4]> {
         .filter_map(|item| match item {
             DisplayItem::Image(i) => {
                 let decoded = i.image().decode().unwrap();
-                Some(decoded.rgba()[..4].try_into().unwrap())
+                Some(decoded.pixels()[..4].try_into().unwrap())
             }
             _ => None,
         })
@@ -692,7 +692,7 @@ fn drawn(svg_attrs: &str, css: &str, settings: LayoutSettings) -> Vec<u8> {
     page.items
         .iter()
         .find_map(|item| match item {
-            DisplayItem::Image(i) => Some(i.image().decode().unwrap().rgba().to_vec()),
+            DisplayItem::Image(i) => Some(i.image().decode().unwrap().pixels().to_vec()),
             _ => None,
         })
         .unwrap()
@@ -774,7 +774,7 @@ fn the_text_of_a_written_svg_is_drawn_with_the_font_of_the_book() {
         page.items
             .iter()
             .find_map(|item| match item {
-                DisplayItem::Image(i) => Some(i.image().decode().unwrap().rgba().to_vec()),
+                DisplayItem::Image(i) => Some(i.image().decode().unwrap().pixels().to_vec()),
                 _ => None,
             })
             .unwrap()
@@ -840,7 +840,7 @@ fn the_font_of_the_book_is_used_with_system_fonts_too() {
         page.items
             .iter()
             .find_map(|item| match item {
-                DisplayItem::Image(i) => Some(i.image().decode().unwrap().rgba().to_vec()),
+                DisplayItem::Image(i) => Some(i.image().decode().unwrap().pixels().to_vec()),
                 _ => None,
             })
             .unwrap()

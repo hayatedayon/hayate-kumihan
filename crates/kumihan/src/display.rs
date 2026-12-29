@@ -14,6 +14,7 @@
 //! used, and a rectangle is multiplied by the scale to draw it.
 
 use crate::ligature;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -3892,14 +3893,38 @@ impl ImagePlacement {
     }
 }
 
-/// Decoded image pixels: row-major RGBA8, `width * height * 4` bytes, with
-/// **premultiplied** alpha (each colour channel is already multiplied by
-/// alpha, the form tiny-skia and most GPU pipelines blend with).
+/// How the pixels of a [`DecodedImage`] are laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PixelFormat {
+    /// Four bytes a pixel: red, green, blue and alpha, with each colour
+    /// channel already multiplied by alpha.
+    Rgba8Premultiplied,
+    /// One byte a pixel: an opaque gray level.
+    Gray8,
+}
+
+impl PixelFormat {
+    /// The bytes one pixel takes.
+    pub fn bytes_per_pixel(self) -> usize {
+        match self {
+            PixelFormat::Rgba8Premultiplied => 4,
+            PixelFormat::Gray8 => 1,
+        }
+    }
+}
+
+/// Decoded image pixels, row-major without padding, in the layout
+/// [`format`](DecodedImage::format) names: `width * height *`
+/// [`bytes_per_pixel`](PixelFormat::bytes_per_pixel) bytes. RGBA has
+/// **premultiplied** alpha, the form tiny-skia and most GPU pipelines blend
+/// with.
 #[derive(Debug)]
 pub struct DecodedImage {
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) rgba: Vec<u8>,
+    pub(crate) format: PixelFormat,
+    pub(crate) data: Vec<u8>,
     pub(crate) left_out: Vec<LeftOutImage>,
 }
 
@@ -3927,7 +3952,7 @@ impl DecodedImage {
     /// use hayate_kumihan::ErrorKind;
     ///
     /// let image = DecodedImage::new(2, 1, vec![0; 8])?;
-    /// assert_eq!((image.width(), image.height(), image.rgba().len()), (2, 1, 8));
+    /// assert_eq!((image.width(), image.height(), image.pixels().len()), (2, 1, 8));
     /// let short = DecodedImage::new(2, 1, vec![0; 4]).unwrap_err();
     /// assert_eq!(short.kind(), ErrorKind::InvalidInput);
     /// # Ok::<(), hayate_kumihan::Error>(())
@@ -3948,7 +3973,8 @@ impl DecodedImage {
         Ok(Self {
             width,
             height,
-            rgba,
+            format: PixelFormat::Rgba8Premultiplied,
+            data: rgba,
             left_out: Vec::new(),
         })
     }
@@ -3965,7 +3991,7 @@ impl DecodedImage {
     /// size.
     pub fn halved(&self) -> crate::Result<Self> {
         let (width, height) = (self.width as usize, self.height as usize);
-        let rgba = crate::layout::halve::<4>(&self.rgba, width, height, |pixel| pixel);
+        let rgba = crate::layout::halve::<4>(&self.data, width, height, |pixel| pixel);
         let mut half = Self::new(width.div_ceil(2) as u32, height.div_ceil(2) as u32, rgba)?;
         half.left_out = self.left_out.clone();
         Ok(half)
@@ -3987,9 +4013,27 @@ impl DecodedImage {
         self.height
     }
 
-    /// Row-major RGBA8, `width * height * 4` bytes, premultiplied.
-    pub fn rgba(&self) -> &[u8] {
-        &self.rgba
+    /// How [`pixels`](DecodedImage::pixels) are laid out.
+    pub fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    /// The pixels as they are held, in the layout
+    /// [`format`](DecodedImage::format) names.
+    pub fn pixels(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// The pixels as premultiplied RGBA8, `width * height * 4` bytes:
+    /// borrowed when they are held that way, else a copy that is made on every
+    /// call and not kept.
+    pub fn to_rgba(&self) -> Cow<'_, [u8]> {
+        match self.format {
+            PixelFormat::Rgba8Premultiplied => Cow::Borrowed(&self.data),
+            PixelFormat::Gray8 => {
+                Cow::Owned(self.data.iter().flat_map(|&l| [l, l, l, 255]).collect())
+            }
+        }
     }
 }
 
@@ -4099,7 +4143,7 @@ fn shrunk(pixels: &DecodedImage, (width, height): (u32, u32)) -> crate::Result<A
     let view = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
         pixels.width,
         pixels.height,
-        &pixels.rgba,
+        &pixels.data,
     )
     .ok_or_else(|| crate::Error::new(crate::ErrorKind::Corrupt, "the pixels do not fit"))?;
     let mut rgba = image::imageops::thumbnail(&view, width, height).into_raw();
@@ -4194,10 +4238,10 @@ impl ImageHandle {
     /// A handle for pixels you made yourself. Its [`ImageId`] is taken from
     /// the pixels and the size, so handles with the same picture share it.
     pub fn from_decoded(image: DecodedImage) -> Self {
-        let mut key = Vec::with_capacity(image.rgba.len() + 8);
+        let mut key = Vec::with_capacity(image.data.len() + 8);
         key.extend_from_slice(&image.width.to_le_bytes());
         key.extend_from_slice(&image.height.to_le_bytes());
-        key.extend_from_slice(&image.rgba);
+        key.extend_from_slice(&image.data);
         Self::rasterized(ImageId::of_bytes(&key), Arc::new(image), None)
     }
 
@@ -4280,7 +4324,7 @@ impl ImageHandle {
         *self.inner.id.get_or_init(|| match &self.inner.data {
             ImageData::Encoded(bytes, orientation) => ImageId::of_file(bytes, *orientation),
             // 作るときに入れてあるので、ここへは来ない。
-            ImageData::Decoded(image) => ImageId::of_bytes(&image.rgba),
+            ImageData::Decoded(image) => ImageId::of_bytes(&image.data),
             ImageData::Svg(_, picture) => *picture,
         })
     }
@@ -4308,7 +4352,7 @@ impl ImageHandle {
                 turn == other && (Arc::ptr_eq(a, b) || a == b)
             }
             (ImageData::Decoded(a), ImageData::Decoded(b)) => {
-                Arc::ptr_eq(a, b) || (a.width, a.height) == (b.width, b.height) && a.rgba == b.rgba
+                Arc::ptr_eq(a, b) || (a.width, a.height) == (b.width, b.height) && a.data == b.data
             }
             (ImageData::Svg(a, _), ImageData::Svg(b, _)) => a.same_picture(b),
             _ => false,

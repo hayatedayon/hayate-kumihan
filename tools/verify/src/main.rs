@@ -568,8 +568,9 @@ fn write_gradient<W: Write>(bw: &mut BinWriter<W>, g: &Gradient) {
 fn write_decoded_image<W: Write>(bw: &mut BinWriter<W>, img: &DecodedImage) {
     bw.u32(img.width());
     bw.u32(img.height());
-    bw.u64(img.rgba().len() as u64);
-    bw.u64(fnv1a_64(img.rgba()));
+    let rgba = img.to_rgba();
+    bw.u64(rgba.len() as u64);
+    bw.u64(fnv1a_64(&rgba));
 }
 
 fn effects_are_empty(e: &DisplayEffects) -> bool {
