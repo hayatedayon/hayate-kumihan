@@ -33,6 +33,11 @@ const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: usize = 768 * 1024 * 1024;
 const MAX_CSS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INDX_ENTRIES: usize = 100_000;
+/// The most rows of a tag table: a tag number is one byte.
+const MAX_TAGX_ROWS: usize = 256;
+/// The most tag values all the entries of an index hold together: 32 for each
+/// of [`MAX_INDX_ENTRIES`], where an entry of a book has a few.
+const MAX_INDX_VALUES: usize = 32 * MAX_INDX_ENTRIES;
 const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TOTAL_FONT_BYTES: usize = 256 * 1024 * 1024;
 const NULL_INDEX: u32 = 0xFFFF_FFFF;
@@ -648,6 +653,9 @@ fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8
         return Err(Error::missing("INDX TAGX section"));
     }
     // (tag number, values per entry, mask) grouped by control byte.
+    if (tagx_len - 12) / 4 > MAX_TAGX_ROWS {
+        return Err(Error::limit_exceeded("INDX tag table"));
+    }
     let mut groups: Vec<Vec<(u8, u8, u8)>> = vec![Vec::new()];
     let mut pos = tagx_at + 12;
     while pos + 4 <= tagx_at + tagx_len {
@@ -667,6 +675,7 @@ fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8
         }
     }
     let mut entries = Vec::with_capacity(total_entries.min(MAX_INDX_ENTRIES));
+    let mut held = 0usize;
     for r in 0..data_records {
         crate::cancel::check()?;
         let record = db
@@ -681,7 +690,10 @@ fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8
         {
             return Err(Error::missing("INDX IDXT section"));
         }
+        // 項目が読んだバイトの和。普通の索引は項目が重ならないので、レコードに収まる。
+        let mut read = 0usize;
         for i in 0..count {
+            crate::cancel::check()?;
             let offset = be_u16(record, idxt_at + 4 + i * 2)
                 .ok_or(Error::missing("INDX entry offset"))? as usize;
             let label_len = *record.get(offset).ok_or(Error::missing("INDX entry"))? as usize;
@@ -709,8 +721,13 @@ fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8
                     if n > 10_000 {
                         return Err(Error::limit_exceeded("INDX tag values"));
                     }
-                    let mut values = Vec::with_capacity(n * vpe as usize);
-                    for _ in 0..n * vpe as usize {
+                    let size = n * vpe as usize;
+                    held = held.saturating_add(size);
+                    if held > MAX_INDX_VALUES {
+                        return Err(Error::limit_exceeded("INDX tag values"));
+                    }
+                    let mut values = Vec::with_capacity(size);
+                    for _ in 0..size {
                         values.push(
                             read_vwi_inv(record, &mut pos)
                                 .ok_or(Error::missing("INDX tag value"))?,
@@ -720,6 +737,10 @@ fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8
                         tags.insert(number, values);
                     }
                 }
+            }
+            read = read.saturating_add(pos - offset);
+            if read > record.len() {
+                return Err(Error::limit_exceeded("INDX entry bytes"));
             }
             entries.push(IndxEntry { label, tags });
             if entries.len() > MAX_INDX_ENTRIES {
@@ -2060,6 +2081,111 @@ mod tests {
             out.extend_from_slice(record);
         }
         out
+    }
+
+    /// 索引の頭のレコードと、データのレコード 1 つ。`rows` は
+    /// （タグ、値の組の大きさ、ビット）の表で、`entries` は項目の中身、
+    /// `offsets` は位置の表に書く、項目の番号の並び。
+    fn index_with(rows: &[(u8, u8, u8)], entries: &[Vec<u8>], offsets: &[usize]) -> Vec<u8> {
+        let (primary, data) = index_parts(rows, entries, offsets, 1);
+        palmdb_with(&[&primary, &data])
+    }
+
+    /// [`index_with`] の 2 つのレコード。頭はデータのレコードを `records` 個と言う。
+    fn index_parts(
+        rows: &[(u8, u8, u8)],
+        entries: &[Vec<u8>],
+        offsets: &[usize],
+        records: u32,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mut primary = vec![0u8; 192];
+        primary[..4].copy_from_slice(b"INDX");
+        primary[24..28].copy_from_slice(&records.to_be_bytes());
+        primary[36..40].copy_from_slice(&(offsets.len() as u32).to_be_bytes());
+        primary[180..184].copy_from_slice(&192u32.to_be_bytes());
+        primary.extend_from_slice(b"TAGX");
+        primary.extend_from_slice(&(12 + 4 * rows.len() as u32).to_be_bytes());
+        primary.extend_from_slice(&1u32.to_be_bytes());
+        for &(number, size, mask) in rows {
+            primary.extend_from_slice(&[number, size, mask, 0]);
+        }
+        let mut data = vec![0u8; 192];
+        data[..4].copy_from_slice(b"INDX");
+        let at: Vec<usize> = entries
+            .iter()
+            .map(|entry| {
+                let at = data.len();
+                data.extend_from_slice(entry);
+                at
+            })
+            .collect();
+        let idxt = data.len() as u32;
+        data[20..24].copy_from_slice(&idxt.to_be_bytes());
+        data[24..28].copy_from_slice(&(offsets.len() as u32).to_be_bytes());
+        data.extend_from_slice(b"IDXT");
+        for &entry in offsets {
+            data.extend_from_slice(&(at[entry] as u16).to_be_bytes());
+        }
+        (primary, data)
+    }
+
+    /// 名前が "a" で、値が `count` 個の項目。
+    fn entry_with(count: u32) -> Vec<u8> {
+        let mut entry = vec![1, b'a', 3];
+        let mut digits = vec![(count & 0x7f) as u8 | 0x80];
+        let mut rest = count >> 7;
+        while rest > 0 {
+            digits.push((rest & 0x7f) as u8);
+            rest >>= 7;
+        }
+        digits.reverse();
+        entry.extend(digits);
+        entry.extend(std::iter::repeat_n(0x81, count as usize));
+        entry
+    }
+
+    fn indexed(bytes: &[u8]) -> Result<usize> {
+        let db = PalmDb::parse(bytes)?;
+        parse_indx(&db, 0).map(|(entries, _)| entries.len())
+    }
+
+    #[test]
+    fn an_index_is_read_within_its_limits() {
+        let entries = [entry_with(4), entry_with(4)];
+        let plain = index_with(&[(1, 1, 3)], &entries, &[0, 1]);
+        assert_eq!(indexed(&plain).unwrap(), 2);
+
+        let over = |bytes: &[u8]| indexed(bytes).map_err(|error| error.kind());
+        // 項目が読む量の和は、レコードの長さまで。
+        let shared = index_with(&[(1, 1, 3)], &[entry_with(100)], &[0; 50]);
+        assert_eq!(over(&shared), Err(crate::ErrorKind::LimitExceeded));
+        // タグの表の行。
+        let rows = vec![(1, 1, 0); MAX_TAGX_ROWS + 1];
+        let rows = index_with(&rows, &[vec![1, b'a', 0]], &[0]);
+        assert_eq!(over(&rows), Err(crate::ErrorKind::LimitExceeded));
+        // 値の数の和。どのレコードも、項目の読む量はレコードに収まる。
+        let mut entry = entry_with(10_000);
+        entry.extend(std::iter::repeat_n(0x81, 10_000 * 199));
+        let (primary, data) = index_parts(&[(1, 200, 3)], &[entry], &[0], 2);
+        let many = palmdb_with(&[&primary, &data, &data]);
+        assert_eq!(over(&many), Err(crate::ErrorKind::LimitExceeded));
+    }
+
+    #[test]
+    fn reading_an_index_stops_between_its_entries_when_cancelled() {
+        let entries = vec![entry_with(1); 500];
+        let offsets: Vec<usize> = (0..entries.len()).collect();
+        let bytes = index_with(&[(1, 1, 3)], &entries, &offsets);
+        let token = crate::CancelToken::new();
+        let (found, looks) = crate::cancel::tests::cancelling_at(100, || {
+            crate::cancel::scope(Some(&token), || indexed(&bytes))
+        });
+        assert_eq!(
+            found.map_err(|e| e.kind()),
+            Err(crate::ErrorKind::Cancelled)
+        );
+        // 100 回目で取り消し、その次は呼び元が終わりに見る 1 回だけである。
+        assert_eq!(looks, 101);
     }
 
     fn fdst_record(flows: usize, declared: u32) -> Vec<u8> {
