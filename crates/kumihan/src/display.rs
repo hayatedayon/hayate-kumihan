@@ -28,7 +28,7 @@ mod turn;
 mod view;
 
 pub use turn::PageTurn;
-pub use view::{Glyph, GlyphRun, Item, Items};
+pub use view::{Glyph, GlyphRun, Item, Items, RectView};
 
 /// One laid-out page.
 ///
@@ -1897,7 +1897,7 @@ impl Page {
                     .next()
                     .map_or(self.chapter_index, |glyph| self.chapter_of(glyph));
             }
-            Item::Rect(rect) => rect.effects.as_deref(),
+            Item::Rect(rect) => rect.rect.effects.as_deref(),
             Item::Image(image) => {
                 if let Some(chapter) = image.meta.as_ref().and_then(|meta| meta.chapter) {
                     return chapter;

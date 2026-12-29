@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 
 use hayate_kumihan::display::{
     BlendMode, ClipCoord, ClipPath, DecodedImage, DisplayEffects, FilterFn, GlyphOrientation,
-    GlyphRole, Gradient, GradientKind, ImagePlacement, LinkArea, LinkTarget, Page, RectPlacement,
+    GlyphRole, Gradient, GradientKind, ImagePlacement, LinkArea, LinkTarget, Page, RectView,
     Shadow, Transform,
 };
 use hayate_kumihan::fixed_layout::fixed_layout_spreads;
@@ -696,7 +696,7 @@ fn write_glyph<W: Write>(bw: &mut BinWriter<W>, g: Glyph<'_>) {
     bw.bool(g.role() == GlyphRole::Annotation);
 }
 
-fn write_rect<W: Write>(bw: &mut BinWriter<W>, r: &RectPlacement) {
+fn write_rect<W: Write>(bw: &mut BinWriter<W>, r: RectView<'_>) {
     let rect = r.rect();
     bw.f32(rect.x);
     bw.f32(rect.y);
@@ -811,7 +811,7 @@ fn write_item<W: Write>(bw: &mut BinWriter<W>, item: &Flat<'_>) {
         }
         Flat::Rect(r) => {
             bw.u8(2);
-            write_rect(bw, r);
+            write_rect(bw, *r);
         }
         Flat::Image(img) => {
             bw.u8(3);

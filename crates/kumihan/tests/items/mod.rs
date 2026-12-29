@@ -2,13 +2,13 @@
 #![allow(dead_code)]
 
 use hayate_kumihan::display::{DisplayEffects, Rect};
-use hayate_kumihan::{Glyph, ImagePlacement, Item, Page, RectPlacement};
+use hayate_kumihan::{Glyph, ImagePlacement, Item, Page, RectView};
 
 /// One glyph, rectangle or image of a page.
 #[derive(Clone, Copy, Debug)]
 pub enum Flat<'a> {
     Glyph(Glyph<'a>),
-    Rect(&'a RectPlacement),
+    Rect(RectView<'a>),
     Image(&'a ImagePlacement),
 }
 

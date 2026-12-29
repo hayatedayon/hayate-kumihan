@@ -781,7 +781,7 @@ ImagePlacement | struct | {  ..private }
 ImageRendering | enum [non_exhaustive] | { Auto, Pixelated }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-Item | enum [non_exhaustive] | { Glyphs(GlyphRun<'a>), Rect(&'a RectPlacement), Image(&'a ImagePlacement) }
+Item | enum [non_exhaustive] | { Glyphs(GlyphRun<'a>), Rect(RectView<'a>), Image(&'a ImagePlacement) }
     traits: Clone, Copy, Debug
     auto: Send, Sync, Unpin
     .bounds:fn(self: &Self) -> Rect
@@ -1079,6 +1079,15 @@ RectPlacement | struct | {  ..private }
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
     .new:fn(rect: Rect, color: Color) -> Self
     .rounded:fn(self: Self, radius: f32) -> Self
+RectView | struct | {  ..private }
+    traits: Clone, Copy, Debug
+    auto: Send, Sync, Unpin
+    .rect:fn(self: &Self) -> Rect
+    .color:fn(self: &Self) -> Color
+    .corner_radii:fn(self: &Self) -> [f32; 4]
+    .effects:fn(self: &Self) -> &'a DisplayEffects
+    .paint_bounds:fn(self: &Self) -> Rect
+    .to_placement:fn(self: &Self) -> RectPlacement
 Rendition | struct [non_exhaustive] | { layout: Option<String>, orientation: Option<String>, spread: Option<String>, flow: Option<String>, viewport: Option<Size<u32>> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1764,7 +1773,7 @@ display::ImagePlacement | struct | {  ..private }
 display::ImageRendering | enum [non_exhaustive] | { Auto, Pixelated }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-display::Item | enum [non_exhaustive] | { Glyphs(GlyphRun<'a>), Rect(&'a RectPlacement), Image(&'a ImagePlacement) }
+display::Item | enum [non_exhaustive] | { Glyphs(GlyphRun<'a>), Rect(RectView<'a>), Image(&'a ImagePlacement) }
     traits: Clone, Copy, Debug
     auto: Send, Sync, Unpin
     .bounds:fn(self: &Self) -> Rect
@@ -1889,6 +1898,15 @@ display::RectPlacement | struct | {  ..private }
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
     .new:fn(rect: Rect, color: Color) -> Self
     .rounded:fn(self: Self, radius: f32) -> Self
+display::RectView | struct | {  ..private }
+    traits: Clone, Copy, Debug
+    auto: Send, Sync, Unpin
+    .rect:fn(self: &Self) -> Rect
+    .color:fn(self: &Self) -> Color
+    .corner_radii:fn(self: &Self) -> [f32; 4]
+    .effects:fn(self: &Self) -> &'a DisplayEffects
+    .paint_bounds:fn(self: &Self) -> Rect
+    .to_placement:fn(self: &Self) -> RectPlacement
 display::Shadow | struct | { dx: f32, dy: f32, blur: f32, spread: f32, color: Color, inset: bool }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin

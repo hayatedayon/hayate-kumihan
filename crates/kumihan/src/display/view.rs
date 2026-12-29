@@ -33,9 +33,56 @@ pub enum Item<'a> {
     /// flags, colour and effects.
     Glyphs(GlyphRun<'a>),
     /// A filled rectangle (a background, a border, a rule).
-    Rect(&'a RectPlacement),
+    Rect(RectView<'a>),
     /// A raster image.
     Image(&'a ImagePlacement),
+}
+
+/// A filled rectangle of a page, as [`Item::Rect`] gives it: it reads the
+/// rectangle and cannot change it (see
+/// [`Page::for_each_item_mut`](crate::Page::for_each_item_mut) for that).
+#[derive(Clone, Copy, Debug)]
+pub struct RectView<'a> {
+    pub(super) rect: &'a RectPlacement,
+}
+
+impl<'a> RectView<'a> {
+    pub(crate) fn new(rect: &'a RectPlacement) -> Self {
+        Self { rect }
+    }
+
+    /// The rectangle on the page.
+    pub fn rect(&self) -> Rect {
+        self.rect.rect()
+    }
+
+    /// The fill color, RGBA 0..=255 per channel.
+    pub fn color(&self) -> Color {
+        self.rect.color()
+    }
+
+    /// Radius of each corner in page units, as
+    /// [`RectPlacement::corner_radii`] describes it.
+    pub fn corner_radii(&self) -> [f32; 4] {
+        self.rect.corner_radii()
+    }
+
+    /// The decorations of the rectangle (an empty set when it has none).
+    pub fn effects(&self) -> &'a DisplayEffects {
+        self.rect.effects()
+    }
+
+    /// What drawing the rectangle can change, as [`Item::paint_bounds`].
+    pub fn paint_bounds(&self) -> Rect {
+        paint_bounds_of(self.rect(), None, self.effects())
+    }
+
+    /// A rectangle of its own with the same place, color, corners and
+    /// decorations, to change it or to add it to a page with
+    /// [`Page::push_rect`](crate::Page::push_rect).
+    pub fn to_placement(&self) -> RectPlacement {
+        self.rect.clone()
+    }
 }
 
 impl<'a> Item<'a> {
@@ -55,7 +102,7 @@ impl<'a> Item<'a> {
     pub fn paint_bounds(&self) -> Rect {
         match self {
             Item::Glyphs(run) => run.paint_bounds(),
-            Item::Rect(rect) => paint_bounds_of(rect.rect(), None, rect.effects()),
+            Item::Rect(rect) => rect.paint_bounds(),
             Item::Image(image) => paint_bounds_of(image.rect(), None, image.effects()),
         }
     }
@@ -427,7 +474,7 @@ impl<'a> Iterator for Items<'a> {
                 };
                 (length, Item::Glyphs(run))
             }
-            DisplayItem::Rect(rect) => (1, Item::Rect(rect)),
+            DisplayItem::Rect(rect) => (1, Item::Rect(RectView::new(rect))),
             DisplayItem::Image(image) => (1, Item::Image(image)),
         };
         self.rest = &from[length..];
@@ -456,7 +503,7 @@ impl<'a> DoubleEndedIterator for Items<'a> {
                 };
                 (from, Item::Glyphs(run))
             }
-            DisplayItem::Rect(rect) => (end, Item::Rect(rect)),
+            DisplayItem::Rect(rect) => (end, Item::Rect(RectView::new(rect))),
             DisplayItem::Image(image) => (end, Item::Image(image)),
         };
         self.rest = &all[..from];

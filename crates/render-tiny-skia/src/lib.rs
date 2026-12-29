@@ -1096,7 +1096,7 @@ fn scale_effects(effects: &DisplayEffects, scale: f32) -> DisplayEffects {
 /// place of the sheet changes what is in it.
 enum Piece<'a> {
     Glyph(Glyph<'a>, Option<Box<DisplayEffects>>),
-    Rect(Cow<'a, RectPlacement>),
+    Rect(RectPlacement),
     Image(Cow<'a, ImagePlacement>),
 }
 
@@ -1121,7 +1121,7 @@ fn pieces(page: &Page) -> impl Iterator<Item = Piece<'_>> + Clone {
         }
         match items.next()? {
             Item::Glyphs(run) => glyphs = Some(run.glyphs()),
-            Item::Rect(r) => return Some(Piece::Rect(Cow::Borrowed(r))),
+            Item::Rect(r) => return Some(Piece::Rect(r.to_placement())),
             Item::Image(img) => return Some(Piece::Image(Cow::Borrowed(img))),
             // A kind of item this renderer does not know is not drawn.
             _ => {}
@@ -1154,12 +1154,12 @@ fn scaled_piece(piece: Piece<'_>, scale: f32) -> Piece<'_> {
         Piece::Rect(r) => {
             let radii = r.corner_radii().map(|radius| radius * scale);
             let rect = scaled_rect(r.rect());
-            let mut r = r.into_owned().with_rect(rect).with_corner_radii(radii);
+            let mut r = r.with_rect(rect).with_corner_radii(radii);
             if !r.effects().is_empty() {
                 let effects = scale_effects(r.effects(), scale);
                 *r.effects_mut() = effects;
             }
-            Piece::Rect(Cow::Owned(r))
+            Piece::Rect(r)
         }
         Piece::Image(img) => {
             let rect = scaled_rect(img.rect());
@@ -1399,7 +1399,7 @@ fn shift_piece<'a>(piece: &'a Piece<'_>, dx: f32, dy: f32, scale: f32) -> Piece<
         Piece::Glyph(g, own) => Piece::Glyph(g.translated(dx / scale, dy / scale), own.clone()),
         Piece::Rect(r) => {
             let rect = moved(r.rect());
-            Piece::Rect(Cow::Owned(r.as_ref().clone().with_rect(rect)))
+            Piece::Rect(r.clone().with_rect(rect))
         }
         Piece::Image(img) => {
             let rect = moved(img.rect());
@@ -1434,11 +1434,11 @@ fn move_piece(piece: Piece<'_>, dx: f32, dy: f32, scale: f32) -> Piece<'_> {
         }
         Piece::Rect(r) => {
             let rect = moved(r.rect());
-            let mut r = r.into_owned().with_rect(rect);
+            let mut r = r.with_rect(rect);
             if page_clip {
                 move_clip(&mut r.effects_mut().clip, dx, dy);
             }
-            Piece::Rect(Cow::Owned(r))
+            Piece::Rect(r)
         }
         Piece::Image(img) => {
             let rect = moved(img.rect());
@@ -3061,7 +3061,7 @@ mod tests {
     fn effect_rect(page: &Page) -> RectPlacement {
         page.items()
             .find_map(|i| match i {
-                Item::Rect(r) if !r.effects().shadow.is_empty() => Some(r.clone()),
+                Item::Rect(r) if !r.effects().shadow.is_empty() => Some(r.to_placement()),
                 _ => None,
             })
             .expect("a rectangle with a shadow")

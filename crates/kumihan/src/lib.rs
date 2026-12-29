@@ -664,7 +664,7 @@ pub(crate) use display::DisplayItem;
 pub(crate) use display::GlyphPlacement;
 pub use display::{
     EncodedImage, Glyph, GlyphRun, ImageHandle, ImagePlacement, Item, Items, LineBox, LinkArea,
-    Page, Rect, RectPlacement,
+    Page, Rect, RectPlacement, RectView,
 };
 pub use error::{Error, ErrorKind, Result};
 pub use fingerprint::BookFingerprint;

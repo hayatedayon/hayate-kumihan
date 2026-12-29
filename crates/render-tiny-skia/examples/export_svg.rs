@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 
 use hayate_kumihan::display::{
     ClipPath, DisplayEffects, FilterFn, GlyphOrientation, Gradient, GradientKind, ImagePlacement,
-    ImageRendering, RectPlacement, Shadow, StrokeOrder,
+    ImageRendering, RectView, Shadow, StrokeOrder,
 };
 use hayate_kumihan::{
     Color, FontId, Fonts, Glyph, GlyphError, GlyphImageKind, ImageHandle, Item, Page, PathCommand,
@@ -293,7 +293,7 @@ impl Document<'_> {
         Ok(())
     }
 
-    fn rect(&mut self, rect: &RectPlacement) -> Result<()> {
+    fn rect(&mut self, rect: RectView<'_>) -> Result<()> {
         let area = rect.rect();
         let path = rect_path(area, rect.corner_radii());
         match &rect.effects().gradient {
