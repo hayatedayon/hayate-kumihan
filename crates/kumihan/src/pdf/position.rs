@@ -746,11 +746,13 @@ impl Positions {
         self.hidden = saved.hidden;
     }
 
-    /// 文字コード 1 つを描いた。`chars` は本文に足した字数。
-    pub(super) fn glyph(&mut self, code: u32, single_byte: bool, chars: usize) {
+    /// 文字コード 1 つを描いた。`text` は本文に足した字。
+    pub(super) fn glyph(&mut self, code: u32, single_byte: bool, text: &str) {
         if self.cache.is_none() {
             return;
         }
+        // 字の場所を追うときだけ数える。
+        let chars = text.chars().count();
         let first = self.chars;
         self.chars = self
             .chars

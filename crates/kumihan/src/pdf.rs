@@ -1187,6 +1187,8 @@ impl BitReader<'_> {
 struct PageInterpreter<'a> {
     doc: &'a Document,
     lines: Vec<String>,
+    /// `lines` の字の数の合計。
+    text_chars: usize,
     current: String,
     images: Vec<Object>,
     /// `images` と同じ並びの、置いた時の変形。
@@ -1211,6 +1213,7 @@ impl<'a> PageInterpreter<'a> {
         PageInterpreter {
             doc,
             lines: Vec::new(),
+            text_chars: 0,
             current: String::new(),
             images: Vec::new(),
             draws: Vec::new(),
@@ -1228,9 +1231,11 @@ impl<'a> PageInterpreter<'a> {
     fn push_line(&mut self) {
         let line = self.current.trim().to_string();
         let kept = !line.is_empty() && self.lines.len() < 200_000;
-        let lead = self.current.chars().count() - self.current.trim_start().chars().count();
-        self.positions
-            .end_line(lead, kept.then(|| line.chars().count()));
+        let lead = self.current.len() - self.current.trim_start().len();
+        let lead = self.current[..lead].chars().count();
+        let chars = kept.then(|| line.chars().count());
+        self.text_chars += chars.unwrap_or(0);
+        self.positions.end_line(lead, chars);
         let mark = self.column.end_line(&line);
         if kept {
             self.marks.push(mark);
@@ -1243,8 +1248,8 @@ impl<'a> PageInterpreter<'a> {
     fn show(&mut self, bytes: &[u8], font: Option<&FontInfo>) {
         self.column.shown();
         let positions = &mut self.positions;
-        decode_text(&mut self.current, bytes, font, |code, single, chars| {
-            positions.glyph(code, single, chars)
+        decode_text(&mut self.current, bytes, font, |code, single, text| {
+            positions.glyph(code, single, text)
         });
     }
 
@@ -2440,6 +2445,8 @@ impl<'a> PageInterpreter<'a> {
 /// What one page's content stream holds.
 struct PageContent {
     lines: Vec<String>,
+    /// `lines` の字の数の合計。
+    text_chars: usize,
     /// Image XObjects in the order they are drawn.
     images: Vec<Object>,
     painted: Vec<PaintedPath>,
@@ -2493,6 +2500,7 @@ fn extract_page_text(
     }
     PageContent {
         lines: interpreter.lines,
+        text_chars: interpreter.text_chars,
         images: interpreter.images,
         painted: interpreter.vectors.painted,
         defs: interpreter.vectors.defs,
@@ -3318,6 +3326,7 @@ fn parse_pdf_book_unguarded(
         let page_box = page_box(&doc, *page_id);
         let PageContent {
             lines,
+            text_chars,
             images: image_objects,
             mut painted,
             defs: vector_defs,
@@ -3351,7 +3360,7 @@ fn parse_pdf_book_unguarded(
                 }
             }
         }
-        total_text = total_text.saturating_add(lines.iter().map(|l| l.chars().count()).sum());
+        total_text = total_text.saturating_add(text_chars);
         if total_text > MAX_TOTAL_TEXT_CHARS {
             return Err(Error::limit_exceeded("pdf text chars"));
         }
