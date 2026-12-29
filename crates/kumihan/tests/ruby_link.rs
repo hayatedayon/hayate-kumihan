@@ -213,7 +213,9 @@ fn the_lists_of_links_and_notes_see_a_link_opened_inside_ruby() {
     let links = hayate_kumihan::contents::book_links(&book).unwrap();
     assert_eq!(links.len(), 1, "{links:?}");
     assert_eq!(links[0].text, "注");
-    let notes = hayate_kumihan::notes::note_references(&book).unwrap();
+    let notes = hayate_kumihan::notes::note_references(&book)
+        .unwrap()
+        .references;
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert_eq!(notes[0].label, "注");
 }

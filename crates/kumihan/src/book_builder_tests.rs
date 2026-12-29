@@ -1578,3 +1578,27 @@ fn a_list_of_notes_cut_at_the_limit_says_so() {
         assert_eq!(ready.truncated, truncated);
     }
 }
+
+/// 参照が一覧の上限を超える本は、打ち切ったことを返す。
+#[test]
+fn a_list_of_note_references_cut_at_the_limit_says_so() {
+    for (count, truncated) in [(10_000, false), (10_001, true)] {
+        let references = "<a epub:type=\"noteref\" href=\"#n\">1</a>あ".repeat(count);
+        let book = BookBuilder::new()
+            .title("題")
+            .chapter_html(
+                "c.xhtml",
+                format!(
+                    "<html xmlns:epub=\"http://www.idpf.org/2007/ops\"><body><p>{references}</p>\
+                     <aside epub:type=\"footnote\" id=\"n\"><p>注</p></aside></body></html>"
+                ),
+            )
+            .build()
+            .unwrap();
+        let found = crate::notes::note_references(&book).unwrap();
+        assert_eq!(
+            (found.references.len(), found.truncated),
+            (10_000, truncated)
+        );
+    }
+}

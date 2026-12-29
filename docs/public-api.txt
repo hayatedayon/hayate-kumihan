@@ -2038,12 +2038,15 @@ notes::NoteKind | enum [non_exhaustive] | { Footnote, Endnote, Rearnote, Aside }
 notes::NoteReference | struct [non_exhaustive] | { range: ChapterRange, target: Option<BookPosition>, label: String, href: Arc<str>, note: Option<Footnote> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+notes::NoteReferenceList | struct [non_exhaustive] | { references: Vec<NoteReference>, truncated: bool }
+    traits: Clone, Debug, Default
+    auto: Send, Sync, Unpin
 notes::PreparedLinks | struct [non_exhaustive] | { unread: Vec<UnreadChapter>, truncated: bool }
     traits: Clone, Debug, Default
     auto: Send, Sync, Unpin
 notes::footnote_for_href | function | fn(book: &Book, href: &str) -> Result<Option<Footnote>>
 notes::footnotes | function | fn(book: &Book) -> Result<FootnoteList>
-notes::note_references | function | fn(book: &Book) -> Result<Vec<NoteReference>>
+notes::note_references | function | fn(book: &Book) -> Result<NoteReferenceList>
 open | function | fn<impl AsRef<Path>>(path: impl AsRef) -> Result<Book>
 open_bytes | function | fn(bytes: &[u8], format: Format) -> Result<Book>
 open_info | function | fn<impl AsRef<Path>>(path: impl AsRef) -> Result<BookInfo>

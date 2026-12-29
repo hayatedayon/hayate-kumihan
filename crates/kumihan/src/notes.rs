@@ -20,6 +20,7 @@ use crate::html::{
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
 use crate::search::UnreadChapter;
 use crate::{CancelToken, ErrorKind};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -485,11 +486,11 @@ type Tables = HashMap<usize, ChapterBlocks>;
 /// ものなので、行き先のままでは当たらないことがある。
 fn shown_offset(
     tables: &mut Tables,
-    parsed: &[ParsedChapter],
+    content: Option<&ParsedChapter>,
     chapter: usize,
     offset: usize,
 ) -> usize {
-    let Some(content) = parsed.get(chapter) else {
+    let Some(content) = content else {
         return offset;
     };
     tables
@@ -502,11 +503,11 @@ fn shown_offset(
 /// 位置で引ける。
 fn blank_block(
     tables: &mut Tables,
-    parsed: &[ParsedChapter],
+    content: Option<&ParsedChapter>,
     chapter: usize,
     offset: usize,
 ) -> Option<(Spot, Spot)> {
-    let content = parsed.get(chapter)?;
+    let content = content?;
     tables
         .entry(chapter)
         .or_insert_with(|| ChapterBlocks::new(content))
@@ -585,13 +586,13 @@ impl<'a> NoteLookup<'a> {
                     .starting_or_containing((chapter, at))
                     .map(|i| listed[i])
             },
-            || shown_offset(tables, parsed, chapter, offset),
+            || shown_offset(tables, parsed.get(chapter), chapter, offset),
         );
         found.or_else(|| {
             // 章に字の無い注が無ければ、表は作らない。
             self.pictures
                 .first_overlapping((chapter, 0), (chapter, usize::MAX))?;
-            let (from, to) = blank_block(&mut self.tables, parsed, chapter, offset)?;
+            let (from, to) = blank_block(&mut self.tables, parsed.get(chapter), chapter, offset)?;
             self.pictures
                 .starting_or_containing((chapter, offset))
                 .or_else(|| self.pictures.first_overlapping(from, to))
@@ -752,12 +753,16 @@ pub fn footnotes(book: &Book) -> crate::Result<FootnoteList> {
                 truncated: set.truncated,
             });
         }
-        let parsed = read_chapters(book)?;
         let Collected {
             notes,
             textless,
             truncated,
-        } = collect_footnotes(book, &parsed, None)?;
+        } = collect_footnotes(
+            book,
+            &mut |index| crate::contents::read_chapter(book, index).map(Cow::Owned),
+            true,
+            None,
+        )?;
         // 次の呼び出しとリンクを引くときに使う。
         book.anchors.notes(|| {
             Ok(Notes {
@@ -786,6 +791,17 @@ pub struct FootnoteList {
     pub notes: Vec<Footnote>,
     /// Whether the list may be missing notes because a limit was reached: see
     /// [`footnotes`].
+    pub truncated: bool,
+}
+
+/// The note references of a book, as [`note_references`] lists them.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct NoteReferenceList {
+    /// The references in document order.
+    pub references: Vec<NoteReference>,
+    /// Whether references may be missing, or references may lack their note,
+    /// because a limit was reached: see [`note_references`].
     pub truncated: bool,
 }
 
@@ -849,25 +865,36 @@ fn stop_if_cancelled(cancel: Option<&CancelToken>) -> crate::Result<()> {
     }
 }
 
-/// 本の注の一覧を作る。`Err` は取り消しだけ。
-fn collect_footnotes(
+/// 本の注の一覧を作る。章は `load` で 1 つずつ受け取り、使い終えたら手放す。型のある注と参照を
+/// 全部の章から集めてから、まだ注の分からない参照がある行き先の章だけをもう 1 度受け取る。
+/// `keep_text` が偽なら、一覧の字を持たない。`Err` は `load` の失敗と取り消し。
+fn collect_footnotes<'p>(
     book: &Book,
-    parsed: &[ParsedChapter],
+    load: &mut dyn FnMut(usize) -> crate::Result<Cow<'p, ParsedChapter>>,
+    keep_text: bool,
     cancel: Option<&CancelToken>,
 ) -> crate::Result<Collected> {
+    let chapter_names = chapter_indexes(book);
     let mut notes: Vec<Footnote> = Vec::new();
     let mut textless: HashSet<(usize, String)> = HashSet::new();
     let mut listed = Listed::default();
     let mut truncated = false;
-    'chapters: for (ci, chapter) in parsed.iter().enumerate() {
-        let typed = typed_notes(ci, chapter);
+    let mut references: Vec<RawReference> = Vec::new();
+    let mut references_cut = false;
+    'chapters: for ci in 0..book.chapters.len() {
+        stop_if_cancelled(cancel)?;
+        let chapter = load(ci)?;
+        let typed = typed_notes(ci, &chapter);
         truncated |= typed.truncated;
-        for note in typed.notes {
+        for mut note in typed.notes {
             if listed.full() {
                 truncated = true;
                 break 'chapters;
             }
             listed.note(&note);
+            if !keep_text {
+                note.text = String::new();
+            }
             notes.push(note);
         }
         for id in typed.textless {
@@ -878,6 +905,9 @@ fn collect_footnotes(
             listed.textless(&id);
             textless.insert((ci, id));
         }
+        if !references_cut {
+            references_cut = references_in(&chapter_names, ci, &chapter, &mut references);
+        }
     }
     if truncated {
         return Ok(Collected {
@@ -886,14 +916,16 @@ fn collect_footnotes(
             truncated,
         });
     }
+    truncated = references_cut;
     // noteref targets without a note epub:type: the block holding
     // the anchor is the note body.
-    // 字の無い注の位置は、`pictures` に分けて持つ（[`in_order`] を参照）。
+    // 字の無い注の位置は、`pictures` に分けて持つ（[`in_order`] を参照）。字の無い注は、
+    // 範囲が空の注。
     let mut covered = Covered::default();
     let mut pictures = Covered::default();
     let mut chapters: HashSet<usize> = HashSet::new();
     for note in &notes {
-        if note.text.is_empty() {
+        if note.range.range().is_empty() {
             pictures.add(note);
         } else {
             covered.add(note);
@@ -908,49 +940,60 @@ fn collect_footnotes(
             .iter()
             .filter_map(|n| Some((n.range.chapter_index(), n.id.clone()?))),
     );
-    let mut tables = Tables::new();
-    let (references, cut) = raw_references(book, parsed);
-    truncated |= cut;
-    stop_if_cancelled(cancel)?;
-    for (i, reference) in references.into_iter().enumerate() {
-        if i % REFERENCES_PER_LOOK == 0 {
-            stop_if_cancelled(cancel)?;
+    // 行き先の章ごとに、参照の順のまま分ける。注の有る無しは行き先の章の中だけで決まる。
+    let mut targeted: BTreeMap<usize, Vec<&RawReference>> = BTreeMap::new();
+    for reference in &references {
+        if let Some(target) = reference.target_chapter {
+            let known =
+                fragment(&reference.href).is_some_and(|id| ids.contains(&(target, id.into())));
+            if !known {
+                targeted.entry(target).or_default().push(reference);
+            }
         }
-        let (Some(target_chapter), Some(target_offset)) =
-            (reference.target_chapter, reference.target_offset)
-        else {
-            continue;
-        };
-        let offset = target_offset.get();
-        let by_id = fragment(&reference.href)
-            .is_some_and(|id| ids.contains(&(target_chapter, id.into())))
-            .then_some(());
-        let known = if chapters.contains(&target_chapter) {
-            in_order(
-                by_id,
-                offset,
-                |at| covered.contains((target_chapter, at)).then_some(()),
-                || shown_offset(&mut tables, parsed, target_chapter, offset),
-            )
-        } else {
-            by_id
-        };
-        if known.is_some()
-            || (pictures.overlaps((target_chapter, 0), (target_chapter, usize::MAX))
-                && blank_block(&mut tables, parsed, target_chapter, offset)
-                    .is_some_and(|(from, to)| pictures.overlaps(from, to)))
-        {
-            continue;
-        }
-        let Some(chapter) = parsed.get(target_chapter) else {
-            continue;
-        };
-        let table = tables
-            .entry(target_chapter)
-            .or_insert_with(|| ChapterBlocks::new(chapter));
-        if let Some(note) = block_note(target_chapter, chapter, table, offset, &reference) {
+    }
+    let mut looked = 0usize;
+    'targets: for (target_chapter, group) in targeted {
+        stop_if_cancelled(cancel)?;
+        let chapter = load(target_chapter)?;
+        let chapter: &ParsedChapter = &chapter;
+        let mut tables = Tables::new();
+        for reference in group {
+            looked += 1;
+            if looked.is_multiple_of(REFERENCES_PER_LOOK) {
+                stop_if_cancelled(cancel)?;
+            }
+            let Some(offset) = target_offset(chapter, &reference.href) else {
+                continue;
+            };
+            let by_id = fragment(&reference.href)
+                .is_some_and(|id| ids.contains(&(target_chapter, id.into())))
+                .then_some(());
+            let known = if chapters.contains(&target_chapter) {
+                in_order(
+                    by_id,
+                    offset,
+                    |at| covered.contains((target_chapter, at)).then_some(()),
+                    || shown_offset(&mut tables, Some(chapter), target_chapter, offset),
+                )
+            } else {
+                by_id
+            };
+            if known.is_some()
+                || (pictures.overlaps((target_chapter, 0), (target_chapter, usize::MAX))
+                    && blank_block(&mut tables, Some(chapter), target_chapter, offset)
+                        .is_some_and(|(from, to)| pictures.overlaps(from, to)))
+            {
+                continue;
+            }
+            let table = tables
+                .entry(target_chapter)
+                .or_insert_with(|| ChapterBlocks::new(chapter));
+            let Some((mut note, picture)) =
+                block_note(target_chapter, chapter, table, offset, reference)
+            else {
+                continue;
+            };
             // 見えるものの無い注は一覧に入れないが、同じブロックを読み直さないように覚える。
-            let (note, picture) = note;
             if picture && note.text.is_empty() {
                 pictures.add(&note);
             } else {
@@ -960,12 +1003,15 @@ fn collect_footnotes(
             if !note.text.is_empty() || picture {
                 if listed.full() {
                     truncated = true;
-                    break;
+                    break 'targets;
                 }
                 if let Some(id) = &note.id {
                     ids.insert((target_chapter, id.clone()));
                 }
                 listed.note(&note);
+                if !keep_text {
+                    note.text = String::new();
+                }
                 notes.push(note);
             }
         }
@@ -976,6 +1022,13 @@ fn collect_footnotes(
         textless,
         truncated,
     })
+}
+
+/// 読み終えた全部の章から、[`collect_footnotes`] の形で 1 つずつ渡す。
+fn lent<'p>(
+    parsed: &'p [ParsedChapter],
+) -> impl FnMut(usize) -> crate::Result<Cow<'p, ParsedChapter>> {
+    |index| Ok(Cow::Borrowed(&parsed[index]))
 }
 
 /// Note body from the block containing `offset` (the anchor of a
@@ -1018,54 +1071,87 @@ fn block_note(
 fn raw_references(book: &Book, parsed: &[ParsedChapter]) -> (Vec<RawReference>, bool) {
     let chapters = chapter_indexes(book);
     let mut refs: Vec<RawReference> = Vec::new();
+    let mut cut = false;
     for (ci, chapter) in parsed.iter().enumerate() {
-        for block in &chapter.blocks {
-            let before_block = refs.len();
-            for piece in label_pieces(block) {
-                let (label, range) = (piece.text.to_owned(), piece.range);
-                let Some(ctx) = piece.ctx else { continue };
-                let Some(href) = &ctx.link else { continue };
-                let typed = ctx.has_epub_type(&chapter.elems, "noteref")
-                    || chapter.elems.chain(ctx.elem).any(|e| {
-                        e.attr("role")
-                            .is_some_and(|r| r.split_whitespace().any(|x| x == "doc-noteref"))
-                    });
-                // Untyped Japanese books mark notes only by a
-                // short marker label linking inside the book.
-                let heuristic = href.contains('#') && looks_like_note_label(&label);
-                if !typed && !heuristic {
-                    continue;
-                }
-                // Merge a label split across inlines of one link.
-                let in_block = refs.len() > before_block;
-                if let Some(last) = refs.last_mut() {
-                    // 前の段落の空の範囲は、同じ位置から始まる次の参照とまとめない。
-                    if last.range.chapter_index() == ci
-                        && *last.href == **href
-                        && last.range.range().end() == range.start()
-                        && (in_block || !last.range.is_empty())
-                    {
-                        let joined = TextRange::new(last.range.range().start(), range.end());
-                        last.range = ChapterRange::new(ci, joined);
-                        last.label.push_str(&label);
-                        continue;
-                    }
-                }
-                if refs.len() >= MAX_NOTES {
-                    return (refs, true);
-                }
-                let (target_chapter, target_offset) = resolve_target(&chapters, parsed, href);
-                refs.push(RawReference {
-                    range: ChapterRange::new(ci, range),
-                    label,
-                    href: Arc::clone(href),
-                    target_chapter,
-                    target_offset,
-                });
-            }
+        if references_in(&chapters, ci, chapter, &mut refs) {
+            cut = true;
+            break;
         }
     }
-    (refs, false)
+    for reference in &mut refs {
+        reference.target_offset = resolve_target(&chapters, parsed, &reference.href).1;
+    }
+    (refs, cut)
+}
+
+/// 章 `ci` の参照を `refs` に足す。行き先の章は入れるが、位置は入れない。上限で止まれば真。
+fn references_in(
+    chapters: &HashMap<&str, usize>,
+    ci: usize,
+    chapter: &ParsedChapter,
+    refs: &mut Vec<RawReference>,
+) -> bool {
+    for block in &chapter.blocks {
+        let before_block = refs.len();
+        for piece in label_pieces(block) {
+            let (label, range) = (piece.text.to_owned(), piece.range);
+            let Some(ctx) = piece.ctx else { continue };
+            let Some(href) = &ctx.link else { continue };
+            let typed = ctx.has_epub_type(&chapter.elems, "noteref")
+                || chapter.elems.chain(ctx.elem).any(|e| {
+                    e.attr("role")
+                        .is_some_and(|r| r.split_whitespace().any(|x| x == "doc-noteref"))
+                });
+            // Untyped Japanese books mark notes only by a
+            // short marker label linking inside the book.
+            let heuristic = href.contains('#') && looks_like_note_label(&label);
+            if !typed && !heuristic {
+                continue;
+            }
+            // Merge a label split across inlines of one link.
+            let in_block = refs.len() > before_block;
+            if let Some(last) = refs.last_mut() {
+                // 前の段落の空の範囲は、同じ位置から始まる次の参照とまとめない。
+                if last.range.chapter_index() == ci
+                    && *last.href == **href
+                    && last.range.range().end() == range.start()
+                    && (in_block || !last.range.is_empty())
+                {
+                    let joined = TextRange::new(last.range.range().start(), range.end());
+                    last.range = ChapterRange::new(ci, joined);
+                    last.label.push_str(&label);
+                    continue;
+                }
+            }
+            if refs.len() >= MAX_NOTES {
+                return true;
+            }
+            refs.push(RawReference {
+                range: ChapterRange::new(ci, range),
+                label,
+                href: Arc::clone(href),
+                target_chapter: target_chapter(chapters, href),
+                target_offset: None,
+            });
+        }
+    }
+    false
+}
+
+/// `href` が名指す章。
+fn target_chapter(chapters: &HashMap<&str, usize>, href: &str) -> Option<usize> {
+    let path = href.split_once('#').map_or(href, |(path, _)| path);
+    chapters.get(path).copied()
+}
+
+/// 行き先の章 `chapter` の中の、`href` の位置。
+fn target_offset(chapter: &ParsedChapter, href: &str) -> Option<usize> {
+    #[cfg(test)]
+    count_work(1);
+    match fragment(href) {
+        Some(frag) => chapter.anchors.get(frag).copied(),
+        None => Some(0),
+    }
 }
 
 /// 参照の字になりうる行内の、要素ごとの続き。式は、字にした形を本文の字と同じに読む。
@@ -1104,17 +1190,24 @@ fn resolve_target(
 /// `epub:type="noteref"`; plain links to a note body are also
 /// reported (books that omit the type on the reference).
 ///
+/// The list stops at 10,000 references, and the notes are those of
+/// [`footnotes`], which has its own limits. [`NoteReferenceList::truncated`]
+/// says so.
+///
 /// # Errors
 ///
 /// When a chapter cannot be read; [`Error::chapter_index`](crate::Error::chapter_index)
 /// says which.
-pub fn note_references(book: &Book) -> crate::Result<Vec<NoteReference>> {
+pub fn note_references(book: &Book) -> crate::Result<NoteReferenceList> {
     crate::book::guard(|| {
         let parsed = read_chapters(book)?;
         let Collected {
-            notes, textless, ..
-        } = collect_footnotes(book, &parsed, None)?;
-        let (mut refs, _) = raw_references(book, &parsed);
+            notes,
+            textless,
+            mut truncated,
+        } = collect_footnotes(book, &mut lent(&parsed), true, None)?;
+        let (mut refs, cut) = raw_references(book, &parsed);
+        truncated |= cut;
         let chapters = chapter_indexes(book);
         let mut lookup = NoteLookup::new(&parsed, &notes, &textless);
         // 参照を置いた場所（章、始まり、範囲が空か）。数える字の無い参照（空白だけの段落、字の無い
@@ -1151,7 +1244,11 @@ pub fn note_references(book: &Book) -> crate::Result<Vec<NoteReference>> {
                         continue;
                     };
                     let hits_note = lookup.find(tc, to.get(), href).is_some();
-                    if !hits_note || refs.len() >= MAX_NOTES {
+                    if !hits_note {
+                        continue;
+                    }
+                    if refs.len() >= MAX_NOTES {
+                        truncated = true;
                         continue;
                     }
                     placed.insert((ci, start, empty));
@@ -1166,7 +1263,7 @@ pub fn note_references(book: &Book) -> crate::Result<Vec<NoteReference>> {
             }
         }
         refs.sort_by_key(|r| (r.range.chapter_index(), r.range.range().start()));
-        Ok(refs
+        let references = refs
             .into_iter()
             .map(|reference| {
                 let note = match (reference.target_chapter, reference.target_offset) {
@@ -1177,13 +1274,21 @@ pub fn note_references(book: &Book) -> crate::Result<Vec<NoteReference>> {
                 };
                 reference.into_reference(note)
             })
-            .collect())
+            .collect();
+        Ok(NoteReferenceList {
+            references,
+            truncated,
+        })
     })
 }
 
 /// The note body a link points at, for popup display when the
 /// host activates a [`crate::LinkArea`]. `href` is the resolved
 /// target as carried on the link rectangle. `None` when no note is there.
+///
+/// The note is looked for among those [`footnotes`] lists. In a book whose list
+/// is cut at its limit ([`FootnoteList::truncated`]), a note left out of it is
+/// not found: the answer is `None`, as for a link that leads to no note.
 ///
 /// # Errors
 ///
@@ -1199,7 +1304,7 @@ pub fn footnote_for_href(book: &Book, href: &str) -> crate::Result<Option<Footno
         };
         let Collected {
             notes, textless, ..
-        } = collect_footnotes(book, &parsed, None)?;
+        } = collect_footnotes(book, &mut lent(&parsed), true, None)?;
         let index = NoteLookup::new(&parsed, &notes, &textless).find(tc, to.get(), href);
         Ok(index.and_then(|index| notes.get(index).cloned()))
     })
@@ -1224,34 +1329,43 @@ fn not_read() -> ParsedChapter {
 /// 全部の章を読んで、覚える注の一覧を作る。壊れた章は中身の無い章にして `unread` に残す。
 /// 読んだ章の `id` の表も残す。
 fn read_notes(book: &Book, cancel: Option<&CancelToken>) -> crate::Result<Notes> {
-    let mut parsed = Vec::with_capacity(book.chapters.len());
-    let mut unread = Vec::new();
-    for index in 0..book.chapters.len() {
-        stop_if_cancelled(cancel)?;
+    let mut unread: Vec<UnreadChapter> = Vec::new();
+    // 章の順の `id` の表。章を初めて受け取ったときに抜く。
+    let mut anchors = Vec::with_capacity(book.chapters.len());
+    let mut load = |index: usize| {
+        let first = index == anchors.len();
+        if let Some(unread) = unread.iter().find(|u| u.chapter_index == index) {
+            if first {
+                anchors.push(Err(unread.error.clone()));
+            }
+            return Ok(Cow::Owned(not_read()));
+        }
         match crate::contents::read_chapter(book, index) {
-            Ok(chapter) => parsed.push(chapter),
+            Ok(mut chapter) => {
+                if first {
+                    anchors.push(Ok(Arc::new(std::mem::take(&mut chapter.anchors))));
+                }
+                Ok(Cow::Owned(chapter))
+            }
             Err(error) if is_retryable_read(&error) || error.kind() == ErrorKind::Cancelled => {
-                return Err(error)
+                Err(error)
             }
             Err(error) => {
+                if first {
+                    anchors.push(Err(error.clone()));
+                }
                 unread.push(UnreadChapter::new(index, error));
-                parsed.push(not_read());
+                Ok(Cow::Owned(not_read()))
             }
         }
-    }
+    };
+    let collected = collect_footnotes(book, &mut load, false, cancel)?;
     stop_if_cancelled(cancel)?;
-    let collected = collect_footnotes(book, &parsed, cancel)?;
-    stop_if_cancelled(cancel)?;
-    let failed = |index: usize| unread.iter().find(|u| u.chapter_index == index);
-    for (index, chapter) in parsed.into_iter().enumerate() {
-        let found = match failed(index) {
-            Some(unread) => Err(unread.error.clone()),
-            None => Ok(Arc::new(chapter.anchors)),
-        };
+    for (index, found) in anchors.into_iter().enumerate() {
         book.anchors.keep(index, found);
     }
     Ok(Notes {
-        notes: without_text(&collected.notes),
+        notes: collected.notes,
         textless: collected.textless,
         unread,
         truncated: collected.truncated,
@@ -1434,7 +1548,7 @@ mod tests {
             <aside epub:type="footnote" id="fn1"><p>※1　競りの声は独特の節回しだ。</p></aside>
             </body></html>"##,
         ]);
-        let refs = note_references(&book).unwrap();
+        let refs = note_references(&book).unwrap().references;
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].label, "※1");
         let note = refs[0].note.as_ref().expect("note attached");
@@ -1458,7 +1572,7 @@ mod tests {
             <p>次の段落。</p>
             </body></html>"##,
         ]);
-        let refs = note_references(&book).unwrap();
+        let refs = note_references(&book).unwrap().references;
         assert_eq!(refs.len(), 1);
         let note = refs[0].note.as_ref().expect("note attached");
         assert_eq!(note.text, "※1　競りの声は独特だ。");
@@ -1476,7 +1590,7 @@ mod tests {
             <h2 id="sec1">節</h2>
             </body></html>"##,
         ]);
-        let refs = note_references(&book).unwrap();
+        let refs = note_references(&book).unwrap().references;
         assert_eq!(refs.len(), 1, "{refs:?}");
         assert_eq!(refs[0].label, "*1");
         let note = refs[0].note.as_ref().expect("note attached");
@@ -1493,7 +1607,7 @@ mod tests {
             <section epub:type="endnotes"><aside epub:type="endnote" id="en1"><p>1　巻末注の本文。</p><p>二段落目。</p></aside></section>
             </body></html>"##,
         ]);
-        let refs = note_references(&book).unwrap();
+        let refs = note_references(&book).unwrap().references;
         assert_eq!(refs.len(), 2, "noteref plus plain link: {refs:?}");
         for reference in &refs {
             let note = reference.note.as_ref().expect("note attached");
@@ -1508,7 +1622,7 @@ mod tests {
     fn no_notes_no_references() {
         let book = book(vec!["<html><body><p>注のない本文。</p></body></html>"]);
         assert!(footnotes(&book).unwrap().notes.is_empty());
-        assert!(note_references(&book).unwrap().is_empty());
+        assert!(note_references(&book).unwrap().references.is_empty());
         assert!(footnote_for_href(&book, "OEBPS/chap1.xhtml#x")
             .unwrap()
             .is_none());
@@ -1522,7 +1636,7 @@ mod tests {
 <aside epub:type="footnote" id="n1"><p>注の本文。</p></aside>
 </body></html>"##,
         ]);
-        let refs = note_references(&book).unwrap();
+        let refs = note_references(&book).unwrap().references;
         let ranges: Vec<_> = refs
             .iter()
             .map(|r| (r.range.range().start().get(), r.range.range().end().get()))

@@ -41,7 +41,7 @@ pub fn run(args: &Args) -> Result<()> {
     }
 
     // 注。呼んでいる字と、注の本文。
-    for reference in notes::note_references(session.book())? {
+    for reference in notes::note_references(session.book())?.references {
         if let Some(note) = reference.note {
             println!("note {} {}", reference.label, note.text);
         }
