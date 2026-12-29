@@ -111,11 +111,7 @@ fn xhtml_page_size(xhtml: &str) -> Option<(u32, u32)> {
                     _ => {}
                 }
             }
-            Ok(quick_xml::events::Event::Text(t)) if svg == 0 && unseen == 0 => {
-                if !t.chars().all(char::is_whitespace) {
-                    return None;
-                }
-            }
+            Ok(event) if svg == 0 && unseen == 0 && shows_a_letter(&event) => return None,
             Ok(quick_xml::events::Event::End(e)) => match e.name().as_ref() {
                 "svg" => svg = svg.saturating_sub(1),
                 "head" | "script" | "style" => unseen = unseen.saturating_sub(1),
@@ -124,6 +120,24 @@ fn xhtml_page_size(xhtml: &str) -> Option<(u32, u32)> {
             Ok(quick_xml::events::Event::Eof) | Err(_) => return svg_size,
             _ => {}
         }
+    }
+}
+
+/// `event` が、見える字を持つ字のまとまり（字、CDATA、文字参照）か。空白とゼロ幅の字は見えない。
+/// 参照は解いた字で見て、知らない名前は字が見えるとする。
+fn shows_a_letter(event: &quick_xml::events::Event<'_>) -> bool {
+    use quick_xml::events::Event;
+    fn invisible(c: char) -> bool {
+        c.is_whitespace() || matches!(c, '\u{200b}' | '\u{feff}')
+    }
+    match event {
+        Event::Text(text) => !text.chars().all(invisible),
+        Event::CData(data) => !data.chars().all(invisible),
+        Event::GeneralRef(name) => !crate::xml_text::XmlText::default()
+            .decoded(format!("&{};", &**name))
+            .chars()
+            .all(invisible),
+        _ => false,
     }
 }
 
@@ -226,9 +240,6 @@ fn page_has_more_than_image(xhtml: &str) -> bool {
 
     // 閉じていないタグを探して遡る深さの上限。壊れた文書で手間が文の長さの 2 乗にならないようにする。
     const MAX_UNCLOSED: usize = 64;
-    fn invisible(c: char) -> bool {
-        c.is_whitespace() || matches!(c, '\u{200b}' | '\u{feff}')
-    }
     let mut reader = quick_xml::Reader::from_str(xhtml);
     reader.config_mut().check_end_names = false;
     // 開いている要素と、その中で効く指定。祖先のぶんは子へ引き継ぎ、遡って調べ直さない。
@@ -294,25 +305,7 @@ fn page_has_more_than_image(xhtml: &str) -> bool {
                     open.truncate(open.len() - back - 1);
                 }
             }
-            Ok(Event::Text(t)) if !hidden => {
-                if !t.chars().all(invisible) {
-                    return true;
-                }
-            }
-            Ok(Event::CData(t)) if !hidden => {
-                if !t.chars().all(invisible) {
-                    return true;
-                }
-            }
-            Ok(Event::GeneralRef(r)) if !hidden => {
-                if !decode_entities(&format!("&{};", &*r))
-                    .chars()
-                    .all(invisible)
-                    && &*r != "nbsp"
-                {
-                    return true;
-                }
-            }
+            Ok(event) if !hidden && shows_a_letter(&event) => return true,
             Ok(Event::Eof) => return images > 1,
             Err(_) => return true,
             _ => {}
@@ -2120,6 +2113,36 @@ mod metadata_tests {
             xhtml_page_size(&page(format!("{figure}<img src=\"p.png\"/>"))),
             None
         );
+    }
+
+    #[test]
+    fn a_page_with_letters_by_reference_or_cdata_is_not_only_a_figure() {
+        let figure = r#"<svg viewBox="0 0 10 20"><rect width="1" height="1"/></svg>"#;
+        let size = |letters: &str| {
+            xhtml_page_size(&format!("<html><body>{letters}{figure}</body></html>"))
+        };
+        for blank in [
+            "&#160;",
+            "&nbsp;",
+            "&#x3000;",
+            "&emsp;",
+            "<![CDATA[ \n]]>",
+            "&#x200b;",
+        ] {
+            assert_eq!(size(blank), Some((10, 20)), "{blank}");
+        }
+        for letters in [
+            "<![CDATA[あ]]>",
+            "&#x3042;",
+            "&hellip;",
+            "&amp;",
+            "&nosuch;",
+        ] {
+            assert_eq!(size(letters), None, "{letters}");
+            assert!(super::page_has_more_than_image(&format!(
+                "<html><body>{letters}<img src=\"p.png\"/></body></html>"
+            )));
+        }
     }
 
     #[test]
