@@ -42,7 +42,7 @@ impl SvgImage {
     pub(crate) fn self_contained(
         &self,
         _cancel: &crate::CancelToken,
-    ) -> crate::Result<(Vec<u8>, bool)> {
+    ) -> crate::Result<Option<(Vec<u8>, bool)>> {
         match self.0 {}
     }
 
@@ -179,6 +179,12 @@ const MAX_SVG_ENCODED_BYTES: usize = 64 * 1024 * 1024;
 
 #[cfg(feature = "svg")]
 mod portable;
+
+#[cfg(all(test, feature = "svg"))]
+thread_local! {
+    /// 外を読まない文書を書く時に、画像の中身を引くか解くかした回数（テスト用）。
+    pub(super) static PICTURES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// `<image>` の `href` が指す、本の中の名前。章の名前（と `<base href>`）から解く。
 #[cfg(feature = "svg")]

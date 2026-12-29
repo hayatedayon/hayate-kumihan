@@ -41,6 +41,18 @@ fn p_in_div(css: &str, c: Option<&str>) -> ComputedStyle {
 }
 
 #[test]
+fn the_wide_keywords_work_for_the_mask_and_its_mode() {
+    let css = "div { mask: url(a.png) luminance } p { mask: inherit }";
+    assert!(p_in_div(css, None).mask_luminance);
+    let css = "div { mask-mode: luminance } p { mask-mode: inherit }";
+    assert!(p_in_div(css, None).mask_luminance);
+    let css = "p { mask-mode: luminance; mask-mode: initial }";
+    assert!(!p_in_div(css, None).mask_luminance);
+    let css = "p { mask: url(a.png) luminance; mask: unset }";
+    assert!(!p_in_div(css, None).mask_luminance);
+}
+
+#[test]
 fn inherit_takes_the_parents_value_even_for_properties_that_do_not_inherit() {
     let css = "div { background-color: #0000ff; width: 100px; margin-left: 30px; border-top-width: 3px; border-top-style: solid } \
                p { background-color: inherit; width: inherit; margin: inherit; border-top: inherit }";

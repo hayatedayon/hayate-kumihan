@@ -253,7 +253,9 @@ table! {
     ["background-blend-mode"] false => |d, s| { cp!(d, s; background_blend_mode); }
     ["isolation"] false => |d, s| { cp!(d, s; isolation); }
     ["clip-path"] false => |d, s| { cp!(d, s; clip_path, clip_center_px); }
-    ["mask", "mask-image", "-webkit-mask-image"] false => |d, s| { cp!(d, s; mask_image, mask_gradient); }
+    ["mask"] false => |d, s| { cp!(d, s; mask_image, mask_gradient, mask_luminance); }
+    ["mask-image", "-webkit-mask-image"] false => |d, s| { cp!(d, s; mask_image, mask_gradient); }
+    ["mask-mode"] false => |d, s| { cp!(d, s; mask_luminance); }
     ["accent-color"] false => |d, s| { cp!(d, s; accent_color); }
     // 並べ方
     ["flex-direction"] false => |d, s| { cp!(d, s; flex_direction); }

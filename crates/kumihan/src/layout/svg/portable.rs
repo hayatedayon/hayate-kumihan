@@ -18,13 +18,24 @@ use crate::CancelToken;
 const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
 const XLINK: &str = "http://www.w3.org/1999/xlink";
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
+const XHTML: &str = "http://www.w3.org/1999/xhtml";
 /// 外の参照の代わりに置く、どこも指さない参照。
 const NOWHERE: &str = "url(#removed)";
+/// 書き直した文書の、画像の `data:` を除いた長さの上限。読める SVG の 4 倍で、引用符などを
+/// 参照にして書くと長くなる分を見込む。
+const MAX_TEXT_BYTES: usize = 32 * 1024 * 1024;
+/// 字体の `data:` の中身の頭（WOFF・WOFF2・OpenType・TrueType・集まり）。
+const FONT_MAGIC: [&[u8; 4]; 6] = [b"wOFF", b"wOF2", b"OTTO", &[0, 1, 0, 0], b"true", b"ttcf"];
 
 impl SvgImage {
-    /// 書き直した文書と、入れなかった画像があるか。
-    pub(crate) fn self_contained(&self, cancel: &CancelToken) -> crate::Result<(Vec<u8>, bool)> {
+    /// 書き直した文書と、入れなかった画像があるか。文書が長さの上限を超えるなら `None`。
+    pub(crate) fn self_contained(
+        &self,
+        cancel: &CancelToken,
+    ) -> crate::Result<Option<(Vec<u8>, bool)>> {
         stop_if_cancelled(cancel)?;
+        #[cfg(test)]
+        crate::book::fault::check("self_contained_svg");
         let document = super::super::svg_expand::read(&self.data)
             .map_err(|_| crate::Error::invalid_input("the SVG could not be read"))?;
         stop_if_cancelled(cancel)?;
@@ -33,12 +44,13 @@ impl SvgImage {
             image: self,
             plain_root: root.tag_name().namespace().is_none(),
             out: String::new(),
-            embedded: 0,
+            pictures: 0,
             embedded_bytes: 0,
+            data_url_bytes: 0,
             left_out: false,
         };
         writer.document(root, cancel)?;
-        Ok((writer.out.into_bytes(), writer.left_out))
+        Ok((!writer.too_long()).then(|| (writer.out.into_bytes(), writer.left_out)))
     }
 }
 
@@ -60,8 +72,11 @@ struct Writer<'i> {
     /// 根に名前空間が無いので、名前空間の無い要素を SVG の要素として読むか。
     plain_root: bool,
     out: String,
-    embedded: usize,
+    /// 画像を指す参照を、入れられたかに依らず数えた数。
+    pictures: usize,
     embedded_bytes: usize,
+    /// `out` のうち、入れた画像の `data:` の長さ。
+    data_url_bytes: usize,
     left_out: bool,
 }
 
@@ -90,12 +105,15 @@ impl Writer<'_> {
     fn document(&mut self, root: Node<'_, '_>, cancel: &CancelToken) -> crate::Result<()> {
         let mut steps = vec![Step::Open(root)];
         while let Some(step) = steps.pop() {
+            if self.too_long() {
+                break;
+            }
             match step {
                 Step::Close(name) => {
                     let _ = write!(self.out, "</{name}>");
                 }
                 Step::Open(node) if node.is_text() => {
-                    escape(&mut self.out, node.text().unwrap_or_default(), false);
+                    self.text(node.text().unwrap_or_default(), false);
                 }
                 Step::Open(node) if node.is_element() && self.keeps(node) => {
                     let name = node.tag_name().name();
@@ -118,7 +136,7 @@ impl Writer<'_> {
                             .filter(Node::is_text)
                             .filter_map(|child| child.text())
                             .collect();
-                        escape(&mut self.out, &close_css(&text), false);
+                        self.text(&close_css(&text), false);
                         let _ = write!(self.out, "</{name}>");
                     } else {
                         steps.push(Step::Close(name));
@@ -134,6 +152,21 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// 画像の `data:` を除いた長さが上限を超えたか。
+    fn too_long(&self) -> bool {
+        self.out.len() - self.data_url_bytes > MAX_TEXT_BYTES
+    }
+
+    /// 逃がして書く。上限を超えた所で止める（文書は使わない）。
+    fn text(&mut self, text: &str, attribute: bool) {
+        escape(
+            &mut self.out,
+            text,
+            attribute,
+            MAX_TEXT_BYTES + self.data_url_bytes,
+        );
+    }
+
     fn attributes(&mut self, node: Node<'_, '_>, element: &str) {
         let plain_href = node
             .attributes()
@@ -142,6 +175,8 @@ impl Writer<'_> {
             let name = attribute.name();
             let (prefix, value) = match attribute.namespace() {
                 None if name.len() > 2 && starts_with_ignore_case(name, "on") => continue,
+                // 押した時に外へ知らせる属性。
+                None if name == "ping" => continue,
                 None if name == "href" => ("", self.reference(element, &attribute)),
                 // `href` があれば、描画器はそちらを読む。
                 Some(XLINK) if name == "href" && !plain_href => {
@@ -153,7 +188,7 @@ impl Writer<'_> {
             };
             if let Some(value) = value {
                 let _ = write!(self.out, " {prefix}{name}=\"");
-                escape(&mut self.out, &value, true);
+                self.text(&value, true);
                 self.out.push('"');
             }
         }
@@ -192,9 +227,14 @@ impl Writer<'_> {
     /// 画像の参照を、描画器が描く中身の `data:` にする。描画器が描かないものと、上限を超える
     /// ものは `None`。
     fn picture(&mut self, href: &str) -> Option<String> {
-        if self.embedded >= MAX_SVG_BOOK_IMAGES {
+        // 入れられない参照も数える。同じ画像を何度も解き直さないように、ここで打ち切る。
+        if self.pictures >= MAX_SVG_BOOK_IMAGES {
+            self.left_out = true;
             return None;
         }
+        self.pictures += 1;
+        #[cfg(test)]
+        super::PICTURES_READ.with(|read| read.set(read.get() + 1));
         let url = normalized(href);
         let bytes: Cow<'_, [u8]> = if starts_with_ignore_case(&url, "data:") {
             Cow::Owned(crate::data_url::decode(&url)?)
@@ -214,12 +254,14 @@ impl Writer<'_> {
         let bytes = turned.unwrap_or(bytes);
         let format = usable_raster(&bytes)?;
         if self.embedded_bytes.saturating_add(bytes.len()) > MAX_SVG_ENCODED_BYTES {
+            self.left_out = true;
             return None;
         }
-        self.embedded += 1;
         self.embedded_bytes += bytes.len();
         let mut out = format!("data:{};base64,", format.to_mime_type());
         base64(&mut out, &bytes);
+        // 逃がす字が無いので、書き出す長さはこのまま。
+        self.data_url_bytes += out.len();
         Some(out)
     }
 }
@@ -266,11 +308,8 @@ fn is_safe_data(url: &str) -> bool {
     if picture {
         usable_raster(&bytes).is_some()
     } else {
-        // XML として読める字体（SVG の字体）は通さない。
-        !matches!(
-            bytes.first(),
-            None | Some(b'<' | b' ' | b'\t' | b'\r' | b'\n' | 0xef | 0x1f)
-        )
+        // XML として読める物（SVG の字体）が紛れないように、字体の頭を持つ物だけを通す。
+        FONT_MAGIC.iter().any(|magic| bytes.starts_with(*magic))
     }
 }
 
@@ -291,8 +330,12 @@ fn base64(out: &mut String, bytes: &[u8]) {
     }
 }
 
-fn escape(out: &mut String, text: &str, attribute: bool) {
+/// `out` が `limit` を超えるまで、`text` を逃がして足す。XML に書けない字は、読む時に断っている。
+fn escape(out: &mut String, text: &str, attribute: bool, limit: usize) {
     for c in text.chars() {
+        if out.len() > limit {
+            break;
+        }
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -360,7 +403,11 @@ impl Css<'_> {
         if !self.eat("\r\n") && self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
             self.next();
         }
-        Some(char::from_u32(value).unwrap_or('\u{fffd}'))
+        Some(
+            char::from_u32(value)
+                .filter(|c| *c != '\0')
+                .unwrap_or('\u{fffd}'),
+        )
     }
 
     /// 識別子を、エスケープを戻して読む。
@@ -428,6 +475,35 @@ impl Css<'_> {
         target
     }
 
+    fn skip_space_and_comments(&mut self) {
+        loop {
+            self.skip_space();
+            if !self.eat("/*") {
+                break;
+            }
+            self.skip_comment();
+        }
+    }
+
+    /// `@namespace` の後ろで、指すのが SVG・XLink・XHTML の名前なら、その `url()` を読み越す
+    /// （名前であって読み込みではない）。ほかの形は何も進めず、いつもの見方に任せる。
+    fn skip_namespace(&mut self) {
+        let from = self.at;
+        self.skip_space_and_comments();
+        let mut name = self.name();
+        if !name.eq_ignore_ascii_case("url") {
+            self.skip_space_and_comments();
+            name = self.name();
+        }
+        if name.eq_ignore_ascii_case("url")
+            && self.eat("(")
+            && [SVG_NAMESPACE, XLINK, XHTML].contains(&self.url().as_str())
+        {
+            return;
+        }
+        self.at = from;
+    }
+
     /// 文の終わりの `;` の後ろまで進む。
     fn skip_statement(&mut self) {
         while let Some(c) = self.next() {
@@ -469,10 +545,14 @@ fn close_css(css: &str) -> Cow<'_, str> {
             }
             '@' => {
                 reader.next();
-                if reader.name().eq_ignore_ascii_case("import") {
+                let name = reader.name();
+                if name.eq_ignore_ascii_case("import") {
                     reader.skip_statement();
                     Some("")
                 } else {
+                    if name.eq_ignore_ascii_case("namespace") {
+                        reader.skip_namespace();
+                    }
                     None
                 }
             }

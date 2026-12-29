@@ -4651,18 +4651,23 @@ impl ImageHandle {
     }
 
     /// An SVG as one document that reads nothing outside itself: the images of
-    /// the book it shows are inside as `data:` URLs. `None` for an image that
-    /// is not an SVG. The document is written each time this is called.
+    /// the book it shows are inside as `data:` URLs. The document is written
+    /// each time this is called.
+    ///
+    /// `None` for an image that is not an SVG, and for an SVG whose document
+    /// would be longer than 32 MiB not counting the images put in.
     ///
     /// The document is written from the tree of the SVG, so it differs from
     /// [`encoded`](Self::encoded) in its text. Only SVG elements are kept,
     /// without scripts, `foreignObject` and animation. A reference stays only
     /// if it is `#…` or a `data:` URL of a raster image or a font (a link of
-    /// an `a` element may also be `http:`, `https:` or `mailto:`), and CSS
-    /// that would read something else is made invalid. This is not a sanitizer
+    /// an `a` element may also be `http:`, `https:` or `mailto:`; its `ping`
+    /// is dropped), and CSS that would read something else is made invalid
+    /// (the namespace names of `@namespace` stay). This is not a sanitizer
     /// for showing the SVG of a book you do not trust as a page of your own.
     ///
-    /// At most 16 image references and 64 MiB of image files are put in;
+    /// Only the first 16 image references are tried, those that fail included,
+    /// and at most 64 MiB of image files are put in;
     /// [`SelfContainedSvg::left_out`] tells whether any image is missing.
     ///
     /// Text is left as text, to be set in the fonts of whoever draws it.
@@ -4670,19 +4675,23 @@ impl ImageHandle {
     /// # Errors
     ///
     /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled) once `cancel` is
-    /// cancelled.
+    /// cancelled, [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput)
+    /// if the SVG cannot be read again, and
+    /// [`ErrorKind::Panicked`](crate::ErrorKind::Panicked) if writing it
+    /// panics.
     pub fn self_contained_svg(
         &self,
         cancel: &crate::CancelToken,
     ) -> crate::Result<Option<SelfContainedSvg>> {
         match &self.inner.data {
-            ImageData::Svg(svg, _) => {
-                let (bytes, left_out) = svg.self_contained(cancel)?;
-                Ok(Some(SelfContainedSvg {
-                    bytes: bytes.into(),
-                    left_out,
-                }))
-            }
+            ImageData::Svg(svg, _) => crate::book::guard(|| {
+                Ok(svg
+                    .self_contained(cancel)?
+                    .map(|(bytes, left_out)| SelfContainedSvg {
+                        bytes: bytes.into(),
+                        left_out,
+                    }))
+            }),
             ImageData::Encoded(..) | ImageData::Decoded(_) => Ok(None),
         }
     }

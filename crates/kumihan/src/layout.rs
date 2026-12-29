@@ -22905,8 +22905,172 @@ mod security_tests {
         }
         assert!(text.contains(r##"<use href="#a">"##), "{text}");
         assert!(text.contains(r#"href="https://example.com/""#), "{text}");
-        assert_eq!(text.matches("data:image/png;base64,").count(), 16);
+        // 本の外を指す 1 つも、16 の参照に数える。
+        assert_eq!(text.matches("data:image/png;base64,").count(), 15);
         resvg::usvg::roxmltree::Document::parse(text).expect("well formed");
+    }
+
+    #[cfg(feature = "svg")]
+    fn write_self_contained(
+        markup: &str,
+        images: &HashMap<String, Arc<[u8]>>,
+    ) -> crate::Result<Option<crate::display::SelfContainedSvg>> {
+        let lookup = |name: &str| images.get(name).cloned();
+        let source = SvgBookImages {
+            images: &lookup,
+            chapter_href: "OEBPS/text/c.xhtml",
+            base: None,
+        };
+        decode_inline_svg(markup.as_bytes(), None, &source, None, None)
+            .unwrap_or_else(|_| panic!("an svg"))
+            .self_contained_svg(&crate::CancelToken::new())
+    }
+
+    #[cfg(feature = "svg")]
+    fn self_contained_text(markup: &str, images: &HashMap<String, Arc<[u8]>>) -> (String, bool) {
+        let whole = write_self_contained(markup, images)
+            .expect("written")
+            .expect("a document");
+        let text = String::from_utf8(whole.bytes.to_vec()).expect("utf-8");
+        resvg::usvg::roxmltree::Document::parse(&text).expect("well formed");
+        (text, whole.left_out)
+    }
+
+    /// 入れられない参照も回数に数え、画像を解くのは 16 回まで。
+    #[cfg(feature = "svg")]
+    #[test]
+    fn a_self_contained_svg_tries_each_reference_at_most_sixteen_times_in_all() {
+        let images = book_images(&[("OEBPS/images/bad.png", Arc::from(&b"not a picture"[..]))]);
+        let many = r#"<image href="../images/bad.png" width="1" height="1"/>"#.repeat(100);
+        let markup = format!(r#"<svg {SVG_NS} width="16" height="16">{many}</svg>"#);
+        svg::PICTURES_READ.with(|read| read.set(0));
+        let (text, left_out) = self_contained_text(&markup, &images);
+        assert!(left_out);
+        assert!(!text.contains("data:"), "{text}");
+        assert_eq!(svg::PICTURES_READ.with(|read| read.get()), 16);
+    }
+
+    /// 上限で落とした画像は、名前の形に依らず `left_out` になる。
+    #[cfg(feature = "svg")]
+    #[test]
+    fn a_self_contained_svg_tells_about_every_image_past_the_limit() {
+        let missing = r#"<image href="../images/none.png" width="1" height="1"/>"#.repeat(16);
+        let markup = format!(
+            r#"<svg {SVG_NS} width="16" height="16">{missing}<image href=".." width="1" height="1"/></svg>"#
+        );
+        let only_the_last = markup.replace(&missing, &r##"<image href="#a"/>"##.repeat(16));
+        let images = book_images(&[]);
+        assert!(!crate::html::names_an_image(&".."));
+        assert!(!self_contained_text(&only_the_last, &images).1);
+        assert!(self_contained_text(&markup.replace("../images/none.png", ".."), &images).1);
+    }
+
+    /// 字体の `data:` は、中身が字体の印で始まる物だけを残す。
+    #[cfg(feature = "svg")]
+    #[test]
+    fn a_self_contained_svg_keeps_only_fonts_that_start_like_fonts() {
+        // `wOFF`・`wOF2`・`OTTO`・`true`・`ttcf`・TrueType と、UTF-16 の XML・ほかの字。
+        let fonts = [
+            "d09GRg==", "d09GMg==", "T1RUTw==", "dHJ1ZQ==", "dHRjZg==", "AAEAAA==",
+        ];
+        let others = ["//48AHMAdgBnAC8APgA=", "aGVsbG8="];
+        for (data, kept) in fonts
+            .iter()
+            .map(|d| (d, true))
+            .chain(others.iter().map(|d| (d, false)))
+        {
+            let markup = format!(
+                r#"<svg {SVG_NS} width="16" height="16"><style>@font-face{{font-family:f;src:url(data:font/x;base64,{data})}}</style></svg>"#
+            );
+            let text = self_contained_text(&markup, &book_images(&[])).0;
+            assert_eq!(text.contains(data), kept, "{data}: {text}");
+        }
+    }
+
+    /// `@namespace` の名前の URI は残し、`a` の `ping` は落とし、NUL の逃がしは U+FFFD にする。
+    #[cfg(feature = "svg")]
+    #[test]
+    fn a_self_contained_svg_keeps_namespaces_and_drops_pings() {
+        let markup = format!(
+            concat!(
+                r#"<svg {ns} width="16" height="16">"#,
+                r#"<style>@namespace url(http://www.w3.org/2000/svg);"#,
+                r#"@namespace /**/ xl url("http://www.w3.org/1999/xlink");"#,
+                r#"@namespace url(http://x/ns);"#,
+                r#"@namespace {{a{{fill:url(http://x/b)}}}}</style>"#,
+                r#"<a href="https://example.com/" ping="http://x/ping"><text>t</text></a></svg>"#
+            ),
+            ns = SVG_NS
+        );
+        let text = self_contained_text(&markup, &book_images(&[])).0;
+        assert!(
+            text.contains("@namespace url(http://www.w3.org/2000/svg);"),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#"xl url("http://www.w3.org/1999/xlink");"#),
+            "{text}"
+        );
+        assert!(!text.contains("http://x/"), "{text}");
+    }
+
+    /// 書き直すと XML でなくなる形（同じ属性になる `href` が 2 つ、XML に書けない字）は、
+    /// 読み手が先に断る。
+    #[cfg(feature = "svg")]
+    #[test]
+    fn svg_that_could_not_be_written_back_is_not_read_at_all() {
+        let two = concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:a="http://www.w3.org/1999/xlink" "#,
+            r#"xmlns:b="http://www.w3.org/1999/xlink" width="16" height="16">"#,
+            r##"<use a:href="#x" b:href="#y"/></svg>"##
+        );
+        let control = [
+            r#"<text aria-label="&#1;"/>"#,
+            r#"<text>&#xFFFF;</text>"#,
+            "<text>\u{1}</text>",
+        ]
+        .map(|body| format!(r#"<svg {SVG_NS} width="16" height="16">{body}</svg>"#));
+        for markup in control.iter().map(String::as_str).chain([two]) {
+            assert!(
+                resvg::usvg::roxmltree::Document::parse(markup).is_err(),
+                "{markup:?}"
+            );
+        }
+    }
+
+    /// 画像を除いて 32 MiB を超える文書は、作らない。
+    #[cfg(feature = "svg")]
+    #[test]
+    fn a_self_contained_svg_is_not_made_past_its_size_limit() {
+        let quotes = "\"".repeat(6 * 1024 * 1024);
+        let markup =
+            format!(r#"<svg {SVG_NS} width="16" height="16"><g aria-label='{quotes}'/></svg>"#);
+        let written = write_self_contained(&markup, &book_images(&[])).expect("no error");
+        assert!(written.is_none());
+        // 上限を超えた後の属性に画像があっても、同じ。
+        let images = book_images(&[(
+            "OEBPS/images/a.png",
+            solid(image::ImageFormat::Png, 4, 4, [255, 0, 0, 255]),
+        )]);
+        let markup = format!(
+            r#"<svg {SVG_NS} width="16" height="16"><image aria-label='{quotes}' href="../images/a.png" width="1" height="1"/></svg>"#
+        );
+        let written = write_self_contained(&markup, &images).expect("no error");
+        assert!(written.is_none());
+    }
+
+    /// 落ちても、口は誤りを返す。
+    #[cfg(feature = "svg")]
+    #[test]
+    fn a_panic_while_writing_a_self_contained_svg_is_an_error() {
+        let markup = format!(r#"<svg {SVG_NS} width="16" height="16"/>"#);
+        crate::book::fault::arm_once("self_contained_svg");
+        let result = write_self_contained(&markup, &book_images(&[]));
+        crate::book::fault::disarm();
+        assert_eq!(
+            result.expect_err("an error").kind(),
+            crate::ErrorKind::Panicked
+        );
     }
 
     fn pixel(img: &DecodedImage, x: u32, y: u32) -> [u8; 4] {
