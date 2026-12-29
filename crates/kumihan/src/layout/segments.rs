@@ -670,6 +670,14 @@ pub(super) fn chapter_segments(
             row_table = Some(row.table.id);
             stripped = stripped.filter(|caption| caption.table != row.table.id);
         }
+        let site = BlockSite {
+            block: &block,
+            chain: &chain,
+            block_refs: &block_refs,
+            block_rows: &block_rows,
+            block_style: &block_style,
+            cell,
+        };
         let BlockBox {
             background: block_background,
             columns: block_columns,
@@ -679,15 +687,7 @@ pub(super) fn chapter_segments(
             depth: box_depth,
             out_of_flow_depth,
         } = block_box(
-            &BlockPath {
-                block: &block,
-                chain: &chain,
-                block_refs: &block_refs,
-                block_rows: &block_rows,
-                block_style: &block_style,
-                cell,
-                box_len,
-            },
+            &BlockPath { site, box_len },
             run_shared.paper,
             settings,
             &mut without_background,
@@ -858,16 +858,12 @@ pub(super) fn chapter_segments(
         let graphemes = graphemes::DisplayGraphemes::of(&block.inlines);
         let mut flush = BlockFlush {
             at: FlushAt {
-                block: &block,
+                site,
                 book,
                 chapter,
                 settings,
                 paper: run_shared.paper,
                 height_scale,
-                chain: &chain,
-                block_refs: &block_refs,
-                block_style: &block_style,
-                cell,
                 in_cell,
                 in_row,
                 flowed: flow.is_some(),
@@ -899,11 +895,8 @@ pub(super) fn chapter_segments(
             starts_table,
         };
 
-        let inline_boxes = block_items(BlockItems {
-            block: &block,
-            block_refs: &block_refs,
-            block_style: &block_style,
-            block_len,
+        let inline_boxes = block_items(InlineStage {
+            site,
             block_node,
             chapter,
             page_vertical,
@@ -1047,11 +1040,8 @@ pub(super) fn chapter_segments(
 }
 
 /// [`block_items`] が読む値と、書き足す物。
-struct BlockItems<'a, 's, 'c, 'f> {
-    block: &'a Block,
-    block_refs: &'a [&'a ElemRef],
-    block_style: &'a Arc<ComputedStyle>,
-    block_len: usize,
+struct InlineStage<'a, 's, 'c, 'f> {
+    site: BlockSite<'a>,
     block_node: u32,
     chapter: usize,
     page_vertical: bool,
@@ -1102,12 +1092,9 @@ struct BlockItems<'a, 's, 'c, 'f> {
 
 /// ブロックの行内（生成した内容を含む）を項目にする。途中で区間を切る物があれば、そこまでを
 /// 書き出す。返すのは行内の箱。
-fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
-    let BlockItems {
-        block,
-        block_refs,
-        block_style,
-        block_len,
+fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
+    let InlineStage {
+        site,
         block_node,
         chapter,
         page_vertical,
@@ -1152,6 +1139,13 @@ fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
         cell_spec,
         cell_style,
     } = cx;
+    let BlockSite {
+        block,
+        block_refs,
+        block_style,
+        ..
+    } = site;
+    let block_len = block_refs.len();
     // 前の段落の字を、この段落の生成した内容の前後の字にしない。
     shaper.block_chars.clear();
     let seam = seams::Seam { vertical, elems };
@@ -3411,14 +3405,20 @@ fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
     inline_boxes
 }
 
-/// 1 つのブロックの、根からの経路と、箱を決めるのに読む値。
-struct BlockPath<'a> {
+/// 組んでいるブロックと、根からの経路。区間を作る各段が同じ物を読む。
+#[derive(Clone, Copy)]
+struct BlockSite<'a> {
     block: &'a Block,
     chain: &'a [(u32, Arc<ComputedStyle>)],
     block_refs: &'a [&'a ElemRef],
     block_rows: &'a [ElemId],
     block_style: &'a Arc<ComputedStyle>,
     cell: Option<CellPlace>,
+}
+
+/// 箱を決めるのに読む値。
+struct BlockPath<'a> {
+    site: BlockSite<'a>,
     /// 箱の飾りを取る深さ。セルの中の塊は行の要素まで。
     box_len: usize,
 }
@@ -3447,15 +3447,15 @@ fn block_box(
     // 表の行は、枠と背景を行の指定として持ち、区間の箱にはしない。
     row: bool,
 ) -> BlockBox {
-    let &BlockPath {
+    let &BlockPath { site, box_len } = path;
+    let BlockSite {
         block,
         chain,
         block_refs,
         block_rows,
         block_style,
         cell,
-        box_len,
-    } = path;
+    } = site;
     let block_len = block_refs.len();
     // Background/border do not inherit in CSS, but a blockquote
     // or note div paints behind its child paragraphs; take the
@@ -3627,16 +3627,12 @@ fn block_line_margins(
 /// 1 つのブロックの区間を閉じるときに読む値。
 #[derive(Clone, Copy)]
 struct FlushAt<'a> {
-    block: &'a Block,
+    site: BlockSite<'a>,
     book: &'a Book,
     chapter: usize,
     settings: &'a LayoutSettings,
     paper: bool,
     height_scale: f32,
-    chain: &'a [(u32, Arc<ComputedStyle>)],
-    block_refs: &'a [&'a ElemRef],
-    block_style: &'a Arc<ComputedStyle>,
-    cell: Option<CellPlace>,
     in_cell: bool,
     in_row: bool,
     /// 塊として流す表の中。
@@ -3691,16 +3687,12 @@ impl BlockFlush<'_> {
         vertical: bool,
     ) {
         let FlushAt {
-            block,
+            site,
             book,
             chapter,
             settings,
             paper,
             height_scale,
-            chain,
-            block_refs,
-            block_style,
-            cell,
             in_cell,
             in_row,
             flowed,
@@ -3725,6 +3717,14 @@ impl BlockFlush<'_> {
             tall_images,
             row_spec,
         } = self.at;
+        let BlockSite {
+            block,
+            chain,
+            block_refs,
+            block_style,
+            cell,
+            ..
+        } = site;
         let Self {
             after_marker,
             flushed,
