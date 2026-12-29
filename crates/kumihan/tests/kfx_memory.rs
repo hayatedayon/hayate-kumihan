@@ -434,7 +434,7 @@ fn opening_a_big_kfx_keeps_the_peak_near_the_file_size() {
         "crowded {} B, open_info peak {crowded_peak} B",
         crowded.len()
     );
-    assert!(crowded_peak < 72_000_000, "{crowded_peak} B");
+    assert!(crowded_peak < 32_000_000, "{crowded_peak} B");
     drop(info);
     drop(crowded);
     let (info, info_peak) = peak_growth(|| {
