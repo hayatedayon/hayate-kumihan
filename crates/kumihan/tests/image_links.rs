@@ -533,3 +533,68 @@ fn a_link_follows_the_picture_whatever_sizes_the_svg_writes() {
         assert_link_over_black(root, &lay(&body, false)[0]);
     }
 }
+
+/// `svg` 要素の CSS の `transform` は、本文の箱の側で 1 度だけ当てる。絵の中身は縮まず、
+/// リンクは変形した絵の黒い所に重なる。
+#[cfg(feature = "svg")]
+#[test]
+fn a_transform_of_the_svg_element_is_applied_once() {
+    for (label, style, head) in [
+        ("style", "transform:scale(0.5)", ""),
+        ("important", "transform:scale(0.5) !important", ""),
+        (
+            "style in the svg",
+            "",
+            "<style>svg{transform:scale(0.5)}</style>",
+        ),
+        (
+            "both",
+            "transform:scale(0.5)",
+            "<style>svg{transform:scale(0.25)}</style>",
+        ),
+    ] {
+        let body = format!(
+            "<div><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 50\" width=\"200\" height=\"100\" style=\"{style}\">{head}<rect width=\"100\" height=\"50\" fill=\"#eee\"/><a href=\"d.xhtml\"><rect x=\"20\" y=\"10\" width=\"20\" height=\"20\"/></a></svg></div>"
+        );
+        let pages = lay(&body, false);
+        let image = pages[0].images().next().unwrap();
+        let black = black_part(image.image());
+        // 本文の箱が掛けるときは、絵の中では縮まない。絵の中のスタイルシートだけが指定すると、
+        // 箱は変形せず、絵の中で 1 度だけ縮む。
+        let sheet_only = label == "style in the svg";
+        let inside = match sheet_only {
+            true => [0.35, 0.35, 0.1, 0.2],
+            false => [0.2, 0.2, 0.2, 0.4],
+        };
+        for (got, want) in black.iter().zip(inside) {
+            assert!((got - want).abs() < 0.02, "{label}: {black:?}");
+        }
+        // 絵の中のスタイルシートの変形には、リンクは付いて行かない。
+        if sheet_only {
+            continue;
+        }
+        let links = pages[0].links();
+        assert_eq!(links.len(), 1, "{label}: {links:?}");
+        // 箱の `transform` は、描く矩形の中央を基準に掛かる。
+        let r = image.rect();
+        let shown = Rect {
+            x: r.x + r.width / 4.0,
+            y: r.y + r.height / 4.0,
+            width: r.width / 2.0,
+            height: r.height / 2.0,
+        };
+        let want = part(shown, black);
+        let got = links[0].rect();
+        assert!(
+            [
+                got.x - want.x,
+                got.y - want.y,
+                got.width - want.width,
+                got.height - want.height
+            ]
+            .iter()
+            .all(|d| d.abs() < 1.5),
+            "{label}: {got:?}, not {want:?} (drawn {r:?})"
+        );
+    }
+}

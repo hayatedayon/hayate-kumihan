@@ -621,7 +621,7 @@ pub(crate) fn transformed_bounds(rect: Rect, transform: Option<Transform>) -> Re
 }
 
 /// 字のマス `rect` の中の矩形 `part` を、マスの左上を原点とする `transform` で描く所を囲む矩形。
-fn transformed_part(rect: Rect, part: Rect, transform: Option<Transform>) -> Rect {
+pub(crate) fn transformed_part(rect: Rect, part: Rect, transform: Option<Transform>) -> Rect {
     let Some(m) = transform else {
         return part;
     };
@@ -772,8 +772,10 @@ impl Page {
     /// its shapes, images and text as the picture is drawn. Text in such a
     /// link covers its whole `text` element; a `text` holding two or more
     /// links gets none. An `a` that is itself inside a nested `svg`, `use` or
-    /// an element with a CSS `transform`, an `svg` element with a CSS
-    /// `transform` of its own, and an SVG file shown by `img` get none.
+    /// an element with a CSS `transform`, and an SVG file shown by `img` get
+    /// none. A CSS `transform` in the `style` attribute of the `svg` element
+    /// moves the areas with the picture; one given to it by a style sheet
+    /// inside the picture does not.
     ///
     /// Where rectangles overlap, the later one wins (see
     /// [`Page::link_at_point`]). The order of the rectangles is otherwise

@@ -28,11 +28,11 @@ use crate::css::{
 };
 use crate::display::BASELINE_RATIO;
 use crate::display::{
-    mark_positioned, restack, transformed_bounds, union_rect, ClipCoord, ClipPath, DisplayEffects,
-    DisplayItem, FilterFn, GlyphKind, GlyphPlacement, Gradient, GradientKind, ImageHandle,
-    ImageMeta, ImagePlacement, LineInk, LinkArea, LinkTarget, Page, PaintMarks, PlacedFrom, Rect,
-    RectMark, RectPlacement, Shadow, StrokeOrder, TextStroke, Transform, NO_BREAK_OFFSET,
-    UNCOUNTED_BREAK,
+    mark_positioned, restack, transformed_bounds, transformed_part, union_rect, ClipCoord,
+    ClipPath, DisplayEffects, DisplayItem, FilterFn, GlyphKind, GlyphPlacement, Gradient,
+    GradientKind, ImageHandle, ImageMeta, ImagePlacement, LineInk, LinkArea, LinkTarget, Page,
+    PaintMarks, PlacedFrom, Rect, RectMark, RectPlacement, Shadow, StrokeOrder, TextStroke,
+    Transform, NO_BREAK_OFFSET, UNCOUNTED_BREAK,
 };
 use crate::fonts::{FontId, FontSystem, FontWeight, GlyphFlags};
 use crate::html::{
@@ -9543,6 +9543,19 @@ fn svg_root_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
         .map(|a| a.value)
 }
 
+/// `style` の値が `transform` の性質を指定しているか。
+pub(crate) fn declares_transform(style: &str) -> bool {
+    transform_properties(style).next().is_some()
+}
+
+/// `style` の値の中の、`transform` の性質の名前。
+fn transform_properties(style: &str) -> impl Iterator<Item = &str> {
+    style.split(';').filter_map(|declaration| {
+        let name = declaration.split_once(':')?.0.trim();
+        name.eq_ignore_ascii_case("transform").then_some(name)
+    })
+}
+
 /// `svg` の根の `width`・`height` の値の数と単位。
 fn svg_length(value: &str) -> Option<(f32, &str)> {
     let value = value.trim();
@@ -10011,6 +10024,15 @@ fn sized_svg(markup: &str, uses: SvgUses, cx: SvgContext<'_>) -> Option<Arc<[u8]
             unless(letter_spacing == 0.0, &spacing),
             format!("{spacing}px"),
         );
+    }
+    // 根の CSS の `transform` は本文の箱に掛かる。絵の中身にも掛かると 2 度になるので、性質の
+    // 名前を読まれないものに変える。`!important` の宣言は後から打ち消せないので、足すだけでは
+    // 足りない。`none` は、絵の中のスタイルシートの指定に `style` が勝つ分。
+    if let Some(style) = style.filter(|v| declares_transform(v)) {
+        for name in transform_properties(style) {
+            edits.push((span(name), "x-transform".to_string()));
+        }
+        css.push_str(";transform:none");
     }
     if !css.is_empty() {
         match style {
@@ -24420,11 +24442,12 @@ fn cover_links(page: &mut Page, linked: &PictureLinks) {
             continue;
         }
         let meta = image.meta.as_ref();
-        let mut cover = |rect, href| {
+        // `transform` の原点は画像の矩形の左上なので、中の一部も同じ原点で変形する。
+        let mut cover = |part, href| {
             page.links.push(LinkArea {
                 glyphs: 0..0,
                 z_index: item.z_index(),
-                rect: transformed_bounds(rect, item.effects().transform),
+                rect: transformed_part(image.rect, part, item.effects().transform),
                 target: LinkTarget::External { href },
             });
         };

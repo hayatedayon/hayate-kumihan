@@ -4,7 +4,7 @@
 
 use crate::fixed_layout::PictureLink;
 use crate::html::{decode_entities, resolve_link, Base};
-use crate::layout::{SvgDrawn, MAX_SVG_BYTES, MAX_SVG_ELEMENTS};
+use crate::layout::{declares_transform, SvgDrawn, MAX_SVG_BYTES, MAX_SVG_ELEMENTS};
 use quick_xml::events::{BytesStart, Event};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -762,7 +762,16 @@ fn anchor_areas(
         let full_name = e.name().as_ref().to_owned();
         let name = local_name(&full_name);
         let parent = open.last().map_or(Affine::IDENTITY, |o| o.1);
-        let own = placed(&e, parent);
+        // 本文の `svg` 要素の CSS の `transform` は、置いた箱に掛かる（絵の中身からは外してある）。
+        let boxed = from.is_none()
+            && name == "svg"
+            && root.is_none()
+            && attr(&e, "style").is_some_and(|style| declares_transform(&style));
+        let own = if boxed {
+            Some(parent)
+        } else {
+            placed(&e, parent)
+        };
         // 入れ子の `svg` は座標を変える。
         let inner = name == "svg" && root.is_some();
         if name == "svg" && root.is_none() {
