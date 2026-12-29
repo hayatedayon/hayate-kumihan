@@ -50,7 +50,8 @@ pub(crate) fn decode_xml_bytes(mut bytes: Vec<u8>) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// XML 宣言が言う、UTF-8 と UTF-16 のほかの符号。
+/// XML 宣言が言う、UTF-8 と UTF-16 のほかの符号。`REPLACEMENT` は、読み方の決まっていない古い符号の
+/// 名前が指す物で、文書の全部を置き換えの字にするので、宣言が無いのと同じに扱う。
 fn declared_encoding(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
     if !bytes.starts_with(b"<?xml") {
         return None;
@@ -65,12 +66,13 @@ fn declared_encoding(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
     let (&quote, value) = after.split_first()?;
     let label = &value[..value.iter().position(|&b| b == quote)?];
     let encoding = encoding_rs::Encoding::for_label(label)?;
-    let unicode = [
+    let ignored = [
+        encoding_rs::REPLACEMENT,
         encoding_rs::UTF_8,
         encoding_rs::UTF_16LE,
         encoding_rs::UTF_16BE,
     ];
-    (!unicode.contains(&encoding)).then_some(encoding)
+    (!ignored.contains(&encoding)).then_some(encoding)
 }
 
 /// UTF-8 でも UTF-16 でもないバイト列を、ISO-2022-JP のエスケープがあればそれで、

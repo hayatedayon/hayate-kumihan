@@ -170,6 +170,8 @@ fn an_opf_that_stands_on_its_own_gives_its_facts() {
     assert_eq!(declared("windows-1252", b"caf\xe9"), "café");
     assert_eq!(declared("gbk", b"\xd6\xd0"), "中");
     assert_eq!(declared("shift_jis", "題".as_bytes()), "題");
+    // 読み方の決まっていない古い符号の名前は、無いのと同じに扱う。
+    assert_eq!(declared("iso-2022-kr", b"Title"), "Title");
     assert!(!info_of_fixed(&opf("a.jpg", "")));
 
     assert!(crate::opf_info(b"<package><metadata></package>").is_err());
