@@ -10960,8 +10960,9 @@ fn width_px(px: Option<f32>, pct: u16, base: f32, vertical: bool) -> Option<f32>
     }
 }
 
-/// 流し込みの本で、`padding` の割合で場所を空けて中身を重ねる箱を見分ける。高さ 0 の箱と、
-/// 子の要素がすべて流れの外（位置指定・高さ 0・`display: none`）の箱が当たる。流し込みは中身を
+/// 流し込みの本で、`padding` の割合で場所を空けて中身を重ねる箱を見分ける。子の要素のある高さ
+/// 0 の箱と、子の要素がすべて流れの外（位置指定・高さ 0・`display: none`）の箱が当たる。字を直に
+/// 持つ箱は、呼ぶ側が外す。流し込みは中身を
 /// 流れの中に置くので、割合のとおりに空けると大きな空きが残る。子は章につき 1 回だけ引く。
 #[derive(Default)]
 struct OverlayBoxes {
@@ -10979,12 +10980,12 @@ impl OverlayBoxes {
         elems: &ElemTable,
         mut child_style: impl FnMut(ElemId) -> std::sync::Arc<ComputedStyle>,
     ) -> bool {
-        if style.height == Some(0.0) {
-            return true;
-        }
         let key = row.index() as u32;
-        if let Some(&known) = self.known.get(&key) {
-            return known;
+        let zero_height = style.height == Some(0.0);
+        if !zero_height {
+            if let Some(&known) = self.known.get(&key) {
+                return known;
+            }
         }
         let children = self.children.get_or_insert_with(|| {
             let mut all: HashMap<u32, Vec<ElemId>> = HashMap::new();
@@ -10995,6 +10996,10 @@ impl OverlayBoxes {
             }
             all
         });
+        // 高さ 0 でも子の要素が無い箱は、背景の絵を割合で見せる場所取りなので、空ける。
+        if zero_height {
+            return children.contains_key(&key);
+        }
         let mut outside = false;
         let held = children.get(&key).is_some_and(|children| {
             children.iter().all(|&child| {

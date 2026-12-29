@@ -389,3 +389,15 @@ fn contents_right_to_left_and_negative_percentages_are_resolved() {
         TWO,
     );
 }
+
+/// 字を直に持つ箱は、重ねる箱ではないので、割合のとおりに空ける。
+#[test]
+fn a_box_with_its_own_text_is_not_a_ratio_box() {
+    let body = "<p>あ</p><p class=\"v\">い<span class=\"a\">う</span></p><p>え</p>";
+    let lay = |pad: &str| {
+        let css = format!(".v {{ padding-top: {pad} }} .a {{ position: absolute }}");
+        all_places(&css, body, false)
+    };
+    assert_eq!(lay("50%"), lay("100px"));
+    assert_ne!(lay("50%"), lay("0"));
+}

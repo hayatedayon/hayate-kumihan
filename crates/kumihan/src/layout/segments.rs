@@ -285,16 +285,23 @@ pub(super) fn chapter_segments(
             &mut percent_memo,
             |depth, node, style| {
                 let row = block_rows[depth];
-                overlay_boxes.holds(row, style, elems, |child| {
-                    let mut refs = block_refs[..=depth].to_vec();
-                    refs.push(elems.get(child));
-                    let parent = std::sync::Arc::clone(style_cache.style(node));
-                    let position_free = css.selector_relations().position_free();
-                    let id = style_cache.child(elems, node, child, position_free, || {
-                        css.resolve_step(&refs, &parent, resolve_ctx, false)
+                // 空白でない字を直に持つ箱は、中身が流れの中にある。
+                let text = depth + 1 == block_rows.len()
+                    && block.inlines.iter().any(|inline| {
+                        matches!(inline, Inline::Text { text, ctx, .. }
+                            if ctx.elem == row && !text.trim().is_empty())
                     });
-                    std::sync::Arc::clone(style_cache.style(id))
-                })
+                !text
+                    && overlay_boxes.holds(row, style, elems, |child| {
+                        let mut refs = block_refs[..=depth].to_vec();
+                        refs.push(elems.get(child));
+                        let parent = std::sync::Arc::clone(style_cache.style(node));
+                        let position_free = css.selector_relations().position_free();
+                        let id = style_cache.child(elems, node, child, position_free, || {
+                            css.resolve_step(&refs, &parent, resolve_ctx, false)
+                        });
+                        std::sync::Arc::clone(style_cache.style(id))
+                    })
             },
         );
         // 一覧の項目の番号。隠れた項目も、位置を数えるためにここで見る。
