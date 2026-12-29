@@ -270,8 +270,11 @@ table! {
     ["align-content"] false => |d, s| { cp!(d, s; align_content); }
     ["justify-items"] false => |d, s| { cp!(d, s; justify_items); }
     ["justify-self"] false => |d, s| { cp!(d, s; justify_self); }
-    ["gap", "grid-gap"] false => |d, s| { cp!(d, s; gap, gap_pct); }
-    ["row-gap", "grid-row-gap"] false => |d, s| { d.gap.0 = s.gap.0; }
+    ["gap", "grid-gap"] false => |d, s| { cp!(d, s; gap, gap_pct, row_gap_pct); }
+    ["row-gap", "grid-row-gap"] false => |d, s| {
+        d.gap.0 = s.gap.0;
+        d.row_gap_pct = s.row_gap_pct;
+    }
     ["flex-grow"] false => |d, s| { cp!(d, s; flex_grow); }
     ["flex-shrink"] false => |d, s| { cp!(d, s; flex_shrink); }
     ["flex-basis"] false => |d, s| { cp!(d, s; flex_basis, basis_pct); }

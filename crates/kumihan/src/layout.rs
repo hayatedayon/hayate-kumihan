@@ -10973,12 +10973,33 @@ fn line_margins(
 }
 
 /// 入れ物の行の間と列の間。列の間の割合は、入れ物の行の方向の長さ `inline_avail` に掛ける。
-fn gaps(container: &ComputedStyle, inline_avail: f32) -> (f32, f32) {
-    let (row, column) = container.gap;
-    match container.gap_pct {
-        0 => (row, column),
-        pct => (row, inline_avail * f32::from(pct) / 10_000.0),
+/// 行の間の割合は、入れ物の積む向きの内容の長さに掛け、長さが決まらなければ 0 にする。
+fn gaps(container: &ComputedStyle, inline_avail: f32, vertical: bool) -> (f32, f32) {
+    let (mut row, mut column) = container.gap;
+    if container.gap_pct != 0 {
+        column = inline_avail * f32::from(container.gap_pct) / 10_000.0;
     }
+    if container.row_gap_pct != 0 {
+        row = definite_block_size(container, vertical).unwrap_or(0.0)
+            * f32::from(container.row_gap_pct)
+            / 10_000.0;
+    }
+    (row, column)
+}
+
+/// 長さで指定した、積む向きの内容の長さ。指定が無いか割合なら `None`。
+fn definite_block_size(style: &ComputedStyle, vertical: bool) -> Option<f32> {
+    let (size, percent) = if vertical {
+        (style.width, style.width_is_percent)
+    } else {
+        (style.height, style.height_is_percent)
+    };
+    let size = size.filter(|_| !percent)?;
+    if style.box_sizing != BoxSizing::BorderBox {
+        return Some(size);
+    }
+    let (_, _, before, after) = box_insets(style, vertical);
+    Some((size - before - after).max(0.0))
 }
 
 /// 横組みの幅の指定。`pct`（[`ComputedStyle::size_pct`] の値）が `%` なら、包む箱の内容の幅
@@ -17002,7 +17023,7 @@ fn layout_container(
         container.flex_direction,
         FlexDirection::RowReverse | FlexDirection::ColumnReverse
     );
-    let (row_gap, col_gap) = gaps(container, inline_avail);
+    let (row_gap, col_gap) = gaps(container, inline_avail, vertical);
     // In abstract axes: main gap is between items along the main
     // axis, cross gap between flex lines.
     let (main_gap, cross_gap) = if row {
@@ -17283,7 +17304,7 @@ fn layout_grid(
     vertical: bool,
     shared: &RunShared,
 ) -> (Vec<Placement>, f32) {
-    let (row_gap, col_gap) = gaps(container, inline_avail);
+    let (row_gap, col_gap) = gaps(container, inline_avail, vertical);
     let mut tracks = container.grid_template_columns.clone();
     if tracks.is_empty() {
         if let Some(first) = container.grid_template_areas.first() {

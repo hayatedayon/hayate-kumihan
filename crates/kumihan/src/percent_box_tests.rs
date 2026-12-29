@@ -424,3 +424,28 @@ fn a_multicolumn_gap_percentage_is_taken_from_the_columns_box() {
         }
     }
 }
+
+#[test]
+fn a_row_gap_percentage_is_taken_from_a_given_height_and_is_zero_without_one() {
+    let body = "<div class=\"f\"><p>あ</p><p>い</p></div>";
+    for flex in [
+        "display: flex; flex-direction: column",
+        "display: grid; grid-template-columns: 1fr",
+    ] {
+        for vertical in [false, true] {
+            let size = if vertical { "width" } else { "height" };
+            let css = |gap: &str, len: &str| format!(".f {{ {flex}; {len} {gap} }}");
+            let given = format!("{size}: 200px;");
+            assert_eq!(
+                places(&css("row-gap: 10%", &given), body, vertical),
+                places(&css("row-gap: 20px", &given), body, vertical),
+                "{flex} {vertical}"
+            );
+            assert_eq!(
+                places(&css("gap: 10% 0", ""), body, vertical),
+                places(&css("gap: 0", ""), body, vertical),
+                "{flex} {vertical}"
+            );
+        }
+    }
+}

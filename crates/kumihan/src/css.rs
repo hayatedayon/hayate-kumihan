@@ -1730,6 +1730,8 @@ pub struct ComputedStyle {
     /// 割合に置き換える。公開しない。
     pub(crate) basis_pct: u16,
     pub(crate) gap_pct: u16,
+    /// `row-gap` の割合。値の形は `gap_pct` と同じ。
+    pub(crate) row_gap_pct: u16,
     /// `ruby-position: under`: reading on the left in vertical
     /// writing, below the base in horizontal (Aozora left ruby).
     pub ruby_under: bool,
@@ -2058,6 +2060,7 @@ impl Default for ComputedStyle {
             padding_pct: [0; 4],
             basis_pct: 0,
             gap_pct: 0,
+            row_gap_pct: 0,
             ruby_under: false,
             line_height: None,
             text_align: TextAlign::Justify,
@@ -7089,6 +7092,7 @@ fn apply_flex_grid_declaration(
                 let column = vals.get(1).copied().unwrap_or(row);
                 style.gap = (row.unwrap_or(0.0), column.unwrap_or(0.0));
                 style.column_gap = column;
+                style.row_gap_pct = tokens.first().map_or(0, |t| percent_100(t));
                 style.gap_pct = tokens
                     .get(1)
                     .or(tokens.first())
@@ -7098,6 +7102,7 @@ fn apply_flex_grid_declaration(
         "row-gap" | "grid-row-gap" => {
             if let Some(px) = parse_length(v, em, ctx) {
                 style.gap.0 = px.max(0.0);
+                style.row_gap_pct = percent_100(v);
             }
         }
         "flex-grow" => {
