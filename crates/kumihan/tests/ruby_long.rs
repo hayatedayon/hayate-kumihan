@@ -339,6 +339,9 @@ fn a_long_reading_over_one_of_several_characters_continues() {
             let cells = placed(&body, vertical, &label);
             assert_eq!(text_of(&cells, false), base, "{label}");
             assert_eq!(text_of(&cells, true), reading, "{label}");
+            // 読みだけの行に置く幅の無い字は、描かない。
+            let drawn = base.chars().count() + reading.chars().count();
+            assert_eq!(cells.len(), drawn, "{label}");
             // 1 つの親文字の読みと次の親文字の読みは、同じ行に混ざらない。
             let line = |c: &Cell| (c.page, c.line);
             let of = |ch| cells.iter().filter(move |c| c.reading && c.ch == ch);
@@ -454,7 +457,8 @@ fn a_long_ruby_beside_a_float_stays_clear_of_it() {
     }
 }
 
-/// 右から左の親文字を分けた各行は、ルビの無い本文と同じ向きに並ぶ。
+/// 右から左の親文字を分けた各行は、ルビの無い本文と同じ向きに並ぶ。試験用の字体には
+/// ヘブライ文字が無いので、画面で右から左へ進むことまでは確かめない。
 #[test]
 fn each_line_of_a_right_to_left_ruby_keeps_the_direction_of_the_text() {
     let word = "אבגדה".repeat(20);
