@@ -27,6 +27,7 @@ const WITHOUT_RESULT: &[&str] = &[
     "Book.language",
     "Book.media_overlays",
     "Book.metadata",
+    "Book.overlay_total_duration_ms",
     "Book.page_list",
     "Book.page_progression",
     "Book.release_memory",
@@ -65,7 +66,6 @@ const WITHOUT_RESULT: &[&str] = &[
     "fixed_layout::fixed_layout_spreads_with_options",
     "fixed_layout::fixed_layout_width_placement",
     "fixed_layout::should_show_spread",
-    "media_overlay::overlay_total_duration_ms",
 ];
 
 /// 本を持つ型。これらの `self` を取る口と、引数に受ける口を見る。

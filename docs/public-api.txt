@@ -203,6 +203,8 @@ Book | struct | {  ..private }
     .resolve_cfi_range:fn(self: &Self, cfi: &str) -> Result<BookRange>
     .resolve_cfis:fn<S>(self: &Self, cfis: &[S]) -> Vec<Result<CfiResolution<BookRange>>>
     .cover_thumbnail_png:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Option<Vec<u8>>>
+    .overlay_time_for_offset:fn(self: &Self, position: BookPosition) -> Result<Option<u64>>
+    .overlay_total_duration_ms:fn(self: &Self) -> u64
     .dictionary_context:fn(self: &Self, selection: ChapterRange, context_chars: usize) -> Result<Option<DictionaryContext>>
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Result<Option<ChapterRange>>
     .ssml:fn(self: &Self, options: &SsmlOptions) -> Result<Ssml>
@@ -1396,6 +1398,8 @@ book::Book | struct | {  ..private }
     .resolve_cfi_range:fn(self: &Self, cfi: &str) -> Result<BookRange>
     .resolve_cfis:fn<S>(self: &Self, cfis: &[S]) -> Vec<Result<CfiResolution<BookRange>>>
     .cover_thumbnail_png:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Option<Vec<u8>>>
+    .overlay_time_for_offset:fn(self: &Self, position: BookPosition) -> Result<Option<u64>>
+    .overlay_total_duration_ms:fn(self: &Self) -> u64
     .dictionary_context:fn(self: &Self, selection: ChapterRange, context_chars: usize) -> Result<Option<DictionaryContext>>
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Result<Option<ChapterRange>>
     .ssml:fn(self: &Self, options: &SsmlOptions) -> Result<Ssml>
@@ -2099,8 +2103,6 @@ media_overlay | mod |
 media_overlay::OverlayPosition | struct [non_exhaustive] | { position: BookPosition, anchor: AnchorMatch, clip_index: usize, audio_href: String, clip_elapsed_ms: u64 }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-media_overlay::overlay_time_for_offset | function | fn(book: &Book, position: BookPosition) -> Result<Option<u64>>
-media_overlay::overlay_total_duration_ms | function | fn(book: &Book) -> u64
 notes | mod | 
 notes::Footnote | struct [non_exhaustive] | { kind: NoteKind, id: Option<String>, range: ChapterRange, text: String, truncated: bool }
     traits: Clone, Debug, PartialEq, StructuralPartialEq

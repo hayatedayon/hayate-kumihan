@@ -2,9 +2,8 @@
 
 use hayate_kumihan::cache::PaginationCache;
 use hayate_kumihan::{
-    contents, media_overlay, reading, A11yTextUnit, BookBuilder, BookPosition, BookRange,
-    ChapterRange, ChapterSpec, CharOffset, Engine, LayoutSettings, NonLinear, SpeechOptions,
-    TextRange, TocItem,
+    contents, reading, A11yTextUnit, BookBuilder, BookPosition, BookRange, ChapterRange,
+    ChapterSpec, CharOffset, Engine, LayoutSettings, NonLinear, SpeechOptions, TextRange, TocItem,
 };
 
 const FONT: &str = concat!(
@@ -91,8 +90,8 @@ fn a_position_on_an_object_answers_as_the_text_position_does() {
         reading::bookmark_heading(&book, text).unwrap()
     );
     assert_eq!(
-        media_overlay::overlay_time_for_offset(&book, object).unwrap(),
-        media_overlay::overlay_time_for_offset(&book, text).unwrap()
+        book.overlay_time_for_offset(object).unwrap(),
+        book.overlay_time_for_offset(text).unwrap()
     );
     assert_eq!(
         book.sentence_range_at(object).unwrap(),

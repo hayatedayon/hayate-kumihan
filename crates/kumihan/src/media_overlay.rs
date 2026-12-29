@@ -67,60 +67,62 @@ pub(crate) fn overlay_position_at(
     }))
 }
 
-/// Inverse lookup for tap-to-play: the overlay time at which
-/// the text at `position` starts being
-/// spoken. The last clip anchored at or before the offset
-/// wins; `None` when no clip covers it.
-///
-/// # Errors
-///
-/// When reading the chapter of `position` fails in a way that may succeed if
-/// tried again. In a broken chapter no clip is found.
-pub fn overlay_time_for_offset(book: &Book, position: BookPosition) -> crate::Result<Option<u64>> {
-    let (chapter_index, char_offset) = (position.chapter_index, position.char_offset);
-    let Some(overlay) = book
-        .media_overlays
-        .iter()
-        .find(|o| o.chapter_index == Some(chapter_index))
-    else {
-        return Ok(None);
-    };
-    if overlay.clips.iter().all(|clip| clip.fragment.is_none()) {
-        return Ok(None);
-    }
-    // 章の表は、区切りごとに引き直さない。
-    let Some(anchors) = book.readable_anchors(chapter_index)? else {
-        return Ok(None);
-    };
-    let mut best: Option<u64> = None;
-    for clip in &overlay.clips {
-        let offset = clip.fragment.as_deref().and_then(|id| anchors.get(id));
-        if offset.is_some_and(|&offset| offset <= char_offset.get()) {
-            best = Some(clip.clip_begin_ms);
+impl Book {
+    /// Inverse lookup for tap-to-play: the overlay time at which
+    /// the text at `position` starts being
+    /// spoken. The last clip anchored at or before the offset
+    /// wins; `None` when no clip covers it.
+    ///
+    /// # Errors
+    ///
+    /// When reading the chapter of `position` fails in a way that may succeed if
+    /// tried again. In a broken chapter no clip is found.
+    pub fn overlay_time_for_offset(&self, position: BookPosition) -> crate::Result<Option<u64>> {
+        let (chapter_index, char_offset) = (position.chapter_index, position.char_offset);
+        let Some(overlay) = self
+            .media_overlays
+            .iter()
+            .find(|o| o.chapter_index == Some(chapter_index))
+        else {
+            return Ok(None);
+        };
+        if overlay.clips.iter().all(|clip| clip.fragment.is_none()) {
+            return Ok(None);
         }
+        // 章の表は、区切りごとに引き直さない。
+        let Some(anchors) = self.readable_anchors(chapter_index)? else {
+            return Ok(None);
+        };
+        let mut best: Option<u64> = None;
+        for clip in &overlay.clips {
+            let offset = clip.fragment.as_deref().and_then(|id| anchors.get(id));
+            if offset.is_some_and(|&offset| offset <= char_offset.get()) {
+                best = Some(clip.clip_begin_ms);
+            }
+        }
+        Ok(best)
     }
-    Ok(best)
-}
 
-/// Total overlay duration across the book, milliseconds
-/// (sum of declared `media:duration`, falling back to the
-/// last clip end per overlay).
-///
-/// Not a `Result`: it only reads the media overlay tables built when the book
-/// was opened.
-pub fn overlay_total_duration_ms(book: &Book) -> u64 {
-    book.media_overlays
-        .iter()
-        .map(|o| {
-            o.duration_ms.unwrap_or_else(|| {
-                o.clips
-                    .iter()
-                    .filter_map(|c| c.clip_end_ms)
-                    .max()
-                    .unwrap_or(0)
+    /// Total overlay duration across the book, milliseconds
+    /// (sum of declared `media:duration`, falling back to the
+    /// last clip end per overlay).
+    ///
+    /// Not a `Result`: it only reads the media overlay tables built when the book
+    /// was opened.
+    pub fn overlay_total_duration_ms(&self) -> u64 {
+        self.media_overlays
+            .iter()
+            .map(|o| {
+                o.duration_ms.unwrap_or_else(|| {
+                    o.clips
+                        .iter()
+                        .filter_map(|c| c.clip_end_ms)
+                        .max()
+                        .unwrap_or(0)
+                })
             })
-        })
-        .sum()
+            .sum()
+    }
 }
 
 impl<'a> crate::book::Chapter<'a> {
@@ -224,10 +226,11 @@ mod tests {
             0
         );
         assert_eq!(
-            overlay_time_for_offset(&book, BookPosition::new(0, CharOffset::new(12))).unwrap(),
+            book.overlay_time_for_offset(BookPosition::new(0, CharOffset::new(12)))
+                .unwrap(),
             Some(4_000)
         );
-        assert_eq!(overlay_total_duration_ms(&book), 10_000);
+        assert_eq!(book.overlay_total_duration_ms(), 10_000);
         assert!(overlay_position_at(&book, 1, 0).unwrap().is_none());
     }
 

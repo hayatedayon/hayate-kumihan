@@ -5,7 +5,6 @@ mod common;
 
 use common::*;
 use hayate_kumihan::contents::{toc_entry_at, toc_entry_index_at, toc_path_at};
-use hayate_kumihan::media_overlay::overlay_time_for_offset;
 use hayate_kumihan::reading::{bookmark_heading, reading_progress};
 use hayate_kumihan::{
     BookPosition, BookRange, ChapterRange, CharOffset, Color, Engine, Highlight, TextRange,
@@ -52,7 +51,7 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
             let _ = toc_entry_index_at(&book, at);
             let _ = toc_entry_at(&book, at);
             let _ = toc_path_at(&book, at);
-            let _ = overlay_time_for_offset(&book, at);
+            let _ = book.overlay_time_for_offset(at);
             let _ = bookmark_heading(&book, at);
             let _ = reading_progress(&book, at);
             let _ = book.dictionary_lookup(at, offset).unwrap();
