@@ -789,15 +789,14 @@ fn a_split_reading_leaves_no_single_character_alone() {
     }
 }
 
-/// 親の字が 2 字以上のルビは、親の字を分ける今の形のまま。
+/// 親の字が 2 字以上のルビは、1 字のルビの決まりが当たらず、行ごとの読みの字数が変わらない。
 #[test]
 fn a_ruby_over_two_characters_is_not_affected_by_the_single_character_rule() {
     for vertical in [false, true] {
-        let cells = placed(&after(15, "鐘楼", 100), vertical, "2 字");
-        let base: Vec<_> = cells
+        let counts: Vec<_> = reading_lines(&after(15, "鐘楼", 100), vertical)
             .iter()
-            .filter(|c| !c.reading && (c.ch == '鐘' || c.ch == '楼'))
+            .map(|l| l.0)
             .collect();
-        assert_eq!(base.len(), 2, "{vertical}");
+        assert_eq!(counts, [40, 10, 40, 10], "{vertical}");
     }
 }
