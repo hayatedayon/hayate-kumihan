@@ -45,7 +45,7 @@ pub(crate) use lazy::{can_wait, expand, expanded_limit, LazyFont};
 pub(crate) use system::{system_locale_and_db, Face, Font, FontSystem};
 
 use crate::cache::KeyWriter;
-use crate::display::{Glyph, GlyphPlacement, Rect};
+use crate::display::{EffectsRef, Glyph, GlyphPlacement, Rect};
 use crate::layout::hyphenate::Dictionaries;
 
 /// Names the fonts a layout was made with, to tell a layout that can be kept
@@ -1641,7 +1641,7 @@ fn draw_layers(
 
 /// 太さは、面が実際に使う値にそろえる。太さの軸の無い面は、求めた太さによらず同じ絵なので 0、
 /// 軸のある面は、軸の範囲に収めた値。別の太さを求めた同じ絵を、太さの数だけ覚えない。
-fn drawn_weight(font: Option<&RenderFont>, glyph: &GlyphPlacement) -> u16 {
+fn drawn_weight<E>(font: Option<&RenderFont>, glyph: &GlyphPlacement<E>) -> u16 {
     match font.and_then(|font| font.font.weight_axis()) {
         None => 0,
         Some((low, high)) => {
@@ -2939,9 +2939,9 @@ impl Fonts {
         self.stroke_image(glyph, scale, Some(cancel))
     }
 
-    fn stroke_image(
+    fn stroke_image<E: EffectsRef>(
         &self,
-        glyph: &GlyphPlacement,
+        glyph: &GlyphPlacement<E>,
         scale: f32,
         cancel: Option<&crate::CancelToken>,
     ) -> std::result::Result<Option<GlyphImage>, GlyphError> {
@@ -2965,9 +2965,9 @@ impl Fonts {
         )
     }
 
-    fn glyph_image_unguarded(
+    fn glyph_image_unguarded<E: EffectsRef>(
         &self,
-        glyph: &GlyphPlacement,
+        glyph: &GlyphPlacement<E>,
         scale: f32,
         stroke: u32,
         cancel: Option<&crate::CancelToken>,

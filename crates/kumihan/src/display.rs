@@ -1994,7 +1994,7 @@ impl Page {
         self.placement_chapter(glyph.placement())
     }
 
-    fn placement_chapter(&self, glyph: &GlyphPlacement) -> usize {
+    fn placement_chapter<E: EffectsRef>(&self, glyph: &GlyphPlacement<E>) -> usize {
         self.spread_page_of(glyph)
             .map_or(self.chapter_index, |part| part.chapter)
     }
@@ -2048,7 +2048,7 @@ impl Page {
             .collect()
     }
 
-    fn spread_page_of(&self, glyph: &GlyphPlacement) -> Option<&SpreadPage> {
+    fn spread_page_of<E: EffectsRef>(&self, glyph: &GlyphPlacement<E>) -> Option<&SpreadPage> {
         let index = usize::from(glyph.effects().spread_page.checked_sub(1)?);
         self.spread_pages.get(index)
     }
@@ -3193,14 +3193,17 @@ pub enum GlyphRole {
 /// Rare decorations (shadow/transform/clip/filter/mask) live in the
 /// shared [`DisplayEffects`] behind [`Glyph::effects`](crate::Glyph::effects), so the common
 /// glyph stays small.
-#[derive(Debug, Clone)]
-pub(crate) struct GlyphPlacement {
+///
+/// `E` is how the decorations are held: a stored item owns them, and a
+/// [`Glyph`](crate::Glyph) borrows them from the page, so that it is `Copy`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GlyphPlacement<E = Option<Arc<DisplayEffects>>> {
     /// The font of the glyph.
     pub(crate) font_id: FontId,
     /// Shared decorations; `None` for undecorated glyphs (the
     /// overwhelmingly common case). Glyphs shaped from one run
     /// share a single allocation.
-    pub(crate) effects: Option<Arc<DisplayEffects>>,
+    pub(crate) effects: E,
     /// Left edge of the glyph's cell.
     pub(crate) x: f32,
     /// Top edge of the glyph's cell.
@@ -3269,7 +3272,85 @@ const _: () = assert!(GlyphFlags::from_bits_truncate(u32::MAX).bits() < 0x08);
 /// top of its cell (the ascent ratio of the fonts we target).
 pub(crate) const BASELINE_RATIO: f32 = 0.88;
 
+/// 飾りの持ち方。持っている物と、借りている物。
+pub(crate) trait EffectsRef {
+    fn shared(&self) -> Option<&Arc<DisplayEffects>>;
+}
+
+impl EffectsRef for Option<Arc<DisplayEffects>> {
+    fn shared(&self) -> Option<&Arc<DisplayEffects>> {
+        self.as_ref()
+    }
+}
+
+impl EffectsRef for Option<&Arc<DisplayEffects>> {
+    fn shared(&self) -> Option<&Arc<DisplayEffects>> {
+        *self
+    }
+}
+
 impl GlyphPlacement {
+    /// 飾りを借りる形の写し。
+    pub(crate) fn borrowed(&self) -> GlyphPlacement<Option<&Arc<DisplayEffects>>> {
+        let &GlyphPlacement {
+            font_id,
+            ref effects,
+            x,
+            y,
+            cell_w,
+            cell_h,
+            font_size,
+            char_offset,
+            z_index,
+            color,
+            ch,
+            draw,
+            offset,
+            glyph_id,
+            weight,
+            char_len,
+            kind,
+        } = self;
+        GlyphPlacement {
+            font_id,
+            effects: effects.as_ref(),
+            x,
+            y,
+            cell_w,
+            cell_h,
+            font_size,
+            char_offset,
+            z_index,
+            color,
+            ch,
+            draw,
+            offset,
+            glyph_id,
+            weight,
+            char_len,
+            kind,
+        }
+    }
+
+    pub(crate) fn draw_bits(flags: GlyphFlags, sideways: bool) -> u8 {
+        flags.bits() as u8 & !TURNED | if sideways { SIDEWAYS } else { 0 }
+    }
+
+    /// Mutable decorations, allocating (or unsharing) on first use. The
+    /// glyphs of a page are changed through [`Page::for_each_item_mut`].
+    ///
+    /// On a spread composed from pages of different chapters, the decorations
+    /// also carry which page the glyph comes from, so change their fields
+    /// rather than replace the whole value.
+    pub fn effects_mut(&mut self) -> &mut DisplayEffects {
+        Arc::make_mut(
+            self.effects
+                .get_or_insert_with(|| Arc::new(DisplayEffects::default())),
+        )
+    }
+}
+
+impl<E: EffectsRef> GlyphPlacement<E> {
     /// Annotation glyph (ruby reading, emphasis mark, list marker).
     pub(crate) fn annotation(&self) -> bool {
         self.kind == GlyphKind::Annotation
@@ -3311,10 +3392,6 @@ impl GlyphPlacement {
     pub fn flags(&self) -> GlyphFlags {
         // 中だけで使う印は渡さない（字形の画像の鍵にも入らないように）。
         GlyphFlags::from_bits_truncate(u32::from(self.draw))
-    }
-
-    pub(crate) fn draw_bits(flags: GlyphFlags, sideways: bool) -> u8 {
-        flags.bits() as u8 & !TURNED | if sideways { SIDEWAYS } else { 0 }
     }
 
     fn centred_across(&self) -> bool {
@@ -3535,20 +3612,14 @@ impl GlyphPlacement {
 
     /// The decorations of the glyph (an empty set when it has none).
     pub fn effects(&self) -> &DisplayEffects {
-        self.effects.as_deref().unwrap_or(&NO_EFFECTS)
+        self.effects.shared().map_or(&NO_EFFECTS, |e| e)
     }
+}
 
-    /// Mutable decorations, allocating (or unsharing) on first use. The
-    /// glyphs of a page are changed through [`Page::for_each_item_mut`].
-    ///
-    /// On a spread composed from pages of different chapters, the decorations
-    /// also carry which page the glyph comes from, so change their fields
-    /// rather than replace the whole value.
-    pub fn effects_mut(&mut self) -> &mut DisplayEffects {
-        Arc::make_mut(
-            self.effects
-                .get_or_insert_with(|| Arc::new(DisplayEffects::default())),
-        )
+impl<'a> GlyphPlacement<Option<&'a Arc<DisplayEffects>>> {
+    /// [`GlyphPlacement::effects`], borrowed for as long as the page.
+    pub(crate) fn page_effects(&self) -> &'a DisplayEffects {
+        self.effects.map_or(&NO_EFFECTS, |e| e)
     }
 }
 

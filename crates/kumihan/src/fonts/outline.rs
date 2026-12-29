@@ -6,7 +6,7 @@ use swash::zeno::Command;
 
 use super::paint::{has_color_layers, plain_outline, PaintKey};
 use super::{drawn_weight, render_font, FontState, Fonts, GlyphError};
-use crate::display::{Glyph, GlyphPlacement, Point, Rect};
+use crate::display::{EffectsRef, Glyph, GlyphPlacement, Point, Rect};
 
 /// 1 つの字形の輪郭の命令の上限。本物の字形は、多くても数千。
 const MAX_OUTLINE_COMMANDS: usize = 65_536;
@@ -295,9 +295,9 @@ impl Fonts {
         )
     }
 
-    fn glyph_outline_unguarded(
+    fn glyph_outline_unguarded<E: EffectsRef>(
         &self,
-        glyph: &GlyphPlacement,
+        glyph: &GlyphPlacement<E>,
     ) -> Result<Option<GlyphOutline>, GlyphError> {
         // 持ち手は、ロックより後に落ちるように先に置く。
         let held;

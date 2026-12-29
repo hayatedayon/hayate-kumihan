@@ -5,6 +5,7 @@ use super::{group, Layer, NO_EFFECTS};
 use super::{paint_bounds_of, GlyphOrientation, ImagePlacement, RectMark, RectPlacement};
 use super::{union_rect, DisplayEffects, DisplayItem, GlyphPlacement, GlyphRole, Rect};
 use crate::{Color, FontId, FontWeight, GlyphFlags, Point, TextRange, Transform};
+use std::sync::Arc;
 
 /// One drawable element of a page, as [`Page::items`](crate::Page::items)
 /// gives them.
@@ -230,23 +231,20 @@ fn glyph_of(item: &DisplayItem) -> &GlyphPlacement {
 /// that a [`GlyphRun`] shares can be read from each glyph too.
 #[derive(Clone, Copy)]
 pub struct Glyph<'a> {
-    glyph: &'a GlyphPlacement,
-    // 置く位置（ページの単位）。描く側がずらしても、ページの中身は変わらない。
-    x: f32,
-    y: f32,
+    // ページの持ち方に依らないように、値の写しで持つ（飾りはページから借りる）。
+    // 描く側がずらすのは写しの位置で、ページの中身は変わらない。
+    glyph: GlyphPlacement<Option<&'a Arc<DisplayEffects>>>,
 }
 
 impl<'a> Glyph<'a> {
     pub(crate) fn new(glyph: &'a GlyphPlacement) -> Self {
         Self {
-            glyph,
-            x: glyph.x,
-            y: glyph.y,
+            glyph: glyph.borrowed(),
         }
     }
 
-    pub(crate) fn placement(&self) -> &'a GlyphPlacement {
-        self.glyph
+    pub(crate) fn placement(&self) -> &GlyphPlacement<Option<&'a Arc<DisplayEffects>>> {
+        &self.glyph
     }
 
     /// This glyph moved by (`dx`, `dy`) page units, for drawing it somewhere
@@ -260,12 +258,10 @@ impl<'a> Glyph<'a> {
     /// [`RectPlacement::with_rect`] on [`RectView::to_placement`], and an
     /// image with [`ImagePlacement::with_rect`] on a copy.
     #[must_use]
-    pub fn translated(self, dx: f32, dy: f32) -> Self {
-        Self {
-            x: self.x + dx,
-            y: self.y + dy,
-            ..self
-        }
+    pub fn translated(mut self, dx: f32, dy: f32) -> Self {
+        self.glyph.x += dx;
+        self.glyph.y += dy;
+        self
     }
 
     /// The font of the glyph. Its glyph index is [`Glyph::glyph_id`].
@@ -302,15 +298,14 @@ impl<'a> Glyph<'a> {
 
     /// The decorations of the glyph (an empty set when it has none).
     pub fn effects(&self) -> &'a DisplayEffects {
-        self.glyph.effects()
+        self.glyph.page_effects()
     }
 
     /// The glyph's cell: the box that selection, hit-testing and underlines
     /// use. For a glyph taller or wider than its cell, the cell is still the
     /// box the layout gave it.
     pub fn cell(&self) -> Rect {
-        let cell = self.glyph.cell();
-        Rect::new(self.x, self.y, cell.width, cell.height)
+        self.glyph.cell()
     }
 
     /// How far, right and down in page units, shaping moved the glyph from
@@ -389,7 +384,8 @@ impl<'a> Glyph<'a> {
     /// does not tell these glyphs apart, so a renderer of its own must take
     /// the position from this method.
     pub fn image_position(&self, image: &crate::GlyphImage) -> Point {
-        self.glyph.image_position_at(self.x, self.y, image)
+        self.glyph
+            .image_position_at(self.glyph.x, self.glyph.y, image)
     }
 
     /// Where the outline of the glyph (from [`crate::Fonts::glyph_outline`])
@@ -400,14 +396,16 @@ impl<'a> Glyph<'a> {
     /// [effects](Glyph::effects), such as a CSS `transform`, apply on
     /// top of it.
     pub fn outline_transform(&self, outline: &crate::GlyphOutline) -> Transform {
-        self.glyph.em_transform_at(self.x, self.y, outline.bounds())
+        self.glyph
+            .em_transform_at(self.glyph.x, self.glyph.y, outline.bounds())
     }
 
     /// Where the steps of the glyph (from [`crate::Fonts::glyph_paint`]) go on
     /// the page: the transform from their coordinates (ems) to page units. It
     /// places them as [`Glyph::outline_transform`] places an outline.
     pub fn paint_transform(&self, paint: &crate::GlyphPaint) -> Transform {
-        self.glyph.em_transform_at(self.x, self.y, paint.bounds())
+        self.glyph
+            .em_transform_at(self.glyph.x, self.glyph.y, paint.bounds())
     }
 
     /// The rectangle, in page units, that drawing the glyph can change: its

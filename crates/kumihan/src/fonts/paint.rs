@@ -14,7 +14,7 @@ use super::{
     color_bitmap, colr_v1, drawn_weight, fake_italic, has_nothing_to_draw, render_font,
     scale_glyph, scaler, FontState, Fonts, GlyphError, GlyphKey, GlyphOutline, RenderFont, Scaled,
 };
-use crate::display::{Glyph, GlyphPlacement, Rect, Transform};
+use crate::display::{EffectsRef, Glyph, GlyphPlacement, Rect, Transform};
 use crate::glyph_paint::{GlyphBrush, GlyphPaint, GlyphPaintFeatures, GlyphPaintStep, PaintColor};
 use crate::{Color, GlyphFlags};
 
@@ -569,9 +569,9 @@ impl Fonts {
         )
     }
 
-    fn glyph_paint_unguarded(
+    fn glyph_paint_unguarded<E: EffectsRef>(
         &self,
-        glyph: &GlyphPlacement,
+        glyph: &GlyphPlacement<E>,
     ) -> Result<Option<GlyphPaint>, GlyphError> {
         // 持ち手は、ロックより後に落ちるように先に置く（落ちるときに同じロックを取る）。
         let held;
