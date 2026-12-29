@@ -2284,6 +2284,7 @@ caption { display: table-caption; }
 col { display: table-column; }
 colgroup { display: table-column-group; }
 th { font-weight: bold; text-align: -internal-center; }
+td, th { padding: 0.22em; }
 small { font-size: 0.8em; }
 center { text-align: center; }
 img { display: inline; }

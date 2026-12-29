@@ -1137,7 +1137,7 @@ pub(super) fn emit_table(
     };
     // セルの中身のまわりの幅（枠と余白）。列の始め・終わり、行の前・後の順。
     let insets_of = |i: usize| -> (f32, f32, f32, f32) {
-        // 書いていない辺は、字の大きさの 0.22 倍。
+        // 指定の無いセル（組版が足したセル）は、字の大きさの 0.22 倍。`td`・`th` の余白は既定の CSS が持つ。
         let padding = placed[i]
             .cell
             .spec

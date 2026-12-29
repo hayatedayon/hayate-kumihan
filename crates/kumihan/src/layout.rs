@@ -13597,13 +13597,7 @@ fn chapter_segments(
                                     rowspan: spans.1,
                                     background: faded(style.background_color, style.opacity),
                                     edges: table_borders::edges_of(&style),
-                                    padding: std::array::from_fn(|side| {
-                                        Some(if style.padding_set & (1 << side) != 0 {
-                                            style.padding_sides[side]
-                                        } else {
-                                            style.font_size * 0.22
-                                        })
-                                    }),
+                                    padding: style.padding_sides.map(Some),
                                     align: line_align(&style, vertical),
                                     radius: radii_of(&style),
                                     height: run.shared.paper.then(|| BlockHeight::paper(&style)),
