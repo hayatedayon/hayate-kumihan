@@ -304,18 +304,20 @@ pub(super) fn is_valid(prop: &str, v: &str, em: f32, ctx: &ResolveContext) -> bo
             ],
             4,
         ),
-        "background-repeat" => all_in(
-            l,
-            &[
-                "repeat",
-                "no-repeat",
-                "repeat-x",
-                "repeat-y",
-                "space",
-                "round",
-            ],
-            2,
-        ),
+        "background-repeat" => l.split(',').all(|part| {
+            all_in(
+                part,
+                &[
+                    "repeat",
+                    "no-repeat",
+                    "repeat-x",
+                    "repeat-y",
+                    "space",
+                    "round",
+                ],
+                2,
+            )
+        }),
         "text-fill-color" | "text-stroke-color" => color_ok(l),
         "text-stroke-width" => super::parse_stroke_width(l, em, ctx).is_some(),
         "text-stroke" => super::parse_text_stroke(l, em, ctx).is_some(),

@@ -169,8 +169,7 @@ pub(super) fn is_plain(chain: &[(u32, Arc<ComputedStyle>)], table: usize, vertic
         !st.page_break_before
             && !st.page_break_after
             && st.background_color.is_none()
-            && st.background_gradient.is_none()
-            && st.background_image.is_none()
+            && !st.has_background_picture()
             && st.border_width <= 0.0
             && st.border_image_source.is_none()
             && st.border_image_gradient.is_none()

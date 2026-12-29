@@ -1297,6 +1297,120 @@ impl SizeValue {
     }
 }
 
+/// 1 つの箱に重ねる背景の絵の上限。
+pub(crate) const MAX_BACKGROUND_LAYERS: usize = 16;
+
+/// 背景の 1 枚の絵。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum BackgroundPicture {
+    /// 絵の無い層（`none`、読めない指定）。
+    None,
+    /// グラデーション。
+    Gradient(Box<Gradient>),
+    /// `url()` に書いた参照。
+    Url(String),
+}
+
+/// 重ねた背景。各欄はカンマで区切った順（先頭が一番上）で、絵の数より少ない欄は繰り返して使う。
+/// 空の欄は初期値。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Backgrounds {
+    pub(crate) pictures: Vec<BackgroundPicture>,
+    pub(crate) sizes: Vec<Option<BackgroundSize>>,
+    pub(crate) positions: Vec<BoxPosition>,
+    pub(crate) repeats: Vec<BackgroundRepeat>,
+    pub(crate) blends: Vec<Option<BlendKeyword>>,
+}
+
+/// 重ねた背景の 1 層。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BackgroundLayer<'a> {
+    pub(crate) picture: &'a BackgroundPicture,
+    pub(crate) size: Option<BackgroundSize>,
+    pub(crate) position: BoxPosition,
+    pub(crate) repeat: BackgroundRepeat,
+    pub(crate) blend: Option<BlendKeyword>,
+}
+
+impl Backgrounds {
+    /// 上から `at` 番目の層。
+    pub(crate) fn layer(&self, at: usize) -> Option<BackgroundLayer<'_>> {
+        fn nth<T: Copy>(values: &[T], at: usize) -> Option<T> {
+            values.get(at % values.len().max(1)).copied()
+        }
+        Some(BackgroundLayer {
+            picture: self.pictures.get(at)?,
+            size: nth(&self.sizes, at).flatten(),
+            position: nth(&self.positions, at).unwrap_or(BoxPosition::TOP_LEFT),
+            repeat: nth(&self.repeats, at).unwrap_or(BackgroundRepeat::Repeat),
+            blend: nth(&self.blends, at).flatten(),
+        })
+    }
+
+    /// `background` の 1 層を足す。
+    fn push_shorthand(&mut self, layer: &str, em: f32, ctx: &ResolveContext) {
+        let layer = layer.trim();
+        let picture = if let Some(gradient) = parse_gradient(layer, em, ctx) {
+            BackgroundPicture::Gradient(Box::new(gradient))
+        } else {
+            extract_url(layer).map_or(BackgroundPicture::None, BackgroundPicture::Url)
+        };
+        let mut repeat = BackgroundRepeat::Repeat;
+        // `/` の前は位置、後ろは大きさ。
+        let mut position = Vec::new();
+        let mut size = Vec::new();
+        let mut after_slash = false;
+        for token in split_value_tokens(&spaced_slashes(layer)) {
+            let t = token.to_ascii_lowercase();
+            if t == "/" {
+                after_slash = true;
+            } else if matches!(
+                &*t,
+                "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"
+            ) {
+                repeat = BackgroundRepeat::parse(&t);
+            } else if matches!(&*t, "cover" | "contain" | "auto") {
+                size.push(t);
+            } else if matches!(&*t, "left" | "right" | "top" | "bottom" | "center")
+                || parse_percent_or_number(&t).is_some()
+                || parse_length(&t, em, ctx).is_some()
+            {
+                if after_slash {
+                    size.push(t);
+                } else {
+                    position.push(t);
+                }
+            }
+        }
+        self.pictures.push(picture);
+        self.positions.push(
+            parse_position(&position.join(" "), em, ctx, true).unwrap_or(BoxPosition::TOP_LEFT),
+        );
+        self.sizes
+            .push((!size.is_empty()).then(|| BackgroundSize::parse(&size.join(" "))));
+        self.repeats.push(repeat);
+    }
+
+    /// 何か書いてあれば、持っておく形にする。
+    fn kept(self) -> Option<Arc<Self>> {
+        let plain = self.pictures.iter().all(|p| *p == BackgroundPicture::None)
+            && self.sizes.iter().all(Option::is_none)
+            && self.positions.iter().all(|p| *p == BoxPosition::TOP_LEFT)
+            && self.repeats.iter().all(|r| *r == BackgroundRepeat::Repeat)
+            && self.blends.iter().all(Option::is_none);
+        (!plain).then(|| Arc::new(self))
+    }
+}
+
+/// カンマで重ねた値を、層ごとに読む。
+fn background_values<T>(v: &str, read: impl Fn(&str) -> T) -> Vec<T> {
+    split_top_level(v, ',')
+        .iter()
+        .take(MAX_BACKGROUND_LAYERS)
+        .map(|part| read(part.trim()))
+        .collect()
+}
+
 /// `background-size`。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BackgroundSize {
@@ -1885,14 +1999,10 @@ pub struct ComputedStyle {
     pub text_shadow: Vec<Shadow>,
     /// 字の塗りと線。[`ComputedStyle::text_paint`] で読む。
     pub(crate) text_paint: Option<Arc<TextPaint>>,
-    pub background_gradient: Option<Box<Gradient>>,
-    /// `background-image: url(...)` raw reference (internal only).
-    pub background_image: Option<String>,
-    pub background_size: Option<BackgroundSize>,
-    pub(crate) background_position: BoxPosition,
+    /// 重ねた背景の絵と、その置き方。背景の絵を書かない要素は `None`。
+    pub(crate) backgrounds: Option<Arc<Backgrounds>>,
     /// `clip-path` の円と楕円の中心が「割合 + 長さ」のときの長さ。箱の大きさが決まってから足す。
     pub(crate) clip_center_px: (f32, f32),
-    pub background_repeat: BackgroundRepeat,
     pub outline_width: f32,
     pub outline_color: Option<[u8; 4]>,
     pub outline_style: Option<LineStyle>,
@@ -1906,7 +2016,6 @@ pub struct ComputedStyle {
     pub filter: Vec<FilterFn>,
     pub backdrop_filter: Vec<FilterFn>,
     pub mix_blend_mode: Option<BlendKeyword>,
-    pub background_blend_mode: Option<BlendKeyword>,
     pub isolation: bool,
     pub clip_path: Option<ClipPath>,
     pub mask_image: Option<String>,
@@ -2143,12 +2252,8 @@ impl Default for ComputedStyle {
             box_shadow: Vec::new(),
             text_shadow: Vec::new(),
             text_paint: None,
-            background_gradient: None,
-            background_image: None,
-            background_size: None,
-            background_position: BoxPosition::TOP_LEFT,
+            backgrounds: None,
             clip_center_px: (0.0, 0.0),
-            background_repeat: BackgroundRepeat::Repeat,
             outline_width: 0.0,
             outline_color: None,
             outline_style: None,
@@ -2160,7 +2265,6 @@ impl Default for ComputedStyle {
             filter: Vec::new(),
             backdrop_filter: Vec::new(),
             mix_blend_mode: None,
-            background_blend_mode: None,
             isolation: false,
             clip_path: None,
             mask_image: None,
@@ -4478,19 +4582,31 @@ impl ComputedStyle {
         style
     }
 
+    /// 絵のある背景の層を持つか。
+    pub(crate) fn has_background_picture(&self) -> bool {
+        self.backgrounds
+            .as_ref()
+            .is_some_and(|b| b.pictures.iter().any(|p| *p != BackgroundPicture::None))
+    }
+
+    /// 重ねた背景を書き換える。
+    pub(super) fn change_backgrounds(&mut self, change: impl FnOnce(&mut Backgrounds)) {
+        let mut backgrounds = self.backgrounds.as_deref().cloned().unwrap_or_default();
+        change(&mut backgrounds);
+        self.backgrounds = backgrounds.kept();
+    }
+
     /// `visibility: hidden` の箱の塗りを透明にする。幅と飾りの有無は変えないので、
     /// 組みの寸法は変わらない。どれも継がない値なので、`visible` に戻した子には及ばない。
     fn hide_box_paint(&mut self) {
         const CLEAR: [u8; 4] = [0; 4];
         if self.background_color.is_some()
-            || self.background_gradient.is_some()
-            || self.background_image.is_some()
+            || self.has_background_picture()
             || !self.box_shadow.is_empty()
         {
             self.background_color = Some(CLEAR);
         }
-        self.background_gradient = None;
-        self.background_image = None;
+        self.backgrounds = None;
         self.box_shadow.clear();
         self.border_colors = [Some(CLEAR); 4];
         self.border_image_gradient = None;
@@ -5827,54 +5943,13 @@ fn apply_paint_declaration(
         "background" => {
             // 一括指定は、書かなかった欄を初期値に戻す。
             style.background_color = None;
-            style.background_repeat = BackgroundRepeat::Repeat;
-            style.background_size = None;
-            style.background_position = BoxPosition::TOP_LEFT;
-            // カンマで重ねた層のうち、描くのは 1 枚。位置・繰り返し・大きさは、その画像を書いた
-            // 層から取る。色は最後の層にだけ書ける。
             let layers = split_top_level(v, ',');
-            style.background_gradient = layers
-                .iter()
-                .find_map(|l| parse_gradient(l, em, ctx))
-                .map(Box::new);
-            style.background_image = layers.iter().find_map(|l| extract_url(l));
-            let drawn = layers
-                .iter()
-                .find(|l| extract_url(l).is_some())
-                .or_else(|| layers.first())
-                .map_or("", |l| &**l);
-            // `/` の前は位置、後ろは大きさ。
-            let mut position = Vec::new();
-            let mut size = Vec::new();
-            let mut after_slash = false;
-            for token in split_value_tokens(&spaced_slashes(drawn)) {
-                let t = token.to_ascii_lowercase();
-                if t == "/" {
-                    after_slash = true;
-                } else if matches!(
-                    &*t,
-                    "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"
-                ) {
-                    style.background_repeat = BackgroundRepeat::parse(&t);
-                } else if matches!(&*t, "cover" | "contain" | "auto") {
-                    size.push(t);
-                } else if matches!(&*t, "left" | "right" | "top" | "bottom" | "center")
-                    || parse_percent_or_number(&t).is_some()
-                    || parse_length(&t, em, ctx).is_some()
-                {
-                    if after_slash {
-                        size.push(t);
-                    } else {
-                        position.push(t);
-                    }
-                }
+            let mut backgrounds = Backgrounds::default();
+            for layer in layers.iter().take(MAX_BACKGROUND_LAYERS) {
+                backgrounds.push_shorthand(layer, em, ctx);
             }
-            if let Some(position) = parse_position(&position.join(" "), em, ctx, true) {
-                style.background_position = position;
-            }
-            if !size.is_empty() {
-                style.background_size = Some(BackgroundSize::parse(&size.join(" ")));
-            }
+            style.backgrounds = backgrounds.kept();
+            // 色は最後の層にだけ書ける。
             for token in layers
                 .last()
                 .map(|l| split_value_tokens(l))
@@ -5958,30 +6033,38 @@ fn apply_paint_declaration(
             style.text_shadow = parse_shadows(v, em, ctx, style.color);
         }
         "background-image" => {
-            if v.eq_ignore_ascii_case("none") {
-                style.background_gradient = None;
-                style.background_image = None;
-            } else if let Some(gradient) = parse_gradient(v, em, ctx) {
-                style.background_gradient = Some(Box::new(gradient));
-            } else {
-                style.background_image = extract_url(v);
-            }
+            let pictures = background_values(v, |part| {
+                if part.eq_ignore_ascii_case("none") {
+                    BackgroundPicture::None
+                } else if let Some(gradient) = parse_gradient(part, em, ctx) {
+                    BackgroundPicture::Gradient(Box::new(gradient))
+                } else {
+                    extract_url(part).map_or(BackgroundPicture::None, BackgroundPicture::Url)
+                }
+            });
+            style.change_backgrounds(|b| b.pictures = pictures);
         }
         "background-size" => {
-            style.background_size = Some(BackgroundSize::parse(&v.to_ascii_lowercase()))
+            let sizes = background_values(v, |part| {
+                Some(BackgroundSize::parse(&part.to_ascii_lowercase()))
+            });
+            style.change_backgrounds(|b| b.sizes = sizes);
         }
         "background-position" => {
-            // 背景画像は 1 枚なので、コンマで並べた値は先頭の分を使う。
-            let first = split_top_level(v, ',')
-                .into_iter()
-                .next()
-                .unwrap_or_default();
-            if let Some(position) = parse_position(&first, em, ctx, true) {
-                style.background_position = position;
+            // 読めない値が 1 つでもあれば、宣言ごと捨てる。
+            let positions: Option<Vec<_>> =
+                background_values(v, |part| parse_position(part, em, ctx, true))
+                    .into_iter()
+                    .collect();
+            if let Some(positions) = positions {
+                style.change_backgrounds(|b| b.positions = positions);
             }
         }
         "background-repeat" => {
-            style.background_repeat = BackgroundRepeat::parse(&v.to_ascii_lowercase());
+            let repeats = background_values(v, |part| {
+                BackgroundRepeat::parse(&part.to_ascii_lowercase())
+            });
+            style.change_backgrounds(|b| b.repeats = repeats);
         }
         "filter" => {
             style.filter = parse_filter(v, em, ctx, style.color);
@@ -5997,11 +6080,11 @@ fn apply_paint_declaration(
             };
         }
         "background-blend-mode" => {
-            style.background_blend_mode = if v.eq_ignore_ascii_case("normal") {
-                None
-            } else {
-                Some(BlendKeyword::parse(&v.to_ascii_lowercase()))
-            };
+            let blends = background_values(v, |part| {
+                (!part.eq_ignore_ascii_case("normal"))
+                    .then(|| BlendKeyword::parse(&part.to_ascii_lowercase()))
+            });
+            style.change_backgrounds(|b| b.blends = blends);
         }
         "isolation" => style.isolation = v.eq_ignore_ascii_case("isolate"),
         "clip-path" => {
@@ -12939,6 +13022,73 @@ mod tests {
     }
 
     /// 値を 1 つのプロパティに書いた `p` の、計算済みのスタイル。
+    /// 一番上の背景の層。層が無ければ初期値。
+    fn top_background(style: &ComputedStyle) -> BackgroundLayer<'_> {
+        style
+            .backgrounds
+            .as_deref()
+            .and_then(|b| b.layer(0))
+            .unwrap_or(BackgroundLayer {
+                picture: &BackgroundPicture::None,
+                size: None,
+                position: BoxPosition::TOP_LEFT,
+                repeat: BackgroundRepeat::Repeat,
+                blend: None,
+            })
+    }
+
+    fn top_url(style: &ComputedStyle) -> Option<&str> {
+        match top_background(style).picture {
+            BackgroundPicture::Url(url) => Some(url),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn background_values_are_read_per_layer_and_repeated_when_short() {
+        let style = style_with(
+            "background-size: cover; background-position: right, left; \
+             background-repeat: no-repeat, repeat-x; \
+             background-image: url(a.png), linear-gradient(red, blue), none, url(b.png)",
+        );
+        let backgrounds = style.backgrounds.as_deref().expect("layers");
+        let layers: Vec<_> = (0..).map_while(|at| backgrounds.layer(at)).collect();
+        assert_eq!(layers.len(), 4);
+        assert!(matches!(layers[0].picture, BackgroundPicture::Url(u) if u == "a.png"));
+        assert!(matches!(layers[1].picture, BackgroundPicture::Gradient(_)));
+        assert_eq!(*layers[2].picture, BackgroundPicture::None);
+        assert!(layers.iter().all(|l| l.size == Some(BackgroundSize::Cover)));
+        let fx: Vec<_> = layers.iter().map(|l| l.position.fx).collect();
+        assert_eq!(fx, [1.0, 0.0, 1.0, 0.0]);
+        assert_eq!(layers[2].repeat, BackgroundRepeat::NoRepeat);
+        assert_eq!(layers[3].repeat, BackgroundRepeat::RepeatX);
+    }
+
+    #[test]
+    fn background_layers_are_capped() {
+        let many = vec!["url(a.png)"; MAX_BACKGROUND_LAYERS + 5].join(", ");
+        for declaration in ["background", "background-image"] {
+            let style = style_with(&format!("{declaration}: {many}"));
+            let backgrounds = style.backgrounds.as_deref().expect("layers");
+            assert_eq!(backgrounds.pictures.len(), MAX_BACKGROUND_LAYERS);
+        }
+    }
+
+    #[test]
+    fn css_wide_keywords_reach_each_background_list() {
+        let css = StyleSheet::parse(
+            "div { background: url(a.png) right / cover no-repeat; } \
+             p { background-image: inherit; background-size: inherit; }",
+        );
+        let path = vec![elem("body", None), elem("div", None), elem("p", None)];
+        let style = css.resolve_path(&path, &ctx());
+        assert_eq!(top_url(&style), Some("a.png"));
+        assert_eq!(top_background(&style).size, Some(BackgroundSize::Cover));
+        assert_eq!(top_background(&style).repeat, BackgroundRepeat::Repeat);
+        let dropped = style_with("background: url(a.png); background-image: initial");
+        assert!(!dropped.has_background_picture());
+    }
+
     fn style_with(decls: &str) -> ComputedStyle {
         let css = StyleSheet::parse(&format!("p {{ {decls} }}"));
         let path = vec![elem("body", None), elem("p", None)];
@@ -13087,22 +13237,28 @@ mod tests {
         let style =
             style_with("background-color: red; background-image: url(a.png); background: none");
         assert_eq!(style.background_color, None);
-        assert_eq!(style.background_image, None);
+        assert!(!style.has_background_picture());
         let style = style_with(
             "background-repeat: no-repeat; background-size: cover; \
              background-position: right bottom; background: url(b.png)",
         );
         let initial = style_with("");
-        assert_eq!(style.background_repeat, initial.background_repeat);
-        assert_eq!(style.background_size, initial.background_size);
-        assert_eq!(style.background_position, initial.background_position);
+        assert_eq!(
+            top_background(&style).repeat,
+            top_background(&initial).repeat
+        );
+        assert_eq!(top_background(&style).size, top_background(&initial).size);
+        assert_eq!(
+            top_background(&style).position,
+            top_background(&initial).position
+        );
         let style = style_with(
             "background: url(a.png) no-repeat left top, url(b.png) repeat-x left bottom, red",
         );
-        assert_eq!(style.background_image.as_deref(), Some("a.png"));
-        assert_eq!(style.background_position, BoxPosition::TOP_LEFT);
+        assert_eq!(top_url(&style), Some("a.png"));
+        assert_eq!(top_background(&style).position, BoxPosition::TOP_LEFT);
         assert_eq!(
-            style.background_repeat,
+            top_background(&style).repeat,
             BackgroundRepeat::parse("no-repeat")
         );
         assert_eq!(style.background_color, Some([255, 0, 0, 255]));
@@ -13113,13 +13269,13 @@ mod tests {
             px: 0.0,
             py: 0.0,
         };
-        assert_eq!(style.background_position, bottom_right);
+        assert_eq!(top_background(&style).position, bottom_right);
         assert_eq!(
-            style.background_repeat,
+            top_background(&style).repeat,
             BackgroundRepeat::parse("no-repeat")
         );
         assert_eq!(
-            style.background_size,
+            top_background(&style).size,
             Some(BackgroundSize::parse("contain"))
         );
     }
@@ -13381,7 +13537,7 @@ mod tests {
         assert_eq!(initial.text_wrap, TextWrap::Wrap);
         assert_eq!(initial.justify_items, ItemAlignment::Stretch);
         assert_eq!(initial.justify_self, ItemAlignment::Auto);
-        assert_eq!(initial.background_repeat, BackgroundRepeat::Repeat);
+        assert!(initial.backgrounds.is_none());
         assert_eq!(initial.border_image_repeat, BorderImageRepeat::Stretch);
         assert_eq!(initial.grid_auto_flow, GridAutoFlow::default());
         assert_eq!(initial.border_styles, [None; 4]);
@@ -13565,18 +13721,27 @@ mod tests {
     #[test]
     fn background_size_reads_lengths_and_keywords() {
         assert_eq!(
-            style_with("background-size: cover;").background_size,
+            top_background(&style_with(
+                "background-image: url(a.png); background-size: cover;"
+            ))
+            .size,
             Some(BackgroundSize::Cover)
         );
         assert_eq!(
-            style_with("background-size: 50% 20px;").background_size,
+            top_background(&style_with(
+                "background-image: url(a.png); background-size: 50% 20px;"
+            ))
+            .size,
             Some(BackgroundSize::Explicit {
                 width: Some(SizeValue::Percent(50.0)),
                 height: Some(SizeValue::Px(20.0)),
             })
         );
         assert_eq!(
-            style_with("background-size: 30px auto;").background_size,
+            top_background(&style_with(
+                "background-image: url(a.png); background-size: 30px auto;"
+            ))
+            .size,
             Some(BackgroundSize::Explicit {
                 width: Some(SizeValue::Px(30.0)),
                 height: None,
@@ -13584,7 +13749,7 @@ mod tests {
         );
         // 一括指定の `/` の後ろも、キーワードは大文字小文字を区別しない。
         assert_eq!(
-            style_with("background: url(a.png) center / COVER;").background_size,
+            top_background(&style_with("background: url(a.png) center / COVER;")).size,
             Some(BackgroundSize::Cover)
         );
     }
@@ -13733,9 +13898,7 @@ mod tests {
         assert_eq!(user.rules.len(), 1);
         let style = with_user("", "@media screen { p { text-indent: 2em } }", None);
         assert!(style.text_indent.is_some_and(|indent| indent > 0.0));
-        assert!(with_user("", "p { background-image: url(x.png) }", None)
-            .background_image
-            .is_none());
+        assert!(!with_user("", "p { background-image: url(x.png) }", None).has_background_picture());
     }
 
     #[test]
@@ -14417,7 +14580,11 @@ mod security_tests {
         assert_eq!(style.inset[3], Some(10.0));
         assert_eq!(style.z_index, 3);
         assert_eq!(style.transform.len(), 2);
-        assert!(style.background_gradient.is_some());
+        let backgrounds = style.backgrounds.as_deref().expect("layers");
+        assert!(matches!(
+            backgrounds.pictures[..],
+            [BackgroundPicture::Gradient(_)]
+        ));
         assert_eq!(style.box_shadow.len(), 2);
         assert!(style.box_shadow[1].inset);
         assert_eq!(style.filter.len(), 2);

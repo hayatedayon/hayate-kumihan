@@ -47,6 +47,14 @@ macro_rules! cp {
     ($d:ident, $s:ident; $($f:ident),*) => { $( $d.$f = $s.$f.clone(); )* };
 }
 
+/// 重ねた背景の欄を写す。
+macro_rules! copy_backgrounds {
+    ($d:ident, $s:ident; $($f:ident),*) => {{
+        let source = $s.backgrounds.as_deref().cloned().unwrap_or_default();
+        $d.change_backgrounds(|b| { $( b.$f = source.$f; )* });
+    }};
+}
+
 macro_rules! table {
     ($( [$($name:literal),+] $inh:literal => |$d:ident, $s:ident| $body:block )*) => {
         /// プロパティの、(継ぐか, 書き込む欄を src から写す関数)。表に無ければ `None`。
@@ -207,13 +215,13 @@ table! {
     ["page"] false => |d, s| { cp!(d, s; page_name); }
     // 背景・枠・効果
     ["background-color"] false => |d, s| { cp!(d, s; background_color); }
-    ["background-image"] false => |d, s| { cp!(d, s; background_gradient, background_image); }
-    ["background-size"] false => |d, s| { cp!(d, s; background_size); }
-    ["background-position"] false => |d, s| { cp!(d, s; background_position); }
-    ["background-repeat"] false => |d, s| { cp!(d, s; background_repeat); }
+    ["background-image"] false => |d, s| { copy_backgrounds!(d, s; pictures); }
+    ["background-size"] false => |d, s| { copy_backgrounds!(d, s; sizes); }
+    ["background-position"] false => |d, s| { copy_backgrounds!(d, s; positions); }
+    ["background-repeat"] false => |d, s| { copy_backgrounds!(d, s; repeats); }
     ["background"] false => |d, s| {
-        cp!(d, s; background_color, background_gradient, background_image, background_size,
-            background_position, background_repeat);
+        cp!(d, s; background_color);
+        copy_backgrounds!(d, s; pictures, sizes, positions, repeats);
     }
     ["border"] false => |d, s| { cp!(d, s; border_width, border_widths, border_colors, border_styles); cp_given(d, s, BORDERS_GIVEN); }
     ["border-width"] false => |d, s| { cp!(d, s; border_width, border_widths); cp_given(d, s, BORDERS_GIVEN); }
@@ -253,7 +261,7 @@ table! {
     ["filter"] false => |d, s| { cp!(d, s; filter); }
     ["backdrop-filter"] false => |d, s| { cp!(d, s; backdrop_filter); }
     ["mix-blend-mode"] false => |d, s| { cp!(d, s; mix_blend_mode); }
-    ["background-blend-mode"] false => |d, s| { cp!(d, s; background_blend_mode); }
+    ["background-blend-mode"] false => |d, s| { copy_backgrounds!(d, s; blends); }
     ["isolation"] false => |d, s| { cp!(d, s; isolation); }
     ["clip-path"] false => |d, s| { cp!(d, s; clip_path, clip_center_px); }
     ["mask"] false => |d, s| { cp!(d, s; mask_image, mask_gradient, mask_luminance); }

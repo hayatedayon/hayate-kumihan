@@ -480,7 +480,7 @@ pub(super) fn rounded_box(
             style.border_styles[side] = Some(edge.style);
             style.border_width = style.border_width.max(edge.width);
         }
-        paint_box(style, x, y, w, h, None, None, None)
+        paint_box(style, x, y, w, h, &[], None, None)
     })
 }
 
@@ -1871,7 +1871,7 @@ impl TablePaint<'_> {
             ilen + is + ie,
             blen + before + after,
         );
-        (paint_box(st, x, y, w, h, None, None, None), after)
+        (paint_box(st, x, y, w, h, &[], None, None), after)
     }
 
     /// 表の背景と、`collapse` の列と行の背景（`separate` の分はセルごとに塗ってある）。

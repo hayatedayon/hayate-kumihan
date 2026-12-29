@@ -69,8 +69,7 @@ impl PaperBoxes {
 /// 目に見える飾りがあるか。
 fn is_decorated(st: &ComputedStyle) -> bool {
     st.background_color.is_some_and(|c| c[3] > 0)
-        || st.background_gradient.is_some()
-        || st.background_image.is_some()
+        || st.has_background_picture()
         || (st.border_width > 0.0 && st.border_widths.iter().any(|width| *width > 0.0))
         || st.border_image_gradient.is_some()
         || st.border_image_source.is_some()

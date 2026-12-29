@@ -3503,8 +3503,7 @@ fn block_box(
                 _ => {
                     let mut bare = (*st).clone();
                     bare.background_color = None;
-                    bare.background_gradient = None;
-                    bare.background_image = None;
+                    bare.backgrounds = None;
                     let bare = Arc::new(bare);
                     *kept = Some((Arc::clone(&st), Arc::clone(&bare)));
                     bare
