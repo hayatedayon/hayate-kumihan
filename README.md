@@ -83,7 +83,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `LayoutSettings` の長さはどの画面でも CSS の px のままで、画素の多い画面では、この倍率だけを上げて、設定の長さには掛けません。
 
 使い方ごとの見本は `crates/render-tiny-skia/examples/` に置いてあり、たとえば `cargo run -p hayate-kumihan-render-tiny-skia --example render_page` で実行できます。
-見本のプログラムは 6 つで、横組みと縦組みの描画は `render_page`、ページ送りと読んでいる位置の保存は `reading_app`、検索と範囲の選択は `search_and_select`、目次・リンク・注は `navigate`、書誌と表紙は `book_info`、読み上げは `read_aloud` です。
+見本のプログラムは 7 つで、横組みと縦組みの描画は `render_page`、ページ送りと読んでいる位置の保存は `reading_app`、検索と範囲の選択は `search_and_select`、目次・リンク・注は `navigate`、書誌と表紙は `book_info`、読み上げは `read_aloud`、SVG への書き出しは `export_svg` です。
 どの見本も引数が無ければ自分で組み立てた短い本を使い、`--` の後に EPUB などの本のファイルを指定するとその本で動きます。
 
 既定の設定は、ページが 600×800、字の大きさが 21、余白の指定はありません。指定が無い辺は本の `@page` の余白で組み、本にも無ければ 45 にします。`LayoutSettings::margin` や辺ごとの欄で指定した余白は、`@page` より優先します。`page` プロパティと名前付きの `@page`、`:first` で指定した余白にも対応します。`:left` と `:right` は、`LayoutSettings::first_page_side` で章の 1 ページ目の側を指定したときに効きます。見開きの綴じ側だけを広げるときは、左右の余白を広げて組み、`Page::translate` で外側へ寄せます。
