@@ -30,6 +30,9 @@ pub(super) struct OnlyCell {
     pub(super) cell: ElemId,
     /// 画像か入れ子の表がある。区間の幅を狭められないので、幅や寄せの指定があれば表の組版にする。
     pub(super) fixed_width: bool,
+    /// 塊の要素。`fixed_width` の表は、どれかが寄せを持てば表の組版にする（画像の下の題などが
+    /// 画像とずれないように）。
+    pub(super) blocks: Vec<ElemId>,
 }
 
 #[cfg(test)]
@@ -63,6 +66,7 @@ pub(super) fn only_cell(
 ) -> Option<OnlyCell> {
     let mut found = None;
     let mut fixed_width = false;
+    let mut blocks = Vec::new();
     // 直前に調べた要素と、セルの中かどうか。続く字は同じ要素が多い。
     let mut last: Option<(ElemId, bool)> = None;
     for block in std::iter::once(first).chain(rest) {
@@ -89,6 +93,9 @@ pub(super) fn only_cell(
         }
         if tag_role(&block.tag) == Some(TableRole::Caption) {
             return None;
+        }
+        if blocks.last() != Some(&block.elem) {
+            blocks.push(block.elem);
         }
         for inline in &block.inlines {
             let at = match inline {
@@ -127,7 +134,11 @@ pub(super) fn only_cell(
             }
         }
     }
-    found.map(|cell| OnlyCell { cell, fixed_width })
+    found.map(|cell| OnlyCell {
+        cell,
+        fixed_width,
+        blocks,
+    })
 }
 
 /// 表・行の集まり・行・セルと、その外の箱が、塊として流して見た目を変えない指定か。

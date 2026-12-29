@@ -189,8 +189,11 @@ pub(super) fn chapter_segments(
                     {
                         return None;
                     }
-                    let flow_table::OnlyCell { cell, fixed_width } =
-                        flow_table::only_cell(id, &block, blocks.as_slice(), elems)?;
+                    let flow_table::OnlyCell {
+                        cell,
+                        fixed_width,
+                        blocks: inner,
+                    } = flow_table::only_cell(id, &block, blocks.as_slice(), elems)?;
                     let path = elems.chain(cell).ids();
                     let refs: Vec<&ElemRef> = path.iter().map(|&id| elems.get(id)).collect();
                     let chain = resolve_chain(
@@ -215,12 +218,29 @@ pub(super) fn chapter_segments(
                                 .is_some()
                             })
                         });
+                    let left = |chain: &[(u32, Arc<ComputedStyle>)]| {
+                        chain.last().is_some_and(|(_, st)| {
+                            matches!(st.text_align, TextAlign::Start | TextAlign::Justify)
+                        })
+                    };
                     let plain = !generated
                         && flow_table::is_plain(&chain, at, vertical)
                         && (!fixed_width
                             || !flow_table::sized(&chain[at].1, vertical)
-                                && chain.last().is_some_and(|(_, st)| {
-                                    matches!(st.text_align, TextAlign::Start | TextAlign::Justify)
+                                && left(&chain)
+                                && inner.iter().all(|&block| {
+                                    let path = elems.chain(block).ids();
+                                    let refs: Vec<&ElemRef> =
+                                        path.iter().map(|&id| elems.get(id)).collect();
+                                    left(&resolve_chain(
+                                        &mut style_cache,
+                                        elems,
+                                        css,
+                                        resolve_ctx,
+                                        &root_default,
+                                        &path,
+                                        &refs,
+                                    ))
                                 }))
                         // 幅や背景のある列は、表の組版が使う。
                         && column_specs(&refs[..=at], &chain[at].1, css, resolve_ctx)

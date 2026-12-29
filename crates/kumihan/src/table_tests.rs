@@ -2316,7 +2316,7 @@ fn a_row_of_several_cells_taller_than_a_page_is_split() {
 #[test]
 fn a_position_in_a_split_row_opens_the_page_that_shows_it() {
     use crate::cache::PaginationCache;
-    for columns in [2, 3] {
+    for columns in [1, 2, 3] {
         for vertical in [false, true] {
             let cells: String = (0..columns)
                 .map(|c| format!("<td>{}</td>", long_text(&format!("{c}列"))))
@@ -2385,5 +2385,189 @@ fn a_continued_piece_keeps_its_ruby_on_the_page() {
                 }
             }
         }
+    }
+}
+
+/// 縁の無い版面の本。1 升の表の中に、長い文と画像と式とリンクを置く。
+fn long_cell_book(vertical: bool) -> crate::Book {
+    let text: String = (0..150)
+        .map(|i| {
+            let extra = if i % 30 == 7 {
+                "<img src=\"p.png\" style=\"width:20px;height:60px\"/>\
+                 <math><mfrac><mi>a</mi><mi>b</mi></mfrac></math>"
+            } else {
+                ""
+            };
+            format!("<a href=\"#t\">{i}番目の文を読む。</a>{extra}")
+        })
+        .collect();
+    let mut parts = BookParts {
+        chapters: vec![ChapterPart {
+            href: "OEBPS/c.xhtml".to_string(),
+            xhtml: format!(
+                "<html><body><table id=\"t\"><tr><td>{text}</td></tr></table></body></html>"
+            )
+            .into(),
+            linear: true,
+            ..Default::default()
+        }],
+        css: "td { border: 1px solid }".to_string(),
+        vertical,
+        ..Default::default()
+    };
+    parts
+        .images
+        .insert("OEBPS/p.png".to_string(), white_png().into());
+    parts.into_book()
+}
+
+fn small_settings() -> LayoutSettings {
+    LayoutSettings {
+        page_width: 600.0,
+        page_height: 400.0,
+        margin: Some(40.0),
+        font_size: 20.0,
+        ..LayoutSettings::default()
+    }
+}
+
+#[test]
+fn a_split_row_keeps_its_images_formulas_and_links_on_the_page() {
+    for vertical in [false, true] {
+        let book = long_cell_book(vertical);
+        let mut session = Engine::new().session(book).unwrap();
+        let pages = session.layout(&small_settings()).unwrap().pages;
+        assert!(pages.len() > 3);
+        let mut images = 0;
+        for page in &pages {
+            for item in &page.items {
+                match item {
+                    DisplayItem::Image(image) => {
+                        images += 1;
+                        let r = image.rect;
+                        assert!(r.x >= 39.5 && r.x + r.width <= 560.5, "{r:?}");
+                        assert!(r.y >= 39.5 && r.y + r.height <= 360.5, "{r:?}");
+                    }
+                    DisplayItem::Glyph(g) if g.ch == '番' => {
+                        let at = (g.x + g.cell_w / 2.0, g.y + g.cell_h / 2.0);
+                        assert!(page.link_at_point(at.0, at.1).is_some(), "{at:?}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(images, 5);
+    }
+}
+
+#[test]
+fn a_tall_row_on_paper_is_not_split() {
+    let book = long_cell_book(false);
+    let mut fs = crate::fonts::FontSystem::new();
+    let shared = crate::layout::RunShared::for_call(None, Default::default()).on_paper();
+    let pages = crate::layout::layout_chapter_of(
+        &mut fs,
+        &book,
+        0,
+        &small_settings(),
+        &Default::default(),
+        false,
+        &shared,
+    )
+    .pages;
+    assert_eq!(pages.len(), 1);
+}
+
+#[test]
+fn a_split_row_reads_on_without_a_gap_in_scroll_view() {
+    for vertical in [false, true] {
+        for mode in [crate::ScrollMode::Flow, crate::ScrollMode::Stacked] {
+            let mut session = Engine::new().session(long_cell_book(vertical)).unwrap();
+            let strip = session
+                .layout_chapter_scroll(0, &small_settings(), mode)
+                .unwrap()
+                .page;
+            let mut places = std::collections::HashSet::new();
+            let mut last = None;
+            let mut seen = 0;
+            for item in &strip.items {
+                let DisplayItem::Glyph(g) = item else {
+                    continue;
+                };
+                if g.ch == '番' {
+                    seen += 1;
+                }
+                assert!(places.insert((g.x as i32, g.y as i32)), "{}", g.ch);
+                if g.annotation() {
+                    continue;
+                }
+                // 本文の順に、行を積む向きへ進む。
+                let along = if vertical { -g.x } else { g.y };
+                // 縦組みの積む表示は、帯ごとに右の端へ戻る。
+                if g.ch == '目' && !(vertical && mode == crate::ScrollMode::Stacked) {
+                    assert!(last.is_none_or(|at| along >= at - 30.0), "{along} {last:?}");
+                    last = Some(along);
+                }
+            }
+            assert_eq!(seen, 150);
+        }
+    }
+}
+
+/// 画像のある 1 升の表は、中の段落が中央寄せなら表として組み、題が画像からずれない。
+#[test]
+fn a_centered_line_under_a_picture_stays_under_it() {
+    let mut parts = BookParts {
+        chapters: vec![ChapterPart {
+            href: "OEBPS/c.xhtml".to_string(),
+            xhtml: "<html><body><table><tr><td><p><img src=\"p.png\" \
+                    style=\"width:100px;height:100px\"/></p>\
+                    <p style=\"text-align:center;text-indent:0\">題</p></td></tr></table></body></html>"
+                .to_string()
+                .into(),
+            linear: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    parts
+        .images
+        .insert("OEBPS/p.png".to_string(), white_png().into());
+    let mut session = Engine::new().session(parts.into_book()).unwrap();
+    let page = session.layout(&small_settings()).unwrap().pages.remove(0);
+    let image = page
+        .items
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::Image(i) => Some(i.rect),
+            _ => None,
+        })
+        .expect("画像がある");
+    let (x, _) = glyph(&page, '題').expect("題がある");
+    let middle = x + 10.0;
+    assert!(
+        (image.x..=image.x + image.width).contains(&middle),
+        "{middle} {image:?}"
+    );
+}
+
+#[test]
+fn a_short_indented_line_in_a_bare_one_cell_table_does_not_wrap() {
+    for vertical in [false, true] {
+        let out = pages(
+            "p { text-indent: 3em }",
+            "<table><tr><td><p>短い行です。</p></td></tr></table>",
+            vertical,
+            400.0,
+        );
+        let line: std::collections::HashSet<i32> = out[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(g) => Some(if vertical { g.x } else { g.y } as i32),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(line.len(), 1, "{vertical} {line:?}");
     }
 }

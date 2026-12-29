@@ -1755,13 +1755,18 @@ pub(super) fn emit_table(
                         .map(|k| pad(k).0 + offsets[k][to[k]] - offsets[k][from[k]])
                         .fold(0.0, f32::max)
                 };
+                // `collapse` の線は、分けない行と同じく整数の位置に置く。
+                let h = if collapse { h.ceil() } else { h };
                 if first {
                     fragment.item_start = paged.page.items.len();
                     fragment.cut_before = continued;
                 }
-                fragment
-                    .rows
-                    .push((if done { last_needed } else { r }, start, start + h));
+                fragment.rows.push(PlacedRow {
+                    top: r,
+                    bottom: last_needed,
+                    start,
+                    end: start + h,
+                });
                 for (k, &i) in cells.iter().enumerate() {
                     let pc = &placed[i];
                     let (w, inline) = (span_w(pc), col_pos[pc.col]);
@@ -1828,7 +1833,12 @@ pub(super) fn emit_table(
             lead(first, r)
         };
         let start = start_of(flow.cursor, lead);
-        fragment.rows.push((r, start, start + row_size[r]));
+        fragment.rows.push(PlacedRow {
+            top: r,
+            bottom: r,
+            start,
+            end: start + row_size[r],
+        });
         for &i in &row_index.cells[r] {
             let pc = &placed[i];
             let w = span_w(pc);
@@ -1867,7 +1877,7 @@ pub(super) fn emit_table(
         }
         flow.cursor = start + row_size[r];
     }
-    let last = fragment.rows.last().map_or(0, |&(r, _, _)| r + 1);
+    let last = fragment.rows.last().map_or(0, |r| r.bottom + 1);
     paint.finish(&mut paged.page, &mut flow.cursor, &mut fragment, last == n);
     true
 }
@@ -1989,10 +1999,20 @@ struct RowAt {
 #[cfg(test)]
 thread_local!(pub(crate) static LINE_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
-/// ページに置いた表の一部。行は置いた順で、(行の番号, 始め, 終わり)（行を積む向き）。
+/// 欠片に置いた行。分けた行の組（`rowspan`）は、`top` から `bottom` までの行を 1 つに持つ。
+#[derive(Clone, Copy)]
+pub(super) struct PlacedRow {
+    pub(super) top: usize,
+    pub(super) bottom: usize,
+    /// 行を積む向きの始めと終わり。
+    pub(super) start: f32,
+    pub(super) end: f32,
+}
+
+/// ページに置いた表の一部。行は置いた順。
 #[derive(Default)]
 pub(super) struct TableFragment {
-    pub(super) rows: Vec<(usize, f32, f32)>,
+    pub(super) rows: Vec<PlacedRow>,
     pub(super) item_start: usize,
     /// 先頭の行が、前のページから続く。
     cut_before: bool,
@@ -2130,9 +2150,10 @@ impl TablePaint<'_> {
             std::mem::take(&mut fragment.cut_before),
             std::mem::take(&mut fragment.cut_after),
         );
-        let (Some(&(first, start, _)), Some(&(last, _, stop))) = (rows.first(), rows.last()) else {
+        let (Some(&head), Some(&tail)) = (rows.first(), rows.last()) else {
             return;
         };
+        let (first, start, last, stop) = (head.top, head.start, tail.bottom, tail.end);
         let cols = self.widths.len();
         let after_band = if cut.1 { 0.0 } else { self.hband[last + 1] };
         let after_gap = self.space_b + after_band;
@@ -2210,7 +2231,7 @@ impl TablePaint<'_> {
         behind: &mut Vec<DisplayItem>,
         table_box: (f32, f32, f32, f32),
         radius: Option<[f32; 4]>,
-        rows: &[(usize, f32, f32)],
+        rows: &[PlacedRow],
         (from, to): (f32, f32),
     ) {
         if let Some(color) = self.spec.background {
@@ -2254,23 +2275,27 @@ impl TablePaint<'_> {
         let span_len = self.col_pos[cols - 1] + self.widths[cols - 1] - span_i;
         let mut k = 0;
         while k < rows.len() {
-            let group = self.rows[rows[k].0].spec.group.as_ref();
+            let group = self.rows[rows[k].top].spec.group.as_ref();
             let mut j = k;
             while j + 1 < rows.len()
-                && self.rows[rows[j + 1].0].spec.group.as_ref().map(|g| g.id) == group.map(|g| g.id)
+                && self.rows[rows[j + 1].top].spec.group.as_ref().map(|g| g.id)
+                    == group.map(|g| g.id)
             {
                 j += 1;
             }
             if let Some(color) = group.and_then(|g| g.background) {
-                let rect = self.rect(span_i, rows[k].1, span_len, rows[j].2 - rows[k].1);
+                let rect = self.rect(span_i, rows[k].start, span_len, rows[j].end - rows[k].start);
                 behind.push(color_rect(rect, color));
             }
             k = j + 1;
         }
-        for &(r, from, to) in rows {
-            if let Some(color) = self.rows[r].spec.background() {
+        for &PlacedRow {
+            top, start, end, ..
+        } in rows
+        {
+            if let Some(color) = self.rows[top].spec.background() {
                 behind.push(color_rect(
-                    self.rect(span_i, from, span_len, to - from),
+                    self.rect(span_i, start, span_len, end - start),
                     color,
                 ));
             }
@@ -2310,27 +2335,31 @@ impl TablePaint<'_> {
         &self,
         page: &mut Page,
         grid: &table_borders::Grid,
-        rows: &[(usize, f32, f32)],
+        rows: &[PlacedRow],
         cut: (bool, bool),
     ) {
         use table_borders::{Contest, Edge, Origin};
         let cols = self.widths.len();
         let count = rows.len();
-        let first = rows[0].0;
+        // k 本目の横の帯の、表の行の間の番号。欠片の中の境は、次の行の上の境。
+        let boundary = |k: usize| {
+            rows.get(k)
+                .map_or_else(|| rows[count - 1].bottom + 1, |r| r.top)
+        };
         // k 本目の横の帯の厚み。行を分けた切れ目には線を引かない。
         let band_of = |k: usize| {
             if (k == 0 && cut.0) || (k == count && cut.1) {
                 0.0
             } else {
-                self.hband[first + k]
+                self.hband[boundary(k)]
             }
         };
         // 欠片の中の k 本目の横の帯（0..=count）の、行を積む向きの始め。
         let band_at = |k: usize| {
             if k == 0 {
-                rows[0].1 - band_of(0)
+                rows[0].start - band_of(0)
             } else {
-                rows[k - 1].2
+                rows[k - 1].end
             }
         };
         let column_band_at = |i: usize| {
@@ -2341,7 +2370,7 @@ impl TablePaint<'_> {
             }
         };
         let junction = |i: usize, k: usize| -> Option<Edge> {
-            let j = first + k;
+            let j = boundary(k);
             let mut contest = Contest::default();
             if i > 0 {
                 contest.add(grid.horizontal(j, i - 1), Origin::Cell);
@@ -2350,23 +2379,23 @@ impl TablePaint<'_> {
                 contest.add(grid.horizontal(j, i), Origin::Cell);
             }
             if k > 0 {
-                contest.add(grid.vertical_line(i, j - 1), Origin::Cell);
+                contest.add(grid.vertical_line(i, rows[k - 1].bottom), Origin::Cell);
             }
             if k < count {
-                contest.add(grid.vertical_line(i, j), Origin::Cell);
+                contest.add(grid.vertical_line(i, rows[k].top), Origin::Cell);
             }
             contest.winner_as_drawn()
         };
         // 二重線が曲がるか分かれる交点は、線を通さず、外側と内側の線をつないで描く。
         // 向きは、列の始め・終わりと行の前・後。
         let arms = |i: usize, k: usize| {
-            let j = first + k;
+            let j = boundary(k);
             let has = |e: Option<Edge>| e.is_some_and(|e| e.width > 0.0);
             [
                 i > 0 && has(grid.horizontal(j, i - 1)),
                 i < cols && has(grid.horizontal(j, i)),
-                k > 0 && has(grid.vertical_line(i, j - 1)),
-                k < count && has(grid.vertical_line(i, j)),
+                k > 0 && has(grid.vertical_line(i, rows[k - 1].bottom)),
+                k < count && has(grid.vertical_line(i, rows[k].top)),
             ]
         };
         let special = |i: usize, k: usize| -> bool {
@@ -2405,7 +2434,7 @@ impl TablePaint<'_> {
         let offset = |band: f32, width: f32| ((band - width) / 2.0).max(0.0).floor();
         // 列の並ぶ向きの線（行の境）。
         for k in 0..=count {
-            let j = first + k;
+            let j = boundary(k);
             let (block, band) = (band_at(k), band_of(k));
             if band <= 0.0 {
                 continue;
@@ -2446,8 +2475,8 @@ impl TablePaint<'_> {
             }
             walk_boundary(
                 count,
-                |k| grid.vertical_line(i, rows[k].0),
-                |k| (rows[k].1, rows[k].2),
+                |k| grid.vertical_line(i, rows[k].top),
+                |k| (rows[k].start, rows[k].end),
                 |k, at_end, e| {
                     let row = k + usize::from(at_end);
                     let at = row * (cols + 1) + i;
