@@ -11016,7 +11016,10 @@ fn chapter_segments(
                 caption_waiting: !deferred_caption.is_empty(),
             },
         );
-        prev_elem = Some(block.elem);
+        // 下の題は表の後ろに置くので、後ろの行の前にある中身に数えない。
+        if !(block.tag == "caption" && block_style.caption_side == CaptionSide::Bottom) {
+            prev_elem = Some(block.elem);
+        }
         // 表の指定が替わり、入れ子でもなければ、この行は前の行と別の表の始まり。
         let mut starts_table = row_spec.as_ref().is_some_and(|row| {
             let Some((last, last_elem)) = &last_table else {
@@ -11105,6 +11108,23 @@ fn chapter_segments(
                 (block.tag != "hr" && row_spec.is_none() && style_has_box(&own))
                     .then(|| Box::new((*own).clone()))
             });
+        // 表を囲む箱の下の題は、箱の中で表の後ろに続くので、始めの側の余白と線を持たない。
+        let bottom_caption =
+            block.tag == "caption" && block_style.caption_side == CaptionSide::Bottom;
+        let box_style = match box_style {
+            Some(mut st)
+                if bottom_caption
+                    && box_depth.is_some_and(|depth| {
+                        block_refs.iter().rposition(|e| e.tag == "table") > Some(depth)
+                    }) =>
+            {
+                let before = usize::from(vertical);
+                st.padding_sides[before] = 0.0;
+                st.border_widths[before] = 0.0;
+                Some(st)
+            }
+            other => other,
+        };
         // 箱の余白を持つ要素。`hr` の線の余白は、線の置き方が持つ。
         let boxed = box_depth.or((block.tag == "hr").then(|| box_len.saturating_sub(1)));
         let box_depth = box_depth.or((block.tag != "hr").then(|| box_len.saturating_sub(1)));

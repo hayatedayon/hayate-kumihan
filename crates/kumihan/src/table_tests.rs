@@ -1872,3 +1872,104 @@ fn joined_pages_resume_where_the_first_page_does() {
         assert_eq!(spread.resume_position(), moved.resume_position());
     }
 }
+
+/// 組版も、`rowspan="0"` は行の集まりの終わりまでを覆う。
+#[test]
+fn a_row_span_of_zero_covers_the_rest_of_its_row_group() {
+    let css = "p { margin: 0 } table { border-spacing: 0 } td { padding: 0 }";
+    let body = "<table><tbody><tr><td rowspan=\"0\">a</td><td>b</td></tr><tr><td>c</td></tr>\
+                </tbody><tbody><tr><td>d</td></tr></tbody></table>";
+    let page = page(css, body, false);
+    let x = |ch| {
+        page.items
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Glyph(g) if g.ch == ch => Some(g.x),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(x('c') > x('a') + 1.0, "{} {}", x('c'), x('a'));
+    assert!((x('d') - x('a')).abs() < 1.0, "{} {}", x('d'), x('a'));
+}
+
+/// 列の上限で折り返す表でも、結合は行の集まりの終わりで切る。
+#[test]
+fn wrapped_columns_end_row_spans_at_their_row_group() {
+    let cells: String = (0..1_000).map(|_| "<td>a</td>").collect();
+    let body = format!(
+        "<table><tbody><tr><td rowspan=\"0\">s</td>{cells}</tr></tbody>\
+         <tbody><tr><td>d</td></tr></tbody></table>"
+    );
+    let page = page(
+        "table { border-spacing: 0 } td { padding: 0 }",
+        &body,
+        false,
+    );
+    let x = |ch| {
+        page.items
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Glyph(g) if g.ch == ch => Some(g.x),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!((x('d') - x('s')).abs() < 1.0, "{} {}", x('d'), x('s'));
+}
+
+/// 内側の余白のある箱の中でも、下の題は最後の行のすぐ後に置く。
+#[test]
+fn a_bottom_caption_in_a_padded_box_follows_the_last_row() {
+    let css = "div { padding: 40px; background: #eee } p { margin: 0 } \
+               table { border-spacing: 0 } td { padding: 0 } caption { caption-side: bottom }";
+    let gap = |body: &str, vertical: bool| {
+        let page = page(css, body, vertical);
+        let y = |ch| {
+            page.items
+                .iter()
+                .find_map(|item| match item {
+                    DisplayItem::Glyph(g) if g.ch == ch => Some(if vertical { g.x } else { g.y }),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        (y('c') - y('a')).abs()
+    };
+    let table = "<table><caption>c</caption><tr><td>a</td></tr></table>";
+    for vertical in [false, true] {
+        let (boxed, bare) = (
+            gap(&format!("<div>{table}</div>"), vertical),
+            gap(table, vertical),
+        );
+        assert!((boxed - bare).abs() < 1.0, "{vertical}: {boxed} {bare}");
+    }
+}
+
+/// 外の表の升の中の余白のある箱でも、中の表の下の題は最後の行のすぐ後に置く。
+#[test]
+fn a_bottom_caption_of_a_nested_table_follows_its_last_row() {
+    let css = "div { padding: 40px; background: #eee } p { margin: 0 } \
+               table { border-spacing: 0 } td { padding: 0 } caption { caption-side: bottom }";
+    let gap = |body: &str| {
+        let page = page(css, body, false);
+        let y = |ch| {
+            page.items
+                .iter()
+                .find_map(|item| match item {
+                    DisplayItem::Glyph(g) if g.ch == ch => Some(g.y),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        y('c') - y('a')
+    };
+    let inner = "<table><caption>c</caption><tr><td>a</td></tr></table>";
+    let (boxed, bare) = (
+        gap(&format!(
+            "<table><tr><td><div>{inner}</div></td></tr></table>"
+        )),
+        gap(&format!("<table><tr><td>{inner}</td></tr></table>")),
+    );
+    assert!((boxed - bare).abs() < 1.0, "{boxed} {bare}");
+}
