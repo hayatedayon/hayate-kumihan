@@ -2,7 +2,9 @@
 
 use hayate_kumihan::ClipCoord;
 use hayate_kumihan::{BlendMode, BookBuilder, CancelToken, ClipPath, Engine, LayoutSettings};
-use hayate_kumihan::{Color, ErrorKind, FilterFn, GroupEffects, Page, Rect, RectPlacement};
+use hayate_kumihan::{
+    Color, ErrorKind, FilterFn, GroupEffects, Page, Rect, RectPlacement, Shadow, Transform,
+};
 use hayate_kumihan_render_tiny_skia::{PixelRect, RenderOptions, Rendered, Renderer};
 
 const RED: Color = Color {
@@ -253,5 +255,97 @@ fn past_the_limit_a_shaped_clip_cuts_to_the_rectangle_around_it() {
         near(at(&drawn, 50, 50), [0, 0, 255, 255]);
         near(at(&drawn, 10, 10), [255, 255, 255, 255]);
         near(at(&drawn, 50, 85), [255, 255, 255, 255]);
+    }
+}
+
+/// Layers over text and boxes, one inside another, drawn a tile at a time:
+/// every tile has the pixels of the whole page.
+#[test]
+fn tiles_of_nested_layers_have_the_pixels_of_the_whole_page() {
+    let mut engine = Engine::new();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = engine
+        .load_user_font_bytes(include_bytes!(
+            "../../kumihan/tests/fonts/HayateTestSerif.ttf"
+        ))
+        .expect("test font")
+        .families
+        .remove(0);
+    settings.page_width = 240.0;
+    settings.page_height = 240.0;
+    let body: String = [
+        "box-shadow:8px 8px 12px #000",
+        "backdrop-filter:blur(5px);margin-top:-30px",
+        "transform:rotate(12deg)",
+        "filter:drop-shadow(4px 5px 3px red)",
+        "border-radius:14px",
+    ]
+    .iter()
+    .map(|css| {
+        format!(
+            "<div style=\"margin:12px 30px;padding:6px;background:rgba(200,120,40,0.6);{css}\">\
+             <p style=\"margin:0\">本の字の行。</p></div>"
+        )
+    })
+    .collect();
+    let book = BookBuilder::new()
+        .chapter_html("chap1.xhtml", format!("<html><body>{body}</body></html>"))
+        .build()
+        .unwrap();
+    let mut session = engine.session(book).unwrap();
+    let mut page = session.layout(&settings).unwrap().pages.remove(0);
+    let count = page.items().count();
+    let outside = Rect::new(0.0, 0.0, 240.0, 240.0);
+
+    let mut outer = GroupEffects::default();
+    outer.filter.push(FilterFn::Blur(3.0));
+    outer.filter.push(FilterFn::DropShadow(Shadow {
+        dx: -7.0,
+        dy: 9.0,
+        blur: 6.0,
+        spread: 0.0,
+        color: RED,
+        inset: false,
+    }));
+    outer.clip = Some(ClipPath::Circle {
+        radius: px(130.0),
+        cx: px(120.0),
+        cy: px(120.0),
+    });
+    page.layer_for_tests(0..count, outside, None, outer)
+        .unwrap();
+    let mut inner = faded(0.8);
+    inner.filter.push(FilterFn::Blur(1.5));
+    page.layer_for_tests(
+        1..count - 1,
+        outside,
+        Some(Transform([1.0, 0.1, 0.0, 1.0, 0.0, -8.0])),
+        inner,
+    )
+    .unwrap();
+
+    for scale in [1.0f32, 1.5] {
+        let mut renderer = Renderer::new();
+        let whole = renderer.render(&page, &RenderOptions::new(scale)).unwrap();
+        assert_eq!(whole.report().effects_dropped(), 0);
+        let side = whole.pixmap().width();
+        for tile in [37, 91] {
+            for x in (0..side).step_by(tile) {
+                for y in (0..side).step_by(tile) {
+                    let (w, h) = ((side - x).min(tile as u32), (side - y).min(tile as u32));
+                    let options = RenderOptions::new(scale).with_window(PixelRect::new(x, y, w, h));
+                    let part = renderer.render(&page, &options).unwrap();
+                    for py in 0..h {
+                        for px in 0..w {
+                            assert_eq!(
+                                at(&part, px, py),
+                                at(&whole, x + px, y + py),
+                                "{scale} tile {tile} at {x},{y}: {px},{py}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

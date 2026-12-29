@@ -300,9 +300,10 @@ impl Renderer {
         }
         self.effect_pixels += plan.cost;
 
-        // The layer starts at the corner of the group on the whole page, so
+        // The pixmap starts at the corner of the group on the whole page, so
         // that the same group gives the same pixels in every window. In a
-        // window it ends where what the effects read ends.
+        // window it ends where what the effects read ends, and only that part
+        // of it is drawn and worked on.
         let area = plan.area;
         let wanted = drawn.map(|d| Area {
             x0: d.x0 + origin.0,
@@ -330,6 +331,23 @@ impl Renderer {
             self.draw_pieces(fonts, pixmap, pieces, scale, origin, nothing, around);
             return;
         };
+        // A polygon's smoothed edges and a mask image are laid from the
+        // corner of what they are applied to, so those keep the whole pixmap.
+        let cut = !matches!(
+            effects.clip,
+            Some(ClipPath::Polygon(_) | ClipPath::EvenOddPolygon(_))
+        ) && effects.mask_image.is_none();
+        let mut read = size;
+        if let (Some(w), true) = (wanted, cut) {
+            read.x0 = read.x0.max(w.x0.saturating_sub(plan.reach.0));
+            read.y0 = read.y0.max(w.y0.saturating_sub(plan.reach.1));
+        }
+        let read = Area {
+            x0: read.x0 - size.x0,
+            y0: read.y0 - size.y0,
+            x1: read.x1 - size.x0,
+            y1: read.y1 - size.y0,
+        };
         let outer = *around;
         around.depth += 1;
         around.live = around.live.saturating_add(area.pixels());
@@ -341,7 +359,7 @@ impl Renderer {
             pieces,
             scale,
             (size.x0, size.y0),
-            None,
+            wanted.map(|_| read),
             around,
         );
         around.depth = outer.depth;
@@ -353,22 +371,24 @@ impl Renderer {
         }
         self.put_layer(
             &sheet,
+            read,
             &layer,
             pixmap,
             scale,
-            (size.x0, size.y0),
+            (size.x0 + read.x0, size.y0 + read.y0),
             origin,
             drawn,
             around,
         );
     }
 
-    /// Apply the effects of `layer` to what was drawn on `sheet`, whose corner
+    /// Apply the effects of `layer` to the part `read` of `sheet`, whose corner
     /// is `at` on the page, and put it on `pixmap`, whose corner is `origin`.
     #[allow(clippy::too_many_arguments)]
     fn put_layer(
         &mut self,
         sheet: &tiny_skia::Pixmap,
+        read: Area,
         layer: &Layer<'_>,
         pixmap: &mut tiny_skia::PixmapMut<'_>,
         scale: f32,
@@ -378,8 +398,8 @@ impl Renderer {
         around: &Around,
     ) {
         let effects = layer.effects();
-        let (w, h) = (sheet.width() as usize, sheet.height() as usize);
-        let mut pixels = layer_pixels(sheet, Area::sized(0, 0, sheet.width(), sheet.height()));
+        let (w, h) = ((read.x1 - read.x0) as usize, (read.y1 - read.y0) as usize);
+        let mut pixels = layer_pixels(sheet, read);
         for filter in &effects.filter {
             if stopped(self.images.cancel.as_ref()) {
                 return;
