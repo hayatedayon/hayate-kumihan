@@ -753,21 +753,34 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                         if manifest.len() >= MAX_MANIFEST_ITEMS {
                             return Err(Error::limit_exceeded("manifest item count"));
                         }
-                        if let (Some(id), Some(href)) = (attr(&e, "id"), attr(&e, "href")) {
+                        let [id, href, media, properties, fallback, media_overlay] = attrs(
+                            &e,
+                            [
+                                "id",
+                                "href",
+                                "media-type",
+                                "properties",
+                                "fallback",
+                                "media-overlay",
+                            ],
+                        );
+                        if let (Some(id), Some(href)) = (id, href) {
                             manifest.insert(
                                 id,
                                 ManifestItem {
                                     href: decode_entities(&href),
-                                    media: attr(&e, "media-type").unwrap_or_default(),
-                                    properties: attr(&e, "properties").unwrap_or_default(),
-                                    fallback: attr(&e, "fallback"),
-                                    media_overlay: attr(&e, "media-overlay"),
+                                    media: media.unwrap_or_default(),
+                                    properties: properties.unwrap_or_default(),
+                                    fallback,
+                                    media_overlay,
                                 },
                             );
                         }
                     }
                     "itemref" => {
-                        let itemref_properties = attr(&e, "properties").unwrap_or_default();
+                        let [properties, idref, linear, id] =
+                            attrs(&e, ["properties", "idref", "linear", "id"]);
+                        let itemref_properties = properties.unwrap_or_default();
                         {
                             for prop in itemref_properties.split_whitespace() {
                                 match prop {
@@ -798,9 +811,9 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                         if spine.len() >= MAX_SPINE_ITEMS {
                             return Err(Error::limit_exceeded("spine item count"));
                         }
-                        if let Some(idref) = attr(&e, "idref") {
-                            let linear = attr(&e, "linear").as_deref() != Some("no");
-                            spine.push((idref, linear, itemref_properties, attr(&e, "id")));
+                        if let Some(idref) = idref {
+                            let linear = linear.as_deref() != Some("no");
+                            spine.push((idref, linear, itemref_properties, id));
                         }
                     }
                     "spine" => {
@@ -819,17 +832,18 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                         spine_toc = attr(&e, "toc");
                     }
                     "meta" => {
-                        match attr(&e, "name").as_deref() {
-                            Some("cover") => cover_id = xml.attr(&e, "content"),
+                        let [name, content, property, refines] =
+                            attrs(&e, ["name", "content", "property", "refines"]);
+                        match name.as_deref() {
+                            Some("cover") => cover_id = content.map(|id| xml.decoded(id)),
                             Some(name @ ("calibre:series" | "calibre:series_index")) => {
                                 let slot = if name == "calibre:series" {
                                     &mut calibre_series
                                 } else {
                                     &mut calibre_index
                                 };
-                                let mut value = xml
-                                    .attr(&e, "content")
-                                    .map(|value| value.trim().to_string())
+                                let mut value = content
+                                    .map(|value| xml.decoded(value).trim().to_string())
                                     .filter(|value| !value.is_empty());
                                 if let Some(value) = &mut value {
                                     truncate_to_char_boundary(value, MAX_METADATA_VALUE_BYTES);
@@ -838,24 +852,20 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                             }
                             _ => {}
                         }
-                        if let Some(prop) = attr(&e, "property").filter(|_| !is_empty) {
-                            let refines =
-                                attr(&e, "refines").map(|r| r.trim_start_matches('#').to_string());
+                        if let Some(prop) = property.filter(|_| !is_empty) {
+                            let refines = refines.map(|r| r.trim_start_matches('#').to_string());
                             capture = Some(("meta".to_string(), Some(prop), refines, None, None));
                             text.clear();
                         }
                     }
                     name if name.starts_with("dc:") && !is_empty => {
-                        capture = Some((
-                            name.to_string(),
-                            None,
-                            attr(&e, "id"),
-                            attr(&e, "opf:role"),
-                            xml.attr(&e, "opf:file-as").map(|mut value| {
-                                truncate_to_char_boundary(&mut value, MAX_METADATA_VALUE_BYTES);
-                                value
-                            }),
-                        ));
+                        let [id, role, file_as] = attrs(&e, ["id", "opf:role", "opf:file-as"]);
+                        let file_as = file_as.map(|value| {
+                            let mut value = xml.decoded(value);
+                            truncate_to_char_boundary(&mut value, MAX_METADATA_VALUE_BYTES);
+                            value
+                        });
+                        capture = Some((name.to_string(), None, id, role, file_as));
                         text.clear();
                     }
                     _ => {}

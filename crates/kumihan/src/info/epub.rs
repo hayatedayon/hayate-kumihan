@@ -89,11 +89,13 @@ pub(super) fn read<R: Read + Seek>(
             return None;
         }
         cover.encrypted = encrypted.contains(&cover.href);
-        let is_image = manifest
-            .values()
-            .map(|other| effective_item(&manifest, other))
-            .filter(|other| other.media.starts_with("image/"))
-            .any(|other| crate::book::resolve_href(&opf_path, &other.href) == cover.href);
+        // 中身を読まないなら、manifest が画像として載せているかは要らない。
+        let is_image = limits.max_cover_bytes > 0
+            && manifest
+                .values()
+                .map(|other| effective_item(&manifest, other))
+                .filter(|other| other.media.starts_with("image/"))
+                .any(|other| crate::book::resolve_href(&opf_path, &other.href) == cover.href);
         if is_image && !cover.encrypted {
             if let Some(bytes) = read_cover(&mut zip, &cover.href, limits) {
                 attach(&mut cover, bytes);

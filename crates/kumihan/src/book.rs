@@ -2849,13 +2849,25 @@ pub(crate) fn percent_decode(s: &str) -> String {
 cfg_xml! {
 
 pub(crate) fn attr(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
-    e.attributes().flatten().find_map(|a| {
-        if a.key.as_ref() == name {
-            Some(a.value.clone().into_owned())
-        } else {
-            None
+    let [value] = attrs(e, [name]);
+    value
+}
+
+/// `names` の属性の値を、属性の並びを 1 回だけ読んで返す。同じ名前は、先の物が効く。
+pub(crate) fn attrs<const N: usize>(
+    e: &quick_xml::events::BytesStart<'_>,
+    names: [&str; N],
+) -> [Option<String>; N] {
+    let mut values = [const { None }; N];
+    // 重複の確かめは、属性ごとに前の属性の全部と比べる。先の物を使うので要らない。
+    for a in e.attributes().with_checks(false).flatten() {
+        if let Some(at) = names.iter().position(|name| a.key.as_ref() == *name) {
+            if values[at].is_none() {
+                values[at] = Some(a.value.into_owned());
+            }
         }
-    })
+    }
+    values
 }
 }
 

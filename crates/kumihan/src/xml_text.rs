@@ -78,9 +78,17 @@ impl XmlText {
     /// 属性の値を、文字参照を解いて返す。
     pub(crate) fn attr(&mut self, element: &BytesStart<'_>, name: &str) -> Option<String> {
         let value = crate::book::attr(element, name)?;
+        Some(self.decoded(value))
+    }
+
+    /// 属性の値の文字参照を解く。
+    pub(crate) fn decoded(&mut self, value: String) -> String {
+        if !value.contains('&') {
+            return value;
+        }
         let mut out = String::with_capacity(value.len());
         self.decode(&mut out, &value, 0);
-        Some(out)
+        out
     }
 
     /// `text` の中の `&名前;` を解いて `out` に足す。
