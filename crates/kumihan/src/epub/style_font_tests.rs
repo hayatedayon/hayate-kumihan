@@ -1242,3 +1242,274 @@ fn a_font_that_cannot_be_read_at_once_is_told_too() {
         "{warnings:?}"
     );
 }
+
+/// 描いた字と、その字の本の字体の内部の家族名。本の字体でない字は、名前が空。
+fn faces_of(fonts: &[(&str, Vec<u8>)], style: &str, body: &str) -> Vec<(char, String)> {
+    let chapters = [chapter(&format!("{style}{BK}"), body)];
+    let book = Epub {
+        chapters: &chapters,
+        sheet: None,
+        fonts,
+        encryption: None,
+    }
+    .open();
+    let engine = engine();
+    let mut session = engine.session(book).unwrap();
+    let pages = session.layout(&LayoutSettings::default()).unwrap().pages;
+    let state = engine.fonts.lock();
+    pages
+        .iter()
+        .flat_map(|page| &page.items)
+        .filter_map(|item| match item {
+            DisplayItem::Glyph(g) => Some(g),
+            _ => None,
+        })
+        .map(|g| {
+            let face = state.system.db().face(g.font_id.0).unwrap();
+            let name = if crate::fonts::is_book_face(face) {
+                face.families[0].0.clone()
+            } else {
+                String::new()
+            };
+            (g.ch, name)
+        })
+        .collect()
+}
+
+/// 中身の違う、同じ字を持つ 2 つの字体。
+fn twins() -> [(&'static str, Vec<u8>); 2] {
+    let mut other = SERIF.to_vec();
+    other.extend_from_slice(&[0; 4]);
+    [("a.ttf", SERIF.to_vec()), ("b.ttf", other)]
+}
+
+#[test]
+fn each_character_takes_the_face_of_its_range() {
+    let style = format!(
+        "{}{}",
+        part("Bk", "a.ttf", "U+41"),
+        part("Bk", "b.ttf", "U+42")
+    );
+    let drawn = faces_of(&twins(), &style, "<p>ABAB</p>");
+    assert_eq!(drawn.len(), 4, "{drawn:?}");
+    assert!(drawn.iter().all(|(_, face)| !face.is_empty()), "{drawn:?}");
+    assert_eq!(drawn[0].1, drawn[2].1);
+    assert_eq!(drawn[1].1, drawn[3].1);
+    assert_ne!(drawn[0].1, drawn[1].1);
+}
+
+#[test]
+fn the_face_declared_later_takes_the_characters_two_ranges_share() {
+    let style = format!(
+        "{}{}",
+        part("Bk", "a.ttf", "U+41-42"),
+        part("Bk", "b.ttf", "U+42")
+    );
+    let drawn = faces_of(&twins(), &style, "<p>AB</p>");
+    assert!(drawn.iter().all(|(_, face)| !face.is_empty()), "{drawn:?}");
+    assert_ne!(drawn[0].1, drawn[1].1);
+}
+
+#[test]
+fn a_character_its_face_has_no_glyph_for_takes_the_next_face_of_the_family() {
+    let fonts = [("i.ttf", INDIC.to_vec()), ("s.ttf", SERIF.to_vec())];
+    let style = format!(
+        "{}{}",
+        part("Bk", "i.ttf", "U+0-10FFFF"),
+        part("Bk", "s.ttf", "U+0-10FFFF")
+    );
+    let drawn = faces_of(&fonts, &style, "<p>Aก</p>");
+    assert!(drawn.iter().all(|(_, face)| !face.is_empty()), "{drawn:?}");
+    assert_ne!(drawn[0].1, drawn[1].1);
+}
+
+#[test]
+fn a_variation_selector_or_a_joiner_outside_the_range_keeps_the_book_face() {
+    let style = part("Bk", "a.ttf", "U+41-42");
+    let fonts = twins();
+    for body in ["<p>A\u{E0100}</p>", "<p>A\u{200D}B</p>"] {
+        let drawn = faces_of(&fonts, &style, body);
+        assert!(
+            drawn.iter().all(|(_, face)| !face.is_empty()),
+            "{body:?} {drawn:?}"
+        );
+    }
+}
+
+const BOMB: &[u8] = include_bytes!("../../tests/fonts/HayateTestBomb.ttf");
+const ARABIC: &[u8] = include_bytes!("../../tests/fonts/rtl/HayateTestArabic.ttf");
+
+/// 本の字体の面の内部の名前を、描いた字の並びの順に重ねず答える。
+fn used(drawn: &[(char, String)]) -> Vec<&str> {
+    let mut used: Vec<&str> = Vec::new();
+    for (_, face) in drawn {
+        if !used.contains(&face.as_str()) {
+            used.push(face);
+        }
+    }
+    used
+}
+
+#[test]
+fn a_word_longer_than_a_part_keeps_changing_faces() {
+    let style = format!(
+        "{}{}",
+        part("Bk", "a.ttf", "U+41"),
+        part("Bk", "b.ttf", "U+42")
+    );
+    let body = format!("<p>{}</p>", "AB".repeat(1500));
+    let drawn = faces_of(&twins(), &style, &body);
+    assert_eq!(drawn.len(), 3000);
+    assert_eq!(used(&drawn).len(), 2);
+    assert!(drawn
+        .iter()
+        .enumerate()
+        .all(|(i, (_, face))| !face.is_empty() && *face == drawn[i % 2].1));
+}
+
+#[test]
+fn a_face_that_shapes_to_too_many_glyphs_gives_way_to_the_next_of_the_family() {
+    let fonts = [("s.ttf", SERIF.to_vec()), ("b.ttf", BOMB.to_vec())];
+    let style = format!(
+        "{}{}",
+        part("Bk", "s.ttf", "U+0-10FFFF"),
+        part("Bk", "b.ttf", "U+3042")
+    );
+    let drawn = faces_of(&fonts, &style, "<p>Aあ</p>");
+    assert_eq!(drawn.len(), 2, "{}", drawn.len());
+    assert!(drawn.iter().all(|(_, face)| !face.is_empty()), "{drawn:?}");
+    assert_eq!(drawn[0].1, drawn[1].1);
+}
+
+#[test]
+fn a_file_declared_with_a_range_and_without_draws_both() {
+    let style = format!(
+        "{}{}",
+        part("Bk", "a.ttf", "U+0-10FFFF"),
+        part("Bk", "a.ttf", "U+42")
+    ) + "@font-face { font-family: Whole; src: url(../fonts/a.ttf) } \
+         span { font-family: Whole }";
+    let drawn = faces_of(&twins(), &style, "<p>AB<span>AB</span></p>");
+    assert_eq!(drawn.len(), 4, "{drawn:?}");
+    assert!(drawn.iter().all(|(_, face)| !face.is_empty()), "{drawn:?}");
+}
+
+#[test]
+fn an_arabic_word_takes_the_face_of_the_range_of_each_character() {
+    let mut other = ARABIC.to_vec();
+    other.extend_from_slice(&[0; 4]);
+    let fonts = [("a.ttf", ARABIC.to_vec()), ("b.ttf", other)];
+    let style = format!(
+        "{}{}",
+        part("Bk", "a.ttf", "U+0-10FFFF"),
+        part("Bk", "b.ttf", "U+628")
+    );
+    let drawn = faces_of(&fonts, &style, "<p dir=\"rtl\">\u{633}\u{628}\u{633}</p>");
+    assert!(drawn.iter().all(|(_, face)| !face.is_empty()), "{drawn:?}");
+    assert_eq!(used(&drawn).len(), 2, "{drawn:?}");
+}
+
+#[test]
+fn digits_of_another_face_in_a_right_to_left_line_keep_their_face() {
+    let fonts = [("a.ttf", ARABIC.to_vec()), ("d.ttf", SERIF.to_vec())];
+    let style = format!(
+        "{}{}",
+        part("Bk", "a.ttf", "U+600-6FF, U+20"),
+        part("Bk", "d.ttf", "U+30-39")
+    );
+    let body = "<p dir=\"rtl\">\u{633}\u{628} 12 \u{633}\u{628}</p>";
+    let drawn = faces_of(&fonts, &style, body);
+    assert!(drawn.iter().all(|(_, face)| !face.is_empty()), "{drawn:?}");
+    let face = |wanted: char| drawn.iter().find(|(c, _)| *c == wanted).unwrap().1.clone();
+    assert_eq!(face('1'), face('2'));
+    assert_ne!(face('1'), face('\u{633}'));
+}
+
+#[test]
+fn upright_characters_of_a_vertical_line_take_the_face_of_their_range() {
+    let style = format!(
+        "html {{ writing-mode: vertical-rl }} p {{ text-orientation: upright }} {}{}",
+        part("Bk", "a.ttf", "U+41"),
+        part("Bk", "b.ttf", "U+42")
+    );
+    let drawn = faces_of(&twins(), &style, "<p>ABAB</p>");
+    assert_eq!(drawn.len(), 4, "{drawn:?}");
+    assert!(drawn.iter().all(|(_, face)| !face.is_empty()), "{drawn:?}");
+    assert_eq!(used(&drawn).len(), 2, "{drawn:?}");
+}
+
+#[test]
+fn looking_at_a_pair_of_punctuation_leaves_the_other_faces_packed() {
+    let fonts = [("s.woff", woff(SERIF, 0)), ("i.woff", woff(INDIC, 0))];
+    let style = format!(
+        "{}{}{BK}",
+        part("Bk", "s.woff", "U+0-10FFFF"),
+        part("Bk", "i.woff", "U+0E00-0E7F")
+    );
+    let book = Epub {
+        chapters: &[chapter(&style, "<p>A.) (.B \"C\",</p>")],
+        sheet: None,
+        fonts: &fonts,
+        encryption: None,
+    }
+    .open();
+    let engine = engine();
+    let mut session = engine.session(book).unwrap();
+    session.layout(&LayoutSettings::default()).unwrap();
+    assert_eq!(engine.fonts.lazy_fonts(), (1, 2));
+}
+
+/// 空白も範囲を見る。前の字の面の範囲に無い空白は、範囲に持つ同じ家族の面で組む。
+#[test]
+fn a_space_takes_the_face_whose_range_has_it() {
+    let style = format!(
+        "{}{}",
+        part("Bk", "a.ttf", "U+41"),
+        part("Bk", "b.ttf", "U+20")
+    );
+    let drawn = faces_of(&twins(), &style, "<p>A A</p>");
+    assert!(drawn.iter().all(|(_, face)| !face.is_empty()), "{drawn:?}");
+    let spaces: Vec<_> = drawn.iter().filter(|(c, _)| *c == ' ').collect();
+    assert!(
+        spaces.iter().all(|(_, face)| *face != drawn[0].1),
+        "{drawn:?}"
+    );
+}
+
+/// 同じ家族の面がほどけないときは、次の家族でなく同じ組の次の面で組み、知らせを残す。
+#[test]
+fn a_face_that_cannot_be_expanded_gives_way_to_the_next_face_of_the_family() {
+    let fonts = [("s.ttf", SERIF.to_vec()), ("bad.woff", broken_woff())];
+    let style = format!(
+        "{}{}{BK}",
+        part("Bk", "s.ttf", "U+0-10FFFF"),
+        part("Bk", "bad.woff", "U+0-FF")
+    );
+    let book = Epub {
+        chapters: &[chapter(&style, "<p>A</p>")],
+        sheet: None,
+        fonts: &fonts,
+        encryption: None,
+    }
+    .open();
+    let engine = engine();
+    let mut session = engine.session(book).unwrap();
+    let layout = session.layout(&LayoutSettings::default()).unwrap();
+    assert!(layout
+        .warnings
+        .iter()
+        .any(|w| w.kind == crate::LayoutWarningKind::ResourceFailed));
+    let glyph = layout
+        .pages
+        .iter()
+        .flat_map(|page| &page.items)
+        .find_map(|item| match item {
+            DisplayItem::Glyph(g) => Some(g),
+            _ => None,
+        })
+        .expect("a glyph");
+    assert_ne!(glyph.glyph_id, 0);
+    let state = engine.fonts.lock();
+    let face = state.system.db().face(glyph.font_id.0).unwrap();
+    assert!(crate::fonts::is_book_face(face));
+}

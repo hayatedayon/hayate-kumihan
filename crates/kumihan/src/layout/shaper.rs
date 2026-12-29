@@ -1,13 +1,13 @@
 //! 文字列を整形して、字形（`Glyph`）の列にする `Shaper`。
 
 use super::hyphenate::{Dictionaries, WordLang};
-use super::native_shaper::{RawGlyph, ShapeLevels};
+use super::native_shaper::{GroupFaces, RawGlyph, ShapeLevels};
 use super::{
     east_asian_width, narrowed_pair, resolve_font_alias_entry, resolve_transform,
     rotate_in_vertical, setting_families, tighten_yakumono, yakumono_pair, FamilyChoice, Glyph,
     GlyphDeco, GlyphMarks, Item, PaintStyle, RunStyle, SettingFamily, ShapeStyle,
 };
-use crate::chapter_fonts::FontTable;
+use crate::chapter_fonts::{FaceGroup, FontTable, GroupFace};
 use crate::css::{AdjustMetric, SizeAdjust, TextOrientation};
 use crate::display::{DisplayEffects, PaintMarks};
 use crate::fonts::cff_bound::CffMeter;
@@ -145,7 +145,9 @@ pub(super) struct Shaper<'a> {
     /// 引いた、初めて読むときにほどく面と、ほどけなかったか。
     lazy_faces: HashMap<Arc<str>, bool>,
     /// 本の面の、内部の家族名から番号を引く表。初めて要るときに 1 度だけ作る。
-    lazy_ids: Option<HashMap<String, fontdb::ID>>,
+    book_ids: Option<HashMap<String, fontdb::ID>>,
+    /// この組版で引いた組。
+    groups: Vec<Arc<GroupFaces>>,
     /// 本の字体の内部の家族名ごとの、字体が持つ太さと、可変の字体の `wght` 軸の範囲。
     book_weights: HashMap<String, Option<BookWeight>>,
     /// 整形の状態。
@@ -250,7 +252,8 @@ impl<'a> Shaper<'a> {
             has_other_fonts,
             own: FontTable::default(),
             lazy_faces: HashMap::new(),
-            lazy_ids: None,
+            book_ids: None,
+            groups: Vec::new(),
             book_weights: HashMap::new(),
             latin_setting: None,
             latin_choice: None,
@@ -1265,10 +1268,25 @@ impl Shaper<'_> {
         } else {
             self.setting_faces(style)
         };
-        let book_faces: Vec<Option<fontdb::ID>> = style
+        // 本が名指しした家族ごとの面。組は、面ごとに持つ字を引く。
+        type BookFace<'a> = (Option<&'a GroupFace>, Option<fontdb::ID>);
+        let book_faces: Vec<Vec<BookFace<'_>>> = style
             .book_faces
             .iter()
-            .map(|(family, _)| self.face_of(family, style))
+            .map(|(family, group)| match (family, group) {
+                (FamilyChoice::Book { weights, .. }, Some(group)) => group
+                    .faces
+                    .iter()
+                    .map(|face| {
+                        let family = FamilyChoice::Book {
+                            name: face.actual.as_str().into(),
+                            weights: *weights,
+                        };
+                        (Some(face), self.face_of(&family, style))
+                    })
+                    .collect(),
+                _ => vec![(None, self.face_of(family, style))],
+            })
             .collect();
         let choices: Vec<Option<usize>> = text
             .chars()
@@ -1284,18 +1302,12 @@ impl Shaper<'_> {
                 if style.book_faces.is_empty() || own_faces.iter().any(|&id| self.face_has(id, c)) {
                     return Some(0);
                 }
-                let book =
-                    style
-                        .book_faces
-                        .iter()
-                        .zip(&book_faces)
-                        .position(|((_, ranges), id)| {
-                            (ranges.is_empty()
-                                || ranges
-                                    .iter()
-                                    .any(|(lo, hi)| (*lo..=*hi).contains(&u32::from(c))))
-                                && id.is_some_and(|id| self.face_has(id, c))
-                        });
+                let book = book_faces.iter().position(|faces| {
+                    faces.iter().any(|&(group_face, id)| {
+                        group_face.is_none_or(|face| face.covers(c))
+                            && id.is_some_and(|id| self.face_has(id, c))
+                    })
+                });
                 Some(book.map_or(0, |i| i + 2))
             })
             .collect();
@@ -1315,7 +1327,9 @@ impl Shaper<'_> {
                     sub.family_rest = Vec::new();
                 }
                 book => {
-                    sub.family = style.book_faces[book - 2].0.clone();
+                    let (family, group) = &style.book_faces[book - 2];
+                    sub.family = family.clone();
+                    sub.group = group.clone();
                     sub.family_rest = Vec::new();
                 }
             }
@@ -1670,15 +1684,32 @@ impl Shaper<'_> {
 
     /// 指定の本の面がほどけないとき、その面を無い家族にした指定。CSS の次の名前で組む。
     /// ほどくのは、その家族で組むときだけ。
-    fn without_unreadable(&mut self, style: &ShapeStyle) -> Option<ShapeStyle> {
-        if !self.is_unreadable(&style.family) {
+    fn without_unreadable(&mut self, style: &ShapeStyle, text: &str) -> Option<ShapeStyle> {
+        // 組は、書かれた字を受け持つ面がどれもほどけないときだけ外す。一部がほどけない組は、整形が
+        // 次の面へ進む。先に引く面から確かめ、ほどける面があれば後ろの面は確かめない（ほどかない）。
+        let unreadable = match &style.group {
+            Some(group) => !text.chars().any(|c| {
+                group
+                    .faces
+                    .iter()
+                    .filter(|face| face.covers(c))
+                    .any(|face| {
+                        !self.is_unreadable(&FamilyChoice::Book {
+                            name: face.actual.as_str().into(),
+                            weights: (0, 0),
+                        })
+                    })
+            }),
+            None => self.is_unreadable(&style.family),
+        };
+        if !unreadable {
             return None;
         }
         self.native.note_broken_face();
         let absent = || FamilyChoice::Name("".into());
         let mut sub = style.clone();
         sub.family = absent();
-        sub.unicode_ranges = Vec::new();
+        sub.group = None;
         if self.is_unreadable(&sub.fallback_family) {
             sub.fallback_family = absent();
         }
@@ -1688,6 +1719,45 @@ impl Shaper<'_> {
             }
         }
         Some(sub)
+    }
+
+    /// 組の面の、字体の一覧の番号。組ごとに 1 度だけ引く。
+    fn group_faces(&mut self, group: &Arc<FaceGroup>) -> Arc<GroupFaces> {
+        if let Some(found) = self
+            .groups
+            .iter()
+            .find(|found| Arc::ptr_eq(&found.group, group))
+        {
+            return Arc::clone(found);
+        }
+        let db = self.fs.db();
+        let ids = self.book_ids.get_or_insert_with(|| {
+            db.faces()
+                .filter(|face| crate::fonts::is_book_face(face))
+                .flat_map(|face| {
+                    face.families
+                        .iter()
+                        .map(move |(name, _)| (name.clone(), face.id))
+                })
+                .collect()
+        });
+        let found = Arc::new(GroupFaces {
+            ids: group
+                .faces
+                .iter()
+                .map(|face| ids.get(&face.actual).copied())
+                .collect(),
+            group: Arc::clone(group),
+        });
+        self.groups.push(Arc::clone(&found));
+        found
+    }
+
+    /// `style` の組のうち、`id` の面の内部の名前。
+    fn group_face_of(&mut self, style: &ShapeStyle, id: fontdb::ID) -> Option<Arc<str>> {
+        let faces = self.group_faces(style.group.as_ref()?);
+        let at = faces.ids.iter().position(|&face| face == Some(id))?;
+        Some(faces.group.faces[at].actual.as_str().into())
     }
 
     /// 初めて読むときにほどく本の面で、ほどけないか。
@@ -1702,10 +1772,14 @@ impl Shaper<'_> {
             return broken;
         }
         let db = self.fs.db();
-        let ids = self.lazy_ids.get_or_insert_with(|| {
+        let ids = self.book_ids.get_or_insert_with(|| {
             db.faces()
-                .filter(|face| crate::fonts::is_read_late(face))
-                .map(|face| (face.post_script_name.clone(), face.id))
+                .filter(|face| crate::fonts::is_book_face(face))
+                .flat_map(|face| {
+                    face.families
+                        .iter()
+                        .map(move |(name, _)| (name.clone(), face.id))
+                })
                 .collect()
         });
         let id = ids.get(&**name).copied();
@@ -1731,72 +1805,57 @@ impl Shaper<'_> {
             return Vec::new();
         }
         // 範囲の字が 1 つも無ければ、面を引かないのでほどかない。
-        let draws_with_family = || {
-            style.unicode_ranges.is_empty()
-                || text.chars().any(|c| {
-                    let code = u32::from(c);
-                    style
-                        .unicode_ranges
-                        .iter()
-                        .any(|&(lo, hi)| (lo..=hi).contains(&code))
-                })
+        let draws_with_family = || match &style.group {
+            Some(group) => text.chars().any(|c| group.covers(c)),
+            None => true,
         };
         if self.own.has_lazy() && draws_with_family() {
-            if let Some(sub) = self.without_unreadable(style) {
+            if let Some(sub) = self.without_unreadable(style, text) {
                 return self.shape_run(text, size, vertical, &sub, base_offset);
             }
         }
         #[cfg(test)]
         SHAPE_CALLS.set(SHAPE_CALLS.get() + 1);
-        // unicode-range: runs outside the primary face's range
-        // shape with the fallback family.
-        if !style.unicode_ranges.is_empty()
-            && text.chars().any(|c| {
-                !style
-                    .unicode_ranges
-                    .iter()
-                    .any(|(lo, hi)| (*lo..=*hi).contains(&(c as u32)))
-            })
-        {
-            let covered = |c: char| {
-                style
-                    .unicode_ranges
-                    .iter()
-                    .any(|(lo, hi)| (*lo..=*hi).contains(&(c as u32)))
-            };
-            let mut out = Vec::new();
-            let mut last = None;
-            let mut run = String::new();
-            let mut run_covered = None::<bool>;
-            let mut run_offset = base_offset;
-            for (offset, c) in (base_offset..).zip(text.chars()) {
-                let cov = covered(c);
-                if run_covered.is_some_and(|rc| rc != cov) && !run.is_empty() {
-                    let mut sub = style.clone();
-                    if run_covered == Some(false) {
-                        sub.family = style.fallback_family.clone();
+        // 組のどの面の範囲にも無い字は、次の家族で組む。結合文字や異体字の選択子、空白などは、
+        // 前の字に付ける。
+        if let Some(group) = &style.group {
+            let outside = |c: char| !group.covers(c) && !follows_previous(c);
+            // 頭の字が前の字に付く種類なら、それだけは範囲で決める。
+            if text.chars().next().is_some_and(|c| !group.covers(c)) || text.chars().any(outside) {
+                let mut parts: Vec<(bool, String, usize)> = Vec::new();
+                for (offset, c) in (base_offset..).zip(text.chars()) {
+                    match parts.last_mut() {
+                        Some((covered, run, _))
+                            if follows_previous(c) || *covered == group.covers(c) =>
+                        {
+                            run.push(c)
+                        }
+                        _ => parts.push((group.covers(c), c.to_string(), offset)),
                     }
-                    sub.unicode_ranges = Vec::new();
-                    let from = out.len();
-                    out.extend(self.shape_run(&run, size, vertical, &sub, run_offset));
-                    self.tighten_parts(&mut out, from, &mut last, vertical, style);
-                    run.clear();
-                    run_offset = offset;
                 }
-                run_covered = Some(cov);
-                run.push(c);
-            }
-            if !run.is_empty() {
-                let mut sub = style.clone();
-                if run_covered == Some(false) {
-                    sub.family = style.fallback_family.clone();
+                // 全部が範囲の中（頭の空白などだけが外）なら、分けない。
+                if parts.iter().any(|(covered, ..)| !covered) {
+                    let mut out = Vec::new();
+                    let mut last = None;
+                    for (covered, run, offset) in parts {
+                        let mut sub = style.clone();
+                        if !covered {
+                            sub.family = style.fallback_family.clone();
+                            sub.group = style.fallback_group.clone();
+                            sub.fallback_group = None;
+                            // 2 番目の家族の範囲にも無い字は、代わりの字体に任せる。
+                            sub.fallback_family = FamilyChoice::Name("".into());
+                        }
+                        let from = out.len();
+                        if !covered && sub.group.is_none() {
+                            sub.fallback_family = style.fallback_family.clone();
+                        }
+                        out.extend(self.shape_run(&run, size, vertical, &sub, offset));
+                        self.tighten_parts(&mut out, from, &mut last, vertical, style);
+                    }
+                    return out;
                 }
-                sub.unicode_ranges = Vec::new();
-                let from = out.len();
-                out.extend(self.shape_run(&run, size, vertical, &sub, run_offset));
-                self.tighten_parts(&mut out, from, &mut last, vertical, style);
             }
-            return out;
         }
         // U+001C〜U+001E・U+0085・U+2028・U+2029 は、向きを決める規則で段落の区切りになる。
         // 組版では区切りでなく空白として組む（もとの組み方を変えない）。
@@ -1846,7 +1905,12 @@ impl Shaper<'_> {
                     weight = 700;
                     Some("".into())
                 } else {
-                    weight = self.book_weight(name, style.weight);
+                    // 組では、字を受け持つ面の太さを読む（頭の面が字を受け持たなければ読まない）。
+                    let used = style.group.as_deref().and_then(|group| {
+                        text.chars()
+                            .find_map(|c| group.faces.iter().find(|face| face.covers(c)))
+                    });
+                    weight = self.book_weight(used.map_or(name, |face| &face.actual), style.weight);
                     Some(name.clone())
                 }
             }
@@ -1931,7 +1995,17 @@ impl Shaper<'_> {
                 Some(mincho) if !from_body => mincho,
                 _ => self.setting_wants_mincho(),
             };
+        // 組は、引く家族が指定の頭の家族のときだけ渡す。
+        let group = style
+            .group
+            .as_ref()
+            .filter(|group| {
+                matches!(&chosen, FamilyChoice::Book { name, .. }
+                    if group.faces.first().is_some_and(|face| *face.actual == **name))
+            })
+            .map(|group| self.group_faces(group));
         let spec = super::native_shaper::Spec {
+            group: group.as_ref(),
             size,
             family,
             monospace,
@@ -2103,7 +2177,6 @@ impl Shaper<'_> {
             let mut book_style = style.clone();
             book_style.family = book;
             book_style.weight = matched;
-            book_style.unicode_ranges = Vec::new();
             // 一続きの組み直しは、圏点も付けるので、`emphasis` は元のまま。字ごとの引き直しは字だけ。
             let mut again_style = book_style.clone();
             book_style.emphasis = false;
@@ -2381,7 +2454,14 @@ impl Shaper<'_> {
             }
             let mut mark_style = style.clone();
             mark_style.emphasis = false;
-            mark_style.unicode_ranges = Vec::new();
+            // 代わりの字形は、元の字形と同じ面で引く。
+            if let Some(name) = self.group_face_of(style, g.font_id) {
+                mark_style.family = FamilyChoice::Book {
+                    name,
+                    weights: (style.weight, style.weight),
+                };
+            }
+            mark_style.group = None;
             let mut buf = [0u8; 4];
             let plain = self.cmap_glyph(g.font_id, substitute);
             let found = self

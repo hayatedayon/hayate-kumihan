@@ -193,6 +193,76 @@ impl FontOrders {
     }
 }
 
+/// 1 つの family の、太さと傾きの指定が同じ面の組。字ごとに、`unicode-range` に入る面を順に引く。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FaceGroup {
+    /// 先に引く面が先。範囲の無い面があれば、そこで終わる。
+    pub(crate) faces: Vec<GroupFace>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct GroupFace {
+    /// 面を引く内部の名前。
+    pub(crate) actual: String,
+    /// 始まりの順で、重ならない範囲。空はすべての字。
+    ranges: Box<[(u32, u32)]>,
+}
+
+impl GroupFace {
+    fn new(actual: &str, ranges: &[(u32, u32)]) -> Self {
+        let mut sorted = ranges.to_vec();
+        sorted.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(sorted.len());
+        for (lo, hi) in sorted.into_iter().filter(|(lo, hi)| lo <= hi) {
+            match merged.last_mut() {
+                Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
+                _ => merged.push((lo, hi)),
+            }
+        }
+        // どの字にも当たらない範囲は、空（すべての字）にしない。
+        if merged.is_empty() && !ranges.is_empty() {
+            merged.push((u32::MAX, u32::MAX));
+        }
+        Self {
+            actual: actual.to_string(),
+            ranges: merged.into(),
+        }
+    }
+
+    /// `c` がこの面の範囲に入るか。
+    pub(crate) fn covers(&self, c: char) -> bool {
+        let code = u32::from(c);
+        self.ranges.is_empty()
+            || self
+                .ranges
+                .get(self.ranges.partition_point(|&(_, hi)| hi < code))
+                .is_some_and(|&(lo, _)| lo <= code)
+    }
+}
+
+impl FaceGroup {
+    /// 内部の名前と範囲の組から作る。
+    #[cfg(test)]
+    pub(crate) fn of(faces: &[(&str, &[(u32, u32)])]) -> Arc<Self> {
+        Arc::new(Self {
+            faces: faces
+                .iter()
+                .map(|&(actual, ranges)| GroupFace::new(actual, ranges))
+                .collect(),
+        })
+    }
+
+    /// すべての字を持つ 1 面だけか。範囲の無い面と同じなので、組にしない。
+    fn is_whole(&self) -> bool {
+        matches!(&*self.faces, [face] if matches!(*face.ranges, [] | [(0, 0x10_FFFF..)]))
+    }
+
+    /// `c` を範囲に持つ面があるか。
+    pub(crate) fn covers(&self, c: char) -> bool {
+        self.faces.iter().any(|face| face.covers(c))
+    }
+}
+
 /// 字体の一覧と、family ごとの表。写しは同じ中身を分け合う。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FontTable(Arc<Table>);
@@ -211,6 +281,8 @@ struct Table {
     /// 本の一覧が控える、章の順ごとの一覧。古い物が先。章を組むスレッドが分け合う。章の一覧は
     /// 使わない。
     by_order: Mutex<Vec<KeptOrder>>,
+    /// 組の先頭の面の番号ごとの組。同じ指定には同じ組を返す。
+    groups: Mutex<HashMap<usize, Arc<FaceGroup>>>,
 }
 
 /// 控える章の順の数の上限。超えたら古い順の物から捨てる。一覧は順から作り直せるので、捨てても
@@ -305,6 +377,40 @@ impl FontTable {
             .into_iter()
             .flatten()
             .map(|&at| &self.0.list[at])
+    }
+
+    /// `chosen`（[`FontTable::family`] から選んだ面）を先頭にする組。範囲の無い面を選んだときは、
+    /// その面がすべての字を持つので `None`。
+    pub(crate) fn group(&self, chosen: &FontAlias) -> Option<Arc<FaceGroup>> {
+        if chosen.unicode_ranges.is_empty() {
+            return None;
+        }
+        let same = |other: &&FontAlias| {
+            other.italic == chosen.italic
+                && other.weight == chosen.weight
+                && other.weight_max == chosen.weight_max
+        };
+        let at = *self
+            .0
+            .families
+            .get(&chosen.family)?
+            .iter()
+            .find(|&&at| std::ptr::eq(&self.0.list[at], chosen))?;
+        let mut groups = self.0.groups.lock().unwrap_or_else(PoisonError::into_inner);
+        let group = groups.entry(at).or_insert_with(|| {
+            let mut faces: Vec<GroupFace> = Vec::new();
+            for other in self.family(&chosen.family).filter(same) {
+                let face = GroupFace::new(&other.actual, &other.unicode_ranges);
+                if !faces.contains(&face) {
+                    faces.push(face);
+                }
+                if other.unicode_ranges.is_empty() {
+                    break;
+                }
+            }
+            Arc::new(FaceGroup { faces })
+        });
+        (!group.is_whole()).then(|| Arc::clone(group))
     }
 
     fn contested(&self) -> bool {
