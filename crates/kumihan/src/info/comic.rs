@@ -69,7 +69,7 @@ pub(super) fn read<R: Read + Seek>(
         return Err(Error::missing("comic pages"));
     }
     let declared = comic_info.is_some();
-    let comic_info = comic_info.and_then(|name| crate::book::read_entry(&mut zip, &name).ok());
+    let comic_info = comic_info.and_then(|name| crate::book::read_xml_entry(&mut zip, &name).ok());
     // What says the direction is there but locked away.
     let direction_hidden = locked && declared && comic_info.is_none();
     let ComicFacts {

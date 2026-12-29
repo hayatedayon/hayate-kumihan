@@ -25,8 +25,10 @@ pub fn decode_text_bytes(bytes: &[u8]) -> String {
 /// XML の文書の字。BOM、BOM の無い UTF-16 の `<?`、XML 宣言の `encoding=` の順に見て、
 /// どれも無ければ UTF-8。どれでも読めない時は `None`。
 ///
-/// UTF-8 として正しく ASCII でない字がある文書は、宣言が別の符号を言っても UTF-8 と読む
-/// (ほかの符号の字の並びは、UTF-8 として正しくならない)。
+/// UTF-8 として正しく ASCII でない字がある文書は、宣言が別の符号を言っても UTF-8 と読む。
+/// ただし宣言が 2 バイトの東アジアの符号で、ASCII でない字が全部 UTF-8 の 2 バイトの形なら、
+/// 宣言の符号で読む。そのため、欧文のアクセント付きの字だけを持つ UTF-8 の文書が、東アジアの符号を
+/// 宣言していると取り違える。
 pub(crate) fn decode_xml_bytes(mut bytes: Vec<u8>) -> Option<String> {
     let utf16 = match bytes.get(..4) {
         _ if bytes.starts_with(&[0xFF, 0xFE]) => Some(encoding_rs::UTF_16LE),
@@ -43,11 +45,31 @@ pub(crate) fn decode_xml_bytes(mut bytes: Vec<u8>) -> Option<String> {
         return String::from_utf8(bytes).ok();
     }
     if let Some(encoding) = declared_encoding(&bytes) {
-        if bytes.is_ascii() || std::str::from_utf8(&bytes).is_err() {
-            return Some(encoding.decode(&bytes).0.into_owned());
+        match std::str::from_utf8(&bytes) {
+            Err(_) => return Some(encoding.decode(&bytes).0.into_owned()),
+            Ok(_) if bytes.is_ascii() => return Some(encoding.decode(&bytes).0.into_owned()),
+            Ok(text) if two_byte_east_asian(encoding) && text.chars().all(|c| c <= '\u{7ff}') => {
+                let (read, _, broken) = encoding.decode(&bytes);
+                if !broken {
+                    return Some(read.into_owned());
+                }
+            }
+            Ok(_) => {}
         }
     }
     String::from_utf8(bytes).ok()
+}
+
+fn two_byte_east_asian(encoding: &'static encoding_rs::Encoding) -> bool {
+    [
+        encoding_rs::SHIFT_JIS,
+        encoding_rs::EUC_JP,
+        encoding_rs::EUC_KR,
+        encoding_rs::GBK,
+        encoding_rs::GB18030,
+        encoding_rs::BIG5,
+    ]
+    .contains(&encoding)
 }
 
 /// XML 宣言が言う、UTF-8 と UTF-16 のほかの符号。`REPLACEMENT` は、読み方の決まっていない古い符号の

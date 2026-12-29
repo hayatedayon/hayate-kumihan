@@ -258,3 +258,60 @@ fn a_page_gives_its_chapter_and_start() {
         assert_eq!(page.start(), page.range().start());
     }
 }
+
+/// UTF-8 の 2 バイトの形にもなる 2 バイトの符号の字は、宣言の符号で読む。
+#[cfg(feature = "epub")]
+#[test]
+fn two_byte_east_asian_bytes_that_also_read_as_utf_8_follow_the_declaration() {
+    let title = |label: &str, title: &[u8]| {
+        let mut bytes =
+            format!("<?xml version='1.0' encoding='{label}'?><package><metadata><dc:title>")
+                .into_bytes();
+        bytes.extend_from_slice(title);
+        bytes.extend_from_slice(b"</dc:title></metadata></package>");
+        crate::opf_info(&bytes).unwrap().title().to_string()
+    };
+    let expected = encoding_rs::GBK.decode(b"\xc2\xa1").0;
+    assert_eq!(title("gbk", b"\xc2\xa1"), expected);
+    // 3 バイトの形の字がある UTF-8 は、宣言を直し忘れた本として UTF-8 と読む。
+    assert_eq!(title("gbk", "é題".as_bytes()), "é題");
+    // 東アジアの符号でなければ、UTF-8 のまま。
+    assert_eq!(title("windows-1252", "é".as_bytes()), "é");
+}
+
+#[cfg(feature = "epub")]
+#[test]
+fn references_in_ids_and_an_encrypted_table_in_utf_16_are_read() {
+    let long = "x".repeat(70_000);
+    let metadata = format!("<meta name=\"cover\" content=\"{long}&#65;\"/>");
+    let manifest = format!("<item id=\"{long}A\" href=\"a.png\" media-type=\"image/png\"/>");
+    let bytes = epub(&metadata, &manifest, &[("a.png", "png")]);
+    let info = open_info_reader(Cursor::new(&bytes), Format::Epub).unwrap();
+    assert_eq!(info.cover().map(|cover| cover.href()), Some("a.png"));
+
+    let encryption = "<encryption xmlns:enc=\"e\"><enc:EncryptedData>\
+        <enc:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#aes256-cbc\"/>\
+        <enc:CipherData><enc:CipherReference URI=\"c.xhtml\"/></enc:CipherData>\
+        </enc:EncryptedData></encryption>";
+    let mut utf16 = vec![0xFF, 0xFE];
+    utf16.extend(encryption.encode_utf16().flat_map(u16::to_le_bytes));
+    let container = "<container><rootfiles><rootfile full-path=\"p.opf\" \
+        media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
+    let opf = "<package version=\"3.0\"><metadata/><manifest>\
+        <item id=\"c\" href=\"c.xhtml\" media-type=\"application/xhtml+xml\"/></manifest>\
+        <spine><itemref idref=\"c\"/></spine></package>";
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, bytes) in [
+        ("META-INF/container.xml", container.as_bytes()),
+        ("p.opf", opf.as_bytes()),
+        ("META-INF/encryption.xml", &utf16),
+        ("c.xhtml", b"<html><body><p>text</p></body></html>"),
+    ] {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    let bytes = zip.finish().unwrap().into_inner();
+    let info = open_info_reader(Cursor::new(&bytes), Format::Epub).unwrap();
+    assert_eq!(info.protection(), crate::info::Protection::Drm);
+}

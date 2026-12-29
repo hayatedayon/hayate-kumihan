@@ -132,10 +132,19 @@ fn shows_a_letter(event: &quick_xml::events::Event<'_>) -> bool {
     match event {
         Event::Text(text) => !text.chars().all(invisible),
         Event::CData(data) => !data.chars().all(invisible),
-        Event::GeneralRef(name) => !crate::xml_text::XmlText::default()
-            .decoded(format!("&{};", &**name))
-            .chars()
-            .all(invisible),
+        // `nbsp` と数値の参照は、字の並びを作らずに答える。
+        Event::GeneralRef(name) => match &**name {
+            "nbsp" => false,
+            name => match name.strip_prefix('#') {
+                Some(number) => {
+                    crate::xml_text::character_reference(number).is_none_or(|c| !invisible(c))
+                }
+                None => !crate::xml_text::XmlText::default()
+                    .decoded(format!("&{name};"))
+                    .chars()
+                    .all(invisible),
+            },
+        },
         _ => false,
     }
 }
@@ -399,7 +408,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         unique_id,
         overlay_durations,
     } = parse_package(&opf)?;
-    let encryption = read_entry(&mut zip, "META-INF/encryption.xml").ok();
+    let encryption = read_xml_entry(&mut zip, "META-INF/encryption.xml").ok();
     let encrypted = encryption
         .as_deref()
         .map(|xml| encrypted_paths(xml, &opf_path))
@@ -760,7 +769,7 @@ pub(crate) fn fill_identifier<R: Read + Seek>(
     if metadata.identifier.is_some() {
         return;
     }
-    let Ok(xml) = read_entry(zip, "META-INF/metadata.xml") else {
+    let Ok(xml) = read_xml_entry(zip, "META-INF/metadata.xml") else {
         return;
     };
     let mut reader = quick_xml::Reader::from_str(&xml);
@@ -1106,7 +1115,7 @@ fn load_media_overlays<R: Read + Seek>(
         };
         let smil_item = effective_item(manifest, smil_item);
         let smil_href = resolve(opf_path, &smil_item.href);
-        let Ok(smil) = read_entry(zip, &smil_href) else {
+        let Ok(smil) = read_xml_entry(zip, &smil_href) else {
             warnings.push(
                 unread_kind(zip, &smil_href, MAX_ENTRY_BYTES),
                 Some(&smil_href),

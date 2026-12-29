@@ -771,13 +771,13 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                         );
                         if let (Some(id), Some(href)) = (id, href) {
                             manifest.insert(
-                                id,
+                                xml.decoded_whole(id),
                                 ManifestItem {
                                     href: decode_entities(&href),
                                     media: media.unwrap_or_default(),
                                     properties: properties.unwrap_or_default(),
-                                    fallback,
-                                    media_overlay,
+                                    fallback: fallback.map(|id| xml.decoded_whole(id)),
+                                    media_overlay: media_overlay.map(|id| xml.decoded_whole(id)),
                                 },
                             );
                         }
@@ -816,7 +816,7 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                         if spine.len() >= MAX_SPINE_ITEMS {
                             return Err(Error::limit_exceeded("spine item count"));
                         }
-                        if let Some(idref) = idref {
+                        if let Some(idref) = idref.map(|idref| xml.decoded_whole(idref)) {
                             let linear = linear.as_deref() != Some("no");
                             spine.push((idref, linear, itemref_properties, id));
                         }
@@ -840,7 +840,7 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                         let [name, content, property, refines] =
                             attrs(&e, ["name", "content", "property", "refines"]);
                         match name.as_deref() {
-                            Some("cover") => cover_id = content.map(|id| xml.decoded(id)),
+                            Some("cover") => cover_id = content.map(|id| xml.decoded_whole(id)),
                             Some(name @ ("calibre:series" | "calibre:series_index")) => {
                                 let slot = if name == "calibre:series" {
                                     &mut calibre_series

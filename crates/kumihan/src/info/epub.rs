@@ -63,7 +63,7 @@ pub(super) fn read<R: Read + Seek>(
     if chapters.len() > MAX_CHAPTERS {
         return Err(Error::limit_exceeded("chapter count"));
     }
-    let encrypted = crate::book::read_entry(&mut zip, "META-INF/encryption.xml")
+    let encrypted = crate::book::read_xml_entry(&mut zip, "META-INF/encryption.xml")
         .map(|xml| encrypted_paths(&xml, &opf_path))
         .unwrap_or_default();
     let protection = protection_of(

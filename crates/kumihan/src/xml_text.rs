@@ -28,6 +28,24 @@ pub(crate) struct XmlText {
     name_steps: usize,
 }
 
+/// `&#…;` の `#` より後ろが指す字。数でないか、字の無い番号は `None`。
+/// タブ・改行・復帰のほかの制御の字は、置き換えの字にする。
+pub(crate) fn character_reference(number: &str) -> Option<char> {
+    let (digits, radix) = match number.strip_prefix(['x', 'X']) {
+        Some(hex) => (hex, 16),
+        None => (number, 10),
+    };
+    // 符号を付けた形は数として読まない。
+    let code = digits
+        .chars()
+        .all(|c| c.is_digit(radix))
+        .then(|| u32::from_str_radix(digits, radix).ok())
+        .flatten();
+    let found = code.and_then(char::from_u32)?;
+    let control = found.is_control() && !matches!(found, '\t' | '\n' | '\r');
+    Some(if control { '\u{fffd}' } else { found })
+}
+
 impl XmlText {
     /// 値を `limit` byte に切る使い手の物。それより長い字は、切る位置が変わらない分だけ持つ。
     pub(crate) fn capped(limit: usize) -> Self {
@@ -81,6 +99,14 @@ impl XmlText {
         Some(self.decoded(value))
     }
 
+    /// [`decoded`](Self::decoded) を、値の長さの上限を掛けずに。id のように、切ると別の物になる値に使う。
+    pub(crate) fn decoded_whole(&mut self, value: String) -> String {
+        let limit = self.limit.take();
+        let out = self.decoded(value);
+        self.limit = limit;
+        out
+    }
+
     /// 属性の値の文字参照を解く。
     pub(crate) fn decoded(&mut self, value: String) -> String {
         if !value.contains('&') {
@@ -116,20 +142,8 @@ impl XmlText {
     /// `&name;` の指す字を `out` に足す。解けない名前は、書いてあるとおりに残す。
     fn reference(&mut self, out: &mut String, name: &str, depth: u32) {
         if let Some(number) = name.strip_prefix('#') {
-            let (digits, radix) = match number.strip_prefix(['x', 'X']) {
-                Some(hex) => (hex, 16),
-                None => (number, 10),
-            };
-            // 符号を付けた形は数として読まない。
-            let code = digits
-                .chars()
-                .all(|c| c.is_digit(radix))
-                .then(|| u32::from_str_radix(digits, radix).ok())
-                .flatten();
-            if let Some(found) = code.and_then(char::from_u32) {
-                // タブ・改行・復帰のほかの制御の字は、置き換えの字にする。
-                let control = found.is_control() && !matches!(found, '\t' | '\n' | '\r');
-                out.push(if control { '\u{fffd}' } else { found });
+            if let Some(found) = character_reference(number) {
+                out.push(found);
                 return;
             }
         } else if let Some(found) = quick_xml::escape::resolve_xml_entity(name) {

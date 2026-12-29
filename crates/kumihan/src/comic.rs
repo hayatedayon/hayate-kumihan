@@ -415,7 +415,7 @@ pub(crate) fn open_cbz_reader<R: std::io::Read + std::io::Seek>(
         }
     }
     let comic_info = comic_info.and_then(|name| {
-        let info = read_entry(&mut zip, &name).ok();
+        let info = read_xml_entry(&mut zip, &name).ok();
         if info.is_none() {
             warnings.push(unread_kind(&mut zip, &name, MAX_ENTRY_BYTES), Some(&name));
         }
