@@ -2507,7 +2507,7 @@ impl Shaper<'_> {
             g.flags.set_centred_across(true);
         } else if !vertical {
             // 欧文用に替わった字形なら、字体の字の縦用の字形を使う。
-            match plain.and_then(|plain| forms.by_source.get(&plain).copied()) {
+            match plain.and_then(|plain| forms.substitute(plain)) {
                 Some(found) => {
                     g.glyph_id = found;
                     if let Some(advance) = crate::fonts::advance_of(self.fs, g.font_id, found) {

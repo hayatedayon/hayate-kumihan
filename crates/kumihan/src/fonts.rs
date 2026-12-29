@@ -7,7 +7,7 @@
 //! [`Fonts::glyph_image`].
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
@@ -931,11 +931,11 @@ pub(crate) fn weight_axis_of(system: &mut FontSystem, id: fontdb::ID) -> Option<
 /// 面の `vert`・`vrt2` の単独の置き換え。縦用の字形かどうかを、選ばれた字形で見るのに使う。
 #[derive(Debug, Default)]
 pub(crate) struct VerticalForms {
-    /// 置き換えた先の字形。
-    pub(crate) results: HashSet<u16>,
-    /// 置き換える前の字形から、先の字形。言語を指定しないときの置き換えだけを持つ（中国語や
-    /// 韓国語の字形を、引き直しに使わない）。
-    pub(crate) by_source: HashMap<u16, u16>,
+    /// 置き換えた先の字形。小さい順で、重なりは無い。
+    results: Vec<u16>,
+    /// 置き換える前の字形と、先の字形。前の字形の小さい順で、重なりは無い。言語を指定しない
+    /// ときの置き換えだけを持つ（中国語や韓国語の字形を、引き直しに使わない）。
+    by_source: Vec<(u16, u16)>,
     /// 1 対 1 でない `vert`・`vrt2`（文脈つきなど）か、GSUB の代わりの `morx` を持つ。
     contextual: bool,
 }
@@ -945,10 +945,83 @@ impl VerticalForms {
     /// 縦用の字形を出し得る面では、cmap の字形と違い、その字に 1 対 1 の縦用が無いときも縦用と
     /// みなす（欧文用に替わった字形を立てることがあるが、縦用の字形をもう一度回さない側を取る）。
     pub(crate) fn is_vertical(&self, glyph: u16, plain: Option<u16>) -> bool {
-        self.results.contains(&glyph)
+        self.results.binary_search(&glyph).is_ok()
             || (self.contextual
                 && plain != Some(glyph)
-                && plain.is_none_or(|plain| !self.by_source.contains_key(&plain)))
+                && plain.is_none_or(|plain| self.substitute(plain).is_none()))
+    }
+
+    /// `glyph` の縦用の字形。
+    pub(crate) fn substitute(&self, glyph: u16) -> Option<u16> {
+        let at = self
+            .by_source
+            .binary_search_by_key(&glyph, |&(from, _)| from)
+            .ok()?;
+        Some(self.by_source[at].1)
+    }
+}
+
+/// `u16` の値の集まり。大きさが決まっているので、同じ所を何度も指す表を読んでも増えない。
+struct U16Set([u64; 1024]);
+
+impl U16Set {
+    fn new() -> Self {
+        Self([0; 1024])
+    }
+
+    /// 足す。まだ無かったら `true`。
+    fn insert(&mut self, value: u16) -> bool {
+        let word = &mut self.0[usize::from(value / 64)];
+        let bit = 1 << (value % 64);
+        let added = *word & bit == 0;
+        *word |= bit;
+        added
+    }
+
+    fn contains(&self, value: u16) -> bool {
+        self.0[usize::from(value / 64)] & (1 << (value % 64)) != 0
+    }
+
+    /// 持つ値を、小さい順に並べる。
+    fn to_sorted(&self) -> Vec<u16> {
+        let len = self.0.iter().map(|word| word.count_ones() as usize).sum();
+        let mut out = Vec::with_capacity(len);
+        for (at, &word) in (0u16..).zip(&self.0) {
+            let mut rest = word;
+            while rest != 0 {
+                out.push(at * 64 + rest.trailing_zeros() as u16);
+                rest &= rest - 1;
+            }
+        }
+        out
+    }
+}
+
+/// 読んでいる途中の [`VerticalForms`]。
+struct FormsReader {
+    results: U16Set,
+    sources: U16Set,
+    by_source: Vec<(u16, u16)>,
+    contextual: bool,
+}
+
+impl FormsReader {
+    /// 置き換えを 1 つ足す。同じ字形の置き換えは、先に読んだ物を使う。
+    fn add(&mut self, from: u16, to: u16, default: bool) {
+        self.results.insert(to);
+        if default && self.sources.insert(from) {
+            self.by_source.push((from, to));
+        }
+    }
+
+    fn finish(mut self) -> VerticalForms {
+        self.by_source.sort_unstable_by_key(|&(from, _)| from);
+        self.by_source.shrink_to_fit();
+        VerticalForms {
+            results: self.results.to_sorted(),
+            by_source: self.by_source,
+            contextual: self.contextual,
+        }
     }
 }
 
@@ -956,14 +1029,20 @@ impl VerticalForms {
 const VERTICAL_FORMS_BUDGET: usize = 1 << 20;
 
 pub(crate) fn vertical_forms_of(system: &mut FontSystem, id: fontdb::ID) -> VerticalForms {
-    let mut forms = VerticalForms::default();
+    let mut forms = FormsReader {
+        results: U16Set::new(),
+        sources: U16Set::new(),
+        by_source: Vec::new(),
+        contextual: false,
+    };
+    // 途中で読むのをやめても、そこまでに読んだ分は使う。
     if let Some((font, index)) = loaded_face(system, id) {
         read_vertical_forms(font.data(), index, &mut forms);
     }
-    forms
+    forms.finish()
 }
 
-fn read_vertical_forms(data: &[u8], index: u32, forms: &mut VerticalForms) -> Option<()> {
+fn read_vertical_forms(data: &[u8], index: u32, forms: &mut FormsReader) -> Option<()> {
     use skrifa::raw::tables::gsub::{SingleSubst, SubstitutionSubtables};
     use skrifa::raw::{FontRef, TableProvider};
 
@@ -979,7 +1058,7 @@ fn read_vertical_forms(data: &[u8], index: u32, forms: &mut VerticalForms) -> Op
     let lookups = gsub.lookup_list().ok()?.lookups();
     let mut budget = VERTICAL_FORMS_BUDGET;
     // 文字体系の既定の言語が使う機能。
-    let mut defaults = HashSet::new();
+    let mut defaults = U16Set::new();
     let scripts = gsub.script_list().ok()?;
     for record in scripts.script_records() {
         budget = budget.checked_sub(1)?;
@@ -991,12 +1070,12 @@ fn read_vertical_forms(data: &[u8], index: u32, forms: &mut VerticalForms) -> Op
         };
         for feature in language.feature_indices() {
             budget = budget.checked_sub(1)?;
-            defaults.insert(usize::from(feature.get()));
+            defaults.insert(feature.get());
         }
     }
     // 参照の番号と、既定の言語の機能が使うか。
     let mut wanted = BTreeMap::new();
-    for (at, record) in features.feature_records().iter().enumerate() {
+    for (at, record) in (0u16..).zip(features.feature_records()) {
         budget = budget.checked_sub(1)?;
         if !matches!(&record.feature_tag().to_be_bytes(), b"vert" | b"vrt2") {
             continue;
@@ -1006,7 +1085,7 @@ fn read_vertical_forms(data: &[u8], index: u32, forms: &mut VerticalForms) -> Op
         };
         for lookup in feature.lookup_list_indices() {
             budget = budget.checked_sub(1)?;
-            *wanted.entry(usize::from(lookup.get())).or_insert(false) |= defaults.contains(&at);
+            *wanted.entry(usize::from(lookup.get())).or_insert(false) |= defaults.contains(at);
         }
     }
     // GSUB に縦の置き換えが無い面は、`morx` が縦用の字形を出し得る。
@@ -1029,10 +1108,7 @@ fn read_vertical_forms(data: &[u8], index: u32, forms: &mut VerticalForms) -> Op
                         budget = budget.checked_sub(1)?;
                         let from = from.to_u16();
                         let to = from.wrapping_add_signed(delta);
-                        forms.results.insert(to);
-                        if default {
-                            forms.by_source.entry(from).or_insert(to);
-                        }
+                        forms.add(from, to, default);
                     }
                 }
                 Ok(SingleSubst::Format2(table)) => {
@@ -1040,10 +1116,7 @@ fn read_vertical_forms(data: &[u8], index: u32, forms: &mut VerticalForms) -> Op
                     for (from, to) in table.coverage().ok()?.iter().zip(substitutes) {
                         budget = budget.checked_sub(1)?;
                         let to = to.get().to_u16();
-                        forms.results.insert(to);
-                        if default {
-                            forms.by_source.entry(from.to_u16()).or_insert(to);
-                        }
+                        forms.add(from.to_u16(), to, default);
                     }
                 }
                 Err(_) => {}
@@ -5074,5 +5147,25 @@ mod tests {
             environment_key_of(&system, &HashMap::new(), &Dictionaries::default()),
             before
         );
+    }
+
+    #[test]
+    fn a_vertical_form_read_first_wins_and_the_lists_are_sorted() {
+        let mut reader = FormsReader {
+            results: U16Set::new(),
+            sources: U16Set::new(),
+            by_source: Vec::new(),
+            contextual: false,
+        };
+        reader.add(u16::MAX, 3, true);
+        reader.add(64, u16::MAX, true);
+        reader.add(64, 7, true);
+        reader.add(5, 3, false);
+        let forms = reader.finish();
+        assert_eq!(forms.results, [3, 7, u16::MAX]);
+        assert_eq!(forms.substitute(64), Some(u16::MAX));
+        assert_eq!(forms.substitute(u16::MAX), Some(3));
+        assert_eq!(forms.substitute(5), None);
+        assert!(forms.is_vertical(7, None) && !forms.is_vertical(5, None));
     }
 }
