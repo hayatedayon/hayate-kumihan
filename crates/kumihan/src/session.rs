@@ -2744,6 +2744,7 @@ pub(crate) fn register_book_fonts(
     let mut expanded = 0usize;
     let mut fits: HashMap<FontKey, bool> = HashMap::new();
     let mut reads = book::ReadNotes::default();
+    let mut broken = false;
     if book.font_hrefs().next().is_none() {
         return Ok(BookAliases {
             aliases,
@@ -2769,6 +2770,7 @@ pub(crate) fn register_book_fonts(
         for face in &faces {
             // `src` は書かれた順に試し、読めない物と無い物は次へ進む。
             let mut registered = None;
+            let mut failed = false;
             for src in std::iter::once(&face.src).chain(&face.other_srcs) {
                 // 読み込みで名前に置き換えた `data:` の字体は、名前で本の字体を引く。
                 let path = if crate::data_url::is_name(src) {
@@ -2786,6 +2788,7 @@ pub(crate) fn register_book_fonts(
                 };
                 let key = *keys.entry(path).or_insert_with_key(|_| font_key(&bytes));
                 if unreadable.contains(&key) {
+                    failed = true;
                     continue;
                 }
                 let fit = *fits.entry(key).or_insert_with(|| {
@@ -2817,11 +2820,14 @@ pub(crate) fn register_book_fonts(
                         break;
                     }
                     None => {
+                        failed = true;
                         unreadable.insert(key);
                     }
                 }
             }
             let Some(font) = registered else {
+                // どの `src` でも面ができず、読めない字体があった宣言は、知らせる。
+                broken |= failed;
                 continue;
             };
             // Descriptors win over the file's own metadata:
@@ -2878,7 +2884,7 @@ pub(crate) fn register_book_fonts(
     crate::chapter_fonts::put_later_first(&mut aliases, &book.font_orders.book);
     Ok(BookAliases {
         aliases,
-        broken: reads.broken,
+        broken: broken || reads.broken,
         cut,
         over,
     })

@@ -136,7 +136,13 @@ struct MatchKey {
 
 impl MatchKey {
     fn new(request: &Request<'_>, face: &FaceInfo, db: &Database, axes: &mut AxisCache) -> Self {
-        let weight_diff = request.weight.0.abs_diff(face.weight.0);
+        // 後でほどく本の面は、データベースの太さが宣言の値で、求める太さは字体の値から決める。
+        // 内部の名前の面は 1 つなので、太さで外さない。
+        let weight_diff = if crate::fonts::is_read_late(face) {
+            0
+        } else {
+            request.weight.0.abs_diff(face.weight.0)
+        };
         let style_diff = match (request.style, face.style) {
             (Style::Normal, Style::Normal)
             | (Style::Italic, Style::Italic)

@@ -1944,16 +1944,20 @@ impl Typesetter<'_, '_> {
     }
 
     /// `face` の字形が、`plain` と同じ家族の本物の斜体・太字か（傾けただけの合成は含まない）。
-    fn is_real_face(&self, plain: &[Glyph], face: &[Glyph], italic: bool, bold: bool) -> bool {
+    fn is_real_face(&mut self, plain: &[Glyph], face: &[Glyph], italic: bool, bold: bool) -> bool {
+        let traits: Vec<_> = face
+            .iter()
+            .map(|g| self.shaper.fs.traits(g.font_id))
+            .collect();
         let db = self.shaper.fs.db();
         let family = |id| db.face(id).and_then(|f| f.families.first().map(|n| &n.0));
-        face.iter().all(|g| {
-            let Some(info) = db.face(g.font_id) else {
+        face.iter().zip(traits).all(|(g, traits)| {
+            let Some((weight, slanted)) = traits else {
                 return false;
             };
             plain.iter().any(|p| family(p.font_id) == family(g.font_id))
-                && (!italic || info.style != fontdb::Style::Normal)
-                && (!bold || info.weight.0 >= 600)
+                && (!italic || slanted)
+                && (!bold || weight >= 600)
         })
     }
 

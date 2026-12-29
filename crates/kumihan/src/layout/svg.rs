@@ -1726,7 +1726,11 @@ pub(super) fn build_svg_font_db(
                 index: face.index,
                 families: vec![(name.clone(), fontdb::Language::English_UnitedStates)],
                 post_script_name: face.post_script_name.clone(),
-                style: fontdb::Style::Normal,
+                style: match face.style {
+                    ::fontdb::Style::Normal => fontdb::Style::Normal,
+                    ::fontdb::Style::Italic => fontdb::Style::Italic,
+                    ::fontdb::Style::Oblique => fontdb::Style::Oblique,
+                },
                 weight: fontdb::Weight(face.weight.0),
                 stretch: fontdb::Stretch::Normal,
                 monospaced: false,

@@ -35,6 +35,13 @@ pub(crate) struct Font {
     index: u32,
     /// 可変の字体の `wght` 軸の範囲（軸が無ければ `None`）。
     weight_axis: Option<(f32, f32)>,
+    /// 初めて読むときにほどく本の面の、字体が持つ太さと傾き（[`FontSystem::traits`]）。
+    traits: Option<(u16, bool)>,
+}
+
+/// 太さと、傾いた面か。
+fn traits_of(info: &fontdb::FaceInfo) -> (u16, bool) {
+    (info.weight.0, info.style != fontdb::Style::Normal)
 }
 
 impl Font {
@@ -276,6 +283,7 @@ impl FontSystem {
             return found.clone();
         }
         let index = info.index;
+        let read_late = crate::fonts::is_read_late(info);
         let data: Option<FontBytes> = match &info.source {
             Source::Binary(data) => Some(Arc::clone(data)),
             Source::SharedFile(_, data) => Some(Arc::clone(data)),
@@ -290,10 +298,19 @@ impl FontSystem {
                 .iter()
                 .find(|axis| axis.tag() == skrifa::raw::types::Tag::new(b"wght"))
                 .map(|axis| (axis.min_value(), axis.max_value()));
+            // すぐほどく面と同じ読み方で、太さと傾きを読む。
+            let traits = read_late
+                .then(|| {
+                    let mut scratch = Database::new();
+                    let ids = scratch.load_font_source(Source::Binary(Arc::clone(&data)));
+                    scratch.face(*ids.first()?).map(traits_of)
+                })
+                .flatten();
             Some(Arc::new(Font {
                 data,
                 index,
                 weight_axis,
+                traits,
             }))
         });
         self.fonts.insert(id, font.clone());
@@ -302,6 +319,16 @@ impl FontSystem {
 }
 
 impl FontSystem {
+    /// 面の太さと、傾いた面か。字体の中身が持つ値で、宣言の値ではない。初めて読むときにほどく面は、
+    /// ここでほどく。読めない面は `None`。
+    pub(crate) fn traits(&mut self, id: ID) -> Option<(u16, bool)> {
+        let info = self.db.face(id)?;
+        if !crate::fonts::is_read_late(info) {
+            return Some(traits_of(info));
+        }
+        self.get_font(id)?.traits
+    }
+
     /// 整形に使う面。読み込めない面は `None`（候補から飛ばす）。読み込んだ面は覚える。
     pub(crate) fn face(&mut self, id: ID, weight: u16) -> Option<Arc<Face>> {
         let font = self.get_font(id)?;
@@ -325,10 +352,7 @@ impl FontSystem {
             // 持ち出された面（`Arc`）はそのまま使える。数が増え続けないように、覚えを捨てる。
             self.faces.clear();
         }
-        let italic_or_oblique = {
-            let info = self.db.face(id)?;
-            info.style == fontdb::Style::Italic || info.style == fontdb::Style::Oblique
-        };
+        let italic_or_oblique = self.traits(id)?.1;
         let face = harfrust::Font::new(font.shared(), font.index()).map(|font| {
             let font = font
                 .instance_builder()

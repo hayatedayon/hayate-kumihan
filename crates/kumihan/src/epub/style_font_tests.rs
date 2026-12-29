@@ -988,6 +988,40 @@ fn a_face_that_cannot_be_expanded_is_skipped_and_told_in_every_chapter_that_uses
     }
     let found = drawn(&engine, book());
     assert_eq!(found[..2], [row(0, 'A', S), row(1, 'A', S)]);
+    // ページ割りの控えを戻しただけでは何も引かず、知らせは組んだ章に出る。
+    let cache = crate::cache::PaginationCache::from_pages(
+        &book(),
+        &settings,
+        all.layout_environment_key(),
+        &all.pages,
+    );
+    let restored = crate::cache::PaginationCache::from_text(&cache.to_text()).unwrap();
+    let engine = self::engine();
+    let mut session = engine.session(book()).unwrap();
+    restored
+        .check(&book(), &settings, session.layout_environment_key())
+        .unwrap();
+    assert_eq!(engine.fonts.lazy_fonts(), (0, 1));
+    let laid = session.layout_chapter(1, &settings).unwrap();
+    assert_eq!(told(&laid.warnings), [Some(1)]);
+}
+
+#[test]
+fn a_bold_request_leaves_a_face_outside_its_range_packed() {
+    let fonts = [("s.woff", woff(SERIF, 0))];
+    let style = format!("{}{BK}", part("Bk", "s.woff", "U+4E00-9FFF"));
+    let chapters = [chapter(&style, "<p><b>A</b></p>")];
+    let book = Epub {
+        chapters: &chapters,
+        sheet: None,
+        fonts: &fonts,
+        encryption: None,
+    }
+    .open();
+    let engine = engine();
+    let mut session = engine.session(book).unwrap();
+    session.layout(&LayoutSettings::default()).unwrap();
+    assert_eq!(engine.fonts.lazy_fonts(), (0, 1));
 }
 
 #[test]
@@ -1047,4 +1081,111 @@ fn faces_an_svg_does_not_use_stay_packed() {
         .iter()
         .any(|item| matches!(item, crate::DisplayItem::Image(_)))));
     assert_eq!(engine.fonts.lazy_fonts(), (1, 2));
+}
+
+/// `SERIF` の写しで、字体が名乗る太さと傾きだけを替えた物。
+fn serif_named_as(weight: u16, italic: bool) -> Vec<u8> {
+    let mut font = SERIF.to_vec();
+    let tables = usize::from(u16::from_be_bytes([font[4], font[5]]));
+    let os2 = (0..tables)
+        .map(|i| 12 + 16 * i)
+        .find(|&at| &font[at..at + 4] == b"OS/2")
+        .map(|at| u32::from_be_bytes(font[at + 8..at + 12].try_into().unwrap()) as usize)
+        .unwrap();
+    font[os2 + 4..os2 + 6].copy_from_slice(&weight.to_be_bytes());
+    // fsSelection の ITALIC（1）と REGULAR（64）。
+    let selection: u16 = if italic { 1 } else { 64 };
+    font[os2 + 62..os2 + 64].copy_from_slice(&selection.to_be_bytes());
+    font
+}
+
+/// 字ごとの、傾けて見せるかと太さと、公開の口が答える太さと傾き。
+fn traits_of(engine: &Engine, style: &str, body: &str) -> Vec<(bool, u16, u16, bool)> {
+    let fonts = [("a.woff", woff(&serif_named_as(500, true), 0))];
+    let chapters = [chapter(&format!("{style}{BK}"), body)];
+    let book = Epub {
+        chapters: &chapters,
+        sheet: None,
+        fonts: &fonts,
+        encryption: None,
+    }
+    .open();
+    let mut session = engine.session(book).unwrap();
+    let pages = session.layout(&LayoutSettings::default()).unwrap().pages;
+    pages
+        .iter()
+        .flat_map(|page| &page.items)
+        .filter_map(|item| match item {
+            DisplayItem::Glyph(g) => Some(g),
+            _ => None,
+        })
+        .map(|g| {
+            let info = engine.fonts.face_info(g.font_id).unwrap();
+            (
+                g.flags().contains(crate::fonts::GlyphFlags::FAKE_ITALIC),
+                g.weight.0,
+                info.weight().0,
+                info.is_italic(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_face_read_late_is_drawn_with_the_traits_of_its_file() {
+    // 宣言は立体の 400、字体は斜体の 500。範囲のある面は後でほどき、無い面は開くときにほどく。
+    let late = part("Bk", "a.woff", "U+0-10FFFF");
+    let early = face("Early", "../fonts/a.woff");
+    let body = "<p><em>A</em></p>";
+    let want = traits_of(&engine(), &early.replace("Early", "Bk"), body);
+    assert_eq!(want, [(false, 500, 500, true)]);
+    for style in [
+        late.clone(),
+        format!("{late}{early}"),
+        format!("{early}{late}"),
+    ] {
+        assert_eq!(traits_of(&engine(), &style, body), want, "{style}");
+    }
+    // 同じエンジンで、先にすぐほどく形の本を開いても、後でほどく形の本を開いても同じ。
+    for first in [&early.replace("Early", "Bk"), &late] {
+        let engine = engine();
+        let fonts = [("a.woff", woff(&serif_named_as(500, true), 0))];
+        let chapters = [chapter(&format!("{first}{BK}"), body)];
+        let _held = engine
+            .session(
+                Epub {
+                    chapters: &chapters,
+                    sheet: None,
+                    fonts: &fonts,
+                    encryption: None,
+                }
+                .open(),
+            )
+            .unwrap();
+        assert_eq!(traits_of(&engine, &late, body), want, "{first}");
+    }
+}
+
+#[test]
+fn a_font_that_cannot_be_read_at_once_is_told_too() {
+    let fonts = [("x.woff", broken_woff())];
+    let chapters = [chapter(
+        &format!("{}{BK}", face("Bk", "../fonts/x.woff")),
+        "<p>A</p>",
+    )];
+    let book = Epub {
+        chapters: &chapters,
+        sheet: None,
+        fonts: &fonts,
+        encryption: None,
+    }
+    .open();
+    let mut session = engine().session(book).unwrap();
+    let warnings = session.layout(&LayoutSettings::default()).unwrap().warnings;
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.kind == crate::LayoutWarningKind::ResourceFailed),
+        "{warnings:?}"
+    );
 }

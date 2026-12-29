@@ -273,8 +273,10 @@ impl FontTable {
         make: impl FnOnce() -> Option<FontTable>,
     ) -> Option<FontTable> {
         let mut kept = self.by_order();
-        if let Some((_, table)) = kept.iter().find(|(known, _)| known == order) {
-            return table.clone();
+        // 並びは使った順で、古い方から捨てる。
+        if let Some(at) = kept.iter().position(|(known, _)| known == order) {
+            kept[at..].rotate_left(1);
+            return kept.last().and_then(|(_, table)| table.clone());
         }
         let table = make();
         if kept.len() == MAX_KEPT_ORDERS {

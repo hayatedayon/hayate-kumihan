@@ -141,7 +141,9 @@ pub(super) struct Shaper<'a> {
     /// 最初の面の家族の面から、要求の太さにいちばん近いものを選ぶ。
     own: FontTable,
     /// 引いた、初めて読むときにほどく面と、ほどけなかったか。
-    lazy_faces: Vec<(Arc<str>, bool)>,
+    lazy_faces: HashMap<Arc<str>, bool>,
+    /// 本の面の、内部の家族名から番号を引く表。初めて要るときに 1 度だけ作る。
+    lazy_ids: Option<HashMap<String, fontdb::ID>>,
     /// 本の字体の内部の家族名ごとの、字体が持つ太さと、可変の字体の `wght` 軸の範囲。
     book_weights: HashMap<String, Option<BookWeight>>,
     /// 整形の状態。
@@ -244,7 +246,8 @@ impl<'a> Shaper<'a> {
             setting_mincho: None,
             has_other_fonts,
             own: FontTable::default(),
-            lazy_faces: Vec::new(),
+            lazy_faces: HashMap::new(),
+            lazy_ids: None,
             book_weights: HashMap::new(),
             latin_setting: None,
             latin_choice: None,
@@ -297,11 +300,11 @@ impl<'a> Shaper<'a> {
                     crate::fonts::is_book_face(face)
                         && face.families.first().is_some_and(|(n, _)| n == name)
                 })
-                .map(|face| (face.id, face.weight));
-            let entry = found.map(|(id, weight)| {
+                .map(|face| face.id);
+            let entry = found.and_then(|id| {
                 let axis = crate::fonts::weight_axis_of(self.fs, id);
                 let range = axis.map(|(lo, hi)| (lo.ceil() as u16, hi.floor() as u16));
-                (weight.0, range)
+                Some((self.fs.traits(id)?.0, range))
             });
             self.book_weights.insert(name.to_string(), entry);
         }
@@ -1683,17 +1686,19 @@ impl Shaper<'_> {
         if !self.own.is_lazy(name) {
             return false;
         }
-        if let Some((_, broken)) = self.lazy_faces.iter().find(|(known, _)| known == name) {
-            return *broken;
+        if let Some(&broken) = self.lazy_faces.get(name) {
+            return broken;
         }
-        let id = self.fs.db().faces().find_map(|face| {
-            face.families
-                .iter()
-                .any(|(family, _)| family.as_str() == &**name)
-                .then_some(face.id)
+        let db = self.fs.db();
+        let ids = self.lazy_ids.get_or_insert_with(|| {
+            db.faces()
+                .filter(|face| crate::fonts::is_read_late(face))
+                .map(|face| (face.post_script_name.clone(), face.id))
+                .collect()
         });
+        let id = ids.get(&**name).copied();
         let broken = id.is_some_and(|id| self.fs.get_font(id).is_none());
-        self.lazy_faces.push((Arc::clone(name), broken));
+        self.lazy_faces.insert(Arc::clone(name), broken);
         broken
     }
 
