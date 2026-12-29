@@ -706,16 +706,6 @@ impl Quarter {
             _ => Quarter::None,
         }
     }
-
-    /// Where the pixel (`x`, `y`) of an image of `w` x `h` pixels goes in the
-    /// turned image.
-    fn place(self, x: i32, y: i32, w: u32, h: u32) -> (i32, i32) {
-        match self {
-            Quarter::None => (x, y),
-            Quarter::Clockwise => (h as i32 - 1 - y, x),
-            Quarter::Counterclockwise => (y, w as i32 - 1 - x),
-        }
-    }
 }
 
 /// Fill the pixels of `area` with `color`, as [`tiny_skia::PixmapMut::fill`]
@@ -737,6 +727,96 @@ fn fill_area(pixmap: &mut tiny_skia::PixmapMut<'_>, area: Area, color: tiny_skia
     }
 }
 
+/// The pixels of a turned glyph image that fall inside the pixmap, found once
+/// before the pixels are walked.
+struct Overlap {
+    /// Columns and rows of the turned image that are inside the pixmap.
+    x: std::ops::Range<usize>,
+    y: std::ops::Range<usize>,
+    /// Pixmap index of the first pixel of the first row.
+    at: usize,
+    /// Pixmap width.
+    stride: usize,
+    /// Image width and height before turning.
+    w: usize,
+    h: usize,
+    rotate: Quarter,
+}
+
+impl Overlap {
+    /// `None` when nothing of the image is inside the pixmap.
+    fn of(
+        pixmap: (u32, u32),
+        size: (u32, u32),
+        origin: (i32, i32),
+        rotate: Quarter,
+    ) -> Option<Self> {
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        let (across, down) = match rotate {
+            Quarter::None => (size.0, size.1),
+            Quarter::Clockwise | Quarter::Counterclockwise => (size.1, size.0),
+        };
+        let inside = |origin: i32, length: u32, limit: u32| {
+            let origin = i64::from(origin);
+            let start = (-origin).max(0);
+            let end = (i64::from(limit) - origin).min(i64::from(length));
+            (start < end).then_some(start as usize..end as usize)
+        };
+        let x = inside(origin.0, across, pixmap.0)?;
+        let y = inside(origin.1, down, pixmap.1)?;
+        let stride = pixmap.0 as usize;
+        // Both are inside the pixmap, so neither is negative.
+        let top = (i64::from(origin.1) + y.start as i64) as usize;
+        let left = (i64::from(origin.0) + x.start as i64) as usize;
+        Some(Self {
+            x,
+            y,
+            at: top * stride + left,
+            stride,
+            w,
+            h,
+            rotate,
+        })
+    }
+
+    /// Calls `row` for each row inside the pixmap, with the pixmap pixels of
+    /// that row, the image pixel that goes to the first of them, and the step
+    /// in the image from one pixel to the next.
+    #[inline(always)]
+    fn rows(
+        &self,
+        pixels: &mut [tiny_skia::PremultipliedColorU8],
+        mut row: impl FnMut(&mut [tiny_skia::PremultipliedColorU8], usize, isize),
+    ) {
+        let mut at = self.at;
+        for y in self.y.clone() {
+            let (from, step) = match self.rotate {
+                Quarter::None => (y * self.w + self.x.start, 1),
+                Quarter::Clockwise => {
+                    ((self.h - 1 - self.x.start) * self.w + y, -(self.w as isize))
+                }
+                Quarter::Counterclockwise => {
+                    (self.x.start * self.w + (self.w - 1 - y), self.w as isize)
+                }
+            };
+            row(&mut pixels[at..at + self.x.len()], from, step);
+            at += self.stride;
+        }
+    }
+}
+
+/// Composite `color` with alpha `a` over `p`.
+#[inline(always)]
+fn over(p: &mut tiny_skia::PremultipliedColorU8, color: [u8; 3], a: u32) {
+    let inv = 255 - a;
+    let r = ((p.red() as u32 * inv + color[0] as u32 * a) / 255) as u8;
+    let g = ((p.green() as u32 * inv + color[1] as u32 * a) / 255) as u8;
+    let b = ((p.blue() as u32 * inv + color[2] as u32 * a) / 255) as u8;
+    let out_a = (a + p.alpha() as u32 * inv / 255) as u8;
+    *p = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, out_a)
+        .unwrap_or(tiny_skia::PremultipliedColorU8::TRANSPARENT);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn blit_mask(
     pixmap: &mut tiny_skia::PixmapMut<'_>,
@@ -748,32 +828,32 @@ fn blit_mask(
     rotate: Quarter,
     color: [u8; 4],
 ) {
-    let pw = pixmap.width() as i32;
-    let ph = pixmap.height() as i32;
-    let pixels = pixmap.pixels_mut();
-    for y in 0..h as i32 {
-        for x in 0..w as i32 {
-            let a = mask[(y as u32 * w + x as u32) as usize] as u32 * color[3] as u32 / 255;
-            if a == 0 {
-                continue;
-            }
-            let (dx, dy) = rotate.place(x, y, w, h);
-            let px = ox.saturating_add(dx);
-            let py = oy.saturating_add(dy);
-            if px < 0 || py < 0 || px >= pw || py >= ph {
-                continue;
-            }
-            let idx = (py * pw + px) as usize;
-            let p = pixels[idx];
-            let inv = 255 - a;
-            let r = ((p.red() as u32 * inv + color[0] as u32 * a) / 255) as u8;
-            let g = ((p.green() as u32 * inv + color[1] as u32 * a) / 255) as u8;
-            let b = ((p.blue() as u32 * inv + color[2] as u32 * a) / 255) as u8;
-            let out_a = (a + p.alpha() as u32 * inv / 255) as u8;
-            pixels[idx] = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, out_a)
-                .unwrap_or(tiny_skia::PremultipliedColorU8::TRANSPARENT);
+    let size = (pixmap.width(), pixmap.height());
+    let Some(part) = Overlap::of(size, (w, h), (ox, oy), rotate) else {
+        return;
+    };
+    let rgb = [color[0], color[1], color[2]];
+    let opacity = u32::from(color[3]);
+    let paint = |p: &mut tiny_skia::PremultipliedColorU8, m: u8| {
+        let a = u32::from(m) * opacity / 255;
+        if a != 0 {
+            over(p, rgb, a);
         }
-    }
+    };
+    part.rows(pixmap.pixels_mut(), |row, from, step| {
+        if step == 1 {
+            let image = &mask[from..from + row.len()];
+            for (p, &m) in row.iter_mut().zip(image) {
+                paint(p, m);
+            }
+        } else {
+            let mut at = from;
+            for p in row {
+                paint(p, mask[at]);
+                at = at.wrapping_add_signed(step);
+            }
+        }
+    });
 }
 
 /// The size at which an SVG placed by `img` is drawn: the whole picture at the
@@ -876,35 +956,23 @@ fn blit_color(
     oy: i32,
     rotate: Quarter,
 ) {
-    let pw = pixmap.width() as i32;
-    let ph = pixmap.height() as i32;
-    let pixels = pixmap.pixels_mut();
-    for y in 0..h as i32 {
-        for x in 0..w as i32 {
-            let src = ((y as u32 * w + x as u32) * 4) as usize;
-            let Some(px) = rgba.get(src..src + 4) else {
-                continue;
-            };
-            let a = px[3] as u32;
-            if a == 0 {
-                continue;
+    let size = (pixmap.width(), pixmap.height());
+    let Some(part) = Overlap::of(size, (w, h), (ox, oy), rotate) else {
+        return;
+    };
+    part.rows(pixmap.pixels_mut(), |row, from, step| {
+        let mut at = from;
+        for p in row {
+            // Pixels past the end of a short image are not drawn.
+            if let Some(px) = rgba.get(at * 4..at * 4 + 4) {
+                let a = u32::from(px[3]);
+                if a != 0 {
+                    over(p, [px[0], px[1], px[2]], a);
+                }
             }
-            let (dx, dy) = rotate.place(x, y, w, h);
-            let (px_x, px_y) = (ox.saturating_add(dx), oy.saturating_add(dy));
-            if px_x < 0 || px_y < 0 || px_x >= pw || px_y >= ph {
-                continue;
-            }
-            let idx = (px_y * pw + px_x) as usize;
-            let p = pixels[idx];
-            let inv = 255 - a;
-            let r = ((p.red() as u32 * inv + px[0] as u32 * a) / 255) as u8;
-            let g = ((p.green() as u32 * inv + px[1] as u32 * a) / 255) as u8;
-            let b = ((p.blue() as u32 * inv + px[2] as u32 * a) / 255) as u8;
-            let out_a = (a + p.alpha() as u32 * inv / 255) as u8;
-            pixels[idx] = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, out_a)
-                .unwrap_or(tiny_skia::PremultipliedColorU8::TRANSPARENT);
+            at = at.wrapping_add_signed(step);
         }
-    }
+    });
 }
 
 // ---------- Effects: shadow / filter / clip / transform / blend ----------
@@ -2541,6 +2609,74 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
+    /// The image drawn pixel by pixel, each one turned and checked on its own.
+    fn draw_one_by_one(
+        pixmap: &mut tiny_skia::PixmapMut<'_>,
+        rgba: &[[u8; 4]],
+        (w, h): (u32, u32),
+        (ox, oy): (i32, i32),
+        rotate: Quarter,
+    ) {
+        let (pw, ph) = (i64::from(pixmap.width()), i64::from(pixmap.height()));
+        for y in 0..i64::from(h) {
+            for x in 0..i64::from(w) {
+                let color = rgba[(y * i64::from(w) + x) as usize];
+                let (dx, dy) = match rotate {
+                    Quarter::None => (x, y),
+                    Quarter::Clockwise => (i64::from(h) - 1 - y, x),
+                    Quarter::Counterclockwise => (y, i64::from(w) - 1 - x),
+                };
+                let (px, py) = (i64::from(ox) + dx, i64::from(oy) + dy);
+                if color[3] != 0 && (0..pw).contains(&px) && (0..ph).contains(&py) {
+                    let at = (py * pw + px) as usize;
+                    over(
+                        &mut pixmap.pixels_mut()[at],
+                        [color[0], color[1], color[2]],
+                        u32::from(color[3]),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glyph_images_partly_outside_the_page_are_cut_at_its_edges() {
+        let (w, h) = (5u32, 3u32);
+        let mask: Vec<u8> = (0..w * h).map(|i| (i * 17) as u8).collect();
+        let rgba: Vec<u8> = mask.iter().flat_map(|&a| [a / 2, a / 3, a, a]).collect();
+        let ink = [40, 80, 120, 200];
+        let as_colors = |alpha: &dyn Fn(u8) -> [u8; 4]| -> Vec<[u8; 4]> {
+            mask.iter().map(|&m| alpha(m)).collect()
+        };
+        let from_mask = as_colors(&|m| [ink[0], ink[1], ink[2], (u32::from(m) * 200 / 255) as u8]);
+        let from_rgba = as_colors(&|a| [a / 2, a / 3, a, a]);
+        let blank = || {
+            let mut page = tiny_skia::Pixmap::new(7, 6).unwrap();
+            page.fill(tiny_skia::Color::from_rgba8(10, 200, 30, 128));
+            page
+        };
+        let places = (-7..=8).chain([i32::MIN, i32::MAX]);
+        for rotate in [Quarter::None, Quarter::Clockwise, Quarter::Counterclockwise] {
+            for ox in places.clone() {
+                for oy in places.clone() {
+                    let (mut drawn, mut expected) = (blank(), blank());
+                    blit_mask(&mut drawn.as_mut(), &mask, w, h, ox, oy, rotate, ink);
+                    draw_one_by_one(&mut expected.as_mut(), &from_mask, (w, h), (ox, oy), rotate);
+                    assert_eq!(drawn.data(), expected.data(), "mask {ox} {oy}");
+
+                    let (mut drawn, mut expected) = (blank(), blank());
+                    blit_color(&mut drawn.as_mut(), &rgba, w, h, ox, oy, rotate);
+                    draw_one_by_one(&mut expected.as_mut(), &from_rgba, (w, h), (ox, oy), rotate);
+                    assert_eq!(drawn.data(), expected.data(), "color {ox} {oy}");
+                }
+            }
+        }
+        // An image cut short draws the pixels it has.
+        let mut page = blank();
+        blit_color(&mut page.as_mut(), &rgba[..10], w, h, 0, 0, Quarter::None);
+        assert_ne!(page.data(), blank().data());
+    }
+
     use super::*;
 
     /// The blur as it was written before the sliding window: every window
