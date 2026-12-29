@@ -679,6 +679,9 @@ enum Item {
     /// これより後の行の、右の端の側を空ける長さ（右から左の欄の中の塊の余白）。0 で戻す。
     /// 行の分け手が読み、行には残らない。箱の木が入ったら外す。
     EndInset(f32),
+    /// 表のセルの中で、同じ段落の続きの区間の頭に置く印。行の分け手は、ブロックの最初の行と
+    /// 数えない。行には残らない。
+    Continued,
     /// Margin space (dropped at column/row start).
     /// 2 つ目が真なら本の全角の空白（縦書き）で、横書きの全角の空白の字形と同じく、行の頭でも捨てない。
     Space(f32, bool),
@@ -780,6 +783,7 @@ impl Item {
             | Item::CellEnd { .. }
             | Item::AlignChange(..)
             | Item::EndInset(_)
+            | Item::Continued
             | Item::Rule { .. }
             | Item::InlineImage { .. } => {}
         }
@@ -897,6 +901,7 @@ impl Item {
             | Item::CellEnd { .. }
             | Item::AlignChange(..)
             | Item::EndInset(_)
+            | Item::Continued
             | Item::Rule { .. } => 0.0,
         }
     }
@@ -1555,7 +1560,7 @@ fn join_cell_items(items: &mut Vec<Item>, mut more: Vec<Item>) {
         if more[..end].iter().all(|item| {
             matches!(
                 item,
-                Item::Indent(_) | Item::AlignChange(..) | Item::EndInset(_)
+                Item::Indent(_) | Item::Continued | Item::AlignChange(..) | Item::EndInset(_)
             )
         }) {
             more.drain(..end);
@@ -1564,7 +1569,7 @@ fn join_cell_items(items: &mut Vec<Item>, mut more: Vec<Item>) {
     let mark = |item: &&Item| {
         matches!(
             item,
-            Item::Indent(_) | Item::AlignChange(..) | Item::EndInset(_)
+            Item::Indent(_) | Item::Continued | Item::AlignChange(..) | Item::EndInset(_)
         )
     };
     let next_ends = more.iter().find(|i| !mark(i)).is_some_and(is_end);
@@ -3359,7 +3364,11 @@ fn plain_placer(base: usize, flags: &[CharPos]) -> Option<impl FnMut(&mut Glyph)
 /// 行に何か見えるものを置く項目か（字下げ・空き・揃えの指定と、空白の字でない）。
 fn shows_something(item: &Item) -> bool {
     match item {
-        Item::Indent(_) | Item::Space(..) | Item::AlignChange(..) | Item::EndInset(_) => false,
+        Item::Indent(_)
+        | Item::Space(..)
+        | Item::AlignChange(..)
+        | Item::EndInset(_)
+        | Item::Continued => false,
         // 分ける位置の印は、分けなければ何も描かない。
         Item::Hyphen { active: false, .. } => false,
         Item::Glyph(g) => g.ch != ' ',
@@ -11305,7 +11314,7 @@ fn chapter_segments(
         // 区間の行を分けるときに使う指定の要素。セルの中はセルの要素、flex・grid の中は項目の
         // 要素、ほかは段落の要素。
         let breaker_style: &ComputedStyle = match (cell, container_tag.as_ref()) {
-            (Some(c), _) if in_cell => &chain[c.row_depth - 1].1,
+            (Some(c), _) if in_cell => &chain[c.cell_depth.min(chain.len()) - 1].1,
             (_, Some(tag)) => &tag.item,
             _ => &block_style,
         };
@@ -11454,6 +11463,10 @@ fn chapter_segments(
                 let detached = detached.get();
                 if !detached && own_flushed > 0 && continued && indent != 0.0 {
                     items.insert(0, Item::Indent(indent));
+                }
+                // セルの中は、区間が欄の項目にまとまり、区切りの改行の後は段落の頭になる。
+                if !detached && own_flushed > 0 && in_cell {
+                    items.insert(0, Item::Continued);
                 }
                 segments.push(Segment::Text {
                     inline_heights: {
@@ -14998,7 +15011,7 @@ impl<'a> LineBreaker<'a> {
         let head = self.rest().find(|item| {
             !matches!(
                 item,
-                Item::Indent(_) | Item::EndInset(_) | Item::AlignChange(..)
+                Item::Indent(_) | Item::EndInset(_) | Item::Continued | Item::AlignChange(..)
             ) && !matches!(item, Item::Space(px, _) if *px == 0.0)
         });
         let glyph = match head {
@@ -15183,6 +15196,20 @@ impl<'a> LineBreaker<'a> {
                         self.max_len = max_len;
                         self.line_inset = px;
                     }
+                    continue;
+                }
+                Item::Continued => {
+                    self.consume();
+                    // この行は段落の 1 行目でない。出し括弧も、1 行目の字下げも当てない。
+                    self.line_hang = 0.0;
+                    self.line_indent = 0.0;
+                    if self.indent_rules != 0 {
+                        self.indent_head = false;
+                        self.at_indent_head = false;
+                        self.line_indent = self.indent_of_line();
+                    }
+                    max_len = full_len - self.end_inset - self.line_indent;
+                    self.max_len = max_len;
                     continue;
                 }
                 Item::AlignChange(next, every_line) => {
@@ -17839,7 +17866,11 @@ fn place_column(
                     y += glyph.advance;
                 }
             }
-            Item::AlignChange(..) | Item::EndInset(_) | Item::Break(_) | Item::CellEnd { .. } => {}
+            Item::AlignChange(..)
+            | Item::EndInset(_)
+            | Item::Continued
+            | Item::Break(_)
+            | Item::CellEnd { .. } => {}
         }
     }
     links.flush(page);
@@ -18267,7 +18298,11 @@ fn place_row(
                 )));
             }
             Item::Indent(px) | Item::Space(px, _) => x += px,
-            Item::AlignChange(..) | Item::EndInset(_) | Item::Break(_) | Item::CellEnd { .. } => {}
+            Item::AlignChange(..)
+            | Item::EndInset(_)
+            | Item::Continued
+            | Item::Break(_)
+            | Item::CellEnd { .. } => {}
         }
     }
     links.flush(page);

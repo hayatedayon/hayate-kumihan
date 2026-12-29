@@ -363,3 +363,31 @@ fn a_box_taken_out_of_the_paragraph_does_not_take_the_length_of_its_indent() {
     let rows = box_lines("p { text-indent: 2em hanging }");
     assert!(rows.len() > 2 && rows.iter().all(|&x| x == 0.0), "{rows:?}");
 }
+
+#[test]
+fn the_continuation_of_a_paragraph_in_a_cell_is_not_its_first_line() {
+    // セルの中の画像は行内に置くので、区間が分かれるのは罫だけ。
+    let body = format!(
+        "<table><tr><td><p>{}<hr/>{}</p></td></tr></table>",
+        "あ".repeat(12),
+        "い".repeat(12)
+    );
+    for vertical in [false, true] {
+        for (indent, expected) in [
+            ("2em hanging", [0, 2, 2, 2]),
+            ("2em each-line", [2, 0, 0, 0]),
+            ("10%", [1, 0, 0, 0]),
+        ] {
+            let css = format!("td {{ text-indent: {indent} }} p {{ text-indent: inherit }}");
+            assert_eq!(
+                starts(&css, &body, vertical),
+                expected,
+                "{vertical} {indent}"
+            );
+        }
+    }
+    // 出し括弧も、続きの区間の頭には出さない。
+    let body = "<table><tr><td><p>「ああ<hr/>「いい</p></td></tr></table>";
+    let first = starts("td { hanging-punctuation: first }", body, false);
+    assert!(first[0] < first[1], "{first:?}");
+}
