@@ -2447,25 +2447,31 @@ impl Renderer {
                 }
             }
         }
-        // Mask gradient: alpha scaled by mask luminance/alpha.
+        // `mask-mode`: 画像とグラデーションは不透明度で隠し、`luminance` は明るさも掛ける。
+        let luminance = item.effects().mask_luminance;
+        let mask_factor = |r: u8, g: u8, b: u8, a: u8| {
+            if luminance {
+                let lum = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000;
+                lum * u32::from(a) / 255
+            } else {
+                u32::from(a)
+            }
+        };
+        // Mask gradient: alpha scaled by the mask.
         if let Some(mask) = &mask_gradient {
             for y in 0..ch {
                 for x in 0..cw {
                     let fx = ((cx + x) as f32 + ox - bx) / bw.max(1.0);
                     let fy = ((cy + y) as f32 + oy - by) / bh.max(1.0);
                     let m = mask.sample(fx, fy);
-                    let lum =
-                        (u32::from(m.r) * 299 + u32::from(m.g) * 587 + u32::from(m.b) * 114) / 1000;
-                    let factor = lum * u32::from(m.a) / 255;
+                    let factor = mask_factor(m.r, m.g, m.b, m.a);
                     let idx = y * cw + x;
                     pixels[idx][3] = (u32::from(pixels[idx][3]) * factor / 255) as u8;
                     shadow_layer[idx][3] = (u32::from(shadow_layer[idx][3]) * factor / 255) as u8;
                 }
             }
         }
-        // Mask image: stretched over the item box, alpha
-        // scaled by luminance x alpha (mask-mode: match-source
-        // approximated as luminance for raster images).
+        // Mask image: stretched over the item box.
         let mask_source = mask_image.clone();
         let mask_image = mask_image.and_then(|mask| match self.images.get(&mask, None) {
             Ok(pixels) => {
@@ -2508,10 +2514,7 @@ impl Renderer {
                         let my = inside(at.1 + y as f32, top, mask.height());
                         let i = (my * mask.width() as usize + mx) * 4;
                         if let Some(&[r, g, b, a]) = mask.data().get(i..i + 4) {
-                            let lum =
-                                (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114)
-                                    / 1000;
-                            let factor = lum * u32::from(a) / 255;
+                            let factor = mask_factor(r, g, b, a);
                             let idx = y * cw + x;
                             pixels[idx][3] = (u32::from(pixels[idx][3]) * factor / 255) as u8;
                             shadow_layer[idx][3] =
@@ -3730,6 +3733,52 @@ mod tests {
             assert!(dark(dx, dy), "not filled at {dx},{dy}");
             assert!(has(dx, dy), "not inside at {dx},{dy}");
         }
+    }
+
+    /// マスクは既定で不透明度だけで隠す。明るさで隠すのは `mask-mode: luminance` のとき。
+    #[test]
+    fn a_mask_hides_by_opacity_unless_luminance_is_asked() {
+        let shown = |css: &str| {
+            let (_engine, mut page) = page_scaled_by(
+                &format!("<div style=\"width:200px;height:100px;background:#000;{css}\">う</div>"),
+                1.0,
+            );
+            boxes_only(&mut page);
+            let bounds = page
+                .items()
+                .find_map(|i| match i {
+                    Item::Rect(r) => Some(r.rect()),
+                    _ => None,
+                })
+                .expect("a box");
+            let pixmap = Renderer::new()
+                .render(&page, &RenderOptions::new(1.0))
+                .unwrap()
+                .into_pixmap();
+            let at = (bounds.y + bounds.height / 2.0) as u32 * pixmap.width()
+                + (bounds.x + bounds.width / 2.0) as u32;
+            pixmap.pixels()[at as usize].red() < 128
+        };
+        // 不透明な黒の一色は、不透明度では全部見せ、明るさでは全部隠す。
+        let black = "mask-image:linear-gradient(#000,#000);";
+        assert!(shown(black));
+        assert!(shown(&format!("{black}mask-mode:alpha;")));
+        assert!(shown(&format!("{black}mask-mode:match-source;")));
+        assert!(!shown(&format!("{black}mask-mode:luminance;")));
+        assert!(!shown("mask:linear-gradient(#000,#000) luminance;"));
+        // 一括指定は、書いていない `mask-mode` を初期値に戻す。
+        assert!(shown(
+            "mask-mode:luminance;mask:linear-gradient(#000,#000);"
+        ));
+        assert!(!shown(
+            "mask:linear-gradient(#000,#000);mask-mode:luminance;"
+        ));
+        assert!(!shown(
+            "mask-image:linear-gradient(transparent,transparent);"
+        ));
+        assert!(shown(
+            "mask-image:linear-gradient(transparent,transparent);mask:none;"
+        ));
     }
 
     fn first_glyph_of(page: &Page) -> Glyph<'_> {

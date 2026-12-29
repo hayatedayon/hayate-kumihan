@@ -140,13 +140,13 @@ impl Document<'_> {
             group(&mut self.body, attributes);
         }
         if let Some(gradient) = &effects.mask {
-            let id = self.mask(bounds, |document| {
+            let id = self.mask(bounds, effects.mask_luminance, |document| {
                 document.gradient(&rect_path(bounds, [0.0; 4]), bounds, gradient)
             })?;
             group(&mut self.body, format!(r#"mask="url(#i{id})""#));
         }
         if let Some(image) = &effects.mask_image {
-            let id = self.mask(bounds, |document| {
+            let id = self.mask(bounds, effects.mask_luminance, |document| {
                 document.image_in(bounds, image, None, ImageRendering::Auto)
             })?;
             group(&mut self.body, format!(r#"mask="url(#i{id})""#));
@@ -474,14 +474,21 @@ impl Document<'_> {
     }
 
     /// `paint` が書いた形を、明るさと不透明度で隠し方にするマスク。
-    fn mask(&mut self, area: Rect, paint: impl FnOnce(&mut Self) -> Result<()>) -> Result<usize> {
+    fn mask(
+        &mut self,
+        area: Rect,
+        luminance: bool,
+        paint: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<usize> {
         let id = self.id();
         let body = std::mem::take(&mut self.body);
         paint(self)?;
         let painted = std::mem::replace(&mut self.body, body);
+        // SVG の `<mask>` は明るさで隠すのが既定。
+        let kind = if luminance { "luminance" } else { "alpha" };
         writeln!(
             self.defs,
-            r#"<mask id="i{id}" maskUnits="userSpaceOnUse" x="{}" y="{}" width="{}" height="{}">
+            r#"<mask id="i{id}" style="mask-type:{kind}" maskUnits="userSpaceOnUse" x="{}" y="{}" width="{}" height="{}">
 {painted}</mask>"#,
             area.x, area.y, area.width, area.height
         )?;

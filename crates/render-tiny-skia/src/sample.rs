@@ -721,7 +721,7 @@ mod tests {
         };
         let checker = image(16, 16, |x, y| {
             let v = if (x + y) % 2 == 0 { 0 } else { 255 };
-            [v, v, v, 255]
+            [0, 0, 0, v]
         });
         // 半分に縮めた市松は、どこも半分の濃さ。
         for pixel in masked(checker, 8.0).pixels() {
@@ -730,7 +730,7 @@ mod tests {
         // 引き伸ばした黒と白の間は、間の濃さになる。
         let two = image(2, 1, |x, _| {
             let v = if x == 0 { 0 } else { 255 };
-            [v, v, v, 255]
+            [0, 0, 0, v]
         });
         let shown = masked(two, 16.0);
         let greens: Vec<u8> = (0..16)

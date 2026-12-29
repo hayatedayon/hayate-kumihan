@@ -1937,6 +1937,7 @@ struct ShapeStyle {
     clip: Option<ClipPath>,
     filter: Vec<FilterFn>,
     mask: Option<Gradient>,
+    mask_luminance: bool,
     word_spacing: f32,
     font_features: Vec<(String, u32)>,
     font_stretch: f32,
@@ -2358,6 +2359,7 @@ impl RunStyle {
                 clip: style.clip_path.clone(),
                 filter: style.filter.clone(),
                 mask: style.mask_gradient.as_deref().cloned(),
+                mask_luminance: style.mask_luminance,
                 word_spacing: style.word_spacing,
                 font_features: effective_font_features(
                     style,
@@ -5170,6 +5172,7 @@ fn paint_box(
                 blend_mode: style.mix_blend_mode.and_then(BlendKeyword::mode),
                 mask: style.mask_gradient.as_deref().cloned(),
                 mask_image: mask_image.cloned(),
+                mask_luminance: style.mask_luminance,
                 backdrop_filter: style.backdrop_filter.clone(),
                 ..DisplayEffects::default()
             }
@@ -5260,6 +5263,7 @@ fn paint_box(
                             blend_mode: style.background_blend_mode.and_then(BlendKeyword::mode),
                             mask: style.mask_gradient.as_deref().cloned(),
                             mask_image: mask_image.cloned(),
+                            mask_luminance: style.mask_luminance,
                             ..DisplayEffects::default()
                         }
                         .into_arc(),
@@ -5384,6 +5388,7 @@ fn paint_box(
                                 filter: style.filter.clone(),
                                 mask: style.mask_gradient.as_deref().cloned(),
                                 mask_image: mask_image.cloned(),
+                                mask_luminance: style.mask_luminance,
                                 ..DisplayEffects::default()
                             }
                             .into_arc(),
@@ -5455,6 +5460,7 @@ fn paint_box(
                     filter: style.filter.clone(),
                     blend_mode: style.mix_blend_mode.and_then(BlendKeyword::mode),
                     mask: style.mask_gradient.as_deref().cloned(),
+                    mask_luminance: style.mask_luminance,
                     ..DisplayEffects::default()
                 }
                 .into_arc(),
@@ -6584,6 +6590,7 @@ fn image_item(
             filter: style.map(|st| st.filter.clone()).unwrap_or_default(),
             blend_mode: style.and_then(|st| st.mix_blend_mode.and_then(BlendKeyword::mode)),
             mask: style.and_then(|st| st.mask_gradient.as_deref().cloned()),
+            mask_luminance: style.is_some_and(|st| st.mask_luminance),
             ..DisplayEffects::default()
         }
         .into_arc(),
@@ -6753,6 +6760,7 @@ fn paint_glyphs(
             }
             if g.effects().mask.is_none() && style.mask_gradient.is_some() {
                 g.effects_mut().mask = style.mask_gradient.as_deref().cloned();
+                g.effects_mut().mask_luminance = style.mask_luminance;
             }
             if style.z_index != 0 {
                 g.z_index = style.z_index;
@@ -16229,6 +16237,7 @@ struct BoxContent {
     z_index: i32,
     blend_mode: Option<BlendKeyword>,
     mask: Option<Gradient>,
+    mask_luminance: bool,
     backdrop_filter: Vec<FilterFn>,
 }
 
@@ -16598,6 +16607,7 @@ fn layout_container(
                 z_index: c.z_index,
                 blend_mode: c.blend_mode,
                 mask: c.mask.clone(),
+                mask_luminance: c.mask_luminance,
                 backdrop_filter: c.backdrop_filter.clone(),
             })
             .collect();
@@ -20222,6 +20232,7 @@ fn flow_container(
                         z_index: tag.item.z_index,
                         blend_mode: tag.item.mix_blend_mode,
                         mask: tag.item.mask_gradient.as_deref().cloned(),
+                        mask_luminance: tag.item.mask_luminance,
                         backdrop_filter: tag.item.backdrop_filter.clone(),
                     });
                 } else if let Some(last) = contents.last_mut() {
@@ -20257,6 +20268,7 @@ fn flow_container(
                     z_index: tag.item.z_index,
                     blend_mode: tag.item.mix_blend_mode,
                     mask: tag.item.mask_gradient.as_deref().cloned(),
+                    mask_luminance: tag.item.mask_luminance,
                     backdrop_filter: tag.item.backdrop_filter.clone(),
                 });
             }
@@ -20440,6 +20452,7 @@ fn flow_container(
                                 filter: content.filter.clone(),
                                 blend_mode: content.blend_mode.and_then(BlendKeyword::mode),
                                 mask: content.mask.clone(),
+                                mask_luminance: content.mask_luminance,
                                 ..DisplayEffects::default()
                             }
                             .into_arc(),
@@ -22632,6 +22645,7 @@ mod hyphen_tests {
                 clip: None,
                 filter: Vec::new(),
                 mask: None,
+                mask_luminance: false,
                 word_spacing: 0.0,
                 font_features: Vec::new(),
                 font_stretch: 100.0,

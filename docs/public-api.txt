@@ -469,7 +469,7 @@ DictionaryContext | struct [non_exhaustive] | { selection: ChapterRange, context
 DictionaryLookup | struct [non_exhaustive] | { range: ChapterRange, word: String, lemma_candidates: Vec<String>, before: String, after: String }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, gradient: Option<Gradient>, blend_mode: Option<BlendMode>, backdrop_filter: Vec<FilterFn>, stroke: Option<TextStroke> ..private }
+DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, mask_luminance: bool, gradient: Option<Gradient>, blend_mode: Option<BlendMode>, backdrop_filter: Vec<FilterFn>, stroke: Option<TextStroke> ..private }
     traits: Clone, Debug, Default
     auto: Send, Sync, Unpin
     .is_empty:fn(self: &Self) -> bool
@@ -1667,7 +1667,7 @@ display::DecodedImage | struct | {  ..private }
     .as_rgba:fn(self: &Self) -> Option<&[u8]>
     .as_gray:fn(self: &Self) -> Option<&[u8]>
     .to_rgba:fn(self: &Self) -> Cow<'_, [u8]>
-display::DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, gradient: Option<Gradient>, blend_mode: Option<BlendMode>, backdrop_filter: Vec<FilterFn>, stroke: Option<TextStroke> ..private }
+display::DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, mask_luminance: bool, gradient: Option<Gradient>, blend_mode: Option<BlendMode>, backdrop_filter: Vec<FilterFn>, stroke: Option<TextStroke> ..private }
     traits: Clone, Debug, Default
     auto: Send, Sync, Unpin
     .is_empty:fn(self: &Self) -> bool

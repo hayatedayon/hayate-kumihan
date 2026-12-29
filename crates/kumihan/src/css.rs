@@ -1892,6 +1892,8 @@ pub struct ComputedStyle {
     pub clip_path: Option<ClipPath>,
     pub mask_image: Option<String>,
     pub mask_gradient: Option<Box<Gradient>>,
+    /// `mask-mode: luminance`: hide by brightness times opacity, not by opacity.
+    pub mask_luminance: bool,
     /// padding-top/right/bottom/left in px.
     pub padding_sides: [f32; 4],
     /// border widths top/right/bottom/left in px.
@@ -2138,6 +2140,7 @@ impl Default for ComputedStyle {
             clip_path: None,
             mask_image: None,
             mask_gradient: None,
+            mask_luminance: false,
             // 宣言の無い辺は負の 0（値は 0 と同じ）。表のセルは、この辺に既定の余白を取る。
             padding_sides: [0.0; 4],
             border_widths: [0.0; 4],
@@ -5740,12 +5743,12 @@ fn apply_text_style_declaration(
 /// 扱うプロパティなら `true`、扱わないなら何もせず `false` を返す。
 fn apply_paint_declaration(
     style: &mut ComputedStyle,
-    _prop: &str,
+    prop: &str,
     v: &str,
     env: &DeclEnv<'_>,
 ) -> bool {
     let DeclEnv { ctx, em, .. } = *env;
-    match _prop {
+    match prop {
         "background-color" => {
             style.background_color = if v.eq_ignore_ascii_case("currentcolor") {
                 Some(style.color)
@@ -5943,12 +5946,26 @@ fn apply_paint_declaration(
             }
         }
         "mask" | "mask-image" | "-webkit-mask-image" => {
-            if let Some(gradient) = parse_gradient(v, em, ctx) {
-                style.mask_gradient = Some(Box::new(gradient));
-            } else {
-                style.mask_image = extract_url(v);
+            // 一括指定は、書いていない `mask-mode` を初期値に戻す。
+            if prop == "mask" {
+                style.mask_luminance =
+                    first_layer_words(v).any(|word| word.eq_ignore_ascii_case("luminance"));
             }
+            style.mask_gradient = parse_gradient(v, em, ctx).map(Box::new);
+            style.mask_image = style
+                .mask_gradient
+                .is_none()
+                .then(|| extract_url(v))
+                .flatten();
         }
+        // `match-source` は画像とグラデーションでは不透明度。1 枚目の値だけを使う。
+        "mask-mode" => match ascii_lower(v.split(',').next().unwrap_or("").trim()).as_ref() {
+            "luminance" => style.mask_luminance = true,
+            "alpha" | "match-source" | "initial" | "unset" | "revert" | "revert-layer" => {
+                style.mask_luminance = false;
+            }
+            _ => {}
+        },
         "accent-color" => style.accent_color = parse_color(v),
         "caret-color" => style.caret_color = parse_color(v),
         _ => return false,
@@ -10649,6 +10666,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "clip-path",
     "mask",
     "mask-image",
+    "mask-mode",
     "padding-top",
     "padding-right",
     "padding-bottom",
@@ -11933,6 +11951,34 @@ fn parse_filter(v: &str, em: f32, ctx: &ResolveContext, current: [u8; 4]) -> Vec
         }
     }
     out
+}
+
+/// 値の 1 枚目（コンマの前）の、括弧と引用符の外の語。
+fn first_layer_words(v: &str) -> impl Iterator<Item = &str> {
+    let (mut depth, mut quote) = (0usize, None);
+    let mut start = 0;
+    let mut words = Vec::new();
+    for (i, c) in v.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            (None, ',') if depth == 0 => {
+                words.push(&v[start..i]);
+                start = v.len();
+                break;
+            }
+            (None, c) if depth == 0 && c.is_ascii_whitespace() => {
+                words.push(&v[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    words.push(&v[start..]);
+    words.into_iter().filter(|w| !w.is_empty())
 }
 
 /// Parse `clip-path` basic shapes.

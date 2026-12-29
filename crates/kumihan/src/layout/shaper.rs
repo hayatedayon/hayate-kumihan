@@ -1904,6 +1904,7 @@ impl Shaper<'_> {
             clip: style.clip.clone(),
             filter: style.filter.clone(),
             mask: style.mask.clone(),
+            mask_luminance: style.mask_luminance,
             ..DisplayEffects::default()
         }
         .into_arc();

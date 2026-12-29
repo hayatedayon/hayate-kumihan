@@ -3373,6 +3373,7 @@ static NO_EFFECTS: DisplayEffects = DisplayEffects {
     filter: Vec::new(),
     mask: None,
     mask_image: None,
+    mask_luminance: false,
     gradient: None,
     blend_mode: None,
     backdrop_filter: Vec::new(),
@@ -3489,8 +3490,13 @@ pub struct DisplayEffects {
     /// `mask` gradient, when set.
     pub mask: Option<Gradient>,
     /// `mask-image: url(...)` decoded image, stretched over
-    /// the item box; alpha scales by luminance x alpha.
+    /// the item box.
     pub mask_image: Option<ImageHandle>,
+    /// Which part of [`mask`](Self::mask) and [`mask_image`](Self::mask_image)
+    /// hides the item. `false` (`mask-mode: match-source` or `alpha`, the CSS
+    /// default for images and gradients): their opacity alone. `true`
+    /// (`mask-mode: luminance`): brightness times opacity, so black hides.
+    pub mask_luminance: bool,
     /// Gradient fill (rectangles); replaces the flat colour.
     pub gradient: Option<Gradient>,
     /// `mix-blend-mode`, when not `normal`.
