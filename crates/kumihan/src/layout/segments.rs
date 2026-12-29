@@ -32,6 +32,7 @@ pub(super) fn chapter_segments(
     shaper.math_pieces = shaper::MAX_CHAPTER_PIECES;
     shaper.forget_measures();
     shaper.line_heights_seen = false;
+    shaper.pairs_seen = false;
     // 中で `run` は行内の組み方の名前に使うので、止める印は別の名前で持つ。
     let run_shared = run.shared;
     let named = run.shared.reads_page_selectors();
@@ -2504,6 +2505,7 @@ fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
                     };
                     let room = block_item_limit.saturating_sub(items.len() + folded + parked);
                     push_separate_ruby(ruby, &shapes, &breaks, vertical, room, &mut *items);
+                    shaper.pairs_seen = true;
                 }
                 for part in tail {
                     let at = *char_offset + before.at(part.offset) as usize;
@@ -3818,6 +3820,12 @@ impl BlockFlush<'_> {
             // セルの中は、区間が欄の項目にまとまり、区切りの改行の後は段落の頭になる。
             if !detached && *own_flushed > 0 && in_cell {
                 items.insert(0, Item::Continued);
+            }
+            // 組ごとに置いたルビは項目が多く、倍に広げた余りが章を組む間ずっと残るので返す。
+            if std::mem::take(&mut shaper.pairs_seen)
+                && items.capacity() - items.len() > items.len() / 4
+            {
+                items.shrink_to_fit();
             }
             segments.push(Segment::Text {
                 inline_heights: {

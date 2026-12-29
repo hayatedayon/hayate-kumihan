@@ -110,6 +110,8 @@ pub(super) struct Shaper<'a> {
     pub(super) math_pieces: usize,
     /// 行内の要素の `line-height` を持つ字を作った。区間を作る所で読んで戻す。
     pub(super) line_heights_seen: bool,
+    /// 今の区間に、組ごとに置いたルビがある。
+    pub(super) pairs_seen: bool,
     /// 数式を分ける所を探すのに使い回す入れ物。
     pub(super) break_scratch: super::math::BreakScratch,
     /// 字体の名前（小文字）に当たる、字体の一覧の家族名。無ければ `None`。
@@ -222,6 +224,7 @@ impl<'a> Shaper<'a> {
             bounds_spent: false,
             math_pieces: MAX_CHAPTER_PIECES,
             line_heights_seen: false,
+            pairs_seen: false,
             break_scratch: Default::default(),
             math_fonts: HashMap::new(),
             math_chosen: Vec::new(),
