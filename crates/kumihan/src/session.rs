@@ -811,8 +811,8 @@ impl BookSession {
     }
 
     /// Give back what this session and its book remember to make later work
-    /// faster: what [`Book::release_memory`] releases and the ranges of
-    /// hidden text. They are made again when
+    /// faster: what [`Book::release_memory`] releases, the ranges of hidden
+    /// text and the fonts chosen for the style sheets of chapters. They are made again when
     /// needed, and results do not change.
     ///
     /// What the engine remembers, such as glyph images and loaded faces, stays:
@@ -821,7 +821,14 @@ impl BookSession {
         self.hidden = HashMap::new();
         self.hidden_key = None;
         self.hidden_sheet = None;
+        self.font_aliases.forget_orders();
         self.book.release_memory();
+    }
+
+    /// 控えている、章の順ごとの字体の一覧の数。
+    #[cfg(test)]
+    pub(crate) fn kept_font_orders(&self) -> usize {
+        self.font_aliases.kept_orders()
     }
 
     /// The book of this session.
@@ -2684,6 +2691,9 @@ fn cut_warning(chapter_index: usize, cut: Option<layout::LayoutCeiling>) -> Opti
 /// 1 冊が持てる字体の面の数の上限。
 const MAX_BOOK_FACES: usize = 4096;
 
+/// 1 冊の面の範囲の数の合計の上限。
+const MAX_BOOK_RANGES: usize = 262_144;
+
 /// 本の字体を登録した結果。
 pub(crate) struct BookAliases {
     pub(crate) aliases: Vec<FontAlias>,
@@ -2700,6 +2710,7 @@ pub(crate) fn register_book_fonts(
 ) -> Result<BookAliases> {
     let mut aliases: Vec<FontAlias> = Vec::new();
     let mut cut: Option<String> = None;
+    let mut ranges = 0usize;
     let mut reads = book::ReadNotes::default();
     if book.font_hrefs().next().is_none() {
         return Ok(BookAliases {
@@ -2776,18 +2787,22 @@ pub(crate) fn register_book_fonts(
                 weight_max,
                 italic: face.italic.unwrap_or(font.italic),
                 actual: font.internal,
-                unicode_ranges: face.unicode_ranges.clone(),
+                unicode_ranges: face.unicode_ranges.as_slice().into(),
                 declared: Vec::new(),
             };
             // 番号の無い宣言は、どの順にも無い。
             let declared = book.font_orders.declarations.get(css_href, face);
             let at = match known.entry(AliasKey::of(&alias)) {
                 Entry::Occupied(known) => *known.get(),
-                Entry::Vacant(_) if aliases.len() >= MAX_BOOK_FACES => {
+                Entry::Vacant(_)
+                    if aliases.len() >= MAX_BOOK_FACES
+                        || ranges + alias.unicode_ranges.len() > MAX_BOOK_RANGES =>
+                {
                     cut.get_or_insert_with(|| css_href.clone());
                     continue;
                 }
                 Entry::Vacant(new) => {
+                    ranges += alias.unicode_ranges.len();
                     aliases.push(alias);
                     *new.insert(aliases.len() - 1)
                 }
@@ -2809,7 +2824,7 @@ pub(crate) fn register_book_fonts(
 
 /// [`FontAlias`] の、宣言の控えを除いた中身。
 #[derive(PartialEq, Eq, Hash)]
-struct AliasKey(String, u16, u16, bool, String, Vec<(u32, u32)>);
+struct AliasKey(String, u16, u16, bool, String, Arc<[(u32, u32)]>);
 
 impl AliasKey {
     fn of(alias: &FontAlias) -> Self {

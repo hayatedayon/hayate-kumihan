@@ -264,6 +264,47 @@ fn a_chapter_without_the_declaration_takes_one_of_the_book() {
 }
 
 #[test]
+fn the_fonts_kept_per_order_are_few_and_dropping_them_changes_nothing() {
+    // 章ごとに宣言の順が違う本。控える数を超える。
+    let chapters: Vec<String> = (0..12)
+        .map(|i| {
+            let (first, second) = if i % 2 == 0 { ("i", "s") } else { ("s", "i") };
+            chapter(
+                &format!(
+                    "{}{}{}{BK}",
+                    face(&format!("Other{i}"), "../fonts/i.ttf"),
+                    face("Bk", &format!("../fonts/{first}.ttf")),
+                    face("Bk", &format!("../fonts/{second}.ttf")),
+                ),
+                "<p>A</p>",
+            )
+        })
+        .collect();
+    let book = || {
+        Epub {
+            chapters: &chapters,
+            sheet: None,
+            fonts: &[("i.ttf", INDIC.to_vec()), ("s.ttf", SERIF.to_vec())],
+            encryption: None,
+        }
+        .open()
+    };
+    let engine = engine();
+    let mut session = engine.session(book()).unwrap();
+    let settings = LayoutSettings::default();
+    let first = session.layout(&settings).unwrap().pages;
+    assert_eq!(session.kept_font_orders(), 8);
+    session.release_memory();
+    assert_eq!(session.kept_font_orders(), 0);
+    let again = session.layout(&settings).unwrap().pages;
+    assert_eq!(format!("{again:?}"), format!("{first:?}"));
+    let expected: Vec<_> = (0..12)
+        .map(|i| row(i, 'A', if i % 2 == 0 { S } else { I }))
+        .collect();
+    assert_eq!(drawn(&engine, book()), expected);
+}
+
+#[test]
 fn what_is_not_a_rule_is_not_registered() {
     let comment = format!("/* {} */", face("Bk", "../fonts/i.ttf"));
     let hidden = format!(
@@ -752,6 +793,22 @@ fn font_faces_past_the_limits_are_left_out_and_told() {
         );
         told.len()
     };
+    // 範囲の数は 1 冊の合計にも上限がある。
+    let wide = |faces: u32| -> String {
+        (0..faces)
+            .map(|face| {
+                let items: Vec<String> = (0..4096)
+                    .map(|i| format!("U+{:X}", face * 4096 + i))
+                    .collect();
+                format!(
+                    "@font-face {{ font-family: Bk; src: url(../fonts/i.ttf); unicode-range: {}; }}\n",
+                    items.join(",")
+                )
+            })
+            .collect()
+    };
+    assert_eq!(told(wide(64)), 0);
+    assert_eq!(told(wide(65)), 1);
     let faces = |count: u32| -> String {
         (0..count)
             .map(|i| {

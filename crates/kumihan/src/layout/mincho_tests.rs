@@ -323,7 +323,7 @@ fn bold_left_to_the_system_by_a_book_font_is_drawn_by_the_table() {
         weight_max: 400,
         italic: false,
         actual: BOOK_FACE.to_string(),
-        unicode_ranges: Vec::new(),
+        unicode_ranges: Default::default(),
         declared: Vec::new(),
     };
     let book =

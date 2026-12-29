@@ -2191,7 +2191,7 @@ impl RunStyle {
                                 name: alias.actual.as_str().into(),
                                 weights: (alias.weight, alias.weight_max),
                             },
-                            alias.unicode_ranges.clone(),
+                            alias.unicode_ranges.to_vec(),
                         ),
                         // The internal name of a book font is not a name a style sheet
                         // can use: it counts as a family that is not installed.
@@ -21802,7 +21802,7 @@ mod font_alias_tests {
             weight_max,
             italic,
             actual: actual.to_string(),
-            unicode_ranges: Vec::new(),
+            unicode_ranges: Default::default(),
             declared: Vec::new(),
         }
     }

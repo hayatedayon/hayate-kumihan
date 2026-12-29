@@ -649,7 +649,7 @@ fn faces_with_book_font(
         weight_max: 400,
         italic: false,
         actual: "Emb".into(),
-        unicode_ranges: Vec::new(),
+        unicode_ranges: Default::default(),
         declared: Vec::new(),
     }];
     let outcome = super::layout_chapter(fs, book, 0, settings, &aliases);
