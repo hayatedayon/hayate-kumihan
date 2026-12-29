@@ -47,7 +47,7 @@ use crate::{
     FontAlias, Hyphenation, LayoutSettings, Limit, LinePitchMode, PageSide, Result, WritingMode,
 };
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -2077,28 +2077,140 @@ fn effective_hyphens(css: Option<Hyphens>, setting: Hyphenation) -> Hyphens {
 
 type AdjustFace = (FamilyChoice, Vec<FamilyChoice>, u16, bool);
 
+/// `font-family` の並びから選んだ書体。
+struct FamilyPick {
+    family: FamilyChoice,
+    mincho: Option<bool>,
+    unicode_ranges: Vec<(u32, u32)>,
+    fallback_family: FamilyChoice,
+    family_rest: Vec<FamilyChoice>,
+    book_faces: Vec<(FamilyChoice, Vec<(u32, u32)>)>,
+}
+
+/// `user_families`（利用者のシート）と `font_family`（本）の並びから書体を選ぶ。
+fn pick_families(
+    user_families: Option<&str>,
+    font_family: Option<&str>,
+    font_weight: u16,
+    italic: bool,
+    settings: &LayoutSettings,
+    font_aliases: &FontTable,
+) -> FamilyPick {
+    // 本の指定を使わない設定でも、利用者のシートの指定は残す。
+    let users = user_families.filter(|_| settings.override_css_font_family);
+    let families: Vec<&str> = users
+        .or(font_family)
+        .map(|list| {
+            list.split(',')
+                .map(|f| f.trim())
+                .filter(|f| !f.is_empty())
+                .filter_map(|f| book_family_name(f, font_aliases))
+                .collect()
+        })
+        .unwrap_or_default();
+    let pick = |name: Option<&str>| -> (FamilyChoice, Vec<(u32, u32)>) {
+        match name {
+            None => (FamilyChoice::Body, Vec::new()),
+            Some(MATH_GENERIC) => (FamilyChoice::Math, Vec::new()),
+            Some(name) => match name.to_ascii_lowercase().as_str() {
+                "serif" => (FamilyChoice::Body, Vec::new()),
+                "sans-serif" | "sans" => (FamilyChoice::SansSerif, Vec::new()),
+                "monospace" | "mono" => (FamilyChoice::Monospace, Vec::new()),
+                "cursive" => (FamilyChoice::Cursive, Vec::new()),
+                "fantasy" => (FamilyChoice::Fantasy, Vec::new()),
+                // 章が宣言して読めない family は、無い family。利用者が選んだ字体の名前は
+                // 本の宣言に縛られない。
+                _ if users.is_none() && font_aliases.is_absent(name) => {
+                    (FamilyChoice::Name("".into()), Vec::new())
+                }
+                _ => match resolve_font_alias_entry(font_aliases, name, font_weight, italic) {
+                    Some(alias) => (
+                        FamilyChoice::Book {
+                            name: alias.actual.as_str().into(),
+                            weights: (alias.weight, alias.weight_max),
+                        },
+                        alias.unicode_ranges.to_vec(),
+                    ),
+                    // The internal name of a book font is not a name a style sheet
+                    // can use: it counts as a family that is not installed.
+                    None if name.starts_with(crate::fonts::BOOK_FAMILY_PREFIX) => {
+                        (FamilyChoice::Name("".into()), Vec::new())
+                    }
+                    None => (FamilyChoice::Name(name.into()), Vec::new()),
+                },
+            },
+        }
+    };
+    // 本の並びを使わない設定。等幅を頼む並び（`code`・`pre`）は等幅のままにする。
+    let replace = settings.override_css_font_family && users.is_none() && !families.is_empty();
+    let replaced = replace.then(|| {
+        let books: Vec<(FamilyChoice, Vec<(u32, u32)>)> = families
+            .iter()
+            .take(MAX_FAMILY_CANDIDATES)
+            .map(|name| pick(Some(name)))
+            .filter(|(family, _)| matches!(family, FamilyChoice::Book { .. }))
+            .collect();
+        let monospace = families.iter().any(|name| {
+            name.eq_ignore_ascii_case("monospace") || name.eq_ignore_ascii_case("mono")
+        });
+        let head = if monospace {
+            FamilyChoice::Monospace
+        } else {
+            FamilyChoice::Body
+        };
+        (head, books)
+    });
+    let mincho = families
+        .iter()
+        .find_map(|name| match name.to_ascii_lowercase().as_str() {
+            "serif" => Some(true),
+            "sans-serif" | "sans" | "monospace" | "mono" | "cursive" | "fantasy" => Some(false),
+            _ => None,
+        });
+    let (mut family, mut unicode_ranges) = pick(families.first().copied());
+    let (mut fallback_family, _) = pick(families.get(1).copied());
+    let mut family_rest: Vec<FamilyChoice> = families
+        .iter()
+        .skip(1)
+        .take(MAX_FAMILY_CANDIDATES)
+        .map(|name| pick(Some(name)).0)
+        .collect();
+    let mut mincho = mincho;
+    let mut book_faces = Vec::new();
+    if let Some((head, books)) = replaced {
+        family = head;
+        fallback_family = FamilyChoice::Body;
+        family_rest = Vec::new();
+        unicode_ranges = Vec::new();
+        mincho = None;
+        book_faces = books;
+    }
+    FamilyPick {
+        family,
+        mincho,
+        unicode_ranges,
+        fallback_family,
+        family_rest,
+        book_faces,
+    }
+}
+
 /// `from-font` を指定した要素の字体の指定を、その要素と同じ規則で選び方にする。
 #[inline(never)]
 fn adjust_face(
     face: &crate::css::FromFontFace,
-    style: &ComputedStyle,
     settings: &LayoutSettings,
     font_aliases: &FontTable,
 ) -> std::sync::Arc<AdjustFace> {
-    let mut own = style.clone();
-    own.from_font_face = None;
-    own.font_family.clone_from(&face.font_family);
-    own.user_font_family.clone_from(&face.user_font_family);
-    own.font_weight = face.font_weight;
-    own.italic = face.italic;
-    own.font_variation_settings = Default::default();
-    let shape = RunStyle::from_computed(&own, settings, font_aliases).shape;
-    std::sync::Arc::new((
-        shape.family.clone(),
-        shape.family_rest.clone(),
-        shape.weight,
-        shape.italic,
-    ))
+    let pick = pick_families(
+        face.user_font_family.as_deref().map(String::as_str),
+        face.font_family.as_deref(),
+        face.font_weight,
+        face.italic,
+        settings,
+        font_aliases,
+    );
+    std::sync::Arc::new((pick.family, pick.family_rest, face.font_weight, face.italic))
 }
 
 /// 下線の置き方。指定の無い縦書きの側線は、中国語の字では左に引く。
@@ -2128,104 +2240,21 @@ impl RunStyle {
         settings: &LayoutSettings,
         font_aliases: &FontTable,
     ) -> Self {
-        // 本の指定を使わない設定でも、利用者のシートの指定は残す。
-        let users = style
-            .user_font_family
-            .as_deref()
-            .map(String::as_str)
-            .filter(|_| settings.override_css_font_family);
-        let families: Vec<&str> = users
-            .or(style.font_family.as_deref())
-            .map(|list| {
-                list.split(',')
-                    .map(|f| f.trim())
-                    .filter(|f| !f.is_empty())
-                    .filter_map(|f| book_family_name(f, font_aliases))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let pick = |name: Option<&str>| -> (FamilyChoice, Vec<(u32, u32)>) {
-            match name {
-                None => (FamilyChoice::Body, Vec::new()),
-                Some(MATH_GENERIC) => (FamilyChoice::Math, Vec::new()),
-                Some(name) => match name.to_ascii_lowercase().as_str() {
-                    "serif" => (FamilyChoice::Body, Vec::new()),
-                    "sans-serif" | "sans" => (FamilyChoice::SansSerif, Vec::new()),
-                    "monospace" | "mono" => (FamilyChoice::Monospace, Vec::new()),
-                    "cursive" => (FamilyChoice::Cursive, Vec::new()),
-                    "fantasy" => (FamilyChoice::Fantasy, Vec::new()),
-                    // 章が宣言して読めない family は、無い family。利用者が選んだ字体の名前は
-                    // 本の宣言に縛られない。
-                    _ if users.is_none() && font_aliases.is_absent(name) => {
-                        (FamilyChoice::Name("".into()), Vec::new())
-                    }
-                    _ => match resolve_font_alias_entry(
-                        font_aliases,
-                        name,
-                        style.font_weight,
-                        style.italic,
-                    ) {
-                        Some(alias) => (
-                            FamilyChoice::Book {
-                                name: alias.actual.as_str().into(),
-                                weights: (alias.weight, alias.weight_max),
-                            },
-                            alias.unicode_ranges.to_vec(),
-                        ),
-                        // The internal name of a book font is not a name a style sheet
-                        // can use: it counts as a family that is not installed.
-                        None if name.starts_with(crate::fonts::BOOK_FAMILY_PREFIX) => {
-                            (FamilyChoice::Name("".into()), Vec::new())
-                        }
-                        None => (FamilyChoice::Name(name.into()), Vec::new()),
-                    },
-                },
-            }
-        };
-        // 本の並びを使わない設定。等幅を頼む並び（`code`・`pre`）は等幅のままにする。
-        let replace = settings.override_css_font_family && users.is_none() && !families.is_empty();
-        let replaced = replace.then(|| {
-            let books: Vec<(FamilyChoice, Vec<(u32, u32)>)> = families
-                .iter()
-                .take(MAX_FAMILY_CANDIDATES)
-                .map(|name| pick(Some(name)))
-                .filter(|(family, _)| matches!(family, FamilyChoice::Book { .. }))
-                .collect();
-            let monospace = families.iter().any(|name| {
-                name.eq_ignore_ascii_case("monospace") || name.eq_ignore_ascii_case("mono")
-            });
-            let head = if monospace {
-                FamilyChoice::Monospace
-            } else {
-                FamilyChoice::Body
-            };
-            (head, books)
-        });
-        let mincho = families
-            .iter()
-            .find_map(|name| match name.to_ascii_lowercase().as_str() {
-                "serif" => Some(true),
-                "sans-serif" | "sans" | "monospace" | "mono" | "cursive" | "fantasy" => Some(false),
-                _ => None,
-            });
-        let (mut family, mut unicode_ranges) = pick(families.first().copied());
-        let (mut fallback_family, _) = pick(families.get(1).copied());
-        let mut family_rest: Vec<FamilyChoice> = families
-            .iter()
-            .skip(1)
-            .take(MAX_FAMILY_CANDIDATES)
-            .map(|name| pick(Some(name)).0)
-            .collect();
-        let mut mincho = mincho;
-        let mut book_faces = Vec::new();
-        if let Some((head, books)) = replaced {
-            family = head;
-            fallback_family = FamilyChoice::Body;
-            family_rest = Vec::new();
-            unicode_ranges = Vec::new();
-            mincho = None;
-            book_faces = books;
-        }
+        let FamilyPick {
+            family,
+            mincho,
+            unicode_ranges,
+            fallback_family,
+            family_rest,
+            book_faces,
+        } = pick_families(
+            style.user_font_family.as_deref().map(String::as_str),
+            style.font_family.as_deref(),
+            style.font_weight,
+            style.italic,
+            settings,
+            font_aliases,
+        );
         // Theme colour: overrides CSS when asked, otherwise only
         // replaces the unset default (link colour etc. survive).
         let mut color = match settings.text_color {
@@ -2295,7 +2324,7 @@ impl RunStyle {
                     .from_font_face
                     .as_deref()
                     .filter(|_| style.font_size_adjust.is_from_font())
-                    .map(|face| adjust_face(face, style, settings, font_aliases)),
+                    .map(|face| adjust_face(face, settings, font_aliases)),
                 hidden: !shown,
                 emphasis: shown && style.text_emphasis,
                 emphasis_mark: style.emphasis_mark.clone(),
@@ -6888,38 +6917,103 @@ struct ImageFit {
     dy: f32,
 }
 
-/// 画像の大きさを `max-width` と `max-height` で切る。`given` は幅と高さの指定の有無。
-/// 指定の無い側は、切った側の比に合わせる。HTML の属性だけで大きさを決めた画像は、ページに
-/// 収めるときと同じく比を保って縮める。
+/// 画像の `min-*`・`max-*`。(幅, 高さ) の組で、指定の無い下限は 0、上限は無限大。
+#[derive(Debug, Clone, Copy)]
+struct ImageLimits {
+    min: (f32, f32),
+    max: (f32, f32),
+}
+
+impl ImageLimits {
+    /// 幅の `min`・`max` の割合は `base`（包む箱の内容の長さ）に掛ける。`base` が無いときと縦組みでは
+    /// 解いた値のまま（`width` と同じ）。下限が上限より大きければ下限が勝つ。
+    fn of(style: &ComputedStyle, base: Option<f32>, vertical: bool) -> Self {
+        let width = |px: Option<f32>, slot: usize| match base {
+            Some(base) => width_px(px, style.size_pct[slot], base, vertical),
+            None => px,
+        };
+        let min = (
+            width(style.min_width, 4).unwrap_or(0.0).max(0.0),
+            style.min_height.unwrap_or(0.0).max(0.0),
+        );
+        let max = (
+            width(style.max_width, 2).map_or(f32::INFINITY, |m| m.max(min.0)),
+            style.max_height.map_or(f32::INFINITY, |m| m.max(min.1)),
+        );
+        Self { min, max }
+    }
+
+    fn is_none(&self) -> bool {
+        self.min == (0.0, 0.0) && self.max == (f32::INFINITY, f32::INFINITY)
+    }
+
+    /// 割合を解いた上下限を、後で画像を置く指定に書く。
+    fn write(&self, style: &mut ComputedStyle) {
+        let set = |v: f32| (v > 0.0 && v.is_finite()).then_some(v);
+        (style.min_width, style.min_height) = (set(self.min.0), set(self.min.1));
+        style.max_width = self.max.0.is_finite().then_some(self.max.0);
+        style.max_height = self.max.1.is_finite().then_some(self.max.1);
+    }
+}
+
+/// `min-*`・`max-*` を画像の大きさに効かせる（CSS の置き換え要素の決まり）。`given` は幅と高さの
+/// 指定の有無。片方だけ指定した大きさは、もう片方を比 `ratio` から出し直し、どちらも無ければ比を
+/// 保って縮め、下限に足りなければ広げる。両方指定した箱と、HTML の属性だけの大きさは辺ごとに切る
+/// （属性だけの大きさは比を保つ）。
 fn cap_image_size(
     (w, h): (f32, f32),
     given: (bool, bool),
     ratio: f32,
-    style: &ComputedStyle,
+    limits: &ImageLimits,
+    from_attributes: bool,
 ) -> (f32, f32) {
-    if style.max_width.is_none() && style.max_height.is_none() {
+    if limits.is_none() {
         return (w, h);
     }
-    let max_w = style.max_width.map_or(f32::INFINITY, |m| m.max(0.0));
-    let max_h = style.max_height.map_or(f32::INFINITY, |m| m.max(0.0));
+    let ImageLimits { min, max } = *limits;
+    let finite = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let (w, h) = (finite(w), finite(h));
+    // 下限は有限で、上限は下限以上なので、結果は有限になる。
+    let clamp = |v: f32, lo: f32, hi: f32| finite(v).min(hi).max(lo);
+    let each = || (clamp(w, min.0, max.0), clamp(h, min.1, max.1));
+    // 比を保つ大きさ。CSS の上下限の表の順に分ける。0 の辺は比が無いので、辺ごとに切る。
+    let keep_ratio = || {
+        if w == 0.0 || h == 0.0 {
+            return each();
+        }
+        let (by_width, by_height) = (h / w, w / h);
+        let (wide, narrow) = (w > max.0, w < min.0);
+        let (tall, short) = (h > max.1, h < min.1);
+        match (wide, narrow, tall, short) {
+            (true, _, true, _) if max.0 / w <= max.1 / h => {
+                (max.0, clamp(max.0 * by_width, min.1, max.1))
+            }
+            (true, _, true, _) => (clamp(max.1 * by_height, min.0, max.0), max.1),
+            (_, true, _, true) if min.0 / w <= min.1 / h => {
+                (clamp(min.1 * by_height, min.0, max.0), min.1)
+            }
+            (_, true, _, true) => (min.0, clamp(min.0 * by_width, min.1, max.1)),
+            (_, true, true, _) => (min.0, max.1),
+            (true, _, _, true) => (max.0, min.1),
+            (true, ..) => (max.0, clamp(max.0 * by_width, min.1, max.1)),
+            (_, true, ..) => (min.0, clamp(min.0 * by_width, min.1, max.1)),
+            (_, _, true, _) => (clamp(max.1 * by_height, min.0, max.0), max.1),
+            (_, _, _, true) => (clamp(min.1 * by_height, min.0, max.0), min.1),
+            _ => (w, h),
+        }
+    };
     match given {
-        _ if style.flags.size_from_attributes() => {
-            let scale = (max_w / w).min(max_h / h).min(1.0);
-            (w * scale, h * scale)
-        }
-        (false, false) => {
-            let scale = (max_w / w).min(max_h / h).min(1.0);
-            (w * scale, h * scale)
-        }
+        _ if from_attributes => keep_ratio(),
+        (false, false) => keep_ratio(),
         (true, false) => {
-            let w = w.min(max_w);
-            (w, (w / ratio).min(max_h))
+            let w = clamp(w, min.0, max.0);
+            (w, clamp(w / ratio, min.1, max.1))
         }
         (false, true) => {
-            let h = h.min(max_h);
-            ((h * ratio).min(max_w), h)
+            let h = clamp(h, min.1, max.1);
+            (clamp(h * ratio, min.0, max.0), h)
         }
-        (true, true) => (w.min(max_w), h.min(max_h)),
+        (true, true) => each(),
     }
 }
 
@@ -6958,7 +7052,13 @@ fn image_fit(
     }
     if let Some(st) = style {
         let ratio = st.aspect_ratio.filter(|r| *r > 0.0).unwrap_or(iw / ih);
-        (w, h) = cap_image_size((w, h), (width.is_some(), height.is_some()), ratio, st);
+        (w, h) = cap_image_size(
+            (w, h),
+            (width.is_some(), height.is_some()),
+            ratio,
+            &ImageLimits::of(st, None, false),
+            st.flags.size_from_attributes(),
+        );
     }
     // 片方を比から出したときと、両方が HTML の属性のときは、ページに収めるのに比を保って縮める。
     // CSS で両方を決めた箱は、はみ出す辺だけを切り詰める。
@@ -7682,6 +7782,7 @@ impl Generator<'_, '_, '_> {
             self.vertical,
             self.line,
             false,
+            &ImageLimits::of(style, None, self.vertical),
         )
         .unwrap_or_else(|| {
             let (w, h) = (image.width().max(1) as f32, image.height().max(1) as f32);
@@ -10656,6 +10757,7 @@ fn small_inline_image(
     vertical: bool,
     line: LineExtent,
     tall: bool,
+    limits: &ImageLimits,
 ) -> Option<(f32, f32, f32)> {
     if style.object_fit.is_some()
         || style.aspect_ratio.is_some()
@@ -10680,7 +10782,13 @@ fn small_inline_image(
         (None, Some(h)) => (iw * h / ih, h),
         (None, None) => (iw, ih),
     };
-    let (w, h) = cap_image_size((w, h), (size.0.is_some(), size.1.is_some()), iw / ih, style);
+    let (w, h) = cap_image_size(
+        (w, h),
+        (size.0.is_some(), size.1.is_some()),
+        iw / ih,
+        limits,
+        style.flags.size_from_attributes(),
+    );
     if !(w > 0.0 && h > 0.0) {
         return None;
     }
@@ -10706,9 +10814,9 @@ fn cell_image(
     style: &ComputedStyle,
     size: (Option<f32>, Option<f32>),
     vertical: bool,
-    length: f32,
-    across: f32,
+    (length, across): (f32, f32),
     paper: bool,
+    limits: &ImageLimits,
 ) -> Option<(f32, f32, f32)> {
     let (w, h, rise) = small_inline_image(
         image,
@@ -10721,6 +10829,7 @@ fn cell_image(
             cross: f32::INFINITY,
         },
         false,
+        limits,
     )?;
     let (along, cross) = if vertical { (h, w) } else { (w, h) };
     let scale = match paper {
@@ -11245,9 +11354,9 @@ fn width_px(px: Option<f32>, pct: u16, base: f32, vertical: bool) -> Option<f32>
 }
 
 /// 縦組みの高さの指定。行の向きの長さなので、割合は包む箱の内容の高さ `base` に掛ける。
-fn vertical_height_px(style: &ComputedStyle, base: f32) -> Option<f32> {
-    match style.size_pct[1] {
-        0 => style.height,
+fn vertical_px(px: Option<f32>, pct: u16, base: f32) -> Option<f32> {
+    match pct {
+        0 => px,
         crate::css::ZERO_PERCENT => Some(0.0),
         pct => Some(base * f32::from(pct) / 10_000.0),
     }
@@ -11263,9 +11372,29 @@ struct OverlayBoxes {
     children: Option<HashMap<u32, Vec<ElemId>>>,
     /// 行の番号 -> 当たるか。
     known: HashMap<u32, bool>,
+    /// 空白でない字を直に持つ行。初めて要るときに、残りの塊を 1 回なめて集める。
+    text_rows: Option<HashSet<u32>>,
 }
 
 impl OverlayBoxes {
+    /// `row` が、空白でない字を直に持つか。直に字を持つ箱は、中身が流れの中にある。`blocks` は
+    /// 今の塊とその後の塊。`row` を含む塊のうち最初の物で初めて問うので、前の塊は見なくてよい。
+    fn has_text<'a>(&mut self, row: ElemId, blocks: impl Iterator<Item = &'a Block>) -> bool {
+        self.text_rows
+            .get_or_insert_with(|| {
+                blocks
+                    .flat_map(|block| &block.inlines)
+                    .filter_map(|inline| match inline {
+                        Inline::Text { text, ctx, .. } if !text.trim().is_empty() => {
+                            Some(ctx.elem.index() as u32)
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .contains(&(row.index() as u32))
+    }
+
     fn holds(
         &mut self,
         row: ElemId,
@@ -11428,6 +11557,16 @@ fn resolve_percent_boxes(
             style.display,
             Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
         );
+        // 段組みの段の間の割合は、段を持つ箱の内容の長さに掛ける。
+        if style.gap_pct != 0
+            && !in_items
+            && (style.column_count.is_some() || style.column_width.is_some())
+        {
+            let gap = base * f32::from(style.gap_pct) / 10_000.0;
+            let solved = std::sync::Arc::make_mut(style);
+            solved.column_gap = Some(gap);
+            solved.gap_pct = 0;
+        }
     }
     Some(base)
 }
@@ -12090,8 +12229,20 @@ fn pop_cluster(line: &mut Vec<Item>, moved: &mut Vec<Item>) {
 
 /// Drop trailing space items from a finished line (they would
 /// otherwise eat into the justification slack).
-/// 全角の空白の字形は、下線や背景を描くので残し、揃える幅にだけ数えない（[`hung_tail`]）。
+/// 全角の空白と、折り返した行の保つ半角の空白の字形は、下線や背景を描くので残し、揃える幅に
+/// だけ数えない（[`hung_tail`]）。
 fn trim_trailing_spaces(line: &mut Vec<Item>) {
+    while match line.last() {
+        Some(Item::Space(..)) => true,
+        Some(Item::Glyph(g)) => g.ch == ' ' && g.marks.kept() == Kept::No,
+        _ => false,
+    } {
+        line.pop();
+    }
+}
+
+/// 段落の最後の行の末の空白は、保つ指定でも取る。
+fn trim_last_line_spaces(line: &mut Vec<Item>) {
     while match line.last() {
         Some(Item::Space(..)) => true,
         Some(Item::Glyph(g)) => g.ch == ' ',
@@ -12101,7 +12252,8 @@ fn trim_trailing_spaces(line: &mut Vec<Item>) {
     }
 }
 
-/// 折り返した行の末にぶら下がる、全角の空白の字形とその間の半角の空白を除いた項目の数。
+/// 折り返した行の末にぶら下がる、全角の空白と保つ半角の空白の字形、その間の半角の空白を除いた
+/// 項目の数。
 /// 段落の終わりと改行の前の行は除かない。空白だけの行も除かない。行の末尾を空ける印が
 /// あれば、その前の並びを除き、空ける長さは別に返して揃える幅に数える。
 fn hung_tail(line: &Line) -> (usize, f32) {
@@ -12110,7 +12262,7 @@ fn hung_tail(line: &Line) -> (usize, f32) {
         Some((Item::EndInset(px), body)) => (body, *px),
         _ => (line.items.as_slice(), 0.0),
     };
-    if line.ends_paragraph || !body.last().is_some_and(is_ideographic_space) {
+    if line.ends_paragraph || !body.last().is_some_and(is_hanging_space) {
         return all;
     }
     body.iter()
@@ -12128,7 +12280,13 @@ fn is_ideographic_space(item: &Item) -> bool {
     }
 }
 
-/// 全角の空白を、行の幅に数えない形にする。
+/// 行の末に来たら行の外へ出る空白。[`is_ideographic_space`] と、折り返せる所の保つ半角の空白。
+fn is_hanging_space(item: &Item) -> bool {
+    is_ideographic_space(item)
+        || matches!(item, Item::Glyph(g) if g.ch == ' ' && g.marks.kept() == Kept::Space)
+}
+
+/// 行の末の空白を、行の幅に数えない形にする。
 fn hung_space(item: &Item) -> Item {
     let mut hung = item.clone();
     match &mut hung {
@@ -13327,18 +13485,14 @@ impl<'a> LineBreaker<'a> {
                     }
                 }
             }
-            // 行に入らない全角の空白は、CSS の行末の空白と同じく行の外へ出し、次の行の頭に
+            // 行に入らない全角の空白と保つ半角の空白は、CSS の行末の空白と同じく行の外へ出し、次の行の頭に
             // 置かない。幅 0 で行に置くので、続く改行や段落の終わりはこの行を閉じる。空白の後ろが
             // 行の頭に置けない字なら、今までどおり前の字ごと送る。
-            if !self.nowrap
-                && used + adv > max_len
-                && !line.is_empty()
-                && is_ideographic_space(item)
-            {
+            if !self.nowrap && used + adv > max_len && !line.is_empty() && is_hanging_space(item) {
                 // 続く空白を先まで読むのは、並びにつき 1 回だけ。
                 let after_hung = line
                     .last()
-                    .is_some_and(|last| is_ideographic_space(last) && last.advance() == 0.0);
+                    .is_some_and(|last| is_hanging_space(last) && last.advance() == 0.0);
                 let hangs = after_hung
                     || (self.pos >= self.unhung_end && {
                         let mut spaces = 0usize;
@@ -13349,7 +13503,7 @@ impl<'a> LineBreaker<'a> {
                                 SPACE_LOOKAHEAD_WORK.with(|c| c.set(c.get() + 1));
                             })
                             .find(|i| {
-                                let space = is_ideographic_space(i);
+                                let space = is_hanging_space(i);
                                 spaces += usize::from(space);
                                 !space
                             })
@@ -13641,7 +13795,7 @@ impl<'a> LineBreaker<'a> {
             line.push(item.clone());
             self.consume();
         }
-        trim_trailing_spaces(&mut line);
+        trim_last_line_spaces(&mut line);
         if line.is_empty() {
             None
         } else {
@@ -17286,7 +17440,7 @@ fn layout_container(
             };
             let specified = basis.or(if row {
                 if vertical {
-                    vertical_height_px(style, main_avail)
+                    vertical_px(style.height, style.size_pct[1], main_avail)
                 } else {
                     width_px(style.width, style.size_pct[0], main_avail, vertical)
                 }
@@ -17315,15 +17469,21 @@ fn layout_container(
             let grows = !row && contents[i].grows;
             let base = if grows { base.max(content) } else { base };
             let mut base = base.clamp(1.0, main_avail.max(1.0));
-            if let Some(min) = if row {
+            // 主の向きの下限と上限。横組みの行と縦組みの積みは幅、ほかは高さ。
+            let wide = row != vertical;
+            if let Some(min) = if wide {
                 width_px(style.min_width, style.size_pct[4], main_avail, vertical)
+            } else if row {
+                vertical_px(style.min_height, style.size_pct[5], main_avail)
             } else {
                 style.min_height
             } {
                 base = base.max(min);
             }
-            if let Some(max) = if row {
+            if let Some(max) = if wide {
                 width_px(style.max_width, style.size_pct[2], main_avail, vertical)
+            } else if row {
+                vertical_px(style.max_height, style.size_pct[3], main_avail)
             } else {
                 style.max_height
             } {
@@ -17515,7 +17675,7 @@ fn specified_cross(
 ) -> f32 {
     let style = &contents[i].style;
     let specified = if vertical {
-        vertical_height_px(style, inline_avail)
+        vertical_px(style.height, style.size_pct[1], inline_avail)
     } else {
         width_px(style.width, style.size_pct[0], inline_avail, vertical)
     };

@@ -306,12 +306,7 @@ pub(super) fn chapter_segments(
             |depth, node, style| {
                 let row = block_rows[depth];
                 // 空白でない字を直に持つ箱は、中身が流れの中にある。
-                let text = depth + 1 == block_rows.len()
-                    && block.inlines.iter().any(|inline| {
-                        matches!(inline, Inline::Text { text, ctx, .. }
-                            if ctx.elem == row && !text.trim().is_empty())
-                    });
-                !text
+                !overlay_boxes.has_text(row, std::iter::once(&block).chain(blocks.as_slice()))
                     && overlay_boxes.holds(row, style, elems, |child| {
                         let mut refs = block_refs[..=depth].to_vec();
                         refs.push(elems.get(child));
@@ -3115,13 +3110,10 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                     // 字のある段落の中の、大きさの指定の無い `svg` は、行と欄で同じ大きさにする。
                     // `%` の幅は包む箱の内容の幅が基準。縦組みの幅は積む向きで、包む箱の
                     // 幅が決まらないので、紙の幅に対して解いた値のままにする。
-                    // `max-width` の割合も、幅と同じく包む箱の長さに掛ける。
-                    let mut img_style = img_style;
-                    let max_pct = img_style.size_pct[2];
-                    if let Some(base) = content_length.filter(|_| max_pct != 0) {
-                        let max = width_px(img_style.max_width, max_pct, base, vertical);
-                        std::sync::Arc::make_mut(&mut img_style).max_width = max;
-                    }
+                    // `min-width`・`max-width` の割合も、幅と同じく包む箱の長さに掛ける。
+                    let limits = ImageLimits::of(&img_style, content_length, vertical);
+                    let solve_limits = |style: &mut ComputedStyle| limits.write(style);
+                    let percent_limits = img_style.size_pct[2] != 0 || img_style.size_pct[4] != 0;
                     let mut size = (img_style.width, img_style.height);
                     if let Some(base) = content_length {
                         size.0 = width_px(size.0, img_style.size_pct[0], base, vertical);
@@ -3149,7 +3141,9 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                         .then(|| {
                             // 向きを変えた箱は行を送りで積むので、背の高い画像は入れない。
                             let tall = writing_override.is_none();
-                            small_inline_image(&img, &img_style, size, vertical, line, tall)
+                            small_inline_image(
+                                &img, &img_style, size, vertical, line, tall, &limits,
+                            )
                         })
                         .flatten()
                         .or_else(|| {
@@ -3164,9 +3158,9 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                                         &img_style,
                                         size,
                                         vertical,
-                                        line.length,
-                                        across,
+                                        (line.length, across),
                                         run_shared.paper,
+                                        &limits,
                                     )
                                 })
                                 .flatten()
@@ -3228,7 +3222,13 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                         object_fit: img_style.object_fit,
                         object_position: img_style.object_position,
                         container: container_tag.clone(),
-                        style: Some(Box::new((*img_style).clone())),
+                        style: Some(Box::new({
+                            let mut placed = (*img_style).clone();
+                            if percent_limits {
+                                solve_limits(&mut placed);
+                            }
+                            placed
+                        })),
                         out_of_flow: out_of_flow().or_else(|| {
                             if !matches!(img_style.position, Position::Absolute | Position::Fixed) {
                                 return None;
@@ -3252,7 +3252,13 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                                 |ancestors| {
                                     Box::new(OutOfFlow {
                                         elem: ctx.elem,
-                                        style: img_style.clone(),
+                                        style: {
+                                            let mut placed = img_style.clone();
+                                            if percent_limits {
+                                                solve_limits(std::sync::Arc::make_mut(&mut placed));
+                                            }
+                                            placed
+                                        },
                                         inner_box: false,
                                         image: true,
                                         ancestors,

@@ -482,3 +482,70 @@ fn a_grid_row_gap_percentage_without_a_height_is_taken_from_the_content_height()
         assert_eq!(block(&some[2]), block(&none[2]), "{vertical}");
     }
 }
+
+/// 段の間の割合は、段を持つ箱の内容の長さに掛け、中の段落の余白は引かない。
+#[test]
+fn a_multicolumn_gap_percentage_ignores_the_margins_inside_the_columns() {
+    let body = format!("<div class=\"c\"><p>{}</p></div>", "あ".repeat(30));
+    for vertical in [false, true] {
+        let lay = |gap: &str| {
+            let side = if vertical { "top" } else { "left" };
+            let css = format!(
+                ".c {{ column-count: 2; padding: 20px; column-gap: {gap} }} \
+                 .c p {{ margin-{side}: 10px }}"
+            );
+            places(&css, &body, vertical)
+        };
+        assert_eq!(lay("10%"), lay("16px"), "{vertical}");
+    }
+}
+
+/// 字と、塊の位置指定の子の両方を持つ箱は、どの塊から見ても重ねる箱ではない。
+#[test]
+fn a_box_with_text_and_positioned_blocks_keeps_its_ratio_padding() {
+    for body in ["い<div class=\"a\">う</div>", "<div class=\"a\">う</div>い"] {
+        let body = format!("<p>あ</p><div class=\"v\">{body}</div><p>え</p>");
+        let lay = |pad: &str| {
+            let css = format!(".v {{ padding-top: {pad} }} .a {{ position: absolute }}");
+            all_places(&css, &body, false)
+        };
+        assert_eq!(lay("50%"), lay("100px"), "{body}");
+    }
+}
+
+#[test]
+fn a_row_gap_percentage_follows_box_sizing_wrapping_and_a_later_length() {
+    let body = "<div class=\"f\"><p class=\"w\">あ</p><p class=\"w\">い</p></div>";
+    let same_places = |a: &str, b: &str| {
+        assert_eq!(places(a, body, false), places(b, body, false), "{a}");
+    };
+    let column = "display: flex; flex-direction: column";
+    same_places(
+        &format!(".f {{ {column}; height: 200px; padding: 20px; box-sizing: border-box; row-gap: 10% }}"),
+        &format!(".f {{ {column}; height: 200px; padding: 20px; box-sizing: border-box; row-gap: 16px }}"),
+    );
+    let wrap = "display: flex; flex-wrap: wrap; height: 200px";
+    same_places(
+        &format!(".f {{ {wrap}; row-gap: 10% }} .w {{ width: 100% }}"),
+        &format!(".f {{ {wrap}; row-gap: 20px }} .w {{ width: 100% }}"),
+    );
+    same_places(
+        &format!(".f {{ {column}; height: 200px; row-gap: 10%; row-gap: 8px }}"),
+        &format!(".f {{ {column}; height: 200px; row-gap: 8px }}"),
+    );
+}
+
+/// 縦組みの行に並べる flex の主の向きは高さなので、`min-height` と `max-height` が効く。
+#[test]
+fn a_vertical_flex_row_reads_the_minimum_and_maximum_height() {
+    let body = "<div class=\"f\"><p class=\"a\">あ</p><p>い</p></div>";
+    let lay = |item: &str| {
+        let css = format!(".f {{ display: flex }} .a {{ {item} }}");
+        places(&css, body, true)
+    };
+    let gap = |p: &[(char, f32, f32)]| p[1].1 - p[0].1;
+    assert!(gap(&lay("min-height: 150px")) >= 149.0);
+    assert_eq!(lay("min-height: 75%"), lay("min-height: 150px"));
+    assert_eq!(lay("height: 150px; max-height: 50%"), lay("height: 100px"));
+    assert_eq!(lay("min-width: 150px"), lay(""));
+}
