@@ -367,6 +367,8 @@ pub struct Inner {
     pub(crate) title_entries: std::sync::OnceLock<Box<[u32]>>,
     /// 章ごとの `id` の位置の覚え。
     pub(crate) anchors: Arc<crate::anchor_table::AnchorTable>,
+    /// メモリに無い資源を読む元。EPUB と Web Publication だけが持つ。
+    pub(crate) source: Option<Arc<crate::resource::Source>>,
 }
 
 // クレートの中は欄を `book.欄` で読む。
@@ -473,6 +475,8 @@ pub(crate) struct BookParts {
     pub(crate) content_features: Vec<String>,
     pub(crate) format: Option<crate::formats::Format>,
     pub(crate) protection: crate::info::Protection,
+    /// 音声か動画の項目を挙げている。読み手から開いた本が、読み手を持つかを決める。
+    pub(crate) media: bool,
 }
 
 impl BookParts {
@@ -521,6 +525,7 @@ impl BookParts {
             content_features,
             format,
             protection,
+            media: _,
         } = self;
         // 本全体の順は、自分の CSS を持たない章と、章が宣言しない family の面が競うときに使う。
         if font_orders.unlinked
@@ -549,6 +554,7 @@ impl BookParts {
             chapter_cache: ChapterCache::default(),
             title_entries: Default::default(),
             anchors: Default::default(),
+            source: None,
             sheet_totals,
             paper_sheets: Default::default(),
             font_orders,
@@ -1337,11 +1343,19 @@ impl OpenOptions {
     ///
     /// EPUB, CBZ and CB7 are read by seeking within the reader. Every other
     /// format is read into memory whole before it is opened, up to the file
-    /// size limit of its format, and 1 GiB where it has none. For now the book
-    /// does not keep the reader: it has been read and dropped when this
-    /// returns. A read or a seek of the reader that fails makes the opening
-    /// fail with [`ErrorKind::Io`], rather than give a
-    /// book with parts left out.
+    /// size limit of its format, and 1 GiB where it has none. A read or a seek
+    /// of the reader that fails makes the opening fail with [`ErrorKind::Io`],
+    /// rather than give a book with parts left out.
+    ///
+    /// An EPUB or a Web Publication that lists an audio or video file, or has a
+    /// media overlay, keeps the reader, and
+    /// [`Book::resource`] and [`Book::open_resource`] read from it for as long
+    /// as the book or a copy of it lives. A `Cursor` over the whole file stays
+    /// in memory with it. Every other book has dropped the reader when this
+    /// returns. Files are told apart by the media type the book declares, so a
+    /// book that lists its audio as something else, and has no media overlay,
+    /// does not keep the reader. A kept reader is taken to give the same bytes every time: a
+    /// change is noticed only when the check value of an entry differs.
     pub fn open_reader<R: std::io::Read + std::io::Seek + Send + 'static>(
         &self,
         reader: R,

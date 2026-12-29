@@ -314,6 +314,7 @@ mod pre_newline_tests;
 #[cfg(test)]
 mod pre_wrap_tests;
 pub mod reading;
+mod resource;
 #[cfg(test)]
 mod root_element_tests;
 #[cfg(all(test, feature = "epub"))]
@@ -773,6 +774,7 @@ pub use notes::{
     Footnote, FootnoteList, NoteKind, NoteReference, NoteReferenceList, PreparedLinks,
 };
 pub use pagination::Pagination;
+pub use resource::ResourceReader;
 pub use search::{
     HitVisibility, SearchHit, SearchOptions, SearchResults, SearchSummary, UnreadChapter,
 };

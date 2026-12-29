@@ -446,8 +446,11 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
 #[allow(unused_variables)] // どの feature も無効だと、どの枝も引数を使わない
 pub(crate) fn open_path(path: &Path, format: Format, options: &OpenOptions) -> Result<Book> {
     crate::cancel::scope(options.cancel_token.as_ref(), || {
+        let stamp = crate::resource::Stamp::before(path, format);
         let parts = open_path_as(path, format, options)?;
-        within_limits(with_format(parts, format).into_book(), options)
+        let mut book = within_limits(with_format(parts, format).into_book(), options)?;
+        crate::resource::keep_path(&mut book, path, stamp);
+        Ok(book)
     })
 }
 
@@ -661,11 +664,11 @@ pub(crate) fn open_reader_with<R: Read + Seek + Send + 'static>(
         reader.seek(SeekFrom::Start(0))?;
         let book = match format {
             #[cfg(feature = "epub")]
-            Format::Epub => crate::cancel::watched(reader, |reader| {
+            Format::Epub => crate::cancel::watched(&mut reader, |reader| {
                 crate::epub::open_epub_archive(reader, options)
             })?,
             #[cfg(feature = "comic")]
-            Format::Cbz => crate::cancel::watched(reader, |reader| {
+            Format::Cbz => crate::cancel::watched(&mut reader, |reader| {
                 crate::comic::open_cbz_reader(
                     reader,
                     Path::new(NO_TITLE),
@@ -673,7 +676,7 @@ pub(crate) fn open_reader_with<R: Read + Seek + Send + 'static>(
                 )
             })?,
             #[cfg(feature = "cb7")]
-            Format::Cb7 => crate::cancel::watched(reader, |reader| {
+            Format::Cb7 => crate::cancel::watched(&mut reader, |reader| {
                 crate::comic::open_cb7_reader(reader, Path::new(NO_TITLE))
             })?,
             // A format that is not built is refused before anything is read.
@@ -681,7 +684,7 @@ pub(crate) fn open_reader_with<R: Read + Seek + Send + 'static>(
             _ => {
                 let cap = crate::info::reader_cap(format);
                 let mut bytes = Vec::new();
-                crate::cancel::Stoppable(reader)
+                crate::cancel::Stoppable(&mut reader)
                     .take(cap + 1)
                     .read_to_end(&mut bytes)?;
                 if bytes.len() as u64 > cap {
@@ -690,7 +693,10 @@ pub(crate) fn open_reader_with<R: Read + Seek + Send + 'static>(
                 open_bytes_as(&bytes, format, options)?
             }
         };
-        within_limits(with_format(book, format).into_book(), options)
+        let media = book.media;
+        let mut book = within_limits(with_format(book, format).into_book(), options)?;
+        crate::resource::keep_reader(&mut book, reader, media);
+        Ok(book)
     })
 }
 
@@ -865,6 +871,8 @@ mod tests;
 pub(crate) mod web_archive;
 #[cfg(feature = "web")]
 mod webpub;
+#[cfg(feature = "web")]
+pub(crate) use webpub::resource_facts as webpub_resource_facts;
 #[cfg(feature = "aozora")]
 mod zip_book;
 

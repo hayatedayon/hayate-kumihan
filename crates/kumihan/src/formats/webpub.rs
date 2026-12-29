@@ -19,6 +19,55 @@ pub(crate) fn open_webpub_unguarded(path: &Path) -> Result<BookParts> {
     open_webpub_reader(std::fs::File::open(path)?, path)
 }
 
+/// リンクの指す、本の中の名前。ネットワーク上の物は `None`。
+fn href_of(link: &Json) -> Option<String> {
+    let href = link.get("href").and_then(|v| v.as_str())?;
+    let href = href.split('#').next().unwrap_or(href);
+    if href.contains("://") || href.starts_with("//") {
+        return None;
+    }
+    Some(percent_decode(href.trim_start_matches('/')))
+}
+
+/// 一覧表の全部のリンク。
+fn links(manifest: &Json) -> impl Iterator<Item = &Json> {
+    ["readingOrder", "resources", "links"]
+        .into_iter()
+        .filter_map(|key| manifest.get(key))
+        .flat_map(|items| items.as_arr())
+}
+
+/// 資源を後から読むときに要る、項目の種類と、暗号化された項目の名前。
+pub(crate) fn resource_facts<R: Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+) -> Result<(HashMap<String, String>, std::collections::HashSet<String>)> {
+    let entry = zip.by_name("manifest.json").map_err(Error::zip)?;
+    let mut bytes = Vec::new();
+    crate::cancel::Stoppable(entry)
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(Error::limit_exceeded("webpub manifest size"));
+    }
+    let manifest = parse_json(&bytes).map_err(|_| Error::unsupported("webpub manifest json"))?;
+    let mut types = HashMap::new();
+    let mut sealed = std::collections::HashSet::new();
+    for link in links(&manifest) {
+        let Some(href) = href_of(link) else { continue };
+        if link
+            .get("properties")
+            .and_then(|properties| properties.get("encrypted"))
+            .is_some()
+        {
+            sealed.insert(href.clone());
+        }
+        if let Some(media) = link.get("type").and_then(|v| v.as_str()) {
+            types.insert(href, media.to_string());
+        }
+    }
+    Ok((types, sealed))
+}
+
 /// [`open_webpub`] for any archive that can be read and sought. `path` only
 /// names the book when the manifest has no title.
 pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
@@ -75,14 +124,9 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
         metadata.creators.truncate(256);
     }
 
-    let href_of = |link: &Json| -> Option<String> {
-        let href = link.get("href").and_then(|v| v.as_str())?;
-        let href = href.split('#').next().unwrap_or(href);
-        if href.contains("://") || href.starts_with("//") {
-            return None;
-        }
-        Some(percent_decode(href.trim_start_matches('/')))
-    };
+    let media = links(&manifest)
+        .filter_map(|link| link.get("type").and_then(|v| v.as_str()))
+        .any(crate::resource::is_media);
     let mut chapters: Vec<ChapterPart> = Vec::new();
     let mut chapter_titles: Vec<String> = Vec::new();
     let mut total_chapter_bytes = 0usize;
@@ -280,6 +324,7 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
             metadata.language.as_deref(),
         );
     Ok(BookParts {
+        media,
         warnings: warnings.0,
         title,
         chapters,

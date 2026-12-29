@@ -415,6 +415,9 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         unique_id,
         overlay_durations,
     } = parse_package(&opf)?;
+    let media = manifest
+        .values()
+        .any(|item| crate::resource::is_media(&item.media));
     let encryption = read_xml_entry(&mut zip, "META-INF/encryption.xml").ok();
     let encrypted = encryption
         .as_deref()
@@ -457,6 +460,11 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
                 continue;
             }
             if item.href.contains("://") {
+                continue;
+            }
+            // 暗号のままのバイト列は持たない。一覧に載っていても中身が字体なら持つ。
+            if encrypted.contains(&full) && plain_head(&mut zip, &full, Held::Font) == Some(false) {
+                warnings.push(BookWarningKind::ResourceUnsupported, Some(&full));
                 continue;
             }
             // Fonts are counted in the order of the manifest, and one that
@@ -522,6 +530,11 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         if item.media.starts_with("image/") {
             let full = resolve(&opf_path, &item.href);
             if images.contains_key(&full) {
+                continue;
+            }
+            if encrypted.contains(&full) && plain_head(&mut zip, &full, Held::Image) == Some(false)
+            {
+                warnings.push(BookWarningKind::ResourceUnsupported, Some(&full));
                 continue;
             }
             if let Some(buf) = read_resource_shared(&mut zip, &full, holds, &mut reserve) {
@@ -761,6 +774,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
     let vertical =
         crate::direction::is_vertical(css_vertical, rtl_spine, metadata.language.as_deref());
     Ok(BookParts {
+        media,
         layered_css: false,
         font_orders,
         title,
@@ -903,6 +917,132 @@ pub(crate) fn encrypted_paths(xml: &str, opf_path: &str) -> std::collections::Ha
     paths
 }
 
+/// 本が持つ資源の種類。
+#[derive(Clone, Copy)]
+enum Held {
+    Image,
+    Font,
+}
+
+/// 頭を見るために読むバイト数。
+const HEAD_BYTES: u64 = 512;
+
+/// SVG の根の要素を、注釈や宣言を飛ばして探すバイト数。
+const SVG_HEAD_BYTES: u64 = 64 * 1024;
+
+/// 項目 `name` の頭が、暗号化していない `kind` の印で始まるか。読めなければ `None`。
+fn plain_head<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+    kind: Held,
+) -> Option<bool> {
+    let mut entry = zip.by_name(name).ok()?;
+    let mut head = Vec::new();
+    (&mut entry).take(HEAD_BYTES).read_to_end(&mut head).ok()?;
+    Some(match kind {
+        Held::Font => [
+            &[0x00, 0x01, 0x00, 0x00][..],
+            b"OTTO",
+            b"true",
+            b"ttcf",
+            b"wOFF",
+            b"wOF2",
+        ]
+        .iter()
+        .any(|magic| head.starts_with(magic)),
+        Held::Image => {
+            let raster = head.starts_with(b"\x89PNG")
+                || head.starts_with(&[0xFF, 0xD8])
+                || head.starts_with(b"GIF8")
+                || head.starts_with(&[0x1F, 0x8B])
+                || head.starts_with(b"BM")
+                || head.get(4..8) == Some(b"ftyp")
+                || (head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP"));
+            let markup = head
+                .strip_prefix(b"\xef\xbb\xbf")
+                .unwrap_or(&head)
+                .trim_ascii_start()
+                .starts_with(b"<");
+            raster
+                || (markup && {
+                    (&mut entry)
+                        .take(SVG_HEAD_BYTES - HEAD_BYTES)
+                        .read_to_end(&mut head)
+                        .ok()?;
+                    crate::image::root_is_svg(&head)
+                })
+        }
+    })
+}
+
+/// SMIL の `audio` の行き先。本の外の URL は、書かれたまま残す。
+fn audio_name(smil_href: &str, src: &str) -> String {
+    if crate::book::is_outside_url(src) {
+        src.to_string()
+    } else {
+        resolve(smil_href, src)
+    }
+}
+
+/// 字体の難読化を解く鍵と、頭から解くバイト数。
+pub(crate) type ObfuscationKey = (Arc<[u8]>, u64);
+
+/// 資源を後から読むときに要る、本の一覧表と暗号の一覧の中身。
+pub(crate) struct ResourceFacts {
+    /// 暗号化されていて、解けない項目。
+    pub(crate) sealed: std::collections::HashSet<String>,
+    /// 項目の種類。
+    pub(crate) types: HashMap<String, String>,
+    /// 難読化した項目の、鍵と解くバイト数。
+    pub(crate) keys: HashMap<String, ObfuscationKey>,
+}
+
+/// パッケージ文書 `opf_path` と `encryption.xml` を読む。
+pub(crate) fn resource_facts<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    opf_path: &str,
+) -> Result<ResourceFacts> {
+    let opf = read_xml_entry(zip, opf_path)?;
+    let package = parse_package(&opf)?;
+    let types = package
+        .manifest
+        .values()
+        .map(|item| (resolve(opf_path, &item.href), item.media.clone()))
+        .collect();
+    let mut facts = ResourceFacts {
+        sealed: Default::default(),
+        types,
+        keys: HashMap::new(),
+    };
+    // 暗号の一覧があるのに読めなければ、何が暗号か分からないので、渡さない。
+    if zip.index_for_name("META-INF/encryption.xml").is_none() {
+        return Ok(facts);
+    }
+    let encryption = read_xml_entry(zip, "META-INF/encryption.xml")?;
+    facts.sealed = encrypted_paths(&encryption, opf_path);
+    let (mut idpf, mut adobe) = (None, None);
+    for (path, algorithm) in parse_encryption(&encryption, opf_path) {
+        let made = match algorithm {
+            Obfuscation::Idfp => &mut idpf,
+            Obfuscation::Adobe => &mut adobe,
+        };
+        let key = made.get_or_insert_with(|| {
+            let uid = package.unique_id.as_deref()?;
+            let (key, count) = obfuscation_key(algorithm, uid)?;
+            Some((key.into(), count as u64))
+        });
+        match key {
+            Some(key) => {
+                facts.keys.insert(path, key.clone());
+            }
+            None => {
+                facts.sealed.insert(path);
+            }
+        }
+    }
+    Ok(facts)
+}
+
 /// Font obfuscation algorithms from META-INF/encryption.xml.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Obfuscation {
@@ -956,7 +1096,17 @@ fn parse_encryption(xml: &str, opf_path: &str) -> HashMap<String, Obfuscation> {
 /// Undo font obfuscation in place, per EPUB 3.3 § Font
 /// Obfuscation. `unique_id` is the package unique identifier.
 fn deobfuscate_font(bytes: &mut [u8], algo: Obfuscation, unique_id: &str) {
-    let (key, count): (Vec<u8>, usize) = match algo {
+    let Some((key, count)) = obfuscation_key(algo, unique_id) else {
+        return;
+    };
+    for (i, byte) in bytes.iter_mut().take(count).enumerate() {
+        *byte ^= key[i % key.len()];
+    }
+}
+
+/// 難読化を解く鍵と、頭から解くバイト数。識別子から鍵を作れなければ `None`。
+fn obfuscation_key(algo: Obfuscation, unique_id: &str) -> Option<(Vec<u8>, usize)> {
+    Some(match algo {
         Obfuscation::Idfp => {
             let uid: String = unique_id.chars().filter(|c| !c.is_whitespace()).collect();
             (sha1(uid.as_bytes()).to_vec(), 1040)
@@ -971,21 +1121,18 @@ fn deobfuscate_font(bytes: &mut [u8], algo: Obfuscation, unique_id: &str) {
                 .filter(|c| !c.is_whitespace() && *c != '-')
                 .collect();
             if !cleaned.len().is_multiple_of(2) || !cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
-                return;
+                return None;
             }
             let key: Vec<u8> = (0..cleaned.len())
                 .step_by(2)
                 .filter_map(|i| u8::from_str_radix(&cleaned[i..i + 2], 16).ok())
                 .collect();
             if key.is_empty() {
-                return;
+                return None;
             }
             (key, 1024)
         }
-    };
-    for (i, byte) in bytes.iter_mut().take(count).enumerate() {
-        *byte ^= key[i % key.len()];
-    }
+    })
 }
 
 /// Load the table of contents (EPUB 3 nav first, NCX fallback),
@@ -1178,7 +1325,7 @@ fn load_media_overlays<R: Read + Seek>(
                             clips.push(OverlayClip {
                                 fragment,
                                 audio_href: attr(&e, "src")
-                                    .map(|s| resolve(&smil_href, &decode_entities(&s)))
+                                    .map(|s| audio_name(&smil_href, &decode_entities(&s)))
                                     .unwrap_or_default(),
                                 clip_begin_ms: attr(&e, "clipBegin")
                                     .and_then(|v| parse_clock_ms(&v))

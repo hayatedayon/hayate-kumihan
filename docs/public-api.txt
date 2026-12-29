@@ -219,6 +219,8 @@ Book | struct | {  ..private }
     .page_labels:fn(self: &Self, pages: &[Page]) -> Result<Vec<PageLabel>>
     .dictionary_context:fn(self: &Self, selection: ChapterRange, context_chars: usize) -> Result<Option<DictionaryContext>>
     .heading_at:fn(self: &Self, position: BookPosition) -> Result<Option<String>>
+    .resource:fn(self: &Self, href: &str, cancel: &CancelToken) -> Result<Arc<[u8]>>
+    .open_resource:fn(self: &Self, href: &str) -> Result<ResourceReader>
     .search:fn(self: &Self, query: &str, options: &SearchOptions) -> Result<SearchResults>
     .search_each:fn(self: &Self, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<SearchSummary>
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Result<Option<ChapterRange>>
@@ -543,9 +545,10 @@ Error | struct | {  ..private }
     auto: Send, Sync, Unpin
     .kind:fn(self: &Self) -> ErrorKind
     .io_error_kind:fn(self: &Self) -> Option<std::io::ErrorKind>
+    .in_io:fn(error: &std::io::Error) -> Option<&Error>
     .chapter_index:fn(self: &Self) -> Option<usize>
     .new:fn<impl Into<String>>(kind: ErrorKind, message: impl Into) -> Self
-ErrorKind | enum [non_exhaustive] | { Io, Corrupt, Unsupported, LimitExceeded, NoFonts, Panicked, InvalidInput, Cancelled, NotFound, PasswordRequired, InvalidRegex }
+ErrorKind | enum [non_exhaustive] | { Io, Corrupt, Unsupported, LimitExceeded, NoFonts, Panicked, InvalidInput, Cancelled, NotFound, PasswordRequired, InvalidRegex, SourceChanged }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 FaceInfo | struct | {  ..private }
@@ -1158,6 +1161,13 @@ RectView | struct | {  ..private }
 Rendition | struct [non_exhaustive] | { layout: Option<String>, orientation: Option<String>, spread: Option<String>, flow: Option<String>, viewport: Option<Size<u32>> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+ResourceReader | struct | {  ..private }
+    traits: Debug, Read, Seek
+    auto: Send, Sync, Unpin
+    .with_cancel:fn(self: Self, cancel: CancelToken) -> Self
+    .len:fn(self: &Self) -> u64
+    .is_empty:fn(self: &Self) -> bool
+    .media_type:fn(self: &Self) -> Option<&str>
 Result | type_alias | = std::result::Result<T, E>
 RubyHandling | enum [non_exhaustive] | { Reading, Base }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
@@ -1482,6 +1492,8 @@ book::Book | struct | {  ..private }
     .page_labels:fn(self: &Self, pages: &[Page]) -> Result<Vec<PageLabel>>
     .dictionary_context:fn(self: &Self, selection: ChapterRange, context_chars: usize) -> Result<Option<DictionaryContext>>
     .heading_at:fn(self: &Self, position: BookPosition) -> Result<Option<String>>
+    .resource:fn(self: &Self, href: &str, cancel: &CancelToken) -> Result<Arc<[u8]>>
+    .open_resource:fn(self: &Self, href: &str) -> Result<ResourceReader>
     .search:fn(self: &Self, query: &str, options: &SearchOptions) -> Result<SearchResults>
     .search_each:fn(self: &Self, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<SearchSummary>
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Result<Option<ChapterRange>>

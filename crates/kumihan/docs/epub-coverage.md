@@ -67,7 +67,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | header/footer/main/nav/address等 | 対応済み | ブロックとして組版 |
 | q（引用符）、mark、code/kbd/samp/var、dfn/cite、abbr | 対応済み | UAスタイル |
 | hr、wbr、br | 対応済み | `<hr>`は本のCSSの罫線で描き（縦組みは縦の線）、本文に字を足さない |
-| audio/video | 対象外 | 方針としてデータ公開はしない。poster画像とフォールバック文の表示は従来どおり |
+| audio/video | 一部対応 | 要素の置き場や属性は公開しない。パスか読み手から開いた本は、中のファイルを `Book::resource`・`Book::open_resource` で読める。poster画像とフォールバック文の表示は従来どおり |
 | iframe/object/embed/canvas | 対象外 | 対応しない方針。フォールバック文の表示は従来どおり |
 | form/input/button | 対象外 | 方針としてデータ公開はしない。値・ラベル文の表示は従来どおり |
 | script | 対象外 | 実行しない。本文は読めることを保証 |
@@ -286,7 +286,8 @@ EPUB CSSプロファイルと電子書籍で使われるCSSを棚卸しし、
 - 外部リソース取得: ネットワーク通信をしない設計
 - アニメーション、audio/video/formのデータ公開:
   方針として対象外（フォールバック文・poster・値の
-  表示は従来どおり）。再生・対話そのものはアプリ側の仕事
+  表示は従来どおり）。再生・対話そのものはアプリ側の仕事で、
+  音声と動画のファイルは `Book::resource`・`Book::open_resource` で読める
 
 ## 追加形式・支援API（2026-12-08、2026-12-09最終監査で更新）
 

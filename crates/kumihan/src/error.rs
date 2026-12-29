@@ -64,6 +64,10 @@ pub enum ErrorKind {
     /// expression did not compile, the
     /// [`source`](std::error::Error::source) says where it is wrong.
     InvalidRegex,
+    /// The file a book was opened from changed after the book was opened, so
+    /// what [`Book::resource`](crate::Book::resource) reads from it can no
+    /// longer be trusted. Open the book again.
+    SourceChanged,
 }
 
 /// The error of every fallible public function that opens, lays out
@@ -113,6 +117,13 @@ impl Error {
             Detail::Io(error) => Some(error.kind()),
             _ => None,
         }
+    }
+
+    /// The library's error inside an I/O error, as a
+    /// [`ResourceReader`](crate::ResourceReader) gives it from `read`. `None`
+    /// for an I/O error that does not come from the library.
+    pub fn in_io(error: &std::io::Error) -> Option<&Error> {
+        error.get_ref()?.downcast_ref()
     }
 
     /// The chapter the failure is about, as an index in the reading order.
