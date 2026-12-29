@@ -13,6 +13,7 @@ use crate::book::{is_retryable_read, Book};
 use crate::contents::chapter_indexes;
 #[cfg(test)]
 use crate::contents::count_work;
+use crate::control::stop_if_cancelled;
 use crate::html::{
     is_blank_line_block, is_rule_mark, Block, ElemId, ElemTable, Inline, InlineContext,
     ParsedChapter, Piece,
@@ -745,7 +746,25 @@ impl Book {
     /// When a chapter cannot be read; [`Error::chapter_index`](crate::Error::chapter_index)
     /// says which.
     pub fn footnotes(&self) -> crate::Result<FootnoteList> {
+        self.footnotes_inner(None)
+    }
+
+    /// [`Book::footnotes`] that stops when `cancel` is cancelled. It looks at the
+    /// token before each chapter it reads, so the chapter being read is
+    /// finished first, and a cancellation that comes during the last one may
+    /// be too late.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Book::footnotes`], and
+    /// [`ErrorKind::Cancelled`].
+    pub fn footnotes_with(&self, cancel: &CancelToken) -> crate::Result<FootnoteList> {
+        self.footnotes_inner(Some(cancel))
+    }
+
+    fn footnotes_inner(&self, cancel: Option<&CancelToken>) -> crate::Result<FootnoteList> {
         crate::book::guard(|| {
+            stop_if_cancelled(cancel)?;
             if let Some(kept) = self.anchors.kept_notes() {
                 let set = kept?;
                 if let Some(unread) = set.unread.first() {
@@ -756,6 +775,7 @@ impl Book {
                     .notes
                     .chunk_by(|a, b| a.range.chapter_index() == b.range.chapter_index())
                 {
+                    stop_if_cancelled(cancel)?;
                     let chapter = notes[0].range.chapter_index();
                     let parsed = crate::contents::read_chapter(self, chapter)?;
                     found.extend(with_text(notes, &parsed.plain_text));
@@ -773,7 +793,7 @@ impl Book {
                 self,
                 &mut |index| crate::contents::read_chapter(self, index).map(Cow::Owned),
                 true,
-                None,
+                cancel,
             )?;
             // 次の呼び出しとリンクを引くときに使う。
             self.anchors.notes(|| {
@@ -790,9 +810,13 @@ impl Book {
 }
 
 /// 全部の章を解析する。
-fn read_chapters(book: &Book) -> crate::Result<Vec<ParsedChapter>> {
+fn read_chapters(book: &Book, cancel: Option<&CancelToken>) -> crate::Result<Vec<ParsedChapter>> {
+    stop_if_cancelled(cancel)?;
     (0..book.chapters.len())
-        .map(|index| crate::contents::read_chapter(book, index))
+        .map(|index| {
+            stop_if_cancelled(cancel)?;
+            crate::contents::read_chapter(book, index)
+        })
         .collect()
 }
 
@@ -871,14 +895,6 @@ struct Collected {
 
 /// 参照を何件回るごとに取り消しを見るか。
 const REFERENCES_PER_LOOK: usize = 1024;
-
-/// 取り消された `cancel` なら `Err`。
-fn stop_if_cancelled(cancel: Option<&CancelToken>) -> crate::Result<()> {
-    match cancel {
-        Some(cancel) if cancel.is_cancelled() => Err(crate::Error::cancelled()),
-        _ => Ok(()),
-    }
-}
 
 /// 本の注の一覧を作る。章は `load` で 1 つずつ受け取り、使い終えたら手放す。一覧が上限で切れても、
 /// 全部の章を 1 度は受け取る。型のある注と参照を全部の章から集めてから、まだ注の分からない参照がある行き先の章だけをもう 1 度受け取る。
@@ -1221,13 +1237,33 @@ impl Book {
     /// When a chapter cannot be read; [`Error::chapter_index`](crate::Error::chapter_index)
     /// says which.
     pub fn note_references(&self) -> crate::Result<NoteReferenceList> {
+        self.note_references_inner(None)
+    }
+
+    /// [`Book::note_references`] that stops when `cancel` is cancelled. It looks at the
+    /// token before each chapter it reads, so the chapter being read is
+    /// finished first, and a cancellation that comes during the last one may
+    /// be too late.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Book::note_references`], and
+    /// [`ErrorKind::Cancelled`].
+    pub fn note_references_with(&self, cancel: &CancelToken) -> crate::Result<NoteReferenceList> {
+        self.note_references_inner(Some(cancel))
+    }
+
+    fn note_references_inner(
+        &self,
+        cancel: Option<&CancelToken>,
+    ) -> crate::Result<NoteReferenceList> {
         crate::book::guard(|| {
-            let parsed = read_chapters(self)?;
+            let parsed = read_chapters(self, cancel)?;
             let Collected {
                 notes,
                 textless,
                 mut truncated,
-            } = collect_footnotes(self, &mut lent(&parsed), true, None)?;
+            } = collect_footnotes(self, &mut lent(&parsed), true, cancel)?;
             let (mut refs, cut) = raw_references(self, &parsed);
             truncated |= cut;
             let chapters = chapter_indexes(self);
@@ -1321,7 +1357,7 @@ impl Book {
     /// says which.
     pub fn footnote_for_href(&self, href: &str) -> crate::Result<Option<Footnote>> {
         crate::book::guard(|| {
-            let parsed = read_chapters(self)?;
+            let parsed = read_chapters(self, None)?;
             let chapters = chapter_indexes(self);
             let (target_chapter, target_offset) = resolve_target(&chapters, &parsed, href);
             let (Some(tc), Some(to)) = (target_chapter, target_offset) else {

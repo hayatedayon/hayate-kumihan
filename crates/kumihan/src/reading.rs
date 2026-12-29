@@ -7,6 +7,7 @@
 use crate::assist::char_cuts;
 use crate::book::{Book, NonLinear, PageProgressionDirection, PageSpreadSide};
 use crate::chapter_cache::Admit;
+use crate::control::{stop_if_cancelled, CancelToken};
 use crate::display::{Page, Rect};
 use crate::location::{moved_page, pages_among, PageBounds};
 use crate::pagination::ChapterSpans;
@@ -250,13 +251,42 @@ impl Book {
         position: BookPosition,
         non_linear: NonLinear,
     ) -> crate::Result<ReadingProgress> {
+        self.reading_progress_inner(position, non_linear, None)
+    }
+
+    /// [`Book::reading_progress`] that stops when `cancel` is cancelled. It looks at the
+    /// token before each chapter it reads, so the chapter being read is
+    /// finished first, and a cancellation that comes during the last one may
+    /// be too late.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Book::reading_progress`], and
+    /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled).
+    pub fn reading_progress_with(
+        &self,
+        position: BookPosition,
+        non_linear: NonLinear,
+        cancel: &CancelToken,
+    ) -> crate::Result<ReadingProgress> {
+        self.reading_progress_inner(position, non_linear, Some(cancel))
+    }
+
+    fn reading_progress_inner(
+        &self,
+        position: BookPosition,
+        non_linear: NonLinear,
+        cancel: Option<&CancelToken>,
+    ) -> crate::Result<ReadingProgress> {
         crate::book::guard(|| {
             let (chapter_index, char_offset) = (position.chapter_index, position.char_offset);
+            stop_if_cancelled(cancel)?;
             let mut unread = Vec::new();
             let mut chapter_len = 0usize;
             let mut chars_before = 0usize;
             let mut total_chars = 0usize;
             for (i, chapter) in self.chapters.iter().enumerate() {
+                stop_if_cancelled(cancel)?;
                 let counted = non_linear.includes_linear(chapter.linear);
                 // 位置の章は、流れの外でも章の中の割合に長さが要る。
                 if !counted && i != chapter_index {

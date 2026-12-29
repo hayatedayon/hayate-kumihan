@@ -33,6 +33,7 @@
 //! this happened. Positions inside excluded text (ruby readings, head
 //! matter) resolve to the nearest plain-text position.
 
+use crate::control::{stop_if_cancelled, CancelToken};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -847,6 +848,26 @@ impl Book {
     /// [`resolve_cfi_range`](Self::resolve_cfi_range) would give it, together
     /// with how closely the CFI named the range.
     pub fn resolve_cfis<S: AsRef<str>>(&self, cfis: &[S]) -> Vec<Result<CfiResolution<BookRange>>> {
+        self.resolve_cfis_inner(cfis, None)
+    }
+
+    /// [`Book::resolve_cfis`] that stops when `cancel` is cancelled. It looks at
+    /// the token before each CFI, and every CFI not resolved by then is
+    /// answered with [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled); the
+    /// answers already made are kept.
+    pub fn resolve_cfis_with<S: AsRef<str>>(
+        &self,
+        cfis: &[S],
+        cancel: &CancelToken,
+    ) -> Vec<Result<CfiResolution<BookRange>>> {
+        self.resolve_cfis_inner(cfis, Some(cancel))
+    }
+
+    fn resolve_cfis_inner<S: AsRef<str>>(
+        &self,
+        cfis: &[S],
+        cancel: Option<&CancelToken>,
+    ) -> Vec<Result<CfiResolution<BookRange>>> {
         crate::book::guarded(
             || {
                 cfis.iter()
@@ -872,7 +893,13 @@ impl Book {
                 order.sort_unstable();
                 let mut out: Vec<(usize, Result<CfiResolution<BookRange>>)> = order
                     .into_iter()
-                    .map(|(_, i)| (i, crate::book::guard(|| chapters.range(cfis[i].as_ref()))))
+                    .map(|(_, i)| {
+                        let answer = crate::book::guard(|| {
+                            stop_if_cancelled(cancel)?;
+                            chapters.range(cfis[i].as_ref())
+                        });
+                        (i, answer)
+                    })
                     .collect();
                 out.sort_unstable_by_key(|&(i, _)| i);
                 out.into_iter().map(|(_, answer)| answer).collect()

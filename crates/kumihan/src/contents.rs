@@ -9,6 +9,7 @@
 
 use crate::assist::svg_name;
 use crate::book::{is_retryable_read, Book, PageProgressionDirection, TocEntry};
+use crate::control::{stop_if_cancelled, CancelToken};
 use crate::html::{is_blank_line_block, ElemId, Inline};
 use crate::html::{parse_chapter_to_report, ParsedChapter};
 use crate::location::{BookPosition, CharOffset, TextRange};
@@ -231,6 +232,23 @@ impl Book {
     /// [`Error::chapter_index`](crate::Error::chapter_index) says which. A chapter
     /// that is broken counts nothing and is listed in [`BookStats::unread`].
     pub fn stats(&self) -> crate::Result<BookStats> {
+        self.stats_inner(None)
+    }
+
+    /// [`Book::stats`] that stops when `cancel` is cancelled. It looks at the
+    /// token before each chapter it reads, so the chapter being read is
+    /// finished first, and a cancellation that comes during the last one may
+    /// be too late.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Book::stats`], and
+    /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled).
+    pub fn stats_with(&self, cancel: &CancelToken) -> crate::Result<BookStats> {
+        self.stats_inner(Some(cancel))
+    }
+
+    fn stats_inner(&self, cancel: Option<&CancelToken>) -> crate::Result<BookStats> {
         crate::book::guard(|| {
             let mut chapters = Vec::with_capacity(self.chapters.len());
             let mut total_chars = 0usize;
@@ -238,7 +256,9 @@ impl Book {
             let mut total_images = 0usize;
             let mut total_links = 0usize;
             let mut unread = Vec::new();
+            stop_if_cancelled(cancel)?;
             for (i, chapter) in self.chapters.iter().enumerate() {
+                stop_if_cancelled(cancel)?;
                 let parsed = match read_chapter(self, i) {
                     Ok(parsed) => parsed,
                     Err(error) if !is_retryable_read(&error) => {
@@ -380,7 +400,24 @@ impl Book {
     /// When a chapter cannot be read; [`Error::chapter_index`](crate::Error::chapter_index)
     /// says which.
     pub fn links(&self) -> crate::Result<Vec<BookLink>> {
-        crate::book::guard(|| collect_links(self, true))
+        self.links_inner(None)
+    }
+
+    /// [`Book::links`] that stops when `cancel` is cancelled. It looks at the
+    /// token before each chapter it reads, so the chapter being read is
+    /// finished first, and a cancellation that comes during the last one may
+    /// be too late.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Book::links`], and
+    /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled).
+    pub fn links_with(&self, cancel: &CancelToken) -> crate::Result<Vec<BookLink>> {
+        self.links_inner(Some(cancel))
+    }
+
+    fn links_inner(&self, cancel: Option<&CancelToken>) -> crate::Result<Vec<BookLink>> {
+        crate::book::guard(|| collect_links(self, true, cancel))
     }
 }
 
@@ -394,8 +431,25 @@ impl Book {
     /// external link; [`Error::chapter_index`](crate::Error::chapter_index) says
     /// which.
     pub fn external_links(&self) -> crate::Result<Vec<BookLink>> {
+        self.external_links_inner(None)
+    }
+
+    /// [`Book::external_links`] that stops when `cancel` is cancelled. It looks at the
+    /// token before each chapter it reads, so the chapter being read is
+    /// finished first, and a cancellation that comes during the last one may
+    /// be too late.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Book::external_links`], and
+    /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled).
+    pub fn external_links_with(&self, cancel: &CancelToken) -> crate::Result<Vec<BookLink>> {
+        self.external_links_inner(Some(cancel))
+    }
+
+    fn external_links_inner(&self, cancel: Option<&CancelToken>) -> crate::Result<Vec<BookLink>> {
         crate::book::guard(|| {
-            let mut links = collect_links(self, false)?;
+            let mut links = collect_links(self, false, cancel)?;
             links.retain(|link| link.kind == LinkKind::External);
             Ok(links)
         })
@@ -403,7 +457,12 @@ impl Book {
 }
 
 /// 本のリンクを読む順に集める。`resolve` なら、本の中のリンクの行き先も埋める。
-fn collect_links(book: &Book, resolve: bool) -> crate::Result<Vec<BookLink>> {
+fn collect_links(
+    book: &Book,
+    resolve: bool,
+    cancel: Option<&CancelToken>,
+) -> crate::Result<Vec<BookLink>> {
+    stop_if_cancelled(cancel)?;
     let chapters = chapter_indexes(book);
     let mut out: Vec<BookLink> = Vec::new();
     // ほかの章の断片を指す項目の番号を、行き先の章ごとに分ける。
@@ -412,6 +471,7 @@ fn collect_links(book: &Book, resolve: bool) -> crate::Result<Vec<BookLink>> {
     let mut last_text: Option<LinkEnd> = None;
     let mut last_blank: Option<LinkEnd> = None;
     'chapters: for chapter_index in 0..book.chapters.len() {
+        stop_if_cancelled(cancel)?;
         #[cfg(test)]
         count_work(book.chapters[chapter_index].xhtml.len());
         let parsed = read_chapter(book, chapter_index)?;
@@ -513,6 +573,7 @@ fn collect_links(book: &Book, resolve: bool) -> crate::Result<Vec<BookLink>> {
     for (target, links) in pending {
         #[cfg(test)]
         count_work(book.chapters[target].xhtml.len());
+        stop_if_cancelled(cancel)?;
         let anchors = read_chapter(book, target)?.anchors;
         for link in links {
             let link = &mut out[link];
@@ -625,9 +686,31 @@ impl Book {
     /// When a chapter cannot be read; [`Error::chapter_index`](crate::Error::chapter_index)
     /// says which.
     pub fn chapter_images(&self) -> crate::Result<Vec<ChapterImage>> {
+        self.chapter_images_inner(None)
+    }
+
+    /// [`Book::chapter_images`] that stops when `cancel` is cancelled. It looks at the
+    /// token before each chapter it reads, so the chapter being read is
+    /// finished first, and a cancellation that comes during the last one may
+    /// be too late.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Book::chapter_images`], and
+    /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled).
+    pub fn chapter_images_with(&self, cancel: &CancelToken) -> crate::Result<Vec<ChapterImage>> {
+        self.chapter_images_inner(Some(cancel))
+    }
+
+    fn chapter_images_inner(
+        &self,
+        cancel: Option<&CancelToken>,
+    ) -> crate::Result<Vec<ChapterImage>> {
         crate::book::guard(|| {
+            stop_if_cancelled(cancel)?;
             let mut out = Vec::new();
             for chapter_index in 0..self.chapters.len() {
+                stop_if_cancelled(cancel)?;
                 let parsed = read_chapter(self, chapter_index)?;
                 let mut nth = 0;
                 for block in &parsed.blocks {

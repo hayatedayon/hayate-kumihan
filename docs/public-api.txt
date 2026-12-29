@@ -161,6 +161,7 @@ Book | struct | {  ..private }
     .info:fn(self: &Self) -> BookInfo
     .text_in:fn<impl Into<BookRange>>(self: &Self, range: impl Into) -> Result<String>
     .position_at_fraction:fn(self: &Self, fraction: f32, non_linear: NonLinear) -> Result<FractionPosition>
+    .position_at_fraction_with:fn(self: &Self, fraction: f32, non_linear: NonLinear, cancel: &CancelToken) -> Result<FractionPosition>
     .image_info:fn(self: &Self, href: &str) -> Option<ImageInfo>
     .image_infos:fn(self: &Self) -> Vec<ImageInfo>
     .cover_bytes:fn(self: &Self) -> Option<Arc<[u8]>>
@@ -201,21 +202,29 @@ Book | struct | {  ..private }
     .resolve_cfi:fn(self: &Self, cfi: &str) -> Result<BookPosition>
     .resolve_cfi_range:fn(self: &Self, cfi: &str) -> Result<BookRange>
     .resolve_cfis:fn<S>(self: &Self, cfis: &[S]) -> Vec<Result<CfiResolution<BookRange>>>
+    .resolve_cfis_with:fn<S>(self: &Self, cfis: &[S], cancel: &CancelToken) -> Vec<Result<CfiResolution<BookRange>>>
     .effective_page_progression:fn(self: &Self, writing_mode: Option<WritingMode>) -> PageProgressionDirection
     .toc_entry_index_at:fn(self: &Self, position: BookPosition) -> Result<Option<usize>>
     .toc_entry_at:fn(self: &Self, position: BookPosition) -> Result<Option<&TocEntry>>
     .toc_path_at:fn(self: &Self, position: BookPosition) -> Result<Vec<&TocEntry>>
     .stats:fn(self: &Self) -> Result<BookStats>
+    .stats_with:fn(self: &Self, cancel: &CancelToken) -> Result<BookStats>
     .links:fn(self: &Self) -> Result<Vec<BookLink>>
+    .links_with:fn(self: &Self, cancel: &CancelToken) -> Result<Vec<BookLink>>
     .external_links:fn(self: &Self) -> Result<Vec<BookLink>>
+    .external_links_with:fn(self: &Self, cancel: &CancelToken) -> Result<Vec<BookLink>>
     .chapter_images:fn(self: &Self) -> Result<Vec<ChapterImage>>
+    .chapter_images_with:fn(self: &Self, cancel: &CancelToken) -> Result<Vec<ChapterImage>>
     .cover_thumbnail_png:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Option<Vec<u8>>>
     .overlay_time_for_offset:fn(self: &Self, position: BookPosition) -> Result<Option<u64>>
     .overlay_total_duration_ms:fn(self: &Self) -> u64
     .footnotes:fn(self: &Self) -> Result<FootnoteList>
+    .footnotes_with:fn(self: &Self, cancel: &CancelToken) -> Result<FootnoteList>
     .note_references:fn(self: &Self) -> Result<NoteReferenceList>
+    .note_references_with:fn(self: &Self, cancel: &CancelToken) -> Result<NoteReferenceList>
     .footnote_for_href:fn(self: &Self, href: &str) -> Result<Option<Footnote>>
     .reading_progress:fn(self: &Self, position: BookPosition, non_linear: NonLinear) -> Result<ReadingProgress>
+    .reading_progress_with:fn(self: &Self, position: BookPosition, non_linear: NonLinear, cancel: &CancelToken) -> Result<ReadingProgress>
     .page_labels:fn(self: &Self, pages: &[Page]) -> Result<Vec<PageLabel>>
     .dictionary_context:fn(self: &Self, selection: ChapterRange, context_chars: usize) -> Result<Option<DictionaryContext>>
     .heading_at:fn(self: &Self, position: BookPosition) -> Result<Option<String>>
@@ -223,6 +232,8 @@ Book | struct | {  ..private }
     .open_resource:fn(self: &Self, href: &str) -> Result<ResourceReader>
     .search:fn(self: &Self, query: &str, options: &SearchOptions) -> Result<SearchResults>
     .search_each:fn(self: &Self, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<SearchSummary>
+    .search_with:fn(self: &Self, query: &str, options: &SearchOptions, cancel: &CancelToken) -> Result<SearchResults>
+    .search_each_with:fn(self: &Self, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut, cancel: &CancelToken) -> Result<SearchSummary>
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Result<Option<ChapterRange>>
     .ssml:fn(self: &Self, options: &SsmlOptions) -> Result<Ssml>
     .ssml_with:fn(self: &Self, options: &SsmlOptions, cancel: &CancelToken) -> Result<Ssml>
@@ -346,7 +357,7 @@ CacheError | enum [non_exhaustive] | { Invalid(String), UnsupportedVersion(u32),
     traits: Clone, Debug, Display, Eq, Error, From, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 CancelToken | struct | {  ..private }
-    traits: Clone, Debug, Default, Eq, PartialEq
+    traits: Clone, Debug, Default, Eq, From, PartialEq
     auto: Send, Sync, Unpin
     .new:fn() -> Self
     .cancel:fn(self: &Self)
@@ -848,7 +859,7 @@ Layout | struct [non_exhaustive] | { pages: Vec<Page>, warnings: Vec<LayoutWarni
     .pagination:fn(self: &Self) -> Pagination
     .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
 LayoutControl | struct | {  ..private }
-    traits: Debug, Default
+    traits: Debug, Default, From
     auto: !Send, !Sync, Unpin
     .new:fn() -> Self
     .cancel_token:fn(self: Self, token: &CancelToken) -> Self
@@ -1434,6 +1445,7 @@ book::Book | struct | {  ..private }
     .info:fn(self: &Self) -> BookInfo
     .text_in:fn<impl Into<BookRange>>(self: &Self, range: impl Into) -> Result<String>
     .position_at_fraction:fn(self: &Self, fraction: f32, non_linear: NonLinear) -> Result<FractionPosition>
+    .position_at_fraction_with:fn(self: &Self, fraction: f32, non_linear: NonLinear, cancel: &CancelToken) -> Result<FractionPosition>
     .image_info:fn(self: &Self, href: &str) -> Option<ImageInfo>
     .image_infos:fn(self: &Self) -> Vec<ImageInfo>
     .cover_bytes:fn(self: &Self) -> Option<Arc<[u8]>>
@@ -1474,21 +1486,29 @@ book::Book | struct | {  ..private }
     .resolve_cfi:fn(self: &Self, cfi: &str) -> Result<BookPosition>
     .resolve_cfi_range:fn(self: &Self, cfi: &str) -> Result<BookRange>
     .resolve_cfis:fn<S>(self: &Self, cfis: &[S]) -> Vec<Result<CfiResolution<BookRange>>>
+    .resolve_cfis_with:fn<S>(self: &Self, cfis: &[S], cancel: &CancelToken) -> Vec<Result<CfiResolution<BookRange>>>
     .effective_page_progression:fn(self: &Self, writing_mode: Option<WritingMode>) -> PageProgressionDirection
     .toc_entry_index_at:fn(self: &Self, position: BookPosition) -> Result<Option<usize>>
     .toc_entry_at:fn(self: &Self, position: BookPosition) -> Result<Option<&TocEntry>>
     .toc_path_at:fn(self: &Self, position: BookPosition) -> Result<Vec<&TocEntry>>
     .stats:fn(self: &Self) -> Result<BookStats>
+    .stats_with:fn(self: &Self, cancel: &CancelToken) -> Result<BookStats>
     .links:fn(self: &Self) -> Result<Vec<BookLink>>
+    .links_with:fn(self: &Self, cancel: &CancelToken) -> Result<Vec<BookLink>>
     .external_links:fn(self: &Self) -> Result<Vec<BookLink>>
+    .external_links_with:fn(self: &Self, cancel: &CancelToken) -> Result<Vec<BookLink>>
     .chapter_images:fn(self: &Self) -> Result<Vec<ChapterImage>>
+    .chapter_images_with:fn(self: &Self, cancel: &CancelToken) -> Result<Vec<ChapterImage>>
     .cover_thumbnail_png:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Option<Vec<u8>>>
     .overlay_time_for_offset:fn(self: &Self, position: BookPosition) -> Result<Option<u64>>
     .overlay_total_duration_ms:fn(self: &Self) -> u64
     .footnotes:fn(self: &Self) -> Result<FootnoteList>
+    .footnotes_with:fn(self: &Self, cancel: &CancelToken) -> Result<FootnoteList>
     .note_references:fn(self: &Self) -> Result<NoteReferenceList>
+    .note_references_with:fn(self: &Self, cancel: &CancelToken) -> Result<NoteReferenceList>
     .footnote_for_href:fn(self: &Self, href: &str) -> Result<Option<Footnote>>
     .reading_progress:fn(self: &Self, position: BookPosition, non_linear: NonLinear) -> Result<ReadingProgress>
+    .reading_progress_with:fn(self: &Self, position: BookPosition, non_linear: NonLinear, cancel: &CancelToken) -> Result<ReadingProgress>
     .page_labels:fn(self: &Self, pages: &[Page]) -> Result<Vec<PageLabel>>
     .dictionary_context:fn(self: &Self, selection: ChapterRange, context_chars: usize) -> Result<Option<DictionaryContext>>
     .heading_at:fn(self: &Self, position: BookPosition) -> Result<Option<String>>
@@ -1496,6 +1516,8 @@ book::Book | struct | {  ..private }
     .open_resource:fn(self: &Self, href: &str) -> Result<ResourceReader>
     .search:fn(self: &Self, query: &str, options: &SearchOptions) -> Result<SearchResults>
     .search_each:fn(self: &Self, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<SearchSummary>
+    .search_with:fn(self: &Self, query: &str, options: &SearchOptions, cancel: &CancelToken) -> Result<SearchResults>
+    .search_each_with:fn(self: &Self, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut, cancel: &CancelToken) -> Result<SearchSummary>
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Result<Option<ChapterRange>>
     .ssml:fn(self: &Self, options: &SsmlOptions) -> Result<Ssml>
     .ssml_with:fn(self: &Self, options: &SsmlOptions, cancel: &CancelToken) -> Result<Ssml>

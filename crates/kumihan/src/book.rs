@@ -6,6 +6,7 @@
 #![cfg_attr(not(feature = "epub"), allow(dead_code))]
 
 use crate::chapter_cache::{Admit, ChapterCache};
+use crate::control::{stop_if_cancelled, CancelToken};
 use crate::location::AnchoredPosition;
 use crate::WritingMode;
 use std::collections::HashMap;
@@ -1650,6 +1651,33 @@ impl Book {
         fraction: f32,
         non_linear: NonLinear,
     ) -> Result<FractionPosition> {
+        self.position_at_fraction_inner(fraction, non_linear, None)
+    }
+
+    /// [`Book::position_at_fraction`] that stops when `cancel` is cancelled. It looks at the
+    /// token before each chapter it reads, so the chapter being read is
+    /// finished first, and a cancellation that comes during the last one may
+    /// be too late.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Book::position_at_fraction`], and
+    /// [`ErrorKind::Cancelled`].
+    pub fn position_at_fraction_with(
+        &self,
+        fraction: f32,
+        non_linear: NonLinear,
+        cancel: &CancelToken,
+    ) -> Result<FractionPosition> {
+        self.position_at_fraction_inner(fraction, non_linear, Some(cancel))
+    }
+
+    fn position_at_fraction_inner(
+        &self,
+        fraction: f32,
+        non_linear: NonLinear,
+        cancel: Option<&CancelToken>,
+    ) -> Result<FractionPosition> {
         guard(|| {
             let flow = || {
                 self.chapters
@@ -1658,11 +1686,13 @@ impl Book {
                     .filter(|(_, chapter)| non_linear.includes_linear(chapter.linear))
             };
             // 鍵は 1 度だけ取って読む。まだ数えていない章があるときだけ、外して数える。
+            stop_if_cancelled(cancel)?;
             let mut unread = Vec::new();
             let mut lengths = self.lengths();
             for (i, chapter) in flow() {
                 if cached_chars(&lengths, i, chapter).is_none() {
                     drop(lengths);
+                    stop_if_cancelled(cancel)?;
                     self.chapter_chars_or_note(i, &mut unread)?;
                     lengths = self.lengths();
                 }

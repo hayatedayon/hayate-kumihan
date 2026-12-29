@@ -1049,6 +1049,7 @@ impl BookSession {
             options,
             Some(&mut |chapter| self.hidden_ranges(chapter, &settings)),
             on_hit,
+            None,
         )
     }
 

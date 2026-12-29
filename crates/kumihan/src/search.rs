@@ -46,6 +46,7 @@
 
 pub(crate) mod words;
 
+use crate::control::{stop_if_cancelled, CancelToken};
 use std::sync::Arc;
 
 use unicode_normalization::char::canonical_combining_class;
@@ -1034,7 +1035,64 @@ impl Book {
                 "skip_hidden needs the styles: search with BookSession::search",
             ));
         }
-        search_each_hidden(self, query, options, None, on_hit)
+        search_each_hidden(self, query, options, None, on_hit, None)
+    }
+
+    /// [`Book::search`] that stops when `cancel` is cancelled. It looks at the
+    /// token before each chapter and after each hit, so the chapter being read
+    /// is finished first.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Book::search`], and
+    /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled); the hits found
+    /// before are not returned.
+    pub fn search_with(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+        cancel: &CancelToken,
+    ) -> Result<SearchResults> {
+        crate::book::guard(|| {
+            collect_hits(|on_hit| self.search_each_with(query, options, on_hit, cancel))
+        })
+    }
+
+    /// [`Book::search_each`] that stops when `cancel` is cancelled, which
+    /// `on_hit` may do. It looks at the token before each chapter and after
+    /// each hit.
+    ///
+    /// Stopping by returning `false` from `on_hit` gives `Ok` with
+    /// [`SearchSummary::stopped`] set. Cancelling gives `Err`, also when
+    /// `on_hit` cancels and returns `false`; the hits already handed over stay
+    /// good.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Book::search_each`], and
+    /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled).
+    pub fn search_each_with(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+        on_hit: &mut dyn FnMut(SearchHit) -> bool,
+        cancel: &CancelToken,
+    ) -> Result<SearchSummary> {
+        if options.skip_hidden {
+            return Err(Error::invalid_input(
+                "skip_hidden needs the styles: search with BookSession::search",
+            ));
+        }
+        let result = search_each_hidden(
+            self,
+            query,
+            options,
+            None,
+            &mut |hit| on_hit(hit) && !cancel.is_cancelled(),
+            Some(cancel),
+        );
+        stop_if_cancelled(Some(cancel))?;
+        result
     }
 }
 
@@ -1069,11 +1127,13 @@ pub(crate) fn search_each_hidden(
     options: &SearchOptions,
     hidden_of: Option<&mut dyn FnMut(usize) -> Result<Arc<Vec<TextRange>>>>,
     on_hit: &mut dyn FnMut(SearchHit) -> bool,
+    cancel: Option<&CancelToken>,
 ) -> Result<SearchSummary> {
     // ライブラリの側の panic は `Err` にし、`on_hit` の panic はそのまま呼ぶ側へ返す。
     let mut host_panic = None;
     let result = crate::book::guard(|| {
-        search_chapters(book, query, options, hidden_of, &mut |hit| {
+        stop_if_cancelled(cancel)?;
+        search_chapters(book, query, options, hidden_of, cancel, &mut |hit| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_hit(hit))).unwrap_or_else(
                 |payload| {
                     host_panic = Some(payload);
@@ -1093,6 +1153,7 @@ fn search_chapters(
     query: &str,
     options: &SearchOptions,
     mut hidden_of: Option<&mut dyn FnMut(usize) -> Result<Arc<Vec<TextRange>>>>,
+    cancel: Option<&CancelToken>,
     on_hit: &mut dyn FnMut(SearchHit) -> bool,
 ) -> Result<SearchSummary> {
     #[cfg(test)]
@@ -1172,6 +1233,7 @@ fn search_chapters(
         options.chapter_start.max(after.chapter_index())
     });
     for (ci, chapter) in book.chapters.iter().enumerate() {
+        stop_if_cancelled(cancel)?;
         if ci < first_chapter || ci >= chapter_end {
             continue;
         }

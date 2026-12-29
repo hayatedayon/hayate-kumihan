@@ -51,6 +51,15 @@ impl CancelToken {
     }
 }
 
+/// `Err` of the kind [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled)
+/// once `cancel` is cancelled.
+pub(crate) fn stop_if_cancelled(cancel: Option<&CancelToken>) -> Result<()> {
+    match cancel {
+        Some(cancel) if cancel.is_cancelled() => Err(Error::cancelled()),
+        _ => Ok(()),
+    }
+}
+
 /// How far a layout call has got. See [`LayoutControl::on_progress`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -167,6 +176,13 @@ impl<'a> LayoutControl<'a> {
                 chapter_index,
             });
         }
+    }
+}
+
+/// The same as `LayoutControl::new().cancel_token(token)`.
+impl<'a> From<&CancelToken> for LayoutControl<'a> {
+    fn from(token: &CancelToken) -> Self {
+        Self::new().cancel_token(token)
     }
 }
 
