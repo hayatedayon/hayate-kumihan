@@ -137,6 +137,8 @@ pub struct StyleSheet {
     nesting_left: usize,
     /// `@font-face` だけを読んでいる（[`StyleSheet::font_faces_of`]）。
     faces_only: bool,
+    /// `@font-face` の数か、`unicode-range` の範囲の数の上限で、落とした物がある。
+    faces_cut: bool,
     /// 字体を読むときに、拾った `@font-face` の規則の文を控える先。
     face_rules: Option<String>,
     /// CSS を読む上限（規則の数、入れ子の枠、問い合わせの長さ）で、当たらなくした規則がある。
@@ -240,6 +242,12 @@ pub struct FontFace {
         )
     )]
     pub stretch: Option<(f32, f32)>,
+    /// `unicode-range` の範囲を、数の上限で落とした。
+    pub(crate) ranges_cut: bool,
+    /// `size-adjust`、`ascent-override`、`descent-override`、`line-gap-override` の順の
+    /// 割合（100% が 1）。書かれていない物と `normal` は `None`。
+    /// 組版はまだ使わない。
+    pub(crate) metrics: [Option<f32>; 4],
 }
 
 /// 規則の出どころ。
@@ -2362,7 +2370,7 @@ const MAX_SELECTOR_NESTING: usize = 16;
 const NESTING_PER_SOURCE_BYTE: usize = 16;
 const NESTING_FLOOR: usize = 64 * 1024;
 const MAX_DECLS_PER_RULE: usize = 256;
-const MAX_FONT_FACES: usize = 128;
+const MAX_FONT_FACES: usize = 1024;
 
 /// Parser context carried into nested rules / at-rules.
 #[derive(Debug, Clone, Default)]
@@ -2746,6 +2754,12 @@ impl StyleSheet {
         Self::read_faces(css, false).font_faces
     }
 
+    /// [`StyleSheet::font_faces_of`] と、数の上限で落とした物があるか。
+    pub(crate) fn font_faces_and_cut(css: &str) -> (Vec<FontFace>, bool) {
+        let sheet = Self::read_faces(css, false);
+        (sheet.font_faces, sheet.faces_cut)
+    }
+
     /// [`StyleSheet::font_faces_of`] と同じ物と、拾った規則だけをつないだ CSS。その CSS を
     /// 読み直すと、同じ `font_faces` になる。
     ///
@@ -2757,7 +2771,8 @@ impl StyleSheet {
     pub(crate) fn font_face_rules(css: &str) -> (Vec<FontFace>, String) {
         let sheet = Self::read_faces(css, true);
         let mut rules = sheet.face_rules.unwrap_or_default();
-        if Self::font_faces_of(&rules) != sheet.font_faces {
+        // 落とした物がある CSS は、登録のときにも分かるように全文を持つ。
+        if sheet.faces_cut || Self::font_faces_of(&rules) != sheet.font_faces {
             rules = css.to_string();
         }
         (sheet.font_faces, rules)
@@ -3073,10 +3088,13 @@ impl StyleSheet {
             match name.as_str() {
                 "font-face" => {
                     // 画面に合わないと決まる条件の中の宣言は、字体の登録にも順にも入れない。
-                    if self.font_faces.len() < MAX_FONT_FACES
-                        && ctx.conditions.iter().all(Condition::may_hold)
-                    {
+                    if ctx.conditions.iter().all(Condition::may_hold) {
                         if let Some(face) = parse_font_face(body) {
+                            self.faces_cut |= face.ranges_cut;
+                            if self.font_faces.len() >= MAX_FONT_FACES {
+                                self.faces_cut = true;
+                                return;
+                            }
                             self.font_faces.push(face);
                             if let Some(rules) = &mut self.face_rules {
                                 rules.extend(["@font-face {", body, "}\n"]);
@@ -7562,7 +7580,7 @@ fn parse_font_face(body: &str) -> Option<FontFace> {
     };
     let weight_auto = get("font-weight").is_none_or(|v| matches!(v.trim(), "normal" | "auto"));
     let italic = get("font-style").map(|v| v.starts_with("italic") || v.starts_with("oblique"));
-    let unicode_ranges = get("unicode-range")
+    let (unicode_ranges, ranges_cut) = get("unicode-range")
         .map(|v| parse_unicode_ranges(&v))
         .unwrap_or_default();
     let display = get("font-display").map(|v| v.trim().to_ascii_lowercase());
@@ -7603,33 +7621,70 @@ fn parse_font_face(body: &str) -> Option<FontFace> {
         unicode_ranges,
         display,
         stretch,
+        ranges_cut,
+        metrics: [
+            "size-adjust",
+            "ascent-override",
+            "descent-override",
+            "line-gap-override",
+        ]
+        .map(|name| get(name).and_then(|v| descriptor_percentage(&v))),
     })
 }
 
+/// `@font-face` の記述子の、負でない割合（`120%` が 1.2）。ほかの書き方は `None`。
+fn descriptor_percentage(value: &str) -> Option<f32> {
+    let number: f32 = value.trim().strip_suffix('%')?.parse().ok()?;
+    (number.is_finite() && number >= 0.0).then_some(number / 100.0)
+}
+
+/// 1 つの `unicode-range` で持つ範囲の数の上限。
+const MAX_UNICODE_RANGES: usize = 4096;
+
 /// Parse a `unicode-range` descriptor: `U+XXXX`, `U+XXXX-YYYY`
-/// and wildcard `U+4??` forms, comma-separated (capped).
-fn parse_unicode_ranges(v: &str) -> Vec<(u32, u32)> {
-    let mut out = Vec::new();
-    for part in v.split(',').take(256) {
-        let part = ascii_lower(part.trim());
-        let Some(rest) = part.strip_prefix("u+") else {
-            continue;
+/// and wildcard `U+4??` forms, comma-separated. One item outside the grammar makes
+/// the whole descriptor invalid (empty). The second value tells that items past
+/// [`MAX_UNICODE_RANGES`] were left out.
+fn parse_unicode_ranges(v: &str) -> (Vec<(u32, u32)>, bool) {
+    let hex = |text: &str| {
+        ((1..=6).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| u32::from_str_radix(text, 16).ok())
+            .flatten()
+    };
+    let range = |part: &str| {
+        let part = part.trim();
+        let rest = part
+            .strip_prefix("u+")
+            .or_else(|| part.strip_prefix("U+"))?;
+        let (first, last) = if let Some((first, last)) = rest.split_once('-') {
+            (hex(first)?, hex(last)?)
+        } else if let Some(at) = rest.find('?') {
+            let (digits, marks) = rest.split_at(at);
+            if marks.bytes().any(|b| b != b'?') || rest.len() > 6 {
+                return None;
+            }
+            let lowest = if digits.is_empty() { 0 } else { hex(digits)? };
+            let bits = 4 * marks.len() as u32;
+            (lowest << bits, (lowest << bits) | ((1 << bits) - 1))
+        } else {
+            let one = hex(rest)?;
+            (one, one)
         };
-        if let Some((a, b)) = rest.split_once('-') {
-            if let (Ok(a), Ok(b)) = (u32::from_str_radix(a, 16), u32::from_str_radix(b, 16)) {
-                out.push((a.min(0x10FFFF), b.min(0x10FFFF)));
-            }
-        } else if rest.contains('?') {
-            let lo = rest.replace('?', "0");
-            let hi = rest.replace('?', "f");
-            if let (Ok(a), Ok(b)) = (u32::from_str_radix(&lo, 16), u32::from_str_radix(&hi, 16)) {
-                out.push((a.min(0x10FFFF), b.min(0x10FFFF)));
-            }
-        } else if let Ok(a) = u32::from_str_radix(rest, 16) {
-            out.push((a.min(0x10FFFF), a.min(0x10FFFF)));
+        (first <= last && last <= 0x10FFFF).then_some((first, last))
+    };
+    let mut out = Vec::new();
+    let mut cut = false;
+    for part in v.split(',') {
+        let Some(found) = range(part) else {
+            return (Vec::new(), false);
+        };
+        if out.len() < MAX_UNICODE_RANGES {
+            out.push(found);
+        } else {
+            cut = true;
         }
     }
-    out
+    (out, cut)
 }
 
 /// `url(` の後ろを読む。返すのは、中の URL と、閉じる `)` の次の位置。引用符の中の `)` は
@@ -12734,6 +12789,51 @@ mod tests {
         assert_eq!(style.text_indent, Some(40.0));
         assert_eq!(style.letter_spacing, 1.0);
         assert_eq!(style.transform.len(), 1);
+    }
+
+    #[test]
+    fn font_face_metric_descriptors_are_read_as_ratios() {
+        let metrics = |descriptors: &str| {
+            let css = format!("@font-face {{ font-family: a; src: url(a); {descriptors} }}");
+            StyleSheet::font_faces_of(&css).remove(0).metrics
+        };
+        assert_eq!(metrics(""), [None; 4]);
+        assert_eq!(
+            metrics(
+                "size-adjust: 50%; ascent-override: 120%; descent-override: 0%; \
+                 line-gap-override: normal"
+            ),
+            [Some(0.5), Some(1.2), Some(0.0), None]
+        );
+        assert_eq!(
+            metrics("size-adjust: -1%; ascent-override: 12px; descent-override: inf%"),
+            [None; 4]
+        );
+    }
+
+    #[test]
+    fn a_unicode_range_descriptor_keeps_every_item_up_to_the_limit() {
+        let face = |value: &str| {
+            let css =
+                format!("@font-face {{ font-family: a; src: url(a); unicode-range: {value} }}");
+            StyleSheet::font_faces_of(&css).remove(0).unicode_ranges
+        };
+        let many: Vec<String> = (0..300).map(|i| format!("U+{:X}", 0x100 + i)).collect();
+        assert_eq!(face(&many.join(", ")).len(), 300);
+        assert_eq!(face("u+41, U+4??, U+100-1FF").len(), 3);
+        // 1 つでも文法に合わない項目があれば、記述子ごと無い物にする。
+        for value in [
+            "U+41, x",
+            "U+41,",
+            "U+42-41",
+            "U+110000",
+            "U+1??????",
+            "U+4?4",
+            "U++41",
+            "U+41-5?",
+        ] {
+            assert_eq!(face(value), [], "{value}");
+        }
     }
 
     #[test]

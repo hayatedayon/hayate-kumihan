@@ -7,6 +7,7 @@
 
 use crate::book::{BookParts, ChapterPart};
 use crate::chapter_fonts::FontTable;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -237,6 +238,8 @@ pub struct BookSession {
     ceilings: layout::Ceilings,
     /// 本の字体に、中身が原因で読めない物があった。結果のたびに知らせる。
     broken_font: bool,
+    /// `@font-face` の宣言か範囲を、数の上限で落とした。
+    faces_cut: Option<String>,
     /// 本全体の CSS の解析結果。`hidden_key` の利用者の CSS を重ねてある。
     hidden_sheet: Option<Arc<StyleSheet>>,
     /// 章ごとの隠れた字の範囲。`hidden_key` の設定で求めた値。
@@ -353,7 +356,11 @@ impl Engine {
             // The lease is made first, so a failure in the middle of the
             // registration gives back what was registered so far.
             let mut lease = FontLease::new(&self.fonts);
-            let (aliases, broken_font) = register_book_fonts(&self.fonts, book, &mut lease)?;
+            let BookAliases {
+                aliases,
+                broken,
+                cut,
+            } = register_book_fonts(&self.fonts, book, &mut lease)?;
             Ok(BookSession::new(
                 book.clone(),
                 self.fonts.clone(),
@@ -361,7 +368,7 @@ impl Engine {
                 Arc::new(lease),
                 self.max_layout_threads,
                 self.ceilings,
-                broken_font,
+                (broken, cut),
             ))
         })
     }
@@ -772,11 +779,12 @@ impl BookSession {
         lease: Arc<FontLease>,
         max_layout_threads: usize,
         ceilings: layout::Ceilings,
-        broken_font: bool,
+        (broken_font, faces_cut): (bool, Option<String>),
     ) -> Self {
         Self {
             identity: Arc::default(),
             broken_font,
+            faces_cut,
             hidden: HashMap::new(),
             hidden_key: None,
             hidden_sheet: None,
@@ -857,7 +865,7 @@ impl BookSession {
             page.lease = Some(Arc::clone(&self.lease));
         }
         let mut warnings = laid_out.warnings;
-        warnings.extend(self.font_warning());
+        warnings.extend(self.font_warnings());
         Layout {
             pages,
             warnings,
@@ -874,7 +882,7 @@ impl BookSession {
         let mut page = laid_out.page;
         page.lease = Some(Arc::clone(&self.lease));
         let mut warnings = laid_out.warnings;
-        warnings.extend(self.font_warning());
+        warnings.extend(self.font_warnings());
         PageLayout {
             anchors: None,
             page,
@@ -883,12 +891,29 @@ impl BookSession {
         }
     }
 
-    fn font_warning(&self) -> Option<LayoutWarning> {
-        self.broken_font.then(|| LayoutWarning {
-            kind: LayoutWarningKind::ResourceFailed,
+    /// 本の字体について、どの組版にも添える知らせ。
+    fn font_warnings(&self) -> impl Iterator<Item = LayoutWarning> {
+        let warning = |kind, message: String| LayoutWarning {
+            kind,
             chapter_index: None,
-            message: "a font of the book could not be read".to_string(),
-        })
+            message,
+        };
+        let broken = self.broken_font.then(|| {
+            warning(
+                LayoutWarningKind::ResourceFailed,
+                "a font of the book could not be read".to_string(),
+            )
+        });
+        let cut = self.faces_cut.as_ref().map(|sheet| {
+            warning(
+                LayoutWarningKind::LimitReached(Limit::FontFaces),
+                format!(
+                    "some @font-face rules or ranges of {sheet} were left out \
+                     at the limit on their number"
+                ),
+            )
+        });
+        broken.into_iter().chain(cut)
     }
 
     /// Run a layout entry point and turn a panic inside it into
@@ -1319,7 +1344,7 @@ impl BookSession {
             Ok((laid_out.warnings, spans, settings_cache_key(&settings)))
         })
         .map(|(key, (mut warnings, spans, settings_key))| {
-            warnings.extend(self.font_warning());
+            warnings.extend(self.font_warnings());
             let source = PaginationSource {
                 book_key: self.book_key.clone(),
                 settings_key,
@@ -2656,15 +2681,32 @@ fn cut_warning(chapter_index: usize, cut: Option<layout::LayoutCeiling>) -> Opti
 /// Every font is registered under a name of its own, made from its bytes: two
 /// books that embed different fonts under the same family name do not share a
 /// face, and a family the user loaded does not stand in for a book's font.
+/// 1 冊が持てる字体の面の数の上限。
+const MAX_BOOK_FACES: usize = 4096;
+
+/// 本の字体を登録した結果。
+pub(crate) struct BookAliases {
+    pub(crate) aliases: Vec<FontAlias>,
+    /// 読み直せば読めるかもしれない読み方でなく、壊れていて読めなかった字体がある。
+    pub(crate) broken: bool,
+    /// `@font-face` の宣言か範囲を数の上限で落とした、最初のシートの名前。
+    pub(crate) cut: Option<String>,
+}
+
 pub(crate) fn register_book_fonts(
     fonts: &Fonts,
     book: &Book,
     lease: &mut FontLease,
-) -> Result<(Vec<FontAlias>, bool)> {
+) -> Result<BookAliases> {
     let mut aliases: Vec<FontAlias> = Vec::new();
+    let mut cut: Option<String> = None;
     let mut reads = book::ReadNotes::default();
     if book.font_hrefs().next().is_none() {
-        return Ok((aliases, false));
+        return Ok(BookAliases {
+            aliases,
+            broken: false,
+            cut,
+        });
     }
     // Fonts that could not be read: tried once for this book.
     let mut unreadable = std::collections::HashSet::new();
@@ -2676,7 +2718,11 @@ pub(crate) fn register_book_fonts(
         if book.font_orders.skipped.contains(css_href.as_str()) {
             continue;
         }
-        for face in &StyleSheet::font_faces_of(css_text) {
+        let (faces, faces_cut) = StyleSheet::font_faces_and_cut(css_text);
+        if faces_cut {
+            cut.get_or_insert_with(|| css_href.clone());
+        }
+        for face in &faces {
             // `src` は書かれた順に試し、読めない物と無い物は次へ進む。
             let mut registered = None;
             for src in std::iter::once(&face.src).chain(&face.other_srcs) {
@@ -2735,10 +2781,17 @@ pub(crate) fn register_book_fonts(
             };
             // 番号の無い宣言は、どの順にも無い。
             let declared = book.font_orders.declarations.get(css_href, face);
-            let at = *known.entry(AliasKey::of(&alias)).or_insert_with(|| {
-                aliases.push(alias);
-                aliases.len() - 1
-            });
+            let at = match known.entry(AliasKey::of(&alias)) {
+                Entry::Occupied(known) => *known.get(),
+                Entry::Vacant(_) if aliases.len() >= MAX_BOOK_FACES => {
+                    cut.get_or_insert_with(|| css_href.clone());
+                    continue;
+                }
+                Entry::Vacant(new) => {
+                    aliases.push(alias);
+                    *new.insert(aliases.len() - 1)
+                }
+            };
             if let Some(declared) = declared {
                 if !aliases[at].declared.contains(&declared) {
                     aliases[at].declared.push(declared);
@@ -2746,7 +2799,11 @@ pub(crate) fn register_book_fonts(
             }
         }
     }
-    Ok((aliases, reads.broken))
+    Ok(BookAliases {
+        aliases,
+        broken: reads.broken,
+        cut,
+    })
 }
 
 /// [`FontAlias`] の、宣言の控えを除いた中身。

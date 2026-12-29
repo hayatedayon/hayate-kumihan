@@ -351,7 +351,7 @@ fn a_family_declared_by_a_chapter_takes_only_its_faces() {
 
 #[test]
 fn a_style_element_has_the_limit_of_a_sheet_on_its_rules() {
-    let mut style = face("Other", "../fonts/none.ttf").repeat(128);
+    let mut style = face("Other", "../fonts/none.ttf").repeat(1024);
     style.push_str(&face("Bk", "../fonts/i.ttf"));
     let book = Epub {
         chapters: &[chapter(&style, "<p>a</p>")],
@@ -715,4 +715,52 @@ fn a_single_html_document_does_not_take_a_font_of_the_same_name_either() {
         })
         .collect();
     assert_eq!(drawn_by, [I]);
+}
+
+/// 1 つのシートの宣言や 1 つの宣言の範囲が上限を超える本は、超えた分を使わず、組版の知らせで伝える。
+#[test]
+fn font_faces_past_the_limits_are_left_out_and_told() {
+    let told = |style: String| {
+        let book = Epub {
+            chapters: &[chapter(&style, "<p>A</p>")],
+            sheet: None,
+            fonts: &[("i.ttf", INDIC.to_vec())],
+            encryption: None,
+        }
+        .open();
+        let layout = engine()
+            .session(book)
+            .unwrap()
+            .layout(&LayoutSettings::default())
+            .unwrap();
+        let kind = crate::LayoutWarningKind::LimitReached(crate::Limit::FontFaces);
+        let told: Vec<_> = layout.warnings.iter().filter(|w| w.kind == kind).collect();
+        // 知らせは、どのシートの宣言かを言う。
+        assert!(
+            told.iter().all(|w| w.message.contains(".xhtml")),
+            "{told:?}"
+        );
+        told.len()
+    };
+    let faces = |count: u32| -> String {
+        (0..count)
+            .map(|i| {
+                format!(
+                    "@font-face {{ font-family: Bk; src: url(../fonts/i.ttf); unicode-range: U+{:X}; }}\n",
+                    0x4E00 + i
+                )
+            })
+            .collect()
+    };
+    let ranges = |count: u32| -> String {
+        let list: Vec<String> = (0..count).map(|i| format!("U+{:X}", 0x4E00 + i)).collect();
+        format!(
+            "@font-face {{ font-family: Bk; src: url(../fonts/i.ttf); unicode-range: {}; }}",
+            list.join(",")
+        )
+    };
+    assert_eq!(told(faces(1024)), 0);
+    assert_eq!(told(faces(1025)), 1);
+    assert_eq!(told(ranges(4096)), 0);
+    assert_eq!(told(ranges(4097)), 1);
 }

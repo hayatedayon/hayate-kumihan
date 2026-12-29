@@ -217,7 +217,7 @@ impl ChapterPages {
         for page in &mut pages {
             page.lease = Some(Arc::clone(&session.lease));
         }
-        warnings.extend(session.font_warning());
+        warnings.extend(session.font_warnings());
         self.warnings = warnings;
         self.laid = Some(LaidChapter {
             spans: ChapterSpans::of(&pages),

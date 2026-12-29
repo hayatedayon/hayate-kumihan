@@ -1699,6 +1699,10 @@ pub enum Limit {
     /// counted over the whole book. Fonts past it are not read, and the book
     /// opens without them.
     DataFonts,
+    /// A cap on the number of `@font-face` rules or of their ranges: 1,024
+    /// rules in one style sheet, 4,096 faces in one book, and 4,096 ranges in
+    /// one `unicode-range` descriptor. What is past a cap is not used.
+    FontFaces,
     /// The cap on the entries of the table of contents and of the other lists
     /// of links. The entries past it are left out.
     TocEntries,
