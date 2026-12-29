@@ -469,6 +469,181 @@ struct Rare {
     row_index: Option<u32>,
 }
 
+/// 章の中の参照 `url` を、本の中の名前にする。`<base>` のある章では、当ててから解く。`link` は
+/// リンクの行き先（`href`）か、資源（`src`）か。
+fn resolve_url(href: &str, base: Option<&crate::html::Base>, url: &str, link: bool) -> String {
+    match base {
+        Some(base) => {
+            let name = if link { "href" } else { "src" };
+            resolve_link(href, &base.attribute(name, url, link))
+        }
+        None => resolve_link(href, url),
+    }
+}
+
+/// One `source` child of an audio or video element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct A11yMediaSource {
+    src: Arc<str>,
+    media_type: Option<Box<str>>,
+    media: Option<Box<str>>,
+}
+
+impl A11yMediaSource {
+    /// The `src`, resolved like [`A11yNode::media_source`].
+    pub fn src(&self) -> &str {
+        &self.src
+    }
+
+    /// The `type` as written.
+    pub fn media_type(&self) -> Option<&str> {
+        self.media_type.as_deref()
+    }
+
+    /// The `media` query as written. The tree does not evaluate it.
+    pub fn media(&self) -> Option<&str> {
+        self.media.as_deref()
+    }
+}
+
+/// `aria-labelledby`・`aria-describedby` の 1 つの属性でたどる id の数の上限。
+const MAX_REFERENCES: usize = 64;
+/// 章の中で、参照した先から作る字の合計の上限。
+const MAX_REFERENCED_CHARS: usize = 4 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// 名前にするためにつないだ字の数。
+    static JOINED_CHARS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `aria-label` の値。空か空白だけなら、書いていないのと同じ。
+fn aria_label(elem: &ElemRef) -> Option<&str> {
+    elem.attr("aria-label")
+        .filter(|label| !label.trim().is_empty())
+}
+
+/// 参照する要素の、できた名前と説明。
+#[derive(Default)]
+struct Referenced {
+    name: Option<Arc<str>>,
+    /// 説明の出どころがあれば、空でも持つ（`title` に戻らない）。
+    description: Option<Arc<str>>,
+}
+
+/// 参照される要素の中にある、`aria-label` を持つ要素。中の字の代わりに、その名前を読む。
+struct InnerLabels {
+    labelled: HashMap<u32, InnerLabel>,
+    /// 行ごとの、いちばん近い参照される祖先より内側で、いちばん外の `aria-label` を持つ行。
+    top: Vec<u32>,
+    /// 参照される要素ごとの、1 つ外の参照される要素より内側で、いちばん外の行。
+    above: Vec<u32>,
+}
+
+struct InnerLabel {
+    text: String,
+    hidden: bool,
+}
+
+impl InnerLabels {
+    /// `aria-label` の無い章では、表を作らない。
+    fn new(builder: &mut Builder, index_of: &[u32], nearest: &[u32], targets: &[Target]) -> Self {
+        let elems = &builder.tree.parsed.elems;
+        let rows: Vec<(ElemId, String)> = elems
+            .rows_in_order()
+            .filter(|&id| nearest[id.index()] != NONE)
+            .filter_map(|id| {
+                let label = aria_label(elems.get(id))?.trim();
+                Some((id, label_text(label).to_string()))
+            })
+            .collect();
+        let mut found = Self {
+            labelled: HashMap::new(),
+            top: Vec::new(),
+            above: Vec::new(),
+        };
+        if rows.is_empty() {
+            return found;
+        }
+        for (id, text) in rows {
+            let hidden = builder.hidden_row(id);
+            found
+                .labelled
+                .insert(id.index() as u32, InnerLabel { text, hidden });
+        }
+        let elems = &builder.tree.parsed.elems;
+        let own = |row: usize| {
+            if found.labelled.contains_key(&(row as u32)) {
+                row as u32
+            } else {
+                NONE
+            }
+        };
+        let mut top = vec![NONE; index_of.len()];
+        for row in 0..top.len() {
+            if index_of[row] == NONE {
+                let parent = elems.parent_index(row).map_or(NONE, |p| top[p]);
+                top[row] = if parent != NONE { parent } else { own(row) };
+            }
+        }
+        found.above = targets
+            .iter()
+            .map(|target| {
+                let row = target.row.index();
+                match elems.parent_index(row).map_or(NONE, |p| top[p]) {
+                    NONE => own(row),
+                    outer => outer,
+                }
+            })
+            .collect();
+        found.top = top;
+        found
+    }
+
+    fn is_empty(&self) -> bool {
+        self.labelled.is_empty()
+    }
+
+    fn below(&self, row: usize) -> Option<u32> {
+        self.top.get(row).copied().filter(|&row| row != NONE)
+    }
+
+    fn above(&self, target: usize) -> Option<u32> {
+        self.above.get(target).copied().filter(|&row| row != NONE)
+    }
+}
+
+/// 参照される要素の字を集める途中。
+struct Target {
+    row: ElemId,
+    /// その要素そのものが隠れているなら、中の隠れた字も入れる。
+    hidden: bool,
+    text: String,
+    chars: usize,
+    /// 最後に足した塊。塊が変わったら、間に空白を置く。
+    block: usize,
+}
+
+impl Target {
+    fn push(&mut self, block: usize, value: &str) {
+        if self.chars >= MAX_LABEL_CHARS || value.is_empty() {
+            return;
+        }
+        if self.block != block && !self.text.is_empty() {
+            self.text.push(' ');
+            self.chars += 1;
+        }
+        self.block = block;
+        let room = MAX_LABEL_CHARS.saturating_sub(self.chars);
+        let value = match value.char_indices().nth(room) {
+            Some((end, _)) => &value[..end],
+            None => value,
+        };
+        self.text.push_str(value);
+        self.chars += value.chars().count();
+    }
+}
+
 /// 見出しを持てる数の上限。超えたら残りを捨てて、`is_truncated()` を真にする。
 const MAX_HEADERS: usize = 64;
 
@@ -517,6 +692,14 @@ pub struct A11yTree {
     /// 節の番号の順の節。最初の `by_id` で作る。
     by_id: OnceLock<Vec<u32>>,
     /// `id` 属性の順の、属性を持つ節。最初の `by_element_id` で作る。
+    /// `id` を持つ要素の行と字の範囲。
+    element_ranges: Vec<(ElemId, u32, u32)>,
+    /// `source` を持つ音声・映像の節の番号と、その `source`。節の順。
+    media_sources: Vec<(u32, Arc<[A11yMediaSource]>)>,
+    /// `aria-describedby`・`aria-description` のある節の番号と説明（空なら説明なし）。節の順。
+    descriptions: Vec<(u32, Arc<str>)>,
+    /// `element_ranges` を `id` の順に並べた番号。
+    ranges_by_id: OnceLock<Vec<u32>>,
     by_element_id: OnceLock<Vec<u32>>,
     /// 印の代わりの文を持つ項目の節の番号と文。節の順。
     marker_labels: Vec<(u32, Box<str>)>,
@@ -752,6 +935,77 @@ impl A11yTree {
         let first = order.partition_point(|&at| id_of(at) < Some(id));
         let &at = order.get(first)?;
         (id_of(at) == Some(id)).then_some(A11yNode { tree: self, at })
+    }
+
+    /// The deepest node whose range holds the whole of `range`: the text of a footnote, say, from
+    /// the range that [`footnote_for_href`](crate::notes::footnote_for_href) gives. A range
+    /// that starts in one node and ends in another gives the nearest node that holds both, which
+    /// may be a section or the root. An empty range gives the node that is empty at that position,
+    /// if there is one, and otherwise what [`node_at`](Self::node_at) gives. `None` for another
+    /// chapter or a range past the end of this one. Reads nothing: the tree is already built.
+    pub fn node_for_range(&self, range: ChapterRange) -> Option<A11yNode<'_>> {
+        let chars = self.offsets.len() - 1;
+        let (start, end) = (range.range().start().get(), range.range().end().get());
+        if range.chapter_index() != self.chapter_index || end > chars {
+            return None;
+        }
+        let (start, end) = (start as u32, end as u32);
+        if start == end {
+            let from = self.nodes.partition_point(|n| n.start_char < start);
+            let mut here = (from..self.nodes.len())
+                .take_while(|&at| self.nodes[at].start_char == start)
+                .filter(|&at| self.nodes[at].end_char == start);
+            if let Some(mut at) = here.next() {
+                // 中の空の節があれば、そこまで下りる。
+                while here
+                    .next()
+                    .is_some_and(|next| self.nodes[next].parent == at as u32)
+                {
+                    at += 1;
+                }
+                return self.node(at);
+            }
+        }
+        let mut at = match chars.checked_sub(1) {
+            Some(last) => self.deepest_at(start.min(last as u32)),
+            None => 0,
+        };
+        while self.nodes[at as usize].end_char < end {
+            at = self.nodes[at as usize].parent;
+        }
+        Some(A11yNode { tree: self, at })
+    }
+
+    /// The characters of the element with this `id`, whether or not it is a node of the tree: a
+    /// `span` that a media overlay or a link points to, say. An element with nothing inside gives
+    /// an empty range at its position. An element in the reading of a ruby (`rt`, `rtc`, `rp`)
+    /// has no characters of its own: its range starts where a link to the `id` leads and ends
+    /// where the element the reading is attached to ends. `None` for an unknown `id` and for an
+    /// element that the chapter text does not reach. Hidden elements have their characters too.
+    /// Reads nothing: the tree is already built.
+    pub fn range_of_element_id(&self, id: &str) -> Option<ChapterRange> {
+        let id_of = |at: u32| {
+            let row = self.element_ranges[at as usize].0;
+            self.parsed.elems.get(row).id.as_deref()
+        };
+        let order = self.ranges_by_id.get_or_init(|| {
+            let mut order: Vec<u32> = (0..self.element_ranges.len() as u32).collect();
+            order.sort_by_key(|&at| (id_of(at), at));
+            order
+        });
+        let first = order.partition_point(|&at| id_of(at) < Some(id));
+        let &at = order.get(first)?;
+        if id_of(at) != Some(id) {
+            return None;
+        }
+        let (_, start, end) = self.element_ranges[at as usize];
+        Some(ChapterRange::new(
+            self.chapter_index,
+            TextRange::new(
+                CharOffset::new(start as usize),
+                CharOffset::new(end as usize),
+            ),
+        ))
     }
 
     /// The deepest node whose range holds the character at `at`. Nodes with empty ranges are not
@@ -1031,11 +1285,22 @@ impl<'a> A11yNode<'a> {
         self.rare()?.reading.as_deref()
     }
 
-    /// The name given by the author (`aria-label`, `alt`, `title`). For generated text and for a
-    /// picture drawn by `content` it is the alternative text written after `/` in `content`; an
-    /// empty name (`Some("")`) marks decoration that is not to be read. When one `content` makes
-    /// several nodes (text around a picture), the first of them has the alternative text for the
-    /// whole `content` and the others have `Some("")`: they are not decoration on their own.
+    /// The name given by the author, the first of these that has text: the elements that
+    /// `aria-labelledby` names (their names in the order listed, joined with a space),
+    /// `aria-label`, `alt` and the like, `title`. An `aria-label` that is empty or only white
+    /// space counts as not written. In a referenced element, an element that has an
+    /// `aria-label` is read as that label in place of what is inside it (one with nothing at
+    /// all inside is passed over). A referenced element that is hidden gives all
+    /// its text, hidden parts included; one that is shown leaves its hidden parts out. What is
+    /// hidden differs between a tree made from the book alone, which reads no style sheet, and a
+    /// tree made with the layout settings, so the two can give different names. A name past the
+    /// cap of [`Limit::AccessibleNames`] is not built.
+    ///
+    /// For generated text and for a picture drawn by `content` it is the alternative text written
+    /// after `/` in `content`; an empty name (`Some("")`) marks decoration that is not to be
+    /// read. When one `content` makes several nodes (text around a picture), the first of them
+    /// has the alternative text for the whole `content` and the others have `Some("")`: they are
+    /// not decoration on their own.
     pub fn label(self) -> Option<&'a str> {
         if let Some(span) = self.span() {
             let labels = &self.tree.span_labels;
@@ -1045,9 +1310,16 @@ impl<'a> A11yNode<'a> {
         self.rare().and_then(|r| r.label.as_deref())
     }
 
-    /// The description, apart from `aria-describedby`. It is the `title` when that was not used as
-    /// the name.
+    /// The description: the text of the elements that `aria-describedby` names, else
+    /// `aria-description`, else the `title` when that was not used as the name. When
+    /// `aria-describedby` names an element that exists, the later ones are not used even if it
+    /// has no text. Hidden text counts as in [`label`](A11yNode::label).
     pub fn description(self) -> Option<&'a str> {
+        let list = &self.tree.descriptions;
+        if let Ok(found) = list.binary_search_by_key(&self.at, |entry| entry.0) {
+            let description = &*list[found].1;
+            return (!description.is_empty()).then_some(description);
+        }
         let elem = self.elem()?;
         let title = elem.attr("title")?;
         (self.label() != Some(label_text(title))).then_some(title)
@@ -1118,10 +1390,20 @@ impl<'a> A11yNode<'a> {
         self.rare().is_some_and(|r| r.reading_hidden)
     }
 
-    /// The target of an audio or video element (its `src` attribute; `source` children are not
-    /// chosen from).
+    /// The target of an audio or video element: its `src`, or without one that of its first
+    /// `source` child that has no `media`. [`media_sources`](A11yNode::media_sources) lists all
+    /// the `source` children.
     pub fn media_source(self) -> Option<&'a str> {
         self.rare().and_then(|r| r.media_source.as_deref())
+    }
+
+    /// The `source` children of an audio or video element, in the order written, whether or not
+    /// the element has a `src` of its own. A `source` with no usable `src` is left out. Which types
+    /// can be played is for the caller to decide. Empty for other nodes.
+    pub fn media_sources(self) -> impl Iterator<Item = &'a A11yMediaSource> {
+        let list = &self.tree.media_sources;
+        let found = list.binary_search_by_key(&self.at, |entry| entry.0).ok();
+        found.into_iter().flat_map(move |i| list[i].1.iter())
     }
 
     /// The MathML of a formula.
@@ -1404,7 +1686,8 @@ fn role_of(elem: &ElemRef, plain_table: bool) -> Option<A11yRole> {
             }
         }
         "html" | "body" => return None,
-        _ if elem.attr("aria-label").is_some()
+        _ if aria_label(elem).is_some()
+            || elem.attr("aria-labelledby").is_some()
             || !role.is_empty()
             || elem.epub_type().is_some() =>
         {
@@ -1488,6 +1771,8 @@ struct Builder<'b> {
     generated: Vec<u32>,
     /// 項目の要素ごとの、行頭の印と番号と印の代わりの文。
     items: HashMap<usize, ItemMark>,
+    /// 音声・映像の `source`（親の要素の番号ごと）。初めて使うときに作る。
+    sources: Option<HashMap<u32, Arc<[A11yMediaSource]>>>,
     /// 次のルビの親の字の中に置く、生成した字（前から順）。
     ruby_pieces: Vec<Piece>,
     /// ルビの中の節を並べる間の、ルビの `open` の深さと、ルビの外の節の数。節はルビより下だけを開く。
@@ -1666,6 +1951,10 @@ impl Builder<'_> {
                 self.tree.truncated = true;
                 continue;
             }
+            // 1 つの要素が 2 行を持つことがある（`poster` の絵を置いた `video`）。節は 1 つ。
+            if path.last().is_some_and(|outer| outer.0 == number) {
+                continue;
+            }
             path.push((number, i, role));
         }
         self.chain = chain;
@@ -1728,6 +2017,53 @@ impl Builder<'_> {
                 .elem_of(node.rare)
                 .and_then(|elem| self.items.get(&elem.index()))
                 .is_some_and(|item| item.marker.is_some())
+    }
+
+    /// 音声・映像の要素 `elem` の直下の `source`。最初に呼ばれたときに、要素の表を 1 回だけ読む。
+    /// 同じ要素を開き直すと、並びを分け持つ。
+    fn sources_of(&mut self, elem: ElemId) -> Option<Arc<[A11yMediaSource]>> {
+        let elems = &self.tree.parsed.elems;
+        let href = self.href;
+        let by_parent = self.sources.get_or_insert_with(|| {
+            let base = elems.base.as_deref();
+            let mut found: HashMap<u32, Vec<A11yMediaSource>> = HashMap::new();
+            for row in elems.rows_in_order() {
+                let source = elems.get(row);
+                if source.tag != "source" {
+                    continue;
+                }
+                let parent = elems.parent(row).and_then(|p| elems.number(p));
+                let src = source
+                    .attr("src")
+                    .filter(|src| !src.trim().is_empty())
+                    .map(|src| resolve_url(href, base, src, false));
+                let (Some(parent), Some(src)) = (parent, src.filter(|src| !src.is_empty())) else {
+                    continue;
+                };
+                found.entry(parent).or_default().push(A11yMediaSource {
+                    src: src.into(),
+                    media_type: source.attr("type").map(Into::into),
+                    media: source.attr("media").map(Into::into),
+                });
+            }
+            found
+                .into_iter()
+                .map(|(parent, list)| (parent, list.into()))
+                .collect()
+        });
+        by_parent.get(&elems.number(elem)?).cloned()
+    }
+
+    /// 字の無い塊に書かれた、場所を指す先の要素の節を開く。
+    fn place(&mut self, elem: ElemId, at: u32) {
+        let inherited = self.inherited(elem);
+        let shown = match &mut self.styles {
+            Some(styles) => styles.element(&self.tree.parsed.elems, elem),
+            None => Shown::Yes,
+        };
+        if !self.left_out(inherited, shown) {
+            self.open_path(elem, at);
+        }
     }
 
     /// `id` の要素の鎖に合わせて、入れ物の節を開き直す。`at` は、新しく開く節の始まる位置。
@@ -1794,23 +2130,28 @@ impl Builder<'_> {
                     )
                 });
             let reused = shared.is_some();
+            let sources = if matches!(role, A11yRole::Audio | A11yRole::Video) {
+                self.sources_of(elem_id)
+            } else {
+                None
+            };
             let (label, media_source, link) = shared.unwrap_or_else(|| {
                 let elem = self.tree.parsed.elems.get(elem_id);
-                // `<base>` のある章では、行き先に当ててから解く。
                 let base = self.tree.parsed.elems.base.as_deref();
-                let target = |url: &str, link: bool| match base {
-                    Some(base) => {
-                        let name = if link { "href" } else { "src" };
-                        resolve_link(self.href, &base.attribute(name, url, link))
-                    }
-                    None => resolve_link(self.href, url),
-                };
-                let label = elem
-                    .attr("aria-label")
+                let target = |url: &str, link: bool| resolve_url(self.href, base, url, link);
+                let label = aria_label(elem)
                     .or_else(|| elem.attr("title"))
                     .map(|value| Arc::from(label_text(value)));
                 let media_source = matches!(role, A11yRole::Audio | A11yRole::Video)
-                    .then(|| elem.attr("src").map(|s| Arc::from(target(s, false))))
+                    .then(|| match elem.attr("src") {
+                        Some(src) => Some(Arc::from(target(src, false))),
+                        // 要素に `src` が無ければ、画面を問わない最初の `source`。
+                        None => sources
+                            .as_deref()?
+                            .iter()
+                            .find(|source| source.media.is_none())
+                            .map(|source| source.src.clone()),
+                    })
                     .flatten();
                 let link = matches!(role, A11yRole::Link | A11yRole::NoteRef)
                     .then(|| elem.href().map(|h| target(h, true)))
@@ -1878,6 +2219,9 @@ impl Builder<'_> {
             if let Some(node) = self.push(node) {
                 if !reused {
                     self.pieces[at_number].1 = node;
+                }
+                if let Some(sources) = sources {
+                    self.tree.media_sources.push((node, sources));
                 }
                 self.open.push(Open {
                     number,
@@ -2435,8 +2779,7 @@ impl Builder<'_> {
                     self.open_path(id, from);
                     return;
                 }
-                let label = elem
-                    .attr("aria-label")
+                let label = aria_label(elem)
                     .or((!alt.is_empty()).then_some(alt.as_str()))
                     .or_else(|| elem.attr("title"))
                     .map(|value| Arc::from(label_text(value)));
@@ -2452,7 +2795,7 @@ impl Builder<'_> {
                 self.open_path(id, from);
                 let elem = self.tree.parsed.elems.get(id);
                 let rare = Rare {
-                    label: svg_name(elem.attr("aria-label"), markup).map(Arc::from),
+                    label: svg_name(aria_label(elem), markup).map(Arc::from),
                     elem: Some(id),
                     ..Rare::default()
                 };
@@ -2574,6 +2917,30 @@ fn mark_items(tree: &mut A11yTree, mut items: HashMap<usize, ItemMark>) {
         if let Some(alt) = alt {
             let alt = label_of(&tree.generated_text[alt.0 as usize..alt.1 as usize]);
             tree.marker_labels.push((at, alt));
+        }
+    }
+}
+
+/// 参照から作った名前と説明を、その要素の節に写す。
+fn apply_names(tree: &mut A11yTree, referenced: &HashMap<u32, Referenced>) {
+    if referenced.is_empty() {
+        return;
+    }
+    for at in 0..tree.nodes.len() as u32 {
+        let elem = tree.elem_of(tree.nodes[at as usize].rare);
+        let Some(found) = elem
+            .and_then(|e| tree.parsed.elems.number(e))
+            .and_then(|number| referenced.get(&number))
+        else {
+            continue;
+        };
+        if let Some(name) = &found.name {
+            if let Some(rare) = tree.rare_mut(at) {
+                rare.label = Some(name.clone());
+            }
+        }
+        if let Some(description) = &found.description {
+            tree.descriptions.push((at, description.clone()));
         }
     }
 }
@@ -2931,6 +3298,424 @@ pub(crate) fn tree_for_screen(
     build(book, chapter, chapter_index, options)
 }
 
+/// 要素ごとの字の始まりと終わり。節を作る輪で行内ごとに書き足す。`id` の無い章では空で、
+/// 何もしない。
+struct Spans(Vec<(u32, u32)>);
+
+impl Spans {
+    fn new(elems: &crate::html::ElemTable, has_ids: bool) -> Self {
+        Self(if has_ids {
+            vec![(u32::MAX, 0); elems.len()]
+        } else {
+            Vec::new()
+        })
+    }
+
+    fn add(&mut self, elem: ElemId, start: u32, end: u32) {
+        if let Some(span) = self.0.get_mut(elem.index()) {
+            span.0 = span.0.min(start);
+            span.1 = span.1.max(end);
+        }
+    }
+
+    fn inline(&mut self, inline: &Inline, range: TextRange) {
+        if self.0.is_empty() {
+            return;
+        }
+        self.add(
+            inline.elem(),
+            range.start().get() as u32,
+            range.end().get() as u32,
+        );
+        if matches!(inline, Inline::Ruby { .. }) {
+            for piece in inline.pieces(range) {
+                if let Some(ctx) = piece.ctx {
+                    let (start, end) = (piece.range.start().get(), piece.range.end().get());
+                    self.add(ctx.elem, start as u32, end as u32);
+                }
+            }
+        }
+    }
+
+    /// `id` を持つ要素の（行、字の始まり、終わり）を、要素の順に返す。要素の字は、中の行内の
+    /// 字の全部。ルビの読みの中の要素は字を持たないので、`id` の指す位置から、付いている親の
+    /// 終わりまで。
+    #[inline(never)]
+    fn finish(
+        mut self,
+        elems: &crate::html::ElemTable,
+        anchors: &HashMap<String, usize>,
+    ) -> Vec<(ElemId, u32, u32)> {
+        if self.0.is_empty() {
+            return Vec::new();
+        }
+        let spans = &mut self.0;
+        // 親の行は子より先に積まれるので、後ろから親へ足せば、1 度で根まで届く。
+        for row in (0..spans.len()).rev() {
+            if let Some(parent) = elems.parent_index(row) {
+                let (start, end) = spans[row];
+                let span = &mut spans[parent];
+                span.0 = span.0.min(start);
+                span.1 = span.1.max(end);
+            }
+        }
+        // 1 つの要素が 2 行を持つことがあるので、要素の番号でまとめる。番号の無い行は後ろ。
+        let mut found: Vec<(u32, ElemId, u32, u32)> = elems
+            .rows_in_order()
+            .filter_map(|id| {
+                let name = elems.get(id).id.as_deref()?;
+                let (mut start, mut end) = spans[id.index()];
+                if start == u32::MAX {
+                    let at = *anchors.get(name)? as u32;
+                    (start, end) = in_ruby_reading(elems, id, spans)?;
+                    start = at.clamp(start, end);
+                }
+                Some((elems.number(id).unwrap_or(u32::MAX), id, start, end))
+            })
+            .collect();
+        found.sort_by_key(|f| (f.0, f.1.index()));
+        found.dedup_by(|next, kept| {
+            let same = next.0 != u32::MAX && next.0 == kept.0;
+            if same {
+                kept.2 = kept.2.min(next.2);
+                kept.3 = kept.3.max(next.3);
+            }
+            same
+        });
+        found.into_iter().map(|f| (f.1, f.2, f.3)).collect()
+    }
+}
+
+/// `row` がルビの読み（`rt`・`rtc`・`rp`）の中なら、字を持ついちばん近い親の範囲。
+fn in_ruby_reading(
+    elems: &crate::html::ElemTable,
+    row: ElemId,
+    spans: &[(u32, u32)],
+) -> Option<(u32, u32)> {
+    let mut at = row;
+    let mut reading = false;
+    loop {
+        reading |= matches!(elems.get(at).tag.as_str(), "rt" | "rtc" | "rp");
+        at = elems.parent(at)?;
+        if reading && spans[at.index()].0 != u32::MAX {
+            return Some(spans[at.index()]);
+        }
+    }
+}
+
+impl Builder<'_> {
+    /// `aria-labelledby`・`aria-describedby`・`aria-description` を持つ要素の、名前と説明。
+    /// 参照の無い章では、何もしない。
+    #[inline(never)]
+    fn referenced_names(
+        &mut self,
+        blocks: &[Block],
+        generated: &Collected,
+    ) -> HashMap<u32, Referenced> {
+        if !self.tree.parsed.has_references {
+            return HashMap::new();
+        }
+        let elems = &self.tree.parsed.elems;
+        let referencing: Vec<ElemId> = elems
+            .rows_in_order()
+            .filter(|&id| {
+                let elem = elems.get(id);
+                elem.attr("aria-labelledby").is_some()
+                    || elem.attr("aria-describedby").is_some()
+                    || elem.attr("aria-description").is_some()
+            })
+            .collect();
+        if referencing.is_empty() {
+            return HashMap::new();
+        }
+        // 参照される id と、その最初の要素。
+        let mut wanted: HashMap<&str, Option<ElemId>> = HashMap::new();
+        for &row in &referencing {
+            let elem = elems.get(row);
+            for name in ["aria-labelledby", "aria-describedby"] {
+                for id in elem
+                    .attr(name)
+                    .iter()
+                    .flat_map(|v| v.split_whitespace())
+                    .take(MAX_REFERENCES)
+                {
+                    wanted.entry(id).or_insert(None);
+                }
+            }
+        }
+        for row in elems.rows_in_order() {
+            if let Some(slot) = elems
+                .get(row)
+                .id
+                .as_deref()
+                .and_then(|id| wanted.get_mut(id))
+            {
+                let earlier = slot.is_some_and(|old| elems.number(old) <= elems.number(row));
+                if !earlier {
+                    *slot = Some(row);
+                }
+            }
+        }
+        let by_id: HashMap<String, ElemId> = wanted
+            .into_iter()
+            .filter_map(|(id, row)| Some((id.to_string(), row?)))
+            .collect();
+        let texts = self.referenced_texts(&by_id, blocks, generated);
+
+        let mut out: HashMap<u32, Referenced> = HashMap::new();
+        let mut joined: HashMap<String, Option<Arc<str>>> = HashMap::new();
+        let mut total = 0usize;
+        let mut cut = false;
+        for &row in &referencing {
+            let elems = &self.tree.parsed.elems;
+            let elem = elems.get(row);
+            let Some(number) = elems.number(row) else {
+                continue;
+            };
+            let mut join = |value: &str| -> Option<Arc<str>> {
+                if let Some(done) = joined.get(value) {
+                    return done.clone();
+                }
+                // 枠を使い切った後は、つながない。
+                if total >= MAX_REFERENCED_CHARS {
+                    cut = true;
+                    return None;
+                }
+                let mut text = String::new();
+                let mut matched = false;
+                for target in value
+                    .split_whitespace()
+                    .take(MAX_REFERENCES)
+                    .filter_map(|id| by_id.get(id))
+                {
+                    matched = true;
+                    let part = &texts[&target.index()];
+                    if !part.is_empty() {
+                        if !text.is_empty() {
+                            text.push(' ');
+                        }
+                        text.push_str(part);
+                        #[cfg(test)]
+                        JOINED_CHARS.set(JOINED_CHARS.get() + part.chars().count());
+                        // 長さは名前の上限で切るので、それ以上はつながない。
+                        if text.len() > MAX_LABEL_CHARS * 4 {
+                            break;
+                        }
+                    }
+                }
+                let done = matched.then(|| {
+                    let text = label_text(text.trim());
+                    let chars = text.chars().count();
+                    if total + chars > MAX_REFERENCED_CHARS {
+                        total = MAX_REFERENCED_CHARS;
+                        cut = true;
+                        return None;
+                    }
+                    total += chars;
+                    Some(Arc::from(text))
+                });
+                let done = done.flatten();
+                joined.insert(value.to_string(), done.clone());
+                done
+            };
+            let name = elem
+                .attr("aria-labelledby")
+                .and_then(&mut join)
+                .filter(|name| !name.is_empty());
+            let described = elem
+                .attr("aria-describedby")
+                .and_then(&mut join)
+                .or_else(|| {
+                    elem.attr("aria-description")
+                        .map(|value| Arc::from(label_text(value)))
+                });
+            if name.is_some() || described.is_some() {
+                out.insert(
+                    number,
+                    Referenced {
+                        name,
+                        description: described,
+                    },
+                );
+            }
+        }
+        if cut {
+            self.tree.limits.push(Limit::AccessibleNames);
+        }
+        out
+    }
+}
+
+impl Builder<'_> {
+    /// 参照される要素ごとの名前の字（`by_id` の行の番号で引く）。要素の名前の順は、`aria-label`、
+    /// 中の字（画像は `alt`、ルビは親の字だけ）、`title`。
+    fn referenced_texts(
+        &mut self,
+        by_id: &HashMap<String, ElemId>,
+        blocks: &[Block],
+        generated: &Collected,
+    ) -> HashMap<usize, String> {
+        let rows = self.tree.parsed.elems.len();
+        let mut index_of = vec![NONE; rows];
+        let mut targets: Vec<Target> = Vec::new();
+        for &row in by_id.values() {
+            if index_of[row.index()] != NONE {
+                continue;
+            }
+            index_of[row.index()] = targets.len() as u32;
+            let hidden = self.hidden_row(row);
+            targets.push(Target {
+                row,
+                hidden,
+                text: String::new(),
+                chars: 0,
+                block: 0,
+            });
+        }
+        // 行ごとの、いちばん近い参照される祖先（親の行は子より先に積まれる）。
+        let mut nearest = vec![NONE; rows];
+        for row in 0..rows {
+            nearest[row] = if index_of[row] != NONE {
+                index_of[row]
+            } else {
+                self.tree
+                    .parsed
+                    .elems
+                    .parent_index(row)
+                    .map_or(NONE, |parent| nearest[parent])
+            };
+        }
+        let outer: Vec<u32> = targets
+            .iter()
+            .map(|t| {
+                self.tree
+                    .parsed
+                    .elems
+                    .parent_index(t.row.index())
+                    .map_or(NONE, |parent| nearest[parent])
+            })
+            .collect();
+        let labels = InnerLabels::new(self, &index_of, &nearest, &targets);
+        // 参照される要素ごとの、最後に中の名前を足した行。
+        let mut told = vec![NONE; if labels.is_empty() { 0 } else { targets.len() }];
+        let mut total = 0usize;
+        let mut feed =
+            |targets: &mut Vec<Target>, row: ElemId, hidden: bool, block: usize, value: &str| {
+                let mut at = nearest[row.index()];
+                let mut via = labels.below(row.index());
+                while at != NONE && total < MAX_REFERENCED_CHARS {
+                    let target = &mut targets[at as usize];
+                    let before = target.chars;
+                    match via {
+                        // 中に `aria-label` を持つ要素があれば、その下の字の代わりに 1 度だけ。
+                        Some(inner) => {
+                            let label = &labels.labelled[&inner];
+                            if told[at as usize] != inner && (!label.hidden || target.hidden) {
+                                told[at as usize] = inner;
+                                target.push(block, &label.text);
+                            }
+                        }
+                        None if !hidden || target.hidden => target.push(block, value),
+                        None => {}
+                    }
+                    total += target.chars - before;
+                    // 中の要素がいっぱいなら、外の要素もいっぱいになっている。
+                    if labels.is_empty() && target.chars >= MAX_LABEL_CHARS {
+                        break;
+                    }
+                    via = labels.above(at as usize).or(via);
+                    at = outer[at as usize];
+                }
+            };
+        let mut pieces = generated.pieces.iter().flatten().peekable();
+        for (index, block) in blocks.iter().enumerate() {
+            // 塊の末尾に足す字（`::after`）は、行内をすべて読んだ後の番に読む。
+            let inlines = block.inline_ranges().map(Some).chain(std::iter::once(None));
+            for (at, inline) in inlines.enumerate() {
+                let mut replaced = false;
+                while let Some(next) = pieces.next_if(|g| {
+                    (g.block as usize) < index
+                        || (g.block as usize == index
+                            && (inline.is_none() || g.inline as usize <= at))
+                }) {
+                    let (elem, span, invisible) = match next.piece {
+                        Piece::Replaced => {
+                            replaced = true;
+                            continue;
+                        }
+                        Piece::Text {
+                            elem,
+                            text,
+                            alt,
+                            invisible,
+                            ..
+                        } => (elem, alt.unwrap_or(text), invisible),
+                        Piece::Picture {
+                            elem,
+                            alt: Some(alt),
+                            invisible,
+                            ..
+                        } => (elem, alt, invisible),
+                        _ => continue,
+                    };
+                    let hidden = invisible || self.hidden_row(elem);
+                    let value = &generated.text[span.0 as usize..span.1 as usize];
+                    feed(&mut targets, elem, hidden, next.block as usize, value);
+                }
+                let Some((inline, range)) = inline else {
+                    continue;
+                };
+                if replaced {
+                    continue;
+                }
+                let row = inline.elem();
+                if nearest[row.index()] == NONE && !matches!(inline, Inline::Ruby { .. }) {
+                    continue;
+                }
+                let inherited = self.inherited(row);
+                let hidden =
+                    inherited.hidden || inherited.aria_hidden || self.shown(inline) != Shown::Yes;
+                let value = match inline {
+                    Inline::Image { alt, .. } => alt.as_str(),
+                    Inline::Break { .. } => " ",
+                    _ => {
+                        let offsets = &self.tree.offsets;
+                        let (from, to) = (range.start().get(), range.end().get());
+                        &self.tree.parsed.plain_text[offsets[from] as usize..offsets[to] as usize]
+                    }
+                };
+                feed(&mut targets, row, hidden, index, value);
+            }
+        }
+        if total >= MAX_REFERENCED_CHARS {
+            self.tree.limits.push(Limit::AccessibleNames);
+        }
+        targets
+            .into_iter()
+            .map(|target| {
+                let elem = self.tree.parsed.elems.get(target.row);
+                let text = aria_label(elem).map(str::trim).unwrap_or_else(|| {
+                    Some(target.text.trim())
+                        .filter(|text| !text.is_empty())
+                        .or_else(|| elem.attr("title").map(str::trim))
+                        .unwrap_or_default()
+                });
+                (target.row.index(), label_text(text).to_string())
+            })
+            .collect()
+    }
+
+    /// 要素そのものか外が、隠れているか。
+    fn hidden_row(&mut self, row: ElemId) -> bool {
+        let inherited = self.inherited(row);
+        let shown = match &mut self.styles {
+            Some(styles) => styles.element(&self.tree.parsed.elems, row),
+            None => Shown::Yes,
+        };
+        inherited.hidden || inherited.aria_hidden || shown != Shown::Yes
+    }
+}
+
 fn build(
     book: &Book,
     chapter: A11yChapter,
@@ -2959,6 +3744,11 @@ fn build(
     let chars = (offsets.len() - 1) as u32;
     let blocks: Vec<Block> = std::mem::take(&mut parsed.blocks);
     let lost = parsed.elems.lost();
+    let places = std::mem::take(&mut parsed.places);
+    let mut spans = Spans::new(&parsed.elems, parsed.has_ids);
+    for &(_, elem, at) in &places {
+        spans.add(elem, at, at);
+    }
     let tree = A11yTree {
         chapter_index,
         parsed,
@@ -2987,8 +3777,12 @@ fn build(
         truncated: lost,
         by_id: OnceLock::new(),
         by_element_id: OnceLock::new(),
+        element_ranges: Vec::new(),
+        media_sources: Vec::new(),
+        descriptions: Vec::new(),
+        ranges_by_id: OnceLock::new(),
         marker_labels: Vec::new(),
-        generated_text: generated.text,
+        generated_text: String::new(),
         spans: Vec::new(),
         span_labels: Vec::new(),
         unread: Vec::new(),
@@ -3015,6 +3809,7 @@ fn build(
         failed: None,
         generated: Vec::new(),
         items: HashMap::new(),
+        sources: None,
         ruby_pieces: Vec::new(),
         within: None,
     };
@@ -3023,10 +3818,16 @@ fn build(
     }
     // 生成した字の無い章は、行内を順に足すだけ。
     // 塊は使い終わった順に手放す。
+    let referenced = builder.referenced_names(&blocks, &generated);
+    builder.tree.generated_text = generated.text;
     let chunks = generated.pieces;
     let mut pieces = (!chunks.is_empty()).then(|| chunks.into_iter().flatten().peekable());
+    let mut places = places.into_iter().peekable();
     // 塊は値で受けて、行内の並びを節にし終えたら手放す。
     for (index, block) in blocks.into_iter().enumerate() {
+        while let Some((_, elem, at)) = places.next_if(|place| place.0 as usize <= index) {
+            builder.place(elem, at);
+        }
         builder.replaced = builder
             .styles
             .as_mut()
@@ -3038,11 +3839,20 @@ fn build(
         match &mut pieces {
             None => {
                 for (inline, range) in inlines {
+                    spans.inline(inline, range);
                     builder.inline(inline, range, blank);
                 }
             }
-            Some(pieces) => builder.block_with_pieces(pieces, index, inlines, blank),
+            Some(pieces) => {
+                for &(inline, range) in &inlines {
+                    spans.inline(inline, range);
+                }
+                builder.block_with_pieces(pieces, index, inlines, blank);
+            }
         }
+    }
+    for (_, elem, at) in places {
+        builder.place(elem, at);
     }
     builder.close_to(0);
     if let Some(error) = builder.failed.take() {
@@ -3053,12 +3863,15 @@ fn build(
         .as_ref()
         .map_or_else(Vec::new, HiddenStyles::limits_reached);
     let mut tree = builder.tree;
+    tree.element_ranges = spans.finish(&tree.parsed.elems, &tree.parsed.anchors);
     number_items(&mut tree);
     mark_items(&mut tree, builder.items);
     lay_out_tables(&mut tree);
+    apply_names(&mut tree, &referenced);
     tree.nodes[0].end = tree.nodes.len() as u32;
     tree.nodes[0].end_char = chars;
-    tree.limits = limits;
+    tree.limits.splice(0..0, limits);
+    tree.limits.dedup();
     if rules_left_out {
         tree.limits.push(Limit::StyleRules);
     }
@@ -3069,6 +3882,8 @@ fn build(
     tree.parsed.semantics = Vec::new();
     tree.parsed.headings = Vec::new();
     tree.nodes.shrink_to_fit();
+    tree.media_sources.shrink_to_fit();
+    tree.descriptions.shrink_to_fit();
     tree.rare.shrink_to_fit();
     tree.generated_text.shrink_to_fit();
     tree.spans.shrink_to_fit();
@@ -3151,6 +3966,498 @@ mod tests {
         let tree = tree("<p><a href=\"javascript:x\">t</a></p>");
         let link = tree.nodes().find(|n| n.role() == A11yRole::Link).unwrap();
         assert_eq!(link.link(), None);
+    }
+
+    fn chars(tree: &A11yTree, from: usize, to: usize) -> ChapterRange {
+        ChapterRange::new(
+            tree.chapter_index(),
+            TextRange::new(CharOffset::new(from), CharOffset::new(to)),
+        )
+    }
+
+    fn found(tree: &A11yTree, id: &str) -> Option<(usize, usize)> {
+        let range = tree.range_of_element_id(id)?.range();
+        Some((range.start().get(), range.end().get()))
+    }
+
+    #[test]
+    fn an_element_id_gives_its_characters_whether_or_not_it_is_a_node() {
+        let tree = tree(
+            "<p id=\"p\">ab<span id=\"s\">cd<em id=\"e\">e</em></span>f</p>\
+             <p><span id=\"q\"><q>g</q></span><ruby><span id=\"r\">漢</span><rt>かん</rt></ruby></p>\
+             <span id=\"pb\" epub:type=\"pagebreak\"/><p>h</p>",
+        );
+        assert_eq!(found(&tree, "p"), Some((0, 6)));
+        assert_eq!(found(&tree, "s"), Some((2, 5)));
+        assert_eq!(found(&tree, "e"), Some((4, 5)));
+        assert_eq!(found(&tree, "none"), None);
+        let at = |c: char| tree.parsed.plain_text.chars().position(|x| x == c).unwrap();
+        assert_eq!(found(&tree, "q"), Some((at('g') - 1, at('g') + 2)));
+        assert_eq!(found(&tree, "r"), Some((at('漢'), at('漢') + 1)));
+        let page = tree.by_element_id("pb").expect("the page break is a node");
+        assert_eq!(found(&tree, "pb"), Some((at('h'), at('h'))));
+        assert_eq!(page.role(), A11yRole::PageBreak);
+    }
+
+    #[test]
+    fn a_range_gives_the_deepest_node_that_holds_it() {
+        let tree = tree("<section><p>ab<a href=\"#x\">cd</a></p><p>ef</p></section>");
+        let role = |from, to| {
+            tree.node_for_range(chars(&tree, from, to))
+                .map(|n| (n.role(), n.text().to_string()))
+        };
+        assert_eq!(role(2, 3), Some((A11yRole::Text, "cd".to_string())));
+        assert_eq!(role(2, 4), Some((A11yRole::Text, "cd".to_string())));
+        assert_eq!(role(1, 3), Some((A11yRole::Paragraph, String::new())));
+        assert_eq!(role(3, 5), Some((A11yRole::Section, String::new())));
+        assert_eq!(role(0, 99), None);
+        // 段落の間の改行（4 字目）は、どの段落の節にも入らない。
+        assert_eq!(role(4, 4), Some((A11yRole::Section, String::new())));
+        assert_eq!(role(5, 5), Some((A11yRole::Text, "ef".to_string())));
+        assert_eq!(role(7, 7), Some((A11yRole::Text, "ef".to_string())));
+        let other = ChapterRange::new(1, TextRange::new(CharOffset::new(0), CharOffset::new(1)));
+        assert!(tree.node_for_range(other).is_none());
+    }
+
+    #[test]
+    fn media_elements_are_nodes_and_list_their_sources() {
+        let tree = tree(
+            "<audio controls=\"\"><source src=\"a.ogg\" type=\"audio/ogg\"/><source src=\"\"/>\
+             <source src=\"a.mp3\" media=\"screen\"/><source src=\"b.mp3\"></source></audio>\
+             <p>x<video><source media=\"print\" src=\"m.mp4\"/><source src=\"v.mp4\"/></video></p>\
+             <audio src=\"s.mp3\"><source src=\"no.mp3\"/></audio>\
+             <video poster=\"p.png\" src=\"w.mp4\"></video><video></video>",
+        );
+        let media: Vec<_> = tree
+            .nodes()
+            .filter(|n| matches!(n.role(), A11yRole::Audio | A11yRole::Video))
+            .map(|n| {
+                let sources: Vec<_> = n
+                    .media_sources()
+                    .map(|s| (s.src(), s.media_type(), s.media()))
+                    .collect();
+                (n.media_source(), sources)
+            })
+            .collect();
+        let none: Vec<(&str, Option<&str>, Option<&str>)> = Vec::new();
+        assert_eq!(
+            media,
+            vec![
+                (
+                    Some("a.ogg"),
+                    vec![
+                        ("a.ogg", Some("audio/ogg"), None),
+                        ("a.mp3", None, Some("screen")),
+                        ("b.mp3", None, None),
+                    ]
+                ),
+                (
+                    Some("v.mp4"),
+                    vec![("m.mp4", None, Some("print")), ("v.mp4", None, None)]
+                ),
+                (Some("s.mp3"), vec![("no.mp3", None, None)]),
+                (Some("w.mp4"), none.clone()),
+                (None, none),
+            ]
+        );
+    }
+
+    /// 場所を指す空の要素の行を残さない読み（読み上げる字の読み）で作った木。
+    fn tree_without_places(body: &str) -> A11yTree {
+        let mut book = Book::default();
+        book.chapters.push(ChapterPart {
+            xhtml: format!("<html><body>{body}</body></html>").into(),
+            href: "c.xhtml".to_string(),
+            ..ChapterPart::default()
+        });
+        let parsed = crate::html::parse_chapter_numbered_for_speech(
+            book.chapter(0).unwrap().xhtml_str().unwrap(),
+            "c.xhtml",
+        );
+        let chapter = A11yChapter {
+            parsed,
+            styles: None,
+            rules_left_out: false,
+            ruby_visible: true,
+            generated: Collected::default(),
+            limits: Vec::new(),
+        };
+        build(&book, chapter, 0, &A11yOptions::default()).expect("tree")
+    }
+
+    #[test]
+    fn keeping_empty_places_does_not_move_text_or_change_node_ids() {
+        let body =
+            "<h2><a id=\"h\"></a>見出し</h2><p>ab<span id=\"x\"></span>cd<a id=\"y\"></a></p>\
+             <a id=\"z\"></a><p><span id=\"w\"/><a href=\"#x\">e</a></p>\
+             <ul><li><a id=\"l\"></a>f</li></ul><table><tr><td><a id=\"t\"></a>g</td></tr></table>";
+        let (kept, before) = (tree(body), tree_without_places(body));
+        assert_eq!(kept.parsed.plain_text, before.parsed.plain_text);
+        let nodes = |t: &A11yTree| -> Vec<_> {
+            t.nodes()
+                .map(|n| {
+                    (
+                        n.id(),
+                        n.role(),
+                        n.range().range(),
+                        n.element_id().map(str::to_string),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(nodes(&kept), nodes(&before));
+    }
+
+    #[test]
+    fn places_that_become_nodes_keep_the_ids_of_the_other_nodes() {
+        let body = "<h2>見出し</h2><p>ab<span epub:type=\"pagebreak\"></span>cd</p>\
+             <audio src=\"a.mp3\"></audio><video src=\"v.mp4\"></video>\
+             <ul><li><span role=\"doc-pagebreak\"></span>f</li></ul>\
+             <p><a href=\"#x\">g</a></p><figure><figcaption>h</figcaption></figure>";
+        let (kept, before) = (tree(body), tree_without_places(body));
+        assert!(kept.len() > before.len());
+        for node in before.nodes() {
+            let same = kept
+                .nodes()
+                .find(|other| other.id() == node.id())
+                .unwrap_or_else(|| panic!("{:?} {:?}", node.role(), node.id()));
+            assert_eq!(same.role(), node.role(), "{:?}", node.id());
+            // 字の節は、間に節が増えると切れる。始まりと ID は変わらない。
+            if node.role() == A11yRole::Text {
+                assert_eq!(same.range().range().start(), node.range().range().start());
+            } else {
+                assert_eq!(same.range(), node.range(), "{:?}", node.id());
+            }
+        }
+    }
+
+    #[test]
+    fn an_id_on_the_root_or_body_has_characters() {
+        let parts = |html: &str| {
+            let chapter = A11yChapter {
+                parsed: parse_chapter_numbered(html, "a.xhtml"),
+                styles: None,
+                rules_left_out: false,
+                ruby_visible: true,
+                generated: Collected::default(),
+                limits: Vec::new(),
+            };
+            let mut book = Book::default();
+            book.chapters.push(ChapterPart::default());
+            build(&book, chapter, 0, &A11yOptions::default()).expect("tree")
+        };
+        let root = parts("<html id=\"r\"><body><p>ab</p></body></html>");
+        assert_eq!(found(&root, "r"), Some((0, 2)));
+        let body = parts("<html><body id=\"b\"><p>ab</p></body></html>");
+        assert_eq!(found(&body, "b"), Some((0, 2)));
+    }
+
+    #[test]
+    fn an_id_inside_a_ruby_reading_starts_where_a_link_to_it_leads() {
+        for body in [
+            "<p>前<ruby>漢<rt id=\"r\">かん</rt></ruby>後</p>",
+            "<p>前<ruby>漢<rt>かん</rt>字<rt id=\"r\">じ</rt></ruby>後</p>",
+            "<p>前<ruby>漢字<rp>(</rp><rt><span id=\"r\">かんじ</span></rt><rp>)</rp></ruby>後</p>",
+            "<p>前<ruby><rb>漢</rb><rb>字</rb><rtc><rt>かん</rt><rt id=\"r\">じ</rt></rtc></ruby>後</p>",
+        ] {
+            let tree = tree(body);
+            let at = tree.parsed.anchors["r"];
+            let (start, end) = found(&tree, "r").unwrap_or_else(|| panic!("{body}"));
+            assert_eq!(start, at, "{body}");
+            assert!(start <= end && end < tree.parsed.plain_text.chars().count(), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_name_past_the_total_cap_is_not_joined() {
+        let long = "長".repeat(MAX_LABEL_CHARS);
+        let users: String = (0..3000)
+            .map(|i| {
+                format!("<div id=\"u{i}\" aria-labelledby=\"a n{i}\" aria-label=\"z\">y</div>")
+            })
+            .collect();
+        JOINED_CHARS.set(0);
+        let tree = tree(&format!("<p id=\"a\">{long}</p>{users}"));
+        assert_eq!(tree.limits_reached(), [Limit::AccessibleNames]);
+        assert_eq!(named(&tree, "u2999").0, Some("z"));
+        let joined = JOINED_CHARS.get();
+        assert!(joined <= MAX_REFERENCED_CHARS + MAX_LABEL_CHARS, "{joined}");
+    }
+
+    #[test]
+    fn a_referenced_element_is_read_with_the_labels_of_the_elements_inside() {
+        let tree = tree(
+            "<p id=\"a\">甲<span aria-label=\"乙\">x<span aria-label=\"奥\">y</span></span>丙\
+             <span aria-label=\"  \">丁</span><img src=\"i.png\" alt=\"絵\" aria-label=\"図\"/>\
+             <span aria-label=\"かぎ\"><span aria-hidden=\"true\">《</span></span></p>\
+             <p id=\"b\" aria-label=\"自分\">中<span id=\"c\">身</span></p>\
+             <div id=\"d\">外<p id=\"e\" aria-label=\"内\">字</p></div>\
+             <div id=\"n1\" aria-labelledby=\"a\">y</div><div id=\"n2\" aria-labelledby=\"d e\">y</div>",
+        );
+        assert_eq!(named(&tree, "n1").0, Some("甲乙丙丁図かぎ"));
+        assert_eq!(named(&tree, "n2").0, Some("外 内 内"));
+    }
+
+    #[test]
+    fn an_empty_aria_label_counts_as_no_aria_label() {
+        let tree = tree(
+            "<p><a id=\"a\" href=\"x\" aria-label=\"\" title=\"題\">l</a>\
+             <img id=\"i\" src=\"i.png\" alt=\"絵\" aria-label=\" \"/>\
+             <img id=\"t\" src=\"i.png\" aria-label=\"\" title=\"題\"/></p>",
+        );
+        assert_eq!(named(&tree, "a").0, Some("題"));
+        assert_eq!(named(&tree, "i").0, Some("絵"));
+        assert_eq!(named(&tree, "t").0, Some("題"));
+    }
+
+    #[test]
+    fn the_first_element_with_an_id_is_the_one_found() {
+        let tree = tree("<p>a</p><a id=\"d\"></a><p id=\"d\">x</p>");
+        assert_eq!(found(&tree, "d"), Some((2, 2)));
+    }
+
+    #[test]
+    fn many_empty_places_stay_within_the_node_limit() {
+        let body: String = (0..20_000)
+            .map(|i| format!("<a id=\"a{i}\"></a><span epub:type=\"pagebreak\"></span>"))
+            .collect();
+        let tree = tree(&format!("<p>x</p>{body}<p>y</p>"));
+        let breaks = tree.nodes().filter(|n| n.role() == A11yRole::PageBreak);
+        assert_eq!(breaks.count(), 20_000);
+        assert!(tree.len() <= MAX_NODES);
+        assert_eq!(found(&tree, "a19999"), Some((2, 2)));
+    }
+
+    fn named<'a>(tree: &'a A11yTree, id: &str) -> (Option<&'a str>, Option<&'a str>) {
+        let node = tree.by_element_id(id).expect("node");
+        (node.label(), node.description())
+    }
+
+    #[test]
+    fn names_come_from_the_referenced_elements_in_the_order_listed() {
+        let tree = tree(
+            "<p id=\"a\">題<ruby>漢<rt>かん</rt></ruby></p><p id=\"b\">副</p><p id=\"c\" aria-label=\"ラベル\">x</p>\
+             <span id=\"d\" title=\"ツール\"></span><img id=\"i\" alt=\"絵\" src=\"i.png\"/>\
+             <div id=\"n1\" aria-labelledby=\"b none a\" aria-label=\"z\">y</div>\
+             <div id=\"n2\" aria-labelledby=\"none\" aria-label=\"z\">y</div>\
+             <div id=\"n3\" aria-labelledby=\"c i d\">y</div>\
+             <div id=\"n4\" aria-labelledby=\"n4 b\">自</div>\
+             <div id=\"n5\" aria-labelledby=\"n1\">y</div>",
+        );
+        assert_eq!(named(&tree, "n1").0, Some("副 題漢"));
+        assert_eq!(named(&tree, "n2").0, Some("z"));
+        assert_eq!(named(&tree, "n3").0, Some("ラベル 絵 ツール"));
+        assert_eq!(named(&tree, "n4").0, Some("自 副"));
+        // 参照先の `aria-labelledby` は、たどらない。
+        assert_eq!(named(&tree, "n5").0, Some("z"));
+    }
+
+    #[test]
+    fn descriptions_come_from_describedby_then_description_then_title() {
+        let tree = tree(
+            "<p id=\"a\">説明</p><p id=\"e\"></p>\
+             <div id=\"n1\" aria-label=\"n\" aria-describedby=\"a\" title=\"t\">y</div>\
+             <div id=\"n2\" aria-label=\"n\" aria-describedby=\"e\" title=\"t\">y</div>\
+             <div id=\"n3\" aria-label=\"n\" aria-describedby=\"none\" aria-description=\"d\" title=\"t\">y</div>\
+             <div id=\"n4\" aria-label=\"n\" title=\"t\">y</div>",
+        );
+        assert_eq!(named(&tree, "n1").1, Some("説明"));
+        assert_eq!(named(&tree, "n2").1, None);
+        assert_eq!(named(&tree, "n3").1, Some("d"));
+        assert_eq!(named(&tree, "n4").1, Some("t"));
+    }
+
+    #[test]
+    fn hidden_text_counts_only_when_the_referenced_element_is_hidden() {
+        let body = "<p id=\"a\">見<span hidden=\"\">隠</span><span class=\"d\">画</span></p>\
+             <p id=\"h\" hidden=\"\">全<span aria-hidden=\"true\">部</span></p>\
+             <div id=\"n\" aria-labelledby=\"a h\">y</div>";
+        // 本だけの木は CSS を読まない。
+        assert_eq!(named(&tree(body), "n").0, Some("見画 全部"));
+        let screen = faulty(body, ".d { display: none }", "a.xhtml").expect("tree");
+        assert_eq!(named(&screen, "n").0, Some("見 全部"));
+    }
+
+    #[test]
+    fn the_same_references_share_one_name_and_the_total_is_capped() {
+        let long = "長".repeat(MAX_LABEL_CHARS);
+        let refs: String = (0..3000)
+            .map(|i| format!("<p id=\"t{i}\">{i}{long}</p>"))
+            .collect();
+        let users: String = (0..3000)
+            .map(|i| format!("<div id=\"u{i}\" aria-labelledby=\"t{i}\">y</div>"))
+            .collect();
+        let tree = tree(&format!(
+            "{refs}{users}<div id=\"v\" aria-labelledby=\"t0\">y</div>"
+        ));
+        assert_eq!(tree.limits_reached(), [Limit::AccessibleNames]);
+        assert!(named(&tree, "u0").0.is_some());
+        assert_eq!(named(&tree, "u2999").0, None);
+        let pointer = |id| named(&tree, id).0.unwrap().as_ptr();
+        assert_eq!(pointer("u0"), pointer("v"));
+    }
+
+    #[test]
+    fn references_are_followed_one_step_even_to_itself() {
+        let tree = tree(
+            "<div id=\"s\" aria-labelledby=\"s\">自分</div>\
+             <div id=\"a\" aria-labelledby=\"b\">甲</div>\
+             <div id=\"b\" aria-labelledby=\"a\">乙</div>\
+             <div id=\"r\" aria-labelledby=\"a a\">y</div>",
+        );
+        assert_eq!(named(&tree, "s").0, Some("自分"));
+        assert_eq!(named(&tree, "a").0, Some("乙"));
+        assert_eq!(named(&tree, "b").0, Some("甲"));
+        assert_eq!(named(&tree, "r").0, Some("甲 甲"));
+    }
+
+    #[test]
+    fn only_the_first_sixty_four_references_are_followed() {
+        let targets: String = (0..70)
+            .map(|i| format!("<span id=\"r{i}\">{i};</span>"))
+            .collect();
+        let ids: String = (0..70).map(|i| format!("r{i} ")).collect();
+        let tree = tree(&format!(
+            "<p>{targets}</p><div id=\"n\" aria-labelledby=\"{ids}\">y</div>"
+        ));
+        let name = named(&tree, "n").0.expect("name");
+        assert!(name.ends_with("63;"), "{name}");
+    }
+
+    #[test]
+    fn different_lists_of_the_same_long_text_share_the_total_cap() {
+        let long = "長".repeat(MAX_LABEL_CHARS);
+        let targets: String = (0..2000)
+            .map(|i| format!("<span id=\"b{i}\">{i}</span>"))
+            .collect();
+        let users: String = (0..2000)
+            .map(|i| format!("<div id=\"u{i}\" aria-labelledby=\"b{i} a\">y</div>"))
+            .collect();
+        let tree = tree(&format!("<p id=\"a\">{long}</p><p>{targets}</p>{users}"));
+        assert_eq!(tree.limits_reached(), [Limit::AccessibleNames]);
+        let total: usize = tree
+            .nodes()
+            .filter(|n| n.element_id().is_some_and(|id| id.starts_with('u')))
+            .filter_map(|n| n.label())
+            .map(|name| name.chars().count())
+            .sum();
+        assert!(total <= MAX_REFERENCED_CHARS, "{total}");
+    }
+
+    #[test]
+    fn a_referenced_element_gives_the_text_the_screen_adds() {
+        let body = "<p id=\"a\" class=\"g\">本文</p><div id=\"n\" aria-labelledby=\"a\">y</div>";
+        let css = ".g::before { content: \"第\" } .g::after { content: \"章\" }";
+        let screen = faulty(body, css, "a.xhtml").expect("tree");
+        assert_eq!(named(&screen, "n").0, Some("第本文章"));
+    }
+
+    #[test]
+    fn the_total_cap_of_a_screen_tree_keeps_the_earlier_names() {
+        let long = "長".repeat(MAX_LABEL_CHARS);
+        let pairs: String = (0..1100)
+            .map(|i| {
+                format!(
+                    "<p id=\"t{i}\">{i}{long}</p><div id=\"u{i}\" aria-labelledby=\"t{i}\">y</div>"
+                )
+            })
+            .collect();
+        let screen = faulty(&pairs, "", "a.xhtml").expect("tree");
+        assert_eq!(screen.limits_reached(), [Limit::AccessibleNames]);
+        assert!(named(&screen, "u0").0.is_some());
+        assert!(named(&screen, "u1000").0.is_some());
+        assert_eq!(named(&screen, "u1099").0, None);
+    }
+
+    /// 目次と同じく本の中の場所を指す項目（ページの一覧、読み上げ音声の区間）は、要素の id で
+    /// 字の範囲を聞き、その範囲を持つ節を聞く。
+    fn node_at_fragment<'a>(tree: &'a A11yTree, fragment: &str) -> A11yNode<'a> {
+        let range = tree.range_of_element_id(fragment).expect("id");
+        tree.node_for_range(range).expect("range")
+    }
+
+    #[test]
+    fn a_page_list_entry_finds_its_page_break_node() {
+        let tree = tree(
+            r#"<p>前の頁。</p><p><span epub:type="pagebreak" id="p2" title="2"></span>次の頁。</p>"#,
+        );
+        let page = node_at_fragment(&tree, "p2");
+        assert_eq!(page.role(), A11yRole::PageBreak);
+        assert_eq!(page.element_id(), Some("p2"));
+        assert_eq!(page.label(), Some("2"));
+    }
+
+    #[test]
+    fn a_note_reference_finds_the_note_body_node() {
+        let chapter = ChapterPart {
+            xhtml: concat!(
+                r##"<html xmlns:epub="http://www.idpf.org/2007/ops"><body>"##,
+                r##"<p>本文<a epub:type="noteref" href="#n1">1</a></p>"##,
+                r##"<aside epub:type="footnote" id="n1"><p>注の一。</p><p>注の二。</p></aside>"##,
+                r##"</body></html>"##,
+            )
+            .to_string()
+            .into(),
+            href: "c.xhtml".to_string(),
+            ..ChapterPart::default()
+        };
+        let mut book = Book::default();
+        book.chapters.push(chapter);
+        let tree = accessibility_tree(&book, 0).expect("chapter 0");
+        let note = crate::notes::footnote_for_href(&book, "c.xhtml#n1")
+            .expect("read")
+            .expect("note");
+        let node = tree.node_for_range(note.range).expect("node");
+        assert_eq!(node.role(), A11yRole::Note);
+        assert_eq!(node.element_id(), Some("n1"));
+    }
+
+    #[test]
+    fn a_media_overlay_clip_finds_its_node() {
+        let tree = tree(r#"<p id="s1">一文目。</p><p><span id="s2">二文目。</span>続き。</p>"#);
+        // 段落全体を指す区間は、その段落の中の字の節が返る。
+        let node = node_at_fragment(&tree, "s1");
+        assert_eq!(node.text(), "一文目。");
+        assert_eq!(node.parent().and_then(|p| p.element_id()), Some("s1"));
+        // 節にならない span を指す区間は、その字をすべて持つ節が返る。
+        let clip = tree.range_of_element_id("s2").expect("s2");
+        let node = node_at_fragment(&tree, "s2").range();
+        assert!(node.range().start() <= clip.range().start());
+        assert!(node.range().end() >= clip.range().end());
+    }
+
+    #[test]
+    fn an_image_only_chapter_has_image_nodes() {
+        let tree = tree(r#"<div><img src="p.png" alt="扉の絵"/></div>"#);
+        let image = tree
+            .root()
+            .descendants()
+            .find(|n| n.role() == A11yRole::Image)
+            .expect("image");
+        assert_eq!(image.label(), Some("扉の絵"));
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn a_pdf_page_has_a_tree_of_its_text_or_picture() {
+        // 字の層のあるページは段落になる。
+        let open = |bytes: Vec<u8>| {
+            crate::pdf::parse_pdf_book(&bytes, std::path::Path::new("a.pdf"), None, true)
+                .expect("pdf")
+                .into_book()
+        };
+        let text = accessibility_tree(&open(crate::pdf::tests::sample_pdf()), 0).expect("page 1");
+        assert!(text
+            .root()
+            .descendants()
+            .any(|n| n.role() == A11yRole::Paragraph));
+        assert!(text
+            .root()
+            .descendants()
+            .any(|n| n.text().contains("Hello PDF")));
+        let scanned =
+            accessibility_tree(&open(crate::pdf::upright::tests::turned_pdf()), 0).expect("page 1");
+        assert!(scanned.root().descendants().any(|n| n.text() == "A"));
     }
 
     #[test]
@@ -4709,7 +6016,7 @@ mod tests {
             .u { list-style-type: cjk-ideographic } .m li::marker { content: '→' } \
             .v { visibility: hidden } .n li::marker { content: counter(c) '.' counter(list-item) } \
             .p::before { content: url(none.png) / '絵' }";
-        const INLINE: [&str; 19] = [
+        const INLINE: [&str; 22] = [
             "{}",
             "<svg viewBox=\"0 0 1 1\"></svg>",
             "<span class=\"b\"></span>",
@@ -4729,8 +6036,11 @@ mod tests {
             "<ruby>{}<span class=\"b\">{}</span><span class=\"a\">{}</span><rt>る</rt></ruby>",
             "<ruby><a href=\"#x\"><span class=\"b\">{}</span></a>{}<rt>る</rt></ruby>",
             "<ruby> <span class=\"a\">{} {}</span> <span class=\"b\">{}</span><rt>る</rt></ruby>",
+            "<span id=\"e\"></span>",
+            "<span epub:type=\"pagebreak\"></span>",
+            "<audio src=\"a\"><source src=\"b\"/></audio>",
         ];
-        const BLOCK: [&str; 20] = [
+        const BLOCK: [&str; 22] = [
             "<p>{}</p>",
             "<table><tr><td class=\"a\"><ol><li class=\"k\">{}</li><li>{}</li></ol></td></tr></table>",
             "<p class=\"b\"></p>",
@@ -4752,6 +6062,8 @@ mod tests {
             "<p class=\"k\">{}</p><ol class=\"n\"><li>{}</li><li class=\"v\">{}</li></ol>",
             "<p class=\"v b\">{}</p>",
             "<ol class=\"n\"><li class=\"r\">{}</li><li>{}</li></ol>",
+            "<a id=\"z\"></a>",
+            "<video></video><hr id=\"h\"/>",
         ];
         let mut seed = 11u64;
         let mut next = |bound: usize| {

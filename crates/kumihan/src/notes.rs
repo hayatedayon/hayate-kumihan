@@ -1215,6 +1215,9 @@ fn not_read() -> ParsedChapter {
         semantics: Vec::new(),
         headings: Vec::new(),
         objects: Vec::new(),
+        places: Vec::new(),
+        has_ids: false,
+        has_references: false,
     }
 }
 

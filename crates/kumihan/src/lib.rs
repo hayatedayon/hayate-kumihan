@@ -649,8 +649,8 @@ cfg_xml! {
 // else is reached through its module (`hayate_kumihan::reading::spread_layout`,
 // `contents::book_links`, ...).
 pub use assist::{
-    A11yCell, A11yDirection, A11yNode, A11yNodeId, A11yOptions, A11yRole, A11ySetPosition,
-    A11yStyles, A11yTable, A11yText, A11yTextUnit, A11yTree, RubyReading,
+    A11yCell, A11yDirection, A11yMediaSource, A11yNode, A11yNodeId, A11yOptions, A11yRole,
+    A11ySetPosition, A11yStyles, A11yTable, A11yText, A11yTextUnit, A11yTree, RubyReading,
 };
 pub use book::{
     Book, BookBuilder, BookWarning, BookWarningKind, Chapter, ChapterSpec, FractionPosition,
@@ -1565,9 +1565,9 @@ pub struct LayoutSettings {
 /// Reaching one is reported as [`LayoutWarningKind::LimitReached`]. Most of
 /// them cut the chapter (or a block) short; [`Limit::GlyphAllowance`],
 /// [`Limit::MathGlyphs`], [`Limit::SelectorMatching`], [`Limit::StyleRules`],
-/// [`Limit::TableSlots`], [`Limit::TableColumns`], [`Limit::Svg`], [`Limit::SvgText`] and
-/// [`Limit::CounterNames`] do not leave any of the chapter's text out. Other limits are not
-/// reported; see [`LayoutWarning`]
+/// [`Limit::TableSlots`], [`Limit::TableColumns`], [`Limit::Svg`], [`Limit::SvgText`],
+/// [`Limit::CounterNames`] and [`Limit::AccessibleNames`] do not leave any of the chapter's text
+/// out. Other limits are not reported; see [`LayoutWarning`]
 /// for the list.
 ///
 /// New limits may be added in a minor release, so a `match` needs a
@@ -1652,6 +1652,11 @@ pub enum Limit {
     /// references repeat. The SVG is drawn without its text, and the chapter
     /// is laid out in full.
     SvgText,
+    /// The names and descriptions that one chapter's accessibility tree builds from
+    /// `aria-labelledby` and `aria-describedby` reached 4 Mi characters in total. Later elements
+    /// get the name and description they would have without the reference. It is reported by
+    /// [`A11yTree::limits_reached`](crate::assist::A11yTree::limits_reached), not by layout.
+    AccessibleNames,
     /// The cap on the bytes of the style sheets of the chapters. A chapter
     /// past it is typeset with the style sheets of the book alone. This limit
     /// and the ones below are reported in a [`BookWarning`], by the making of

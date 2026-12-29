@@ -11,6 +11,12 @@ A11yCell | struct | {  ..private }
 A11yDirection | enum [non_exhaustive] | { LeftToRight, RightToLeft, TopToBottom }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+A11yMediaSource | struct | {  ..private }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .src:fn(self: &Self) -> &str
+    .media_type:fn(self: &Self) -> Option<&str>
+    .media:fn(self: &Self) -> Option<&str>
 A11yNode | struct | {  ..private }
     traits: Clone, Copy, Debug, Eq, PartialEq
     auto: Send, Sync, Unpin
@@ -40,6 +46,7 @@ A11yNode | struct | {  ..private }
     .reading:fn(self: Self) -> Option<&'a str>
     .is_reading_hidden:fn(self: Self) -> bool
     .media_source:fn(self: Self) -> Option<&'a str>
+    .media_sources:fn(self: Self) -> impl Iterator
     .math_markup:fn(self: Self) -> Option<&'a str>
     .styles:fn(self: Self) -> A11yStyles
     .direction:fn(self: Self) -> A11yDirection
@@ -118,6 +125,8 @@ A11yTree | struct | {  ..private }
     .nodes:fn(self: &Self) -> impl Iterator
     .by_id:fn(self: &Self, id: A11yNodeId) -> Option<A11yNode<'_>>
     .by_element_id:fn(self: &Self, id: &str) -> Option<A11yNode<'_>>
+    .node_for_range:fn(self: &Self, range: ChapterRange) -> Option<A11yNode<'_>>
+    .range_of_element_id:fn(self: &Self, id: &str) -> Option<ChapterRange>
     .node_at:fn(self: &Self, at: BookPosition) -> Option<A11yNode<'_>>
     .nodes_in:fn(self: &Self, range: ChapterRange) -> impl Iterator
     .limits_reached:fn(self: &Self) -> &[Limit]
@@ -800,7 +809,7 @@ LayoutWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterFailed
 LeftOutImage | struct [non_exhaustive] | { id: ImageId, href: Option<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance, PositionedBoxes, MathGlyphs, SelectorMatching, StyleRules, Svg, TableSlots, TableColumns, SvgText, CssBytes, BaseReferences, FontBytes, DataFonts, TocEntries, ImageBytes, EntryBytes, StyleSheets, MediaOverlays, Chapters, TextPositions, GeneratedText, CounterNames, InfoBytes }
+Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance, PositionedBoxes, MathGlyphs, SelectorMatching, StyleRules, Svg, TableSlots, TableColumns, SvgText, AccessibleNames, CssBytes, BaseReferences, FontBytes, DataFonts, TocEntries, ImageBytes, EntryBytes, StyleSheets, MediaOverlays, Chapters, TextPositions, GeneratedText, CounterNames, InfoBytes }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 LineBox | struct | {  ..private }
@@ -1144,6 +1153,12 @@ assist::A11yCell | struct | {  ..private }
 assist::A11yDirection | enum [non_exhaustive] | { LeftToRight, RightToLeft, TopToBottom }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+assist::A11yMediaSource | struct | {  ..private }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .src:fn(self: &Self) -> &str
+    .media_type:fn(self: &Self) -> Option<&str>
+    .media:fn(self: &Self) -> Option<&str>
 assist::A11yNode | struct | {  ..private }
     traits: Clone, Copy, Debug, Eq, PartialEq
     auto: Send, Sync, Unpin
@@ -1173,6 +1188,7 @@ assist::A11yNode | struct | {  ..private }
     .reading:fn(self: Self) -> Option<&'a str>
     .is_reading_hidden:fn(self: Self) -> bool
     .media_source:fn(self: Self) -> Option<&'a str>
+    .media_sources:fn(self: Self) -> impl Iterator
     .math_markup:fn(self: Self) -> Option<&'a str>
     .styles:fn(self: Self) -> A11yStyles
     .direction:fn(self: Self) -> A11yDirection
@@ -1251,6 +1267,8 @@ assist::A11yTree | struct | {  ..private }
     .nodes:fn(self: &Self) -> impl Iterator
     .by_id:fn(self: &Self, id: A11yNodeId) -> Option<A11yNode<'_>>
     .by_element_id:fn(self: &Self, id: &str) -> Option<A11yNode<'_>>
+    .node_for_range:fn(self: &Self, range: ChapterRange) -> Option<A11yNode<'_>>
+    .range_of_element_id:fn(self: &Self, id: &str) -> Option<ChapterRange>
     .node_at:fn(self: &Self, at: BookPosition) -> Option<A11yNode<'_>>
     .nodes_in:fn(self: &Self, range: ChapterRange) -> impl Iterator
     .limits_reached:fn(self: &Self) -> &[Limit]

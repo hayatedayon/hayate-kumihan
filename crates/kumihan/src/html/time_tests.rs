@@ -22,6 +22,7 @@ fn read_time(xhtml: &str) -> Duration {
             media: None,
             mark_empty: false,
             number_elements: false,
+            mark_places: false,
             all_attrs: false,
         },
     );

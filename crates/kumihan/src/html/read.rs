@@ -31,6 +31,7 @@ pub(crate) fn trace_origins(xhtml: &str, chapter_href: &str) -> (String, Vec<Ori
             media: None,
             mark_empty: false,
             number_elements: false,
+            mark_places: false,
             all_attrs: false,
         },
         Some(&mut runs),
@@ -55,6 +56,7 @@ pub(crate) fn parse_chapter_light(xhtml: &str, chapter_href: &str, traced: bool)
             media: None,
             mark_empty: false,
             number_elements: false,
+            mark_places: false,
             all_attrs: false,
         },
         traced.then_some(&mut runs),
@@ -96,6 +98,7 @@ fn parse_plain_text(xhtml: &str, href: &str, letters: Option<usize>) -> String {
             media: None,
             mark_empty: false,
             number_elements: false,
+            mark_places: false,
             all_attrs: false,
         },
         None,
@@ -119,6 +122,7 @@ pub(crate) fn plain_text_and_blocks(xhtml: &str, href: &str) -> (String, Vec<Blo
             media: None,
             mark_empty: false,
             number_elements: false,
+            mark_places: false,
             all_attrs: false,
         },
     );
@@ -150,6 +154,9 @@ pub(crate) struct ParseChapterOpts {
     pub(super) media: Option<MediaTarget>,
     /// 要素の表の行に、章の開きタグの順の番号を控える。
     pub(super) number_elements: bool,
+    /// `id` か改ページの印を持つ字の無い要素にも、行と空の字を置く（木を作る読み）。本の中の
+    /// 場所を指す先になる。
+    pub(super) mark_places: bool,
     /// `number_elements` でも、要素の属性を全部残す（CSS を照合する呼び手）。
     pub(super) all_attrs: bool,
 }
@@ -185,6 +192,7 @@ pub(crate) fn heading_positions(xhtml: &str, chapter_href: &str) -> Vec<(usize, 
                 media: None,
                 mark_empty: false,
                 number_elements: false,
+                mark_places: false,
                 all_attrs: false,
             },
         )
@@ -226,6 +234,7 @@ pub(crate) fn parse_blocks_for_screen(
             media,
             mark_empty,
             number_elements: false,
+            mark_places: false,
             all_attrs: false,
         },
     );
@@ -250,6 +259,7 @@ pub(crate) fn parse_chapter_anchors(xhtml: &str, chapter_href: &str) -> HashMap<
             media: None,
             mark_empty: false,
             number_elements: false,
+            mark_places: false,
             all_attrs: false,
         },
     )
@@ -274,6 +284,9 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
             semantics: Vec::new(),
             headings: Vec::new(),
             objects: Vec::new(),
+            places: Vec::new(),
+            has_ids: false,
+            has_references: false,
         },
         || {
             parse_chapter_inner(
@@ -289,6 +302,7 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                     media: None,
                     mark_empty: false,
                     number_elements: false,
+                    mark_places: false,
                     all_attrs: false,
                 },
             )
@@ -300,6 +314,15 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
 /// （[`ElemTable::number`]）。
 #[cfg_attr(not(test), allow(dead_code, reason = "読み上げの木が使う"))]
 pub(crate) fn parse_chapter_numbered(xhtml: &str, chapter_href: &str) -> ParsedChapter {
+    parse_numbered(xhtml, chapter_href, true)
+}
+
+/// 読み上げる字を作る読み。[`parse_chapter_numbered`] の、字の無い要素の行を足さない物。
+pub(crate) fn parse_chapter_numbered_for_speech(xhtml: &str, chapter_href: &str) -> ParsedChapter {
+    parse_numbered(xhtml, chapter_href, false)
+}
+
+fn parse_numbered(xhtml: &str, chapter_href: &str, mark_places: bool) -> ParsedChapter {
     parse_chapter_inner(
         xhtml,
         chapter_href,
@@ -320,6 +343,7 @@ pub(crate) fn parse_chapter_numbered(xhtml: &str, chapter_href: &str) -> ParsedC
             media: None,
             mark_empty: false,
             number_elements: true,
+            mark_places,
             all_attrs: false,
         },
     )
@@ -347,6 +371,7 @@ pub(crate) fn parse_chapter_numbered_for_screen(
             media,
             mark_empty,
             number_elements: true,
+            mark_places: true,
             all_attrs: true,
         },
     )
@@ -366,6 +391,9 @@ pub(crate) fn parse_chapter_without_relations(xhtml: &str, chapter_href: &str) -
             semantics: Vec::new(),
             headings: Vec::new(),
             objects: Vec::new(),
+            places: Vec::new(),
+            has_ids: false,
+            has_references: false,
         },
         || parse_chapter_to_report(xhtml, chapter_href),
     )
@@ -387,6 +415,7 @@ pub(crate) fn parse_chapter_to_report(xhtml: &str, chapter_href: &str) -> Parsed
             media: None,
             mark_empty: false,
             number_elements: false,
+            mark_places: false,
             all_attrs: false,
         },
     )

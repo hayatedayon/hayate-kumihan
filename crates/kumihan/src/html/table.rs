@@ -155,9 +155,8 @@ impl ElemTable {
     }
 
     /// 全部の行の番号を、作った順に返す。
-    #[cfg(test)]
-    fn rows_in_order(&self) -> impl Iterator<Item = ElemId> {
-        (0..self.len()).map(ElemId::from_index_for_test)
+    pub(crate) fn rows_in_order(&self) -> impl Iterator<Item = ElemId> {
+        (0..self.len()).map(|i| ElemId(i as u32))
     }
 
     /// ここから足す行に、要素の番号を控える。行を足す前（空の表）に呼ぶ。

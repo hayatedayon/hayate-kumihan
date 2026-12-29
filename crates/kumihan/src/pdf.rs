@@ -3662,7 +3662,7 @@ pub(crate) mod tests {
     /// page 1, a ToUnicode CID font with Japanese on page 2,
     /// an outline, and Info metadata. Built by hand so the
     /// fixture needs no external tool.
-    fn sample_pdf() -> Vec<u8> {
+    pub(crate) fn sample_pdf() -> Vec<u8> {
         let objects: Vec<String> = vec![
             "<< /Type /Catalog /Pages 2 0 R /Outlines 9 0 R >>".into(),
             "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),

@@ -79,6 +79,8 @@ pub(crate) struct ElemTree {
     need_prev: bool,
     need_next: bool,
     has_tree: bool,
+    /// 要素の番号を持つ読みで、ほかの要素を指す属性があったか。
+    pub(super) has_references: bool,
 }
 
 impl std::fmt::Debug for ElemTree {
@@ -601,33 +603,48 @@ fn resolve_ns<'a>(
 /// (64 for previous / next siblings and children, 128 for descendants and following,
 /// 256 pending when walking descendants), so selector matching cannot turn quadratic.
 /// 読み上げの木が要素から読む属性。`class`・`style` などは持たずに、確保を減らす。
-const READING_ATTRS: &[&str] = &[
-    "alt",
-    "aria-hidden",
-    "aria-label",
-    "dir",
-    "headers",
-    "hidden",
-    "id",
-    "lang",
-    "reversed",
-    "role",
-    "scope",
-    "src",
-    "start",
-    "title",
-    "value",
-    "xml:lang",
-];
+fn is_reading_attr(name: &str) -> bool {
+    matches!(
+        name,
+        "alt"
+            | "aria-hidden"
+            | "aria-label"
+            | "dir"
+            | "headers"
+            | "hidden"
+            | "id"
+            | "lang"
+            | "media"
+            | "reversed"
+            | "role"
+            | "scope"
+            | "src"
+            | "start"
+            | "title"
+            | "type"
+            | "value"
+            | "xml:lang"
+    )
+}
+
+/// ほかの要素を指すか、説明を持つ属性。[`is_reading_attr`] の外で、別に数える。
+fn is_reference_attr(name: &str) -> bool {
+    matches!(
+        name,
+        "aria-describedby" | "aria-description" | "aria-labelledby"
+    )
+}
 
 pub(super) fn element_tree(
     xhtml: &str,
     rel: crate::css::SelectorRelations,
     reading_only: bool,
+    numbered: bool,
     interner: &mut Interner,
     foreign: &OnceCell<CloseTags>,
 ) -> Arc<ElemTree> {
     let mut nodes: Vec<TreeNode> = Vec::new();
+    let mut has_references = false;
     let mut has_text: Vec<bool> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
     // Namespace declaration frames parallel to `stack`, plus
@@ -713,7 +730,13 @@ pub(super) fn element_tree(
             .collect();
         let mut attrs = attrs;
         if reading_only {
-            attrs.retain(|(k, _)| READING_ATTRS.contains(&k.as_str()));
+            attrs.retain(|(k, _)| {
+                let reference = is_reference_attr(k);
+                has_references |= reference;
+                reference || is_reading_attr(k)
+            });
+        } else if numbered {
+            has_references |= attrs.iter().any(|(k, _)| is_reference_attr(k));
         }
         let attr_data = if namespace.is_none() && attr_namespaces.is_empty() && attrs.is_empty() {
             None
@@ -847,6 +870,7 @@ pub(super) fn element_tree(
         need_prev,
         need_next,
         has_tree: rel.has_tree,
+        has_references,
     };
     if tree.has_tree {
         let mut scratch: Vec<u32> = Vec::new();

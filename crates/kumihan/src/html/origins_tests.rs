@@ -129,6 +129,7 @@ fn traced(xhtml: &str) -> (Vec<char>, Vec<OriginRun>) {
             media: None,
             mark_empty: false,
             number_elements: false,
+            mark_places: false,
             all_attrs: false,
         },
         Some(&mut runs),

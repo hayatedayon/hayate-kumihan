@@ -700,6 +700,14 @@ pub struct ParsedChapter {
     /// 出どころを控える読みだけが持つ。
     #[cfg_attr(not(test), allow(dead_code, reason = "今は試験だけが読む"))]
     pub(crate) objects: Vec<ObjectPlace>,
+    /// 捨てた塊（場所を指す先の印だけのもの）の印。（残した塊の何番目の前か、要素の行、字の位置）。
+    /// 木を作る読みだけが持つ。塊に入れないので、組版と同じ塊の並びは変わらない。
+    pub(crate) places: Vec<(u32, ElemId, u32)>,
+    /// `id` を持つ要素があるか。木を作る読みが使う。
+    pub(crate) has_ids: bool,
+    /// `aria-labelledby`・`aria-describedby`・`aria-description` を持つ要素があるか。要素の番号を
+    /// 持つ読みだけが調べる。
+    pub(crate) has_references: bool,
 }
 
 /// 章の中の 1 つの画像・罫線・埋め込みの場所。

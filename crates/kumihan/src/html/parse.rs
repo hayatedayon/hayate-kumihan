@@ -49,6 +49,22 @@ fn based_style(base: Option<&Base>, style: Option<String>) -> Option<String> {
     }
 }
 
+/// 本の中の場所を指す先になる要素か。
+fn names_a_place(elem: &ElemRef) -> bool {
+    elem.id.is_some()
+        || matches!(elem.tag.as_str(), "audio" | "video")
+        || elem.has_epub_type("pagebreak")
+        || elem
+            .attr("role")
+            .is_some_and(|role| role.split_whitespace().any(|w| w == "doc-pagebreak"))
+}
+
+/// 場所を指す先になる要素の、字の無い印。この印だけの塊も、木を作る読みでは残す。
+fn is_place_mark(elems: &ElemTable, inline: &Inline) -> bool {
+    matches!(inline, Inline::Text { text, ctx, .. }
+        if text.is_empty() && names_a_place(elems.get(ctx.elem)))
+}
+
 /// 画像の参照を本の中の名前にする。本の外を指す URL と `data:` は、知らせる名前が
 /// 崩れないように、書かれたまま残して印を付ける（読みには行かない）。
 fn image_source(chapter_href: &str, base: Option<&Base>, name: &str, src: &str) -> (String, bool) {
@@ -810,6 +826,8 @@ pub(super) fn parse_chapter_limited(
     };
     let mut cur_elem: ElemId = body_row;
     let mut current: Vec<Inline> = Vec::new();
+    // 字の無い印を 1 つでも置いたか。
+    let mut empty_marks = false;
     let mut skip_depth = 0usize;
     // Open `<ruby>` elements, innermost last. The converter for Aozora Bunko emits nested `<ruby>` when
     // readings follow one another, so this is a stack.
@@ -930,6 +948,7 @@ pub(super) fn parse_chapter_limited(
             xhtml,
             rel,
             opts.number_elements && !opts.all_attrs,
+            opts.number_elements,
             &mut interner,
             &foreign,
         )
@@ -953,6 +972,7 @@ pub(super) fn parse_chapter_limited(
     // 1 行ごとに `<br>` で改行する章で、要素の表が `<br>` の数だけ大きくならないようにする。
     let mut bare_br_rows: std::collections::HashMap<ElemId, ElemId> = Default::default();
     let mut root = RootElement::default();
+    let mut root_has_id = false;
     // `<base>` は、後ろに書いた物も章の全部の参照に効くので、読む前に決める。決め方は、本を開くときに
     // 読む所と同じ 1 つ。
     elems.base = Base::of_cleaned(chapter_href, xhtml).map(Box::new);
@@ -1077,6 +1097,8 @@ pub(super) fn parse_chapter_limited(
         root.see(&name, closing, self_closing);
         let attrs = ElemAttrs::read(tag);
         if name == "html" {
+            // 根の `id` は位置の表に入らないので、ここで控える。
+            root_has_id |= !closing && attrs.id().is_some();
             // The root element keeps its place at the bottom of the stack; only its attributes
             // (`class`, `id`, `style`) are read, for the rules that match it.
             if !closing && opts.build_blocks && html_rebuild_rows_left > 0 {
@@ -1401,9 +1423,23 @@ pub(super) fn parse_chapter_limited(
             "img" | "image" | "hr" | "wbr" | "q" | "video" | "input"
         ) || (closing && matches!(&*name, "td" | "th"));
         // 字の無い行内の要素は行内に何も残さないので、生成した内容を出せるように、空の字を置く。
-        let marks_empty = opts.mark_empty
+        let wanted = opts.mark_empty
+            || opts.mark_places
+                && if closing {
+                    // 中身の無い要素だけ調べる。
+                    stack.last().is_some_and(|o| {
+                        o.inlines == current.len()
+                            && o.blocks == blocks.len()
+                            && o.tag == name
+                            && names_a_place(elems.get(o.id))
+                    })
+                } else {
+                    self_closing && names_a_place(&elem)
+                };
+        let marks_empty = wanted
             && ruby.is_empty()
-            && !adds_row
+            // `video` は `poster` の無いとき何も足さないので、節にするために印を置く。
+            && (!adds_row || opts.mark_places && name == "video")
             && !is_void_tag(&name)
             && !BLOCK_TAGS.contains(&&*name)
             && !matches!(&*name, "ruby" | "rt" | "rp" | "rtc" | "html" | "body")
@@ -1411,6 +1447,7 @@ pub(super) fn parse_chapter_limited(
         if marks_empty && closing {
             if let Some(open) = stack.last().filter(|o| o.tag == name) {
                 if open.inlines == current.len() && open.blocks == blocks.len() {
+                    empty_marks = true;
                     current.push(Inline::Text {
                         text: String::new(),
                         plain: pre_mask(&stack),
@@ -1422,6 +1459,7 @@ pub(super) fn parse_chapter_limited(
         } else if marks_empty && self_closing && opts.build_blocks {
             let mut ctx = context(&elems, &stack, chapter_href);
             ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
+            empty_marks = true;
             current.push(Inline::Text {
                 text: String::new(),
                 plain: pre_mask(&stack),
@@ -1650,6 +1688,17 @@ pub(super) fn parse_chapter_limited(
                 }
             }
             "source" => {
+                // 読み上げの木は、`audio`・`video` の直下の `source` の行を読む。
+                if !closing
+                    && opts.mark_places
+                    && opts.build_blocks
+                    && stack
+                        .last()
+                        .is_some_and(|o| matches!(&*o.tag, "audio" | "video"))
+                {
+                    let parent = context(&elems, &stack, chapter_href).elem;
+                    add_row(&mut elems, elem.clone(), parent);
+                }
                 // `<picture>` の中の、読める種類で `media` の合う最初の `source` を選ぶ。
                 if !closing && picture_plain.is_none() && stack.iter().any(|o| o.tag == "picture") {
                     // `media` のある `source` は、評価できる読み（組版）でだけ選べる。
@@ -2128,6 +2177,9 @@ pub(super) fn parse_chapter_limited(
                 next_start = pos_at[idx].first().copied();
             } else if pending.peek().is_some_and(|&&b| b == idx)
                 || is_blank_line_block(&blocks[idx].inlines)
+                || opts.mark_places
+                    && empty_marks
+                    && blocks[idx].inlines.iter().any(|i| is_place_mark(&elems, i))
             {
                 if pending.peek().is_some_and(|&&b| b == idx) {
                     pending.next();
@@ -2239,16 +2291,36 @@ pub(super) fn parse_chapter_limited(
 
     let headings = heading_offsets(&heading_marks, &blocks, pos);
 
+    let mut places = Vec::new();
     if opts.build_blocks {
+        let mut kept = 0;
         blocks.retain(|b| {
-            has_content(b)
+            let keep = has_content(b)
                 || is_blank_line_block(&b.inlines)
-                || b.inlines.iter().any(|i| is_rule_mark(&elems, i))
+                || b.inlines.iter().any(|i| is_rule_mark(&elems, i));
+            if keep {
+                kept += 1;
+            } else if opts.mark_places {
+                for inline in &b.inlines {
+                    if let Inline::Text {
+                        ctx, char_offset, ..
+                    } = inline
+                    {
+                        if is_place_mark(&elems, inline) {
+                            places.push((kept, ctx.elem, *char_offset as u32));
+                        }
+                    }
+                }
+            }
+            keep
         });
     } else if !opts.keep_blocks {
         blocks.clear();
     }
     ParsedChapter {
+        has_ids: root_has_id || !anchors.is_empty(),
+        has_references: tree.as_ref().is_some_and(|tree| tree.has_references),
+        places,
         objects,
         blocks,
         elems,

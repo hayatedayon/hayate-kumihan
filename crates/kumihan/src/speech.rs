@@ -29,7 +29,9 @@ use std::sync::Arc;
 use crate::assist::ruby_reading_of;
 use crate::book::{Book, NonLinear};
 use crate::css::own_lang_attr;
-use crate::html::{parse_chapter_numbered, parse_chapter_to_report, Block, ElemId, ParsedChapter};
+use crate::html::{
+    parse_chapter_numbered_for_speech, parse_chapter_to_report, Block, ElemId, ParsedChapter,
+};
 use crate::{BookPosition, ChapterRange, CharOffset, Result, TextRange};
 
 /// How the readings of ruby are used.
@@ -781,7 +783,7 @@ fn read_chapter(
     // `aria-hidden` を読まないときだけ、要素の属性も残る読み方をする。
     let skips_aria = !options.include_aria_hidden && xhtml.contains("aria-hidden");
     let parsed = if skips_aria {
-        parse_chapter_numbered(xhtml, href)
+        parse_chapter_numbered_for_speech(xhtml, href)
     } else {
         parse_chapter_to_report(xhtml, href)
     };
