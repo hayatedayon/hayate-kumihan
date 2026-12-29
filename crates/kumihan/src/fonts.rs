@@ -130,7 +130,9 @@ impl fmt::Debug for FontId {
 pub struct GlyphFlags(u8);
 
 impl GlyphFlags {
-    /// When the font has no italic, slant the glyph by 14 degrees.
+    /// Slant the glyph by 14 degrees: the run asks for italic and the face has none.
+    /// A face of a book is italic when its `@font-face` rule says so, or, when the rule
+    /// has no `font-style`, when its font does.
     pub const FAKE_ITALIC: Self = Self(1);
     /// Turn hinting off.
     pub const DISABLE_HINTING: Self = Self(2);

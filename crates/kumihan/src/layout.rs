@@ -1939,10 +1939,12 @@ enum FamilyChoice {
     /// 本文の家族。CSS の指定が無いときと `serif` のとき、指定の家族がどれも無いときに使う。どの家族に
     /// なるかは、設定の `font_family` から `Shaper` が決める。
     Body,
-    /// 本の字体の面。`weights` は、その面を選んだ `@font-face` が示す太さの範囲。
+    /// 本の字体の面。`weights` は、その面を選んだ `@font-face` が示す太さの範囲。`italic` は
+    /// 同じ宣言の傾きで、斜体を合成するかはこれで決める。
     Book {
         name: std::sync::Arc<str>,
         weights: (u16, u16),
+        italic: bool,
     },
     Serif,
     SansSerif,
@@ -2131,6 +2133,7 @@ fn pick_families(
                         FamilyChoice::Book {
                             name: alias.actual.as_str().into(),
                             weights: (alias.weight, alias.weight_max),
+                            italic: alias.italic,
                         },
                         font_aliases.group(alias),
                     ),

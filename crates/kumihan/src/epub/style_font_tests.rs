@@ -1187,20 +1187,23 @@ fn traits_of(engine: &Engine, style: &str, body: &str) -> Vec<(bool, u16, u16, b
 #[test]
 fn a_face_read_late_is_drawn_with_the_traits_of_its_file() {
     // 宣言は立体の 400、字体は斜体の 500。範囲のある面は後でほどき、無い面は開くときにほどく。
+    // どちらも太さと傾きは字体の中身を答え、合成の傾きは宣言の `font-style` で決まる。
     let late = part("Bk", "a.woff", "U+0-10FFFF");
-    let early = face("Early", "../fonts/a.woff");
+    let early = late.replace("unicode-range: U+0-10FFFF;", "");
     let body = "<p><em>A</em></p>";
-    let want = traits_of(&engine(), &early.replace("Early", "Bk"), body);
-    assert_eq!(want, [(false, 500, 500, true)]);
+    let want = traits_of(&engine(), &early, body);
+    assert_eq!(want, [(true, 500, 500, true)]);
+    let undeclared = face("Early", "../fonts/a.woff");
     for style in [
         late.clone(),
         format!("{late}{early}"),
         format!("{early}{late}"),
+        format!("{undeclared}{late}"),
     ] {
         assert_eq!(traits_of(&engine(), &style, body), want, "{style}");
     }
     // 同じエンジンで、先にすぐほどく形の本を開いても、後でほどく形の本を開いても同じ。
-    for first in [&early.replace("Early", "Bk"), &late] {
+    for first in [&early, &late] {
         let engine = engine();
         let fonts = [("a.woff", woff(&serif_named_as(500, true), 0))];
         let chapters = [chapter(&format!("{first}{BK}"), body)];
@@ -1217,6 +1220,93 @@ fn a_face_read_late_is_drawn_with_the_traits_of_its_file() {
             .unwrap();
         assert_eq!(traits_of(&engine, &late, body), want, "{first}");
     }
+}
+
+#[test]
+fn the_declared_style_decides_whether_the_slant_is_made() {
+    let slanted = |font_style: &str, range: &str, italic_file: bool| {
+        let style = format!(
+            "@font-face {{ font-family: Bk; src: url(../fonts/a.woff); {font_style} {range} }}\n"
+        );
+        let fonts = [("a.woff", woff(&serif_named_as(400, italic_file), 0))];
+        let chapters = [chapter(&format!("{style}{BK}"), "<p>A<em>A</em></p>")];
+        let book = Epub {
+            chapters: &chapters,
+            sheet: None,
+            fonts: &fonts,
+            encryption: None,
+        }
+        .open();
+        let mut session = engine().session(book).unwrap();
+        let pages = session.layout(&LayoutSettings::default()).unwrap().pages;
+        pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(g) => {
+                    Some(g.flags().contains(crate::fonts::GlyphFlags::FAKE_ITALIC))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for range in ["", "unicode-range: U+41;"] {
+        // 斜体と宣言した面は、字体が立体でも傾けない。
+        assert_eq!(
+            slanted("font-style: italic;", range, false),
+            [false, false],
+            "{range}"
+        );
+        // 立体と宣言した面は、字体が斜体でも、斜体を頼む字を傾ける。
+        assert_eq!(
+            slanted("font-style: normal;", range, true),
+            [false, true],
+            "{range}"
+        );
+        // 宣言が無ければ字体の中身に従う。
+        assert_eq!(slanted("", range, true), [false, false], "{range}");
+        assert_eq!(slanted("", range, false), [false, true], "{range}");
+    }
+}
+
+#[test]
+fn the_same_file_declared_upright_and_italic_takes_each_slant_from_its_declaration() {
+    let of = |family: &str, font_style: &str| {
+        format!(
+            "@font-face {{ font-family: {family}; src: url(../fonts/a.woff); \
+             font-style: {font_style}; }}\n"
+        )
+    };
+    let style = format!(
+        "{}{}em.i {{ font-family: It }}",
+        of("Bk", "normal"),
+        of("It", "italic")
+    );
+    let fonts = [("a.woff", woff(&serif_named_as(400, false), 0))];
+    let chapters = [chapter(
+        &format!("{style}{BK}"),
+        "<p><em>A</em><em class=\"i\">A</em></p>",
+    )];
+    let book = Epub {
+        chapters: &chapters,
+        sheet: None,
+        fonts: &fonts,
+        encryption: None,
+    }
+    .open();
+    let mut session = engine().session(book).unwrap();
+    let pages = session.layout(&LayoutSettings::default()).unwrap().pages;
+    let slanted: Vec<bool> = pages
+        .iter()
+        .flat_map(|page| &page.items)
+        .filter_map(|item| match item {
+            DisplayItem::Glyph(g) => {
+                Some(g.flags().contains(crate::fonts::GlyphFlags::FAKE_ITALIC))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(slanted, [true, false]);
 }
 
 #[test]

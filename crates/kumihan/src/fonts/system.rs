@@ -72,6 +72,8 @@ pub(crate) struct Face {
     pub(crate) font: harfrust::Font,
     pub(crate) units_per_em: f32,
     pub(crate) italic_or_oblique: bool,
+    /// 本の字体の面。
+    pub(crate) book: bool,
     /// 作った整形計画（文字種・向き・言語・機能ごと）。覚える数に上限がある（`PLAN_LIMIT`）。
     plans: std::sync::Mutex<Vec<Arc<harfrust::ShapePlan>>>,
 }
@@ -353,6 +355,7 @@ impl FontSystem {
             self.faces.clear();
         }
         let italic_or_oblique = self.traits(id)?.1;
+        let book = self.db.face(id).is_some_and(crate::fonts::is_book_face);
         let face = harfrust::Font::new(font.shared(), font.index()).map(|font| {
             let font = font
                 .instance_builder()
@@ -364,6 +367,7 @@ impl FontSystem {
                 font,
                 units_per_em,
                 italic_or_oblique,
+                book,
                 plans: std::sync::Mutex::new(Vec::new()),
             })
         });

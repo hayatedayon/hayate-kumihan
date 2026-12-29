@@ -207,6 +207,9 @@ impl GroupFaces {
 pub(super) struct Spec<'a> {
     /// 頭の家族の面の組。字ごとに、範囲に入る面を順に引く。
     pub(super) group: Option<&'a Arc<GroupFaces>>,
+    /// 引く本の字体の面を宣言した `@font-face` の傾き。本の字体の面は、字体の中身でなくこの値で
+    /// 斜体を合成するか決める。
+    pub(super) declared_italic: Option<bool>,
     /// 字の大きさ（画素）。
     pub(super) size: f32,
     pub(super) family: Family<'a>,
@@ -2143,8 +2146,11 @@ fn glyphs_of(
     mut glyphs: Vec<Sg>,
 ) -> (Vec<Sg>, Vec<usize>) {
     let (start_run, end_run) = (run.start, run.end);
-    let fake_italic =
-        !face.italic_or_oblique && (spec.style == Style::Italic || spec.style == Style::Oblique);
+    let slanted = match spec.declared_italic {
+        Some(declared) if face.book => declared,
+        _ => face.italic_or_oblique,
+    };
+    let fake_italic = !slanted && (spec.style == Style::Italic || spec.style == Style::Oblique);
     let flags = if fake_italic {
         GlyphFlags::FAKE_ITALIC
     } else {
@@ -2929,6 +2935,7 @@ mod tests {
         let face = fs.face(id, 400).expect("読める");
         let spec = super::Spec {
             group: None,
+            declared_italic: None,
             size: 18.0,
             family: fontdb::Family::Name("Noto Sans Arabic"),
             monospace: false,
@@ -2980,6 +2987,7 @@ mod tests {
     fn spec_for(family: &str) -> super::Spec<'_> {
         super::Spec {
             group: None,
+            declared_italic: None,
             size: 18.0,
             family: fontdb::Family::Name(family),
             monospace: false,

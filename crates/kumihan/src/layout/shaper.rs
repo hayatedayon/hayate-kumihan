@@ -502,6 +502,7 @@ impl<'a> Shaper<'a> {
         Some(FamilyChoice::Book {
             name: alias.actual.as_str().into(),
             weights: (alias.weight, alias.weight_max),
+            italic: alias.italic,
         })
     }
 
@@ -1274,13 +1275,19 @@ impl Shaper<'_> {
             .book_faces
             .iter()
             .map(|(family, group)| match (family, group) {
-                (FamilyChoice::Book { weights, .. }, Some(group)) => group
+                (
+                    FamilyChoice::Book {
+                        weights, italic, ..
+                    },
+                    Some(group),
+                ) => group
                     .faces
                     .iter()
                     .map(|face| {
                         let family = FamilyChoice::Book {
                             name: face.actual.as_str().into(),
                             weights: *weights,
+                            italic: *italic,
                         };
                         (Some(face), self.face_of(&family, style))
                     })
@@ -1697,6 +1704,7 @@ impl Shaper<'_> {
                         !self.is_unreadable(&FamilyChoice::Book {
                             name: face.actual.as_str().into(),
                             weights: (0, 0),
+                            italic: false,
                         })
                     })
             }),
@@ -1891,7 +1899,7 @@ impl Shaper<'_> {
         let mut left_to_system: Option<(FamilyChoice, u16)> = None;
         let family_name = match &chosen {
             FamilyChoice::Name(name) => Some(name.clone()),
-            FamilyChoice::Book { name, weights } => {
+            FamilyChoice::Book { name, weights, .. } => {
                 let matched = style
                     .weight
                     .clamp(weights.0.min(weights.1), weights.0.max(weights.1));
@@ -2004,8 +2012,14 @@ impl Shaper<'_> {
                     if group.faces.first().is_some_and(|face| *face.actual == **name))
             })
             .map(|group| self.group_faces(group));
+        // 本の字体の面の傾きは、家族を選んだ宣言の値。組の面はどれも同じ傾きの宣言。
+        let declared_italic = match &chosen {
+            FamilyChoice::Book { italic, .. } => Some(*italic),
+            _ => None,
+        };
         let spec = super::native_shaper::Spec {
             group: group.as_ref(),
+            declared_italic,
             size,
             family,
             monospace,
@@ -2459,6 +2473,7 @@ impl Shaper<'_> {
                 mark_style.family = FamilyChoice::Book {
                     name,
                     weights: (style.weight, style.weight),
+                    italic: matches!(style.family, FamilyChoice::Book { italic: true, .. }),
                 };
             }
             mark_style.group = None;

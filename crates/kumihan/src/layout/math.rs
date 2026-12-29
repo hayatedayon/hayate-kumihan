@@ -1952,7 +1952,8 @@ impl Typesetter<'_, '_> {
             let db = self.shaper.fs.db();
             let family = |id| db.face(id).and_then(|f| f.families.first().map(|n| &n.0));
             plain.iter().any(|p| family(p.font_id) == family(g.font_id))
-                && (!italic || slanted)
+                && (!italic
+                    || (slanted && !g.flags.contains(crate::fonts::GlyphFlags::FAKE_ITALIC)))
                 && (!bold || weight >= 600)
         })
     }

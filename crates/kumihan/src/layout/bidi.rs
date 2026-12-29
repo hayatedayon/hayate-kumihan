@@ -359,6 +359,7 @@ mod tests {
 
     fn spec() -> Spec<'static> {
         Spec {
+            declared_italic: None,
             group: None,
             size: 18.0,
             family: fontdb::Family::Name("HayateTestSerif"),
