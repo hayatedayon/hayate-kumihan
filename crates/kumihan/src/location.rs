@@ -443,6 +443,11 @@ impl From<ChapterRange> for BookRange {
 /// only written, under the names of their fields or of the methods that read
 /// them; fields may be added to them.
 ///
+/// Reading a value back checks its shape only, and positions past the end of a
+/// book are taken as such by the calls they are given to. How deep the input
+/// may be nested is for the reader of the format to limit (`serde_json` stops
+/// at 128 levels).
+///
 /// These values are small and often many, so an application that saves them by
 /// themselves keeps this number next to them, and checks it when it reads them
 /// back:

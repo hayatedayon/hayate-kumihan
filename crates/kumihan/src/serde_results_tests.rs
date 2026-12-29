@@ -541,9 +541,13 @@ fn an_accessibility_node_is_written_with_its_children() {
 #[test]
 fn samples_of_every_published_version_are_read() {
     #[track_caller]
-    fn parse<T: DeserializeOwned>(version: &str, name: &str) {
-        let text = std::fs::read_to_string(path_of(version, name)).unwrap();
-        serde_json::from_str::<T>(&text).unwrap_or_else(|e| panic!("{version} の {name}: {e}"));
+    fn parse<T: DeserializeOwned + PartialEq + std::fmt::Debug>(version: &str, name: &str) {
+        let read = |version: &str| -> T {
+            let text = std::fs::read_to_string(path_of(version, name)).unwrap();
+            serde_json::from_str::<T>(&text).unwrap_or_else(|e| panic!("{version} の {name}: {e}"))
+        };
+        // 古い版の見本は、今の版の見本と同じ値に読める。
+        assert_eq!(read(version), read(VERSION), "{version} の {name}");
     }
     for version in VERSIONS {
         parse::<TextRange>(version, "text-range");
@@ -654,6 +658,87 @@ fn an_unknown_name_outside_the_warnings_is_an_error() {
         value[field] = json!("name-of-a-later-version");
         assert!(
             serde_json::from_value::<BookInfo>(value).is_err(),
+            "{field}"
+        );
+    }
+}
+
+/// 値の中の全部の表に、知らない欄を足す。
+fn add_unknown_fields(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.values_mut().for_each(add_unknown_fields);
+            map.insert("field_of_a_later_version".into(), json!({ "a": [1] }));
+        }
+        serde_json::Value::Array(list) => list.iter_mut().for_each(add_unknown_fields),
+        _ => {}
+    }
+}
+
+#[test]
+fn fields_of_a_later_version_are_passed_over() {
+    fn check<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(value: T) {
+        let mut written = serde_json::to_value(&value).unwrap();
+        // 種類の中の表は欄の並びではないので、欄を足すのは書き終えた値の欄だけ。
+        let warnings = written
+            .as_object_mut()
+            .and_then(|map| map.remove("warnings"));
+        add_unknown_fields(&mut written);
+        if let Some(mut warnings) = warnings {
+            for warning in warnings.as_array_mut().unwrap() {
+                warning["field_of_a_later_version"] = json!(1);
+            }
+            written["warnings"] = warnings;
+        }
+        assert_eq!(serde_json::from_value::<T>(written).unwrap(), value);
+    }
+    check(book_info());
+    check(toc_entry());
+    check(Highlight {
+        range: range(3, 1, 5),
+        color: Color::rgba(255, 224, 0, 128),
+    });
+}
+
+#[test]
+fn book_information_without_its_optional_fields_is_read() {
+    let written = serde_json::to_value(book_info()).unwrap();
+    let optional = [
+        "format",
+        "cover",
+        "writing_mode",
+        "page_progression",
+        "fixed_layout",
+        "chapter_count",
+        "navigation",
+    ];
+    let mut without = written.clone();
+    for field in optional {
+        without.as_object_mut().unwrap().remove(field);
+    }
+    let read: BookInfo = serde_json::from_value(without).unwrap();
+    assert_eq!(
+        read,
+        BookInfo {
+            format: None,
+            cover: None,
+            writing_mode: None,
+            page_progression: None,
+            fixed_layout: None,
+            chapter_count: None,
+            navigation: None,
+            ..book_info()
+        }
+    );
+    // ほかの欄は、無ければ誤り。
+    for field in written.as_object().unwrap().keys() {
+        if optional.contains(&field.as_str()) {
+            continue;
+        }
+        let mut without = written.clone();
+        without.as_object_mut().unwrap().remove(field);
+        assert!(
+            serde_json::from_value::<BookInfo>(without).is_err(),
             "{field}"
         );
     }
