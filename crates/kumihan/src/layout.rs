@@ -11014,6 +11014,15 @@ fn width_px(px: Option<f32>, pct: u16, base: f32, vertical: bool) -> Option<f32>
     }
 }
 
+/// 縦組みの高さの指定。行の向きの長さなので、割合は包む箱の内容の高さ `base` に掛ける。
+fn vertical_height_px(style: &ComputedStyle, base: f32) -> Option<f32> {
+    match style.size_pct[1] {
+        0 => style.height,
+        crate::css::ZERO_PERCENT => Some(0.0),
+        pct => Some(base * f32::from(pct) / 10_000.0),
+    }
+}
+
 /// 流し込みの本で、`padding` の割合で場所を空けて中身を重ねる箱を見分ける。子の要素のある高さ
 /// 0 の箱と、子の要素がすべて流れの外（位置指定・高さ 0・`display: none`）の箱が当たる。字を直に
 /// 持つ箱は、呼ぶ側が外す。流し込みは中身を
@@ -17043,7 +17052,7 @@ fn layout_container(
             };
             let specified = basis.or(if row {
                 if vertical {
-                    style.height
+                    vertical_height_px(style, main_avail)
                 } else {
                     width_px(style.width, style.size_pct[0], main_avail, vertical)
                 }
@@ -17272,7 +17281,7 @@ fn specified_cross(
 ) -> f32 {
     let style = &contents[i].style;
     let specified = if vertical {
-        style.height
+        vertical_height_px(style, inline_avail)
     } else {
         width_px(style.width, style.size_pct[0], inline_avail, vertical)
     };

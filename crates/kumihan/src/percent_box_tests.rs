@@ -449,3 +449,18 @@ fn a_row_gap_percentage_is_taken_from_a_given_height_and_is_zero_without_one() {
         }
     }
 }
+
+#[test]
+fn a_height_percentage_of_a_vertical_flex_item_is_taken_from_the_container() {
+    let body = "<div class=\"f\"><p class=\"a\">あ</p><p>い</p></div>";
+    for direction in ["row", "column"] {
+        let css = |height: &str| {
+            format!(".f {{ display: flex; flex-direction: {direction} }} .a {{ height: {height} }}")
+        };
+        assert_eq!(
+            places(&css("50%"), body, true),
+            places(&css("100px"), body, true),
+            "{direction}"
+        );
+    }
+}
