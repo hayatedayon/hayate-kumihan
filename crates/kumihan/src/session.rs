@@ -261,6 +261,14 @@ fn hand_out(page: &mut Page, fonts: &[Arc<UserFontHold>]) {
     page.items.pack(page.vertical);
 }
 
+/// 本を通して組む時は、章が組み終わるたびに詰めて、全部のページを開いた形で持たない。
+/// 章の後に項目を書き換える合成は無い。
+fn pack_chapter(pages: &mut [Page]) {
+    for page in pages {
+        page.items.pack(page.vertical);
+    }
+}
+
 /// ページの字が使う利用者の字体の持ち手を、ページに持たせる。
 fn keep_user_fonts(page: &mut Page, fonts: &[Arc<UserFontHold>]) {
     if fonts.is_empty() {
@@ -1543,7 +1551,9 @@ impl BookSession {
             counted.extend(&chapter.pages);
             spans.push_chapter(chapter_index, counted);
             if keep_pages {
-                result.pages.extend(chapter.pages);
+                let mut pages = chapter.pages;
+                pack_chapter(&mut pages);
+                result.pages.extend(pages);
             }
             result.warnings.extend(chapter.warnings);
             if !reported {
@@ -1700,6 +1710,7 @@ impl BookSession {
                                         shared.stop();
                                     }
                                     let counted = if keep_pages {
+                                        pack_chapter(&mut outcome.pages);
                                         ChapterSpans::default()
                                     } else {
                                         ChapterSpans::of(&std::mem::take(&mut outcome.pages))
