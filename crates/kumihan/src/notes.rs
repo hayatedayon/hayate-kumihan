@@ -529,7 +529,6 @@ fn blank_block(
 
 /// 注の一覧から、参照の行き先の注を引く。
 struct NoteLookup<'a> {
-    parsed: &'a [ParsedChapter],
     /// 字を持つ注の範囲と、その番号から一覧の番号。
     ranges: Ranges<Spot>,
     listed: Vec<usize>,
@@ -544,11 +543,7 @@ struct NoteLookup<'a> {
 }
 
 impl<'a> NoteLookup<'a> {
-    fn new(
-        parsed: &'a [ParsedChapter],
-        notes: &'a [Footnote],
-        textless: &'a HashSet<(usize, String)>,
-    ) -> Self {
+    fn new(notes: &'a [Footnote], textless: &'a HashSet<(usize, String)>) -> Self {
         let mut ids = HashMap::new();
         for (index, note) in notes.iter().enumerate() {
             if let Some(id) = &note.id {
@@ -565,7 +560,6 @@ impl<'a> NoteLookup<'a> {
             }))
         };
         NoteLookup {
-            parsed,
             ranges: ranges(&listed),
             pictures: ranges(&pictured),
             listed,
@@ -577,8 +571,24 @@ impl<'a> NoteLookup<'a> {
         }
     }
 
-    /// 一覧の中の番号。
-    fn find(&mut self, chapter: usize, offset: usize, href: &str) -> Option<usize> {
+    /// 行き先の章を読まずに決まる答え。`None` は、[`NoteLookup::find`] に章を渡して引く。
+    fn settled(&self, chapter: usize, href: &str) -> Option<Option<usize>> {
+        let id = fragment(href);
+        if let Some(found) = id.and_then(|id| self.ids.get(&(chapter, id))) {
+            return Some(Some(*found));
+        }
+        let textless = id.is_some_and(|id| self.textless.contains(&(chapter, id.into())));
+        (textless || !self.chapters.contains(&chapter)).then_some(None)
+    }
+
+    /// 一覧の中の番号。`parsed` は章 `chapter` の中身。
+    fn find(
+        &mut self,
+        parsed: &ParsedChapter,
+        chapter: usize,
+        offset: usize,
+        href: &str,
+    ) -> Option<usize> {
         let id = fragment(href);
         let by_id = id.and_then(|id| self.ids.get(&(chapter, id)).copied());
         // 字の無い注の要素を指す参照は、近くの別の注にしない。
@@ -588,7 +598,7 @@ impl<'a> NoteLookup<'a> {
         if !self.chapters.contains(&chapter) {
             return None;
         }
-        let (parsed, ranges, listed) = (self.parsed, &self.ranges, &self.listed);
+        let (ranges, listed) = (&self.ranges, &self.listed);
         let tables = &mut self.tables;
         let found = in_order(
             by_id,
@@ -598,13 +608,13 @@ impl<'a> NoteLookup<'a> {
                     .starting_or_containing((chapter, at))
                     .map(|i| listed[i])
             },
-            || shown_offset(tables, parsed.get(chapter), chapter, offset),
+            || shown_offset(tables, Some(parsed), chapter, offset),
         );
         found.or_else(|| {
             // 章に字の無い注が無ければ、表は作らない。
             self.pictures
                 .first_overlapping((chapter, 0), (chapter, usize::MAX))?;
-            let (from, to) = blank_block(&mut self.tables, parsed.get(chapter), chapter, offset)?;
+            let (from, to) = blank_block(&mut self.tables, Some(parsed), chapter, offset)?;
             self.pictures
                 .starting_or_containing((chapter, offset))
                 .or_else(|| self.pictures.first_overlapping(from, to))
@@ -807,17 +817,6 @@ impl Book {
             Ok(FootnoteList { notes, truncated })
         })
     }
-}
-
-/// 全部の章を解析する。
-fn read_chapters(book: &Book, cancel: Option<&CancelToken>) -> crate::Result<Vec<ParsedChapter>> {
-    stop_if_cancelled(cancel)?;
-    (0..book.chapters.len())
-        .map(|index| {
-            stop_if_cancelled(cancel)?;
-            crate::contents::read_chapter(book, index)
-        })
-        .collect()
 }
 
 /// The notes of a book, as [`Book::footnotes`] lists them.
@@ -1061,13 +1060,6 @@ fn collect_footnotes<'p>(
     })
 }
 
-/// 読み終えた全部の章から、[`collect_footnotes`] の形で 1 つずつ渡す。
-fn lent<'p>(
-    parsed: &'p [ParsedChapter],
-) -> impl FnMut(usize) -> crate::Result<Cow<'p, ParsedChapter>> {
-    |index| Ok(Cow::Borrowed(&parsed[index]))
-}
-
 /// Note body from the block containing `offset` (the anchor of a
 /// `noteref` target with no note `epub:type`), and whether the
 /// block holds a picture.
@@ -1101,24 +1093,6 @@ fn block_note(
         end,
     );
     Some((note, block.inlines.iter().any(is_picture)))
-}
-
-/// References before note bodies are attached, and whether the list stops at
-/// the cap.
-fn raw_references(book: &Book, parsed: &[ParsedChapter]) -> (Vec<RawReference>, bool) {
-    let chapters = chapter_indexes(book);
-    let mut refs: Vec<RawReference> = Vec::new();
-    let mut cut = false;
-    for (ci, chapter) in parsed.iter().enumerate() {
-        if references_in(&chapters, ci, chapter, &mut refs) {
-            cut = true;
-            break;
-        }
-    }
-    for reference in &mut refs {
-        reference.target_offset = resolve_target(&chapters, parsed, &reference.href).1;
-    }
-    (refs, cut)
 }
 
 /// 章 `ci` の参照を `refs` に足す。行き先の章は入れるが、位置は入れない。上限で止まれば真。
@@ -1204,22 +1178,79 @@ fn label_pieces(block: &Block) -> impl Iterator<Item = Piece<'_>> {
         .flat_map(|(inline, range)| inline.pieces(range))
 }
 
-fn resolve_target(
-    chapters: &HashMap<&str, usize>,
-    parsed: &[ParsedChapter],
-    href: &str,
-) -> (Option<usize>, Option<CharOffset>) {
-    let path = href.split_once('#').map_or(href, |(path, _)| path);
+/// `id` の表が `anchors` の章の中の、`href` の位置。
+fn offset_in(anchors: &HashMap<String, usize>, href: &str) -> Option<usize> {
     #[cfg(test)]
     count_work(1);
-    let Some(&ci) = chapters.get(path) else {
-        return (None, None);
-    };
-    let offset = match fragment(href) {
-        Some(frag) => parsed.get(ci).and_then(|p| p.anchors.get(frag).copied()),
+    match fragment(href) {
+        Some(frag) => anchors.get(frag).copied(),
         None => Some(0),
-    };
-    (Some(ci), offset.map(CharOffset::new))
+    }
+}
+
+/// 章 `ci` の、本の中の章へのリンクで `noteref` でない物を `links` に足す。注の本文を指すかは、
+/// 注の一覧ができてから分かる。
+fn plain_links_in(
+    chapters: &HashMap<&str, usize>,
+    ci: usize,
+    chapter: &ParsedChapter,
+    links: &mut Vec<RawReference>,
+) {
+    for block in &chapter.blocks {
+        for piece in label_pieces(block) {
+            let Some(ctx) = piece.ctx else { continue };
+            let Some(href) = &ctx.link else { continue };
+            if ctx.has_epub_type(&chapter.elems, "noteref") {
+                continue;
+            }
+            let Some(target) = target_chapter(chapters, href) else {
+                continue;
+            };
+            links.push(RawReference {
+                range: ChapterRange::new(ci, piece.range),
+                label: piece.text.to_owned(),
+                href: Arc::clone(href),
+                target_chapter: Some(target),
+                target_offset: None,
+            });
+        }
+    }
+}
+
+/// 参照の行き先の注を、行き先の章を 1 つずつ読んで引く。`refs` と同じ並びで、一覧の中の番号を返す。
+/// 取り消しは、章を読む前ごとに見る。
+fn notes_at(
+    book: &Book,
+    lookup: &mut NoteLookup<'_>,
+    refs: &[&RawReference],
+    cancel: Option<&CancelToken>,
+) -> crate::Result<Vec<Option<usize>>> {
+    let mut found = vec![None; refs.len()];
+    let mut order: Vec<usize> = (0..refs.len()).collect();
+    order.sort_by_key(|&i| refs[i].target_chapter);
+    let mut held: Option<(usize, ParsedChapter)> = None;
+    for i in order {
+        let reference = refs[i];
+        let (Some(chapter), Some(offset)) = (reference.target_chapter, reference.target_offset)
+        else {
+            continue;
+        };
+        found[i] = match lookup.settled(chapter, &reference.href) {
+            Some(answer) => answer,
+            None => {
+                if held.as_ref().is_none_or(|(at, _)| *at != chapter) {
+                    stop_if_cancelled(cancel)?;
+                    held = None;
+                }
+                let (_, parsed) = match &mut held {
+                    Some(held) => held,
+                    empty => empty.insert((chapter, crate::contents::read_chapter(book, chapter)?)),
+                };
+                lookup.find(parsed, chapter, offset.get(), &reference.href)
+            }
+        };
+    }
+    Ok(found)
 }
 
 impl Book {
@@ -1258,81 +1289,71 @@ impl Book {
         cancel: Option<&CancelToken>,
     ) -> crate::Result<NoteReferenceList> {
         crate::book::guard(|| {
-            let parsed = read_chapters(self, cancel)?;
+            let chapters = chapter_indexes(self);
+            // 章の番号ごとの `id` の表。章を初めて受け取ったときに抜く。
+            let mut anchors: Vec<Option<HashMap<String, usize>>> = vec![None; self.chapters.len()];
+            let mut refs: Vec<RawReference> = Vec::new();
+            let mut cut = false;
+            let mut links: Vec<RawReference> = Vec::new();
+            let mut load = |index: usize| {
+                let mut chapter = crate::contents::read_chapter(self, index)?;
+                if anchors[index].is_none() {
+                    if !cut {
+                        cut = references_in(&chapters, index, &chapter, &mut refs);
+                    }
+                    plain_links_in(&chapters, index, &chapter, &mut links);
+                    anchors[index] = Some(std::mem::take(&mut chapter.anchors));
+                }
+                Ok(Cow::Owned(chapter))
+            };
             let Collected {
                 notes,
                 textless,
                 mut truncated,
-            } = collect_footnotes(self, &mut lent(&parsed), true, cancel)?;
-            let (mut refs, cut) = raw_references(self, &parsed);
+            } = collect_footnotes(self, &mut load, true, cancel)?;
             truncated |= cut;
-            let chapters = chapter_indexes(self);
-            let mut lookup = NoteLookup::new(&parsed, &notes, &textless);
+            for reference in refs.iter_mut().chain(&mut links) {
+                reference.target_offset = reference
+                    .target_chapter
+                    .and_then(|chapter| anchors[chapter].as_ref())
+                    .and_then(|anchors| offset_in(anchors, &reference.href))
+                    .map(CharOffset::new);
+            }
+            drop(anchors);
             // 参照を置いた場所（章、始まり、範囲が空か）。数える字の無い参照（空白だけの段落、字の無い
             // ルビ）は、後ろの参照と始まりが同じになるので、空の範囲を分けて覚える。
-            let mut placed: HashSet<(usize, usize, bool)> = refs
-                .iter()
-                .map(|r| {
-                    (
-                        r.range.chapter_index(),
-                        r.range.range().start().get(),
-                        r.range.is_empty(),
-                    )
-                })
-                .collect();
+            let place = |r: &RawReference| {
+                (
+                    r.range.chapter_index(),
+                    r.range.range().start().get(),
+                    r.range.is_empty(),
+                )
+            };
+            let mut placed: HashSet<(usize, usize, bool)> = refs.iter().map(place).collect();
+            let mut lookup = NoteLookup::new(&notes, &textless);
+            let all: Vec<&RawReference> = refs.iter().chain(&links).collect();
+            let mut found = notes_at(self, &mut lookup, &all, cancel)?;
+            let hits = found.split_off(refs.len());
             // Plain links whose target is a note body.
-            for (ci, chapter) in parsed.iter().enumerate() {
-                for block in &chapter.blocks {
-                    for piece in label_pieces(block) {
-                        let (label, range) = (piece.text.to_owned(), piece.range);
-                        let Some(ctx) = piece.ctx else { continue };
-                        let Some(href) = &ctx.link else { continue };
-                        if ctx.has_epub_type(&chapter.elems, "noteref") {
-                            continue;
-                        }
-                        let start = range.start().get();
-                        let empty = range.is_empty();
-                        #[cfg(test)]
-                        count_work(1);
-                        if placed.contains(&(ci, start, empty)) {
-                            continue;
-                        }
-                        let (target_chapter, target_offset) =
-                            resolve_target(&chapters, &parsed, href);
-                        let (Some(tc), Some(to)) = (target_chapter, target_offset) else {
-                            continue;
-                        };
-                        let hits_note = lookup.find(tc, to.get(), href).is_some();
-                        if !hits_note {
-                            continue;
-                        }
-                        if refs.len() >= MAX_NOTES {
-                            truncated = true;
-                            continue;
-                        }
-                        placed.insert((ci, start, empty));
-                        refs.push(RawReference {
-                            range: ChapterRange::new(ci, range),
-                            label,
-                            href: Arc::clone(href),
-                            target_chapter,
-                            target_offset,
-                        });
-                    }
+            let mut listed: Vec<(RawReference, Option<usize>)> =
+                refs.into_iter().zip(found).collect();
+            for (link, hit) in links.into_iter().zip(hits) {
+                #[cfg(test)]
+                count_work(1);
+                if hit.is_none() || placed.contains(&place(&link)) {
+                    continue;
                 }
+                if listed.len() >= MAX_NOTES {
+                    truncated = true;
+                    continue;
+                }
+                placed.insert(place(&link));
+                listed.push((link, hit));
             }
-            refs.sort_by_key(|r| (r.range.chapter_index(), r.range.range().start()));
-            let references = refs
+            listed.sort_by_key(|(r, _)| (r.range.chapter_index(), r.range.range().start()));
+            let references = listed
                 .into_iter()
-                .map(|reference| {
-                    let note = match (reference.target_chapter, reference.target_offset) {
-                        (Some(tc), Some(to)) => lookup
-                            .find(tc, to.get(), &reference.href)
-                            .map(|i| notes[i].clone()),
-                        _ => None,
-                    };
-                    reference.into_reference(note)
-                })
+                .map(|(reference, note)| reference.into_reference(note.map(|i| notes[i].clone())))
                 .collect();
             Ok(NoteReferenceList {
                 references,
@@ -1357,16 +1378,36 @@ impl Book {
     /// says which.
     pub fn footnote_for_href(&self, href: &str) -> crate::Result<Option<Footnote>> {
         crate::book::guard(|| {
-            let parsed = read_chapters(self, None)?;
-            let chapters = chapter_indexes(self);
-            let (target_chapter, target_offset) = resolve_target(&chapters, &parsed, href);
-            let (Some(tc), Some(to)) = (target_chapter, target_offset) else {
+            let path = href.split_once('#').map_or(href, |(path, _)| path);
+            let Some(target) = chapter_indexes(self).get(path).copied() else {
+                // 本の外を指すリンクでも、読めない章は知らせる。
+                for index in 0..self.chapters.len() {
+                    crate::contents::read_chapter(self, index)?;
+                }
                 return Ok(None);
+            };
+            let mut offset = None;
+            let mut load = |index: usize| {
+                let chapter = crate::contents::read_chapter(self, index)?;
+                if index == target {
+                    offset = offset_in(&chapter.anchors, href);
+                }
+                Ok(Cow::Owned(chapter))
             };
             let Collected {
                 notes, textless, ..
-            } = collect_footnotes(self, &mut lent(&parsed), true, None)?;
-            let index = NoteLookup::new(&parsed, &notes, &textless).find(tc, to.get(), href);
+            } = collect_footnotes(self, &mut load, true, None)?;
+            let Some(offset) = offset else {
+                return Ok(None);
+            };
+            let mut lookup = NoteLookup::new(&notes, &textless);
+            let index = match lookup.settled(target, href) {
+                Some(answer) => answer,
+                None => {
+                    let parsed = crate::contents::read_chapter(self, target)?;
+                    lookup.find(&parsed, target, offset, href)
+                }
+            };
             Ok(index.and_then(|index| notes.get(index).cloned()))
         })
     }
@@ -1518,22 +1559,19 @@ pub(crate) fn note_for_link(book: &Book, href: &str) -> crate::Result<Option<Foo
             return Ok(None);
         };
         let set = book.anchors.notes(|| read_notes(book, None))?;
-        // 引くのは行き先の章だけなので、ほかの章は空にしておく。
-        let mut parsed: Vec<ParsedChapter> = (0..book.chapters.len()).map(|_| not_read()).collect();
-        parsed[target] = crate::contents::read_chapter(book, target)?;
-        let chapters = HashMap::from([(path, target)]);
-        let (Some(chapter), Some(offset)) = resolve_target(&chapters, &parsed, href) else {
+        let parsed = crate::contents::read_chapter(book, target)?;
+        let Some(offset) = offset_in(&parsed.anchors, href) else {
             return Ok(None);
         };
+        let chapter = target;
         let from = set
             .notes
             .partition_point(|note| note.range.chapter_index() < chapter);
         let to = set
             .notes
             .partition_point(|note| note.range.chapter_index() <= chapter);
-        let mut notes = with_text(&set.notes[from..to], &parsed[chapter].plain_text);
-        let index =
-            NoteLookup::new(&parsed, &notes, &set.textless).find(chapter, offset.get(), href);
+        let mut notes = with_text(&set.notes[from..to], &parsed.plain_text);
+        let index = NoteLookup::new(&notes, &set.textless).find(&parsed, chapter, offset, href);
         Ok(index.map(|index| notes.swap_remove(index)))
     })
 }
