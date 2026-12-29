@@ -13625,14 +13625,11 @@ fn chapter_segments(
                                 let markup: Arc<[u8]> = written.clone().unwrap_or_else(|| b.into());
                                 // `a` の無い `svg` は、印も矩形も作らない。
                                 #[cfg(all(feature = "svg", feature = "epub"))]
-                                let anchored = has_anchor(&markup)
-                                    .then(|| std::str::from_utf8(&markup).ok())
-                                    .flatten()
-                                    .map(|text| {
-                                        Arc::<[u8]>::from(
-                                            crate::fixed_links::mark_texts(text).as_bytes(),
-                                        )
-                                    });
+                                let anchored = anchored_text(&markup).map(|text| {
+                                    Arc::<[u8]>::from(
+                                        crate::fixed_links::mark_texts(text).as_bytes(),
+                                    )
+                                });
                                 #[cfg(all(feature = "svg", feature = "epub"))]
                                 let markup = anchored.clone().unwrap_or(markup);
                                 let mut texts = Vec::new();
@@ -13695,7 +13692,10 @@ fn chapter_segments(
                     let decoded = image_cache.found.get(&cache_key).cloned().flatten();
                     if let Some(img) = decoded {
                         #[cfg(all(feature = "svg", feature = "epub"))]
-                        if let Some(areas) = image_cache.areas.get(&cache_key) {
+                        if let Some(areas) = Some(&image_cache.areas)
+                            .filter(|areas| !areas.is_empty())
+                            .and_then(|areas| areas.get(&cache_key))
+                        {
                             image_cache
                                 .linked
                                 .entry((chapter, img.id()))
@@ -24361,12 +24361,13 @@ fn add_margin_boxes(
     }
 }
 
-/// `a` の開きの札がありそうな字面か。
+/// `a` の開きの札がありそうな字面なら、その字面。`<animate` のような似た名前も通すが、
+/// その分は矩形を探す手間が増えるだけになる。
 #[cfg(all(feature = "svg", feature = "epub"))]
-fn has_anchor(markup: &[u8]) -> bool {
-    markup
-        .windows(3)
-        .any(|w| matches!(w[0], b'<' | b':') && w[1] == b'a' && w[2].is_ascii_whitespace())
+fn anchored_text(markup: &[u8]) -> Option<&str> {
+    std::str::from_utf8(markup)
+        .ok()
+        .filter(|text| text.contains("<a") || text.contains(":a"))
 }
 
 /// `transform` のある字と画像のリンクの矩形を、変形した 4 隅を囲む矩形にする。
