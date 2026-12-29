@@ -1267,9 +1267,9 @@ fn search_chapters(
                 return Ok(true);
             };
             // 読めなければ、ここで章の失敗にする。
-            let xhtml = handle.xhtml_str()?;
+            let xhtml = handle.shared_xhtml()?;
             let (plain, readings) = if options.readings {
-                let (plain, blocks) = html::plain_text_and_blocks(xhtml, handle.href());
+                let (plain, blocks) = html::plain_text_and_blocks(&xhtml, handle.href());
                 (
                     plain.chars().collect::<Vec<char>>(),
                     searchable_readings(&blocks),

@@ -300,8 +300,8 @@ pub(crate) fn keyed_book(book: &Book) -> (u64, Option<crate::Error>) {
         // Hash the content itself, not just its length: two
         // different books (or editions) with equal-length
         // chapters must not share cached pages.
-        match chapter.xhtml_str() {
-            Ok(xhtml) => h.str(xhtml),
+        match chapter.shared_xhtml() {
+            Ok(xhtml) => h.str(&xhtml),
             // 読めない章は、本文の長さとしてありえない値だけを書く。空の章とも、読めた回とも、
             // 同じ鍵にしない。
             Err(error) => {

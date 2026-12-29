@@ -614,15 +614,16 @@ fn stretches_image(
     let Some(chapter) = page.chapter_index.and_then(|i| book.chapter(i)) else {
         return Ok(false);
     };
-    let xhtml = chapter.xhtml_str()?;
-    Ok(match crate::epub::page_image_element(xhtml) {
+    let xhtml = chapter.shared_xhtml()?;
+    Ok(match crate::epub::page_image_element(&xhtml) {
         None => false,
         Some(crate::epub::PageImageElement::Svg { stretched }) => stretched,
         Some(crate::epub::PageImageElement::Img { width, height }) => {
             let css = chapter.css()?;
             let css: Option<&str> = css.map(|css| -> &str { css });
             let css = css.unwrap_or(book.book_css());
-            let style = style.get_or_init(|| image_style(css, xhtml, chapter.href(), page, scheme));
+            let style =
+                style.get_or_init(|| image_style(css, &xhtml, chapter.href(), page, scheme));
             let width = width || style.as_ref().is_some_and(|s| s.width.is_some());
             let height = height || style.as_ref().is_some_and(|s| s.height.is_some());
             let fill = style
@@ -655,15 +656,15 @@ fn image_rendering_of(
     let Some(chapter) = page.chapter_index.and_then(|i| book.chapter(i)) else {
         return Ok(ImageRendering::Auto);
     };
-    let xhtml = chapter.xhtml_str()?;
+    let xhtml = chapter.shared_xhtml()?;
     let css = chapter.css()?;
     let css: Option<&str> = css.map(|css| -> &str { css });
     let css = css.unwrap_or(book.book_css());
-    if !names_image_rendering(xhtml) && !names_image_rendering(css) {
+    if !names_image_rendering(&xhtml) && !names_image_rendering(css) {
         return Ok(ImageRendering::Auto);
     }
     Ok(style
-        .get_or_init(|| image_style(css, xhtml, chapter.href(), page, scheme))
+        .get_or_init(|| image_style(css, &xhtml, chapter.href(), page, scheme))
         .as_ref()
         .map_or(ImageRendering::Auto, |s| s.images.rendering()))
 }
@@ -899,11 +900,11 @@ fn page_picture(
         return picture;
     };
     // 読めない章は、代わりの文もリンクも持たない。
-    let Some(xhtml) = reads.take(chapter.xhtml_str().map(Some)) else {
+    let Some(xhtml) = reads.take(chapter.shared_xhtml().map(Some)) else {
         return picture;
     };
     let Some(parsed) = reads.take(crate::book::guard(|| {
-        Ok(Some(parse_chapter_to_report(xhtml, chapter.href())))
+        Ok(Some(parse_chapter_to_report(&xhtml, chapter.href())))
     })) else {
         return picture;
     };

@@ -43,7 +43,7 @@ pub(crate) fn ruby_readings(book: &Book, chapter_index: usize) -> crate::Result<
         let Some(chapter) = book.chapter(chapter_index) else {
             return Ok(Vec::new());
         };
-        let parsed = parse_chapter_to_report(chapter.xhtml_str()?, chapter.href());
+        let parsed = parse_chapter_to_report(&chapter.shared_xhtml()?, chapter.href());
         Ok(parsed
             .blocks
             .iter()

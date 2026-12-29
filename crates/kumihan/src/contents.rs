@@ -53,7 +53,7 @@ pub(crate) fn parse_book_chapter(
             .chapter(chapter_index)
             .ok_or_else(|| crate::Error::invalid_input("the book has no such chapter"))?;
         Ok(parse_chapter_to_report(
-            chapter.xhtml_str()?,
+            &chapter.shared_xhtml()?,
             chapter.href(),
         ))
     })
@@ -777,7 +777,7 @@ pub(crate) fn is_image_only_chapter(book: &Book, chapter_index: usize) -> crate:
         let Some(chapter) = book.chapter(chapter_index) else {
             return Ok(false);
         };
-        let parsed = parse_chapter_to_report(chapter.xhtml_str()?, chapter.href());
+        let parsed = parse_chapter_to_report(&chapter.shared_xhtml()?, chapter.href());
         if !parsed.plain_text.trim().is_empty() {
             return Ok(false);
         }

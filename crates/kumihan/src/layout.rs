@@ -17876,7 +17876,7 @@ pub(crate) fn layout_chapter_of(
         return LayoutOutcome::default();
     };
     // 章の本文と CSS はここで 1 度だけ読み、内側には読めた値を渡す。読めない章は組まずに、誤りを返す。
-    let text = match chapter.xhtml_str().and_then(|xhtml| {
+    let text = match chapter.shared_xhtml().and_then(|xhtml| {
         Ok(ChapterText {
             index: chapter_index,
             href: chapter.href(),
@@ -18148,12 +18148,13 @@ pub(crate) fn chapter_for_a11y(
     let chapter = book.chapter(chapter_index).ok_or_else(|| {
         crate::Error::new(crate::ErrorKind::InvalidInput, "chapter index out of range")
     })?;
-    let xhtml = chapter.xhtml_str()?;
+    let xhtml = chapter.shared_xhtml()?;
     let css = match (chapter.css()?, &shared.stylesheet) {
         (None, Some(sheet)) => Arc::clone(sheet),
         (None, None) => shared.book_sheet(book, settings),
         (Some(own), _) => shared.sheet(book, Source::Chapter(own), settings),
     };
+    let xhtml = &*xhtml;
     let rules_left_out = css.left_out();
     // `picture` は画面で絵を選ぶので、画面を渡す読み方が要る。
     let markup_hides = markup_may_hide(xhtml) || xhtml.contains("<picture");
@@ -18266,12 +18267,13 @@ pub(crate) fn hidden_ranges_of(
     let Some(chapter) = book.chapter(chapter_index) else {
         return Ok(Vec::new());
     };
-    let (xhtml, chapter_css) = (chapter.xhtml_str()?, chapter.css()?);
+    let (xhtml, chapter_css) = (chapter.shared_xhtml()?, chapter.css()?);
     let css = match (chapter_css, &shared.stylesheet) {
         (None, Some(sheet)) => Arc::clone(sheet),
         (None, None) => shared.book_sheet(book, settings),
         (Some(own), _) => shared.sheet(book, Source::Chapter(own), settings),
     };
+    let xhtml = &*xhtml;
     let css_may_hide = css.may_hide();
     if !css_may_hide && !markup_may_hide(xhtml) {
         return Ok(Vec::new());
@@ -18427,7 +18429,7 @@ fn block_box_items(
 struct ChapterText<'a> {
     index: usize,
     href: &'a str,
-    xhtml: &'a str,
+    xhtml: Arc<String>,
     /// 章が自分で読むシート。`None` は本全体の CSS で組む。
     css: Option<&'a Arc<CssText>>,
     /// 章が文書の初めから始まるか。1 つの文書を分けた 2 つ目より後の章は `false`。
@@ -21296,7 +21298,7 @@ fn layout_chapters_inner(
     // 字形を増やす余地は、組む章の大きさに比例させる。章の結果は、章の中身と設定と字体だけで決まる。
     let chapter_chars: usize = range
         .iter()
-        .map(|c| text_chars(c.xhtml))
+        .map(|c| text_chars(&c.xhtml))
         .fold(0, usize::saturating_add);
     // 漢字の代わりの字体は、本の言語、設定の既定の言語、OS の言語の順で決める。
     let han = book.han_form().or_else(|| settings.default_han());
@@ -21346,9 +21348,9 @@ fn layout_chapters_inner(
         }
         debug_rss("before parse_blocks");
         let mut relations = active_sheet.selector_relations();
-        relations.prev_siblings |= list_numbers::needs_siblings(chapter.xhtml);
+        relations.prev_siblings |= list_numbers::needs_siblings(&chapter.xhtml);
         let (blocks, elems, _) = crate::html::parse_blocks_for_screen(
-            chapter.xhtml,
+            &chapter.xhtml,
             chapter.href,
             relations,
             Some(crate::html::MediaTarget {
@@ -21710,7 +21712,7 @@ fn layout_chapters_inner(
         range
             .iter()
             .find(|c| c.index == chapter)
-            .map(|c| crate::html::plain_text_of_markup(c.xhtml, c.href))
+            .map(|c| crate::html::plain_text_of_markup(&c.xhtml, c.href))
     });
 
     // 位置の調整がすべて済んでから、`transform` のある字と画像のリンクの矩形を、

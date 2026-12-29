@@ -130,7 +130,7 @@ impl AnchorTable {
     pub(crate) fn anchors<'b>(
         &self,
         chapter_index: usize,
-        read: impl FnOnce() -> Result<(&'b str, &'b str)>,
+        read: impl FnOnce() -> Result<(Arc<String>, &'b str)>,
     ) -> Result<Anchors> {
         let known = lock(&self.anchors).get(chapter_index);
         if let Some(known) = known {
@@ -142,7 +142,7 @@ impl AnchorTable {
             #[cfg(test)]
             self.parses
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(Arc::new(crate::html::parse_chapter_anchors(xhtml, href)))
+            Ok(Arc::new(crate::html::parse_chapter_anchors(&xhtml, href)))
         })
         .map_err(|error| error.in_chapter(chapter_index));
         if found.as_ref().is_err_and(|error| !is_lasting(error)) {

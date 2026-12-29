@@ -88,7 +88,7 @@ pub(crate) fn book_root_writing_mode(book: &Book) -> Option<ElementWritingMode> 
         .or_else(|| book.chapters().next())?;
     let css = chapter.css().ok()?;
     let sheet = StyleSheet::parse(css.map_or_else(|| book.book_css(), |c| c));
-    root_writing_mode(&sheet, chapter.xhtml_str().ok()?)
+    root_writing_mode(&sheet, &chapter.shared_xhtml().ok()?)
 }
 
 #[cfg(test)]

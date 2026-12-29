@@ -78,8 +78,8 @@ fn plain_text_of_markup_limited(xhtml: &str, href: &str, letters: Option<usize>)
 }
 
 /// 章の本文。解析が落ちたら `Err`。覚えに入れる読みは、空の字にしないようにこちらを使う。
-pub(crate) fn try_chapter_plain_text(chapter: &ChapterPart) -> crate::Result<String> {
-    crate::book::guard(|| Ok(parse_plain_text(&chapter.xhtml, &chapter.href, None)))
+pub(crate) fn try_chapter_plain_text(xhtml: &str, href: &str) -> crate::Result<String> {
+    crate::book::guard(|| Ok(parse_plain_text(xhtml, href, None)))
 }
 
 fn parse_plain_text(xhtml: &str, href: &str, letters: Option<usize>) -> String {

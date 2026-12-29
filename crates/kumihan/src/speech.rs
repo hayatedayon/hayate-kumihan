@@ -389,7 +389,7 @@ pub(crate) fn sentence_in_chapter(
     let Some(chapter) = book.chapter(position.chapter_index) else {
         return Ok(None);
     };
-    let chars: Vec<char> = parse_chapter_to_report(chapter.xhtml_str()?, chapter.href())
+    let chars: Vec<char> = parse_chapter_to_report(&chapter.shared_xhtml()?, chapter.href())
         .plain_text
         .chars()
         .collect();
@@ -815,8 +815,9 @@ fn read_chapter(
     if !in_window(options, chapter_index) {
         return Ok(false);
     }
-    let (xhtml, href) = (chapter.xhtml_str()?, chapter.href());
+    let (xhtml, href) = (chapter.shared_xhtml()?, chapter.href());
     // `aria-hidden` を読まないときだけ、要素の属性も残る読み方をする。
+    let xhtml = &*xhtml;
     let skips_aria = !options.include_aria_hidden && xhtml.contains("aria-hidden");
     let parsed = if skips_aria {
         parse_chapter_numbered_for_speech(xhtml, href)

@@ -3357,7 +3357,7 @@ pub(crate) fn chapter_tree(book: &Book, chapter_index: usize) -> Result<A11yTree
     let chapter = book
         .chapter(chapter_index)
         .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "chapter index out of range"))?;
-    let parsed = parse_chapter_numbered(chapter.xhtml_str()?, chapter.href());
+    let parsed = parse_chapter_numbered(&chapter.shared_xhtml()?, chapter.href());
     let chapter = A11yChapter {
         parsed,
         styles: None,
@@ -4202,7 +4202,7 @@ mod tests {
             ..ChapterPart::default()
         });
         let parsed = crate::html::parse_chapter_numbered_for_speech(
-            book.chapter(0).unwrap().xhtml_str().unwrap(),
+            &book.chapter(0).unwrap().shared_xhtml().unwrap(),
             "c.xhtml",
         );
         let chapter = A11yChapter {

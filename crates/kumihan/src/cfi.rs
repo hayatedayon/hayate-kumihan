@@ -275,13 +275,18 @@ impl ChapterPaths {
             },
         ];
         // 読めない章は、覚えを引く前にエラーにする。
-        if chapter.xhtml_str()?.len() > max_count_bytes() {
+        let xhtml = chapter.shared_xhtml()?;
+        if xhtml.len() > max_count_bytes() {
             return Ok(None);
         }
         let map = book.chapter_cache().map(chapter_index, |text| {
             #[cfg(test)]
             crate::location::count_chapter_read();
-            Ok(ChapterMap::build(&book.chapters[chapter_index], text))
+            Ok(ChapterMap::build(
+                &book.chapters[chapter_index],
+                xhtml,
+                text,
+            ))
         })?;
         Ok(Some(Self {
             chapter_index,
@@ -1498,8 +1503,8 @@ impl ChapterMap {
     }
 
     /// `text` は、この章の本文を覚えていればそれ。同じ本文を 2 本持たないために、そちらを持つ。
-    fn build(chapter: &ChapterPart, text: Option<Arc<str>>) -> Self {
-        let xhtml: &str = &chapter.xhtml;
+    fn build(chapter: &ChapterPart, source: Arc<String>, text: Option<Arc<str>>) -> Self {
+        let xhtml: &str = &source;
         let (plain, runs) = trace_origins(xhtml, &chapter.href);
         let plain = match text {
             Some(known) => {
@@ -1622,7 +1627,6 @@ impl ChapterMap {
         by_order.shrink_to_fit();
         let spaces = Spaces::of(&tree, xhtml, &segments, &plain);
         let plain = Plain::new(plain);
-        let source = Arc::clone(&chapter.xhtml);
         Self {
             spaces,
             plain,
@@ -2421,7 +2425,7 @@ mod tests {
             xhtml: xhtml.into(),
             ..Default::default()
         };
-        let map = ChapterMap::build(&chapter, None);
+        let map = ChapterMap::build(&chapter, Arc::clone(&chapter.xhtml), None);
         // 章の写しと本文も合わせて、覚えに置く 1 章分。
         let held = chapter.xhtml.len() + map.heap_bytes();
         assert!(held <= 15 * chapter.xhtml.len(), "{held}");

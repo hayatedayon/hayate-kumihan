@@ -59,7 +59,7 @@ fn sample(book: &Book) -> Result<Sample> {
             break;
         }
         out.chapters += 1;
-        let whole = match chapter.xhtml_str() {
+        let whole = match chapter.shared_xhtml() {
             Ok(whole) => whole,
             Err(error) if !crate::book::is_retryable_read(&error) => continue,
             Err(error) => return Err(error),

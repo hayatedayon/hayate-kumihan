@@ -211,15 +211,14 @@ impl ChapterCache {
 impl Book {
     /// `chapter_plain_text` と同じ本文を、覚えを通して得る。章が無ければ `Ok(None)`。
     pub(crate) fn cached_text(&self, index: usize, admit: Admit) -> Result<Option<Arc<str>>> {
-        let Some(chapter) = self.chapters.get(index) else {
+        let Some(chapter) = self.chapter(index) else {
             return Ok(None);
         };
-        if let Some(handle) = self.chapter(index) {
-            handle.xhtml_str()?;
-        }
+        // 覚えた本文があっても、本文を読めるかは確かめる。
+        let xhtml = chapter.shared_xhtml()?;
         self.chapter_cache()
             .text(index, admit, || {
-                crate::book::try_chapter_plain_text(chapter)
+                crate::book::try_chapter_plain_text(&xhtml, chapter.href())
             })
             .map(Some)
     }

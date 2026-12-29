@@ -196,23 +196,10 @@ impl PageProgressionDirection {
     }
 }
 
-/// 章ごとの本文の字数。数えるには章の解析が要るので、1 度数えたら覚える。
-///
-/// 章の本文の場所と長さを鍵にするのは、本文が公開の欄（`Chapter::xhtml`）の間だけの守り。
-/// 章の本文を非公開にしたら鍵を外して章ごとの値にし、本文を手放しても字数は残す。
-/// 写した本（`Clone`）は覚えを持たず、数え直す。
+/// 章ごとの本文の字数。数えるには章の解析が要るので、1 度数えたら覚える。本の章は作った後に
+/// 変わらないので、章の番号だけで引く。写した本（`Clone`）は覚えを持たず、数え直す。
 #[derive(Default)]
-pub(crate) struct TextLengths(Mutex<HashMap<usize, (usize, usize, usize)>>);
-
-/// 覚えた字数。章の本文が数えたときのままでなければ `None`。
-fn cached_chars(
-    lengths: &HashMap<usize, (usize, usize, usize)>,
-    index: usize,
-    chapter: &ChapterPart,
-) -> Option<usize> {
-    let &(at, len, chars) = lengths.get(&index)?;
-    ((at, len) == (chapter.xhtml.as_ptr() as usize, chapter.xhtml.len())).then_some(chars)
-}
+pub(crate) struct TextLengths(Mutex<HashMap<usize, usize>>);
 
 impl Clone for TextLengths {
     fn clone(&self) -> Self {
@@ -392,6 +379,7 @@ impl std::ops::DerefMut for Book {
         inner.sheets = Default::default();
         inner.paper_sheets = Default::default();
         inner.title_entries = Default::default();
+        inner.text_lengths = Default::default();
         inner
     }
 }
@@ -1694,7 +1682,7 @@ impl Book {
         &self.chapter_cache
     }
 
-    fn lengths(&self) -> MutexGuard<'_, HashMap<usize, (usize, usize, usize)>> {
+    fn lengths(&self) -> MutexGuard<'_, HashMap<usize, usize>> {
         self.text_lengths
             .0
             .lock()
@@ -1704,11 +1692,10 @@ impl Book {
     /// The number of characters of a chapter's plain text, counted once. 0 for
     /// a chapter the book does not have.
     pub(crate) fn chapter_chars(&self, chapter_index: usize) -> Result<usize> {
-        let Some(chapter) = self.chapters.get(chapter_index) else {
+        if chapter_index >= self.chapters.len() {
             return Ok(0);
-        };
-        let key = (chapter.xhtml.as_ptr() as usize, chapter.xhtml.len());
-        if let Some(chars) = cached_chars(&self.lengths(), chapter_index, chapter) {
+        }
+        if let Some(&chars) = self.lengths().get(&chapter_index) {
             return Ok(chars);
         }
         // 数える間は鍵を持たない（パニックで毒にしない）。
@@ -1716,14 +1703,14 @@ impl Book {
         CHAPTERS_COUNTED.with(|c| c.set(c.get() + 1));
         // 読めなかった章は 0 字にせず、覚えもしない。
         let text = guard(|| {
-            if let Some(handle) = self.chapter(chapter_index) {
-                handle.xhtml_str()?;
-            }
-            try_chapter_plain_text(chapter)
+            let Some(handle) = self.chapter(chapter_index) else {
+                return Ok(String::new());
+            };
+            try_chapter_plain_text(&handle.shared_xhtml()?, handle.href())
         })
         .map_err(|error| error.in_chapter(chapter_index))?;
         let chars = text.chars().count();
-        self.lengths().insert(chapter_index, (key.0, key.1, chars));
+        self.lengths().insert(chapter_index, chars);
         Ok(chars)
     }
 
@@ -1816,16 +1803,16 @@ impl Book {
             stop_if_cancelled(cancel)?;
             let mut unread = Vec::new();
             let mut lengths = self.lengths();
-            for (i, chapter) in flow() {
-                if cached_chars(&lengths, i, chapter).is_none() {
+            for (i, _) in flow() {
+                if !lengths.contains_key(&i) {
                     drop(lengths);
                     stop_if_cancelled(cancel)?;
                     self.chapter_chars_or_note(i, &mut unread)?;
                     lengths = self.lengths();
                 }
             }
-            let len = |i, chapter| cached_chars(&lengths, i, chapter).unwrap_or(0);
-            let total: usize = flow().map(|(i, chapter)| len(i, chapter)).sum();
+            let len = |i| lengths.get(&i).copied().unwrap_or(0);
+            let total: usize = flow().map(|(i, _)| len(i)).sum();
             let at = |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset));
             let start = at(flow().next().map_or(0, |(i, _)| i), 0);
             let found = |position| Ok(FractionPosition { position, unread });
@@ -1835,8 +1822,8 @@ impl Book {
             // `f32` の割合を `f64` で掛けて、長い本でも近い字に戻す。
             let mut left = (f64::from(fraction.min(1.0)) * total as f64).round() as usize;
             let mut end = start;
-            for (i, chapter) in flow() {
-                let len = len(i, chapter);
+            for (i, _) in flow() {
+                let len = len(i);
                 if left < len {
                     return found(at(i, left));
                 }
@@ -2155,7 +2142,7 @@ impl Book {
             let chapter = self
                 .chapter(chapter)
                 .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "chapter index out of range"))?;
-            Ok((chapter.xhtml_str()?, chapter.href()))
+            Ok((chapter.shared_xhtml()?, chapter.href()))
         })
     }
 
@@ -2725,10 +2712,7 @@ impl<'a> Chapter<'a> {
     ///
     /// When the chapter cannot be read.
     pub fn xhtml(self) -> Result<Arc<String>> {
-        crate::book::guard(|| {
-            self.xhtml_str()?;
-            Ok(Arc::clone(&self.part().xhtml))
-        })
+        crate::book::guard(|| self.shared_xhtml())
     }
 
     /// The plain text of the chapter, for search and position anchoring.
@@ -2770,11 +2754,12 @@ impl<'a> Chapter<'a> {
         self.part().xhtml.len()
     }
 
-    /// 本文を写さずに読む。
-    pub(crate) fn xhtml_str(self) -> Result<&'a str> {
+    /// 章の本文を読む。クレートの中で本文を得る口はこれだけにする。本を借りずに共有で返すので、
+    /// 本が本文を手放す形にしても、呼ぶ側は持っている間読める。
+    pub(crate) fn shared_xhtml(self) -> Result<Arc<String>> {
         #[cfg(test)]
         read_fault::check(self.href(), read_fault::Part::Xhtml)?;
-        Ok(&self.part().xhtml)
+        Ok(Arc::clone(&self.part().xhtml))
     }
 
     /// 章が自分で読むシートをつないだもの。`None` は本全体の CSS で組む。

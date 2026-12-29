@@ -45,10 +45,11 @@ fn every_chapter_of_one_call_may_evict_the_single_character_slots() {
         })
         .collect();
     let xhtml = format!("<html><body><p>{spans}</p></body></html>");
+    let xhtml = std::sync::Arc::new(xhtml);
     let chapter = |index| ChapterText {
         index,
         href: "c.xhtml",
-        xhtml: &xhtml,
+        xhtml: std::sync::Arc::clone(&xhtml),
         css: None,
         starts_document: true,
     };

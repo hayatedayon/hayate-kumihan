@@ -1114,7 +1114,7 @@ mod tests {
     }
 
     #[test]
-    fn each_chapter_is_counted_once_while_its_text_stays() {
+    fn each_chapter_is_counted_once() {
         let mut book = book_with_chapters(&["あいうえお", "かきく", ""]);
         let counted = || crate::book::CHAPTERS_COUNTED.with(std::cell::Cell::get);
         let before = counted();
@@ -1126,7 +1126,7 @@ mod tests {
             book.reading_progress(at, NonLinear::OutOfFlow).unwrap();
         }
         assert_eq!(counted() - before, 3);
-        // 本文を差し替えた章は数え直す。
+        // 試験が章を差し替えると本の覚えを作り直すので、章を数え直す。
         book.chapters[1].xhtml = book.chapters[0].xhtml.clone();
         assert_eq!(
             book.position_at_fraction(0.5, NonLinear::OutOfFlow)
@@ -1134,7 +1134,7 @@ mod tests {
                 .position,
             BookPosition::new(1, CharOffset::new(0))
         );
-        assert_eq!(counted() - before, 4);
+        assert_eq!(counted() - before, 6);
         assert_eq!(
             book.reading_progress(
                 BookPosition::new(0, CharOffset::new(0)),
