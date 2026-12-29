@@ -1,7 +1,7 @@
 //! ページの項目を外へ見せる形。中の持ち方（字形 1 つが 1 要素の列）はここで隠し、隣り合う
 //! 同じ見た目の字形はまとめて返す。どれも確保しない。
 
-use super::packed::{Found, Packed, PackedGlyph};
+use super::packed::{Cursor, Found, Packed, PackedGlyph};
 use super::{group, Layer, NO_EFFECTS};
 use super::{paint_bounds_of, GlyphOrientation, ImagePlacement, RectMark, RectPlacement};
 use super::{union_rect, DisplayEffects, DisplayItem, GlyphPlacement, GlyphRole, Rect};
@@ -215,25 +215,25 @@ pub struct GlyphRun<'a> {
 enum Run<'a> {
     // 全部が `DisplayItem::Glyph`。
     Open(&'a [DisplayItem]),
-    // 字の番号 `first` から `len` 個。`segment` は `first` のある区切り。
+    // 字の番号 `first` から `len` 個。`cursor` は `first` の近くの印。
     Packed {
         packed: &'a Packed,
         first: u32,
         len: u32,
-        segment: usize,
+        cursor: Cursor,
     },
 }
 
 #[derive(Clone)]
 enum RunGlyphs<'a> {
     Open(std::slice::Iter<'a, DisplayItem>),
-    // `front..back` の字の番号。`in_front` と `in_back` は両端の近くの区切り。
+    // `front..back` の字の番号。`ahead` と `behind` は両端の近くの印。
     Packed {
         packed: &'a Packed,
         front: u32,
         back: u32,
-        in_front: usize,
-        in_back: usize,
+        ahead: Cursor,
+        behind: Cursor,
     },
 }
 
@@ -248,14 +248,13 @@ impl<'a> Iterator for RunGlyphs<'a> {
                 packed,
                 front,
                 back,
-                in_front,
+                ahead,
                 ..
             } => {
                 if front == back {
                     return None;
                 }
-                *in_front = packed.seek(*in_front, *front);
-                let glyph = Glyph::from_value(packed.glyph(*front, *in_front));
+                let glyph = Glyph::from_value(packed.glyph(*front, ahead));
                 *front += 1;
                 Some(glyph)
             }
@@ -280,15 +279,14 @@ impl<'a> DoubleEndedIterator for RunGlyphs<'a> {
                 packed,
                 front,
                 back,
-                in_back,
+                behind,
                 ..
             } => {
                 if front == back {
                     return None;
                 }
                 *back -= 1;
-                *in_back = packed.seek(*in_back, *back);
-                Some(Glyph::from_value(packed.glyph(*back, *in_back)))
+                Some(Glyph::from_value(packed.glyph(*back, behind)))
             }
         }
     }
@@ -303,9 +301,9 @@ impl<'a> GlyphRun<'a> {
             Run::Packed {
                 packed,
                 first,
-                segment,
+                mut cursor,
                 ..
-            } => Glyph::from_value(packed.glyph(first, segment)),
+            } => Glyph::from_value(packed.glyph(first, &mut cursor)),
         }
     }
 
@@ -349,13 +347,13 @@ impl<'a> GlyphRun<'a> {
                 packed,
                 first,
                 len,
-                segment,
+                cursor,
             } => RunGlyphs::Packed {
                 packed,
                 front: first,
                 back: first + len,
-                in_front: segment,
-                in_back: segment,
+                ahead: cursor,
+                behind: cursor,
             },
         }
     }
@@ -393,8 +391,9 @@ fn glyph_of(item: &DisplayItem) -> &GlyphPlacement {
 
 /// One glyph on a page: one character of text, a ruby character, a marker.
 ///
-/// It is a small view into the page, and copying it costs nothing. The values
-/// that a [`GlyphRun`] shares can be read from each glyph too.
+/// It holds the values of one glyph as read from the page and borrows its
+/// decorations, so making and copying it allocates nothing. The values that a
+/// [`GlyphRun`] shares can be read from each glyph too.
 #[derive(Clone, Copy)]
 pub struct Glyph<'a> {
     // ページの持ち方に依らないように、値の写しで持つ（飾りはページから借りる）。
@@ -650,16 +649,6 @@ pub(super) enum Entry<'a> {
     Image(&'a ImagePlacement),
 }
 
-impl Entry<'_> {
-    pub(super) fn z_index(&self) -> i32 {
-        match self {
-            Entry::Glyph(glyph) => glyph.z_index,
-            Entry::Rect(rect) => rect.z_index,
-            Entry::Image(image) => image.z_index,
-        }
-    }
-}
-
 /// 項目の持ち方。どちらも項目の番号で読む。
 #[derive(Clone, Copy)]
 pub(super) enum Source<'a> {
@@ -676,28 +665,63 @@ impl<'a> Source<'a> {
     }
 
     /// 項目を 1 つずつ、描く順に。まとまりは考えない。どちらの端からも読める。
-    pub(super) fn entries(self) -> impl DoubleEndedIterator<Item = Entry<'a>> + Clone {
-        let mut segment = 0;
-        (0..self.len()).map(move |at| self.entry(at, &mut segment))
+    pub(super) fn entries(self) -> Entries<'a> {
+        Entries {
+            source: self,
+            front: 0,
+            back: self.len(),
+            ahead: Cursor::default(),
+            behind: Cursor::default(),
+        }
     }
 
-    /// 項目の番号 `at`（項目の数より小さい）の項目。`segment` は前に読んだ字のある区切り
-    /// （どこでもよいが、近いほど速い）。
-    pub(super) fn entry(self, at: usize, segment: &mut usize) -> Entry<'a> {
+    /// 項目の番号 `at`（項目の数より小さい）の項目。`cursor` は前に読んだ所の印
+    /// （どれでもよいが、近いほど速い）。
+    pub(super) fn entry(self, at: usize, cursor: &mut Cursor) -> Entry<'a> {
         match self {
             Source::Open(items) => match &items[at] {
                 DisplayItem::Glyph(glyph) => Entry::Glyph(glyph.borrowed()),
                 DisplayItem::Rect(rect) => Entry::Rect(RectView::new(rect)),
                 DisplayItem::Image(image) => Entry::Image(image),
             },
-            Source::Packed(packed) => match packed.find(at as u32) {
-                Found::Glyph(number) => {
-                    *segment = packed.seek(*segment, number);
-                    Entry::Glyph(packed.glyph(number, *segment))
-                }
+            Source::Packed(packed) => match packed.find(at as u32, cursor) {
+                Found::Glyph(number) => Entry::Glyph(packed.glyph(number, cursor)),
                 Found::Rect(rect) => Entry::Rect(rect),
                 Found::Image(image) => Entry::Image(image),
             },
+        }
+    }
+
+    /// 画像を描く順に。詰めた形では、字と矩形を読まない。
+    pub(super) fn images(self) -> impl DoubleEndedIterator<Item = &'a ImagePlacement> {
+        let (open, packed) = match self {
+            Source::Open(items) => (Some(items), None),
+            Source::Packed(packed) => (None, Some(packed)),
+        };
+        open.into_iter()
+            .flatten()
+            .filter_map(|item| match item {
+                DisplayItem::Image(image) => Some(image),
+                _ => None,
+            })
+            .chain(packed.into_iter().flat_map(Packed::images))
+    }
+
+    /// 矩形の飾りのどれかが `test` を満たすか。詰めた形では、矩形の書式だけを読む。
+    pub(super) fn any_rect_effects(self, test: impl Fn(&DisplayEffects) -> bool) -> bool {
+        match self {
+            Source::Open(items) => items.iter().any(|item| {
+                matches!(item, DisplayItem::Rect(r) if r.effects.as_deref().is_some_and(&test))
+            }),
+            Source::Packed(packed) => packed.rect_effects().any(test),
+        }
+    }
+
+    /// どの項目の `z_index` も `test` を満たすか。詰めた形では、書式と画像だけを読む。
+    pub(super) fn all_z_indices(self, test: impl Fn(i32) -> bool) -> bool {
+        match self {
+            Source::Open(items) => items.iter().all(|item| test(item.z_index())),
+            Source::Packed(packed) => packed.z_indices().all(test),
         }
     }
 
@@ -713,6 +737,8 @@ impl<'a> Source<'a> {
                 from: range.start as u32,
                 to: range.end as u32,
                 within,
+                ahead: Cursor::default(),
+                behind: Cursor::default(),
             },
         }
     }
@@ -728,12 +754,11 @@ impl<'a> Source<'a> {
                 .map(DisplayItem::paint_bounds)
                 .reduce(union_rect),
             Source::Packed(packed) => {
-                let mut segment = 0;
+                let mut cursor = Cursor::default();
                 range
-                    .map(|at| match packed.find(at as u32) {
+                    .map(|at| match packed.find(at as u32, &mut cursor) {
                         Found::Glyph(number) => {
-                            segment = packed.seek(segment, number);
-                            Glyph::from_value(packed.glyph(number, segment)).paint_bounds()
+                            Glyph::from_value(packed.glyph(number, &mut cursor)).paint_bounds()
                         }
                         Found::Rect(rect) => rect.paint_bounds(),
                         Found::Image(image) => paint_bounds_of(image.rect(), None, image.effects()),
@@ -743,6 +768,44 @@ impl<'a> Source<'a> {
         }
     }
 }
+
+/// [`Source::entries`]。両端の印は別に持つ。
+#[derive(Clone)]
+pub(super) struct Entries<'a> {
+    source: Source<'a>,
+    front: usize,
+    back: usize,
+    ahead: Cursor,
+    behind: Cursor,
+}
+
+impl<'a> Iterator for Entries<'a> {
+    type Item = Entry<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Entry<'a>> {
+        (self.front < self.back).then(|| {
+            self.front += 1;
+            self.source.entry(self.front - 1, &mut self.ahead)
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.back - self.front, Some(self.back - self.front))
+    }
+}
+
+impl DoubleEndedIterator for Entries<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        (self.front < self.back).then(|| {
+            self.back -= 1;
+            self.source.entry(self.back, &mut self.behind)
+        })
+    }
+}
+
+impl ExactSizeIterator for Entries<'_> {}
 
 impl<'a> Iterator for Items<'a> {
     type Item = Item<'a>;
@@ -787,6 +850,9 @@ pub(super) enum Flat<'a> {
         from: u32,
         to: u32,
         within: Option<Rect>,
+        // `from` と `to` の近くの印。
+        ahead: Cursor,
+        behind: Cursor,
     },
 }
 
@@ -850,9 +916,9 @@ fn open_next_back<'a>(rest: &mut &'a [DisplayItem], within: Option<Rect>) -> Opt
 }
 
 // 字の番号 `number` の字が `within` に掛かるか。
-fn packed_wanted(packed: &Packed, within: Option<Rect>, number: u32, segment: usize) -> bool {
+fn packed_wanted(packed: &Packed, within: Option<Rect>, number: u32, cursor: &mut Cursor) -> bool {
     within.is_none_or(|rect| {
-        Glyph::from_value(packed.glyph(number, segment))
+        Glyph::from_value(packed.glyph(number, cursor))
             .paint_bounds()
             .intersects(rect)
     })
@@ -875,9 +941,10 @@ fn packed_next<'a>(
     from: &mut u32,
     to: u32,
     within: Option<Rect>,
+    cursor: &mut Cursor,
 ) -> Option<Item<'a>> {
     while *from < to {
-        let number = match packed.find(*from) {
+        let number = match packed.find(*from, cursor) {
             Found::Glyph(number) => number,
             other => {
                 *from += 1;
@@ -887,19 +954,20 @@ fn packed_next<'a>(
                 }
             }
         };
-        let segment = packed.segment_of(number);
-        if !packed_wanted(packed, within, number, segment) {
+        if !packed_wanted(packed, within, number, cursor) {
             *from += 1;
             continue;
         }
+        let mut last = packed.segment_of(number, cursor);
+        let start = *cursor;
         // 次の字でない項目の手前までは、番号の続く字。
-        let limit = packed.next_other(*from).min(to) - *from;
-        let (mut len, mut last) = (1, segment);
+        let limit = packed.next_other(*from, cursor).min(to) - *from;
+        let mut len = 1;
         while len < limit {
             let next = number + len;
-            let in_next = packed.seek(last, next);
+            let in_next = packed.segment_of(next, cursor);
             if !packed.same_run(number + len - 1, last, next, in_next)
-                || !packed_wanted(packed, within, next, in_next)
+                || !packed_wanted(packed, within, next, cursor)
             {
                 break;
             }
@@ -912,7 +980,7 @@ fn packed_next<'a>(
                 packed,
                 first: number,
                 len,
-                segment,
+                cursor: start,
             },
         }));
     }
@@ -924,9 +992,10 @@ fn packed_next_back<'a>(
     from: u32,
     to: &mut u32,
     within: Option<Rect>,
+    cursor: &mut Cursor,
 ) -> Option<Item<'a>> {
     while *to > from {
-        let number = match packed.find(*to - 1) {
+        let number = match packed.find(*to - 1, cursor) {
             Found::Glyph(number) => number,
             other => {
                 *to -= 1;
@@ -936,18 +1005,18 @@ fn packed_next_back<'a>(
                 }
             }
         };
-        let mut segment = packed.segment_of(number);
-        if !packed_wanted(packed, within, number, segment) {
+        if !packed_wanted(packed, within, number, cursor) {
             *to -= 1;
             continue;
         }
-        let limit = *to - packed.after_previous_other(*to - 1).max(from);
+        let mut segment = packed.segment_of(number, cursor);
+        let limit = *to - packed.after_previous_other(*to - 1, cursor).max(from);
         let mut len = 1;
         while len < limit {
             let next = number - len;
-            let in_next = packed.seek(segment, next);
+            let in_next = packed.segment_of(next, cursor);
             if !packed.same_run(next, in_next, next + 1, segment)
-                || !packed_wanted(packed, within, next, in_next)
+                || !packed_wanted(packed, within, next, cursor)
             {
                 break;
             }
@@ -955,12 +1024,13 @@ fn packed_next_back<'a>(
             len += 1;
         }
         *to -= len;
+        cursor.segment = segment as u32;
         return Some(Item::Glyphs(GlyphRun {
             glyphs: Run::Packed {
                 packed,
                 first: number + 1 - len,
                 len,
-                segment,
+                cursor: *cursor,
             },
         }));
     }
@@ -979,7 +1049,9 @@ impl<'a> Iterator for Flat<'a> {
                 from,
                 to,
                 within,
-            } => packed_next(packed, from, *to, *within),
+                ahead,
+                ..
+            } => packed_next(packed, from, *to, *within, ahead),
         }
     }
 }
@@ -994,7 +1066,9 @@ impl<'a> DoubleEndedIterator for Flat<'a> {
                 from,
                 to,
                 within,
-            } => packed_next_back(packed, *from, to, *within),
+                behind,
+                ..
+            } => packed_next_back(packed, *from, to, *within, behind),
         }
     }
 }

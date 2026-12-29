@@ -10,7 +10,7 @@ impl Closed {
     fn change(&mut self) -> &mut Packed {
         #[cfg(test)]
         {
-            self.listed = std::sync::OnceLock::new();
+            *self.listed = std::sync::OnceLock::new();
         }
         Arc::make_mut(&mut self.packed)
     }
@@ -19,7 +19,7 @@ impl Closed {
 #[derive(Clone)]
 pub(crate) enum PageItems {
     Open(Vec<DisplayItem>),
-    Packed(Box<Closed>),
+    Packed(Closed),
 }
 
 // 写したページは、書き換えるまで同じ詰めた形を分け合う。
@@ -28,7 +28,7 @@ pub(crate) struct Closed {
     packed: Arc<Packed>,
     // 試験が列として読むための写し。試験の外では列を作らない。
     #[cfg(test)]
-    listed: std::sync::OnceLock<Vec<DisplayItem>>,
+    listed: Box<std::sync::OnceLock<Vec<DisplayItem>>>,
 }
 
 // ページは別のスレッドへ渡せる。
@@ -82,6 +82,8 @@ impl PageItems {
     #[inline]
     pub(crate) fn open(&mut self) -> &mut Vec<DisplayItem> {
         if let Self::Packed(closed) = self {
+            #[cfg(test)]
+            OPENED.with(|n| n.set(n.get() + 1));
             *self = Self::Open(closed.packed.unpack());
         }
         match self {
@@ -164,14 +166,20 @@ impl PageItems {
             return;
         };
         *self = match Packed::pack(std::mem::take(items), vertical) {
-            Ok(packed) => Self::Packed(Box::new(Closed {
+            Ok(packed) => Self::Packed(Closed {
                 packed: Arc::new(packed),
                 #[cfg(test)]
-                listed: std::sync::OnceLock::new(),
-            })),
+                listed: Box::default(),
+            }),
             Err(items) => Self::Open(items),
         };
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// このスレッドで詰めた形を開いた回数。
+    static OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -215,7 +223,38 @@ impl<'a> IntoIterator for &'a mut PageItems {
 
 #[cfg(test)]
 mod tests {
+    use super::OPENED;
+    use crate::display::GroupEffects;
     use crate::{Book, Color, Engine, Highlight, LayoutSettings, Page, Rect, RectPlacement};
+
+    fn opened() -> usize {
+        OPENED.with(std::cell::Cell::get)
+    }
+
+    fn highlight(page: &mut Page) {
+        let range = page.range();
+        page.apply_highlights(&[Highlight::new(range, Color::rgb(255, 235, 120))]);
+    }
+
+    fn box_at(x: f32) -> RectPlacement {
+        RectPlacement::new(Rect::new(x, 2.0, 30.0, 40.0), Color::rgb(0, 0, 0))
+    }
+
+    // 公開の読む口の答え。
+    fn read(page: &Page) -> String {
+        let within = Rect::new(0.0, 0.0, 150.0, 100.0);
+        format!(
+            "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            page.items().collect::<Vec<_>>(),
+            page.items().rev().collect::<Vec<_>>(),
+            page.items_in(within).collect::<Vec<_>>(),
+            page.ink_bounds(),
+            page.has_text(),
+            page.has_backdrop_filters(),
+            page.images().collect::<Vec<_>>(),
+            page.position_at_point(40.0, 40.0),
+        )
+    }
 
     fn page() -> Page {
         let book = Book::from_html(
@@ -243,8 +282,8 @@ mod tests {
         assert!(page.items.is_packed(), "as the engine hands it out");
         let laid_out = format!("{page:?}");
 
-        let range = page.range();
-        page.apply_highlights(&[Highlight::new(range, Color::rgb(255, 235, 120))]);
+        let before = opened();
+        highlight(&mut page);
         assert!(page.items.is_packed());
         page.clear_highlights();
         assert!(page.items.is_packed());
@@ -254,11 +293,53 @@ mod tests {
         page.push_rect(rect);
         page.translate(1.0, 2.0);
         assert!(page.items.is_packed());
+        assert_eq!(opened(), before, "none of them opens the packed form");
 
         let before = format!("{page:?}");
         page.for_each_item_mut(|_| {});
         page.retain_items(|_| true);
         assert!(page.items.is_packed(), "packed again after being opened");
         assert_eq!(format!("{page:?}"), before);
+    }
+
+    #[test]
+    fn a_packed_page_and_an_open_one_read_and_change_alike() {
+        let mut packed = page();
+        let count = packed.items.len();
+        let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
+        for range in [1..count - 1, 3..6] {
+            packed
+                .layer_for_tests(range, frame, None, GroupEffects::default())
+                .expect("nested ranges");
+        }
+        let mut open = packed.clone();
+        open.items.open();
+        for page in [&mut packed, &mut open] {
+            page.push_rect(box_at(1.0));
+        }
+        assert_eq!(read(&packed), read(&open));
+        for page in [&mut packed, &mut open] {
+            highlight(page);
+            page.insert_behind_text(vec![box_at(20.0)]);
+        }
+        assert_eq!(read(&packed), read(&open));
+        for page in [&mut packed, &mut open] {
+            page.clear_highlights();
+        }
+        assert_eq!(read(&packed), read(&open));
+        assert!(packed.items.is_packed());
+        assert!(!open.items.is_packed());
+    }
+
+    #[test]
+    fn changing_a_copy_leaves_the_page_it_shares_its_items_with() {
+        let original = page();
+        let laid_out = read(&original);
+        let mut copy = original.clone();
+        copy.push_rect(box_at(1.0));
+        highlight(&mut copy);
+        copy.translate(1.0, 2.0);
+        assert_eq!(read(&original), laid_out);
+        assert_ne!(read(&copy), laid_out);
     }
 }

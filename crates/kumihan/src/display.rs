@@ -25,8 +25,6 @@ use crate::location::{BookPosition, BookRange, ChapterRange, CharOffset, TextRan
 use crate::WritingMode;
 
 mod group;
-// 詰めた形は、ページに持たせるまで試験だけが使う。
-#[cfg_attr(not(test), allow(dead_code))]
 mod packed;
 mod page_items;
 mod text_layer;
@@ -793,9 +791,9 @@ impl Page {
     /// that draws part of a page can ask before it looks for what such a
     /// filter reads.
     pub fn has_backdrop_filters(&self) -> bool {
-        self.items.source().entries().any(
-            |item| matches!(item, Entry::Rect(rect) if !rect.effects().backdrop_filter.is_empty()),
-        )
+        self.items
+            .source()
+            .any_rect_effects(|effects| !effects.backdrop_filter.is_empty())
     }
 
     /// Whether [`Page::items`] gives any [`Item::PushLayer`]. A renderer can
@@ -1091,6 +1089,9 @@ impl Page {
     /// Glyphs are asked one at a time, each as a run of its own. Links and the
     /// text range stay as they are. Layers are not asked about; one left with
     /// no items is gone.
+    ///
+    /// For the length of the call the page holds every glyph on its own, which
+    /// takes several times the memory of the page.
     pub fn retain_items(&mut self, mut keep: impl FnMut(Item<'_>) -> bool) {
         self.edit(|page| {
             page.retain_stored(|item| {
@@ -2608,12 +2609,11 @@ impl Page {
 
     /// [`Page::insert_behind_text`]。`range` があれば、その範囲の字を覆う所を先に探す。
     fn insert_behind_glyphs(&mut self, rects: Vec<RectPlacement>, range: Option<ChapterRange>) {
+        if rects.is_empty() {
+            return;
+        }
         // どの字も同じ層にあるページ（ほとんどのページ）は、最初の覆う字が答え。
-        let flat = self
-            .items
-            .source()
-            .entries()
-            .all(|item| paint_layer(item.z_index()) == 0);
+        let flat = self.items.source().all_z_indices(|z| paint_layer(z) == 0);
         // 行の向きが混じるページだけ、合字の行を探す。
         let turned = self
             .lines
@@ -2793,10 +2793,7 @@ impl Page {
 
     /// Images placed on this page, in drawing order.
     pub fn images(&self) -> impl Iterator<Item = &ImagePlacement> {
-        self.items.source().entries().filter_map(|item| match item {
-            Entry::Image(img) => Some(img),
-            _ => None,
-        })
+        self.items.source().images()
     }
 
     /// Topmost image drawn at the point (see [`ImagePlacement::contains`]), for
@@ -2804,12 +2801,9 @@ impl Page {
     pub fn image_at_point(&self, x: f32, y: f32) -> Option<&ImagePlacement> {
         self.items
             .source()
-            .entries()
+            .images()
             .rev()
-            .find_map(|item| match item {
-                Entry::Image(img) if img.contains(x, y) => Some(img),
-                _ => None,
-            })
+            .find(|img| img.contains(x, y))
     }
 }
 

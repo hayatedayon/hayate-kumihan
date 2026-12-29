@@ -3,7 +3,7 @@
 
 mod walk;
 
-pub(super) use walk::{Found, PackedGlyph};
+pub(super) use walk::{Cursor, Found, PackedGlyph};
 
 use super::{
     ClipCoord, ClipPath, DisplayEffects, DisplayItem, FilterFn, GlyphKind, GlyphPlacement,
@@ -80,29 +80,60 @@ struct StyleKey {
 
 impl Style {
     fn of(g: &GlyphPlacement) -> Self {
+        // 欄を足した時にコンパイルで気付くように、`..` を使わずに全部名指しする。
+        // 書式でない欄は `_` にして、区切りと字の列が持つ。
+        let GlyphPlacement {
+            font_id,
+            ref effects,
+            x: _,
+            y: _,
+            cell_w: _,
+            cell_h: _,
+            font_size,
+            char_offset: _,
+            z_index,
+            color,
+            ch: _,
+            draw,
+            offset: _,
+            glyph_id: _,
+            weight,
+            char_len: _,
+            kind,
+        } = *g;
         Self {
-            font_id: g.font_id,
-            effects: g.effects.clone(),
-            font_size: g.font_size,
-            weight: g.weight,
-            color: g.color,
-            z_index: g.z_index,
-            kind: g.kind,
-            draw: g.draw & !CONTINUES_CLUSTER,
+            font_id,
+            effects: effects.clone(),
+            font_size,
+            weight,
+            color,
+            z_index,
+            kind,
+            draw: draw & !CONTINUES_CLUSTER,
         }
     }
 
     /// `g` の書式の鍵が、この書式の鍵と同じか。字ごとに呼ぶので、鍵は作らずに欄を比べる。
     #[inline]
     fn fits(&self, g: &GlyphPlacement) -> bool {
-        self.font_size.to_bits() == g.font_size.to_bits()
-            && self.font_id == g.font_id
-            && self.color == g.color
-            && self.weight == g.weight
-            && self.z_index == g.z_index
-            && self.draw == g.draw & !CONTINUES_CLUSTER
-            && self.kind as u8 == g.kind as u8
-            && address(&self.effects) == address(&g.effects)
+        let Self {
+            font_id,
+            ref effects,
+            font_size,
+            weight,
+            color,
+            z_index,
+            kind,
+            draw,
+        } = *self;
+        font_size.to_bits() == g.font_size.to_bits()
+            && font_id == g.font_id
+            && color == g.color
+            && weight == g.weight
+            && z_index == g.z_index
+            && draw == g.draw & !CONTINUES_CLUSTER
+            && kind as u8 == g.kind as u8
+            && address(effects) == address(&g.effects)
     }
 
     /// `GlyphRun` の切れ目にしないか。見る欄は `view::same_style` と同じ。
@@ -118,16 +149,26 @@ impl Style {
 }
 
 impl StyleKey {
-    fn of(g: &GlyphPlacement) -> Self {
+    fn of(style: &Style) -> Self {
+        let Style {
+            font_id,
+            ref effects,
+            font_size,
+            weight,
+            color,
+            z_index,
+            kind,
+            draw,
+        } = *style;
         Self {
-            font_id: g.font_id,
-            effects: address(&g.effects),
-            font_size: g.font_size.to_bits(),
-            weight: g.weight,
-            color: g.color,
-            z_index: g.z_index,
-            kind: g.kind as u8,
-            draw: g.draw & !CONTINUES_CLUSTER,
+            font_id,
+            effects: address(effects),
+            font_size: font_size.to_bits(),
+            weight,
+            color,
+            z_index,
+            kind: kind as u8,
+            draw,
         }
     }
 }
@@ -156,36 +197,33 @@ struct RectStyle {
 
 impl RectStyle {
     fn of(r: &RectPlacement) -> Self {
+        let RectPlacement {
+            rect: _,
+            color,
+            corner_radii,
+            ref effects,
+            z_index,
+            mark,
+        } = *r;
         Self {
-            color: r.color,
-            corner_radii: r.corner_radii,
-            effects: r.effects.clone(),
-            z_index: r.z_index,
-            mark: r.mark,
+            color,
+            corner_radii,
+            effects: effects.clone(),
+            z_index,
+            mark,
         }
     }
 
+    /// `effects` を除く欄のビット。
     fn key(&self) -> RectKey {
-        RectKey::new(self.color, self.corner_radii, self.z_index, self.mark)
-    }
-}
-
-/// 値の欄のビット。`effects` の中身のハッシュと合わせて、重なる書式を引く鍵。
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct RectKey {
-    color: Color,
-    corner_radii: [u32; 4],
-    z_index: i32,
-    mark: (u8, [u32; 3]),
-}
-
-impl RectKey {
-    fn of(r: &RectPlacement) -> Self {
-        Self::new(r.color, r.corner_radii, r.z_index, r.mark)
-    }
-
-    fn new(color: Color, corner_radii: [f32; 4], z_index: i32, mark: RectMark) -> Self {
-        Self {
+        let Self {
+            color,
+            corner_radii,
+            effects: _,
+            z_index,
+            mark,
+        } = *self;
+        RectKey {
             color,
             corner_radii: corner_radii.map(f32::to_bits),
             z_index,
@@ -196,6 +234,15 @@ impl RectKey {
             },
         }
     }
+}
+
+/// 値の欄のビット。`effects` の中身のハッシュと合わせて、重なる書式を引く鍵。
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RectKey {
+    color: Color,
+    corner_radii: [u32; 4],
+    z_index: i32,
+    mark: (u8, [u32; 3]),
 }
 
 /// 詰めたページの項目。
@@ -225,6 +272,16 @@ struct Packer {
     max: u32,
     /// 前の字の大きさの番号。
     extent: usize,
+    /// 大きさのビットから、表の番号 + 1 を引く枠。0 は空。
+    extent_slots: ExtentSlots,
+}
+
+struct ExtentSlots([u8; 256]);
+
+impl Default for ExtentSlots {
+    fn default() -> Self {
+        Self([0; 256])
+    }
 }
 
 impl Packed {
@@ -332,18 +389,27 @@ impl Packed {
         if self.extents.get(packer.extent).is_some_and(same) {
             return packer.extent;
         }
-        match self.extents.iter().position(same) {
-            Some(i) => packer.extent = i,
+        // 欧文の字は字ごとに幅が違うので、表を頭から比べずに枠で引く。
+        let slot = (extent.to_bits().wrapping_mul(0x9E37_79B1) >> 24) as usize;
+        let cached = usize::from(packer.extent_slots.0[slot]).wrapping_sub(1);
+        if self.extents.get(cached).is_some_and(same) {
+            packer.extent = cached;
+            return cached;
+        }
+        let index = match self.extents.iter().position(same) {
+            Some(index) => index,
             None if self.extents.len() < EXTENT_ELSEWHERE => {
-                packer.extent = self.extents.len();
                 self.extents.push(extent);
+                self.extents.len() - 1
             }
             None => {
                 self.extent_more.push((number, extent));
                 return EXTENT_ELSEWHERE;
             }
-        }
-        packer.extent
+        };
+        packer.extent = index;
+        packer.extent_slots.0[slot] = index as u8 + 1;
+        index
     }
 
     /// `g` を今の区切りに足せれば、使う組の番号。2 組目が空いていれば入れる。
@@ -387,10 +453,14 @@ impl Packed {
     }
 
     fn style(&mut self, packer: &mut Packer, g: &GlyphPlacement) -> u32 {
-        *packer.styles.entry(StyleKey::of(g)).or_insert_with(|| {
-            self.styles.push(Style::of(g));
-            (self.styles.len() - 1) as u32
-        })
+        let style = Style::of(g);
+        *packer
+            .styles
+            .entry(StyleKey::of(&style))
+            .or_insert_with(|| {
+                self.styles.push(style);
+                (self.styles.len() - 1) as u32
+            })
     }
 
     fn push_rect_item(&mut self, packer: &mut Packer, item: u32, r: RectPlacement) {
@@ -399,17 +469,15 @@ impl Packed {
             hash_bits(e, &mut hasher);
             hasher.finish()
         });
-        let found = packer
-            .rect_styles
-            .entry((RectKey::of(&r), effects))
-            .or_default();
+        let new = RectStyle::of(&r);
+        let found = packer.rect_styles.entry((new.key(), effects)).or_default();
         let style = found
             .iter()
             .copied()
             .find(|&i| same_effects(&self.rect_styles[i as usize].effects, &r.effects))
             .unwrap_or_else(|| {
                 let style = self.rect_styles.len() as u32;
-                self.rect_styles.push(RectStyle::of(&r));
+                self.rect_styles.push(new);
                 found.push(style);
                 style
             });
@@ -435,17 +503,15 @@ impl Packed {
     /// だけ比べるので、書式の数に依らず償却定数で、ほかは矩形と画像の数に比例する。
     pub(super) fn insert_rect(&mut self, at: usize, r: RectPlacement) {
         let at = u32::try_from(at.min(self.len())).expect("item numbers fit in u32");
-        let style = match self.rect_styles.last() {
-            Some(last)
-                if last.key() == RectKey::of(&r) && same_effects(&last.effects, &r.effects) =>
-            {
-                self.rect_styles.len() - 1
-            }
-            _ => {
-                self.rect_styles.push(RectStyle::of(&r));
-                self.rect_styles.len() - 1
-            }
-        };
+        let new = RectStyle::of(&r);
+        let same = self
+            .rect_styles
+            .last()
+            .is_some_and(|last| last.key() == new.key() && same_effects(&last.effects, &r.effects));
+        if !same {
+            self.rect_styles.push(new);
+        }
+        let style = self.rect_styles.len() - 1;
         let style = u32::try_from(style).expect("style numbers fit in u32");
         let Rect {
             x,
@@ -555,6 +621,10 @@ impl Packed {
         // のを避ける。
         let mut moved = HashMap::<usize, [Option<Arc<DisplayEffects>>; 2]>::new();
         let mut shift = |effects: &mut Option<Arc<DisplayEffects>>| {
+            // 飾りの無い物は表に入れない（飾りの無いページでは何も確保しない）。
+            if effects.is_none() {
+                return;
+            }
             let [_, new] = moved.entry(address(effects)).or_insert_with(|| {
                 let mut new = effects.clone();
                 super::move_page_clip(&mut new, 1.0, dx, dy);
@@ -575,6 +645,25 @@ impl Packed {
         }
     }
 
+    /// 画像を描く順に。
+    pub(super) fn images(&self) -> impl DoubleEndedIterator<Item = &ImagePlacement> {
+        self.images.iter().map(|(_, image)| image)
+    }
+
+    /// 矩形の書式が持つ飾り。どの書式も、どれかの矩形が使う。
+    pub(super) fn rect_effects(&self) -> impl Iterator<Item = &DisplayEffects> {
+        self.rect_styles.iter().filter_map(|s| s.effects.as_deref())
+    }
+
+    /// 項目の `z_index`。字と矩形は書式ごとに 1 度。
+    pub(super) fn z_indices(&self) -> impl Iterator<Item = i32> + '_ {
+        let glyphs = self.styles.iter().map(|s| s.z_index);
+        let rects = self.rect_styles.iter().map(|s| s.z_index);
+        glyphs
+            .chain(rects)
+            .chain(self.images.iter().map(|(_, image)| image.z_index))
+    }
+
     /// 詰める前の項目の列。
     pub(super) fn unpack(&self) -> Vec<DisplayItem> {
         self.items().collect()
@@ -582,12 +671,9 @@ impl Packed {
 
     /// [`Packed::unpack`] の項目を 1 つずつ。列は作らない。
     pub(super) fn items(&self) -> impl Iterator<Item = DisplayItem> + '_ {
-        let mut segment = 0;
-        (0..self.len() as u32).map(move |at| match self.find(at) {
-            Found::Glyph(number) => {
-                segment = self.seek(segment, number);
-                DisplayItem::Glyph(self.glyph(number, segment).owned())
-            }
+        let mut cursor = Cursor::default();
+        (0..self.len() as u32).map(move |at| match self.find(at, &mut cursor) {
+            Found::Glyph(number) => DisplayItem::Glyph(self.glyph(number, &mut cursor).owned()),
             Found::Rect(rect) => DisplayItem::Rect(rect.placement()),
             Found::Image(image) => DisplayItem::Image(image.clone()),
         })
