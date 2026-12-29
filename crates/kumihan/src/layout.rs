@@ -14499,7 +14499,9 @@ impl<'a> LineBreaker<'a> {
                 owed,
                 ..
             } => {
-                line.push(long.take(len, rt_end, rt_count, owed));
+                let mut head = long.take(len, rt_end, rt_count, owed);
+                self.justify_ruby_head(&mut head, room);
+                line.push(head);
                 self.long_ruby = Some(long);
                 true
             }
@@ -14550,10 +14552,52 @@ impl<'a> LineBreaker<'a> {
         &mut self,
         line: &mut Vec<Item>,
         (at, len, rt_end, rt_count, owed): (RubyAt, usize, usize, usize, usize),
+        max_len: f32,
     ) {
+        let room = max_len - line.iter().map(Item::advance).sum::<f32>();
         let mut long = self.take_long_ruby(at);
-        line.push(long.take(len, rt_end, rt_count, owed));
+        let mut head = long.take(len, rt_end, rt_count, owed);
+        self.justify_ruby_head(&mut head, room);
+        line.push(head);
         self.long_ruby = Some(long);
+    }
+
+    /// 長いルビを分けた行は項目が 1 つで、行の項目の間には空きを配れない。両端揃えの段落では、
+    /// 足りない長さを親の字の間（語の間があれば語の間）に配る。読みは親の字の中央に付いて動く。
+    fn justify_ruby_head(&self, head: &mut Item, room: f32) {
+        let slack = room - head.advance();
+        if !matches!(self.align, TextAlign::Justify | TextAlign::JustifyLastEnd) || slack <= 0.0 {
+            return;
+        }
+        let Item::Ruby { base, .. } = head else {
+            return;
+        };
+        // 読みの方が長ければ行は読みで決まるので、親の字は行の端まで広げる。
+        let slack = room - base.iter().map(|g| g.advance).sum::<f32>();
+        let head_banned = self.head_banned();
+        let spaced = base.iter().skip(1).any(|g| g.ch == ' ');
+        let gap = |prev: &Glyph, next: &Glyph| {
+            if next.joined || next.attaches_to(prev) {
+                false
+            } else if spaced {
+                prev.ch == ' '
+            } else {
+                let latin = |c: char| c != ' ' && c < '\u{2E80}';
+                !end_prohibited(prev.ch)
+                    && !head_banned(next.ch)
+                    && !(latin(prev.ch) && latin(next.ch))
+            }
+        };
+        let count = base.windows(2).filter(|w| gap(&w[0], &w[1])).count();
+        if count == 0 {
+            return;
+        }
+        let each = slack / count as f32;
+        for i in 1..base.len() {
+            if gap(&base[i - 1], &base[i]) {
+                base[i - 1].advance += each;
+            }
+        }
     }
 
     /// まだ読んでいない項目。
@@ -15000,7 +15044,7 @@ impl<'a> LineBreaker<'a> {
                     if !self.nowrap && line.is_empty() && used + item.advance() > max_len =>
                 {
                     if let Some(cut) = self.long_ruby_start(item, &line, max_len - used) {
-                        self.start_long_ruby(&mut line, cut);
+                        self.start_long_ruby(&mut line, cut, max_len);
                         return Some(self.finish(line, false));
                     }
                 }
@@ -15225,7 +15269,7 @@ impl<'a> LineBreaker<'a> {
             {
                 if matches!(item, Item::Ruby { .. }) {
                     if let Some(cut) = self.long_ruby_start(item, &line, max_len - used) {
-                        self.start_long_ruby(&mut line, cut);
+                        self.start_long_ruby(&mut line, cut, max_len);
                         return Some(self.finish(line, false));
                     }
                 }

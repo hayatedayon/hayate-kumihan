@@ -581,3 +581,53 @@ fn a_long_ruby_never_splits_a_combined_character() {
         }
     }
 }
+
+/// 長いルビの行は、両端ぞろえの段落では行末がそろう。段落の最後の行は詰めたまま。
+#[test]
+fn justified_lines_of_a_long_ruby_reach_the_end() {
+    // 行の長さを字の大きさの整数倍にしないので、字の間を配らない行は短くなる。
+    let css = "p{margin-right:10px;margin-bottom:10px;text-align:justify}";
+    let body = format!("<p><ruby>{}</ruby></p>", pairs(40, 2, 3));
+    for vertical in [false, true] {
+        let ends = |css: &str| {
+            rows(&body, vertical, css)
+                .iter()
+                .map(|r| r.end)
+                .collect::<Vec<_>>()
+        };
+        let measure = END - 10.0;
+        let justified = ends(css);
+        assert!(justified.len() > 2, "{vertical}: {justified:?}");
+        for &end in &justified[..justified.len() - 1] {
+            assert!((end - measure).abs() < 1.0, "{vertical}: {justified:?}");
+        }
+        let started = ends(&css.replace("justify", "start"));
+        assert!(started[0] < measure - 1.0, "{vertical}: {started:?}");
+        let cells = placed(&body, vertical, "両端ぞろえ");
+        assert_eq!(text_of(&cells, false), "字".repeat(80), "{vertical}");
+        assert_eq!(text_of(&cells, true), "よ".repeat(120), "{vertical}");
+    }
+}
+
+/// 読みを後ろの仮名へ掛けて入る残りは、その仮名が同じ行に入らないときに外へ出ない。
+#[test]
+fn a_remainder_does_not_hang_a_reading_past_the_line() {
+    for vertical in [false, true] {
+        for (base, reading) in [(40, 81), (40, 82), (20, 41)] {
+            let body = format!(
+                "<p><ruby>{}<rt>{}</rt></ruby>の。あ</p>",
+                "字".repeat(base),
+                "よ".repeat(reading)
+            );
+            let cells = placed(
+                &body,
+                vertical,
+                &format!("掛け {vertical} {base} {reading}"),
+            );
+            assert_eq!(
+                text_of(&cells, false),
+                format!("{}の。あ", "字".repeat(base))
+            );
+        }
+    }
+}
