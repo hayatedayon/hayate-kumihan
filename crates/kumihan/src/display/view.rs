@@ -39,6 +39,9 @@ pub enum Item<'a> {
     Image(&'a ImagePlacement),
     /// The items from here to the matching [`Item::PopLayer`] are drawn
     /// together and then put on the page with the effects of the layer.
+    ///
+    /// Read backwards, a layer gives its [`Item::PopLayer`] first and its
+    /// `PushLayer` after the items in it.
     PushLayer(Layer<'a>),
     /// The end of the innermost open layer.
     PopLayer,
@@ -124,7 +127,8 @@ impl<'a> Item<'a> {
     }
 
     /// The decorations of the item (an empty set when it has none). The
-    /// effects of a layer are not these: see [`Layer::effects`].
+    /// effects of a layer are not these, and are of another type: see
+    /// [`Layer::effects`].
     pub fn effects(&self) -> &'a DisplayEffects {
         match *self {
             Item::Glyphs(run) => run.effects(),

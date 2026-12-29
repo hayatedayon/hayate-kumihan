@@ -349,3 +349,36 @@ fn tiles_of_nested_layers_have_the_pixels_of_the_whole_page() {
         }
     }
 }
+
+/// A page of `side` x `side` with `layers` layers, each over all of it.
+fn deep(side: f32, layers: usize) -> Page {
+    let mut page = Page::new(side, side);
+    rect(&mut page, 0.0, 0.0, side, side, RED);
+    for _ in 0..layers {
+        page.layer_for_tests(0..1, Rect::new(0.0, 0.0, side, side), None, faded(0.9))
+            .unwrap();
+    }
+    page
+}
+
+#[test]
+fn a_layer_of_more_than_16_megapixels_is_not_made() {
+    let options = RenderOptions::new(1.0);
+    let fits = draw(&deep(4096.0, 1), options.clone());
+    assert_eq!(fits.report().effects_dropped(), 0);
+    let past = draw(&deep(4097.0, 1), options);
+    assert_eq!(past.report().effects_dropped(), 1);
+    // The opacity still reaches the item.
+    near(at(&past, 2000, 2000), at(&fits, 2000, 2000));
+}
+
+#[test]
+fn layers_alive_at_once_hold_at_most_32_megapixels() {
+    let options = RenderOptions::new(1.0);
+    // 3400 x 3400 is under the limit of one layer; three of them are past the
+    // limit of the layers that are open together.
+    let two = draw(&deep(3400.0, 2), options.clone());
+    assert_eq!(two.report().effects_dropped(), 0);
+    let three = draw(&deep(3400.0, 3), options);
+    assert_eq!(three.report().effects_dropped(), 1);
+}

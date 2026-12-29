@@ -8,7 +8,9 @@ use super::{
     blur_reach, box_blur, filter_blur_radius, layer_pixels, over_straight, polygon_coverage,
     put_over, sample, scale_effects, stopped, Area, Piece, Renderer, Step, MAX_LAYER_PIXELS,
 };
-use hayate_kumihan::{ClipPath, DisplayEffects, FilterFn, Fonts, Item, Layer, Rect, Transform};
+use hayate_kumihan::{
+    ClipPath, DisplayEffects, ErrorKind, FilterFn, Fonts, Item, Layer, Rect, Transform,
+};
 use std::iter::Peekable;
 
 /// No page gets more layers than this.
@@ -607,6 +609,13 @@ impl Renderer {
                 self.images.cancel.as_ref(),
             )
         });
+        if let (None, Some(source)) = (&stretched, &effects.mask_image) {
+            // 画素の形が分からないマスクは、項目のマスクと同じく描けなかったと知らせる。
+            if mask_image.is_some() {
+                self.report
+                    .image_failed(source.id(), source.href(), ErrorKind::InvalidInput);
+            }
+        }
         for y in 0..h {
             if y % BAND == 0 && stopped(self.images.cancel.as_ref()) {
                 return;

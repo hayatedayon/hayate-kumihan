@@ -31,7 +31,9 @@ pub struct GroupEffects {
     pub mask: Option<Gradient>,
     /// `mask-image`, stretched over [`Layer::frame`].
     pub mask_image: Option<ImageHandle>,
-    /// `mix-blend-mode`, when not `normal`.
+    /// `mix-blend-mode`, when not `normal`. The layer is mixed with what the
+    /// layer around it (or the page) already holds at each place; where that
+    /// is nothing, the colors stay as they are.
     pub blend_mode: Option<BlendMode>,
     /// The layer is drawn by itself even with no other effect, so that the
     /// blending inside it does not reach what is under it.
@@ -72,6 +74,10 @@ impl GroupEffects {
 /// page with [effects](Layer::effects); it ends at the matching
 /// [`Item::PopLayer`]. Layers nest.
 ///
+/// An item's own [effects](Item::effects) apply when that item is drawn into
+/// the layer; the effects of the layer apply once to the result. Neither is
+/// repeated in the other.
+///
 /// A renderer that takes no notice of [`Item::PushLayer`] draws the items
 /// without the effects of the group.
 #[derive(Debug, Clone, Copy)]
@@ -85,6 +91,11 @@ impl<'a> Layer<'a> {
     /// The rectangle, in page units, that drawing the layer can change: the
     /// [paint bounds](Item::paint_bounds) of the items in it and what the
     /// filters spread past them.
+    ///
+    /// It covers the whole page also when the layer is read for a window with
+    /// [`Page::items_in`](crate::Page::items_in): it is not cut to the window.
+    /// A renderer that draws a page in pieces and starts the layer at the same
+    /// place in each gets the same blur in all of them.
     pub fn bounds(&self) -> Rect {
         self.bounds
     }
