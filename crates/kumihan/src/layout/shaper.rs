@@ -964,6 +964,7 @@ impl Shaper<'_> {
         found
     }
 
+    #[inline(never)]
     fn measure_aspect(&mut self, id: fontdb::ID, metric: AdjustMetric) -> Option<f32> {
         let font = self.fs.get_font(id)?;
         let font = swash::FontRef::from_index(font.data(), font.index() as usize)?;
@@ -990,6 +991,7 @@ impl Shaper<'_> {
 
     /// `font-size-adjust`: 字ごとに選んだ面の量に合わせて、大きさと送りとずれを掛け直す。
     /// 量れない面の字はそのままにする。掛けた後の大きさは 1px から `size_cap` に収める。
+    #[inline(never)]
     fn adjust_sizes(
         &mut self,
         raw: &mut [RawGlyph],
@@ -1475,6 +1477,21 @@ impl Shaper<'_> {
 
     /// 字形の形と位置を決める。色・リンク・下線などの塗り（`PaintStyle`）は付けないので、呼び手が
     /// `paint` で後から付ける。
+    /// `from-font` の区間。整形の本体に足さないように、埋め込まない。
+    #[inline(never)]
+    fn shape_run_from_font(
+        &mut self,
+        text: &str,
+        size: f32,
+        vertical: bool,
+        style: &ShapeStyle,
+        base_offset: usize,
+    ) -> Vec<Glyph> {
+        let mut fixed = style.clone();
+        fixed.size_adjust = self.adjust_from_font(style);
+        self.shape_run(text, size, vertical, &fixed, base_offset)
+    }
+
     fn shape_run(
         &mut self,
         text: &str,
@@ -1485,9 +1502,7 @@ impl Shaper<'_> {
     ) -> Vec<Glyph> {
         // `from-font` は、分けた区間でも同じ値になるように、要素の字体の量を先に数にする。
         if style.size_adjust.is_from_font() {
-            let mut fixed = style.clone();
-            fixed.size_adjust = self.adjust_from_font(style);
-            return self.shape_run(text, size, vertical, &fixed, base_offset);
+            return self.shape_run_from_font(text, size, vertical, style, base_offset);
         }
         #[cfg(test)]
         SHAPE_CALLS.set(SHAPE_CALLS.get() + 1);
@@ -2416,8 +2431,7 @@ fn painted_deco(shaped: Option<&GlyphDeco>, style: &RunStyle) -> Option<Arc<Glyp
     deco.decoration_style = paint.decoration_style;
     deco.decoration_color = paint.decoration_color;
     deco.decoration_thickness = paint.decoration_thickness;
-    deco.underline_offset = paint.underline_offset;
-    deco.underline_position = paint.underline_position;
+    deco.underline_place = paint.underline_place;
     let lined = paint.underline || paint.overline || paint.line_through || paint.link.is_some();
     deco.text_color = (lined && paint.color != paint.text_color).then_some(paint.text_color);
     if let Some(mark) = &mut deco.emphasis {

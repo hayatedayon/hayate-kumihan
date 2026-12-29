@@ -185,6 +185,53 @@ use word_joins::WordWrap;
 ///
 /// 共有しているので、作った後に書き換えない。字形ごとに変えたい値
 /// （`annotation`・`z_index`）は `Glyph` に直接置く。
+/// `text-underline-offset` と `text-underline-position`。字の装飾の型を大きくしないように、2 バイトに
+/// 詰める。下の 14 ビットが px の 4 倍（±2047px に寄せる）、上の 2 ビットが置き方。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LinePlace(u16);
+
+impl LinePlace {
+    /// `auto` の px の印。
+    const AUTO: u16 = 0x2000;
+
+    fn new(offset: f32, position: u8) -> Self {
+        let px = if offset == AUTO_UNDERLINE_OFFSET {
+            Self::AUTO
+        } else {
+            (offset * 4.0).round().clamp(-8191.0, 8191.0) as i16 as u16 & 0x3fff
+        };
+        let side = u16::from(position & EdgeRules::UNDER != 0)
+            | u16::from(position & EdgeRules::UNDER_LEFT != 0) << 1;
+        Self(px | side << 14)
+    }
+
+    fn offset(self) -> Option<f32> {
+        let px = self.0 & 0x3fff;
+        // 14 ビットの符号を広げる。
+        (px != Self::AUTO).then(|| f32::from((px << 2) as i16 >> 2) * 0.25)
+    }
+
+    fn position(self) -> u8 {
+        let under = if self.0 & 0x4000 != 0 {
+            EdgeRules::UNDER
+        } else {
+            0
+        };
+        let left = if self.0 & 0x8000 != 0 {
+            EdgeRules::UNDER_LEFT
+        } else {
+            0
+        };
+        under | left
+    }
+}
+
+impl Default for LinePlace {
+    fn default() -> Self {
+        Self::new(AUTO_UNDERLINE_OFFSET, 0)
+    }
+}
+
 #[derive(Clone, Default)]
 #[cfg_attr(test, derive(Debug))]
 struct GlyphDeco {
@@ -205,10 +252,7 @@ struct GlyphDeco {
     /// CSS の `color`。塗りの色と違う字の、下線の色を決める。
     text_color: Option<[u8; 4]>,
     decoration_thickness: Option<f32>,
-    /// `text-underline-offset` の px。`None` は `auto`。下線のある字だけが持つ。
-    underline_offset: Option<f32>,
-    /// 下線の置き方（[`EdgeRules::POSITION`] のビット）。
-    underline_position: u8,
+    underline_place: LinePlace,
     /// `vertical-align` baseline shift, ratio of font size.
     baseline_shift: f32,
     /// 字の要素の `line-height` の px（掛け直す前）。指定が無いか、読まないときは 0。
@@ -232,8 +276,7 @@ impl GlyphDeco {
             && self.decoration_color.is_none()
             && self.text_color.is_none()
             && self.decoration_thickness.is_none()
-            && self.underline_offset.is_none()
-            && self.underline_position == 0
+            && self.underline_place == LinePlace::default()
             && self.baseline_shift == 0.0
             && self.line_height == 0.0
     }
@@ -499,10 +542,14 @@ impl Glyph {
         self.deco.as_deref().and_then(|d| d.decoration_thickness)
     }
     fn underline_offset(&self) -> Option<f32> {
-        self.deco.as_deref().and_then(|d| d.underline_offset)
+        self.deco
+            .as_deref()
+            .and_then(|d| d.underline_place.offset())
     }
     fn underline_position(&self) -> u8 {
-        self.deco.as_deref().map_or(0, |d| d.underline_position)
+        self.deco
+            .as_deref()
+            .map_or(0, |d| d.underline_place.position())
     }
     fn baseline_shift(&self) -> f32 {
         self.deco.as_deref().map_or(0.0, |d| d.baseline_shift)
@@ -1907,8 +1954,7 @@ struct PaintStyle {
     decoration_style: Option<DecorationStyle>,
     decoration_color: Option<[u8; 4]>,
     decoration_thickness: Option<f32>,
-    underline_offset: Option<f32>,
-    underline_position: u8,
+    underline_place: LinePlace,
     z_index: i32,
 }
 
@@ -2320,9 +2366,10 @@ impl RunStyle {
                 decoration_color: style.decoration_color,
                 decoration_thickness: style.decoration_thickness,
                 // リンクの下線は本が下線を指定しなくても引くので、下線の有無は見ない。
-                underline_offset: (style.text_underline_offset != AUTO_UNDERLINE_OFFSET)
-                    .then_some(style.text_underline_offset),
-                underline_position: style.edges.position(),
+                underline_place: LinePlace::new(
+                    style.text_underline_offset,
+                    style.edges.position(),
+                ),
                 z_index: style.z_index,
             },
         }
@@ -13785,7 +13832,8 @@ struct BreakStyle {
     /// 下の指定の有無。区間の型を大きくしないように、1 バイトにまとめる。
     flags: u8,
     /// `text-indent` の割合。行の長さの 1 万分のいくつ（`INDENT_PERCENT` のとき）。
-    indent_share: i16,
+    /// バイトの組にして、型を 7 バイトに収める（`Segment` と `TableCell` を大きくしない）。
+    indent_share: [u8; 2],
     /// `hyphenate-limit-lines`。
     hyphen_lines: u8,
 }
@@ -13821,7 +13869,7 @@ impl Default for BreakStyle {
             line_break: LineBreak::Normal,
             align_last: None,
             wrap: TextWrap::Wrap,
-            indent_share: 0,
+            indent_share: [0; 2],
             hyphen_lines: NO_HYPHEN_LIMIT,
             flags: 0,
         }
@@ -13861,7 +13909,7 @@ impl BreakStyle {
             line_break: style.line_break,
             align_last: style.text_align_last,
             wrap: style.text_wrap,
-            indent_share: share,
+            indent_share: share.to_ne_bytes(),
             hyphen_lines: style.hyphenate_limit_lines,
             flags: flag(style.edges.has(EdgeRules::HANG_END), Self::HANGING)
                 | flag(
@@ -14126,7 +14174,7 @@ impl<'a> LineBreaker<'a> {
         breaker.nowrap = style.has(BreakStyle::NOWRAP);
         breaker.inter_character = style.has(BreakStyle::INTER_CHARACTER);
         breaker.indent_rules = style.flags & BreakStyle::INDENT_RULES;
-        breaker.indent_share = f32::from(style.indent_share) * 1e-4;
+        breaker.indent_share = f32::from(i16::from_ne_bytes(style.indent_share)) * 1e-4;
         breaker.hang_first = style.has(BreakStyle::HANG_FIRST);
         breaker.block_hang_first = breaker.hang_first;
         breaker.indent_head = !style.has(BreakStyle::CONTINUED);
@@ -14665,6 +14713,7 @@ impl<'a> LineBreaker<'a> {
     }
 
     /// 次に読む字が行の外へ出す始め括弧なら、その送りの幅。詰めた後の送りを使う。
+    #[inline(never)]
     fn start_hang(&self) -> f32 {
         // 幅のある空き（縦書きの空白など）の向こうの括弧は、行の端の字ではないので出さない。
         let head = self.rest().find(|item| {
@@ -14685,6 +14734,7 @@ impl<'a> LineBreaker<'a> {
     }
 
     /// `indent_rules` があるとき、今の行に足す字下げ。
+    #[inline(never)]
     fn indent_of_line(&self) -> f32 {
         let hanging = self.indent_rules & BreakStyle::INDENT_HANGING != 0;
         if self.at_indent_head != hanging {
@@ -25721,8 +25771,7 @@ mod hyphen_tests {
                 decoration_style: None,
                 decoration_color: None,
                 decoration_thickness: None,
-                underline_offset: None,
-                underline_position: 0,
+                underline_place: LinePlace::default(),
                 z_index: 0,
             },
         };
@@ -26783,6 +26832,11 @@ mod glyph_tests {
             ("Block", size_of::<crate::html::Block>(), 96),
             ("InlineContext", size_of::<crate::html::InlineContext>(), 48),
             ("Segment", size_of::<Segment>(), 160),
+            ("BreakStyle", size_of::<BreakStyle>(), 7),
+            ("PaintStyle", size_of::<PaintStyle>(), 72),
+            ("GlyphDeco", size_of::<GlyphDeco>(), 72),
+            ("RunStyle", size_of::<RunStyle>(), 80),
+            ("TableCell", size_of::<TableCell>(), 112),
             ("Inline", size_of::<crate::html::Inline>(), 112),
             ("Line", size_of::<Line>(), 56),
         ];
