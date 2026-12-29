@@ -21,6 +21,10 @@ const MAX_INFLATED: usize = 16 * 1024 * 1024;
 const MAX_HELD: usize = 32 * 1024 * 1024;
 /// The most objects parsed together when reading ahead.
 const BATCH: usize = 64;
+/// The most objects read ahead and not yet asked for.
+const MAX_KEPT: usize = 4096;
+/// The most times an object is asked for.
+const MAX_LOOKUPS: usize = 200_000;
 /// The most objects looked at to find a batch.
 const WINDOW: usize = 4 * BATCH;
 /// The longest object read ahead: the dictionaries of pages and of an outline
@@ -60,6 +64,8 @@ pub(crate) struct Tail<R> {
     ahead: HashMap<ObjectId, Object>,
     /// 一度まとめて解析した物。二度は先読みしない。
     parsed: HashSet<ObjectId>,
+    /// [`Tail::object`] を呼んだ回数。
+    lookups: usize,
 }
 
 fn is_space(byte: u8) -> bool {
@@ -142,6 +148,30 @@ fn rfind(bytes: &[u8], pattern: &[u8]) -> Option<usize> {
     bytes.windows(pattern.len()).rposition(|w| w == pattern)
 }
 
+/// Whether `body` reaches its `endobj` outside any string and comment, so that
+/// it reads the same with other objects after it as with what follows it in the
+/// file.
+fn closed(body: &[u8]) -> bool {
+    let mut depth = 0usize;
+    let mut at = 0;
+    while at < body.len() {
+        match body[at] {
+            b'\\' if depth > 0 => at += 1,
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b'%' if depth == 0 => {
+                while at + 1 < body.len() && !matches!(body[at + 1], b'\r' | b'\n') {
+                    at += 1;
+                }
+            }
+            b'e' if depth == 0 && body[at..].starts_with(b"endobj") => return true,
+            _ => {}
+        }
+        at += 1;
+    }
+    false
+}
+
 /// The numbers of the empty catalog and page tree put in the files made up
 /// here. lopdf reads a file whose page tree it cannot find a second time.
 const CATALOG: u32 = 4_000_000_000;
@@ -217,6 +247,7 @@ impl<R: Read + Seek> Tail<R> {
             order: Vec::new(),
             ahead: HashMap::new(),
             parsed: HashSet::new(),
+            lookups: 0,
         };
         let head = tail.bytes(0, 16)?;
         if !head.starts_with(b"%PDF-") {
@@ -521,14 +552,20 @@ impl<R: Read + Seek> Tail<R> {
             let (at, number, generation) = self.order[index];
             let other = (number, generation);
             let next = self.order.get(index + 1).map_or(self.len, |next| next.0);
-            if other != id && (next.saturating_sub(at) > MAX_AHEAD || self.parsed.contains(&other))
+            if other != id
+                && (next.saturating_sub(at) > MAX_AHEAD
+                    || self.parsed.contains(&other)
+                    || self.ahead.len() + taken.len() >= MAX_KEPT)
             {
                 continue;
             }
             match self.body(other, at) {
                 // ストリームは展開が重いので、引かれるまで読まない。
-                Some(body) if other != id && body.windows(6).any(|w| w == b"stream") => {}
-                Some(body) if number < CATALOG => taken.push((other, body)),
+                Some(body) if other != id && body.windows(6).any(|w| w == b"stream") => {
+                    self.parsed.insert(other);
+                }
+                // 閉じていない物は、後ろに何を置くかで読み方が変わる。
+                Some(body) if number < CATALOG && closed(&body) => taken.push((other, body)),
                 _ if other == id => return None,
                 _ => {}
             }
@@ -558,7 +595,9 @@ impl<R: Read + Seek> Tail<R> {
             let body = self.body(outer, offset)?;
             let document = read_alone(&self.header, &body, outer)?;
             let stream = document.get_object(outer).ok()?.as_stream().ok()?;
-            if !exact(stream, &body) {
+            // 全部読むときは、この型のストリームからだけ物を取り出す。
+            let kind = stream.dict.get(b"Type").and_then(Object::as_name);
+            if kind.ok() != Some(b"ObjStm".as_slice()) || !exact(stream, &body) {
                 return None;
             }
             let size = if stream.is_compressed() {
@@ -581,6 +620,10 @@ impl<R: Read + Seek> Tail<R> {
 
     /// The object `id`.
     pub(crate) fn object(&mut self, id: ObjectId) -> Option<Object> {
+        self.lookups += 1;
+        if self.lookups > MAX_LOOKUPS {
+            return None;
+        }
         match *self.entries.get(&id.0)? {
             Entry::Free => None,
             Entry::At { offset, generation } => {
@@ -643,6 +686,63 @@ mod tests {
         }
         // 残るのは、一度も引いていないカタログとページの木だけである。
         assert!(tail.ahead.len() <= 2, "{} read again", tail.ahead.len());
+    }
+
+    #[test]
+    fn a_stream_passed_over_is_not_looked_at_again() {
+        let mut doc = Document::with_version("1.7");
+        let first = doc.add_object(Object::Integer(1));
+        let stream = doc.add_object(Stream::new(dictionary! {}, b"abc".to_vec()));
+        let mut tail = Tail::open(std::io::Cursor::new(saved(doc)), u64::MAX).unwrap();
+        tail.read_ahead();
+        tail.object(first).unwrap();
+        assert!(tail.parsed.contains(&stream));
+    }
+
+    #[test]
+    fn what_is_read_ahead_and_not_asked_for_has_a_limit() {
+        let mut doc = Document::with_version("1.7");
+        let ids: Vec<_> = (0..20_000)
+            .map(|n| doc.add_object(dictionary! { "N" => n }))
+            .collect();
+        let mut tail = Tail::open(std::io::Cursor::new(saved(doc)), u64::MAX).unwrap();
+        tail.read_ahead();
+        for &id in ids.iter().step_by(super::BATCH) {
+            tail.object(id).unwrap();
+        }
+        assert!(
+            tail.ahead.len() <= super::MAX_KEPT,
+            "{} kept",
+            tail.ahead.len()
+        );
+    }
+
+    #[test]
+    fn the_times_objects_are_asked_for_have_a_limit() {
+        let mut doc = Document::with_version("1.7");
+        let id = doc.add_object(Object::Integer(1));
+        let mut tail = Tail::open(std::io::Cursor::new(saved(doc)), u64::MAX).unwrap();
+        for _ in 0..super::MAX_LOOKUPS {
+            assert!(tail.object(id).is_some());
+        }
+        assert_eq!(tail.object(id), None);
+    }
+
+    #[test]
+    fn an_object_is_closed_when_its_end_is_outside_strings() {
+        for body in [
+            "1 0 obj\n<</T (a\\)b (c) d)>>\nendobj",
+            "1 0 obj % (\n[1 2]\nendobj\nxref",
+        ] {
+            assert!(super::closed(body.as_bytes()), "{body}");
+        }
+        for body in [
+            "1 0 obj\n(abc\nendobj\n",
+            "1 0 obj\n<</T (a\\)>>\nendobj",
+            "1 0 obj 1",
+        ] {
+            assert!(!super::closed(body.as_bytes()), "{body}");
+        }
     }
 
     #[test]

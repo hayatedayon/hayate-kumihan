@@ -639,6 +639,139 @@ mod tests {
         Some(BookNavigation::of_book(&book))
     }
 
+    /// 目次の行き先を名前で書いた 4 ページの本。名前は、カタログの `/Dests` の辞書
+    /// （名前の物）と、`/Names` の木（文字列）の両方にある。木には循環がある。
+    fn named_book(modern: bool) -> Vec<u8> {
+        let mut doc = Document::with_version("1.7");
+        let tree = doc.new_object_id();
+        let pages: Vec<_> = (0..4)
+            .map(|_| doc.add_object(dictionary! { "Type" => "Page", "Parent" => tree }))
+            .collect();
+        let kids: Vec<Object> = pages.iter().map(|&id| id.into()).collect();
+        doc.objects.insert(
+            tree,
+            Object::Dictionary(dictionary! { "Type" => "Pages", "Count" => 4, "Kids" => kids }),
+        );
+        let to = |page: usize| -> Vec<Object> { vec![pages[page].into(), "Fit".into()] };
+        let text = |name: &str| Object::string_literal(name);
+
+        let second = doc.add_object(dictionary! { "D" => to(2) });
+        let old = doc.add_object(dictionary! { "one" => to(1), "two" => second });
+        let fourth = doc.add_object(to(3));
+        let long = "n".repeat(2000);
+        let names = doc.new_object_id();
+        let leaf = doc.add_object(dictionary! { "Names" => vec![
+            text("c"), fourth.into(),
+            text("d"), Object::Dictionary(dictionary! { "D" => to(0) }),
+            text(&long), fourth.into(),
+        ] });
+        let again = doc.add_object(dictionary! { "Kids" => vec![names.into()] });
+        doc.objects.insert(
+            names,
+            Object::Dictionary(dictionary! { "Kids" => vec![leaf.into(), again.into()] }),
+        );
+
+        let outlines = doc.new_object_id();
+        let destinations: Vec<Object> = vec![
+            "one".into(),
+            "two".into(),
+            text("c"),
+            text("d"),
+            text("missing"),
+            text(&long),
+        ];
+        let count = destinations.len() + 1;
+        let ids: Vec<_> = (0..count).map(|_| doc.new_object_id()).collect();
+        for (index, &id) in ids.iter().enumerate() {
+            let mut item = dictionary! {
+                "Parent" => outlines,
+                "Title" => text(&format!("item {index}")),
+            };
+            match destinations.get(index) {
+                Some(destination) => item.set("Dest", destination.clone()),
+                None => item.set("A", dictionary! { "S" => "GoTo", "D" => text("c") }),
+            }
+            if let Some(&next) = ids.get(index + 1) {
+                item.set("Next", next);
+            }
+            doc.objects.insert(id, Object::Dictionary(item));
+        }
+        doc.objects.insert(
+            outlines,
+            Object::Dictionary(dictionary! { "Type" => "Outlines", "First" => ids[0] }),
+        );
+        let catalog = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => tree, "Outlines" => outlines,
+            "Dests" => old,
+            "Names" => dictionary! { "Dests" => names },
+        });
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        if modern {
+            let options = SaveOptions::builder()
+                .use_object_streams(true)
+                .use_xref_streams(true)
+                .build();
+            doc.save_with_options(&mut bytes, options).unwrap();
+        } else {
+            doc.save_to(&mut bytes).unwrap();
+        }
+        bytes
+    }
+
+    #[test]
+    fn destinations_written_as_names_lead_to_their_pages() {
+        let expected = [Some(1), Some(2), Some(3), Some(0), None, None, Some(3)];
+        for modern in [false, true] {
+            let bytes = named_book(modern);
+            let chapters = |navigation: &BookNavigation| -> Vec<Option<usize>> {
+                navigation.toc().iter().map(|e| e.chapter_index).collect()
+            };
+            let opened = opened_navigation(&bytes).unwrap();
+            assert_eq!(chapters(&opened), expected, "modern={modern}");
+            let part = contents_in_part(&bytes).expect("read in part");
+            assert_eq!(part.navigation(), Some(&opened), "modern={modern}");
+        }
+    }
+
+    /// 型がオブジェクトストリームでないストリームの中の物は、全部読むと現れない。
+    /// 一部読みも取り出さない。
+    #[test]
+    fn objects_are_taken_only_from_object_streams() {
+        let mut bytes = outlined(true, 4);
+        let mut changed = 0;
+        for at in 0..bytes.len() - 7 {
+            if &bytes[at..at + 7] == b"/ObjStm" {
+                bytes[at + 6] = b'n';
+                changed += 1;
+            }
+        }
+        assert!(changed > 0);
+        let part = contents_in_part(&bytes);
+        assert!(part.is_none(), "{part:?}");
+    }
+
+    /// どの確認の所で取り消しても、取り消しの誤りになる。
+    #[test]
+    fn cancelling_while_a_pdf_is_read_in_part_is_an_error() {
+        let bytes = named_book(true);
+        let read = |at: usize| {
+            let token = crate::CancelToken::new();
+            let options = crate::OpenOptions::default()
+                .with_navigation(true)
+                .with_cancel_token(token);
+            crate::cancel::tests::cancelling_at(at, || {
+                options.open_info_reader(std::io::Cursor::new(&bytes), crate::Format::Pdf)
+            })
+        };
+        let (whole, looks) = read(usize::MAX);
+        assert!(whole.unwrap().navigation().is_some());
+        for at in 1..=looks {
+            let error = read(at).0.expect_err("cancelled");
+            assert_eq!(error.kind(), crate::ErrorKind::Cancelled, "at look {at}");
+        }
+    }
+
     fn contents_in_part(bytes: &[u8]) -> Option<BookInfo> {
         in_part(Cursor::new(bytes), Path::new("name.pdf"), None, true)
     }

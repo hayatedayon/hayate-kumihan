@@ -5501,6 +5501,65 @@ mod tests {
         )
     }
 
+    /// 同じ名前の部品が 2 つある本でも、一部読みは開いた本と同じ目次を返す。
+    #[test]
+    fn parts_of_the_same_name_are_taken_as_the_opened_book_takes_them() {
+        let mut entities = image_book_entities();
+        entities.push(entity(
+            883,
+            T_STORYLINE,
+            ion_struct(&[
+                (F_STORY_NAME, ion_sym(853)),
+                (F_CONTENT_LIST, ion_list(&[image_item(903, 855)])),
+            ]),
+        ));
+        let entries = [("一", 901), ("三", 903)]
+            .map(|(label, element)| toc_entry(label, element, Vec::new()));
+        entities.push(entity(
+            882,
+            T_BOOK_NAVIGATION,
+            ion_list(&[ion_struct(&[(
+                F_NAV_CONTAINERS,
+                ion_list(&[ion_struct(&[
+                    (F_NAV_TYPE, ion_sym(SYM_TOC)),
+                    (F_ENTRIES, ion_list(&entries)),
+                ])]),
+            )])]),
+        ));
+        let bytes = container(
+            &["c0", "story_c0", "content_1", "img_a", "img_b", "img_c"],
+            entities,
+            false,
+        );
+        let info = crate::OpenOptions::default()
+            .with_navigation(true)
+            .open_info_reader(std::io::Cursor::new(&bytes), crate::Format::Kfx)
+            .unwrap();
+        let book = crate::open_bytes(&bytes, crate::Format::Kfx).unwrap();
+        assert_eq!(info.navigation().unwrap().toc(), book.toc());
+    }
+
+    /// どの確認の所で取り消しても、取り消しの誤りになる。
+    #[test]
+    fn cancelling_while_kfx_is_read_in_part_is_an_error() {
+        let bytes = toc_book_bytes(vec![toc_entry("先", 901, Vec::new())]);
+        let read = |at: usize| {
+            let token = crate::CancelToken::new();
+            let options = crate::OpenOptions::default()
+                .with_navigation(true)
+                .with_cancel_token(token);
+            crate::cancel::tests::cancelling_at(at, || {
+                options.open_info_reader(std::io::Cursor::new(&bytes), crate::Format::Kfx)
+            })
+        };
+        let (whole, looks) = read(usize::MAX);
+        assert!(whole.unwrap().navigation().is_some());
+        for at in 1..=looks {
+            let error = read(at).0.expect_err("cancelled");
+            assert_eq!(error.kind(), crate::ErrorKind::Cancelled, "at look {at}");
+        }
+    }
+
     #[test]
     fn contents_of_a_damaged_book_are_those_of_the_opened_book_or_none() {
         let clear = toc_book_bytes(vec![

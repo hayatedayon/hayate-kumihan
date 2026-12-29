@@ -2827,38 +2827,166 @@ fn as_dictionary(object: &Object) -> Option<&Dictionary> {
 /// 目次の題で読むバイトの上限。同じ字の列を多くの項目が指せるので、短く切る。
 const MAX_TITLE_BYTES: usize = 4096;
 
+/// 名前の行き先の木で読む深さの上限。
+const MAX_NAME_TREE_DEPTH: usize = 32;
+/// 名前の行き先の木で読む節の数の上限。
+const MAX_NAME_TREE_NODES: usize = 10_000;
+/// 持つ名前の行き先の数の上限。
+const MAX_DESTINATION_NAMES: usize = 100_000;
+/// 行き先の名前の長さ（バイト）の上限。これより長い名前は解かない。
+const MAX_NAME_BYTES: usize = 1024;
+
+/// 行き先の値が指すページ。値は、初めの要素がページの配列か、`D` にその配列を持つ辞書。
+fn page_of(destination: &Object) -> Option<ObjectId> {
+    let array = match destination {
+        Object::Dictionary(dictionary) => dictionary.get(b"D").ok()?,
+        other => other,
+    };
+    array.as_array().ok()?.first()?.as_reference().ok()
+}
+
+/// 名前の木の葉が持つ行き先。
+enum Named {
+    Page(ObjectId),
+    /// 行き先の値が別の物にある。名前を引かれたときに読む。
+    Indirect(ObjectId),
+}
+
+/// 名前で書いた行き先の解き方。名前の物はカタログの `/Dests` の辞書で、文字列は
+/// `/Names` の `/Dests` の木で引く。
+struct Destinations<'c> {
+    catalog: &'c Dictionary,
+    /// `/Names` の木の表。文字列の行き先が初めて現れたときに作る。
+    tree: Option<HashMap<Vec<u8>, Named>>,
+}
+
+impl<'c> Destinations<'c> {
+    /// `destination` が指すページ。
+    fn page<O: Objects + 'c>(&mut self, doc: &mut O, destination: &Object) -> Option<ObjectId> {
+        match destination {
+            Object::Name(name) if name.len() <= MAX_NAME_BYTES => {
+                let dests = entry(doc, self.catalog, "Dests")?;
+                let value = as_dictionary(&dests)?.get(name).ok()?;
+                page_of(&*doc.follow(value)?)
+            }
+            Object::String(name, _) if name.len() <= MAX_NAME_BYTES => {
+                let catalog = self.catalog;
+                let tree = self.tree.get_or_insert_with(|| name_tree(doc, catalog));
+                match tree.get(name)? {
+                    Named::Page(page) => Some(*page),
+                    Named::Indirect(id) => page_of(&*doc.follow(&Object::Reference(*id))?),
+                }
+            }
+            other => page_of(other),
+        }
+    }
+}
+
+/// カタログの `/Names` にある行き先の木の、名前と行き先。
+fn name_tree<'c, O: Objects + 'c>(doc: &mut O, catalog: &'c Dictionary) -> HashMap<Vec<u8>, Named> {
+    struct Tree {
+        names: HashMap<Vec<u8>, Named>,
+        /// 訪れた節。2 度目は入らない。
+        seen: HashSet<ObjectId>,
+        nodes: usize,
+    }
+    fn walk<O: Objects>(doc: &mut O, node: &Object, depth: usize, tree: &mut Tree) {
+        tree.nodes += 1;
+        if depth > MAX_NAME_TREE_DEPTH
+            || tree.nodes > MAX_NAME_TREE_NODES
+            || crate::cancel::check().is_err()
+        {
+            return;
+        }
+        if let Object::Reference(id) = node {
+            if !tree.seen.insert(*id) {
+                return;
+            }
+        }
+        let Some(held) = doc.follow(node) else {
+            return;
+        };
+        let Some(node) = as_dictionary(&held) else {
+            return;
+        };
+        if let Some(names) = entry(doc, node, "Names") {
+            for pair in names
+                .as_array()
+                .map_or(&[][..], Vec::as_slice)
+                .as_chunks::<2>()
+                .0
+                .iter()
+            {
+                if tree.names.len() >= MAX_DESTINATION_NAMES {
+                    break;
+                }
+                let Ok(name) = pair[0].as_str() else {
+                    continue;
+                };
+                if name.len() > MAX_NAME_BYTES || tree.names.contains_key(name) {
+                    continue;
+                }
+                let target = match &pair[1] {
+                    Object::Reference(id) => Named::Indirect(*id),
+                    value => match page_of(value) {
+                        Some(page) => Named::Page(page),
+                        None => continue,
+                    },
+                };
+                tree.names.insert(name.to_vec(), target);
+            }
+        }
+        if let Some(kids) = entry(doc, node, "Kids") {
+            for kid in kids.as_array().map_or(&[][..], Vec::as_slice) {
+                walk(doc, kid, depth + 1, tree);
+            }
+        }
+    }
+    let mut tree = Tree {
+        names: HashMap::new(),
+        seen: HashSet::new(),
+        nodes: 0,
+    };
+    if let Some(names) = entry(doc, catalog, "Names") {
+        if let Some(root) = as_dictionary(&names).and_then(|d| d.get(b"Dests").ok()) {
+            walk(doc, root, 0, &mut tree);
+        }
+    }
+    tree.names
+}
+
 /// ページの番号から作る、章の名前。
 pub(crate) fn page_href(index: usize) -> String {
     format!("page{:04}.xhtml", index + 1)
 }
 
 /// Outline (bookmarks) as TOC entries pointing at pages.
-pub(crate) fn outline_toc(
-    doc: &mut impl Objects,
-    catalog: &Dictionary,
+pub(crate) fn outline_toc<'c, O: Objects + 'c>(
+    doc: &mut O,
+    catalog: &'c Dictionary,
     page_index: &HashMap<ObjectId, usize>,
 ) -> Vec<TocEntry> {
-    let mut toc = Vec::new();
     let first = entry(doc, catalog, "Outlines")
         .and_then(|o| as_dictionary(&o)?.get(b"First").ok().cloned());
     /// 目次をたどる間の状態。題の無い項目や、`First`・`Next` が自分や祖先を指す
     /// 循環でも、訪れた項目の数と間接参照の重複で必ず止める。
-    struct Walk {
+    struct Walk<'c, 'p> {
         /// 訪れた項目（間接参照）の番号。2 度目は入らない。
         seen: HashSet<ObjectId>,
         /// 題の有無によらない、訪れた項目の総数。
         visits: usize,
+        destinations: Destinations<'c>,
+        page_index: &'p HashMap<ObjectId, usize>,
+        toc: Vec<TocEntry>,
     }
-    fn walk(
-        doc: &mut impl Objects,
+    fn walk<'c, O: Objects + 'c>(
+        doc: &mut O,
         first: Option<Object>,
         level: usize,
-        page_index: &HashMap<ObjectId, usize>,
-        toc: &mut Vec<TocEntry>,
         depth: usize,
-        state: &mut Walk,
+        state: &mut Walk<'c, '_>,
     ) {
-        if depth > 32 || toc.len() >= MAX_OUTLINE_ITEMS {
+        if depth > 32 || state.toc.len() >= MAX_OUTLINE_ITEMS {
             return;
         }
         let mut current = first;
@@ -2888,21 +3016,16 @@ pub(crate) fn outline_toc(
                 }
                 _ => String::new(),
             };
-            // 行き先の配列の初めの要素が、ページの番号。
-            let page_of = |destination: &Object| match destination {
-                Object::Array(items) => items.first().and_then(|item| item.as_reference().ok()),
-                _ => None,
-            };
             let dest_page = entry(doc, item, "Dest")
-                .and_then(|o| page_of(&o))
+                .and_then(|o| state.destinations.page(doc, &o))
                 .or_else(|| {
                     let action = entry(doc, item, "A")?;
                     let destination = entry(doc, as_dictionary(&action)?, "D")?;
-                    page_of(&destination)
+                    state.destinations.page(doc, &destination)
                 });
-            let chapter_index = dest_page.and_then(|id| page_index.get(&id).copied());
+            let chapter_index = dest_page.and_then(|id| state.page_index.get(&id).copied());
             if !label.is_empty() {
-                toc.push(TocEntry {
+                state.toc.push(TocEntry {
                     label,
                     href: chapter_index.map(page_href).unwrap_or_default(),
                     fragment: None,
@@ -2914,7 +3037,7 @@ pub(crate) fn outline_toc(
             }
             if let Ok(first) = item.get(b"First") {
                 let first = Some(first.clone());
-                walk(doc, first, level + 1, page_index, toc, depth + 1, state);
+                walk(doc, first, level + 1, depth + 1, state);
             }
             current = item.get(b"Next").ok().cloned();
         }
@@ -2922,9 +3045,15 @@ pub(crate) fn outline_toc(
     let mut state = Walk {
         seen: HashSet::new(),
         visits: 0,
+        destinations: Destinations {
+            catalog,
+            tree: None,
+        },
+        page_index,
+        toc: Vec::new(),
     };
-    walk(doc, first, 0, page_index, &mut toc, 0, &mut state);
-    toc
+    walk(doc, first, 0, 0, &mut state);
+    state.toc
 }
 
 /// What keeps an encrypted PDF shut.

@@ -542,6 +542,27 @@ mod mobi {
         assert_eq!(facts, book.info());
     }
 
+    /// どの確認の所で取り消しても、取り消しの誤りになる。
+    #[test]
+    fn cancelling_while_kf8_is_read_in_part_is_an_error() {
+        let bytes = KF8[0].1;
+        let read = |at: usize| {
+            let token = crate::CancelToken::new();
+            let options = crate::OpenOptions::default()
+                .with_navigation(true)
+                .with_cancel_token(token);
+            crate::cancel::tests::cancelling_at(at, || {
+                options.open_info_reader(std::io::Cursor::new(&bytes), crate::Format::Mobi)
+            })
+        };
+        let (whole, looks) = read(usize::MAX);
+        assert!(whole.unwrap().navigation().is_some());
+        for at in 1..=looks {
+            let error = read(at).0.expect_err("cancelled");
+            assert_eq!(error.kind(), crate::ErrorKind::Cancelled, "at look {at}");
+        }
+    }
+
     /// 壊した本でも panic せず、開けるならその目次と同じものを返す。
     #[test]
     fn damaged_kf8_contents_are_those_of_the_opened_book_or_none() {
