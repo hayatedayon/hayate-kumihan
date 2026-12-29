@@ -118,22 +118,83 @@ const HEAD_BYTES: u64 = 512;
 const SVG_HEAD_BYTES: u64 = 64 * 1024;
 
 #[cfg(feature = "epub")]
-/// 項目 `name` の頭が [`looks_plain`] か。読めなければ `None`。
-pub(crate) fn plain_head<R: Read + Seek>(
-    zip: &mut zip::ZipArchive<R>,
-    name: &str,
-    kind: Held,
-) -> Option<bool> {
-    let mut entry = zip.by_name(name).ok()?;
-    let mut head = Vec::new();
-    (&mut entry).take(HEAD_BYTES).read_to_end(&mut head).ok()?;
-    if matches!(kind, Held::Image) && after_blank(&head).starts_with(b"<") {
-        (&mut entry)
-            .take(SVG_HEAD_BYTES - HEAD_BYTES)
-            .read_to_end(&mut head)
-            .ok()?;
+/// 1 冊で頭を見るために展開するバイト数の合計。一覧表の項目の上限（10,000）の全部を
+/// 512 バイトずつ見ても 5,000 KiB で、収まる。
+const HEADS_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 暗号の一覧に載る項目の頭を見る。同じ項目は 1 度だけ読み、合計の上限を超えた後は、
+/// 平文でないと答える。
+#[cfg(feature = "epub")]
+pub(crate) struct Heads {
+    left: u64,
+    seen: HashMap<(Box<str>, Held), Option<bool>>,
+}
+
+#[cfg(feature = "epub")]
+impl Heads {
+    pub(crate) fn new() -> Self {
+        Self::within(HEADS_BYTES)
     }
-    Some(looks_plain(&head, kind))
+
+    pub(super) fn within(left: u64) -> Self {
+        Self {
+            left,
+            seen: HashMap::new(),
+        }
+    }
+
+    /// 項目 `name` の頭が [`looks_plain`] か。読めなければ `None`。
+    pub(crate) fn plain<R: Read + Seek>(
+        &mut self,
+        zip: &mut zip::ZipArchive<R>,
+        name: &str,
+        kind: Held,
+    ) -> Option<bool> {
+        let key = (Box::from(name), kind);
+        if let Some(&answer) = self.seen.get(&key) {
+            return answer;
+        }
+        let answer = self.read(zip, name, kind);
+        self.seen.insert(key, answer);
+        answer
+    }
+
+    fn read<R: Read + Seek>(
+        &mut self,
+        zip: &mut zip::ZipArchive<R>,
+        name: &str,
+        kind: Held,
+    ) -> Option<bool> {
+        if self.left == 0 {
+            return Some(false);
+        }
+        let mut entry = zip.by_name(name).ok()?;
+        let cap = match kind {
+            Held::Image => SVG_HEAD_BYTES,
+            Held::Font | Held::Document => HEAD_BYTES,
+        };
+        let mut head = Vec::new();
+        let mut step = HEAD_BYTES;
+        loop {
+            let before = head.len() as u64;
+            let take = step.min(self.left).min(cap - before);
+            let read = (&mut entry).take(take).read_to_end(&mut head);
+            let got = head.len() as u64 - before;
+            self.left -= got;
+            read.ok()?;
+            // 画像の先は、SVG の根の要素がまだ入っていないときだけ読む。
+            let more = take > 0
+                && got == take
+                && matches!(kind, Held::Image)
+                && after_blank(&head).starts_with(b"<")
+                && !crate::image::has_root_name(&head);
+            if !more {
+                break;
+            }
+            step = head.len() as u64;
+        }
+        Some(looks_plain(&head, kind))
+    }
 }
 
 /// 元の上の読み手。位置は読み手ごとに持つ。

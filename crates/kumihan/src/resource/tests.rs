@@ -591,19 +591,115 @@ fn a_listed_but_plain_chapter_and_cover_are_not_protected() {
 #[cfg(feature = "web")]
 #[test]
 fn a_web_publication_does_not_give_an_encrypted_picture() {
-    let manifest = br#"{"metadata":{"title":"t"},"readingOrder":[{"href":"c.html","type":"text/html"},{"href":"s.png","type":"image/png","properties":{"encrypted":{}}}],"resources":[{"href":"p.png","type":"image/png","properties":{"encrypted":{}}},{"href":"q.png","type":"image/png","rel":"cover","properties":{"encrypted":{}}}]}"#;
+    let manifest = br#"{"metadata":{"title":"t"},"readingOrder":[{"href":"c.html","type":"text/html"},{"href":"s.png","type":"image/png","properties":{"encrypted":{}}}],"resources":[{"href":"p.png","type":"image/png","properties":{"encrypted":{}}},{"href":"q.jpg","rel":"cover","properties":{"encrypted":{}}}]}"#;
     let bytes = zip_of(&[
         ("manifest.json", manifest, true),
         ("c.html", b"<html><body><p>text</p></body></html>", true),
         ("s.png", b"\x13\x37sealed", true),
         ("p.png", b"\x89PNG\r\n\x1a\nrest", true),
-        ("q.png", b"\x13\x37sealed", true),
+        ("q.jpg", b"\x13\x37sealed", true),
     ]);
-    let book = open_reader(Cursor::new(bytes), Format::Webpub).unwrap();
+    let file = File::new("sealed.webpub", &bytes);
+    let book = open(&file.0).unwrap();
     assert_eq!(book.chapters().count(), 2);
     assert!(book.image("p.png").is_some());
-    for name in ["s.png", "q.png"] {
+    assert_eq!(
+        *whole(&book, "p.png").unwrap(),
+        b"\x89PNG\r\n\x1a\nrest"[..]
+    );
+    for name in ["s.png", "q.jpg"] {
         assert_eq!(book.image(name), None, "{name}");
+        assert_eq!(
+            whole(&book, name).unwrap_err().kind(),
+            ErrorKind::Unsupported,
+            "{name}"
+        );
     }
-    assert!(book.info().cover().unwrap().encrypted);
+    let info = book.info();
+    let cover = info.cover().unwrap();
+    assert!(cover.encrypted);
+    assert_eq!(cover.media_type, "image/jpeg");
+}
+
+/// 開く道と書誌の道の、保護の答え。
+fn protections(bytes: &[u8]) -> [crate::Protection; 2] {
+    let book = open_bytes(bytes, Format::Epub).unwrap();
+    let read = crate::open_info_reader(Cursor::new(bytes), Format::Epub).unwrap();
+    [book.info().protection(), read.protection()]
+}
+
+#[test]
+fn each_listed_chapter_is_judged_by_its_start() {
+    let opf = r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>t</dc:title></metadata><manifest><item id="a" href="a.xhtml" media-type="application/xhtml+xml"/><item id="b" href="b.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>"#;
+    let encryption = listed(&["a.xhtml", "b.xhtml"]);
+    let plain: &[u8] = b"<html><body><p>text</p></body></html>";
+    let utf16: Vec<u8> = [0xff, 0xfe]
+        .into_iter()
+        .chain("<html/>".encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    use crate::Protection::{Drm, Unprotected};
+    for (second, expected) in [
+        (Some(plain), Unprotected),
+        (Some(&b"\xef\xbb\xbf \r\n<html/>"[..]), Unprotected),
+        (
+            Some(&b"<h:html xmlns:h=\"http://www.w3.org/1999/xhtml\"/>"[..]),
+            Unprotected,
+        ),
+        (Some(&utf16[..]), Unprotected),
+        (Some(&b"\xff\xfe\x13\x37sealed"[..]), Drm),
+        (Some(&b"\x13\x37sealed"[..]), Drm),
+        // 一覧に載っていて、zip に無い。
+        (None, Drm),
+    ] {
+        let mut entries: Vec<(&str, &[u8], bool)> = vec![
+            ("META-INF/container.xml", CONTAINER.as_bytes(), true),
+            ("META-INF/encryption.xml", encryption.as_bytes(), true),
+            ("p.opf", opf.as_bytes(), true),
+            ("a.xhtml", plain, true),
+        ];
+        entries.extend(second.map(|bytes| ("b.xhtml", bytes, true)));
+        assert_eq!(protections(&zip_of(&entries)), [expected; 2], "{second:?}");
+    }
+}
+
+#[test]
+fn a_plain_cover_that_is_not_held_is_not_called_encrypted() {
+    let opf = r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>t</dc:title></metadata><manifest><item id="p" href="p.png" media-type="image/png" properties="cover-image"/><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#;
+    let encryption = listed(&["p.png"]);
+    let mut bytes = zip_of(&[
+        ("META-INF/container.xml", CONTAINER.as_bytes(), true),
+        ("META-INF/encryption.xml", encryption.as_bytes(), true),
+        ("p.opf", opf.as_bytes(), true),
+        ("c.xhtml", b"<html><body><p>text</p></body></html>", true),
+        ("p.png", b"\x89PNG\r\n\x1a\nrest", true),
+    ]);
+    declare(&mut bytes, "p.png", 0x7000_0000);
+    let book = open_bytes(&bytes, Format::Epub).unwrap();
+    let read = crate::open_info_reader(Cursor::new(&bytes), Format::Epub).unwrap();
+    assert_eq!(book.image("p.png"), None);
+    for info in [book.info(), read] {
+        assert!(!info.cover().unwrap().encrypted);
+    }
+}
+
+#[test]
+fn looking_at_listed_items_has_a_limit() {
+    use super::{Heads, Held};
+    let svg = format!("<!--{}--><svg/>{}", "x".repeat(2000), " ".repeat(60_000));
+    let bytes = zip_of(&[
+        ("s.svg", svg.as_bytes(), true),
+        ("a", b"<html></html>", false),
+        ("b", b"<html></html>", false),
+        ("c", b"<html></html>", false),
+    ]);
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    // SVG は、根の要素の名前が入った所で読むのをやめる。
+    let mut heads = Heads::within(2048 + 16);
+    assert_eq!(heads.plain(&mut zip, "s.svg", Held::Image), Some(true));
+    assert_eq!(heads.plain(&mut zip, "a", Held::Document), Some(true));
+    // 同じ項目は、覚えた答えを返す。
+    assert_eq!(heads.plain(&mut zip, "a", Held::Document), Some(true));
+    // 残りの 3 バイトでは分からず、その後は何も読まない。
+    assert_eq!(heads.plain(&mut zip, "b", Held::Document), Some(false));
+    assert_eq!(heads.plain(&mut zip, "c", Held::Document), Some(false));
 }

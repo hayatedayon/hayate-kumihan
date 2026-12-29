@@ -6,13 +6,16 @@ use std::io::{Read, Seek};
 use super::{attach, read_cover, BookInfo, BookNavigation, ChapterInfo, Limits};
 use crate::book::{BookWarningKind, Cover, OpenOptions, Result, Warnings};
 use crate::book::{Error, MAX_CHAPTERS, MAX_ZIP_ENTRIES};
-use crate::epub::{encrypted_paths, fill_identifier, load_toc, protection_of, resolve_guide};
+use crate::epub::{
+    cover_is_sealed, encrypted_paths, fill_identifier, is_listed_image, load_toc, protection_of,
+    resolve_guide,
+};
 use crate::formats::Format;
 use crate::package::{
-    cover_effective_item, effective_item, locate_package, parse_package, spine_chapter_entries,
-    LocatedPackage, Package,
+    cover_effective_item, locate_package, parse_package, spine_chapter_entries, LocatedPackage,
+    Package,
 };
-use crate::resource::{plain_head, Held};
+use crate::resource::Heads;
 use crate::Protection;
 use crate::WritingMode;
 
@@ -67,13 +70,22 @@ pub(super) fn read<R: Read + Seek>(
     let encrypted = crate::book::read_xml_entry(&mut zip, "META-INF/encryption.xml")
         .map(|xml| encrypted_paths(&xml, &opf_path))
         .unwrap_or_default();
+    let mut heads = Heads::new();
     let protection = protection_of(
         &encrypted,
         &opf_path,
         &manifest,
         spine.iter().map(|(idref, ..)| idref.as_str()),
         fixed_layout,
-        |name, kind| plain_head(&mut zip, name, kind) != Some(true),
+        |name, kind| heads.plain(&mut zip, name, kind) != Some(true),
+    )?;
+    let cover_sealed = cover_is_sealed(
+        &mut heads,
+        &mut zip,
+        &encrypted,
+        &opf_path,
+        &manifest,
+        cover_id.as_deref(),
     );
     drop(spine);
 
@@ -90,18 +102,11 @@ pub(super) fn read<R: Read + Seek>(
             warnings.push(BookWarningKind::ResourceMissing, Some(&cover.href));
             return None;
         }
-        let listed = encrypted.contains(&cover.href);
-        // 中身を読まず、暗号の一覧にも無いなら、manifest が画像として載せているかは要らない。
-        let is_image = (limits.max_cover_bytes > 0 || listed)
-            && manifest
-                .values()
-                .map(|other| effective_item(&manifest, other))
-                .filter(|other| other.media.starts_with("image/"))
-                .any(|other| crate::book::resolve_href(&opf_path, &other.href) == cover.href);
-        // 開く道が持つ画像は、暗号でない。
-        cover.encrypted =
-            listed && !(is_image && plain_head(&mut zip, &cover.href, Held::Image) == Some(true));
-        if limits.max_cover_bytes > 0 && is_image && !cover.encrypted {
+        cover.encrypted = cover_sealed;
+        if limits.max_cover_bytes > 0
+            && !cover.encrypted
+            && is_listed_image(&opf_path, &manifest, &cover.href)
+        {
             if let Some(bytes) = read_cover(&mut zip, &cover.href, limits) {
                 attach(&mut cover, bytes);
             }

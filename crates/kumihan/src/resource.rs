@@ -16,7 +16,7 @@ use crate::{Error, ErrorKind, Result};
 #[cfg(any(feature = "epub", feature = "web"))]
 mod source;
 #[cfg(feature = "epub")]
-pub(crate) use source::plain_head;
+pub(crate) use source::Heads;
 #[cfg(any(feature = "epub", feature = "web"))]
 pub(crate) use source::{keep_path, keep_reader, Source, Stamp};
 
@@ -41,7 +41,7 @@ mod no_source {
 pub(crate) use no_source::{keep_path, keep_reader, Source, Stamp};
 
 /// 暗号の一覧に載る項目の、中身の種類。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(not(feature = "epub"), allow(dead_code))]
 pub(crate) enum Held {
     Image,
@@ -61,7 +61,13 @@ fn after_blank(head: &[u8]) -> &[u8] {
 /// `head` が、暗号化していない `kind` の印で始まるか。SVG は根の要素が入る所まで要る。
 #[cfg_attr(not(any(feature = "epub", feature = "web")), allow(dead_code))]
 pub(crate) fn looks_plain(head: &[u8], kind: Held) -> bool {
-    let utf16 = head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]);
+    // UTF-16 の文書は、BOM の次が `<` か空白。BOM の 2 バイトだけでは、たまたま合う。
+    let utf16 = match head {
+        [0xFF, 0xFE, first, 0, ..] | [0xFE, 0xFF, 0, first, ..] => {
+            matches!(first, b'<' | b' ' | b'\t' | b'\r' | b'\n')
+        }
+        _ => false,
+    };
     match kind {
         Held::Font => [
             &[0x00, 0x01, 0x00, 0x00][..],
@@ -90,10 +96,21 @@ pub(crate) fn looks_plain(head: &[u8], kind: Held) -> bool {
                 text.get(..mark.len())
                     .is_some_and(|found| found.eq_ignore_ascii_case(mark))
             };
+            // 根の要素の名前は、接頭辞を除いて比べる。
+            let root = || {
+                let name = text
+                    .strip_prefix(b"<")?
+                    .split(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+                    .next()?;
+                name.rsplit(|&b| b == b':').next()
+            };
             utf16
-                || [&b"<?xml"[..], b"<!doctype", b"<!--", b"<html", b"<svg"]
+                || [&b"<?xml"[..], b"<!doctype", b"<!--"]
                     .iter()
                     .any(|mark| starts(mark))
+                || root().is_some_and(|name| {
+                    name.eq_ignore_ascii_case(b"html") || name.eq_ignore_ascii_case(b"svg")
+                })
         }
     }
 }

@@ -45,9 +45,26 @@ pub(crate) fn guess_image_media_type(href: &str, bytes: &[u8]) -> String {
     }
 }
 
-/// XML の最初の要素が `svg`（接頭辞つきも）か。宣言・処理命令・注釈・DOCTYPE は、
-/// どれだけ長くても飛ばす。手間は入力の長さに比例する。
+/// XML の最初の要素が `svg`（接頭辞つきも）か。
 pub(crate) fn root_is_svg(bytes: &[u8]) -> bool {
+    root_tag(bytes).is_some_and(|tag| tag_name(tag).rsplit(|&b| b == b':').next() == Some(b"svg"))
+}
+
+/// XML の最初の要素の名前が、終わりまで `bytes` に入っているか。
+#[cfg_attr(not(feature = "epub"), allow(dead_code))]
+pub(crate) fn has_root_name(bytes: &[u8]) -> bool {
+    root_tag(bytes).is_some_and(|tag| tag_name(tag).len() < tag.len())
+}
+
+fn tag_name(tag: &[u8]) -> &[u8] {
+    tag.split(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+        .next()
+        .unwrap_or_default()
+}
+
+/// XML の最初の要素の `<` より後ろ。宣言・処理命令・注釈・DOCTYPE は、どれだけ長くても
+/// 飛ばす。手間は入力の長さに比例する。
+fn root_tag(bytes: &[u8]) -> Option<&[u8]> {
     let mut rest = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     loop {
         rest = rest.trim_ascii_start();
@@ -60,19 +77,9 @@ pub(crate) fn root_is_svg(bytes: &[u8]) -> bool {
         } else {
             break;
         };
-        match skipped {
-            Some(next) => rest = next,
-            None => return false,
-        }
+        rest = skipped?;
     }
-    let Some(tag) = rest.strip_prefix(b"<") else {
-        return false;
-    };
-    let name = tag
-        .split(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
-        .next()
-        .unwrap_or_default();
-    name.rsplit(|&b| b == b':').next() == Some(b"svg")
+    rest.strip_prefix(b"<")
 }
 
 /// `end` の後ろ。

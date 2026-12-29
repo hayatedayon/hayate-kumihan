@@ -8,7 +8,7 @@ use crate::book::prepare::{self, scan_epub_types, SheetRead};
 use crate::book::{resolve_toc, BookParts, ChapterMarks, ChapterPart, PICTURE_CHAPTERS_SINCE};
 use crate::data_url::sha1;
 use crate::formats::{is_picture_media, picture_xhtml};
-use crate::resource::{plain_head, Held};
+use crate::resource::{Heads, Held};
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::path::Path;
@@ -429,6 +429,26 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         .map(|xml| parse_encryption(xml, &opf_path))
         .unwrap_or_default();
 
+    // 保護と表紙の印は、資源を読む前に決める。書誌だけ読む道と同じ順で頭を見るので、
+    // 見る量が上限に着いても答えが割れない。
+    let mut heads = Heads::new();
+    let protection = protection_of(
+        &encrypted,
+        &opf_path,
+        &manifest,
+        spine.iter().map(|(idref, ..)| idref.as_str()),
+        fixed_layout,
+        |name, kind| heads.plain(&mut zip, name, kind) != Some(true),
+    )?;
+    let cover_sealed = cover_is_sealed(
+        &mut heads,
+        &mut zip,
+        &encrypted,
+        &opf_path,
+        &manifest,
+        cover_id.as_deref(),
+    );
+
     let mut warnings = Warnings::default();
 
     // Collect CSS text; scan it for writing-mode. manifest に書かれた順に
@@ -464,7 +484,9 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
                 continue;
             }
             // 暗号のままのバイト列は持たない。一覧に載っていても中身が字体なら持つ。
-            if encrypted.contains(&full) && plain_head(&mut zip, &full, Held::Font) == Some(false) {
+            crate::cancel::check()?;
+            if encrypted.contains(&full) && heads.plain(&mut zip, &full, Held::Font) == Some(false)
+            {
                 warnings.push(BookWarningKind::ResourceUnsupported, Some(&full));
                 continue;
             }
@@ -533,7 +555,8 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
             if images.contains_key(&full) {
                 continue;
             }
-            if encrypted.contains(&full) && plain_head(&mut zip, &full, Held::Image) == Some(false)
+            crate::cancel::check()?;
+            if encrypted.contains(&full) && heads.plain(&mut zip, &full, Held::Image) == Some(false)
             {
                 warnings.push(BookWarningKind::ResourceUnsupported, Some(&full));
                 continue;
@@ -647,8 +670,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
             warnings.push(BookWarningKind::ResourceMissing, Some(&cover.href));
             return None;
         }
-        // 一覧に載っていても、画像を持った物は暗号でない。
-        cover.encrypted = encrypted.contains(&cover.href) && !images.contains_key(&cover.href);
+        cover.encrypted = cover_sealed;
         Some(cover)
     });
 
@@ -759,14 +781,6 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
     }
 
     fill_identifier(&mut zip, &mut metadata);
-    let protection = protection_of(
-        &encrypted,
-        &opf_path,
-        &manifest,
-        spine.iter().map(|(idref, ..)| idref.as_str()),
-        fixed_layout,
-        |name, kind| plain_head(&mut zip, name, kind) != Some(true),
-    );
 
     let mut content_features: Vec<String> = manifest
         .values()
@@ -869,9 +883,9 @@ pub(crate) fn protection_of<'a>(
     spine: impl Iterator<Item = &'a str>,
     fixed_layout: bool,
     mut sealed: impl FnMut(&str, Held) -> bool,
-) -> Protection {
+) -> Result<Protection> {
     if encrypted.is_empty() {
-        return Protection::Unprotected;
+        return Ok(Protection::Unprotected);
     }
     let mut is_encrypted = |item: &ManifestItem| {
         let path = resolve(opf_path, &item.href);
@@ -882,20 +896,48 @@ pub(crate) fn protection_of<'a>(
         };
         encrypted.contains(&path) && sealed(&path, kind)
     };
-    let mut pages = spine
+    let pages = spine
         .filter_map(|idref| manifest.get(idref))
         .map(|item| effective_item(manifest, item));
-    let drm = pages.any(&mut is_encrypted)
-        || (fixed_layout
-            && manifest
-                .values()
-                .map(|item| effective_item(manifest, item))
-                .any(|item| item.media.starts_with("image/") && is_encrypted(item)));
-    if drm {
-        Protection::Drm
-    } else {
-        Protection::Unprotected
+    let pictures = manifest
+        .values()
+        .filter(|_| fixed_layout)
+        .map(|item| effective_item(manifest, item))
+        .filter(|item| item.media.starts_with("image/"));
+    for item in pages.chain(pictures) {
+        crate::cancel::check()?;
+        if is_encrypted(item) {
+            return Ok(Protection::Drm);
+        }
     }
+    Ok(Protection::Unprotected)
+}
+
+/// `href` を画像として載せる項目が、一覧表にあるか。開く道が持つ画像はこれだけ。
+pub(crate) fn is_listed_image(opf_path: &str, manifest: &Manifest, href: &str) -> bool {
+    manifest
+        .values()
+        .map(|item| effective_item(manifest, item))
+        .filter(|item| item.media.starts_with("image/"))
+        .any(|item| resolve(opf_path, &item.href) == href)
+}
+
+/// 表紙が暗号のままか。暗号の一覧に載っていて、頭が画像のものでないとき。
+pub(crate) fn cover_is_sealed<R: Read + Seek>(
+    heads: &mut Heads,
+    zip: &mut zip::ZipArchive<R>,
+    encrypted: &std::collections::HashSet<String>,
+    opf_path: &str,
+    manifest: &Manifest,
+    cover_id: Option<&str>,
+) -> bool {
+    let Some(item) = manifest.cover_item(cover_id) else {
+        return false;
+    };
+    let href = resolve(opf_path, &cover_effective_item(manifest, item).href);
+    encrypted.contains(&href)
+        && !(is_listed_image(opf_path, manifest, &href)
+            && heads.plain(zip, &href, Held::Image) == Some(true))
 }
 
 /// The archive paths that `encryption.xml` encrypts with an algorithm that is

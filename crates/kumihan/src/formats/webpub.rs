@@ -248,7 +248,12 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
                 if is_sealed(&href, &bytes) {
                     warnings.push(BookWarningKind::ResourceUnsupported, Some(&href));
                     if rels.iter().any(|r| r == "cover") && cover.is_none() {
-                        let media_type = if media.is_empty() { "image/png" } else { media };
+                        // 中身は読めないので、一覧表に無ければ名前から決める。
+                        let media_type = if media.is_empty() {
+                            crate::image::guess_image_media_type(&href, &[])
+                        } else {
+                            media.to_string()
+                        };
                         let mut sealed = crate::book::Cover::new(href.clone(), media_type);
                         sealed.encrypted = true;
                         cover = Some(sealed);
