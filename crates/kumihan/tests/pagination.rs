@@ -44,7 +44,7 @@ fn paginate_counts_the_pages_a_layout_makes() {
         let (mut session, settings) = session(threads, book(5));
         let layout = session.layout(&settings).unwrap();
         let expected: Vec<ChapterRange> = layout.pages.iter().map(|p| p.range()).collect();
-        let paginated = session.paginate(&settings, LayoutControl::new()).unwrap();
+        let paginated = session.paginate(&settings).unwrap();
         for pagination in [&paginated.pagination, &layout.pagination()] {
             assert_eq!(ranges(pagination), expected, "threads={threads}");
             assert_eq!(pagination.page_count(), expected.len());
@@ -98,7 +98,7 @@ fn a_position_has_the_page_that_the_pages_of_a_layout_give_it() {
     let (mut session, settings) = session(1, book_with_textless_pages());
     let layout = session.layout(&settings).unwrap();
     assert!(layout.pages.iter().any(|p| !p.has_text()));
-    let paginated = session.paginate(&settings, LayoutControl::new()).unwrap();
+    let paginated = session.paginate(&settings).unwrap();
     // 本文の無い章も、ページは 1 枚ある。
     assert_eq!(
         paginated.pagination.chapter_page_range(3).map(|r| r.len()),
@@ -128,10 +128,10 @@ fn a_position_has_the_page_that_the_pages_of_a_layout_give_it() {
 fn paginations_of_the_same_layout_are_equal() {
     let (mut session, mut settings) = session(1, book(3));
     let layout = session.layout(&settings).unwrap();
-    let paginated = session.paginate(&settings, LayoutControl::new()).unwrap();
+    let paginated = session.paginate(&settings).unwrap();
     assert_eq!(paginated.pagination, layout.pagination());
     settings.font_size *= 1.5;
-    let larger = session.paginate(&settings, LayoutControl::new()).unwrap();
+    let larger = session.paginate(&settings).unwrap();
     assert_ne!(larger.pagination, paginated.pagination);
 }
 
@@ -154,7 +154,7 @@ fn paginate_reports_progress_and_can_be_cancelled() {
         let (mut session, settings) = session(threads, book(5));
         let mut reports = Vec::new();
         let control = LayoutControl::new().on_progress(|p| reports.push((p.done, p.total)));
-        session.paginate(&settings, control).unwrap();
+        session.paginate_with(&settings, control).unwrap();
         assert_eq!(
             reports,
             [(1, 4), (2, 4), (3, 4), (4, 4)],
@@ -166,7 +166,7 @@ fn paginate_reports_progress_and_can_be_cancelled() {
         let control = LayoutControl::new()
             .cancel_token(&token)
             .on_progress(move |_| stop.cancel());
-        let error = session.paginate(&settings, control).unwrap_err();
+        let error = session.paginate_with(&settings, control).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Cancelled, "threads={threads}");
     }
 }
@@ -174,9 +174,7 @@ fn paginate_reports_progress_and_can_be_cancelled() {
 #[test]
 fn paginate_fails_where_layout_fails() {
     let (mut session, settings) = session(1, BookBuilder::new().build().unwrap());
-    let error = session
-        .paginate(&settings, LayoutControl::new())
-        .unwrap_err();
+    let error = session.paginate(&settings).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
 }
 

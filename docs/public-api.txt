@@ -160,8 +160,7 @@ Book | struct | {  ..private }
     .warnings:fn(self: &Self) -> &[BookWarning]
     .info:fn(self: &Self) -> BookInfo
     .text_in:fn<impl Into<BookRange>>(self: &Self, range: impl Into) -> Result<String>
-    .position_at_fraction:fn(self: &Self, fraction: f32) -> Result<FractionPosition>
-    .position_at_fraction_with:fn(self: &Self, fraction: f32, non_linear: NonLinear) -> Result<FractionPosition>
+    .position_at_fraction:fn(self: &Self, fraction: f32, non_linear: NonLinear) -> Result<FractionPosition>
     .image_info:fn(self: &Self, href: &str) -> Option<ImageInfo>
     .image_infos:fn(self: &Self) -> Vec<ImageInfo>
     .cover_bytes:fn(self: &Self) -> Option<Arc<[u8]>>
@@ -320,7 +319,8 @@ BookSession | struct | {  ..private }
     .word_range_at:fn(self: &mut Self, position: BookPosition, settings: &LayoutSettings) -> Result<Option<ChapterRange>>
     .accessibility_tree:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, options: &A11yOptions) -> Result<A11yTree>
     .layout_with:fn(self: &mut Self, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Layout>
-    .paginate:fn(self: &mut Self, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Paginated>
+    .paginate:fn(self: &mut Self, settings: &LayoutSettings) -> Result<Paginated>
+    .paginate_with:fn(self: &mut Self, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Paginated>
     .layout_chapter:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings) -> Result<Layout>
     .layout_chapter_with:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Layout>
     .fixed_layout_spread_page_typeset:fn(self: &mut Self, spread: &FixedSpread, viewport_width: f32, viewport_height: f32, settings: &LayoutSettings) -> Result<PageLayout>
@@ -1423,8 +1423,7 @@ book::Book | struct | {  ..private }
     .warnings:fn(self: &Self) -> &[BookWarning]
     .info:fn(self: &Self) -> BookInfo
     .text_in:fn<impl Into<BookRange>>(self: &Self, range: impl Into) -> Result<String>
-    .position_at_fraction:fn(self: &Self, fraction: f32) -> Result<FractionPosition>
-    .position_at_fraction_with:fn(self: &Self, fraction: f32, non_linear: NonLinear) -> Result<FractionPosition>
+    .position_at_fraction:fn(self: &Self, fraction: f32, non_linear: NonLinear) -> Result<FractionPosition>
     .image_info:fn(self: &Self, href: &str) -> Option<ImageInfo>
     .image_infos:fn(self: &Self) -> Vec<ImageInfo>
     .cover_bytes:fn(self: &Self) -> Option<Arc<[u8]>>

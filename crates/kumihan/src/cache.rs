@@ -664,7 +664,7 @@ impl PaginationCache {
     /// # fn example(engine: Engine, book: hayate_kumihan::Book) -> hayate_kumihan::Result<()> {
     /// let settings = LayoutSettings::default();
     /// let mut session = engine.session(&book)?;
-    /// let paginated = session.paginate(&settings, LayoutControl::new())?;
+    /// let paginated = session.paginate(&settings)?;
     /// let cache = PaginationCache::from_pagination(&paginated.pagination)?;
     /// cache.check(&book, &settings, session.layout_environment_key())?;
     /// # Ok(())

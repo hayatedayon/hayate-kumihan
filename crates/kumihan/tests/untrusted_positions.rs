@@ -32,7 +32,7 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
         2.0,
     ];
     for x in numbers {
-        let _ = book.position_at_fraction(x);
+        let _ = book.position_at_fraction(x, NonLinear::OutOfFlow);
         for y in numbers {
             for page in &pages {
                 let _ = page.position_at_point(x, y);

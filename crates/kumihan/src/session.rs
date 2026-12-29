@@ -1345,13 +1345,19 @@ impl BookSession {
     /// [`BookSession::layout`], and they are typeset in the same way, so the
     /// ranges are the [`Page::range`](crate::Page::range) of the pages that
     /// `layout` gives for the same settings, and the warnings are the same. The
-    /// errors and the use of `control` are those of
-    /// [`BookSession::layout_with`].
+    /// errors are those of [`BookSession::layout`].
     ///
     /// The pages of a chapter are dropped as soon as the chapter is typeset, so
     /// the pages of the whole book are never in memory at once: the peak is set by
     /// the largest chapter (one for each layout thread).
-    pub fn paginate(
+    pub fn paginate(&mut self, settings: &LayoutSettings) -> Result<Paginated> {
+        self.paginate_with(settings, LayoutControl::new())
+    }
+
+    /// [`BookSession::paginate`] that can be cancelled and reports progress;
+    /// see [`LayoutControl`]. The use of `control` is that of
+    /// [`BookSession::layout_with`].
+    pub fn paginate_with(
         &mut self,
         settings: &LayoutSettings,
         mut control: LayoutControl<'_>,
@@ -3925,9 +3931,7 @@ mod tests {
     fn a_session_that_laid_out_no_page_does_not_keep_a_removed_user_font() {
         let (mut engine, _) = engine_with_user_font();
         let mut session = engine.session(many_chapters(1)).unwrap();
-        session
-            .paginate(&user_settings(), crate::LayoutControl::new())
-            .unwrap();
+        session.paginate(&user_settings()).unwrap();
         assert!(engine.remove_user_font(USER_FAMILY));
         assert!(engine
             .fonts
@@ -5870,15 +5874,13 @@ mod tests {
                 let ranges = layout.pages.iter().map(|p| p.range()).collect();
                 (ranges, layout.warnings)
             });
-            let counted = session
-                .paginate(&settings(), LayoutControl::new())
-                .map(|paginated| {
-                    let pagination = paginated.pagination;
-                    let ranges = (0..pagination.page_count())
-                        .filter_map(|i| pagination.page_range(i))
-                        .collect();
-                    (ranges, paginated.warnings)
-                });
+            let counted = session.paginate(&settings()).map(|paginated| {
+                let pagination = paginated.pagination;
+                let ranges = (0..pagination.page_count())
+                    .filter_map(|i| pagination.page_range(i))
+                    .collect();
+                (ranges, paginated.warnings)
+            });
             [laid_out, counted]
         }
 
@@ -5906,7 +5908,7 @@ mod tests {
                 let laid_out = session.layout(&settings()).unwrap();
                 drop(armed);
                 let armed = arm_chapter(&href, 1);
-                let counted = session.paginate(&settings(), LayoutControl::new()).unwrap();
+                let counted = session.paginate(&settings()).unwrap();
                 drop(armed);
                 assert_eq!(counted.warnings, laid_out.warnings, "once {n}");
                 assert_eq!(counted.pagination, laid_out.pagination(), "once {n}");

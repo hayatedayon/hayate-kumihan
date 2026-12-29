@@ -791,18 +791,33 @@ mod tests {
                 .unwrap()
                 .book_fraction;
             assert_eq!(
-                book.position_at_fraction(fraction).unwrap().position,
+                book.position_at_fraction(fraction, NonLinear::OutOfFlow)
+                    .unwrap()
+                    .position,
                 position
             );
         }
         for low in [0.0, -1.0, f32::NAN, f32::NEG_INFINITY] {
-            assert_eq!(book.position_at_fraction(low).unwrap().position, at(0, 0));
+            assert_eq!(
+                book.position_at_fraction(low, NonLinear::OutOfFlow)
+                    .unwrap()
+                    .position,
+                at(0, 0)
+            );
         }
         for high in [1.0, 2.0, f32::INFINITY] {
-            assert_eq!(book.position_at_fraction(high).unwrap().position, at(2, 10));
+            assert_eq!(
+                book.position_at_fraction(high, NonLinear::OutOfFlow)
+                    .unwrap()
+                    .position,
+                at(2, 10)
+            );
         }
         assert_eq!(
-            Book::default().position_at_fraction(0.5).unwrap().position,
+            Book::default()
+                .position_at_fraction(0.5, NonLinear::OutOfFlow)
+                .unwrap()
+                .position,
             at(0, 0)
         );
     }
@@ -1104,7 +1119,7 @@ mod tests {
         let before = counted();
         for step in 0..=10 {
             let at = book
-                .position_at_fraction(step as f32 / 10.0)
+                .position_at_fraction(step as f32 / 10.0, NonLinear::OutOfFlow)
                 .unwrap()
                 .position;
             book.reading_progress(at, NonLinear::OutOfFlow).unwrap();
@@ -1113,7 +1128,9 @@ mod tests {
         // 本文を差し替えた章は数え直す。
         book.chapters[1].xhtml = book.chapters[0].xhtml.clone();
         assert_eq!(
-            book.position_at_fraction(0.5).unwrap().position,
+            book.position_at_fraction(0.5, NonLinear::OutOfFlow)
+                .unwrap()
+                .position,
             BookPosition::new(1, CharOffset::new(0))
         );
         assert_eq!(counted() - before, 4);
@@ -1139,7 +1156,9 @@ mod tests {
                 .unwrap()
                 .book_fraction;
             assert_eq!(
-                book.position_at_fraction(fraction).unwrap().position,
+                book.position_at_fraction(fraction, NonLinear::OutOfFlow)
+                    .unwrap()
+                    .position,
                 at(2, 0),
                 "{end:?}"
             );
@@ -1150,7 +1169,7 @@ mod tests {
                 .unwrap()
                 .book_fraction;
             let found = book
-                .position_at_fraction_with(fraction, NonLinear::InFlow)
+                .position_at_fraction(fraction, NonLinear::InFlow)
                 .unwrap()
                 .position;
             // 章の終わりは、後に章があれば次の章の頭になる。

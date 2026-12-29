@@ -410,9 +410,7 @@ fn pages_holding_only_a_reading_keep_positions_in_order() {
         settings.margin = Some(40.0);
         let mut session = engine.session(open(&body, vertical, "")).unwrap();
         let pages = session.layout(&settings).unwrap().pages;
-        let paginated = session
-            .paginate(&settings, hayate_kumihan::LayoutControl::new())
-            .unwrap();
+        let paginated = session.paginate(&settings).unwrap();
         // 本文の字が無いページがある。
         let only_reading = pages.iter().filter(|p| {
             flat(p).iter().all(|i| match i {

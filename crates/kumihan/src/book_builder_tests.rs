@@ -1116,7 +1116,10 @@ fn every_function_that_reads_chapters_fails_on_one_that_cannot_be_read() {
             "reading_progress",
             book.reading_progress(at(2, 0), NonLinear::OutOfFlow).err(),
         ),
-        ("position_at_fraction", book.position_at_fraction(0.9).err()),
+        (
+            "position_at_fraction",
+            book.position_at_fraction(0.9, NonLinear::OutOfFlow).err(),
+        ),
         (
             "chapter_ranges",
             BookRange::new(at(0, 0), at(2, 1))
@@ -1182,7 +1185,9 @@ fn a_broken_chapter_is_left_out_of_the_counts_and_named() {
     assert_eq!((progress.chars_before, progress.total_chars), (4, 6));
     left_out(&progress.unread);
     assert_eq!(progress, progress.clone());
-    let found = book.position_at_fraction(0.5).unwrap();
+    let found = book
+        .position_at_fraction(0.5, NonLinear::OutOfFlow)
+        .unwrap();
     assert_eq!(found.position, at(2, 0));
     left_out(&found.unread);
     let stats = book.stats().unwrap();

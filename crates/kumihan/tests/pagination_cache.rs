@@ -3,7 +3,7 @@
 use hayate_kumihan::cache::{CacheError, PaginationCache, StaleReason};
 use hayate_kumihan::{
     Book, BookBuilder, BookPosition, ChapterSpec, CharOffset, Color, Engine, Error, ErrorKind,
-    LayoutControl, LayoutSettings, NonLinear, TocItem,
+    LayoutSettings, NonLinear, TocItem,
 };
 
 const SERIF: &[u8] = include_bytes!("fonts/HayateTestSerif.ttf");
@@ -55,7 +55,7 @@ fn a_cache_has_the_pages_of_the_layout_it_was_made_from() {
     let book = book();
     let mut session = engine.session(book.clone()).unwrap();
     let layout = session.layout(&settings).unwrap();
-    let paginated = session.paginate(&settings, LayoutControl::new()).unwrap();
+    let paginated = session.paginate(&settings).unwrap();
     let cache = PaginationCache::from_pagination(&layout.pagination()).unwrap();
     assert_eq!(
         cache,
@@ -262,16 +262,8 @@ fn colours_do_not_change_the_pages_or_the_key_of_the_settings() {
     assert_eq!(settings.pagination_key(), coloured.pagination_key());
     let mut session = engine.session(book()).unwrap();
     assert_eq!(
-        session
-            .paginate(&settings, LayoutControl::new())
-            .unwrap()
-            .pagination
-            .page_count(),
-        session
-            .paginate(&coloured, LayoutControl::new())
-            .unwrap()
-            .pagination
-            .page_count()
+        session.paginate(&settings).unwrap().pagination.page_count(),
+        session.paginate(&coloured).unwrap().pagination.page_count()
     );
     let plain = session.layout(&settings).unwrap();
     let painted = session.layout(&coloured).unwrap();

@@ -113,7 +113,11 @@ impl BookSession {
 impl ChapterPages {
     /// The next page. `None` when the chapter has no more.
     ///
-    /// The progress function of `control` is not called.
+    /// `control` is always taken, here and in [`skip_page`](Self::skip_page) and
+    /// [`skip_to`](Self::skip_to), because the first call typesets the whole
+    /// chapter and a caller has to be able to stop it: pass
+    /// [`LayoutControl::new`] to run to the end. The progress function of
+    /// `control` is not called.
     pub fn next_page(
         &mut self,
         session: &mut BookSession,

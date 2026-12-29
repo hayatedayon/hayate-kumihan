@@ -328,7 +328,7 @@ impl PaginationSource {
 mod tests {
     use super::*;
     use crate::cache::{CacheError, PaginationCache};
-    use crate::{Engine, LayoutControl, LayoutSettings};
+    use crate::{Engine, LayoutSettings};
 
     /// `Pagination` から作った記録は、組んだページの列から作ったものと同じ。
     #[test]
@@ -341,7 +341,7 @@ mod tests {
         let mut session = engine.session(book.clone()).unwrap();
         let settings = LayoutSettings::default();
         let layout = session.layout(&settings).unwrap();
-        let counted = session.paginate(&settings, LayoutControl::new()).unwrap();
+        let counted = session.paginate(&settings).unwrap();
         let cache = PaginationCache::from_pages(
             &book,
             &settings,

@@ -1604,9 +1604,7 @@ impl Book {
     /// The position at a fraction of the book's characters, for a progress
     /// bar that the reader drags: the reverse of
     /// [`ReadingProgress::book_fraction`](crate::reading::ReadingProgress::book_fraction)
-    /// from [`Book::reading_progress`]. The
-    /// chapters outside the reading flow (`linear="no"`) are not counted; see
-    /// [`Book::position_at_fraction_with`].
+    /// from [`Book::reading_progress`].
     ///
     /// A fraction of 0 or less, or NaN, gives the start of the book, and 1 or
     /// more gives its end. Where one chapter ends and the next begins, the
@@ -1620,15 +1618,8 @@ impl Book {
     /// the text of a chapter is edited, make the book again: an edit that
     /// keeps the length in place is not noticed.
     ///
-    /// # Errors
-    ///
-    /// As [`Book::position_at_fraction_with`].
-    pub fn position_at_fraction(&self, fraction: f32) -> Result<FractionPosition> {
-        self.position_at_fraction_with(fraction, NonLinear::OutOfFlow)
-    }
-
-    /// [`Book::position_at_fraction`] with a choice of how `linear="no"`
-    /// chapters are counted: the reverse of
+    /// `non_linear` says how `linear="no"` chapters are counted: this is the
+    /// reverse of
     /// [`Book::reading_progress`] with
     /// the same `non_linear`. A position in a chapter that is not counted
     /// comes back as the start of the next one that is.
@@ -1640,7 +1631,7 @@ impl Book {
     /// [`Error::chapter_index`](crate::Error::chapter_index) says which. A
     /// chapter that is broken counts as empty and is listed in
     /// [`FractionPosition::unread`].
-    pub fn position_at_fraction_with(
+    pub fn position_at_fraction(
         &self,
         fraction: f32,
         non_linear: NonLinear,

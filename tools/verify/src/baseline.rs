@@ -443,9 +443,7 @@ mod tests {
         for case in cases() {
             let (mut session, settings) = open_case(&case).expect(&case.name);
             let layout = session.layout(&settings).expect(&case.name);
-            let paginated = session
-                .paginate(&settings, LayoutControl::new())
-                .expect(&case.name);
+            let paginated = session.paginate(&settings).expect(&case.name);
             let pagination = &paginated.pagination;
             let counted: Vec<_> = (0..pagination.page_count())
                 .map(|i| pagination.page_range(i).expect("範囲内"))

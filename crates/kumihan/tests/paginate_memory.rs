@@ -4,7 +4,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hayate_kumihan::{BookBuilder, Engine, LayoutControl, LayoutSettings};
+use hayate_kumihan::{BookBuilder, Engine, LayoutSettings};
 
 // No `unsafe` was added to the library itself: the `unsafe impl` below is a
 // test-only allocator that counts allocated bytes, and a test binary is not
@@ -93,8 +93,7 @@ fn paginate_keeps_less_in_memory_than_a_layout() {
         let (layout, whole) = peak_growth(|| session.layout(&settings).unwrap());
         let pages = layout.pages.len();
         drop(layout);
-        let (paginated, counted) =
-            peak_growth(|| session.paginate(&settings, LayoutControl::new()).unwrap());
+        let (paginated, counted) = peak_growth(|| session.paginate(&settings).unwrap());
         assert_eq!(paginated.pagination.page_count(), pages);
         println!("threads={threads} pages={pages} layout={whole} paginate={counted}");
         assert!(
