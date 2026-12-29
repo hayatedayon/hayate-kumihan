@@ -2740,3 +2740,30 @@ fn a_tall_row_of_a_fixed_layout_book_is_not_split() {
     assert!(!glyphs[0].is_empty());
     assert!(glyphs[0].iter().all(|g| (0..400).contains(&g.2)));
 }
+
+#[test]
+fn a_chapter_past_the_limit_of_nodes_is_told() {
+    let tags = "<i></i>".repeat(crate::html::MAX_CHAPTER_NODES / 2 + 1);
+    let book = BookParts {
+        chapters: vec![ChapterPart {
+            href: "c.xhtml".to_string(),
+            xhtml: format!("<html><body><p>a</p><p>{tags}b</p></body></html>").into(),
+            linear: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+    .into_book();
+    let laid = Engine::new()
+        .session(book)
+        .unwrap()
+        .layout(&LayoutSettings::default())
+        .unwrap();
+    let kinds: Vec<_> = laid.warnings.iter().map(|w| w.kind).collect();
+    assert_eq!(
+        kinds,
+        [crate::LayoutWarningKind::LimitReached(
+            crate::Limit::DisplayItems
+        )]
+    );
+}

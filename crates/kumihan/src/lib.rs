@@ -1598,8 +1598,9 @@ pub struct LayoutSettings {
     serde(rename_all = "kebab-case")
 )]
 pub enum Limit {
-    /// The cap on the display items of one chapter. The chapter stops
-    /// before the end and its pages are the ones laid out so far.
+    /// The cap on the display items of one chapter, or on its elements and
+    /// pieces of text (1,000,000). The chapter stops before the end and its
+    /// pages are the ones laid out so far.
     DisplayItems,
     /// The cap on the pages of one chapter. The chapter stops before
     /// the end and its pages are the ones laid out so far.

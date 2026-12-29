@@ -48,6 +48,8 @@ pub struct ElemTable {
     numbers: Option<Box<Numbers>>,
     /// 章の `<base href>`。
     pub(crate) base: Option<Box<super::Base>>,
+    /// 章の節の数の上限で、残りを読まなかった。
+    pub(crate) cut_off: bool,
 }
 
 /// `ruby` の中の要素 1 つが、親文字か読みの何字目から何字目かを占めるか。

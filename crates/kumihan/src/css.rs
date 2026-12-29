@@ -12449,7 +12449,6 @@ mod tests {
     use super::*;
     use crate::html::ElemRef;
 
-    /// `inset()` の `round` は、4 隅と縦横で同じ長さのときだけ角を丸める。
     #[test]
     fn what_a_single_rule_leaves_out_is_told() {
         let selectors = |n: usize| format!("{} {{ color: red }}", vec!["p"; n].join(","));
@@ -12479,6 +12478,7 @@ mod tests {
         }
     }
 
+    /// `inset()` の `round` は、4 隅と縦横で同じ長さのときだけ角を丸める。
     #[test]
     fn an_inset_rounds_only_equal_circular_corners() {
         let ctx = ctx();

@@ -1005,6 +1005,7 @@ pub(super) fn parse_chapter_limited(
         node_count += 1;
         if node_count > MAX_CHAPTER_NODES {
             truncated = true;
+            elems.cut_off = true;
             break;
         }
         let text = lexeme.text;

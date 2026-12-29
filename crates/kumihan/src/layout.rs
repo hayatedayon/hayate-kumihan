@@ -8651,6 +8651,8 @@ struct RunState {
     counter_names_left_out: std::cell::Cell<bool>,
     /// 上限を超える `<base>` を使わずに読んだ章がある。
     base_left_out: std::cell::Cell<bool>,
+    /// 節の数の上限で、後ろを読まなかった章がある。
+    chapter_cut_off: std::cell::Cell<bool>,
     /// 升の数の上限を超える表があった。
     table_over_slots: std::cell::Cell<bool>,
     /// 列の数の上限を超える行があった。
@@ -8679,6 +8681,7 @@ impl RunState {
             rules_left_out: Default::default(),
             counter_names_left_out: Default::default(),
             base_left_out: Default::default(),
+            chapter_cut_off: Default::default(),
             table_over_slots: std::cell::Cell::new(false),
             table_over_columns: std::cell::Cell::new(false),
             math_glyphs_left_out: Default::default(),
@@ -9200,6 +9203,8 @@ pub(crate) struct LayoutOutcome {
     pub(crate) counter_names_left_out: bool,
     /// 上限を超える `<base>` を使わずに読んだ。
     pub(crate) base_left_out: bool,
+    /// 節の数の上限で、章の後ろを読まなかった。
+    pub(crate) chapter_cut_off: bool,
     /// 升の数の上限を超える表を、セルごとの枠で描いた。
     pub(crate) table_over_slots: bool,
     pub(crate) table_over_columns: bool,
@@ -18498,6 +18503,7 @@ fn layout_chapters(
         rules_left_out: state.rules_left_out.get(),
         counter_names_left_out: state.counter_names_left_out.get(),
         base_left_out: state.base_left_out.get(),
+        chapter_cut_off: state.chapter_cut_off.get(),
         table_over_slots: state.table_over_slots.get(),
         table_over_columns: state.table_over_columns.get(),
         math_glyphs_left_out: state.math_glyphs_left_out.get(),
@@ -21361,6 +21367,9 @@ fn layout_chapters_inner(
             active_sheet.has_pseudo("before") || active_sheet.has_pseudo("after"),
         );
         debug_rss("blocks parsed");
+        if elems.cut_off {
+            run.state.chapter_cut_off.set(true);
+        }
         if elems.base.as_deref() == Some(&crate::html::Base::LeftOut) {
             run.state.base_left_out.set(true);
         }

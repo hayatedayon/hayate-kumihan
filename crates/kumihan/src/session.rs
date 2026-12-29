@@ -1943,6 +1943,11 @@ impl BookSession {
                 .into_iter()
                 .chain(
                     outcome
+                        .chapter_cut_off
+                        .then(|| chapter_cut_off_warning(chapter_index)),
+                )
+                .chain(
+                    outcome
                         .match_work_spent
                         .then(|| match_work_warning(chapter_index)),
                 )
@@ -2638,6 +2643,18 @@ fn left_out_warning(chapter_index: usize) -> LayoutWarning {
         message: format!(
             "chapter {chapter_index} has style rules past a limit of reading CSS: \
              they do not apply"
+        ),
+    }
+}
+
+fn chapter_cut_off_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::DisplayItems),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index} has more than {} elements and pieces of text: \
+             the rest of the chapter is not read",
+            crate::html::MAX_CHAPTER_NODES
         ),
     }
 }
