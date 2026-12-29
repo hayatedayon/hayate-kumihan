@@ -620,7 +620,8 @@ pub(crate) fn transformed_bounds(rect: Rect, transform: Option<Transform>) -> Re
     transformed_part(rect, rect, transform)
 }
 
-/// 字のマス `rect` の中の矩形 `part` を、マスの左上を原点とする `transform` で描く所を囲む矩形。
+/// 項目の矩形（字のマスや画像の箱）`rect` の中の矩形 `part` を、`rect` の左上を原点とする
+/// `transform` で描く所を囲む矩形。
 pub(crate) fn transformed_part(rect: Rect, part: Rect, transform: Option<Transform>) -> Rect {
     let Some(m) = transform else {
         return part;
@@ -775,7 +776,9 @@ impl Page {
     /// an element with a CSS `transform`, and an SVG file shown by `img` get
     /// none. A CSS `transform` in the `style` attribute of the `svg` element
     /// moves the areas with the picture; one given to it by a style sheet
-    /// inside the picture does not.
+    /// inside the picture does not, and an `!important` one there is applied to
+    /// the picture as well. An SVG file shown as a page whose `svg` element has
+    /// a CSS `transform` gets no area.
     ///
     /// Where rectangles overlap, the later one wins (see
     /// [`Page::link_at_point`]). The order of the rectangles is otherwise
@@ -3515,7 +3518,9 @@ impl BlendMode {
 pub struct DisplayEffects {
     /// `box-shadow` / `text-shadow` layers (first painted on top).
     pub shadow: Vec<Shadow>,
-    /// Affine `transform` about the item centre, when set.
+    /// Affine `transform` about the item centre, when set. The matrix takes
+    /// coordinates from the item's top-left corner, so it holds the move to the
+    /// centre and back.
     pub transform: Option<Transform>,
     /// `clip-path`, resolved against the item box.
     pub clip: Option<ClipPath>,

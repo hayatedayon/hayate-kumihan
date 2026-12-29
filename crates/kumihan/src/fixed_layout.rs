@@ -1004,6 +1004,7 @@ fn page_picture(
             // 絵の画素数の比は、描く大きさの比と同じ。
             let whole = crate::fixed_links::Picture::Whole {
                 size: (size.0 as f32, size.1 as f32),
+                in_units: false,
             };
             picture.links =
                 crate::fixed_links::svg_links(svg, href, None, whole).unwrap_or_default();
@@ -1326,6 +1327,49 @@ mod tests {
                 rect.y + rect.height - bottom,
             ];
             assert!(gaps.iter().all(|gap| gap.abs() < 0.01), "{ratio}: {gaps:?}");
+        }
+    }
+
+    /// `viewBox` の無い SVG のページ画像は、根の `width`・`height` の両方が読めるときだけ、
+    /// リンクを描いた所に重ねる。画素数は縮めた後の値なので、座標の枠には使えない。
+    #[test]
+    #[cfg(all(feature = "epub", feature = "svg"))]
+    fn an_svg_page_without_a_view_box_takes_its_frame_from_the_root_sizes() {
+        for (sizes, links) in [
+            ("width=\"2000\" height=\"3000\"", 1),
+            ("width=\"4000\"", 0),
+            ("height=\"4000\"", 0),
+        ] {
+            let svg = format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" {sizes}><a href=\"c1.xhtml\">\
+                 <rect x=\"400\" y=\"600\" width=\"800\" height=\"900\" fill=\"red\"/></a></svg>"
+            );
+            let mut book = BookParts {
+                chapters: vec![chapter("c1.xhtml", "<p>次</p>")],
+                fixed_layout: true,
+                fixed_layout_pages: vec![fixed_page(0, None, Some(("p.svg", 100, 140)))],
+                ..BookParts::default()
+            };
+            book.insert_image("p.svg".to_string(), svg.into_bytes());
+            let page = fixed_layout_single_page(&book.into_book(), 0, 200.0, 300.0)
+                .unwrap()
+                .unwrap()
+                .page;
+            assert_eq!(page.links.len(), links, "{sizes}");
+            if links == 1 {
+                let DisplayItem::Image(placed) = &page.items[0] else {
+                    panic!("the picture");
+                };
+                let at = placed.rect;
+                let rect = page.links[0].rect;
+                let gaps = [
+                    rect.x - (at.x + at.width * 0.2),
+                    rect.y - (at.y + at.height * 0.2),
+                    rect.width - at.width * 0.4,
+                    rect.height - at.height * 0.3,
+                ];
+                assert!(gaps.iter().all(|gap| gap.abs() < 0.5), "{sizes}: {gaps:?}");
+            }
         }
     }
 

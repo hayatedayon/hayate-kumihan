@@ -552,8 +552,9 @@ fn whole_frame(root: &BytesStart<'_>, view_box: [f32; 4], size: (f32, f32)) -> O
 
 /// SVG の中で、絵がどこに描かれるか（`viewBox` の座標の左・上・幅・高さ）。
 pub(crate) enum Picture<'a> {
-    /// SVG そのものが絵。大きさは、描く側が決めた値（か、その同じ比の値）。
-    Whole { size: (f32, f32) },
+    /// SVG そのものが絵。大きさは、描く側が決めた値（か、その同じ比の値）。`in_units` は、
+    /// それが絵の中の座標の単位の値か。画素数は絵を縮めた後の値なので違う。
+    Whole { size: (f32, f32), in_units: bool },
     /// `href` を指す `image` が絵。大きさは絵の画素数。
     Image {
         href: &'a str,
@@ -582,7 +583,10 @@ pub(crate) fn svg_links(
 /// 章の本文に書かれた `<svg>` の中の `a` を、絵に対する割合の矩形にする。行き先は書かれたままで、
 /// 置く章に合わせて [`resolve_area`] で解く。`texts` は、`id` の付いた `text` の矩形。
 pub(crate) fn inline_links(markup: &str, drawn: &SvgDrawn) -> Vec<PictureLink> {
-    let whole = Picture::Whole { size: drawn.size };
+    let whole = Picture::Whole {
+        size: drawn.size,
+        in_units: true,
+    };
     anchor_areas(markup, None, None, whole, &drawn.texts).unwrap_or_default()
 }
 
@@ -603,6 +607,9 @@ pub(crate) fn resolve_area(
     })
 }
 
+/// `mark_texts` が、本で使われていない名前を探す回数。
+const MAX_PREFIX_TRIES: usize = 4;
+
 /// 字の矩形を要る `svg` の字面なら、`id` の無い `text` に `id` を足した写し。
 pub(crate) fn mark_texts(markup: &str) -> Cow<'_, str> {
     let mut reader = quick_xml::Reader::from_str(markup);
@@ -610,12 +617,21 @@ pub(crate) fn mark_texts(markup: &str) -> Cow<'_, str> {
     let mut marked = String::new();
     let mut copied = 0;
     let mut count = 0;
-    // 本の `id` と同じ名前にしない。
+    // 本の `id` と同じ名前にしない。名前を探すたびに字面の全体を読むので、回数を限り、
+    // どれも使われていれば印を付けない。
     let mut prefix = String::from("knh-text-");
+    let mut tries = 0;
     while markup.contains(&prefix) {
+        tries += 1;
+        if tries == MAX_PREFIX_TRIES || crate::cancel::is_cancelled() {
+            return Cow::Borrowed(markup);
+        }
         prefix.insert(prefix.len() - 1, 'x');
     }
     loop {
+        if crate::cancel::is_cancelled() {
+            return Cow::Borrowed(markup);
+        }
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 let name = e.name();
@@ -797,7 +813,7 @@ fn anchor_areas(
         let own = own.unwrap_or(parent);
         let size = match picture {
             Picture::Image { width, height, .. } => [width as f32, height as f32],
-            Picture::Whole { size } => [size.0, size.1],
+            Picture::Whole { size, .. } => [size.0, size.1],
         };
         let full = view_box.map_or(size, |v: [f32; 4]| [v[2], v[3]]);
         if let Picture::Image { href, .. } = picture {
@@ -862,9 +878,14 @@ fn anchor_areas(
         found.clear();
     }
     let frame = match picture {
-        Picture::Whole { size } => {
-            // `viewBox` も大きさも書いていない SVG は、絵の大きさがそのまま座標。
-            let view_box = view_box.unwrap_or([0.0, 0.0, size.0, size.1]);
+        Picture::Whole { size, in_units } => {
+            // `viewBox` も大きさも書いていない SVG は、座標の単位の大きさが分かるときだけ、
+            // それを座標の枠にする。
+            let Some(view_box) =
+                view_box.or_else(|| in_units.then_some([0.0, 0.0, size.0, size.1]))
+            else {
+                return Some(Vec::new());
+            };
             whole_frame(root.as_ref()?, view_box, size)?
         }
         Picture::Image { .. } => match frame {
@@ -918,6 +939,24 @@ mod tests {
     }
 
     #[test]
+    fn the_search_for_a_free_id_prefix_is_bounded() {
+        let taken: String = (0..MAX_PREFIX_TRIES)
+            .map(|x| format!("<g id=\"knh-text{}-0\"/>", "x".repeat(x)))
+            .collect();
+        let markup = format!("<svg>{taken}<text>a</text></svg>");
+        assert!(matches!(mark_texts(&markup), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn marking_texts_stops_when_cancelled() {
+        let token = crate::CancelToken::new();
+        token.cancel();
+        let _watch = crate::cancel::watch(Some(&token));
+        let markup = "<svg><text>a</text></svg>";
+        assert!(matches!(mark_texts(markup), Cow::Borrowed(_)));
+    }
+
+    #[test]
     fn the_areas_of_texts_are_looked_up_without_scanning() {
         let count = 200;
         let markup = format!(
@@ -953,6 +992,7 @@ mod tests {
         };
         Picture::Whole {
             size: (side("width", 2), side("height", 3)),
+            in_units: true,
         }
     }
 
@@ -1112,6 +1152,7 @@ mod tests {
             None,
             Picture::Whole {
                 size: (100.0, 100.0),
+                in_units: true,
             },
         )
         .unwrap_or_default();

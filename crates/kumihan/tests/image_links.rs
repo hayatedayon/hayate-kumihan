@@ -6,8 +6,8 @@ mod common;
 use common::scaling::{self, Stopwatch};
 use common::{epub_bytes, png_gray1, xhtml, EpubItem};
 use hayate_kumihan::{
-    formats::Format, notes::footnote_for_href, Engine, LayoutSettings, LayoutWarningKind, LinkArea,
-    OpenOptions, Page, Rect,
+    formats::Format, notes::footnote_for_href, AnchorMatch, Engine, LayoutSettings,
+    LayoutWarningKind, LinkArea, OpenOptions, Page, Rect,
 };
 
 const FONT: &str = concat!(
@@ -38,7 +38,7 @@ fn book(body: &str, vertical: bool) -> Vec<u8> {
             ("c.xhtml", xhtml(&head, body).into_bytes()),
             (
                 "d.xhtml",
-                xhtml("", "<p id=\"n\">次の章の注</p>").into_bytes(),
+                xhtml("", "<p id=\"n\">次の章の注</p><p id=\"m\">後</p>").into_bytes(),
             ),
             ("p.png", png_gray1(40, 40)),
             ("broken.png", b"not a png".to_vec()),
@@ -541,6 +541,12 @@ fn a_link_follows_the_picture_whatever_sizes_the_svg_writes() {
 fn a_transform_of_the_svg_element_is_applied_once() {
     for (label, style, head) in [
         ("style", "transform:scale(0.5)", ""),
+        // 個別の性質は、本文の箱だけが読む。
+        ("individual", "scale:0.5", ""),
+        // 本文の箱が読まない書き方は、絵の中で 1 度だけ当たる。
+        ("comment", "/* a */transform/* b */:scale(0.5)", ""),
+        // CSS の指定は、同じ名前の属性に勝つ。
+        ("attribute", "transform:scale(0.5)", ""),
         ("important", "transform:scale(0.5) !important", ""),
         (
             "style in the svg",
@@ -553,15 +559,19 @@ fn a_transform_of_the_svg_element_is_applied_once() {
             "<style>svg{transform:scale(0.25)}</style>",
         ),
     ] {
+        let attribute = match label {
+            "attribute" => "transform=\"translate(30,0)\"",
+            _ => "",
+        };
         let body = format!(
-            "<div><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 50\" width=\"200\" height=\"100\" style=\"{style}\">{head}<rect width=\"100\" height=\"50\" fill=\"#eee\"/><a href=\"d.xhtml\"><rect x=\"20\" y=\"10\" width=\"20\" height=\"20\"/></a></svg></div>"
+            "<div><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 50\" width=\"200\" height=\"100\" {attribute} style=\"{style}\">{head}<rect width=\"100\" height=\"50\" fill=\"#eee\"/><a href=\"d.xhtml\"><rect x=\"20\" y=\"10\" width=\"20\" height=\"20\"/></a></svg></div>"
         );
         let pages = lay(&body, false);
         let image = pages[0].images().next().unwrap();
         let black = black_part(image.image());
         // 本文の箱が掛けるときは、絵の中では縮まない。絵の中のスタイルシートだけが指定すると、
         // 箱は変形せず、絵の中で 1 度だけ縮む。
-        let sheet_only = label == "style in the svg";
+        let sheet_only = matches!(label, "style in the svg" | "comment");
         let inside = match sheet_only {
             true => [0.35, 0.35, 0.1, 0.2],
             false => [0.2, 0.2, 0.2, 0.4],
@@ -569,7 +579,7 @@ fn a_transform_of_the_svg_element_is_applied_once() {
         for (got, want) in black.iter().zip(inside) {
             assert!((got - want).abs() < 0.02, "{label}: {black:?}");
         }
-        // 絵の中のスタイルシートの変形には、リンクは付いて行かない。
+        // 絵の中のスタイルシートの変形にはリンクは付いて行かず、読めない形は付けない。
         if sheet_only {
             continue;
         }
@@ -595,6 +605,45 @@ fn a_transform_of_the_svg_element_is_applied_once() {
             .iter()
             .all(|d| d.abs() < 1.5),
             "{label}: {got:?}, not {want:?} (drawn {r:?})"
+        );
+    }
+}
+
+/// 本文の `<svg>` の中の `#` つきのリンクは、章の中の `id` の位置に解ける。
+#[cfg(feature = "svg")]
+#[test]
+fn a_fragment_link_in_an_inline_svg_leads_to_the_element() {
+    let cases = [
+        ("d.xhtml#m", 1, 6, AnchorMatch::Matched),
+        ("c.xhtml#here", 0, 3, AnchorMatch::Matched),
+        ("#here", 0, 3, AnchorMatch::Matched),
+        ("d.xhtml#none", 1, 0, AnchorMatch::MissingId),
+        ("#none", 0, 0, AnchorMatch::MissingId),
+    ];
+    for (href, chapter, offset, anchor) in cases {
+        let svg = inline_svg("200 100", "", &HOT.replace("d.xhtml", href));
+        let body = format!("<p>あい</p><p id=\"here\">う</p>{svg}");
+        let (engine, settings) = engine();
+        let book = OpenOptions::default()
+            .open_bytes(&book(&body, false), Format::Epub)
+            .unwrap();
+        let mut session = engine.session(book).unwrap();
+        let layout = session.layout(&settings).unwrap();
+        let links: Vec<&LinkArea> = layout.pages.iter().flat_map(|p| p.links()).collect();
+        assert_eq!(links.len(), 1, "{href}: {links:?}");
+        let found = session
+            .book()
+            .link_position(links[0].target())
+            .unwrap()
+            .unwrap_or_else(|| panic!("{href}: {:?}", links[0].target()));
+        assert_eq!(
+            (
+                found.position.chapter_index,
+                found.position.char_offset.get(),
+                found.anchor
+            ),
+            (chapter, offset, anchor),
+            "{href}"
         );
     }
 }
