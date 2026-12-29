@@ -65,10 +65,22 @@ impl PlainMask {
     /// `text` の本文の字の数。
     pub fn count(&self, text: &str) -> usize {
         if self.is_default(text) {
-            text.chars().count()
-        } else {
-            self.counted(text).filter(|&counted| counted).count()
+            return text.chars().count();
         }
+        if self.is_preformatted() {
+            return text.chars().count() - text.matches("\r\n").count();
+        }
+        // [`PlainMask::counted`] と同じ判定。反復子を通すと、展開されるかどうかで手間が 2 倍変わる。
+        let mut edges = self.flips().iter().copied().peekable();
+        let mut flipped = false;
+        let mut count = 0;
+        for (c, i) in text.chars().zip(0u32..) {
+            while edges.next_if_eq(&i).is_some() {
+                flipped = !flipped;
+            }
+            count += usize::from(!is_dropped_from_plain(c) ^ flipped);
+        }
+        count
     }
 
     /// `text` の本文の字を `out` に足し、足した字数を返す。空白 1 つになる改行とタブは、空白に
@@ -635,6 +647,24 @@ pub(crate) fn is_wide_non_hangul(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`PlainMask::count`] は、どの印でも [`PlainMask::counted`] の数と同じ。
+    #[test]
+    fn the_count_of_a_mask_is_the_number_of_counted_characters() {
+        let text = "ab \n\tc\r\nd\r漢 \n  e";
+        let mut masks = vec![PlainMask::default(), PlainMask::preformatted()];
+        let len = text.chars().count();
+        for step in 1..4 {
+            masks.push(PlainMask::from_counted(
+                text,
+                (0..len).map(|i| i % (step + 1) != 0),
+            ));
+        }
+        for mask in masks {
+            let expected = mask.counted(text).filter(|&counted| counted).count();
+            assert_eq!(mask.count(text), expected, "{mask:?}");
+        }
+    }
 
     fn run(text: &str, mode: Mode, next: Next) -> (Vec<(String, usize)>, Carry) {
         let mut carry = Carry::LINE_START;

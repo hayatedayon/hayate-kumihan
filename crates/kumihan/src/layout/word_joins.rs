@@ -39,12 +39,17 @@ impl WordWrap {
     }
 }
 
+/// [`in_spaced_script`] の最初の字（U+0530）の、UTF-8 の先頭のバイト。
+const FIRST_SPACED_LEAD: u8 = 0xd4;
+
 /// 空白などで語を分けて書き、語の途中で折り返さない文字の字か。
+#[inline]
 fn is_spaced_script_letter(c: char) -> bool {
     in_spaced_script(c) && c.is_alphanumeric()
 }
 
 /// 分かち書きする文字の区画の字か（記号と数字も含む）。
+#[inline]
 pub(super) fn in_spaced_script(c: char) -> bool {
     matches!(u32::from(c),
         // アルメニア・ヘブライ・アラビア・シリア・ターナ・ンコ・サマリア・マンダ
@@ -64,7 +69,9 @@ pub(super) fn in_spaced_script(c: char) -> bool {
 /// 分かち書きする文字の語を含む `text` の字形に、切らない印を付ける。`text` は整形した文字列で、
 /// `base_offset` はその先頭の字の位置。そういう字が無ければ、何も確保せずに戻る。
 pub(super) fn mark_spaced_words(glyphs: &mut [Glyph], text: &str, base_offset: usize) {
-    if !text.chars().any(is_spaced_script_letter) {
+    // 分かち書きする文字の字は、UTF-8 の先頭のバイトが `FIRST_SPACED_LEAD` 以上。欧文だけの並びは、
+    // 字にほどかずに戻る。
+    if !text.bytes().any(|b| b >= FIRST_SPACED_LEAD) || !text.chars().any(is_spaced_script_letter) {
         return;
     }
     // 字ごとの「この字の前で切らない」。UAX #14 の切れ目から切れ目までの区切りに分かち書きの字が
@@ -216,18 +223,39 @@ fn spaced_breaks(chain: &[Item]) -> Option<Vec<u32>> {
     let mut chars: Vec<(u32, char)> = glyphs().map(|g| (g.char_offset, g.ch)).collect();
     chars.sort_by_key(|&(at, _)| at);
     chars.dedup_by_key(|&mut (at, _)| at);
-    let text: String = chars.iter().map(|&(_, c)| c).collect();
-    let offsets: Vec<(usize, u32)> = text
-        .char_indices()
-        .zip(&chars)
-        .map(|((byte, _), &(at, _))| (byte, at))
-        .collect();
+    let mut text = String::with_capacity(chars.iter().map(|&(_, c)| c.len_utf8()).sum());
+    text.extend(chars.iter().map(|&(_, c)| c));
+    // 切れ目はバイトの位置の小さい順に来るので、字を前から 1 度だけたどって字の位置に直す。
+    let mut rest = chars.iter();
+    let mut next = rest.next();
+    let mut start = 0;
     Some(
         unicode_linebreak::linebreaks(&text)
             .filter_map(|(byte, _)| {
-                let i = offsets.binary_search_by_key(&byte, |&(b, _)| b).ok()?;
-                Some(offsets[i].1)
+                while let Some(&(_, c)) = next.filter(|_| start < byte) {
+                    start += c.len_utf8();
+                    next = rest.next();
+                }
+                next.filter(|_| start == byte).map(|&(at, _)| at)
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 先頭のバイトで読み飛ばす並びに、分かち書きする文字の字は無い。
+    #[test]
+    fn every_spaced_script_character_has_a_high_enough_lead_byte() {
+        for c in (0..=0x10ffff).filter_map(char::from_u32) {
+            let lead = c.encode_utf8(&mut [0; 4]).as_bytes()[0];
+            assert!(
+                !in_spaced_script(c) || lead >= FIRST_SPACED_LEAD,
+                "U+{:04X}",
+                u32::from(c)
+            );
+        }
+    }
 }
