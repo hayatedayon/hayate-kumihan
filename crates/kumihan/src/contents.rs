@@ -372,7 +372,8 @@ fn link_kind(href: &str) -> LinkKind {
 
 impl Book {
     /// Every link in the book, in reading order, with consecutive
-    /// inlines of one anchor merged into a single entry.
+    /// inlines of one anchor merged into a single entry. To follow a link
+    /// tapped on a laid out page, use [`Book::link_position`].
     ///
     /// # Errors
     ///
@@ -616,7 +617,8 @@ impl Book {
     ///
     /// The `media` attribute of a `source` in a `picture` is not evaluated here, so
     /// a source that has one is not listed. The images a page shows are in the
-    /// items of its [`Page`](crate::Page).
+    /// items of its [`Page`](crate::Page). For the image files of the book,
+    /// wherever they are used, see [`Book::image_infos`].
     ///
     /// # Errors
     ///

@@ -234,7 +234,7 @@ impl Book {
     /// `non_linear` says how `linear="no"` chapters are counted. Pass the
     /// value used for [`crate::LayoutSettings::non_linear`] when the book is
     /// also laid out, so the character totals and the page counts describe
-    /// the same chapters. With [`NonLinear::OutOfFlow`] they do not count
+    /// the same chapters. With [`NonLinear::OutOfFlow`], the default, they do not count
     /// toward the book total. With [`NonLinear::InFlow`] every chapter counts,
     /// and a position inside a non-linear chapter adds its offset to
     /// `chars_before` like any other.

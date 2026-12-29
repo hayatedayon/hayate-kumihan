@@ -1715,7 +1715,8 @@ impl Book {
         })
     }
 
-    /// Facts about every image in the book, sorted by path.
+    /// Facts about every image in the book, sorted by path. For where the
+    /// chapters show images, see [`Book::chapter_images`].
     ///
     /// Not a `Result`: it only looks up a picture the book already holds.
     pub fn image_infos(&self) -> Vec<ImageInfo> {
