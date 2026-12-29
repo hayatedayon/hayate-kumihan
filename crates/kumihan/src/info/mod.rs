@@ -87,9 +87,11 @@ pub struct BookInfo {
 /// | EPUB | the navigation document or NCX | `None` for an entry that names a fragment: open the book to find the position |
 /// | Comic zip | nothing | (a comic has no contents) |
 /// | PDF | the page tree and the outline, not the content of any page | as opened |
-/// | Every other format | the whole book | as opened |
+/// | KF8 (most AZW3 books) | the indexes of the contents and of the chapters, not the text | `None`: open the book to find the position |
+/// | MOBI6, KFX and every other format | the whole book | as opened |
 ///
-/// A PDF whose parts are not of the plain shape is read whole. Read in part, a
+/// The chapters of a MOBI6 book end at marks in its text, so it is read whole,
+/// as are a PDF and a KF8 book whose parts are not of the plain shape. Read in part, a
 /// book can give its contents although text that was not read is broken and
 /// opening it fails.
 #[derive(Debug, Clone, PartialEq)]
@@ -254,7 +256,7 @@ impl BookInfo {
     /// The number of chapters of the book: the documents of the reading order
     /// of an EPUB, which in a fixed-layout one are its pages, and the pages of
     /// a comic. `None` for a protected book, and from [`open_info`] for a
-    /// MOBI, AZW3 or KFX book that is read in part.
+    /// MOBI, AZW3 or KFX book that is read in part without its contents.
     pub fn chapter_count(&self) -> Option<usize> {
         self.chapter_count
     }
@@ -494,6 +496,15 @@ fn read_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
             return Ok(info);
         }
     }
+    #[cfg(feature = "mobi")]
+    if options.navigation && format == Format::Mobi {
+        // 失敗は、全部開く道が同じように失敗して伝える。
+        if let Ok(info) = mobi::read(file()?, path, limits, true) {
+            if info.navigation.is_some() {
+                return Ok(info);
+            }
+        }
+    }
     if options.navigation && opens_for_contents(format) {
         let (plain, whole) = split_for_contents(options);
         return opened_for_contents(whole.open(path), format, path, limits, || {
@@ -506,7 +517,7 @@ fn read_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
         #[cfg(feature = "comic")]
         Format::Cbz => comic::read(file()?, path, limits, options.navigation),
         #[cfg(feature = "mobi")]
-        Format::Mobi => mobi::read(file()?, path, limits),
+        Format::Mobi => mobi::read(file()?, path, limits, false),
         #[cfg(feature = "kfx")]
         Format::Kfx => match kfx::read(file()?, path, limits)? {
             Some(info) => Ok(info),
@@ -553,6 +564,14 @@ fn read_from<R: Read + Seek>(
             return Ok(info);
         }
     }
+    #[cfg(feature = "mobi")]
+    if options.navigation && format == Format::Mobi {
+        if let Ok(info) = mobi::read(&mut *reader, no_title, limits, true) {
+            if info.navigation.is_some() {
+                return Ok(info);
+            }
+        }
+    }
     if options.navigation && opens_for_contents(format) {
         let (plain, whole) = split_for_contents(options);
         let opened = read_to_cap(reader, format).and_then(|bytes| whole.open_bytes(&bytes, format));
@@ -566,7 +585,7 @@ fn read_from<R: Read + Seek>(
         #[cfg(feature = "comic")]
         Format::Cbz => comic::read(reader, no_title, limits, options.navigation),
         #[cfg(feature = "mobi")]
-        Format::Mobi => mobi::read(reader, no_title, limits),
+        Format::Mobi => mobi::read(reader, no_title, limits, false),
         _ => {
             #[cfg(feature = "kfx")]
             if format == Format::Kfx {

@@ -1,13 +1,13 @@
-//! `open_info` が本を開かずに目次を読むときの確保の回数と最大値が、章の数に見合うことを
-//! 確かめる。確保の数え方が他のテストに混ざらないよう、このファイルのテストは 1 つだけに
+//! `open_info` が本を開かずに目次を読むときの確保の回数と最大値が、目次と章の数に
+//! 見合うことを確かめる。確保の数え方が他のテストに混ざらないよう、このファイルのテストは 1 つだけに
 //! する。
-#![cfg(feature = "pdf")]
+#![cfg(all(feature = "pdf", feature = "mobi"))]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hayate_kumihan::{Format, OpenOptions};
+use hayate_kumihan::{BookInfo, Format, OpenOptions};
 
 // No `unsafe` was added to the library itself: the `unsafe impl` below is a
 // test-only allocator that counts allocations, and a test binary is not
@@ -90,18 +90,31 @@ fn pdf() -> Vec<u8> {
     file
 }
 
-#[test]
-fn reading_the_contents_in_part_allocates_little_for_each_page() {
-    let bytes = pdf();
+/// 目次つきの書誌を読むときの確保の回数と最大値。
+fn measured(bytes: &[u8], format: Format) -> (usize, usize, BookInfo) {
     let options = OpenOptions::default().with_navigation(true);
     let calls = CALLS.load(Ordering::Relaxed);
     let before = CURRENT.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
     let info = options
-        .open_info_reader(Cursor::new(&bytes), Format::Pdf)
+        .open_info_reader(Cursor::new(bytes), format)
         .unwrap();
     let calls = CALLS.load(Ordering::Relaxed) - calls;
     let peak = PEAK.load(Ordering::Relaxed) - before;
+    (calls, peak, info)
+}
+
+#[test]
+fn reading_the_contents_in_part_allocates_little_for_each_page() {
+    // KF8 は本文を読まないので、大きさは索引の行の数で決まる。
+    let kf8: &[u8] = include_bytes!("fixtures/sample-contents.azw3");
+    let (calls, peak, info) = measured(kf8, Format::Mobi);
+    assert_eq!(info.navigation().unwrap().toc().len(), 44);
+    assert!(calls < 1_000, "{calls} allocations");
+    assert!(peak < 40_000, "peak {peak} bytes");
+
+    let bytes = pdf();
+    let (calls, peak, info) = measured(&bytes, Format::Pdf);
     let navigation = info.navigation().unwrap();
     assert_eq!(navigation.toc().len(), PAGES);
     assert_eq!(navigation.chapters().len(), PAGES);

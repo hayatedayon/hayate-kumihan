@@ -20,6 +20,7 @@ use crate::book::{
 };
 use crate::formats::escape_html;
 use crate::location::CharOffset;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -101,6 +102,11 @@ impl<'a> PalmDb<'a> {
     fn record(&self, index: usize) -> Option<&'a [u8]> {
         let &(start, end) = self.records.get(index)?;
         self.bytes.get(start..end)
+    }
+
+    /// [`parse_indx`] に渡す、レコードの引き方。
+    fn borrowed(&self) -> impl FnMut(usize) -> Option<Cow<'a, [u8]>> + '_ {
+        |index| self.record(index).map(Cow::Borrowed)
     }
 }
 
@@ -631,8 +637,12 @@ fn mask_shift(mask: u8) -> u32 {
 /// Parse an INDX index (primary record + data records).
 /// Returns entries and the CNCX records that follow the index
 /// (label strings), when the header declares any.
-fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8>>)> {
-    let head = db.record(primary).ok_or(Error::missing("INDX record"))?;
+fn parse_indx<'r>(
+    mut records: impl FnMut(usize) -> Option<Cow<'r, [u8]>>,
+    primary: usize,
+) -> Result<(Vec<IndxEntry>, Vec<Vec<u8>>)> {
+    let head = records(primary).ok_or(Error::missing("INDX record"))?;
+    let head: &[u8] = &head;
     if head.len() < 192 || &head[0..4] != b"INDX" {
         return Err(Error::missing("INDX record"));
     }
@@ -678,9 +688,8 @@ fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8
     let mut held = 0usize;
     for r in 0..data_records {
         crate::cancel::check()?;
-        let record = db
-            .record(primary + 1 + r)
-            .ok_or(Error::missing("INDX data record"))?;
+        let record = records(primary + 1 + r).ok_or(Error::missing("INDX data record"))?;
+        let record: &[u8] = &record;
         if record.len() < 192 || &record[0..4] != b"INDX" {
             return Err(Error::missing("INDX data record"));
         }
@@ -750,10 +759,9 @@ fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8
     }
     let mut cncx = Vec::with_capacity(cncx_count);
     for i in 0..cncx_count {
-        let record = db
-            .record(primary + 1 + data_records + i)
-            .ok_or(Error::missing("CNCX record"))?;
-        cncx.push(record.to_vec());
+        let record =
+            records(primary + 1 + data_records + i).ok_or(Error::missing("CNCX record"))?;
+        cncx.push(record.into_owned());
     }
     Ok((entries, cncx))
 }
@@ -1164,53 +1172,35 @@ fn make_chapter(index: usize, xhtml: String) -> ChapterPart {
     }
 }
 
-/// TOC entries from an NCX INDX. `chapter_for_offset` maps a
-/// flow byte offset to (chapter index, skeleton start offset).
-fn ncx_toc(
-    db: &PalmDb,
-    primary: usize,
-    chapters: &[ChapterPart],
+/// TOC entries from an NCX INDX, with no character offsets. `chapter_for_offset`
+/// maps a flow byte offset to the index of its chapter.
+fn ncx_entries(
+    entries: &[IndxEntry],
+    cncx: &[Vec<u8>],
     chapter_for_offset: &dyn Fn(usize) -> Option<usize>,
 ) -> Vec<TocEntry> {
-    let Ok((entries, cncx)) = parse_indx(db, primary) else {
-        return Vec::new();
-    };
     let mut toc = Vec::new();
-    for entry in &entries {
+    for entry in entries {
         let Some(&offset) = entry.tag(1).and_then(|v| v.first()) else {
             continue;
         };
         let label = entry
             .tag(3)
             .and_then(|v| v.first())
-            .and_then(|&o| cncx_string(&cncx, o))
+            .and_then(|&o| cncx_string(cncx, o))
             .unwrap_or_default();
         if label.trim().is_empty() {
             continue;
         }
         let depth = entry.tag(4).and_then(|v| v.first()).copied().unwrap_or(0) as usize;
         let chapter_index = chapter_for_offset(offset as usize);
-        // Resolve the label inside the chapter plain text for
-        // a character offset, when it appears verbatim.
-        let char_offset = chapter_index.and_then(|ci| {
-            let plain = crate::book::chapter_plain_text(chapters.get(ci)?);
-            let label_chars: Vec<char> = label.trim().chars().collect();
-            let plain_chars: Vec<char> = plain.chars().collect();
-            if label_chars.is_empty() || label_chars.len() > plain_chars.len() {
-                return None;
-            }
-            (0..=plain_chars.len() - label_chars.len())
-                .find(|&i| plain_chars[i..i + label_chars.len()] == label_chars[..])
-        });
         toc.push(TocEntry {
             label: label.trim().to_string(),
-            href: chapter_index
-                .map(|ci| format!("chapter{ci}.xhtml"))
-                .unwrap_or_default(),
+            href: chapter_index.map(chapter_href).unwrap_or_default(),
             fragment: None,
             level: depth.min(10),
             chapter_index,
-            char_offset: char_offset.map(CharOffset::new),
+            char_offset: None,
             epub_type: None,
         });
         if toc.len() >= 10_000 {
@@ -1218,6 +1208,77 @@ fn ncx_toc(
         }
     }
     toc
+}
+
+/// [`ncx_entries`] of an open book: each label is looked up in the text of its
+/// chapter for a character offset.
+fn ncx_toc(
+    db: &PalmDb,
+    primary: usize,
+    chapters: &[ChapterPart],
+    chapter_for_offset: &dyn Fn(usize) -> Option<usize>,
+) -> Vec<TocEntry> {
+    let Ok((entries, cncx)) = parse_indx(db.borrowed(), primary) else {
+        return Vec::new();
+    };
+    let mut toc = ncx_entries(&entries, &cncx, chapter_for_offset);
+    for entry in &mut toc {
+        entry.char_offset = entry.chapter_index.and_then(|ci| {
+            let plain = crate::book::chapter_plain_text(chapters.get(ci)?);
+            let label_chars: Vec<char> = entry.label.chars().collect();
+            let plain_chars: Vec<char> = plain.chars().collect();
+            if label_chars.is_empty() || label_chars.len() > plain_chars.len() {
+                return None;
+            }
+            (0..=plain_chars.len() - label_chars.len())
+                .find(|&i| plain_chars[i..i + label_chars.len()] == label_chars[..])
+                .map(CharOffset::new)
+        });
+    }
+    toc
+}
+
+/// 章の番号から作る、章の名前。
+pub(crate) fn chapter_href(index: usize) -> String {
+    format!("chapter{index}.xhtml")
+}
+
+/// KF8 の章の区切りの索引にある、各章の頭の位置。
+fn skeleton_starts(entries: &[IndxEntry]) -> Vec<usize> {
+    entries
+        .iter()
+        .take(MAX_CHAPTERS)
+        .map(|entry| entry.tag(6).and_then(|v| v.first()).copied().unwrap_or(0) as usize)
+        .collect()
+}
+
+/// 頭の位置が `starts` の章のうち、`offset` を含む章。
+fn chapter_at(starts: &[usize], offset: usize) -> Option<usize> {
+    starts.iter().rposition(|&s| s <= offset).or(Some(0))
+}
+
+/// What a KF8 book's indexes say of its contents: the number of chapters and
+/// the table of contents, without the text. `None` when an index cannot be read.
+fn contents_from_indexes<'r>(
+    header: &Header,
+    base: usize,
+    mut records: impl FnMut(usize) -> Option<Cow<'r, [u8]>>,
+) -> Option<(usize, Vec<TocEntry>)> {
+    let mut starts = match header.skeleton_index {
+        Some(at) => skeleton_starts(&parse_indx(&mut records, base + at).ok()?.0),
+        None => Vec::new(),
+    };
+    if starts.is_empty() {
+        starts.push(0);
+    }
+    let toc = match header.ncx_index {
+        Some(at) => {
+            let (entries, cncx) = parse_indx(&mut records, base + at).ok()?;
+            ncx_entries(&entries, &cncx, &|offset| chapter_at(&starts, offset))
+        }
+        None => Vec::new(),
+    };
+    Some((starts.len(), toc))
 }
 
 fn metadata_from(header: &Header, fallback: Option<&Header>) -> Metadata {
@@ -1369,6 +1430,9 @@ pub(crate) type MobiCover = (String, String, Option<Arc<[u8]>>);
 
 /// What [`read_bibliography`] reads of a MOBI book.
 pub(crate) struct MobiBibliography {
+    /// The number of chapters and the table of contents, when they were asked
+    /// for and could be told without the text.
+    pub(crate) contents: Option<(usize, Vec<TocEntry>)>,
     pub(crate) title: String,
     pub(crate) metadata: Metadata,
     /// Path and media type of the cover, and its bytes when within the limit.
@@ -1387,6 +1451,7 @@ pub(crate) fn read_bibliography<R: Read + Seek>(
     mut source: R,
     title_hint: &str,
     max_cover_bytes: u64,
+    navigation: bool,
 ) -> Result<MobiBibliography> {
     let len = source.seek(SeekFrom::End(0))?;
     if len > MAX_FILE_BYTES {
@@ -1428,6 +1493,22 @@ pub(crate) fn read_bibliography<R: Read + Seek>(
         .progression
         .is_some()
         .then(|| facts.page_progression());
+
+    // MOBI6 の章の区切りは本文の中にあるので、ここでは KF8 だけを読む。
+    let kf8 = header.version >= 8 || header.skeleton_index.is_some();
+    let contents = (navigation && kf8 && !drm)
+        .then(|| {
+            contents_from_indexes(&header, boundary.unwrap_or(0), |index| {
+                let bytes = record(index, MAX_HEADER_RECORD_BYTES + 1).ok()?;
+                (bytes.len() <= MAX_HEADER_RECORD_BYTES).then_some(Cow::Owned(bytes))
+            })
+        })
+        .flatten();
+    // 目次を引けなければ本を開くので、ここで表紙の画像は読まない。
+    let max_cover_bytes = match navigation && contents.is_none() {
+        true => 0,
+        false => max_cover_bytes,
+    };
 
     // Walk the resource records up to the cover's, reading their first bytes.
     let mut cover = None;
@@ -1478,6 +1559,7 @@ pub(crate) fn read_bibliography<R: Read + Seek>(
         None => None,
     };
     Ok(MobiBibliography {
+        contents,
         title: facts.title,
         metadata: facts.metadata,
         cover,
@@ -1636,7 +1718,7 @@ fn build_mobi6(
         book.chapters.push(chapter);
     }
     if let Some(ncx) = header.ncx_index {
-        if parse_indx(db, base + ncx).is_err() {
+        if parse_indx(db.borrowed(), base + ncx).is_err() {
             book.warn(BookWarningKind::TocUnreadable, None);
         }
         book.toc = ncx_toc(db, base + ncx, &book.chapters, &chapter_for_offset);
@@ -1685,11 +1767,11 @@ fn build_kf8(
     // follow their skeleton in the flow in sequence order;
     // each fragment's label is the absolute insert position.
     let skeletons = match header.skeleton_index {
-        Some(at) => parse_indx(db, base + at)?.0,
+        Some(at) => parse_indx(db.borrowed(), base + at)?.0,
         None => Vec::new(),
     };
     let fragments = match header.fragment_index {
-        Some(at) => parse_indx(db, base + at)?.0,
+        Some(at) => parse_indx(db.borrowed(), base + at)?.0,
         None => Vec::new(),
     };
     struct Frag {
@@ -1786,7 +1868,7 @@ fn build_kf8(
         let chapter_for_offset = move |offset: usize| -> Option<usize> {
             starts.iter().rposition(|&s| s <= offset).or(Some(0))
         };
-        if parse_indx(db, base + ncx).is_err() {
+        if parse_indx(db.borrowed(), base + ncx).is_err() {
             book.warn(BookWarningKind::TocUnreadable, None);
         }
         book.toc = ncx_toc(db, base + ncx, &book.chapters, &chapter_for_offset);
@@ -2146,7 +2228,7 @@ mod tests {
 
     fn indexed(bytes: &[u8]) -> Result<usize> {
         let db = PalmDb::parse(bytes)?;
-        parse_indx(&db, 0).map(|(entries, _)| entries.len())
+        parse_indx(db.borrowed(), 0).map(|(entries, _)| entries.len())
     }
 
     #[test]

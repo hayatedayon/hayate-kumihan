@@ -455,36 +455,131 @@ fn a_comic_lists_its_pages_and_no_contents() {
 mod mobi {
     use super::*;
 
-    const SAMPLES: [(&str, &[u8]); 2] = [
-        (
-            "sample.mobi",
-            include_bytes!("../../tests/fixtures/sample.mobi"),
-        ),
+    const MOBI6: &[u8] = include_bytes!("../../tests/fixtures/sample.mobi");
+    const KF8: [(&str, &[u8]); 4] = [
         (
             "sample.azw3",
             include_bytes!("../../tests/fixtures/sample.azw3"),
         ),
+        (
+            "sample-dual.azw3",
+            include_bytes!("../../tests/fixtures/sample-dual.azw3"),
+        ),
+        (
+            "sample-huff-kf8.azw3",
+            include_bytes!("../../tests/fixtures/sample-huff-kf8.azw3"),
+        ),
+        (
+            "sample-contents.azw3",
+            include_bytes!("../../tests/fixtures/sample-contents.azw3"),
+        ),
     ];
 
+    fn chapters_of(info: &BookInfo) -> Vec<(String, bool, usize)> {
+        info.navigation()
+            .unwrap()
+            .chapters()
+            .iter()
+            .map(|c| (c.href().to_string(), c.linear(), c.spine_index()))
+            .collect()
+    }
+
+    /// 開いた本の目次から、文字の位置を除いた物。
+    fn without_positions(toc: &[TocEntry]) -> Vec<TocEntry> {
+        let mut toc = toc.to_vec();
+        for entry in &mut toc {
+            entry.char_offset = None;
+        }
+        toc
+    }
+
+    /// 目次を頼んでも、ほかの書誌は頼まないときと同じ（章の数は分かる）。
+    fn assert_facts_as_without(bytes: &[u8], info: &BookInfo, what: &str) {
+        let mut facts = info.clone();
+        facts.navigation = None;
+        facts.chapter_count = None;
+        let without = open_info_reader(Cursor::new(bytes), Format::Mobi).unwrap();
+        assert_eq!(facts, without, "{what}");
+    }
+
     #[test]
-    fn a_book_that_needs_opening_reads_as_the_opened_book() {
-        for (name, bytes) in SAMPLES {
+    fn contents_of_kf8_read_in_part_are_those_of_the_opened_book() {
+        for (name, bytes) in KF8 {
             let info = info_of(bytes, Format::Mobi);
             let book = open_bytes(bytes, Format::Mobi).unwrap();
             let navigation = info.navigation().expect(name);
-            assert_eq!(navigation.toc(), book.toc(), "{name}");
-            assert_eq!(info.chapter_count(), Some(book.chapters().len()), "{name}");
-            let mut facts = info.clone();
-            facts.navigation = None;
-            assert_eq!(facts, book.info(), "{name}");
+            assert_eq!(navigation.toc(), without_positions(book.toc()), "{name}");
+            let opened: Vec<_> = book
+                .chapters()
+                .map(|c| (c.href().to_string(), c.linear(), c.spine_index()))
+                .collect();
+            assert_eq!(chapters_of(&info), opened, "{name}");
+            assert_eq!(info.chapter_count(), Some(opened.len()), "{name}");
+            assert_facts_as_without(bytes, &info, name);
+        }
+    }
+
+    #[test]
+    fn contents_of_kf8_are_read_without_the_text() {
+        let (_, clear) = KF8[3];
+        let mut bytes = clear.to_vec();
+        let record0 = u32::from_be_bytes(bytes[78..82].try_into().unwrap()) as usize;
+        // どの読み手も知らない圧縮の番号。本文を読めば失敗する。
+        bytes[record0..record0 + 2].copy_from_slice(&9u16.to_be_bytes());
+        assert!(open_bytes(&bytes, Format::Mobi).is_err());
+        let info = info_of(&bytes, Format::Mobi);
+        assert_eq!(info.navigation(), info_of(clear, Format::Mobi).navigation());
+        assert!(info.warnings().is_empty());
+    }
+
+    #[test]
+    fn mobi6_is_opened_for_its_contents() {
+        let info = info_of(MOBI6, Format::Mobi);
+        let book = open_bytes(MOBI6, Format::Mobi).unwrap();
+        assert_eq!(info.navigation().unwrap().toc(), book.toc());
+        let mut facts = info.clone();
+        facts.navigation = None;
+        assert_eq!(facts, book.info());
+    }
+
+    /// 壊した本でも panic せず、開けるならその目次と同じものを返す。
+    #[test]
+    fn damaged_kf8_contents_are_those_of_the_opened_book_or_none() {
+        let (_, clear) = KF8[0];
+        let check = |damaged: &[u8], what: &str| {
+            let found = std::panic::catch_unwind(|| {
+                with_navigation().open_info_reader(Cursor::new(damaged), Format::Mobi)
+            });
+            let Ok(found) = found else {
+                panic!("{what}");
+            };
+            let Some(navigation) = found.ok().and_then(|info| info.navigation().cloned()) else {
+                return;
+            };
+            let Ok(Ok(book)) = std::panic::catch_unwind(|| open_bytes(damaged, Format::Mobi))
+            else {
+                return;
+            };
+            let opened = without_positions(book.toc());
+            assert_eq!(without_positions(navigation.toc()), opened, "{what}");
+            assert_eq!(navigation.chapters().len(), book.chapters().len(), "{what}");
+        };
+        for length in 0..clear.len() {
+            check(&clear[..length], &format!("cut at {length}"));
+        }
+        for at in 0..clear.len() {
+            for byte in [0, 1, 0x80, 0xff] {
+                let mut damaged = clear.to_vec();
+                damaged[at] = byte;
+                check(&damaged, &format!("{byte} at {at}"));
+            }
         }
     }
 
     /// 見出しと表紙は読めて、本文は読めない。
     #[test]
     fn a_book_whose_text_cannot_be_read_still_gives_its_facts() {
-        let (_, clear) = SAMPLES[0];
-        let mut bytes = clear.to_vec();
+        let mut bytes = MOBI6.to_vec();
         let record0 = u32::from_be_bytes(bytes[78..82].try_into().unwrap()) as usize;
         // どの読み手も知らない圧縮の番号。
         bytes[record0..record0 + 2].copy_from_slice(&9u16.to_be_bytes());

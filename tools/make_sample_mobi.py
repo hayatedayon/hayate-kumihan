@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Generate self-made MOBI/AZW3 test fixtures (no third-party
 material): a PalmDOC-compressed MOBI6, a HUFF/CDIC MOBI6, a
-KF8-only AZW3, a dual MOBI6+KF8 file, and a KF8-only AZW3 that
-is HUFF/CDIC compressed (see `main`).
+KF8-only AZW3, a dual MOBI6+KF8 file, a KF8-only AZW3 that
+is HUFF/CDIC compressed, and one with a longer table of contents
+(see `main`).
 
 Usage: python3 tools/make_sample_mobi.py [output-directory]
-Writes sample.mobi, sample-huff.mobi, sample.azw3, sample-dual.azw3 and
-sample-huff-kf8.azw3 into the directory (created if missing). Without an
+Writes sample.mobi, sample-huff.mobi, sample.azw3, sample-dual.azw3,
+sample-huff-kf8.azw3 and sample-contents.azw3 into the directory (created if missing). Without an
 argument it writes crates/kumihan/tests/fixtures/, which replaces the
 fixtures the tests read.
 """
@@ -313,17 +314,19 @@ KF8_CHAPTERS = [
 KF8_CSS = "body { writing-mode: vertical-rl; } p { text-indent: 1em; }"
 
 
-def kf8_section(compression=2, first_flow_text_len=False):
+def kf8_section(compression=2, first_flow_text_len=False,
+                chapters=KF8_CHAPTERS, contents=None):
     """Returns (records, info) for a KF8 section whose header
     record is records[0]; index fields are section-relative.
     `first_flow_text_len` puts only the HTML flow in the PalmDOC text
     length, as real KF8 files do (the CSS flow comes after it and is
-    found through FDST)."""
+    found through FDST). `contents` replaces the one entry a chapter of
+    the table of contents with (label, chapter or None, depth) rows."""
     flow = bytearray()
     skeletons = []
     fragments = []
     frag_cncx = Cncx()
-    for i, (_, body) in enumerate(KF8_CHAPTERS):
+    for i, (_, body) in enumerate(chapters):
         shell = (f'<html xmlns="http://www.w3.org/1999/xhtml"><head>'
                  f"<title>{TITLE}</title>"
                  f'<link href="kindle:flow:0001?mime=text/css" rel="stylesheet"/>'
@@ -371,11 +374,17 @@ def kf8_section(compression=2, first_flow_text_len=False):
     records += indx([(1, 1, 3), (6, 2, 12)], skel_entries)
     ncx_cncx = Cncx()
     ncx_entries = []
-    for i, ((label, _), (start, _, _)) in enumerate(zip(KF8_CHAPTERS, skeletons)):
-        end = skeletons[i + 1][0] if i + 1 < len(skeletons) else html_len
+    if contents is None:
+        contents = [(label, i, 0) for i, (label, _) in enumerate(chapters)]
+    for i, (label, chapter, depth) in enumerate(contents):
+        position, length = [], []
+        if chapter is not None:
+            start = skeletons[chapter][0]
+            end = skeletons[chapter + 1][0] if chapter + 1 < len(skeletons) else html_len
+            position, length = [start], [end - start]
         ncx_entries.append(
-            (str(i).encode(),
-             [[start], [end - start], [ncx_cncx.add(label)], [0], [i, 0]]))
+            (f"{i:03d}".encode() if len(contents) > 2 else str(i).encode(),
+             [position, length, [ncx_cncx.add(label)], [depth], [i, 0]]))
     ncx_at = len(records)
     records += indx([(1, 1, 1), (2, 1, 2), (3, 1, 4), (4, 1, 8), (6, 2, 16)],
                     ncx_entries, cncx_count=1)
@@ -449,6 +458,15 @@ def main(out_dir):
         (201, u32(0)), (524, b"ja"), (527, b"rtl"),
     ])
     (out / "sample-huff-kf8.azw3").write_bytes(palmdb(TITLE, records))
+    # KF8 with many chapters and a table of contents that nests, goes back
+    # and forth, and has a row without a position and one without a label.
+    chapters = [(f"第{i + 1}章", f"<h1>第{i + 1}章</h1><p>本文。</p>") for i in range(40)]
+    contents = [("後ろの章", 39, 0), ("その節", 20, 1), ("深い行", 21, 12),
+                ("位置の無い行", None, 0), ("", 3, 0), ("初めの章", 0, 0)]
+    contents += [(label, i, 0) for i, (label, _) in enumerate(chapters)]
+    records, info = kf8_section(chapters=chapters, contents=contents)
+    records[0] = kf8_header(info, [(100, AUTHOR.encode()), (524, b"ja")])
+    (out / "sample-contents.azw3").write_bytes(palmdb(TITLE, records))
     print("wrote", sorted(p.name for p in out.glob("sample*")))
 
 

@@ -1057,7 +1057,7 @@ impl OpenOptions {
     /// [`BookInfo::navigation`](crate::BookInfo::navigation) then gives. Off by
     /// default: a list of books does not need them.
     ///
-    /// For an EPUB, a comic zip and a PDF only what holds the contents is read
+    /// For an EPUB, a comic zip, a PDF and a KF8 book only what holds the contents is read
     /// besides what is read anyway. Every other format is opened; see
     /// [`BookNavigation`](crate::BookNavigation).
     #[must_use]
