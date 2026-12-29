@@ -8,7 +8,7 @@
 //! `noteref` link. Char offsets index into the chapter plain
 //! text, like everywhere else in this crate.
 
-use crate::anchor_table::Notes;
+use crate::anchor_table::{Anchors, Notes};
 use crate::book::{is_retryable_read, Book};
 use crate::contents::chapter_indexes;
 #[cfg(test)]
@@ -865,8 +865,8 @@ fn stop_if_cancelled(cancel: Option<&CancelToken>) -> crate::Result<()> {
     }
 }
 
-/// 本の注の一覧を作る。章は `load` で 1 つずつ受け取り、使い終えたら手放す。型のある注と参照を
-/// 全部の章から集めてから、まだ注の分からない参照がある行き先の章だけをもう 1 度受け取る。
+/// 本の注の一覧を作る。章は `load` で 1 つずつ受け取り、使い終えたら手放す。一覧が上限で切れても、
+/// 全部の章を 1 度は受け取る。型のある注と参照を全部の章から集めてから、まだ注の分からない参照がある行き先の章だけをもう 1 度受け取る。
 /// `keep_text` が偽なら、一覧の字を持たない。`Err` は `load` の失敗と取り消し。
 fn collect_footnotes<'p>(
     book: &Book,
@@ -881,15 +881,20 @@ fn collect_footnotes<'p>(
     let mut truncated = false;
     let mut references: Vec<RawReference> = Vec::new();
     let mut references_cut = false;
-    'chapters: for ci in 0..book.chapters.len() {
+    let mut full = false;
+    for ci in 0..book.chapters.len() {
         stop_if_cancelled(cancel)?;
         let chapter = load(ci)?;
+        // 一覧が上限に達した後の章も受け取る。読めない章と `id` の表は、`load` の側が残す。
+        if full {
+            continue;
+        }
         let typed = typed_notes(ci, &chapter);
         truncated |= typed.truncated;
         for mut note in typed.notes {
             if listed.full() {
-                truncated = true;
-                break 'chapters;
+                full = true;
+                break;
             }
             listed.note(&note);
             if !keep_text {
@@ -898,17 +903,18 @@ fn collect_footnotes<'p>(
             notes.push(note);
         }
         for id in typed.textless {
-            if listed.full() {
-                truncated = true;
-                break 'chapters;
+            if full || listed.full() {
+                full = true;
+                break;
             }
             listed.textless(&id);
             textless.insert((ci, id));
         }
-        if !references_cut {
+        if !full && !references_cut {
             references_cut = references_in(&chapter_names, ci, &chapter, &mut references);
         }
     }
+    truncated |= full;
     if truncated {
         return Ok(Collected {
             notes,
@@ -1330,20 +1336,17 @@ fn not_read() -> ParsedChapter {
 /// 読んだ章の `id` の表も残す。
 fn read_notes(book: &Book, cancel: Option<&CancelToken>) -> crate::Result<Notes> {
     let mut unread: Vec<UnreadChapter> = Vec::new();
-    // 章の順の `id` の表。章を初めて受け取ったときに抜く。
-    let mut anchors = Vec::with_capacity(book.chapters.len());
+    // 章の番号ごとの `id` の表。章を初めて受け取ったときに抜く。
+    let mut anchors: Vec<Option<crate::Result<Anchors>>> =
+        (0..book.chapters.len()).map(|_| None).collect();
     let mut load = |index: usize| {
-        let first = index == anchors.len();
-        if let Some(unread) = unread.iter().find(|u| u.chapter_index == index) {
-            if first {
-                anchors.push(Err(unread.error.clone()));
-            }
+        if matches!(anchors[index], Some(Err(_))) {
             return Ok(Cow::Owned(not_read()));
         }
         match crate::contents::read_chapter(book, index) {
             Ok(mut chapter) => {
-                if first {
-                    anchors.push(Ok(Arc::new(std::mem::take(&mut chapter.anchors))));
+                if anchors[index].is_none() {
+                    anchors[index] = Some(Ok(Arc::new(std::mem::take(&mut chapter.anchors))));
                 }
                 Ok(Cow::Owned(chapter))
             }
@@ -1351,18 +1354,26 @@ fn read_notes(book: &Book, cancel: Option<&CancelToken>) -> crate::Result<Notes>
                 Err(error)
             }
             Err(error) => {
-                if first {
-                    anchors.push(Err(error.clone()));
-                }
+                // 2 度目の読みで失敗した章も、読めない章にそろえる。
+                anchors[index] = Some(Err(error.clone()));
                 unread.push(UnreadChapter::new(index, error));
                 Ok(Cow::Owned(not_read()))
             }
         }
     };
-    let collected = collect_footnotes(book, &mut load, false, cancel)?;
+    let mut collected = collect_footnotes(book, &mut load, false, cancel)?;
     stop_if_cancelled(cancel)?;
+    // 2 度目の読みで読めなくなった章の注は、一覧から外す。`unread` の章は注の無い章。
+    let read = |chapter: usize| !matches!(anchors[chapter], Some(Err(_)));
+    collected
+        .notes
+        .retain(|note| read(note.range.chapter_index()));
+    collected.textless.retain(|(chapter, _)| read(*chapter));
+    unread.sort_by_key(|unread| unread.chapter_index);
     for (index, found) in anchors.into_iter().enumerate() {
-        book.anchors.keep(index, found);
+        if let Some(found) = found {
+            book.anchors.keep(index, found);
+        }
     }
     Ok(Notes {
         notes: collected.notes,

@@ -1602,3 +1602,59 @@ fn a_list_of_note_references_cut_at_the_limit_says_so() {
         );
     }
 }
+
+/// 注の一覧が切れた本でも、切れた所より後ろの章を読み、読めない章を知らせて、`id` の表を残す。
+#[test]
+fn a_cut_list_of_notes_still_reads_the_later_chapters() {
+    use crate::book::read_fault::{arm, Part};
+    let asides: String = (0..10_001)
+        .map(|i| format!("<aside epub:type=\"footnote\" id=\"n{i}\"><p>注</p></aside>"))
+        .collect();
+    let page = |body: &str| {
+        format!("<html xmlns:epub=\"http://www.idpf.org/2007/ops\"><body>{body}</body></html>")
+    };
+    let book = BookBuilder::new()
+        .title("題")
+        .chapter_html(
+            "c0.xhtml",
+            page(&format!("<p><a href=\"c2.xhtml#to\">先へ</a></p>{asides}")),
+        )
+        .chapter_html("fault-past-the-cut.xhtml", page("<p>欠</p>"))
+        .chapter_html("c2.xhtml", page("<p>前</p><p id=\"to\">行き先</p>"))
+        .build()
+        .unwrap();
+    let targets = links_of(&book, 0);
+    let _broken = arm("fault-past-the-cut.xhtml", Part::Xhtml, ErrorKind::Corrupt);
+    let ready = book.prepare_links(&CancelToken::new()).unwrap();
+    assert!(ready.truncated);
+    let unread: Vec<_> = ready.unread.iter().map(|u| u.chapter_index).collect();
+    assert_eq!(unread, [1]);
+    let parses = || {
+        book.anchors
+            .parses
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let before = parses();
+    let at = book.link_position(&targets[0]).unwrap().unwrap();
+    assert_eq!(
+        (at.position.chapter_index, at.anchor),
+        (2, AnchorMatch::Matched)
+    );
+    assert_eq!(parses(), before);
+    let error = crate::notes::footnotes(&book).unwrap_err();
+    assert_eq!(error.chapter_index(), Some(1));
+}
+
+/// 一覧を作る 2 度目の読みで読めなくなった章は、読めない章として知らせ、表もそろえる。
+#[test]
+fn a_chapter_lost_between_the_two_readings_counts_as_unread() {
+    use crate::book::read_fault::{arm_after, Part};
+    let book = linked_notes("fault-note-lost.xhtml");
+    let targets = links_of(&book, 1);
+    let _broken = arm_after("fault-note-lost.xhtml", Part::Xhtml, ErrorKind::Corrupt, 1);
+    let ready = book.prepare_links(&CancelToken::new()).unwrap();
+    let unread: Vec<_> = ready.unread.iter().map(|u| u.chapter_index).collect();
+    assert_eq!(unread, [2]);
+    let at = book.link_position(&targets[0]).unwrap().unwrap();
+    assert_eq!(at.anchor, AnchorMatch::UnreadableChapter);
+}
