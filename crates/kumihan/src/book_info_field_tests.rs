@@ -1,9 +1,9 @@
-//! 書誌の欄（シリーズ、日付）を、本を開く時と書誌だけを読む時の両方で確かめる。
+//! 書誌の欄（シリーズ、日付、表紙）を、本を開く時と書誌だけを読む時の両方で確かめる。
 
 use std::io::{Cursor, Write};
 
 use crate::formats::Format;
-use crate::{open_bytes, open_info_reader, Metadata};
+use crate::{open_bytes, open_info_reader, BookWarningKind, Metadata};
 
 fn zip_of(entries: &[(&str, &str)]) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -16,19 +16,23 @@ fn zip_of(entries: &[(&str, &str)]) -> Vec<u8> {
 }
 
 #[cfg(feature = "epub")]
-fn epub(metadata: &str) -> Vec<u8> {
+fn epub(metadata: &str, manifest: &str, more: &[(&str, &str)]) -> Vec<u8> {
     let container = "<container><rootfiles><rootfile full-path=\"p.opf\" \
         media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
     let opf = format!(
         "<package version=\"3.0\"><metadata>{metadata}</metadata><manifest>\
-         <item id=\"c\" href=\"c.xhtml\" media-type=\"application/xhtml+xml\"/>\
+         <item id=\"c\" href=\"c.xhtml\" media-type=\"application/xhtml+xml\"/>{manifest}\
          </manifest><spine><itemref idref=\"c\"/></spine></package>"
     );
-    zip_of(&[
+    let mut entries = vec![
         ("META-INF/container.xml", container),
         ("p.opf", opf.as_str()),
-        ("c.xhtml", "<html><body><p>text</p></body></html>"),
-    ])
+    ];
+    if !more.iter().any(|(name, _)| *name == "c.xhtml") {
+        entries.push(("c.xhtml", "<html><body><p>text</p></body></html>"));
+    }
+    entries.extend_from_slice(more);
+    zip_of(&entries)
 }
 
 fn both_metadata(bytes: &[u8], format: Format) -> [Metadata; 2] {
@@ -46,13 +50,13 @@ fn both_metadata(bytes: &[u8], format: Format) -> [Metadata; 2] {
 fn a_calibre_series_is_read_unless_the_book_declares_a_collection() {
     let calibre = "<meta name=\"calibre:series\" content=\"連作 &amp; 外伝\"/>\
         <meta name=\"calibre:series_index\" content=\"2.5\"/>";
-    for metadata in both_metadata(&epub(calibre), Format::Epub) {
+    for metadata in both_metadata(&epub(calibre, "", &[]), Format::Epub) {
         assert_eq!(metadata.series.as_deref(), Some("連作 & 外伝"));
         assert_eq!(metadata.series_index.as_deref(), Some("2.5"));
     }
     // 番号は、名前を取った側の物だけを使う。
     let both = format!("{calibre}<meta property=\"belongs-to-collection\">叢書</meta>");
-    for metadata in both_metadata(&epub(&both), Format::Epub) {
+    for metadata in both_metadata(&epub(&both, "", &[]), Format::Epub) {
         assert_eq!(metadata.series.as_deref(), Some("叢書"));
         assert_eq!(metadata.series_index, None);
     }
@@ -213,4 +217,24 @@ fn an_epub_whose_documents_are_utf_16_is_read() {
     assert_eq!(book.toc[0].label, "章");
     let info = open_info_reader(Cursor::new(&bytes), Format::Epub).unwrap();
     assert_eq!(info.title(), "題");
+}
+
+#[cfg(feature = "epub")]
+#[test]
+fn a_cover_the_archive_does_not_hold_is_not_a_cover() {
+    let manifest = "<item id=\"v\" href=\"gone.png\" media-type=\"image/png\" \
+        properties=\"cover-image\"/>";
+    let bytes = epub("", manifest, &[]);
+    let book = open_bytes(&bytes, Format::Epub).unwrap();
+    assert!(book.cover().is_none());
+    let missing = |warnings: &[crate::BookWarning]| {
+        warnings
+            .iter()
+            .filter(|w| w.kind == BookWarningKind::ResourceMissing)
+            .count()
+    };
+    assert_eq!(missing(book.warnings()), 1);
+    let info = open_info_reader(Cursor::new(&bytes), Format::Epub).unwrap();
+    assert!(info.cover().is_none() && info.is_cover_known());
+    assert_eq!(missing(info.warnings()), 1);
 }

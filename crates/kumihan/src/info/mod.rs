@@ -235,8 +235,8 @@ impl BookInfo {
         &self.metadata
     }
 
-    /// The cover, when the book declares one. It carries the image bytes when
-    /// the image is within the cover limit (16 MiB).
+    /// The cover, when the book declares one and holds it. It carries the
+    /// image bytes when the image is within the cover limit (16 MiB).
     pub fn cover(&self) -> Option<&Cover> {
         self.cover.as_ref()
     }

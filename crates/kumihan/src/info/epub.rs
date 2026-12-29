@@ -4,7 +4,7 @@
 use std::io::{Read, Seek};
 
 use super::{attach, read_cover, BookInfo, BookNavigation, ChapterInfo, Limits};
-use crate::book::{Cover, OpenOptions, Result, Warnings};
+use crate::book::{BookWarningKind, Cover, OpenOptions, Result, Warnings};
 use crate::book::{Error, MAX_CHAPTERS, MAX_ZIP_ENTRIES};
 use crate::epub::{encrypted_paths, fill_identifier, load_toc, protection_of, resolve_guide};
 use crate::formats::Format;
@@ -77,29 +77,33 @@ pub(super) fn read<R: Read + Seek>(
 
     // The same choice of cover as the full opening, which holds the image only
     // when the manifest lists it as one.
-    let cover = manifest.cover_item(cover_id.as_deref()).map(|item| {
+    let mut warnings = Warnings::default();
+    let cover = manifest.cover_item(cover_id.as_deref()).and_then(|item| {
         let item = cover_effective_item(&manifest, item);
         let mut cover = Cover::new(
             crate::book::resolve_href(&opf_path, &item.href),
             item.media.clone(),
         );
+        if zip.index_for_name(&cover.href).is_none() {
+            warnings.push(BookWarningKind::ResourceMissing, Some(&cover.href));
+            return None;
+        }
+        cover.encrypted = encrypted.contains(&cover.href);
         let is_image = manifest
             .values()
             .map(|other| effective_item(&manifest, other))
             .filter(|other| other.media.starts_with("image/"))
             .any(|other| crate::book::resolve_href(&opf_path, &other.href) == cover.href);
-        cover.encrypted = encrypted.contains(&cover.href);
         if is_image && !cover.encrypted {
             if let Some(bytes) = read_cover(&mut zip, &cover.href, limits) {
                 attach(&mut cover, bytes);
             }
         }
-        cover
+        Some(cover)
     });
 
     // 目次の読みは本を開くときと同じ。章を読まないので、
     // フラグメントが指す文字位置は分からない。
-    let mut warnings = Warnings::default();
     let chapter_count = chapters.len();
     let navigation = (options.navigation && protection == Protection::Unprotected).then(|| {
         let hrefs: Vec<&str> = chapters.iter().map(|c| c.href.as_str()).collect();

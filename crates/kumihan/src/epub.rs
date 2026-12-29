@@ -599,11 +599,15 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
     let chapter_css = prepared.chapter_css;
     let font_orders = prepared.font_orders;
 
-    let cover = manifest.cover_item(cover_id.as_deref()).map(|item| {
+    let cover = manifest.cover_item(cover_id.as_deref()).and_then(|item| {
         let item = cover_effective_item(&manifest, item);
         let mut cover = Cover::new(resolve(&opf_path, &item.href), item.media.clone());
+        if zip.index_for_name(&cover.href).is_none() {
+            warnings.push(BookWarningKind::ResourceMissing, Some(&cover.href));
+            return None;
+        }
         cover.encrypted = encrypted.contains(&cover.href);
-        cover
+        Some(cover)
     });
 
     let chapter_hrefs: Vec<&str> = chapters.iter().map(|c| c.href.as_str()).collect();

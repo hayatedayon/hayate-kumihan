@@ -1754,7 +1754,8 @@ impl Book {
     /// Cover image, when declared (`properties="cover-image"` or
     /// the EPUB 2 `<meta name="cover">`). Bytes are in
     /// the book's images under `cover.href` ([`Book::image`]), or via
-    /// [`Book::cover_bytes`].
+    /// [`Book::cover_bytes`]. A declared image that the book does not
+    /// hold is no cover, and is warned about.
     pub fn cover(&self) -> Option<&Cover> {
         self.cover.as_ref()
     }
