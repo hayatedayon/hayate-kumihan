@@ -754,6 +754,16 @@ fn a_window_of_transformed_and_clipped_boxes_is_that_part_of_the_page() {
     small_windows_agree(&page, "transforms", 0..300);
 }
 
+/// Glyphs far from a window are passed over; the ones whose ink or stroke
+/// reaches into it are not.
+#[test]
+fn a_window_of_large_text_with_wide_lines_is_that_part_of_the_page() {
+    let body = "<p style=\"font-size:48px;-webkit-text-stroke:12px red\">永Agy永Agy永Agy</p>\
+                <p style=\"font-size:12px\">本の字の行。Agy本の字の行。</p>";
+    let page = boxes_page(body, false);
+    small_windows_agree(&page, "wide lines", 0..300);
+}
+
 #[test]
 fn a_window_of_two_overlapping_backdrop_filters_is_that_part_of_the_page() {
     let body = format!(

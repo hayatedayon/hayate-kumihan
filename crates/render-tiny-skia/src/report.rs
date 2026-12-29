@@ -149,6 +149,11 @@ impl RenderOptions {
 
     /// Draw only this part of the page, into a pixmap of its size. Where the
     /// window reaches past the page, the pixmap is transparent.
+    ///
+    /// Glyphs well away from the window are passed over without asking the
+    /// fonts for them. A font can hold a glyph that reaches more than two ems
+    /// past its cell; such a part is not drawn in a window that the rest of
+    /// the glyph is far from.
     pub fn with_window(mut self, window: impl Into<Option<PixelRect>>) -> Self {
         self.window = window.into();
         self

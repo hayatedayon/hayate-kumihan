@@ -1246,6 +1246,25 @@ fn line_only(piece: &Piece<'_>) -> Option<hayate_kumihan::display::TextStroke> {
     e.stroke.filter(|_| plain)
 }
 
+/// How far past its cell, in ems, a glyph may be drawn and still be found in a
+/// window: room for ink outside the cell and for half of the widest stroke.
+const GLYPH_REACH_EMS: f32 = 3.0;
+
+/// Whether `piece` is a glyph so far from the wanted part of the sheet that its
+/// image need not be looked up. The piece is placed already.
+#[inline]
+fn far_glyph(piece: &Piece<'_>, scale: f32, drawn: Option<Area>) -> bool {
+    let (Piece::Glyph(g, _), Some(drawn)) = (piece, drawn) else {
+        return false;
+    };
+    let cell = g.cell();
+    let reach = GLYPH_REACH_EMS * g.font_size();
+    (cell.x - reach) * scale >= drawn.x1 as f32
+        || (cell.x + cell.width + reach) * scale <= drawn.x0 as f32
+        || (cell.y - reach) * scale >= drawn.y1 as f32
+        || (cell.y + cell.height + reach) * scale <= drawn.y0 as f32
+}
+
 fn item_effects(piece: &Piece<'_>) -> ItemEffects {
     let e = piece.effects();
     // Only rectangles and images carry a blend mode on the page.
@@ -1795,14 +1814,20 @@ impl Renderer {
         origin: (i64, i64),
         drawn: Option<Area>,
     ) {
+        let mut far = 0;
         let made: Vec<_> = run
             .take_while(|_| !stopped(self.images.cancel.as_ref()))
-            .map(|piece| {
+            .filter_map(|piece| {
                 let piece = placed_piece(piece, scale, origin);
+                if far_glyph(&piece, scale, drawn) {
+                    far += 1;
+                    return None;
+                }
                 let plain = Plain::new(fonts, &piece, scale, self.images.cancel.as_ref());
-                (piece, plain)
+                Some((piece, plain))
             })
             .collect();
+        self.report.items_skipped += far;
         for part in parts {
             for (item, plain) in &made {
                 if stopped(self.images.cancel.as_ref()) {
@@ -1873,6 +1898,10 @@ impl Renderer {
             }
         }
         if !has_effects {
+            if far_glyph(item, scale, drawn) {
+                self.report.items_skipped += 1;
+                return;
+            }
             let plain = Plain::new(fonts, item, scale, self.images.cancel.as_ref());
             if meets(plain.area) || backdrop {
                 let outcome = plain.draw(pixmap, item, &mut self.images, Part::Both);
