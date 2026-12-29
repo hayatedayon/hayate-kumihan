@@ -9,8 +9,8 @@ larger versions and assemblies for "(", the radical and the sum sign; "bad"
 sets the constants outside the accepted ranges and has none of them; "pieces"
 has no MATH table and maps the three parts of a tall "(" to their code points,
 for fences built without a table; "cff" is "good" with CFF outlines and also the
-three parts of "(" and a horizontal assembly of
-the arrow. An
+three parts of "(", a horizontal assembly of the
+arrow and an ideographic full stop. An
 existing file is never overwritten.
 """
 import os
@@ -38,6 +38,9 @@ CHARS[0x2192] = "arrow"
 # Boxes centred on the axis (name: bottom, top).
 CHARS[0x5E] = "hat"
 CENTRED = {"minus": (280, 360), "arrow": (250, 390), "hat": (500, 650)}
+if variant == "cff":
+    # An ideographic full stop that sits in the lower left, as in Japanese fonts.
+    CHARS[0x3002] = "kuten"
 if variant in ("pieces", "cff"):
     for code in (0x239B, 0x239C, 0x239D):
         CHARS[code] = f"u{code:x}"
@@ -67,6 +70,9 @@ WIDE = {name: 800 for name in TALL}
 glyphs = {name: box(WIDE.get(name, 600), TALL.get(name, PIECES.get(name, 700))) for name in order}
 for name, (bottom, top) in CENTRED.items():
     glyphs[name] = box(600, top, bottom)
+if variant == "cff":
+    glyphs["kuten"] = box(400, 250)
+    WIDE["kuten"] = 1000
 if variant != "cff":
     fb.setupGlyf(glyphs)
 fb.setupHorizontalMetrics({name: (WIDE.get(name, 600), 50) for name in order})

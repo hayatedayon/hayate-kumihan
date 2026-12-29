@@ -2647,8 +2647,12 @@ fn every_part_of_a_stretched_fence_stands_for_the_same_character() {
 
 /// 試験の CFF の字体を本の `@font-face` として持つ本。
 fn book_with_cff_math(body: &str) -> Book {
-    const CFF: &[u8] = include_bytes!("../tests/fonts/HayateTestMathCff.otf");
     let css = "@font-face { font-family: emb; src: url(f.otf) } math { font-family: emb }";
+    book_with_cff_math_styled(body, css)
+}
+
+fn book_with_cff_math_styled(body: &str, css: &str) -> Book {
+    const CFF: &[u8] = include_bytes!("../tests/fonts/HayateTestMathCff.otf");
     Inner {
         css: css.to_string(),
         css_files: vec![("OEBPS/c.css".to_string(), css.to_string())],
@@ -2664,16 +2668,6 @@ fn book_with_cff_math(body: &str) -> Book {
         ..Default::default()
     }
     .into_test_book()
-}
-
-/// 本の CFF の字体では表の組み立てを使わないので、使わない部品の数は残りから引かない。
-#[test]
-fn a_cff_font_of_the_book_does_not_spend_parts_it_does_not_place() {
-    let body = format!("<p>{}</p>", mathml(&tall_fences(200), true));
-    let pages = lay_as_published(book_with_cff_math(&body), None);
-    let (all, pointed) = fence_glyphs(&pages);
-    assert_eq!(pointed, 200);
-    assert!(all >= 200 * 10, "{all}");
 }
 
 /// 横に伸びる字は本の CFF の字体でも表の組み立てを使い、部品は同じ高さに並ぶ。
@@ -2810,45 +2804,82 @@ fn three_fences_of_one_row_are_stretched_or_left_together() {
     }
 }
 
-/// 本に入った CFF の字体の字形は量らないので、伸ばす括弧は表の無い字体と同じ道で、部品の字から
-/// 組む。版面からはみ出さず、1 つの字のままにする。
-#[test]
-fn a_cff_font_of_the_book_stretches_fences_without_measuring_its_glyphs() {
+/// 同じ CFF の字体を、本の `@font-face` でなく利用者の字体として使ったときのページ。
+fn lay_with_user_cff(body: &str, language: Option<&str>) -> Vec<Page> {
     const CFF: &[u8] = include_bytes!("../tests/fonts/HayateTestMathCff.otf");
-    let css = "@font-face { font-family: emb; src: url(f.otf) } math { font-family: emb }";
-    let inner = mathml(
-        "<mspace height=\"8em\"/><mo stretchy=\"true\">(</mo><mn>1</mn>",
-        false,
-    );
+    let css = "math, i { font-family: HayateTestMathCff }";
     let book = Inner {
         css: css.to_string(),
         css_files: vec![("OEBPS/c.css".to_string(), css.to_string())],
         chapters: vec![crate::book::ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html><body><p>a{inner}b</p></body></html>").into(),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
-        fonts: [("OEBPS/f.otf".to_string(), std::sync::Arc::new(CFF.to_vec()))]
-            .into_iter()
-            .collect(),
         ..Default::default()
     }
     .into_test_book();
-    let pages = lay_as_published(book, None);
-    let parts: Vec<_> = glyphs(&pages)
-        .into_iter()
-        .filter(|g| matches!(g.source_char(), '(' | '\u{239b}'..='\u{239d}'))
-        .collect();
-    assert!(parts.len() > 3, "{}", parts.len());
-    assert_eq!(
-        parts.iter().filter(|g| !g.text_range().is_empty()).count(),
-        1
-    );
-    assert!(
-        parts.iter().all(|g| g.cell().x + g.cell().width <= 570.5),
-        "{parts:?}"
-    );
+    let mut book = book;
+    book.metadata.language = language.map(str::to_string);
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let family = engine
+        .load_user_font_bytes(SERIF)
+        .unwrap()
+        .families
+        .remove(0);
+    engine.load_user_font_bytes(CFF).unwrap();
+    let settings = LayoutSettings {
+        font_family: family,
+        page_width: 600.0,
+        page_height: 600.0,
+        margin: Some(30.0),
+        ..Default::default()
+    };
+    engine
+        .session(book)
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages
+}
+
+/// 本の CFF の字体も字形を量り、同じ字体を利用者が入れたときと同じに組む。伸ばす字形と部品、
+/// 根号、大きな演算子、アクセント、約物の詰めを見る。
+#[test]
+fn a_cff_font_of_the_book_is_measured_like_the_same_user_font() {
+    let formula = |inner: &str| format!("<p>a{}b</p>", mathml(inner, true));
+    for body in [
+        formula("<mspace height=\"1em\"/><mo stretchy=\"true\">(</mo><mn>1</mn>"),
+        formula("<mspace height=\"8em\"/><mo stretchy=\"true\">(</mo><mn>1</mn>"),
+        formula("<msqrt><mfrac><mn>1</mn><mn>2</mn></mfrac></msqrt>"),
+        formula("<munderover><mo>\u{2211}</mo><mn>1</mn><mn>2</mn></munderover><mi>x</mi>"),
+        formula("<mover accent=\"true\"><mi>x</mi><mo>^</mo></mover>"),
+        "<p><i>\u{3002}\u{3002}</i>\u{3042}</p>".to_string(),
+    ] {
+        let css = "@font-face { font-family: emb; src: url(f.otf) } math, i { font-family: emb }";
+        let mut book = book_with_cff_math_styled(&body, css);
+        // 量れないと、約物の詰めは言語だけで決まる。繁体の本で、字形から決まることを見る。
+        book.metadata.language = Some("zh-Hant".to_string());
+        let placed = |pages: &[Page]| -> Vec<(u16, [i32; 4])> {
+            glyphs(pages)
+                .iter()
+                .map(|g| {
+                    let c = g.cell();
+                    let px = [c.x, c.y, c.width, c.height].map(|v| (v * 16.0).round() as i32);
+                    (g.glyph_id, px)
+                })
+                .collect()
+        };
+        assert_eq!(
+            placed(&lay_as_published(book, None)),
+            placed(&lay_with_user_cff(&body, Some("zh-Hant"))),
+            "{body}"
+        );
+    }
 }
 
 #[path = "math_stack_tests.rs"]

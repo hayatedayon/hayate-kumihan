@@ -166,7 +166,7 @@ pub(super) struct Shaper<'a> {
 
 /// 字形の描く形が、送る向きの前半分に収まるか。横は字の左半分、縦で立てる字は上半分（和文の字体の
 /// 字の枠の上端は、基線の 0.88em 上）。外形を読めない字形（ビットマップの字体など）は、収まるとみる。
-/// 本に入った CFF の字体は、輪郭をたどらないので分からず、`None`。
+/// 本に入った CFF・CFF2 の字体の字形で、量れない物は分からず、`None`。
 /// 描画の基線の位置（枠の上端から 0.88em）を変えるときは、この判定も一緒に変える。
 fn ink_in_front_half(
     fs: &FontSystem,
@@ -180,8 +180,7 @@ fn ink_in_front_half(
     fs.db()
         .with_face_data(font, |data, index| {
             let mut walk = |units| meter.right_bottom_top(font, data, index, units, glyph, stopped);
-            let cff: Option<&mut super::math_table::CffBoxes> = (!book).then_some(&mut walk as _);
-            let Some(b) = super::math_table::glyph_box(data, index, glyph, cff) else {
+            let Some(b) = super::math_table::glyph_box(data, index, glyph, &mut walk) else {
                 return (!book || !super::math_table::needs_outline_for_box(data, index))
                     .then_some(true);
             };
@@ -785,19 +784,13 @@ impl<'a> Shaper<'a> {
         if let Some(found) = self.math_inks.get(&(id, glyph)) {
             return *found;
         }
-        let book = self
-            .fs
-            .db()
-            .face(id)
-            .is_some_and(crate::fonts::is_book_face);
         let shared = self.shared;
         let stopped = || shared.is_some_and(super::RunShared::cancelled);
         let meter = &mut self.cff_meter;
         let found = self.fs.get_font(id).and_then(|font| {
             let (data, index) = (font.data(), font.index());
             let mut walk = |units| meter.right_bottom_top(id, data, index, units, glyph, &stopped);
-            let cff: Option<&mut super::math_table::CffBoxes> = (!book).then_some(&mut walk as _);
-            super::math_table::ink(data, index, glyph, cff)
+            super::math_table::ink(data, index, glyph, &mut walk)
         });
         if self.math_inks.len() < 4096 {
             self.math_inks.insert((id, glyph), found);
