@@ -2599,9 +2599,21 @@ fn split_nested_body(body: &str) -> (String, Vec<(String, String)>) {
     (decls, chunks)
 }
 
+thread_local! {
+    /// 規則ごとのセレクタの上限で、何かを落としたか。規則を読む所が、読む前に戻して読んだ後に見る。
+    static SELECTOR_PAST_LIMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn note_selector_past_limit() {
+    SELECTOR_PAST_LIMIT.set(true);
+}
+
 /// 規則の前書きを、セレクタの並びにする。
 fn parse_rule_selectors(prelude: &str) -> Arc<[Selector]> {
     let parts = split_top_level(prelude, ',');
+    if parts.len() > MAX_SELECTORS_PER_RULE {
+        note_selector_past_limit();
+    }
     // 残す列は、初めから要る大きさで確保する（あとで縮めると、規則ごとに確保し直す）。
     let mut selectors = Vec::with_capacity(parts.len().min(MAX_SELECTORS_PER_RULE));
     selectors.extend(
@@ -2618,13 +2630,15 @@ fn parse_rule_selectors(prelude: &str) -> Arc<[Selector]> {
 fn parse_nested_selectors(parent: &Arc<NestParent>, prelude: &str) -> (Arc<[Selector]>, usize) {
     let mut selectors = Vec::new();
     let mut deepest = 0;
-    for part in split_top_level(prelude, ',')
-        .iter()
-        .take(MAX_SELECTORS_PER_RULE)
-    {
+    let parts = split_top_level(prelude, ',');
+    if parts.len() > MAX_SELECTORS_PER_RULE {
+        note_selector_past_limit();
+    }
+    for part in parts.iter().take(MAX_SELECTORS_PER_RULE) {
         let part = part.trim();
         let depth = parent.depth + 1 + paren_depth(part);
         if depth > MAX_SELECTOR_NESTING {
+            note_selector_past_limit();
             continue;
         }
         let selector = if has_nesting_selector(part) {
@@ -2645,6 +2659,7 @@ fn parse_relative_selector(parent: &Arc<NestParent>, part: &str) -> Option<Selec
     let (combinator, rest) = split_leading_combinator(part);
     let inner = parse_selector(rest, Some(parent))?;
     if inner.parts.len() >= MAX_SELECTOR_PARTS {
+        note_selector_past_limit();
         return None;
     }
     let mut pseudos = Vec::with_capacity(1);
@@ -3022,6 +3037,7 @@ impl StyleSheet {
             return;
         }
         let mut decls = parse_decls(decls_text);
+        self.left_out |= decls.len() > MAX_DECLS_PER_RULE;
         decls.truncate(MAX_DECLS_PER_RULE);
         for (_, value, _) in &mut decls {
             if let Some(short) = name_data_urls(value, &mut self.data_urls) {
@@ -3402,6 +3418,7 @@ impl StyleSheet {
             self.left_out = true;
             return;
         }
+        SELECTOR_PAST_LIMIT.set(false);
         let (selectors, len, paren) = match &ctx.parent {
             Some(parent) => {
                 let len = nested_selector_len(parent.len, prelude);
@@ -3417,6 +3434,7 @@ impl StyleSheet {
                 paren_depth(prelude),
             ),
         };
+        self.left_out |= SELECTOR_PAST_LIMIT.get();
         let (decls, chunks) = split_nested_body(body);
         if !decls.trim().is_empty() {
             self.emit_rule(Arc::clone(&selectors), &decls, origin, ctx);
@@ -8287,14 +8305,22 @@ fn paren_depth(s: &str) -> usize {
 
 /// 括弧の入れ子が `MAX_SELECTOR_NESTING` を超えるか。
 fn selector_nesting_exceeds_limit(s: &str) -> bool {
-    paren_depth(s) > MAX_SELECTOR_NESTING
+    let exceeds = paren_depth(s) > MAX_SELECTOR_NESTING;
+    if exceeds {
+        note_selector_past_limit();
+    }
+    exceeds
 }
 
 fn parse_selector_list(s: &str, nest: Option<&Arc<NestParent>>) -> Vec<Selector> {
     if selector_nesting_exceeds_limit(s) {
         return Vec::new();
     }
-    split_top_level(s, ',')
+    let parts = split_top_level(s, ',');
+    if parts.len() > MAX_SELECTORS_PER_RULE {
+        note_selector_past_limit();
+    }
+    parts
         .iter()
         .take(MAX_SELECTORS_PER_RULE)
         .filter_map(|part| parse_selector(part.trim(), nest))
@@ -8372,6 +8398,7 @@ fn parse_selector(s: &str, nest: Option<&Arc<NestParent>>) -> Option<Selector> {
                 };
                 parts.push((combinator, compound));
                 if parts.len() > MAX_SELECTOR_PARTS {
+                    note_selector_past_limit();
                     return None;
                 }
                 pending = None;
@@ -12423,6 +12450,35 @@ mod tests {
     use crate::html::ElemRef;
 
     /// `inset()` の `round` は、4 隅と縦横で同じ長さのときだけ角を丸める。
+    #[test]
+    fn what_a_single_rule_leaves_out_is_told() {
+        let selectors = |n: usize| format!("{} {{ color: red }}", vec!["p"; n].join(","));
+        let parts = |n: usize| format!("{} {{ color: red }}", vec!["p"; n].join(" "));
+        let in_is = |n: usize| format!(":is({}) {{ color: red }}", vec!["p"; n].join(","));
+        let nested = |n: usize| {
+            let selector = "p:is(".repeat(n) + "p" + &")".repeat(n);
+            format!("{selector} {{ color: red }}")
+        };
+        let inside = |n: usize| format!("div {{ {} }}", selectors(n));
+        let decls = |n: usize| format!("p {{ {} }}", "color: red; ".repeat(n));
+        type Sheet<'a> = &'a dyn Fn(usize) -> String;
+        let cases: [(&str, Sheet<'_>, usize); 6] = [
+            ("selectors", &selectors, MAX_SELECTORS_PER_RULE),
+            ("parts", &parts, MAX_SELECTOR_PARTS),
+            ("in :is", &in_is, MAX_SELECTORS_PER_RULE),
+            ("parentheses", &nested, MAX_SELECTOR_NESTING),
+            ("nested rule", &inside, MAX_SELECTORS_PER_RULE),
+            ("declarations", &decls, MAX_DECLS_PER_RULE),
+        ];
+        for (what, css, max) in cases {
+            assert!(!StyleSheet::parse(&css(max)).left_out(), "{what} at {max}");
+            assert!(
+                StyleSheet::parse(&css(max + 1)).left_out(),
+                "{what} past {max}"
+            );
+        }
+    }
+
     #[test]
     fn an_inset_rounds_only_equal_circular_corners() {
         let ctx = ctx();
