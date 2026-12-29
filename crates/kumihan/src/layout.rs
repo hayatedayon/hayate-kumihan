@@ -23762,6 +23762,7 @@ fn layout_chapters_inner(
             break;
         }
         let i = chapter.index;
+        shaper.start_chapter();
         if n > 0 {
             segments.push(Segment::PageBreak(None, Some(0)));
         }

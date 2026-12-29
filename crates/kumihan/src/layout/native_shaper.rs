@@ -432,6 +432,11 @@ impl NativeShaper {
         self.singles.off = chapter_chars < SINGLE_MIN_CHARS;
     }
 
+    /// 次の章を組み始める。1 字の語の表の、枠を捨てた回数を数え直す（覚えた字はそのまま使う）。
+    pub(super) fn start_chapter(&mut self) {
+        self.singles.evictions = 0;
+    }
+
     /// 章の余地の初めの値。
     pub(super) fn allowance(&self) -> usize {
         self.allowance
@@ -1647,10 +1652,16 @@ const SINGLE_ENTRIES: usize = 4096;
 const SINGLE_FACES: usize = 8;
 /// 1 章で枠を捨てる回数の上限。枠の数より多くの書式が語ごとに替わる章では、捨てては作るだけで表が
 /// 効かないので、この回数の後は新しい書式の枠を作らない（今ある枠は使い続ける）。
-const SINGLE_EVICTIONS: u32 = 16;
+pub(super) const SINGLE_EVICTIONS: u32 = 16;
 /// これより字の少ない章では、表を持たない。同じ字がくり返し出ないうちに章が終わり、表の確保が増える
 /// だけになる。章の字数は `limit_to_chapter` で受け取るので、呼ばない使い方では表を持つ。
 const SINGLE_MIN_CHARS: usize = 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// このスレッドで、1 字の語の表の枠を捨てた回数。
+    pub(super) static SINGLE_EVICTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 
 /// 1 字の語の結果の表。仮名や漢字は 1 字ずつの語になるので、同じ書式で同じ字をもう 1 度組むときは、
 /// 候補の面を辿らず、字だけで引く。
@@ -1668,7 +1679,7 @@ struct Singles {
     current: Option<(bool, Option<usize>)>,
     /// 区間の頭で枠を引くたびに進める。いちばん長く使っていない枠を捨てるのに使う。
     clock: u64,
-    /// この章で枠を捨てた回数。
+    /// この章で枠を捨てた回数。章の頭（`NativeShaper::start_chapter`）で 0 に戻す。
     evictions: u32,
     /// 短い章では覚えない。
     off: bool,
@@ -1871,6 +1882,8 @@ impl Singles {
     #[inline(never)]
     fn evict_oldest(&mut self, format: Format) -> usize {
         self.evictions += 1;
+        #[cfg(test)]
+        SINGLE_EVICTED.set(SINGLE_EVICTED.get() + 1);
         let mut at = 0;
         for (i, slot) in self.slots.iter().enumerate() {
             if slot.used < self.slots[at].used {
@@ -3555,6 +3568,15 @@ mod tests {
         assert_eq!(shaper.singles.slots.len(), super::SINGLE_SLOTS);
         let chars: usize = shaper.singles.slots.iter().map(|s| s.chars.len()).sum();
         assert_eq!(shaper.singles.total, chars);
+
+        // 上限に達した章の後でも、次の章では新しい書式の枠を作れる。覚えた字は残る。
+        shape(&mut shaper, &mut fs, 900);
+        assert!(!weights(&shaper).contains(&900));
+        shaper.start_chapter();
+        assert_eq!(shaper.singles.total, chars);
+        shape(&mut shaper, &mut fs, 900);
+        assert!(weights(&shaper).contains(&900));
+        assert_eq!(shaper.singles.evictions, 1);
     }
 
     /// 短い章では表を持たない。

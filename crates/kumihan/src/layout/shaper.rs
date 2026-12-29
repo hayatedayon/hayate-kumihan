@@ -315,6 +315,11 @@ impl<'a> Shaper<'a> {
         self
     }
 
+    /// 1 回の呼び出しで章をいくつも組むときに、章の頭で呼ぶ。
+    pub(super) fn start_chapter(&mut self) {
+        self.native.start_chapter();
+    }
+
     /// 本の言語（なければ設定の既定の言語）から決めた地域を渡す。
     pub(super) fn with_han(mut self, han: Option<crate::font_order::HanForm>) -> Self {
         self.han = han;

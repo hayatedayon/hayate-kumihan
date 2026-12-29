@@ -1,7 +1,11 @@
 //! 組版 1 回ぶんの状態（上限で止まった控え）が、ほかの本や章の組版と混ざらないことを確かめる。
 
 use super::book_language_tests::{font_system, plain_book};
-use super::{layout_chapter_of, LayoutCeiling, LayoutOutcome, RunShared, TEST_MATCH_WORK};
+use super::native_shaper::{SINGLE_EVICTED, SINGLE_EVICTIONS};
+use super::{
+    layout_chapter_of, layout_chapters, ChapterText, LayoutCeiling, LayoutOutcome, RunShared,
+    TEST_MATCH_WORK,
+};
 use crate::book::Book;
 use crate::font_order::Os;
 use crate::fonts::FontSystem;
@@ -26,6 +30,42 @@ fn assert_cut(outcome: &LayoutOutcome) {
         "{:?}",
         outcome.cut
     );
+}
+
+/// 章をいくつも 1 回で組むときも、1 字の語の表の枠を捨てる回数は、章ごとに数える。
+#[test]
+fn every_chapter_of_one_call_may_evict_the_single_character_slots() {
+    let mut fs = font_system(Os::Unix, "ja");
+    let book = plain_book(None, 1);
+    // 太さの違う書式が、枠の数より多く、1 字ごとに替わる。
+    let spans: String = (0..1200)
+        .map(|i| {
+            let weight = (i % 8 + 1) * 100;
+            format!("<span style=\"font-weight:{weight}\">あ</span>")
+        })
+        .collect();
+    let xhtml = format!("<html><body><p>{spans}</p></body></html>");
+    let chapter = |index| ChapterText {
+        index,
+        href: "c.xhtml",
+        xhtml: &xhtml,
+        css: None,
+        starts_document: true,
+    };
+    let shared = RunShared::for_call(None, Default::default());
+    let settings = LayoutSettings::default();
+    SINGLE_EVICTED.set(0);
+    let range = [chapter(0), chapter(1)];
+    layout_chapters(
+        &mut fs,
+        &book,
+        &settings,
+        &Default::default(),
+        &range,
+        false,
+        &shared,
+    );
+    assert_eq!(SINGLE_EVICTED.get(), 2 * SINGLE_EVICTIONS);
 }
 
 #[test]
