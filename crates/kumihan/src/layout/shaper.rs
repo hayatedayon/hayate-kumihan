@@ -1007,6 +1007,9 @@ impl Shaper<'_> {
                 continue;
             };
             let factor = target / aspect;
+            if g.font_size <= 0.0 {
+                continue;
+            }
             // 値の丸め（1000 分の 1）の分のずれは掛けない。`from-font` の元の面の大きさが変わらない。
             if (factor - 1.0).abs() < 2e-3 {
                 continue;
@@ -2434,7 +2437,12 @@ fn painted_deco(shaped: Option<&GlyphDeco>, style: &RunStyle) -> Option<Arc<Glyp
     deco.decoration_style = paint.decoration_style;
     deco.decoration_color = paint.decoration_color;
     deco.decoration_thickness = paint.decoration_thickness;
-    deco.underline_place = paint.underline_place;
+    // 下線もリンクも無い字は、位置と側を持たない（縦書きの上線の側も、下線のある字だけが見る）。
+    deco.underline_place = if paint.underline || paint.link.is_some() {
+        paint.underline_place
+    } else {
+        Default::default()
+    };
     let lined = paint.underline || paint.overline || paint.line_through || paint.link.is_some();
     deco.text_color = (lined && paint.color != paint.text_color).then_some(paint.text_color);
     if let Some(mark) = &mut deco.emphasis {
