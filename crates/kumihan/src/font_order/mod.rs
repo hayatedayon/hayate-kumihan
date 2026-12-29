@@ -314,6 +314,8 @@ struct Matches {
     /// 上限がある。漢字・注音を含む組は、漢字の字体の地域ごとに別の並びを持つ（`HeadSlots`）。
     /// 語ごとに引くので、速いハッシュにする。鍵は本の字の文字種の並びなので、種を持つ。
     heads: HashMap<Vec<Script>, HeadSlots, foldhash::fast::RandomState>,
+    /// `heads` に足した組の数。上限に達したら、足した番号がいちばん小さい組を捨てる。
+    heads_added: u64,
 }
 
 /// 家族の、太さがちょうどでない面。同じ側（`MatchKey::same_side`）のものと、違う側のもの（どちらも近い順）。
@@ -330,6 +332,7 @@ struct Near {
 /// 地域の枠が共有の枠と重ならない。
 #[derive(Default)]
 struct HeadSlots {
+    added: u64,
     by_form: [Option<Arc<Vec<Vec<ID>>>>; HanForm::COUNT],
     shared: Option<Arc<Vec<Vec<ID>>>>,
 }
@@ -726,6 +729,7 @@ pub(crate) fn candidates_cached(
             default_other,
             near: HashMap::new(),
             heads: HashMap::default(),
+            heads_added: 0,
         });
     }
     let Some(matches) = cache.current.and_then(|i| cache.matches.get_mut(i)) else {
@@ -745,6 +749,7 @@ pub(crate) fn candidates_cached(
         default_other,
         near,
         heads,
+        heads_added,
     } = matches;
     // 先頭の並びは語によらない。ただし等幅の指定は、語が空のときだけ並びが違う（既定の面だけ）。
     let cacheable = !is_mono || !word.is_empty();
@@ -899,13 +904,24 @@ pub(crate) fn candidates_cached(
     let head = Arc::new(out);
     if cacheable {
         // 上限で捨てるのは、新しい組を足すときだけ（覚えてある組に別の地域の枠を足すときは捨てない）。
-        if !heads.contains_key(scripts) && heads.len() >= HEADS_LIMIT {
-            heads.clear();
-        }
         if let Some(slots) = heads.get_mut(scripts) {
             slots.put(slot, Arc::clone(&head));
         } else {
-            let mut slots = HeadSlots::default();
+            if heads.len() >= HEADS_LIMIT {
+                // 全部を捨てると、上限より多い組が交互に出る章で、語ごとに作り直す。
+                let oldest = heads
+                    .iter()
+                    .min_by_key(|(_, slots)| slots.added)
+                    .map(|(scripts, _)| scripts.clone());
+                if let Some(oldest) = oldest {
+                    heads.remove(&oldest);
+                }
+            }
+            *heads_added += 1;
+            let mut slots = HeadSlots {
+                added: *heads_added,
+                ..HeadSlots::default()
+            };
             slots.put(slot, Arc::clone(&head));
             heads.insert(scripts.to_vec(), slots);
         }

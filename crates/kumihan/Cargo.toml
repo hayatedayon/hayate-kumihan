@@ -72,6 +72,7 @@ sys-locale.workspace = true
 swash.workspace = true
 skrifa.workspace = true
 read-fonts.workspace = true
+# 版を上げたら、`script_of` の範囲を全部の字で比べる試験を見る。
 unicode-script.workspace = true
 harfrust.workspace = true
 foldhash.workspace = true

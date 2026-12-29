@@ -848,10 +848,10 @@ fn every_form_has_its_own_slot_and_its_own_code() {
     assert_eq!(TABLE_FORMS, &all);
 }
 
-/// 覚えてある組に別の地域の枠を足すときは、上限に達していても、ほかの組を捨てない。新しい組を足すときだけ
-/// 全部を捨てる。
+/// 覚えてある組に別の地域の枠を足すときは、上限に達していても、ほかの組を捨てない。新しい組を足すときだけ、
+/// いちばん先に足した組を 1 つ捨てる。
 #[test]
-fn a_new_slot_of_a_remembered_set_does_not_clear_the_others() {
+fn a_new_set_past_the_limit_drops_only_the_oldest_set() {
     let db = han_database();
     let mut cache = MatchCache::default();
     let request = Request {
@@ -895,13 +895,15 @@ fn a_new_slot_of_a_remembered_set_does_not_clear_the_others() {
     // 覚えてある組の別の地域: 捨てない。
     call(&mut cache, HanForm::Ko, &sets[0]);
     assert_eq!(heads(&cache), HEADS_LIMIT);
-    // 新しい組: 全部を捨てて、その 1 つだけが残る。
-    call(
-        &mut cache,
-        HanForm::Ja,
-        &[Script::Han, Script::Hiragana, Script::Katakana],
-    );
-    assert_eq!(heads(&cache), 1);
+    // 新しい組: いちばん先に足した 1 つだけを捨てる。
+    let added = [Script::Han, Script::Hiragana, Script::Katakana];
+    assert!(!sets.iter().any(|set| set[..] == added));
+    call(&mut cache, HanForm::Ja, &added);
+    assert_eq!(heads(&cache), HEADS_LIMIT);
+    let kept = &cache.matches.first().expect("覚え").heads;
+    assert!(!kept.contains_key(&sets[0]));
+    assert!(sets[1..].iter().all(|set| kept.contains_key(set)));
+    assert!(kept.contains_key(&added[..]));
 }
 
 /// 表が地域で変えるのは漢字と注音だけで、ほかの文字種は、5 つの地域で同じ並びを返す（先頭の並びの覚えが
