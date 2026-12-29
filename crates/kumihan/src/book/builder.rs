@@ -346,7 +346,9 @@ impl BookBuilder {
     /// there are more than 5,000 chapters or image pages, a chapter or a style
     /// sheet is over 32 MiB, the chapters are over 256 MiB together, an image is
     /// over 64 MiB, the images are over 768 MiB together, the fonts are over
-    /// 128 MiB together or the common CSS is over 16 MiB.
+    /// 128 MiB together or the common CSS is over 16 MiB; and when the table of
+    /// contents, the landmarks or the page list has more than 10,000 entries,
+    /// or a list of the metadata more than 256.
     ///
     /// Of the common CSS and of the style sheets of a chapter, the first 4 MiB
     /// of each are read.
@@ -387,6 +389,49 @@ impl BookBuilder {
         }
         if chapters.len() > MAX_CHAPTERS {
             return Err(Error::limit_exceeded("chapter count"));
+        }
+        // 渡した物は黙って減らさず、誤りにする。
+        for (name, count) in [
+            ("table of contents", toc.len()),
+            ("landmarks", landmarks.len()),
+            ("page list", page_list.len()),
+        ] {
+            if count > MAX_TOC_ENTRIES {
+                return Err(too_many(name, count, MAX_TOC_ENTRIES));
+            }
+        }
+        let accessibility = &metadata.accessibility;
+        for (name, count) in [
+            ("creators", metadata.creators.len()),
+            ("creator details", metadata.creator_details.len()),
+            ("contributors", metadata.contributors.len()),
+            ("contributor details", metadata.contributor_details.len()),
+            ("subjects", metadata.subjects.len()),
+            ("titles", metadata.titles.len()),
+            ("languages", metadata.languages.len()),
+            ("identifiers", metadata.identifiers.len()),
+            ("meta properties", metadata.meta_properties.len()),
+            ("access modes", accessibility.access_modes.len()),
+            (
+                "sets of sufficient access modes",
+                accessibility.access_mode_sufficient.len(),
+            ),
+            (
+                "access modes in one set",
+                accessibility
+                    .access_mode_sufficient
+                    .iter()
+                    .map(Vec::len)
+                    .max()
+                    .unwrap_or(0),
+            ),
+            ("accessibility features", accessibility.features.len()),
+            ("accessibility hazards", accessibility.hazards.len()),
+            ("conformance claims", accessibility.conforms_to.len()),
+        ] {
+            if count > MAX_METADATA_VALUES {
+                return Err(too_many(name, count, MAX_METADATA_VALUES));
+            }
         }
         let mut parts = BookParts {
             title,
@@ -609,6 +654,14 @@ impl BookBuilder {
         parts.metadata = metadata;
         Ok(parts.into_book())
     }
+}
+
+/// 並びが上限を超えた誤り。どの並びが何件かと、上限を言う。
+fn too_many(name: &str, count: usize, max: usize) -> Error {
+    Error::new(
+        ErrorKind::LimitExceeded,
+        format!("limit exceeded: {count} entries in the {name}, more than {max}"),
+    )
 }
 
 /// どのパスについての話かを添えた、断りのエラー。

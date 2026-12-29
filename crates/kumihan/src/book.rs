@@ -480,6 +480,58 @@ pub(crate) struct BookParts {
     pub(crate) media: bool,
 }
 
+/// `list` を `max` 件までにする。切ったら `true`。
+fn cut<T>(list: &mut Vec<T>, max: usize) -> bool {
+    let over = list.len() > max;
+    list.truncate(max);
+    over
+}
+
+/// 書誌の並びを上限までにする。どれかを切ったら `true`。形式ごとの読み手は上限より 1 件多く
+/// 持ち、切ったことをここで見分ける。
+pub(crate) fn cap_metadata(
+    metadata: &mut Metadata,
+    renditions: &mut Vec<PublicationRendition>,
+) -> bool {
+    let max = MAX_METADATA_VALUES;
+    let accessibility = &mut metadata.accessibility;
+    let mut over = cut(&mut metadata.creators, max)
+        | cut(&mut metadata.creator_details, max)
+        | cut(&mut metadata.contributors, max)
+        | cut(&mut metadata.contributor_details, max)
+        | cut(&mut metadata.subjects, max)
+        | cut(&mut metadata.titles, max)
+        | cut(&mut metadata.languages, max)
+        | cut(&mut metadata.identifiers, max)
+        | cut(&mut metadata.meta_properties, max)
+        | cut(&mut accessibility.access_modes, max)
+        | cut(&mut accessibility.access_mode_sufficient, max)
+        | cut(&mut accessibility.features, max)
+        | cut(&mut accessibility.hazards, max)
+        | cut(&mut accessibility.conforms_to, max);
+    for set in &mut accessibility.access_mode_sufficient {
+        over |= cut(set, max);
+    }
+    renditions.truncate(MAX_RENDITIONS);
+    for rendition in renditions {
+        over |= cut(&mut rendition.access_modes, max);
+    }
+    over
+}
+
+/// 目次の類の並びを上限までにする。どれかを切ったら `true`。
+pub(crate) fn cap_contents(
+    toc: &mut Vec<TocEntry>,
+    landmarks: &mut Vec<TocEntry>,
+    page_list: &mut Vec<TocEntry>,
+    guide: &mut Vec<GuideEntry>,
+) -> bool {
+    cut(toc, MAX_TOC_ENTRIES)
+        | cut(landmarks, MAX_TOC_ENTRIES)
+        | cut(page_list, MAX_TOC_ENTRIES)
+        | cut(guide, MAX_TOC_ENTRIES)
+}
+
 impl BookParts {
     /// [`Book::warn`] の、材料の側。
     #[allow(dead_code)] // 形式の feature がどれも無いと、呼ぶ所が無い
@@ -497,6 +549,24 @@ impl BookParts {
 
     /// 全部を読み済みの本にする。
     pub(crate) fn into_book(self) -> Book {
+        let mut parts = self;
+        if cap_metadata(&mut parts.metadata, &mut parts.renditions) {
+            parts.warn(
+                BookWarningKind::LimitReached(crate::Limit::MetadataEntries),
+                None,
+            );
+        }
+        if cap_contents(
+            &mut parts.toc,
+            &mut parts.landmarks,
+            &mut parts.page_list,
+            &mut parts.guide,
+        ) {
+            parts.warn(
+                BookWarningKind::LimitReached(crate::Limit::TocEntries),
+                None,
+            );
+        }
         let Self {
             warnings,
             title,
@@ -527,7 +597,7 @@ impl BookParts {
             format,
             protection,
             media: _,
-        } = self;
+        } = parts;
         // 本全体の順は、自分の CSS を持たない章と、章が宣言しない family の面が競うときに使う。
         if font_orders.unlinked
             || font_orders.declarations.competing()
@@ -869,6 +939,9 @@ impl std::fmt::Display for BookWarning {
             }
             BookWarningKind::LimitReached(Limit::TocEntries) => {
                 "entries of the table of contents left out at the limit"
+            }
+            BookWarningKind::LimitReached(Limit::MetadataEntries) => {
+                "entries of the metadata left out at the limit"
             }
             BookWarningKind::LimitReached(Limit::InfoBytes) => {
                 "left out at the limit of reading the facts of a book alone"
@@ -2958,6 +3031,7 @@ pub(crate) const MAX_TOTAL_IMAGE_BYTES: usize = 768 * 1024 * 1024;
 pub(crate) const MAX_TOTAL_CHAPTER_CSS_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_TOC_ENTRIES: usize = 10_000;
 pub(crate) const MAX_METADATA_VALUES: usize = 256;
+pub(crate) const MAX_RENDITIONS: usize = 64;
 pub(crate) const MAX_METADATA_VALUE_BYTES: usize = 64 * 1024;
 cfg_zip! {
 

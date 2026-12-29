@@ -197,7 +197,7 @@ pub(crate) fn comic_facts(path: &Path, comic_info: Option<&str>) -> ComicFacts {
                             for name in value.split(',') {
                                 let name = name.trim();
                                 if !name.is_empty()
-                                    && metadata.creators.len() < 256
+                                    && metadata.creators.len() <= crate::book::MAX_METADATA_VALUES
                                     && !metadata.creators.iter().any(|c| c == name)
                                 {
                                     metadata.creators.push(name.to_string());
@@ -219,7 +219,9 @@ pub(crate) fn comic_facts(path: &Path, comic_info: Option<&str>) -> ComicFacts {
                         Some("Genre") => {
                             for genre in value.split(',') {
                                 let genre = genre.trim();
-                                if !genre.is_empty() && metadata.subjects.len() < 256 {
+                                if !genre.is_empty()
+                                    && metadata.subjects.len() <= crate::book::MAX_METADATA_VALUES
+                                {
                                     metadata.subjects.push(genre.to_string());
                                 }
                             }

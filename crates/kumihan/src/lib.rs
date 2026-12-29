@@ -1721,6 +1721,10 @@ pub enum Limit {
     /// The cap on the entries of the table of contents and of the other lists
     /// of links. The entries past it are left out.
     TocEntries,
+    /// The cap of 256 on each list of the metadata, such as the creators or
+    /// the subjects. The entries past it are left out, and the warning is
+    /// given once for a book.
+    MetadataEntries,
     /// The cap on the bytes of the pictures, where a format leaves out the
     /// ones past it rather than refuse the book.
     ImageBytes,

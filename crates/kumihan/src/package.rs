@@ -20,10 +20,9 @@ use crate::formats::is_picture_media;
 use crate::html::*;
 use crate::xml_text::XmlText;
 
-pub(crate) const MAX_RENDITIONS: usize = 64;
-
 pub(crate) fn push_capped(list: &mut Vec<String>, value: String) {
-    if list.len() < MAX_METADATA_VALUES && !list.contains(&value) {
+    // 上限より 1 件多く持つ。切ったことは、本を作る所が知らせる。
+    if list.len() <= MAX_METADATA_VALUES && !list.contains(&value) {
         list.push(value);
     }
 }
@@ -753,7 +752,7 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                         unique_identifier_id = attr(&e, "unique-identifier");
                     }
                     "reference" => {
-                        if guide_raw.len() < MAX_TOC_ENTRIES {
+                        if guide_raw.len() <= MAX_TOC_ENTRIES {
                             if let Some(href) = attr(&e, "href") {
                                 guide_raw.push((
                                     attr(&e, "type").unwrap_or_default(),
@@ -907,7 +906,7 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                     if !value.is_empty() {
                         match (name.as_str(), prop.as_deref()) {
                             ("dc:title", _) => {
-                                if metadata.titles.len() < MAX_METADATA_VALUES {
+                                if metadata.titles.len() <= MAX_METADATA_VALUES {
                                     metadata.titles.push(value.clone());
                                 }
                                 if title.is_empty() {
@@ -916,7 +915,7 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                             }
                             ("dc:creator", _) => {
                                 let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
-                                if metadata.creators.len() < MAX_METADATA_VALUES {
+                                if metadata.creators.len() <= MAX_METADATA_VALUES {
                                     metadata.creators.push(value.clone());
                                     metadata.creator_details.push(Creator {
                                         name: value,
@@ -927,7 +926,7 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                                 }
                             }
                             ("dc:language", _) => {
-                                if metadata.languages.len() < MAX_METADATA_VALUES {
+                                if metadata.languages.len() <= MAX_METADATA_VALUES {
                                     metadata.languages.push(value.clone());
                                 }
                                 metadata.language.get_or_insert(value);
@@ -936,19 +935,19 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                                 if identifiers.len() < MAX_METADATA_VALUES {
                                     identifiers.push((elem_id.clone(), value.clone()));
                                 }
-                                if metadata.identifiers.len() < MAX_METADATA_VALUES {
+                                if metadata.identifiers.len() <= MAX_METADATA_VALUES {
                                     metadata.identifiers.push(value.clone());
                                 }
                                 metadata.identifier.get_or_insert(value);
                             }
                             ("dc:subject", _) => {
-                                if metadata.subjects.len() < MAX_METADATA_VALUES {
+                                if metadata.subjects.len() <= MAX_METADATA_VALUES {
                                     metadata.subjects.push(value)
                                 }
                             }
                             ("dc:contributor", _) => {
                                 let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
-                                if metadata.contributors.len() < MAX_METADATA_VALUES {
+                                if metadata.contributors.len() <= MAX_METADATA_VALUES {
                                     metadata.contributors.push(value.clone());
                                     metadata.contributor_details.push(Creator {
                                         name: value,
@@ -1014,13 +1013,14 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                             }
                             ("meta", Some("schema:accessModeSufficient")) => {
                                 if metadata.accessibility.access_mode_sufficient.len()
-                                    < MAX_METADATA_VALUES
+                                    <= MAX_METADATA_VALUES
                                 {
                                     metadata.accessibility.access_mode_sufficient.push(
                                         value
                                             .split(',')
                                             .map(|v| v.trim().to_string())
                                             .filter(|v| !v.is_empty())
+                                            .take(MAX_METADATA_VALUES + 1)
                                             .collect(),
                                     );
                                 }
@@ -1073,7 +1073,7 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                                     metadata.series_index.get_or_insert(value);
                                 }
                                 _ => {
-                                    if metadata.meta_properties.len() < MAX_METADATA_VALUES {
+                                    if metadata.meta_properties.len() <= MAX_METADATA_VALUES {
                                         metadata.meta_properties.push((prop.to_string(), value));
                                     }
                                 }

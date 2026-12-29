@@ -32,6 +32,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::book::{cap_contents, cap_metadata, Warnings};
 use crate::book::{Book, Cover, Metadata, PageProgressionDirection, PublicationRendition};
 use crate::book::{BookWarning, Error, OpenOptions, Result};
 use crate::book::{BookWarningKind, GuideEntry, TocEntry};
@@ -483,6 +484,7 @@ impl Limits {
 /// The facts, when the book they describe is within the limits that can be told
 /// from them.
 fn within_limits(info: BookInfo, options: &OpenOptions) -> Result<BookInfo> {
+    let info = capped(info);
     let over = info
         .chapter_count
         .zip(options.max_chapters)
@@ -491,6 +493,33 @@ fn within_limits(info: BookInfo, options: &OpenOptions) -> Result<BookInfo> {
         return Err(Error::limit_exceeded("chapter count"));
     }
     Ok(info)
+}
+
+/// 本を開かずに読んだ書誌の並びを、開いた本と同じ上限までにして、同じ知らせを足す。開いた本から
+/// 作った書誌は切る物が無い。
+fn capped(mut info: BookInfo) -> BookInfo {
+    let mut warnings = Warnings(std::mem::take(&mut info.warnings));
+    if cap_metadata(&mut info.metadata, &mut info.renditions) {
+        warnings.push(
+            BookWarningKind::LimitReached(crate::Limit::MetadataEntries),
+            None,
+        );
+    }
+    if let Some(navigation) = &mut info.navigation {
+        if cap_contents(
+            &mut navigation.toc,
+            &mut navigation.landmarks,
+            &mut navigation.page_list,
+            &mut navigation.guide,
+        ) {
+            warnings.push(
+                BookWarningKind::LimitReached(crate::Limit::TocEntries),
+                None,
+            );
+        }
+    }
+    info.warnings = warnings.0;
+    info
 }
 
 impl Default for Limits {
@@ -581,7 +610,7 @@ pub fn open_info_reader<R: Read + Seek>(reader: R, format: Format) -> Result<Boo
 pub fn opf_info(bytes: &[u8]) -> Result<BookInfo> {
     #[cfg(feature = "epub")]
     {
-        crate::book::guard(|| opf::read(bytes))
+        crate::book::guard(|| opf::read(bytes).map(capped))
     }
     #[cfg(not(feature = "epub"))]
     {
