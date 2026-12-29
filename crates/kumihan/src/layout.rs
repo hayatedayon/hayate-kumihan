@@ -16265,7 +16265,11 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32
     let len: f32 = line
         .items
         .iter()
-        .map(|i| i.advance())
+        // 字はその場で読む。
+        .map(|i| match i {
+            Item::Glyph(g) => g.advance,
+            _ => i.advance(),
+        })
         .sum::<f32>()
         .max(measure.unwrap_or(0.0))
         .min(max_len);
@@ -16310,6 +16314,18 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32
                     .rev()
                     .find(|item| !item.is_unseen());
                 for i in marker + 1..line.items.len() {
+                    // 幅のある字が続く所（本文のほとんど）は、2 字だけで決まる。
+                    if let (Item::Glyph(before), Item::Glyph(g)) =
+                        (&line.items[i - 1], &line.items[i])
+                    {
+                        if before.advance != 0.0 && g.advance != 0.0 {
+                            seen = Some(&line.items[i]);
+                            if gap_allowed_between(line, i, before, g) {
+                                allowed.push(i);
+                            }
+                            continue;
+                        }
+                    }
                     let previous = seen;
                     if !line.items[i].is_unseen() {
                         seen = Some(&line.items[i]);
@@ -16376,6 +16392,25 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32
             }
         }
     }
+}
+
+/// 幅のある字 `before` と、次の項目の幅のある字 `g` の間を、両端揃えで空けてよいか。`i` は
+/// `g` の番号。[`align_offsets`] の項目ごとの判定を、字の場合に絞ったもの。
+#[inline]
+fn gap_allowed_between(line: &Line, i: usize, before: &Glyph, g: &Glyph) -> bool {
+    let prev_open = before.wrap != WordWrap::LineAnywhere && end_prohibited(before.ch);
+    let this_head = g.wrap != WordWrap::LineAnywhere && head_prohibited(g.ch);
+    if prev_open || this_head || g.flags.held() {
+        return false;
+    }
+    if g.joined
+        && (!line.inter_character()
+            || splits_spaced_script(line, i)
+            || is_em_dash_pair(&line.items[i - 1], &line.items[i]))
+    {
+        return false;
+    }
+    line.inter_character() || before.ch != '/' || g.ch == ' ' || g.ch >= '\u{2E80}'
 }
 
 /// 行の頭で残りの長さ `room` より長い画像を、収まる大きさに縮めた物。一覧の印の後ろも行の頭で、
@@ -17549,7 +17584,17 @@ impl LinkTracker {
         }
     }
 
+    /// 字ごとに呼ぶので、飾りの欄の無い字は中身を呼ばずに戻る。
+    #[inline]
     fn note(&mut self, page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32) {
+        if g.deco.is_none() {
+            self.flush(page);
+            return;
+        }
+        self.note_marked(page, g, x, y, w, h);
+    }
+
+    fn note_marked(&mut self, page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32) {
         let Some(href) = g.link() else {
             self.flush(page);
             return;
@@ -17683,7 +17728,15 @@ impl LinkTracker {
 /// left (Japanese 傍線 convention); horizontal: below/above.
 /// Link underlines are drawn by LinkTracker, so a linked glyph's
 /// own underline is skipped to avoid doubling.
+/// 字に下線や背景を付ける。飾りの欄の無い字（本の字のほとんど）は、呼び出しの前に戻る。
+#[inline]
 fn decorate(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, vertical: bool) {
+    if g.deco.is_some() {
+        decorate_marked(page, g, x, y, w, h, vertical);
+    }
+}
+
+fn decorate_marked(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, vertical: bool) {
     let from = page.items.len();
     push_decorations(page, g, x, y, w, h, vertical);
     let transform = g.effects.as_ref().and_then(|e| e.transform);
