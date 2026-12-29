@@ -541,6 +541,7 @@ impl<'a> Flat<'a> {
 impl<'a> Iterator for Flat<'a> {
     type Item = Item<'a>;
 
+    #[inline]
     fn next(&mut self) -> Option<Item<'a>> {
         let all: &'a [DisplayItem] = self.rest;
         let start = all.iter().position(|item| self.wanted(item));
@@ -569,6 +570,7 @@ impl<'a> Iterator for Flat<'a> {
 }
 
 impl<'a> DoubleEndedIterator for Flat<'a> {
+    #[inline]
     fn next_back(&mut self) -> Option<Item<'a>> {
         let all: &'a [DisplayItem] = self.rest;
         let end = all.iter().rposition(|item| self.wanted(item));

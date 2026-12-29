@@ -144,3 +144,16 @@ fn a_page_takes_layers_only_so_deep_and_so_many() {
         .layer_for_tests(1024..1025, outside, None, GroupEffects::default())
         .is_err());
 }
+
+#[test]
+fn a_page_says_whether_it_has_a_backdrop_filter() {
+    let mut page = page(3);
+    assert!(!page.has_backdrop_filters());
+    let mut frosted = RectPlacement::new(Rect::new(0.0, 0.0, 10.0, 10.0), Color::rgb(0, 0, 0));
+    frosted
+        .effects_mut()
+        .backdrop_filter
+        .push(FilterFn::Blur(2.0));
+    page.push_rect(frosted);
+    assert!(page.has_backdrop_filters());
+}

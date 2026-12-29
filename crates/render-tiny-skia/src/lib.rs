@@ -285,6 +285,8 @@ pub struct Renderer {
     reaches: Vec<(FontId, Option<FaceReach>)>,
     /// Where in `reaches` the face of the last glyph asked about is.
     reach_at: usize,
+    // 届く範囲が分からないと分かった面。この面の字は、調べずに描く。
+    no_box: Option<FontId>,
 }
 
 impl Default for Renderer {
@@ -370,6 +372,7 @@ impl Renderer {
             sheet: None,
             reaches: Vec::new(),
             reach_at: 0,
+            no_box: None,
             images: ImageCache::new(options.image_cache(), options.decode_budget()),
         }
     }
@@ -512,6 +515,7 @@ impl Renderer {
     ) -> Result<()> {
         self.effect_pixels = 0;
         self.reaches.clear();
+        self.no_box = None;
         self.effect_limit = options.effect_budget();
         self.report = RenderReport::default();
         self.images.cancel = options.cancel_token().cloned();
@@ -648,6 +652,9 @@ impl Renderer {
     /// has to be drawn too.
     fn backdrop_reach(&mut self, page: &Page, scale: f32, shown: Area, page_area: Area) -> Area {
         let mut needed = shown;
+        if !page.has_backdrop_filters() {
+            return needed;
+        }
         for item in page.items().rev() {
             let Item::Rect(r) = item else {
                 continue;
@@ -1477,7 +1484,22 @@ impl Renderer {
         let (Piece::Glyph(g, _), Some(drawn), Some(fonts)) = (piece, drawn, fonts) else {
             return false;
         };
-        let Some(face) = self.face_reach(fonts, g.font()) else {
+        let id = g.font();
+        self.no_box != Some(id) && self.far_from(fonts, g, id, scale, drawn)
+    }
+
+    /// [`Renderer::far_glyph`] of a glyph of a face that may give a box.
+    #[inline(never)]
+    fn far_from(
+        &mut self,
+        fonts: &Fonts,
+        g: &Glyph<'_>,
+        id: FontId,
+        scale: f32,
+        drawn: Area,
+    ) -> bool {
+        let Some(face) = self.face_reach(fonts, id) else {
+            self.no_box = Some(id);
             return false;
         };
         let reach = face.past_cell(g);

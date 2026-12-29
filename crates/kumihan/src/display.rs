@@ -774,6 +774,15 @@ impl Page {
         Items::new(&self.items, &self.groups, None)
     }
 
+    /// Whether any rectangle of the page has a `backdrop-filter`. A renderer
+    /// that draws part of a page can ask before it looks for what such a
+    /// filter reads.
+    pub fn has_backdrop_filters(&self) -> bool {
+        self.items.iter().any(|item| {
+            matches!(item, DisplayItem::Rect(rect) if !rect.effects().backdrop_filter.is_empty())
+        })
+    }
+
     /// Whether [`Page::items`] gives any [`Item::PushLayer`]. A renderer can
     /// ask before it sets up what layers need.
     pub fn has_layers(&self) -> bool {
