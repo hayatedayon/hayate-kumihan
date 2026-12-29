@@ -1862,6 +1862,16 @@ impl BookSession {
                         .table_over_columns
                         .then(|| table_columns_warning(chapter_index)),
                 )
+                .chain(
+                    outcome
+                        .math_glyphs_left_out
+                        .then(|| math_glyphs_warning(chapter_index)),
+                )
+                .chain(
+                    outcome
+                        .glyph_bounds_left_out
+                        .then(|| glyph_bounds_warning(chapter_index)),
+                )
                 .chain(resource)
                 .chain(glyphs_warning(chapter_index, &outcome.missing_chars))
                 .chain(image_warnings(chapter_index, &outcome.unreadable_images))
@@ -2565,6 +2575,30 @@ fn table_columns_warning(chapter_index: usize) -> LayoutWarning {
     }
 }
 
+fn math_glyphs_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::MathGlyphs),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index} reached a limit on the parts and lines of MathML: formulas \
+             are drawn more plainly, and the text is laid out in full"
+        ),
+    }
+}
+
+fn glyph_bounds_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::GlyphBounds),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index} reached the limit on the work of measuring the outlines of \
+             a CFF font: formulas are set as with a font that has no math table, punctuation of \
+             the book's fonts is spaced by the language and that of other fonts is narrowed, and \
+             the text is laid out in full"
+        ),
+    }
+}
+
 fn cut_warning(chapter_index: usize, cut: Option<layout::LayoutCeiling>) -> Option<LayoutWarning> {
     let cut = cut?;
     let (limit, message) = match cut {
@@ -2595,15 +2629,6 @@ fn cut_warning(chapter_index: usize, cut: Option<layout::LayoutCeiling>) -> Opti
             format!(
                 "chapter {chapter_index} reached the limit on the positioned boxes of one sheet \
              ({n} boxes): the boxes after that stay in the flow of the text"
-            ),
-        ),
-        layout::LayoutCeiling::GlyphBounds => (
-            Limit::GlyphBounds,
-            format!(
-                "chapter {chapter_index} reached a limit on the shapes of glyphs (the parts and \
-             lines of MathML, or the work of measuring the outlines of a CFF font): formulas are \
-             drawn more plainly or punctuation is spaced by the language, and the text is laid \
-             out in full"
             ),
         ),
         layout::LayoutCeiling::GlyphAllowance(n) => (

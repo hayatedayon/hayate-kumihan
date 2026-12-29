@@ -2556,7 +2556,7 @@ fn math_limit_notices(body: &str) -> usize {
         .unwrap()
         .warnings
         .iter()
-        .filter(|w| w.kind == LayoutWarningKind::LimitReached(Limit::GlyphBounds))
+        .filter(|w| w.kind == LayoutWarningKind::LimitReached(Limit::MathGlyphs))
         .count()
 }
 
@@ -2959,6 +2959,51 @@ fn a_chapter_over_the_limit_is_reported_once() {
         .filter(|w| w.kind == LayoutWarningKind::LimitReached(Limit::GlyphBounds))
         .count();
     assert_eq!(reported, 1);
+}
+
+/// 部品の上限と量りの上限が同じ章で起きたら、両方を 1 回ずつ知らせる。数式の無い章の量りの知らせは
+/// MathML を言わない。
+#[test]
+fn both_glyph_limits_of_a_chapter_are_reported() {
+    let css = "@font-face { font-family: emb; src: url(f.otf) } body, math { font-family: emb }";
+    let kinds = |body: &str| {
+        let mut book = book_with_cff_math_styled(body, css);
+        book.metadata.language = Some("ja".to_string());
+        let mut engine = Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        engine.load_user_font_bytes(SERIF).unwrap();
+        let _limit = ChapterLimit::set(1);
+        engine
+            .session(book)
+            .unwrap()
+            .layout(&LayoutSettings::default())
+            .unwrap()
+            .warnings
+            .into_iter()
+            .filter_map(|w| match w.kind {
+                LayoutWarningKind::LimitReached(
+                    limit @ (Limit::MathGlyphs | Limit::GlyphBounds),
+                ) => Some((limit, w.message.contains("MathML"))),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let tall = format!("<mstack>{}</mstack>", "<mn>1</mn>".repeat(65));
+    let body = format!(
+        "<p>{}</p><p>{}</p><p>\u{3042}\u{3002}\u{3002}</p>",
+        mathml(&tall, true),
+        mathml("<msqrt><mn>1</mn></msqrt>", true)
+    );
+    assert_eq!(
+        kinds(&body),
+        [(Limit::MathGlyphs, true), (Limit::GlyphBounds, false)]
+    );
+    assert_eq!(
+        kinds("<p>\u{3042}\u{3002}\u{3002}</p>"),
+        [(Limit::GlyphBounds, false)]
+    );
 }
 
 /// 欄外の字は、本文の量りが上限を使い切った章でも、同じに詰める。上限で量れない数式は知らせる。

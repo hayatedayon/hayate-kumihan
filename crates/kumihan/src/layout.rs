@@ -8169,6 +8169,10 @@ struct RunState {
     table_over_slots: std::cell::Cell<bool>,
     /// 列の数の上限を超える行があった。
     table_over_columns: std::cell::Cell<bool>,
+    /// 式の部品か点か筆算の大きさの上限で、形を略した式があった。
+    math_glyphs_left_out: std::cell::Cell<bool>,
+    /// 字形を量る手間の上限で、量れない字形があった。
+    glyph_bounds_left_out: std::cell::Cell<bool>,
     /// 表の下に置いた題の字の範囲（章と、章の中の字の位置）。書いた所より後ろに置くので、
     /// ページの範囲に入れない。
     bottom_captions: std::cell::RefCell<Vec<(usize, u32, u32)>>,
@@ -8189,6 +8193,8 @@ impl RunState {
             base_left_out: Default::default(),
             table_over_slots: std::cell::Cell::new(false),
             table_over_columns: std::cell::Cell::new(false),
+            math_glyphs_left_out: Default::default(),
+            glyph_bounds_left_out: Default::default(),
             bottom_captions: std::cell::RefCell::default(),
             reads: std::cell::RefCell::default(),
             missing_chars: Default::default(),
@@ -8196,14 +8202,12 @@ impl RunState {
     }
 
     /// 上限で止まったことを控える（最初の 1 件だけを残す）。ただし、重い控えが軽い控えに
-    /// 置き換わることはなく、軽いほうから `GlyphAllowance`・`GlyphBounds`（本文は切らない）、`BlockItems`
+    /// 置き換わることはなく、軽いほうから `GlyphAllowance`（本文は切らない）、`BlockItems`
     /// （1 つのブロックの本文を切る）、`DisplayItems`・`Pages`（章の残りを組まない）の順に重い。
     fn note_cut(&self, ceiling: LayoutCeiling) {
         fn weight(c: LayoutCeiling) -> u8 {
             match c {
-                LayoutCeiling::GlyphAllowance(_)
-                | LayoutCeiling::GlyphBounds
-                | LayoutCeiling::PositionedBoxes(_) => 0,
+                LayoutCeiling::GlyphAllowance(_) | LayoutCeiling::PositionedBoxes(_) => 0,
                 LayoutCeiling::BlockItems(_) => 1,
                 LayoutCeiling::DisplayItems(_) | LayoutCeiling::Pages(_) => 2,
             }
@@ -8688,8 +8692,6 @@ pub(crate) enum LayoutCeiling {
     /// 字体が字数より増やす字形の、章ごとの余地（値は、その章の余地）。使い切ったあとは、字形を
     /// 増やす字体を次の字体に回すだけで、本文は切らない。
     GlyphAllowance(usize),
-    /// 式の部品か点の上限と、字形を量る手間の上限。式の形と約物の詰め方が変わるだけで、本文は切らない。
-    GlyphBounds,
     /// 紙の版面の 1 枚に流れから外して置く箱の数の上限。超えた箱は流れの中に置く。
     PositionedBoxes(usize),
 }
@@ -8712,6 +8714,10 @@ pub(crate) struct LayoutOutcome {
     /// 升の数の上限を超える表を、セルごとの枠で描いた。
     pub(crate) table_over_slots: bool,
     pub(crate) table_over_columns: bool,
+    /// 式の部品か点か筆算の大きさの上限で、形を略した式があった。
+    pub(crate) math_glyphs_left_out: bool,
+    /// 字形を量る手間の上限で、量れない字形があった。
+    pub(crate) glyph_bounds_left_out: bool,
     /// 章が読めなかったときの誤り。このときページは無い。
     pub(crate) unreadable: Option<crate::Error>,
     /// 画像かリンク先に、中身が原因で読めない物があった。
@@ -21006,6 +21012,8 @@ fn layout_chapters(
         base_left_out: state.base_left_out.get(),
         table_over_slots: state.table_over_slots.get(),
         table_over_columns: state.table_over_columns.get(),
+        math_glyphs_left_out: state.math_glyphs_left_out.get(),
+        glyph_bounds_left_out: state.glyph_bounds_left_out.get(),
         unreadable: None,
         broken_resource: reads.broken,
         unreadable_images: reads.unreadable_images,
@@ -24185,8 +24193,12 @@ fn layout_chapters_inner(
         run.state
             .note_cut(LayoutCeiling::GlyphAllowance(shaper.glyph_allowance()));
     }
+    // 本文を切らない知らせは、ほかの控えと別に持ち、起きたものを全部返す。
     if std::mem::take(&mut shaper.shape_spent) {
-        run.state.note_cut(LayoutCeiling::GlyphBounds);
+        run.state.math_glyphs_left_out.set(true);
+    }
+    if std::mem::take(&mut shaper.bounds_spent) {
+        run.state.glyph_bounds_left_out.set(true);
     }
     run.state.missing_chars.replace(shaper.take_missing());
 
