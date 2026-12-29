@@ -1,6 +1,8 @@
 //! フォルダの本を、本文を組まずにまとめて調べる。本棚を作るときの読み方。
 //!
 //! `cargo run -p hayate-kumihan-render-tiny-skia --example library_scan -- [フォルダ] [--out 書き出し先]`
+//!
+//! `--features serde` を付けると、調べた書誌を書き出し先の `books.json` にも書く。
 
 pub mod sample;
 
@@ -35,6 +37,9 @@ pub fn run(args: &Args) -> Result<()> {
         .with_max_cover_bytes(8 * 1024 * 1024)
         .with_cancel_token(cancel);
     std::fs::create_dir_all(&args.out)?;
+    // 本棚に保存する形。表紙のバイト列は入らない。
+    #[cfg(feature = "serde")]
+    let mut shelf = Vec::new();
     for group in paths.chunks(AT_ONCE) {
         let found = std::thread::scope(|scope| {
             let handles: Vec<_> = group
@@ -68,8 +73,15 @@ pub fn run(args: &Args) -> Result<()> {
                 let file = args.out.join(format!("{name}.cover.png"));
                 std::fs::write(file, thumbnail)?;
             }
+            #[cfg(feature = "serde")]
+            shelf.push(serde_json::json!({ "file": name, "info": info }));
         }
     }
+    #[cfg(feature = "serde")]
+    std::fs::write(
+        args.out.join("books.json"),
+        serde_json::to_string_pretty(&shelf)?,
+    )?;
     Ok(())
 }
 

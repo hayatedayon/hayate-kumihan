@@ -561,6 +561,7 @@ version = "0.1.0"
 dependencies = [
  "hayate-kumihan",
  "image",
+ "serde_json",
  "tiny-skia",
  "zip",
 ]
