@@ -826,6 +826,63 @@ mod tests {
         bytes
     }
 
+    /// 1 ページの本。目次は `count` 項目で、`nested` なら 1 つずつ下の項目になる。
+    fn long_outline(count: usize, nested: bool) -> Vec<u8> {
+        let mut doc = Document::with_version("1.7");
+        let tree = doc.new_object_id();
+        let page = doc.add_object(dictionary! { "Type" => "Page", "Parent" => tree });
+        doc.objects.insert(
+            tree,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Count" => 1, "Kids" => vec![Object::Reference(page)],
+            }),
+        );
+        let ids: Vec<_> = (0..count).map(|_| doc.new_object_id()).collect();
+        for (index, &id) in ids.iter().enumerate() {
+            let mut item = dictionary! { "Title" => lopdf::text_string(&format!("e{index}")) };
+            if let Some(&next) = ids.get(index + 1) {
+                item.set(if nested { "First" } else { "Next" }, next);
+            }
+            doc.objects.insert(id, Object::Dictionary(item));
+        }
+        let outlines = doc.add_object(dictionary! { "Type" => "Outlines", "First" => ids[0] });
+        let catalog = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => tree, "Outlines" => outlines,
+        });
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn an_outline_past_its_limits_is_told_and_keeps_what_it_can() {
+        let limit = BookWarningKind::LimitReached(crate::Limit::TocEntries);
+        let max = crate::book::MAX_TOC_ENTRIES;
+        // 段は浅くして全部残す。深さの分だけ呼び出しを重ねることもしない。
+        for (count, nested, kept, told) in [
+            (crate::book::MAX_TOC_LEVEL + 1, true, 33, false),
+            (crate::book::MAX_TOC_LEVEL + 4, true, 36, true),
+            (max, true, max, true),
+            (max, false, max, false),
+            (max + 1, false, max, true),
+        ] {
+            let bytes = long_outline(count, nested);
+            let book = crate::OpenOptions::default()
+                .with_page_text_positions(false)
+                .open_bytes(&bytes, Format::Pdf)
+                .unwrap();
+            assert_eq!(book.toc().len(), kept, "{count} {nested}");
+            let said = book.warnings().iter().any(|w| w.kind == limit);
+            assert_eq!(said, told, "{count} {nested}");
+            let deepest = if nested { count - 1 } else { 0 };
+            assert_eq!(
+                book.toc().last().map(|e| e.level),
+                Some(deepest.min(crate::book::MAX_TOC_LEVEL))
+            );
+        }
+    }
+
     #[test]
     fn destinations_written_as_names_lead_to_their_pages() {
         let expected = [

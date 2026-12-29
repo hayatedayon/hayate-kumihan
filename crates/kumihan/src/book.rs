@@ -507,14 +507,20 @@ pub(crate) fn cap_metadata(
     over
 }
 
-/// 目次の類の並びを上限までにする。どれかを切ったら `true`。
+/// 目次の類の並びを上限の件数と段までにする。件数を切ったか、深い項目の段を浅くしたら `true`。
 pub(crate) fn cap_contents(
     toc: &mut Vec<TocEntry>,
     landmarks: &mut Vec<TocEntry>,
     page_list: &mut Vec<TocEntry>,
     guide: &mut Vec<GuideEntry>,
 ) -> bool {
-    cut(toc, MAX_TOC_ENTRIES)
+    let mut flattened = false;
+    for entry in toc.iter_mut().chain(&mut *landmarks).chain(&mut *page_list) {
+        flattened |= entry.level > MAX_TOC_LEVEL;
+        entry.level = entry.level.min(MAX_TOC_LEVEL);
+    }
+    flattened
+        | cut(toc, MAX_TOC_ENTRIES)
         | cut(landmarks, MAX_TOC_ENTRIES)
         | cut(page_list, MAX_TOC_ENTRIES)
         | cut(guide, MAX_TOC_ENTRIES)
@@ -3105,6 +3111,9 @@ pub(crate) const MAX_TOTAL_IMAGE_BYTES: usize = 768 * 1024 * 1024;
 /// 上限が無いと章の数 × 16 MiB を確保する。
 pub(crate) const MAX_TOTAL_CHAPTER_CSS_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_TOC_ENTRIES: usize = 10_000;
+
+/// 目次の類の段（[`TocEntry::level`]）の上限。これより深い項目は、この段に並べる。
+pub(crate) const MAX_TOC_LEVEL: usize = 32;
 pub(crate) const MAX_METADATA_VALUES: usize = 256;
 pub(crate) const MAX_RENDITIONS: usize = 64;
 pub(crate) const MAX_METADATA_VALUE_BYTES: usize = 64 * 1024;

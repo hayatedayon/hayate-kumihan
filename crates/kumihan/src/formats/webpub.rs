@@ -293,7 +293,7 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
     fn walk_toc(items: &[Json], chapters: &[ChapterPart], level: usize, toc: &mut Vec<TocEntry>) {
         for item in items {
             // 上限より 1 件多く持つ。切ったことは、本を作る所が知らせる。
-            if toc.len() > MAX_TOC_ENTRIES || level > 32 {
+            if toc.len() > MAX_TOC_ENTRIES {
                 return;
             }
             let label = item.get("title").and_then(|v| v.as_text());

@@ -7195,6 +7195,24 @@ mod tests {
     }
 
     #[test]
+    fn contents_nested_too_deep_are_not_left_out_without_a_word() {
+        // 深すぎる目次は、目次ごと読めないものとして知らせる（値の入れ子の上限）。
+        for levels in [20, 40, 80] {
+            let mut entry = toc_entry("e", 901, Vec::new());
+            for _ in 1..levels {
+                entry = toc_entry("e", 901, vec![entry]);
+            }
+            let book = toc_book(vec![entry]);
+            let said: Vec<_> = book.warnings().iter().map(|w| w.kind).collect();
+            assert!(
+                book.toc().len() == levels || !said.is_empty(),
+                "{levels}: {} entries and no warning",
+                book.toc().len()
+            );
+        }
+    }
+
+    #[test]
     fn nested_toc_entries_keep_their_levels() {
         // Element 901 is in the first chapter (see the image
         // book's storyline).

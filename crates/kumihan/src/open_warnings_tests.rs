@@ -575,3 +575,90 @@ fn a_table_of_contents_of_a_mobi_that_cannot_be_read_is_told() {
     assert!(book.toc.is_empty());
     assert_eq!(said(&book), [(BookWarningKind::TocUnreadable, None)]);
 }
+
+const NAV_ITEM: &str =
+    r#"<item id="n" href="n.xhtml" properties="nav" media-type="application/xhtml+xml"/>"#;
+
+/// 段が上限より 3 つ深い目次は、全部の項目を残して段を上限にそろえ、知らせる。
+fn assert_deep_contents_are_kept(book: &Book, levels: usize) {
+    assert_eq!(book.toc.len(), levels);
+    for (index, entry) in book.toc.iter().enumerate() {
+        assert_eq!(entry.label, format!("e{index}"));
+        assert_eq!(entry.level, index.min(crate::book::MAX_TOC_LEVEL));
+    }
+    assert_eq!(
+        said(book),
+        [(BookWarningKind::LimitReached(Limit::TocEntries), None)]
+    );
+}
+
+#[test]
+fn a_nav_deeper_than_the_levels_keeps_its_entries() {
+    let deep = |levels: usize| {
+        let mut list = String::new();
+        for index in 0..levels {
+            list.push_str(&format!(r#"<ol><li><a href="c.xhtml">e{index}</a>"#));
+        }
+        list.push_str(&"</li></ol>".repeat(levels));
+        let nav = format!(
+            r#"<html xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc">{list}</nav></body></html>"#
+        );
+        open(&epub_bytes(NAV_ITEM, "", &[("n.xhtml", nav.as_bytes())]))
+    };
+    assert!(deep(crate::book::MAX_TOC_LEVEL + 1).warnings().is_empty());
+    let levels = crate::book::MAX_TOC_LEVEL + 4;
+    assert_deep_contents_are_kept(&deep(levels), levels);
+}
+
+#[test]
+fn an_ncx_deeper_than_the_levels_keeps_its_entries() {
+    let deep = |levels: usize| {
+        let mut points = String::new();
+        for index in 0..levels {
+            points.push_str(&format!(
+                r#"<navPoint><navLabel><text>e{index}</text></navLabel><content src="c.xhtml#{index}"/>"#
+            ));
+        }
+        points.push_str(&"</navPoint>".repeat(levels));
+        let ncx = format!("<ncx><navMap>{points}</navMap></ncx>");
+        open(&epub_bytes(
+            r#"<item id="t" href="t.ncx" media-type="application/x-dtbncx+xml"/>"#,
+            "",
+            &[("t.ncx", ncx.as_bytes())],
+        ))
+    };
+    assert!(deep(crate::book::MAX_TOC_LEVEL + 1).warnings().is_empty());
+    for levels in [crate::book::MAX_TOC_LEVEL + 4, 300] {
+        let book = deep(levels);
+        assert_deep_contents_are_kept(&book, levels);
+        for (index, entry) in book.toc.iter().enumerate() {
+            assert_eq!(entry.fragment.as_deref(), Some(index.to_string().as_str()));
+        }
+    }
+}
+
+#[test]
+fn an_ncx_entry_after_a_deep_one_keeps_its_own_level() {
+    let open_point = |name: &str| {
+        format!(r#"<navPoint><navLabel><text>{name}</text></navLabel><content src="c.xhtml"/>"#)
+    };
+    let mut points: String = (0..crate::book::MAX_TOC_LEVEL + 4)
+        .map(|index| open_point(&format!("e{index}")))
+        .collect();
+    points.push_str(&"</navPoint>".repeat(crate::book::MAX_TOC_LEVEL + 3));
+    points.push_str(&open_point("after"));
+    points.push_str("</navPoint></navPoint>");
+    points.push_str(&open_point("top"));
+    points.push_str("</navPoint>");
+    let ncx = format!("<ncx><navMap>{points}</navMap></ncx>");
+    let book = open(&epub_bytes(
+        r#"<item id="t" href="t.ncx" media-type="application/x-dtbncx+xml"/>"#,
+        "",
+        &[("t.ncx", ncx.as_bytes())],
+    ));
+    let last: Vec<(&str, usize)> = book.toc[book.toc.len() - 2..]
+        .iter()
+        .map(|e| (e.label.as_str(), e.level))
+        .collect();
+    assert_eq!(last, [("after", 1), ("top", 0)]);
+}

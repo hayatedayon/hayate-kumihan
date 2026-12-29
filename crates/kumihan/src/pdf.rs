@@ -3020,8 +3020,8 @@ pub(crate) fn page_href(index: usize) -> String {
     format!("page{:04}.xhtml", index + 1)
 }
 
-/// Outline (bookmarks) as TOC entries pointing at pages, and whether the
-/// entries past the cap on the length of the titles were left out.
+/// Outline (bookmarks) as TOC entries pointing at pages, and whether entries
+/// past the cap on their number or on the length of the titles were left out.
 ///
 /// 目次を先に歩いて行き先を集め、名前の行き先は使う物だけを後で引く。取り消しは
 /// エラーにする。
@@ -3047,40 +3047,41 @@ pub(crate) fn outline_toc<'c, O: Objects + 'c>(
         visits: usize,
         /// 読んだ題の元の長さの和。
         titles: usize,
-        /// 題の長さの和の上限で、残りの項目を読まなかった。
+        /// 項目の数か題の長さの和の上限で、残りの項目を読まなかった。
         cut: bool,
         items: Vec<Item>,
     }
+    // 深い目次でもスタックを使い切らないように、呼び出しを重ねずにたどる。積むのは
+    // まだ読んでいない項目で、下の項目を次の項目より先に読む。
     fn walk<O: Objects>(
         doc: &mut O,
         first: Option<Object>,
-        level: usize,
         state: &mut Walk,
     ) -> crate::book::Result<()> {
-        if level > 32 || state.items.len() >= MAX_OUTLINE_ITEMS {
-            return Ok(());
-        }
-        let mut current = first;
-        while let Some(obj) = current {
+        let mut pending: Vec<(Object, usize)> = first.into_iter().map(|obj| (obj, 0)).collect();
+        while let Some((obj, level)) = pending.pop() {
             crate::cancel::check()?;
-            state.visits += 1;
-            if state.titles > MAX_TITLES_BYTES {
+            if state.titles > MAX_TITLES_BYTES
+                || state.items.len() >= MAX_OUTLINE_ITEMS
+                || state.visits >= MAX_OUTLINE_ITEMS
+            {
                 state.cut = true;
                 break;
             }
-            if doc.stopped() || state.visits > MAX_OUTLINE_ITEMS {
+            if doc.stopped() {
                 break;
             }
+            state.visits += 1;
             if let Object::Reference(id) = &obj {
                 if !state.seen.insert(*id) {
-                    break;
+                    continue;
                 }
             }
             let Some(held) = doc.follow(&obj) else {
-                break;
+                continue;
             };
             let Some(item) = as_dictionary(&held) else {
-                break;
+                continue;
             };
             let label = match entry(doc, item, "Title").as_deref() {
                 Some(Object::String(bytes, _)) => {
@@ -3115,10 +3116,8 @@ pub(crate) fn outline_toc<'c, O: Objects + 'c>(
             let first = item.get(b"First").ok().cloned();
             let next = item.get(b"Next").ok().cloned();
             drop(held);
-            if first.is_some() {
-                walk(doc, first, level + 1, state)?;
-            }
-            current = next;
+            pending.extend(next.map(|obj| (obj, level)));
+            pending.extend(first.map(|obj| (obj, level + 1)));
         }
         Ok(())
     }
@@ -3129,7 +3128,7 @@ pub(crate) fn outline_toc<'c, O: Objects + 'c>(
         cut: false,
         items: Vec::new(),
     };
-    walk(doc, first, 0, &mut state)?;
+    walk(doc, first, &mut state)?;
 
     let wanted: HashSet<&[u8]> = state
         .items

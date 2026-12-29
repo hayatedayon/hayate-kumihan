@@ -1236,7 +1236,7 @@ fn ncx_entries(
             label: label.trim().to_string(),
             href: chapter_index.map(chapter_href).unwrap_or_default(),
             fragment: None,
-            level: depth.min(10),
+            level: depth,
             chapter_index,
             at: None,
             epub_type: None,

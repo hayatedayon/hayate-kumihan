@@ -1718,8 +1718,10 @@ pub enum Limit {
     /// rules in one style sheet, 4,096 faces in one book, and 4,096 ranges in
     /// one `unicode-range` descriptor. What is past a cap is not used.
     FontFaces,
-    /// The cap on the entries of the table of contents and of the other lists
-    /// of links. The entries past it are left out.
+    /// The caps on the table of contents and on the other lists of links:
+    /// 10,000 entries in a list, and 32 for the level of an entry
+    /// ([`TocEntry::level`]). The entries past the first are left out; the
+    /// entries nested deeper than the second are kept and listed at level 32.
     TocEntries,
     /// The cap of 256 on each list of the metadata, such as the creators or
     /// the subjects, with the lists inside them (the sets of

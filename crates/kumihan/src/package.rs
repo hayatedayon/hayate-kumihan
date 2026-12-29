@@ -584,6 +584,9 @@ pub(crate) fn parse_ncx(ncx: &str) -> TocEntries {
     // Entries close child-first, so sort by open sequence at the end
     // to restore document order.
     let mut stack: Vec<(usize, String, Option<String>, usize)> = Vec::new();
+    // 開いている `navPoint` の数。積むのは段の上限の分までで、それより深い所は、
+    // 上の項目を先に載せて入れ替える（題と行き先は、子より前に書かれる）。
+    let mut open_points = 0usize;
     let mut done: Vec<(usize, String, String, usize)> = Vec::new();
     let mut seq = 0usize;
     let mut in_text = false;
@@ -596,8 +599,15 @@ pub(crate) fn parse_ncx(ncx: &str) -> TocEntries {
                 }
             }
             Node::Open(open) => match open.local() {
-                "navpoint" if !open.self_closing && stack.len() < MAX_ELEMENT_DEPTH => {
-                    let level = stack.len();
+                "navpoint" if !open.self_closing => {
+                    // 上限より 1 段深い所まで持つ。浅くしたことは、本を作る所が知らせる。
+                    if stack.len() > MAX_TOC_LEVEL + 1 {
+                        if let Some(point) = stack.pop() {
+                            finish_point(point, &mut done);
+                        }
+                    }
+                    let level = open_points.min(MAX_TOC_LEVEL + 1);
+                    open_points += 1;
                     stack.push((seq, String::new(), None, level));
                     seq += 1;
                 }
@@ -613,8 +623,13 @@ pub(crate) fn parse_ncx(ncx: &str) -> TocEntries {
             },
             Node::Close(name) => match local_of(&name) {
                 "navpoint" => {
-                    if let Some(point) = stack.pop() {
-                        finish_point(point, &mut done);
+                    // 入れ替えで先に載せた項目の閉じは、積んだ物を閉じない。
+                    let level = open_points.saturating_sub(1).min(MAX_TOC_LEVEL + 1);
+                    open_points = open_points.saturating_sub(1);
+                    if stack.last().is_some_and(|point| point.3 == level) {
+                        if let Some(point) = stack.pop() {
+                            finish_point(point, &mut done);
+                        }
                     }
                 }
                 "text" => in_text = false,
