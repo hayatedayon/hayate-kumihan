@@ -764,11 +764,9 @@ fn a_window_of_large_text_with_wide_lines_is_that_part_of_the_page() {
     small_windows_agree(&page, "wide lines", 0..300);
 }
 
-/// A glyph may go far past its cell: the test font has a bar that runs five
-/// ems under and six ems over the baseline. A window holding only an end of
-/// it draws it, since the reach is read from the box the font states.
-#[test]
-fn a_window_holding_the_far_end_of_a_glyph_draws_it() {
+/// Draw a page of the test font whose glyphs go far past their cells, and
+/// compare every strip of it, two pixels wide or high, with the whole page.
+fn far_ends_agree(writing: hayate_kumihan::WritingMode, css: &str, text: &str, name: &str) {
     let mut engine = Engine::new();
     let mut settings = LayoutSettings::default();
     settings.font_family = engine
@@ -778,11 +776,17 @@ fn a_window_holding_the_far_end_of_a_glyph_draws_it() {
         .expect("test font")
         .families
         .remove(0);
-    settings.page_width = 300.0;
-    settings.page_height = 600.0;
-    settings.writing_mode = Some(hayate_kumihan::WritingMode::Horizontal);
-    let body = "<div style=\"height:240px\"></div>\
-                <p style=\"font-size:40px\">ああ\u{222b}ああ</p>";
+    settings.page_width = 600.0;
+    settings.page_height = 1000.0;
+    settings.writing_mode = Some(writing);
+    // Lines of text before, so that there is room on every side of the last
+    // one: the far ends go up, down, right and left of it.
+    let room = "あ<br/>".repeat(10);
+    let body = format!(
+        "<div style=\"margin:0 150px\">\
+         <p style=\"margin:0;text-indent:0;font-size:12px\">{room}</p>\
+         <p style=\"margin:0;text-indent:0;font-size:12px;{css}\">{text}</p></div>"
+    );
     let book = BookBuilder::new()
         .chapter_html("chap1.xhtml", format!("<html><body>{body}</body></html>"))
         .build()
@@ -791,14 +795,43 @@ fn a_window_holding_the_far_end_of_a_glyph_draws_it() {
     let page = session.layout(&settings).unwrap().pages.remove(0);
 
     let mut renderer = Renderer::new();
-    let whole = renderer.render(&page, &RenderOptions::new(1.0)).unwrap();
-    assert!(whole.report().is_clean(), "{:?}", whole.report());
-    let (width, height) = (whole.pixmap().width(), whole.pixmap().height());
-    let windows: Vec<PixelRect> = (0..height / 30)
-        .flat_map(|y| (0..width / 30).map(move |x| PixelRect::new(x * 30, y * 30, 30, 30)))
-        .collect();
-    let compared = compare(&mut renderer, &page, 1.0, &windows, &whole, "far end");
-    assert_eq!(compared, windows.len());
+    for scale in [0.5f32, 1.0, 2.0] {
+        let whole = renderer.render(&page, &RenderOptions::new(scale)).unwrap();
+        assert!(whole.report().is_clean(), "{name}: {:?}", whole.report());
+        let (width, height) = (whole.pixmap().width(), whole.pixmap().height());
+        let windows: Vec<PixelRect> = (0..width / 2)
+            .map(|x| PixelRect::new(x * 2, 0, 2, height))
+            .chain((0..height / 2).map(|y| PixelRect::new(0, y * 2, width, 2)))
+            .collect();
+        let compared = compare(&mut renderer, &page, scale, &windows, &whole, name);
+        assert_eq!(compared, windows.len(), "{name}");
+    }
+}
+
+/// A window holding only the far end of a glyph draws it, since the reach is
+/// read from the box the font states: upright, slanted, lined, moved by
+/// shaping, and turned in vertical text.
+#[test]
+fn a_window_holding_the_far_end_of_a_glyph_draws_it() {
+    use hayate_kumihan::WritingMode::{Horizontal, Vertical};
+    const ALL: &str = "ああ\u{222b}あ\u{222e}あ\u{2231}ああ";
+    far_ends_agree(Horizontal, "", ALL, "upright");
+    far_ends_agree(
+        Horizontal,
+        "font-style:italic",
+        "ああ\u{222e}ああ",
+        "slanted",
+    );
+    far_ends_agree(
+        Horizontal,
+        "-webkit-text-stroke:6em red",
+        "ああ\u{222b}ああ",
+        "lined",
+    );
+    for orientation in ["mixed", "upright", "sideways"] {
+        let css = format!("text-orientation:{orientation}");
+        far_ends_agree(Vertical, &css, ALL, orientation);
+    }
 }
 
 #[test]

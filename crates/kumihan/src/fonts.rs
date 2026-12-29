@@ -782,7 +782,7 @@ struct RenderFont {
     key: swash::CacheKey,
     /// `COLR` の表があるか。無い字体では、色の層を探さない。
     colr: bool,
-    /// [`Fonts::glyph_bounds`] の答え。面を読むときに 1 度だけ求める。
+    /// [`Fonts::font_bounds`] の答え。面を読むときに 1 度だけ求める。
     bounds: Option<Rect>,
 }
 
@@ -2496,16 +2496,25 @@ impl Fonts {
         FaceInfo::of(face, source)
     }
 
-    /// The box that the face says holds every one of its glyphs, in ems from
-    /// the origin of a glyph on its baseline, with y down. It is what the font
-    /// states (the `head` table), not checked against the outlines, and it is
-    /// without the slant of [`GlyphFlags::FAKE_ITALIC`]. A renderer can use
-    /// it to tell which glyphs are too far from a part of a page to reach it.
+    /// The box that the face states holds every one of its glyphs, in ems from
+    /// the origin of a glyph on its baseline, with y down. It is one box for
+    /// the whole face (the `head` table), not the box of a glyph, and it is the
+    /// value the font states: it is not checked against the outlines.
+    ///
+    /// A renderer can use it to tell which glyphs are too far from a part of a
+    /// page to reach it. To bound how far a glyph goes past each side of its
+    /// [`Glyph::cell`], in page units: take the distance from the origin to the
+    /// farthest side of this box; add one em for the place of the origin in the
+    /// cell; for [`GlyphFlags::FAKE_ITALIC`], add a quarter of the farther of
+    /// its top and bottom; multiply by [`Glyph::font_size`]; then add half the
+    /// width of a stroke and the larger absolute coordinate of
+    /// [`Glyph::offset`].
     ///
     /// `None` when the box does not say that much: a variable face, a face
     /// with colour layers or bitmaps, one that cannot be read, or one that is
-    /// not in these `Fonts`.
-    pub fn glyph_bounds(&self, id: FontId) -> Option<Rect> {
+    /// not in these `Fonts`. Asking reads the face, which stays read as after
+    /// drawing a glyph of it.
+    pub fn font_bounds(&self, id: FontId) -> Option<Rect> {
         // 持ち手は、ロックより後に落ちるように先に置く（落ちるときに同じロックを取る）。
         let held;
         let mut state = self.lock();
@@ -3512,6 +3521,110 @@ mod tests {
             (cache.order.len(), cache.images.len(), cache.bytes),
             (0, 0, 0)
         );
+    }
+
+    /// [`Fonts::font_bounds`] の元になる `head` の箱は、リポジトリの字体では実際に全部の字形を
+    /// 囲んでいる。可変の字体と色の字体は箱を答えない。
+    #[test]
+    fn the_stated_box_holds_every_glyph_of_the_test_fonts() {
+        use skrifa::instance::{LocationRef, Size};
+        use skrifa::outline::{DrawSettings, OutlinePen};
+        use skrifa::MetadataProvider as _;
+
+        /// The points of each contour.
+        #[derive(Default)]
+        struct Points(Vec<Vec<(f32, f32)>>);
+        impl Points {
+            fn add(&mut self, points: &[(f32, f32)]) {
+                if let Some(contour) = self.0.last_mut() {
+                    contour.extend_from_slice(points);
+                }
+            }
+        }
+        impl OutlinePen for Points {
+            fn move_to(&mut self, x: f32, y: f32) {
+                self.0.push(vec![(x, y)]);
+            }
+            fn line_to(&mut self, x: f32, y: f32) {
+                self.add(&[(x, y)]);
+            }
+            fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+                self.add(&[(cx, cy), (x, y)]);
+            }
+            fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
+                self.add(&[(a, b), (c, d), (x, y)]);
+            }
+            fn close(&mut self) {}
+        }
+
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fonts");
+        let (mut stated, mut silent) = (0, Vec::new());
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !["ttf", "otf", "ttc"]
+                .iter()
+                .any(|kind| name.ends_with(&format!(".{kind}")))
+            {
+                continue;
+            }
+            let data = std::fs::read(&path).unwrap();
+            for index in 0.. {
+                let Ok(face) = skrifa::FontRef::from_index(&data, index) else {
+                    break;
+                };
+                let Some(bounds) = stated_bounds(&face) else {
+                    silent.push(name.clone());
+                    continue;
+                };
+                stated += 1;
+                let em = f32::from(
+                    skrifa::raw::TableProvider::head(&face)
+                        .unwrap()
+                        .units_per_em(),
+                );
+                // In font units, y up. A left side bearing that disagrees with
+                // the glyph moves the outline by the difference: a few units in
+                // one of the test fonts, well inside what a renderer adds.
+                let slack = em / 64.0;
+                let (left, right) = (
+                    bounds.x * em - slack,
+                    (bounds.x + bounds.width) * em + slack,
+                );
+                let (low, high) = (
+                    -(bounds.y + bounds.height) * em - slack,
+                    -bounds.y * em + slack,
+                );
+                for (id, glyph) in face.outline_glyphs().iter() {
+                    let mut points = Points::default();
+                    let settings = DrawSettings::unhinted(Size::unscaled(), LocationRef::default());
+                    if glyph.draw(settings, &mut points).is_err() {
+                        continue;
+                    }
+                    // A contour of one place holds no ink (some fonts keep
+                    // such points to line parts up).
+                    let inked = points
+                        .0
+                        .iter()
+                        .filter(|contour| contour.iter().any(|point| *point != contour[0]))
+                        .flatten();
+                    for &(x, y) in inked {
+                        assert!(
+                            (left..=right).contains(&x) && (low..=high).contains(&y),
+                            "{name} glyph {id:?}: {x},{y} outside {bounds:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(stated > 10, "{stated}");
+        for name in [
+            "HayateTestVariable.ttf",
+            "HayateTestColorLayers.ttf",
+            "HayateTestCbdt.ttf",
+        ] {
+            assert!(silent.iter().any(|silent| silent == name), "{name}");
+        }
     }
 
     /// 単色の字形は `Render` を通さずに塗るので、`Render` が描く画素と同じことを確かめる。

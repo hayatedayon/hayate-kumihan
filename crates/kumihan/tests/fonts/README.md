@@ -41,7 +41,7 @@ python3 -I build_offsets.py sub.ttf HayateTestOffsets.ttf
 
 ## Far-reaching glyph test font
 
-`HayateTestReach.ttf` (U+3042, and U+222B as a bar that runs five ems under and six ems over the baseline, cut from `HayateTestSerif.ttf`, same license) has a glyph that goes far past its cell, so a test can check that a window holding only the far end of it still draws it. `build_reach.py` documents it.
+`HayateTestReach.ttf` (cut from `HayateTestSerif.ttf`, same license) has glyphs that go far past their cells, so a test can check that a window holding only the far end of one still draws it. `build_reach.py` documents it.
 
 ```sh
 python3 -I build_reach.py HayateTestSerif.ttf .

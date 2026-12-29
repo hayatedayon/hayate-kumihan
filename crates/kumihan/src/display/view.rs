@@ -345,9 +345,10 @@ impl<'a> Glyph<'a> {
     /// cell, what a shadow or a blur spreads past it, and where a `transform`
     /// takes it. It is wider than what is drawn, never narrower, with one
     /// exception: it takes the cell and one em on each side, without reading
-    /// the font, and a font can hold a glyph that reaches farther. A few units
-    /// are added for the rounding to device pixels at a drawing scale of 1 or
-    /// more.
+    /// the font, and a font can hold a glyph that reaches farther; to allow for
+    /// those, see [`Fonts::font_bounds`](crate::Fonts::font_bounds). A few
+    /// units are added for the rounding to device pixels at a drawing scale of
+    /// 1 or more.
     pub fn paint_bounds(&self) -> Rect {
         paint_bounds_of(
             self.cell(),

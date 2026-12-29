@@ -273,6 +273,8 @@ pub struct Renderer {
     /// their glyphs. Emptied for each drawing: the ids of one engine say
     /// nothing about another.
     reaches: Vec<(FontId, Option<FaceReach>)>,
+    /// Where in `reaches` the face of the last glyph asked about is.
+    reach_at: usize,
 }
 
 impl Default for Renderer {
@@ -357,6 +359,7 @@ impl Renderer {
             report: RenderReport::default(),
             sheet: None,
             reaches: Vec::new(),
+            reach_at: 0,
             images: ImageCache::new(options.image_cache(), options.decode_budget()),
         }
     }
@@ -1269,7 +1272,7 @@ struct FaceReach {
 }
 
 impl FaceReach {
-    /// From the box of [`Fonts::glyph_bounds`]: the farthest of its sides from
+    /// From the box of [`Fonts::font_bounds`]: the farthest of its sides from
     /// the origin, and one em for the place of the origin in the cell.
     fn of(bounds: Rect) -> Self {
         let up_down = bounds.y.abs().max((bounds.y + bounds.height).abs());
@@ -1279,6 +1282,48 @@ impl FaceReach {
             italic: ITALIC_SHEAR * up_down,
         }
     }
+
+    /// How far `g` can go past each side of its cell, in page units.
+    #[inline]
+    fn past_cell(&self, g: &Glyph<'_>) -> f32 {
+        let italic = if g.flags().contains(GlyphFlags::FAKE_ITALIC) {
+            self.italic
+        } else {
+            0.0
+        };
+        let line = g.effects().stroke.map_or(0.0, |line| line.width / 2.0);
+        let offset = g.offset();
+        (self.ems + italic) * g.font_size() + line + offset.x.abs().max(offset.y.abs())
+    }
+}
+
+/// What [`Renderer::far_glyph`] counts on: the image of a glyph lies within its
+/// reach. Looked at in the tests of this crate, which draw the test fonts.
+#[cfg(test)]
+fn assert_within_reach(fonts: Option<&Fonts>, piece: &Piece<'_>, scale: f32, image: Area) {
+    let (Piece::Glyph(g, _), Some(fonts)) = (piece, fonts) else {
+        return;
+    };
+    let Some(face) = fonts.font_bounds(g.font()).map(FaceReach::of) else {
+        return;
+    };
+    if image.is_empty() {
+        return;
+    }
+    let reach = face.past_cell(g);
+    let cell = g.cell();
+    // One more pixel than `far_glyph` takes: an area is widened by one.
+    let held = Area::around(
+        (cell.x - reach) * scale - 2.0,
+        (cell.y - reach) * scale - 2.0,
+        (cell.x + cell.width + reach) * scale + 2.0,
+        (cell.y + cell.height + reach) * scale + 2.0,
+    );
+    assert_eq!(
+        image.intersection(held),
+        image,
+        "a glyph goes past its reach: {cell:?} {reach}"
+    );
 }
 
 impl Renderer {
@@ -1297,30 +1342,33 @@ impl Renderer {
         };
         // A face is asked once in a drawing.
         let id = g.font();
-        let face = match self.reaches.iter().find(|known| known.0 == id) {
-            Some(known) => known.1,
-            None => {
-                let face = fonts.glyph_bounds(id).map(FaceReach::of);
-                self.reaches.push((id, face));
-                face
-            }
+        // The glyph before is most often of the same face.
+        let face = match self.reaches.get(self.reach_at) {
+            Some(known) if known.0 == id => known.1,
+            _ => match self.reaches.iter().position(|known| known.0 == id) {
+                Some(at) => {
+                    self.reach_at = at;
+                    self.reaches[at].1
+                }
+                None => {
+                    let face = fonts.font_bounds(id).map(FaceReach::of);
+                    self.reach_at = self.reaches.len();
+                    self.reaches.push((id, face));
+                    face
+                }
+            },
         };
         let Some(face) = face else {
             return false;
         };
-        let italic = if g.flags().contains(GlyphFlags::FAKE_ITALIC) {
-            face.italic
-        } else {
-            0.0
-        };
-        let line = g.effects().stroke.map_or(0.0, |line| line.width / 2.0);
-        let offset = g.offset();
+        let reach = face.past_cell(g);
         let cell = g.cell();
-        let reach = (face.ems + italic) * g.font_size() + line + offset.x.abs().max(offset.y.abs());
-        (cell.x - reach) * scale >= drawn.x1 as f32
-            || (cell.x + cell.width + reach) * scale <= drawn.x0 as f32
-            || (cell.y - reach) * scale >= drawn.y1 as f32
-            || (cell.y + cell.height + reach) * scale <= drawn.y0 as f32
+        // Two device pixels for hinting, rounding and the smoothing of edges,
+        // which do not shrink with the size of the text.
+        (cell.x - reach) * scale - 2.0 >= drawn.x1 as f32
+            || (cell.x + cell.width + reach) * scale + 2.0 <= drawn.x0 as f32
+            || (cell.y - reach) * scale - 2.0 >= drawn.y1 as f32
+            || (cell.y + cell.height + reach) * scale + 2.0 <= drawn.y0 as f32
     }
 }
 
@@ -1879,11 +1927,13 @@ impl Renderer {
                 break;
             }
             let piece = placed_piece(piece, scale, origin);
-            if self.far_glyph(fonts, &piece, scale, drawn) {
+            if drawn.is_some() && self.far_glyph(fonts, &piece, scale, drawn) {
                 self.report.items_skipped += 1;
                 continue;
             }
             let plain = Plain::new(fonts, &piece, scale, self.images.cancel.as_ref());
+            #[cfg(test)]
+            assert_within_reach(fonts, &piece, scale, plain.area);
             made.push((piece, plain));
         }
         for part in parts {
@@ -1956,11 +2006,13 @@ impl Renderer {
             }
         }
         if !has_effects {
-            if self.far_glyph(fonts, item, scale, drawn) {
+            if drawn.is_some() && self.far_glyph(fonts, item, scale, drawn) {
                 self.report.items_skipped += 1;
                 return;
             }
             let plain = Plain::new(fonts, item, scale, self.images.cancel.as_ref());
+            #[cfg(test)]
+            assert_within_reach(fonts, item, scale, plain.area);
             if meets(plain.area) || backdrop {
                 let outcome = plain.draw(pixmap, item, &mut self.images, Part::Both);
                 if plain.line.is_err() {
@@ -4210,6 +4262,53 @@ mod scale_range_tests {
             f32::NAN,
         ] {
             assert!(check_scale(outside).is_err(), "{outside}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod reach_tests {
+    use super::{RenderOptions, Renderer};
+    use hayate_kumihan::{BookBuilder, Engine, LayoutSettings, WritingMode};
+
+    /// Drawing checks each glyph image against the reach of its glyph
+    /// (`assert_within_reach`): upright, slanted, lined and turned glyphs, small
+    /// and large, of the test fonts.
+    #[test]
+    fn the_images_of_the_test_glyphs_lie_within_their_reach() {
+        let fonts: [&[u8]; 2] = [
+            include_bytes!("../../kumihan/tests/fonts/HayateTestReach.ttf"),
+            include_bytes!("../../kumihan/tests/fonts/HayateTestSerif.ttf"),
+        ];
+        let body = "<p>ああ\u{222b}\u{222e}\u{2231}永Agyjf、。「」…―</p>\
+                    <p style=\"font-style:italic\">ああ\u{222e}永Agyjf</p>\
+                    <p style=\"-webkit-text-stroke:4px red\">ああ\u{222b}永Agyjf</p>\
+                    <p style=\"text-orientation:sideways\">ああ\u{222b}永Agyjf</p>\
+                    <p style=\"text-orientation:upright\">\u{222b}Agyjf</p>";
+        for bytes in fonts {
+            for writing in [WritingMode::Horizontal, WritingMode::Vertical] {
+                let mut engine = Engine::new();
+                let mut settings = LayoutSettings::default();
+                settings.font_family = engine
+                    .load_user_font_bytes(bytes)
+                    .expect("test font")
+                    .families
+                    .remove(0);
+                settings.writing_mode = Some(writing);
+                let book = BookBuilder::new()
+                    .chapter_html("chap1.xhtml", format!("<html><body>{body}</body></html>"))
+                    .build()
+                    .unwrap();
+                let mut session = engine.session(book).unwrap();
+                let pages = session.layout(&settings).unwrap().pages;
+                let mut renderer = Renderer::new();
+                for page in &pages {
+                    for scale in [0.25f32, 1.0, 3.0] {
+                        let drawn = renderer.render(page, &RenderOptions::new(scale));
+                        assert!(drawn.is_ok(), "{scale}: {:?}", drawn.err());
+                    }
+                }
+            }
         }
     }
 }

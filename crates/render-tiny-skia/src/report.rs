@@ -152,7 +152,7 @@ impl RenderOptions {
     ///
     /// Glyphs well away from the window are passed over without asking the
     /// fonts for them, as far as the box their font states for its glyphs
-    /// ([`Fonts::glyph_bounds`](hayate_kumihan::Fonts::glyph_bounds)) lets
+    /// ([`Fonts::font_bounds`](hayate_kumihan::Fonts::font_bounds)) lets
     /// them reach. A glyph that goes outside that box can be left out of a
     /// window far from it.
     pub fn with_window(mut self, window: impl Into<Option<PixelRect>>) -> Self {
