@@ -2384,7 +2384,7 @@ fn the_clips_of_a_media_overlay_are_found_on_a_text_page() {
         .overlay_position_at(1_000)
         .unwrap()
         .expect("the second clip");
-    assert!(first.anchored && second.anchored);
+    assert!(first.anchor.is_matched() && second.anchor.is_matched());
     let rects = layout
         .page
         .rects_for_range(BookRange::new(first.position, second.position));

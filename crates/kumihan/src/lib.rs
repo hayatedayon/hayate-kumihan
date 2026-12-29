@@ -747,8 +747,8 @@ pub fn open_reader<R: std::io::Read + std::io::Seek + Send + 'static>(
 }
 pub use control::{CancelToken, LayoutControl, Progress};
 pub use location::{
-    AnchoredPosition, BookPosition, BookRange, ChapterRange, ChapterRanges, CharOffset, TextRange,
-    VALUE_FORMAT,
+    AnchorMatch, AnchoredPosition, BookPosition, BookRange, ChapterRange, ChapterRanges,
+    CharOffset, TextRange, VALUE_FORMAT,
 };
 pub use media_overlay::OverlayPosition;
 pub use notes::{Footnote, NoteKind};

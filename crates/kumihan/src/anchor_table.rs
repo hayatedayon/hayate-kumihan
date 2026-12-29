@@ -11,8 +11,16 @@ use crate::{ErrorKind, Result};
 /// 章の `id` から字の位置への対応。
 pub(crate) type Anchors = Arc<HashMap<String, usize>>;
 
-/// 本全体の注の一覧と、字の無い注の要素の (章, id)。
-pub(crate) type Notes = (Vec<crate::notes::Footnote>, HashSet<(usize, String)>);
+/// 本全体の注の一覧。
+#[derive(Debug, Default)]
+pub(crate) struct Notes {
+    /// 文書の順の注。字は持たない。行き先の章を読んだときに、範囲から作り直す。
+    pub(crate) notes: Vec<crate::notes::Footnote>,
+    /// 字の無い注の要素の (章, id)。
+    pub(crate) textless: HashSet<(usize, String)>,
+    /// 読めず、注の無い章として扱った章。
+    pub(crate) unread: Vec<crate::search::UnreadChapter>,
+}
 
 /// `id` の表に使ってよいバイト数（見積もり）。超えれば、長く使っていない章の表から捨てる。
 const ANCHOR_BYTES: usize = 4 << 20;
@@ -142,14 +150,30 @@ impl AnchorTable {
         found
     }
 
-    /// 本全体の注の一覧。無ければ `make` で作る。失敗の覚え方は [`AnchorTable::anchors`] と同じ。
+    /// 章を解析した側が、分かった `id` の表を残す。壊れた章は誤りを残す。
+    pub(crate) fn keep(&self, chapter_index: usize, found: Result<Anchors>) {
+        if found.as_ref().is_err_and(|error| !is_broken(error)) {
+            return;
+        }
+        lock(&self.anchors).insert(chapter_index, found, ANCHOR_BYTES);
+    }
+
+    /// 覚えた注の一覧。
+    pub(crate) fn kept_notes(&self) -> Option<Result<Arc<Notes>>> {
+        lock(&self.notes).clone()
+    }
+
+    /// 本全体の注の一覧。無ければ `make` で作る。読み直せる失敗と取り消しは覚えず、ほかの失敗は
+    /// 覚えて、呼ぶたびに本全体を読み直さないようにする。
     pub(crate) fn notes(&self, make: impl FnOnce() -> Result<Notes>) -> Result<Arc<Notes>> {
-        let known = lock(&self.notes).clone();
-        if let Some(known) = known {
+        if let Some(known) = self.kept_notes() {
             return known;
         }
         let made = crate::book::guard(|| make().map(Arc::new));
-        if made.as_ref().is_err_and(|error| !is_broken(error)) {
+        if made
+            .as_ref()
+            .is_err_and(|error| matches!(error.kind(), ErrorKind::Io | ErrorKind::Cancelled))
+        {
             return made;
         }
         lock(&self.notes).get_or_insert(made).clone()

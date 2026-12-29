@@ -8,7 +8,8 @@
 //! `noteref` link. Char offsets index into the chapter plain
 //! text, like everywhere else in this crate.
 
-use crate::book::Book;
+use crate::anchor_table::Notes;
+use crate::book::{is_retryable_read, Book};
 use crate::contents::chapter_indexes;
 #[cfg(test)]
 use crate::contents::count_work;
@@ -17,6 +18,8 @@ use crate::html::{
     ParsedChapter, Piece,
 };
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
+use crate::search::UnreadChapter;
+use crate::{CancelToken, ErrorKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -721,8 +724,33 @@ impl ChapterBlocks {
 /// says which.
 pub fn footnotes(book: &Book) -> crate::Result<Vec<Footnote>> {
     crate::book::guard(|| {
+        if let Some(kept) = book.anchors.kept_notes() {
+            let set = kept?;
+            if let Some(unread) = set.unread.first() {
+                return Err(unread.error.clone());
+            }
+            let mut found = Vec::with_capacity(set.notes.len());
+            for notes in set
+                .notes
+                .chunk_by(|a, b| a.range.chapter_index() == b.range.chapter_index())
+            {
+                let chapter = notes[0].range.chapter_index();
+                let parsed = crate::contents::read_chapter(book, chapter)?;
+                found.extend(with_text(notes, &parsed.plain_text));
+            }
+            return Ok(found);
+        }
         let parsed = read_chapters(book)?;
-        Ok(collect_footnotes(book, &parsed).0)
+        let (notes, textless) = collect_footnotes(book, &parsed);
+        // 次の呼び出しとリンクを引くときに使う。
+        book.anchors.notes(|| {
+            Ok(Notes {
+                notes: without_text(&notes),
+                textless,
+                unread: Vec::new(),
+            })
+        })?;
+        Ok(notes)
     })
 }
 
@@ -733,6 +761,33 @@ fn read_chapters(book: &Book) -> crate::Result<Vec<ParsedChapter>> {
         .collect()
 }
 
+/// 注の一覧に使ってよいバイト数（見積もり）。覚える一覧は字を持たないので、項目の決まった分と
+/// `id` の分を数える。
+const NOTE_LIST_BYTES: usize = 4 << 20;
+
+/// 一覧の大きさの見積もり。
+#[derive(Default)]
+struct Listed {
+    notes: usize,
+    bytes: usize,
+}
+
+impl Listed {
+    fn note(&mut self, note: &Footnote) {
+        self.notes += 1;
+        // `id` は、一覧と、引くときの表の 2 か所に入る。
+        self.bytes += size_of::<Footnote>() + 2 * note.id.as_ref().map_or(0, String::len);
+    }
+
+    fn textless(&mut self, id: &str) {
+        self.bytes += size_of::<(usize, String)>() + id.len();
+    }
+
+    fn full(&self) -> bool {
+        self.notes >= MAX_NOTES || self.bytes >= NOTE_LIST_BYTES
+    }
+}
+
 /// 本の注の一覧と、字の無い注の要素の (章, id)。
 fn collect_footnotes(
     book: &Book,
@@ -740,11 +795,24 @@ fn collect_footnotes(
 ) -> (Vec<Footnote>, HashSet<(usize, String)>) {
     let mut notes: Vec<Footnote> = Vec::new();
     let mut textless: HashSet<(usize, String)> = HashSet::new();
+    let mut listed = Listed::default();
     for (ci, chapter) in parsed.iter().enumerate() {
         let typed = typed_notes(ci, chapter);
-        notes.extend(typed.notes);
-        textless.extend(typed.textless.into_iter().map(|id| (ci, id)));
-        if notes.len() >= MAX_NOTES {
+        for note in typed.notes {
+            if listed.full() {
+                break;
+            }
+            listed.note(&note);
+            notes.push(note);
+        }
+        for id in typed.textless {
+            if listed.full() {
+                break;
+            }
+            listed.textless(&id);
+            textless.insert((ci, id));
+        }
+        if listed.full() {
             return (notes, textless);
         }
     }
@@ -772,7 +840,7 @@ fn collect_footnotes(
     );
     let mut tables = Tables::new();
     for reference in raw_references(book, parsed) {
-        if notes.len() >= MAX_NOTES {
+        if listed.full() {
             break;
         }
         let (Some(target_chapter), Some(target_offset)) =
@@ -820,6 +888,7 @@ fn collect_footnotes(
                 if let Some(id) = &note.id {
                     ids.insert((target_chapter, id.clone()));
                 }
+                listed.note(&note);
                 notes.push(note);
             }
         }
@@ -1063,6 +1132,86 @@ fn not_read() -> ParsedChapter {
     }
 }
 
+/// 全部の章を読んで、覚える注の一覧を作る。壊れた章は中身の無い章にして `unread` に残す。
+/// 読んだ章の `id` の表も残す。
+fn read_notes(book: &Book, cancel: Option<&CancelToken>) -> crate::Result<Notes> {
+    let stop = || match cancel {
+        Some(cancel) if cancel.is_cancelled() => Err(crate::Error::cancelled()),
+        _ => Ok(()),
+    };
+    let mut parsed = Vec::with_capacity(book.chapters.len());
+    let mut unread = Vec::new();
+    for index in 0..book.chapters.len() {
+        stop()?;
+        match crate::contents::read_chapter(book, index) {
+            Ok(chapter) => parsed.push(chapter),
+            Err(error) if is_retryable_read(&error) || error.kind() == ErrorKind::Cancelled => {
+                return Err(error)
+            }
+            Err(error) => {
+                unread.push(UnreadChapter::new(index, error));
+                parsed.push(not_read());
+            }
+        }
+    }
+    stop()?;
+    let (notes, textless) = collect_footnotes(book, &parsed);
+    stop()?;
+    let failed = |index: usize| unread.iter().find(|u| u.chapter_index == index);
+    for (index, chapter) in parsed.into_iter().enumerate() {
+        let found = match failed(index) {
+            Some(unread) => Err(unread.error.clone()),
+            None => Ok(Arc::new(chapter.anchors)),
+        };
+        book.anchors.keep(index, found);
+    }
+    Ok(Notes {
+        notes: without_text(&notes),
+        textless,
+        unread,
+    })
+}
+
+/// 字を抜いた注の一覧。
+fn without_text(notes: &[Footnote]) -> Vec<Footnote> {
+    notes
+        .iter()
+        .map(|note| Footnote {
+            kind: note.kind,
+            id: note.id.clone(),
+            range: note.range,
+            text: String::new(),
+            truncated: note.truncated,
+        })
+        .collect()
+}
+
+/// 章の平文 `plain` から、その章の注 `notes` の字を入れた物を作る。字は [`make_footnote`] と
+/// 同じく、範囲の字を上限まで。
+fn with_text(notes: &[Footnote], plain: &str) -> Vec<Footnote> {
+    let plain: Vec<char> = plain.chars().collect();
+    notes
+        .iter()
+        .map(|note| {
+            let range = note.range.range();
+            let end = range.end().get().min(plain.len());
+            let start = range.start().get().min(end);
+            let mut note = note.clone();
+            note.text = plain[start..end].iter().take(MAX_NOTE_TEXT_CHARS).collect();
+            note
+        })
+        .collect()
+}
+
+/// [`Book::prepare_links`]。
+pub(crate) fn prepare_links(
+    book: &Book,
+    cancel: &CancelToken,
+) -> crate::Result<Vec<UnreadChapter>> {
+    let set = book.anchors.notes(|| read_notes(book, Some(cancel)))?;
+    Ok(set.unread.clone())
+}
+
 /// [`footnote_for_href`] と同じ答えを、本に覚えた注の一覧から出す。一覧は初めて呼ばれたときに
 /// 全部の章を読んで作り、その後の呼び出しは行き先の章だけを読む。
 ///
@@ -1073,10 +1222,7 @@ pub(crate) fn note_for_link(book: &Book, href: &str) -> crate::Result<Option<Foo
         let Some(target) = book.anchors.chapter(book, path) else {
             return Ok(None);
         };
-        let set = book
-            .anchors
-            .notes(|| Ok(collect_footnotes(book, &read_chapters(book)?)))?;
-        let (notes, textless) = &*set;
+        let set = book.anchors.notes(|| read_notes(book, None))?;
         // 引くのは行き先の章だけなので、ほかの章は空にしておく。
         let mut parsed: Vec<ParsedChapter> = (0..book.chapters.len()).map(|_| not_read()).collect();
         parsed[target] = crate::contents::read_chapter(book, target)?;
@@ -1084,8 +1230,16 @@ pub(crate) fn note_for_link(book: &Book, href: &str) -> crate::Result<Option<Foo
         let (Some(chapter), Some(offset)) = resolve_target(&chapters, &parsed, href) else {
             return Ok(None);
         };
-        let index = NoteLookup::new(&parsed, notes, textless).find(chapter, offset.get(), href);
-        Ok(index.and_then(|index| notes.get(index).cloned()))
+        let from = set
+            .notes
+            .partition_point(|note| note.range.chapter_index() < chapter);
+        let to = set
+            .notes
+            .partition_point(|note| note.range.chapter_index() <= chapter);
+        let mut notes = with_text(&set.notes[from..to], &parsed[chapter].plain_text);
+        let index =
+            NoteLookup::new(&parsed, &notes, &set.textless).find(chapter, offset.get(), href);
+        Ok(index.map(|index| notes.swap_remove(index)))
     })
 }
 

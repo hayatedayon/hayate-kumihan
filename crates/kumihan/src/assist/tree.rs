@@ -19,7 +19,7 @@ use crate::layout::{
     chapter_for_a11y, A11yChapter, Collected, Generated, HiddenStyles, Piece, RunShared, Shown,
     Span,
 };
-use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
+use crate::location::{AnchoredPosition, BookPosition, ChapterRange, CharOffset, TextRange};
 use crate::search::UnreadChapter;
 use crate::speech::spoken_reading;
 use crate::{Error, ErrorKind, LayoutSettings, Limit, Result, RubyHandling};
@@ -464,7 +464,7 @@ struct Rare {
     table: Option<u32>,
     cell: Option<Box<CellData>>,
     /// 本の中のリンクの行き先。
-    target: Option<BookPosition>,
+    target: Option<AnchoredPosition>,
     /// 表の行の節の、0 から数えた行。
     row_index: Option<u32>,
 }
@@ -1078,15 +1078,17 @@ impl<'a> A11yNode<'a> {
         self.rare()?.row_index.map(|r| r as usize)
     }
 
-    /// The place in the book that a link or note reference leads to. `None` for
-    /// a link that leaves the book, for one whose target is not found and for
-    /// one whose `#` part is in a broken chapter, which
-    /// [`A11yTree::unread`] names. Tell
-    /// them apart with [`link`](A11yNode::link): a link that leaves the book
-    /// keeps a URL with a scheme (such as `https:`), or is empty when the scheme
-    /// is not allowed, and any other one names a file of the book whose chapter,
-    /// or whose `#` part, was not found.
-    pub fn link_position(self) -> Option<BookPosition> {
+    /// The place in the book that a link or note reference leads to, as
+    /// [`Book::position_for_href`](crate::Book::position_for_href) gives it: a
+    /// target that is not found is the start of its chapter, and
+    /// [`AnchoredPosition::anchor`](crate::AnchoredPosition::anchor) says why. A
+    /// broken chapter is also named by [`A11yTree::unread`].
+    ///
+    /// `None` for a link that leaves the book and for one that names no chapter
+    /// of it. Tell them apart with [`link`](A11yNode::link): a link that leaves
+    /// the book keeps a URL with a scheme (such as `https:`), or is empty when
+    /// the scheme is not allowed.
+    pub fn link_position(self) -> Option<AnchoredPosition> {
         self.rare().and_then(|r| r.target)
     }
 
@@ -1588,7 +1590,7 @@ impl Builder<'_> {
     }
 
     /// リンクの行き先の本の中の位置。
-    fn target(&mut self, link: &str) -> Option<BookPosition> {
+    fn target(&mut self, link: &str) -> Option<AnchoredPosition> {
         let (path, fragment) = match link.split_once('#') {
             Some((path, fragment)) => (path, Some(fragment)),
             None => (link, None),
@@ -1598,12 +1600,10 @@ impl Builder<'_> {
         } else {
             self.book.anchors.chapter(self.book, path)?
         };
-        let offset = match fragment {
-            None => 0,
-            Some(fragment) if chapter == self.tree.chapter_index => {
-                *self.tree.parsed.anchors.get(fragment)?
-            }
-            Some(fragment) => {
+        let anchors = match fragment.filter(|fragment| !fragment.is_empty()) {
+            None => None,
+            Some(_) if chapter == self.tree.chapter_index => Some(&self.tree.parsed.anchors),
+            Some(_) => {
                 let book = self.book;
                 let mut error = None;
                 let found = self.anchors.entry(chapter).or_insert_with(|| {
@@ -1611,16 +1611,18 @@ impl Builder<'_> {
                         .map_err(|e| error = Some(e))
                         .ok()
                 });
-                let offset = found
-                    .as_ref()
-                    .and_then(|found| found.get(fragment).copied());
+                let found = found.clone();
                 if let Some(error) = error {
                     self.note_unread(chapter, error);
                 }
-                offset?
+                return Some(AnchoredPosition::in_chapter(
+                    chapter,
+                    found.as_deref(),
+                    fragment,
+                ));
             }
         };
-        Some(BookPosition::new(chapter, CharOffset::new(offset)))
+        Some(AnchoredPosition::in_chapter(chapter, anchors, fragment))
     }
 
     /// 行き先の章が読めなかったことを控える。章ごとに 1 度だけ呼ばれる。
@@ -4834,7 +4836,7 @@ mod tests {
         book
     }
 
-    fn link_positions(tree: &A11yTree) -> Vec<Option<BookPosition>> {
+    fn link_positions(tree: &A11yTree) -> Vec<Option<AnchoredPosition>> {
         tree.nodes()
             .filter(|node| node.link().is_some())
             .map(|node| node.link_position())
@@ -4867,12 +4869,19 @@ mod tests {
         );
         for tree in [screen(), plain()] {
             let tree = tree.expect("a broken target leaves the tree");
-            assert_eq!(link_positions(&tree), [None]);
+            let start = AnchoredPosition {
+                position: BookPosition::new(1, CharOffset::new(0)),
+                anchor: crate::AnchorMatch::UnreadableChapter,
+            };
+            assert_eq!(link_positions(&tree), [Some(start)]);
             let unread: Vec<_> = tree.unread().iter().map(|u| u.chapter_index).collect();
             assert_eq!(unread, [1]);
         }
         drop(armed);
-        let there = Some(BookPosition::new(1, CharOffset::new(1)));
+        let there = Some(AnchoredPosition {
+            position: BookPosition::new(1, CharOffset::new(1)),
+            anchor: crate::AnchorMatch::Matched,
+        });
         // 壊れた章は本が覚えるので、読める方は開き直した本で見る。
         let fresh = linking_book();
         let mut session = engine.session(linking_book()).expect("session");
@@ -4995,6 +5004,7 @@ mod tests {
         let targets = |tree: &A11yTree| -> Vec<(usize, usize)> {
             tree.nodes()
                 .filter_map(A11yNode::link_position)
+                .map(|at| at.position)
                 .map(|p| (p.chapter_index, p.char_offset.get()))
                 .collect()
         };
@@ -5229,7 +5239,7 @@ mod tests {
             .filter(|n| n.role() == A11yRole::Link)
             .map(|n| {
                 n.link_position()
-                    .map(|at| (at.chapter_index, at.char_offset.get()))
+                    .map(|at| (at.position.chapter_index, at.position.char_offset.get()))
             })
             .collect();
         let here = tree
@@ -5241,7 +5251,13 @@ mod tests {
             .get();
         assert_eq!(
             targets,
-            [Some((0, here)), Some((1, 4)), Some((1, 0)), None, None]
+            [
+                Some((0, here)),
+                Some((1, 4)),
+                Some((1, 0)),
+                None,
+                Some((0, 0))
+            ]
         );
     }
 

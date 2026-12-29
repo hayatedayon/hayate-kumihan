@@ -117,7 +117,7 @@ impl PageLayout {
     /// Where a link of a page of [`Engine::layout_html`] leads inside the
     /// document; the chapter index of the result is
     /// [`ChapterRange::DETACHED`](crate::ChapterRange::DETACHED), as that of the
-    /// page. Nothing is read, and `anchored` is as in
+    /// page. Nothing is read, and `anchor` is as in
     /// [`AnchoredPosition`](crate::AnchoredPosition).
     ///
     /// `None` for an external link, and for the links of a page of a session,
@@ -130,21 +130,11 @@ impl PageLayout {
         else {
             return None;
         };
-        let found = match href.split_once('#') {
-            Some((_, fragment)) if !fragment.is_empty() => self
-                .anchors
-                .as_ref()
-                .and_then(|anchors| anchors.get(fragment))
-                .copied(),
-            _ => Some(0),
-        };
-        Some(AnchoredPosition {
-            position: BookPosition::new(
-                crate::ChapterRange::DETACHED,
-                CharOffset::new(found.unwrap_or(0)),
-            ),
-            anchored: found.is_some(),
-        })
+        Some(AnchoredPosition::in_chapter(
+            crate::ChapterRange::DETACHED,
+            self.anchors.as_deref(),
+            href.split_once('#').map(|(_, fragment)| fragment),
+        ))
     }
 
     /// The key of the fonts and limits this page was laid out with. See [`Layout::layout_environment_key`].

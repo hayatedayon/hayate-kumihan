@@ -3,9 +3,9 @@
 use crate::book::{BookParts, ChapterPart};
 use crate::cache::book_cache_key;
 use crate::{
-    AnchoredPosition, Book, BookBuilder, BookPosition, BookWarningKind, ChapterRange, ChapterSpec,
-    CharOffset, Engine, ErrorKind, LayoutSettings, LinkAction, LinkTarget, Metadata,
-    PageProgressionDirection, TocItem, WritingMode,
+    AnchorMatch, AnchoredPosition, Book, BookBuilder, BookPosition, BookWarningKind, CancelToken,
+    ChapterRange, ChapterSpec, CharOffset, Engine, ErrorKind, LayoutSettings, LinkAction,
+    LinkTarget, Metadata, PageProgressionDirection, TocItem, WritingMode,
 };
 
 const LINKED: &str = "<html><head><link rel=\"stylesheet\" href=\"s.css\"/>\
@@ -1240,10 +1240,10 @@ fn a_lookup_tells_a_chapter_to_be_read_again_from_a_broken_one() {
             .build()
             .unwrap()
     };
-    let at = |offset, anchored| {
+    let at = |offset, anchor| {
         Some(AnchoredPosition {
             position: BookPosition::new(1, CharOffset::new(offset)),
-            anchored,
+            anchor,
         })
     };
     let book = build();
@@ -1262,33 +1262,34 @@ fn a_lookup_tells_a_chapter_to_be_read_again_from_a_broken_one() {
     // `#` の無い行き先は、章を読まずに答える。
     assert_eq!(
         book.position_for_href("fault-lookup.xhtml", None).unwrap(),
-        at(0, true)
+        at(0, AnchorMatch::Matched)
     );
     drop(armed);
     let there = book.toc_position(&book.toc()[0]).unwrap();
     let there = there.unwrap();
     assert!(
-        there.anchored && there.position.char_offset.get() > 0,
+        there.anchor.is_matched() && there.position.char_offset.get() > 0,
         "{there:?}"
     );
     // 無い `id` は章の先頭で、見つからないと分かる。空の `#` は章の初め。
     let missing = book.position_for_href("fault-lookup.xhtml", Some("none"));
-    assert_eq!(missing.unwrap(), at(0, false));
+    assert_eq!(missing.unwrap(), at(0, AnchorMatch::MissingId));
     let empty = book.position_for_href("fault-lookup.xhtml", Some(""));
-    assert_eq!(empty.unwrap(), at(0, true));
+    assert_eq!(empty.unwrap(), at(0, AnchorMatch::Matched));
     assert_eq!(book.position_for_href("none.xhtml", None).unwrap(), None);
 
     let book = build();
     let armed = arm("fault-lookup.xhtml", Part::Xhtml, crate::ErrorKind::Corrupt);
-    assert_eq!(book.toc_position(&book.toc()[0]).unwrap(), at(0, false));
+    let broken = at(0, AnchorMatch::UnreadableChapter);
+    assert_eq!(book.toc_position(&book.toc()[0]).unwrap(), broken);
     drop(armed);
     // 壊れた章は覚えて、読み直さない。
-    assert_eq!(book.toc_position(&book.toc()[0]).unwrap(), at(0, false));
+    assert_eq!(book.toc_position(&book.toc()[0]).unwrap(), broken);
 }
 
 /// 型の無い注、型のある注、ふつうのリンク、外へのリンクを持つ本。`c3` の `n` は型の無い注で、
 /// `c1` の noteref があるので注になる。
-fn linked_notes() -> Book {
+fn linked_notes(note: &str) -> Book {
     let page = |body: &str| {
         format!("<html xmlns:epub=\"http://www.idpf.org/2007/ops\"><body>{body}</body></html>")
     };
@@ -1296,18 +1297,20 @@ fn linked_notes() -> Book {
         .title("題")
         .chapter_html(
             "c1.xhtml",
-            page("<p>本文<a epub:type=\"noteref\" href=\"fault-note.xhtml#n\">1</a></p>"),
+            page(&format!(
+                "<p>本文<a epub:type=\"noteref\" href=\"{note}#n\">1</a></p>"
+            )),
         )
         .chapter_html(
             "c2.xhtml",
-            page(
-                "<p><a href=\"fault-note.xhtml#n\">こちら</a><a href=\"fault-note.xhtml#far\">先</a>\
+            page(&format!(
+                "<p><a href=\"{note}#n\">こちら</a><a href=\"{note}#far\">先</a>\
                  <a href=\"c4.xhtml#typed\">型</a><a href=\"c4.xhtml\">章</a>\
-                 <a href=\"c4.xhtml#none\">無</a><a href=\"https://example.com/#x\">外</a></p>",
-            ),
+                 <a href=\"c4.xhtml#none\">無</a><a href=\"https://example.com/#x\">外</a></p>"
+            )),
         )
         .chapter_html(
-            "fault-note.xhtml",
+            note,
             page("<p id=\"n\">型の無い注の本体。</p><p>間。</p><p id=\"far\">ただの段落。</p>"),
         )
         .chapter_html(
@@ -1334,7 +1337,7 @@ fn links_of(book: &Book, chapter: usize) -> Vec<LinkTarget> {
 
 #[test]
 fn following_a_link_shows_the_note_that_footnote_for_href_finds() {
-    let book = linked_notes();
+    let book = linked_notes("fault-note-follow.xhtml");
     let links = links_of(&book, 1);
     assert_eq!(links.len(), 6, "{links:?}");
     let mut notes = 0;
@@ -1357,7 +1360,7 @@ fn following_a_link_shows_the_note_that_footnote_for_href_finds() {
             None => {
                 let at = book.link_position(target).unwrap().unwrap();
                 assert_eq!(action, LinkAction::Jump(at), "{href}");
-                assert_eq!(at.anchored, !href.ends_with("#none"), "{href}");
+                assert_eq!(at.anchor.is_matched(), !href.ends_with("#none"), "{href}");
             }
         }
     }
@@ -1373,30 +1376,120 @@ fn following_a_link_shows_the_note_that_footnote_for_href_finds() {
 #[test]
 fn a_note_that_cannot_be_looked_for_does_not_stop_the_link() {
     use crate::book::read_fault::{arm, Part};
-    let book = linked_notes();
+    let book = linked_notes("fault-note-stop.xhtml");
     let targets = links_of(&book, 1);
     let typed = &targets[2];
     assert!(matches!(book.link_action(typed), Ok(LinkAction::Note(_))));
     book.release_memory();
     // 読み直せる失敗と取り消しは Err で、覚えない。
     for kind in [ErrorKind::Io, ErrorKind::Cancelled] {
-        let armed = arm("fault-note.xhtml", Part::Xhtml, kind);
+        let armed = arm("fault-note-stop.xhtml", Part::Xhtml, kind);
         assert_eq!(book.link_action(typed).unwrap_err().kind(), kind);
         drop(armed);
     }
     assert!(matches!(book.link_action(typed), Ok(LinkAction::Note(_))));
-    book.release_memory();
-    // 壊れた章が 1 つあれば注は調べられないが、行き先へは進める。
-    let _broken = arm("fault-note.xhtml", Part::Xhtml, ErrorKind::Corrupt);
-    for target in &targets[..5] {
+}
+
+#[test]
+fn a_broken_chapter_leaves_the_notes_of_the_other_chapters() {
+    use crate::book::read_fault::{arm, Part};
+    let book = linked_notes("fault-note-broken.xhtml");
+    let targets = links_of(&book, 1);
+    let _broken = arm("fault-note-broken.xhtml", Part::Xhtml, ErrorKind::Corrupt);
+    let unread = book.prepare_links(&CancelToken::new()).unwrap();
+    let unread: Vec<_> = unread.iter().map(|u| u.chapter_index).collect();
+    assert_eq!(unread, [2]);
+    assert!(matches!(
+        book.link_action(&targets[2]),
+        Ok(LinkAction::Note(_))
+    ));
+    for target in &targets[..2] {
         let at = book.link_position(target).unwrap().unwrap();
+        assert_eq!(at.anchor, AnchorMatch::UnreadableChapter);
         assert_eq!(book.link_action(target).unwrap(), LinkAction::Jump(at));
+    }
+    // 章が欠けた一覧から、全部の注の一覧は返さない。
+    let error = crate::notes::footnotes(&book).unwrap_err();
+    assert_eq!(error.chapter_index(), Some(2));
+}
+
+#[test]
+fn preparing_the_links_can_be_stopped_and_spares_the_later_calls_the_reading() {
+    use crate::book::read_fault::{arm, Part};
+    let book = linked_notes("fault-note-prepare.xhtml");
+    let targets = links_of(&book, 1);
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    let error = book.prepare_links(&cancelled).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Cancelled);
+    let armed = arm("fault-note-prepare.xhtml", Part::Xhtml, ErrorKind::Io);
+    let error = book.prepare_links(&CancelToken::new()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Io);
+    drop(armed);
+    assert!(book.prepare_links(&CancelToken::new()).unwrap().is_empty());
+    // 一覧を覚えた後は、ほかの章を読まない。
+    let _armed = arm("fault-note-prepare.xhtml", Part::Xhtml, ErrorKind::Io);
+    assert!(book.prepare_links(&CancelToken::new()).unwrap().is_empty());
+    assert!(matches!(
+        book.link_action(&targets[2]),
+        Ok(LinkAction::Note(_))
+    ));
+}
+
+#[test]
+fn the_kept_list_of_notes_gives_the_same_notes() {
+    let fresh = crate::notes::footnotes(&linked_notes("fault-note-kept.xhtml")).unwrap();
+    assert!(fresh.len() > 1 && fresh.iter().all(|note| !note.text.is_empty()));
+    let book = linked_notes("fault-note-kept.xhtml");
+    book.prepare_links(&CancelToken::new()).unwrap();
+    assert_eq!(crate::notes::footnotes(&book).unwrap(), fresh);
+    let book = linked_notes("fault-note-kept.xhtml");
+    assert_eq!(crate::notes::footnotes(&book).unwrap(), fresh);
+    assert_eq!(crate::notes::footnotes(&book).unwrap(), fresh);
+}
+
+#[test]
+fn the_links_of_the_reading_tree_lead_where_the_book_says() {
+    use crate::book::read_fault::{arm, Part};
+    let book = || {
+        BookBuilder::new()
+            .title("題")
+            .chapter_html(
+                "c1.xhtml",
+                "<html><body><p id=\"here\"><a href=\"#here\">同</a><a href=\"#\">空</a>\
+                 <a href=\"#none\">無</a><a href=\"fault-tree.xhtml\">章</a>\
+                 <a href=\"fault-tree.xhtml#to\">先</a><a href=\"fault-tree.xhtml#none\">無</a>\
+                 <a href=\"c9.xhtml#to\">外</a></p></body></html>",
+            )
+            .chapter_html(
+                "fault-tree.xhtml",
+                "<html><body><p>前</p><p id=\"to\">後</p></body></html>",
+            )
+            .build()
+            .unwrap()
+    };
+    for kind in [None, Some(ErrorKind::Corrupt)] {
+        let book = book();
+        let _armed = kind.map(|kind| arm("fault-tree.xhtml", Part::Xhtml, kind));
+        let tree = book.chapter(0).unwrap().accessibility_tree().unwrap();
+        let mut links = 0;
+        for node in tree.nodes() {
+            let Some(link) = node.link() else { continue };
+            let (path, fragment) = match link.split_once('#') {
+                Some((path, fragment)) => (path, Some(fragment)),
+                None => (link, None),
+            };
+            let there = book.position_for_href(path, fragment).unwrap();
+            assert_eq!(node.link_position(), there, "{link}");
+            links += 1;
+        }
+        assert_eq!(links, 7);
     }
 }
 
 #[test]
 fn releasing_the_memory_of_a_book_lets_go_of_the_places_of_the_ids() {
-    let book = linked_notes();
+    let book = linked_notes("fault-note-release.xhtml");
     let parses = || {
         book.anchors
             .parses
@@ -1432,11 +1525,13 @@ fn a_page_of_no_book_tells_where_its_links_lead() {
         .map(|link| {
             layout.link_position(link.target()).map(|at| {
                 assert_eq!(at.position.chapter_index, ChapterRange::DETACHED);
-                (at.position.char_offset.get(), at.anchored)
+                (at.position.char_offset.get(), at.anchor)
             })
         })
         .collect();
-    let [Some((to, true)), Some((0, false)), Some((0, true)), None] = found[..] else {
+    let [Some((to, AnchorMatch::Matched)), Some((0, AnchorMatch::MissingId)), Some((0, AnchorMatch::Matched)), None] =
+        found[..]
+    else {
         panic!("{found:?}");
     };
     assert!(to > 0);

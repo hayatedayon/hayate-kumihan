@@ -498,18 +498,61 @@ pub struct BookPosition {
     pub object_index: Option<u32>,
 }
 
+/// Whether the target named by a link, an entry of the contents or a clip was
+/// found. See [`AnchoredPosition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AnchorMatch {
+    /// The target was found. A target without `#` is the start of its chapter,
+    /// and found.
+    Matched,
+    /// The chapter was read and has no element with the `id` after `#`.
+    MissingId,
+    /// The chapter is broken, so its `id`s cannot be told. Reading it again
+    /// gives the same answer.
+    UnreadableChapter,
+}
+
+impl AnchorMatch {
+    /// Whether the target was found.
+    pub fn is_matched(self) -> bool {
+        self == Self::Matched
+    }
+}
+
 /// Where an entry of the contents or a link leads, and whether its target was
 /// found. See [`Book::position_for_href`](crate::Book::position_for_href).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct AnchoredPosition {
-    /// The place. When [`AnchoredPosition::anchored`] is false it is only the
-    /// start of the chapter.
+    /// The place. Unless [`anchor`](AnchoredPosition::anchor) is
+    /// [`AnchorMatch::Matched`] it is only the start of the chapter.
     pub position: BookPosition,
-    /// Whether the target was found. It is false when the chapter does not
-    /// have the `id` after `#`, or is broken. A target without `#` is the
-    /// start of its chapter, and found.
-    pub anchored: bool,
+    /// Whether the target was found, and if not, why.
+    pub anchor: AnchorMatch,
+}
+
+impl AnchoredPosition {
+    /// 章 `chapter` の中の `#` の後ろ `fragment` の行き先。`fragment` が無いか空なら章の初め。
+    /// `anchors` は章の `id` の表で、`None` は読めない章。
+    pub(crate) fn in_chapter(
+        chapter: usize,
+        anchors: Option<&std::collections::HashMap<String, usize>>,
+        fragment: Option<&str>,
+    ) -> Self {
+        let (offset, anchor) = match fragment.filter(|fragment| !fragment.is_empty()) {
+            None => (0, AnchorMatch::Matched),
+            Some(fragment) => match anchors.map(|anchors| anchors.get(fragment)) {
+                Some(Some(&offset)) => (offset, AnchorMatch::Matched),
+                Some(None) => (0, AnchorMatch::MissingId),
+                None => (0, AnchorMatch::UnreadableChapter),
+            },
+        };
+        Self {
+            position: BookPosition::new(chapter, CharOffset::new(offset)),
+            anchor,
+        }
+    }
 }
 
 impl Ord for BookPosition {

@@ -2,7 +2,7 @@
 //! and the time at which a text position is read.
 
 use crate::book::Book;
-use crate::location::{BookPosition, CharOffset};
+use crate::location::{AnchorMatch, BookPosition};
 
 // ---------------------------------------------------------------- media overlay sync
 
@@ -10,14 +10,13 @@ use crate::location::{BookPosition, CharOffset};
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct OverlayPosition {
-    /// Where the clip's text starts. When [`OverlayPosition::anchored`] is
-    /// false, it is only the start of the chapter.
+    /// Where the clip's text starts. Unless
+    /// [`anchor`](OverlayPosition::anchor) is
+    /// [`AnchorMatch::Matched`] it is only the start of the chapter.
     pub position: BookPosition,
-    /// Whether the text of the clip was found. It is false for a clip whose
-    /// fragment the chapter does not have. A host that turns pages along with
-    /// the audio should then stay on the page it is on, not go to
-    /// [`OverlayPosition::position`].
-    pub anchored: bool,
+    /// Whether the text the clip names was found, and if not, why. A clip that
+    /// names no element is the start of its chapter, and found.
+    pub anchor: AnchorMatch,
     /// Index of the active clip inside its overlay.
     pub clip_index: usize,
     /// Archive path of the audio resource.
@@ -58,13 +57,10 @@ pub(crate) fn overlay_position_at(
         }
     }
     let clip = &overlay.clips[chosen];
-    let offset = match clip.fragment.as_deref() {
-        Some(fragment) => book.anchor_offset(chapter_index, fragment)?,
-        None => None,
-    };
+    let found = book.place(chapter_index, clip.fragment.as_deref())?;
     Ok(Some(OverlayPosition {
-        position: BookPosition::new(chapter_index, offset.unwrap_or(CharOffset::new(0))),
-        anchored: offset.is_some(),
+        position: found.position,
+        anchor: found.anchor,
         clip_index: chosen,
         audio_href: clip.audio_href.clone(),
         clip_elapsed_ms: time_ms.saturating_sub(clip.clip_begin_ms),
@@ -148,6 +144,7 @@ mod tests {
     use super::*;
     use crate::book::{BookParts, ChapterPart};
     use crate::book::{MediaOverlay, OverlayClip, TocEntry};
+    use crate::location::CharOffset;
 
     fn chapter(href: &str, body: &str) -> ChapterPart {
         ChapterPart {
@@ -247,12 +244,19 @@ mod tests {
             chapter_index: Some(1),
             smil_href: "c2.smil".into(),
             duration_ms: None,
-            clips: vec![clip(0, Some("x")), clip(1000, None)],
+            clips: vec![
+                clip(0, Some("x")),
+                clip(1000, Some("none")),
+                clip(2000, None),
+            ],
         }];
         let found = overlay_position_at(&book, 1, 0).unwrap().unwrap();
-        assert!(found.anchored);
+        assert_eq!(found.anchor, AnchorMatch::Matched);
         let lost = overlay_position_at(&book, 1, 1000).unwrap().unwrap();
-        assert!(!lost.anchored);
+        assert_eq!(lost.anchor, AnchorMatch::MissingId);
         assert_eq!(lost.position, BookPosition::new(1, CharOffset::new(0)));
+        // 要素を名指ししないクリップは、章の初めで、見つかった扱い。
+        let whole = overlay_position_at(&book, 1, 2000).unwrap().unwrap();
+        assert_eq!(whole.anchor, AnchorMatch::Matched);
     }
 }

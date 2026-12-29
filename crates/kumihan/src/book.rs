@@ -340,8 +340,7 @@ pub struct Inner {
     /// 章の本文と CFI の対応の覚え。
     pub(crate) chapter_cache: ChapterCache,
     /// 章ごとの、その章を指す最初の目次の項目の番号（無ければ `u32::MAX`）。[`Chapter::title`] が
-    /// 初めて呼ばれたときに 1 回だけ作る。作った後に目次や章を書き換えると（テストだけができる）、
-    /// 古いままになる。
+    /// 初めて呼ばれたときに 1 回だけ作る。
     pub(crate) title_entries: std::sync::OnceLock<Box<[u32]>>,
     /// 章ごとの `id` の位置の覚え。
     pub(crate) anchors: Arc<crate::anchor_table::AnchorTable>,
@@ -364,6 +363,9 @@ impl std::ops::DerefMut for Book {
         // 書き換える前に覚えた章の読みを残さない。
         inner.chapter_cache = ChapterCache::default();
         inner.anchors = Default::default();
+        inner.sheets = Default::default();
+        inner.paper_sheets = Default::default();
+        inner.title_entries = Default::default();
         inner
     }
 }
@@ -1787,10 +1789,31 @@ impl Book {
         match entry.at {
             Some(at) => Ok(Some(AnchoredPosition {
                 position: BookPosition::new(chapter, at),
-                anchored: true,
+                anchor: crate::AnchorMatch::Matched,
             })),
             None => guard(|| self.place(chapter, entry.fragment.as_deref()).map(Some)),
         }
+    }
+
+    /// Makes ready what [`Book::link_action`] needs: the list of the notes of
+    /// the book and the places its links can lead to. It reads every chapter,
+    /// so call it away from the thread that draws the screen. `cancel` is
+    /// looked at between chapters. Once the list is kept, this returns without
+    /// reading anything.
+    ///
+    /// Returns the chapters that could not be read, in reading order. They
+    /// count as chapters without notes.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Cancelled`] once `cancel` is cancelled, and when reading a
+    /// chapter fails in a way that may succeed if tried again
+    /// ([`ErrorKind::Io`]). Nothing is kept then.
+    pub fn prepare_links(
+        &self,
+        cancel: &crate::CancelToken,
+    ) -> crate::Result<Vec<crate::search::UnreadChapter>> {
+        crate::notes::prepare_links(self, cancel)
     }
 
     /// Where a link of a laid out page leads inside the book.
@@ -1819,16 +1842,21 @@ impl Book {
     ///
     /// Only a link with a `#` part is told apart as a note; a link to a whole
     /// chapter jumps. The notes are those that
-    /// [`footnote_for_href`](crate::notes::footnote_for_href) finds. The first
-    /// such call reads every chapter and the book keeps the list of notes until
-    /// [`Book::release_memory`]; later calls read only the chapter the link
-    /// leads to. When the notes cannot be looked for because a chapter is
-    /// broken, the link jumps.
+    /// [`footnote_for_href`](crate::notes::footnote_for_href) finds, except
+    /// that a broken chapter counts as one without notes, so that the notes of
+    /// the other chapters are still shown.
+    ///
+    /// The first call for a link with a `#` part reads every chapter, so do not
+    /// make it on the thread that draws the screen;
+    /// [`Book::prepare_links`] does that reading ahead of time and can be
+    /// stopped. The book keeps the list of notes until
+    /// [`Book::release_memory`], and later calls read only the chapter the link
+    /// leads to.
     ///
     /// # Errors
     ///
     /// When a chapter it needs fails in a way that may succeed if tried again
-    /// ([`ErrorKind::Io`]), or the call is cancelled.
+    /// ([`ErrorKind::Io`]).
     pub fn link_action<'a>(&self, target: &'a LinkTarget) -> crate::Result<LinkAction<'a>> {
         let href = match target {
             LinkTarget::External { href } => return Ok(LinkAction::External(href)),
@@ -1849,19 +1877,25 @@ impl Book {
             .map_or(LinkAction::Unknown, LinkAction::Jump))
     }
 
-    fn place(&self, chapter: usize, fragment: Option<&str>) -> crate::Result<AnchoredPosition> {
-        // 空の `#` は、章の初めを指す。
-        let found = match fragment.filter(|fragment| !fragment.is_empty()) {
-            Some(fragment) => self.anchor_offset(chapter, fragment)?,
-            None => Some(CharOffset::new(0)),
+    pub(crate) fn place(
+        &self,
+        chapter: usize,
+        fragment: Option<&str>,
+    ) -> crate::Result<AnchoredPosition> {
+        // 章の初めを指す行き先は、章を読まずに決まる。
+        let anchors = match fragment.filter(|fragment| !fragment.is_empty()) {
+            Some(_) => self.readable_anchors(chapter)?,
+            None => None,
         };
-        Ok(AnchoredPosition {
-            position: BookPosition::new(chapter, found.unwrap_or(CharOffset::new(0))),
-            anchored: found.is_some(),
-        })
+        Ok(AnchoredPosition::in_chapter(
+            chapter,
+            anchors.as_deref(),
+            fragment,
+        ))
     }
 
     /// 章 `chapter` の `id` が指す字の位置。壊れた章と、無い `id` は `None`。
+    #[cfg(test)]
     pub(crate) fn anchor_offset(
         &self,
         chapter: usize,
@@ -2452,7 +2486,8 @@ impl<'a> Chapter<'a> {
     }
 
     /// The XHTML text of the chapter, shared with the book: the result does
-    /// not borrow the book, and calls do not copy the text.
+    /// not borrow the book, and calls do not copy the text. It is read as a
+    /// `&str`.
     ///
     /// # Errors
     ///
