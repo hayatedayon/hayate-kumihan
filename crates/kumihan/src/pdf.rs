@@ -44,6 +44,7 @@ mod column;
 mod core14;
 mod map;
 mod position;
+mod prescan;
 mod text;
 pub(crate) mod upright;
 use position::{placement_of, MetricsCache, PageText, Positions};
@@ -3193,7 +3194,17 @@ pub(crate) fn lock(bytes: &[u8], password: Option<&str>) -> Option<Lock> {
         return told;
     }
     // Without a password a locked file is loaded no further than this needs.
-    let doc = Document::load_mem(bytes).ok()?;
+    prescan::check(bytes).ok()?;
+    lock_checked(bytes, password)
+}
+
+/// 前走査を済ませた `bytes` を読んで、[`lock`] の答えを出す。
+fn lock_checked(bytes: &[u8], password: Option<&str>) -> Option<Lock> {
+    let options = lopdf::LoadOptions {
+        max_decompressed_size: Some(prescan::MAX_OBJECT_STREAM),
+        ..Default::default()
+    };
+    let doc = Document::load_mem_with_options(bytes, options).ok()?;
     lock_of(&doc, password)
 }
 
@@ -3268,9 +3279,21 @@ fn parse_pdf_book_unguarded(
     // given, so permissions-only (empty user password) encryption opens
     // whatever is given. The empty one is given explicitly, as a load without
     // any reports a file that needs a password as a document without pages.
-    let options = lopdf::LoadOptions::with_password(password.unwrap_or(""));
-    let doc = Document::load_mem_with_options(bytes, options).map_err(|_| {
-        match lock(bytes, password) {
+    prescan::check(bytes)?;
+    let mut options = lopdf::LoadOptions::with_password(password.unwrap_or(""));
+    // 後でページや画像のストリームを解くときの上限は、呼ぶ所ごとに別に渡す。
+    options.max_decompressed_size = Some(prescan::MAX_OBJECT_STREAM);
+    let doc = Document::load_mem_with_options(bytes, options).map_err(|error| {
+        if matches!(
+            error,
+            lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. })
+        ) {
+            return Error::limit_exceeded("pdf object stream bytes");
+        }
+        // 前走査は済んでいるので、もう一度はしない。
+        let told = Tail::open(std::io::Cursor::new(bytes), MAX_PDF_BYTES)
+            .and_then(|mut tail| lock_in_part(&mut tail, password));
+        match told.unwrap_or_else(|| lock_checked(bytes, password)) {
             Some(Lock::Password) => Error::password_required("encrypted pdf"),
             Some(Lock::Other) => Error::protected(crate::info::Protection::Drm, "encrypted pdf"),
             None => Error::unsupported("unreadable pdf"),
