@@ -423,7 +423,8 @@ impl<'a> Parser<'a, '_> {
         let dictionary = self.dictionary(MAX_DEPTH)?;
         let after = self.at;
         self.space()?;
-        let stream = self.take(b"stream")? && {
+        let word = self.take(b"stream")?;
+        let stream = word && {
             let blanks = self
                 .rest()
                 .iter()
@@ -433,8 +434,9 @@ impl<'a> Parser<'a, '_> {
             self.eol()?
         };
         if !stream {
-            // 続く字が切れていると、ストリームの頭かどうか分からない。
-            let whole = self.rest().starts_with(b"endobj");
+            // 続く字が切れていると、ストリームの頭かどうか分からない。`stream` の 6 字が
+            // そろう長さがあれば分かり、`endobj` の無いファイルでも値は決まる。
+            let whole = !word && self.rest().len() >= b"stream".len();
             self.at = after;
             return Ok(Indirect {
                 id,
@@ -621,6 +623,23 @@ mod tests {
             }
         }
         assert!(read > 500, "only {read} were values");
+    }
+
+    /// 辞書の後ろに `endobj` が無くても、`stream` でないと分かる長さがあれば、続きで
+    /// 値は変わらない。
+    #[test]
+    fn a_dictionary_without_endobj_is_whole_once_it_cannot_be_a_stream() {
+        for (rest, whole) in [
+            ("endobj", true),
+            ("2 0 obj", true),
+            ("str", false),
+            ("", false),
+            ("stream", false),
+        ] {
+            let bytes = format!("1 0 obj\n<</A 1>>\n{rest}");
+            let found = indirect(bytes.as_bytes(), &mut roomy()).unwrap();
+            assert_eq!(found.whole, whole, "{rest:?}");
+        }
     }
 
     #[test]

@@ -49,7 +49,8 @@ use crate::formats::{KfxHeader, KFX_HEADER_BYTES};
 use crate::image::image_dimensions;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
@@ -753,7 +754,9 @@ fn parse_index(source: &dyn Source, keep_drm: bool) -> Result<ContainerIndex> {
     let symbol_end = symbol_offset.checked_add(symbol_length);
     let mut symbols_over = false;
     if symbol_length > 0 && symbol_end.is_some_and(|end| end <= total) {
-        let table = if !keep_drm {
+        let table = if !keep_drm && symbol_length > MAX_SYMBOL_TABLE_BYTES {
+            None
+        } else if !keep_drm {
             parse_ion(&source.read(symbol_offset, symbol_offset + symbol_length)?).ok()
         } else if symbol_length > MAX_BIBLIOGRAPHY_SYMBOL_BYTES {
             symbols_over = true;
@@ -1772,6 +1775,9 @@ const MAX_BIBLIOGRAPHY_KEPT_BYTES: usize = 4 * 1024 * 1024;
 /// The document symbol table.
 const MAX_BIBLIOGRAPHY_SYMBOL_BYTES: usize = 1024 * 1024;
 const MAX_BIBLIOGRAPHY_SYMBOL_VALUES: usize = 100_000;
+/// The document symbol table that opening reads. A larger one gives no names, as
+/// one that cannot be parsed.
+const MAX_SYMBOL_TABLE_BYTES: usize = 16 * 1024 * 1024;
 
 /// 覚える値の残り。
 struct Kept {
@@ -1977,96 +1983,99 @@ fn read_head<R: Read + Seek>(
         }
     }
 
-    // 目次を引けなければ本を開くので、表紙を読む前に引く。
+    if navigation && drm {
+        return Ok(None);
+    }
+    // 章の並びは、目次と名前の無い表紙のほか、章の無い本（開くと誤り）を見分けるのに要る。
+    // 名前の表が無いと、章の名前が開いた本と違う。
     let mut chapters = None;
-    let mut chapters_over = false;
-    let mut contents = None;
-    if navigation {
-        if drm {
-            return Ok(None);
-        }
-        // 名前の表が無いと、章の名前が開いた本と違う。
-        if !index.symbols_over {
-            match chapters_from_parts(&source, &index, true, &mut kept)? {
-                Part::Read(found) => {
-                    match contents_from_parts(&source, &found)? {
-                        Part::Read(read) => contents = Some(read),
-                        Part::Over => over = true,
-                        Part::Open => return Ok(None),
-                    }
-                    chapters = Some(found);
-                }
-                Part::Over => (over, chapters_over) = (true, true),
-                Part::Open => return Ok(None),
-            }
+    let mut chapters_over = index.symbols_over;
+    if !drm && !index.symbols_over {
+        match chapters_from_parts(&source, &index, navigation, &mut kept)? {
+            Part::Read(found) => chapters = Some(found),
+            Part::Over => chapters_over = true,
+            Part::Open => return Ok(None),
         }
     }
+    over |= navigation && chapters_over;
 
+    let ids = symbol_ids(&index.symbols);
+    let media = raw_media_rows(&index);
+    let mut resources = Vec::new();
     let mut cover = None;
+    // 名前の表紙が無いとき、章が最初に見せる画像を探す相手。
+    let mut images = None;
     if has_resources {
-        let resources = match index.symbols_over {
+        let read = match index.symbols_over {
             true => Part::Over,
             false => kept.values(&source, &index, T_EXTERNAL_RESOURCE, &mut drm)?,
         };
-        if let Part::Read(resources) = resources {
-            if !drm && !facts.fixed_layout {
-                facts.fixed_layout = holds_pdf(&source, &index, &resources)?;
-            }
-            let ids = symbol_ids(&index.symbols);
-            let media = raw_media_rows(&index);
+        if let Part::Read(read) = read {
+            resources = read;
             if let Some(&name) = facts.cover_name.as_deref().and_then(|name| ids.get(name)) {
                 cover =
                     cover_of_resource(&source, &ids, &media, &resources, name, max_cover_bytes)?;
             }
             // Without a named cover the full opening takes the first image the
             // chapters show, and failing that one of the resources.
-            if cover.is_none() && !drm {
-                let found = match chapters.take() {
-                    Some(found) => Part::Read(found),
-                    None if chapters_over => Part::Over,
-                    None => chapters_from_parts(&source, &index, false, &mut kept)?,
-                };
-                let first = match found {
-                    Part::Read(found) => {
-                        let Some(images) =
-                            resources_shown_as_images(&source, &ids, &media, &resources)?
-                        else {
-                            return Ok(None);
-                        };
-                        match first_shown_image(&source, &found, &images)? {
-                            Part::Read(name) => {
-                                Part::Read(name.or_else(|| images.keys().copied().min()))
-                            }
-                            Part::Over => Part::Over,
-                            Part::Open => Part::Open,
-                        }
+            let wants_images = cover.is_none() && !drm;
+            let wants_pdf = !drm && !facts.fixed_layout;
+            if wants_images || wants_pdf {
+                let survey = survey_resources(&source, &ids, &media, &resources, wants_images)?;
+                if wants_pdf {
+                    facts.fixed_layout = survey.holds_pdf;
+                }
+                if wants_images {
+                    match survey.images {
+                        Part::Read(shown) if !chapters_over => images = Some(shown),
+                        Part::Read(_) | Part::Over => (over, cover_unknown) = (true, true),
+                        Part::Open => return Ok(None),
                     }
-                    Part::Over => Part::Over,
-                    Part::Open => Part::Open,
-                };
-                match first {
-                    Part::Read(Some(name)) => {
-                        let Some(found) = cover_of_resource(
-                            &source,
-                            &ids,
-                            &media,
-                            &resources,
-                            name,
-                            max_cover_bytes,
-                        )?
-                        else {
-                            return Ok(None);
-                        };
-                        cover = Some(found);
-                    }
-                    Part::Read(None) => {}
-                    Part::Over => (over, cover_unknown) = (true, true),
-                    Part::Open => return Ok(None),
                 }
             }
         } else {
             (over, cover_unknown) = (true, true);
             layout_unknown |= !facts.fixed_layout;
+        }
+    }
+
+    let mut contents = None;
+    if let Some(chapters) = chapters.filter(|_| navigation || images.is_some()) {
+        let targets = navigation.then(|| toc_target_ids(&chapters));
+        let walked = walk_storylines(&source, &chapters, targets.as_ref(), images.as_ref())?;
+        let complete = match walked.read {
+            Part::Read(()) => true,
+            Part::Over => false,
+            Part::Open => return Ok(None),
+        };
+        if navigation {
+            if complete {
+                match contents_from_parts(&chapters, &walked.element_chapter) {
+                    Some(read) => contents = Some(read),
+                    None => return Ok(None),
+                }
+            } else {
+                over = true;
+            }
+        }
+        if let Some(images) = images {
+            // 上限に当たる前に見つかった画像は、本の最初の画像。
+            let first = match walked.first_image {
+                Some(name) => Some(name),
+                None if complete => images.keys().copied().min(),
+                None => {
+                    (over, cover_unknown) = (true, true);
+                    None
+                }
+            };
+            if let Some(name) = first {
+                let Some(found) =
+                    cover_of_resource(&source, &ids, &media, &resources, name, max_cover_bytes)?
+                else {
+                    return Ok(None);
+                };
+                cover = Some(found);
+            }
         }
     }
     // 表紙を読む途中で保護が分かった本は、目次を返さない。
@@ -2126,37 +2135,61 @@ fn marks_fixed_layout(value: &Ion) -> bool {
         || ion_contains_string(value, "yj_pdf_support", 0)
 }
 
-/// Whether a resource is a PDF, which makes the full opening call the book
-/// fixed layout. Only the first bytes of each resource are read.
-fn holds_pdf(source: &dyn Source, index: &ContainerIndex, resources: &[Ion]) -> Result<bool> {
-    let ids = symbol_ids(&index.symbols);
-    let media: HashMap<u64, (usize, usize)> = index
-        .rows
-        .iter()
-        .filter(|row| row.1 == T_BC_RAW_MEDIA)
-        .map(|&(id, _, start, end)| (id, (start, end)))
-        .collect();
+/// What the heads of the resources say.
+struct Survey {
+    /// A resource is a PDF, which makes the full opening call the book fixed
+    /// layout.
+    holds_pdf: bool,
+    /// The resources the full opening would show as images, each under its
+    /// name's symbol, to the short key [`walk_storylines`] knows them by.
+    /// `Open` when the book is to be opened to tell, `Over` when their images
+    /// are more than opening takes.
+    images: Part<HashMap<u64, String>>,
+}
+
+/// Only the first bytes of each resource are read, once.
+fn survey_resources(
+    source: &dyn Source,
+    ids: &HashMap<&str, u64>,
+    media: &HashMap<u64, (usize, usize)>,
+    resources: &[Ion],
+    wants_images: bool,
+) -> Result<Survey> {
     let named: HashMap<u64, (Option<&str>, Option<&str>)> = resources
         .iter()
         .filter_map(external_resource)
         .map(|(name, location, mime)| (name, (location, mime)))
         .collect();
-    for (location, mime) in named.values() {
+    let mut holds_pdf = false;
+    let mut images = HashMap::new();
+    let mut opened = false;
+    let mut total = 0usize;
+    for (name, (location, mime)) in named {
         let Some(&(start, end)) = location
             .and_then(|location| ids.get(location))
             .and_then(|id| media.get(id))
         else {
             continue;
         };
-        if *mime == Some("application/pdf") {
-            return Ok(true);
-        }
-        let at = start + read_envelope(source, start, end, 64)?.header;
-        if starts_with_pdf(source, at, end)? {
-            return Ok(true);
+        let envelope = read_envelope(source, start, end, 64)?;
+        let at = start + envelope.header;
+        let size = end - at;
+        let pdf = mime == Some("application/pdf") || starts_with_pdf(source, at, end)?;
+        holds_pdf |= pdf;
+        opened |= envelope.drm || envelope.compressed;
+        if !pdf && size <= MAX_IMAGE_BYTES {
+            total = total.saturating_add(size);
+            if wants_images && total <= MAX_TOTAL_IMAGE_BYTES {
+                images.insert(name, name.to_string());
+            }
         }
     }
-    Ok(false)
+    let images = match () {
+        () if opened => Part::Open,
+        () if total > MAX_TOTAL_IMAGE_BYTES => Part::Over,
+        () => Part::Read(images),
+    };
+    Ok(Survey { holds_pdf, images })
 }
 
 /// The row of each raw media entity; the last one when an ID has several.
@@ -2581,96 +2614,74 @@ fn each_storyline(
     Ok(Part::Read(()))
 }
 
-/// The resources the full opening would show as images, each under its name's
-/// symbol, to the short key [`first_shown_image`] knows them by. `None` when
-/// the book is to be opened to tell.
-fn resources_shown_as_images(
-    source: &dyn Source,
-    ids: &HashMap<&str, u64>,
-    media: &HashMap<u64, (usize, usize)>,
-    resources: &[Ion],
-) -> Result<Option<HashMap<u64, String>>> {
-    let named: HashMap<u64, (Option<&str>, Option<&str>)> = resources
-        .iter()
-        .filter_map(external_resource)
-        .map(|(name, location, mime)| (name, (location, mime)))
-        .collect();
-    let mut images = HashMap::new();
-    let mut total = 0usize;
-    for (name, (location, mime)) in named {
-        let Some(&(start, end)) = location
-            .and_then(|location| ids.get(location))
-            .and_then(|id| media.get(id))
-        else {
-            continue;
-        };
-        let envelope = read_envelope(source, start, end, 64)?;
-        if envelope.drm || envelope.compressed {
-            return Ok(None);
-        }
-        let at = start + envelope.header;
-        let size = end - at;
-        if mime == Some("application/pdf")
-            || starts_with_pdf(source, at, end)?
-            || size > MAX_IMAGE_BYTES
-        {
-            continue;
-        }
-        total = total.saturating_add(size);
-        if total > MAX_TOTAL_IMAGE_BYTES {
-            return Ok(None);
-        }
-        images.insert(name, name.to_string());
-    }
-    Ok(Some(images))
+/// What one walk through the storylines finds.
+struct Walked {
+    /// Whether the walk reached where it was to stop.
+    read: Part<()>,
+    /// The chapter of each position of `targets`.
+    element_chapter: HashMap<i64, usize>,
+    /// The name of the first image the chapters show.
+    first_image: Option<u64>,
 }
 
-/// The name of the first image the chapters show, found by the same walk that
-/// renders them.
-fn first_shown_image(
+/// Walk the storylines once for the positions the contents point to and for the
+/// first image shown, found by the same walk that renders the chapters.
+fn walk_storylines(
     source: &dyn Source,
     chapters: &PartChapters,
-    images: &HashMap<u64, String>,
-) -> Result<Part<Option<u64>>> {
+    targets: Option<&HashSet<i64>>,
+    images: Option<&HashMap<u64, String>>,
+) -> Result<Walked> {
     let (contents, anchors, rubies) = (HashMap::new(), HashMap::new(), HashMap::new());
-    let targets = HashSet::new();
+    let no_targets = HashSet::new();
     let chapter_files: Vec<String> = chapters.plan.iter().map(|(_, file)| file.clone()).collect();
-    let mut first = None;
+    let mut element_chapter = HashMap::new();
+    let mut first_image = None;
     let read = each_storyline(source, chapters, |chapter_index, storyline| {
-        let mut element_chapter = HashMap::new();
-        let mut render = ChapterRender {
-            contents: &contents,
-            anchors: &anchors,
-            targets: &targets,
-            chapter_files: &chapter_files,
-            rubies: &rubies,
-            resource_paths: images,
-            element_chapter: &mut element_chapter,
-            chapter_index,
-            images: Vec::new(),
-            text_bytes: 0,
-            text_limit: MAX_TEXT_BYTES,
-            exceeded: false,
-        };
-        let mut body = String::new();
-        if let Some(list) = storyline.field(F_CONTENT_LIST).and_then(Ion::as_list) {
-            for item in list {
-                crate::cancel::check()?;
-                body.clear();
-                render.item(item, 0, &mut body);
-                if let Some(key) = render.images.first() {
-                    first = key.parse().ok();
-                    return Ok(false);
+        if let Some(targets) = targets {
+            let mut here = HashMap::new();
+            collect_element_ids(storyline, 0, chapter_index, &mut here);
+            for (id, chapter) in here {
+                if targets.contains(&id) {
+                    element_chapter.entry(id).or_insert(chapter);
                 }
             }
         }
-        Ok(true)
+        if let Some(images) = images.filter(|_| first_image.is_none()) {
+            let mut shown = HashMap::new();
+            let mut render = ChapterRender {
+                contents: &contents,
+                anchors: &anchors,
+                targets: &no_targets,
+                chapter_files: &chapter_files,
+                rubies: &rubies,
+                resource_paths: images,
+                element_chapter: &mut shown,
+                chapter_index,
+                images: Vec::new(),
+                text_bytes: 0,
+                text_limit: MAX_TEXT_BYTES,
+                exceeded: false,
+            };
+            let mut body = String::new();
+            if let Some(list) = storyline.field(F_CONTENT_LIST).and_then(Ion::as_list) {
+                for item in list {
+                    crate::cancel::check()?;
+                    body.clear();
+                    render.item(item, 0, &mut body);
+                    if let Some(key) = render.images.first() {
+                        first_image = key.parse().ok();
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(targets.is_some() || (images.is_some() && first_image.is_none()))
     })?;
-    // 上限に当たる前に見つかった画像は、本の最初の画像。
-    Ok(match read {
-        Part::Read(()) => Part::Read(first),
-        Part::Over => Part::Over,
-        Part::Open => Part::Open,
+    Ok(Walked {
+        read,
+        element_chapter,
+        first_image,
     })
 }
 
@@ -2694,12 +2705,9 @@ fn toc_targets(entries: &[Ion], level: usize, targets: &mut HashSet<i64>) {
     }
 }
 
-/// The chapters' paths and the table of contents. The text is not read.
-fn contents_from_parts(
-    source: &dyn Source,
-    chapters: &PartChapters,
-) -> Result<Part<(Vec<String>, Vec<TocEntry>)>> {
-    // 目次が指す場所の章だけを覚える。本の全部の場所は、本の長さに比例して増える。
+/// The positions the table of contents points to. Only these are remembered: all
+/// the positions of a book grow with its length.
+fn toc_target_ids(chapters: &PartChapters) -> HashSet<i64> {
     let mut targets = HashSet::new();
     let orders = chapters.navigation.as_ref().and_then(Ion::as_list);
     for order in orders.unwrap_or_default() {
@@ -2714,22 +2722,15 @@ fn contents_from_parts(
             }
         }
     }
-    let mut element_chapter = HashMap::new();
-    let read = each_storyline(source, chapters, |chapter_index, storyline| {
-        let mut here = HashMap::new();
-        collect_element_ids(storyline, 0, chapter_index, &mut here);
-        for (id, chapter) in here {
-            if targets.contains(&id) {
-                element_chapter.entry(id).or_insert(chapter);
-            }
-        }
-        Ok(true)
-    })?;
-    match read {
-        Part::Read(()) => {}
-        Part::Over => return Ok(Part::Over),
-        Part::Open => return Ok(Part::Open),
-    }
+    targets
+}
+
+/// The chapters' paths and the table of contents, or `None` when the book is to
+/// be opened to tell. The text is not read.
+fn contents_from_parts(
+    chapters: &PartChapters,
+    element_chapter: &HashMap<i64, usize>,
+) -> Option<(Vec<String>, Vec<TocEntry>)> {
     let hrefs: Vec<String> = chapters
         .plan
         .iter()
@@ -2740,15 +2741,11 @@ fn contents_from_parts(
     let toc = navigation_toc(
         chapters.navigation.as_ref(),
         &chapters.nav_containers,
-        &element_chapter,
+        element_chapter,
         &hrefs,
         &mut toc_warnings,
     );
-    Ok(if toc_warnings.0.is_empty() {
-        Part::Read((hrefs, toc))
-    } else {
-        Part::Open
-    })
+    toc_warnings.0.is_empty().then_some((hrefs, toc))
 }
 
 fn build_book(
@@ -3431,12 +3428,50 @@ impl Span {
     }
 }
 
-/// Put `span` into `pending`, which is sorted so the span to
-/// open next is last.
-fn enqueue(pending: &mut Vec<Span>, span: Span) {
-    let key = span.order();
-    let at = pending.partition_point(|other| other.order() > key);
-    pending.insert(at, span);
+/// The spans still to be opened, in the order of [`Span::order`]; of equal ones,
+/// the one put in first. A heap, as the events of one item can be many and in
+/// any order.
+#[derive(Default)]
+struct Pending {
+    spans: BinaryHeap<Reverse<Queued>>,
+    put: usize,
+}
+
+struct Queued {
+    key: ((usize, usize, u8), usize),
+    span: Span,
+}
+
+impl PartialEq for Queued {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+impl Eq for Queued {}
+
+impl PartialOrd for Queued {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Queued {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key.cmp(&other.key)
+    }
+}
+
+impl Pending {
+    fn put(&mut self, span: Span) {
+        let key = (span.order(), self.put);
+        self.put += 1;
+        self.spans.push(Reverse(Queued { key, span }));
+    }
+
+    fn next(&mut self) -> Option<Span> {
+        self.spans.pop().map(|Reverse(queued)| queued.span)
+    }
 }
 
 /// `inline` with the style events applied as nested links,
@@ -3447,28 +3482,25 @@ fn enqueue(pending: &mut Vec<Span>, span: Span) {
 /// ends.
 fn apply_events(inline: &Inline, events: Vec<Event>) -> String {
     let len = inline.len();
-    let mut pending: Vec<Span> = Vec::new();
+    let mut pending = Pending::default();
     for event in events {
         if event.offset < len {
             let end = event.offset.saturating_add(event.length).min(len);
-            enqueue(
-                &mut pending,
-                Span {
-                    start: event.offset,
-                    end,
-                    mark: event.mark,
-                },
-            );
+            pending.put(Span {
+                start: event.offset,
+                end,
+                mark: event.mark,
+            });
         }
     }
-    if pending.is_empty() {
+    if pending.spans.is_empty() {
         return inline.html(0, len);
     }
     // Opened elements and where each closes, innermost last.
     let mut open: Vec<Span> = Vec::new();
     // Cuts make more spans; this keeps the work in proportion
     // to the events given.
-    let mut budget = pending.len().saturating_mul(4).saturating_add(64);
+    let mut budget = pending.spans.len().saturating_mul(4).saturating_add(64);
     let mut out = String::new();
     let mut pos = 0usize;
     // Close what ends at or before `at`.
@@ -3489,7 +3521,7 @@ fn apply_events(inline: &Inline, events: Vec<Event>) -> String {
             open.pop();
         }
     }
-    while let Some(mut span) = pending.pop() {
+    while let Some(mut span) = pending.next() {
         close_until(inline, &mut open, &mut out, &mut pos, span.start);
         if span.end <= span.start {
             continue;
@@ -3512,14 +3544,11 @@ fn apply_events(inline: &Inline, events: Vec<Event>) -> String {
                 pos = span.start;
                 let Some(top) = open.pop() else { break };
                 out.push_str(&top.mark.close());
-                enqueue(
-                    &mut pending,
-                    Span {
-                        start: span.start,
-                        end: top.end,
-                        mark: top.mark,
-                    },
-                );
+                pending.put(Span {
+                    start: span.start,
+                    end: top.end,
+                    mark: top.mark,
+                });
             } else if is_ruby {
                 span.end = top.end;
                 break;
@@ -3530,7 +3559,7 @@ fn apply_events(inline: &Inline, events: Vec<Event>) -> String {
                     mark: span.mark.clone(),
                 };
                 span.end = top.end;
-                enqueue(&mut pending, rest);
+                pending.put(rest);
                 break;
             }
         }
@@ -6257,6 +6286,156 @@ mod tests {
             let found = cover_read(&shown_book(&stories, Vec::new()));
             assert_eq!(found, (expected.to_string(), false), "{what}");
         }
+    }
+
+    /// `cover` を表紙の名前にする書誌の実体。
+    fn names_cover(cover: &str) -> (u64, u64, Vec<u8>) {
+        let entry = ion_struct(&[(F_KEY, ion_str("cover_image")), (F_VALUE, ion_str(cover))]);
+        let categories = ion_list(&[ion_struct(&[(F_METADATA, ion_list(&[entry]))])]);
+        entity(
+            881,
+            T_BOOK_METADATA,
+            ion_struct(&[(F_CATEGORISED_METADATA, categories)]),
+        )
+    }
+
+    /// 同じ名前や ID の物がいくつもある本でも、一部読みは開いた本と同じ表紙を答える。
+    #[test]
+    fn a_cover_read_in_part_follows_what_opening_takes_of_two() {
+        let story = entity(
+            899,
+            T_STORYLINE,
+            ion_struct(&[
+                (F_STORY_NAME, ion_sym(890)),
+                (F_CONTENT_LIST, ion_list(&[image_item(1, 856)])),
+            ]),
+        );
+        let pdf = resource_entity(856, "resource/rsrc2", "application/pdf");
+        let nowhere = entity(
+            857,
+            T_EXTERNAL_RESOURCE,
+            ion_struct(&[(F_RESOURCE_NAME, ion_sym(857))]),
+        );
+        let cases = [
+            ("storyline", vec![story], 855, "rsrc2.png"),
+            (
+                "resource",
+                vec![resource_entity(856, "resource/rsrc1", "image/jpg")],
+                856,
+                "rsrc1.jpg",
+            ),
+            (
+                "raw media",
+                vec![raw_entity(859, &png_bytes(7, 7))],
+                856,
+                "rsrc2.png",
+            ),
+            (
+                "named PDF",
+                vec![pdf, names_cover("img_b")],
+                855,
+                "rsrc1.jpg",
+            ),
+            (
+                "named nowhere",
+                vec![nowhere, names_cover("img_c")],
+                855,
+                "rsrc1.jpg",
+            ),
+        ];
+        for (what, extra, shown, expected) in cases {
+            let bytes = shown_book(&[vec![image_item(1, shown)]], extra);
+            parse_kfx_book(&bytes).unwrap();
+            let (cover, _) = cover_read(&bytes);
+            assert_eq!(cover, format!("kfx/resource/{expected}"), "{what}");
+        }
+    }
+
+    /// 章の無い本は開けないので、表紙の名前があっても書誌を答えない。
+    #[test]
+    fn a_book_without_chapters_has_no_facts() {
+        let mut entities = image_book_entities();
+        entities.retain(|entity| entity.1 != T_SECTION);
+        entities.push(entity(
+            852,
+            T_SECTION,
+            ion_struct(&[(F_SECTION_NAME, ion_sym(852))]),
+        ));
+        entities.push(names_cover("img_b"));
+        entities.push(resource_entity(856, "resource/rsrc2", "image/png"));
+        entities.push(raw_entity(859, &png_bytes(3, 4)));
+        let bytes = container(
+            &[
+                "c0",
+                "story_c0",
+                "content_1",
+                "img_a",
+                "img_b",
+                "img_c",
+                "resource/rsrc1",
+                "resource/rsrc2",
+            ],
+            entities,
+            false,
+        );
+        let opened = crate::open_bytes(&bytes, crate::Format::Kfx).unwrap_err();
+        let info = crate::open_info_reader(std::io::Cursor::new(&bytes), crate::Format::Kfx);
+        assert_eq!(info.unwrap_err().kind(), opened.kind());
+    }
+
+    /// 記号の表が大きすぎる本は、解けない表の本と同じく、名前なしで開く。
+    #[test]
+    fn a_symbol_table_over_the_limit_gives_no_names() {
+        let book = |name: &str| {
+            let symbols = [
+                "c0",
+                "story_c0",
+                "content_1",
+                "img_a",
+                "img_b",
+                "img_c",
+                "resource/rsrc1",
+                "resource/rsrc2",
+                name,
+            ];
+            let mut entities = image_book_entities();
+            entities.extend([
+                resource_entity(855, "resource/rsrc1", "image/jpg"),
+                raw_entity(858, &png_bytes(1, 2)),
+            ]);
+            crate::open_bytes(&container(&symbols, entities, false), crate::Format::Kfx)
+        };
+        assert!(book("x").unwrap().image("kfx/resource/rsrc1.jpg").is_some());
+        let large = "x".repeat(MAX_SYMBOL_TABLE_BYTES);
+        let opened = book(&large);
+        assert!(opened.map_or(true, |book| book.image("kfx/resource/rsrc1.jpg").is_none()));
+    }
+
+    /// 同じ範囲の書式は、先に書いた物が外側になる。
+    #[test]
+    fn events_of_the_same_range_nest_in_their_order() {
+        let mut inline = Inline::default();
+        inline.push_text("abcd");
+        let style = |id, offset| Event {
+            offset,
+            length: 2,
+            mark: Mark::Style(id),
+        };
+        let html = apply_events(&inline, vec![style(2, 2), style(7, 0), style(3, 0)]);
+        let (seven, three) = (Mark::Style(7), Mark::Style(3));
+        let two = Mark::Style(2);
+        assert_eq!(
+            html,
+            format!(
+                "{}{}ab{}{}{}cd{}",
+                seven.open(),
+                three.open(),
+                three.close(),
+                seven.close(),
+                two.open(),
+                two.close()
+            )
+        );
     }
 
     /// ルビと飾りの付いた段落。本文は文章の部品を指す。
