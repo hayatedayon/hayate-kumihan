@@ -1846,3 +1846,29 @@ fn a_row_span_longer_than_sixty_four_rows_covers_them_all() {
         assert!((at(last, 'c') - at(first, 'b')).abs() < 1.0, "{vertical}");
     }
 }
+
+/// つないだページの戻る位置は、先頭のページの値。
+#[test]
+fn joined_pages_resume_where_the_first_page_does() {
+    let body = format!(
+        "<table>{}{}</table>",
+        row_group("tfoot", 9, "長い足"),
+        row_group("tbody", 12, "本体の行")
+    );
+    let pages = every_glyph_is_found_on_its_page(&body, false, 300.0);
+    let moved = pages
+        .iter()
+        .find(|page| {
+            page.resume_position()
+                .is_some_and(|at| at.char_offset != page.char_start)
+        })
+        .expect("始まりと違う戻る位置のページがある");
+    for other in &pages {
+        let mut joined = moved.clone();
+        joined.append(other.clone());
+        assert_eq!(joined.resume_position(), moved.resume_position());
+        let mut spread = moved.clone();
+        spread.append_spread_page(other.clone());
+        assert_eq!(spread.resume_position(), moved.resume_position());
+    }
+}

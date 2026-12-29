@@ -853,7 +853,8 @@ impl Page {
     /// `None` for a page no position leads back to: a blank page, a page of
     /// images only when the next page with text starts at the same position,
     /// and the second and later pages of images at one position. An app can
-    /// keep the position it saved before.
+    /// keep the position it saved before. The `None` cases may become fewer
+    /// when positions can tell pictures apart.
     pub fn resume_position(&self) -> Option<crate::BookPosition> {
         let point = self.resume.unwrap_or(Some(crate::location::ResumePoint {
             offset: self.char_start,
