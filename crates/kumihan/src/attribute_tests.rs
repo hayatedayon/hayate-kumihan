@@ -343,3 +343,19 @@ fn one_link_shares_one_string_from_the_parse_to_the_page() {
         .iter()
         .all(|href| std::sync::Arc::ptr_eq(href, areas[0])));
 }
+
+#[test]
+fn a_comment_in_a_style_attribute_is_not_read() {
+    let body = "<p style=\"color: #f00; /* x; color: #00f; */\">字</p>\
+        <p style=\"/* ; */ color/**/: /* : */ #0f0\">字</p>";
+    let pages = layout(body, "");
+    let colors: Vec<_> = pages
+        .iter()
+        .flat_map(|page| page.items())
+        .filter_map(|item| match item {
+            crate::display::Item::Glyphs(run) => Some(run.color().to_array()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(colors, [[255, 0, 0, 255], [0, 255, 0, 255]]);
+}

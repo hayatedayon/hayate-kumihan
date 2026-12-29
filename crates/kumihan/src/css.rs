@@ -3637,7 +3637,13 @@ impl StyleSheet {
                 ));
             }
             if let Some(inline) = path.last().and_then(|e| e.style()) {
-                for (i, (prop, value, important)) in parse_decls(inline).into_iter().enumerate() {
+                // `style` 属性のコメントは、シートと違ってここで抜く。
+                let inline = if inline.contains("/*") {
+                    Cow::Owned(strip_comments(inline))
+                } else {
+                    Cow::Borrowed(inline)
+                };
+                for (i, (prop, value, important)) in parse_decls(&inline).into_iter().enumerate() {
                     let tier = if important {
                         tier::INLINE_IMPORTANT
                     } else {
