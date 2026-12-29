@@ -54,6 +54,10 @@ pub(super) struct BoxNode {
     /// この箱に元の要素が無い。今は立てる所が無い。
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) anonymous: bool,
+    /// `style` を引いた [`StyleCache`] の節の番号。親の節をたどると、箱を作らない要素も含めて、
+    /// 根からこの要素までの値が取れる。スタイルを引いていない根は `u32::MAX`。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) style_node: u32,
     /// この箱の要素の計算済みスタイル。葉はブロックの要素のもので、箱を作らない要素
     /// （`display: contents`）の直下の字の葉だけは親の箱と違う。葉からは箱の指定を読まない。
     pub(super) style: Arc<ComputedStyle>,
@@ -138,6 +142,7 @@ pub(super) fn build_box_tree(
             span: (0, 0),
             elem: ElemId::default(),
             anonymous: false,
+            style_node: u32::MAX,
             style: Arc::clone(&root_default),
         }],
         last_child: vec![NO_BOX],
@@ -195,7 +200,7 @@ pub(super) fn build_box_tree(
             // `html` は根の箱そのもの。隠した本文だけの章でも、根は `html` の指定を持つ。
             let node = (is_root && &*refs[0].tag == "html").then(|| {
                 let kind = kind_of("html", &style);
-                tree.set_root(kind, row, &style);
+                tree.set_root(kind, row, style_node, &style);
                 ROOT
             });
             open.push(Open {
@@ -206,7 +211,7 @@ pub(super) fn build_box_tree(
             });
         }
         let Some(own) = open.last() else { continue };
-        let style = Arc::clone(&own.style);
+        let (style_node, style) = (own.style_node, Arc::clone(&own.style));
         if refs.iter().any(|e| e.tag == "li") {
             let rows: Vec<ElemId> = open.iter().map(|o| o.row).collect();
             let styles: Vec<&ComputedStyle> = open.iter().map(|o| &*o.style).collect();
@@ -232,7 +237,7 @@ pub(super) fn build_box_tree(
                     parent
                 } else {
                     let kind = kind_of(&refs[made].tag, &o.style);
-                    tree.push(parent, kind, (0, 0), o.row, &o.style)
+                    tree.push(parent, kind, (0, 0), o.row, (o.style_node, &o.style))
                 };
                 open[made].node = Some(node);
             }
@@ -252,7 +257,7 @@ pub(super) fn build_box_tree(
                 parity: style.break_before_parity,
                 after: false,
             };
-            tree.push(parent, kind, at, elem, &style);
+            tree.push(parent, kind, at, elem, (style_node, &style));
         }
         let run = tree.runs.len() as u32;
         let seg = tree.segs.len() as u32;
@@ -261,14 +266,20 @@ pub(super) fn build_box_tree(
             inlines: 0..block.inlines.len() as u32,
         });
         tree.runs.push(LineRun { segs: seg..seg + 1 });
-        tree.push(parent, BoxKind::Lines(run), span, elem, &style);
+        tree.push(
+            parent,
+            BoxKind::Lines(run),
+            span,
+            elem,
+            (style_node, &style),
+        );
         end = span.1;
         if style.page_break_after {
             let kind = BoxKind::PageBreak {
                 parity: style.break_after_parity,
                 after: true,
             };
-            tree.push(parent, kind, (end, end), elem, &style);
+            tree.push(parent, kind, (end, end), elem, (style_node, &style));
         }
     }
     tree.finish()
@@ -304,9 +315,16 @@ struct Builder {
 }
 
 impl Builder {
-    fn set_root(&mut self, kind: BoxKind, elem: ElemId, style: &Arc<ComputedStyle>) {
+    fn set_root(
+        &mut self,
+        kind: BoxKind,
+        elem: ElemId,
+        style_node: u32,
+        style: &Arc<ComputedStyle>,
+    ) {
         let root = &mut self.nodes[ROOT as usize];
-        (root.kind, root.elem, root.style) = (kind, elem, Arc::clone(style));
+        (root.kind, root.elem) = (kind, elem);
+        (root.style_node, root.style) = (style_node, Arc::clone(style));
     }
 
     fn push(
@@ -315,7 +333,7 @@ impl Builder {
         kind: BoxKind,
         span: (u32, u32),
         elem: ElemId,
-        style: &Arc<ComputedStyle>,
+        (style_node, style): (u32, &Arc<ComputedStyle>),
     ) -> BoxId {
         let id = self.nodes.len() as BoxId;
         self.work += 1;
@@ -327,6 +345,7 @@ impl Builder {
             span,
             elem,
             anonymous: false,
+            style_node,
             style: Arc::clone(style),
         });
         self.last_child.push(NO_BOX);

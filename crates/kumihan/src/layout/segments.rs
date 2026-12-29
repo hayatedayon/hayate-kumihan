@@ -1,7 +1,7 @@
 //! 章のブロックを、流し込みが読む区間の列にする。
 
 #[cfg(test)]
-use super::boxtree::{BoxKind, BoxTree, Seg, NO_BOX, ROOT};
+use super::boxtree::{build_box_tree, BoxKind, BoxTree, Seg, NO_BOX, ROOT};
 use super::*;
 
 // 塊を飛ばす条件や counter の順を変える時は、`generated.rs`（読み上げの木）も同じに変える。
@@ -134,7 +134,9 @@ pub(super) fn chapter_segments(
     };
     #[cfg(test)]
     if segment_compare::by_tree() {
-        let tree = box_trees::build(&blocks, elems, css, walk.resolve_ctx);
+        // 木の値は、この輪と同じ控えで引く。
+        let cache = &mut walk.style_cache;
+        let tree = build_box_tree(cache, &blocks, elems, css, walk.resolve_ctx);
         walk.in_tree_order(&tree, blocks);
         return walk.finish();
     }
@@ -451,6 +453,8 @@ impl ChapterWalk<'_, '_, '_> {
             &block_rows,
             &block_refs,
         );
+        let flowed_row = flow.is_some();
+        chain = source.chain(chain, style_cache, elems, &block_rows, flowed_row);
         // 紙の版面の `html` と `body` の `transform` は、組み終えた紙の全体に当てる
         // （[`transform_sheet`]）。ここで箱や字に持たせると 2 度当たる。
         if run.shared.paper {
@@ -500,7 +504,7 @@ impl ChapterWalk<'_, '_, '_> {
         let skipped = block_style.display_none
             || block_style.content_hidden
             || (block_style.visibility_hidden && block_style.visibility_collapse);
-        if source.skips(skipped) {
+        if source.skips(skipped, flowed_row) {
             return;
         }
         if first_page.is_some() {
@@ -1230,8 +1234,8 @@ impl ChapterWalk<'_, '_, '_> {
         self.run.shared.cancelled() || self.first_page.is_some_and(|room| self.filled > room)
     }
 
-    /// 箱の木の行の葉の順にブロックを区間にする。飛ばすかどうか、改ページ、一覧の番号は木から取り、
-    /// スタイルから決めた値と比べる。木に入らないブロックも、流す表を決めるために番号の順で渡し、
+    /// 箱の木の行の葉の順にブロックを区間にする。飛ばすかどうか、改ページ、一覧の番号、葉と祖先の
+    /// スタイルは木から取り、この輪が決めた値と比べる。木に入らないブロックも、流す表を決めるために番号の順で渡し、
     /// 何も書き出さないことを確かめる。
     #[cfg(test)]
     fn in_tree_order(&mut self, tree: &BoxTree, blocks: Vec<Block>) {
@@ -1242,9 +1246,7 @@ impl ChapterWalk<'_, '_, '_> {
             if self.stops() {
                 return;
             }
-            let leaf = leaves
-                .next_if(|(at, _)| *at == index)
-                .map(|(_, breaks)| breaks);
+            let leaf = leaves.next_if(|(at, _)| *at == index).map(|(_, leaf)| leaf);
             let numbers = self
                 .elems
                 .chain(block.elem)
@@ -1252,17 +1254,17 @@ impl ChapterWalk<'_, '_, '_> {
                 .into_iter()
                 .filter_map(|id| tree.list_numbers.of(id))
                 .collect();
+            let in_tree = leaf.is_some();
             let written = self.segments.len() + self.deferred_caption.len();
             self.block(block, blocks.as_slice(), Source::Tree(leaf, numbers));
             assert!(
-                leaf.is_some() || written == self.segments.len() + self.deferred_caption.len(),
+                in_tree || written == self.segments.len() + self.deferred_caption.len(),
                 "block {index} is not in the tree but made segments"
             );
             index += 1;
         }
-        assert_eq!(
-            leaves.next(),
-            None,
+        assert!(
+            leaves.next().is_none(),
             "the leaves are not in the order of the blocks"
         );
     }
@@ -1329,17 +1331,78 @@ impl ChapterWalk<'_, '_, '_> {
 /// ブロックの前後の改ページ。`None` は改ページ無し、中の値はページの左右の指定。
 type Breaks = (Option<Option<PageParity>>, Option<Option<PageParity>>);
 
-/// ブロックを飛ばすか、その前後の改ページ、一覧の番号を、どこから取るか。
+/// ブロックを飛ばすか、その前後の改ページ、一覧の番号、経路のスタイルを、どこから取るか。
 enum Source {
     /// ブロックのスタイルと、数えている一覧の番号。
     Style,
-    /// 箱の木。行の葉の前後の改ページ（木に無いブロックは `None`）と、一覧の番号。
-    /// スタイルから決めた値と違えば止まる。
+    /// 箱の木。行の葉（木に無いブロックは `None`）と、一覧の番号。この輪が決めた値と違えば止まる。
     #[cfg(test)]
-    Tree(Option<Breaks>, Vec<i64>),
+    Tree(Option<Leaf>, Vec<i64>),
 }
 
+/// 箱の木の行の葉から読んだ値。
+#[cfg(test)]
+struct Leaf {
+    breaks: Breaks,
+    /// 葉のスタイルの節の番号。
+    style_node: u32,
+    /// 葉と祖先の箱の（要素、節の番号、スタイル）。
+    boxes: Vec<(ElemId, u32, std::sync::Arc<ComputedStyle>)>,
+}
+
+type Chain = Vec<(u32, std::sync::Arc<ComputedStyle>)>;
+
 impl Source {
+    /// 経路の値。`resolved` は要素の鎖をたどって引いた値。流す表の行は、木の葉（行）より下の
+    /// セルの要素を `resolved` から取る。
+    fn chain(
+        &self,
+        resolved: Chain,
+        #[cfg_attr(not(test), allow(unused_variables))] cache: &StyleCache,
+        #[cfg_attr(not(test), allow(unused_variables))] elems: &ElemTable,
+        #[cfg_attr(not(test), allow(unused_variables))] rows: &[ElemId],
+        #[cfg_attr(not(test), allow(unused_variables))] flowed_row: bool,
+    ) -> Chain {
+        match self {
+            Self::Style => resolved,
+            #[cfg(test)]
+            Self::Tree(None, _) => resolved,
+            #[cfg(test)]
+            Self::Tree(Some(leaf), _) => {
+                let mut chain = Chain::new();
+                let mut at = leaf.style_node;
+                while at != u32::MAX {
+                    let (parent, _, style) = &cache.nodes[at as usize];
+                    chain.push((at, std::sync::Arc::clone(style)));
+                    at = *parent;
+                }
+                chain.reverse();
+                assert!(
+                    chain.len() == resolved.len() || flowed_row && chain.len() < resolved.len()
+                );
+                for ((node, style), (old_node, old_style)) in chain.iter().zip(&resolved) {
+                    assert_eq!(node, old_node, "style nodes in the tree");
+                    assert!(
+                        std::sync::Arc::ptr_eq(style, old_style),
+                        "styles in the tree"
+                    );
+                }
+                for (row, node, style) in &leaf.boxes {
+                    let depth = elems.chain(*row).len() - 1;
+                    assert_eq!(rows[depth], *row, "a box outside the path of the leaf");
+                    assert_eq!(chain[depth].0, *node, "the style node of a box");
+                    assert!(
+                        std::sync::Arc::ptr_eq(&chain[depth].1, style),
+                        "the style of a box"
+                    );
+                }
+                let have = chain.len();
+                chain.extend(resolved.into_iter().skip(have));
+                chain
+            }
+        }
+    }
+
     fn item_numbers(&self, counted: Vec<i64>) -> Vec<i64> {
         match self {
             Self::Style => counted,
@@ -1351,11 +1414,19 @@ impl Source {
         }
     }
 
-    fn skips(&self, by_style: bool) -> bool {
+    /// 流す表の行は、セルの指定で飛ばすことがある（木の葉は行のもの）。
+    fn skips(
+        &self,
+        by_style: bool,
+        #[cfg_attr(not(test), allow(unused_variables))] flowed_row: bool,
+    ) -> bool {
         match self {
             Self::Style => by_style,
             #[cfg(test)]
             Self::Tree(leaf, _) => {
+                if flowed_row && by_style {
+                    return true;
+                }
                 assert_eq!(leaf.is_none(), by_style, "skipped blocks in the tree");
                 leaf.is_none()
             }
@@ -1372,8 +1443,9 @@ impl Source {
             Self::Style => by_style,
             #[cfg(test)]
             Self::Tree(leaf, _) => {
-                assert_eq!(*leaf, Some(by_style), "page breaks in the tree");
-                leaf.unwrap_or_default()
+                let breaks = leaf.as_ref().map(|leaf| leaf.breaks);
+                assert_eq!(breaks, Some(by_style), "page breaks in the tree");
+                breaks.unwrap_or_default()
             }
         }
     }
@@ -1381,8 +1453,8 @@ impl Source {
 
 /// 箱の木の行の葉が指すブロックの番号と、その前後の改ページを、木を前から歩いた順に返す。
 #[cfg(test)]
-fn leaf_blocks(tree: &BoxTree) -> Vec<(u32, Breaks)> {
-    let mut found: Vec<(u32, Breaks)> = Vec::new();
+fn leaf_blocks(tree: &BoxTree) -> Vec<(u32, Leaf)> {
+    let mut found: Vec<(u32, Leaf)> = Vec::new();
     let mut before = None;
     let mut at = ROOT;
     loop {
@@ -1392,7 +1464,12 @@ fn leaf_blocks(tree: &BoxTree) -> Vec<(u32, Breaks)> {
                 let segs = tree.runs[run as usize].segs.clone();
                 for seg in &tree.segs[segs.start as usize..segs.end as usize] {
                     if let Seg::Text { block, .. } = seg {
-                        found.push((*block, (before.take(), None)));
+                        let leaf = Leaf {
+                            breaks: (before.take(), None),
+                            style_node: node.style_node,
+                            boxes: boxes_to(tree, at),
+                        };
+                        found.push((*block, leaf));
                     }
                 }
             }
@@ -1404,8 +1481,8 @@ fn leaf_blocks(tree: &BoxTree) -> Vec<(u32, Breaks)> {
                 parity,
                 after: true,
             } => {
-                if let Some((_, breaks)) = found.last_mut() {
-                    breaks.1 = Some(parity);
+                if let Some((_, leaf)) = found.last_mut() {
+                    leaf.breaks.1 = Some(parity);
                 }
             }
             _ => {}
@@ -1426,6 +1503,25 @@ fn leaf_blocks(tree: &BoxTree) -> Vec<(u32, Breaks)> {
             at = node.parent;
         }
     }
+}
+
+/// 箱 `at` と祖先の箱の（要素、節の番号、スタイル）。根の箱は、根の要素が何度も現れる本では
+/// 最後の 1 つの値を持つので、入れない（根の値は節の親をたどって取る）。
+#[cfg(test)]
+fn boxes_to(tree: &BoxTree, mut at: u32) -> Vec<(ElemId, u32, std::sync::Arc<ComputedStyle>)> {
+    let mut boxes = Vec::new();
+    while at != ROOT && at != NO_BOX {
+        let node = &tree.nodes[at as usize];
+        if node.style_node != u32::MAX {
+            boxes.push((
+                node.elem,
+                node.style_node,
+                std::sync::Arc::clone(&node.style),
+            ));
+        }
+        at = node.parent;
+    }
+    boxes
 }
 
 /// 紙の版面の要素の箱を区間にするのに読む値。
@@ -4491,7 +4587,7 @@ pub(super) mod box_trees {
     }
 
     /// 区間の側とは別の控えでスタイルを解いて、木を作る。
-    pub(super) fn build(
+    fn build(
         blocks: &[Block],
         elems: &ElemTable,
         css: &StyleSheet,

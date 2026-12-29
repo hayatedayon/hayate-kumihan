@@ -107,7 +107,7 @@ pub(super) fn record(segments: &[Segment]) {
 fn recorded(layout: impl FnOnce()) -> Vec<String> {
     RECORD.set(Some(Vec::new()));
     layout();
-    name_fonts(RECORD.take().unwrap_or_default())
+    name_tables(name_fonts(RECORD.take().unwrap_or_default()))
 }
 
 /// フォントの番号（`fontdb::ID`。`3v1` の形）を、出た順の名前にする。本が持つフォントは組むたびに
@@ -134,6 +134,32 @@ fn name_fonts(segments: Vec<String>) -> Vec<String> {
                     ids.len() - 1
                 });
                 line.replace(word, &format!("font#{n}"))
+            });
+            lines.collect::<Vec<_>>().join("\n")
+        })
+        .collect()
+}
+
+/// 表と行の集まりの番号（スタイルの節の番号）を、出た順の名前にする。節は解いた順に番号が付くので、
+/// 箱の木を先に作ると、同じ要素でも番号が変わる。区間の列は番号の同じ違いだけを読む。
+fn name_tables(segments: Vec<String>) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    segments
+        .into_iter()
+        .map(|segment| {
+            let lines = segment.lines().map(|line| {
+                let word = line.trim_start().trim_end_matches(',');
+                let Some((key @ ("id" | "wrapper_id"), number)) = word.split_once(": ") else {
+                    return line.to_string();
+                };
+                if number == "0" || number.parse::<u32>().is_err() {
+                    return line.to_string();
+                }
+                let n = ids.iter().position(|id| id == number).unwrap_or_else(|| {
+                    ids.push(number.to_string());
+                    ids.len() - 1
+                });
+                line.replace(word, &format!("{key}: node#{n}"))
             });
             lines.collect::<Vec<_>>().join("\n")
         })
@@ -269,6 +295,28 @@ fn page_breaks_and_list_numbers_give_the_same_segments_by_the_box_tree() {
     let (mut engine, settings) = engine_and_settings();
     for settings in &settings {
         assert!(assert_same_by_tree("breaks", &book, settings, &mut engine) > 0);
+    }
+}
+
+/// 葉と祖先のスタイルを木から取っても同じ。箱を作らない要素の中と、塊として流す 1 セルの表を含む。
+#[test]
+fn styles_from_the_tree_give_the_same_segments() {
+    let body = "<div style=\"display: contents; color: red\">甲<p>乙</p></div>\
+        <table><tr><td>丙</td></tr></table>\
+        <table><tr><td style=\"display: none\">丁</td></tr></table>\
+        <table style=\"font-size: 2em\"><tr><td><p>戊</p></td></tr></table>\
+        <table><tr><td>己</td><td><div style=\"display: contents\">庚</div></td></tr></table>\
+        <ruby>辛<rt>しん</rt></ruby>";
+    let book = crate::BookBuilder::new()
+        .chapter(ChapterSpec::new(
+            "c.xhtml",
+            format!("<html><body>{body}</body></html>"),
+        ))
+        .build()
+        .unwrap();
+    let (mut engine, settings) = engine_and_settings();
+    for settings in &settings {
+        assert!(assert_same_by_tree("styles", &book, settings, &mut engine) > 0);
     }
 }
 
