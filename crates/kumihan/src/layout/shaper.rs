@@ -103,7 +103,7 @@ pub(super) struct Shaper<'a> {
     /// この章の数式が、斜めの線と円にまだ使える点の数。
     pub(super) math_dots: usize,
     /// 部品か点の残りが足りなかった式がある。
-    pub(super) math_spent: bool,
+    pub(super) shape_spent: bool,
     /// 章の残りの部品の字形の数。[`MAX_CHAPTER_PIECES`] から減る。
     pub(super) math_pieces: usize,
     /// 行内の要素の `line-height` を持つ字を作った。区間を作る所で読んで戻す。
@@ -212,7 +212,7 @@ impl<'a> Shaper<'a> {
             starts: Vec::new(),
             carets: HashMap::new(),
             math_dots: MAX_CHAPTER_DOTS,
-            math_spent: false,
+            shape_spent: false,
             math_pieces: MAX_CHAPTER_PIECES,
             line_heights_seen: false,
             break_scratch: Default::default(),
@@ -787,14 +787,13 @@ impl<'a> Shaper<'a> {
         let shared = self.shared;
         let stopped = || shared.is_some_and(super::RunShared::cancelled);
         let meter = &mut self.cff_meter;
-        meter.take_over();
         let found = self.fs.get_font(id).and_then(|font| {
             let (data, index) = (font.data(), font.index());
             let mut walk = |units| meter.right_bottom_top(id, data, index, units, glyph, &stopped);
             super::math_table::ink(data, index, glyph, &mut walk)
         });
         // 上限で量れなかった数式の字は、式の形を略したのと同じく知らせる。
-        self.math_spent |= meter.take_over();
+        self.shape_spent |= meter.take_over();
         if self.math_inks.len() < 4096 {
             self.math_inks.insert((id, glyph), found);
         }
@@ -1333,6 +1332,8 @@ impl Shaper<'_> {
             .or_insert_with(|| {
                 ink_in_front_half(fs, g.font_id, g.glyph_id, upright, meter, &stopped)
             });
+        // 上限で量れなかった約物も、章に 1 回知らせる。
+        self.shape_spent |= meter.take_over();
         // 量れない本の字体は、約物を字の中央に置く繁体の地域では詰めず、ほかは詰める。
         use crate::font_order::HanForm;
         measured.unwrap_or(!matches!(self.han, Some(HanForm::Tc | HanForm::Hk)))
@@ -3014,10 +3015,10 @@ mod chapter_measure_tests {
         assert!(first.is_some());
         shaper.forget_measures();
         shaper.cff_meter.spend_all();
-        assert!(!shaper.math_spent);
+        assert!(!shaper.shape_spent);
         assert_eq!(shaper.glyph_ink(id, glyph), None);
         // 上限で量れなかった数式の字は、知らせる。
-        assert!(shaper.math_spent);
+        assert!(shaper.shape_spent);
         shaper.forget_measures();
         assert_eq!(shaper.glyph_ink(id, glyph), first);
     }

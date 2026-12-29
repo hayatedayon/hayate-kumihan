@@ -2552,7 +2552,7 @@ fn math_limit_notices(body: &str) -> usize {
         .unwrap()
         .warnings
         .iter()
-        .filter(|w| w.kind == LayoutWarningKind::LimitReached(Limit::MathGlyphs))
+        .filter(|w| w.kind == LayoutWarningKind::LimitReached(Limit::GlyphBounds))
         .count()
 }
 
@@ -2885,6 +2885,78 @@ fn a_cff_font_of_the_book_is_measured_like_the_same_user_font() {
 #[path = "math_stack_tests.rs"]
 mod stacks;
 
+/// 試験の間だけ、章の量りの上限を下げる。
+struct ChapterLimit;
+
+impl ChapterLimit {
+    fn set(limit: u32) -> Self {
+        crate::fonts::cff_bound::CHAPTER_LIMIT.with(|l| l.set(limit));
+        Self
+    }
+}
+
+impl Drop for ChapterLimit {
+    fn drop(&mut self) {
+        crate::fonts::cff_bound::CHAPTER_LIMIT
+            .with(|l| l.set(crate::fonts::cff_bound::MAX_CHAPTER_BYTES));
+    }
+}
+
+/// 約物だけが上限で量れない章も知らせる。
+#[test]
+fn punctuation_over_the_limit_is_reported_once() {
+    let css = "@font-face { font-family: emb; src: url(f.otf) } body { font-family: emb }";
+    let lay = || {
+        let mut book = book_with_cff_math_styled("<p>\u{3042}\u{3002}\u{3002}</p>", css);
+        book.metadata.language = Some("ja".to_string());
+        let mut engine = Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        engine.load_user_font_bytes(SERIF).unwrap();
+        let layout = engine
+            .session(book)
+            .unwrap()
+            .layout(&LayoutSettings::default())
+            .unwrap();
+        layout
+            .warnings
+            .iter()
+            .filter(|w| w.kind == LayoutWarningKind::LimitReached(Limit::GlyphBounds))
+            .count()
+    };
+    assert_eq!(lay(), 0);
+    let _limit = ChapterLimit::set(1);
+    assert_eq!(lay(), 1);
+}
+
+/// 数式の字と約物の両方が量れなくても、知らせは章に 1 つ。
+#[test]
+fn a_chapter_over_the_limit_is_reported_once() {
+    let css = "@font-face { font-family: emb; src: url(f.otf) } body, math { font-family: emb }";
+    let formula = mathml("<msqrt><mn>1</mn></msqrt><mo>\u{2211}</mo><mn>2</mn>", true);
+    let body = format!("<p>{formula}</p><p>\u{3042}\u{3002}\u{3002}</p><p>{formula}</p>");
+    let mut book = book_with_cff_math_styled(&body, css);
+    book.metadata.language = Some("ja".to_string());
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    engine.load_user_font_bytes(SERIF).unwrap();
+    let _limit = ChapterLimit::set(1);
+    let layout = engine
+        .session(book)
+        .unwrap()
+        .layout(&LayoutSettings::default())
+        .unwrap();
+    let reported = layout
+        .warnings
+        .iter()
+        .filter(|w| w.kind == LayoutWarningKind::LimitReached(Limit::GlyphBounds))
+        .count();
+    assert_eq!(reported, 1);
+}
+
 /// 欄外の字は、本文の量りが上限を使い切った章でも、同じに詰める。上限で量れない数式は知らせる。
 #[test]
 fn margin_boxes_are_measured_with_a_budget_of_their_own() {
@@ -2918,15 +2990,13 @@ fn margin_boxes_are_measured_with_a_budget_of_their_own() {
             true
         )
     );
-    crate::fonts::cff_bound::CHAPTER_LIMIT.with(|l| l.set(400));
+    let _limit = ChapterLimit::set(400);
     let plain = lay("<p> </p><p>\u{3042}</p>");
     let spent = lay(&formula);
-    crate::fonts::cff_bound::CHAPTER_LIMIT
-        .with(|l| l.set(crate::fonts::cff_bound::MAX_CHAPTER_BYTES));
     assert_eq!(margin(&plain).len(), 2);
     assert_eq!(margin(&spent), margin(&plain));
     assert!(spent
         .warnings
         .iter()
-        .any(|w| w.kind == LayoutWarningKind::LimitReached(Limit::MathGlyphs)));
+        .any(|w| w.kind == LayoutWarningKind::LimitReached(Limit::GlyphBounds)));
 }

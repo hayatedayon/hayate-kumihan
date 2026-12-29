@@ -18,8 +18,9 @@ use read_fonts::{FontRead as _, FontRef};
 
 /// 1 つの字形を量るときに読む字節の上限。部分手続きは、呼ぶたびに数える。
 const MAX_GLYPH_BYTES: u32 = 65_536;
-/// 1 章で量るときに読む字節の上限。超えた後は、その章の残りの字形を量らない。
-pub(crate) const MAX_CHAPTER_BYTES: u32 = 4_194_304;
+/// 1 章で量るときに読む字節の上限。超えた後は、その章の残りの字形を量らない。普通の数式の章には
+/// 余裕がある。
+pub(crate) const MAX_CHAPTER_BYTES: u32 = 1_048_576;
 #[cfg(test)]
 thread_local!(pub(crate) static CHAPTER_LIMIT: Cell<u32> = const { Cell::new(MAX_CHAPTER_BYTES) });
 /// 字形ごとの決まった準備（表の見出しと索引の読み）の分。
@@ -214,13 +215,14 @@ impl CharstringContext for Counting<'_> {
 
 /// 面の `fd` 番の辞書を読む。2 つ目は読む辞書の字節。長すぎる辞書は読まない。
 fn read_subfont(table: &[u8], top: &[u8], fd: u16, cff: &CffFontRef<'_>) -> (Option<Subfont>, u32) {
+    // どの辞書のどの項目が使われるかは読み手が決めるので、書いてある範囲の全部の最大で確かめる。
     let private = |data: &[u8]| {
         dict::entries(data, None)
             .filter_map(|entry| match entry {
                 Ok(dict::Entry::PrivateDictRange(range)) => Some(range.len()),
                 _ => None,
             })
-            .last()
+            .max()
             .unwrap_or(0)
     };
     let fonts = dict::entries(top, None)
@@ -239,7 +241,7 @@ fn read_subfont(table: &[u8], top: &[u8], fd: u16, cff: &CffFontRef<'_>) -> (Opt
         None => None,
     };
     let read = font.map_or(0, <[u8]>::len);
-    let private = private(font.unwrap_or(top));
+    let private = private(top).max(font.map_or(0, private));
     if private > MAX_DICT {
         return (None, read as u32);
     }
@@ -511,12 +513,32 @@ mod tests {
         };
         let answers = run();
         assert_eq!(answers, run());
-        // 60,001 字節の字形は 69 個まで。
+        // 60,001 字節の字形は 17 個まで。
         assert_eq!(
             answers.iter().filter(|&&a| a == Measured::Empty).count(),
-            69
+            17
         );
-        assert!(answers[69..].iter().all(|&a| a == Measured::TooMuch));
+        assert!(answers[17..].iter().all(|&a| a == Measured::TooMuch));
+    }
+
+    #[test]
+    fn a_glyph_is_counted_once_and_nothing_is_read_after_the_chapter_limit() {
+        let long = [[139, 139, 1].repeat(20_000), vec![14]].concat();
+        let glyphs: Vec<Vec<u8>> = (0..100).map(|_| long.clone()).collect();
+        let data = sfnt(&table(&glyphs, &[]));
+        let face = id(0);
+        let mut meter = CffMeter::default();
+        let mut ask = |glyph| {
+            let found = meter.measure(face, &data, 0, 1000, glyph, &never);
+            (found, meter.used, meter.measured.len())
+        };
+        let first = ask(0);
+        assert_eq!(ask(0), first);
+        let spent = (1..=17).map(&mut ask).last().unwrap();
+        assert_eq!((spent.0, spent.1), (Measured::TooMuch, MAX_CHAPTER_BYTES));
+        for glyph in 18..100 {
+            assert_eq!(ask(glyph), spent);
+        }
     }
 
     #[test]
@@ -590,6 +612,48 @@ mod tests {
             assert_eq!(found(4_096), Measured::Empty, "{fds}");
             assert_eq!(found(4_098), Measured::Unreadable, "{fds}");
         }
+    }
+
+    /// 読み手が Top DICT の Private を使う書き方でも、長ければ読まない。
+    #[test]
+    fn a_long_private_dict_of_the_top_dict_is_not_read_past_a_second_font_array() {
+        let found = |private: usize| {
+            let header = [1, 0, 4, 4];
+            let name = index(&[b"t".to_vec()]);
+            let empty = index(&[]);
+            let glyphs = index(&[vec![14], vec![14]]);
+            let long = [0x8b, 20].repeat(private / 2);
+            let range = |len: usize, at: usize| [number(len), number(at), vec![18]].concat();
+            let top = |charstrings: usize, array: usize, at: usize| {
+                index(&[[
+                    number(charstrings),
+                    vec![17],
+                    range(long.len(), at),
+                    number(array),
+                    vec![12, 36],
+                    number(1 << 20),
+                    vec![12, 36],
+                ]
+                .concat()])
+            };
+            let charstrings = header.len() + name.len() + top(0, 0, 0).len() + 2 * empty.len();
+            let array = charstrings + glyphs.len();
+            let at = array + index(&[range(0, 0)]).len();
+            let table = [
+                header.to_vec(),
+                name,
+                top(charstrings, array, at),
+                empty.clone(),
+                empty,
+                glyphs,
+                index(&[range(0, at)]),
+                long,
+            ]
+            .concat();
+            measure(&table, 1, 65_536).0
+        };
+        assert_eq!(found(4_096), Measured::Empty);
+        assert_eq!(found(4_098), Measured::Unreadable);
     }
 
     /// 辞書の長さと字形ごとの準備は、量れない字形でも章の合計に入る。

@@ -1564,7 +1564,7 @@ pub struct LayoutSettings {
 ///
 /// Reaching one is reported as [`LayoutWarningKind::LimitReached`]. Most of
 /// them cut the chapter (or a block) short; [`Limit::GlyphAllowance`],
-/// [`Limit::MathGlyphs`], [`Limit::SelectorMatching`], [`Limit::StyleRules`],
+/// [`Limit::GlyphBounds`], [`Limit::SelectorMatching`], [`Limit::StyleRules`],
 /// [`Limit::TableSlots`], [`Limit::TableColumns`], [`Limit::Svg`], [`Limit::SvgText`],
 /// [`Limit::CounterNames`] and [`Limit::AccessibleNames`] do not leave any of the chapter's text
 /// out. Other limits are not reported; see [`LayoutWarning`]
@@ -1604,20 +1604,27 @@ pub enum Limit {
     /// sheet of a typeset fixed-layout page places. The boxes after it stay
     /// in the flow of the text, where what runs past the sheet is not shown.
     PositionedBoxes,
-    /// The limits on the glyphs that draw the shapes of MathML: the parts a
-    /// stretched operator is assembled from (4,096 in one formula, 200,000 in
-    /// one chapter) and the dots of slanted lines and curves. Once a limit is
-    /// used up, later operators are placed without parts and later lines are
-    /// drawn plainly; no text is left out and the chapter is laid out in full.
-    /// The same warning is given when an `mstack` or `mlongdiv` has more than
-    /// 64 rows or 64 columns and the formula is set as text. It is given too
-    /// when the glyphs of a formula are not measured because reading the
-    /// outlines of a CFF font passed the limit on that work; the formula is
-    /// then set as with a font that has no math table.
-    /// The warning is given once for a chapter, and only when nothing heavier
+    /// The limits on the shapes of glyphs that the layout works out: the
+    /// shapes of formulas and the room punctuation takes.
+    ///
+    /// For MathML these are the parts a stretched operator is assembled from
+    /// (4,096 in one formula, 200,000 in one chapter) and the dots of slanted
+    /// lines and curves. Once a limit is used up, later operators are placed
+    /// without parts and later lines are drawn plainly. The warning is given
+    /// too when an `mstack` or `mlongdiv` has more than 64 rows or 64 columns
+    /// and the formula is set as text.
+    ///
+    /// It is given as well when a glyph of a formula or a punctuation mark is
+    /// not measured because reading the outlines of a CFF font passed the
+    /// limit on that work: the formula is then set as with a font that has no
+    /// math table, and the punctuation is spaced as the language of the book
+    /// has it.
+    ///
+    /// No text is left out and the chapter is laid out in full. The warning is
+    /// given once for a chapter, and only when nothing heavier
     /// was left out ([`Limit::DisplayItems`], [`Limit::Pages`],
     /// [`Limit::BlockItems`] come first).
-    MathGlyphs,
+    GlyphBounds,
     /// The work allowed for matching CSS selectors in one chapter: 50 million
     /// steps, counted over the sheets of the book and
     /// [`LayoutSettings::user_css`] together. Once it is used up, the
@@ -1740,7 +1747,7 @@ pub enum Limit {
 pub enum LayoutWarningKind {
     /// Part of a chapter was left out at a safety limit, or (for
     /// [`Limit::GlyphAllowance`]) a font was set aside for some words, or (for
-    /// [`Limit::MathGlyphs`]) shapes of formulas were drawn more plainly, or (for
+    /// [`Limit::GlyphBounds`]) shapes of formulas were drawn more plainly or punctuation was not measured, or (for
     /// [`Limit::SelectorMatching`] and [`Limit::StyleRules`]) some style rules
     /// were not applied, with no text left out. The [`Limit`] says which one;
     /// [`LayoutWarning::message`] gives the chapter and the value of the

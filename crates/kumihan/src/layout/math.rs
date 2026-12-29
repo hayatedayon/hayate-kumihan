@@ -3724,7 +3724,7 @@ pub(super) fn math_item(
     let root = parse_math_elems(markup)?;
     if stack::too_large(&root) {
         // 全体を本文の字にする。
-        shaper.math_spent = true;
+        shaper.shape_spent = true;
         return None;
     }
     let mut node = math_node(&root);
@@ -3805,7 +3805,7 @@ pub(super) fn math_item(
     let used = dots - typesetter.dots;
     typesetter.shaper.math_dots -= used;
     typesetter.shaper.math_pieces -= pieces - typesetter.pieces;
-    typesetter.shaper.math_spent |= typesetter.spent;
+    typesetter.shaper.shape_spent |= typesetter.spent;
     if truncated || bx.width <= 0.0 {
         return None;
     }

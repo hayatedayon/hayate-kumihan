@@ -2574,12 +2574,13 @@ fn cut_warning(chapter_index: usize, cut: Option<layout::LayoutCeiling>) -> Opti
              ({n} boxes): the boxes after that stay in the flow of the text"
             ),
         ),
-        layout::LayoutCeiling::MathGlyphs => (
-            Limit::MathGlyphs,
+        layout::LayoutCeiling::GlyphBounds => (
+            Limit::GlyphBounds,
             format!(
-                "chapter {chapter_index} reached the limit on the glyphs that draw the shapes of \
-             MathML (the parts of stretched operators and the dots of slanted lines): later \
-             formulas are drawn more plainly, and the text is laid out in full"
+                "chapter {chapter_index} reached a limit on the shapes of glyphs (the parts and \
+             lines of MathML, or the work of measuring the outlines of a CFF font): formulas are \
+             drawn more plainly or punctuation is spaced by the language, and the text is laid \
+             out in full"
             ),
         ),
         layout::LayoutCeiling::GlyphAllowance(n) => (
