@@ -1,11 +1,12 @@
-//! 組版が章から作る項目の列を、欄を全部見て比べる道具。箱の木を平らにした列が今の列と同じかを
-//! 確かめるために使う。今は、同じ本を 2 回組んだ列が同じになることを固定する。
+//! 組版が章から作る項目の列を、欄を全部見て比べる道具。箱の木の順で作った列が今の列と同じかを
+//! 確かめる。
 //!
-//! 比べる形は `Debug` の出力なので、項目の型に足した欄は書き直さなくても比べられる。
+//! 区間は欄を全部分解して比べるので、欄が増えるとここがコンパイルできなくなる。欄の中身は
+//! `Debug` の出力で比べる。
 
 use super::Segment;
 use crate::{ChapterSpec, Engine, LayoutSettings, WritingMode};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 #[allow(dead_code)]
 mod shared {
@@ -22,10 +23,75 @@ const FONT: &str = concat!(
 
 thread_local! {
     static RECORD: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    static BY_TREE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// このスレッドの組版が、箱の木の順で区間を作るか。
+pub(super) fn by_tree() -> bool {
+    BY_TREE.get()
+}
+
+/// 欄を 1 つずつ書き出す。分解で取り出して書かない欄は、使わない変数の警告になる。
+macro_rules! fields {
+    ($kind:literal: $($field:ident),*) => {
+        [$kind.to_string(), $(format!("{}: {:#?}", stringify!($field), $field)),*].join("\n")
+    };
 }
 
 fn summary(segment: &Segment) -> String {
-    format!("{segment:#?}")
+    match segment {
+        Segment::Text {
+            items,
+            align,
+            chapter,
+            background,
+            table_row,
+            table_start,
+            clear,
+            columns,
+            hanging,
+            trailing,
+            block_before,
+            block_after,
+            heading,
+            notes,
+            height,
+            inline_heights,
+            tall_images,
+            radius,
+            break_inside_avoid,
+            break_after_avoid,
+            orphans,
+            widows,
+            container,
+            writing_override,
+            box_style,
+            break_style,
+            first_line,
+            mark,
+        } => fields!("Text": items, align, chapter, background, table_row, table_start, clear,
+            columns, hanging, trailing, block_before, block_after, heading, notes, height,
+            inline_heights, tall_images, radius, break_inside_avoid, break_after_avoid, orphans,
+            widows, container, writing_override, box_style, break_style, first_line, mark),
+        Segment::Image {
+            image,
+            chapter,
+            char_offset,
+            float,
+            width,
+            height,
+            href,
+            alt,
+            link,
+            object_fit,
+            object_position,
+            container,
+            style,
+            out_of_flow,
+        } => fields!("Image": image, chapter, char_offset, float, width, height, href, alt, link,
+            object_fit, object_position, container, style, out_of_flow),
+        Segment::PageBreak(parity, name) => fields!("PageBreak": parity, name),
+    }
 }
 
 /// 章の項目を作った所で呼ぶ。記録していないときは何もしない。
@@ -109,15 +175,17 @@ fn engine_and_settings() -> (Engine, [LayoutSettings; 2]) {
     (engine, modes.map(|m| settings.clone().with_writing_mode(m)))
 }
 
-/// 2 回組んで同じかを確かめ、項目の数を返す。
-fn assert_same_twice(
+/// 今の輪と箱の木の順の両方で組んで同じかを確かめ、項目の数を返す。
+fn assert_same_by_tree(
     name: &str,
     book: &crate::Book,
     settings: &LayoutSettings,
     engine: &mut Engine,
 ) -> usize {
     let first = segments_of(book, settings, engine);
+    BY_TREE.set(true);
     let second = segments_of(book, settings, engine);
+    BY_TREE.set(false);
     assert_eq!(first_difference(&first, &second), None, "{name}");
     first.len()
 }
@@ -139,7 +207,7 @@ fn a_change_in_one_field_or_in_the_count_is_reported() {
 }
 
 #[test]
-fn the_cases_give_the_same_segments_twice() {
+fn the_cases_give_the_same_segments_by_the_box_tree() {
     let (mut engine, settings) = engine_and_settings();
     let chapters = shared::cases()
         .into_iter()
@@ -152,17 +220,37 @@ fn the_cases_give_the_same_segments_twice() {
             .build()
             .unwrap();
         for settings in &settings {
-            items += assert_same_twice(name, &book, settings, &mut engine);
+            items += assert_same_by_tree(name, &book, settings, &mut engine);
         }
     }
     assert!(items > 100, "{items}");
+}
+
+/// 木に入らないブロックがあっても、番号の数え方と区間は変わらない。
+#[test]
+fn skipped_elements_give_the_same_segments_by_the_box_tree() {
+    let body = "<ol><li>一</li><li style=\"display: none\">二</li>\
+        <li style=\"content-visibility: hidden\">三</li><li>四</li></ol>\
+        <table><tr style=\"visibility: collapse\"><td>五</td></tr><tr><td>六</td></tr></table>\
+        <p style=\"display: none\">七</p><p>八</p><p style=\"display: none\">九</p>";
+    let book = crate::BookBuilder::new()
+        .chapter(ChapterSpec::new(
+            "c.xhtml",
+            format!("<html><body>{body}</body></html>"),
+        ))
+        .build()
+        .unwrap();
+    let (mut engine, settings) = engine_and_settings();
+    for settings in &settings {
+        assert!(assert_same_by_tree("skipped", &book, settings, &mut engine) > 0);
+    }
 }
 
 /// `verify synth <dir>` が書いた合成の本でも同じ。
 #[cfg(all(feature = "epub", feature = "aozora"))]
 #[test]
 #[ignore = "needs KUMIHAN_SYNTH_DIR with the books of `verify synth`"]
-fn the_synthetic_books_give_the_same_segments_twice() {
+fn the_synthetic_books_give_the_same_segments_by_the_box_tree() {
     let dir = std::env::var("KUMIHAN_SYNTH_DIR").expect("KUMIHAN_SYNTH_DIR");
     let (mut engine, settings) = engine_and_settings();
     let mut paths: Vec<_> = std::fs::read_dir(dir)
@@ -185,7 +273,7 @@ fn the_synthetic_books_give_the_same_segments_twice() {
             .unwrap();
         for settings in &settings {
             let name = path.display().to_string();
-            items += assert_same_twice(&name, &book, settings, &mut engine);
+            items += assert_same_by_tree(&name, &book, settings, &mut engine);
         }
     }
     assert!(items > 100, "{items} items from {} books", paths.len());

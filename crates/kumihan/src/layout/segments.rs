@@ -1,5 +1,7 @@
 //! 章のブロックを、流し込みが読む区間の列にする。
 
+#[cfg(test)]
+use super::boxtree::{BoxKind, BoxTree, Seg, NO_BOX, ROOT};
 use super::*;
 
 // 塊を飛ばす条件や counter の順を変える時は、`generated.rs`（読み上げの木）も同じに変える。
@@ -130,13 +132,15 @@ pub(super) fn chapter_segments(
         flowed: Default::default(),
         flowed_order: Vec::new(),
     };
+    #[cfg(test)]
+    if segment_compare::by_tree() {
+        let tree = box_trees::build(&blocks, elems, css, walk.resolve_ctx);
+        walk.in_tree_order(&tree, blocks);
+        return walk.finish();
+    }
     let mut blocks = blocks.into_iter();
     while let Some(block) = blocks.next() {
-        if run.shared.cancelled() {
-            break;
-        }
-        // 1 ページ目だけ要るときは、確かに 1 ページを超えた所で区間を作るのをやめる。
-        if walk.first_page.is_some_and(|room| walk.filled > room) {
+        if walk.stops() {
             break;
         }
         walk.block(block, blocks.as_slice());
@@ -1218,6 +1222,39 @@ impl ChapterWalk<'_, '_, '_> {
         }
     }
 
+    /// 残りのブロックを区間にしないでやめるか。
+    fn stops(&self) -> bool {
+        // 1 ページ目だけ要るときは、確かに 1 ページを超えた所で区間を作るのをやめる。
+        self.run.shared.cancelled() || self.first_page.is_some_and(|room| self.filled > room)
+    }
+
+    /// 箱の木の行の葉の順にブロックを区間にする。木に入らないブロック（中身を飛ばす要素の行）は、
+    /// 一覧の番号を数えるために番号の順で渡し、何も書き出さないことを確かめる。
+    #[cfg(test)]
+    fn in_tree_order(&mut self, tree: &BoxTree, blocks: Vec<Block>) {
+        let mut leaves = leaf_blocks(tree).into_iter().peekable();
+        let mut blocks = blocks.into_iter();
+        let mut index = 0u32;
+        while let Some(block) = blocks.next() {
+            if self.stops() {
+                return;
+            }
+            let leaf = leaves.next_if_eq(&index).is_some();
+            let written = self.segments.len() + self.deferred_caption.len();
+            self.block(block, blocks.as_slice());
+            assert!(
+                leaf || written == self.segments.len() + self.deferred_caption.len(),
+                "block {index} is not in the tree but made segments"
+            );
+            index += 1;
+        }
+        assert_eq!(
+            leaves.next(),
+            None,
+            "the leaves are not in the order of the blocks"
+        );
+    }
+
     /// 後ろに回した物を足して、章の区間の列を返す。
     fn finish(self) -> Vec<Segment> {
         let Self {
@@ -1274,6 +1311,39 @@ impl ChapterWalk<'_, '_, '_> {
             run.state.counter_names_left_out.set(true);
         }
         segments
+    }
+}
+
+/// 箱の木の行の葉が指すブロックの番号を、木を前から歩いた順に返す。
+#[cfg(test)]
+fn leaf_blocks(tree: &BoxTree) -> Vec<u32> {
+    let mut found = Vec::new();
+    let mut at = ROOT;
+    loop {
+        let node = &tree.nodes[at as usize];
+        if let BoxKind::Lines(run) = node.kind {
+            let segs = tree.runs[run as usize].segs.clone();
+            for seg in &tree.segs[segs.start as usize..segs.end as usize] {
+                if let Seg::Text { block, .. } = seg {
+                    found.push(*block);
+                }
+            }
+        }
+        if node.first_child != NO_BOX {
+            at = node.first_child;
+            continue;
+        }
+        loop {
+            let node = &tree.nodes[at as usize];
+            if node.next_sibling != NO_BOX {
+                at = node.next_sibling;
+                break;
+            }
+            if node.parent == NO_BOX {
+                return found;
+            }
+            at = node.parent;
+        }
     }
 }
 
@@ -4339,6 +4409,16 @@ pub(super) mod box_trees {
         TREES.take().unwrap_or_default()
     }
 
+    /// 区間の側とは別の控えでスタイルを解いて、木を作る。
+    pub(super) fn build(
+        blocks: &[Block],
+        elems: &ElemTable,
+        css: &StyleSheet,
+        resolve_ctx: &ResolveContext,
+    ) -> BoxTree {
+        build_box_tree(&mut StyleCache::new(), blocks, elems, css, resolve_ctx)
+    }
+
     pub(super) fn record(
         blocks: &[Block],
         elems: &ElemTable,
@@ -4347,8 +4427,7 @@ pub(super) mod box_trees {
     ) {
         TREES.with_borrow_mut(|trees| {
             if let Some(trees) = trees {
-                let mut cache = StyleCache::new();
-                trees.push(build_box_tree(&mut cache, blocks, elems, css, resolve_ctx));
+                trees.push(build(blocks, elems, css, resolve_ctx));
             }
         });
     }
