@@ -52,16 +52,11 @@ const WITHOUT_RESULT: &[&str] = &[
     "Chapter.index",
     "Chapter.itemref_id",
     "Chapter.linear",
-    "Chapter.overlay_position_at",
     "Chapter.semantic_types",
     "Chapter.spine_index",
     "Chapter.title",
     "ChapterCfi.chapter_index",
-    "PaginationCache.page_labels",
     "contents::effective_page_progression",
-    "contents::toc_entry_at",
-    "contents::toc_entry_index_at",
-    "contents::toc_path_at",
     "cover::cover_image",
     "fixed_layout::can_choose_fixed_view",
     "fixed_layout::can_shift_fixed_spread",
@@ -70,10 +65,7 @@ const WITHOUT_RESULT: &[&str] = &[
     "fixed_layout::fixed_layout_spreads_with_options",
     "fixed_layout::fixed_layout_width_placement",
     "fixed_layout::should_show_spread",
-    "media_overlay::overlay_time_for_offset",
     "media_overlay::overlay_total_duration_ms",
-    "reading::bookmark_heading",
-    "reading::page_labels",
 ];
 
 /// 本を持つ型。これらの `self` を取る口と、引数に受ける口を見る。

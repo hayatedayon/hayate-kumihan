@@ -110,39 +110,49 @@ pub fn effective_page_progression(
 /// entry or when the book has no table of contents. This is the
 /// "highlight the current chapter in the sidebar" lookup.
 ///
-/// Not a `Result`: it only looks up the table of contents positions resolved
-/// when the book was opened.
-pub fn toc_entry_index_at(book: &Book, position: BookPosition) -> Option<usize> {
+/// # Errors
+///
+/// When reading the chapter of `position` fails in a way that may succeed if
+/// tried again. A broken chapter is taken at its start.
+pub fn toc_entry_index_at(book: &Book, position: BookPosition) -> crate::Result<Option<usize>> {
     let mut best: Option<usize> = None;
     for (i, entry) in book.toc.iter().enumerate() {
         let Some(entry_chapter) = entry.chapter_index else {
             continue;
         };
-        let entry_offset = entry.char_offset.unwrap_or(CharOffset::new(0));
-        if BookPosition::new(entry_chapter, entry_offset) <= position.text() {
+        // ほかの章の項目は章の番号で比べ、その位置の章の `id` だけを引く。
+        let reached = if entry_chapter == position.chapter_index {
+            book.toc_position(entry)?
+                .is_some_and(|at| at.position <= position.text())
+        } else {
+            entry_chapter < position.chapter_index
+        };
+        if reached {
             best = Some(i);
         }
     }
-    best
+    Ok(best)
 }
 
 /// The governing TOC entry itself; see [`toc_entry_index_at`].
 ///
-/// Not a `Result`: it only looks up the table of contents positions resolved
-/// when the book was opened.
-pub fn toc_entry_at(book: &Book, position: BookPosition) -> Option<&TocEntry> {
-    toc_entry_index_at(book, position).map(|i| &book.toc[i])
+/// # Errors
+///
+/// As [`toc_entry_index_at`].
+pub fn toc_entry_at(book: &Book, position: BookPosition) -> crate::Result<Option<&TocEntry>> {
+    Ok(toc_entry_index_at(book, position)?.map(|i| &book.toc[i]))
 }
 
 /// Breadcrumb of TOC entries from the top level down to the
 /// governing entry (e.g. part > chapter > section), for headers
 /// that show where the reader currently is.
 ///
-/// Not a `Result`: it only looks up the table of contents positions resolved
-/// when the book was opened.
-pub fn toc_path_at(book: &Book, position: BookPosition) -> Vec<&TocEntry> {
-    let Some(mut index) = toc_entry_index_at(book, position) else {
-        return Vec::new();
+/// # Errors
+///
+/// As [`toc_entry_index_at`].
+pub fn toc_path_at(book: &Book, position: BookPosition) -> crate::Result<Vec<&TocEntry>> {
+    let Some(mut index) = toc_entry_index_at(book, position)? else {
+        return Ok(Vec::new());
     };
     let mut path = vec![&book.toc[index]];
     let mut level = book.toc[index].level;
@@ -154,7 +164,7 @@ pub fn toc_path_at(book: &Book, position: BookPosition) -> Vec<&TocEntry> {
         }
     }
     path.reverse();
-    path
+    Ok(path)
 }
 
 // ---------------------------------------------------------------- statistics
@@ -678,7 +688,7 @@ mod tests {
     fn chapter(href: &str, body: &str) -> ChapterPart {
         ChapterPart {
             href: href.to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             spine_index: 0,
             idref: None,
@@ -703,14 +713,14 @@ mod tests {
                 TocEntry {
                     label: "一章".into(),
                     chapter_index: Some(0),
-                    char_offset: Some(CharOffset::new(0)),
+                    at: None,
                     level: 0,
                     ..Default::default()
                 },
                 TocEntry {
                     label: "二章".into(),
                     chapter_index: Some(1),
-                    char_offset: Some(CharOffset::new(0)),
+                    at: None,
                     level: 0,
                     ..Default::default()
                 },
@@ -723,21 +733,24 @@ mod tests {
     fn toc_position_and_path() {
         let book = sample_book();
         assert_eq!(
-            toc_entry_index_at(&book, BookPosition::new(0, CharOffset::new(0))),
+            toc_entry_index_at(&book, BookPosition::new(0, CharOffset::new(0))).unwrap(),
             Some(0)
         );
         assert_eq!(
-            toc_entry_index_at(&book, BookPosition::new(1, CharOffset::new(5))),
+            toc_entry_index_at(&book, BookPosition::new(1, CharOffset::new(5))).unwrap(),
             Some(1)
         );
         assert_eq!(
             toc_entry_at(&book, BookPosition::new(2, CharOffset::new(0)))
                 .unwrap()
+                .unwrap()
                 .label,
             "二章"
         );
         assert_eq!(
-            toc_path_at(&book, BookPosition::new(1, CharOffset::new(0))).len(),
+            toc_path_at(&book, BookPosition::new(1, CharOffset::new(0)))
+                .unwrap()
+                .len(),
             1
         );
     }
@@ -774,7 +787,8 @@ mod tests {
             <img src=\"https://example.com/a.png?x#y\"/><img src=\"//host/a.png\"/>\
             <img src=\"file:/a.png\"/><img src=\" DATA:image/png;base64,//8=\"/>\
             <svg width=\"1\" height=\"1\"></svg></p></body></html>"
-            .to_string();
+            .to_string()
+            .into();
         let sources: Vec<_> = book_images(&book)
             .unwrap()
             .into_iter()
@@ -800,8 +814,9 @@ mod tests {
         let mut book = sample_book();
         book.chapters.truncate(1);
         book.chapters[0].href = "c.xhtml".to_string();
-        book.chapters[0].xhtml =
-            "<html><body><p><img src=\"./data:1.png\"/></p></body></html>".to_string();
+        book.chapters[0].xhtml = "<html><body><p><img src=\"./data:1.png\"/></p></body></html>"
+            .to_string()
+            .into();
         book.insert_image("data:1.png", vec![0u8; 4]);
         let sources: Vec<_> = book_images(&book)
             .unwrap()

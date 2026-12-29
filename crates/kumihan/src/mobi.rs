@@ -1199,7 +1199,7 @@ fn wrap_chapter(title: &str, body_html: &str) -> String {
 fn make_chapter(index: usize, xhtml: String) -> ChapterPart {
     ChapterPart {
         href: format!("chapter{index}.xhtml"),
-        xhtml,
+        xhtml: xhtml.into(),
         linear: true,
         spine_index: index,
         idref: None,
@@ -1237,7 +1237,7 @@ fn ncx_entries(
             fragment: None,
             level: depth.min(10),
             chapter_index,
-            char_offset: None,
+            at: None,
             epub_type: None,
         });
         if toc.len() >= 10_000 {
@@ -1260,7 +1260,7 @@ fn ncx_toc(
     };
     let mut toc = ncx_entries(&entries, &cncx, chapter_for_offset);
     for entry in &mut toc {
-        entry.char_offset = entry.chapter_index.and_then(|ci| {
+        entry.at = entry.chapter_index.and_then(|ci| {
             let plain = crate::book::chapter_plain_text(chapters.get(ci)?);
             let label_chars: Vec<char> = entry.label.chars().collect();
             let plain_chars: Vec<char> = plain.chars().collect();

@@ -340,9 +340,13 @@ pub struct PageLabel {
 /// page-list where declared (numeric labels increment across
 /// unlisted pages), sequential numbers elsewhere.
 ///
-/// Not a `Result`: it labels pages that are already laid out and reads no
-/// chapter.
-pub fn page_labels(book: &Book, pages: &[Page]) -> Vec<PageLabel> {
+/// # Errors
+///
+/// When reading a chapter that has pages and entries of the page list fails in
+/// a way that may succeed if tried again; no page is labelled then, and a
+/// caller that goes on shows its own numbers. A broken chapter has its entries
+/// at its start.
+pub fn page_labels(book: &Book, pages: &[Page]) -> crate::Result<Vec<PageLabel>> {
     // 移した字は、印の数だけ引くので、並べた範囲から引く。
     let moved = if pages.iter().any(|page| !page.moved.is_empty()) {
         ChapterSpans::of(pages).moved
@@ -365,19 +369,39 @@ pub(crate) fn labels_of(
     book: &Book,
     pages: impl Iterator<Item = PageBounds> + Clone,
     moved: impl Fn(usize, CharOffset) -> Option<usize>,
-) -> Vec<PageLabel> {
-    // (chapter, offset, label) in document order.
-    let mut breaks: Vec<(usize, CharOffset, String)> = book
+) -> crate::Result<Vec<PageLabel>> {
+    // `id` の位置を引くために章を読むのは、ページのある章と、そのページより前で項目のある
+    // 最も近い章（最初のページの番号はそこの最後の項目で決まる）だけ。ほかの章の項目は
+    // 章の番号で比べる。
+    let listed: std::collections::BTreeSet<usize> = book
         .page_list
         .iter()
-        .filter_map(|entry| {
-            Some((
-                entry.chapter_index?,
-                entry.char_offset.unwrap_or(CharOffset::new(0)),
-                entry.label.clone(),
-            ))
-        })
+        .filter_map(|entry| entry.chapter_index)
         .collect();
+    let mut needed = std::collections::BTreeSet::new();
+    let mut last = None;
+    for page in pages.clone() {
+        if last != Some(page.chapter_index) {
+            last = Some(page.chapter_index);
+            needed.insert(page.chapter_index);
+            needed.extend(listed.range(..page.chapter_index).next_back());
+        }
+    }
+    // (chapter, offset, label) in document order.
+    let mut breaks: Vec<(usize, CharOffset, String)> = Vec::new();
+    for entry in &book.page_list {
+        let Some(chapter) = entry.chapter_index else {
+            continue;
+        };
+        let offset = match entry.at {
+            Some(at) => Some(at),
+            None if needed.contains(&chapter) => {
+                book.toc_position(entry)?.map(|at| at.position.char_offset)
+            }
+            None => None,
+        };
+        breaks.push((chapter, offset.unwrap_or_default(), entry.label.clone()));
+    }
     breaks.sort_by_key(|(chapter, offset, _)| (*chapter, *offset));
     let places: Vec<_> = breaks
         .iter()
@@ -388,7 +412,7 @@ pub(crate) fn labels_of(
         *found = moved(chapter, offset).or(*found);
     }
 
-    pages
+    Ok(pages
         .enumerate()
         .map(|(page_index, page)| {
             // Latest break at or before this page's last char.
@@ -420,7 +444,7 @@ pub(crate) fn labels_of(
                 },
             }
         })
-        .collect()
+        .collect())
 }
 
 /// Add `delta` to a trailing integer in a label (`12` -> `14`,
@@ -558,13 +582,16 @@ pub(crate) fn is_weak_heading_label(label: &str) -> bool {
 /// only numbers the section (`上 › 五`), capped like the
 /// host's bookmark labels.
 ///
-/// Not a `Result`: it only looks up the table of contents positions resolved
-/// when the book was opened.
-pub fn bookmark_heading(book: &Book, position: BookPosition) -> Option<String> {
-    let path = crate::contents::toc_path_at(book, position);
-    let label = path.last()?.label.trim().to_string();
+/// # Errors
+///
+/// As [`toc_path_at`](crate::contents::toc_path_at).
+pub fn bookmark_heading(book: &Book, position: BookPosition) -> crate::Result<Option<String>> {
+    let path = crate::contents::toc_path_at(book, position)?;
+    let Some(label) = path.last().map(|entry| entry.label.trim().to_string()) else {
+        return Ok(None);
+    };
     if label.is_empty() {
-        return None;
+        return Ok(None);
     }
     let heading = if is_weak_heading_label(&label) && path.len() >= 2 {
         let parent = path[path.len() - 2].label.trim();
@@ -576,7 +603,7 @@ pub fn bookmark_heading(book: &Book, position: BookPosition) -> Option<String> {
     } else {
         label
     };
-    Some(heading.chars().take(48).collect())
+    Ok(Some(heading.chars().take(48).collect()))
 }
 
 // ---------------------------------------------------------------- pane geometry
@@ -606,6 +633,7 @@ mod tests {
     use crate::book::TocEntry;
     use crate::book::{BookParts, ChapterPart};
     use crate::BookPosition;
+    use std::sync::Arc;
 
     fn book_with_chapters(texts: &[&str]) -> Book {
         BookParts {
@@ -615,7 +643,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, text)| ChapterPart {
                     href: format!("chap{i}.xhtml"),
-                    xhtml: format!("<html><body><p>{text}</p></body></html>"),
+                    xhtml: format!("<html><body><p>{text}</p></body></html>").into(),
                     linear: true,
                     spine_index: i,
                     ..Default::default()
@@ -772,7 +800,7 @@ mod tests {
             .page_list
             .iter()
             .filter_map(|e| {
-                let offset = e.char_offset.unwrap_or(CharOffset::new(0));
+                let offset = e.at.unwrap_or(CharOffset::new(0));
                 Some((e.chapter_index?, offset, e.label.clone()))
             })
             .collect();
@@ -833,11 +861,12 @@ mod tests {
                         format!("{}", next(90))
                     },
                     chapter_index: (next(8) != 0).then(|| next(3)),
-                    char_offset: (next(8) != 0).then(|| CharOffset::new(next(24))),
+                    at: (next(8) != 0).then(|| CharOffset::new(next(24))),
                     ..Default::default()
                 })
                 .collect();
             let labels: Vec<_> = page_labels(&book, &pages)
+                .unwrap()
                 .into_iter()
                 .map(|l| (l.label, l.print_label))
                 .collect();
@@ -849,12 +878,41 @@ mod tests {
         }
     }
 
+    /// 目印が `id` を指すとき、ページのある章と、その前で目印のある最も近い章だけを引いて、
+    /// 番号は全部の章を引いたときと同じになる。
+    #[test]
+    fn page_labels_read_only_the_chapters_the_numbers_come_from() {
+        use crate::book::read_fault::{arm, Part};
+        let mut book = book_with_chapters(&["", "", ""]);
+        book.chapters[0].href = "fault-first.xhtml".to_string();
+        for chapter in &mut book.chapters {
+            chapter.xhtml =
+                Arc::new("<html><body><p>あいう<b id=\"a\">え</b>お</p></body></html>".to_string());
+        }
+        let entry = |chapter: usize, label: &str| TocEntry {
+            label: label.to_string(),
+            chapter_index: Some(chapter),
+            fragment: Some("a".to_string()),
+            ..Default::default()
+        };
+        book.page_list = vec![entry(0, "3"), entry(1, "7"), entry(2, "9")];
+        let pages = vec![page(2, 0, 3), page(2, 3, 5)];
+        // 2 つ前の章は、番号を決めないので読まない。
+        let _armed = arm("fault-first.xhtml", Part::Xhtml, crate::ErrorKind::Io);
+        let labels: Vec<_> = page_labels(&book, &pages)
+            .unwrap()
+            .into_iter()
+            .map(|label| label.label)
+            .collect();
+        assert_eq!(labels, ["7", "9"]);
+    }
+
     #[test]
     fn page_labels_print_and_sequential() {
         let mut book = book_with_chapters(&["あいうえおかきくけこ"]);
         let pages = vec![page(0, 0, 3), page(0, 3, 6), page(0, 6, 10)];
         // No page-list: sequential.
-        let labels = page_labels(&book, &pages);
+        let labels = page_labels(&book, &pages).unwrap();
         assert_eq!(labels[1].label, "2");
         assert_eq!(labels[1].source, PageLabelSource::Sequential);
         // Print break "12" on the second page increments.
@@ -862,10 +920,10 @@ mod tests {
             label: "12".to_string(),
             href: "chap0.xhtml".to_string(),
             chapter_index: Some(0),
-            char_offset: Some(CharOffset::new(3)),
+            at: Some(CharOffset::new(3)),
             ..Default::default()
         }];
-        let labels = page_labels(&book, &pages);
+        let labels = page_labels(&book, &pages).unwrap();
         assert_eq!(labels[0].label, "1");
         assert_eq!(labels[0].source, PageLabelSource::Sequential);
         assert_eq!(labels[1].label, "12");
@@ -883,10 +941,10 @@ mod tests {
             label: "12".to_string(),
             href: "chap0.xhtml".to_string(),
             chapter_index: Some(0),
-            char_offset: Some(CharOffset::new(3)),
+            at: Some(CharOffset::new(3)),
             ..Default::default()
         }];
-        let labels = page_labels(&book, &pages);
+        let labels = page_labels(&book, &pages).unwrap();
         assert_eq!(labels[2].label, "12");
         assert_eq!(labels[3].label, "13");
     }
@@ -978,20 +1036,22 @@ mod tests {
             TocEntry {
                 label: "上".into(),
                 chapter_index: Some(0),
-                char_offset: Some(CharOffset::new(0)),
+                at: None,
                 level: 0,
                 ..Default::default()
             },
             TocEntry {
                 label: "五".into(),
                 chapter_index: Some(0),
-                char_offset: Some(CharOffset::new(0)),
+                at: None,
                 level: 1,
                 ..Default::default()
             },
         ];
         assert_eq!(
-            bookmark_heading(&book, BookPosition::new(0, CharOffset::new(0))).as_deref(),
+            bookmark_heading(&book, BookPosition::new(0, CharOffset::new(0)))
+                .unwrap()
+                .as_deref(),
             Some("上 › 五")
         );
     }

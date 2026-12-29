@@ -10,7 +10,7 @@ fn page(body: &str, css: &str, vertical: bool) -> Page {
         vertical,
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -188,7 +188,7 @@ fn an_inline_image_is_raised_with_its_parent() {
                 vertical,
                 chapters: vec![ChapterPart {
                     href: "c.xhtml".into(),
-                    xhtml: format!("<html><body>{body}</body></html>"),
+                    xhtml: format!("<html><body>{body}</body></html>").into(),
                     linear: true,
                     ..Default::default()
                 }],

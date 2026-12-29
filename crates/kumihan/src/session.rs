@@ -5,7 +5,6 @@
 //! returns its warnings next to its result, so nothing is kept between calls
 //! for the caller to take later.
 
-use crate::anchor_table::AnchorTable;
 use crate::book::{BookParts, ChapterPart};
 use crate::chapter_fonts::FontTable;
 use std::collections::HashMap;
@@ -16,15 +15,16 @@ use crate::book::{PageProgressionDirection, PageSpreadSide};
 use crate::cache::{settings_cache_key, KeyWriter};
 use crate::control::{CancelToken, LayoutControl};
 use crate::css::StyleSheet;
+use crate::display::LinkTarget;
 use crate::display::{
     ClipCoord, ClipPath, DisplayItem, FilterFn, Page, Point, RectPlacement, Transform,
 };
 use crate::fixed_layout::sheet_warnings;
-use crate::fixed_layout::{spread_page, FixedSpread, LinkIds};
+use crate::fixed_layout::{spread_page, FixedSpread};
 use crate::fonts::{
     font_key, BookFont, FontKey, FontLease, LayoutEnvironmentKey, UserFontHold, WorkerPool,
 };
-use crate::location::{CharOffset, TextRange};
+use crate::location::{AnchoredPosition, CharOffset, TextRange};
 use crate::pagination::{BookKey, ChapterSpans, Pagination, PaginationSource, Spans};
 use crate::reading::PagePlacement;
 use crate::search::{search_each_hidden, SearchHit, SearchOptions};
@@ -109,9 +109,44 @@ pub struct PageLayout {
     pub warnings: Vec<LayoutWarning>,
     /// The key of the fonts and limits this call laid out with. See [`PageLayout::layout_environment_key`].
     layout_environment_key: LayoutEnvironmentKey,
+    /// 本を持たないページの、文書の `id` の表。`#` つきのリンクがあるときだけ持つ。
+    anchors: Option<crate::anchor_table::Anchors>,
 }
 
 impl PageLayout {
+    /// Where a link of a page of [`Engine::layout_html`] leads inside the
+    /// document; the chapter index of the result is
+    /// [`ChapterRange::DETACHED`](crate::ChapterRange::DETACHED), as that of the
+    /// page. Nothing is read, and `anchored` is as in
+    /// [`AnchoredPosition`](crate::AnchoredPosition).
+    ///
+    /// `None` for an external link, and for the links of a page of a session,
+    /// which are asked of [`Book::link_position`].
+    pub fn link_position(&self, target: &LinkTarget) -> Option<AnchoredPosition> {
+        let LinkTarget::Internal {
+            href,
+            chapter_index: crate::ChapterRange::DETACHED,
+        } = target
+        else {
+            return None;
+        };
+        let found = match href.split_once('#') {
+            Some((_, fragment)) if !fragment.is_empty() => self
+                .anchors
+                .as_ref()
+                .and_then(|anchors| anchors.get(fragment))
+                .copied(),
+            _ => Some(0),
+        };
+        Some(AnchoredPosition {
+            position: BookPosition::new(
+                crate::ChapterRange::DETACHED,
+                CharOffset::new(found.unwrap_or(0)),
+            ),
+            anchored: found.is_some(),
+        })
+    }
+
     /// The key of the fonts and limits this page was laid out with. See [`Layout::layout_environment_key`].
     pub fn layout_environment_key(&self) -> LayoutEnvironmentKey {
         self.layout_environment_key
@@ -217,8 +252,6 @@ pub struct BookSession {
     /// 章ごとの隠れた字の範囲。`hidden_key` の設定で求めた値。
     hidden: HashMap<usize, Arc<Vec<TextRange>>>,
     hidden_key: Option<HiddenKey>,
-    /// 本の中のリンクを解く表。本は変わらないので、呼び出しをまたいで使う。
-    anchors: Arc<AnchorTable>,
 }
 
 /// 隠れた字の範囲を左右する設定の値（ページの幅と高さと字の大きさ、配色、利用者の CSS）。
@@ -268,7 +301,9 @@ fn unavailable_notice(book: &Book) -> Book {
         page_progression: book.page_progression(),
         chapters: vec![ChapterPart {
             href: "unavailable.xhtml".to_string(),
-            xhtml: "<html><body><p>この章は表示できません。</p></body></html>".into(),
+            xhtml: "<html><body><p>この章は表示できません。</p></body></html>"
+                .to_string()
+                .into(),
             linear: true,
             ..Default::default()
         }],
@@ -443,12 +478,18 @@ impl Engine {
         settings: &LayoutSettings,
         control: LayoutControl<'_>,
     ) -> Result<PageLayout> {
-        let mut laid_out = self.session(book)?.layout_chapter_scroll_with(
+        let mut laid_out = self.session(book.clone())?.layout_chapter_scroll_with(
             0,
             settings,
             ScrollMode::Flow,
             control,
         )?;
+        let asks_an_id = laid_out.page.links.iter().any(
+            |link| matches!(&link.target, LinkTarget::Internal { href, .. } if href.contains('#')),
+        );
+        if asks_an_id {
+            laid_out.anchors = book.chapter_anchors(0).ok();
+        }
         laid_out.page.detach();
         Ok(laid_out)
     }
@@ -748,7 +789,6 @@ impl BookSession {
             broken_font,
             hidden: HashMap::new(),
             hidden_key: None,
-            anchors: Arc::default(),
             hidden_sheet: None,
             book_key: BookKey::new(book.clone()),
             book,
@@ -773,14 +813,13 @@ impl BookSession {
     }
 
     /// Give back what this session and its book remember to make later work
-    /// faster: what [`Book::release_memory`] releases, the positions of the
-    /// targets of links and the ranges of hidden text. They are made again when
+    /// faster: what [`Book::release_memory`] releases and the ranges of
+    /// hidden text. They are made again when
     /// needed, and results do not change.
     ///
     /// What the engine remembers, such as glyph images and loaded faces, stays:
     /// see [`Engine::release_memory`](crate::Engine::release_memory).
     pub fn release_memory(&mut self) {
-        self.anchors = Arc::default();
         self.hidden = HashMap::new();
         self.hidden_key = None;
         self.hidden_sheet = None;
@@ -847,6 +886,7 @@ impl BookSession {
         let mut warnings = laid_out.warnings;
         warnings.extend(self.font_warning());
         PageLayout {
+            anchors: None,
             page,
             warnings,
             layout_environment_key: key,
@@ -1140,21 +1180,15 @@ impl BookSession {
             let settings = settings.checked()?;
             self.check_chapter_index(chapter_index)?;
             let shared = self.hidden_shared(&settings);
-            crate::assist::tree_for_screen(
-                &self.book,
-                chapter_index,
-                &settings,
-                &shared,
-                options,
-                &self.anchors,
-            )
+            crate::assist::tree_for_screen(&self.book, chapter_index, &settings, &shared, options)
         })
     }
 
     /// リンクの行き先を引くために章を解析した回数。
     #[cfg(test)]
     pub(crate) fn anchor_parses(&self) -> usize {
-        self.anchors
+        self.book
+            .anchors
             .parses
             .load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -1312,7 +1346,6 @@ impl BookSession {
             .collect();
         let shared = &layout::RunShared::for_call(control.token(), self.fonts.dictionaries())
             .with_ceilings(self.ceilings)
-            .with_anchors(Arc::clone(&self.anchors))
             .whole_book();
         let threads = layout_thread_count(self.max_layout_threads, linear.len());
         let work_bytes: usize = linear
@@ -1656,8 +1689,7 @@ impl BookSession {
             let settings = settings.checked()?;
             let shared =
                 &layout::RunShared::for_call(control.token(), session.fonts.dictionaries())
-                    .with_ceilings(session.ceilings)
-                    .with_anchors(Arc::clone(&session.anchors));
+                    .with_ceilings(session.ceilings);
             let held = session.fonts.user_font_holds();
             let laid_out = session.layout_chapter_unguarded(chapter_index, &settings, shared)?;
             control.report(1, 1, chapter_index);
@@ -1956,7 +1988,6 @@ impl BookSession {
             (viewport_width, viewport_height),
             true,
             settings.color_scheme,
-            &mut LinkIds::new(&self.anchors),
         )?;
         let mut warnings = sheet_warnings(page.chapter_index, reads)?;
         let texts: Vec<_> = spread
@@ -2028,7 +2059,6 @@ impl BookSession {
                 let shared =
                     &layout::RunShared::for_call(control.token(), self.fonts.dictionaries())
                         .with_ceilings(self.ceilings)
-                        .with_anchors(Arc::clone(&self.anchors))
                         .first_page_only();
                 let chapter = self.layout_chapter_unguarded(
                     chapter_index,
@@ -2073,7 +2103,6 @@ impl BookSession {
             // 公開の `layout_chapter` を呼ぶと、本の字体の知らせがページごとに重なる。
             let shared = &layout::RunShared::for_call(control.token(), self.fonts.dictionaries())
                 .with_ceilings(self.ceilings)
-                .with_anchors(Arc::clone(&self.anchors))
                 .on_paper();
             let chapter =
                 self.layout_chapter_unguarded(chapter_index, &page_settings.checked()?, shared)?;
@@ -2313,8 +2342,7 @@ impl BookSession {
     ) -> Result<LaidPage> {
         let dictionaries = self.fonts.dictionaries();
         let shared = &layout::RunShared::for_call(cancel, Arc::clone(&dictionaries))
-            .with_ceilings(self.ceilings)
-            .with_anchors(Arc::clone(&self.anchors));
+            .with_ceilings(self.ceilings);
         let vertical = match settings.writing_mode {
             Some(WritingMode::Vertical) => true,
             Some(WritingMode::Horizontal) => false,
@@ -2324,7 +2352,6 @@ impl BookSession {
         if mode == ScrollMode::Stacked {
             let shared = &layout::RunShared::for_call(cancel, Arc::clone(&dictionaries))
                 .with_ceilings(self.ceilings)
-                .with_anchors(Arc::clone(&self.anchors))
                 .with_stylesheet(sheet)
                 .continuous();
             let chapter = self.layout_chapter_unguarded(chapter_index, settings, shared)?;
@@ -2352,7 +2379,6 @@ impl BookSession {
         // 本の CSS が指定できる字の大きさは、帯でなく元のページで決める。
         let shared = &layout::RunShared::for_call(cancel, dictionaries)
             .with_ceilings(self.ceilings)
-            .with_anchors(Arc::clone(&self.anchors))
             .with_font_size_cap(settings.page_width.max(settings.page_height))
             .with_geometry(screen)
             .with_viewport(settings.page_width, settings.page_height)
@@ -2821,7 +2847,7 @@ mod tests {
             title: "t".to_string(),
             chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
-                xhtml: format!("<html><body><p class=\"e\">{text}</p></body></html>"),
+                xhtml: format!("<html><body><p class=\"e\">{text}</p></body></html>").into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -2868,7 +2894,8 @@ mod tests {
                 xhtml: format!(
                     "<html><body><p>{i} 回目の章の本文です。{}</p></body></html>",
                     "章を次に組む。".repeat(120)
-                ),
+                )
+                .into(),
                 linear: true,
                 ..Default::default()
             });
@@ -3031,7 +3058,7 @@ mod tests {
         for i in 0..count {
             book.chapters.push(ChapterPart {
                 href: format!("c{i}.xhtml"),
-                xhtml: format!("<html><body><p class=\"a{i}\">{i}</p></body></html>"),
+                xhtml: format!("<html><body><p class=\"a{i}\">{i}</p></body></html>").into(),
                 linear: true,
                 ..Default::default()
             });
@@ -3226,7 +3253,7 @@ mod tests {
         // SVG は画像に描かれるので、画素を取り出して比べる。
         let render = |engine: &Engine, family: &str, font: Vec<u8>| {
             let mut book = book_with_font("Emb", font, "x");
-            book.chapters[0].xhtml = svg(family);
+            book.chapters[0].xhtml = svg(family).into();
             let pages = engine
                 .session(book)
                 .unwrap()
@@ -3275,7 +3302,8 @@ mod tests {
                 xhtml: format!(
                     "<html><body><p class=\"e\">chapter {i} {}</p></body></html>",
                     "lorem ipsum dolor sit amet. ".repeat(250)
-                ),
+                )
+                .into(),
                 linear: true,
                 ..Default::default()
             })
@@ -3485,7 +3513,9 @@ mod tests {
             let mut book = BookParts {
                 chapters: vec![ChapterPart {
                     href: "c.xhtml".to_string(),
-                    xhtml: "<html><body><p class=\"e\">abc</p></body></html>".to_string(),
+                    xhtml: "<html><body><p class=\"e\">abc</p></body></html>"
+                        .to_string()
+                        .into(),
                     linear: true,
                     ..Default::default()
                 }],
@@ -4192,7 +4222,8 @@ mod tests {
         book.chapters[0].xhtml = "<html><body><p class=\"e\">plain <b>bold</b> \
              <i>italic</i> <code>code</code></p><p style=\"font-family: serif\">serif</p>\
              <p style=\"font-family: NoSuchFamily\">none</p></body></html>"
-            .to_string();
+            .to_string()
+            .into();
         let laid = engine.session(book).unwrap().layout(&settings()).unwrap();
         assert!(laid.warnings.is_empty(), "{:?}", laid.warnings);
         let pages = laid.pages;
@@ -4553,7 +4584,7 @@ mod tests {
         book.css_files[0].1 = css;
         // 本を開いた後にシートを差し替えたので、開いたときの宣言の順は使わない。
         book.font_orders = Default::default();
-        book.chapters[0].xhtml = format!("<html><body>{body}</body></html>");
+        book.chapters[0].xhtml = format!("<html><body>{body}</body></html>").into();
         book
     }
 
@@ -4763,7 +4794,7 @@ mod tests {
                 // 本を開いた後にシートを差し替えたので、開いたときの宣言の順は使わない。
                 book.font_orders = Default::default();
             }
-            book.chapters[0].xhtml = format!("<html><body>{body}</body></html>");
+            book.chapters[0].xhtml = format!("<html><body>{body}</body></html>").into();
             let laid = engine
                 .session(book)
                 .unwrap()
@@ -4787,8 +4818,9 @@ mod tests {
     fn bold_text_in_a_regular_only_book_font_uses_the_system_font() {
         let engine = engine_with_bold_user_font();
         let mut book = book_with_font("Emb", font_with_widths("HayateSwapFont_", 100), "x");
-        book.chapters[0].xhtml =
-            "<html><body><p class=\"e\"><b>bold</b></p></body></html>".to_string();
+        book.chapters[0].xhtml = "<html><body><p class=\"e\"><b>bold</b></p></body></html>"
+            .to_string()
+            .into();
         let pages = engine
             .session(book)
             .unwrap()
@@ -4828,7 +4860,7 @@ mod tests {
         let mut other = many_chapters(1);
         other.chapters[0].xhtml = format!(
             "<html><body><p style=\"font-family: '{internal}'\">naming another book</p></body></html>"
-        );
+        ).into();
         let pages = engine
             .session(other)
             .unwrap()
@@ -4857,7 +4889,7 @@ mod tests {
                 chapter.xhtml = "<html><body><svg width=\"300\" height=\"80\" \
                      xmlns=\"http://www.w3.org/2000/svg\"><text x=\"10\" y=\"50\" \
                      font-size=\"40\" font-family=\"HayateSwapFont_\">wide</text></svg></body></html>"
-                    .to_string();
+                    .to_string().into();
             }
             book
         };
@@ -5813,7 +5845,7 @@ mod tests {
         use crate::book::read_fault::{arm, Part};
         let book = faulty_chapters("keyed");
         let mut emptied = book.clone();
-        emptied.chapters[2].xhtml = String::new();
+        emptied.chapters[2].xhtml = String::new().into();
         let readable = crate::cache::book_cache_key(&book);
         let armed = arm("fault-keyed-2.xhtml", Part::Xhtml, ErrorKind::Io);
         let unreadable = crate::cache::book_cache_key(&book);
@@ -5829,8 +5861,11 @@ mod tests {
         let file = format!("fault-{name}");
         book.chapters[0].xhtml = format!(
             "<html><body><p><a href=\"{file}-1.xhtml#to\">次へ</a></p>{body}</body></html>"
-        );
-        book.chapters[1].xhtml = "<html><body><p id=\"to\">先の章</p></body></html>".to_string();
+        )
+        .into();
+        book.chapters[1].xhtml = "<html><body><p id=\"to\">先の章</p></body></html>"
+            .to_string()
+            .into();
         book.css = css.to_string();
         let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 255]));
         let mut png = Vec::new();
@@ -5976,7 +6011,7 @@ mod tests {
         ];
         for (name, body, css) in cases {
             let mut book = faulty_chapters(name);
-            book.chapters[0].xhtml = format!("<html><body>{body}</body></html>");
+            book.chapters[0].xhtml = format!("<html><body>{body}</body></html>").into();
             book.css = css;
             let layout = Engine::new()
                 .session(book)
@@ -6227,7 +6262,7 @@ mod tests {
     }
 
     #[test]
-    fn an_image_or_a_link_target_that_cannot_be_read_is_told_or_fails_the_call() {
+    fn an_image_that_cannot_be_read_is_told_or_fails_the_call() {
         use crate::book::read_fault::{arm, Part};
         let cases = [
             ("img", "<p><img src=\"{}.png\" alt=\"図\"/></p>", ""),
@@ -6237,7 +6272,6 @@ mod tests {
                 "<svg width=\"40\" height=\"40\"><image href=\"{}.png\" width=\"40\" height=\"40\"/></svg>",
                 "",
             ),
-            ("anchor", "", ""),
         ];
         for (kind, body, css) in cases {
             // SVG を読めないビルドでは、`<svg>` は画像にならず、壊れた所が無くても知らせる。
@@ -6249,17 +6283,10 @@ mod tests {
             let book =
                 book_with_resources(&name, &body.replace("{}", &file), &css.replace("{}", &file));
             let engine = Engine::new();
-            let mut session = engine.session(book.clone()).unwrap();
+            let mut session = engine.session(book).unwrap();
             let clean = session.layout_chapter(0, &settings()).unwrap();
             assert!(clean.warnings.is_empty(), "{kind}: {:?}", clean.warnings);
-            // 読めた章の行き先の表はセッションが持つので、行き先の章の失敗は新しいセッションで見る。
-            if kind == "anchor" {
-                session = engine.session(book).unwrap();
-            }
-            let (href, part) = match kind {
-                "anchor" => (format!("{file}-1.xhtml"), Part::Xhtml),
-                _ => (format!("{file}.png"), Part::Image),
-            };
+            let (href, part) = (format!("{file}.png"), Part::Image);
 
             let armed = arm(&href, part, ErrorKind::Io);
             let error = session.layout_chapter(0, &settings()).map(drop);
@@ -6475,7 +6502,8 @@ mod tests {
         book.chapters[0].xhtml = format!(
             "<html><body>{}</body></html>",
             "<p>章を順に組む。</p>".repeat(200)
-        );
+        )
+        .into();
         let engine = Engine::new();
         let session = engine.session(book).unwrap();
         let token = CancelToken::new();
@@ -6510,7 +6538,7 @@ mod tests {
         let page = |body: String| format!("<html><body>{body}</body></html>");
         let one = |body: String| {
             let mut book = many_chapters(1);
-            book.chapters[0].xhtml = page(body);
+            book.chapters[0].xhtml = page(body).into();
             book
         };
         let paragraph = one(format!("<p>{}</p>", "章を順に組む。".repeat(500)));
@@ -6525,7 +6553,8 @@ mod tests {
             (1..12)
                 .map(|i| format!("<p><a href=\"c{i}.xhtml#top\">{i} 章</a></p>").repeat(4))
                 .collect(),
-        );
+        )
+        .into();
         vec![
             ("paragraph", paragraph),
             ("table", table),

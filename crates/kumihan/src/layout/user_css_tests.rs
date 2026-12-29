@@ -9,7 +9,7 @@ fn book_and_engine(body: &str, css: &str) -> (Book, Engine, LayoutSettings) {
     let book = Inner {
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -83,7 +83,9 @@ fn the_user_sheet_applies_to_pseudo_elements_and_chapter_sheets() {
 
     let (mut book, engine, mut settings) = book_and_engine("<p>あ</p>", "");
     book.chapters[0].xhtml =
-        "<html><head><style>p { color: red }</style></head><body><p>あ</p></body></html>".into();
+        "<html><head><style>p { color: red }</style></head><body><p>あ</p></body></html>"
+            .to_string()
+            .into();
     settings.user_css = Some("p::after { content: \"う\" }".into());
     let mut session = engine.session(book).unwrap();
     let laid = session.layout_chapter(0, &settings).unwrap();
@@ -98,7 +100,7 @@ fn one_layout_of_a_book_parses_the_user_sheet_once() {
         href: format!("c{n}.xhtml"),
         xhtml: format!(
             "<html><head><style>p {{ margin-left: {n}px }}</style></head><body><p>あ</p></body></html>"
-        ),
+        ).into(),
         linear: true,
         ..Default::default()
     }

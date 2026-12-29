@@ -10,7 +10,7 @@ fn lines_and_links(body: &str, css: &str, vertical: bool) -> (usize, usize) {
         vertical,
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],

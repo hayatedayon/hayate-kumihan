@@ -5,7 +5,7 @@
 //! lives in [`crate::css`]; this module only extracts raw material.
 
 use crate::book::prepare::{self, scan_epub_types, SheetRead};
-use crate::book::{anchor_offsets, resolve_toc, BookParts, ChapterPart};
+use crate::book::{resolve_toc, BookParts, ChapterPart};
 use crate::data_url::sha1;
 use std::collections::HashMap;
 use std::io::{Read, Seek};
@@ -16,7 +16,6 @@ use crate::book::*;
 use crate::html::*;
 use crate::image::image_dimensions;
 use crate::info::Protection;
-use crate::location::CharOffset;
 use crate::package::*;
 
 /// The renditions that `META-INF/container.xml` of an EPUB declares, to choose
@@ -564,7 +563,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
             let semantic_types = scan_epub_types(&xhtml);
             chapters.push(ChapterPart {
                 href: entry.href,
-                xhtml,
+                xhtml: xhtml.into(),
                 semantic_types,
                 linear: entry.linear,
                 spine_index: entry.spine_index,
@@ -604,18 +603,15 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
     });
 
     let chapter_hrefs: Vec<&str> = chapters.iter().map(|c| c.href.as_str()).collect();
-    let mut anchors = anchor_offsets(&chapters);
     let (toc, landmarks, page_list) = load_toc(
         &mut zip,
         &opf_path,
         &manifest,
         spine_toc.as_deref(),
         &chapter_hrefs,
-        &mut anchors,
         &mut warnings,
     );
-    let guide = resolve_guide(guide_raw, &opf_path, &chapter_hrefs, &mut anchors);
-    drop(anchors);
+    let guide = resolve_guide(guide_raw, &opf_path, &chapter_hrefs);
     let media_overlays = load_media_overlays(
         &mut zip,
         &opf_path,
@@ -959,7 +955,6 @@ pub(crate) fn load_toc<R: Read + Seek>(
     manifest: &Manifest,
     spine_toc: Option<&str>,
     chapter_hrefs: &[&str],
-    anchor_offset: &mut dyn FnMut(usize, &str) -> Option<usize>,
     warnings: &mut Warnings,
 ) -> (Vec<TocEntry>, Vec<TocEntry>, Vec<TocEntry>) {
     let source = read_toc_source(zip, opf_path, manifest, spine_toc);
@@ -981,19 +976,9 @@ pub(crate) fn load_toc<R: Read + Seek>(
             None,
         );
     }
-    let toc = resolve_toc(source.toc, &source.toc_base, chapter_hrefs, anchor_offset);
-    let landmarks = resolve_toc(
-        source.landmarks,
-        &source.nav_base,
-        chapter_hrefs,
-        anchor_offset,
-    );
-    let page_list = resolve_toc(
-        source.page_list,
-        &source.nav_base,
-        chapter_hrefs,
-        anchor_offset,
-    );
+    let toc = resolve_toc(source.toc, &source.toc_base, chapter_hrefs);
+    let landmarks = resolve_toc(source.landmarks, &source.nav_base, chapter_hrefs);
+    let page_list = resolve_toc(source.page_list, &source.nav_base, chapter_hrefs);
     // An entry of the contents that names no chapter leads nowhere. Landmarks
     // and page lists often name documents outside the reading order (the
     // contents page itself), so those count only when the file is not there.
@@ -1019,7 +1004,6 @@ pub(crate) fn resolve_guide(
     raw: Vec<(String, String, String)>,
     opf_path: &str,
     chapter_hrefs: &[&str],
-    anchor_offset: &mut dyn FnMut(usize, &str) -> Option<usize>,
 ) -> Vec<GuideEntry> {
     raw.into_iter()
         .map(|(kind, title, href)| {
@@ -1027,7 +1011,6 @@ pub(crate) fn resolve_guide(
                 vec![(title.clone(), href, 0, None)],
                 opf_path,
                 chapter_hrefs,
-                anchor_offset,
             );
             let entry = entries.into_iter().next();
             GuideEntry {
@@ -1036,7 +1019,6 @@ pub(crate) fn resolve_guide(
                 href: entry.as_ref().map(|e| e.href.clone()).unwrap_or_default(),
                 fragment: entry.as_ref().and_then(|e| e.fragment.clone()),
                 chapter_index: entry.as_ref().and_then(|e| e.chapter_index),
-                char_offset: entry.and_then(|e| e.char_offset),
             }
         })
         .collect()
@@ -1133,9 +1115,6 @@ fn load_media_overlays<R: Read + Seek>(
         };
         let content_href = resolve(opf_path, &effective_item(manifest, item).href);
         let chapter_index = chapters.iter().position(|c| c.href == content_href);
-        // クリップの行き先に要るのは id の文字位置だけなので、軽い解析を使う。
-        let anchors =
-            chapter_index.map(|ci| parse_chapter_anchors(&chapters[ci].xhtml, &chapters[ci].href));
         let mut clips = Vec::new();
         let mut reader = quick_xml::Reader::from_str(&smil);
         let mut text_src: Option<String> = None;
@@ -1155,13 +1134,8 @@ fn load_media_overlays<R: Read + Seek>(
                                 .as_deref()
                                 .and_then(|s| s.split_once('#'))
                                 .map(|(_, f)| percent_decode(f));
-                            let char_offset = match (&anchors, &fragment) {
-                                (Some(map), Some(frag)) => map.get(frag).copied(),
-                                _ => None,
-                            };
                             clips.push(OverlayClip {
                                 fragment,
-                                char_offset: char_offset.map(CharOffset::new),
                                 audio_href: attr(&e, "src")
                                     .map(|s| resolve(&smil_href, &decode_entities(&s)))
                                     .unwrap_or_default(),
@@ -2668,6 +2642,7 @@ mod security_tests {
 #[cfg(test)]
 mod epub_feature_tests {
     use super::*;
+    use crate::location::CharOffset;
     use std::io::Write;
 
     #[test]
@@ -2866,7 +2841,8 @@ mod epub_feature_tests {
         assert_eq!(overlay.clips[0].clip_end_ms, Some(2500));
         assert_eq!(overlay.clips[1].clip_begin_ms, 2500);
         assert_eq!(overlay.clips[1].clip_end_ms, Some(5000));
-        assert!(overlay.clips[0].char_offset.is_some());
+        let fragment = overlay.clips[0].fragment.as_deref().unwrap();
+        assert!(book.anchor_offset(0, fragment).unwrap().is_some());
         // Deobfuscated font restored.
         assert_eq!(
             book.fonts.get("OEBPS/fonts/obf.ttf").map(|f| f.as_slice()),
@@ -3008,6 +2984,18 @@ line2</pre>
             _ => None,
         };
 
+        let offset = |chapter: Option<usize>, fragment: &Option<String>| match (chapter, fragment) {
+            (Some(chapter), Some(fragment)) => book.anchor_offset(chapter, fragment).unwrap(),
+            (Some(_), None) => Some(CharOffset::new(0)),
+            _ => None,
+        };
+        let entry_offset = |entry: &TocEntry| {
+            let at = book.toc_position(entry).unwrap()?;
+            let fragment_found = offset(entry.chapter_index, &entry.fragment);
+            assert_eq!(at.position.char_offset, fragment_found.unwrap_or_default());
+            fragment_found
+        };
+
         let mut resolved = 0;
         for entry in book
             .toc
@@ -3016,37 +3004,40 @@ line2</pre>
             .chain(&book.page_list)
         {
             assert_eq!(
-                entry.char_offset,
+                entry_offset(entry),
                 expected(entry.chapter_index, &entry.fragment),
                 "目次の項目 {:?} の位置",
                 entry.label
             );
-            resolved += usize::from(entry.char_offset.is_some());
+            resolved += usize::from(entry_offset(entry).is_some());
         }
         assert!(book.toc.len() > ids1.len(), "目次の項目が足りない");
         assert!(resolved >= 20, "位置が決まった項目が少ない: {resolved}");
         for guide in &book.guide {
             assert_eq!(
-                guide.char_offset,
+                offset(guide.chapter_index, &guide.fragment),
                 expected(guide.chapter_index, &guide.fragment),
                 "ガイド {:?} の位置",
                 guide.title
             );
         }
         assert_eq!(book.guide.len(), 2);
-        assert!(book.guide.iter().all(|g| g.char_offset.is_some()));
+        assert!(book
+            .guide
+            .iter()
+            .all(|g| offset(g.chapter_index, &g.fragment).is_some()));
 
         assert_eq!(book.media_overlays.len(), 2);
         let mut clips = 0;
         for overlay in &book.media_overlays {
             for clip in &overlay.clips {
                 assert_eq!(
-                    clip.char_offset,
+                    offset(overlay.chapter_index, &clip.fragment),
                     expected(overlay.chapter_index, &clip.fragment),
                     "クリップ {:?} の位置",
                     clip.fragment
                 );
-                clips += usize::from(clip.char_offset.is_some());
+                clips += usize::from(offset(overlay.chapter_index, &clip.fragment).is_some());
             }
         }
         assert!(clips >= 20, "位置が決まったクリップが少ない: {clips}");
@@ -3056,13 +3047,16 @@ line2</pre>
             .iter()
             .find(|c| c.fragment.as_deref() == Some("nothing"))
             .unwrap();
-        assert_eq!(nothing.char_offset, None);
+        assert_eq!(
+            offset(book.media_overlays[0].chapter_index, &nothing.fragment),
+            None
+        );
         let ghost = book
             .toc
             .iter()
             .find(|e| e.fragment.as_deref() == Some("ghost"))
             .unwrap();
-        assert_eq!(ghost.char_offset, None);
+        assert_eq!(offset(ghost.chapter_index, &ghost.fragment), None);
     }
 }
 

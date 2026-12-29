@@ -3,14 +3,13 @@
 //! 読みの入力は章の `xhtml` と `href` だけで、本の CSS や設定に依らない。依る形にするなら、
 //! [`Source`] にそれも持たせる。
 //!
-//! 章は公開の欄（`Book::chapters`、`Chapter::xhtml`）で、呼ぶ側がいつでも書き換えられる。
-//! 項目は作ったときの章の写しを持ち、引くたびに今の章と中身を比べる（[`Source::is_of`]）。
-//! 章の本文を非公開にしたら、写しと中身の比べは要らなくなる。
+//! 本の中身は作った後に変わらないので、章の番号だけで引ける。
+//! (テストは章を書き換えられる。書き換える口が覚えを空にする。)
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::book::{Book, ChapterPart};
+use crate::book::Book;
 use crate::cfi::ChapterMap;
 use crate::error::Result;
 
@@ -45,48 +44,9 @@ pub(crate) enum Admit {
     IfRoom,
 }
 
-/// 項目を作ったときの章の写し。CFI の対応は、区画の字をここから読む。
-#[derive(PartialEq, Eq)]
-pub(crate) struct Source {
-    /// `xhtml` の後ろに `href` を続けた物。
-    written: Box<str>,
-    xhtml_len: usize,
-}
-
-impl Source {
-    pub(crate) fn of(chapter: &ChapterPart) -> Self {
-        let mut written = String::with_capacity(chapter.xhtml.len() + chapter.href.len());
-        written.push_str(&chapter.xhtml);
-        written.push_str(&chapter.href);
-        Self {
-            written: written.into_boxed_str(),
-            xhtml_len: chapter.xhtml.len(),
-        }
-    }
-
-    pub(crate) fn xhtml(&self) -> &str {
-        &self.written[..self.xhtml_len]
-    }
-
-    /// 章が項目を作ったときのままか。長さと `href` を先に見て、同じなら中身を比べる。
-    fn is_of(&self, chapter: &ChapterPart) -> bool {
-        if self.xhtml_len != chapter.xhtml.len() {
-            return false;
-        }
-        let (xhtml, href) = self.written.split_at(self.xhtml_len);
-        *href == *chapter.href && *xhtml == *chapter.xhtml
-    }
-
-    /// `chapter` の項目のうち、読みの結果でない分の見積もり。写しを作る前に分かる。
-    fn bytes(chapter: &ChapterPart) -> usize {
-        chapter.xhtml.len() + chapter.href.len() + ENTRY_BYTES
-    }
-}
-
 /// 1 つの章について持つ物。CFI の対応は本文を持つので、`text` はそれと同じ物を指す。
 #[derive(Clone)]
 struct Entry {
-    source: Arc<Source>,
     text: Option<Arc<str>>,
     map: Option<Arc<ChapterMap>>,
     bytes: usize,
@@ -130,7 +90,7 @@ impl Entries {
             && self
                 .chapters
                 .get(&index)
-                .is_some_and(|held| held.map.is_some() && held.source == entry.source);
+                .is_some_and(|held| held.map.is_some());
         if keeps_map
             || entry.bytes > limits.largest
             || (admit == Admit::IfRoom && !self.has_room(index, entry.bytes, limits))
@@ -191,44 +151,31 @@ impl ChapterCache {
         drop(removed);
     }
 
-    /// `index` の章の、今の章と中身が同じ項目。比べる間は鍵を持たない。
-    fn get(&self, index: usize, chapter: &ChapterPart) -> Option<Entry> {
-        let entry = {
-            let mut entries = self.lock();
-            entries.clock += 1;
-            let clock = entries.clock;
-            let entry = entries.chapters.get_mut(&index)?;
-            entry.used = clock;
-            entry.clone()
-        };
-        entry.source.is_of(chapter).then_some(entry)
+    /// `index` の章の項目。
+    fn get(&self, index: usize) -> Option<Entry> {
+        let mut entries = self.lock();
+        entries.clock += 1;
+        let clock = entries.clock;
+        let entry = entries.chapters.get_mut(&index)?;
+        entry.used = clock;
+        Some(entry.clone())
     }
 
     /// 章の本文。覚えに無ければ `read` で読む。読めなければ何も覚えない。
     pub(crate) fn text(
         &self,
         index: usize,
-        chapter: &ChapterPart,
         admit: Admit,
         read: impl FnOnce() -> Result<String>,
     ) -> Result<Arc<str>> {
-        let known = self.get(index, chapter);
-        if let Some(text) = known.as_ref().and_then(|entry| entry.text.clone()) {
+        if let Some(text) = self.get(index).and_then(|entry| entry.text) {
             return Ok(text);
         }
         let text: Arc<str> = Arc::from(read()?);
-        let bytes = Source::bytes(chapter) + text.len();
-        // 持てないと分かれば、章の写しを作らない。
-        if bytes > LIMITS.largest
-            || (admit == Admit::IfRoom && !self.lock().has_room(index, bytes, LIMITS))
-        {
-            return Ok(text);
-        }
         let entry = Entry {
-            source: Arc::new(Source::of(chapter)),
+            bytes: ENTRY_BYTES + text.len(),
             text: Some(Arc::clone(&text)),
             map: None,
-            bytes,
             used: 0,
         };
         self.put(index, entry, admit);
@@ -239,22 +186,17 @@ impl ChapterCache {
     pub(crate) fn map(
         &self,
         index: usize,
-        chapter: &ChapterPart,
-        build: impl FnOnce(Option<Arc<Source>>, Option<Arc<str>>) -> Result<ChapterMap>,
+        build: impl FnOnce(Option<Arc<str>>) -> Result<ChapterMap>,
     ) -> Result<Arc<ChapterMap>> {
-        let known = self.get(index, chapter);
+        let known = self.get(index);
         if let Some(map) = known.as_ref().and_then(|entry| entry.map.clone()) {
             return Ok(map);
         }
-        let text = known.as_ref().and_then(|entry| entry.text.clone());
-        let map = Arc::new(build(known.map(|entry| entry.source), text.clone())?);
-        // 対応も指す章の写しは、ここで 1 回だけ数える。
-        let bytes = Source::bytes(chapter) + map.heap_bytes();
-        if bytes > LIMITS.largest {
-            return Ok(map);
-        }
+        let text = known.and_then(|entry| entry.text);
+        let map = Arc::new(build(text.clone())?);
+        // 章の XHTML は本と分け合うので、数えない。
+        let bytes = ENTRY_BYTES + map.heap_bytes();
         let entry = Entry {
-            source: map.source(),
             // 覚えた本文があれば、置き換えない。対応の読みと同じなら、対応も同じ物を持つ。
             text: Some(text.unwrap_or_else(|| map.text())),
             map: Some(Arc::clone(&map)),
@@ -276,7 +218,7 @@ impl Book {
             handle.xhtml_str()?;
         }
         self.chapter_cache()
-            .text(index, chapter, admit, || {
+            .text(index, admit, || {
                 crate::book::try_chapter_plain_text(chapter)
             })
             .map(Some)
@@ -286,7 +228,7 @@ impl Book {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::book::Inner;
+    use crate::book::{ChapterPart, Inner};
     use crate::location::{BookPosition, CharOffset};
 
     const SMALL: Limits = Limits {
@@ -296,10 +238,6 @@ mod tests {
 
     fn entry(bytes: usize) -> Entry {
         Entry {
-            source: Arc::new(Source {
-                written: "".into(),
-                xhtml_len: 0,
-            }),
             text: None,
             map: None,
             bytes,
@@ -353,7 +291,7 @@ mod tests {
     fn chapter(number: usize, body: &str) -> ChapterPart {
         ChapterPart {
             href: format!("{number}.xhtml"),
-            xhtml: format!("<html><head></head><body>{body}</body></html>"),
+            xhtml: format!("<html><head></head><body>{body}</body></html>").into(),
             spine_index: number,
             ..Default::default()
         }
@@ -427,48 +365,23 @@ mod tests {
         }
     }
 
+    /// 覚えは章の番号で引くので、テストで章を書き換える口は覚えを空にする。
     #[test]
-    fn a_chapter_changed_in_place_is_read_again() {
+    fn a_chapter_rewritten_by_a_test_is_read_again() {
         let mut book = book_of(vec![chapter(0, "<p>朝の海辺</p>")]);
         let text = |book: &Book| book.cached_text(0, Admit::Evict).unwrap().unwrap();
         let first = text(&book);
         assert!(Arc::ptr_eq(&first, &text(&book)));
         assert_reads_as_a_fresh_copy(&book, 0);
-        let before = book
-            .cfi_for_position(BookPosition::new(0, CharOffset::new(3)))
-            .unwrap();
-        // 同じ場所の、同じ長さの書き換え。
-        let at = book.chapters[0].xhtml.as_ptr();
-        let from = book.chapters[0].xhtml.find('朝').unwrap();
-        book.chapters[0]
-            .xhtml
-            .replace_range(from..from + "朝".len(), "夜");
-        assert_eq!(book.chapters[0].xhtml.as_ptr(), at);
-        assert_eq!(&*text(&book), "夜の海辺");
+        book.chapters[0] = chapter(0, "<p>夜の山道</p>");
+        assert_eq!(&*text(&book), "夜の山道");
         assert_reads_as_a_fresh_copy(&book, 0);
-        let after = book
-            .cfi_for_position(BookPosition::new(0, CharOffset::new(3)))
-            .unwrap();
-        assert_ne!(before, after, "the CFI asserts the new text");
     }
 
     #[test]
-    fn a_chapter_whose_href_changed_or_moved_is_read_again() {
-        let mut book = book_of(vec![
-            chapter(0, "<p>朝の海辺</p>"),
-            chapter(1, "<p>夜の山道</p>"),
-        ]);
-        let first = book.cached_text(0, Admit::Evict).unwrap().unwrap();
-        book.chapters[0].href = "a.xhtml".to_string();
-        assert!(!Arc::ptr_eq(
-            &first,
-            &book.cached_text(0, Admit::Evict).unwrap().unwrap()
-        ));
-        assert_reads_as_a_fresh_copy(&book, 1);
-        // 章を前に足すと、番号がずれる。
-        book.chapters.insert(0, chapter(2, "<p>昼の川原</p>"));
-        for index in 0..3 {
-            assert_reads_as_a_fresh_copy(&book, index);
-        }
+    fn the_xhtml_of_a_chapter_is_shared_with_the_book() {
+        let book = book_of(vec![chapter(0, "<p>朝の海辺</p>")]);
+        let xhtml = book.chapter(0).unwrap().xhtml().unwrap();
+        assert!(Arc::ptr_eq(&xhtml, &book.chapters[0].xhtml));
     }
 }

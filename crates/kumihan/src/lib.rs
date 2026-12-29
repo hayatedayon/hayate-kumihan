@@ -652,7 +652,7 @@ pub use assist::{
 };
 pub use book::{
     Book, BookBuilder, BookWarning, BookWarningKind, Chapter, ChapterSpec, FractionPosition,
-    Metadata, NonLinear, OpenOptions, TocEntry, TocItem,
+    LinkAction, Metadata, NonLinear, OpenOptions, TocEntry, TocItem,
 };
 pub use cfi::{CfiMatch, CfiResolution, ChapterCfi};
 pub use color::Color;
@@ -747,9 +747,11 @@ pub fn open_reader<R: std::io::Read + std::io::Seek + Send + 'static>(
 }
 pub use control::{CancelToken, LayoutControl, Progress};
 pub use location::{
-    BookPosition, BookRange, ChapterRange, ChapterRanges, CharOffset, TextRange, VALUE_FORMAT,
+    AnchoredPosition, BookPosition, BookRange, ChapterRange, ChapterRanges, CharOffset, TextRange,
+    VALUE_FORMAT,
 };
 pub use media_overlay::OverlayPosition;
+pub use notes::{Footnote, NoteKind};
 pub use pagination::Pagination;
 pub use search::{
     HitVisibility, SearchHit, SearchOptions, SearchResults, SearchSummary, UnreadChapter,
@@ -765,7 +767,7 @@ pub fn fuzz_hyphenation(data: &[u8]) {
 
 // Names the crate's own modules reach as `crate::Name`.
 #[allow(unused_imports)]
-use notes::{Footnote, NoteKind, NoteReference};
+use notes::NoteReference;
 #[allow(unused_imports)]
 use {
     contents::effective_page_progression,
@@ -3338,7 +3340,7 @@ mod tests {
             title: String::new(),
             chapters: vec![ChapterPart {
                 href: "OEBPS/chap1.xhtml".to_string(),
-                xhtml: xhtml.to_string(),
+                xhtml: xhtml.to_string().into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -3957,7 +3959,7 @@ mod layout_tests {
                 .enumerate()
                 .map(|(i, xhtml)| ChapterPart {
                     href: format!("OEBPS/chap{}.xhtml", i + 1),
-                    xhtml: xhtml.to_string(),
+                    xhtml: xhtml.to_string().into(),
                     linear: true,
                     spine_index: i,
                     ..Default::default()
@@ -5841,7 +5843,7 @@ mod layout_tests {
             .unwrap()
             .into_book();
         let entry = &book.toc[0];
-        let offset = entry.char_offset.unwrap().get();
+        let offset = entry.at.unwrap().get();
         let plain: Vec<char> = crate::book::chapter_plain_text(&book.chapters[0])
             .chars()
             .collect();
@@ -7203,7 +7205,7 @@ mod layout_tests {
             vertical: true,
             chapters: vec![ChapterPart {
                 href: "chap.xhtml".to_string(),
-                xhtml: format!("<html><body><p>{text}</p></body></html>"),
+                xhtml: format!("<html><body><p>{text}</p></body></html>").into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -7587,7 +7589,9 @@ mod fuzz_tests {
             title: "f".to_string(),
             chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
-                xhtml: "<html><body><p class=\"e\">あい</p></body></html>".to_string(),
+                xhtml: "<html><body><p class=\"e\">あい</p></body></html>"
+                    .to_string()
+                    .into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -7646,7 +7650,9 @@ mod fuzz_tests {
             title: "f".to_string(),
             chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
-                xhtml: "<html><body><p class=\"e\">あいうえお</p></body></html>".to_string(),
+                xhtml: "<html><body><p class=\"e\">あいうえお</p></body></html>"
+                    .to_string()
+                    .into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -7779,7 +7785,7 @@ mod fuzz_tests {
                 title: String::new(),
                 chapters: vec![ChapterPart {
                     href: "OEBPS/chap1.xhtml".to_string(),
-                    xhtml,
+                    xhtml: xhtml.into(),
                     linear: true,
                     ..Default::default()
                 }],
@@ -8186,7 +8192,7 @@ mod security_tests {
             title: String::new(),
             chapters: vec![ChapterPart {
                 href: "chap.xhtml".to_string(),
-                xhtml: format!("<html><body><p>{}</p></body></html>", "あ".repeat(50_000)),
+                xhtml: format!("<html><body><p>{}</p></body></html>", "あ".repeat(50_000)).into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -8221,7 +8227,7 @@ mod linear_tests {
     fn non_linear_chapters_are_out_of_flow_but_reachable() {
         let chapter = |href: &str, text: &str, linear: bool| ChapterPart {
             href: href.to_string(),
-            xhtml: format!("<html><body><p>{text}</p></body></html>"),
+            xhtml: format!("<html><body><p>{text}</p></body></html>").into(),
             linear,
             ..Default::default()
         };
@@ -8271,7 +8277,7 @@ mod linear_tests {
     fn chapter(href: &str, text: &str, linear: bool) -> ChapterPart {
         ChapterPart {
             href: href.to_string(),
-            xhtml: format!("<html><body><p>{text}</p></body></html>"),
+            xhtml: format!("<html><body><p>{text}</p></body></html>").into(),
             linear,
             ..Default::default()
         }
@@ -8487,7 +8493,7 @@ mod linear_tests {
             .layout(&in_flow(small()))
             .unwrap()
             .pages;
-        let labels = reading::page_labels(&book, &pages);
+        let labels = reading::page_labels(&book, &pages).unwrap();
         let numbers: Vec<String> = labels.iter().map(|l| l.label.clone()).collect();
         let expected: Vec<String> = (1..=pages.len()).map(|n| n.to_string()).collect();
         assert_eq!(numbers, expected);
@@ -8559,7 +8565,7 @@ mod coverage_tests {
         BookParts {
             chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
-                xhtml: format!("<html><body>{body}</body></html>"),
+                xhtml: format!("<html><body>{body}</body></html>").into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -9184,7 +9190,7 @@ mod coverage_tests {
         for (i, xhtml) in chapters.into_iter().enumerate() {
             book.chapters.push(ChapterPart {
                 href: format!("c{i}.xhtml"),
-                xhtml,
+                xhtml: xhtml.into(),
                 linear: true,
                 ..Default::default()
             });
@@ -9255,7 +9261,8 @@ mod coverage_tests {
                 xhtml: format!(
                     "<html><body>{figure}<p>{c} 番目の章の本文です。{}</p></body></html>",
                     "章を順に組む。".repeat(12)
-                ),
+                )
+                .into(),
                 linear: true,
                 ..Default::default()
             });
@@ -9458,7 +9465,7 @@ mod coverage_tests {
         for text in ["二つ目の章です。", "三つ目の章です。"] {
             book.chapters.push(ChapterPart {
                 href: format!("{text}.xhtml"),
-                xhtml: format!("<html><body><p>{text}</p></body></html>"),
+                xhtml: format!("<html><body><p>{text}</p></body></html>").into(),
                 linear: true,
                 ..Default::default()
             });
@@ -9577,7 +9584,7 @@ mod coverage_tests {
             .layout(&settings)
             .unwrap()
             .pages;
-        let _ = page_labels(&book, &pages);
+        let _ = page_labels(&book, &pages).unwrap();
         book::fault::disarm();
     }
 
@@ -9694,7 +9701,7 @@ mod coverage_tests {
         for i in 0..60 {
             book.chapters.push(ChapterPart {
                 href: format!("c{i}.xhtml"),
-                xhtml: format!("<html><body><p>{i} 番目の章です。</p></body></html>"),
+                xhtml: format!("<html><body><p>{i} 番目の章です。</p></body></html>").into(),
                 linear: true,
                 ..Default::default()
             });
@@ -9948,7 +9955,7 @@ mod segment_break_tests {
         let book = BookParts {
             chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
-                xhtml: format!("<html><body>{body}</body></html>"),
+                xhtml: format!("<html><body>{body}</body></html>").into(),
                 linear: true,
                 ..Default::default()
             }],

@@ -13,7 +13,6 @@
 //! - Each chapter starts on a new page; headings get no first-line indent.
 //! - `text-align` start/end/center/justify applies per block.
 
-use crate::anchor_table::{AnchorTable, Anchors};
 use crate::assist::svg_name;
 use crate::book::{Book, ImageProblem, ReadNotes};
 use crate::chapter_fonts::FontTable;
@@ -7803,8 +7802,6 @@ pub(crate) struct RunShared {
     stopped: std::sync::atomic::AtomicBool,
     /// 組んだ結果が持つ SVG の写しに使える残り（バイト）。並列に組むスレッドも同じ残りを使う。
     copies_left: std::sync::atomic::AtomicUsize,
-    /// 本の中のリンクを解く表。セッションのものを持てば、章の解析が呼び出しをまたいで 1 度で済む。
-    anchors: Option<Arc<AnchorTable>>,
 }
 
 impl RunShared {
@@ -7854,7 +7851,6 @@ impl RunShared {
             first_page_only: false,
             stopped: std::sync::atomic::AtomicBool::new(false),
             copies_left: std::sync::atomic::AtomicUsize::new(limits.copy_bytes),
-            anchors: None,
             limits,
         }
     }
@@ -7864,12 +7860,6 @@ impl RunShared {
         self.limits.items = self.limits.items.min(ceilings.items);
         self.limits.pages = self.limits.pages.min(ceilings.pages);
         self.limits.boxes = self.limits.boxes.min(ceilings.boxes);
-        self
-    }
-
-    /// 本の中のリンクを解く表を持つ。
-    pub(crate) fn with_anchors(mut self, anchors: Arc<AnchorTable>) -> Self {
-        self.anchors = Some(anchors);
         self
     }
 
@@ -23330,8 +23320,6 @@ fn layout_chapters_inner(
     let mut svg_fonts: SvgFontCache = None;
     let mut segments: Vec<Segment> = Vec::new();
     let mut flow_marks = Vec::new();
-    // 組版する章のアンカーはブロック解析と同時に得ておき、章内リンクの解決で再利用する。
-    let mut anchors_cache: HashMap<usize, Anchors> = HashMap::new();
     // 章ごとのページの地の色。
     let mut roots = None;
     let mut grounds: HashMap<usize, Option<Color>> = HashMap::new();
@@ -23361,7 +23349,7 @@ fn layout_chapters_inner(
         debug_rss("before parse_blocks");
         let mut relations = active_sheet.selector_relations();
         relations.prev_siblings |= list_numbers::needs_siblings(chapter.xhtml);
-        let (blocks, elems, chapter_anchors) = crate::html::parse_blocks_for_screen(
+        let (blocks, elems, _) = crate::html::parse_blocks_for_screen(
             chapter.xhtml,
             chapter.href,
             relations,
@@ -23372,7 +23360,6 @@ fn layout_chapters_inner(
             }),
             active_sheet.has_pseudo("before") || active_sheet.has_pseudo("after"),
         );
-        anchors_cache.insert(i, Arc::new(chapter_anchors));
         debug_rss("blocks parsed");
         if elems.base.as_deref() == Some(&crate::html::Base::LeftOut) {
             run.state.base_left_out.set(true);
@@ -23725,15 +23712,25 @@ fn layout_chapters_inner(
         cover_links(page);
     }
 
-    // Resolve in-book link targets to chapter + char offset.
+    // Resolve in-book link targets to their chapters.
     if paged.pages.iter().any(|p| !p.links.is_empty()) {
         let mut href_to_chapter: HashMap<&str, usize> = HashMap::with_capacity(book.chapter_len());
         for c in book.chapters() {
             href_to_chapter.entry(c.href()).or_insert(c.index());
         }
         for page in &mut paged.pages {
-            if !resolve_links(page, book, &href_to_chapter, &mut anchors_cache, run) {
-                return Vec::new();
+            for link in &mut page.links {
+                // 行き先の字は解析した物を分け合う。写さない。
+                let (LinkTarget::Internal { href, .. } | LinkTarget::External { href }) =
+                    &link.target;
+                let href = Arc::clone(href);
+                let path = href.split_once('#').map_or(&*href, |(path, _)| path);
+                if let Some(&ci) = href_to_chapter.get(path) {
+                    link.target = LinkTarget::Internal {
+                        href,
+                        chapter_index: ci,
+                    };
+                }
             }
         }
     }
@@ -23988,59 +23985,6 @@ fn cover_links(page: &mut Page) {
             });
         }
     }
-}
-
-/// 本の中を指すリンクを、章と字の位置にする。取り消されたときは `false`。
-fn resolve_links(
-    page: &mut Page,
-    book: &Book,
-    href_to_chapter: &HashMap<&str, usize>,
-    anchors_cache: &mut HashMap<usize, Anchors>,
-    run: LayoutRun,
-) -> bool {
-    for link in &mut page.links {
-        let href = match &link.target {
-            LinkTarget::Internal { href, .. } | LinkTarget::External { href } => href.clone(),
-        };
-        let (path, fragment) = match href.split_once('#') {
-            Some((p, f)) => (p, Some(f)),
-            None => (&*href, None),
-        };
-        // 錨を解くと相手の章を読むので、リンクごとに確かめる。
-        if run.shared.cancelled() {
-            return false;
-        }
-        if let Some(&ci) = href_to_chapter.get(path) {
-            let char_offset = match fragment {
-                Some(frag) => anchors_cache
-                    .entry(ci)
-                    .or_insert_with(|| {
-                        let read = || {
-                            let chapter = book.chapter(ci)?;
-                            let xhtml = chapter.xhtml_str().map(Some);
-                            Some((run.state.reads.borrow_mut().take(xhtml)?, chapter.href()))
-                        };
-                        match &run.shared.anchors {
-                            Some(table) => table.anchors(ci, read),
-                            None => read().map(|(xhtml, href)| {
-                                Arc::new(crate::html::parse_chapter_anchors(xhtml, href))
-                            }),
-                        }
-                        .unwrap_or_default()
-                    })
-                    .get(frag)
-                    .copied()
-                    .map(CharOffset::new),
-                None => Some(CharOffset::new(0)),
-            };
-            link.target = LinkTarget::Internal {
-                href: href.clone(),
-                chapter_index: ci,
-                char_offset,
-            };
-        }
-    }
-    true
 }
 
 /// 返すページの余った容量は、すべての加工が終わったこの 1 回で詰める。
@@ -26673,7 +26617,9 @@ mod glyph_tests {
         let book = crate::book::Inner {
             chapters: vec![crate::book::ChapterPart {
                 href: "c.xhtml".into(),
-                xhtml: "<html><body><p><em>then</em>\u{2026} it</p></body></html>".into(),
+                xhtml: "<html><body><p><em>then</em>\u{2026} it</p></body></html>"
+                    .to_string()
+                    .into(),
                 linear: true,
                 ..Default::default()
             }],

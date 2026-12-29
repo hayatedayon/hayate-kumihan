@@ -267,7 +267,9 @@ fn fixed_layout_text_is_typeset_at_medium_of_the_declared_page() {
             fixed_layout: true,
             chapters: vec![ChapterPart {
                 href: "OEBPS/c.xhtml".to_string(),
-                xhtml: "<html><body><p>固定の本文です。</p></body></html>".to_string(),
+                xhtml: "<html><body><p>固定の本文です。</p></body></html>"
+                    .to_string()
+                    .into(),
                 linear: true,
                 ..Default::default()
             }],

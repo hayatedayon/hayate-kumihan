@@ -27,7 +27,7 @@ fn pages_of(css: &str, xhtml: &str, settings: &LayoutSettings) -> Vec<Page> {
     let book = Inner {
         chapters: vec![ChapterPart {
             href: "c.xhtml".to_string(),
-            xhtml: xhtml.to_string(),
+            xhtml: xhtml.to_string().into(),
             linear: true,
             ..Default::default()
         }],

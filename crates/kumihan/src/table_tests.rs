@@ -8,7 +8,7 @@ fn page(css: &str, body: &str, vertical: bool) -> Page {
     let book = BookParts {
         chapters: vec![ChapterPart {
             href: "c.xhtml".to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -631,7 +631,7 @@ fn a_table_over_the_slot_limit_keeps_its_borders_and_warns() {
     let book = BookParts {
         chapters: vec![ChapterPart {
             href: "c.xhtml".to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -660,7 +660,7 @@ fn cells_past_the_column_limit_go_on_in_another_row() {
     let book = BookParts {
         chapters: vec![ChapterPart {
             href: "c.xhtml".to_string(),
-            xhtml: format!("<html><body><table><tr>{cells}</tr></table></body></html>"),
+            xhtml: format!("<html><body><table><tr>{cells}</tr></table></body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -698,7 +698,7 @@ fn a_row_span_over_the_budget_is_dropped_with_a_warning() {
         let book = BookParts {
             chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
-                xhtml: format!("<html><body>{body}</body></html>"),
+                xhtml: format!("<html><body>{body}</body></html>").into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -995,7 +995,7 @@ fn pages(css: &str, body: &str, vertical: bool, height: f32) -> Vec<Page> {
     let book = BookParts {
         chapters: vec![ChapterPart {
             href: "c.xhtml".to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -1281,7 +1281,7 @@ fn moved_ranges_cost_in_proportion_to_their_number() {
         let book = BookParts {
             chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
-                xhtml: format!("<html><body>{}</body></html>", footer_first_tables(n)),
+                xhtml: format!("<html><body>{}</body></html>", footer_first_tables(n)).into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -1367,7 +1367,7 @@ fn pages_without_text_resume_only_where_a_position_leads_back() {
             let mut parts = BookParts {
                 chapters: vec![ChapterPart {
                     href: "c.xhtml".to_string(),
-                    xhtml: format!("<html><body>{body}</body></html>"),
+                    xhtml: format!("<html><body>{body}</body></html>").into(),
                     linear: true,
                     ..Default::default()
                 }],
@@ -1511,7 +1511,7 @@ fn every_glyph_is_found_on_its_page(body: &str, vertical: bool, height: f32) -> 
     let book = BookParts {
         chapters: vec![ChapterPart {
             href: "c.xhtml".to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -1741,7 +1741,7 @@ fn a_paper_cell_picture_is_not_shrunk() {
         let mut parts = BookParts {
             chapters: vec![ChapterPart {
                 href: "OEBPS/c.xhtml".to_string(),
-                xhtml: format!("<html><body>{body}</body></html>"),
+                xhtml: format!("<html><body>{body}</body></html>").into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -1828,7 +1828,7 @@ fn a_row_span_longer_than_sixty_four_rows_covers_them_all() {
                 BookParts {
                     chapters: vec![ChapterPart {
                         href: "c.xhtml".to_string(),
-                        xhtml: format!("<html><body>{body}</body></html>"),
+                        xhtml: format!("<html><body>{body}</body></html>").into(),
                         linear: true,
                         ..Default::default()
                     }],

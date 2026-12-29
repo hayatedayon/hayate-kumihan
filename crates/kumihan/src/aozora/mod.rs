@@ -204,7 +204,7 @@ fn build(
         .enumerate()
         .map(|(index, section)| BookChapter {
             href: href(index),
-            xhtml: self::document(&section.html),
+            xhtml: self::document(&section.html).into(),
             linear: true,
             spine_index: index,
             idref: Some(format!("aozora-{index}")),
@@ -765,7 +765,15 @@ mod tests {
         assert_eq!(fragments, [Some("heading-0"), Some("heading-1")]);
         assert!(book.toc.iter().all(|item| item.href == "aozora-0000.xhtml"));
         // 目次は、見出しのある場所の文字の位置まで指す
-        assert!(book.toc[1].char_offset.unwrap() > book.toc[0].char_offset.unwrap());
+        assert!(book.toc[0].fragment.is_some());
+        let offset = |i: usize| {
+            book.toc_position(&book.toc[i])
+                .unwrap()
+                .unwrap()
+                .position
+                .char_offset
+        };
+        assert!(offset(1) > offset(0));
         assert!(book.chapters[0]
             .xhtml
             .contains("<h3 id=\"heading-1\" class=\"heading\""));

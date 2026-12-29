@@ -40,7 +40,8 @@ fn a_horizontal_right_to_left_book_is_spread_from_the_right() {
     book.chapters[0].xhtml = format!(
         "<html><body>{}</body></html>",
         "<p>مرحبا بالعالم العربي الجميل</p>".repeat(200)
-    );
+    )
+    .into();
     assert!(!book.vertical);
     assert_eq!(
         crate::contents::effective_page_progression(&book, None),

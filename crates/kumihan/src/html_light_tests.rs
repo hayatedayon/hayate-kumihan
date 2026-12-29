@@ -76,7 +76,7 @@ fn light_and_relation_free_reads_match_the_full_parse_on_random_fragments() {
         let xhtml = input(&mut rng);
         let chapter = ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: xhtml.clone(),
+            xhtml: xhtml.clone().into(),
             ..Default::default()
         };
         let full = parse_chapter(&xhtml, &chapter.href);

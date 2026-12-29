@@ -1167,10 +1167,10 @@ fn search_chapters(
             let Some(handle) = book.chapter(ci) else {
                 return Ok(true);
             };
-            handle.xhtml_str()?;
+            // 読めなければ、ここで章の失敗にする。
+            let xhtml = handle.xhtml_str()?;
             let (plain, readings) = if options.readings {
-                let (plain, blocks) =
-                    html::plain_text_and_blocks(handle.xhtml_str()?, handle.href());
+                let (plain, blocks) = html::plain_text_and_blocks(xhtml, handle.href());
                 (
                     plain.chars().collect::<Vec<char>>(),
                     searchable_readings(&blocks),

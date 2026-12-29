@@ -241,7 +241,9 @@ mod tests {
             metadata: Metadata::default(),
             chapters: vec![ChapterPart {
                 href: "c1.xhtml".to_string(),
-                xhtml: "<html><body><p>朝が来た。</p></body></html>".to_string(),
+                xhtml: "<html><body><p>朝が来た。</p></body></html>"
+                    .to_string()
+                    .into(),
                 linear: true,
                 ..ChapterPart::default()
             }],

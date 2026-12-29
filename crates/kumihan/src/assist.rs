@@ -759,7 +759,7 @@ mod tests {
             title: "作例".to_string(),
             chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
-                xhtml: xhtml.to_string(),
+                xhtml: xhtml.to_string().into(),
                 linear: true,
                 spine_index: 0,
                 idref: None,

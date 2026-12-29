@@ -15,7 +15,7 @@ fn warnings(chapters: &[&str], vertical: bool) -> Vec<LayoutWarning> {
             .enumerate()
             .map(|(i, body)| ChapterPart {
                 href: format!("OEBPS/c{i}.xhtml"),
-                xhtml: format!("<html><body>{body}</body></html>"),
+                xhtml: format!("<html><body>{body}</body></html>").into(),
                 linear: true,
                 ..Default::default()
             })

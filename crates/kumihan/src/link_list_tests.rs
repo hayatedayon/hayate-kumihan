@@ -16,7 +16,8 @@ fn book(bodies: Vec<String>) -> Book {
                 href: format!("c{i}.xhtml"),
                 xhtml: format!(
                     "<html xmlns:epub=\"http://www.idpf.org/2007/ops\"><body>{body}</body></html>"
-                ),
+                )
+                .into(),
                 linear: true,
                 spine_index: i,
                 ..Default::default()

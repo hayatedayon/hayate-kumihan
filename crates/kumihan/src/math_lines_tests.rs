@@ -26,7 +26,7 @@ fn book(body: &str) -> Book {
         css,
         chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -1713,7 +1713,7 @@ fn a_display_formula_is_broken_into_lines_on_a_fixed_sheet() {
     let book = crate::book::BookParts {
         chapters: vec![crate::book::ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html><body>{}{terms}</body></html>", "<p>a</p>".repeat(2)),
+            xhtml: format!("<html><body>{}{terms}</body></html>", "<p>a</p>".repeat(2)).into(),
             linear: true,
             ..Default::default()
         }],
@@ -2428,7 +2428,7 @@ fn a_font_of_the_book_with_a_math_table_is_used_for_formulas() {
         css_files: vec![("OEBPS/c.css".to_string(), css.to_string())],
         chapters: vec![crate::book::ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html><body>{inner}</body></html>"),
+            xhtml: format!("<html><body>{inner}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -2654,7 +2654,7 @@ fn book_with_cff_math(body: &str) -> Book {
         css_files: vec![("OEBPS/c.css".to_string(), css.to_string())],
         chapters: vec![crate::book::ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -2825,7 +2825,7 @@ fn a_cff_font_of_the_book_stretches_fences_without_measuring_its_glyphs() {
         css_files: vec![("OEBPS/c.css".to_string(), css.to_string())],
         chapters: vec![crate::book::ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html><body><p>a{inner}b</p></body></html>"),
+            xhtml: format!("<html><body><p>a{inner}b</p></body></html>").into(),
             linear: true,
             ..Default::default()
         }],

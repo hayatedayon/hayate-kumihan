@@ -9,7 +9,7 @@ fn page(body: &str, css: &str, vertical: bool, root: &str, forced: Option<Writin
         vertical,
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: format!("<html{root}><body>{body}</body></html>"),
+            xhtml: format!("<html{root}><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],

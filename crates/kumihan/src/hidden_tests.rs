@@ -2,7 +2,7 @@
 
 use crate::book::Inner;
 use crate::book::{Book, ChapterPart};
-use crate::display::{DisplayItem, LinkTarget, Page};
+use crate::display::{DisplayItem, Page};
 use crate::location::{BookPosition, CharOffset};
 use crate::{Engine, HitVisibility, LayoutSettings, SearchOptions, SpeechOptions};
 
@@ -13,7 +13,7 @@ fn book(css: &str, bodies: &[&str]) -> Book {
             .enumerate()
             .map(|(i, body)| ChapterPart {
                 href: format!("c{i}.xhtml"),
-                xhtml: format!("<html><body>{body}</body></html>"),
+                xhtml: format!("<html><body>{body}</body></html>").into(),
                 linear: true,
                 spine_index: i,
                 ..Default::default()
@@ -152,26 +152,28 @@ fn a_link_into_a_hidden_place_leads_to_what_follows_it() {
         font_size: 20.0,
         ..LayoutSettings::default()
     };
-    let pages = Engine::new()
-        .session(book(
-            ".n { display: none } .b { page-break-before: always }",
-            &["<p><a href=\"#t\">go</a></p>\
+    let linked = book(
+        ".n { display: none } .b { page-break-before: always }",
+        &["<p><a href=\"#t\">go</a></p>\
                <p class=\"b\">one</p>\
                <div class=\"n\"><p id=\"t\">secret</p></div>\
                <p class=\"b\">two</p>"],
-        ))
+    );
+    let pages = Engine::new()
+        .session(linked.clone())
         .unwrap()
         .layout(&settings)
         .unwrap()
         .pages;
-    let LinkTarget::Internal {
+    let BookPosition {
         chapter_index,
-        char_offset: Some(offset),
+        char_offset: offset,
         ..
-    } = pages[0].links[0].target
-    else {
-        panic!("{:?}", pages[0].links);
-    };
+    } = linked
+        .link_position(&pages[0].links[0].target)
+        .unwrap()
+        .unwrap_or_else(|| panic!("{:?}", pages[0].links))
+        .position;
     let page = BookPosition::new(chapter_index, offset)
         .page_in(&pages)
         .unwrap();
@@ -249,7 +251,9 @@ fn a_chapter_with_a_hidden_body_leaves_the_others_readable() {
         ..LayoutSettings::default()
     };
     let mut hidden = book("", &["<p>ab</p>", "<p>cd</p>", "<p>ef</p>"]);
-    hidden.chapters[1].xhtml = "<html><body style=\"display: none\"><p>cd</p></body></html>".into();
+    hidden.chapters[1].xhtml = "<html><body style=\"display: none\"><p>cd</p></body></html>"
+        .to_string()
+        .into();
     let layout = Engine::new()
         .session(hidden)
         .unwrap()

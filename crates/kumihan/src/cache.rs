@@ -924,9 +924,10 @@ impl PaginationCache {
     /// [`reading::page_labels`] gives for the pages
     /// these boundaries were made from. `book` is the book of the cache.
     ///
-    /// Not a `Result`: it labels pages that are already laid out and reads no
-    /// chapter.
-    pub fn page_labels(&self, book: &Book) -> Vec<PageLabel> {
+    /// # Errors
+    ///
+    /// As [`reading::page_labels`].
+    pub fn page_labels(&self, book: &Book) -> crate::Result<Vec<PageLabel>> {
         reading::labels_of(
             book,
             self.pages.iter().map(CachedPage::bounds),
@@ -1465,7 +1466,7 @@ mod tests {
             let mut book = BookParts::default();
             book.chapters.push(ChapterPart {
                 href: "c.xhtml".into(),
-                xhtml: xhtml.into(),
+                xhtml: xhtml.to_string().into(),
                 ..Default::default()
             });
             let book = book.into_book();
@@ -1583,7 +1584,7 @@ mod tests {
             title: "t".into(),
             chapters: vec![ChapterPart {
                 href: "c.xhtml".into(),
-                xhtml: "<html><body><p>本文</p></body></html>".into(),
+                xhtml: "<html><body><p>本文</p></body></html>".to_string().into(),
                 linear: true,
                 spine_index: 0,
                 idref: None,

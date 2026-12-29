@@ -13,7 +13,7 @@ fn first_page(body: &str, settings: impl FnOnce(&mut LayoutSettings)) -> Page {
     let book = Inner {
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -138,7 +138,7 @@ fn picture_width_in(body: &str, scheme: ColorScheme) -> f32 {
     let mut book = Inner {
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -300,7 +300,7 @@ fn the_scheme_of_the_document_is_always_that_of_the_settings() {
                 let book = Inner {
                     chapters: vec![ChapterPart {
                         href: "c.xhtml".into(),
-                        xhtml: xhtml.clone(),
+                        xhtml: xhtml.clone().into(),
                         linear: true,
                         ..Default::default()
                     }],
@@ -414,6 +414,7 @@ fn the_image_list_takes_the_img_of_a_picture_with_media() {
             href: "c.xhtml".into(),
             xhtml: "<html><body><picture><source srcset=\"b.svg\" media=\"screen\"/>\
                 <img src=\"a.svg\" alt=\"\"/></picture></body></html>"
+                .to_string()
                 .into(),
             linear: true,
             ..Default::default()
@@ -437,7 +438,7 @@ fn a_custom_property_from_a_style_attribute_is_read_without_a_sheet_that_names_i
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: "<html><body><div style=\"--c: light-dark(red, blue)\"><p>あ</p></div></body></html>"
-                .into(),
+                .to_string().into(),
             linear: true,
             ..Default::default()
         }],

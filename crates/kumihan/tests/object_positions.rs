@@ -63,27 +63,36 @@ fn a_position_on_an_object_answers_as_the_text_position_does() {
         .toc_entry(TocItem::new("二", "c.xhtml#b").with_level(1))
         .build()
         .unwrap();
-    let offset = book.toc()[1].char_offset.unwrap().get();
+    let offset = book
+        .toc_position(&book.toc()[1])
+        .unwrap()
+        .unwrap()
+        .position
+        .char_offset
+        .get();
     let (text, object) = (at(offset), at(offset).with_object(0));
 
-    assert_eq!(contents::toc_entry_index_at(&book, object), Some(1));
-    assert_eq!(contents::toc_entry_index_at(&book, text), Some(1));
-    assert_eq!(
-        contents::toc_entry_at(&book, object).map(|e| &e.label),
-        contents::toc_entry_at(&book, text).map(|e| &e.label)
-    );
-    assert_eq!(contents::toc_path_at(&book, object).len(), 2);
+    let index_at = |at| contents::toc_entry_index_at(&book, at).unwrap();
+    assert_eq!(index_at(object), Some(1));
+    assert_eq!(index_at(text), Some(1));
+    let label_at = |at| {
+        contents::toc_entry_at(&book, at)
+            .unwrap()
+            .map(|e| e.label.clone())
+    };
+    assert_eq!(label_at(object), label_at(text));
+    assert_eq!(contents::toc_path_at(&book, object).unwrap().len(), 2);
     assert_eq!(
         reading::reading_progress(&book, object).unwrap(),
         reading::reading_progress(&book, text).unwrap()
     );
     assert_eq!(
-        reading::bookmark_heading(&book, object),
-        reading::bookmark_heading(&book, text)
+        reading::bookmark_heading(&book, object).unwrap(),
+        reading::bookmark_heading(&book, text).unwrap()
     );
     assert_eq!(
-        media_overlay::overlay_time_for_offset(&book, object),
-        media_overlay::overlay_time_for_offset(&book, text)
+        media_overlay::overlay_time_for_offset(&book, object).unwrap(),
+        media_overlay::overlay_time_for_offset(&book, text).unwrap()
     );
     assert_eq!(
         book.sentence_range_at(object).unwrap(),

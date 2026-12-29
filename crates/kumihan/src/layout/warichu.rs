@@ -351,7 +351,7 @@ mod tests {
         let book = Inner {
             chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
-                xhtml: format!("<html><body><p>{body}</p></body></html>"),
+                xhtml: format!("<html><body><p>{body}</p></body></html>").into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -711,7 +711,7 @@ mod tests {
         let book = Inner {
             chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
-                xhtml: format!("<html><body><p>{body}</p></body></html>"),
+                xhtml: format!("<html><body><p>{body}</p></body></html>").into(),
                 linear: true,
                 ..Default::default()
             }],

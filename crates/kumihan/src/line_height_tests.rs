@@ -214,7 +214,9 @@ fn line_step(css: &str) -> f32 {
     let book = crate::book::BookParts {
         chapters: vec![crate::book::ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: "<html><body><p>あ<br/>い</p></body></html>".to_string(),
+            xhtml: "<html><body><p>あ<br/>い</p></body></html>"
+                .to_string()
+                .into(),
             linear: true,
             ..Default::default()
         }],

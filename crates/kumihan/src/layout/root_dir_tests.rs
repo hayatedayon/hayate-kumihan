@@ -11,7 +11,7 @@ fn the_dir_of_the_root_element_sets_the_direction() {
         let book = Inner {
             chapters: vec![ChapterPart {
                 href: "c.xhtml".into(),
-                xhtml: format!("<html{dir}><body><p>x</p></body></html>"),
+                xhtml: format!("<html{dir}><body><p>x</p></body></html>").into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -54,7 +54,7 @@ fn a_vertical_book_reads_top_to_bottom_whatever_the_root_dir_is() {
                 href: "c.xhtml".into(),
                 xhtml: format!(
                     "<html{dir}><body><p>x<img src='a.png'/></p><img src='a.png'/><p>yz</p></body></html>"
-                ),
+                ).into(),
                 linear: true,
                 ..Default::default()
             }],

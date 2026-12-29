@@ -2376,8 +2376,14 @@ fn the_clips_of_a_media_overlay_are_found_on_a_text_page() {
         .unwrap()
         .expect("the page");
     let chapter = session.book().chapter(0).expect("the chapter");
-    let first = chapter.overlay_position_at(0).expect("the first clip");
-    let second = chapter.overlay_position_at(1_000).expect("the second clip");
+    let first = chapter
+        .overlay_position_at(0)
+        .unwrap()
+        .expect("the first clip");
+    let second = chapter
+        .overlay_position_at(1_000)
+        .unwrap()
+        .expect("the second clip");
     assert!(first.anchored && second.anchored);
     let rects = layout
         .page

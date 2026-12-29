@@ -6,13 +6,14 @@
 #![cfg_attr(not(feature = "epub"), allow(dead_code))]
 
 use crate::chapter_cache::{Admit, ChapterCache};
+use crate::location::AnchoredPosition;
 use crate::WritingMode;
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::display::Size;
+use crate::display::{LinkTarget, Size};
 pub(crate) use crate::error::{Error, Result};
 pub use crate::html::SemanticEntry;
 pub(crate) use crate::html::{chapter_plain_text, try_chapter_plain_text};
@@ -121,7 +122,9 @@ impl NonLinear {
 pub(crate) struct ChapterPart {
     /// 章の文書の、アーカイブの中のパス。
     pub(crate) href: String,
-    pub(crate) xhtml: String,
+    /// 章の XHTML。[`Chapter::xhtml`] と CFI の対応は、これを分け合う。`Arc<str>` にしないのは、
+    /// 作る時に本文を写すぶん、開く時の確保の山が章 1 つ分増えるため。
+    pub(crate) xhtml: Arc<String>,
     /// spine の `linear`。
     pub(crate) linear: bool,
     /// 項目の無い `itemref` を除いた spine の中の番号（0 から）。CFI の spine の段はこれから作る。
@@ -205,13 +208,15 @@ impl Inner {
         self.chapter_cache.release();
         self.sheets.release();
         self.paper_sheets.release();
+        self.anchors.release();
     }
 }
 
 impl Book {
     /// Give back what the book remembers to make later work faster: the text of
     /// chapters that was read for searching and for locations, the maps behind
-    /// EPUB CFIs and the parsed style sheets. They are made again when needed,
+    /// EPUB CFIs, the places of the `id`s that links name and the parsed style
+    /// sheets. They are made again when needed,
     /// and results do not change. The chapters, style sheets, images and fonts of
     /// the book stay, so the book is as usable as before.
     ///
@@ -338,6 +343,8 @@ pub struct Inner {
     /// 初めて呼ばれたときに 1 回だけ作る。作った後に目次や章を書き換えると（テストだけができる）、
     /// 古いままになる。
     pub(crate) title_entries: std::sync::OnceLock<Box<[u32]>>,
+    /// 章ごとの `id` の位置の覚え。
+    pub(crate) anchors: Arc<crate::anchor_table::AnchorTable>,
 }
 
 // クレートの中は欄を `book.欄` で読む。
@@ -353,7 +360,11 @@ impl std::ops::Deref for Book {
 #[cfg(test)]
 impl std::ops::DerefMut for Book {
     fn deref_mut(&mut self) -> &mut Inner {
-        Arc::make_mut(&mut self.inner)
+        let inner = Arc::make_mut(&mut self.inner);
+        // 書き換える前に覚えた章の読みを残さない。
+        inner.chapter_cache = ChapterCache::default();
+        inner.anchors = Default::default();
+        inner
     }
 }
 
@@ -509,6 +520,7 @@ impl BookParts {
             sheets: Default::default(),
             chapter_cache: ChapterCache::default(),
             title_entries: Default::default(),
+            anchors: Default::default(),
             sheet_totals,
             paper_sheets: Default::default(),
             font_orders,
@@ -1290,8 +1302,6 @@ pub struct GuideEntry {
     pub fragment: Option<String>,
     /// Chapter of the target, when it could be resolved.
     pub chapter_index: Option<usize>,
-    /// Character offset of the target in the chapter's plain text, when it could be resolved.
-    pub char_offset: Option<CharOffset>,
 }
 
 /// Rendition properties from OPF metadata / spine itemrefs.
@@ -1334,9 +1344,6 @@ pub struct MediaOverlay {
 pub struct OverlayClip {
     /// Fragment id in the content document.
     pub fragment: Option<String>,
-    /// Char offset of the fragment anchor in the chapter plain
-    /// text, when resolvable.
-    pub char_offset: Option<CharOffset>,
     /// Archive path of the audio resource.
     pub audio_href: String,
     /// Start of the audio clip, in milliseconds.
@@ -1736,6 +1743,159 @@ impl Book {
     /// spread pairing and progress bars.
     pub fn page_progression(&self) -> PageProgressionDirection {
         self.page_progression
+    }
+
+    /// The place that a chapter path and the `id` of an element in that
+    /// chapter name, such as [`GuideEntry::href`] with
+    /// [`GuideEntry::fragment`].
+    ///
+    /// `None` when `href` names no chapter. Without a `fragment`, the place is
+    /// the start of the chapter and nothing is read. It is the start of the
+    /// chapter too when the chapter has no element with that `id`, or is broken.
+    ///
+    /// Only the named chapter is read, once for each book.
+    ///
+    /// # Errors
+    ///
+    /// When reading the chapter fails in a way that may succeed if tried again
+    /// ([`ErrorKind::Io`]). [`Error::chapter_index`] gives the chapter.
+    pub fn position_for_href(
+        &self,
+        href: &str,
+        fragment: Option<&str>,
+    ) -> crate::Result<Option<AnchoredPosition>> {
+        guard(|| {
+            let Some(chapter) = self.anchors.chapter(self, href) else {
+                return Ok(None);
+            };
+            self.place(chapter, fragment).map(Some)
+        })
+    }
+
+    /// Where an entry of the contents, the landmarks or the page list leads.
+    ///
+    /// `None` when the entry names no chapter. The start of the chapter stands
+    /// in as in [`Book::position_for_href`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Book::position_for_href`].
+    pub fn toc_position(&self, entry: &TocEntry) -> crate::Result<Option<AnchoredPosition>> {
+        let Some(chapter) = entry.chapter_index.filter(|&c| c < self.chapters.len()) else {
+            return Ok(None);
+        };
+        match entry.at {
+            Some(at) => Ok(Some(AnchoredPosition {
+                position: BookPosition::new(chapter, at),
+                anchored: true,
+            })),
+            None => guard(|| self.place(chapter, entry.fragment.as_deref()).map(Some)),
+        }
+    }
+
+    /// Where a link of a laid out page leads inside the book.
+    ///
+    /// `None` for an external link. The start of the chapter stands in as in
+    /// [`Book::position_for_href`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Book::position_for_href`].
+    pub fn link_position(&self, target: &LinkTarget) -> crate::Result<Option<AnchoredPosition>> {
+        match target {
+            LinkTarget::Internal {
+                href,
+                chapter_index,
+            } if *chapter_index < self.chapters.len() => {
+                let fragment = href.split_once('#').map(|(_, fragment)| fragment);
+                guard(|| self.place(*chapter_index, fragment).map(Some))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// What to do when a link is followed: show a note, jump to a place or
+    /// leave the book.
+    ///
+    /// Only a link with a `#` part is told apart as a note; a link to a whole
+    /// chapter jumps. The notes are those that
+    /// [`footnote_for_href`](crate::notes::footnote_for_href) finds. The first
+    /// such call reads every chapter and the book keeps the list of notes until
+    /// [`Book::release_memory`]; later calls read only the chapter the link
+    /// leads to. When the notes cannot be looked for because a chapter is
+    /// broken, the link jumps.
+    ///
+    /// # Errors
+    ///
+    /// When a chapter it needs fails in a way that may succeed if tried again
+    /// ([`ErrorKind::Io`]), or the call is cancelled.
+    pub fn link_action<'a>(&self, target: &'a LinkTarget) -> crate::Result<LinkAction<'a>> {
+        let href = match target {
+            LinkTarget::External { href } => return Ok(LinkAction::External(href)),
+            LinkTarget::Internal { href, .. } => href,
+        };
+        if href.contains('#') {
+            match crate::notes::note_for_link(self, href) {
+                Ok(Some(note)) => return Ok(LinkAction::Note(Box::new(note))),
+                Err(error) if is_retryable_read(&error) || error.kind() == ErrorKind::Cancelled => {
+                    return Err(error)
+                }
+                // 注を調べられない本でも、行き先へは進める。
+                Ok(None) | Err(_) => {}
+            }
+        }
+        Ok(self
+            .link_position(target)?
+            .map_or(LinkAction::Unknown, LinkAction::Jump))
+    }
+
+    fn place(&self, chapter: usize, fragment: Option<&str>) -> crate::Result<AnchoredPosition> {
+        // 空の `#` は、章の初めを指す。
+        let found = match fragment.filter(|fragment| !fragment.is_empty()) {
+            Some(fragment) => self.anchor_offset(chapter, fragment)?,
+            None => Some(CharOffset::new(0)),
+        };
+        Ok(AnchoredPosition {
+            position: BookPosition::new(chapter, found.unwrap_or(CharOffset::new(0))),
+            anchored: found.is_some(),
+        })
+    }
+
+    /// 章 `chapter` の `id` が指す字の位置。壊れた章と、無い `id` は `None`。
+    pub(crate) fn anchor_offset(
+        &self,
+        chapter: usize,
+        fragment: &str,
+    ) -> crate::Result<Option<CharOffset>> {
+        let anchors = self.readable_anchors(chapter)?;
+        Ok(anchors.and_then(|anchors| anchors.get(fragment).copied().map(CharOffset::new)))
+    }
+
+    /// 章 `chapter` の `id` の表。壊れた章は `None`。読み直せる失敗と取り消しは `Err`。
+    pub(crate) fn readable_anchors(
+        &self,
+        chapter: usize,
+    ) -> crate::Result<Option<crate::anchor_table::Anchors>> {
+        match self.chapter_anchors(chapter) {
+            Ok(anchors) => Ok(Some(anchors)),
+            Err(error) if is_retryable_read(&error) || error.kind() == ErrorKind::Cancelled => {
+                Err(error)
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// 章の `id` の表。章の番号は本の中の物を渡す。
+    pub(crate) fn chapter_anchors(
+        &self,
+        chapter: usize,
+    ) -> crate::Result<crate::anchor_table::Anchors> {
+        self.anchors.anchors(chapter, || {
+            let chapter = self
+                .chapter(chapter)
+                .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "chapter index out of range"))?;
+            Ok((chapter.xhtml_str()?, chapter.href()))
+        })
     }
 
     /// Table of contents from the EPUB 3 nav document, falling back to
@@ -2291,14 +2451,17 @@ impl<'a> Chapter<'a> {
         Some(entry.label.as_str())
     }
 
-    /// The XHTML text of the chapter, as a copy that does not borrow the
-    /// book. Each call makes its own copy.
+    /// The XHTML text of the chapter, shared with the book: the result does
+    /// not borrow the book, and calls do not copy the text.
     ///
     /// # Errors
     ///
     /// When the chapter cannot be read.
-    pub fn xhtml(self) -> Result<Arc<str>> {
-        crate::book::guard(|| Ok(Arc::from(self.xhtml_str()?)))
+    pub fn xhtml(self) -> Result<Arc<String>> {
+        crate::book::guard(|| {
+            self.xhtml_str()?;
+            Ok(Arc::clone(&self.part().xhtml))
+        })
     }
 
     /// The plain text of the chapter, for search and position anchoring.
@@ -2556,9 +2719,8 @@ pub struct TocEntry {
     pub level: usize,
     /// Index into [`Book::chapters`] when the target is a spine chapter.
     pub chapter_index: Option<usize>,
-    /// Character offset of the fragment anchor inside the chapter's
-    /// plain text (see [`Chapter::plain_text`]), when resolvable.
-    pub char_offset: Option<CharOffset>,
+    /// [`TocItem::at`] で指した字の位置。あれば `fragment` より先。
+    pub(crate) at: Option<CharOffset>,
     /// `epub:type` on the nav link, when declared (landmarks
     /// carry values like `bodymatter`, `toc`, `cover`).
     pub epub_type: Option<String>,
@@ -2875,14 +3037,11 @@ pub(crate) fn attrs<const N: usize>(
 /// entry before its target is resolved.
 pub(crate) type RawTocEntry = (String, String, usize, Option<String>);
 
-/// Resolve raw entries against the chapters' archive paths. `anchor_offset`
-/// gives the character offset of a fragment inside a chapter (by chapter
-/// index); the opening that does not read chapter text returns `None`.
+/// Resolve raw entries against the chapters' archive paths.
 pub(crate) fn resolve_toc(
     mut raw: Vec<RawTocEntry>,
     base_path: &str,
     chapter_hrefs: &[&str],
-    anchor_offset: &mut dyn FnMut(usize, &str) -> Option<usize>,
 ) -> Vec<TocEntry> {
     raw.truncate(MAX_TOC_ENTRIES);
     // 項目ごとに章の列を探すと、章の多い本で「項目 × 章」になる。同じ名前の章は先の物を指す。
@@ -2909,18 +3068,13 @@ pub(crate) fn resolve_toc(
                 None => resolve(base_path, path_part),
             };
             let chapter_index = chapter_indices.get(resolved.as_str()).copied();
-            let char_offset = match (chapter_index, &fragment) {
-                (Some(ci), Some(frag)) => anchor_offset(ci, frag),
-                (Some(_), None) => Some(0),
-                _ => None,
-            };
             TocEntry {
                 label,
                 href: resolved,
                 fragment,
                 level,
                 chapter_index,
-                char_offset: char_offset.map(crate::location::CharOffset::new),
+                at: None,
                 epub_type,
             }
         })
@@ -2929,7 +3083,21 @@ pub(crate) fn resolve_toc(
 
 /// Table-of-contents entries for a converter that builds its own
 /// chapters (Aozora text): raw (label, `href#fragment`, depth, type)
-/// tuples resolved against `chapters` with fragment char offsets.
+/// tuples resolved against `chapters`.
+/// What following a link does. See [`Book::link_action`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum LinkAction<'a> {
+    /// The link leads to a note, to be shown where the reader is.
+    Note(Box<crate::notes::Footnote>),
+    /// The link leads to another place in the book.
+    Jump(AnchoredPosition),
+    /// The link leads out of the book.
+    External(&'a str),
+    /// The link leads nowhere in the book.
+    Unknown,
+}
+
 pub(crate) fn resolve_toc_entries(
     raw: Vec<(String, String, usize, Option<String>)>,
     chapters: &[ChapterPart],
@@ -2937,34 +3105,14 @@ pub(crate) fn resolve_toc_entries(
     resolve_entries(raw, "", chapters)
 }
 
-/// Resolve raw (label, href, level) entries against chapters,
-/// computing fragment char offsets.
+/// Resolve raw (label, href, level) entries against chapters.
 pub(crate) fn resolve_entries(
     raw: Vec<RawTocEntry>,
     base_path: &str,
     chapters: &[ChapterPart],
 ) -> Vec<TocEntry> {
     let hrefs: Vec<&str> = chapters.iter().map(|c| c.href.as_str()).collect();
-    resolve_toc(raw, base_path, &hrefs, &mut anchor_offsets(chapters))
-}
-
-/// 章の番号とアンカーの名前から、章の中の文字位置を返す。
-pub(crate) fn anchor_offsets(
-    chapters: &[ChapterPart],
-) -> impl FnMut(usize, &str) -> Option<usize> + '_ {
-    // Anchor offsets per chapter, computed lazily only for chapters the
-    // entries actually point into with a fragment.
-    let mut anchors_cache: HashMap<usize, HashMap<String, usize>> = HashMap::new();
-    move |ci, frag| {
-        anchors_cache
-            .entry(ci)
-            .or_insert_with(|| {
-                // 行き先に要るのは id の文字位置だけなので、本文や意味情報を作らない軽い解析を使う。
-                crate::html::parse_chapter_anchors(&chapters[ci].xhtml, &chapters[ci].href)
-            })
-            .get(frag)
-            .copied()
-    }
+    resolve_toc(raw, base_path, &hrefs)
 }
 
 #[cfg(test)]
@@ -3040,7 +3188,7 @@ mod toc_resolution_tests {
         let raw = ["b.xhtml", "a.xhtml", "none.xhtml"]
             .map(|href| (String::new(), href.to_string(), 0, None));
         let hrefs = ["a.xhtml", "b.xhtml", "a.xhtml", "b.xhtml"];
-        let entries = super::resolve_toc(raw.to_vec(), "", &hrefs, &mut |_, _| None);
+        let entries = super::resolve_toc(raw.to_vec(), "", &hrefs);
         let found: Vec<_> = entries.iter().map(|e| e.chapter_index).collect();
         assert_eq!(found, [Some(1), Some(0), None]);
     }
@@ -3063,7 +3211,7 @@ mod toc_resolution_tests {
         let raw = cases
             .map(|(href, _, _)| (String::new(), href.to_string(), 0, None))
             .to_vec();
-        let entries = super::resolve_toc(raw, "OEBPS/nav.xhtml", &[], &mut |_, _| None);
+        let entries = super::resolve_toc(raw, "OEBPS/nav.xhtml", &[]);
         for (entry, (href, path, fragment)) in entries.iter().zip(cases) {
             assert_eq!(entry.href, path, "{href}");
             assert_eq!(entry.fragment.as_deref(), fragment, "{href}");

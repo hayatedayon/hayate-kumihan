@@ -499,7 +499,7 @@ fn heading_toc_keeps_its_offsets() {
     let got: Vec<(&str, usize, Option<usize>)> = book
         .toc
         .iter()
-        .map(|e| (e.label.as_str(), e.level, e.char_offset.map(|o| o.get())))
+        .map(|e| (e.label.as_str(), e.level, e.at.map(|o| o.get())))
         .collect();
     // ルビの読みは項目名にも本文にも入らない。
     assert_eq!(
@@ -525,8 +525,8 @@ fn html_book_title_style_toc() {
     assert!(book.css.contains("color:red"));
     assert_eq!(book.toc.len(), 2);
     assert_eq!(book.toc[0].label, "第一章");
-    assert_eq!(book.toc[0].char_offset, Some(CharOffset::new(0)));
-    assert!(book.toc[1].char_offset.unwrap() > CharOffset::new(0));
+    assert_eq!(book.toc[0].at, Some(CharOffset::new(0)));
+    assert!(book.toc[1].at.unwrap() > CharOffset::new(0));
 }
 
 #[cfg(feature = "markup")]
@@ -598,7 +598,7 @@ fn pml_rule_commands_are_rules_that_add_no_characters() {
         let book = BookParts {
             chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
-                xhtml: format!("<html><body>{html}</body></html>"),
+                xhtml: format!("<html><body>{html}</body></html>").into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -1260,7 +1260,7 @@ fn utf8_text_is_not_mistaken_for_another_encoding() {
     for (format, _) in text_formats() {
         let text = a_text_book(format, body);
         let book = crate::open_bytes(text.as_bytes(), format).unwrap();
-        let all: String = book.chapters.iter().map(|c| &*c.xhtml).collect();
+        let all: String = book.chapters.iter().map(|c| c.xhtml.as_str()).collect();
         assert!(all.contains(body), "{format:?}: {all}");
     }
 }
@@ -1534,7 +1534,7 @@ fn headings_are_read_like_the_text() {
         let toc: Vec<_> = book
             .toc
             .iter()
-            .map(|e| (e.level, e.label.as_str(), e.char_offset.map(|o| o.get())))
+            .map(|e| (e.level, e.label.as_str(), e.at.map(|o| o.get())))
             .collect();
         assert_eq!(toc, expected, "{body}");
     }
@@ -1547,7 +1547,7 @@ fn an_unclosed_heading_is_cut() {
     let book = parse_html_book(&html, "hint").unwrap();
     assert_eq!(book.toc.len(), 1);
     assert_eq!(book.toc[0].label.chars().count(), 1_000);
-    assert_eq!(book.toc[0].char_offset.map(|o| o.get()), Some(0));
+    assert_eq!(book.toc[0].at.map(|o| o.get()), Some(0));
 }
 
 /// 読まない所（`template`）の中の `body` は本文にせず、閉じタグを省いた `body` は終わりまで読む。

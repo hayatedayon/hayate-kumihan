@@ -5,9 +5,8 @@
 //! into a display list, so fixed-layout books reach the renderer through the
 //! same [`Page`] shape as reflowable ones.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use crate::anchor_table::AnchorTable;
 use crate::book::ReadNotes;
 use crate::book::{Book, FixedLayoutPage, PageProgressionDirection, PageSpreadSide};
 use crate::contents::effective_page_progression;
@@ -490,17 +489,14 @@ pub struct FixedPageLayout {
 /// rectangle around its shapes. Text inside a link does not extend
 /// the rectangle.
 ///
-/// A link to a `#fragment` of a chapter needs that chapter's text to
-/// find the place, so each call parses every chapter its links name.
-/// An app that shows pages repeatedly should use
-/// [`BookSession::fixed_layout_spread_page_typeset`](crate::BookSession::fixed_layout_spread_page_typeset),
-/// which keeps what it has parsed for the life of the session.
-/// Decoding happens on every call, so hosts should cache the
-/// returned page rather than rebuilding it per frame.
+/// A link inside the book names a chapter; ask
+/// [`Book::link_position`] for the place it leads to. Decoding happens on
+/// every call, so hosts should cache the returned page rather than
+/// rebuilding it per frame.
 ///
 /// # Errors
 ///
-/// When reading a page image or a chapter fails in a way that
+/// When reading a page image or the style of one fails in a way that
 /// may succeed if tried again ([`ErrorKind::Io`](crate::ErrorKind::Io)).
 /// Nothing is remembered from such a call.
 pub fn fixed_layout_spread_page(
@@ -509,24 +505,18 @@ pub fn fixed_layout_spread_page(
     viewport_width: f32,
     viewport_height: f32,
 ) -> Result<FixedPageLayout> {
-    crate::book::guard(|| {
-        // セッションが無いので、リンクの行き先の章の表は、この呼び出しの間だけ持つ。
-        let table = AnchorTable::default();
-        let size = (viewport_width, viewport_height);
-        bare_spread_page(book, spread, size, &mut LinkIds::new(&table))
-    })
+    crate::book::guard(|| bare_spread_page(book, spread, (viewport_width, viewport_height)))
 }
 
-/// [`fixed_layout_spread_page`] の本体。`ids` は、呼び出し 1 回の間の章の `id` の控え。
+/// [`fixed_layout_spread_page`] の本体。
 fn bare_spread_page(
     book: &Book,
     spread: &FixedSpread,
     (width, height): (f32, f32),
-    ids: &mut LinkIds<'_>,
 ) -> Result<FixedPageLayout> {
     crate::book::guard(|| {
         let scheme = crate::ColorScheme::Light;
-        let (page, reads) = spread_page(book, spread, (width, height), false, scheme, ids)?;
+        let (page, reads) = spread_page(book, spread, (width, height), false, scheme)?;
         let warnings = sheet_warnings(page.chapter_index, reads)?;
         Ok(FixedPageLayout { page, warnings })
     })
@@ -539,7 +529,6 @@ pub(crate) fn spread_page(
     (viewport_width, viewport_height): (f32, f32),
     typeset_text: bool,
     scheme: crate::ColorScheme,
-    ids: &mut LinkIds<'_>,
 ) -> Result<(Page, ReadNotes)> {
     crate::book::guard(|| {
         let mut reads = ReadNotes::default();
@@ -625,7 +614,7 @@ pub(crate) fn spread_page(
                 let (right, bottom) = (rect.x + right * rect.width, rect.y + bottom * rect.height);
                 links.push(LinkArea {
                     rect: Rect::new(x, y, right - x, bottom - y),
-                    target: ids.target(book, link.href, &mut reads),
+                    target: link_target(book, link.href),
                     glyphs: 0..0,
                     z_index: order as i32,
                 });
@@ -886,8 +875,7 @@ fn image_style(
 /// [`fixed_layout_spreads`] and [`fixed_layout_spread_page`],
 /// which keeps only the spreads the caller holds.
 ///
-/// One call parses each chapter that the links name once. See
-/// [`fixed_layout_spread_page`] for what a repeated call costs.
+/// Links are as in [`fixed_layout_spread_page`].
 pub fn fixed_layout_spread_pages(
     book: &Book,
     viewport_width: f32,
@@ -898,11 +886,9 @@ pub fn fixed_layout_spread_pages(
         let spreads = fixed_layout_spreads(book, viewport_width, viewport_height, cover_alone);
         let mut pages = Vec::with_capacity(spreads.len());
         let mut copied = 0usize;
-        let table = AnchorTable::default();
-        let mut ids = LinkIds::new(&table);
         for spread in &spreads {
             let size = (viewport_width, viewport_height);
-            let sheet = bare_spread_page(book, spread, size, &mut ids)?;
+            let sheet = bare_spread_page(book, spread, size)?;
             // 同じ見開きの中の同じ画像は 1 つの写しを分け合う。
             let mut seen = Vec::new();
             for item in &sheet.page.items {
@@ -932,9 +918,7 @@ pub fn fixed_layout_spread_pages(
 /// display-list [`Page`]. `None` when `page_index` is out of
 /// range or the viewport is not positive.
 ///
-/// Like [`fixed_layout_spread_page`], each call parses every chapter that a
-/// link with a `#fragment` names. An app that shows pages repeatedly should use
-/// [`BookSession::fixed_layout_single_page_typeset`](crate::BookSession::fixed_layout_single_page_typeset).
+/// Links are as in [`fixed_layout_spread_page`].
 ///
 /// # Errors
 ///
@@ -1066,57 +1050,15 @@ fn page_picture(
     picture
 }
 
-/// リンクの行き先を解くための、章の `id` の控え。1 回の呼び出しの中で、章は 1 度だけ読む。
-pub(crate) struct LinkIds<'a> {
-    table: &'a AnchorTable,
-    /// 読めなかった章。表は残さないので、同じ呼び出しで読み直さないように控える。
-    unread: HashSet<usize>,
-}
-
-impl<'a> LinkIds<'a> {
-    pub(crate) fn new(table: &'a AnchorTable) -> Self {
-        Self {
-            table,
-            unread: HashSet::new(),
-        }
-    }
-
-    /// 解いたリンク先を、本の中なら章と字の位置にする。
-    fn target(&mut self, book: &Book, href: String, reads: &mut ReadNotes) -> LinkTarget {
-        let (path, fragment) = match href.split_once('#') {
-            Some((path, fragment)) => (path, Some(fragment)),
-            None => (href.as_str(), None),
-        };
-        let Some(index) = self.table.chapter(book, path) else {
-            return LinkTarget::External { href: href.into() };
-        };
-        let char_offset = match fragment {
-            None => Some(0),
-            // この呼び出しで読めなかった章は読み直さず、このページの知らせにも入れる。
-            Some(_) if self.unread.contains(&index) => {
-                reads.broken = true;
-                None
-            }
-            // 取り消した組版の結果は捨てられるので、章は読まない。
-            Some(_) if crate::cancel::is_cancelled() => None,
-            Some(fragment) => {
-                let ids = self.table.anchors(index, || {
-                    #[cfg(test)]
-                    LINK_CHAPTER_READS.with(|count| count.set(count.get() + 1));
-                    let chapter = book.chapter(index)?;
-                    Some((reads.take(chapter.xhtml_str().map(Some))?, chapter.href()))
-                });
-                if ids.is_none() {
-                    self.unread.insert(index);
-                }
-                ids.and_then(|ids| ids.get(fragment).copied())
-            }
-        };
-        LinkTarget::Internal {
-            chapter_index: index,
-            char_offset: char_offset.map(CharOffset::new),
+/// 解いたリンク先を、本の中なら章にする。`#` の先の位置は、辿る時に引く。
+fn link_target(book: &Book, href: String) -> LinkTarget {
+    let path = href.split_once('#').map_or(href.as_str(), |(path, _)| path);
+    match book.anchors.chapter(book, path) {
+        Some(chapter_index) => LinkTarget::Internal {
+            chapter_index,
             href: href.into(),
-        }
+        },
+        None => LinkTarget::External { href: href.into() },
     }
 }
 
@@ -1124,7 +1066,6 @@ impl<'a> LinkIds<'a> {
 thread_local! {
     static STRETCH_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static STYLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static LINK_CHAPTER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1136,7 +1077,7 @@ mod tests {
     fn chapter(href: &str, body: &str) -> ChapterPart {
         ChapterPart {
             href: href.to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             spine_index: 0,
             idref: None,
@@ -1226,92 +1167,15 @@ mod tests {
         book.into_book()
     }
 
-    /// 違う章へのリンクが並ぶ絵のページを何度出しても、章の解析は章ごとに 1 度で済む。
+    /// 絵のページを出すときはリンク先の章を読まない。位置は辿る時に引き、章の解析は 1 度で済む。
     #[test]
-    fn the_anchors_of_a_linked_chapter_are_read_once_in_a_session() {
-        let linked = |to: &str| format!("<a href=\"{to}\"><img src=\"img/p0.png\"/></a>");
-        let mut book = BookParts {
-            chapters: vec![
-                chapter("p0.xhtml", &linked("c1.xhtml#a")),
-                chapter("p1.xhtml", &linked("c1.xhtml#a")),
-                chapter("c1.xhtml", "<p>あ<b id=\"a\">い</b></p>"),
-            ],
-            fixed_layout: true,
-            fixed_layout_pages: (0..2)
-                .map(|i| fixed_page(i, Some(i), Some(("img/p0.png", 100, 140))))
-                .collect(),
-            ..BookParts::default()
-        };
-        book.insert_image("img/p0.png".to_string(), png_bytes(10, 14, [0, 0, 0, 255]));
-        let engine = crate::Engine::builder().system_fonts(false).build();
-        let mut session = engine.session(book.into_book()).unwrap();
-        for page in [0, 1, 0] {
-            let layout = session
-                .fixed_layout_page_typeset(page, &crate::LayoutSettings::default())
-                .unwrap()
-                .expect("the page");
-            let offsets: Vec<_> = layout
-                .page
-                .links()
-                .iter()
-                .map(|link| match link.target() {
-                    LinkTarget::Internal { char_offset, .. } => *char_offset,
-                    LinkTarget::External { .. } => None,
-                })
-                .collect();
-            assert_eq!(offsets, [Some(CharOffset::new(1))]);
-        }
-        assert_eq!(session.anchor_parses(), 1);
-    }
-
-    /// 全部の見開きを作る 1 回の呼び出しでは、読めない章も、`id` の無い章も 1 度だけ読む。
-    #[test]
-    fn a_call_reads_a_linked_chapter_once_even_when_it_gives_no_id() {
-        let fault = crate::book::read_fault::arm(
-            "fault-linked.xhtml",
-            crate::book::read_fault::Part::Xhtml,
-            crate::ErrorKind::Corrupt,
-        );
-        for target in ["fault-linked.xhtml#a", "c1.xhtml#a"] {
-            let linked = format!("<a href=\"{target}\"><img src=\"img/p0.png\"/></a>");
-            let mut book = BookParts {
-                chapters: vec![
-                    chapter("p0.xhtml", &linked),
-                    chapter("p1.xhtml", &linked),
-                    chapter("fault-linked.xhtml", "<p>読めない</p>"),
-                    chapter("c1.xhtml", "<p>id が無い</p>"),
-                ],
-                fixed_layout: true,
-                fixed_layout_pages: (0..2)
-                    .map(|i| fixed_page(i, Some(i), Some(("img/p0.png", 100, 140))))
-                    .collect(),
-                ..BookParts::default()
-            };
-            book.insert_image("img/p0.png".to_string(), png_bytes(10, 14, [0, 0, 0, 255]));
-            LINK_CHAPTER_READS.with(|count| count.set(0));
-            let pages = fixed_layout_spread_pages(&book.into_book(), 100.0, 140.0, false).unwrap();
-            let links: usize = pages.iter().map(|page| page.page.links.len()).sum();
-            assert_eq!(links, 2, "{target}");
-            // 読めない章へのリンクがある見開きは、2 つとも知らせる。
-            let warned = usize::from(target.starts_with("fault-"));
-            assert!(
-                pages.iter().all(|sheet| sheet.warnings.len() == warned),
-                "{target}"
-            );
-            assert_eq!(LINK_CHAPTER_READS.with(std::cell::Cell::get), 1, "{target}");
-        }
-        drop(fault);
-    }
-
-    /// 読み直せば読める失敗は呼び出しの失敗にし、その回の答えは覚えない。
-    #[test]
-    fn a_linked_chapter_that_may_be_read_again_fails_the_call() {
+    fn a_page_leaves_the_linked_chapter_to_be_read_when_the_link_is_followed() {
         use crate::book::read_fault::{arm, Part};
-        let linked = "<a href=\"fault-retry.xhtml#a\"><img src=\"img/p0.png\"/></a>";
+        let linked = "<a href=\"fault-later.xhtml#a\"><img src=\"img/p0.png\"/></a>";
         let mut book = BookParts {
             chapters: vec![
                 chapter("p0.xhtml", linked),
-                chapter("fault-retry.xhtml", "<p>あ<b id=\"a\">い</b></p>"),
+                chapter("fault-later.xhtml", "<p>あ<b id=\"a\">い</b></p>"),
             ],
             fixed_layout: true,
             fixed_layout_pages: vec![fixed_page(0, Some(0), Some(("img/p0.png", 100, 140)))],
@@ -1320,22 +1184,27 @@ mod tests {
         book.insert_image("img/p0.png".to_string(), png_bytes(10, 14, [0, 0, 0, 255]));
         let engine = crate::Engine::builder().system_fonts(false).build();
         let mut session = engine.session(book.into_book()).unwrap();
-        let settings = crate::LayoutSettings::default();
-        let fault = arm("fault-retry.xhtml", Part::Xhtml, crate::ErrorKind::Io);
-        let failed = session.fixed_layout_page_typeset(0, &settings);
-        assert_eq!(failed.unwrap_err().kind(), crate::ErrorKind::Io);
-        let failed = fixed_layout_single_page(session.book(), 0, 100.0, 140.0);
-        assert_eq!(failed.unwrap_err().kind(), crate::ErrorKind::Io);
-        drop(fault);
+        let fault = arm("fault-later.xhtml", Part::Xhtml, crate::ErrorKind::Io);
         let layout = session
-            .fixed_layout_page_typeset(0, &settings)
+            .fixed_layout_page_typeset(0, &crate::LayoutSettings::default())
             .unwrap()
             .expect("the page");
         assert!(layout.warnings.is_empty());
-        assert!(matches!(
-            layout.page.links()[0].target(),
-            LinkTarget::Internal { char_offset: Some(offset), .. } if *offset == CharOffset::new(1)
-        ));
+        let single = fixed_layout_single_page(session.book(), 0, 100.0, 140.0)
+            .unwrap()
+            .expect("the page");
+        assert!(single.warnings.is_empty());
+        assert_eq!(session.anchor_parses(), 0);
+        let target = layout.page.links()[0].target();
+        let failed = session.book().link_position(target);
+        assert_eq!(failed.unwrap_err().kind(), crate::ErrorKind::Io);
+        drop(fault);
+        for _ in 0..2 {
+            let at = session.book().link_position(target).unwrap().unwrap();
+            let at = at.position;
+            assert_eq!((at.chapter_index, at.char_offset), (1, CharOffset::new(1)));
+        }
+        assert_eq!(session.anchor_parses(), 1);
     }
 
     /// SVG のページ画像では、リンクの矩形は、描いた絵の中で図形の色がある所と重なる。

@@ -85,16 +85,22 @@ pub struct BookInfo {
 /// The contents of a book: what [`open_info`] gives besides the facts when
 /// [`OpenOptions::with_navigation`] asks for it.
 ///
-/// It is what the opened book says, except for some `char_offset`s:
+/// It is what the opened book says, with one difference. To find the position an
+/// entry leads to, open the book and ask
+/// [`Book::toc_position`](crate::Book::toc_position) about the entry of the
+/// opened book's [`toc`](crate::Book::toc): the opened book of a KF8 file (most
+/// AZW3 books) also looks each label up in the text of its chapter, and the
+/// entries read in part do not carry what that found, so they lead to the start
+/// of the chapter.
 ///
-/// | Format | Read for the contents | `char_offset` |
-/// |---|---|---|
-/// | EPUB | the navigation document or NCX | `None` for an entry that names a fragment: open the book to find the position |
-/// | Comic zip | nothing | (a comic has no contents) |
-/// | PDF | the page tree and the outline, not the content of any page | as opened |
-/// | KF8 (most AZW3 books) | the indexes of the contents and of the chapters, not the text | `None`: open the book to find the position |
-/// | KFX | the reading order, the sections, the storylines and the contents, not the text | as opened |
-/// | MOBI6 and every other format | the whole book | as opened |
+/// | Format | Read for the contents |
+/// |---|---|
+/// | EPUB | the navigation document or NCX |
+/// | Comic zip | nothing (a comic has no contents) |
+/// | PDF | the page tree and the outline, not the content of any page |
+/// | KF8 | the indexes of the contents and of the chapters, not the text |
+/// | KFX | the reading order, the sections, the storylines and the contents, not the text |
+/// | MOBI6 and every other format | the whole book |
 ///
 /// The chapters of a MOBI6 book end at marks in its text, so it is read whole,
 /// as is a PDF, a KF8 book or a KFX book that cannot be read in part: parts it

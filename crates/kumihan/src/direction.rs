@@ -208,7 +208,7 @@ mod tests {
         use crate::book::{BookParts, ChapterPart};
         let chapter = |class: &str, linear: bool| ChapterPart {
             href: format!("{class}.xhtml"),
-            xhtml: format!(r#"<html><body class="{class}">a</body></html>"#),
+            xhtml: format!(r#"<html><body class="{class}">a</body></html>"#).into(),
             linear,
             ..Default::default()
         };

@@ -7,7 +7,7 @@ fn lay_out(css: &str, body: &str, settings: LayoutSettings) -> Vec<Page> {
     let book = crate::book::BookParts {
         chapters: vec![crate::book::ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -559,7 +559,7 @@ fn lay_out_images(css: &str, body: &str, settings: LayoutSettings) -> Vec<Page> 
     let mut book = crate::book::BookParts {
         chapters: vec![crate::book::ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -1091,7 +1091,8 @@ fn the_reading_tree_keeps_a_tall_image_between_its_letters() {
         chapters: vec![crate::book::ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: r#"<html><body><p>まえ<img src="a.png" alt="写真"/>あと</p></body></html>"#
-                .to_string(),
+                .to_string()
+                .into(),
             linear: true,
             ..Default::default()
         }],

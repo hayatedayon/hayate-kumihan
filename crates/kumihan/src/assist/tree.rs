@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use super::{break_offsets, ruby_reading_of};
-use crate::anchor_table::{AnchorTable, Anchors};
+use crate::anchor_table::Anchors;
 use crate::book::{is_retryable_read, Book};
 use crate::css::own_lang_attr;
 use crate::html::{
@@ -1478,8 +1478,6 @@ struct Builder<'b> {
     options: A11yOptions,
     /// 今のブロックの中身が `content` の指定で置き換わるか。
     replaced: bool,
-    /// リンクの行き先を引くセッションの表。本だけで作る木には無く、章の名前は本から引く。
-    links: Option<&'b AnchorTable>,
     /// この木で引いた章の錨。表の鎖を毎回取らない。
     anchors: HashMap<usize, Option<Anchors>>,
     /// 行き先の章の読みの失敗のうち、やり直せば読めるかもしれない最初の物。木は作らずに返す。
@@ -1598,11 +1596,7 @@ impl Builder<'_> {
         let chapter = if path == self.href {
             self.tree.chapter_index
         } else {
-            match self.links {
-                Some(links) => links.chapter(self.book, path)?,
-                None => (0..self.book.chapter_len())
-                    .find(|&i| self.book.chapter(i).is_some_and(|c| c.href() == path))?,
-            }
+            self.book.anchors.chapter(self.book, path)?
         };
         let offset = match fragment {
             None => 0,
@@ -1610,20 +1604,12 @@ impl Builder<'_> {
                 *self.tree.parsed.anchors.get(fragment)?
             }
             Some(fragment) => {
-                let (book, links) = (self.book, self.links);
+                let book = self.book;
                 let mut error = None;
                 let found = self.anchors.entry(chapter).or_insert_with(|| {
-                    let mut read = || {
-                        let chapter = book.chapter(chapter)?;
-                        let xhtml = chapter.xhtml_str().map_err(|e| error = Some(e)).ok()?;
-                        Some((xhtml, chapter.href()))
-                    };
-                    match links {
-                        Some(links) => links.anchors(chapter, read),
-                        None => read().map(|(xhtml, href)| {
-                            Arc::new(crate::html::parse_chapter_anchors(xhtml, href))
-                        }),
-                    }
+                    book.chapter_anchors(chapter)
+                        .map_err(|e| error = Some(e))
+                        .ok()
                 });
                 let offset = found
                     .as_ref()
@@ -2923,7 +2909,7 @@ pub(crate) fn chapter_tree(book: &Book, chapter_index: usize) -> Result<A11yTree
         generated: Collected::default(),
         limits: Vec::new(),
     };
-    build(book, chapter, chapter_index, &A11yOptions::default(), None)
+    build(book, chapter, chapter_index, &A11yOptions::default())
 }
 
 #[cfg(test)]
@@ -2938,10 +2924,9 @@ pub(crate) fn tree_for_screen(
     settings: &LayoutSettings,
     shared: &RunShared,
     options: &A11yOptions,
-    links: &AnchorTable,
 ) -> Result<A11yTree> {
     let chapter = chapter_for_a11y(book, chapter_index, settings, shared)?;
-    build(book, chapter, chapter_index, options, Some(links))
+    build(book, chapter, chapter_index, options)
 }
 
 fn build(
@@ -2949,7 +2934,6 @@ fn build(
     chapter: A11yChapter,
     chapter_index: usize,
     options: &A11yOptions,
-    links: Option<&AnchorTable>,
 ) -> Result<A11yTree> {
     let A11yChapter {
         mut parsed,
@@ -3025,7 +3009,6 @@ fn build(
         ruby_visible,
         options: options.clone(),
         replaced: false,
-        links,
         anchors: HashMap::new(),
         failed: None,
         generated: Vec::new(),
@@ -3098,6 +3081,7 @@ mod tests {
     use crate::book::ChapterPart;
     use crate::book::Inner;
     use crate::Book;
+    use std::sync::Arc;
 
     fn tree(body: &str) -> A11yTree {
         tree_in(false, body)
@@ -3105,7 +3089,7 @@ mod tests {
 
     fn tree_in(vertical: bool, body: &str) -> A11yTree {
         let chapter = ChapterPart {
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             href: "c.xhtml".to_string(),
             ..ChapterPart::default()
         };
@@ -3384,7 +3368,7 @@ mod tests {
             ]
         );
         let chapter = ChapterPart {
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             ..ChapterPart::default()
         };
         let mut book = Inner {
@@ -3528,7 +3512,7 @@ mod tests {
         let mut book = Book::default();
         book.metadata.language = Some("ja".to_string());
         book.chapters.push(ChapterPart {
-            xhtml: "<html><body><p>字</p></body></html>".to_string(),
+            xhtml: "<html><body><p>字</p></body></html>".to_string().into(),
             ..ChapterPart::default()
         });
         let language = |book: &Book| {
@@ -3758,7 +3742,7 @@ mod tests {
             .into_iter()
             .map(|xhtml| {
                 let chapter = ChapterPart {
-                    xhtml: xhtml.clone(),
+                    xhtml: xhtml.clone().into(),
                     href: "c.xhtml".to_string(),
                     ..ChapterPart::default()
                 };
@@ -3840,7 +3824,7 @@ mod tests {
 
     fn grids(body: &str) -> (Grids, Grids) {
         let chapter = ChapterPart {
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             href: "c.xhtml".to_string(),
             linear: true,
             ..ChapterPart::default()
@@ -3947,7 +3931,7 @@ mod tests {
         let mut book = Book::default();
         for (i, body) in chapters.iter().enumerate() {
             book.chapters.push(crate::book::ChapterPart {
-                xhtml: format!("<html><body>{body}</body></html>"),
+                xhtml: format!("<html><body>{body}</body></html>").into(),
                 href: ["c.xhtml", "d.xhtml"][i].to_string(),
                 linear: true,
                 ..crate::book::ChapterPart::default()
@@ -3993,7 +3977,7 @@ mod tests {
                 vertical,
                 chapters: vec![crate::book::ChapterPart {
                     href: "c.xhtml".into(),
-                    xhtml: format!("<html><body>{body}</body></html>"),
+                    xhtml: format!("<html><body>{body}</body></html>").into(),
                     linear: true,
                     ..crate::book::ChapterPart::default()
                 }],
@@ -4190,7 +4174,7 @@ mod tests {
     fn screen_with_item_limit(body: &str, css: &str, limit: usize) -> A11yTree {
         let mut book = Book::default();
         book.chapters.push(crate::book::ChapterPart {
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             href: "c.xhtml".to_string(),
             linear: true,
             ..crate::book::ChapterPart::default()
@@ -4421,6 +4405,7 @@ mod tests {
             chapters: vec![crate::book::ChapterPart {
                 href: "c.xhtml".into(),
                 xhtml: "<html><body><p class=\"a\">甲</p><p class=\"b\">乙</p></body></html>"
+                    .to_string()
                     .into(),
                 linear: true,
                 ..crate::book::ChapterPart::default()
@@ -4463,7 +4448,7 @@ mod tests {
         let book = crate::book::Inner {
             chapters: vec![crate::book::ChapterPart {
                 href: "c.xhtml".into(),
-                xhtml: format!("<html><body>{body}</body></html>"),
+                xhtml: format!("<html><body>{body}</body></html>").into(),
                 linear: true,
                 ..crate::book::ChapterPart::default()
             }],
@@ -4516,6 +4501,7 @@ mod tests {
             chapters: vec![crate::book::ChapterPart {
                 href: "c.xhtml".into(),
                 xhtml: "<html><body><p class=\"a\">甲</p><p class=\"b\">乙</p></body></html>"
+                    .to_string()
                     .into(),
                 linear: true,
                 ..crate::book::ChapterPart::default()
@@ -4569,7 +4555,7 @@ mod tests {
             let tree = screen(&[body], &with_css(css), &A11yOptions::default());
             let mut book = Book::default();
             book.chapters.push(crate::book::ChapterPart {
-                xhtml: format!("<html><body>{body}</body></html>"),
+                xhtml: format!("<html><body>{body}</body></html>").into(),
                 href: "c.xhtml".into(),
                 linear: true,
                 ..crate::book::ChapterPart::default()
@@ -4799,7 +4785,7 @@ mod tests {
         let mut book = Book::default();
         book.css = css.to_string();
         book.chapters.push(crate::book::ChapterPart {
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             href: href.to_string(),
             ..crate::book::ChapterPart::default()
         });
@@ -4840,7 +4826,7 @@ mod tests {
             ("<p>a<span id=\"x\">b</span></p>", "a11y/fault-linked.xhtml"),
         ] {
             book.chapters.push(crate::book::ChapterPart {
-                xhtml: format!("<html><body>{body}</body></html>"),
+                xhtml: format!("<html><body>{body}</body></html>").into(),
                 href: href.to_string(),
                 ..crate::book::ChapterPart::default()
             });
@@ -4887,7 +4873,13 @@ mod tests {
         }
         drop(armed);
         let there = Some(BookPosition::new(1, CharOffset::new(1)));
-        for tree in [screen(), plain()] {
+        // 壊れた章は本が覚えるので、読める方は開き直した本で見る。
+        let fresh = linking_book();
+        let mut session = engine.session(linking_book()).expect("session");
+        for tree in [
+            session.accessibility_tree(0, &LayoutSettings::default(), &A11yOptions::new()),
+            fresh.chapter(0).unwrap().accessibility_tree(),
+        ] {
             let tree = tree.expect("tree");
             assert_eq!(link_positions(&tree), [there]);
             assert!(tree.unread().is_empty());
@@ -4987,7 +4979,7 @@ mod tests {
                 "<p>ab<span id=\"h\">c</span></p>".to_string()
             };
             book.chapters.push(crate::book::ChapterPart {
-                xhtml: format!("<html><body>{body}</body></html>"),
+                xhtml: format!("<html><body>{body}</body></html>").into(),
                 href: format!("c{i}.xhtml"),
                 linear: true,
                 ..crate::book::ChapterPart::default()
@@ -5071,7 +5063,7 @@ mod tests {
                     <div hidden=\"\"><p> 五 六 </p></div><p>戊</p>";
         let mut book = Book::default();
         book.chapters.push(crate::book::ChapterPart {
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             href: "c.xhtml".to_string(),
             linear: true,
             ..crate::book::ChapterPart::default()
@@ -5266,7 +5258,7 @@ mod tests {
         );
         let mut book = Book::default();
         book.chapters.push(crate::book::ChapterPart {
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             href: "c.xhtml".to_string(),
             ..crate::book::ChapterPart::default()
         });
@@ -5289,7 +5281,8 @@ mod tests {
             xhtml: "<html><body><p>a<span aria-hidden=\"true\">b</span>c。\
                     <ruby>漢<span aria-hidden=\"true\">字</span><rt>かんじ</rt></ruby>。</p>\
                     </body></html>"
-                .to_string(),
+                .to_string()
+                .into(),
             href: "c.xhtml".to_string(),
             ..crate::book::ChapterPart::default()
         });

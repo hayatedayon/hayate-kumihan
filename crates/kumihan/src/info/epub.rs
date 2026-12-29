@@ -104,22 +104,19 @@ pub(super) fn read<R: Read + Seek>(
         Some(cover)
     });
 
-    // 目次の読みは本を開くときと同じ。章を読まないので、
-    // フラグメントが指す文字位置は分からない。
+    // 目次の読みは本を開くときと同じ。
     let chapter_count = chapters.len();
     let navigation = (options.navigation && protection == Protection::Unprotected).then(|| {
         let hrefs: Vec<&str> = chapters.iter().map(|c| c.href.as_str()).collect();
-        let mut unknown = |_: usize, _: &str| None;
         let (toc, landmarks, page_list) = load_toc(
             &mut zip,
             &opf_path,
             &manifest,
             spine_toc.as_deref(),
             &hrefs,
-            &mut unknown,
             &mut warnings,
         );
-        let guide = resolve_guide(guide_raw, &opf_path, &hrefs, &mut unknown);
+        let guide = resolve_guide(guide_raw, &opf_path, &hrefs);
         drop(hrefs);
         Box::new(BookNavigation {
             toc,

@@ -13,7 +13,7 @@ fn layout(body: &str, css: &str) -> Vec<Page> {
     let book = BookParts {
         chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: chapter(body),
+            xhtml: chapter(body).into(),
             linear: true,
             ..Default::default()
         }],
@@ -51,7 +51,7 @@ fn text(body: &str, css: &str) -> String {
 fn plain(body: &str) -> String {
     crate::book::chapter_plain_text(&ChapterPart {
         href: "OEBPS/c.xhtml".to_string(),
-        xhtml: chapter(body),
+        xhtml: chapter(body).into(),
         linear: true,
         ..Default::default()
     })
@@ -216,7 +216,7 @@ fn a_prefixed_name_is_another_attribute() {
         let book = BookParts {
             chapters: vec![ChapterPart {
                 href: "OEBPS/c.xhtml".to_string(),
-                xhtml: chapter(body),
+                xhtml: chapter(body).into(),
                 linear: true,
                 ..Default::default()
             }],

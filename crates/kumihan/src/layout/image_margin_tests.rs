@@ -20,7 +20,7 @@ fn at_body(xhtml: &str, css: &str, vertical: bool) -> f32 {
         vertical,
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: xhtml.into(),
+            xhtml: xhtml.to_string().into(),
             linear: true,
             ..Default::default()
         }],

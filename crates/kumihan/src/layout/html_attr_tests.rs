@@ -16,7 +16,7 @@ fn page_with(body: &str, css: &str, vertical: bool, set: impl Fn(&mut LayoutSett
         vertical,
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: format!("<html>{body}</html>"),
+            xhtml: format!("<html>{body}</html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -148,7 +148,8 @@ fn wide_picture(attributes: &str, css: &str, vertical: bool) -> (f32, f32) {
         vertical,
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: format!("<html><body><p><img src=\"w.png\" {attributes}/></p></body></html>"),
+            xhtml: format!("<html><body><p><img src=\"w.png\" {attributes}/></p></body></html>")
+                .into(),
             linear: true,
             ..Default::default()
         }],

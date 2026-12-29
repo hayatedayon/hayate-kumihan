@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::book::prepare::{self, may_declare_fonts, scan_epub_types, SheetRead};
 use crate::book::*;
 use crate::chapter_fonts::DataFonts;
+use crate::location::BookPosition;
 use crate::WritingMode;
 
 /// One chapter given to [`BookBuilder::chapter`]: its path inside the book and
@@ -78,6 +79,8 @@ pub struct TocItem {
     href: String,
     level: usize,
     epub_type: Option<String>,
+    /// [`TocItem::at`] で指した位置。
+    at: Option<BookPosition>,
 }
 
 impl TocItem {
@@ -89,6 +92,19 @@ impl TocItem {
             href: href.into(),
             level: 0,
             epub_type: None,
+            at: None,
+        }
+    }
+
+    /// An entry shown as `label` that leads to a place counted in the chapter's
+    /// plain text, for text whose elements have no `id`.
+    ///
+    /// The chapters are numbered in the order they were given. A position past
+    /// the last chapter is reported as [`BookWarningKind::TocTargetMissing`].
+    pub fn at(label: impl Into<String>, position: BookPosition) -> Self {
+        Self {
+            at: Some(position),
+            ..Self::new(label, "")
         }
     }
 
@@ -516,11 +532,22 @@ impl BookBuilder {
             (landmarks, &mut parts.landmarks),
             (page_list, &mut parts.page_list),
         ] {
+            let places: Vec<Option<BookPosition>> = items.iter().map(|item| item.at).collect();
             let raw = items
                 .into_iter()
                 .map(|item| (item.label, item.href, item.level, item.epub_type))
                 .collect();
             *target = resolve_toc_entries(raw, &parts.chapters);
+            for (entry, place) in target.iter_mut().zip(places) {
+                let Some(place) = place else {
+                    continue;
+                };
+                if let Some(chapter) = parts.chapters.get(place.chapter_index) {
+                    entry.href.clone_from(&chapter.href);
+                    entry.chapter_index = Some(place.chapter_index);
+                    entry.at = Some(place.char_offset);
+                }
+            }
         }
         let lost: Vec<String> = [&parts.toc, &parts.landmarks, &parts.page_list]
             .into_iter()

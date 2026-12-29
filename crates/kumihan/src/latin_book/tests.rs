@@ -5,7 +5,7 @@ use crate::{Book, LayoutSettings};
 fn chapter(body: &str, linear: bool) -> ChapterPart {
     ChapterPart {
         href: "c.xhtml".into(),
-        xhtml: format!("<html><body>{body}</body></html>"),
+        xhtml: format!("<html><body>{body}</body></html>").into(),
         linear,
         spine_index: 0,
         idref: None,
@@ -131,7 +131,8 @@ fn the_sample_starts_at_the_body() {
         let mut page = chapter("", true);
         page.xhtml = format!(
             "<html><head><style>{style}</style></head>{body_tag}<p>日本語の本文</p></body></html>"
-        );
+        )
+        .into();
         assert!(
             !is_latin(&book(Some("en"), &[], vec![page]), &settings(None)),
             "{body_tag}"
@@ -157,7 +158,8 @@ fn the_sample_reads_within_its_limits() {
     heavy.xhtml = format!(
         "<html><head><!--{}--></head><body><p>abc</p></body></html>",
         "x".repeat(super::BOOK_BYTES)
-    );
+    )
+    .into();
     assert!(is_latin(
         &book(
             Some("en"),
@@ -181,7 +183,8 @@ fn a_body_tag_inside_a_comment_or_a_script_is_not_the_body() {
         format!("<style>/* <body> */ {big}</style>"),
     ] {
         let mut page = chapter("", true);
-        page.xhtml = format!("<html><head>{head}</head><body><p>日本語の本文</p></body></html>");
+        page.xhtml =
+            format!("<html><head>{head}</head><body><p>日本語の本文</p></body></html>").into();
         assert!(
             !is_latin(&book(Some("en"), &[], vec![page]), &settings(None)),
             "{}",

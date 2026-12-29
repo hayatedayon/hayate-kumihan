@@ -27,7 +27,8 @@ fn page(body: &str, css: &str, vertical: bool, dir: &str, markup: &str, written:
             xhtml: format!(
                 "<html{dir}><body>{}</body></html>",
                 body.replace('%', &drawing)
-            ),
+            )
+            .into(),
             linear: true,
             ..Default::default()
         }],
@@ -161,7 +162,7 @@ fn pictures(body: &str, css: &str, font_size: f32) -> (Vec<(f32, f32, String)>, 
     let mut book = Inner {
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -301,7 +302,7 @@ fn a_written_svg_is_named_as_in_the_accessibility_tree() {
         let book = Inner {
             chapters: vec![ChapterPart {
                 href: "c.xhtml".into(),
-                xhtml: format!("<html><body><p>x{markup}y</p></body></html>"),
+                xhtml: format!("<html><body><p>x{markup}y</p></body></html>").into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -594,7 +595,7 @@ fn pixels(body: &str, css: &str, settings: &LayoutSettings) -> Vec<[u8; 4]> {
     let book = Inner {
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -663,7 +664,7 @@ fn drawn(svg_attrs: &str, css: &str, settings: LayoutSettings) -> Vec<u8> {
     let book = Inner {
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: format!("<html><body><p class='p'>x{markup}y</p></body></html>"),
+            xhtml: format!("<html><body><p class='p'>x{markup}y</p></body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -752,7 +753,7 @@ fn the_text_of_a_written_svg_is_drawn_with_the_font_of_the_book() {
         let mut book = Inner {
             chapters: vec![ChapterPart {
                 href: "c.xhtml".into(),
-                xhtml: format!("<html><body><p class='p'>x{markup}y</p></body></html>"),
+                xhtml: format!("<html><body><p class='p'>x{markup}y</p></body></html>").into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -818,7 +819,7 @@ fn the_font_of_the_book_is_used_with_system_fonts_too() {
         let mut book = Inner {
             chapters: vec![ChapterPart {
                 href: "c.xhtml".into(),
-                xhtml: format!("<html><body><p class='p'>x{markup}y</p></body></html>"),
+                xhtml: format!("<html><body><p class='p'>x{markup}y</p></body></html>").into(),
                 linear: true,
                 ..Default::default()
             }],

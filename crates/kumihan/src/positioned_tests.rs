@@ -11,7 +11,8 @@ fn lines_broken_for_a_box(paragraphs: usize, vertical: bool) -> usize {
             xhtml: format!(
                 "<html><body><div style=\"position:absolute;top:0;left:0\">{}</div></body></html>",
                 "<p>あいうえお</p>".repeat(paragraphs)
-            ),
+            )
+            .into(),
             linear: true,
             ..Default::default()
         }],
@@ -69,7 +70,7 @@ fn a_heading_stays_with_the_block_after_an_absolute_box() {
                     "<html><body>{}<p style=\"break-after:avoid\">見出し</p>\
                      <div style=\"position:absolute;top:0;left:0\">注</div><p>本文</p></body></html>",
                     "<p>あ</p>".repeat(n)
-                ),
+                ).into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -98,7 +99,7 @@ fn lines_on_paper(body: String, items: usize) -> (usize, usize) {
     let book = BookParts {
         chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -163,7 +164,7 @@ fn text_outside_the_cells_of_a_flowed_table_is_broken_as_before() {
             xhtml: format!(
                 "<html><body><table><tr style=\"white-space:nowrap\"><td>い</td>{}</tr></table></body></html>",
                 "あ".repeat(100)
-            ),
+            ).into(),
             linear: true,
             ..Default::default()
         }],
@@ -208,7 +209,8 @@ fn the_first_page_of_a_reflowable_item_is_all_that_is_broken() {
                 xhtml: format!(
                     "<html><body>{}</body></html>",
                     "<p>あいうえお</p>".repeat(paragraphs)
-                ),
+                )
+                .into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -300,7 +302,8 @@ fn boxes_past_the_limit_of_a_sheet_stay_in_the_flow() {
             xhtml: format!(
                 "<html><body>{}</body></html>",
                 "<div style=\"position:absolute\">あ</div>".repeat(10)
-            ),
+            )
+            .into(),
             linear: true,
             ..Default::default()
         }],

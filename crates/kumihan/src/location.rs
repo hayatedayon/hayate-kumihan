@@ -498,6 +498,20 @@ pub struct BookPosition {
     pub object_index: Option<u32>,
 }
 
+/// Where an entry of the contents or a link leads, and whether its target was
+/// found. See [`Book::position_for_href`](crate::Book::position_for_href).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct AnchoredPosition {
+    /// The place. When [`AnchoredPosition::anchored`] is false it is only the
+    /// start of the chapter.
+    pub position: BookPosition,
+    /// Whether the target was found. It is false when the chapter does not
+    /// have the `id` after `#`, or is broken. A target without `#` is the
+    /// start of its chapter, and found.
+    pub anchored: bool,
+}
+
 impl Ord for BookPosition {
     fn cmp(&self, other: &Self) -> Ordering {
         let text = |p: &Self| (p.chapter_index, p.char_offset);

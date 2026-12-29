@@ -11,7 +11,7 @@ fn red_rects(body: &str, css: &str, vertical: bool) -> Vec<(f32, f32)> {
         vertical,
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],

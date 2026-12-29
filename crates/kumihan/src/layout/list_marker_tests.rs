@@ -12,7 +12,7 @@ fn markers(body: &str, css: &str) -> String {
             vertical,
             chapters: vec![ChapterPart {
                 href: "c.xhtml".into(),
-                xhtml: format!("<html><body>{body}</body></html>"),
+                xhtml: format!("<html><body>{body}</body></html>").into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -176,7 +176,7 @@ fn pictures(body: &str, css: &str, vertical: bool, size: (u32, u32)) -> Vec<(f32
         vertical,
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -297,7 +297,8 @@ fn justification_does_not_widen_the_space_after_a_marker() {
                 xhtml: format!(
                     "<html><body><ol><li>{}</li></ol></body></html>",
                     "aaa bbbbb cc ".repeat(20)
-                ),
+                )
+                .into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -370,7 +371,7 @@ fn justification_does_not_widen_the_space_after_a_marker_picture() {
             vertical,
             chapters: vec![ChapterPart {
                 href: "c.xhtml".into(),
-                xhtml: format!("<html><body>{body}</body></html>"),
+                xhtml: format!("<html><body>{body}</body></html>").into(),
                 linear: true,
                 ..Default::default()
             }],

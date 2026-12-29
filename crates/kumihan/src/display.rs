@@ -2796,9 +2796,6 @@ pub enum LinkTarget {
         href: Arc<str>,
         /// Index of the target chapter.
         chapter_index: usize,
-        /// Char offset of the target inside that chapter's plain text. It is
-        /// `None` when the link's `#fragment` names no anchor of the chapter.
-        char_offset: Option<CharOffset>,
     },
     /// Anything else: an external URL, or an archive path that is not a chapter.
     External {
@@ -2812,19 +2809,6 @@ impl LinkTarget {
     pub fn href(&self) -> &str {
         match self {
             LinkTarget::Internal { href, .. } | LinkTarget::External { href } => href,
-        }
-    }
-
-    /// The place in the book the link leads to, when both its chapter and
-    /// the offset inside it are known.
-    pub fn position(&self) -> Option<crate::BookPosition> {
-        match self {
-            LinkTarget::Internal {
-                chapter_index,
-                char_offset: Some(char_offset),
-                ..
-            } => Some(crate::BookPosition::new(*chapter_index, *char_offset)),
-            _ => None,
         }
     }
 }
@@ -5370,7 +5354,7 @@ mod tests {
         for i in 0..2 {
             let chapter = crate::book::ChapterPart {
                 href: format!("c{i}.xhtml"),
-                xhtml: "<html><body><p>あい</p></body></html>".to_string(),
+                xhtml: "<html><body><p>あい</p></body></html>".to_string().into(),
                 linear: true,
                 ..Default::default()
             };

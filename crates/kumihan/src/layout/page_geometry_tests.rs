@@ -113,7 +113,8 @@ fn every_item_moves_by_the_difference_of_the_margins() {
             href: "c.xhtml".into(),
             xhtml: format!(
                 "<html xmlns:epub=\"http://www.idpf.org/2007/ops\"><body>{body}</body></html>"
-            ),
+            )
+            .into(),
             linear: true,
             ..Default::default()
         }],
@@ -193,7 +194,7 @@ fn viewport_units_read_the_page_whatever_the_margins() {
     let book = Inner {
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: "<html><body><p><span style=\"font-size:5vw\">あ</span><span style=\"font-size:5vh\">い</span></p></body></html>".into(),
+            xhtml: "<html><body><p><span style=\"font-size:5vw\">あ</span><span style=\"font-size:5vh\">い</span></p></body></html>".to_string().into(),
             linear: true,
             ..Default::default()
         }],
@@ -233,7 +234,9 @@ fn book_and_engine(css: &str) -> (Book, Engine, LayoutSettings) {
     let book = Inner {
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: "<html><body><p>あいうえお</p></body></html>".into(),
+            xhtml: "<html><body><p>あいうえお</p></body></html>"
+                .to_string()
+                .into(),
             linear: true,
             ..Default::default()
         }],
@@ -334,7 +337,9 @@ fn a_scroll_ends_with_the_margins_of_its_text() {
 #[test]
 fn a_vertical_scroll_moves_the_clip_with_its_text() {
     let (mut book, engine, mut settings) = book_and_engine("div { overflow: hidden }");
-    book.chapters[0].xhtml = "<html><body><div><p>あいうえお</p></div></body></html>".into();
+    book.chapters[0].xhtml = "<html><body><div><p>あいうえお</p></div></body></html>"
+        .to_string()
+        .into();
     settings.writing_mode = Some(WritingMode::Vertical);
     let page = engine
         .session(book)

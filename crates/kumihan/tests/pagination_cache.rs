@@ -118,7 +118,10 @@ fn a_cache_gives_the_page_labels_of_the_pages() {
         .layout(&settings)
         .unwrap();
     let cache = PaginationCache::from_pagination(&layout.pagination()).unwrap();
-    assert_eq!(cache.page_labels(&book), page_labels(&book, &layout.pages));
+    assert_eq!(
+        cache.page_labels(&book).unwrap(),
+        page_labels(&book, &layout.pages).unwrap()
+    );
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! 本を開かずに、文字列や HTML を 1 枚に組む口。
 
+use hayate_kumihan::display::LinkTarget;
 use hayate_kumihan::{
     Book, BookPosition, CancelToken, ChapterRange, CharOffset, DisplayItem, Engine, ErrorKind,
     LayoutControl, LayoutSettings, Page, PageLayout, Rect, ScrollMode, TextRange, WritingMode,
@@ -135,8 +136,10 @@ fn a_page_without_a_book_belongs_to_no_chapter() {
         assert_eq!(page.range().chapter_index(), ChapterRange::DETACHED);
         assert_eq!(page.range().start().chapter_index, ChapterRange::DETACHED);
         for link in page.links() {
-            let at = link.target().position().unwrap();
-            assert_eq!(at.chapter_index, ChapterRange::DETACHED);
+            let LinkTarget::Internal { chapter_index, .. } = link.target() else {
+                panic!("{:?}", link.target());
+            };
+            assert_eq!(*chapter_index, ChapterRange::DETACHED);
         }
     }
     let page = engine.layout_html(html, &settings).unwrap().page;

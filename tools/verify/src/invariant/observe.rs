@@ -293,6 +293,7 @@ fn observe_book(source: &Source, queries: &[String]) -> Result<Observation, Stri
         }
     }
 
+    crate::LINK_BOOK.with(|links| *links.borrow_mut() = Some(book.clone()));
     let mut session = engine
         .session(book)
         .map_err(|e| format!("本を開けない: {e:?}"))?;

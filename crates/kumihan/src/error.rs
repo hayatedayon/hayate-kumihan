@@ -127,13 +127,25 @@ impl Error {
     /// 文を `max` バイトまでに、字の切れ目で切る。切った文の終わりには `…` を付ける。
     pub(crate) fn shortened(mut self, max: usize) -> Self {
         const MARK: char = '…';
-        if let Detail::Owned(text) = &mut self.detail {
+        let cut = |text: &mut String| {
             if text.len() > max {
                 let room = max.saturating_sub(MARK.len_utf8());
                 text.truncate(text.floor_char_boundary(room));
                 text.push(MARK);
                 text.shrink_to_fit();
             }
+        };
+        match &mut self.detail {
+            Detail::Owned(text) => cut(text),
+            // 読みの誤りは種類を残して、長い文だけを切った物に替える。
+            Detail::Io(error) => {
+                let mut text = error.to_string();
+                if text.len() > max {
+                    cut(&mut text);
+                    *error = Arc::new(std::io::Error::new(error.kind(), text));
+                }
+            }
+            _ => {}
         }
         self
     }
@@ -395,5 +407,21 @@ mod tests {
         fn assert<T: Send + Sync>() {}
         assert::<Error>();
         assert::<ErrorKind>();
+    }
+}
+
+#[cfg(test)]
+mod shortened_tests {
+    use super::*;
+
+    #[test]
+    fn a_long_message_of_a_read_is_cut_and_keeps_its_kind() {
+        let long = "字".repeat(1_000);
+        let error =
+            Error::io(std::io::Error::new(std::io::ErrorKind::TimedOut, long)).shortened(64);
+        assert_eq!(error.kind(), ErrorKind::Io);
+        assert_eq!(error.io_error_kind(), Some(std::io::ErrorKind::TimedOut));
+        let source = std::error::Error::source(&error).unwrap().to_string();
+        assert!(source.len() <= 64 && source.ends_with('…'), "{source}");
     }
 }

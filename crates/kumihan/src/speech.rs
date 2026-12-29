@@ -1287,7 +1287,7 @@ mod tests {
     fn chapter(href: &str, xhtml: &str, linear: bool) -> ChapterPart {
         ChapterPart {
             href: href.to_string(),
-            xhtml: xhtml.to_string(),
+            xhtml: xhtml.to_string().into(),
             linear,
             ..Default::default()
         }

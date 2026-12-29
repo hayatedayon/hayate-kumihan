@@ -146,7 +146,8 @@ fn book(seed: u64) -> Book {
     Inner {
         chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html lang=\"{lang}\"><body>{body}<p id=\"x\">x</p></body></html>"),
+            xhtml: format!("<html lang=\"{lang}\"><body>{body}<p id=\"x\">x</p></body></html>")
+                .into(),
             linear: true,
             ..Default::default()
         }],
@@ -257,7 +258,7 @@ fn words_are_split_after_their_positions_move() {
         let book = Inner {
             chapters: vec![ChapterPart {
                 href: "OEBPS/c.xhtml".to_string(),
-                xhtml: format!("<html lang=\"en\"><body>{body}</body></html>"),
+                xhtml: format!("<html lang=\"en\"><body>{body}</body></html>").into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -293,7 +294,7 @@ fn time(engine: &Engine, body: &str, vertical: bool) -> std::time::Duration {
     let book = Inner {
         chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html lang=\"en\"><body>{body}</body></html>"),
+            xhtml: format!("<html lang=\"en\"><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -363,7 +364,7 @@ fn hyphenating_uppercased_letters_at_the_overflow_gives_the_same_lines() {
         Inner {
             chapters: vec![ChapterPart {
                 href: "OEBPS/c.xhtml".to_string(),
-                xhtml: format!("<html lang=\"ja\"><body>{body}</body></html>"),
+                xhtml: format!("<html lang=\"ja\"><body>{body}</body></html>").into(),
                 linear: true,
                 ..Default::default()
             }],

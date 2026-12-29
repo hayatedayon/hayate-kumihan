@@ -76,7 +76,7 @@ fn a_spread_of_typeset_pages_does_not_split_by_the_other_page() {
     // 同じ字形にまとまる 2 つの並び。母音の印が lam に付くものと alef に付くもの。
     let chapter = |word: &str| ChapterPart {
         href: "OEBPS/chap.xhtml".to_string(),
-        xhtml: format!("<html><body><p>{word}</p></body></html>"),
+        xhtml: format!("<html><body><p>{word}</p></body></html>").into(),
         linear: true,
         ..Default::default()
     };

@@ -207,7 +207,7 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
                     fragment,
                     level,
                     chapter_index,
-                    char_offset: Some(CharOffset::new(0)),
+                    at: None,
                     epub_type: None,
                 });
             }
@@ -228,7 +228,7 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
                     fragment: None,
                     level: 0,
                     chapter_index: Some(i),
-                    char_offset: Some(CharOffset::new(0)),
+                    at: None,
                     epub_type: None,
                 });
             }

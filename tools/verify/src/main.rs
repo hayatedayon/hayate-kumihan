@@ -49,7 +49,7 @@ use hayate_kumihan::display::{
 };
 use hayate_kumihan::fixed_layout::fixed_layout_spreads;
 use hayate_kumihan::{
-    BookSession, Engine, FontId, Fonts, LayoutSettings, NonLinear, ScrollMode, StrokeOrder,
+    Book, BookSession, Engine, FontId, Fonts, LayoutSettings, NonLinear, ScrollMode, StrokeOrder,
     WritingMode,
 };
 
@@ -166,6 +166,7 @@ const FIXED_VIEWPORT: (f32, f32) = (1000.0, 1400.0);
 fn layout_book(path: &Path) -> Result<(Engine, Vec<Page>), String> {
     let engine = Engine::new();
     let book = hayate_kumihan::open(path).expect("本を開く");
+    LINK_BOOK.with(|links| *links.borrow_mut() = Some(book.clone()));
     let mut session = engine.session(book).expect("本を開く");
     let pages = layout_pages(&mut session, &verify_settings(), layout_kind())?;
     if font_names() {
@@ -262,6 +263,11 @@ thread_local! {
     /// このスレッドだけ、字体の名前で書く（`--font-names` と同じ）。リポジトリの基準が使う。
     /// テストは並んで動くので、スレッドごとに持つ。
     pub(crate) static FORCE_FONT_NAMES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// リンクの行き先の位置を引くための、直近に組んだ本。
+    pub(crate) static LINK_BOOK: RefCell<Option<Book>> = const { RefCell::new(None) };
 }
 
 thread_local! {
@@ -744,11 +750,18 @@ fn write_link<W: Write>(bw: &mut BinWriter<W>, l: &LinkArea) {
         LinkTarget::Internal {
             href,
             chapter_index,
-            char_offset,
+            ..
         } => {
+            let at = LINK_BOOK.with(|book| {
+                book.borrow()
+                    .as_ref()
+                    .expect("リンクのある本は LINK_BOOK に置く")
+                    .link_position(l.target())
+                    .expect("リンクの行き先を引く")
+            });
             bw.str(href);
             bw.opt_usize(Some(*chapter_index));
-            bw.opt_usize(char_offset.map(|c| position(c.get())));
+            bw.opt_usize(at.map(|at| position(at.position.char_offset.get())));
         }
         LinkTarget::External { href } => {
             bw.str(href);

@@ -5,7 +5,7 @@
 pub mod sample;
 
 use hayate_kumihan::display::LinkTarget;
-use hayate_kumihan::{notes, BookPosition, CharOffset};
+use hayate_kumihan::notes;
 use hayate_kumihan_render_tiny_skia::Renderer;
 use sample::{Args, Result};
 
@@ -17,12 +17,10 @@ pub fn run(args: &Args) -> Result<()> {
 
     // 目次。行き先の章が分かる項目は、位置にしてページを引く。
     for (i, entry) in session.book().toc().iter().enumerate() {
-        let Some(chapter) = entry.chapter_index else {
+        let Some(position) = session.book().toc_position(entry)? else {
             continue;
         };
-        let offset = entry.char_offset.unwrap_or(CharOffset::new(0));
-        let position = BookPosition::new(chapter, offset);
-        let page = position.page_in(&pages).ok_or("no page")?;
+        let page = position.position.page_in(&pages).ok_or("no page")?;
         println!("{} -> page {}", entry.label, page + 1);
         if i == 1 {
             args.save(&mut renderer, &pages[page], "toc.png")?;
@@ -32,13 +30,9 @@ pub fn run(args: &Args) -> Result<()> {
     // ページの上のリンク。画面を触った点からは `Page::link_at_point` で引く。
     for link in pages.iter().flat_map(|page| page.links()) {
         match link.target() {
-            LinkTarget::Internal {
-                href,
-                chapter_index,
-                char_offset,
-            } => {
-                let offset = char_offset.unwrap_or(CharOffset::new(0));
-                let page = BookPosition::new(*chapter_index, offset).page_in(&pages);
+            LinkTarget::Internal { href, .. } => {
+                let position = session.book().link_position(link.target())?;
+                let page = position.and_then(|at| at.position.page_in(&pages));
                 println!("link {href} -> page {:?}", page.map(|p| p + 1));
             }
             LinkTarget::External { href } => println!("link {href}"),

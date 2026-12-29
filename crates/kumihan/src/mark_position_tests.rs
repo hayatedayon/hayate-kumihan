@@ -56,7 +56,7 @@ fn drawn(
     let book = Inner {
         chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -413,7 +413,7 @@ fn a_decomposed_letter_takes_a_face_that_has_it_precomposed() {
         let book = Inner {
             chapters: vec![ChapterPart {
                 href: "OEBPS/c.xhtml".to_string(),
-                xhtml: "<html><body><p>\u{e9}</p></body></html>".to_string(),
+                xhtml: "<html><body><p>\u{e9}</p></body></html>".to_string().into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -456,7 +456,7 @@ fn letter_spacing_is_added_once_when_bold_letters_are_shaped_again() {
                 href: "OEBPS/c.xhtml".to_string(),
                 xhtml: format!(
                     "<html><body><p style=\"font-weight: {weight}; letter-spacing: 10px\">abc\u{e01}</p></body></html>"
-                ),
+                ).into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -561,7 +561,7 @@ fn a_letter_written_decomposed_takes_the_face_that_has_it_precomposed() {
         let book = Inner {
             chapters: vec![ChapterPart {
                 href: "OEBPS/c.xhtml".to_string(),
-                xhtml: format!("<html><body><p>{text}</p></body></html>"),
+                xhtml: format!("<html><body><p>{text}</p></body></html>").into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -686,7 +686,7 @@ fn vertical_features_apply_to_bold_letters_shaped_again() {
                 // どの字体にも無いタイ文字があると、区間をまとめて組み直せず、字を 1 つずつ引き直す。
                 xhtml: format!(
                     "<html><body><p style=\"font-weight: 700; font-feature-settings: {features}\">\u{3042}\u{e01}</p></body></html>"
-                ),
+                ).into(),
                 linear: true,
                 ..Default::default()
             }],

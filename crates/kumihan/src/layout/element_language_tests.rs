@@ -28,7 +28,7 @@ pub(super) fn book_of(xhtml: &str) -> Book {
         css,
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: body,
+            xhtml: body.into(),
             linear: true,
             spine_index: 0,
             idref: None,

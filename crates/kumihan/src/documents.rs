@@ -42,7 +42,7 @@ fn chapter(href: &str, title: &str, body: &str, spine_index: usize) -> ChapterPa
             "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>{}</title></head><body>{}</body></html>",
             escape_html(title),
             body
-        ),
+        ).into(),
         linear: true,
         spine_index,
         idref: None,

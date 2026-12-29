@@ -30,7 +30,7 @@ fn hyphens_in(engine: &Engine, lang: &str, element_lang: &str, text: &str) -> us
     let mut book = Inner {
         chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: html,
+            xhtml: html.into(),
             linear: true,
             ..Default::default()
         }],
@@ -221,7 +221,7 @@ fn hyphen_runs(css: &str) -> (usize, usize) {
     let book = Inner {
         chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: html,
+            xhtml: html.into(),
             linear: true,
             ..Default::default()
         }],

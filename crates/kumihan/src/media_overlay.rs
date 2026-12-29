@@ -30,13 +30,16 @@ pub(crate) fn overlay_position_at(
     book: &Book,
     chapter_index: usize,
     time_ms: u64,
-) -> Option<OverlayPosition> {
-    let overlay = book
+) -> crate::Result<Option<OverlayPosition>> {
+    let Some(overlay) = book
         .media_overlays
         .iter()
-        .find(|o| o.chapter_index == Some(chapter_index))?;
+        .find(|o| o.chapter_index == Some(chapter_index))
+    else {
+        return Ok(None);
+    };
     if overlay.clips.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut chosen = overlay.clips.len() - 1;
     for (i, clip) in overlay.clips.iter().enumerate() {
@@ -55,16 +58,17 @@ pub(crate) fn overlay_position_at(
         }
     }
     let clip = &overlay.clips[chosen];
-    Some(OverlayPosition {
-        position: BookPosition::new(
-            chapter_index,
-            clip.char_offset.unwrap_or(CharOffset::new(0)),
-        ),
-        anchored: clip.char_offset.is_some(),
+    let offset = match clip.fragment.as_deref() {
+        Some(fragment) => book.anchor_offset(chapter_index, fragment)?,
+        None => None,
+    };
+    Ok(Some(OverlayPosition {
+        position: BookPosition::new(chapter_index, offset.unwrap_or(CharOffset::new(0))),
+        anchored: offset.is_some(),
         clip_index: chosen,
         audio_href: clip.audio_href.clone(),
         clip_elapsed_ms: time_ms.saturating_sub(clip.clip_begin_ms),
-    })
+    }))
 }
 
 /// Inverse lookup for tap-to-play: the overlay time at which
@@ -72,23 +76,34 @@ pub(crate) fn overlay_position_at(
 /// spoken. The last clip anchored at or before the offset
 /// wins; `None` when no clip covers it.
 ///
-/// Not a `Result`: it only reads the media overlay tables built when the book
-/// was opened.
-pub fn overlay_time_for_offset(book: &Book, position: BookPosition) -> Option<u64> {
+/// # Errors
+///
+/// When reading the chapter of `position` fails in a way that may succeed if
+/// tried again. In a broken chapter no clip is found.
+pub fn overlay_time_for_offset(book: &Book, position: BookPosition) -> crate::Result<Option<u64>> {
     let (chapter_index, char_offset) = (position.chapter_index, position.char_offset);
-    let overlay = book
+    let Some(overlay) = book
         .media_overlays
         .iter()
-        .find(|o| o.chapter_index == Some(chapter_index))?;
+        .find(|o| o.chapter_index == Some(chapter_index))
+    else {
+        return Ok(None);
+    };
+    if overlay.clips.iter().all(|clip| clip.fragment.is_none()) {
+        return Ok(None);
+    }
+    // 章の表は、区切りごとに引き直さない。
+    let Some(anchors) = book.readable_anchors(chapter_index)? else {
+        return Ok(None);
+    };
     let mut best: Option<u64> = None;
     for clip in &overlay.clips {
-        if let Some(offset) = clip.char_offset {
-            if offset <= char_offset {
-                best = Some(clip.clip_begin_ms);
-            }
+        let offset = clip.fragment.as_deref().and_then(|id| anchors.get(id));
+        if offset.is_some_and(|&offset| offset <= char_offset.get()) {
+            best = Some(clip.clip_begin_ms);
         }
     }
-    best
+    Ok(best)
 }
 
 /// Total overlay duration across the book, milliseconds
@@ -120,9 +135,10 @@ impl<'a> crate::book::Chapter<'a> {
     /// the last clip. `None` when the chapter has no overlay or the overlay has
     /// no clips.
     ///
-    /// Not a `Result`: it only reads the media overlay tables built when the
-    /// book was opened.
-    pub fn overlay_position_at(self, time_ms: u64) -> Option<OverlayPosition> {
+    /// # Errors
+    ///
+    /// When reading the chapter fails in a way that may succeed if tried again.
+    pub fn overlay_position_at(self, time_ms: u64) -> crate::Result<Option<OverlayPosition>> {
         overlay_position_at(self.book, self.index, time_ms)
     }
 }
@@ -136,7 +152,7 @@ mod tests {
     fn chapter(href: &str, body: &str) -> ChapterPart {
         ChapterPart {
             href: href.to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             spine_index: 0,
             idref: None,
@@ -152,7 +168,7 @@ mod tests {
             chapters: vec![
                 chapter(
                     "c1.xhtml",
-                    "<h1 id=\"a\">一章</h1><p>本文<a href=\"c2.xhtml#x\">次へ</a>と<a href=\"https://example.com/\">外</a></p><p><img src=\"i.png\" alt=\"挿絵\"/></p>",
+                    "<h1 id=\"a\">一章</h1><p id=\"b\">本文<a href=\"c2.xhtml#x\">次へ</a>と<a href=\"https://example.com/\">外</a></p><p><img src=\"i.png\" alt=\"挿絵\"/></p>",
                 ),
                 chapter("c2.xhtml", "<h1 id=\"x\">二章</h1><p>続き</p>"),
                 chapter("c3.xhtml", "<p><img src=\"only.png\" alt=\"\"/></p>"),
@@ -161,14 +177,14 @@ mod tests {
                 TocEntry {
                     label: "一章".into(),
                     chapter_index: Some(0),
-                    char_offset: Some(CharOffset::new(0)),
+                    at: None,
                     level: 0,
                     ..Default::default()
                 },
                 TocEntry {
                     label: "二章".into(),
                     chapter_index: Some(1),
-                    char_offset: Some(CharOffset::new(0)),
+                    at: None,
                     level: 0,
                     ..Default::default()
                 },
@@ -182,14 +198,12 @@ mod tests {
             clips: vec![
                 OverlayClip {
                     fragment: Some("a".into()),
-                    char_offset: Some(CharOffset::new(0)),
                     audio_href: "a.mp3".into(),
                     clip_begin_ms: 0,
                     clip_end_ms: Some(4_000),
                 },
                 OverlayClip {
-                    fragment: None,
-                    char_offset: Some(CharOffset::new(10)),
+                    fragment: Some("b".into()),
                     audio_href: "a.mp3".into(),
                     clip_begin_ms: 4_000,
                     clip_end_ms: None,
@@ -202,24 +216,29 @@ mod tests {
     #[test]
     fn overlay_sync_both_ways() {
         let book = sample_book();
-        let pos = overlay_position_at(&book, 0, 5_000).unwrap();
+        let pos = overlay_position_at(&book, 0, 5_000).unwrap().unwrap();
         assert_eq!(pos.clip_index, 1);
         assert_eq!(pos.clip_elapsed_ms, 1_000);
-        assert_eq!(overlay_position_at(&book, 0, 0).unwrap().clip_index, 0);
         assert_eq!(
-            overlay_time_for_offset(&book, BookPosition::new(0, CharOffset::new(12))),
+            overlay_position_at(&book, 0, 0)
+                .unwrap()
+                .unwrap()
+                .clip_index,
+            0
+        );
+        assert_eq!(
+            overlay_time_for_offset(&book, BookPosition::new(0, CharOffset::new(12))).unwrap(),
             Some(4_000)
         );
         assert_eq!(overlay_total_duration_ms(&book), 10_000);
-        assert!(overlay_position_at(&book, 1, 0).is_none());
+        assert!(overlay_position_at(&book, 1, 0).unwrap().is_none());
     }
 
     #[test]
     fn a_clip_without_a_place_in_the_text_says_so() {
         let mut book = sample_book();
-        let clip = |begin, char_offset| OverlayClip {
-            fragment: None,
-            char_offset,
+        let clip = |begin, fragment: Option<&str>| OverlayClip {
+            fragment: fragment.map(str::to_string),
             audio_href: "a.mp3".into(),
             clip_begin_ms: begin,
             clip_end_ms: None,
@@ -228,11 +247,11 @@ mod tests {
             chapter_index: Some(1),
             smil_href: "c2.smil".into(),
             duration_ms: None,
-            clips: vec![clip(0, Some(CharOffset::new(0))), clip(1000, None)],
+            clips: vec![clip(0, Some("x")), clip(1000, None)],
         }];
-        let found = overlay_position_at(&book, 1, 0).unwrap();
+        let found = overlay_position_at(&book, 1, 0).unwrap().unwrap();
         assert!(found.anchored);
-        let lost = overlay_position_at(&book, 1, 1000).unwrap();
+        let lost = overlay_position_at(&book, 1, 1000).unwrap().unwrap();
         assert!(!lost.anchored);
         assert_eq!(lost.position, BookPosition::new(1, CharOffset::new(0)));
     }

@@ -112,6 +112,7 @@ fn open_case(case: &Case) -> Result<(BookSession, LayoutSettings), String> {
     let book = OpenOptions::default()
         .open_bytes(&case.epub, case.format)
         .map_err(|e| format!("本を開けない: {e:?}"))?;
+    crate::LINK_BOOK.with(|links| *links.borrow_mut() = Some(book.clone()));
     let session = engine
         .session(book)
         .map_err(|e| format!("本を開けない: {e:?}"))?;

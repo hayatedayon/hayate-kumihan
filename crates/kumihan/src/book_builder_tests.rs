@@ -3,8 +3,9 @@
 use crate::book::{BookParts, ChapterPart};
 use crate::cache::book_cache_key;
 use crate::{
-    Book, BookBuilder, BookPosition, BookWarningKind, ChapterSpec, CharOffset, Engine, ErrorKind,
-    LayoutSettings, Metadata, PageProgressionDirection, TocItem, WritingMode,
+    AnchoredPosition, Book, BookBuilder, BookPosition, BookWarningKind, ChapterRange, ChapterSpec,
+    CharOffset, Engine, ErrorKind, LayoutSettings, LinkAction, LinkTarget, Metadata,
+    PageProgressionDirection, TocItem, WritingMode,
 };
 
 const LINKED: &str = "<html><head><link rel=\"stylesheet\" href=\"s.css\"/>\
@@ -49,7 +50,7 @@ fn a_chapter_reads_the_common_css_and_then_its_own_as_if_they_were_one_sheet() {
     let joined = BookParts {
         chapters: vec![ChapterPart {
             href: "c.xhtml".to_string(),
-            xhtml: LINKED.to_string(),
+            xhtml: LINKED.to_string().into(),
             linear: true,
             ..ChapterPart::default()
         }],
@@ -120,7 +121,7 @@ fn assert_layered_as_joined(common: &str, sheet: &str, chapters: &[(&str, bool)]
         builder = builder.chapter_html(href.as_str(), xhtml.as_str());
         parts.chapters.push(ChapterPart {
             href,
-            xhtml,
+            xhtml: xhtml.into(),
             linear: true,
             spine_index: i,
             ..ChapterPart::default()
@@ -335,7 +336,10 @@ fn positions_search_and_speech_work_on_a_built_book() {
     assert_eq!(found.chapter_index(), 1);
     let at = BookPosition::new(1, found.range().start());
     assert_eq!(
-        crate::contents::toc_entry_at(&book, at).unwrap().label,
+        crate::contents::toc_entry_at(&book, at)
+            .unwrap()
+            .unwrap()
+            .label,
         "言葉"
     );
     for position in [BookPosition::new(0, CharOffset::new(2)), at] {
@@ -366,7 +370,11 @@ fn entries_lead_to_chapters_and_the_others_are_reported() {
         .build()
         .unwrap();
     assert_eq!(book.toc[0].chapter_index, Some(0));
-    assert!(book.toc[0].char_offset.is_some_and(|at| at.get() > 0));
+    assert!(book.toc_position(&book.toc[0]).unwrap().is_some_and(|at| at
+        .position
+        .char_offset
+        .get()
+        > 0));
     assert_eq!(book.landmarks[0].epub_type.as_deref(), Some("bodymatter"));
     assert_eq!(book.page_list[0].chapter_index, None);
     assert_eq!(book.warnings().len(), 1);
@@ -1215,4 +1223,221 @@ fn a_pagination_cache_is_not_made_while_a_chapter_may_be_read_later() {
     drop(armed);
     let _broken = arm("fault-cache.xhtml", Part::Xhtml, ErrorKind::Corrupt);
     assert!(make().is_none());
+}
+
+#[test]
+fn a_lookup_tells_a_chapter_to_be_read_again_from_a_broken_one() {
+    use crate::book::read_fault::{arm, Part};
+    let build = || {
+        BookBuilder::new()
+            .title("題")
+            .chapter_html("a.xhtml", "<html><body><p>前</p></body></html>")
+            .chapter_html(
+                "fault-lookup.xhtml",
+                "<html><body><p>前</p><p id=\"a\">後</p></body></html>",
+            )
+            .toc_entry(TocItem::new("後", "fault-lookup.xhtml#a"))
+            .build()
+            .unwrap()
+    };
+    let at = |offset, anchored| {
+        Some(AnchoredPosition {
+            position: BookPosition::new(1, CharOffset::new(offset)),
+            anchored,
+        })
+    };
+    let book = build();
+    let end = BookPosition::new(1, CharOffset::new(3));
+
+    let armed = arm("fault-lookup.xhtml", Part::Xhtml, crate::ErrorKind::Io);
+    for error in [
+        book.position_for_href("fault-lookup.xhtml", Some("a"))
+            .unwrap_err(),
+        book.toc_position(&book.toc()[0]).unwrap_err(),
+        crate::contents::toc_entry_index_at(&book, end).unwrap_err(),
+    ] {
+        assert_eq!(error.kind(), crate::ErrorKind::Io);
+        assert_eq!(error.chapter_index(), Some(1));
+    }
+    // `#` の無い行き先は、章を読まずに答える。
+    assert_eq!(
+        book.position_for_href("fault-lookup.xhtml", None).unwrap(),
+        at(0, true)
+    );
+    drop(armed);
+    let there = book.toc_position(&book.toc()[0]).unwrap();
+    let there = there.unwrap();
+    assert!(
+        there.anchored && there.position.char_offset.get() > 0,
+        "{there:?}"
+    );
+    // 無い `id` は章の先頭で、見つからないと分かる。空の `#` は章の初め。
+    let missing = book.position_for_href("fault-lookup.xhtml", Some("none"));
+    assert_eq!(missing.unwrap(), at(0, false));
+    let empty = book.position_for_href("fault-lookup.xhtml", Some(""));
+    assert_eq!(empty.unwrap(), at(0, true));
+    assert_eq!(book.position_for_href("none.xhtml", None).unwrap(), None);
+
+    let book = build();
+    let armed = arm("fault-lookup.xhtml", Part::Xhtml, crate::ErrorKind::Corrupt);
+    assert_eq!(book.toc_position(&book.toc()[0]).unwrap(), at(0, false));
+    drop(armed);
+    // 壊れた章は覚えて、読み直さない。
+    assert_eq!(book.toc_position(&book.toc()[0]).unwrap(), at(0, false));
+}
+
+/// 型の無い注、型のある注、ふつうのリンク、外へのリンクを持つ本。`c3` の `n` は型の無い注で、
+/// `c1` の noteref があるので注になる。
+fn linked_notes() -> Book {
+    let page = |body: &str| {
+        format!("<html xmlns:epub=\"http://www.idpf.org/2007/ops\"><body>{body}</body></html>")
+    };
+    BookBuilder::new()
+        .title("題")
+        .chapter_html(
+            "c1.xhtml",
+            page("<p>本文<a epub:type=\"noteref\" href=\"fault-note.xhtml#n\">1</a></p>"),
+        )
+        .chapter_html(
+            "c2.xhtml",
+            page(
+                "<p><a href=\"fault-note.xhtml#n\">こちら</a><a href=\"fault-note.xhtml#far\">先</a>\
+                 <a href=\"c4.xhtml#typed\">型</a><a href=\"c4.xhtml\">章</a>\
+                 <a href=\"c4.xhtml#none\">無</a><a href=\"https://example.com/#x\">外</a></p>",
+            ),
+        )
+        .chapter_html(
+            "fault-note.xhtml",
+            page("<p id=\"n\">型の無い注の本体。</p><p>間。</p><p id=\"far\">ただの段落。</p>"),
+        )
+        .chapter_html(
+            "c4.xhtml",
+            page("<aside epub:type=\"footnote\" id=\"typed\"><p>型のある注。</p></aside>"),
+        )
+        .build()
+        .unwrap()
+}
+
+/// 本の中のリンクを組んだページから取り出す。
+fn links_of(book: &Book, chapter: usize) -> Vec<LinkTarget> {
+    let engine = Engine::builder().system_fonts(false).build();
+    let mut session = engine.session(book).unwrap();
+    let layout = session
+        .layout_chapter(chapter, &LayoutSettings::default())
+        .unwrap();
+    layout
+        .pages
+        .iter()
+        .flat_map(|page| page.links().iter().map(|link| link.target().clone()))
+        .collect()
+}
+
+#[test]
+fn following_a_link_shows_the_note_that_footnote_for_href_finds() {
+    let book = linked_notes();
+    let links = links_of(&book, 1);
+    assert_eq!(links.len(), 6, "{links:?}");
+    let mut notes = 0;
+    for target in &links {
+        let action = book.link_action(target).unwrap();
+        let LinkTarget::Internal { href, .. } = target else {
+            assert_eq!(action, LinkAction::External(target.href()));
+            continue;
+        };
+        // `#` の無いリンクは、注を調べずに章の初めへ進む。
+        let note = match href.contains('#') {
+            true => crate::notes::footnote_for_href(&book, href).unwrap(),
+            false => None,
+        };
+        match note {
+            Some(note) => {
+                notes += 1;
+                assert_eq!(action, LinkAction::Note(Box::new(note)), "{href}");
+            }
+            None => {
+                let at = book.link_position(target).unwrap().unwrap();
+                assert_eq!(action, LinkAction::Jump(at), "{href}");
+                assert_eq!(at.anchored, !href.ends_with("#none"), "{href}");
+            }
+        }
+    }
+    // 型の無い注は、リンクのある章と行き先の章だけでは注と分からない形。
+    assert_eq!(notes, 2);
+    let gone = LinkTarget::Internal {
+        href: "c9.xhtml#a".into(),
+        chapter_index: 9,
+    };
+    assert_eq!(book.link_action(&gone).unwrap(), LinkAction::Unknown);
+}
+
+#[test]
+fn a_note_that_cannot_be_looked_for_does_not_stop_the_link() {
+    use crate::book::read_fault::{arm, Part};
+    let book = linked_notes();
+    let targets = links_of(&book, 1);
+    let typed = &targets[2];
+    assert!(matches!(book.link_action(typed), Ok(LinkAction::Note(_))));
+    book.release_memory();
+    // 読み直せる失敗と取り消しは Err で、覚えない。
+    for kind in [ErrorKind::Io, ErrorKind::Cancelled] {
+        let armed = arm("fault-note.xhtml", Part::Xhtml, kind);
+        assert_eq!(book.link_action(typed).unwrap_err().kind(), kind);
+        drop(armed);
+    }
+    assert!(matches!(book.link_action(typed), Ok(LinkAction::Note(_))));
+    book.release_memory();
+    // 壊れた章が 1 つあれば注は調べられないが、行き先へは進める。
+    let _broken = arm("fault-note.xhtml", Part::Xhtml, ErrorKind::Corrupt);
+    for target in &targets[..5] {
+        let at = book.link_position(target).unwrap().unwrap();
+        assert_eq!(book.link_action(target).unwrap(), LinkAction::Jump(at));
+    }
+}
+
+#[test]
+fn releasing_the_memory_of_a_book_lets_go_of_the_places_of_the_ids() {
+    let book = linked_notes();
+    let parses = || {
+        book.anchors
+            .parses
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    for _ in 0..2 {
+        assert!(book
+            .position_for_href("c4.xhtml", Some("typed"))
+            .unwrap()
+            .is_some());
+    }
+    assert_eq!(parses(), 1);
+    book.release_memory();
+    assert!(book
+        .position_for_href("c4.xhtml", Some("typed"))
+        .unwrap()
+        .is_some());
+    assert_eq!(parses(), 2);
+}
+
+#[test]
+fn a_page_of_no_book_tells_where_its_links_lead() {
+    let engine = Engine::builder().system_fonts(false).build();
+    let html = "<p><a href=\"#to\">先へ</a><a href=\"#none\">無</a><a href=\"#\">初め</a>\
+                <a href=\"https://example.com/\">外</a></p><p id=\"to\">行き先</p>";
+    let layout = engine
+        .layout_html(html, &LayoutSettings::default())
+        .unwrap();
+    let found: Vec<_> = layout
+        .page
+        .links()
+        .iter()
+        .map(|link| {
+            layout.link_position(link.target()).map(|at| {
+                assert_eq!(at.position.chapter_index, ChapterRange::DETACHED);
+                (at.position.char_offset.get(), at.anchored)
+            })
+        })
+        .collect();
+    let [Some((to, true)), Some((0, false)), Some((0, true)), None] = found[..] else {
+        panic!("{found:?}");
+    };
+    assert!(to > 0);
 }

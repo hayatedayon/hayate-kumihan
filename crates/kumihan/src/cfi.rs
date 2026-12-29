@@ -38,7 +38,6 @@ use std::sync::Arc;
 
 use crate::book::Book;
 use crate::book::ChapterPart;
-use crate::chapter_cache::Source;
 use crate::error::{Error, Result};
 use crate::html::{
     heap_of, trace_origins, CharCursor, CountNode, CountOrder, CountTree, OriginKind,
@@ -276,19 +275,11 @@ impl ChapterPaths {
         if chapter.xhtml_str()?.len() > max_count_bytes() {
             return Ok(None);
         }
-        let map = book.chapter_cache().map(
-            chapter_index,
-            &book.chapters[chapter_index],
-            |source, text| {
-                #[cfg(test)]
-                crate::location::count_chapter_read();
-                Ok(ChapterMap::build(
-                    &book.chapters[chapter_index],
-                    source,
-                    text,
-                ))
-            },
-        )?;
+        let map = book.chapter_cache().map(chapter_index, |text| {
+            #[cfg(test)]
+            crate::location::count_chapter_read();
+            Ok(ChapterMap::build(&book.chapters[chapter_index], text))
+        })?;
         Ok(Some(Self {
             chapter_index,
             head,
@@ -1290,7 +1281,7 @@ pub(crate) struct ChapterMap {
     by_order: Vec<u32>,
     plain: Plain,
     /// The chapter the tree was built from: a chunk written as it reads holds no text.
-    source: Arc<Source>,
+    source: Arc<String>,
     /// Where the white space of the document differs from that of the plain text.
     spaces: Spaces,
 }
@@ -1437,11 +1428,6 @@ impl ChapterMap {
         Arc::clone(&self.plain.text)
     }
 
-    /// この対応が持つ章の写し。
-    pub(crate) fn source(&self) -> Arc<Source> {
-        Arc::clone(&self.source)
-    }
-
     /// 持っているヒープの見積もり（バイト）。欄を全部並べて取り出し、欄を足したらここが
     /// コンパイルで落ちるようにする。
     pub(crate) fn heap_bytes(&self) -> usize {
@@ -1458,7 +1444,7 @@ impl ChapterMap {
                     len: _,
                 },
             spaces: Spaces { dropped, added },
-            // 覚えの項目が数える。
+            // 本と分け合う。
             source: _,
         } = self;
         size_of::<Self>()
@@ -1474,9 +1460,7 @@ impl ChapterMap {
     }
 
     /// `text` は、この章の本文を覚えていればそれ。同じ本文を 2 本持たないために、そちらを持つ。
-    /// 章の写しは `known` があればそれを使い、無ければ木と対応を作った後で取る。作る途中の
-    /// 使い捨ての分と重ねないため。
-    fn build(chapter: &ChapterPart, known: Option<Arc<Source>>, text: Option<Arc<str>>) -> Self {
+    fn build(chapter: &ChapterPart, text: Option<Arc<str>>) -> Self {
         let xhtml: &str = &chapter.xhtml;
         let (plain, runs) = trace_origins(xhtml, &chapter.href);
         let plain = match text {
@@ -1600,7 +1584,7 @@ impl ChapterMap {
         by_order.shrink_to_fit();
         let spaces = Spaces::of(&tree, xhtml, &segments, &plain);
         let plain = Plain::new(plain);
-        let source = known.unwrap_or_else(|| Arc::new(Source::of(chapter)));
+        let source = Arc::clone(&chapter.xhtml);
         Self {
             spaces,
             plain,
@@ -1863,7 +1847,7 @@ impl ChapterMap {
         if let CountNode::Chunk(chunk) = walked.node {
             let chunk = chunk as u32;
             let from = self.by_chunk.partition_point(|&(c, _)| c < chunk);
-            let text = self.tree.chunk_text(chunk as usize, self.source.xhtml());
+            let text = self.tree.chunk_text(chunk as usize, &self.source);
             let within = utf16.map_or(0, |utf16| plain_within_text(text, utf16));
             let mut picked: Option<(&Segment, usize, usize)> = None;
             let mut inside_text = false;
@@ -2049,7 +2033,7 @@ impl ChapterMap {
         let mut components = self.path_of(segment);
         if let SegmentKind::Text { chunk, base } = segment.kind {
             components.push(Component::Offset(utf16_offset_for_plain(
-                self.tree.chunk_text(chunk as usize, self.source.xhtml()),
+                self.tree.chunk_text(chunk as usize, &self.source),
                 base as usize + plain_within,
             )));
         }
@@ -2396,10 +2380,10 @@ mod tests {
         );
         let chapter = crate::book::ChapterPart {
             href: "c.xhtml".into(),
-            xhtml,
+            xhtml: xhtml.into(),
             ..Default::default()
         };
-        let map = ChapterMap::build(&chapter, None, None);
+        let map = ChapterMap::build(&chapter, None);
         // 章の写しと本文も合わせて、覚えに置く 1 章分。
         let held = chapter.xhtml.len() + map.heap_bytes();
         assert!(held <= 15 * chapter.xhtml.len(), "{held}");
@@ -2410,7 +2394,7 @@ mod tests {
             chapters: (0..chapters)
                 .map(|i| ChapterPart {
                     href: format!("{i}.xhtml"),
-                    xhtml: "<html><body><p>あ</p></body></html>".to_string(),
+                    xhtml: "<html><body><p>あ</p></body></html>".to_string().into(),
                     linear: true,
                     spine_index: i,
                     idref: Some(format!("c{i}")),
@@ -2498,7 +2482,7 @@ mod tests {
     #[test]
     fn steps_behind_the_first_element_do_not_count_what_stands_in_front() {
         let mut book = book();
-        book.chapters[0].xhtml = "<meta/><link/><div>あ</div><p>い</p>".to_string();
+        book.chapters[0].xhtml = "<meta/><link/><div>あ</div><p>い</p>".to_string().into();
         let at = BookPosition::new(0, CharOffset::new(2));
         let cfi = book.cfi_for_position(at).unwrap().unwrap();
         assert_eq!(cfi, "epubcfi(/6/4[chap01ref]!/4/1:0[あ,い])");
@@ -2734,7 +2718,7 @@ mod tests {
     fn book() -> Book {
         let chapter = |href: &str, xhtml: &str, spine_index: usize, idref: &str| ChapterPart {
             href: href.to_string(),
-            xhtml: xhtml.to_string(),
+            xhtml: xhtml.to_string().into(),
             linear: true,
             spine_index,
             itemref_id: Some(idref.to_string()),
@@ -2767,7 +2751,7 @@ mod tests {
     fn book_with_rules() -> Book {
         let chapter = |xhtml: &str, spine_index: usize, idref: &str| ChapterPart {
             href: format!("OEBPS/{idref}.xhtml"),
-            xhtml: xhtml.to_string(),
+            xhtml: xhtml.to_string().into(),
             linear: true,
             spine_index,
             itemref_id: Some(idref.to_string()),
@@ -3036,7 +3020,7 @@ mod tests {
             let book = BookParts {
                 chapters: vec![ChapterPart {
                     href: "a.xhtml".to_string(),
-                    xhtml,
+                    xhtml: xhtml.into(),
                     linear: true,
                     ..Default::default()
                 }],
@@ -3062,7 +3046,7 @@ mod tests {
     fn three_chapter_book() -> Book {
         let chapter = |href: &str, text: &str, spine_index: usize| ChapterPart {
             href: href.to_string(),
-            xhtml: format!("<html><body><p>{text}</p></body></html>"),
+            xhtml: format!("<html><body><p>{text}</p></body></html>").into(),
             linear: true,
             spine_index,
             ..Default::default()
@@ -3168,7 +3152,7 @@ mod tests {
         BookParts {
             chapters: vec![ChapterPart {
                 href: "OEBPS/deep.xhtml".to_string(),
-                xhtml,
+                xhtml: xhtml.into(),
                 linear: true,
                 spine_index: 0,
                 idref: Some("deep".to_string()),
@@ -3215,7 +3199,7 @@ mod tests {
 
     fn one_chapter(xhtml: String) -> Book {
         let mut book = book();
-        book.chapters[0].xhtml = xhtml;
+        book.chapters[0].xhtml = xhtml.into();
         book
     }
 
@@ -3693,7 +3677,7 @@ mod tests {
             let book = BookParts {
                 chapters: vec![ChapterPart {
                     href: "c.xhtml".to_string(),
-                    xhtml: format!("<html><body>{body}</body></html>"),
+                    xhtml: format!("<html><body>{body}</body></html>").into(),
                     linear: true,
                     ..Default::default()
                 }],
@@ -3740,7 +3724,9 @@ mod tests {
             for i in 0..6 {
                 book.chapters.push(crate::book::ChapterPart {
                     href: format!("{i}.xhtml"),
-                    xhtml: "<html><head></head><body><p>本文です。</p></body></html>".to_string(),
+                    xhtml: "<html><head></head><body><p>本文です。</p></body></html>"
+                        .to_string()
+                        .into(),
                     // 同じ番号、同じ id の章と、`itemref` の id と `idref` がぶつかる章を置く。
                     spine_index: if numbered { i / 2 } else { 0 },
                     itemref_id: (i % 3 != 0).then(|| format!("i{}", i / 3)),
@@ -3776,7 +3762,9 @@ mod tests {
         for i in 0..3 {
             let chapter = crate::book::ChapterPart {
                 href: format!("{i}.xhtml"),
-                xhtml: "<html><head></head><body><p>本文です。</p></body></html>".to_string(),
+                xhtml: "<html><head></head><body><p>本文です。</p></body></html>"
+                    .to_string()
+                    .into(),
                 spine_index: i,
                 itemref_id: (i > 0).then(|| "same".to_string()),
                 ..Default::default()

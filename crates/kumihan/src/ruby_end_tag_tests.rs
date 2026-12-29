@@ -244,7 +244,7 @@ fn speech_search_and_headings_see_the_same_text() {
         )
         .unwrap();
         assert_eq!(book.toc[0].label, label, "{inner}");
-        assert_eq!(book.toc[0].char_offset.map(|o| o.get()), Some(0), "{inner}");
+        assert_eq!(book.toc[0].at.map(|o| o.get()), Some(0), "{inner}");
     }
 }
 
@@ -267,7 +267,7 @@ fn a_heading_after_omitted_ruby_end_tags_is_placed_on_its_first_character() {
         let book = crate::formats::parse_html_book(&html, "hint").unwrap();
         let entry = &book.toc[0];
         assert_eq!(entry.label, label, "{body}");
-        let offset = entry.char_offset.unwrap().get();
+        let offset = entry.at.unwrap().get();
         let plain: Vec<char> = chapter_plain_text(&book.chapters[0]).chars().collect();
         // どの例も、見出しの字の並びは本文の中でここにだけ現れる。
         let text = String::from_iter(&plain);
@@ -309,7 +309,7 @@ fn an_unclosed_ruby_keeps_headings_and_images_in_place() {
     let book = crate::formats::parse_html_book(html, "hint").unwrap();
     assert_eq!(chapter_plain_text(&book.chapters[0]), "漢\n題\n本文");
     assert_eq!(book.toc[0].label, "題");
-    assert_eq!(book.toc[0].char_offset.map(|o| o.get()), Some(2));
+    assert_eq!(book.toc[0].at.map(|o| o.get()), Some(2));
 
     let parsed = parse_chapter(
         "<html><body><ruby>漢<rt>かん</rt><p>次<img src=\"a.png\"/>続き</p></body></html>",

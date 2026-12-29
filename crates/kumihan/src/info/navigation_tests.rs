@@ -38,18 +38,6 @@ fn info_of(bytes: &[u8], format: Format) -> BookInfo {
         .unwrap()
 }
 
-/// 2 つの読みで同じになる部分。フラグメントを指す行の文字位置は、
-/// 開いた本だけが知っている。
-fn without_offsets(entries: &[TocEntry]) -> Vec<TocEntry> {
-    let mut entries = entries.to_vec();
-    for entry in &mut entries {
-        if entry.fragment.is_some() {
-            entry.char_offset = None;
-        }
-    }
-    entries
-}
-
 fn toc_warnings(warnings: &[BookWarning]) -> Vec<BookWarning> {
     warnings
         .iter()
@@ -69,23 +57,18 @@ fn assert_navigation_matches(bytes: &[u8], format: Format, what: &str) -> BookIn
     let info = info_of(bytes, format);
     let book = with_navigation().open_bytes(bytes, format).unwrap();
     let navigation = info.navigation().expect(what);
-    assert_eq!(navigation.toc(), without_offsets(book.toc()), "{what}: toc");
+    assert_eq!(navigation.toc(), book.toc().to_vec(), "{what}: toc");
     assert_eq!(
         navigation.landmarks(),
-        without_offsets(book.landmarks()),
+        book.landmarks().to_vec(),
         "{what}: landmarks"
     );
     assert_eq!(
         navigation.page_list(),
-        without_offsets(book.page_list()),
+        book.page_list().to_vec(),
         "{what}: page list"
     );
-    let mut guide = book.guide().to_vec();
-    for entry in &mut guide {
-        if entry.fragment.is_some() {
-            entry.char_offset = None;
-        }
-    }
+    let guide = book.guide().to_vec();
     assert_eq!(navigation.guide(), guide, "{what}: guide");
     let chapters: Vec<_> = navigation
         .chapters()
@@ -219,8 +202,6 @@ mod epub {
         let navigation = info.navigation().unwrap();
         assert_eq!(navigation.toc()[0].label, "一");
         assert_eq!(navigation.toc()[1].level, 1);
-        assert_eq!(navigation.toc()[0].char_offset.map(|o| o.get()), Some(0));
-        assert_eq!(navigation.toc()[1].char_offset, None);
         assert_eq!(navigation.toc()[2].chapter_index, Some(1));
         let spine: Vec<_> = navigation
             .chapters()
@@ -488,7 +469,7 @@ mod mobi {
     fn without_positions(toc: &[TocEntry]) -> Vec<TocEntry> {
         let mut toc = toc.to_vec();
         for entry in &mut toc {
-            entry.char_offset = None;
+            entry.at = None;
         }
         toc
     }

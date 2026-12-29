@@ -21,7 +21,7 @@ fn lines(css: &str, body: &str, vertical: bool) -> Vec<f32> {
     let book = BookParts {
         chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -304,7 +304,8 @@ fn box_lines(css: &str) -> Vec<f32> {
                 "<html><body><p>あ<span style=\"position:absolute;top:100px;left:0;width:200px\">\
                  {}</span></p></body></html>",
                 "い".repeat(27)
-            ),
+            )
+            .into(),
             linear: true,
             ..Default::default()
         }],

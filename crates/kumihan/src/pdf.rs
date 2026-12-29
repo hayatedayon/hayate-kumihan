@@ -37,7 +37,6 @@ use crate::book::{
     BookWarningKind, Cover, Error, FixedLayoutImage, FixedLayoutPage, Metadata,
     PublicationRendition, Rendition, Result, TocEntry,
 };
-use crate::location::CharOffset;
 use crate::pdf_tail::Tail;
 
 mod column;
@@ -3158,7 +3157,7 @@ pub(crate) fn outline_toc<'c, O: Objects + 'c>(
             fragment: None,
             level: item.level,
             chapter_index,
-            char_offset: Some(CharOffset::new(0)),
+            at: None,
             epub_type: None,
         });
     }
@@ -3518,7 +3517,7 @@ fn parse_pdf_book_unguarded(
         widths.recycle(text);
         chapters.push(ChapterPart {
             href: page_href(index),
-            xhtml,
+            xhtml: xhtml.into(),
             linear: true,
             spine_index: index,
             idref: None,

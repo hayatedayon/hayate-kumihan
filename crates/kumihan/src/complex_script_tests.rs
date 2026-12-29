@@ -18,7 +18,7 @@ fn lines(body: &str, css: &str, vertical: bool, width: f32) -> Vec<Vec<GlyphPlac
     let book = Inner {
         chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],

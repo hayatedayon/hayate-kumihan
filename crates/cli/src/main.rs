@@ -75,7 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             entry.label,
             entry.href,
             entry.chapter_index,
-            entry.char_offset
+            book.toc_position(entry)?.map(|at| at.position.char_offset)
         );
     }
     let scale: f32 = match args.iter().position(|a| a == "--scale") {
@@ -200,11 +200,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for link in page_data.links() {
         let rect = link.rect();
         let (chapter, offset) = match link.target() {
-            hayate_kumihan::display::LinkTarget::Internal {
-                chapter_index,
-                char_offset,
-                ..
-            } => (Some(*chapter_index), *char_offset),
+            hayate_kumihan::display::LinkTarget::Internal { chapter_index, .. } => (
+                Some(*chapter_index),
+                book.link_position(link.target())?
+                    .map(|at| at.position.char_offset),
+            ),
             _ => (None, None),
         };
         println!(

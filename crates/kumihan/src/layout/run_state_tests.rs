@@ -90,7 +90,8 @@ fn red_book(count: usize) -> Book {
              <ul><li class=\"l\">項目</li></ul><p class=\"b\">末尾</p><!--{}--></body></html>",
             // 並行の組版になる大きさ（章の合計が 16 KiB 以上）にする。
             "x".repeat(6000)
-        );
+        )
+        .into();
     }
     book.css = ".a, rt, .s, td.c, li.l, .b { color: #f00 } \
                 .b::before { content: \"前\"; color: #f00 } \
@@ -175,7 +176,8 @@ fn the_glyphs_of_a_formula_count_towards_the_items_of_a_block() {
     book.chapters[0].xhtml = format!(
         "<html><body><p><math xmlns=\"http://www.w3.org/1998/Math/MathML\">{formula}</math>\
          <span>\u{10fffe}</span></p></body></html>"
-    );
+    )
+    .into();
     let whole = lay(&mut fs, &book, None);
     assert!(
         whole.missing_chars.contains(&'\u{10fffe}'),

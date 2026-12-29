@@ -42,7 +42,7 @@ fn escaped(c: char) -> Option<&'static str> {
 pub(crate) fn chapter(href: &str, xhtml: String, spine_index: usize) -> ChapterPart {
     ChapterPart {
         href: href.to_string(),
-        xhtml,
+        xhtml: xhtml.into(),
         linear: true,
         spine_index,
         idref: None,
@@ -190,7 +190,7 @@ pub(crate) fn heading_toc(chapters: &[ChapterPart], href: &str) -> Vec<TocEntry>
             fragment: None,
             level,
             chapter_index: Some(0),
-            char_offset: offset.map(CharOffset::new),
+            at: offset.map(CharOffset::new),
             epub_type: None,
         });
     }

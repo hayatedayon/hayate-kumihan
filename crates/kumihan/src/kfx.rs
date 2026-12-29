@@ -47,7 +47,6 @@ use crate::book::{
 use crate::formats::{escape_html, push_escaped};
 use crate::formats::{KfxHeader, KFX_HEADER_BYTES};
 use crate::image::image_dimensions;
-use crate::location::CharOffset;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -2705,7 +2704,7 @@ fn build_book(
             xhtml: format!(
                 "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>{}</title></head><body>{body}</body></html>",
                 escape_html(&book.title)
-            ),
+            ).into(),
             linear: true,
             spine_index: chapter_index,
             idref: None,
@@ -3016,7 +3015,7 @@ fn read_toc_entries(
                 fragment: None,
                 level,
                 chapter_index: Some(chapter_index),
-                char_offset: Some(CharOffset::new(0)),
+                at: None,
                 epub_type: None,
             });
             level + 1
@@ -4136,7 +4135,8 @@ mod tests {
                 xhtml: "<html><body><p class=\"k\">XQZW</p>\
                         <p>plain <span class=\"m\">mm</span> plain</p>\
                         <p>GEORGIA</p></body></html>"
-                    .to_string(),
+                    .to_string()
+                    .into(),
                 linear: true,
                 ..Default::default()
             }],

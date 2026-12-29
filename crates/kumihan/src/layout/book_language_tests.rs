@@ -134,7 +134,9 @@ pub(crate) fn assert_metadata_reaches_layout(opened: &Book, want: HanForm) {
         title: "題".into(),
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: "<html><body><p>漢字の本文です。</p></body></html>".into(),
+            xhtml: "<html><body><p>漢字の本文です。</p></body></html>"
+                .to_string()
+                .into(),
             linear: true,
             spine_index: 0,
             idref: None,
@@ -179,7 +181,8 @@ pub(crate) fn plain_book(language: Option<&str>, chapters: usize) -> Book {
                 xhtml: format!(
                     "<html><body><p>{}</p></body></html>",
                     "漢字本文".repeat(400)
-                ),
+                )
+                .into(),
                 linear: true,
                 spine_index,
                 idref: None,

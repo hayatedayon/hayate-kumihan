@@ -412,11 +412,6 @@ fn an_ncx_only_epub2_has_the_table_of_contents_of_the_full_opening() {
     assert_eq!(toc(&info)[1].level, 1);
     assert_eq!(toc(&info)[1].fragment.as_deref(), Some("a"));
     assert_eq!(toc(&info)[3].href, "https://example.com/x");
-    // The position of a fragment needs the chapter's text, which the lazy
-    // opening does not read. An entry without a fragment starts the chapter.
-    assert_eq!(toc(&info)[0].char_offset, book.toc[0].char_offset);
-    assert!(book.toc[1].char_offset.is_some());
-    assert_eq!(toc(&info)[1].char_offset, None);
     let _ = std::fs::remove_file(path);
 }
 

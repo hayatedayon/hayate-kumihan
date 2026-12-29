@@ -596,7 +596,7 @@ mod tag_name_tests {
         let read = |xhtml: &str| {
             let chapter = crate::book::ChapterPart {
                 href: "a.xhtml".into(),
-                xhtml: xhtml.into(),
+                xhtml: xhtml.to_string().into(),
                 ..Default::default()
             };
             crate::book::chapter_plain_text(&chapter)

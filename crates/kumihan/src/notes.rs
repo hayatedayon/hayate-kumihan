@@ -1050,6 +1050,45 @@ pub fn footnote_for_href(book: &Book, href: &str) -> crate::Result<Option<Footno
     })
 }
 
+/// 読んでいない章の場所を埋める、中身の無い章。
+fn not_read() -> ParsedChapter {
+    ParsedChapter {
+        blocks: Vec::new(),
+        elems: ElemTable::default(),
+        plain_text: String::new(),
+        anchors: HashMap::new(),
+        semantics: Vec::new(),
+        headings: Vec::new(),
+        objects: Vec::new(),
+    }
+}
+
+/// [`footnote_for_href`] と同じ答えを、本に覚えた注の一覧から出す。一覧は初めて呼ばれたときに
+/// 全部の章を読んで作り、その後の呼び出しは行き先の章だけを読む。
+///
+/// 行き先の章だけでは決められない。型の無い注は、どの章のどのリンクが指すかで決まるため。
+pub(crate) fn note_for_link(book: &Book, href: &str) -> crate::Result<Option<Footnote>> {
+    crate::book::guard(|| {
+        let path = href.split_once('#').map_or(href, |(path, _)| path);
+        let Some(target) = book.anchors.chapter(book, path) else {
+            return Ok(None);
+        };
+        let set = book
+            .anchors
+            .notes(|| Ok(collect_footnotes(book, &read_chapters(book)?)))?;
+        let (notes, textless) = &*set;
+        // 引くのは行き先の章だけなので、ほかの章は空にしておく。
+        let mut parsed: Vec<ParsedChapter> = (0..book.chapters.len()).map(|_| not_read()).collect();
+        parsed[target] = crate::contents::read_chapter(book, target)?;
+        let chapters = HashMap::from([(path, target)]);
+        let (Some(chapter), Some(offset)) = resolve_target(&chapters, &parsed, href) else {
+            return Ok(None);
+        };
+        let index = NoteLookup::new(&parsed, notes, textless).find(chapter, offset.get(), href);
+        Ok(index.and_then(|index| notes.get(index).cloned()))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1108,7 +1147,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, xhtml)| ChapterPart {
                     href: format!("OEBPS/chap{}.xhtml", i + 1),
-                    xhtml: xhtml.to_string(),
+                    xhtml: xhtml.to_string().into(),
                     linear: true,
                     spine_index: i,
                     ..Default::default()
