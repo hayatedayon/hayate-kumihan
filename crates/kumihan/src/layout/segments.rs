@@ -3546,14 +3546,17 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                             let (bold, italic) = (bold || emphasis.0, italic || emphasis.1);
                             let known = svg_fonts
                                 .as_ref()
-                                .map(|(_, known, kb, ki)| {
-                                    families.is_subset(known) && (!bold || *kb) && (!italic || *ki)
+                                .map(|(_, known, kb, ki, table)| {
+                                    families.is_subset(known)
+                                        && (!bold || *kb)
+                                        && (!italic || *ki)
+                                        && table.is_same(font_aliases)
                                 })
                                 .unwrap_or(false);
                             if !known {
                                 let (mut all, kb, ki) = svg_fonts
                                     .take()
-                                    .map(|(_, known, kb, ki)| (known, kb, ki))
+                                    .map(|(_, known, kb, ki, _)| (known, kb, ki))
                                     .unwrap_or_default();
                                 all.extend(families);
                                 let (bold, italic) = (bold || kb, italic || ki);
@@ -3573,7 +3576,7 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                                     han,
                                     &generics,
                                 );
-                                *svg_fonts = Some((db, all, bold, italic));
+                                *svg_fonts = Some((db, all, bold, italic, font_aliases.clone()));
                             }
                         }
                         let fonts = svg_fonts.as_ref().map(|(db, ..)| db);

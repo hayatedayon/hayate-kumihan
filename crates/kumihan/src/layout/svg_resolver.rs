@@ -51,6 +51,31 @@ impl Faces {
     }
 }
 
+/// 本の `@font-face` の family で引く面。一覧の順（先に引く面が先）。
+pub(super) struct NamedFace {
+    /// 小文字の family。
+    pub(super) family: String,
+    pub(super) weight: u16,
+    pub(super) weight_max: u16,
+    pub(super) italic: bool,
+    pub(super) id: ID,
+    /// 頭の面にするときの面。先に引く面の範囲の字を持たないので、その字は代わりとして引き直す。
+    pub(super) primary: ID,
+    /// 面の `unicode-range`。空はすべての字。
+    pub(super) ranges: Arc<[(u32, u32)]>,
+}
+
+impl NamedFace {
+    fn covers(&self, c: char) -> bool {
+        let code = u32::from(c);
+        self.ranges.is_empty()
+            || self
+                .ranges
+                .iter()
+                .any(|&(lo, hi)| (lo..=hi).contains(&code))
+    }
+}
+
 /// 代わりの字体を探すための、字体の一覧に添える情報。
 #[derive(Default)]
 pub(super) struct Fallback {
@@ -58,6 +83,10 @@ pub(super) struct Fallback {
     pub(super) order: Vec<String>,
     /// 本の字体の面。総当たりでは選ばない。
     pub(super) book: HashSet<ID>,
+    /// 本の字体の、`@font-face` の family で引く面。
+    pub(super) named: Vec<NamedFace>,
+    /// 本の字体の内部の名前を `svg` に書く形にした物から、その family。
+    pub(super) written: HashMap<String, String>,
     /// 字体の指定を見分ける値を作る種。
     seed: RandomState,
     memo: Mutex<Memo>,
@@ -120,6 +149,10 @@ impl Fallback {
 
 /// 解析 1 回分の字体の選び方。鍵は面の並びの番号。
 pub(super) struct SvgResolver<'a> {
+    /// 本の字体を `@font-face` の family で引くか。章に書いた `svg` だけで、`img` が指す絵では引かない。
+    book_names: bool,
+    /// `text` に書かれた字。本の字体があるときだけ集める。
+    text: HashSet<char>,
     db: Arc<Database>,
     faces: Arc<Faces>,
     fallback: Option<&'a Fallback>,
@@ -132,10 +165,78 @@ impl<'a> SvgResolver<'a> {
             None => Faces::of(&db),
         };
         Self {
+            book_names: false,
+            text: HashSet::new(),
             db,
             faces,
             fallback,
         }
+    }
+
+    pub(super) fn with_book_names(mut self, book_names: bool) -> Self {
+        self.book_names = book_names;
+        self
+    }
+
+    pub(super) fn with_text_of(mut self, document: &resvg::usvg::roxmltree::Document<'_>) -> Self {
+        if self
+            .fallback
+            .is_none_or(|fallback| fallback.named.is_empty())
+        {
+            return self;
+        }
+        let written = document.descendants().filter(|node| {
+            node.is_text() && node.ancestors().any(|up| up.tag_name().name() == "text")
+        });
+        for node in written {
+            let text = node.text().unwrap_or_default().trim();
+            self.text.extend(text.chars());
+        }
+        self
+    }
+
+    /// 本の家族の頭の面。書かれた字を受け持つ面のうち、空白を範囲に持つ最初の面。どの面も字を
+    /// 受け持たなければ無い（面を読まない）。
+    fn book_primary<'f>(&self, book: &[&'f NamedFace]) -> Option<&'f NamedFace> {
+        let taken: HashSet<ID> = self
+            .text
+            .iter()
+            .filter_map(|&c| book.iter().find(|face| face.covers(c)))
+            .map(|face| face.id)
+            .collect();
+        let taken = || book.iter().copied().filter(|face| taken.contains(&face.id));
+        taken()
+            .find(|face| face.covers(' '))
+            .or_else(|| taken().next())
+    }
+
+    /// `family` が本の `@font-face` の family なら、太さと傾きの合う面。本文と同じく、家族の中で
+    /// 傾き、太さの順に選び、同じ指定の面を宣言の順に並べる。
+    fn book_faces<'f>(&'f self, family: &FontFamily, font: &Font) -> Vec<&'f NamedFace> {
+        let (Some(fallback), FontFamily::Named(name)) = (self.fallback, family) else {
+            return Vec::new();
+        };
+        let lower = name.to_ascii_lowercase();
+        // 本文の家族を継いだ字は、内部の名前で来る。
+        let name = fallback.written.get(&lower).unwrap_or(&lower);
+        if !self.book_names && !fallback.written.contains_key(&lower) {
+            return Vec::new();
+        }
+        let italic = Style::from(font.style()) != Style::Normal;
+        let rank = |face: &NamedFace| {
+            u32::from(face.italic != italic) * 1_000_000
+                + crate::font_order::css_weight_rank(font.weight(), face.weight, face.weight_max)
+        };
+        let named = || fallback.named.iter().filter(|face| face.family == *name);
+        let Some(best) = named().min_by_key(|face| rank(face)) else {
+            return Vec::new();
+        };
+        named()
+            .filter(|face| {
+                (face.italic, face.weight, face.weight_max)
+                    == (best.italic, best.weight, best.weight_max)
+            })
+            .collect()
     }
 
     fn key(&self, id: ID) -> Option<FontKey> {
@@ -157,13 +258,23 @@ impl<'a> SvgResolver<'a> {
             self.key(*id)
                 .is_some_and(|key| !used.contains(&key) && fallback.has(&self.db, *id, c))
         };
-        let named = font
-            .families()
-            .iter()
-            .map(family_of)
-            .chain(fallback.order.iter().map(|name| Family::Name(name)));
-        for family in named {
-            if let Some(id) = self.query(&[family], font).filter(usable) {
+        for family in font.families() {
+            let book = self.book_faces(family, font);
+            let found = if book.is_empty() {
+                self.query(&[family_of(family)], font).filter(usable)
+            } else {
+                // 範囲に無い面は、読まない（後でほどく面はほどかない）。
+                book.iter()
+                    .filter(|face| face.covers(c))
+                    .map(|face| face.id)
+                    .find(usable)
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        for name in &fallback.order {
+            if let Some(id) = self.query(&[Family::Name(name)], font).filter(usable) {
                 return Some(id);
             }
         }
@@ -185,9 +296,19 @@ fn family_of(family: &FontFamily) -> Family<'_> {
 
 impl FontResolver for SvgResolver<'_> {
     fn select_font(&self, font: &Font) -> Option<FontKey> {
-        let mut families: Vec<Family<'_>> = font.families().iter().map(family_of).collect();
-        families.push(Family::Serif);
-        self.key(self.query(&families, font)?)
+        for family in font.families() {
+            let book = self.book_faces(family, font);
+            // 本の家族は、同じ名前のシステムの字体を隠す。
+            let found = if book.is_empty() {
+                self.query(&[family_of(family)], font)
+            } else {
+                self.book_primary(&book).map(|face| face.primary)
+            };
+            if let Some(id) = found {
+                return self.key(id);
+            }
+        }
+        self.key(self.query(&[Family::Serif], font)?)
     }
 
     fn select_fallback(&self, c: char, font: &Font, used: &[FontKey]) -> Option<FontKey> {

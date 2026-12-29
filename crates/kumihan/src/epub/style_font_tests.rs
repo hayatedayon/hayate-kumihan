@@ -1054,7 +1054,42 @@ fn fonts_past_the_limit_on_expanded_size_are_left_out_and_told() {
     assert_eq!(warned(Some(300_000)), (1, 1));
 }
 
-/// `svg` の字のための字体の一覧を作っても、使わない面はほどかない。
+/// `svg` の字を持つ章の本を開いて組み、SVG の画素と、ほどいた字体の数を答える。
+#[cfg(feature = "svg")]
+fn svg_picture(
+    engine: &Engine,
+    fonts: &[(&str, Vec<u8>)],
+    style: &str,
+    family: &str,
+    text: &str,
+) -> (Vec<u8>, (usize, usize)) {
+    let body = format!(
+        "<p>A</p><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"40\">\
+         <text x=\"0\" y=\"30\" font-family=\"{family}\" font-size=\"20\">{text}</text></svg>"
+    );
+    let book = Epub {
+        chapters: &[chapter(style, &body)],
+        sheet: None,
+        fonts,
+        encryption: None,
+    }
+    .open();
+    let mut session = engine.session(book).unwrap();
+    let layout = session.layout(&LayoutSettings::default()).unwrap();
+    let pixels = layout
+        .pages
+        .iter()
+        .flat_map(|page| &page.items)
+        .find_map(|item| match item {
+            crate::DisplayItem::Image(image) => Some(image.image.decode().unwrap().data.clone()),
+            _ => None,
+        })
+        .expect("the SVG is an image");
+    (pixels, engine.fonts.lazy_fonts())
+}
+
+/// `svg` の字の字体は、書かれた字を受け持つ面だけをほどく。名前が書かれていても、字が無ければ
+/// ほどかない。
 #[cfg(feature = "svg")]
 #[test]
 fn faces_an_svg_does_not_use_stay_packed() {
@@ -1064,23 +1099,41 @@ fn faces_an_svg_does_not_use_stay_packed() {
         part("Bk", "s.woff", "U+0-FF"),
         part("Other", "i.woff", "U+0E00-0E7F")
     );
-    let body = "<p>A</p><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"40\">\
-                <text x=\"0\" y=\"30\" font-family=\"Bk\" font-size=\"20\">A</text></svg>";
-    let book = Epub {
-        chapters: &[chapter(&style, body)],
-        sheet: None,
-        fonts: &fonts,
-        encryption: None,
+    let expanded = |family: &str, text: &str| {
+        let engine = engine();
+        svg_picture(&engine, &fonts, &style, family, text).1
+    };
+    assert_eq!(expanded("Bk", "A"), (1, 2));
+    // 本文が使う面のほかは、名指ししただけではほどかない。
+    assert_eq!(expanded("Other", "A"), (1, 2));
+    assert_eq!(expanded("Other, Bk", "A"), (1, 2));
+    assert_eq!(expanded("Other", "ก"), (2, 2));
+}
+
+/// `svg` の字の絵は、面を後でほどくかと、本を開いた順で変わらない。字体の中の名前では引けない。
+#[cfg(feature = "svg")]
+#[test]
+fn an_svg_does_not_change_with_when_a_face_is_expanded() {
+    let packed = [("s.f", woff(SERIF, 0)), ("i.f", woff(INDIC, 0))];
+    let plain = [("s.f", SERIF.to_vec()), ("i.f", INDIC.to_vec())];
+    let style = format!(
+        "{}{}{BK}",
+        part("Bk", "s.f", "U+0-10FFFF"),
+        part("Bk", "i.f", "U+0E00-0E7F")
+    );
+    for family in ["Bk", "HayateTestSerif", "NoSuchFamily"] {
+        let of = |engine: &Engine, fonts: &[(&str, Vec<u8>)]| {
+            svg_picture(engine, fonts, &style, family, "Aก").0
+        };
+        let fresh = of(&engine(), &plain);
+        assert_eq!(of(&engine(), &packed), fresh, "{family}");
+        let shared = engine();
+        assert_eq!(of(&shared, &packed), fresh, "{family}");
+        assert_eq!(of(&shared, &plain), fresh, "{family}");
+        let shared = engine();
+        assert_eq!(of(&shared, &plain), fresh, "{family}");
+        assert_eq!(of(&shared, &packed), fresh, "{family}");
     }
-    .open();
-    let engine = engine();
-    let mut session = engine.session(book).unwrap();
-    let layout = session.layout(&LayoutSettings::default()).unwrap();
-    assert!(layout.pages.iter().any(|page| page
-        .items
-        .iter()
-        .any(|item| matches!(item, crate::DisplayItem::Image(_)))));
-    assert_eq!(engine.fonts.lazy_fonts(), (1, 2));
 }
 
 /// `SERIF` の写しで、字体が名乗る太さと傾きだけを替えた物。

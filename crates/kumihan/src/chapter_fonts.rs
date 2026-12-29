@@ -239,6 +239,11 @@ impl FontTable {
         }))
     }
 
+    /// 同じ中身を分け合う一覧か。
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// 内部の名前が `actual` の面が、初めて読むときにほどく面か。
     pub(crate) fn is_lazy(&self, actual: &str) -> bool {
         self.0.lazy && self.0.list.iter().any(|a| a.lazy && a.actual == actual)

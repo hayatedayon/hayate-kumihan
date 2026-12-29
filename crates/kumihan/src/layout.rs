@@ -142,6 +142,8 @@ mod svg;
 #[cfg(feature = "svg")]
 mod svg_expand;
 #[cfg(feature = "svg")]
+mod svg_ranged;
+#[cfg(feature = "svg")]
 mod svg_resolver;
 mod table;
 mod table_roles;

@@ -3566,10 +3566,11 @@ mod tests {
         assert_eq!(engine.fonts.lock().book_fonts.len(), 1);
     }
 
-    /// SVG の `<text>` は、本の字体を、字体のファイルが持つ家族名で引く（内部の名前でなく）。
+    /// SVG の `<text>` は、本の字体を `@font-face` の family の名前で引く。字体のファイルが持つ家族名
+    /// では引かない。
     #[cfg(feature = "svg")]
     #[test]
-    fn svg_text_finds_the_font_of_the_book_by_its_own_family_name() {
+    fn svg_text_finds_the_font_of_the_book_by_the_name_of_its_font_face() {
         let svg = |family: &str| {
             format!(
                 "<html><body><svg width=\"300\" height=\"80\" xmlns=\"http://www.w3.org/2000/svg\">\
@@ -3595,28 +3596,157 @@ mod tests {
                 })
                 .expect("the SVG is an image")
         };
-        // 幅の違う 2 つの字体は、SVG の字を違う幅で描く。字体のファイルの家族名で引けていれば、結果が分かれる。
-        let wide = render(
-            &Engine::new(),
-            "HayateSwapFont_",
-            font_with_widths("HayateSwapFont_", 200),
-        );
-        let narrow = render(
-            &Engine::new(),
-            "HayateSwapFont_",
-            font_with_widths("HayateSwapFont_", 50),
-        );
+        let font = |width| font_with_widths("HayateSwapFont_", width);
+        // 幅の違う 2 つの字体は、SVG の字を違う幅で描く。引けていれば、結果が分かれる。
+        let wide = render(&Engine::new(), "Emb", font(200));
+        let narrow = render(&Engine::new(), "Emb", font(50));
         assert_ne!(
             wide, narrow,
             "the SVG text did not use the font of the book"
         );
-        // 本の字体を持たない側（家族名が見つからない）とも違う: 字は本の字体で描かれている。
-        let none = render(
-            &Engine::new(),
-            "NoSuchFamily",
-            font_with_widths("HayateSwapFont_", 200),
+        // 大文字と小文字は分けない。
+        assert_eq!(render(&Engine::new(), "'eMB'", font(200)), wide);
+        // 字体のファイルの家族名では引けない（名前の無い家族と同じ）。
+        assert_eq!(
+            render(&Engine::new(), "HayateSwapFont_", font(200)),
+            render(&Engine::new(), "NoSuchFamily", font(200))
         );
-        assert_ne!(wide, none);
+        assert_ne!(render(&Engine::new(), "NoSuchFamily", font(200)), wide);
+        // SVG そのものの章でも同じく引く。
+        let alone = |family: &str| {
+            let mut book = book_with_font("Emb", font(200), "x");
+            book.chapters[0].xhtml = format!(
+                "<svg width=\"300\" height=\"80\" xmlns=\"http://www.w3.org/2000/svg\">\
+                 <text x=\"10\" y=\"50\" font-size=\"40\" font-family=\"{family}\">wide</text></svg>"
+            )
+            .into();
+            let pages = Engine::new()
+                .session(book)
+                .unwrap()
+                .layout(&settings())
+                .unwrap()
+                .pages;
+            pages
+                .iter()
+                .flat_map(|page| &page.items)
+                .find_map(|item| match item {
+                    DisplayItem::Image(image) => Some(image.image.decode().unwrap().data.clone()),
+                    _ => None,
+                })
+                .expect("the SVG is an image")
+        };
+        assert_ne!(alone("Emb"), alone("NoSuchFamily"));
+    }
+
+    /// `img` が指す SVG の字は、ブラウザーと同じく、本の字体を `@font-face` の family で引かない。
+    #[cfg(feature = "svg")]
+    #[test]
+    fn an_svg_of_an_img_does_not_find_the_font_of_the_book_by_family() {
+        let render = |family: &str| {
+            let font = font_with_widths("HayateSwapFont_", 200);
+            let mut book = book_with_font("Emb", font, "x");
+            book.chapters[0].xhtml = "<html><body><img src=\"a.svg\"/></body></html>"
+                .to_string()
+                .into();
+            let svg = format!(
+                "<svg width=\"300\" height=\"80\" xmlns=\"http://www.w3.org/2000/svg\">\
+                 <text x=\"10\" y=\"50\" font-size=\"40\" font-family=\"{family}\">wide</text></svg>"
+            );
+            book.images
+                .insert("a.svg".to_string(), svg.into_bytes().into());
+            let engine = Engine::new();
+            let pages = engine
+                .session(book)
+                .unwrap()
+                .layout(&settings())
+                .unwrap()
+                .pages;
+            pages
+                .iter()
+                .flat_map(|page| &page.items)
+                .find_map(|item| match item {
+                    DisplayItem::Image(image) => Some(image.image.decode().unwrap().data.clone()),
+                    _ => None,
+                })
+                .expect("the SVG is an image")
+        };
+        assert_eq!(render("Emb"), render("NoSuchFamily"));
+    }
+
+    /// SVG の字は、同じ family の面を `unicode-range` で字ごとに選ぶ。
+    #[cfg(feature = "svg")]
+    #[test]
+    fn svg_text_takes_the_face_of_the_range_of_each_character() {
+        // `faces` は宣言の順で、幅と範囲。
+        let render = |faces: &[(u32, &str)], text: &str| {
+            let css: String = faces
+                .iter()
+                .enumerate()
+                .map(|(i, (_, range))| {
+                    format!(
+                        "@font-face {{ font-family: Two; src: url(f{i}.ttf); \
+                         font-weight: 400; font-style: normal; unicode-range: {range}; }} "
+                    )
+                })
+                .collect();
+            let mut book = BookParts {
+                title: "t".to_string(),
+                chapters: vec![ChapterPart {
+                    href: "c.xhtml".to_string(),
+                    xhtml: format!(
+                        "<html><body><svg width=\"300\" height=\"80\" \
+                         xmlns=\"http://www.w3.org/2000/svg\"><text x=\"10\" y=\"50\" \
+                         font-size=\"40\" {text}>wide</text></svg></body></html>"
+                    )
+                    .into(),
+                    linear: true,
+                    ..Default::default()
+                }],
+                css: "svg { font-family: Two }".to_string(),
+                css_files: vec![(
+                    "s.css".to_string(),
+                    format!("{css}svg {{ font-family: Two }}"),
+                )],
+                ..Default::default()
+            };
+            for (i, &(width, _)) in faces.iter().enumerate() {
+                book.fonts.insert(
+                    format!("f{i}.ttf"),
+                    Arc::new(font_with_widths("HayateSwapFont_", width)),
+                );
+            }
+            let engine = Engine::new();
+            let pages = engine
+                .session(book.into_book())
+                .unwrap()
+                .layout(&settings())
+                .unwrap()
+                .pages;
+            pages
+                .iter()
+                .flat_map(|page| &page.items)
+                .find_map(|item| match item {
+                    DisplayItem::Image(image) => Some(image.image.decode().unwrap().data.clone()),
+                    _ => None,
+                })
+                .expect("the SVG is an image")
+        };
+        const ALL: &str = "U+0-10FFFF";
+        // 名指しした時も、本文の家族を継ぐ時も同じ。
+        for attr in ["font-family=\"Two\"", ""] {
+            let wide = render(&[(200, ALL)], attr);
+            let narrow = render(&[(50, ALL)], attr);
+            let mixed = render(&[(200, ALL), (50, "U+77")], attr);
+            assert_ne!(wide, narrow, "{attr:?}");
+            assert_ne!(mixed, wide, "{attr:?}");
+            assert_ne!(mixed, narrow, "{attr:?}");
+            // 範囲の字が無い面は、何も変えない。
+            assert_eq!(
+                render(&[(200, ALL), (50, "U+4E00")], attr),
+                wide,
+                "{attr:?}"
+            );
+        }
     }
 
     /// 字体を持ち、並列に組める大きさの本。

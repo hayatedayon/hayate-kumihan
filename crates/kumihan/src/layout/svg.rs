@@ -237,6 +237,7 @@ pub(super) type SvgFontCache = Option<(
     std::collections::HashSet<String>,
     bool,
     bool,
+    crate::chapter_fonts::FontTable,
 )>;
 
 /// 検査を通った SVG。持つのは中身と、描くのに要る本の画像と字体だけで、画素は
@@ -264,6 +265,9 @@ pub(crate) struct SvgImage {
     fonts: Option<Arc<SvgFontDb>>,
     /// 中のラスタ画像を描くか（描く費用が上限を超える SVG は図形だけを描く）。
     draw_images: bool,
+    /// 本の字体を `@font-face` の family で引くか。章に書いた `svg` だけで、`img` が指す絵では引かない
+    /// （ブラウザーでも、画像の SVG は章の `@font-face` を引けない）。
+    book_names: bool,
     /// 木の大きさ（SVG の単位）。
     size: (f32, f32),
     /// `<image>` のうち、組むときに描けないと分かるものがある。
@@ -347,6 +351,7 @@ pub(super) fn open_svg(
     // 字が多すぎれば、字体を渡さずに解析する（usvg は字を図形にせず、ほかは描く）。
     let text_left_out = expanded.chars > MAX_SVG_TEXT_CHARS as u64;
     let fonts = svg_fonts.filter(|_| !text_left_out && svg_has_text(bytes));
+    let book_names = book_images.is_some();
     // 引けた本の画像は、描くときのために控える。
     let taken = std::sync::Mutex::new(Vec::<(String, Arc<[u8]>)>::new());
     let take = |name: &str| {
@@ -368,9 +373,15 @@ pub(super) fn open_svg(
     // 上限を超えるときは、画像を引かずに解析し直す（SVG の図形は描くが、ラスタ画像は描かない）。
     stop_if_cancelled()?;
     let turned = Turned::new(Vec::new(), true);
-    let (mut tree, resolved, refused_image, refused_names) =
-        parse_svg(&document, fonts, recording.as_ref(), true, &turned)
-            .ok_or(Refused::Unreadable)?;
+    let (mut tree, resolved, refused_image, refused_names) = parse_svg(
+        &document,
+        fonts,
+        book_names,
+        recording.as_ref(),
+        true,
+        &turned,
+    )
+    .ok_or(Refused::Unreadable)?;
     // 画像を引いて解析した木から拾う。下で画像を引かずに解析し直すと、画像は木に残らない。
     if let Some(pictures) = pictures.filter(|_| !svg_has_text(bytes)) {
         let taken = taken
@@ -383,7 +394,7 @@ pub(super) fn open_svg(
     // 画像を引かない解析では、引けた画像もすべて描かない。
     let refused_image = refused_image || !draw_images;
     if !draw_images {
-        tree = parse_svg(&document, fonts, None, false, &turned)
+        tree = parse_svg(&document, fonts, book_names, None, false, &turned)
             .ok_or(Refused::Unreadable)?
             .0;
     }
@@ -431,7 +442,13 @@ pub(super) fn open_svg(
         .fold(copied, |sum, (_, png)| sum.saturating_add(png.len()));
     let data = Arc::clone(bytes);
     let fonts = fonts.cloned();
-    let key = picture_key(&data, &book_images, draw_images, fonts.as_deref());
+    let key = picture_key(
+        &data,
+        &book_images,
+        draw_images,
+        book_names,
+        fonts.as_deref(),
+    );
     Ok(SvgImage {
         text_left_out,
         data,
@@ -445,6 +462,7 @@ pub(super) fn open_svg(
         book_images,
         fonts,
         draw_images,
+        book_names,
         size,
         refused_image,
         refused_names,
@@ -477,6 +495,7 @@ impl SvgImage {
         let same_bytes = |a: &Arc<[u8]>, b: &Arc<[u8]>| Arc::ptr_eq(a, b) || a == b;
         same_bytes(&self.data, &other.data)
             && self.chapter_href == other.chapter_href
+            && self.book_names == other.book_names
             && self.draw_images == other.draw_images
             && self.book_images.len() == other.book_images.len()
             && self
@@ -566,6 +585,7 @@ impl SvgImage {
         let (tree, ..) = parse_svg(
             &document,
             self.fonts.as_ref(),
+            self.book_names,
             Some(&book_images),
             self.draw_images,
             &turned,
@@ -659,6 +679,7 @@ fn picture_key(
     data: &[u8],
     book_images: &[(String, Arc<[u8]>)],
     draw_images: bool,
+    book_names: bool,
     fonts: Option<&SvgFontDb>,
 ) -> u64 {
     let mut key = Vec::new();
@@ -668,6 +689,7 @@ fn picture_key(
         key.extend_from_slice(&ImageId::of_bytes(bytes).get().to_le_bytes());
     }
     key.push(u8::from(draw_images));
+    key.push(u8::from(book_names));
     if let Some(fonts) = fonts {
         key.extend_from_slice(&fonts.print.to_le_bytes());
     }
@@ -970,6 +992,7 @@ fn pictures_of(
 fn parse_svg(
     document: &resvg::usvg::roxmltree::Document<'_>,
     svg_fonts: Option<&Arc<SvgFontDb>>,
+    book_names: bool,
     book_images: Option<&SvgBookImages<'_>>,
     raster: bool,
     turned: &Turned,
@@ -1011,7 +1034,9 @@ fn parse_svg(
     let empty_db = Arc::new(resvg::usvg::fontdb::Database::new());
     let db = svg_fonts.map_or(empty_db, |fonts| Arc::clone(&fonts.db));
     let fallback = svg_fonts.map(|fonts| &fonts.fallback);
-    let font_resolver = super::svg_resolver::SvgResolver::new(db, fallback);
+    let font_resolver = super::svg_resolver::SvgResolver::new(db, fallback)
+        .with_book_names(book_names)
+        .with_text_of(document);
     let resolvers = resvg::usvg::Resolvers {
         image_href,
         font: &font_resolver,
@@ -1678,6 +1703,37 @@ pub(super) fn written_family(name: &str) -> &str {
     name.strip_prefix('\u{1}').unwrap_or(name)
 }
 
+#[cfg(feature = "svg")]
+/// `id` の面の写し（`alias` の範囲の字から `except` を除いた字だけを持つ）を一覧に足す。
+fn push_ranged(
+    db: &mut resvg::usvg::fontdb::Database,
+    book_data: &mut Vec<(*const u8, String)>,
+    id: resvg::usvg::fontdb::ID,
+    alias: &FontAlias,
+    except: Vec<(u32, u32)>,
+    copies: &Arc<std::sync::atomic::AtomicUsize>,
+) -> Option<resvg::usvg::fontdb::ID> {
+    use resvg::usvg::fontdb::{Language, Source, Weight};
+    let mut info = db.face(id)?.clone();
+    let Source::Binary(data) = &info.source else {
+        return None;
+    };
+    let name = format!("{}#{}", written_family(&alias.actual), db.len());
+    let print = format!("{name}{:?}{except:?}", alias.unicode_ranges);
+    let source: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(super::svg_ranged::Ranged::new(
+        Arc::clone(data),
+        info.index,
+        Arc::clone(&alias.unicode_ranges),
+        except,
+        Arc::clone(copies),
+    ));
+    book_data.push((Arc::as_ptr(&source).cast::<u8>(), print));
+    info.source = Source::Binary(source);
+    info.families = vec![(name, Language::English_UnitedStates)];
+    info.weight = Weight(alias.weight);
+    Some(db.push_face_info(info))
+}
+
 /// Copy only the faces SVG `<text>` can actually select into a
 /// usvg fontdb. RSS matters here: every system collection copied
 /// in (Noto CJK TTCs are 18-27 MiB each) gets parsed face by
@@ -1853,22 +1909,21 @@ pub(super) fn build_svg_font_db(
         if !seen.insert(face_key(face)) {
             continue;
         }
-        // `load_font_source` は面の中身を読む。初めて読むときにほどく本の面は、面の情報だけを写す
-        // （字体の中の名前は分からないので、`@font-face` の family で引く）。
-        let lazy = face
-            .families
-            .first()
-            .is_some_and(|(name, _)| own.iter().any(|a| a.lazy && a.actual == *name));
-        if let (true, Src::Binary(data), Some((name, _))) =
-            (lazy, &face.source, face.families.first())
-        {
+        // `load_font_source` は面の中身を読み、字体の中の名前を付ける。本の字体の面は、面の情報だけを
+        // 内部の名前で写す。`svg` の字が字体の中の名前で引けると、後でほどく面（中の名前が分からない）
+        // かどうかで絵が変わり、それは先に開いた本でも変わる。
+        if let (true, Src::Binary(data), Some((name, _))) = (
+            crate::fonts::is_book_face(face),
+            &face.source,
+            face.families.first(),
+        ) {
             use resvg::usvg::fontdb;
             db.push_face_info(fontdb::FaceInfo {
                 id: fontdb::ID::dummy(),
                 source: Dst::Binary(Arc::clone(data)),
                 index: face.index,
                 families: vec![(name.clone(), fontdb::Language::English_UnitedStates)],
-                post_script_name: face.post_script_name.clone(),
+                post_script_name: name.clone(),
                 style: match face.style {
                     ::fontdb::Style::Normal => fontdb::Style::Normal,
                     ::fontdb::Style::Italic => fontdb::Style::Italic,
@@ -1876,7 +1931,7 @@ pub(super) fn build_svg_font_db(
                 },
                 weight: fontdb::Weight(face.weight.0),
                 stretch: fontdb::Stretch::Normal,
-                monospaced: false,
+                monospaced: face.monospaced,
             });
             continue;
         }
@@ -1976,6 +2031,77 @@ pub(super) fn build_svg_font_db(
             }
         }
     }
+    // `@font-face` の family の名前で引く面。範囲のある面は、範囲の字だけを持つ字体の写しを足す
+    // （写すのは、字を引くとき）。
+    let mut named = Vec::new();
+    let mut written = std::collections::HashMap::new();
+    // 内部の名前と範囲ごとに、写しを 1 つだけ足す。
+    type Copied<'a> = (&'a str, &'a [(u32, u32)]);
+    let mut ranged = std::collections::HashMap::<Copied<'_>, resvg::usvg::fontdb::ID>::new();
+    let copies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for alias in own {
+        let loaded = db
+            .faces()
+            .find(|face| {
+                face.families
+                    .first()
+                    .is_some_and(|(name, _)| name == written_family(&alias.actual))
+            })
+            .map(|face| face.id);
+        let Some(mut id) = loaded else { continue };
+        written.insert(
+            written_family(&alias.actual).to_ascii_lowercase(),
+            alias.family.clone(),
+        );
+        if !alias.unicode_ranges.is_empty() {
+            id = match ranged.get(&(alias.actual.as_str(), &alias.unicode_ranges[..])) {
+                Some(&id) => id,
+                None => {
+                    let made = push_ranged(&mut db, &mut book_data, id, alias, Vec::new(), &copies);
+                    let Some(made) = made else { continue };
+                    ranged.insert((alias.actual.as_str(), &alias.unicode_ranges[..]), made);
+                    made
+                }
+            };
+        }
+        named.push(super::svg_resolver::NamedFace {
+            family: alias.family.clone(),
+            weight: alias.weight,
+            weight_max: alias.weight_max,
+            italic: alias.italic,
+            id,
+            primary: id,
+            ranges: Arc::clone(&alias.unicode_ranges),
+        });
+    }
+    // usvg は頭の面に字があれば代わりを聞かない。先に引く面がある面は、頭の面にするときはその
+    // 範囲の字を持たせない。
+    let same = |a: &super::svg_resolver::NamedFace, b: &super::svg_resolver::NamedFace| {
+        (&a.family, a.weight, a.weight_max, a.italic)
+            == (&b.family, b.weight, b.weight_max, b.italic)
+    };
+    for at in 0..named.len() {
+        let face = &named[at];
+        let earlier = || named[..at].iter().filter(|other| same(other, face));
+        // 先にすべての字の面があれば、この面は引かれない。
+        if earlier().any(|other| other.ranges.is_empty()) {
+            continue;
+        }
+        let except: Vec<(u32, u32)> = earlier()
+            .flat_map(|other| other.ranges.iter().copied())
+            .collect();
+        if except.is_empty() {
+            continue;
+        }
+        let id = face.id;
+        let alias = own
+            .iter()
+            .find(|alias| alias.family == face.family && alias.unicode_ranges == face.ranges);
+        let Some(alias) = alias else { continue };
+        if let Some(made) = push_ranged(&mut db, &mut book_data, id, alias, except, &copies) {
+            named[at].primary = made;
+        }
+    }
     let book = db
         .faces()
         .filter(|face| {
@@ -1991,11 +2117,22 @@ pub(super) fn build_svg_font_db(
     order.extend(preferred.map(|body| body.name.to_string()));
     order.dedup();
     // 代わりを探す順が違えば、一覧が同じでも絵が違う。
-    let print = font_print(&db, &book_data, &order);
+    // 名前の引き方が違えば、面が同じでも絵が違う。
+    let mut told = order.clone();
+    told.extend(named.iter().map(|face| {
+        format!(
+            "{}/{}-{}/{}/{:?}",
+            face.family, face.weight, face.weight_max, face.italic, face.ranges
+        )
+    }));
+    let print = font_print(&db, &book_data, &told);
+    let mut fallback = super::svg_resolver::Fallback::new(order, book);
+    fallback.named = named;
+    fallback.written = written;
     Arc::new(SvgFontDb {
         db: Arc::new(db),
         print,
-        fallback: super::svg_resolver::Fallback::new(order, book),
+        fallback,
     })
 }
 
@@ -2047,4 +2184,59 @@ fn font_print(
         key.push(0);
     }
     ImageId::of_bytes(&key).get()
+}
+
+#[cfg(all(test, feature = "svg"))]
+mod book_font_name_tests {
+    use super::*;
+
+    /// `svg` の字の一覧の本の字体は内部の名前だけを持つ。字体の中の名前も、`@font-face` の family も
+    /// 持たない。
+    #[test]
+    fn book_fonts_are_listed_only_by_their_internal_name() {
+        let data: Arc<dyn AsRef<[u8]> + Send + Sync> =
+            Arc::new(include_bytes!("../../tests/fonts/HayateTestSerif.ttf").to_vec());
+        let mut db = fontdb::Database::new();
+        let id = db.load_font_source(fontdb::Source::Binary(data))[0];
+        let mut face = db.face(id).unwrap().clone();
+        db.remove_face(id);
+        let internal = "\u{1}kumihan-book-test";
+        let english = fontdb::Language::English_UnitedStates;
+        face.families = vec![
+            (internal.to_string(), english),
+            (crate::fonts::BOOK_FAMILY_MARKER.to_string(), english),
+        ];
+        db.push_face_info(face);
+        let mut fs = crate::fonts::new_font_system("ja-JP".to_string(), db);
+        let own = [FontAlias {
+            family: "bk".to_string(),
+            weight: 400,
+            weight_max: 400,
+            italic: false,
+            actual: internal.to_string(),
+            unicode_ranges: Default::default(),
+            lazy: false,
+            declared: Vec::new(),
+        }];
+        let list = build_svg_font_db(
+            &mut fs,
+            &own,
+            &Default::default(),
+            false,
+            false,
+            None,
+            None,
+            &Default::default(),
+        );
+        let names: Vec<&str> = list
+            .db
+            .faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str()))
+            .collect();
+        assert!(!names.is_empty());
+        assert!(
+            names.iter().all(|name| name.ends_with("kumihan-book-test")),
+            "{names:?}"
+        );
+    }
 }
