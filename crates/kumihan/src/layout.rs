@@ -4516,8 +4516,8 @@ fn is_word_letter(c: char) -> bool {
     if matches!(u, 0x0300..=0x036f | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe20..=0xfe2f) {
         return true;
     }
-    c.is_alphanumeric()
-        && matches!(u,
+    // 字の区画を先に見る。和文の字は、表を引く `is_alphanumeric` まで行かない。
+    matches!(u,
             // ラテン: Latin-1 補助の字、拡張 A・B、IPA、修飾文字、拡張追加、拡張 C・D・E、合字
             0x00aa | 0x00b5 | 0x00ba | 0x00c0..=0x02ff
             | 0x1e00..=0x1eff | 0x2c60..=0x2c7f | 0xa720..=0xa7ff | 0xab30..=0xab6f
@@ -4526,6 +4526,7 @@ fn is_word_letter(c: char) -> bool {
             | 0x0370..=0x03ff | 0x1f00..=0x1fff
             // キリル（補助・拡張を含む）
             | 0x0400..=0x052f | 0x1c80..=0x1c8f | 0x2de0..=0x2dff | 0xa640..=0xa69f)
+        && c.is_alphanumeric()
 }
 
 /// 語の字には数えないが、隣り合う語の字から切り離さない字。欧文の引用符（U+2018〜U+201F、`«` `»`

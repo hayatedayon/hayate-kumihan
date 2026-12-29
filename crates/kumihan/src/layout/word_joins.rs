@@ -39,8 +39,11 @@ impl WordWrap {
     }
 }
 
-/// [`in_spaced_script`] の最初の字（U+0530）の、UTF-8 の先頭のバイト。
-const FIRST_SPACED_LEAD: u8 = 0xd4;
+/// UTF-8 でこのバイトから始まる字に、[`in_spaced_script`] の字がありうるか。欧文（`0xD3` まで）と
+/// 仮名と漢字とハングル（`0xE3`〜`0xE9`、`0xEB`〜`0xEE`）には無い。
+fn may_lead_spaced(byte: u8) -> bool {
+    matches!(byte, 0xd4..=0xe2 | 0xea | 0xef..=0xff)
+}
 
 /// 空白などで語を分けて書き、語の途中で折り返さない文字の字か。
 #[inline]
@@ -69,9 +72,8 @@ pub(super) fn in_spaced_script(c: char) -> bool {
 /// 分かち書きする文字の語を含む `text` の字形に、切らない印を付ける。`text` は整形した文字列で、
 /// `base_offset` はその先頭の字の位置。そういう字が無ければ、何も確保せずに戻る。
 pub(super) fn mark_spaced_words(glyphs: &mut [Glyph], text: &str, base_offset: usize) {
-    // 分かち書きする文字の字は、UTF-8 の先頭のバイトが `FIRST_SPACED_LEAD` 以上。欧文だけの並びは、
-    // 字にほどかずに戻る。
-    if !text.bytes().any(|b| b >= FIRST_SPACED_LEAD) || !text.chars().any(is_spaced_script_letter) {
+    // 欧文だけ、仮名と漢字だけの並びは、字にほどかずに戻る。
+    if !text.bytes().any(may_lead_spaced) || !text.chars().any(is_spaced_script_letter) {
         return;
     }
     // 字ごとの「この字の前で切らない」。UAX #14 の切れ目から切れ目までの区切りに分かち書きの字が
@@ -121,17 +123,31 @@ fn text_glyphs(item: &Item) -> Option<&[Glyph]> {
     }
 }
 
+/// [`join_chain`] の項目の字形。`text_glyphs` が返すと分かっているので、空白かは調べ直さない。
+fn chain_glyphs(item: &Item) -> &[Glyph] {
+    match item {
+        Item::Glyph(g) => std::slice::from_ref(g),
+        Item::Sideways(glyphs, _) => glyphs,
+        _ => &[],
+    }
+}
+
 /// ブロックの項目がそろった後で、整形の呼び出し（行内要素）の境にも、切らない印を付ける。
 /// 間に何も無く隣り合う本文の項目の並びを 1 つずつ調べるので、時間は項目の数に比例する。
 pub(super) fn join_across_items(items: &mut [Item], vertical: bool) {
     let mut start = 0;
     while start < items.len() {
-        let len = items[start..]
-            .iter()
-            .take_while(|i| text_glyphs(i).is_some())
-            .count();
+        // 並びの長さと、分かち書きする文字の字があるかを 1 回で調べる。
+        let mut len = 0;
+        let mut spaced = false;
+        for glyphs in items[start..].iter().map_while(text_glyphs) {
+            len += 1;
+            spaced |= glyphs
+                .iter()
+                .any(|g| !g.annotation && is_spaced_script_letter(g.ch));
+        }
         if len > 1 {
-            join_chain(&mut items[start..start + len], vertical);
+            join_chain(&mut items[start..start + len], vertical, spaced);
         }
         start += len.max(1);
     }
@@ -162,13 +178,14 @@ fn join_slash_digits(items: &mut [Item]) {
     }
 }
 
-fn join_chain(chain: &mut [Item], vertical: bool) {
-    let breaks = spaced_breaks(chain);
+/// `chain` は [`text_glyphs`] が返す項目だけの並び。`has_spaced` は、分かち書きする文字の字があるか。
+fn join_chain(chain: &mut [Item], vertical: bool, has_spaced: bool) {
+    let breaks = has_spaced.then(|| spaced_breaks(chain));
     for i in 1..chain.len() {
         let (before, after) = chain.split_at_mut(i);
         let (Some(a), Some(b)) = (
-            text_glyphs(&before[i - 1]).and_then(<[Glyph]>::last),
-            text_glyphs(&after[0]).and_then(<[Glyph]>::first),
+            chain_glyphs(&before[i - 1]).last(),
+            chain_glyphs(&after[0]).first(),
         ) else {
             continue;
         };
@@ -178,9 +195,9 @@ fn join_chain(chain: &mut [Item], vertical: bool) {
         // 欧文の語。縦書きでは、横倒しにする字の並びを語にする（立てる字は 1 字ずつ折れる）。
         let word = |c: char| is_word_letter(c) || is_word_joiner(c);
         // URL などは `/` の後の字の前で折り返せる。
-        let latin = (!vertical || (a.rotated_in_vertical() && b.rotated_in_vertical()))
-            && word(a.ch)
+        let latin = word(a.ch)
             && word(b.ch)
+            && (!vertical || (a.rotated_in_vertical() && b.rotated_in_vertical()))
             // 引用符どうしは字ごと。改行できない空白の前後では、要素が無くても折れない。
             && !(is_word_joiner(a.ch)
                 && is_word_joiner(b.ch)
@@ -188,7 +205,8 @@ fn join_chain(chain: &mut [Item], vertical: bool) {
                 && !b.ch.is_whitespace())
             && !super::breaks_after_slash(a.ch, b.ch);
         // 分かち書きする文字。2 つの字の範囲の間に、UAX #14 の切れ目が無いこと。
-        let spaced = !a.annotation
+        let spaced = breaks.is_some()
+            && !a.annotation
             && !b.annotation
             && (in_spaced_script(a.ch) || in_spaced_script(b.ch))
             && breaks.as_ref().is_some_and(|breaks| {
@@ -208,8 +226,7 @@ fn join_chain(chain: &mut [Item], vertical: bool) {
 }
 
 /// 分かち書きする文字を含む並びの、本文の順の文字列で折り返せる所（字の位置。小さい順）。
-/// そういう字が無ければ `None`。
-fn spaced_breaks(chain: &[Item]) -> Option<Vec<u32>> {
+fn spaced_breaks(chain: &[Item]) -> Vec<u32> {
     let glyphs = || {
         chain
             .iter()
@@ -217,9 +234,6 @@ fn spaced_breaks(chain: &[Item]) -> Option<Vec<u32>> {
             .flatten()
             .filter(|g| !g.annotation)
     };
-    if !glyphs().any(|g| is_spaced_script_letter(g.ch)) {
-        return None;
-    }
     let mut chars: Vec<(u32, char)> = glyphs().map(|g| (g.char_offset, g.ch)).collect();
     chars.sort_by_key(|&(at, _)| at);
     chars.dedup_by_key(|&mut (at, _)| at);
@@ -229,30 +243,28 @@ fn spaced_breaks(chain: &[Item]) -> Option<Vec<u32>> {
     let mut rest = chars.iter();
     let mut next = rest.next();
     let mut start = 0;
-    Some(
-        unicode_linebreak::linebreaks(&text)
-            .filter_map(|(byte, _)| {
-                while let Some(&(_, c)) = next.filter(|_| start < byte) {
-                    start += c.len_utf8();
-                    next = rest.next();
-                }
-                next.filter(|_| start == byte).map(|&(at, _)| at)
-            })
-            .collect(),
-    )
+    unicode_linebreak::linebreaks(&text)
+        .filter_map(|(byte, _)| {
+            while let Some(&(_, c)) = next.filter(|_| start < byte) {
+                start += c.len_utf8();
+                next = rest.next();
+            }
+            next.filter(|_| start == byte).map(|&(at, _)| at)
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 先頭のバイトで読み飛ばす並びに、分かち書きする文字の字は無い。
+    /// 先頭のバイトで読み飛ばす字に、分かち書きする文字の字は無い。
     #[test]
-    fn every_spaced_script_character_has_a_high_enough_lead_byte() {
+    fn every_spaced_script_character_has_a_lead_byte_that_is_looked_at() {
         for c in (0..=0x10ffff).filter_map(char::from_u32) {
             let lead = c.encode_utf8(&mut [0; 4]).as_bytes()[0];
             assert!(
-                !in_spaced_script(c) || lead >= FIRST_SPACED_LEAD,
+                !in_spaced_script(c) || may_lead_spaced(lead),
                 "U+{:04X}",
                 u32::from(c)
             );
