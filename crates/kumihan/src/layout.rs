@@ -81,6 +81,8 @@ mod han_weights_tests;
 mod html_attr_tests;
 // 型を足す口（`Patterns::from_tex` を呼ぶアプリの API）は、まだ無い。
 mod generated;
+mod glyph_marks;
+use glyph_marks::GlyphMarks;
 #[cfg_attr(not(any(test, fuzzing)), allow(dead_code))]
 pub(crate) mod hyphenate;
 mod image_decode;
@@ -329,78 +331,6 @@ fn keep_spaces(items: &mut [Item], text: &str, tab_size: f32) {
     }
 }
 
-/// 字形の小さな印。`Glyph` を大きくしないように 1 バイトにまとめる。
-#[derive(Clone, Copy, Default)]
-#[cfg_attr(test, derive(Debug))]
-struct GlyphMarks(u8);
-
-impl GlyphMarks {
-    /// 本文でこの字形の直後がソフトハイフンで、`hyphens: none` なのでそこでは折り返さない。
-    const BEFORE_SOFT_HYPHEN: u8 = 1;
-    const KEPT_SPACE: u8 = 2;
-    const TAB: u8 = 4;
-    /// ルビの親の字と読みで、組の始まる字形。
-    const PAIR_START: u8 = 8;
-    /// ルビの親の字で、読みの無い組の始まる字形。
-    const UNREAD_PAIR: u8 = 16;
-    /// 描かない親の字。読みだけを次の行へ続けるとき、読みを置く高さのために残す。
-    const NOT_DRAWN: u8 = 32;
-
-    fn before_soft_hyphen(self) -> bool {
-        self.0 & Self::BEFORE_SOFT_HYPHEN != 0
-    }
-
-    fn pair_start(self) -> bool {
-        self.0 & Self::PAIR_START != 0
-    }
-
-    fn set_pair_start(&mut self) {
-        self.0 |= Self::PAIR_START;
-    }
-
-    fn unread_pair(self) -> bool {
-        self.0 & Self::UNREAD_PAIR != 0
-    }
-
-    fn set_unread_pair(&mut self) {
-        self.0 |= Self::UNREAD_PAIR;
-    }
-
-    fn not_drawn(self) -> bool {
-        self.0 & Self::NOT_DRAWN != 0
-    }
-
-    /// 組の頭の印を、前に足した字 `first` へ移す。
-    fn move_pair_marks(&mut self, first: &mut Self) {
-        let marks = Self::PAIR_START | Self::UNREAD_PAIR;
-        first.0 |= self.0 & marks;
-        self.0 &= !marks;
-    }
-
-    fn set_before_soft_hyphen(&mut self) {
-        self.0 |= Self::BEFORE_SOFT_HYPHEN;
-    }
-
-    fn kept(self) -> Kept {
-        if self.0 & Self::TAB != 0 {
-            Kept::Tab
-        } else if self.0 & Self::KEPT_SPACE != 0 {
-            Kept::Space
-        } else {
-            Kept::No
-        }
-    }
-
-    fn set_kept(&mut self, kept: Kept) {
-        self.0 &= !(Self::KEPT_SPACE | Self::TAB);
-        self.0 |= match kept {
-            Kept::No => 0,
-            Kept::Space => Self::KEPT_SPACE,
-            Kept::Tab => Self::TAB,
-        };
-    }
-}
-
 /// 区間が章の全字形を持つので、`Glyph` と、それを持つ `Item` の大きさは、
 /// 組む間のメモリに直接効く（大きさはテストで固定してある）。
 /// 装飾の欄は、字形ごとに違う値でなければ `GlyphDeco` へ置く。
@@ -423,14 +353,11 @@ struct Glyph {
     /// 表示項目と同じ `u16` で持ち、届かない大きさは `u16::MAX` で止める。
     char_len: u16,
     ch: char,
-    annotation: bool,
-    /// 縦組みで 90 度回して描くと、字形を引く所で決めた字（ダッシュ、縦用の字形を持たないリーダーと
-    /// `“”`）。
-    turned: bool,
-    /// 直前の字形との間で行を折り返さない（`word_joins`）。
-    joined: bool,
-    /// 整形済みの文章の空白とタブか、直後がソフトハイフンか。
+    /// 読みの字か、縦組みで回すか、前とつなぐかなどの印。
     marks: GlyphMarks,
+    /// 右から左の並べ直しの段（0〜126）。まだ解いていないので、どの字も 0 で、読む所も無い。
+    #[allow(dead_code)]
+    level: u8,
     /// `word-break: break-all` と `overflow-wrap`。`break-word` と `anywhere` の字の語は、行より長い
     /// ときだけ字の間で分ける。`anywhere` は、表の列の最小の幅も字の単位で数える。
     wrap: WordWrap,
@@ -465,7 +392,7 @@ impl Glyph {
 
     /// 縦組みで字を 90 度回して描くか。
     fn rotated_in_vertical(&self) -> bool {
-        self.turned || rotate_in_vertical(self.ch)
+        self.marks.turned() || rotate_in_vertical(self.ch)
     }
     fn link(&self) -> Option<&Arc<str>> {
         self.deco.as_deref().and_then(|d| d.link.as_ref())
@@ -799,7 +726,7 @@ impl Item {
     fn for_each_positioned_glyph_mut(&mut self, mut f: impl FnMut(&mut Glyph)) {
         let all = matches!(self, Item::Hyphen { .. } | Item::Math { .. });
         self.for_each_glyph_mut(|glyph| {
-            if all || !glyph.annotation {
+            if all || !glyph.marks.annotation() {
                 f(glyph);
             }
         });
@@ -876,7 +803,7 @@ impl Item {
     }
     /// 直前の項目との間で行を折り返さないか（`word_joins`）。
     fn joined(&self) -> bool {
-        self.first_glyph().is_some_and(|g| g.joined)
+        self.first_glyph().is_some_and(|g| g.marks.joined())
     }
 
     fn advance(&self) -> f32 {
@@ -2748,7 +2675,7 @@ fn push_upright_text(
             if !run.is_empty() {
                 for mut g in shaper.shape(run, size, true, style, run_offset) {
                     // `upright` は、字体が縦用の字形を持たない `“”` も回さずに立てる。
-                    g.turned = false;
+                    g.marks.set_turned(false);
                     match g.ch {
                         ' ' | '\u{3000}' if shaper.keep_blanks => items.push(blank_glyph(g, size)),
                         ' ' => items.push(Item::Space(size * 0.3, false)),
@@ -2984,7 +2911,7 @@ fn turn_latin_marks(
             g.weight = h.weight;
             g.advance = h.advance;
             g.offset = h.offset;
-            g.turned = true;
+            g.marks.set_turned(true);
         }
     }
 }
@@ -3122,11 +3049,11 @@ fn vertical_soft_breaks(
             hyphen = shaper.shape(text, size, false, style, 0).into_iter().next();
         }
         if let Some(mut glyph) = hyphen.clone() {
-            glyph.annotation = true;
+            glyph.marks.set_annotation(true);
             glyph.char_len = 0;
             glyph.char_offset = glyphs[i].char_offset;
             // 横倒しの語に付くハイフンは、語に合わせて倒す。
-            glyph.turned = true;
+            glyph.marks.set_turned(true);
             breaks.push((i, glyph));
         }
     }
@@ -3460,7 +3387,7 @@ fn limit_clusters(items: &mut [Item]) {
 /// 字形は、離してよい字にする。`run` は、直前まで続いている数。
 fn limit_cluster(run: &mut usize, g: &mut Glyph) {
     // 幅の無い記号は行の長さを伸ばさないので、数えない。
-    if g.annotation || g.advance <= 0.0 {
+    if g.marks.annotation() || g.advance <= 0.0 {
         return;
     }
     if !g.flags.held() {
@@ -3470,7 +3397,7 @@ fn limit_cluster(run: &mut usize, g: &mut Glyph) {
     *run += 1;
     if *run > MAX_CLUSTER_GLYPHS {
         g.flags.clear_held();
-        g.joined = false;
+        g.marks.set_joined(false);
         *run = 1;
     }
 }
@@ -3478,7 +3405,7 @@ fn limit_cluster(run: &mut usize, g: &mut Glyph) {
 /// [`settle_ranges`] の 1 字分。`cluster` は直前のまとまりの位置と長さ。
 fn settle_range(cluster: &mut Option<(u32, u16)>, g: &mut Glyph) {
     let (start, len) = (g.char_offset, g.char_len);
-    if g.annotation {
+    if g.marks.annotation() {
         return;
     }
     // 位置を直すときに印を付けた字形（増えた字）は、直前のまとまりの続き。
@@ -4075,10 +4002,10 @@ fn rest_of_base(base: &[Glyph], from: usize, to: usize) -> Vec<Glyph> {
         return Vec::new();
     };
     let mut stand = last.clone();
-    (stand.ch, stand.advance, stand.joined) = ('\u{200b}', 0.0, false);
+    (stand.ch, stand.advance) = ('\u{200b}', 0.0);
     (stand.deco, stand.effects) = (None, None);
     stand.flags = GlyphFlags::default();
-    stand.marks = GlyphMarks(GlyphMarks::NOT_DRAWN);
+    stand.marks = stand.marks.not_drawn_stand();
     vec![stand]
 }
 
@@ -4237,7 +4164,7 @@ fn push_horizontal_text(
         if !first && style.shape.hyphens != Hyphens::None {
             let text = style.shape.hyphenate_character.as_deref().unwrap_or("-");
             if let Some(mut hyphen) = shaper.shape(text, size, false, style, 0).into_iter().next() {
-                hyphen.annotation = true;
+                hyphen.marks.set_annotation(true);
                 hyphen.char_len = 0;
                 hyphen.char_offset = u32::try_from(offset).unwrap_or(u32::MAX);
                 items.push(Item::Hyphen {
@@ -4318,7 +4245,7 @@ fn join_em_dash_pairs(items: &mut [Item], from: usize) {
                 .first_glyph_mut()
                 .filter(|g| g.wrap != WordWrap::LineAnywhere)
             {
-                g.joined = true;
+                g.marks.set_joined(true);
             }
         }
     }
@@ -4360,7 +4287,7 @@ fn join_letter_units(items: &mut [Item], from: usize) {
                     && word_joins::is_letter_unit(ch)
                     && word_joins::is_letter_unit(g.ch)
             }) {
-                g.joined = true;
+                g.marks.set_joined(true);
             }
         }
         previous = item.last_glyph().map(end_of);
@@ -7180,7 +7107,7 @@ impl Generator<'_, '_, '_> {
             .shaper
             .shape(&text, style.font_size, self.vertical, &run, 0);
         for g in &mut glyphs {
-            g.annotation = true;
+            g.marks.set_annotation(true);
             g.char_offset = u32::try_from(at).unwrap_or(u32::MAX);
             g.char_len = 0;
         }
@@ -10540,7 +10467,7 @@ impl TextFloatPlanner {
                 return;
             }
             has_text |= items.iter().any(|it| match it {
-                Item::Glyph(g) => !g.annotation,
+                Item::Glyph(g) => !g.marks.annotation(),
                 Item::Ruby { .. }
                 | Item::Tcy { .. }
                 | Item::Sideways(..)
@@ -11009,7 +10936,7 @@ fn text_extent(items: &mut [Item]) -> Option<(u32, u32)> {
     let mut extent: Option<(u32, u32)> = None;
     for item in items {
         item.for_each_glyph_mut(|glyph| {
-            if glyph.annotation {
+            if glyph.marks.annotation() {
                 return;
             }
             let start = glyph.char_offset;
@@ -11479,9 +11406,9 @@ struct LineBreaker<'a> {
 
 /// 行頭の一覧の印の項目か。
 fn is_list_marker(item: &Item) -> bool {
-    matches!(item, Item::Glyph(g) if g.annotation)
+    matches!(item, Item::Glyph(g) if g.marks.annotation())
         || matches!(item, Item::InlineImage { lift: None, .. })
-        || matches!(item, Item::Tcy { glyphs, .. } if glyphs.iter().all(|g| g.annotation))
+        || matches!(item, Item::Tcy { glyphs, .. } if glyphs.iter().all(|g| g.marks.annotation()))
 }
 
 /// `room` に入る、語の頭の字形の数。分けるたびに進むように、少なくとも 1 まとまりは入れる。
@@ -11533,7 +11460,7 @@ impl LongWord {
         let len = word_fit(&self.glyphs[self.at..], room);
         let mut piece = self.glyphs[self.at..self.at + len].to_vec();
         if self.at > 0 {
-            piece[0].joined = false;
+            piece[0].marks.set_joined(false);
         }
         self.at += len;
         piece
@@ -12069,7 +11996,7 @@ impl<'a> LineBreaker<'a> {
         let head_banned = self.head_banned();
         let spaced = base.iter().skip(1).any(|g| g.ch == ' ');
         let gap = |prev: &Glyph, next: &Glyph| {
-            if next.joined || next.attaches_to(prev) {
+            if next.marks.joined() || next.attaches_to(prev) {
                 false
             } else if spaced {
                 prev.ch == ' '
@@ -12265,7 +12192,7 @@ impl<'a> LineBreaker<'a> {
             _ => None,
         };
         glyph
-            .filter(|g| !g.annotation && hangs_at_start(g.ch))
+            .filter(|g| !g.marks.annotation() && hangs_at_start(g.ch))
             .map_or(0.0, |g| g.advance)
     }
 
@@ -12740,7 +12667,7 @@ impl<'a> LineBreaker<'a> {
                     if line.iter().all(|i| {
                         matches!(i, Item::Indent(_) | Item::Space(..)) || is_list_marker(i)
                     }) && (!line.iter().any(is_list_marker)
-                        || glyphs.first().is_some_and(|g| g.joined)
+                        || glyphs.first().is_some_and(|g| g.marks.joined())
                         || first_cluster_width(glyphs) <= room)
                     {
                         if word_fit(glyphs, room) < glyphs.len() {
@@ -13118,7 +13045,7 @@ fn placement(g: &Glyph, x: f32, y: f32, cell_w: f32, cell_h: f32, rotate: bool) 
         char_len: g.char_len,
         draw: GlyphPlacement::draw_bits(g.flags, rotate),
         offset: g.offset,
-        kind: match g.annotation {
+        kind: match g.marks.annotation() {
             true => GlyphKind::Annotation,
             false => GlyphKind::Text,
         },
@@ -13221,7 +13148,7 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32
             } else {
                 let spaces = items
                     .iter()
-                    .filter(|i| matches!(i, Item::Glyph(g) if g.ch == ' ' && !g.annotation))
+                    .filter(|i| matches!(i, Item::Glyph(g) if g.ch == ' ' && !g.marks.annotation()))
                     .count();
                 // Gap before item i is allowed unless the
                 // previous item ends with an opening bracket or
@@ -13338,7 +13265,7 @@ fn gap_allowed_between(line: &Line, i: usize, before: &Glyph, g: &Glyph) -> bool
     if prev_open || this_head || g.flags.held() {
         return false;
     }
-    if g.joined
+    if g.marks.joined()
         && (!line.inter_character()
             || splits_spaced_script(line, i)
             || is_em_dash_pair(&line.items[i - 1], &line.items[i]))
@@ -14341,7 +14268,7 @@ fn settle_ruby_hang(items: &mut [Item]) {
         let room = |item: Option<&Item>| match item {
             // 上付き・下付きの字は読みの側へ寄るので、掛けない。
             Some(Item::Glyph(g))
-                if !g.annotation && g.baseline_shift() == 0.0 && ruby_hang_char(g.ch) =>
+                if !g.marks.annotation() && g.baseline_shift() == 0.0 && ruby_hang_char(g.ch) =>
             {
                 limit.min(g.advance / 2.0)
             }
@@ -14891,7 +14818,7 @@ fn place_column(
                     ),
                 );
                 y += g.advance;
-                if g.ch == ' ' && !g.annotation {
+                if g.ch == ' ' && !g.marks.annotation() {
                     y += space_gap;
                 }
             }
@@ -15417,7 +15344,7 @@ fn place_row(
                 emit_emphasis_horizontal(page, g, x, gy, 0.0);
                 ink.push(page, placement(g, x, gy, g.advance, g.font_size, false));
                 x += g.advance;
-                if g.ch == ' ' && !g.annotation {
+                if g.ch == ' ' && !g.marks.annotation() {
                     x += space_gap;
                 }
             }
@@ -22128,7 +22055,7 @@ mod table_alloc_tests {
         let mut items = Vec::new();
         push_horizontal_text(&mut shaper, "あ「い", 20.0, &style, 0, &mut items);
         items.retain(|i| matches!(i, Item::Glyph(_)));
-        items[1].first_glyph_mut().unwrap().joined = true;
+        items[1].first_glyph_mut().unwrap().marks.set_joined(true);
         let want: f32 = items.iter().map(Item::advance).sum();
         let cell = TableCell {
             items,
@@ -23677,10 +23604,8 @@ mod glyph_tests {
             char_offset: 0,
             char_len: 1,
             ch: 'a',
-            annotation: false,
-            turned: false,
-            joined,
-            marks: Default::default(),
+            marks: GlyphMarks::default().with_joined(joined),
+            level: 0,
             wrap: WordWrap::Normal,
             offset: [0, 0],
             effects: None,
@@ -23702,6 +23627,26 @@ mod glyph_tests {
             keep_joined(&mut line, &mut carry, &next, 105.0);
             stopwatch.elapsed()
         });
+    }
+
+    /// 読みだけが続く行に置く描かない字は、元の字が読みか、縦組みで回す字かを引き継ぎ、
+    /// ほかの印は持たない。
+    #[test]
+    fn a_stand_in_for_a_base_keeps_whether_it_is_a_reading_and_turned() {
+        for (annotation, turned) in [(true, false), (false, true), (false, false)] {
+            let mut last = glyph('a', 10.0, true);
+            last.marks.set_annotation(annotation);
+            last.marks.set_turned(turned);
+            last.marks.set_kept(Kept::Tab);
+            last.marks.set_pair_start();
+            let stand = rest_of_base(&[last], 1, 1).pop().expect("a stand-in");
+            assert_eq!(
+                (stand.marks.annotation(), stand.marks.turned()),
+                (annotation, turned)
+            );
+            assert!(!stand.marks.joined() && stand.marks.not_drawn());
+            assert!(!stand.marks.pair_start() && stand.marks.kept() == Kept::No);
+        }
     }
 
     /// 改行で分けた親の字と読みは、行ごとの字の分だけを確保して持つ。残り全部の分を抱えると、
@@ -23776,10 +23721,8 @@ mod glyph_tests {
             char_offset: 0,
             char_len: 1,
             ch,
-            annotation: false,
-            turned: false,
-            joined,
-            marks: Default::default(),
+            marks: GlyphMarks::default().with_joined(joined),
+            level: 0,
             wrap: WordWrap::Normal,
             offset: [0, 0],
             effects: None,
@@ -24188,7 +24131,7 @@ mod glyph_tests {
         ));
         // 印の字形には、元の `shape` が消す欄（下線など）が付かない。
         let mark = glyphs[0].emphasis().unwrap();
-        assert!(mark.annotation);
+        assert!(mark.marks.annotation());
         assert!(!mark.underline());
         assert!(mark.emphasis().is_none());
     }
@@ -24418,7 +24361,7 @@ mod glyph_tests {
         vertical_items(DASH, "HayateTestDash", text, TextOrientation::Mixed)
             .iter()
             .filter_map(|item| match item {
-                Item::Glyph(g) => Some((g.ch, g.turned, g.flags.centred_across())),
+                Item::Glyph(g) => Some((g.ch, g.marks.turned(), g.flags.centred_across())),
                 _ => None,
             })
             .collect()
@@ -24446,7 +24389,7 @@ mod glyph_tests {
                 RunStyle::from_computed(&computed, &LayoutSettings::default(), &Default::default());
             let glyphs = shaper.shape(&text, 40.0, false, &style, 0);
             assert_eq!(glyphs.len(), 4);
-            assert!(glyphs.iter().all(|g| !g.turned && g.glyph_id != 0));
+            assert!(glyphs.iter().all(|g| !g.marks.turned() && g.glyph_id != 0));
         }
     }
 
@@ -24478,7 +24421,10 @@ mod glyph_tests {
                 _ => None,
             });
             let mark = mark.expect("the mark");
-            assert!(mark.turned && !mark.flags.centred_across(), "{text}");
+            assert!(
+                mark.marks.turned() && !mark.flags.centred_across(),
+                "{text}"
+            );
         }
     }
 

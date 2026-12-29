@@ -56,7 +56,7 @@ impl Outer {
         let mut found: Option<Glyph> = None;
         for item in content {
             item.clone().for_each_glyph_mut(|g: &mut Glyph| {
-                if !g.annotation
+                if !g.marks.annotation()
                     && found
                         .as_ref()
                         .is_none_or(|f| self.link && f.link().is_none())

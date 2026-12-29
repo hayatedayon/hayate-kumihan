@@ -179,7 +179,7 @@ fn join(glyph: &mut Glyph) {
     if glyph.is_unseen() {
         return;
     }
-    glyph.joined = true;
+    glyph.marks.set_joined(true);
     glyph.flags.set_held();
 }
 

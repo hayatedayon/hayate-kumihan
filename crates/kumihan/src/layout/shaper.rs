@@ -5,7 +5,7 @@ use super::native_shaper::{RawGlyph, ShapeLevels};
 use super::{
     east_asian_width, narrowed_pair, resolve_font_alias_entry, resolve_transform,
     rotate_in_vertical, setting_families, tighten_yakumono, yakumono_pair, FamilyChoice, Glyph,
-    GlyphDeco, Item, PaintStyle, RunStyle, SettingFamily, ShapeStyle,
+    GlyphDeco, GlyphMarks, Item, PaintStyle, RunStyle, SettingFamily, ShapeStyle,
 };
 use crate::chapter_fonts::FontTable;
 use crate::css::{AdjustMetric, SizeAdjust, TextOrientation};
@@ -464,9 +464,11 @@ impl<'a> Shaper<'a> {
         }
         let text = style.shape.hyphenate_character.as_deref().unwrap_or("-");
         let mut hyphen = self.shape(text, size, false, style, 0).into_iter().next()?;
-        hyphen.annotation = true;
+        hyphen.marks.set_annotation(true);
         hyphen.char_len = 0;
-        hyphen.turned |= turned;
+        if turned {
+            hyphen.marks.set_turned(true);
+        }
         let hyphen = std::sync::Arc::new(hyphen);
         if self.hyphen_glyphs.len() == KEEP {
             self.hyphen_glyphs.remove(0);
@@ -2029,10 +2031,8 @@ impl Shaper<'_> {
                 color: PaintStyle::UNPAINTED,
                 deco: deco.clone(),
                 ch,
-                annotation: style.annotation,
-                turned: false,
-                joined: false,
-                marks: Default::default(),
+                marks: GlyphMarks::default().with_annotation(style.annotation),
+                level: 0,
                 wrap: crate::layout::word_joins::WordWrap::of(
                     style.line_anywhere,
                     style.break_all,
@@ -2256,7 +2256,7 @@ impl Shaper<'_> {
                 .into_iter()
                 .next()
             {
-                mark.annotation = true;
+                mark.marks.set_annotation(true);
                 // 圏点は空白と約物（句読点・かっこなど）以外の字形にだけ付ける。印を足した装飾を 1 つだけ作り、
                 // 空白以外の字形で共有する（空白の字形は元の装飾のまま）。
                 let with_mark = Arc::new(GlyphDeco {
@@ -2385,7 +2385,7 @@ impl Shaper<'_> {
                     g.flags = f.flags;
                     g.advance = f.advance;
                 }
-                None => g.turned = true,
+                None => g.marks.set_turned(true),
             }
         }
     }
@@ -2461,7 +2461,7 @@ impl Shaper<'_> {
             }
             set.extend(found.into_iter().map(|mut f| {
                 if !upright {
-                    f.turned = true;
+                    f.marks.set_turned(true);
                     f.flags.set_centred_across(true);
                 }
                 f
@@ -2493,7 +2493,7 @@ impl Shaper<'_> {
                     g.glyph_id = plain;
                 }
             }
-            g.turned = true;
+            g.marks.set_turned(true);
             g.flags.set_centred_across(true);
         } else if !vertical {
             // 欧文用に替わった字形なら、字体の字の縦用の字形を使う。
@@ -2505,7 +2505,7 @@ impl Shaper<'_> {
                     }
                 }
                 None if !upright => {
-                    g.turned = true;
+                    g.marks.set_turned(true);
                     g.flags.set_centred_across(true);
                 }
                 None => {}
@@ -2902,10 +2902,8 @@ mod upright_mark_tests {
             char_offset,
             char_len: 1,
             ch,
-            annotation: false,
-            turned: false,
-            joined: false,
             marks: Default::default(),
+            level: 0,
             wrap: crate::layout::word_joins::WordWrap::Normal,
             offset: [-64, 0],
             effects: None,

@@ -131,7 +131,7 @@ fn mark_glyphs(items: &mut [Item], joined: impl Fn(&Glyph) -> Option<bool>) {
         }
         // 同じ字の範囲の字形（1 つの字の形を分けて描くもの）は、切らない。
         if let Some(joined) = joined(glyph) {
-            glyph.joined = joined || same;
+            glyph.marks.set_joined(joined || same);
         }
     };
     for item in items {
@@ -195,7 +195,7 @@ impl DisplayWords {
             return;
         };
         if !first.wrap.breaks_in_words() && self.joined_before(inline, 0, first) == Some(true) {
-            first.joined = true;
+            first.marks.set_joined(true);
         }
     }
 }

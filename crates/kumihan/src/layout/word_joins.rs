@@ -94,12 +94,13 @@ pub(super) fn mark_spaced_words(glyphs: &mut [Glyph], text: &str, base_offset: u
     for g in glyphs {
         let at = index(g);
         // 同じ字の範囲の字形（1 つの字の形を分けて描くもの）は、切らない。
-        g.joined = previous.is_some_and(|(before, ch)| {
+        let joins = previous.is_some_and(|(before, ch)| {
             before == at
                 || (!ch.is_whitespace()
                     && !g.ch.is_whitespace()
                     && joined.get(at.max(before)).copied().unwrap_or(false))
         });
+        g.marks.set_joined(joins);
         previous = Some((at, g.ch));
     }
 }
@@ -144,7 +145,7 @@ pub(super) fn join_across_items(items: &mut [Item], vertical: bool) {
             len += 1;
             spaced |= glyphs
                 .iter()
-                .any(|g| !g.annotation && is_spaced_script_letter(g.ch));
+                .any(|g| !g.marks.annotation() && is_spaced_script_letter(g.ch));
         }
         if len > 1 {
             join_chain(&mut items[start..start + len], vertical, spaced);
@@ -172,7 +173,7 @@ fn join_slash_digits(items: &mut [Item]) {
             .flatten()
         {
             if let Some(g) = items[at].first_glyph_mut() {
-                g.joined = true;
+                g.marks.set_joined(true);
             }
         }
     }
@@ -189,7 +190,7 @@ fn join_chain(chain: &mut [Item], vertical: bool, has_spaced: bool) {
         ) else {
             continue;
         };
-        if b.joined || a.wrap.breaks_in_words() || b.wrap.breaks_in_words() {
+        if b.marks.joined() || a.wrap.breaks_in_words() || b.wrap.breaks_in_words() {
             continue;
         }
         // 欧文の語。縦書きでは、横倒しにする字の並びを語にする（立てる字は 1 字ずつ折れる）。
@@ -206,8 +207,8 @@ fn join_chain(chain: &mut [Item], vertical: bool, has_spaced: bool) {
             && !super::breaks_after_slash(a.ch, b.ch);
         // 分かち書きする文字。2 つの字の範囲の間に、UAX #14 の切れ目が無いこと。
         let spaced = breaks.is_some()
-            && !a.annotation
-            && !b.annotation
+            && !a.marks.annotation()
+            && !b.marks.annotation()
             && (in_spaced_script(a.ch) || in_spaced_script(b.ch))
             && breaks.as_ref().is_some_and(|breaks| {
                 let (low, high) = (
@@ -219,7 +220,7 @@ fn join_chain(chain: &mut [Item], vertical: bool, has_spaced: bool) {
             });
         if latin || spaced {
             if let Some(g) = after[0].first_glyph_mut() {
-                g.joined = true;
+                g.marks.set_joined(true);
             }
         }
     }
@@ -232,7 +233,7 @@ fn spaced_breaks(chain: &[Item]) -> Vec<u32> {
             .iter()
             .filter_map(text_glyphs)
             .flatten()
-            .filter(|g| !g.annotation)
+            .filter(|g| !g.marks.annotation())
     };
     let mut chars: Vec<(u32, char)> = glyphs().map(|g| (g.char_offset, g.ch)).collect();
     chars.sort_by_key(|&(at, _)| at);

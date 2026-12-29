@@ -492,7 +492,7 @@ pub(super) fn chapter_segments(
                 let mut item = shaper.shape_tcy(&marker, block_style.font_size, &run, 0);
                 if let Item::Tcy { glyphs, .. } = &mut item {
                     for g in glyphs {
-                        g.annotation = true;
+                        g.marks.set_annotation(true);
                     }
                 }
                 items.push(item);
@@ -508,7 +508,7 @@ pub(super) fn chapter_segments(
                     marker.push(' ');
                 }
                 for mut g in shaper.shape(&marker, block_style.font_size, vertical, &run, 0) {
-                    g.annotation = true;
+                    g.marks.set_annotation(true);
                     items.push(Item::Glyph(g));
                 }
             }
@@ -2331,7 +2331,8 @@ fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
                                 at,
                             );
                             let at = u32::try_from(at).unwrap_or(u32::MAX);
-                            while let Some(g) = rest.next_if(|g| g.annotation || g.char_offset < at)
+                            while let Some(g) =
+                                rest.next_if(|g| g.marks.annotation() || g.char_offset < at)
                             {
                                 glyphs.push(g);
                             }
@@ -2350,7 +2351,7 @@ fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
                 let base_len =
                     u16::try_from(range.len().saturating_sub(outside)).unwrap_or(u16::MAX);
                 for g in &mut rt_glyphs {
-                    g.annotation = true;
+                    g.marks.set_annotation(true);
                     g.flags.set_of_base();
                     g.char_offset = u32::try_from(*char_offset).unwrap_or(u32::MAX);
                     g.char_len = base_len;
@@ -2567,7 +2568,8 @@ fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
                                     glyph.char_offset =
                                         u32::try_from(*char_offset).unwrap_or(u32::MAX);
                                     // 伸ばした括弧の部品や斜線のような飾りは、字数を持たない。
-                                    glyph.char_len = if glyph.annotation { 0 } else { count };
+                                    glyph.char_len =
+                                        if glyph.marks.annotation() { 0 } else { count };
                                 }
                                 extra.whole_page = true;
                                 extra.described = true;
@@ -3584,7 +3586,7 @@ impl BlockFlush<'_> {
                 .iter_mut()
                 .find(|item| !matches!(item, Item::Indent(_) | Item::Space(..)));
             if let Some(glyph) = next.and_then(Item::first_glyph_mut) {
-                glyph.joined = true;
+                glyph.marks.set_joined(true);
             }
         }
         if end_inset > 0.0 && items.iter().any(shows_something) {
@@ -3606,7 +3608,7 @@ impl BlockFlush<'_> {
         if let Some(at) = blank_at {
             for item in items.iter_mut() {
                 item.for_each_glyph_mut(|glyph| {
-                    if !glyph.annotation {
+                    if !glyph.marks.annotation() {
                         glyph.char_offset = at;
                         glyph.char_len = 0;
                     }

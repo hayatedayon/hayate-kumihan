@@ -1088,7 +1088,7 @@ impl BodyText {
 
     /// 字の並びが指さない字（`/` や足した区切り）を、前の字形の範囲に入れる。
     fn cover(&self, glyph: &mut Glyph) {
-        if glyph.annotation || glyph.char_len == 0 {
+        if glyph.marks.annotation() || glyph.char_len == 0 {
             return;
         }
         let from = glyph.char_offset.saturating_sub(self.start) as usize;
@@ -2349,7 +2349,7 @@ impl Typesetter<'_, '_> {
             .into_iter()
             .next()
             .filter(|g| g.glyph_id != 0)?;
-        glyph.annotation = true;
+        glyph.marks.set_annotation(true);
         glyph.char_offset = u32::try_from(self.offset).unwrap_or(u32::MAX);
         glyph.char_len = 0;
         Some(glyph)
@@ -3439,7 +3439,7 @@ impl Typesetter<'_, '_> {
                 };
                 let mut pg = piece.clone();
                 // 部品は括弧 1 字の続き。位置は後でまとまりにそろえる。
-                pg.annotation = g.annotation;
+                pg.marks.set_annotation(g.marks.annotation());
                 pg.char_offset = g.char_offset;
                 pg.char_len = g.char_len;
                 assembled.push((pg, x, -ascent + step * i as f32));
@@ -3789,10 +3789,10 @@ pub(super) fn math_item(
         *x = x.max(-size);
         let key = (glyph.char_offset, glyph.char_len);
         match covered {
-            Some((last, len)) if last == key && !glyph.annotation => glyph.char_len = len,
+            Some((last, len)) if last == key && !glyph.marks.annotation() => glyph.char_len = len,
             _ => {
                 typesetter.body.cover(glyph);
-                if !glyph.annotation {
+                if !glyph.marks.annotation() {
                     covered = Some((key, glyph.char_len));
                 }
             }

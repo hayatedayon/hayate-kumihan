@@ -136,7 +136,7 @@ impl LazyWord {
                 if let Some(g) = item.first_glyph_mut() {
                     let mut glyph = Glyph::clone(&self.hyphen);
                     glyph.char_offset = g.char_offset;
-                    g.joined = false;
+                    g.marks.set_joined(false);
                     out.push(Item::Hyphen {
                         glyph,
                         active: false,
@@ -469,7 +469,7 @@ fn insert_marks(items: &mut Vec<Item>, marks: Vec<(usize, Glyph)>) {
     for (at, mut item) in old.into_iter().enumerate() {
         if let Some((_, glyph)) = marks.next_if(|(mark, _)| *mark == at) {
             if let Some(g) = item.first_glyph_mut() {
-                g.joined = false;
+                g.marks.set_joined(false);
             }
             items.push(Item::Hyphen {
                 glyph,
