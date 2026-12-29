@@ -1,6 +1,6 @@
 //! `image-set()`（`-webkit-image-set()`）の候補の選び方。
 
-use super::{split_top_level, split_value_tokens, url_token};
+use super::url_token;
 
 const NAME: &[u8] = b"image-set";
 
@@ -34,6 +34,13 @@ pub(super) fn opens_image_set(before: &[u8]) -> bool {
     }
 }
 
+/// `image-set()` の候補として見る数の上限。後ろの候補は読まない。
+const MAX_CANDIDATES: usize = 32;
+
+/// `image-set()` の書き方が誤り（0 以下の解像度や、読めない字句）。仕様では宣言ごと無効になる。
+#[derive(Debug)]
+struct Invalid;
+
 /// 値の中の最初の画像の参照。`url()` はその参照、`image-set()` は選んだ候補の参照。
 pub(crate) fn image_url(value: &str) -> Option<String> {
     let url = value.find("url(");
@@ -43,7 +50,10 @@ pub(crate) fn image_url(value: &str) -> Option<String> {
         .take_while(|&at| url.is_none_or(|url| at < url))
         .find(|&at| opens_image_set(&value.as_bytes()[..at]));
     match set {
-        Some(open) => pick(&value[open + 1..closing(&value[open + 1..])? + open + 1]),
+        Some(open) => {
+            let inner = &value[open + 1..];
+            pick(&inner[..find_at_top(inner, ')')?]).ok()?
+        }
         None => {
             let (url, _) = url_token(&value[url? + 4..])?;
             (!url.is_empty()).then(|| url.to_string())
@@ -51,8 +61,38 @@ pub(crate) fn image_url(value: &str) -> Option<String> {
     }
 }
 
-/// `(` の直後からの、対になる `)` の位置。
-fn closing(rest: &str) -> Option<usize> {
+/// 値に、書き方の誤った `image-set()` があるか。閉じていない物は数えない。
+pub(super) fn has_invalid_image_set(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => at += 2,
+            quote @ (b'"' | b'\'') => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != quote {
+                    at += 1 + usize::from(bytes[at] == b'\\');
+                }
+                at += 1;
+            }
+            b'(' if opens_image_set(&bytes[..at]) => {
+                let inner = &value[at + 1..];
+                let Some(end) = find_at_top(inner, ')') else {
+                    return false;
+                };
+                if pick(&inner[..end]).is_err() {
+                    return true;
+                }
+                at += end + 2;
+            }
+            _ => at += 1,
+        }
+    }
+    false
+}
+
+/// 引用符と丸かっこの外で、最初の `target` の位置。
+fn find_at_top(rest: &str, target: char) -> Option<usize> {
     let mut depth = 0usize;
     let mut quote = None;
     let mut escaped = false;
@@ -65,21 +105,33 @@ fn closing(rest: &str) -> Option<usize> {
             (_, '\\') => escaped = true,
             (Some(open), _) if c == open => quote = None,
             (Some(_), _) => {}
+            (None, _) if depth == 0 && c == target => return Some(at),
             (None, '"' | '\'') => quote = Some(c),
             (None, '(') => depth += 1,
-            (None, ')') if depth == 0 => return Some(at),
-            (None, ')') => depth -= 1,
+            (None, ')') => depth = depth.saturating_sub(1),
             (None, _) => {}
         }
     }
     None
 }
 
+/// コンマで区切った候補。先頭の `MAX_CANDIDATES` 個まで。
+fn candidates(options: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(options);
+    std::iter::from_fn(move || {
+        let all = rest?;
+        let at = find_at_top(all, ',');
+        rest = at.map(|at| &all[at + 1..]);
+        Some(at.map_or(all, |at| &all[..at]))
+    })
+    .take(MAX_CANDIDATES)
+}
+
 /// 候補の並びから 1 つ選ぶ。`srcset` の `x` と同じで、2 倍で頭打ちにした一番高い解像度。同じなら先。
-fn pick(options: &str) -> Option<String> {
+fn pick(options: &str) -> Result<Option<String>, Invalid> {
     let mut best: Option<(f64, String)> = None;
-    for option in split_top_level(options, ',') {
-        let Some((url, resolution)) = candidate(&option) else {
+    for option in candidates(options) {
+        let Some((url, resolution)) = candidate(option)? else {
             continue;
         };
         let score = resolution.min(2.0);
@@ -87,31 +139,70 @@ fn pick(options: &str) -> Option<String> {
             best = Some((score, url));
         }
     }
-    best.map(|(_, url)| url)
+    Ok(best.map(|(_, url)| url))
 }
 
-/// 1 つの候補の参照と解像度（1 倍を 1 とする）。画像でない・読めない種類の候補は `None`。
-fn candidate(option: &str) -> Option<(String, f64)> {
-    let mut tokens = split_value_tokens(option).into_iter();
-    let image = tokens.next()?;
-    let lower = image.to_ascii_lowercase();
-    let url = if lower.starts_with("url(") {
-        url_token(&image[4..])?.0.to_string()
-    } else if image.starts_with(['"', '\'']) {
-        super::unquote_pub(&image)
+/// `text` が `prefix` で始まれば、その後ろ。大文字と小文字は区別しない。
+fn after_ignoring_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
+}
+
+/// 1 つの候補の参照と解像度（1 倍を 1 とする）。描けない画像・読めない種類の候補は `None`。
+fn candidate(option: &str) -> Result<Option<(String, f64)>, Invalid> {
+    let option = option.trim();
+    // 解像度と `type()` は、画像のすぐ後ろに空白を置かずに書いてもよい。
+    let (url, mut rest) = if let Some(body) = after_ignoring_case(option, "url(") {
+        let (url, used) = url_token(body).ok_or(Invalid)?;
+        (Some(url.to_string()), &body[used..])
+    } else if let Some(quote @ ('"' | '\'')) = option.chars().next() {
+        let mut escaped = false;
+        let end = option[1..]
+            .find(|c| {
+                let found = c == quote && !escaped;
+                escaped = c == '\\' && !escaped;
+                found
+            })
+            .ok_or(Invalid)?
+            + 2;
+        (Some(super::unquote_pub(&option[..end])), &option[end..])
     } else {
-        return None;
+        // 勾配などの、描けないが画像ではある関数は飛ばす。
+        let (name, body) = option.split_once('(').ok_or(Invalid)?;
+        let name = name.to_ascii_lowercase();
+        if !(name.ends_with("gradient")
+            || matches!(&*name, "cross-fade" | "element" | "image" | "paint"))
+        {
+            return Err(Invalid);
+        }
+        let end = find_at_top(body, ')').ok_or(Invalid)?;
+        (None, &body[end + 1..])
     };
     let mut resolution = 1.0;
-    for token in tokens {
-        let token = token.to_ascii_lowercase();
-        if let Some(kind) = token.strip_prefix("type(") {
-            let kind = kind.strip_suffix(')')?.trim().trim_matches(['"', '\'']);
-            if !supported_image_type(kind) {
-                return None;
-            }
+    let mut usable = true;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(body) = after_ignoring_case(rest, "type(") {
+            let end = find_at_top(body, ')').ok_or(Invalid)?;
+            let kind = body[..end].trim().trim_matches(['"', '\'']);
+            usable &= supported_image_type(kind);
+            rest = &body[end + 1..];
             continue;
         }
+        // `calc()` の解像度は計算しない。その候補を飛ばす。
+        if let Some(body) = after_ignoring_case(rest, "calc(") {
+            let end = find_at_top(body, ')').ok_or(Invalid)?;
+            usable = false;
+            rest = &body[end + 1..];
+            continue;
+        }
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = rest[..end].to_ascii_lowercase();
+        rest = &rest[end..];
         let units = [
             ("dppx", 1.0),
             ("dpcm", 2.54 / 96.0),
@@ -120,10 +211,18 @@ fn candidate(option: &str) -> Option<(String, f64)> {
         ];
         let (number, factor) = units
             .iter()
-            .find_map(|&(unit, factor)| Some((token.strip_suffix(unit)?, factor)))?;
-        resolution = number.parse::<f64>().ok().filter(|n| *n > 0.0)? * factor;
+            .find_map(|&(unit, factor)| Some((token.strip_suffix(unit)?, factor)))
+            .ok_or(Invalid)?;
+        resolution = number
+            .parse::<f64>()
+            .ok()
+            .filter(|n| *n > 0.0)
+            .ok_or(Invalid)?
+            * factor;
     }
-    (!url.is_empty()).then_some((url, resolution))
+    Ok(url
+        .filter(|url| usable && !url.is_empty())
+        .map(|url| (url, resolution)))
 }
 
 /// `image-set()` の直下に文字列で書いた `data:` を `url()` にする。`url()` と同じく短い名前にできる。

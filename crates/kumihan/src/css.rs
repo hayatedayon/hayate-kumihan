@@ -7466,7 +7466,13 @@ fn parse_decls(body: &str) -> Vec<(String, String, bool)> {
         } else {
             normalize_property(&prop.to_ascii_lowercase())
         };
-        if !prop.is_empty() {
+        // 書き方の誤った `image-set()` の宣言は読まず、前の宣言を生かす。変数の値は、当てる
+        // 所で読む。
+        let invalid = !prop.starts_with("--")
+            && value.contains('(')
+            && !value.contains("var(")
+            && image_set::has_invalid_image_set(&value);
+        if !prop.is_empty() && !invalid {
             decls.push((prop, value, important));
         }
     }
@@ -11334,6 +11340,23 @@ fn parse_shadows(v: &str, em: f32, ctx: &ResolveContext, current: [u8; 4]) -> Ve
 
 /// Parse a gradient function value, when the value contains one.
 fn parse_gradient(v: &str, em: f32, ctx: &ResolveContext) -> Option<Gradient> {
+    // 勾配の無い値（`url()` など）では、`image-set()` を探す手間を足さない。
+    let found = parse_layer_gradient(v, em, ctx)?;
+    if !ascii_lower(v).contains("image-set(") {
+        return Some(found);
+    }
+    // `image-set()` の層の勾配は候補なので、描かない。
+    split_top_level(v, ',').iter().find_map(|layer| {
+        let layer = layer.trim_start();
+        let lower = ascii_lower(layer);
+        if lower.starts_with("image-set(") || lower.starts_with("-webkit-image-set(") {
+            return None;
+        }
+        parse_layer_gradient(layer, em, ctx)
+    })
+}
+
+fn parse_layer_gradient(v: &str, em: f32, ctx: &ResolveContext) -> Option<Gradient> {
     let lower = ascii_lower(v);
     let (kind_name, start) = [
         "repeating-linear-gradient(",
