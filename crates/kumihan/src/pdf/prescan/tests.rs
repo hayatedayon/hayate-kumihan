@@ -986,6 +986,30 @@ fn a_length_under_a_longer_number_is_a_candidate() {
     assert_eq!(scan.copied, long);
 }
 
+/// lopdf が読めない後書きの値と、暗号の辞書に見えるだけの物では、決まらないにしない。
+#[test]
+fn what_lopdf_cannot_use_does_not_leave_the_key_undetermined() {
+    use crate::pdf::tests::encrypted_with;
+    let small = b"9 0 [1 2 3]".to_vec();
+    let base = encrypted_with(b"", std::slice::from_ref(&small));
+    // 値が読めない `Encrypt` の後書き。
+    let broken = with_trailer(&base, "/Size 1/Root 1 0 R/Encrypt ]", false);
+    check(&broken, None).unwrap();
+    // 番号の後ろの桁が暗号の辞書に合う物。構文の壊れた辞書と、大きいが別のフィルタの辞書。
+    let large = format!("<</Filter/FlateDecode/X ({})>>", "x".repeat(1 << 20));
+    for dictionary in ["<</Filter/Standard/O ]>>", &large] {
+        let added = format!("14 0 obj\n{dictionary}\nendobj\n").into_bytes();
+        check(&[base.as_slice(), &added].concat(), None).expect(&dictionary[..20]);
+    }
+    // R6 は ID を使わないので、ID の読めない後書きがあっても鍵は決まる。
+    let base = locked(6, "", &small, 9);
+    let text = String::from_utf8_lossy(&base);
+    let number = text.split("/Encrypt ").nth(1).unwrap();
+    let number: u32 = number.split_whitespace().next().unwrap().parse().unwrap();
+    let trailer = format!("/Size 1/Root 2 0 R/Encrypt {number} 0 R/ID []");
+    check(&with_trailer(&base, &trailer, false), None).unwrap();
+}
+
 /// まとめて比べる区切りのどこに語があっても、順に見つける。
 #[test]
 fn a_word_is_found_wherever_it_lies() {

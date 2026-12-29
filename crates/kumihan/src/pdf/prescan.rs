@@ -15,7 +15,7 @@ use std::io::Read;
 use std::mem::size_of;
 
 use crate::error::{Error, Result};
-use crate::pdf_parse::{self, Budget};
+use crate::pdf_parse::{self, Budget, Failure};
 
 /// 解いた物の大きさの上限。ストリームの中身は入れない。
 const MAX_PARSED: usize = 256 * 1024 * 1024;
@@ -148,8 +148,8 @@ impl Trailers {
             self.open |= keys.root;
             return;
         };
+        // 値が読めない後書きは lopdf も使わないので、数えない。
         let Some(encrypt) = self.value(&bytes[at..keys.length]) else {
-            self.over = true;
             return;
         };
         let id = keys.id.and_then(|at| {
@@ -169,22 +169,24 @@ impl Trailers {
         }
     }
 
-    /// 予算の中で値を 1 つ作る。
+    /// 予算の中で値を 1 つ作る。予算に入らなければ、決まらない。
     fn value(&mut self, bytes: &[u8]) -> Option<Object> {
         let mut budget = Budget {
             held: self.room.min(MOST_TRAILER_VALUE),
             scanned: self.room,
             unchecked: 0,
         };
-        let value = pdf_parse::direct(bytes, &mut budget).ok();
+        let value = pdf_parse::direct(bytes, &mut budget);
         self.room = budget.scanned.min(self.room);
-        // 作れない値があれば、決まらない。
-        self.over |= value.is_none();
-        value
+        // 構文の誤った値は lopdf も読めないので、無い物とする。
+        self.over |= value
+            .as_ref()
+            .is_err_and(|failure| !matches!(failure, Failure::Syntax));
+        value.ok()
     }
 
     /// 束を解読する鍵。
-    fn cipher(&self, bytes: &[u8], password: Option<&str>) -> Result<Cipher> {
+    fn cipher(&self, bytes: &[u8], heads: &[usize], password: Option<&str>) -> Result<Cipher> {
         if self.over {
             return Ok(Cipher::Unknown);
         }
@@ -200,7 +202,7 @@ impl Trailers {
             &Object::Reference((number, _)) => {
                 let mut found = None;
                 let mut spare = bytes.len().saturating_mul(2).max(TRAILER_FLOOR);
-                for (at, id) in objects(bytes) {
+                for (at, id) in objects(bytes, heads) {
                     if !candidates(bytes, id).any(|candidate| candidate == number) {
                         continue;
                     }
@@ -266,6 +268,7 @@ struct TrailerKeys {
     /// 鍵の名前の後ろの位置。
     encrypt: Option<usize>,
     id: Option<usize>,
+    filter: Option<usize>,
 }
 
 /// `<<` で始まる辞書を字句だけでなめる。閉じなければ `None`。
@@ -275,6 +278,7 @@ fn trailer_keys(bytes: &[u8]) -> Option<TrailerKeys> {
         root: false,
         encrypt: None,
         id: None,
+        filter: None,
     };
     let mut at = 2;
     let mut depth = 1usize;
@@ -334,6 +338,7 @@ fn trailer_keys(bytes: &[u8]) -> Option<TrailerKeys> {
                     b"Root" => keys.root = true,
                     b"Encrypt" => keys.encrypt = Some(at),
                     b"ID" => keys.id = Some(at),
+                    b"Filter" => keys.filter = Some(at),
                     _ => {}
                 }
             }
@@ -349,27 +354,20 @@ fn trailer_keys(bytes: &[u8]) -> Option<TrailerKeys> {
     }
 }
 
-/// `/name` の形の名前が出る回数。`#xx` で書いた形も見る。
+/// 名前が `name` になる物の数。`#xx` で書いた形も数える。
 fn names(bytes: &[u8], name: &[u8]) -> Result<usize> {
-    let (mut found, mut seen) = (0, 0usize);
-    let mut cancelled = Ok(());
-    any_at(bytes, b'/', |at| {
-        seen += 1;
-        if seen % 4096 == 0 {
-            cancelled = crate::cancel::check();
-        }
-        let rest = &bytes[at + 1..];
-        let length = rest
-            .iter()
-            .take(name.len() * 3 + 1)
-            .take_while(|&&byte| is_regular(byte))
-            .count();
-        if length >= name.len() && *decoded(&rest[..length]) == *name {
-            found += 1;
-        }
-        cancelled.is_err()
-    });
-    cancelled.map(|()| found)
+    let (mut found, mut from) = (0, 0);
+    // 1 字目が `name` と違う名前は読まない。
+    let Some(&initial) = name.first() else {
+        return Ok(0);
+    };
+    let starts = move |a, b| (a == b'/') & ((b == initial) | (b == b'#'));
+    while let Some(hit) = bytes.get(from..).and_then(|rest| first_where(rest, starts)) {
+        crate::cancel::check()?;
+        from += hit + 1;
+        found += usize::from(is_name(&bytes[from..], name));
+    }
+    Ok(found)
 }
 
 /// 空白とコメントを飛ばした残り。
@@ -455,16 +453,11 @@ fn reference_before(bytes: &[u8], at: usize) -> Option<Id> {
     Some((number, numbers.generation))
 }
 
-/// `obj` の 3 字が出る所。
-fn objects(bytes: &[u8]) -> impl Iterator<Item = (usize, Numbers)> + '_ {
-    let mut from = 0;
-    std::iter::from_fn(move || loop {
-        let at = find(bytes, from, b"obj")?;
-        from = at + 3;
-        if let Some(numbers) = head_before(bytes, at) {
-            return Some((at, numbers));
-        }
-    })
+/// `sweep` が控えた物の頭。`heads` は `obj` の 3 字の位置。
+fn objects<'a>(bytes: &'a [u8], heads: &'a [usize]) -> impl Iterator<Item = (usize, Numbers)> + 'a {
+    heads
+        .iter()
+        .filter_map(|&at| head_before(bytes, at).map(|numbers| (at, numbers)))
 }
 
 /// `#xx` を解いた名前。
@@ -490,41 +483,6 @@ fn decoded(name: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
-/// `bytes` の中の `byte` の位置を順に `take` に渡し、`true` が返れば止める。
-fn any_at(bytes: &[u8], byte: u8, mut take: impl FnMut(usize) -> bool) -> bool {
-    let mut from = 0;
-    while let Some(found) = bytes.get(from..).and_then(|rest| first_of(rest, byte)) {
-        if take(from + found) {
-            return true;
-        }
-        from += found + 1;
-    }
-    false
-}
-
-/// 最初の `byte` の位置。無い所は、まとめて比べる形（コンパイラがベクトル命令にする）で
-/// 読み飛ばす。画像の多いファイルでは、ここの速さが開く時間に出る。
-fn first_of(bytes: &[u8], byte: u8) -> Option<usize> {
-    let holds = |chunk: &[u8]| chunk.iter().fold(false, |found, &b| found | (b == byte));
-    let mut at = 0;
-    for chunk in bytes.as_chunks::<64>().0 {
-        if holds(chunk) {
-            break;
-        }
-        at += 64;
-    }
-    for chunk in bytes[at..].as_chunks::<16>().0 {
-        if holds(chunk) {
-            break;
-        }
-        at += 16;
-    }
-    bytes[at..]
-        .iter()
-        .position(|&b| b == byte)
-        .map(|found| at + found)
-}
-
 /// 見積もり（バイト）と、展開したオブジェクトストリームの合計。
 #[cfg(test)]
 fn estimate(bytes: &[u8], limit: usize) -> Result<(usize, usize)> {
@@ -534,16 +492,9 @@ fn estimate(bytes: &[u8], limit: usize) -> Result<(usize, usize)> {
 fn count(bytes: &[u8], limit: usize, password: Option<&str>) -> Result<(usize, usize)> {
     let mut scan = Scan::new(bytes.len(), limit);
     scan.run(bytes, false)?;
-    scan.other_heads(bytes)?;
-    let mut from = 0;
-    while let Some(at) = find(bytes, from, b"trailer") {
-        crate::cancel::check()?;
-        from = at + 7;
-        scan.trailers.add(&bytes[from..]);
-    }
-    scan.cipher = scan.trailers.cipher(bytes, password)?;
+    scan.sweep(bytes)?;
+    scan.cipher = scan.trailers.cipher(bytes, &scan.heads, password)?;
     scan.packed_streams(bytes)?;
-    scan.text_tables(bytes)?;
     scan.lengths_elsewhere(bytes)?;
     scan.raw_copies(bytes)?;
     scan.rereads(bytes)?;
@@ -665,7 +616,7 @@ fn find(bytes: &[u8], at: usize, word: &[u8]) -> Option<usize> {
     let pair = [*word.get(anchor)?, *word.get(anchor + 1)?];
     let mut from = at.checked_add(anchor)?;
     loop {
-        let hit = from + first_pair(bytes.get(from..)?, pair)?;
+        let hit = from + first_where(bytes.get(from..)?, |a, b| (a == pair[0]) & (b == pair[1]))?;
         if bytes[hit - anchor..].starts_with(word) {
             return Some(hit - anchor);
         }
@@ -673,24 +624,36 @@ fn find(bytes: &[u8], at: usize, word: &[u8]) -> Option<usize> {
     }
 }
 
-/// 最初に `pair` の 2 字が並ぶ位置。無い所は、まとめて比べる形（コンパイラがベクトル命令に
+/// 最初に `wanted` の 2 字が並ぶ位置。無い所は、まとめて比べる形（コンパイラがベクトル命令に
 /// する）で読み飛ばす。画像の多いファイルでは、ここの速さが開く時間に出る。
-fn first_pair(bytes: &[u8], [first, second]: [u8; 2]) -> Option<usize> {
+fn first_where(bytes: &[u8], wanted: impl Fn(u8, u8) -> bool) -> Option<usize> {
     const WIDE: usize = 64;
     let mut at = 0;
     while let Some(chunk) = bytes.get(at..at + WIDE + 1) {
-        let pairs = chunk[..WIDE].iter().zip(&chunk[1..]);
-        if pairs.fold(false, |found, (&a, &b)| {
-            found | ((a == first) & (b == second))
-        }) {
+        // 長さを型で決めた 2 列にして、印の列を作ってから畳むと、比べる命令が少なく済む。
+        let (Some(first), Some(second)) = (chunk.first_chunk::<WIDE>(), chunk.last_chunk::<WIDE>())
+        else {
+            break;
+        };
+        let mut hit = [0u8; WIDE];
+        for ((hit, &a), &b) in hit.iter_mut().zip(first).zip(second) {
+            *hit = u8::from(wanted(a, b));
+        }
+        if hit.iter().fold(0, |found, &hit| found | hit) != 0 {
             break;
         }
         at += WIDE;
     }
     bytes[at..]
         .windows(2)
-        .position(|window| window == [first, second])
+        .position(|window| wanted(window[0], window[1]))
         .map(|found| at + found)
+}
+
+/// `obj`・`trailer`・`xref` の手がかりになる 2 字（`bj` と `tr`・`xr`）。比べる回数を
+/// 減らすため、`t` と `x` はまとめて選ぶ。余分に当たる組は、呼ぶ側が語を確かめて捨てる。
+fn is_mark(a: u8, b: u8) -> bool {
+    ((a == b'b') & (b == b'j')) | (((a | 0x0c) == 0x7c) & (b == b'r'))
 }
 
 impl Scan {
@@ -982,64 +945,97 @@ impl Scan {
         Ok((at.min(bytes.len()), head))
     }
 
-    /// なめた時に物の頭と見なかった `obj` の後ろを、束の中の物と同じに数える。
-    fn other_heads(&mut self, bytes: &[u8]) -> Result<()> {
+    /// ファイル全体を 1 回だけなめて、`run` が読まなかった物の頭、後書き、本文の相互参照表を
+    /// 数える。全部の物の頭の位置を `heads` に残す。
+    fn sweep(&mut self, bytes: &[u8]) -> Result<()> {
         let seen = std::mem::take(&mut self.heads);
         let mut next = seen.iter().copied().peekable();
+        let mut heads = Vec::new();
         let mut room = bytes.len().saturating_mul(RESCAN) + RESCAN_FLOOR;
         let mut no_end = false;
-        for (at, id) in objects(bytes) {
-            while next.peek().is_some_and(|&seen| seen < at) {
-                next.next();
-            }
-            if next.peek() == Some(&at) {
-                continue;
-            }
+        let mut table_end = 0;
+        let mut from = 0;
+        while let Some(hit) = bytes
+            .get(from..)
+            .and_then(|rest| first_where(rest, is_mark))
+        {
+            let hit = from + hit;
+            from = hit + 1;
             crate::cancel::check()?;
-            self.charge(VALUE)?;
-            let value = &bytes[at + 3..];
-            let (read, mut head) = self.value_at(value, true)?;
-            room = room
-                .checked_sub(read)
-                .ok_or_else(|| Error::limit_exceeded("pdf parsed objects"))?;
-            let rest = after_space(&value[read..]);
-            if head.end > head.start && rest.starts_with(b"stream") {
-                head.id = Some(id);
-                head.start += at + 3;
-                head.end += at + 3;
-                self.stream(bytes, bytes.len() - rest.len() + 6, &head, &mut no_end)?;
+            let rest = &bytes[hit..];
+            match rest[1] {
+                // 手がかりは `obj` の 2 字目から。
+                b'j' if hit > 0 && bytes[hit - 1] == b'o' => {
+                    let at = hit - 1;
+                    let Some(id) = head_before(bytes, at) else {
+                        continue;
+                    };
+                    heads.push(at);
+                    while next.peek().is_some_and(|&seen| seen < at) {
+                        next.next();
+                    }
+                    if next.peek() != Some(&at) {
+                        self.other_head(bytes, at, id, &mut room, &mut no_end)?;
+                    }
+                }
+                b'r' if rest.starts_with(b"trailer") => self.trailers.add(&rest[7..]),
+                b'r' if hit >= table_end
+                    && rest.starts_with(b"xref")
+                    && !bytes[..hit].ends_with(b"start") =>
+                {
+                    table_end = self.text_table(bytes, hit + 4)?;
+                }
+                _ => {}
             }
+        }
+        self.heads = heads;
+        Ok(())
+    }
+
+    /// `at` の `obj` の物を数える。
+    fn other_head(
+        &mut self,
+        bytes: &[u8],
+        at: usize,
+        id: Numbers,
+        room: &mut usize,
+        no_end: &mut bool,
+    ) -> Result<()> {
+        self.charge(VALUE)?;
+        let value = &bytes[at + 3..];
+        let (read, mut head) = self.value_at(value, true)?;
+        *room = room
+            .checked_sub(read)
+            .ok_or_else(|| Error::limit_exceeded("pdf parsed objects"))?;
+        let rest = after_space(&value[read..]);
+        if head.end > head.start && rest.starts_with(b"stream") {
+            head.id = Some(id);
+            head.start += at + 3;
+            head.end += at + 3;
+            self.stream(bytes, bytes.len() - rest.len() + 6, &head, no_end)?;
         }
         Ok(())
     }
 
-    /// 本文の相互参照表の項目を数える。`startxref` はどの位置も指せるので、全部の `xref`。
-    fn text_tables(&mut self, bytes: &[u8]) -> Result<()> {
-        let mut from = 0;
-        while let Some(at) = find(bytes, from, b"xref") {
-            crate::cancel::check()?;
-            from = at + 4;
-            if bytes[..at].ends_with(b"start") {
-                continue;
+    /// 本文の相互参照表の項目を数えて、表の終わりを返す。`startxref` はどの位置も指せるので、
+    /// 全部の `xref` で呼ぶ。
+    fn text_table(&mut self, bytes: &[u8], from: usize) -> Result<usize> {
+        let mut rest = &bytes[from..];
+        // 数の組が節の頭で、`n` か `f` が続けば項目。
+        while let Some((_, after)) = number::<u64>(after_space(rest)) {
+            if self.parsed % (1 << 20) < XREF_ENTRY {
+                crate::cancel::check()?;
             }
-            let mut rest = &bytes[from..];
-            // 数の組が節の頭で、`n` か `f` が続けば項目。
-            while let Some((_, after)) = number::<u64>(after_space(rest)) {
-                if self.parsed % (1 << 20) < XREF_ENTRY {
-                    crate::cancel::check()?;
-                }
-                let Some((_, after)) = number::<u64>(after_space(after)) else {
-                    break;
-                };
-                rest = after_space(after);
-                if matches!(rest.first(), Some(b'n' | b'f')) {
-                    rest = &rest[1..];
-                    self.charge(XREF_ENTRY)?;
-                }
+            let Some((_, after)) = number::<u64>(after_space(after)) else {
+                break;
+            };
+            rest = after_space(after);
+            if matches!(rest.first(), Some(b'n' | b'f')) {
+                rest = &rest[1..];
+                self.charge(XREF_ENTRY)?;
             }
-            from = bytes.len() - rest.len();
         }
-        Ok(())
+        Ok(bytes.len() - rest.len())
     }
 
     /// 写して持つ量を足す。
@@ -1061,7 +1057,7 @@ impl Scan {
         // 番号ごとの値の候補。
         let mut found: HashMap<Id, BTreeSet<usize>> = HashMap::new();
         let wanted: HashSet<Id> = deferred.iter().map(|&(_, id)| id).collect();
-        for (at, numbers) in objects(bytes) {
+        for (at, numbers) in objects(bytes, &self.heads) {
             let ids = || {
                 candidates(bytes, numbers)
                     .map(|number| (number, numbers.generation))
@@ -1106,7 +1102,7 @@ impl Scan {
         }
         let mut copied = 0usize;
         let mut end = 0;
-        for (at, _) in objects(bytes) {
+        for &at in &self.heads {
             crate::cancel::check()?;
             if end < at {
                 match find(bytes, at, b"endobj") {
@@ -1357,7 +1353,8 @@ impl Scan {
                 self.flate(&stream.content)?
             } else {
                 let (content, size) = self.inflate(&stream)?;
-                (content, size, settled(&stream))
+                // 長さのとおりに切れた物は、後ろを足して試さないので調べない。
+                (content, size, !exact && settled(&stream))
             };
             most = most.max(size);
             if content.len() > best.len() {
@@ -1480,18 +1477,38 @@ fn standard_dictionary(bytes: &[u8], spare: &mut usize) -> Option<bool> {
     if !bytes.starts_with(b"<<") {
         return Some(false);
     }
+    // 値は作らずに、一番外の `Filter` を見る。
+    let seen = &bytes[..bytes.len().min(*spare)];
+    let Some(keys) = trailer_keys(seen) else {
+        *spare -= seen.len();
+        return (seen.len() == bytes.len()).then_some(false);
+    };
+    *spare -= keys.length;
+    let standard = keys.filter.is_some_and(|at| {
+        let value = after_space(&bytes[at..keys.length]);
+        value.first() == Some(&b'/') && is_name(&value[1..], b"Standard")
+    });
+    if !standard {
+        return Some(false);
+    }
+    // 構文が誤っていれば、lopdf はこの辞書から鍵を作れない。
     let mut budget = Budget {
         held: MOST_TRAILER_VALUE,
-        scanned: *spare,
+        scanned: MAX_PARSED,
         unchecked: 0,
     };
-    let value = pdf_parse::direct(bytes, &mut budget);
-    *spare = budget.scanned;
-    let Object::Dictionary(dictionary) = value.ok()? else {
-        return Some(false);
-    };
-    let filter = dictionary.get(b"Filter").and_then(Object::as_name);
-    Some(filter.is_ok_and(|filter| filter == b"Standard"))
+    let value = pdf_parse::direct(&bytes[..keys.length], &mut budget);
+    Some(!matches!(value, Err(Failure::Syntax)))
+}
+
+/// 名前の字の並びを `#xx` まで解くと `name` になるか。
+fn is_name(rest: &[u8], name: &[u8]) -> bool {
+    let length = rest
+        .iter()
+        .take(name.len() * 3 + 1)
+        .take_while(|&&byte| is_regular(byte))
+        .count();
+    length >= name.len() && *decoded(&rest[..length]) == *name
 }
 
 fn read_dictionary(bytes: &[u8]) -> Option<lopdf::Dictionary> {
