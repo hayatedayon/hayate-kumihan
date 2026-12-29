@@ -696,7 +696,7 @@ pub use layout::hyphenate::HyphenationPatterns;
 pub use book::{
     AccessibilityMetadata, Cover, Creator, FixedLayoutImage, FixedLayoutPage, GuideEntry,
     ImageInfo, MediaOverlay, OverlayClip, PageProgressionDirection, PageSpreadSide,
-    PublicationRendition, Rendition,
+    PublicationRendition, Rendition, RenditionSpread,
 };
 #[doc(no_inline)]
 pub use cache::{CacheError, StaleReason};

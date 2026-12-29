@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::book::prepare::{self, may_declare_fonts, scan_epub_types, SheetRead};
+use crate::book::RenditionSpread;
 use crate::book::*;
 use crate::chapter_fonts::DataFonts;
 use crate::location::BookPosition;
@@ -576,7 +577,7 @@ impl BookBuilder {
             parts.fixed_layout = true;
             parts.rendition = Rendition {
                 layout: Some("pre-paginated".to_string()),
-                spread: Some("auto".to_string()),
+                spread: Some(RenditionSpread::Auto),
                 ..Rendition::default()
             };
         }

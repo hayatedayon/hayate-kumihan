@@ -23,6 +23,7 @@
 //! with the one the caller gives; none is guessed. No DRM
 //! removal.
 
+use crate::book::RenditionSpread;
 use crate::book::{BookParts, ChapterPart};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
@@ -3592,7 +3593,7 @@ fn parse_pdf_book_unguarded(
         rendition: if fixed_layout {
             Rendition {
                 layout: Some("pre-paginated".to_string()),
-                spread: Some("auto".to_string()),
+                spread: Some(RenditionSpread::Auto),
                 ..Rendition::default()
             }
         } else {

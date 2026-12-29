@@ -2,6 +2,7 @@
 //! fixed-layout image pages.
 
 use crate::book::BookParts;
+use crate::book::RenditionSpread;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
@@ -341,7 +342,7 @@ pub(crate) fn comic_book(
         fixed_layout: true,
         rendition: Rendition {
             layout: Some("pre-paginated".to_string()),
-            spread: Some("auto".to_string()),
+            spread: Some(RenditionSpread::Auto),
             ..Rendition::default()
         },
         fixed_layout_pages: pages,

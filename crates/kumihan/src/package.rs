@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 
+use crate::book::RenditionSpread;
 use crate::book::*;
 use crate::display::Size;
 use crate::epub::parse_clock_ms;
@@ -812,7 +813,9 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                                         } else if let Some(v) =
                                             prop.strip_prefix("rendition:spread-")
                                         {
-                                            rendition.spread.get_or_insert_with(|| v.to_string());
+                                            rendition
+                                                .spread
+                                                .get_or_insert_with(|| RenditionSpread::from(v));
                                         } else if let Some(v) = prop.strip_prefix("rendition:flow-")
                                         {
                                             rendition.flow.get_or_insert_with(|| v.to_string());
@@ -992,7 +995,9 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                                 rendition.orientation.get_or_insert(value);
                             }
                             ("meta", Some("rendition:spread")) => {
-                                rendition.spread.get_or_insert(value);
+                                rendition
+                                    .spread
+                                    .get_or_insert_with(|| RenditionSpread::from(value.as_str()));
                             }
                             ("meta", Some("rendition:flow")) => {
                                 rendition.flow.get_or_insert(value);

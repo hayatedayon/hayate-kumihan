@@ -153,7 +153,6 @@ fn a_fixed_book_gives_every_picture_page_its_chapter() {
     let book = open(book_bytes(
         r#"<meta property="rendition:layout">pre-paginated</meta>"#,
     ));
-    assert!(crate::fixed_layout::can_choose_fixed_view(&book));
     let chapters: Vec<Option<usize>> = book.fixed_pages().iter().map(|p| p.chapter_index).collect();
     assert_eq!(chapters, [Some(0), Some(1), Some(2), Some(3)]);
     let marks: Vec<bool> = book.chapters.iter().map(|c| c.marks.svg_text).collect();

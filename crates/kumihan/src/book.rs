@@ -1383,6 +1383,53 @@ pub struct GuideEntry {
     pub chapter_index: Option<usize>,
 }
 
+/// When a book asks for two pages side by side, as its `rendition:spread` says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RenditionSpread {
+    /// `none`: never.
+    None,
+    /// `landscape`: in a landscape window.
+    Landscape,
+    /// `portrait`: in a portrait window.
+    Portrait,
+    /// `both`: in either.
+    Both,
+    /// `auto`: the reading system chooses.
+    Auto,
+    /// Any other value, as the book writes it.
+    Other(String),
+}
+
+impl RenditionSpread {
+    /// The value as `rendition:spread` writes it.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::None => "none",
+            Self::Landscape => "landscape",
+            Self::Portrait => "portrait",
+            Self::Both => "both",
+            Self::Auto => "auto",
+            Self::Other(value) => value,
+        }
+    }
+}
+
+/// Reads a `rendition:spread` value. A value with no variant of its own is kept
+/// as [`RenditionSpread::Other`].
+impl From<&str> for RenditionSpread {
+    fn from(value: &str) -> Self {
+        match value {
+            "none" => Self::None,
+            "landscape" => Self::Landscape,
+            "portrait" => Self::Portrait,
+            "both" => Self::Both,
+            "auto" => Self::Auto,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+}
+
 /// Rendition properties from OPF metadata / spine itemrefs.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
@@ -1391,9 +1438,8 @@ pub struct Rendition {
     pub layout: Option<String>,
     /// `rendition:orientation`: `portrait` / `landscape` / `auto`.
     pub orientation: Option<String>,
-    /// `rendition:spread`: `none` / `landscape` / `portrait` /
-    /// `both` / `auto`.
-    pub spread: Option<String>,
+    /// `rendition:spread`.
+    pub spread: Option<RenditionSpread>,
     /// `rendition:flow`: `paginated` / `scrolled-continuous` /
     /// `scrolled-doc` / `auto`.
     pub flow: Option<String>,

@@ -59,13 +59,10 @@ const WITHOUT_RESULT: &[&str] = &[
     "Chapter.title",
     "ChapterCfi.chapter_index",
     "cover::cover_image",
-    "fixed_layout::can_choose_fixed_view",
-    "fixed_layout::can_shift_fixed_spread",
     "fixed_layout::fixed_layout_scroll_placements",
     "fixed_layout::fixed_layout_spreads",
     "fixed_layout::fixed_layout_spreads_with_options",
     "fixed_layout::fixed_layout_width_placement",
-    "fixed_layout::should_show_spread",
 ];
 
 /// 本を持つ型。これらの `self` を取る口と、引数に受ける口を見る。

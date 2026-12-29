@@ -12,7 +12,7 @@ use crate::display::{Page, Rect};
 use crate::location::{moved_page, pages_among, PageBounds};
 use crate::pagination::ChapterSpans;
 use crate::search::UnreadChapter;
-use crate::{BookPosition, ChapterRange, CharOffset, TextRange, WritingMode};
+use crate::{BookPosition, ChapterRange, CharOffset, TextRange};
 
 // ---------------------------------------------------------------- spread
 
@@ -647,27 +647,6 @@ impl Book {
     }
 }
 
-// ---------------------------------------------------------------- pane geometry
-
-/// Narrowest spread gutter for horizontal text, in characters, so
-/// facing lines do not read as one line.
-const MIN_HORIZONTAL_GUTTER_CHARS: f32 = 2.0;
-
-/// Effective spread gutter: horizontal text keeps at least
-/// two characters between facing pages even when the setting is 0.
-pub fn spread_gutter(mode: WritingMode, gutter: f32, font_size: f32) -> f32 {
-    match mode {
-        WritingMode::Horizontal => gutter.max(MIN_HORIZONTAL_GUTTER_CHARS * font_size),
-        WritingMode::Vertical => gutter,
-    }
-}
-
-/// Whether a spread is typeset as one continuous page:
-/// vertical text with a zero gutter.
-pub fn joins_spread(mode: WritingMode, gutter: f32) -> bool {
-    mode == WritingMode::Vertical && gutter == 0.0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1132,14 +1111,6 @@ mod tests {
                 .unwrap(),
             Some(label)
         );
-    }
-
-    #[test]
-    fn spread_gutter_keeps_horizontal_pages_apart() {
-        assert_eq!(spread_gutter(WritingMode::Horizontal, 0.0, 20.0), 40.0);
-        assert_eq!(spread_gutter(WritingMode::Vertical, 0.0, 20.0), 0.0);
-        assert!(joins_spread(WritingMode::Vertical, 0.0));
-        assert!(!joins_spread(WritingMode::Horizontal, 0.0));
     }
 
     #[test]

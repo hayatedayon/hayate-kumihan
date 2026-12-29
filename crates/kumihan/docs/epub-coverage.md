@@ -219,8 +219,8 @@ CFF の字体の字形は、本の字体も含め、読む字節の上限の中�
 | 読書記録・同期 | CFI＋注釈JSON＋キャッシュ | 対応済み |
 | 読み上げ | `speech_segments`（文の範囲を返し、`from`・`to` に本の中の位置を渡して読む範囲を選べる） | 対応済み |
 | 辞書引き | Book::dictionary_context | 対応済み |
-| 見開きを1ページずらす・綴じ方向切替（本ごと） | `FixedSpreadOptions`（shifted／direction上書き、宣言済みpage-spread左右の反転含む）＋`can_shift_fixed_spread` | 対応済み |
-| 固定レイアウト表示（窓に収める／幅に合わせる／縦に続ける） | `FixedViewMode`＋幅合わせ・縦積み配置・中央ページ判定、`can_choose_fixed_view`、`should_show_spread`（rendition:spread判定） | 対応済み（配置計算まで。拡大カメラ・パン操作はアプリ側） |
+| 見開きを1ページずらす・綴じ方向切替（本ごと） | `FixedSpreadOptions`（shifted／direction上書き、宣言済みpage-spread左右の反転含む） | 対応済み |
+| 固定レイアウト表示（窓に収める／幅に合わせる／縦に続ける） | `fixed_layout_spreads_with_options`・`fixed_layout_width_placement`・`fixed_layout_scroll_placements` | 対応済み（配置計算まで。表示の切り替え、見開きにするかの判断（`Rendition::spread`）、拡大カメラ・パン操作はアプリ側） |
 | しおりの抜き書き・見出し | `Book::text_in`＋`Book::heading_at`（番号だけの見出しに上位を添える） | 対応済み |
 | キーボード/スワイプ/フルスクリーン | UI操作 | アプリ側 |
 | ファイル関連付け・ウィンドウ復元 | OS連携 | アプリ側 |

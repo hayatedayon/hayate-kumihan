@@ -37,6 +37,7 @@
 //! table gets a fresh unified ID per fragment, so unnamed
 //! symbols from different fragments are never conflated.
 
+use crate::book::RenditionSpread;
 use crate::book::Warnings;
 use crate::book::{BookParts, ChapterPart};
 use crate::book::{
@@ -3262,7 +3263,7 @@ fn build_book(
         book.fixed_layout = true;
         book.rendition = Rendition {
             layout: Some("pre-paginated".to_string()),
-            spread: Some("auto".to_string()),
+            spread: Some(RenditionSpread::Auto),
             ..Rendition::default()
         };
         book.renditions = vec![fixed_rendition()];

@@ -44,8 +44,9 @@ pub struct FixedSpreadOptions {
     pub cover_alone: bool,
     /// Pair from the first page instead: (0,1), (2,3), ... in
     /// place of cover-alone then (1,2), (3,4), ... Only
-    /// meaningful when no page declares its spread side; see
-    /// [`can_shift_fixed_spread`]. Wins over `cover_alone`.
+    /// meaningful when no page declares its
+    /// [`page_spread`](crate::book::FixedLayoutPage::page_spread).
+    /// Wins over `cover_alone`.
     pub shifted: bool,
     /// Page-turn direction override (`None` follows the book).
     /// Declared `page-spread-left/right` sides flip with it,
@@ -83,100 +84,6 @@ impl Default for FixedSpreadOptions {
             shifted: false,
             direction: None,
         }
-    }
-}
-
-/// Whether the spread pairing of this fixed-layout book may be
-/// shifted by one page: no page declares its own spread side
-/// (the book's own pairing wins then) and at least one pair
-/// exists to re-pair.
-///
-/// Not a `Result`: it only reads the page list and declarations of the book,
-/// never a chapter or an image.
-pub fn can_shift_fixed_spread(book: &Book) -> bool {
-    book.fixed_pages().len() >= 2
-        && book
-            .fixed_pages()
-            .iter()
-            .all(|page| page.page_spread.is_none())
-}
-
-/// Whether the fixed-layout display modes (fit / width /
-/// vertical scroll) may be offered for this book: every
-/// chapter is a fixed-layout page, so the display does not
-/// change shape mid-book. Comics (no text chapters) qualify.
-///
-/// Not a `Result`: it only reads the page list and declarations of the book,
-/// never a chapter or an image.
-pub fn can_choose_fixed_view(book: &Book) -> bool {
-    if book.fixed_pages().is_empty() {
-        return false;
-    }
-    book.chapters().all(|chapter| {
-        book.fixed_pages()
-            .iter()
-            .any(|page| page.chapter_index == Some(chapter.index()))
-    })
-}
-
-/// The container widths [`should_show_spread`] compares against, in the
-/// host's display units. [`Default`] gives 600, 900 and 600.
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[non_exhaustive]
-pub struct SpreadThresholds {
-    /// A book that declares `rendition:spread` as `both` spreads in a
-    /// container wider than this.
-    pub both: f32,
-    /// `landscape`, and a book that declares nothing, spread in a
-    /// landscape container wider than this.
-    pub landscape: f32,
-    /// `portrait` spreads in a portrait container wider than this.
-    pub portrait: f32,
-}
-
-impl SpreadThresholds {
-    /// Thresholds for `both`, `landscape` and `portrait` containers.
-    pub fn new(both: f32, landscape: f32, portrait: f32) -> Self {
-        Self {
-            both,
-            landscape,
-            portrait,
-        }
-    }
-}
-
-impl Default for SpreadThresholds {
-    fn default() -> Self {
-        Self::new(600.0, 900.0, 600.0)
-    }
-}
-
-/// Whether two pages should be shown side by side, from the
-/// book's `rendition:spread` declaration, the reader's spread
-/// preference and the container shape. With the default
-/// [`SpreadThresholds`], `both` needs a container wider than
-/// 600, `landscape` (and a book that declares nothing) a
-/// landscape container wider than 900, `portrait` a portrait
-/// container wider than 600, and `none` never spreads.
-///
-/// Not a `Result`: it only reads the page list and declarations of the book,
-/// never a chapter or an image.
-pub fn should_show_spread(
-    book: &Book,
-    user_spread: bool,
-    container_width: f32,
-    landscape: bool,
-    thresholds: &SpreadThresholds,
-) -> bool {
-    if !user_spread {
-        return false;
-    }
-    match book.rendition().spread.as_deref() {
-        Some("none") => false,
-        Some("both") => container_width > thresholds.both,
-        Some("landscape") => landscape && container_width > thresholds.landscape,
-        Some("portrait") => !landscape && container_width > thresholds.portrait,
-        _ => landscape && container_width > thresholds.landscape,
     }
 }
 
@@ -337,21 +244,6 @@ pub fn fixed_layout_spreads_with_options(
         .collect()
 }
 
-/// How a fixed-layout book fills the viewport, as a reading app
-/// can offer it per book.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum FixedViewMode {
-    /// Whole page (or spread) fitted inside the viewport:
-    /// [`fixed_layout_spreads_with_options`].
-    Fit,
-    /// One page at viewport width, scrolled vertically.
-    Width,
-    /// Every page at viewport width, stacked vertically and
-    /// scrolled as one strip (vertical-reading comics).
-    Scroll,
-}
-
 /// Placement of one fixed-layout page at viewport width
 /// (the width/scroll display modes). `zoom` is the width
 /// multiplier, clamped to 1..=4 as in the host's scroll
@@ -391,7 +283,9 @@ pub fn fixed_layout_width_placement(
 /// Every fixed-layout page stacked vertically at viewport
 /// width, `y` accumulating down the strip, for the scroll
 /// display mode. Hosts mount only the pages near the scroll
-/// offset; see [`fixed_page_at_scroll_offset`].
+/// offset, and count the page at the middle of the window as
+/// the one being read, or the first or last page at the ends of
+/// the strip.
 ///
 /// Not a `Result`: it only computes rectangles from the sizes the book
 /// declares; no chapter or image is read.
@@ -409,31 +303,6 @@ pub fn fixed_layout_scroll_placements(
             Some(placement)
         })
         .collect()
-}
-
-/// The page a scroll offset counts as current: the page at
-/// the viewport's centre line, except at the very top (first
-/// page) and bottom (last page) of the strip.
-pub fn fixed_page_at_scroll_offset(
-    placements: &[PagePlacement],
-    scroll_top: f32,
-    viewport_height: f32,
-) -> Option<usize> {
-    let first = placements.first()?;
-    if !scroll_top.is_finite() || scroll_top <= 0.0 {
-        return Some(first.page_index);
-    }
-    let last = placements.last()?;
-    let total = last.rect.y + last.rect.height;
-    if viewport_height.is_finite() && scroll_top + viewport_height >= total {
-        return Some(last.page_index);
-    }
-    let centre = scroll_top + viewport_height.max(0.0) / 2.0;
-    placements
-        .iter()
-        .find(|placement| centre < placement.rect.y + placement.rect.height)
-        .map(|placement| placement.page_index)
-        .or(Some(last.page_index))
 }
 
 /// 固定レイアウトのページを作るときに読めなかった物。読み直せば読める失敗はエラーに、
@@ -1634,7 +1503,6 @@ mod tests {
                 })
                 .collect()
         };
-        assert!(can_shift_fixed_spread(&book));
         assert_eq!(
             groups(&book, &FixedSpreadOptions::default()),
             vec![vec![0], vec![1, 2], vec![3, 4]]
@@ -1666,7 +1534,6 @@ mod tests {
         book.fixed_layout_pages[0].page_spread = Some(PageSpreadSide::Right);
         book.fixed_layout_pages[1].page_spread = Some(PageSpreadSide::Left);
         book.fixed_layout_pages[2].page_spread = Some(PageSpreadSide::Center);
-        assert!(!can_shift_fixed_spread(&book));
         assert_eq!(
             groups(&book, &FixedSpreadOptions::default()),
             vec![vec![0, 1], vec![2], vec![3, 4]]
@@ -1687,11 +1554,10 @@ mod tests {
     }
 
     #[test]
-    fn fixed_view_modes_and_spread_choice() {
+    fn fixed_width_and_scroll_placements() {
         let mut book = fixed_book();
         book.chapters.clear();
         book.fixed_layout_pages = (0..3).map(|i| fixed_page(i, None, None)).collect();
-        assert!(can_choose_fixed_view(&book));
         // 100x140 pages at viewport width 800: height 1120.
         let placement = fixed_layout_width_placement(&book, 1, 800.0, 1.0).unwrap();
         assert_eq!(
@@ -1705,35 +1571,5 @@ mod tests {
         assert!(fixed_layout_width_placement(&book, 9, 800.0, 1.0).is_none());
         let strip = fixed_layout_scroll_placements(&book, 800.0, 1.0);
         assert_eq!(strip[2].rect.y, 2240.0);
-        assert_eq!(fixed_page_at_scroll_offset(&strip, 0.0, 600.0), Some(0));
-        // Centre line inside page 1.
-        assert_eq!(fixed_page_at_scroll_offset(&strip, 900.0, 600.0), Some(1));
-        // Bottom of the strip counts as the last page.
-        assert_eq!(fixed_page_at_scroll_offset(&strip, 2760.0, 600.0), Some(2));
-        // rendition:spread thresholds.
-        let defaults = SpreadThresholds::default();
-        assert_eq!(defaults, SpreadThresholds::new(600.0, 900.0, 600.0));
-        book.rendition.spread = Some("none".to_string());
-        assert!(!should_show_spread(&book, true, 2000.0, true, &defaults));
-        book.rendition.spread = Some("both".to_string());
-        assert!(should_show_spread(&book, true, 601.0, false, &defaults));
-        assert!(!should_show_spread(&book, true, 600.0, false, &defaults));
-        assert!(!should_show_spread(&book, false, 2000.0, true, &defaults));
-        book.rendition.spread = Some("landscape".to_string());
-        assert!(should_show_spread(&book, true, 901.0, true, &defaults));
-        assert!(!should_show_spread(&book, true, 901.0, false, &defaults));
-        book.rendition.spread = Some("portrait".to_string());
-        assert!(should_show_spread(&book, true, 601.0, false, &defaults));
-        assert!(!should_show_spread(&book, true, 601.0, true, &defaults));
-        book.rendition.spread = None;
-        assert!(!should_show_spread(&book, true, 800.0, true, &defaults));
-        // The widths come from the thresholds that are passed in.
-        let narrow = SpreadThresholds::new(300.0, 500.0, 400.0);
-        assert!(should_show_spread(&book, true, 501.0, true, &narrow));
-        book.rendition.spread = Some("both".to_string());
-        assert!(should_show_spread(&book, true, 301.0, false, &narrow));
-        book.rendition.spread = Some("portrait".to_string());
-        assert!(should_show_spread(&book, true, 401.0, false, &narrow));
-        assert!(!should_show_spread(&book, true, 400.0, false, &narrow));
     }
 }

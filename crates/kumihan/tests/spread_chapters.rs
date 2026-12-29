@@ -479,3 +479,17 @@ fn a_reflowable_page_of_a_mixed_spread_answers_in_its_own_chapter() {
         }
     }
 }
+
+#[test]
+fn a_spread_value_is_kept_as_the_book_writes_it() {
+    use hayate_kumihan::RenditionSpread;
+
+    for value in ["none", "landscape", "portrait", "both", "auto", "sideways"] {
+        let spread = RenditionSpread::from(value);
+        assert_eq!(spread.as_str(), value);
+        assert_eq!(
+            matches!(spread, RenditionSpread::Other(_)),
+            value == "sideways"
+        );
+    }
+}

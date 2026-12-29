@@ -3017,7 +3017,10 @@ mod epub_feature_tests {
         assert_eq!(book.metadata.contributors, vec!["編集者"]);
         assert_eq!(book.metadata.rights.as_deref(), Some("MIT"));
         assert_eq!(book.rendition.orientation.as_deref(), Some("portrait"));
-        assert_eq!(book.rendition.spread.as_deref(), Some("both"));
+        assert_eq!(
+            book.rendition.spread,
+            Some(crate::book::RenditionSpread::Both)
+        );
         assert_eq!(book.rendition.flow.as_deref(), Some("paginated"));
         assert_eq!(
             book.rendition.viewport,

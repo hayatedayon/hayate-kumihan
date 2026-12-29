@@ -6,7 +6,7 @@ pub mod sample;
 
 use hayate_kumihan::fixed_layout::{
     fixed_layout_scroll_placements, fixed_layout_spread_page, fixed_layout_spreads_with_options,
-    fixed_layout_width_placement, fixed_page_at_scroll_offset, FixedSpreadOptions,
+    fixed_layout_width_placement, FixedSpreadOptions,
 };
 use hayate_kumihan::{open_bytes, Format};
 use hayate_kumihan_render_tiny_skia::Renderer;
@@ -50,7 +50,13 @@ pub fn run(args: &Args) -> Result<()> {
         println!("page 1 at {:?}, scale {}", placement.rect, placement.scale);
     }
     let column = fixed_layout_scroll_placements(session.book(), WIDTH, 1.0);
-    let seen = fixed_page_at_scroll_offset(&column, HEIGHT * 1.5, HEIGHT);
+    // 読んでいるページは、窓の中ほどの線が当たるページ。
+    let middle = HEIGHT * 1.5 + HEIGHT / 2.0;
+    let seen = column
+        .iter()
+        .find(|page| middle < page.rect.y + page.rect.height)
+        .or(column.last())
+        .map(|page| page.page_index);
     println!("after scrolling: page {:?}", seen.map(|i| i + 1));
     Ok(())
 }
