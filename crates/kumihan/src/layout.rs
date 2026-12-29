@@ -1719,45 +1719,17 @@ fn head_prohibited_loose(c: char) -> bool {
     )
 }
 
-/// `hanging-punctuation: first` が行の外へ出す字: 始め括弧（Ps）、引用符（Pi・Pf と `'`・`"`）、
-/// 全角の空白。
+/// `hanging-punctuation: first` が行の外へ出す字: 一般カテゴリが始め括弧（Ps）と引用符（Pi・Pf）の字と、
+/// `'`・`"`。全角の空白は、行頭の字下げに使う本があるので出さない。
 fn hangs_at_start(c: char) -> bool {
-    matches!(
-        c,
-        '(' | '['
-            | '{'
-            | '（'
-            | '［'
-            | '｛'
-            | '｟'
-            | '｢'
-            | '「'
-            | '『'
-            | '【'
-            | '〔'
-            | '〖'
-            | '〘'
-            | '〚'
-            | '〈'
-            | '《'
-            | '〝'
-            | '⦅'
-            | '"'
-            | '\''
-            | '\u{ab}'
-            | '\u{bb}'
-            | '\u{2018}'
-            | '\u{2019}'
-            | '\u{201a}'
-            | '\u{201b}'
-            | '\u{201c}'
-            | '\u{201d}'
-            | '\u{201e}'
-            | '\u{201f}'
-            | '\u{2039}'
-            | '\u{203a}'
-            | '\u{3000}'
-    )
+    use unicode_properties::{GeneralCategory, UnicodeGeneralCategory as _};
+    matches!(c, '\'' | '"')
+        || matches!(
+            c.general_category(),
+            GeneralCategory::OpenPunctuation
+                | GeneralCategory::InitialPunctuation
+                | GeneralCategory::FinalPunctuation
+        )
 }
 
 fn hanging_punctuation(c: char) -> bool {
@@ -14681,11 +14653,12 @@ impl<'a> LineBreaker<'a> {
 
     /// 次に読む字が行の外へ出す始め括弧なら、その送りの幅。詰めた後の送りを使う。
     fn start_hang(&self) -> f32 {
+        // 幅のある空き（縦書きの空白など）の向こうの括弧は、行の端の字ではないので出さない。
         let head = self.rest().find(|item| {
             !matches!(
                 item,
-                Item::Indent(_) | Item::Space(_) | Item::EndInset(_) | Item::AlignChange(..)
-            )
+                Item::Indent(_) | Item::EndInset(_) | Item::AlignChange(..)
+            ) && !matches!(item, Item::Space(px) if *px == 0.0)
         });
         let glyph = match head {
             Some(Item::Glyph(g)) => Some(g),

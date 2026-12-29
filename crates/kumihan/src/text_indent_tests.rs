@@ -212,3 +212,15 @@ fn the_end_keywords_do_not_hang_the_start() {
     let css = "p { text-indent: 0; hanging-punctuation: first allow-end last }";
     assert_eq!(starts(css, body, false), [-1]);
 }
+
+#[test]
+fn only_brackets_and_quotes_hang() {
+    for vertical in [false, true] {
+        // 行頭の全角の空白は、字下げに使う本がある。
+        assert_eq!(starts(FIRST, "<p>\u{3000}「ああ</p>", vertical)[0], 0);
+    }
+    for open in ['“', '"', '\''] {
+        let body = format!("<p>{open}ああ</p>");
+        assert!(lines(FIRST, &body, false)[0] < 0.0, "{open}");
+    }
+}
