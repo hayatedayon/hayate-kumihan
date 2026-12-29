@@ -511,10 +511,16 @@ const MAX_REFERENCES: usize = 64;
 /// 章の中で、参照した先から作る字の合計の上限。
 const MAX_REFERENCED_CHARS: usize = 4 << 20;
 
+/// 参照される要素の字を集めるときに、入れ子の参照先をたどる歩数の上限（章ごと）。1 つの字の
+/// 並びは、入れ子の深さの数だけ歩く。
+const MAX_REFERENCE_STEPS: usize = 4 << 20;
+
 #[cfg(test)]
 thread_local! {
     /// 名前にするためにつないだ字の数。
     static JOINED_CHARS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// 参照される要素の字を集めるときに歩いた数。
+    static REFERENCE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `aria-label` の値。空か空白だけなら、書いていないのと同じ。
@@ -533,21 +539,32 @@ struct Referenced {
 
 /// 参照される要素の中にある、`aria-label` を持つ要素。中の字の代わりに、その名前を読む。
 struct InnerLabels {
-    labelled: HashMap<u32, InnerLabel>,
-    /// 行ごとの、いちばん近い参照される祖先より内側で、いちばん外の `aria-label` を持つ行。
+    labelled: Vec<InnerLabel>,
+    /// 行ごとの、いちばん近い参照される祖先より内側で、いちばん外の `aria-label` を持つ要素。
     top: Vec<u32>,
-    /// 参照される要素ごとの、1 つ外の参照される要素より内側で、いちばん外の行。
+    /// 参照される要素ごとの、1 つ外の参照される要素より内側で、いちばん外の要素。
     above: Vec<u32>,
+    /// 中に何も無い、`aria-label` を持つ行。行の順。
+    empty: Vec<ElemId>,
 }
 
 struct InnerLabel {
     text: String,
     hidden: bool,
+    /// 要素の番号。1 つの要素が 2 行を持っても、同じ名前は 1 度だけ読む。
+    element: u32,
 }
 
 impl InnerLabels {
     /// `aria-label` の無い章では、表を作らない。
-    fn new(builder: &mut Builder, index_of: &[u32], nearest: &[u32], targets: &[Target]) -> Self {
+    fn new(
+        builder: &mut Builder,
+        index_of: &[u32],
+        nearest: &[u32],
+        targets: &[Target],
+        blocks: &[Block],
+        generated: &Collected,
+    ) -> Self {
         let elems = &builder.tree.parsed.elems;
         let rows: Vec<(ElemId, String)> = elems
             .rows_in_order()
@@ -558,32 +575,68 @@ impl InnerLabels {
             })
             .collect();
         let mut found = Self {
-            labelled: HashMap::new(),
+            labelled: Vec::new(),
             top: Vec::new(),
             above: Vec::new(),
+            empty: Vec::new(),
         };
         if rows.is_empty() {
             return found;
         }
+        // 字・画像・生成した字のある行と、その祖先。
+        let mut filled = vec![false; index_of.len()];
+        for (inline, range) in blocks.iter().flat_map(Block::inline_ranges) {
+            filled[inline.elem().index()] = true;
+            if matches!(inline, Inline::Ruby { .. }) {
+                for piece in inline.pieces(range) {
+                    if let Some(ctx) = piece.ctx {
+                        filled[ctx.elem.index()] = true;
+                    }
+                }
+            }
+        }
+        for piece in generated.pieces.iter().flatten() {
+            if let Piece::Text { elem, .. } | Piece::Picture { elem, .. } = piece.piece {
+                filled[elem.index()] = true;
+            }
+        }
+        for row in (0..filled.len()).rev() {
+            if let Some(parent) = elems.parent_index(row) {
+                filled[parent] |= filled[row];
+            }
+        }
+        // ルビの読みの中の字は名前に入れないので、そこの名前も読まない。
+        let mut in_reading = vec![false; index_of.len()];
+        for id in elems.rows_in_order() {
+            let row = id.index();
+            in_reading[row] = elems.parent_index(row).is_some_and(|p| in_reading[p])
+                || matches!(elems.get(id).tag.as_str(), "rt" | "rtc" | "rp");
+        }
+        let mut label_of_row = vec![NONE; index_of.len()];
         for (id, text) in rows {
+            let elems = &builder.tree.parsed.elems;
+            let element = elems.number(id).unwrap_or(u32::MAX - id.index() as u32);
+            if !filled[id.index()] && !in_reading[id.index()] {
+                found.empty.push(id);
+            }
+            label_of_row[id.index()] = found.labelled.len() as u32;
             let hidden = builder.hidden_row(id);
-            found
-                .labelled
-                .insert(id.index() as u32, InnerLabel { text, hidden });
+            found.labelled.push(InnerLabel {
+                text,
+                hidden,
+                element,
+            });
         }
         let elems = &builder.tree.parsed.elems;
-        let own = |row: usize| {
-            if found.labelled.contains_key(&(row as u32)) {
-                row as u32
-            } else {
-                NONE
-            }
-        };
         let mut top = vec![NONE; index_of.len()];
         for row in 0..top.len() {
             if index_of[row] == NONE {
                 let parent = elems.parent_index(row).map_or(NONE, |p| top[p]);
-                top[row] = if parent != NONE { parent } else { own(row) };
+                top[row] = if parent != NONE {
+                    parent
+                } else {
+                    label_of_row[row]
+                };
             }
         }
         found.above = targets
@@ -591,7 +644,7 @@ impl InnerLabels {
             .map(|target| {
                 let row = target.row.index();
                 match elems.parent_index(row).map_or(NONE, |p| top[p]) {
-                    NONE => own(row),
+                    NONE => label_of_row[row],
                     outer => outer,
                 }
             })
@@ -605,11 +658,14 @@ impl InnerLabels {
     }
 
     fn below(&self, row: usize) -> Option<u32> {
-        self.top.get(row).copied().filter(|&row| row != NONE)
+        self.top.get(row).copied().filter(|&label| label != NONE)
     }
 
     fn above(&self, target: usize) -> Option<u32> {
-        self.above.get(target).copied().filter(|&row| row != NONE)
+        self.above
+            .get(target)
+            .copied()
+            .filter(|&label| label != NONE)
     }
 }
 
@@ -1289,8 +1345,8 @@ impl<'a> A11yNode<'a> {
     /// `aria-labelledby` names (their names in the order listed, joined with a space),
     /// `aria-label`, `alt` and the like, `title`. An `aria-label` that is empty or only white
     /// space counts as not written. In a referenced element, an element that has an
-    /// `aria-label` is read as that label in place of what is inside it (one with nothing at
-    /// all inside is passed over). A referenced element that is hidden gives all
+    /// `aria-label` is read as that label in place of what is inside it, also when it has
+    /// nothing inside. A referenced element that is hidden gives all
     /// its text, hidden parts included; one that is shown leaves its hidden parts out. What is
     /// hidden differs between a tree made from the book alone, which reads no style sheet, and a
     /// tree made with the layout settings, so the two can give different names. A name past the
@@ -1547,7 +1603,10 @@ fn label_text(value: &str) -> &str {
 
 /// 本文に直接書いた `svg` の名前。`aria-label`、無ければ中の字から作る。
 pub(crate) fn svg_name(aria_label: Option<&str>, markup: &str) -> Option<Box<str>> {
-    aria_label.map(label_of).or_else(|| svg_label(markup))
+    aria_label
+        .filter(|label| !label.trim().is_empty())
+        .map(label_of)
+        .or_else(|| svg_label(markup))
 }
 
 /// SVG の名前。`title` 要素、無ければ `text` 要素の中の字をつないだもの。
@@ -2775,7 +2834,7 @@ impl Builder<'_> {
                 let elem = self.tree.parsed.elems.get(id);
                 // `alt=""` は飾り。`alt` が無い画像は、名前の無い画像として残す。画像だけの
                 // リンクは行き先があるので、リンクの節は開く。
-                if alt.is_empty() && elem.attr("alt") == Some("") {
+                if alt.is_empty() && elem.attr("alt") == Some("") && aria_label(elem).is_none() {
                     self.open_path(id, from);
                     return;
                 }
@@ -3350,6 +3409,8 @@ impl Spans {
             return Vec::new();
         }
         let spans = &mut self.0;
+        // ルビの読みの中の行の、字を持ついちばん近い親の範囲。要るときだけ、1 回で作る。
+        let mut reading = None;
         // 親の行は子より先に積まれるので、後ろから親へ足せば、1 度で根まで届く。
         for row in (0..spans.len()).rev() {
             if let Some(parent) = elems.parent_index(row) {
@@ -3367,7 +3428,12 @@ impl Spans {
                 let (mut start, mut end) = spans[id.index()];
                 if start == u32::MAX {
                     let at = *anchors.get(name)? as u32;
-                    (start, end) = in_ruby_reading(elems, id, spans)?;
+                    let found: &mut Vec<(u32, u32)> =
+                        reading.get_or_insert_with(|| ruby_readings_spans(elems, spans));
+                    (start, end) = found[id.index()];
+                    if start == u32::MAX {
+                        return None;
+                    }
                     start = at.clamp(start, end);
                 }
                 Some((elems.number(id).unwrap_or(u32::MAX), id, start, end))
@@ -3386,21 +3452,31 @@ impl Spans {
     }
 }
 
-/// `row` がルビの読み（`rt`・`rtc`・`rp`）の中なら、字を持ついちばん近い親の範囲。
-fn in_ruby_reading(
-    elems: &crate::html::ElemTable,
-    row: ElemId,
-    spans: &[(u32, u32)],
-) -> Option<(u32, u32)> {
-    let mut at = row;
-    let mut reading = false;
-    loop {
-        reading |= matches!(elems.get(at).tag.as_str(), "rt" | "rtc" | "rp");
-        at = elems.parent(at)?;
-        if reading && spans[at.index()].0 != u32::MAX {
-            return Some(spans[at.index()]);
+/// ルビの読み（`rt`・`rtc`・`rp`）の中の行ごとの、字を持ついちばん近い親の範囲。ほかの行は
+/// `u32::MAX` から始まる。親の行は子より先に積まれるので、前から 1 回で済む。
+fn ruby_readings_spans(elems: &crate::html::ElemTable, spans: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let none = (u32::MAX, 0);
+    let mut inside = vec![false; spans.len()];
+    // 字を持ついちばん近い、自分より上の行の範囲。
+    let mut above = vec![none; spans.len()];
+    let mut found = vec![none; spans.len()];
+    for id in elems.rows_in_order() {
+        let row = id.index();
+        let parent = elems.parent_index(row);
+        if let Some(parent) = parent {
+            above[row] = if spans[parent].0 != u32::MAX {
+                spans[parent]
+            } else {
+                above[parent]
+            };
+        }
+        inside[row] = parent.is_some_and(|parent| inside[parent])
+            || matches!(elems.get(id).tag.as_str(), "rt" | "rtc" | "rp");
+        if inside[row] {
+            found[row] = above[row];
         }
     }
+    found
 }
 
 impl Builder<'_> {
@@ -3595,23 +3671,29 @@ impl Builder<'_> {
                     .map_or(NONE, |parent| nearest[parent])
             })
             .collect();
-        let labels = InnerLabels::new(self, &index_of, &nearest, &targets);
-        // 参照される要素ごとの、最後に中の名前を足した行。
+        let labels = InnerLabels::new(self, &index_of, &nearest, &targets, blocks, generated);
+        // 参照される要素ごとの、最後に中の名前を足した要素。
         let mut told = vec![NONE; if labels.is_empty() { 0 } else { targets.len() }];
         let mut total = 0usize;
+        let mut steps = 0usize;
         let mut feed =
             |targets: &mut Vec<Target>, row: ElemId, hidden: bool, block: usize, value: &str| {
                 let mut at = nearest[row.index()];
                 let mut via = labels.below(row.index());
-                while at != NONE && total < MAX_REFERENCED_CHARS {
+                while at != NONE && total < MAX_REFERENCED_CHARS && steps < MAX_REFERENCE_STEPS {
+                    steps += 1;
+                    #[cfg(test)]
+                    REFERENCE_STEPS.set(REFERENCE_STEPS.get() + 1);
                     let target = &mut targets[at as usize];
                     let before = target.chars;
                     match via {
                         // 中に `aria-label` を持つ要素があれば、その下の字の代わりに 1 度だけ。
                         Some(inner) => {
-                            let label = &labels.labelled[&inner];
-                            if told[at as usize] != inner && (!label.hidden || target.hidden) {
-                                told[at as usize] = inner;
+                            let label = &labels.labelled[inner as usize];
+                            if told[at as usize] != label.element
+                                && (!label.hidden || target.hidden)
+                            {
+                                told[at as usize] = label.element;
                                 target.push(block, &label.text);
                             }
                         }
@@ -3628,6 +3710,8 @@ impl Builder<'_> {
                 }
             };
         let mut pieces = generated.pieces.iter().flatten().peekable();
+        // 中に何も無い要素の名前は、行内が無いので、次に来る後の行の字の前に足す。
+        let mut empty = labels.empty.iter().copied().peekable();
         for (index, block) in blocks.iter().enumerate() {
             // 塊の末尾に足す字（`::after`）は、行内をすべて読んだ後の番に読む。
             let inlines = block.inline_ranges().map(Some).chain(std::iter::once(None));
@@ -3658,6 +3742,9 @@ impl Builder<'_> {
                         } => (elem, alt, invisible),
                         _ => continue,
                     };
+                    while let Some(earlier) = empty.next_if(|e| e.index() < elem.index()) {
+                        feed(&mut targets, earlier, false, next.block as usize, "");
+                    }
                     let hidden = invisible || self.hidden_row(elem);
                     let value = &generated.text[span.0 as usize..span.1 as usize];
                     feed(&mut targets, elem, hidden, next.block as usize, value);
@@ -3669,6 +3756,9 @@ impl Builder<'_> {
                     continue;
                 }
                 let row = inline.elem();
+                while let Some(earlier) = empty.next_if(|e| e.index() < row.index()) {
+                    feed(&mut targets, earlier, false, index, "");
+                }
                 if nearest[row.index()] == NONE && !matches!(inline, Inline::Ruby { .. }) {
                     continue;
                 }
@@ -3687,7 +3777,11 @@ impl Builder<'_> {
                 feed(&mut targets, row, hidden, index, value);
             }
         }
-        if total >= MAX_REFERENCED_CHARS {
+        for earlier in empty {
+            let last = blocks.len().saturating_sub(1);
+            feed(&mut targets, earlier, false, last, "");
+        }
+        if total >= MAX_REFERENCED_CHARS || steps >= MAX_REFERENCE_STEPS {
             self.tree.limits.push(Limit::AccessibleNames);
         }
         targets
@@ -4166,6 +4260,89 @@ mod tests {
             assert_eq!(start, at, "{body}");
             assert!(start <= end && end < tree.parsed.plain_text.chars().count(), "{body}");
         }
+    }
+
+    #[test]
+    fn deeply_nested_references_stop_at_the_step_cap() {
+        let depth = 200;
+        let open: String = (0..depth).map(|i| format!("<div id=\"d{i}\">")).collect();
+        let users: String = (0..depth)
+            .step_by(60)
+            .map(|from| {
+                let ids: String = (from..(from + 60).min(depth))
+                    .map(|i| format!("d{i} "))
+                    .collect();
+                format!("<p aria-labelledby=\"{ids}\">u</p>")
+            })
+            .collect();
+        let inside = format!("<span aria-label=\"k\">x</span>{}", "<br/>".repeat(40_000));
+        REFERENCE_STEPS.set(0);
+        let tree = tree(&format!("{open}{inside}{}{users}", "</div>".repeat(depth)));
+        assert_eq!(tree.limits_reached(), [Limit::AccessibleNames]);
+        let steps = REFERENCE_STEPS.get();
+        assert!(steps <= MAX_REFERENCE_STEPS, "{steps}");
+    }
+
+    #[test]
+    fn an_empty_element_inside_a_referenced_one_is_read_by_its_label() {
+        let tree = tree(
+            "<h2 id=\"h\">評価<span aria-label=\"星 3 つ\"></span>の本<span aria-label=\"注意\"></span></h2>\
+             <div id=\"w\"><p>前</p><p><span aria-label=\"印\"></span></p></div>\
+             <p id=\"r\"><ruby>漢<rt>かん<span aria-label=\"読み\"></span></rt></ruby></p>\
+             <div id=\"n1\" aria-labelledby=\"h\">y</div><div id=\"n2\" aria-labelledby=\"w\">y</div>\
+             <div id=\"n3\" aria-labelledby=\"r\">y</div>",
+        );
+        assert_eq!(named(&tree, "n1").0, Some("評価星 3 つの本注意"));
+        assert_eq!(named(&tree, "n2").0, Some("前 印"));
+        assert_eq!(named(&tree, "n3").0, Some("漢"));
+    }
+
+    #[test]
+    fn an_element_with_two_rows_gives_its_label_once() {
+        let tree = tree(
+            "<p id=\"a\">甲<q aria-label=\"引\">x<em>y</em>z</q><img src=\"i.png\" aria-label=\"図\"/>\
+             <video poster=\"p.png\" aria-label=\"映\">w</video><input aria-label=\"欄\" value=\"v\"/>乙</p>\
+             <div id=\"n\" aria-labelledby=\"a\">y</div>",
+        );
+        // `q` の閉じ括弧は、本文では `q` の外の字なので残る。
+        assert_eq!(named(&tree, "n").0, Some("甲引」図映欄乙"));
+    }
+
+    #[test]
+    fn an_empty_labelled_element_does_not_cut_the_text_around_it() {
+        let texts = |body: &str| -> Vec<String> {
+            tree(body)
+                .nodes()
+                .filter(|n| n.role() == A11yRole::Text)
+                .map(|n| n.text().to_string())
+                .collect()
+        };
+        assert_eq!(texts("<p>ab<span aria-label=\"x\"></span>cd</p>"), ["abcd"]);
+    }
+
+    #[test]
+    fn an_image_with_a_label_and_an_empty_alt_has_the_label_as_its_name() {
+        let tree = tree("<p><img id=\"i\" src=\"i.png\" alt=\"\" aria-label=\"図\"/></p>");
+        assert!(tree
+            .nodes()
+            .any(|n| n.role() == A11yRole::Image && n.label() == Some("図")));
+    }
+
+    #[test]
+    fn sixty_four_references_copy_a_few_times_what_they_count() {
+        let long = "長".repeat(MAX_LABEL_CHARS);
+        let targets: String = (0..64)
+            .map(|i| format!("<p id=\"t{i}\">{long}</p>"))
+            .collect();
+        let ids: String = (0..64).map(|i| format!("t{i} ")).collect();
+        let users: String = (0..2000)
+            .map(|i| format!("<div aria-labelledby=\"{ids}n{i}\">y</div>"))
+            .collect();
+        JOINED_CHARS.set(0);
+        let tree = tree(&format!("{targets}{users}"));
+        assert_eq!(tree.limits_reached(), [Limit::AccessibleNames]);
+        let joined = JOINED_CHARS.get();
+        assert!(joined <= 8 * MAX_REFERENCED_CHARS, "{joined}");
     }
 
     #[test]

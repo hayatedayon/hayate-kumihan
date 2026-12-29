@@ -1653,8 +1653,10 @@ pub enum Limit {
     /// is laid out in full.
     SvgText,
     /// The names and descriptions that one chapter's accessibility tree builds from
-    /// `aria-labelledby` and `aria-describedby` reached 4 Mi characters in total. Later elements
-    /// get the name and description they would have without the reference. It is reported by
+    /// `aria-labelledby` and `aria-describedby` reached 4 Mi characters in total, or gathering
+    /// the text of referenced elements nested in one another took about 4 million steps.
+    /// Elements past the first limit get the name and description they would have without the
+    /// reference; past the second, the names gathered so far are used as they are. It is reported by
     /// [`A11yTree::limits_reached`](crate::assist::A11yTree::limits_reached), not by layout.
     AccessibleNames,
     /// The cap on the bytes of the style sheets of the chapters. A chapter

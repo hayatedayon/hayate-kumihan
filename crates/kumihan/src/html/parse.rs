@@ -57,6 +57,10 @@ fn names_a_place(elem: &ElemRef) -> bool {
         || elem
             .attr("role")
             .is_some_and(|role| role.split_whitespace().any(|w| w == "doc-pagebreak"))
+        // 参照した先の名前の中で、字の位置が要る。
+        || elem
+            .attr("aria-label")
+            .is_some_and(|label| !label.trim().is_empty())
 }
 
 /// 場所を指す先になる要素の、字の無い印。この印だけの塊も、木を作る読みでは残す。
@@ -1940,7 +1944,10 @@ pub(super) fn parse_chapter_limited(
                         outside,
                         deferred: None,
                         alt: if opts.build_blocks {
-                            tag_attr(tag, "aria-label").unwrap_or_default().into_owned()
+                            tag_attr(tag, "aria-label")
+                                .filter(|label| !label.trim().is_empty())
+                                .unwrap_or_default()
+                                .into_owned()
                         } else {
                             String::new()
                         },

@@ -13757,7 +13757,11 @@ fn chapter_segments(
                         // 1 度だけ作る。
                         let alt = match inline {
                             Inline::Svg { markup, .. } => {
-                                match elems.get(ctx.elem).attr("aria-label") {
+                                match elems
+                                    .get(ctx.elem)
+                                    .attr("aria-label")
+                                    .filter(|label| !label.trim().is_empty())
+                                {
                                     Some(label) => svg_name(Some(label), markup)
                                         .map(String::from)
                                         .unwrap_or_default(),
