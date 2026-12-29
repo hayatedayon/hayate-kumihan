@@ -251,6 +251,8 @@ mod html;
 #[cfg(test)]
 mod hyphenation_api_tests;
 mod image;
+#[cfg(test)]
+mod image_max_size_tests;
 mod info;
 #[cfg(test)]
 mod justify_default_tests;

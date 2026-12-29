@@ -6648,6 +6648,41 @@ struct ImageFit {
     dy: f32,
 }
 
+/// 画像の大きさを `max-width` と `max-height` で切る。`given` は幅と高さの指定の有無。
+/// 指定の無い側は、切った側の比に合わせる。HTML の属性だけで大きさを決めた画像は、ページに
+/// 収めるときと同じく比を保って縮める。
+fn cap_image_size(
+    (w, h): (f32, f32),
+    given: (bool, bool),
+    ratio: f32,
+    style: &ComputedStyle,
+) -> (f32, f32) {
+    if style.max_width.is_none() && style.max_height.is_none() {
+        return (w, h);
+    }
+    let max_w = style.max_width.map_or(f32::INFINITY, |m| m.max(0.0));
+    let max_h = style.max_height.map_or(f32::INFINITY, |m| m.max(0.0));
+    match given {
+        _ if style.flags.size_from_attributes() => {
+            let scale = (max_w / w).min(max_h / h).min(1.0);
+            (w * scale, h * scale)
+        }
+        (false, false) => {
+            let scale = (max_w / w).min(max_h / h).min(1.0);
+            (w * scale, h * scale)
+        }
+        (true, false) => {
+            let w = w.min(max_w);
+            (w, (w / ratio).min(max_h))
+        }
+        (false, true) => {
+            let h = h.min(max_h);
+            ((h * ratio).min(max_w), h)
+        }
+        (true, true) => (w.min(max_w), h.min(max_h)),
+    }
+}
+
 /// CSS の寸法があればそれを、無ければ元の寸法を（`max_w`・`max_h` に収まるように縮めて）使う。
 #[allow(clippy::too_many_arguments)]
 fn image_fit(
@@ -6680,6 +6715,10 @@ fn image_fit(
                 w = h * ratio;
             }
         }
+    }
+    if let Some(st) = style {
+        let ratio = st.aspect_ratio.filter(|r| *r > 0.0).unwrap_or(iw / ih);
+        (w, h) = cap_image_size((w, h), (width.is_some(), height.is_some()), ratio, st);
     }
     // 片方を比から出したときと、両方が HTML の属性のときは、ページに収めるのに比を保って縮める。
     // CSS で両方を決めた箱は、はみ出す辺だけを切り詰める。
@@ -10385,6 +10424,7 @@ fn small_inline_image(
         (None, Some(h)) => (iw * h / ih, h),
         (None, None) => (iw, ih),
     };
+    let (w, h) = cap_image_size((w, h), (size.0.is_some(), size.1.is_some()), iw / ih, style);
     if !(w > 0.0 && h > 0.0) {
         return None;
     }

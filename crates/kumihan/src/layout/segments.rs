@@ -3094,6 +3094,13 @@ fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
                     // 字のある段落の中の、大きさの指定の無い `svg` は、行と欄で同じ大きさにする。
                     // `%` の幅は包む箱の内容の幅が基準。縦組みの幅は積む向きで、包む箱の
                     // 幅が決まらないので、紙の幅に対して解いた値のままにする。
+                    // `max-width` の割合も、幅と同じく包む箱の長さに掛ける。
+                    let mut img_style = img_style;
+                    let max_pct = img_style.size_pct[2];
+                    if let Some(base) = content_length.filter(|_| max_pct != 0) {
+                        let max = width_px(img_style.max_width, max_pct, base, vertical);
+                        std::sync::Arc::make_mut(&mut img_style).max_width = max;
+                    }
                     let mut size = (img_style.width, img_style.height);
                     if let Some(base) = content_length {
                         size.0 = width_px(size.0, img_style.size_pct[0], base, vertical);
