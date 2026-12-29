@@ -1487,8 +1487,9 @@ type FeatureList = Box<[([u8; 4], u32)]>;
 #[derive(Default)]
 struct ShapeCache {
     /// 鍵の hash ごとに 1 件。hash が重なった語は覚えない。
-    entries: HashMap<u64, Remembered>,
-    hasher: std::collections::hash_map::RandomState,
+    entries: HashMap<u64, Remembered, foldhash::fast::RandomState>,
+    /// 鍵の hash を作る。鍵は本の字なので、種を持つ。
+    hasher: foldhash::fast::RandomState,
     /// 覚えた語の字と字形を、続けて持つ。
     text: String,
     units: Vec<Unit>,

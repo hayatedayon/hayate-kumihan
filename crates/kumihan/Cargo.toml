@@ -74,6 +74,7 @@ skrifa.workspace = true
 read-fonts.workspace = true
 unicode-script.workspace = true
 harfrust.workspace = true
+foldhash.workspace = true
 unicode-linebreak.workspace = true
 icu_segmenter = { workspace = true, optional = true }
 unicode-bidi.workspace = true

@@ -541,6 +541,7 @@ version = "0.1.0"
 dependencies = [
  "encoding_rs",
  "flate2",
+ "foldhash",
  "fontdb 0.23.0",
  "harfrust",
  "icu_segmenter",
