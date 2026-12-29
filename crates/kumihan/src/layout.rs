@@ -136,6 +136,7 @@ mod shaper_golden;
 mod svg;
 #[cfg(feature = "svg")]
 mod svg_expand;
+mod table_roles;
 #[cfg(test)]
 mod user_css_tests;
 mod vertical_orientation;
