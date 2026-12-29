@@ -2072,7 +2072,8 @@ fn read_head<R: Read + Seek>(
 
     let mut contents = None;
     if let Some(chapters) = chapters.filter(|_| navigation || images.is_some()) {
-        let targets = navigation.then(|| toc_target_ids(&chapters));
+        let targets = navigation
+            .then(|| toc_target_ids(chapters.navigation.as_ref(), &chapters.nav_containers));
         let walked = walk_storylines(&source, &chapters, targets.as_ref(), images.as_ref())?;
         let complete = match walked.read {
             Part::Read(()) => true,
@@ -2081,7 +2082,7 @@ fn read_head<R: Read + Seek>(
         };
         if navigation {
             if complete {
-                match contents_from_parts(&chapters, &walked.element_chapter) {
+                match contents_from_parts(&chapters, &walked.element_chapter, &walked.leading) {
                     Some(read) => contents = Some(read),
                     None => return Ok(None),
                 }
@@ -2351,6 +2352,7 @@ fn navigation_toc(
     navigation: Option<&Ion>,
     nav_containers: &HashMap<u64, Ion>,
     element_chapter: &HashMap<i64, usize>,
+    leading: &HashSet<i64>,
     hrefs: &[String],
     warnings: &mut Warnings,
 ) -> Vec<TocEntry> {
@@ -2379,7 +2381,7 @@ fn navigation_toc(
                 continue;
             }
             if let Some(entries) = container.field(F_ENTRIES).and_then(Ion::as_list) {
-                read_toc_entries(entries, 0, element_chapter, hrefs, &mut toc);
+                read_toc_entries(entries, 0, element_chapter, leading, hrefs, &mut toc);
             }
         }
     }
@@ -2762,6 +2764,8 @@ struct Walked {
     read: Part<()>,
     /// The chapter of each position of `targets`.
     element_chapter: HashMap<i64, usize>,
+    /// The elements at the start of a chapter.
+    leading: HashSet<i64>,
     /// The name of the first image the chapters show.
     first_image: Option<u64>,
 }
@@ -2778,11 +2782,13 @@ fn walk_storylines(
     let no_targets = HashSet::new();
     let chapter_files: Vec<String> = chapters.plan.iter().map(|(_, file)| file.clone()).collect();
     let mut element_chapter = HashMap::new();
+    let mut leading = HashSet::new();
     let mut first_image = None;
     let read = each_storyline(source, chapters, |chapter_index, storyline| {
         if let Some(targets) = targets {
             let mut here = HashMap::new();
             collect_element_ids(storyline, 0, chapter_index, &mut here);
+            leading_ids(storyline, &mut leading);
             for (id, chapter) in here {
                 if targets.contains(&id) {
                     element_chapter.entry(id).or_insert(chapter);
@@ -2823,6 +2829,7 @@ fn walk_storylines(
     Ok(Walked {
         read,
         element_chapter,
+        leading,
         first_image,
     })
 }
@@ -2849,15 +2856,15 @@ fn toc_targets(entries: &[Ion], level: usize, targets: &mut HashSet<i64>) {
 
 /// The positions the table of contents points to. Only these are remembered: all
 /// the positions of a book grow with its length.
-fn toc_target_ids(chapters: &PartChapters) -> HashSet<i64> {
+fn toc_target_ids(navigation: Option<&Ion>, nav_containers: &HashMap<u64, Ion>) -> HashSet<i64> {
     let mut targets = HashSet::new();
-    let orders = chapters.navigation.as_ref().and_then(Ion::as_list);
+    let orders = navigation.and_then(Ion::as_list);
     for order in orders.unwrap_or_default() {
         let containers = order.field(F_NAV_CONTAINERS).and_then(Ion::as_list);
         for container in containers.unwrap_or_default() {
             let container = container
                 .as_symbol()
-                .and_then(|id| chapters.nav_containers.get(&id))
+                .and_then(|id| nav_containers.get(&id))
                 .unwrap_or(container);
             if let Some(entries) = container.field(F_ENTRIES).and_then(Ion::as_list) {
                 toc_targets(entries, 0, &mut targets);
@@ -2872,6 +2879,7 @@ fn toc_target_ids(chapters: &PartChapters) -> HashSet<i64> {
 fn contents_from_parts(
     chapters: &PartChapters,
     element_chapter: &HashMap<i64, usize>,
+    leading: &HashSet<i64>,
 ) -> Option<(Vec<String>, Vec<TocEntry>)> {
     let hrefs: Vec<String> = chapters
         .plan
@@ -2884,6 +2892,7 @@ fn contents_from_parts(
         chapters.navigation.as_ref(),
         &chapters.nav_containers,
         element_chapter,
+        leading,
         &hrefs,
         &mut toc_warnings,
     );
@@ -3157,14 +3166,19 @@ fn build_book(
         collect_element_ids(storyline, 0, chapter_index, &mut element_chapter);
     }
     let chapter_files: Vec<String> = plan.iter().map(|(_, file)| file.clone()).collect();
-    // The elements links lead to get an `id`.
-    let targets: HashSet<i64> = anchors
+    // The elements links and the table of contents lead to get an `id`.
+    let mut targets: HashSet<i64> = anchors
         .values()
         .filter_map(|anchor| match anchor {
             Anchor::Element(id) => Some(*id),
             Anchor::External(_) => None,
         })
         .collect();
+    targets.extend(toc_target_ids(navigation.as_ref(), &nav_containers));
+    let mut leading = HashSet::new();
+    for (storyline, _) in &plan {
+        leading_ids(storyline, &mut leading);
+    }
     // (chapter index, image key) of every image shown, in
     // reading order, for the fixed-layout pages.
     let mut shown_images: Vec<(usize, String)> = Vec::new();
@@ -3237,6 +3251,7 @@ fn build_book(
         navigation.as_ref(),
         &nav_containers,
         &element_chapter,
+        &leading,
         &hrefs,
         &mut warnings,
     );
@@ -3476,6 +3491,7 @@ fn read_toc_entries(
     entries: &[Ion],
     level: usize,
     element_chapter: &HashMap<i64, usize>,
+    leading: &HashSet<i64>,
     hrefs: &[String],
     toc: &mut Vec<TocEntry>,
 ) {
@@ -3509,7 +3525,13 @@ fn read_toc_entries(
             toc.push(TocEntry {
                 label,
                 href: hrefs.get(chapter_index).cloned().unwrap_or_default(),
-                fragment: None,
+                // The start of a chapter is reached without a fragment, so
+                // that finding it reads no chapter.
+                fragment: target_id
+                    .filter(|id| {
+                        *id >= 0 && element_chapter.contains_key(id) && !leading.contains(id)
+                    })
+                    .map(element_id),
                 level,
                 chapter_index: Some(chapter_index),
                 at: None,
@@ -3518,7 +3540,7 @@ fn read_toc_entries(
             level + 1
         };
         if let Some(children) = entry.field(F_ENTRIES).and_then(Ion::as_list) {
-            read_toc_entries(children, child_level, element_chapter, hrefs, toc);
+            read_toc_entries(children, child_level, element_chapter, leading, hrefs, toc);
         }
     }
 }
@@ -3526,6 +3548,29 @@ fn read_toc_entries(
 /// The `id` attribute value of the content element `element`.
 fn element_id(element: i64) -> String {
     format!("kfx-{element}")
+}
+
+/// Record the elements nothing of their chapter comes before: the first item of
+/// the storyline, then its first child, and so on while the item has no text of
+/// its own.
+fn leading_ids(storyline: &Ion, ids: &mut HashSet<i64>) {
+    let mut item = storyline;
+    for _ in 0..=64 {
+        let Some(first) = item
+            .field(F_CONTENT_LIST)
+            .and_then(Ion::as_list)
+            .and_then(<[Ion]>::first)
+        else {
+            return;
+        };
+        if let Some(id) = first.field(F_ID).and_then(Ion::as_int) {
+            ids.insert(id);
+        }
+        if first.field(F_CONTENT).is_some() {
+            return;
+        }
+        item = first;
+    }
 }
 
 /// Record the chapter of `item` and of everything inside it.
@@ -3921,6 +3966,10 @@ impl ChapterRender<'_> {
             .and_then(Ion::as_symbol)
             .and_then(|name| self.resource_paths.get(&name))
         else {
+            // Nothing to show, but a link may lead here.
+            if class.contains(" id=") {
+                out.push_str(&format!("<span{class}></span>"));
+            }
             return;
         };
         if block {
@@ -3964,14 +4013,17 @@ impl ChapterRender<'_> {
         if let Some(style) = item.field(F_STYLE).and_then(Ion::as_symbol) {
             attrs.push_str(&format!(" class=\"kfx-s{style}\""));
         }
-        if let Some(id) = item
-            .field(F_ID)
+        attrs.push_str(&self.id_attribute(item));
+        attrs
+    }
+
+    /// The `id` attribute of an item's element, when a link leads to it.
+    fn id_attribute(&self, item: &Ion) -> String {
+        item.field(F_ID)
             .and_then(Ion::as_int)
             .filter(|id| *id >= 0 && self.targets.contains(id))
-        {
-            attrs.push_str(&format!(" id=\"{}\"", element_id(id)));
-        }
-        attrs
+            .map(|id| format!(" id=\"{}\"", element_id(id)))
+            .unwrap_or_default()
     }
 
     /// Render one storyline content item (paragraph, heading,
@@ -4080,7 +4132,8 @@ impl ChapterRender<'_> {
         if let Some(id) = row.field(F_ID).and_then(Ion::as_int) {
             self.element_chapter.entry(id).or_insert(self.chapter_index);
         }
-        out.push_str("<tr>");
+        let attrs = self.id_attribute(row);
+        out.push_str(&format!("<tr{attrs}>"));
         if let Some(cells) = row.field(F_CONTENT_LIST).and_then(Ion::as_list) {
             for cell in cells.iter().take(1024) {
                 if let Some(id) = cell.field(F_ID).and_then(Ion::as_int) {
@@ -4095,7 +4148,7 @@ impl ChapterRender<'_> {
                     .and_then(Ion::as_symbol)
                     .map(|style| format!(" class=\"kfx-s{style}\""))
                     .unwrap_or_default();
-                let mut attrs = String::new();
+                let mut attrs = self.id_attribute(cell);
                 if let Some(span) = cell
                     .field(F_TABLE_COLUMN_SPAN)
                     .and_then(Ion::as_int)
@@ -6260,6 +6313,64 @@ mod tests {
         )
     }
 
+    /// 章の途中を指す目次の項目は、その要素の字の位置へ着く。章の初めの要素を指す項目は
+    /// `fragment` を持たない。
+    #[test]
+    fn a_table_of_contents_entry_leads_into_the_middle_of_a_chapter() {
+        let line = |id: i64| {
+            ion_struct(&[
+                (F_ID, ion_int(id)),
+                (F_TYPE, ion_sym(SYM_TEXT)),
+                (F_CONTENT_LIST, ion_list(&[ion_str("本文")])),
+            ])
+        };
+        let story = |first: i64| {
+            vec![
+                line(first),
+                line(first + 1),
+                image_item(first + 2, 856),
+                ion_struct(&[
+                    (F_ID, ion_int(first + 3)),
+                    (F_TYPE, ion_sym(SYM_CONTAINER)),
+                    (F_CONTENT_LIST, ion_list(&[line(first + 4)])),
+                ]),
+            ]
+        };
+        let entries = [("初め", 1000), ("次", 1001), ("図", 1002), ("入れ子", 1004)]
+            .map(|(label, element)| toc_entry(label, element, Vec::new()));
+        let navigation = entity(
+            882,
+            T_BOOK_NAVIGATION,
+            ion_list(&[ion_struct(&[(
+                F_NAV_CONTAINERS,
+                ion_list(&[ion_struct(&[
+                    (F_NAV_TYPE, ion_sym(SYM_TOC)),
+                    (F_ENTRIES, ion_list(&entries)),
+                ])]),
+            )])]),
+        );
+        let book = parse_kfx_book(&shown_book(&[story(1000)], vec![navigation])).unwrap();
+
+        let fragments: Vec<_> = book.toc().iter().map(|e| e.fragment.as_deref()).collect();
+        assert_eq!(
+            fragments,
+            [None, Some("kfx-1001"), Some("kfx-1002"), Some("kfx-1004")]
+        );
+        let offsets: Vec<_> = book
+            .toc()
+            .iter()
+            .map(|entry| {
+                let at = book.toc_position(entry).unwrap().unwrap();
+                assert_eq!(at.anchor, crate::AnchorMatch::Matched, "{}", entry.label);
+                at.position.char_offset.get()
+            })
+            .collect();
+        assert!(
+            offsets.windows(2).all(|pair| pair[0] < pair[1]),
+            "{offsets:?}"
+        );
+    }
+
     /// 同じ名前の部品が 2 つある本でも、一部読みは開いた本と同じ目次を返す。
     #[test]
     fn parts_of_the_same_name_are_taken_as_the_opened_book_takes_them() {
@@ -7147,7 +7258,7 @@ mod tests {
             ]);
         }
         let mut toc = Vec::new();
-        read_toc_entries(&[entry], 0, &HashMap::new(), &[], &mut toc);
+        read_toc_entries(&[entry], 0, &HashMap::new(), &HashSet::new(), &[], &mut toc);
         assert_eq!(toc.len(), MAX_TOC_DEPTH);
         assert_eq!(toc.iter().map(|e| e.level).max(), Some(MAX_TOC_DEPTH - 1));
         // Far more entries than the limit: the first ones stay.
