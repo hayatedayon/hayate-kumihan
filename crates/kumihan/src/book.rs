@@ -495,7 +495,8 @@ pub(crate) fn cap_metadata(
 ) -> bool {
     let max = MAX_METADATA_VALUES;
     let accessibility = &mut metadata.accessibility;
-    let mut over = cut(&mut metadata.creators, max)
+    let mut over = cut(renditions, MAX_RENDITIONS)
+        | cut(&mut metadata.creators, max)
         | cut(&mut metadata.creator_details, max)
         | cut(&mut metadata.contributors, max)
         | cut(&mut metadata.contributor_details, max)
@@ -512,7 +513,6 @@ pub(crate) fn cap_metadata(
     for set in &mut accessibility.access_mode_sufficient {
         over |= cut(set, max);
     }
-    renditions.truncate(MAX_RENDITIONS);
     for rendition in renditions {
         over |= cut(&mut rendition.access_modes, max);
     }

@@ -26,7 +26,7 @@ use crate::package::*;
 /// Only the container is needed, so the list is returned even when the package
 /// document of the default rendition cannot be read, where [`open_info`](crate::open_info)
 /// and opening the book fail. No rendition is marked as selected. A `.txt` or
-/// `.text` file has none and gives an empty list.
+/// `.text` file has none and gives an empty list. The first 64 are listed.
 pub fn list_epub_renditions(path: &Path) -> Result<Vec<PublicationRendition>> {
     crate::book::guard(|| list_epub_renditions_unguarded(path))
 }
@@ -45,6 +45,7 @@ fn list_epub_renditions_unguarded(path: &Path) -> Result<Vec<PublicationRenditio
     }
     let container = read_xml_entry(&mut zip, "META-INF/container.xml")?;
     let mut renditions = parse_container(&container);
+    renditions.truncate(MAX_RENDITIONS);
     enrich_renditions(&mut zip, &mut renditions);
     Ok(renditions)
 }

@@ -43,7 +43,8 @@ pub(crate) fn parse_container(container: &str) -> Vec<PublicationRendition> {
             Ok(quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e))
                 if e.name().as_ref() == "rootfile" =>
             {
-                if renditions.len() >= MAX_RENDITIONS {
+                // 上限より 1 件多く持つ。切ったことは、本を作る所が知らせる。
+                if renditions.len() > MAX_RENDITIONS {
                     break;
                 }
                 let Some(package_href) = cap(attr(&e, "full-path")) else {
@@ -1183,19 +1184,21 @@ pub(crate) fn locate_package<R: Read + Seek>(
     if renditions.is_empty() {
         return Err(Error::missing("rootfile"));
     }
+    // The rendition past the limit only says that the list was cut: it is neither read nor chosen.
+    let listed = renditions.len().min(MAX_RENDITIONS);
     // A book with one rendition, the usual one, has its package read once.
-    let only = match renditions.as_mut_slice() {
+    let only = match &mut renditions[..listed] {
         [rendition] => {
             let opf = read_xml_entry(zip, &rendition.package_href)?;
             enrich_rendition(rendition, &opf);
             Some(opf)
         }
-        _ => {
-            enrich_renditions(zip, &mut renditions);
+        several => {
+            enrich_renditions(zip, several);
             None
         }
     };
-    let selected = select_rendition(&renditions, options)?;
+    let selected = select_rendition(&renditions[..listed], options)?;
     renditions[selected].selected = true;
     let opf_path = renditions[selected].package_href.clone();
     let opf = match only {

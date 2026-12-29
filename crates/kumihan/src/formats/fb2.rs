@@ -2,7 +2,7 @@
 
 use super::common::*;
 use super::*;
-use crate::book::BookParts;
+use crate::book::{BookParts, MAX_METADATA_VALUES};
 use crate::xml_text::XmlText;
 
 /// Open a FictionBook 2 (`.fb2`) file.
@@ -223,7 +223,8 @@ fn fb2_book(xml: &str, title_hint: &str) -> BookParts {
                         }
                     }
                     "author" if stack.iter().any(|s| s == "title-info") => {
-                        if !author_parts.is_empty() && authors.len() < 256 {
+                        // 上限より 1 件多く持つ。切ったことは、本を作る所が知らせる。
+                        if !author_parts.is_empty() && authors.len() <= MAX_METADATA_VALUES {
                             authors.push(author_parts.join(" "));
                         }
                     }

@@ -2,10 +2,13 @@
 #![cfg(feature = "epub")]
 mod common;
 
+use std::io::Write;
+
 use common::*;
 use hayate_kumihan::book::Metadata;
 use hayate_kumihan::{
-    open, open_info, BookBuilder, BookWarning, BookWarningKind, ErrorKind, Limit, TocItem,
+    formats::list_epub_renditions, open, open_info, BookBuilder, BookWarning, BookWarningKind,
+    ErrorKind, Limit, OpenOptions, TocItem,
 };
 
 /// `dc:subject` と `dc:creator` が `count` 個ずつある本。
@@ -41,6 +44,75 @@ fn a_book_over_the_limit_of_the_metadata_is_cut_and_told_once_on_both_paths() {
         }
         assert_eq!(book.warnings(), info.warnings(), "{count}");
     }
+}
+
+/// `count` 個の版を挙げる本。版はどれも同じ package を指し、最後の版だけが `en` を名乗る。
+/// `subjects` 個の `dc:subject` を持つ。
+fn epub_with_renditions(count: usize, subjects: usize) -> Vec<u8> {
+    let rootfiles: String = (0..count)
+        .map(|i| {
+            let language = if i + 1 == count { "en" } else { "ja" };
+            format!(
+                r#"<rootfile full-path="p.opf" media-type="application/oebps-package+xml" rendition:language="{language}"/>"#
+            )
+        })
+        .collect();
+    let container = format!(
+        r#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container" xmlns:rendition="http://www.idpf.org/2013/rendition"><rootfiles>{rootfiles}</rootfiles></container>"#
+    );
+    let subjects: String = (0..subjects)
+        .map(|i| format!("<dc:subject>s{i}</dc:subject>"))
+        .collect();
+    let opf = format!(
+        r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>t</dc:title>{subjects}</metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#
+    );
+    let mut bytes = Vec::new();
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
+    for (name, data) in [
+        ("mimetype", "application/epub+zip".to_string()),
+        ("META-INF/container.xml", container),
+        ("p.opf", opf),
+        ("c.xhtml", xhtml("", "<p>a</p>")),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(data.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+    bytes
+}
+
+#[test]
+fn renditions_over_the_limit_are_cut_and_told_once_on_both_paths() {
+    for (count, subjects, warned) in [(64, 0, 0), (65, 0, 1), (200, 0, 1), (65, 257, 1)] {
+        let file = TempBook::new(
+            "rendition-limit",
+            "epub",
+            &epub_with_renditions(count, subjects),
+        );
+        let book = open(&file.0).unwrap();
+        let info = open_info(&file.0).unwrap();
+        for (renditions, warnings) in [
+            (book.renditions(), book.warnings()),
+            (info.renditions(), info.warnings()),
+        ] {
+            assert_eq!(renditions.len(), 64, "{count}");
+            assert_eq!(of_metadata(warnings), warned, "{count}");
+        }
+        assert_eq!(book.warnings(), info.warnings(), "{count}");
+        assert_eq!(list_epub_renditions(&file.0).unwrap().len(), 64);
+    }
+}
+
+#[test]
+fn a_rendition_over_the_limit_is_not_chosen() {
+    let file = TempBook::new("rendition-choice", "epub", &epub_with_renditions(65, 0));
+    let with_language = OpenOptions::default().with_prefer_language("en");
+    let book = with_language.open(&file.0).unwrap();
+    assert!(book.renditions()[0].selected);
+    let past = OpenOptions::default().with_rendition_index(64);
+    let error = past.open(&file.0).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Corrupt, "{error}");
 }
 
 fn builder() -> BookBuilder {
@@ -81,4 +153,78 @@ fn a_builder_refuses_lists_over_the_limit() {
         assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{error}");
         assert!(error.to_string().contains("257"), "{error}");
     }
+}
+
+/// 開く道と書誌だけを読む道で、目次が `entries` 件で、`limit` の知らせを 1 回出すことを確かめる。
+#[cfg(any(feature = "aozora", feature = "fb2", feature = "web"))]
+fn assert_told_once(ext: &str, data: &[u8], limit: Limit, entries: usize, creators: usize) {
+    let file = TempBook::new("list-limits-format", ext, data);
+    let book = open(&file.0).unwrap();
+    let info = open_info(&file.0).unwrap();
+    assert_eq!(book.toc().len(), entries, "{ext}");
+    assert_eq!(book.metadata().creators.len(), creators, "{ext}");
+    assert_eq!(info.metadata().creators.len(), creators, "{ext}");
+    for warnings in [book.warnings(), info.warnings()] {
+        let told = warnings
+            .iter()
+            .filter(|w| w.kind == BookWarningKind::LimitReached(limit))
+            .count();
+        assert_eq!(told, 1, "{ext}: {warnings:?}");
+    }
+    assert_eq!(book.warnings(), info.warnings(), "{ext}");
+}
+
+#[cfg(feature = "aozora")]
+#[test]
+fn the_headings_of_an_aozora_text_over_the_limit_are_told() {
+    let text: String = (0..2_001)
+        .map(|i| format!("見出し{i}［＃「見出し{i}」は大見出し］\n本文\n"))
+        .collect();
+    let text = format!("題\n著者\n\n{text}");
+    assert_told_once("txt", text.as_bytes(), Limit::TocEntries, 2_000, 1);
+}
+
+#[cfg(feature = "fb2")]
+#[test]
+fn the_authors_of_an_fb2_book_over_the_limit_are_told() {
+    let authors: String = (0..257)
+        .map(|i| format!("<author><nickname>a{i}</nickname></author>"))
+        .collect();
+    let text = format!(
+        r#"<?xml version="1.0"?><FictionBook><description><title-info>{authors}<book-title>t</book-title></title-info></description><body><section><title><p>h</p></title><p>a</p></section></body></FictionBook>"#
+    );
+    assert_told_once("fb2", text.as_bytes(), Limit::MetadataEntries, 1, 256);
+}
+
+#[cfg(feature = "web")]
+#[test]
+fn the_headings_of_an_html_file_over_the_limit_are_told() {
+    let body: String = (0..10_001).map(|i| format!("<h1>h{i}</h1>")).collect();
+    let text = format!("<!DOCTYPE html><html><body>{body}</body></html>");
+    assert_told_once("html", text.as_bytes(), Limit::TocEntries, 10_000, 0);
+}
+
+#[cfg(feature = "web")]
+#[test]
+fn the_lists_of_a_webpub_over_the_limit_are_told() {
+    let webpub = |authors: usize, entries: usize| {
+        let authors: Vec<String> = (0..authors).map(|i| format!(r#""a{i}""#)).collect();
+        let entries = vec![r#"{"title":"x","href":"c.html"}"#; entries];
+        let manifest = format!(
+            r#"{{"metadata":{{"title":"t","author":[{}]}},"readingOrder":[{{"href":"c.html","type":"text/html"}}],"toc":[{}]}}"#,
+            authors.join(","),
+            entries.join(",")
+        );
+        let mut bytes = Vec::new();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
+        for (name, data) in [("manifest.json", manifest), ("c.html", "<p>a</p>".into())] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(data.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        bytes
+    };
+    assert_told_once("webpub", &webpub(257, 1), Limit::MetadataEntries, 1, 256);
+    assert_told_once("webpub", &webpub(1, 10_001), Limit::TocEntries, 10_000, 1);
 }

@@ -1241,7 +1241,8 @@ fn ncx_entries(
             at: None,
             epub_type: None,
         });
-        if toc.len() >= 10_000 {
+        // 上限より 1 件多く持つ。切ったことは、本を作る所が知らせる。
+        if toc.len() > crate::book::MAX_TOC_ENTRIES {
             break;
         }
     }

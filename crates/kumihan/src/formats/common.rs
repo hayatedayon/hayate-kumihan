@@ -1,7 +1,7 @@
 //! Helpers the format readers share: titles, XHTML wrapping, headings, entities.
 
 use super::*;
-use crate::book::ChapterPart;
+use crate::book::{ChapterPart, MAX_TOC_ENTRIES};
 use crate::html::{
     attr_value, attributes, heading_positions, local_of, prepare, Gathered, Node, Nodes, RubyEnds,
 };
@@ -165,7 +165,8 @@ pub(crate) fn heading_toc(chapters: &[ChapterPart], href: &str) -> Vec<TocEntry>
     let ends = RubyEnds::new(&cleaned);
     // 前の見出しを閉じた開きタグ。次の見出しとして読み直す。
     let mut next = None;
-    while toc.len() < 10_000 {
+    // 上限より 1 件多く持つ。切ったことは、本を作る所が知らせる。
+    while toc.len() <= MAX_TOC_ENTRIES {
         let Some(node) = next.take().or_else(|| nodes.next()) else {
             break;
         };

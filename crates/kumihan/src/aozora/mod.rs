@@ -212,6 +212,7 @@ fn build(
             ..Default::default()
         })
         .collect();
+    let headings: usize = sections.iter().map(|section| section.headings.len()).sum();
     let toc = crate::book::resolve_toc_entries(toc(&sections), &chapters);
 
     let mut warnings = crate::book::Warnings::default();
@@ -219,6 +220,12 @@ fn build(
         warnings.push(crate::BookWarningKind::AnnotationIgnored, Some(note));
     }
 
+    if headings > MAX_TOC_ENTRIES {
+        warnings.push(
+            crate::BookWarningKind::LimitReached(crate::Limit::TocEntries),
+            None,
+        );
+    }
     BookParts {
         warnings: warnings.0,
         title,

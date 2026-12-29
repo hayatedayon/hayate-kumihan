@@ -3500,7 +3500,8 @@ fn read_toc_entries(
         return;
     }
     for entry in entries {
-        if toc.len() >= MAX_TOC_ENTRIES {
+        // 上限より 1 件多く持つ。切ったことは、本を作る所が知らせる。
+        if toc.len() > MAX_TOC_ENTRIES {
             return;
         }
         let label = entry

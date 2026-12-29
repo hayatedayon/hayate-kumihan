@@ -4,7 +4,7 @@ use super::common::*;
 use super::*;
 #[cfg(feature = "web")]
 use crate::book::unread_kind;
-use crate::book::BookParts;
+use crate::book::{BookParts, MAX_TOC_ENTRIES};
 use crate::resource::{looks_plain, Held};
 
 /// Open a `.webpub` package: a zip with a Readium Web
@@ -105,7 +105,7 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
         .get("title")
         .and_then(|v| v.as_text())
         .unwrap_or_else(|| title_hint(path));
-    let mut metadata = Metadata {
+    let metadata = Metadata {
         titles: vec![title.clone()],
         creators: metadata_json
             .get("author")
@@ -126,10 +126,6 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
             .and_then(|v| v.as_text()),
         ..Metadata::default()
     };
-    if metadata.creators.len() > 256 {
-        metadata.creators.truncate(256);
-    }
-
     let media = links(&manifest)
         .filter_map(|link| link.get("type").and_then(|v| v.as_str()))
         .any(crate::resource::is_media);
@@ -296,7 +292,8 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
     let mut toc: Vec<TocEntry> = Vec::new();
     fn walk_toc(items: &[Json], chapters: &[ChapterPart], level: usize, toc: &mut Vec<TocEntry>) {
         for item in items {
-            if toc.len() >= 10_000 || level > 32 {
+            // 上限より 1 件多く持つ。切ったことは、本を作る所が知らせる。
+            if toc.len() > MAX_TOC_ENTRIES || level > 32 {
                 return;
             }
             let label = item.get("title").and_then(|v| v.as_text());
