@@ -476,32 +476,7 @@ fn read_cover<R: Read + Seek>(
     if size > cap {
         return None;
     }
-    read_sized(entry.take(cap + 1), size as usize, cap)
-}
-
-#[cfg(any(feature = "epub", feature = "comic"))]
-/// `source` の全部を、長さが `size` と分かっているものとして読む。そのとおりなら、確保は 1 回で
-/// 写しを作らない。`size` が違っていたら読めた長さで返し、`cap` を超えれば `None`。
-fn read_sized(mut source: impl Read, size: usize, cap: u64) -> Option<Arc<[u8]>> {
-    let mut bytes: Arc<[u8]> = std::iter::repeat_n(0, size).collect();
-    let buffer = Arc::get_mut(&mut bytes)?;
-    let mut read = 0;
-    while read < size {
-        match source.read(&mut buffer[read..]) {
-            Ok(0) => break,
-            Ok(n) => read += n,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    }
-    let mut rest = Vec::new();
-    source.read_to_end(&mut rest).ok()?;
-    if read == size && rest.is_empty() {
-        return Some(bytes);
-    }
-    let mut all = bytes[..read].to_vec();
-    all.append(&mut rest);
-    (all.len() as u64 <= cap).then(|| all.into())
+    crate::book::read_sized(entry.take(cap + 1), size as usize, cap)
 }
 
 /// The bibliographic facts of the book at `path`, without opening it where the

@@ -379,9 +379,10 @@ pub(crate) mod tests_expanded {
 
 /// The EPUB reader proper: the same for a file and for bytes in memory.
 pub(crate) fn open_epub_archive<R: Read + Seek>(
-    source: R,
+    mut source: R,
     options: &OpenOptions,
 ) -> Result<BookParts> {
+    let holds = source.seek(std::io::SeekFrom::End(0))?;
     let mut zip = zip::ZipArchive::new(source).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(Error::limit_exceeded("zip entry count"));
@@ -511,7 +512,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
     data_fonts.add_to(&mut fonts, &mut warnings);
 
     // Collect image resources.
-    let mut images: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut images: HashMap<String, Arc<[u8]>> = HashMap::new();
     let mut total_image_bytes = 0usize;
     for item in manifest.values() {
         let item = effective_item(&manifest, item);
@@ -520,7 +521,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
             if images.contains_key(&full) {
                 continue;
             }
-            if let Some(buf) = read_resource(&mut zip, &full) {
+            if let Some(buf) = read_resource_shared(&mut zip, &full, holds) {
                 total_image_bytes += buf.len();
                 if total_image_bytes > options.image_byte_limit() {
                     return Err(Error::limit_exceeded("total image size"));
@@ -744,7 +745,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         css_files,
         chapter_css,
         fonts,
-        images: shared_images(images),
+        images,
         toc,
         metadata,
         cover,

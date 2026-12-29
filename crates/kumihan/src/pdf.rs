@@ -29,6 +29,7 @@ use std::io::{Read, Seek};
 use std::ops::Deref;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
@@ -2682,7 +2683,7 @@ fn undrawn_picture(doc: &Document, obj: &Object) -> Option<BookWarningKind> {
 /// Extract one image XObject as (bytes, media type, w, h).
 /// DCTDecode passes JPEG through (its Exif orientation reset); FlateDecode raw rasters are
 /// re-encoded as PNG. Other filters are skipped.
-fn extract_image(doc: &Document, obj: &Object) -> Option<(Vec<u8>, String, u32, u32)> {
+fn extract_image(doc: &Document, obj: &Object) -> Option<(Arc<[u8]>, String, u32, u32)> {
     let stream = match deref(doc, obj)? {
         Object::Stream(s) => s,
         _ => return None,
@@ -2703,8 +2704,10 @@ fn extract_image(doc: &Document, obj: &Object) -> Option<(Vec<u8>, String, u32, 
     };
     match filter.as_str() {
         "DCTDecode" => {
-            let mut jpeg = stream.content.clone();
-            upright::upright(&mut jpeg);
+            let mut jpeg: Arc<[u8]> = Arc::from(&stream.content[..]);
+            if let Some(bytes) = Arc::get_mut(&mut jpeg) {
+                upright::upright(bytes);
+            }
             Some((jpeg, "image/jpeg".to_string(), width, height))
         }
         "FlateDecode" | "" => {
@@ -2755,7 +2758,7 @@ fn extract_image(doc: &Document, obj: &Object) -> Option<(Vec<u8>, String, u32, 
             image::DynamicImage::ImageRgba8(img)
                 .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
                 .ok()?;
-            Some((png, "image/png".to_string(), width, height))
+            Some((png.into(), "image/png".to_string(), width, height))
         }
         _ => None,
     }
@@ -3296,7 +3299,7 @@ fn parse_pdf_book_unguarded(
     metadata.titles = vec![title.clone()];
 
     let mut chapters = Vec::new();
-    let mut images: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut images: HashMap<String, Arc<[u8]>> = HashMap::new();
     let mut fixed_pages: Vec<FixedLayoutPage> = Vec::new();
     let mut total_text = 0usize;
     let mut total_image_bytes = 0usize;
@@ -3358,7 +3361,7 @@ fn parse_pdf_book_unguarded(
         let xobjects = resources
             .and_then(|r| get(&doc, r, "XObject"))
             .and_then(|o| dict_of(&doc, o));
-        let mut best: Option<(Vec<u8>, String, u32, u32)> = None;
+        let mut best: Option<(Arc<[u8]>, String, u32, u32)> = None;
         let mut candidates: Vec<Object> = image_objects;
         if candidates.is_empty() {
             if let Some(xobjects) = xobjects {
@@ -3443,7 +3446,7 @@ fn parse_pdf_book_unguarded(
             let href = format!("images/page{:04}-vector.svg", index + 1);
             let width = ((page_box.2 - page_box.0).round() as u32).clamp(1, 10_000);
             let height = ((page_box.3 - page_box.1).round() as u32).clamp(1, 10_000);
-            images.insert(href.clone(), svg.into_bytes());
+            images.insert(href.clone(), svg.into_bytes().into());
             if lines.is_empty() && !has_raster {
                 fixed_pages.push(FixedLayoutPage {
                     has_more_than_image: false,
@@ -3549,7 +3552,7 @@ fn parse_pdf_book_unguarded(
         title,
         chapters,
         metadata,
-        images: crate::book::shared_images(images),
+        images,
         cover,
         toc,
         fixed_layout,

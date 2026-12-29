@@ -5,6 +5,7 @@ use crate::book::BookParts;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::book::*;
 use crate::formats::{is_image_name, MAX_IMAGE_BYTES};
@@ -262,7 +263,7 @@ pub(crate) fn comic_facts(path: &Path, comic_info: Option<&str>) -> ComicFacts {
 pub(crate) fn comic_book(
     path: &Path,
     media_type: &str,
-    mut entries: Vec<(String, Vec<u8>)>,
+    mut entries: Vec<(String, Arc<[u8]>)>,
     comic_info: Option<String>,
     warnings: Warnings,
 ) -> Result<BookParts> {
@@ -281,7 +282,7 @@ pub(crate) fn comic_book(
         metadata,
     } = comic_facts(path, comic_info.as_deref());
 
-    let mut images: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut images: HashMap<String, Arc<[u8]>> = HashMap::new();
     let mut total_image_bytes = 0usize;
     let mut pages: Vec<FixedLayoutPage> = Vec::new();
     for (index, (name, bytes)) in entries.into_iter().enumerate() {
@@ -335,7 +336,7 @@ pub(crate) fn comic_book(
         } else {
             PageProgressionDirection::Ltr
         },
-        images: shared_images(images),
+        images,
         cover,
         fixed_layout: true,
         rendition: Rendition {
@@ -375,10 +376,11 @@ pub(crate) fn open_cbz(path: &Path, max_image_bytes: usize) -> Result<BookParts>
 /// [`open_cbz`] for any archive that can be read and sought. `path` only
 /// names the book (its title) when the comic has no title of its own.
 pub(crate) fn open_cbz_reader<R: std::io::Read + std::io::Seek>(
-    source: R,
+    mut source: R,
     path: &Path,
     max_image_bytes: usize,
 ) -> Result<BookParts> {
+    let holds = source.seek(std::io::SeekFrom::End(0))?;
     let mut zip = zip::ZipArchive::new(source).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(Error::limit_exceeded("zip entry count"));
@@ -402,7 +404,7 @@ pub(crate) fn open_cbz_reader<R: std::io::Read + std::io::Seek>(
             if names.len() >= MAX_SPINE_ITEMS {
                 return Err(Error::limit_exceeded("comic page count"));
             }
-            // `read_resource` が読まない大きすぎる項目は、合計に入れない。
+            // `read_resource_shared` が読まない大きすぎる項目は、合計に入れない。
             if entry.size() <= MAX_RESOURCE_BYTES {
                 declared_total = declared_total.saturating_add(entry.size());
             }
@@ -425,7 +427,7 @@ pub(crate) fn open_cbz_reader<R: std::io::Read + std::io::Seek>(
     // 申告を信用しないので、実際に読んだ量でも合計を数え、超えたらその場でやめる。
     let mut total = 0usize;
     for name in names {
-        if let Some(bytes) = read_resource(&mut zip, &name) {
+        if let Some(bytes) = read_resource_shared(&mut zip, &name, holds) {
             total = total.saturating_add(bytes.len());
             if total > max_image_bytes {
                 return Err(Error::limit_exceeded("total image bytes"));
@@ -487,7 +489,7 @@ pub(crate) fn open_cb7_reader<R: std::io::Read + std::io::Seek>(
         sevenz_rust2::Error::MaxMemLimited { .. } => Error::limit_exceeded("cb7 decoder memory"),
         _ => Error::unsupported("cb7 archive"),
     })?;
-    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut entries: Vec<(String, Arc<[u8]>)> = Vec::new();
     let mut comic_info: Option<String> = None;
     let mut total = 0usize;
     let mut count = 0usize;
@@ -539,7 +541,7 @@ pub(crate) fn open_cb7_reader<R: std::io::Read + std::io::Seek>(
         if is_info {
             comic_info = Some(String::from_utf8_lossy(&bytes).into_owned());
         } else {
-            entries.push((name, bytes));
+            entries.push((name, bytes.into()));
         }
         Ok(true)
     });
@@ -598,7 +600,7 @@ pub(crate) fn parse_cbt_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book
     } else {
         bytes
     };
-    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut entries: Vec<(String, Arc<[u8]>)> = Vec::new();
     let mut comic_info: Option<String> = None;
     let mut total = 0usize;
     let mut count = 0usize;
@@ -710,7 +712,7 @@ pub(crate) fn parse_cbt_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book
                     if total > MAX_TOTAL_IMAGE_BYTES {
                         return Err(Error::limit_exceeded("total image bytes"));
                     }
-                    entries.push((name, body.to_vec()));
+                    entries.push((name, body.into()));
                 } else if wanted && is_unread_picture(&name) {
                     warnings.push(BookWarningKind::ResourceUnsupported, Some(&name));
                 }

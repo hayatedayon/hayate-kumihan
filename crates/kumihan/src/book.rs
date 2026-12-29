@@ -2857,23 +2857,50 @@ pub(crate) fn unread_kind<R: Read + Seek>(
 
 cfg_zip! {
 
-pub(crate) fn read_resource<R: Read + Seek>(
+/// The entry `name`, in the shape [`Book`] keeps images in, or `None` if it cannot be read
+/// or holds more than [`MAX_RESOURCE_BYTES`]. `holds` is the length of the archive.
+pub(crate) fn read_resource_shared<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     name: &str,
-) -> Option<Vec<u8>> {
+    holds: u64,
+) -> Option<Arc<[u8]>> {
     let file = zip.by_name(name).ok()?;
-    if file.size() > MAX_RESOURCE_BYTES {
+    let size = file.size();
+    if size > MAX_RESOURCE_BYTES {
         return None;
+    }
+    let mut source = crate::cancel::Stoppable(file).take(MAX_RESOURCE_BYTES + 1);
+    // 書かれた大きさは偽れるので、書庫の長さから見て大きすぎる分は、先に取らずに読んだだけ伸ばす。
+    if size <= holds.saturating_mul(2).max(1 << 16) {
+        return read_sized(source, size as usize, MAX_RESOURCE_BYTES);
     }
     let mut buf = Vec::new();
-    crate::cancel::Stoppable(file)
-        .take(MAX_RESOURCE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() as u64 > MAX_RESOURCE_BYTES {
-        return None;
+    source.read_to_end(&mut buf).ok()?;
+    (buf.len() as u64 <= MAX_RESOURCE_BYTES).then(|| buf.into())
+}
+
+/// `source` の全部を、長さが `size` と分かっているものとして読む。そのとおりなら、確保は 1 回で
+/// 写しを作らない。`size` が違っていたら読めた長さで返し、`cap` を超えれば `None`。
+pub(crate) fn read_sized(mut source: impl Read, size: usize, cap: u64) -> Option<Arc<[u8]>> {
+    let mut bytes: Arc<[u8]> = std::iter::repeat_n(0, size).collect();
+    let buffer = Arc::get_mut(&mut bytes)?;
+    let mut read = 0;
+    while read < size {
+        match source.read(&mut buffer[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
     }
-    Some(buf)
+    let mut rest = Vec::new();
+    source.read_to_end(&mut rest).ok()?;
+    if read == size && rest.is_empty() {
+        return Some(bytes);
+    }
+    let mut all = bytes[..read].to_vec();
+    all.append(&mut rest);
+    (all.len() as u64 <= cap).then(|| all.into())
 }
 }
 

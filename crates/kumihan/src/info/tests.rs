@@ -732,8 +732,24 @@ fn the_reader_limit_is_not_below_the_format_limit() {
 fn cover_bytes_are_those_read_even_when_the_stated_size_is_wrong() {
     let data: &[u8] = b"cover";
     for stated in [0, 2, 5, 9] {
-        let read = read_sized(data, stated, 5);
+        let read = crate::book::read_sized(data, stated, 5);
         assert_eq!(read.as_deref(), Some(data), "stated size {stated}");
     }
-    assert!(read_sized(data, 2, 4).is_none());
+    assert!(crate::book::read_sized(data, 2, 4).is_none());
+}
+
+#[cfg(any(feature = "epub", feature = "comic"))]
+#[test]
+fn a_resource_is_the_same_whether_its_size_is_reserved_at_once_or_not() {
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("a", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(&data).unwrap();
+    let mut zip = zip::ZipArchive::new(zip.finish().unwrap()).unwrap();
+    // 書庫の長さ 0 と言えば、書かれた大きさは先に取らない。
+    for holds in [0, data.len() as u64] {
+        let read = crate::book::read_resource_shared(&mut zip, "a", holds);
+        assert_eq!(read.as_deref(), Some(&data[..]), "{holds}");
+    }
 }

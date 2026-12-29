@@ -583,7 +583,10 @@ fn image_pages_make_the_book_a_comic_archive_of_them_makes() {
     let comic = crate::comic::comic_book(
         std::path::Path::new("x.cbz"),
         "application/x-cbz",
-        entries,
+        entries
+            .into_iter()
+            .map(|(name, bytes)| (name, bytes.into()))
+            .collect(),
         None,
         Default::default(),
     )

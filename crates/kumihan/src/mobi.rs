@@ -903,7 +903,7 @@ fn font_ext(font: &[u8]) -> &'static str {
 /// 1-based recindex / kindle:embed index to the archive
 /// path (image or font).
 type ResourceMaps = (
-    HashMap<String, Vec<u8>>,
+    HashMap<String, Arc<[u8]>>,
     HashMap<String, Arc<Vec<u8>>>,
     Vec<Option<String>>,
 );
@@ -999,7 +999,7 @@ fn collect_resources(
             }
             // recindex / kindle:embed indices are 1-based.
             let href = resource_image_href(index, ext);
-            images.insert(href.clone(), record.to_vec());
+            images.insert(href.clone(), record.into());
             by_index.push(Some(href));
             Resource::Image(ext)
         } else if let Some(font) = font {
@@ -1708,7 +1708,7 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<BookParts
     let mut book = BookParts {
         title: facts.title.clone(),
         metadata: facts.metadata.clone(),
-        images: crate::book::shared_images(images),
+        images,
         fonts,
         page_progression: facts.page_progression(),
         fixed_layout: facts.fixed_layout,
