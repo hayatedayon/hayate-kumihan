@@ -7,6 +7,8 @@
 mod book_info;
 #[path = "../examples/export_svg.rs"]
 mod export_svg;
+#[path = "../examples/html_card.rs"]
+mod html_card;
 #[path = "../examples/navigate.rs"]
 mod navigate;
 #[path = "../examples/read_aloud.rs"]
@@ -21,7 +23,9 @@ mod search_and_select;
 use std::path::PathBuf;
 
 use hayate_kumihan::display::ImagePlacement;
-use hayate_kumihan::{DecodedImage, ImageHandle, Rect};
+use hayate_kumihan::{
+    DecodedImage, DisplayItem, Engine, ImageHandle, LayoutSettings, Page, Rect, WritingMode,
+};
 
 type Run<A> = fn(&A) -> Result<(), Box<dyn std::error::Error>>;
 
@@ -111,4 +115,41 @@ fn a_page_is_exported_as_svg() {
     ] {
         assert!(svg.contains(part), "{part}");
     }
+}
+
+/// 行数で切る見本。行数を超える文は、省略の記号で終わる指定の行数になる。
+#[test]
+fn a_text_is_clamped_to_a_number_of_lines() {
+    let mut engine = Engine::builder().system_fonts(false).build();
+    let font = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../kumihan/tests/fonts/HayateTestSerif.ttf"
+    );
+    let family = engine.load_user_font_file(font).unwrap().families.remove(0);
+    let mut settings = LayoutSettings::default().with_font_family(family);
+    settings.margin = Some(0.0);
+    // 行の頭に置けない字が、切る位置の近くに来る長さも通す。
+    let text = "朝の空に鳥が来て、長く鳴いていた。\r\n夕方には「帰る」と言った。".repeat(4);
+    for writing in [WritingMode::Horizontal, WritingMode::Vertical] {
+        for width in 0..12 {
+            let mut settings = settings.clone().with_writing_mode(writing);
+            settings.page_width = 150.0 + 7.0 * width as f32;
+            settings.page_height = settings.page_width;
+            for max in 1..4 {
+                let clamped = html_card::clamp_lines(&engine, &text, &settings, max).unwrap();
+                assert_eq!(clamped.page.lines().len(), max, "{width} {max}");
+                assert_eq!(last_char(&clamped.page), Some('…'), "{width} {max}");
+            }
+        }
+    }
+    settings.page_width = 2000.0;
+    let short = html_card::clamp_lines(&engine, "朝の空。", &settings, 1).unwrap();
+    assert_eq!(last_char(&short.page), Some('。'));
+}
+
+fn last_char(page: &Page) -> Option<char> {
+    page.items().iter().rev().find_map(|item| match item {
+        DisplayItem::Glyph(glyph) => Some(glyph.source_char()),
+        _ => None,
+    })
 }
