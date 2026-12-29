@@ -22,10 +22,13 @@ use crate::WritingMode;
 
 /// The facts of the file at `path`. `None` when they cannot be told from the
 /// parts looked at: the full opening then says what is wrong with it.
-pub(super) fn read_file(path: &Path, password: Option<&str>) -> Result<Option<BookInfo>> {
-    let found = crate::cancel::watched_unbuffered(std::fs::File::open(path)?, |file| {
-        Ok(in_part(file, path, password, false))
-    })?;
+pub(super) fn read_file<R: Read + Seek>(
+    source: R,
+    path: &Path,
+    password: Option<&str>,
+) -> Result<Option<BookInfo>> {
+    let found =
+        crate::cancel::watched_unbuffered(source, |file| Ok(in_part(file, path, password, false)))?;
     if found.is_some() {
         return Ok(found);
     }

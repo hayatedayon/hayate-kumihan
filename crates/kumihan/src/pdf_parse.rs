@@ -433,11 +433,13 @@ impl<'a> Parser<'a, '_> {
             self.eol()?
         };
         if !stream {
+            // 続く字が切れていると、ストリームの頭かどうか分からない。
+            let whole = self.rest().starts_with(b"endobj");
             self.at = after;
             return Ok(Indirect {
                 id,
                 object: Object::Dictionary(dictionary),
-                whole: true,
+                whole,
             });
         }
         let length = dictionary

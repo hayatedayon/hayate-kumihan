@@ -995,6 +995,28 @@ mod tests {
         assert_eq!(tail(file).object((1, 0)), None);
     }
 
+    /// 辞書の後ろで切れた中身は、ストリームの頭かもしれないので返さない。
+    #[test]
+    fn a_dictionary_cut_off_before_its_stream_is_not_given() {
+        let mut file = b"%PDF-1.7\n".to_vec();
+        let at = file.len();
+        file.extend_from_slice(b"1 0 obj\n<</Length 3>>");
+        // 読む分の終わりが、`stream` の語の前に来る。
+        file.resize(at + usize::try_from(super::MAX_OBJECT).unwrap(), b' ');
+        file.extend_from_slice(b"stream\nabc\nendstream\nendobj\n");
+        let section = file.len();
+        file.extend_from_slice(
+            format!(
+                "xref\n0 2\n0000000000 65535 f \n{at:010} 00000 n \ntrailer\n\
+                 <</Size 2/Root 1 0 R>>\nstartxref\n{section}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let full = Document::load_mem(&file).unwrap();
+        assert!(full.get_object((1, 0)).unwrap().as_stream().is_ok());
+        assert_eq!(tail(file).object((1, 0)), None);
+    }
+
     /// 長さの書かれていないオブジェクトストリームは、読めないとする。
     #[test]
     fn a_stream_without_its_length_is_not_read() {

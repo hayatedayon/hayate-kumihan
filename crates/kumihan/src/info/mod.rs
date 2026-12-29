@@ -523,8 +523,17 @@ pub(crate) fn info_of_path(path: &Path, options: &OpenOptions) -> Result<BookInf
     })
 }
 
-#[allow(unused_variables)]
 fn read_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
+    read_path_from(path, options, &|| std::fs::File::open(path))
+}
+
+/// [`read_path`] の中身。本を開かずに読む道は `source` が開く物を読む。
+#[allow(unused_variables, clippy::only_used_in_recursion)] // feature が無いと、開く枝が無い
+pub(crate) fn read_path_from<R: Read + Seek>(
+    path: &Path,
+    options: &OpenOptions,
+    source: &dyn Fn() -> std::io::Result<R>,
+) -> Result<BookInfo> {
     let limits = Limits::of(options);
     let format = Format::from_path(path)?;
     let file = || -> Result<crate::cancel::Stoppable<std::io::BufReader<std::fs::File>>> {
@@ -536,7 +545,7 @@ fn read_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
     #[cfg(feature = "pdf")]
     if options.navigation && format == Format::Pdf {
         let password = options.password.as_deref();
-        let found = crate::cancel::watched_unbuffered(std::fs::File::open(path)?, |file| {
+        let found = crate::cancel::watched_unbuffered(source()?, |file| {
             Ok(pdf::in_part(file, path, password, true))
         })?;
         if let Some(info) = found {
@@ -547,7 +556,7 @@ fn read_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
     #[cfg(feature = "mobi")]
     if options.navigation && format == Format::Mobi {
         // 壊れた本の失敗は、全部開く道が同じように失敗して伝える。
-        let found = crate::cancel::watched(std::fs::File::open(path)?, |file| {
+        let found = crate::cancel::watched(source()?, |file| {
             Ok(mobi::read(file, path, limits, true).ok())
         })?;
         if let Some(info) = found {
@@ -560,7 +569,7 @@ fn read_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
     }
     #[cfg(feature = "kfx")]
     if options.navigation && format == Format::Kfx {
-        let found = crate::cancel::watched(std::fs::File::open(path)?, |file| {
+        let found = crate::cancel::watched(source()?, |file| {
             Ok(kfx::read(file, path, limits, true).ok().flatten())
         })?;
         if let Some(info) = found {
@@ -571,7 +580,7 @@ fn read_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
     if options.navigation && opens_for_contents(format) {
         let (plain, whole) = split_for_contents(options);
         return opened_for_contents(whole.open(path), format, path, limits, || {
-            read_path(path, &plain)
+            read_path_from(path, &plain, source)
         });
     }
     match format {
@@ -580,18 +589,18 @@ fn read_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
         #[cfg(feature = "comic")]
         Format::Cbz => comic::read(file()?, path, limits, options.navigation),
         #[cfg(feature = "mobi")]
-        Format::Mobi => crate::cancel::watched(std::fs::File::open(path)?, |file| {
-            mobi::read(file, path, limits, false)
-        }),
+        Format::Mobi => {
+            crate::cancel::watched(source()?, |file| mobi::read(file, path, limits, false))
+        }
         #[cfg(feature = "kfx")]
-        Format::Kfx => match crate::cancel::watched(std::fs::File::open(path)?, |file| {
-            kfx::read(file, path, limits, false)
-        })? {
-            Some(info) => Ok(info),
-            None => full(options.open(path), format, path, limits, options.navigation),
-        },
+        Format::Kfx => {
+            match crate::cancel::watched(source()?, |file| kfx::read(file, path, limits, false))? {
+                Some(info) => Ok(info),
+                None => full(options.open(path), format, path, limits, options.navigation),
+            }
+        }
         #[cfg(feature = "pdf")]
-        Format::Pdf => match pdf::read_file(path, options.password.as_deref())? {
+        Format::Pdf => match pdf::read_file(source()?, path, options.password.as_deref())? {
             Some(info) => Ok(info),
             None => full(options.open(path), format, path, limits, options.navigation),
         },

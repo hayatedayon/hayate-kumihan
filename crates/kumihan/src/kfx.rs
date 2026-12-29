@@ -5466,6 +5466,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn facts_of_a_kfx_book_from_a_path_that_fails_once() {
+        let bytes = toc_book_bytes(vec![toc_entry("一", 1, Vec::new())]);
+        crate::open_reader_tests::every_failed_read_fails_the_path_facts(
+            &bytes,
+            "kfx",
+            crate::formats::Format::Kfx,
+        );
+    }
+
     fn toc_entry(label: &str, element: i64, children: Vec<Vec<u8>>) -> Vec<u8> {
         let mut fields = vec![
             (F_REPRESENTATION, ion_struct(&[(F_LABEL, ion_str(label))])),
