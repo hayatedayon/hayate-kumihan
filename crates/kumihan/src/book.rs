@@ -2509,7 +2509,8 @@ impl<'a> Chapter<'a> {
     /// shows as nothing (at the start or end of a line, or between two wide
     /// characters) is not in the text. Blocks and `<br>` are separated by one
     /// `\n`. Inside `pre`, `listing` and `textarea` elements the text is as
-    /// written, without line breaks and tabs. Text that only CSS makes
+    /// written, with its line breaks and tabs; each line break, CR LF
+    /// included, is one `\n`. Text that only CSS makes
     /// preformatted therefore copies with one space where the source had a
     /// line break.
     ///

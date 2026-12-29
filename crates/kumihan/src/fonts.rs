@@ -247,7 +247,10 @@ impl fmt::Debug for GlyphFlags {
 /// Font weight: the CSS `font-weight` scale, 1 to 1000 (400 is regular, 700 is bold).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[allow(clippy::exhaustive_structs, reason = "a weight is one number")]
-pub struct FontWeight(pub u16);
+pub struct FontWeight(
+    /// The weight on the CSS scale, 1 to 1000.
+    pub u16,
+);
 
 /// Where a face that glyphs are drawn from comes from.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

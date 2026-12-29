@@ -4751,7 +4751,11 @@ impl std::fmt::Debug for ImageHandle {
     clippy::exhaustive_structs,
     reason = "a 2D affine transform is always six numbers"
 )]
-pub struct Transform(pub [f32; 6]);
+pub struct Transform(
+    /// The six values `[a, b, c, d, e, f]`: a point `(x, y)` maps to
+    /// `(a*x + c*y + e, b*x + d*y + f)`.
+    pub [f32; 6],
+);
 
 impl Transform {
     /// The transform that changes nothing.
