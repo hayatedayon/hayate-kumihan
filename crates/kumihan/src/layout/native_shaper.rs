@@ -327,7 +327,7 @@ fn plain_run(run: &str) -> Option<(Script, usize)> {
         if !plain || chars > BLANK_MAX_CHARS {
             return None;
         }
-        let own = c.script();
+        let own = script_of(c);
         if own == Script::Unknown {
             return None;
         }
@@ -1032,7 +1032,7 @@ impl NativeShaper {
             if c.is_ascii() {
                 continue;
             }
-            match c.script() {
+            match script_of(c) {
                 Script::Common | Script::Inherited | Script::Latin | Script::Unknown => (),
                 script => {
                     if !scripts.contains(&script) {
@@ -1468,6 +1468,17 @@ enum Outcome {
     TooMany,
 }
 
+/// `c.script()` と同じ答え。和文の字の大半を占める仮名と漢字は、表を引かずに答える。
+fn script_of(c: char) -> Script {
+    match c {
+        '\u{3001}'..='\u{3003}' | '\u{300C}'..='\u{300F}' => Script::Common,
+        '\u{3041}'..='\u{3096}' => Script::Hiragana,
+        '\u{30A1}'..='\u{30FA}' => Script::Katakana,
+        '\u{4E00}'..='\u{9FFF}' => Script::Han,
+        _ => c.script(),
+    }
+}
+
 /// 覚える語の長さ（バイト）の上限。日本語は 1 字ずつ、欧文は改行できる位置ごとの語が入る。
 const CACHE_MAX_RUN: usize = 32;
 /// 1 章で覚える語の数、語の字（バイト）の合計、字形の合計の上限。どれかに当たったら足さない
@@ -1875,6 +1886,14 @@ mod tests {
     /// 字数）。値は、cosmic-text で整形していた前の実装の出力（字の位置と前進幅も
     /// 同じだった）と同じで、見本の字体は `HayateTestIndic.ttf`。
     /// 速い道に入れる字は、全部の符号位置で、左から右の段落でも向きが変わらない種類の字と同じ。
+    #[test]
+    fn the_quick_answer_for_the_script_is_the_answer_of_the_table_for_every_character() {
+        use unicode_script::UnicodeScript;
+        for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            assert_eq!(super::script_of(c), c.script(), "U+{:04X}", u32::from(c));
+        }
+    }
+
     #[test]
     fn the_fast_path_takes_the_characters_of_the_left_to_right_classes() {
         use unicode_bidi::BidiClass::{BN, CS, EN, ES, ET, L, NSM, ON, S, WS};
