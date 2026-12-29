@@ -11815,16 +11815,20 @@ fn trim_trailing_spaces(line: &mut Vec<Item>) {
 }
 
 /// 折り返した行の末にぶら下がる、全角の空白の字形とその間の半角の空白を除いた項目の数。
-/// 段落の終わりと改行の前の行は除かない。空白だけの行も除かない。
-fn hung_tail(line: &Line) -> usize {
-    let all = line.items.len();
-    if line.ends_paragraph || !line.items.last().is_some_and(is_ideographic_space) {
+/// 段落の終わりと改行の前の行は除かない。空白だけの行も除かない。行の末尾を空ける印が
+/// あれば、その前の並びを除き、空ける長さは別に返して揃える幅に数える。
+fn hung_tail(line: &Line) -> (usize, f32) {
+    let all = (line.items.len(), 0.0);
+    let (body, inset) = match line.items.split_last() {
+        Some((Item::EndInset(px), body)) => (body, *px),
+        _ => (line.items.as_slice(), 0.0),
+    };
+    if line.ends_paragraph || !body.last().is_some_and(is_ideographic_space) {
         return all;
     }
-    line.items
-        .iter()
+    body.iter()
         .rposition(|i| !is_ideographic_space(i) && !matches!(i, Item::Glyph(g) if g.ch == ' '))
-        .map_or(all, |last| last + 1)
+        .map_or(all, |last| (last + 1, inset))
 }
 
 /// 畳まない空白のうち、行の末に来たら行の外へ出る全角の空白。`pre` の空白は含まない。
@@ -13467,7 +13471,7 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32
         _ => None,
     });
     // 揃える幅に数える項目の数。
-    let count = hung_tail(line);
+    let (count, inset) = hung_tail(line);
     let items = &line.items[..count];
     let len: f32 = items
         .iter()
@@ -13476,9 +13480,8 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32
             Item::Glyph(g) => g.advance,
             _ => i.advance(),
         })
-        .sum::<f32>()
-        .max(measure.unwrap_or(0.0))
-        .min(max_len);
+        .sum::<f32>();
+    let len = (len + inset).max(measure.unwrap_or(0.0)).min(max_len);
     let slack = (max_len - len).max(0.0);
     let zero = Gaps(Vec::new());
     match align {
@@ -15161,7 +15164,8 @@ fn place_column(
                     ),
                 );
                 y += g.advance;
-                if g.ch == ' ' && !g.marks.annotation() {
+                // 行の末にぶら下がる半角の空白には、語の間の空きを足さない。
+                if g.ch == ' ' && !g.marks.annotation() && idx < gaps.len() {
                     y += space_gap;
                 }
             }
@@ -15687,7 +15691,8 @@ fn place_row(
                 emit_emphasis_horizontal(page, g, x, gy, 0.0);
                 ink.push(page, placement(g, x, gy, g.advance, g.font_size, false));
                 x += g.advance;
-                if g.ch == ' ' && !g.marks.annotation() {
+                // 行の末にぶら下がる半角の空白には、語の間の空きを足さない。
+                if g.ch == ' ' && !g.marks.annotation() && idx < gaps.len() {
                     x += space_gap;
                 }
             }
@@ -23812,6 +23817,28 @@ mod glyph_tests {
         let max = crate::css::MAX_LENGTH_PX;
         assert_eq!(chain[0].1.margin_top, max);
         assert_eq!(chain[0].1.margin_right, -max);
+    }
+
+    #[test]
+    fn a_space_before_the_end_inset_is_not_counted() {
+        let mut fs = fonts();
+        let mut shaper = Shaper::new(&mut fs);
+        let mut items: Vec<Item> = shaper
+            .shape("あ\u{3000}\u{3000}", 20.0, false, &plain_style(), 0)
+            .into_iter()
+            .map(Item::Glyph)
+            .collect();
+        items.push(Item::EndInset(20.0));
+        let line = Line {
+            items,
+            ends_paragraph: false,
+            align: TextAlign::Justify,
+            flags: 0,
+            holds_next: false,
+            break_offset: NO_BREAK_OFFSET,
+            metrics: None,
+        };
+        assert_eq!(hung_tail(&line), (1, 20.0));
     }
 
     fn plain_style() -> RunStyle {

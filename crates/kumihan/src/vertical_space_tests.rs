@@ -223,7 +223,12 @@ fn an_underlined_space_at_the_end_of_a_line_keeps_its_underline() {
     for style in ["text-decoration: underline", "background-color: #ff0000"] {
         let css = format!("p {{ text-indent: 0 }} span {{ {style} }}");
         // 6 字の後ろの空白は、4 字分が行に収まる。
-        for (align, start) in [("left", 0.0), ("justify", 4.0), ("right", 4.0)] {
+        for (align, start) in [
+            ("left", 0.0),
+            ("justify", 4.0),
+            ("right", 4.0),
+            ("center", 2.0),
+        ] {
             let body = format!(
                 "<p style=\"text-align:{align}\">{}<span>{}</span>いい</p>",
                 "あ".repeat(6),
