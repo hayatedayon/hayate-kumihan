@@ -9349,9 +9349,15 @@ fn parse_text_indent(v: &str, em_base: f32, ctx: &ResolveContext) -> Option<(f32
             length = Some(match pure_percent(&token) {
                 Some(percent) => {
                     rules.set(EdgeRules::INDENT_PERCENT, true);
-                    percent / 100.0
+                    pack_indent(percent / 100.0, 0.0)
                 }
-                None => parse_text_length(&token, em_base, ctx)?,
+                None => match parse_indent_calc(&token, em_base, ctx) {
+                    Some(packed) => {
+                        rules.set(EdgeRules::INDENT_PERCENT, true);
+                        packed
+                    }
+                    None => parse_text_length(&token, em_base, ctx)?,
+                },
             });
             continue;
         };
@@ -9361,6 +9367,35 @@ fn parse_text_indent(v: &str, em_base: f32, ctx: &ResolveContext) -> Option<(f32
         rules.set(rule, true);
     }
     Some((length?, rules))
+}
+
+/// 割合の字下げを、行の長さに対する割合と px の和として 1 つの `f32` に詰める（`ComputedStyle` を
+/// 大きくしない）。割合は 1 万分の 1 で ±327%、px は 1/4 で ±2047px に寄せる。指数部が全部 1 に
+/// ならないように詰めるので、NaN にならず、値どうしは等しく比べられる。
+fn pack_indent(share: f32, px: f32) -> f32 {
+    let share = (share * 1e4).round() as i16 as u16;
+    let px = ((px * 4.0).round().clamp(-8192.0, 8191.0) as i16 as u16) & 0x3fff;
+    f32::from_bits(u32::from(px) << 16 | u32::from(share))
+}
+
+/// [`pack_indent`] の割合と px。
+pub(crate) fn unpack_indent(packed: f32) -> (f32, f32) {
+    let bits = packed.to_bits();
+    let share = f32::from(bits as u16 as i16) * 1e-4;
+    // 14 ビットの符号を広げる。
+    let px = ((((bits >> 16) as u16) << 2) as i16) >> 2;
+    (share, f32::from(px) * 0.25)
+}
+
+/// `%` を含む `calc()` などの字下げを、割合と px の和にする。割合に比例しない値（`min()` などで
+/// 切り替わる物）は `None`。
+fn parse_indent_calc(v: &str, em_base: f32, ctx: &ResolveContext) -> Option<f32> {
+    if !v.contains('%') {
+        return None;
+    }
+    let at = |base: f32| parse_scaled_length(v, em_base, ctx, base);
+    let (none, half, full) = (at(0.0)?, at(500.0)?, at(1000.0)?);
+    ((half * 2.0 - none - full).abs() < 0.01).then(|| pack_indent((full - none) * 1e-3, none))
 }
 
 /// `hanging-punctuation` の値: `none | [ first || [ force-end | allow-end ] || last ]`。

@@ -19,13 +19,13 @@ use crate::book::{Book, ImageProblem, ReadNotes};
 use crate::chapter_fonts::FontTable;
 use crate::color::Color;
 use crate::css::{
-    AlignItems, BackgroundRepeat, BackgroundSize, BlendKeyword, BorderImageRepeat, BoxAlign,
-    BoxPosition, BoxSizing, CaptionSide, Clear, ComputedStyle, DecorationStyle, Display, EdgeRules,
-    ElementWritingMode, EmptyCells, FlexDirection, Float, FontKerning, FontVariantPosition,
-    Hyphens, ItemAlignment, JustifyContent, LineBreak, LineHeight, LineStyle, ObjectFit, Overflow,
-    PageContext, PageParity, Position, ResolveContext, RubyOverhang, SizeAdjust, StyleSheet,
-    TableLayout, TextAlign, TextAutospace, TextOrientation, TextOverflow, TextSpacingTrim,
-    TextWrap, TrackSize, TransformFn, AUTO_UNDERLINE_OFFSET, NO_HYPHEN_LIMIT,
+    unpack_indent, AlignItems, BackgroundRepeat, BackgroundSize, BlendKeyword, BorderImageRepeat,
+    BoxAlign, BoxPosition, BoxSizing, CaptionSide, Clear, ComputedStyle, DecorationStyle, Display,
+    EdgeRules, ElementWritingMode, EmptyCells, FlexDirection, Float, FontKerning,
+    FontVariantPosition, Hyphens, ItemAlignment, JustifyContent, LineBreak, LineHeight, LineStyle,
+    ObjectFit, Overflow, PageContext, PageParity, Position, ResolveContext, RubyOverhang,
+    SizeAdjust, StyleSheet, TableLayout, TextAlign, TextAutospace, TextOrientation, TextOverflow,
+    TextSpacingTrim, TextWrap, TrackSize, TransformFn, AUTO_UNDERLINE_OFFSET, NO_HYPHEN_LIMIT,
 };
 use crate::display::BASELINE_RATIO;
 use crate::display::{
@@ -10722,7 +10722,7 @@ fn chapter_segments(
         let indent = if let Some(px) = block_style.text_indent {
             // 割合は行分けが解く。ここで足すのは、長さの分だけ。
             if block_style.edges.has(EdgeRules::INDENT_PERCENT) {
-                0.0
+                unpack_indent(px).1
             } else {
                 px
             }
@@ -13854,11 +13854,11 @@ impl BreakStyle {
     fn of(style: &ComputedStyle) -> Self {
         use crate::css::WhiteSpace;
         let flag = |on: bool, flag: u8| if on { flag } else { 0 };
-        // 割合は 1 万分の 1 の細かさで持つ。±327% で止まる（`as` が端に寄せる）。
+        // 割合は 1 万分の 1 の細かさで持つ。
         let share = style
             .text_indent
             .filter(|_| style.edges.has(EdgeRules::INDENT_PERCENT))
-            .map_or(0, |fraction| (fraction * 1e4).round() as i16);
+            .map_or(0, |packed| (unpack_indent(packed).0 * 1e4).round() as i16);
         let nowrap = matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre)
             || style.text_wrap == TextWrap::Nowrap;
         Self {

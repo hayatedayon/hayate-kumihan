@@ -268,3 +268,15 @@ fn each_paragraph_of_a_cell_starts_a_block() {
     assert_eq!(both[..2], both[2..], "{both:?}");
     assert!(both[0] > both[1], "{both:?}");
 }
+
+#[test]
+fn a_percentage_inside_calc_follows_the_line_length() {
+    // 行の長さ 200px。10% は 20px、足す 1em は 20px。
+    let css = "p { text-indent: calc(10% + 1em) }";
+    assert_eq!(starts(css, &long(), false), [2, 0, 0]);
+    let css = "p { text-indent: calc(20% - 1em) hanging }";
+    assert_eq!(starts(css, &long(), false), [0, 1, 1]);
+    let css = "p { text-indent: calc(-1% - 1em) }";
+    let first = lines(css, &long(), false)[0];
+    assert!((first + 22.0).abs() < 0.3, "{first}");
+}
