@@ -5948,9 +5948,23 @@ fn apply_paint_declaration(
             // 一括指定は、書かなかった欄を初期値に戻す。
             style.background_color = None;
             let layers = split_top_level(v, ',');
-            let mut backgrounds = Backgrounds::default();
-            for layer in layers.iter().take(MAX_BACKGROUND_LAYERS) {
-                backgrounds.push_shorthand(layer, em, ctx);
+            // 混ぜ方は一括指定に入らないので、残す。
+            let mut backgrounds = Backgrounds {
+                blends: style
+                    .backgrounds
+                    .as_deref()
+                    .map_or_else(Vec::new, |b| b.blends.clone()),
+                ..Backgrounds::default()
+            };
+            // 色だけの指定（よく書かれる）は、層を作らない。
+            let color_only = layers.len() == 1 && {
+                let value = ascii_lower(v.trim());
+                matches!(&*value, "none" | "currentcolor") || parse_color(&value).is_some()
+            };
+            if !color_only {
+                for layer in layers.iter().take(MAX_BACKGROUND_LAYERS) {
+                    backgrounds.push_shorthand(layer, em, ctx);
+                }
             }
             style.backgrounds = backgrounds.kept();
             // 色は最後の層にだけ書ける。
@@ -13131,6 +13145,56 @@ mod tests {
             BackgroundPicture::Url(url) => Some(url),
             _ => None,
         }
+    }
+
+    #[test]
+    fn css_wide_keywords_reach_the_border_shorthand() {
+        let css = StyleSheet::parse(
+            "div { border: 3px solid red; } \
+             p.a { border: inherit; } \
+             p.b { border: 5px solid; border: initial; } \
+             p.c { border: 5px solid; border: unset; } \
+             p.d { border: 5px solid; border: revert; }",
+        );
+        let width = |class: &str| {
+            let path = vec![
+                elem("body", None),
+                elem("div", None),
+                elem("p", Some(class)),
+            ];
+            css.resolve_path(&path, &ctx()).border_width
+        };
+        assert_eq!(width("a"), 3.0);
+        for class in ["b", "c", "d"] {
+            assert_eq!(width(class), 0.0, "{class}");
+        }
+    }
+
+    #[test]
+    fn a_background_shorthand_keeps_the_blend_modes() {
+        for background in ["url(a.png), red", "red", "none"] {
+            let style = style_with(&format!(
+                "background-blend-mode: multiply; background: {background}"
+            ));
+            let backgrounds = style.backgrounds.as_deref().expect("a blend mode");
+            assert_eq!(backgrounds.blends.len(), 1, "{background}");
+        }
+        assert!(style_with("background: #fff").backgrounds.is_none());
+    }
+
+    #[test]
+    fn blend_modes_and_positions_follow_the_lists() {
+        let style = style_with(
+            "background-image: url(a.png), url(a.png), url(a.png); \
+             background-blend-mode: multiply, normal; \
+             background-position: right; background-position: left, bogus;",
+        );
+        let backgrounds = style.backgrounds.as_deref().expect("layers");
+        let layers: Vec<_> = (0..).map_while(|at| backgrounds.layer(at)).collect();
+        let blends: Vec<_> = layers.iter().map(|l| l.blend.is_some()).collect();
+        assert_eq!(blends, [true, false, true]);
+        // 読めない値のある並びは、宣言ごと捨てる。
+        assert!(layers.iter().all(|l| l.position.fx == 1.0));
     }
 
     #[test]

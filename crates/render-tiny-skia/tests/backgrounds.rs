@@ -124,3 +124,31 @@ fn a_border_picture_takes_its_own_width_and_outset() {
     let short = items(&format!("border-image:url({RED}) 30% / 6px / 1px"));
     assert_eq!(short, (left - 1.0, top - 1.0, 6.0, 6.0));
 }
+
+#[test]
+fn a_gradient_layer_takes_its_size_place_and_tiling() {
+    // A stripe 2px high along the bottom leaves the rest of the box alone.
+    let got = colors(
+        "linear-gradient(red, red) left bottom / 100% 2px no-repeat, #00ff00",
+        &[(50, -1), (50, -5), (50, 5)],
+    );
+    assert_eq!(got, [[255, 0, 0], [0, 255, 0], [0, 255, 0]]);
+    // Tiles of 10px by 4px, repeated across the top edge only.
+    let got = colors(
+        "linear-gradient(90deg, red 50%, blue 50%) 0 0 / 10px 4px repeat-x, #00ff00",
+        &[(2, 2), (7, 2), (12, 2), (2, 6)],
+    );
+    assert_eq!(got, [[255, 0, 0], [0, 0, 255], [255, 0, 0], [0, 255, 0]]);
+}
+
+#[test]
+fn a_shorthand_leaves_the_blend_mode_of_an_earlier_declaration() {
+    let background = format!("url({RED}) no-repeat left top, #0000ff");
+    let plain = colors(&background, &[(5, 5)]);
+    let mixed = colors(
+        &format!("none; background-blend-mode: multiply; background: {background}"),
+        &[(5, 5)],
+    );
+    assert_eq!(plain, [[255, 0, 0]]);
+    assert_eq!(mixed, [[0, 0, 0]]);
+}
