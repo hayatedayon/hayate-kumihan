@@ -3424,7 +3424,8 @@ fn parse_pdf_book_unguarded(
                 page_spread: None,
                 text_map: None,
             });
-            img_tag = format!("<p><img src=\"{href}\" alt=\"\"/></p>");
+            // 本文に入るのは字の無いページだけで、その絵がページの中身なので alt を付けない。
+            img_tag = format!("<p><img src=\"{href}\"/></p>");
             if lines.is_empty() {
                 image_only_pages += 1;
             }
@@ -3467,7 +3468,13 @@ fn parse_pdf_book_unguarded(
                 });
                 image_only_pages += 1;
             }
-            vector_tag = format!("<p><img src=\"{href}\" alt=\"\"/></p>");
+            // 字か絵があれば飾りの扱い。どちらも無いページでは、この図が中身になる。
+            let alt = if lines.is_empty() && !has_raster {
+                ""
+            } else {
+                " alt=\"\""
+            };
+            vector_tag = format!("<p><img src=\"{href}\"{alt}/></p>");
         }
 
         let mut body = String::new();
@@ -3869,6 +3876,59 @@ pub(crate) mod tests {
         assert!(book.chapters[1]
             .xhtml
             .contains("images/page0002-vector.svg"));
+    }
+
+    /// 字の無いページの中身の絵は、名前の無い画像になる (`alt` が無い)。ほかの絵は飾り
+    /// (`alt=""`)。どちらでも、字と字の位置は変わらない。
+    #[test]
+    fn only_the_picture_of_a_page_without_text_is_not_decoration() {
+        let page = |resources: &str, contents: &str| {
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << {resources} >> {contents} >>")
+                .into_bytes()
+        };
+        let objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".to_vec(),
+            page(
+                "/Font << /F1 6 0 R >> /XObject << /A 7 0 R >>",
+                "/Contents 8 0 R",
+            ),
+            page("", "/Contents 9 0 R"),
+            page("/XObject << /A 7 0 R >>", "/Contents 9 0 R"),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 \
+               /ColorSpace /DeviceGray /Length 1 >>\nstream\nx\nendstream"
+                .to_vec(),
+            stream("BT /F1 12 Tf 10 100 Td (Text) Tj ET 0 0 50 50 re f").into_bytes(),
+            stream("0 0 50 50 re f").into_bytes(),
+        ];
+        let book = parse_pdf_book(
+            &assemble(&objects, "/Root 1 0 R"),
+            Path::new("a.pdf"),
+            None,
+            true,
+        )
+        .unwrap()
+        .into_book();
+        let images = |at: usize| {
+            let xhtml = &book.chapters[at].xhtml;
+            xhtml
+                .split("<img ")
+                .skip(1)
+                .map(|tag| tag.split("/>").next().unwrap().contains("alt=\"\""))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(images(0), [true], "字のあるページの図");
+        assert_eq!(images(1), [false], "図だけのページ");
+        assert_eq!(images(2), [false, true], "絵と図のページ");
+        for chapter in &book.chapters {
+            let named = chapter.xhtml.replace("\"/></p>", "\" alt=\"\"/></p>");
+            let named = named.replace("alt=\"\" alt=\"\"", "alt=\"\"");
+            assert_eq!(
+                crate::html::plain_text_of_markup(&chapter.xhtml, &chapter.href),
+                crate::html::plain_text_of_markup(&named, &chapter.href),
+            );
+        }
     }
 
     #[test]
