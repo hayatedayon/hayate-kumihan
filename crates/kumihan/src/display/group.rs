@@ -10,7 +10,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 /// まとまりの入れ子の段の上限。これより深い物は作らない。
-pub(super) const MAX_GROUP_DEPTH: usize = 64;
+pub(super) const MAX_GROUP_DEPTH: usize = 8;
+/// 1 ページのまとまりの数の上限。描画器が作る層の数の上限と同じ。
+const MAX_GROUPS: usize = 1024;
 
 /// The effects a [`Layer`] applies to what is drawn in it, as a whole: first
 /// `filter`, then `clip`, then `mask`, then `opacity`, then `blend_mode` onto
@@ -136,6 +138,10 @@ pub(super) fn add(
         u32::try_from(range.end).map_err(|_| "too many items")?,
     );
     let table = groups.get_or_insert_with(Box::default);
+    // 足すたびに表を全部見るので、数の上限が無いと足す側が数の 2 乗になる。
+    if table.len() >= MAX_GROUPS {
+        return Err("too many layers on the page");
+    }
     let mut depth = 1;
     for other in table.iter() {
         let (a, b) = (other.items.start, other.items.end);

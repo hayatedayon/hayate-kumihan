@@ -1,5 +1,6 @@
 //! A layer is drawn by itself and put on the page with its effects.
 
+use hayate_kumihan::ClipCoord;
 use hayate_kumihan::{BlendMode, BookBuilder, CancelToken, ClipPath, Engine, LayoutSettings};
 use hayate_kumihan::{Color, ErrorKind, FilterFn, GroupEffects, Page, Rect, RectPlacement};
 use hayate_kumihan_render_tiny_skia::{PixelRect, RenderOptions, Rendered, Renderer};
@@ -215,5 +216,42 @@ fn items_with_effects_in_a_plain_layer_look_as_without_it() {
                 "{x} {y}: {a:?} {b:?}"
             );
         }
+    }
+}
+
+fn px(value: f32) -> ClipCoord {
+    ClipCoord {
+        value,
+        percent: false,
+    }
+}
+
+/// Past the limit a clip that is not a rectangle still cuts to the rectangle
+/// around it.
+#[test]
+fn past_the_limit_a_shaped_clip_cuts_to_the_rectangle_around_it() {
+    let circle = ClipPath::Circle {
+        radius: px(20.0),
+        cx: px(50.0),
+        cy: px(50.0),
+    };
+    let diamond = ClipPath::Polygon(vec![
+        (px(50.0), px(30.0)),
+        (px(70.0), px(50.0)),
+        (px(50.0), px(70.0)),
+        (px(30.0), px(50.0)),
+    ]);
+    for clip in [circle, diamond] {
+        let mut page = Page::new(100.0, 100.0);
+        rect(&mut page, 0.0, 0.0, 100.0, 100.0, BLUE);
+        let mut effects = GroupEffects::default();
+        effects.clip = Some(clip);
+        page.layer_for_tests(0..1, Rect::new(0.0, 0.0, 100.0, 100.0), None, effects)
+            .unwrap();
+        let drawn = draw(&page, RenderOptions::new(1.0).with_effect_budget(0));
+        assert_eq!(drawn.report().effects_dropped(), 1);
+        near(at(&drawn, 50, 50), [0, 0, 255, 255]);
+        near(at(&drawn, 10, 10), [255, 255, 255, 255]);
+        near(at(&drawn, 50, 85), [255, 255, 255, 255]);
     }
 }

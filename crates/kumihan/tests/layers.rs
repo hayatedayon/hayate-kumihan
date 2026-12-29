@@ -124,3 +124,23 @@ fn the_bounds_of_a_layer_add_up_the_reach_of_the_layers_inside() {
     };
     assert_eq!(bounds, [grown(14.0), grown(12.0), grown(8.0)]);
 }
+
+#[test]
+fn a_page_takes_layers_only_so_deep_and_so_many() {
+    let outside = Rect::new(0.0, 0.0, 400.0, 400.0);
+    let mut deep = page(1);
+    for _ in 0..8 {
+        layer(&mut deep, 0..1);
+    }
+    assert!(deep
+        .layer_for_tests(0..1, outside, None, GroupEffects::default())
+        .is_err());
+
+    let mut many = page(1025);
+    for i in 0..1024 {
+        layer(&mut many, i..i + 1);
+    }
+    assert!(many
+        .layer_for_tests(1024..1025, outside, None, GroupEffects::default())
+        .is_err());
+}

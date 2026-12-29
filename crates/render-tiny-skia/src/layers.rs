@@ -8,7 +8,7 @@ use super::{
     blur_reach, box_blur, filter_blur_radius, layer_pixels, over_straight, polygon_coverage,
     put_over, sample, scale_effects, stopped, Area, Piece, Renderer, Step, MAX_LAYER_PIXELS,
 };
-use hayate_kumihan::{ClipPath, DisplayEffects, FilterFn, Fonts, Item, Layer, Transform};
+use hayate_kumihan::{ClipPath, DisplayEffects, FilterFn, Fonts, Item, Layer, Rect, Transform};
 use std::iter::Peekable;
 
 /// No page gets more layers than this.
@@ -62,7 +62,7 @@ impl Around {
 }
 
 /// The rectangle of page units in device pixels, cut to the page.
-fn device(rect: hayate_kumihan::Rect, scale: f32, page: (u32, u32)) -> Area {
+fn device(rect: Rect, scale: f32, page: (u32, u32)) -> Area {
     Area::around(
         rect.x * scale,
         rect.y * scale,
@@ -107,6 +107,83 @@ fn square_area((x0, y0, x1, y1): (f32, f32, f32, f32)) -> Area {
         x1: (x1.floor() as i64).saturating_add(1),
         y1: (y1.floor() as i64).saturating_add(1),
     }
+}
+
+/// The pixels inside the rectangle around the clip of `layer`, and around its
+/// frame when it has a mask: what a layer that could not be made is still cut
+/// to, so that what it hides stays hidden past these edges. `None` when
+/// nothing cuts it.
+fn outer_bounds(layer: &Layer<'_>, scale: f32, page: (u32, u32)) -> Option<Area> {
+    let effects = layer.effects();
+    let frame = layer.frame();
+    let (x, y, w, h) = (frame.x, frame.y, frame.width, frame.height);
+    let edges = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+    };
+    let around = |cx: f32, cy: f32, rx: f32, ry: f32| {
+        edges(x + cx - rx, y + cy - ry, x + cx + rx, y + cy + ry)
+    };
+    let clip = effects.clip.as_ref().and_then(|clip| match clip {
+        ClipPath::Inset {
+            top,
+            right,
+            bottom,
+            left,
+            ..
+        } => Some(edges(
+            x + left.resolve(w),
+            y + top.resolve(h),
+            x + w - right.resolve(w),
+            y + h - bottom.resolve(h),
+        )),
+        ClipPath::Circle { radius, cx, cy } => {
+            let r = radius
+                .resolve((w * w + h * h).sqrt() / std::f32::consts::SQRT_2)
+                .abs();
+            Some(around(cx.resolve(w), cy.resolve(h), r, r))
+        }
+        ClipPath::Ellipse { rx, ry, cx, cy } => Some(around(
+            cx.resolve(w),
+            cy.resolve(h),
+            rx.resolve(w).max(0.01),
+            ry.resolve(h).max(0.01),
+        )),
+        // Fewer than three points cut nothing.
+        ClipPath::Polygon(points) | ClipPath::EvenOddPolygon(points) if points.len() >= 3 => {
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for (px, py) in points {
+                let (px, py) = (x + px.resolve(w), y + py.resolve(h));
+                (x0, y0, x1, y1) = (x0.min(px), y0.min(py), x1.max(px), y1.max(py));
+            }
+            Some(edges(x0, y0, x1, y1))
+        }
+        ClipPath::PageRect { x, y, w, h } => Some(Rect::new(*x, *y, *w, *h)),
+        _ => None,
+    });
+    let masked = effects.mask.is_some() || effects.mask_image.is_some();
+    [clip, masked.then_some(frame)]
+        .into_iter()
+        .flatten()
+        .map(|rect| {
+            let rect = match layer.transform() {
+                Some(m) => {
+                    let corners = [
+                        m.apply((rect.x, rect.y)),
+                        m.apply((rect.x + rect.width, rect.y)),
+                        m.apply((rect.x, rect.y + rect.height)),
+                        m.apply((rect.x + rect.width, rect.y + rect.height)),
+                    ];
+                    let x0 = corners.iter().map(|c| c.x).fold(f32::MAX, f32::min);
+                    let y0 = corners.iter().map(|c| c.y).fold(f32::MAX, f32::min);
+                    let x1 = corners.iter().map(|c| c.x).fold(f32::MIN, f32::max);
+                    let y1 = corners.iter().map(|c| c.y).fold(f32::MIN, f32::max);
+                    edges(x0, y0, x1, y1)
+                }
+                None => rect,
+            };
+            device(rect, scale, page)
+        })
+        .reduce(|a, b| a.intersection(b))
 }
 
 /// Where a layer with effects is made: its size on the page, what the effects
@@ -206,8 +283,16 @@ impl Renderer {
             }
             let (clip, alpha) = (around.clip, around.alpha);
             around.alpha *= effects.opacity.clamp(0.0, 1.0);
-            if let Some(square) = square {
-                around.clip = Some(clip.map_or(square, |c| c.intersection(square)));
+            // A rectangle is cut as it is; other shapes and masks are cut to
+            // the rectangle around them.
+            let bounds = match square {
+                Some(square) if effects.mask.is_none() && effects.mask_image.is_none() => {
+                    Some(square)
+                }
+                _ => outer_bounds(&layer, scale, around.page),
+            };
+            if let Some(bounds) = bounds {
+                around.clip = Some(clip.map_or(bounds, |c| c.intersection(bounds)));
             }
             self.draw_pieces(fonts, pixmap, pieces, scale, origin, drawn, around);
             (around.clip, around.alpha) = (clip, alpha);
@@ -314,6 +399,9 @@ impl Renderer {
                     );
                     let mut under = vec![[0u8; 4]; w * h];
                     for y in 0..h {
+                        if y % BAND == 0 && stopped(self.images.cancel.as_ref()) {
+                            return;
+                        }
                         for x in 0..w {
                             let (sx, sy) = (x as i64 - dx, y as i64 - dy);
                             if sx < 0 || sy < 0 || sx >= w as i64 || sy >= h as i64 {
