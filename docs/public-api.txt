@@ -951,6 +951,7 @@ Page | struct | {  ..private }
     .height:fn(self: &Self) -> f32
     .content_rect:fn(self: &Self) -> Rect
     .items:fn(self: &Self) -> Items<'_>
+    .has_layers:fn(self: &Self) -> bool
     .links:fn(self: &Self) -> &[LinkArea]
     .fonts:fn(self: &Self) -> Option<&Fonts>
     .items_in:fn(self: &Self, rect: Rect) -> Items<'_>
@@ -1848,6 +1849,7 @@ display::Page | struct | {  ..private }
     .height:fn(self: &Self) -> f32
     .content_rect:fn(self: &Self) -> Rect
     .items:fn(self: &Self) -> Items<'_>
+    .has_layers:fn(self: &Self) -> bool
     .links:fn(self: &Self) -> &[LinkArea]
     .fonts:fn(self: &Self) -> Option<&Fonts>
     .items_in:fn(self: &Self, rect: Rect) -> Items<'_>

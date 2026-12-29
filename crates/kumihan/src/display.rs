@@ -774,6 +774,12 @@ impl Page {
         Items::new(&self.items, &self.groups, None)
     }
 
+    /// Whether [`Page::items`] gives any [`Item::PushLayer`]. A renderer can
+    /// ask before it sets up what layers need.
+    pub fn has_layers(&self) -> bool {
+        self.groups.is_some()
+    }
+
     /// Link hit rectangles on this page (one per line segment of a link; a
     /// link wrapping across columns or rows yields several, and each linked
     /// image has its own). For a glyph or image with a `transform`, the

@@ -544,15 +544,13 @@ impl Renderer {
             target.fill(background);
             // `page.items()` is already in painting order.
             let size = (placing.page_width, placing.page_height);
-            self.draw_items(
-                page.fonts(),
-                target,
-                pieces(page),
-                scale,
-                (0, 0),
-                None,
-                size,
-            );
+            if page.has_layers() {
+                let steps = steps(page);
+                self.draw_layered(page.fonts(), target, steps, scale, (0, 0), None, size);
+            } else {
+                let pieces = pieces(page);
+                self.draw_items(page.fonts(), target, pieces, scale, (0, 0), None);
+            }
             return Ok(());
         };
 
@@ -572,8 +570,10 @@ impl Renderer {
         )
         .intersection(page_area);
         if shown.is_empty() {
-            self.report.items_skipped = pieces(page)
-                .filter(|piece| !matches!(piece, Piece::Push(_) | Piece::Pop))
+            // `pieces` has one user, the drawing loop, so that it is compiled
+            // into that loop.
+            self.report.items_skipped = steps(page)
+                .filter(|step| matches!(step, Step::Piece(_)))
                 .count();
             return Ok(());
         }
@@ -601,15 +601,27 @@ impl Renderer {
             y1: needed.y1 - origin.1,
         };
         fill_area(&mut sheet.as_mut(), drawn, background);
-        self.draw_items(
-            page.fonts(),
-            &mut sheet.as_mut(),
-            pieces(page),
-            scale,
-            origin,
-            Some(drawn),
-            (placing.page_width, placing.page_height),
-        );
+        if page.has_layers() {
+            let size = (placing.page_width, placing.page_height);
+            self.draw_layered(
+                page.fonts(),
+                &mut sheet.as_mut(),
+                steps(page),
+                scale,
+                origin,
+                Some(drawn),
+                size,
+            );
+        } else {
+            self.draw_items(
+                page.fonts(),
+                &mut sheet.as_mut(),
+                pieces(page),
+                scale,
+                origin,
+                Some(drawn),
+            );
+        }
 
         // 途中でやめた紙は、覚えに残さない。
         if stopped(self.images.cancel.as_ref()) {
@@ -1035,7 +1047,6 @@ fn item_box(piece: &Piece<'_>, scale: f32) -> (f32, f32, f32, f32) {
             let b = img.rect();
             (b.x, b.y, b.width, b.height)
         }
-        Piece::Push(_) | Piece::Pop => (0.0, 0.0, 0.0, 0.0),
     }
 }
 
@@ -1120,6 +1131,13 @@ enum Piece<'a> {
     Glyph(Glyph<'a>, Option<Box<DisplayEffects>>),
     Rect(RectPlacement),
     Image(Cow<'a, ImagePlacement>),
+}
+
+/// A step through a page with layers. The markers are kept apart from
+/// [`Piece`] so that the drawing of a page without layers knows nothing of
+/// them.
+enum Step<'a> {
+    Piece(Piece<'a>),
     /// The start of a layer; see `layers.rs`.
     Push(Layer<'a>),
     /// The end of the innermost layer.
@@ -1132,16 +1150,12 @@ impl Piece<'_> {
             Piece::Glyph(g, own) => own.as_deref().unwrap_or(g.effects()),
             Piece::Rect(r) => r.effects(),
             Piece::Image(img) => img.effects(),
-            Piece::Push(_) | Piece::Pop => NONE.get_or_init(DisplayEffects::default),
         }
     }
 }
 
-/// What a piece that is not an item has for effects.
-static NONE: std::sync::OnceLock<DisplayEffects> = std::sync::OnceLock::new();
-
-/// The pieces of a page, in painting order. Written out as one loop rather
-/// than with `flat_map`, which costs more for every glyph.
+/// The pieces of a page without layers, in painting order. Written out as one
+/// loop rather than with `flat_map`, which costs more for every glyph.
 fn pieces(page: &Page) -> impl Iterator<Item = Piece<'_>> + Clone {
     let mut items = page.items();
     let mut glyphs = None;
@@ -1153,11 +1167,33 @@ fn pieces(page: &Page) -> impl Iterator<Item = Piece<'_>> + Clone {
             Item::Glyphs(run) => glyphs = Some(run.glyphs()),
             Item::Rect(r) => return Some(Piece::Rect(r.to_placement())),
             Item::Image(img) => return Some(Piece::Image(Cow::Borrowed(img))),
-            Item::PushLayer(layer) => return Some(Piece::Push(layer)),
-            Item::PopLayer => return Some(Piece::Pop),
             // A kind of item this renderer does not know is not drawn.
             _ => {}
         }
+    })
+}
+
+/// The pieces of a page with layers, with where each layer starts and ends.
+fn steps(page: &Page) -> impl Iterator<Item = Step<'_>> {
+    let mut items = page.items();
+    let mut glyphs = None;
+    std::iter::from_fn(move || loop {
+        if let Some(glyph) = glyphs.as_mut().and_then(Iterator::next) {
+            return Some(Step::Piece(Piece::Glyph(glyph, None)));
+        }
+        let piece = match items.next()? {
+            Item::Glyphs(run) => {
+                glyphs = Some(run.glyphs());
+                continue;
+            }
+            Item::Rect(r) => Piece::Rect(r.to_placement()),
+            Item::Image(img) => Piece::Image(Cow::Borrowed(img)),
+            Item::PushLayer(layer) => return Some(Step::Push(layer)),
+            Item::PopLayer => return Some(Step::Pop),
+            // A kind of item this renderer does not know is not drawn.
+            _ => continue,
+        };
+        return Some(Step::Piece(piece));
     })
 }
 
@@ -1203,7 +1239,6 @@ fn scaled_piece(piece: Piece<'_>, scale: f32) -> Piece<'_> {
             }
             Piece::Image(Cow::Owned(img))
         }
-        marker @ (Piece::Push(_) | Piece::Pop) => marker,
     }
 }
 
@@ -1426,6 +1461,15 @@ impl Renderer {
     }
 }
 
+/// The two passes of a run of lined glyphs, in order.
+fn stroke_parts(stroke: hayate_kumihan::display::TextStroke) -> [Part; 2] {
+    if stroke.order == StrokeOrder::BelowFill {
+        [Part::Line, Part::Fill]
+    } else {
+        [Part::Fill, Part::Line]
+    }
+}
+
 fn item_effects(piece: &Piece<'_>) -> ItemEffects {
     let e = piece.effects();
     // Only rectangles and images carry a blend mode on the page.
@@ -1459,8 +1503,6 @@ fn shift_piece<'a>(piece: &'a Piece<'_>, dx: f32, dy: f32, scale: f32) -> Piece<
             let rect = moved(img.rect());
             Piece::Image(Cow::Owned(img.as_ref().clone().with_rect(rect)))
         }
-        Piece::Push(layer) => Piece::Push(*layer),
-        Piece::Pop => Piece::Pop,
     }
 }
 
@@ -1504,7 +1546,6 @@ fn move_piece(piece: Piece<'_>, dx: f32, dy: f32, scale: f32) -> Piece<'_> {
             }
             Piece::Image(Cow::Owned(img))
         }
-        marker @ (Piece::Push(_) | Piece::Pop) => marker,
     }
 }
 
@@ -1842,12 +1883,6 @@ impl Plain {
                     line: Ok(None),
                 }
             }
-            // 項目でない印は描かない。
-            Piece::Push(_) | Piece::Pop => Self {
-                area: Area::sized(0, 0, 0, 0),
-                glyph: None,
-                line: Ok(None),
-            },
         }
     }
 
@@ -1867,7 +1902,6 @@ impl Plain {
             (Piece::Glyph(..), _) => return Err(Miss::Glyph),
             (Piece::Rect(r), _) => draw_rect(pixmap, r, images.cancel.as_ref()),
             (Piece::Image(img), _) => draw_image(pixmap, img, images).map_err(Miss::Image)?,
-            (Piece::Push(_) | Piece::Pop, _) => {}
         }
         Ok(())
     }
@@ -1951,9 +1985,38 @@ impl Renderer {
         scale: f32,
         origin: (i64, i64),
         drawn: Option<Area>,
-        page: (u32, u32),
     ) {
         let mut pieces = pieces.peekable();
+        while !stopped(self.images.cancel.as_ref()) {
+            let Some(first) = pieces.next() else {
+                break;
+            };
+            let Some(stroke) = line_only(&first) else {
+                self.draw_item(fonts, pixmap, first, scale, origin, drawn);
+                continue;
+            };
+            let parts = stroke_parts(stroke);
+            let rest =
+                std::iter::from_fn(|| pieces.next_if(|piece| line_only(piece) == Some(stroke)));
+            let run = std::iter::once(first).chain(rest);
+            self.draw_lined_run(fonts, pixmap, run, parts, scale, origin, drawn);
+        }
+    }
+
+    /// Draw the pieces of a page with layers. A page without them is drawn by
+    /// [`Renderer::draw_items`], which knows nothing of layers and is faster.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_layered<'a>(
+        &mut self,
+        fonts: Option<&Fonts>,
+        pixmap: &mut tiny_skia::PixmapMut<'_>,
+        steps: impl Iterator<Item = Step<'a>>,
+        scale: f32,
+        origin: (i64, i64),
+        drawn: Option<Area>,
+        page: (u32, u32),
+    ) {
+        let mut pieces = steps.peekable();
         let mut around = layers::Around::new(page);
         self.draw_pieces(
             fonts,
@@ -1972,7 +2035,7 @@ impl Renderer {
         &mut self,
         fonts: Option<&Fonts>,
         pixmap: &mut tiny_skia::PixmapMut<'_>,
-        pieces: &mut std::iter::Peekable<impl Iterator<Item = Piece<'a>>>,
+        pieces: &mut std::iter::Peekable<impl Iterator<Item = Step<'a>>>,
         scale: f32,
         origin: (i64, i64),
         drawn: Option<Area>,
@@ -1982,14 +2045,14 @@ impl Renderer {
             let Some(first) = pieces.next() else {
                 break;
             };
-            match first {
-                Piece::Push(layer) => {
+            let first = match first {
+                Step::Push(layer) => {
                     self.draw_layer(fonts, pixmap, layer, pieces, scale, origin, drawn, around);
                     continue;
                 }
-                Piece::Pop => break,
-                _ => {}
-            }
+                Step::Pop => break,
+                Step::Piece(first) => first,
+            };
             let Some(stroke) = line_only(&first) else {
                 if around.restricts() {
                     self.draw_item_under(fonts, pixmap, first, scale, origin, drawn, *around);
@@ -1998,13 +2061,14 @@ impl Renderer {
                 }
                 continue;
             };
-            let parts = if stroke.order == StrokeOrder::BelowFill {
-                [Part::Line, Part::Fill]
-            } else {
-                [Part::Fill, Part::Line]
-            };
-            let rest =
-                std::iter::from_fn(|| pieces.next_if(|piece| line_only(piece) == Some(stroke)));
+            let parts = stroke_parts(stroke);
+            let rest = std::iter::from_fn(|| {
+                let same = |step: &Step<'_>| matches!(step, Step::Piece(piece) if line_only(piece) == Some(stroke));
+                match pieces.next_if(same)? {
+                    Step::Piece(piece) => Some(piece),
+                    _ => None,
+                }
+            });
             let run = std::iter::once(first).chain(rest);
             if around.restricts() {
                 let run: Vec<_> = run.collect();

@@ -6,7 +6,8 @@
 
 use super::{
     blend_channel, blur_reach, box_blur, filter_blur_radius, layer_pixels, over_straight,
-    polygon_coverage, sample, scale_effects, stopped, Area, Piece, Renderer, MAX_LAYER_PIXELS,
+    polygon_coverage, sample, scale_effects, stopped, Area, Piece, Renderer, Step,
+    MAX_LAYER_PIXELS,
 };
 use hayate_kumihan::{ClipPath, DisplayEffects, FilterFn, Fonts, Item, Layer, Transform};
 use std::iter::Peekable;
@@ -158,7 +159,7 @@ impl Renderer {
         fonts: Option<&Fonts>,
         pixmap: &mut tiny_skia::PixmapMut<'_>,
         layer: Layer<'a>,
-        pieces: &mut Peekable<impl Iterator<Item = Piece<'a>>>,
+        pieces: &mut Peekable<impl Iterator<Item = Step<'a>>>,
         scale: f32,
         origin: (i64, i64),
         drawn: Option<Area>,
@@ -633,7 +634,6 @@ pub(super) fn reach_of(piece: &Piece<'_>, scale: f32, page: (u32, u32)) -> Area 
         Piece::Glyph(glyph, _) => glyph.paint_bounds(),
         Piece::Rect(rect) => rect.paint_bounds(),
         Piece::Image(image) => Item::Image(image).paint_bounds(),
-        Piece::Push(_) | Piece::Pop => return Area::sized(0, 0, 0, 0),
     };
     device(rect, scale, page)
 }
