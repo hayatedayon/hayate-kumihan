@@ -3813,6 +3813,8 @@ fn push_separate_ruby(
     for i in 1..base.len() {
         let (head, tail) = base.split_at_mut(i);
         if tail[0].marks.pair_start()
+            && !head[i - 1].wrap.breaks_in_words()
+            && !tail[0].wrap.breaks_in_words()
             && word_joins::continues_latin_word(&head[i - 1], &tail[0], vertical)
         {
             tail[0].marks.set_joined(true);
@@ -3907,7 +3909,12 @@ fn pair_piece(
         glyphs
     };
     let base = match near {
-        Some(near) if base.is_empty() => rest_of_base(std::slice::from_ref(near), 1, 1),
+        Some(near) if base.is_empty() => {
+            let mut stand = rest_of_base(std::slice::from_ref(near), 1, 1);
+            // 読みだけを行の頭に送らない。前の字と一緒に次の行へ送る。
+            Arc::make_mut(&mut stand)[0].marks.set_joined(true);
+            stand
+        }
         _ => marked(base),
     };
     Item::Ruby {
@@ -12535,7 +12542,11 @@ impl<'a> LineBreaker<'a> {
                 owed,
                 ..
                 // 行の途中から分けるときは、どちらの行にも読みが 2 字以上。
-            } if first || (rt_count >= 2 && drawn_count(&rt[rt_end..]) >= 2) => {
+            } if first
+                || (rt_count >= 2
+                    && drawn_count(&rt[rt_end..]) >= 2
+                    // 最初のまとまりだけは入らなくても置くので、行の途中では幅を確かめる。
+                    && rt[..rt_end].iter().map(|g| g.advance).sum::<f32>() <= room + 0.01) => {
                 Some((at, len, rt_end, rt_count, owed))
             }
             _ => None,

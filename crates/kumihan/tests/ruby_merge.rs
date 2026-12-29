@@ -5,7 +5,10 @@ mod common;
 mod items;
 
 use common::{epub_bytes, xhtml, EpubItem};
-use hayate_kumihan::{display::GlyphRole, formats::Format, Engine, LayoutSettings, OpenOptions};
+use hayate_kumihan::{
+    assist::A11yOptions, display::GlyphRole, formats::Format, Engine, LayoutSettings, OpenOptions,
+    SearchOptions,
+};
 use items::flat;
 
 const FONT: &str = concat!(
@@ -223,4 +226,159 @@ fn base_line_of(cells: &[Cell], ch: char, near: Cell) -> Cell {
     let read = reading(cells, ch)[0];
     assert!((read.start - near.start).abs() < 21.0, "{read:?} {near:?}");
     near
+}
+
+/// 親文字の無い組の読みは、前の組から離して行の頭に置かない。
+#[test]
+fn a_reading_without_a_base_stays_with_the_pair_before_it() {
+    for vertical in [false, true] {
+        for filler in 14..24 {
+            let body = format!(
+                "<p>{}<ruby>漢字<rt>かん</rt><rt>じじじじ</rt></ruby>後</p>",
+                "あ".repeat(filler)
+            );
+            let found = cells(&body, vertical, "");
+            let (ji, second) = (base(&found, '字'), reading(&found, 'じ')[0]);
+            assert!(
+                (ji.page, ji.line) == (second.page, base_line_near(&found, second).line),
+                "{vertical} {filler}: {found:?}"
+            );
+        }
+    }
+}
+
+/// 読み `read` の行の親文字。
+fn base_line_near(cells: &[Cell], read: Cell) -> Cell {
+    *cells
+        .iter()
+        .filter(|c| !c.reading && c.page == read.page)
+        .min_by_key(|c| (c.line - read.line).abs())
+        .unwrap()
+}
+
+/// 親文字の無い組の後ろの `ruby::after` は、その読みの後ろに置く。
+#[test]
+fn generated_text_after_a_ruby_follows_a_reading_without_a_base() {
+    let body = "<p><ruby>漢字<rt>かん</rt><rt>じ</rt></ruby>後</p>";
+    let css = "ruby::after{content:\"末\"}";
+    for vertical in [false, true] {
+        let found = cells(body, vertical, css);
+        let at = |ch| *found.iter().find(|c| c.ch == ch).unwrap();
+        let (second, end, next) = (at('じ'), at('末'), at('後'));
+        assert!(end.start >= second.end - 0.5, "{vertical}: {found:?}");
+        assert!(next.start >= end.end - 0.5, "{vertical}: {found:?}");
+    }
+}
+
+/// 読みの無い組の欧文の語は、語の途中で行を分けない。
+#[test]
+fn a_word_in_a_base_without_a_reading_stays_whole() {
+    for filler in 14..22 {
+        let body = format!(
+            "<p>{}<ruby><rb>漢</rb><rb>Help</rb><rt>かん</rt></ruby>後</p>",
+            "あ".repeat(filler)
+        );
+        let found = cells(&body, false, "");
+        let first = base(&found, 'H');
+        for ch in ['e', 'l', 'p'] {
+            assert!(same_line(first, base(&found, ch)), "{filler}: {found:?}");
+        }
+    }
+}
+
+/// 組の境でも、語の中で折る指定は本文と同じに効く。
+#[test]
+fn a_pair_boundary_inside_a_word_breaks_when_words_may_break() {
+    let split = (14..24).any(|filler| {
+        let body = format!(
+            "<p>{}<ruby>He<rt>へ</rt>lp<rt>るぷ</rt></ruby>後</p>",
+            "あ".repeat(filler)
+        );
+        let found = cells(&body, false, "p{word-break:break-all}");
+        !same_line(base(&found, 'e'), base(&found, 'l'))
+    });
+    assert!(split);
+}
+
+/// 読みを出すかと組の分け方によらず、本文の字の位置と長さは同じ。
+#[test]
+fn an_auto_ruby_whose_reading_is_exactly_as_wide_stays_separate() {
+    let body = "<p><ruby>漢<rt>かん</rt>字<rt>じじ</rt></ruby></p>";
+    for vertical in [false, true] {
+        let place = |value: &str| {
+            let css = format!("rt{{font-size:50%}}ruby{{ruby-merge:{value}}}");
+            cells(body, vertical, &css)
+                .iter()
+                .map(|c| (c.ch, c.start as i32))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(place("auto"), place("separate"), "{vertical}");
+    }
+}
+
+/// 組ごとに置いても 1 つにまとめても、字の位置、読みの範囲、検索、読み上げは同じ。
+#[test]
+fn merging_readings_changes_no_text_position() {
+    let body = "<p>前<ruby>漢<rt>かん</rt>字<rt>じ</rt><rt>じ</rt></ruby>後</p>";
+    let seen = |value: &str| {
+        let head = format!("<style>ruby{{ruby-merge:{value}}}</style>");
+        let item = |id, href, media| EpubItem { id, href, media };
+        let bytes = epub_bytes(
+            "t",
+            &[item("c", "c.xhtml", "application/xhtml+xml")],
+            &["c"],
+            &[("c.xhtml", xhtml(&head, body).into_bytes())],
+        );
+        let book = OpenOptions::default()
+            .open_bytes(&bytes, Format::Epub)
+            .unwrap();
+        let mut engine = Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        let font = engine.load_user_font_file(FONT).unwrap();
+        let mut settings = LayoutSettings::default();
+        settings.font_family = font.families[0].clone();
+        let mut session = engine.session(book).unwrap();
+        let mut glyphs = Vec::new();
+        for page in &session.layout(&settings).unwrap().pages {
+            for item in flat(page) {
+                let Some(g) = item.glyph() else {
+                    continue;
+                };
+                let range = g.text_range();
+                glyphs.push((
+                    range.start().get(),
+                    range.end().get(),
+                    g.source_char(),
+                    g.role() == GlyphRole::Annotation,
+                ));
+            }
+        }
+        glyphs.sort_unstable();
+        let hits = session
+            .search("漢字", &settings, &SearchOptions::default())
+            .unwrap()
+            .hits
+            .len();
+        let tree = session
+            .accessibility_tree(0, &settings, &A11yOptions::new())
+            .unwrap();
+        (glyphs, hits, tree.root().visible_text().to_string())
+    };
+    assert_eq!(seen("separate"), seen("merge"));
+}
+
+/// 組ごとに置くとき、`rb` の `::after` の字は、その親文字の組に入る。
+#[test]
+fn generated_text_of_a_base_element_stays_with_its_pair() {
+    let body = "<p><ruby><rb>漢</rb><rb>字</rb><rt>か</rt><rt>じ</rt></ruby>後</p>";
+    for vertical in [false, true] {
+        let found = cells(body, vertical, "rb::after{content:\"末\"}");
+        let at = |ch| *found.iter().find(|c| c.ch == ch).unwrap();
+        let ends: Vec<_> = found.iter().filter(|c| c.ch == '末').collect();
+        assert_eq!(ends.len(), 2, "{vertical}: {found:?}");
+        assert!(ends[0].end <= at('字').start + 0.5, "{vertical}: {found:?}");
+        assert!(ends[1].end <= at('後').start + 0.5, "{vertical}: {found:?}");
+    }
 }

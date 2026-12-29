@@ -183,16 +183,17 @@ fn join_slash_digits(items: &mut [Item]) {
 pub(super) fn continues_latin_word(a: &Glyph, b: &Glyph, vertical: bool) -> bool {
     // 縦書きでは、横倒しにする字の並びを語にする（立てる字は 1 字ずつ折れる）。
     let word = |c: char| is_word_letter(c) || is_word_joiner(c);
-    // URL などは `/` の後の字の前で折り返せる。
-    !super::breaks_after_slash(a.ch, b.ch)
-        && (!vertical || (a.rotated_in_vertical() && b.rotated_in_vertical()))
-        && word(a.ch)
+    // 本文の大半は語の字かで外れるので、それを先に見る。
+    word(a.ch)
         && word(b.ch)
+        && (!vertical || (a.rotated_in_vertical() && b.rotated_in_vertical()))
         // 引用符どうしは字ごと。改行できない空白の前後では、要素が無くても折れない。
         && !(is_word_joiner(a.ch)
             && is_word_joiner(b.ch)
             && !a.ch.is_whitespace()
             && !b.ch.is_whitespace())
+        // URL などは `/` の後の字の前で折り返せる。
+        && !super::breaks_after_slash(a.ch, b.ch)
 }
 
 /// `chain` は [`text_glyphs`] が返す項目だけの並び。`has_spaced` は、分かち書きする文字の字があるか。
@@ -209,7 +210,9 @@ fn join_chain(chain: &mut [Item], vertical: bool, has_spaced: bool) {
         if b.marks.joined() || a.wrap.breaks_in_words() || b.wrap.breaks_in_words() {
             continue;
         }
-        let latin = continues_latin_word(a, b, vertical);
+        // 本文の大半はここで外れる。関数は展開されないので、呼ぶ前に 1 字目を見る。
+        let latin =
+            (is_word_letter(a.ch) || is_word_joiner(a.ch)) && continues_latin_word(a, b, vertical);
         // 分かち書きする文字。2 つの字の範囲の間に、UAX #14 の切れ目が無いこと。
         let spaced = breaks.is_some()
             && !a.marks.annotation()

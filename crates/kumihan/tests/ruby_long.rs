@@ -235,6 +235,8 @@ struct Cell {
     page: usize,
     /// 行を重ねる向きの位置（横組みは上端、縦組みは左端）。
     line: i32,
+    /// 行の向きの、字の枠の頭。
+    head: f32,
 }
 
 /// 組んだ字を表示の順に返す。全部の字がページの中にあり、互いに重ならないことも確かめる。
@@ -260,6 +262,7 @@ fn placed(body: &str, vertical: bool, label: &str) -> Vec<Cell> {
                 reading: g.role() == GlyphRole::Annotation,
                 page: number,
                 line: if vertical { c.x as i32 } else { c.y as i32 },
+                head: if vertical { c.y } else { c.x },
             });
             cells.push((number, c.x, c.y, c.width, c.height));
         }
@@ -798,5 +801,82 @@ fn a_ruby_over_two_characters_is_not_affected_by_the_single_character_rule() {
             .map(|l| l.0)
             .collect();
         assert_eq!(counts, [40, 10, 40, 10], "{vertical}");
+    }
+}
+
+/// 行の途中から分ける形でも、後ろの句読点は行の頭に来ない。折り返さない指定、両端ぞろえ、
+/// 回り込みの横、表のセルの中でも、字は落ちず版面の中に収まる。
+#[test]
+fn a_mid_line_split_keeps_inside_the_page_in_other_shapes() {
+    let ruby = |filler: usize| {
+        format!(
+            "{}<ruby>鐘<rt>{}</rt></ruby>。後",
+            "山".repeat(filler),
+            "よ".repeat(60)
+        )
+    };
+    let shapes = [
+        format!("<p>{}</p>", ruby(15)),
+        format!("<p style=\"white-space:nowrap\">{}</p>", ruby(3)),
+        format!("<p style=\"text-align:justify\">{}</p>", ruby(15)),
+        format!(
+            "<div style=\"float:left;width:4em;height:4em\">浮</div><p>{}</p>",
+            ruby(9)
+        ),
+        format!("<table><tr><td>{}</td></tr></table>", ruby(15)),
+    ];
+    for vertical in [false, true] {
+        for body in &shapes {
+            // 折り返さない指定は、分けずに版面の外へ出るので、字が落ちないことだけを見る。
+            if body.contains("nowrap") {
+                let pages = lay(body, vertical, "");
+                let count = pages
+                    .iter()
+                    .flat_map(flat)
+                    .filter_map(|item| item.glyph())
+                    .filter(|g| g.role() == GlyphRole::Annotation)
+                    .count();
+                assert_eq!(count, 60, "{vertical}");
+                continue;
+            }
+            let cells = placed(body, vertical, body);
+            assert_eq!(text_of(&cells, true), "よ".repeat(60), "{vertical} {body}");
+            let stop = cells.iter().find(|c| c.ch == '。').unwrap();
+            // 読みは親の字の行の脇にあるので、行の近さで同じ行と見る。
+            let before = cells.iter().any(|c| {
+                c.ch != '浮'
+                    && c.page == stop.page
+                    && (c.line - stop.line).abs() <= 25
+                    && c.head < stop.head - 0.5
+            });
+            assert!(before, "{vertical} {body}: {cells:?}");
+        }
+    }
+}
+
+/// 読みの字を大きくしたルビの、最初のまとまりが行の残りより広いときは、行の途中から分けない。
+#[test]
+fn a_wide_first_cluster_is_not_split_off_mid_line() {
+    let flags = "\u{1F1EF}\u{1F1F5}";
+    let body = format!(
+        "<p>{}<ruby>鐘<rt>{}</rt></ruby>後</p>",
+        "山".repeat(15),
+        flags.repeat(8)
+    );
+    for vertical in [false, true] {
+        placed(&body, vertical, "大きい読み");
+        let pages = lay(&body, vertical, "rt{font-size:700%}");
+        for item in pages.iter().flat_map(flat) {
+            let Some(g) = item.glyph() else {
+                continue;
+            };
+            let c = g.cell();
+            let along = if vertical {
+                c.y + c.height
+            } else {
+                c.x + c.width
+            };
+            assert!(along <= END, "{vertical}: {c:?}");
+        }
     }
 }
