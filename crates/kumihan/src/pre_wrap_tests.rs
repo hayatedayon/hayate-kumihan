@@ -150,3 +150,36 @@ fn a_wrapped_pre_wrap_line_does_not_start_with_the_break_space() {
         assert_ne!(g.ch, ' ');
     }
 }
+
+/// 行に入らない半角の空白の並びは、次の行の頭に置かない。
+#[test]
+fn spaces_past_the_end_of_a_wrapped_pre_wrap_line_do_not_start_the_next_line() {
+    let body = format!("<p>{}{}いいい</p>", "あ".repeat(14), " ".repeat(30));
+    let gs = glyphs(&body, "p { white-space: pre-wrap; text-indent: 0 }");
+    let first = gs.iter().find(|g| g.ch == 'い').expect("字がある");
+    assert!((first.x - gs[0].x).abs() < 0.5, "{}", first.x);
+}
+
+/// `pre-wrap` でも、行に入らない全角の空白は行の外へ出る。
+#[test]
+fn an_ideographic_space_hangs_in_pre_wrap() {
+    for (vertical, chars) in [(false, 16), (true, 26)] {
+        let body = format!(
+            "<p>{}{}いいい</p>",
+            "あ".repeat(chars),
+            "\u{3000}".repeat(3)
+        );
+        let gs = glyphs_in(
+            &body,
+            "p { white-space: pre-wrap; text-indent: 0 }",
+            vertical,
+        );
+        let first = gs.iter().find(|g| g.ch == 'い').expect("字がある");
+        let head = if vertical {
+            first.y - gs[0].y
+        } else {
+            first.x - gs[0].x
+        };
+        assert!(head.abs() < 0.5, "{vertical}: {head}");
+    }
+}

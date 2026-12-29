@@ -11710,8 +11710,6 @@ struct LineBreaker<'a> {
     after_space: bool,
     /// 直前に返した行の項目の数。次の行の配列は、この大きさで始める（伸ばし直さないため）。
     last_len: usize,
-    /// 直前の行が、改行でなく行の長さで折り返された。
-    wrapped: bool,
     /// 次の行の頭が、行の長さで折り返してできる。
     after_wrap: bool,
     /// 行の外へ出さないと決めた全角の空白の並びの終わり（`items` の番号）。並びは何行にも
@@ -11924,7 +11922,6 @@ impl<'a> LineBreaker<'a> {
             word_buffer: Vec::new(),
             after_space: false,
             last_len: 0,
-            wrapped: false,
             after_wrap: false,
             unhung_end: 0,
             align_every_line: false,
@@ -12866,7 +12863,7 @@ impl<'a> LineBreaker<'a> {
                 // 折り返した行の頭の空白は、前の行の末にぶら下がるものとして捨てる。
                 Item::Glyph(g)
                     if g.ch == ' '
-                        && (g.marks.kept() == Kept::No || self.wrapped)
+                        && (g.marks.kept() == Kept::No || self.after_wrap)
                         && line
                             .iter()
                             .all(|i| matches!(i, Item::Indent(_) | Item::Space(..))) =>
