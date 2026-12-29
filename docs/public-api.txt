@@ -863,6 +863,8 @@ Page | struct | {  ..private }
     .items_in:fn(self: &Self, rect: Rect) -> impl Iterator
     .background:fn(self: &Self) -> Option<Color>
     .range:fn(self: &Self) -> ChapterRange
+    .chapter_index:fn(self: &Self) -> usize
+    .start:fn(self: &Self) -> BookPosition
     .writing_mode:fn(self: &Self) -> WritingMode
     .flow:fn(self: &Self) -> PageFlow
     .link_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&LinkArea>
@@ -1680,6 +1682,8 @@ display::Page | struct | {  ..private }
     .items_in:fn(self: &Self, rect: Rect) -> impl Iterator
     .background:fn(self: &Self) -> Option<Color>
     .range:fn(self: &Self) -> ChapterRange
+    .chapter_index:fn(self: &Self) -> usize
+    .start:fn(self: &Self) -> BookPosition
     .writing_mode:fn(self: &Self) -> WritingMode
     .flow:fn(self: &Self) -> PageFlow
     .link_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&LinkArea>

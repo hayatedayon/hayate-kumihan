@@ -238,3 +238,21 @@ fn a_cover_the_archive_does_not_hold_is_not_a_cover() {
     assert!(info.cover().is_none() && info.is_cover_known());
     assert_eq!(missing(info.warnings()), 1);
 }
+
+#[cfg(feature = "epub")]
+#[test]
+fn a_page_gives_its_chapter_and_start() {
+    let chapter = format!("<html><body><p>{}</p></body></html>", "字".repeat(4000));
+    let bytes = epub("", "", &[("c.xhtml", &chapter)]);
+    let book = std::sync::Arc::new(open_bytes(&bytes, Format::Epub).unwrap());
+    let mut session = crate::Engine::new().session(book).unwrap();
+    let pages = session
+        .layout_chapter(0, &crate::LayoutSettings::default())
+        .unwrap()
+        .pages;
+    assert!(pages.len() > 1);
+    for page in &pages {
+        assert_eq!(page.chapter_index(), page.range().chapter_index());
+        assert_eq!(page.start(), page.range().start());
+    }
+}

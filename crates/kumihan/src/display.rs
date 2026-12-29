@@ -815,6 +815,19 @@ impl Page {
         )
     }
 
+    /// The chapter of the page, the same as the one of [`Page::range`].
+    /// A spread composed from pages of different chapters has no one chapter;
+    /// use [`ranges`](Page::ranges) or [`range_of`](Page::range_of) there.
+    pub fn chapter_index(&self) -> usize {
+        self.chapter_index
+    }
+
+    /// The position of the first character of the page, the start of
+    /// [`Page::range`].
+    pub fn start(&self) -> BookPosition {
+        self.range().start()
+    }
+
     /// Which way the lines of the page run. Selection and hit testing follow
     /// this direction.
     pub fn writing_mode(&self) -> WritingMode {
