@@ -2291,6 +2291,51 @@ mod tests {
         (primary, data)
     }
 
+    /// 見本の本に、目次の索引を足した本。索引のデータのレコードを `records` 回並べ、
+    /// 1 つのレコードには、段が `depths` の項目を入れる。
+    fn with_contents(depths: &[u8], records: usize) -> Vec<u8> {
+        let entries: Vec<Vec<u8>> = depths
+            .iter()
+            // 名前、持つタグの印、本文の位置、題の位置、段。
+            .map(|&depth| vec![1, b'a', 7, 0x80, 0x80, 0x80 | depth])
+            .collect();
+        let offsets: Vec<usize> = (0..entries.len()).collect();
+        let rows = [(1, 1, 1), (3, 1, 2), (4, 1, 4)];
+        let (mut primary, data) = index_parts(&rows, &entries, &offsets, records as u32);
+        primary[52..56].copy_from_slice(&1u32.to_be_bytes());
+        let db = PalmDb::parse(include_bytes!("../tests/fixtures/sample.mobi")).unwrap();
+        let mut all: Vec<Vec<u8>> = (0..db.records.len())
+            .map(|index| db.record(index).unwrap().to_vec())
+            .collect();
+        let at = all.len() as u32;
+        all[0][16 + 228..16 + 232].copy_from_slice(&at.to_be_bytes());
+        all.push(primary);
+        all.extend(std::iter::repeat_n(data, records));
+        all.push(vec![0x81, b'e']);
+        let all: Vec<&[u8]> = all.iter().map(Vec::as_slice).collect();
+        palmdb_with(&all)
+    }
+
+    #[test]
+    fn contents_past_their_limits_are_told() {
+        use crate::{BookWarningKind, Limit};
+        let limit = BookWarningKind::LimitReached(Limit::TocEntries);
+        let open = |bytes: &[u8]| parse_mobi_book(bytes, "x").unwrap().into_book();
+        let told = |book: &crate::Book| book.warnings().iter().any(|w| w.kind == limit);
+        let deepest = crate::book::MAX_TOC_LEVEL as u8;
+        for (depth, past) in [(deepest, false), (deepest + 1, true)] {
+            let book = open(&with_contents(&[0, depth], 1));
+            let levels: Vec<usize> = book.toc.iter().map(|e| e.level).collect();
+            assert_eq!(levels, [0, usize::from(deepest)]);
+            assert_eq!(told(&book), past, "{depth}");
+        }
+        for (records, past) in [(5, false), (6, true)] {
+            let book = open(&with_contents(&[0; 2000], records));
+            assert_eq!(book.toc.len(), crate::book::MAX_TOC_ENTRIES);
+            assert_eq!(told(&book), past, "{records}");
+        }
+    }
+
     /// 名前が "a" で、値が `count` 個の項目。
     fn entry_with(count: u32) -> Vec<u8> {
         let mut entry = vec![1, b'a', 3];
