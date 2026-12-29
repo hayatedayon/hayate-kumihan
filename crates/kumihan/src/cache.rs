@@ -656,7 +656,10 @@ impl PaginationCache {
     /// when a `rowspan` began to end at its row group and to reach past 64 rows,
     /// when a bottom caption in a box stopped taking the space at the start of the box,
     /// and when a book that declares one family with several fonts began to take, where a
-    /// chapter declares none of them, the one declared later.
+    /// chapter declares none of them, the one declared later,
+    /// and when a table row taller than a page began to be split between the lines of its
+    /// cells, which moves page boundaries, and the text of the cells before the last one
+    /// in such a row stopped being part of the ranges of its pages.
     pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its
