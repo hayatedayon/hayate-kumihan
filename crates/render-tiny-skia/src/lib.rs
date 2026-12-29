@@ -1665,82 +1665,654 @@ fn box_blur(
     if radius == 0 || w == 0 || h == 0 || pixels.len() < w * h {
         return;
     }
-    let mut src = vec![[0u8; 4]; w.max(h)];
-    let mut out = vec![[0u8; 4]; w.max(h)];
+    let stride = w.max(h);
+    // これより大きい半径は同じ結果になる。下の足し算と掛け算があふれないように切る。
+    let radius = radius.min(stride);
+    let mut buf = vec![[0u8; 4]; 2 * stride];
+    let h_recips = BlurRecips::new(w, radius);
+    let v_recips = BlurRecips::new(h, radius);
+    // 透明な行・列を飛ばせる条件:
+    // 1 行または 1 列のすべての画素で alpha == 0 のとき、乗算済みの和はすべての窓で
+    // [0, 0, 0, 0] になり、出力はすべての画素が [0, 0, 0, 0] になる。
+    // 元の画素がすでにすべて [0, 0, 0, 0] なら、書き込みも計算もせずに飛ばしても結果が同じ。
+    // alpha == 0 でも RGB に 0 以外が残る画素がある行だけは 1 回目の横パスで [0, 0, 0, 0] に
+    // そろえる。これにより 1 回目の横パス以降は、画像全体で alpha == 0 の画素が必ず
+    // [0, 0, 0, 0] になるため、縦パスと 2 回目のパスでは alpha == 0 だけの行・列や、
+    // 非ゼロの行から半径を超えて離れた行をそのまま飛ばしても結果が一致する。
+    let mut active_rows = 0..h;
     // Two separable passes.
     for _ in 0..2 {
-        for (y, row) in pixels.chunks_exact_mut(w).take(h).enumerate() {
+        let mut row_min = h;
+        let mut row_max = 0usize;
+        for y in active_rows.clone() {
             if y % 64 == 0 && stopped(cancel) {
                 return;
             }
-            src[..w].copy_from_slice(row);
-            blur_line(&src[..w], &mut out[..w], radius);
-            row.copy_from_slice(&out[..w]);
+            let row = &mut pixels[y * w..(y + 1) * w];
+            let (or_all, and_all) = scan_line_alpha(row);
+            if or_all == 0 {
+                continue;
+            }
+            if or_all.to_ne_bytes()[3] == 0 {
+                row.fill([0, 0, 0, 0]);
+                continue;
+            }
+            row_min = row_min.min(y);
+            row_max = row_max.max(y + 1);
+            if and_all.to_ne_bytes()[3] == 255 && w <= BLUR_MAX_RECIP_COUNT as usize {
+                buf[..w].copy_from_slice(row);
+                blur_line_opaque(&buf[..w], row, radius, &h_recips);
+            } else {
+                premul_slice(row, &mut buf[..w]);
+                blur_line_premul(&buf[..w], row, radius, &h_recips);
+            }
         }
-        for x in 0..w {
+        if row_min >= row_max {
+            return;
+        }
+        let v_lo = row_min.saturating_sub(radius);
+        let v_hi = (row_max + radius).min(h);
+        if !blur_vertical_pass(
+            pixels,
+            w,
+            h,
+            radius,
+            row_min..row_max,
+            v_lo..v_hi,
+            &v_recips,
+            &mut buf,
+            cancel,
+        ) {
+            return;
+        }
+        active_rows = v_lo..v_hi;
+    }
+}
+
+/// 縦パスでまとめて処理する列数。キャッシュライン（64 B = 16 画素）の半分ずつ読む。
+const V_BATCH: usize = 8;
+
+#[allow(clippy::too_many_arguments)]
+fn blur_vertical_pass(
+    pixels: &mut [[u8; 4]],
+    w: usize,
+    h: usize,
+    radius: usize,
+    row_range: std::ops::Range<usize>,
+    v_range: std::ops::Range<usize>,
+    recips: &BlurRecips,
+    buf: &mut [[u8; 4]],
+    cancel: Option<&CancelToken>,
+) -> bool {
+    let full_rows = row_range.start == 0 && row_range.end == h;
+    let can_batch =
+        2 * radius < h && h <= BLUR_MAX_RECIP_COUNT as usize && V_BATCH * (radius + 1) <= buf.len();
+    let mut x = 0usize;
+    if can_batch {
+        while x + V_BATCH <= w {
             if x % 64 == 0 && stopped(cancel) {
-                return;
+                return false;
             }
-            for y in 0..h {
-                src[y] = pixels[y * w + x];
+            let (or_all, and_all) = scan_strip_alpha(pixels, w, x, row_range.clone(), full_rows);
+            if or_all != 0 {
+                if and_all.to_ne_bytes()[3] == 255 {
+                    blur_v_strip_opaque(pixels, w, h, x, radius, recips, buf);
+                } else {
+                    blur_v_strip_alpha(
+                        pixels,
+                        w,
+                        h,
+                        x,
+                        radius,
+                        row_range.clone(),
+                        v_range.clone(),
+                        recips,
+                        buf,
+                    );
+                }
             }
-            blur_line(&src[..h], &mut out[..h], radius);
-            for y in 0..h {
+            x += V_BATCH;
+        }
+    }
+    blur_vertical_tail(
+        pixels, w, h, x, radius, row_range, v_range, recips, buf, cancel,
+    )
+}
+
+fn scan_strip_alpha(
+    pixels: &[[u8; 4]],
+    w: usize,
+    x: usize,
+    rows: std::ops::Range<usize>,
+    full_rows: bool,
+) -> (u32, u32) {
+    let mut or_all = 0u32;
+    let mut and_all = if full_rows { u32::MAX } else { 0u32 };
+    for y in rows {
+        for &p in &pixels[y * w + x..y * w + x + V_BATCH] {
+            let v = u32::from_ne_bytes(p);
+            or_all |= v;
+            and_all &= v;
+        }
+    }
+    (or_all, and_all)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blur_vertical_tail(
+    pixels: &mut [[u8; 4]],
+    w: usize,
+    h: usize,
+    start_x: usize,
+    radius: usize,
+    row_range: std::ops::Range<usize>,
+    v_range: std::ops::Range<usize>,
+    recips: &BlurRecips,
+    buf: &mut [[u8; 4]],
+    cancel: Option<&CancelToken>,
+) -> bool {
+    let (src, rest) = buf.split_at_mut(h);
+    let out = &mut rest[..h];
+    let full_rows = row_range.start == 0 && row_range.end == h;
+    for x in start_x..w {
+        if x % 64 == 0 && stopped(cancel) {
+            return false;
+        }
+        let mut or_all = 0u32;
+        let mut and_all = if full_rows { u32::MAX } else { 0u32 };
+        for y in row_range.clone() {
+            let p = pixels[y * w + x];
+            let v = u32::from_ne_bytes(p);
+            or_all |= v;
+            and_all &= v;
+            src[y] = p;
+        }
+        if or_all == 0 {
+            continue;
+        }
+        if and_all.to_ne_bytes()[3] == 255 && h <= BLUR_MAX_RECIP_COUNT as usize {
+            blur_line_opaque(src, out, radius, recips);
+            for (y, &p) in out.iter().enumerate() {
+                pixels[y * w + x] = p;
+            }
+        } else {
+            src[..row_range.start].fill([0, 0, 0, 0]);
+            src[row_range.end..h].fill([0, 0, 0, 0]);
+            for p in &mut src[row_range.clone()] {
+                *p = blur_premul(*p);
+            }
+            blur_line_premul(src, out, radius, recips);
+            for y in v_range.clone() {
                 pixels[y * w + x] = out[y];
+            }
+        }
+    }
+    true
+}
+
+fn blur_v_strip_opaque(
+    pixels: &mut [[u8; 4]],
+    w: usize,
+    h: usize,
+    x: usize,
+    radius: usize,
+    recips: &BlurRecips,
+    ring: &mut [[u8; 4]],
+) {
+    const B: usize = V_BATCH;
+    let ring_len = radius + 1;
+    let mut sums = [[0u32; 3]; B];
+    for y in 0..=radius {
+        for (s, &p) in sums.iter_mut().zip(&pixels[y * w + x..y * w + x + B]) {
+            s[0] += u32::from(p[0]);
+            s[1] += u32::from(p[1]);
+            s[2] += u32::from(p[2]);
+        }
+    }
+    let r0 = recips.get((radius + 1) as u32);
+    for (dst, &s) in ring[..B].iter_mut().zip(&sums) {
+        *dst = blur_finish_opaque(s, r0);
+    }
+    for y in 1..=radius {
+        let enter = &pixels[(y + radius) * w + x..(y + radius) * w + x + B];
+        let r = recips.get((y + radius + 1) as u32);
+        let dst = &mut ring[y * B..(y + 1) * B];
+        for ((s, &e), d) in sums.iter_mut().zip(enter).zip(dst) {
+            s[0] += u32::from(e[0]);
+            s[1] += u32::from(e[1]);
+            s[2] += u32::from(e[2]);
+            *d = blur_finish_opaque(*s, r);
+        }
+    }
+    let full_recip = recips.max_recip;
+    let mut slot = 0usize;
+    for y in (radius + 1)..(h - radius) {
+        let leave_y = y - radius - 1;
+        let mut leave_px = [[0u8; 4]; B];
+        leave_px.copy_from_slice(&pixels[leave_y * w + x..leave_y * w + x + B]);
+        pixels[leave_y * w + x..leave_y * w + x + B]
+            .copy_from_slice(&ring[slot * B..(slot + 1) * B]);
+        let enter = &pixels[(y + radius) * w + x..(y + radius) * w + x + B];
+        let dst = &mut ring[slot * B..(slot + 1) * B];
+        for (((s, &e), &l), d) in sums.iter_mut().zip(enter).zip(&leave_px).zip(dst) {
+            s[0] = s[0] + u32::from(e[0]) - u32::from(l[0]);
+            s[1] = s[1] + u32::from(e[1]) - u32::from(l[1]);
+            s[2] = s[2] + u32::from(e[2]) - u32::from(l[2]);
+            *d = blur_finish_opaque(*s, full_recip);
+        }
+        slot = if slot + 1 == ring_len { 0 } else { slot + 1 };
+    }
+    for y in (h - radius)..h {
+        let leave_y = y - radius - 1;
+        let mut leave_px = [[0u8; 4]; B];
+        leave_px.copy_from_slice(&pixels[leave_y * w + x..leave_y * w + x + B]);
+        pixels[leave_y * w + x..leave_y * w + x + B]
+            .copy_from_slice(&ring[slot * B..(slot + 1) * B]);
+        let r = recips.get((h - y + radius) as u32);
+        let dst = &mut ring[slot * B..(slot + 1) * B];
+        for ((s, &l), d) in sums.iter_mut().zip(&leave_px).zip(dst) {
+            s[0] -= u32::from(l[0]);
+            s[1] -= u32::from(l[1]);
+            s[2] -= u32::from(l[2]);
+            *d = blur_finish_opaque(*s, r);
+        }
+        slot = if slot + 1 == ring_len { 0 } else { slot + 1 };
+    }
+    for y in (h - ring_len)..h {
+        pixels[y * w + x..y * w + x + B].copy_from_slice(&ring[slot * B..(slot + 1) * B]);
+        slot = if slot + 1 == ring_len { 0 } else { slot + 1 };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blur_v_strip_alpha(
+    pixels: &mut [[u8; 4]],
+    w: usize,
+    h: usize,
+    x: usize,
+    radius: usize,
+    row_range: std::ops::Range<usize>,
+    v_range: std::ops::Range<usize>,
+    recips: &BlurRecips,
+    ring: &mut [[u8; 4]],
+) {
+    const B: usize = V_BATCH;
+    let (v_lo, v_hi) = (v_range.start, v_range.end);
+    let ring_len = (radius + 1).min(v_hi - v_lo);
+    let mut sums = [[0u32; 4]; B];
+    let init_hi = (v_lo + radius + 1).min(row_range.end);
+    for y in row_range.start..init_hi {
+        for (s, &p) in sums.iter_mut().zip(&pixels[y * w + x..y * w + x + B]) {
+            let pm = blur_premul(p);
+            for c in 0..4 {
+                s[c] += u32::from(pm[c]);
+            }
+        }
+    }
+    let mut slot = 0usize;
+    for y in v_lo..v_hi {
+        if y > v_lo {
+            if y >= v_lo + ring_len {
+                let write_y = y - ring_len;
+                let mut leave_px = [[0u8; 4]; B];
+                let need_sub = write_y >= row_range.start && write_y < row_range.end;
+                if need_sub {
+                    leave_px.copy_from_slice(&pixels[write_y * w + x..write_y * w + x + B]);
+                }
+                pixels[write_y * w + x..write_y * w + x + B]
+                    .copy_from_slice(&ring[slot * B..(slot + 1) * B]);
+                if need_sub {
+                    for (s, &l) in sums.iter_mut().zip(&leave_px) {
+                        if l[3] != 0 {
+                            let pm = blur_premul(l);
+                            for c in 0..4 {
+                                s[c] -= u32::from(pm[c]);
+                            }
+                        }
+                    }
+                }
+            }
+            if y + radius < row_range.end {
+                for (s, &e) in sums
+                    .iter_mut()
+                    .zip(&pixels[(y + radius) * w + x..(y + radius) * w + x + B])
+                {
+                    if e[3] != 0 {
+                        let pm = blur_premul(e);
+                        for c in 0..4 {
+                            s[c] += u32::from(pm[c]);
+                        }
+                    }
+                }
+            }
+        }
+        let count = ((y + radius).min(h - 1) - y.saturating_sub(radius) + 1) as u32;
+        let recip = recips.get(count);
+        for (d, &s) in ring[slot * B..(slot + 1) * B].iter_mut().zip(&sums) {
+            *d = blur_finish_recip(s, recip);
+        }
+        slot = if slot + 1 == ring_len { 0 } else { slot + 1 };
+    }
+    for y in (v_hi - ring_len)..v_hi {
+        pixels[y * w + x..y * w + x + B].copy_from_slice(&ring[slot * B..(slot + 1) * B]);
+        slot = if slot + 1 == ring_len { 0 } else { slot + 1 };
+    }
+}
+
+/// 1 行の画素のビット単位 OR と AND を返す。
+/// `or_all == 0` なら全画素 `[0, 0, 0, 0]`、`or_all.to_ne_bytes()[3] == 0` なら全画素透明、
+/// `and_all.to_ne_bytes()[3] == 255` なら全画素不透明。
+#[inline]
+fn scan_line_alpha(line: &[[u8; 4]]) -> (u32, u32) {
+    let mut or_all = 0u32;
+    let mut and_all = u32::MAX;
+    for &p in line {
+        let v = u32::from_ne_bytes(p);
+        or_all |= v;
+        and_all &= v;
+    }
+    (or_all, and_all)
+}
+
+/// 窓の幅での割り算を掛け算とシフトに替えるときのシフト量。
+///
+/// 割り算 `sum / count` と掛け算シフト `((sum as u64) * recip) >> S` が
+/// 一致する条件（`S = BLUR_RECIP_SHIFT = 48`、`d = count`）:
+/// - `recip = ceil(2^S / d) = (2^S + e) / d` とおくと `0 <= e <= d - 1`。
+/// - `sum = q * d + r`（`0 <= r <= d - 1`、`0 <= q <= 255`）とおくと、
+///   `(sum * recip) / 2^S = q + (r * 2^S + sum * e) / (d * 2^S)`。
+/// - 切り捨てが `q` と一致する条件は `r * 2^S + sum * e < d * 2^S`。
+///   - `q = 255` のとき 1 画素の最大値が 255 なので `sum = 255 * d`・`r = 0`。
+///     条件は `255 * e < 2^S` となり `d <= BLUR_MAX_RECIP_COUNT` で余裕をもって成り立つ。
+///   - `q <= 254` のとき `r <= d - 1` なので、`sum * e < 2^S` なら
+///     `r * 2^S + sum * e < (d - 1) * 2^S + 2^S = d * 2^S` が成り立つ。
+///     `sum * e <= (255 * d - 1) * (d - 1) < 255 * d^2` であり、
+///     `d <= 16384` では `255 * 16384^2 = 68_451_041_280 < 2^48 = 281_474_976_710_656`。
+/// - また `sum * recip <= 255 * (2^48 + d - 1) < 2^56 < u64::MAX` なのであふれない。
+const BLUR_RECIP_SHIFT: u32 = 48;
+
+/// 逆数の掛け算とシフトを使う窓の幅の上限。
+const BLUR_MAX_RECIP_COUNT: u32 = MAX_SIDE;
+
+/// 乗算済みアルファの平均 `q`（`0 <= q <= a <= 255`）から `(q * 255) / a` を
+/// 掛け算とシフトで求める表。
+///
+/// `inv = ceil(255 * 2^16 / a) = (255 * 2^16 + e) / a`（`0 <= e <= a - 1`）とおくと、
+/// `255 * q = m * a + r`（`0 <= r <= a - 1`）に対して
+/// `(q * inv) / 2^16 = m + (r * 2^16 + q * e) / (a * 2^16)`。
+/// `q * e <= 255 * 254 = 64_770 < 2^16 = 65_536` なので誤差は常に `1 / a` 未満になり、
+/// `(q * inv) >> 16 == (q * 255) / a` が成り立つ。`a = 0` では `q = 0` なので 0 を返す。
+const BLUR_UNPREMUL: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut a = 1u32;
+    while a < 256 {
+        table[a as usize] = (255u32 << 16).div_ceil(a);
+        a += 1;
+    }
+    table
+};
+
+/// 窓の幅 `count` の逆数（`ceil(2^BLUR_RECIP_SHIFT / count)`）。
+#[inline]
+fn blur_recip(count: u32) -> u64 {
+    let d = u64::from(count);
+    (1u64 << BLUR_RECIP_SHIFT).div_ceil(d)
+}
+
+/// `sum / count` を逆数の掛け算とシフトで求める。
+#[inline]
+fn blur_div_recip(sum: u32, recip: u64) -> u32 {
+    ((u64::from(sum) * recip) >> BLUR_RECIP_SHIFT) as u32
+}
+
+/// 端の窓の幅の逆数を 1 回だけ計算して持つ表。
+struct BlurRecips {
+    min_count: u32,
+    max_count: u32,
+    max_recip: u64,
+    table: [u64; 256],
+}
+
+impl BlurRecips {
+    fn new(len: usize, radius: usize) -> Self {
+        let mut table = [0u64; 256];
+        if len == 0 || len > BLUR_MAX_RECIP_COUNT as usize {
+            return Self {
+                min_count: 1,
+                max_count: 1,
+                max_recip: 0,
+                table,
+            };
+        }
+        let r = radius.min(len);
+        let max_count = (2 * r + 1).min(len) as u32;
+        let min_count = if r + 1 >= len {
+            len as u32
+        } else {
+            (r + 1) as u32
+        };
+        let max_recip = blur_recip(max_count);
+        let span = (max_count - min_count) as usize;
+        for (k, slot) in table.iter_mut().take(span.min(256)).enumerate() {
+            *slot = blur_recip(min_count + k as u32);
+        }
+        Self {
+            min_count,
+            max_count,
+            max_recip,
+            table,
+        }
+    }
+
+    #[inline]
+    fn get(&self, count: u32) -> u64 {
+        if count == self.max_count {
+            self.max_recip
+        } else {
+            let k = (count - self.min_count) as usize;
+            if k < 256 {
+                self.table[k]
+            } else {
+                blur_recip(count)
             }
         }
     }
 }
 
-/// One box pass over one line: `out[i]` is the average of `src` over
-/// `i - radius ..= i + radius` (cut at the ends of the line). Colour is
-/// averaged premultiplied by alpha, so transparent pixels do not bleed colour.
-fn blur_line(src: &[[u8; 4]], out: &mut [[u8; 4]], radius: usize) {
+#[inline]
+fn blur_premul(p: [u8; 4]) -> [u8; 4] {
+    let a = u32::from(p[3]);
+    [
+        (u32::from(p[0]) * a / 255) as u8,
+        (u32::from(p[1]) * a / 255) as u8,
+        (u32::from(p[2]) * a / 255) as u8,
+        p[3],
+    ]
+}
+
+fn premul_slice(src: &[[u8; 4]], dst: &mut [[u8; 4]]) {
+    for (d, &p) in dst.iter_mut().zip(src) {
+        *d = blur_premul(p);
+    }
+}
+
+#[inline]
+fn blur_finish_recip(sum: [u32; 4], recip: u64) -> [u8; 4] {
+    if sum[3] == 0 {
+        return [0, 0, 0, 0];
+    }
+    let a = blur_div_recip(sum[3], recip) as u8;
+    let inv = BLUR_UNPREMUL[usize::from(a)];
+    [
+        ((blur_div_recip(sum[0], recip) * inv) >> 16) as u8,
+        ((blur_div_recip(sum[1], recip) * inv) >> 16) as u8,
+        ((blur_div_recip(sum[2], recip) * inv) >> 16) as u8,
+        a,
+    ]
+}
+
+#[inline]
+fn blur_finish_opaque(sum: [u32; 3], recip: u64) -> [u8; 4] {
+    [
+        blur_div_recip(sum[0], recip) as u8,
+        blur_div_recip(sum[1], recip) as u8,
+        blur_div_recip(sum[2], recip) as u8,
+        255,
+    ]
+}
+
+/// 全画素不透明（`alpha == 255`）の 1 行 `src` をぼかして `out` に書く。
+fn blur_line_opaque(src: &[[u8; 4]], out: &mut [[u8; 4]], radius: usize, recips: &BlurRecips) {
     let len = src.len();
     let radius = radius.min(len);
-    let term = |p: [u8; 4]| -> [u32; 4] {
-        let a = u32::from(p[3]);
-        [
-            u32::from(p[0]) * a / 255,
-            u32::from(p[1]) * a / 255,
-            u32::from(p[2]) * a / 255,
-            a,
-        ]
-    };
-    let mut sum = [0u32; 4];
-    // The window of pixel 0 is `0 ..= radius`.
+    let mut sum = [0u32; 3];
     for p in src.iter().take(radius + 1) {
-        let t = term(*p);
-        for c in 0..4 {
-            sum[c] += t[c];
+        sum[0] += u32::from(p[0]);
+        sum[1] += u32::from(p[1]);
+        sum[2] += u32::from(p[2]);
+    }
+    if 2 * radius < len {
+        out[0] = blur_finish_opaque(sum, recips.get((radius + 1) as u32));
+        for i in 1..=radius {
+            let p = src[i + radius];
+            sum[0] += u32::from(p[0]);
+            sum[1] += u32::from(p[1]);
+            sum[2] += u32::from(p[2]);
+            out[i] = blur_finish_opaque(sum, recips.get((i + radius + 1) as u32));
+        }
+        let full_recip = recips.max_recip;
+        let enter = &src[2 * radius + 1..len];
+        let leave = &src[..len - 2 * radius - 1];
+        let dst = &mut out[radius + 1..len - radius];
+        for ((d, &e), &l) in dst.iter_mut().zip(enter).zip(leave) {
+            sum[0] = sum[0] + u32::from(e[0]) - u32::from(l[0]);
+            sum[1] = sum[1] + u32::from(e[1]) - u32::from(l[1]);
+            sum[2] = sum[2] + u32::from(e[2]) - u32::from(l[2]);
+            *d = blur_finish_opaque(sum, full_recip);
+        }
+        for i in (len - radius)..len {
+            let p = src[i - radius - 1];
+            sum[0] -= u32::from(p[0]);
+            sum[1] -= u32::from(p[1]);
+            sum[2] -= u32::from(p[2]);
+            out[i] = blur_finish_opaque(sum, recips.get((len - i + radius) as u32));
+        }
+    } else {
+        for (i, dst) in out.iter_mut().enumerate().take(len) {
+            if i > 0 {
+                if i + radius < len {
+                    let p = src[i + radius];
+                    sum[0] += u32::from(p[0]);
+                    sum[1] += u32::from(p[1]);
+                    sum[2] += u32::from(p[2]);
+                }
+                if i > radius {
+                    let p = src[i - radius - 1];
+                    sum[0] -= u32::from(p[0]);
+                    sum[1] -= u32::from(p[1]);
+                    sum[2] -= u32::from(p[2]);
+                }
+            }
+            let count = ((i + radius).min(len - 1) - i.saturating_sub(radius) + 1) as u32;
+            *dst = blur_finish_opaque(sum, recips.get(count));
         }
     }
-    for i in 0..len {
+}
+
+/// 乗算済みの 1 行 `src` をぼかして `out` に書く。
+fn blur_line_premul(src: &[[u8; 4]], out: &mut [[u8; 4]], radius: usize, recips: &BlurRecips) {
+    let len = src.len();
+    let radius = radius.min(len);
+    if len > BLUR_MAX_RECIP_COUNT as usize {
+        blur_line_fallback(src, out, radius);
+        return;
+    }
+    let mut sum = [0u32; 4];
+    for p in src.iter().take(radius + 1) {
+        for c in 0..4 {
+            sum[c] += u32::from(p[c]);
+        }
+    }
+    if 2 * radius < len {
+        out[0] = blur_finish_recip(sum, recips.get((radius + 1) as u32));
+        for i in 1..=radius {
+            let p = src[i + radius];
+            for c in 0..4 {
+                sum[c] += u32::from(p[c]);
+            }
+            out[i] = blur_finish_recip(sum, recips.get((i + radius + 1) as u32));
+        }
+        let full_recip = recips.max_recip;
+        let enter = &src[2 * radius + 1..len];
+        let leave = &src[..len - 2 * radius - 1];
+        let dst = &mut out[radius + 1..len - radius];
+        for ((d, &e), &l) in dst.iter_mut().zip(enter).zip(leave) {
+            for c in 0..4 {
+                sum[c] = sum[c] + u32::from(e[c]) - u32::from(l[c]);
+            }
+            *d = blur_finish_recip(sum, full_recip);
+        }
+        for i in (len - radius)..len {
+            let p = src[i - radius - 1];
+            for c in 0..4 {
+                sum[c] -= u32::from(p[c]);
+            }
+            out[i] = blur_finish_recip(sum, recips.get((len - i + radius) as u32));
+        }
+    } else {
+        for (i, dst) in out.iter_mut().enumerate().take(len) {
+            if i > 0 {
+                if i + radius < len {
+                    let p = src[i + radius];
+                    for c in 0..4 {
+                        sum[c] += u32::from(p[c]);
+                    }
+                }
+                if i > radius {
+                    let p = src[i - radius - 1];
+                    for c in 0..4 {
+                        sum[c] -= u32::from(p[c]);
+                    }
+                }
+            }
+            let count = ((i + radius).min(len - 1) - i.saturating_sub(radius) + 1) as u32;
+            *dst = blur_finish_recip(sum, recips.get(count));
+        }
+    }
+}
+
+fn blur_line_fallback(src: &[[u8; 4]], out: &mut [[u8; 4]], radius: usize) {
+    let len = src.len();
+    let mut sum = [0u32; 4];
+    for p in src.iter().take(radius + 1) {
+        for c in 0..4 {
+            sum[c] += u32::from(p[c]);
+        }
+    }
+    for (i, dst) in out.iter_mut().enumerate().take(len) {
         if i > 0 {
             if i + radius < len {
-                let t = term(src[i + radius]);
+                let p = src[i + radius];
                 for c in 0..4 {
-                    sum[c] += t[c];
+                    sum[c] += u32::from(p[c]);
                 }
             }
             if i > radius {
-                let t = term(src[i - radius - 1]);
+                let p = src[i - radius - 1];
                 for c in 0..4 {
-                    sum[c] -= t[c];
+                    sum[c] -= u32::from(p[c]);
                 }
             }
         }
-        let count = (i + radius).min(len - 1) - i.saturating_sub(radius) + 1;
-        let count = count as u32;
-        let a = sum[3] / count;
-        let mut px = [0u8; 4];
-        for c in 0..3 {
-            px[c] = ((sum[c] / count) * 255)
-                .checked_div(a)
-                .map_or(0, |v| v.min(255) as u8);
-        }
-        px[3] = a as u8;
-        out[i] = px;
+        let count = ((i + radius).min(len - 1) - i.saturating_sub(radius) + 1) as u32;
+        let a = (sum[3] / count) as u8;
+        let inv = BLUR_UNPREMUL[usize::from(a)];
+        *dst = [
+            (((sum[0] / count) * inv) >> 16) as u8,
+            (((sum[1] / count) * inv) >> 16) as u8,
+            (((sum[2] / count) * inv) >> 16) as u8,
+            a,
+        ];
     }
 }
 
@@ -3237,6 +3809,126 @@ mod tests {
             let mut got = image.clone();
             box_blur(&mut got, w, h, radius, None);
             assert_eq!(got, expected, "{w}x{h} radius {radius}");
+        }
+    }
+
+    #[test]
+    fn blur_reciprocal_matches_integer_division_up_to_limit() {
+        for count in 1..=BLUR_MAX_RECIP_COUNT {
+            let recip = blur_recip(count);
+            for q in 0u32..=255 {
+                let exact = q * count;
+                assert_eq!(blur_div_recip(exact, recip), q, "count={count} sum={exact}");
+                if q > 0 {
+                    let below = exact - 1;
+                    assert_eq!(
+                        blur_div_recip(below, recip),
+                        q - 1,
+                        "count={count} sum={below}"
+                    );
+                }
+            }
+        }
+        assert_eq!(BLUR_UNPREMUL[0], 0);
+        for a in 1u32..=255 {
+            let inv = BLUR_UNPREMUL[a as usize];
+            for q in 0..=a {
+                assert_eq!((q * inv) >> 16, (q * 255) / a, "a={a} q={q}");
+            }
+        }
+    }
+
+    #[test]
+    fn box_blur_matches_reference_on_edge_and_batched_cases() {
+        let check = |label: &str, w: usize, h: usize, radius: usize, img: &[[u8; 4]]| {
+            let mut expected = img.to_vec();
+            box_blur_reference(&mut expected, w, h, radius);
+            let mut got = img.to_vec();
+            box_blur(&mut got, w, h, radius, None);
+            assert_eq!(got, expected, "{label} {w}x{h} r={radius}");
+        };
+        for &(w, h) in &[
+            (1, 1),
+            (17, 1),
+            (1, 17),
+            (3, 20),
+            (20, 3),
+            (16, 20),
+            (25, 20),
+        ] {
+            for &r in &[0, 1, 4, 8, 12, 30] {
+                let clear = vec![[0u8; 4]; w * h];
+                check("all-clear", w, h, r, &clear);
+                let dirty = vec![[123u8, 45, 67, 0]; w * h];
+                check("dirty-clear", w, h, r, &dirty);
+            }
+        }
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for &(w, h) in &[
+            (1, 1),
+            (17, 1),
+            (1, 17),
+            (5, 5),
+            (8, 20),
+            (16, 25),
+            (25, 19),
+        ] {
+            for &r in &[0, 1, 2, 4, 8, 12, 32] {
+                let opaque: Vec<[u8; 4]> = (0..w * h)
+                    .map(|_| {
+                        let v = next();
+                        [(v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8, 255]
+                    })
+                    .collect();
+                check("opaque", w, h, r, &opaque);
+                let mut sparse = vec![[99u8, 88, 77, 0]; w * h];
+                sparse[(h / 2) * w + (w / 2)] = [200, 100, 50, 180];
+                check("sparse-dirty", w, h, r, &sparse);
+            }
+        }
+        let (w, h) = (33usize, 25usize);
+        let mut mixed = vec![[0u8; 4]; w * h];
+        for y in 0..h {
+            for x in 8..16 {
+                let v = next();
+                mixed[y * w + x] = [(v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8, 255];
+            }
+            for x in 20..28 {
+                let v = next();
+                mixed[y * w + x] = [
+                    (v >> 8) as u8,
+                    (v >> 16) as u8,
+                    (v >> 24) as u8,
+                    (v >> 32) as u8,
+                ];
+            }
+        }
+        for &r in &[0, 1, 4, 16, 64] {
+            check("mixed-strips", w, h, r, &mixed);
+        }
+    }
+
+    #[test]
+    fn a_radius_without_bounds_blurs_like_one_of_the_longest_side() {
+        let (w, h) = (20usize, 24usize);
+        let mut image = vec![[0u8; 4]; w * h];
+        for y in 5..15 {
+            for x in 3..12 {
+                image[y * w + x] = [200, (x * 9) as u8, (y * 7) as u8, 128 + y as u8];
+            }
+        }
+        let mut expected = image.clone();
+        box_blur_reference(&mut expected, w, h, w.max(h));
+        for radius in [h, usize::MAX / 2, usize::MAX] {
+            let mut got = image.clone();
+            box_blur(&mut got, w, h, radius, None);
+            assert_eq!(got, expected, "{radius}");
         }
     }
 
