@@ -47,6 +47,8 @@ pub(crate) struct Nodes<'a> {
     /// 次の字は `script`・`style` の中身。
     raw: bool,
     done: bool,
+    /// 字の参照の名前のうち、XML の 5 つと `nbsp` のほかを解く。
+    names: fn(&str) -> Option<&'static str>,
 }
 
 impl<'a> Nodes<'a> {
@@ -57,7 +59,14 @@ impl<'a> Nodes<'a> {
             queued: None,
             raw: false,
             done: false,
+            names: |_| None,
         }
+    }
+
+    /// 字の参照の名前も `names` で解く。
+    pub(crate) fn with_names(mut self, names: fn(&str) -> Option<&'static str>) -> Self {
+        self.names = names;
+        self
     }
 
     /// 読んでいる文書。
@@ -68,10 +77,11 @@ impl<'a> Nodes<'a> {
     /// 次の塊の前の字と、塊が表す節。
     fn step(&mut self) -> (Option<Cow<'a, str>>, Option<Node<'a>>) {
         let raw = std::mem::take(&mut self.raw);
+        let names = self.names;
         let text = |s: &'a str| {
             (!raw && !s.is_empty()).then(|| {
                 if s.contains('&') {
-                    Cow::Owned(decode_entities(s))
+                    Cow::Owned(decode_entities_with(s, names))
                 } else {
                     Cow::Borrowed(s)
                 }

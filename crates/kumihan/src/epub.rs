@@ -1500,6 +1500,26 @@ mod tests {
     }
 
     #[test]
+    fn a_contents_label_reads_html_names_once() {
+        let nav = "<nav epub:type=\"toc\"><ol><li><a href=\"a\">\
+            A&hellip;&nbsp;B &amp;hellip; &nosuch; &copy</a></li></ol></nav>";
+        let ncx = "<ncx><navMap><navPoint><navLabel><text>\
+            A&hellip;&nbsp;B &amp;hellip; &nosuch; &copy</text></navLabel>\
+            <content src=\"a\"/></navPoint></navMap></ncx>";
+        // `nbsp` は、前と同じく題の中の空白の 1 つになる。
+        let expected = "A… B &hellip; &nosuch; &copy";
+        assert_eq!(parse_nav_document(nav).toc[0].0, expected);
+        assert_eq!(
+            parse_ncx(ncx)[0]
+                .0
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+            expected
+        );
+    }
+
+    #[test]
     fn parse_ncx_toc_document_order() {
         let ncx = r#"<ncx><navMap>
             <navPoint id="n1"><navLabel><text>第一章</text></navLabel>

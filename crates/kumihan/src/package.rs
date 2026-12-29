@@ -475,6 +475,11 @@ pub(crate) struct NavDocument {
     pub(crate) page_list: TocEntries,
 }
 
+/// 目次の文書の節。題の字の HTML の名前（`&hellip;` など）も解く。
+fn toc_nodes(source: &str) -> Nodes<'_> {
+    Nodes::new(source).with_names(quick_xml::escape::resolve_html5_entity)
+}
+
 /// Parse an EPUB 3 nav document.
 pub(crate) fn parse_nav_document(xhtml: &str) -> NavDocument {
     // 本文と同じ下ごしらえと区切り方で読む。下ごしらえは 3 つの読みで 1 回。
@@ -484,7 +489,7 @@ pub(crate) fn parse_nav_document(xhtml: &str) -> NavDocument {
     NavDocument {
         toc: nav_entries_of(&cleaned, |tag| has_epub_type(tag, "toc"))
             .or_else(|| nav_entries_of(&cleaned, |_| true))
-            .unwrap_or_else(|| list_entries(&mut Nodes::new(&cleaned), false)),
+            .unwrap_or_else(|| list_entries(&mut toc_nodes(&cleaned), false)),
         landmarks: typed("landmarks"),
         page_list: typed("page-list"),
     }
@@ -496,7 +501,7 @@ fn has_epub_type(tag: &str, kind: &str) -> bool {
 
 /// `wanted` に合う最初の `nav` の中の項目。合う `nav` が無ければ `None`。
 fn nav_entries_of(xhtml: &str, wanted: impl Fn(&str) -> bool) -> Option<TocEntries> {
-    let mut nodes = Nodes::new(xhtml);
+    let mut nodes = toc_nodes(xhtml);
     loop {
         if let Node::Open(open) = nodes.next()? {
             if open.local() == "nav" && !open.self_closing && wanted(open.tag) {
@@ -574,7 +579,7 @@ pub(crate) fn parse_ncx(ncx: &str) -> TocEntries {
     let mut seq = 0usize;
     let mut in_text = false;
     // XML としての誤りがあっても読めるように、本文と同じ字句解析で区切る。
-    for node in Nodes::new(ncx) {
+    for node in toc_nodes(ncx) {
         match node {
             Node::Text(text) => {
                 if let Some((_, label, _, _)) = stack.last_mut().filter(|_| in_text) {

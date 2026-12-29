@@ -5,6 +5,12 @@ use std::borrow::Cow;
 use super::*;
 
 pub(crate) fn decode_entities(s: &str) -> String {
+    decode_entities_with(s, |_| None)
+}
+
+/// [`decode_entities`] で解けない名前は `named` で引く。解くのは 1 回だけなので、`&amp;hellip;` は
+/// `&hellip;` の字になる。
+pub(crate) fn decode_entities_with(s: &str, named: fn(&str) -> Option<&'static str>) -> String {
     // Only the five predefined entities and numeric references
     // are expanded; unknown entities (including any defined by a
     // DOCTYPE internal subset) stay literal, so entity-expansion
@@ -41,7 +47,7 @@ pub(crate) fn decode_entities(s: &str) -> String {
                     .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()));
                 match code.and_then(char::from_u32) {
                     Some(c) => out.push(c),
-                    None => out.push_str(&tail[..=end]),
+                    None => out.push_str(named(entity).unwrap_or(&tail[..=end])),
                 }
             }
         }
