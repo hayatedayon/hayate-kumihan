@@ -124,11 +124,11 @@ fn a_positioned_body_does_not_keep_absolute_boxes_in_the_flow() {
 #[test]
 fn an_absolute_box_with_a_part_that_cannot_be_moved_stays_whole_in_the_flow() {
     let inside = [
-        "<p>あ</p><table><tr><td>い</td></tr></table><p>う</p>",
+        "<p>あ</p><table style=\"border-spacing:3px\"><tr><td>い</td></tr></table><p>う</p>",
         "<p>あ</p><div style=\"display:flex\"><div>い</div></div><p>う</p>",
         "<p>あ</p><div style=\"writing-mode:{W}\"><p>い</p></div><p>う</p>",
         "<p>あ</p><p style=\"break-before:page\">い</p><p>う</p>",
-        "<table><tr><td>い</td></tr></table><p>あう</p>",
+        "<table style=\"border-spacing:3px\"><tr><td>い</td></tr></table><p>あう</p>",
     ];
     for vertical in [false, true] {
         let other = if vertical {

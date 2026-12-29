@@ -782,7 +782,7 @@ fn covered_rows(budget: &mut usize, colspan: usize, rowspan: usize, left: usize)
 
 /// Max-content length of a cell: the longest unbroken segment
 /// (between `<br>`s) at full width.
-pub(super) fn cell_content_len(cell: &TableCell) -> f32 {
+pub(super) fn content_len(items: &[Item]) -> f32 {
     let mut best = 0.0f32;
     let mut segment = 0.0f32;
     // 区間の終わりの空白の幅。行の終わりでは消える（CSS Text 3 §4.1.2）。
@@ -793,7 +793,7 @@ pub(super) fn cell_content_len(cell: &TableCell) -> f32 {
     let mut started = false;
     // 右の端の側を空ける長さ。
     let mut inset = 0.0f32;
-    for item in &cell.items {
+    for item in items {
         match item {
             Item::EndInset(px) => {
                 best = best.max(segment - spaces + inset);
@@ -843,7 +843,7 @@ pub(super) fn cell_content_len(cell: &TableCell) -> f32 {
 /// kinsoku keeps on one line). Below this a
 /// column would clip content instead of wrapping it.
 /// 組にして、式を縮めない幅と、下限まで縮めた幅を返す。式の無いセルでは 2 つは同じ。
-pub(super) fn cell_min_content_len(cell: &TableCell, available: f32) -> (f32, f32) {
+pub(super) fn min_content_len(items: &[Item], available: f32) -> (f32, f32) {
     // 折り返さない印でつながる項目は、合わせて 1 つ。長い並びは途中で切れるので、数える字は限る。
     const MAX_JOINED: usize = 1024;
     let mut best = 0.0f32;
@@ -865,13 +865,13 @@ pub(super) fn cell_min_content_len(cell: &TableCell, available: f32) -> (f32, f3
     // 縦組みの語は、分ける位置の印を入れて数える。写すのは、その語の項目だけ。
     let mut next = 0;
     let words = std::iter::from_fn(|| {
-        let item = cell.items.get(next)?;
+        let item = items.get(next)?;
         let Some(word) = word_runs::lazy_word(item) else {
             next += 1;
             return Some(std::borrow::Cow::Borrowed(std::slice::from_ref(item)));
         };
-        let end = next + word_runs::word_len(&cell.items, next);
-        let mut pieces = cell.items[next..end].to_vec();
+        let end = next + word_runs::word_len(items, next);
+        let mut pieces = items[next..end].to_vec();
         word.expand(&mut pieces);
         next = end;
         Some(std::borrow::Cow::Owned(pieces))
@@ -1202,8 +1202,8 @@ pub(super) fn emit_table(
         .iter()
         .zip(&extra)
         .map(|(pc, pad)| {
-            let (full, shrunk) = cell_min_content_len(pc.cell, avail - pad);
-            (full, shrunk, cell_content_len(pc.cell))
+            let (full, shrunk) = min_content_len(&pc.cell.items, avail - pad);
+            (full, shrunk, content_len(&pc.cell.items))
         })
         .collect();
     let columns = table_widths::measure(

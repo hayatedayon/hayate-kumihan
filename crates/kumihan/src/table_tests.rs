@@ -382,8 +382,9 @@ fn a_table_margin_moves_it_and_leaves_the_percentage_base() {
 
 #[test]
 fn a_padded_box_adds_its_padding_only_at_its_first_and_last_block() {
-    let css =
-        "div { padding: 30px 0 } p { margin: 0 } table { border-spacing: 0 } td { padding: 0 }";
+    // `height` は、枠の無い 1 升の表も表の組版で組ませる。
+    let css = "div { padding: 30px 0 } p { margin: 0 } \
+               table { border-spacing: 0; height: 1px } td { padding: 0 }";
     let table = "<table><tr><td>x</td></tr></table>";
     let at = |body: String, ch: char| inline_pos(&page(css, &body, false), ch, true);
     // 段落に挟まれた表は、箱の余白を段落が取る分だけにする。
@@ -399,8 +400,9 @@ fn a_padded_box_adds_its_padding_only_at_its_first_and_last_block() {
 /// 余白のある箱の中の表は、入れ子の後で外の表に戻っても前の余白を保ち、隣り合う表の間に余白を足さない。
 #[test]
 fn a_padded_box_is_padded_once_around_nested_and_adjacent_tables() {
-    let css =
-        "div { padding: 30px 0 } p { margin: 0 } table { border-spacing: 0 } td { padding: 0 }";
+    // `height` は、枠の無い 1 升の表も表の組版で組ませる。
+    let css = "div { padding: 30px 0 } p { margin: 0 } \
+               table { border-spacing: 0; height: 1px } td { padding: 0 }";
     let at = |body: &str, ch: char| inline_pos(&page(css, body, false), ch, true);
     let row = |ch: char| format!("<tr><td>{ch}</td></tr>");
     let table = |rows: &str| format!("<table>{rows}</table>");
@@ -864,7 +866,11 @@ fn a_right_to_left_table_runs_from_the_right() {
 
 #[test]
 fn a_table_in_a_padded_block_is_indented_and_sized_like_a_paragraph() {
-    let at = |body: &str, css: &str| inline_pos(&page(css, body, false), 'x', false);
+    // `height` は、枠の無い 1 升の表も表の組版で組ませる。
+    let at = |body: &str, css: &str| {
+        let css = format!("table {{ height: 1px }} {css}");
+        inline_pos(&page(&css, body, false), 'x', false)
+    };
     let table = "<div style=\"padding-left:60px\"><table><tr><td>x</td></tr></table></div>";
     let plain = at("<table><tr><td>x</td></tr></table>", "");
     assert!((at(table, "") - plain - 60.0).abs() < 1.0, "{plain}");
@@ -1993,4 +1999,166 @@ fn a_bottom_caption_of_a_table_without_rows_keeps_the_box_padding() {
     let above =
         top_of("<div><table><caption style=\"caption-side: top\">c</caption></table></div>");
     assert!((caption - above).abs() < 1.0, "{caption} {above}");
+}
+
+/// 全ページの、字と行の向きの位置。
+fn glyphs_of(pages: &[Page]) -> Vec<Vec<(char, i32, i32)>> {
+    pages
+        .iter()
+        .map(|page| {
+            page.items
+                .iter()
+                .filter_map(|item| match item {
+                    DisplayItem::Glyph(g) => Some((g.ch, g.x.round() as i32, g.y.round() as i32)),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_bare_one_cell_table_breaks_pages_like_plain_paragraphs() {
+    let paragraphs: String = (0..40)
+        .map(|i| format!("<p>{i}番目の段落は、表に包んでも同じ所でページを分ける。</p>"))
+        .collect();
+    let css = "p { text-indent: 0 } table { border-spacing: 0; margin: 0 } td { padding: 0 }";
+    for vertical in [false, true] {
+        let plain = pages(css, &paragraphs, vertical, 400.0);
+        let wrapped = pages(
+            css,
+            &format!("<table><tr><td>{paragraphs}</td></tr></table>"),
+            vertical,
+            400.0,
+        );
+        assert!(plain.len() > 2);
+        assert_eq!(glyphs_of(&wrapped), glyphs_of(&plain), "{vertical}");
+    }
+}
+
+#[test]
+fn text_of_a_bare_one_cell_table_stays_on_the_page() {
+    let body = format!("<table><tr><td>{}</td></tr></table>", "あ".repeat(2000));
+    for vertical in [false, true] {
+        let out = pages("", &body, vertical, 400.0);
+        assert!(out.len() > 1);
+        let glyphs = glyphs_of(&out);
+        assert_eq!(glyphs.iter().map(Vec::len).sum::<usize>(), 2000);
+        assert!(glyphs
+            .iter()
+            .flatten()
+            .all(|&(_, x, y)| (0..600).contains(&x) && (0..400).contains(&y)));
+    }
+}
+
+#[test]
+fn a_bare_one_cell_table_with_auto_margins_is_centered() {
+    let css = "table { margin: 0 auto }";
+    let x = |css| {
+        inline_pos(
+            &page(css, "<table><tr><td>あい</td></tr></table>", false),
+            'あ',
+            false,
+        )
+    };
+    assert!(x(css) > x("") + 200.0);
+}
+
+// 表の組版はセルの中の改ページを読まないので、ページの数で道が分かる。
+#[test]
+fn a_one_cell_table_keeps_the_table_layout_when_decorated_or_captioned() {
+    let breaks = "<p>a</p><p style=\"page-break-before: always\">b</p>";
+    let count = |css: &str, caption: &str| {
+        let body = format!("<table>{caption}<tr><td>{breaks}</td></tr></table>");
+        pages(css, &body, false, 400.0).len()
+    };
+    assert_eq!(count("", ""), 2);
+    assert_eq!(count("td { border: 1px solid }", ""), 1);
+    assert_eq!(count("table { background: #eee }", ""), 1);
+    assert_eq!(count("tr { background: #eee }", ""), 1);
+    assert_eq!(count("table { height: 100px }", ""), 1);
+    assert_eq!(count("", "<caption>題</caption>"), 1);
+}
+
+/// 1 行目の字の x の幅（左の端と右の端）。
+fn extent_of(page: &Page) -> (f32, f32) {
+    let xs: Vec<f32> = page
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Glyph(g) => Some(g.x),
+            _ => None,
+        })
+        .collect();
+    (
+        xs.iter().copied().fold(f32::MAX, f32::min),
+        xs.iter().copied().fold(f32::MIN, f32::max),
+    )
+}
+
+#[test]
+fn a_bare_one_cell_table_wraps_in_its_declared_width() {
+    let text = "長い文を折り返す。".repeat(10);
+    for (css, body) in [
+        (
+            "table { width: 50%; margin: 0 auto }",
+            format!("<p>{text}</p>"),
+        ),
+        (
+            "table { max-width: 260px; margin: 0 auto }",
+            format!("<p>{text}</p>"),
+        ),
+        (
+            "table { width: 50%; margin: 0 auto }",
+            format!("<p>{text}</p><p style=\"page-break-before: always\">{text}</p>"),
+        ),
+    ] {
+        let body = format!("<table><tr><td>{body}</td></tr></table>");
+        let out = pages(css, &body, false, 600.0);
+        for page in &out {
+            let (left, right) = extent_of(page);
+            // 版面は 40 から 560。幅は 260 前後で、中央に寄る。
+            assert!(left > 150.0 && right < 450.0, "{css} {left} {right}");
+            assert!(right - left > 180.0, "{css} {left} {right}");
+        }
+    }
+}
+
+#[test]
+fn a_bare_one_cell_table_in_a_float_or_with_a_wide_spacing_keeps_the_table_layout() {
+    let breaks = "<p>a</p><p style=\"page-break-before: always\">b</p>";
+    let count = |css: &str, open: &str, close: &str| {
+        let body = format!("{open}<table><tr><td>{breaks}</td></tr></table>{close}");
+        pages(css, &body, false, 400.0).len()
+    };
+    assert_eq!(count("", "", ""), 2);
+    for css in [
+        "table { border-spacing: 20px }",
+        "table { overflow: hidden }",
+        "table { break-inside: avoid }",
+        "div { float: left; width: 200px }",
+        "div { column-count: 2 }",
+    ] {
+        assert_eq!(count(css, "<div>", "</div>"), 1, "{css}");
+    }
+    assert_eq!(
+        count(
+            "",
+            "<table><colgroup><col style=\"width: 50px\"/></colgroup><tr><td>",
+            "</td></tr></table>"
+        ),
+        1
+    );
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn a_centered_picture_cell_keeps_the_table_layout() {
+    let body = "<table><tr><td style=\"text-align: center\">\
+                <svg width=\"100\" height=\"50\"><rect width=\"100\" height=\"50\"/></svg>\
+                <p>題</p></td></tr></table>";
+    let layout = |css: &str| page(css, body, false).items.len();
+    let at = |css: &str| inline_pos(&page(css, body, false), '題', false);
+    assert_eq!(at(""), at("table { height: 1px }"));
+    assert_eq!(layout(""), layout("table { height: 1px }"));
 }

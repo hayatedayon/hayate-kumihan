@@ -108,6 +108,7 @@ mod math;
 mod math_dict;
 mod math_table;
 pub(crate) use math_table::MathMetrics;
+mod flow_table;
 #[cfg(test)]
 mod mincho_tests;
 #[cfg(test)]
@@ -144,12 +145,12 @@ mod svg_resolver;
 mod table;
 mod table_roles;
 #[cfg(test)]
-use table::cell_min_content_len;
+use table::min_content_len;
 #[cfg(test)]
 pub(crate) use table::COLUMN_SPEC_CALLS;
 use table::{
-    emit_table, row_spec_of, shared_cell_spec, shared_row_spec, CellSpec, PlacedCell, RowGroup,
-    RowSpec, TableCell, TableColumn, TableRow, TableSpec,
+    column_specs, emit_table, row_spec_of, shared_cell_spec, shared_row_spec, CellSpec, PlacedCell,
+    RowGroup, RowSpec, TableCell, TableColumn, TableRow, TableSpec,
 };
 use table_roles::{tag_role, GroupKind, TableRole};
 mod table_borders;
@@ -21928,7 +21929,10 @@ mod table_alloc_tests {
             item.first_glyph_mut().unwrap().flags.set_held();
         }
         let want: f32 = items.iter().take(3).map(Item::advance).sum();
-        assert_eq!(cell_min_content_len(&cell_of(items), f32::INFINITY).0, want);
+        assert_eq!(
+            min_content_len(&cell_of(items).items, f32::INFINITY).0,
+            want
+        );
     }
 
     /// 分ける位置と `/` の両方がある語は、どちらでも割れるものとして最小の幅を数える。
@@ -21937,7 +21941,7 @@ mod table_alloc_tests {
     fn a_word_with_points_and_slashes_is_cut_at_both() {
         let lang = Some(hyphenate::WordLang::ENGLISH);
         let word = shaped("and/or-extraordinary", false, lang);
-        let narrowest = cell_min_content_len(&cell_of(word), f32::INFINITY).0;
+        let narrowest = min_content_len(&cell_of(word).items, f32::INFINITY).0;
         let head: f32 = shaped("and/or-", false, None)
             .iter()
             .map(Item::advance)
@@ -22063,7 +22067,7 @@ mod table_alloc_tests {
             items,
             spec: Arc::new(CellSpec::plain()),
         };
-        assert_eq!(cell_min_content_len(&cell, f32::INFINITY).0, want);
+        assert_eq!(min_content_len(&cell.items, f32::INFINITY).0, want);
     }
 
     #[test]
@@ -22094,7 +22098,7 @@ mod table_alloc_tests {
             items,
             spec: Arc::new(table::CellSpec::plain()),
         };
-        assert_eq!(cell_min_content_len(&cell, f32::INFINITY).0, want);
+        assert_eq!(min_content_len(&cell.items, f32::INFINITY).0, want);
     }
 
     #[test]
@@ -22117,7 +22121,7 @@ mod table_alloc_tests {
             items,
             spec: Arc::new(CellSpec::plain()),
         };
-        assert_eq!(cell_min_content_len(&cell, f32::INFINITY).0, want);
+        assert_eq!(min_content_len(&cell.items, f32::INFINITY).0, want);
     }
 }
 

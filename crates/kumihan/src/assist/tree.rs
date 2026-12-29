@@ -5384,6 +5384,8 @@ mod tests {
         };
         let mut book = Book::default();
         book.chapters.push(chapter);
+        // 枠の無い 1 升の表は升目を組まないので、枠を付けて表のまま組ませる。
+        book.css = "td { border: 1px solid }".to_string();
         let tree = accessibility_tree(&book, 0).expect("chapter 0");
         let ours = tree
             .nodes()

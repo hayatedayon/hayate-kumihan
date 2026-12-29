@@ -293,7 +293,8 @@ fn the_continuation_takes_the_indent_of_the_element_that_breaks_the_lines() {
     let text = format!("<p>{}<hr/>{}</p>", "あ".repeat(12), "い".repeat(12));
     // セルの行分けはセルの要素の値を使う。段落だけの `hanging` は持たないので、続きに字下げを足さない。
     let body = format!("<table><tr><td>{text}</td></tr></table>");
-    let cell = starts("p { text-indent: 2em hanging }", &body, false);
+    let css = "p { text-indent: 2em hanging } td { border: 1px solid }";
+    let cell = starts(css, &body, false);
     assert_eq!(cell[cell.len() - 2..], [0, 0], "{cell:?}");
     // flex の項目の中も、項目の値で行を分ける。
     let body = format!("<div style=\"display:flex\"><div>{text}</div></div>");

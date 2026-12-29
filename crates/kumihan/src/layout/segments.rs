@@ -158,7 +158,13 @@ pub(super) fn chapter_segments(
     let mut cell_style: Option<(Arc<ComputedStyle>, (usize, usize))> = None;
     let mut overlay_boxes = OverlayBoxes::default();
     let mut percent_memo: Vec<Option<PercentMemo>> = Vec::new();
-    for mut block in blocks {
+    // 表ごとの、塊として流すかの判定。
+    let mut flowed: std::collections::HashMap<ElemId, Option<flow_table::Flowed>> =
+        Default::default();
+    // 流すと決めた順。寄せはこの順に当てる。
+    let mut flowed_order: Vec<ElemId> = Vec::new();
+    let mut blocks = blocks.into_iter();
+    while let Some(mut block) = blocks.next() {
         if run.shared.cancelled() {
             break;
         }
@@ -167,11 +173,91 @@ pub(super) fn chapter_segments(
             break;
         }
         // 祖先から要素までの各深さのスタイル（1 回の走査で全部の深さを取る）。
-        let block_chain = elems.chain(block.elem);
-        let block_len = block_chain.len();
         // 根から末尾への行の番号と要素の参照を、ブロックごとに 1 度だけ広げる。
-        let block_rows = block_chain.ids();
-        let block_refs: Vec<&ElemRef> = block_rows.iter().map(|&id| elems.get(id)).collect();
+        let mut block_rows = elems.chain(block.elem).ids();
+        let mut block_refs: Vec<&ElemRef> = block_rows.iter().map(|&id| elems.get(id)).collect();
+        // いちばん内側の表が、塊として流す表か。
+        let flow = flow_table::innermost_table(&block_refs)
+            .filter(|_| !run.shared.paper && !book.fixed_layout)
+            .and_then(|at| {
+                let id = block_rows[at];
+                let decided = flowed.entry(id).or_insert_with(|| {
+                    if block_refs[..at]
+                        .iter()
+                        .any(|e| tag_role(&e.tag) == Some(TableRole::Cell))
+                    {
+                        return None;
+                    }
+                    let flow_table::OnlyCell { cell, fixed_width } =
+                        flow_table::only_cell(id, &block, blocks.as_slice(), elems)?;
+                    let path = elems.chain(cell).ids();
+                    let refs: Vec<&ElemRef> = path.iter().map(|&id| elems.get(id)).collect();
+                    let chain = resolve_chain(
+                        &mut style_cache,
+                        elems,
+                        css,
+                        resolve_ctx,
+                        &root_default,
+                        &path,
+                        &refs,
+                    );
+                    // 行などの `::before`・`::after` は、表の組版の扱いのままにする。
+                    let generated = (has_before || has_after)
+                        && (at..path.len() - 1).any(|i| {
+                            ["before", "after"].iter().any(|pseudo| {
+                                css.resolve_pseudo_with_parent(
+                                    &refs[..=i],
+                                    &chain[i].1,
+                                    resolve_ctx,
+                                    pseudo,
+                                )
+                                .is_some()
+                            })
+                        });
+                    let plain = !generated
+                        && flow_table::is_plain(&chain, at, vertical)
+                        && (!fixed_width
+                            || !flow_table::sized(&chain[at].1, vertical)
+                                && chain.last().is_some_and(|(_, st)| {
+                                    matches!(st.text_align, TextAlign::Start | TextAlign::Justify)
+                                }))
+                        // 幅や背景のある列は、表の組版が使う。
+                        && column_specs(&refs[..=at], &chain[at].1, css, resolve_ctx)
+                            .iter()
+                            .all(|c| {
+                                c.sizes == Default::default()
+                                    && c.edges == [None; 4]
+                                    && c.background.is_none()
+                                    && c.group.as_ref().is_none_or(|g| {
+                                        g.edges == [None; 4] && g.background.is_none()
+                                    })
+                            })
+                        && chain
+                            .last()
+                            .is_some_and(|(_, st)| st.orthogonal(vertical, resolve_ctx).is_none());
+                    plain.then(|| flow_table::Flowed {
+                        cell,
+                        rtl: at > 0 && chain[at - 1].1.direction_rtl,
+                        style: Arc::clone(&chain[at].1),
+                        from: segments.len(),
+                        to: segments.len(),
+                    })
+                });
+                if decided.is_some() && flowed_order.last() != Some(&id) {
+                    flowed_order.push(id);
+                }
+                decided.as_ref().map(|t| (id, t.cell))
+            });
+        // 流す表の行の塊は、セルの要素の塊として組む。
+        if let Some((_, cell)) = flow {
+            if tag_role(&block.tag) == Some(TableRole::Row) {
+                block.tag = "div".into();
+                block.elem = cell;
+                block_rows = elems.chain(cell).ids();
+                block_refs = block_rows.iter().map(|&id| elems.get(id)).collect();
+            }
+        }
+        let block_len = block_rows.len();
         let mut chain = resolve_chain(
             &mut style_cache,
             elems,
@@ -287,7 +373,8 @@ pub(super) fn chapter_segments(
         // セルの中の段落・見出し・一覧は、行の区間にまとめて欄の中に並べる。flex・grid・位置指定・
         // 向きの違う箱は、今の組み方のままにする。
         let cell = cell_place(&block_rows, &block_refs).filter(|_| {
-            block_style.orthogonal(vertical, resolve_ctx).is_none()
+            flow.is_none()
+                && block_style.orthogonal(vertical, resolve_ctx).is_none()
                 && chain.iter().all(|(_, st)| {
                     !matches!(st.position, Position::Absolute | Position::Fixed)
                         && !matches!(
@@ -387,6 +474,7 @@ pub(super) fn chapter_segments(
         } else if !run_shared.paper
             && block.tag == "p"
             && !in_row
+            && flow.is_none()
             && !matches!(block_style.text_align, TextAlign::Center | TextAlign::End)
         {
             block_style.font_size
@@ -774,6 +862,7 @@ pub(super) fn chapter_segments(
                 cell,
                 in_cell,
                 in_row,
+                flowed: flow.is_some(),
                 end_inset,
                 cell_align,
                 blank_at,
@@ -812,6 +901,7 @@ pub(super) fn chapter_segments(
             page_vertical,
             vertical,
             in_row,
+            flowed: flow.is_some(),
             marker_items,
             first_letter_style: &first_letter_style,
             container_tag: &container_tag,
@@ -914,6 +1004,9 @@ pub(super) fn chapter_segments(
             &mut segments,
             float_cx,
         );
+        if let Some(table) = flow.and_then(|(id, _)| flowed.get_mut(&id)?.as_mut()) {
+            table.to = segments.len();
+        }
         match cell
             .map(|c| c.row)
             .or((tag_role(&block.tag) == Some(TableRole::Row)).then_some(block.elem))
@@ -929,6 +1022,9 @@ pub(super) fn chapter_segments(
                 segments.extend(box_segment(row, true, &mut style_cache));
             }
         }
+    }
+    for table in flowed_order.iter().filter_map(|id| flowed[id].as_ref()) {
+        flow_table::narrow(&mut segments, table, vertical, line.length);
     }
     float_planner.finish(&mut segments, float_cx);
     restore_caption_box(&mut deferred_caption, stripped);
@@ -953,6 +1049,8 @@ struct BlockItems<'a, 's, 'c, 'f> {
     page_vertical: bool,
     vertical: bool,
     in_row: bool,
+    /// 塊として流す表の中。
+    flowed: bool,
     marker_items: usize,
     first_letter_style: &'a Option<ComputedStyle>,
     container_tag: &'a Option<Box<ContainerTag>>,
@@ -1007,6 +1105,7 @@ fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
         page_vertical,
         vertical,
         in_row,
+        flowed,
         marker_items,
         first_letter_style,
         container_tag,
@@ -3109,6 +3208,8 @@ fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
             Inline::Break { char_offset, .. } => items.push(Item::Break(
                 u32::try_from(*char_offset).unwrap_or(NO_BREAK_OFFSET),
             )),
+            // 流す表のセルの区切りは、描かず、行も分けない。
+            Inline::CellEnd { .. } if flowed => {}
             Inline::CellEnd { ctx, .. } => {
                 let style = resolve_cached(
                     &mut *style_cache,
@@ -3487,6 +3588,8 @@ struct FlushAt<'a> {
     cell: Option<CellPlace>,
     in_cell: bool,
     in_row: bool,
+    /// 塊として流す表の中。
+    flowed: bool,
     end_inset: f32,
     cell_align: Option<TextAlign>,
     blank_at: Option<u32>,
@@ -3549,6 +3652,7 @@ impl BlockFlush<'_> {
             cell,
             in_cell,
             in_row,
+            flowed,
             end_inset,
             cell_align,
             blank_at,
@@ -3758,6 +3862,7 @@ impl BlockFlush<'_> {
                     }
                     if !book.fixed_layout
                         && !in_row
+                        && !flowed
                         && chain.iter().zip(block_refs).any(|((_, st), elem)| {
                             !matches!(elem.tag.as_str(), "html" | "body") && scrolls(st)
                         })

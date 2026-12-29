@@ -328,6 +328,11 @@ impl ElemTable {
     }
 
     /// 行 `leaf` までの鎖。
+    /// `leaf` と、鎖の親を末尾から根へ順に並べる（確保しない）。
+    pub(crate) fn up(&self, leaf: ElemId) -> impl Iterator<Item = ElemId> + '_ {
+        std::iter::successors(Some(leaf), |id| self.rows[id.index()].parent())
+    }
+
     pub(crate) fn chain(&self, leaf: ElemId) -> ElemChain<'_> {
         ElemChain { table: self, leaf }
     }
