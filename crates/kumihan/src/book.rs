@@ -515,10 +515,12 @@ impl BookParts {
             format,
             protection,
         } = self;
-        // 本全体の順は、自分の CSS を持たない章だけが使う。
-        if chapters
-            .iter()
-            .any(|chapter| !font_orders.chapters.contains_key(&chapter.href))
+        // 本全体の順は、自分の CSS を持たない章と、章が宣言しない family の面が競うときに使う。
+        if font_orders.unlinked
+            || font_orders.declarations.competing()
+            || chapters
+                .iter()
+                .any(|chapter| !font_orders.chapters.contains_key(&chapter.href))
         {
             font_orders.book = prepare::book_font_order(
                 &css_files,

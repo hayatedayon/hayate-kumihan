@@ -251,6 +251,16 @@ fn a_chapter_without_the_declaration_takes_one_of_the_book() {
         None,
     );
     assert_eq!(found, [row(0, 'A', S), row(1, 'A', S)]);
+
+    // 本全体のシートが同じ family を 2 度宣言するときは、後に書いた方を使う。どの章も
+    // そのシートをリンクしない本でも同じ。
+    let sheet = face("Bk", "../fonts/i.ttf") + &face("Bk", "../fonts/s.ttf");
+    let found = names(&[chapter(BK, "<p>A</p>")], Some(&sheet));
+    assert_eq!(found, [row(0, 'A', S)]);
+    let linked =
+        format!("<html><head>{LINK}<style>{BK}</style></head><body><p>A</p></body></html>");
+    let found = names(&[linked, chapter(BK, "<p>A</p>")], Some(&sheet));
+    assert_eq!(found, [row(0, 'A', S), row(1, 'A', S)]);
 }
 
 #[test]

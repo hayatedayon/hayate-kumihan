@@ -2799,6 +2799,7 @@ pub(crate) fn register_book_fonts(
             }
         }
     }
+    crate::chapter_fonts::put_later_first(&mut aliases, &book.font_orders.book);
     Ok(BookAliases {
         aliases,
         broken: reads.broken,

@@ -649,7 +649,9 @@ impl PaginationCache {
     /// default, which moves the page boundaries of tables, and when the rows of a table written before
     /// or after the body they are placed around stopped being part of the range of the page they are on,
     /// when a `rowspan` began to end at its row group and to reach past 64 rows,
-    /// and when a bottom caption in a box stopped taking the space at the start of the box.
+    /// when a bottom caption in a box stopped taking the space at the start of the box,
+    /// and when a book that declares one family with several fonts began to take, where a
+    /// chapter declares none of them, the one declared later.
     pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its

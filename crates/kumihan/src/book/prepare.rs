@@ -298,6 +298,9 @@ pub(crate) fn chapter_css(
         );
     }
 
+    font_orders.unlinked = css_files.iter().any(|(href, css)| {
+        !matched.contains(href) && !unmatched.contains(href) && may_declare_fonts(css)
+    });
     // `<style>` の字体の宣言は、シートの後ろに足す。同じ指定の字体はシートが先、次に前の章。
     css_files.append(&mut style_faces.files);
 

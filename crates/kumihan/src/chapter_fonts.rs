@@ -28,7 +28,50 @@ pub(crate) struct Declarations {
     ids: HashMap<String, Declaration>,
     /// 番号ごとの family（小文字）。
     families: Vec<String>,
+    /// family ごとの宣言の指定。[`Declarations::competing`] を決めるまで控える。
+    traits: HashMap<String, Vec<Traits>>,
+    competing: bool,
 }
+
+/// 宣言が書いた、面の選び分けに使う指定。書いていない物はどれとも重なる。
+#[derive(Debug, Clone)]
+struct Traits {
+    weight: Option<(u16, u16)>,
+    italic: Option<bool>,
+    ranges: Vec<(u32, u32)>,
+}
+
+impl Traits {
+    fn of(face: &FontFace) -> Self {
+        Self {
+            weight: face.weight.map(|w| (w, face.weight_max.unwrap_or(w))),
+            italic: face.italic,
+            ranges: face.unicode_ranges.clone(),
+        }
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        let weights = match (self.weight, other.weight) {
+            (Some(a), Some(b)) => a.0 <= b.1 && b.0 <= a.1,
+            _ => true,
+        };
+        let styles = match (self.italic, other.italic) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        weights
+            && styles
+            && (self.ranges.is_empty()
+                || other.ranges.is_empty()
+                || self
+                    .ranges
+                    .iter()
+                    .any(|a| other.ranges.iter().any(|b| a.0 <= b.1 && b.0 <= a.1)))
+    }
+}
+
+/// 1 つの family で、重なりを 1 つずつ比べる宣言の数の上限。超える family は競うと数える。
+const MAX_COMPARED_DECLARATIONS: usize = 64;
 
 impl Declarations {
     fn key(href: &str, face: &FontFace) -> String {
@@ -42,7 +85,15 @@ impl Declarations {
         let next = self.families.len() as Declaration;
         let id = *self.ids.entry(Self::key(href, face)).or_insert(next);
         if id == next {
-            self.families.push(face.family.to_ascii_lowercase());
+            let family = face.family.to_ascii_lowercase();
+            if !self.competing {
+                let new = Traits::of(face);
+                let known = self.traits.entry(family.clone()).or_default();
+                self.competing = known.len() >= MAX_COMPARED_DECLARATIONS
+                    || known.iter().any(|k| k.overlaps(&new));
+                known.push(new);
+            }
+            self.families.push(family);
         }
         id
     }
@@ -50,6 +101,11 @@ impl Declarations {
     /// 番号を振った宣言なら、その番号。
     pub(crate) fn get(&self, href: &str, face: &FontFace) -> Option<Declaration> {
         self.ids.get(&Self::key(href, face)).copied()
+    }
+
+    /// 同じ family に、同じ字を取り合いうる宣言が 2 つ以上あるか。
+    pub(crate) fn competing(&self) -> bool {
+        self.competing
     }
 
     fn family(&self, id: Declaration) -> &str {
@@ -68,6 +124,8 @@ pub(crate) struct FontOrders {
     pub(crate) chapters: HashMap<String, Arc<[Declaration]>>,
     /// どの参照からも条件の合わない形でしか読まないシート。字体を登録しない。
     pub(crate) skipped: HashSet<String>,
+    /// どの章の参照にも出ないシートが `@font-face` を持つ。
+    pub(crate) unlinked: bool,
 }
 
 impl FontOrders {
@@ -308,6 +366,23 @@ pub(crate) fn import_target(statement: &str) -> Option<String> {
     })
 }
 
+/// 本の字体の一覧の、同じ family の中を、本全体の順（`book`）で後に書かれた宣言が先になるように
+/// 並べる。`book` に無い面は、後ろに元の順で残る。family の順は変えない。
+pub(crate) fn put_later_first(aliases: &mut [FontAlias], book: &[Declaration]) {
+    if book.is_empty() {
+        return;
+    }
+    let at: HashMap<Declaration, usize> = book.iter().copied().zip(0..).collect();
+    let mut first: HashMap<String, usize> = HashMap::new();
+    for (index, alias) in aliases.iter().enumerate() {
+        first.entry(alias.family.clone()).or_insert(index);
+    }
+    aliases.sort_by_cached_key(|alias| {
+        let last = alias.declared.iter().filter_map(|id| at.get(id)).max();
+        (first[&alias.family], std::cmp::Reverse(last.copied()))
+    });
+}
+
 /// 章を組むときの字体の一覧。
 ///
 /// 章の CSS が宣言する family は、その章の宣言の面だけを持ち、後に書かれた宣言を先にする。章が
@@ -368,26 +443,43 @@ pub(crate) fn chapter_aliases<'a>(
     Cow::Owned(table)
 }
 
-/// 同じ family、傾きで太さの重なる、違う字体の候補があるか。
+/// 同じ字を取り合う候補（同じ family と傾きで、太さと範囲が重なる、違う字体）があるか。
 fn contested(aliases: &[FontAlias]) -> bool {
-    let mut sorted: Vec<&FontAlias> = aliases.iter().collect();
-    sorted.sort_by_key(|a| (a.family.as_str(), a.italic, a.weight));
-    // 同じ family と傾きの並びで、ここまでの太さの上の端が最も高い物と比べる。
-    let mut widest: Option<&FontAlias> = None;
-    for alias in sorted {
-        match widest {
-            Some(w) if w.family == alias.family && w.italic == alias.italic => {
-                if alias.weight <= w.weight_max
-                    && (alias.actual != w.actual || alias.unicode_ranges != w.unicode_ranges)
-                {
-                    return true;
-                }
-                if alias.weight_max > w.weight_max {
-                    widest = Some(alias);
-                }
-            }
-            _ => widest = Some(alias),
+    // 範囲 1 つごとに分けて、始まりの順に見る。範囲の無い面はすべての字を持つ。
+    let mut parts: Vec<(&str, bool, u32, u32, &FontAlias)> = aliases
+        .iter()
+        .flat_map(|alias| {
+            let ranges: &[(u32, u32)] = match alias.unicode_ranges.as_slice() {
+                [] => &[(0, u32::MAX)],
+                ranges => ranges,
+            };
+            ranges
+                .iter()
+                .map(move |&(lo, hi)| (alias.family.as_str(), alias.italic, lo, hi, alias))
+        })
+        .collect();
+    parts.sort_by_key(|&(family, italic, lo, ..)| (family, italic, lo));
+    // 同じ family と傾きで、今の範囲にまだ届いている前の範囲。
+    let mut open: Vec<(u32, &FontAlias)> = Vec::new();
+    let mut group = None;
+    for (family, italic, lo, hi, alias) in parts {
+        if group != Some((family, italic)) {
+            group = Some((family, italic));
+            open.clear();
         }
+        open.retain(|&(end, _)| end >= lo);
+        // 比べる相手が多すぎる並びは、競うと数える。章ごとの一覧を作るだけで、結果は変わらない。
+        if open.len() > MAX_COMPARED_DECLARATIONS
+            || open.iter().any(|&(_, other)| {
+                other.weight <= alias.weight_max
+                    && alias.weight <= other.weight_max
+                    && (other.actual != alias.actual
+                        || other.unicode_ranges != alias.unicode_ranges)
+            })
+        {
+            return true;
+        }
+        open.push((hi, alias));
     }
     false
 }
@@ -423,6 +515,31 @@ mod tests {
             alias("a", 100, 900, "v"),
             alias("a", 200, 200, "v"),
             alias("a", 500, 500, "m"),
+        ]));
+    }
+
+    #[test]
+    fn faces_with_separate_ranges_do_not_compete() {
+        let part = |actual: &str, ranges: &[(u32, u32)]| FontAlias {
+            unicode_ranges: ranges.to_vec(),
+            ..alias("a", 400, 400, actual)
+        };
+        assert!(!contested(&[
+            part("x", &[(0x41, 0x5A), (0x3000, 0x30FF)]),
+            part("y", &[(0x61, 0x7A)]),
+            part("z", &[(0x4E00, 0x9FFF)]),
+        ]));
+        assert!(contested(&[
+            part("x", &[(0x41, 0x5A), (0x3000, 0x30FF)]),
+            part("y", &[(0x61, 0x7A)]),
+            part("z", &[(0x30FF, 0x4E00)]),
+        ]));
+        // 範囲の無い面は、どの字にも重なる。
+        assert!(contested(&[part("x", &[]), part("y", &[(0x61, 0x7A)])]));
+        // 同じ字体を違う範囲で宣言しても、重ならなければ競わない。
+        assert!(!contested(&[
+            part("x", &[(0x41, 0x5A)]),
+            part("x", &[(0x61, 0x7A)]),
         ]));
     }
 
