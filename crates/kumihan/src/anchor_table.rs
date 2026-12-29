@@ -20,6 +20,8 @@ pub(crate) struct Notes {
     pub(crate) textless: HashSet<(usize, String)>,
     /// 読めず、注の無い章として扱った章。
     pub(crate) unread: Vec<crate::search::UnreadChapter>,
+    /// 上限で一覧に入れなかった注がある。
+    pub(crate) truncated: bool,
 }
 
 /// `id` の表に使ってよいバイト数（見積もり）。超えれば、長く使っていない章の表から捨てる。
@@ -80,9 +82,9 @@ impl Memo {
     }
 }
 
-/// 覚えてよい失敗。中身が壊れていると分かった物だけ。取り消し、上限、読み直せる失敗は覚えない。
-fn is_broken(error: &crate::Error) -> bool {
-    matches!(error.kind(), ErrorKind::Corrupt | ErrorKind::Panicked)
+/// 覚えてよい失敗。読み直しても変わらない物。取り消しと、読み直せる失敗は覚えない。
+fn is_lasting(error: &crate::Error) -> bool {
+    !matches!(error.kind(), ErrorKind::Io | ErrorKind::Cancelled)
 }
 
 #[derive(Debug, Default)]
@@ -123,7 +125,7 @@ impl AnchorTable {
 
     /// 章の `id` の表。無ければ `read` で本文を読んで解析し、残す。
     ///
-    /// 壊れていると分かった章は誤りごと覚え、読み直さない。ほかの失敗は残さず、次の呼び出しが
+    /// 読めないと分かった章は誤りごと覚え、読み直さない。ほかの失敗は残さず、次の呼び出しが
     /// 読み直す。
     pub(crate) fn anchors<'b>(
         &self,
@@ -143,16 +145,16 @@ impl AnchorTable {
             Ok(Arc::new(crate::html::parse_chapter_anchors(xhtml, href)))
         })
         .map_err(|error| error.in_chapter(chapter_index));
-        if found.as_ref().is_err_and(|error| !is_broken(error)) {
+        if found.as_ref().is_err_and(|error| !is_lasting(error)) {
             return found;
         }
         lock(&self.anchors).insert(chapter_index, found.clone(), ANCHOR_BYTES);
         found
     }
 
-    /// 章を解析した側が、分かった `id` の表を残す。壊れた章は誤りを残す。
+    /// 章を解析した側が、分かった `id` の表を残す。読めない章は誤りを残す。
     pub(crate) fn keep(&self, chapter_index: usize, found: Result<Anchors>) {
-        if found.as_ref().is_err_and(|error| !is_broken(error)) {
+        if found.as_ref().is_err_and(|error| !is_lasting(error)) {
             return;
         }
         lock(&self.anchors).insert(chapter_index, found, ANCHOR_BYTES);
@@ -170,10 +172,7 @@ impl AnchorTable {
             return known;
         }
         let made = crate::book::guard(|| make().map(Arc::new));
-        if made
-            .as_ref()
-            .is_err_and(|error| matches!(error.kind(), ErrorKind::Io | ErrorKind::Cancelled))
-        {
+        if made.as_ref().is_err_and(|error| !is_lasting(error)) {
             return made;
         }
         lock(&self.notes).get_or_insert(made).clone()

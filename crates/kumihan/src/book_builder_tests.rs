@@ -1396,8 +1396,9 @@ fn a_broken_chapter_leaves_the_notes_of_the_other_chapters() {
     let book = linked_notes("fault-note-broken.xhtml");
     let targets = links_of(&book, 1);
     let _broken = arm("fault-note-broken.xhtml", Part::Xhtml, ErrorKind::Corrupt);
-    let unread = book.prepare_links(&CancelToken::new()).unwrap();
-    let unread: Vec<_> = unread.iter().map(|u| u.chapter_index).collect();
+    let ready = book.prepare_links(&CancelToken::new()).unwrap();
+    assert!(!ready.truncated);
+    let unread: Vec<_> = ready.unread.iter().map(|u| u.chapter_index).collect();
     assert_eq!(unread, [2]);
     assert!(matches!(
         book.link_action(&targets[2]),
@@ -1426,10 +1427,18 @@ fn preparing_the_links_can_be_stopped_and_spares_the_later_calls_the_reading() {
     let error = book.prepare_links(&CancelToken::new()).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Io);
     drop(armed);
-    assert!(book.prepare_links(&CancelToken::new()).unwrap().is_empty());
+    assert!(book
+        .prepare_links(&CancelToken::new())
+        .unwrap()
+        .unread
+        .is_empty());
     // 一覧を覚えた後は、ほかの章を読まない。
     let _armed = arm("fault-note-prepare.xhtml", Part::Xhtml, ErrorKind::Io);
-    assert!(book.prepare_links(&CancelToken::new()).unwrap().is_empty());
+    assert!(book
+        .prepare_links(&CancelToken::new())
+        .unwrap()
+        .unread
+        .is_empty());
     assert!(matches!(
         book.link_action(&targets[2]),
         Ok(LinkAction::Note(_))
@@ -1439,7 +1448,8 @@ fn preparing_the_links_can_be_stopped_and_spares_the_later_calls_the_reading() {
 #[test]
 fn the_kept_list_of_notes_gives_the_same_notes() {
     let fresh = crate::notes::footnotes(&linked_notes("fault-note-kept.xhtml")).unwrap();
-    assert!(fresh.len() > 1 && fresh.iter().all(|note| !note.text.is_empty()));
+    assert!(!fresh.truncated);
+    assert!(fresh.notes.len() > 1 && fresh.notes.iter().all(|note| !note.text.is_empty()));
     let book = linked_notes("fault-note-kept.xhtml");
     book.prepare_links(&CancelToken::new()).unwrap();
     assert_eq!(crate::notes::footnotes(&book).unwrap(), fresh);
@@ -1535,4 +1545,32 @@ fn a_page_of_no_book_tells_where_its_links_lead() {
         panic!("{found:?}");
     };
     assert!(to > 0);
+}
+
+/// 注が一覧の上限を超える本は、打ち切ったことを返す。
+#[test]
+fn a_list_of_notes_cut_at_the_limit_says_so() {
+    let typed = |count: usize| {
+        let asides: String = (0..count)
+            .map(|i| format!("<aside epub:type=\"footnote\" id=\"n{i}\"><p>注</p></aside>"))
+            .collect();
+        format!("<html xmlns:epub=\"http://www.idpf.org/2007/ops\"><body>{asides}</body></html>")
+    };
+    for (counts, truncated) in [
+        (&[10_000][..], false),
+        (&[10_001], true),
+        (&[10_000, 1], true),
+    ] {
+        let mut builder = BookBuilder::new().title("題");
+        for (i, &count) in counts.iter().enumerate() {
+            builder = builder.chapter_html(format!("c{i}.xhtml"), typed(count));
+        }
+        let book = builder.build().unwrap();
+        let fresh = crate::notes::footnotes(&book).unwrap();
+        assert_eq!((fresh.notes.len(), fresh.truncated), (10_000, truncated));
+        // 覚えた一覧も同じことを返す。
+        assert_eq!(crate::notes::footnotes(&book).unwrap(), fresh);
+        let ready = book.prepare_links(&CancelToken::new()).unwrap();
+        assert_eq!(ready.truncated, truncated);
+    }
 }

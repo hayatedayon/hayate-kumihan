@@ -1801,18 +1801,19 @@ impl Book {
     /// looked at between chapters. Once the list is kept, this returns without
     /// reading anything.
     ///
-    /// Returns the chapters that could not be read, in reading order. They
-    /// count as chapters without notes.
+    /// The result tells which chapters could not be read and whether the list
+    /// of notes is cut short.
     ///
     /// # Errors
     ///
     /// [`ErrorKind::Cancelled`] once `cancel` is cancelled, and when reading a
     /// chapter fails in a way that may succeed if tried again
-    /// ([`ErrorKind::Io`]). Nothing is kept then.
+    /// ([`ErrorKind::Io`]). Nothing is kept then. A failure to make the list
+    /// that would happen again is kept, and later calls return it.
     pub fn prepare_links(
         &self,
         cancel: &crate::CancelToken,
-    ) -> crate::Result<Vec<crate::search::UnreadChapter>> {
+    ) -> crate::Result<crate::notes::PreparedLinks> {
         crate::notes::prepare_links(self, cancel)
     }
 

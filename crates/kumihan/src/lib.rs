@@ -751,7 +751,7 @@ pub use location::{
     CharOffset, TextRange, VALUE_FORMAT,
 };
 pub use media_overlay::OverlayPosition;
-pub use notes::{Footnote, NoteKind};
+pub use notes::{Footnote, FootnoteList, NoteKind, PreparedLinks};
 pub use pagination::Pagination;
 pub use search::{
     HitVisibility, SearchHit, SearchOptions, SearchResults, SearchSummary, UnreadChapter,

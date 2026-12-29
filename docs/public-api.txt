@@ -163,7 +163,7 @@ Book | struct | {  ..private }
     .page_progression:fn(self: &Self) -> PageProgressionDirection
     .position_for_href:fn(self: &Self, href: &str, fragment: Option<&str>) -> Result<Option<AnchoredPosition>>
     .toc_position:fn(self: &Self, entry: &TocEntry) -> Result<Option<AnchoredPosition>>
-    .prepare_links:fn(self: &Self, cancel: &CancelToken) -> Result<Vec<UnreadChapter>>
+    .prepare_links:fn(self: &Self, cancel: &CancelToken) -> Result<PreparedLinks>
     .link_position:fn(self: &Self, target: &LinkTarget) -> Result<Option<AnchoredPosition>>
     .link_action:fn<>(self: &Self, target: &'a LinkTarget) -> Result<LinkAction<'a>>
     .toc:fn(self: &Self) -> &[TocEntry]
@@ -552,6 +552,9 @@ Fonts | struct | {  ..private }
     .font_data:fn(self: &Self, id: FontId) -> Option<FontData>
 Footnote | struct [non_exhaustive] | { kind: NoteKind, id: Option<String>, range: ChapterRange, text: String, truncated: bool }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+FootnoteList | struct [non_exhaustive] | { notes: Vec<Footnote>, truncated: bool }
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 Format | enum [non_exhaustive] | { Epub, Aozora, Html, Markdown, Fb2, Mobi, Kfx, Pdb, Pdf, Cbz, Cb7, Cbt, Mhtml, Warc, Webpub, Fbz, Rst, Org, AsciiDoc, Tex, Rtf, Docx, Odt, Xps, Zip }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
@@ -982,6 +985,9 @@ Point | struct | { x: f32, y: f32 }
 PorterDuff | enum [non_exhaustive] | { Clear, Src, Dest, DestOver, SrcIn, DestIn, SrcOut, DestOut, SrcAtop, DestAtop, Xor, Plus }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+PreparedLinks | struct [non_exhaustive] | { unread: Vec<UnreadChapter>, truncated: bool }
+    traits: Clone, Debug, Default
+    auto: Send, Sync, Unpin
 Progress | struct [non_exhaustive] | { done: usize, total: usize, chapter_index: usize }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1287,7 +1293,7 @@ book::Book | struct | {  ..private }
     .page_progression:fn(self: &Self) -> PageProgressionDirection
     .position_for_href:fn(self: &Self, href: &str, fragment: Option<&str>) -> Result<Option<AnchoredPosition>>
     .toc_position:fn(self: &Self, entry: &TocEntry) -> Result<Option<AnchoredPosition>>
-    .prepare_links:fn(self: &Self, cancel: &CancelToken) -> Result<Vec<UnreadChapter>>
+    .prepare_links:fn(self: &Self, cancel: &CancelToken) -> Result<PreparedLinks>
     .link_position:fn(self: &Self, target: &LinkTarget) -> Result<Option<AnchoredPosition>>
     .link_action:fn<>(self: &Self, target: &'a LinkTarget) -> Result<LinkAction<'a>>
     .toc:fn(self: &Self) -> &[TocEntry]
@@ -1984,14 +1990,20 @@ notes | mod |
 notes::Footnote | struct [non_exhaustive] | { kind: NoteKind, id: Option<String>, range: ChapterRange, text: String, truncated: bool }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+notes::FootnoteList | struct [non_exhaustive] | { notes: Vec<Footnote>, truncated: bool }
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 notes::NoteKind | enum [non_exhaustive] | { Footnote, Endnote, Rearnote, Aside }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 notes::NoteReference | struct [non_exhaustive] | { range: ChapterRange, target: Option<BookPosition>, label: String, href: Arc<str>, note: Option<Footnote> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+notes::PreparedLinks | struct [non_exhaustive] | { unread: Vec<UnreadChapter>, truncated: bool }
+    traits: Clone, Debug, Default
+    auto: Send, Sync, Unpin
 notes::footnote_for_href | function | fn(book: &Book, href: &str) -> Result<Option<Footnote>>
-notes::footnotes | function | fn(book: &Book) -> Result<Vec<Footnote>>
+notes::footnotes | function | fn(book: &Book) -> Result<FootnoteList>
 notes::note_references | function | fn(book: &Book) -> Result<Vec<NoteReference>>
 open | function | fn<impl AsRef<Path>>(path: impl AsRef) -> Result<Book>
 open_bytes | function | fn(bytes: &[u8], format: Format) -> Result<Book>
