@@ -51,40 +51,92 @@ pub enum Item<'a> {
 /// A filled rectangle of a page, as [`Item::Rect`] gives it: it reads the
 /// rectangle and cannot change it (see
 /// [`Page::for_each_item_mut`](crate::Page::for_each_item_mut) for that).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct RectView<'a> {
-    pub(super) rect: &'a RectPlacement,
+    // 詰めたページは矩形と書式を別に持つので、欄を写して持つ。
+    rect: Rect,
+    color: Color,
+    corner_radii: [f32; 4],
+    effects: &'a Option<Arc<DisplayEffects>>,
+    z_index: i32,
+    mark: RectMark,
+}
+
+// 項目の矩形と同じ書き方にする。
+impl std::fmt::Debug for RectView<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RectView")
+            .field("rect", &self.placement())
+            .finish()
+    }
 }
 
 impl<'a> RectView<'a> {
     pub(crate) fn new(rect: &'a RectPlacement) -> Self {
-        Self { rect }
+        Self::from_parts(
+            rect.rect,
+            rect.color,
+            rect.corner_radii,
+            &rect.effects,
+            rect.z_index,
+            rect.mark,
+        )
+    }
+
+    pub(super) fn from_parts(
+        rect: Rect,
+        color: Color,
+        corner_radii: [f32; 4],
+        effects: &'a Option<Arc<DisplayEffects>>,
+        z_index: i32,
+        mark: RectMark,
+    ) -> Self {
+        Self {
+            rect,
+            color,
+            corner_radii,
+            effects,
+            z_index,
+            mark,
+        }
+    }
+
+    // 持っている値のままの項目。
+    fn placement(&self) -> RectPlacement {
+        RectPlacement {
+            rect: self.rect,
+            color: self.color,
+            corner_radii: self.corner_radii,
+            effects: self.effects.clone(),
+            z_index: self.z_index,
+            mark: self.mark,
+        }
     }
 
     /// The rectangle on the page.
     pub fn rect(&self) -> Rect {
-        self.rect.rect()
+        self.rect
     }
 
     /// The fill color, RGBA 0..=255 per channel.
     pub fn color(&self) -> Color {
-        self.rect.color()
+        self.color
     }
 
     /// Radius of each corner in page units, as
     /// [`RectPlacement::corner_radii`] describes it.
     pub fn corner_radii(&self) -> [f32; 4] {
-        self.rect.corner_radii()
+        self.corner_radii
     }
 
     /// The decorations of the rectangle (an empty set when it has none).
     pub fn effects(&self) -> &'a DisplayEffects {
-        self.rect.effects()
+        self.effects.as_deref().unwrap_or(&NO_EFFECTS)
     }
 
     /// What drawing the rectangle can change, as [`Item::paint_bounds`].
     pub fn paint_bounds(&self) -> Rect {
-        self.rect.paint_bounds()
+        paint_bounds_of(self.rect, None, self.effects())
     }
 
     /// A rectangle of its own with the same place, color, corners and
@@ -93,7 +145,7 @@ impl<'a> RectView<'a> {
     /// made with [`RectPlacement::new`]: a copy of a highlight is not one, and
     /// [`Page::clear_highlights`](crate::Page::clear_highlights) leaves it.
     pub fn to_placement(&self) -> RectPlacement {
-        let mut rect = self.rect.clone();
+        let mut rect = self.placement();
         rect.z_index = 0;
         rect.mark = RectMark::Plain;
         rect
