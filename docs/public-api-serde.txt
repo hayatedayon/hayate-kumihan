@@ -1,0 +1,130 @@
+# hayate-kumihan
+A11yDirection | Serialize
+A11yMediaSource | Serialize
+A11yNode | Serialize
+A11yNodeId | Serialize
+A11yRole | Serialize
+AccessibilityMetadata | Deserialize, Serialize
+AnchorMatch | Serialize
+AnchoredPosition | Serialize
+BookFingerprint | Deserialize, Serialize
+BookInfo | Deserialize, Serialize
+BookLink | Serialize
+BookNavigation | Deserialize, Serialize
+BookPosition | Deserialize, Serialize
+BookRange | Deserialize, Serialize
+BookStats | Serialize
+BookWarning | Deserialize, Serialize
+BookWarningKind | Deserialize, Serialize
+ChapterImage | Serialize
+ChapterInfo | Deserialize, Serialize
+ChapterRange | Deserialize, Serialize
+ChapterRanges | Serialize
+ChapterStats | Serialize
+CharOffset | Deserialize, Serialize
+Color | Deserialize, Serialize
+ColorScheme | Deserialize, Serialize
+Cover | Deserialize, Serialize
+Creator | Deserialize, Serialize
+DictionaryContext | Serialize
+DictionaryLookup | Serialize
+ErrorKind | Serialize
+FixedLayoutImage | Serialize
+FixedLayoutPage | Serialize
+Footnote | Serialize
+FootnoteList | Serialize
+Format | Deserialize, Serialize
+GenericFamily | Deserialize, Serialize
+GuideEntry | Deserialize, Serialize
+Highlight | Deserialize, Serialize
+HitContext | Serialize
+HitVisibility | Serialize
+Hyphenation | Deserialize, Serialize
+ImageInfo | Serialize
+ImageSource | Serialize
+LayoutSettings | Deserialize, Serialize
+LayoutWarning | Serialize
+LayoutWarningKind | Serialize
+Limit | Deserialize, Serialize
+LinePitchMode | Deserialize, Serialize
+LinkKind | Serialize
+Metadata | Deserialize, Serialize
+NonLinear | Deserialize, Serialize
+NoteKind | Serialize
+NoteReference | Serialize
+NoteReferenceList | Serialize
+OverlayPosition | Serialize
+PageLabel | Serialize
+PageLabelSource | Serialize
+PagePlacement | Serialize
+PageProgress | Serialize
+PageProgressionDirection | Deserialize, Serialize
+PageSide | Deserialize, Serialize
+PageSpreadSide | Serialize
+Protection | Deserialize, Serialize
+PublicationRendition | Deserialize, Serialize
+ReadingProgress | Serialize
+Rect | Deserialize, Serialize
+RubyReading | Serialize
+SearchHit | Serialize
+SearchOptions | Deserialize, Serialize
+SpeechSegment | Serialize
+SpeechSegments | Serialize
+Ssml | Serialize
+SsmlMark | Serialize
+TextRange | Deserialize, Serialize
+TocEntry | Deserialize, Serialize
+UnreadChapter | Serialize
+WritingMode | Deserialize, Serialize
+assist::A11yDirection | Serialize
+assist::A11yMediaSource | Serialize
+assist::A11yNode | Serialize
+assist::A11yNodeId | Serialize
+assist::A11yRole | Serialize
+assist::DictionaryLookup | Serialize
+assist::HitContext | Serialize
+assist::RubyReading | Serialize
+book::AccessibilityMetadata | Deserialize, Serialize
+book::BookWarning | Deserialize, Serialize
+book::BookWarningKind | Deserialize, Serialize
+book::Cover | Deserialize, Serialize
+book::Creator | Deserialize, Serialize
+book::FixedLayoutImage | Serialize
+book::FixedLayoutPage | Serialize
+book::GuideEntry | Deserialize, Serialize
+book::ImageInfo | Serialize
+book::Metadata | Deserialize, Serialize
+book::NonLinear | Deserialize, Serialize
+book::PageProgressionDirection | Deserialize, Serialize
+book::PageSpreadSide | Serialize
+book::PublicationRendition | Deserialize, Serialize
+book::TocEntry | Deserialize, Serialize
+contents::BookLink | Serialize
+contents::BookStats | Serialize
+contents::ChapterImage | Serialize
+contents::ChapterStats | Serialize
+contents::ImageSource | Serialize
+contents::LinkKind | Serialize
+display::Rect | Deserialize, Serialize
+formats::Format | Deserialize, Serialize
+media_overlay::OverlayPosition | Serialize
+notes::Footnote | Serialize
+notes::FootnoteList | Serialize
+notes::NoteKind | Serialize
+notes::NoteReference | Serialize
+notes::NoteReferenceList | Serialize
+reading::DictionaryContext | Serialize
+reading::PageLabel | Serialize
+reading::PageLabelSource | Serialize
+reading::PagePlacement | Serialize
+reading::PageProgress | Serialize
+reading::ReadingProgress | Serialize
+reading::Spread | Serialize
+search::HitVisibility | Serialize
+search::SearchHit | Serialize
+search::SearchOptions | Deserialize, Serialize
+search::UnreadChapter | Serialize
+speech::SpeechSegment | Serialize
+speech::SpeechSegments | Serialize
+speech::Ssml | Serialize
+speech::SsmlMark | Serialize

@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """rustdoc の JSON から、公開 API の一覧を標準出力へ出す（`tools/public-api.sh` が呼ぶ）。
 
-使い方: python3 -I tools/public_api.py <rustdoc の JSON>
+使い方: python3 -I tools/public_api.py <rustdoc の JSON> [--serde]
 一覧は 1 行が 1 項目で、`パス | 種類 | 形` の順に並べ、パスで整列する。
 型には、`Send`・`Sync`・`Unpin` を持つかも出す（持たないものは `!` を付ける）。
 再エクスポートで届く項目も、公開されるパスで 1 回ずつ出す。
 
 根から出した項目の欄・バリアント・メソッドの引数と戻りに出てくるこのクレートの型が、根から出ていなければ、
 一覧を出した後で名前を挙げて失敗する。
+
+`--serde` は、`Serialize`・`Deserialize` を実装する型の名前と実装だけを出す（`serde` の機能を入れて作った
+JSON を渡す）。
 """
 import json,sys
 d=json.load(open(sys.argv[1]))
@@ -212,6 +215,15 @@ def check_root():
         print(f"{path}: {name} の形に出てくるが、根から出していない",file=sys.stderr)
     return not missing
 walk(d['root'],'')
+def serde_traits(info):
+    """型の形に添えた実装の行から、serde の物を返す。"""
+    for line in info.split('\n'):
+        if line.startswith('    traits: '):
+            return [t for t in line[len('    traits: '):].split(', ') if t in ('Deserialize','Serialize')]
+    return []
 for p,k,i,r in sorted(out):
-    print(f"{p} | {k} | {i}")
+    if '--serde' not in sys.argv[2:]:
+        print(f"{p} | {k} | {i}")
+    elif serde_traits(i):
+        print(f"{p} | {', '.join(serde_traits(i))}")
 if not check_root(): sys.exit(1)
