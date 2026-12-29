@@ -3536,6 +3536,7 @@ fn parse_pdf_book_unguarded(
             semantic_types: Vec::new(),
             continued: false,
             itemref_id: None,
+            marks: Default::default(),
         });
     }
 

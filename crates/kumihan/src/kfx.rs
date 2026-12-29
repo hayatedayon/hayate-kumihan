@@ -3207,6 +3207,7 @@ fn build_book(
             semantic_types: Vec::new(),
             continued: false,
             itemref_id: None,
+            marks: Default::default(),
         });
     }
     // The cover: the resource the metadata names. Without one,

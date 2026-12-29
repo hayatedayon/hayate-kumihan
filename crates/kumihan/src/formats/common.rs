@@ -49,6 +49,7 @@ pub(crate) fn chapter(href: &str, xhtml: String, spine_index: usize) -> ChapterP
         semantic_types: Vec::new(),
         continued: false,
         itemref_id: None,
+        marks: Default::default(),
     }
 }
 

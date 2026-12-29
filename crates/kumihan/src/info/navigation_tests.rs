@@ -168,7 +168,7 @@ mod epub {
 
     const GUIDE: &str = r#"<guide><reference type="text" title="本文" href="c1.xhtml#a"/><reference type="toc" title="目次" href="nav.xhtml"/></guide>"#;
 
-    /// spine に章が 3 つ（2 つめは本流の外）と画像 1 つと欠けた文書 1 つがある本。
+    /// spine に文書の章が 3 つ（2 つめは本流の外）と画像 1 つ（これも章になる）と欠けた文書 1 つがある本。
     /// package document は引数のもの。
     fn epub_of(opf: &str, extra: &[(&str, &[u8])]) -> Vec<u8> {
         let image = png();
@@ -202,13 +202,13 @@ mod epub {
         let navigation = info.navigation().unwrap();
         assert_eq!(navigation.toc()[0].label, "一");
         assert_eq!(navigation.toc()[1].level, 1);
-        assert_eq!(navigation.toc()[2].chapter_index, Some(1));
+        assert_eq!(navigation.toc()[2].chapter_index, Some(2));
         let spine: Vec<_> = navigation
             .chapters()
             .iter()
             .map(|c| (c.spine_index(), c.linear()))
             .collect();
-        assert_eq!(spine, [(0, true), (3, false), (4, true)]);
+        assert_eq!(spine, [(0, true), (1, true), (3, false), (4, true)]);
         assert_eq!(navigation.landmarks().len(), 3);
         assert_eq!(navigation.page_list().len(), 2);
         assert_eq!(navigation.guide().len(), 2);

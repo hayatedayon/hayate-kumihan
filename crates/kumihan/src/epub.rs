@@ -5,7 +5,7 @@
 //! lives in [`crate::css`]; this module only extracts raw material.
 
 use crate::book::prepare::{self, scan_epub_types, SheetRead};
-use crate::book::{resolve_toc, BookParts, ChapterPart};
+use crate::book::{resolve_toc, BookParts, ChapterMarks, ChapterPart, PICTURE_CHAPTERS_SINCE};
 use crate::data_url::sha1;
 use std::collections::HashMap;
 use std::io::{Read, Seek};
@@ -544,7 +544,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
     for (idref, ..) in &spine {
         if manifest.contains_key(idref) {
             let item = effective_item(&manifest, &manifest[idref]);
-            if !is_chapter_media(&item.media) {
+            if !is_chapter_media(&item.media) && !is_picture_media(&item.media) {
                 let href = resolve(&opf_path, &item.href);
                 warnings.push(BookWarningKind::ResourceUnsupported, Some(&href));
             }
@@ -564,7 +564,14 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         if chapters.len() >= options.chapter_limit() {
             return Err(Error::limit_exceeded("chapter count"));
         }
-        let read = read_entry(&mut zip, &entry.href);
+        let read = if !entry.picture {
+            read_entry(&mut zip, &entry.href)
+        } else if zip.index_for_name(&entry.href).is_some() {
+            // 絵の中身は上で画像として読んである。
+            Ok(picture_xhtml(&entry.href))
+        } else {
+            Err(Error::missing("spine image"))
+        };
         if read.is_err() {
             let kind = match unread_kind(&mut zip, &entry.href, MAX_ENTRY_BYTES) {
                 BookWarningKind::ResourceMissing => BookWarningKind::ChapterMissing,
@@ -578,7 +585,17 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
                 return Err(Error::limit_exceeded("total chapter size"));
             }
             let semantic_types = scan_epub_types(&xhtml);
+            let marks = ChapterMarks {
+                svg_text: entry.svg,
+                picture: entry.picture,
+                added_in: if entry.picture {
+                    PICTURE_CHAPTERS_SINCE
+                } else {
+                    0
+                },
+            };
             chapters.push(ChapterPart {
+                marks,
                 href: entry.href,
                 xhtml: xhtml.into(),
                 semantic_types,
@@ -718,6 +735,12 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
     } else {
         Vec::new()
     };
+
+    for page in &fixed_layout_pages {
+        if let Some(chapter) = page.chapter_index.and_then(|i| chapters.get_mut(i)) {
+            chapter.marks.svg_text |= !page.reflowable && !chapter.marks.picture;
+        }
+    }
 
     fill_identifier(&mut zip, &mut metadata);
     let protection = protection_of(
@@ -2017,9 +2040,13 @@ mod metadata_tests {
 </package>"#;
         let path = epub_with_opf("ghost-itemref.epub", opf);
         let book = crate::open(&path).expect("opens");
-        assert_eq!(book.chapters.len(), 1);
-        assert_eq!(book.chapters[0].spine_index, 1);
-        assert_eq!(book.chapters[0].idref.as_deref(), Some("c"));
+        // 絵の項目は字の無い章になる。
+        let chapters: Vec<_> = book
+            .chapters
+            .iter()
+            .map(|c| (c.spine_index, c.idref.as_deref()))
+            .collect();
+        assert_eq!(chapters, [(0, Some("cov")), (1, Some("c"))]);
         let _ = std::fs::remove_file(path);
     }
 
@@ -2229,10 +2256,10 @@ mod metadata_tests {
         assert_eq!(image.media_type, "image/png");
         assert_eq!((image.width, image.height), (Some(800), Some(1200)));
         assert!(book.images.contains_key(&image.href));
-        // Image-only spine item: no chapter, size from viewport
-        // fallback, image dimensions from the PNG header.
+        // Image-only spine item: a chapter without text, size from
+        // viewport fallback, image dimensions from the PNG header.
         let second = &book.fixed_layout_pages[1];
-        assert_eq!(second.chapter_index, None);
+        assert_eq!(second.chapter_index, Some(1));
         assert_eq!(second.page_spread, Some(PageSpreadSide::Left));
         assert_eq!((second.width, second.height), (Some(1200), Some(1600)));
         let image2 = second.image.as_ref().expect("image page");

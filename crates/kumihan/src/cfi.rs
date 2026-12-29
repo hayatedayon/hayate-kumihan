@@ -101,6 +101,8 @@ struct ChapterPaths {
     /// The two steps that name this chapter, in front of the `!`.
     head: [Component; 2],
     map: Arc<ChapterMap>,
+    /// 絵を置くだけの、ライブラリが作った章。
+    picture: bool,
 }
 
 impl std::fmt::Debug for ChapterCfi<'_> {
@@ -284,6 +286,7 @@ impl ChapterPaths {
             chapter_index,
             head,
             map,
+            picture: book.chapters[chapter_index].marks.picture,
         }))
     }
 
@@ -294,6 +297,10 @@ impl ChapterPaths {
     }
 
     fn cfi_for_range_with_text(&self, range: TextRange, context_chars: usize) -> Option<String> {
+        if self.picture {
+            // 両端が同じ点なので、範囲の形にしない。
+            return self.cfi_with_text(CharOffset::new(0), context_chars);
+        }
         let (mut start, mut end) = self.ends(range.start().get(), range.end().get())?;
         self.assert_text(&mut start, range.start().get(), context_chars);
         self.assert_text(&mut end, range.end().get(), context_chars);
@@ -336,6 +343,10 @@ impl ChapterPaths {
     }
 
     fn point_at(&self, offset: usize, starts_range: bool) -> Option<Vec<Component>> {
+        // 作った章の文書は本に無いので、中への道は書かない。ほかの読み手が解けるのは spine の段まで。
+        if self.picture {
+            return Some(self.head.to_vec());
+        }
         let formula = starts_range
             .then(|| self.map.formula_around(offset))
             .flatten();

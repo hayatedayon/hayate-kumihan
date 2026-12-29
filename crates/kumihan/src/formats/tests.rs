@@ -356,6 +356,31 @@ fn fbz_book() {
 
 #[cfg(feature = "web")]
 #[test]
+fn a_picture_in_the_webpub_reading_order_is_a_chapter_without_text() {
+    let dir = TestDir::new("webpub-picture");
+    let manifest = br#"{"metadata":{"title":"w"},"readingOrder":[{"href":"a.xhtml","type":"application/xhtml+xml"},{"href":"img/1.png","type":"image/png"},{"href":"2.jpg"}]}"#;
+    let webpub = dir.join("book.webpub");
+    write_zip(
+        &webpub,
+        &[
+            ("manifest.json", manifest.as_slice()),
+            ("a.xhtml", b"<html><body><p>x</p></body></html>"),
+            ("img/1.png", b"\x89PNG-1"),
+            ("2.jpg", b"\xff\xd8-2"),
+        ],
+    );
+    let book = open_webpub(&webpub).unwrap();
+    assert_eq!(book.chapters.len(), 3);
+    for chapter in &book.chapters[1..] {
+        assert!(chapter.marks.picture);
+        assert_eq!(chapter.marks.added_in, 0);
+        assert!(chapter.xhtml.starts_with("<html><body><img src="));
+        assert!(book.images.contains_key(&chapter.href), "{}", chapter.href);
+    }
+}
+
+#[cfg(feature = "web")]
+#[test]
 fn webpub_book() {
     let dir = TestDir::new("webpub");
 

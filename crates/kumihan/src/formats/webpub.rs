@@ -86,6 +86,7 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
     let mut chapters: Vec<ChapterPart> = Vec::new();
     let mut chapter_titles: Vec<String> = Vec::new();
     let mut total_chapter_bytes = 0usize;
+    let mut picture_bytes: Vec<(String, Vec<u8>)> = Vec::new();
     let mut warnings = Warnings::default();
     for link in manifest
         .get("readingOrder")
@@ -114,9 +115,25 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
         if total_chapter_bytes > 256 * 1024 * 1024 {
             return Err(Error::limit_exceeded("webpub chapter bytes"));
         }
-        let text = decode_text_bytes(&bytes);
         let lower = href.to_ascii_lowercase();
-        let xhtml = if lower.ends_with(".txt") || lower.ends_with(".text") {
+        let media = link
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let picture = crate::package::is_picture_media(media)
+            || (media.is_empty()
+                && [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+                    .iter()
+                    .any(|extension| lower.ends_with(extension)));
+        // 前から章なので、章の列は変わらない。絵のバイトを文書として読まないようにする。
+        let text = if picture {
+            String::new()
+        } else {
+            decode_text_bytes(&bytes)
+        };
+        let xhtml = if picture {
+            crate::package::picture_xhtml(&href)
+        } else if lower.ends_with(".txt") || lower.ends_with(".text") {
             let mut body = String::new();
             for para in text.split("\n\n") {
                 let para = para.trim();
@@ -135,6 +152,10 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
         );
         let index = chapters.len();
         chapters.push(chapter(&href, xhtml, index));
+        if picture {
+            chapters[index].marks.picture = true;
+            picture_bytes.push((href, bytes));
+        }
     }
     if chapters.is_empty() {
         return Err(Error::missing("webpub reading order chapters"));
@@ -144,6 +165,16 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
     let mut css = String::new();
     let mut cover = None;
     let mut total_image_bytes = 0usize;
+    for (href, bytes) in picture_bytes {
+        if images.contains_key(&href) {
+            continue;
+        }
+        total_image_bytes = total_image_bytes.saturating_add(bytes.len());
+        if total_image_bytes > MAX_TOTAL_IMAGE_BYTES {
+            return Err(Error::limit_exceeded("total image bytes"));
+        }
+        images.insert(href, bytes);
+    }
     let mut resource_links: Vec<Json> = Vec::new();
     for key in ["resources", "links"] {
         if let Some(items) = manifest.get(key) {
@@ -156,7 +187,10 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
         let media = link.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if is_image_name(&href) || media.starts_with("image/") {
             if let Some(bytes) = read_named(&mut zip, &href, MAX_IMAGE_BYTES as u64) {
-                total_image_bytes = total_image_bytes.saturating_add(bytes.len());
+                // 読む順に載っていた絵は、もう数えてある。
+                if !images.contains_key(&href) {
+                    total_image_bytes = total_image_bytes.saturating_add(bytes.len());
+                }
                 if total_image_bytes > MAX_TOTAL_IMAGE_BYTES {
                     return Err(Error::limit_exceeded("total image bytes"));
                 }

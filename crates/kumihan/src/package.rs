@@ -295,6 +295,22 @@ impl std::ops::Index<&str> for Manifest {
     }
 }
 
+/// 絵を 1 枚置くだけの章の文書。`href` は絵のアーカイブの中のパスで、章の `href` にもする。
+pub(crate) fn picture_xhtml(href: &str) -> String {
+    let name = href.rsplit('/').next().unwrap_or(href);
+    let mut source = String::with_capacity(name.len());
+    // 読む側は `#`・`?` で切り、`%` を解き、`:` の前を方式の名前と読むので、素の字のほかは
+    // 全部 `%` で書く。XML の特別な字もこれで残らない。
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') {
+            source.push(char::from(byte));
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut source, format_args!("%{byte:02X}"));
+        }
+    }
+    format!("<html><body><img src=\"{source}\"/></body></html>")
+}
+
 /// One spine item that is a chapter.
 pub(crate) struct SpineChapterEntry {
     /// Archive path of the chapter document.
@@ -306,6 +322,18 @@ pub(crate) struct SpineChapterEntry {
     /// Position in the spine without the `itemref`s that name no manifest
     /// item (see [`Chapter::spine_index`]).
     pub(crate) spine_index: usize,
+    /// 絵を直に置いた項目。章の文書は無いので、作る。
+    pub(crate) picture: bool,
+    /// SVG の文書。
+    pub(crate) svg: bool,
+}
+
+/// spine に直に置くと絵 1 枚の章になる種類。SVG は文書なので [`is_chapter_media`] の側。
+pub(crate) fn is_picture_media(media: &str) -> bool {
+    matches!(
+        media,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
 }
 
 /// Whether a spine item of this media type is a chapter.
@@ -340,8 +368,11 @@ pub(crate) fn spine_chapter_entries<'a>(
     let known = spine.filter(|(idref, _, _)| manifest.contains_key(idref));
     for (spine_index, (idref, linear, itemref_id)) in known.enumerate() {
         let item = effective_item(manifest, &manifest[idref]);
-        if is_chapter_media(&item.media) {
+        let picture = is_picture_media(&item.media);
+        if picture || is_chapter_media(&item.media) {
             out.push(SpineChapterEntry {
+                picture,
+                svg: item.media == "image/svg+xml",
                 href: resolve(opf_path, &item.href),
                 idref: idref.to_string(),
                 itemref_id: itemref_id.map(str::to_string),

@@ -35,6 +35,7 @@ pub(super) fn book_of(xhtml: &str) -> Book {
             semantic_types: Vec::new(),
             continued: false,
             itemref_id: None,
+            marks: Default::default(),
         }],
         ..BookParts::default()
     }

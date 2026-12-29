@@ -137,6 +137,22 @@ pub(crate) struct ChapterPart {
     pub(crate) semantic_types: Vec<String>,
     /// このライブラリが 1 つの文書を複数の章に分けたときの、2 つ目より後の章。
     pub(crate) continued: bool,
+    /// どう作った章か。ほとんどの章は既定のまま。
+    pub(crate) marks: ChapterMarks,
+}
+
+/// spine に直に置いた絵を章にした版の番号。
+pub(crate) const PICTURE_CHAPTERS_SINCE: u32 = 2;
+
+/// 章の作られ方の印。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ChapterMarks {
+    /// 中の `svg` の字を本文に数える章（固定レイアウトの章と、根が `svg` の文書の章）。
+    pub(crate) svg_text: bool,
+    /// 絵を 1 枚置くだけの、ライブラリが作った章。章の文書は本に無い。
+    pub(crate) picture: bool,
+    /// この章が章の列に加わった版の番号。前からある章は 0。
+    pub(crate) added_in: u32,
 }
 
 /// Spine `page-progression-direction`: which way pages turn.
@@ -2489,6 +2505,11 @@ impl<'a> Chapter<'a> {
     /// The XHTML text of the chapter, shared with the book: the result does
     /// not borrow the book, and calls do not copy the text. It is read as a
     /// `&str`.
+    ///
+    /// A picture that the book puts directly in its reading order (an image
+    /// item in an EPUB spine or in a Web Publication) is a chapter too. It has
+    /// no document in the book, so this is one the library wrote to show the
+    /// picture.
     ///
     /// # Errors
     ///

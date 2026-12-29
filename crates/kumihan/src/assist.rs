@@ -787,6 +787,7 @@ mod tests {
                 semantic_types: Vec::new(),
                 continued: false,
                 itemref_id: None,
+                marks: Default::default(),
             }],
             ..BookParts::default()
         }

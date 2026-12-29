@@ -225,14 +225,14 @@ fn many_fonts_past_the_limit_are_not_expanded() {
 fn parts_of_the_package_that_lead_nowhere_are_told() {
     let nav = r#"<html xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="c.xhtml">a</a></li><li><a href="gone.xhtml">b</a></li><li><a href="http://example.invalid/">c</a></li></ol></nav></body></html>"#;
     let book = open(&epub_bytes(
-        r#"<item id="n" href="n.xhtml" properties="nav" media-type="application/xhtml+xml"/><item id="p" href="p.png" media-type="image/png"/><item id="o" href="o.xhtml" media-type="application/xhtml+xml" media-overlay="s"/><item id="s" href="s.smil" media-type="application/smil+xml"/>"#,
+        r#"<item id="n" href="n.xhtml" properties="nav" media-type="application/xhtml+xml"/><item id="p" href="p.avif" media-type="image/avif"/><item id="o" href="o.xhtml" media-type="application/xhtml+xml" media-overlay="s"/><item id="s" href="s.smil" media-type="application/smil+xml"/>"#,
         r#"<itemref idref="nothing"/><itemref idref="p"/>"#,
-        &[("n.xhtml", nav.as_bytes()), ("p.png", b"x")],
+        &[("n.xhtml", nav.as_bytes()), ("p.avif", b"x")],
     ));
     let got = said(&book);
     for want in [
         (BookWarningKind::ChapterMissing, Some("nothing")),
-        (BookWarningKind::ResourceUnsupported, Some("p.png")),
+        (BookWarningKind::ResourceUnsupported, Some("p.avif")),
         (BookWarningKind::TocTargetMissing, Some("gone.xhtml")),
         (BookWarningKind::ResourceMissing, Some("s.smil")),
     ] {

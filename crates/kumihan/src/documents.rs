@@ -49,6 +49,7 @@ fn chapter(href: &str, title: &str, body: &str, spine_index: usize) -> ChapterPa
         semantic_types: Vec::new(),
         continued: false,
         itemref_id: None,
+        marks: Default::default(),
     }
 }
 

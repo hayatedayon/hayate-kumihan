@@ -301,6 +301,8 @@ mod pdf;
 mod pdf_parse;
 #[cfg(feature = "pdf")]
 mod pdf_tail;
+#[cfg(all(test, feature = "epub"))]
+mod picture_chapter_tests;
 #[cfg(test)]
 mod positioned_tests;
 #[cfg(test)]

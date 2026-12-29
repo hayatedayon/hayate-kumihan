@@ -12,6 +12,7 @@ fn chapter(body: &str, linear: bool) -> ChapterPart {
         semantic_types: Default::default(),
         continued: false,
         itemref_id: None,
+        marks: Default::default(),
     }
 }
 
