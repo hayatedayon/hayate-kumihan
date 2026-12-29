@@ -634,13 +634,27 @@ fn mask_shift(mask: u8) -> u32 {
     }
 }
 
+/// 索引の項目と、項目の名前の字の列のレコード。
+type Index = (Vec<IndxEntry>, Vec<Vec<u8>>);
+
 /// Parse an INDX index (primary record + data records).
 /// Returns entries and the CNCX records that follow the index
 /// (label strings), when the header declares any.
 fn parse_indx<'r>(
+    records: impl FnMut(usize) -> Option<Cow<'r, [u8]>>,
+    primary: usize,
+) -> Result<Index> {
+    // 上限が無いので、超えることは無い。
+    parse_indx_within(records, primary, usize::MAX)?.ok_or(Error::limit_exceeded("CNCX size"))
+}
+
+/// [`parse_indx`] の、CNCX のレコードの合計を `max_cncx` バイトまで持つ形。超える
+/// 索引は `None`。
+fn parse_indx_within<'r>(
     mut records: impl FnMut(usize) -> Option<Cow<'r, [u8]>>,
     primary: usize,
-) -> Result<(Vec<IndxEntry>, Vec<Vec<u8>>)> {
+    max_cncx: usize,
+) -> Result<Option<Index>> {
     let head = records(primary).ok_or(Error::missing("INDX record"))?;
     let head: &[u8] = &head;
     if head.len() < 192 || &head[0..4] != b"INDX" {
@@ -758,12 +772,29 @@ fn parse_indx<'r>(
         }
     }
     let mut cncx = Vec::with_capacity(cncx_count);
+    let mut cncx_bytes = 0usize;
     for i in 0..cncx_count {
         let record =
             records(primary + 1 + data_records + i).ok_or(Error::missing("CNCX record"))?;
+        cncx_bytes = cncx_bytes.saturating_add(record.len());
+        if cncx_bytes > max_cncx {
+            return Ok(None);
+        }
         cncx.push(record.into_owned());
     }
-    Ok((entries, cncx))
+    Ok(Some((entries, cncx)))
+}
+
+/// 一部読みが持つ CNCX のレコードの合計の上限。超える本は全部開く道に任せる。
+const MAX_PARTIAL_CNCX_BYTES: usize = 16 * 1024 * 1024;
+
+/// 一部読みが索引から目次を引けなかった理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unlisted {
+    /// 項目の名前が [`MAX_PARTIAL_CNCX_BYTES`] を超える。
+    LabelsTooLarge,
+    /// 索引を読めない。
+    Unreadable,
 }
 
 /// Resolve a CNCX string offset (record * 0x10000 + byte).
@@ -973,17 +1004,23 @@ fn collect_resources(
             Resource::Image(ext)
         } else if let Some(font) = font {
             total_fonts += font.len();
+            // 超えた字体は持たない。後ろの画像は、表紙を読むだけの道と同じに数える。
             if total_fonts > MAX_TOTAL_FONT_BYTES {
                 warnings.push(BookWarningKind::LimitReached(crate::Limit::FontBytes), None);
-                break;
+                by_index.push(None);
+            } else {
+                let href = format!("fonts/font{:05}.{}", index + 1, font_ext(&font));
+                fonts.insert(href.clone(), Arc::new(font));
+                by_index.push(Some(href));
             }
-            let href = format!("fonts/font{:05}.{}", index + 1, font_ext(&font));
-            fonts.insert(href.clone(), Arc::new(font));
-            by_index.push(Some(href));
             Resource::Font
         } else {
             by_index.push(None);
-            other_record(record)
+            // 解けない字体も、資源の並びは続いている。
+            match record.starts_with(b"FONT") {
+                true => Resource::Font,
+                false => other_record(record),
+            }
         };
         if !run.next(&resource) {
             break;
@@ -1252,20 +1289,34 @@ fn skeleton_starts(entries: &[IndxEntry]) -> Vec<usize> {
         .collect()
 }
 
-/// 頭の位置が `starts` の章のうち、`offset` を含む章。
-fn chapter_at(starts: &[usize], offset: usize) -> Option<usize> {
-    starts.iter().rposition(|&s| s <= offset).or(Some(0))
+/// 頭の位置が `starts` の章のうち、位置を含む章を引く関数。頭の位置が小さい順なら
+/// 二分して探す。そうでない索引は、後ろから探す。答えは同じになる。
+fn chapter_finder(starts: &[usize]) -> impl Fn(usize) -> Option<usize> + '_ {
+    let sorted = starts.is_sorted();
+    move |offset| {
+        let found = match sorted {
+            true => starts.partition_point(|&s| s <= offset).checked_sub(1),
+            false => starts.iter().rposition(|&s| s <= offset),
+        };
+        found.or(Some(0))
+    }
 }
 
 /// What a KF8 book's indexes say of its contents: the number of chapters and
-/// the table of contents, without the text. `None` when an index cannot be read.
+/// the table of contents, without the text. `Err` when an index cannot be read
+/// or its labels are over [`MAX_PARTIAL_CNCX_BYTES`].
 fn contents_from_indexes<'r>(
     header: &Header,
     base: usize,
     mut records: impl FnMut(usize) -> Option<Cow<'r, [u8]>>,
-) -> Option<(usize, Vec<TocEntry>)> {
+) -> std::result::Result<(usize, Vec<TocEntry>), Unlisted> {
+    let mut index = |at: usize| {
+        parse_indx_within(&mut records, base + at, MAX_PARTIAL_CNCX_BYTES)
+            .map_err(|_| Unlisted::Unreadable)?
+            .ok_or(Unlisted::LabelsTooLarge)
+    };
     let mut starts = match header.skeleton_index {
-        Some(at) => skeleton_starts(&parse_indx(&mut records, base + at).ok()?.0),
+        Some(at) => skeleton_starts(&index(at)?.0),
         None => Vec::new(),
     };
     if starts.is_empty() {
@@ -1273,12 +1324,12 @@ fn contents_from_indexes<'r>(
     }
     let toc = match header.ncx_index {
         Some(at) => {
-            let (entries, cncx) = parse_indx(&mut records, base + at).ok()?;
-            ncx_entries(&entries, &cncx, &|offset| chapter_at(&starts, offset))
+            let (entries, cncx) = index(at)?;
+            ncx_entries(&entries, &cncx, &chapter_finder(&starts))
         }
         None => Vec::new(),
     };
-    Some((starts.len(), toc))
+    Ok((starts.len(), toc))
 }
 
 fn metadata_from(header: &Header, fallback: Option<&Header>) -> Metadata {
@@ -1427,10 +1478,12 @@ impl Facts {
     fn declared_progression(&self) -> Option<PageProgressionDirection> {
         let (rtl, ltr) = (PageProgressionDirection::Rtl, PageProgressionDirection::Ltr);
         match self.progression.as_deref() {
-            Some(declared) => Some(if declared == "rtl" { rtl } else { ltr }),
-            None if self.writing_mode.ends_with("-rl") => Some(rtl),
-            None if self.writing_mode.ends_with("-lr") => Some(ltr),
-            None => None,
+            Some("rtl") => Some(rtl),
+            Some("ltr") => Some(ltr),
+            // 知らない値は、何も言っていないと扱う。
+            _ if self.writing_mode.ends_with("-rl") => Some(rtl),
+            _ if self.writing_mode.ends_with("-lr") => Some(ltr),
+            _ => None,
         }
     }
 
@@ -1452,6 +1505,8 @@ pub(crate) struct MobiBibliography {
     /// The number of chapters and the table of contents, when they were asked
     /// for and could be told without the text.
     pub(crate) contents: Option<(usize, Vec<TocEntry>)>,
+    /// The contents were asked for and are too large to read, so there are none.
+    pub(crate) contents_over_budget: bool,
     pub(crate) title: String,
     pub(crate) metadata: Metadata,
     /// Path and media type of the cover, and its bytes when within the limit.
@@ -1515,16 +1570,16 @@ pub(crate) fn read_bibliography<R: Read + Seek>(
 
     // MOBI6 の章の区切りは本文の中にあるので、ここでは KF8 だけを読む。
     let kf8 = header.version >= 8 || header.skeleton_index.is_some();
-    let contents = (navigation && kf8 && !drm)
-        .then(|| {
-            contents_from_indexes(&header, boundary.unwrap_or(0), |index| {
-                let bytes = record(index, MAX_HEADER_RECORD_BYTES + 1).ok()?;
-                (bytes.len() <= MAX_HEADER_RECORD_BYTES).then_some(Cow::Owned(bytes))
-            })
+    let contents = (navigation && kf8 && !drm).then(|| {
+        contents_from_indexes(&header, boundary.unwrap_or(0), |index| {
+            let bytes = record(index, MAX_HEADER_RECORD_BYTES + 1).ok()?;
+            (bytes.len() <= MAX_HEADER_RECORD_BYTES).then_some(Cow::Owned(bytes))
         })
-        .flatten();
+    });
+    let contents_over_budget = matches!(contents, Some(Err(Unlisted::LabelsTooLarge)));
+    let contents = contents.and_then(std::result::Result::ok);
     // 目次を引けなければ本を開くので、ここで表紙の画像は読まない。
-    let max_cover_bytes = match navigation && contents.is_none() {
+    let max_cover_bytes = match navigation && contents.is_none() && !contents_over_budget {
         true => 0,
         false => max_cover_bytes,
     };
@@ -1579,6 +1634,7 @@ pub(crate) fn read_bibliography<R: Read + Seek>(
     };
     Ok(MobiBibliography {
         contents,
+        contents_over_budget,
         title: facts.title,
         metadata: facts.metadata,
         cover,
@@ -1662,6 +1718,10 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<BookParts
     if let Some(Some(href)) = facts
         .cover_offset
         .and_then(|offset| images_by_index.get(offset))
+        .filter(|href| {
+            href.as_ref()
+                .is_some_and(|href| book.images.contains_key(href))
+        })
     {
         let ext = href.rsplit('.').next().unwrap_or("jpg");
         book.cover = Some(Cover::new(href.clone(), format!("image/{ext}")));
@@ -1885,10 +1945,7 @@ fn build_kf8(
         }
     }
     if let Some(ncx) = header.ncx_index {
-        let starts = skeleton_starts.clone();
-        let chapter_for_offset = move |offset: usize| -> Option<usize> {
-            starts.iter().rposition(|&s| s <= offset).or(Some(0))
-        };
+        let chapter_for_offset = chapter_finder(&skeleton_starts);
         if parse_indx(db.borrowed(), base + ncx).is_err() {
             book.warn(BookWarningKind::TocUnreadable, None);
         }
@@ -2293,6 +2350,11 @@ mod tests {
 
     /// `bytes` の見出しから欄 `without` を除き、書字方向の欄（525）を `value` にした本。
     fn with_writing_mode(bytes: &[u8], without: u32, value: &str) -> Vec<u8> {
+        with_exth(bytes, without, 525, value)
+    }
+
+    /// `bytes` の見出しから欄 `without` を除き、欄 `kind` に `value` を足した本。
+    fn with_exth(bytes: &[u8], without: u32, kind: u32, value: &str) -> Vec<u8> {
         let db = PalmDb::parse(bytes).unwrap();
         let records: Vec<Vec<u8>> = (0..db.records.len())
             .map(|index| {
@@ -2312,7 +2374,7 @@ mod tests {
                     }
                     next += be_u32(&record, next + 4).unwrap() as usize;
                 }
-                let mut added = 525u32.to_be_bytes().to_vec();
+                let mut added = kind.to_be_bytes().to_vec();
                 added.extend_from_slice(&(8 + value.len() as u32).to_be_bytes());
                 added.extend_from_slice(value.as_bytes());
                 // 書名は見出しの欄より後ろにあるので、位置もずらす。
@@ -2362,6 +2424,88 @@ mod tests {
                 .unwrap();
             assert_eq!(info.writing_mode(), told.then_some(Vertical), "{what}");
             assert_eq!(info.page_progression(), Some(progression), "{what}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_page_progression_leaves_it_to_the_writing_mode() {
+        let down = include_bytes!("../tests/fixtures/sample.azw3");
+        let bytes = with_writing_mode(down, 527, "vertical-rl");
+        for value in ["default", ""] {
+            let bytes = with_exth(&bytes, 0, 527, value);
+            let book = parse_mobi_book(&bytes, "x").unwrap();
+            assert_eq!(
+                book.page_progression,
+                PageProgressionDirection::Rtl,
+                "{value:?}"
+            );
+            let info =
+                crate::open_info_reader(std::io::Cursor::new(&bytes), crate::Format::Mobi).unwrap();
+            assert_eq!(
+                info.page_progression(),
+                Some(PageProgressionDirection::Rtl),
+                "{value:?}"
+            );
+        }
+    }
+
+    /// 表紙の欄が画像でない記録を指す本は、どちらの道でも表紙が無い。
+    #[test]
+    fn a_cover_record_that_is_not_an_image_is_no_cover_either_way() {
+        let bytes = include_bytes!("../tests/fixtures/sample.azw3");
+        let db = PalmDb::parse(bytes).unwrap();
+        let header = Header::parse(db.record(0).unwrap()).unwrap();
+        let cover = header.first_image.unwrap() + header.exth_u32(201).unwrap() as usize;
+        let mut font = b"FONT".to_vec();
+        for value in [4u32, 0, 24, 0, 0] {
+            font.extend_from_slice(&value.to_be_bytes());
+        }
+        font.extend_from_slice(b"OTTO");
+        let records: Vec<&[u8]> = (0..db.records.len())
+            .map(|index| match index == cover {
+                true => font.as_slice(),
+                false => db.record(index).unwrap(),
+            })
+            .collect();
+        let bytes = palmdb_with(&records);
+        let book = parse_mobi_book(&bytes, "x").unwrap();
+        assert!(book.cover.is_none(), "{:?}", book.cover);
+        let info =
+            crate::open_info_reader(std::io::Cursor::new(&bytes), crate::Format::Mobi).unwrap();
+        assert!(info.cover().is_none() && info.is_cover_known());
+    }
+
+    #[test]
+    fn labels_over_the_limit_of_a_partial_reading_are_left_to_the_full_one() {
+        let (primary, data) = index_parts(&[(1, 1, 3)], &[entry_with(1)], &[0], 1);
+        let header = Header {
+            ncx_index: Some(0),
+            ..Default::default()
+        };
+        // 題の字のレコードは 1 つ 1 MiB。
+        let read = |count: u32| {
+            let mut primary = primary.clone();
+            primary[52..56].copy_from_slice(&count.to_be_bytes());
+            contents_from_indexes(&header, 0, |index| {
+                Some(match index {
+                    0 => primary.clone().into(),
+                    1 => data.clone().into(),
+                    _ => vec![0u8; 1 << 20].into(),
+                })
+            })
+        };
+        assert!(read(16).is_ok());
+        assert_eq!(read(17), Err(super::Unlisted::LabelsTooLarge));
+    }
+
+    #[test]
+    fn chapters_are_found_the_same_whether_their_starts_are_in_order() {
+        for starts in [vec![0, 10, 10, 30], vec![5, 30, 10, 0], vec![7, 9], vec![]] {
+            let find = chapter_finder(&starts);
+            for offset in 0..40 {
+                let expected = starts.iter().rposition(|&s| s <= offset).or(Some(0));
+                assert_eq!(find(offset), expected, "{starts:?} {offset}");
+            }
         }
     }
 

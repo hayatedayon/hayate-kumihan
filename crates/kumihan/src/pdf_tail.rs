@@ -2,14 +2,16 @@
 //! reference data at the end of the file, without reading the rest.
 //!
 //! Only the way from the end of the file to an object is followed here. What
-//! an object says is read by lopdf, from that object's own bytes, so a value
-//! means what it means to a full load. Anything that is not of the plain
-//! shape is `None`, and the caller then reads the whole file.
+//! an object says is read by [`crate::pdf_parse`], which reads it as lopdf does
+//! and takes its size out of a budget before making it. Anything that is not of
+//! the plain shape is `None`, and the caller then reads the whole file.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 
-use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, ObjectStream, Stream};
+use lopdf::{Dictionary, Object, ObjectId};
+
+use crate::pdf_parse::{self, Budget, Failure, Indirect};
 
 /// The most read from the file in all.
 const MAX_READ: u64 = 16 * 1024 * 1024;
@@ -17,19 +19,20 @@ const MAX_READ: u64 = 16 * 1024 * 1024;
 const MAX_OBJECT: u64 = 4 * 1024 * 1024;
 /// The most a compressed stream may grow to.
 const MAX_INFLATED: usize = 16 * 1024 * 1024;
-/// The most that the object streams kept may hold in all, once inflated.
+/// The most that the object streams kept may hold in all, once inflated, with
+/// the places of their objects. The oldest is dropped to make room.
 const MAX_HELD: usize = 32 * 1024 * 1024;
-/// The most objects parsed together when reading ahead.
-const BATCH: usize = 64;
-/// The most objects read ahead and not yet asked for.
-const MAX_KEPT: usize = 4096;
+/// The most that object streams are inflated to in all, a stream read again
+/// included.
+const MAX_UNPACKED: usize = 256 * 1024 * 1024;
+/// The most bytes looked through by the parser in all.
+const MAX_SCANNED: usize = 256 * 1024 * 1024;
+/// The most one object may take while it is parsed, as the parser counts it.
+const MAX_ITEM: usize = 96 * 1024 * 1024;
+/// The most objects one object stream may list.
+const MAX_MEMBERS: usize = 100_000;
 /// The most times an object is asked for.
 const MAX_LOOKUPS: usize = 200_000;
-/// The most objects looked at to find a batch.
-const WINDOW: usize = 4 * BATCH;
-/// The longest object read ahead: the dictionaries of pages and of an outline
-/// are short, and what is longer is read when it is asked for.
-const MAX_AHEAD: u64 = 2048;
 /// The most cross reference sections followed.
 const MAX_SECTIONS: usize = 64;
 /// The most cross reference entries kept.
@@ -42,30 +45,141 @@ enum Entry {
     Inside { container: u32 },
 }
 
+/// `object` が解析した後に取る大きさの見積もり（バイト）。短い字句の並びは、元の
+/// 長さの 200 倍を超える大きさになるので、持つ量はこれで数える。項目の多い辞書は、
+/// 実際より小さく出ることがある。解析の予算（[`crate::pdf_parse`]）が伸びる途中の
+/// 山まで数えるのに対して、ここは出来上がって持ち続ける物の大きさを数える。
+pub(crate) fn parsed_size(object: &Object) -> usize {
+    // 辞書 1 つの分と、項目 1 つの分。
+    const DICTIONARY: usize = 384;
+    const ENTRY: usize = 160;
+    fn dictionary<'a>(dictionary: &'a Dictionary, rest: &mut Vec<&'a Object>) -> usize {
+        if dictionary.is_empty() {
+            return 0;
+        }
+        let mut keys = 0;
+        for (key, value) in dictionary.iter() {
+            keys += key.capacity();
+            rest.push(value);
+        }
+        DICTIONARY + dictionary.len() * ENTRY + keys
+    }
+    let mut size = size_of::<Object>();
+    let mut rest = vec![object];
+    while let Some(object) = rest.pop() {
+        size = size.saturating_add(match object {
+            Object::Array(items) => {
+                rest.extend(items);
+                items.capacity() * size_of::<Object>()
+            }
+            Object::Dictionary(found) => dictionary(found, &mut rest),
+            Object::Stream(stream) => {
+                dictionary(&stream.dict, &mut rest) + stream.content.capacity()
+            }
+            Object::String(bytes, _) | Object::Name(bytes) => bytes.capacity(),
+            _ => 0,
+        });
+    }
+    size
+}
+
 /// The cross reference data of a file, and the file to read objects from.
 pub(crate) struct Tail<R> {
     source: R,
     len: u64,
     read: u64,
-    header: Vec<u8>,
     entries: BTreeMap<u32, Entry>,
     trailer: Dictionary,
     /// 表にある物の始まりの位置を小さい順に並べた物。物を読むときに作る。
     offsets: Vec<u64>,
-    /// 一度開いたオブジェクトストリームの中身。
-    containers: HashMap<u32, ObjectStream>,
-    /// `containers` に持っている中身の、元のストリームの展開後の大きさの和。
+    /// 開いたオブジェクトストリームの中身。
+    containers: HashMap<u32, Container>,
+    /// `containers` の番号を、開いた順に。
+    opened: VecDeque<u32>,
+    /// `containers` が持っている量。
     held: usize,
+    /// ストリームを展開した量の延べ。
+    unpacked: usize,
+    /// 解析がなめてよい残りのバイト数。
+    scanned: usize,
+    /// 解析が前に取り消しを確かめてからなめたバイト数。
+    unchecked: usize,
     /// 読んだ相互参照ストリームの番号と位置。
     streams: Vec<(u32, u64)>,
-    /// [`Tail::read_ahead`] の後の、位置の順に並べた短い物の番号。空なら先読みしない。
-    order: Vec<(u64, u32, u16)>,
-    /// 先読みして解析した物。
-    ahead: HashMap<ObjectId, Object>,
-    /// 一度まとめて解析した物。二度は先読みしない。
-    parsed: HashSet<ObjectId>,
     /// [`Tail::object`] を呼んだ回数。
     lookups: usize,
+    /// 予算に入らずに断った物と、オブジェクトストリームの番号。二度は読まない。
+    refused: HashSet<u32>,
+    /// 予算で断った。
+    pub(crate) over_budget: bool,
+}
+
+/// 展開したオブジェクトストリーム。中の物は、引かれたときに 1 つずつ解く。
+struct Container {
+    content: Vec<u8>,
+    /// 中の物の番号と位置。番号の順で、同じ番号は頭に並んだ順。
+    members: Vec<(u32, u32)>,
+}
+
+impl Container {
+    fn size(&self) -> usize {
+        self.content.capacity() + self.members.capacity() * size_of::<(u32, u32)>()
+    }
+}
+
+/// オブジェクトストリームの頭を読めなかった理由。
+enum Header {
+    /// lopdf と同じに読めると言えない形。
+    Unreadable,
+    /// 中の物が多すぎる。
+    TooMany,
+}
+
+/// `content` の頭の `first` バイトにある、番号と位置の組。lopdf の読みと同じになる
+/// 形（ASCII の数字と空白と `%` の注釈）だけを読む。
+fn members(content: &[u8], first: usize) -> Result<Vec<(u32, u32)>, Header> {
+    let header = content
+        .get(..first)
+        .and_then(|header| std::str::from_utf8(header).ok())
+        .ok_or(Header::Unreadable)?;
+    let mut numbers = header
+        .split(['\r', '\n'])
+        .flat_map(|line| {
+            line.split('%')
+                .next()
+                .unwrap_or_default()
+                .split([' ', '\t', '\x0c'])
+        })
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            word.bytes()
+                .all(|byte| byte.is_ascii_digit())
+                .then(|| word.parse::<u32>().ok())
+                .flatten()
+                .ok_or(Header::Unreadable)
+        });
+    let mut members = Vec::new();
+    // 半端な最後の 1 つは、lopdf と同じく捨てる。
+    while let Some(number) = numbers.next() {
+        let number = number?;
+        let Some(offset) = numbers.next() else {
+            break;
+        };
+        let offset = offset?;
+        if members.len() >= MAX_MEMBERS {
+            return Err(Header::TooMany);
+        }
+        // 中身の外を指す組は、lopdf も読まない。
+        let inside = first
+            .checked_add(offset as usize)
+            .filter(|&at| at < content.len())
+            .and_then(|at| u32::try_from(at).ok());
+        if let Some(at) = inside {
+            members.push((number, at));
+        }
+    }
+    members.sort_by_key(|&(number, _)| number);
+    Ok(members)
 }
 
 fn is_space(byte: u8) -> bool {
@@ -119,110 +233,8 @@ fn space(bytes: &[u8], at: usize) -> Option<usize> {
     (*bytes.get(at)? == b' ').then_some(at + 1)
 }
 
-/// Whether the content of `stream` is the bytes its own length says, with its
-/// end right after them in `body`. lopdf finds the end of a stream of a wrong
-/// length in some readings and not in others, and then says the length it
-/// found, so the length is taken from the bytes.
-fn exact(stream: &Stream, body: &[u8]) -> bool {
-    (|| {
-        let mut start = body.windows(6).position(|w| w == b"stream")?;
-        let dictionary = &body[..start];
-        let key = rfind(dictionary, b"/Length")? + b"/Length".len();
-        let (length, after) = number(dictionary, skip_space(dictionary, key))?;
-        // A number on its own, not the start of a reference.
-        if !matches!(dictionary.get(skip_space(dictionary, after))?, b'/' | b'>') {
-            return None;
-        }
-        start += b"stream".len();
-        start += usize::from(body.get(start) == Some(&b'\r'));
-        start += usize::from(body.get(start) == Some(&b'\n'));
-        let end = start.checked_add(usize::try_from(length).ok()?)?;
-        let after = skip_space(body, end);
-        Some(
-            body.get(start..end)? == stream.content && body.get(after..)?.starts_with(b"endstream"),
-        )
-    })() == Some(true)
-}
-
 fn rfind(bytes: &[u8], pattern: &[u8]) -> Option<usize> {
     bytes.windows(pattern.len()).rposition(|w| w == pattern)
-}
-
-/// Whether `body` reaches its `endobj` outside any string and comment, so that
-/// it reads the same with other objects after it as with what follows it in the
-/// file.
-fn closed(body: &[u8]) -> bool {
-    let mut depth = 0usize;
-    let mut at = 0;
-    while at < body.len() {
-        match body[at] {
-            b'\\' if depth > 0 => at += 1,
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b'%' if depth == 0 => {
-                while at + 1 < body.len() && !matches!(body[at + 1], b'\r' | b'\n') {
-                    at += 1;
-                }
-            }
-            b'e' if depth == 0 && body[at..].starts_with(b"endobj") => return true,
-            _ => {}
-        }
-        at += 1;
-    }
-    false
-}
-
-/// The numbers of the empty catalog and page tree put in the files made up
-/// here. lopdf reads a file whose page tree it cannot find a second time.
-const CATALOG: u32 = 4_000_000_000;
-const TREE: u32 = CATALOG + 1;
-
-/// A file of the objects `bodies`, read by lopdf.
-fn made_up<'a>(
-    header: &[u8],
-    bodies: impl IntoIterator<Item = (ObjectId, &'a [u8])>,
-) -> Option<Document> {
-    let catalog = format!("{CATALOG} 0 obj\n<</Type/Catalog/Pages {TREE} 0 R>>\nendobj");
-    let tree = format!("{TREE} 0 obj\n<</Type/Pages/Kids[]/Count 0>>\nendobj");
-    let mut file = header.to_vec();
-    let mut table = String::from("xref\n0 1\n0000000000 65535 f \n");
-    let own = [
-        ((CATALOG, 0), catalog.as_bytes()),
-        ((TREE, 0), tree.as_bytes()),
-    ];
-    // この 2 つを先に置く。壊れた物が後ろを飲み込んでも、木は読める。
-    let mut add = |id: ObjectId, body: &[u8]| {
-        table.push_str(&format!("{} 1\n{:010} {:05} n \n", id.0, file.len(), id.1));
-        file.extend_from_slice(body);
-        file.push(b'\n');
-    };
-    own.into_iter().for_each(|(id, body)| add(id, body));
-    bodies.into_iter().for_each(|(id, body)| add(id, body));
-    let xref = file.len();
-    table.push_str(&format!(
-        "trailer\n<</Size {}/Root {CATALOG} 0 R>>\nstartxref\n{xref}\n%%EOF\n",
-        TREE + 1
-    ));
-    file.extend_from_slice(table.as_bytes());
-    load(&file)
-}
-
-/// The document that holds nothing but `body`, the bytes of object `id`, as
-/// lopdf reads it.
-fn read_alone(header: &[u8], body: &[u8], id: ObjectId) -> Option<Document> {
-    if id.0 >= CATALOG {
-        return None;
-    }
-    made_up(header, [(id, body)])
-}
-
-/// `file` as lopdf reads it.
-fn load(file: &[u8]) -> Option<Document> {
-    let options = LoadOptions {
-        max_decompressed_size: Some(MAX_INFLATED),
-        ..LoadOptions::default()
-    };
-    Document::load_mem_with_options(file, options).ok()
 }
 
 impl<R: Read + Seek> Tail<R> {
@@ -237,25 +249,26 @@ impl<R: Read + Seek> Tail<R> {
             source,
             len,
             read: 0,
-            header: Vec::new(),
             entries: BTreeMap::new(),
             trailer: Dictionary::new(),
             offsets: Vec::new(),
             containers: HashMap::new(),
+            opened: VecDeque::new(),
             held: 0,
+            unpacked: 0,
+            scanned: MAX_SCANNED,
+            unchecked: 0,
             streams: Vec::new(),
-            order: Vec::new(),
-            ahead: HashMap::new(),
-            parsed: HashSet::new(),
             lookups: 0,
+            refused: HashSet::new(),
+            over_budget: false,
         };
         let head = tail.bytes(0, 16)?;
         if !head.starts_with(b"%PDF-") {
             return None;
         }
-        let end_of_line = head.iter().position(|&b| b == b'\n' || b == b'\r')?;
-        tail.header = head[..end_of_line].to_vec();
-        tail.header.push(b'\n');
+        // The header must end in a line, as lopdf wants it to.
+        head.iter().position(|&b| b == b'\n' || b == b'\r')?;
         let start = tail.start_of_xref()?;
         tail.sections(start)?;
         Some(tail)
@@ -270,6 +283,7 @@ impl<R: Read + Seek> Tail<R> {
     fn bytes(&mut self, offset: u64, len: u64) -> Option<Vec<u8>> {
         let len = len.min(self.len.checked_sub(offset)?);
         self.read = self.read.checked_add(len)?;
+        // ここで止まる本は断らずに全部開く道へ回す。正しい本でも起き、開けば読める。
         if self.read > MAX_READ {
             return None;
         }
@@ -408,42 +422,33 @@ impl<R: Read + Seek> Tail<R> {
         let mut body = b"1 0 obj\n".to_vec();
         body.extend_from_slice(&bytes[mark + 7..end]);
         body.extend_from_slice(b"\nendobj");
-        let document = read_alone(&self.header, &body, (1, 0))?;
-        let trailer = document.get_object((1, 0)).ok()?.as_dict().ok()?.clone();
+        let Object::Dictionary(trailer) = self.parse(&body).ok()?.object else {
+            return None;
+        };
         Some((entries, trailer))
     }
 
     /// The cross reference stream at `start`.
     fn stream(&mut self, start: u64) -> Option<(BTreeMap<u32, Entry>, Dictionary)> {
-        // The stream says its own length, which is not known before it is read.
         let mut wanted = 4096;
-        let (document, id, body) = loop {
-            let bytes = self.bytes(start, wanted)?;
-            let (number_, at) = number(&bytes, 0)?;
-            let (generation, _) = number(&bytes, skip_space(&bytes, at))?;
-            let id = (
-                u32::try_from(number_).ok()?,
-                u16::try_from(generation).ok()?,
-            );
-            if !begins_object(&bytes, id) {
-                return None;
+        let (id, stream) = loop {
+            let body = self.bytes(start, wanted)?;
+            match self.parse(&body) {
+                Ok(Indirect {
+                    id,
+                    object: Object::Stream(stream),
+                    ..
+                }) => break (id, stream),
+                // 読んだ分が物の途中で終わっていれば、広げて読み直す。
+                Ok(_) | Err(Failure::Syntax) => {}
+                Err(_) => return None,
             }
-            let found = read_alone(&self.header, &bytes, id).filter(|document| {
-                document
-                    .get_object(id)
-                    .and_then(Object::as_stream)
-                    .is_ok_and(|stream| !stream.content.is_empty())
-            });
-            if let Some(document) = found {
-                break (document, id, bytes);
-            }
-            if (bytes.len() as u64) < wanted || wanted >= MAX_OBJECT {
+            if (body.len() as u64) < wanted || wanted >= MAX_OBJECT {
                 return None;
             }
             wanted *= 4;
         };
-        let stream = document.get_object(id).ok()?.as_stream().ok()?;
-        if !stream.dict.has_type(b"XRef") || !exact(stream, &body) {
+        if !stream.dict.has_type(b"XRef") {
             return None;
         }
         let data = if stream.is_compressed() {
@@ -529,99 +534,162 @@ impl<R: Read + Seek> Tail<R> {
         begins_object(&bytes, id).then_some(bytes)
     }
 
-    /// Many objects are to be asked for: from now on the short objects that
-    /// follow one in the file are parsed with it, once for all of them.
-    pub(crate) fn read_ahead(&mut self) {
-        self.order = self
-            .entries
-            .iter()
-            .filter_map(|(&id, entry)| match *entry {
-                Entry::At { offset, generation } => Some((offset, id, generation)),
-                _ => None,
-            })
-            .collect();
-        self.order.sort_unstable();
+    /// 物 `number` は予算に入らない。
+    fn refuse(&mut self, number: u32) {
+        self.refused.insert(number);
+        self.over_budget = true;
     }
 
-    /// The object `id` at `offset` and the short objects after it, parsed as
-    /// one file and kept. `None` leaves `id` to be read alone.
-    fn batch(&mut self, id: ObjectId, offset: u64) -> Option<Object> {
-        let start = self.order.partition_point(|&(other, _, _)| other < offset);
-        let mut taken: Vec<(ObjectId, Vec<u8>)> = Vec::new();
-        for index in start..self.order.len().min(start.saturating_add(WINDOW)) {
-            let (at, number, generation) = self.order[index];
-            let other = (number, generation);
-            let next = self.order.get(index + 1).map_or(self.len, |next| next.0);
-            if other != id
-                && (next.saturating_sub(at) > MAX_AHEAD
-                    || self.parsed.contains(&other)
-                    || self.ahead.len() + taken.len() >= MAX_KEPT)
-            {
-                continue;
-            }
-            match self.body(other, at) {
-                // ストリームは展開が重いので、引かれるまで読まない。
-                Some(body) if other != id && body.windows(6).any(|w| w == b"stream") => {
-                    self.parsed.insert(other);
+    /// 物 1 つ分の予算を用意して `read` を呼び、なめた分を引く。予算で解けなければ
+    /// 覚える。
+    fn spend<T>(
+        &mut self,
+        read: impl FnOnce(&mut Budget) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let mut budget = Budget {
+            held: MAX_ITEM,
+            scanned: self.scanned,
+            unchecked: self.unchecked,
+        };
+        let found = read(&mut budget);
+        self.scanned = budget.scanned;
+        self.unchecked = budget.unchecked;
+        self.over_budget |= matches!(found, Err(Failure::Held | Failure::Scanned));
+        found
+    }
+
+    /// `body` の頭の物。
+    fn parse(&mut self, body: &[u8]) -> Result<Indirect, Failure> {
+        self.spend(|budget| pdf_parse::indirect(body, budget))
+    }
+
+    /// 表が `offset` にあると言う物 `id`。
+    fn at(&mut self, id: ObjectId, offset: u64) -> Option<Object> {
+        let body = self.body(id, offset)?;
+        let cut = offset + (body.len() as u64) < self.len;
+        match self.parse(&body) {
+            // 切った中身で終わりまで分からない値は、全部開く道に任せる。
+            Ok(found) => (found.id == id && (found.whole || !cut)).then_some(found.object),
+            Err(failure) => {
+                if failure == Failure::Held {
+                    self.refuse(id.0);
                 }
-                // 閉じていない物は、後ろに何を置くかで読み方が変わる。
-                Some(body) if number < CATALOG && closed(&body) => taken.push((other, body)),
-                _ if other == id => return None,
-                _ => {}
-            }
-            if taken.len() >= BATCH {
-                break;
+                None
             }
         }
-        let bodies = taken.iter().map(|(other, body)| (*other, body.as_slice()));
-        let mut document = made_up(&self.header, bodies)?;
-        for (other, _) in taken {
-            self.parsed.insert(other);
-            if let Some(object) = document.objects.remove(&other) {
-                self.ahead.insert(other, object);
-            }
-        }
-        self.ahead.remove(&id)
     }
 
-    /// The object stream `container`, read once and kept.
-    fn container(&mut self, container: u32) -> Option<&ObjectStream> {
-        if !self.containers.contains_key(&container) {
-            // A container is never inside another.
-            let Entry::At { offset, generation } = *self.entries.get(&container)? else {
-                return None;
-            };
-            let outer = (container, generation);
-            let body = self.body(outer, offset)?;
-            let document = read_alone(&self.header, &body, outer)?;
-            let stream = document.get_object(outer).ok()?.as_stream().ok()?;
-            // 全部読むときは、この型のストリームからだけ物を取り出す。
-            let kind = stream.dict.get(b"Type").and_then(Object::as_name);
-            if kind.ok() != Some(b"ObjStm".as_slice()) || !exact(stream, &body) {
-                return None;
-            }
-            let size = if stream.is_compressed() {
-                stream
-                    .decompressed_content_with_limit(MAX_INFLATED)
-                    .ok()?
-                    .len()
-            } else {
-                stream.content.len()
-            };
-            self.held = self.held.checked_add(size)?;
-            if self.held > MAX_HELD {
-                return None;
-            }
-            let objects = ObjectStream::new_with_limit(stream, Some(MAX_INFLATED)).ok()?;
-            self.containers.insert(container, objects);
+    /// 番号 `number` のオブジェクトストリームを展開して、位置の一覧を作る。
+    fn unpack(&mut self, number: u32) -> Option<Container> {
+        // A container is never inside another.
+        let Entry::At { offset, generation } = *self.entries.get(&number)? else {
+            return None;
+        };
+        let Object::Stream(mut stream) = self.at((number, generation), offset)? else {
+            return None;
+        };
+        // 全部読むときは、この型のストリームからだけ物を取り出す。
+        if !stream.dict.has_type(b"ObjStm") {
+            return None;
         }
-        self.containers.get(&container)
+        // 延べの残りより大きくは展開しない。
+        let left = MAX_UNPACKED.saturating_sub(self.unpacked);
+        let limit = left.min(MAX_INFLATED);
+        let mut content = if stream.is_compressed() {
+            match stream.decompressed_content_with_limit(limit) {
+                Ok(content) => content,
+                Err(_) => {
+                    if limit < MAX_INFLATED {
+                        self.refuse(number);
+                    }
+                    return None;
+                }
+            }
+        } else {
+            std::mem::take(&mut stream.content)
+        };
+        // 持つ量は確保で数えるので、余りは返す。
+        content.shrink_to_fit();
+        if content.len() > left {
+            self.refuse(number);
+            return None;
+        }
+        self.unpacked += content.len();
+        let members = if content.is_empty() {
+            Vec::new()
+        } else {
+            let first = stream.dict.get(b"First").and_then(Object::as_i64);
+            // lopdf は、数の書かれていないストリームを読まない。
+            stream.dict.get(b"N").and_then(Object::as_i64).ok()?;
+            match members(&content, usize::try_from(first.ok()?).ok()?) {
+                Ok(members) => members,
+                Err(Header::Unreadable) => return None,
+                Err(Header::TooMany) => {
+                    self.refuse(number);
+                    return None;
+                }
+            }
+        };
+        Some(Container { content, members })
+    }
+
+    /// オブジェクトストリーム `container` の中の、番号 `number` の物。
+    fn member(&mut self, container: u32, number: u32) -> Option<Object> {
+        if self.refused.contains(&container) {
+            return None;
+        }
+        if !self.containers.contains_key(&container) {
+            let opened = self.unpack(container)?;
+            while self.held.saturating_add(opened.size()) > MAX_HELD {
+                let Some(oldest) = self.opened.pop_front() else {
+                    break;
+                };
+                if let Some(dropped) = self.containers.remove(&oldest) {
+                    self.held -= dropped.size();
+                }
+            }
+            self.held += opened.size();
+            if self.held > MAX_HELD {
+                self.held -= opened.size();
+                self.refuse(container);
+                return None;
+            }
+            self.opened.push_back(container);
+            self.containers.insert(container, opened);
+        }
+        // 解析の間は中身を外に出し、終わったら戻す。
+        let held = self.containers.remove(&container)?;
+        let found = self.take_member(&held, number);
+        self.containers.insert(container, held);
+        found
+    }
+
+    /// `held` の中の、番号 `number` の物。
+    fn take_member(&mut self, held: &Container, number: u32) -> Option<Object> {
+        let from = held.members.partition_point(|&(other, _)| other < number);
+        let to = held.members.partition_point(|&(other, _)| other <= number);
+        // 同じ番号が並べば、解ける中の最後の物が残る。
+        for &(_, at) in held.members[from..to].iter().rev() {
+            let rest = &held.content[at as usize..];
+            match self.spend(|budget| pdf_parse::direct(rest, budget)) {
+                Ok(object) => return Some(object),
+                Err(Failure::Syntax) => {}
+                Err(failure) => {
+                    if failure == Failure::Held {
+                        self.refused.insert(number);
+                    }
+                    return None;
+                }
+            }
+        }
+        None
     }
 
     /// The object `id`.
     pub(crate) fn object(&mut self, id: ObjectId) -> Option<Object> {
+        // 回数で止まる本も、断らずに全部開く道へ回す。
         self.lookups += 1;
-        if self.lookups > MAX_LOOKUPS {
+        if self.lookups > MAX_LOOKUPS || self.refused.contains(&id.0) {
             return None;
         }
         match *self.entries.get(&id.0)? {
@@ -630,20 +698,15 @@ impl<R: Read + Seek> Tail<R> {
                 if generation != id.1 {
                     return None;
                 }
-                // 一度返した物は持たない。同じ物をもう一度引くことはまれである。
-                if let Some(object) = self.ahead.remove(&id) {
-                    return Some(object);
-                }
-                if !self.order.is_empty() {
-                    if let Some(object) = self.batch(id, offset) {
-                        return Some(object);
-                    }
-                }
-                let body = self.body(id, offset)?;
-                let document = read_alone(&self.header, &body, id)?;
-                document.get_object(id).ok().cloned()
+                self.at(id, offset)
             }
-            Entry::Inside { container } => self.container(container)?.objects.get(&id).cloned(),
+            // 中の物の世代は 0 である。
+            Entry::Inside { container } => {
+                if id.1 != 0 {
+                    return None;
+                }
+                self.member(container, id.0)
+            }
         }
     }
 
@@ -658,9 +721,13 @@ impl<R: Read + Seek> Tail<R> {
 
 #[cfg(test)]
 mod tests {
-    use lopdf::{dictionary, Document, Object, Stream};
+    use lopdf::{dictionary, Document, Object, ObjectId, SaveOptions, Stream};
 
     use super::Tail;
+
+    fn tail(bytes: Vec<u8>) -> Tail<std::io::Cursor<Vec<u8>>> {
+        Tail::open(std::io::Cursor::new(bytes), u64::MAX).unwrap()
+    }
 
     fn saved(mut doc: Document) -> Vec<u8> {
         let tree = doc.add_object(dictionary! { "Type" => "Pages", "Count" => 0 });
@@ -671,89 +738,283 @@ mod tests {
         bytes
     }
 
-    #[test]
-    fn what_was_read_ahead_and_given_is_not_read_ahead_again() {
+    fn packed(objects: Vec<Object>) -> (Vec<u8>, Vec<ObjectId>) {
         let mut doc = Document::with_version("1.7");
-        let ids: Vec<_> = (0..300)
-            .map(|n| doc.add_object(dictionary! { "N" => n }))
-            .collect();
-        let mut tail = Tail::open(std::io::Cursor::new(saved(doc)), u64::MAX).unwrap();
-        tail.read_ahead();
-        for (n, &id) in ids.iter().enumerate().rev() {
-            let object = tail.object(id).unwrap();
-            let got = object.as_dict().unwrap().get(b"N").unwrap();
-            assert_eq!(got.as_i64().unwrap(), n as i64);
-        }
-        // 残るのは、一度も引いていないカタログとページの木だけである。
-        assert!(tail.ahead.len() <= 2, "{} read again", tail.ahead.len());
+        let ids = objects.into_iter().map(|o| doc.add_object(o)).collect();
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog" });
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        let options = SaveOptions::builder()
+            .use_object_streams(true)
+            .use_xref_streams(true)
+            .build();
+        doc.save_with_options(&mut bytes, options).unwrap();
+        (bytes, ids)
     }
 
-    #[test]
-    fn a_stream_passed_over_is_not_looked_at_again() {
-        let mut doc = Document::with_version("1.7");
-        let first = doc.add_object(Object::Integer(1));
-        let stream = doc.add_object(Stream::new(dictionary! {}, b"abc".to_vec()));
-        let mut tail = Tail::open(std::io::Cursor::new(saved(doc)), u64::MAX).unwrap();
-        tail.read_ahead();
-        tail.object(first).unwrap();
-        assert!(tail.parsed.contains(&stream));
-    }
-
-    #[test]
-    fn what_is_read_ahead_and_not_asked_for_has_a_limit() {
-        let mut doc = Document::with_version("1.7");
-        let ids: Vec<_> = (0..20_000)
-            .map(|n| doc.add_object(dictionary! { "N" => n }))
-            .collect();
-        let mut tail = Tail::open(std::io::Cursor::new(saved(doc)), u64::MAX).unwrap();
-        tail.read_ahead();
-        for &id in ids.iter().step_by(super::BATCH) {
-            tail.object(id).unwrap();
-        }
-        assert!(
-            tail.ahead.len() <= super::MAX_KEPT,
-            "{} kept",
-            tail.ahead.len()
+    /// 番号 3 から始まる物を `content` の頭の組で指すオブジェクトストリーム 1 つの
+    /// ファイル。`listed` は相互参照に載せる中の物の数。
+    fn stream_of(header: &str, body: &[u8], listed: u32) -> Vec<u8> {
+        let mut file = b"%PDF-1.7\n".to_vec();
+        let at = file.len();
+        let content = [header.as_bytes(), body].concat();
+        file.extend_from_slice(
+            format!(
+                "1 0 obj\n<</Type/ObjStm/N 1/First {}/Length {}>>\nstream\n",
+                header.len(),
+                content.len()
+            )
+            .as_bytes(),
         );
+        file.extend_from_slice(&content);
+        file.extend_from_slice(b"\nendstream\nendobj\n");
+        let section = file.len();
+        let size = 3 + listed;
+        let mut entries = Vec::new();
+        entries.extend_from_slice(&[1]);
+        entries.extend_from_slice(&(at as u32).to_be_bytes());
+        entries.extend_from_slice(&[1]);
+        entries.extend_from_slice(&(section as u32).to_be_bytes());
+        for _ in 0..listed {
+            entries.extend_from_slice(&[2, 0, 0, 0, 1]);
+        }
+        file.extend_from_slice(
+            format!(
+                "2 0 obj\n<</Type/XRef/Size {size}/Root 1 0 R/W[1 4 0]/Index[1 {}]/Length {}>>\nstream\n",
+                2 + listed,
+                entries.len()
+            )
+            .as_bytes(),
+        );
+        file.extend_from_slice(&entries);
+        file.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{section}\n%%EOF\n").as_bytes(),
+        );
+        file
+    }
+
+    /// 物 1 つが予算に入らなければ、その物だけを断り、二度は読まない。
+    #[test]
+    fn an_object_over_the_budget_is_refused_once() {
+        let large = Object::Array(vec![Object::Array(Vec::new()); 200_000]);
+        let (bytes, ids) = packed(vec![large, Object::Integer(7)]);
+        let mut tail = tail(bytes);
+        assert!(tail.object(ids[0]).is_none());
+        assert!(tail.over_budget);
+        let scanned = tail.scanned;
+        for _ in 0..100 {
+            assert!(tail.object(ids[0]).is_none());
+        }
+        assert_eq!(tail.scanned, scanned);
+        assert_eq!(tail.object(ids[1]), Some(Object::Integer(7)));
+    }
+
+    /// 長さ `len` の文字列 1 つを持つ、縮めたオブジェクトストリームが `count` 個の
+    /// ファイルと、その文字列の番号。
+    fn compressed_streams(count: u32, len: usize) -> (Vec<u8>, Vec<ObjectId>) {
+        let mut file = b"%PDF-1.7\n".to_vec();
+        let mut entries = Vec::new();
+        let mut entry = |kind: u8, value: usize| {
+            entries.push(kind);
+            entries.extend_from_slice(&u32::try_from(value).unwrap().to_be_bytes());
+        };
+        // 番号 1 から `count` がストリーム、続く `count` 個がその中の文字列。
+        for n in 1..=count {
+            let header = format!("{} 0 ", count + n);
+            let text = format!("({})", "a".repeat(len));
+            let mut stream = Stream::new(dictionary! {}, [header.clone(), text].concat().into());
+            stream.compress().unwrap();
+            entry(1, file.len());
+            file.extend_from_slice(
+                format!(
+                    "{n} 0 obj\n<</Type/ObjStm/N 1/First {}/Filter/FlateDecode/Length {}>>\nstream\n",
+                    header.len(),
+                    stream.content.len()
+                )
+                .as_bytes(),
+            );
+            file.extend_from_slice(&stream.content);
+            file.extend_from_slice(b"\nendstream\nendobj\n");
+        }
+        for n in 1..=count {
+            entry(2, n as usize);
+        }
+        let section = file.len();
+        entry(1, section);
+        let last = 2 * count + 1;
+        file.extend_from_slice(
+            format!(
+                "{last} 0 obj\n<</Type/XRef/Size {}/Root 1 0 R/W[1 4 0]/Index[1 {last}]/Length {}>>\nstream\n",
+                last + 1,
+                entries.len()
+            )
+            .as_bytes(),
+        );
+        file.extend_from_slice(&entries);
+        file.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{section}\n%%EOF\n").as_bytes(),
+        );
+        (file, (count + 1..=2 * count).map(|n| (n, 0)).collect())
+    }
+
+    /// 中身の合計が多くても、古いストリームを捨てて全部の物を返す。
+    #[test]
+    fn old_object_streams_make_room_for_new_ones() {
+        let (bytes, ids) = compressed_streams(50, 1 << 20);
+        let mut tail = tail(bytes);
+        for &id in ids.iter().chain(ids.iter().take(10)) {
+            assert!(tail.object(id).is_some(), "{id:?}");
+            assert!(tail.held <= super::MAX_HELD, "{}", tail.held);
+        }
+        assert!(!tail.over_budget);
+    }
+
+    /// 読み直しは、展開した量の延べで止まる。
+    #[test]
+    fn inflating_again_and_again_has_a_limit() {
+        let (bytes, ids) = compressed_streams(50, 1 << 20);
+        let mut tail = tail(bytes);
+        let found = ids
+            .iter()
+            .cycle()
+            .take(600)
+            .take_while(|&&id| tail.object(id).is_some())
+            .count();
+        assert!((200..300).contains(&found), "{found}");
+        assert!(tail.over_budget);
+        assert!(tail.unpacked <= super::MAX_UNPACKED);
+    }
+
+    /// 同じ所を指す組は、引かれた物の分しか解かない。
+    #[test]
+    fn only_the_object_asked_for_is_parsed() {
+        let header: String = (3..2003).map(|n| format!("{n} 0 ")).collect();
+        let body = format!("[{}]", " ".repeat(100_000));
+        let mut tail = tail(stream_of(&header, body.as_bytes(), 2000));
+        assert!(tail.object((3, 0)).is_some());
+        assert!(super::MAX_SCANNED - tail.scanned < 1 << 20);
+    }
+
+    /// 何度も引けば、なめた量の予算で止まる。
+    #[test]
+    fn what_is_looked_through_has_a_limit() {
+        let body = format!("[{}]", " ".repeat(1 << 20));
+        let mut tail = tail(stream_of("3 0 ", body.as_bytes(), 1));
+        let found = (0..300).filter(|_| tail.object((3, 0)).is_some()).count();
+        assert!(found < 300, "{found}");
+        assert!(tail.over_budget);
+    }
+
+    /// lopdf が違う読み方をし得る頭は、読めないとする（断ったことにはしない）。
+    #[test]
+    fn a_header_of_another_form_is_not_read() {
+        for header in [
+            "x 3 0 ",
+            "+3 0 ",
+            "3\x0b0 ",
+            "3\u{a0}0 ",
+            "3 4294967296 ",
+            "4294967296 0 ",
+        ] {
+            let mut tail = tail(stream_of(header, b"(a)", 1));
+            assert_eq!(tail.object((3, 0)), None, "{header:?}");
+            assert!(!tail.over_budget);
+        }
+        let mut tail = tail(stream_of("3\t0\r\n%c\n", b"(a)", 1));
+        assert!(tail.object((3, 0)).is_some());
+    }
+
+    /// 全部読むときと同じ物を返す。同じ番号が並ぶ頭と、奇数個の頭を含む。
+    #[test]
+    fn members_are_the_ones_lopdf_takes() {
+        for (header, body) in [
+            ("3 0 3 4 ", &b"(a) (b)"[..]),
+            ("3 0 3 4 ", b"(a) junk"),
+            ("3 0 9 ", b"(a)"),
+            ("3 2 ", b"  % c\n [1 2] tail"),
+            ("3 99 ", b"(a)"),
+            ("3 0 ", b"   "),
+        ] {
+            let bytes = stream_of(header, body, 1);
+            let full = Document::load_mem(&bytes).unwrap();
+            let expected = full.get_object((3, 0)).ok().cloned();
+            assert_eq!(tail(bytes).object((3, 0)), expected, "{header:?}");
+        }
+    }
+
+    /// 同じ番号の組が多く、どれも終わりまで探してから解けないと分かる中身。なめた量の
+    /// 予算で止まる。
+    #[test]
+    fn searching_to_the_end_in_vain_is_counted() {
+        let header = "3 0 ".repeat(100_000);
+        for body in ["%", "("] {
+            let body = format!("{body}{}", "a".repeat(3 << 20));
+            let mut tail = tail(stream_of(&header, body.as_bytes(), 1));
+            assert_eq!(tail.object((3, 0)), None);
+            assert!(tail.over_budget);
+            assert!(tail.scanned < 4 << 20, "{}", tail.scanned);
+        }
+    }
+
+    /// 取り消しは、解析をまたいで決まった量ごとに確かめる。
+    #[test]
+    fn cancelling_is_seen_between_short_parses() {
+        let header = "3 0 ".repeat(100_000);
+        for body in [")".to_string(), format!("%{}", "a".repeat(1 << 16))] {
+            let mut tail = tail(stream_of(&header, body.as_bytes(), 1));
+            let token = crate::CancelToken::new();
+            let _watch = crate::cancel::watch(Some(&token));
+            let (found, looks) = crate::cancel::tests::cancelling_at(3, || tail.object((3, 0)));
+            assert_eq!(found, None);
+            assert_eq!(looks, 3);
+            let spent = super::MAX_SCANNED - tail.scanned;
+            assert!(spent < 1 << 20, "{spent}");
+        }
+    }
+
+    /// 切った中身の終わりで止まった値は返さない。全部開く道は、全部の字を読む。
+    #[test]
+    fn a_value_cut_off_is_not_given() {
+        let mut file = b"%PDF-1.7\n".to_vec();
+        let at = file.len();
+        file.extend_from_slice(b"1 0 obj\n");
+        let cut = usize::try_from(super::MAX_OBJECT).unwrap();
+        // 読む分の終わりが、数の 2 桁目の後に来る。
+        file.resize(at + cut - 2, b' ');
+        file.extend_from_slice(b"12345\nendobj\n");
+        let section = file.len();
+        file.extend_from_slice(
+            format!(
+                "xref\n0 2\n0000000000 65535 f \n{at:010} 00000 n \ntrailer\n\
+                 <</Size 2/Root 1 0 R>>\nstartxref\n{section}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let full = Document::load_mem(&file).unwrap();
+        assert_eq!(full.get_object((1, 0)).unwrap(), &Object::Integer(12345));
+        assert_eq!(tail(file).object((1, 0)), None);
+    }
+
+    /// 長さの書かれていないオブジェクトストリームは、読めないとする。
+    #[test]
+    fn a_stream_without_its_length_is_not_read() {
+        let mut bytes = stream_of("3 0 ", b"(a)", 1);
+        let key = b"/Length 7";
+        let at = bytes.windows(key.len()).position(|w| w == key).unwrap();
+        bytes[at..at + key.len()].copy_from_slice(b"         ");
+        let mut tail = tail(bytes);
+        assert_eq!(tail.object((3, 0)), None);
+        assert!(!tail.over_budget);
     }
 
     #[test]
     fn the_times_objects_are_asked_for_have_a_limit() {
         let mut doc = Document::with_version("1.7");
         let id = doc.add_object(Object::Integer(1));
-        let mut tail = Tail::open(std::io::Cursor::new(saved(doc)), u64::MAX).unwrap();
+        let mut tail = tail(saved(doc));
         for _ in 0..super::MAX_LOOKUPS {
             assert!(tail.object(id).is_some());
         }
         assert_eq!(tail.object(id), None);
-    }
-
-    #[test]
-    fn an_object_is_closed_when_its_end_is_outside_strings() {
-        for body in [
-            "1 0 obj\n<</T (a\\)b (c) d)>>\nendobj",
-            "1 0 obj % (\n[1 2]\nendobj\nxref",
-        ] {
-            assert!(super::closed(body.as_bytes()), "{body}");
-        }
-        for body in [
-            "1 0 obj\n(abc\nendobj\n",
-            "1 0 obj\n<</T (a\\)>>\nendobj",
-            "1 0 obj 1",
-        ] {
-            assert!(!super::closed(body.as_bytes()), "{body}");
-        }
-    }
-
-    #[test]
-    fn streams_are_not_read_ahead() {
-        let mut doc = Document::with_version("1.7");
-        let first = doc.add_object(Object::Integer(1));
-        let stream = doc.add_object(Stream::new(dictionary! {}, b"abc".to_vec()));
-        let mut tail = Tail::open(std::io::Cursor::new(saved(doc)), u64::MAX).unwrap();
-        tail.read_ahead();
-        tail.object(first).unwrap();
-        assert!(!tail.ahead.contains_key(&stream));
-        assert!(tail.object(stream).unwrap().as_stream().is_ok());
     }
 }

@@ -5539,6 +5539,15 @@ mod tests {
         assert_eq!(info.navigation().unwrap().toc(), book.toc());
     }
 
+    #[test]
+    fn the_cover_of_a_protected_book_is_not_known() {
+        let info =
+            crate::open_info_reader(std::io::Cursor::new(&fixture(true)), crate::Format::Kfx)
+                .unwrap();
+        assert_eq!(info.protection(), crate::Protection::Drm);
+        assert!(!info.is_cover_known() && !info.has_all_warnings());
+    }
+
     /// どの確認の所で取り消しても、取り消しの誤りになる。
     #[test]
     fn cancelling_while_kfx_is_read_in_part_is_an_error() {

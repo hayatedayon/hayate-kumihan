@@ -776,7 +776,7 @@ LayoutWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterFailed
 LeftOutImage | struct [non_exhaustive] | { id: ImageId, href: Option<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance, PositionedBoxes, MathGlyphs, SelectorMatching, StyleRules, Svg, SvgText, CssBytes, BaseReferences, FontBytes, TocEntries, ImageBytes, EntryBytes, StyleSheets, MediaOverlays, Chapters, TextPositions, GeneratedText, CounterNames }
+Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance, PositionedBoxes, MathGlyphs, SelectorMatching, StyleRules, Svg, SvgText, CssBytes, BaseReferences, FontBytes, TocEntries, ImageBytes, EntryBytes, StyleSheets, MediaOverlays, Chapters, TextPositions, GeneratedText, CounterNames, InfoBytes }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 LineBox | struct | {  ..private }

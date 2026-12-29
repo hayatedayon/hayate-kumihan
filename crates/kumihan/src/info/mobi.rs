@@ -1,13 +1,12 @@
-//! The facts of a MOBI or AZW3 book from its header records and cover, through
-//! the parsers the full opening uses. 目次を頼まれたときは、KF8 の本なら目次と
-//! 章の区切りの索引も読む。本文は読まない。
+//! MOBI と AZW3 の書誌を、見出しのレコードと表紙から、全部開くときと同じ
+//! 解析の関数で読む。目次を頼まれたときは、KF8 の本なら目次と章の区切りの
+//! 索引も読む。本文は読まない。
 
 use std::io::{Read, Seek};
 use std::path::Path;
 
 use super::{attach, BookInfo, BookNavigation, ChapterInfo, Limits};
-use crate::book::Cover;
-use crate::book::Result;
+use crate::book::{BookWarning, BookWarningKind, Cover, Result};
 use crate::formats::Format;
 use crate::mobi::{chapter_href, read_bibliography};
 use crate::Protection;
@@ -70,7 +69,13 @@ pub(super) fn read<R: Read + Seek>(
             Protection::Unprotected
         },
         renditions: Vec::new(),
-        warnings: Vec::new(),
+        warnings: match found.contents_over_budget {
+            true => vec![BookWarning {
+                kind: BookWarningKind::LimitReached(crate::Limit::InfoBytes),
+                href: None,
+            }],
+            false => Vec::new(),
+        },
         cover_read: true,
         all_warnings: false,
         navigation: contents,

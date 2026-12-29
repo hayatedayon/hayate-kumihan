@@ -7,7 +7,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hayate_kumihan::{BookInfo, Format, OpenOptions};
+use hayate_kumihan::{BookInfo, BookWarningKind, Format, OpenOptions};
 
 // No `unsafe` was added to the library itself: the `unsafe impl` below is a
 // test-only allocator that counts allocations, and a test binary is not
@@ -104,6 +104,41 @@ fn measured(bytes: &[u8], format: Format) -> (usize, usize, BookInfo) {
     (calls, peak, info)
 }
 
+/// `book` の目次の索引に、題の字のレコードを 16 MiB 分足す。
+fn with_long_labels(book: &[u8]) -> Vec<u8> {
+    let be = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    let count = usize::from(u16::from_be_bytes([book[76], book[77]]));
+    let mut ends: Vec<usize> = (1..count).map(|i| be(book, 78 + 8 * i) as usize).collect();
+    ends.push(book.len());
+    let mut records: Vec<Vec<u8>> = ends
+        .iter()
+        .enumerate()
+        .map(|(i, &end)| book[be(book, 78 + 8 * i) as usize..end].to_vec())
+        .collect();
+    // 目次の索引の番号は、頭の 244 バイト目にある。データのレコード 1 つと
+    // 字のレコード 1 つの後ろに足す。
+    let index = be(&records[0], 244) as usize;
+    let added = index + 3;
+    records[index][52..56].copy_from_slice(&2u32.to_be_bytes());
+    // 後ろにあるのは FDST だけで、頭の 192 バイト目が指している。
+    assert_eq!(be(&records[0], 192) as usize, added);
+    records[0][192..196].copy_from_slice(&(added as u32 + 1).to_be_bytes());
+    records.insert(added, vec![0; 16 * 1024 * 1024]);
+    let mut file = book[..78].to_vec();
+    file[76..78].copy_from_slice(&(records.len() as u16).to_be_bytes());
+    let mut at = 78 + 8 * records.len() + 2;
+    for (i, record) in records.iter().enumerate() {
+        file.extend_from_slice(&(at as u32).to_be_bytes());
+        file.extend_from_slice(&(i as u32).to_be_bytes());
+        at += record.len();
+    }
+    file.extend_from_slice(&[0; 2]);
+    records
+        .iter()
+        .for_each(|record| file.extend_from_slice(record));
+    file
+}
+
 #[test]
 fn reading_the_contents_in_part_allocates_little_for_each_page() {
     // KF8 は本文を読まないので、大きさは索引の行の数で決まる。
@@ -121,4 +156,17 @@ fn reading_the_contents_in_part_allocates_little_for_each_page() {
     // 1 ページあたりの回数はおよそ 160 回、最大値はおよそ 570 バイト。
     assert!(calls < 200 * PAGES, "{calls} allocations");
     assert!(peak < 700 * PAGES, "peak {peak} bytes");
+
+    // 題の字が多すぎる本は、本を開かずに、目次なしと警告で答える。
+    let bytes = with_long_labels(kf8);
+    let (_, peak, info) = measured(&bytes, Format::Mobi);
+    assert!(info.navigation().is_none());
+    let kinds: Vec<_> = info.warnings().iter().map(|warning| warning.kind).collect();
+    assert_eq!(
+        kinds,
+        [BookWarningKind::LimitReached(
+            hayate_kumihan::Limit::InfoBytes
+        )]
+    );
+    assert!(peak < 24 * 1024 * 1024, "peak {peak} bytes");
 }

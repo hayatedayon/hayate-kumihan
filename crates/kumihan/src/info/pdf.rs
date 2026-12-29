@@ -1,7 +1,7 @@
-//! The facts of a PDF, from its cross reference table, its information
-//! dictionary and the count of its page tree. No page is parsed, and most
-//! files are read only where those are. 目次を頼まれたときは、ページの木の
-//! 全部とアウトラインも読む。ページの中身は読まない。
+//! PDF の書誌を、相互参照の表、文書の情報の辞書、ページの木の数から読む。
+//! ページは解かず、ほとんどのファイルはそれらのある所だけを読む。目次を
+//! 頼まれたときは、ページの木の全部とアウトラインも読む。ページの中身は
+//! 読まない。
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
@@ -11,9 +11,12 @@ use std::rc::Rc;
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
 use super::{BookInfo, BookNavigation, ChapterInfo, Protection};
-use crate::book::{Metadata, PageProgressionDirection, PublicationRendition, Result};
+use crate::book::{
+    BookWarning, BookWarningKind, Metadata, PageProgressionDirection, PublicationRendition, Result,
+};
 use crate::formats::Format;
 use crate::pdf::{Held, Lock, Objects, MAX_PAGES, MAX_PDF_BYTES};
+use crate::pdf_tail::parsed_size;
 use crate::pdf_tail::Tail;
 use crate::WritingMode;
 
@@ -79,10 +82,39 @@ pub(super) fn in_part<R: Read + Seek>(
     navigation: bool,
 ) -> Option<BookInfo> {
     let mut tail = Tail::open(source, MAX_PDF_BYTES)?;
+    let mut known = None;
+    let found = read_tail(&mut tail, path, password, navigation, &mut known);
+    if found.is_some() || !tail.over_budget || tail.trailer().has(b"Encrypt") {
+        return found;
+    }
+    // 予算で断った本は、本を開いても大きいので、開かずに警告を添えて答える。
+    let mut info = match known {
+        Some((information, pages)) => facts(information, pages, path),
+        None => BookInfo::closed(Format::Pdf, stem(path), Protection::Unprotected),
+    };
+    info.warnings.push(limit_reached(crate::Limit::InfoBytes));
+    Some(info)
+}
+
+fn limit_reached(limit: crate::Limit) -> BookWarning {
+    BookWarning {
+        kind: BookWarningKind::LimitReached(limit),
+        href: None,
+    }
+}
+
+/// [`in_part`] の読み。ページの数まで分かったら `known` に控える。
+fn read_tail<R: Read + Seek>(
+    tail: &mut Tail<R>,
+    path: &Path,
+    password: Option<&str>,
+    navigation: bool,
+    known: &mut Option<(Information, usize)>,
+) -> Option<BookInfo> {
     if tail.trailer().has(b"Encrypt") {
         // Only a file that stays locked is told here: one that opens is
         // decrypted by the full reading.
-        let Lock::Password = crate::pdf::lock_in_part(&mut tail, password)?? else {
+        let Lock::Password = crate::pdf::lock_in_part(tail, password)?? else {
             return None;
         };
         return Some(BookInfo::closed(
@@ -117,19 +149,20 @@ pub(super) fn in_part<R: Read + Seek>(
     if !navigation {
         return Some(facts(information, pages, path));
     }
-    tail.read_ahead();
-    let page_ids = page_ids(&mut tail, tree)?;
+    *known = Some((information.clone(), pages));
+    let page_ids = page_ids(tail, tree)?;
     let page_index: HashMap<ObjectId, usize> = page_ids
         .iter()
         .enumerate()
         .map(|(index, &id)| (id, index))
         .collect();
     let mut source = Reading {
-        tail: &mut tail,
+        tail,
         failed: false,
         held: HashMap::new(),
+        held_size: 0,
     };
-    let toc = crate::pdf::outline_toc(&mut source, catalog, &page_index);
+    let (toc, cut) = crate::pdf::outline_toc(&mut source, catalog, &page_index).ok()?;
     // 引けなかった物があれば、項目が欠けたかもしれない。
     if source.failed {
         return None;
@@ -143,6 +176,9 @@ pub(super) fn in_part<R: Read + Seek>(
         })
         .collect();
     let mut info = facts(information, page_ids.len(), path);
+    if cut {
+        info.warnings.push(limit_reached(crate::Limit::TocEntries));
+    }
     info.navigation = Some(Box::new(BookNavigation {
         toc,
         landmarks: Vec::new(),
@@ -160,19 +196,26 @@ const MAX_TREE_DEPTH: usize = 32;
 /// 返し、ほかは `None`: 参照でない子、2 度現れる物、辞書でない物、`Page` でも
 /// `Pages` でもない物。
 fn page_ids<R: Read + Seek>(tail: &mut Tail<R>, root: &Dictionary) -> Option<Vec<ObjectId>> {
+    /// `node` の子の番号。節を放してから降りるので、これだけを写す。
+    fn kids<R: Read + Seek>(tail: &mut Tail<R>, node: &Dictionary) -> Option<Vec<ObjectId>> {
+        tail.resolve(node.get(b"Kids").ok()?)?
+            .as_array()
+            .ok()?
+            .iter()
+            .map(|kid| kid.as_reference().ok())
+            .collect()
+    }
     fn walk<R: Read + Seek>(
         tail: &mut Tail<R>,
-        node: &Dictionary,
+        kids_: Vec<ObjectId>,
         depth: usize,
         seen: &mut HashSet<ObjectId>,
         pages: &mut Vec<ObjectId>,
     ) -> Option<()> {
-        let kids = tail.resolve(node.get(b"Kids").ok()?)?;
-        for kid in kids.as_array().ok()? {
+        for id in kids_ {
             if crate::cancel::check().is_err() {
                 return None;
             }
-            let id = kid.as_reference().ok()?;
             if !seen.insert(id) {
                 return None;
             }
@@ -180,14 +223,18 @@ fn page_ids<R: Read + Seek>(tail: &mut Tail<R>, root: &Dictionary) -> Option<Vec
             let kid = kid.as_dict().ok()?;
             match kid.get_type().ok()? {
                 b"Page" if pages.len() < MAX_PAGES => pages.push(id),
-                b"Pages" if depth < MAX_TREE_DEPTH => walk(tail, kid, depth + 1, seen, pages)?,
+                b"Pages" if depth < MAX_TREE_DEPTH => {
+                    let below = kids(tail, kid)?;
+                    walk(tail, below, depth + 1, seen, pages)?;
+                }
                 _ => return None,
             }
         }
         Some(())
     }
     let mut pages = Vec::new();
-    walk(tail, root, 0, &mut HashSet::new(), &mut pages)?;
+    let top = kids(tail, root)?;
+    walk(tail, top, 0, &mut HashSet::new(), &mut pages)?;
     (!pages.is_empty()).then_some(pages)
 }
 
@@ -196,15 +243,24 @@ struct Reading<'a, R> {
     tail: &'a mut Tail<R>,
     failed: bool,
     /// 2 度目に引いた物から持つ。同じ物を何度指されても、写すのは 2 度までになる。
-    /// 目次の項目のように 1 度しか引かない物は、持たない。
+    /// 目次の項目のように 1 度しか引かない物は、引いた印（`None`）だけが残る。
     held: HashMap<ObjectId, Option<Rc<Object>>>,
+    /// `held` に持っている物の、解析した後の大きさの見積もりの和。
+    held_size: usize,
 }
+
+/// 一部読みが引いた物を持ち続ける量の上限（解析した後の大きさの見積もり）。超える分は
+/// 持たずに、引かれるたびに解き直す。解き直しの量は [`Tail`] の予算が抑える。
+const MAX_HELD_SIZE: usize = 16 * 1024 * 1024;
 
 impl<R: Read + Seek> Objects for Reading<'_, R> {
     fn follow<'v>(&mut self, value: &'v Object) -> Option<Held<'v>>
     where
         Self: 'v,
     {
+        if self.failed {
+            return None;
+        }
         let found = match value {
             Object::Reference(id) => match self.held.get(id) {
                 Some(Some(object)) => Some(Held::Shared(object.clone())),
@@ -215,8 +271,15 @@ impl<R: Read + Seek> Objects for Reading<'_, R> {
                         .object(*id)
                         .filter(|object| !matches!(object, Object::Reference(_)))
                         .map(|object| {
+                            let size = if again { parsed_size(&object) } else { 0 };
                             let object = Rc::new(object);
-                            self.held.insert(*id, again.then(|| object.clone()));
+                            let room = self.held_size.saturating_add(size) <= MAX_HELD_SIZE;
+                            if again && room {
+                                self.held_size += size;
+                                self.held.insert(*id, Some(object.clone()));
+                            } else {
+                                self.held.insert(*id, None);
+                            }
                             Held::Shared(object)
                         })
                 }
@@ -226,10 +289,14 @@ impl<R: Read + Seek> Objects for Reading<'_, R> {
         self.failed |= found.is_none();
         found
     }
+
+    fn stopped(&self) -> bool {
+        self.failed
+    }
 }
 
 /// The texts of the information dictionary that are facts of the book.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Information {
     title: Option<String>,
     author: Option<String>,
@@ -297,6 +364,7 @@ fn facts(information: Information, pages: usize, path: &Path) -> BookInfo {
 
 #[cfg(test)]
 mod tests {
+    use crate::book::BookWarningKind;
     use std::io::Cursor;
 
     use lopdf::{dictionary, SaveOptions, Stream};
@@ -429,6 +497,31 @@ mod tests {
 
     fn whole(bytes: &[u8], password: Option<&str>) -> Option<BookInfo> {
         read(bytes, Path::new("name.pdf"), password)
+    }
+
+    /// 全部読んだ文書の物を 1 つずつ引き、同じ物が返ることを確かめる。
+    fn same_objects_as_lopdf(bytes: &[u8]) -> usize {
+        let document = Document::load_mem(bytes).unwrap();
+        let mut tail = Tail::open(Cursor::new(bytes), MAX_PDF_BYTES).unwrap();
+        let mut compared = 0;
+        for (&id, object) in &document.objects {
+            // 一部読みは、相互参照とオブジェクトのストリームを物としては引かない。
+            if let Object::Stream(stream) = object {
+                if stream.dict.has_type(b"XRef") || stream.dict.has_type(b"ObjStm") {
+                    continue;
+                }
+            }
+            assert_eq!(tail.object(id).as_ref(), Some(object), "{id:?}");
+            compared += 1;
+        }
+        compared
+    }
+
+    #[test]
+    fn the_objects_of_the_samples_are_the_ones_lopdf_reads() {
+        for bytes in samples() {
+            assert!(same_objects_as_lopdf(&bytes) > 3);
+        }
     }
 
     fn samples() -> Vec<Vec<u8>> {
@@ -685,16 +778,20 @@ mod tests {
             text("missing"),
             text(&long),
         ];
-        let count = destinations.len() + 1;
+        let count = destinations.len() + 3;
         let ids: Vec<_> = (0..count).map(|_| doc.new_object_id()).collect();
         for (index, &id) in ids.iter().enumerate() {
             let mut item = dictionary! {
                 "Parent" => outlines,
                 "Title" => text(&format!("item {index}")),
             };
+            // 末尾の 3 つは動作。ほかの文書へ飛ぶ動作の名前は、この本の名前ではない。
             match destinations.get(index) {
                 Some(destination) => item.set("Dest", destination.clone()),
-                None => item.set("A", dictionary! { "S" => "GoTo", "D" => text("c") }),
+                None => {
+                    let kind = ["GoTo", "GoToR", "GoToE"][index - destinations.len()];
+                    item.set("A", dictionary! { "S" => kind, "D" => text("c") });
+                }
             }
             if let Some(&next) = ids.get(index + 1) {
                 item.set("Next", next);
@@ -726,7 +823,17 @@ mod tests {
 
     #[test]
     fn destinations_written_as_names_lead_to_their_pages() {
-        let expected = [Some(1), Some(2), Some(3), Some(0), None, None, Some(3)];
+        let expected = [
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(0),
+            None,
+            None,
+            Some(3),
+            None,
+            None,
+        ];
         for modern in [false, true] {
             let bytes = named_book(modern);
             let chapters = |navigation: &BookNavigation| -> Vec<Option<usize>> {
@@ -775,6 +882,57 @@ mod tests {
             let error = read(at).0.expect_err("cancelled");
             assert_eq!(error.kind(), crate::ErrorKind::Cancelled, "at look {at}");
         }
+    }
+
+    /// 一部読みが持つ量の上限を超える本は、開かずに、目次なしと警告で答える。
+    /// 目次の項目が、大きい配列を 2 度ずつ指す。
+    #[test]
+    fn a_book_that_would_make_a_partial_reading_hold_too_much_has_no_contents() {
+        let mut doc = Document::with_version("1.7");
+        let tree = doc.new_object_id();
+        let page = doc.add_object(dictionary! { "Type" => "Page", "Parent" => tree });
+        doc.objects.insert(
+            tree,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Count" => 1, "Kids" => vec![page.into()],
+            }),
+        );
+        // 空の配列の並びは、解析すると 1 つ 3 バイトの字句が数百バイトになる。
+        let large: Vec<_> = (0..3)
+            .map(|_| doc.add_object(vec![Object::Array(Vec::new()); 200_000]))
+            .collect();
+        let outlines = doc.new_object_id();
+        let ids: Vec<_> = (0..large.len() * 2).map(|_| doc.new_object_id()).collect();
+        for (index, &id) in ids.iter().enumerate() {
+            let mut item = dictionary! {
+                "Parent" => outlines,
+                "Title" => Object::string_literal("t"),
+                "Dest" => large[index / 2],
+            };
+            if let Some(&next) = ids.get(index + 1) {
+                item.set("Next", next);
+            }
+            doc.objects.insert(id, Object::Dictionary(item));
+        }
+        doc.objects.insert(
+            outlines,
+            Object::Dictionary(dictionary! { "Type" => "Outlines", "First" => ids[0] }),
+        );
+        let catalog = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => tree, "Outlines" => outlines,
+        });
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let info = contents_in_part(&bytes).unwrap();
+        assert!(info.navigation().is_none() && !info.has_all_warnings());
+        assert_eq!(info.chapter_count(), Some(1));
+        let kinds: Vec<_> = info.warnings().iter().map(|warning| warning.kind).collect();
+        assert_eq!(
+            kinds,
+            [BookWarningKind::LimitReached(crate::Limit::InfoBytes)]
+        );
     }
 
     fn contents_in_part(bytes: &[u8]) -> Option<BookInfo> {

@@ -95,9 +95,25 @@ pub struct BookInfo {
 /// | MOBI6 and every other format | the whole book | as opened |
 ///
 /// The chapters of a MOBI6 book end at marks in its text, so it is read whole,
-/// as are a PDF, a KF8 book and a KFX book whose parts are not of the plain shape. Read in part, a
-/// book can give its contents although text that was not read is broken and
-/// opening it fails.
+/// as is a PDF, a KF8 book or a KFX book that cannot be read in part: parts it
+/// needs are over the size limits of a partial reading, compressed where that
+/// is not taken, or not laid out as expected, or a KFX book names no cover.
+///
+/// A PDF or a KF8 book whose parts would take too much memory once read (for
+/// example very large objects, or more labels than a partial reading takes) is
+/// not opened for that: it comes with no contents and the warning
+/// [`BookWarningKind::LimitReached`](crate::BookWarningKind::LimitReached) with
+/// [`Limit::InfoBytes`](crate::Limit::InfoBytes). Asked for without the
+/// contents, such a PDF comes with the same warning, and without a number of
+/// chapters when that could not be told. The entries of a table of contents past
+/// the cap on the length of the titles are left out, with
+/// [`Limit::TocEntries`](crate::Limit::TocEntries).
+///
+/// A book read in part can give its contents although text that was not read is
+/// broken and opening it fails. Its warnings are not collected (see
+/// [`BookInfo::has_all_warnings`]). In a file made to say different things in
+/// different places, the contents read in part may differ from those of the
+/// opened book.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct BookNavigation {
@@ -232,7 +248,8 @@ impl BookInfo {
     }
 
     /// Whether [`BookInfo::warnings`] is what [`Book::warnings`] would say.
-    /// The facts read without opening a book say `false`: open the book to
+    /// The facts read without opening a book say `false`, although
+    /// [`BookInfo::warnings`] may then hold some of them: open the book to
     /// know.
     pub fn has_all_warnings(&self) -> bool {
         self.all_warnings
@@ -266,9 +283,11 @@ impl BookInfo {
 
     /// Whether the book is fixed layout: pages that are not typeset anew.
     ///
-    /// `None` for a protected book when what can be read does not say.
-    /// [`Book::info`] always knows it, and a `Some` is what opening the book
-    /// would say.
+    /// `None` for a protected book when what can be read does not say, and
+    /// from [`open_info`] for a PDF that is not opened in full: a PDF is fixed
+    /// layout only when every page is nothing but an image, which takes the
+    /// content of every page to tell. [`Book::info`] always knows it, and a
+    /// `Some` is what opening the book would say.
     pub fn is_fixed_layout(&self) -> Option<bool> {
         self.fixed_layout
     }
@@ -519,21 +538,25 @@ fn read_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
         if let Some(info) = pdf::in_part(file, path, options.password.as_deref(), true) {
             return Ok(info);
         }
+        crate::cancel::check()?;
     }
     #[cfg(feature = "mobi")]
     if options.navigation && format == Format::Mobi {
         // 失敗は、全部開く道が同じように失敗して伝える。
         if let Ok(info) = mobi::read(file()?, path, limits, true) {
-            if info.navigation.is_some() {
+            // 目次が大きすぎる本は、開いても大きいので、開かずに警告を添えて答える。
+            if info.navigation.is_some() || !info.warnings.is_empty() {
                 return Ok(info);
             }
         }
+        crate::cancel::check()?;
     }
     #[cfg(feature = "kfx")]
     if options.navigation && format == Format::Kfx {
         if let Ok(Some(info)) = kfx::read(file()?, path, limits, true) {
             return Ok(info);
         }
+        crate::cancel::check()?;
     }
     if options.navigation && opens_for_contents(format) {
         let (plain, whole) = split_for_contents(options);
@@ -593,20 +616,24 @@ fn read_from<R: Read + Seek>(
         if let Some(info) = pdf::in_part(&mut *reader, Path::new(""), password, true) {
             return Ok(info);
         }
+        crate::cancel::check()?;
     }
     #[cfg(feature = "mobi")]
     if options.navigation && format == Format::Mobi {
         if let Ok(info) = mobi::read(&mut *reader, no_title, limits, true) {
-            if info.navigation.is_some() {
+            // 目次が大きすぎる本は、開いても大きいので、開かずに警告を添えて答える。
+            if info.navigation.is_some() || !info.warnings.is_empty() {
                 return Ok(info);
             }
         }
+        crate::cancel::check()?;
     }
     #[cfg(feature = "kfx")]
     if options.navigation && format == Format::Kfx {
         if let Ok(Some(info)) = kfx::read(&mut *reader, no_title, limits, true) {
             return Ok(info);
         }
+        crate::cancel::check()?;
     }
     if options.navigation && opens_for_contents(format) {
         let (plain, whole) = split_for_contents(options);

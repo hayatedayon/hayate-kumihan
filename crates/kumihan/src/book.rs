@@ -755,6 +755,9 @@ impl std::fmt::Display for BookWarning {
             BookWarningKind::LimitReached(Limit::TocEntries) => {
                 "entries of the table of contents left out at the limit"
             }
+            BookWarningKind::LimitReached(Limit::InfoBytes) => {
+                "left out at the limit of reading the facts of a book alone"
+            }
             BookWarningKind::LimitReached(_) => "left out at a limit",
             BookWarningKind::ChapterMissing => "chapter is not in the book",
             BookWarningKind::ResourceMissing => "resource is not in the book",

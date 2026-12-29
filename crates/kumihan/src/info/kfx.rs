@@ -1,6 +1,6 @@
-//! The facts of a KFX book from the head of its container and its cover,
-//! through the parsers the full opening uses. 目次を頼まれたときは、読む順・
-//! section・storyline・目次の部品も読む。文章の部品は読まない。
+//! KFX の書誌を、コンテナの頭と表紙から、全部開くときと同じ解析の関数で
+//! 読む。目次を頼まれたときは、読む順・section・storyline・目次の部品も読む。
+//! 文章の部品は読まない。
 
 use std::io::{Read, Seek};
 use std::path::Path;

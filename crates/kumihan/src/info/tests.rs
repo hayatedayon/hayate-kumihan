@@ -572,6 +572,8 @@ mod zips {
         assert_eq!(info.protection(), Protection::PasswordRequired);
         assert_eq!(info.chapter_count(), None);
         assert_eq!(info.cover(), None);
+        // 鍵の掛かった表紙は、読んでいない。
+        assert!(!info.is_cover_known() && !info.has_all_warnings());
         assert!(open_bytes(&locked, Format::Cbz).is_err());
         // One encrypted page is enough for opening to fail.
         let partly = lock(comic, &["p1.png"]);

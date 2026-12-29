@@ -294,6 +294,8 @@ mod pagination;
 #[cfg(feature = "pdf")]
 mod pdf;
 #[cfg(feature = "pdf")]
+mod pdf_parse;
+#[cfg(feature = "pdf")]
 mod pdf_tail;
 #[cfg(test)]
 mod positioned_tests;
@@ -1671,6 +1673,11 @@ pub enum Limit {
     /// 64. The names after those are not made, so `counter()` reads them as 0, on the screen and in
     /// the accessibility tree.
     CounterNames,
+    /// The cap on what is held and read when only the facts of a book are
+    /// read, as by [`open_info`]. What did not fit, such as
+    /// the table of contents, is left out; opening the book with
+    /// [`open`] may get it.
+    InfoBytes,
 }
 
 /// What a [`LayoutWarning`] is about.
