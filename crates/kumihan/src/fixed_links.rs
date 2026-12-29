@@ -8,7 +8,7 @@ use crate::layout::{declares_transform, SvgDrawn, TextArea, MAX_SVG_BYTES, MAX_S
 use crate::xml_text::XmlText;
 use quick_xml::events::{BytesStart, Event};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// 1 ページから拾うリンクの数の上限。
 pub(crate) const MAX_PICTURE_LINKS: usize = 256;
@@ -612,12 +612,15 @@ pub(crate) fn resolve_area(
 const MAX_PREFIX_TRIES: usize = 4;
 
 /// 字の矩形を要る `svg` の字面なら、`id` の無い `text` に `id` を足した写し。
-pub(crate) fn mark_texts(markup: &str) -> Cow<'_, str> {
+pub(crate) fn mark_texts(markup: &str) -> (Cow<'_, str>, HashSet<String>) {
     let mut reader = quick_xml::Reader::from_str(markup);
     reader.config_mut().check_end_names = false;
     let mut marked = String::new();
     let mut copied = 0;
     let mut count = 0;
+    let mut linked = HashSet::new();
+    // 開いている `text` の `id`。
+    let mut text: Option<String> = None;
     // 本の `id` と同じ名前にしない。名前を探すたびに字面の全体を読むので、回数を限り、
     // どれも使われていれば印を付けない。
     let mut prefix = String::from("knh-text-");
@@ -625,19 +628,30 @@ pub(crate) fn mark_texts(markup: &str) -> Cow<'_, str> {
     while markup.contains(&prefix) {
         tries += 1;
         if tries == MAX_PREFIX_TRIES || crate::cancel::is_cancelled() {
-            return Cow::Borrowed(markup);
+            return (Cow::Borrowed(markup), linked);
         }
         prefix.insert(prefix.len() - 1, 'x');
     }
     loop {
         if crate::cancel::is_cancelled() {
-            return Cow::Borrowed(markup);
+            return (Cow::Borrowed(markup), HashSet::new());
         }
         match reader.read_event() {
+            Ok(Event::Empty(e)) if local_name(e.name().as_ref()) == "a" => {
+                linked.extend(text.clone());
+            }
+            Ok(Event::End(e)) if local_name(e.name().as_ref()) == "text" => text = None,
             Ok(Event::Start(e)) => {
                 let name = e.name();
                 let full = name.as_ref();
-                if local_name(full) != "text" || attr(&e, "id").is_some() {
+                if local_name(full) == "a" {
+                    linked.extend(text.clone());
+                }
+                if local_name(full) != "text" {
+                    continue;
+                }
+                if let Some(id) = attr(&e, "id") {
+                    text = Some(id);
                     continue;
                 }
                 // 開きの札は `<`・中身・`>` の順なので、名前の直後はここ。
@@ -646,7 +660,9 @@ pub(crate) fn mark_texts(markup: &str) -> Cow<'_, str> {
                     break;
                 };
                 marked.push_str(before);
-                marked.push_str(&format!(" id=\"{prefix}{count}\""));
+                let id = format!("{prefix}{count}");
+                marked.push_str(&format!(" id=\"{id}\""));
+                text = Some(id);
                 copied = at;
                 count += 1;
             }
@@ -655,10 +671,10 @@ pub(crate) fn mark_texts(markup: &str) -> Cow<'_, str> {
         }
     }
     if count == 0 {
-        return Cow::Borrowed(markup);
+        return (Cow::Borrowed(markup), linked);
     }
     marked.push_str(&markup[copied..]);
-    Cow::Owned(marked)
+    (Cow::Owned(marked), linked)
 }
 
 /// 字の矩形を引く鍵。
@@ -699,12 +715,34 @@ struct OpenText<'a> {
     inside: Vec<usize>,
     /// 空白でない字と、その字が入る `a` の番号。
     chars: Vec<(char, Option<usize>)>,
+    /// 開いている、字にしない要素の数。
+    other: usize,
+    /// 描く側と字の数え方がずれうる形がある。
+    unsure: bool,
+}
+
+/// 中の字を描く要素。
+fn holds_letters(name: &str) -> bool {
+    matches!(local_name(name), "tspan" | "a" | "textPath")
 }
 
 impl OpenText<'_> {
     /// 置いた字を本文の字と順に突き合わせ、`a` と並びごとの矩形にする。順も中身も合わなければ
     /// `None`。右から左の字は置く順が本文と違うので、初めから分けない。
     fn split(&self) -> Option<Vec<(usize, [f32; 4])>> {
+        if self.unsure || !self.drawn.linked {
+            return None;
+        }
+        // 並びが 1 つだけで `a` も 1 つだけなら、字を突き合わせずに全体を付ける。
+        if self.drawn.letters.is_empty() {
+            let mut links = self.chars.iter().filter_map(|c| c.1);
+            let Some(only) = links.next() else {
+                return Some(Vec::new());
+            };
+            return links
+                .all(|at| at == only)
+                .then(|| vec![(only, self.drawn.area)]);
+        }
         let right_to_left = |c| {
             matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}'
                 | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
@@ -718,12 +756,8 @@ impl OpenText<'_> {
         let mut last = None;
         for letter in &self.drawn.letters {
             let mut link = None;
-            for (i, c) in letter
-                .text
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .enumerate()
-            {
+            let text = self.drawn.written.get(letter.text.clone())?;
+            for (i, c) in text.chars().filter(|c| !c.is_whitespace()).enumerate() {
                 let &(written, at) = chars.next()?;
                 if written != c {
                     return None;
@@ -732,7 +766,7 @@ impl OpenText<'_> {
                     link = at.map(|at| (letter.run, at));
                 }
             }
-            if letter.text.chars().all(char::is_whitespace) {
+            if text.chars().all(char::is_whitespace) {
                 continue;
             }
             match (link, areas.last_mut()) {
@@ -789,6 +823,7 @@ fn anchor_areas(
     let mut broken = false;
     let lettering: HashMap<TextId<'_>, &TextArea> = texts
         .iter()
+        .rev()
         .map(|(id, area)| (TextId(id.as_str().into()), area))
         .collect();
     // `text` の字を読む。実体の宣言は文書の頭にある。
@@ -828,15 +863,20 @@ fn anchor_areas(
                 if anchors.last().is_some_and(|a| a.1 == depth) {
                     anchors.pop();
                 }
+                if let Some(inside) = text.as_mut().filter(|t| t.depth < depth) {
+                    inside.other -= usize::from(!holds_letters(e.name().as_ref()));
+                }
                 if text.as_ref().is_some_and(|t| t.depth == depth) {
-                    if let Some(done) = text.take() {
-                        // `a` が 1 つなら `text` の全体、2 つ以上なら字ごと。
-                        if let [only] = done.inside[..] {
-                            widen(&mut lettered[only], done.drawn.area);
-                        } else if !done.inside.is_empty() {
-                            for (at, area) in done.split().unwrap_or_default() {
-                                lettered[at].push(area);
+                    if let Some(done) = text.take().filter(|t| !t.inside.is_empty()) {
+                        match (done.split(), &done.inside[..]) {
+                            (Some(areas), _) => {
+                                for (at, area) in areas {
+                                    lettered[at].push(area);
+                                }
                             }
+                            // 分けられず `a` が 1 つなら、`text` の全体。
+                            (None, &[only]) => widen(&mut lettered[only], done.drawn.area),
+                            (None, _) => {}
                         }
                     }
                 }
@@ -848,7 +888,7 @@ fn anchor_areas(
                 break;
             }
             Ok(event) => {
-                let inside = text.as_mut().filter(|t| !t.drawn.letters.is_empty());
+                let inside = text.as_mut().filter(|t| t.drawn.linked);
                 // 実体の宣言は、字を読まない間も覚える。
                 if inside.is_none() && !matches!(event, Event::DocType(_)) {
                     continue;
@@ -859,12 +899,7 @@ fn anchor_areas(
                     continue;
                 };
                 // 描く側が字にしない要素（`title` など）と、描かない要素の字は数えない。
-                let drawn = skipped.is_empty()
-                    && open
-                        .iter()
-                        .skip(inside.depth + 1)
-                        .all(|(name, ..)| matches!(local_name(name), "tspan" | "a" | "textPath"));
-                if letters && drawn {
+                if letters && skipped.is_empty() && inside.other == 0 {
                     let link = anchors
                         .last()
                         .filter(|a| a.1 > inside.depth && !open.last().is_some_and(|o| o.2))
@@ -958,8 +993,16 @@ fn anchor_areas(
                     drawn,
                     inside: Vec::new(),
                     chars: Vec::new(),
+                    other: 0,
+                    unsure: false,
                 });
             }
+        }
+        if let Some(inside) = text.as_mut().filter(|t| t.depth < depth) {
+            // 描く側と字の数え方がずれうる形（別の名前空間の要素、`tref`）は、字ごとに分けない。
+            inside.unsure |=
+                name == "tref" || full_name.contains(':') || attr(&e, "xmlns").is_some();
+            inside.other += usize::from(!empty && !holds_letters(&full_name));
         }
         if name == "a" && !skipping && found.len() < MAX_PICTURE_LINKS {
             let href = href_of(&e)
@@ -1002,31 +1045,42 @@ fn anchor_areas(
     if !(width > 0.0 && height > 0.0) {
         return Some(Vec::new());
     }
+    let mut areas: Vec<(String, Vec<[f32; 4]>)> = found
+        .into_iter()
+        .zip(lettered)
+        .map(|((href, Bounds([x0, y0, x1, y1])), mut letters)| {
+            let shapes = (x0 <= x1 && y0 <= y1).then(|| {
+                [
+                    ((x0 - left) / width).clamp(0.0, 1.0),
+                    ((y0 - top) / height).clamp(0.0, 1.0),
+                    ((x1 - left) / width).clamp(0.0, 1.0),
+                    ((y1 - top) / height).clamp(0.0, 1.0),
+                ]
+            });
+            if let Some(shapes) = shapes {
+                widen(&mut letters, shapes);
+            }
+            letters.retain(|area| area[2] > area[0] && area[3] > area[1]);
+            (href, letters)
+        })
+        .filter(|(_, letters)| !letters.is_empty())
+        .collect();
+    // 矩形の数の上限。どの `a` にも 1 つは残し、残りを前の `a` から配る。
+    let mut spare = MAX_PICTURE_LINKS.saturating_sub(areas.len());
+    for (_, letters) in &mut areas {
+        let more = (letters.len() - 1).min(spare);
+        spare -= more;
+        letters.truncate(1 + more);
+    }
     Some(
-        found
+        areas
             .into_iter()
-            .zip(lettered)
-            .flat_map(|((href, Bounds([x0, y0, x1, y1])), mut letters)| {
-                let shapes = (x0 <= x1 && y0 <= y1).then(|| {
-                    [
-                        ((x0 - left) / width).clamp(0.0, 1.0),
-                        ((y0 - top) / height).clamp(0.0, 1.0),
-                        ((x1 - left) / width).clamp(0.0, 1.0),
-                        ((y1 - top) / height).clamp(0.0, 1.0),
-                    ]
-                });
-                if let Some(shapes) = shapes {
-                    widen(&mut letters, shapes);
-                }
-                letters
-                    .into_iter()
-                    .filter(|area| area[2] > area[0] && area[3] > area[1])
-                    .map(move |area| PictureLink {
-                        area,
-                        href: href.clone(),
-                    })
+            .flat_map(|(href, letters)| {
+                letters.into_iter().map(move |area| PictureLink {
+                    area,
+                    href: href.clone(),
+                })
             })
-            .take(MAX_PICTURE_LINKS)
             .collect(),
     )
 }
@@ -1047,7 +1101,7 @@ mod tests {
 
     #[test]
     fn the_added_ids_are_not_ids_of_the_book() {
-        let marked = mark_texts(r#"<svg><g id="knh-text-0"/><text>a</text></svg>"#);
+        let marked = mark_texts(r#"<svg><g id="knh-text-0"/><text>a</text></svg>"#).0;
         assert_eq!(marked.matches(r#"id="knh-text-0""#).count(), 1, "{marked}");
         assert!(marked.contains(r#"<text id="knh-textx-0">"#), "{marked}");
     }
@@ -1058,7 +1112,7 @@ mod tests {
             .map(|x| format!("<g id=\"knh-text{}-0\"/>", "x".repeat(x)))
             .collect();
         let markup = format!("<svg>{taken}<text>a</text></svg>");
-        assert!(matches!(mark_texts(&markup), Cow::Borrowed(_)));
+        assert!(matches!(mark_texts(&markup).0, Cow::Borrowed(_)));
     }
 
     #[test]
@@ -1067,7 +1121,7 @@ mod tests {
         token.cancel();
         let _watch = crate::cancel::watch(Some(&token));
         let markup = "<svg><text>a</text></svg>";
-        assert!(matches!(mark_texts(markup), Cow::Borrowed(_)));
+        assert!(matches!(mark_texts(markup).0, Cow::Borrowed(_)));
     }
 
     #[test]
@@ -1083,7 +1137,9 @@ mod tests {
             .map(|i| {
                 let area = TextArea {
                     area: [0.0, 0.0, 1.0, 1.0],
+                    linked: false,
                     letters: Vec::new(),
+                    written: String::new(),
                 };
                 (format!("t{i}"), area)
             })
@@ -1092,6 +1148,7 @@ mod tests {
         let drawn = SvgDrawn {
             size: (10.0, 10.0),
             texts,
+            linked: Default::default(),
         };
         inline_links(&markup, &drawn);
         let compared = ID_COMPARISONS.with(std::cell::Cell::get);

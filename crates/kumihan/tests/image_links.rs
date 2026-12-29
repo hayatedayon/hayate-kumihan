@@ -515,6 +515,106 @@ fn a_link_over_two_lines_of_a_text_is_an_area_on_each_line() {
     assert_eq!(at_part(&pages[0], image, 0.5, 0.25), None);
 }
 
+/// `inside` を 1 行の `text` にした絵で、割合 `xs` の所の行き先と、矩形の数。
+#[cfg(feature = "svg")]
+fn hits<const N: usize>(inside: &str, xs: [f32; N]) -> (usize, [Option<String>; N]) {
+    let pages = lay(&inline_svg("200 100", "", inside), false);
+    let image = pages[0].images().next().unwrap().rect();
+    let at = xs.map(|x| at_part(&pages[0], image, x, 0.45).map(String::from));
+    (pages[0].links().len(), at)
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn a_single_link_in_a_text_covers_only_its_own_letters() {
+    let inside = one_line("<a xlink:href=\"d.xhtml\">あ</a>いう");
+    let target = Some(TARGET.to_string());
+    assert_eq!(hits(&inside, [0.1, 0.3, 0.5]), (1, [target, None, None]));
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn the_only_link_with_letters_in_a_text_of_one_run_covers_it() {
+    let inside = one_line("<a xlink:href=\"d.xhtml\">ああ</a><a xlink:href=\"d.xhtml#n\"> </a>");
+    let target = Some(TARGET.to_string());
+    assert_eq!(hits(&inside, [0.1, 0.3]), (1, [target.clone(), target]));
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn hidden_letters_and_nested_links_keep_the_letters_apart() {
+    let target = Some(TARGET.to_string());
+    let second = Some(SECOND.to_string());
+    let hidden = one_line(
+        "<a xlink:href=\"d.xhtml\">あ<tspan visibility=\"hidden\">い</tspan></a><a xlink:href=\"d.xhtml#n\">う</a>",
+    );
+    assert_eq!(
+        hits(&hidden, [0.1, 0.3, 0.5]),
+        (2, [target.clone(), None, second.clone()])
+    );
+    let nested = one_line("<a xlink:href=\"d.xhtml\">あ<a xlink:href=\"d.xhtml#n\">い</a>う</a>");
+    assert_eq!(
+        hits(&nested, [0.1, 0.3, 0.5]),
+        (3, [target.clone(), second.clone(), target.clone()])
+    );
+    let combined =
+        one_line("<a xlink:href=\"d.xhtml\">か&#x3099;</a><a xlink:href=\"d.xhtml#n\">う</a>");
+    assert_eq!(hits(&combined, [0.1, 0.3]), (2, [target, second]));
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn letters_the_markup_does_not_show_are_not_split_between_links() {
+    let tref = "<defs><text id=\"s\">あ</text></defs>".to_string()
+        + &one_line("<a xlink:href=\"d.xhtml\"><tref xlink:href=\"#s\"/></a><a xlink:href=\"d.xhtml#n\">う</a>");
+    let foreign = one_line(
+        "<x:a xmlns:x=\"urn:x\">あ</x:a><a xlink:href=\"d.xhtml\">い</a><a xlink:href=\"d.xhtml#n\">う</a>",
+    );
+    for inside in [tref, foreign] {
+        let pages = lay(&inline_svg("200 100", "", &inside), false);
+        assert!(pages.iter().all(|p| p.links().is_empty()), "{inside}");
+    }
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn every_link_of_a_picture_keeps_an_area_at_the_limit() {
+    let lines: String = (0..300)
+        .map(|i| format!("<tspan x=\"0\" y=\"{}\">あ</tspan>", 1.0 + 0.3 * i as f32))
+        .collect();
+    let inside = format!(
+        "<text font-size=\"1\"><a xlink:href=\"d.xhtml\">{lines}</a><a xlink:href=\"d.xhtml#n\"><tspan x=\"100\" y=\"50\">う</tspan></a></text>"
+    );
+    let pages = lay(&inline_svg("200 100", "", &inside), false);
+    let links = pages[0].links();
+    let count = |href: &str| links.iter().filter(|l| l.target().href() == href).count();
+    assert_eq!((count(TARGET), count(SECOND)), (255, 1));
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn a_copy_of_a_text_does_not_move_the_areas_of_its_links() {
+    let text = "<text id=\"t\" x=\"0\" y=\"40\" font-size=\"40\"><a xlink:href=\"d.xhtml\">あ</a>い</text>";
+    for inside in [
+        format!("{text}<use xlink:href=\"#t\" y=\"50\"/>"),
+        format!("<use xlink:href=\"#t\" y=\"50\"/>{text}"),
+    ] {
+        let pages = lay(&inline_svg("200 100", "", &inside), false);
+        let image = pages[0].images().next().unwrap().rect();
+        assert_eq!(
+            pages[0].links().len(),
+            1,
+            "{inside}: {:?}",
+            pages[0].links()
+        );
+        assert_eq!(
+            at_part(&pages[0], image, 0.1, 0.3),
+            Some(TARGET),
+            "{inside}"
+        );
+    }
+}
+
 #[cfg(feature = "svg")]
 #[test]
 fn letters_in_right_to_left_order_are_not_split_between_links() {

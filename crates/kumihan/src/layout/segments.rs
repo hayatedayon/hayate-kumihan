@@ -2960,8 +2960,12 @@ fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
                             let markup: Arc<[u8]> = written.clone().unwrap_or_else(|| b.into());
                             // `a` の無い `svg` は、印も矩形も作らない。
                             #[cfg(all(feature = "svg", feature = "epub"))]
+                            let mut linked = None;
+                            #[cfg(all(feature = "svg", feature = "epub"))]
                             let anchored = anchored_text(&markup).map(|text| {
-                                match crate::fixed_links::mark_texts(text) {
+                                let (marked, texts) = crate::fixed_links::mark_texts(text);
+                                linked = Some(texts);
+                                match marked {
                                     std::borrow::Cow::Borrowed(_) => markup.clone(),
                                     std::borrow::Cow::Owned(marked) => marked.into_bytes().into(),
                                 }
@@ -2969,6 +2973,10 @@ fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
                             #[cfg(all(feature = "svg", feature = "epub"))]
                             let markup = anchored.clone().unwrap_or(markup);
                             let mut drawn = SvgDrawn::default();
+                            #[cfg(all(feature = "svg", feature = "epub"))]
+                            {
+                                drawn.linked = linked.unwrap_or_default();
+                            }
                             // `a` の無い `svg` では、何も集めない。
                             #[cfg(all(feature = "svg", feature = "epub"))]
                             let wants_drawn = anchored.is_some();

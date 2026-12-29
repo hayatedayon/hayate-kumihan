@@ -796,18 +796,21 @@ impl Page {
     /// `clip-path` or a mask are still inside the rectangle.
     ///
     /// An `a` element inside an `<svg>` written in a chapter is an area over
-    /// its shapes, images and text as the picture is drawn. A `text` element
-    /// holding one link is covered as a whole. In a `text` holding two or
-    /// more, each link covers the advance of its own letters, one rectangle
-    /// for each run of them (a new line or style starts a run). Such a `text`
-    /// gets none when it has right-to-left letters, or when the letters drawn
-    /// do not match the letters written. An `a` that is itself inside a nested
-    /// `svg`, `use` or an element with a CSS `transform`, and an SVG file
-    /// shown by `img` get none. A CSS `transform` in the `style` attribute of the `svg` element
-    /// moves the areas with the picture; one given to it by a style sheet
-    /// inside the picture does not, and an `!important` one there is applied to
-    /// the picture as well. An SVG file shown as a page whose `svg` element has
-    /// a CSS `transform` gets no area.
+    /// its shapes, images and text as the picture is drawn. A link around a
+    /// `text` element covers the whole of it. A link inside a `text` element
+    /// covers the advance of its own letters, one rectangle for each run of
+    /// them (a new line or style starts a run). When the letters cannot be
+    /// told apart (right-to-left letters, or letters drawn that do not match
+    /// the letters written), a `text` holding one link is covered as a whole
+    /// and one holding two or more gets no area. An `a` that is itself inside
+    /// a nested `svg`, `use` or an element with a CSS `transform`, and an SVG
+    /// file shown by `img` get none. A CSS `transform` in the `style`
+    /// attribute of the `svg` element moves the areas with the picture; one
+    /// given to it by a style sheet inside the picture does not, and an
+    /// `!important` one there is applied to the picture as well. An SVG file
+    /// shown as a page whose `svg` element has a CSS `transform` gets no area.
+    /// One picture has at most 256 rectangles; each link in it keeps at least
+    /// one.
     ///
     /// Where rectangles overlap, the later one wins (see
     /// [`Page::link_at_point`]). The order of the rectangles is otherwise
