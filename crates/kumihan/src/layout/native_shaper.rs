@@ -751,6 +751,7 @@ impl NativeShaper {
         let mut glyphs: Vec<Sg> = Vec::new();
         let mut words = Vec::new();
         let mut start_word = 0;
+        self.singles.new_section();
         for (end_lb, _) in unicode_linebreak::linebreaks(span) {
             if spec.stop.is_some_and(super::RunShared::cancelled) {
                 break;
@@ -1292,8 +1293,12 @@ impl NativeShaper {
                 let found = (sg.glyph.glyph_id != 0)
                     .then(|| self.cache.single(id, rtl, spec, run))
                     .flatten();
-                if let (Some(unit), Some(face)) = (found, fs.face(id, spec.weight.0)) {
-                    self.singles.insert(spec, rtl, c, face, unit);
+                if let Some(unit) = found {
+                    if let Some(slot) = self.singles.slot_for(spec, rtl) {
+                        if let Some(face) = fs.face(id, spec.weight.0) {
+                            self.singles.store(slot, c, face, unit);
+                        }
+                    }
                 }
             }
         }
@@ -1640,8 +1645,11 @@ const SINGLE_SLOTS: usize = 4;
 const SINGLE_ENTRIES: usize = 4096;
 /// 1 つの枠が持つ面の数の上限。
 const SINGLE_FACES: usize = 8;
+/// 1 章で枠を捨てる回数の上限。枠の数より多くの書式が語ごとに替わる章では、捨てては作るだけで表が
+/// 効かないので、この回数の後は新しい書式の枠を作らない（今ある枠は使い続ける）。
+const SINGLE_EVICTIONS: u32 = 16;
 /// これより字の少ない章では、表を持たない。同じ字がくり返し出ないうちに章が終わり、表の確保が増える
-/// だけになる。
+/// だけになる。章の字数は `limit_to_chapter` で受け取るので、呼ばない使い方では表を持つ。
 const SINGLE_MIN_CHARS: usize = 1024;
 
 /// 1 字の語の結果の表。仮名や漢字は 1 字ずつの語になるので、同じ書式で同じ字をもう 1 度組むときは、
@@ -1655,8 +1663,13 @@ struct Singles {
     slots: Vec<Slot>,
     /// 全部の枠の字の数。
     total: usize,
-    /// 前に引いた枠（本文は同じ書式が続く）。
-    last: usize,
+    /// いまの区間の書式で引いた結果（右から左か、枠の番号。枠が無ければ `None`）。区間の中では
+    /// 書式が変わらないので、語ごとに書式を比べない（右から左かは語ごとに違いうる）。
+    current: Option<(bool, Option<usize>)>,
+    /// 区間の頭で枠を引くたびに進める。いちばん長く使っていない枠を捨てるのに使う。
+    clock: u64,
+    /// この章で枠を捨てた回数。
+    evictions: u32,
     /// 短い章では覚えない。
     off: bool,
 }
@@ -1666,6 +1679,8 @@ struct Slot {
     format: Format,
     chars: HashMap<char, Single, foldhash::fast::RandomState>,
     faces: Vec<Arc<Face>>,
+    /// 最後に使ったときの `clock`。
+    used: u64,
 }
 
 /// 1 字の語の結果を変える、字のほかの全部。字の大きさと斜体の見せかけは、引いた後で字形に付ける。
@@ -1757,20 +1772,30 @@ impl Format {
 }
 
 impl Singles {
+    /// 書式の違う区間に移る前に呼ぶ。
+    fn new_section(&mut self) {
+        self.current = None;
+    }
+
+    /// `spec` は、前の `new_section` の後で同じでなければならない。
     fn find(&mut self, spec: &Spec<'_>, rtl: bool) -> Option<usize> {
-        if self
-            .slots
-            .get(self.last)
-            .is_some_and(|slot| slot.format.is(spec, rtl))
-        {
-            return Some(self.last);
+        if let Some((of, at)) = self.current {
+            if of == rtl {
+                debug_assert!(at.is_none_or(|at| self.slots[at].format.is(spec, rtl)));
+                return at;
+            }
         }
-        let at = self
-            .slots
-            .iter()
-            .position(|slot| slot.format.is(spec, rtl))?;
-        self.last = at;
-        Some(at)
+        let at = self.slots.iter().position(|slot| slot.format.is(spec, rtl));
+        if let Some(at) = at {
+            self.touch(at);
+        }
+        self.current = Some((rtl, at));
+        at
+    }
+
+    fn touch(&mut self, at: usize) {
+        self.clock += 1;
+        self.slots[at].used = self.clock;
     }
 
     fn get(&mut self, spec: &Spec<'_>, rtl: bool, c: char) -> Option<(Arc<Face>, Unit)> {
@@ -1787,32 +1812,41 @@ impl Singles {
         Some((Arc::clone(&slot.faces[usize::from(single.face)]), unit))
     }
 
-    /// 上限の内なら覚える。枠が足りなければ、いちばん古い枠を捨てる。
-    fn insert(&mut self, spec: &Spec<'_>, rtl: bool, c: char, face: Arc<Face>, unit: Unit) {
+    /// この書式の字を覚える枠。無ければ作り、枠が足りなければ、いちばん長く使っていない枠を捨てる。
+    /// 覚えられないときは `None`。
+    fn slot_for(&mut self, spec: &Spec<'_>, rtl: bool) -> Option<usize> {
         if self.off {
-            return;
+            return None;
         }
-        let at = match self.find(spec, rtl) {
-            Some(at) => at,
-            None if self.total >= SINGLE_ENTRIES && self.slots.len() < SINGLE_SLOTS => return,
-            None => {
-                if self.slots.len() >= SINGLE_SLOTS {
-                    self.evict_oldest();
-                }
-                self.slots.push(Slot {
-                    format: Format::of(spec, rtl),
-                    chars: HashMap::default(),
-                    faces: Vec::new(),
-                });
-                self.last = self.slots.len() - 1;
-                self.last
+        if let Some(at) = self.find(spec, rtl) {
+            return (self.total < SINGLE_ENTRIES).then_some(at);
+        }
+        let at = if self.slots.len() < SINGLE_SLOTS {
+            if self.total >= SINGLE_ENTRIES {
+                return None;
             }
+            self.slots.push(Slot {
+                format: Format::of(spec, rtl),
+                chars: HashMap::default(),
+                faces: Vec::new(),
+                used: 0,
+            });
+            self.slots.len() - 1
+        } else {
+            if self.evictions >= SINGLE_EVICTIONS {
+                return None;
+            }
+            self.evict_oldest(Format::of(spec, rtl))
         };
-        if self.total >= SINGLE_ENTRIES {
-            return;
-        }
+        self.touch(at);
+        self.current = Some((rtl, Some(at)));
+        (self.total < SINGLE_ENTRIES).then_some(at)
+    }
+
+    /// `slot_for` が返した枠に覚える。
+    fn store(&mut self, at: usize, c: char, face: Arc<Face>, unit: Unit) {
         let slot = &mut self.slots[at];
-        let face = match slot.faces.iter().position(|kept| Arc::ptr_eq(kept, &face)) {
+        let face = match slot.faces.iter().position(|kept| kept.id == face.id) {
             Some(at) => at,
             None if slot.faces.len() < SINGLE_FACES => {
                 slot.faces.push(face);
@@ -1832,18 +1866,29 @@ impl Singles {
         }
     }
 
+    /// いちばん長く使っていない枠を `format` の枠にして、その番号を返す。表の入れ物は使い回す。
     // 捨てる回数を、測るときに呼び出しの数で数えられるようにする。
     #[inline(never)]
-    fn evict_oldest(&mut self) {
-        let slot = self.slots.remove(0);
+    fn evict_oldest(&mut self, format: Format) -> usize {
+        self.evictions += 1;
+        let mut at = 0;
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.used < self.slots[at].used {
+                at = i;
+            }
+        }
+        let slot = &mut self.slots[at];
         self.total -= slot.chars.len();
-        self.last = 0;
+        slot.chars.clear();
+        slot.faces.clear();
+        slot.format = format;
+        at
     }
 
     fn clear(&mut self) {
         self.slots.clear();
         self.total = 0;
-        self.last = 0;
+        self.current = None;
     }
 }
 
@@ -3462,13 +3507,54 @@ mod tests {
             y_offset: 0,
         };
         let spec = spec_for("DejaVu Sans");
+        shaper.singles.new_section();
         for c in (0x4E00..)
             .filter_map(char::from_u32)
             .take(2 * super::SINGLE_ENTRIES)
         {
-            shaper.singles.insert(&spec, false, c, face.clone(), unit);
+            if let Some(at) = shaper.singles.slot_for(&spec, false) {
+                shaper.singles.store(at, c, face.clone(), unit);
+            }
         }
         assert_eq!(held(&shaper), super::SINGLE_ENTRIES);
+    }
+
+    /// 枠が足りないときは、いちばん長く使っていない枠を捨て、捨てる回数は上限で止まる。
+    #[test]
+    fn the_table_of_single_characters_evicts_the_slot_unused_the_longest() {
+        let (mut fs, _) = crate::test_faces::font_system("ja");
+        let mut shaper = super::NativeShaper::new(usize::MAX);
+        let shape = |shaper: &mut super::NativeShaper, fs: &mut _, weight| {
+            let mut spec = spec_for("DejaVu Sans");
+            spec.weight = fontdb::Weight(weight);
+            shaper.shape_line(fs, "a", &spec, &ShapeLevels::Detect);
+        };
+        let weights = |shaper: &super::NativeShaper| {
+            let mut weights: Vec<u16> = shaper
+                .singles
+                .slots
+                .iter()
+                .map(|slot| slot.format.weight.0)
+                .collect();
+            weights.sort_unstable();
+            weights
+        };
+        // 400 は間で使い続けるので、後から出た書式に押し出されない。
+        for weight in [400, 100, 200, 300, 400, 500, 400, 600] {
+            shape(&mut shaper, &mut fs, weight);
+        }
+        assert_eq!(weights(&shaper), [300, 400, 500, 600]);
+        assert_eq!(shaper.singles.evictions, 2);
+
+        for turn in 0..10 {
+            for weight in [100, 200, 300, 500, 600, 700, 800] {
+                shape(&mut shaper, &mut fs, weight + turn);
+            }
+        }
+        assert_eq!(shaper.singles.evictions, super::SINGLE_EVICTIONS);
+        assert_eq!(shaper.singles.slots.len(), super::SINGLE_SLOTS);
+        let chars: usize = shaper.singles.slots.iter().map(|s| s.chars.len()).sum();
+        assert_eq!(shaper.singles.total, chars);
     }
 
     /// 短い章では表を持たない。
