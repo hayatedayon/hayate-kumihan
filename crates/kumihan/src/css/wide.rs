@@ -85,7 +85,10 @@ table! {
     }
     ["color"] true => |d, s| { cp!(d, s; color, color_set); }
     ["line-height"] true => |d, s| { cp!(d, s; line_height); }
-    ["font-size-adjust"] true => |d, s| { cp!(d, s; font_size_adjust); }
+    ["font-size-adjust"] true => |d, s| {
+        cp!(d, s; font_size_adjust);
+        d.from_font_face = super::inherited_from_font_face(s);
+    }
     ["text-indent"] true => |d, s| {
         cp!(d, s; text_indent);
         d.edges.copy_from(s.edges, EdgeRules::INDENT);

@@ -1843,6 +1843,8 @@ struct ShapeStyle {
     italic: bool,
     /// `font-size-adjust`。
     size_adjust: SizeAdjust,
+    /// 継いだ `from-font` の数を量る字体（並びの先頭・残り・太さ・斜体）。指定した要素では `None`。
+    adjust_face: Option<std::sync::Arc<AdjustFace>>,
     emphasis: bool,
     emphasis_mark: Option<String>,
     emphasis_color: Option<[u8; 4]>,
@@ -2069,6 +2071,32 @@ fn effective_hyphens(css: Option<Hyphens>, setting: Hyphenation) -> Hyphens {
     }
 }
 
+type AdjustFace = (FamilyChoice, Vec<FamilyChoice>, u16, bool);
+
+/// `from-font` を指定した要素の字体の指定を、その要素と同じ規則で選び方にする。
+#[inline(never)]
+fn adjust_face(
+    face: &crate::css::FromFontFace,
+    style: &ComputedStyle,
+    settings: &LayoutSettings,
+    font_aliases: &FontTable,
+) -> std::sync::Arc<AdjustFace> {
+    let mut own = style.clone();
+    own.from_font_face = None;
+    own.font_family.clone_from(&face.font_family);
+    own.user_font_family.clone_from(&face.user_font_family);
+    own.font_weight = face.font_weight;
+    own.italic = face.italic;
+    own.font_variation_settings = Default::default();
+    let shape = RunStyle::from_computed(&own, settings, font_aliases).shape;
+    std::sync::Arc::new((
+        shape.family.clone(),
+        shape.family_rest.clone(),
+        shape.weight,
+        shape.italic,
+    ))
+}
+
 impl RunStyle {
     /// ブロックと同じ `line-height` の字は、値を持たない。行の高さを測る側がブロックの指定を
     /// 使うので、字の装飾を確保せずに済む。
@@ -2246,6 +2274,11 @@ impl RunStyle {
                 weight,
                 italic,
                 size_adjust: style.font_size_adjust,
+                adjust_face: style
+                    .from_font_face
+                    .as_deref()
+                    .filter(|_| style.font_size_adjust.is_from_font())
+                    .map(|face| adjust_face(face, style, settings, font_aliases)),
                 hidden: !shown,
                 emphasis: shown && style.text_emphasis,
                 emphasis_mark: style.emphasis_mark.clone(),
@@ -22352,6 +22385,35 @@ mod table_alloc_tests {
     }
 
     #[test]
+    fn an_inherited_from_font_is_measured_with_the_declaring_font() {
+        let family = |face: Option<&str>| {
+            let mut computed = ComputedStyle {
+                font_family: Some("Child".into()),
+                ..ComputedStyle::default()
+            };
+            computed.font_size_adjust = SizeAdjust::parse("from-font").unwrap();
+            computed.from_font_face = face.map(|name| {
+                std::sync::Arc::new(crate::css::FromFontFace {
+                    font_family: Some(name.into()),
+                    user_font_family: None,
+                    font_weight: 700,
+                    italic: true,
+                })
+            });
+            let style =
+                RunStyle::from_computed(&computed, &LayoutSettings::default(), &Default::default());
+            style
+                .shape
+                .adjust_face
+                .as_ref()
+                .map(|face| (face.0.clone(), face.2, face.3))
+        };
+        assert!(family(None).is_none());
+        let declared = FamilyChoice::Name("Declaring".into());
+        assert!(family(Some("Declaring")) == Some((declared, 700, true)));
+    }
+
+    #[test]
     fn font_size_adjust_scales_each_glyph_by_its_face() {
         let data = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
         let mut db = fontdb::Database::new();
@@ -22918,6 +22980,7 @@ mod hyphen_tests {
                 weight: 400,
                 italic: false,
                 size_adjust: SizeAdjust::NONE,
+                adjust_face: None,
                 emphasis: false,
                 emphasis_mark: None,
                 emphasis_color: None,

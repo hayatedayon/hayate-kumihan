@@ -141,3 +141,22 @@ fn revert_goes_back_to_the_user_agent_value() {
     assert!((h1(None).font_size - 40.0 * F / 16.0).abs() < 0.01);
     assert!((h1(Some("x")).font_size - 1.5 * F).abs() < 0.01);
 }
+
+#[test]
+fn a_child_keeps_the_face_that_from_font_was_declared_with() {
+    let face = |s: &ComputedStyle| {
+        s.from_font_face
+            .as_ref()
+            .and_then(|f| f.font_family.clone())
+    };
+    let css = "div { font-family: a; font-size-adjust: from-font } p { font-family: b }";
+    assert_eq!(face(&p_in_div(css, None)).as_deref(), Some("a"));
+    // 自分で指定した要素は、自分の字体で数にする。
+    let own = format!("{css} p {{ font-size-adjust: from-font }}");
+    assert_eq!(face(&p_in_div(&own, None)), None);
+    // `inherit` は継ぐのと同じ。
+    let kept = format!("{css} p {{ font-size-adjust: inherit }}");
+    assert_eq!(face(&p_in_div(&kept, None)).as_deref(), Some("a"));
+    let off = format!("{css} p {{ font-size-adjust: 0.5 }}");
+    assert_eq!(face(&p_in_div(&off, None)), None);
+}

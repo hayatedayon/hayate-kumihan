@@ -1932,7 +1932,7 @@ pub struct ComputedStyle {
     pub font_variant_ligatures: Vec<(&'static str, u32)>,
     pub font_variant_position: FontVariantPosition,
     pub font_variant_east_asian: Vec<(&'static str, u32)>,
-    pub font_variant_alternates: String,
+    pub font_variant_alternates: Box<str>,
     pub font_feature_settings: Vec<(String, u32)>,
     pub font_kerning: FontKerning,
     /// `font-stretch` as a percentage (100 = normal).
@@ -1967,6 +1967,8 @@ pub struct ComputedStyle {
     pub text_underline_offset: f32,
     /// `font-size-adjust`。
     pub font_size_adjust: SizeAdjust,
+    /// 継いだ `from-font` の数を量る字体（指定した要素のもの）。指定した要素自身では `None`。
+    pub(crate) from_font_face: Option<std::sync::Arc<FromFontFace>>,
     pub accent_color: Option<[u8; 4]>,
     pub caret_color: Option<[u8; 4]>,
     /// `text-emphasis-style` mark character (圏点の字形).
@@ -2181,7 +2183,7 @@ impl Default for ComputedStyle {
             font_variant_ligatures: Vec::new(),
             font_variant_position: FontVariantPosition::Normal,
             font_variant_east_asian: Vec::new(),
-            font_variant_alternates: String::new(),
+            font_variant_alternates: Box::default(),
             font_feature_settings: Vec::new(),
             font_kerning: FontKerning::Auto,
             font_stretch: 100.0,
@@ -2213,6 +2215,7 @@ impl Default for ComputedStyle {
             ruby_align: RubyAlign::SpaceAround,
             text_underline_offset: AUTO_UNDERLINE_OFFSET,
             font_size_adjust: SizeAdjust::NONE,
+            from_font_face: None,
             accent_color: None,
             caret_color: None,
             emphasis_mark: None,
@@ -4804,6 +4807,31 @@ fn shows_one_background_picture(matched: &[MatchedDecl<'_>]) -> bool {
 }
 
 /// 継承するプロパティだけを親から受け取り、残りは初期値にした計算済みのスタイル。
+/// `from-font` を指定した要素の、字体を選ぶ指定。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FromFontFace {
+    pub(crate) font_family: Option<String>,
+    pub(crate) user_font_family: Option<std::sync::Arc<String>>,
+    pub(crate) font_weight: u16,
+    pub(crate) italic: bool,
+}
+
+/// `from-font` の数は指定した要素の字体で決まるので、子はその指定を持ち回る。
+pub(crate) fn inherited_from_font_face(
+    parent: &ComputedStyle,
+) -> Option<std::sync::Arc<FromFontFace>> {
+    parent.font_size_adjust.is_from_font().then(|| {
+        parent.from_font_face.clone().unwrap_or_else(|| {
+            std::sync::Arc::new(FromFontFace {
+                font_family: parent.font_family.clone(),
+                user_font_family: parent.user_font_family.clone(),
+                font_weight: parent.font_weight,
+                italic: parent.italic,
+            })
+        })
+    })
+}
+
 fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
     ComputedStyle {
         font_size: parent.font_size,
@@ -4873,6 +4901,7 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         font_kerning: parent.font_kerning,
         font_stretch: parent.font_stretch,
         font_size_adjust: parent.font_size_adjust,
+        from_font_face: inherited_from_font_face(parent),
         font_variation_settings: parent.font_variation_settings.clone(),
         unicode_bidi: parent.unicode_bidi,
         caption_side: parent.caption_side,
@@ -5249,7 +5278,7 @@ fn apply_font_declaration(
             style.font_variant_ligatures = ligature_font_features(&v);
             style.font_variant_position = FontVariantPosition::parse(&v);
             style.font_variant_east_asian = east_asian_font_features(&v);
-            style.font_variant_alternates = String::new();
+            style.font_variant_alternates = Box::default();
         }
         "font-variant-caps" => {
             let v = ascii_lower(v);
@@ -5269,7 +5298,7 @@ fn apply_font_declaration(
             style.font_variant_east_asian = east_asian_font_features(&v.to_ascii_lowercase());
         }
         "font-variant-alternates" => {
-            style.font_variant_alternates = v.to_ascii_lowercase();
+            style.font_variant_alternates = v.to_ascii_lowercase().into_boxed_str();
             // styleset(name) etc. resolve through
             // @font-feature-values at layout time via
             // font_feature_settings merge below.
@@ -5355,7 +5384,7 @@ fn apply_font_declaration(
                 style.font_variant_ligatures = Vec::new();
                 style.font_variant_position = FontVariantPosition::Normal;
                 style.font_variant_east_asian = Vec::new();
-                style.font_variant_alternates = String::new();
+                style.font_variant_alternates = Box::default();
                 style.font_kerning = FontKerning::Auto;
                 let token = tokens[i].clone();
                 if let Some(px) =
@@ -5758,6 +5787,7 @@ fn apply_text_style_declaration(
         "font-size-adjust" => {
             if let Some(adjust) = SizeAdjust::parse(v) {
                 style.font_size_adjust = adjust;
+                style.from_font_face = None;
             }
         }
         "ruby-align" => style.ruby_align = RubyAlign::parse(&v.to_ascii_lowercase()),

@@ -1089,6 +1089,13 @@ impl Shaper<'_> {
     /// `from-font`: 要素の字体の並びで最初に使う面の量を、数にしたもの。量れなければ `none`。
     fn adjust_from_font(&mut self, style: &ShapeStyle) -> SizeAdjust {
         let adjust = style.size_adjust;
+        // 継いだ値は、指定した要素の字体で量る。
+        let declaring = style.adjust_face.as_deref().map(|face| {
+            let mut own = style.clone();
+            (own.family, own.family_rest, own.weight, own.italic) = face.clone();
+            own
+        });
+        let style = declaring.as_ref().unwrap_or(style);
         let choice = self.usable_family(style);
         self.face_of(&choice, style)
             .and_then(|id| self.aspect(id, adjust.metric))
