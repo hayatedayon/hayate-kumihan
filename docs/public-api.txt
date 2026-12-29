@@ -568,6 +568,7 @@ Fonts | struct | {  ..private }
     .MIN_GLYPH_SCALE: const f32
     .MAX_GLYPH_SCALE: const f32
     .face_info:fn(self: &Self, id: FontId) -> Option<FaceInfo>
+    .glyph_bounds:fn(self: &Self, id: FontId) -> Option<Rect>
     .glyph_image:fn(self: &Self, glyph: Glyph<'_>, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .glyph_image_with_cancel:fn(self: &Self, glyph: Glyph<'_>, scale: f32, cancel: &CancelToken) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .glyph_stroke_image:fn(self: &Self, glyph: Glyph<'_>, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
@@ -606,6 +607,7 @@ Glyph | struct | {  ..private }
     .color:fn(self: &Self) -> Color
     .effects:fn(self: &Self) -> &'a DisplayEffects
     .cell:fn(self: &Self) -> Rect
+    .offset:fn(self: &Self) -> Point
     .orientation:fn(self: &Self) -> GlyphOrientation
     .role:fn(self: &Self) -> GlyphRole
     .text_range:fn(self: &Self) -> TextRange
@@ -1675,6 +1677,7 @@ display::Glyph | struct | {  ..private }
     .color:fn(self: &Self) -> Color
     .effects:fn(self: &Self) -> &'a DisplayEffects
     .cell:fn(self: &Self) -> Rect
+    .offset:fn(self: &Self) -> Point
     .orientation:fn(self: &Self) -> GlyphOrientation
     .role:fn(self: &Self) -> GlyphRole
     .text_range:fn(self: &Self) -> TextRange
@@ -1968,6 +1971,7 @@ fonts::Fonts | struct | {  ..private }
     .MIN_GLYPH_SCALE: const f32
     .MAX_GLYPH_SCALE: const f32
     .face_info:fn(self: &Self, id: FontId) -> Option<FaceInfo>
+    .glyph_bounds:fn(self: &Self, id: FontId) -> Option<Rect>
     .glyph_image:fn(self: &Self, glyph: Glyph<'_>, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .glyph_image_with_cancel:fn(self: &Self, glyph: Glyph<'_>, scale: f32, cancel: &CancelToken) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .glyph_stroke_image:fn(self: &Self, glyph: Glyph<'_>, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>

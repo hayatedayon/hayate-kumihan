@@ -244,6 +244,15 @@ impl<'a> Glyph<'a> {
         Rect::new(self.x, self.y, cell.width, cell.height)
     }
 
+    /// How far, right and down in page units, shaping moved the glyph from
+    /// where its cell would put it (a mark onto its base, the halved space of
+    /// punctuation). [`Glyph::image_position`] and
+    /// [`Glyph::outline_transform`] have it in them already; for a turned
+    /// glyph it turns with the cell.
+    pub fn offset(&self) -> Point {
+        self.glyph.offset()
+    }
+
     /// How the glyph sits in its cell.
     pub fn orientation(&self) -> GlyphOrientation {
         self.glyph.orientation()

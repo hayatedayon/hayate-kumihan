@@ -3231,6 +3231,12 @@ impl GlyphPlacement {
         self.em_transform_at(self.x, self.y, paint.bounds())
     }
 
+    /// [`crate::Glyph::offset`]。
+    fn offset(&self) -> Point {
+        let [right, down] = self.offset.map(|units| f32::from(units) / 64.0);
+        Point { x: right, y: down }
+    }
+
     /// [`crate::Glyph::image_position`] を、字形の場所を (`x`, `y`) にして数える。
     fn image_position_at(&self, x: f32, y: f32, image: &crate::GlyphImage) -> Point {
         let scale = image.scale();

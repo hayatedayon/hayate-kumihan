@@ -764,6 +764,43 @@ fn a_window_of_large_text_with_wide_lines_is_that_part_of_the_page() {
     small_windows_agree(&page, "wide lines", 0..300);
 }
 
+/// A glyph may go far past its cell: the test font has a bar that runs five
+/// ems under and six ems over the baseline. A window holding only an end of
+/// it draws it, since the reach is read from the box the font states.
+#[test]
+fn a_window_holding_the_far_end_of_a_glyph_draws_it() {
+    let mut engine = Engine::new();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = engine
+        .load_user_font_bytes(include_bytes!(
+            "../../kumihan/tests/fonts/HayateTestReach.ttf"
+        ))
+        .expect("test font")
+        .families
+        .remove(0);
+    settings.page_width = 300.0;
+    settings.page_height = 600.0;
+    settings.writing_mode = Some(hayate_kumihan::WritingMode::Horizontal);
+    let body = "<div style=\"height:240px\"></div>\
+                <p style=\"font-size:40px\">ああ\u{222b}ああ</p>";
+    let book = BookBuilder::new()
+        .chapter_html("chap1.xhtml", format!("<html><body>{body}</body></html>"))
+        .build()
+        .unwrap();
+    let mut session = engine.session(book).unwrap();
+    let page = session.layout(&settings).unwrap().pages.remove(0);
+
+    let mut renderer = Renderer::new();
+    let whole = renderer.render(&page, &RenderOptions::new(1.0)).unwrap();
+    assert!(whole.report().is_clean(), "{:?}", whole.report());
+    let (width, height) = (whole.pixmap().width(), whole.pixmap().height());
+    let windows: Vec<PixelRect> = (0..height / 30)
+        .flat_map(|y| (0..width / 30).map(move |x| PixelRect::new(x * 30, y * 30, 30, 30)))
+        .collect();
+    let compared = compare(&mut renderer, &page, 1.0, &windows, &whole, "far end");
+    assert_eq!(compared, windows.len());
+}
+
 #[test]
 fn a_window_of_two_overlapping_backdrop_filters_is_that_part_of_the_page() {
     let body = format!(

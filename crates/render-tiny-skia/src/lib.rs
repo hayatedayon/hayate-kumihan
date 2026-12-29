@@ -19,8 +19,8 @@ pub use preload::{PreloadPlan, Preloaded};
 pub use report::{ImageFailure, PixelRect, RenderOptions, RenderReport, Rendered, RendererOptions};
 
 use hayate_kumihan::{
-    CancelToken, Color, Error, ErrorKind, Fonts, Glyph, GlyphImage, GlyphImageKind, ImagePlacement,
-    ImageRendering, Item, Page, RectPlacement, Result,
+    CancelToken, Color, Error, ErrorKind, FontId, Fonts, Glyph, GlyphFlags, GlyphImage,
+    GlyphImageKind, ImagePlacement, ImageRendering, Item, Page, RectPlacement, Result,
 };
 
 use hayate_kumihan::display::{
@@ -269,6 +269,10 @@ pub struct Renderer {
     /// drawing fills the part it uses.
     sheet: Option<tiny_skia::Pixmap>,
     images: ImageCache,
+    /// What the faces of the drawing in progress state about the reach of
+    /// their glyphs. Emptied for each drawing: the ids of one engine say
+    /// nothing about another.
+    reaches: Vec<(FontId, Option<FaceReach>)>,
 }
 
 impl Default for Renderer {
@@ -352,6 +356,7 @@ impl Renderer {
             max_kept_bytes: options.kept_buffer(),
             report: RenderReport::default(),
             sheet: None,
+            reaches: Vec::new(),
             images: ImageCache::new(options.image_cache(), options.decode_budget()),
         }
     }
@@ -493,6 +498,7 @@ impl Renderer {
         target: &mut tiny_skia::PixmapMut<'_>,
     ) -> Result<()> {
         self.effect_pixels = 0;
+        self.reaches.clear();
         self.effect_limit = options.effect_budget();
         self.report = RenderReport::default();
         self.images.cancel = options.cancel_token().cloned();
@@ -1246,23 +1252,76 @@ fn line_only(piece: &Piece<'_>) -> Option<hayate_kumihan::display::TextStroke> {
     e.stroke.filter(|_| plain)
 }
 
-/// How far past its cell, in ems, a glyph may be drawn and still be found in a
-/// window: room for ink outside the cell and for half of the widest stroke.
+/// The least a glyph is taken to reach past its cell, in ems.
 const GLYPH_REACH_EMS: f32 = 3.0;
 
-/// Whether `piece` is a glyph so far from the wanted part of the sheet that its
-/// image need not be looked up. The piece is placed already.
-#[inline]
-fn far_glyph(piece: &Piece<'_>, scale: f32, drawn: Option<Area>) -> bool {
-    let (Piece::Glyph(g, _), Some(drawn)) = (piece, drawn) else {
-        return false;
-    };
-    let cell = g.cell();
-    let reach = GLYPH_REACH_EMS * g.font_size();
-    (cell.x - reach) * scale >= drawn.x1 as f32
-        || (cell.x + cell.width + reach) * scale <= drawn.x0 as f32
-        || (cell.y - reach) * scale >= drawn.y1 as f32
-        || (cell.y + cell.height + reach) * scale <= drawn.y0 as f32
+/// The slant of [`GlyphFlags::FAKE_ITALIC`](hayate_kumihan::GlyphFlags), rounded
+/// up.
+const ITALIC_SHEAR: f32 = 0.25;
+
+/// How far the glyphs of a face can reach, from what the face states.
+#[derive(Clone, Copy, Debug)]
+struct FaceReach {
+    /// Past the cell to any side, in ems.
+    ems: f32,
+    /// What the slant adds to it, in ems.
+    italic: f32,
+}
+
+impl FaceReach {
+    /// From the box of [`Fonts::glyph_bounds`]: the farthest of its sides from
+    /// the origin, and one em for the place of the origin in the cell.
+    fn of(bounds: Rect) -> Self {
+        let up_down = bounds.y.abs().max((bounds.y + bounds.height).abs());
+        let across = bounds.x.abs().max((bounds.x + bounds.width).abs());
+        Self {
+            ems: (across.max(up_down) + 1.0).max(GLYPH_REACH_EMS),
+            italic: ITALIC_SHEAR * up_down,
+        }
+    }
+}
+
+impl Renderer {
+    /// Whether `piece` is a glyph so far from the wanted part of the sheet that
+    /// its image need not be looked up. The piece is placed already.
+    #[inline]
+    fn far_glyph(
+        &mut self,
+        fonts: Option<&Fonts>,
+        piece: &Piece<'_>,
+        scale: f32,
+        drawn: Option<Area>,
+    ) -> bool {
+        let (Piece::Glyph(g, _), Some(drawn), Some(fonts)) = (piece, drawn, fonts) else {
+            return false;
+        };
+        // A face is asked once in a drawing.
+        let id = g.font();
+        let face = match self.reaches.iter().find(|known| known.0 == id) {
+            Some(known) => known.1,
+            None => {
+                let face = fonts.glyph_bounds(id).map(FaceReach::of);
+                self.reaches.push((id, face));
+                face
+            }
+        };
+        let Some(face) = face else {
+            return false;
+        };
+        let italic = if g.flags().contains(GlyphFlags::FAKE_ITALIC) {
+            face.italic
+        } else {
+            0.0
+        };
+        let line = g.effects().stroke.map_or(0.0, |line| line.width / 2.0);
+        let offset = g.offset();
+        let cell = g.cell();
+        let reach = (face.ems + italic) * g.font_size() + line + offset.x.abs().max(offset.y.abs());
+        (cell.x - reach) * scale >= drawn.x1 as f32
+            || (cell.x + cell.width + reach) * scale <= drawn.x0 as f32
+            || (cell.y - reach) * scale >= drawn.y1 as f32
+            || (cell.y + cell.height + reach) * scale <= drawn.y0 as f32
+    }
 }
 
 fn item_effects(piece: &Piece<'_>) -> ItemEffects {
@@ -1814,20 +1873,19 @@ impl Renderer {
         origin: (i64, i64),
         drawn: Option<Area>,
     ) {
-        let mut far = 0;
-        let made: Vec<_> = run
-            .take_while(|_| !stopped(self.images.cancel.as_ref()))
-            .filter_map(|piece| {
-                let piece = placed_piece(piece, scale, origin);
-                if far_glyph(&piece, scale, drawn) {
-                    far += 1;
-                    return None;
-                }
-                let plain = Plain::new(fonts, &piece, scale, self.images.cancel.as_ref());
-                Some((piece, plain))
-            })
-            .collect();
-        self.report.items_skipped += far;
+        let mut made = Vec::new();
+        for piece in run {
+            if stopped(self.images.cancel.as_ref()) {
+                break;
+            }
+            let piece = placed_piece(piece, scale, origin);
+            if self.far_glyph(fonts, &piece, scale, drawn) {
+                self.report.items_skipped += 1;
+                continue;
+            }
+            let plain = Plain::new(fonts, &piece, scale, self.images.cancel.as_ref());
+            made.push((piece, plain));
+        }
         for part in parts {
             for (item, plain) in &made {
                 if stopped(self.images.cancel.as_ref()) {
@@ -1898,7 +1956,7 @@ impl Renderer {
             }
         }
         if !has_effects {
-            if far_glyph(item, scale, drawn) {
+            if self.far_glyph(fonts, item, scale, drawn) {
                 self.report.items_skipped += 1;
                 return;
             }

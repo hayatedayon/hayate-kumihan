@@ -39,6 +39,14 @@ pyftsubset HayateTestSerif.ttf --unicodes=U+0041,U+300C,U+3042 --name-IDs=0,13,1
 python3 -I build_offsets.py sub.ttf HayateTestOffsets.ttf
 ```
 
+## Far-reaching glyph test font
+
+`HayateTestReach.ttf` (U+3042, and U+222B as a bar that runs five ems under and six ems over the baseline, cut from `HayateTestSerif.ttf`, same license) has a glyph that goes far past its cell, so a test can check that a window holding only the far end of it still draws it. `build_reach.py` documents it.
+
+```sh
+python3 -I build_reach.py HayateTestSerif.ttf .
+```
+
 ## Decomposed-letter test fonts
 
 `HayateTestDecomposed.ttf` ("e" and U+0301, no U+00E9, no mark anchor) and `HayateTestPrecomposed.ttf` (U+00E9) are cut from `HayateTestSerif.ttf`, same license. A test uses them to check that a letter the shaper has to split takes a font that has it whole. `build_decomposed.py` documents them.

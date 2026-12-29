@@ -151,9 +151,10 @@ impl RenderOptions {
     /// window reaches past the page, the pixmap is transparent.
     ///
     /// Glyphs well away from the window are passed over without asking the
-    /// fonts for them. A font can hold a glyph that reaches more than two ems
-    /// past its cell; such a part is not drawn in a window that the rest of
-    /// the glyph is far from.
+    /// fonts for them, as far as the box their font states for its glyphs
+    /// ([`Fonts::glyph_bounds`](hayate_kumihan::Fonts::glyph_bounds)) lets
+    /// them reach. A glyph that goes outside that box can be left out of a
+    /// window far from it.
     pub fn with_window(mut self, window: impl Into<Option<PixelRect>>) -> Self {
         self.window = window.into();
         self

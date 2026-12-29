@@ -42,7 +42,7 @@ pub(crate) use generic::resolve_generic_families;
 pub(crate) use system::{system_locale_and_db, Face, Font, FontSystem};
 
 use crate::cache::KeyWriter;
-use crate::display::{Glyph, GlyphPlacement};
+use crate::display::{Glyph, GlyphPlacement, Rect};
 use crate::layout::hyphenate::Dictionaries;
 
 /// Names the fonts a layout was made with, to tell a layout that can be kept
@@ -782,6 +782,8 @@ struct RenderFont {
     key: swash::CacheKey,
     /// `COLR` の表があるか。無い字体では、色の層を探さない。
     colr: bool,
+    /// [`Fonts::glyph_bounds`] の答え。面を読むときに 1 度だけ求める。
+    bounds: Option<Rect>,
 }
 
 impl RenderFont {
@@ -789,14 +791,18 @@ impl RenderFont {
         let (font, index) = loaded_face(system, id)?;
         let font_ref = swash::FontRef::from_index(font.data(), index as usize)?;
         let (offset, key) = (font_ref.offset, font_ref.key);
-        let colr = skrifa::FontRef::from_index(font.data(), index)
-            .is_ok_and(|face| skrifa::raw::TableProvider::colr(&face).is_ok());
+        let face = skrifa::FontRef::from_index(font.data(), index).ok();
+        let colr = face
+            .as_ref()
+            .is_some_and(|face| skrifa::raw::TableProvider::colr(face).is_ok());
+        let bounds = face.as_ref().and_then(stated_bounds);
         Some(Self {
             font,
             index,
             offset,
             key,
             colr,
+            bounds,
         })
     }
 
@@ -807,6 +813,33 @@ impl RenderFont {
             key: self.key,
         }
     }
+}
+
+/// The box of `head`, in ems with y down, for a face whose glyphs are all
+/// drawn from the outlines that box is about. A variable face can go past it,
+/// and the pictures of colour layers and bitmaps are not in it.
+fn stated_bounds(face: &skrifa::FontRef<'_>) -> Option<Rect> {
+    use skrifa::raw::TableProvider as _;
+    use skrifa::Tag;
+    let others: [&[u8; 4]; 6] = [b"fvar", b"COLR", b"sbix", b"CBDT", b"EBDT", b"SVG "];
+    if others
+        .iter()
+        .any(|tag| face.data_for_tag(Tag::new(tag)).is_some())
+    {
+        return None;
+    }
+    let head = face.head().ok()?;
+    let em = f32::from(head.units_per_em());
+    let (left, right) = (f32::from(head.x_min()), f32::from(head.x_max()));
+    let (bottom, top) = (f32::from(head.y_min()), f32::from(head.y_max()));
+    (em > 0.0 && left <= right && bottom <= top).then(|| {
+        Rect::new(
+            left / em,
+            -top / em,
+            (right - left) / em,
+            (top - bottom) / em,
+        )
+    })
 }
 
 /// The face `id` as swash needs it, remembered. `Ok(None)` for a face that cannot be read.
@@ -2461,6 +2494,36 @@ impl Fonts {
             FaceSource::System
         };
         FaceInfo::of(face, source)
+    }
+
+    /// The box that the face says holds every one of its glyphs, in ems from
+    /// the origin of a glyph on its baseline, with y down. It is what the font
+    /// states (the `head` table), not checked against the outlines, and it is
+    /// without the slant of [`GlyphFlags::FAKE_ITALIC`]. A renderer can use
+    /// it to tell which glyphs are too far from a part of a page to reach it.
+    ///
+    /// `None` when the box does not say that much: a variable face, a face
+    /// with colour layers or bitmaps, one that cannot be read, or one that is
+    /// not in these `Fonts`.
+    pub fn glyph_bounds(&self, id: FontId) -> Option<Rect> {
+        // 持ち手は、ロックより後に落ちるように先に置く（落ちるときに同じロックを取る）。
+        let held;
+        let mut state = self.lock();
+        held = state.held(id.0);
+        let FontState {
+            system,
+            render_fonts,
+            ..
+        } = &mut *state;
+        crate::book::guarded(
+            || None,
+            || {
+                render_font(system, render_fonts, held.as_deref(), id.0)
+                    .ok()
+                    .flatten()
+                    .and_then(|font| font.bounds)
+            },
+        )
     }
 
     /// The image of one glyph drawn at `scale` device pixels per page unit
