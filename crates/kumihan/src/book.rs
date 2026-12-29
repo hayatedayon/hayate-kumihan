@@ -145,7 +145,7 @@ pub(crate) struct ChapterPart {
 /// spine に直に置いた絵を章にした版の番号。
 pub(crate) const PICTURE_CHAPTERS_SINCE: u32 = 2;
 
-/// 章の作られ方の印。
+/// 章の作られ方と出どころの印。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ChapterMarks {
     /// 中の `svg` の字を本文に数える章（固定レイアウトの章と、根が `svg` の文書の章）。
@@ -154,6 +154,9 @@ pub(crate) struct ChapterMarks {
     pub(crate) picture: bool,
     /// この章が章の列に加わった版の番号。前からある章は 0。
     pub(crate) added_in: u32,
+    /// 章の本文を収めた ZIP の項目の、索引の CRC と申告の大きさ。EPUB の章にだけあり、ページ割りの
+    /// 保存の鍵が、本文の代わりに使う。
+    pub(crate) entry_stamp: Option<(u32, u64)>,
 }
 
 /// Spine `page-progression-direction`: which way pages turn.

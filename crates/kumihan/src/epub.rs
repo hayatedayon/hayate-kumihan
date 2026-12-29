@@ -630,7 +630,14 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
                     None,
                 );
             }
+            // 絵の章の本文は `href` から作るので、項目の印は持たない。
+            let entry_stamp = (!entry.picture)
+                .then(|| zip.index_for_name(&entry.href))
+                .flatten()
+                .and_then(|at| zip.by_index_data(at).ok())
+                .map(|found| (found.crc32(), found.size()));
             let marks = ChapterMarks {
+                entry_stamp,
                 svg_text: entry.svg,
                 picture: entry.picture,
                 added_in: if entry.picture {
@@ -2759,6 +2766,57 @@ mod security_tests {
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
 <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
 </container>"#;
+
+    /// 章 1 つの EPUB。
+    fn one_chapter_epub(xhtml: &str) -> Vec<u8> {
+        let opf = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>鍵</dc:title></metadata>
+<manifest><item id="c" href="fault-key.xhtml" media-type="application/xhtml+xml"/></manifest>
+<spine><itemref idref="c"/></spine></package>"#;
+        epub_bytes(&[
+            ("META-INF/container.xml", CONTAINER.into()),
+            ("content.opf", opf.into()),
+            ("fault-key.xhtml", xhtml.into()),
+        ])
+    }
+
+    #[test]
+    fn the_book_key_of_an_epub_takes_the_entries_without_reading_the_chapters() {
+        use crate::book::read_fault::{arm, Part};
+        let open = |xhtml: &str| open_bytes("key.epub", &one_chapter_epub(xhtml)).unwrap();
+        let first = open("<html><body><p>あい</p></body></html>");
+        let other = open("<html><body><p>うえ</p></body></html>");
+        let key = crate::cache::book_cache_key(&first);
+        assert_ne!(key, crate::cache::book_cache_key(&other));
+        let _armed = arm("fault-key.xhtml", Part::Xhtml, crate::ErrorKind::Io);
+        let (again, retry) = crate::cache::keyed_book(&first);
+        assert_eq!(again, key);
+        assert!(retry.is_none());
+    }
+
+    /// 鍵が索引の CRC に頼れるのは、章を読む時に CRC を確かめるから。CRC を 0 と書いた項目は読めない。
+    #[test]
+    fn a_chapter_whose_entry_says_a_wrong_crc_is_not_read() {
+        let mut bytes = one_chapter_epub("<html><body><p>あい</p></body></html>");
+        let name = b"fault-key.xhtml";
+        // 局所ヘッダ（署名の 14 バイト後）と中央ディレクトリ（16 バイト後）の CRC を消す。
+        let mut cleared = 0;
+        for at in 0..bytes.len() - 46 {
+            let (crc_at, name_at) = match &bytes[at..at + 4] {
+                b"PK\x03\x04" => (at + 14, at + 30),
+                b"PK\x01\x02" => (at + 16, at + 46),
+                _ => continue,
+            };
+            if bytes[name_at..].starts_with(name) {
+                bytes[crc_at..crc_at + 4].fill(0);
+                cleared += 1;
+            }
+        }
+        assert_eq!(cleared, 2);
+        let book = open_bytes("crc.epub", &bytes);
+        assert!(book.map_or(true, |book| book.chapter_len() == 0));
+    }
 
     #[test]
     fn an_epub_in_memory_opens_like_the_same_file() {

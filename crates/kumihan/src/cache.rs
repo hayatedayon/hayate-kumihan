@@ -297,9 +297,20 @@ pub(crate) fn keyed_book(book: &Book) -> (u64, Option<crate::Error>) {
     h.usize(book.chapter_len());
     for chapter in book.chapters() {
         h.str(chapter.href());
-        // Hash the content itself, not just its length: two
-        // different books (or editions) with equal-length
-        // chapters must not share cached pages.
+        // Two different books (or editions) with equal-length
+        // chapters must not share cached pages, so the content
+        // goes in, not just its length. An EPUB chapter is told
+        // by the CRC and size of its entry, which the ZIP index
+        // has without reading the chapter; the CRC is checked
+        // whenever the chapter is read.
+        if let Some((crc, size)) = chapter.part().marks.entry_stamp {
+            // 本文の長さとしてありえない値。本文を書いた鍵とも、読めない章とも違う。
+            h.usize(usize::MAX - 1);
+            h.u64(u64::from(crc));
+            h.u64(size);
+            h.bool(chapter.linear());
+            continue;
+        }
         match chapter.shared_xhtml() {
             Ok(xhtml) => h.str(&xhtml),
             // 読めない章は、本文の長さとしてありえない値だけを書く。空の章とも、読めた回とも、
@@ -659,7 +670,9 @@ impl PaginationCache {
     /// chapter declares none of them, the one declared later,
     /// and when a table row taller than a page began to be split between the lines of its
     /// cells, which moves page boundaries, and the text of the cells before the last one
-    /// in such a row stopped being part of the ranges of its pages.
+    /// in such a row stopped being part of the ranges of its pages,
+    /// and when the book key of an EPUB began to take the CRC and size of each chapter's
+    /// entry instead of its text.
     pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its
