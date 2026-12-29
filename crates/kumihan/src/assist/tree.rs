@@ -544,7 +544,10 @@ struct InnerLabels {
     top: Vec<u32>,
     /// 参照される要素ごとの、1 つ外の参照される要素より内側で、いちばん外の要素。
     above: Vec<u32>,
-    /// 中に何も無い、`aria-label` を持つ行。行の順。
+    /// 中に何も無い、`aria-label` を持つ行のうち、場所の分かる行。（残した塊の何番目の前か、行）。
+    /// 文書の順。
+    placed: Vec<(u32, ElemId)>,
+    /// 中に何も無い、`aria-label` を持つ行の残り。行の順。
     empty: Vec<ElemId>,
 }
 
@@ -564,6 +567,7 @@ impl InnerLabels {
         targets: &[Target],
         blocks: &[Block],
         generated: &Collected,
+        places: &[(u32, ElemId, u32)],
     ) -> Self {
         let elems = &builder.tree.parsed.elems;
         let rows: Vec<(ElemId, String)> = elems
@@ -578,6 +582,7 @@ impl InnerLabels {
             labelled: Vec::new(),
             top: Vec::new(),
             above: Vec::new(),
+            placed: Vec::new(),
             empty: Vec::new(),
         };
         if rows.is_empty() {
@@ -626,6 +631,20 @@ impl InnerLabels {
                 hidden,
                 element,
             });
+        }
+        // 場所の印がある行は、行の順でなく場所の順で読む。親の字の行は子より前の番号を持つので、
+        // 行の順では、子より後ろの字と子の前後が分からない。
+        if !found.empty.is_empty() {
+            let mut unplaced = vec![false; index_of.len()];
+            for id in &found.empty {
+                unplaced[id.index()] = true;
+            }
+            for &(before, id, _) in places {
+                if std::mem::take(&mut unplaced[id.index()]) {
+                    found.placed.push((before, id));
+                }
+            }
+            found.empty.retain(|id| unplaced[id.index()]);
         }
         let elems = &builder.tree.parsed.elems;
         let mut top = vec![NONE; index_of.len()];
@@ -3487,6 +3506,7 @@ impl Builder<'_> {
         &mut self,
         blocks: &[Block],
         generated: &Collected,
+        places: &[(u32, ElemId, u32)],
     ) -> HashMap<u32, Referenced> {
         if !self.tree.parsed.has_references {
             return HashMap::new();
@@ -3536,7 +3556,7 @@ impl Builder<'_> {
             .into_iter()
             .filter_map(|(id, row)| Some((id.to_string(), row?)))
             .collect();
-        let texts = self.referenced_texts(&by_id, blocks, generated);
+        let texts = self.referenced_texts(&by_id, blocks, generated, places);
 
         let mut out: HashMap<u32, Referenced> = HashMap::new();
         let mut joined: HashMap<String, Option<Arc<str>>> = HashMap::new();
@@ -3630,6 +3650,7 @@ impl Builder<'_> {
         by_id: &HashMap<String, ElemId>,
         blocks: &[Block],
         generated: &Collected,
+        places: &[(u32, ElemId, u32)],
     ) -> HashMap<usize, String> {
         let rows = self.tree.parsed.elems.len();
         let mut index_of = vec![NONE; rows];
@@ -3671,7 +3692,9 @@ impl Builder<'_> {
                     .map_or(NONE, |parent| nearest[parent])
             })
             .collect();
-        let labels = InnerLabels::new(self, &index_of, &nearest, &targets, blocks, generated);
+        let labels = InnerLabels::new(
+            self, &index_of, &nearest, &targets, blocks, generated, places,
+        );
         // 参照される要素ごとの、最後に中の名前を足した要素。
         let mut told = vec![NONE; if labels.is_empty() { 0 } else { targets.len() }];
         let mut total = 0usize;
@@ -3711,8 +3734,12 @@ impl Builder<'_> {
             };
         let mut pieces = generated.pieces.iter().flatten().peekable();
         // 中に何も無い要素の名前は、行内が無いので、次に来る後の行の字の前に足す。
+        let mut placed = labels.placed.iter().copied().peekable();
         let mut empty = labels.empty.iter().copied().peekable();
         for (index, block) in blocks.iter().enumerate() {
+            while let Some((_, earlier)) = placed.next_if(|place| place.0 as usize <= index) {
+                feed(&mut targets, earlier, false, index, "");
+            }
             // 塊の末尾に足す字（`::after`）は、行内をすべて読んだ後の番に読む。
             let inlines = block.inline_ranges().map(Some).chain(std::iter::once(None));
             for (at, inline) in inlines.enumerate() {
@@ -3777,7 +3804,7 @@ impl Builder<'_> {
                 feed(&mut targets, row, hidden, index, value);
             }
         }
-        for earlier in empty {
+        for earlier in placed.map(|(_, id)| id).chain(empty) {
             let last = blocks.len().saturating_sub(1);
             feed(&mut targets, earlier, false, last, "");
         }
@@ -3912,7 +3939,7 @@ fn build(
     }
     // 生成した字の無い章は、行内を順に足すだけ。
     // 塊は使い終わった順に手放す。
-    let referenced = builder.referenced_names(&blocks, &generated);
+    let referenced = builder.referenced_names(&blocks, &generated, &places);
     builder.tree.generated_text = generated.text;
     let chunks = generated.pieces;
     let mut pieces = (!chunks.is_empty()).then(|| chunks.into_iter().flatten().peekable());
@@ -4306,6 +4333,35 @@ mod tests {
         );
         // `q` の閉じ括弧は、本文では `q` の外の字なので残る。
         assert_eq!(named(&tree, "n").0, Some("甲引」図映欄乙"));
+    }
+
+    /// `q`・`img`・`video`・`input` は行を 2 つ持つ。どちらの行の字を読むときも、後ろにある
+    /// 中身の無い要素の名前は先に入らない。
+    #[test]
+    fn labels_of_empty_elements_keep_their_place_around_elements_with_two_rows() {
+        let empty = |label: &str| format!("<div aria-label=\"{label}\"></div>");
+        let body = format!(
+            "<div id=\"a\"><p><q>甲</q></p>{}<p><img src=\"i.png\" alt=\"図\"/></p>{}\
+             <p><video poster=\"p.png\" aria-label=\"映\">代</video></p>{}\
+             <p><input value=\"欄\"/></p>{}</div><div id=\"n\" aria-labelledby=\"a\">y</div>",
+            empty("一"),
+            empty("二"),
+            empty("三"),
+            empty("四"),
+        );
+        let tree = tree(&body);
+        assert_eq!(named(&tree, "n").0, Some("「甲」 一図 二映 三欄 四"));
+    }
+
+    /// 親の字の行は、子の行より前の番号を持つ。子だけの段落は塊に残らないので、後ろに親の字が
+    /// 続くときは、控えた場所の順で先に読む。
+    #[test]
+    fn a_label_alone_in_a_paragraph_is_read_before_the_text_of_the_parent_after_it() {
+        let tree = tree(
+            "<div id=\"a\">甲<p><span aria-label=\"印\"></span></p>乙</div>\
+             <div id=\"n\" aria-labelledby=\"a\">y</div>",
+        );
+        assert_eq!(named(&tree, "n").0, Some("甲 印乙"));
     }
 
     #[test]
