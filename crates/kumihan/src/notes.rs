@@ -27,6 +27,11 @@ use std::sync::Arc;
 /// What kind of note a body is, from its `epub:type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "kebab-case")
+)]
 pub enum NoteKind {
     /// An `epub:type="footnote"` note.
     Footnote,
@@ -42,6 +47,7 @@ pub enum NoteKind {
 /// One footnote body, ready for a popup.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Footnote {
     /// What kind of note it is.
     pub kind: NoteKind,
@@ -62,6 +68,7 @@ pub struct Footnote {
 /// whose target is a note body).
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct NoteReference {
     /// The characters of the reference's label.
     pub range: ChapterRange,
@@ -71,6 +78,10 @@ pub struct NoteReference {
     /// Reference label as written (e.g. `※1`, `1`).
     pub label: String,
     /// Resolved link target (`archive/path.xhtml#fragment`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(serialize_with = "crate::serde_shapes::arc_str")
+    )]
     pub href: Arc<str>,
     /// The note body this reference points at, when found.
     pub note: Option<Footnote>,
@@ -786,6 +797,7 @@ fn read_chapters(book: &Book) -> crate::Result<Vec<ParsedChapter>> {
 /// The notes of a book, as [`footnotes`] lists them.
 #[derive(Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct FootnoteList {
     /// The note bodies in document order.
     pub notes: Vec<Footnote>,
@@ -797,6 +809,7 @@ pub struct FootnoteList {
 /// The note references of a book, as [`note_references`] lists them.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct NoteReferenceList {
     /// The references in document order.
     pub references: Vec<NoteReference>,

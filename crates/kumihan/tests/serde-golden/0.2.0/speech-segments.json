@@ -1,0 +1,15 @@
+{
+  "segments": [
+    {
+      "range": {
+        "chapter": 0,
+        "start": 0,
+        "end": 4
+      },
+      "text": "朝の空。",
+      "spoken": "あさのそら。",
+      "language": "ja"
+    }
+  ],
+  "truncated": false
+}

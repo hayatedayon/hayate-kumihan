@@ -1,0 +1,14 @@
+{
+  "range": {
+    "chapter": 0,
+    "start": 2,
+    "end": 3
+  },
+  "snippet": "朝の空に",
+  "snippet_match": {
+    "start": 6,
+    "end": 9
+  },
+  "in_reading": false,
+  "visibility": "visible"
+}

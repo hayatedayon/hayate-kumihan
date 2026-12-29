@@ -164,6 +164,11 @@ pub(crate) struct ChapterMarks {
     clippy::exhaustive_enums,
     reason = "a page progresses left to right or right to left (or not declared)"
 )]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "kebab-case")
+)]
 pub enum PageProgressionDirection {
     /// Pages go from left to right (the default when not declared).
     #[default]
@@ -588,6 +593,11 @@ impl BookParts {
 /// `rendition:` prefix).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "kebab-case")
+)]
 pub enum PageSpreadSide {
     /// Shown on the left.
     Left,
@@ -600,6 +610,7 @@ pub enum PageSpreadSide {
 /// One pre-paginated page of a fixed-layout book.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct FixedLayoutPage {
     /// Position in the OPF spine.
     pub spine_index: usize,
@@ -623,12 +634,16 @@ pub struct FixedLayoutPage {
     /// Which side of a spread the page belongs on, when declared.
     pub page_spread: Option<PageSpreadSide>,
     /// 画像の上の字の位置。
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) text_map: Option<Arc<crate::text_map::PageTextMap>>,
     /// 本文に、1 枚の画像だけでは表せない中身（字や 2 枚目の画像）がある。
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) has_more_than_image: bool,
     /// 混在の本で、流し込みと指定した項目。紙の版面に組まない。
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) reflowable: bool,
     /// ページの画像の描き方。初めて要るときに調べる。
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) stretched: Memo,
 }
 
@@ -708,6 +723,7 @@ impl FixedLayoutPage {
 /// The image backing a fixed-layout page.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct FixedLayoutImage {
     /// Archive path of the image.
     pub href: String,
@@ -723,6 +739,11 @@ pub struct FixedLayoutImage {
 /// `rootfile` element in container.xml plus OPF metadata.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
 pub struct PublicationRendition {
     /// Position of the rendition among the rootfiles, counted from 0.
     pub index: usize,
@@ -788,6 +809,7 @@ pub(crate) fn warning_text(text: &str) -> String {
 /// `Display` gives a message for logs, in English.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BookWarning {
     /// What the warning is about.
     pub kind: BookWarningKind,
@@ -869,6 +891,11 @@ impl std::fmt::Display for BookWarning {
 /// arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "kebab-case")
+)]
 pub enum BookWarningKind {
     /// Something that the book can be read without was left out at a limit.
     /// The [`Limit`](crate::Limit) says which one.
@@ -1327,6 +1354,7 @@ impl OpenOptions {
 /// One EPUB 2 `<guide><reference>` entry.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GuideEntry {
     /// Reference type (`toc`, `cover`, `text`, `notes`, ...).
     pub kind: String,
@@ -1391,6 +1419,7 @@ pub struct OverlayClip {
 /// Source-image facts for zoom display, without decoding.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ImageInfo {
     /// Archive path of the image, the key for [`Book::image`].
     pub href: String,
@@ -2600,6 +2629,11 @@ impl<'a> Chapter<'a> {
 /// Dublin Core metadata from the OPF package document.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
 pub struct Metadata {
     /// `dc:creator` values in document order (all roles; the
     /// common case is authors only).
@@ -2668,6 +2702,11 @@ pub(crate) const MAX_LANGUAGES_READ: usize = 16;
 /// One `dc:creator` / `dc:contributor` entry with its role.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
 pub struct Creator {
     /// Name of the person or body.
     pub name: String,
@@ -2696,6 +2735,11 @@ pub(crate) fn normalize_role(role: &str) -> Option<String> {
 /// Accessibility metadata from OPF `meta` properties.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
 pub struct AccessibilityMetadata {
     /// `schema:accessMode` values (`textual`, `visual`,
     /// `auditory`, `tactile`).
@@ -2728,11 +2772,13 @@ pub struct AccessibilityMetadata {
 /// without opening them.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Cover {
     pub(crate) href: String,
     pub(crate) media_type: String,
     pub(crate) width: Option<u32>,
     pub(crate) height: Option<u32>,
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) bytes: Option<Arc<[u8]>>,
     /// The image is encrypted, so its bytes are no picture.
     pub(crate) encrypted: bool,
@@ -2783,6 +2829,7 @@ impl Cover {
 /// One table-of-contents entry, in document order.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TocEntry {
     /// Text of the entry.
     pub label: String,
@@ -2796,6 +2843,7 @@ pub struct TocEntry {
     /// Index into [`Book::chapters`] when the target is a spine chapter.
     pub chapter_index: Option<usize>,
     /// [`TocItem::at`] で指した字の位置。あれば `fragment` より先。
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) at: Option<CharOffset>,
     /// `epub:type` on the nav link, when declared (landmarks
     /// carry values like `bodymatter`, `toc`, `cover`).

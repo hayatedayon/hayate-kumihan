@@ -59,7 +59,7 @@ svg = ["dep:resvg", "dep:simplecss"]
 color-glyphs = ["dep:tiny-skia"]
 # 検索の正規表現。
 regex = ["dep:regex"]
-# 設定と位置の型に、serde の `Serialize`・`Deserialize` を足す。
+# 設定・位置・書誌の型に serde の `Serialize`・`Deserialize` を、結果の型に `Serialize` を足す。
 serde = ["dep:serde"]
 
 [dependencies]

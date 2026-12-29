@@ -1,0 +1,14 @@
+[
+  {
+    "kind": {
+      "limit-reached": "pages"
+    },
+    "chapter_index": 1,
+    "message": "too many pages"
+  },
+  {
+    "kind": "resource-failed",
+    "chapter_index": null,
+    "message": "a picture"
+  }
+]

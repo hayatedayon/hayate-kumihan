@@ -49,6 +49,7 @@ impl Default for SpreadOptions {
 /// it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct PagePlacement {
     /// Index of the page: into the laid-out page list for
     /// [`spread_layout`], into
@@ -70,6 +71,7 @@ pub struct PagePlacement {
 /// One spread: up to two facing pages.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Spread {
     /// Index of the spread, counted from 0.
     pub index: usize,
@@ -157,6 +159,7 @@ pub fn spread_for_page(spreads: &[Spread], page_index: usize) -> Option<usize> {
 /// only on the book; page numbers are in [`PageProgress`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ReadingProgress {
     /// The position, with the offset clamped to the end of its chapter.
     pub position: BookPosition,
@@ -180,6 +183,7 @@ pub struct ReadingProgress {
 /// [`BookPosition::page_progress_in`]. The indices start at 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct PageProgress {
     /// Page holding the position.
     pub page_index: usize,
@@ -313,6 +317,11 @@ pub fn reading_progress_with(
 /// Where a page label came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "kebab-case")
+)]
 pub enum PageLabelSource {
     /// Print page number from the EPUB page-list (incremented
     /// numerically between listed breaks when possible).
@@ -325,6 +334,7 @@ pub enum PageLabelSource {
 /// Display label for one laid-out page.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct PageLabel {
     /// Index of the page in the laid-out page list.
     pub page_index: usize,
@@ -465,6 +475,7 @@ fn increment_label(label: &str, delta: usize) -> Option<String> {
 /// Selection plus surrounding context for dictionary lookup.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct DictionaryContext {
     /// The selected characters; empty for a caret.
     pub selection: ChapterRange,

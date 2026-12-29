@@ -1,0 +1,127 @@
+{
+  "format": "epub",
+  "title": "見本の本",
+  "metadata": {
+    "creators": [
+      "著者"
+    ],
+    "creator_details": [
+      {
+        "name": "著者",
+        "role": "aut",
+        "file_as": "ちょしゃ",
+        "id": null
+      }
+    ],
+    "language": "ja",
+    "identifier": null,
+    "publisher": null,
+    "description": null,
+    "date": null,
+    "subjects": [],
+    "contributors": [],
+    "contributor_details": [],
+    "dc_type": null,
+    "format": null,
+    "source": null,
+    "relation": null,
+    "coverage": null,
+    "rights": null,
+    "accessibility": {
+      "access_modes": [
+        "textual"
+      ],
+      "access_mode_sufficient": [
+        [
+          "textual"
+        ]
+      ],
+      "features": [],
+      "hazards": [],
+      "summary": null,
+      "conforms_to": [],
+      "certified_by": null,
+      "certifier_credential": null,
+      "certifier_report": null
+    },
+    "titles": [],
+    "languages": [],
+    "identifiers": [],
+    "modified": null,
+    "series": null,
+    "series_index": null,
+    "meta_properties": [
+      [
+        "dcterms:modified",
+        "2024-01-01T00:00:00Z"
+      ]
+    ]
+  },
+  "cover": {
+    "href": "cover.png",
+    "media_type": "image/png",
+    "width": 600,
+    "height": 800,
+    "encrypted": false
+  },
+  "writing_mode": "vertical",
+  "page_progression": "rtl",
+  "fixed_layout": false,
+  "chapter_count": 2,
+  "protection": "unprotected",
+  "renditions": [
+    {
+      "index": 0,
+      "package_href": "book.opf",
+      "media_type": "application/oebps-package+xml",
+      "layout": null,
+      "language": null,
+      "access_modes": [],
+      "label": null,
+      "media": null,
+      "title": null,
+      "selected": true
+    }
+  ],
+  "warnings": [
+    {
+      "kind": {
+        "limit-reached": "toc-entries"
+      },
+      "href": "nav.xhtml"
+    }
+  ],
+  "cover_known": true,
+  "all_warnings": false,
+  "navigation": {
+    "toc": [
+      {
+        "label": "一　朝",
+        "href": "c1.xhtml",
+        "fragment": "top",
+        "level": 0,
+        "chapter_index": 0,
+        "epub_type": null
+      }
+    ],
+    "landmarks": [],
+    "page_list": [],
+    "guide": [
+      {
+        "kind": "cover",
+        "title": "表紙",
+        "href": "cover.xhtml",
+        "fragment": null,
+        "chapter_index": null
+      }
+    ],
+    "chapters": [
+      {
+        "href": "c1.xhtml",
+        "linear": true,
+        "spine_index": 0,
+        "idref": "c1"
+      }
+    ]
+  }
+}

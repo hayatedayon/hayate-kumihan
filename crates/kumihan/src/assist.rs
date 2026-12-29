@@ -28,6 +28,7 @@ use crate::whitespace::PlainMask;
 /// position in that text, not in the text itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct RubyReading {
     /// The characters of the base text, in the chapter's plain text.
     pub range: ChapterRange,
@@ -133,6 +134,7 @@ pub(crate) fn ruby_reading_of(
 /// [`Book::dictionary_lookup`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct DictionaryLookup {
     /// The characters, in the chapter's plain text.
     pub range: ChapterRange,
@@ -152,6 +154,7 @@ pub struct DictionaryLookup {
 /// The text around one search hit; see [`Book::hit_context`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct HitContext {
     /// Text just before the hit (within the context window).
     pub before: String,

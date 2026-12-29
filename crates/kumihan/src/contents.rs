@@ -172,6 +172,7 @@ pub fn toc_path_at(book: &Book, position: BookPosition) -> crate::Result<Vec<&To
 /// Per-chapter character counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ChapterStats {
     /// Index of the chapter in the book.
     pub chapter_index: usize,
@@ -190,6 +191,7 @@ pub struct ChapterStats {
 /// Whole-book statistics for library / progress displays.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct BookStats {
     /// Counts for each chapter.
     pub chapters: Vec<ChapterStats>,
@@ -306,6 +308,11 @@ struct LinkEnd {
 /// Whether a link stays inside the book or leaves it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "kebab-case")
+)]
 pub enum LinkKind {
     /// The target is inside the book.
     Internal,
@@ -316,6 +323,7 @@ pub enum LinkKind {
 /// One link occurrence in reading order.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct BookLink {
     /// Where the link starts.
     pub at: BookPosition,
@@ -327,6 +335,10 @@ pub struct BookLink {
     pub text: String,
     /// Resolved archive path (+fragment) for internal links,
     /// raw URL for external ones.
+    #[cfg_attr(
+        feature = "serde",
+        serde(serialize_with = "crate::serde_shapes::arc_str")
+    )]
     pub href: Arc<str>,
     /// Whether the link stays in the book.
     pub kind: LinkKind,
@@ -513,6 +525,7 @@ fn anchor_offset(anchors: &HashMap<String, usize>, fragment: &str) -> Option<Cha
 /// accessibility listings and image galleries.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ChapterImage {
     /// Where the image stands.
     pub at: BookPosition,
@@ -523,7 +536,8 @@ pub struct ChapterImage {
     /// (empty when absent — itself an accessibility signal hosts may surface).
     pub alt: String,
     /// この章の画像と `<svg>` の中で何番目か。中身を引くときに使う。
-    nth: usize,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) nth: usize,
 }
 
 impl ChapterImage {
@@ -567,6 +581,11 @@ impl ChapterImage {
 /// Where an image of a chapter comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "kebab-case")
+)]
 pub enum ImageSource {
     /// A file of the book, by its archive path (see [`Book::image`](crate::Book::image)).
     Book(String),

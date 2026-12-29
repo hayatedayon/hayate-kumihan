@@ -1,0 +1,26 @@
+{
+  "chapters": [
+    {
+      "chapter_index": 0,
+      "href": "c1.xhtml",
+      "linear": true,
+      "chars": 10,
+      "images": 1,
+      "links": 2
+    }
+  ],
+  "total_chars": 10,
+  "total_chars_all": 12,
+  "total_images": 1,
+  "total_links": 2,
+  "toc_entries": 1,
+  "unread": [
+    {
+      "chapter_index": 4,
+      "error": {
+        "kind": "corrupt",
+        "message": "broken chapter"
+      }
+    }
+  ]
+}

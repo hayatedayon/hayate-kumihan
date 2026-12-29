@@ -9,6 +9,7 @@ use crate::location::{AnchorMatch, BookPosition};
 /// Playback position inside a media overlay at a given time.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct OverlayPosition {
     /// Where the clip's text starts. Unless
     /// [`anchor`](OverlayPosition::anchor) is

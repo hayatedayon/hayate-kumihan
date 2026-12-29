@@ -108,6 +108,11 @@ offset_type!(CharOffset);
 /// assert!(!range.contains(CharOffset::new(5)));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(from = "crate::serde_shapes::TextRangeShape")
+)]
 pub struct TextRange {
     start: CharOffset,
     end: CharOffset,
@@ -180,6 +185,14 @@ impl TextRange {
 /// assert!(!range.contains(range.end()));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(
+        from = "crate::serde_shapes::ChapterRangeShape",
+        into = "crate::serde_shapes::ChapterRangeShape"
+    )
+)]
 pub struct ChapterRange {
     chapter_index: usize,
     range: TextRange,
@@ -279,6 +292,11 @@ pub(crate) fn count_chapter_read() {
 /// assert!(!range.is_empty());
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(from = "crate::serde_shapes::BookRangeShape")
+)]
 pub struct BookRange {
     start: BookPosition,
     end: BookPosition,
@@ -369,6 +387,7 @@ impl BookRange {
 /// What [`BookRange::chapter_ranges`] found.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ChapterRanges {
     /// The part of the range inside each chapter, in chapter order.
     pub ranges: Vec<ChapterRange>,
@@ -414,6 +433,14 @@ impl From<ChapterRange> for BookRange {
 /// (see [`BookPosition`] for the other formats). Settings as a whole have
 /// their own number,
 /// [`LayoutSettings::FORMAT`](crate::LayoutSettings::FORMAT).
+///
+/// The same number covers [`TextRange`], [`ChapterRange`], [`BookRange`],
+/// [`Highlight`](crate::Highlight), [`SearchOptions`](crate::SearchOptions),
+/// [`BookInfo`](crate::BookInfo) and [`Cover`](crate::book::Cover), which
+/// are written and read back. The results that calls give (search hits, the
+/// contents, notes, progress, the accessibility tree and the like) are only
+/// written, under the names of their fields or of the methods that read
+/// them; fields may be added to them.
 ///
 /// These values are small and often many, so an application that saves them by
 /// themselves keeps this number next to them, and checks it when it reads them
@@ -502,6 +529,11 @@ pub struct BookPosition {
 /// found. See [`AnchoredPosition`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "kebab-case")
+)]
 pub enum AnchorMatch {
     /// The target was found. A target without `#` is the start of its chapter,
     /// and found.
@@ -524,6 +556,7 @@ impl AnchorMatch {
 /// found. See [`Book::position_for_href`](crate::Book::position_for_href).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct AnchoredPosition {
     /// The place. Unless [`anchor`](AnchoredPosition::anchor) is
     /// [`AnchorMatch::Matched`] it is only the start of the chapter.

@@ -10,7 +10,8 @@
 //! 3. 欄の型を変えるときは、同じ名前を使い回さず、新しい名前の欄にする。古い名前の欄は
 //!    [`Stored`] に残して直す。
 //! 4. `tests/serde-golden/<公開する版>/` に今の形の見本を足し、`tests/serde_golden.rs` の版の
-//!    並びに足す。公開した版の見本は書き換えない。
+//!    並びに足す。公開した版の見本は書き換えない。結果の型と範囲の見本は
+//!    `src/serde_results_tests.rs` の版の並びに足す。
 
 use std::collections::BTreeMap;
 

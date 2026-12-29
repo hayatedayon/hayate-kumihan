@@ -92,6 +92,11 @@ impl A11yOptions {
 /// What a node is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "kebab-case")
+)]
 pub enum A11yRole {
     /// The root of the chapter.
     Document,
@@ -170,6 +175,11 @@ pub enum A11yRole {
 /// follows the `dir` attribute and `bdo`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "kebab-case")
+)]
 pub enum A11yDirection {
     #[default]
     /// Left to right.

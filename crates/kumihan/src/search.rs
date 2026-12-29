@@ -101,11 +101,16 @@ pub struct SearchSummary {
 /// [`Error::kind`]; the messages and the underlying errors are not compared.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct UnreadChapter {
     /// The chapter's index in the reading order.
     pub chapter_index: usize,
     /// Why it was not read. [`Error::chapter_index`] gives the chapter too.
     /// A message longer than 512 bytes is cut to fit and ends in `…`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(serialize_with = "crate::serde_shapes::error")
+    )]
     pub error: Error,
 }
 
@@ -132,6 +137,7 @@ impl Eq for UnreadChapter {}
 /// One search hit, positioned by chapter + char offset.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct SearchHit {
     /// The characters of the hit, in the chapter's plain text.
     pub range: ChapterRange,
@@ -167,6 +173,11 @@ pub struct SearchHit {
 /// Whether a layout shows a search hit; see [`SearchHit::visibility`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "kebab-case")
+)]
 pub enum HitVisibility {
     /// The styles were not looked at.
     #[default]
@@ -190,6 +201,11 @@ impl SearchHit {
 /// What to search for and how; see the fields. [`Default::default()`] is a case-sensitive plain-text search of the reading flow.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
 pub struct SearchOptions {
     /// Default true (historical behaviour).
     pub case_sensitive: bool,

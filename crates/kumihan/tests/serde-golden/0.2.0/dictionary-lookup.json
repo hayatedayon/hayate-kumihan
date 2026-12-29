@@ -1,0 +1,13 @@
+{
+  "range": {
+    "chapter": 0,
+    "start": 2,
+    "end": 3
+  },
+  "word": "空",
+  "lemma_candidates": [
+    "空"
+  ],
+  "before": "朝の",
+  "after": "に"
+}

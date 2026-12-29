@@ -190,6 +190,11 @@ fn sniff_markup(head: &[u8]) -> Option<Format> {
 /// finds it from the start of the file ([`Format::sniff`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "kebab-case")
+)]
 pub enum Format {
     /// EPUB (a zip with `META-INF/container.xml`).
     Epub,

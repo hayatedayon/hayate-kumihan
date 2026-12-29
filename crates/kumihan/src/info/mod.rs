@@ -43,6 +43,11 @@ use crate::WritingMode;
 /// What keeps parts of a book from being read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "kebab-case")
+)]
 pub enum Protection {
     /// Nothing: the book can be opened.
     #[default]
@@ -61,25 +66,34 @@ pub enum Protection {
 /// the facts of a book that is open. The two agree field by field where both
 /// know, but `==` between them does not hold in general: [`open_info`] leaves
 /// some things unknown (see [`BookInfo::writing_mode`]).
+///
+/// With the `serde` feature the facts can be written and read back, to keep
+/// them for a list of books (see
+/// [`VALUE_FORMAT`](crate::VALUE_FORMAT) for the number to keep next to
+/// them). The bytes of the cover are not written: what is read back has the
+/// place, kind and size of the cover and no picture, so keep the thumbnail
+/// you made beside it.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BookInfo {
-    format: Option<Format>,
-    title: String,
-    metadata: Metadata,
-    cover: Option<Cover>,
-    writing_mode: Option<WritingMode>,
-    page_progression: Option<PageProgressionDirection>,
-    fixed_layout: Option<bool>,
-    chapter_count: Option<usize>,
-    protection: Protection,
-    renditions: Vec<PublicationRendition>,
-    warnings: Vec<BookWarning>,
+    pub(crate) format: Option<Format>,
+    pub(crate) title: String,
+    pub(crate) metadata: Metadata,
+    pub(crate) cover: Option<Cover>,
+    pub(crate) writing_mode: Option<WritingMode>,
+    pub(crate) page_progression: Option<PageProgressionDirection>,
+    pub(crate) fixed_layout: Option<bool>,
+    pub(crate) chapter_count: Option<usize>,
+    pub(crate) protection: Protection,
+    pub(crate) renditions: Vec<PublicationRendition>,
+    pub(crate) warnings: Vec<BookWarning>,
     /// 表紙を読んだか。`warnings` が本を開いたときと同じか。
-    cover_read: bool,
-    all_warnings: bool,
+    #[cfg_attr(feature = "serde", serde(rename = "cover_known"))]
+    pub(crate) cover_read: bool,
+    pub(crate) all_warnings: bool,
     // 目次を読まない一覧の書誌が大きくならないように Box に入れる。
-    navigation: Option<Box<BookNavigation>>,
+    pub(crate) navigation: Option<Box<BookNavigation>>,
 }
 
 /// The contents of a book: what [`open_info`] gives besides the facts when
@@ -132,12 +146,13 @@ pub struct BookInfo {
 /// opened book.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BookNavigation {
-    toc: Vec<TocEntry>,
-    landmarks: Vec<TocEntry>,
-    page_list: Vec<TocEntry>,
-    guide: Vec<GuideEntry>,
-    chapters: Vec<ChapterInfo>,
+    pub(crate) toc: Vec<TocEntry>,
+    pub(crate) landmarks: Vec<TocEntry>,
+    pub(crate) page_list: Vec<TocEntry>,
+    pub(crate) guide: Vec<GuideEntry>,
+    pub(crate) chapters: Vec<ChapterInfo>,
 }
 
 impl BookNavigation {
@@ -200,11 +215,12 @@ impl BookNavigation {
 /// One chapter of a [`BookNavigation`], without its text.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ChapterInfo {
-    href: String,
-    linear: bool,
-    spine_index: usize,
-    idref: Option<String>,
+    pub(crate) href: String,
+    pub(crate) linear: bool,
+    pub(crate) spine_index: usize,
+    pub(crate) idref: Option<String>,
 }
 
 impl ChapterInfo {

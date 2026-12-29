@@ -1,0 +1,16 @@
+{
+  "spine_index": 0,
+  "chapter_index": 0,
+  "href": "p1.xhtml",
+  "idref": "p1",
+  "linear": true,
+  "width": 600,
+  "height": 800,
+  "image": {
+    "href": "art.png",
+    "media_type": "image/png",
+    "width": 60,
+    "height": 80
+  },
+  "page_spread": "center"
+}

@@ -18,6 +18,11 @@ use std::sync::Arc;
 /// wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "kebab-case")
+)]
 pub enum ErrorKind {
     /// Reading a file failed (it does not exist, it cannot be read, ...).
     /// [`Error::io_error_kind`] tells which.

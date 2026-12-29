@@ -132,6 +132,7 @@ impl Default for SpeechOptions {
 /// out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct SpeechSegment {
     /// The sentence's place in the chapter's plain text.
     pub range: ChapterRange,
@@ -203,6 +204,7 @@ impl Default for SsmlOptions {
 /// An SSML document, and where each of its sentences came from.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Ssml {
     /// The SSML 1.1 document. It is empty when the chapter does not exist.
     pub text: String,
@@ -220,6 +222,7 @@ pub struct Ssml {
 /// gives them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct SpeechSegments {
     /// The sentences in reading order.
     pub segments: Vec<SpeechSegment>,
@@ -233,6 +236,7 @@ pub struct SpeechSegments {
 /// One sentence of an [`Ssml`] document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct SsmlMark {
     /// The `name` of the `<mark>` before the sentence (only in a document
     /// made with [`SsmlOptions::marks`]): the chapter's index, a colon and

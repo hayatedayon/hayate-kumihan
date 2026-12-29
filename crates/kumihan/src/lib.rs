@@ -319,6 +319,10 @@ mod rtl_spread_tests;
 #[cfg(test)]
 mod ruby_overhang_tests;
 pub mod search;
+#[cfg(all(test, feature = "serde"))]
+mod serde_results_tests;
+#[cfg(feature = "serde")]
+mod serde_shapes;
 mod session;
 #[cfg(test)]
 mod settings_tests;
@@ -1582,6 +1586,11 @@ pub struct LayoutSettings {
 /// wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "kebab-case")
+)]
 pub enum Limit {
     /// The cap on the display items of one chapter. The chapter stops
     /// before the end and its pages are the ones laid out so far.
@@ -1752,6 +1761,11 @@ pub enum Limit {
 /// wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "kebab-case")
+)]
 pub enum LayoutWarningKind {
     /// Part of a chapter was left out at a safety limit, or (for
     /// [`Limit::GlyphAllowance`]) a font was set aside for some words, or (for
@@ -1848,6 +1862,7 @@ pub enum LayoutWarningKind {
 /// The renderer has limits of its own; see its documentation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct LayoutWarning {
     /// What the notice is about.
     pub kind: LayoutWarningKind,
@@ -1928,6 +1943,7 @@ optional_text!(std::sync::Arc<str>:
 /// A highlighted char range in one chapter.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Highlight {
     /// The highlighted characters.
     pub range: ChapterRange,
