@@ -46,7 +46,9 @@ use crate::WritingMode;
 /// [`BookNavigation`]), when they are written with the `serde` feature. It is
 /// raised when the meaning or the shape of a field that is already there
 /// changes, not when a field is added. Those types can be read back on their
-/// own too, under the same number.
+/// own too, under the same number. A warning read on its own, outside a
+/// [`BookInfo`], is an error when its kind is not known to the reading
+/// version.
 ///
 /// ```
 /// use hayate_kumihan::{BookInfo, BOOK_INFO_FORMAT};
@@ -89,12 +91,13 @@ pub enum Protection {
 /// some things unknown (see [`BookInfo::writing_mode`]).
 ///
 /// With the `serde` feature the facts can be written and read back, to keep
-/// them for a list of books. Keep [`BOOK_INFO_FORMAT`] next to them, in a
-/// self-describing format such as JSON. The bytes of the cover are not
-/// written: what is read back has the place, kind and size of the cover and no
-/// picture, so keep the thumbnail you made beside it. The key `encrypted` of
-/// the cover says that the image is encrypted, so that there is no picture to
-/// read.
+/// them for a list of books. Keep [`BOOK_INFO_FORMAT`] next to them, and write
+/// them in a self-describing format; this is tested with JSON. Reading back
+/// checks how many entries each list has, not how long its strings are. The
+/// bytes of the cover are not written: what is read back has the place, kind
+/// and size of the cover and no picture, so keep the thumbnail you made beside
+/// it. The key `encrypted` of the cover says that the image is encrypted, so
+/// that there is no picture to read.
 ///
 /// What an older version wrote is read by a newer one. A field that a later
 /// version adds is read as its default when it is missing, and the fields of
@@ -102,8 +105,9 @@ pub enum Protection {
 /// version does not know is left out, and
 /// [`has_all_warnings`](BookInfo::has_all_warnings) then says false; another
 /// name it does not know, such as a new [`Format`](crate::Format) or
-/// [`Protection`], is an error. When the facts cannot be read, read them again
-/// from the file with [`open_info`].
+/// [`Protection`], is an error. A later version may also raise the limit of a
+/// list, so that what it writes has more entries than this version reads. When
+/// the facts cannot be read, read them again from the file with [`open_info`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 #[cfg_attr(
