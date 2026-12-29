@@ -107,7 +107,7 @@ fn a_cancelled_token_stops_it() {
 }
 
 /// Fails one read, the `at`-th, and works again after it.
-#[cfg(any(feature = "epub", feature = "comic"))]
+#[cfg(any(feature = "epub", feature = "comic", feature = "pdf", feature = "mobi"))]
 struct FailsOnce {
     inner: Cursor<Vec<u8>>,
     reads: usize,
@@ -115,7 +115,7 @@ struct FailsOnce {
     failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[cfg(any(feature = "epub", feature = "comic"))]
+#[cfg(any(feature = "epub", feature = "comic", feature = "pdf", feature = "mobi"))]
 impl Read for FailsOnce {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.reads += 1;
@@ -133,7 +133,7 @@ impl Read for FailsOnce {
     }
 }
 
-#[cfg(any(feature = "epub", feature = "comic"))]
+#[cfg(any(feature = "epub", feature = "comic", feature = "pdf", feature = "mobi"))]
 impl Seek for FailsOnce {
     fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
         self.inner.seek(position)
@@ -201,4 +201,56 @@ fn facts_from_a_reader_that_fails_once() {
         }
         assert_eq!(result.unwrap_err().kind(), ErrorKind::Io, "{at}");
     }
+}
+
+/// 本を開かずに情報を読むときも、どの読み込みの失敗も [`ErrorKind::Io`] になる。
+/// 目次を頼まないときと頼むときの両方を確かめる。
+#[cfg(any(feature = "pdf", feature = "mobi"))]
+fn every_failed_read_fails_the_facts(bytes: &[u8], format: Format) {
+    for navigation in [false, true] {
+        let options = OpenOptions::default().with_navigation(navigation);
+        for at in 1.. {
+            let failed = std::sync::Arc::default();
+            let reader = FailsOnce {
+                inner: Cursor::new(bytes.to_vec()),
+                reads: 0,
+                at,
+                failed: std::sync::Arc::clone(&failed),
+            };
+            let result = options.open_info_reader(reader, format);
+            if !failed.load(std::sync::atomic::Ordering::Relaxed) {
+                assert!(result.is_ok() && at > 1, "{format:?} {navigation} {at}");
+                break;
+            }
+            let kind = result.map(|_| ()).map_err(|error| error.kind());
+            assert_eq!(kind, Err(ErrorKind::Io), "{format:?} {navigation} {at}");
+        }
+    }
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+fn facts_of_a_pdf_from_a_reader_that_fails_once() {
+    use lopdf::{dictionary, Document, Object};
+    let mut doc = Document::with_version("1.7");
+    let tree = doc.new_object_id();
+    let page = doc.add_object(dictionary! { "Type" => "Page", "Parent" => tree });
+    doc.objects.insert(
+        tree,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Count" => 1, "Kids" => vec![page.into()],
+        }),
+    );
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    doc.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    every_failed_read_fails_the_facts(&bytes, Format::Pdf);
+}
+
+#[cfg(feature = "mobi")]
+#[test]
+fn facts_of_a_kf8_book_from_a_reader_that_fails_once() {
+    let bytes = include_bytes!("../tests/fixtures/sample-contents.azw3");
+    every_failed_read_fails_the_facts(bytes, Format::Mobi);
 }

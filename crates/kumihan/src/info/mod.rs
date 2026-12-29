@@ -532,18 +532,25 @@ fn read_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
             std::fs::File::open(path)?,
         )))
     };
+    // 一部読みは読めない所を壊れた所と同じに扱うので、読み込みの失敗は見張って返す。
     #[cfg(feature = "pdf")]
     if options.navigation && format == Format::Pdf {
-        let file = crate::cancel::Stoppable(std::fs::File::open(path)?);
-        if let Some(info) = pdf::in_part(file, path, options.password.as_deref(), true) {
+        let password = options.password.as_deref();
+        let found = crate::cancel::watched_unbuffered(std::fs::File::open(path)?, |file| {
+            Ok(pdf::in_part(file, path, password, true))
+        })?;
+        if let Some(info) = found {
             return Ok(info);
         }
         crate::cancel::check()?;
     }
     #[cfg(feature = "mobi")]
     if options.navigation && format == Format::Mobi {
-        // 失敗は、全部開く道が同じように失敗して伝える。
-        if let Ok(info) = mobi::read(file()?, path, limits, true) {
+        // 壊れた本の失敗は、全部開く道が同じように失敗して伝える。
+        let found = crate::cancel::watched(std::fs::File::open(path)?, |file| {
+            Ok(mobi::read(file, path, limits, true).ok())
+        })?;
+        if let Some(info) = found {
             // 目次が大きすぎる本は、開いても大きいので、開かずに警告を添えて答える。
             if info.navigation.is_some() || !info.warnings.is_empty() {
                 return Ok(info);
@@ -553,7 +560,10 @@ fn read_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
     }
     #[cfg(feature = "kfx")]
     if options.navigation && format == Format::Kfx {
-        if let Ok(Some(info)) = kfx::read(file()?, path, limits, true) {
+        let found = crate::cancel::watched(std::fs::File::open(path)?, |file| {
+            Ok(kfx::read(file, path, limits, true).ok().flatten())
+        })?;
+        if let Some(info) = found {
             return Ok(info);
         }
         crate::cancel::check()?;
@@ -570,9 +580,13 @@ fn read_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
         #[cfg(feature = "comic")]
         Format::Cbz => comic::read(file()?, path, limits, options.navigation),
         #[cfg(feature = "mobi")]
-        Format::Mobi => mobi::read(file()?, path, limits, false),
+        Format::Mobi => crate::cancel::watched(std::fs::File::open(path)?, |file| {
+            mobi::read(file, path, limits, false)
+        }),
         #[cfg(feature = "kfx")]
-        Format::Kfx => match kfx::read(file()?, path, limits, false)? {
+        Format::Kfx => match crate::cancel::watched(std::fs::File::open(path)?, |file| {
+            kfx::read(file, path, limits, false)
+        })? {
             Some(info) => Ok(info),
             None => full(options.open(path), format, path, limits, options.navigation),
         },

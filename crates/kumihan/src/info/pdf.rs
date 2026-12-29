@@ -23,9 +23,11 @@ use crate::WritingMode;
 /// The facts of the file at `path`. `None` when they cannot be told from the
 /// parts looked at: the full opening then says what is wrong with it.
 pub(super) fn read_file(path: &Path, password: Option<&str>) -> Result<Option<BookInfo>> {
-    let file = crate::cancel::Stoppable(std::fs::File::open(path)?);
-    if let Some(info) = in_part(file, path, password, false) {
-        return Ok(Some(info));
+    let found = crate::cancel::watched_unbuffered(std::fs::File::open(path)?, |file| {
+        Ok(in_part(file, path, password, false))
+    })?;
+    if found.is_some() {
+        return Ok(found);
     }
     let len = std::fs::metadata(path)?.len();
     if len > MAX_PDF_BYTES {
