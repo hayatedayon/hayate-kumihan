@@ -57,7 +57,9 @@ pub struct PagePlacement {
     /// Where the page goes, in the coordinates of the spread or viewport.
     pub rect: Rect,
     /// The half the page is put on, or [`PageSpreadSide::Center`] for a page
-    /// that is alone in the middle or in a strip.
+    /// that is alone in the middle or in a strip. The two sets of calls differ
+    /// for a page that is alone in its spread: [`spread_layout`] keeps it on
+    /// its half, while the fixed-layout calls centre it.
     pub side: PageSpreadSide,
     /// Factor from the page's own size to [`rect`](PagePlacement::rect).
     /// [`spread_layout`] places pages at their size, so it answers 1.

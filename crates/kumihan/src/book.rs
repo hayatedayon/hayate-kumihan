@@ -160,7 +160,9 @@ impl PageProgressionDirection {
     }
 
     /// The direction implied by a writing mode: vertical text reads right to
-    /// left, horizontal text left to right.
+    /// left, horizontal text left to right. This does not look at the language
+    /// of a book; for a book, use
+    /// [`effective_page_progression`](crate::contents::effective_page_progression).
     pub fn for_writing_mode(mode: WritingMode) -> Self {
         match mode {
             WritingMode::Vertical => Self::Rtl,
@@ -1803,6 +1805,10 @@ impl Book {
     /// Index into [`Book::fixed_layout_pages`] of the page that shows the
     /// chapter of `position`. `None` when no page does, as for a book without
     /// fixed-layout pages.
+    ///
+    /// Only the chapter of `position` is looked at, not its offset. A page
+    /// that is not a chapter (a page of a comic archive, say) is never the
+    /// answer.
     pub fn fixed_layout_page_at(&self, position: crate::BookPosition) -> Option<usize> {
         self.fixed_pages()
             .iter()
