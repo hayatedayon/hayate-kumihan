@@ -426,8 +426,10 @@ pub(crate) fn open_cbz_reader<R: std::io::Read + std::io::Seek>(
     let mut entries = Vec::new();
     // 申告を信用しないので、実際に読んだ量でも合計を数え、超えたらその場でやめる。
     let mut total = 0usize;
+    // 項目が言う大きさを先に取る量の残り。
+    let mut reserve = max_image_bytes as u64;
     for name in names {
-        if let Some(bytes) = read_resource_shared(&mut zip, &name, holds) {
+        if let Some(bytes) = read_resource_shared(&mut zip, &name, holds, &mut reserve) {
             total = total.saturating_add(bytes.len());
             if total > max_image_bytes {
                 return Err(Error::limit_exceeded("total image bytes"));

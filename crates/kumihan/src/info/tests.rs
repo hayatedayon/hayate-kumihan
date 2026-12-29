@@ -749,7 +749,8 @@ fn a_resource_is_the_same_whether_its_size_is_reserved_at_once_or_not() {
     let mut zip = zip::ZipArchive::new(zip.finish().unwrap()).unwrap();
     // 書庫の長さ 0 と言えば、書かれた大きさは先に取らない。
     for holds in [0, data.len() as u64] {
-        let read = crate::book::read_resource_shared(&mut zip, "a", holds);
+        let mut reserve = u64::MAX;
+        let read = crate::book::read_resource_shared(&mut zip, "a", holds, &mut reserve);
         assert_eq!(read.as_deref(), Some(&data[..]), "{holds}");
     }
 }

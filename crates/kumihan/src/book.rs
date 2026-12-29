@@ -2859,10 +2859,12 @@ cfg_zip! {
 
 /// The entry `name`, in the shape [`Book`] keeps images in, or `None` if it cannot be read
 /// or holds more than [`MAX_RESOURCE_BYTES`]. `holds` is the length of the archive.
+/// What may still be reserved from the stated sizes is `reserve`.
 pub(crate) fn read_resource_shared<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     name: &str,
     holds: u64,
+    reserve: &mut u64,
 ) -> Option<Arc<[u8]>> {
     let file = zip.by_name(name).ok()?;
     let size = file.size();
@@ -2870,9 +2872,15 @@ pub(crate) fn read_resource_shared<R: Read + Seek>(
         return None;
     }
     let mut source = crate::cancel::Stoppable(file).take(MAX_RESOURCE_BYTES + 1);
-    // 書かれた大きさは偽れるので、書庫の長さから見て大きすぎる分は、先に取らずに読んだだけ伸ばす。
-    if size <= holds.saturating_mul(2).max(1 << 16) {
-        return read_sized(source, size as usize, MAX_RESOURCE_BYTES);
+    // 書かれた大きさは偽れるので、書庫の長さから見て大きすぎる分と、先に取った合計が
+    // `reserve` を超える分は、読んだだけ伸ばす。1 度でも読めた長さと違えば、後も先に取らない。
+    if size <= holds.saturating_mul(2).max(1 << 16) && size <= *reserve {
+        *reserve -= size;
+        let read = read_sized(source, size as usize, MAX_RESOURCE_BYTES)?;
+        if read.len() as u64 != size {
+            *reserve = 0;
+        }
+        return Some(read);
     }
     let mut buf = Vec::new();
     source.read_to_end(&mut buf).ok()?;

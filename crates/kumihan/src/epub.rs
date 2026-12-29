@@ -514,6 +514,8 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
     // Collect image resources.
     let mut images: HashMap<String, Arc<[u8]>> = HashMap::new();
     let mut total_image_bytes = 0usize;
+    // 項目が言う大きさを先に取る量の残り。
+    let mut reserve = options.image_byte_limit() as u64;
     for item in manifest.values() {
         let item = effective_item(&manifest, item);
         if item.media.starts_with("image/") {
@@ -521,7 +523,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
             if images.contains_key(&full) {
                 continue;
             }
-            if let Some(buf) = read_resource_shared(&mut zip, &full, holds) {
+            if let Some(buf) = read_resource_shared(&mut zip, &full, holds, &mut reserve) {
                 total_image_bytes += buf.len();
                 if total_image_bytes > options.image_byte_limit() {
                     return Err(Error::limit_exceeded("total image size"));
