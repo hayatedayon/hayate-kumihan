@@ -190,3 +190,30 @@ fn a_vertical_sideline_follows_the_offset_and_side() {
     let (r, g) = underlined("left", true);
     assert!(close(g.x - (r.rect.x + r.rect.width), 2.0));
 }
+
+#[test]
+fn a_link_underline_follows_the_offset_and_side() {
+    let link = |css: &str, vertical: bool| {
+        let body = format!("<p><a class=\"{css}\" href=\"https://example.com/\">下線</a></p>");
+        let page = lay(&body, vertical, 20.0);
+        (rects(&page)[0].rect, glyphs(&page)[0].clone())
+    };
+    let baseline = 20.0 * crate::display::BASELINE_RATIO;
+    let (r, g) = link("px", false);
+    assert!(close(r.y - g.y, baseline + 3.0));
+    let (r, g) = link("px low", false);
+    assert!(close(r.y - g.y, 23.0));
+    let (r, g) = link("left px", true);
+    assert!(close(g.x - (r.x + r.width), 3.0));
+}
+
+#[test]
+fn a_left_sideline_moves_the_overline_to_the_right() {
+    let body =
+        "<p><span style=\"text-decoration: underline overline\" class=\"left\">下線</span></p>";
+    let page = lay(body, true, 20.0);
+    let g = glyphs(&page)[0].clone();
+    let rects = rects(&page);
+    assert!(rects.iter().any(|r| r.rect.x + r.rect.width <= g.x));
+    assert!(rects.iter().any(|r| r.rect.x >= g.x + g.cell_w));
+}

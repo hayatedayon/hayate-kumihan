@@ -2319,14 +2319,10 @@ impl RunStyle {
                 decoration_style: style.decoration_style,
                 decoration_color: style.decoration_color,
                 decoration_thickness: style.decoration_thickness,
-                underline_offset: (style.underline
-                    && style.text_underline_offset != AUTO_UNDERLINE_OFFSET)
+                // リンクの下線は本が下線を指定しなくても引くので、下線の有無は見ない。
+                underline_offset: (style.text_underline_offset != AUTO_UNDERLINE_OFFSET)
                     .then_some(style.text_underline_offset),
-                underline_position: if style.underline {
-                    style.edges.position()
-                } else {
-                    0
-                },
+                underline_position: style.edges.position(),
                 z_index: style.z_index,
             },
         }
@@ -16816,6 +16812,9 @@ struct LinkRun {
     y1: f32,
     /// The largest font size in the run; the underline's gap follows it.
     font_size: f32,
+    /// `text-underline-offset`（`auto` は `None`）と `text-underline-position`。リンクの最初の字の値。
+    offset: Option<f32>,
+    position: u8,
     /// このリンクの字が入る項目の始まり。
     first_item: usize,
     /// 字ごとの欄・字の大きさ・行列。`transform` のある字があるときは、下線を字ごとに引く。
@@ -16872,6 +16871,8 @@ impl LinkTracker {
                     x1: x + w,
                     y1: y + h,
                     font_size: g.font_size,
+                    offset: g.underline_offset(),
+                    position: g.underline_position(),
                     first_item: page.items.len(),
                     pieces: piece.2.map(|_| piece).into_iter().collect(),
                 });
@@ -16889,6 +16890,8 @@ impl LinkTracker {
             x1,
             y1,
             font_size,
+            offset,
+            position,
             first_item,
             pieces,
         }) = self.current.take()
@@ -16902,9 +16905,21 @@ impl LinkTracker {
         let vertical = self.vertical;
         let underline = |from: f32, len: f32| {
             let rect = if vertical {
-                Rect::new(x1 + decoration_gap(font_size), from, 2.0, len)
+                let gap = offset.unwrap_or_else(|| decoration_gap(font_size));
+                let x = if position & EdgeRules::UNDER_LEFT != 0 {
+                    x0 - gap - 2.0
+                } else {
+                    x1 + gap
+                };
+                Rect::new(x, from, 2.0, len)
             } else {
-                Rect::new(from, y1 + decoration_gap(font_size), len, 2.0)
+                // 長さは、`under` なら箱の下の端、そうでなければ字のベースラインから測る。
+                let y = match offset {
+                    None => y1 + decoration_gap(font_size),
+                    Some(offset) if position & EdgeRules::UNDER != 0 => y1 + offset,
+                    Some(offset) => y0 + font_size * BASELINE_RATIO + offset,
+                };
+                Rect::new(from, y, len, 2.0)
             };
             RectPlacement::new(rect, color.into())
         };
@@ -16992,8 +17007,9 @@ fn push_decorations(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, 
     let color = g.decoration_color().unwrap_or_else(|| g.text_color());
     // One decoration line along the flow axis at cross offset
     // `cross` (distance from the cell's cross-start edge, may be
-    // negative), honouring text-decoration-style.
-    let line = |page: &mut Page, cross: f32| {
+    // negative), honouring text-decoration-style. `outward` を立てた線は、
+    // 二重線と波線を `cross` より手前（字から遠い側）へ寄せる。
+    let line = |page: &mut Page, cross: f32, outward: bool| {
         let style = g.decoration_style().unwrap_or(DecorationStyle::Solid);
         let (flow_len, flow_start) = if vertical { (h, y) } else { (w, x) };
         let push = |page: &mut Page, flow: f32, len: f32, cross_off: f32, thick: f32| {
@@ -17007,7 +17023,8 @@ fn push_decorations(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, 
         match style {
             DecorationStyle::Double => {
                 push(page, flow_start, flow_len, cross, t);
-                push(page, flow_start, flow_len, cross + t * 2.0, t);
+                let second = if outward { -t * 2.0 } else { t * 2.0 };
+                push(page, flow_start, flow_len, cross + second, t);
             }
             DecorationStyle::Dashed | DecorationStyle::Dotted => {
                 let dash = if style == DecorationStyle::Dashed {
@@ -17038,6 +17055,7 @@ fn push_decorations(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, 
                 // alternating across the line position.
                 let step = (t * 2.0).max(2.0);
                 let amp = t * 1.2;
+                let cross = if outward { cross - amp } else { cross };
                 let mut flow = flow_start;
                 let mut i = 0usize;
                 while flow < flow_start + flow_len {
@@ -17058,16 +17076,21 @@ fn push_decorations(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, 
                 .underline_offset()
                 .unwrap_or_else(|| decoration_gap(g.font_size));
             if g.underline_position() & EdgeRules::UNDER_LEFT != 0 {
-                line(page, -gap - t);
+                line(page, -gap - t, true);
             } else {
-                line(page, w + gap);
+                line(page, w + gap, false);
             }
         }
         if g.overline() {
-            line(page, -decoration_gap(g.font_size) - t);
+            // 下線が左にあるときは、上線は右に引く。
+            if g.underline() && g.underline_position() & EdgeRules::UNDER_LEFT != 0 {
+                line(page, w + decoration_gap(g.font_size), false);
+            } else {
+                line(page, -decoration_gap(g.font_size) - t, false);
+            }
         }
         if g.line_through() {
-            line(page, w / 2.0 - t / 2.0);
+            line(page, w / 2.0 - t / 2.0, false);
         }
     } else {
         if g.underline() && !g.link_draws_underline() {
@@ -17077,13 +17100,13 @@ fn push_decorations(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, 
                 Some(offset) if g.underline_position() & EdgeRules::UNDER != 0 => h + offset,
                 Some(offset) => g.font_size * BASELINE_RATIO + offset,
             };
-            line(page, cross);
+            line(page, cross, false);
         }
         if g.overline() {
-            line(page, -decoration_gap(g.font_size) - t);
+            line(page, -decoration_gap(g.font_size) - t, false);
         }
         if g.line_through() {
-            line(page, h / 2.0 - t / 2.0);
+            line(page, h / 2.0 - t / 2.0, false);
         }
     }
 }
