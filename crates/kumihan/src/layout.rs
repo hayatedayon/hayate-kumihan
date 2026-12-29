@@ -8468,7 +8468,7 @@ struct PageFrames {
     /// 文書の初めの章か（`:first` が当たるか）。
     starts_document: bool,
     names: PageNames,
-    cache: HashMap<(u16, bool, Option<PageSide>), PageGeometry>,
+    cache: HashMap<(u16, bool, Option<PageSide>), PageGeometry, foldhash::fast::RandomState>,
 }
 
 impl PageFrames {
@@ -8726,16 +8726,17 @@ struct StyleCache {
     /// （親の節の番号、要素）のハッシュ -> 節の番号。ハッシュが重なった節は全部持ち、
     /// 親の番号と要素の完全な比較で確かめる。
     /// ハッシュごとに、先頭の節の番号と、重なった残り（ふつうは空で、確保しない）。
-    index: HashMap<u64, (u32, Vec<u32>)>,
+    index: HashMap<u64, (u32, Vec<u32>), foldhash::fast::RandomState>,
     /// （親の節の番号、兄弟の中の位置を除いた要素）のハッシュ -> 節の番号。位置を見る指定が無いとき、
     /// 同じ形の兄弟が、スタイルを解き直さずに分け合う。節（要素の区別に使う番号）は分けない。
-    alike: HashMap<u64, u32>,
+    alike: HashMap<u64, u32, foldhash::fast::RandomState>,
     /// 節の番号 -> 同じスタイルを分け合う節の代表の番号（分け合わない節は自分の番号）。代表が同じ
     /// 親の下の同じ形の子は、親の節が違っても分け合える。
     class: Vec<u32>,
     /// 行の番号 -> 引いた節の番号（まだ引いていない行は `u32::MAX`）。
     row_node: Vec<u32>,
-    state: std::hash::RandomState,
+    /// 要素は本の文書から来るので、種を持つ。
+    state: foldhash::fast::RandomState,
     /// ルビの中の要素のために値を変えて作った指定。鍵は、写す前の指定の番地と、変えた値。
     /// 写す前の指定を一緒に持つので、番地が別の指定に使われることは無い。
     copies:
@@ -8821,11 +8822,11 @@ impl StyleCache {
     fn new() -> Self {
         Self {
             nodes: Vec::new(),
-            index: HashMap::new(),
-            alike: HashMap::new(),
+            index: HashMap::default(),
+            alike: HashMap::default(),
             class: Vec::new(),
             row_node: Vec::new(),
-            state: std::hash::RandomState::new(),
+            state: foldhash::fast::RandomState::default(),
             copies: HashMap::new(),
             looks: HashMap::new(),
             last_child: None,
@@ -23332,7 +23333,7 @@ fn layout_chapters_inner(
             .filter(|_| run.shared.reads_page_selectors()),
         starts_document: range.first().is_some_and(|chapter| chapter.starts_document),
         names: PageNames::default(),
-        cache: HashMap::new(),
+        cache: HashMap::default(),
     };
     let rtl = crate::contents::effective_page_progression(book, settings.writing_mode).is_rtl();
 

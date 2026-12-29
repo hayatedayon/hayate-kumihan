@@ -94,7 +94,7 @@ pub(super) struct Shaper<'a> {
     /// 数式を分ける所を探すのに使い回す入れ物。
     pub(super) break_scratch: super::math::BreakScratch,
     /// 字体の名前（小文字）に当たる、字体の一覧の家族名。無ければ `None`。
-    installed: HashMap<String, Option<Arc<str>>>,
+    installed: HashMap<String, Option<Arc<str>>, foldhash::fast::RandomState>,
     /// `installed` を引く小文字の名前を作るのに使い回す入れ物。
     lowercase: String,
     /// 設定の `font_family`。
@@ -194,7 +194,7 @@ impl<'a> Shaper<'a> {
             size_cap: f32::MAX,
             math_glyphs: HashMap::new(),
             math_constructions: HashMap::new(),
-            installed: HashMap::new(),
+            installed: HashMap::default(),
             lowercase: String::new(),
             body_setting: String::new(),
             generics: ChosenGenerics::default(),
