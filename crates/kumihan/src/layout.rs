@@ -4255,14 +4255,23 @@ impl RubyGlyphs<'_> {
     }
 }
 
+/// 字形の並びを項目に持たせる形にする。空の並びは確保しない。
+fn shared(glyphs: &[Glyph]) -> Arc<[Glyph]> {
+    if glyphs.is_empty() {
+        Arc::default()
+    } else {
+        glyphs.into()
+    }
+}
+
 /// 項目に写す親の字の範囲。範囲が空で読みだけが残るときは、直前の字の大きさだけを持つ、
 /// 幅の無い描かない字を置く。飾りや前と切れない印は持たせない。
 fn rest_of_base(base: &[Glyph], from: usize, to: usize) -> Arc<[Glyph]> {
     if from < to {
-        return base[from..to].into();
+        return shared(&base[from..to]);
     }
     let Some(last) = from.checked_sub(1).and_then(|i| base.get(i)) else {
-        return Arc::from([]);
+        return Arc::default();
     };
     let mut stand = last.clone();
     (stand.ch, stand.advance) = ('\u{200b}', 0.0);
@@ -4289,7 +4298,7 @@ impl LongRuby<'_> {
         let end = self.at.base_at + len;
         let head = Item::Ruby {
             base: rest_of_base(base, self.at.base_at, end),
-            rt: rt[self.at.rt_at..rt_end].into(),
+            rt: shared(&rt[self.at.rt_at..rt_end]),
             left: self.left,
             overhang: self.overhang,
             hang: [0.0, 0.0],
@@ -4315,7 +4324,7 @@ impl LongRuby<'_> {
         let (base, rt) = self.glyphs.get();
         Item::Ruby {
             base: rest_of_base(base, self.at.base_at, base.len()),
-            rt: rt[self.at.rt_at..].into(),
+            rt: shared(&rt[self.at.rt_at..]),
             left: self.left,
             overhang: self.overhang,
             hang: [0.0, self.hang_after],
@@ -13124,15 +13133,15 @@ impl<'a> LineBreaker<'a> {
                                 })
                                 .unwrap_or(rt.len());
                             let head = Item::Ruby {
-                                base: base[..fit].into(),
-                                rt: rt[..cut].into(),
+                                base: shared(&base[..fit]),
+                                rt: shared(&rt[..cut]),
                                 left: *left,
                                 overhang: *overhang,
                                 hang: [hang[0], 0.0],
                             };
                             let tail = Item::Ruby {
-                                base: base[fit..].into(),
-                                rt: rt[cut..].into(),
+                                base: shared(&base[fit..]),
+                                rt: shared(&rt[cut..]),
                                 left: *left,
                                 overhang: *overhang,
                                 hang: [0.0, hang[1]],
@@ -13165,15 +13174,15 @@ impl<'a> LineBreaker<'a> {
                             } = cut
                             {
                                 line.push(Item::Ruby {
-                                    base: base[..len].into(),
-                                    rt: rt[..rt_end].into(),
+                                    base: shared(&base[..len]),
+                                    rt: shared(&rt[..rt_end]),
                                     left: *left,
                                     overhang: *overhang,
                                     hang: [hang[0], 0.0],
                                 });
                                 let tail = Item::Ruby {
                                     base: rest_of_base(base, len, base.len()),
-                                    rt: rt[rt_end..].into(),
+                                    rt: shared(&rt[rt_end..]),
                                     left: *left,
                                     overhang: *overhang,
                                     hang: [0.0, hang[1]],
