@@ -35,144 +35,303 @@ pub(super) fn chapter_segments(
     shaper.pairs_seen = false;
     // 中で `run` は行内の組み方の名前に使うので、止める印は別の名前で持つ。
     let run_shared = run.shared;
-    let named = run.shared.reads_page_selectors();
-    // 行の長さは、ブロックのページの名前で変わる。
-    let mut page_name = 0u16;
-    let mut geometry = frames.section(run.state, page_name);
-    let extent = |geometry: PageGeometry| LineExtent {
-        pitch,
-        length: if vertical {
-            geometry.content_height()
-        } else {
-            geometry.content_width()
-        },
-        cross: if vertical {
-            geometry.content_width()
-        } else {
-            geometry.content_height()
-        },
-    };
-    let mut line = extent(geometry);
-    let mut segments = Vec::new();
     // `rem` は根の要素（`html`）の字の大きさ。章ごとに根の要素の属性が違うので、章の最初の経路から決める。
     let rooted_ctx = blocks
         .first()
         .map(|b| css.with_root_rem(elems.chain(b.elem).root(), resolve_ctx));
     let resolve_ctx = rooted_ctx.as_ref().unwrap_or(resolve_ctx);
-    // 計算済みスタイルは Arc で共有し、ヒット時のパス複製と構造体複製を避ける。
-    let mut style_cache = StyleCache::new();
-    let root_default = std::sync::Arc::new(ComputedStyle {
-        font_size: resolve_ctx.root_font_size,
-        text_align: if run_shared.paper {
-            TextAlign::Start
-        } else {
-            TextAlign::Justify
-        },
-        ..ComputedStyle::default()
-    });
-    // ::first-line / ::first-letter / ::marker はパスごとにキャッシュする。
-    // スタイルシートに該当の擬似要素ルールが無ければ解決自体を省く。
-    let has_warichu = warichu::any_in(elems);
-    let has_marker = css.has_pseudo("marker");
-    let has_first_line = css.has_pseudo("first-line");
-    let has_first_letter = css.has_pseudo("first-letter");
-    let has_before = css.has_pseudo("before");
-    let has_after = css.has_pseudo("after");
-    // 経路の値が等しいものは、スタイルの木の同じ節に集まるので、節の番号で引く。
-    let mut marker_cache: HashMap<u32, Option<std::sync::Arc<ComputedStyle>>> = HashMap::new();
-    let mut first_line_cache: HashMap<u32, Option<std::sync::Arc<ComputedStyle>>> = HashMap::new();
-    let mut first_letter_cache: HashMap<u32, Option<std::sync::Arc<ComputedStyle>>> =
-        HashMap::new();
-
-    let mut float_cx = TextFloatCx {
-        #[cfg(test)]
-        off: run.shared.limits.text_float_off,
-        vertical,
-        line_len: line.length,
-        font_size: settings.font_size,
-    };
-    let mut float_planner = TextFloatPlanner::new();
-    // 背景を外した `html` と `body` のスタイル（元のスタイルと組）。ブロックごとに写さない。
-    let mut without_background: [Option<(
-        std::sync::Arc<ComputedStyle>,
-        std::sync::Arc<ComputedStyle>,
-    )>; 2] = [None, None];
-    let mut list_numbers = list_numbers::ListNumbers::default();
-    let mut prev_container_key: Option<String> = None;
-    // CSS counters: name -> stack of values (nested scopes).
-    let mut counters: HashMap<String, Vec<i64>> = HashMap::new();
-    // `open-quote` が開いて閉じていない数。
-    let mut quotes_open = 0usize;
-    // 適用済みの要素（スタイルの木の節の番号）。経路を複写して覚えない。
-    let mut counter_applied: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    // Caption deferred for `caption-side: bottom`.
-    let mut deferred_caption: Vec<Segment> = Vec::new();
-    // 下の題から外した箱の余白と線と、直近の行の表。行の無い表なら、題に戻す。
-    let mut stripped: Option<StrippedCaption> = None;
-    let mut row_table: Option<u32> = None;
-    // 下の題を持つ表。
-    let mut deferred_table: Option<ElemId> = None;
-    // 直前の表の行と、その区間の番号。
-    let mut open_row: Option<(ElemId, usize)> = None;
-    // 1 ページ目だけ要るときの、行を積む向きの長さの 2 倍と、そこまでに確かに積んだ長さ。
+    let page_name = 0u16;
+    let geometry = frames.section(run.state, page_name);
+    let line = line_extent(geometry, pitch, vertical);
     let (page_w, page_h) = (settings.page_width, settings.page_height);
     let (line_len, page_extent) = if vertical {
         (page_h, page_w)
     } else {
         (page_w, page_h)
     };
-    let first_page = run.shared.first_page_only.then_some(page_extent * 2.0);
-    let mut filled = 0.0f32;
-    let mut paper_boxes = run_shared
-        .paper
-        .then(|| paper_boxes::PaperBoxes::new(&blocks, elems));
-    let mut marked = std::collections::HashSet::new();
-    // `row` の要素の箱を区間にする。`empty` は中身が無いか。
-    let box_segment = |row: ElemId, empty: bool, cache: &mut StyleCache| {
-        let element = elems.chain(row);
-        let rows = element.ids();
-        let refs: Vec<&ElemRef> = rows.iter().map(|&id| elems.get(id)).collect();
-        let chain = resolve_chain(cache, elems, css, resolve_ctx, &root_default, &rows, &refs);
-        paper_boxes::paper_box(
-            &chain,
-            &refs,
-            &rows,
-            element.len().checked_sub(1)?,
-            empty,
+    let mut walk = ChapterWalk {
+        chapter,
+        elems,
+        book,
+        run,
+        css,
+        resolve_ctx,
+        font_aliases,
+        vertical,
+        pitch,
+        height_scale,
+        settings,
+        run_shared,
+        named: run.shared.reads_page_selectors(),
+        shaper,
+        image_cache,
+        svg_fonts,
+        frames,
+        flow_marks,
+        root_default: Arc::new(ComputedStyle {
+            font_size: resolve_ctx.root_font_size,
+            text_align: if run_shared.paper {
+                TextAlign::Start
+            } else {
+                TextAlign::Justify
+            },
+            ..ComputedStyle::default()
+        }),
+        has_warichu: warichu::any_in(elems),
+        has_marker: css.has_pseudo("marker"),
+        has_first_line: css.has_pseudo("first-line"),
+        has_first_letter: css.has_pseudo("first-letter"),
+        has_before: css.has_pseudo("before"),
+        has_after: css.has_pseudo("after"),
+        line_len,
+        first_page: run.shared.first_page_only.then_some(page_extent * 2.0),
+        page_name,
+        geometry,
+        line,
+        segments: Vec::new(),
+        style_cache: StyleCache::new(),
+        marker_cache: PseudoCache::new(),
+        first_line_cache: PseudoCache::new(),
+        first_letter_cache: PseudoCache::new(),
+        float_cx: TextFloatCx {
+            #[cfg(test)]
+            off: run.shared.limits.text_float_off,
             vertical,
-        )
-        .map(|mark| paper_boxes::box_segment(chapter, mark))
+            line_len: line.length,
+            font_size: settings.font_size,
+        },
+        float_planner: TextFloatPlanner::new(),
+        without_background: [None, None],
+        list_numbers: Default::default(),
+        prev_container_key: None,
+        counters: HashMap::new(),
+        quotes_open: 0,
+        counter_applied: Default::default(),
+        deferred_caption: Vec::new(),
+        stripped: None,
+        row_table: None,
+        deferred_table: None,
+        open_row: None,
+        filled: 0.0,
+        paper_boxes: run_shared
+            .paper
+            .then(|| paper_boxes::PaperBoxes::new(&blocks, elems)),
+        marked: Default::default(),
+        last_table: None,
+        table_specs: Default::default(),
+        row_group: None,
+        last_row_spec: None,
+        open_tables: Vec::new(),
+        prev_elem: None,
+        cell_spec: None,
+        cell_style: None,
+        overlay_boxes: Default::default(),
+        percent_memo: PercentMemos::default(),
+        flowed: Default::default(),
+        flowed_order: Vec::new(),
     };
-    // 直前の表の行の指定と要素。指定が替わり、入れ子でもなければ、次の行は別の表。
-    let mut last_table: Option<(Arc<TableSpec>, ElemId)> = None;
-    // 表の番号ごとの指定。入れ子の表の行は外の表の行と交互に来るので、直前の 1 つでは足りない。
-    let mut table_specs: std::collections::HashMap<u32, Arc<TableSpec>> = Default::default();
-    // 表の行の集まりとセルの指定は、同じものを続けて作らず共に持つ。
-    let mut row_group: Option<Arc<RowGroup>> = None;
-    let mut last_row_spec: Option<Arc<RowSpec>> = None;
-    // 直前のブロックの祖先の番号と、組んでいる表。表の前後に同じ箱のブロックがあるかを見る。
-    // 包む箱（余白や枠を持つ祖先）のある表を、行の来た順に積む。表の外のブロックが来たら下ろす。
-    let mut open_tables: Vec<Arc<table::TableSpec>> = Vec::new();
-    let mut prev_elem: Option<ElemId> = None;
-    let mut cell_spec: Option<Arc<CellSpec>> = None;
-    // 直前のセルを作ったスタイルと結合の数。同じなら指定を作り直さない。
-    let mut cell_style: Option<(Arc<ComputedStyle>, (usize, usize))> = None;
-    let mut overlay_boxes = OverlayBoxes::default();
-    let mut percent_memo = PercentMemos::default();
-    // 表ごとの、塊として流すかの判定。
-    let mut flowed: std::collections::HashMap<ElemId, Option<flow_table::Flowed>> =
-        Default::default();
-    // 流すと決めた順。寄せはこの順に当てる。
-    let mut flowed_order: Vec<ElemId> = Vec::new();
     let mut blocks = blocks.into_iter();
-    while let Some(mut block) = blocks.next() {
+    while let Some(block) = blocks.next() {
         if run.shared.cancelled() {
             break;
         }
         // 1 ページ目だけ要るときは、確かに 1 ページを超えた所で区間を作るのをやめる。
-        if first_page.is_some_and(|room| filled > room) {
+        if walk.first_page.is_some_and(|room| walk.filled > room) {
             break;
         }
+        walk.block(block, blocks.as_slice());
+    }
+    walk.finish()
+}
+
+/// 章のブロックを 1 つずつ区間にする間の状態。
+struct ChapterWalk<'a, 's, 'c> {
+    // 章の間は変わらない物。
+    chapter: usize,
+    elems: &'a ElemTable,
+    book: &'a Book,
+    run: LayoutRun<'a>,
+    css: &'a StyleSheet,
+    resolve_ctx: &'a ResolveContext<'a>,
+    font_aliases: &'a FontTable,
+    vertical: bool,
+    pitch: f32,
+    height_scale: f32,
+    settings: &'a LayoutSettings,
+    /// 中で `run` は行内の組み方の名前に使うので、止める印は別の名前で持つ。
+    run_shared: &'a RunShared,
+    named: bool,
+    shaper: &'a mut Shaper<'s>,
+    image_cache: &'a mut ImageCache<'c>,
+    svg_fonts: &'a mut SvgFontCache,
+    frames: &'a mut PageFrames,
+    /// 紙の版面の流れの中の要素と、その始まりの区間の番号。
+    flow_marks: &'a mut Vec<(usize, ElemId)>,
+    root_default: Arc<ComputedStyle>,
+    // スタイルシートに該当の擬似要素ルールが無ければ解決自体を省く。
+    has_warichu: bool,
+    has_marker: bool,
+    has_first_line: bool,
+    has_first_letter: bool,
+    has_before: bool,
+    has_after: bool,
+    /// ページの行の長さ。1 ページ目の見積もりに使う。
+    line_len: f32,
+    /// 1 ページ目だけ要るときの、行を積む向きの長さの 2 倍。
+    first_page: Option<f32>,
+
+    // ブロックを進むごとに変わる物。
+    /// 行の長さは、ブロックのページの名前で変わる。
+    page_name: u16,
+    geometry: PageGeometry,
+    line: LineExtent,
+    segments: Vec<Segment>,
+    /// 計算済みスタイルは Arc で共有し、ヒット時のパス複製と構造体複製を避ける。
+    style_cache: StyleCache,
+    /// ::marker・::first-line・::first-letter はパスごとに控える。経路の値が等しいものは、
+    /// スタイルの木の同じ節に集まるので、節の番号で引く。
+    marker_cache: PseudoCache,
+    first_line_cache: PseudoCache,
+    first_letter_cache: PseudoCache,
+    float_cx: TextFloatCx,
+    float_planner: TextFloatPlanner,
+    /// 背景を外した `html` と `body` のスタイル（元のスタイルと組）。ブロックごとに写さない。
+    without_background: [Option<(Arc<ComputedStyle>, Arc<ComputedStyle>)>; 2],
+    list_numbers: list_numbers::ListNumbers,
+    prev_container_key: Option<String>,
+    /// CSS counters: name -> stack of values (nested scopes).
+    counters: HashMap<String, Vec<i64>>,
+    /// `open-quote` が開いて閉じていない数。
+    quotes_open: usize,
+    /// counter を適用済みの要素（スタイルの木の節の番号）。経路を複写して覚えない。
+    counter_applied: std::collections::HashSet<u32>,
+    /// Caption deferred for `caption-side: bottom`.
+    deferred_caption: Vec<Segment>,
+    /// 下の題から外した箱の余白と線と、直近の行の表。行の無い表なら、題に戻す。
+    stripped: Option<StrippedCaption>,
+    row_table: Option<u32>,
+    /// 下の題を持つ表。
+    deferred_table: Option<ElemId>,
+    /// 直前の表の行と、その区間の番号。
+    open_row: Option<(ElemId, usize)>,
+    /// 1 ページ目だけ要るときに、そこまでに確かに積んだ長さ。
+    filled: f32,
+    paper_boxes: Option<paper_boxes::PaperBoxes>,
+    marked: std::collections::HashSet<ElemId>,
+    /// 直前の表の行の指定と要素。指定が替わり、入れ子でもなければ、次の行は別の表。
+    last_table: Option<(Arc<TableSpec>, ElemId)>,
+    /// 表の番号ごとの指定。入れ子の表の行は外の表の行と交互に来るので、直前の 1 つでは足りない。
+    table_specs: HashMap<u32, Arc<TableSpec>>,
+    /// 表の行の集まりとセルの指定は、同じものを続けて作らず共に持つ。
+    row_group: Option<Arc<RowGroup>>,
+    last_row_spec: Option<Arc<RowSpec>>,
+    /// 直前のブロックの祖先の番号と、組んでいる表。表の前後に同じ箱のブロックがあるかを見る。
+    /// 包む箱（余白や枠を持つ祖先）のある表を、行の来た順に積む。表の外のブロックが来たら下ろす。
+    open_tables: Vec<Arc<table::TableSpec>>,
+    prev_elem: Option<ElemId>,
+    cell_spec: Option<Arc<CellSpec>>,
+    /// 直前のセルを作ったスタイルと結合の数。同じなら指定を作り直さない。
+    cell_style: Option<(Arc<ComputedStyle>, (usize, usize))>,
+    overlay_boxes: OverlayBoxes,
+    percent_memo: PercentMemos,
+    /// 表ごとの、塊として流すかの判定。
+    flowed: HashMap<ElemId, Option<flow_table::Flowed>>,
+    /// 流すと決めた順。寄せはこの順に当てる。
+    flowed_order: Vec<ElemId>,
+}
+
+/// 擬似要素のスタイルを、経路の節の番号で控える。
+type PseudoCache = HashMap<u32, Option<Arc<ComputedStyle>>>;
+
+impl ChapterWalk<'_, '_, '_> {
+    /// ブロック 1 つを区間にして書き足す。`rest` はこの後のブロック。
+    fn block(&mut self, mut block: Block, rest: &[Block]) {
+        let Self {
+            shaper,
+            chapter,
+            elems,
+            book,
+            run,
+            css,
+            resolve_ctx,
+            font_aliases,
+            vertical,
+            image_cache,
+            svg_fonts,
+            frames,
+            pitch,
+            height_scale,
+            flow_marks,
+            settings,
+            run_shared,
+            named,
+            page_name,
+            geometry,
+            line,
+            segments,
+            style_cache,
+            root_default,
+            has_warichu,
+            has_marker,
+            has_first_line,
+            has_first_letter,
+            has_before,
+            has_after,
+            marker_cache,
+            first_line_cache,
+            first_letter_cache,
+            float_cx,
+            float_planner,
+            without_background,
+            list_numbers,
+            prev_container_key,
+            counters,
+            quotes_open,
+            counter_applied,
+            deferred_caption,
+            stripped,
+            row_table,
+            deferred_table,
+            open_row,
+            line_len,
+            first_page,
+            filled,
+            paper_boxes,
+            marked,
+            last_table,
+            table_specs,
+            row_group,
+            last_row_spec,
+            open_tables,
+            prev_elem,
+            cell_spec,
+            cell_style,
+            overlay_boxes,
+            percent_memo,
+            flowed,
+            flowed_order,
+        } = self;
+        let chapter = *chapter;
+        let elems = *elems;
+        let book = *book;
+        let run = *run;
+        let css = *css;
+        let resolve_ctx = *resolve_ctx;
+        let font_aliases = *font_aliases;
+        let vertical = *vertical;
+        let pitch = *pitch;
+        let height_scale = *height_scale;
+        let settings = *settings;
+        let run_shared = *run_shared;
+        let named = *named;
+        let has_warichu = *has_warichu;
+        let has_marker = *has_marker;
+        let has_first_line = *has_first_line;
+        let has_first_letter = *has_first_letter;
+        let has_before = *has_before;
+        let has_after = *has_after;
+        let line_len = *line_len;
+        let first_page = *first_page;
         // 祖先から要素までの各深さのスタイル（1 回の走査で全部の深さを取る）。
         // 根から末尾への行の番号と要素の参照を、ブロックごとに 1 度だけ広げる。
         let mut block_rows = elems.chain(block.elem).ids();
@@ -193,15 +352,15 @@ pub(super) fn chapter_segments(
                         cell,
                         fixed_width,
                         blocks: inner,
-                    } = flow_table::only_cell(id, &block, blocks.as_slice(), elems)?;
+                    } = flow_table::only_cell(id, &block, rest, elems)?;
                     let path = elems.chain(cell).ids();
                     let refs: Vec<&ElemRef> = path.iter().map(|&id| elems.get(id)).collect();
                     let chain = resolve_chain(
-                        &mut style_cache,
+                        &mut *style_cache,
                         elems,
                         css,
                         resolve_ctx,
-                        &root_default,
+                        root_default,
                         &path,
                         &refs,
                     );
@@ -233,11 +392,11 @@ pub(super) fn chapter_segments(
                                     let refs: Vec<&ElemRef> =
                                         path.iter().map(|&id| elems.get(id)).collect();
                                     left(&resolve_chain(
-                                        &mut style_cache,
+                                        &mut *style_cache,
                                         elems,
                                         css,
                                         resolve_ctx,
-                                        &root_default,
+                                        root_default,
                                         &path,
                                         &refs,
                                     ))
@@ -280,11 +439,11 @@ pub(super) fn chapter_segments(
         }
         let block_len = block_rows.len();
         let mut chain = resolve_chain(
-            &mut style_cache,
+            &mut *style_cache,
             elems,
             css,
             resolve_ctx,
-            &root_default,
+            root_default,
             &block_rows,
             &block_refs,
         );
@@ -302,11 +461,11 @@ pub(super) fn chapter_segments(
             vertical,
             line.length,
             run_shared.paper,
-            &mut percent_memo,
+            &mut *percent_memo,
             |depth, node, style| {
                 let row = block_rows[depth];
                 // 空白でない字を直に持つ箱は、中身が流れの中にある。
-                !overlay_boxes.has_text(row, std::iter::once(&block).chain(blocks.as_slice()))
+                !overlay_boxes.has_text(row, std::iter::once(&block).chain(rest))
                     && overlay_boxes.holds(row, style, elems, |child| {
                         let mut refs = block_refs[..=depth].to_vec();
                         refs.push(elems.get(child));
@@ -330,19 +489,19 @@ pub(super) fn chapter_segments(
         let block_node = chain.last().map_or(u32::MAX, |(id, _)| *id);
         let block_style = match chain.last() {
             Some((_, st)) => std::sync::Arc::clone(st),
-            None => std::sync::Arc::clone(&root_default),
+            None => std::sync::Arc::clone(root_default),
         };
         // 中身を飛ばす要素の塊は、中身の無い要素と同じで何も出さない。
         if block_style.display_none
             || block_style.content_hidden
             || (block_style.visibility_hidden && block_style.visibility_collapse)
         {
-            continue;
+            return;
         }
         if first_page.is_some() {
             #[cfg(test)]
             FIRST_PAGE_BLOCKS.with(|w| w.set(w.get() + 1));
-            filled += least_block_extent(&block, &chain, &block_refs, line_len);
+            *filled += least_block_extent(&block, &chain, &block_refs, line_len);
         }
         // `display: none` の `<br>` は改行しない。本文の字の位置はそのまま。
         if block
@@ -353,11 +512,11 @@ pub(super) fn chapter_segments(
             block.inlines.retain(|inline| match inline {
                 Inline::Break { elem, .. } => {
                     !resolve_cached(
-                        &mut style_cache,
+                        &mut *style_cache,
                         elems,
                         css,
                         resolve_ctx,
-                        &root_default,
+                        root_default,
                         *elem,
                     )
                     .display_none
@@ -381,7 +540,19 @@ pub(super) fn chapter_segments(
         if let Some(boxes) = paper_boxes.as_mut() {
             for row in boxes.empty_before(block.elem.index(), elems) {
                 if boxes.take(row) {
-                    segments.extend(box_segment(row, true, &mut style_cache));
+                    segments.extend(paper_box_segment(
+                        row,
+                        true,
+                        BoxSource {
+                            cache: &mut *style_cache,
+                            root_default,
+                            elems,
+                            css,
+                            resolve_ctx,
+                            vertical,
+                            chapter,
+                        },
+                    ));
                 }
             }
             // 段落の区間が飾りを描く要素は、位置指定の箱と、いちばん内の飾りの要素。
@@ -389,7 +560,19 @@ pub(super) fn chapter_segments(
             let boxed = chain.iter().rposition(|(_, st)| style_has_box(st));
             for (depth, &row) in block_rows.iter().enumerate() {
                 if boxes.take(row) && Some(depth) != positioned && Some(depth) != boxed {
-                    segments.extend(box_segment(row, false, &mut style_cache));
+                    segments.extend(paper_box_segment(
+                        row,
+                        false,
+                        BoxSource {
+                            cache: &mut *style_cache,
+                            root_default,
+                            elems,
+                            css,
+                            resolve_ctx,
+                            vertical,
+                            chapter,
+                        },
+                    ));
                 }
             }
         }
@@ -423,9 +606,9 @@ pub(super) fn chapter_segments(
                     Some(TableRole::Caption | TableRole::Row)
                 ) && cell.is_none()))
         {
-            restore_caption_box(&mut deferred_caption, stripped.take());
-            segments.append(&mut deferred_caption);
-            deferred_table = None;
+            restore_caption_box(&mut *deferred_caption, stripped.take());
+            segments.append(&mut *deferred_caption);
+            *deferred_table = None;
         }
         let block_segments_start = segments.len();
         let name = if named {
@@ -439,11 +622,11 @@ pub(super) fn chapter_segments(
         } else {
             0
         };
-        let renamed = (name != page_name).then_some(name);
+        let renamed = (name != *page_name).then_some(name);
         if renamed.is_some() {
-            page_name = name;
-            geometry = frames.section(run.state, name);
-            line = extent(geometry);
+            *page_name = name;
+            *geometry = frames.section(run.state, name);
+            *line = line_extent(*geometry, pitch, vertical);
             float_cx.line_len = line.length;
         }
         // 前のブロックの後の改ページと名前の変わり目は、1 つの区間にまとめる（空きページより先に
@@ -470,7 +653,7 @@ pub(super) fn chapter_segments(
                     || !st.counter_set.is_empty()
                     || !st.counter_increment.is_empty())
             {
-                apply_counters(st, &mut counters);
+                apply_counters(st, &mut *counters);
             }
         }
         if item_numbers.is_empty() {
@@ -563,7 +746,7 @@ pub(super) fn chapter_segments(
                 &block_style,
                 effective,
                 elems.get(block.elem),
-                &counters,
+                counters,
                 ordered,
                 number,
                 marker_image.is_some(),
@@ -639,14 +822,14 @@ pub(super) fn chapter_segments(
                 settings,
                 css,
                 resolve_ctx,
-                &mut table_specs,
-                &mut row_group,
+                &mut *table_specs,
+                &mut *row_group,
                 (vertical, line.length, run.shared.paper),
             );
-            shared_row_spec(&mut last_row_spec, spec)
+            shared_row_spec(&mut *last_row_spec, spec)
         });
         table::mark_box_sides(
-            &mut open_tables,
+            &mut *open_tables,
             table::BlockPlace {
                 row: row_spec.as_deref(),
                 chain: &chain,
@@ -660,7 +843,7 @@ pub(super) fn chapter_segments(
         if !(tag_role(&block.tag) == Some(TableRole::Caption)
             && block_style.caption_side == CaptionSide::Bottom)
         {
-            prev_elem = Some(block.elem);
+            *prev_elem = Some(block.elem);
         }
         // 表の指定が替わり、入れ子でもなければ、この行は前の行と別の表の始まり。
         let starts_table = row_spec.as_ref().is_some_and(|row| {
@@ -681,9 +864,11 @@ pub(super) fn chapter_segments(
             !nested
         });
         if let Some(row) = &row_spec {
-            last_table = Some((Arc::clone(&row.table), block.elem));
-            row_table = Some(row.table.id);
-            stripped = stripped.filter(|caption| caption.table != row.table.id);
+            *last_table = Some((Arc::clone(&row.table), block.elem));
+            *row_table = Some(row.table.id);
+            *stripped = stripped
+                .take()
+                .filter(|caption| caption.table != row.table.id);
         }
         let site = BlockSite {
             block: &block,
@@ -705,7 +890,7 @@ pub(super) fn chapter_segments(
             &BlockPath { site, box_len },
             run_shared.paper,
             settings,
-            &mut without_background,
+            &mut *without_background,
             row_spec.is_some(),
         );
         // 表を囲む箱の下の題は、箱の中で表の後ろに続くので、始めの側の余白と線を持たない。
@@ -719,8 +904,8 @@ pub(super) fn chapter_segments(
                 if let Some(table) = table.filter(|&at| boxed.is_some_and(|depth| at > depth)) {
                     let side = usize::from(vertical);
                     let id = chain[table].0;
-                    if row_table != Some(id) {
-                        stripped = Some(StrippedCaption {
+                    if *row_table != Some(id) {
+                        *stripped = Some(StrippedCaption {
                             table: id,
                             from: deferred_caption.len(),
                             side,
@@ -805,7 +990,7 @@ pub(super) fn chapter_segments(
             &block_style,
             prev_container_key.as_deref(),
         );
-        prev_container_key = container_tag.as_ref().map(|t| t.key.clone());
+        *prev_container_key = container_tag.as_ref().map(|t| t.key.clone());
         // Element-level writing-mode differing from the book flow.
         // flex・grid の中の段落は入れ物が組むので、向きの違う箱にせず、行内の切り替えにする。
         // 紙の版面の位置指定の箱は、入れ物の中でも箱の向きで整形する。
@@ -929,22 +1114,22 @@ pub(super) fn chapter_segments(
             elems,
             css,
             resolve_ctx,
-            root_default: &root_default,
+            root_default,
             font_aliases,
             settings,
             run,
             run_shared,
-            line,
+            line: *line,
             content_length,
-            geometry,
+            geometry: *geometry,
             shaper,
             image_cache,
             svg_fonts,
-            style_cache: &mut style_cache,
-            counters: &mut counters,
-            quotes_open: &mut quotes_open,
+            style_cache: &mut *style_cache,
+            counters: &mut *counters,
+            quotes_open: &mut *quotes_open,
             items: &mut items,
-            segments: &mut segments,
+            segments: &mut *segments,
             word_runs: &mut word_runs,
             flush: &mut flush,
             graphemes: &graphemes,
@@ -953,8 +1138,8 @@ pub(super) fn chapter_segments(
             writing_override,
             tall_images: &tall_images,
             indent,
-            cell_spec: &mut cell_spec,
-            cell_style: &mut cell_style,
+            cell_spec: &mut *cell_spec,
+            cell_style: &mut *cell_style,
         });
         items.push(Item::Break(NO_BREAK_OFFSET));
         if tag_role(&block.tag) == Some(TableRole::Caption)
@@ -962,7 +1147,7 @@ pub(super) fn chapter_segments(
         {
             // いちばん外の表が終わるまで持つ。入れ子の表のすぐ下に置くのは、箱の木で直す。
             // 箱の木が入ったら外す。
-            deferred_table = block_refs
+            *deferred_table = block_refs
                 .iter()
                 .zip(&block_rows)
                 .find(|(elem, _)| tag_role(&elem.tag) == Some(TableRole::Table))
@@ -974,30 +1159,30 @@ pub(super) fn chapter_segments(
                     .push((chapter, lo, hi));
             }
             flush.flush(
-                &mut deferred_caption,
+                &mut *deferred_caption,
                 &mut items,
                 shaper,
                 &mut word_runs,
                 vertical,
             );
         } else {
-            flush.flush(&mut segments, &mut items, shaper, &mut word_runs, vertical);
+            flush.flush(&mut *segments, &mut items, shaper, &mut word_runs, vertical);
         }
         if !inline_boxes.is_empty() {
             let mut boxed = Vec::new();
             for mut inline_box in inline_boxes {
                 let mut carry = whitespace::Carry::LINE_START;
-                inline_box.swap(&mut items, &mut segments, &mut carry);
+                inline_box.swap(&mut items, &mut *segments, &mut carry);
                 items.push(Item::Break(NO_BREAK_OFFSET));
                 flush.detached = true;
                 flush.flush(
-                    &mut segments,
+                    &mut *segments,
                     &mut items,
                     shaper,
                     &mut word_runs,
                     inline_box.vertical,
                 );
-                inline_box.swap(&mut items, &mut segments, &mut carry);
+                inline_box.swap(&mut items, &mut *segments, &mut carry);
                 let mut own = std::mem::take(&mut inline_box.segments);
                 own.iter_mut().for_each(|s| inline_box.restyle(s));
                 boxed.append(&mut own);
@@ -1017,8 +1202,8 @@ pub(super) fn chapter_segments(
             &chain,
             &block_refs,
             block_segments_start..segments.len(),
-            &mut segments,
-            float_cx,
+            &mut *segments,
+            *float_cx,
         );
         if let Some(table) = flow.and_then(|(id, _)| flowed.get_mut(&id)?.as_mut()) {
             table.to = segments.len();
@@ -1027,31 +1212,123 @@ pub(super) fn chapter_segments(
             .map(|c| c.row)
             .or((tag_role(&block.tag) == Some(TableRole::Row)).then_some(block.elem))
         {
-            Some(row) => join_row(&mut segments, block_segments_start, &mut open_row, row),
-            None if segments.len() > block_segments_start => open_row = None,
+            Some(row) => join_row(&mut *segments, block_segments_start, &mut *open_row, row),
+            None if segments.len() > block_segments_start => *open_row = None,
             None => {}
         }
     }
-    if let Some(boxes) = paper_boxes.as_mut() {
-        for row in boxes.empty_before(elems.len(), elems) {
-            if boxes.take(row) {
-                segments.extend(box_segment(row, true, &mut style_cache));
+
+    /// 後ろに回した物を足して、章の区間の列を返す。
+    fn finish(self) -> Vec<Segment> {
+        let Self {
+            chapter,
+            elems,
+            css,
+            resolve_ctx,
+            vertical,
+            run,
+            run_shared,
+            mut segments,
+            mut style_cache,
+            root_default,
+            mut paper_boxes,
+            mut float_planner,
+            float_cx,
+            mut deferred_caption,
+            stripped,
+            counters,
+            flowed,
+            flowed_order,
+            line,
+            ..
+        } = self;
+        if let Some(boxes) = paper_boxes.as_mut() {
+            for row in boxes.empty_before(elems.len(), elems) {
+                if boxes.take(row) {
+                    segments.extend(paper_box_segment(
+                        row,
+                        true,
+                        BoxSource {
+                            cache: &mut style_cache,
+                            root_default: &root_default,
+                            elems,
+                            css,
+                            resolve_ctx,
+                            vertical,
+                            chapter,
+                        },
+                    ));
+                }
             }
         }
+        for table in flowed_order.iter().filter_map(|id| flowed[id].as_ref()) {
+            flow_table::narrow(&mut segments, table, vertical, line.length);
+        }
+        float_planner.finish(&mut segments, float_cx);
+        restore_caption_box(&mut deferred_caption, stripped);
+        segments.append(&mut deferred_caption);
+        if run_shared.paper {
+            gather_boxes(&mut segments, elems, run_shared);
+        }
+        if counter_names_left_out(&counters) {
+            run.state.counter_names_left_out.set(true);
+        }
+        segments
     }
-    for table in flowed_order.iter().filter_map(|id| flowed[id].as_ref()) {
-        flow_table::narrow(&mut segments, table, vertical, line.length);
+}
+
+/// 紙の版面の要素の箱を区間にするのに読む値。
+struct BoxSource<'a> {
+    cache: &'a mut StyleCache,
+    root_default: &'a Arc<ComputedStyle>,
+    elems: &'a ElemTable,
+    css: &'a StyleSheet,
+    resolve_ctx: &'a ResolveContext<'a>,
+    vertical: bool,
+    chapter: usize,
+}
+
+/// `row` の要素の箱を区間にする。`empty` は中身が無いか。
+fn paper_box_segment(row: ElemId, empty: bool, source: BoxSource<'_>) -> Option<Segment> {
+    let BoxSource {
+        cache,
+        root_default,
+        elems,
+        css,
+        resolve_ctx,
+        vertical,
+        chapter,
+    } = source;
+    let element = elems.chain(row);
+    let rows = element.ids();
+    let refs: Vec<&ElemRef> = rows.iter().map(|&id| elems.get(id)).collect();
+    let chain = resolve_chain(cache, elems, css, resolve_ctx, root_default, &rows, &refs);
+    paper_boxes::paper_box(
+        &chain,
+        &refs,
+        &rows,
+        element.len().checked_sub(1)?,
+        empty,
+        vertical,
+    )
+    .map(|mark| paper_boxes::box_segment(chapter, mark))
+}
+
+/// ページの寸法から決まる、行の長さと送り。
+fn line_extent(geometry: PageGeometry, pitch: f32, vertical: bool) -> LineExtent {
+    LineExtent {
+        pitch,
+        length: if vertical {
+            geometry.content_height()
+        } else {
+            geometry.content_width()
+        },
+        cross: if vertical {
+            geometry.content_width()
+        } else {
+            geometry.content_height()
+        },
     }
-    float_planner.finish(&mut segments, float_cx);
-    restore_caption_box(&mut deferred_caption, stripped);
-    segments.append(&mut deferred_caption);
-    if run_shared.paper {
-        gather_boxes(&mut segments, elems, run_shared);
-    }
-    if counter_names_left_out(&counters) {
-        run.state.counter_names_left_out.set(true);
-    }
-    segments
 }
 
 /// [`block_items`] が読む値と、書き足す物。
