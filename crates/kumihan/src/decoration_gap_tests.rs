@@ -37,6 +37,26 @@ fn lay(body: &str, vertical: bool, font_size: f32) -> Page {
         .remove(0)
 }
 
+/// 指定の無い縦書きの下線は、中国語の要素では字の左、ほかは右に引く。指定があればそちら。
+#[test]
+fn a_vertical_underline_of_chinese_text_is_on_the_left_unless_a_side_is_given() {
+    let side = |body: &str| {
+        let page = lay(body, true, 20.0);
+        let glyph = glyphs(&page)[0].x;
+        rects(&page)[0].rect.x < glyph
+    };
+    assert!(side("<p lang=\"zh\"><span class=\"u\">下線</span></p>"));
+    assert!(side("<p lang=\"zh-TW\"><span class=\"u\">下線</span></p>"));
+    for body in [
+        "<p><span class=\"u\">下線</span></p>",
+        "<p lang=\"ja\"><span class=\"u\">下線</span></p>",
+        "<p lang=\"zh\"><span class=\"u\" lang=\"en\">下線</span></p>",
+        "<p lang=\"zh\"><span class=\"u\" style=\"text-underline-position: right\">下線</span></p>",
+    ] {
+        assert!(!side(body), "{body}");
+    }
+}
+
 fn glyphs(page: &Page) -> Vec<&GlyphPlacement> {
     page.items
         .iter()

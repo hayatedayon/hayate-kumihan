@@ -298,7 +298,9 @@ impl GlyphDeco {
             && self.decoration_color.is_none()
             && self.text_color.is_none()
             && self.decoration_thickness.is_none()
-            && self.underline_place == LinePlace::default()
+            // 置き方は、下線を引く字だけが使う。
+            && (self.underline_place == LinePlace::default()
+                || (!self.underline && self.link.is_none()))
             && self.baseline_shift == 0.0
             && self.line_height == 0.0
     }
@@ -2099,6 +2101,19 @@ fn adjust_face(
     ))
 }
 
+/// 下線の置き方。指定の無い縦書きの側線は、中国語の字では左に引く。
+fn underline_position(style: &ComputedStyle) -> u8 {
+    use crate::font_order::HanForm;
+    match style.edges.position() {
+        0 if !style.flags.han_off()
+            && matches!(style.han, Some(HanForm::Sc | HanForm::Tc | HanForm::Hk)) =>
+        {
+            EdgeRules::UNDER_LEFT
+        }
+        position => position,
+    }
+}
+
 impl RunStyle {
     /// ブロックと同じ `line-height` の字は、値を持たない。行の高さを測る側がブロックの指定を
     /// 使うので、字の装飾を確保せずに済む。
@@ -2366,7 +2381,7 @@ impl RunStyle {
                 // リンクの下線は本が下線を指定しなくても引くので、下線の有無は見ない。
                 underline_place: LinePlace::new(
                     style.text_underline_offset,
-                    style.edges.position(),
+                    underline_position(style),
                 ),
                 z_index: style.z_index,
             },
@@ -11195,6 +11210,13 @@ fn gaps(container: &ComputedStyle, inline_avail: f32, vertical: bool) -> (f32, f
     (row, column)
 }
 
+/// grid の割合の行の間が、高さを出した後に置かれ、行が入れ物から下へはみ出すか。
+fn grid_gap_spills(container: &ComputedStyle, vertical: bool) -> bool {
+    matches!(container.display, Display::Grid | Display::InlineGrid)
+        && container.row_gap_pct != 0
+        && definite_block_size(container, vertical).is_none()
+}
+
 /// 長さで指定した、積む向きの内容の長さ。指定が無いか割合なら `None`。
 fn definite_block_size(style: &ComputedStyle, vertical: bool) -> Option<f32> {
     let (size, percent) = if vertical {
@@ -17739,6 +17761,15 @@ fn layout_grid(
             _ => {}
         }
     }
+    // 高さの決まらない入れ物では、行の間を 0 にして高さを出し、その高さに割合を掛けて並べ直す。
+    // 入れ物の高さは変えないので、行は下へはみ出す。
+    let content: f32 = row_h.iter().sum();
+    let indefinite = grid_gap_spills(container, vertical);
+    let row_gap = if indefinite {
+        content * f32::from(container.row_gap_pct) / 10_000.0
+    } else {
+        row_gap
+    };
     let row_y: Vec<f32> = {
         let mut y = 0.0;
         row_h
@@ -17815,7 +17846,7 @@ fn layout_grid(
         .last()
         .map(|y| y + row_h.last().copied().unwrap_or(0.0))
         .unwrap_or(0.0);
-    (placements, total)
+    (placements, if indefinite { content } else { total })
 }
 
 /// Lay out a single chapter. Pages carry the chapter's index, so
@@ -21095,7 +21126,13 @@ fn flow_container(
                     shift_placed(&mut paged.page, placed_from, dx, dy, content.style.z_index);
                 }
             }
-            flow.cursor += here_end - cross_shift;
+            // はみ出した行は、入れ物の高さに数えない。
+            let advance_end = if rest.is_empty() && grid_gap_spills(&container_style, vertical) {
+                here_end.min(total_cross).max(cross_shift)
+            } else {
+                here_end
+            };
+            flow.cursor += advance_end - cross_shift;
             if rest.is_empty() {
                 break;
             }
@@ -21103,7 +21140,6 @@ fn flow_container(
             remaining = rest;
             break_page!(paged, flow, cx);
         }
-        let _ = total_cross;
     }
     Arm::Done
 }

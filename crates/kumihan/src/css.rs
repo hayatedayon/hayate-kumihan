@@ -1741,8 +1741,10 @@ impl EdgeRules {
     pub(crate) const UNDER: u8 = 32;
     /// 縦書きの側線を字の左に置く（`text-underline-position: left`）。
     pub(crate) const UNDER_LEFT: u8 = 64;
+    /// `text-underline-position: right`・`under` と書いた。`auto` の言語ごとの側を使わない。
+    pub(crate) const UNDER_SET: u8 = 128;
     /// `text-underline-position` が決めるビット。
-    pub(crate) const POSITION: u8 = Self::UNDER | Self::UNDER_LEFT;
+    pub(crate) const POSITION: u8 = Self::UNDER | Self::UNDER_LEFT | Self::UNDER_SET;
 
     /// `text-indent` が決めるビット。
     pub(crate) const INDENT: u8 =
@@ -9926,9 +9928,9 @@ fn parse_underline_position(v: &str) -> Option<EdgeRules> {
     for token in v.split_ascii_whitespace() {
         let (seen, rule) = match &*ascii_lower(token) {
             "from-font" => (&mut line, 0),
-            "under" => (&mut line, EdgeRules::UNDER),
+            "under" => (&mut line, EdgeRules::UNDER | EdgeRules::UNDER_SET),
             "left" => (&mut side, EdgeRules::UNDER_LEFT),
-            "right" => (&mut side, 0),
+            "right" => (&mut side, EdgeRules::UNDER_SET),
             _ => return None,
         };
         if std::mem::replace(seen, true) {

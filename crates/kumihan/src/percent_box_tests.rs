@@ -428,25 +428,21 @@ fn a_multicolumn_gap_percentage_is_taken_from_the_columns_box() {
 #[test]
 fn a_row_gap_percentage_is_taken_from_a_given_height_and_is_zero_without_one() {
     let body = "<div class=\"f\"><p>あ</p><p>い</p></div>";
-    for flex in [
-        "display: flex; flex-direction: column",
-        "display: grid; grid-template-columns: 1fr",
-    ] {
-        for vertical in [false, true] {
-            let size = if vertical { "width" } else { "height" };
-            let css = |gap: &str, len: &str| format!(".f {{ {flex}; {len} {gap} }}");
-            let given = format!("{size}: 200px;");
-            assert_eq!(
-                places(&css("row-gap: 10%", &given), body, vertical),
-                places(&css("row-gap: 20px", &given), body, vertical),
-                "{flex} {vertical}"
-            );
-            assert_eq!(
-                places(&css("gap: 10% 0", ""), body, vertical),
-                places(&css("gap: 0", ""), body, vertical),
-                "{flex} {vertical}"
-            );
-        }
+    let flex = "display: flex; flex-direction: column";
+    for vertical in [false, true] {
+        let size = if vertical { "width" } else { "height" };
+        let css = |gap: &str, len: &str| format!(".f {{ {flex}; {len} {gap} }}");
+        let given = format!("{size}: 200px;");
+        assert_eq!(
+            places(&css("row-gap: 10%", &given), body, vertical),
+            places(&css("row-gap: 20px", &given), body, vertical),
+            "{flex} {vertical}"
+        );
+        assert_eq!(
+            places(&css("gap: 10% 0", ""), body, vertical),
+            places(&css("gap: 0", ""), body, vertical),
+            "{flex} {vertical}"
+        );
     }
 }
 
@@ -462,5 +458,27 @@ fn a_height_percentage_of_a_vertical_flex_item_is_taken_from_the_container() {
             places(&css("100px"), body, true),
             "{direction}"
         );
+    }
+}
+
+/// grid は、高さの指定が無ければ行の間を 0 にした高さに割合を掛けて並べ直し、行は下へはみ出す。
+#[test]
+fn a_grid_row_gap_percentage_without_a_height_is_taken_from_the_content_height() {
+    let body = "<div class=\"f\"><p>あ</p><p>い</p></div><p>う</p>";
+    for vertical in [false, true] {
+        let lay = |gap: &str| {
+            let css = format!(".f {{ display: grid; grid-template-columns: 1fr; {gap} }}");
+            places(&css, body, vertical)
+        };
+        let block = |p: &(char, f32, f32)| if vertical { -p.2 } else { p.2 };
+        let (none, some) = (lay(""), lay("row-gap: 10%"));
+        let row = block(&none[1]) - block(&none[0]);
+        let shifted = block(&some[1]) - block(&none[1]);
+        assert!(
+            (shifted - row * 0.2).abs() < 0.5,
+            "{vertical}: {shifted} {row}"
+        );
+        // 入れ物の高さは変わらないので、後ろの段落は動かない。
+        assert_eq!(block(&some[2]), block(&none[2]), "{vertical}");
     }
 }
