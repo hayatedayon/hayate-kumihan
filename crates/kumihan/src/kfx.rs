@@ -1674,6 +1674,8 @@ pub(crate) struct KfxBibliography {
     pub(crate) page_progression: Option<PageProgressionDirection>,
     pub(crate) rendition: Option<PublicationRendition>,
     pub(crate) drm: bool,
+    /// The chapters' paths and the table of contents, when asked for.
+    pub(crate) contents: Option<(Vec<String>, Vec<TocEntry>)>,
 }
 
 /// Read the facts of a KFX book from the head of a CONT container: its index,
@@ -1689,8 +1691,9 @@ pub(crate) struct KfxBibliography {
 pub(crate) fn read_bibliography<R: Read + Seek>(
     reader: R,
     max_cover_bytes: u64,
+    navigation: bool,
 ) -> Result<Option<KfxBibliography>> {
-    match read_head(reader, max_cover_bytes) {
+    match read_head(reader, max_cover_bytes, navigation) {
         // A book these parts cannot be read from is the full opening's to judge:
         // it says what is wrong, or that the book is protected.
         Err(error) if error.kind() != crate::ErrorKind::Io => Ok(None),
@@ -1701,6 +1704,7 @@ pub(crate) fn read_bibliography<R: Read + Seek>(
 fn read_head<R: Read + Seek>(
     mut reader: R,
     max_cover_bytes: u64,
+    navigation: bool,
 ) -> Result<Option<KfxBibliography>> {
     let len = reader.seek(std::io::SeekFrom::End(0))?;
     if len > MAX_FILE_BYTES {
@@ -1813,6 +1817,16 @@ fn read_head<R: Read + Seek>(
         }
     }
 
+    // 目次を引けなければ本を開くので、表紙を読む前に引く。
+    let contents = match navigation {
+        false => None,
+        true if drm => return Ok(None),
+        true => match contents_from_parts(&source, &index)? {
+            Some(found) => Some(found),
+            None => return Ok(None),
+        },
+    };
+
     let mut cover = None;
     if has_resources {
         let Some(resources) = values(T_EXTERNAL_RESOURCE, &mut drm)? else {
@@ -1828,7 +1842,12 @@ fn read_head<R: Read + Seek>(
             None => {}
         }
     }
+    // 表紙を読む途中で保護が分かった本は、目次を返さない。
+    if navigation && drm {
+        return Ok(None);
+    }
     Ok(Some(KfxBibliography {
+        contents,
         title: facts.title,
         metadata: facts.metadata,
         cover,
@@ -1963,6 +1982,199 @@ fn bibliography_cover(
     Ok(Some((path, media_type, bytes)))
 }
 
+/// The sections of `value`'s first reading order that names any, into
+/// `reading_order` unless it has one.
+fn take_reading_order(value: &Ion, reading_order: &mut Vec<u64>) {
+    let Some(orders) = value.field(F_READING_ORDERS).and_then(Ion::as_list) else {
+        return;
+    };
+    for order in orders {
+        if let Some(list) = order.field(F_SECTIONS).and_then(Ion::as_list) {
+            let names: Vec<u64> = list.iter().filter_map(Ion::as_symbol).collect();
+            if reading_order.is_empty() && !names.is_empty() {
+                *reading_order = names;
+            }
+        }
+    }
+}
+
+/// The storyline a section shows, under the section's name.
+fn take_section(value: &Ion, sections: &mut HashMap<u64, u64>) {
+    let Some(name) = value.field(F_SECTION_NAME).and_then(Ion::as_symbol) else {
+        return;
+    };
+    let story = value
+        .field(F_PAGE_TEMPLATES)
+        .and_then(Ion::as_list)
+        .and_then(|templates| templates.first())
+        .and_then(|template| template.field(F_STORY_NAME))
+        .and_then(Ion::as_symbol);
+    if let Some(story) = story {
+        sections.insert(name, story);
+    }
+}
+
+/// The chapters, in reading order, as storyline and file name; sections
+/// without a storyline leave none. Without a reading order the sections are
+/// taken in the order of their names.
+fn chapter_plan<'a>(
+    reading_order: Vec<u64>,
+    sections: &HashMap<u64, u64>,
+    storylines: &'a HashMap<u64, Ion>,
+    symbols: &HashMap<u64, String>,
+    warnings: &mut Warnings,
+) -> Result<Vec<(&'a Ion, String)>> {
+    let section_order: Vec<u64> = if reading_order.is_empty() {
+        let mut names: Vec<u64> = sections.keys().copied().collect();
+        names.sort_unstable();
+        names
+    } else {
+        reading_order
+    };
+    if section_order.len() > MAX_CHAPTERS {
+        return Err(Error::limit_exceeded("kfx chapter count"));
+    }
+    let mut plan: Vec<(&Ion, String)> = Vec::new();
+    for (section_index, section_name) in section_order.iter().enumerate() {
+        let Some(storyline) = sections
+            .get(section_name)
+            .and_then(|story| storylines.get(story))
+        else {
+            let name = symbols.get(section_name).map(String::as_str);
+            warnings.push(BookWarningKind::ChapterMissing, name);
+            continue;
+        };
+        let name = symbols
+            .get(section_name)
+            .filter(|name| plain_name(name))
+            .cloned()
+            .unwrap_or_else(|| format!("section{section_index}"));
+        plan.push((storyline, format!("{name}.xhtml")));
+    }
+    Ok(plan)
+}
+
+/// The table of contents of the book's navigation entity.
+fn navigation_toc(
+    navigation: Option<&Ion>,
+    nav_containers: &HashMap<u64, Ion>,
+    element_chapter: &HashMap<i64, usize>,
+    hrefs: &[String],
+    warnings: &mut Warnings,
+) -> Vec<TocEntry> {
+    let mut toc = Vec::new();
+    let Some(orders) = navigation.and_then(Ion::as_list) else {
+        return toc;
+    };
+    for order in orders {
+        let Some(containers) = order.field(F_NAV_CONTAINERS).and_then(Ion::as_list) else {
+            continue;
+        };
+        for container in containers {
+            // A container is either written out in place or
+            // named by the symbol of its own entity.
+            let container = match container.as_symbol() {
+                Some(id) => match nav_containers.get(&id) {
+                    Some(found) => found,
+                    None => {
+                        warnings.push(BookWarningKind::TocUnreadable, None);
+                        continue;
+                    }
+                },
+                None => container,
+            };
+            if container.field(F_NAV_TYPE).and_then(Ion::as_symbol) != Some(SYM_TOC) {
+                continue;
+            }
+            if let Some(entries) = container.field(F_ENTRIES).and_then(Ion::as_list) {
+                read_toc_entries(entries, 0, element_chapter, hrefs, &mut toc);
+            }
+        }
+    }
+    toc
+}
+
+/// The chapters' paths and the table of contents, from the entities that say
+/// them: the reading order, the sections, the storylines and the navigation.
+/// The text is not read. `None` when the book is to be opened to tell.
+fn contents_from_parts(
+    source: &dyn Source,
+    index: &ContainerIndex,
+) -> Result<Option<(Vec<String>, Vec<TocEntry>)>> {
+    let mut reading_order = Vec::new();
+    let mut sections = HashMap::new();
+    let mut storylines = HashMap::new();
+    let mut navigation = None;
+    let mut nav_containers = HashMap::new();
+    let mut total = 0usize;
+    for &(id, typ, start, end) in &index.rows {
+        if !matches!(
+            typ,
+            T_METADATA
+                | T_DOCUMENT_DATA
+                | T_SECTION
+                | T_STORYLINE
+                | T_BOOK_NAVIGATION
+                | T_NAV_CONTAINER
+        ) {
+            continue;
+        }
+        crate::cancel::check()?;
+        total = total.saturating_add(end - start);
+        if end - start > MAX_BIBLIOGRAPHY_ENTITY_BYTES || total > 16 * MAX_BIBLIOGRAPHY_ENTITY_BYTES
+        {
+            return Ok(None);
+        }
+        let envelope = read_envelope(source, start, end, usize::MAX)?;
+        if envelope.drm || envelope.compressed {
+            return Ok(None);
+        }
+        let Ok(value) = parse_ion(&envelope.raw[envelope.header..]) else {
+            return Ok(None);
+        };
+        match typ {
+            T_SECTION => take_section(&value, &mut sections),
+            T_STORYLINE => {
+                if let Some(name) = value.field(F_STORY_NAME).and_then(Ion::as_symbol) {
+                    storylines.insert(name, value);
+                }
+            }
+            T_BOOK_NAVIGATION => navigation = Some(value),
+            T_NAV_CONTAINER => {
+                nav_containers.insert(id, value);
+            }
+            _ => take_reading_order(&value, &mut reading_order),
+        }
+    }
+    let mut warnings = Warnings::default();
+    let plan = chapter_plan(
+        reading_order,
+        &sections,
+        &storylines,
+        &index.symbols,
+        &mut warnings,
+    )?;
+    if plan.is_empty() {
+        return Ok(None);
+    }
+    let mut element_chapter = HashMap::new();
+    let mut hrefs = Vec::with_capacity(plan.len());
+    for (chapter_index, (storyline, file)) in plan.iter().enumerate() {
+        collect_element_ids(storyline, 0, chapter_index, &mut element_chapter);
+        hrefs.push(format!("{KFX_DIR}/{file}"));
+    }
+    // 章が欠ける警告は目次の警告ではない。目次が欠けるときは、開いて確かめる。
+    let mut toc_warnings = Warnings::default();
+    let toc = navigation_toc(
+        navigation.as_ref(),
+        &nav_containers,
+        &element_chapter,
+        &hrefs,
+        &mut toc_warnings,
+    );
+    Ok(toc_warnings.0.is_empty().then_some((hrefs, toc)))
+}
+
 fn build_book(
     source: &dyn Source,
     entities: &[Entity<'_>],
@@ -2013,16 +2225,7 @@ fn build_book(
         match entity.typ {
             T_BOOK_METADATA => facts.take_metadata(&value),
             T_METADATA | T_DOCUMENT_DATA => {
-                if let Some(orders) = value.field(F_READING_ORDERS).and_then(Ion::as_list) {
-                    for order in orders {
-                        if let Some(list) = order.field(F_SECTIONS).and_then(Ion::as_list) {
-                            let names: Vec<u64> = list.iter().filter_map(Ion::as_symbol).collect();
-                            if reading_order.is_empty() && !names.is_empty() {
-                                reading_order = names;
-                            }
-                        }
-                    }
-                }
+                take_reading_order(&value, &mut reading_order);
                 if entity.typ == T_DOCUMENT_DATA {
                     let (rtl, vertical) = document_direction(&value);
                     if rtl || vertical {
@@ -2035,19 +2238,7 @@ fn build_book(
             T_NAV_CONTAINER => {
                 nav_containers.insert(entity.id, value);
             }
-            T_SECTION => {
-                if let Some(name) = value.field(F_SECTION_NAME).and_then(Ion::as_symbol) {
-                    let story = value
-                        .field(F_PAGE_TEMPLATES)
-                        .and_then(Ion::as_list)
-                        .and_then(|templates| templates.first())
-                        .and_then(|template| template.field(F_STORY_NAME))
-                        .and_then(Ion::as_symbol);
-                    if let Some(story) = story {
-                        sections.insert(name, story);
-                    }
-                }
-            }
+            T_SECTION => take_section(&value, &mut sections),
             T_STORYLINE => {
                 if let Some(name) = value.field(F_STORY_NAME).and_then(Ion::as_symbol) {
                     storylines.insert(name, value);
@@ -2237,37 +2428,13 @@ fn build_book(
     }
     book.css = css;
 
-    // Chapters in reading order; fall back to storyline order.
-    let section_order: Vec<u64> = if reading_order.is_empty() {
-        let mut names: Vec<u64> = sections.keys().copied().collect();
-        names.sort_unstable();
-        names
-    } else {
-        reading_order
-    };
-    if section_order.len() > MAX_CHAPTERS {
-        return Err(Error::limit_exceeded("kfx chapter count"));
-    }
-    // The chapters, in reading order: sections without a
-    // storyline leave none. Each has the file name it will be
-    // given.
-    let mut plan: Vec<(&Ion, String)> = Vec::new();
-    for (section_index, section_name) in section_order.iter().enumerate() {
-        let Some(storyline) = sections
-            .get(section_name)
-            .and_then(|story| storylines.get(story))
-        else {
-            let name = symbols.get(section_name).map(String::as_str);
-            warnings.push(BookWarningKind::ChapterMissing, name);
-            continue;
-        };
-        let name = symbols
-            .get(section_name)
-            .filter(|name| plain_name(name))
-            .cloned()
-            .unwrap_or_else(|| format!("section{section_index}"));
-        plan.push((storyline, format!("{name}.xhtml")));
-    }
+    let plan = chapter_plan(
+        reading_order,
+        &sections,
+        &storylines,
+        symbols,
+        &mut warnings,
+    )?;
     // Element ID -> chapter index, for navigation targets and
     // links (which may lead forward).
     let mut element_chapter: HashMap<i64, usize> = HashMap::new();
@@ -2349,36 +2516,14 @@ fn build_book(
     }
 
     // Table of contents from the navigation entity.
-    let mut toc: Vec<TocEntry> = Vec::new();
-    if let Some(nav) = &navigation {
-        if let Some(orders) = nav.as_list() {
-            for order in orders {
-                let Some(containers) = order.field(F_NAV_CONTAINERS).and_then(Ion::as_list) else {
-                    continue;
-                };
-                for container in containers {
-                    // A container is either written out in place or
-                    // named by the symbol of its own entity.
-                    let container = match container.as_symbol() {
-                        Some(id) => match nav_containers.get(&id) {
-                            Some(found) => found,
-                            None => {
-                                warnings.push(BookWarningKind::TocUnreadable, None);
-                                continue;
-                            }
-                        },
-                        None => container,
-                    };
-                    if container.field(F_NAV_TYPE).and_then(Ion::as_symbol) != Some(SYM_TOC) {
-                        continue;
-                    }
-                    if let Some(entries) = container.field(F_ENTRIES).and_then(Ion::as_list) {
-                        read_toc_entries(entries, 0, &element_chapter, &book.chapters, &mut toc);
-                    }
-                }
-            }
-        }
-    }
+    let hrefs: Vec<String> = book.chapters.iter().map(|c| c.href.clone()).collect();
+    let toc = navigation_toc(
+        navigation.as_ref(),
+        &nav_containers,
+        &element_chapter,
+        &hrefs,
+        &mut warnings,
+    );
     book.toc = toc;
     book.warnings = warnings.0;
 
@@ -2615,7 +2760,7 @@ fn read_toc_entries(
     entries: &[Ion],
     level: usize,
     element_chapter: &HashMap<i64, usize>,
-    chapters: &[ChapterPart],
+    hrefs: &[String],
     toc: &mut Vec<TocEntry>,
 ) {
     if level >= MAX_TOC_DEPTH {
@@ -2647,10 +2792,7 @@ fn read_toc_entries(
         } else {
             toc.push(TocEntry {
                 label,
-                href: chapters
-                    .get(chapter_index)
-                    .map(|c| c.href.clone())
-                    .unwrap_or_default(),
+                href: hrefs.get(chapter_index).cloned().unwrap_or_default(),
                 fragment: None,
                 level,
                 chapter_index: Some(chapter_index),
@@ -2660,7 +2802,7 @@ fn read_toc_entries(
             level + 1
         };
         if let Some(children) = entry.field(F_ENTRIES).and_then(Ion::as_list) {
-            read_toc_entries(children, child_level, element_chapter, chapters, toc);
+            read_toc_entries(children, child_level, element_chapter, hrefs, toc);
         }
     }
 }
@@ -3254,7 +3396,9 @@ mod tests {
                     .unwrap();
                 if let Some(navigation) = info.navigation() {
                     assert_eq!(navigation.toc(), book.toc());
-                    assert_eq!(navigation.chapters().len(), book.chapters().len());
+                    let read: Vec<_> = navigation.chapters().iter().map(|c| c.href()).collect();
+                    let opened: Vec<_> = book.chapters().map(|c| c.href()).collect();
+                    assert_eq!(read, opened);
                 } else {
                     assert_ne!(info.protection(), crate::Protection::Unprotected);
                 }
@@ -4459,6 +4603,19 @@ mod tests {
     }
 
     #[test]
+    fn the_contents_of_a_kfx_book_are_read_without_opening_it() {
+        // 開くと、章が欠けるという警告が付く本。一部読みは警告を付けない。
+        let bytes = book_that_drops(Vec::new());
+        let info = crate::OpenOptions::default()
+            .with_navigation(true)
+            .open_info_reader(std::io::Cursor::new(bytes), crate::Format::Kfx)
+            .unwrap();
+        assert!(info.warnings().is_empty());
+        assert_eq!(info.navigation().unwrap().chapters().len(), 1);
+        assert_eq!(info.chapter_count(), Some(1));
+    }
+
+    #[test]
     fn what_a_kfx_book_does_not_hold_is_told() {
         let (id, _, mut unreadable) = entity(857, T_STYLE, Vec::new());
         unreadable.truncate(21);
@@ -5321,6 +5478,10 @@ mod tests {
     }
 
     fn toc_book(entries: Vec<Vec<u8>>) -> Book {
+        parse_kfx_book(&toc_book_bytes(entries)).unwrap()
+    }
+
+    fn toc_book_bytes(entries: Vec<Vec<u8>>) -> Vec<u8> {
         let mut entities = image_book_entities();
         entities.push(entity(
             882,
@@ -5333,12 +5494,50 @@ mod tests {
                 ])]),
             )])]),
         ));
-        let data = container(
+        container(
             &["c0", "story_c0", "content_1", "img_a", "img_b", "img_c"],
             entities,
             false,
-        );
-        parse_kfx_book(&data).unwrap()
+        )
+    }
+
+    #[test]
+    fn contents_of_a_damaged_book_are_those_of_the_opened_book_or_none() {
+        let clear = toc_book_bytes(vec![
+            toc_entry("後", 902, vec![toc_entry("節", 901, Vec::new())]),
+            toc_entry("行き先の無い行", 5, Vec::new()),
+            toc_entry("先", 901, Vec::new()),
+        ]);
+        let asked = crate::OpenOptions::default().with_navigation(true);
+        let check = |damaged: &[u8], what: &str| {
+            let found = std::panic::catch_unwind(|| {
+                asked.open_info_reader(std::io::Cursor::new(damaged), crate::Format::Kfx)
+            });
+            let Ok(found) = found else {
+                panic!("{what}");
+            };
+            let Some(navigation) = found.ok().and_then(|info| info.navigation().cloned()) else {
+                return;
+            };
+            // 開くと失敗する壊れ方なら、突き合わせる相手が無い。
+            let Ok(Ok(book)) =
+                std::panic::catch_unwind(|| crate::open_bytes(damaged, crate::Format::Kfx))
+            else {
+                return;
+            };
+            assert_eq!(navigation.toc(), book.toc(), "{what}");
+            assert_eq!(navigation.chapters().len(), book.chapters().len(), "{what}");
+        };
+        for length in 0..clear.len() {
+            check(&clear[..length], &format!("cut at {length}"));
+        }
+        for at in 0..clear.len() {
+            for byte in [0, 1, 0x80, 0xff] {
+                let mut damaged = clear.clone();
+                damaged[at] = byte;
+                check(&damaged, &format!("{byte} at {at}"));
+            }
+        }
     }
 
     #[test]

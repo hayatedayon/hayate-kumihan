@@ -1,10 +1,11 @@
 //! The facts of a KFX book from the head of its container and its cover,
-//! through the parsers the full opening uses.
+//! through the parsers the full opening uses. 目次を頼まれたときは、読む順・
+//! section・storyline・目次の部品も読む。文章の部品は読まない。
 
 use std::io::{Read, Seek};
 use std::path::Path;
 
-use super::{attach, BookInfo, Limits};
+use super::{attach, BookInfo, BookNavigation, ChapterInfo, Limits};
 use crate::book::Cover;
 use crate::book::Result;
 use crate::formats::Format;
@@ -12,13 +13,15 @@ use crate::kfx::read_bibliography;
 use crate::Protection;
 use crate::WritingMode;
 
-/// `None` when the book is to be opened in full (see [`read_bibliography`]).
+/// `None` when the book is to be opened in full (see [`read_bibliography`]),
+/// among them when `navigation` asks for contents that cannot be told in part.
 pub(super) fn read<R: Read + Seek>(
     source: R,
     path: &Path,
     limits: Limits,
+    navigation: bool,
 ) -> Result<Option<BookInfo>> {
-    let Some(found) = read_bibliography(source, limits.max_cover_bytes)? else {
+    let Some(found) = read_bibliography(source, limits.max_cover_bytes, navigation)? else {
         return Ok(None);
     };
     let cover = found.cover.map(|(href, media_type, bytes)| {
@@ -37,6 +40,26 @@ pub(super) fn read<R: Read + Seek>(
             .unwrap_or_default(),
         _ => "KFX".to_string(),
     };
+    let chapter_count = found.contents.as_ref().map(|(hrefs, _)| hrefs.len());
+    let contents = found.contents.map(|(hrefs, toc)| {
+        let chapters = hrefs
+            .into_iter()
+            .enumerate()
+            .map(|(index, href)| ChapterInfo {
+                href,
+                linear: true,
+                spine_index: index,
+                idref: None,
+            })
+            .collect();
+        Box::new(BookNavigation {
+            toc,
+            landmarks: Vec::new(),
+            page_list: Vec::new(),
+            guide: Vec::new(),
+            chapters,
+        })
+    });
     Ok(Some(BookInfo {
         format: Some(Format::Kfx),
         title,
@@ -55,8 +78,8 @@ pub(super) fn read<R: Read + Seek>(
             Some(_) => Some(true),
             None => (!found.drm).then_some(false),
         },
-        // Chapters come from the storylines, which are not read.
-        chapter_count: None,
+        // Chapters come from the storylines, which are read for the contents.
+        chapter_count,
         protection: if found.drm {
             Protection::Drm
         } else {
@@ -64,6 +87,6 @@ pub(super) fn read<R: Read + Seek>(
         },
         renditions: found.rendition.into_iter().collect(),
         warnings: Vec::new(),
-        navigation: None,
+        navigation: contents,
     }))
 }

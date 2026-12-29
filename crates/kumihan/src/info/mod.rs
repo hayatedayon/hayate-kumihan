@@ -88,10 +88,11 @@ pub struct BookInfo {
 /// | Comic zip | nothing | (a comic has no contents) |
 /// | PDF | the page tree and the outline, not the content of any page | as opened |
 /// | KF8 (most AZW3 books) | the indexes of the contents and of the chapters, not the text | `None`: open the book to find the position |
-/// | MOBI6, KFX and every other format | the whole book | as opened |
+/// | KFX | the reading order, the sections, the storylines and the contents, not the text | as opened |
+/// | MOBI6 and every other format | the whole book | as opened |
 ///
 /// The chapters of a MOBI6 book end at marks in its text, so it is read whole,
-/// as are a PDF and a KF8 book whose parts are not of the plain shape. Read in part, a
+/// as are a PDF, a KF8 book and a KFX book whose parts are not of the plain shape. Read in part, a
 /// book can give its contents although text that was not read is broken and
 /// opening it fails.
 #[derive(Debug, Clone, PartialEq)]
@@ -505,6 +506,12 @@ fn read_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
             }
         }
     }
+    #[cfg(feature = "kfx")]
+    if options.navigation && format == Format::Kfx {
+        if let Ok(Some(info)) = kfx::read(file()?, path, limits, true) {
+            return Ok(info);
+        }
+    }
     if options.navigation && opens_for_contents(format) {
         let (plain, whole) = split_for_contents(options);
         return opened_for_contents(whole.open(path), format, path, limits, || {
@@ -519,7 +526,7 @@ fn read_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
         #[cfg(feature = "mobi")]
         Format::Mobi => mobi::read(file()?, path, limits, false),
         #[cfg(feature = "kfx")]
-        Format::Kfx => match kfx::read(file()?, path, limits)? {
+        Format::Kfx => match kfx::read(file()?, path, limits, false)? {
             Some(info) => Ok(info),
             None => full(options.open(path), format, path, limits, options.navigation),
         },
@@ -572,6 +579,12 @@ fn read_from<R: Read + Seek>(
             }
         }
     }
+    #[cfg(feature = "kfx")]
+    if options.navigation && format == Format::Kfx {
+        if let Ok(Some(info)) = kfx::read(&mut *reader, no_title, limits, true) {
+            return Ok(info);
+        }
+    }
     if options.navigation && opens_for_contents(format) {
         let (plain, whole) = split_for_contents(options);
         let opened = read_to_cap(reader, format).and_then(|bytes| whole.open_bytes(&bytes, format));
@@ -589,7 +602,7 @@ fn read_from<R: Read + Seek>(
         _ => {
             #[cfg(feature = "kfx")]
             if format == Format::Kfx {
-                if let Some(info) = kfx::read(&mut *reader, no_title, limits)? {
+                if let Some(info) = kfx::read(&mut *reader, no_title, limits, false)? {
                     return Ok(info);
                 }
             }

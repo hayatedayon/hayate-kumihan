@@ -7,7 +7,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hayate_kumihan::{open, open_bytes, ErrorKind, Format};
+use hayate_kumihan::{open, open_bytes, ErrorKind, Format, OpenOptions};
 
 // No `unsafe` was added to the library itself: the `unsafe impl` below is a
 // test-only allocator that counts allocated bytes, and a test binary is not
@@ -283,6 +283,51 @@ fn big_kfx() -> Vec<u8> {
     container(&symbols, entities)
 }
 
+/// 8 MiB の文章の部品と、1 行の目次を持つ KFX。
+fn long_text_kfx() -> Vec<u8> {
+    // 記号: 852 = 節、853 = 本文の流れ、854 = 文章。
+    let symbols = ["sec", "story", "content"].map(str::to_string);
+    let text = "a".repeat(8 << 20);
+    let entities = vec![
+        entity(
+            348,
+            258,
+            &ion_struct(&[(
+                169,
+                ion_list(&[ion_struct(&[(170, ion_list(&[ion_sym(852)]))])]),
+            )]),
+        ),
+        entity(
+            852,
+            260,
+            &ion_struct(&[
+                (174, ion_sym(852)),
+                (141, ion_list(&[ion_struct(&[(176, ion_sym(853))])])),
+            ]),
+        ),
+        entity(
+            853,
+            259,
+            &ion_struct(&[
+                (176, ion_sym(853)),
+                (
+                    146,
+                    ion_list(&[ion_struct(&[
+                        (155, ion_int(901)),
+                        (145, ion_struct(&[(4, ion_sym(854)), (403, ion_int(0))])),
+                    ])]),
+                ),
+            ]),
+        ),
+        entity(
+            854,
+            145,
+            &ion_struct(&[(4, ion_sym(854)), (146, ion_list(&[ion_str(&text)]))]),
+        ),
+    ];
+    container(&symbols, entities)
+}
+
 /// テストが落ちても消える、一時のフォルダ。
 struct TempDir(std::path::PathBuf);
 
@@ -359,4 +404,15 @@ fn opening_a_big_kfx_keeps_the_peak_near_the_file_size() {
     let (result, from_file) = peak_growth(|| open(&overlap_path));
     assert!(matches!(&result, Err(e) if e.kind() == ErrorKind::LimitExceeded));
     assert!(from_file < 1 << 20, "open grew {from_file} B");
+
+    // 目次を頼んだ書誌の読みは、文章の部品を読まない。
+    let long = long_text_kfx();
+    let options = OpenOptions::default().with_navigation(true);
+    let (info, growth) = peak_growth(|| {
+        options
+            .open_info_reader(std::io::Cursor::new(&long), Format::Kfx)
+            .unwrap()
+    });
+    assert_eq!(info.navigation().unwrap().chapters().len(), 1);
+    assert!(growth < 1 << 20, "open_info grew {growth} B");
 }
