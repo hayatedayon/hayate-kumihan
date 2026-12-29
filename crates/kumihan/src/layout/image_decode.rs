@@ -26,7 +26,7 @@ pub(crate) fn image_handle(
     from_image: bool,
     svg_fonts: Option<&Arc<SvgFontDb>>,
 ) -> Result<ImageHandle, Refused> {
-    match open_svg(&bytes, 0, svg_fonts, None, None) {
+    match open_svg(&bytes, 0, svg_fonts, None, None, None) {
         Ok(svg) => Ok(ImageHandle::svg(ImageId::of_bytes(&bytes), svg, href)),
         Err(Refused::OverLimit) => Err(Refused::OverLimit),
         Err(Refused::Unreadable) => {
@@ -53,6 +53,8 @@ pub(crate) fn decode_inline_svg(
     svg_fonts: Option<&Arc<SvgFontDb>>,
     book_images: &SvgBookImages<'_>,
     pictures: Option<&mut Option<Vec<SvgPicture>>>,
+    // `id` のある `text` の矩形（絵に対する割合）を足す先。
+    texts: Option<&mut Vec<(String, [f32; 4])>>,
 ) -> Result<ImageHandle, Refused> {
     let markup = markup.into();
     let svg = open_svg(
@@ -61,6 +63,7 @@ pub(crate) fn decode_inline_svg(
         svg_fonts,
         Some(book_images),
         pictures,
+        texts,
     )?;
     Ok(ImageHandle::svg(ImageId::of_bytes(&markup), svg, None))
 }
@@ -70,7 +73,7 @@ pub(crate) fn decode_pixels(
     bytes: &[u8],
     svg_fonts: Option<&Arc<SvgFontDb>>,
 ) -> crate::Result<Arc<DecodedImage>> {
-    match open_svg(&bytes.into(), 0, svg_fonts, None, None) {
+    match open_svg(&bytes.into(), 0, svg_fonts, None, None, None) {
         Ok(svg) => svg
             .render(None)
             .ok_or_else(|| crate::Error::new(crate::ErrorKind::Corrupt, "the SVG cannot be drawn")),

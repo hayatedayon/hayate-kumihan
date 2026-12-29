@@ -2422,3 +2422,28 @@ fn a_reflowable_item_on_its_own_paper_keeps_the_range_of_its_chapter() {
     assert_eq!(range.start(), CharOffset::new(0));
     assert_eq!(range.end(), CharOffset::new(chars.chars().count()));
 }
+
+/// 字のページの本文の `<svg>` の中の `a` は、置いた絵の上のリンクになる。画像だけの `<svg>` は、
+/// 絵を画像ごとに分けた後も、同じ所がリンクになる。
+#[cfg(feature = "svg")]
+#[test]
+fn a_link_in_an_svg_of_a_text_page_is_an_area() {
+    let svg = |inside: &str| {
+        format!(
+            "<p>あ</p><svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 200 100\" width=\"200\" height=\"100\">{inside}</svg>"
+        )
+    };
+    for inside in [
+        "<a xlink:href=\"c0.xhtml\"><rect x=\"60\" y=\"10\" width=\"40\" height=\"40\"/></a>",
+        "<a xlink:href=\"c0.xhtml\"><image x=\"60\" y=\"10\" width=\"40\" height=\"40\" preserveAspectRatio=\"none\" xlink:href=\"p.png\"/></a><image x=\"0\" y=\"60\" width=\"40\" height=\"40\" xlink:href=\"p.png\"/>",
+    ] {
+        let layout = typeset("", &svg(inside));
+        let links = layout.page.links();
+        assert_eq!(links.len(), 1, "{inside}: {links:?}");
+        let area = links[0].rect();
+        assert!(
+            (area.width - 40.0).abs() < 0.01 && (area.height - 40.0).abs() < 0.01,
+            "{inside}: {area:?}"
+        );
+    }
+}

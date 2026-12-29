@@ -768,6 +768,13 @@ impl Page {
     /// rectangle encloses its transformed corners. Parts hidden by
     /// `clip-path` or a mask are still inside the rectangle.
     ///
+    /// An `a` element inside an `<svg>` written in a chapter is an area over
+    /// its shapes, images and text as the picture is drawn. Text in such a
+    /// link covers its whole `text` element; a `text` holding two or more
+    /// links gets none. An `a` that is itself inside a nested `svg`, `use` or
+    /// an element with a CSS `transform`, an `svg` element with a CSS
+    /// `transform` of its own, and an SVG file shown by `img` get none.
+    ///
     /// Where rectangles overlap, the later one wins (see
     /// [`Page::link_at_point`]). The order of the rectangles is otherwise
     /// unspecified: it need not be document order.

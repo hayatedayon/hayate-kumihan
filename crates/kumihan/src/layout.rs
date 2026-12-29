@@ -8054,12 +8054,20 @@ impl RunShared {
     }
 }
 
+/// 章の番号と画像ごとの、絵の上のリンク。
+type PictureLinks = HashMap<(usize, crate::ImageId), Vec<crate::fixed_layout::PictureLink>>;
+
 /// 名前で引いた画像の覚え。読めなかったことは `reads` に控える。
 struct ImageCache<'a> {
     found: HashMap<String, Option<ImageHandle>>,
     /// 紙の版面で、画像を置くだけの SVG。組んだ後に、絵 1 枚を元の画像の並びに替える。
     #[cfg(feature = "svg")]
     opened: Vec<(crate::ImageId, Vec<SvgPicture>)>,
+    /// 本文の `svg` の中の `a` の矩形。行き先は書かれたまま。鍵は `found` と同じ。
+    #[cfg(all(feature = "svg", feature = "epub"))]
+    areas: HashMap<String, Vec<crate::fixed_layout::PictureLink>>,
+    /// 置いた `svg` の、行き先を解いた矩形。組んだ後に、画像の矩形の中の `LinkArea` にする。
+    linked: PictureLinks,
     /// 本文の `svg` の中の字から作った代わりの文。鍵は `found` と同じ。
     names: HashMap<String, String>,
     /// 本文の `svg` の字面が使うもの。鍵は字面の値。
@@ -8074,6 +8082,9 @@ impl<'a> ImageCache<'a> {
             found: HashMap::new(),
             #[cfg(feature = "svg")]
             opened: Vec::new(),
+            #[cfg(all(feature = "svg", feature = "epub"))]
+            areas: HashMap::new(),
+            linked: HashMap::new(),
             names: HashMap::new(),
             svg_uses: HashMap::new(),
             reads,
@@ -13612,6 +13623,19 @@ fn chapter_segments(
                                 // SVG の中の画像を引く関数は `Send` と `Sync` が要るので、控えは Mutex に取る。
                                 let reads = std::sync::Mutex::new(ReadNotes::default());
                                 let markup: Arc<[u8]> = written.clone().unwrap_or_else(|| b.into());
+                                // `a` の無い `svg` は、印も矩形も作らない。
+                                #[cfg(all(feature = "svg", feature = "epub"))]
+                                let anchored = has_anchor(&markup)
+                                    .then(|| std::str::from_utf8(&markup).ok())
+                                    .flatten()
+                                    .map(|text| {
+                                        Arc::<[u8]>::from(
+                                            crate::fixed_links::mark_texts(text).as_bytes(),
+                                        )
+                                    });
+                                #[cfg(all(feature = "svg", feature = "epub"))]
+                                let markup = anchored.clone().unwrap_or(markup);
+                                let mut texts = Vec::new();
                                 let handle = decode_inline_svg(
                                     markup,
                                     fonts,
@@ -13626,7 +13650,18 @@ fn chapter_segments(
                                         base: elems.base.as_deref(),
                                     },
                                     run.shared.paper.then_some(&mut pictures),
+                                    Some(&mut texts),
                                 );
+                                #[cfg(all(feature = "svg", feature = "epub"))]
+                                if let Some(text) = anchored
+                                    .as_deref()
+                                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                                {
+                                    let areas = crate::fixed_links::inline_links(text, &texts);
+                                    if !areas.is_empty() {
+                                        image_cache.areas.insert(cache_key.clone(), areas);
+                                    }
+                                }
                                 let reads = reads
                                     .into_inner()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -13654,6 +13689,25 @@ fn chapter_segments(
                     }
                     let decoded = image_cache.found.get(&cache_key).cloned().flatten();
                     if let Some(img) = decoded {
+                        #[cfg(all(feature = "svg", feature = "epub"))]
+                        if let Some(areas) = image_cache.areas.get(&cache_key) {
+                            image_cache
+                                .linked
+                                .entry((chapter, img.id()))
+                                .or_insert_with(|| {
+                                    let base = elems.base.as_deref();
+                                    areas
+                                        .iter()
+                                        .filter_map(|area| {
+                                            crate::fixed_links::resolve_area(
+                                                area,
+                                                chapter_href,
+                                                base,
+                                            )
+                                        })
+                                        .collect()
+                                });
+                        }
                         let img_style = resolve_cached(
                             &mut style_cache,
                             elems,
@@ -24047,7 +24101,7 @@ fn layout_chapters_inner(
     // 位置の調整がすべて済んでから、`transform` のある字と画像のリンクの矩形を、
     // 変形した 4 隅を囲む矩形にする。
     for page in &mut paged.pages {
-        cover_links(page);
+        cover_links(page, &image_cache.linked);
     }
 
     // Resolve in-book link targets to their chapters.
@@ -24302,8 +24356,16 @@ fn add_margin_boxes(
     }
 }
 
+/// `a` の開きの札がありそうな字面か。
+#[cfg(all(feature = "svg", feature = "epub"))]
+fn has_anchor(markup: &[u8]) -> bool {
+    markup
+        .windows(3)
+        .any(|w| matches!(w[0], b'<' | b':') && w[1] == b'a' && w[2].is_ascii_whitespace())
+}
+
 /// `transform` のある字と画像のリンクの矩形を、変形した 4 隅を囲む矩形にする。
-fn cover_links(page: &mut Page) {
+fn cover_links(page: &mut Page, linked: &PictureLinks) {
     cover_transformed_glyphs(page);
     // リンクの中の画像には、描く矩形の `LinkArea` を作る。文字のリンクより後に
     // 足して、重なる所は画像のリンクを先に当てる。
@@ -24311,18 +24373,65 @@ fn cover_links(page: &mut Page) {
         let DisplayItem::Image(image) = item else {
             continue;
         };
-        let Some(href) = image.meta.as_ref().and_then(|m| m.link.as_ref()) else {
+        if !(image.rect.width > 0.0 && image.rect.height > 0.0) {
             continue;
-        };
-        if image.rect.width > 0.0 && image.rect.height > 0.0 {
+        }
+        let meta = image.meta.as_ref();
+        let mut cover = |rect, href| {
             page.links.push(LinkArea {
                 glyphs: 0..0,
                 z_index: item.z_index(),
-                rect: transformed_bounds(image.rect, item.effects().transform),
-                target: LinkTarget::External { href: href.clone() },
+                rect: transformed_bounds(rect, item.effects().transform),
+                target: LinkTarget::External { href },
             });
+        };
+        if let Some(href) = meta.and_then(|m| m.link.as_ref()) {
+            cover(image.rect, href.clone());
+        }
+        if linked.is_empty() {
+            continue;
+        }
+        // 絵の中のリンクは、絵を囲むリンクより後に足して、先に当てる。
+        let chapter = meta.and_then(|m| m.chapter).unwrap_or(page.chapter_index);
+        for link in linked
+            .get(&(chapter, image.image.id()))
+            .into_iter()
+            .flatten()
+        {
+            if let Some(rect) = area_on_image(image, link.area) {
+                cover(rect, link.href.as_str().into());
+            }
         }
     }
+}
+
+/// 絵に対する割合の矩形（左・上・右・下）の、置いた画像の上の矩形。切り抜いた外は除く。
+fn area_on_image(image: &ImagePlacement, area: [f32; 4]) -> Option<Rect> {
+    let size = (image.intrinsic_width as f32, image.intrinsic_height as f32);
+    let shown = image
+        .meta
+        .as_ref()
+        .and_then(|m| m.crop)
+        .unwrap_or_else(|| Rect::new(0.0, 0.0, size.0, size.1));
+    if !(shown.width > 0.0 && shown.height > 0.0) {
+        return None;
+    }
+    let across = |at: f32| ((at * size.0 - shown.x) / shown.width).clamp(0.0, 1.0);
+    let down = |at: f32| ((at * size.1 - shown.y) / shown.height).clamp(0.0, 1.0);
+    let [left, top, right, bottom] = [
+        across(area[0]),
+        down(area[1]),
+        across(area[2]),
+        down(area[3]),
+    ];
+    (right > left && bottom > top).then(|| {
+        Rect::new(
+            image.rect.x + left * image.rect.width,
+            image.rect.y + top * image.rect.height,
+            (right - left) * image.rect.width,
+            (bottom - top) * image.rect.height,
+        )
+    })
 }
 
 /// 返すページの余った容量は、すべての加工が終わったこの 1 回で詰める。
@@ -25589,7 +25698,7 @@ mod security_tests {
             chapter_href: "OEBPS/text/c.xhtml",
             base: None,
         };
-        decode_inline_svg(markup.as_bytes(), None, &source, None)
+        decode_inline_svg(markup.as_bytes(), None, &source, None, None)
             .ok()
             .map(|h| h.decode().unwrap())
     }
@@ -25624,7 +25733,7 @@ mod security_tests {
         let markup = format!(
             r#"<svg {SVG_NS} width="16" height="16" viewBox="0 0 16 16"><image href="a.png" width="16" height="16"/></svg>"#
         );
-        let handle = decode_inline_svg(markup.as_bytes(), None, &source, None).unwrap();
+        let handle = decode_inline_svg(markup.as_bytes(), None, &source, None, None).unwrap();
         assert_eq!(pixel(&handle.decode().unwrap(), 8, 8), [255, 0, 0, 255]);
         // 本の外の `<base>` の下の画像は、本の中の同じ名前の物を引かない。
         let outside =
@@ -25634,7 +25743,7 @@ mod security_tests {
             chapter_href: "OEBPS/text/c.xhtml",
             base: Some(&outside),
         };
-        let handle = decode_inline_svg(markup.as_bytes(), None, &source, None).unwrap();
+        let handle = decode_inline_svg(markup.as_bytes(), None, &source, None, None).unwrap();
         assert_eq!(pixel(&handle.decode().unwrap(), 8, 8)[3], 0);
     }
 

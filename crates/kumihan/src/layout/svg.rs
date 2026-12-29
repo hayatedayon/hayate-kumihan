@@ -83,6 +83,7 @@ pub(super) fn open_svg(
     _svg_fonts: Option<&Arc<SvgFontDb>>,
     _book_images: Option<&SvgBookImages<'_>>,
     _pictures: Option<&mut Option<Vec<SvgPicture>>>,
+    _texts: Option<&mut Vec<(String, [f32; 4])>>,
 ) -> Result<SvgImage, Refused> {
     Err(Refused::Unreadable)
 }
@@ -240,6 +241,8 @@ pub(super) fn open_svg(
     book_images: Option<&SvgBookImages<'_>>,
     // 画像を置くだけの SVG なら、画像ごとの位置と中身を入れる（[`pictures_of`]）。
     pictures: Option<&mut Option<Vec<SvgPicture>>>,
+    // `id` のある `text` の矩形（[`text_areas`]）を足す先。
+    texts: Option<&mut Vec<(String, [f32; 4])>>,
 ) -> Result<SvgImage, Refused> {
     // SVGZ is gzip-compressed SVG; expand bounded, then treat
     // as SVG. The cap is on the expanded size, so a zip bomb
@@ -255,7 +258,14 @@ pub(super) fn open_svg(
             return Err(Refused::OverLimit);
         }
         let length = expanded.len();
-        return open_svg(&expanded.into(), length, svg_fonts, book_images, pictures);
+        return open_svg(
+            &expanded.into(),
+            length,
+            svg_fonts,
+            book_images,
+            pictures,
+            texts,
+        );
     }
     // XML の最初の要素が `svg` のものだけを SVG にする（中に `<svg` の字があるだけの
     // ラスタ画像などは、上限より先に外す）。
@@ -321,6 +331,9 @@ pub(super) fn open_svg(
     }
     stop_if_cancelled()?;
     let size = (tree.size().width(), tree.size().height());
+    if let Some(texts) = texts {
+        text_areas(tree.root(), size, 0, texts);
+    }
     let scale = intrinsic_scale(size);
     let cost = svg_render_cost(&tree, scale).ok_or(Refused::OverLimit)?;
     let squared = f64::from(scale).powi(2);
@@ -665,6 +678,36 @@ pub(crate) struct SvgPicture {
 /// `svg` の機能が無ければ、開く SVG も無い。
 #[cfg(not(feature = "svg"))]
 pub(crate) enum SvgPicture {}
+
+/// `id` のある字の矩形を、絵に対する割合（左・上・右・下）にする。
+#[cfg(feature = "svg")]
+fn text_areas(
+    group: &resvg::usvg::Group,
+    (width, height): (f32, f32),
+    depth: usize,
+    out: &mut Vec<(String, [f32; 4])>,
+) {
+    for child in group.children() {
+        match child {
+            resvg::usvg::Node::Group(inner) if depth <= 64 => {
+                text_areas(inner, (width, height), depth + 1, out);
+            }
+            resvg::usvg::Node::Text(text) if !text.id().is_empty() => {
+                let area = text.abs_bounding_box();
+                out.push((
+                    text.id().to_string(),
+                    [
+                        (area.left() / width).clamp(0.0, 1.0),
+                        (area.top() / height).clamp(0.0, 1.0),
+                        (area.right() / width).clamp(0.0, 1.0),
+                        (area.bottom() / height).clamp(0.0, 1.0),
+                    ],
+                ));
+            }
+            _ => {}
+        }
+    }
+}
 
 /// 画像を置くだけの SVG の木なら、画像ごとの位置と中身。図形・`clip-path`・マスク・フィルタ・
 /// 透明度・回転やゆがみがあれば `None`（絵 1 枚に描く）。字のある SVG は呼ぶ側が外す。

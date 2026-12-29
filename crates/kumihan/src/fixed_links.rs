@@ -531,6 +531,88 @@ pub(crate) fn svg_links(
     base: Option<&Base>,
     picture: Picture<'_>,
 ) -> Option<Vec<PictureLink>> {
+    anchor_areas(markup, Some(from), base, picture, &[])
+}
+
+/// 章の本文に書かれた `<svg>` の中の `a` を、絵に対する割合の矩形にする。行き先は書かれたままで、
+/// 置く章に合わせて [`resolve_area`] で解く。`texts` は、`id` の付いた `text` の矩形。
+pub(crate) fn inline_links(markup: &str, texts: &[(String, [f32; 4])]) -> Vec<PictureLink> {
+    anchor_areas(markup, None, None, Picture::Whole, texts).unwrap_or_default()
+}
+
+/// [`inline_links`] の行き先を、章の場所と `<base href>` で解く。解いて空なら `None`。
+pub(crate) fn resolve_area(
+    link: &PictureLink,
+    from: &str,
+    base: Option<&Base>,
+) -> Option<PictureLink> {
+    let based = match base {
+        Some(base) => base.attribute("href", &link.href, true),
+        None => Cow::Borrowed(link.href.as_str()),
+    };
+    let href = resolve_link(from, &based);
+    (!href.is_empty()).then_some(PictureLink {
+        area: link.area,
+        href,
+    })
+}
+
+/// 字の矩形を要る `svg` の字面なら、`id` の無い `text` に `id` を足した写し。
+pub(crate) fn mark_texts(markup: &str) -> Cow<'_, str> {
+    let mut reader = quick_xml::Reader::from_str(markup);
+    reader.config_mut().check_end_names = false;
+    let mut marked = String::new();
+    let mut copied = 0;
+    let mut count = 0;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let name = e.name();
+                let full = name.as_ref();
+                if local_name(full) != "text" || attr(&e, "id").is_some() {
+                    continue;
+                }
+                // 開きの札は `<`・中身・`>` の順なので、名前の直後はここ。
+                let at = reader.buffer_position() as usize - e.len() - 1 + full.len();
+                let Some(before) = markup.get(copied..at) else {
+                    break;
+                };
+                marked.push_str(before);
+                marked.push_str(&format!(" id=\"knh-text-{count}\""));
+                copied = at;
+                count += 1;
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    if count == 0 {
+        return Cow::Borrowed(markup);
+    }
+    marked.push_str(&markup[copied..]);
+    Cow::Owned(marked)
+}
+
+fn join(a: Option<[f32; 4]>, b: Option<[f32; 4]>) -> Option<[f32; 4]> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some([
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[2].max(b[2]),
+            a[3].max(b[3]),
+        ]),
+        (a, b) => a.or(b),
+    }
+}
+
+fn anchor_areas(
+    markup: &str,
+    // `None` は、行き先を解かずに書かれたまま返す。
+    from: Option<&str>,
+    base: Option<&Base>,
+    picture: Picture<'_>,
+    texts: &[(String, [f32; 4])],
+) -> Option<Vec<PictureLink>> {
     if markup.len() > MAX_SVG_BYTES
         || markup.bytes().filter(|&b| b == b'<').count() > MAX_SVG_ELEMENTS
     {
@@ -561,6 +643,10 @@ pub(crate) fn svg_links(
     let mut anchors: Vec<(usize, usize)> = Vec::new();
     // `a` の行き先と図形を囲む箱。開いた順なので、重なる所は後ろが上。
     let mut found: Vec<(String, Bounds)> = Vec::new();
+    // `found` の番号ごとの、字の矩形（絵に対する割合）。
+    let mut lettered: Vec<Option<[f32; 4]>> = Vec::new();
+    // 開いている `text` の深さと矩形、その中で開いた `a` の番号。
+    let mut text: Option<(usize, [f32; 4], Vec<usize>)> = None;
     loop {
         if crate::cancel::is_cancelled() {
             return None;
@@ -582,6 +668,14 @@ pub(crate) fn svg_links(
                 }
                 if anchors.last().is_some_and(|a| a.1 == depth) {
                     anchors.pop();
+                }
+                if text.as_ref().is_some_and(|t| t.0 == depth) {
+                    // `text` の中の 2 つ以上の `a` は、どの字がどれか分からないので付けない。
+                    if let Some((_, area, inside)) = text.take() {
+                        if let [only] = inside[..] {
+                            lettered[only] = join(lettered[only], Some(area));
+                        }
+                    }
                 }
                 continue;
             }
@@ -625,7 +719,9 @@ pub(crate) fn svg_links(
         if let Picture::Image { href, .. } = picture {
             let target = (name == "image").then(|| href_of(&e)).flatten();
             if frame.is_none()
-                && target.is_some_and(|t| resolve_link(from, &based(t, false)) == href)
+                && target.is_some_and(|t| {
+                    resolve_link(from.unwrap_or_default(), &based(t, false)) == href
+                })
             {
                 let ratio = attr(&e, "preserveAspectRatio");
                 let [left, top, w, h] =
@@ -650,13 +746,29 @@ pub(crate) fn svg_links(
         if skip {
             skipped.push(depth);
         }
+        if name == "text" && !skipping && !texts.is_empty() {
+            let id = attr(&e, "id");
+            if let Some(&(_, area)) = texts.iter().find(|(t, _)| Some(t) == id.as_ref()) {
+                if let Some(&(at, _)) = anchors.last() {
+                    lettered[at] = join(lettered[at], Some(area));
+                }
+                text = Some((depth, area, Vec::new()));
+            }
+        }
         if name == "a" && !skipping && found.len() < MAX_PICTURE_LINKS {
             let href = href_of(&e)
-                .map(|h| resolve_link(from, &based(h, true)))
+                .map(|h| match from {
+                    Some(from) => resolve_link(from, &based(h, true)),
+                    None => h,
+                })
                 .filter(|h| !h.is_empty());
             if let Some(href) = href {
+                if let Some((.., inside)) = text.as_mut() {
+                    inside.push(found.len());
+                }
                 anchors.push((found.len(), depth));
                 found.push((href, Bounds::EMPTY));
+                lettered.push(None);
             }
         }
         open.push((full_name, own));
@@ -678,13 +790,17 @@ pub(crate) fn svg_links(
     Some(
         found
             .into_iter()
-            .filter_map(|(href, Bounds([x0, y0, x1, y1]))| {
-                let area = [
-                    ((x0 - left) / width).clamp(0.0, 1.0),
-                    ((y0 - top) / height).clamp(0.0, 1.0),
-                    ((x1 - left) / width).clamp(0.0, 1.0),
-                    ((y1 - top) / height).clamp(0.0, 1.0),
-                ];
+            .zip(lettered)
+            .filter_map(|((href, Bounds([x0, y0, x1, y1])), letters)| {
+                let shapes = (x0 <= x1 && y0 <= y1).then(|| {
+                    [
+                        ((x0 - left) / width).clamp(0.0, 1.0),
+                        ((y0 - top) / height).clamp(0.0, 1.0),
+                        ((x1 - left) / width).clamp(0.0, 1.0),
+                        ((y1 - top) / height).clamp(0.0, 1.0),
+                    ]
+                });
+                let area = join(shapes, letters)?;
                 (area[2] > area[0] && area[3] > area[1]).then_some(PictureLink { area, href })
             })
             .collect(),

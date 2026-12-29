@@ -328,3 +328,140 @@ fn a_transformed_image_is_linked_over_the_rectangle_around_its_transformed_corne
         }
     }
 }
+
+/// 本文の `<svg>` の中の `a` を置いた本文。
+#[cfg(feature = "svg")]
+fn inline_svg(size: &str, style: &str, inside: &str) -> String {
+    format!(
+        "<div><svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 {size}\" width=\"{}\" height=\"{}\" style=\"{style}\">{inside}</svg></div>",
+        size.split(' ').next().unwrap(),
+        size.split(' ').nth(1).unwrap(),
+    )
+}
+
+/// 画像の矩形の中の割合（左・上・幅・高さ）の矩形。
+#[cfg(feature = "svg")]
+fn part(image: Rect, [x, y, w, h]: [f32; 4]) -> Rect {
+    Rect {
+        x: image.x + x * image.width,
+        y: image.y + y * image.height,
+        width: w * image.width,
+        height: h * image.height,
+    }
+}
+
+#[cfg(feature = "svg")]
+const HOT: &str = "<rect width=\"200\" height=\"100\" fill=\"#eee\"/><a xlink:href=\"d.xhtml\"><rect x=\"60\" y=\"10\" width=\"40\" height=\"40\"/></a>";
+
+#[cfg(feature = "svg")]
+#[test]
+fn a_link_in_an_inline_svg_is_an_area_over_the_drawn_shape() {
+    for vertical in [false, true] {
+        for (name, style, area) in [
+            ("as written", "", [0.3, 0.1, 0.2, 0.4]),
+            ("scaled", "width:100px;height:50px", [0.3, 0.1, 0.2, 0.4]),
+            (
+                "cropped",
+                "width:100px;height:100px;object-fit:cover",
+                [0.1, 0.1, 0.4, 0.4],
+            ),
+        ] {
+            let pages = lay(&inline_svg("200 100", style, HOT), vertical);
+            let image = pages[0].images().next().unwrap().rect();
+            let links = pages[0].links();
+            assert_eq!(links.len(), 1, "{name}: {links:?}");
+            assert!(
+                same(links[0].rect(), part(image, area)),
+                "{name} (vertical={vertical}): {:?} in {image:?}",
+                links[0].rect()
+            );
+            assert_eq!(links[0].target().href(), TARGET);
+        }
+    }
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn a_hidden_inline_svg_has_no_link_area() {
+    for vertical in [false, true] {
+        let body = inline_svg("200 100", "visibility:hidden", HOT);
+        let pages = lay(&format!("<p>あ</p>{body}"), vertical);
+        assert!(pages.iter().all(|p| p.links().is_empty()), "{vertical}");
+    }
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn the_same_svg_twice_and_a_fragment_are_linked_each_time() {
+    let one = inline_svg("200 100", "", &HOT.replace("d.xhtml", "d.xhtml#n"));
+    let pages = lay(&format!("{one}{one}"), false);
+    let links: Vec<&LinkArea> = pages.iter().flat_map(|p| p.links()).collect();
+    assert_eq!(links.len(), 2, "{links:?}");
+    for link in links {
+        assert_eq!(link.target().href(), "OEBPS/d.xhtml#n");
+    }
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn a_link_around_a_picture_inside_an_inline_svg_is_an_area() {
+    let inside = "<a xlink:href=\"d.xhtml\"><image x=\"0\" y=\"0\" width=\"20\" height=\"40\" xlink:href=\"p.png\"/></a>";
+    let pages = lay(&inline_svg("40 40", "", inside), false);
+    let image = pages[0].images().next().unwrap().rect();
+    let links = pages[0].links();
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert!(links[0].rect().x >= image.x - 0.01 && links[0].rect().width > 0.0);
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn a_link_in_an_inline_svg_wins_over_the_link_around_the_svg() {
+    let body = format!(
+        "<a href=\"d.xhtml#n\">{}</a>",
+        inline_svg("200 100", "", HOT)
+    );
+    let pages = lay(&body, false);
+    let image = pages[0].images().next().unwrap().rect();
+    let at = |x: f32, y: f32| {
+        pages[0]
+            .link_at_point(image.x + x * image.width, image.y + y * image.height)
+            .map(|l| l.target().href())
+    };
+    assert_eq!(at(0.4, 0.3), Some(TARGET));
+    assert_eq!(at(0.9, 0.9), Some("OEBPS/d.xhtml#n"));
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn text_in_a_link_of_an_inline_svg_is_an_area() {
+    let text = "<text x=\"20\" y=\"60\" font-size=\"40\">ああ</text>";
+    let linked = |inside: String| {
+        let pages = lay(&inline_svg("200 100", "", &inside), false);
+        let image = pages[0].images().next().unwrap().rect();
+        let at = |x: f32, y: f32| {
+            pages[0]
+                .link_at_point(image.x + x * image.width, image.y + y * image.height)
+                .map(|l| l.target().href().to_string())
+        };
+        (pages[0].links().len(), at(0.3, 0.45), at(0.9, 0.9))
+    };
+    let hit = (1, Some(TARGET.to_string()), None);
+    assert_eq!(linked(format!("<a xlink:href=\"d.xhtml\">{text}</a>")), hit);
+    let named = text.replace("<text ", "<text id=\"t\" ");
+    assert_eq!(
+        linked(format!("<a xlink:href=\"d.xhtml\">{named}</a>")),
+        hit
+    );
+    assert_eq!(
+        linked(
+            "<text x=\"20\" y=\"60\" font-size=\"40\"><a xlink:href=\"d.xhtml\">ああ</a></text>"
+                .into()
+        ),
+        hit
+    );
+    // 1 つの `text` に 2 つあるときは、どの字がどちらか分からないので、付けない。
+    assert_eq!(
+        linked("<text x=\"20\" y=\"60\" font-size=\"40\"><a xlink:href=\"d.xhtml\">あ</a><a xlink:href=\"d.xhtml#n\">あ</a></text>".into()),
+        (0, None, None)
+    );
+}
