@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::book::prepare::may_declare_fonts;
 use crate::book::{Book, BookWarningKind, Warnings, MAX_RESOURCE_BYTES};
@@ -76,7 +76,34 @@ const MAX_COMPARED_DECLARATIONS: usize = 64;
 impl Declarations {
     fn key(href: &str, face: &FontFace) -> String {
         let dir = href.rfind('/').map_or("", |at| &href[..at]);
-        format!("{dir}\0{face:?}")
+        // 章の数だけ作るので、欄の名前は書かず、たいてい無い指定は有る時だけ足す。
+        let FontFace {
+            family,
+            src,
+            other_srcs,
+            weight,
+            weight_max,
+            weight_auto,
+            italic,
+            unicode_ranges,
+            display,
+            stretch,
+            ranges_cut: _,
+            metrics,
+        } = face;
+        let fields = (
+            family,
+            src,
+            other_srcs,
+            (weight, weight_max, weight_auto, italic),
+            unicode_ranges,
+            (display, stretch),
+        );
+        let mut key = format!("{dir}\0{fields:?}");
+        if metrics.iter().any(Option::is_some) {
+            key.push_str(&format!("{metrics:?}"));
+        }
+        key
     }
 
     /// `href` のシートが持つ `face` の番号。初めての宣言には、次の番号を振る。
@@ -88,10 +115,16 @@ impl Declarations {
             let family = face.family.to_ascii_lowercase();
             if !self.competing {
                 let new = Traits::of(face);
-                let known = self.traits.entry(family.clone()).or_default();
-                self.competing = known.len() >= MAX_COMPARED_DECLARATIONS
-                    || known.iter().any(|k| k.overlaps(&new));
-                known.push(new);
+                match self.traits.get_mut(&family) {
+                    Some(known) => {
+                        self.competing = known.len() >= MAX_COMPARED_DECLARATIONS
+                            || known.iter().any(|k| k.overlaps(&new));
+                        known.push(new);
+                    }
+                    None => {
+                        self.traits.insert(family.clone(), vec![new]);
+                    }
+                }
             }
             self.families.push(family);
         }
@@ -160,20 +193,24 @@ impl FontOrders {
     }
 }
 
-/// 字体の一覧と、family ごとの表。
+/// 字体の一覧と、family ごとの表。写しは同じ中身を分け合う。
 #[derive(Debug, Clone, Default)]
-pub(crate) struct FontTable {
-    list: Arc<[FontAlias]>,
+pub(crate) struct FontTable(Arc<Table>);
+
+#[derive(Debug, Default)]
+struct Table {
+    list: Vec<FontAlias>,
     /// family（小文字）ごとの `list` の番号。一覧の順。
-    families: Arc<HashMap<String, Vec<usize>>>,
+    families: HashMap<String, Vec<usize>>,
     /// [`contested`] の答え。1 度だけ求める。
     contested: OnceLock<bool>,
     /// 章が `@font-face` で宣言するのに、面が 1 つも無い family（小文字）。
-    absent: Arc<HashSet<String>>,
+    absent: HashSet<String>,
     /// 初めて読むときにほどく面があるか。
     lazy: bool,
-    /// 本の一覧が控える、章の順ごとの一覧。章の一覧は使わない。
-    by_order: Arc<ByOrder>,
+    /// 本の一覧が控える、章の順ごとの一覧。古い物が先。章を組むスレッドが分け合う。章の一覧は
+    /// 使わない。
+    by_order: Mutex<Vec<KeptOrder>>,
 }
 
 /// 控える章の順の数の上限。超えたら古い順の物から捨てる。一覧は順から作り直せるので、捨てても
@@ -183,53 +220,50 @@ const MAX_KEPT_ORDERS: usize = 8;
 /// 章の順と、その章の一覧。本の一覧のままの章は `None`。
 type KeptOrder = (Arc<[Declaration]>, Option<FontTable>);
 
-/// 古い物が先。章を組むスレッドが分け合う。
-#[derive(Debug, Default)]
-struct ByOrder(Mutex<Vec<KeptOrder>>);
-
 impl FontTable {
     pub(crate) fn new(list: Vec<FontAlias>) -> Self {
+        Self::with_absent(list, HashSet::new())
+    }
+
+    fn with_absent(list: Vec<FontAlias>, absent: HashSet<String>) -> Self {
         let mut families: HashMap<String, Vec<usize>> = HashMap::new();
         for (at, alias) in list.iter().enumerate() {
             families.entry(alias.family.clone()).or_default().push(at);
         }
-        Self {
+        Self(Arc::new(Table {
             lazy: list.iter().any(|alias| alias.lazy),
-            list: list.into(),
-            families: Arc::new(families),
-            contested: OnceLock::new(),
-            absent: Arc::default(),
-            by_order: Arc::default(),
-        }
+            list,
+            families,
+            absent,
+            ..Table::default()
+        }))
     }
 
     /// 内部の名前が `actual` の面が、初めて読むときにほどく面か。
     pub(crate) fn is_lazy(&self, actual: &str) -> bool {
-        self.lazy && self.list.iter().any(|a| a.lazy && a.actual == actual)
+        self.0.lazy && self.0.list.iter().any(|a| a.lazy && a.actual == actual)
     }
 
     pub(crate) fn has_lazy(&self) -> bool {
-        self.lazy
+        self.0.lazy
+    }
+
+    fn by_order(&self) -> MutexGuard<'_, Vec<KeptOrder>> {
+        self.0
+            .by_order
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// 章の順ごとに控えた一覧を捨てる。
     pub(crate) fn forget_orders(&self) {
-        let mut kept = self
-            .by_order
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *kept = Vec::new();
+        *self.by_order() = Vec::new();
     }
 
     /// 控えている章の順の数。
     #[cfg(test)]
     pub(crate) fn kept_orders(&self) -> usize {
-        self.by_order
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
+        self.by_order().len()
     }
 
     /// `order` の章の一覧。本の一覧のままなら `None`。控えに無ければ `make` で作る。
@@ -238,11 +272,7 @@ impl FontTable {
         order: &Arc<[Declaration]>,
         make: impl FnOnce() -> Option<FontTable>,
     ) -> Option<FontTable> {
-        let mut kept = self
-            .by_order
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut kept = self.by_order();
         if let Some((_, table)) = kept.iter().find(|(known, _)| known == order) {
             return table.clone();
         }
@@ -257,20 +287,21 @@ impl FontTable {
     /// `name`（大文字でもよい）が、章の宣言した family で、面が無いか。CSS では、そういう名前は
     /// 同じ名前のほかの字体にも当たらない。
     pub(crate) fn is_absent(&self, name: &str) -> bool {
-        !self.absent.is_empty() && self.absent.contains(&name.to_ascii_lowercase())
+        !self.0.absent.is_empty() && self.0.absent.contains(&name.to_ascii_lowercase())
     }
 
     /// family が `name`（小文字）の面。一覧の順。
     pub(crate) fn family(&self, name: &str) -> impl Iterator<Item = &FontAlias> {
-        self.families
+        self.0
+            .families
             .get(name)
             .into_iter()
             .flatten()
-            .map(|&at| &self.list[at])
+            .map(|&at| &self.0.list[at])
     }
 
     fn contested(&self) -> bool {
-        *self.contested.get_or_init(|| contested(&self.list))
+        *self.0.contested.get_or_init(|| contested(&self.0.list))
     }
 }
 
@@ -278,7 +309,7 @@ impl std::ops::Deref for FontTable {
     type Target = [FontAlias];
 
     fn deref(&self) -> &[FontAlias] {
-        &self.list
+        &self.0.list
     }
 }
 
@@ -508,15 +539,13 @@ fn table_of(book: &Book, order: &[Declaration], aliases: &FontTable) -> Option<F
         return None;
     }
     own.sort_by_key(|&(at, alias)| (first[alias.family.as_str()], std::cmp::Reverse(at)));
-    let mut table = FontTable::new(
-        own.into_iter()
-            .map(|(_, alias)| alias)
-            .chain(rest)
-            .cloned()
-            .collect(),
-    );
-    table.absent = Arc::new(absent);
-    Some(table)
+    let list = own
+        .into_iter()
+        .map(|(_, alias)| alias)
+        .chain(rest)
+        .cloned()
+        .collect();
+    Some(FontTable::with_absent(list, absent))
 }
 
 /// 同じ字を取り合う候補（同じ family と傾きで、太さと範囲が重なる、違う字体）があるか。

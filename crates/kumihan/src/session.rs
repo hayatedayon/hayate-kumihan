@@ -2844,7 +2844,11 @@ pub(crate) fn register_book_fonts(
                 italic: face.italic.unwrap_or(font.italic),
                 actual: font.internal,
                 lazy: font.lazy.is_some(),
-                unicode_ranges: face.unicode_ranges.as_slice().into(),
+                // 空の並びは、面ごとに確保しない。
+                unicode_ranges: match face.unicode_ranges.as_slice() {
+                    [] => Arc::default(),
+                    ranges => ranges.into(),
+                },
                 declared: Vec::new(),
             };
             // 番号の無い宣言は、どの順にも無い。
