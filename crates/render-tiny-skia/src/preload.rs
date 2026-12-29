@@ -146,6 +146,9 @@ impl PreloadPlan {
     /// started are left for the drawing. The one being made is finished, unless
     /// it is being shrunk, in which case it is given up and left too.
     ///
+    /// Cancelling is not an error here: the images made until then are good,
+    /// and [`Renderer::keep_preloaded`] keeps them.
+    ///
     /// Until [`Renderer::keep_preloaded`] takes them, the pixels made here are
     /// held beside the renderer's image cache. For one plan they are about as
     /// many bytes as the [cache](crate::RendererOptions::with_image_cache) at

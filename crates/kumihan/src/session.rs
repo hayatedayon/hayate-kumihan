@@ -1040,6 +1040,52 @@ impl BookSession {
         options: &SearchOptions,
         on_hit: &mut dyn FnMut(SearchHit) -> bool,
     ) -> Result<crate::search::SearchSummary> {
+        self.search_each_with(query, settings, options, on_hit, LayoutControl::new())
+    }
+
+    /// [`BookSession::search`] that can be cancelled and reports progress; see
+    /// [`LayoutControl`]. A [`CancelToken`](crate::CancelToken) alone can be
+    /// given as `&token`. Progress counts the chapters this call searches.
+    /// Cancellation is looked at before each chapter and after each hit.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BookSession::search`], and
+    /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled); the hits found
+    /// before are not returned.
+    pub fn search_with<'c>(
+        &mut self,
+        query: &str,
+        settings: &LayoutSettings,
+        options: &SearchOptions,
+        control: impl Into<LayoutControl<'c>>,
+    ) -> Result<crate::search::SearchResults> {
+        book::guard(|| {
+            crate::search::collect_hits(|on_hit| {
+                self.search_each_with(query, settings, options, on_hit, control)
+            })
+        })
+    }
+
+    /// [`BookSession::search_each`] that can be cancelled, also by `on_hit`,
+    /// and reports progress; see [`LayoutControl`]. Progress counts the chapters
+    /// this call searches; a call that `on_hit` or
+    /// [`SearchOptions::max_hits`] stops does not report the chapter it stops
+    /// in, nor those after it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BookSession::search_each`], and
+    /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled); the hits already
+    /// handed over stay good.
+    pub fn search_each_with<'c>(
+        &mut self,
+        query: &str,
+        settings: &LayoutSettings,
+        options: &SearchOptions,
+        on_hit: &mut dyn FnMut(SearchHit) -> bool,
+        control: impl Into<LayoutControl<'c>>,
+    ) -> Result<crate::search::SearchSummary> {
         // 中で守る。ここで守ると `on_hit` の panic まで `Err` になる。
         let settings = book::guard(|| settings.checked())?;
         let book = self.book.clone();
@@ -1049,13 +1095,16 @@ impl BookSession {
             options,
             Some(&mut |chapter| self.hidden_ranges(chapter, &settings)),
             on_hit,
-            None,
+            &mut control.into(),
         )
     }
 
     /// Like [`Chapter::speech_segments`](crate::book::Chapter::speech_segments), leaving out the hidden
     /// text of [`BookSession::search`] unless
     /// [`SpeechOptions::include_hidden`] is set.
+    ///
+    /// It takes no token: it reads one chapter without typesetting it, which is
+    /// much lighter than [`BookSession::layout_chapter`].
     ///
     /// # Errors
     ///
@@ -1077,6 +1126,9 @@ impl BookSession {
 
     /// Like [`Chapter::ssml`](crate::book::Chapter::ssml), leaving out hidden text as
     /// [`BookSession::speech_segments`] does.
+    ///
+    /// It takes no token: it reads one chapter without typesetting it, which is
+    /// much lighter than [`BookSession::layout_chapter`].
     ///
     /// # Errors
     ///
@@ -1114,12 +1166,13 @@ impl BookSession {
     /// # Errors
     ///
     /// Those of [`BookSession::ssml`], and [`ErrorKind::Cancelled`].
-    pub fn ssml_with(
+    pub fn ssml_with<'c>(
         &mut self,
         settings: &LayoutSettings,
         options: &SsmlOptions,
-        mut control: LayoutControl<'_>,
+        control: impl Into<LayoutControl<'c>>,
     ) -> Result<Ssml> {
+        let mut control = control.into();
         book::guard(|| {
             control.check()?;
             let settings = settings.checked()?;
@@ -1133,6 +1186,9 @@ impl BookSession {
     /// Like [`Book::sentence_range_at`], split as
     /// [`BookSession::speech_segments`] splits the text that is shown: hidden
     /// text ends no sentence and begins none.
+    ///
+    /// It takes no token: it reads one chapter without typesetting it, which is
+    /// much lighter than [`BookSession::layout_chapter`].
     pub fn sentence_range_at(
         &mut self,
         position: BookPosition,
@@ -1147,6 +1203,9 @@ impl BookSession {
     /// Like [`Book::word_range_at`], leaving out hidden text as
     /// [`BookSession::speech_segments`] does. A position in hidden text is
     /// taken as the last shown character before it.
+    ///
+    /// It takes no token: it reads one chapter without typesetting it, which is
+    /// much lighter than [`BookSession::layout_chapter`].
     pub fn word_range_at(
         &mut self,
         position: BookPosition,

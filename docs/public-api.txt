@@ -324,10 +324,12 @@ BookSession | struct | {  ..private }
     .layout:fn(self: &mut Self, settings: &LayoutSettings) -> Result<Layout>
     .search:fn(self: &mut Self, query: &str, settings: &LayoutSettings, options: &SearchOptions) -> Result<SearchResults>
     .search_each:fn(self: &mut Self, query: &str, settings: &LayoutSettings, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<SearchSummary>
+    .search_with:fn<impl Into<LayoutControl<'c>>>(self: &mut Self, query: &str, settings: &LayoutSettings, options: &SearchOptions, control: impl Into) -> Result<SearchResults>
+    .search_each_with:fn<impl Into<LayoutControl<'c>>>(self: &mut Self, query: &str, settings: &LayoutSettings, options: &SearchOptions, on_hit: &mut dyn FnMut, control: impl Into) -> Result<SearchSummary>
     .speech_segments:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, options: &SpeechOptions) -> Result<SpeechSegments>
     .chapter_ssml:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, options: &SsmlOptions) -> Result<Ssml>
     .ssml:fn(self: &mut Self, settings: &LayoutSettings, options: &SsmlOptions) -> Result<Ssml>
-    .ssml_with:fn(self: &mut Self, settings: &LayoutSettings, options: &SsmlOptions, control: LayoutControl<'_>) -> Result<Ssml>
+    .ssml_with:fn<impl Into<LayoutControl<'c>>>(self: &mut Self, settings: &LayoutSettings, options: &SsmlOptions, control: impl Into) -> Result<Ssml>
     .sentence_range_at:fn(self: &mut Self, position: BookPosition, settings: &LayoutSettings) -> Result<Option<ChapterRange>>
     .word_range_at:fn(self: &mut Self, position: BookPosition, settings: &LayoutSettings) -> Result<Option<ChapterRange>>
     .accessibility_tree:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, options: &A11yOptions) -> Result<A11yTree>

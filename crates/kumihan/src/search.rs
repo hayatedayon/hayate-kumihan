@@ -46,7 +46,7 @@
 
 pub(crate) mod words;
 
-use crate::control::{stop_if_cancelled, CancelToken};
+use crate::control::{CancelToken, LayoutControl};
 use std::sync::Arc;
 
 use unicode_normalization::char::canonical_combining_class;
@@ -1035,7 +1035,14 @@ impl Book {
                 "skip_hidden needs the styles: search with BookSession::search",
             ));
         }
-        search_each_hidden(self, query, options, None, on_hit, None)
+        search_each_hidden(
+            self,
+            query,
+            options,
+            None,
+            on_hit,
+            &mut LayoutControl::new(),
+        )
     }
 
     /// [`Book::search`] that stops when `cancel` is cancelled. It looks at the
@@ -1083,16 +1090,14 @@ impl Book {
                 "skip_hidden needs the styles: search with BookSession::search",
             ));
         }
-        let result = search_each_hidden(
+        search_each_hidden(
             self,
             query,
             options,
             None,
-            &mut |hit| on_hit(hit) && !cancel.is_cancelled(),
-            Some(cancel),
-        );
-        stop_if_cancelled(Some(cancel))?;
-        result
+            on_hit,
+            &mut LayoutControl::from(cancel),
+        )
     }
 }
 
@@ -1127,24 +1132,27 @@ pub(crate) fn search_each_hidden(
     options: &SearchOptions,
     hidden_of: Option<&mut dyn FnMut(usize) -> Result<Arc<Vec<TextRange>>>>,
     on_hit: &mut dyn FnMut(SearchHit) -> bool,
-    cancel: Option<&CancelToken>,
+    control: &mut LayoutControl<'_>,
 ) -> Result<SearchSummary> {
     // ライブラリの側の panic は `Err` にし、`on_hit` の panic はそのまま呼ぶ側へ返す。
     let mut host_panic = None;
+    let token = control.token().cloned();
     let result = crate::book::guard(|| {
-        stop_if_cancelled(cancel)?;
-        search_chapters(book, query, options, hidden_of, cancel, &mut |hit| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_hit(hit))).unwrap_or_else(
-                |payload| {
+        control.check()?;
+        search_chapters(book, query, options, hidden_of, control, &mut |hit| {
+            let more = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_hit(hit)))
+                .unwrap_or_else(|payload| {
                     host_panic = Some(payload);
                     false
-                },
-            )
+                });
+            // `on_hit` が取り消したら、次の当たりを渡さない。
+            more && !token.as_ref().is_some_and(CancelToken::is_cancelled)
         })
     });
     if let Some(payload) = host_panic {
         std::panic::resume_unwind(payload);
     }
+    control.check()?;
     result
 }
 
@@ -1153,7 +1161,7 @@ fn search_chapters(
     query: &str,
     options: &SearchOptions,
     mut hidden_of: Option<&mut dyn FnMut(usize) -> Result<Arc<Vec<TextRange>>>>,
-    cancel: Option<&CancelToken>,
+    control: &mut LayoutControl<'_>,
     on_hit: &mut dyn FnMut(SearchHit) -> bool,
 ) -> Result<SearchSummary> {
     #[cfg(test)]
@@ -1232,14 +1240,21 @@ fn search_chapters(
     let first_chapter = options.after.map_or(options.chapter_start, |after| {
         options.chapter_start.max(after.chapter_index())
     });
+    // Auxiliary (linear="no") chapters are not part of the main text search
+    // unless the caller puts them in flow.
+    let searched = |ci: usize, linear: bool| {
+        ci >= first_chapter && ci < chapter_end && options.non_linear.includes_linear(linear)
+    };
+    let total = book
+        .chapters
+        .iter()
+        .enumerate()
+        .filter(|&(ci, chapter)| searched(ci, chapter.linear))
+        .count();
+    let mut done = 0;
     for (ci, chapter) in book.chapters.iter().enumerate() {
-        stop_if_cancelled(cancel)?;
-        if ci < first_chapter || ci >= chapter_end {
-            continue;
-        }
-        // Auxiliary (linear="no") chapters are not part of the
-        // main text search unless the caller puts them in flow.
-        if !options.non_linear.includes_linear(chapter.linear) {
+        control.check()?;
+        if !searched(ci, chapter.linear) {
             continue;
         }
         let mut hidden_failed = None;
@@ -1477,6 +1492,8 @@ fn search_chapters(
             }
             Err(error) => unread.push(UnreadChapter::new(ci, error)),
         }
+        done += 1;
+        control.report(done, total, ci);
     }
     Ok(SearchSummary {
         hits: delivered,
