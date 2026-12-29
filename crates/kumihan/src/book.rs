@@ -833,6 +833,12 @@ pub struct PublicationRendition {
     /// `rendition:language` / `dc:language`.
     pub language: Option<String>,
     /// `rendition:accessMode` values.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            deserialize_with = "crate::serde_shapes::at_most::<_, _, { crate::book::MAX_METADATA_VALUES }>"
+        )
+    )]
     pub access_modes: Vec<String>,
     /// `rendition:label`.
     pub label: Option<String>,
@@ -847,6 +853,8 @@ pub struct PublicationRendition {
 /// The most warnings a book keeps from its opening, not counting the one that
 /// says there were more.
 const MAX_BOOK_WARNINGS: usize = 256;
+/// 持つ知らせの数の上限。上の数と、ほかにもあったことを知らせる 1 件。
+pub(crate) const MAX_KEPT_WARNINGS: usize = MAX_BOOK_WARNINGS + 1;
 
 /// The most chars of a path a warning keeps.
 const MAX_WARNING_HREF_CHARS: usize = 1_024;
@@ -2792,10 +2800,22 @@ impl<'a> Chapter<'a> {
 pub struct Metadata {
     /// `dc:creator` values in document order (all roles; the
     /// common case is authors only).
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            deserialize_with = "crate::serde_shapes::at_most::<_, _, { crate::book::MAX_METADATA_VALUES }>"
+        )
+    )]
     pub creators: Vec<String>,
     /// `dc:creator` entries with role (`opf:role` or a refining
     /// `role` meta, MARC relator codes such as `aut`/`ill`/`trl`)
     /// and sort name (`opf:file-as` / refining `file-as` meta).
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            deserialize_with = "crate::serde_shapes::at_most::<_, _, { crate::book::MAX_METADATA_VALUES }>"
+        )
+    )]
     pub creator_details: Vec<Creator>,
     /// First `dc:language` (e.g. `ja`), when present.
     pub language: Option<String>,
@@ -2810,11 +2830,29 @@ pub struct Metadata {
     /// `YYYY-MM-DD`, as far as they are given and are a day of the calendar.
     pub date: Option<String>,
     /// `dc:subject` values in document order.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            deserialize_with = "crate::serde_shapes::at_most::<_, _, { crate::book::MAX_METADATA_VALUES }>"
+        )
+    )]
     pub subjects: Vec<String>,
     /// `dc:contributor` values in document order.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            deserialize_with = "crate::serde_shapes::at_most::<_, _, { crate::book::MAX_METADATA_VALUES }>"
+        )
+    )]
     pub contributors: Vec<String>,
     /// `dc:contributor` entries with role and sort name, like
     /// [`Metadata::creator_details`].
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            deserialize_with = "crate::serde_shapes::at_most::<_, _, { crate::book::MAX_METADATA_VALUES }>"
+        )
+    )]
     pub contributor_details: Vec<Creator>,
     /// First `dc:type`.
     pub dc_type: Option<String>,
@@ -2831,10 +2869,28 @@ pub struct Metadata {
     /// Accessibility metadata (`schema:accessMode` and friends).
     pub accessibility: AccessibilityMetadata,
     /// All `dc:title` values (main title first as declared).
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            deserialize_with = "crate::serde_shapes::at_most::<_, _, { crate::book::MAX_METADATA_VALUES }>"
+        )
+    )]
     pub titles: Vec<String>,
     /// All `dc:language` values.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            deserialize_with = "crate::serde_shapes::at_most::<_, _, { crate::book::MAX_METADATA_VALUES }>"
+        )
+    )]
     pub languages: Vec<String>,
     /// All `dc:identifier` values.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            deserialize_with = "crate::serde_shapes::at_most::<_, _, { crate::book::MAX_METADATA_VALUES }>"
+        )
+    )]
     pub identifiers: Vec<String>,
     /// `dcterms:modified` (EPUB 3 last-modified timestamp).
     pub modified: Option<String>,
@@ -2848,6 +2904,12 @@ pub struct Metadata {
     /// pairs, so nothing the package declares is silently
     /// dropped (rendition/media/schema/a11y values that have
     /// typed fields above are not repeated here).
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            deserialize_with = "crate::serde_shapes::at_most::<_, _, { crate::book::MAX_METADATA_VALUES }>"
+        )
+    )]
     pub meta_properties: Vec<(String, String)>,
 }
 
@@ -2898,19 +2960,47 @@ pub(crate) fn normalize_role(role: &str) -> Option<String> {
 pub struct AccessibilityMetadata {
     /// `schema:accessMode` values (`textual`, `visual`,
     /// `auditory`, `tactile`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            deserialize_with = "crate::serde_shapes::at_most::<_, _, { crate::book::MAX_METADATA_VALUES }>"
+        )
+    )]
     pub access_modes: Vec<String>,
     /// `schema:accessModeSufficient` value sets, each a list of
     /// modes that together suffice (e.g. `["textual"]`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(deserialize_with = "crate::serde_shapes::sets_at_most")
+    )]
     pub access_mode_sufficient: Vec<Vec<String>>,
     /// `schema:accessibilityFeature` values (`alternativeText`,
     /// `readingOrder`, `structuralNavigation`, ...).
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            deserialize_with = "crate::serde_shapes::at_most::<_, _, { crate::book::MAX_METADATA_VALUES }>"
+        )
+    )]
     pub features: Vec<String>,
     /// `schema:accessibilityHazard` values (`none`,
     /// `flashing`, ...).
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            deserialize_with = "crate::serde_shapes::at_most::<_, _, { crate::book::MAX_METADATA_VALUES }>"
+        )
+    )]
     pub hazards: Vec<String>,
     /// `schema:accessibilitySummary`.
     pub summary: Option<String>,
     /// `dcterms:conformsTo` conformance claims.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            deserialize_with = "crate::serde_shapes::at_most::<_, _, { crate::book::MAX_METADATA_VALUES }>"
+        )
+    )]
     pub conforms_to: Vec<String>,
     /// `a11y:certifiedBy`.
     pub certified_by: Option<String>,

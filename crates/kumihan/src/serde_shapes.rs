@@ -4,9 +4,10 @@
 //! 入れ替わる。書誌を読むときは、知らない種類の警告を落とす。
 
 use std::fmt;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
-use serde::de::{self, IgnoredAny, IntoDeserializer as _, MapAccess, Visitor};
+use serde::de::{self, IgnoredAny, IntoDeserializer as _, MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeStruct as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -77,7 +78,9 @@ pub(crate) struct BookInfoShape {
     fixed_layout: Option<bool>,
     chapter_count: Option<usize>,
     protection: Protection,
+    #[serde(deserialize_with = "at_most::<_, _, { crate::book::MAX_RENDITIONS }>")]
     renditions: Vec<PublicationRendition>,
+    #[serde(deserialize_with = "at_most::<_, _, { crate::book::MAX_KEPT_WARNINGS }>")]
     warnings: Vec<WarningShape>,
     cover_known: bool,
     all_warnings: bool,
@@ -246,6 +249,51 @@ impl<'de> Visitor<'de> for LimitVisitor {
             _ => Err(de::Error::invalid_type(de::Unexpected::Map, &self)),
         }
     }
+}
+
+/// 多くても `N` 件の並びを読む。超えた所で誤りにして、残りは読まない。開く時の上限と同じ数を
+/// 渡す。
+pub(crate) fn at_most<'de, D, T, const N: usize>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct List<T, const N: usize>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>, const N: usize> Visitor<'de> for List<T, N> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "a list of at most {N} entries")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            // 入力の言う件数は信じずに、読んだ分だけ伸ばす。
+            let mut out = Vec::new();
+            while let Some(value) = seq.next_element()? {
+                if out.len() == N {
+                    return Err(de::Error::invalid_length(N + 1, &self));
+                }
+                out.push(value);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_seq(List::<T, N>(PhantomData))
+}
+
+/// 名前の組の並び。組の数も、1 つの組の名前の数も、書誌の並びの上限まで。
+pub(crate) fn sets_at_most<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Vec<String>>, D::Error> {
+    #[derive(Deserialize)]
+    struct Set(
+        #[serde(deserialize_with = "at_most::<_, _, { crate::book::MAX_METADATA_VALUES }>")]
+        Vec<String>,
+    );
+    let sets = at_most::<_, Set, { crate::book::MAX_METADATA_VALUES }>(deserializer)?;
+    Ok(sets.into_iter().map(|set| set.0).collect())
 }
 
 pub(crate) fn arc_str<S: Serializer>(value: &Arc<str>, serializer: S) -> Result<S::Ok, S::Error> {

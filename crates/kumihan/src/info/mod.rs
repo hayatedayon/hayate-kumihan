@@ -183,10 +183,40 @@ pub struct BookInfo {
 #[non_exhaustive]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BookNavigation {
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            deserialize_with = "crate::serde_shapes::at_most::<_, _, { crate::book::MAX_TOC_ENTRIES }>"
+        )
+    )]
     pub(crate) toc: Vec<TocEntry>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            deserialize_with = "crate::serde_shapes::at_most::<_, _, { crate::book::MAX_TOC_ENTRIES }>"
+        )
+    )]
     pub(crate) landmarks: Vec<TocEntry>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            deserialize_with = "crate::serde_shapes::at_most::<_, _, { crate::book::MAX_TOC_ENTRIES }>"
+        )
+    )]
     pub(crate) page_list: Vec<TocEntry>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            deserialize_with = "crate::serde_shapes::at_most::<_, _, { crate::book::MAX_TOC_ENTRIES }>"
+        )
+    )]
     pub(crate) guide: Vec<GuideEntry>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            deserialize_with = "crate::serde_shapes::at_most::<_, _, { crate::book::MAX_CHAPTERS }>"
+        )
+    )]
     pub(crate) chapters: Vec<ChapterInfo>,
 }
 

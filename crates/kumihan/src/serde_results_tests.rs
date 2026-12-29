@@ -743,3 +743,77 @@ fn book_information_without_its_optional_fields_is_read() {
         );
     }
 }
+
+/// 上限ちょうどの並びを持つ書誌は書いて読めて、1 件超えると誤りになる。
+#[test]
+fn lists_are_read_back_up_to_the_limits_of_opening() {
+    let value = serde_json::to_value(BookInfo {
+        navigation: Some(Box::new(BookNavigation {
+            toc: vec![toc_entry()],
+            landmarks: vec![toc_entry()],
+            page_list: vec![toc_entry()],
+            guide: vec![guide_entry()],
+            chapters: vec![ChapterInfo {
+                href: "c1.xhtml".into(),
+                linear: true,
+                spine_index: 0,
+                idref: None,
+            }],
+        })),
+        ..book_info()
+    })
+    .unwrap();
+    let text = json!("a");
+    let creator = json!({ "name": "a", "role": null, "file_as": null, "id": null });
+    let lists: [(&str, usize, Option<serde_json::Value>); 23] = [
+        ("/navigation/toc", 10_000, None),
+        ("/navigation/landmarks", 10_000, None),
+        ("/navigation/page_list", 10_000, None),
+        ("/navigation/guide", 10_000, None),
+        ("/navigation/chapters", 5_000, None),
+        ("/warnings", 257, None),
+        ("/renditions", 64, None),
+        ("/renditions/0/access_modes", 256, Some(text.clone())),
+        ("/metadata/creators", 256, Some(text.clone())),
+        ("/metadata/creator_details", 256, Some(creator.clone())),
+        ("/metadata/contributors", 256, Some(text.clone())),
+        ("/metadata/contributor_details", 256, Some(creator)),
+        ("/metadata/subjects", 256, Some(text.clone())),
+        ("/metadata/titles", 256, Some(text.clone())),
+        ("/metadata/languages", 256, Some(text.clone())),
+        ("/metadata/identifiers", 256, Some(text.clone())),
+        ("/metadata/meta_properties", 256, Some(json!(["a", "b"]))),
+        (
+            "/metadata/accessibility/access_modes",
+            256,
+            Some(text.clone()),
+        ),
+        (
+            "/metadata/accessibility/access_mode_sufficient",
+            256,
+            Some(json!(["a"])),
+        ),
+        (
+            "/metadata/accessibility/access_mode_sufficient/0",
+            256,
+            Some(text.clone()),
+        ),
+        ("/metadata/accessibility/features", 256, Some(text.clone())),
+        ("/metadata/accessibility/hazards", 256, Some(text.clone())),
+        ("/metadata/accessibility/conforms_to", 256, Some(text)),
+    ];
+    for (path, max, entry) in lists {
+        for (count, fits) in [(max, true), (max + 1, false)] {
+            let mut value = value.clone();
+            let list = value.pointer_mut(path).unwrap_or_else(|| panic!("{path}"));
+            let entry = entry.clone().unwrap_or_else(|| list[0].clone());
+            *list = serde_json::Value::Array(vec![entry; count]);
+            let read = serde_json::from_value::<BookInfo>(value.clone());
+            assert_eq!(read.is_ok(), fits, "{path} {count}: {:?}", read.err());
+            if let Ok(read) = read {
+                let again = serde_json::to_value(&read).unwrap();
+                assert_eq!(again, value, "{path}");
+            }
+        }
+    }
+}
