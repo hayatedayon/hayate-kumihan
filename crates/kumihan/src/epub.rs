@@ -623,7 +623,13 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
             if total_chapter_bytes > options.chapter_byte_limit() {
                 return Err(Error::limit_exceeded("total chapter size"));
             }
-            let semantic_types = scan_epub_types(&xhtml);
+            let (semantic_types, types_left_out) = scan_epub_types(&xhtml);
+            if types_left_out {
+                warnings.push(
+                    BookWarningKind::LimitReached(crate::Limit::MetadataEntries),
+                    None,
+                );
+            }
             let marks = ChapterMarks {
                 svg_text: entry.svg,
                 picture: entry.picture,

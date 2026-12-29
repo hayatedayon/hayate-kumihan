@@ -12,11 +12,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// All `epub:type` values in a document, deduplicated in
-/// document order (capped). A lightweight attribute scan; the
+/// document order, and whether any was left out: at most 256 values of at most
+/// 128 bytes each are kept. A lightweight attribute scan; the
 /// full parse keeps per-element types in `ElemRef`.
-pub(crate) fn scan_epub_types(xhtml: &str) -> Vec<String> {
+pub(crate) fn scan_epub_types(xhtml: &str) -> (Vec<String>, bool) {
     let mut types: Vec<String> = Vec::new();
     let mut rest = xhtml;
+    let mut left_out = false;
     while let Some(pos) = rest.find("epub:type") {
         rest = &rest[pos + "epub:type".len()..];
         let trimmed = rest.trim_start();
@@ -31,16 +33,18 @@ pub(crate) fn scan_epub_types(xhtml: &str) -> Vec<String> {
             break;
         };
         for value in after_eq[1..1 + end].split_whitespace() {
-            if types.len() >= 256 {
-                return types;
-            }
-            if value.len() <= 128 && !types.iter().any(|t| t == value) {
+            if value.len() > 128 {
+                left_out = true;
+            } else if !types.iter().any(|t| t == value) {
+                if types.len() >= 256 {
+                    return (types, true);
+                }
                 types.push(value.to_string());
             }
         }
         rest = &after_eq[1 + end..];
     }
-    types
+    (types, left_out)
 }
 
 /// 本の中のシートを 1 つ引いた結果。

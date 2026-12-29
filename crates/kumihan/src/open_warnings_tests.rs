@@ -23,6 +23,7 @@ fn epub_bytes(manifest: &str, spine: &str, entries: &[(&str, &[u8])]) -> Vec<u8>
     let own_page = entries.iter().any(|(name, _)| *name == "c.xhtml");
     for (name, bytes) in base
         .iter()
+        .filter(|(name, _)| !entries.iter().any(|(own, _)| own == name))
         .chain(page.iter().filter(|_| !own_page))
         .chain(entries)
     {
@@ -661,4 +662,93 @@ fn an_ncx_entry_after_a_deep_one_keeps_its_own_level() {
         .map(|e| (e.label.as_str(), e.level))
         .collect();
     assert_eq!(last, [("after", 1), ("top", 0)]);
+}
+
+#[test]
+fn access_modes_of_a_rendition_are_kept_up_to_the_cap_of_the_lists() {
+    let words = |n: usize| {
+        (0..n)
+            .map(|i| format!("m{i}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let in_container = |n: usize| {
+        let container = CONTAINER.replace(
+            "<rootfiles><rootfile ",
+            &format!(
+                r#"<rootfiles xmlns:rendition="http://www.idpf.org/2013/rendition"><rootfile rendition:accessMode="{}" "#,
+                words(n)
+            ),
+        );
+        open(&epub_bytes(
+            "",
+            "",
+            &[("META-INF/container.xml", container.as_bytes())],
+        ))
+    };
+    let max = crate::book::MAX_METADATA_VALUES;
+    for (n, kept, told) in [(40, 40, false), (max, max, false), (max + 1, max, true)] {
+        let book = in_container(n);
+        assert_eq!(book.renditions()[0].access_modes.len(), kept, "{n}");
+        let expected: &[_] = if told {
+            &[(BookWarningKind::LimitReached(Limit::MetadataEntries), None)]
+        } else {
+            &[]
+        };
+        assert_eq!(said(&book), expected, "{n}");
+    }
+}
+
+#[test]
+fn access_modes_in_the_package_of_a_rendition_are_kept_up_to_the_cap() {
+    let max = crate::book::MAX_METADATA_VALUES;
+    for (n, kept, told) in [(40, 40, false), (max + 1, max, true)] {
+        let modes: String = (0..n)
+            .map(|i| format!(r#"<meta property="schema:accessMode">m{i}</meta>"#))
+            .collect();
+        let opf = format!(
+            r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="i"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="i">x</dc:identifier><dc:title>t</dc:title>{modes}</metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#
+        );
+        let book = open(&epub_bytes("", "", &[("p.opf", opf.as_bytes())]));
+        assert_eq!(book.renditions()[0].access_modes.len(), kept, "{n}");
+        assert_eq!(
+            !book.warnings().is_empty(),
+            told,
+            "{n} {:?}",
+            book.warnings()
+        );
+    }
+}
+
+#[test]
+fn epub_types_of_a_chapter_past_their_cap_are_told() {
+    let page = |n: usize, long: bool| {
+        let marks: String = (0..n)
+            .map(|i| format!(r#"<p epub:type="t{i}">a</p>"#))
+            .collect();
+        let long = if long {
+            format!(r#"<p epub:type="{}">a</p>"#, "x".repeat(129))
+        } else {
+            String::new()
+        };
+        format!(
+            r#"<html xmlns:epub="http://www.idpf.org/2007/ops"><body>{marks}{long}</body></html>"#
+        )
+    };
+    for (n, long, kept, told) in [
+        (256, false, 256, false),
+        (257, false, 256, true),
+        (1, true, 1, true),
+    ] {
+        let page = page(n, long);
+        let book = open(&epub_bytes("", "", &[("c.xhtml", page.as_bytes())]));
+        let chapter = book.chapter(0).unwrap();
+        assert_eq!(chapter.semantic_types().count(), kept, "{n} {long}");
+        let expected: &[_] = if told {
+            &[(BookWarningKind::LimitReached(Limit::MetadataEntries), None)]
+        } else {
+            &[]
+        };
+        assert_eq!(said(&book), expected, "{n} {long}");
+    }
 }

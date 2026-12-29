@@ -480,7 +480,14 @@ impl BookBuilder {
             let mut chapter = crate::formats::chapter(&href, spec.xhtml, spine_index);
             chapter.linear = spec.linear;
             chapter.idref = spec.idref;
-            chapter.semantic_types = scan_epub_types(&chapter.xhtml);
+            let (semantic_types, types_left_out) = scan_epub_types(&chapter.xhtml);
+            chapter.semantic_types = semantic_types;
+            if types_left_out {
+                parts.warn(
+                    BookWarningKind::LimitReached(crate::Limit::MetadataEntries),
+                    None,
+                );
+            }
             parts.chapters.push(chapter);
         }
 

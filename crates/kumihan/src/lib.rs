@@ -1726,8 +1726,10 @@ pub enum Limit {
     /// The cap of 256 on each list of the metadata, such as the creators or
     /// the subjects, with the lists inside them (the sets of
     /// `access_mode_sufficient` and the access modes of a rendition), and of
-    /// 64 on the renditions of an EPUB. The entries past it are left out, and
-    /// the warning is given once for a book.
+    /// 64 on the renditions of an EPUB; and the cap on the `epub:type` values
+    /// kept for a chapter ([`Chapter::semantic_types`]): 256 values of at most
+    /// 128 bytes. The entries past a cap are left out, and the warning is
+    /// given once for a book.
     MetadataEntries,
     /// The cap on the bytes of the pictures, where a format leaves out the
     /// ones past it rather than refuse the book.

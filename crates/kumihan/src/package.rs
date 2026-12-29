@@ -58,8 +58,9 @@ pub(crate) fn parse_container(container: &str) -> Vec<PublicationRendition> {
                     language: cap(attr(&e, "rendition:language")),
                     access_modes: cap(attr(&e, "rendition:accessMode"))
                         .map(|v| {
+                            // 上限より 1 件多く持つ。切ったことは、本を作る所が知らせる。
                             v.split_whitespace()
-                                .take(32)
+                                .take(MAX_METADATA_VALUES + 1)
                                 .map(|s| s.to_string())
                                 .collect()
                         })
@@ -140,7 +141,7 @@ fn enrich_rendition(rendition: &mut PublicationRendition, opf: &str) {
                                 rendition.layout.get_or_insert(value);
                             }
                             "schema:accessMode"
-                                if rendition.access_modes.len() < 32
+                                if rendition.access_modes.len() <= MAX_METADATA_VALUES
                                     && !rendition.access_modes.contains(&value) =>
                             {
                                 rendition.access_modes.push(value);
