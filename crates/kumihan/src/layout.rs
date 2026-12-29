@@ -26332,6 +26332,33 @@ mod glyph_tests {
         assert!(work <= items.len(), "{work}");
     }
 
+    /// 親の字 1 つに付く長い読みを行ごとに続ける手間は、読みの字の数に比例する。
+    #[test]
+    fn a_long_reading_over_one_character_is_read_once() {
+        for count in [5_000, 20_000] {
+            let items = vec![Item::Ruby {
+                base: vec![glyph('字', 20.0, false)],
+                rt: (0..count).map(|_| glyph('よ', 10.0, false)).collect(),
+                left: false,
+                overhang: true,
+                hang: [0.0; 2],
+            }];
+            RUBY_SPLIT_WORK.with(|c| c.set(0));
+            let mut breaker = LineBreaker::new(&items);
+            let mut readings = 0;
+            while let Some(line) = breaker.next_line(400.0) {
+                for item in &line.items {
+                    if let Item::Ruby { rt, .. } = item {
+                        readings += rt.len();
+                    }
+                }
+            }
+            assert_eq!(readings, count);
+            let work = RUBY_SPLIT_WORK.with(|c| c.get());
+            assert!(work <= count * 2, "{count}: {work}");
+        }
+    }
+
     #[test]
     fn many_opening_brackets_before_a_carried_word_are_moved_once() {
         let n = 1_000;

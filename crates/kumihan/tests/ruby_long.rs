@@ -361,6 +361,118 @@ fn a_very_narrow_line_still_takes_one_character_at_a_time() {
     }
 }
 
+/// 読みだけの行しか無いページが続いても、位置からページを引ける。
+#[test]
+fn pages_holding_only_a_reading_keep_positions_in_order() {
+    let body = format!(
+        "<p><ruby>字<rt>{}</rt></ruby></p><p>次の段落</p>",
+        "よ".repeat(3_000)
+    );
+    for vertical in [false, true] {
+        let mut engine = Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        let font = engine.load_user_font_file(FONT).unwrap();
+        let mut settings = LayoutSettings::default();
+        settings.font_family = font.families[0].clone();
+        settings.page_width = 500.0;
+        settings.page_height = 500.0;
+        settings.margin = Some(40.0);
+        let mut session = engine.session(open(&body, vertical, "")).unwrap();
+        let pages = session.layout(&settings).unwrap().pages;
+        let paginated = session
+            .paginate(&settings, hayate_kumihan::LayoutControl::new())
+            .unwrap();
+        // 本文の字が無いページがある。
+        let only_reading = pages.iter().filter(|p| {
+            p.items().iter().all(|i| match i {
+                DisplayItem::Glyph(g) => g.role() == GlyphRole::Annotation,
+                _ => true,
+            })
+        });
+        assert!(only_reading.count() > 0, "{vertical}");
+        assert_eq!(paginated.pagination.page_count(), pages.len(), "{vertical}");
+        let end = pages
+            .iter()
+            .map(|p| p.range().end().char_offset)
+            .max()
+            .unwrap();
+        let mut last = 0;
+        let mut offset = hayate_kumihan::CharOffset::new(0);
+        while offset <= end {
+            let position = hayate_kumihan::BookPosition::new(0, offset);
+            let page = position.page_in(&pages).unwrap();
+            assert_eq!(
+                paginated.pagination.page_for_position(position),
+                Some(page),
+                "{vertical} {offset:?}"
+            );
+            assert!(page >= last, "{vertical} {offset:?}: {last} -> {page}");
+            last = page;
+            offset += 1;
+        }
+    }
+}
+
+/// 回り込みの横は狭く、その下は広く分ける。字は回り込みに重ならない。
+#[test]
+fn a_long_ruby_beside_a_float_stays_clear_of_it() {
+    let long = pairs(40, 2, 3);
+    let body = format!(
+        "<div style=\"float:left;width:8em;height:6em\">浮</div><p><ruby>{long}</ruby></p>"
+    );
+    for vertical in [false, true] {
+        let cells = placed(&body, vertical, &format!("回り込み {vertical}"));
+        let base = text_of(&cells, false);
+        assert_eq!(base.replace('浮', ""), "字".repeat(80), "{vertical}");
+        assert_eq!(text_of(&cells, true), "よ".repeat(120), "{vertical}");
+    }
+}
+
+/// 右から左の親文字を分けた各行は、ルビの無い本文と同じ向きに並ぶ。
+#[test]
+fn each_line_of_a_right_to_left_ruby_keeps_the_direction_of_the_text() {
+    let word = "אבגדה".repeat(20);
+    // 行ごとの字を、行の順、左からの順に返す。
+    let lines = |body: &str| {
+        let mut placed: Vec<(usize, i32, i32, char)> = Vec::new();
+        for (number, page) in lay(body, false, "").iter().enumerate() {
+            for item in page.items() {
+                if let DisplayItem::Glyph(g) = item {
+                    if g.role() == GlyphRole::Base {
+                        let c = g.cell();
+                        placed.push((number, c.y as i32, c.x as i32, g.source_char()));
+                    }
+                }
+            }
+        }
+        placed.sort_by_key(|&(page, line, x, _)| (page, line, x));
+        placed
+            .chunk_by(|a, b| (a.0, a.1) == (b.0, b.1))
+            .map(|line| line.iter().map(|p| p.3).collect::<String>())
+            .collect::<Vec<_>>()
+    };
+    let plain = lines(&format!("<p dir=\"rtl\">{word}</p>"));
+    let leftward = !word.starts_with(&plain[0]);
+    let ruby = lines(&format!(
+        "<p dir=\"rtl\"><ruby>{word}<rt>{}</rt></ruby></p>",
+        "よ".repeat(20)
+    ));
+    assert!(ruby.len() > 1, "{ruby:?}");
+    let read: String = ruby
+        .iter()
+        .map(|line| {
+            if leftward {
+                line.chars().rev().collect()
+            } else {
+                line.clone()
+            }
+        })
+        .collect::<String>();
+    assert_eq!(read, word, "{ruby:?}");
+}
+
 #[test]
 fn a_long_right_to_left_ruby_wraps() {
     let word = "אבגדה".repeat(20);
