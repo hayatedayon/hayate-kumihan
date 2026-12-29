@@ -16930,7 +16930,15 @@ impl LinkTracker {
         }
     }
 
+    /// 字ごとに呼ぶので、リンクの無いときは中身を呼ばずに戻る。
+    #[inline]
     fn flush(&mut self, page: &mut Page) {
+        if self.current.is_some() {
+            self.flush_run(page);
+        }
+    }
+
+    fn flush_run(&mut self, page: &mut Page) {
         let Some(LinkRun {
             href,
             color,
