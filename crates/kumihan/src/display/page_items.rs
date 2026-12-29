@@ -79,6 +79,7 @@ impl PageItems {
     }
 
     /// 開いた列。詰めてあれば開く。開く間は字 1 つが `DisplayItem` の 1 つになる。
+    #[inline]
     pub(crate) fn open(&mut self) -> &mut Vec<DisplayItem> {
         if let Self::Packed(closed) = self {
             *self = Self::Open(closed.packed.unpack());
@@ -149,6 +150,7 @@ impl PageItems {
     /// # Panics
     ///
     /// 詰めたページで呼んだとき。
+    #[inline]
     pub(crate) fn opened(&self) -> &[DisplayItem] {
         match self {
             Self::Open(items) => items,

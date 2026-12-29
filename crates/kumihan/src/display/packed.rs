@@ -92,21 +92,17 @@ impl Style {
         }
     }
 
+    /// `g` の書式の鍵が、この書式の鍵と同じか。字ごとに呼ぶので、鍵は作らずに欄を比べる。
+    #[inline]
     fn fits(&self, g: &GlyphPlacement) -> bool {
-        self.key() == StyleKey::of(g)
-    }
-
-    fn key(&self) -> StyleKey {
-        StyleKey {
-            font_id: self.font_id,
-            effects: address(&self.effects),
-            font_size: self.font_size.to_bits(),
-            weight: self.weight,
-            color: self.color,
-            z_index: self.z_index,
-            kind: self.kind as u8,
-            draw: self.draw,
-        }
+        self.font_size.to_bits() == g.font_size.to_bits()
+            && self.font_id == g.font_id
+            && self.color == g.color
+            && self.weight == g.weight
+            && self.z_index == g.z_index
+            && self.draw == g.draw & !CONTINUES_CLUSTER
+            && self.kind as u8 == g.kind as u8
+            && address(&self.effects) == address(&g.effects)
     }
 
     /// `GlyphRun` の切れ目にしないか。見る欄は `view::same_style` と同じ。
@@ -225,10 +221,10 @@ struct Packer {
     styles: HashMap<StyleKey, u32, foldhash::fast::RandomState>,
     /// 鍵の 2 つ目は `effects` の中身のハッシュ。違う中身がぶつかった分だけ列に並ぶ。
     rect_styles: HashMap<(RectKey, u64), Vec<u32>, foldhash::fast::RandomState>,
-    /// 今の区切りの字の番号。`char_delta` は区切りを閉じる時に書く。
-    open: Vec<u32>,
-    min: u32,
+    /// 今の区切りの字の番号の最大。最小は区切りの `char_base`。
     max: u32,
+    /// 前の字の大きさの番号。
+    extent: usize,
 }
 
 impl Packed {
@@ -262,7 +258,6 @@ impl Packed {
                 DisplayItem::Image(image) => out.images.push((at, image)),
             }
         }
-        out.close(&mut packer);
         out.segments.shrink_to_fit();
         out.styles.shrink_to_fit();
         out.extents.shrink_to_fit();
@@ -285,52 +280,43 @@ impl Packed {
         let pair = match self.join(packer, g, cross, cross_size) {
             Some(pair) => pair,
             None => {
-                self.close(packer);
                 let style = self.style(packer, g);
                 self.segments.push(Segment {
                     first: number,
-                    char_base: 0,
+                    char_base: g.char_offset,
                     cross: [cross, 0.0],
                     cross_size: [cross_size, 0.0],
                     style: [style, 0],
                     long_len: 0,
                     flags: if vertical { VERTICAL } else { 0 },
                 });
-                packer.min = g.char_offset;
                 packer.max = g.char_offset;
                 0
             }
         };
+        let segment = self.segments.len() - 1;
+        let segment = &mut self.segments[segment];
         if len == LONG_LEN {
-            if let Some(segment) = self.segments.last_mut() {
-                segment.long_len = g.char_len;
-            }
+            segment.long_len = g.char_len;
         }
-        packer.min = packer.min.min(g.char_offset);
+        // 字の番号が戻った時（移して置いた行など）だけ、区切りの前の字の差を書き直す。
+        if g.char_offset < segment.char_base {
+            let back = (segment.char_base - g.char_offset) as u16;
+            for glyph in &mut self.glyphs[segment.first as usize..] {
+                glyph.char_delta += back;
+            }
+            segment.char_base = g.char_offset;
+        }
+        let char_delta = (g.char_offset - segment.char_base) as u16;
         packer.max = packer.max.max(g.char_offset);
-        packer.open.push(g.char_offset);
-        let extent_index = match self
-            .extents
-            .iter()
-            .position(|e| e.to_bits() == extent.to_bits())
-        {
-            Some(i) => i,
-            None if self.extents.len() < EXTENT_ELSEWHERE => {
-                self.extents.push(extent);
-                self.extents.len() - 1
-            }
-            None => {
-                self.extent_more.push((number, extent));
-                EXTENT_ELSEWHERE
-            }
-        };
+        let extent_index = self.extent_index(packer, number, extent);
         if g.offset != [0, 0] {
             self.offsets.push((number, g.offset));
         }
         self.glyphs.push(Glyph12 {
             main,
             glyph_id: g.glyph_id,
-            char_delta: 0,
+            char_delta,
             packed: u32::from(g.ch)
                 | u32::from(len) << LEN_SHIFT
                 | u32::from(g.draw & CONTINUES_CLUSTER != 0) << CONTINUES_SHIFT
@@ -339,7 +325,29 @@ impl Packed {
         });
     }
 
+    /// 字 `number` の行の向きの大きさ `extent` の番号。表に入らなければ `extent_more` に置く。
+    #[inline]
+    fn extent_index(&mut self, packer: &mut Packer, number: u32, extent: f32) -> usize {
+        let same = |e: &f32| e.to_bits() == extent.to_bits();
+        if self.extents.get(packer.extent).is_some_and(same) {
+            return packer.extent;
+        }
+        match self.extents.iter().position(same) {
+            Some(i) => packer.extent = i,
+            None if self.extents.len() < EXTENT_ELSEWHERE => {
+                packer.extent = self.extents.len();
+                self.extents.push(extent);
+            }
+            None => {
+                self.extent_more.push((number, extent));
+                return EXTENT_ELSEWHERE;
+            }
+        }
+        packer.extent
+    }
+
     /// `g` を今の区切りに足せれば、使う組の番号。2 組目が空いていれば入れる。
+    #[inline]
     fn join(
         &mut self,
         packer: &mut Packer,
@@ -347,12 +355,13 @@ impl Packed {
         cross: f32,
         cross_size: f32,
     ) -> Option<u8> {
-        let segment = *self.segments.last()?;
-        let len = g.char_len.min(LONG_LEN);
-        if len == LONG_LEN && segment.long_len != 0 && segment.long_len != g.char_len {
+        let segment = self.segments.last()?;
+        if g.char_len >= LONG_LEN && segment.long_len != 0 && segment.long_len != g.char_len {
             return None;
         }
-        if packer.max.max(g.char_offset) - packer.min.min(g.char_offset) > u32::from(u16::MAX) {
+        if packer.max.max(g.char_offset) - segment.char_base.min(g.char_offset)
+            > u32::from(u16::MAX)
+        {
             return None;
         }
         let same = |pair: usize| {
@@ -366,9 +375,9 @@ impl Packed {
         if segment.flags & SECOND_PAIR != 0 {
             return same(1).then_some(1);
         }
+        let first = segment.style[0] as usize;
         let style = self.style(packer, g);
-        let same_run =
-            self.styles[segment.style[0] as usize].same_run(&self.styles[style as usize]);
+        let same_run = self.styles[first].same_run(&self.styles[style as usize]);
         let segment = self.segments.last_mut()?;
         segment.cross[1] = cross;
         segment.cross_size[1] = cross_size;
@@ -382,18 +391,6 @@ impl Packed {
             self.styles.push(Style::of(g));
             (self.styles.len() - 1) as u32
         })
-    }
-
-    /// 今の区切りの `char_base` と、字の `char_delta` を書く。
-    fn close(&mut self, packer: &mut Packer) {
-        let Some(segment) = self.segments.last_mut() else {
-            return;
-        };
-        segment.char_base = packer.min;
-        let first = segment.first as usize;
-        for (glyph, offset) in self.glyphs[first..].iter_mut().zip(packer.open.drain(..)) {
-            glyph.char_delta = (offset - packer.min) as u16;
-        }
     }
 
     fn push_rect_item(&mut self, packer: &mut Packer, item: u32, r: RectPlacement) {
