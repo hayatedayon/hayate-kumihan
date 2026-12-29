@@ -12756,6 +12756,27 @@ mod tests {
         e
     }
 
+    /// 紙の版面の UA の指定は、同じ詳細度の既定の UA の指定より後に当たる。
+    #[test]
+    fn the_paper_sheet_wins_over_the_default_one() {
+        let sheet = StyleSheet::parse_paper("");
+        let ctx = ctx();
+        for (tag, scale, margin) in [
+            ("h1", 2.0, 0.67),
+            ("h2", 1.5, 0.83),
+            ("h3", 1.17, 1.0),
+            ("h4", 1.0, 1.33),
+            ("h5", 0.83, 1.67),
+            ("h6", 0.67, 2.33),
+        ] {
+            let style = sheet.resolve_path(&[elem(tag, None)], &ctx);
+            let size = ctx.root_font_size * scale;
+            assert!((style.font_size - size).abs() < 0.01, "{tag}");
+            let top = style.margin_top;
+            assert!((top - size * margin).abs() < 0.01, "{tag}: {top}");
+        }
+    }
+
     fn ctx() -> ResolveContext<'static> {
         ResolveContext {
             root_font_size: 40.0,
