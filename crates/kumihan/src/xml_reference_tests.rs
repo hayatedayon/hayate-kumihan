@@ -171,3 +171,22 @@ fn an_fb2_body_stops_expanding_at_the_budget() {
     let book = open_bytes(fb2.as_bytes(), Format::Fb2).unwrap();
     assert!(book.chapters[0].xhtml.len() < 40 * 1024 * 1024);
 }
+
+#[cfg(feature = "epub")]
+#[test]
+fn a_reference_in_the_toc_attribute_of_the_spine_is_read_like_the_id() {
+    // 種類では目次と分からない項目を、`toc` の id だけで引く。
+    let opf = "<package version=\"3.0\"><metadata/><manifest>\
+        <item id=\"c\" href=\"c.xhtml\" media-type=\"application/xhtml+xml\"/>\
+        <item id=\"a&amp;b\" href=\"t.ncx\" media-type=\"text/xml\"/></manifest>\
+        <spine toc=\"a&amp;b\"><itemref idref=\"c\"/></spine></package>";
+    let ncx = "<ncx><navMap><navPoint><navLabel><text>one</text></navLabel>\
+        <content src=\"c.xhtml\"/></navPoint></navMap></ncx>";
+    let book = open_bytes(&epub(opf, &[("t.ncx", ncx)]), Format::Epub).unwrap();
+    let labels: Vec<_> = book
+        .toc()
+        .iter()
+        .map(|entry| entry.label.as_str())
+        .collect();
+    assert_eq!(labels, ["one"]);
+}

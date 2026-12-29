@@ -834,7 +834,7 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                             }
                             _ => {}
                         }
-                        spine_toc = attr(&e, "toc");
+                        spine_toc = attr(&e, "toc").map(|id| xml.decoded_whole(id));
                     }
                     "meta" => {
                         let [name, content, property, refines] =

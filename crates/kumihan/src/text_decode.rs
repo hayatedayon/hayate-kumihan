@@ -27,8 +27,8 @@ pub fn decode_text_bytes(bytes: &[u8]) -> String {
 ///
 /// UTF-8 として正しく ASCII でない字がある文書は、宣言が別の符号を言っても UTF-8 と読む。
 /// ただし宣言が 2 バイトの東アジアの符号で、ASCII でない字が全部 UTF-8 の 2 バイトの形なら、
-/// 宣言の符号で読む。そのため、欧文のアクセント付きの字だけを持つ UTF-8 の文書が、東アジアの符号を
-/// 宣言していると取り違える。
+/// 宣言の符号で読む。そのため、ASCII でない字が 2 バイトの形になる字（欧文のアクセント付き、キリル、
+/// ギリシャなど）だけの UTF-8 の文書は、東アジアの符号を宣言していると取り違える。
 pub(crate) fn decode_xml_bytes(mut bytes: Vec<u8>) -> Option<String> {
     let utf16 = match bytes.get(..4) {
         _ if bytes.starts_with(&[0xFF, 0xFE]) => Some(encoding_rs::UTF_16LE),
