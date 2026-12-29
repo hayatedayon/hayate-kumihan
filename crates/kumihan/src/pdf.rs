@@ -3195,7 +3195,7 @@ pub(crate) fn lock(bytes: &[u8], password: Option<&str>) -> Option<Lock> {
         return told;
     }
     // Without a password a locked file is loaded no further than this needs.
-    prescan::check(bytes).ok()?;
+    prescan::check(bytes, password).ok()?;
     lock_checked(bytes, password)
 }
 
@@ -3280,7 +3280,7 @@ fn parse_pdf_book_unguarded(
     // given, so permissions-only (empty user password) encryption opens
     // whatever is given. The empty one is given explicitly, as a load without
     // any reports a file that needs a password as a document without pages.
-    prescan::check(bytes)?;
+    prescan::check(bytes, password)?;
     let mut options = lopdf::LoadOptions::with_password(password.unwrap_or(""));
     // 後でページや画像のストリームを解くときの上限は、呼ぶ所ごとに別に渡す。
     options.max_decompressed_size = Some(prescan::MAX_OBJECT_STREAM);
@@ -4247,6 +4247,11 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn encrypted_pdf(user_password: &[u8]) -> Vec<u8> {
+        encrypted_with(user_password, &[])
+    }
+
+    /// [`encrypted_pdf`] に、`streams` を中身にする束を足した物。番号の表は先頭の 4 バイト。
+    pub(crate) fn encrypted_with(user_password: &[u8], streams: &[Vec<u8>]) -> Vec<u8> {
         const PADDING: [u8; 32] = [
             0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA,
             0x01, 0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE,
@@ -4302,7 +4307,7 @@ pub(crate) mod tests {
         let mut content_obj = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
         content_obj.extend_from_slice(&content);
         content_obj.extend_from_slice(b"\nendstream");
-        let objects: Vec<Vec<u8>> = vec![
+        let mut objects: Vec<Vec<u8>> = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>".to_vec(),
@@ -4317,6 +4322,21 @@ pub(crate) mod tests {
             format!("<< /Title <{}> >>", hex(&crypt(7, b"Empty Password PDF")))
                 .into_bytes(),
         ];
+        for (number, content) in (8..).zip(streams) {
+            use std::io::Write as _;
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+            encoder.write_all(content).unwrap();
+            let data = crypt(number, &encoder.finish().unwrap());
+            let mut object = format!(
+                "<< /N 1 /First 4 /Filter /FlateDecode /Length {} >>\nstream\n",
+                data.len()
+            )
+            .into_bytes();
+            object.extend_from_slice(&data);
+            object.extend_from_slice(b"\nendstream");
+            objects.push(object);
+        }
         assemble(
             &objects,
             &format!(
