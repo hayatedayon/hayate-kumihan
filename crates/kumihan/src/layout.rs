@@ -12894,7 +12894,12 @@ impl<'a> LineBreaker<'a> {
             }
             // 行より長い式は、分けられる所で分け、残りは行に収まる大きさに縮める。
             // 下限より小さくなる式は、本文の字に置き換える。
-            let mut room = self.formula_room(&line, max_len);
+            // 使うのは式を置くときだけなので、ほかの項目では求めない。
+            let mut room = if matches!(item, Item::Math { .. }) {
+                self.formula_room(&line, max_len)
+            } else {
+                0.0
+            };
             // 回り込みで狭い行に、広い行なら丸ごと入る式は、割らずに次の行へ送る。
             if self.moves_past_float(item, &line, max_len) {
                 trim_trailing_spaces(&mut line);
@@ -13132,7 +13137,8 @@ impl<'a> LineBreaker<'a> {
                     continue;
                 }
             }
-            if !self.nowrap {
+            // 割注のほかは分けないので、項目ごとに呼ばない。
+            if !self.nowrap && matches!(item, Item::Warichu { .. }) {
                 let at_start = line
                     .iter()
                     .all(|i| matches!(i, Item::Indent(_) | Item::Space(..)));
