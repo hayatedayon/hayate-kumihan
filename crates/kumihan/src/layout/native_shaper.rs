@@ -242,6 +242,7 @@ pub(super) struct NativeShaper {
     blowups: HashMap<ID, u8>,
     /// 整形して、全部の字が無いと確かめた組（`Blank`）。多くて `BLANK_LIMIT` 個。
     blanks: HashSet<Blank>,
+    recent_blanks: RecentBlanks,
     /// `blanks` に出てくる機能の並びと、その番号。多くて `BLANK_LIMIT` 個。
     feature_lists: HashMap<Vec<([u8; 4], u32)>, usize>,
     /// 飛ばすかを調べた手数（テスト用）。
@@ -261,7 +262,7 @@ pub(super) struct NativeShaper {
 ///
 /// 面がどの字も持たないときの整形は、番号 0 の字形の並びを入力にするので、面・太さ・文字種・字数・
 /// 機能が同じなら結果の形も同じになる。同じ条件の次の語は、整形せずに次の面へ回せる。
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Blank {
     id: ID,
     weight: u16,
@@ -269,6 +270,15 @@ struct Blank {
     chars: usize,
     /// 機能の並びの番号（`NativeShaper::feature_lists`）。
     features: usize,
+}
+
+/// 直前に `blanks` を引いた結果。同じ組の語が続くので、語ごとに表を引き直さない。表に足したら空にする。
+#[derive(Default)]
+struct RecentBlanks {
+    /// 機能の並びと、その番号（`feature_lists` に無ければ `None`）。
+    features: Option<(FeatureList, Option<usize>)>,
+    /// 組と、`blanks` にあったか。字数と文字種で置き場を分ける。
+    answers: [Option<(Blank, bool)>; 4 * BLANK_MAX_CHARS],
 }
 
 /// 整形を飛ばせるかを調べる語の字数の上限。
@@ -393,6 +403,7 @@ impl NativeShaper {
             limit_hit: false,
             blowups: HashMap::new(),
             blanks: HashSet::new(),
+            recent_blanks: RecentBlanks::default(),
             feature_lists: HashMap::new(),
             #[cfg(test)]
             work: BlankWork::default(),
@@ -438,22 +449,47 @@ impl NativeShaper {
     }
 
     /// `run` を `face` で整形しなくても、字が無いと分かるか。
-    fn is_blank(&self, face: &Face, run: &str, plain: (Script, usize), spec: &Spec<'_>) -> bool {
-        let (script, chars) = plain;
-        !self.is_stopped(face.id)
-            && self
-                .feature_lists
-                .get(spec.features)
-                .is_some_and(|&features| {
-                    self.blanks.contains(&Blank {
-                        id: face.id,
-                        weight: spec.weight.0,
-                        script,
-                        chars,
-                        features,
-                    })
-                })
-            && self.lacks(face, run)
+    fn is_blank(
+        &mut self,
+        face: &Face,
+        run: &str,
+        plain: (Script, usize),
+        spec: &Spec<'_>,
+    ) -> bool {
+        !self.is_stopped(face.id) && self.known_blank(face.id, plain, spec) && self.lacks(face, run)
+    }
+
+    /// この面と語の条件の組が `blanks` にあるか。
+    fn known_blank(&mut self, id: ID, (script, chars): (Script, usize), spec: &Spec<'_>) -> bool {
+        let recent = &mut self.recent_blanks;
+        let features = match &recent.features {
+            Some((features, number)) if features[..] == *spec.features => *number,
+            _ => {
+                let number = self.feature_lists.get(spec.features).copied();
+                recent.features = Some((spec.features.into(), number));
+                number
+            }
+        };
+        let Some(features) = features else {
+            return false;
+        };
+        let key = Blank {
+            id,
+            weight: spec.weight.0,
+            script,
+            chars,
+            features,
+        };
+        let slot = (chars.saturating_sub(1) + BLANK_MAX_CHARS * (script as usize % 4))
+            % recent.answers.len();
+        match recent.answers[slot] {
+            Some((last, found)) if last == key => found,
+            _ => {
+                let found = self.blanks.contains(&key);
+                recent.answers[slot] = Some((key, found));
+                found
+            }
+        }
     }
 
     fn lacks(&self, face: &Face, run: &str) -> bool {
@@ -486,6 +522,7 @@ impl NativeShaper {
                     number
                 }
             };
+            self.recent_blanks = RecentBlanks::default();
             self.blanks.insert(Blank {
                 id: face.id,
                 weight: spec.weight.0,
@@ -2516,6 +2553,23 @@ mod tests {
         shaper.shape_line(&mut fs, &text, &spec_for(&family), &ShapeLevels::Detect);
         assert_eq!(shaper.blanks.len(), 1);
         assert_eq!(shaper.work.cmap.get(), text.chars().count());
+    }
+
+    /// 無いと答えた後で覚えた組も、次に引くと在ると答える。
+    #[test]
+    fn a_face_learned_after_a_miss_is_found() {
+        let (mut fs, family) = fonts_with_a_face_without_japanese();
+        let spec = spec_for(&family);
+        let mut shaper = super::NativeShaper::new(usize::MAX);
+        // 2 語目は、機能の並びを覚えた後で、文字種の違う組を覚える。
+        for (count, text) in [(1, "あ"), (2, "ア")] {
+            shaper.shape_line(&mut fs, text, &spec, &ShapeLevels::Detect);
+            let learned: Vec<super::Blank> = shaper.blanks.iter().copied().collect();
+            assert_eq!(learned.len(), count);
+            for key in learned {
+                assert!(shaper.known_blank(key.id, (key.script, key.chars), &spec));
+            }
+        }
     }
 
     /// 要素ごとに機能の指定が違う本でも、覚える組と機能の並びは上限までで、本の大きさで増えない。
