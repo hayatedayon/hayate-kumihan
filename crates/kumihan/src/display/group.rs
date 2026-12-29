@@ -22,7 +22,7 @@ const MAX_GROUPS: usize = 1024;
 pub struct GroupEffects {
     /// From 0 to 1; 1 leaves the layer as it is.
     pub opacity: f32,
-    /// `filter` functions, applied in order.
+    /// `filter` functions, applied in order. Their lengths are in page units.
     pub filter: Vec<FilterFn>,
     /// `clip-path`, resolved against [`Layer::frame`]. An `overflow` clip is
     /// given here too.
@@ -31,6 +31,11 @@ pub struct GroupEffects {
     pub mask: Option<Gradient>,
     /// `mask-image`, stretched over [`Layer::frame`].
     pub mask_image: Option<ImageHandle>,
+    /// `mask-mode: luminance`: the masks hide by their brightness as well as
+    /// by their alpha. `false` hides by alpha alone, as
+    /// [`DisplayEffects::mask_luminance`](crate::DisplayEffects::mask_luminance)
+    /// does for an item.
+    pub mask_luminance: bool,
     /// `mix-blend-mode`, when not `normal`. The layer is mixed with what the
     /// layer around it (or the page) already holds at each place; where that
     /// is nothing, the colors stay as they are.
@@ -48,6 +53,7 @@ impl Default for GroupEffects {
             clip: None,
             mask: None,
             mask_image: None,
+            mask_luminance: false,
             blend_mode: None,
             isolate: false,
         }
@@ -77,6 +83,9 @@ impl GroupEffects {
 /// An item's own [effects](Item::effects) apply when that item is drawn into
 /// the layer; the effects of the layer apply once to the result. Neither is
 /// repeated in the other.
+///
+/// A renderer may bound how deep it makes layers, and draw a deeper one
+/// without its effects.
 ///
 /// A renderer that takes no notice of [`Item::PushLayer`] draws the items
 /// without the effects of the group.
@@ -199,15 +208,15 @@ pub(super) fn renumber(groups: &mut Groups, kept: &[u32]) {
     }
 }
 
-/// 番号 `at` に項目を 1 つ差し込む前に呼ぶ。まとまりの途中に差し込む項目はそのまとまりに入り、
-/// 始まりの所に差し込む項目は外に置く。
+/// 番号 `at` に項目を 1 つ差し込む前に呼ぶ。差し込む項目は、今 `at` にある項目を含むまとまりに
+/// 入る（その項目のすぐ下に敷く矩形が、同じ効果を受けるように）。末尾に差し込む項目は外に置く。
 pub(super) fn inserted(groups: &mut Groups, at: usize) {
     let Some(table) = groups else {
         return;
     };
     let at = u32::try_from(at).unwrap_or(u32::MAX);
     for group in table.iter_mut() {
-        if group.items.start >= at {
+        if group.items.start > at {
             group.items = group.items.start + 1..group.items.end + 1;
         } else if group.items.end > at {
             group.items.end += 1;
@@ -389,5 +398,28 @@ fn grown(rect: Rect, by: f32) -> Rect {
         )
     } else {
         rect
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_item_put_under_another_joins_its_groups() {
+        let mut groups = None;
+        let frame = Rect::new(0.0, 0.0, 1.0, 1.0);
+        for range in [1..3, 1..2, 0..1] {
+            add(&mut groups, 4, range, frame, None, GroupEffects::default()).unwrap();
+        }
+        inserted(&mut groups, 1);
+        let ranges: Vec<_> = groups
+            .iter()
+            .flat_map(|t| t.iter())
+            .map(|g| g.items.clone())
+            .collect();
+        assert!(ranges.contains(&(1..4)), "{ranges:?}");
+        assert!(ranges.contains(&(1..3)), "{ranges:?}");
+        assert!(ranges.contains(&(0..1)), "{ranges:?}");
     }
 }

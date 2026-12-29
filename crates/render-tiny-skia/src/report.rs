@@ -129,6 +129,9 @@ impl RenderOptions {
     /// [`MAX_EFFECT_BUDGET`](Self::MAX_EFFECT_BUDGET) is taken as that, and
     /// `0` drops every effect.
     ///
+    /// The budget also bounds the memory of the layers of groups of items: a
+    /// page's take some 4 to 16 bytes for each pixel of it.
+    ///
     /// The unit is layer pixels times passes, as
     /// [the renderer counts them](crate::Renderer#limits-on-effects). An item
     /// that would go past the budget is drawn without its effects and counted
@@ -432,7 +435,8 @@ impl RenderReport {
     /// The items and layers drawn without some of their effects, because a
     /// limit on effects was reached (see [`Renderer`](crate::Renderer)). A
     /// layer that is not made keeps its opacity, item by item, and its
-    /// clip when that is a plain rectangle.
+    /// clip: a plain rectangle as it is, another shape or a mask as the
+    /// rectangle around it.
     pub fn effects_dropped(&self) -> usize {
         self.effects_dropped
     }

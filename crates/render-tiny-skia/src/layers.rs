@@ -5,11 +5,12 @@
 //! a window drops the same effects as the whole page.
 
 use super::{
-    blur_reach, box_blur, filter_blur_radius, layer_pixels, over_straight, polygon_coverage,
-    put_over, sample, scale_effects, stopped, Area, Piece, Renderer, Step, MAX_LAYER_PIXELS,
+    blur_reach, box_blur, filter_blur_radius, layer_pixels, mask_share, over_straight,
+    polygon_coverage, premultiplied_mask_share, put_over, rounded_coverage, sample, scale_effects,
+    stopped, Area, FaceReach, Piece, Renderer, Step, MAX_LAYER_PIXELS,
 };
 use hayate_kumihan::{
-    ClipPath, DisplayEffects, ErrorKind, FilterFn, Fonts, Item, Layer, Rect, Transform,
+    ClipPath, DisplayEffects, ErrorKind, FilterFn, Fonts, Layer, Rect, Transform,
 };
 use std::iter::Peekable;
 
@@ -285,6 +286,11 @@ impl Renderer {
             }
             let (clip, alpha) = (around.clip, around.alpha);
             around.alpha *= effects.opacity.clamp(0.0, 1.0);
+            for filter in &effects.filter {
+                if let FilterFn::Opacity(share) = filter {
+                    around.alpha *= share.clamp(0.0, 1.0);
+                }
+            }
             // A rectangle is cut as it is; other shapes and masks are cut to
             // the rectangle around them.
             let bounds = match square {
@@ -330,15 +336,17 @@ impl Renderer {
             if !shown.is_empty() {
                 self.report.effects_dropped += 1;
             }
+            // The layers inside are counted under this one, as on the page.
+            let (depth, live) = (around.depth, around.live);
+            around.depth += 1;
+            around.live = around.live.saturating_add(area.pixels());
             self.draw_pieces(fonts, pixmap, pieces, scale, origin, nothing, around);
+            (around.depth, around.live) = (depth, live);
             return;
         };
-        // A polygon's smoothed edges and a mask image are laid from the
-        // corner of what they are applied to, so those keep the whole pixmap.
-        let cut = !matches!(
-            effects.clip,
-            Some(ClipPath::Polygon(_) | ClipPath::EvenOddPolygon(_))
-        ) && effects.mask_image.is_none();
+        // A mask image is laid from the corner of what it is applied to, so it
+        // keeps the whole pixmap.
+        let cut = effects.mask_image.is_none();
         let mut read = size;
         if let (Some(w), true) = (wanted, cut) {
             read.x0 = read.x0.max(w.x0.saturating_sub(plan.reach.0));
@@ -378,6 +386,7 @@ impl Renderer {
             pixmap,
             scale,
             (size.x0 + read.x0, size.y0 + read.y0),
+            area,
             origin,
             drawn,
             around,
@@ -395,6 +404,7 @@ impl Renderer {
         pixmap: &mut tiny_skia::PixmapMut<'_>,
         scale: f32,
         at: (i64, i64),
+        area: Area,
         origin: (i64, i64),
         drawn: Option<Area>,
         around: &Around,
@@ -466,7 +476,7 @@ impl Renderer {
         if stopped(self.images.cancel.as_ref()) {
             return;
         }
-        self.cut_layer(&mut pixels, (w, h), layer, scale, at);
+        self.cut_layer(&mut pixels, (w, h), layer, scale, at, area);
         if stopped(self.images.cancel.as_ref()) {
             return;
         }
@@ -523,6 +533,7 @@ impl Renderer {
         layer: &Layer<'_>,
         scale: f32,
         at: (i64, i64),
+        area: Area,
     ) {
         let effects = layer.effects();
         if effects.clip.is_none() && effects.mask.is_none() && effects.mask_image.is_none() {
@@ -564,11 +575,34 @@ impl Renderer {
             unscaled.clip = Some(clip.clone());
             scale_effects(&unscaled, scale).clip
         });
-        // A polygon has its edges smoothed, when the pixels line up with it.
+        // Polygons and round corners have their edges smoothed, as on an item;
+        // through a transform, so is a rectangle.
+        let forward =
+            layer
+                .transform()
+                .filter(|_| inverse.is_some())
+                .map(|Transform([a, b, c, d, e, f])| {
+                    tiny_skia::Transform::from_row(
+                        a,
+                        b,
+                        c,
+                        d,
+                        e * scale - area.x0 as f32,
+                        f * scale - area.y0 as f32,
+                    )
+                });
+        // The shape is made over the whole layer, whatever part is worked on,
+        // so that every window has the same edges. It is built in the pixels
+        // of the layer, or on the page when the transform takes it there.
+        let corner = match forward {
+            Some(_) => (0.0, 0.0),
+            None => (area.x0 as f32, area.y0 as f32),
+        };
+        let whole = ((area.x1 - area.x0) as usize, (area.y1 - area.y0) as usize);
+        let turned = forward.is_some();
+        let forward = forward.unwrap_or_else(tiny_skia::Transform::identity);
         let coverage = match &clip {
-            Some(clip @ (ClipPath::Polygon(points) | ClipPath::EvenOddPolygon(points)))
-                if inverse.is_none() =>
-            {
+            Some(clip @ (ClipPath::Polygon(points) | ClipPath::EvenOddPolygon(points))) => {
                 polygon_coverage(
                     points,
                     match clip {
@@ -576,8 +610,29 @@ impl Renderer {
                         _ => tiny_skia::FillRule::Winding,
                     },
                     (bx, by, bw, bh),
-                    (at.0 as f32, at.1 as f32),
-                    (w, h),
+                    corner,
+                    forward,
+                    whole,
+                )
+            }
+            Some(ClipPath::Inset {
+                top,
+                right,
+                bottom,
+                left,
+                radius,
+            }) if *radius > 0.0 || turned => {
+                let (l, t) = (left.resolve(bw), top.resolve(bh));
+                rounded_coverage(
+                    (
+                        bx + l - corner.0,
+                        by + t - corner.1,
+                        bw - l - right.resolve(bw),
+                        bh - t - bottom.resolve(bh),
+                    ),
+                    radius.max(0.0),
+                    forward,
+                    whole,
                 )
             }
             _ => None,
@@ -616,6 +671,7 @@ impl Renderer {
                     .image_failed(source.id(), source.href(), ErrorKind::InvalidInput);
             }
         }
+        let luminance = effects.mask_luminance;
         for y in 0..h {
             if y % BAND == 0 && stopped(self.images.cancel.as_ref()) {
                 return;
@@ -629,16 +685,16 @@ impl Renderer {
                 let mut alpha = u32::from(pixels[index][3]);
                 match (&coverage, &clip) {
                     (Some(coverage), _) => {
-                        alpha = alpha * u32::from(coverage.data()[index]) / 255;
+                        let cx = (at.0 - area.x0) as usize + x;
+                        let cy = (at.1 - area.y0) as usize + y;
+                        alpha = alpha * u32::from(coverage.data()[cy * whole.0 + cx]) / 255;
                     }
                     (None, Some(clip)) if !clip.contains(bx, by, bw, bh, px, py) => alpha = 0,
                     _ => {}
                 }
                 if let Some(mask) = &effects.mask {
                     let m = mask.sample((px - bx) / bw.max(1.0), (py - by) / bh.max(1.0));
-                    let lum =
-                        (u32::from(m.r) * 299 + u32::from(m.g) * 587 + u32::from(m.b) * 114) / 1000;
-                    alpha = alpha * (lum * u32::from(m.a) / 255) / 255;
+                    alpha = alpha * mask_share(luminance, [m.r, m.g, m.b, m.a]) / 255;
                 }
                 if let Some((mask, (left, top))) = &stretched {
                     // 箱の外の画素は、箱の端の値を使う。
@@ -650,9 +706,7 @@ impl Renderer {
                     let my = inside(py - by, *top, mask.height());
                     let i = (my * mask.width() as usize + mx) * 4;
                     if let Some(&[r, g, b, a]) = mask.data().get(i..i + 4) {
-                        let lum =
-                            (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000;
-                        alpha = alpha * (lum * u32::from(a) / 255) / 255;
+                        alpha = alpha * premultiplied_mask_share(luminance, [r, g, b, a]) / 255;
                     }
                 }
                 pixels[index][3] = alpha as u8;
@@ -721,11 +775,28 @@ impl Renderer {
 }
 
 /// The part of the page a piece can change, in device pixels.
-pub(super) fn reach_of(piece: &Piece<'_>, scale: f32, page: (u32, u32)) -> Area {
+pub(super) fn reach_of(
+    piece: &Piece<'_>,
+    face: Option<FaceReach>,
+    scale: f32,
+    page: (u32, u32),
+) -> Area {
     let rect = match piece {
-        Piece::Glyph(glyph, _) => glyph.paint_bounds(),
+        Piece::Glyph(glyph, _) => {
+            // The paint bounds take an em past the cell; a face may go further.
+            let past = face.map_or(0.0, |face| {
+                (face.past_cell(glyph) - glyph.font_size()).max(0.0)
+            });
+            let r = glyph.paint_bounds();
+            Rect::new(
+                r.x - past,
+                r.y - past,
+                r.width + 2.0 * past,
+                r.height + 2.0 * past,
+            )
+        }
         Piece::Rect(rect) => rect.paint_bounds(),
-        Piece::Image(image) => Item::Image(image).paint_bounds(),
+        Piece::Image(image) => image.paint_bounds(),
     };
     device(rect, scale, page)
 }

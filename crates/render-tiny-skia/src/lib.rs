@@ -253,9 +253,10 @@ fn catch_render<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 ///   32 Mpx, and a page gets at most 1024 of them. A layer adds its pixels x
 ///   (1 + the number of `drop-shadow()` and `blur()` filters) to the total.
 ///   One that would go past a bound is not made: its items are drawn straight
-///   on the page with its opacity and, when it is a plain rectangle, its clip,
-///   and without its filters, masks and blending. A clip that is a plain
-///   rectangle needs no layer.
+///   on the page with its opacity (that of `opacity()` filters too), cut to
+///   its clip when that is a plain rectangle and to the rectangle around its
+///   clip or masks otherwise, and without its other filters, the masks
+///   themselves and blending. A clip that is a plain rectangle needs no layer.
 ///
 /// A page drawn in tiles therefore costs up to the number of tiles times the
 /// budget: a window works out only what it shows and what that reads, but an
@@ -1272,6 +1273,7 @@ fn polygon_coverage(
     rule: tiny_skia::FillRule,
     (bx, by, bw, bh): (f32, f32, f32, f32),
     origin: (f32, f32),
+    transform: tiny_skia::Transform,
     (cw, ch): (usize, usize),
 ) -> Option<tiny_skia::Mask> {
     if points.len() < 3 {
@@ -1288,12 +1290,7 @@ fn polygon_coverage(
     }
     path.close();
     let mut mask = tiny_skia::Mask::new(u32::try_from(cw).ok()?, u32::try_from(ch).ok()?)?;
-    mask.fill_path(
-        &path.finish()?,
-        rule,
-        true,
-        tiny_skia::Transform::identity(),
-    );
+    mask.fill_path(&path.finish()?, rule, true, transform);
     Some(mask)
 }
 
@@ -1302,6 +1299,7 @@ fn polygon_coverage(
 fn rounded_coverage(
     (x, y, w, h): (f32, f32, f32, f32),
     radius: f32,
+    transform: tiny_skia::Transform,
     (cw, ch): (usize, usize),
 ) -> Option<tiny_skia::Mask> {
     if !(w > 0.0 && h > 0.0) {
@@ -1309,13 +1307,33 @@ fn rounded_coverage(
     }
     let path = rounded_rect_path(x, y, w, h, [radius; 4])?;
     let mut mask = tiny_skia::Mask::new(u32::try_from(cw).ok()?, u32::try_from(ch).ok()?)?;
-    mask.fill_path(
-        &path,
-        tiny_skia::FillRule::Winding,
-        true,
-        tiny_skia::Transform::identity(),
-    );
+    mask.fill_path(&path, tiny_skia::FillRule::Winding, true, transform);
     Some(mask)
+}
+
+/// How much of 255 a mask pixel leaves: its alpha, and with
+/// `mask-mode: luminance` its brightness times its alpha. `rgb` is not
+/// multiplied by the alpha.
+fn mask_share(luminance: bool, [r, g, b, a]: [u8; 4]) -> u32 {
+    if luminance {
+        brightness([r, g, b]) * u32::from(a) / 255
+    } else {
+        u32::from(a)
+    }
+}
+
+/// [`mask_share`] for a pixel of a stretched mask image, whose colors are
+/// multiplied by the alpha already.
+fn premultiplied_mask_share(luminance: bool, [r, g, b, a]: [u8; 4]) -> u32 {
+    if luminance {
+        brightness([r, g, b])
+    } else {
+        u32::from(a)
+    }
+}
+
+fn brightness([r, g, b]: [u8; 3]) -> u32 {
+    (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000
 }
 
 type ItemEffects = (
@@ -1416,23 +1434,20 @@ fn assert_within_reach(fonts: Option<&Fonts>, piece: &Piece<'_>, scale: f32, ima
 }
 
 impl Renderer {
-    /// Whether `piece` is a glyph so far from the wanted part of the sheet that
-    /// its image need not be looked up. The piece is placed already.
+    /// The reach of the face of a glyph.
+    fn face_of(&mut self, fonts: Option<&Fonts>, piece: &Piece<'_>) -> Option<FaceReach> {
+        match (piece, fonts) {
+            (Piece::Glyph(g, _), Some(fonts)) => self.face_reach(fonts, g.font()),
+            _ => None,
+        }
+    }
+
+    /// How far the glyphs of the face `id` can reach, if the face says.
     #[inline]
-    fn far_glyph(
-        &mut self,
-        fonts: Option<&Fonts>,
-        piece: &Piece<'_>,
-        scale: f32,
-        drawn: Option<Area>,
-    ) -> bool {
-        let (Piece::Glyph(g, _), Some(drawn), Some(fonts)) = (piece, drawn, fonts) else {
-            return false;
-        };
-        // A face is asked once in a drawing.
-        let id = g.font();
-        // The glyph before is most often of the same face.
-        let face = match self.reaches.get(self.reach_at) {
+    fn face_reach(&mut self, fonts: &Fonts, id: FontId) -> Option<FaceReach> {
+        // A face is asked once in a drawing. The glyph before is most often of
+        // the same face.
+        match self.reaches.get(self.reach_at) {
             Some(known) if known.0 == id => known.1,
             _ => match self.reaches.iter().position(|known| known.0 == id) {
                 Some(at) => {
@@ -1446,8 +1461,23 @@ impl Renderer {
                     face
                 }
             },
+        }
+    }
+
+    /// Whether `piece` is a glyph so far from the wanted part of the sheet that
+    /// its image need not be looked up. The piece is placed already.
+    #[inline]
+    fn far_glyph(
+        &mut self,
+        fonts: Option<&Fonts>,
+        piece: &Piece<'_>,
+        scale: f32,
+        drawn: Option<Area>,
+    ) -> bool {
+        let (Piece::Glyph(g, _), Some(drawn), Some(fonts)) = (piece, drawn, fonts) else {
+            return false;
         };
-        let Some(face) = face else {
+        let Some(face) = self.face_reach(fonts, g.font()) else {
             return false;
         };
         let reach = face.past_cell(g);
@@ -2696,7 +2726,8 @@ impl Renderer {
         drawn: Option<Area>,
         around: layers::Around,
     ) {
-        let area = layers::reach_of(&piece, scale, around.page_size());
+        let face = self.face_of(fonts, &piece);
+        let area = layers::reach_of(&piece, face, scale, around.page_size());
         self.restricted(pixmap, area, origin, around, |renderer, pixmap| {
             renderer.draw_item(fonts, pixmap, piece, scale, origin, drawn);
         });
@@ -2719,7 +2750,10 @@ impl Renderer {
     ) {
         let area = run
             .iter()
-            .map(|piece| layers::reach_of(piece, scale, around.page_size()))
+            .map(|piece| {
+                let face = self.face_of(fonts, piece);
+                layers::reach_of(piece, face, scale, around.page_size())
+            })
             .reduce(|a, b| a.union(b))
             .unwrap_or(Area::sized(0, 0, 0, 0));
         self.restricted(pixmap, area, origin, around, |renderer, pixmap| {
@@ -3215,6 +3249,7 @@ impl Renderer {
                             bh - t - bottom.resolve(bh),
                         ),
                         *radius,
+                        tiny_skia::Transform::identity(),
                         (cw, ch),
                     )
                 }
@@ -3226,6 +3261,7 @@ impl Renderer {
                     },
                     (bx, by, bw, bh),
                     (cx as f32 + ox, cy as f32 + oy),
+                    tiny_skia::Transform::identity(),
                     (cw, ch),
                 ),
                 _ => None,
@@ -3248,14 +3284,6 @@ impl Renderer {
         }
         // `mask-mode`: 画像とグラデーションは不透明度で隠し、`luminance` は明るさも掛ける。
         let luminance = item.effects().mask_luminance;
-        let mask_factor = |r: u8, g: u8, b: u8, a: u8| {
-            if luminance {
-                let lum = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000;
-                lum * u32::from(a) / 255
-            } else {
-                u32::from(a)
-            }
-        };
         // Mask gradient: alpha scaled by the mask.
         if let Some(mask) = &mask_gradient {
             for y in 0..ch {
@@ -3263,7 +3291,7 @@ impl Renderer {
                     let fx = ((cx + x) as f32 + ox - bx) / bw.max(1.0);
                     let fy = ((cy + y) as f32 + oy - by) / bh.max(1.0);
                     let m = mask.sample(fx, fy);
-                    let factor = mask_factor(m.r, m.g, m.b, m.a);
+                    let factor = mask_share(luminance, [m.r, m.g, m.b, m.a]);
                     let idx = y * cw + x;
                     pixels[idx][3] = (u32::from(pixels[idx][3]) * factor / 255) as u8;
                     shadow_layer[idx][3] = (u32::from(shadow_layer[idx][3]) * factor / 255) as u8;
@@ -3313,7 +3341,7 @@ impl Renderer {
                         let my = inside(at.1 + y as f32, top, mask.height());
                         let i = (my * mask.width() as usize + mx) * 4;
                         if let Some(&[r, g, b, a]) = mask.data().get(i..i + 4) {
-                            let factor = mask_factor(r, g, b, a);
+                            let factor = premultiplied_mask_share(luminance, [r, g, b, a]);
                             let idx = y * cw + x;
                             pixels[idx][3] = (u32::from(pixels[idx][3]) * factor / 255) as u8;
                             shadow_layer[idx][3] =

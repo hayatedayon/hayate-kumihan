@@ -1,10 +1,12 @@
 //! A layer is drawn by itself and put on the page with its effects.
 
+use hayate_kumihan::display::{DisplayEffects, Gradient};
 use hayate_kumihan::ClipCoord;
 use hayate_kumihan::{BlendMode, BookBuilder, CancelToken, ClipPath, Engine, LayoutSettings};
 use hayate_kumihan::{
     Color, ErrorKind, FilterFn, GroupEffects, Page, Rect, RectPlacement, Shadow, Transform,
 };
+use hayate_kumihan::{DecodedImage, ImageHandle};
 use hayate_kumihan_render_tiny_skia::{PixelRect, RenderOptions, Rendered, Renderer};
 
 const RED: Color = Color {
@@ -381,4 +383,197 @@ fn layers_alive_at_once_hold_at_most_32_megapixels() {
     assert_eq!(two.report().effects_dropped(), 0);
     let three = draw(&deep(3400.0, 3), options);
     assert_eq!(three.report().effects_dropped(), 1);
+}
+
+/// The mask gradient of a box laid out from a style sheet.
+fn gradient_mask() -> Gradient {
+    let mut engine = Engine::builder().system_fonts(false).build();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = engine
+        .load_user_font_bytes(include_bytes!(
+            "../../kumihan/tests/fonts/HayateTestSerif.ttf"
+        ))
+        .expect("test font")
+        .families
+        .remove(0);
+    let css = "width:100px;height:100px;background:#000;\
+               mask-image:linear-gradient(90deg, rgba(200,40,40,0.3), rgba(40,200,200,0.9))";
+    let book = BookBuilder::new()
+        .chapter_html(
+            "chap1.xhtml",
+            format!("<html><body><div style=\"{css}\"><p>\u{672c}</p></div></body></html>"),
+        )
+        .build()
+        .unwrap();
+    let mut session = engine.session(book).unwrap();
+    let page = session.layout(&settings).unwrap().pages.remove(0);
+    let mask = page.items().find_map(|item| item.effects().mask.clone());
+    mask.expect("a box with a mask")
+}
+
+/// The same effect on one rectangle and on a layer that holds only it, over
+/// the same box, gives the same pixels.
+#[track_caller]
+fn as_on_an_item(on_item: impl Fn(&mut DisplayEffects), on_layer: GroupEffects) -> Rendered {
+    let frame = Rect::new(10.0, 10.0, 64.0, 48.0);
+    let color = Color::rgb(200, 120, 40);
+    let mut alone = Page::new(100.0, 100.0);
+    let mut placement = RectPlacement::new(frame, color);
+    on_item(placement.effects_mut());
+    alone.push_rect(placement);
+    let mut layered = Page::new(100.0, 100.0);
+    layered.push_rect(RectPlacement::new(frame, color));
+    layered
+        .layer_for_tests(0..1, frame, None, on_layer)
+        .unwrap();
+    for scale in [1.0f32, 2.5] {
+        let item = draw(&alone, RenderOptions::new(scale));
+        let layer = draw(&layered, RenderOptions::new(scale));
+        let side = (100.0 * scale) as u32;
+        for y in 0..side {
+            for x in 0..side {
+                assert_eq!(at(&layer, x, y), at(&item, x, y), "{scale} {x} {y}");
+            }
+        }
+    }
+    draw(&layered, RenderOptions::new(1.0))
+}
+
+#[test]
+fn a_mask_of_a_layer_hides_as_the_mask_of_an_item() {
+    let gradient = gradient_mask();
+    // Four columns: white, white at half alpha, red and nothing.
+    let columns = [
+        [255, 255, 255, 255],
+        [128, 128, 128, 128],
+        [255, 0, 0, 255],
+        [0, 0, 0, 0],
+    ];
+    let pixels: Vec<u8> = (0..48).flat_map(|i| columns[i % 16 / 4]).collect();
+    let image = ImageHandle::from_decoded(DecodedImage::new(16, 3, pixels).unwrap());
+    for luminance in [false, true] {
+        let mut effects = GroupEffects::default();
+        effects.mask = Some(gradient.clone());
+        effects.mask_luminance = luminance;
+        as_on_an_item(
+            |e| {
+                e.mask = Some(gradient.clone());
+                e.mask_luminance = luminance;
+            },
+            effects,
+        );
+        let mut effects = GroupEffects::default();
+        effects.mask_image = Some(image.clone());
+        effects.mask_luminance = luminance;
+        let drawn = as_on_an_item(
+            |e| {
+                e.mask_image = Some(image.clone());
+                e.mask_luminance = luminance;
+            },
+            effects,
+        );
+        // Each column of the mask covers 16 of the 64 units. White hides by
+        // its alpha once either way; red hides more by its brightness.
+        near(at(&drawn, 18, 30), [200, 120, 40, 255]);
+        near(at(&drawn, 34, 30), [227, 187, 147, 255]);
+        let red = if luminance {
+            [239, 215, 191, 255]
+        } else {
+            [200, 120, 40, 255]
+        };
+        near(at(&drawn, 50, 30), red);
+        near(at(&drawn, 66, 30), [255, 255, 255, 255]);
+    }
+}
+
+#[test]
+fn a_rounded_clip_of_a_layer_has_the_edges_of_an_item() {
+    let clip = ClipPath::Inset {
+        top: px(2.0),
+        right: px(3.0),
+        bottom: px(4.0),
+        left: px(5.0),
+        radius: 15.0,
+    };
+    let mut effects = GroupEffects::default();
+    effects.clip = Some(clip.clone());
+    as_on_an_item(|e| e.clip = Some(clip.clone()), effects);
+}
+
+#[test]
+fn the_edges_of_a_turned_clip_are_smoothed() {
+    let inset = |radius| ClipPath::Inset {
+        top: px(20.0),
+        right: px(20.0),
+        bottom: px(20.0),
+        left: px(20.0),
+        radius,
+    };
+    let diamond = ClipPath::Polygon(vec![
+        (px(50.0), px(20.0)),
+        (px(80.0), px(50.0)),
+        (px(50.0), px(80.0)),
+        (px(20.0), px(50.0)),
+    ]);
+    let (sin, cos) = 0.3f32.sin_cos();
+    let turn = Transform([cos, sin, -sin, cos, 20.0, -10.0]);
+    for clip in [inset(0.0), inset(8.0), diamond] {
+        let mut page = Page::new(100.0, 100.0);
+        rect(&mut page, 0.0, 0.0, 100.0, 100.0, BLUE);
+        let mut effects = GroupEffects::default();
+        effects.clip = Some(clip);
+        page.layer_for_tests(0..1, Rect::new(0.0, 0.0, 100.0, 100.0), Some(turn), effects)
+            .unwrap();
+        let whole = draw(&page, RenderOptions::new(1.0));
+        let partly = (0..100 * 100)
+            .filter(|i| {
+                let red = at(&whole, i % 100, i / 100)[0];
+                red > 0 && red < 255
+            })
+            .count();
+        assert!(partly > 60, "{partly}");
+        let window = PixelRect::new(30, 20, 40, 40);
+        let part = draw(&page, RenderOptions::new(1.0).with_window(window));
+        for y in 0..40 {
+            for x in 0..40 {
+                assert_eq!(at(&part, x, y), at(&whole, x + 30, y + 20), "{x} {y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn layers_out_of_a_window_are_counted_as_on_the_page() {
+    let mut page = Page::new(200.0, 200.0);
+    rect(&mut page, 10.0, 10.0, 40.0, 40.0, RED);
+    rect(&mut page, 120.0, 120.0, 40.0, 40.0, BLUE);
+    let mut deepest = GroupEffects::default();
+    deepest.filter.push(FilterFn::Blur(3.0));
+    let frame = Rect::new(0.0, 0.0, 200.0, 200.0);
+    page.layer_for_tests(0..1, frame, None, deepest).unwrap();
+    for _ in 0..4 {
+        page.layer_for_tests(0..1, frame, None, faded(0.9)).unwrap();
+    }
+    let whole = draw(&page, RenderOptions::new(1.0));
+    assert_eq!(whole.report().effects_dropped(), 1);
+    let window = PixelRect::new(110, 110, 80, 80);
+    let part = draw(&page, RenderOptions::new(1.0).with_window(window));
+    assert_eq!(part.report().effects_dropped(), 1);
+    assert_eq!(
+        part.report().effect_budget_used(),
+        whole.report().effect_budget_used()
+    );
+}
+
+#[test]
+fn past_the_limit_an_opacity_filter_still_hides() {
+    let mut effects = GroupEffects::default();
+    effects.filter.push(FilterFn::Opacity(0.0));
+    let drawn = draw(
+        &overlapping(effects),
+        RenderOptions::new(1.0).with_effect_budget(0),
+    );
+    assert_eq!(drawn.report().effects_dropped(), 1);
+    near(at(&drawn, 40, 40), [255, 255, 255, 255]);
+    near(at(&drawn, 15, 15), [255, 255, 255, 255]);
 }

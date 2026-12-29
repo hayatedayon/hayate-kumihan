@@ -815,7 +815,9 @@ impl Page {
     /// The items whose [`paint_bounds`](Item::paint_bounds) meet `rect`, in
     /// painting order. `rect` is in page units; one with no area meets
     /// nothing. A run of glyphs holds only glyphs that meet it. A layer is
-    /// given when it holds an item that is.
+    /// given when it holds an item that is. Inside a layer with `blur()` or
+    /// `drop-shadow()`, items outside `rect` whose spread reaches into it are
+    /// given too.
     pub fn items_in(&self, rect: Rect) -> Items<'_> {
         Items::new(&self.items, &self.groups, Some(rect))
     }
@@ -1020,7 +1022,8 @@ impl Page {
     /// Hand every item to `change`, in painting order, to restyle or move it
     /// where it is: a rectangle and an image can be changed as a whole, a
     /// glyph only in its decorations. The number and the order of the items,
-    /// the links and the text range stay as they are.
+    /// the links and the text range stay as they are. Layers are not given to
+    /// `change`: their effects cannot be changed this way.
     ///
     /// ```
     /// use hayate_kumihan::display::ItemMut;
@@ -3855,6 +3858,11 @@ pub enum ImageRendering {
 }
 
 impl ImagePlacement {
+    /// What drawing the image can change, as [`Item::paint_bounds`].
+    pub fn paint_bounds(&self) -> Rect {
+        paint_bounds_of(self.rect, None, self.effects())
+    }
+
     /// The whole of `image`, scaled to `rect`, with square corners and no
     /// decorations, `href` or `alt` text.
     pub fn new(rect: Rect, image: ImageHandle) -> Self {

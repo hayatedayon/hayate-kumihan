@@ -713,7 +713,7 @@ GradientKind | enum [non_exhaustive] | { Linear{angle_deg: f32}, Radial{cx: f32,
 GradientSpread | enum [non_exhaustive] | { Pad, Repeat, Reflect }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-GroupEffects | struct [non_exhaustive] | { opacity: f32, filter: Vec<FilterFn>, clip: Option<ClipPath>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, blend_mode: Option<BlendMode>, isolate: bool }
+GroupEffects | struct [non_exhaustive] | { opacity: f32, filter: Vec<FilterFn>, clip: Option<ClipPath>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, mask_luminance: bool, blend_mode: Option<BlendMode>, isolate: bool }
     traits: Clone, Debug, Default
     auto: Send, Sync, Unpin
 GuideEntry | struct [non_exhaustive] | { kind: String, title: String, href: String, fragment: Option<String>, chapter_index: Option<usize> }
@@ -768,6 +768,7 @@ ImageInfo | struct [non_exhaustive] | { href: String, media_type: String, byte_l
 ImagePlacement | struct | {  ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
+    .paint_bounds:fn(self: &Self) -> Rect
     .new:fn(rect: Rect, image: ImageHandle) -> Self
     .rect:fn(self: &Self) -> Rect
     .image:fn(self: &Self) -> &ImageHandle
@@ -1749,7 +1750,7 @@ display::Gradient | struct [non_exhaustive] | { kind: GradientKind, stops: Vec<(
 display::GradientKind | enum [non_exhaustive] | { Linear{angle_deg: f32}, Radial{cx: f32, cy: f32, radius: f32}, Conic{cx: f32, cy: f32, from_deg: f32} }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-display::GroupEffects | struct [non_exhaustive] | { opacity: f32, filter: Vec<FilterFn>, clip: Option<ClipPath>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, blend_mode: Option<BlendMode>, isolate: bool }
+display::GroupEffects | struct [non_exhaustive] | { opacity: f32, filter: Vec<FilterFn>, clip: Option<ClipPath>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, mask_luminance: bool, blend_mode: Option<BlendMode>, isolate: bool }
     traits: Clone, Debug, Default
     auto: Send, Sync, Unpin
 display::ImageHandle | struct | {  ..private }
@@ -1780,6 +1781,7 @@ display::ImageId | struct | (_)
 display::ImagePlacement | struct | {  ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
+    .paint_bounds:fn(self: &Self) -> Rect
     .new:fn(rect: Rect, image: ImageHandle) -> Self
     .rect:fn(self: &Self) -> Rect
     .image:fn(self: &Self) -> &ImageHandle
