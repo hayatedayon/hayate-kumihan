@@ -55,6 +55,20 @@ pub struct FixedSpreadOptions {
 }
 
 impl FixedSpreadOptions {
+    /// These options with [`cover_alone`](FixedSpreadOptions::cover_alone) set.
+    #[must_use]
+    pub fn with_cover_alone(mut self, value: bool) -> Self {
+        self.cover_alone = value;
+        self
+    }
+
+    /// These options with [`shifted`](FixedSpreadOptions::shifted) set.
+    #[must_use]
+    pub fn with_shifted(mut self, value: bool) -> Self {
+        self.shifted = value;
+        self
+    }
+
     /// These options with [`direction`](FixedSpreadOptions::direction) set.
     #[must_use]
     pub fn with_direction(mut self, value: impl Into<Option<PageProgressionDirection>>) -> Self {

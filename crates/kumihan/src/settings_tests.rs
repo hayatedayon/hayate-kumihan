@@ -333,4 +333,12 @@ fn option_fields_of_the_other_options_have_setters() {
     let spread = FixedSpreadOptions::default().with_direction(PageProgressionDirection::Rtl);
     assert_eq!(spread.direction, Some(PageProgressionDirection::Rtl));
     assert_eq!(spread.with_direction(None), FixedSpreadOptions::default());
+    let spread = FixedSpreadOptions::default()
+        .with_cover_alone(false)
+        .with_shifted(true);
+    assert_eq!((spread.cover_alone, spread.shifted), (false, true));
+    assert_eq!(
+        spread.with_cover_alone(true).with_shifted(false),
+        FixedSpreadOptions::default()
+    );
 }

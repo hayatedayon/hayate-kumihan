@@ -33,8 +33,7 @@ pub fn run(args: &Args) -> Result<()> {
     let mut renderer = Renderer::new();
 
     // 見開き。表紙は 1 枚で出す。
-    let mut options = FixedSpreadOptions::default();
-    options.cover_alone = true;
+    let options = FixedSpreadOptions::default().with_cover_alone(true);
     let spreads = fixed_layout_spreads_with_options(session.book(), WIDTH, HEIGHT, &options);
     println!("{} spreads", spreads.len());
     let first = spreads.first().ok_or("the book has no page")?;

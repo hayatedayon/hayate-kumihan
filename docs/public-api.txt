@@ -1984,6 +1984,8 @@ fixed_layout::FixedSpread | struct [non_exhaustive] | { placements: Vec<PagePlac
 fixed_layout::FixedSpreadOptions | struct [non_exhaustive] | { cover_alone: bool, shifted: bool, direction: Option<PageProgressionDirection> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+    .with_cover_alone:fn(self: Self, value: bool) -> Self
+    .with_shifted:fn(self: Self, value: bool) -> Self
     .with_direction:fn<impl Into<Option<PageProgressionDirection>>>(self: Self, value: impl Into) -> Self
 fixed_layout::FixedViewMode | enum [non_exhaustive] | { Fit, Width, Scroll }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
