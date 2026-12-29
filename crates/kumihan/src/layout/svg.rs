@@ -83,7 +83,7 @@ pub(super) fn open_svg(
     _svg_fonts: Option<&Arc<SvgFontDb>>,
     _book_images: Option<&SvgBookImages<'_>>,
     _pictures: Option<&mut Option<Vec<SvgPicture>>>,
-    _texts: Option<&mut Vec<(String, [f32; 4])>>,
+    _drawn: Option<&mut SvgDrawn>,
 ) -> Result<SvgImage, Refused> {
     Err(Refused::Unreadable)
 }
@@ -101,6 +101,15 @@ pub(super) fn build_svg_font_db(
     _chosen: &super::shaper::ChosenGenerics,
 ) -> Arc<SvgFontDb> {
     Arc::new(SvgFontDb)
+}
+
+/// 本文の `svg` の中のリンクの矩形を求めるのに、描く絵の木から取る物。
+#[derive(Default)]
+pub(crate) struct SvgDrawn {
+    /// 絵の大きさ。
+    pub(crate) size: (f32, f32),
+    /// `id` のある `text` の矩形。絵に対する割合（左・上・右・下）。
+    pub(crate) texts: Vec<(String, [f32; 4])>,
 }
 
 /// SVG を画像にできない理由。
@@ -241,8 +250,8 @@ pub(super) fn open_svg(
     book_images: Option<&SvgBookImages<'_>>,
     // 画像を置くだけの SVG なら、画像ごとの位置と中身を入れる（[`pictures_of`]）。
     pictures: Option<&mut Option<Vec<SvgPicture>>>,
-    // `id` のある `text` の矩形（[`text_areas`]）を足す先。
-    texts: Option<&mut Vec<(String, [f32; 4])>>,
+    // 描くときの大きさと、`id` のある `text` の矩形（[`text_areas`]）を入れる先。
+    drawn: Option<&mut SvgDrawn>,
 ) -> Result<SvgImage, Refused> {
     // SVGZ is gzip-compressed SVG; expand bounded, then treat
     // as SVG. The cap is on the expanded size, so a zip bomb
@@ -264,7 +273,7 @@ pub(super) fn open_svg(
             svg_fonts,
             book_images,
             pictures,
-            texts,
+            drawn,
         );
     }
     // XML の最初の要素が `svg` のものだけを SVG にする（中に `<svg` の字があるだけの
@@ -331,8 +340,9 @@ pub(super) fn open_svg(
     }
     stop_if_cancelled()?;
     let size = (tree.size().width(), tree.size().height());
-    if let Some(texts) = texts {
-        text_areas(tree.root(), size, 0, texts);
+    if let Some(drawn) = drawn {
+        drawn.size = size;
+        text_areas(tree.root(), size, 0, &mut drawn.texts);
     }
     let scale = intrinsic_scale(size);
     let cost = svg_render_cost(&tree, scale).ok_or(Refused::OverLimit)?;

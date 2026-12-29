@@ -4,9 +4,10 @@
 
 use crate::fixed_layout::PictureLink;
 use crate::html::{decode_entities, resolve_link, Base};
-use crate::layout::{MAX_SVG_BYTES, MAX_SVG_ELEMENTS};
+use crate::layout::{SvgDrawn, MAX_SVG_BYTES, MAX_SVG_ELEMENTS};
 use quick_xml::events::{BytesStart, Event};
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 /// 1 ページから拾うリンクの数の上限。
 pub(crate) const MAX_PICTURE_LINKS: usize = 256;
@@ -208,6 +209,53 @@ pub(crate) fn hides_in_svg(name: &str, e: &BytesStart<'_>) -> bool {
     hides(name, e)
         || (is("display", "none") && !declared("display"))
         || ((is("visibility", "hidden") || is("visibility", "collapse")) && !declared("visibility"))
+}
+
+/// 要素の `visibility` の指定が隠すか。指定が無ければ `None`。`style` の指定が属性に勝つ。
+fn visibility_hides(e: &BytesStart<'_>) -> Option<bool> {
+    let styled = attr(e, "style").and_then(|style| {
+        style.split(';').rev().find_map(|declaration| {
+            let (property, value) = declaration.split_once(':')?;
+            property
+                .trim()
+                .eq_ignore_ascii_case("visibility")
+                .then(|| value.trim().to_ascii_lowercase())
+        })
+    });
+    let value = styled.or_else(|| attr(e, "visibility").map(|v| v.trim().to_ascii_lowercase()))?;
+    if value.starts_with("visible") {
+        Some(false)
+    } else {
+        (value.starts_with("hidden") || value.starts_with("collapse")).then_some(true)
+    }
+}
+
+/// SVG の中の要素 `name` を、中身ごと拾わないか。`visibility` は子が戻せるので、ここでは見ない。
+fn leaves_out(name: &str, e: &BytesStart<'_>) -> bool {
+    let styled = attr(e, "style").map(|style| {
+        style
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase()
+    });
+    matches!(
+        name,
+        "head"
+            | "script"
+            | "style"
+            | "title"
+            | "desc"
+            | "metadata"
+            | "noscript"
+            | "audio"
+            | "video"
+            | "object"
+    ) || attr(e, "hidden").is_some()
+        || match &styled {
+            Some(style) if style.contains("display:") => style.contains("display:none"),
+            _ => attr(e, "display").is_some_and(|v| v.trim().eq_ignore_ascii_case("none")),
+        }
 }
 
 /// 属性の長さ。`%` は `whole` に掛ける。無いか読めなければ `None`。
@@ -482,14 +530,11 @@ fn length(value: &str, whole: f32) -> Option<f32> {
     Some(number * scale)
 }
 
-/// SVG そのものを絵にしたとき、絵の全体が `viewBox` の座標のどこに当たるか。
-fn whole_frame(root: &BytesStart<'_>, view_box: [f32; 4]) -> Option<[f32; 4]> {
+/// SVG そのものを絵にしたとき、絵の全体が `viewBox` の座標のどこに当たるか。`size` は絵の大きさ。
+/// 片方の辺だけを書いた SVG の、もう片方の決め方は描く側にあるので、ここでは持たない。
+fn whole_frame(root: &BytesStart<'_>, view_box: [f32; 4], size: (f32, f32)) -> Option<[f32; 4]> {
     let [vx, vy, vw, vh] = view_box;
-    let size = |name: &str, whole: f32| match attr(root, name) {
-        Some(value) => length(&value, whole),
-        None => Some(whole),
-    };
-    let (width, height) = (size("width", vw)?, size("height", vh)?);
+    let (width, height) = size;
     if !(vw > 0.0 && vh > 0.0 && width > 0.0 && height > 0.0) {
         return None;
     }
@@ -507,8 +552,8 @@ fn whole_frame(root: &BytesStart<'_>, view_box: [f32; 4]) -> Option<[f32; 4]> {
 
 /// SVG の中で、絵がどこに描かれるか（`viewBox` の座標の左・上・幅・高さ）。
 pub(crate) enum Picture<'a> {
-    /// SVG そのものが絵。
-    Whole,
+    /// SVG そのものが絵。大きさは、描く側が決めた値（か、その同じ比の値）。
+    Whole { size: (f32, f32) },
     /// `href` を指す `image` が絵。大きさは絵の画素数。
     Image {
         href: &'a str,
@@ -536,8 +581,9 @@ pub(crate) fn svg_links(
 
 /// 章の本文に書かれた `<svg>` の中の `a` を、絵に対する割合の矩形にする。行き先は書かれたままで、
 /// 置く章に合わせて [`resolve_area`] で解く。`texts` は、`id` の付いた `text` の矩形。
-pub(crate) fn inline_links(markup: &str, texts: &[(String, [f32; 4])]) -> Vec<PictureLink> {
-    anchor_areas(markup, None, None, Picture::Whole, texts).unwrap_or_default()
+pub(crate) fn inline_links(markup: &str, drawn: &SvgDrawn) -> Vec<PictureLink> {
+    let whole = Picture::Whole { size: drawn.size };
+    anchor_areas(markup, None, None, whole, &drawn.texts).unwrap_or_default()
 }
 
 /// [`inline_links`] の行き先を、章の場所と `<base href>` で解く。解いて空なら `None`。
@@ -564,6 +610,11 @@ pub(crate) fn mark_texts(markup: &str) -> Cow<'_, str> {
     let mut marked = String::new();
     let mut copied = 0;
     let mut count = 0;
+    // 本の `id` と同じ名前にしない。
+    let mut prefix = String::from("knh-text-");
+    while markup.contains(&prefix) {
+        prefix.insert(prefix.len() - 1, 'x');
+    }
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
@@ -578,7 +629,7 @@ pub(crate) fn mark_texts(markup: &str) -> Cow<'_, str> {
                     break;
                 };
                 marked.push_str(before);
-                marked.push_str(&format!(" id=\"knh-text-{count}\""));
+                marked.push_str(&format!(" id=\"{prefix}{count}\""));
                 copied = at;
                 count += 1;
             }
@@ -591,6 +642,24 @@ pub(crate) fn mark_texts(markup: &str) -> Cow<'_, str> {
     }
     marked.push_str(&markup[copied..]);
     Cow::Owned(marked)
+}
+
+/// 字の矩形を引く鍵。
+#[derive(Eq, Hash)]
+struct TextId<'a>(std::borrow::Cow<'a, str>);
+
+impl PartialEq for TextId<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        ID_COMPARISONS.with(|n| n.set(n.get() + 1));
+        self.0 == other.0
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テストが、字の矩形を引くときの比べの回数を数える。
+    static ID_COMPARISONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn join(a: Option<[f32; 4]>, b: Option<[f32; 4]>) -> Option<[f32; 4]> {
@@ -635,8 +704,12 @@ fn anchor_areas(
     // 絵の `image` はあるが、位置が決まらない。
     let mut unplaced = false;
     let mut broken = false;
-    // 開いている要素の名前と、中の座標を移す変換。
-    let mut open: Vec<(String, Affine)> = Vec::new();
+    let lettering: HashMap<TextId<'_>, [f32; 4]> = texts
+        .iter()
+        .map(|(id, area)| (TextId(id.as_str().into()), *area))
+        .collect();
+    // 開いている要素の名前と、中の座標を移す変換と、`visibility` で隠れているか。
+    let mut open: Vec<(String, Affine, bool)> = Vec::new();
     // 中の物を拾わない要素の、開いた深さ。
     let mut skipped: Vec<usize> = Vec::new();
     // 開いている `a` の、`found` の中の番号と開いた深さ。
@@ -656,7 +729,7 @@ fn anchor_areas(
             Ok(Event::Empty(e)) => (e, true),
             Ok(Event::End(e)) => {
                 match open.pop() {
-                    Some((name, _)) if name == e.name().as_ref() => {}
+                    Some((name, ..)) if name == e.name().as_ref() => {}
                     _ => {
                         broken = true;
                         break;
@@ -704,16 +777,18 @@ fn anchor_areas(
         }
         let skip = inner
             || own.is_none()
-            || hides_in_svg(name, &e)
+            || leaves_out(name, &e)
             || matches!(
                 name,
                 "defs" | "clipPath" | "mask" | "pattern" | "marker" | "symbol"
             );
         let skipping = skip || !skipped.is_empty();
+        // 子は `visibility:visible` で、親の隠した指定を戻せる。
+        let hidden = visibility_hides(&e).unwrap_or_else(|| open.last().is_some_and(|o| o.2));
         let own = own.unwrap_or(parent);
         let size = match picture {
             Picture::Image { width, height, .. } => [width as f32, height as f32],
-            Picture::Whole => [0.0, 0.0],
+            Picture::Whole { size } => [size.0, size.1],
         };
         let full = view_box.map_or(size, |v: [f32; 4]| [v[2], v[3]]);
         if let Picture::Image { href, .. } = picture {
@@ -727,14 +802,14 @@ fn anchor_areas(
                 let [left, top, w, h] =
                     fit(image_box(&e, full), (size[0], size[1]), ratio.as_deref());
                 let Affine([a, b, c, d, x, y]) = own;
-                if !skipping && b == 0.0 && c == 0.0 && a > 0.0 && d > 0.0 {
+                if !skipping && !hidden && b == 0.0 && c == 0.0 && a > 0.0 && d > 0.0 {
                     frame = Some([a * left + x, d * top + y, a * w, d * h]);
                 } else {
                     unplaced = true;
                 }
             }
         }
-        if !skipping {
+        if !skipping && !hidden {
             if let Some(&(at, _)) = anchors.last() {
                 add_shape(&e, name, own, full, &mut found[at].1);
             }
@@ -746,9 +821,10 @@ fn anchor_areas(
         if skip {
             skipped.push(depth);
         }
-        if name == "text" && !skipping && !texts.is_empty() {
+        if name == "text" && !skipping && !hidden && !texts.is_empty() {
             let id = attr(&e, "id");
-            if let Some(&(_, area)) = texts.iter().find(|(t, _)| Some(t) == id.as_ref()) {
+            let found_area = id.and_then(|id| lettering.get(&TextId(id.into())).copied());
+            if let Some(area) = found_area {
                 if let Some(&(at, _)) = anchors.last() {
                     lettered[at] = join(lettered[at], Some(area));
                 }
@@ -771,13 +847,17 @@ fn anchor_areas(
                 lettered.push(None);
             }
         }
-        open.push((full_name, own));
+        open.push((full_name, own, hidden));
     }
     if broken {
         found.clear();
     }
     let frame = match picture {
-        Picture::Whole => whole_frame(root.as_ref()?, view_box?)?,
+        Picture::Whole { size } => {
+            // `viewBox` も大きさも書いていない SVG は、絵の大きさがそのまま座標。
+            let view_box = view_box.unwrap_or([0.0, 0.0, size.0, size.1]);
+            whole_frame(root.as_ref()?, view_box, size)?
+        }
         Picture::Image { .. } => match frame {
             Some(frame) => frame,
             None => return unplaced.then(Vec::new),
@@ -811,8 +891,64 @@ fn anchor_areas(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_child_that_shows_itself_again_is_linked() {
+        let inside = r#"<g visibility="hidden"><a href="b"><rect width="10" height="10" visibility="visible"/><rect x="50" width="10" height="10"/></a></g>"#;
+        near(&square(inside), [0.0, 0.0, 0.1, 0.1]);
+        assert!(square(
+            r#"<g style="visibility:hidden"><a href="b"><rect width="10" height="10"/></a></g>"#
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn the_added_ids_are_not_ids_of_the_book() {
+        let marked = mark_texts(r#"<svg><g id="knh-text-0"/><text>a</text></svg>"#);
+        assert_eq!(marked.matches(r#"id="knh-text-0""#).count(), 1, "{marked}");
+        assert!(marked.contains(r#"<text id="knh-textx-0">"#), "{marked}");
+    }
+
+    #[test]
+    fn the_areas_of_texts_are_looked_up_without_scanning() {
+        let count = 200;
+        let markup = format!(
+            "<svg viewBox=\"0 0 10 10\" width=\"10\" height=\"10\"><a href=\"x\">{}</a></svg>",
+            (0..count)
+                .map(|i| format!("<text id=\"none-{i}\"></text>"))
+                .collect::<String>()
+        );
+        let texts: Vec<(String, [f32; 4])> = (0..count)
+            .map(|i| (format!("t{i}"), [0.0, 0.0, 1.0, 1.0]))
+            .collect();
+        ID_COMPARISONS.with(|n| n.set(0));
+        let drawn = SvgDrawn {
+            size: (10.0, 10.0),
+            texts,
+        };
+        inline_links(&markup, &drawn);
+        let compared = ID_COMPARISONS.with(std::cell::Cell::get);
+        assert!(compared <= 2 * count, "{compared}");
+    }
+
+    /// 根の `width`・`height`（無ければ `viewBox` の辺）の大きさで描く SVG。
+    fn whole(markup: &str) -> Picture<'static> {
+        let tag = markup.split('>').next().unwrap_or_default();
+        let value = |name: &str| {
+            let (_, rest) = tag.split_once(&format!(" {name}=\""))?;
+            rest.split('"').next()
+        };
+        let view = value("viewBox").map(|v| numbers(v).0).unwrap_or_default();
+        let side = |name: &str, at: usize| {
+            let whole = view.get(at).copied().unwrap_or(0.0);
+            value(name).and_then(|v| length(v, whole)).unwrap_or(whole)
+        };
+        Picture::Whole {
+            size: (side("width", 2), side("height", 3)),
+        }
+    }
+
     fn areas(markup: &str) -> Vec<[f32; 4]> {
-        svg_links(markup, "a.svg", None, Picture::Whole)
+        svg_links(markup, "a.svg", None, whole(markup))
             .unwrap_or_default()
             .into_iter()
             .map(|link| link.area)
@@ -858,7 +994,6 @@ mod tests {
             &areas(&svg(r#"width="100%" height="100%""#)),
             [0.0, 0.0, 1.0, 1.0],
         );
-        assert!(areas(&svg(r#"width="50em" height="50em""#)).is_empty());
     }
 
     fn square(inner: &str) -> Vec<[f32; 4]> {
@@ -966,7 +1101,9 @@ mod tests {
             r#"<svg viewBox="0 0 100 100"><a href="outer"><rect width="50" height="50"/><a href="inner"><rect width="10" height="10"/></a></a></svg>"#,
             "a.svg",
             None,
-            Picture::Whole,
+            Picture::Whole {
+                size: (100.0, 100.0),
+            },
         )
         .unwrap_or_default();
         let order: Vec<&str> = found.iter().map(|link| link.href.as_str()).collect();

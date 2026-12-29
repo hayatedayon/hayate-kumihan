@@ -1,6 +1,6 @@
 //! 画像の復号と、復号した画素の合計の上限（章ごと・組版 1 回ごと）。
 
-use super::svg::{open_svg, Refused, SvgBookImages, SvgFontDb, SvgPicture};
+use super::svg::{open_svg, Refused, SvgBookImages, SvgDrawn, SvgFontDb, SvgPicture};
 use crate::display::{DecodedImage, ImageHandle, ImageId, PixelFormat};
 use std::sync::Arc;
 
@@ -53,8 +53,8 @@ pub(crate) fn decode_inline_svg(
     svg_fonts: Option<&Arc<SvgFontDb>>,
     book_images: &SvgBookImages<'_>,
     pictures: Option<&mut Option<Vec<SvgPicture>>>,
-    // `id` のある `text` の矩形（絵に対する割合）を足す先。
-    texts: Option<&mut Vec<(String, [f32; 4])>>,
+    // 中のリンクの矩形に要る、絵の大きさと字の矩形を入れる先。
+    drawn: Option<&mut SvgDrawn>,
 ) -> Result<ImageHandle, Refused> {
     let markup = markup.into();
     let svg = open_svg(
@@ -63,7 +63,7 @@ pub(crate) fn decode_inline_svg(
         svg_fonts,
         Some(book_images),
         pictures,
-        texts,
+        drawn,
     )?;
     Ok(ImageHandle::svg(ImageId::of_bytes(&markup), svg, None))
 }

@@ -1001,7 +1001,10 @@ fn page_picture(
     if href.to_ascii_lowercase().ends_with(".svg") {
         let bytes = reads.take(book.image_bytes(href));
         if let Some(svg) = bytes.as_deref().and_then(|b| std::str::from_utf8(b).ok()) {
-            let whole = crate::fixed_links::Picture::Whole;
+            // 絵の画素数の比は、描く大きさの比と同じ。
+            let whole = crate::fixed_links::Picture::Whole {
+                size: (size.0 as f32, size.1 as f32),
+            };
             picture.links =
                 crate::fixed_links::svg_links(svg, href, None, whole).unwrap_or_default();
         }

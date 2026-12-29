@@ -465,3 +465,71 @@ fn text_in_a_link_of_an_inline_svg_is_an_area() {
         (0, None, None)
     );
 }
+
+/// 絵の中の黒い所を囲む矩形を、絵に対する割合（左・上・幅・高さ）にする。
+#[cfg(feature = "svg")]
+fn black_part(image: &hayate_kumihan::ImageHandle) -> [f32; 4] {
+    let pixels = image.decode().unwrap();
+    let (width, height) = (pixels.width(), pixels.height());
+    let data = pixels.to_rgba();
+    let mut bounds = [width, height, 0, 0];
+    for y in 0..height {
+        for x in 0..width {
+            let at = ((y * width + x) * 4) as usize;
+            let [r, g, b, a] = data[at..at + 4] else {
+                unreachable!()
+            };
+            if r < 80 && g < 80 && b < 80 && a > 200 {
+                let [x0, y0, x1, y1] = bounds;
+                bounds = [x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1)];
+            }
+        }
+    }
+    let [x0, y0, x1, y1] = bounds;
+    assert!(x1 > x0 && y1 > y0, "nothing black is drawn");
+    [
+        x0 as f32 / width as f32,
+        y0 as f32 / height as f32,
+        (x1 - x0) as f32 / width as f32,
+        (y1 - y0) as f32 / height as f32,
+    ]
+}
+
+/// リンクの矩形が、描いた絵の黒い所に重なる。
+#[cfg(feature = "svg")]
+fn assert_link_over_black(label: &str, page: &Page) {
+    let image = page.images().next().unwrap();
+    let want = part(image.rect(), black_part(image.image()));
+    let links = page.links();
+    assert_eq!(links.len(), 1, "{label}: {links:?}");
+    let got = links[0].rect();
+    assert!(
+        [
+            got.x - want.x,
+            got.y - want.y,
+            got.width - want.width,
+            got.height - want.height
+        ]
+        .iter()
+        .all(|d| d.abs() < 1.5),
+        "{label}: {got:?}, black at {want:?} of {:?}",
+        image.rect()
+    );
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn a_link_follows_the_picture_whatever_sizes_the_svg_writes() {
+    for root in [
+        "viewBox=\"0 0 100 50\" width=\"300\"",
+        "viewBox=\"0 0 100 50\" height=\"150\"",
+        "viewBox=\"0 0 100 50\" width=\"50%\"",
+        "viewBox=\"0 0 100 50\" width=\"300\" height=\"300\" preserveAspectRatio=\"xMinYMin\"",
+        "",
+    ] {
+        let body = format!(
+            "<div><svg xmlns=\"http://www.w3.org/2000/svg\" {root}><rect width=\"100\" height=\"50\" fill=\"#eee\"/><a href=\"d.xhtml\"><rect x=\"20\" y=\"10\" width=\"20\" height=\"20\"/></a></svg></div>"
+        );
+        assert_link_over_black(root, &lay(&body, false)[0]);
+    }
+}
