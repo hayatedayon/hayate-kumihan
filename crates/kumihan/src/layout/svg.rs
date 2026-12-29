@@ -39,6 +39,13 @@ impl SvgImage {
         match self.0 {}
     }
 
+    pub(crate) fn self_contained(
+        &self,
+        _cancel: &crate::CancelToken,
+    ) -> crate::Result<(Vec<u8>, bool)> {
+        match self.0 {}
+    }
+
     pub(crate) fn source(&self) -> Arc<[u8]> {
         match self.0 {}
     }
@@ -169,6 +176,19 @@ const MAX_REFUSED_NAMES: usize = 4;
 pub(super) const MAX_SVG_BOOK_IMAGES: usize = 16;
 /// 1 つの `<svg>` が引く画像の、符号化されたままの大きさの合計の上限（usvg に渡すため写す）。
 const MAX_SVG_ENCODED_BYTES: usize = 64 * 1024 * 1024;
+
+#[cfg(feature = "svg")]
+mod portable;
+
+/// `<image>` の `href` が指す、本の中の名前。章の名前（と `<base href>`）から解く。
+#[cfg(feature = "svg")]
+fn book_name(chapter_href: &str, base: Option<&crate::html::Base>, href: &str) -> Option<String> {
+    let href = match base {
+        Some(base) => base.attribute("href", href, false),
+        None => std::borrow::Cow::Borrowed(href),
+    };
+    crate::book::resolve_inside_book(chapter_href, &href)
+}
 
 /// 章の本文に書かれた `<svg>` の `<image>` が引く、本の中の画像。
 pub(crate) struct SvgBookImages<'a> {
@@ -849,11 +869,7 @@ fn parse_svg(
             }
             // 本の外を指すもの、本に無いもの、単独の SVG ファイルから指すものは引かない。
             let found = book_images.and_then(|source| {
-                let href = match source.base {
-                    Some(base) => base.attribute("href", href, false),
-                    None => std::borrow::Cow::Borrowed(href),
-                };
-                let name = crate::book::resolve_inside_book(source.chapter_href, &href)?;
+                let name = book_name(source.chapter_href, source.base, href)?;
                 (source.images)(&name)
             });
             let Some(found) = found else {

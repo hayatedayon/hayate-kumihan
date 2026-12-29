@@ -4208,6 +4208,28 @@ struct ImageSource {
     data: ImageData,
 }
 
+/// An SVG with the images of the book it shows put inside it, as
+/// [`ImageHandle::self_contained_svg`] gives it.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct SelfContainedSvg {
+    /// The text of the document (`image/svg+xml`).
+    pub bytes: Arc<[u8]>,
+    /// Whether an image the SVG names is not in the document: it is not in the
+    /// book, is not a JPEG, PNG, GIF or WebP, was not read when the handle was
+    /// made, or is past the limits.
+    pub left_out: bool,
+}
+
+impl std::fmt::Debug for SelfContainedSvg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SelfContainedSvg")
+            .field("bytes", &self.bytes.len())
+            .field("left_out", &self.left_out)
+            .finish()
+    }
+}
+
 /// The file behind an [`ImageHandle`], as [`ImageHandle::encoded`] gives it.
 #[derive(Clone)]
 #[non_exhaustive]
@@ -4626,6 +4648,43 @@ impl ImageHandle {
             }
         }
         halved_until(self.decode()?, (max_width, max_height))
+    }
+
+    /// An SVG as one document that reads nothing outside itself: the images of
+    /// the book it shows are inside as `data:` URLs. `None` for an image that
+    /// is not an SVG. The document is written each time this is called.
+    ///
+    /// The document is written from the tree of the SVG, so it differs from
+    /// [`encoded`](Self::encoded) in its text. Only SVG elements are kept,
+    /// without scripts, `foreignObject` and animation. A reference stays only
+    /// if it is `#…` or a `data:` URL of a raster image or a font (a link of
+    /// an `a` element may also be `http:`, `https:` or `mailto:`), and CSS
+    /// that would read something else is made invalid. This is not a sanitizer
+    /// for showing the SVG of a book you do not trust as a page of your own.
+    ///
+    /// At most 16 image references and 64 MiB of image files are put in;
+    /// [`SelfContainedSvg::left_out`] tells whether any image is missing.
+    ///
+    /// Text is left as text, to be set in the fonts of whoever draws it.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled) once `cancel` is
+    /// cancelled.
+    pub fn self_contained_svg(
+        &self,
+        cancel: &crate::CancelToken,
+    ) -> crate::Result<Option<SelfContainedSvg>> {
+        match &self.inner.data {
+            ImageData::Svg(svg, _) => {
+                let (bytes, left_out) = svg.self_contained(cancel)?;
+                Ok(Some(SelfContainedSvg {
+                    bytes: bytes.into(),
+                    left_out,
+                }))
+            }
+            ImageData::Encoded(..) | ImageData::Decoded(_) => Ok(None),
+        }
     }
 
     /// The file the image is made from, to hand it to a decoder or a drawing

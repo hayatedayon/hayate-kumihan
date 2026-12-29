@@ -17,8 +17,8 @@ use hayate_kumihan::display::{
     ImageRendering, RectView, Shadow, StrokeOrder,
 };
 use hayate_kumihan::{
-    Color, FontId, Fonts, Glyph, GlyphError, GlyphImageKind, ImageHandle, Item, Page, PathCommand,
-    Rect, WritingMode,
+    CancelToken, Color, FontId, Fonts, Glyph, GlyphError, GlyphImageKind, ImageHandle, Item, Page,
+    PathCommand, Rect, WritingMode,
 };
 use sample::{Args, Result};
 
@@ -662,21 +662,23 @@ fn rect_path(area: Rect, radii: [f32; 4]) -> String {
     )
 }
 
-/// 本の画像のファイルをそのまま `data:` の URL にする。向きを掛ける必要のある画像と、SVG の外で
-/// 読めない形の画像は、画素にして PNG にする。
+/// 本の画像のファイルをそのまま `data:` の URL にする。SVG は、本の画像を中に入れた 1 つの文書に
+/// する。向きを掛ける必要のある画像と、本の画像と字の両方を持つ SVG（字を組む字体が、受け取った
+/// 側と違う）は、画素にして PNG にする。
 fn image_url(image: &ImageHandle) -> Result<String> {
     if let Some(file) = image.encoded()? {
-        let readable = matches!(
+        let has = |tag: &[u8]| file.bytes.windows(tag.len()).any(|w| w == tag);
+        if file.media_type == "image/svg+xml" {
+            if !(has(b"<text") && (has(b"<image") || has(b"eImage"))) {
+                if let Some(svg) = image.self_contained_svg(&CancelToken::new())? {
+                    return Ok(data_url("image/svg+xml", &svg.bytes));
+                }
+            }
+        } else if matches!(
             file.media_type,
-            "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml"
-        );
-        // 本の中の画像を指す SVG は、指す先がこのファイルに無いので、画素にする。
-        let points_elsewhere = file.media_type == "image/svg+xml"
-            && file
-                .bytes
-                .windows(6)
-                .any(|w| w == b"<image" || w == b"eImage");
-        if readable && file.exif_orientation == 1 && !points_elsewhere {
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        ) && file.exif_orientation == 1
+        {
             return Ok(data_url(file.media_type, &file.bytes));
         }
     }

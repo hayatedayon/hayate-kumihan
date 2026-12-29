@@ -751,6 +751,7 @@ ImageHandle | struct | {  ..private }
     .decode_at:fn(self: &Self, width: u32, height: u32) -> Result<Arc<DecodedImage>>
     .decode_scaled:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Arc<DecodedImage>>
     .decode_halved:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Arc<DecodedImage>>
+    .self_contained_svg:fn(self: &Self, cancel: &CancelToken) -> Result<Option<SelfContainedSvg>>
     .encoded:fn(self: &Self) -> Result<Option<EncodedImage>>
     .decode_cost:fn(self: &Self, width: u32, height: u32) -> u64
     .decode:fn(self: &Self) -> Result<Arc<DecodedImage>>
@@ -1118,6 +1119,9 @@ SearchResults | struct [non_exhaustive] | { hits: Vec<SearchHit>, unread: Vec<Un
     auto: Send, Sync, Unpin
 SearchSummary | struct [non_exhaustive] | { hits: usize, unread: Vec<UnreadChapter>, stopped: bool }
     traits: Debug, Default
+    auto: Send, Sync, Unpin
+SelfContainedSvg | struct [non_exhaustive] | { bytes: Arc<[u8]>, left_out: bool }
+    traits: Clone, Debug
     auto: Send, Sync, Unpin
 Shadow | struct | { dx: f32, dy: f32, blur: f32, spread: f32, color: Color, inset: bool }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
@@ -1750,6 +1754,7 @@ display::ImageHandle | struct | {  ..private }
     .decode_at:fn(self: &Self, width: u32, height: u32) -> Result<Arc<DecodedImage>>
     .decode_scaled:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Arc<DecodedImage>>
     .decode_halved:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Arc<DecodedImage>>
+    .self_contained_svg:fn(self: &Self, cancel: &CancelToken) -> Result<Option<SelfContainedSvg>>
     .encoded:fn(self: &Self) -> Result<Option<EncodedImage>>
     .decode_cost:fn(self: &Self, width: u32, height: u32) -> u64
     .decode:fn(self: &Self) -> Result<Arc<DecodedImage>>
@@ -1915,6 +1920,9 @@ display::RectView | struct | {  ..private }
     .effects:fn(self: &Self) -> &'a DisplayEffects
     .paint_bounds:fn(self: &Self) -> Rect
     .to_placement:fn(self: &Self) -> RectPlacement
+display::SelfContainedSvg | struct [non_exhaustive] | { bytes: Arc<[u8]>, left_out: bool }
+    traits: Clone, Debug
+    auto: Send, Sync, Unpin
 display::Shadow | struct | { dx: f32, dy: f32, blur: f32, spread: f32, color: Color, inset: bool }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin

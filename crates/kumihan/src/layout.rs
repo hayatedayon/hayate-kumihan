@@ -22789,6 +22789,126 @@ mod security_tests {
             .map(|h| h.decode().unwrap())
     }
 
+    /// 本の画像を `data:` で入れた文書は、本を引く道なしで、同じ画素になる。
+    #[cfg(feature = "svg")]
+    #[test]
+    fn a_self_contained_svg_draws_what_the_book_draws() {
+        let images = book_images(&[
+            (
+                "OEBPS/images/a.png",
+                solid(image::ImageFormat::Png, 4, 4, [255, 0, 0, 255]),
+            ),
+            (
+                "OEBPS/images/b.jpg",
+                solid(image::ImageFormat::Jpeg, 4, 4, [0, 0, 255, 255]),
+            ),
+        ]);
+        let markup = concat!(
+            r#"<!DOCTYPE svg [<!ENTITY ns "http://www.w3.org/2000/svg">"#,
+            r#"<!ENTITY p "../images/a.png">]>"#,
+            r#"<svg xmlns="&ns;" xmlns:xl="http://www.w3.org/1999/xlink" width="16" height="16">"#,
+            r#"<?xml-stylesheet href="http://x/a.css"?><!--c-->"#,
+            r#"<style>@import url(http://x/b.css); rect{fill:url(#g)}</style>"#,
+            r#"<linearGradient id="g"><stop stop-color="lime"/></linearGradient>"#,
+            r#"<image href="&p;" width="8" height="16"/>"#,
+            r#"<image xl:href="../images/b.jpg" x="8" width="8" height="8"/>"#,
+            r#"<rect x="8" y="8" width="8" height="8"/></svg>"#
+        );
+        let lookup = |name: &str| images.get(name).cloned();
+        let source = SvgBookImages {
+            images: &lookup,
+            chapter_href: "OEBPS/text/c.xhtml",
+            base: None,
+        };
+        let handle = decode_inline_svg(markup.as_bytes(), None, &source, None, None)
+            .unwrap_or_else(|_| panic!("an svg"));
+        let cancel = crate::CancelToken::new();
+        let whole = handle
+            .self_contained_svg(&cancel)
+            .expect("written")
+            .expect("an svg");
+        assert!(!whole.left_out);
+        let text = std::str::from_utf8(&whole.bytes).expect("utf-8");
+        assert!(
+            !text.contains("images/") && !text.contains("http://x/"),
+            "{text}"
+        );
+        let drawn = decode_image(&whole.bytes, None)
+            .and_then(|h| h.decode().ok())
+            .expect("the document draws");
+        assert_eq!(drawn.data, handle.decode().expect("drawn").data);
+        // 書き直した文書をもう 1 度通しても変わらない。
+        let again = decode_inline_svg(whole.bytes.clone(), None, &source, None, None)
+            .ok()
+            .and_then(|h| h.self_contained_svg(&cancel).expect("written"))
+            .expect("an svg");
+        assert_eq!(again.bytes, whole.bytes);
+        cancel.cancel();
+        let stopped = handle.self_contained_svg(&cancel).expect_err("cancelled");
+        assert_eq!(stopped.kind(), crate::ErrorKind::Cancelled);
+    }
+
+    /// 外を読む参照と、描画器が描かない物は残らない。
+    #[cfg(feature = "svg")]
+    #[test]
+    fn a_self_contained_svg_reads_nothing_outside() {
+        let images = book_images(&[(
+            "OEBPS/images/a.png",
+            solid(image::ImageFormat::Png, 4, 4, [255, 0, 0, 255]),
+        )]);
+        let many = r#"<image href="../images/a.png" width="1" height="1"/>"#.repeat(17);
+        let markup = format!(
+            concat!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" "#,
+                r#"xml:base="http://x/" width="16" height="16" onload="f()" 名前="値">"#,
+                r##"<use href="#a"/><use xlink:href="other.svg#a"/>"##,
+                r#"<use href=" &#9;HTTP://x/a.svg#a"/>"#,
+                r#"<use href="data:image/svg+xml,&lt;svg/&gt;#a"/>"#,
+                r#"<image href="//x/a.png" width="1" height="1"><set attributeName="href" to="http://x/s"/></image>"#,
+                r#"<rect fill="url(http://x/p#q)" style="mask:url(x.svg#m)" filter="url(data:image/png,&lt;svg/&gt;)"/>"#,
+                r#"<script>fetch("http://x/")</script><foreignObject><p>http://x/</p></foreignObject>"#,
+                r#"<img xmlns="http://www.w3.org/1999/xhtml" src="http://x/i"/>"#,
+                r#"<a href="javascript:f()"><a href="https://example.com/"><text>t</text></a></a>"#,
+                "{}</svg>"
+            ),
+            many
+        );
+        let lookup = |name: &str| images.get(name).cloned();
+        let source = SvgBookImages {
+            images: &lookup,
+            chapter_href: "OEBPS/text/c.xhtml",
+            base: None,
+        };
+        let cancel = crate::CancelToken::new();
+        let whole = decode_inline_svg(markup.as_bytes(), None, &source, None, None)
+            .ok()
+            .and_then(|h| h.self_contained_svg(&cancel).expect("written"))
+            .expect("an svg");
+        assert!(whole.left_out);
+        let text = std::str::from_utf8(&whole.bytes).expect("utf-8");
+        for gone in [
+            "xml:base",
+            "onload",
+            "other.svg",
+            "HTTP",
+            "svg+xml",
+            "//x/",
+            "x.svg",
+            "<set",
+            "script",
+            "foreignObject",
+            "<img",
+            "javascript",
+            "<svg/",
+        ] {
+            assert!(!text.contains(gone), "{gone}: {text}");
+        }
+        assert!(text.contains(r##"<use href="#a">"##), "{text}");
+        assert!(text.contains(r#"href="https://example.com/""#), "{text}");
+        assert_eq!(text.matches("data:image/png;base64,").count(), 16);
+        resvg::usvg::roxmltree::Document::parse(text).expect("well formed");
+    }
+
     fn pixel(img: &DecodedImage, x: u32, y: u32) -> [u8; 4] {
         let i = ((y * img.width + x) * 4) as usize;
         [
