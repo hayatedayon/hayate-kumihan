@@ -4293,8 +4293,9 @@ impl ImageHandle {
     /// be read, and
     /// [`ErrorKind::LimitExceeded`](crate::ErrorKind::LimitExceeded) when a side
     /// is over 8192 pixels, or the file holds more than 128 MiB of pixels in
-    /// its own form. The pixels that decoding gives are `width * height * 4`
-    /// bytes, at most 256 MiB.
+    /// its own form. The pixels that decoding gives are `width * height` times
+    /// the [bytes of a pixel](PixelFormat::bytes_per_pixel) of
+    /// [`pixel_format`](ImageHandle::pixel_format), at most 256 MiB.
     pub fn from_encoded(bytes: impl Into<Arc<[u8]>>) -> crate::Result<Self> {
         Self::from_file(bytes.into(), None, true)
     }
@@ -4484,10 +4485,10 @@ impl ImageHandle {
     ///
     /// A raster image is decoded whole and then shrunk, so this takes the time
     /// of [`decode`](ImageHandle::decode). While it runs it holds the pixels of
-    /// the image at its own size: four bytes each, but only as many as the file
-    /// has (three for colour, one for gray) when it has 8 bits a channel, no
-    /// transparency and no orientation to apply. An SVG is drawn at the smaller
-    /// size.
+    /// the image at its own size: as [`decode`](ImageHandle::decode) gives
+    /// them, but colour with 8 bits a channel, no transparency and no
+    /// orientation to apply takes three bytes a pixel, as in the file. An SVG
+    /// is drawn at the smaller size.
     ///
     /// # Errors
     ///
@@ -4534,9 +4535,9 @@ impl ImageHandle {
     ///
     /// The result is the same as halving the pixels of
     /// [`decode`](ImageHandle::decode) with [`DecodedImage::halved`], but a
-    /// raster image without transparency and without an orientation to apply
-    /// is halved as it comes out of its file, so the pixels of its own size are
-    /// never held as RGBA.
+    /// raster image with 8 bits a channel, without transparency and without an
+    /// orientation to apply is halved as it comes out of its file, so the
+    /// pixels of its own size are never held as RGBA.
     ///
     /// # Errors
     ///
@@ -4600,8 +4601,10 @@ impl ImageHandle {
     /// [`width`](ImageHandle::width) and [`height`](ImageHandle::height).
     ///
     /// 0 for an image that [holds its pixels](ImageHandle::holds_pixels). For
-    /// another image that is not [scalable](ImageHandle::is_scalable) it is the
-    /// bytes of its pixels and the size is ignored. For an SVG it adds up the
+    /// another image that is not [scalable](ImageHandle::is_scalable) it is four
+    /// times the number of its pixels, whatever
+    /// [`pixel_format`](ImageHandle::pixel_format) is, and the size is ignored.
+    /// For an SVG it adds up the
     /// pixels of the result, the images it decodes, its parsing, its shapes,
     /// text and dashed lines and the area its shapes and filters paint.
     pub fn decode_cost(&self, width: u32, height: u32) -> u64 {
@@ -4622,7 +4625,10 @@ impl ImageHandle {
         }
     }
 
-    /// The pixels, at the size of the image. An SVG that costs much to draw
+    /// The pixels, at the size of the image, in the layout
+    /// [`pixel_format`](ImageHandle::pixel_format) names: an opaque gray image
+    /// comes as [`PixelFormat::Gray8`], every other as
+    /// [`PixelFormat::Rgba8Premultiplied`]. An SVG that costs much to draw
     /// comes back smaller, to be stretched to that size: read the size of the
     /// result. To save work alone it keeps at least a sixteenth of the pixels
     /// (a quarter of each side).

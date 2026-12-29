@@ -721,16 +721,10 @@ pub(crate) fn decode(
     .map_err(|error| error.kind())
 }
 
-/// 出来上がりの画素のバイト数。
+/// 出来上がりの画素のバイト数（覚えと先読みの部屋で数える量。灰は 1 画素 1 バイト）。
 pub(crate) fn bytes_of_size(image: &ImageHandle, size: Option<(u32, u32)>) -> u64 {
-    size.map_or_else(
-        || bytes_of(image),
-        |(width, height)| u64::from(width) * u64::from(height) * 4,
-    )
-}
-
-fn bytes_of(image: &ImageHandle) -> u64 {
-    u64::from(image.width()) * u64::from(image.height()) * 4
+    let (width, height) = size.unwrap_or((image.width(), image.height()));
+    u64::from(width) * u64::from(height) * image.pixel_format().bytes_per_pixel() as u64
 }
 
 impl std::fmt::Debug for ImageCache {
@@ -874,6 +868,57 @@ mod tests {
                     step_size(&image, step),
                     "{step} from {larger}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_gray_image_takes_one_byte_a_pixel_of_the_cache() {
+        let file = |shade| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::GrayImage::from_pixel(8, 8, image::Luma([shade]))
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            ImageHandle::from_encoded(bytes.into_inner()).unwrap()
+        };
+        let gray = file(90);
+        // 64 バイトの覚えに、8 × 8 の灰はちょうど入る。
+        let mut cache = ImageCache::new(64, 1 << 20);
+        assert!(!cache.too_large_to_keep(&gray, None));
+        assert!(!cache.too_large_to_keep(&gray, Some((8, 8))));
+        cache.begin();
+        cache.get(&gray, None).unwrap();
+        cache.end();
+        assert_eq!(cache.held, 64);
+        assert_eq!(bytes_of_size(&gray, Some((4, 4))), 16);
+        // 復号の予算（仕事の量）は、形に関わらず画素の数の 4 倍。
+        assert_eq!(gray.decode_cost(8, 8), 256);
+        // 2 枚で 512。511 では 2 枚目を復号しない。
+        let mut cache = ImageCache::new(64, 511);
+        cache.begin();
+        cache.get(&gray, None).unwrap();
+        assert!(matches!(
+            cache.get(&file(91), None),
+            Err(ErrorKind::LimitExceeded)
+        ));
+    }
+
+    #[test]
+    fn the_room_counted_before_decoding_is_that_of_the_pixels_made() {
+        let file = |picture: image::DynamicImage| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            picture
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            ImageHandle::from_encoded(bytes.into_inner()).unwrap()
+        };
+        let gray = file(image::GrayImage::new(33, 17).into());
+        let color = file(image::RgbImage::new(33, 17).into());
+        for image in [gray, color] {
+            // 元の大きさと、半分と 1/4 の段。
+            for size in [None, Some((17, 9)), Some((9, 5))] {
+                let made = decode(&image, size, None).unwrap();
+                assert_eq!(bytes_of_size(&image, size), made.pixels().len() as u64);
             }
         }
     }
