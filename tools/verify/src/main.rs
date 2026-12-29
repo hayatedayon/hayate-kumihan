@@ -51,6 +51,7 @@ use hayate_kumihan::display::{
 };
 use hayate_kumihan::fixed_layout::fixed_layout_spreads;
 use hayate_kumihan::Glyph;
+use hayate_kumihan::Item;
 use hayate_kumihan::{
     Book, BookSession, Engine, FontId, Fonts, LayoutSettings, NonLinear, ScrollMode, StrokeOrder,
     WritingMode,
@@ -800,7 +801,34 @@ pub(crate) fn encode_page(page: &Page) -> Vec<u8> {
     for item in flat(page) {
         write_item(&mut bw, &item);
     }
+    write_layers(&mut bw, page);
     buf
+}
+
+/// まとまりの開きと閉じを、前にある項目の数と一緒に書く。まとまりの無いページでは何も足さない。
+fn write_layers<W: Write>(bw: &mut BinWriter<W>, page: &Page) {
+    let mut before = 0u64;
+    for item in page.items() {
+        match item {
+            Item::Glyphs(run) => before += run.glyphs().len() as u64,
+            Item::PushLayer(layer) => {
+                bw.u8(4);
+                bw.u64(before);
+                let (frame, bounds) = (layer.frame(), layer.bounds());
+                for rect in [frame, bounds] {
+                    for value in [rect.x, rect.y, rect.width, rect.height] {
+                        bw.f32(value);
+                    }
+                }
+                bw.bytes(format!("{:?} {:?}", layer.transform(), layer.effects()).as_bytes());
+            }
+            Item::PopLayer => {
+                bw.u8(5);
+                bw.u64(before);
+            }
+            _ => before += 1,
+        }
+    }
 }
 
 fn write_item<W: Write>(bw: &mut BinWriter<W>, item: &Flat<'_>) {

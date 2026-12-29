@@ -1,0 +1,351 @@
+//! 効果を 1 度に掛けるまとまり。ページは項目の列を平らに持ち、まとまりは項目の番号の範囲の
+//! 表で持つ。範囲は入れ子か、離れているかのどちらかで、始まりの番号の順、同じ始まりなら外側が先。
+
+use super::{
+    move_page_clip_path, union_rect, BlendMode, ClipPath, DisplayItem, FilterFn, Gradient,
+    ImageHandle, Item, Items, Rect,
+};
+use crate::Transform;
+use std::ops::Range;
+use std::sync::Arc;
+
+/// まとまりの入れ子の段の上限。これより深い物は作らない。
+pub(super) const MAX_GROUP_DEPTH: usize = 64;
+
+/// The effects a [`Layer`] applies to what is drawn in it, as a whole: first
+/// `filter`, then `clip`, then `mask`, then `opacity`, then `blend_mode` onto
+/// what is under it.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct GroupEffects {
+    /// From 0 to 1; 1 leaves the layer as it is.
+    pub opacity: f32,
+    /// `filter` functions, applied in order.
+    pub filter: Vec<FilterFn>,
+    /// `clip-path`, resolved against [`Layer::frame`]. An `overflow` clip is
+    /// given here too.
+    pub clip: Option<ClipPath>,
+    /// `mask` gradient, stretched over [`Layer::frame`].
+    pub mask: Option<Gradient>,
+    /// `mask-image`, stretched over [`Layer::frame`].
+    pub mask_image: Option<ImageHandle>,
+    /// `mix-blend-mode`, when not `normal`.
+    pub blend_mode: Option<BlendMode>,
+    /// The layer is drawn by itself even with no other effect, so that the
+    /// blending inside it does not reach what is under it.
+    pub isolate: bool,
+}
+
+impl Default for GroupEffects {
+    fn default() -> Self {
+        Self {
+            opacity: 1.0,
+            filter: Vec::new(),
+            clip: None,
+            mask: None,
+            mask_image: None,
+            blend_mode: None,
+            isolate: false,
+        }
+    }
+}
+
+impl GroupEffects {
+    /// How far past the items the filters can draw, in page units.
+    fn reach(&self) -> f32 {
+        self.filter
+            .iter()
+            .map(|filter| match filter {
+                FilterFn::Blur(radius) => 2.0 * radius.abs(),
+                FilterFn::DropShadow(s) => {
+                    s.dx.abs().max(s.dy.abs()) + 2.0 * (s.blur.abs() + s.spread.abs())
+                }
+                _ => 0.0,
+            })
+            .sum()
+    }
+}
+
+/// The start of a group of items that is drawn by itself and then put on the
+/// page with [effects](Layer::effects); it ends at the matching
+/// [`Item::PopLayer`]. Layers nest.
+///
+/// A renderer that takes no notice of [`Item::PushLayer`] draws the items
+/// without the effects of the group.
+#[derive(Debug, Clone, Copy)]
+pub struct Layer<'a> {
+    bounds: Rect,
+    // ほかは表から引く。`Item` を大きくしないため。
+    group: &'a EffectGroup,
+}
+
+impl<'a> Layer<'a> {
+    /// The rectangle, in page units, that drawing the layer can change: the
+    /// [paint bounds](Item::paint_bounds) of the items in it and what the
+    /// filters spread past them.
+    pub fn bounds(&self) -> Rect {
+        self.bounds
+    }
+
+    /// The box the clip and the masks are resolved against, before
+    /// [`Layer::transform`].
+    pub fn frame(&self) -> Rect {
+        self.group.frame
+    }
+
+    /// The transform of the box, in page coordinates. The items in the layer
+    /// carry their own transforms; this one is for the clip and the masks.
+    pub fn transform(&self) -> Option<Transform> {
+        self.group.matrix
+    }
+
+    /// The effects applied to the layer.
+    pub fn effects(&self) -> &'a GroupEffects {
+        &self.group.effects
+    }
+}
+
+/// 1 つのまとまり。
+#[derive(Debug, Clone)]
+pub(crate) struct EffectGroup {
+    /// まとまりに入る項目の番号（半開）。
+    items: Range<u32>,
+    frame: Rect,
+    matrix: Option<Transform>,
+    effects: Arc<GroupEffects>,
+}
+
+/// まとまりの表。ページに 1 つも無いあいだは確保しない。
+pub(crate) type Groups = Option<Box<Vec<EffectGroup>>>;
+
+/// `items` の範囲 `range` のまとまりを足す。ほかのまとまりと一部だけ重なる範囲、空の範囲、
+/// 深すぎる入れ子は断る。
+pub(super) fn add(
+    groups: &mut Groups,
+    len: usize,
+    range: Range<usize>,
+    frame: Rect,
+    matrix: Option<Transform>,
+    effects: GroupEffects,
+) -> Result<(), &'static str> {
+    if range.start >= range.end || range.end > len {
+        return Err("the range of a layer must be inside the items and not empty");
+    }
+    let (start, end) = (
+        u32::try_from(range.start).map_err(|_| "too many items")?,
+        u32::try_from(range.end).map_err(|_| "too many items")?,
+    );
+    let table = groups.get_or_insert_with(Box::default);
+    let mut depth = 1;
+    for other in table.iter() {
+        let (a, b) = (other.items.start, other.items.end);
+        let disjoint = end <= a || b <= start;
+        let inside = a <= start && end <= b;
+        let around = start <= a && b <= end;
+        if !(disjoint || inside || around) {
+            return Err("layers must nest or stay apart");
+        }
+        depth += usize::from(inside);
+    }
+    if depth > MAX_GROUP_DEPTH {
+        return Err("layers are nested too deep");
+    }
+    // 外側が先。同じ範囲なら、先に足した方を外側にする。
+    let at = table.partition_point(|g| {
+        g.items.start < start || (g.items.start == start && g.items.end >= end)
+    });
+    table.insert(
+        at,
+        EffectGroup {
+            items: start..end,
+            frame,
+            matrix,
+            effects: Arc::new(effects),
+        },
+    );
+    Ok(())
+}
+
+/// 項目を `kept` に残った物だけにしたあとの番号に直し、空になったまとまりを捨てる。
+/// `kept[i]` は、もとの `i` 番目より前に残った項目の数（長さは項目の数 + 1）。
+pub(super) fn renumber(groups: &mut Groups, kept: &[u32]) {
+    let Some(table) = groups else {
+        return;
+    };
+    let new = |i: u32| kept.get(i as usize).copied().unwrap_or(0);
+    for group in table.iter_mut() {
+        group.items = new(group.items.start)..new(group.items.end);
+    }
+    table.retain(|g| !g.items.is_empty());
+    if table.is_empty() {
+        *groups = None;
+    }
+}
+
+/// 番号 `at` に項目を 1 つ差し込む前に呼ぶ。まとまりの途中に差し込む項目はそのまとまりに入り、
+/// 始まりの所に差し込む項目は外に置く。
+pub(super) fn inserted(groups: &mut Groups, at: usize) {
+    let Some(table) = groups else {
+        return;
+    };
+    let at = u32::try_from(at).unwrap_or(u32::MAX);
+    for group in table.iter_mut() {
+        if group.items.start >= at {
+            group.items = group.items.start + 1..group.items.end + 1;
+        } else if group.items.end > at {
+            group.items.end += 1;
+        }
+    }
+}
+
+/// `other` のまとまりを、項目を `offset` 個持つページの後ろに足す。
+pub(super) fn append(groups: &mut Groups, other: Groups, offset: usize) {
+    let Some(other) = other else {
+        return;
+    };
+    let offset = u32::try_from(offset).unwrap_or(u32::MAX);
+    let table = groups.get_or_insert_with(Box::default);
+    table.extend(other.into_iter().map(|mut group| {
+        group.items =
+            group.items.start.saturating_add(offset)..group.items.end.saturating_add(offset);
+        group
+    }));
+}
+
+/// 番号 `from` から後ろの項目のまとまりを、拡大率 `scale` と移動 (`dx`, `dy`) で動かす。
+pub(super) fn place(groups: &mut Groups, from: usize, scale: f32, dx: f32, dy: f32) {
+    let Some(table) = groups else {
+        return;
+    };
+    for group in table.iter_mut() {
+        if (group.items.start as usize) < from {
+            continue;
+        }
+        let f = group.frame;
+        group.frame = Rect::new(
+            f.x * scale + dx,
+            f.y * scale + dy,
+            f.width * scale,
+            f.height * scale,
+        );
+        if let Some(Transform([a, b, c, d, e, f])) = &mut group.matrix {
+            // ページを写してから行列を掛けた形が、掛けてから写した形と同じになるように直す。
+            *e = *e * scale + dx - (*a * dx + *c * dy);
+            *f = *f * scale + dy - (*b * dx + *d * dy);
+        }
+        let effects = &group.effects;
+        let lengths = scale != 1.0 && !effects.filter.is_empty();
+        let page_clip = matches!(effects.clip, Some(ClipPath::PageRect { .. }));
+        if lengths || page_clip {
+            let effects = Arc::make_mut(&mut group.effects);
+            move_page_clip_path(&mut effects.clip, scale, dx, dy);
+            for filter in &mut effects.filter {
+                match filter {
+                    FilterFn::Blur(radius) => *radius *= scale,
+                    FilterFn::DropShadow(s) => {
+                        s.dx *= scale;
+                        s.dy *= scale;
+                        s.blur *= scale;
+                        s.spread *= scale;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// まとまりのあるページの項目を、`PushLayer`・`PopLayer` を挟んで並べる。`within` があれば、
+/// それに掛かる項目と、その項目を含むまとまりだけにする。
+pub(super) fn listed<'a>(
+    items: &'a [DisplayItem],
+    groups: &'a [EffectGroup],
+    within: Option<Rect>,
+) -> Vec<Item<'a>> {
+    let mut out = Vec::new();
+    let mut next = 0;
+    walk(items, groups, &mut next, 0..items.len(), within, &mut out);
+    out
+}
+
+fn walk<'a>(
+    items: &'a [DisplayItem],
+    groups: &'a [EffectGroup],
+    next: &mut usize,
+    range: Range<usize>,
+    within: Option<Rect>,
+    out: &mut Vec<Item<'a>>,
+) {
+    let mut at = range.start;
+    while at < range.end {
+        let group = groups.get(*next);
+        match group {
+            Some(group) if group.items.start as usize <= at => {
+                *next += 1;
+                let end = (group.items.end as usize).min(range.end);
+                let reach = group.effects.reach();
+                let bounds = grown(covered(items, groups, *next, at..end), reach);
+                // このまとまりのフィルターは、中の項目を矩形の中まで広げうる。
+                let within = within.map(|rect| grown(rect, reach));
+                let opened = out.len();
+                out.push(Item::PushLayer(Layer { bounds, group }));
+                walk(items, groups, next, at..end, within, out);
+                if out.len() == opened + 1 {
+                    out.pop();
+                } else {
+                    out.push(Item::PopLayer);
+                }
+                at = end;
+            }
+            _ => {
+                let end = group.map_or(range.end, |g| (g.items.start as usize).min(range.end));
+                out.extend(Items::flat(&items[at..end], within));
+                at = end;
+            }
+        }
+    }
+}
+
+/// `range` の項目の描きうる範囲。中のまとまりのフィルターの広がりも足す。
+fn covered(
+    items: &[DisplayItem],
+    groups: &[EffectGroup],
+    first: usize,
+    range: Range<usize>,
+) -> Rect {
+    let mut bounds = items[range.clone()]
+        .iter()
+        .map(DisplayItem::paint_bounds)
+        .reduce(union_rect)
+        .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
+    for group in &groups[first.min(groups.len())..] {
+        if group.items.start as usize >= range.end {
+            break;
+        }
+        let reach = group.effects.reach();
+        if reach > 0.0 {
+            let inner = group.items.start as usize..(group.items.end as usize).min(range.end);
+            if let Some(inner) = items[inner]
+                .iter()
+                .map(DisplayItem::paint_bounds)
+                .reduce(union_rect)
+            {
+                bounds = union_rect(bounds, grown(inner, reach));
+            }
+        }
+    }
+    bounds
+}
+
+fn grown(rect: Rect, by: f32) -> Rect {
+    if by > 0.0 {
+        Rect::new(
+            rect.x - by,
+            rect.y - by,
+            rect.width + by * 2.0,
+            rect.height + by * 2.0,
+        )
+    } else {
+        rect
+    }
+}

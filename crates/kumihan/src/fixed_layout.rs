@@ -660,6 +660,7 @@ pub(crate) fn spread_page(
             links,
             lines: Vec::new(),
             ligatures: None,
+            groups: None,
             spread_pages: Vec::new(),
             chapter_index,
             char_start: CharOffset::new(0),

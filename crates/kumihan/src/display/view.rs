@@ -1,6 +1,7 @@
 //! ページの項目を外へ見せる形。中の持ち方（字形 1 つが 1 要素の列）はここで隠し、隣り合う
 //! 同じ見た目の字形はまとめて返す。どれも確保しない。
 
+use super::{group, Layer, NO_EFFECTS};
 use super::{paint_bounds_of, GlyphOrientation, ImagePlacement, RectMark, RectPlacement};
 use super::{union_rect, DisplayEffects, DisplayItem, GlyphPlacement, GlyphRole, Rect};
 use crate::{Color, FontId, FontWeight, GlyphFlags, Point, TextRange, Transform};
@@ -36,6 +37,11 @@ pub enum Item<'a> {
     Rect(RectView<'a>),
     /// A raster image.
     Image(&'a ImagePlacement),
+    /// The items from here to the matching [`Item::PopLayer`] are drawn
+    /// together and then put on the page with the effects of the layer.
+    PushLayer(Layer<'a>),
+    /// The end of the innermost open layer.
+    PopLayer,
 }
 
 /// A filled rectangle of a page, as [`Item::Rect`] gives it: it reads the
@@ -74,7 +80,7 @@ impl<'a> RectView<'a> {
 
     /// What drawing the rectangle can change, as [`Item::paint_bounds`].
     pub fn paint_bounds(&self) -> Rect {
-        paint_bounds_of(self.rect(), None, self.effects())
+        self.rect.paint_bounds()
     }
 
     /// A rectangle of its own with the same place, color, corners and
@@ -92,12 +98,15 @@ impl<'a> RectView<'a> {
 
 impl<'a> Item<'a> {
     /// The rectangle the item occupies: the cells of the glyphs, or the
-    /// rectangle of a rectangle or an image.
+    /// rectangle of a rectangle or an image. For [`Item::PushLayer`] it is
+    /// [`Layer::bounds`], and for [`Item::PopLayer`] it is empty.
     pub fn bounds(&self) -> Rect {
         match self {
             Item::Glyphs(run) => run.bounds(),
             Item::Rect(rect) => rect.rect(),
             Item::Image(image) => image.rect(),
+            Item::PushLayer(layer) => layer.bounds(),
+            Item::PopLayer => Rect::new(0.0, 0.0, 0.0, 0.0),
         }
     }
 
@@ -109,15 +118,19 @@ impl<'a> Item<'a> {
             Item::Glyphs(run) => run.paint_bounds(),
             Item::Rect(rect) => rect.paint_bounds(),
             Item::Image(image) => paint_bounds_of(image.rect(), None, image.effects()),
+            Item::PushLayer(layer) => layer.bounds(),
+            Item::PopLayer => Rect::new(0.0, 0.0, 0.0, 0.0),
         }
     }
 
-    /// The decorations of the item (an empty set when it has none).
+    /// The decorations of the item (an empty set when it has none). The
+    /// effects of a layer are not these: see [`Layer::effects`].
     pub fn effects(&self) -> &'a DisplayEffects {
         match *self {
             Item::Glyphs(run) => run.effects(),
             Item::Rect(rect) => rect.effects(),
             Item::Image(image) => image.effects(),
+            Item::PushLayer(_) | Item::PopLayer => &NO_EFFECTS,
         }
     }
 }
@@ -434,19 +447,83 @@ fn same_style(a: &GlyphPlacement, b: &GlyphPlacement) -> bool {
 /// The items of a page in painting order; see [`Page::items`](crate::Page::items).
 #[derive(Clone)]
 pub struct Items<'a> {
+    state: State<'a>,
+}
+
+#[derive(Clone)]
+enum State<'a> {
+    // まとまりの無いページ。歩きながら数える（確保しない）。
+    Flat(Flat<'a>),
+    // まとまりのあるページは、先に並べておく。
+    Listed(std::vec::IntoIter<Item<'a>>),
+}
+
+impl<'a> Items<'a> {
+    pub(crate) fn new(
+        items: &'a [DisplayItem],
+        groups: &'a group::Groups,
+        within: Option<Rect>,
+    ) -> Self {
+        match groups {
+            None => Self {
+                state: State::Flat(Flat {
+                    rest: items,
+                    within,
+                }),
+            },
+            Some(groups) => Self {
+                state: State::Listed(group::listed(items, groups, within).into_iter()),
+            },
+        }
+    }
+
+    // まとまりを考えない歩き方。
+    pub(super) fn flat(items: &'a [DisplayItem], within: Option<Rect>) -> Flat<'a> {
+        Flat {
+            rest: items,
+            within,
+        }
+    }
+}
+
+impl<'a> Iterator for Items<'a> {
+    type Item = Item<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Item<'a>> {
+        match &mut self.state {
+            State::Flat(flat) => flat.next(),
+            State::Listed(listed) => listed.next(),
+        }
+    }
+}
+
+impl<'a> DoubleEndedIterator for Items<'a> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Item<'a>> {
+        match &mut self.state {
+            State::Flat(flat) => flat.next_back(),
+            State::Listed(listed) => listed.next_back(),
+        }
+    }
+}
+
+impl std::iter::FusedIterator for Items<'_> {}
+
+impl std::fmt::Debug for Items<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Flat<'a> {
     rest: &'a [DisplayItem],
     // この矩形に掛かる項目だけを返す（`Page::items_in`）。
     within: Option<Rect>,
 }
 
-impl<'a> Items<'a> {
-    pub(crate) fn new(items: &'a [DisplayItem], within: Option<Rect>) -> Self {
-        Self {
-            rest: items,
-            within,
-        }
-    }
-
+impl<'a> Flat<'a> {
     fn wanted(&self, item: &DisplayItem) -> bool {
         self.within
             .is_none_or(|rect| item.paint_bounds().intersects(rect))
@@ -457,7 +534,7 @@ impl<'a> Items<'a> {
     }
 }
 
-impl<'a> Iterator for Items<'a> {
+impl<'a> Iterator for Flat<'a> {
     type Item = Item<'a>;
 
     fn next(&mut self) -> Option<Item<'a>> {
@@ -487,7 +564,7 @@ impl<'a> Iterator for Items<'a> {
     }
 }
 
-impl<'a> DoubleEndedIterator for Items<'a> {
+impl<'a> DoubleEndedIterator for Flat<'a> {
     fn next_back(&mut self) -> Option<Item<'a>> {
         let all: &'a [DisplayItem] = self.rest;
         let end = all.iter().rposition(|item| self.wanted(item));
@@ -513,13 +590,5 @@ impl<'a> DoubleEndedIterator for Items<'a> {
         };
         self.rest = &all[..from];
         Some(item)
-    }
-}
-
-impl std::iter::FusedIterator for Items<'_> {}
-
-impl std::fmt::Debug for Items<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.clone()).finish()
     }
 }

@@ -24,9 +24,11 @@ use crate::fonts::{FontId, FontWeight, GlyphFlags};
 use crate::location::{BookPosition, BookRange, ChapterRange, CharOffset, TextRange};
 use crate::WritingMode;
 
+mod group;
 mod turn;
 mod view;
 
+pub use group::{GroupEffects, Layer};
 pub use turn::PageTurn;
 pub use view::{Glyph, GlyphRun, Item, Items, RectView};
 
@@ -65,6 +67,8 @@ pub struct Page {
     pub(crate) content: Rect,
     // 描く順（後ろが上）。
     pub(crate) items: Vec<DisplayItem>,
+    // 項目の範囲に 1 度に掛ける効果。
+    pub(crate) groups: group::Groups,
     pub(crate) links: Vec<LinkArea>,
     // 置いた順の行。項目や矩形を動かすときは一緒に動かす（`shift_from`）。
     pub(crate) lines: Vec<LineBox>,
@@ -713,6 +717,7 @@ impl Page {
             links: Vec::new(),
             lines: Vec::new(),
             ligatures: None,
+            groups: None,
             spread_pages: Vec::new(),
             chapter_index: 0,
             char_start: CharOffset::new(0),
@@ -762,8 +767,11 @@ impl Page {
     /// are out of the flow or moved by their insets after the rest, so there
     /// is nothing for a renderer to sort. It is not the reading order: to read
     /// the glyphs, order them by [`Glyph::text_range`].
+    ///
+    /// A page with layers also gives [`Item::PushLayer`] and
+    /// [`Item::PopLayer`] around the items of each.
     pub fn items(&self) -> Items<'_> {
-        Items::new(&self.items, None)
+        Items::new(&self.items, &self.groups, None)
     }
 
     /// Link hit rectangles on this page (one per line segment of a link; a
@@ -800,9 +808,10 @@ impl Page {
 
     /// The items whose [`paint_bounds`](Item::paint_bounds) meet `rect`, in
     /// painting order. `rect` is in page units; one with no area meets
-    /// nothing. A run of glyphs holds only glyphs that meet it.
+    /// nothing. A run of glyphs holds only glyphs that meet it. A layer is
+    /// given when it holds an item that is.
     pub fn items_in(&self, rect: Rect) -> Items<'_> {
-        Items::new(&self.items, Some(rect))
+        Items::new(&self.items, &self.groups, Some(rect))
     }
 
     /// Page background colour from the theme or CSS, when set. Renderers fill
@@ -1036,12 +1045,53 @@ impl Page {
     /// Keep only the items for which `keep` returns true, in their order:
     /// for example to leave out ruby, or the backgrounds of the book's styles.
     /// Glyphs are asked one at a time, each as a run of its own. Links and the
-    /// text range stay as they are.
+    /// text range stay as they are. Layers are not asked about; one left with
+    /// no items is gone.
     pub fn retain_items(&mut self, mut keep: impl FnMut(Item<'_>) -> bool) {
-        self.items.retain(|item| {
+        self.retain_stored(|item| {
             let only = std::slice::from_ref(item);
-            Items::new(only, None).next().is_some_and(&mut keep)
+            Items::flat(only, None).next().is_some_and(&mut keep)
         });
+    }
+
+    // 項目を消し、まとまりの番号を詰める。
+    fn retain_stored(&mut self, mut keep: impl FnMut(&DisplayItem) -> bool) {
+        if self.groups.is_none() {
+            self.items.retain(keep);
+            return;
+        }
+        let mut kept = Vec::with_capacity(self.items.len() + 1);
+        kept.push(0u32);
+        let mut count = 0u32;
+        self.items.retain(|item| {
+            let keeps = keep(item);
+            count += u32::from(keeps);
+            kept.push(count);
+            keeps
+        });
+        group::renumber(&mut self.groups, &kept);
+    }
+
+    /// Put the items `range` (counted one by one, each glyph as one) in a
+    /// layer with `effects`. For tests of renderers, until layout makes layers
+    /// by itself; it will be removed then.
+    // TODO(layers): 組版がまとまりを出すようになったら消す。
+    #[doc(hidden)]
+    pub fn layer_for_tests(
+        &mut self,
+        range: std::ops::Range<usize>,
+        frame: Rect,
+        transform: Option<Transform>,
+        effects: GroupEffects,
+    ) -> Result<(), &'static str> {
+        group::add(
+            &mut self.groups,
+            self.items.len(),
+            range,
+            frame,
+            transform,
+            effects,
+        )
     }
 
     /// The smallest rectangle around the [bounds](crate::Item::bounds) of the
@@ -1585,6 +1635,7 @@ impl Page {
     /// `from` より後に置いた物（項目・リンクの矩形・行）を、まとめてずらす。ページに並びを足したら、
     /// ここと [`Page::append`] と `scale_translate` に足す。
     pub(crate) fn shift_from(&mut self, from: PlacedFrom, dx: f32, dy: f32) {
+        group::place(&mut self.groups, from.items, 1.0, dx, dy);
         for item in self.items.get_mut(from.items..).unwrap_or_default() {
             item.translate(dx, dy);
         }
@@ -1699,6 +1750,7 @@ impl Page {
 
     /// `other` の項目・リンク・行を、後ろに足す。`other` は、同じ組版の結果のページ。
     pub(crate) fn append(&mut self, other: Page) {
+        group::append(&mut self.groups, other.groups, self.items.len());
         self.items.extend(other.items);
         self.links.extend(other.links);
         self.lines.extend(other.lines);
@@ -1800,6 +1852,7 @@ impl Page {
     /// shadow offsets and the moves of `transform` effects scale
     /// too.
     pub(crate) fn scale_translate(&mut self, scale: f32, dx: f32, dy: f32) {
+        group::place(&mut self.groups, 0, scale, dx, dy);
         fn scale_effects(effects: &mut Option<Arc<DisplayEffects>>, scale: f32, dx: f32, dy: f32) {
             move_page_clip(effects, scale, dx, dy);
             if let Some(effects) = effects {
@@ -1904,6 +1957,8 @@ impl Page {
                 }
                 image.effects.as_deref()
             }
+            // A layer holds items of its own; ask them.
+            Item::PushLayer(_) | Item::PopLayer => return self.chapter_index,
         };
         effects
             .and_then(|e| e.spread_page.checked_sub(1))
@@ -2570,6 +2625,7 @@ impl Page {
             if let Some(DisplayItem::Glyph(glyph)) = self.items.get(index) {
                 rect.z_index = glyph.z_index;
             }
+            group::inserted(&mut self.groups, index);
             self.items.insert(index, DisplayItem::Rect(rect));
         }
     }
@@ -2606,7 +2662,7 @@ impl Page {
     /// put the ones to keep in again afterwards. A rectangle added with
     /// [`push_rect`](Page::push_rect), or put into `items` directly, stays.
     pub fn clear_highlights(&mut self) {
-        self.items.retain(
+        self.retain_stored(
             |item| !matches!(item, DisplayItem::Rect(rect) if matches!(rect.mark, RectMark::Added)),
         );
     }
@@ -3645,6 +3701,11 @@ pub struct RectPlacement {
 }
 
 impl RectPlacement {
+    /// What drawing the rectangle can change, as [`Item::paint_bounds`].
+    pub fn paint_bounds(&self) -> Rect {
+        paint_bounds_of(self.rect, None, self.effects())
+    }
+
     /// The rectangle on the page.
     pub fn rect(&self) -> Rect {
         self.rect
@@ -5022,6 +5083,15 @@ impl ClipCoord {
 
 /// Scale (about the origin) and then move the page-space clip rectangle of
 /// `effects`, if it has one. The other clip shapes are laid over the item box.
+fn move_page_clip_path(clip: &mut Option<ClipPath>, scale: f32, dx: f32, dy: f32) {
+    if let Some(ClipPath::PageRect { x, y, w, h }) = clip {
+        *x = *x * scale + dx;
+        *y = *y * scale + dy;
+        *w *= scale;
+        *h *= scale;
+    }
+}
+
 fn move_page_clip(effects: &mut Option<Arc<DisplayEffects>>, scale: f32, dx: f32, dy: f32) {
     if !matches!(
         effects.as_deref().and_then(|e| e.clip.as_ref()),
@@ -5029,13 +5099,8 @@ fn move_page_clip(effects: &mut Option<Arc<DisplayEffects>>, scale: f32, dx: f32
     ) {
         return;
     }
-    if let Some(Some(ClipPath::PageRect { x, y, w, h })) =
-        effects.as_mut().map(|e| &mut Arc::make_mut(e).clip)
-    {
-        *x = *x * scale + dx;
-        *y = *y * scale + dy;
-        *w *= scale;
-        *h *= scale;
+    if let Some(effects) = effects {
+        move_page_clip_path(&mut Arc::make_mut(effects).clip, scale, dx, dy);
     }
 }
 

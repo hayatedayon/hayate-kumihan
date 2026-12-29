@@ -668,6 +668,7 @@ mod tests {
             links: Vec::new(),
             lines: Vec::new(),
             ligatures: None,
+            groups: None,
             spread_pages: Vec::new(),
             chapter_index,
             char_start: CharOffset::new(char_start),

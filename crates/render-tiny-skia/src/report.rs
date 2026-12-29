@@ -429,8 +429,10 @@ impl RenderReport {
         self.glyphs_not_drawn
     }
 
-    /// The items drawn without some of their effects, because a limit on
-    /// effects was reached (see [`Renderer`](crate::Renderer)).
+    /// The items and layers drawn without some of their effects, because a
+    /// limit on effects was reached (see [`Renderer`](crate::Renderer)). A
+    /// layer that is not made keeps its opacity, item by item, and its
+    /// clip when that is a plain rectangle.
     pub fn effects_dropped(&self) -> usize {
         self.effects_dropped
     }

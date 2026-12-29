@@ -713,6 +713,9 @@ GradientKind | enum [non_exhaustive] | { Linear{angle_deg: f32}, Radial{cx: f32,
 GradientSpread | enum [non_exhaustive] | { Pad, Repeat, Reflect }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+GroupEffects | struct [non_exhaustive] | { opacity: f32, filter: Vec<FilterFn>, clip: Option<ClipPath>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, blend_mode: Option<BlendMode>, isolate: bool }
+    traits: Clone, Debug, Default
+    auto: Send, Sync, Unpin
 GuideEntry | struct [non_exhaustive] | { kind: String, title: String, href: String, fragment: Option<String>, chapter_index: Option<usize> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -786,7 +789,7 @@ ImagePlacement | struct | {  ..private }
 ImageRendering | enum [non_exhaustive] | { Auto, Pixelated }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-Item | enum [non_exhaustive] | { Glyphs(GlyphRun<'a>), Rect(RectView<'a>), Image(&'a ImagePlacement) }
+Item | enum [non_exhaustive] | { Glyphs(GlyphRun<'a>), Rect(RectView<'a>), Image(&'a ImagePlacement), PushLayer(Layer<'a>), PopLayer }
     traits: Clone, Copy, Debug
     auto: Send, Sync, Unpin
     .bounds:fn(self: &Self) -> Rect
@@ -798,6 +801,13 @@ ItemMut | enum [non_exhaustive] | { Glyph(GlyphMut<'a>), Rect(&'a mut RectPlacem
 Items | struct | {  ..private }
     traits: Clone, Debug, DoubleEndedIterator, FusedIterator, Iterator
     auto: Send, Sync, Unpin
+Layer | struct | {  ..private }
+    traits: Clone, Copy, Debug
+    auto: Send, Sync, Unpin
+    .bounds:fn(self: &Self) -> Rect
+    .frame:fn(self: &Self) -> Rect
+    .transform:fn(self: &Self) -> Option<Transform>
+    .effects:fn(self: &Self) -> &'a GroupEffects
 Layout | struct [non_exhaustive] | { pages: Vec<Page>, warnings: Vec<LayoutWarning> ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
@@ -1074,6 +1084,7 @@ Rect | struct | { x: f32, y: f32, width: f32, height: f32 }
 RectPlacement | struct | {  ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
+    .paint_bounds:fn(self: &Self) -> Rect
     .rect:fn(self: &Self) -> Rect
     .color:fn(self: &Self) -> Color
     .corner_radii:fn(self: &Self) -> [f32; 4]
@@ -1737,6 +1748,9 @@ display::Gradient | struct [non_exhaustive] | { kind: GradientKind, stops: Vec<(
 display::GradientKind | enum [non_exhaustive] | { Linear{angle_deg: f32}, Radial{cx: f32, cy: f32, radius: f32}, Conic{cx: f32, cy: f32, from_deg: f32} }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+display::GroupEffects | struct [non_exhaustive] | { opacity: f32, filter: Vec<FilterFn>, clip: Option<ClipPath>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, blend_mode: Option<BlendMode>, isolate: bool }
+    traits: Clone, Debug, Default
+    auto: Send, Sync, Unpin
 display::ImageHandle | struct | {  ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
@@ -1786,7 +1800,7 @@ display::ImagePlacement | struct | {  ..private }
 display::ImageRendering | enum [non_exhaustive] | { Auto, Pixelated }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-display::Item | enum [non_exhaustive] | { Glyphs(GlyphRun<'a>), Rect(RectView<'a>), Image(&'a ImagePlacement) }
+display::Item | enum [non_exhaustive] | { Glyphs(GlyphRun<'a>), Rect(RectView<'a>), Image(&'a ImagePlacement), PushLayer(Layer<'a>), PopLayer }
     traits: Clone, Copy, Debug
     auto: Send, Sync, Unpin
     .bounds:fn(self: &Self) -> Rect
@@ -1798,6 +1812,13 @@ display::ItemMut | enum [non_exhaustive] | { Glyph(GlyphMut<'a>), Rect(&'a mut R
 display::Items | struct | {  ..private }
     traits: Clone, Debug, DoubleEndedIterator, FusedIterator, Iterator
     auto: Send, Sync, Unpin
+display::Layer | struct | {  ..private }
+    traits: Clone, Copy, Debug
+    auto: Send, Sync, Unpin
+    .bounds:fn(self: &Self) -> Rect
+    .frame:fn(self: &Self) -> Rect
+    .transform:fn(self: &Self) -> Option<Transform>
+    .effects:fn(self: &Self) -> &'a GroupEffects
 display::LeftOutImage | struct [non_exhaustive] | { id: ImageId, href: Option<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1901,6 +1922,7 @@ display::Rect | struct | { x: f32, y: f32, width: f32, height: f32 }
 display::RectPlacement | struct | {  ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
+    .paint_bounds:fn(self: &Self) -> Rect
     .rect:fn(self: &Self) -> Rect
     .color:fn(self: &Self) -> Color
     .corner_radii:fn(self: &Self) -> [f32; 4]

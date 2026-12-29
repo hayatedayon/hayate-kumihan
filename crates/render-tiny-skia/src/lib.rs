@@ -7,6 +7,7 @@
 #![warn(missing_docs)]
 
 mod images;
+mod layers;
 mod preload;
 mod report;
 mod sample;
@@ -20,7 +21,7 @@ pub use report::{ImageFailure, PixelRect, RenderOptions, RenderReport, Rendered,
 
 use hayate_kumihan::{
     CancelToken, Color, Error, ErrorKind, FontId, Fonts, Glyph, GlyphFlags, GlyphImage,
-    GlyphImageKind, ImagePlacement, ImageRendering, Item, Page, RectPlacement, Result,
+    GlyphImageKind, ImagePlacement, ImageRendering, Item, Layer, Page, RectPlacement, Result,
 };
 
 use hayate_kumihan::display::{
@@ -247,6 +248,14 @@ fn catch_render<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 ///   past the total is drawn without its effects. The total starts again from
 ///   zero for every drawing, and a window counts the whole page, so a window
 ///   drops the same effects as the whole page does.
+/// - A [layer](hayate_kumihan::Layer) of a group of items is at most 16 Mpx,
+///   at most 4 layers are alive inside one another and together at most
+///   32 Mpx, and a page gets at most 1024 of them. A layer adds its pixels x
+///   (1 + the number of `drop-shadow()` and `blur()` filters) to the total.
+///   One that would go past a bound is not made: its items are drawn straight
+///   on the page with its opacity and, when it is a plain rectangle, its clip,
+///   and without its filters, masks and blending. A clip that is a plain
+///   rectangle needs no layer.
 ///
 /// A page drawn in tiles therefore costs up to the number of tiles times the
 /// budget: a window works out only what it shows and what that reads, but an
@@ -534,7 +543,16 @@ impl Renderer {
         let Some(window) = placing.window else {
             target.fill(background);
             // `page.items()` is already in painting order.
-            self.draw_items(page.fonts(), target, pieces(page), scale, (0, 0), None);
+            let size = (placing.page_width, placing.page_height);
+            self.draw_items(
+                page.fonts(),
+                target,
+                pieces(page),
+                scale,
+                (0, 0),
+                None,
+                size,
+            );
             return Ok(());
         };
 
@@ -554,7 +572,9 @@ impl Renderer {
         )
         .intersection(page_area);
         if shown.is_empty() {
-            self.report.items_skipped = pieces(page).count();
+            self.report.items_skipped = pieces(page)
+                .filter(|piece| !matches!(piece, Piece::Push(_) | Piece::Pop))
+                .count();
             return Ok(());
         }
         let needed = self.backdrop_reach(page, scale, shown, page_area);
@@ -588,6 +608,7 @@ impl Renderer {
             scale,
             origin,
             Some(drawn),
+            (placing.page_width, placing.page_height),
         );
 
         // 途中でやめた紙は、覚えに残さない。
@@ -1014,6 +1035,7 @@ fn item_box(piece: &Piece<'_>, scale: f32) -> (f32, f32, f32, f32) {
             let b = img.rect();
             (b.x, b.y, b.width, b.height)
         }
+        Piece::Push(_) | Piece::Pop => (0.0, 0.0, 0.0, 0.0),
     }
 }
 
@@ -1098,6 +1120,10 @@ enum Piece<'a> {
     Glyph(Glyph<'a>, Option<Box<DisplayEffects>>),
     Rect(RectPlacement),
     Image(Cow<'a, ImagePlacement>),
+    /// The start of a layer; see `layers.rs`.
+    Push(Layer<'a>),
+    /// The end of the innermost layer.
+    Pop,
 }
 
 impl Piece<'_> {
@@ -1106,9 +1132,13 @@ impl Piece<'_> {
             Piece::Glyph(g, own) => own.as_deref().unwrap_or(g.effects()),
             Piece::Rect(r) => r.effects(),
             Piece::Image(img) => img.effects(),
+            Piece::Push(_) | Piece::Pop => NONE.get_or_init(DisplayEffects::default),
         }
     }
 }
+
+/// What a piece that is not an item has for effects.
+static NONE: std::sync::OnceLock<DisplayEffects> = std::sync::OnceLock::new();
 
 /// The pieces of a page, in painting order. Written out as one loop rather
 /// than with `flat_map`, which costs more for every glyph.
@@ -1123,6 +1153,8 @@ fn pieces(page: &Page) -> impl Iterator<Item = Piece<'_>> + Clone {
             Item::Glyphs(run) => glyphs = Some(run.glyphs()),
             Item::Rect(r) => return Some(Piece::Rect(r.to_placement())),
             Item::Image(img) => return Some(Piece::Image(Cow::Borrowed(img))),
+            Item::PushLayer(layer) => return Some(Piece::Push(layer)),
+            Item::PopLayer => return Some(Piece::Pop),
             // A kind of item this renderer does not know is not drawn.
             _ => {}
         }
@@ -1171,6 +1203,7 @@ fn scaled_piece(piece: Piece<'_>, scale: f32) -> Piece<'_> {
             }
             Piece::Image(Cow::Owned(img))
         }
+        marker @ (Piece::Push(_) | Piece::Pop) => marker,
     }
 }
 
@@ -1426,6 +1459,8 @@ fn shift_piece<'a>(piece: &'a Piece<'_>, dx: f32, dy: f32, scale: f32) -> Piece<
             let rect = moved(img.rect());
             Piece::Image(Cow::Owned(img.as_ref().clone().with_rect(rect)))
         }
+        Piece::Push(layer) => Piece::Push(*layer),
+        Piece::Pop => Piece::Pop,
     }
 }
 
@@ -1469,6 +1504,7 @@ fn move_piece(piece: Piece<'_>, dx: f32, dy: f32, scale: f32) -> Piece<'_> {
             }
             Piece::Image(Cow::Owned(img))
         }
+        marker @ (Piece::Push(_) | Piece::Pop) => marker,
     }
 }
 
@@ -1806,6 +1842,12 @@ impl Plain {
                     line: Ok(None),
                 }
             }
+            // 項目でない印は描かない。
+            Piece::Push(_) | Piece::Pop => Self {
+                area: Area::sized(0, 0, 0, 0),
+                glyph: None,
+                line: Ok(None),
+            },
         }
     }
 
@@ -1825,6 +1867,7 @@ impl Plain {
             (Piece::Glyph(..), _) => return Err(Miss::Glyph),
             (Piece::Rect(r), _) => draw_rect(pixmap, r, images.cancel.as_ref()),
             (Piece::Image(img), _) => draw_image(pixmap, img, images).map_err(Miss::Image)?,
+            (Piece::Push(_) | Piece::Pop, _) => {}
         }
         Ok(())
     }
@@ -1899,6 +1942,7 @@ impl Renderer {
     /// and nothing else are drawn in two passes, all fills and then all lines
     /// (or the other way round), so that no glyph covers the line or the fill
     /// of its neighbour.
+    #[allow(clippy::too_many_arguments)]
     fn draw_items<'a>(
         &mut self,
         fonts: Option<&Fonts>,
@@ -1907,14 +1951,51 @@ impl Renderer {
         scale: f32,
         origin: (i64, i64),
         drawn: Option<Area>,
+        page: (u32, u32),
     ) {
         let mut pieces = pieces.peekable();
+        let mut around = layers::Around::new(page);
+        self.draw_pieces(
+            fonts,
+            pixmap,
+            &mut pieces,
+            scale,
+            origin,
+            drawn,
+            &mut around,
+        );
+    }
+
+    /// Draw the pieces up to the end of the layer they are in, or to the end.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pieces<'a>(
+        &mut self,
+        fonts: Option<&Fonts>,
+        pixmap: &mut tiny_skia::PixmapMut<'_>,
+        pieces: &mut std::iter::Peekable<impl Iterator<Item = Piece<'a>>>,
+        scale: f32,
+        origin: (i64, i64),
+        drawn: Option<Area>,
+        around: &mut layers::Around,
+    ) {
         while !stopped(self.images.cancel.as_ref()) {
             let Some(first) = pieces.next() else {
                 break;
             };
+            match first {
+                Piece::Push(layer) => {
+                    self.draw_layer(fonts, pixmap, layer, pieces, scale, origin, drawn, around);
+                    continue;
+                }
+                Piece::Pop => break,
+                _ => {}
+            }
             let Some(stroke) = line_only(&first) else {
-                self.draw_item(fonts, pixmap, first, scale, origin, drawn);
+                if around.restricts() {
+                    self.draw_item_under(fonts, pixmap, first, scale, origin, drawn, *around);
+                } else {
+                    self.draw_item(fonts, pixmap, first, scale, origin, drawn);
+                }
                 continue;
             };
             let parts = if stroke.order == StrokeOrder::BelowFill {
@@ -1925,8 +2006,59 @@ impl Renderer {
             let rest =
                 std::iter::from_fn(|| pieces.next_if(|piece| line_only(piece) == Some(stroke)));
             let run = std::iter::once(first).chain(rest);
-            self.draw_lined_run(fonts, pixmap, run, parts, scale, origin, drawn);
+            if around.restricts() {
+                let run: Vec<_> = run.collect();
+                self.draw_run_under(fonts, pixmap, run, parts, scale, origin, drawn, *around);
+            } else {
+                self.draw_lined_run(fonts, pixmap, run, parts, scale, origin, drawn);
+            }
         }
+    }
+
+    /// [`Renderer::draw_item`] under a clip or a share of alpha.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_item_under(
+        &mut self,
+        fonts: Option<&Fonts>,
+        pixmap: &mut tiny_skia::PixmapMut<'_>,
+        piece: Piece<'_>,
+        scale: f32,
+        origin: (i64, i64),
+        drawn: Option<Area>,
+        around: layers::Around,
+    ) {
+        let area = layers::reach_of(&piece, scale, around.page_size());
+        self.restricted(pixmap, area, origin, around, |renderer, pixmap| {
+            renderer.draw_item(fonts, pixmap, piece, scale, origin, drawn);
+        });
+    }
+
+    /// [`Renderer::draw_lined_run`] under a clip or a share of alpha.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_run_under(
+        &mut self,
+        fonts: Option<&Fonts>,
+        pixmap: &mut tiny_skia::PixmapMut<'_>,
+        run: Vec<Piece<'_>>,
+        parts: [Part; 2],
+        scale: f32,
+        origin: (i64, i64),
+        drawn: Option<Area>,
+        around: layers::Around,
+    ) {
+        let area = run
+            .iter()
+            .map(|piece| layers::reach_of(piece, scale, around.page_size()))
+            .reduce(|a, b| a.union(b))
+            .unwrap_or(Area::sized(0, 0, 0, 0));
+        self.restricted(pixmap, area, origin, around, |renderer, pixmap| {
+            let run = run.into_iter();
+            renderer.draw_lined_run(fonts, pixmap, run, parts, scale, origin, drawn);
+        });
     }
 
     /// Draw glyphs that have only a stroke in the two passes of `parts`. Each
@@ -4220,7 +4352,8 @@ mod cancel_tests {
 
     thread_local! {
         /// あと何回 [`stopped`] を通ったら印を立てるか。テストが、止まる場所を 1 つずつ選ぶ。
-        static UNTIL_CANCEL: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+        pub(crate) static UNTIL_CANCEL: std::cell::Cell<Option<u32>> =
+            const { std::cell::Cell::new(None) };
     }
 
     pub(crate) fn count_down(token: &CancelToken) {

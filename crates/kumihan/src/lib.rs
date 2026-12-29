@@ -667,8 +667,8 @@ pub(crate) use display::DisplayItem;
 #[cfg(test)]
 pub(crate) use display::GlyphPlacement;
 pub use display::{
-    EncodedImage, Glyph, GlyphRun, ImageHandle, ImagePlacement, Item, Items, LineBox, LinkArea,
-    Page, Rect, RectPlacement, RectView, SelfContainedSvg,
+    EncodedImage, Glyph, GlyphRun, GroupEffects, ImageHandle, ImagePlacement, Item, Items, Layer,
+    LineBox, LinkArea, Page, Rect, RectPlacement, RectView, SelfContainedSvg,
 };
 pub use error::{Error, ErrorKind, Result};
 pub use fingerprint::BookFingerprint;
@@ -3222,6 +3222,7 @@ fn merge_scroll_pages(
         links: Vec::new(),
         lines: Vec::new(),
         ligatures: None,
+        groups: None,
         spread_pages: Vec::new(),
         chapter_index,
         char_start: CharOffset::new(0),
@@ -3936,6 +3937,7 @@ mod tests {
             links: Vec::new(),
             lines: Vec::new(),
             ligatures: None,
+            groups: None,
             spread_pages: Vec::new(),
             chapter_index,
             char_start: CharOffset::new(char_start),
