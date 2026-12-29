@@ -2805,7 +2805,9 @@ fn push_vertical_text(
         }
         TextOrientation::Mixed | TextOrientation::Other => {}
     }
-    let mut run = String::new();
+    // 字をまとめて整形する区間は、本文の `run_start..at`（バイト）。写しを作らない。
+    let mut run_start = 0usize;
+    let mut at = 0usize;
     let mut run_offset = base_offset;
     let mut consumed = 0usize;
     let mut chars = text.chars().peekable();
@@ -2824,81 +2826,75 @@ fn push_vertical_text(
     if !in_block && has_mark_to_place(text) {
         positioned_chars(text.chars(), base_offset, &mut own);
     }
-    let flush =
-        |shaper: &mut Shaper, run: &mut String, run_offset: usize, items: &mut Vec<Item>| {
-            if !run.is_empty() {
-                let mut glyphs = shaper.shape(run, size, true, style, run_offset);
-                if has_mark_to_place(run) {
-                    let block = std::mem::take(&mut shaper.block_chars);
-                    // 段落の字は本文の位置で、渡された本文の字は組む文字列の番号で並ぶ。
-                    let plain = shaper.plain.take();
-                    let (around, map) = if in_block {
-                        (&block, plain.as_ref())
-                    } else {
-                        (&own, None)
-                    };
-                    turn_latin_marks(shaper, &mut glyphs, around, map, size, style);
-                    shaper.plain = plain;
-                    shaper.block_chars = block;
-                }
-                word_joins::mark_spaced_words(&mut glyphs, run, run_offset);
-                let keep = shaper.keep_blanks;
-                let mut breaks =
-                    vertical_soft_breaks(shaper, run, run_offset, &glyphs, size, style)
-                        .into_iter()
-                        .peekable();
-                for (i, g) in glyphs.into_iter().enumerate() {
-                    if let Some((_, hyphen)) = breaks.next_if(|(at, _)| *at == i) {
-                        items.push(Item::Hyphen {
-                            glyph: hyphen,
-                            active: false,
-                        });
-                    }
-                    match g.ch {
-                        ' ' | '\u{3000}' if keep => items.push(blank_glyph(g, size)),
-                        // Keep blanks as space: ASCII space is narrow,
-                        // full-width space is one cell.
-                        ' ' => items.push(Item::Space(size * 0.3, false)),
-                        '\u{3000}' => items.push(Item::Space(size, true)),
-                        _ => push_spaced(items, Item::Glyph(g), size, true, style.shape.autospace),
-                    }
-                }
-                run.clear();
+    let flush = |shaper: &mut Shaper, run: &str, run_offset: usize, items: &mut Vec<Item>| {
+        if !run.is_empty() {
+            let mut glyphs = shaper.shape(run, size, true, style, run_offset);
+            if has_mark_to_place(run) {
+                let block = std::mem::take(&mut shaper.block_chars);
+                // 段落の字は本文の位置で、渡された本文の字は組む文字列の番号で並ぶ。
+                let plain = shaper.plain.take();
+                let (around, map) = if in_block {
+                    (&block, plain.as_ref())
+                } else {
+                    (&own, None)
+                };
+                turn_latin_marks(shaper, &mut glyphs, around, map, size, style);
+                shaper.plain = plain;
+                shaper.block_chars = block;
             }
-        };
+            word_joins::mark_spaced_words(&mut glyphs, run, run_offset);
+            let keep = shaper.keep_blanks;
+            let mut breaks = vertical_soft_breaks(shaper, run, run_offset, &glyphs, size, style)
+                .into_iter()
+                .peekable();
+            for (i, g) in glyphs.into_iter().enumerate() {
+                if let Some((_, hyphen)) = breaks.next_if(|(at, _)| *at == i) {
+                    items.push(Item::Hyphen {
+                        glyph: hyphen,
+                        active: false,
+                    });
+                }
+                match g.ch {
+                    ' ' | '\u{3000}' if keep => items.push(blank_glyph(g, size)),
+                    // Keep blanks as space: ASCII space is narrow,
+                    // full-width space is one cell.
+                    ' ' => items.push(Item::Space(size * 0.3, false)),
+                    '\u{3000}' => items.push(Item::Space(size, true)),
+                    _ => push_spaced(items, Item::Glyph(g), size, true, style.shape.autospace),
+                }
+            }
+        }
+    };
     while let Some(c) = chars.next() {
         if c.is_ascii_digit() {
             let digit_offset = base_offset + consumed;
-            let mut digits = String::new();
-            digits.push(c);
-            consumed += 1;
-            while let Some(&n) = chars.peek() {
-                if n.is_ascii_digit() {
-                    digits.push(chars.next().unwrap());
-                    consumed += 1;
-                } else {
-                    break;
-                }
+            let first = at;
+            at += 1;
+            while chars.next_if(char::is_ascii_digit).is_some() {
+                at += 1;
             }
-            flush(shaper, &mut run, run_offset, items);
+            consumed += at - first;
+            flush(shaper, &text[run_start..first], run_offset, items);
+            let digits = &text[first..at];
+            run_start = at;
             if digits.len() <= 2 {
-                items.push(shaper.shape_tcy(&digits, size, style, digit_offset));
+                items.push(shaper.shape_tcy(digits, size, style, digit_offset));
             } else {
                 items.push(Item::Sideways(
-                    shaper.shape(&digits, size, false, style, digit_offset),
+                    shaper.shape(digits, size, false, style, digit_offset),
                     None,
                 ));
             }
             run_offset = base_offset + consumed;
         } else {
-            if run.is_empty() {
+            if run_start == at {
                 run_offset = base_offset + consumed;
             }
-            run.push(c);
+            at += c.len_utf8();
             consumed += 1;
         }
     }
-    flush(shaper, &mut run, run_offset, items);
+    flush(shaper, &text[run_start..], run_offset, items);
     join_em_dash_pairs(items, from);
     if style.shape.keep_all {
         join_letter_units(items, from);
@@ -3007,8 +3003,11 @@ fn is_latin_mark(chars: &[(u32, char)], at: usize) -> bool {
 
 /// 前後の字を見て向きを決める記号を含むか。
 fn has_mark_to_place(text: &str) -> bool {
-    text.chars()
-        .any(|c| is_leader_dots(c) || shaper::is_dash(c))
+    // どの記号も UTF-8 の先頭が 0xE2 なので、そのバイトが無ければ字にほどかない。
+    text.as_bytes().contains(&0xe2)
+        && text
+            .chars()
+            .any(|c| is_leader_dots(c) || shaper::is_dash(c))
 }
 
 /// 行内の字と親の字のうち、本文の字だけを、本文の並びの (位置, 字) にする。
