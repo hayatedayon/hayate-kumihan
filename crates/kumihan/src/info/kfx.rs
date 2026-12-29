@@ -87,6 +87,8 @@ pub(super) fn read<R: Read + Seek>(
         },
         renditions: found.rendition.into_iter().collect(),
         warnings: Vec::new(),
+        cover_read: !found.drm,
+        all_warnings: false,
         navigation: contents,
     }))
 }

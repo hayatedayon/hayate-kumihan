@@ -216,6 +216,8 @@ BookInfo | struct [non_exhaustive] | {  ..private }
     .title:fn(self: &Self) -> &str
     .metadata:fn(self: &Self) -> &Metadata
     .cover:fn(self: &Self) -> Option<&Cover>
+    .is_cover_known:fn(self: &Self) -> bool
+    .has_all_warnings:fn(self: &Self) -> bool
     .writing_mode:fn(self: &Self) -> Option<WritingMode>
     .page_progression:fn(self: &Self) -> Option<PageProgressionDirection>
     .is_fixed_layout:fn(self: &Self) -> Option<bool>

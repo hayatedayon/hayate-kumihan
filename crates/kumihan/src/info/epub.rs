@@ -146,6 +146,8 @@ pub(super) fn read<R: Read + Seek>(
         protection,
         renditions,
         warnings: warnings.0,
+        cover_read: true,
+        all_warnings: false,
         navigation,
     })
 }

@@ -73,6 +73,9 @@ pub struct BookInfo {
     protection: Protection,
     renditions: Vec<PublicationRendition>,
     warnings: Vec<BookWarning>,
+    /// 表紙を読んだか。`warnings` が本を開いたときと同じか。
+    cover_read: bool,
+    all_warnings: bool,
     // 目次を読まない一覧の書誌が大きくならないように Box に入れる。
     navigation: Option<Box<BookNavigation>>,
 }
@@ -220,13 +223,29 @@ impl BookInfo {
         self.cover.as_ref()
     }
 
+    /// Whether [`BookInfo::cover`] says what the book has: `true` when it gives
+    /// a cover, or when a `None` means the book has none. It is `false` when the
+    /// cover was not looked for, as for a PDF read by [`open_info`], or could
+    /// not be read because the book is protected: open the book to know.
+    pub fn is_cover_known(&self) -> bool {
+        self.cover.is_some() || self.cover_read
+    }
+
+    /// Whether [`BookInfo::warnings`] is what [`Book::warnings`] would say.
+    /// The facts read without opening a book say `false`: open the book to
+    /// know.
+    pub fn has_all_warnings(&self) -> bool {
+        self.all_warnings
+    }
+
     /// The writing direction of the book, when it is known.
     ///
     /// [`Book::info`] always knows it. [`open_info`] does not read the
     /// stylesheets of an EPUB, so it says `Some(Vertical)` when the package
     /// document says so and `None` otherwise, never `Some(Horizontal)`: open
     /// the book to know. A `Some` is what opening the book would say. Of a
-    /// MOBI or AZW3 book it says `None`.
+    /// MOBI or AZW3 book it says `Some(Vertical)` when the header says so and
+    /// `None` otherwise, in the same way.
     pub fn writing_mode(&self) -> Option<WritingMode> {
         self.writing_mode
     }
@@ -328,6 +347,8 @@ impl BookInfo {
             protection: book.protection,
             renditions: book.renditions.clone(),
             warnings: book.warnings.clone(),
+            cover_read: true,
+            all_warnings: true,
             navigation: None,
         }
     }
@@ -347,6 +368,8 @@ impl BookInfo {
             protection,
             renditions: Vec::new(),
             warnings: Vec::new(),
+            cover_read: false,
+            all_warnings: false,
             navigation: None,
         }
     }

@@ -289,6 +289,8 @@ fn facts(information: Information, pages: usize, path: &Path) -> BookInfo {
             ..PublicationRendition::default()
         }],
         warnings: Vec::new(),
+        cover_read: false,
+        all_warnings: false,
         navigation: None,
     }
 }
@@ -440,6 +442,9 @@ mod tests {
 
     #[test]
     fn facts_read_in_part_are_those_of_the_whole_file() {
+        // PDF の書誌は表紙を読まないので、無いとは言えない。
+        let info = part(&saved(false, 8), None).unwrap();
+        assert!(!info.is_cover_known() && !info.has_all_warnings());
         for (index, bytes) in samples().iter().enumerate() {
             let found = part(bytes, None);
             assert!(found.is_some(), "sample {index} is not read in part");

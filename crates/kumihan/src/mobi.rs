@@ -1383,6 +1383,9 @@ struct Facts {
     fixed_layout: bool,
     /// The declared page progression (`rtl`).
     progression: Option<String>,
+    /// The declared writing mode: `horizontal-lr`, `horizontal-rl`,
+    /// `vertical-lr` or `vertical-rl`, in lower case.
+    writing_mode: String,
 }
 
 impl Facts {
@@ -1409,15 +1412,31 @@ impl Facts {
             first_image: fallback.and_then(|f| f.first_image).or(header.first_image),
             fixed_layout: text(122).is_some_and(|v| v.eq_ignore_ascii_case("true")),
             progression: text(527),
+            writing_mode: text(525).unwrap_or_default().to_ascii_lowercase(),
+        }
+    }
+
+    /// Whether the header says the lines run downward. A book it says nothing
+    /// of may still be vertical by its stylesheets.
+    fn vertical(&self) -> bool {
+        self.writing_mode.starts_with("vertical")
+    }
+
+    /// Which way the header says the pages are turned: its page progression,
+    /// or else the end of its writing mode.
+    fn declared_progression(&self) -> Option<PageProgressionDirection> {
+        let (rtl, ltr) = (PageProgressionDirection::Rtl, PageProgressionDirection::Ltr);
+        match self.progression.as_deref() {
+            Some(declared) => Some(if declared == "rtl" { rtl } else { ltr }),
+            None if self.writing_mode.ends_with("-rl") => Some(rtl),
+            None if self.writing_mode.ends_with("-lr") => Some(ltr),
+            None => None,
         }
     }
 
     fn page_progression(&self) -> PageProgressionDirection {
-        if self.progression.as_deref() == Some("rtl") {
-            PageProgressionDirection::Rtl
-        } else {
-            PageProgressionDirection::Ltr
-        }
+        self.declared_progression()
+            .unwrap_or(PageProgressionDirection::Ltr)
     }
 }
 
@@ -1439,6 +1458,8 @@ pub(crate) struct MobiBibliography {
     pub(crate) cover: Option<MobiCover>,
     /// `None` when the header gives none: the stylesheets then decide.
     pub(crate) page_progression: Option<PageProgressionDirection>,
+    /// The header says the book is vertical.
+    pub(crate) vertical: bool,
     pub(crate) fixed_layout: bool,
     /// The text is encrypted. Headers and images are not.
     pub(crate) drm: bool,
@@ -1489,10 +1510,8 @@ pub(crate) fn read_bibliography<R: Read + Seek>(
     };
     let drm = header.encryption != 0 || fallback.as_ref().is_some_and(|f| f.encryption != 0);
     let facts = Facts::of(&header, fallback.as_ref(), title_hint);
-    let page_progression = facts
-        .progression
-        .is_some()
-        .then(|| facts.page_progression());
+    let page_progression = facts.declared_progression();
+    let vertical = facts.vertical();
 
     // MOBI6 の章の区切りは本文の中にあるので、ここでは KF8 だけを読む。
     let kf8 = header.version >= 8 || header.skeleton_index.is_some();
@@ -1564,6 +1583,7 @@ pub(crate) fn read_bibliography<R: Read + Seek>(
         metadata: facts.metadata,
         cover,
         page_progression,
+        vertical,
         fixed_layout: facts.fixed_layout,
         drm,
     })
@@ -1656,11 +1676,12 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<BookParts
         return Err(Error::missing("mobi chapters"));
     }
     crate::html::warn_pictures_not_in_book(&mut book);
-    if book.css.to_ascii_lowercase().contains("vertical-rl")
+    if facts.vertical()
+        || book.css.to_ascii_lowercase().contains("vertical-rl")
         || book.css.to_ascii_lowercase().contains("vertical-lr")
     {
         book.vertical = true;
-        if facts.progression.is_none() {
+        if facts.declared_progression().is_none() {
             book.page_progression = PageProgressionDirection::Rtl;
         }
     }
@@ -2268,6 +2289,80 @@ mod tests {
         );
         // 100 回目で取り消し、その次は呼び元が終わりに見る 1 回だけである。
         assert_eq!(looks, 101);
+    }
+
+    /// `bytes` の見出しから欄 `without` を除き、書字方向の欄（525）を `value` にした本。
+    fn with_writing_mode(bytes: &[u8], without: u32, value: &str) -> Vec<u8> {
+        let db = PalmDb::parse(bytes).unwrap();
+        let records: Vec<Vec<u8>> = (0..db.records.len())
+            .map(|index| {
+                let mut record = db.record(index).unwrap().to_vec();
+                if record.get(16..20) != Some(b"MOBI".as_slice()) {
+                    return record;
+                }
+                let at = record.windows(4).position(|w| w == b"EXTH").unwrap();
+                let (length, count) = (
+                    be_u32(&record, at + 4).unwrap(),
+                    be_u32(&record, at + 8).unwrap(),
+                );
+                let mut next = at + 12;
+                for _ in 0..count {
+                    if be_u32(&record, next).unwrap() == without {
+                        record[next..next + 4].copy_from_slice(&999u32.to_be_bytes());
+                    }
+                    next += be_u32(&record, next + 4).unwrap() as usize;
+                }
+                let mut added = 525u32.to_be_bytes().to_vec();
+                added.extend_from_slice(&(8 + value.len() as u32).to_be_bytes());
+                added.extend_from_slice(value.as_bytes());
+                // 書名は見出しの欄より後ろにあるので、位置もずらす。
+                let name = be_u32(&record, 84).unwrap();
+                record[84..88].copy_from_slice(&(name + added.len() as u32).to_be_bytes());
+                record[at + 4..at + 8]
+                    .copy_from_slice(&(length + added.len() as u32).to_be_bytes());
+                record[at + 8..at + 12].copy_from_slice(&(count + 1).to_be_bytes());
+                record.splice(at + 12..at + 12, added);
+                record
+            })
+            .collect();
+        let records: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+        palmdb_with(&records)
+    }
+
+    #[test]
+    fn the_writing_mode_of_the_header_decides_before_the_stylesheets() {
+        use crate::WritingMode::Vertical;
+        use PageProgressionDirection::{Ltr, Rtl};
+        let across = include_bytes!("../tests/fixtures/sample.mobi");
+        let down = include_bytes!("../tests/fixtures/sample.azw3");
+        // （本、除く欄、書字方向の欄、開いた本の向き、頁の送り、開かずに分かる向き）
+        type Case = (
+            &'static [u8],
+            u32,
+            &'static str,
+            bool,
+            PageProgressionDirection,
+            bool,
+        );
+        let cases: [Case; 5] = [
+            (across, 0, "vertical-rl", true, Rtl, true),
+            (across, 0, "Vertical-LR", true, Ltr, true),
+            (across, 0, "horizontal-rl", false, Rtl, false),
+            (down, 527, "horizontal-lr", true, Ltr, false),
+            (down, 0, "horizontal-lr", true, Rtl, false),
+        ];
+        for (bytes, without, value, vertical, progression, told) in cases {
+            let bytes = with_writing_mode(bytes, without, value);
+            let book = parse_mobi_book(&bytes, "x").unwrap();
+            let what = format!("{value}, without {without}");
+            assert_eq!(book.vertical, vertical, "{what}");
+            assert_eq!(book.page_progression, progression, "{what}");
+            let info = crate::OpenOptions::default()
+                .open_info_reader(std::io::Cursor::new(&bytes), crate::Format::Mobi)
+                .unwrap();
+            assert_eq!(info.writing_mode(), told.then_some(Vertical), "{what}");
+            assert_eq!(info.page_progression(), Some(progression), "{what}");
+        }
     }
 
     fn fdst_record(flows: usize, declared: u32) -> Vec<u8> {

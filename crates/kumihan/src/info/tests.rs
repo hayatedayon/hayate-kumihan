@@ -23,6 +23,10 @@ pub(crate) fn assert_same_facts(fast: &BookInfo, opened: &BookInfo, what: &str) 
     if fast.warnings.is_empty() {
         fast.warnings = opened.warnings.clone();
     }
+    // Whether something was looked for is the fast reading's own to say; what
+    // it gives is compared above and below.
+    fast.cover_read = opened.cover_read;
+    fast.all_warnings = opened.all_warnings;
     assert_eq!(&fast, opened, "{what}");
 }
 
@@ -629,7 +633,12 @@ mod zips {
         assert_eq!(info.writing_mode(), Some(WritingMode::Horizontal));
         assert_eq!(info.cover().unwrap().href(), "p2.png");
         assert_eq!(info.cover().unwrap().width(), Some(5));
-        assert_eq!(info, open_bytes(&bytes, Format::Cbz).unwrap().info());
+        let opened = open_bytes(&bytes, Format::Cbz).unwrap().info();
+        assert!(opened.is_cover_known() && opened.has_all_warnings());
+        assert!(info.is_cover_known() && !info.has_all_warnings());
+        let mut opened = opened;
+        opened.all_warnings = false;
+        assert_eq!(info, opened);
         assert_eq!(info, info_of(&bytes, Format::Zip));
     }
 

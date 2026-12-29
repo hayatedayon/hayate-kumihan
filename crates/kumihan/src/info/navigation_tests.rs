@@ -539,6 +539,8 @@ mod mobi {
         assert_eq!(info.navigation().unwrap().toc(), book.toc());
         let mut facts = info.clone();
         facts.navigation = None;
+        // 全部開いて読んだ書誌は、表紙も警告も開いた本と同じだと言う。
+        assert!(facts.has_all_warnings() && facts.is_cover_known());
         assert_eq!(facts, book.info());
     }
 

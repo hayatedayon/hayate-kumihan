@@ -110,6 +110,8 @@ pub(super) fn read<R: Read + Seek>(
         },
         renditions: vec![comic_rendition("application/x-cbz")],
         warnings: Vec::new(),
+        cover_read: true,
+        all_warnings: false,
         navigation: navigation.then(|| {
             Box::new(BookNavigation {
                 toc: Vec::new(),

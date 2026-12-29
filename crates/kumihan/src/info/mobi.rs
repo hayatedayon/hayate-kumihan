@@ -11,6 +11,7 @@ use crate::book::Result;
 use crate::formats::Format;
 use crate::mobi::{chapter_href, read_bibliography};
 use crate::Protection;
+use crate::WritingMode;
 
 /// When `navigation` asks for contents that cannot be told without the text,
 /// the facts come with none: the book is then to be opened.
@@ -55,8 +56,9 @@ pub(super) fn read<R: Read + Seek>(
         title: found.title,
         metadata: found.metadata,
         cover,
-        // The stylesheets, which say it, are in the text that is not read.
-        writing_mode: None,
+        // A book the header says nothing of may be vertical by its
+        // stylesheets, which are in the text that is not read.
+        writing_mode: found.vertical.then_some(WritingMode::Vertical),
         page_progression: found.page_progression,
         fixed_layout: Some(found.fixed_layout),
         // Chapters come from the text too, or from an index read for the
@@ -69,6 +71,8 @@ pub(super) fn read<R: Read + Seek>(
         },
         renditions: Vec::new(),
         warnings: Vec::new(),
+        cover_read: true,
+        all_warnings: false,
         navigation: contents,
     })
 }
