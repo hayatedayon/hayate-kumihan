@@ -153,13 +153,21 @@ impl<'a> Source<'a> {
     }
 }
 
+/// 列の全部の [`Taps`] を、混ぜる画素の並び方に合わせて詰めた物。
 enum ColTaps {
-    Half { start: usize, len: usize },
+    /// どの列も、続く 2 画素を半分ずつ混ぜる（2 分の 1 の縮小）。
+    Half {
+        start: usize,
+        len: usize,
+    },
+    /// どの列も、隣り合う 2 画素までを混ぜる。
     N2(Vec<Tap2>),
+    /// どの列も、隣り合う 3 画素までを混ぜる。
     N3(Vec<Tap3>),
     Many(Vec<Taps>),
 }
 
+/// どの列も隣り合う 2 画素に収まれば、詰めて返す。`start + 1` は `size` より小さい。
 fn try_pack_n2(columns: &[Taps], size: u32) -> Option<Vec<Tap2>> {
     if size < 2 {
         return None;
@@ -191,6 +199,7 @@ fn try_pack_n2(columns: &[Taps], size: u32) -> Option<Vec<Tap2>> {
     Some(out)
 }
 
+/// どの列も隣り合う 3 画素に収まれば、詰めて返す。`start + 2` は `size` より小さい。
 fn try_pack_n3(columns: &[Taps], size: u32) -> Option<Vec<Tap3>> {
     if size < 3 {
         return None;
@@ -257,6 +266,7 @@ impl ColTaps {
     }
 }
 
+/// 8 つの値を、重みを付けて 2 つずつ混ぜる。重みは [`ONE`] までなので `i16` に収まる。
 #[inline]
 fn mix2_x8(a0: [i16; 8], a1: [i16; 8], w0: [i16; 8], w1: [i16; 8], dst: &mut [u16]) {
     for i in 0..8 {
@@ -267,6 +277,7 @@ fn mix2_x8(a0: [i16; 8], a1: [i16; 8], w0: [i16; 8], w1: [i16; 8], dst: &mut [u1
     }
 }
 
+/// 8 つの値を、重みを付けて 3 つずつ混ぜる。
 #[inline]
 fn mix3_x8(
     a0: [i16; 8],
@@ -436,16 +447,16 @@ fn across_col<const C: usize>(row: &[u8], cols: &ColTaps, size: usize, out: &mut
         ColTaps::Half { start, len } => across_half::<C>(row, *start, *len, out),
         ColTaps::N2(c) => across_n2::<C>(row, c, size, out),
         ColTaps::N3(c) => across_n3::<C>(row, c, size, out),
-        ColTaps::Many(c) => across::<C, MAX_TAPS>(row, c, out),
+        ColTaps::Many(c) => across::<C>(row, c, out),
     }
 }
 
-/// 元の 1 行を横に混ぜる（8 ビットの小数を付けた値）。`C` は 1 画素のバイト数。`N` はどの列の画素の
-/// 数よりも小さくない数で、余る分は重みが 0。回る数を型で決めると、列ごとの分岐が無くなる。
-fn across<const C: usize, const N: usize>(row: &[u8], columns: &[Taps], out: &mut [u16]) {
+/// 元の 1 行を横に混ぜる（8 ビットの小数を付けた値）。`C` は 1 画素のバイト数。混ぜる画素が
+/// [`MAX_TAPS`] より少ない列は、余る分の重みが 0。
+fn across<const C: usize>(row: &[u8], columns: &[Taps], out: &mut [u16]) {
     for (taps, out) in columns.iter().zip(out.as_chunks_mut::<C>().0) {
         let mut sum = [ONE >> 7; C];
-        for (&at, &weight) in taps.at.iter().zip(&taps.weight).take(N) {
+        for (&at, &weight) in taps.at.iter().zip(&taps.weight) {
             let pixel = row
                 .get(at as usize * C..)
                 .and_then(<[u8]>::first_chunk::<C>);
@@ -565,6 +576,7 @@ fn mix<const C: usize>(
         return;
     }
     let stride = (source_width as usize).saturating_mul(C);
+    // 横に混ぜた行。隣の行は同じ元の行を使うので、少しだけ覚える。
     let mut kept: Vec<(u32, Vec<u16>)> = Vec::new();
     let mut next = 0;
     let mut sum = Vec::new();
@@ -624,6 +636,7 @@ fn slot_for(
     }
 }
 
+/// 横に混ぜた行 `slots` を縦に混ぜ、1 行の画素にする。2 行を混ぜるときが一番多い。
 fn blend_row(
     kept: &[(u32, Vec<u16>)],
     slots: &[usize],
@@ -649,6 +662,7 @@ fn blend_row(
     blend_row_more(kept, slots, weights, sum, out);
 }
 
+/// [`blend_row`] の、2 行でないとき。
 fn blend_row_more(
     kept: &[(u32, Vec<u16>)],
     slots: &[usize],
@@ -685,6 +699,15 @@ fn blend_row_more(
 
 /// 混ぜた RGBA の行の並びを、左上を `at` にして置く。
 fn put_rgba(pixmap: &mut tiny_skia::PixmapMut<'_>, band: &[u8], columns: usize, at: (i64, i64)) {
+    let rows = band.len() / (columns * 4).max(1);
+    // 描く先に重ならない物は置かない。`draw_pixmap` は、幅か高さが 1 の絵がちょうど外側に
+    // 隣り合うときに、端の画素へ描くことがある。
+    let apart = |at: i64, length: usize, limit: u32| {
+        at >= i64::from(limit) || at.saturating_add(length as i64) <= 0
+    };
+    if apart(at.0, columns, pixmap.width()) || apart(at.1, rows, pixmap.height()) {
+        return;
+    }
     // 不透明な画素を重ねた結果は、その画素そのもの。行ごとに写す。
     let opaque = band.as_chunks::<4>().0.chunks(64).all(|chunk| {
         let mut and_all = u32::MAX;
@@ -697,7 +720,6 @@ fn put_rgba(pixmap: &mut tiny_skia::PixmapMut<'_>, band: &[u8], columns: usize, 
         copy_rows(pixmap, band, columns, at);
         return;
     }
-    let rows = band.len() / (columns * 4);
     let Some(made) = tiny_skia::PixmapRef::from_bytes(band, columns as u32, rows as u32) else {
         return;
     };
@@ -735,6 +757,10 @@ fn copy_rows(
         .saturating_sub(skipped(x))
         .min(width.saturating_sub(kept(x)))
         * 4;
+    // 横に重ならない物は写さない。ここを過ぎれば、下の掛け算はあふれない。
+    if length == 0 {
+        return;
+    }
     let data = pixmap.data_mut();
     for (row, to) in made
         .chunks_exact(columns * 4)
@@ -771,6 +797,10 @@ fn copy_gray_rows(
     let length = columns
         .saturating_sub(skipped(x))
         .min(width.saturating_sub(kept(x)));
+    // 横に重ならない物は写さない。ここを過ぎれば、下の掛け算はあふれない。
+    if length == 0 {
+        return;
+    }
     let data = pixmap.data_mut();
     for (row, to) in made
         .chunks_exact(columns.max(1))
@@ -1428,6 +1458,49 @@ mod tests {
                 false,
             );
         }
+    }
+
+    /// 描く先のちょうど外側に隣り合う絵は、端の画素も変えない。
+    #[test]
+    fn a_picture_beside_the_canvas_draws_nothing() {
+        let all = |length| super::Span { start: 0.0, length };
+        for alpha in [255, 128] {
+            for (w, h) in [(1, 6), (6, 1), (3, 6), (6, 3)] {
+                let mut picture = tiny_skia::Pixmap::new(w, h).unwrap();
+                picture.fill(tiny_skia::Color::from_rgba8(0, 0, 0, alpha));
+                let mut canvas = tiny_skia::Pixmap::new(4, 4).unwrap();
+                canvas.fill(tiny_skia::Color::WHITE);
+                let (across, down) = (w as f32, h as f32);
+                for (left, top) in [(-across, 0.0), (4.0, 0.0), (0.0, -down), (0.0, 4.0)] {
+                    let mut drawn = canvas.clone();
+                    super::draw(
+                        &mut drawn.as_mut(),
+                        super::Source::Rgba(picture.as_ref()),
+                        (left, top, across, down),
+                        (all(across), all(down)),
+                        false,
+                        None,
+                    );
+                    assert_eq!(drawn.data(), canvas.data(), "{alpha} {w}x{h} {left} {top}");
+                }
+            }
+        }
+    }
+
+    /// とても遠い位置へ写しても、位置の計算があふれない。
+    #[test]
+    fn copying_far_away_does_not_overflow() {
+        let mut canvas = tiny_skia::Pixmap::new(5, 5).unwrap();
+        let made = [200; 3 * 3 * 4];
+        let far = [i64::MIN, i64::MIN + 1, -4, 5, i64::MAX];
+        for x in far {
+            for y in far.into_iter().chain([0]) {
+                super::copy_rows(&mut canvas.as_mut(), &made, 3, (x, y));
+                super::copy_gray_rows(&mut canvas.as_mut(), &made[..9], 3, (x, y));
+                super::put_rgba(&mut canvas.as_mut(), &made, 3, (x, y));
+            }
+        }
+        assert!(canvas.data().iter().all(|&value| value == 0));
     }
 
     #[test]
