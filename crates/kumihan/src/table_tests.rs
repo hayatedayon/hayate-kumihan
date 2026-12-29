@@ -2285,6 +2285,85 @@ fn splitting_a_long_cell_takes_time_in_proportion_to_its_text() {
 }
 
 #[test]
+fn a_row_of_several_cells_taller_than_a_page_is_split() {
+    let (left, right) = (long_text("左"), long_text("右"));
+    let body = format!("<table><tr><td>{left}</td><td>{right}</td></tr></table>");
+    for vertical in [false, true] {
+        for css in [
+            "td { border: 1px solid }",
+            "table { border-collapse: collapse } td { border: 1px solid }",
+        ] {
+            let out = pages(css, &body, vertical, 400.0);
+            assert!(out.len() > 2);
+            let glyphs = glyphs_of(&out);
+            let seen = glyphs.iter().map(Vec::len).sum::<usize>();
+            assert_eq!(seen, left.chars().count() + right.chars().count());
+            for &(c, x, y) in glyphs.iter().flatten() {
+                assert!(
+                    (0..600).contains(&x) && (0..400).contains(&y),
+                    "{c} {x} {y}"
+                );
+            }
+            for page in &glyphs {
+                let places: std::collections::HashSet<_> =
+                    page.iter().map(|g| (g.1, g.2)).collect();
+                assert_eq!(places.len(), page.len());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_position_in_a_split_row_opens_the_page_that_shows_it() {
+    use crate::cache::PaginationCache;
+    for columns in [2, 3] {
+        for vertical in [false, true] {
+            let cells: String = (0..columns)
+                .map(|c| format!("<td>{}</td>", long_text(&format!("{c}列"))))
+                .collect();
+            let body = format!("<table><tr>{cells}</tr></table><p>後の段落</p>");
+            let book = BookParts {
+                chapters: vec![ChapterPart {
+                    href: "c.xhtml".to_string(),
+                    xhtml: format!("<html><body>{body}</body></html>").into(),
+                    linear: true,
+                    ..Default::default()
+                }],
+                css: "td { border: 1px solid }".to_string(),
+                vertical,
+                ..Default::default()
+            }
+            .into_book();
+            let settings = LayoutSettings {
+                page_width: 600.0,
+                page_height: 400.0,
+                margin: Some(40.0),
+                font_size: 20.0,
+                ..LayoutSettings::default()
+            };
+            let mut session = Engine::new().session(book).unwrap();
+            let layout = session.layout(&settings).unwrap();
+            let pagination = layout.pagination();
+            assert!(layout.pages.len() > 3);
+            for (index, page) in layout.pages.iter().enumerate() {
+                for item in &page.items {
+                    let DisplayItem::Glyph(g) = item else {
+                        continue;
+                    };
+                    let at =
+                        crate::BookPosition::new(0, crate::CharOffset::new(g.char_offset as usize));
+                    assert_eq!(pagination.page_for_position(at), Some(index), "{}", g.ch);
+                    assert_eq!(at.page_in(&layout.pages), Some(index), "{}", g.ch);
+                }
+            }
+            let cache = PaginationCache::from_pagination(&pagination).unwrap();
+            let restored = PaginationCache::from_text(&cache.to_text()).unwrap();
+            resume_positions_lead_back(&layout.pages, &pagination, &restored, &body);
+        }
+    }
+}
+
+#[test]
 fn a_continued_piece_keeps_its_ruby_on_the_page() {
     let text: String = (0..200)
         .map(|i| format!("<ruby>漢<rt>かん</rt></ruby><span style=\"text-emphasis: filled dot\">強{i}</span>の文を読む。"))

@@ -674,7 +674,7 @@ fn an_inline_block_in_a_paragraph_stays_in_its_cell() {
 
 #[test]
 fn a_list_marker_stays_with_its_text_in_a_narrow_column() {
-    let long = "<td>かきくけこさしすせそたちつてと</td>".repeat(12);
+    let long = "<td>かきくけこさしすせそ</td>".repeat(12);
     for vertical in [false, true] {
         let body = table(&format!("<tr><td><ul><li>あ</li></ul></td>{long}</tr>"));
         let glyphs = lay(&body, "ul{margin:0;padding:0}", vertical);
@@ -697,7 +697,7 @@ fn a_list_margin_in_a_right_to_left_cell_moves_the_text_away_from_the_right() {
 
 /// 長いセルが並び、一覧の欄が行頭の印と 1 字の幅まで狭くなる表。
 fn crowded(first: &str) -> String {
-    let long = "<td>かきくけこさしすせそたちつてと</td>".repeat(12);
+    let long = "<td>かきくけこさしすせそ</td>".repeat(12);
     table(&format!("<tr><td>{first}</td>{long}</tr>"))
 }
 
@@ -973,7 +973,7 @@ fn a_warichu_and_a_formula_on_its_own_line_keep_the_margin_of_a_right_to_left_ce
 fn a_formula_in_a_right_to_left_cell_widens_its_column_by_the_margin() {
     let formula = "<math xmlns=\"http://www.w3.org/1998/Math/MathML\">\
                    <msqrt><mn>123456</mn></msqrt></math>";
-    let long = "<td>かきくけこさしすせそたちつてと</td>".repeat(12);
+    let long = "<td>かきくけこさしすせそ</td>".repeat(12);
     let body = table(&format!(
         "<tr><td><ul><li>{formula}</li></ul></td>{long}</tr>"
     ));

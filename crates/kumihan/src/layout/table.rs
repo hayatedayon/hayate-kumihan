@@ -1615,9 +1615,8 @@ pub(super) fn emit_table(
             }
         }
         // 空のページにも収まらない行は、セルの行の境で分ける。分けるのは、中身のあるセルが
-        // この行だけで始まる、1 列の表の行。
-        let split = cols == 1
-            && !shared.paper
+        // この行だけで始まる行。
+        let split = !shared.paper
             && !row_index.cells[r].is_empty()
             && (r + 1..=last_needed).all(|k| row_index.cells[k].is_empty())
             && unfit(last_needed);
@@ -1771,6 +1770,7 @@ pub(super) fn emit_table(
                     if !hidden {
                         paint.cell_background(&mut paged.page, i, (inline, start, w, h), cut);
                     }
+                    let placed_from = paged.page.items.len();
                     place_lines(
                         &mut paged.page,
                         i,
@@ -1780,6 +1780,14 @@ pub(super) fn emit_table(
                         start + pad(k).0,
                         offsets[k][from[k]],
                     );
+                    // 同じページに後のセルの字も置くので、ページの字の範囲が本文の順に並ぶように、
+                    // 後のセルを除く欠片の字は、移した字として欠片ごとに控える。
+                    if (continued || !done) && k + 1 < cells.len() {
+                        if let Some(range) = text_range(&paged.page.items[placed_from..]) {
+                            let chapter = paged.page.chapter_index;
+                            paged.moved_text.push((chapter, range.0, range.1));
+                        }
+                    }
                     if !hidden {
                         paint.cell_border(&mut paged.page, i, (inline, start, w, h), cut);
                     }
@@ -1952,6 +1960,19 @@ fn head_room(line: &Line, step: f32, vertical: bool) -> f32 {
         line_bottom(line, step)
     };
     (top - room).max(0.0)
+}
+
+/// `items` の本文の字の範囲（始め、終わり）。
+fn text_range(items: &[DisplayItem]) -> Option<(u32, u32)> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Glyph(g) if !g.annotation() => {
+                Some((g.char_offset, g.char_offset + u32::from(g.char_len)))
+            }
+            _ => None,
+        })
+        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
 /// セルの中の行の置き方。
