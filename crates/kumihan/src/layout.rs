@@ -16350,6 +16350,8 @@ struct MultiColumn {
     count: Option<usize>,
     width: Option<f32>,
     gap: Option<f32>,
+    /// `column-gap` の割合（[`ComputedStyle::gap_pct`] の値、割合でなければ 0）。
+    gap_pct: u16,
     /// `column-rule`。段を持つ箱に余白や枠が無くても引けるように、ここで持つ。
     rule: Option<ColumnRule>,
 }
@@ -16368,6 +16370,7 @@ impl MultiColumn {
             count: style.column_count,
             width: style.column_width,
             gap: style.column_gap,
+            gap_pct: style.gap_pct,
             rule: style
                 .column_rule
                 .filter(|rule| rule.0 > 0.0)
@@ -19297,8 +19300,17 @@ fn flow_text(
         .unwrap_or((0.0, 0.0, 0.0, 0.0));
     let multicol = columns.as_deref().and_then(|&spec| {
         let MultiColumn {
-            count, width, gap, ..
+            count,
+            width,
+            gap,
+            gap_pct,
+            ..
         } = spec;
+        // 割合の段の間は、段を持つ箱の行の方向の内容の長さが基準。
+        let gap = match gap_pct {
+            0 => gap,
+            pct => Some((flow_len - hanging - trailing).max(0.0) * f32::from(pct) / 10_000.0),
+        };
         let gap = gap
             .unwrap_or(settings.font_size)
             .clamp(0.0, flow_len.max(0.0));

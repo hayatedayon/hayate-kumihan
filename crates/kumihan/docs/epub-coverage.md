@@ -173,7 +173,7 @@ CFF の字体の字形は、本の字体も含め、読む字節の上限の中�
 | @media / @supports | 対応済み | ページ寸法・向き・縦横比・解像度等で評価。`prefers-color-scheme` は `LayoutSettings::color_scheme`（既定は light）で答える。色の `light-dark()` と画像の `picture/source`（`media`）も、この配色に従う。`light-dark()` は配色の設定の側を取る。`html` より内側の要素に `color-scheme: light`・`dark` を書くと、その要素と中身はその側になる。紙の地はアプリが塗るので、`html` 要素の `color-scheme` と `<meta name="color-scheme">` は読まない。CSS の仕様では指定の無い要素は明るい側になるが、ここでは設定に合わせる。色を書けない性質の `light-dark()` は、宣言ごと捨てる。`picture` の `source` の `media` は組版だけが評価し（`Book::chapter_images`・検索・読み上げは `media` の無い候補を使う）、SVG の中の色と `<style>` には配色の置き換えをしない。supportsは実装済みプロパティで判定 |
 | @import・外部url() | 対象外 | 外部取得をしない設計。内部参照のみ |
 | アニメーション/トランジション | 対象外 | 方針としてデータ公開はしない。静的組版では最終状態で表示 |
-| flex/gridレイアウト | 対応済み | flex方向・折り返し・justify/align・grow/shrink・order・gap、gridのfr/%/auto/repeat/minmax・span。縦書き本では軸を転置。行に並べる flex の `flex-basis` と、`column-gap`・`gap` の列の間の割合は、入れ物の行の方向の長さが基準。入れ物は自分と外の箱の余白を当てないので、その長さは版面の行の長さ |
+| flex/gridレイアウト | 対応済み | flex方向・折り返し・justify/align・grow/shrink・order・gap、gridのfr/%/auto/repeat/minmax・span。縦書き本では軸を転置。行に並べる flex の `flex-basis` と、`column-gap`・`gap` の列の間の割合は、入れ物の行の方向の長さが基準。段組み（`column-count`・`column-width`）の段の間の割合は、段を持つ箱の行の方向の内容の長さが基準。入れ物は自分と外の箱の余白を当てないので、その長さは版面の行の長さ |
 
 ## 固定レイアウト・コミック
 

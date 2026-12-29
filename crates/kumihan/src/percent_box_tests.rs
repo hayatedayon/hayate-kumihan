@@ -401,3 +401,26 @@ fn a_box_with_its_own_text_is_not_a_ratio_box() {
     assert_eq!(lay("50%"), lay("100px"));
     assert_ne!(lay("50%"), lay("0"));
 }
+
+#[test]
+fn a_multicolumn_gap_percentage_is_taken_from_the_columns_box() {
+    let body = format!("<div class=\"c\"><p>{}</p></div>", "あ".repeat(30));
+    for vertical in [false, true] {
+        for (percent, px) in [
+            (
+                ".c { column-count: 2; column-gap: 10% }",
+                ".c { column-count: 2; column-gap: 20px }",
+            ),
+            (
+                ".c { column-count: 2; gap: 0 20% }",
+                ".c { column-count: 2; column-gap: 40px }",
+            ),
+        ] {
+            assert_eq!(
+                places(percent, &body, vertical),
+                places(px, &body, vertical),
+                "{vertical}: {percent}"
+            );
+        }
+    }
+}
