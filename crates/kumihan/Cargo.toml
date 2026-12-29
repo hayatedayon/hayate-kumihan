@@ -125,6 +125,10 @@ zip.workspace = true
 name = "page_api"
 required-features = ["epub"]
 
+[[example]]
+name = "a11y_tree"
+required-features = ["epub"]
+
 # fuzz のビルドだけに入る入口（`fuzz_hyphenation`）がある。
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
