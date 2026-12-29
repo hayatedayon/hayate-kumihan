@@ -650,7 +650,8 @@ cfg_xml! {
 // `contents::book_links`, ...).
 pub use assist::{
     A11yCell, A11yDirection, A11yMediaSource, A11yNode, A11yNodeId, A11yOptions, A11yRole,
-    A11ySetPosition, A11yStyles, A11yTable, A11yText, A11yTextUnit, A11yTree, RubyReading,
+    A11ySetPosition, A11yStyles, A11yTable, A11yText, A11yTextUnit, A11yTree, DictionaryLookup,
+    HitContext, RubyReading,
 };
 pub use book::{
     Book, BookBuilder, BookWarning, BookWarningKind, Chapter, ChapterSpec, FractionPosition,
@@ -702,7 +703,7 @@ pub use glyph_paint::{
     PaintColor, PorterDuff, RadialBrush, SweepBrush,
 };
 #[doc(no_inline)]
-pub use reading::{PagePlacement, PageProgress};
+pub use reading::{DictionaryContext, PagePlacement, PageProgress};
 #[doc(no_inline)]
 pub use speech::{
     RubyHandling, SpeechOptions, SpeechSegment, SpeechSegments, Ssml, SsmlMark, SsmlOptions,
@@ -9527,14 +9528,14 @@ mod coverage_tests {
     /// 空の結果（または `Err`）を返す。解析の入口で落ちるように仕掛けて、全部を通す。
     #[test]
     fn public_functions_that_read_a_book_return_instead_of_panicking() {
-        use crate::assist::{dictionary_lookup, ruby_readings};
+        use crate::assist::ruby_readings;
         use crate::contents::{
             book_images, book_links, book_stats, external_links, is_image_only_chapter,
         };
         use crate::location::BookRange;
         use crate::notes::{footnote_for_href, footnotes, note_references};
-        use crate::reading::{bookmark_heading, dictionary_context, page_labels};
-        use crate::speech::{book_ssml, chapter_ssml, SpeechOptions, SsmlOptions};
+        use crate::reading::{bookmark_heading, page_labels};
+        use crate::speech::{chapter_ssml, SpeechOptions, SsmlOptions};
         let book = book_with("<p>本文です。</p><p><a href=\"#a\">注</a></p>", "");
         let settings = LayoutSettings::default();
         let options = SearchOptions::default();
@@ -9588,13 +9589,12 @@ mod coverage_tests {
             .speech_segments(&SpeechOptions::default())
             .is_err());
         let _ = bookmark_heading(&book, BookPosition::new(0, CharOffset::new(0)));
-        let _ = dictionary_context(
-            &book,
+        let _ = book.dictionary_context(
             ChapterRange::new(0, TextRange::new(CharOffset::new(0), CharOffset::new(2))),
             3,
         );
-        let _ = dictionary_lookup(&book, BookPosition::new(0, CharOffset::new(0)), 3);
-        let _ = book_ssml(&book, &SsmlOptions::default());
+        let _ = book.dictionary_lookup(BookPosition::new(0, CharOffset::new(0)), 3);
+        let _ = book.ssml(&SsmlOptions::default());
         assert!(chapter_ssml(&book, 0, &SsmlOptions::default()).is_err());
         let engine = Engine::new();
         let pages = engine
@@ -9679,7 +9679,7 @@ mod coverage_tests {
             ("speech.rs", "speech_segments"),
             ("reading.rs", "dictionary_context"),
             ("speech.rs", "chapter_ssml"),
-            ("speech.rs", "book_ssml"),
+            ("speech.rs", "ssml_of"),
             ("cover.rs", "cover_image"),
             ("cover.rs", "cover_thumbnail_png"),
             ("cover.rs", "page_thumbnail_png"),

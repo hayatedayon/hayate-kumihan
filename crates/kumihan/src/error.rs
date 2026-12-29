@@ -116,7 +116,7 @@ impl Error {
     /// one chapter cannot be read, for example
     /// [`Book::text_in`](crate::book::Book::text_in),
     /// [`book_stats`](crate::contents::book_stats) and
-    /// [`speech::book_ssml`](crate::speech::book_ssml), and so does the
+    /// [`Book::ssml`](crate::book::Book::ssml), and so does the
     /// [`error`](crate::UnreadChapter::error) of a chapter that was left out. A
     /// function that takes a position or one chapter may leave it `None`, as the
     /// caller knows the chapter. The message does not name it.

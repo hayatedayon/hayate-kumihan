@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use hayate_kumihan::contents::{toc_entry_at, toc_entry_index_at, toc_path_at};
 use hayate_kumihan::media_overlay::overlay_time_for_offset;
-use hayate_kumihan::reading::{bookmark_heading, dictionary_context, reading_progress};
+use hayate_kumihan::reading::{bookmark_heading, reading_progress};
 use hayate_kumihan::{
     BookPosition, BookRange, ChapterRange, CharOffset, Color, Engine, Highlight, TextRange,
 };
@@ -55,7 +55,7 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
             let _ = overlay_time_for_offset(&book, at);
             let _ = bookmark_heading(&book, at);
             let _ = reading_progress(&book, at);
-            let _ = hayate_kumihan::assist::dictionary_lookup(&book, at, offset).unwrap();
+            let _ = book.dictionary_lookup(at, offset).unwrap();
             let _ = book.word_range_at(at).unwrap();
             let _ = book.sentence_range_at(at).unwrap();
             let _ = book.chapter(chapter).map(|c| c.word_ranges().unwrap());
@@ -82,7 +82,7 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
                 let _ = book.word_ranges_in(in_chapter).unwrap();
                 let _ = book.cfi_for_chapter_range(in_chapter);
                 let _ = chapter_cfi.cfi_for_range(range);
-                let _ = dictionary_context(&book, in_chapter, other);
+                let _ = book.dictionary_context(in_chapter, other);
 
                 let across = BookRange::new(at, BookPosition::new(other, CharOffset::new(offset)));
                 let _ = across.chapter_ranges(&book);

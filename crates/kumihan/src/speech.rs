@@ -32,7 +32,9 @@ use crate::css::own_lang_attr;
 use crate::html::{
     parse_chapter_numbered_for_speech, parse_chapter_to_report, Block, ElemId, ParsedChapter,
 };
-use crate::{BookPosition, ChapterRange, CharOffset, Result, TextRange};
+use crate::{
+    BookPosition, CancelToken, ChapterRange, CharOffset, LayoutControl, Result, TextRange,
+};
 
 /// How the readings of ruby are used.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -69,9 +71,9 @@ pub struct SpeechOptions {
     /// and the sentence that holds it is read to its end. `None` reads to the
     /// end of the book.
     pub to: Option<BookPosition>,
-    /// Which chapters [`book_ssml`] reads. The default,
+    /// Which chapters [`Book::ssml`] reads. The default,
     /// [`NonLinear::OutOfFlow`], skips chapters outside the reading flow.
-    /// Only [`book_ssml`] looks at it: a chapter named by its index to
+    /// Only [`Book::ssml`] looks at it: a chapter named by its index to
     /// [`Chapter::speech_segments`](crate::book::Chapter::speech_segments) or [`Chapter::ssml`](crate::book::Chapter::ssml) is read whatever its flow.
     pub non_linear: NonLinear,
     /// Also read the text that a layout does not show (`display: none`, the
@@ -253,7 +255,7 @@ const DEFAULT_MAX_SEGMENT_CHARS: usize = 120;
 /// 1 回の呼び出しが 1 章から返す文の上限。長い小説の章は数千文なので、約 800 万字の章まで入る。
 /// 2 文字の文を並べた章で、何百万もの文を持たないための上限。
 pub(crate) const MAX_SENTENCES_PER_CHAPTER: usize = 200_000;
-/// The most sentences one [`book_ssml`] call gives from the whole book (about
+/// The most sentences one [`Book::ssml`] call gives from the whole book (about
 /// forty million characters of sentences, more than any real book).
 const MAX_SENTENCES_PER_BOOK: usize = 1_000_000;
 /// 対にして数える括弧。文の中の括弧を数えるときも、文末の記号のあとに閉じ括弧を文へ含めるときも、
@@ -437,6 +439,42 @@ impl Book {
     pub fn sentence_range_at(&self, position: BookPosition) -> Result<Option<ChapterRange>> {
         crate::book::guard(|| sentence_in_chapter(self, position, &[]))
     }
+
+    /// SSML for the chapters of the book (the ones in the reading flow, unless
+    /// [`SpeechOptions::non_linear`] says otherwise), one `<p>` per chapter,
+    /// with the sentences of
+    /// [`Chapter::speech_segments`](crate::book::Chapter::speech_segments). A
+    /// chapter without a sentence to read, such as one before
+    /// [`SpeechOptions::from`], has no `<p>`. A call gives at most 1,000,000
+    /// sentences, and at most 200,000 of each chapter; it stops at the first
+    /// chapter that goes past either limit, and [`Ssml::truncated`] is then
+    /// true.
+    ///
+    /// # Errors
+    ///
+    /// When a chapter cannot be read;
+    /// [`Error::chapter_index`](crate::Error::chapter_index) says which one.
+    pub fn ssml(&self, options: &SsmlOptions) -> Result<Ssml> {
+        ssml_of(self, options, LayoutControl::new())
+    }
+
+    /// Like [`Book::ssml`], stopping when `cancel` is cancelled. The call then
+    /// returns [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled). It looks
+    /// at the token before each chapter, so the chapter being read is
+    /// finished first.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Book::ssml`], and `Cancelled`.
+    pub fn ssml_with(&self, options: &SsmlOptions, cancel: &CancelToken) -> Result<Ssml> {
+        ssml_of(self, options, LayoutControl::new().cancel_token(cancel))
+    }
+}
+
+fn ssml_of(book: &Book, options: &SsmlOptions, mut control: LayoutControl<'_>) -> Result<Ssml> {
+    crate::book::guard(|| {
+        book_ssml_without(book, options, &mut control, &mut |_| Ok(Arc::default()))
+    })
 }
 
 /// `speech_segments` と同じ。`hidden`（章の本文の範囲、前から順）の字は読まない。
@@ -502,48 +540,42 @@ pub(crate) fn chapter_ssml_without(
     Ok(writer.finish())
 }
 
-/// SSML for the chapters of the book (the ones in the reading flow, unless
-/// [`SpeechOptions::non_linear`] says otherwise), one `<p>` per chapter.
-/// A chapter without a sentence to read, such as one before
-/// [`SpeechOptions::from`], has no `<p>`. A call gives at most
-/// 1,000,000 sentences, and at most
-/// 200,000 of each chapter; it stops at the first
-/// chapter that goes past either limit, and [`Ssml::truncated`] is then true.
-///
-/// # Errors
-///
-/// When a chapter cannot be read; [`Error::chapter_index`](crate::Error::chapter_index)
-/// says which one.
-pub fn book_ssml(book: &Book, options: &SsmlOptions) -> Result<Ssml> {
-    crate::book::guard(|| book_ssml_without(book, options, &mut |_| Ok(Arc::default())))
-}
-
-/// `book_ssml` と同じ。読む章の番号を `hidden_of` に渡し、返った範囲の字は読まない。
+/// `Book::ssml` の中身。読む章の番号を `hidden_of` に渡し、返った範囲の字は読まない。章の前で
+/// `control` の取り消しを見て、1 章書くたびに知らせる。
 pub(crate) fn book_ssml_without(
     book: &Book,
     options: &SsmlOptions,
+    control: &mut LayoutControl<'_>,
     hidden_of: &mut dyn FnMut(usize) -> Result<Arc<Vec<TextRange>>>,
 ) -> Result<Ssml> {
+    control.check()?;
     let mut writer = SsmlWriter::new(book, options);
-    for (index, chapter) in book.chapters.iter().enumerate() {
-        if !options.speech.non_linear.includes_linear(chapter.linear) {
-            continue;
-        }
+    let read = || {
+        book.chapters
+            .iter()
+            .enumerate()
+            .filter(|(index, chapter)| {
+                options.speech.non_linear.includes_linear(chapter.linear)
+                    && in_window(&options.speech, *index)
+            })
+            .map(|(index, _)| index)
+    };
+    let total = read().count();
+    for (done, index) in read().enumerate() {
+        control.check()?;
         let room = MAX_SENTENCES_PER_BOOK.saturating_sub(writer.marks.len());
         // この章の中で落ちても、どの章かが分かる形で返す。
         crate::book::guard(|| {
-            let hidden = if in_window(&options.speech, index) {
-                hidden_of(index)?
-            } else {
-                Arc::default()
-            };
+            let hidden = hidden_of(index)?;
             writer.chapter(book, index, &hidden, room.min(MAX_SENTENCES_PER_CHAPTER))
         })
         .map_err(|error| error.in_chapter(index))?;
+        control.report(done + 1, total, index);
         if writer.truncated {
             break;
         }
     }
+    control.check()?;
     Ok(writer.finish())
 }
 
@@ -1382,7 +1414,7 @@ mod tests {
             language: Some("en".to_string()),
             ..SsmlOptions::default()
         };
-        let ssml = book_ssml(&book, &english).unwrap().text;
+        let ssml = book.ssml(&english).unwrap().text;
         assert!(ssml.contains("<s>本の言語。</s>"), "{ssml}");
         assert!(ssml.contains("<s>Hallo.</s>"), "{ssml}");
         assert!(
@@ -1391,7 +1423,7 @@ mod tests {
         );
 
         // Without one, each root holds in its chapter.
-        let ssml = book_ssml(&book, &SsmlOptions::default()).unwrap().text;
+        let ssml = book.ssml(&SsmlOptions::default()).unwrap().text;
         assert!(ssml.contains("<s>本の言語。</s>"), "{ssml}");
         assert!(
             ssml.contains("<lang xml:lang=\"de\">Hallo.</lang>"),
@@ -1624,7 +1656,7 @@ mod tests {
             ssml.text
         );
         assert!(!ssml.text.contains("<s>漢字を書く。"));
-        let whole = book_ssml(&book, &SsmlOptions::default()).unwrap();
+        let whole = book.ssml(&SsmlOptions::default()).unwrap();
         assert!(whole.text.contains("<p>"));
         assert!(whole.text.contains("<s>朝が来た。</s>"));
         let base = SsmlOptions {
@@ -1667,7 +1699,7 @@ mod tests {
             "<html><body><p>除く章。</p></body></html>",
             false,
         ));
-        let whole = book_ssml(&book, &SsmlOptions::default()).unwrap();
+        let whole = book.ssml(&SsmlOptions::default()).unwrap();
         assert!(
             whole.text.contains("<s>A &amp; B &lt;c&gt;。</s>"),
             "{}",
@@ -1681,17 +1713,32 @@ mod tests {
         assert!(!whole.text.contains("除く章"));
         let mut options = SsmlOptions::default();
         options.speech.non_linear = NonLinear::InFlow;
-        assert!(book_ssml(&book, &options).unwrap().text.contains("除く章"));
+        assert!(book.ssml(&options).unwrap().text.contains("除く章"));
         // A chapter named on its own is read whatever its flow.
         assert!(chapter_ssml(&book, 1, &SsmlOptions::default())
             .unwrap()
             .text
             .contains("除く章"));
         options.language = Some("en".to_string());
-        assert!(book_ssml(&book, &options)
+        assert!(book
+            .ssml(&options)
             .unwrap()
             .text
             .contains("xml:lang=\"en\""));
+    }
+
+    #[test]
+    fn a_cancelled_ssml_is_an_error() {
+        let book = book_of("<p>一つ。</p>");
+        let cancel = CancelToken::new();
+        let options = SsmlOptions::default();
+        assert_eq!(
+            book.ssml_with(&options, &cancel).unwrap(),
+            book.ssml(&options).unwrap()
+        );
+        cancel.cancel();
+        let error = book.ssml_with(&options, &cancel).unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::Cancelled);
     }
 
     #[test]
@@ -1699,7 +1746,7 @@ mod tests {
         let mut book = book_of("<p>一つ。<ruby>二<rt>に</rt></ruby>つ。</p><p>三つ。</p>");
         book.chapters
             .push(chapter("c2.xhtml", "<p>四つ。</p>", true));
-        let ssml = book_ssml(&book, &SsmlOptions::default()).unwrap();
+        let ssml = book.ssml(&SsmlOptions::default()).unwrap();
         let names: Vec<&str> = ssml.marks.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, vec!["0:0", "0:3", "0:7", "1:0"]);
         for mark in &ssml.marks {
@@ -1736,7 +1783,7 @@ mod tests {
             sentence_break_ms: 0,
             ..SsmlOptions::default()
         };
-        let bare = book_ssml(&book, &bare).unwrap();
+        let bare = book.ssml(&bare).unwrap();
         assert!(!bare.text.contains("<mark") && !bare.text.contains("<break"));
         assert_eq!(bare.marks.len(), 4);
         assert!(bare.text[bare.marks[3].ssml_bytes.clone()].contains("四つ。"));
@@ -1786,7 +1833,7 @@ mod tests {
             },
             ..SsmlOptions::default()
         };
-        let ssml = book_ssml(&book, &options).unwrap();
+        let ssml = book.ssml(&options).unwrap();
         assert_eq!(ssml.text.matches("<p>").count(), 1);
         assert!(!ssml.text.contains("一つ") && ssml.text.contains("五つ。"));
         assert!(!ssml.text.contains("四つ。"), "{}", ssml.text);
@@ -1810,7 +1857,7 @@ mod tests {
         assert_well_formed(&ssml.text);
         assert_eq!(
             ssml.text,
-            book_ssml(&book, &SsmlOptions::default()).unwrap().text,
+            book.ssml(&SsmlOptions::default()).unwrap().text,
             "{}",
             ssml.text
         );
@@ -1898,7 +1945,7 @@ mod tests {
         let ssml = chapter_ssml(&book, 0, &SsmlOptions::default()).unwrap();
         assert_well_formed(&ssml.text);
         assert!(!ssml.text.contains('\u{FFFE}') && !ssml.text.contains('\u{FFFF}'));
-        assert_well_formed(&book_ssml(&book, &SsmlOptions::default()).unwrap().text);
+        assert_well_formed(&book.ssml(&SsmlOptions::default()).unwrap().text);
         let mut escaped = String::new();
         push_escaped(
             &mut escaped,
@@ -2514,7 +2561,7 @@ mod tests {
         let options = SsmlOptions::default();
         let mut longer = book.clone();
         let book = book.into_book();
-        let whole = book_ssml(&book, &options).unwrap();
+        let whole = book.ssml(&options).unwrap();
         assert_eq!(whole.marks.len(), MAX_SENTENCES_PER_BOOK);
         assert!(!whole.truncated);
         // One more chapter with a sentence is past the limit.
@@ -2522,7 +2569,7 @@ mod tests {
             .chapters
             .push(chapter("last.xhtml", "<p>あ。い。</p>", true));
         let book = longer.into_book();
-        let cut = book_ssml(&book, &options).unwrap();
+        let cut = book.ssml(&options).unwrap();
         assert_eq!(cut.marks.len(), MAX_SENTENCES_PER_BOOK);
         assert!(cut.truncated);
         let last = cut.marks.last().unwrap().range;
@@ -2534,7 +2581,7 @@ mod tests {
             },
             ..SsmlOptions::default()
         };
-        let rest = book_ssml(&book, &more).unwrap();
+        let rest = book.ssml(&more).unwrap();
         assert_eq!(rest.marks.len(), 2);
         assert!(!rest.truncated);
         assert_eq!(rest.marks[0].range.chapter_index(), chapters);

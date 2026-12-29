@@ -129,7 +129,8 @@ pub(crate) fn ruby_reading_of(
 
 // ---------- dictionary ----------
 
-/// The word at a position with the text around it; see [`dictionary_lookup`].
+/// The word at a position with the text around it; see
+/// [`Book::dictionary_lookup`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct DictionaryLookup {
@@ -145,6 +146,18 @@ pub struct DictionaryLookup {
     /// Text just before the word (a window of the size asked for).
     pub before: String,
     /// Text just after the word (a window of the size asked for).
+    pub after: String,
+}
+
+/// The text around one search hit; see [`Book::hit_context`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct HitContext {
+    /// Text just before the hit (within the context window).
+    pub before: String,
+    /// The text of the hit.
+    pub selected: String,
+    /// Text just after the hit (within the context window).
     pub after: String,
 }
 
@@ -442,8 +455,7 @@ impl Book {
     /// [`BookSession::word_range_at`](crate::BookSession::word_range_at)
     /// leaves it out.
     ///
-    /// Words are the ones [`assist::dictionary_lookup`](dictionary_lookup)
-    /// looks up. Japanese is split where the kind of character changes; kanji
+    /// Words are the ones [`Book::dictionary_lookup`] looks up. Japanese is split where the kind of character changes; kanji
     /// keep the hiragana that follows them up to a common inflection ending,
     /// and none of it when there is no such ending near. No ending more than
     /// six hiragana away is looked for, so a longer inflection leaves the
@@ -479,6 +491,58 @@ impl Book {
         crate::book::guard(|| self.words_in(range))
     }
 
+    /// Expands a caret position to the word there, split as
+    /// [`Book::word_range_at`] splits it, and proposes forms to look up, with
+    /// up to `context_chars` characters on each side of the word. A position
+    /// past the end of the chapter is taken as its last character. `None` when
+    /// there is no word there, or the chapter does not exist.
+    ///
+    /// # Errors
+    ///
+    /// When the chapter cannot be read.
+    pub fn dictionary_lookup(
+        &self,
+        position: BookPosition,
+        context_chars: usize,
+    ) -> crate::Result<Option<DictionaryLookup>> {
+        crate::book::guard(|| {
+            let (chapter_index, char_offset) = (position.chapter_index, position.char_offset);
+            let Some(plain) = self.cached_text(chapter_index, Admit::Evict)? else {
+                return Ok(None);
+            };
+            Ok(lookup_in_text(
+                &plain,
+                chapter_index,
+                char_offset,
+                context_chars,
+            ))
+        })
+    }
+
+    /// The text before, at and after one search hit, with up to
+    /// `context_chars` characters on each side, read from the book with its
+    /// line ends. A result list that is content with the hit's own one-line
+    /// [`snippet`](SearchHit::snippet) and
+    /// [`snippet_match`](SearchHit::snippet_match) does not need it. `None`
+    /// when the chapter does not exist, or the range of the hit ends before it
+    /// starts.
+    ///
+    /// # Errors
+    ///
+    /// When the chapter cannot be read.
+    pub fn hit_context(
+        &self,
+        hit: &SearchHit,
+        context_chars: usize,
+    ) -> crate::Result<Option<HitContext>> {
+        crate::book::guard(|| {
+            let Some(text) = self.cached_text(hit.range.chapter_index(), Admit::Evict)? else {
+                return Ok(None);
+            };
+            Ok(context_in_text(&text, hit, context_chars))
+        })
+    }
+
     fn words_in(&self, range: ChapterRange) -> crate::Result<Vec<TextRange>> {
         let mut ranges = Vec::new();
         let (from, to) = (range.range().start().get(), range.range().end().get());
@@ -506,27 +570,6 @@ impl Book {
         }
         Ok(ranges)
     }
-}
-
-/// Expand a caret position to a word and propose lemma
-/// candidates for dictionary lookup.
-pub fn dictionary_lookup(
-    book: &Book,
-    position: BookPosition,
-    context_chars: usize,
-) -> crate::Result<Option<DictionaryLookup>> {
-    crate::book::guard(|| {
-        let (chapter_index, char_offset) = (position.chapter_index, position.char_offset);
-        let Some(plain) = book.cached_text(chapter_index, Admit::Evict)? else {
-            return Ok(None);
-        };
-        Ok(lookup_in_text(
-            &plain,
-            chapter_index,
-            char_offset,
-            context_chars,
-        ))
-    })
 }
 
 fn lookup_in_text(
@@ -638,29 +681,7 @@ fn lemma_candidates(word: &str) -> Vec<String> {
     out
 }
 
-/// (before, matched, after) context for one hit, `context_chars`
-/// characters on each side, read from the book with its line ends. A
-/// result list that is content with the hit's own one-line
-/// [`snippet`](SearchHit::snippet) and
-/// [`snippet_match`](SearchHit::snippet_match) does not need it.
-pub fn hit_context(
-    book: &Book,
-    hit: &SearchHit,
-    context_chars: usize,
-) -> crate::Result<Option<(String, String, String)>> {
-    crate::book::guard(|| {
-        let Some(text) = book.cached_text(hit.range.chapter_index(), Admit::Evict)? else {
-            return Ok(None);
-        };
-        Ok(context_in_text(&text, hit, context_chars))
-    })
-}
-
-fn context_in_text(
-    text: &str,
-    hit: &SearchHit,
-    context_chars: usize,
-) -> Option<(String, String, String)> {
+fn context_in_text(text: &str, hit: &SearchHit, context_chars: usize) -> Option<HitContext> {
     let range = hit.range.range();
     let (start, end) = (range.start().get(), range.end().get());
     if start > end {
@@ -677,11 +698,11 @@ fn context_in_text(
         ],
     )
     .map(|(byte, _)| byte);
-    Some((
-        text[before..matched].to_string(),
-        text[matched..after].to_string(),
-        text[after..rest].to_string(),
-    ))
+    Some(HitContext {
+        before: text[before..matched].to_string(),
+        selected: text[matched..after].to_string(),
+        after: text[after..rest].to_string(),
+    })
 }
 
 impl<'a> crate::book::Chapter<'a> {
@@ -919,13 +940,15 @@ mod tests {
         let book = book("<html><body><p>彼は本を読んだ。Running quickly.</p></body></html>");
         let plain = crate::book::chapter_plain_text(&book.chapters[0]);
         let at = plain.chars().position(|c| c == '読').unwrap();
-        let lookup = dictionary_lookup(&book, BookPosition::new(0, CharOffset::new(at)), 4)
+        let lookup = book
+            .dictionary_lookup(BookPosition::new(0, CharOffset::new(at)), 4)
             .unwrap()
             .unwrap();
         assert_eq!(lookup.word, "読んだ");
         assert!(lookup.lemma_candidates.contains(&"読む".to_string()));
         let at = plain.chars().position(|c| c == 'R').unwrap();
-        let lookup = dictionary_lookup(&book, BookPosition::new(0, CharOffset::new(at)), 4)
+        let lookup = book
+            .dictionary_lookup(BookPosition::new(0, CharOffset::new(at)), 4)
             .unwrap()
             .unwrap();
         assert_eq!(lookup.word, "Running");
@@ -965,21 +988,26 @@ mod tests {
             in_reading: false,
             visibility: crate::HitVisibility::NotChecked,
         };
-        let plain = (String::new(), "いう".to_string(), "えお".to_string());
-        let found = hit_context(&book, &hit(1, 2), 2).unwrap().unwrap();
-        assert_eq!(found, ("あ".to_string(), plain.1.clone(), plain.2.clone()));
+        let plain = ("いう".to_string(), "えお".to_string());
+        let found = book.hit_context(&hit(1, 2), 2).unwrap().unwrap();
+        assert_eq!(
+            (found.before, found.selected, found.after),
+            ("あ".to_string(), plain.0.clone(), plain.1.clone())
+        );
         // 足し算があふれる長さでも、パニックせず、章の終わりで切る。
-        let found = hit_context(&book, &hit(1, usize::MAX), usize::MAX)
+        let found = book
+            .hit_context(&hit(1, usize::MAX), usize::MAX)
             .unwrap()
             .unwrap();
-        assert_eq!(found.1, "いうえお");
-        assert_eq!(found.2, "");
-        let found = hit_context(&book, &hit(usize::MAX, usize::MAX), usize::MAX)
+        assert_eq!(found.selected, "いうえお");
+        assert_eq!(found.after, "");
+        let found = book
+            .hit_context(&hit(usize::MAX, usize::MAX), usize::MAX)
             .unwrap()
             .unwrap();
-        assert_eq!(found.1, "");
-        assert_eq!(found.0, "あいうえお");
-        assert!(hit_context(&book, &hit(0, 1), 1).unwrap().is_some());
+        assert_eq!(found.selected, "");
+        assert_eq!(found.before, "あいうえお");
+        assert!(book.hit_context(&hit(0, 1), 1).unwrap().is_some());
     }
 
     #[test]
@@ -1028,7 +1056,7 @@ mod tests {
                 .word_range_at(position)
                 .unwrap()
                 .map(|found| found.range());
-            let looked = dictionary_lookup(&book, position, 0).unwrap();
+            let looked = book.dictionary_lookup(position, 0).unwrap();
             assert_eq!(found, looked.map(|looked| looked.range.range()), "{at}");
             if let Some(found) = found {
                 assert!(ranges.contains(&found), "{at}: {}", slice(found));

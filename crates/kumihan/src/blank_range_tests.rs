@@ -225,7 +225,7 @@ fn random_chapter(rng: &mut Rng) -> (String, String) {
 
 /// 本文の範囲を返す機能の答えを、まとめて 1 つの文字列にする。
 fn ranges_of(book: &Book) -> String {
-    use crate::assist::{dictionary_lookup, ruby_readings};
+    use crate::assist::ruby_readings;
     use crate::location::BookPosition;
     let plain = chapter_plain_text(&book.chapters[0]);
     let len = plain.chars().count();
@@ -273,7 +273,9 @@ fn ranges_of(book: &Book) -> String {
         }
     }
     for at in (0..len).step_by(5) {
-        let found = dictionary_lookup(book, BookPosition::new(0, CharOffset::new(at)), 4).unwrap();
+        let found = book
+            .dictionary_lookup(BookPosition::new(0, CharOffset::new(at)), 4)
+            .unwrap();
         out += &format!("{found:?}\n");
     }
     out

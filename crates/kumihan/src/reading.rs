@@ -480,58 +480,63 @@ pub struct DictionaryContext {
     pub after: String,
 }
 
-/// Context around a selection in one chapter,
-/// `context_chars` on each side, clamped to the
-/// chapter. A caret (empty selection) returns the surrounding
-/// text with an empty `selected`. `None` when the book has no such chapter.
-///
-/// # Errors
-///
-/// When the chapter cannot be read.
-pub fn dictionary_context(
-    book: &Book,
-    selection: ChapterRange,
-    context_chars: usize,
-) -> crate::Result<Option<DictionaryContext>> {
-    crate::book::guard(|| {
-        let chapter_index = selection.chapter_index();
-        let range = selection.range();
-        let (char_start, char_end) = (range.start(), range.end());
-        let Some(text) = book.cached_text(chapter_index, Admit::Evict)? else {
-            return Ok(None);
-        };
-        let [(_, lo), (_, hi)] = char_cuts(
-            &text,
-            [
-                char_start.min(char_end).get(),
-                char_start.max(char_end).get(),
-            ],
-        );
-        let [from, selection_start, selection_end, to] = char_cuts(
-            &text,
-            [
-                lo.saturating_sub(context_chars),
-                lo,
-                hi,
-                hi.saturating_add(context_chars),
-            ],
-        );
-        let (context_start, context_end) = (from.1, to.1);
-        let selected = text[selection_start.0..selection_end.0].to_string();
-        let before = text[from.0..selection_start.0].to_string();
-        let after = text[selection_end.0..to.0].to_string();
-        Ok(Some(DictionaryContext {
-            selection: ChapterRange::new(
-                chapter_index,
-                TextRange::new(CharOffset::new(lo), CharOffset::new(hi)),
-            ),
-            context: TextRange::new(CharOffset::new(context_start), CharOffset::new(context_end)),
-            context_text: format!("{before}{selected}{after}"),
-            selected,
-            before,
-            after,
-        }))
-    })
+impl Book {
+    /// A selection with the text around it: up to `context_chars` characters on
+    /// each side, cut at the ends of the chapter. A caret (empty selection) gives
+    /// the surrounding text with an empty `selected`. `None` when the book has no
+    /// such chapter.
+    ///
+    /// # Errors
+    ///
+    /// When the chapter cannot be read.
+    pub fn dictionary_context(
+        &self,
+        selection: ChapterRange,
+        context_chars: usize,
+    ) -> crate::Result<Option<DictionaryContext>> {
+        crate::book::guard(|| {
+            let chapter_index = selection.chapter_index();
+            let range = selection.range();
+            let (char_start, char_end) = (range.start(), range.end());
+            let Some(text) = self.cached_text(chapter_index, Admit::Evict)? else {
+                return Ok(None);
+            };
+            let [(_, lo), (_, hi)] = char_cuts(
+                &text,
+                [
+                    char_start.min(char_end).get(),
+                    char_start.max(char_end).get(),
+                ],
+            );
+            let [from, selection_start, selection_end, to] = char_cuts(
+                &text,
+                [
+                    lo.saturating_sub(context_chars),
+                    lo,
+                    hi,
+                    hi.saturating_add(context_chars),
+                ],
+            );
+            let (context_start, context_end) = (from.1, to.1);
+            let selected = text[selection_start.0..selection_end.0].to_string();
+            let before = text[from.0..selection_start.0].to_string();
+            let after = text[selection_end.0..to.0].to_string();
+            Ok(Some(DictionaryContext {
+                selection: ChapterRange::new(
+                    chapter_index,
+                    TextRange::new(CharOffset::new(lo), CharOffset::new(hi)),
+                ),
+                context: TextRange::new(
+                    CharOffset::new(context_start),
+                    CharOffset::new(context_end),
+                ),
+                context_text: format!("{before}{selected}{after}"),
+                selected,
+                before,
+                after,
+            }))
+        })
+    }
 }
 
 // ---------------------------------------------------------------- headings
@@ -952,58 +957,58 @@ mod tests {
     #[test]
     fn dictionary_context_clamps() {
         let book = book_with_chapters(&["朝の光が窓辺に差し込む"]);
-        let ctx = dictionary_context(
-            &book,
-            ChapterRange::new(0, TextRange::new(CharOffset::new(4), CharOffset::new(6))),
-            3,
-        )
-        .unwrap()
-        .expect("context");
+        let ctx = book
+            .dictionary_context(
+                ChapterRange::new(0, TextRange::new(CharOffset::new(4), CharOffset::new(6))),
+                3,
+            )
+            .unwrap()
+            .expect("context");
         assert_eq!(ctx.selected, "窓辺");
         assert_eq!(ctx.before, "の光が");
         assert_eq!(ctx.after, "に差し");
         assert_eq!(ctx.context_text, "の光が窓辺に差し");
-        let caret = dictionary_context(
-            &book,
-            ChapterRange::new(0, TextRange::new(CharOffset::new(0), CharOffset::new(0))),
-            2,
-        )
-        .unwrap()
-        .expect("caret");
+        let caret = book
+            .dictionary_context(
+                ChapterRange::new(0, TextRange::new(CharOffset::new(0), CharOffset::new(0))),
+                2,
+            )
+            .unwrap()
+            .expect("caret");
         assert_eq!(caret.selected, "");
         assert_eq!(caret.after, "朝の");
-        assert!(dictionary_context(
-            &book,
-            ChapterRange::new(9, TextRange::new(CharOffset::new(0), CharOffset::new(1))),
-            2
-        )
-        .unwrap()
-        .is_none());
+        assert!(book
+            .dictionary_context(
+                ChapterRange::new(9, TextRange::new(CharOffset::new(0), CharOffset::new(1))),
+                2
+            )
+            .unwrap()
+            .is_none());
     }
 
     #[test]
     fn dictionary_context_with_a_huge_window_is_cut_at_the_chapter() {
         let book = book_with_chapters(&["朝の光"]);
-        let ctx = dictionary_context(
-            &book,
-            ChapterRange::new(0, TextRange::new(CharOffset::new(1), CharOffset::new(2))),
-            usize::MAX,
-        )
-        .unwrap()
-        .expect("context");
+        let ctx = book
+            .dictionary_context(
+                ChapterRange::new(0, TextRange::new(CharOffset::new(1), CharOffset::new(2))),
+                usize::MAX,
+            )
+            .unwrap()
+            .expect("context");
         assert_eq!(ctx.context_text, "朝の光");
         assert_eq!(ctx.context.start(), CharOffset::new(0));
         assert_eq!(ctx.context.end(), CharOffset::new(3));
-        let far = dictionary_context(
-            &book,
-            ChapterRange::new(
-                0,
-                TextRange::new(CharOffset::new(usize::MAX), CharOffset::new(usize::MAX)),
-            ),
-            5,
-        )
-        .unwrap()
-        .expect("context");
+        let far = book
+            .dictionary_context(
+                ChapterRange::new(
+                    0,
+                    TextRange::new(CharOffset::new(usize::MAX), CharOffset::new(usize::MAX)),
+                ),
+                5,
+            )
+            .unwrap()
+            .expect("context");
         assert_eq!(far.selected, "");
         assert_eq!(far.context_text, "朝の光");
     }

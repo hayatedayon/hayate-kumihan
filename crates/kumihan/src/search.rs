@@ -142,7 +142,7 @@ pub struct SearchHit {
     /// hit's range stays whole.
     ///
     /// For a result list this and [`snippet_match`](SearchHit::snippet_match)
-    /// are enough. [`assist::hit_context`](crate::assist::hit_context) reads
+    /// are enough. [`Book::hit_context`](crate::book::Book::hit_context) reads
     /// the book again, and gives as much context as you ask for, with its line
     /// ends.
     pub snippet: String,

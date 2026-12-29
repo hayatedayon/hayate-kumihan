@@ -1051,13 +1051,36 @@ impl BookSession {
         })
     }
 
-    /// Like [`book_ssml`](crate::speech::book_ssml), leaving out hidden text as
+    /// Like [`Book::ssml`], leaving out hidden text as
     /// [`BookSession::speech_segments`] does.
-    pub fn book_ssml(&mut self, settings: &LayoutSettings, options: &SsmlOptions) -> Result<Ssml> {
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Book::ssml`], and [`ErrorKind::InvalidInput`] when
+    /// `settings` do not pass [`LayoutSettings::validate`].
+    pub fn ssml(&mut self, settings: &LayoutSettings, options: &SsmlOptions) -> Result<Ssml> {
+        self.ssml_with(settings, options, LayoutControl::new())
+    }
+
+    /// [`BookSession::ssml`] that can be cancelled and reports progress; see
+    /// [`LayoutControl`]. Progress counts the chapters this call reads. A call
+    /// that a limit on sentences stops does not report the chapters after it.
+    /// Cancellation is looked at before each chapter.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BookSession::ssml`], and [`ErrorKind::Cancelled`].
+    pub fn ssml_with(
+        &mut self,
+        settings: &LayoutSettings,
+        options: &SsmlOptions,
+        mut control: LayoutControl<'_>,
+    ) -> Result<Ssml> {
         book::guard(|| {
+            control.check()?;
             let settings = settings.checked()?;
             let book = self.book.clone();
-            book_ssml_without(&book, options, &mut |chapter| {
+            book_ssml_without(&book, options, &mut control, &mut |chapter| {
                 self.unspoken_ranges(chapter, &settings, &options.speech)
             })
         })
@@ -6654,7 +6677,6 @@ mod tests {
 mod hidden_text_tests {
     use super::*;
     use crate::search::{search_book, HitVisibility};
-    use crate::speech::book_ssml;
     use crate::{CharOffset, WritingMode};
 
     fn book(style: &str, body: &str) -> Book {
@@ -6664,6 +6686,33 @@ mod hidden_text_tests {
 
     fn session(style: &str, body: &str) -> BookSession {
         Engine::new().session(book(style, body)).unwrap()
+    }
+
+    #[test]
+    fn ssml_reports_each_chapter_and_stops_when_cancelled() {
+        let mut built = book("", "<p>一つ。</p>");
+        let chapter = built.chapters[0].clone();
+        built.chapters.extend([chapter.clone(), chapter]);
+        let mut session = Engine::new().session(built).unwrap();
+        let settings = LayoutSettings::default();
+        let options = crate::speech::SsmlOptions::default();
+        let mut seen = Vec::new();
+        let control = LayoutControl::new().on_progress(|progress| {
+            seen.push((progress.done, progress.total, progress.chapter_index));
+        });
+        let told = session.ssml_with(&settings, &options, control).unwrap();
+        assert_eq!(seen, [(1, 3, 0), (2, 3, 1), (3, 3, 2)]);
+        assert_eq!(told, session.ssml(&settings, &options).unwrap());
+
+        let cancel = CancelToken::new();
+        let mut seen = 0;
+        let control = LayoutControl::new().cancel_token(&cancel).on_progress(|_| {
+            seen += 1;
+            cancel.cancel();
+        });
+        let error = session.ssml_with(&settings, &options, control).unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::Cancelled);
+        assert_eq!(seen, 1);
     }
 
     /// 当たりごとの、本文の中の始まりと隠れた印。
@@ -6871,7 +6920,7 @@ mod hidden_text_tests {
         let ssml_options = SsmlOptions::default();
         for ssml in [
             session.chapter_ssml(0, &settings, &ssml_options).unwrap(),
-            session.book_ssml(&settings, &ssml_options).unwrap(),
+            session.ssml(&settings, &ssml_options).unwrap(),
         ] {
             let marks: Vec<_> = ssml.marks.iter().map(|mark| mark.range).collect();
             let ranges: Vec<_> = segments.iter().map(|segment| segment.range).collect();
@@ -6884,7 +6933,9 @@ mod hidden_text_tests {
             assert!(ssml.text.contains("<sub alias=\"つぎ\">次</sub>だ。"));
             assert!(!ssml.text.contains("秘密") && !ssml.text.contains("見えない"));
         }
-        assert!(book_ssml(session.book(), &ssml_options)
+        assert!(session
+            .book()
+            .ssml(&ssml_options)
             .unwrap()
             .text
             .contains("秘密"));

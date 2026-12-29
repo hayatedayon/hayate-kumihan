@@ -774,9 +774,9 @@ fn every_reader_of_a_chapter_reports_a_chapter_it_cannot_read() {
     assert!(book.word_range_at(start).is_err());
     assert!(book.word_ranges_in(all).is_err());
     assert!(book.sentence_range_at(start).is_err());
-    assert!(crate::assist::dictionary_lookup(&book, start, 2).is_err());
+    assert!(book.dictionary_lookup(start, 2).is_err());
     assert_eq!(book.text_in(all).unwrap_err().chapter_index(), Some(0));
-    let whole = crate::speech::book_ssml(&book, &Default::default()).unwrap_err();
+    let whole = book.ssml(&Default::default()).unwrap_err();
     assert_eq!(whole.chapter_index(), Some(0));
     assert_eq!(whole.kind(), crate::ErrorKind::Io);
     assert!(session.sentence_range_at(&settings, start).is_err());
@@ -1153,7 +1153,8 @@ fn every_function_that_reads_chapters_fails_on_one_that_cannot_be_read() {
     let of_one_chapter = [
         (
             "dictionary_context",
-            reading::dictionary_context(&book, ChapterRange::new(1, range(0, 1)), 3).err(),
+            book.dictionary_context(ChapterRange::new(1, range(0, 1)), 3)
+                .err(),
         ),
         ("cfi_for_position", book.cfi_for_position(at(1, 0)).err()),
         (
