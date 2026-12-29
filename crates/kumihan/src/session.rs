@@ -2143,8 +2143,9 @@ impl BookSession {
     /// One fixed-layout page on its own paper: the page has the declared size of
     /// the sheet, positions are measured from its top left corner, and
     /// [`range`](Page::range) is the whole text of its chapter. A page that
-    /// only shows its picture comes in the same shape. `Ok(None)` when the page
-    /// does not exist.
+    /// only shows its picture comes in the same shape. A page with neither a
+    /// chapter nor a picture comes back blank. `Ok(None)` when the page does
+    /// not exist.
     ///
     /// Use it to select and highlight text, two pages of a spread each on its
     /// own, and lay the result over the drawn spread with the

@@ -284,10 +284,15 @@ fn page_has_more_than_image(xhtml: &str) -> bool {
                 if !hidden && draws(&name, within) {
                     return true;
                 }
-                let hidden = hidden || crate::fixed_links::hides(&name, &e);
+                let svg = within.svg || name == "svg";
+                let hides = match svg {
+                    true => crate::fixed_links::hides_in_svg(&name, &e),
+                    false => crate::fixed_links::hides(&name, &e),
+                };
+                let hidden = hidden || hides;
                 let within = Within {
                     hidden,
-                    svg: within.svg || name == "svg",
+                    svg,
                     undrawn: within.undrawn
                         || matches!(
                             name.as_str(),
@@ -2087,6 +2092,18 @@ mod metadata_tests {
     }
 
     /// 深い入れ子のいちばん奥に図形が並んでも、調べる時間は文書の長さに比例する。
+    #[test]
+    fn text_an_svg_hides_by_an_attribute_does_not_make_a_text_page() {
+        let page = |body: &str| format!("<html><body><img src=\"p.png\"/>{body}</body></html>");
+        for hidden in [r#"display="none""#, r#"visibility="hidden""#] {
+            let in_svg = page(&format!("<svg><g {hidden}><text>字</text></g></svg>"));
+            assert!(!super::page_has_more_than_image(&in_svg), "{hidden}");
+            // HTML の要素では、この属性は何も隠さない。
+            let in_html = page(&format!("<p {hidden}>字</p>"));
+            assert!(super::page_has_more_than_image(&in_html), "{hidden}");
+        }
+    }
+
     #[test]
     fn shapes_at_the_bottom_of_a_deep_tree_are_scanned_in_linear_time() {
         let depth = 20_000;

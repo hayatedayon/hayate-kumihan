@@ -2398,3 +2398,27 @@ fn the_clips_of_a_media_overlay_are_found_on_a_text_page() {
     };
     assert!(holds('前') && !holds('後'), "{rects:?}");
 }
+
+#[test]
+fn a_reflowable_item_on_its_own_paper_keeps_the_range_of_its_chapter() {
+    let body = "<p>あいうえおかきくけこ</p>".repeat(200);
+    let (mut session, settings) = session_of("", &[(&body, "rendition:layout-reflowable")]);
+    let layout = session
+        .fixed_layout_page_typeset(0, &settings)
+        .unwrap()
+        .expect("the page");
+    let drawn = layout
+        .page
+        .items()
+        .iter()
+        .filter(|item| matches!(item, DisplayItem::Glyph(_)))
+        .count();
+    assert!(
+        drawn > 0 && drawn < 2000,
+        "only the first page is set: {drawn}"
+    );
+    let chars = session.book().chapter(0).unwrap().plain_text().unwrap();
+    let range = layout.page.range().range();
+    assert_eq!(range.start(), CharOffset::new(0));
+    assert_eq!(range.end(), CharOffset::new(chars.chars().count()));
+}

@@ -449,7 +449,9 @@ pub struct FixedPageLayout {
     pub page: Page,
     /// What could not be drawn, of the same kinds as
     /// [`BookSession::fixed_layout_spread_page_typeset`](crate::BookSession::fixed_layout_spread_page_typeset)
-    /// reports. Empty when the page is whole.
+    /// reports. Empty when the page is whole. A chapter that a link leads into
+    /// and that cannot be read is reported the same way, under the chapter of
+    /// the page.
     pub warnings: Vec<LayoutWarning>,
 }
 
@@ -487,7 +489,10 @@ pub struct FixedPageLayout {
 /// around the image (or around the `<svg>` that shows it), and each
 /// SVG `<a>` inside that `<svg>` or inside an SVG page image, as the
 /// rectangle around its shapes. Text inside a link does not extend
-/// the rectangle.
+/// the rectangle. A rotated or skewed shape is covered by the box
+/// around its corners, so the rectangle can be larger than the shape.
+/// An `<svg>` in a chapter past the drawing limits, and a page image
+/// that is SVGZ or is not named `.svg`, give no links and no warning.
 ///
 /// A link inside the book names a chapter; ask
 /// [`Book::link_position`] for the place it leads to. Decoding happens on
@@ -1165,6 +1170,25 @@ mod tests {
                 .to_vec(),
         );
         book.into_book()
+    }
+
+    /// 章も絵も無いページは、白紙になる。
+    #[test]
+    fn a_page_without_a_chapter_or_a_picture_is_blank() {
+        let book = BookParts {
+            fixed_layout: true,
+            fixed_layout_pages: vec![fixed_page(0, None, None)],
+            ..BookParts::default()
+        };
+        let engine = crate::Engine::builder().system_fonts(false).build();
+        let mut session = engine.session(book.into_book()).unwrap();
+        let layout = session
+            .fixed_layout_page_typeset(0, &crate::LayoutSettings::default())
+            .unwrap()
+            .expect("the page");
+        assert!(layout.page.items.is_empty() && layout.page.links().is_empty());
+        assert_eq!(layout.page.char_end, CharOffset::new(0));
+        assert!(layout.warnings.is_empty());
     }
 
     /// 絵のページを出すときはリンク先の章を読まない。位置は辿る時に引き、章の解析は 1 度で済む。

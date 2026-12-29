@@ -196,6 +196,20 @@ pub(crate) fn hides(name: &str, e: &BytesStart<'_>) -> bool {
         })
 }
 
+/// [`hides`] の SVG の中の要素の版。SVG では表示の指定を属性でも書く（`style` に同じ性質の
+/// 指定があれば、そちらが勝つ）。
+pub(crate) fn hides_in_svg(name: &str, e: &BytesStart<'_>) -> bool {
+    let declared = |property: &str| {
+        attr(e, "style").is_some_and(|style| style.to_ascii_lowercase().contains(property))
+    };
+    let is = |attribute: &str, value: &str| {
+        attr(e, attribute).is_some_and(|found| found.trim().eq_ignore_ascii_case(value))
+    };
+    hides(name, e)
+        || (is("display", "none") && !declared("display"))
+        || ((is("visibility", "hidden") || is("visibility", "collapse")) && !declared("visibility"))
+}
+
 /// 属性の長さ。`%` は `whole` に掛ける。無いか読めなければ `None`。
 fn size_of(e: &BytesStart<'_>, name: &str, whole: f32) -> Option<f32> {
     length(&attr(e, name)?, whole)
@@ -596,7 +610,7 @@ pub(crate) fn svg_links(
         }
         let skip = inner
             || own.is_none()
-            || hides(name, &e)
+            || hides_in_svg(name, &e)
             || matches!(
                 name,
                 "defs" | "clipPath" | "mask" | "pattern" | "marker" | "symbol"
@@ -797,6 +811,24 @@ mod tests {
                 format!(r#"<g {attribute}><a href="b"><rect width="10" height="10"/></a></g>"#);
             assert!(square(&group).is_empty(), "{attribute}");
         }
+    }
+
+    #[test]
+    fn a_link_hidden_by_an_attribute_is_left_out() {
+        let rect = r#"<rect width="10" height="10"/>"#;
+        for attribute in [
+            r#"display="none""#,
+            r#"visibility="hidden""#,
+            r#"visibility="collapse""#,
+        ] {
+            let link = format!(r#"<a href="b" {attribute}>{rect}</a>"#);
+            assert!(square(&link).is_empty(), "{attribute}");
+            let group = format!(r#"<g {attribute}><a href="b">{rect}</a></g>"#);
+            assert!(square(&group).is_empty(), "{attribute}");
+        }
+        // `style` の指定は属性より強い。
+        let shown = format!(r#"<a href="b" display="none" style="display:inline">{rect}</a>"#);
+        assert_eq!(square(&shown).len(), 1);
     }
 
     #[test]
