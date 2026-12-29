@@ -2376,7 +2376,9 @@ pub struct Metadata {
     pub publisher: Option<String>,
     /// Description (`dc:description`).
     pub description: Option<String>,
-    /// First `dc:date` as written (ISO 8601 in well-formed books).
+    /// First `dc:date` as written (ISO 8601 in well-formed books). From a
+    /// comic's ComicInfo, `Year`, `Month` and `Day` as `YYYY`, `YYYY-MM` or
+    /// `YYYY-MM-DD`, as far as they are given and are a day of the calendar.
     pub date: Option<String>,
     /// `dc:subject` values in document order.
     pub subjects: Vec<String>,

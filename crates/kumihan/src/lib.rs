@@ -199,7 +199,7 @@ mod blank_range_tests;
 pub mod book;
 #[cfg(test)]
 mod book_builder_tests;
-#[cfg(all(test, feature = "epub"))]
+#[cfg(all(test, any(feature = "epub", feature = "comic")))]
 mod book_info_field_tests;
 #[cfg(test)]
 mod box_paint_tests;

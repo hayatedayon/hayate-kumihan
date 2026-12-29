@@ -87,8 +87,36 @@ pub(crate) struct ComicFacts {
     pub(crate) metadata: Metadata,
 }
 
+/// `Year`・`Month`・`Day` を、ある所まで `YYYY`・`YYYY-MM`・`YYYY-MM-DD` にする。暦に無い
+/// 月と日は落とす。年が 4 桁の数でなければ、書いてあるとおりの年だけを返す。
+fn comic_date(year: String, month: Option<&str>, day: Option<&str>) -> String {
+    let number = |text: &str| {
+        text.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| text.parse().ok())?
+    };
+    let Some(of_year) = number(&year).filter(|_| year.len() == 4) else {
+        return year;
+    };
+    let of_year: u32 = of_year;
+    let Some(month) = month.and_then(number).filter(|m| (1..=12).contains(m)) else {
+        return year;
+    };
+    let leap = of_year % 4 == 0 && (of_year % 100 != 0 || of_year % 400 == 0);
+    let last = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    match day.and_then(number).filter(|d| (1..=last).contains(d)) {
+        Some(day) => format!("{year}-{month:02}-{day:02}"),
+        None => format!("{year}-{month:02}"),
+    }
+}
+
 /// `ComicInfo.xml` の、値を読む要素。
-const COMIC_INFO_FIELDS: [&str; 16] = [
+const COMIC_INFO_FIELDS: [&str; 18] = [
     "Title",
     "Series",
     "Number",
@@ -104,6 +132,8 @@ const COMIC_INFO_FIELDS: [&str; 16] = [
     "Publisher",
     "Summary",
     "Year",
+    "Month",
+    "Day",
     "Genre",
 ];
 
@@ -126,6 +156,7 @@ pub(crate) fn comic_facts(path: &Path, comic_info: Option<&str>) -> ComicFacts {
         let mut series = String::new();
         let mut number = String::new();
         let mut info_title = String::new();
+        let [mut year, mut month, mut day] = [const { None::<String> }; 3];
         loop {
             let event = reader.read_event().unwrap_or(quick_xml::events::Event::Eof);
             let closes = match &event {
@@ -180,7 +211,9 @@ pub(crate) fn comic_facts(path: &Path, comic_info: Option<&str>) -> ComicFacts {
                         Some("Summary") if metadata.description.is_none() => {
                             metadata.description = Some(value)
                         }
-                        Some("Year") if metadata.date.is_none() => metadata.date = Some(value),
+                        Some("Year") if year.is_none() => year = Some(value),
+                        Some("Month") if month.is_none() => month = Some(value),
+                        Some("Day") if day.is_none() => day = Some(value),
                         Some("Genre") => {
                             for genre in value.split(',') {
                                 let genre = genre.trim();
@@ -197,6 +230,7 @@ pub(crate) fn comic_facts(path: &Path, comic_info: Option<&str>) -> ComicFacts {
                 break;
             }
         }
+        metadata.date = year.map(|year| comic_date(year, month.as_deref(), day.as_deref()));
         if !info_title.is_empty() {
             title = info_title;
         } else if !series.is_empty() {

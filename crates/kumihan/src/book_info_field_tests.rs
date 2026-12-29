@@ -1,4 +1,4 @@
-//! 書誌の欄（シリーズ）を、本を開く時と書誌だけを読む時の両方で確かめる。
+//! 書誌の欄（シリーズ、日付）を、本を開く時と書誌だけを読む時の両方で確かめる。
 
 use std::io::{Cursor, Write};
 
@@ -55,5 +55,42 @@ fn a_calibre_series_is_read_unless_the_book_declares_a_collection() {
     for metadata in both_metadata(&epub(&both), Format::Epub) {
         assert_eq!(metadata.series.as_deref(), Some("叢書"));
         assert_eq!(metadata.series_index, None);
+    }
+}
+
+#[cfg(feature = "comic")]
+#[test]
+fn a_comic_info_date_is_given_as_far_as_it_is_known() {
+    for (fields, date) in [
+        ("<Year>2024</Year>", "2024"),
+        ("<Year>2024</Year><Month>5</Month>", "2024-05"),
+        (
+            "<Year>2024</Year><Month>5</Month><Day>3</Day>",
+            "2024-05-03",
+        ),
+        (
+            "<Day>29</Day><Month>2</Month><Year>2024</Year>",
+            "2024-02-29",
+        ),
+        ("<Year>2023</Year><Month>2</Month><Day>29</Day>", "2023-02"),
+        ("<Year>1900</Year><Month>2</Month><Day>29</Day>", "1900-02"),
+        ("<Year>2024</Year><Month>4</Month><Day>31</Day>", "2024-04"),
+        ("<Year>2024</Year><Month>13</Month><Day>1</Day>", "2024"),
+        ("<Year>2024</Year><Month>-1</Month>", "2024"),
+        ("<Year>2024</Year><Day>3</Day>", "2024"),
+        ("<Year>24</Year><Month>5</Month>", "24"),
+    ] {
+        let info = format!("<ComicInfo>{fields}</ComicInfo>");
+        let bytes = zip_of(&[("1.png", "one"), ("ComicInfo.xml", &info)]);
+        for metadata in both_metadata(&bytes, Format::Cbz) {
+            assert_eq!(metadata.date.as_deref(), Some(date), "{fields}");
+        }
+    }
+    let bytes = zip_of(&[
+        ("1.png", "one"),
+        ("ComicInfo.xml", "<ComicInfo><Month>5</Month></ComicInfo>"),
+    ]);
+    for metadata in both_metadata(&bytes, Format::Cbz) {
+        assert_eq!(metadata.date, None);
     }
 }
