@@ -730,7 +730,8 @@ pub(super) const SYSTEM_MATH_FONTS: [&str; 10] = [
 mod tests {
     use super::*;
 
-    const GOOD: &[u8] = include_bytes!("../../tests/fonts/HayateTestMathTable.ttf");
+    // `const` は使う所ごとに別の写しになり得る。表の位置を番地の差で求めるので、写しを 1 つに保つ。
+    static GOOD: &[u8] = include_bytes!("../../tests/fonts/HayateTestMathTable.ttf");
     const BAD: &[u8] = include_bytes!("../../tests/fonts/HayateTestMathTableBad.ttf");
     const PLAIN: &[u8] = include_bytes!("../../tests/fonts/HayateTestSerif.ttf");
 
