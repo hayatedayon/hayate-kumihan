@@ -53,6 +53,32 @@ pub(crate) fn chapter(href: &str, xhtml: String, spine_index: usize) -> ChapterP
     }
 }
 
+/// 絵を 1 枚置くだけの章の文書。`href` は絵のアーカイブの中のパスで、章の `href` にもする。
+#[cfg(any(feature = "epub", feature = "web"))]
+pub(crate) fn picture_xhtml(href: &str) -> String {
+    let name = href.rsplit('/').next().unwrap_or(href);
+    let mut source = String::with_capacity(name.len());
+    // 読む側は `#`・`?` で切り、`%` を解き、`:` の前を方式の名前と読むので、素の字のほかは
+    // 全部 `%` で書く。XML の特別な字もこれで残らない。
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') {
+            source.push(char::from(byte));
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut source, format_args!("%{byte:02X}"));
+        }
+    }
+    format!("<html><body><img src=\"{source}\"/></body></html>")
+}
+
+/// spine に直に置くと絵 1 枚の章になる種類。SVG は文書として読むので入らない。
+#[cfg(any(feature = "epub", feature = "web"))]
+pub(crate) fn is_picture_media(media: &str) -> bool {
+    matches!(
+        media,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
+}
+
 pub(crate) fn wrap_xhtml(title: &str, body: &str) -> String {
     wrap_xhtml_with_language(title, body, "", "")
 }

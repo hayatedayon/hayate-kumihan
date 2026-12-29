@@ -7,6 +7,7 @@
 use crate::book::prepare::{self, scan_epub_types, SheetRead};
 use crate::book::{resolve_toc, BookParts, ChapterMarks, ChapterPart, PICTURE_CHAPTERS_SINCE};
 use crate::data_url::sha1;
+use crate::formats::{is_picture_media, picture_xhtml};
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::path::Path;

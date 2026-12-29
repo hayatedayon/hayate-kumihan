@@ -866,6 +866,8 @@ pub(crate) use self::common::percent_decode;
 pub(crate) use self::common::push_escaped;
 #[cfg_attr(not(feature = "full"), allow(dead_code, unused_imports))]
 pub(crate) use self::common::{decode_entities, escape_html, heading_toc, is_image_name};
+#[cfg(feature = "epub")]
+pub(crate) use self::common::{is_picture_media, picture_xhtml};
 #[cfg(feature = "mobi")]
 use self::ereader::*;
 #[cfg(feature = "fb2")]

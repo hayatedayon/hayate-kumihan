@@ -120,7 +120,7 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
             .get("type")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
-        let picture = crate::package::is_picture_media(media)
+        let picture = is_picture_media(media)
             || (media.is_empty()
                 && [".png", ".jpg", ".jpeg", ".gif", ".webp"]
                     .iter()
@@ -132,7 +132,7 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
             decode_text_bytes(&bytes)
         };
         let xhtml = if picture {
-            crate::package::picture_xhtml(&href)
+            picture_xhtml(&href)
         } else if lower.ends_with(".txt") || lower.ends_with(".text") {
             let mut body = String::new();
             for para in text.split("\n\n") {
