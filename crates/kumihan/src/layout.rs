@@ -11071,6 +11071,9 @@ fn chapter_segments(
         let page_vertical = vertical;
         let vertical = writing_override.unwrap_or(vertical);
         let mut flushed = 0usize;
+        let continued = block_style.edges.has(EdgeRules::INDENT_HANGING)
+            || block_style.edges.has(EdgeRules::INDENT_EACH_LINE)
+            || block_style.edges.has(EdgeRules::INDENT_PERCENT);
         // A block of only no-break or ideographic spaces (and `<br/>`) is a blank line. In
         // vertical text those spaces are `Item::Space`, which has no glyph to make it count.
         let blank_text_block = block
@@ -11208,6 +11211,10 @@ fn chapter_segments(
                     keep_line_height(items, Some(BlockHeight::paper(&block_style)));
                     shaper.line_heights_seen = true;
                 }
+                // 行分けが字下げを足すブロックの続きの区間にも、字下げの長さを渡す。
+                if flushed > 0 && continued && indent != 0.0 {
+                    items.insert(0, Item::Indent(indent));
+                }
                 segments.push(Segment::Text {
                     inline_heights: {
                         let seen = std::mem::take(&mut shaper.line_heights_seen);
@@ -11272,6 +11279,9 @@ fn chapter_segments(
                             && first_letter_style.is_none()
                         {
                             style.flags |= BreakStyle::HANG_FIRST;
+                        }
+                        if flushed > 0 && continued {
+                            style.flags |= BreakStyle::CONTINUED;
                         }
                         if !book.fixed_layout
                             && !in_row
@@ -13799,6 +13809,8 @@ impl BreakStyle {
     const INDENT_PERCENT: u8 = 32;
     /// `hanging-punctuation: first`。ブロックの最初の区間にだけ立てる。
     const HANG_FIRST: u8 = 64;
+    /// ブロックの途中で分けた区間の続き。最初の行は、ブロックの最初の行ではない。
+    const CONTINUED: u8 = 128;
     /// 行分けが字下げを足す指定。
     const INDENT_RULES: u8 = Self::INDENT_HANGING | Self::INDENT_EACH_LINE | Self::INDENT_PERCENT;
 
@@ -13949,6 +13961,8 @@ struct LineBreaker<'a> {
     line_indent: f32,
     /// 最初の行の頭の始め括弧を行の外へ出すかを、まだ見ていない。
     hang_first: bool,
+    /// ブロックの境（表のセルの中の段落の切れ目）で、`hang_first` を戻す値。
+    block_hang_first: bool,
     /// 今の行で行の外へ出す、頭の字の幅。
     line_hang: f32,
     /// ハイフンで終わる行が続いてよい数と、直前まで続いた数。
@@ -14096,6 +14110,7 @@ impl<'a> LineBreaker<'a> {
             indent_base: 0.0,
             line_indent: 0.0,
             hang_first: false,
+            block_hang_first: false,
             line_hang: 0.0,
             hyphen_limit: NO_HYPHEN_LIMIT,
             hyphen_run: 0,
@@ -14117,6 +14132,8 @@ impl<'a> LineBreaker<'a> {
         breaker.indent_rules = style.flags & BreakStyle::INDENT_RULES;
         breaker.indent_share = f32::from(style.indent_share) * 1e-4;
         breaker.hang_first = style.has(BreakStyle::HANG_FIRST);
+        breaker.block_hang_first = breaker.hang_first;
+        breaker.indent_head = !style.has(BreakStyle::CONTINUED);
         breaker.hyphen_limit = style.hyphen_lines;
         breaker
     }
@@ -14707,6 +14724,7 @@ impl<'a> LineBreaker<'a> {
         }
         let full_len = max_len;
         let mut max_len = full_len - self.end_inset;
+        let hang_first = self.hang_first;
         self.line_hang = if std::mem::take(&mut self.hang_first) {
             self.start_hang()
         } else {
@@ -14887,6 +14905,12 @@ impl<'a> LineBreaker<'a> {
                         if self.indent_rules & BreakStyle::INDENT_EACH_LINE != 0 {
                             self.indent_head = true;
                         }
+                        // ブロックを閉じる改行の後に続きがあるのは、表のセルの中の次の段落。
+                        if at == NO_BREAK_OFFSET {
+                            self.indent_head = true;
+                            self.indent_px = 0.0;
+                            self.hang_first = self.block_hang_first;
+                        }
                         if blank {
                             finished.break_offset = at;
                         }
@@ -14946,6 +14970,10 @@ impl<'a> LineBreaker<'a> {
                 if !line.iter().any(shows_something) {
                     self.carry = std::mem::take(&mut line);
                     self.skipped = true;
+                    if self.indent_rules != 0 {
+                        self.indent_head = self.at_indent_head;
+                    }
+                    self.hang_first = hang_first;
                 }
                 return Some(self.finish(line, false));
             }

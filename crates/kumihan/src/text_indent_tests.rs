@@ -224,3 +224,47 @@ fn only_brackets_and_quotes_hang() {
         assert!(lines(FIRST, &body, false)[0] < 0.0, "{open}");
     }
 }
+
+/// 段落の途中に罫がある形。罫の後の続きは、ブロックの最初の行ではない。
+fn split_by_rule() -> String {
+    format!("<p>{}<hr/>{}</p>", "あ".repeat(12), "い".repeat(12))
+}
+
+#[test]
+fn the_text_after_a_rule_in_a_paragraph_does_not_indent_again() {
+    let css = |indent: &str| format!("p {{ text-indent: {indent} }}");
+    assert_eq!(starts(&css("10%"), &split_by_rule(), false), [1, 0, 0, 0]);
+    assert_eq!(
+        starts(&css("2em hanging"), &split_by_rule(), false),
+        [0, 2, 2, 2]
+    );
+    assert_eq!(
+        starts(&css("2em each-line"), &split_by_rule(), false),
+        [2, 0, 0, 0]
+    );
+}
+
+#[test]
+fn each_paragraph_of_a_cell_starts_a_block() {
+    let body = "<table><tr><td><p>「ああ</p><p>「いい</p></td></tr></table>";
+    let plain = starts("p { text-indent: 0 }", body, false);
+    let first = starts(
+        "table { hanging-punctuation: first } p { text-indent: 0 }",
+        body,
+        false,
+    );
+    assert_eq!(first, plain.iter().map(|at| at - 1).collect::<Vec<_>>());
+    // セルが割合を継ぎ、段落が長さの字下げを持つとき、どの段落にも両方が効く。
+    let body = format!(
+        "<table><tr><td><p>{0}</p><p>{0}</p></td></tr></table>",
+        "あ".repeat(15)
+    );
+    let both = starts(
+        "table { text-indent: 10% } p { text-indent: 1em }",
+        &body,
+        false,
+    );
+    assert_eq!(both.len(), 4, "{both:?}");
+    assert_eq!(both[..2], both[2..], "{both:?}");
+    assert!(both[0] > both[1], "{both:?}");
+}
