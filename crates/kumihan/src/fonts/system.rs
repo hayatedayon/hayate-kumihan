@@ -391,6 +391,24 @@ fn choose_locale(locales: &[String]) -> String {
 }
 
 #[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn a_probe_answer_is_not_kept_after_the_font_list_changes() {
+        let mut system =
+            FontSystem::new_with_han_and_db(crate::font_order::HanForm::Ja, Database::new());
+        system
+            .db_mut()
+            .load_font_data(include_bytes!("../../tests/fonts/HayateTestLigatures.ttf").to_vec());
+        let id = system.db().faces().next().unwrap().id;
+        assert!(system.probe_has(id, 'f'));
+        system.db_mut().remove_face(id);
+        assert!(!system.probe_has(id, 'f'));
+    }
+}
+
+#[cfg(test)]
 mod locale_tests {
     use super::*;
     use crate::font_order::HanForm;

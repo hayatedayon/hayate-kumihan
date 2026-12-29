@@ -9810,6 +9810,56 @@ fn svg_probes(text: &str) -> [char; MAX_SVG_SCRIPTS] {
     probes
 }
 
+/// ASCII でない字のある `svg` の字面に書く家族を、要素の家族 `families` の後ろに足す。描く字の
+/// 書記体系ごとに本文の字が引く家族で、漢字の家族は、和文・中文・韓文の字がある絵だけ。
+fn add_svg_script_families(
+    families: &mut Vec<String>,
+    shaper: &mut Shaper,
+    shape: &ShapeStyle,
+    uses: &SvgUses,
+) {
+    let scripts = uses.probes.iter().copied().filter(|&c| c != '\0');
+    let mut found = Vec::new();
+    for probe in scripts.clone().filter(|&c| !comes_with_kanji(c)) {
+        if let Some((id, name)) = shaper.svg_script_family(shape, probe) {
+            found.push((name, uses.cjk && shaper.probe_has(id, '漢')));
+        }
+    }
+    let kanji = uses
+        .cjk
+        .then(|| shaper.svg_script_family(shape, '漢'))
+        .flatten();
+    let kanji_face = kanji.as_ref().map(|(id, _)| *id);
+    extend_in_kanji_order(families, found, kanji.map(|(_, name)| name));
+    for probe in scripts.filter(|&c| comes_with_kanji(c)) {
+        if kanji_face.is_some_and(|id| shaper.probe_has(id, probe)) {
+            continue;
+        }
+        if let Some((_, name)) = shaper.svg_script_family(shape, probe) {
+            if !families.contains(&name) {
+                families.push(name);
+            }
+        }
+    }
+}
+
+/// 書記体系の家族 `scripts`（名前と、面が「漢」を持つか）と漢字の家族を、重なりを除いて足す。
+/// 漢字の字体より、本文がその書記体系に選ぶ家族を先にする。ただし「漢」を持つ家族は、漢字の形が
+/// 本文と違わないよう、漢字の家族の後ろにする。
+fn extend_in_kanji_order(
+    families: &mut Vec<String>,
+    scripts: Vec<(String, bool)>,
+    kanji: Option<String>,
+) {
+    let (after, before): (Vec<_>, Vec<_>) = scripts.into_iter().partition(|(_, has)| *has);
+    let names = |list: Vec<(String, bool)>| list.into_iter().map(|(name, _)| name);
+    for name in names(before).chain(kanji).chain(names(after)) {
+        if !families.contains(&name) {
+            families.push(name);
+        }
+    }
+}
+
 /// 漢字の家族の面にあれば、別に家族を探さない字（かなと記号）。
 fn comes_with_kanji(c: char) -> bool {
     matches!(c, '\u{2600}'..='\u{27bf}' | '\u{3040}'..='\u{30ff}')
@@ -13500,53 +13550,8 @@ fn chapter_segments(
                                     let mut families = shape
                                         .map(|shape| shaper.svg_family_names(shape))
                                         .unwrap_or_default();
-                                    // ASCII でない字があれば、描く字の書記体系ごとに本文の字が引く家族も
-                                    // 並びの後ろに書く。漢字の家族は、和文・中文・韓文の字がある絵だけ。
                                     if let Some(shape) = shape.filter(|_| uses.wide) {
-                                        let mut add = |name: String| {
-                                            if !families.contains(&name) {
-                                                families.push(name);
-                                            }
-                                        };
-                                        // 漢字の字体より、本文がその書記体系に選ぶ家族を先にする。
-                                        // ただし「漢」を持つ家族は、漢字の形が本文と違わないよう、後ろにする。
-                                        let scripts =
-                                            uses.probes.iter().copied().filter(|&c| c != '\0');
-                                        let mut after = Vec::new();
-                                        for probe in
-                                            scripts.clone().filter(|&c| !comes_with_kanji(c))
-                                        {
-                                            if let Some((id, name)) =
-                                                shaper.svg_script_family(shape, probe)
-                                            {
-                                                if uses.cjk && shaper.probe_has(id, '漢') {
-                                                    after.push(name);
-                                                } else {
-                                                    add(name);
-                                                }
-                                            }
-                                        }
-                                        let kanji = uses
-                                            .cjk
-                                            .then(|| shaper.svg_script_family(shape, '漢'))
-                                            .flatten();
-                                        let kanji_face = kanji.as_ref().map(|(id, _)| *id);
-                                        if let Some((_, name)) = kanji {
-                                            add(name);
-                                        }
-                                        after.into_iter().for_each(&mut add);
-                                        for probe in scripts.filter(|&c| comes_with_kanji(c)) {
-                                            let covered = kanji_face
-                                                .is_some_and(|id| shaper.probe_has(id, probe));
-                                            if covered {
-                                                continue;
-                                            }
-                                            if let Some((_, name)) =
-                                                shaper.svg_script_family(shape, probe)
-                                            {
-                                                add(name);
-                                            }
-                                        }
+                                        add_svg_script_families(&mut families, shaper, shape, uses);
                                     }
                                     let (weight, italic, letter_spacing) = shape
                                         .map_or((400, false, 0.0), |shape| {
@@ -27896,5 +27901,20 @@ mod glyph_tests {
             }
             assert_eq!(cache.capped, 0, "{name}: 比べる数の上限に当たった");
         }
+    }
+}
+
+#[cfg(test)]
+mod svg_family_order_tests {
+    use super::extend_in_kanji_order;
+
+    #[test]
+    fn a_script_family_with_han_letters_comes_after_the_family_for_han() {
+        let mut families = vec!["Latin".to_string()];
+        let scripts = [("Hangul and Han", true), ("Greek", false), ("Latin", false)]
+            .map(|(name, has)| (name.to_string(), has))
+            .to_vec();
+        extend_in_kanji_order(&mut families, scripts, Some("Han".to_string()));
+        assert_eq!(families, ["Latin", "Greek", "Han", "Hangul and Han"]);
     }
 }
