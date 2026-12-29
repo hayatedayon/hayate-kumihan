@@ -1098,14 +1098,14 @@ impl NativeShaper {
         features.clear();
         features.extend(spec.features.iter().map(feature));
         let mut faces = candidates.groups().filter_map(|group| {
-            let id = *group
+            let (id, face) = group
                 .iter()
-                .find(|&&id| fs.face(id, spec.weight.0).is_some())?;
+                .find_map(|&id| fs.face(id, spec.weight.0).map(|face| (id, face)))?;
             if tried.contains(&id) {
                 return None;
             }
             tried.push(id);
-            fs.face(id, spec.weight.0).map(|face| (id, face))
+            Some((id, face))
         });
         let allowed = word_glyph_limit(word_chars).min(word_chars.saturating_add(self.remaining));
         let by_budget = allowed < word_glyph_limit(word_chars);

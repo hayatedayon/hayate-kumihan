@@ -312,7 +312,8 @@ struct Matches {
     near: HashMap<String, Near>,
     /// 文字種の組ごとの、先頭の並び（語によらない。等幅の指定は、語が空でないときだけ）。覚える数に
     /// 上限がある。漢字・注音を含む組は、漢字の字体の地域ごとに別の並びを持つ（`HeadSlots`）。
-    heads: HashMap<Vec<Script>, HeadSlots>,
+    /// 語ごとに引くので、速いハッシュにする。鍵は本の字の文字種の並びなので、種を持つ。
+    heads: HashMap<Vec<Script>, HeadSlots, foldhash::fast::RandomState>,
 }
 
 /// 家族の、太さがちょうどでない面。同じ側（`MatchKey::same_side`）のものと、違う側のもの（どちらも近い順）。
@@ -724,7 +725,7 @@ pub(crate) fn candidates_cached(
             default_near,
             default_other,
             near: HashMap::new(),
-            heads: HashMap::new(),
+            heads: HashMap::default(),
         });
     }
     let Some(matches) = cache.current.and_then(|i| cache.matches.get_mut(i)) else {
