@@ -506,8 +506,9 @@ impl Glyph {
 enum Item {
     Glyph(Glyph),
     Ruby {
-        base: Vec<Glyph>,
-        rt: Vec<Glyph>,
+        /// 行分けは項目を何度も写すので、親の字と読みは写しても確保しない持ち方にする。
+        base: Arc<[Glyph]>,
+        rt: Arc<[Glyph]>,
         /// Left ruby (`ruby-position: under`): reading on the
         /// left of the base in vertical writing, below it in
         /// horizontal writing.
@@ -696,7 +697,10 @@ impl Item {
     fn visit_glyphs(&mut self, f: &mut dyn FnMut(&mut Glyph)) {
         match self {
             Item::Glyph(glyph) | Item::Hyphen { glyph, .. } => f(glyph),
-            Item::Ruby { base, rt, .. } => base.iter_mut().chain(rt).for_each(f),
+            Item::Ruby { base, rt, .. } => Arc::make_mut(base)
+                .iter_mut()
+                .chain(Arc::make_mut(rt))
+                .for_each(f),
             Item::Tcy { glyphs, .. } | Item::Sideways(glyphs, _) | Item::VerticalRun(glyphs) => {
                 glyphs.iter_mut().for_each(f)
             }
@@ -776,7 +780,7 @@ impl Item {
     fn first_glyph_mut(&mut self) -> Option<&mut Glyph> {
         match self {
             Item::Glyph(g) => Some(g),
-            Item::Ruby { base, .. } => base.first_mut(),
+            Item::Ruby { base, .. } => Arc::make_mut(base).first_mut(),
             Item::Tcy { glyphs, .. } | Item::Sideways(glyphs, _) | Item::VerticalRun(glyphs) => {
                 glyphs.first_mut()
             }
@@ -786,7 +790,7 @@ impl Item {
     fn last_glyph_mut(&mut self) -> Option<&mut Glyph> {
         match self {
             Item::Glyph(g) => Some(g),
-            Item::Ruby { base, .. } => base.last_mut(),
+            Item::Ruby { base, .. } => Arc::make_mut(base).last_mut(),
             Item::Tcy { glyphs, .. } | Item::Sideways(glyphs, _) | Item::VerticalRun(glyphs) => {
                 glyphs.last_mut()
             }
@@ -3581,8 +3585,8 @@ fn push_broken_ruby(ruby: Item, breaks: &[u32], items: &mut Vec<Item>) {
     let mut uptos = uptos.into_iter();
     let mut done_rt = 0;
     // 行ごとに残りを作り直さないよう、親の字と読みの字を前から 1 回だけ取り出す。
-    let mut base = base.into_iter().peekable();
-    let mut rt = rt.into_iter().peekable();
+    let mut base = base.iter().cloned().peekable();
+    let mut rt = rt.iter().cloned().peekable();
     for end in breaks.iter().copied().map(Some).chain([None]) {
         let line: Vec<Glyph> =
             std::iter::from_fn(|| base.next_if(|g| end.is_none_or(|end| g.char_offset < end)))
@@ -3614,8 +3618,8 @@ fn push_broken_ruby(ruby: Item, breaks: &[u32], items: &mut Vec<Item>) {
         // 親の字が改行だけのルビは、読みを空の親の字に付ける。
         if !line.is_empty() || !reading.is_empty() {
             items.push(Item::Ruby {
-                base: line,
-                rt: reading,
+                base: line.into(),
+                rt: reading.into(),
                 left,
                 overhang,
                 hang,
@@ -3734,37 +3738,43 @@ fn plan_ruby_pairs(
 }
 
 /// 次の組の頭の手前までの字形を取り出す。
-fn take_pair(glyphs: &mut std::vec::IntoIter<Glyph>) -> Vec<Glyph> {
-    let rest = glyphs.as_slice();
-    let len = rest
+fn take_pair<'a>(glyphs: &mut &'a [Glyph]) -> &'a [Glyph] {
+    let len = glyphs
         .iter()
         .skip(1)
         .position(|g| g.marks.pair_start())
-        .map_or(rest.len(), |at| at + 1);
-    glyphs.by_ref().take(len).collect()
+        .map_or(glyphs.len(), |at| at + 1);
+    let (pair, rest) = glyphs.split_at(len);
+    *glyphs = rest;
+    pair
+}
+
+/// 組に分ける前のルビ。
+struct PairedRuby {
+    base: Vec<Glyph>,
+    rt: Vec<Glyph>,
+    left: bool,
+    overhang: bool,
+    hang: [f32; 2],
 }
 
 /// ルビを組ごとの項目にする。読みの無い組はふつうの字の項目に、親の字の無い組は親の字の無い
 /// ルビにする。`room` は足せる項目の数で、超える分の組は最後の 1 項目にまとめる。
 fn push_separate_ruby(
-    ruby: Item,
+    ruby: PairedRuby,
     shapes: &[[bool; 2]],
     mut breaks: &[u32],
     vertical: bool,
     room: usize,
     items: &mut Vec<Item>,
 ) {
-    let Item::Ruby {
+    let PairedRuby {
         mut base,
         rt,
         left,
         overhang,
         hang,
-    } = ruby
-    else {
-        items.push(ruby);
-        return;
-    };
+    } = ruby;
     // 欧文の語の途中の組の境では、行を分けない。
     for i in 1..base.len() {
         let (head, tail) = base.split_at_mut(i);
@@ -3781,21 +3791,13 @@ fn push_separate_ruby(
         .then(|| base.first().cloned())
         .flatten();
     let start = items.len();
-    let (mut base, mut rt) = (base.into_iter(), rt.into_iter());
+    let (mut base, mut rt) = (base.as_slice(), rt.as_slice());
     for (at, &[has_base, has_read]) in shapes.iter().enumerate() {
         if at + 1 == shapes.len() || items.len() - start + 1 >= room {
             break;
         }
-        let mut line = if has_base {
-            take_pair(&mut base)
-        } else {
-            Vec::new()
-        };
-        let mut reading = if has_read {
-            take_pair(&mut rt)
-        } else {
-            Vec::new()
-        };
+        let line = if has_base { take_pair(&mut base) } else { &[] };
+        let reading = if has_read { take_pair(&mut rt) } else { &[] };
         let first = line.first().map(|g| g.char_offset);
         while let Some((&end, after)) = breaks.split_first() {
             if first.is_none_or(|first| end > first) {
@@ -3813,7 +3815,7 @@ fn push_separate_ruby(
         }
         if reading.is_empty() {
             let mut inner = inner.iter().peekable();
-            for mut g in line {
+            for mut g in line.iter().cloned() {
                 g.marks.clear_pair();
                 while let Some(&end) = inner.next_if(|&&end| end < g.char_offset) {
                     items.push(Item::Break(end));
@@ -3822,24 +3824,11 @@ fn push_separate_ruby(
             }
             continue;
         }
-        mark_pair_piece(&mut line, &mut reading);
-        if line.is_empty() {
-            if let Some(near) = &near {
-                line = rest_of_base(std::slice::from_ref(near), 1, 1);
-            }
-        }
-        let piece = Item::Ruby {
-            base: line,
-            rt: reading,
-            left,
-            overhang,
-            hang,
-        };
+        let piece = pair_piece(line, reading, near.as_ref(), (left, overhang, hang));
         push_broken_ruby(piece, inner, items);
     }
     // 残りは 1 つの項目にする。
-    let line: Vec<Glyph> = base.collect();
-    let mut reading: Vec<Glyph> = rt.collect();
+    let (line, reading) = (base, rt);
     if line.is_empty() && reading.is_empty() {
         items.extend(breaks.iter().map(|&end| Item::Break(end)));
         return;
@@ -3852,10 +3841,9 @@ fn push_separate_ruby(
         items.push(Item::Break(end));
         breaks = after;
     }
-    let mut line = line;
     if reading.is_empty() {
         let mut inner = breaks.iter().peekable();
-        for mut g in line {
+        for mut g in line.iter().cloned() {
             g.marks.clear_pair();
             while let Some(&end) = inner.next_if(|&&end| end < g.char_offset) {
                 items.push(Item::Break(end));
@@ -3865,29 +3853,35 @@ fn push_separate_ruby(
         items.extend(inner.map(|&end| Item::Break(end)));
         return;
     }
-    mark_pair_piece(&mut line, &mut reading);
-    if line.is_empty() {
-        if let Some(near) = &near {
-            line = rest_of_base(std::slice::from_ref(near), 1, 1);
-        }
-    }
-    let piece = Item::Ruby {
-        base: line,
-        rt: reading,
-        left,
-        overhang,
-        hang,
-    };
+    let piece = pair_piece(line, reading, near.as_ref(), (left, overhang, hang));
     push_broken_ruby(piece, breaks, items);
 }
 
-/// 組ごとの項目の頭に印を残す。行の残りに入らない組は、途中で分けずに次の行へ送る。
-fn mark_pair_piece(base: &mut [Glyph], reading: &mut [Glyph]) {
-    for g in [base.first_mut(), reading.first_mut()]
-        .into_iter()
-        .flatten()
-    {
-        g.marks.set_pair_start();
+/// 組 1 つの項目。項目の頭に印を残し、行の残りに入らない組は、途中で分けずに次の行へ送る。
+/// 親の字の無い組には、隣の親の字 `near` から取った描かない字を置く。
+fn pair_piece(
+    base: &[Glyph],
+    reading: &[Glyph],
+    near: Option<&Glyph>,
+    (left, overhang, hang): (bool, bool, [f32; 2]),
+) -> Item {
+    let marked = |glyphs: &[Glyph]| {
+        let mut glyphs: Arc<[Glyph]> = glyphs.into();
+        if let Some(first) = Arc::make_mut(&mut glyphs).first_mut() {
+            first.marks.set_pair_start();
+        }
+        glyphs
+    };
+    let base = match near {
+        Some(near) if base.is_empty() => rest_of_base(std::slice::from_ref(near), 1, 1),
+        _ => marked(base),
+    };
+    Item::Ruby {
+        base,
+        rt: marked(reading),
+        left,
+        overhang,
+        hang,
     }
 }
 
@@ -4249,33 +4243,33 @@ fn ruby_cluster_width(base: &[Glyph], rt: &[Glyph]) -> f32 {
 #[derive(Clone)]
 enum RubyGlyphs<'a> {
     Borrowed(&'a [Glyph], &'a [Glyph]),
-    Owned(std::sync::Arc<(Vec<Glyph>, Vec<Glyph>)>),
+    Owned(Arc<[Glyph]>, Arc<[Glyph]>),
 }
 
 impl RubyGlyphs<'_> {
     fn get(&self) -> (&[Glyph], &[Glyph]) {
         match self {
             RubyGlyphs::Borrowed(base, rt) => (base, rt),
-            RubyGlyphs::Owned(both) => (&both.0, &both.1),
+            RubyGlyphs::Owned(base, rt) => (base, rt),
         }
     }
 }
 
 /// 項目に写す親の字の範囲。範囲が空で読みだけが残るときは、直前の字の大きさだけを持つ、
 /// 幅の無い描かない字を置く。飾りや前と切れない印は持たせない。
-fn rest_of_base(base: &[Glyph], from: usize, to: usize) -> Vec<Glyph> {
+fn rest_of_base(base: &[Glyph], from: usize, to: usize) -> Arc<[Glyph]> {
     if from < to {
-        return base[from..to].to_vec();
+        return base[from..to].into();
     }
     let Some(last) = from.checked_sub(1).and_then(|i| base.get(i)) else {
-        return Vec::new();
+        return Arc::from([]);
     };
     let mut stand = last.clone();
     (stand.ch, stand.advance) = ('\u{200b}', 0.0);
     (stand.deco, stand.effects) = (None, None);
     stand.flags = GlyphFlags::default();
     stand.marks = stand.marks.not_drawn_stand();
-    vec![stand]
+    Arc::from([stand])
 }
 
 /// 行より長いルビを、行ごとに前から置くときの残り。行には、その行の分だけを写す。
@@ -4295,7 +4289,7 @@ impl LongRuby<'_> {
         let end = self.at.base_at + len;
         let head = Item::Ruby {
             base: rest_of_base(base, self.at.base_at, end),
-            rt: rt[self.at.rt_at..rt_end].to_vec(),
+            rt: rt[self.at.rt_at..rt_end].into(),
             left: self.left,
             overhang: self.overhang,
             hang: [0.0, 0.0],
@@ -4321,7 +4315,7 @@ impl LongRuby<'_> {
         let (base, rt) = self.glyphs.get();
         Item::Ruby {
             base: rest_of_base(base, self.at.base_at, base.len()),
-            rt: rt[self.at.rt_at..].to_vec(),
+            rt: rt[self.at.rt_at..].into(),
             left: self.left,
             overhang: self.overhang,
             hang: [0.0, self.hang_after],
@@ -12138,7 +12132,7 @@ impl<'a> LineBreaker<'a> {
             _ => (false, true, 0.0),
         };
         let glyphs = match owned {
-            Some(Item::Ruby { base, rt, .. }) => RubyGlyphs::Owned(std::sync::Arc::new((base, rt))),
+            Some(Item::Ruby { base, rt, .. }) => RubyGlyphs::Owned(base, rt),
             _ => match &items[self.pos - 1] {
                 Item::Ruby { base, rt, .. } => RubyGlyphs::Borrowed(base, rt),
                 _ => RubyGlyphs::Borrowed(&[], &[]),
@@ -12245,7 +12239,7 @@ impl<'a> LineBreaker<'a> {
         let Item::Ruby { base, rt, .. } = item else {
             return false;
         };
-        let [only] = base.as_slice() else {
+        let [only] = &base[..] else {
             return false;
         };
         let reading: f32 = rt.iter().map(|g| g.advance).sum();
@@ -12304,6 +12298,8 @@ impl<'a> LineBreaker<'a> {
             return;
         }
         let each = slack / count as f32;
+        // この行のために写したばかりの親の字なので、ここで写し直しは起きない。
+        let base = Arc::make_mut(base);
         for i in 1..base.len() {
             if gap(&base[i - 1], &base[i]) {
                 base[i - 1].advance += each;
@@ -13128,15 +13124,15 @@ impl<'a> LineBreaker<'a> {
                                 })
                                 .unwrap_or(rt.len());
                             let head = Item::Ruby {
-                                base: base[..fit].to_vec(),
-                                rt: rt[..cut].to_vec(),
+                                base: base[..fit].into(),
+                                rt: rt[..cut].into(),
                                 left: *left,
                                 overhang: *overhang,
                                 hang: [hang[0], 0.0],
                             };
                             let tail = Item::Ruby {
-                                base: base[fit..].to_vec(),
-                                rt: rt[cut..].to_vec(),
+                                base: base[fit..].into(),
+                                rt: rt[cut..].into(),
                                 left: *left,
                                 overhang: *overhang,
                                 hang: [0.0, hang[1]],
@@ -13169,15 +13165,15 @@ impl<'a> LineBreaker<'a> {
                             } = cut
                             {
                                 line.push(Item::Ruby {
-                                    base: base[..len].to_vec(),
-                                    rt: rt[..rt_end].to_vec(),
+                                    base: base[..len].into(),
+                                    rt: rt[..rt_end].into(),
                                     left: *left,
                                     overhang: *overhang,
                                     hang: [hang[0], 0.0],
                                 });
                                 let tail = Item::Ruby {
                                     base: rest_of_base(base, len, base.len()),
-                                    rt: rt[rt_end..].to_vec(),
+                                    rt: rt[rt_end..].into(),
                                     left: *left,
                                     overhang: *overhang,
                                     hang: [0.0, hang[1]],
@@ -16424,7 +16420,7 @@ fn keep_line_height(items: &mut [Item], height: Option<BlockHeight>) {
     for item in items {
         match item {
             Item::Glyph(g) => keep(g),
-            Item::Ruby { base, .. } => base.iter_mut().for_each(keep),
+            Item::Ruby { base, .. } => Arc::make_mut(base).iter_mut().for_each(keep),
             Item::Tcy { glyphs, .. } | Item::Sideways(glyphs, _) | Item::VerticalRun(glyphs) => {
                 glyphs.iter_mut().for_each(keep)
             }
@@ -23938,7 +23934,7 @@ mod glyph_tests {
             last.marks.set_turned(turned);
             last.marks.set_kept(Kept::Tab);
             last.marks.set_pair_start();
-            let stand = rest_of_base(&[last], 1, 1).pop().expect("a stand-in");
+            let stand = rest_of_base(&[last], 1, 1)[0].clone();
             assert_eq!(
                 (stand.marks.annotation(), stand.marks.turned()),
                 (annotation, turned)
@@ -23973,7 +23969,7 @@ mod glyph_tests {
         let kept: usize = items
             .iter()
             .map(|item| match item {
-                Item::Ruby { base, rt, .. } => base.capacity() + rt.capacity(),
+                Item::Ruby { base, rt, .. } => base.len() + rt.len(),
                 _ => 0,
             })
             .sum();
@@ -24016,7 +24012,7 @@ mod glyph_tests {
             glyphs
         };
         for (room, expected) in [(0, 1), (1, 1), (5, 5), (20, 20), (100, 20)] {
-            let ruby = Item::Ruby {
+            let ruby = PairedRuby {
                 base: pairs('字'),
                 rt: pairs('じ'),
                 left: false,
@@ -24280,7 +24276,7 @@ mod glyph_tests {
     fn a_long_reading_over_one_character_is_read_once() {
         for count in [5_000, 20_000] {
             let items = vec![Item::Ruby {
-                base: vec![glyph('字', 20.0, false)],
+                base: [glyph('字', 20.0, false)].into(),
                 rt: (0..count).map(|_| glyph('よ', 10.0, false)).collect(),
                 left: false,
                 overhang: true,

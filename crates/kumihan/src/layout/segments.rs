@@ -2473,13 +2473,10 @@ fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
                 if let Some(graphemes) = &graphemes {
                     graphemes.mark_base(&mut base_glyphs, inline_index);
                 }
-                let ruby = Item::Ruby {
-                    base: base_glyphs,
-                    rt: rt_glyphs,
-                    left: under.unwrap_or(style.ruby_under),
-                    overhang: style.ruby_overhang != RubyOverhang::None,
-                    hang: [0.0; 2],
-                };
+                let (left, overhang) = (
+                    under.unwrap_or(style.ruby_under),
+                    style.ruby_overhang != RubyOverhang::None,
+                );
                 // 親の字の中の、行を改める `<br>` の位置。
                 let breaks: Vec<u32> = shown_breaks
                     .iter()
@@ -2489,8 +2486,22 @@ fn block_items(cx: BlockItems<'_, '_, '_, '_>) -> Vec<InlineBox> {
                     })
                     .collect();
                 if shapes.is_empty() {
+                    let ruby = Item::Ruby {
+                        base: base_glyphs.into(),
+                        rt: rt_glyphs.into(),
+                        left,
+                        overhang,
+                        hang: [0.0; 2],
+                    };
                     push_broken_ruby(ruby, &breaks, &mut *items);
                 } else {
+                    let ruby = PairedRuby {
+                        base: base_glyphs,
+                        rt: rt_glyphs,
+                        left,
+                        overhang,
+                        hang: [0.0; 2],
+                    };
                     let room = block_item_limit.saturating_sub(items.len() + folded + parked);
                     push_separate_ruby(ruby, &shapes, &breaks, vertical, room, &mut *items);
                 }
