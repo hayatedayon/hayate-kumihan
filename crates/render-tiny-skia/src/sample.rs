@@ -739,4 +739,25 @@ mod tests {
         assert!(greens.windows(2).all(|w| w[0] >= w[1]), "{greens:?}");
         assert!(greens.iter().filter(|&&g| g > 16 && g < 240).count() >= 4);
     }
+
+    #[test]
+    fn a_cancelled_drawing_writes_nothing_for_either_form() {
+        let colour = image(90, 140, noise).decode().unwrap();
+        let gray = DecodedImage::new_gray(90, 140, vec![200; 90 * 140]).unwrap();
+        let token = hayate_kumihan::CancelToken::new();
+        token.cancel();
+        let span = |length| super::Span { start: 0.0, length };
+        for picture in [&*colour, &gray] {
+            let mut pixmap = tiny_skia::Pixmap::new(200, 200).unwrap();
+            super::draw(
+                &mut pixmap.as_mut(),
+                super::Source::of(picture).unwrap(),
+                (0.0, 0.0, 61.0, 97.0),
+                (span(90.0), span(140.0)),
+                false,
+                Some(&token),
+            );
+            assert!(pixmap.data().iter().all(|&byte| byte == 0));
+        }
+    }
 }

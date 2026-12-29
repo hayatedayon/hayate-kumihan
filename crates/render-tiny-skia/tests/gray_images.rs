@@ -3,11 +3,13 @@
 //! RGBA.
 
 use hayate_kumihan::display::{
-    DecodedImage, ImageHandle, ImagePlacement, ImageRendering, PixelFormat, Rect,
+    DecodedImage, ImageHandle, ImagePlacement, ImageRendering, PixelFormat, Rect, Shadow,
 };
-use hayate_kumihan::{BookBuilder, Engine, LayoutSettings, Page};
-use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
+use hayate_kumihan::fixed_layout::fixed_layout_spread_pages;
+use hayate_kumihan::{BookBuilder, Color, Engine, Format, LayoutSettings, OpenOptions, Page};
+use hayate_kumihan_render_tiny_skia::{PixelRect, RenderOptions, Renderer, RendererOptions};
 use image::ImageEncoder as _;
+use std::io::Write as _;
 
 /// The two forms of one picture: a gray PNG and an RGB PNG.
 fn pictures(width: u32, height: u32) -> [Vec<u8>; 2] {
@@ -89,6 +91,113 @@ fn a_placed_gray_image_draws_as_the_same_picture_in_colour() {
     }
 }
 
+/// Pairs of a gray picture and the same picture in colour, in the forms a
+/// gray file comes in.
+fn forms(width: u32, height: u32) -> [(&'static str, [Vec<u8>; 2]); 3] {
+    let value = |x: u32, y: u32| x * 2311 + y * 4513 + x * y * 97;
+    let deep = image::ImageBuffer::from_fn(width, height, |x, y| image::Luma([value(x, y) as u16]));
+    let smooth = image::GrayImage::from_fn(width, height, |x, y| {
+        image::Luma([((x + y) * 2 + (x * y) % 7) as u8])
+    });
+    let png = |picture: image::DynamicImage, format| {
+        let mut out = std::io::Cursor::new(Vec::new());
+        picture.write_to(&mut out, format).unwrap();
+        out.into_inner()
+    };
+    let in_colour = |file: &[u8]| {
+        // 16 bit は、8 bit の色の絵に丸めた値で比べる。
+        let gray = image::load_from_memory(file).unwrap().into_luma8();
+        let rgb = image::DynamicImage::ImageLuma8(gray).into_rgb8();
+        png(rgb.into(), image::ImageFormat::Png)
+    };
+    let pair = |file: Vec<u8>| {
+        let colour = in_colour(&file);
+        [file, colour]
+    };
+    [
+        ("8 bits", pictures(width, height)),
+        ("16 bits", pair(png(deep.into(), image::ImageFormat::Png))),
+        ("jpeg", pair(png(smooth.into(), image::ImageFormat::Jpeg))),
+    ]
+}
+
+/// A page with `image` in two boxes, the second with a mask of the same
+/// picture that reaches past its box.
+fn page_of(image: &ImageHandle) -> Page {
+    let mut page = Page::new(200.0, 120.0);
+    page.push_image(ImagePlacement::new(
+        Rect::new(2.0, 3.0, 67.0, 45.0),
+        image.clone(),
+    ));
+    let mut masked = ImagePlacement::new(Rect::new(90.0, 10.0, 61.0, 41.0), image.clone())
+        .with_image_rendering(ImageRendering::Pixelated);
+    masked.effects_mut().mask_image = Some(image.clone());
+    masked.effects_mut().shadow.push(Shadow {
+        dx: 7.0,
+        dy: 5.0,
+        blur: 3.0,
+        spread: 0.0,
+        color: Color::rgba(0, 0, 0, 128),
+        inset: false,
+    });
+    page.push_image(masked);
+    page
+}
+
+/// A comic of two pictures, each shown as a page of a spread, drawn.
+fn spread(image: &[u8]) -> Vec<Vec<u8>> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(&mut bytes);
+    for name in ["1.png", "2.png", "3.png"] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(image).unwrap();
+    }
+    zip.finish().unwrap();
+    let book = OpenOptions::default()
+        .open_bytes(bytes.get_ref(), Format::Cbz)
+        .unwrap();
+    let pages = fixed_layout_spread_pages(&book, 400.0, 300.0, true).unwrap();
+    let mut renderer = Renderer::new();
+    pages
+        .iter()
+        .map(|layout| draw(&mut renderer, &layout.page, 1.0))
+        .collect()
+}
+
+#[test]
+fn every_way_of_drawing_gives_the_same_bytes_for_both_forms() {
+    for (name, [gray, colour]) in forms(131, 97) {
+        let drawn = |bytes: &[u8]| {
+            let image = ImageHandle::from_encoded(bytes.to_vec()).unwrap();
+            let page = page_of(&image);
+            let options = RenderOptions::new(1.0);
+            let whole = draw(&mut Renderer::new(), &page, 1.0);
+            let mut all = vec![whole];
+            // 先読みしてから描く。
+            let mut renderer = Renderer::new();
+            renderer.preload(&page, &options).unwrap();
+            all.push(draw(&mut renderer, &page, 1.0));
+            // 窓に分けて描く。覚えが無い描画器も。
+            let small = RendererOptions::new().with_image_cache(0);
+            for mut renderer in [Renderer::new(), Renderer::with_options(small)] {
+                for (x, y) in [(0, 0), (31, 17), (101, 9)] {
+                    let window = PixelRect::new(x, y, 77, 53);
+                    let options = RenderOptions::new(1.0).with_window(window);
+                    let rendered = renderer.render(&page, &options).unwrap();
+                    assert_eq!(rendered.report().images_not_drawn(), 0);
+                    all.push(rendered.into_pixmap().take());
+                }
+            }
+            all
+        };
+        assert!(drawn(&gray) == drawn(&colour), "{name}");
+        let spreads = spread(&gray);
+        assert!(spreads.len() >= 2, "{name}");
+        assert!(spreads == spread(&colour), "{name}: spread");
+    }
+}
+
 /// The pages of a chapter that places `image` in many ways, drawn.
 fn book(image: &[u8], scale: f32) -> Vec<Vec<u8>> {
     let style = "div{width:180px;height:60px}img{display:block}";
@@ -104,6 +213,7 @@ fn book(image: &[u8], scale: f32) -> Vec<Vec<u8>> {
         <div style="background-color:#204080;mask-image:url(a.png)">mask</div>
         <div style="background-image:url(a.png);background-size:50px 37px"></div>
         <div style="background-image:url(a.png)"></div>
+        <img src="a.png" alt="" style="width:31px;height:29px;object-fit:cover;object-position:right bottom"/>
     "#;
     let built = BookBuilder::new()
         .image("OEBPS/a.png", image.to_vec())

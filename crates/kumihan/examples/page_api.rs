@@ -75,12 +75,14 @@ impl Canvas {
                             height: crop.height * fy,
                         },
                     );
+                    // For a gray image this makes a copy: once, not for every pixel.
+                    let rgba = source.to_rgba();
                     for y in to.y as i32..(to.y + to.height) as i32 {
                         for x in to.x as i32..(to.x + to.width) as i32 {
                             let u = from.x + (x as f32 - to.x) / to.width * from.width;
                             let v = from.y + (y as f32 - to.y) / to.height * from.height;
                             let at = (v as usize * source.width() as usize + u as usize) * 4;
-                            if let Some(&[r, g, b, a]) = source.to_rgba().get(at..at + 4) {
+                            if let Some(&[r, g, b, a]) = rgba.get(at..at + 4) {
                                 // The pixels are premultiplied by their alpha.
                                 let plain = |c: u8| {
                                     (u32::from(c) * 255 / u32::from(a.max(1))).min(255) as u8

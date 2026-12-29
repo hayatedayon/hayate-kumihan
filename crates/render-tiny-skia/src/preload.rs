@@ -7,7 +7,7 @@ use std::sync::Arc;
 use hayate_kumihan::display::{DecodedImage, ImageHandle, ImageId};
 use hayate_kumihan::{CancelToken, DisplayItem, ErrorKind, Page, Result};
 
-use crate::images::{bytes_of_size, decode, decode_cost, halved_to, take};
+use crate::images::{bytes_of_size, cost, decode, decode_cost, halved_to, take};
 use crate::stopped;
 use crate::{
     cache_size, catch_render, check_scale, svg_size, RenderOptions, RenderReport, Renderer,
@@ -102,7 +102,8 @@ impl Spend {
             return Some(match halved_to(larger, size, cancel) {
                 Err(ErrorKind::Cancelled) => return None,
                 Ok(pixels) => {
-                    self.room = self.room.saturating_sub(pixels.pixels().len() as u64);
+                    let made = cost(&job.image, pixels.pixels().len() as u64);
+                    self.room = self.room.saturating_sub(made);
                     Outcome::Made(pixels)
                 }
                 Err(kind) => Outcome::Refused(kind),
@@ -119,7 +120,8 @@ impl Spend {
             Err(ErrorKind::Cancelled) => return None,
             Ok(pixels) => {
                 self.left = left;
-                self.room = self.room.saturating_sub(pixels.pixels().len() as u64);
+                let made = cost(&job.image, pixels.pixels().len() as u64);
+                self.room = self.room.saturating_sub(made);
                 Outcome::Made(pixels)
             }
             Err(kind) => {
@@ -484,7 +486,7 @@ mod tests {
         assert!(twice <= 2 * some + 2, "{some} then {twice}");
     }
 
-    /// 1 枚で覚えの 4 バイトを使う、`n` で違う画像のページ。
+    /// 1 枚で覚えの [`ENTRY_FLOOR`] バイトを使う、`n` で違う画像のページ。
     fn pixel_page(n: &[u16]) -> Page {
         use hayate_kumihan::display::{ImagePlacement, Rect};
 
@@ -502,12 +504,14 @@ mod tests {
         page
     }
 
+    use crate::images::ENTRY_FLOOR;
+
     /// `pages` 枚の画像が入る覚え。
     struct Small(Renderer);
 
     impl Small {
         fn new(pages: u64) -> Self {
-            let options = crate::RendererOptions::new().with_image_cache(4 * pages);
+            let options = crate::RendererOptions::new().with_image_cache(ENTRY_FLOOR * pages);
             Self(Renderer::with_options(options))
         }
 
@@ -531,7 +535,7 @@ mod tests {
 
         /// 次の先読みで作れる画像の数。
         fn free(&self) -> u64 {
-            self.0.images.free_for_a_preload() / 4
+            self.0.images.free_for_a_preload() / ENTRY_FLOOR
         }
     }
 

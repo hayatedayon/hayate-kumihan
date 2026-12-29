@@ -4094,8 +4094,9 @@ impl DecodedImage {
     ///
     /// # Errors
     ///
-    /// None for pixels made by [`new`](DecodedImage::new), which fill their
-    /// size.
+    /// None for pixels made by [`new`](DecodedImage::new) or
+    /// [`new_gray`](DecodedImage::new_gray), which fill their size. The result
+    /// has the layout of the original.
     pub fn halved(&self) -> crate::Result<Self> {
         let (width, height) = (self.width as usize, self.height as usize);
         let (half_width, half_height) = (width.div_ceil(2) as u32, height.div_ceil(2) as u32);
@@ -4134,15 +4135,30 @@ impl DecodedImage {
         self.format
     }
 
-    /// The pixels as they are held, in the layout
-    /// [`format`](DecodedImage::format) names.
+    /// The pixels as they are held. Read [`format`](DecodedImage::format)
+    /// before them: they are not always RGBA. To read one layout only, use
+    /// [`as_rgba`](DecodedImage::as_rgba) or
+    /// [`as_gray`](DecodedImage::as_gray).
     pub fn pixels(&self) -> &[u8] {
         &self.data
     }
 
+    /// The pixels when they are held as
+    /// [`PixelFormat::Rgba8Premultiplied`], `width * height * 4` bytes.
+    pub fn as_rgba(&self) -> Option<&[u8]> {
+        (self.format == PixelFormat::Rgba8Premultiplied).then_some(&self.data)
+    }
+
+    /// The pixels when they are held as [`PixelFormat::Gray8`],
+    /// `width * height` bytes.
+    pub fn as_gray(&self) -> Option<&[u8]> {
+        (self.format == PixelFormat::Gray8).then_some(&self.data)
+    }
+
     /// The pixels as premultiplied RGBA8, `width * height * 4` bytes:
     /// borrowed when they are held that way, else a copy that is made on every
-    /// call and not kept.
+    /// call and not kept, so call it once and keep the result to read it more
+    /// than once.
     pub fn to_rgba(&self) -> Cow<'_, [u8]> {
         match self.format {
             PixelFormat::Rgba8Premultiplied => Cow::Borrowed(&self.data),
@@ -4676,6 +4692,8 @@ impl ImageHandle {
     /// another image that is not [scalable](ImageHandle::is_scalable) it is four
     /// times the number of its pixels, whatever
     /// [`pixel_format`](ImageHandle::pixel_format) is, and the size is ignored.
+    /// The memory the pixels take is `width * height` times the
+    /// [bytes of a pixel](PixelFormat::bytes_per_pixel).
     /// For an SVG it adds up the
     /// pixels of the result, the images it decodes, its parsing, its shapes,
     /// text and dashed lines and the area its shapes and filters paint.

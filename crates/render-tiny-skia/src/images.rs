@@ -43,6 +43,8 @@ struct Entry {
     image: ImageHandle,
     pixels: Arc<DecodedImage>,
     used_at: u64,
+    /// 覚えの量に数える分（[`cost`]）。
+    cost: u64,
     /// 次のページの分として先読みして、まだ描いていない。
     pending: bool,
 }
@@ -206,7 +208,7 @@ impl ImageCache {
             return;
         };
         if let Some(at) = slots.iter().position(|entry| entry.used_at == used_at) {
-            self.held -= slots.remove(at).pixels.pixels().len() as u64;
+            self.held -= slots.remove(at).cost;
         }
         if slots.is_empty() {
             self.entries.remove(&key);
@@ -234,7 +236,7 @@ impl ImageCache {
             let bytes = self
                 .entry_at(used_at, key)
                 .filter(|entry| !entry.pending)
-                .map_or(0, |entry| entry.pixels.pixels().len() as u64);
+                .map_or(0, |entry| entry.cost);
             held = held.saturating_add(bytes);
             if held > self.limit / 2 {
                 return used_at;
@@ -259,7 +261,7 @@ impl ImageCache {
                 #[cfg(test)]
                 self.visited.set(self.visited.get() + 1);
             })
-            .map(|entry| entry.pixels.pixels().len() as u64)
+            .map(|entry| entry.cost)
             .sum();
         self.limit.saturating_sub(kept)
     }
@@ -539,7 +541,7 @@ impl ImageCache {
     }
 
     fn keep(&mut self, key: Key, image: &ImageHandle, pixels: &Arc<DecodedImage>) {
-        let bytes = pixels.pixels().len() as u64;
+        let bytes = cost(image, pixels.pixels().len() as u64);
         if bytes > self.limit {
             // 見積もりより大きく出来た画素で、見せているページの大きい画像を手放さない。
             if self.keep_after.is_some() {
@@ -590,6 +592,7 @@ impl ImageCache {
             image: image.clone(),
             pixels: Arc::clone(pixels),
             used_at: self.clock,
+            cost: bytes,
             pending: false,
         });
     }
@@ -721,10 +724,22 @@ pub(crate) fn decode(
     .map_err(|error| error.kind())
 }
 
-/// 出来上がりの画素のバイト数（覚えと先読みの部屋で数える量。灰は 1 画素 1 バイト）。
+/// 覚えの 1 件として数える量の下限。画素が小さくても、管理の分と画像の分は持つ。
+pub(crate) const ENTRY_FLOOR: u64 = 256;
+
+/// 覚えと先読みの部屋で数える量。画素の量と、画像が持つファイルの量の、大きいほう。
+/// 少なくとも [`ENTRY_FLOOR`]。
+pub(crate) fn cost(image: &ImageHandle, pixel_bytes: u64) -> u64 {
+    let file = image.encoded().ok().flatten();
+    let file = file.map_or(0, |file| file.bytes.len() as u64);
+    pixel_bytes.max(file).max(ENTRY_FLOOR)
+}
+
+/// `size` の画素を作って覚えるときに数える量（[`cost`]）。灰の画素は 1 画素 1 バイト。
 pub(crate) fn bytes_of_size(image: &ImageHandle, size: Option<(u32, u32)>) -> u64 {
     let (width, height) = size.unwrap_or((image.width(), image.height()));
-    u64::from(width) * u64::from(height) * image.pixel_format().bytes_per_pixel() as u64
+    let pixel = image.pixel_format().bytes_per_pixel() as u64;
+    cost(image, u64::from(width) * u64::from(height) * pixel)
 }
 
 impl std::fmt::Debug for ImageCache {
@@ -876,25 +891,25 @@ mod tests {
     fn a_gray_image_takes_one_byte_a_pixel_of_the_cache() {
         let file = |shade| {
             let mut bytes = std::io::Cursor::new(Vec::new());
-            image::GrayImage::from_pixel(8, 8, image::Luma([shade]))
+            image::GrayImage::from_pixel(32, 32, image::Luma([shade]))
                 .write_to(&mut bytes, image::ImageFormat::Png)
                 .unwrap();
             ImageHandle::from_encoded(bytes.into_inner()).unwrap()
         };
         let gray = file(90);
-        // 64 バイトの覚えに、8 × 8 の灰はちょうど入る。
-        let mut cache = ImageCache::new(64, 1 << 20);
+        // 1024 バイトの覚えに、32 × 32 の灰はちょうど入る。
+        let mut cache = ImageCache::new(1024, 1 << 20);
         assert!(!cache.too_large_to_keep(&gray, None));
-        assert!(!cache.too_large_to_keep(&gray, Some((8, 8))));
+        assert!(!cache.too_large_to_keep(&gray, Some((32, 32))));
         cache.begin();
         cache.get(&gray, None).unwrap();
         cache.end();
-        assert_eq!(cache.held, 64);
-        assert_eq!(bytes_of_size(&gray, Some((4, 4))), 16);
+        assert_eq!(cache.held, 1024);
+        assert_eq!(bytes_of_size(&gray, Some((24, 24))), 576);
         // 復号の予算（仕事の量）は、形に関わらず画素の数の 4 倍。
-        assert_eq!(gray.decode_cost(8, 8), 256);
-        // 2 枚で 512。511 では 2 枚目を復号しない。
-        let mut cache = ImageCache::new(64, 511);
+        assert_eq!(gray.decode_cost(32, 32), 4096);
+        // 2 枚で 8192。8191 では 2 枚目を復号しない。
+        let mut cache = ImageCache::new(1024, 8191);
         cache.begin();
         cache.get(&gray, None).unwrap();
         assert!(matches!(
@@ -918,8 +933,35 @@ mod tests {
             // 元の大きさと、半分と 1/4 の段。
             for size in [None, Some((17, 9)), Some((9, 5))] {
                 let made = decode(&image, size, None).unwrap();
-                assert_eq!(bytes_of_size(&image, size), made.pixels().len() as u64);
+                let made = cost(&image, made.pixels().len() as u64);
+                assert_eq!(bytes_of_size(&image, size), made);
             }
         }
+    }
+
+    #[test]
+    fn a_kept_image_counts_more_than_its_pixels() {
+        let dot = |shade| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::GrayImage::from_pixel(1, 1, image::Luma([shade]))
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            ImageHandle::from_encoded(bytes.into_inner()).unwrap()
+        };
+        let mut cache = ImageCache::new(1 << 20, 1 << 20);
+        cache.begin();
+        cache.get(&dot(1), None).unwrap();
+        cache.get(&dot(2), None).unwrap();
+        cache.end();
+        // 画素は 1 バイトずつ。覚えの 1 件ごとの管理の分も数える。
+        assert!(cache.held >= 2 * 256, "{}", cache.held);
+        // 覚えに入る件数は、量の上限で決まる。
+        let mut cache = ImageCache::new(1024, 1 << 20);
+        cache.begin();
+        for shade in 0..16 {
+            cache.get(&dot(shade), None).unwrap();
+        }
+        cache.end();
+        assert!(cache.order.len() <= 4, "{}", cache.order.len());
     }
 }

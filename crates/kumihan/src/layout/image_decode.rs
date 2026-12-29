@@ -952,6 +952,11 @@ mod tests {
                 as_is,
             ),
         ];
+        // Adobe の印（APP14、色の変換なし）を付けた 1 成分の JPEG。
+        let mut adobe = file(&small, ImageFormat::Jpeg);
+        let marker = *b"\xff\xee\x00\x0eAdobe\x00\x64\x80\x00\x00\x00\x00";
+        adobe.splice(2..2, marker);
+        files.push(("jpeg with an Adobe marker".into(), adobe, as_is));
         for depth in [1, 2, 4] {
             files.push((
                 format!("{depth} bits"),
@@ -1034,12 +1039,46 @@ mod tests {
                 include_bytes!("../../tests/images/trns-gray.png").to_vec(),
             ),
             ("bmp", file(&gray, image::ImageFormat::Bmp)),
+            (
+                "cmyk jpeg",
+                include_bytes!("../../tests/images/cmyk.jpg").to_vec(),
+            ),
         ] {
             let handle = ImageHandle::from_encoded(bytes).expect(name);
             let form = PixelFormat::Rgba8Premultiplied;
             assert_eq!(handle.pixel_format(), form, "{name}");
             assert_eq!(handle.decode().expect(name).format(), form, "{name}");
         }
+    }
+
+    #[cfg(feature = "svg")]
+    #[test]
+    fn a_turned_gray_picture_is_kept_for_an_svg_no_larger_than_in_colour() {
+        use image::{ExtendedColorType, ImageEncoder as _};
+        let gray: Vec<u8> = (0..512 * 512u32)
+            .map(|at| ((at % 512 / 16 + at / 512 / 24) % 256 + at % 23) as u8)
+            .collect();
+        let rgb: Vec<u8> = gray.iter().flat_map(|&l| [l; 3]).collect();
+        let turned = |data: &[u8], form| {
+            // 向き 6 の Exif。
+            let exif = vec![
+                b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0,
+                0, 0,
+            ];
+            let mut bytes = Vec::new();
+            let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+            encoder.set_exif_metadata(exif).expect("exif");
+            encoder.write_image(data, 512, 512, form).expect("png");
+            super::super::svg::turned_png(&bytes).expect("turned")
+        };
+        let in_gray = turned(&gray, ExtendedColorType::L8);
+        let in_colour = turned(&rgb, ExtendedColorType::Rgb8);
+        assert!(
+            in_gray.capacity() <= in_colour.len(),
+            "{} {}",
+            in_gray.capacity(),
+            in_colour.len()
+        );
     }
 
     #[test]

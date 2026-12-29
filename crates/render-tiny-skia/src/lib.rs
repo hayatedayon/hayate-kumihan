@@ -2237,6 +2237,7 @@ impl Renderer {
         // Mask image: stretched over the item box, alpha
         // scaled by luminance x alpha (mask-mode: match-source
         // approximated as luminance for raster images).
+        let mask_source = mask_image.clone();
         let mask_image = mask_image.and_then(|mask| match self.images.get(&mask, None) {
             Ok(pixels) => {
                 if pixels.width() < mask.width() || pixels.height() < mask.height() {
@@ -2253,14 +2254,20 @@ impl Renderer {
             let pixelated = matches!(item, DisplayItem::Image(img)
                 if img.image_rendering() == ImageRendering::Pixelated);
             let at = ((cx as f32 + ox - bx), (cy as f32 + oy - by));
-            if let Some((mask, (left, top))) = sample::stretched(
+            let stretched = sample::stretched(
                 mask,
                 (bw, bh),
                 at,
                 (cw, ch),
                 pixelated,
                 self.images.cancel.as_ref(),
-            ) {
+            );
+            if let (None, Some(image)) = (&stretched, &mask_source) {
+                // 画素の形が分からないマスクは、画像と同じく描けなかったと知らせる。
+                self.report
+                    .image_failed(image.id(), image.href(), ErrorKind::InvalidInput);
+            }
+            if let Some((mask, (left, top))) = stretched {
                 // 箱の外の画素は、箱の端の値を使う。
                 let inside = |v: f32, from: u32, length: u32| {
                     let v = (v + 1e-3).floor().max(0.0) as u32;

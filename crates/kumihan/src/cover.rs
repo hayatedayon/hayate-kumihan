@@ -149,7 +149,13 @@ pub fn image_thumbnail_png(
         };
         let (w, h, channels, data): (u32, u32, usize, &[u8]) = match (&narrow, &whole) {
             (Some(n), _) => (n.width, n.height, n.channels, &n.data),
-            (None, Some(d)) => (d.width, d.height, d.format.bytes_per_pixel(), &d.data),
+            (None, Some(d)) => {
+                let channels = match d.format {
+                    crate::display::PixelFormat::Rgba8Premultiplied => 4,
+                    crate::display::PixelFormat::Gray8 => 1,
+                };
+                (d.width, d.height, channels, &d.data)
+            }
             (None, None) => return Ok(None),
         };
         if w == 0 || h == 0 {

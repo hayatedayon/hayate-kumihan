@@ -429,6 +429,8 @@ DecodedImage | struct | {  ..private }
     .height:fn(self: &Self) -> u32
     .format:fn(self: &Self) -> PixelFormat
     .pixels:fn(self: &Self) -> &[u8]
+    .as_rgba:fn(self: &Self) -> Option<&[u8]>
+    .as_gray:fn(self: &Self) -> Option<&[u8]>
     .to_rgba:fn(self: &Self) -> Cow<'_, [u8]>
 DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, gradient: Option<Gradient>, blend_mode: Option<BlendMode>, backdrop_filter: Vec<FilterFn>, stroke: Option<TextStroke> ..private }
     traits: Clone, Debug, Default
@@ -1540,6 +1542,8 @@ display::DecodedImage | struct | {  ..private }
     .height:fn(self: &Self) -> u32
     .format:fn(self: &Self) -> PixelFormat
     .pixels:fn(self: &Self) -> &[u8]
+    .as_rgba:fn(self: &Self) -> Option<&[u8]>
+    .as_gray:fn(self: &Self) -> Option<&[u8]>
     .to_rgba:fn(self: &Self) -> Cow<'_, [u8]>
 display::DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, gradient: Option<Gradient>, blend_mode: Option<BlendMode>, backdrop_filter: Vec<FilterFn>, stroke: Option<TextStroke> ..private }
     traits: Clone, Debug, Default

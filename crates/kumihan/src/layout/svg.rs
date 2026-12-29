@@ -936,29 +936,41 @@ impl SvgRasterUse {
 /// 向きの情報（EXIF）を持つ画像を、そのとおりに向けた PNG にする。向きが無いときと、
 /// 画素にできないときは `None`。
 #[cfg(feature = "svg")]
-fn turned_png(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn turned_png(bytes: &[u8]) -> Option<Vec<u8>> {
     let orientation = super::exif_orientation(bytes);
     if orientation == image::metadata::Orientation::NoTransforms {
         return None;
     }
     let pixels = super::decode_raster(bytes, orientation).ok()?;
-    if pixels.format() == crate::display::PixelFormat::Gray8 {
-        // 灰は灰のまま書く。RGBA の写しを作らない。
-        use image::ImageEncoder as _;
-        let mut png = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut png)
-            .write_image(
-                pixels.pixels(),
-                pixels.width(),
-                pixels.height(),
-                image::ExtendedColorType::L8,
-            )
-            .ok()?;
-        return Some(png);
-    }
-    resvg::tiny_skia::PixmapRef::from_bytes(pixels.pixels(), pixels.width(), pixels.height())?
+    match pixels.format() {
+        crate::display::PixelFormat::Rgba8Premultiplied => resvg::tiny_skia::PixmapRef::from_bytes(
+            pixels.pixels(),
+            pixels.width(),
+            pixels.height(),
+        )?
         .encode_png()
-        .ok()
+        .ok(),
+        // 灰は灰のまま書く。RGBA の写しを作らない。
+        crate::display::PixelFormat::Gray8 => gray_png(&pixels),
+    }
+}
+
+/// 灰の画素の PNG。色の絵と同じ圧縮の掛け方にする（中身は SVG が持ち続ける）。
+#[cfg(feature = "svg")]
+fn gray_png(pixels: &crate::display::DecodedImage) -> Option<Vec<u8>> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder as _;
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Default, FilterType::Sub)
+        .write_image(
+            pixels.pixels(),
+            pixels.width(),
+            pixels.height(),
+            image::ExtendedColorType::L8,
+        )
+        .ok()?;
+    png.shrink_to_fit();
+    Some(png)
 }
 
 /// 木を描くときに復号するラスタ画像の画素のバイト数（RGBA）の合計。`<use>`・マスク・
