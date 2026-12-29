@@ -2,6 +2,7 @@
 
 use crate::book::{BookParts, ChapterPart};
 use crate::display::DisplayItem;
+use crate::layout::RunShared;
 use crate::{Engine, LayoutSettings};
 
 const SIZE: f32 = 20.0;
@@ -279,4 +280,79 @@ fn a_percentage_inside_calc_follows_the_line_length() {
     let css = "p { text-indent: calc(-1% - 1em) }";
     let first = lines(css, &long(), false)[0];
     assert!((first + 22.0).abs() < 0.3, "{first}");
+}
+
+#[test]
+fn the_continuation_takes_the_indent_of_the_element_that_breaks_the_lines() {
+    let text = format!("<p>{}<hr/>{}</p>", "あ".repeat(12), "い".repeat(12));
+    // セルの行分けはセルの要素の値を使う。段落だけの `hanging` は持たないので、続きに字下げを足さない。
+    let body = format!("<table><tr><td>{text}</td></tr></table>");
+    let cell = starts("p { text-indent: 2em hanging }", &body, false);
+    assert_eq!(cell[cell.len() - 2..], [0, 0], "{cell:?}");
+    // flex の項目の中も、項目の値で行を分ける。
+    let body = format!("<div style=\"display:flex\"><div>{text}</div></div>");
+    let item = starts("p { text-indent: 2em hanging }", &body, false);
+    assert_eq!(item[item.len() - 2..], [0, 0], "{item:?}");
+}
+
+/// 紙の版面の、段落の後ろに回す箱の中の行の始まり。箱のいちばん手前の行からの差を px で返す。
+fn box_lines(css: &str) -> Vec<f32> {
+    let book = BookParts {
+        chapters: vec![ChapterPart {
+            href: "OEBPS/c.xhtml".to_string(),
+            xhtml: format!(
+                "<html><body><p>あ<span style=\"position:absolute;top:100px;left:0;width:200px\">\
+                 {}</span></p></body></html>",
+                "い".repeat(27)
+            ),
+            linear: true,
+            ..Default::default()
+        }],
+        css: format!("p {{ margin: 0 }} {css}"),
+        ..Default::default()
+    }
+    .into_book();
+    let settings = LayoutSettings {
+        page_width: 600.0,
+        page_height: 600.0,
+        margin: Some(0.0),
+        font_size: SIZE,
+        ..LayoutSettings::default()
+    };
+    let mut fs = crate::fonts::FontSystem::new();
+    fs.db_mut()
+        .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
+    let shared = RunShared::for_call(None, Default::default()).on_paper();
+    let chapter = crate::layout::layout_chapter_of(
+        &mut fs,
+        &book,
+        0,
+        &settings,
+        &Default::default(),
+        false,
+        &shared,
+    );
+    let mut rows: Vec<(i32, f32)> = Vec::new();
+    for item in &chapter.pages[0].items {
+        let DisplayItem::Glyph(g) = item else {
+            continue;
+        };
+        if g.ch != 'い' {
+            continue;
+        }
+        let across = g.y.round() as i32;
+        match rows.iter_mut().find(|(at, _)| *at == across) {
+            Some((_, start)) => *start = start.min(g.x),
+            None => rows.push((across, g.x)),
+        }
+    }
+    rows.sort_by_key(|&(at, _)| at);
+    let edge = rows.iter().map(|&(_, x)| x).fold(f32::MAX, f32::min);
+    rows.iter().map(|&(_, x)| x - edge).collect()
+}
+
+#[test]
+fn a_box_taken_out_of_the_paragraph_does_not_take_the_length_of_its_indent() {
+    let rows = box_lines("p { text-indent: 2em hanging }");
+    assert!(rows.len() > 2 && rows.iter().all(|&x| x == 0.0), "{rows:?}");
 }

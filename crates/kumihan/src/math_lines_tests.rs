@@ -801,6 +801,24 @@ fn skipping_below_a_float_keeps_the_first_line_for_the_formula() {
     assert!(first.cell().y >= 90.0, "{first:?}");
 }
 
+/// 回り込みの下へ送った式の行も、割合の字下げをする段落の 1 行目として下がる。
+#[test]
+fn skipping_below_a_float_keeps_the_percentage_indent_for_the_formula() {
+    let first = |indent: &str| {
+        let mut book = book(&format!(
+            "<style>p {{ text-indent: {indent} }}</style>\
+             <p><img src=\"p.png\" style=\"float:left;width:400px;height:60px\"/>{}</p>",
+            formula("1+2+3+4+5+6+7+8+9+1+2")
+        ));
+        book.images
+            .insert("OEBPS/p.png".to_string(), png(400, 60).into());
+        glyphs(&lay_book(book, true, None))[0].cell()
+    };
+    let (indented, plain) = (first("10%"), first("0"));
+    assert!(plain.y >= 90.0, "{plain:?}");
+    assert!(indented.x > plain.x + 20.0, "{indented:?} {plain:?}");
+}
+
 /// 1 つ目の字の高さ。
 fn height_of(pages: &[Page], c: char) -> f32 {
     glyphs(pages)

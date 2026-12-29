@@ -11128,9 +11128,21 @@ fn chapter_segments(
         let page_vertical = vertical;
         let vertical = writing_override.unwrap_or(vertical);
         let mut flushed = 0usize;
-        let continued = block_style.edges.has(EdgeRules::INDENT_HANGING)
-            || block_style.edges.has(EdgeRules::INDENT_EACH_LINE)
-            || block_style.edges.has(EdgeRules::INDENT_PERCENT);
+        // 段落の後ろに回す行内の箱の区間を除いた、この段落の区間の数。
+        let mut own_flushed = 0usize;
+        // 行内の箱の中身を組んでいる間は立てる。箱は別のブロックで、段落の字下げを持たない。
+        let detached = std::cell::Cell::new(false);
+        // 区間の行を分けるときに使う指定の要素。セルの中はセルの要素、flex・grid の中は項目の
+        // 要素、ほかは段落の要素。
+        let breaker_style: &ComputedStyle = match (cell, container_tag.as_ref()) {
+            (Some(c), _) if in_cell => &chain[c.row_depth - 1].1,
+            (_, Some(tag)) => &tag.item,
+            _ => &block_style,
+        };
+        // その行分けが字下げの語か割合を持つと、続きの区間にも字下げの長さを渡す。
+        let continued = breaker_style.edges.has(EdgeRules::INDENT_HANGING)
+            || breaker_style.edges.has(EdgeRules::INDENT_EACH_LINE)
+            || breaker_style.edges.has(EdgeRules::INDENT_PERCENT);
         // A block of only no-break or ideographic spaces (and `<br/>`) is a blank line. In
         // vertical text those spaces are `Item::Space`, which has no glyph to make it count.
         let blank_text_block = block
@@ -11269,7 +11281,8 @@ fn chapter_segments(
                     shaper.line_heights_seen = true;
                 }
                 // 行分けが字下げを足すブロックの続きの区間にも、字下げの長さを渡す。
-                if flushed > 0 && continued && indent != 0.0 {
+                let detached = detached.get();
+                if !detached && own_flushed > 0 && continued && indent != 0.0 {
                     items.insert(0, Item::Indent(indent));
                 }
                 segments.push(Segment::Text {
@@ -11332,12 +11345,13 @@ fn chapter_segments(
                         let mut style = BreakStyle::of(&block_style);
                         // 最初の整形行だけ。`::first-letter` と `initial-letter` の字は出さない。
                         if block_style.edges.has(EdgeRules::HANG_FIRST)
-                            && flushed == 0
+                            && !detached
+                            && own_flushed == 0
                             && first_letter_style.is_none()
                         {
                             style.flags |= BreakStyle::HANG_FIRST;
                         }
-                        if flushed > 0 && continued {
+                        if !detached && own_flushed > 0 && continued {
                             style.flags |= BreakStyle::CONTINUED;
                         }
                         if !book.fixed_layout
@@ -11354,6 +11368,7 @@ fn chapter_segments(
                     mark: out_of_flow().map(|o| Box::new(SegmentMark::OutOfFlow(*o))),
                 });
                 flushed += 1;
+                own_flushed += usize::from(!detached);
             }
         };
 
@@ -11616,6 +11631,7 @@ fn chapter_segments(
                         }
                         parked = parked.saturating_sub(items.len());
                         in_box = box_target;
+                        detached.set(in_box.is_some());
                         tail = None;
                         vertical = in_box.map_or(block_vertical, |at| inline_boxes[at].vertical);
                     }
@@ -11934,6 +11950,8 @@ fn chapter_segments(
                             // 本文の字に数える改行はその位置を、数えない改行は次の字の位置に印を付けて渡す。
                             let at = *char_offset + before.at(ws_run.offset) as usize;
                             let uncounted = !before.is_counted(ws_run.offset);
+                            // 位置が範囲に入らない（章が 20 億字を超える）改行は、ブロックの境と
+                            // 区別せず、字下げを段落の頭から数え直す。`br` も同じ。
                             items.push(Item::Break(
                                 u32::try_from(at)
                                     .ok()
@@ -13453,6 +13471,7 @@ fn chapter_segments(
         if let Some(at) = in_box {
             inline_boxes[at].swap(&mut items, &mut segments, &mut ws_carry);
         }
+        detached.set(false);
         // ::after generated content.
         if has_after {
             if let Some(after) =
@@ -13522,6 +13541,7 @@ fn chapter_segments(
                 let mut carry = whitespace::Carry::LINE_START;
                 inline_box.swap(&mut items, &mut segments, &mut carry);
                 items.push(Item::Break(NO_BREAK_OFFSET));
+                detached.set(true);
                 flush_text(
                     &mut segments,
                     &mut items,
