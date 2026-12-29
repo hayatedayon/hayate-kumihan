@@ -486,3 +486,150 @@ fn every_effect_field_is_compared() {
         }
     }
 }
+
+fn shown(packed: &Packed, items: &[DisplayItem]) {
+    let back = packed.unpack();
+    assert_eq!(items.len(), back.len());
+    assert_eq!(items.len(), packed.len());
+    for (a, b) in items.iter().zip(&back) {
+        assert_same(a, b);
+    }
+}
+
+fn mixed() -> Vec<DisplayItem> {
+    let mut items = vec![image()];
+    for i in 0..8 {
+        items.push(DisplayItem::Glyph(glyph(i as f32, -0.0, i)));
+        items.push(rect(i as f32, None, RectMark::Plain));
+    }
+    items.push(image());
+    items
+}
+
+#[test]
+fn a_rectangle_goes_in_at_any_item_number() {
+    let added = || match rect(99.0, None, RectMark::Added) {
+        DisplayItem::Rect(r) => r,
+        _ => unreachable!(),
+    };
+    for at in [0, 1, 2, 9, mixed().len()] {
+        let mut items = mixed();
+        let mut packed = round_trip(items.clone(), false);
+        packed.insert_rect(at, added());
+        items.insert(at, DisplayItem::Rect(added()));
+        shown(&packed, &items);
+    }
+    // 同じ字の前へ続けて入れると、与えた順になる。
+    let mut items = mixed();
+    let mut packed = round_trip(items.clone(), false);
+    for (n, x) in [(3, 1.0), (4, 2.0)] {
+        let DisplayItem::Rect(r) = rect(x, None, RectMark::Added) else {
+            unreachable!()
+        };
+        packed.insert_rect(n, r.clone());
+        items.insert(n, DisplayItem::Rect(r));
+    }
+    shown(&packed, &items);
+}
+
+#[test]
+fn many_rectangles_keep_the_style_table_flat() {
+    let mut packed = round_trip(line(10), false);
+    for i in 0..20_000u32 {
+        let DisplayItem::Rect(mut r) = rect(i as f32, None, RectMark::Added) else {
+            unreachable!()
+        };
+        r.color = Color::rgb((i % 2) as u8, 0, 0);
+        packed.insert_rect(packed.len(), r);
+    }
+    assert_eq!(packed.len(), 20_010);
+    packed.remove_added_rects();
+    assert_eq!((packed.len(), packed.rect_styles.len()), (10, 0));
+    shown(&packed, &line(10));
+}
+
+#[test]
+fn removing_added_rectangles_leaves_the_others_in_place() {
+    let mut items = mixed();
+    for at in [0, 3, 3, 7, 12] {
+        items.insert(at, rect(50.0, None, RectMark::Added));
+    }
+    let mut packed = round_trip(items.clone(), false);
+    packed.remove_added_rects();
+    items.retain(|item| !matches!(item, DisplayItem::Rect(r) if matches!(r.mark, RectMark::Added)));
+    shown(&packed, &items);
+    assert_eq!(packed.rect_styles.len(), 1);
+    packed.remove_added_rects();
+    shown(&packed, &items);
+}
+
+#[test]
+fn moving_the_packed_form_is_moving_every_item() {
+    let clipped = Arc::new(DisplayEffects {
+        clip: Some(ClipPath::PageRect {
+            x: -0.0,
+            y: 1.0,
+            w: 2.0,
+            h: 3.0,
+        }),
+        ..DisplayEffects::default()
+    });
+    let mut items = mixed();
+    for item in &mut items {
+        match item {
+            DisplayItem::Glyph(g) => g.effects = Some(clipped.clone()),
+            DisplayItem::Rect(r) => r.effects = Some(clipped.clone()),
+            DisplayItem::Image(i) => i.effects = Some(clipped.clone()),
+        }
+    }
+    let mut far = glyph(-0.0, -0.0, 8);
+    far.color = Color::rgb(9, 9, 9);
+    far.effects = Some(clipped.clone());
+    items.push(DisplayItem::Glyph(far));
+    for vertical in [false, true] {
+        for (dx, dy) in [(0.0, 0.0), (1.25, -3.0)] {
+            let mut moved = items.clone();
+            for item in &mut moved {
+                item.translate(dx, dy);
+            }
+            let mut packed = round_trip(items.clone(), vertical);
+            packed.translate(dx, dy);
+            let back = packed.unpack();
+            for (a, b) in moved.iter().zip(&back) {
+                // 動かすと飾りは別の割り当てになるので、中身で比べる。
+                let (mut a, mut b) = (a.clone(), b.clone());
+                let (left, right) = (take_effects(&mut a), take_effects(&mut b));
+                assert!(super::same_effects(&left, &right));
+                assert_same(&a, &b);
+            }
+            // 分け合う飾りは分け合ったまま。
+            let shared: std::collections::HashSet<usize> = packed
+                .styles
+                .iter()
+                .map(|s| super::address(&s.effects))
+                .collect();
+            assert_eq!(shared.len(), 1);
+        }
+    }
+}
+
+fn take_effects(item: &mut DisplayItem) -> Option<Arc<DisplayEffects>> {
+    match item {
+        DisplayItem::Glyph(g) => g.effects.take(),
+        DisplayItem::Rect(r) => r.effects.take(),
+        DisplayItem::Image(i) => i.effects.take(),
+    }
+}
+
+#[test]
+fn an_image_goes_on_top() {
+    let mut items = mixed();
+    let mut packed = round_trip(items.clone(), false);
+    let DisplayItem::Image(added) = image() else {
+        unreachable!()
+    };
+    // 画像は同じ字の物なので、持ち手を分け合う写しで比べる。
+    packed.push_image(added.clone());
+    items.push(DisplayItem::Image(added));
+    shown(&packed, &items);
+}

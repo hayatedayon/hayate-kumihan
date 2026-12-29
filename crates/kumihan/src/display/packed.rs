@@ -154,6 +154,22 @@ struct RectStyle {
     mark: RectMark,
 }
 
+impl RectStyle {
+    fn of(r: &RectPlacement) -> Self {
+        Self {
+            color: r.color,
+            corner_radii: r.corner_radii,
+            effects: r.effects.clone(),
+            z_index: r.z_index,
+            mark: r.mark,
+        }
+    }
+
+    fn key(&self) -> RectKey {
+        RectKey::new(self.color, self.corner_radii, self.z_index, self.mark)
+    }
+}
+
 /// 値の欄のビット。`effects` の中身のハッシュと合わせて、重なる書式を引く鍵。
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct RectKey {
@@ -165,11 +181,15 @@ struct RectKey {
 
 impl RectKey {
     fn of(r: &RectPlacement) -> Self {
+        Self::new(r.color, r.corner_radii, r.z_index, r.mark)
+    }
+
+    fn new(color: Color, corner_radii: [f32; 4], z_index: i32, mark: RectMark) -> Self {
         Self {
-            color: r.color,
-            corner_radii: r.corner_radii.map(f32::to_bits),
-            z_index: r.z_index,
-            mark: match r.mark {
+            color,
+            corner_radii: corner_radii.map(f32::to_bits),
+            z_index,
+            mark: match mark {
                 RectMark::Plain => (0, [0; 3]),
                 RectMark::Glyph(at) => (1, at.map(f32::to_bits)),
                 RectMark::Added => (2, [0; 3]),
@@ -388,13 +408,7 @@ impl Packed {
             .find(|&i| same_effects(&self.rect_styles[i as usize].effects, &r.effects))
             .unwrap_or_else(|| {
                 let style = self.rect_styles.len() as u32;
-                self.rect_styles.push(RectStyle {
-                    color: r.color,
-                    corner_radii: r.corner_radii,
-                    effects: r.effects.clone(),
-                    z_index: r.z_index,
-                    mark: r.mark,
-                });
+                self.rect_styles.push(RectStyle::of(&r));
                 found.push(style);
                 style
             });
@@ -409,6 +423,148 @@ impl Packed {
             rect: [x, y, width, height],
             style,
         });
+    }
+
+    /// 項目の数。
+    pub(super) fn len(&self) -> usize {
+        self.glyphs.len() + self.rects.len() + self.images.len()
+    }
+
+    /// 項目の番号 `at` の所に矩形を入れる（`at` が項目の数なら末尾）。書式は表の末尾と
+    /// だけ比べるので、書式の数に依らず償却定数で、ほかは矩形と画像の数に比例する。
+    pub(super) fn insert_rect(&mut self, at: usize, r: RectPlacement) {
+        let at = u32::try_from(at.min(self.len())).expect("item numbers fit in u32");
+        let style = match self.rect_styles.last() {
+            Some(last)
+                if last.key() == RectKey::of(&r) && same_effects(&last.effects, &r.effects) =>
+            {
+                self.rect_styles.len() - 1
+            }
+            _ => {
+                self.rect_styles.push(RectStyle::of(&r));
+                self.rect_styles.len() - 1
+            }
+        };
+        let style = u32::try_from(style).expect("style numbers fit in u32");
+        let Rect {
+            x,
+            y,
+            width,
+            height,
+        } = r.rect;
+        let place = self.rects.partition_point(|r| r.item < at);
+        for r in &mut self.rects[place..] {
+            r.item += 1;
+        }
+        let images = self.images.partition_point(|(item, _)| *item < at);
+        for (item, _) in &mut self.images[images..] {
+            *item += 1;
+        }
+        self.rects.insert(
+            place,
+            PackedRect {
+                item: at,
+                rect: [x, y, width, height],
+                style,
+            },
+        );
+    }
+
+    /// 末尾に画像を足す。
+    pub(super) fn push_image(&mut self, image: ImagePlacement) {
+        let at = u32::try_from(self.len()).expect("item numbers fit in u32");
+        self.images.push((at, image));
+    }
+
+    /// `Added` の矩形を除き、使わなくなった書式を表から除く。除く物が無ければ何も
+    /// 書き換えない。
+    pub(super) fn remove_added_rects(&mut self) {
+        let added = |styles: &[RectStyle], r: &PackedRect| {
+            matches!(styles[r.style as usize].mark, RectMark::Added)
+        };
+        let gone: Vec<u32> = self
+            .rects
+            .iter()
+            .filter(|r| added(&self.rect_styles, r))
+            .map(|r| r.item)
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        let before = |item: u32| gone.partition_point(|&g| g < item) as u32;
+        let styles = &self.rect_styles;
+        self.rects.retain(|r| !added(styles, r));
+        for r in &mut self.rects {
+            r.item -= before(r.item);
+        }
+        for (item, _) in &mut self.images {
+            *item -= before(*item);
+        }
+        let mut number = vec![u32::MAX; self.rect_styles.len()];
+        let mut kept = Vec::new();
+        for r in &mut self.rects {
+            let new = &mut number[r.style as usize];
+            if *new == u32::MAX {
+                *new = kept.len() as u32;
+                kept.push(self.rect_styles[r.style as usize].clone());
+            }
+            r.style = *new;
+        }
+        self.rect_styles = kept;
+    }
+
+    /// 全部の項目と、書式の中のページ座標の切り抜きを (`dx`, `dy`) だけ動かす。開いた
+    /// 項目に [`DisplayItem::translate`] を順に呼んだのと、値は同じになる。
+    /// 分け合う飾りは 1 度だけ動かし、分け合ったままにする。
+    pub(super) fn translate(&mut self, dx: f32, dy: f32) {
+        for segment in &mut self.segments {
+            let across = if segment.flags & VERTICAL != 0 {
+                dx
+            } else {
+                dy
+            };
+            for cross in &mut segment.cross {
+                *cross += across;
+            }
+        }
+        let mut segments = self.segments.iter().peekable();
+        let mut along = dx;
+        for (number, glyph) in self.glyphs.iter_mut().enumerate() {
+            if let Some(segment) = segments.next_if(|s| s.first as usize == number) {
+                along = if segment.flags & VERTICAL != 0 {
+                    dy
+                } else {
+                    dx
+                };
+            }
+            glyph.main += along;
+        }
+        for r in &mut self.rects {
+            r.rect[0] += dx;
+            r.rect[1] += dy;
+        }
+        // 元の飾りの番地から、動かした飾りへ。元は終わりまで持っておき、番地が使い回される
+        // のを避ける。
+        let mut moved = HashMap::<usize, [Option<Arc<DisplayEffects>>; 2]>::new();
+        let mut shift = |effects: &mut Option<Arc<DisplayEffects>>| {
+            let [_, new] = moved.entry(address(effects)).or_insert_with(|| {
+                let mut new = effects.clone();
+                super::move_page_clip(&mut new, 1.0, dx, dy);
+                [effects.clone(), new]
+            });
+            effects.clone_from(new);
+        };
+        for style in &mut self.styles {
+            shift(&mut style.effects);
+        }
+        for style in &mut self.rect_styles {
+            shift(&mut style.effects);
+        }
+        for (_, image) in &mut self.images {
+            image.rect.x += dx;
+            image.rect.y += dy;
+            shift(&mut image.effects);
+        }
     }
 
     /// 詰める前の項目の列。
