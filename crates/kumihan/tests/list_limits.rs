@@ -66,20 +66,12 @@ fn epub_with_renditions(count: usize, subjects: usize) -> Vec<u8> {
     let opf = format!(
         r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>t</dc:title>{subjects}</metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#
     );
-    let mut bytes = Vec::new();
-    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
-    for (name, data) in [
-        ("mimetype", "application/epub+zip".to_string()),
-        ("META-INF/container.xml", container),
-        ("p.opf", opf),
-        ("c.xhtml", xhtml("", "<p>a</p>")),
-    ] {
-        zip.start_file(name, zip::write::SimpleFileOptions::default())
-            .unwrap();
-        zip.write_all(data.as_bytes()).unwrap();
-    }
-    zip.finish().unwrap();
-    bytes
+    zip_of(&[
+        ("mimetype", "application/epub+zip"),
+        ("META-INF/container.xml", &container),
+        ("p.opf", &opf),
+        ("c.xhtml", &xhtml("", "<p>a</p>")),
+    ])
 }
 
 #[test]
@@ -215,16 +207,96 @@ fn the_lists_of_a_webpub_over_the_limit_are_told() {
             authors.join(","),
             entries.join(",")
         );
-        let mut bytes = Vec::new();
-        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
-        for (name, data) in [("manifest.json", manifest), ("c.html", "<p>a</p>".into())] {
-            zip.start_file(name, zip::write::SimpleFileOptions::default())
-                .unwrap();
-            zip.write_all(data.as_bytes()).unwrap();
-        }
-        zip.finish().unwrap();
-        bytes
+        zip_of(&[("manifest.json", &manifest), ("c.html", "<p>a</p>")])
     };
     assert_told_once("webpub", &webpub(257, 1), Limit::MetadataEntries, 1, 256);
     assert_told_once("webpub", &webpub(1, 10_001), Limit::TocEntries, 10_000, 1);
+}
+
+/// package に `metadata` と `guide` を足し、`toc` 件の目次を持つ本。
+fn epub_with_lists(metadata: &str, toc: usize, guide: usize) -> Vec<u8> {
+    let entries = "<li><a href=\"c.xhtml\">x</a></li>".repeat(toc);
+    let nav = xhtml(
+        "",
+        &format!(
+            r#"<nav xmlns:epub="http://www.idpf.org/2007/ops" epub:type="toc"><ol>{entries}</ol></nav>"#
+        ),
+    );
+    let references = r#"<reference type="text" title="x" href="c.xhtml"/>"#.repeat(guide);
+    let opf = format!(
+        r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>t</dc:title>{metadata}</metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/><item id="n" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/></manifest><spine><itemref idref="c"/></spine><guide>{references}</guide></package>"#
+    );
+    let container = r#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="p.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+    zip_of(&[
+        ("mimetype", "application/epub+zip"),
+        ("META-INF/container.xml", container),
+        ("p.opf", &opf),
+        ("c.xhtml", &xhtml("", "<p>a</p>")),
+        ("nav.xhtml", &nav),
+    ])
+}
+
+#[test]
+fn the_warnings_of_the_limits_come_in_the_same_order_on_both_paths() {
+    let subjects: String = (0..257)
+        .map(|i| format!("<dc:subject>s{i}</dc:subject>"))
+        .collect();
+    for (metadata, toc, guide) in [
+        (subjects.as_str(), 10_001, 0),
+        ("", 1, 10_001),
+        (subjects.as_str(), 1, 10_001),
+    ] {
+        let file = TempBook::new("list-order", "epub", &epub_with_lists(metadata, toc, guide));
+        let book = open(&file.0).unwrap();
+        let info = OpenOptions::default()
+            .with_navigation(true)
+            .open_info(&file.0)
+            .unwrap();
+        assert_eq!(book.warnings(), info.warnings(), "{toc} {guide}");
+        let expected = usize::from(!metadata.is_empty()) + 1;
+        assert_eq!(book.warnings().len(), expected, "{:?}", book.warnings());
+        assert!(book.toc().len() <= 10_000);
+        assert!(info.navigation().unwrap().guide().len() <= 10_000);
+    }
+}
+
+#[cfg(feature = "comic")]
+#[test]
+fn the_lists_of_a_comic_over_the_limit_are_told_on_both_paths() {
+    let writers: Vec<String> = (0..257).map(|i| format!("w{i}")).collect();
+    let info = format!(
+        "<ComicInfo><Writer>{}</Writer></ComicInfo>",
+        writers.join(",")
+    );
+    let data = zip_of_bytes(&[
+        ("ComicInfo.xml", info.as_bytes()),
+        ("p.png", &png_gray1(4, 4)),
+    ]);
+    let file = TempBook::new("list-comic", "cbz", &data);
+    let book = open(&file.0).unwrap();
+    let info = open_info(&file.0).unwrap();
+    assert_eq!(book.metadata().creators.len(), 256);
+    assert_eq!(info.metadata().creators.len(), 256);
+    assert_eq!(of_metadata(book.warnings()), 1);
+    assert_eq!(book.warnings(), info.warnings());
+}
+
+fn zip_of(files: &[(&str, &str)]) -> Vec<u8> {
+    let files: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, data)| (*name, data.as_bytes()))
+        .collect();
+    zip_of_bytes(&files)
+}
+
+fn zip_of_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
+    for (name, data) in files {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(data).unwrap();
+    }
+    zip.finish().unwrap();
+    bytes
 }

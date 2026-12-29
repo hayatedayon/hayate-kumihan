@@ -413,8 +413,13 @@ impl BookInfo {
 
     /// What opening the book left out or could not read: for an open book, what
     /// [`Book::warnings`] says. The facts read without opening a book
-    /// come with none, unless its format had to be opened in full. So an empty
-    /// list does not mean that opening the book gives no warning.
+    /// come with what that reading met, such as the limits of its lists, unless
+    /// its format had to be opened in full. So an empty list does not mean that
+    /// opening the book gives no warning.
+    ///
+    /// The warnings of the limits of the lists that both ways give come in the
+    /// same order. Opening a book can give others among them, and one that gives
+    /// more than 256 keeps only the first.
     pub fn warnings(&self) -> &[BookWarning] {
         &self.warnings
     }
