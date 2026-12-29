@@ -2039,8 +2039,9 @@ fn read_head<R: Read + Seek>(
             let wants_pdf = !drm && !facts.fixed_layout;
             if wants_images || wants_pdf {
                 let survey = survey_resources(&source, &ids, &media, &resources, wants_images)?;
-                // 画像の合計が上限を超える本は開けない。表紙に名前があっても答えず、
-                // 全部開く道に誤りを返させる。
+                // 画像の合計が上限を超える本は開けないので、ここで分かれば答えず、全部開く道に
+                // 誤りを返させる。固定レイアウトで表紙に名前がある本は画像を調べないので、
+                // 表紙を答える。
                 if matches!(survey.images, Part::Over) {
                     return Ok(None);
                 }
@@ -6590,6 +6591,103 @@ mod tests {
         };
         assert!(matches!(read(3_000), Part::Read(_)));
         assert!(matches!(read(4_000), Part::Over));
+    }
+
+    /// 頭の並びの後ろが 0 で、`stamps` の位置にだけ中身がある、大きさだけの本のファイル。
+    struct Sparse {
+        stamps: Vec<(u64, Vec<u8>)>,
+        length: u64,
+        at: u64,
+    }
+
+    impl std::io::Read for Sparse {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let left = self.length.saturating_sub(self.at);
+            let count = buffer
+                .len()
+                .min(usize::try_from(left).unwrap_or(usize::MAX));
+            let buffer = &mut buffer[..count];
+            buffer.fill(0);
+            for (start, bytes) in &self.stamps {
+                for (i, &byte) in bytes.iter().enumerate() {
+                    let offset = (start + i as u64).checked_sub(self.at);
+                    if let Some(to) = offset.and_then(|at| buffer.get_mut(at as usize)) {
+                        *to = byte;
+                    }
+                }
+            }
+            self.at += count as u64;
+            Ok(count)
+        }
+    }
+
+    impl std::io::Seek for Sparse {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.at = match to {
+                std::io::SeekFrom::Start(at) => at,
+                std::io::SeekFrom::End(by) => self.length.saturating_add_signed(by),
+                std::io::SeekFrom::Current(by) => self.at.saturating_add_signed(by),
+            };
+            Ok(self.at)
+        }
+    }
+
+    /// 画像の合計が上限を超える、表紙に名前がある本。大きな画像 1 枚を多くの資源が指すので、
+    /// ファイルは上限の内に収まる。`extra` は実体の足し分。
+    fn oversized_book(extra: Vec<(u64, u64, Vec<u8>)>) -> Sparse {
+        let count = MAX_TOTAL_IMAGE_BYTES / MAX_IMAGE_BYTES + 2;
+        let symbols = [
+            "c0",
+            "story_c0",
+            "content_1",
+            "img_a",
+            "img_b",
+            "img_c",
+            "resource/rsrc1",
+            "resource/big",
+        ];
+        let mut entities = image_book_entities();
+        entities.push(names_cover("img_b"));
+        entities.push(resource_entity(856, "resource/rsrc1", "image/png"));
+        entities.push(raw_entity(858, &png_bytes(1, 2)));
+        entities.extend(extra);
+        for i in 0..count as u64 {
+            entities.push(resource_entity(1000 + i, "resource/big", "image/png"));
+        }
+        let big = entities.len();
+        entities.push(raw_entity(859, &[]));
+        let mut bytes = container(&symbols, entities, false);
+        let header = KfxHeader::read(&bytes).unwrap();
+        let start = bytes.len();
+        let row = 18 + big * 24 + 8;
+        let offset = (start - header.header_len) as u64;
+        bytes[row..row + 8].copy_from_slice(&offset.to_le_bytes());
+        bytes[row + 8..row + 16].copy_from_slice(&(MAX_IMAGE_BYTES as u64).to_le_bytes());
+        Sparse {
+            stamps: vec![(start as u64, raw_entity(0, &[]).2), (0, bytes)],
+            length: (start + MAX_IMAGE_BYTES) as u64,
+            at: 0,
+        }
+    }
+
+    /// 画像の合計が上限を超える本は、表紙に名前があっても一部読みで答えない。固定レイアウトの
+    /// 本は画像を調べないので、名前の表紙を答える。
+    #[test]
+    fn a_named_cover_answers_over_the_image_total_only_in_fixed_layout() {
+        let read = |extra| read_bibliography(oversized_book(extra), 1 << 20, false).unwrap();
+
+        assert!(read(Vec::new()).is_none());
+        let mark = entity(585, 585, ion_struct(&[(F_KEY, ion_str("yj_fixed_layout"))]));
+        let facts = read(vec![mark]).unwrap();
+        assert_eq!(facts.cover.unwrap().0, "kfx/resource/rsrc1.png");
+        // 全部開くと、この形の本も画像の合計の上限で誤りになる。
+        let book = oversized_book(Vec::new());
+        let source = FileSource {
+            len: book.length as usize,
+            file: RefCell::new(book),
+        };
+        let error = parse_kfx_source(&source, false).map(drop).unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::LimitExceeded);
     }
 
     /// 値が多すぎるコンテナの情報は、一部読みでは解かない。
