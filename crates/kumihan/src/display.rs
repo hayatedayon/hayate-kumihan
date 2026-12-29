@@ -796,11 +796,14 @@ impl Page {
     /// `clip-path` or a mask are still inside the rectangle.
     ///
     /// An `a` element inside an `<svg>` written in a chapter is an area over
-    /// its shapes, images and text as the picture is drawn. Text in such a
-    /// link covers its whole `text` element; a `text` holding two or more
-    /// links gets none. An `a` that is itself inside a nested `svg`, `use` or
-    /// an element with a CSS `transform`, and an SVG file shown by `img` get
-    /// none. A CSS `transform` in the `style` attribute of the `svg` element
+    /// its shapes, images and text as the picture is drawn. A `text` element
+    /// holding one link is covered as a whole. In a `text` holding two or
+    /// more, each link covers the advance of its own letters, one rectangle
+    /// for each run of them (a new line or style starts a run). Such a `text`
+    /// gets none when it has right-to-left letters, or when the letters drawn
+    /// do not match the letters written. An `a` that is itself inside a nested
+    /// `svg`, `use` or an element with a CSS `transform`, and an SVG file
+    /// shown by `img` get none. A CSS `transform` in the `style` attribute of the `svg` element
     /// moves the areas with the picture; one given to it by a style sheet
     /// inside the picture does not, and an `!important` one there is applied to
     /// the picture as well. An SVG file shown as a page whose `svg` element has

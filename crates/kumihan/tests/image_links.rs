@@ -460,10 +460,149 @@ fn text_in_a_link_of_an_inline_svg_is_an_area() {
         ),
         hit
     );
-    // 1 つの `text` に 2 つあるときは、どの字がどちらか分からないので、付けない。
-    assert_eq!(
-        linked("<text x=\"20\" y=\"60\" font-size=\"40\"><a xlink:href=\"d.xhtml\">あ</a><a xlink:href=\"d.xhtml#n\">あ</a></text>".into()),
-        (0, None, None)
+}
+
+/// 絵の中の点（割合）を押したときの行き先。
+#[cfg(feature = "svg")]
+fn at_part(page: &Page, image: Rect, x: f32, y: f32) -> Option<&str> {
+    page.link_at_point(image.x + x * image.width, image.y + y * image.height)
+        .map(|l| l.target().href())
+}
+
+/// 200x100 の絵の、1 行の `text`。字は 40 の全角で、左から 1 字が幅の 0.2 ずつ。
+#[cfg(feature = "svg")]
+fn one_line(inside: &str) -> String {
+    format!("<text x=\"0\" y=\"60\" font-size=\"40\">{inside}</text>")
+}
+
+#[cfg(feature = "svg")]
+const TWO: &str = "<a xlink:href=\"d.xhtml\">あ</a>い<a xlink:href=\"d.xhtml#n\">う</a>";
+
+#[cfg(feature = "svg")]
+const SECOND: &str = "OEBPS/d.xhtml#n";
+
+#[cfg(feature = "svg")]
+#[test]
+fn two_links_in_one_text_are_areas_over_their_own_letters() {
+    for (name, inside) in [
+        ("plain", one_line(TWO)),
+        (
+            "tspan, reference and title",
+            one_line("<a xlink:href=\"d.xhtml\"><title>説明</title><tspan>&#x3042;</tspan></a> <![CDATA[い]]><a xlink:href=\"d.xhtml#n\">う</a>"),
+        ),
+    ] {
+        let pages = lay(&inline_svg("200 100", "", &inside), false);
+        let image = pages[0].images().next().unwrap().rect();
+        assert_eq!(pages[0].links().len(), 2, "{name}: {:?}", pages[0].links());
+        let step = if name == "plain" { 0.0 } else { 0.05 };
+        assert_eq!(at_part(&pages[0], image, 0.1, 0.45), Some(TARGET), "{name}");
+        assert_eq!(at_part(&pages[0], image, 0.3, 0.45), None, "{name}");
+        assert_eq!(at_part(&pages[0], image, 0.5 + step, 0.45), Some(SECOND), "{name}");
+        assert_eq!(at_part(&pages[0], image, 0.8, 0.45), None, "{name}");
+    }
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn a_link_over_two_lines_of_a_text_is_an_area_on_each_line() {
+    let inside = "<text font-size=\"40\"><a xlink:href=\"d.xhtml\"><tspan x=\"0\" y=\"40\">ああ</tspan><tspan x=\"0\" y=\"90\">い</tspan></a><a xlink:href=\"d.xhtml#n\">う</a></text>";
+    let pages = lay(&inline_svg("200 100", "", inside), false);
+    let image = pages[0].images().next().unwrap().rect();
+    assert_eq!(pages[0].links().len(), 3, "{:?}", pages[0].links());
+    assert_eq!(at_part(&pages[0], image, 0.3, 0.25), Some(TARGET));
+    assert_eq!(at_part(&pages[0], image, 0.1, 0.75), Some(TARGET));
+    assert_eq!(at_part(&pages[0], image, 0.3, 0.75), Some(SECOND));
+    assert_eq!(at_part(&pages[0], image, 0.5, 0.25), None);
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn letters_in_right_to_left_order_are_not_split_between_links() {
+    let inside = one_line("<a xlink:href=\"d.xhtml\">אב</a><a xlink:href=\"d.xhtml#n\">גד</a>");
+    let pages = lay(&inline_svg("200 100", "", &inside), false);
+    assert!(pages.iter().all(|p| p.links().is_empty()));
+}
+
+/// 本文の svg の字のリンクは、置き方を変えても同じ字の上にある。
+#[cfg(feature = "svg")]
+#[test]
+fn links_on_letters_follow_the_picture_however_it_is_placed() {
+    let two = one_line(TWO);
+    let plain = inline_svg("200 100", "", &two);
+    let checked = |label: &str, pages: &[Page], at: fn(f32, f32) -> (f32, f32)| {
+        let (page, image) = pages
+            .iter()
+            .find_map(|p| Some((p, p.images().next()?.rect())))
+            .unwrap_or_else(|| panic!("{label}: no picture"));
+        assert_eq!(page.links().len(), 2, "{label}: {:?}", page.links());
+        for (x, target) in [(0.1, TARGET), (0.5, SECOND)] {
+            let (x, y) = at(x, 0.45);
+            assert_eq!(at_part(page, image, x, y), Some(target), "{label} {x} {y}");
+        }
+    };
+    let same_place = |x, y| (x, y);
+    checked("as written", &lay(&plain, false), same_place);
+    checked("vertical page", &lay(&plain, true), same_place);
+    checked(
+        "scaled",
+        &lay(
+            &inline_svg("200 100", "width:100px;height:50px", &two),
+            false,
+        ),
+        same_place,
+    );
+    checked(
+        "cropped",
+        &lay(
+            &inline_svg("200 100", "width:160px;height:100px;object-fit:cover", &two),
+            false,
+        ),
+        |x, y| ((x - 0.1) / 0.8, y),
+    );
+    // 100x100 に切り抜くと、左の字は外に出て、右の字だけが残る。
+    let cut = lay(
+        &inline_svg("200 100", "width:100px;height:100px;object-fit:cover", &two),
+        false,
+    );
+    let image = cut[0].images().next().unwrap().rect();
+    assert_eq!(cut[0].links().len(), 1, "{:?}", cut[0].links());
+    assert_eq!(at_part(&cut[0], image, 0.5, 0.45), Some(SECOND));
+    let upright = "<text x=\"60\" y=\"0\" font-size=\"40\" writing-mode=\"tb\">".to_string()
+        + TWO
+        + "</text>";
+    let pages = lay(&inline_svg("120 200", "", &upright), false);
+    let image = pages[0].images().next().unwrap().rect();
+    assert_eq!(pages[0].links().len(), 2, "{:?}", pages[0].links());
+    assert_eq!(at_part(&pages[0], image, 0.5, 0.1), Some(TARGET));
+    assert_eq!(at_part(&pages[0], image, 0.5, 0.3), None);
+    assert_eq!(at_part(&pages[0], image, 0.5, 0.5), Some(SECOND));
+    checked(
+        "rotated",
+        &lay(
+            &inline_svg("200 100", "transform:rotate(180deg)", &two),
+            false,
+        ),
+        |x, y| (1.0 - x, 1.0 - y),
+    );
+    checked(
+        "columns",
+        &lay(
+            &format!("<div style=\"column-count:2\">{plain}</div>"),
+            false,
+        ),
+        same_place,
+    );
+    checked(
+        "a later page",
+        &lay(&format!("{}{plain}", "<p>あ</p>".repeat(80)), false),
+        same_place,
+    );
+    let inline = plain.replace("<div>", "<p>あ").replace("</div>", "い</p>");
+    checked("in a line", &lay(&inline, false), same_place);
+    checked(
+        "a narrower page",
+        &lay_with(&plain, false, 150.0, 300.0),
+        same_place,
     );
 }
 

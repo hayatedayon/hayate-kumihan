@@ -115,8 +115,24 @@ pub(super) fn build_svg_font_db(
 pub(crate) struct SvgDrawn {
     /// 絵の大きさ。
     pub(crate) size: (f32, f32),
-    /// `id` のある `text` の矩形。絵に対する割合（左・上・右・下）。
-    pub(crate) texts: Vec<(String, [f32; 4])>,
+    /// `id` のある `text` の矩形。
+    pub(crate) texts: Vec<(String, TextArea)>,
+}
+
+/// 本文の `svg` の `text` 1 つの矩形。どれも絵に対する割合（左・上・右・下）。
+pub(crate) struct TextArea {
+    /// `text` の全体。
+    pub(crate) area: [f32; 4],
+    /// 字ごとの矩形を、置いた順に。1 つの並びだけでできた `text` では空。
+    pub(crate) letters: Vec<Letter>,
+}
+
+/// `text` の中の字 1 つ（合字なら 1 組）。
+pub(crate) struct Letter {
+    /// 字が属する並びの番号。行や書き方が変わると変わる。
+    pub(crate) run: usize,
+    pub(crate) text: String,
+    pub(crate) area: [f32; 4],
 }
 
 /// SVG を画像にできない理由。
@@ -368,7 +384,7 @@ pub(super) fn open_svg(
     let size = (tree.size().width(), tree.size().height());
     if let Some(drawn) = drawn {
         drawn.size = size;
-        text_areas(tree.root(), size, 0, &mut drawn.texts);
+        text_areas(&tree, tree.root(), size, 0, &mut drawn.texts);
     }
     let scale = intrinsic_scale(size);
     let cost = svg_render_cost(&tree, scale).ok_or(Refused::OverLimit)?;
@@ -718,31 +734,105 @@ pub(crate) enum SvgPicture {}
 /// `id` のある字の矩形を、絵に対する割合（左・上・右・下）にする。
 #[cfg(feature = "svg")]
 fn text_areas(
+    tree: &resvg::usvg::Tree,
     group: &resvg::usvg::Group,
     (width, height): (f32, f32),
     depth: usize,
-    out: &mut Vec<(String, [f32; 4])>,
+    out: &mut Vec<(String, TextArea)>,
 ) {
     for child in group.children() {
         match child {
             resvg::usvg::Node::Group(inner) if depth <= 64 => {
-                text_areas(inner, (width, height), depth + 1, out);
+                text_areas(tree, inner, (width, height), depth + 1, out);
             }
             resvg::usvg::Node::Text(text) if !text.id().is_empty() => {
                 let area = text.abs_bounding_box();
+                let area = [area.left(), area.top(), area.right(), area.bottom()];
+                let letters = if text.layouted().len() > 1 {
+                    letters_of(tree, text, (width, height))
+                } else {
+                    Vec::new()
+                };
                 out.push((
                     text.id().to_string(),
-                    [
-                        (area.left() / width).clamp(0.0, 1.0),
-                        (area.top() / height).clamp(0.0, 1.0),
-                        (area.right() / width).clamp(0.0, 1.0),
-                        (area.bottom() / height).clamp(0.0, 1.0),
-                    ],
+                    TextArea {
+                        area: share_of(area, (width, height)),
+                        letters,
+                    },
                 ));
             }
             _ => {}
         }
     }
+}
+
+/// 絵の座標の矩形（左・上・右・下）を、絵に対する割合にする。
+#[cfg(feature = "svg")]
+fn share_of([left, top, right, bottom]: [f32; 4], (width, height): (f32, f32)) -> [f32; 4] {
+    [
+        (left / width).clamp(0.0, 1.0),
+        (top / height).clamp(0.0, 1.0),
+        (right / width).clamp(0.0, 1.0),
+        (bottom / height).clamp(0.0, 1.0),
+    ]
+}
+
+/// `text` の字ごとの矩形。字の送りと、字体の上下の幅を、置いた変換で絵の座標に移す。
+#[cfg(feature = "svg")]
+fn letters_of(tree: &resvg::usvg::Tree, text: &resvg::usvg::Text, size: (f32, f32)) -> Vec<Letter> {
+    use resvg::usvg::tiny_skia_path::Point;
+    use skrifa::MetadataProvider as _;
+    let mut letters = Vec::new();
+    for (run, span) in text.layouted().iter().enumerate() {
+        if crate::cancel::is_cancelled() {
+            return Vec::new();
+        }
+        // 字を持たないグリフ（結合する記号など）の矩形は、次の字に含める。
+        let mut pending: Option<[f32; 4]> = None;
+        for glyph in &span.positioned_glyphs {
+            let Some(face) = tree.font(glyph.font).and_then(|font| {
+                skrifa::FontRef::from_index((*font.data).as_ref(), font.index).ok()
+            }) else {
+                return Vec::new();
+            };
+            let unscaled = skrifa::instance::Size::unscaled();
+            let at = skrifa::instance::LocationRef::default();
+            let metrics = face.metrics(unscaled, at);
+            let advance = face
+                .glyph_metrics(unscaled, at)
+                .advance_width(skrifa::GlyphId::new(glyph.id.0))
+                .unwrap_or(0.0);
+            let mut corners = [
+                Point::from_xy(0.0, metrics.descent),
+                Point::from_xy(advance, metrics.descent),
+                Point::from_xy(0.0, metrics.ascent),
+                Point::from_xy(advance, metrics.ascent),
+            ];
+            text.abs_transform()
+                .pre_concat(glyph.outline_transform())
+                .map_points(&mut corners);
+            let mut area = pending.unwrap_or([f32::MAX, f32::MAX, f32::MIN, f32::MIN]);
+            for corner in corners {
+                area = [
+                    area[0].min(corner.x),
+                    area[1].min(corner.y),
+                    area[2].max(corner.x),
+                    area[3].max(corner.y),
+                ];
+            }
+            if glyph.text.is_empty() {
+                pending = Some(area);
+                continue;
+            }
+            pending = None;
+            letters.push(Letter {
+                run,
+                text: glyph.text.clone(),
+                area: share_of(area, size),
+            });
+        }
+    }
+    letters
 }
 
 /// 画像を置くだけの SVG の木なら、画像ごとの位置と中身。図形・`clip-path`・マスク・フィルタ・

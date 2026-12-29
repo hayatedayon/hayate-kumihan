@@ -4,7 +4,8 @@
 
 use crate::fixed_layout::PictureLink;
 use crate::html::{decode_entities, resolve_link, Base};
-use crate::layout::{declares_transform, SvgDrawn, MAX_SVG_BYTES, MAX_SVG_ELEMENTS};
+use crate::layout::{declares_transform, SvgDrawn, TextArea, MAX_SVG_BYTES, MAX_SVG_ELEMENTS};
+use crate::xml_text::XmlText;
 use quick_xml::events::{BytesStart, Event};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -690,13 +691,79 @@ fn join(a: Option<[f32; 4]>, b: Option<[f32; 4]>) -> Option<[f32; 4]> {
     }
 }
 
+/// 読んでいる途中の `text`。
+struct OpenText<'a> {
+    depth: usize,
+    drawn: &'a TextArea,
+    /// この中で開いた `a` の番号。
+    inside: Vec<usize>,
+    /// 空白でない字と、その字が入る `a` の番号。
+    chars: Vec<(char, Option<usize>)>,
+}
+
+impl OpenText<'_> {
+    /// 置いた字を本文の字と順に突き合わせ、`a` と並びごとの矩形にする。順も中身も合わなければ
+    /// `None`。右から左の字は置く順が本文と違うので、初めから分けない。
+    fn split(&self) -> Option<Vec<(usize, [f32; 4])>> {
+        let right_to_left = |c| {
+            matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}'
+                | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
+        };
+        if self.chars.iter().any(|&(c, _)| right_to_left(c)) {
+            return None;
+        }
+        let mut chars = self.chars.iter();
+        let mut areas: Vec<(usize, [f32; 4])> = Vec::new();
+        // 直前の矩形を作った並びと `a`。
+        let mut last = None;
+        for letter in &self.drawn.letters {
+            let mut link = None;
+            for (i, c) in letter
+                .text
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .enumerate()
+            {
+                let &(written, at) = chars.next()?;
+                if written != c {
+                    return None;
+                }
+                if i == 0 {
+                    link = at.map(|at| (letter.run, at));
+                }
+            }
+            if letter.text.chars().all(char::is_whitespace) {
+                continue;
+            }
+            match (link, areas.last_mut()) {
+                (Some((_, at)), Some(area)) if last == link => {
+                    debug_assert_eq!(area.0, at);
+                    area.1 = join(Some(area.1), Some(letter.area))?;
+                }
+                (Some((_, at)), _) => areas.push((at, letter.area)),
+                (None, _) => {}
+            }
+            last = link;
+        }
+        chars.next().is_none().then_some(areas)
+    }
+}
+
+/// `areas` の最初の矩形に `area` を含める。
+fn widen(areas: &mut Vec<[f32; 4]>, area: [f32; 4]) {
+    match areas.first_mut() {
+        Some(first) => *first = join(Some(*first), Some(area)).unwrap_or(area),
+        None => areas.push(area),
+    }
+}
+
 fn anchor_areas(
     markup: &str,
     // `None` は、行き先を解かずに書かれたまま返す。
     from: Option<&str>,
     base: Option<&Base>,
     picture: Picture<'_>,
-    texts: &[(String, [f32; 4])],
+    texts: &[(String, TextArea)],
 ) -> Option<Vec<PictureLink>> {
     if markup.len() > MAX_SVG_BYTES
         || markup.bytes().filter(|&b| b == b'<').count() > MAX_SVG_ELEMENTS
@@ -720,10 +787,13 @@ fn anchor_areas(
     // 絵の `image` はあるが、位置が決まらない。
     let mut unplaced = false;
     let mut broken = false;
-    let lettering: HashMap<TextId<'_>, [f32; 4]> = texts
+    let lettering: HashMap<TextId<'_>, &TextArea> = texts
         .iter()
-        .map(|(id, area)| (TextId(id.as_str().into()), *area))
+        .map(|(id, area)| (TextId(id.as_str().into()), area))
         .collect();
+    // `text` の字を読む。実体の宣言は文書の頭にある。
+    let mut xml = XmlText::default();
+    let mut chunk = String::new();
     // 開いている要素の名前と、中の座標を移す変換と、`visibility` で隠れているか。
     let mut open: Vec<(String, Affine, bool)> = Vec::new();
     // 中の物を拾わない要素の、開いた深さ。
@@ -733,9 +803,9 @@ fn anchor_areas(
     // `a` の行き先と図形を囲む箱。開いた順なので、重なる所は後ろが上。
     let mut found: Vec<(String, Bounds)> = Vec::new();
     // `found` の番号ごとの、字の矩形（絵に対する割合）。
-    let mut lettered: Vec<Option<[f32; 4]>> = Vec::new();
-    // 開いている `text` の深さと矩形、その中で開いた `a` の番号。
-    let mut text: Option<(usize, [f32; 4], Vec<usize>)> = None;
+    let mut lettered: Vec<Vec<[f32; 4]>> = Vec::new();
+    // 開いている `text`。
+    let mut text: Option<OpenText<'_>> = None;
     loop {
         if crate::cancel::is_cancelled() {
             return None;
@@ -758,11 +828,15 @@ fn anchor_areas(
                 if anchors.last().is_some_and(|a| a.1 == depth) {
                     anchors.pop();
                 }
-                if text.as_ref().is_some_and(|t| t.0 == depth) {
-                    // `text` の中の 2 つ以上の `a` は、どの字がどれか分からないので付けない。
-                    if let Some((_, area, inside)) = text.take() {
-                        if let [only] = inside[..] {
-                            lettered[only] = join(lettered[only], Some(area));
+                if text.as_ref().is_some_and(|t| t.depth == depth) {
+                    if let Some(done) = text.take() {
+                        // `a` が 1 つなら `text` の全体、2 つ以上なら字ごと。
+                        if let [only] = done.inside[..] {
+                            widen(&mut lettered[only], done.drawn.area);
+                        } else if !done.inside.is_empty() {
+                            for (at, area) in done.split().unwrap_or_default() {
+                                lettered[at].push(area);
+                            }
                         }
                     }
                 }
@@ -773,7 +847,33 @@ fn anchor_areas(
                 broken = true;
                 break;
             }
-            _ => continue,
+            Ok(event) => {
+                let inside = text.as_mut().filter(|t| !t.drawn.letters.is_empty());
+                // 実体の宣言は、字を読まない間も覚える。
+                if inside.is_none() && !matches!(event, Event::DocType(_)) {
+                    continue;
+                }
+                chunk.clear();
+                let letters = xml.push(&mut chunk, &event);
+                let Some(inside) = inside else {
+                    continue;
+                };
+                // 描く側が字にしない要素（`title` など）と、描かない要素の字は数えない。
+                let drawn = skipped.is_empty()
+                    && open
+                        .iter()
+                        .skip(inside.depth + 1)
+                        .all(|(name, ..)| matches!(local_name(name), "tspan" | "a" | "textPath"));
+                if letters && drawn {
+                    let link = anchors
+                        .last()
+                        .filter(|a| a.1 > inside.depth && !open.last().is_some_and(|o| o.2))
+                        .map(|a| a.0);
+                    let shown = chunk.chars().filter(|c| !c.is_whitespace());
+                    inside.chars.extend(shown.map(|c| (c, link)));
+                }
+                continue;
+            }
         };
         let full_name = e.name().as_ref().to_owned();
         let name = local_name(&full_name);
@@ -849,11 +949,16 @@ fn anchor_areas(
         if name == "text" && !skipping && !hidden && !texts.is_empty() {
             let id = attr(&e, "id");
             let found_area = id.and_then(|id| lettering.get(&TextId(id.into())).copied());
-            if let Some(area) = found_area {
+            if let Some(drawn) = found_area {
                 if let Some(&(at, _)) = anchors.last() {
-                    lettered[at] = join(lettered[at], Some(area));
+                    widen(&mut lettered[at], drawn.area);
                 }
-                text = Some((depth, area, Vec::new()));
+                text = Some(OpenText {
+                    depth,
+                    drawn,
+                    inside: Vec::new(),
+                    chars: Vec::new(),
+                });
             }
         }
         if name == "a" && !skipping && found.len() < MAX_PICTURE_LINKS {
@@ -864,12 +969,12 @@ fn anchor_areas(
                 })
                 .filter(|h| !h.is_empty());
             if let Some(href) = href {
-                if let Some((.., inside)) = text.as_mut() {
-                    inside.push(found.len());
+                if let Some(text) = text.as_mut() {
+                    text.inside.push(found.len());
                 }
                 anchors.push((found.len(), depth));
                 found.push((href, Bounds::EMPTY));
-                lettered.push(None);
+                lettered.push(Vec::new());
             }
         }
         open.push((full_name, own, hidden));
@@ -901,7 +1006,7 @@ fn anchor_areas(
         found
             .into_iter()
             .zip(lettered)
-            .filter_map(|((href, Bounds([x0, y0, x1, y1])), letters)| {
+            .flat_map(|((href, Bounds([x0, y0, x1, y1])), mut letters)| {
                 let shapes = (x0 <= x1 && y0 <= y1).then(|| {
                     [
                         ((x0 - left) / width).clamp(0.0, 1.0),
@@ -910,9 +1015,18 @@ fn anchor_areas(
                         ((y1 - top) / height).clamp(0.0, 1.0),
                     ]
                 });
-                let area = join(shapes, letters)?;
-                (area[2] > area[0] && area[3] > area[1]).then_some(PictureLink { area, href })
+                if let Some(shapes) = shapes {
+                    widen(&mut letters, shapes);
+                }
+                letters
+                    .into_iter()
+                    .filter(|area| area[2] > area[0] && area[3] > area[1])
+                    .map(move |area| PictureLink {
+                        area,
+                        href: href.clone(),
+                    })
             })
+            .take(MAX_PICTURE_LINKS)
             .collect(),
     )
 }
@@ -965,8 +1079,14 @@ mod tests {
                 .map(|i| format!("<text id=\"none-{i}\"></text>"))
                 .collect::<String>()
         );
-        let texts: Vec<(String, [f32; 4])> = (0..count)
-            .map(|i| (format!("t{i}"), [0.0, 0.0, 1.0, 1.0]))
+        let texts: Vec<(String, TextArea)> = (0..count)
+            .map(|i| {
+                let area = TextArea {
+                    area: [0.0, 0.0, 1.0, 1.0],
+                    letters: Vec::new(),
+                };
+                (format!("t{i}"), area)
+            })
             .collect();
         ID_COMPARISONS.with(|n| n.set(0));
         let drawn = SvgDrawn {
