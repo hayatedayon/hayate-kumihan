@@ -1,5 +1,7 @@
 //! 描く側の、たどる前の調べの試験。試験用の字体の字形の表を差し替えて使う。
 
+use std::sync::Arc;
+
 use super::*;
 use crate::display::{DisplayItem, GlyphPlacement};
 use crate::Glyph;
@@ -215,12 +217,15 @@ fn measuring_is_given_up_when_cancelled_and_not_remembered() {
     db.load_font_data(font.clone());
     let id = db.faces().next().unwrap().id;
     let swash = swash::FontRef::from_index(&font, 0).unwrap();
+    let prep = std::sync::OnceLock::new();
     let face = Face {
         id,
         data: &font,
         index: 0,
         weight: 400,
         swash,
+        trusted: false,
+        prep: &prep,
     };
     let mut costs = Costs::default();
     let asked = std::cell::Cell::new(0);
@@ -233,6 +238,59 @@ fn measuring_is_given_up_when_cancelled_and_not_remembered() {
     assert!(asked.get() < 20, "{}", asked.get());
     assert!(costs.known.is_empty());
     assert_eq!(costs.of(&face, 3, &|| false), Err(GlyphError::TooLarge));
+}
+
+/// 字形の置き場所の字体を、面 `id` に差し替える。
+fn faced(glyph: &GlyphPlacement, face: fontdb::ID) -> GlyphPlacement {
+    let mut glyph = glyph.clone();
+    glyph.font_id = crate::fonts::FontId(face);
+    glyph
+}
+
+#[test]
+fn a_font_of_a_book_is_measured() {
+    let font = cff_font(&[]);
+    let (engine, glyph) = placed(font.clone());
+    let fonts = engine.fonts();
+    let book = fonts
+        .add_book_font((1, font.len()), Arc::new(font))
+        .unwrap();
+    let glyph = numbered(&faced(&glyph, book.ids[0]), 2);
+    assert_eq!(
+        fonts.glyph_image(Glyph::new(&glyph), 1.0).map(|_| ()),
+        Err(GlyphError::TooLarge)
+    );
+}
+
+#[test]
+fn a_font_of_the_system_is_drawn_without_measuring() {
+    let font = cff_font(&[]);
+    let (engine, glyph) = placed(font.clone());
+    let fonts = engine.fonts();
+    let draw = |glyph: &GlyphPlacement, id: u16| {
+        let image = fonts
+            .glyph_image(Glyph::new(&numbered(glyph, id)), 4.0)
+            .map(|image| image.map(|i| (i.width, i.height, i.data().to_vec())));
+        image.unwrap().unwrap()
+    };
+    let given = draw(&glyph, 4);
+    let measured_before = measured(&engine);
+
+    // OS の字体は、ファイルのままで字体の一覧に入る。
+    let path = std::env::temp_dir().join(format!("kumihan-os-font-{}.otf", std::process::id()));
+    std::fs::write(&path, &font).unwrap();
+    let id = fonts
+        .lock()
+        .system
+        .db_mut()
+        .load_font_source(fontdb::Source::File(path.clone()))[0];
+    let system = faced(&glyph, id);
+
+    assert_eq!(draw(&system, 4), given);
+    // ほかの字体では上限を超える字形も描く。
+    draw(&system, 2);
+    assert_eq!(measured(&engine), measured_before);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

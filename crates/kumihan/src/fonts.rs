@@ -807,6 +807,11 @@ struct RenderFont {
     colr: bool,
     /// [`Fonts::font_bounds`] の答え。面を読むときに 1 度だけ求める。
     bounds: Option<Rect>,
+    /// OS が入れている字体。本の字体と、アプリがバイト列やファイルで渡した字体は、どれも
+    /// 中身の形で登録するので、ファイルのままの面は OS の物だけである。
+    trusted: bool,
+    /// 輪郭をたどる前の調べが、面ごとに 1 度だけ読む物。
+    prep: std::sync::OnceLock<outline_cost::Prep>,
 }
 
 impl RenderFont {
@@ -819,6 +824,7 @@ impl RenderFont {
             .as_ref()
             .is_some_and(|face| skrifa::raw::TableProvider::colr(face).is_ok());
         let bounds = face.as_ref().and_then(stated_bounds);
+        let trusted = !matches!(system.db().face(id)?.source, fontdb::Source::Binary(_));
         Some(Self {
             font,
             index,
@@ -826,6 +832,8 @@ impl RenderFont {
             key,
             colr,
             bounds,
+            trusted,
+            prep: std::sync::OnceLock::new(),
         })
     }
 
@@ -2701,11 +2709,15 @@ impl Fonts {
     /// the limit. [`EngineStats::refused_glyphs`](crate::EngineStats::refused_glyphs)
     /// counts the glyphs that are refused as [`GlyphError::TooLarge`].
     ///
-    /// Reading an outline is limited too, whatever the size: the steps of a
-    /// CFF or CFF2 glyph may be at most 65,536 bytes, counting a subroutine
-    /// each time it is called, and a composite TrueType or `VARC` glyph may
-    /// have at most 65,536 points and call at most 2,048 parts. A glyph of
-    /// colour layers is held to these limits with all of its layers together.
+    /// Reading an outline is limited too, whatever the size, for a font of a
+    /// book and for a font the app loaded: the steps of a CFF or CFF2 glyph
+    /// may be at most 65,536 bytes, counting a subroutine each time it is
+    /// called, and a composite TrueType or `VARC` glyph may have at most
+    /// 65,536 points and call at most 2,048 parts. A glyph of colour layers is
+    /// held to these limits with all of its layers together. The fonts that
+    /// the operating system installed are trusted and are not held to them.
+    /// The time that the hinting instructions of a TrueType font take is not
+    /// counted.
     ///
     /// A glyph of colour layers (the `COLR` table, versions 0 and 1) is drawn in
     /// colour, in the first palette of the font, from the steps that

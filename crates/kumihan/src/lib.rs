@@ -2813,6 +2813,11 @@ impl Engine {
     /// [`LayoutSettings::font_family`] to typeset with it.
     /// Oversized or unparseable input is an error, never a
     /// panic. The same bytes loaded twice register once.
+    ///
+    /// A font loaded here is not trusted, even when its bytes are those of a
+    /// font of the operating system, since an app may pass on a file that
+    /// someone gave the user: reading one of its glyphs is limited, as
+    /// [`Fonts::glyph_image`] describes.
     pub fn load_user_font_bytes(&mut self, bytes: &[u8]) -> Result<LoadedFont> {
         // 外部の字体の解析器（WOFF2 の展開など）が落ちても、呼ぶ側へ出さない。
         crate::book::guard(|| {

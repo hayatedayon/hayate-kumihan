@@ -6,15 +6,18 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::OnceLock;
 
 use skrifa::raw::ps::cff::blend::BlendState;
+use skrifa::raw::ps::cff::fd_select::FdSelect;
 use skrifa::raw::ps::cff::index::Index;
 use skrifa::raw::ps::cff::{dict, CffFontRef};
 use skrifa::raw::ps::cs::{self, CharstringContext, CharstringKind, CommandSink};
 use skrifa::raw::ps::error::Error;
 use skrifa::raw::tables::glyf::Glyph;
 use skrifa::raw::types::{F2Dot14, Fixed, GlyphId};
-use skrifa::raw::{FontRead as _, FontRef, TableProvider as _};
+use skrifa::raw::{FontData, FontRead as _, FontReadWithArgs as _, FontRef, TableProvider as _};
 
 use super::GlyphError;
 
@@ -30,6 +33,8 @@ const MAX_DEPTH: u32 = 32;
 const PREPARE: u32 = 64;
 /// 辞書（Top・Font・Private）1 つの大きさの上限。
 const MAX_DICT: usize = 4_096;
+/// 覚えずにその場で数える合成の字形の、部品の呼び出しの数。これより多い物は覚える。
+const SMALL_EDGES: u32 = 64;
 /// 覚える答えの数。入りきらない字形は量り直す。
 const MAX_REMEMBERED: usize = 65_536;
 
@@ -60,8 +65,6 @@ impl Cost {
 /// 字形ごとの答え。(面, 字形, 太さ) で覚える。
 #[derive(Default)]
 pub(super) struct Costs {
-    /// 面ごとの、単純な字形を先に見分ける口。
-    faces: HashMap<fontdb::ID, Option<SimpleGlyf>>,
     known: HashMap<(fontdb::ID, u16, u16), Result<Cost, GlyphError>>,
     /// 量った回数。
     #[cfg(test)]
@@ -77,6 +80,10 @@ struct Face<'a> {
     weight: u16,
     /// 描くときに軸の値を作る面。
     swash: swash::FontRef<'a>,
+    /// OS の字体。量らずに描く。
+    trusted: bool,
+    /// 字ごとに読み直さないための、面ごとの控え。
+    prep: &'a OnceLock<Prep>,
 }
 
 /// 1 つの面の字形を、たどる前に調べる口。
@@ -100,6 +107,8 @@ impl<'a> Gate<'a> {
             index: font.index,
             weight,
             swash: font.font_ref(),
+            trusted: font.trusted,
+            prep: &font.prep,
         };
         Self {
             costs,
@@ -127,21 +136,24 @@ impl Costs {
         glyph: u16,
         stopped: &dyn Fn() -> bool,
     ) -> Result<Cost, GlyphError> {
-        // 単純な `glyf` の字形は、点の数が上限を超えないので、数えも覚えもしない。
-        let simple = self
-            .faces
-            .entry(face.id)
-            .or_insert_with(|| SimpleGlyf::new(face))
-            .as_ref()
-            .and_then(|glyf| glyf.points(face.data, glyph));
-        if let Some(points) = simple {
-            if stopped() {
-                return Err(GlyphError::Cancelled);
+        if face.trusted {
+            return if stopped() {
+                Err(GlyphError::Cancelled)
+            } else {
+                Ok(Cost::default())
+            };
+        }
+        let prep = face.prep.get_or_init(|| Prep::new(face));
+        // 単純な `glyf` の字形は点の数が上限を超えず、部品の少ない合成の字形は数え直すほうが
+        // 覚えを引くより安いので、どちらも覚えない。
+        if let Prep::Glyf(glyf) = prep {
+            if let Some(cost) = glyf.quick(face.data, glyph) {
+                return if stopped() {
+                    Err(GlyphError::Cancelled)
+                } else {
+                    Ok(cost)
+                };
             }
-            return Ok(Cost {
-                points,
-                ..Cost::default()
-            });
         }
         let key = (face.id, glyph, face.weight);
         if let Some(found) = self.known.get(&key) {
@@ -151,7 +163,7 @@ impl Costs {
         {
             self.measured += 1;
         }
-        let found = measure(face, glyph, stopped);
+        let found = measure(face, prep, glyph, stopped);
         if found != Err(GlyphError::Cancelled) && self.known.len() < MAX_REMEMBERED {
             self.known.insert(key, found);
         }
@@ -159,37 +171,137 @@ impl Costs {
     }
 }
 
-/// `glyf` の表と `loca` の表の、字体の中の場所。`skrifa` が `glyf` を使う面だけに作る。
-struct SimpleGlyf {
-    loca: std::ops::Range<usize>,
-    glyf: std::ops::Range<usize>,
+/// 面ごとの控え。表の場所と、CFF の辞書の読みを 1 度で済ませる。`skrifa` が輪郭を取る表の順で
+/// 作る。
+pub(super) enum Prep {
+    Glyf(SimpleGlyf),
+    Cff(CffPrep),
+    /// `VARC`、`CFF2`、ほか。字ごとに表を読む。
+    Other,
+}
+
+impl Prep {
+    fn new(face: &Face<'_>) -> Self {
+        let Ok(font) = FontRef::from_index(face.data, face.index) else {
+            return Self::Other;
+        };
+        match kind(&font) {
+            Some(Kind::Glyf(..)) => SimpleGlyf::new(&font).map_or(Self::Other, Self::Glyf),
+            Some(Kind::Cff(cff, data)) => {
+                CffPrep::new(face.data, &font, &cff, data).map_or(Self::Other, Self::Cff)
+            }
+            _ => Self::Other,
+        }
+    }
+}
+
+/// 表 `tag` の、字体の中の場所。
+fn table_range(font: &FontRef<'_>, tag: &[u8; 4]) -> Option<Range<usize>> {
+    let record = font
+        .table_directory()
+        .table_records()
+        .iter()
+        .find(|record| record.tag() == skrifa::Tag::new(tag))?;
+    let start = record.offset() as usize;
+    Some(start..start.checked_add(record.length() as usize)?)
+}
+
+/// `glyf` の表と `loca` の表の、字体の中の場所。
+pub(super) struct SimpleGlyf {
+    loca: Range<usize>,
+    glyf: Range<usize>,
     long: bool,
 }
 
 impl SimpleGlyf {
-    fn new(face: &Face<'_>) -> Option<Self> {
-        let font = FontRef::from_index(face.data, face.index).ok()?;
-        if font.varc().is_ok() || font.loca(None).is_err() || font.glyf().is_err() {
-            return None;
-        }
-        let range = |tag: &[u8; 4]| {
-            let record = font
-                .table_directory()
-                .table_records()
-                .iter()
-                .find(|record| record.tag() == skrifa::Tag::new(tag))?;
-            let start = record.offset() as usize;
-            Some(start..start.checked_add(record.length() as usize)?)
-        };
+    fn new(font: &FontRef<'_>) -> Option<Self> {
         Some(Self {
-            loca: range(b"loca")?,
-            glyf: range(b"glyf")?,
+            loca: table_range(font, b"loca")?,
+            glyf: table_range(font, b"glyf")?,
             long: font.head().ok()?.index_to_loc_format() == 1,
         })
     }
 
+    /// 覚えに置かない字形の手間。上限を超える字形、部品の多い合成の字形、読めない字形は
+    /// `None`。
+    fn quick(&self, data: &[u8], glyph: u16) -> Option<Cost> {
+        if let Some(points) = self.points(data, glyph) {
+            return Some(Cost {
+                points,
+                ..Cost::default()
+            });
+        }
+        let mut cost = Cost::default();
+        self.parts(data, glyph, 0, &mut cost)?;
+        cost.within().then_some(cost)
+    }
+
+    /// 合成の字形の部品を足す。
+    fn parts(&self, data: &[u8], glyph: u16, depth: u32, cost: &mut Cost) -> Option<()> {
+        let glyph = self.data(data, glyph)?;
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let u16_at = |at: usize| Some(u16::from_be_bytes(glyph.get(at..at + 2)?.try_into().ok()?));
+        let mut at = 10;
+        loop {
+            let flags = u16_at(at)?;
+            let part = u16_at(at + 2)?;
+            // 引数（語か字節の 2 つ）と、拡大の値の分を進む。
+            at += 4 + if flags & 0x0001 != 0 { 4 } else { 2 };
+            at += match flags {
+                f if f & 0x0008 != 0 => 2,
+                f if f & 0x0040 != 0 => 4,
+                f if f & 0x0080 != 0 => 8,
+                _ => 0,
+            };
+            if at > glyph.len() {
+                return None;
+            }
+            cost.edges += 1;
+            if cost.edges > SMALL_EDGES {
+                return None;
+            }
+            match self.points(data, part) {
+                Some(points) => cost.points = cost.points.saturating_add(points),
+                None => self.parts(data, part, depth + 1, cost)?,
+            }
+            if flags & 0x0020 == 0 {
+                return Some(());
+            }
+        }
+    }
+
+    /// 合成の字形の手間。
+    fn composite(&self, data: &[u8], glyph: u32, cost: &mut Cost) -> Result<(), GlyphError> {
+        let table = |range: &Range<usize>| data.get(range.clone()).map(FontData::new);
+        let (Some(loca), Some(glyf)) = (table(&self.loca), table(&self.glyf)) else {
+            return Err(GlyphError::Failed);
+        };
+        let loca = skrifa::raw::tables::loca::Loca::read_with_args(loca, &self.long);
+        let glyf = skrifa::raw::tables::glyf::Glyf::read(glyf);
+        match (loca, glyf) {
+            (Ok(loca), Ok(glyf)) => glyf_cost(&loca, &glyf, glyph, cost),
+            _ => Err(GlyphError::Failed),
+        }
+    }
+
     /// 単純な字形か空の字形の点の数。合成の字形と読めない字形は `None`。
     fn points(&self, data: &[u8], glyph: u16) -> Option<u32> {
+        let glyph = self.data(data, glyph)?;
+        if glyph.is_empty() {
+            return Some(0);
+        }
+        let u16_at = |at: usize| Some(u16::from_be_bytes(glyph.get(at..at + 2)?.try_into().ok()?));
+        let contours = usize::try_from(u16_at(0)? as i16).ok()?;
+        match contours {
+            0 => Some(0),
+            n => Some(u32::from(u16_at(8 + 2 * n)?) + 1),
+        }
+    }
+
+    /// 字形の字節。空の字形は空。
+    fn data<'a>(&self, data: &'a [u8], glyph: u16) -> Option<&'a [u8]> {
         let u16_at = |data: &[u8], at: usize| {
             Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?))
         };
@@ -206,14 +318,9 @@ impl SimpleGlyf {
             (at(glyph)?, at(glyph + 1)?)
         };
         if start == end {
-            return Some(0);
+            return Some(&[]);
         }
-        let glyph = data.get(self.glyf.clone())?.get(start..end)?;
-        let contours = usize::try_from(u16_at(glyph, 0)? as i16).ok()?;
-        match contours {
-            0 => Some(0),
-            n => Some(u32::from(u16_at(glyph, 8 + 2 * n)?) + 1),
-        }
+        data.get(self.glyf.clone())?.get(start..end)
     }
 }
 
@@ -249,9 +356,26 @@ fn kind<'a>(font: &FontRef<'a>) -> Option<Kind<'a>> {
     }
 }
 
-fn measure(face: &Face<'_>, glyph: u16, stopped: &dyn Fn() -> bool) -> Result<Cost, GlyphError> {
+fn measure(
+    face: &Face<'_>,
+    prep: &Prep,
+    glyph: u16,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Cost, GlyphError> {
     if stopped() {
         return Err(GlyphError::Cancelled);
+    }
+    let mut cost = Cost::default();
+    match prep {
+        Prep::Glyf(glyf) => {
+            glyf.composite(face.data, u32::from(glyph), &mut cost)?;
+            return Ok(cost);
+        }
+        Prep::Cff(cff) => {
+            cff.cost(face.data, u32::from(glyph), &mut cost, stopped)?;
+            return Ok(cost);
+        }
+        Prep::Other => {}
     }
     let Ok(font) = FontRef::from_index(face.data, face.index) else {
         return Err(GlyphError::Failed);
@@ -260,7 +384,6 @@ fn measure(face: &Face<'_>, glyph: u16, stopped: &dyn Fn() -> bool) -> Result<Co
     let Some(kind) = kind(&font) else {
         return Ok(Cost::default());
     };
-    let mut cost = Cost::default();
     add_glyph(face, &kind, u32::from(glyph), &mut cost, stopped)?;
     Ok(cost)
 }
@@ -551,28 +674,183 @@ fn cff_cost(
         },
         None => None,
     };
-    let charstrings = cff.charstrings().clone();
-    let context = Counting {
-        inner: (data, &charstrings, cff.global_subrs(), &local),
+    Program {
+        data,
+        charstrings: cff.charstrings(),
+        global: cff.global_subrs(),
+        local: &local,
         glyphs: cff.num_glyphs(),
-        used: Cell::new(before),
-        limit: MAX_BYTES,
-        over: Cell::new(false),
-        halted: Cell::new(false),
-        stopped,
-    };
-    if context.charge(charstring.len()).is_ok() {
-        // 解けない命令は、描く側も同じ所で失敗する。手間は数えた分で収まる。
-        let _ = cs::evaluate(&context, blend, charstring, &mut Nowhere);
     }
-    if context.halted.get() {
-        return Err(GlyphError::Cancelled);
+    .count(charstring, blend, before, cost, stopped)
+}
+
+/// 1 字形を解くのに要る索引。
+struct Program<'a> {
+    data: &'a [u8],
+    charstrings: &'a Index<'a>,
+    global: &'a Index<'a>,
+    local: &'a Index<'a>,
+    glyphs: u32,
+}
+
+impl Program<'_> {
+    /// `charstring` を解いて、`before` に続けて字節を数える。
+    fn count<'a>(
+        &'a self,
+        charstring: &[u8],
+        blend: Option<BlendState<'a>>,
+        before: u32,
+        cost: &mut Cost,
+        stopped: &'a dyn Fn() -> bool,
+    ) -> Result<(), GlyphError> {
+        let context = Counting {
+            inner: (self.data, self.charstrings, self.global, self.local),
+            glyphs: self.glyphs,
+            used: Cell::new(before),
+            limit: MAX_BYTES,
+            over: Cell::new(false),
+            halted: Cell::new(false),
+            stopped,
+        };
+        if context.charge(charstring.len()).is_ok() {
+            // 解けない命令は、描く側も同じ所で失敗する。手間は数えた分で収まる。
+            let _ = cs::evaluate(&context, blend, charstring, &mut Nowhere);
+        }
+        if context.halted.get() {
+            return Err(GlyphError::Cancelled);
+        }
+        if context.over.get() {
+            return Err(GlyphError::TooLarge);
+        }
+        cost.bytes = context.used.get();
+        Ok(())
     }
-    if context.over.get() {
-        return Err(GlyphError::TooLarge);
+}
+
+/// `CFF ` の表の控え。上の辞書が指す場所と、Font DICT ごとの読み。
+pub(super) struct CffPrep {
+    table: Range<usize>,
+    charstrings: usize,
+    fd_select: Option<usize>,
+    fds: Vec<OnceLock<Result<Fd, GlyphError>>>,
+}
+
+#[derive(Clone, Copy)]
+struct Fd {
+    /// 字ごとの準備と辞書の字節。
+    before: u32,
+    /// 局所の部分手続きの索引の場所。無ければ 0。
+    local: usize,
+}
+
+impl CffPrep {
+    fn new(
+        font_data: &[u8],
+        font: &FontRef<'_>,
+        cff: &CffFontRef<'_>,
+        data: &[u8],
+    ) -> Option<Self> {
+        let table = table_range(font, b"CFF ")?;
+        if font_data.get(table.clone())? != data {
+            return None;
+        }
+        let top = skrifa::raw::tables::cff::Cff::read(data.into())
+            .ok()?
+            .top_dicts()
+            .get(0)
+            .ok()?;
+        // 読み手（`CffFontRef`）と同じく、同じ項目は後の物を使う。
+        let (mut charstrings, mut fd_select) = (None, None);
+        for entry in dict::entries(top, None).filter_map(|entry| entry.ok()) {
+            match entry {
+                dict::Entry::CharstringsOffset(at) => charstrings = Some(at),
+                dict::Entry::FdSelectOffset(at) => fd_select = Some(at),
+                _ => {}
+            }
+        }
+        let charstrings = charstrings?;
+        let fd_select = fd_select.filter(|&at| {
+            cff.is_cid()
+                && data
+                    .get(at..)
+                    .is_some_and(|data| FdSelect::read(data.into()).is_ok())
+        });
+        let index = Index::new(data.get(charstrings..)?, false).ok()?;
+        if index.count() != cff.num_glyphs() {
+            return None;
+        }
+        Some(Self {
+            table,
+            charstrings,
+            fd_select,
+            fds: (0..cff.num_subfonts().max(1))
+                .map(|_| OnceLock::new())
+                .collect(),
+        })
     }
-    cost.bytes = context.used.get();
-    Ok(())
+
+    fn fd(data: &[u8], fd: u16) -> Result<Fd, GlyphError> {
+        let Some(dicts) = dictionaries(data, false, fd) else {
+            return Err(GlyphError::TooLarge);
+        };
+        let before = PREPARE.saturating_add(dicts);
+        if before > MAX_BYTES {
+            return Err(GlyphError::TooLarge);
+        }
+        let subfont = CffFontRef::new_cff(data, 0, None)
+            .and_then(|cff| cff.subfont(fd, &[]))
+            .map_err(|_| GlyphError::Failed)?;
+        Ok(Fd {
+            before,
+            local: subfont.subrs_offset() as usize,
+        })
+    }
+
+    fn cost(
+        &self,
+        font: &[u8],
+        glyph: u32,
+        cost: &mut Cost,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<(), GlyphError> {
+        let failed = GlyphError::Failed;
+        let data = font.get(self.table.clone()).ok_or(failed)?;
+        let charstrings = data
+            .get(self.charstrings..)
+            .and_then(|data| Index::new(data, false).ok())
+            .ok_or(failed)?;
+        let Ok(charstring) = charstrings.get(glyph as usize) else {
+            return Ok(());
+        };
+        let fd = self
+            .fd_select
+            .and_then(|at| FdSelect::read(data.get(at..)?.into()).ok())
+            .and_then(|fds| fds.font_index(GlyphId::new(glyph)))
+            .unwrap_or(0);
+        let prepared = match self.fds.get(usize::from(fd)) {
+            Some(cell) => *cell.get_or_init(|| Self::fd(data, fd)),
+            None => Self::fd(data, fd),
+        }?;
+        let local = match prepared.local {
+            0 => Index::Empty,
+            at => data
+                .get(at..)
+                .and_then(|data| Index::new(data, false).ok())
+                .ok_or(failed)?,
+        };
+        let global: Index<'_> = skrifa::raw::tables::cff::Cff::read(data.into())
+            .map_err(|_| failed)?
+            .global_subrs()
+            .into();
+        Program {
+            data,
+            charstrings: &charstrings,
+            global: &global,
+            local: &local,
+            glyphs: charstrings.count(),
+        }
+        .count(charstring, None, prepared.before, cost, stopped)
+    }
 }
 
 #[cfg(test)]
