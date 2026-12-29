@@ -173,6 +173,24 @@ pub(super) fn mark_generated(items: &mut [Item], text: &str) {
     });
 }
 
+/// ルビの読み `text` の字形に、まとまりの印を付ける。字形の位置は `start` から数えた読みの字の番号。
+/// 読みは両端揃えをしないので、行を分けない印だけを付ける。
+pub(super) fn mark_reading(glyphs: &mut [Glyph], text: &str, start: usize) {
+    if !may_combine(text) {
+        return;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let inside = inside(&chars);
+    for glyph in glyphs.iter_mut().filter(|g| !g.is_unseen()) {
+        let at = (glyph.char_offset as usize).checked_sub(start);
+        if at
+            .is_some_and(|at| chars.get(at) == Some(&glyph.ch) && inside.binary_search(&at).is_ok())
+        {
+            glyph.flags.set_held();
+        }
+    }
+}
+
 /// 段落の本文の、字のまとまり。
 pub(super) struct DisplayGraphemes {
     display: DisplayChars,

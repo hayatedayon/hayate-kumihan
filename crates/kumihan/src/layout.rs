@@ -3948,11 +3948,20 @@ fn cut_reading(
         .sum();
     let (mut rt_end, mut rt_count) = (at.rt_at, at.rt_count);
     let (mut width, mut reading) = (0.0f32, false);
-    while let Some(g) = rt[..end].get(rt_end) {
-        #[cfg(test)]
-        RUBY_SPLIT_WORK.with(|c| c.set(c.get() + 1));
-        let cluster_start = rt_end == at.rt_at || !g.attaches_to(&rt[rt_end - 1]);
-        if cluster_start && reading && width + g.advance > room {
+    while rt_end < end {
+        // まとまりは丸ごと置けるかで決める。2 字目からにも前進幅のあるまとまり（地域の旗など）がある。
+        let (mut next, mut cluster, mut count) = (rt_end, 0.0f32, 0);
+        loop {
+            #[cfg(test)]
+            RUBY_SPLIT_WORK.with(|c| c.set(c.get() + 1));
+            cluster += rt[next].advance;
+            count += usize::from(rt[next].advance > 0.0);
+            next += 1;
+            if next >= end || !rt[next].attaches_to(&rt[next - 1]) {
+                break;
+            }
+        }
+        if reading && width + cluster > room {
             return RubyCut::At {
                 len,
                 rt_end,
@@ -3961,10 +3970,10 @@ fn cut_reading(
                 owed: end,
             };
         }
-        width += g.advance;
-        reading |= g.advance > 0.0;
-        rt_count += usize::from(g.advance > 0.0);
-        rt_end += 1;
+        width += cluster;
+        reading |= count > 0;
+        rt_count += count;
+        rt_end = next;
     }
     if at.base_at + len == base.len() {
         return RubyCut::Whole;
@@ -12523,6 +12532,8 @@ fn chapter_segments(
                     if reading_dropped {
                         rt_glyphs.clear();
                     }
+                    // 読みの字のまとまりは、本文と同じ基準で分けない。
+                    graphemes::mark_reading(&mut rt_glyphs, rt, *char_offset);
                     // 整形で 1 まとまりになった読みの字形は、分けない。読みの字の番号はこの後で
                     // ルビの範囲に置き換わるので、ここで印を付ける。
                     for i in 1..rt_glyphs.len() {

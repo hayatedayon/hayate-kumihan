@@ -350,6 +350,30 @@ fn a_long_reading_over_one_of_several_characters_continues() {
     }
 }
 
+/// 読みの 2 字で 1 まとまりの字（地域の旗）は、行の分け目で離さない。
+#[test]
+fn a_long_reading_never_splits_a_grapheme() {
+    let flag = "\u{1f1ef}\u{1f1f5}";
+    for vertical in [false, true] {
+        for before in ["", "あ", "ああ", "あああ"] {
+            let body = format!(
+                "<p>{before}<ruby>字<rt>よ{}</rt></ruby></p>",
+                flag.repeat(60)
+            );
+            let cells = placed(&body, vertical, "旗");
+            let mut lines: Vec<(usize, i32, usize)> = Vec::new();
+            for c in cells.iter().filter(|c| c.reading && c.ch != 'よ') {
+                match lines.iter_mut().find(|l| (l.0, l.1) == (c.page, c.line)) {
+                    Some(line) => line.2 += 1,
+                    None => lines.push((c.page, c.line, 1)),
+                }
+            }
+            assert!(lines.len() > 1, "{lines:?}");
+            assert!(lines.iter().all(|l| l.2 % 2 == 0), "{vertical} {lines:?}");
+        }
+    }
+}
+
 #[test]
 fn a_very_narrow_line_still_takes_one_character_at_a_time() {
     let body = "<p style=\"width:1px\"><ruby>熟<rt>じゅく</rt>語<rt>ご</rt></ruby></p>";
