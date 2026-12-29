@@ -3662,7 +3662,11 @@ impl PairEnds {
             self.base += 1;
         }
         let end = rt.floor_char_boundary(pair.rt_end as usize).max(self.byte);
-        self.chars += rt[self.byte..end].chars().count();
+        // 続きのバイト（0x80〜0xBF）を除いて数える。読みは短いので、こちらが速い。
+        self.chars += rt.as_bytes()[self.byte..end]
+            .iter()
+            .filter(|&&b| (b as i8) >= -0x40)
+            .count();
         self.byte = end;
         while rt_glyphs
             .get(self.rt)
